@@ -360,6 +360,10 @@ class TaskSelfCompleteBody(BaseModel):
     # Issue #4362：客户端版本（灰度判据）——低于闸门门槛的旧客户端缺项只降级为
     # artifacts_warnings，不 409（老客户端零回归）。缺省视为旧客户端。
     client_version: str = ""
+    # Issue #3604：self-report 冲正——overwrite=true 时以 expected_result_text 为 CAS
+    # 旧值覆盖终态任务 result_text（不匹配 409）；只改存储，不重放副作用。
+    overwrite: bool = False
+    expected_result_text: str = ""
 
 
 # ===== Issue #4362：finish artifacts 闸门（POST /tasks/complete 权威校验） =====
@@ -595,7 +599,6 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     }
 
 
-
 def _handoff_alert(task: dict) -> dict | None:
     """自报完成时的交接校验（handoff guard，只读可见性）。
 
@@ -651,30 +654,38 @@ def task_preflight(repo_key: str = Query(..., min_length=1),
         "settings_endpoint": "/api/settings/credentials",
     })
 
-@router.post("/complete", operation_id="tasks_complete", summary="Self-report task complete", description="Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.")
+@router.post("/complete", operation_id="tasks_complete", summary="Self-report task complete", description="Agent self-reports completion of an execution instance. body.task_id takes priority; a session token falls back to session_key when task_id is absent, and the task must belong to that session (403 otherwise). A user-level caller needs task_id, or issue_number + node for an external node report. overwrite=true rewrites the stored terminal result via CAS on expected_result_text (409 on mismatch). Structured fields build a structured result_text.")
 def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_current_user_or_api_key)):
     """Agent 动作收尾后显式自报完成（issue-45-task-complete-endpoint-design.md）。
 
-    - 会话 token（tk_）：任务 id 由 session_key 自动定位（M2 以 task_id 签发），校验 repo 作用域。
-    - JWT / API Key（用户级）：body.task_id 必填，校验任务 repo 在该用户托管仓库内。
+    - 寻址（Issue #3604）：body.task_id 优先；缺失时才会话 token 回退 session_key
+      （M2 以 task_id 签发）；用户级（JWT/API Key）必须显式 task_id。
+    - 会话 token（tk_）：校验 session_key 与目标任务一致且 repo 作用域匹配，
+      否则 403（防并发多会话下按 token 派生误关他人任务）。
+    - JWT / API Key（用户级）：校验任务 repo 在该用户托管仓库内。
       Issue #2792：无 task_id 但携带 issue_number + node + repository 时，走**外部执行
       结论上报**——写为对应节点事件（source=external），不碰任何执行实例状态。
-    - 终态幂等：completed/failed/cancelled 不再覆盖（返回现状）。
+    - 终态幂等：completed/failed/cancelled 不再覆盖（返回现状 already:true）。
+    - 冲正（Issue #3604）：overwrite=true + expected_result_text 以 CAS 覆盖终态
+      result_text 与关联 event 结果（冲突 409），不重放副作用。
     - 完成后任务 + 事件置为成功，不经过 evaluate_agent_output 启发。
     """
     from src.domains.mgmt import public as _user_db
 
-    if is_worker_session(user):
+    # Issue #3604：body.task_id 显式寻址优先——会话 token 快照错配时不再按
+    # session_key 派生目标任务；缺失时才回退 session_key（兼容既有调用方）。
+    _body_tid = str(body.task_id or "").strip()
+    if _body_tid:
+        task_id = _body_tid
+    elif is_worker_session(user):
         task_id = user.get("session_key") or ""
-    elif body.task_id:
-        task_id = str(body.task_id).strip()
     elif body.issue_number and str(body.node or "").strip():
         # Issue #2792：外部执行者结论上报（用户态、无 task_id、无执行实例）
         return _complete_external_node_report(body, user)
     else:
         task_id = ""
     if not task_id:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 task_id（会话 token 自动定位或 body.task_id 必填）"})
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 task_id（body.task_id 优先，缺失时会话 token 自动定位）"})
 
     with db_lock:
         c = db.cursor()
@@ -704,10 +715,11 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         if _repo not in managed:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权完成该任务（非本人托管仓库）"})
 
-    if _status == "cancelled":
+    if _status == "cancelled" and not body.overwrite:
         # Issue #4933：系统补偿级联取消的任务带 resume-from-cascade 标记时，允许
         # retry 进程自报——先纠正为可执行态并换发新 session token 再走正常收尾，
         # 避免「cancelled 一律不提升」把已交付的链条钉死等用户手工 resume。
+        # Issue #3604：overwrite=true 时不在此处静默 already——交下方 CAS 判定（409 冲突）。
         _resumed = {}
         try:
             from src.domains.runtime.engine import cascade_resume as _cr
@@ -759,10 +771,29 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     result_text = _compose_structured_result(
         body, f"任务自报完成{(' / ' + body.next_step) if body.next_step else ''}")
     from src.domains.runtime.engine import service as _svc
+    # Issue #3604：显式冲正——CAS 覆盖终态 result_text（expected_result_text 必须
+    # 与当前存储值一致，冲突 409）；只改 agent_tasks/events 结果存储，不重放副作用。
+    if body.overwrite:
+        _ow = _svc.overwrite_task_result(task_id, result_text, (body.expected_result_text or ""))
+        if _ow != "overwritten":
+            raise HTTPException(status_code=409, detail={"code": 409,
+                "message": "覆盖冲突：任务非 completed/failed 终态，或 result_text 与 expected_result_text 不匹配"})
+        # PR !2663 QA C3（架构守护）：CAS 冲正覆盖终态 result_text 是系统态写操作，
+        # 必须落审计链路可追溯（何时、哪个任务、旧值是什么）；detail 只放 task_id/
+        # 旧值摘要（≤200 字符），不带新结果全文。审计失败仅告警，不阻断冲正本体。
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit("task_result_overwritten",
+                      detail={"task_id": str(task_id),
+                              "old_result_text_summary": str(_gate_task.get("result_text") or "")[:200]})
+        except Exception as _au:  # noqa: BLE001 - 审计失败不阻断冲正写
+            log.warning(f"task {task_id} overwrite audit log failed: {_au}")
+        return {"ok": True, "task_id": task_id, "status": _status, "overwritten": True,
+                "artifacts_warnings": _gate_warnings}
     # 单信号（C，stream-end-finalize-single-signal-design.md）：
     # 自报 = 记录权威结构化结论（产物而非闸门）；终态由引擎流结束(finalize_by_stream_end)定案。
     # 若流结束已先定案（completed/failed）→ 宽限窗内幂等补挂/受控提升。
-    _svc.set_task_signal(task_id, "self_reported", result_text)
+    _first = _svc.set_task_signal(task_id, "self_reported", result_text)
     _enriched = _svc.enrich_task_on_late_report(task_id, result_text)
     if _enriched in ("attached", "promoted"):
         return {"ok": True, "task_id": task_id, "status": "completed", "enriched": _enriched,
@@ -774,6 +805,11 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     if _cur_status in _svc.TASK_TERMINAL_STATUSES:
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
                 "self_reported": True, "artifacts_warnings": _gate_warnings, **_handoff_kv}
+    # Issue #3604：未定案前的重复自报 → already 幂等，旧 result_text 不被静默改动
+    if not _first:
+        return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
+                "self_reported": True, "pending_finalize": _cur.get("stream_ended") != 1,
+                "artifacts_warnings": _gate_warnings, **_handoff_kv}
     return {"ok": True, "task_id": task_id, "status": _cur_status, "self_reported": True,
             "pending_finalize": _cur.get("stream_ended") != 1,
             "artifacts_warnings": _gate_warnings, **_handoff_kv}

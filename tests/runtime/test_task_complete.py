@@ -1,7 +1,9 @@
-"""任务自报完成端点测试（issue-45-task-complete-endpoint-design.md）。
+"""任务自报完成端点测试（issue-45-task-complete-endpoint-design.md + Issue #3604）。
 
-覆盖：会话 token 自动定位（T1）、作用域不匹配（T2/T3）、JWT 用户维度（T4 正/T5 反）、
-终态幂等（T6）、未认证（T7）。
+覆盖：会话 token 自动定位（T1）、跨会话显式 task_id 越权（T2）/ repo 作用域（T3）、
+JWT 用户维度（T4 正/T5 反）、终态幂等（T6）、未认证（T7）、结构化组装（T8-T10）、
+Issue #3604：显式 task_id 一致寻址（T11）、双会话并发互不串写（T12）、
+重复自报 already 幂等（T13）、overwrite CAS 冲正（T14 成功/T15 冲突/T16 非终态）。
 """
 
 import os
@@ -15,6 +17,8 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(ROOT, "data", "test_task_complete.db")
 
 os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
+
+import json
 
 import pytest
 
@@ -40,6 +44,10 @@ REPO = "gitcode:o/r"
 
 TASK = "t_complete_test"
 
+TASK_B = "t_complete_test_b"
+
+EV_SEQ = 3604001
+
 _client = TestClient(app)
 
 @pytest.fixture(autouse=True)
@@ -48,7 +56,8 @@ def _clean():
         c = db.cursor()
         c.execute("DELETE FROM session_api_tokens WHERE id LIKE 'test_%' OR id LIKE 'sess_%' OR session_key LIKE 'test_%'")
         c.execute("DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM grape_accounts WHERE username LIKE 'test_%' OR username LIKE 'tc_%')")
-        c.execute("DELETE FROM agent_tasks WHERE id=?", (TASK,))
+        c.execute("DELETE FROM agent_tasks WHERE id IN (?,?)", (TASK, TASK_B))
+        c.execute("DELETE FROM events WHERE seq=?", (EV_SEQ,))
         c.execute("DELETE FROM user_repos WHERE repo_key=?", (REPO,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (REPO,))
         db.commit()
@@ -57,26 +66,58 @@ def _clean():
         c = db.cursor()
         c.execute("DELETE FROM session_api_tokens WHERE id LIKE 'test_%' OR id LIKE 'sess_%' OR session_key LIKE 'test_%'")
         c.execute("DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM grape_accounts WHERE username LIKE 'test_%' OR username LIKE 'tc_%')")
-        c.execute("DELETE FROM agent_tasks WHERE id=?", (TASK,))
+        c.execute("DELETE FROM agent_tasks WHERE id IN (?,?)", (TASK, TASK_B))
+        c.execute("DELETE FROM events WHERE seq=?", (EV_SEQ,))
         c.execute("DELETE FROM user_repos WHERE repo_key=?", (REPO,))
         db.commit()
 
-def _seed_task(status="running"):
+def _seed_task(status="running", task_id=TASK, self_reported=0, result_text="", event_seq=None):
     with db_lock:
         db.cursor().execute(
-            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, agent_type, prompt, status) "
-            "VALUES (?, 'sess', 1, ?, 'vod', 'p', ?)",
-            (TASK, REPO, status),
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, agent_type, prompt, status, "
+            "self_reported, result_text, event_seq) "
+            "VALUES (?, 'sess', 1, ?, 'vod', 'p', ?, ?, ?, ?)",
+            (task_id, REPO, status, self_reported, result_text, event_seq),
         )
+        db.commit()
+
+def _seed_event(seq=EV_SEQ, structured_output=""):
+    with db_lock:
+        db.cursor().execute(
+            "INSERT INTO events (seq, repo_key, event_type, source, issue_id, title, summary, actor, "
+            "payload, agent_type, runtime, skill, status, created_at, started_at, structured_output) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now'),?)",
+            (seq, REPO, "issue_opened", "webhook", "#1", "t", "s", "", "{}",
+             "vod", "opencode", "vod-cli", "running", structured_output))
         db.commit()
 
 def _session_token(repo=REPO, session_key=TASK) -> str:
     return auth_token.issue_session_token(session_key=session_key, repo_key=repo, agent_type="vod")
 
-def _task_status() -> str:
+def _task_status(task_id=TASK) -> str:
     with db_lock:
-        r = db.cursor().execute("SELECT status FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
+        r = db.cursor().execute("SELECT status FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
         return r[0] if r else None
+
+def _task_result_text(task_id=TASK) -> str:
+    with db_lock:
+        r = db.cursor().execute("SELECT result_text FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        return r[0] if r else None
+
+def _audit_rows(event_type="task_result_overwritten", task_id=TASK):
+    """查询审计链（mgmt 域 audit_logs）中本任务相关的冲正留痕行。"""
+    from src.domains.mgmt.auth.audit import db as _adb, db_lock as _alock
+    with _alock:
+        rows = _adb.cursor().execute(
+            "SELECT seq, event_type, detail FROM audit_logs "
+            "WHERE event_type=? AND detail LIKE ? ORDER BY seq DESC",
+            (event_type, f'%"{task_id}"%')).fetchall()
+    return rows
+
+def _finalize(task_id=TASK):
+    """模拟引擎流结束收敛（单信号设计：自报记录结论，流结束定案终态）。"""
+    from src.domains.runtime.engine.service import finalize_by_stream_end
+    return finalize_by_stream_end(task_id, "", 0)
 
 def _post_complete(token, payload, headers=None):
     h = {"Authorization": f"Bearer {token}"}
@@ -89,15 +130,23 @@ def test_t1_session_token_auto_locates_and_completes():
     tok = _session_token()
     r = _post_complete(tok, {"result_text": "已完成审视。"})
     assert r.status_code == 200
-    assert r.json()["status"] == "completed"
+    body = r.json()
+    # 单信号：自报记录权威结论，终态由引擎流结束(finalize_by_stream_end)定案
+    assert body["status"] == "running"
+    assert body["pending_finalize"] is True
+    assert _task_status() == "running"
+    assert _finalize(TASK) is True
     assert _task_status() == "completed"
 
 def test_t2_foreign_session_cannot_target_other_task():
+    """Issue #3604：会话 A 携带会话 B 的 task_id 调用 complete → 403，B 状态与 result 不变。"""
     _seed_task("running")
-    tok = _session_token(session_key="t_another")  # 该 token 只能定位它自己的 session
-    # 会话 token 派生的 task_id=自己的 session_key（t_another），查无此任务 → 404（天然防他写）
-    assert _post_complete(tok, {"result_text": "x"}).status_code == 404
+    tok = _session_token(session_key="t_another")  # 会话 A 的 token（session_key != B 的任务）
+    # body.task_id 优先寻址 B 的任务 → 归属校验拒绝（不再忽略 body.task_id 按 session_key 派生）
+    r = _post_complete(tok, {"task_id": TASK, "result_text": "A 的越权结论"})
+    assert r.status_code == 403
     assert _task_status() == "running"
+    assert _task_result_text() == ""
 
 def test_t3_repo_mismatch_forbidden():
     _seed_task("running")
@@ -117,6 +166,8 @@ def test_t4_jwt_user_with_managed_repo_allowed():
     jwt = create_access_token(u["id"], u["username"])
     r = _post_complete(jwt, {"task_id": TASK, "result_text": "用户维度完成"})
     assert r.status_code == 200
+    assert r.json()["status"] == "running"  # 单信号：自报记录，流结束定案
+    assert _finalize(TASK) is True
     assert _task_status() == "completed"
 
 def test_t5_jwt_user_without_repo_forbidden():
@@ -138,7 +189,6 @@ def test_t7_no_token_401():
     assert _client.post("/api/tasks/complete", json={"result_text": "x"}).status_code == 401
 
 def test_t8_structured_fields_compose_result_text():
-    import json
     _seed_task("running")
     tok = _session_token()
     r = _post_complete(tok, {
@@ -160,12 +210,11 @@ def test_t8_structured_fields_compose_result_text():
 def test_t9_narrative_only_backfills_structured_conclusion():
     """issue-219：仅传叙述 result_text（无结构化字段）时，服务端回填 conclusion/issue_summary，
     保证归档结构化产出非空（否则详情页「处理记录与答复结论」为空）。"""
-    import json
     _seed_task("running")
     tok = _session_token()
     r = _post_complete(tok, {"result_text": "已回复 Issue #3 并归档为终态"})
     assert r.status_code == 200
-    assert _task_status() == "completed"
+    assert r.json()["status"] == "running"  # 单信号：自报记录，流结束定案
     with db_lock:
         row = db.cursor().execute("SELECT result_text FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
     d = json.loads(row[0])
@@ -176,7 +225,6 @@ def test_t9_narrative_only_backfills_structured_conclusion():
 
 def test_t10_structured_conclusion_preferred_over_narrative():
     """结论回填优先级：显式 conclusion 优先，不因同时传 result_text 被覆盖。"""
-    import json
     _seed_task("running")
     tok = _session_token()
     r = _post_complete(tok, {"result_text": "叙述兜底", "conclusion": "显式结论"})
@@ -185,6 +233,134 @@ def test_t10_structured_conclusion_preferred_over_narrative():
         row = db.cursor().execute("SELECT result_text FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
     d = json.loads(row[0])
     assert d["conclusion"] == "显式结论"
+
+def test_t11_body_task_id_matching_session_key_works():
+    """Issue #3604：body.task_id 与会话 token 的 session_key 一致时正常工作（显式寻址）。"""
+    _seed_task("running")
+    tok = _session_token()
+    r = _post_complete(tok, {"task_id": TASK, "result_text": "显式指定自己的任务"})
+    assert r.status_code == 200
+    assert r.json()["status"] == "running"
+    assert "显式指定自己的任务" in _task_result_text()
+    assert _finalize(TASK) is True
+    assert _task_status() == "completed"
+
+def test_t12_dual_session_complete_no_cross_write():
+    """Issue #3604 回归：双会话并发 complete 互不串写；A 携 B 的 task_id 被拒且 B 不变。"""
+    _seed_task("running", task_id=TASK)
+    _seed_task("running", task_id=TASK_B)
+    tok_a = _session_token(session_key=TASK)
+    tok_b = _session_token(session_key=TASK_B)
+    # 会话 A 试图用显式 task_id 串写会话 B 的任务 → 403，B 保持原状
+    r = _post_complete(tok_a, {"task_id": TASK_B, "result_text": "A 的越权结论"})
+    assert r.status_code == 403
+    assert _task_status(TASK_B) == "running"
+    assert _task_result_text(TASK_B) == ""
+    # 各自 complete 自己的任务（显式 task_id 寻址）
+    ra = _post_complete(tok_a, {"task_id": TASK, "result_text": "A 的结论"})
+    rb = _post_complete(tok_b, {"task_id": TASK_B, "result_text": "B 的结论"})
+    assert ra.status_code == 200
+    assert rb.status_code == 200
+    assert "A 的结论" in _task_result_text(TASK)
+    assert "B 的结论" in _task_result_text(TASK_B)
+    # B 已有结论后再次越权 → 403，B 的结论不被冲掉
+    r2 = _post_complete(tok_a, {"task_id": TASK_B, "result_text": "A 的越权结论2"})
+    assert r2.status_code == 403
+    assert "B 的结论" in _task_result_text(TASK_B)
+
+def test_t13_duplicate_self_report_already_keeps_old_result():
+    """Issue #3604：重复 complete 幂等 already:true，旧 result_text 不被静默改动。"""
+    _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [],
+                       "next_step": "", "issue_summary": "首次"}, ensure_ascii=False)
+    _seed_task("running", self_reported=1, result_text=_old)
+    tok = _session_token()
+    r = _post_complete(tok, {"result_text": "第二次的结论"})
+    assert r.status_code == 200
+    assert r.json().get("already") is True
+    assert _task_status() == "running"
+    assert _task_result_text() == _old
+
+def test_t14_overwrite_cas_success_syncs_event():
+    """Issue #3604：overwrite=true 且 expected_result_text 匹配 → 覆盖任务与关联 event。"""
+    _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [],
+                       "next_step": "", "issue_summary": "首次"}, ensure_ascii=False)
+    _seed_task("completed", self_reported=1, result_text=_old, event_seq=EV_SEQ)
+    _seed_event(structured_output=_old)
+    tok = _session_token()
+    r = _post_complete(tok, {"overwrite": True, "expected_result_text": _old,
+                             "conclusion": "冲正后的结论", "issue_summary": "冲正 | 摘要"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body.get("overwritten") is True
+    assert body["status"] == "completed"
+    assert json.loads(_task_result_text())["conclusion"] == "冲正后的结论"
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT structured_output, result FROM events WHERE seq=?", (EV_SEQ,)).fetchone()
+    assert json.loads(row[0])["conclusion"] == "冲正后的结论"
+    assert json.loads(row[1])["conclusion"] == "冲正后的结论"
+
+def test_t15_overwrite_conflict_409_keeps_storage():
+    """Issue #3604：expected_result_text 不匹配 → 409，任务与 event 存储不变。"""
+    _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [],
+                       "next_step": "", "issue_summary": "首次"}, ensure_ascii=False)
+    _seed_task("completed", self_reported=1, result_text=_old, event_seq=EV_SEQ)
+    _seed_event(structured_output=_old)
+    tok = _session_token()
+    r = _post_complete(tok, {"overwrite": True, "expected_result_text": "过期的旧值",
+                             "conclusion": "基于过期值的冲正"})
+    assert r.status_code == 409
+    assert _task_result_text() == _old
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT structured_output FROM events WHERE seq=?", (EV_SEQ,)).fetchone()
+    assert row[0] == _old
+
+def test_t16_overwrite_non_terminal_409():
+    """Issue #3604：非终态（running）任务不允许 CAS 覆盖 → 409，存储不变。"""
+    _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [],
+                       "next_step": "", "issue_summary": "首次"}, ensure_ascii=False)
+    _seed_task("running", self_reported=1, result_text=_old)
+    tok = _session_token()
+    r = _post_complete(tok, {"overwrite": True, "expected_result_text": _old,
+                             "conclusion": "对运行中任务的冲正"})
+    assert r.status_code == 409
+    assert _task_result_text() == _old
+    assert _task_status() == "running"
+
+def test_t17_overwrite_success_writes_audit_row():
+    """PR !2663 QA C3：冲正成功必须落审计——detail 只放 task_id/旧值摘要，不带新结果全文。"""
+    _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [], "next_step": "",
+                       "issue_summary": "首次"}, ensure_ascii=False)
+    _seed_task("completed", self_reported=1, result_text=_old, event_seq=EV_SEQ)
+    _seed_event(structured_output=_old)
+    tok = _session_token()
+    _before = len(_audit_rows())
+    r = _post_complete(tok, {"overwrite": True, "expected_result_text": _old,
+                             "conclusion": "冲正后的结论", "issue_summary": "冲正 | 摘要"})
+    assert r.status_code == 200
+    rows = _audit_rows()
+    assert len(rows) == _before + 1, "overwrite 冲正成功后必须新增恰好一条审计行"
+    detail = json.loads(rows[0][2])
+    assert detail["task_id"] == TASK
+    assert detail["old_result_text_summary"].startswith("{")
+    assert "首次结论" in detail["old_result_text_summary"]
+    # 脱敏口径：审计行不得携带新结果全文/摘要（只有旧值摘要 + task_id 两个键）
+    assert set(detail.keys()) == {"task_id", "old_result_text_summary"}
+    assert "冲正后的结论" not in rows[0][2]
+
+def test_t18_overwrite_conflict_writes_no_audit_row():
+    """PR !2663 QA C3：CAS 冲突（409）没有发生写操作，不得留冲正审计行。"""
+    _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [], "next_step": "",
+                       "issue_summary": "首次"}, ensure_ascii=False)
+    _seed_task("completed", self_reported=1, result_text=_old, event_seq=EV_SEQ)
+    _seed_event(structured_output=_old)
+    tok = _session_token()
+    _before = len(_audit_rows())
+    r = _post_complete(tok, {"overwrite": True, "expected_result_text": "过期的旧值",
+                             "conclusion": "基于过期值的冲正"})
+    assert r.status_code == 409
+    assert len(_audit_rows()) == _before, "冲突路径未发生写操作，不应新增审计行"
 
 from src.domains.mgmt.auth import grape_account_db
 

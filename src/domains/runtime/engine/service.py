@@ -7468,6 +7468,37 @@ def _set_task_late_result(task_id: str, task: dict, result_text: str, status: st
     log.info(f"task {task_id} late self-report: {status} + structured attached (enrich)")
 
 
+def overwrite_task_result(task_id: str, result_text: str, expected_result_text: str = "") -> str:
+    """Issue #3604：self-report 冲正——CAS 覆盖终态任务的 result_text 与关联 event 结果。
+
+    - 守卫：仅 completed/failed 可覆盖；expected_result_text 必须与当前
+      agent_tasks.result_text 完全一致（CAS，并发双写互踩时后到者冲突）。
+    - 只改结果存储（agent_tasks.result_text + events.structured_output/result），
+      不重放任何副作用（评论/回帖/stage/token 失效），不改 status/completed_at。
+    - 返回 overwritten / conflict。
+    """
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
+        _row = c.fetchone()
+        _event_seq = _row[0] if _row else None
+        c.execute(
+            "UPDATE agent_tasks SET result_text=? WHERE id=? "
+            "AND status IN ('completed','failed') AND result_text=?",
+            (result_text or "", task_id, expected_result_text or ""))
+        _ok = c.rowcount > 0
+        if _ok and _event_seq:
+            c.execute(
+                "UPDATE events SET structured_output=?, result=? WHERE seq=?",
+                (result_text or "", result_text or "", _event_seq))
+        _rt_db.commit()
+    if _ok:
+        log.info(f"task {task_id} self-report result overwritten via CAS (storage-only, no side effects)")
+    else:
+        log.info(f"task {task_id} self-report overwrite conflict (status or expected_result_text mismatch)")
+    return "overwritten" if _ok else "conflict"
+
+
 def _handle_vod_recommend_complete(repo_key: str, issue_id: str, result_text: str,
                                    task_id: str, task: dict, repo_gitcode_token: str = ""):
     """VOD 智能推荐完成处理：解析 scene_id → 持久化 → 重派 VOD。
