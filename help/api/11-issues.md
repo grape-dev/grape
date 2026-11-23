@@ -141,7 +141,7 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` 仓库 + Issue 编号 |
-| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
 | 返回 | 200 成功；404 Issue 不存在（含语义区分，见下）；401 未认证 |
 
 > **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
@@ -158,6 +158,11 @@ Issue 对象字段：
 > `grape git-repo issues get` 返回的 `id` 是 **GitCode 侧 id**，与平台内部 id **不可混用**——
 > 严禁把 `number` 或 GitCode 侧 `id` 传入 `--issue_id`（否则 404/403）。无 issue 卡片行（过渡期兜底）时
 > `issue_id` 为 null，此时用 `$GRAPE_ISSUE_ID`。
+
+> **顶层 `state` / `labels`（Issue #4092）**：出参与 `git-repo issues get` 同数据源、同口径原值
+> （不做二次归一）——单次 `issues detail` 即可复核 Issue 状态与标签，不必再补 1-2 次
+> `git-repo issues get`。VCS 通道不可用/无可用 token 时降级为 `state=""`、`labels=[]`
+> （字段恒在场，详情主链路不失败）；本地未命中转 VCS 兜底出口同样带 `labels`。
 
 `events` 结构（seq 升序）：
 
