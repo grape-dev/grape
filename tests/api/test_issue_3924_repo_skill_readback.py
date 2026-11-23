@@ -3,8 +3,12 @@
 Seam（公开接口）：
 - A: GET /api/skills/by-id/{id} —— tk_ 会话 token 上传 repo 技能后同凭据读回 200
 - B: GET /api/skills/by-id/{id}/files?repo=<owner/repo> —— 同凭据文件清单 200 且与包内一致
-- C: 无权第三方仍 403，且 403 响应体含可执行指引（所需角色/凭据类型/替代通道）
+- C: 无权第三方仍 403，且 403 响应体含可执行指引（所需角色/凭据类型/替代通道）；
+  versions/related 兄弟端点（共用 _ensure_skill_access）同 403+指引
 - D（回归）: user_repos 管理者 detail/files 仍 200，既有行为不回退
+- E（QA 复审补档）: JWT / grape_ API Key 上传者（created_by=真实 uid）读回 200——
+  created_by 归属分支独立于成员关系（上传者无 user_repos 行也放行）
+- F（QA 复审补档）: tk_ + 显式 repo 参数解析不等于归属仓库 → 403（防跨仓探测）
 """
 
 import io
@@ -22,6 +26,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from src.api.main import app  # noqa: E402
 from src.api import auth_token  # noqa: E402
+import src.kernel.auth_sdk.auth_token as _auth_token_impl  # noqa: E402  # canonical（src.api.auth_token 是 sys.modules 别名）
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.runtime.storage import StorageBackend  # noqa: E402
 
@@ -142,6 +147,17 @@ def _jwt_headers():
                                                              get_token_version(uid["id"]))}, uid["id"]
 
 
+def _api_key_headers(uid: str) -> dict:
+    """grape_ 用户级 API Key 头（QA 复审补档：授权矩阵第三档凭据）。
+
+    generate_api_token 的 user_id 形参标注 int，但 api_tokens.user_id 列为 TEXT
+    （D105 UUIDv7 主键直存），传 str uid 与生产路径一致且落库同型。
+    """
+    tok = _auth_token_impl.generate_api_token(uid, name=f"t3924_{uuid.uuid4().hex[:6]}")
+    assert tok, "API Key 生成失败"
+    return {"Authorization": f"Bearer {tok['token']}"}
+
+
 def _upload_repo_skill(headers) -> dict:
     r = client.post("/api/skills/upload",
                     files={"file": (f"{_SKILL}.zip", _zip_bytes())},
@@ -228,3 +244,56 @@ class TestIssue3924RepoSkillReadback:
         r = client.get(f"/api/skills/by-id/{sid}",
                        headers={"Authorization": f"Bearer {tok}"})
         assert r.status_code == 403
+
+    # Seam C 兄弟端点：versions / related 共用 _ensure_skill_access，第三方同 403 且含指引
+    # （QA 复审越界-可接受项：新口径扩散到三端点，此处在其中两个只读端点落测试）
+    def test_sibling_versions_related_403_with_guidance(self):
+        _upload_repo_skill(_tk_headers())
+        sid = _skill_id()
+        headers, _ = _jwt_headers()  # 与仓库无关的登录用户
+        r1 = client.get(f"/api/skills/by-id/{sid}/versions", headers=headers)
+        assert r1.status_code == 403
+        assert "上传者" in r1.json()["detail"]["message"]
+        r2 = client.get(f"/api/skills/by-id/{sid}/related", headers=headers)
+        assert r2.status_code == 403
+        assert "上传者" in r2.json()["detail"]["message"]
+
+    # Seam E（QA 复审补档 a）：JWT 上传者本人读回 200——created_by 归属分支支配真实 uid，
+    # 上传者无 user_repos 行（非成员）也应放行
+    def test_jwt_uploader_created_by_readback(self):
+        headers, uid = _jwt_headers()
+        _upload_repo_skill(headers)
+        sid = _skill_id()
+        assert sid
+        with db_lock:  # 语义钉死：上传者与仓库无成员关系，只能走 created_by 分支
+            assert db.execute("SELECT COUNT(*) FROM user_repos WHERE user_id=? AND repo_key=?",
+                              (uid, _REPO)).fetchone()[0] == 0
+        assert db.execute("SELECT created_by FROM skill WHERE id=?", (sid,)).fetchone()[0] == uid
+        r = client.get(f"/api/skills/by-id/{sid}", headers=headers)
+        assert r.status_code == 200, r.text
+        assert r.json().get("content"), "detail content 非空"
+        r2 = client.get(f"/api/skills/by-id/{sid}/files", headers=headers)
+        assert r2.status_code == 200, r2.text
+
+    # Seam E（QA 复审补档 a）：grape_ API Key 上传者本人读回 200（授权矩阵第三档凭据）
+    def test_api_key_uploader_created_by_readback(self):
+        headers, uid = _jwt_headers()
+        _upload_repo_skill(headers)
+        sid = _skill_id()
+        assert sid
+        ak = _api_key_headers(uid)
+        r = client.get(f"/api/skills/by-id/{sid}", headers=ak)
+        assert r.status_code == 200, r.text
+        r2 = client.get(f"/api/skills/by-id/{sid}/files", headers=ak)
+        assert r2.status_code == 200, r2.text
+
+    # Seam F（QA 复审补档 b）：tk_ + 显式 repo 参数解析不等于归属仓库 → 403（防跨仓探测）
+    def test_session_token_mismatched_explicit_repo_403(self):
+        _upload_repo_skill(_tk_headers())   # 技能归属 _REPO = gitcode:dev3924/repo-a
+        sid = _skill_id()
+        assert sid
+        # 显式 repo 指向另一托管仓库：tk_ 绑定仓库虽匹配归属仓，但显式上下文不等于归属仓
+        r = client.get(f"/api/skills/by-id/{sid}/files?repo=dev3924/other-repo",
+                       headers=_tk_headers())
+        assert r.status_code == 403, r.text
+        assert "上传者" in r.json()["detail"]["message"]
