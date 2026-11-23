@@ -364,7 +364,51 @@ def parse_skill_frontmatter_from_text(text: str) -> dict:
     return out
 
 
-def _ensure_skill_access(skill_id: int, user: dict) -> tuple:
+def _skill_repo_read_forbidden_detail() -> dict:
+    """Issue #3924：repo 级技能读 403 响应体——补充可执行指引（所需角色/凭据类型/替代通道）。"""
+    return {
+        "code": 403,
+        "message": ("无权访问该技能：该技能为仓库级技能，读取需满足以下条件之一——"
+                    "(1) 技能上传者本人；(2) 对技能所属仓库具备管理/成员身份的凭据"
+                    "（Web 登录 JWT 或 grape_ API Key）；(3) 会话 token（tk_）绑定的仓库与技能归属仓库一致。"
+                    "可在 grape skills detail/files 请求中显式携带 --repo <owner/repo> 仓库上下文重试。"),
+        "required": "仓库管理/成员身份（JWT / grape_ API Key），或上传者本人，或同仓库绑定的 tk_ 会话 token",
+        "hint": "如需公开分发，可将技能上传为官方技能或联系仓库管理员授权",
+    }
+
+
+def _skill_repo_readable(user: dict, owner_id: str, skill_id: int, repo: str = "") -> bool:
+    """Issue #3924：repo 级技能读授权判定（与 upload/list 口径对齐）。
+
+    放行白名单（满足其一）：
+    1. 上传者本人：skill.created_by == 调用方用户 id；
+    2. 仓库管理/成员身份：get_user_repos 含技能归属 repo_key（JWT / API Key 路径）；
+    3. 会话 token（tk_）：绑定仓库与技能归属仓库一致（与 upload 写入口径对齐）。
+    显式 repo 参数参与判定：会话 token 路径下传入时须解析到技能归属仓库（防跨仓探测）；
+    缺省不改变既有判定（向后兼容）。
+    """
+    uid = str(user.get("id") or "")
+    if uid and uid != "0":
+        row = _rt_skills.read_one_any("skill_created_by", (int(skill_id),))
+        if row and (row[0] or "") == uid:
+            return True
+    try:
+        from src.domains.mgmt.user.db import get_user_repos
+        repo_keys = {r["repo_key"] for r in (get_user_repos(user.get("id")) or [])}
+    except Exception:
+        repo_keys = set()
+    if owner_id in repo_keys:
+        return True
+    if user.get("auth_type") == "session_token":
+        tok_repo = user.get("repo_key") or ""
+        if tok_repo and tok_repo == owner_id:
+            if repo:
+                return _resolve_repo_key(repo) == owner_id
+            return True
+    return False
+
+
+def _ensure_skill_access(skill_id: int, user: dict, repo: str = "") -> tuple:
     """校验技能存在与可见性，返回 skill_meta_row（同名/归属口径与 by-id 一致）。"""
     row = _rt_skills.read_one_any("skill_meta_row", (int(skill_id),))
     if not row:
@@ -372,14 +416,8 @@ def _ensure_skill_access(skill_id: int, user: dict) -> tuple:
     scope, owner_id = row[1] or "", row[2] or ""
     if scope == "user" and owner_id != str(user.get("id") or ""):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该技能"})
-    if scope == "repo":
-        try:
-            from src.domains.mgmt.user.db import get_user_repos
-            repo_keys = {r["repo_key"] for r in (get_user_repos(user.get("id")) or [])}
-        except Exception:
-            repo_keys = set()
-        if owner_id not in repo_keys:
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该技能"})
+    if scope == "repo" and not _skill_repo_readable(user, owner_id, int(skill_id), repo):
+        raise HTTPException(status_code=403, detail=_skill_repo_read_forbidden_detail())
     return row
 
 
@@ -968,15 +1006,11 @@ def get_skill_detail_by_id(skill_id: str, user: dict = Depends(get_current_user_
     category_payload = _skill_category_payload(l1_id, l2_id)
     tags = parse_tags(raw_tags, limit=SKILL_MAX_TAGS)
 
-    # 归属校验
+    # 归属校验（Issue #3924：repo 分支与 upload/list 口径对齐，403 含可执行指引）
     if scope == "user" and owner_id != str(user["id"]):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该技能"})
-    if scope == "repo":
-        # 从后端查当前用户托管的仓库列表，校验 skill.owner_id 在列表里
-        from src.domains.mgmt.user.db import get_user_repos
-        user_repo_keys = {r["repo_key"] for r in (get_user_repos(user["id"]) if user.get("id") else [])}
-        if owner_id not in user_repo_keys:
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该技能"})
+    if scope == "repo" and not _skill_repo_readable(user, owner_id, int(skill_id), repo):
+        raise HTTPException(status_code=403, detail=_skill_repo_read_forbidden_detail())
 
     # 扩展字段：liked_by_me + 所属场景
     from src.domains.mgmt.user.db import is_skill_liked, get_skill_scenes
@@ -1085,10 +1119,12 @@ def list_skill_versions(skill_id: int, user: dict = Depends(get_current_user_or_
     ]}
 
 
-@router.get("/by-id/{skill_id}/files", operation_id="skills_files", summary="Skill package file tree", description="Returns the skill package file list with sizes for the detail page resources tab.")
-def list_skill_files(skill_id: int, user: dict = Depends(get_current_user_or_api_key)):
-    """技能包文件清单（D9）。"""
-    row = _ensure_skill_access(skill_id, user)
+@router.get("/by-id/{skill_id}/files", operation_id="skills_files", summary="Skill package file tree", description="Returns the skill package file list with sizes for the detail page resources tab. Issue #3924: optional repo param (owner/repo) supplies the repo context for read authorization, aligned with skills_detail; omitted keeps the existing behavior.")
+def list_skill_files(skill_id: int, user: dict = Depends(get_current_user_or_api_key),
+                     repo: str = ""):
+    """技能包文件清单（D9）。repo 参数可选（Issue #3924）：与 detail 授权口径一致。"""
+    _validate_repo_param(repo)
+    row = _ensure_skill_access(skill_id, user, repo)
     scope = row[1] or ""
     content = ""
     if scope == "official":
