@@ -446,6 +446,32 @@ def _ensure_skill_access(skill_id: int, user: dict, repo: str = "") -> tuple:
     return row
 
 
+def _skill_read_access(scope: str, owner_id: str, skill_id: int, user: dict) -> tuple[bool, str]:
+    """Issue #4018：读授权单一谓词（list 标注与 by-id 族共用，消除谓词分裂）。
+
+    返回 (readable, access)：
+    - official → (True, "official")：公开可读；
+    - user     → 本人 (True, "owner") / 其他 (False, "none")；
+    - repo     → `_skill_repo_readable` 白名单命中 (True, "repo")，否则 (False, "none")
+      ——与 detail/versions/files/related（`_ensure_skill_scope_visible`）同一判定，
+      保证 list 项 readable=True 的 id 在 by-id 族全 2xx、False 全 403，
+      调用方读 list 即可判定可读性，无需试探 detail。
+    注意：本谓词只做「读授权」判定；list 的可见性过滤（哪些技能出现在列表中）
+    仍由 `_skill_scope_conditions` 负责——可见但不可读时由 readable=False 显式标注。
+    """
+    if scope == "official":
+        return True, "official"
+    if scope == "user":
+        if owner_id == str(user.get("id") or ""):
+            return True, "owner"
+        return False, "none"
+    if scope == "repo":
+        if _skill_repo_readable(user, owner_id, int(skill_id)):
+            return True, "repo"
+        return False, "none"
+    return False, "none"
+
+
 def _related_skills(skill_id: int, scope: str, agent_type: str, tags: list[str],
                     user: dict) -> list[dict]:
     """相关技能：同标签优先，无交集降级同 agent_type（D5）。"""
@@ -660,6 +686,7 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
                 "agent_type": r[4] or "",
                 "type": "official" if r[5] == "official" else "repo" if r[5] == "repo" else "user-uploaded",
                 "scope": r[5] or "",
+                "owner_id": r[6] or "",
                 "is_featured": r[7] or 0,
                 "like_count": r[8] or 0,
                 "category_id": cat_id,
@@ -680,6 +707,16 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
             "code": 503,
             "message": "技能列表查询失败（数据库 schema 或查询异常），请查看服务端日志",
         }) from _search_exc
+
+    # Issue #4018：读授权谓词统一——list 项显式标注 access/readable，与 by-id 族
+    # （detail/versions/files/related，_ensure_skill_scope_visible → _skill_repo_readable）
+    # 同一判定。消除「list 200 / detail 族 403」谓词分裂：调用方读 list 即可判定
+    # 可读性，无需试探 detail。可见性过滤（哪些行出现）不变，只追加标注。
+    for s in skills:
+        readable, access = _skill_read_access(s.get("scope") or "", s.get("owner_id") or "",
+                                              int(s["id"]), user)
+        s["readable"] = readable
+        s["access"] = access
 
     # 批量查 liked_by_me
     liked_map = batch_skill_liked(str(user.get("id") or ""), skill_ids) if skill_ids else {}
@@ -1932,15 +1969,22 @@ def _get_sub_skill_zip(skill_id: int, skill_name: str) -> bytes | None:
             "code": 503, "message": "OBS 存储未启用，子技能读取不可用。请检查服务端 OBS 配置后重试。"})
     return get_skill_zip_bytes(object_key)
 
-@router.get("/{skill_id}/sub", operation_id="skills_sub_list", summary="List sub-skills of a skill package", description="Lists a skill package's sub-skills from the references/ directory.")
+@router.get("/{skill_id}/sub", operation_id="skills_sub_list", summary="List sub-skills of a skill package", description="Lists a skill package's sub-skills from the references/ directory. Access matches skills_detail: official public, user=owner, repo=readable by caller (Issue #4018: sub list shares the detail-family read predicate).")
 def list_sub_skills(skill_id: int, user: dict = Depends(get_current_user_or_api_key)):
-    """返回技能包的子技能列表（从 skill_path 的 references/ 目录读取）"""
+    """返回技能包的子技能列表（从 skill_path 的 references/ 目录读取）
+
+    Issue #4018：sub list 可读性与 detail 同谓词（_ensure_skill_access）——
+    修复前本端点无授权校验，无权第三方可枚举他人 repo 技能的子技能目录，
+    与 detail 族口径分裂。现与 detail/versions/files/related 共用判定。
+    """
     from src.kernel.session_manager import db, db_lock
     import re as _re
 
     row = _rt_skills.read_one_any("skill_name_path", (skill_id,))
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    # Issue #4018：与 detail 族同一读授权判定（403 响应含可执行指引）
+    _ensure_skill_access(skill_id, user)
 
     skill_name, skill_path = row[0], row[1] or ""
     from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
@@ -2000,14 +2044,20 @@ def list_sub_skills(skill_id: int, user: dict = Depends(get_current_user_or_api_
 
     return {"skill_name": skill_name, "sub_skills": subs}
 
-@router.get("/{skill_id}/sub/{sub_name}", operation_id="skills_sub_get", summary="Read sub-skill SKILL.md", description="Reads a sub-skill's SKILL.md content.")
+@router.get("/{skill_id}/sub/{sub_name}", operation_id="skills_sub_get", summary="Read sub-skill SKILL.md", description="Reads a sub-skill's SKILL.md content. Access matches skills_detail: official public, user=owner, repo=readable by caller (Issue #4018: shares the detail-family read predicate).")
 def read_sub_skill(skill_id: int, sub_name: str, user: dict = Depends(get_current_user_or_api_key)):
-    """读取技能包子技能的 SKILL.md 内容"""
+    """读取技能包子技能的 SKILL.md 内容
+
+    Issue #4018：与 detail 族同一读授权判定——内容读取比 sub list 更深，
+    不可比 sub list 更宽（否则「list 403 / sub get 200」形成新的分裂）。
+    """
     from src.kernel.session_manager import db, db_lock
 
     row = _rt_skills.read_one_any("skill_name_path", (skill_id,))
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    # Issue #4018：与 detail 族同一读授权判定（403 响应含可执行指引）
+    _ensure_skill_access(skill_id, user)
 
     from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
     _r = resolve_official_skill_path(row[0])
