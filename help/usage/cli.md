@@ -130,6 +130,7 @@ query/path 参数变成 `--<name>`，`requestBody` 变成 `--json '<JSON>'`。
 
 ## 给 Agent 用
 
+- **仓库作用域参数**：`grape skills list --repo "$REPO_FULL_NAME"`。仓库定位统一用 `--repo "owner/repo"`（即 `$REPO_FULL_NAME = "$REPO_OWNER/$REPO_NAME"`），**不提供独立 `--owner`**——owner 由服务端按 repo 与调用方鉴权派生，避免越权与歧义。变量映射：注入的 `REPO_OWNER` = owner、`REPO_NAME` = 仓库名、`REPO_FULL_NAME` = `owner/repo` 全名。
 - **机器可读**：`--json-out` 单行 JSON；失败时退出码非 0，不用解析报错文本。
 - **轮询任务**：`grape tasks wait --task-id 56 --timeout 120 --interval 3`，直到
   `completed` / `failed` / `cancelled` 才返回。

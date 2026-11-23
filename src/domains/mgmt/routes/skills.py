@@ -525,8 +525,8 @@ def _validate_repo_param(repo: str) -> None:
             "message": REPO_PARAM_FORMAT_MESSAGE})
 
 
-@router.get("", operation_id="skills_list", summary="List skills", description="Lists skills: official visible to all, user visible to owner, repo visible to members. Supports scope/agent_type/sub_scene filtering, sort and paging. Issue #1790: repo param format = owner/repo (optional gitcode:/github: provider prefix); bare repo names and other malformed values return 400 with a format hint instead of silently falling back to the official list.")
-def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Query(description="仓库过滤，格式 owner/repo（可带 gitcode:/github: 前缀）；裸仓库名等不合规值返回 400（Issue #1790）")] = "", scope: str = "",                agent_type: str = "", category_id: int = 0,
+@router.get("", operation_id="skills_list", summary="List skills", description="Lists skills: official visible to all, user visible to owner, repo visible to members. Supports scope/agent_type/sub_scene filtering, sort and paging. Issue #1790: repo param format = owner/repo (optional gitcode:/github: provider prefix); bare repo names and other malformed values return 400 with a format hint instead of silently falling back to the official list. Issue #3994: repository scoping uses --repo owner/repo (same as $REPO_FULL_NAME); there is no separate --owner option because owner is derived server-side from the repo and caller auth.")
+def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Query(description="仓库过滤，取值 owner/repo（即 $REPO_FULL_NAME；无独立 --owner，owner 由服务端按 repo 与鉴权派生；可带 gitcode:/github: 前缀）；裸仓库名等不合规值返回 400（Issue #1790）")] = "", scope: str = "",                agent_type: str = "", category_id: int = 0,
                 cat_l1_id: int = 0, cat_l2_id: int = 0,
                 q: str = "", sort: str = "", page: int = 1, page_size: int = 0):
     """返回技能列表：official 所有用户可见；user 本人可见；repo 指定仓库可见。
