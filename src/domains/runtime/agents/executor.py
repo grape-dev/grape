@@ -13,6 +13,7 @@ from .atomcode import AtomCodeBackend
 from .hwcloud import HwcloudBackend
 from .aishell_acp import AishellDshACPBackend
 from .mock_acp import MockACPBackend
+from .codearts_acp import CodeArtsACPBackend
 
 _bwrap_fail_notified = False
 _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
@@ -133,6 +134,13 @@ def _find_hermes_bin(venv_py: str = "", sandbox_mode: bool = False) -> str:
     return "hermes"
 
 
+# discover capability token → (检查器模块, 函数)：CLI 同名防误识别的分派表。
+# 新引擎 = 各自模块里落检查函数 + 本表一行 + descriptor discover.capability 同 token。
+_CAPABILITY_CHECKERS: dict[str, tuple[str, str]] = {
+    "acp": ("src.domains.runtime.agents.aishell_acp", "aishell_dsh_capable"),
+    "codearts_acp": ("src.domains.runtime.agents.codearts_acp", "codearts_acp_capable"),
+}
+
 _BACKENDS = {
     "opencode": OpencodeBackend(),
     "codearts": CodeArtsBackend(),
@@ -143,6 +151,7 @@ _BACKENDS = {
     "hwcloud": HwcloudBackend(),
     "aishell-dsh": AishellDshACPBackend(),
     "mock-acp": MockACPBackend(),
+    "codearts-acp": CodeArtsACPBackend(),
 }
 
 # 运行中的 agent 子进程注册表：供服务停机时统一终止，避免 uvicorn 优雅停机
@@ -467,13 +476,20 @@ def discover_backends() -> list[dict]:
         cli_path = find_cli(info["cli"])
         installed = bool(cli_path)
         # CLI 同名防误识别（2026-11-10 实证）：`aishell` 不是 dsh 发行版的独占名——
-        # 其它 aishell 工具（如 DevSpace 镜像内同名 CLI）同样命中 find_cli。能力判别：
-        # dsh 发行版独有 `acp` 子命令（`acp --help` 输出含 Agent Client Protocol），
-        # 缺该能力的同名 CLI 不是 aishell-dsh 引擎，installed 判 False——避免假引擎行
-        # 注册（服务端 register 会把上报的引擎行点亮 online，假行 = 派单黑洞）。
-        if installed and info.get("capability") == "acp":
-            from src.domains.runtime.agents.aishell_acp import aishell_dsh_capable
-            installed = bool(cli_path) and aishell_dsh_capable(cli_path)
+        # 其它 aishell 工具（如 DevSpace 镜像内同名 CLI）同样命中 find_cli。能力判别走
+        # descriptor discover.capability token → 专项检查器（quirk 实现留在各引擎模块，
+        # 本表只登记 token → (模块, 函数)，不写引擎名分支）：
+        #   "acp"          → aishell_dsh_capable：dsh 发行版独有 `acp` 子命令
+        #   "codearts_acp" → codearts_acp_capable：内部版 codearts 放行 `acp` 子命令
+        #     （公网 26.x BLOCKED_COMMANDS2 封禁 → installed=False，防假引擎行注册——
+        #      服务端 register 会把上报的引擎行点亮 online，假行 = 派单黑洞）
+        _cap = info.get("capability")
+        if installed and _cap:
+            _checker = _CAPABILITY_CHECKERS.get(_cap)
+            if _checker:
+                import importlib
+                _mod = importlib.import_module(_checker[0])
+                installed = bool(cli_path) and getattr(_mod, _checker[1])(cli_path)
         results.append({
             "name": name,
             "installed": installed,

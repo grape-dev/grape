@@ -4842,7 +4842,9 @@ def is_known_engine_name(name: str) -> bool:
         from src.domains.runtime.engine.descriptor import get_registry
         _KNOWN = {c for c, d in get_registry().all().items() if d.get("device_known")}
     except Exception:
-        _KNOWN = {"opencode", "codearts", "hermes", "codex", "cursor", "atomcode"}
+        # 回退表与 descriptor device_known 集同构（drift 守卫 _db_known_source_check
+        # 逐源对账；新增 device_known 引擎须同步本表）
+        _KNOWN = {"opencode", "codearts", "codearts-acp", "hermes", "codex", "cursor", "atomcode"}
     if name in _KNOWN:
         return True
     try:
