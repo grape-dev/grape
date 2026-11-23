@@ -1550,6 +1550,49 @@ def list_issue_comments(owner: str, repo: str, number: int | str,
             "has_more": has_more}
 
 
+@router.get("/{owner}/{repo}/issues/{number}/comments/{comment_id}",
+            operation_id="gitrepo_issues_comments_get",
+            summary="Get single issue comment by id",
+            description="Reads one issue comment by comment id (Issue #4092). Preferred path is "
+                        "the upstream flat endpoint /issues/comments/{id}; when the provider does "
+                        "not expose it (404/405/501) the proxy falls back to walking the issue's "
+                        "comment pages until the id matches — so an id can be located on any "
+                        "provider without string-matching bodies. 404 when the id is not on this "
+                        "issue (message names the id and the issue); permission errors (401/403) "
+                        "are passed through unchanged.")
+def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
+                      user: dict = Depends(get_current_user_or_api_key),
+                      p: str = Depends(_provider)):
+    """Issue #4092：按 comment id 精读单条评论（id 级取证 / 回执去重）。
+
+    ① 扁平单条端点优先（一次调用）；② 平台不支持（404/405/501）→ 回退逐页扫描
+    （与 comments list 同口径，任何 provider 都能按 id 定位）；③ 仍未命中 → 404 带 id。
+    权限类错误（401/403 等）直接透传，不回退成 404。
+    """
+    token = _repo_token(owner, repo, user, p)
+    try:
+        resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/comments/{comment_id}",
+                                           None, p), token)
+    except HTTPException as e:
+        if getattr(e, "status_code", 0) not in (404, 405, 501):
+            raise
+    else:
+        if isinstance(resp, dict) and resp.get("id") is not None:
+            _ids = {str(resp.get("id")), str(resp.get("note_id") or "")}
+            if str(comment_id) in _ids:
+                return resp
+    for item in _fetch_all_issue_comments(owner, repo, number, token, p):
+        if not isinstance(item, dict):
+            continue
+        if str(comment_id) in {str(item.get("id")), str(item.get("note_id") or "")}:
+            return item
+    raise HTTPException(status_code=404, detail={
+        "code": 404,
+        "message": f"Issue #{number} 上不存在 comment id={comment_id}（已回退逐页扫描全部评论）。"
+                   f"核对 id 可用 `grape git-repo issues comments list --owner {owner} "
+                   f"--repo {repo} --number {number} --per_page 100` 逐页遍历定位。"})
+
+
 @router.post("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_create", summary="Create issue comment", description="Creates a comment on an issue (body required).", openapi_extra=_write_idempotency_contract())
 def create_issue_comment(owner: str, repo: str, number: int | str, body: CommentBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
