@@ -12,7 +12,7 @@
 
 | Query | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|:---:|------|
-| `repo` | string | 否 | 仓库（scope 过滤）；取值 `owner/repo`（等价 `$REPO_FULL_NAME`，可带 `gitcode:`/`github:` 前缀）；**无独立 `--owner`**，owner 由服务端按 repo 与鉴权派生（与 upload 段 `owner/repo` 口径一致） |
+| `repo` | string | 否 | 仓库（scope 过滤）；取值 `owner/repo`（`$REPO_FULL_NAME` 为无 provider 前缀形式，另接受可选 `gitcode:`/`github:` 前缀）；**无独立 `--owner`**——owner 已含在 repo 全名中，列表按 repo 过滤、按调用方身份鉴权，不做 owner 派生 |
 | `scope` | string | 否 | official / repo / user（缺省 = 全部；同 scope 维度过滤） |
 | `agent_type` | string | 否 | vod/issue/coding/qa/sre/chat |
 | `sub_scene` | string | 否 | 子场景英文 id（scaffolding/feedback-loop 等） |
