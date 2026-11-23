@@ -1550,6 +1550,16 @@ def list_issue_comments(owner: str, repo: str, number: int | str,
             "has_more": has_more}
 
 
+def _comment_id_candidates(comment: dict) -> "set[str]":
+    """评论对象的可匹配 id 形态（Issue #4092）：上游 id 字段族归一。
+
+    issue comment 的 id 与 webhook `comment.id` 同源（见 outbound_ledger.extract_content_id），
+    另兼容 note_id（gitee 系 Note Hook）/ comment_id 形态，便于按任一同源 id 精读。
+    """
+    return {str(comment.get(k)) for k in ("id", "note_id", "comment_id")
+            if comment.get(k) is not None and str(comment.get(k)) != ""}
+
+
 @router.get("/{owner}/{repo}/issues/{number}/comments/{comment_id}",
             operation_id="gitrepo_issues_comments_get",
             summary="Get single issue comment by id",
@@ -1578,13 +1588,13 @@ def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
             raise
     else:
         if isinstance(resp, dict) and resp.get("id") is not None:
-            _ids = {str(resp.get("id")), str(resp.get("note_id") or "")}
+            _ids = _comment_id_candidates(resp)
             if str(comment_id) in _ids:
                 return resp
     for item in _fetch_all_issue_comments(owner, repo, number, token, p):
         if not isinstance(item, dict):
             continue
-        if str(comment_id) in {str(item.get("id")), str(item.get("note_id") or "")}:
+        if str(comment_id) in _comment_id_candidates(item):
             return item
     raise HTTPException(status_code=404, detail={
         "code": 404,
