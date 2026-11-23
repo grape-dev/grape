@@ -21,6 +21,7 @@
 | `page` / `page_size` | int | 否 | 分页（page_size=0 时不分页返回全量） |
 
 > 扩展字段：`is_featured, like_count, liked_by_me, scene_count, repo_count, scenes, sub_scene, sub_scene_id`。
+> 可读性标注（Issue #4018）：每项含 `readable`（bool）与 `access`（`official`/`owner`/`repo`/`none`）——与 `skills_detail`/`versions`/`files`/`related` 同一读授权谓词：`readable=true` 的 id 在 by-id 族全 2xx，`readable=false` 全 403（含可执行指引），调用方读 list 即可判定，无需试探 detail。
 
 | 出参 | 技能数组（见上过滤规则） |
 | 返回 | 200 |
