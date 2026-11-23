@@ -5750,6 +5750,22 @@ def skill_search(scope=None, user_id="", repo_key="", org_id="", q: str = "",
         return 0, [tuple(r) for r in (c.fetchall() or [])]
 
 
+def skill_created_by_map(skill_ids) -> dict[int, str]:
+    """批量取技能上传者 id（Issue #4018：list 读授权标注用，避免逐行 N+1）。
+
+    与具名查询 `skill_created_by` 同口径（is_active=1）；缺失/非法 id 静默略过，
+    调用方按「未命中」处理即可（授权判定回落到其余白名单档）。
+    """
+    ids = [int(i) for i in (skill_ids or [])]
+    if not ids:
+        return {}
+    placeholders = ",".join("?" * len(ids))
+    with _any_cursor() as c:
+        c.execute(f"SELECT id, created_by FROM skill WHERE is_active=1 AND id IN ({placeholders})",
+                  ids)
+        return {int(r[0]): (r[1] or "") for r in (c.fetchall() or [])}
+
+
 def skill_agent_counts(scope=None, user_id="", repo_key="", org_id="") -> list[tuple]:
     """按 agent_type 的技能计数（顺序固定 vod/issue/coding/qa/sre/chat/其它）。"""
     conds, params = _skill_scope_conditions(scope, user_id, repo_key, org_id)

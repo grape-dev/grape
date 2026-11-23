@@ -6,7 +6,7 @@ import io as _io
 import hashlib, os, tempfile, zipfile, json, shutil, stat as _stat
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Response, Query, Body, Path
-from typing import Annotated
+from typing import Annotated, NamedTuple
 from pydantic import BaseModel
 
 from src.domains.mgmt.user import db as user_db
@@ -387,7 +387,42 @@ def _skill_repo_read_forbidden_detail() -> dict:
 _SESSION_TOKEN_ANON_UID = "0"
 
 
-def _skill_repo_readable(user: dict, owner_id: str, skill_id: int, repo: str = "") -> bool:
+class _SkillReadContext(NamedTuple):
+    """Issue #4018：读授权判定的请求级预取上下文（一次/请求，杜绝逐行 N+1）。
+
+    - uid：调用方用户 id（tk_ 匿名会话为哨兵 `_SESSION_TOKEN_ANON_UID`）；
+    - repo_keys：调用方 user_repos 成员仓库集合（get_user_repos 单次查询）；
+    - session_repo：tk_ 会话 token 绑定的仓库 repo_key；
+    - is_session_token：调用方凭据是否为 tk_ 会话 token。
+    """
+
+    uid: str
+    repo_keys: frozenset
+    session_repo: str
+    is_session_token: bool
+
+
+def _skill_read_context(user: dict) -> _SkillReadContext:
+    """预取读授权上下文（Issue #4018）：get_user_repos/凭据类型每请求只解析一次。
+
+    list 默认全量返回（page_size=0），逐行调用 get_user_repos 会随行数线性放大；
+    批量标注场景由本函数取一次上下文后传入谓词。
+    """
+    uid = str(user.get("id") or "")
+    try:
+        from src.domains.mgmt.user.db import get_user_repos
+        repo_keys = frozenset(r["repo_key"] for r in (get_user_repos(user.get("id")) or []))
+    except Exception:
+        repo_keys = frozenset()
+    from src.api.auth_caps import SESSION_TOKEN, auth_type_of
+    return _SkillReadContext(uid=uid, repo_keys=repo_keys,
+                             session_repo=str(user.get("repo_key") or ""),
+                             is_session_token=auth_type_of(user) == SESSION_TOKEN)
+
+
+def _skill_repo_readable(user: dict, owner_id: str, skill_id: int, repo: str = "",
+                         created_by: str | None = None,
+                         ctx: _SkillReadContext | None = None) -> bool:
     """Issue #3924：repo 级技能读授权判定（与 upload/list 口径对齐）。
 
     放行白名单（满足其一）：
@@ -397,65 +432,39 @@ def _skill_repo_readable(user: dict, owner_id: str, skill_id: int, repo: str = "
     显式 repo 参数参与判定：会话 token 路径下传入时须解析到技能归属仓库（防跨仓探测）；
     缺省不改变既有判定（向后兼容）。repo 参数在 JWT / API Key 路径被忽略——用户级
     凭据的授权锚点是 user_repos 成员关系（档 2），与请求声明的仓库上下文无关。
+
+    `created_by` / `ctx`（Issue #4018）：批量标注时由调用方预取后传入，
+    避免逐行回查 `skill_created_by` 与 `get_user_repos`（list 全量场景 N+1）。
     """
-    uid = str(user.get("id") or "")
-    if uid and uid != _SESSION_TOKEN_ANON_UID:
-        row = _rt_skills.read_one_any("skill_created_by", (int(skill_id),))
-        if row and (row[0] or "") == uid:
+    ctx = ctx or _skill_read_context(user)
+    if ctx.uid and ctx.uid != _SESSION_TOKEN_ANON_UID:
+        cb = created_by
+        if cb is None:
+            row = _rt_skills.read_one_any("skill_created_by", (int(skill_id),))
+            cb = row[0] if row else ""
+        if (cb or "") == ctx.uid:
             return True
-    try:
-        from src.domains.mgmt.user.db import get_user_repos
-        repo_keys = {r["repo_key"] for r in (get_user_repos(user.get("id")) or [])}
-    except Exception:
-        repo_keys = set()
-    if owner_id in repo_keys:
+    if owner_id in ctx.repo_keys:
         return True
-    from src.api.auth_caps import SESSION_TOKEN, auth_type_of
-    if auth_type_of(user) == SESSION_TOKEN:
-        tok_repo = user.get("repo_key") or ""
-        if tok_repo and tok_repo == owner_id:
-            if repo:
-                return _resolve_repo_key(repo) == owner_id
-            return True
+    if ctx.is_session_token and ctx.session_repo and ctx.session_repo == owner_id:
+        if repo:
+            return _resolve_repo_key(repo) == owner_id
+        return True
     return False
 
 
-def _ensure_skill_scope_visible(scope: str, owner_id: str, skill_id: int,
-                                user: dict, repo: str = "") -> None:
-    """Issue #3924：按 scope 统一归属校验（detail 与 files/versions/related/comments 共用）。
-
-    - user：仅本人（owner_id == user.id）；
-    - repo：_skill_repo_readable 白名单，未命中 403 带可执行指引；
-    - official：公开，直接放行。
-    合并自原先 _ensure_skill_access / get_skill_detail_by_id 两处各写一份的
-    `scope == "user"` 归属校验（措辞统一为 user.get("id")，QA 复审 Standards #1）。
-    """
-    if scope == "user" and owner_id != str(user.get("id") or ""):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该技能"})
-    if scope == "repo" and not _skill_repo_readable(user, owner_id, int(skill_id), repo):
-        raise HTTPException(status_code=403, detail=_skill_repo_read_forbidden_detail())
-
-
-def _ensure_skill_access(skill_id: int, user: dict, repo: str = "") -> tuple:
-    """校验技能存在与可见性，返回 skill_meta_row（同名/归属口径与 by-id 一致）。"""
-    row = _rt_skills.read_one_any("skill_meta_row", (int(skill_id),))
-    if not row:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
-    scope, owner_id = row[1] or "", row[2] or ""
-    _ensure_skill_scope_visible(scope, owner_id, int(skill_id), user, repo)
-    return row
-
-
-def _skill_read_access(scope: str, owner_id: str, skill_id: int, user: dict) -> tuple[bool, str]:
+def _skill_read_access(scope: str, owner_id: str, skill_id: int, user: dict,
+                       repo: str = "", created_by: str | None = None,
+                       ctx: _SkillReadContext | None = None) -> tuple[bool, str]:
     """Issue #4018：读授权单一谓词（list 标注与 by-id 族共用，消除谓词分裂）。
 
     返回 (readable, access)：
     - official → (True, "official")：公开可读；
     - user     → 本人 (True, "owner") / 其他 (False, "none")；
-    - repo     → `_skill_repo_readable` 白名单命中 (True, "repo")，否则 (False, "none")
-      ——与 detail/versions/files/related（`_ensure_skill_scope_visible`）同一判定，
-      保证 list 项 readable=True 的 id 在 by-id 族全 2xx、False 全 403，
-      调用方读 list 即可判定可读性，无需试探 detail。
+    - repo     → `_skill_repo_readable` 白名单命中 (True, "repo")，否则 (False, "none")；
+    - 其他/未知/空 scope → (False, "none")（历史脏行不得放行）。
+    `_ensure_skill_scope_visible` 直接消费本谓词结果抛 403——detail 族与 list 的
+    可读性因此同源：list 项 readable=True 的 id 在 by-id 族全 2xx、False 全 403。
     注意：本谓词只做「读授权」判定；list 的可见性过滤（哪些技能出现在列表中）
     仍由 `_skill_scope_conditions` 负责——可见但不可读时由 readable=False 显式标注。
     """
@@ -466,10 +475,44 @@ def _skill_read_access(scope: str, owner_id: str, skill_id: int, user: dict) -> 
             return True, "owner"
         return False, "none"
     if scope == "repo":
-        if _skill_repo_readable(user, owner_id, int(skill_id)):
+        if _skill_repo_readable(user, owner_id, int(skill_id), repo,
+                                created_by=created_by, ctx=ctx):
             return True, "repo"
         return False, "none"
     return False, "none"
+
+
+def _ensure_skill_scope_visible(scope: str, owner_id: str, skill_id: int,
+                                user: dict, repo: str = "") -> None:
+    """Issue #3924/#4018：按 scope 统一归属校验（detail 与 files/versions/related/comments/sub 共用）。
+
+    判定唯一来源 = `_skill_read_access`（Issue #4018 收口：原先此处另写一份
+    scope 映射，且对未知 scope 默认放行，导致「list readable=false / detail 200」
+    的分裂面）。不可读一律 403：
+    - repo 档带可执行指引（#3924）；
+    - 其余档（user 非本人 / 未知或空 scope 脏行）回通用 403 文案。
+    """
+    readable, _access = _skill_read_access(scope, owner_id, int(skill_id), user, repo)
+    if readable:
+        return
+    if scope == "repo":
+        raise HTTPException(status_code=403, detail=_skill_repo_read_forbidden_detail())
+    raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该技能"})
+
+
+def _ensure_skill_access(skill_id: int, user: dict, repo: str = "") -> tuple:
+    """校验技能存在与可见性，返回 skill_meta_row（同名/归属口径与 by-id 一致）。
+
+    sub list / sub get 不接收 repo 参数（Issue #4018 边界说明）：detail 的 `--repo`
+    只在 tk_ 路径追加「解析后须等于归属仓库」收窄，不传等价于不做该附加收窄，
+    因此 sub 端点不会比 detail 更宽（tk_ 绑定仓库≠归属仓库时两处同样 403）。
+    """
+    row = _rt_skills.read_one_any("skill_meta_row", (int(skill_id),))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    scope, owner_id = row[1] or "", row[2] or ""
+    _ensure_skill_scope_visible(scope, owner_id, int(skill_id), user, repo)
+    return row
 
 
 def _related_skills(skill_id: int, scope: str, agent_type: str, tags: list[str],
@@ -655,6 +698,9 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
 
     skills = []
     skill_ids: list[int] = []
+    #: 读授权判定输入 (skill_id, scope, owner_id)——owner_id 仅内部判定用，不对外输出
+    #: （Issue #4018 QA Standards #2：非契约字段，避免文档漂移）。
+    access_inputs: list[tuple[int, str, str]] = []
     # 批量查分类名称（避免 N+1）— 在 db_lock 外查，避免 SQLite cursor 复用冲突。
     # QA（#3648）：schema 缺列/缺表时分类名与分类树降级为空可接受，但禁止
     # 裸 except 静默吞掉（Issue 事故形态之一就是「列表为空且无报错」），
@@ -693,7 +739,6 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
                 "agent_type": r[4] or "",
                 "type": "official" if r[5] == "official" else "repo" if r[5] == "repo" else "user-uploaded",
                 "scope": r[5] or "",
-                "owner_id": r[6] or "",
                 "is_featured": r[7] or 0,
                 "like_count": r[8] or 0,
                 "category_id": cat_id,
@@ -704,6 +749,7 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
                 "tags": parse_tags(raw_tags, limit=SKILL_MAX_TAGS),
             })
             skill_ids.append(r[0])
+            access_inputs.append((int(r[0]), r[5] or "", r[6] or ""))
     except Exception as _search_exc:
         # Issue #3648：schema 故障（如 skill 缺 cat_l1_id）不得伪装成 200 空列表。
         # 记录完整堆栈并显式 5xx；前端/运维能据此定位，而不是被误导成「没有技能」。
@@ -716,12 +762,18 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
         }) from _search_exc
 
     # Issue #4018：读授权谓词统一——list 项显式标注 access/readable，与 by-id 族
-    # （detail/versions/files/related，_ensure_skill_scope_visible → _skill_repo_readable）
+    # （detail/versions/files/related，_ensure_skill_scope_visible → _skill_read_access）
     # 同一判定。消除「list 200 / detail 族 403」谓词分裂：调用方读 list 即可判定
     # 可读性，无需试探 detail。可见性过滤（哪些行出现）不变，只追加标注。
-    for s in skills:
-        readable, access = _skill_read_access(s.get("scope") or "", s.get("owner_id") or "",
-                                              int(s["id"]), user)
+    # 判定所需的 uid/repo_keys 与 repo 行 created_by 均按请求预取一次
+    # （QA Standards #1：list 默认 page_size=0 全量，逐行回查会随行数线性放大）。
+    read_ctx = _skill_read_context(user)
+    repo_skill_ids = [sid for sid, sc, _ow in access_inputs if sc == "repo"]
+    created_by_map = _rt_skills.skill_created_by_map(repo_skill_ids) if repo_skill_ids else {}
+    for s, (sid, sc, ow) in zip(skills, access_inputs):
+        readable, access = _skill_read_access(
+            sc, ow, sid, user, ctx=read_ctx,
+            created_by=created_by_map.get(sid) if sc == "repo" else None)
         s["readable"] = readable
         s["access"] = access
 
@@ -983,7 +1035,7 @@ def download_skill_template():
 @router.get("/by-id/{skill_id}/download", operation_id="skills_download", summary="Download skill ZIP", description="Downloads a skill package zip with a short-lived signed URL; OBS mode returns {url, expires_in}.")
 def download_skill_zip_by_id(skill_id: Annotated[int, Path(description="技能 id（数字，按 id 精确查询，同名多 scope 记录无歧义）")],
                             user: dict = Depends(require_no_session_token),
-                            repo: Annotated[str, Query(description="可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能按该仓库匹配（Issue #3924 口径）；缺省时 repo 级技能对全部可见集返回")] = ""):
+                            repo: Annotated[str, Query(description="可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能仅按「声明的 repo_key 与技能归属仓库相等」匹配（只做归属相等校验，不校验调用方成员/上传者身份；成员/上传者授权口径见 skills_detail，Issue #3924）；缺省时 repo 级技能对全部可见集返回")] = ""):
     """下载技能包 zip（点击时动态签发，见 obs-skill-storage-design.md N8 下载模式）。
 
     按技能 id 精确查询（同名多 scope 记录无歧义）；OBS 模式返回 {url, expires_in}

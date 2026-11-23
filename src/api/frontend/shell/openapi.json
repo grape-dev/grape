@@ -13250,11 +13250,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能按该仓库匹配（Issue #3924 口径）；缺省时 repo 级技能对全部可见集返回",
+              "description": "可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能仅按「声明的 repo_key 与技能归属仓库相等」匹配（只做归属相等校验，不校验调用方成员/上传者身份；成员/上传者授权口径见 skills_detail，Issue #3924）；缺省时 repo 级技能对全部可见集返回",
               "default": "",
               "title": "Repo"
             },
-            "description": "可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能按该仓库匹配（Issue #3924 口径）；缺省时 repo 级技能对全部可见集返回"
+            "description": "可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能仅按「声明的 repo_key 与技能归属仓库相等」匹配（只做归属相等校验，不校验调用方成员/上传者身份；成员/上传者授权口径见 skills_detail，Issue #3924）；缺省时 repo 级技能对全部可见集返回"
           }
         ],
         "responses": {
@@ -35654,6 +35654,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "ee73beca7",
-  "x-generated-at": "2026-11-23T14:35:51.822086+00:00"
+  "x-source-commit": "89011ad31",
+  "x-generated-at": "2026-11-23T14:55:02.194264+00:00"
 }

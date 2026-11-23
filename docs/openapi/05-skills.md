@@ -1,11 +1,13 @@
 # Skills 技能接口（/api/skills）
 
 > 对外公开，认证：`get_current_user_or_api_key`。
-> scope（x-token-scope）：全部 = **user_only**（`grape_` API Key / JWT；`tk_` → 403）。
+> scope（x-token-scope）：多数 = **user_only**（`grape_` API Key / JWT；`tk_` → 403）；
+> `skills_upload`、`skills_list`、`skills_detail` 与子技能三端点（`sub`/`sub get`/`package-sub`）
+> 为 **dual**（会话 token 可调）；其余均为 **user_only**。
 
 ## GET /api/skills — 技能列表
 
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（`grape_` API Key / JWT / 会话 token（`tk_`）均可调；repo 级条目仍按调用方身份判定 `readable`，见下「可读性标注」）
 > CLI：`grape skills list`（operation_id=`skills_list`，命令名 ≠ 路径，见 README「CLI 命令映射」）。
 
 | Query | 参数 | 类型 | 必填 | 说明 |
@@ -19,6 +21,7 @@
 | `page` / `page_size` | int | 否 | 分页（page_size=0 时不分页返回全量） |
 
 > 扩展字段：`is_featured, like_count, liked_by_me, scene_count, repo_count, scenes, sub_scene, sub_scene_id`。
+> 可读性标注（Issue #4018）：每项含 `readable`（bool）与 `access`（`official`/`owner`/`repo`/`none`）——与 `skills_detail`/`versions`/`files`/`related` 同一读授权谓词：`readable=true` 的 id 在 by-id 族全 2xx，`readable=false` 全 403（含可执行指引），调用方读 list 即可判定，无需试探 detail。`owner_id` 等内部判定字段不对外输出。
 
 | 出参 | 技能数组（见上过滤规则） |
 | 返回 | 200 |
@@ -135,15 +138,15 @@
 ---
 
 ## GET /api/skills/{skill_id}/sub — 子技能列表
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token 均可）
 
 ## GET /api/skills/{skill_id}/sub/{sub_name} — 读子技能
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（同左；agent 运行时按需加载子技能）
 
 ## GET /api/skills/package-sub/{pkg_id}/{sub_name} — 包内子技能
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（同左）
 
-> 子技能接口返回 SKILL.md/references 内容，供 agent 运行时按需加载。
+> 读授权（Issue #4018）：sub / sub get 与 `skills_detail` 同一谓词（official 公开 / user 仅本人 / repo 白名单，无权 403 带可执行指引）。两端点不接收 `repo` 查询参数：detail 的 `repo` 只在 `tk_` 路径追加「解析后须等于归属仓库」的额外收窄，不传等价于不做该附加收窄，因此 sub 端点不会比 detail 更宽（`tk_` 绑定仓库 ≠ 归属仓库时两处同样 403）。
 
 ---
 
