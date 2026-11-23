@@ -50,9 +50,10 @@ def client(monkeypatch):
 
 class TestCommentGetById4092:
     def test_flat_endpoint_hit_returns_single_comment(self, monkeypatch, client):
-        """平台支持扁平单条端点 → 一次取回，无需翻页。"""
+        """平台支持扁平单条端点且归属可证明 → 一次取回，无需翻页。"""
         calls: list[str] = []
-        target = {"id": 2002, "body": "target body", "user": {"username": "u"}}
+        target = {"id": 2002, "body": "target body", "user": {"username": "u"},
+                  "issue_url": f"https://gitcode.com/{OWNER}/{REPO}/issues/{NUMBER}"}
 
         def fake_req(provider, method, url, token, payload=None):
             calls.append(url)
@@ -65,6 +66,42 @@ class TestCommentGetById4092:
         assert r.status_code == 200
         assert r.json() == target
         assert len(calls) == 1
+
+    def test_flat_hit_on_other_issue_is_rejected(self, monkeypatch, client):
+        """扁平端点命中同仓其它 Issue 的 comment id → 不采信（仓库范围端点），最终 404。"""
+        store = _comments(30)
+
+        def fake_req(provider, method, url, token, payload=None):
+            if "/issues/comments/" in url:
+                return {"id": 5000, "body": "other issue comment",
+                        "issue_url": f"https://gitcode.com/{OWNER}/{REPO}/issues/9999"}
+            q = _query(url)
+            page, per_page = int(q.get("page", 1)), int(q.get("per_page", 20))
+            return store[(page - 1) * per_page: page * per_page]
+
+        monkeypatch.setattr(gra, "_vcs_req", fake_req)
+        r = client.get(f"{BASE}/5000")
+        assert r.status_code == 404
+        assert "9999" in str(r.json()["detail"])
+
+    def test_flat_hit_without_attribution_needs_issue_scan(self, monkeypatch, client):
+        """扁平端点不返回归属字段 → 以本 Issue 逐页扫描取证（命中即返回）。"""
+        store = _comments(150)
+        calls: list[str] = []
+
+        def fake_req(provider, method, url, token, payload=None):
+            calls.append(url)
+            if "/issues/comments/1120" in url:
+                return {"id": 1120, "body": "c120"}     # 无 issue_url / issue_number
+            q = _query(url)
+            page, per_page = int(q.get("page", 1)), int(q.get("per_page", 20))
+            return store[(page - 1) * per_page: page * per_page]
+
+        monkeypatch.setattr(gra, "_vcs_req", fake_req)
+        r = client.get(f"{BASE}/1120")
+        assert r.status_code == 200
+        assert r.json()["id"] == 1120 and r.json()["body"] == "c120"
+        assert len(calls) >= 2               # 扁平 1 次 + 至少 1 页扫描
 
     def test_falls_back_to_page_scan_when_flat_path_unsupported(self, monkeypatch, client):
         """扁平端点 404（平台不支持）→ 逐页扫描长评论链命中目标 id。"""
@@ -111,3 +148,17 @@ class TestCommentGetById4092:
         monkeypatch.setattr(gra, "_vcs_req", fake_req)
         r = client.get(f"{BASE}/2002")
         assert r.status_code == 403
+
+
+def test_comment_id_matches_outbound_ledger_content_id():
+    """AC4 对齐面：comments get 可匹配的 id 与 events/台账写入侧 extract_content_id 同源。
+
+    出站台账把创建响应的 comment id 记进 events（`issue#N` 派发记录），replay/去重按该 id
+    对账；此处锁定「同一 id 形态」不会因单方面改字段而漂移。
+    """
+    from src.kernel.outbound_ledger import extract_content_id
+
+    comment = {"id": 1120, "comment_id": "1120", "body": "c120"}
+    ledger_id = extract_content_id({"id": 1120}, "issue_comment")
+    assert ledger_id == "1120"
+    assert ledger_id in gra._comment_id_candidates(comment)

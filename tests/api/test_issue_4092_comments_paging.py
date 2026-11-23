@@ -132,3 +132,40 @@ class TestCommentsListPaging4092:
         assert len(calls) <= 2
         assert out["total"] == 20
         assert out["has_more"] is False
+        assert out["truncated"] is False
+
+    def test_full_traversal_over_100_comments(self, monkeypatch, client):
+        """AC4（list 侧）：>100 条评论可翻页遍历至 has_more=false，不重不漏。"""
+        _patch_upstream(monkeypatch, total=250)
+        collected: list[int] = []
+        page = 1
+        while True:
+            out = client.get(f"{BASE}?page={page}&per_page=100").json()
+            assert out["total"] == 250
+            assert out["truncated"] is False
+            collected += [c["id"] for c in out["comments"]]
+            if not out["has_more"]:
+                break
+            page += 1
+        assert page == 3
+        assert collected == [c["id"] for c in _comments(250)]
+        assert len(set(collected)) == len(collected)
+
+    def test_page_cap_sets_truncated_flag(self, monkeypatch, client):
+        """触顶 20 页×100 条 → truncated=true（不再只有一条 log，消费方看得见）。"""
+        _patch_upstream(monkeypatch, total=2500)
+        out = client.get(f"{BASE}?per_page=0").json()
+        assert out["truncated"] is True
+        assert out["total"] == 2000
+        assert out["has_more"] is False        # 已取集合内部无更多，但集合本身可能不完整
+
+    def test_non_array_upstream_reports_502_instead_of_empty(self, monkeypatch, client):
+        """上游返回非数组形态 → 502 显式报错，不静默降级成 total=0。"""
+
+        def fake_req(provider, method, url, token, payload=None):
+            return {"message": "internal upstream error", "code": 500}
+
+        monkeypatch.setattr(gra, "_vcs_req", fake_req)
+        r = client.get(BASE)
+        assert r.status_code == 502
+        assert "非数组" in str(r.json()["detail"])

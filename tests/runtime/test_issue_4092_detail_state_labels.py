@@ -82,3 +82,39 @@ class TestDetailStateLabels4092:
                                   user={"id": 1, "auth_type": "jwt"})
         assert out["state"] == ""
         assert out["labels"] == []
+
+    def test_vcs_fallback_state_none_normalizes_to_empty(self, monkeypatch):
+        """VCS 兜底出口 state=None/labels=None → 归一成 ""/[]（两条出口同一实现）。"""
+        import src.domains.runtime.routes.issues as ri
+        _patch_aggregate(monkeypatch, ri)
+        monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
+        monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
+        monkeypatch.setattr(ri, "_vcs_issue_lookup",
+                            lambda o, r, n, u: {"provider": "gitcode",
+                                                "issue": {"id": 1, "state": None, "labels": None}})
+        out = ri.get_issue_detail("own", "repo4092", "4092",
+                                  user={"id": 1, "auth_type": "jwt"})
+        assert out["source"] == "vcs"
+        assert out["state"] == ""
+        assert out["labels"] == []
+
+    def test_hash_prefix_number_is_normalized_before_lookup(self, monkeypatch):
+        """`--number "#4092"`（路由声明 # 前缀容忍）→ 传给 VCS 的是归一后的 4092。
+
+        回归 QA 复审第 3 项：此前把未归一的 number 直传，上游 `/issues/#4092` 404 →
+        state=""、labels=[] 静默空值。
+        """
+        import src.domains.runtime.routes.issues as ri
+        _patch_aggregate(monkeypatch, ri)
+        seen: list[str] = []
+
+        def fake_lookup(o, r, n, u):
+            seen.append(n)
+            return dict(_STATE_LABELS)
+
+        monkeypatch.setattr(ri, "_vcs_issue_lookup", fake_lookup)
+        out = ri.get_issue_detail("own", "repo4092", "#4092",
+                                  user={"id": 1, "auth_type": "jwt"})
+        assert seen == ["4092"]
+        assert out["state"] == "opened"
+        assert [l["name"] for l in out["labels"]] == ["bug", "P1"]

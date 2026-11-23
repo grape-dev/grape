@@ -3712,7 +3712,7 @@
           "git-repo"
         ],
         "summary": "List issue comments",
-        "description": "Lists comments on an issue. Issue #4092 paging (semantics unified with issues_list/issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20, is clamped to a max of 100 and 0 means explicit full list. The server fetches all upstream pages (per_page=100 each) and slices locally, so `total`/`has_more` reflect the full set — long comment chains are no longer silently truncated. Default response is the envelope {comments, total, page, per_page, has_more}; `shape=array` keeps the legacy top-level array (full list) for one compatibility version. Item order is the upstream default (GitCode/GitHub: creation ascending), so the newest comment is the last item of the last page — stable for 'latest' determination.",
+        "description": "Lists comments on an issue. Issue #4092 paging (semantics unified with issues_list/issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20, is clamped to a max of 100 and 0 means explicit full list. The server fetches all upstream pages (per_page=100 each) and slices locally, so `total`/`has_more` reflect the full set — long comment chains are no longer silently truncated. When upstream paging hits the safety cap (20 pages × 100) the envelope carries `truncated=true` (total/has_more then describe only the fetched subset). Default response is the envelope {comments, total, page, per_page, has_more, truncated}; `shape=array` keeps the legacy top-level array (full list) for one compatibility version. Item order is the upstream default (GitCode/GitHub: creation ascending), so the newest comment is the last item of the last page — stable for 'latest' determination. A non-array upstream shape is reported as 502 (never silently degraded to an empty comment list).",
         "operationId": "gitrepo_issues_comments_list",
         "parameters": [
           {
@@ -3782,11 +3782,11 @@
             "schema": {
               "type": "string",
               "pattern": "^(array|envelope)$",
-              "description": "出参形态：envelope={comments,total,page,per_page,has_more}（默认）；array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）",
+              "description": "出参形态：envelope={comments,total,page,per_page,has_more,truncated}（默认）；array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）",
               "default": "envelope",
               "title": "Shape"
             },
-            "description": "出参形态：envelope={comments,total,page,per_page,has_more}（默认）；array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）"
+            "description": "出参形态：envelope={comments,total,page,per_page,has_more,truncated}（默认）；array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）"
           }
         ],
         "responses": {
@@ -3814,6 +3814,10 @@
                         },
                         "has_more": {
                           "type": "boolean"
+                        },
+                        "truncated": {
+                          "type": "boolean",
+                          "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"
                         }
                       }
                     },
@@ -3989,7 +3993,7 @@
           "git-repo"
         ],
         "summary": "Get single issue comment by id",
-        "description": "Reads one issue comment by comment id (Issue #4092). Preferred path is the upstream flat endpoint /issues/comments/{id}; when the provider does not expose it (404/405/501) the proxy falls back to walking the issue's comment pages until the id matches — so an id can be located on any provider without string-matching bodies. 404 when the id is not on this issue (message names the id and the issue); permission errors (401/403) are passed through unchanged.",
+        "description": "Reads one issue comment by comment id (Issue #4092). Preferred path is the upstream flat endpoint /issues/comments/{id}; that endpoint is repository-scoped, so the result is accepted only when its issue attribution (issue_url tail / issue_number / issue.number) matches {number}. Otherwise (mismatch, or the provider returns no attribution field) the proxy walks this issue's comment pages until the id matches — so an id can be located on any provider without string-matching bodies, and an id belonging to another issue of the same repo is never returned as this issue's comment. 404 when the id is not on this issue (message names the id and the issue; if it belongs to another issue, that number is named); permission errors (401/403) are passed through unchanged. A non-array upstream comment page is reported as 502.",
         "operationId": "gitrepo_issues_comments_get",
         "parameters": [
           {
@@ -35708,7 +35712,10 @@
   },
   "x-changelog": {
     "version": "2.3.0a1",
-    "added": [],
+    "added": [
+      "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}",
+      "/api/issues/{issue_id}/pipeline/trigger"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -35750,6 +35757,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "7bb717795",
-  "x-generated-at": "2026-11-23T19:58:23.105360+00:00"
+  "x-source-commit": "bce10ab99",
+  "x-generated-at": "2026-11-23T20:21:18.848484+00:00"
 }

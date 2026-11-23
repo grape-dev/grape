@@ -325,12 +325,15 @@ git log origin/<branch> --oneline -30
 
   ```json
   {"comments": [{"id": 1, "body": "...", "user": {"username": "x"}, "created_at": "..."}],
-   "total": 137, "page": 1, "per_page": 20, "has_more": true}
+   "total": 137, "page": 1, "per_page": 20, "has_more": true, "truncated": false}
   ```
 
   `total`/`has_more` 反映全量集合（长评论链不再被上游默认窗口静默截断），可一直翻页至
-  `has_more=false`。条目顺序为上游默认序（GitCode/GitHub：创建时间升序），最新评论是最后一页的最后一条。
+  `has_more=false`。`truncated=true` 表示上游翻页触顶安全上限（20 页 × 100 条），此时
+  `total`/`has_more` 只描述已取到的子集——集合可能不完整，按 id 精读请改用 comments get。
+  条目顺序为上游默认序（GitCode/GitHub：创建时间升序），最新评论是最后一页的最后一条。
   兼容期取旧行为用 `--shape array`（顶层数组全量，`jq '.[]'` 直接可用）。
+  上游返回非数组形态（错误包络/契约漂移）→ **502** 显式报错，不静默降级为空评论列表。
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
 
 > **发布前一致性断言（Issue #2225 P1）**：会话任务可确定时，评论目标 Issue 与正文首个
@@ -342,11 +345,15 @@ git log origin/<branch> --oneline -30
 > CLI：`grape git-repo issues comments get --owner {owner} --repo {repo} --number {number} --comment_id {id}`（operation_id=`gitrepo_issues_comments_get`）。
 
 按 comment id 精读单条评论（Issue #4092：id 级取证、回执去重与「事件↔评论」对齐）。
-优先走上游扁平单条端点 `/issues/comments/{id}`；平台不提供（404/405/501）时回退逐页扫描该
-Issue 的评论直到 id 命中，**任何 provider 上都可按 id 定位**，不必正文片段匹配。
+优先走上游扁平单条端点 `/issues/comments/{id}`；该端点是**仓库范围**的，因此仅在返回对象的
+Issue 归属（`issue_url` 尾段 / `issue_number` / 内嵌 `issue.number`）等于路径 `{number}` 时才采信。
+归属不匹配或平台不返回归属字段（以及平台不提供该端点：404/405/501）→ 回退逐页扫描**本 Issue**
+的评论直到 id 命中，**任何 provider 上都可按 id 定位**，且同仓其它 Issue 的 comment id 不会被
+当成本 Issue 的评论返回。
 
 **返回（200）**：单条评论对象（与 list 条目同结构）。
-**错误**：401 / 403（权限类错误原样透传，不回退成 404）/ **404（该 Issue 上不存在该 id，错误文案带 id 与 Issue 号）**。
+**错误**：401 / 403（权限类错误原样透传，不回退成 404）/ **404（该 Issue 上不存在该 id；若扁平端点
+证明该 id 属于同仓另一 Issue，文案点名那个 Issue 号）**。
 
 ---
 
