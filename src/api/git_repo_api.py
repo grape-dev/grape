@@ -1459,11 +1459,95 @@ def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(g
     return resp
 
 
-@router.get("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_list", summary="List issue comments", description="Lists comments on an issue.")
-def list_issue_comments(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
+# Issue #4092：issue comments 分页（与 #2082 milestones 同口径）
+#   上游逐页拉全量（每页 100 夹取，短页终止，安全上限 20 页）→ 本地切页，
+#   因此 total/has_more 反映全量集合，不再被上游默认窗口静默截断。
+_COMMENTS_FETCH_PER_PAGE = 100
+_COMMENTS_FETCH_MAX_PAGES = 20
+
+
+def _comments_envelope_schema() -> dict:
+    """Issue #4092：comments list 出参契约（openapi_extra 合并进默认 200）。
+
+    默认信封 {comments,total,page,per_page,has_more}（与 #2082 milestones 同 D3 决策）；
+    `shape=array` 兼容期保留顶层数组（旧 `jq '.[]'` 消费方零回归）→ oneOf(array, object)。
+    """
+    return {"responses": {"200": {"content": {"application/json": {"schema": {"oneOf": [
+        {"type": "object", "properties": {
+            "comments": {"type": "array", "items": {}},
+            "total": {"type": "integer"},
+            "page": {"type": "integer"},
+            "per_page": {"type": "integer"},
+            "has_more": {"type": "boolean"}}},
+        {"type": "array", "items": {}},
+    ]}}}}}}
+
+
+def _fetch_all_issue_comments(owner: str, repo: str, number: "int | str", token: str,
+                              p: str) -> list:
+    """逐页拉取 issue 全部评论（#4092）：短页终止；上游忽略 page 时立即停止（防死循环）。"""
+    items: list = []
+    prev_page = None
+    for page_no in range(1, _COMMENTS_FETCH_MAX_PAGES + 1):
+        data = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}/comments",
+                                           {"page": page_no,
+                                            "per_page": _COMMENTS_FETCH_PER_PAGE}, p), token)
+        if not isinstance(data, list) or not data:
+            break               # 空体/非 list（异常形态）→ 视为空集合终止（与 labels 归一思路一致）
+        if data == prev_page:
+            break               # 上游忽略 page（恒返回同一页）→ 继续翻页无意义
+        prev_page = data
+        items.extend(data)
+        if len(data) < _COMMENTS_FETCH_PER_PAGE:
+            break
+    else:
+        log.warning(f"gitrepo_issues_comments_list: upstream fetch hit page cap "
+                    f"({_COMMENTS_FETCH_MAX_PAGES}) for {owner}/{repo}#{number}")
+    return items
+
+
+@router.get("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_list",
+            summary="List issue comments",
+            description="Lists comments on an issue. "
+                        "Issue #4092 paging (semantics unified with issues_list/issues_mine/"
+                        "gitrepo_milestones): page is 1-based; per_page defaults to 20, is clamped "
+                        "to a max of 100 and 0 means explicit full list. The server fetches all "
+                        "upstream pages (per_page=100 each) and slices locally, so `total`/"
+                        "`has_more` reflect the full set — long comment chains are no longer "
+                        "silently truncated. Default response is the envelope {comments, total, "
+                        "page, per_page, has_more}; `shape=array` keeps the legacy top-level array "
+                        "(full list) for one compatibility version. Item order is the upstream "
+                        "default (GitCode/GitHub: creation ascending), so the newest comment is the "
+                        "last item of the last page — stable for 'latest' determination.",
+            openapi_extra=_comments_envelope_schema())
+def list_issue_comments(owner: str, repo: str, number: int | str,
+                        page: int = Query(1, ge=1, description="页码（1-based）"),
+                        per_page: int = Query(20, ge=0,
+                                              description="每页条数；默认 20；0=显式全量；上限 100，超限夹取"),
+                        shape: str = Query("envelope", pattern="^(array|envelope)$",
+                                           description="出参形态：envelope={comments,total,page,per_page,has_more}（默认）；"
+                                                       "array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）"),
+                        user: dict = Depends(get_current_user_or_api_key),
                         p: str = Depends(_provider)):
-    return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
-                    _repo_token(owner, repo, user, p))
+    """Issue #4092：issue 评论分页（终结「单次固定 20 条且无 total」的定位困难）。
+
+    - 上游逐页拉全量 → total/has_more 基于全量集合（不静默截断）
+    - per_page=0 → 显式全量（逃生口）；超 100 夹取 100（不 400，防流水线中断）
+    - shape=array → 顶层数组全量（兼容期，既有 `jq '.[]'` 消费方零回归）
+    """
+    items = _fetch_all_issue_comments(owner, repo, number,
+                                      _repo_token(owner, repo, user, p), p)
+    if shape == "array":
+        return items
+    page = max(1, int(page))
+    per_page = max(0, min(int(per_page), _COMMENTS_FETCH_PER_PAGE))
+    total = len(items)
+    if per_page <= 0:
+        return {"comments": items, "total": total, "page": 1, "per_page": 0, "has_more": False}
+    window = items[(page - 1) * per_page: page * per_page]
+    has_more = (page - 1) * per_page + len(window) < total
+    return {"comments": window, "total": total, "page": page, "per_page": per_page,
+            "has_more": has_more}
 
 
 @router.post("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_create", summary="Create issue comment", description="Creates a comment on an issue (body required).", openapi_extra=_write_idempotency_contract())
