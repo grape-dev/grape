@@ -2693,6 +2693,7 @@ _ANY_QUERIES: dict[str, str] = {
     "skill_meta_row": (
         "SELECT skill_name, scope, owner_id, agent_type, category_id, "
         "cat_l1_id, cat_l2_id, tags FROM skill WHERE id=? AND is_active=1"),
+    "skill_created_by": "SELECT created_by FROM skill WHERE id=? AND is_active=1",
     "skill_name_path": "SELECT skill_name, skill_path FROM skill WHERE id=? AND is_active=1",
     "skill_repo_full_row": (
         "SELECT id, skill_name, agent_type, description, scope, owner_id, file_path, category_id "
