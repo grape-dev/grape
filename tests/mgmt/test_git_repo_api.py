@@ -199,7 +199,7 @@ def test_issues_crud_mapping(gitcode_calls, _client):
     assert _get(client, f"{base}/issues/7").status_code == 200
     assert gitcode_calls[-1]["url"].endswith("/issues/7")
 
-    r = client.patch(f"{base}/issues/7", json={"state": "close", "labels": "bug"})
+    r = client.patch(f"{base}/issues/7", json={"state": "close", "labels": ["bug"]})
     assert r.status_code == 200
     last = gitcode_calls[-1]
     assert last["method"] == "PATCH" and last["body"]["state"] == "close" and last["body"]["labels"] == "bug"
