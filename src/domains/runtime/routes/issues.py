@@ -2854,6 +2854,14 @@ def get_issue_detail(owner: str, repo: str, number: str,
             else:
                 _evs = _g2.get(num) or []
                 _events_read_error = False
+            if _evs:
+                # Issue #4162（QA 低）：兜底回填了本地 events，pipeline 就必须由
+                # 同一批事件重构（segments/status/seq_source=live 全部对齐），
+                # 否则同一响应内 events_count>0 与空 pipeline/status=unknown 自相矛盾。
+                _pipe = _pipeline_from_events(repo_keys[0], num, _evs)
+            else:
+                _pipe = {"issue": {"number": _native_issue_number(number)}, "summary": "",
+                         "status": "unknown", "segments": []}
             _ret = {
                 "number": _native_issue_number(number),
                 "issue_id": None,
@@ -2869,7 +2877,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
                 "events_count": len(_evs),
                 "latest_event": (_evs[-1] if _evs else None),
                 "events": _evs,
-                "pipeline": {"issue": {"number": _native_issue_number(number)}, "summary": "", "status": "unknown", "segments": []},
+                "pipeline": _pipe,
                 "source": "vcs",
                 "vcs_provider": _vcs.get("provider", ""),
                 "vcs_id": _vi.get("id"),
