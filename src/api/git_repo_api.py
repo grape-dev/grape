@@ -1266,6 +1266,22 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     # Issue #2225：发布前一致性断言——目标 Issue / 正文主语与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation=f"issues update #{number}", target_issue=number,
                           body=_body)
+    # Issue #4318：更新前读回当前 body——回填原文（与现值一致）时跳过 body 字段，
+    # 只提交元数据，避免整体覆盖语义下水印 `<!-- grape-auto-comment -->` 逐次叠加。
+    _pre_issue = None
+    if _body:
+        try:
+            _pre_issue = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, p),
+                                  _repo_token(owner, repo, user, p))
+        except HTTPException:
+            raise
+        except Exception as _e:
+            # 读回失败不阻断正常写入：无法判定一致性时按提交 body 处理（幂等标记兜底）。
+            log.warning(f"issue body readback (update_issue #{number}) failed: {_e}")
+            _pre_issue = None
+        if isinstance(_pre_issue, dict) and _pre_issue.get("body") == _body:
+            _body = ""
+    # 标记追加幂等：精确匹配完整标记串，body 已含则不再追加（Issue #4318）。
     if _body and "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
     # Issue #707：state 非法值前置校验 + 归一——本地 400 文案指向契约字段 `state`
@@ -1325,18 +1341,19 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     # 服务端自动补 repo，title 缺失时先 GET 回取当前值回填，调用方无感。
     # Issue #1005：milestone 请求也会 GET 一次 issue（供回滚基准），与 title 回取合并为同一次。
     _owner_path = _pflag(p, "ISSUE_UPDATE_OWNER_PATH")
-    _pre_issue = None
     if _owner_path and (_want_milestone or "title" not in payload):
         payload.setdefault("repo", repo if _pflag(p, "ISSUE_BODY_REPO_BARE") else f"{owner}/{repo}")
-        try:
-            _pre_issue = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, p),
-                                  _repo_token(owner, repo, user, p))
-        except HTTPException:
-            raise
-        except Exception as _e:
-            raise HTTPException(status_code=502, detail={
-                "code": 502,
-                "message": f"{p} PATCH 必填 title 回取失败（update_issue #{number}）：{_e}"})
+        if _pre_issue is None:
+            # Issue #4318：body 读回（上方）已取到现值时复用，避免重复 GET。
+            try:
+                _pre_issue = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, p),
+                                      _repo_token(owner, repo, user, p))
+            except HTTPException:
+                raise
+            except Exception as _e:
+                raise HTTPException(status_code=502, detail={
+                    "code": 502,
+                    "message": f"{p} PATCH 必填 title 回取失败（update_issue #{number}）：{_e}"})
         if "title" not in payload:
             _title = str(_pre_issue.get("title") or "").strip() if isinstance(_pre_issue, dict) else ""
             if not _title:
