@@ -375,7 +375,14 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> d
     _num_clause = ""
     _num_params: list = []
     if numbers:
-        _iids = [f"#{n}" for n in numbers]
+        # Issue #4162：收窄查询兼容 #N 与历史裸 N 两形态——与全量路径
+        # _num_from_issue_id 归一口径一致，避免重查/兜底回填漏计裸形态行
+        # （#pr_ 伪 ID 不受影响：'#pr_n' 不等于 '#n'/'n'）
+        _iids = []
+        for _n in numbers:
+            _iids.append(f"#{_n}")
+            if str(_n).isdigit():
+                _iids.append(str(_n))
         _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
         _num_params = _iids
     _read_failed = False
