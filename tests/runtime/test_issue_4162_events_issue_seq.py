@@ -177,6 +177,7 @@ class TestEventsListIssueFilter:
         d = r.json()
         assert d["total"] == 0
         assert d["events"] == []
+        assert d["seq_scope"] == "live"
 
     def test_issue_hash_zero_returns_empty(self, _seed_events):
         r = client.get(LIST_URL, params={"issue": "#0"}, headers=_headers)

@@ -3047,12 +3047,13 @@ def flow_reset(seq: int, body: FlowResetBody, request: Request):
     return {"ok": True, "stage": to_stage, "cancelled": cancelled}
 
 
-@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. When `issue` and `status` are both given they are ANDed; COUNT uses the same filter as the list.")
+@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).")
 def list_events(owner: str, repo: str,
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=100),
                       status: str = Query("", pattern="^(pending|running|completed|failed)?$"),
                       issue: str | None = Query(None, description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; `#pr_<n>` passthrough; empty or `#0` returns an empty result"),
+                      seq: int | None = Query(None, ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored"),
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
     repo_key = to_repo_key(f"{owner}/{repo}")
@@ -3090,13 +3091,19 @@ def list_events(owner: str, repo: str,
         if _norm:
             _norm = "#" + _norm
         if _norm in ("", "#0"):
-            return {"events": [], "total": 0, "page": page, "page_size": page_size}
+            return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
         _issue_ids = [_norm]
         _bare = _norm[1:]
         if _bare.isdigit():
             _issue_ids.append(_bare)
         where_clauses.append(f"e.issue_id IN ({','.join('?' * len(_issue_ids))})")
         params.extend(_issue_ids)
+    # Issue #4162：可选 seq 过滤——按 e.seq 精确匹配（0/1 命中）。
+    # 授权收敛：e.repo_key IN (...) 候选集条件恒在前面，seq 只在授权集合内收窄，
+    # 不构成跨仓库越权读取；与 issue 同时给出时按 AND 组合（不一致 → 空结果）。
+    if seq is not None:
+        where_clauses.append("e.seq=?")
+        params.append(seq)
 
     where_sql = " AND ".join(where_clauses)
 
@@ -3106,7 +3113,9 @@ def list_events(owner: str, repo: str,
             c.execute(f"SELECT COUNT(*) FROM events e WHERE {where_sql}", params)
             total = c.fetchone()[0]
 
-            offset = (page - 1) * page_size
+            # Issue #4162：seq 精确取回（0/1 命中）时跳过分页偏移——
+            # ?seq=S&page=2 仍应取到该事件，而不是被 offset 推空
+            offset = 0 if seq is not None else (page - 1) * page_size
             # Issue #476：列表补 result / issue_id / task_id（LEFT JOIN 取最新 task）
             # result 摘要由前端截断展示；task_id 为空表示未关联任务（仍可跳 Issue）
             c.execute(
@@ -3123,9 +3132,11 @@ def list_events(owner: str, repo: str,
                 for r in c.fetchall()
             ]
         except Exception:
-            return {"events": [], "total": 0, "page": page, "page_size": page_size}
+            return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
 
-    return {"events": events, "total": total, "page": page, "page_size": page_size}
+    # Issue #4162：seq 作用域显式标注——本视图 seq 为本部署 events 表全局单调序号
+    # （跨实例/跨环境不保证相同）；archive 序列另属一个域（seq_source=archive）
+    return {"events": events, "total": total, "page": page, "page_size": page_size, "seq_scope": "live"}
 
 
 # ===== Issue #596 P1：B 进程操作端点子路由（ops_router） =====
