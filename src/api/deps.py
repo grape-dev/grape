@@ -40,6 +40,27 @@ TOKEN_TYPE_WEBHOOK = "webhook"
 
 TOKEN_TYPE_ADMIN = "admin"
 
+# Issue #4224：受限管理员（初始/默认口令未改）豁免名单——只有改密接口（状态接口
+# `/api/admin/status` 本就公开无鉴权，一并列入作纵深防御）。
+# 其余管理路由一律 403 PASSWORD_CHANGE_REQUIRED。
+_ADMIN_SCOPE_EXEMPT: frozenset[tuple[str, str]] = frozenset({
+    ("POST", "/api/admin/change-password"),
+    ("GET", "/api/admin/status"),
+})
+
+
+def _admin_scope_exempt(request) -> bool:
+    """当前请求是否命中受限管理员豁免名单（方法 + 路径归一比对）。"""
+    if request is None:
+        return False
+    try:
+        path = (getattr(getattr(request, "url", None), "path", "") or "").rstrip("/") or "/"
+        method = (getattr(request, "method", "") or "").upper()
+    except Exception:
+        return False
+    return (method, path) in _ADMIN_SCOPE_EXEMPT
+
+
 # 用户活跃状态追踪——内存缓冲，定时批量 flush
 _pending_active: set = set()
 
@@ -296,11 +317,14 @@ def get_user_or_none(request: Request) -> dict | None:
     except HTTPException:
         return None
 
-def require_admin(authorization: str = Header(None)) -> dict:
+
+def require_admin(request: Request = None, authorization: str = Header(None)) -> dict:
     """管理后台鉴权：JWT access token 且 role=admin，token_version 与 admin_accounts 一致。
 
     - 普通用户 JWT（role 为空或非 admin）→ 403
     - 校验失败 → 401
+    - Issue #4224：初始/默认口令未改密（token scope 受限）→ 仅改密接口放行，其余
+      管理接口 403 PASSWORD_CHANGE_REQUIRED（前端据此强制跳改密）。
     """
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "NOT_LOGGED_IN", "message": "Not logged in"})
@@ -320,7 +344,18 @@ def require_admin(authorization: str = Header(None)) -> dict:
     db_ver = get_admin_token_version(uid)
     if token_ver != db_ver:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_REVOKED", "message": "Session revoked"})
-    return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_ADMIN}
+    # Issue #4224：受限作用域闸门——放在版本校验之后（失效版本先 401，不暴露作用域语义）。
+    # claim 缺省 = 全权（旧 token / 已改密环境零回归）；受限态仅豁免名单内路由。
+    from src.api.jwt_utils import is_restricted_admin_scope
+    scope = payload.get("scope", "")
+    if is_restricted_admin_scope(scope) and not _admin_scope_exempt(request):
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "error_code": "PASSWORD_CHANGE_REQUIRED",
+            "message": "Password change required: initial/default admin password is still in use / 须先修改初始密码后才能访问管理接口",
+        })
+    return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_ADMIN,
+            "scope": scope}
 
 
 def get_current_user_or_api_key_or_admin(request: Request) -> dict:
