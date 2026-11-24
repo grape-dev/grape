@@ -326,6 +326,7 @@ EXPECTED_PUBLIC = {
     "repos_create": ("post", "/api/repos/create"),
     "repos_deploy_url": ("get", "/api/repos/deploy-url/{owner}/{repo_name}"),
     "repos_deploy_url_set": ("put", "/api/repos/deploy-url"),
+    "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
     "repos_git_credential": ("get", "/api/repos/{owner}/{repo}/git-credential"),
     "repos_host": ("post", "/api/repos/host"),
     "repos_managed": ("get", "/api/repos/managed"),

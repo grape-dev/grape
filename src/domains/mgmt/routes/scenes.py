@@ -3070,6 +3070,25 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     if not cfg:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{body.scene_id}' 不存在"})
 
+    # 场景标识静默回退防护（grape-kit 测试报告 P4）：get_pipeline_config 在 scene_id
+    # 未命中时回落到 pipelines.json 的 default，并把 fallback=True 标在结果里。
+    # 写路径（apply）绝不能接受这个回落：传 market 数字 id / 拼错的名字，会以 200
+    # 「场景 '通用开发' 已应用」把 default 的节点技能与引擎绑定写进仓库——用户以为
+    # 切了 A 场景，实际被改成 default，且响应体没有任何提示。这里直接 404，并把
+    # 本仓库可用的 scene_id 一并返回，让调用方一次拿到正确标识。
+    if cfg.get("fallback"):
+        from src.api.pipeline_config import get_scenes
+        try:
+            _valid = [s.get("id", "") for s in get_scenes(repo_key=repo_key)]
+        except Exception:
+            _valid = []
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": (f"场景 '{body.scene_id}' 不存在（未做静默回退：传市场数字 id 或错名"
+                        f"不会被当成 default 应用）"),
+            "scene_ids": _valid,
+        })
+
     nodes = cfg.get("nodes", [])
     if not nodes:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "场景无 Agent 节点配置"})
