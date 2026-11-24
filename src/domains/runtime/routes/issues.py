@@ -400,7 +400,10 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> d
         if not n:
             continue
         item = {
-            "seq": r[0], "event_type": r[2], "agent_type": r[3] or "",
+            # Issue #4162：seq 来源标注——issues 视图 events 条目读自 events 表（live 域），
+            # 与 events list/detail 同一序列；archive pipeline 的 seq 另属一个域（archive）
+            "seq": r[0], "seq_source": "live",
+            "event_type": r[2], "agent_type": r[3] or "",
             "title": r[4] or r[2], "actor": r[5] or "",
             "summary": r[6] or r[4] or r[2],
             "status": r[7], "created_at": normalize_event_time(r[8]),
@@ -623,7 +626,9 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
             for seg in arch.get("pipeline", []):
                 op = seg.get("output", {}) or {}
                 segments.append({
-                    "seq": seg.get("seq"),
+                    # Issue #4162：档案段 seq 属 archive 序列域——不得与本地 events.seq
+                    # （live 域，见 events list/detail 与 issues events 条目标注）混淆
+                    "seq": seg.get("seq"), "seq_source": "archive",
                     "agent": seg.get("agent", ""),
                     "event_type": seg.get("event_type", ""),
                     "status": seg.get("status", ""),
@@ -652,7 +657,9 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
     segments = []
     for ev in events:
         seg = {
-            "seq": ev["seq"], "agent": ev.get("agent_type", ""),
+            # Issue #4162：本地 events 表重构段（live 域，与 issues events 条目同序列）
+            "seq": ev["seq"], "seq_source": "live",
+            "agent": ev.get("agent_type", ""),
             "event_type": ev.get("event_type", ""),
             "status": ev.get("status", ""),
             "created_at": ev.get("created_at", ""),

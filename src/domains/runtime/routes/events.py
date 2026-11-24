@@ -238,6 +238,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
 
     result = {
         "seq": row[0],
+        # Issue #4162：seq 作用域标注——本视图 seq 为本部署 events 表全局单调序号
+        # （与 events list 同源，跨实例/跨环境不保证相同；archive 序列另属一个域）
+        "seq_scope": "live",
         "repo_key": row[1] or "",
         "issue_id": row[2],
         "event_type": row[3],
@@ -3086,7 +3089,8 @@ def list_events(owner: str, repo: str,
     # Issue #4162：可选 issue 过滤——n/#n/##n 归一化为 #n 后按 e.issue_id 精确匹配；
     # #pr_<n> 形态原样透传；空或 #0 直接返回空结果（显式过滤意图，不回退全量）。
     # 兼容存储侧 #N 与历史裸 N 两形态（与 issues 视图 _group_events_by_issue 计数同口径）。
-    if issue is not None:
+    # isinstance 判据：兼容直接函数调用（默认值为 Query FieldInfo 对象而非 None）
+    if isinstance(issue, str):
         _norm = issue.strip().lstrip("#")
         if _norm:
             _norm = "#" + _norm
@@ -3101,7 +3105,8 @@ def list_events(owner: str, repo: str,
     # Issue #4162：可选 seq 过滤——按 e.seq 精确匹配（0/1 命中）。
     # 授权收敛：e.repo_key IN (...) 候选集条件恒在前面，seq 只在授权集合内收窄，
     # 不构成跨仓库越权读取；与 issue 同时给出时按 AND 组合（不一致 → 空结果）。
-    if seq is not None:
+    # isinstance 判据：同上（直接函数调用时默认值为 Query FieldInfo 对象）
+    if isinstance(seq, int):
         where_clauses.append("e.seq=?")
         params.append(seq)
 
@@ -3115,7 +3120,7 @@ def list_events(owner: str, repo: str,
 
             # Issue #4162：seq 精确取回（0/1 命中）时跳过分页偏移——
             # ?seq=S&page=2 仍应取到该事件，而不是被 offset 推空
-            offset = 0 if seq is not None else (page - 1) * page_size
+            offset = 0 if isinstance(seq, int) else (page - 1) * page_size
             # Issue #476：列表补 result / issue_id / task_id（LEFT JOIN 取最新 task）
             # result 摘要由前端截断展示；task_id 为空表示未关联任务（仍可跳 Issue）
             c.execute(
