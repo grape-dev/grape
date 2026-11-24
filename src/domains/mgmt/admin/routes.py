@@ -99,18 +99,24 @@ def admin_login(body: AdminLoginBody, response: Response, request: Request):
                   detail={"identifier": body.username.strip()})
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "INVALID_CREDENTIALS", "message": "Invalid username or password"})
     login_throttle.clear_failures(_identifier, _ip)
-    from src.kernel.auth_sdk.jwt_utils import create_access_token, create_refresh_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token, create_refresh_token, ADMIN_SCOPE_PWD_CHANGE
+    from src.domains.mgmt.user.db import get_meta_value
+    # Issue #4224：初始/默认口令未改密 → 只签发受限 token（仅可改密），
+    # 服务端强制先改密，pwd_initial 不再只是前端提示。
+    pwd_initial = get_meta_value("admin_pwd_initial") == "1"
+    _scope = ADMIN_SCOPE_PWD_CHANGE if pwd_initial else ""
     access_token = create_access_token(admin["id"], admin["username"],
-                                       admin["token_version"], role="admin")
+                                       admin["token_version"], role="admin",
+                                       scope=_scope)
     refresh_token = create_refresh_token(admin["id"], admin["username"],
-                                         admin["token_version"], role="admin")
+                                         admin["token_version"], role="admin",
+                                         scope=_scope)
     _set_refresh_cookie(response, refresh_token)
     admin_db.touch_admin_login(admin["id"])
-    from src.domains.mgmt.user.db import get_meta_value
     return {
         "token": access_token,
         "user": {"id": admin["id"], "username": admin["username"]},
-        "pwd_initial": get_meta_value("admin_pwd_initial") == "1",
+        "pwd_initial": pwd_initial,
     }
 
 
@@ -122,7 +128,9 @@ def admin_refresh(request: Request, response: Response):
     refresh = request.cookies.get(_COOKIE_NAME, "")
     if not refresh:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "MISSING_REFRESH_TOKEN", "message": "Missing refresh_token"})
-    from src.kernel.auth_sdk.jwt_utils import verify_refresh_token, create_access_token, create_refresh_token
+    from src.kernel.auth_sdk.jwt_utils import (verify_refresh_token, create_access_token,
+                                               create_refresh_token, ADMIN_SCOPE_PWD_CHANGE,
+                                               is_restricted_admin_scope)
     payload = verify_refresh_token(refresh)
     if not payload or payload.get("role") != "admin":
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "REFRESH_TOKEN_INVALID", "message": "refresh_token expired or invalid"})
@@ -132,10 +140,17 @@ def admin_refresh(request: Request, response: Response):
     db_ver = admin_db.get_admin_token_version(uid)
     if token_ver != db_ver:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_EXPIRED", "message": "Session expired"})
-    new_access = create_access_token(uid, username, db_ver, role="admin")
+    # Issue #4224：受限作用域必须随轮换继续携带——否则「受限 token → /refresh → 全权 token」
+    # 构成绕过路径。双重判定：旧 refresh token 已受限 OR meta 仍标记初始口令，任一成立即受限
+    # （改密后 meta=0 且 token_version+1，旧 refresh 版本失配，状态自然自愈）。
+    from src.domains.mgmt.user.db import get_meta_value
+    _restricted = (is_restricted_admin_scope(payload.get("scope"))
+                   or get_meta_value("admin_pwd_initial") == "1")
+    _scope = ADMIN_SCOPE_PWD_CHANGE if _restricted else ""
+    new_access = create_access_token(uid, username, db_ver, role="admin", scope=_scope)
     new_refresh = create_refresh_token(uid, username, db_ver,
                                        max_exp=int(payload.get("max_exp", 0)),
-                                       role="admin")
+                                       role="admin", scope=_scope)
     _set_refresh_cookie(response, new_refresh)
     return {"token": new_access}
 
