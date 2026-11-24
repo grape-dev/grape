@@ -7,7 +7,8 @@ Seam（公开接口）：
 - `GET /api/issues/{owner}/{repo}/{number}/events`（issues_events）：total 与
   detail events_count 同口径；读失败收窄重查；仍失败 → read_error 可区分。
 
-单元 seam：_group_events_by_issue 读失败返回 sentinel（{"__read_error__": []}）。
+单元 seam：_group_events_by_issue 读失败返回 IssueEventGroups(read_failed=True)
+（QA P2-2 起不用 magic key；普通 dict 一律视为读成功）。
 """
 import os
 import sys
@@ -137,7 +138,10 @@ def _seed():
 DETAIL_URL = f"/api/issues/{OWNER}/{REPO}/{NUM}"
 EVENTS_URL = f"{DETAIL_URL}/events"
 
-SENTINEL = {"__read_error__": []}
+def _read_failed_groups():
+    """读失败返回值（显式属性契约，QA P2-2）。"""
+    import src.domains.runtime.routes.issues as _issues_mod
+    return _issues_mod.IssueEventGroups({}, read_failed=True)
 
 
 class TestNormalConsistency:
@@ -180,7 +184,7 @@ class TestIssuesEventsViewReadError:
         def flaky(repo_keys, numbers=None):
             calls["n"] += 1
             if calls["n"] == 1:
-                return dict(SENTINEL)
+                return _read_failed_groups()
             return real(repo_keys, numbers=numbers)
 
         monkeypatch.setattr(issues_mod, "_group_events_by_issue", flaky)
@@ -195,7 +199,7 @@ class TestIssuesEventsViewReadError:
         import src.domains.runtime.routes.issues as issues_mod
 
         def always_fail(repo_keys, numbers=None):
-            return dict(SENTINEL)
+            return _read_failed_groups()
 
         monkeypatch.setattr(issues_mod, "_group_events_by_issue", always_fail)
         _insert_issue_card(NUM)
@@ -216,7 +220,7 @@ class TestIssueDetailVcsFallback:
         def flaky(repo_keys, numbers=None):
             calls["n"] += 1
             if calls["n"] <= 2:
-                return dict(SENTINEL)
+                return _read_failed_groups()
             return real(repo_keys, numbers=numbers)
 
         monkeypatch.setattr(issues_mod, "_group_events_by_issue", flaky)
@@ -260,7 +264,7 @@ class TestIssueDetailVcsFallback:
         import src.domains.runtime.routes.issues as issues_mod
 
         def always_fail(repo_keys, numbers=None):
-            return dict(SENTINEL)
+            return _read_failed_groups()
 
         monkeypatch.setattr(issues_mod, "_group_events_by_issue", always_fail)
         _insert_issue_card(NUM)
@@ -271,6 +275,38 @@ class TestIssueDetailVcsFallback:
         assert d["events"] == []
         assert d["events_read_error"] is True
 
+    def test_vcs_fallback_pipeline_matches_backfilled_events(self, _seed, monkeypatch):
+        """QA（低）兜底回填 events 后 pipeline 不得仍为空 segments/status=unknown：
+        events_count=2 却给空 pipeline 是同一响应内自相矛盾。"""
+        import src.domains.runtime.routes.issues as issues_mod
+        real = issues_mod._group_events_by_issue
+        calls = {"n": 0}
+
+        def flaky(repo_keys, numbers=None):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return _read_failed_groups()
+            return real(repo_keys, numbers=numbers)
+
+        monkeypatch.setattr(issues_mod, "_group_events_by_issue", flaky)
+        monkeypatch.setattr(
+            issues_mod, "_vcs_issue_lookup",
+            lambda owner, repo, number, user: {
+                "provider": "gitcode",
+                "issue": {"id": 777010, "number": int(NUM), "title": f"vcs issue {NUM}",
+                          "state": "open", "assignee": "", "user": {"login": "someone"}},
+            })
+        r = client.get(DETAIL_URL, headers=_headers)
+        assert r.status_code == 200
+        d = r.json()
+        assert d["source"] == "vcs"
+        assert d["events_count"] == 2
+        # 回填的 events 与 pipeline 必须同源一致（live 域 seq_source）
+        assert len(d["pipeline"]["segments"]) == 2
+        assert d["pipeline"]["status"] != "unknown"
+        assert all(seg.get("seq_source") == "live" for seg in d["pipeline"]["segments"])
+        assert [seg["seq"] for seg in d["pipeline"]["segments"]] == [e["seq"] for e in d["events"]]
+
     def test_vcs_fallback_read_error_recovers_without_flag(self, _seed, monkeypatch):
         """兜底重查成功回填后：不误报 events_read_error（错误已恢复）。"""
         import src.domains.runtime.routes.issues as issues_mod
@@ -280,7 +316,7 @@ class TestIssueDetailVcsFallback:
         def flaky(repo_keys, numbers=None):
             calls["n"] += 1
             if calls["n"] <= 2:
-                return dict(SENTINEL)
+                return _read_failed_groups()
             return real(repo_keys, numbers=numbers)
 
         monkeypatch.setattr(issues_mod, "_group_events_by_issue", flaky)

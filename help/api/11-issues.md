@@ -64,6 +64,11 @@
 
 > 仓库列表为公开只读聚合（对齐原 `issues_list` 行为，无仓库权限门禁）。
 >
+> **Issue #4162：`events_count` 读失败可区分**——事件聚合读失败时卡片
+> `events_count` 仍为 0，但同时带 `events_read_error: true`；调用方据此区分
+> 「确实没有事件」与「本次读不到事件」（同一标识也出现在 `issues detail`、
+> `issues pipeline`、`tasks/current` 出口，口径一致）。
+>
 > **Issue #995：VCS 存在性过滤**——服务端按 provider（`gitcode:`/`github:` 分别对齐）批量拉取 VCS issue 编号
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
 > 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
@@ -224,8 +229,12 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` |
-| 出参 | `{issue: object, summary: string, status: string, segments: Segment[]}` + Issue #539 可选业务状态字段（见下） |
+| 出参 | `{issue: object, summary: string, status: string, segments: Segment[], events_read_error?}` + Issue #539 可选业务状态字段（见下） |
 | 返回 | 200 成功；404 Issue 不存在；401 未认证 |
+
+> **Issue #4162：读失败不伪装 404**——事件聚合读失败（收窄重查仍失败）时返回
+> 200 + `events_read_error: true`（`segments` 可能为空，语义是「读不到」而非
+> 「Issue 不存在」）；archive 档案段的 `seq_source=archive` 仍照常下发。
 
 `segments[].output`：
 

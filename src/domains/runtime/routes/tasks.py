@@ -576,8 +576,15 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     task["latest_event"] = None
     if _num:
         try:
-            from src.domains.runtime.routes.issues import _group_events_by_issue
-            group = _group_events_by_issue(_repo)
+            from src.domains.runtime.routes.issues import _group_events_by_issue, _group_read_failed
+            # Issue #4162（QA P2-2）：此处曾把单个 repo_key 字符串直接传给按
+            # repo_keys 列表聚合的函数（`str + []` → TypeError 被外层 except 吞掉），
+            # 自省接口的 events_count/latest_event 长期恒为 0——按列表传入修复。
+            group = _group_events_by_issue([_repo])
+            # Issue #4162（QA P2-2）：聚合读失败时 events_count 仍是 0，但带
+            # events_read_error 标识——自省接口不得把 DB 抖动说成「没有事件」。
+            if _group_read_failed(group):
+                task["events_read_error"] = True
             evs = group.get(_num) or []
             task["events_count"] = len(evs)
             task["latest_event"] = evs[-1] if evs else None

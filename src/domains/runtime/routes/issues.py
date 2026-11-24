@@ -342,15 +342,25 @@ def _task_status_map(repo_keys: list[str]) -> dict:
             log.warning(f"issues: load tasks status failed: {e}")
     return out
 
-# Issue #4162：_group_events_by_issue 读失败 sentinel key——返回 dict 携带该 key
-# 表示「DB 聚合读失败」（值恒为 []，遍历安全），与「本地无事件」（正常空分组）
-# 显式区分，调用方经 _group_read_failed() 判定后收窄重查，不再把读失败伪装成 0 条。
-_GROUP_READ_ERROR_KEY = "__read_error__"
+class IssueEventGroups(dict):
+    """issue_number → events 列表（dict 子类 + 显式读失败标记）。
+
+    Issue #4162（QA P2-2）：此前用 `{"__read_error__": []}` 这个「键名约定」传递
+    「DB 聚合读失败」，只有 detail/events 两个出口识别，列表卡片 / pipeline /
+    tasks 自省 / 事件档案四个消费点把它当普通空分组（0 条假阴性，且 pipeline
+    会 404、列表卡片静默 0 事件）。改为 dict 子类 + `read_failed` 属性：
+    语义显式、不在数据里冒充 issue 分组键，`in` / `.get()` / 遍历等既有消费点
+    零改动（普通 dict 一律视为读成功，兼容既有 monkeypatch 夹具）。
+    """
+
+    def __init__(self, *args, read_failed: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read_failed = bool(read_failed)
 
 
-def _group_read_failed(group_map: dict) -> bool:
-    """判定 _group_events_by_issue 返回是否为读失败 sentinel（Issue #4162）。"""
-    return isinstance(group_map, dict) and _GROUP_READ_ERROR_KEY in group_map
+def _group_read_failed(group_map) -> bool:
+    """判定 `_group_events_by_issue` 返回是否为读失败（普通 dict 视为成功）。"""
+    return bool(getattr(group_map, "read_failed", False))
 
 
 def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> dict:
@@ -439,13 +449,16 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> d
         item["result_kind"] = _cm.get("result_kind", "agent")
         item["is_agent_conclusion"] = _cm.get("is_agent_conclusion", True)
         out.setdefault(n, []).append(item)
-    if _read_failed:
-        return {_GROUP_READ_ERROR_KEY: []}
-    return out
+    return IssueEventGroups(out, read_failed=_read_failed)
 
 def _issue_title_map(repo_keys: list[str]) -> dict:
     """仓库内 issue_number → 标题（从 events 首条带 title 的事件取）。"""
     g = _group_events_by_issue(repo_keys)
+    if _group_read_failed(g):
+        # Issue #4162（QA P2-2）：读失败不得静默成「无标题」——留痕后空映射，
+        # 标题回退由调用方用卡片标题 / `Issue #N` 兜底（行为与基线一致，但不再无声）。
+        log.warning(f"issues: title map 读失败 repo={repo_keys}（标题回退卡片标题 / Issue #N）")
+        return {}
     out = {}
     for n, evs in g.items():
         for ev in evs:
@@ -2662,6 +2675,9 @@ def list_repo_issues(owner: str, repo: str,
     # Issue #542：聚合按返回集合收窄（只格式化返回卡片的 events，不扫全仓事件）
     _numbers = [str(it.get("issue_number")) for it in issues if it.get("issue_number")]
     group_map = _group_events_by_issue(repo_keys, numbers=_numbers or None)
+    # Issue #4162（QA P2-2）：读失败时列表卡片 events_count 仍是 0，但带
+    # events_read_error 标识，前端/CLI 可与「确实没有事件」区分。
+    _events_read_error = _group_read_failed(group_map)
     stage_map = _issue_stage_map(repo_keys, numbers=_numbers or None)
     # Issue #926 + #648：仓库级批量附件映射（避免逐卡 OBS list）
     _attach_map = _issue_attachments_batch(repo_keys)
@@ -2676,6 +2692,8 @@ def list_repo_issues(owner: str, repo: str,
         it.setdefault("is_subtask_mode", _st.get("is_subtask_mode") or 0)
         evs = group_map.get(str(_num or "")) or []
         it["events_count"] = len(evs)
+        if _events_read_error:
+            it["events_read_error"] = True
         # P1-E: Slim latest_event to essential fields (reduce response from ~713KB)
         _ev = evs[-1] if evs else None
         if _ev:
@@ -2925,6 +2943,14 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
         num = str(int(num))
         number = num
     group_map = _group_events_by_issue(repo_keys)
+    # Issue #4162（QA P2-2）：聚合读失败 → 收窄重查一次；仍失败则以可区分标识返回。
+    # 读失败不是「Issue 不存在」——不得再伪造成 404。
+    _events_read_error = _group_read_failed(group_map)
+    if _events_read_error:
+        group_map = _group_events_by_issue(repo_keys, numbers=[num])
+        _events_read_error = _group_read_failed(group_map)
+        if _events_read_error:
+            group_map = IssueEventGroups({}, read_failed=True)
     events = group_map.get(num) or []
     # weekly-05：优先 events 表（含结构化 output）；无事件时回退 event.json 档案
     if events:
@@ -2932,7 +2958,8 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     else:
         pipeline = _pipeline_from_archive(repo_keys, num) or {
             "issue": {"number": number}, "summary": "", "status": "unknown", "segments": []}
-    if not pipeline.get("segments") and num not in _issue_stage_map(repo_keys):
+    if (not pipeline.get("segments") and not _events_read_error
+            and num not in _issue_stage_map(repo_keys)):
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"Issue #{number} 不存在"})
     # Issue #539：叠加需求级业务状态 + 各段任务/结果引用（旧字段语义不变，新增字段可选）
     from src.api.pipeline_status import (load_issue_business_status, load_segment_task_refs,
@@ -2941,6 +2968,9 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
+    if _events_read_error:
+        # 读失败可区分：segments 为空是「读不到」而非「没有事件」
+        pipeline["events_read_error"] = True
     return pipeline
 
 # ── Issue #627：已完成需求的生产续接（发布）子单 ──────────────────────────────
