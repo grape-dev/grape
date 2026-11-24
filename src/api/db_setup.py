@@ -1969,6 +1969,71 @@ def _init_skill_featured():
         log.warning(f"Init skill featured failed: {e}")
 
 
+# ===== Issue #4224：默认管理员口令生产门禁 =====
+# 生产环境仍在使用默认口令 admin123（初始口令未改密）时拒绝启动；
+# 显式设置 GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD=1 可放行（WARNING 留痕）。
+_DEFAULT_ADMIN_PASSWORD = "admin123"
+_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV = "GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD"
+
+
+def default_admin_password_active() -> bool:
+    """当前部署是否仍在使用默认管理员口令（admin123）。
+
+    判定（任一成立即生效）：
+    - `admin` 账号存在且 meta `admin_pwd_initial == "1"`（初始口令未改密）；
+    - `admin` 口令哈希等于 sha256("admin123")（兼容 meta 缺失的存量库）。
+    检测异常一律返回 False——不因检测失败影响启动（fail-open 仅限检测本身）。
+    """
+    try:
+        from src.user.db import get_meta_value
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT password_hash FROM admin_accounts WHERE LOWER(username)='admin'")
+            row = c.fetchone()
+        if not row:
+            return False
+        if get_meta_value("admin_pwd_initial") == "1":
+            return True
+        import hashlib
+        return (row[0] or "") == hashlib.sha256(_DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
+    except Exception:
+        return False
+
+
+def check_default_admin_password_policy() -> str:
+    """生产默认口令策略检查——返回错误文案表示应拒绝启动；安全返回 ""。
+
+    - 默认口令未生效 → ""
+    - 生产 + 默认口令生效 + 未显式允许 → 返回错误文案（调用方 fail-closed 拒绝启动）
+    - 生产 + 默认口令生效 + `GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD=1` → 告警放行
+    - 非生产环境 → ""（本地/测试用默认口令是既有约定，仅提示日志）
+    """
+    try:
+        if not default_admin_password_active():
+            return ""
+    except Exception:
+        return ""
+    _allowed = os.environ.get(_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    from src.auth.security_config import is_production
+    if _allowed:
+        log.warning(
+            f"[SECURITY] 管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'，"
+            f"{_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV}=1 已显式放行启动（受限 token 仍强制先改密）"
+        )
+        return ""
+    if not is_production():
+        log.info(
+            f"[SECURITY] 管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'（非生产环境；"
+            f"首次登录仅签发受限 token，须先改密）"
+        )
+        return ""
+    return (
+        f"生产环境管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'："
+        f"请设置 GRAPE_ADMIN_PASSWORD 或登录后立即改密；"
+        f"确需保留请显式设置 {_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV}=1"
+    )
+
+
 def _seed_admin_accounts():
     """首次部署种子 admin 账号（admin/admin123）+ meta 标记。
 

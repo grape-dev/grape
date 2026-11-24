@@ -162,6 +162,16 @@ def _startup_security_check():
     if missing_redirect:
         errors.append(f"生产环境必须配置 redirect_uri，缺少: {', '.join(missing_redirect)}")
 
+    # 7. 默认管理员口令校验（Issue #4224）：生产仍在用 admin123 → 拒绝启动
+    #    （显式设置 GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD=1 可放行；受限 token 仍强制先改密）
+    try:
+        from src.api.db_setup import check_default_admin_password_policy
+        _pwd_err = check_default_admin_password_policy()
+        if _pwd_err:
+            errors.append(_pwd_err)
+    except Exception as _pwd_check_err:
+        log.warning(f"[SECURITY] 默认管理员口令检测失败（跳过该项）: {_pwd_check_err}")
+
     if errors:
         for e in errors:
             log.error(f"[SECURITY] {e}")
