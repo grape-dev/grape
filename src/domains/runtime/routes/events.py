@@ -1,11 +1,14 @@
 """Events 路由：事件列表、详情、Event 对话（event-conversation-design.md）"""
 import asyncio
 import os
+from typing import Annotated
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.kernel.config import log
-from src.kernel.issue_ident import native_issue_number  # Issue #3055
+from src.kernel.issue_ident import (  # Issue #3055；Issue #4162 归一化收敛内核
+    native_issue_number, canonical_issue_ref, issue_id_candidates,
+)
 
 
 class _OwnedCursor:
@@ -3055,8 +3058,8 @@ def list_events(owner: str, repo: str,
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=100),
                       status: str = Query("", pattern="^(pending|running|completed|failed)?$"),
-                      issue: str | None = Query(None, description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; `#pr_<n>` passthrough; empty or `#0` returns an empty result"),
-                      seq: int | None = Query(None, ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored"),
+                      issue: Annotated[str | None, Query(description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; `#pr_<n>` passthrough; empty or `#0` returns an empty result")] = None,
+                      seq: Annotated[int | None, Query(ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored")] = None,
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
     repo_key = to_repo_key(f"{owner}/{repo}")
@@ -3086,27 +3089,20 @@ def list_events(owner: str, repo: str,
     if status:
         where_clauses.append("e.status=?")
         params.append(status)
-    # Issue #4162：可选 issue 过滤——n/#n/##n 归一化为 #n 后按 e.issue_id 精确匹配；
+    # Issue #4162：可选 issue 过滤——归一化/候选集**只**经内核
+    # （canonical_issue_ref / issue_id_candidates），本路由不再内联 # 处理规则；
     # #pr_<n> 形态原样透传；空或 #0 直接返回空结果（显式过滤意图，不回退全量）。
-    # 兼容存储侧 #N 与历史裸 N 两形态（与 issues 视图 _group_events_by_issue 计数同口径）。
-    # isinstance 判据：兼容直接函数调用（默认值为 Query FieldInfo 对象而非 None）
-    if isinstance(issue, str):
-        _norm = issue.strip().lstrip("#")
-        if _norm:
-            _norm = "#" + _norm
-        if _norm in ("", "#0"):
+    # 判据用 `is not None`（Annotated 声明的默认值就是 None，不依赖 isinstance 猜默认对象）。
+    if issue is not None:
+        _issue_ids = issue_id_candidates(issue)
+        if not _issue_ids or canonical_issue_ref(issue) == "#0":
             return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
-        _issue_ids = [_norm]
-        _bare = _norm[1:]
-        if _bare.isdigit():
-            _issue_ids.append(_bare)
         where_clauses.append(f"e.issue_id IN ({','.join('?' * len(_issue_ids))})")
         params.extend(_issue_ids)
     # Issue #4162：可选 seq 过滤——按 e.seq 精确匹配（0/1 命中）。
     # 授权收敛：e.repo_key IN (...) 候选集条件恒在前面，seq 只在授权集合内收窄，
     # 不构成跨仓库越权读取；与 issue 同时给出时按 AND 组合（不一致 → 空结果）。
-    # isinstance 判据：同上（直接函数调用时默认值为 Query FieldInfo 对象）
-    if isinstance(seq, int):
+    if seq is not None:
         where_clauses.append("e.seq=?")
         params.append(seq)
 
@@ -3120,7 +3116,7 @@ def list_events(owner: str, repo: str,
 
             # Issue #4162：seq 精确取回（0/1 命中）时跳过分页偏移——
             # ?seq=S&page=2 仍应取到该事件，而不是被 offset 推空
-            offset = 0 if isinstance(seq, int) else (page - 1) * page_size
+            offset = 0 if seq is not None else (page - 1) * page_size
             # Issue #476：列表补 result / issue_id / task_id（LEFT JOIN 取最新 task）
             # result 摘要由前端截断展示；task_id 为空表示未关联任务（仍可跳 Issue）
             c.execute(

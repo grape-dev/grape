@@ -33,7 +33,8 @@ from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 from src.kernel.config import log
 from src.kernel.issue_ident import (
     native_issue_number, normalize_issue_ident, is_actionable_issue_number,
-)  # Issue #3055
+    issue_id_candidates, issue_number_of,
+)  # Issue #3055；Issue #4162 起归一化统一走上表内核函数（禁止路由层内联）
 
 
 class _OwnedCursor:
@@ -126,18 +127,12 @@ def _num_from_issue_id(issue_id: str) -> str:
 
     Issue #252: #pr_ 前缀的 PR 订阅伪 ID 不参与 issue 事件分组
     （它们由 _query_pr_subscription_events 独立处理，不应混入同编号的 issue 分组）。
+
+    Issue #4162（QA P3-2）：编号/归一化规则**只**在 `src/kernel/issue_ident`
+    实现；本函数是历史名的薄委托，禁止在此再写正则或 `lstrip('#')`
+    （events list --issue 曾并行内联同一套规则，两处语义随之分叉）。
     """
-    _raw = str(issue_id or "")
-    if _raw.startswith("#pr_"):
-        return ""
-    m = re.search(r"(\d+)", _raw)
-    if m:
-        return m.group(1)
-    # D105 字符串 ident（gitee IK*）：无数字时返回去 # 原始 ident——
-    # 此前回退 ''，gitee 事件被全量归到空键组，events/pipeline/detail 查不到
-    # （2026-11-10 部署实例实测：IKUDWW events 返回空、pipeline 422）。
-    # Issue #3055：ident 判据转发内核唯一实现（禁止在此复制正则）
-    return normalize_issue_ident(_raw)
+    return issue_number_of(issue_id)
 
 def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
     """tk_ 会话 token 限定其绑定仓库：请求 repo_keys 含该 repo 才放行（防 agent 跨仓库读事件）。"""
@@ -375,16 +370,18 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> d
     _num_clause = ""
     _num_params: list = []
     if numbers:
-        # Issue #4162：收窄查询兼容 #N 与历史裸 N 两形态——与全量路径
-        # _num_from_issue_id 归一口径一致，避免重查/兜底回填漏计裸形态行
-        # （#pr_ 伪 ID 不受影响：'#pr_n' 不等于 '#n'/'n'）
-        _iids = []
+        # Issue #4162：收窄查询兼容 #N 与历史裸 N 两形态——候选集由内核
+        # issue_id_candidates 派生（与全量路径 issue_number_of 归一口径一致），
+        # 避免重查/兜底回填漏计裸形态行；
+        # #pr_ 伪 ID 不受影响（内核只给 '#pr_n' 单形态候选）。
+        _iids: list[str] = []
         for _n in numbers:
-            _iids.append(f"#{_n}")
-            if str(_n).isdigit():
-                _iids.append(str(_n))
-        _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
-        _num_params = _iids
+            for _cand in issue_id_candidates(_n):
+                if _cand not in _iids:
+                    _iids.append(_cand)
+        if _iids:
+            _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
+            _num_params = _iids
     _read_failed = False
     with db_lock:
         c = _rt_db.cursor()

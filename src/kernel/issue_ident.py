@@ -21,6 +21,10 @@ _IDENT_RE = re.compile(r"[A-Z][A-Z0-9]*")
 # 长度上限：平台 ident 实际远小于此；超长视为垃圾输入（A2A 入口曾据此拒绝）
 MAX_IDENT_LEN = 32
 
+# PR 订阅伪 id 前缀（`#pr_<n>`）：与同号 issue 不同实体（Issue #252），
+# 事件写入路径以 issue_id='#pr_<n>' + entity_type='pull_request' 落库。
+PR_SUBSCRIPTION_PREFIX = "#pr_"
+
 
 def normalize_issue_ident(value) -> str:
     """去首尾空白与全部前导 `#`，返回归一文本；非法形态返回 ""。
@@ -88,3 +92,71 @@ def is_valid_issue_number_input(value) -> bool:
     if any(ch.isspace() for ch in s):
         return False
     return is_native_issue_ident(s)
+
+
+# ── Issue #4162：issue 引用（查询入参 / 存储 issue_id）归一化唯一实现 ──────────
+# 背景（QA 复审 P3-2）：`events list --issue` 曾在路由内联
+# `strip().lstrip("#")`，与 `issues.py::_num_from_issue_id` 各自维护一套规则，
+# 语义随之分叉（`#pr_7` 一处透传、一处返回空）。归一化只允许在本模块实现，
+# 路由层一律经下面四个函数消费，禁止再复制规则。
+
+
+def canonical_issue_ref(value) -> str:
+    """把 issue 引用入参归一到存储侧 `issue_id` 形态。
+
+    形态口径（与事件写入路径一致，向后兼容历史脏形态）：
+    - `123` / `#123` / `##123` / ` #123 ` → `#123`
+    - `#pr_7` / `pr_7` → `#pr_7`（PR 订阅伪 id 原样透传，不做 ident 收紧）
+    - 空 / `None` / 纯空白 → `""`
+
+    注意：本函数只做形态归一，不判合法性、不判是 issue 还是 PR——
+    PR 判据见 `is_pr_subscription_ref`，分组编号见 `issue_number_of`。
+    """
+    if value is None:
+        return ""
+    t = str(value).strip().lstrip("#").strip()
+    if not t:
+        return ""
+    return f"#{t}"
+
+
+def is_pr_subscription_ref(value) -> bool:
+    """是否为 PR 订阅伪 id（`#pr_<n>`，与同号 issue 不同实体，Issue #252）。"""
+    return canonical_issue_ref(value).startswith(PR_SUBSCRIPTION_PREFIX)
+
+
+def issue_id_candidates(value) -> list[str]:
+    """过滤查询用的 `issue_id` 候选集（含历史裸数字存储形态）。
+
+    - `#123` / `123` → `['#123', '123']`：写路径规范形态是 `#N`，但历史行存在
+      裸 `N`，两种形态同语义（与 issues 视图 `issue_number_of` 分组口径一致）；
+    - `#pr_7` → `['#pr_7']`：伪 id 只有一种存储形态，不得放大到 `#7`；
+    - 空 → `[]`（调用方按「显式过滤但无候选」返回空结果，不回退全量）。
+    """
+    ref = canonical_issue_ref(value)
+    if not ref:
+        return []
+    if is_pr_subscription_ref(ref):
+        return [ref]
+    return [ref, ref[1:]]
+
+
+def issue_number_of(value) -> str:
+    """events.issue_id → issues 视图分组编号（分组键口径唯一实现）。
+
+    - `#252` / `252` → `'252'`（数字编号恒数字串）
+    - `#pr_7` → `''`（PR 订阅伪 id 不参与 issue 分组，Issue #252）
+    - `IKUDWW` / `#IKUDWW` → `'IKUDWW'`（无数字的平台字符串 ident 原样，Issue #3055：
+      gitee `IK*` 事件此前被归到空键组，events/pipeline/detail 全查不到）
+    - 含数字的平台 ident 仍按历史规则先取数字段（如 `#IKW28R` → `'28'`）——
+      Issue #3055 未覆盖该形态，本单只收敛归一化实现、不改分组口径，
+      避免同单内夹带行为变更（如需修正应单独立项评估存量分组键迁移）。
+    - 空 → `''`
+    """
+    ref = canonical_issue_ref(value)
+    if not ref or is_pr_subscription_ref(ref):
+        return ""
+    m = re.search(r"(\d+)", ref)
+    if m:
+        return m.group(1)
+    return normalize_issue_ident(ref)
