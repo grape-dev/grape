@@ -738,8 +738,11 @@ def admin_obs_metrics_series(metric: str = "task_success_rate,task_done,task_fai
     now = datetime.now(timezone.utc)
     start = now - timedelta(hours=span)
     data = _obs_public.metric_series(mets, dims, start, now, res)
+    status = _obs_public.metric_rollup_status()
     return {"resolution": res, "hours": span, "scope": sc, "dim_keys": dims, "series": data,
-            "global": True}
+            "global": True, "source": "rollup",
+            "available": bool(status.get("available")),
+            "rollup_lag_minutes": status.get("lag_minutes")}
 
 
 def _all_rollup_dims() -> List[str]:

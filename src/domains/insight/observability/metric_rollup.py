@@ -58,6 +58,20 @@ ALL_METRICS = SUM_METRICS + RATE_METRICS + AVG_METRICS + P95_METRICS + GAUGE_MET
 
 DIM_GLOBAL = "global"
 
+#: 最近 N 个「任务/token 全 0」的分钟桶允许重算（Issue #4336：源抖动期间写死的 0
+#: 若永不重算，会长期冻结趋势）。只重算零值桶，正常有数据的桶不受影响。
+RECENT_RECOMPUTE_MINUTES = 5
+RECENT_RECOMPUTE_HOURS = 1
+
+#: 读侧末端桶滞后告警阈值（分钟）；`overview` 超过该值回退 live。
+ROLLUP_LAG_ALERT_MINUTES = 10
+
+#: 用于判定「零值桶」的业务指标：这些全为 0 才说明该桶可能被源抖动写死。
+_ACTIVITY_METRICS = (
+    "task_enqueued", "task_done", "task_failed", "task_cancelled", "task_timeout",
+    "token_input", "token_output", "token_cache", "token_total",
+)
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -89,6 +103,64 @@ def floor_bucket(ts: datetime, resolution: str) -> datetime:
 
 def _repo_dim(repo_key: str) -> str:
     return f"repo:{repo_key}"
+
+
+# ---------------------------------------------------------------- 读侧可用性 / 滞后
+
+def rollup_available() -> bool:
+    """本进程能否安全读到 insight 属主库的 rollup。
+
+    Issue #4336：非 insight 进程缺 ``GRAPE_DSN_INSIGHT`` 时，旧实现静默回落进程库，
+    把空的 ``obs_metric_rollup`` 当成真实序列。这里给出显式判定，供读路径降级。
+    """
+    try:
+        from src.kernel.owner_db import owner_available
+        return owner_available("insight")
+    except Exception as e:  # noqa: BLE001 - 判定失败按不可用处理（显式降级）
+        log.warning(f"obs rollup: availability check failed: {e}")
+        return False
+
+
+def latest_bucket(resolution: str = RES_MINUTE) -> Optional[datetime]:
+    """rollup 中该分辨率的最新桶（末端桶）。不可用/无数据返回 None。"""
+    try:
+        from src.kernel.owner_db import db_pair_strict
+        db, db_lock = db_pair_strict("insight")
+    except Exception as e:  # noqa: BLE001
+        log.error(f"obs rollup: latest bucket read unavailable: {e}")
+        return None
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT MAX(bucket_start) FROM obs_metric_rollup WHERE resolution=?",
+                      (resolution,))
+            row = c.fetchone()
+        return _dt(row[0]) if row and row[0] else None
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"obs rollup: latest bucket query failed: {e}")
+        return None
+
+
+def rollup_lag_minutes(now: Optional[datetime] = None,
+                       resolution: str = RES_MINUTE) -> Optional[float]:
+    """读侧滞后（now - 末端桶），单位分钟；无数据/不可用返回 None。
+
+    正常运行时末端分钟桶是「上一分钟」，滞后约 1~2 分钟；持续 >10 分钟即读侧停摆。
+    """
+    now = now or _now()
+    latest = latest_bucket(resolution)
+    if latest is None:
+        return None
+    return max(0.0, round((now - latest).total_seconds() / 60.0, 2))
+
+
+def rollup_status(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """读侧状态（供路由/自监控直接下发）：available + lag_minutes。"""
+    available = rollup_available()
+    return {
+        "available": available,
+        "lag_minutes": rollup_lag_minutes(now) if available else None,
+    }
 
 
 # ---------------------------------------------------------------- 计算
@@ -341,6 +413,39 @@ def _existing_buckets(resolution: str, oldest: datetime, newest: datetime) -> se
     return out
 
 
+def zero_activity_buckets(resolution: str, oldest: datetime, newest: datetime,
+                          limit: int) -> List[datetime]:
+    """最近窗口内「业务指标全 0」的桶（从新到旧，最多 limit 个）。
+
+    Issue #4336：桶一旦写入就不再进入 `missing_buckets`，若写入时源表短暂抖动
+    （连接/事务失败被吞成空桶），该 0 会永久冻结。这里只挑业务指标全 0 的桶，
+    由 `catch_up` 用当前源数据重算；正常有数据的桶不会重复计算。
+    """
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    ph = ",".join("?" * len(_ACTIVITY_METRICS))
+    activity = f"SUM(CASE WHEN metric IN ({ph}) THEN ABS(value) ELSE 0 END)"
+    out: List[datetime] = []
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                f"SELECT bucket_start, {activity} AS activity FROM obs_metric_rollup"
+                " WHERE resolution=? AND bucket_start >= ? AND bucket_start <= ?"
+                " GROUP BY bucket_start"
+                f" HAVING {activity} = 0"
+                " ORDER BY bucket_start DESC LIMIT ?",
+                (*_ACTIVITY_METRICS, resolution, _iso(oldest), _iso(newest),
+                 *_ACTIVITY_METRICS, int(limit)))
+            for r in c.fetchall():
+                dt = _dt(r[0])
+                if dt is not None:
+                    out.append(dt)
+    except Exception as e:
+        log.warning(f"obs rollup: zero buckets query failed: {e}")
+    return out
+
+
 def missing_buckets(resolution: str, oldest: datetime, newest: datetime,
                     limit: int) -> List[datetime]:
     """取尚未聚合的桶（最多 limit 个）。
@@ -362,22 +467,28 @@ def missing_buckets(resolution: str, oldest: datetime, newest: datetime,
 
 def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
              hour_back_hours: int = 30 * 24, max_minutes: int = 180,
-             max_hours: int = 48) -> Dict[str, Any]:
+             max_hours: int = 48, max_recompute_minutes: int = RECENT_RECOMPUTE_MINUTES,
+             max_recompute_hours: int = RECENT_RECOMPUTE_HOURS) -> Dict[str, Any]:
     """追赶式补齐：把缺的分钟/小时桶算出来。
 
     - 分钟：回看 `minute_back_min`（默认 24h），每 tick 最多 `max_minutes` 个（限流，避免长事务）
     - 小时：回看 `hour_back_hours`（默认 30 天），每 tick 最多 `max_hours` 个
     - 只算**已结束**的桶（当前这一分钟/小时还在变，不写）
+    - Issue #4336：最近 `max_recompute_minutes` 个业务指标全 0 的桶每 tick 重算，
+      让源恢复后的真实数据能覆盖写死的 0（`minute_recomputed` 单独计数，不改变
+      `minute_done` 的既有语义）。
     """
     now = now or _now()
-    stats = {"minute_done": 0, "hour_done": 0, "rows": 0}
+    stats = {"minute_done": 0, "minute_recomputed": 0, "hour_done": 0,
+             "hour_recomputed": 0, "rows": 0, "lag_minutes": None}
     # 分钟桶
     cur_minute = floor_bucket(now, RES_MINUTE)
     oldest_m = cur_minute - timedelta(minutes=minute_back_min)
     newest_m = cur_minute - timedelta(minutes=1)
     if newest_m >= oldest_m:
         _usage = fetch_usage_rows(oldest_m, newest_m + timedelta(minutes=1))
-        for b in missing_buckets(RES_MINUTE, oldest_m, newest_m, max_minutes):
+        missing = missing_buckets(RES_MINUTE, oldest_m, newest_m, max_minutes)
+        for b in missing:
             try:
                 rows = compute_bucket(b, b + timedelta(minutes=1), _usage)
                 stats["rows"] += write_bucket(RES_MINUTE, b, rows)
@@ -385,13 +496,29 @@ def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
             except Exception as e:
                 log.warning(f"obs rollup minute {b} failed: {e}")
                 break
+        # 零值桶重算（已存在、但最近业务指标全 0）；只扫最近一小段，避免全窗口聚合
+        _missing = set(missing)
+        zero_oldest_m = max(oldest_m, newest_m - timedelta(
+            minutes=max(1, max_recompute_minutes) + 5))
+        for b in zero_activity_buckets(RES_MINUTE, zero_oldest_m, newest_m,
+                                       max_recompute_minutes):
+            if b in _missing:
+                continue
+            try:
+                rows = compute_bucket(b, b + timedelta(minutes=1), _usage)
+                write_bucket(RES_MINUTE, b, rows)
+                stats["minute_recomputed"] += 1
+            except Exception as e:
+                log.warning(f"obs rollup minute {b} recompute failed: {e}")
+                break
     # 小时桶
     cur_hour = floor_bucket(now, RES_HOUR)
     oldest_h = cur_hour - timedelta(hours=hour_back_hours)
     newest_h = cur_hour - timedelta(hours=1)
     if newest_h >= oldest_h:
         _usage_h = fetch_usage_rows(oldest_h, newest_h + timedelta(hours=1))
-        for b in missing_buckets(RES_HOUR, oldest_h, newest_h, max_hours):
+        missing_h = missing_buckets(RES_HOUR, oldest_h, newest_h, max_hours)
+        for b in missing_h:
             try:
                 rows = compute_bucket(b, b + timedelta(hours=1), _usage_h)
                 stats["rows"] += write_bucket(RES_HOUR, b, rows)
@@ -399,7 +526,23 @@ def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
             except Exception as e:
                 log.warning(f"obs rollup hour {b} failed: {e}")
                 break
-    if stats["minute_done"] or stats["hour_done"]:
+        _missing_h = set(missing_h)
+        zero_oldest_h = max(oldest_h, newest_h - timedelta(
+            hours=max(1, max_recompute_hours) + 2))
+        for b in zero_activity_buckets(RES_HOUR, zero_oldest_h, newest_h,
+                                       max_recompute_hours):
+            if b in _missing_h:
+                continue
+            try:
+                rows = compute_bucket(b, b + timedelta(hours=1), _usage_h)
+                write_bucket(RES_HOUR, b, rows)
+                stats["hour_recomputed"] += 1
+            except Exception as e:
+                log.warning(f"obs rollup hour {b} recompute failed: {e}")
+                break
+    stats["lag_minutes"] = rollup_lag_minutes(now)
+    if (stats["minute_done"] or stats["hour_done"] or stats["minute_recomputed"]
+            or stats["hour_recomputed"]):
         log.info(f"obs rollup: {stats}")
     return stats
 
@@ -443,8 +586,12 @@ def series(metrics: Iterable[str], dim_keys: Iterable[str], start: datetime, end
     out: Dict[str, List[Dict[str, Any]]] = {m: [] for m in mets}
     if not dims or not mets:
         return out
-    from src.kernel.owner_db import db_pair
-    db, db_lock = db_pair("insight")
+    from src.kernel.owner_db import OwnerDomainUnavailable, db_pair_strict
+    try:
+        db, db_lock = db_pair_strict("insight")
+    except OwnerDomainUnavailable as e:
+        log.error(f"obs rollup series: insight owner DB unavailable, refusing silence: {e}")
+        return out
     ph_d = ",".join("?" * len(dims))
     ph_m = ",".join("?" * len(mets))
     rows: List[tuple] = []
@@ -481,17 +628,31 @@ def has_data(resolution: str, start: datetime, end: datetime) -> bool:
     return bool(_existing_buckets(resolution, start, end))
 
 
-def overview_trends(dim_keys: List[str], start: datetime, bucket_seconds: int, nbuckets: int
+def overview_trends(dim_keys: List[str], start: datetime, bucket_seconds: int, nbuckets: int,
+                    max_lag_minutes: float = ROLLUP_LAG_ALERT_MINUTES
                     ) -> Optional[Dict[str, Any]]:
     """总览趋势（任务量与结果 / Token）：从 rollup 读并聚到目标桶宽；无数据返回 None（调用方回退直查）。
 
     返回与 `overview.build_overview` 的 charts 同形状（buckets/completed/failed/cancelled/rate）。
+
+    Issue #4336：末端桶滞后超过 ``max_lag_minutes``（或读侧不可用）时返回 None，
+    让总览回退 live，避免把「读侧停摆」渲染成整段全 0。
     """
     end = start + timedelta(seconds=bucket_seconds * nbuckets)
     res = RES_MINUTE if bucket_seconds < 3600 else RES_HOUR
     data = series(["task_done", "task_failed", "task_cancelled",
                    "token_input", "token_output", "token_cache"], dim_keys, start, end, res)
     if not any(data.get(k) for k in data):
+        return None
+    latest_ts: Optional[datetime] = None
+    for items in data.values():
+        for item in items or []:
+            dt = _dt(item.get("bucket"))
+            if dt is not None and (latest_ts is None or dt > latest_ts):
+                latest_ts = dt
+    if latest_ts is None or (end - latest_ts) > timedelta(minutes=max_lag_minutes):
+        log.warning(f"obs overview: rollup stale (latest={latest_ts}, end={end}, "
+                    f"max_lag={max_lag_minutes}min), fallback to live")
         return None
     idx = {start + timedelta(seconds=i * bucket_seconds): i for i in range(nbuckets)}
     completed = [0] * nbuckets

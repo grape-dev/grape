@@ -109,6 +109,40 @@ def test_observability_modules_wired_to_insight_owner():
     assert callable(alerts.list_rules) and callable(metric_rollup.catch_up)
 
 
+def test_domain_route_same_db_is_process(monkeypatch):
+    """Issue #4336：单库/共库拓扑（同名库或都未配置）→ 安全复用进程连接。"""
+    from src.kernel import db_registry
+
+    monkeypatch.delenv("GRAPE_DSN_INSIGHT", raising=False)
+    monkeypatch.delenv("GRAPE_DOMAIN_LIB", raising=False)
+    monkeypatch.delenv("DEVOPS_DB_NAME", raising=False)
+    monkeypatch.delenv("GRAPE_INSIGHT_DB_NAME", raising=False)
+    assert db_registry.domain_route("insight") == "process"
+
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_insight_db")
+    monkeypatch.setenv("GRAPE_INSIGHT_DB_NAME", "grape_insight_db")
+    assert db_registry.domain_route("insight") == "process"
+
+
+def test_domain_route_cross_db_without_dsn_is_unavailable(monkeypatch):
+    """Issue #4336：跨域且缺 DSN → 显式 unavailable，require_owner 抛错而非静默串库。"""
+    from src.kernel import db_registry
+    from src.kernel.owner_db import (OwnerDomainUnavailable, db_pair_strict,
+                                     owner_available, require_owner)
+
+    monkeypatch.delenv("GRAPE_DSN_INSIGHT", raising=False)
+    monkeypatch.delenv("GRAPE_DOMAIN_LIB", raising=False)
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt_db")
+    monkeypatch.setenv("GRAPE_INSIGHT_DB_NAME", "grape_insight_db")
+
+    assert db_registry.domain_route("insight") == "unavailable"
+    assert owner_available("insight") is False
+    with pytest.raises(OwnerDomainUnavailable):
+        require_owner("insight")
+    with pytest.raises(OwnerDomainUnavailable):
+        db_pair_strict("insight")
+
+
 def test_gsb_route_config_uses_mgmt_owner():
     from src.kernel.owner_db import _OwnerDB
     from src.kernel.gsb import route_config

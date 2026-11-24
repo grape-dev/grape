@@ -740,6 +740,12 @@ def metric_series(metrics, dim_keys, start, end, resolution: str = "minute") -> 
     return _impl.series(list(metrics or []), list(dim_keys or []), start, end, resolution)
 
 
+def metric_rollup_status() -> dict:
+    """rollup 读侧状态（available + 末端桶滞后分钟），供路由显式下发（Issue #4336）。"""
+    from src.domains.insight.observability import metric_rollup as _impl
+    return _impl.rollup_status()
+
+
 def metric_resolutions() -> list:
     """序列分辨率取值（minute/hour）。"""
     from src.domains.insight.observability import metric_rollup as _impl
@@ -847,6 +853,7 @@ def record_webhook_reject(repo_key: str, provider: str = "", event: str = "", ip
 __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "alert_aggregate_modes", "obs_loop_snapshot", "obs_silent_targets",
             "unified_events", "metric_series", "metric_resolutions", "all_metrics",
+            "metric_rollup_status",
             "metric_global_dim", "list_slo_summaries", "slo_detail", "create_slo",
             "update_slo", "get_slo", "ingest_logs", "prometheus_registry", "emit_event",
             "resolve_error_messages", "token_fingerprint", "reject_reason",

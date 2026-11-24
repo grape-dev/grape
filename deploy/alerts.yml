@@ -642,3 +642,27 @@ groups:
         annotations:
           summary: "More process starts than recorded exits (missing service_exit)"
           description: "Within the last hour more processes reported start than exit, i.e. an exit path produced no structured service_exit record. Pair `kernel ports bound ... boot_id=` with `service_exit boot_id=...` in logs and confirm SIGTERM/SIGINT/atexit/lifespan hooks are installed for the affected process. See Issue #4458."
+
+      # Issue #4336：obs 预聚合读侧滞后。写侧每分钟落桶，读侧末端桶若持续落后
+      # >10 分钟，总览趋势会出现「整段全 0 而 KPI 正常」的自相矛盾（实测 15:44Z
+      # 停桶）。排查：/metrics 的 obs_rollup_lag_minutes / obs_rollup_available；
+      # 确认 insight 进程 obs_rollup 循环在跑，且读侧进程配置了 GRAPE_DSN_INSIGHT。
+      - alert: GrapeObsRollupLag
+        expr: obs_rollup_lag_minutes > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_metric_rollup read side lags {{ $value }} minutes"
+          description: "The newest obs_metric_rollup bucket is more than 10 minutes behind now for 5 minutes — overview trends will read as all-zero while KPIs look normal. Check obs_rollup loop health (grape_obs_loop_*{loop=\"obs_rollup\"}) and that the reader process has GRAPE_DSN_INSIGHT (otherwise it silently reads the process DB). See Issue #4336."
+
+      # Issue #4336：rollup 读侧不可用（跨域进程缺 DSN，或 owner 连接失败）。
+      # 此时读侧必须显式降级/告警，而不是返回静默空序列。
+      - alert: GrapeObsRollupUnavailable
+        expr: obs_rollup_available == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_metric_rollup read side is unavailable"
+          description: "obs_rollup_available has been 0 for 10 minutes: this process cannot resolve the insight rollup owner DB (missing GRAPE_DSN_INSIGHT or connection failure). Readings fall back to live, so rollup-based trends/SLO may be stale. See Issue #4336."

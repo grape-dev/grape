@@ -521,8 +521,11 @@ def obs_metrics_series(
     start = now - timedelta(hours=span)
     dims = [f"repo:{k}" for k in repo_keys]
     data = metric_rollup.series(mets, dims, start, now, res)
+    status = metric_rollup.rollup_status(now)
     return {"resolution": res, "hours": span, "dim_keys": dims, "series": data,
-            "scanned_repos": len(repo_keys), "global": False}
+            "scanned_repos": len(repo_keys), "global": False,
+            "source": "rollup", "available": status["available"],
+            "rollup_lag_minutes": status["lag_minutes"]}
 
 @router.get(
     "/slo",

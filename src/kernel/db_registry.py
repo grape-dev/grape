@@ -314,6 +314,38 @@ def dsn_of(domain: str) -> str:
     return os.environ.get(f"GRAPE_DSN_{domain.upper()}", "").strip()
 
 
+def domain_route(domain: str) -> str:
+    """目标域的连接路由判定（不建连接，供「必须显式」的调用方使用）。
+
+    返回：
+      - ``owner``：有该域 DSN 且 lib 模式启用 → 走该域自有连接；
+      - ``process``：目标域就是当前进程域，或单库/共库拓扑（同名库）→ 安全复用进程连接；
+      - ``unavailable``：跨域且缺 DSN / DSN 指向不同库 → 只能静默回落进程库，
+        调用方必须显式降级（禁止把空结果当真实数据）。
+
+    背景（Issue #4336）：obs 预聚合写侧在 insight 库，读侧若在非 insight 进程且缺
+    ``GRAPE_DSN_INSIGHT``，``domain_db()`` 返回 None，旧 ``owner_db`` 会静默回落进程库，
+    把空 ``obs_metric_rollup`` 当成真实序列。
+    """
+    domain = (domain or "").strip().lower()
+    if domain not in _VALID:
+        raise ValueError(f"unknown domain: {domain}")
+    has_dsn = bool(dsn_of(domain))
+    if has_dsn and lib_enabled():
+        return "owner"
+    if current_domain() == domain:
+        return "process"
+    expected = os.environ.get(f"GRAPE_{domain.upper()}_DB_NAME", "").strip()
+    actual = os.environ.get("DEVOPS_DB_NAME", "").strip()
+    if expected and actual:
+        return "process" if expected == actual else "unavailable"
+    if not expected:
+        # 没有显式期望库名 → 无法断言是跨库；按单库/未知拓扑处理（零回归）。
+        return "process"
+    # expected 有值但进程库名未配置：无法确认打到同一库。
+    return "unavailable"
+
+
 def parse_dsn(dsn: str) -> dict:
     """mysql://user:pass@host:port/db?charset=utf8mb4 → kwargs。"""
     u = urlparse(dsn)

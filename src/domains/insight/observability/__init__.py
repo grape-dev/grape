@@ -1207,6 +1207,34 @@ def collect_business_sampler():
         pass  # 采样失败不影响 /metrics
 
 
+# ===== obs_metric_rollup 读侧滞后（Issue #4336）=====
+# 预聚合读侧若停摆/读错库，趋势会整段为 0；暴露滞后分钟与可用性，接 deploy/alerts.yml。
+OBS_ROLLUP_LAG_MINUTES = Gauge(
+    "obs_rollup_lag_minutes",
+    "Minutes between now and the newest obs_metric_rollup bucket (read-side lag).",
+    registry=registry,
+)
+
+OBS_ROLLUP_AVAILABLE = Gauge(
+    "obs_rollup_available",
+    "1 when the insight rollup owner DB is readable from this process, else 0.",
+    registry=registry,
+)
+
+
+def collect_rollup_metrics():
+    """scrape 时刷新 rollup 读侧滞后/可用性（异常吞掉，不影响 /metrics）。"""
+    try:
+        from src.domains.insight.observability import metric_rollup as _mr
+        status = _mr.rollup_status()
+        OBS_ROLLUP_AVAILABLE.set(1 if status.get("available") else 0)
+        lag = status.get("lag_minutes")
+        if lag is not None:
+            OBS_ROLLUP_LAG_MINUTES.set(float(lag))
+    except Exception:
+        pass
+
+
 def on_metrics_scrape():
     """在 /metrics 端点被 scrape 时调用，触发 MySQL 指标采集 + BusinessSampler。
 
@@ -1216,6 +1244,7 @@ def on_metrics_scrape():
     collect_mysql_metrics()
     collect_business_sampler()
     collect_acp_state_db_metrics()
+    collect_rollup_metrics()
     # Issue #4203：进程/引擎子进程 RSS 与 cgroup 限额（拉取时采样，无新链路）
     collect_process_memory()
     # Issue #4445：/tmp tmpfs 水位 + janitor 清理量（拉取时采样）
