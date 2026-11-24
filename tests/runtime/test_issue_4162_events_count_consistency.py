@@ -92,13 +92,13 @@ def teardown_module():
         db.commit()
 
 
-def _insert_event(issue_id, status="completed"):
+def _insert_event(issue_id, status="completed", entity_type=""):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO events (repo_key, issue_id, event_type, agent_type, title, summary, status, entity_type, payload) "
             "VALUES (?,?,?,?,?,?,?,?,?)",
-            (REPO_KEY, issue_id, "issue_opened", "issue", f"evt-{issue_id}", "s", status, "", "{}"))
+            (REPO_KEY, issue_id, "issue_opened", "issue", f"evt-{issue_id}", "s", status, entity_type, "{}"))
         seq = c.lastrowid
         db.commit()
     return seq
@@ -297,3 +297,25 @@ class TestIssueDetailVcsFallback:
         assert d["source"] == "vcs"
         assert d["events_count"] == 2
         assert "events_read_error" not in d
+
+
+class TestGroupNarrowedNumbersBareForm:
+    def test_narrowed_numbers_matches_bare_storage_form(self, _seed, monkeypatch):
+        """收窄查询（numbers=[n]）兼容历史裸 N 行——与全量路径 _num_from_issue_id
+        归一口径一致，重查/兜底回填不得漏计裸形态行（Issue #4162）。"""
+        import src.domains.runtime.routes.issues as issues_mod
+        _insert_event("66", "completed")  # 裸形态存储行
+        g = issues_mod._group_events_by_issue([REPO_KEY], numbers=["66"])
+        evs = g.get("66") or []
+        assert len(evs) == 1
+
+    def test_narrowed_numbers_keeps_hash_form(self, _seed):
+        import src.domains.runtime.routes.issues as issues_mod
+        g = issues_mod._group_events_by_issue([REPO_KEY], numbers=[NUM])
+        assert len(g.get(NUM) or []) == 2
+
+    def test_narrowed_numbers_excludes_pr_events(self, _seed):
+        import src.domains.runtime.routes.issues as issues_mod
+        _insert_event("#pr_66", "completed", entity_type="pull_request")
+        g = issues_mod._group_events_by_issue([REPO_KEY], numbers=["66"])
+        assert (g.get("66") or []) == []
