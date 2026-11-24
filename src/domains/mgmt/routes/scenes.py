@@ -2819,6 +2819,15 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
     if preset_fields:
         advanced_options["preset_custom_fields"] = preset_fields
 
+    # 副本创建时显式报告「哪些高级选项没带过来」（C5 回归：高级选项写库要走加密保存路径）
+    _ao_not_copied = []
+    if str(work_branch or "main") != "main":
+        _ao_not_copied.append("work_branch")
+    _cf_names = [str(f.get("name")) for f in (custom_fields or [])
+                 if isinstance(f, dict) and f.get("name")]
+    if _cf_names:
+        _ao_not_copied.append("custom_fields: " + ", ".join(_cf_names))
+
     _existing_names = []
     try:
         for s in (_query_scenes_from_db(repo_key=repo_key) or []):
@@ -2833,6 +2842,11 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
 
     new_scene_id = str(uuid.uuid4())
     try:
+        # 只传 create_custom_scene 真实接受的参数。此前多传了 advanced_options，
+        # 该函数没有这个入参 → TypeError 被下面 except 捕获 → 400/500「场景复制失败」
+        # （宿主实测 C5：复制场景必 500）。高级选项涉及 is_secret 加密与 preset 声明，
+        # 不在复制路径里就地写库（会用明文覆盖密钥字段）；这里显式报告未复制项，
+        # 由用户在副本上重新配置。
         db_id = create_custom_scene(
             scene_id=new_scene_id, name=final_name,
             description=existing.get("description") or "",
@@ -2840,7 +2854,7 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             created_by=username, icon=source_icon or "",
             scene_type=existing.get("scene_type") or "standard",
             pr_subscription_enabled=pr_sub,
-            linked_repos=linked_repos, advanced_options=advanced_options)
+            linked_repos=linked_repos)
     except Exception as e:
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
@@ -2876,6 +2890,12 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         "dropped_linked_repos": dropped_linked_repos,
         "pr_subscription_disabled": pr_disabled,
         "source_config_parse_error": source_parse_error,
+        # 高级选项（工作分支 / 自定义变量）不在复制路径写库（is_secret 需走加密保存），
+        # 明确报告未复制项，避免「副本看起来一样、变量其实没带过来」。
+        "advanced_options_copied": False,
+        "advanced_options_not_copied": _ao_not_copied,
+        "advanced_options_note": ("高级选项未随副本复制：请在副本的「高级选项」里重新配置"
+                                  if _ao_not_copied else ""),
     }
 
 @router.put("/{scene_id}", operation_id="scenes_update", summary="Update scene", description="Updates a scene (repo/user scope directly; official immutable).")

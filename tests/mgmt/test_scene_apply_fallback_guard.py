@@ -154,3 +154,38 @@ def test_default_scene_empty_clears(monkeypatch):
 
     assert writes == [("gitcode:o/r", "")]
     assert "已清空" in out["message"]
+
+# ── 场景复制：不得把 create_custom_scene 不接受的入参传进去（宿主实测 C5） ──────────
+# 现象：复制场景必 500（"create_custom_scene() got an unexpected keyword argument
+# 'advanced_options'"）；TypeError 被 copy 路由的 except 捕获后包成 500。
+# 这里用静态检查守住「调用参数 ⊆ 函数签名」，成本低且能拦住同类回归。
+
+def _create_custom_scene_params() -> set:
+    import ast
+    src = open("src/domains/mgmt/pipeline_config.py", encoding="utf-8").read()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.FunctionDef) and node.name == "create_custom_scene":
+            args = [a.arg for a in node.args.args] + [a.arg for a in node.args.kwonlyargs]
+            return set(args)
+    raise AssertionError("没找到 create_custom_scene 定义")
+
+
+def test_create_custom_scene_calls_pass_only_real_params():
+    import ast
+    params = _create_custom_scene_params()
+    src = open("src/domains/mgmt/routes/scenes.py", encoding="utf-8").read()
+    offenders = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "create_custom_scene":
+            for kw in node.keywords:
+                if kw.arg and kw.arg not in params:
+                    offenders.append(f"line {kw.value.lineno}: {kw.arg}")
+    assert not offenders, f"传了 create_custom_scene 不接受的入参（会让复制/应用直接 500）：{offenders}"
+
+
+def test_copy_scene_route_reports_advanced_options_not_copied():
+    """复制响应必须显式说明高级选项未复制（避免副本「看起来一样、变量没带过来」）。"""
+    src = open("src/domains/mgmt/routes/scenes.py", encoding="utf-8").read()
+    assert "advanced_options_copied" in src
+    assert "advanced_options_not_copied" in src
+    assert "高级选项未随副本复制" in src
