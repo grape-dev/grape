@@ -363,15 +363,20 @@ def _group_read_failed(group_map) -> bool:
     return bool(getattr(group_map, "read_failed", False))
 
 
-def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> dict:
+def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> IssueEventGroups:
     """仓库内 issue_id → events 列表（seq 升序），带时间格式化。
 
     Issue #252: 排除 entity_type='pull_request' 的事件，PR 事件不混入 issue 展示
     （编号相同时 PR 事件与 issue 事件分离，避免关联混淆）。
     向后兼容：旧事件无 entity_type（空串），视为 issue 事件正常分组。
-    numbers（Issue #542）：可选 issue number 集合，非空时 SQL 按 `issue_id IN ('#n',...)`
-    收窄（events 表 issue_id 规范写路径恒为 `#N`；`#pr_` 伪 ID 由
+    numbers（Issue #542）：可选 issue number 集合，非空时 SQL 按
+    `issue_id IN ('#n','n',...)` 收窄，候选集由内核 `issue_id_candidates` 派生
+    （事件表 issue_id 规范写路径是 `#N`，历史行存在裸 `N`；`#pr_` 伪 ID 由
     _query_pr_subscription_events 独立处理，不受影响）。
+
+    返回（Issue #4162 / QA P2-2）：`IssueEventGroups`（dict 子类）——仍是
+    issue_number → events 的映射，附加 `read_failed` 属性表示本次聚合是否读失败；
+    调用方一律经 `_group_read_failed()` 消费，禁止再把读失败当普通空分组。
     """
     from src.kernel.session_manager import db, db_lock
     import json as _json
