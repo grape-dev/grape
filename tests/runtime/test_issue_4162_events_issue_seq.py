@@ -265,3 +265,64 @@ class TestEventsListSeqFilter:
         r = client.get(LIST_URL, params={"seq": target, "status": "completed"}, headers=_headers)
         assert r.status_code == 200
         assert r.json()["total"] == 1
+
+
+class TestIssueFilterAlignsWithIssuesView:
+    """QA P2-1：`--issue` 与 issues 视图同口径（排除 entity_type='pull_request'）。
+
+    PR 类事件以「关联 issue 的 `#N` + entity_type='pull_request'` 落库
+    （event_pipeline.py:2880、2940-2945）；issues 视图 `_group_events_by_issue`
+    显式排除它们（Issue #252）。events list `--issue` 若只按 issue_id 匹配，
+    同一 Issue 的事件数与 issues detail.events_count / issues events.total
+    就不相等（文档「与 issues 视图计数一致」随之失真）。
+    """
+
+    def _issues_events_total(self, num):
+        r = client.get(f"/api/issues/{OWNER}/{REPO}/{num}/events", headers=_headers)
+        assert r.status_code == 200, r.text
+        return r.json()["total"]
+
+    def test_pr_typed_event_excluded_from_issue_filter(self, _seed_events):
+        _insert_event("#101", "completed", entity_type="pull_request")
+        r = client.get(LIST_URL, params={"issue": "#101"}, headers=_headers)
+        assert r.status_code == 200
+        d = r.json()
+        # 该 #101 共有 3 行，其中 1 行是 PR 关联事件 → 仅 2 行属于该 Issue
+        assert d["total"] == 2
+        assert all(e.get("entity_type") != "pull_request" for e in d["events"])
+
+    def test_total_matches_issues_events_view(self, _seed_events):
+        _insert_event("#101", "completed", entity_type="pull_request")
+        r = client.get(LIST_URL, params={"issue": "101"}, headers=_headers)
+        assert r.status_code == 200
+        # 同一 Issue 在 events list --issue 与 issues events 的 total 必须一致
+        assert r.json()["total"] == self._issues_events_total("101")
+
+    def test_pr_typed_row_of_other_number_excluded(self, _seed_events):
+        _insert_event("#7", "completed", entity_type="pull_request")
+        r = client.get(LIST_URL, params={"issue": "#7"}, headers=_headers)
+        assert r.status_code == 200
+        assert r.json()["total"] == 1
+
+    def test_pr_subscription_ref_passthrough_unaffected(self, _seed_events):
+        # `#pr_<n>` 伪 id 只命中伪 id 行；PR 关联事件（#N + pull_request）不因该规则消失
+        _insert_event("#7", "completed", entity_type="pull_request")
+        r = client.get(LIST_URL, params={"issue": "#pr_7"}, headers=_headers)
+        assert r.status_code == 200
+        d = r.json()
+        assert d["total"] == 1
+        assert d["events"][0]["issue_id"] == "#pr_7"
+
+    def test_legacy_rows_without_entity_type_kept(self, _seed_events):
+        # 旧事件 entity_type 可能为空串/NULL——不得被 SQL `!=` 的 NULL 语义误杀
+        _insert_event("#101", "completed", entity_type="")
+        r = client.get(LIST_URL, params={"issue": "#101"}, headers=_headers)
+        assert r.status_code == 200
+        assert r.json()["total"] == 3
+
+    def test_unfiltered_list_still_returns_pr_typed_events(self, _seed_events):
+        # 不带 issue 过滤时全量视图不受影响（PR 关联事件仍在）
+        _insert_event("#101", "completed", entity_type="pull_request")
+        r = client.get(LIST_URL, headers=_headers)
+        assert r.status_code == 200
+        assert r.json()["total"] == 7
