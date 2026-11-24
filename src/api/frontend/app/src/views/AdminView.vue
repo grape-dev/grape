@@ -1210,8 +1210,16 @@ if (getToken()) {
   api('/config')
     .then(() => {
       loggedIn.value = true
-      showCfg()
+      // Issue #4224：已登录重载时先问 /status——仍是初始/默认口令就直接进强制改密弹窗，
+      // 否则首屏一串 403 会先刷成“加载失败” toast（原 admin.js init 同款处理）。
+      return api('/status')
+        .then((s) => {
+          if (s && s.pwd_initial) { openPwdModal(true); return false }
+          return true
+        })
+        .catch(() => true)
     })
+    .then((go) => { if (go !== false) showCfg() })
     .catch(() => {})
 }
 </script>

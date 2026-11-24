@@ -1985,15 +1985,16 @@ def default_admin_password_active() -> bool:
     检测异常一律返回 False——不因检测失败影响启动（fail-open 仅限检测本身）。
     """
     try:
-        from src.user.db import get_meta_value
+        from src.domains.mgmt.user.db import get_meta_value
+        # meta 标记优先（账号被改名也成立）：admin_pwd_initial=1 = 初始/默认口令未改密
+        if get_meta_value("admin_pwd_initial") == "1":
+            return True
         with db_lock:
             c = db.cursor()
             c.execute("SELECT password_hash FROM admin_accounts WHERE LOWER(username)='admin'")
             row = c.fetchone()
         if not row:
             return False
-        if get_meta_value("admin_pwd_initial") == "1":
-            return True
         import hashlib
         return (row[0] or "") == hashlib.sha256(_DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
     except Exception:
