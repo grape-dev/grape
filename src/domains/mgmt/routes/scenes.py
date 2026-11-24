@@ -3508,7 +3508,22 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
     # 校验场景存在
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{scene_id}' 不存在"})
+        # 评审定案（C3）：这不是 bug 而是作用域语义——高级选项只挂在「仓库级场景副本」上，
+        # 内建 default / 市场数字 id 本来就不是仓库场景，写不进来是设计如此。
+        # 老文案「场景不存在」把人引向「是不是删了」，改成给出可执行路径。
+        _avail = []
+        try:
+            from src.api.pipeline_config import get_scenes
+            _avail = [s.get("id", "") for s in get_scenes(repo_key=repo_key)][:10]
+        except Exception:
+            _avail = []
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": (f"仓库 {repo} 下没有场景 '{scene_id}'：高级选项只能写在**仓库级场景副本**上。"
+                        f"内建 default、市场数字 id 都不是仓库场景——先用 grape_apply_scene / 场景市场应用一次"
+                        f"生成副本（id 形如 custom-xxxxxxxx），再对副本保存高级选项。"),
+            "scene_ids": _avail,
+        })
 
     # 校验 custom_fields name 非空/大写/保留冲突且不重复
     from src.kernel.scene_custom_env import custom_env_error, normalize_custom_field

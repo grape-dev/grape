@@ -189,3 +189,23 @@ def test_copy_scene_route_reports_advanced_options_not_copied():
     assert "advanced_options_copied" in src
     assert "advanced_options_not_copied" in src
     assert "高级选项未随副本复制" in src
+
+
+# ── C3 定案（评审）：高级选项只挂仓库级场景副本，404 文案必须给出可执行路径 ──────
+
+def test_advanced_options_404_explains_scope(monkeypatch):
+    from src.domains.mgmt.routes import scenes as sr
+
+    monkeypatch.setattr("src.api.pipeline_config._query_scene_by_id", lambda sid, repo_key="": None)
+    monkeypatch.setattr("src.api.pipeline_config.get_scenes", lambda repo_key="": [{"id": "custom-abc123"}])
+    monkeypatch.setattr(sr, "_resolve_repo_key", lambda r: "gitcode:o/r")
+
+    with pytest.raises(HTTPException) as ei:
+        sr.save_advanced_options(
+            "default", sr.AdvancedOptionsRequest(work_branch="main"), {"id": 1, "username": "u"}, repo="o/r")
+
+    assert ei.value.status_code == 404
+    msg = ei.value.detail["message"]
+    assert "仓库级场景副本" in msg, "必须说清只接受仓库副本（作用域语义），而不是含糊的「场景不存在」"
+    assert "custom-xxxxxxxx" in msg, "必须给出副本 id 形状，用户才知道下一步去哪拿"
+    assert ei.value.detail["scene_ids"] == ["custom-abc123"]
