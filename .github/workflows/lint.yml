@@ -247,3 +247,11 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4410_baseline_escalation.py \
                             tests/runtime/test_worktree_reuse_ahead_guard.py
+
+      - name: Obs rollup read path / lag regression (issue #4336)
+        # PR #2152 复审 Required：本单 5 个新用例（滞后量化、空桶重算、stale 回退
+        # live、跨域不可用显式化、/metrics 滞后指标）与既有断言修改此前只在本地
+        # 跑过，未接入任何 CI 白名单（lock-regression 只覆盖 tests/kernel/test_owner_db.py）。
+        # 接入后 rollup 读侧回归才有门禁，PR 描述的用例计数在 CI 可复算。
+        run: |
+          python -m pytest -q tests/insight/test_obs_metric_rollup.py
