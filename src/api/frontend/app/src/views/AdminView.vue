@@ -486,7 +486,7 @@
     <div v-if="pwdModal.open" class="modal">
       <div class="mbox">
         <h3>{{ t('pwd_modal.title') }}</h3>
-        <div class="msub">{{ t('pwd_modal.desc') }}</div>
+        <div class="msub">{{ t(pwdModal.forced ? 'pwd_modal.desc_forced' : 'pwd_modal.desc') }}</div>
         <input
           v-model="pwdModal.old"
           class="ipt mbox-ipt"
@@ -506,7 +506,7 @@
           :placeholder="t('pwd_modal.confirm_password')"
         />
         <div class="m-actions">
-          <button class="m-btn-o" @click="pwdModal.open = false">{{ t('pwd_modal.skip') }}</button>
+          <button v-if="!pwdModal.forced" class="m-btn-o" @click="pwdModal.open = false">{{ t('pwd_modal.skip') }}</button>
           <button class="m-btn-p" @click="changePwd">{{ t('pwd_modal.confirm') }}</button>
         </div>
       </div>
@@ -628,7 +628,8 @@ const loginWl = ref([])
 // 新渠道注册即出现在下拉里——前端不再写死平台集合。
 const lwProviders = ref([])
 
-const pwdModal = reactive({ open: false, old: '', new_: '', confirm: '' })
+// Issue #4224：forced=服务端受限态（初始/默认口令未改密），弹窗不可跳过
+const pwdModal = reactive({ open: false, forced: false, old: '', new_: '', confirm: '' })
 const userModal = reactive({ open: false, mode: 'create', user: null })
 const um = reactive({ username: '', email: '', password: '', nickname: '' })
 const userModalTitle = computed(() =>
@@ -743,6 +744,8 @@ async function jsonFetch(url, opts) {
     const e = new Error((data && data.detail && data.detail.message) || 'UNKNOWN')
     e.status = r.status
     e.error_code = (data && data.detail && data.detail.error_code) || 'UNKNOWN'
+    // Issue #4224：受限管理员调管理接口 → 统一进强制改密弹窗，避免满屏“加载失败”
+    if (e.error_code === 'PASSWORD_CHANGE_REQUIRED') { pwdModal.forced = true; pwdModal.open = true }
     // 409 影响面预检要把统计读出来（关闭平台前弹窗展示），否则前端只能干瞪眼
     e.detail = (data && data.detail) || null
     e.payload = data
@@ -765,7 +768,8 @@ function doLogin() {
       setToken(d.token)
       adminUser.value = d.user.username
       loggedIn.value = true
-      if (d.pwd_initial) pwdModal.open = true
+      // Issue #4224：服务端在受限态下只签发 pwd_change 作用域 token，弹窗不可跳过
+      if (d.pwd_initial) openPwdModal(true)
       showCfg()
     })
     .catch((e) => {
@@ -1023,7 +1027,8 @@ function submitUserModal() {
 }
 
 // ---------- change password ----------
-function openPwdModal() {
+function openPwdModal(forced) {
+  pwdModal.forced = !!forced
   pwdModal.open = true
 }
 function changePwd() {
@@ -1051,6 +1056,7 @@ function changePwd() {
     .then(() => {
       toast(t('pwd_modal.changed'), true)
       setToken(null)
+      pwdModal.forced = false
       pwdModal.open = false
       loggedIn.value = false
       loginPass.value = ''
