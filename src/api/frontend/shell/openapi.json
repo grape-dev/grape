@@ -1998,6 +1998,78 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo}/default-scene": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Set repo default scene",
+        "description": "Binds the repository default pipeline scene (managed_repos.dev_scene): new issues without an explicit scene_id use it. scene_id must be a scene under this repo (market apply creates one) or '' to clear. Read back after write; returns dev_scene.",
+        "operationId": "repos_default_scene_set",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDefaultSceneBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/{owner}/{repo}/git-credential": {
       "get": {
         "tags": [
@@ -32544,14 +32616,14 @@
               }
             ],
             "title": "Issue labels",
-            "description": "Comma-separated label string or label array. GitHub channel forwards an array; GitCode channel forwards a comma-separated string.",
+            "description": "Label array (strings only). Non-array input (including a comma-separated string) is rejected with 422 (Issue #4323). GitHub channel forwards an array; GitCode channel joins the array into a comma-separated string.",
             "default": "",
             "examples": [
-              "bug,P1",
               [
                 "bug",
                 "P1"
-              ]
+              ],
+              []
             ]
           },
           "assignee": {
@@ -34180,6 +34252,18 @@
         "type": "object",
         "title": "SceneTagsBody"
       },
+      "SetDefaultSceneBody": {
+        "properties": {
+          "scene_id": {
+            "type": "string",
+            "title": "Scene Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SetDefaultSceneBody",
+        "description": "scene_id 为空串 = 清空默认场景（回到智能推荐）。"
+      },
       "SetPasswordBody": {
         "properties": {
           "code": {
@@ -35807,7 +35891,8 @@
     "version": "2.3.0a1",
     "added": [
       "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}",
-      "/api/issues/{issue_id}/pipeline/trigger"
+      "/api/issues/{issue_id}/pipeline/trigger",
+      "/api/repos/{owner}/{repo}/default-scene"
     ],
     "removed": [],
     "deprecated": [
@@ -35815,7 +35900,7 @@
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 398,
+  "x-endpoint-count": 399,
   "x-groups": [
     "a2a",
     "agents",
@@ -35850,6 +35935,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "8caeec924",
-  "x-generated-at": "2026-11-25T02:53:30.563832+00:00"
+  "x-source-commit": "6ba40e09e",
+  "x-generated-at": "2026-11-25T06:49:57.296831+00:00"
 }

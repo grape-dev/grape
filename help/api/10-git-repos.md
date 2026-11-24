@@ -278,7 +278,7 @@ git log origin/<branch> --oneline -30
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `labels` | string/array | 标签 |
+| `labels` | array of strings | 标签（**仅字符串数组**，如 `["bug","P1"]`；非数组（含逗号分隔字符串）→ 422，错误信息指明期望为字符串数组，#4323） |
 | `assignee` | string | 责任人 |
 | `milestone_id` | int | 里程碑 `id`（优先，取 `milestones list` 的 `id`）；兼容历史 `number` 传参。GitCode 下游解析后映射为上游 `milestone` 参数（#640/#1005） |
 | `state` | string | Issue 状态迁移（对齐 GitHub `state_event`）：仅接受 `"reopen"` / `"close"`，其他取值后端返回 400 |
@@ -529,7 +529,7 @@ approval_reviewers_required_passed`；仅当
 | GET/issues | `grape git-repo issues --owner Jason7602 --repo hello --state open` |
 | POST/issues | `grape git-repo issues create --owner Jason7602 --repo hello --json '{"title":"bug: 列表为空","body":"复现步骤...","assignee":"Jason7602"}'` |
 | GET/issues/{number} | `grape git-repo issues get --owner Jason7602 --repo hello --number 5` |
-| PATCH/issues/{number} | `grape git-repo issues update --owner Jason7602 --repo hello --number 5 --json '{"state":"reopen","labels":"bug"}'` |
+| PATCH/issues/{number} | `grape git-repo issues update --owner Jason7602 --repo hello --number 5 --json '{"state":"reopen","labels":["bug"]}'` |
 | POST/issues/{number}/close | `grape git-repo issues close --owner Jason7602 --repo hello --number 5` |
 | GET/issues comments | `grape git-repo issues comments list --owner Jason7602 --repo hello --number 5` |
 | POST/issues comments | `grape git-repo issues comments create --owner Jason7602 --repo hello --number 5 --json '{"body":"已定位原因"}'` |

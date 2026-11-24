@@ -384,7 +384,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `labels` | string | 标签（逗号分隔字符串）或数组 |
+| `labels` | array of strings | 标签（**仅字符串数组**，如 `["bug","P1"]`；非数组（含逗号分隔字符串）→ 422，#4323；GitCode 通道下游 join 为逗号字符串） |
 | `assignee` | string | 责任人（单） |
 | `assignee_ids` | array | 责任人 id 数组（implementation 风格） |
 | `milestone_id` | int | 里程碑 `id`（优先，取 `milestones list` 的 `id`）；兼容历史 `number` 传参。GitCode 解析后映射为上游 `milestone`（#640/#1005） |
