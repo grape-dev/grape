@@ -31,7 +31,7 @@ echo "issue_id=$ISSUE_ID"   # 解析为空 → 说明无法确定 issue_id，与
   - 即使它叫别的 Issue 分支名，也不要因名字含其它 Issue 号就丢弃/改写为 main；仅当 PR 的 `base.ref` 明确指向其它分支（stacked PR 依赖）时以 PR base 为准。
   - 优先级：`$GRAPE_WORK_BRANCH`（权威）> PR `base.ref` > 仓库默认分支 > `main` 探测。
 - 按 `references/pr-config-check.md` 检查，不通过项记录到 `review_comments`（暂不评论）。
-- 有关联 Issue → `grape git-repo issues comments create ... --json '{"body":"[$AGENT_NAME] 📌 关联 PR #'"$PR_NUMBER"'"}'`；对应 Issue 是 bug → 更新标签 `bug,triaged`。
+- 有关联 Issue → `grape git-repo issues comments create ... --json '{"body":"[$AGENT_NAME] 📌 关联 PR #'"$PR_NUMBER"'"}'`；对应 Issue 是 bug → 更新标签 `["bug","triaged"]`（labels 必须为字符串数组，逗号字符串 → 422）。
 
 ### Step A2 · 变更检视
 ```bash
