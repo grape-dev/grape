@@ -202,3 +202,65 @@ class TestEventsListIssueFilter:
         r = client.get(LIST_URL, headers=_headers)
         assert r.status_code == 200
         assert r.json()["total"] == 6
+
+
+class TestEventsListSeqFilter:
+    """seq 过滤：精确 0/1 条；issue+seq AND 组合；跳过分页偏移；seq_scope=live。"""
+
+    def test_seq_exact_hit(self, _seed_events):
+        target = _seed_events["i101_done"]
+        r = client.get(LIST_URL, params={"seq": target}, headers=_headers)
+        assert r.status_code == 200
+        d = r.json()
+        assert d["total"] == 1
+        assert d["events"][0]["seq"] == target
+
+    def test_seq_miss_returns_empty(self, _seed_events):
+        r = client.get(LIST_URL, params={"seq": 99999999}, headers=_headers)
+        assert r.status_code == 200
+        d = r.json()
+        assert d["total"] == 0
+        assert d["events"] == []
+
+    def test_seq_with_issue_consistent(self, _seed_events):
+        target = _seed_events["i101_done"]
+        r = client.get(LIST_URL, params={"seq": target, "issue": "#101"}, headers=_headers)
+        assert r.status_code == 200
+        d = r.json()
+        assert d["total"] == 1
+        assert d["events"][0]["seq"] == target
+
+    def test_seq_with_issue_inconsistent_returns_empty(self, _seed_events):
+        # seq 属于 #101，但 issue 给 #7 → AND 不一致 → 空结果
+        target = _seed_events["i101_done"]
+        r = client.get(LIST_URL, params={"seq": target, "issue": "#7"}, headers=_headers)
+        assert r.status_code == 200
+        d = r.json()
+        assert d["total"] == 0
+        assert d["events"] == []
+
+    def test_seq_ignores_page_offset(self, _seed_events):
+        # seq 精确取回时跳过分页偏移：page=2 也取得到
+        target = _seed_events["i7"]
+        r = client.get(LIST_URL, params={"seq": target, "page": 2}, headers=_headers)
+        assert r.status_code == 200
+        d = r.json()
+        assert d["total"] == 1
+        assert d["events"][0]["seq"] == target
+
+    def test_seq_scope_live_in_response(self, _seed_events):
+        r = client.get(LIST_URL, headers=_headers)
+        assert r.status_code == 200
+        assert r.json()["seq_scope"] == "live"
+
+    def test_seq_scope_live_with_seq_filter(self, _seed_events):
+        target = _seed_events["i7"]
+        r = client.get(LIST_URL, params={"seq": target}, headers=_headers)
+        assert r.status_code == 200
+        assert r.json()["seq_scope"] == "live"
+
+    def test_seq_combined_with_status(self, _seed_events):
+        target = _seed_events["i101_done"]
+        r = client.get(LIST_URL, params={"seq": target, "status": "completed"}, headers=_headers)
+        assert r.status_code == 200
+        assert r.json()["total"] == 1
