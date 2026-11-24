@@ -179,11 +179,8 @@ _UPDATE_STATE_NEUTRAL = {"open", "opened", "reopen", "closed", "close"}
 _MILESTONE_ID_INT_HINT = ("'milestone_id' must be an integer milestone number "
                           "(use the `number` field from `grape git-repo milestones`, not the REST internal id)")
 
-# Issue #4323：issues update 的 `labels` 仅接受字符串数组——非数组（含逗号分隔
-# 字符串，用户反馈 14059 曾静默丢弃仍返 200）在请求校验层本地 422，错误信息
-# 指明字段名与期望类型；校验先于任何上游写入，杜绝部分成功。空值哨兵（None/""）
-# 维持「未提供」语义；数组入参行为不变（#581 通道适配继续生效）。
-# pulls update 的 labels 仍为 str|list（#581 存量行为，不在本 Issue 范围）。
+# Issue #4323：issues update `labels` 非字符串数组的拒绝文案（用户反馈 14059）。
+# 口径（空值/[] 的「不更新」语义、pulls update 不受影响）见 IssueUpdateBody.labels description。
 _LABELS_ARRAY_HINT = ("'labels' must be an array of strings (e.g. [\"bug\", \"P1\"]); "
                       "a comma-separated string is not accepted, pass a JSON array instead")
 
@@ -255,26 +252,26 @@ class IssueUpdateBody(BaseModel):
         json_schema_extra={"examples": [{"state": "reopen"}]},
     )
 
-    labels: str | list[str] = Field(
-        "",
+    labels: list[str] | None = Field(
+        None,
         title="Issue labels",
-        description="Label array (strings only). Non-array input (including a "
-                    "comma-separated string) is rejected with 422 (Issue #4323). "
-                    "GitHub channel forwards an array; GitCode channel joins the "
-                    "array into a comma-separated string.",
-        examples=[["bug", "P1"], []],
+        description="Label array of strings (e.g. [\"bug\",\"P1\"]); the only accepted "
+                    "update form. Non-array input (including a comma-separated string "
+                    "like \"bug,P1\") is rejected with 422 before any upstream write "
+                    "(Issue #4323). No update: the field omitted, or null/\"\" (both "
+                    "normalized to null), or an empty array []; labels cannot be cleared "
+                    "through this field — [] is a no-op, not a wipe. GitHub channel "
+                    "forwards the array; GitCode channel joins it into a comma-separated "
+                    "string.",
+        examples=[["bug", "P1"]],
     )
 
     @field_validator("labels", mode="before")
     @classmethod
     def _validate_labels_array(cls, v):
-        """Issue #4323：labels 类型前置校验（仅字符串数组；空值哨兵除外）。
-
-        非数组（含逗号分隔字符串）与含非字符串元素的数组 → ValueError →
-        FastAPI 请求校验 422（先于端点体执行，天然「校验先于落库」，无部分写入）。
-        """
+        """空值哨兵（None/""）归一为 None＝不更新；仅字符串数组放行（见字段 description）。"""
         if v is None or v == "":
-            return ""
+            return None
         if not isinstance(v, list) or any(not isinstance(_s, str) for _s in v):
             raise ValueError(_LABELS_ARRAY_HINT)
         return v

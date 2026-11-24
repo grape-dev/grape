@@ -1,4 +1,4 @@
-﻿# Git 仓库统一接口（/api/git-repo）
+# Git 仓库统一接口（/api/git-repo）
 
 > 设计：技能/第三方访问 Git 仓库资源（Issue/PR/内容/分支等）时，统一走 grape 的 Git 仓库 API。
 > ⚠️ **grape `/api/repos` 是平台业务接口**（托管/同步/成员/部署 URL 等，见 02-repos.md）；**本接口 `/api/git-repo` 是 Git 仓库透传**（Issue/PR/内容/分支等由 gitcode/github/gitlab 提供）。
@@ -384,7 +384,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `labels` | array of strings | 标签（**仅字符串数组**，如 `["bug","P1"]`；非数组（含逗号分隔字符串）→ 422，#4323；GitCode 通道下游 join 为逗号字符串） |
+| `labels` | array of strings \| null | 标签。**仅字符串数组**（如 `["bug","P1"]`）可更新；非数组（含逗号分隔字符串 `"bug,P1"`）→ 422（#4323）。未传 / `null` / `""` 等价「不更新」，`[]` 亦为不更新（**无法用 `[]` 清空标签**）。GitCode 通道下游 join 为逗号字符串 |
 | `assignee` | string | 责任人（单） |
 | `assignee_ids` | array | 责任人 id 数组（implementation 风格） |
 | `milestone_id` | int | 里程碑 `id`（优先，取 `milestones list` 的 `id`）；兼容历史 `number` 传参。GitCode 解析后映射为上游 `milestone`（#640/#1005） |

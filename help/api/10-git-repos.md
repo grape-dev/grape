@@ -278,7 +278,7 @@ git log origin/<branch> --oneline -30
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `labels` | array of strings | 标签（**仅字符串数组**，如 `["bug","P1"]`；非数组（含逗号分隔字符串）→ 422，错误信息指明期望为字符串数组，#4323） |
+| `labels` | array of strings \| null | 标签。**仅字符串数组**（如 `["bug","P1"]`）可更新；非数组（含逗号分隔字符串 `"bug,P1"`）→ 422，错误信息指明期望为字符串数组（#4323）。未传 / `null` / `""` 等价「不更新」，`[]` 亦为不更新（**无法用 `[]` 清空标签**） |
 | `assignee` | string | 责任人 |
 | `milestone_id` | int | 里程碑 `id`（优先，取 `milestones list` 的 `id`）；兼容历史 `number` 传参。GitCode 下游解析后映射为上游 `milestone` 参数（#640/#1005） |
 | `state` | string | Issue 状态迁移（对齐 GitHub `state_event`）：仅接受 `"reopen"` / `"close"`，其他取值后端返回 400 |

@@ -1,13 +1,13 @@
 """Issue #581：issues/pulls update labels 双通道适配测试.
 
 覆盖：
-- GitHub 通道：labels 数组 → 字符串数组直传（逗号分隔字符串在 issues update 已
-  被 #4323 类型校验拒绝 422；pulls update 仍接受 str|list）
-- GitCode 通道：labels 数组 join 为逗号字符串（issues update 逗号字符串 → 422
-  见 #4323；pulls update 逗号字符串原样透传保持存量行为）
+- GitHub 通道：labels 数组 → 字符串数组直传（pulls update 仍接受 str|list）
+- GitCode 通道：labels 数组 join 为逗号字符串（pulls update 逗号字符串原样透传保持存量行为）
 - 空项/边界：空列表、纯空白项
 - Pydantic 模型：pulls update labels 接受 str|list（CLI --json 数组不再 422）；
   issues update labels 仅接受字符串数组（#4323 收紧）
+- 交叉引用：issues update 的标签类型拒绝（非数组 → 422、零上游调用）由
+  tests/runtime/test_issue_4323_labels_type_validation.py 独占断言，本文件不重复
 """
 import pytest
 from fastapi.testclient import TestClient
@@ -111,15 +111,9 @@ def test_provider_labels_empty_passthrough():
 
 
 # ---------------- API 端点测试（GitHub 通道） ----------------
-
-def test_github_issues_update_labels_string_rejected_422(github_calls, _client):
-    """Issue #4323：issues update 的 labels 仅接受字符串数组——逗号分隔字符串
-    在请求校验层被本地 422 拒绝（不再 split 透传），且零上游调用。"""
-    _override_user(f"github:{OWNER}/{REPO}")
-    r = _client.patch(f"/api/git-repo/{OWNER}/{REPO}/issues/7", json={"labels": "bug,P1"})
-    assert r.status_code == 422
-    assert "array of strings" in str(r.json())
-    assert github_calls == []
+# issues update 的标签类型拒绝（非数组 → 422、零上游调用）按 #4323 归属集中在
+# tests/runtime/test_issue_4323_labels_type_validation.py（GitHub / GitCode 两通道各一），
+# 本文件只锁 #581 通道适配面（数组 → 上游形态），不重复断言同一行为。
 
 
 def test_github_issues_update_labels_array_direct(github_calls, _client):
@@ -160,15 +154,7 @@ def test_github_empty_labels_omitted_from_payload(github_calls, _client):
 
 
 # ---------------- API 端点测试（GitCode 通道回归） ----------------
-
-def test_gitcode_issues_update_labels_string_rejected_422(gitcode_calls, _client):
-    """Issue #4323：issues update 的 labels 仅接受字符串数组——逗号分隔字符串
-    本地 422 拒绝（不再原样透传），零上游调用。"""
-    r = _client.patch(f"/api/git-repo/{OWNER}/{REPO}/issues/7", json={"labels": "bug,P1"})
-    assert r.status_code == 422
-    assert "array of strings" in str(r.json())
-    assert gitcode_calls == []
-
+# issues update 的标签类型拒绝（逗号字符串 → 422）同样归属 #4323 用例文件，此处不重复。
 
 def test_gitcode_pulls_update_labels_string_passthrough(gitcode_calls, _client):
     r = _client.patch(f"/api/git-repo/{OWNER}/{REPO}/pulls/9", json={"labels": "bug,P1"})
@@ -188,9 +174,9 @@ def test_gitcode_issues_update_labels_list_joined(gitcode_calls, _client):
 # ---------------- Pydantic 模型（#581 放宽 + #4323 issues 收紧） ----------------
 
 def test_models_labels_type_acceptance():
-    # issues update（#4323 收紧）：仅字符串数组；空值哨兵保持「未提供」语义
+    # issues update（#4323 收紧）：仅字符串数组；空值哨兵（未传/None/""）归一为 None＝不更新
     assert IssueUpdateBody(labels=["bug", "P1"]).labels == ["bug", "P1"]
-    assert IssueUpdateBody(labels="").labels == ""
+    assert IssueUpdateBody(labels="").labels is None
     with pytest.raises(ValidationError):
         IssueUpdateBody(labels="bug")
     # pulls update（#581 存量行为不变）：str|list 均可
@@ -199,7 +185,6 @@ def test_models_labels_type_acceptance():
 
 
 def test_model_rejects_other_types():
-    from pydantic import ValidationError
     with pytest.raises(ValidationError):
         IssueUpdateBody(labels=123)
     with pytest.raises(ValidationError):

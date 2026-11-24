@@ -32606,24 +32606,22 @@
           "labels": {
             "anyOf": [
               {
-                "type": "string"
-              },
-              {
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
+              },
+              {
+                "type": "null"
               }
             ],
             "title": "Issue labels",
-            "description": "Label array (strings only). Non-array input (including a comma-separated string) is rejected with 422 (Issue #4323). GitHub channel forwards an array; GitCode channel joins the array into a comma-separated string.",
-            "default": "",
+            "description": "Label array of strings (e.g. [\"bug\",\"P1\"]); the only accepted update form. Non-array input (including a comma-separated string like \"bug,P1\") is rejected with 422 before any upstream write (Issue #4323). No update: the field omitted, or null/\"\" (both normalized to null), or an empty array []; labels cannot be cleared through this field — [] is a no-op, not a wipe. GitHub channel forwards the array; GitCode channel joins it into a comma-separated string.",
             "examples": [
               [
                 "bug",
                 "P1"
-              ],
-              []
+              ]
             ]
           },
           "assignee": {
@@ -35935,6 +35933,11 @@
     "task",
     "tasks"
   ],
+<<<<<<< HEAD
   "x-source-commit": "6ba40e09e",
   "x-generated-at": "2026-11-25T06:49:57.296831+00:00"
+=======
+  "x-source-commit": "f35e7c138",
+  "x-generated-at": "2026-11-24T16:48:19.278253+00:00"
+>>>>>>> 81920d5fc (fix(#4323): QA 复审硬违规1——labels 契约类型真实化 list[str] | None（机器契约与文档面同口径）)
 }
