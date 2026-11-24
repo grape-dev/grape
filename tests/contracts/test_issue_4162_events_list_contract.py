@@ -44,6 +44,14 @@ class TestContractParams:
         assert "live" in desc
         assert "archive" in desc
 
+    def test_issue_param_documents_issues_view_alignment(self):
+        # QA P2-1：`--issue` 与 issues 视图同口径（排除 entity_type=pull_request）
+        # 必须写进契约描述，否则文档「与 issues 视图计数一致」无契约依据。
+        params = _events_list_params()
+        desc = params["issue"].get("description") or ""
+        assert "pull_request" in desc
+        assert "issues views" in desc
+
     def test_existing_params_unchanged(self):
         params = _events_list_params()
         for name in ("page", "page_size", "status"):
@@ -55,6 +63,12 @@ class TestEventsDoc:
         text = _EVENTS_DOC.read_text(encoding="utf-8")
         seg = text.split("operation_id=events_list")[1].split("---")[0]
         assert "`issue`" in seg and "`seq`" in seg
+
+    def test_events_doc_documents_issues_view_alignment(self):
+        text = _EVENTS_DOC.read_text(encoding="utf-8")
+        seg = text.split("operation_id=events_list")[1].split("---")[0]
+        assert "entity_type='pull_request'" in seg
+        assert "issues events.total" in seg
 
     def test_events_doc_has_seq_scope_semantics(self):
         text = _EVENTS_DOC.read_text(encoding="utf-8")

@@ -21,10 +21,12 @@
 Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / title / status / created_at / started_at / completed_at / duration / summary / result / actor / runtime / skill`
 
 **`issue` 过滤（Issue #4162）**：按 `events.issue_id` 精确匹配，归一化规则 = strip → 去多余 `#` → 非空补 `#`：
-- `123` / `#123` / `##123` → 均归一为 `#123`（存储侧 `#N` 与历史裸 `N` 行同口径命中，与 issues 视图计数一致）；
+- `123` / `#123` / `##123` → 均归一为 `#123`（存储侧 `#N` 与历史裸 `N` 行同口径命中）；
+- **与 issues 视图同口径**：排除 `entity_type='pull_request'` 的 PR 关联事件（与 `issues detail.events_count` /
+  `issues events.total` 完全一致，见 Issue #252）；PR 关联事件仍可经不带 `issue` 的全量列表查看；
 - `#pr_<n>`（PR 订阅伪 ID）**原样透传**：`--issue "#pr_7"` 只命中 `issue_id="#pr_7"` 的事件，不混入 `#7`；
 - 空（显式传空）或 `#0` → 返回空结果（`total=0`），不回退全量；
-- 可与 `status`/分页叠加，`total` 与实际命中条数一致。
+- 可与 `status`/分页叠加，`total` 与实际命中条数一致；同一 Issue 的 `--issue` 命中数恒等于 `issues events.total`。
 
 **`seq` 过滤（Issue #4162）**：按 `e.seq` 精确匹配（0/1 条命中），仅在 `repo_key` 候选授权集合内收敛（`tk_` 会话 token 仍受绑定仓库 403 限制）；与 `issue` 同时给出按 AND 组合，不一致返回空结果；精确取回时忽略分页偏移（`?seq=S&page=2` 仍返回该事件）。
 

@@ -6920,7 +6920,7 @@
           "events"
         ],
         "summary": "List repository events",
-        "description": "Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).",
+        "description": "Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).",
         "operationId": "events_list",
         "parameters": [
           {
@@ -6988,10 +6988,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; `#pr_<n>` passthrough; empty or `#0` returns an empty result",
+              "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result",
               "title": "Issue"
             },
-            "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; `#pr_<n>` passthrough; empty or `#0` returns an empty result"
+            "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result"
           },
           {
             "name": "seq",
@@ -35635,6 +35635,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "acf658829",
-  "x-generated-at": "2026-11-24T02:39:28.992892+00:00"
+  "x-source-commit": "995257617",
+  "x-generated-at": "2026-11-24T03:20:04.223865+00:00"
 }
