@@ -3047,11 +3047,12 @@ def flow_reset(seq: int, body: FlowResetBody, request: Request):
     return {"ok": True, "stage": to_stage, "cancelled": cancelled}
 
 
-@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters.")
+@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. When `issue` and `status` are both given they are ANDed; COUNT uses the same filter as the list.")
 def list_events(owner: str, repo: str,
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=100),
                       status: str = Query("", pattern="^(pending|running|completed|failed)?$"),
+                      issue: str | None = Query(None, description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; `#pr_<n>` passthrough; empty or `#0` returns an empty result"),
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
     repo_key = to_repo_key(f"{owner}/{repo}")
@@ -3077,10 +3078,25 @@ def list_events(owner: str, repo: str,
     _rk_placeholders = ",".join("?" * len(_repo_keys))
 
     where_clauses = [f"e.repo_key IN ({_rk_placeholders})"]
-    params = _repo_keys
+    params = list(_repo_keys)
     if status:
         where_clauses.append("e.status=?")
         params.append(status)
+    # Issue #4162：可选 issue 过滤——n/#n/##n 归一化为 #n 后按 e.issue_id 精确匹配；
+    # #pr_<n> 形态原样透传；空或 #0 直接返回空结果（显式过滤意图，不回退全量）。
+    # 兼容存储侧 #N 与历史裸 N 两形态（与 issues 视图 _group_events_by_issue 计数同口径）。
+    if issue is not None:
+        _norm = issue.strip().lstrip("#")
+        if _norm:
+            _norm = "#" + _norm
+        if _norm in ("", "#0"):
+            return {"events": [], "total": 0, "page": page, "page_size": page_size}
+        _issue_ids = [_norm]
+        _bare = _norm[1:]
+        if _bare.isdigit():
+            _issue_ids.append(_bare)
+        where_clauses.append(f"e.issue_id IN ({','.join('?' * len(_issue_ids))})")
+        params.extend(_issue_ids)
 
     where_sql = " AND ".join(where_clauses)
 
