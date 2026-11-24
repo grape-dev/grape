@@ -6920,7 +6920,7 @@
           "events"
         ],
         "summary": "List repository events",
-        "description": "Paged event list for a repository with optional filters.",
+        "description": "Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).",
         "operationId": "events_list",
         "parameters": [
           {
@@ -6974,6 +6974,43 @@
               "default": "",
               "title": "Status"
             }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; `#pr_<n>` passthrough; empty or `#0` returns an empty result",
+              "title": "Issue"
+            },
+            "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; `#pr_<n>` passthrough; empty or `#0` returns an empty result"
+          },
+          {
+            "name": "seq",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored",
+              "title": "Seq"
+            },
+            "description": "Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored"
           }
         ],
         "responses": {
@@ -17751,7 +17788,7 @@
           "issues"
         ],
         "summary": "Trigger pending issue pipeline",
-        "description": "Issue #3621: triggers the pipeline for an issue created with `trigger_pipeline=false` (stage=created), reusing the issue_opened sync trigger path. Idempotent: 409 when stage is not created or the issue already has pipeline events. User-only.",
+        "description": "Issue #3621: triggers the pipeline for an issue created with `trigger_pipeline=false` (stage=created), reusing the issue_opened sync trigger path. Idempotent: 409 when stage is not created or the issue already has pipeline events. User-only. Issue #3913 (QA C3): a successful trigger writes an audit log entry (`issue_pipeline_triggered_from_created`, detail carries repo_key/issue_id/issue_number/from_stage=created/to_stage=vod/actor/seq; audit failure only warns and never blocks the trigger).",
         "operationId": "issues_trigger_pending_pipeline",
         "parameters": [
           {
@@ -35598,6 +35635,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "12d7adf31",
-  "x-generated-at": "2026-11-23T08:22:28.430359+00:00"
+  "x-source-commit": "acf658829",
+  "x-generated-at": "2026-11-24T02:39:28.992892+00:00"
 }

@@ -141,8 +141,16 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` 仓库 + Issue 编号 |
-| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
 | 返回 | 200 成功；404 Issue 不存在（含语义区分，见下）；401 未认证 |
+
+> **events_count 一致性（Issue #4162）**：`events_count` = 本地 events 条目数，与
+> `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
+> 本地存在该 number 的事件时收窄重查回填真实条数与事件（无事件才为 0）。DB 聚合读失败
+> 经收窄重查仍失败时，响应携带 `events_read_error: true` 可区分标识（不伪装成「0 条」假阴性）。
+> **seq 来源标注**：`events[]` 条目带 `seq_source: "live"`（本部署 events 表全局单调序号，
+> 与 `events list/detail` 同一序列，可按 seq 精确互查）；`pipeline.segments[]` 带
+> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与本地 seq 混淆）。
 
 > **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
 > `owner/repo + number` 调 VCS API 核实 Issue 存在性：存在 → 自动补建内部需求卡行并正常返回
@@ -193,10 +201,15 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（`grape_`/JWT/`tk_`）；`tk_` 限定其绑定仓库（跨仓库 → 403） |
 | Path | `{owner}` / `{repo}` / `{number}`（`5` 或 `#5` 均可，`#` 需 URL 编码 `%23`） |
-| 出参 | `{events: Event[], segments: 同 events, total: int}` |
+| 出参 | `{events: Event[], segments: 同 events, total: int, read_error?}` |
 | segments[].output | `{actions, conclusion, artifacts, next_step, issue_summary}`（来自 events.structured_output，无则省略） |
 | segments[].logs | 执行消息列表（来自 events.agent_logs） |
 | 返回 | 200（含空列表 → segments=[]）；403（tk_ 跨仓库）；404 Issue 不存在；401 未认证 |
+
+> **total 一致性与 seq_source（Issue #4162）**：`total` 与 `issues detail.events_count` 同口径
+> 同源（本地 events 条目数，seq 升序）；`events[]`/`segments[]` 条目带 `seq_source: "live"`
+> ——seq 为本部署 events 表全局单调序号，与 `events list --seq` / `events detail` 精确互查
+> 同一事件。DB 聚合读失败经收窄重查仍失败时，响应携带 `read_error: true`（区分读失败与真 0 条）。
 
 > 仅返回该 Issue 的事件，seq 升序；只读聚合，不影响 issue_state/events。该接口是事件数据在
 > Issues 主题下的按 Issue 聚合视图（operation_id=`issues_events`，CLI 根组为 `issues`）。

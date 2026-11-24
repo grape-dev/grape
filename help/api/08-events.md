@@ -14,11 +14,21 @@
 > scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token 均可）；`tk_` 限定其绑定仓库（跨仓库 → 403）。
 
 | Path | `{owner}` `{repo}` |
-| Query | `page`、`limit`、`event_type`、`issue_id`、`status`（可选中） |
-| 出参 | `{items: Event[], total}` |
-| CLI | `grape events list --owner {owner} --repo {repo} [--page N --page_size N --status ...] --json-out` |
+| Query | `page`、`page_size`、`status`、`issue`、`seq`（均可选；组合为 AND） |
+| 出参 | `{events: Event[], total, page, page_size, seq_scope: "live"}`（COUNT 与列表同源） |
+| CLI | `grape events list --owner {owner} --repo {repo} [--page N --page_size N --status ...] [--issue N] [--seq S] --json-out` |
 
 Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / title / status / created_at / started_at / completed_at / duration / summary / result / actor / runtime / skill`
+
+**`issue` 过滤（Issue #4162）**：按 `events.issue_id` 精确匹配，归一化规则 = strip → 去多余 `#` → 非空补 `#`：
+- `123` / `#123` / `##123` → 均归一为 `#123`（存储侧 `#N` 与历史裸 `N` 行同口径命中，与 issues 视图计数一致）；
+- `#pr_<n>`（PR 订阅伪 ID）**原样透传**：`--issue "#pr_7"` 只命中 `issue_id="#pr_7"` 的事件，不混入 `#7`；
+- 空（显式传空）或 `#0` → 返回空结果（`total=0`），不回退全量；
+- 可与 `status`/分页叠加，`total` 与实际命中条数一致。
+
+**`seq` 过滤（Issue #4162）**：按 `e.seq` 精确匹配（0/1 条命中），仅在 `repo_key` 候选授权集合内收敛（`tk_` 会话 token 仍受绑定仓库 403 限制）；与 `issue` 同时给出按 AND 组合，不一致返回空结果；精确取回时忽略分页偏移（`?seq=S&page=2` 仍返回该事件）。
+
+**seq 作用域（`seq_scope=live`）**：本视图（及 `events detail`、`issues detail` / `issues events` 的 events 条目）返回的 `seq` 为**本部署 events 表的全局单调序号**（live 域），跨实例/跨环境不保证相同；archive（event.json 档案）pipeline 段的 seq **另属一个域**（`seq_source=archive`），不得与本地 events.seq 混淆或直接换算。
 
 ---
 
@@ -26,10 +36,12 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 > scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token 均可）
 
 | Path | `{seq}` int |
-| 出参 | Event 完整对象（含 payload、agent_logs、result、archive） |
+| 出参 | Event 完整对象（含 payload、agent_logs、result、archive、`seq_scope: "live"`） |
 | archive | 结构化产出段 `{seq, agent, event_type, status, runtime, skill, output, logs}`；优先 `events.structured_output`，无则回退 event.json（weekly-05 起） |
 | 返回 | 200；404 |
 | CLI | `grape events detail --seq {seq} --json-out` |
+
+> seq 作用域同 events list：`seq_scope=live` = 本部署 events 表全局单调序号（与 `events list --seq` 精确互查同源）；archive 段 seq 属另一序列域。
 
 ---
 
