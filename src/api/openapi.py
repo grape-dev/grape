@@ -195,7 +195,7 @@ def _event_only_openapi_paths(prefixes=("/api/a2a",)) -> dict:
     return merged
 
 
-def _side_process_openapi_paths(router, prefixes) -> dict:
+def _side_process_openapi_paths(router, prefixes) -> tuple[dict, dict]:
     """把只注册在其它进程（Event / Worker / Insight）的路由并入契约（仅 schema）。
 
     四进程拆分后，a2a 只在 Event、runtime 全量路由只在 Worker、/api/obs 只在 Insight，
@@ -212,7 +212,7 @@ def _side_process_openapi_paths(router, prefixes) -> dict:
     try:
         from fastapi import FastAPI
     except Exception:  # pragma: no cover
-        return {}
+        return {}, {}
 
     scopes: dict = {}
     for r in getattr(router, "routes", []) or []:
@@ -253,6 +253,62 @@ def _side_process_openapi_paths(router, prefixes) -> dict:
     # 子 app 的 components.schemas 必须一起并入，否则 $ref 悬空（CLI/agent 解析不到 body 结构）
     sub_schemas = dict((sub_schema.get("components", {}) or {}).get("schemas") or {})
     return merged, sub_schemas
+
+
+# Issue #4326：只在 legacy 单进程入口（src/api/main.py）注册的路由族。
+# 四进程 mgmt 不挂这些 router，但 `contracts/openapi_baseline.json` 的组集合包含
+# plugin / plugins / sandbox 三组（基线由 legacy 全量渲染生成）——契约 owner 合并时
+# 必须一并补齐，否则合并结果永远缺这三组、门禁恒红。
+_LEGACY_ONLY_ROUTERS = (
+    ("src.domains.mgmt.routes.plugin_exec", "/api/plugins"),
+    ("src.domains.mgmt.routes.plugins", "/api/plugins"),
+    ("src.domains.mgmt.routes.plugins_agent", "/api/plugins"),
+    ("src.domains.mgmt.routes.plugin_market", "/api/plugin-market"),
+    ("src.domains.mgmt.routes.sandbox_admin", "/admin/sandbox"),
+)
+
+
+_LEGACY_SPEC_CACHE: dict | None = None
+
+
+def legacy_only_contract_spec() -> dict:
+    """legacy 单进程入口专属端点的契约片段（Issue #4326：plugin/plugins/sandbox 三组）。
+
+    与 `_side_process_openapi_paths` 同口径：临时 app 渲染 router schema，按前缀挑出
+    对外（`token_scope` 非 None）条目并注入 security / `x-token-scope`；
+    **只并 schema，不注册真实路由**（mgmt 进程不因此新增端点）。
+
+    返回 `{"paths": {...}, "components": {"schemas": {...}}}`；单个 router 缺失只 WARNING
+    跳过（契约聚合失败不应阻断启动，缺失组由合并后门禁标注），且**不缓存残缺结果**
+    （后台重试时仍可补齐）。
+    """
+    global _LEGACY_SPEC_CACHE
+    if _LEGACY_SPEC_CACHE is not None:
+        return json.loads(json.dumps(_LEGACY_SPEC_CACHE))
+
+    from importlib import import_module
+
+    paths: dict = {}
+    schemas: dict = {}
+    complete = True
+    for module, prefix in _LEGACY_ONLY_ROUTERS:
+        try:
+            router = getattr(import_module(module), "router")
+        except Exception as e:  # pragma: no cover - 半套代码/可选依赖
+            log.warning("openapi legacy-only merge skipped %s: %s", module, e)
+            complete = False
+            continue
+        _paths, _schemas = _side_process_openapi_paths(router, (prefix,))
+        for _p, _ops in _paths.items():
+            bucket = paths.setdefault(_p, {})
+            for _m, _op in _ops.items():
+                bucket.setdefault(_m, _op)
+        for _name, _sch in _schemas.items():
+            schemas.setdefault(_name, _sch)
+    spec = {"paths": paths, "components": {"schemas": schemas}}
+    if complete:
+        _LEGACY_SPEC_CACHE = spec
+    return json.loads(json.dumps(spec))
 
 
 import pathlib as _pl
@@ -680,11 +736,43 @@ def contract_integrity(schema: dict) -> dict:
 _BASELINE_FLOOR_RATIO = 0.9
 
 
+def enforce_contract_integrity(schema: dict) -> dict:
+    """合并后契约完整性门禁（Issue #4326：作用域从「逐进程、合并前」上移到「合并后」）。
+
+    - 严格口径：`contract_integrity` 的 `complete`（组集合双向钉死 + 端点数精确相等 +
+      登记清单全量在场）任一不满足 → `ContractDegradedError(report)`；
+    - 门禁错误透传 `ContractDegradedError`，基线缺失/损坏等基础设施错误转
+      `RuntimeError`（与 `custom_openapi` 既有口径一致，不静默吞掉）；
+    - 返回完整性报告，供 fail-open 落盘路径标注 `x-contract-missing-groups`。
+    """
+    try:
+        report = contract_integrity(schema)
+    except ContractDegradedError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"contract integrity check error: {e}")
+    if not report.get("complete"):
+        raise ContractDegradedError(report)
+    return report
 
 
 def custom_openapi(app, check_baseline: bool = True):
     """定制 /openapi.json 渲染：注入 securitySchemes + 只保留对外安全路由 + 逐操作 security。"""
     if app.openapi_schema:
+        # Issue #4326：缓存 schema 可能来自 `check_baseline=False` 的局部渲染（含契约聚合器
+        # 装回的合并契约）——此时再以 True 调用不能被缓存静默放行，须对缓存结果补过门禁，
+        # 通过后打标记避免每次请求重复校验。
+        if check_baseline and not getattr(app, "_contract_baseline_ok", False):
+            try:
+                _report = contract_integrity(app.openapi_schema)
+                if _report.get("missing_groups") or _report.get("missing_operations") \
+                        or _report.get("degraded"):
+                    raise ContractDegradedError(_report)
+            except ContractDegradedError:
+                raise
+            except Exception as _e:
+                raise RuntimeError(f"contract integrity check error: {_e}")
+            app._contract_baseline_ok = True
         return app.openapi_schema
     schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
     schema.setdefault("components", {})["securitySchemes"] = _SECURITY_SCHEMES
@@ -798,5 +886,6 @@ def custom_openapi(app, check_baseline: bool = True):
         raise
     except Exception as _e:
         raise RuntimeError(f"contract integrity check error: {_e}")
+    app._contract_baseline_ok = True
     app.openapi_schema = schema
     return schema
