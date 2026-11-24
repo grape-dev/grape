@@ -9,15 +9,20 @@
 - 拒绝路径零上游调用（校验先于任何写入，无部分写入）
 - 字符串数组 → 200，既有通道适配不变（GitCode join 逗号串 / GitHub 数组）
 - 空数组 → 200，labels 不进 payload（既有空值过滤语义不变）
+- 空值哨兵：未传 / `null` / `""` 等价「不更新」（`[]` 亦不更新，无法清空标签）
+- 机器契约：模型 schema 与落盘 openapi.json 的 labels 分支只含 array(string)/null，
+  不含 string——与 docs/help 文档面的「仅字符串数组」一致（QA 复审硬违规 1）
 - pulls update 的 labels 仍接受 str|list（#581 存量行为，不在本 Issue 范围）
 """
+import json
+import pathlib
+
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from src.api.main import app
 from src.api.deps import get_current_user_or_api_key
-from pydantic import ValidationError
-
 from src.api.git_repo_api import IssueUpdateBody
 
 UID = 43231
@@ -78,9 +83,13 @@ def test_model_accepts_string_array():
 
 
 def test_model_empty_sentinel_unchanged():
-    # 空值哨兵语义保持：None/"" 等同「未提供」（既有空值过滤语义不变）
-    assert IssueUpdateBody(labels="").labels == ""
-    assert IssueUpdateBody().labels == ""
+    # 空值哨兵语义保持：未传 / None / "" 等同「未提供」→ 归一为 None。
+    # 端点侧 _provider_labels(None) → ""，故「labels 不进 payload」行为不变。
+    assert IssueUpdateBody(labels="").labels is None
+    assert IssueUpdateBody(labels=None).labels is None
+    assert IssueUpdateBody().labels is None
+    # [] 亦为「不更新」（无法用空数组清空标签），由端点空值过滤丢弃
+    assert IssueUpdateBody(labels=[]).labels == []
 
 
 def test_model_rejects_string_labels():
@@ -95,6 +104,34 @@ def test_model_rejects_non_string_array_items():
         IssueUpdateBody(labels=["bug", 123])
     with pytest.raises(ValidationError):
         IssueUpdateBody(labels=["bug", None])
+
+
+# ---------------- 契约层：schema 分支必须与文档面一致（仅数组/null） ----------------
+
+def _labels_branches(prop: dict) -> list:
+    branches = prop.get("anyOf") or [prop]
+    return [b for b in branches if isinstance(b, dict)]
+
+
+def test_model_schema_labels_array_only():
+    """模型 schema 只 advertise array(string) / null，不含 string 分支。"""
+    prop = IssueUpdateBody.model_json_schema()["properties"]["labels"]
+    types = {b.get("type") for b in _labels_branches(prop)}
+    assert types == {"array", "null"}, prop
+    for b in _labels_branches(prop):
+        if b.get("type") == "array":
+            assert b["items"]["type"] == "string"
+
+
+def test_shipped_openapi_json_labels_array_only():
+    """落盘机器契约（/static/openapi.json 唯一权威副本）同口径——按契约生成的
+    消费方不会再把逗号字符串当合法入参（QA 复审硬违规 1 的回归锁）。"""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    doc = json.loads((root / "src/api/frontend/shell/openapi.json").read_text(encoding="utf-8"))
+    prop = doc["components"]["schemas"]["IssueUpdateBody"]["properties"]["labels"]
+    types = {b.get("type") for b in _labels_branches(prop)}
+    assert types == {"array", "null"}, prop
+    assert "array of strings" in prop["description"]
 
 
 # ---------------- API 级：非法类型 → 422（校验先于写入） ----------------
