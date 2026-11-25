@@ -695,6 +695,8 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         except Exception as e:
             raise HTTPException(status_code=503, detail={"code": 503, "message": f"接管会话校验失败：{e}"})
 
+    _resolve_errors = []
+
     def _bot():
         # agent 的评论/操作必须来自机器人账号：先按「回帖身份」解析（仓库 bot → 全局 bot，
         # 路径 B 仓库也不跳过），再退回执行链口径 mod.bot_token(rk)。
@@ -704,10 +706,12 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
             if _t:
                 return _t
         except Exception as _e:  # noqa: BLE001
+            _resolve_errors.append(_e)
             log.debug(f"git-repo bot identity token failed ({rk}): {_e}")
         try:
             return mod.bot_token(rk) or ""
-        except Exception:
+        except Exception as _e:  # noqa: BLE001
+            _resolve_errors.append(_e)
             return ""
 
     def _user():
@@ -718,7 +722,8 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
                 from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
                 username = (get_grape_account_by_id(uid) or {}).get("username", "")
             return mod.user_token(username, uid) or ""
-        except Exception:
+        except Exception as _e:  # noqa: BLE001
+            _resolve_errors.append(_e)
             return ""
 
     if user.get("agent_type") == "chat":
@@ -735,7 +740,39 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         tok = _user()
         if tok:
             return _IdentToken(tok, _ident)
-    raise HTTPException(status_code=502, detail={"code": 502, "message": f"{provider} 仓库 token 解析失败"})
+    # Issue #4351：写失败必须可归因——原实现把「链上异常」与「根本没有任何凭据」
+    # 折叠成同一句 502，Agent 无法判断是「该配凭据」还是「该查服务端故障」。
+    # 两档分开渲染，均带 provider/repo_key（便于按仓聚合告警）。
+    if _resolve_errors:
+        _err = _resolve_errors[0]
+        log.warning(f"git-repo token resolve failed ({rk}, provider={provider}): "
+                    f"{type(_err).__name__}: {_err}")
+        raise HTTPException(status_code=502, detail={
+            "code": 502,
+            "error_code": "CREDENTIAL_RESOLVE_FAILED",
+            "provider": provider,
+            "repo_key": rk,
+            "message": f"{provider} 仓库 token 解析失败（{type(_err).__name__}）",
+        })
+    _source = "none"
+    try:
+        from src.domains.mgmt.public import global_bot_token_source as _gb_source
+        _source = _gb_source(provider) or "none"
+    except Exception as _e:  # noqa: BLE001 - 归因失败不影响失败语义，降级为 none
+        log.debug(f"git-repo credential source probe failed ({rk}): {_e}")
+    # 424 = 可判定、可自助修复的凭据问题（与 GET /api/repos/{owner}/{repo}/git-credential
+    # 的 424 + CREDENTIAL_NOT_CONFIGURED 同口径：Agent 侧只需认一个码）。
+    raise HTTPException(status_code=424, detail={
+        "code": 424,
+        "error_code": "CREDENTIAL_NOT_CONFIGURED",
+        "provider": provider,
+        "repo_key": rk,
+        "credential_source": _source,
+        "message": (f"{provider} 该仓库无可用凭据（无仓库 bot；路径 A 全局 bot 来源链"
+                    f"「平台行 → meta → 种子文件」结论={_source}）；"
+                    f"请在管理面配置 PUT /api/admin/repo-platforms/{provider}/bot "
+                    f"或写 meta global_bot_{provider}_token"),
+    })
 
 
 def _vcs_url(owner: str, repo: str, subpath: str, params: dict | None = None,
@@ -985,8 +1022,13 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             _hint = _repo_case_mismatch_hint()
             if _hint:
                 msg = f"{msg}；{_hint}"
-        raise HTTPException(status_code=e.status_code,
-                            detail={"code": e.status_code, "message": msg})
+        _detail = {"code": e.status_code, "message": msg}
+        if e.status_code in (401, 403):
+            # Issue #4351：写失败必须可归因——401/403 是「凭据在但无权限/已过期」，
+            # 与 424 CREDENTIAL_NOT_CONFIGURED（根本没有凭据）区分开。
+            # 纯增量字段：上游状态码与 message 语义零变更（#549/#558 契约保持）。
+            _detail["error_code"] = "TOKEN_PERMISSION_INSUFFICIENT"
+        raise HTTPException(status_code=e.status_code, detail=_detail)
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")
         if method != "GET":
