@@ -12,12 +12,17 @@
 | 8 | 告警规则 giveup(critical) + restart-storm(warning, 1h>2) | `deploy/alerts.yml` | ✅ |
 | 9 | shellcheck + 静态契约 + 状态机行为级测试（宽限/计数复位/退避/熔断/复归/指标） | `tests/deploy/test_issue_4438_worker_watchdog.py` | ✅ |
 | 10 | 全量回归（tests/deploy + tests/scripts 相关门禁）+ `make lint` | — | ✅ |
-| 11 | M2 生产节点回归（内存压测/SIGSTOP/restarts_total 1h≤2/502 1h≤10） | sre 部署阶段 | ⏳ 待 sre |
+| 11 | QA 复审 Required：看门狗安装移到 §5 健康核对后 + 首启 `last_restart_ts` 初始化 | `scripts/install-grape-systemd.sh`、`grape-worker-watchdog.sh` | ✅ |
+| 12 | QA 复审 Required：安装器端口一致性护栏（与 `grape-systemd-run.sh` 同源，不一致 `exit 1`） | `scripts/install-grape-systemd.sh` | ✅ |
+| 13 | QA 复审 Required：STATE_DIR 不可写 fail-closed（启动探测 + 写失败 exit 1） | `deploy/systemd/grape-worker-watchdog.sh` | ✅ |
+| 14 | QA 复审 Required：导出 systemd NRestarts（含自愈重启），修正验收/告警/giveup 文案 | 脚本 + `deploy/alerts.yml` | ✅ |
+| 15 | QA 复审 Suggestion：熔断日志节流、600 封顶说明与用例、看门狗心跳序列与告警、unit 加固、shellcheck CI fail、补 restart 失败/STATE_DIR/http-5xx/轮询用例 | 脚本/unit/alerts/tests/docs | ✅ |
+| 16 | M2 生产节点回归（内存压测/SIGSTOP/NRestarts 1h≤2/502 1h≤10） | sre 部署阶段 | ⏳ 待 sre |
 
 ## 门禁结果
 
-- `pytest tests/deploy/test_issue_4438_worker_watchdog.py`：all passed（shellcheck 项随二进制可用性自动生效）。
-- `pytest tests/deploy tests/scripts -q`：既有用例全绿（含 #4203 installer 断言、#3750 alerts.yml 断言）。
+- `pytest tests/deploy/test_issue_4438_worker_watchdog.py`：31 passed, 1 skipped（shellcheck 项随二进制可用性自动生效；CI 缺 binary 时 fail）。
+- `pytest tests/deploy tests/scripts -q`：211 passed；基线既有红 `test_scan_cross_domain_reads.py` 5 例与本次改动无关。
 - `make lint`：rc=0；`python3 scripts/check-arch.py`：PASS（无 src/ 改动，无新增模块级环）。
 - 敏感信息增量扫描（origin/arch-weekly-11-ljt...HEAD）：0 命中。
 
