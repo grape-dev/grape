@@ -102,6 +102,26 @@ def test_upstream_404_keeps_plain_passthrough(monkeypatch):
     assert "error_code" not in ei.value.detail
 
 
+def test_upstream_404_keeps_case_mismatch_hint(monkeypatch):
+    """Issue #3397 的大小写诊断不得被 #4351 的分档改写吃掉（合并冲突的回归锁）。
+
+    两处改动落在同一个 except 分支：404 追加诊断文案、401/403 追加 error_code。
+    若把分支改写成只返回 `{"code","message"}`（或反之），这里会红。
+    """
+    mod = gra._provider_module(_P)
+
+    def _gone(method, url, token, body=None):
+        raise UpstreamAPIError(method, url, 404, "Not Found", provider="Gitee")
+
+    monkeypatch.setattr(mod, "request", _gone)
+    monkeypatch.setattr(gra, "_repo_case_mismatch_hint", lambda: "仓登记写法为 A/B")
+    with pytest.raises(HTTPException) as ei:
+        gra._vcs_req(_P, "GET", "https://gitee.com/api/v5/repos/a/b", "t")
+    exc = ei.value
+    assert exc.status_code == 404
+    assert "仓登记写法为 A/B" in exc.detail["message"], exc.detail
+
+
 @pytest.mark.parametrize("endpoint", ["create_issue_comment", "create_pull_comment"])
 def test_comment_write_endpoints_use_attributable_resolver(endpoint):
     """结构守卫：两个评论写入口必须经 `_repo_token`（回执不可被旁路）。"""
