@@ -79,6 +79,47 @@ _REPO_BOT_CACHE_MAX_ENTRIES = 2048
 _repo_bot_cache: dict = {}
 
 
+# ── D91 缺 token 告警去重（Issue #4351）─────────────────────────────────────
+# 动因：`GlobalBotToken._fetch` 每被调用一次就打一条
+# `global bot token missing for provider=...`，单仓被反复请求即放大成 54 条/小时，
+# 「配置错误」这条唯一观测点自己变成了噪声。
+#
+# 口径（验收「1 小时窗口 0~1 条」）：
+#   - key = `(provider, repo_key)`，与告警文案里的两个可归因维度一致；
+#   - 窗口内首条：完整告警（含来源结论 + 修复入口）；
+#   - 窗口内后续：只计数（debug），不再 WARNING；
+#   - 窗口滚动：先补一条「上一窗口另有 N 次已折叠」汇总，再输出新首条
+#     ——固定窗口而非永久抑制，周期性复发仍然可见（同 #3759 口径）。
+_GLOBAL_BOT_MISSING_WINDOW_DEFAULT = 3600.0
+_global_bot_missing_deduper = None
+_global_bot_missing_deduper_lock = threading.Lock()
+
+
+def _global_bot_missing_window_seconds() -> float:
+    """去重窗口（秒）；`GRAPE_GLOBAL_BOT_MISSING_WINDOW_SECONDS` 可覆盖（测试/调参）。"""
+    try:
+        return max(1.0, float(os.environ.get("GRAPE_GLOBAL_BOT_MISSING_WINDOW_SECONDS", "")
+                              or _GLOBAL_BOT_MISSING_WINDOW_DEFAULT))
+    except (TypeError, ValueError):
+        return _GLOBAL_BOT_MISSING_WINDOW_DEFAULT
+
+
+def global_bot_missing_deduper():
+    """惰性构造 D91 告警窗口去重器（进程内单例）。"""
+    global _global_bot_missing_deduper
+    if _global_bot_missing_deduper is None:
+        with _global_bot_missing_deduper_lock:
+            if _global_bot_missing_deduper is None:
+                from src.kernel.log_dedupe import WindowDeduper
+                _global_bot_missing_deduper = WindowDeduper(_global_bot_missing_window_seconds())
+    return _global_bot_missing_deduper
+
+
+def reset_global_bot_missing_dedupe() -> None:
+    """清空 D91 告警窗口状态（测试/运维用；纯进程内状态，无外部副作用）。"""
+    global_bot_missing_deduper().reset()
+
+
 def repo_bot_token_cache_ttl() -> float:
     """解析缓存 TTL（秒）：``GRAPE_REPO_BOT_TOKEN_CACHE_TTL`` 可覆盖，钳制到 [0, 60]。"""
     raw = os.environ.get("GRAPE_REPO_BOT_TOKEN_CACHE_TTL", "")
@@ -105,46 +146,6 @@ def _repo_bot_cache_get(key: tuple):
 #: 不入缓存的解析来源：存储读失败（``error``）以及「rc 读失败后 legacy 回落」
 #: （``legacy_rc_error``）。两者都是瞬时故障态，缓存会把错误冻结一个 TTL 窗口。
 _UNCACHEABLE_SOURCES = frozenset({"error", "legacy_rc_error"})
-
-
-# ── Issue #4343：全局 bot token 缺失告警窗口聚合（降噪）──────────────────────
-# 未配置全局 bot token 是静态配置事实，不是每次请求的运行故障；解析候选链逐键
-# 触发时同 provider 会重复告警（实测单次 pipeline 查询可达 4 条）。窗口内只落
-# 1 条 WARNING（可归因观测点保留），窗口内后续降 INFO。
-_GLOBAL_TOKEN_MISSING_WARN_WINDOW_ENV = "GRAPE_GLOBAL_TOKEN_MISSING_WARN_WINDOW_SECONDS"
-_GLOBAL_TOKEN_MISSING_WARN_WINDOW_DEFAULT = 300
-_global_token_missing_warn_at: dict = {}
-_global_token_missing_lock = threading.Lock()
-
-
-def _global_token_missing_warn_window() -> float:
-    """告警聚合窗口（秒）：env 可调，<=0 视为禁用聚合（每次都告警，兼容排障）。"""
-    try:
-        raw = float(os.environ.get(_GLOBAL_TOKEN_MISSING_WARN_WINDOW_ENV,
-                                   str(_GLOBAL_TOKEN_MISSING_WARN_WINDOW_DEFAULT)))
-    except (TypeError, ValueError):
-        raw = float(_GLOBAL_TOKEN_MISSING_WARN_WINDOW_DEFAULT)
-    return raw
-
-
-def _warn_global_token_missing(provider_name: str, repo_key: str) -> None:
-    """全局 bot token 缺失：同 provider 窗口内 1 条 WARNING，后续 INFO。"""
-    window = _global_token_missing_warn_window()
-    _msg = (f"global bot token missing for provider={provider_name} "
-            f"(repo_key={repo_key}): 路径 A 仓库策略链将无可用凭据——"
-            f"请检查 meta key global_bot_{provider_name}_token 或文件 fallback")
-    if window <= 0:
-        log.warning(_msg)
-        return
-    now = time.monotonic()
-    with _global_token_missing_lock:
-        last = _global_token_missing_warn_at.get(provider_name, 0.0)
-        if now - last >= window:
-            _global_token_missing_warn_at[provider_name] = now
-            log.warning(_msg)
-            return
-    log.info(f"global bot token missing for provider={provider_name} "
-             f"(repo_key={repo_key}, suppressed within warn window)")
 
 
 def _repo_bot_cache_put(key: tuple, source: str, value: str, cred_id: str = "") -> None:
@@ -669,12 +670,53 @@ class GlobalBotToken(TokenStrategy):
         # D91：缺失告警（路径 A 全局 bot 是主力凭据，静默空串会让"配置错误不可见"
         # ——失败只在任务报错时暴露，运维无从区分"未配置"与"配置错/被误删"）。
         # 路径 A UserToken 不生效，此处空串=策略链必然失败，告警是唯一观测点。
-        # Issue #4343：配置缺失是静态事实而非每次请求的运行故障——同 provider
-        # 窗口内（默认 300s，env 可调）只落 1 条 WARNING，窗口内后续降 INFO，
-        # 防止解析候选链逐键触发把 mgmt 告警刷爆（实测 495 条/小时）。
+        # Issue #4351（承接 #4343 降噪方向）：配置缺失是静态事实而非每次请求的
+        # 运行故障——按 (provider, repo_key) 窗口去重（默认 3600s，env 可调），
+        # 窗口内只落 1 条带来源结论的 WARNING，防止解析候选链逐键触发刷爆告警。
         if not token:
-            _warn_global_token_missing(self.provider.provider_name, repo_key)
+            self._warn_missing(repo_key)
         return token
+
+    def _warn_missing(self, repo_key: str) -> None:
+        """D91 缺 token 告警（Issue #4351：按 (provider, repo_key) 窗口去重 + 来源显式化）。
+
+        原实现每次解析都打一条 WARNING，单仓反复请求即刷成 54 条/小时的噪声，
+        运维只看到「同一句话」而看不到「查过哪几处」。现在：
+          - 窗口内只留首条完整告警，后续只计数（debug），窗口滚动补 `folded=N` 汇总；
+          - 文案给出**来源结论**（平台行 / meta / 种子文件 / 三处皆空），
+            据此可直接区分「没配」与「配错/被删」。
+        """
+        provider = self.provider.provider_name
+        # key 归一：repo_key 常带 `provider:` 前缀（resolve() 已 to_repo_key），
+        # 拼 key 前剥掉，避免 `gitee:gitee:owner/repo` 这类双前缀
+        _key_repo = str(repo_key or "")
+        if _key_repo.startswith(f"{provider}:"):
+            _key_repo = _key_repo[len(provider) + 1:]
+        decision = global_bot_missing_deduper().note(f"{provider}:{_key_repo}")
+        if not decision.emit_full:
+            # 热路径（缺凭据仓被频繁解析）：折叠档不查来源——来源探测要读 meta/
+            # 平台行/种子文件，只有真要打完整告警时才值得付这份代价。
+            log.debug(
+                f"global bot token missing for provider={provider} (repo_key={repo_key}): "
+                f"窗口内第 {decision.folded} 次同类告警已折叠")
+            return
+        try:
+            source = _tokens.global_bot_token_source(provider)
+        except Exception as e:  # noqa: BLE001 - 归因失败不阻断解析，降级为 unknown
+            source = f"unknown({type(e).__name__})"
+        if decision.folded:
+            log.warning(
+                f"global bot token missing for provider={provider} (repo_key={repo_key}): "
+                f"上一窗口（{int(global_bot_missing_deduper().window_seconds)}s）内另有 "
+                f"{decision.folded} 次同类告警已折叠（来源={source}）")
+        log.warning(
+            f"global bot token missing for provider={provider} "
+            f"(repo_key={repo_key}): 路径 A 仓库策略链将无可用凭据——"
+            f"来源链（平台行 bot_token_enc → meta global_bot_{provider}_token → "
+            f"种子文件）结论={source}；修复入口：管理面 "
+            f"PUT /api/admin/repo-platforms/{provider}/bot（或写 meta "
+            f"global_bot_{provider}_token）"
+        )
 
     def _is_expired(self, repo_key: str) -> bool:
         status_key = self.provider.global_bot_status_meta_key()
