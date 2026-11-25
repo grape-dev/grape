@@ -44,17 +44,24 @@ task/agent 归属、回归用例与文档。
    sweep 刷新；`deploy/alerts.yml` 新增 `GrapeEnvExtraPlaintextRows`（>0 持续 30m）。
 3. runtime scheduler 每 3600s 尝试一次（分布式锁串行），不依赖进程重启。
 4. 读侧告警节流 key 从 `(host, 行类型)` 细化为 `(host, 行类型, 行 id)`——同一任务每小时
-   最多 1 条，文案附 `agent`；无行 id 的读点仍按 `*` 聚合。
-5. 加密失败行保留原值，计入 `heal_failed`，下个周期重试。
+   最多 1 条，文案附 `agent`；无行 id 的读点仍按 `*` 聚合。节流表插入前淘汰窗口外 key 并按
+   LRU 裁到上界（4096），另有每 `(host, 行类型)` 每窗口 20 条的聚合上限（QA 复审 Minor）。
+5. 加密失败行保留原值，计入 `heal_failed`，下个周期重试；失败行 id 汇总（≤20）进
+   `[4444-sweep]` 日志，值班可按告警描述定位行（QA 复审 Required-2）。
+6. sweep 回写带原值 CAS（`AND env_extra=?`，读到时的原文）并按 rowcount 区分
+   `healed`/`heal_skipped`——与 token 轮换回写不互斥（三库拓扑锁不同），无 CAS 会用旧明文
+   快照覆盖刚写入的新信封导致 token 回退（QA 复审 Required-1）。
 
 ## Acceptance Criteria
 
-- [ ] 单测：`sync_task_session_token()` 后该任务 `env_extra` 以 `enc:v1:` 开头（#3770 回归）。
-- [ ] 单测：加密不可用时不回写明文、返回空串、计数 `write_refused`（#3770 回归）。
-- [ ] 单测：`sweep_env_extra_plaintext_rows()` 修复明文行，Gauge `grape_env_extra_plaintext_rows_remaining` 降为 0。
-- [ ] 单测：加密失败行保留原值、Gauge 反映剩余行数、周期任务可重试。
-- [ ] 单测：同一任务重复读只告警一次，换任务/换主机各自可观测，文案含 agent 且不含值。
-- [ ] 既有 `tests/runtime/test_issue_3770_env_extra_plaintext.py` 全绿。
+- [x] 单测：`sync_task_session_token()` 后该任务 `env_extra` 以 `enc:v1:` 开头（#3770 回归）。
+- [x] 单测：加密不可用时不回写明文、返回空串、计数 `write_refused`（#3770 回归）。
+- [x] 单测：`sweep_env_extra_plaintext_rows()` 修复明文行，Gauge `grape_env_extra_plaintext_rows_remaining` 与全局剩余行数一致（快照 delta 口径）。
+- [x] 单测：加密失败行保留原值、Gauge 反映剩余行数、周期任务可重试、`failed_ids` 上报。
+- [x] 单测：并发轮换期间 sweep 的 CAS 未命中（`heal_skipped`），不覆盖新信封。
+- [x] 单测：同一任务重复读只告警一次，换任务/换主机各自可观测，文案含 agent 且不含值；节流表有界。
+- [x] 既有 `tests/runtime/test_issue_3770_env_extra_plaintext.py` 全绿（22 例）。
+- [x] CI：`test_issue_4444_env_extra_cycle.py` 已登记在 `lint.yml` 与 `windows-smoke.yml`（QA 复审 Required-3）。
 
 ## Risks & Mitigations
 
@@ -62,4 +69,5 @@ task/agent 归属、回归用例与文档。
 |------|------|
 | 周期扫描压力 | 有界批（默认 1000/批、最多 10 批）+ 1h 间隔 + 分布式锁 |
 | 加密持续失败行每轮重试 | keyset 仅保证单轮不重复；失败行保留原值，指标可见 |
-| 告警按行后条数上升 | 每个任务每小时 ≤1 条，且总量受明文行数收敛约束 |
+| 告警按行后条数上升 | 每行每小时 ≤1 条 + 每 (host, 行类型) 每窗口 ≤20 条聚合上限；节流表窗口淘汰 + LRU 上界 |
+| sweep 与 token 轮换并发回写 | 回写带原值 CAS + rowcount 判定（rowcount=0 记 heal_skipped，不覆盖新信封） |
