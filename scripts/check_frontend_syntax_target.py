@@ -12,13 +12,16 @@ Chrome<80 等 UA 整页 SyntaxError + 30s boot-watchdog 重试死循环（生产
    - `package.json` 的 build 链路必须包含 shell 转译脚本（否则 shell js 永远原样下发）；
    - `spa.py` / `server_common.py` 必须挂载转译产物（`/static/js` 先于 `/static`）。
 2. 产物语法扫描（产物存在时失败即 FAIL）：
-   - 扫描 `static-dist/viewjs/**`、`static-dist/assets/**`、`shell-dist/js/**`（跳过
-     `vendor/`：第三方压缩产物，字节级原样下发，不参与转译）；
-   - 字符串 / 注释 / 模板字面量 / 正则字面量先剥离（避免文案里的 `?.` 误报）；
+   - 扫描 `static-dist/viewjs/**`、`static-dist/assets/**`、`shell-dist/js/**`（含
+     `vendor/`：vendor 也是线上实际下发资源，同样参与转译并被扫描）；
+   - 扫描 `.js` / `.mjs` / `.cjs`（构建链可能产出 ESM/CJS 后缀）；
+   - 字符串 / 注释 / 模板字面量（含 `${}` 插值内的表达式）/ 正则字面量先剥离
+     （避免文案里的 `?.` 误报，但插值是真代码必须继续扫）；
    - `?.` / `??` / `??=` / `||=` / `&&=` 命中即 FAIL（这些语法 Chrome<80 解析不了）。
 
 产物缺失（干净 checkout 未构建）默认 SKIP（开发机 / lint 不需要先 npm build）；
-`--require-artifacts` 时改为 FAIL，供 CI 与部署线在构建之后使用。
+`--require-artifacts` 时改为 FAIL，并按每个产物根的哨兵文件分别断言（不能因为
+`static-dist` 存在就放过缺失的 `shell-dist`），供 CI 与部署线在构建之后使用。
 检查范围仅本次产物，不做全历史扫描。
 """
 from __future__ import annotations
@@ -39,7 +42,14 @@ ARTIFACT_DIRS = (
     FRONTEND / "static-dist" / "assets",
     FRONTEND / "shell-dist" / "js",
 )
-SKIP_DIR_NAMES = {"vendor"}
+# 每个产物根的「已构建」哨兵：--require-artifacts / 运行期 resolver 都以文件存在为准，
+# 空目录不算已构建（否则 shell-dist 缺失而 static-dist 存在会被误判为 PASS）。
+ARTIFACT_SENTINELS = (
+    (FRONTEND / "shell-dist" / "js" / "api.js", "legacy shell js 转译产物"),
+    (FRONTEND / "shell-dist" / "js" / "browser-check.js", "入口能力检测转译产物"),
+    (FRONTEND / "static-dist" / "index.html", "Vue 前端构建产物"),
+)
+SCAN_SUFFIXES = (".js", ".mjs", ".cjs")
 
 # 最长优先：??= 先于 ??，避免 ??= 被拆成 ?? 命中
 BANNED_PATTERNS = (
@@ -214,9 +224,9 @@ def scan_source(text: str):
 
 def _iter_js_files(root: Path):
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIR_NAMES and not d.startswith(".")]
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for name in sorted(filenames):
-            if name.endswith(".js"):
+            if name.endswith(SCAN_SUFFIXES):
                 yield Path(dirpath) / name
 
 
@@ -226,6 +236,11 @@ def artifact_files():
         if root.is_dir():
             files.extend(sorted(_iter_js_files(root)))
     return files
+
+
+def missing_artifacts():
+    """返回缺失的产物哨兵 [(path, label)]。空目录不算已构建。"""
+    return [(path, label) for path, label in ARTIFACT_SENTINELS if not path.is_file()]
 
 
 def check_config() -> list[str]:
@@ -317,6 +332,16 @@ def main(argv=None) -> int:
         elif root.is_dir():
             files.extend(sorted(_iter_js_files(root)))
     if not roots:
+        if args.require_artifacts:
+            missing = [
+                f"{path.relative_to(REPO_ROOT)}（{label}）" for path, label in missing_artifacts()
+            ]
+            if missing:
+                print("[FAIL] 前端产物缺件（空目录 / 半套产物不算已构建）：")
+                for item in missing:
+                    print(f"  - 缺少 {item}")
+                print("  请先 cd src/api/frontend/app && npm ci && npm run build 后重试")
+                return 1
         files = artifact_files()
         if not files:
             msg = "前端产物未构建（static-dist / shell-dist 均不存在）"

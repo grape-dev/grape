@@ -59,7 +59,7 @@ check('支持基线的浏览器：不揭示提示页、不中止解析', functio
   assert.strictEqual(r.win.__GRAPE_BROWSER_UNSUPPORTED__, undefined);
 });
 
-check('不支持 ?. / ??= 的引擎：揭示升级页并 window.stop()', function () {
+check('不支持 ES2019 的引擎：揭示升级页并 window.stop()', function () {
   const r = runSandbox({ noNewSyntax: true });
   assert.strictEqual(r.win.__GRAPE_BROWSER_UNSUPPORTED__, true);
   assert.strictEqual(r.state.attrs['data-browser-unsupported'], '1');
@@ -87,4 +87,23 @@ check('检测脚本本身只能是 ES5（否则旧引擎连检测都跑不起来
   assert.ok(!/\b(let|const|class)\s/.test(code), 'browser-check.js 不得使用 let/const/class');
 });
 
-console.log('\n入口能力检测全部通过 (' + passed + '/4)');
+check('补齐 Array/String.prototype.at（ES2022 运行期 API，转译不降级）', function () {
+  const state = { stop: 0 };
+  const win = { stop: function () { state.stop++; }, Promise: function Promise() {}, URLSearchParams: function URLSearchParams() {} };
+  const sandbox = {
+    window: win,
+    document: {
+      documentElement: { setAttribute: function () {} },
+      getElementById: function () { return null; },
+    },
+  };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext('delete Array.prototype.at; delete String.prototype.at;', ctx);
+  vm.runInContext(CODE, ctx);
+  assert.strictEqual(vm.runInContext('typeof Array.prototype.at', ctx), 'function');
+  assert.strictEqual(vm.runInContext('[10,20,30].at(-1)', ctx), 30);
+  assert.strictEqual(vm.runInContext('"abc".at(0)', ctx), 'a');
+  assert.strictEqual(state.stop, 0, '补齐运行期 API 不得误触升级页');
+});
+
+console.log('\n入口能力检测全部通过 (' + passed + '/5)');

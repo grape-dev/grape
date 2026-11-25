@@ -8,12 +8,14 @@
  *
  * 做法：以 browser-baseline.json 的 syntaxTarget（es2019）为语法下限，把
  * `shell/js/**` 逐个转译到构建产物目录 `shell-dist/js/`；`src/api/frontend_assets.py`
- * 在该目录存在时把 `/static/js` 优先挂到它上面，未构建环境回退源码目录（页面
- * 仍可用，只是没有兼容转译）。
+ * 在产物哨兵文件（`shell-dist/js/api.js`）存在时把 `/static/js` 优先挂到它上面，
+ * 未构建环境回退源码目录（页面仍可用，只是没有兼容转译）。
  *
  * 约定：
- * - `shell/js/vendor/**` 是第三方压缩产物，字节级原样复制（转译它等于自己维护
- *   vendor 包），产物门禁同样跳过该子目录。
+ * - `shell/js/vendor/**` 与源码 JS 一样参与转译：vendor 是线上实际下发资源，
+ *   `marked.min.js` 等压缩包本身含 `?.` / `??`，跳过转译等于把 SyntaxError 留给
+ *   Safari 13 等只支持 ES2019 的引擎。转译后同样接受产物门禁扫描（`vendor/` 不再豁免）。
+ * - 运行期 API（如 `Array.prototype.at`）转译不会降级，由入口 `browser-check.js` 补齐。
  * - 输出文件名与源码一一对应（`/static/js/api.js` 等 URL 不变，`?v=` 机制不变）。
  * - 每次构建先清空输出目录，避免源文件删除后残留旧产物继续被下发。
  */
@@ -26,7 +28,6 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const FRONTEND_DIR = resolve(HERE, '..', '..') // src/api/frontend
 const SRC_DIR = join(FRONTEND_DIR, 'shell', 'js')
 const OUT_DIR = join(FRONTEND_DIR, 'shell-dist', 'js')
-const VENDOR_DIR = 'vendor'
 
 const baseline = JSON.parse(readFileSync(join(HERE, '..', 'browser-baseline.json'), 'utf8'))
 const TARGET = baseline.syntaxTarget
@@ -60,11 +61,6 @@ for (const file of walk(SRC_DIR)) {
   const dst = join(OUT_DIR, relPath)
   mkdirSync(dirname(dst), { recursive: true })
 
-  if (relPath === VENDOR_DIR || relPath.startsWith(VENDOR_DIR + '/')) {
-    copyFileSync(file, dst)
-    copied += 1
-    continue
-  }
   if (!relPath.endsWith('.js')) {
     copyFileSync(file, dst)
     copied += 1

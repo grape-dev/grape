@@ -80,6 +80,7 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 	$(PYTHON) scripts/check_async_blocking.py
 	$(PYTHON) scripts/check_db_lock_external_io.py
 	$(PYTHON) scripts/engine_descriptor_drift.py
+	$(PYTHON) scripts/check_frontend_syntax_target.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info

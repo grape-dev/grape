@@ -93,9 +93,13 @@ def test_shell_translation_produces_compatible_artifacts():
     built_api = (out / "api.js").read_text(encoding="utf-8")
     assert built_api != src_api
     assert "?." not in built_api
-    # vendor 字节级原样复制（不参与转译），保证 /static/js/vendor/** 仍可解析
+    # vendor 同样是线上实际下发资源，必须一起转译（marked.min.js 源码含 ?. / ??）
+    marked_src = (SHELL / "js" / "vendor" / "marked.min.js").read_text(encoding="utf-8", errors="replace")
+    assert "?." in marked_src, "用例前提：vendor 源码仍含可选链"
     assert (out / "vendor").is_dir()
-    assert (out / "vendor" / "jquery.min.js").is_file() or any((out / "vendor").iterdir())
+    marked_built = (out / "vendor" / "marked.min.js").read_text(encoding="utf-8", errors="replace")
+    assert marked_built != marked_src
+    assert "?." not in marked_built
 
 
 @needs_node
@@ -103,7 +107,7 @@ def test_built_shell_artifacts_pass_syntax_gate(gate):
     out = FRONTEND / "shell-dist" / "js"
     if not out.is_dir():
         pytest.skip("shell-dist 未构建")
-    files = [p for p in out.rglob("*.js") if "vendor" not in p.parts]
+    files = [p for p in out.rglob("*") if p.suffix in (".js", ".mjs", ".cjs")]
     assert files
     hits = {str(p): gate.scan_source(p.read_text(encoding="utf-8", errors="replace")) for p in files}
     hits = {k: v for k, v in hits.items() if v}
@@ -133,11 +137,83 @@ def test_frontend_static_dirs_prefers_built_js(assets, tmp_path):
     assert static_dir == str(tmp_path / "frontend" / "shell")
     assert static_js_dir == str(shell_js)  # 未构建 → 回退源码
 
+    # 空目录 / 缺哨兵不算已构建 → 仍回退源码
     built = tmp_path / "frontend" / "shell-dist" / "js"
     built.mkdir(parents=True)
+    static_dir, static_js_dir = assets.resolve_frontend_static_dirs(str(tmp_path))
+    assert static_js_dir == str(shell_js), "空 shell-dist 目录不得被当作已构建"
+
     (built / "api.js").write_text("BUILT", encoding="utf-8")
     static_dir, static_js_dir = assets.resolve_frontend_static_dirs(str(tmp_path))
-    assert static_js_dir == str(built)  # 构建后 → 走转译产物
+    assert static_js_dir == str(built)  # 哨兵存在 → 走转译产物
+
+
+def test_static_js_mount_serves_built_then_falls_back(tmp_path, assets):
+    """行为级断言：GET /static/js/api.js 命中转译产物；删除产物后回退源码。
+
+    只断言源码文本顺序不足以证明运行时真的按该顺序命中，这里用 TestClient
+    按生产同样的顺序挂载（/static/js 先于 /static），验证响应体可区分。
+    """
+    from fastapi import FastAPI
+    from fastapi.staticfiles import StaticFiles
+    from starlette.testclient import TestClient
+
+    shell_js = tmp_path / "frontend" / "shell" / "js"
+    shell_js.mkdir(parents=True)
+    (shell_js / "api.js").write_text("SOURCE_JS", encoding="utf-8")
+    (shell_js / "browser-check.js").write_text("SOURCE_CHECK", encoding="utf-8")
+    built = tmp_path / "frontend" / "shell-dist" / "js"
+    built.mkdir(parents=True)
+    (built / "api.js").write_text("BUILT_JS", encoding="utf-8")
+
+    def _client():
+        static_dir, static_js_dir = assets.resolve_frontend_static_dirs(str(tmp_path))
+        app = FastAPI()
+        app.mount("/static/js", StaticFiles(directory=static_js_dir), name="static_js")
+        app.mount("/static", StaticFiles(directory=static_dir), name="static")
+        return TestClient(app)
+
+    r = _client().get("/static/js/api.js")
+    assert r.status_code == 200
+    assert r.text == "BUILT_JS", "有转译产物时必须命中产物，而不是源码"
+
+    shutil.rmtree(tmp_path / "frontend" / "shell-dist")
+    r = _client().get("/static/js/api.js")
+    assert r.status_code == 200
+    assert r.text == "SOURCE_JS", "产物缺失时必须回退源码，而不是 404"
+
+
+def test_require_artifacts_checks_every_sentinel(gate, tmp_path, monkeypatch):
+    """--require-artifacts 不能因为 static-dist 存在就放过缺失的 shell-dist。"""
+    shell = tmp_path / "shell-dist" / "js"
+    static = tmp_path / "static-dist"
+    static.mkdir(parents=True)
+    (static / "index.html").write_text("vue", encoding="utf-8")
+    monkeypatch.setattr(
+        gate,
+        "ARTIFACT_SENTINELS",
+        (
+            (shell / "api.js", "legacy shell js"),
+            (shell / "browser-check.js", "entry check"),
+            (static / "index.html", "vue build"),
+        ),
+    )
+    missing = [p.name for p, _ in gate.missing_artifacts()]
+    assert missing == ["api.js", "browser-check.js"], "半套产物（只有 static-dist）必须判缺件"
+
+    shell.mkdir(parents=True)
+    (shell / "api.js").write_text("var a=1;", encoding="utf-8")
+    (shell / "browser-check.js").write_text("var b=1;", encoding="utf-8")
+    assert gate.missing_artifacts() == []
+
+
+def test_gate_scans_mjs_and_cjs(gate, tmp_path):
+    for suffix in (".js", ".mjs", ".cjs"):
+        f = tmp_path / f"chunk{suffix}"
+        f.write_text("var v = a?.b;", encoding="utf-8")
+    found = sorted(p.name for p in gate._iter_js_files(tmp_path))
+    assert found == ["chunk.cjs", "chunk.js", "chunk.mjs"]
+    assert [t for t, _, _ in gate.scan_source("var v = a?.b;")] == ["?."]
 
 
 def test_static_js_mount_registered_before_static_mount():
@@ -179,6 +255,15 @@ def test_browser_check_is_es5_only(gate):
     for banned in ("=>", "`", "?.", "??", "??=", "||=", "&&="):
         assert banned not in code, f"browser-check.js 必须保持 ES5，命中 {banned}"
     assert not re.search(r"\b(let|const|class)\b", code)
+    # 探测集必须是产物实际所需（转译后的 ES2019），而不是 ES2020/ES2021 算子：
+    # 否则基线内的 Chrome/Edge 80-84、Safari 13.1-13.3 会被误判整站拦截。
+    assert "catch { return true; }" in src, "必须探测 ES2019 代表语法（可选 catch 绑定）"
+    # 探测字符串里不得再出现 ES2020/ES2021 算子（会误判基线内浏览器）
+    probes = re.findall(r"new Function\('([^']*)'\)", src)
+    assert probes, "能力检测必须用 new Function 探测"
+    joined = " ".join(probes)
+    for banned in ("?.", "??", "??=", "||=", "&&="):
+        assert banned not in joined, f"探测集不得依赖 {banned}"
 
 
 # ---------------------------------------------------------------- 门禁扫描器
