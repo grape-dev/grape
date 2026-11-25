@@ -559,3 +559,61 @@ class TestPrScopedWorktree:
 
     def test_cleanup_pr_worktree_missing_is_noop(self):
         assert repogit.cleanup_pr_worktree("gitcode:owner/repo", "coding", "999") is False
+
+
+# ===================== Issue #4410：分叉自愈对齐 =====================
+
+class TestDivergedSelfHeal:
+    """分叉保存后 rebase 对齐 / 冲突保留旧树 / 基线 tip 诊断。"""
+
+    def test_align_preserves_old_tip_and_moves_head(self, git_src):
+        repogit._reset_workspace_metrics_for_tests()
+        repo = "gitcode:owner/repo"
+        wt = repogit.ensure_issue_worktree(repo, "coding", "4410")
+        with open(os.path.join(wt, "wip.txt"), "w", encoding="utf-8") as f:
+            f.write("wip")
+        _git(["add", "-A"], wt)
+        _git(["commit", "-m", "wip"], wt)
+        old = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+        (git_src / "a.txt").write_text("v2", encoding="utf-8")
+        _git(["add", "-A"], str(git_src))
+        _git(["commit", "-m", "base v2"], str(git_src))
+
+        res = repogit.align_diverged_worktree(wt, "4410", "coding", "main",
+                                              repo_key=repo, source="test")
+        assert res["ok"] is True, res
+        assert res["preserved"].startswith("refs/grape-preserved/issue-4410-")
+        assert old[:12] in res["preserved"]
+        assert res["behind"] == 0 and res["ahead"] == 1
+        counts = _git(["rev-list", "--left-right", "--count", "HEAD...origin/main"],
+                      wt).stdout.split()
+        assert (int(counts[0]), int(counts[1])) == (1, 0)
+        assert os.path.exists(os.path.join(wt, "wip.txt")), "未推送工作不得丢失"
+        assert repogit.workspace_metrics()["reuse_branch_aligned"] == 1
+
+    def test_align_reports_dirty_without_touching_branch(self, git_src):
+        repo = "gitcode:owner/repo"
+        wt = repogit.ensure_issue_worktree(repo, "coding", "4411")
+        head = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+        with open(os.path.join(wt, "dirty.txt"), "w", encoding="utf-8") as f:
+            f.write("dirty")
+        res = repogit.align_diverged_worktree(wt, "4411", "coding", "main",
+                                              repo_key=repo, source="test")
+        assert res["ok"] is False and res["reason"] == "dirty"
+        assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == head
+
+    def test_baseline_error_carries_tip_fields_round_trip(self):
+        err = repogit.WorkspaceBaselineError(
+            "4410", "/w", "main", "feat/x@abc", 1, 2, "diverged_unaligned", "",
+            expected_baseline_tip="deadbeef1234",
+            expected_baseline_tip_at="2026-11-25T17:00:00+08:00")
+        assert err.format_one_line() == str(err)
+        assert "expected_baseline_tip=deadbeef1234" in str(err)
+        assert "expected_baseline_tip_at=2026-11-25T17:00:00+08:00" in str(err)
+        assert repogit.parse_baseline_error_text(str(err)) == err.to_dict()
+
+    def test_precheck_metrics_are_read_only_snapshot(self):
+        repogit._reset_workspace_metrics_for_tests()
+        snap = repogit.workspace_metrics()
+        snap["reuse_branch_aligned"] = 99
+        assert repogit.workspace_metrics()["reuse_branch_aligned"] == 0

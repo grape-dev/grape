@@ -8,7 +8,10 @@ diverged，任务 2 秒 failed，agent 从未启动。
 约定：
 - 检测/发布类（qa/sre）与「提交已推远端」的场景：复用前先把旧 tip 存进
   refs/grape-preserved/issue-N-<sha12>，再把分支对齐 origin/<base>，用干净树建树；
-- 作者类 coding 且提交未推：仍阻断（不允许静默丢工作），错误六要素保持原样。
+- 作者类 coding 且提交未推（Issue #4410 起）：先落同一个 preserved ref，再 `git rebase`
+  到最新 origin/<base>，对齐成功后 agent 正常启动；rebase 冲突才回退旧树并结构化阻断
+  （reason=diverged_unaligned，错误带 expected 基线 tip sha / 生成时间）。
+- 分支基线闸门 fail-closed 的总原则不变：真冲突仍然阻断任务（只是先尝试自愈）。
 """
 import os
 import subprocess
@@ -121,17 +124,52 @@ def test_existing_publisher_worktree_diverged_is_refused_and_rebuilt(git_src):
     assert any(ssha[:12] in r for r in _preserved_refs(_repo_base()))
 
 
-def test_coding_diverged_with_unpushed_commits_still_blocked(git_src):
-    """作者类 coding 且有未推提交 → 保持阻断（不静默丢工作）。"""
+def test_coding_diverged_with_unpushed_commits_self_heals(git_src):
+    """Issue #4410：作者类 coding 未推提交 + 基线前进 → 保存旧 tip 后 rebase 对齐，不阻断。
+
+    旧契约（#2514）是「作者类未推提交一律阻断」，在「分支冻结 + 基线前进」下必然形成
+    「同一 Issue 逐轮重派」的死循环（24h 220 次 baseline mismatch）。#4410 改为：
+    先落 preserved ref，再 rebase 到最新基线；对齐成功后 agent 正常启动。
+    """
+    repogit._reset_workspace_metrics_for_tests()
     cwt = _wt("coding")
-    _commit(cwt, "coding-work.txt", "wip")
-    _advance_base(git_src, "v4")
+    csha = _commit(cwt, "coding-work.txt", "wip")
+    base_tip = _advance_base(git_src, "v4")
+    wt2 = _wt("coding")
+    assert wt2 == cwt, "复用同一工作区（不重建、不丢工作）"
+    assert os.path.exists(os.path.join(wt2, "coding-work.txt")), "未推送提交的内容必须仍在树上"
+    ahead, behind = _counts(wt2)
+    assert behind == 0, "对齐后不得再落后基线"
+    assert ahead == 1, "本地提交被 rebase 到新基线之上（不丢工作）"
+    assert _git(["merge-base", "--is-ancestor", base_tip, "HEAD"], wt2).returncode == 0, \
+        "对齐后 HEAD 必须包含最新基线 tip"
+    assert any(csha[:12] in r for r in _preserved_refs(_repo_base())), \
+        "rebase 改写了 sha，旧 tip 必须落 preservation ref"
+    assert repogit.workspace_metrics()["reuse_branch_aligned"] >= 1, \
+        "对齐成功必须计数（该指标此前恒 0）"
+
+
+def test_coding_diverged_rebase_conflict_keeps_old_tree_and_blocks(git_src):
+    """rebase 冲突 → rebase --abort 回退旧树（保留未推送工作）+ 闸门结构化阻断。"""
+    cwt = _wt("coding")
+    cwt_path = os.path.join(cwt, "a.txt")
+    with open(cwt_path, "w", encoding="utf-8") as f:
+        f.write("local edit")
+    _git(["add", "-A"], cwt)
+    _git(["commit", "-m", "local edit of a.txt"], cwt)
+    csha = _sha(cwt)
+    _advance_base(git_src, "conflicting base edit")
     with pytest.raises(WorkspaceBaselineError) as ei:
         _wt("coding")
     err = ei.value
-    assert err.reason == "diverged"
-    assert err.ahead == 1 and err.behind == 1
-    assert "feat/issue-92017" in (err.actual_head or "")
+    assert err.reason == "diverged_unaligned", "冲突走升级口径（不是 plain diverged）"
+    assert (err.ahead, err.behind) == (1, 1)
+    assert err.expected_baseline_tip, "失败错误必须带 expected 基线 tip sha"
+    assert err.expected_baseline_tip_at, "失败错误必须带 expected 基线 tip 生成时间"
+    assert os.path.exists(cwt_path), "冲突时必须保留旧树（不改写未推送工作）"
+    assert _sha(cwt) == csha, "abort 后分支须退回 preserve 的旧 tip"
+    assert any(csha[:12] in r for r in _preserved_refs(_repo_base())), \
+        "冲突前已落 preserved ref（工作可找回）"
 
 
 def test_coding_diverged_but_pushed_aligned_clean(git_src):

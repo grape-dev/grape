@@ -482,6 +482,37 @@ def _native_issue_number(n):
     return native_issue_number(n)
 
 
+def _issue_label_names(issue) -> list:
+    """Issue 标签归一为名称列表（保留原始大小写，按大小写不敏感去重）。
+
+    支持 ``["bug"]`` / ``"bug,needs-human"`` / ``[{"name": "bug"}]``（GitHub/GitCode/
+    gitlab 返回对象数组）。Issue #4410：升级写标签前要先读现值再合并，直接盲写
+    会把用户手工维护的其它标签整批覆盖掉。
+    """
+    if not isinstance(issue, dict):
+        return []
+    raw = issue.get("labels")
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, dict):
+        items = [raw]
+    else:
+        items = list(raw)
+    out: list = []
+    seen = set()
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("name") or item.get("title") or ""
+        name = str(item or "").strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        out.append(name)
+    return out
+
+
 class VcsPathContractError(ValueError):
     """平台方言的路径契约被违反（例：gitlab 卡下拼出 /repos/ 前缀）。
 
@@ -685,6 +716,84 @@ class VcsApiClient:
             return remember_ref_404(_rk, issue_number,
                                     str(d.get("detail", "") or ""))
         return d
+
+    def _ability(self, name: str, default: bool = False) -> bool:
+        """能力位：平台卡显式声明（含 False）优先，键缺席回退 providers/<p>.py 模块开关。
+
+        与 api 层 ``_pflag`` 同口径（卡 > 模块 > 默认）。api_client 此前没有该入口，
+        ``create_issue``/``close_issue`` 只读卡字段（None 当假）——本方法供 #4410 的
+        issue 标签写路径做能力判别，不改变既有端点的取值语义。
+        """
+        card = self._platform_card()
+        if card is not None:
+            val = getattr(card, name, None)
+            if isinstance(val, bool):
+                return val
+        try:
+            from importlib import import_module
+            mod = import_module(f"src.domains.runtime.vcs.providers.{self.provider}")
+        except Exception:
+            return default
+        val = getattr(mod, name.upper(), None)
+        if val is None:
+            return default
+        return bool(val)
+
+    def add_issue_labels(self, issue_number: int, labels: list, timeout: int = 30) -> dict:
+        """给 Issue **追加**标签（幂等：已含目标标签则不写）。
+
+        Issue #4410：连续同因失败升级需要 ``needs-human`` 在 Issue 上可见——它同时是
+        ``a2a_terminal_guard`` 的停派判据（``TERMINAL_ISSUE_LABELS``），标签一落，
+        后续非 force 派发即短路，无需再引入第二套暂停开关。
+
+        形态按平台卡派生（无平台名字面量）：
+        - GitLab → ``PUT /issues/{n}`` + ``add_labels``（原生追加语义）；
+        - GitCode/Gitee v5（``issue_update_owner_path``）→ ``PATCH /repos/{owner}/issues/{n}``，
+          body 必带 ``repo``（``issue_body_repo_bare`` 决定裸仓名/全名）与 ``title``（回取）；
+          gitee 走 form（``issue_write_form=owner_param``），与 ``close_issue`` 同款；
+        - GitHub 系 → ``PATCH /repos/{o}/{r}/issues/{n}``，labels 数组形态
+          （``labels_array_form``；逗号串会 422）。
+        """
+        card = self._platform_card()
+        if card is None:
+            return self._unsupported()
+        want = [str(x).strip() for x in (labels or []) if str(x).strip()]
+        if not want:
+            return {"labels": [], "changed": False}
+        cur = self.get_issue(issue_number, timeout=timeout)
+        if not isinstance(cur, dict) or "error" in cur:
+            return {"error": "issue_read_failed", "detail": str(cur)[:200]}
+        existing = _issue_label_names(cur)
+        _have = {x.lower() for x in existing}
+        if all(w.lower() in _have for w in want):
+            return {"labels": existing, "changed": False}
+        merged = existing + [w for w in want if w.lower() not in _have]
+        if self._dialect_is_gitlab():
+            _resp = self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
+                                  {"add_labels": ",".join(want)}, timeout=timeout)
+        elif self._ability("issue_update_owner_path"):
+            _payload: dict = {"labels": (merged if self._ability("labels_array_form")
+                                         else ",".join(merged))}
+            _payload["repo"] = (self.repo if self._ability("issue_body_repo_bare")
+                                else f"{self.owner}/{self.repo}")
+            _title = str(cur.get("title") or "").strip()
+            if _title:
+                _payload["title"] = _title
+            _resp = self._request(
+                "PATCH", f"/repos/{self.owner}/issues/{issue_number}", _payload,
+                form=getattr(card, "issue_write_form", "repo_path") == "owner_param",
+                timeout=timeout)
+        else:
+            _resp = self._request(
+                "PATCH", self._generic_path(
+                    f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
+                    f"/issues/{issue_number}"),
+                {"labels": merged if self._ability("labels_array_form") else ",".join(merged)},
+                timeout=timeout)
+        if isinstance(_resp, dict) and "error" not in _resp:
+            # Issue #453 台账（S19 口径）：非 body 元数据修改记 issue_meta
+            self._ledger("issue_meta", issue_number, issue_number)
+        return _resp
 
     # === Issue 关闭 ===
 

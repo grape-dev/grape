@@ -6157,6 +6157,10 @@ def friendly_failure_hint(task: dict | None) -> tuple[str, str]:
 _BASELINE_REPEAT_THRESHOLD_DEFAULT = 3
 _BASELINE_REPEAT_WINDOW_DEFAULT_SECONDS = 3600.0
 _GENERIC_FAILURE_LOG_LIMIT_DEFAULT = 500
+# Issue #4410：同 Issue 连续同因失败达该次数 → 升级人工（needs-human + im 告警 + 暂停
+# 自动重派）。默认 2（验收要求「连续 2 次」）；与 #4023 的 ERROR 打点阈值（3）解耦，
+# 打点阈值是「日志聚合」口径、升级阈值是「停派」口径，两者不该互相绑死。
+_BASELINE_ESCALATE_THRESHOLD_DEFAULT = 2
 _baseline_failure_state = {}
 _baseline_failure_lock = threading.Lock()
 
@@ -6175,6 +6179,21 @@ def _baseline_repeat_window_seconds() -> float:
                               _BASELINE_REPEAT_WINDOW_DEFAULT_SECONDS))
     except Exception:
         return _BASELINE_REPEAT_WINDOW_DEFAULT_SECONDS
+
+
+def _baseline_escalate_threshold() -> int:
+    """#4410：同 Issue 连续同因失败升级人工的阈值（默认 2，`GRAPE_BASELINE_ESCALATE_THRESHOLD`）。"""
+    try:
+        return max(1, int(os.environ.get("GRAPE_BASELINE_ESCALATE_THRESHOLD", "") or
+                          _BASELINE_ESCALATE_THRESHOLD_DEFAULT))
+    except (TypeError, ValueError):
+        return _BASELINE_ESCALATE_THRESHOLD_DEFAULT
+
+
+def _baseline_escalate_enabled() -> bool:
+    """#4410：升级动作总开关（`GRAPE_BASELINE_ESCALATE`，默认开；0/false/no/off 关闭）。"""
+    raw = str(os.environ.get("GRAPE_BASELINE_ESCALATE", "1") or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 def _generic_failure_log_limit() -> int:
@@ -6215,23 +6234,35 @@ def _baseline_issue_key(issue) -> str:
     return str(issue or "-").strip().lstrip("#") or "-"
 
 
-def _record_baseline_failure(issue, reason) -> dict:
-    """同 issue 连续同因失败计数（reason 变化或超窗即重置）。
+def _record_baseline_failure(issue, reason, task_id: str = "") -> dict:
+    """同 issue 连续同因失败计数（reason 变化或超窗即重置；同 task 去抖）。
 
     返回本次计数与是否达阈值；跨进程不做聚合，打点语义为「单进程连续 N 次」，
     跨进程聚合交由日志采集侧（与 Spec 风险声明一致）。
+
+    Issue #4410 增补：
+    - ``task_id`` 去抖：同一 task 在同一窗口内重复上报同因失败只计一次
+      （#4233 同一 task 同秒双发 failed 会把计数虚推一倍）；
+    - ``escalate``：连续同因次数达升级阈值且该 issue 本轮尚未升级 → 调用方据此
+      打 needs-human / 发 im 告警 / 暂停自动重派；``escalated`` 保证每轮只升级一次。
     """
     key = _baseline_issue_key(issue)
     r = str(reason or "unknown")
     now = time.time()
     window = _baseline_repeat_window_seconds()
     threshold = _baseline_repeat_threshold()
+    esc_threshold = _baseline_escalate_threshold()
+    tid = str(task_id or "").strip()
     with _baseline_failure_lock:
         st = _baseline_failure_state.get(key)
         if (not st or st.get("reason") != r
                 or (now - float(st.get("last_at") or 0)) > window):
-            st = {"reason": r, "count": 0, "first_at": now}
-        st["count"] += 1
+            st = {"reason": r, "count": 0, "first_at": now, "escalated": False}
+        deduped = bool(tid) and st.get("last_task") == tid \
+            and (now - float(st.get("last_at") or 0)) <= window
+        if not deduped:
+            st["count"] += 1
+            st["last_task"] = tid
         st["last_at"] = now
         _baseline_failure_state[key] = st
         return {
@@ -6243,6 +6274,11 @@ def _record_baseline_failure(issue, reason) -> dict:
             "window_seconds": window,
             "threshold": threshold,
             "triggered": st["count"] >= threshold,
+            "task_id": tid,
+            "deduped": deduped,
+            "escalate_threshold": esc_threshold,
+            "escalated": bool(st.get("escalated")),
+            "escalate": st["count"] >= esc_threshold and not st.get("escalated"),
         }
 
 
@@ -6254,9 +6290,126 @@ def _reset_baseline_failure(issue) -> None:
     属 Issue 级而非 Agent 级。同一 Issue 上其他 Agent（如 qa）成功完成即
     视为该 Issue 工作区已恢复可用，打断 coding 的连续失败链属预期行为
     （打点最多被延迟，不会漏报持续不一致）。
+
+    Issue #4410：清链同时清 ``escalated`` 标记——人工处置后该 Issue 若再次连续
+    同因失败，仍要能重新升级（否则一次升级会把它永久静音）。
     """
     with _baseline_failure_lock:
         _baseline_failure_state.pop(_baseline_issue_key(issue), None)
+
+
+def _mark_issue_needs_human_label(repo_key: str, issue_num, label: str = "needs-human") -> str:
+    """#4410：给 Issue 追加 ``needs-human`` 标签，返回状态串（best-effort）。
+
+    标签是 ``a2a_terminal_guard`` 的停派判据（``TERMINAL_ISSUE_LABELS``），落上即
+    「后续非 force 派发被短路」，是「暂停自动重派」的既有机制而非新开关。
+    无可用 token / 上游失败都只返回 no_token/failed，绝不打断 fail_task。
+    """
+    if not repo_key:
+        return "no_repo"
+    try:
+        from src.domains.mgmt.public import create_provider_from_repo_key
+        from src.domains.runtime.vcs.api_client import VcsApiClient
+        from src.kernel.repo_key import parse_repo_key
+        from src.kernel.token_resolver import TokenResolver
+
+        provider = create_provider_from_repo_key(repo_key)
+        token = TokenResolver(provider).get_token(repo_key) if provider else ""
+        if not token:
+            return "no_token"
+        _prov, owner, name = parse_repo_key(repo_key)
+        client = VcsApiClient(provider or _prov, token, owner, name)
+        res = client.add_issue_labels(int(str(issue_num).lstrip("#")), [label])
+        if not isinstance(res, dict) or "error" in res:
+            log.warning(f"baseline escalation: label write failed issue=#{issue_num} "
+                        f"repo={repo_key} res={str(res)[:200]}")
+            return "failed"
+        return "unchanged" if res.get("changed") is False else "applied"
+    except Exception as e:  # noqa: BLE001 - 升级动作 best-effort，不得影响失败收尾
+        log.warning(f"baseline escalation: label write exception issue=#{issue_num}: {e}")
+        return "failed"
+
+
+def _notify_baseline_escalation(repo_key: str, issue_num, reason: str, count: int,
+                                threshold: int, detail: str = "") -> str:
+    """#4410：im 告警。仓库群优先（#2432 失败通知口径，入 outbox 可观测），
+    无群绑定/未入队时降级到 Issue 归属人私聊。返回投递状态串（best-effort）。"""
+    text = (f"⚠️ Issue #{issue_num} 连续 {count} 次同因失败（{reason}），已升级人工处理：\n"
+            f"1) 已打 needs-human 标签并暂停自动重派；\n"
+            f"2) 工作区基线自愈对齐未成功，请核对分支与基线差异后手工处置。")
+    if detail:
+        text += f"\n现场：{detail}"
+    try:
+        from src.domains.runtime.im import notify as im_notify
+        res = im_notify.notify_repo_group(repo_key, "pipeline_failed", text,
+                                          issue_number=int(str(issue_num).lstrip("#")))
+        if (res or {}).get("queued"):
+            return "repo_group"
+    except Exception as e:  # noqa: BLE001 - 通知失败不得影响升级流程
+        log.warning(f"baseline escalation: im group notify failed issue=#{issue_num}: {e}")
+    try:
+        from src.domains.runtime.im import notify as im_notify
+        im_notify.notify_issue_event(repo_key, issue_num, "needs_human", text)
+        return "issue_owner"
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"baseline escalation: im notify failed issue=#{issue_num}: {e}")
+        return "none"
+
+
+def _escalate_baseline_issue(task: dict, struct: dict, record: dict) -> dict:
+    """#4410：同 Issue 连续同因失败 → needs-human + im 告警 + 暂停自动重派。
+
+    触发条件（三者由 ``record`` 提供）：连续同因次数 ≥ ``_baseline_escalate_threshold()``
+    且本轮尚未升级（``escalate`` 为真）。三个动作互相独立、全部 best-effort：
+    任一失败都不影响 fail_task 的失败落库与事件收尾（可观测性不能成为新的故障源）。
+    """
+    out = {"escalated": False, "label": "", "pause": "", "im": "", "reason": ""}
+    if not record.get("escalate"):
+        return out
+    issue_num = str((struct or {}).get("issue") or record.get("issue") or "").lstrip("#")
+    if not issue_num:
+        out["reason"] = "no_issue"
+        return out
+    repo_key = str((task or {}).get("repo_key") or "")
+    reason = str(record.get("reason") or "diverged")
+    count = int(record.get("count") or 0)
+    threshold = int(record.get("escalate_threshold") or _baseline_escalate_threshold())
+    # 先落 escalated 标记：并发上报只会升级一次（同 issue 同原因不会连发告警）
+    with _baseline_failure_lock:
+        st = _baseline_failure_state.get(_baseline_issue_key(issue_num))
+        if not st or st.get("escalated"):
+            return out
+        st["escalated"] = True
+    # ① 暂停自动重派（既有状态机：awaiting_input + 人工 stage）
+    try:
+        from src.domains.runtime.issues_center import mark_issue_manual_status
+        out["pause"] = mark_issue_manual_status(repo_key, issue_num,
+                                               "needs_human_baseline") or "no_change"
+    except Exception as e:  # noqa: BLE001
+        out["pause"] = "failed"
+        log.warning(f"baseline escalation: pause failed issue=#{issue_num}: {e}")
+    # ② needs-human 标签（可见 + 终态守卫停派）
+    if repo_key:
+        out["label"] = _mark_issue_needs_human_label(repo_key, issue_num)
+    else:
+        out["label"] = "no_repo"
+    # ③ im 告警
+    detail = " ".join(
+        f"{k}={v}" for k, v in (struct or {}).items()
+        if k in ("expected_baseline", "actual_head", "ahead", "behind", "reason",
+                 "expected_baseline_tip") and v not in (None, ""))
+    out["im"] = _notify_baseline_escalation(repo_key, issue_num, reason, count, threshold,
+                                            detail)
+    try:
+        from src.domains.runtime.engine import repogit as _rg
+        _rg.note_baseline_escalated()
+    except Exception:  # noqa: BLE001 - 计数失败不影响升级动作
+        pass
+    out["escalated"] = True
+    log.error(f"baseline_mismatch_escalated issue=#{issue_num} repo={repo_key or '-'} "
+              f"reason={reason} count={count} threshold={threshold} "
+              f"pause={out['pause']} label={out['label']} im={out['im']}")
+    return out
 
 
 def fail_task(task_id, error, exit_code=-1):
@@ -6716,7 +6869,7 @@ def fail_task(task_id, error, exit_code=-1):
     if _err_struct:
         try:
             _repeat = _record_baseline_failure(
-                _err_struct.get("issue"), _err_struct.get("reason"))
+                _err_struct.get("issue"), _err_struct.get("reason"), task_id=task_id)
             if _repeat.get("triggered"):
                 _first_iso = datetime.fromtimestamp(
                     _repeat["first_at"], timezone.utc).isoformat()
@@ -6725,7 +6878,8 @@ def fail_task(task_id, error, exit_code=-1):
                 log.error(
                     "baseline_mismatch_repeat issue=#{} reason={} count={} threshold={} "
                     "window_s={:.0f} first_at={} last_at={} path={} expected_baseline={} "
-                    "actual_head={} ahead={} behind={} requested_baseline={}".format(
+                    "actual_head={} ahead={} behind={} requested_baseline={} "
+                    "expected_baseline_tip={} deduped={}".format(
                         _repeat.get("issue"), _repeat.get("reason"),
                         _repeat.get("count"), _repeat.get("threshold"),
                         _repeat.get("window_seconds") or 0, _first_iso, _last_iso,
@@ -6734,7 +6888,18 @@ def fail_task(task_id, error, exit_code=-1):
                         _err_struct.get("actual_head", ""),
                         _err_struct.get("ahead", ""),
                         _err_struct.get("behind", ""),
-                        _err_struct.get("requested_baseline", "")))
+                        _err_struct.get("requested_baseline", ""),
+                        _err_struct.get("expected_baseline_tip", ""),
+                        _repeat.get("deduped")))
+            # Issue #4410：连续同因失败达升级阈值 → needs-human + im 告警 + 暂停自动重派
+            #（同 task 去抖由 _record_baseline_failure 的 task_id 判据负责）。
+            if _repeat.get("escalate") and _baseline_escalate_enabled():
+                _esc = _escalate_baseline_issue(task, _err_struct, _repeat)
+                if _esc.get("escalated"):
+                    log.info(f"Task {task_id} baseline escalation applied "
+                             f"issue=#{_err_struct.get('issue')} "
+                             f"pause={_esc.get('pause')} label={_esc.get('label')} "
+                             f"im={_esc.get('im')}")
         except Exception as _re:
             log.warning(f"fail_task: baseline repeat alert failed: {_re}")
     # 可观察性埋点：任务失败

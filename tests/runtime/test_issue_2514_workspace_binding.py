@@ -198,13 +198,45 @@ class TestReuseGates:
 # ===================== 基线闸门 =====================
 
 class TestBaselineGate:
-    def test_diverged_head_raises_structured_error(self, git_src):
-        """真分叉（ahead>0 且 behind>0）→ 进入 Agent 前结构化失败，六要素齐全。"""
+    def test_diverged_head_self_heals_before_start(self, git_src):
+        """Issue #4410：真分叉不再直接失败——先落 preserved ref 再 rebase 对齐，agent 正常启动。
+
+        旧契约（#2514）是「分叉 → 进入 Agent 前抛 WorkspaceBaselineError」。现场证明它与
+        「保护未推送工作」组合成确定性死循环（分支冻结 + 基线前进 → 同一 Issue 逐轮重派）。
+        #4410 的验收：任务不直接 failed、旧 tip 落 preservation ref、分支不再 behind。
+        """
+        repogit._reset_workspace_metrics_for_tests()
         wt = _wt()
         with open(os.path.join(wt, "local.txt"), "w", encoding="utf-8") as f:
             f.write("local")
         _git(["add", "-A"], wt)
         _git(["commit", "-m", "local commit"], wt)
+        old_head = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+        _advance_main(git_src, "v2")
+        base_tip = _git(["rev-parse", "main"], git_src).stdout.strip()
+
+        wt2 = _wt()  # 不再抛错
+        counts = _git(["rev-list", "--left-right", "--count",
+                       "HEAD...origin/main"], wt2).stdout.split()
+        assert (int(counts[0]), int(counts[1])) == (1, 0), "ahead 保留、behind 归零"
+        assert _git(["merge-base", "--is-ancestor", base_tip, "HEAD"], wt2).returncode == 0
+        with open(os.path.join(wt2, "local.txt"), encoding="utf-8") as f:
+            assert f.read() == "local", "未推送工作必须随 rebase 保留"
+        refs = _git(["for-each-ref", "--format=%(refname)",
+                     "refs/grape-preserved/"], wt2).stdout
+        assert any(old_head[:12] in r for r in refs.split()), \
+            f"旧 tip 必须落 refs/grape-preserved/（实得 {refs!r}）"
+        assert repogit.workspace_metrics()["reuse_branch_aligned"] >= 1, \
+            "reuse_branch_aligned 不得恒 0"
+
+    def test_diverged_rebase_conflict_raises_structured_error(self, git_src):
+        """rebase 冲突（真无法自愈）→ 仍结构化失败，六要素 + 基线 tip 诊断齐全。"""
+        wt = _wt()
+        with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("local edit")
+        _git(["add", "-A"], wt)
+        _git(["commit", "-m", "local edit"], wt)
+        old_head = _git(["rev-parse", "HEAD"], wt).stdout.strip()
         _advance_main(git_src, "v2")
         with pytest.raises(WorkspaceBaselineError) as ei:
             _wt()
@@ -216,13 +248,19 @@ class TestBaselineGate:
         assert "actual_head=feat/issue-2514@" in msg
         assert "ahead=1" in msg
         assert "behind=1" in msg
-        assert "reason=diverged" in msg
+        assert "reason=diverged_unaligned" in msg
         assert ei.value.path == wt
         assert ei.value.expected_baseline == "main"
         assert (ei.value.ahead, ei.value.behind) == (1, 1)
         d = ei.value.to_dict()
         assert d["issue"] == "2514" and d["expected_baseline"] == "main"
         assert d["ahead"] == 1 and d["behind"] == 1
+        assert d["expected_baseline_tip"], "失败日志/落库必须带 expected 基线 tip sha"
+        assert d["expected_baseline_tip_at"], "失败日志/落库必须带 tip 生成时间"
+        assert f"expected_baseline_tip={d['expected_baseline_tip']}" in msg
+        # 冲突保留旧树：abort 后分支回到 preserve 的旧 tip，工作未丢
+        assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == old_head
+        assert _git(["rebase", "--show-current-patch"], wt).returncode != 0, "不得残留 rebase 状态"
 
     def test_injected_baseline_absent_falls_back_visibly(self, caplog):
         """Critical 回归（PR #1176 遗留 / 同 #2449）：注入基线不存在 → expected 取回退基线。
@@ -243,12 +281,16 @@ class TestBaselineGate:
             "注入基线不存在不得把闸门打成恒失败"
 
     def test_diverged_error_carries_requested_baseline(self, git_src):
-        """分叉错误里同时给 resolved expected 与 injected requested（可溯源）。"""
+        """分叉错误里同时给 resolved expected 与 injected requested（可溯源）。
+
+        Issue #4410 起「可直接自愈的分叉」不再抛错，故本用例用 rebase 冲突（无法自愈）
+        保留结构化错误契约：expected=已核实基线、requested=注入名，二者同现可溯源。
+        """
         wt = _wt(task_id="t-x")
-        with open(os.path.join(wt, "local.txt"), "w", encoding="utf-8") as f:
-            f.write("local")
+        with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("local edit")
         _git(["add", "-A"], wt)
-        _git(["commit", "-m", "local commit"], wt)
+        _git(["commit", "-m", "local edit"], wt)
         _advance_main(git_src, "v2")
         with pytest.raises(WorkspaceBaselineError) as ei:
             _wt(work_branch="arch-weekly-11-zj")
