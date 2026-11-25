@@ -305,6 +305,7 @@ REVIEW_STATUS_COMPLETED = "completed"             # 需求已完成（含生产�
 REVIEW_STATUS_CANCELLED = "cancelled"             # 需求已取消
 REVIEW_STATUS_AWAITING_INPUT = "awaiting_input"   # 等待用户澄清
 REVIEW_STATUS_IN_PROGRESS = "in_progress"         # 流水线执行中（生产尚未开始/被打回）
+REVIEW_STATUS_BLOCKED = "blocked"                 # Issue #4412：阻塞终态（401/403/缺配置等）
 REVIEW_STATUS_UNKNOWN = "unknown"                 # 无法判定（显式标注，不用空值）
 
 # result_ref.status 枚举（阶段任务结果引用状态）
@@ -332,7 +333,7 @@ def derive_review_status(stage, task_status):
     status=processing 而 stage 残留 pending_review 时页面仍显示「待审核」。
 
     1. task_status=pending_review → 待人工确认；
-    2. task_status=cancelled → 已取消；
+    2. task_status=cancelled → 已取消；task_status=blocked → 阻塞终态；
     3. task_status=completed 或 stage=done → 需求已完成（含生产发布完成）；
     4. task_status=awaiting_input → 等待用户澄清；
     5. 其余在途（active/processing 或任一非空 stage）→ 流水线执行中；
@@ -344,6 +345,8 @@ def derive_review_status(stage, task_status):
         return REVIEW_STATUS_PENDING_REVIEW
     if task_status == "cancelled":
         return REVIEW_STATUS_CANCELLED
+    if task_status == "blocked":
+        return REVIEW_STATUS_BLOCKED
     if task_status == "completed" or stage == "done":
         return REVIEW_STATUS_COMPLETED
     if task_status == "awaiting_input":
@@ -503,3 +506,94 @@ def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None
             out["result_ref"] = dict(_UNAVAILABLE_RESULT_REF)
     attach_stall_state(pipeline, pipeline.get("segments") or [], stage, task_status)
     return pipeline
+
+
+# ===================== Issue #4412：阻塞/停摆可观测性（流水线视图） =====================
+# 目标：无需询问 Agent，就能在时间线/流水线视图看到阻塞原因、阶段链、最后有效进展
+# 与心跳时间。读侧全部 best-effort：可观测性查询失败不得中断流水线响应。
+
+_BLOCKED_ERROR_CODES = (
+    "BLOCKED_CREDENTIAL", "BLOCKED_PERMISSION", "BLOCKED_CONFIG", "BLOCKED_WORKSPACE",
+)
+
+
+def extract_blocked_reason(errors) -> dict:
+    """从 agent_tasks.errors 提取结构化 blocked_reason（无则返回空 dict）。"""
+    try:
+        errs = _json.loads(errors) if isinstance(errors, str) else errors
+    except Exception:
+        return {}
+    if not isinstance(errs, list):
+        return {}
+    for entry in errs:
+        if not isinstance(entry, dict):
+            continue
+        reason = entry.get("blocked_reason")
+        if isinstance(reason, dict) and reason:
+            return reason
+        if str(entry.get("error_code") or "") in _BLOCKED_ERROR_CODES:
+            return {"kind": entry.get("error_code"), "message": entry.get("message") or ""}
+    return {}
+
+
+def load_pipeline_observability(repo_keys, events):
+    """取最新流水线段任务的进展快照（阻塞原因 + 阶段链 + 最后有效进展 + 心跳）。
+
+    只读、best-effort：无任务/查询失败 → 返回 `{"available": False, ...}` 显式标注，
+    不用空值冒充「无异常」。
+    """
+    out = {"available": False, "blocked": False, "blocked_reason": {},
+           "stalled": False, "progress": {}}
+    if not repo_keys or not events:
+        return out
+    seqs = [e.get("seq") for e in (events or []) if isinstance(e, dict) and e.get("seq")]
+    if not seqs:
+        return out
+    from src.domains.runtime import public as _rt_public
+    try:
+        rows = _rt_public.latest_task_progress_rows_any(repo_keys, seqs)
+    except Exception as exc:  # noqa: BLE001 - 可观测性查询失败不阻塞流水线
+        log.debug(f"load_pipeline_observability: task rows unavailable: {exc}")
+        return out
+    latest = {}
+    for tid, seq, st, errors, started_at, completed_at, runtime_id in rows or []:
+        latest[seq] = {"id": tid, "status": st, "errors": errors,
+                       "started_at": started_at, "runtime_id": runtime_id}
+    if not latest:
+        return out
+    last_seq = max(latest)
+    task = latest[last_seq]
+    task["event_seq"] = last_seq
+    reason = extract_blocked_reason(task.get("errors"))
+    if reason:
+        out["blocked"] = True
+        out["blocked_reason"] = reason
+    try:
+        from src.domains.runtime.engine.stall_observe import (
+            compute_progress_snapshot, evaluate_stall, effective_threshold,
+            stall_threshold_sec, _load_task_messages, _runtime_for, stall_observe_enabled,
+        )
+        snapshot = {}
+        if stall_observe_enabled():
+            messages = _load_task_messages(task.get("id") or "")
+            snapshot = compute_progress_snapshot(
+                task, messages, _runtime_for(task.get("runtime_id")))
+            threshold, _src = stall_threshold_sec({
+                "id": task.get("id"), "repo_key": (repo_keys[0] if repo_keys else ""),
+                "skill": ""})
+            stall = evaluate_stall(snapshot, threshold_sec=effective_threshold(snapshot, threshold))
+            out["stalled"] = bool(stall.get("stalled"))
+            out["progress"] = snapshot
+            out["stall"] = stall
+    except Exception as exc:  # noqa: BLE001 - 进展快照失败不影响阻塞原因展示
+        log.debug(f"load_pipeline_observability: progress snapshot unavailable: {exc}")
+    out["available"] = True
+    return out
+
+
+def attach_observability(target, repo_keys, events):
+    """把 Issue #4412 可观测性叠加到 pipeline/详情响应（新增可选字段，旧字段不变）。"""
+    if not isinstance(target, dict):
+        return target
+    target["observability"] = load_pipeline_observability(repo_keys, events)
+    return target

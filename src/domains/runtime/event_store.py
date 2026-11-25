@@ -2380,7 +2380,7 @@ def _get_org_issue_summary(repo_key: str, max_issues: int = 10, exclude_issue: s
 
 _TASK_DIGEST_COLS = ("id, agent_type, status, skill, result_text, errors, "
                      "created_at, completed_at")
-_TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled", "timeout_failed")
+_TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled", "timeout_failed", "blocked")
 
 # 任务记忆选择：不能只按「最新」取——PR 打开/标签回声/无变更复核等后续任务
 # 会把真正的实现卡片挤掉。这里按信息量打分，优先保留实现/修复/带产物的任务。

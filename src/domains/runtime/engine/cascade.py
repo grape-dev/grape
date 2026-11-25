@@ -43,13 +43,15 @@ _TERMINAL_STATE_MAP = {
     "failed": ("failed", 1),
     "cancelled": ("cancelled", -1),
     "timeout_failed": ("failed", -1),
+    # Issue #4412：阻塞终态的事件侧仍记 failed（events.status 不扩散新枚举）。
+    "blocked": ("failed", -1),
 }
 
 
 def cascade_event_terminal_state(task_status: str, exit_code: Optional[int] = None) -> Tuple[str, int]:
     """任务终态 → (事件终态, exit_code)。
 
-    覆盖全部 ``TASK_TERMINAL_STATUSES``（completed/failed/cancelled/timeout_failed）。
+    覆盖全部 ``TASK_TERMINAL_STATUSES``（completed/failed/cancelled/timeout_failed/blocked）。
     failed/timeout_failed 的 exit_code 显式非 0：调用方传 0 或空都按非 0 兜底，
     避免「失败被记成成功」。未知状态回退 failed/-1（**不再**写 completed/0）。
     """

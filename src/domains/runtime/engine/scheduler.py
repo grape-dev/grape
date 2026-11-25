@@ -3849,6 +3849,13 @@ async def scheduler_loop():
                             log.info("env_extra re-encrypt sweep: %s", _env_res)
         except Exception as _ee:
             log.warning(f"Autopilot env_extra re-encrypt sweep error: {_ee}")
+        # Issue #4412：静默停摆可观测性巡检——按有效进展信号判 stalled 并留痕/通知，
+        # 不重派（重派由上面的 #2793 巡检负责，两者职责分离）。
+        try:
+            from src.domains.runtime.engine.stall_observe import sweep_stall_observability
+            await asyncio.to_thread(sweep_stall_observability)
+        except Exception as _so:
+            log.warning(f"Autopilot stall observability sweep error: {_so}")
 
         await asyncio.sleep(_SCHEDULER_INTERVAL)
 

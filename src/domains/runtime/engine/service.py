@@ -988,6 +988,8 @@ TASK_TERMINAL_STATUSES = TERMINAL_TASK_STATUSES
 TASK_ACTIVE_STATUSES = ACTIVE_TASK_STATUSES
 TASK_PENDING_SELF_REPORT = "pending_self_report"
 TASK_TIMEOUT_FAILED = "timeout_failed"
+# Issue #4412：阻塞类错误终态（401/403/缺配置）——与慢/排队区分，修复后人工重试。
+TASK_BLOCKED = "blocked"
 
 _TASK_COLUMNS_LIST = [c.strip() for c in _TASK_COLUMNS.split(",")]
 
@@ -7483,6 +7485,10 @@ def fail_task(task_id, error, exit_code=-1):
     if task and task.get("status") == TASK_TIMEOUT_FAILED:
         log.info(f"Task {task_id} already timeout_failed, skip fail_task (error={str(error)[:60]})")
         return
+    # Issue #4412 幂等保护 4：已 blocked（阻塞终态）的任务，迟到失败上报不得改写。
+    if task and task.get("status") == TASK_BLOCKED:
+        log.info(f"Task {task_id} already blocked, skip fail_task (error={str(error)[:60]})")
+        return
     # 过期上报丢弃：同一 event_seq 下已存在更晚创建的任务（redispatch / recover_orphans 重跑），
     # 说明本上报属于被取代的旧执行实例 → 不得回写任务终态，更不得回写事件终态。
     if task and task.get("event_seq"):
@@ -7545,6 +7551,20 @@ def fail_task(task_id, error, exit_code=-1):
             return
     except Exception as _e:
         log.warning(f"fail_task: transient retry check failed for {task_id}: {_e}")
+    # Issue #4412：阻塞类错误（401/403/缺配置）→ 任务终态置 blocked（而非 plain failed），
+    # 便于 UI/流水线区分「慢/排队」与「故障」，并把结构化原因交给收口钩子留痕/通知。
+    _terminal_status = "failed"
+    try:
+        from src.domains.runtime.engine.stall_observe import (
+            classify_blocking_error, blocked_observe_enabled)
+        if task and blocked_observe_enabled() and classify_blocking_error(
+                error, exit_code=exit_code,
+                phase=str(task.get("event_type") or task.get("agent_type") or ""),
+                agent_type=str(task.get("agent_type") or ""),
+                engine=str(task.get("engine_name_snapshot") or task.get("engine") or "")):
+            _terminal_status = TASK_BLOCKED
+    except Exception as _bce:
+        log.warning(f"fail_task: blocked classification failed task={task_id}: {_bce}")
     # MR-2（2026-11-05）：task.finish span（fail 终态，与 complete_task 同款串联）。
     # 架构审查 P2-6：放在全部幂等判定（completed / failed / timeout_failed / 过期上报 /
     # 瞬时重试）之后——被跳过的重放调用不再产生误导性的 finish FAIL span。
@@ -7623,7 +7643,7 @@ def fail_task(task_id, error, exit_code=-1):
     # errors 仍保留原始排障详情（可能含结构化诊断 dict，如 TRANSIENT_RETRY_*）。
     _result_text_write = (_result_show if _result_show is not None else "") \
         or _err_log
-    update_task_status(task_id, "failed", exit_code=exit_code,
+    update_task_status(task_id, _terminal_status, exit_code=exit_code,
                        result_text=_result_text_write,
                        errors=_fail_errors)
     # Issue #372 R10/R16.1: 统一 token 过期检测（fail_task 统一入口）
@@ -7899,7 +7919,7 @@ def fail_task(task_id, error, exit_code=-1):
         except Exception as e:
             log.warning(f"fail_task session check failed: {e}")
     _ft = get_task(task_id) or {}
-    log.warning(f"Task failed: {task_id} agent={_ft.get('agent_type', '')} repo={_ft.get('repo_key', '')} issue={_ft.get('issue_id', '') or '-'} skill={_ft.get('skill', '')} exit={exit_code} outcome=failed err={_err_log}")
+    log.warning(f"Task failed: {task_id} agent={_ft.get('agent_type', '')} repo={_ft.get('repo_key', '')} issue={_ft.get('issue_id', '') or '-'} skill={_ft.get('skill', '')} exit={exit_code} outcome={_terminal_status} err={_err_log}")
     # Issue #4023：同 issue 同 reason 连续失败打点——达阈值升级 ERROR 并带
     # `baseline_mismatch_repeat` 标记（含次数/窗口/首次与最近发生时间/全字段）。
     if _err_struct:
@@ -7956,7 +7976,7 @@ def fail_task(task_id, error, exit_code=-1):
                 except Exception:
                     pass
             record_task_terminal(task_id, task.get("event_type") or task.get("agent_type") or "other",
-                                 task.get("runtime_id", 0), "failed", _run_s, _total_s)
+                                 task.get("runtime_id", 0), _terminal_status, _run_s, _total_s)
             record_task_failed(task_id, task.get("event_type") or task.get("agent_type") or "other",
                                task.get("runtime_id", 0), str(error)[:200])
     except Exception:
@@ -7964,10 +7984,17 @@ def fail_task(task_id, error, exit_code=-1):
     # 事件总线：任务失败
     try:
         from src.domains.insight import public as _obs_public
-        _obs_public.emit_event("task:failed", task_id=task_id,
+        _obs_public.emit_event(f"task:{_terminal_status}", task_id=task_id,
                                payload={"exit_code": exit_code, "error": str(error)[:200]})
     except Exception:
         pass
+    # Issue #4412：阻塞类错误（401/403/缺配置）→ 结构化 blocked_reason + Issue 时间线
+    # 留痕 + 多级通知（含修复指引）。best-effort：观测增强不得改写失败主路径。
+    try:
+        from src.domains.runtime.engine.stall_observe import maybe_handle_blocked_failure
+        maybe_handle_blocked_failure(task_id, task, error, exit_code)
+    except Exception as _boe:
+        log.warning(f"fail_task: blocked observability failed task={task_id}: {_boe}")
 
 
 # ===== 回报异步化（M2，见 concurrency-design.md §2.4）=====

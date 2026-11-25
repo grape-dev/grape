@@ -887,6 +887,7 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, **extra) -> dic
     if token_reissued is not None:
         resp["token_reissued"] = bool(token_reissued)
     resp.update(extra)
+<<<<<<< HEAD
     # Issue #4238：重派成功 → 失败待处置需求回到 processing（幂等，仅 failed 命中）。
     try:
         _rid_seq = int(event_seq or 0)
@@ -896,6 +897,19 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, **extra) -> dic
             resume_issue_from_failed(_ev.get("repo_key") or "", _ev.get("issue_id") or "")
     except Exception as _rfe:
         log.warning(f"[redispatch] issue failed->processing resume failed seq={event_seq}: {_rfe}")
+=======
+    # Issue #4412：重试前预览保留/重做范围（Issue/PR/输入/历史 attempt）+ 幂等键，
+    # 让调用方在按钮确认时即可看到「不会重复建 PR / 不会重发相同评论」的依据。
+    if task_id:
+        try:
+            from src.domains.runtime.engine.service import get_task as _get_task
+            from src.domains.runtime.engine.stall_observe import build_retry_preview
+            _t = _get_task(task_id)
+            if _t:
+                resp["retry_preview"] = build_retry_preview(_t)
+        except Exception as _rpe:
+            log.warning(f"[redispatch] retry preview build failed task={task_id}: {_rpe}")
+>>>>>>> faa1de1c2 (feat: #4412 stall observability with blocked terminal and idempotent retry)
     return resp
 
 

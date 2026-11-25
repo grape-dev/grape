@@ -4103,6 +4103,18 @@ _PIPELINE_STATUS_QUERIES: dict[str, str] = {
         "SELECT id, event_seq, status, result_text, created_at FROM agent_tasks "
         "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL AND event_seq IN ({seq_ph}) "
         "ORDER BY created_at ASC, id ASC"),
+    # Issue #4412：流水线视图可观测性（阻塞原因/阶段链/最后有效进展/心跳）。
+    # created_at 仍只用于本域排序，返回列供 api/pipeline_status 组装 observability。
+    "pipeline_latest_task_progress": (
+        "SELECT id, event_seq, status, errors, started_at, completed_at, runtime_id, "
+        "created_at FROM agent_tasks "
+        "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL "
+        "ORDER BY created_at ASC, id ASC"),
+    "pipeline_latest_task_progress_by_seq": (
+        "SELECT id, event_seq, status, errors, started_at, completed_at, runtime_id, "
+        "created_at FROM agent_tasks "
+        "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL AND event_seq IN ({seq_ph}) "
+        "ORDER BY created_at ASC, id ASC"),
 }
 
 #: repo_key 的 IN 单批上限（与既有分块查询同值；正常入参 = 一个需求的候选仓库键，远小于此）。
@@ -4199,6 +4211,24 @@ def segment_task_rows_any(repo_keys, seqs=None) -> list[tuple]:
     rows = _pipeline_status_rows(name, keys, (), want or None)
     rows.sort(key=lambda r: (_created_at_asc_key(r[4]), _id_asc_key(r[0])))
     return [(r[0], r[1], r[2], r[3]) for r in rows]
+
+
+def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
+    """Issue #4412：取 `(id, event_seq, status, errors, started_at, completed_at,
+    runtime_id)`，供流水线/详情视图组装阻塞原因与有效进展。
+
+    排序口径同 ``segment_task_rows_any``（created_at ASC, id ASC），调用方可按
+    event_seq 保留最后一条。空列表 / 无匹配返回 []，查询失败由调用方降级。
+    """
+    keys = list(repo_keys or [])
+    if not keys:
+        return []
+    want = [s for s in (seqs or []) if s]
+    name = "pipeline_latest_task_progress_by_seq" if want \
+        else "pipeline_latest_task_progress"
+    rows = _pipeline_status_rows(name, keys, (), want or None)
+    rows.sort(key=lambda r: (_created_at_asc_key(r[7]), _id_asc_key(r[0])))
+    return [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows]
 
 
 def apply_issue_vcs_existence_any(deleted_ids: list, restored_ids: list,
