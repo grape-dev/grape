@@ -4231,6 +4231,44 @@ def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
     return [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows]
 
 
+def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
+    """Issue #4412：只读任务消息流（seq 升序；含 content 供错误流兜底观测）。
+
+    API/可观测性读侧的 public 单源——调用方（api/pipeline_status、engine/
+    stall_observe）不得再各自持有 engine 私有查询。task_id 为空 / 查询失败
+    由调用方降级为 []。
+    """
+    if not task_id:
+        return []
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                "SELECT type, tool, input_json, content, created_at, seq FROM task_messages "
+                "WHERE task_id=? ORDER BY seq DESC LIMIT ?", (task_id, int(limit)))
+            rows = c.fetchall() or []
+        except Exception:
+            return []
+    out = [{"type": r[0], "tool": r[1], "input_json": r[2], "content": r[3],
+            "created_at": r[4], "seq": r[5]} for r in rows]
+    out.reverse()
+    return out
+
+
+def runtime_snapshot(runtime_id) -> dict:
+    """Issue #4412：只读运行时健康快照（可观测性读侧 public 单源）。
+
+    runtime_id 空 / 不存在 / 查询失败 → {}（调用方按 unknown 降级）。
+    """
+    if not runtime_id:
+        return {}
+    try:
+        return get_runtime(int(runtime_id)) or {}
+    except Exception:
+        return {}
+
+
 def apply_issue_vcs_existence_any(deleted_ids: list, restored_ids: list,
                                   stamped_ids: list) -> int:
     """原子回写 issue 台账的 VCS 存在性三态（标删/恢复/盖时间戳），返回影响行数。

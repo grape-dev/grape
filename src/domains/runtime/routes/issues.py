@@ -2956,8 +2956,11 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     # 一条子句对应 4 个参数；按子句下标 pop 参数会删错位置的值 → 绑定整体错位）。
     _st_list = [x.strip() for x in (statuses or "").split(",") if x.strip()]
     if _st_list:
+        # Issue #4412（QA 第二轮）：blocked 随终态词汇表扩展（derive_review_status
+        # 依赖该值），statuses 过滤集合同步收编，不再漏认。
         _allowed = {"active", "processing", "awaiting_input",
-                    "pending_review", "completed", "cancelled", "failed", "timeout_failed"}
+                    "pending_review", "completed", "cancelled", "failed", "timeout_failed",
+                    "blocked"}
         _st_ok = [x for x in _st_list if x in _allowed]
     else:
         _st_ok = []
@@ -3731,12 +3734,18 @@ def get_issue_detail(owner: str, repo: str, number: str,
     for _ev in events:
         if isinstance(_ev, dict):
             _ev.setdefault("seq_source", "live")
+    # Issue #4412（QA 第二轮）：详情视图同样叠加可观测性（阻塞原因/阶段链/心跳），
+    # 与 /{issue_id}/pipeline 口径一致；task.md「Issue 详情叠加」自述就此落实。
+    try:
+        from src.api.pipeline_status import attach_observability
+        attach_observability(pipeline, repo_keys, events)
+    except Exception as _obs_e:
+        log.warning(f"issue detail observability attach failed: {_obs_e}")
     _out = {**base, "state": _state, "labels": _labels,
             "events": events, "pipeline": pipeline}
     if _group_read_failed(group_map):
         _out["events_read_error"] = True
     return _out
-
 @router.get("/{owner}/{repo}/{number}/events", operation_id="issues_events", summary="Issue events list (with structured output)", description="Event list of an issue (seq asc), each with structured output/logs when present. `number` accepts `5` or `#5`.")
 def get_issue_events(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
@@ -3841,6 +3850,13 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     # 读失败不能在 pipeline 出口被误读为「segments 恒空」（空 segments ≠ 读失败）。
     if _group_read_failed(group_map):
         pipeline["events_read_error"] = True
+    # Issue #4412（QA 第二轮）：仓库级 /pipeline 与 /{issue_id}/pipeline、Issue
+    # 详情三视图同步叠加可观测性，不再只接单一入口。
+    try:
+        from src.api.pipeline_status import attach_observability
+        attach_observability(pipeline, repo_keys, events)
+    except Exception as _obs_e:
+        log.warning(f"repo pipeline observability attach failed: {_obs_e}")
     return pipeline
 
 # ── Issue #627：已完成需求的生产续接（发布）子单 ──────────────────────────────

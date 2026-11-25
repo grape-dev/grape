@@ -512,13 +512,13 @@ def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None
 # 目标：无需询问 Agent，就能在时间线/流水线视图看到阻塞原因、阶段链、最后有效进展
 # 与心跳时间。读侧全部 best-effort：可观测性查询失败不得中断流水线响应。
 
-_BLOCKED_ERROR_CODES = (
-    "BLOCKED_CREDENTIAL", "BLOCKED_PERMISSION", "BLOCKED_CONFIG", "BLOCKED_WORKSPACE",
-)
+# QA #4412 第二轮：阻塞错误码清单单源 = engine.stall_observe（读侧不再留字面量副本）；
+# 任务消息流/运行时快照读侧一律走 domains.runtime.public（API 层不得 import engine 私有）。
 
 
 def extract_blocked_reason(errors) -> dict:
     """从 agent_tasks.errors 提取结构化 blocked_reason（无则返回空 dict）。"""
+    from src.domains.runtime.engine.stall_observe import BLOCKED_ERROR_CODES
     try:
         errs = _json.loads(errors) if isinstance(errors, str) else errors
     except Exception:
@@ -531,7 +531,7 @@ def extract_blocked_reason(errors) -> dict:
         reason = entry.get("blocked_reason")
         if isinstance(reason, dict) and reason:
             return reason
-        if str(entry.get("error_code") or "") in _BLOCKED_ERROR_CODES:
+        if str(entry.get("error_code") or "") in BLOCKED_ERROR_CODES:
             return {"kind": entry.get("error_code"), "message": entry.get("message") or ""}
     return {}
 
@@ -571,13 +571,15 @@ def load_pipeline_observability(repo_keys, events):
     try:
         from src.domains.runtime.engine.stall_observe import (
             compute_progress_snapshot, evaluate_stall, effective_threshold,
-            stall_threshold_sec, _load_task_messages, _runtime_for, stall_observe_enabled,
+            stall_threshold_sec, stall_observe_enabled,
         )
         snapshot = {}
         if stall_observe_enabled():
-            messages = _load_task_messages(task.get("id") or "")
+            # QA #4412 第二轮：读侧走 public 单源（latest_task_messages /
+            # runtime_snapshot），API 层不再 import engine 私有符号。
+            messages = _rt_public.latest_task_messages(task.get("id") or "")
             snapshot = compute_progress_snapshot(
-                task, messages, _runtime_for(task.get("runtime_id")))
+                task, messages, _rt_public.runtime_snapshot(task.get("runtime_id")))
             threshold, _src = stall_threshold_sec({
                 "id": task.get("id"), "repo_key": (repo_keys[0] if repo_keys else ""),
                 "skill": ""})
@@ -592,8 +594,24 @@ def load_pipeline_observability(repo_keys, events):
 
 
 def attach_observability(target, repo_keys, events):
-    """把 Issue #4412 可观测性叠加到 pipeline/详情响应（新增可选字段，旧字段不变）。"""
+    """把 Issue #4412 可观测性叠加到 pipeline/详情响应（新增可选字段，旧字段不变）。
+
+    阻塞可达性（QA #4412 第二轮）：issue.status 不扩散 blocked 新枚举（cascade
+    侧事件/需求状态维持既有词汇），需求级 ``review_status=blocked`` 在此叠加——
+    最新任务为 blocked 终态且当前 review_status 非终态时同步标注，让
+    ``derive_review_status`` 的 blocked 分支真实可达。
+    """
     if not isinstance(target, dict):
         return target
-    target["observability"] = load_pipeline_observability(repo_keys, events)
+    obs = load_pipeline_observability(repo_keys, events)
+    target["observability"] = obs
+    if obs.get("blocked"):
+        holders = [target]
+        _pipeline = target.get("pipeline")
+        if isinstance(_pipeline, dict):
+            holders.append(_pipeline)
+        for holder in holders:
+            if holder.get("review_status") in (None, "", REVIEW_STATUS_IN_PROGRESS,
+                                               REVIEW_STATUS_UNKNOWN):
+                holder["review_status"] = REVIEW_STATUS_BLOCKED
     return target

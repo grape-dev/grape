@@ -6395,10 +6395,17 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # 只做可见性：不降 failed、不触发重跑（重跑需幂等约束，另行评估）。
     _pm = premature_end_marker()
     _premature = bool(_pm) and _pm in (result_text or "")
-    # 幂等保护：如果 task 已经是终态（failed/cancelled），不覆盖（防止 worker 终止后残留进程
+    # 幂等保护：如果 task 已经是终态（failed/cancelled/blocked），不覆盖（防止 worker 终止后残留进程
     # 跑完调 complete 把 failed 状态覆盖成 completed，2026-08-24 seq#2488 实例）。
     # 例外：如果 result_text 包含完整结构化输出（actions+conclusion），说明任务实际已完成，
     # 即使 exit_code 非 0（如 hermes ACP 进程被 SIGTERM 清理后 proc.returncode=-15）也应覆盖为 completed。
+    # Issue #4412（QA 第二轮）：blocked 是需人工修复的阻塞终态，迟到成功上报一律
+    # 不改写（无结构化输出 override 例外）——覆盖回 completed 会把「修好才能继续」
+    # 洗成「其实已完成」，违反 Spec「迟到上报不改写终态」。
+    if task and task.get("status") == TASK_BLOCKED:
+        log.info(f"Task {task_id} already blocked, skip complete_task (late report cannot "
+                 f"override blocked terminal; result={result_text[:60]})")
+        return
     if task and task.get("status") in ("failed", "cancelled", TASK_TIMEOUT_FAILED):
         from src.api.event_store import parse_agent_output_json
         _output = parse_agent_output_json(result_text or "")

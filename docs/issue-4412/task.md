@@ -4,8 +4,39 @@
 - [x] `fail_task` 接入阻塞分类：401/403/缺配置置 `blocked` 终态 + 结构化原因。
 - [x] `blocked` 纳入任务终态（`task_states`），事件侧级联映射 failed/-1（`cascade`）。
 - [x] 调度器追加 `sweep_stall_observability`：有效进展判定 + 幂等留痕 + 通知（不重派）。
-- [x] 流水线视图/Issue 详情叠加 `observability`：阻塞原因、阶段链、最后有效进展、心跳。
-- [x] 重派回执追加 `retry_preview` 与幂等键（不重复建 PR/发评论/推进下游）。
-- [x] 测试：`tests/runtime/test_issue_4412_stall_observe.py`（28 用例）。
-- [x] 回归：`test_issue_2793_no_progress` / `test_fail_task_idempotent` / `test_task_checkpoint` 通过。
-- [x] 门禁：`scripts/check-arch.py` PASS；undefined/duplicate/F811/async-blocking 未新增。
+- [x] 可观测性三视图接入：`/{issue_id}/pipeline`、Issue 详情（内嵌 pipeline）、仓库级
+      `/{owner}/{repo}/{number}/pipeline` 均叠加 `observability`（阻塞原因、阶段链、
+      最后有效进展、心跳）；`review_status=blocked` 由 attach 路径真实可达。
+- [x] 重派回执追加 `retry_preview`（基于被取代的旧任务生成，历史 attempt 不丢）；
+      `retry_idempotency_key` 消费于重试时间线幂等留痕（runtime_retry）。
+- [x] 测试：`tests/runtime/test_issue_4412_stall_observe.py`（37 用例）。
+
+## QA 第二轮修复（PR #2276）
+
+- [x] Spec-P1：`complete_task` 终态保护纳入 `blocked`——迟到成功上报（含结构化
+      产出 override 路径）不得把 blocked 改写回 completed。
+- [x] Spec-P2：可观测性接入 Issue 详情（`issues_detail` 内嵌 pipeline）与仓库级
+      `/pipeline`；`derive_review_status` 的 blocked 分支经 attach 路径可达。
+- [x] Spec-P3：`retry_preview` 由**旧任务**快照生成（`prior_task`），`historical_attempts`
+      保留、`redo.task_id` 指向新任务；幂等键落 `(repo_key, idempotency_key)` 唯一索引。
+- [x] Spec-P4：`_phase_chain` 纳入 blocked 终态——已达阶段 completed，不再固定
+      queued active。
+- [x] Spec-兜底：sweep 对未 stalled 的 running 任务扫描错误流，阻塞类错误 ≤ 一个
+      巡检周期内留痕/通知（只观测，不写终态；终态仍由 fail_task 权威落 blocked）。
+- [x] Spec-信号：`log_connected` 需消息流证据（不再 `stream_ended` 恒真）；
+      stalled reason 按信号源分档（heartbeat / log / none）。
+- [x] Spec-统计：running 任务的 stalled/疑似阻塞时间线 `status=running`（非终态），
+      不污染失败节点/红卡统计。
+- [x] Standards-S1：终态清单单源收敛——`routes/tasks.py` 用 `service.
+      TASK_TERMINAL_STATUSES`；`mgmt/org_dispatch.py` 用 `kernel.task_states`；
+      `routes/issues.py` statuses 过滤集合补 `blocked`。
+- [x] Standards-封装：API 层不再 import engine 私有 `_load_task_messages/_runtime_for`
+      ——读侧下沉 `domains.runtime.public`（`latest_task_messages`/`runtime_snapshot`）。
+- [x] Standards-重复：`_BLOCKED_ERROR_CODES` 单源（`stall_observe.BLOCKED_ERROR_CODES`）；
+      blocked/stalled 诊断 DB 写收敛 `_append_task_error_entry` 单源。
+- [x] Standards-幂等：`maybe_handle_blocked_failure` 尊重诊断写入结果——同轮次已
+      收口则跳过重复留痕/通知。
+- [x] Standards-静默失败：`_load_task_messages` 异常落日志。
+- [x] Standards-风格：新增文件补末尾换行。
+- [x] 回归：`test_repogit` / `test_issue_3482_workspace_order` / `test_issue_2245_git_writable`
+      + 业务回归（见 PR 评论证据）。

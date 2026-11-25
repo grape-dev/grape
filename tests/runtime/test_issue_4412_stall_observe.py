@@ -75,14 +75,22 @@ def _seed_task(tid, seq, *, status="running", started_secs_ago=900, runtime_id=7
         db.commit()
 
 
-def _seed_message(tid, seq, secs_ago, mtype="text", tool="", input_json=""):
+def _seed_message(tid, seq, secs_ago, mtype="text", tool="", input_json="", content="x"):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, created_at) "
-            "VALUES (?,?,?,?,'x',?,?)",
-            (tid, seq, mtype, tool, input_json, _iso_ago(secs_ago)))
+            "VALUES (?,?,?,?,?,?,?)",
+            (tid, seq, mtype, tool, content, input_json, _iso_ago(secs_ago)))
         db.commit()
+
+
+def _timeline_events(event_type):
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT status, summary FROM events WHERE repo_key=? AND event_type=? "
+            "ORDER BY seq", (RK, event_type)).fetchall()
+    return rows
 
 
 def _task_errors(tid):
@@ -123,6 +131,19 @@ class TestBlockedClassification:
 
     def test_issue_number_not_401(self):
         assert so.classify_blocking_error("fixes #401 but build failed on tests") is None
+
+    def test_bare_number_counts_not_blocking(self):
+        # QA #4412 第二轮：裸数字 401/403 不得判 blocked（瞬时构建/测试失败误判）。
+        assert so.classify_blocking_error("401 tests failed") is None
+        assert so.classify_blocking_error("pytest: 403 files failed") is None
+
+    def test_number_with_context_is_blocking(self):
+        assert (so.classify_blocking_error("HTTP 401 from remote") or {})["kind"] \
+            == so.BLOCK_KIND_CREDENTIAL
+        assert (so.classify_blocking_error("git push exit code 401") or {})["kind"] \
+            == so.BLOCK_KIND_CREDENTIAL
+        assert (so.classify_blocking_error("API error 403 from upstream") or {})["kind"] \
+            == so.BLOCK_KIND_PERMISSION
 
     def test_non_blocking_returns_none(self):
         assert so.classify_blocking_error("task timed out after 7200s") is None
@@ -166,6 +187,26 @@ class TestProgressSnapshot:
         snap = so.compute_progress_snapshot(self._task(), [])
         assert snap["effective_progress"]["count"] == 0
         assert snap["effective_silent_sec"] >= 890
+        # QA #4412 第二轮：无消息流证据不得冒充「日志通道已连接」。
+        assert snap["log_connected"] is False
+
+    def test_blocked_phase_chain_has_no_active(self):
+        # QA #4412 第二轮：blocked 是终态，阶段链不得固定停在 queued active。
+        t = self._task(status="blocked", started_at=_iso_ago(900))
+        snap = so.compute_progress_snapshot(t, [])
+        phases = {p["phase"]: p["status"] for p in snap["phase_chain"]}
+        assert "active" not in phases.values()
+        assert phases[so.PHASE_QUEUED] == "completed"
+        assert phases[so.PHASE_PICKED] == "completed"
+
+    def test_stall_reason_distinguishes_signal_source(self):
+        # 仅日志连接（设备心跳未知/不健康）→ log_without_progress，不再恒 heartbeat。
+        snap = {"status": "running", "effective_silent_sec": 900,
+                "device_health": {"known": True, "healthy": 0},
+                "log_connected": True,
+                "effective_progress": {}}
+        r = so.evaluate_stall(snap, threshold_sec=600)
+        assert r["stalled"] is True and r["reason"] == so.STALL_REASON_LOG_ONLY
 
 
 # ── stalled 判定 ─────────────────────────────────────────────
@@ -246,10 +287,12 @@ class TestBlockedHandling:
         # 幂等：第二次不再写诊断/重复留痕
         calls.clear()
         so.maybe_handle_blocked_failure(tid, {"id": tid, "repo_key": RK,
-                                              "issue_id": "#4412"}, "401 Unauthorized", -1)
+                                               "issue_id": "#4412"}, "401 Unauthorized", -1)
         errs2 = _task_errors(tid)
         assert sum(1 for e in errs2 if isinstance(e, dict)
                    and e.get("error_code") == "BLOCKED_CREDENTIAL") == 1
+        # QA #4412 第二轮：诊断已存在时不得重复留痕/通知（幂等自洽）。
+        assert calls == []
 
     def test_extract_blocked_reason_from_errors(self):
         raw = json.dumps([{"error_code": "BLOCKED_PERMISSION",
@@ -276,9 +319,36 @@ class TestStallSweep:
         codes = [e.get("error_code") for e in _task_errors(tid) if isinstance(e, dict)]
         assert "STALL_DETECTED" in codes
         assert len(notified) == 1
+        # QA #4412 第二轮：running 任务未失败，时间线 status 用 running（非终态），
+        # 不得计入失败节点/红卡统计。
+        stalled_rows = _timeline_events(so.EVENT_TYPE_STALLED)
+        assert stalled_rows and all(r[0] == "running" for r in stalled_rows)
         # 同一停滞期（last_effective_at 未变）不重复留痕/通知
         assert so.sweep_stall_observability(now_epoch=time.time()) == 0
         assert len(notified) == 1
+
+    def test_blocked_error_stream_observed_while_running(self, monkeypatch):
+        # QA #4412 第二轮 Spec 兜底：running 任务错误流出现 401 → ≤一个巡检周期
+        # 内留痕/通知一次（只观测，不改派、不写终态）。
+        tid, seq = "t_i4412_blkhint", SEQ_BASE + 13
+        _seed_task(tid, seq, started_secs_ago=90)
+        _seed_message(tid, 1, 30, mtype="error", content="git push: HTTP 401 Unauthorized")
+        monkeypatch.setattr(so, "_runtime_for", lambda rid: {})
+        notified = []
+        monkeypatch.setattr(so, "dispatch_observability_notification",
+                            lambda **kw: notified.append(kw) or {})
+        assert so.sweep_stall_observability(now_epoch=time.time()) == 0  # 非 stalled
+        rows = _timeline_events(so.EVENT_TYPE_BLOCKED)
+        assert rows and all(r[0] == "running" for r in rows)
+        assert len(notified) == 1
+        with db_lock:
+            st = db.cursor().execute(
+                "SELECT status FROM agent_tasks WHERE id=?", (tid,)).fetchone()
+        assert st and st[0] == "running"  # 不写终态
+        # 同一错误消息时间戳不重复留痕/通知
+        so.sweep_stall_observability(now_epoch=time.time())
+        assert len(notified) == 1
+        assert len(_timeline_events(so.EVENT_TYPE_BLOCKED)) == 1
 
     def test_recent_progress_not_stalled(self, monkeypatch):
         tid, seq = "t_i4412_active", SEQ_BASE + 11
@@ -320,6 +390,18 @@ class TestRetryPreview:
         t2 = dict(t, attempts=2)
         assert so.retry_idempotency_key(t) != so.retry_idempotency_key(t2)
 
+    def test_preview_from_prior_task_preserves_history(self):
+        # QA #4412 第二轮：重派重建新任务后，预览必须基于被取代的旧任务生成
+        # ——historical_attempts 不归零、redo.task_id 指向新任务。
+        prior = {"id": "t_old", "issue_id": "#4412", "event_seq": 10, "attempts": 3,
+                 "prompt": "do work", "status": "failed", "cwd": "/tmp/ws",
+                 "pr_number": "88", "started_at": "2026-01-01T00:00:00+00:00"}
+        p = so.build_retry_preview(prior, new_task_id="t_new")
+        assert p["preserved"]["historical_attempts"] == 3
+        assert p["preserved"]["prior_task_id"] == "t_old"
+        assert p["redo"]["task_id"] == "t_new"
+        assert p["idempotency_key"] == so.retry_idempotency_key(prior)
+
 # ── 阻塞终态（fail_task 落 blocked） ─────────────────────────
 
 class TestBlockedTerminal:
@@ -346,6 +428,19 @@ class TestBlockedTerminal:
                 "SELECT status FROM agent_tasks WHERE id=?", (tid,)).fetchone()
         assert row and row[0] == "failed"
 
+    def test_complete_task_cannot_override_blocked(self):
+        # QA #4412 第二轮 Spec-P1：迟到成功上报（含结构化产出）不得把 blocked
+        # 终态改写回 completed——违反「迟到上报不改写终态」。
+        from src.domains.runtime.engine import service
+        tid, seq = "t_i4412_blk_late", SEQ_BASE + 22
+        structured = json.dumps({"actions": ["done"], "conclusion": "ok"})
+        _seed_task(tid, seq, status="blocked", started_secs_ago=60)
+        service.complete_task(tid, "late success report\n" + structured, exit_code=0)
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT status FROM agent_tasks WHERE id=?", (tid,)).fetchone()
+        assert row and row[0] == "blocked"
+
 # ── 流水线视图可观测性 ────────────────────────────────────────
 
 class TestPipelineObservability:
@@ -363,3 +458,29 @@ class TestPipelineObservability:
         assert obs["blocked_reason"]["error_code"] == "BLOCKED_CREDENTIAL"
         assert obs["progress"]["phase_chain"], "阶段链必须可见"
         assert ps.derive_review_status("coding", "blocked") == "blocked"
+
+    def test_attach_observability_marks_review_status_blocked(self):
+        # QA #4412 第二轮：issue.status 不扩散 blocked 枚举，review_status=blocked
+        # 由 attach_observability 叠加（三视图：pipeline / 详情内嵌 pipeline / 仓库级）。
+        tid, seq = "t_i4412_pipe2", SEQ_BASE + 31
+        _seed_task(tid, seq, status="blocked", started_secs_ago=120,
+                   errors=[{"error_code": "BLOCKED_PERMISSION", "blocked": True,
+                            "blocked_reason": {"kind": "permission",
+                                              "error_code": "BLOCKED_PERMISSION",
+                                              "message": "HTTP 403"}}])
+        target = {"review_status": "in_progress",
+                  "pipeline": {"review_status": "in_progress"}}
+        ps.attach_observability(target, [RK], [{"seq": seq}])
+        assert target["observability"]["blocked"] is True
+        assert target["review_status"] == "blocked"
+        assert target["pipeline"]["review_status"] == "blocked"
+
+    def test_attach_observability_keeps_terminal_review_status(self):
+        tid, seq = "t_i4412_pipe3", SEQ_BASE + 32
+        _seed_task(tid, seq, status="blocked", started_secs_ago=120,
+                   errors=[{"error_code": "BLOCKED_CONFIG", "blocked": True,
+                            "blocked_reason": {"kind": "missing_config",
+                                              "error_code": "BLOCKED_CONFIG"}}])
+        target = {"review_status": "cancelled"}
+        ps.attach_observability(target, [RK], [{"seq": seq}])
+        assert target["review_status"] == "cancelled"  # 已终态不改写

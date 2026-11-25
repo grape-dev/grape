@@ -684,7 +684,9 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                 "artifacts_warnings": _gate_warnings}
     _cur = _svc.get_task(task_id) or {}
     _cur_status = _cur.get("status") or "queued"
-    if _cur_status in ("completed", "failed", "cancelled", "timeout_failed"):
+    # Issue #4412（QA 第二轮）：自报终态清单收敛到 TASK_TERMINAL_STATUSES 单源
+    # （含 blocked）——不再各留一份字面量副本导致迟报漏认。
+    if _cur_status in _svc.TASK_TERMINAL_STATUSES:
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
                 "self_reported": True, "artifacts_warnings": _gate_warnings}
     return {"ok": True, "task_id": task_id, "status": _cur_status, "self_reported": True,

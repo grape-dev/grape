@@ -23,6 +23,9 @@ from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number, is_actionable_issue_number
 from src.kernel.repo_key import from_repo_key, parse_repo_key, to_repo_key
 from src.kernel.session_manager import db, db_lock
+# Issue #4412（QA 第二轮）：任务终态词汇单源（含 blocked）——mgmt 侧子任务
+# task_terminal 判定不再留字面量副本，blocked 子任务终态不漏认。
+from src.kernel.task_states import TERMINAL_TASK_STATUSES as TASK_TERMINAL_STATUSES
 from src.domains.runtime import public as runtime_public
 from src.domains.mgmt.org_repo_map_present import ROLE_MAX_CHARS
 
@@ -46,7 +49,8 @@ DONE_WHEN_PR_MERGED = "pr_merged"
 DONE_WHEN_TASK_TERMINAL = "task_terminal"
 DONE_WHEN_CHOICES = (DONE_WHEN_ISSUE_DONE, DONE_WHEN_PR_MERGED, DONE_WHEN_TASK_TERMINAL)
 # 子任务按 task_terminal 判定时视为「任务已终态」的 agent_tasks.status
-TASK_TERMINAL_STATUSES = ("completed", "failed", "timeout_failed", "cancelled")
+# Issue #4412（QA 第二轮）：终态词汇单源 = kernel.task_states（含 blocked），
+# mgmt 侧不再各留一份字面量副本导致 blocked 子任务终态漏认。
 
 
 # 单目标超时（秒）与 sweeper 周期（秒），环境变量可调

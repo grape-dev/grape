@@ -875,12 +875,17 @@ def _mark_reissue_success(seq: int) -> None:
         log.warning(f"[redispatch] seq={seq} mark_event_reissue failed: {_ri}")
 
 
-def _redispatch_success(task_id, event_seq, token_reissued=None, **extra) -> dict:
+def _redispatch_success(task_id, event_seq, token_reissued=None, prior_task=None, **extra) -> dict:
     """重派成功统一回执（Issue #2508）：显式声明本次为人工重放。
 
     Issue #2508 review: ``token_reissued`` 为 False 时表示任务级 tk_ 未能重签
     （sync 返回空串：任务行缺上下文 / 取锁失败 / 持久化失败），调用方据此判断
     重派后仍会带着已撤销的 token，不再静默假装成功。
+
+    Issue #4412（QA 第二轮）：``prior_task`` = 被本次重派取代的旧任务快照。
+    重派重建新任务时必须传入——retry_preview 基于**旧任务**生成（保留范围/
+    历史 attempt/幂等键不丢），``redo.task_id`` 指向新任务；不传则回退查
+    task_id 自身（requeue 复用路径：同一任务，attempts 天然保留）。
     """
     resp = {"status": "redispatched", "task_id": task_id, "event_seq": event_seq,
             "reissue": True}
@@ -903,10 +908,31 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, **extra) -> dic
     if task_id:
         try:
             from src.domains.runtime.engine.service import get_task as _get_task
-            from src.domains.runtime.engine.stall_observe import build_retry_preview
-            _t = _get_task(task_id)
+            from src.domains.runtime.engine.stall_observe import (
+                build_retry_preview, record_observability_timeline, EVENT_TYPE_RETRY)
+            _t = prior_task or _get_task(task_id)
             if _t:
-                resp["retry_preview"] = build_retry_preview(_t)
+                resp["retry_preview"] = build_retry_preview(_t, new_task_id=str(task_id))
+                # 幂等键消费点（QA #4412 第二轮）：重试轮次留痕以 retry key 落
+                # (repo_key, idempotency_key) 唯一索引——同一轮重复重派在时间线上
+                # 合并为一条，不再只依赖 30s 用户级 debounce。
+                try:
+                    _evt = _load_event(event_seq) or {}
+                except Exception:
+                    _evt = {}
+                _rk = str(_evt.get("repo_key") or _t.get("repo_key") or "")
+                if _rk:
+                    record_observability_timeline(
+                        repo_key=_rk, issue_id=str(_evt.get("issue_id") or ""),
+                        agent_type=str(_evt.get("agent_type")
+                                       or _t.get("agent_type") or ""),
+                        event_type=EVENT_TYPE_RETRY,
+                        summary=(f"人工重派：seq={event_seq} → 任务 "
+                                 f"{resp['retry_preview']['redo']['task_id']}"),
+                        payload={"event_seq": event_seq, "task_id": str(task_id),
+                                 "prior_task_id": str(_t.get("id") or "")},
+                        idempotency_key=resp["retry_preview"]["idempotency_key"],
+                        status="running")
         except Exception as _rpe:
             log.warning(f"[redispatch] retry preview build failed task={task_id}: {_rpe}")
 >>>>>>> faa1de1c2 (feat: #4412 stall observability with blocked terminal and idempotent retry)
@@ -1653,6 +1679,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             task_id, task_status, _orig_rid = tr[0], tr[1] or "", tr[2] or 0
     # Issue #521：回执 task_id 一律返回收敛后实际有效任务（queued 复用=原 ID，终态重建=新 ID）
     _effective_task_id = task_id
+    # Issue #4412（QA 第二轮）：终态重建时保存被取代的旧任务快照，供 retry_preview
+    # 保留历史 attempt/幂等键（见 _redispatch_success.prior_task）。
+    _prior_task = None
 
     # 2.5) local_only：本机重试分支 — 强制使用原 runtime_id，跳过 pick_engine，不换机器
     if local_only:
@@ -1812,6 +1841,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         log.info(f"[redispatch] seq={seq} local_only: same-machine retry on rid={_orig_rid} task={_new_task_id} by={user.get('username','')}")
         _mark_reissue_success(seq)
         return _redispatch_success(_new_task_id, seq, local_only=True,
+                                   prior_task=old,
                                    token_reissued=bool(_tok_reissued))
 
     # 3) 分支处理
@@ -2329,6 +2359,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         "message": f"重派出出口缺少有效任务 id（seq={seq}，入队收口被旁路）"})
                 # Issue #521：终态重建的实际有效任务 = 新任务，回执不得再返回旧（终态）task_id
                 _effective_task_id = _new_task_id
+                # Issue #4412（QA 第二轮）：旧任务快照交给回执，retry_preview 基于
+                # 旧任务生成（historical_attempts / 幂等键不随新任务归零）。
+                _prior_task = old
                 # If local direct engine, trigger direct execution (no worker will claim)
                 # Issue #253 改动1 守卫：_rid=0 时禁止触发直跑。runtime_credential_id(0) 返回 None，
                 # None or 0 → _cid=0 → _is_local_direct 误判 True → 空 engine_id=0 直跑。
@@ -2470,6 +2503,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                    note="重派未产生新 agent 任务（事件级/引导级重建路径）",
                                    token_reissued=bool(_tok_reissued))
     return _redispatch_success(_effective_task_id, seq,
+                               prior_task=_prior_task,
                                token_reissued=bool(_tok_reissued))
 
 
