@@ -14,33 +14,48 @@
 #      → 重启后轮询 /api/ping（最长 READY_TIMEOUT=120s，2s 步进）等就绪；
 #        就绪即整轮复位；未就绪才进入下一轮（受退避约束）。
 #   ④ 无退避/熔断：systemd 无限拉起、全程无告警
-#      → 连续重启轮次按指数退避（默认 5s→30s→120s→600s 封顶）；默认 4 轮仍不恢复
-#        → 熔断：停止重启、grape_watchdog_giveup_total 递增并触发 critical 告警
+#      → 连续重启轮次按指数退避（默认 "5 30 120 600"，第 4 轮即熔断，600 为 rounds>4
+#        时的封顶）；默认 4 轮仍不恢复 → 熔断：停止重启、
+#        grape_watchdog_giveup_total 递增并触发 critical 告警
 #        （deploy/alerts.yml::GrapeWorkerWatchdogGiveup）。探活成功后状态自动复位、
 #        恢复保护；看门狗自身 unit 为 Restart=on-failure（仅看门狗异常退出才拉起）。
 #
 # 指标（node_exporter textfile 采集；SRE 在部署阶段把本文件挂进 textfile 目录）：
 #   $STATE_DIR/watchdog.prom
-#     restarts_total{unit=…}                沿用生产既有指标名（累计 restart 次数）
+#     restarts_total{unit=…}                 看门狗发起的 restart 累计次数（生产既有名）
 #     grape_watchdog_giveup_total{unit=…}   熔断 giveup 累计次数
+#     grape_worker_unit_nrestarts_total{unit=…}
+#       `systemctl show -p NRestarts` 导出的单元总重启数——**已包含看门狗发起的
+#       restart** 与 systemd Restart=always 自愈重启，因此验收「总重启」直接用它，
+#       不再与 restarts_total 相加（相加会重复计看门狗那部分）。
+#     grape_watchdog_probe_timestamp_seconds{unit=…}
+#       每个探活周期写入的存活心跳（看门狗 hang 但未 exit 时可观测）
+#
+# 状态目录 fail-closed（QA 复审 Required）：启动即探测 $STATE_DIR / PROM 目录可写，
+# 不可写直接 `exit 1`（unit Restart=on-failure 会拉起并经 journal 暴露）；运行期
+# write_num 失败同样 exit 1。旧版 fail-open 会让 fail_count 恒读 0 → 永不重启且不告警。
 #
 # 状态文件（$STATE_DIR，默认 /var/lib/grape/watchdog）：
 #   fail_count        连续探活失败计数（restart 后立即归零）
 #   rounds            未恢复的连续重启轮次（>= GIVEUP_ROUNDS 即熔断开启）
-#   last_restart_ts   最近一次 restart 的 epoch 秒（grace 基准之一）
+#   last_restart_ts   最近一次 restart 的 epoch 秒（grace 基准之一；首启缺失时初始化为
+#                     当前时刻，保证第一次探活也有宽限基准）
 #   restarts_total / giveup_total   指标计数持久化
+#   giveup_last_log   熔断态日志节流时间戳（避免每 20s 刷 journal）
 #
 # 可调参数（环境变量覆盖，watchdog unit 经 /etc/grape/grape.env 注入）：
 #   GRAPE_WATCHDOG_UNIT           探活/重启的 systemd 单元（默认 grape@worker.service）
 #   GRAPE_WATCHDOG_HOST/PORT      探活地址（默认 127.0.0.1:38083，仓库事实源；
-#                                 旧单机 8083 部署如 master-004 需覆写 PORT=8083）
+#                                 旧单机 8083 部署如 master-004 需覆写 PORT=8083，
+#                                 安装器会校验其与 worker 端口一致，不一致直接失败）
 #   GRAPE_WATCHDOG_PING_PATH      就绪探活路径（默认 /api/ping）
 #   GRAPE_WATCHDOG_INTERVAL        探活周期秒（默认 20）
 #   GRAPE_WATCHDOG_THRESHOLD       升级重启的连续失败阈值（默认 3）
 #   GRAPE_WATCHDOG_GRACE           启动宽限秒（默认 90）
 #   GRAPE_WATCHDOG_READY_TIMEOUT   重启后就绪轮询上限秒（默认 120）
 #   GRAPE_WATCHDOG_GIVEUP_ROUNDS   熔断轮数（默认 4）
-#   GRAPE_WATCHDOG_BACKOFF         退避序列（默认 "5 30 120 600"）
+#   GRAPE_WATCHDOG_BACKOFF         退避序列（默认 "5 30 120 600"，600 为封顶）
+#   GRAPE_WATCHDOG_GIVEUP_LOG_INTERVAL 熔断态重复日志间隔秒（默认 300）
 #   GRAPE_WATCHDOG_STATE_DIR       状态目录（默认 /var/lib/grape/watchdog）
 #   GRAPE_WATCHDOG_LOG_FILE        追加日志文件（默认空 = 仅 journal）
 #
@@ -63,6 +78,7 @@ THRESHOLD="$(num_or "${GRAPE_WATCHDOG_THRESHOLD:-3}" 3)"
 GRACE="$(num_or "${GRAPE_WATCHDOG_GRACE:-90}" 90)"
 READY_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_READY_TIMEOUT:-120}" 120)"
 GIVEUP_ROUNDS="$(num_or "${GRAPE_WATCHDOG_GIVEUP_ROUNDS:-4}" 4)"
+GIVEUP_LOG_INTERVAL="$(num_or "${GRAPE_WATCHDOG_GIVEUP_LOG_INTERVAL:-300}" 300)"
 BACKOFF="${GRAPE_WATCHDOG_BACKOFF:-5 30 120 600}"
 STATE_DIR="${GRAPE_WATCHDOG_STATE_DIR:-/var/lib/grape/watchdog}"
 PROM_FILE="${GRAPE_WATCHDOG_PROM_FILE:-$STATE_DIR/watchdog.prom}"
@@ -73,6 +89,7 @@ ROUNDS_FILE="$STATE_DIR/rounds"
 RST_TS_FILE="$STATE_DIR/last_restart_ts"
 RESTARTS_FILE="$STATE_DIR/restarts_total"
 GIVEUPS_FILE="$STATE_DIR/giveup_total"
+GIVEUP_LOG_FILE="$STATE_DIR/giveup_last_log"
 
 log() { # log <LEVEL> <message...>：stdout（→journal）+ 可选 LOG_FILE
     local level="$1"; shift
@@ -90,23 +107,75 @@ read_num() { # read_num <file>：读正整数，缺文件/非法回落 0
     case "$v" in '' | *[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
 }
 
-write_num() { # write_num <file> <value>
-    printf '%s\n' "$2" >"$1"
+read_unit_nrestarts() { # systemd 累计重启次数（含看门狗发起 + Restart=always 自愈）
+    local n
+    n="$(systemctl show "$UNIT" -p NRestarts --value 2>/dev/null | head -n1)"
+    case "$n" in '' | *[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+}
+
+write_num() { # write_num <file> <value>：state 不可写 → fail-closed（旧版 fail-open）
+    if ! printf '%s\n' "$2" >"$1" 2>/dev/null; then
+        log ERROR "STATE_DIR not writable: failed to persist $1 - watchdog state would fail open, exiting"
+        exit 1
+    fi
 }
 
 bump() { # bump <file>：计数 +1
     write_num "$1" "$(( $(read_num "$1") + 1 ))"
 }
 
-write_prom() { # 导出 textfile 指标（原子替换）
-    {
+ensure_state_dir() { # 启动期可写探测：不可写直接失败，避免「看似在跑但保护完全失效」
+    local probe prom_dir
+    if ! mkdir -p "$STATE_DIR" 2>/dev/null; then
+        log ERROR "STATE_DIR $STATE_DIR is not creatable/writable - refusing to run fail-open (Issue #4438)"
+        exit 1
+    fi
+    probe="$STATE_DIR/.write_probe.$$"
+    if ! ( : >"$probe" ) 2>/dev/null; then
+        log ERROR "STATE_DIR $STATE_DIR is not writable - refusing to run fail-open (Issue #4438)"
+        exit 1
+    fi
+    rm -f "$probe" 2>/dev/null || true
+    prom_dir="$(dirname "$PROM_FILE")"
+    if ! mkdir -p "$prom_dir" 2>/dev/null; then
+        log ERROR "PROM_FILE dir $prom_dir is not creatable/writable - refusing to run without metrics (Issue #4438)"
+        exit 1
+    fi
+    probe="$prom_dir/.prom_write_probe.$$"
+    if ! ( : >"$probe" ) 2>/dev/null; then
+        log ERROR "PROM_FILE dir $prom_dir is not writable - refusing to run without metrics (Issue #4438)"
+        exit 1
+    fi
+    rm -f "$probe" 2>/dev/null || true
+    # 首启 last_restart_ts 缺失时补一个宽限基准（首次探活也能落在 grace 内）
+    if [ ! -s "$RST_TS_FILE" ]; then
+        write_num "$RST_TS_FILE" "$(date +%s)"
+    fi
+}
+
+write_prom() { # 导出 textfile 指标（原子替换）；每轮 cycle 调用以刷新心跳/NRestarts
+    local tmp="$PROM_FILE.tmp"
+    if ! {
         echo "# HELP restarts_total Worker restarts issued by grape-worker-watchdog (Issue #4438)"
         echo "# TYPE restarts_total counter"
         echo "restarts_total{unit=\"$UNIT\"} $(read_num "$RESTARTS_FILE")"
         echo "# HELP grape_watchdog_giveup_total Watchdog give-ups after backoff rounds exhausted (Issue #4438)"
         echo "# TYPE grape_watchdog_giveup_total counter"
         echo "grape_watchdog_giveup_total{unit=\"$UNIT\"} $(read_num "$GIVEUPS_FILE")"
-    } >"$PROM_FILE.tmp" && mv "$PROM_FILE.tmp" "$PROM_FILE"
+        echo "# HELP grape_worker_unit_nrestarts_total systemd NRestarts for the worker unit (watchdog + self-healing restarts, Issue #4438)"
+        echo "# TYPE grape_worker_unit_nrestarts_total counter"
+        echo "grape_worker_unit_nrestarts_total{unit=\"$UNIT\"} $(read_unit_nrestarts)"
+        echo "# HELP grape_watchdog_probe_timestamp_seconds Last watchdog probe-cycle timestamp (liveness heartbeat, Issue #4438)"
+        echo "# TYPE grape_watchdog_probe_timestamp_seconds gauge"
+        echo "grape_watchdog_probe_timestamp_seconds{unit=\"$UNIT\"} $(date +%s)"
+    } >"$tmp" 2>/dev/null; then
+        log ERROR "failed to write metrics textfile $tmp - metrics may be missing (Issue #4438)"
+        return 1
+    fi
+    mv "$tmp" "$PROM_FILE" 2>/dev/null || {
+        log ERROR "failed to replace metrics textfile $PROM_FILE - metrics may be missing (Issue #4438)"
+        return 1
+    }
 }
 
 probe() { # 设置 PROBE_STATUS：ok | tcp-fail | http-timeout | http-noreply | http-error:<code>
@@ -188,6 +257,7 @@ on_probe_ok() { # 探活成功：计数复位；若处于重启轮次/熔断状�
     if [ "$was_rounds" -gt 0 ] || [ "$(read_num "$CNT_FILE")" -gt 0 ]; then
         write_num "$CNT_FILE" 0
         write_num "$ROUNDS_FILE" 0
+        write_num "$GIVEUP_LOG_FILE" 0
         if [ "$was_rounds" -gt 0 ]; then
             log INFO "service recovered (probe ok) - watchdog protection resumed (was ${was_rounds} restart round(s))"
         fi
@@ -230,7 +300,9 @@ restart_round() { # restart_round <probe_status> <fail_count>：单轮重启 + �
 }
 
 cycle() { # 单个探活周期（测试直接驱动本函数）
-    local status now ref age rounds fail_count
+    local status now ref age rounds fail_count last_notice
+    # 每轮刷新 textfile：心跳时间戳 + systemd NRestarts（自愈重启也能被采集）
+    write_prom || true
     if probe; then
         PROBE_STATUS="ok"
         on_probe_ok
@@ -247,8 +319,13 @@ cycle() { # 单个探活周期（测试直接驱动本函数）
         return 0
     fi
     if [ "$rounds" -ge "$GIVEUP_ROUNDS" ]; then
-        # 熔断开启：保持告警可见，不再重启；探活成功（on_probe_ok）后自动复归
-        log ERROR "service still down (${status}) and watchdog gave up after ${rounds} restart round(s) - manual attention required (alert: GrapeWorkerWatchdogGiveup)"
+        # 熔断开启：保持告警可见，不再重启；探活成功（on_probe_ok）后自动复归。
+        # 日志 5min 节流（GRAPE_WATCHDOG_GIVEUP_LOG_INTERVAL），避免每 20s 刷 journal。
+        last_notice="$(read_num "$GIVEUP_LOG_FILE")"
+        if [ "$last_notice" -eq 0 ] || [ $((now - last_notice)) -ge "$GIVEUP_LOG_INTERVAL" ]; then
+            log WARN "service still down (${status}) and watchdog gave up after ${rounds} restart round(s) - manual attention required (alert: GrapeWorkerWatchdogGiveup)"
+            write_num "$GIVEUP_LOG_FILE" "$now"
+        fi
         return 0
     fi
     fail_count="$(( $(read_num "$CNT_FILE") + 1 ))"
@@ -261,8 +338,8 @@ cycle() { # 单个探活周期（测试直接驱动本函数）
 }
 
 main_loop() {
-    mkdir -p "$STATE_DIR" 2>/dev/null || true
-    write_prom
+    ensure_state_dir
+    write_prom || true
     log INFO "grape-worker-watchdog started (unit=${UNIT} probe=${HOST}:${PORT}${PING_PATH} interval=${PROBE_INTERVAL}s grace=${GRACE}s threshold=${THRESHOLD} ready_timeout=${READY_TIMEOUT}s giveup_rounds=${GIVEUP_ROUNDS} backoff=\"${BACKOFF}\")"
     while :; do
         cycle

@@ -495,9 +495,10 @@ groups:
           summary: "Host /tmp (tmpfs) usage above 90% on {{ $labels.instance }}"
           description: "/tmp usage of the metrics-emitting host itself has been above 90% for 5 minutes — available space is below 10%, task temp writes will fail and tmpfs pinning can trigger OOM. Free space now: `du -sh /tmp/* | sort -h | tail -20`, inspect /tmp/opencode and task-derived qa*/pr*/verify*/venv* dirs, and confirm `SWEEPER_TMP_JANITOR` is not off. See Issue #4445."
 
-      # Issue #4438：worker 看门狗熔断——按指数退避（5s→30s→120s→600s）连续重启
-      # GIVEUP_ROUNDS（默认 4）轮后服务仍未恢复，watchdog 已停止自动重启。
-      # 此时 worker 处于「无自愈」状态，必须人工介入；探活成功后 watchdog 自动复归。
+      # Issue #4438：worker 看门狗熔断——按指数退避（5s→30s→120s，第 4 轮熔断；600s 为
+      # rounds>4 的封顶）连续重启 GIVEUP_ROUNDS（默认 4）轮后服务仍未恢复，watchdog 已停止
+      # 自动重启。systemd（Restart=always 路径）可能仍在自愈拉起，但看门狗不再介入；
+      # 必须人工介入；探活成功后 watchdog 自动复归。
       # 指标来自 deploy/systemd/grape-worker-watchdog.sh 写的 textfile
       # （/var/lib/grape/watchdog/watchdog.prom，node_exporter textfile / alloy 采集）。
       - alert: GrapeWorkerWatchdogGiveup
@@ -506,17 +507,30 @@ groups:
           severity: critical
         annotations:
           summary: "Worker watchdog gave up restarting {{ $labels.unit }} on {{ $labels.instance }}"
-          description: "grape-worker-watchdog exhausted its backoff restart rounds within the last hour and stopped restarting {{ $labels.unit }} — the worker is down with no self-healing until manual action or recovery. Check `journalctl -u grape-worker-watchdog -n 100` and `journalctl -u {{ $labels.unit }}`. See Issue #4438."
+          description: "grape-worker-watchdog exhausted its backoff restart rounds within the last hour and STOPPED INTERVENING for {{ $labels.unit }}. systemd Restart=always may still be relaunching the process, but the watchdog breaker will not issue further restarts until probes recover or an operator acts. Check `journalctl -u grape-worker-watchdog -n 100`, `journalctl -u {{ $labels.unit }}` and `systemctl show {{ $labels.unit }} -p NRestarts`. See Issue #4438."
 
-      # Issue #4438：看门狗重启风暴看护——单机 1 小时重启增量 > 2 即预警
-      # （验收口径：单机 restarts_total 1h 增量 ≤ 2；master-004 事故峰值 37 次/47min）。
+      # Issue #4438：看门狗重启风暴看护——单机 1 小时总重启增量 > 2 即预警。
+      # 总重启 = systemd NRestarts，已含看门狗发起的 restart 与 Restart=always 自愈重启，
+      # 因此不再与 restarts_total（仅看门狗归因子集）相加，避免重复计数。
+      # 验收口径：单机 NRestarts 1h 增量 ≤ 2；master-004 事故峰值 37 次/47min。
+      # unit 选择器限定到 worker 单元，避免其它同名序列串入。
       - alert: GrapeWorkerWatchdogRestartStorm
-        expr: increase(restarts_total[1h]) > 2
+        expr: increase(grape_worker_unit_nrestarts_total{unit="grape@worker.service"}[1h]) > 2
         labels:
           severity: warning
         annotations:
-          summary: "Worker watchdog restart storm on {{ $labels.instance }}"
-          description: "grape-worker-watchdog restarted {{ $labels.unit }} more than 2 times in the last hour — the worker keeps failing probes after restarts (startup window misjudged or persistent wedge). Correlate with GrapeRuntime502Burst / GrapeRuntime502RateHigh and `journalctl -u grape-worker-watchdog`. See Issue #4438."
+          summary: "Worker restart storm on {{ $labels.instance }}"
+          description: "systemd restarted {{ $labels.unit }} more than 2 times in the last hour (NRestarts includes watchdog-issued and Restart=always self-healing restarts) — the worker keeps failing probes/starting after restarts. Correlate with GrapeRuntime502Burst / GrapeRuntime502RateHigh, `journalctl -u grape-worker-watchdog` and `journalctl -u {{ $labels.unit }}`. See Issue #4438."
+
+      # Issue #4438：看门狗存活心跳——hang（非 exit，Restart=on-failure 不会拉起）时
+      # 没有任何指标可告，保护静默失效。超过 3 个探活周期未见心跳即预警。
+      - alert: GrapeWorkerWatchdogStale
+        expr: time() - grape_watchdog_probe_timestamp_seconds > 60
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker watchdog heartbeat stale for {{ $labels.unit }} on {{ $labels.instance }}"
+          description: "grape-worker-watchdog has not written a probe timestamp for more than 60s (3× default 20s interval). The process may be hung without exiting (Restart=on-failure cannot recover it), so worker protection is silently disabled. Check `systemctl status grape-worker-watchdog` and `journalctl -u grape-worker-watchdog`. See Issue #4438."
 
       # Issue #3750：同仓库 webhook 验签 token 不匹配速率 > 10/min 且持续 5 分钟。
       # 被 403 丢弃的 webhook **不会重放**（Push Hook 丢失 → PR 关联 / push 触发 / 巡检 pipeline

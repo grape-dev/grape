@@ -29,8 +29,17 @@ EnvironmentFile=-/etc/grape/grape.env
 # 只拉起看门狗自身；worker 重启决策/退避/熔断在脚本内部（见头部注释）
 Restart=on-failure
 RestartSec=30
-# 状态与指标写 /var/lib/grape/watchdog（脚本内 mkdir -p）
+# 状态与指标写 /var/lib/grape/watchdog（脚本内 fail-closed 探测可写；StateDirectory 由 systemd 建目录）
 StateDirectory=grape/watchdog
+# QA 复审 Suggestion：root 常驻进程的最小 systemd 加固（需保留 systemctl restart 权限，
+# 故不降权到 User=grape；如需彻底降权可改用 sudoers 仅授权 restart grape@worker）。
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 
 [Install]
 WantedBy=multi-user.target
