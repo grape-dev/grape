@@ -1,0 +1,6 @@
+{
+  "_comment": "Issue #4338 浏览器基线单一来源：package.json 的 browserslist 与 vite build.target 都以此为准，scripts/check_frontend_syntax_target.py 负责断言三者一致。",
+  "browserslist": ["chrome >= 80", "safari >= 13"],
+  "syntaxTarget": "es2019",
+  "_syntaxTarget_note": "es2019 比基线更严：?. / ?? / ??= / ||= / &&= 全部下转，因此 Chrome 57 这类低于基线的引擎不会被解析到新语法（由入口能力检测给出升级提示页）。"
+}

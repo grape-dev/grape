@@ -187,6 +187,8 @@ _e2e_test.py
 # Vue refactor
 src/api/frontend/app/node_modules/
 src/api/frontend/static-dist/
+# Issue #4338：legacy shell js 的转译产物（npm run build 生成，部署时镜像）
+src/api/frontend/shell-dist/
 _uid_backup*.json
 
 
