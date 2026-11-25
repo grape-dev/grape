@@ -1,0 +1,8 @@
+# Tasks: Issue #4385
+
+- [x] T1 去重键与账本：head_sha 解析（多 payload 形态）+ 四元组键 + `PR_REVIEW_DEDUPE_WINDOW_SECONDS`（默认 600s，300–600 区间）；账本 = 事件 payload 内嵌键（#3349 本地台账模式，不新建去重语义/新表）。
+- [x] T2 派发前闸门：1.5 bot 预派发与主路由（首场景主事件 + extra 补派）两通道统一校验；命中不建任务，skip 原因（duplicate_pr_head）+ 命中 seq 写 event_skipped + 日志。
+- [x] T3 短窗报告复用：同键 completed → reason=reuse_pr_report，report_id 取 agent_tasks.id（回退事件 seq），不新起任务。
+- [x] T4 窗口生命周期：登记幂等（键写 payload 随事件落库）；窗口过期自然失效；head_sha 变化生成新键正常重审；merge/无新 commit 不订阅保持现状。
+- [x] T5 测试：tests/runtime/test_issue_4385_pr_review_dedupe.py 全用例 + 既有 PR 订阅/派发回归。
+- [x] T6 观测：skip/reuse 字段固定 key/reason/existing_task_seq/report_id（event_skipped.detail + 日志）。

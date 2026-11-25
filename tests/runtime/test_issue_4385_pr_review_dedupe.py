@@ -1,0 +1,320 @@
+# -*- coding: utf-8 -*-
+"""Issue #4385：PR 订阅 fan-out 按 (repo, pr, head_sha, skill) 短窗去重测试。
+
+覆盖任务分解 T5：
+- 同一 head 重复 webhook 窗口内跳过（含跨 scene 并行订阅）
+- 跨 skill 多 scene 单次派发后重复 webhook 全跳过
+- 更换 head 正常派发（重审语义不回归）
+- 窗口过期可重派（函数级）
+- completed 报告复用 reason=reuse_pr_report + report_id（函数级）
+- skip 记录含原因与命中 id（key/reason/existing_task_seq/report_id 固定字段）
+- 无 head_sha 行为不变（legacy payload 回归）
+- bot 1.5 预派发通道同样过闸
+- 窗口配置 clamp（300–600 区间）
+"""
+import json
+import uuid
+from unittest.mock import patch
+
+import pytest
+
+from src.kernel.session_manager import db, db_lock
+
+_REPO = "gitcode:XOcto/pr-dedupe-repo"
+_BOT_TOKEN = "pr-dedupe-bot-token"
+
+
+def _clean():
+    with db_lock:
+        c = db.cursor()
+        for t in ("agent_tasks", "events", "issue_state", "issue", "devops_agent_session",
+                  "devops_pipeline_scene", "managed_repos", "event_skipped", "event_active_guard"):
+            c.execute(f"DELETE FROM {t} WHERE repo_key LIKE 'gitcode:XOcto/pr-dedupe-repo%'")
+        c.execute("DELETE FROM devops_agent_session WHERE id LIKE 'sess-pr-dedupe-%'")
+        c.execute("DELETE FROM agent_runtimes WHERE name LIKE '%pr-dedupe-%'")
+        c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'pr-dedupe-%'")
+        db.commit()
+
+
+def _seed(scenes):
+    """scenes: [(scene_id, qa_skill), ...] 全部订阅 work_branch=branch-4385"""
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
+            "webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username) "
+            "VALUES (?, 'XOcto', 'pr-dedupe-repo', 'XOcto/pr-dedupe-repo', 0, 'default', ?, 'wt-4385', 'grape_bot')",
+            (_REPO, _BOT_TOKEN))
+        for scene_id, qa_skill in scenes:
+            nodes = [{"tag": "qa", "skill": qa_skill, "enabled": True}]
+            c.execute(
+                "INSERT OR REPLACE INTO devops_pipeline_scene "
+                "(scene_id, name, repo_key, nodes_json, is_active, pr_subscription_enabled, advanced_options) "
+                "VALUES (?,?,?,?,1,?,?)",
+                (scene_id, scene_id, _REPO, json.dumps(nodes), 1,
+                 json.dumps({"work_branch": "branch-4385"})))
+        c.execute(
+            "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_name, status) "
+            "VALUES (?,?,?, 'global', 'tester', 'active')",
+            ("h4385" + uuid.uuid4().hex, "pr-dedupe-cred", "pr-dedupe-dev"))
+        cid = c.lastrowid
+        c.execute(
+            "INSERT INTO agent_runtimes (name, display_name, credential_id, status, last_seen_at, scope, owner_id, installed, healthy) "
+            "VALUES ('opencode','opencode',?, 'online', datetime('now'), 'global', '', 1, 1)", (cid,))
+        rid = c.lastrowid
+        c.execute(
+            "INSERT INTO devops_agent_session (id, repo_key, agent_type, runtime_id, status, enable, repo_gitcode_token) "
+            "VALUES (?, ?, ?, ?, 'idle', 1, ?)",
+            ("sess-pr-dedupe-qa", _REPO, "qa", rid, _BOT_TOKEN))
+        db.commit()
+
+
+def _run_hook(actor, head_sha="sha-aaa", action="open", oldrev=None):
+    """GitLab MR hook 形态；head_sha 走 object_attributes.last_commit.id。"""
+    import src.domains.runtime.pipeline.event_pipeline as ep
+    attrs = {"action": action, "target_branch": "branch-4385", "iid": 88,
+             "title": "pr-dedupe", "source_branch": "dev"}
+    if oldrev:
+        attrs["oldrev"] = oldrev
+    if head_sha:
+        attrs["last_commit"] = {"id": head_sha}
+    raw = json.dumps({
+        "object_attributes": attrs,
+        "project": {"path_with_namespace": "XOcto/pr-dedupe-repo"},
+        "user": {"username": actor},
+        "commits": ([{"id": "c1", "message": "new"}] if oldrev else []),
+    }).encode()
+    with patch("src.domains.runtime.engine.engine_select.pick_engine", return_value=None), \
+         patch("src.domains.mgmt.user.db.get_agent_bot_token", return_value=""), \
+         patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]):
+        ep.run_pipeline(raw, {"X-GitCode-Event": "Merge Request Hook"},
+                        account="XOcto/pr-dedupe-repo")
+
+
+def _events():
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT seq, event_type, agent_type, scene_id FROM events "
+            "WHERE repo_key=? ORDER BY seq", (_REPO,)).fetchall()
+
+
+def _skips():
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT reason, detail, issue_id FROM event_skipped WHERE repo_key=? ORDER BY rowid",
+            (_REPO,)).fetchall()
+
+
+class TestPRReviewDedupePipeline:
+    """全拟真：事件真实落库（只挡 pick_engine），断言窗口内只派发一次。"""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self):
+        _clean()
+        yield
+        _clean()
+
+    def _mark_events_active(self, status="running"):
+        """pick_engine 被 mock 为 None 时事件会标 failed；这里复位为活跃/终态，
+        模拟审查任务在窗口内执行中（failed 允许重派是既有口径，不在本测试范围）。"""
+        with db_lock:
+            db.cursor().execute(
+                "UPDATE events SET status=? WHERE repo_key=?", (status, _REPO))
+            db.commit()
+
+    def test_duplicate_webhook_same_head_skipped(self):
+        """同一 head 重复 webhook：窗口内不再派发，skip 留痕含命中 seq。"""
+        _seed([("scene-A", "qa-cli")])
+        _run_hook("songspace", head_sha="sha-aaa")
+        first = _events()
+        assert len(first) == 1, f"首次应派发 1 条, 实际 {first}"
+        self._mark_events_active()
+        _run_hook("songspace", head_sha="sha-aaa")
+        rows = _events()
+        assert len(rows) == 1, f"重复 webhook 不应新增事件, 实际 {rows}"
+        skips = _skips()
+        dedupe_skips = [s for s in skips if s[0] == "duplicate_pr_head"]
+        assert dedupe_skips, f"应有 duplicate_pr_head 留痕, 实际 {skips}"
+        detail = dedupe_skips[-1][1]
+        assert f"existing_task_seq={first[0][0]}" in detail
+        assert "key=prrev:" in detail and "sha-aaa" in detail
+        assert "#pr_88" == dedupe_skips[-1][2]
+
+    def test_multiscene_cross_skill_duplicate_all_skipped(self):
+        """双场景不同 skill 首次各派发一次；重复 webhook 两条通道全跳过。"""
+        _seed([("scene-A", "qa-cli"), ("scene-B", "pr-reviewer")])
+        _run_hook("songspace", head_sha="sha-bbb")
+        first = _events()
+        assert len(first) == 2, f"双场景首次应 2 条, 实际 {first}"
+        self._mark_events_active()
+        _run_hook("songspace", head_sha="sha-bbb")
+        rows = _events()
+        assert len(rows) == 2, f"重复 webhook 不应新增事件, 实际 {rows}"
+        dedupe_skips = [s for s in _skips() if s[0] == "duplicate_pr_head"]
+        assert len(dedupe_skips) == 2, f"两个 skill 各应留痕 1 条, 实际 {dedupe_skips}"
+
+    def test_changed_head_dispatches_new_review(self):
+        """head_sha 变化 → 新键 → 正常触发一次新审查（重审语义不回归）。"""
+        _seed([("scene-A", "qa-cli")])
+        _run_hook("songspace", head_sha="sha-aaa")
+        # 模拟首次审查完成：终态释放守卫（生产由终态钩子释放）
+        with db_lock:
+            db.cursor().execute(
+                "DELETE FROM event_active_guard WHERE repo_key=?", (_REPO,))
+            db.cursor().execute(
+                "UPDATE events SET status='completed' WHERE repo_key=?", (_REPO,))
+            db.commit()
+        _run_hook("songspace", head_sha="sha-ccc")
+        rows = _events()
+        assert len(rows) == 2, f"新 head 应派发新审查, 实际 {rows}"
+        assert any(r[2] == "qa" for r in rows)
+
+    def test_no_head_sha_keeps_legacy_behavior(self):
+        """无 head_sha（legacy payload）：闸门关闭，重复 webhook 仍按现状派发。"""
+        _seed([("scene-A", "qa-cli")])
+        _run_hook("songspace", head_sha="")
+        with db_lock:
+            # 同 scene 伪 issue_id 的既有 60s 去重会拦截第二次——清守卫并回溯
+            # created_at 以隔离「无 head_sha 时新闸门不接管」这一变量。
+            db.cursor().execute("DELETE FROM event_active_guard WHERE repo_key=?", (_REPO,))
+            db.cursor().execute(
+                "UPDATE events SET created_at=datetime('now','-1 hour') WHERE repo_key=?", (_REPO,))
+            db.commit()
+        _run_hook("songspace", head_sha="")
+        rows = _events()
+        dedupe_skips = [s for s in _skips() if s[0] in ("duplicate_pr_head", "reuse_pr_report")]
+        assert not dedupe_skips, f"无 head_sha 不应触发新去重, 实际 {dedupe_skips}"
+        assert len(rows) >= 1, "无 head_sha 不应阻断正常派发"
+
+    def test_bot_early_dispatch_gated(self):
+        """bot 1.5 预派发通道同样过闸：重复 webhook 不再产生 a2a_event。"""
+        _seed([("scene-A", "qa-cli")])
+        _run_hook("grape_bot", head_sha="sha-aaa")
+        first = _events()
+        assert len(first) == 1 and first[0][1] == "a2a_event", f"bot 应 1 条 a2a, 实际 {first}"
+        self._mark_events_active()
+        _run_hook("grape_bot", head_sha="sha-aaa")
+        rows = _events()
+        assert len(rows) == 1, f"重复 webhook bot 通道不应新增, 实际 {rows}"
+        assert any(s[0] == "duplicate_pr_head" for s in _skips())
+
+
+class TestPRReviewDedupeUnit:
+    """函数级：窗口过期 / 报告复用 / head_sha 解析 / 窗口 clamp。"""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self):
+        _clean()
+        _seed([("scene-A", "qa-cli")])
+        yield
+        _clean()
+
+    def _seed_registered_event(self, key, status="pending", age_clause="datetime('now')"):
+        """age_clause 为 SQLite 时间表达式（内插，测试内控），如 datetime('now','-1 hour')。"""
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO events (repo_key, issue_id, event_type, source, agent_type, title, actor, "
+                "summary, payload, status, result, scene_id, entity_type, created_at) "
+                f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,{age_clause})",
+                (_REPO, "#pr_88_scene-A", "a2a_event", "a2a", "qa", "PR 订阅 QA: scene-A",
+                 "grape_bot", "PR 订阅并行: scene=scene-A → qa",
+                 json.dumps({"_pr_review_dedupe_keys": {"qa-cli": key}}),
+                 status, "", "scene-A", "pull_request"))
+            seq = c.lastrowid
+            db.commit()
+        return seq
+
+    def _evt(self, head_sha="sha-aaa"):
+        return {"payload": {"object_attributes": {"iid": 88, "last_commit": {"id": head_sha}}}}
+
+    def test_window_expired_allows_redispatch(self):
+        """窗口过期：同键登记事件已老于窗口 → 允许重派。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa-cli")
+        self._seed_registered_event(key, age_clause="datetime('now','-1 hour')")
+        evt = self._evt()
+        out = ep._gate_pr_review_matches(_REPO, evt, "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert len(out) == 1, "窗口过期应放行"
+
+    def test_window_active_blocks(self):
+        """窗口内同键登记事件存在 → 拦截并留痕。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa-cli")
+        seq = self._seed_registered_event(key)
+        evt = self._evt()
+        out = ep._gate_pr_review_matches(_REPO, evt, "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == [], "窗口内应拦截"
+        skips = _skips()
+        assert skips and skips[-1][0] == "duplicate_pr_head"
+        assert f"existing_task_seq={seq}" in skips[-1][1]
+
+    def test_completed_reuses_report(self):
+        """同键已完成 → reason=reuse_pr_report，report_id 优先取 agent_tasks.id。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa-cli")
+        seq = self._seed_registered_event(key, status="completed")
+        with db_lock:
+            db.cursor().execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, repo_key, prompt) "
+                "VALUES ('t-4385-1', 'sess-pr-dedupe-qa', 1, ?, ?, 'p')", (seq, _REPO))
+            db.commit()
+        evt = self._evt()
+        out = ep._gate_pr_review_matches(_REPO, evt, "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == []
+        skips = _skips()
+        assert skips[-1][0] == "reuse_pr_report"
+        assert "report_id=t-4385-1" in skips[-1][1], skips[-1][1]
+        assert f"existing_task_seq={seq}" in skips[-1][1]
+
+    def test_failed_event_allows_retry(self):
+        """failed 登记事件不算命中：允许立即重派（失败重试口径）。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa-cli")
+        self._seed_registered_event(key, status="failed")
+        out = ep._gate_pr_review_matches(_REPO, self._evt(), "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert len(out) == 1, "failed 应允许重派"
+
+    def test_head_sha_payload_shapes(self):
+        """head_sha 兼容各 payload 形态 + 缺失返回空。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        assert ep.resolve_pr_head_sha(
+            {"payload": {"pull_request": {"head": {"sha": "gh-sha"}}}}) == "gh-sha"
+        assert ep.resolve_pr_head_sha(
+            {"payload": {"merge_request": {"sha": "gl-sha"}}}) == "gl-sha"
+        assert ep.resolve_pr_head_sha(
+            {"payload": {"object_attributes": {"last_commit": {"sha": "lc-sha"}}}}) == "lc-sha"
+        assert ep.resolve_pr_head_sha(
+            {"payload": {"object_attributes": {"sha": "oa-sha"}}}) == "oa-sha"
+        assert ep.resolve_pr_head_sha(
+            {"payload": {"commits": [{"id": "c0"}, {"id": "c9"}]}}) == "c9"
+        assert ep.resolve_pr_head_sha({"payload": {}}) == ""
+        assert ep.resolve_pr_head_sha({}) == ""
+
+    def test_window_config_clamp(self, monkeypatch):
+        """PR_REVIEW_DEDUPE_WINDOW_SECONDS：默认 600，clamp 300–600，非法回退。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        monkeypatch.delenv("PR_REVIEW_DEDUPE_WINDOW_SECONDS", raising=False)
+        assert ep._pr_review_dedupe_window_seconds() == 600
+        monkeypatch.setenv("PR_REVIEW_DEDUPE_WINDOW_SECONDS", "100")
+        assert ep._pr_review_dedupe_window_seconds() == 300
+        monkeypatch.setenv("PR_REVIEW_DEDUPE_WINDOW_SECONDS", "900")
+        assert ep._pr_review_dedupe_window_seconds() == 600
+        monkeypatch.setenv("PR_REVIEW_DEDUPE_WINDOW_SECONDS", "450")
+        assert ep._pr_review_dedupe_window_seconds() == 450
+        monkeypatch.setenv("PR_REVIEW_DEDUPE_WINDOW_SECONDS", "abc")
+        assert ep._pr_review_dedupe_window_seconds() == 600
+
+    def test_key_terminator_avoids_skill_prefix_collision(self):
+        """LIKE 引号闭合：key=`...|qa-cli` 不误命中 skill=`qa-cli-2` 的登记。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key_long = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa-cli-2")
+        self._seed_registered_event(key_long)
+        # 同 head 同 skill=qa-cli（是已登记 skill 的前缀）→ 不应命中
+        out = ep._gate_pr_review_matches(_REPO, self._evt(), "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert len(out) == 1, "skill 前缀不得误命中"

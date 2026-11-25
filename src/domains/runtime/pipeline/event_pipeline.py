@@ -636,6 +636,210 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
         return []
 
 
+# ===== Issue #4385：PR 订阅 fan-out 按 (repo, pr, head_sha, skill) 短窗去重 =====
+# 多 scene 并行订阅同一 PR 时，同一 head_sha 的同 skill 审查在去重窗口内只派发一次；
+# 命中写 event_skipped（reason + 命中任务 seq/报告 id）+ 日志，禁止静默丢派发。
+# 账本 = 事件 payload 内嵌键（`_pr_review_dedupe_keys`，skill→key），随事件落 events 表
+# 即完成登记——复用 #3349 本地台账幂等查重模式，不新建第二套去重语义/新表。
+PR_REVIEW_DEDUPE_KEY_FIELD = "_pr_review_dedupe_keys"
+PR_REVIEW_SKIP_REASON = "duplicate_pr_head"
+PR_REVIEW_REUSE_REASON = "reuse_pr_report"
+# 判重扫描上限：窗口内 PR/QA 派发事件远小于该值（对齐 COMMENT_DEDUP_SCAN_LIMIT 口径）。
+_PR_REVIEW_DEDUPE_SCAN_LIMIT = 200
+# 命中即跳过的状态集：pending/queued/dispatched/running = 活跃任务；completed = 报告已产出
+# （复用路径）。failed/cancelled/timeout 允许立即重派，与 a2a_dispatch_guard 失败重试口径一致。
+_PR_REVIEW_DEDUPE_HIT_STATUS = ("pending", "queued", "dispatched", "running", "completed")
+
+
+def _pr_review_dedupe_window_seconds() -> int:
+    """去重窗口：`PR_REVIEW_DEDUPE_WINDOW_SECONDS`，默认 600s，允许 300–600 区间。
+
+    越界值收敛到边界并告警（非法/缺省回退 600），保证配置错误不会把窗口清零
+    （清零等于去重闸门整段失效，与未配置不可区分）。
+    """
+    raw = (os.environ.get("PR_REVIEW_DEDUPE_WINDOW_SECONDS") or "").strip()
+    val = 600
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            log.warning(f"invalid PR_REVIEW_DEDUPE_WINDOW_SECONDS {raw!r}, fallback to 600")
+            val = 600
+    if val < 300:
+        log.warning(f"PR_REVIEW_DEDUPE_WINDOW_SECONDS {val} below floor, clamped to 300")
+        return 300
+    if val > 600:
+        log.warning(f"PR_REVIEW_DEDUPE_WINDOW_SECONDS {val} above ceiling, clamped to 600")
+        return 600
+    return val
+
+
+def resolve_pr_head_sha(evt: dict) -> str:
+    """PR 事件 head sha 解析（Issue #4385 T1）。
+
+    兼容现有 payload 形态：`pull_request.head.sha`（GitCode/GitHub PR）/
+    `pull_request.sha`（GitLab merge_request）/ `object_attributes.last_commit.id|.sha` /
+    `object_attributes.sha` / `commits[-1].id`（update 事件 last-commit 回退）。
+    结果缓存 `evt["_pr_sub_head_sha"]`，同一事件两通道（1.5 预匹配 + 主路由）口径一致。
+    取不到返回空串（闸门关闭，行为与现状一致）。
+    """
+    cached = str(evt.get("_pr_sub_head_sha", "") or "").strip()
+    if cached:
+        return cached
+    payload = evt.get("payload", {}) or {}
+    if not isinstance(payload, dict):
+        return ""
+    pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
+    obj = payload.get("object_attributes", {}) or {}
+    head = pr_obj.get("head", {}) or {}
+    last_commit = obj.get("last_commit", {}) or {}
+    sha = (head.get("sha") or pr_obj.get("sha")
+           or last_commit.get("id") or last_commit.get("sha")
+           or obj.get("sha") or "")
+    if not sha:
+        commits = payload.get("commits") or []
+        if isinstance(commits, list) and commits:
+            _last = commits[-1]
+            if isinstance(_last, dict):
+                sha = _last.get("id") or _last.get("sha") or ""
+    sha = str(sha or "").strip()
+    if sha:
+        evt["_pr_sub_head_sha"] = sha
+    return sha
+
+
+def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str) -> str:
+    """四元组去重键（可读前缀便于排查）：repo + pr + head_sha + skill。"""
+    return f"prrev:{repo_key}|{pr_number}|{head_sha}|{qa_skill}"
+
+
+def _find_pr_review_dedupe_hit(repo_key: str, dedupe_key: str, window_seconds: int) -> dict:
+    """窗口内同键已有登记事件则返回 {seq, status, created_at}，无命中返回 {}。
+
+    扫描近期 PR/QA 派发事件行（seq DESC 有界扫描），payload 以 JSON 文本落库，
+    LIKE 带引号闭合（`%"<key>"`）避免 skill 前缀互相误命中；created_at 经
+    ``normalize_event_time`` 归一 UTC 后比对窗口（禁止写死时区偏移，#512 同构教训）。
+    """
+    if not dedupe_key or window_seconds <= 0:
+        return {}
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    cutoff = _dt.now(_tz.utc) - _td(seconds=window_seconds)
+    needle = f'%"{dedupe_key}"%'
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT seq, status, created_at, payload FROM events "
+                "WHERE repo_key=? AND event_type IN ('a2a_event','pull_request_opened','pull_request_updated') "
+                "AND payload LIKE ? ORDER BY seq DESC LIMIT ?",
+                (repo_key, needle, _PR_REVIEW_DEDUPE_SCAN_LIMIT))
+            rows = c.fetchall()
+    except Exception as _e:
+        log.warning(f"Pipeline: PR review dedupe query failed (allow-through): {_e}")
+        return {}
+    from src.api.time_utils import normalize_event_time
+    for seq, status, created_at, _payload_raw in rows or []:
+        _status = str(status or "").strip()
+        if _status not in _PR_REVIEW_DEDUPE_HIT_STATUS:
+            continue
+        raw = str(created_at or "").strip()
+        if not raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(normalize_event_time(raw)).replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if dt.astimezone(timezone.utc) < cutoff:
+            continue
+        return {"seq": seq, "status": _status, "created_at": created_at}
+    return {}
+
+
+def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key: str, hit: dict):
+    """命中去重/复用的留痕（Issue #4385 T2/T3/T6）：event_skipped + 日志，字段固定。
+
+    detail 固定含 key / reason / existing_task_seq / report_id / status；
+    completed → reason=reuse_pr_report（报告复用路径），其余活跃态 → duplicate_pr_head。
+    report_id 优先取命中事件的 agent_tasks.id，取不到回退事件 seq（可追溯引用）。
+    """
+    _seq = int((hit or {}).get("seq") or 0)
+    _status = str((hit or {}).get("status") or "")
+    reason = PR_REVIEW_REUSE_REASON if _status == "completed" else PR_REVIEW_SKIP_REASON
+    report_id = _seq
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT id FROM agent_tasks WHERE repo_key=? AND event_seq=? "
+                      "ORDER BY id DESC LIMIT 1", (repo_key, _seq))
+            _row = c.fetchone()
+            if _row and _row[0]:
+                report_id = _row[0]
+    except Exception:
+        pass
+    detail = (f"key={dedupe_key} reason={reason} existing_task_seq={_seq} "
+              f"report_id={report_id} status={_status}")
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(repo_key, event_type, reason, detail,
+                             issue_id=f"#pr_{pr_number}" if pr_number else "")
+    except Exception as _e:
+        log.warning(f"Pipeline: PR review dedupe skip record failed: {_e}")
+    log.info(f"Pipeline: PR review dedupe skip — {detail}")
+
+
+def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: list) -> list:
+    """PR 订阅 fan-out 派发前闸门（Issue #4385 T2）。
+
+    对过滤后的订阅匹配逐场景计键查窗口：命中已有登记事件 → 丢弃该匹配并留痕
+    （skip/reuse），未命中 → 登记键（写入 evt payload，随本通道派发的事件落库即账本）。
+    head_sha / PR 号缺失或窗口非法 → 原样放行（闸门关闭，现状行为不变）。
+    """
+    if not matches:
+        return matches
+    try:
+        head_sha = resolve_pr_head_sha(evt)
+        if not head_sha:
+            return matches
+        payload = evt.get("payload")
+        if not isinstance(payload, dict):
+            return matches
+        pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
+        obj_attrs = payload.get("object_attributes", {}) or {}
+        pr_number = pr_obj.get("number", pr_obj.get("iid", "")) or obj_attrs.get("iid", "")
+        if not pr_number:
+            return matches
+        window = _pr_review_dedupe_window_seconds()
+        if window <= 0:
+            return matches
+        # 同一事件两通道（1.5 预匹配 + 主路由）共跑一次闸门：同键只留痕一次
+        _skipped_once = evt.setdefault("_pr_review_dedupe_skipped", set())
+        allowed = []
+        for m in matches:
+            qa_skill = str(m[1] or "").strip()
+            if not qa_skill:
+                allowed.append(m)
+                continue
+            key = _pr_review_dedupe_key(repo_key, pr_number, head_sha, qa_skill)
+            hit = _find_pr_review_dedupe_hit(repo_key, key, window)
+            if hit:
+                if key not in _skipped_once:
+                    _skipped_once.add(key)
+                    _record_pr_review_skip(repo_key, event_type, pr_number, key, hit)
+                continue
+            allowed.append(m)
+            # 键登记（幂等）：随派发事件 payload 落库，成为后续判重账本
+            keys = payload.setdefault(PR_REVIEW_DEDUPE_KEY_FIELD, {})
+            if isinstance(keys, dict):
+                keys[qa_skill] = key
+        return allowed
+    except Exception as _e:
+        # 闸门自身故障 fail-open：去重是优化项，不得阻断正常派发
+        log.warning(f"Pipeline: PR review dedupe gate failed (allow-through): {_e}")
+        return matches
+
+
 def is_plugin_mode() -> bool:
     """Check if pipeline is in plugin mode.
 
@@ -2588,6 +2792,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 from src.api.event_store import append_skipped_event
                 append_skipped_event(repo_key, event_type, "pr_sub_filtered_bound_issue",
                                      issue_id=_pre_issue_id)
+            # Issue #4385：1.5 预派发通道去重闸门（派发前按
+            # (repo, pr, head_sha, skill) 短窗判重，命中丢弃并留痕）
+            _pr_sub_matches_early = _gate_pr_review_matches(
+                repo_key, evt, event_type, _pr_sub_matches_early)
             if _pr_sub_matches_early:
                 if _is_bot_actor:
                     _early_dispatched = set()
@@ -3043,6 +3251,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _early_dispatched = evt.get("_pr_sub_early_dispatched")
             if _early_dispatched:
                 _pr_sub_matches = [m for m in _pr_sub_matches if m[0] not in _early_dispatched]
+            # Issue #4385：主路由通道去重闸门（首场景主事件与 extra 补派共用，
+            # 派发前按 (repo, pr, head_sha, skill) 短窗判重，命中丢弃并留痕）
+            _pr_sub_matches = _gate_pr_review_matches(
+                repo_key, evt, event_type, _pr_sub_matches)
             if _pr_sub_matches:
                 if not agent_type:
                     _first = _pr_sub_matches[0]
