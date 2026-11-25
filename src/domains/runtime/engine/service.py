@@ -1616,6 +1616,25 @@ def collect_knowledge_files(repo_key: str, agent_type: str = "", issue_id: str =
     return {"project_info": _pif, "meta": _pim, "knowledge": _know}
 
 
+def _obs_gate_failure_reason(skill: str, sid: int, kind: str,
+                             detail: dict | None) -> str:
+    """Issue #4413 S4：把 OBS 访问失败（denied/upstream/error）与「缺包」分开表述。
+
+    返回文案刻意不含 re-upload 指引——非 404 的存储失败重传无效，应重试并核查
+    AK/SK、桶策略与时钟偏移；同时带 `obs_denied` / `obs_upstream` / `obs_error` 标记
+    供日志检索。对象键只留在 `obs_op_failed` 日志里，不进入门禁文案/事件失败消息。
+    """
+    d = detail or {}
+    status = d.get("status", "")
+    code = d.get("errorCode", "") or "-"
+    rid = d.get("requestId", "") or "-"
+    marker = {"denied": "obs_denied", "upstream": "obs_upstream"}.get(kind, "obs_error")
+    return (f"skill '{skill}' (sid={sid}) materialization source unavailable: "
+            f"OBS access failed (non-missing, {marker} op=get "
+            f"status={status or 0} errorCode={code} requestId={rid}); "
+            f"retry later and check AK/SK, bucket policy and host clock skew")
+
+
 def verify_skill_materializable(skill: str, skill_id: int = 0, repo_key: str = "",
                                 user_id: str | int = "") -> tuple:
     """Issue #630：技能物化完整性校验（Pipeline enqueue 前门禁）。
@@ -1653,6 +1672,10 @@ def verify_skill_materializable(skill: str, skill_id: int = 0, repo_key: str = "
             return False, f"skill '{skill}' (sid={sid}) not found or inactive", sid
         _okey = (_sk.get("file_path") or "").strip() or get_skill_object_key(sid)
         _storage_unavailable = False
+        # Issue #4413 S3/S4：读入口带分类——只有 404(missing) 才是「缺包」，
+        # 401/403(denied) 与 5xx/超时(upstream) 必须按存储故障表述，禁止诱导重传。
+        _obs_kind = ""
+        _obs_detail: dict | None = None
         if _okey:
             _st = None
             try:
@@ -1664,10 +1687,18 @@ def verify_skill_materializable(skill: str, skill_id: int = 0, repo_key: str = "
             # 且 reason 标明 storage unavailable（PR #797：不得 fail-open 误标 obs ok）
             if _st is not None:
                 try:
-                    if _st.read_bytes(_okey) is not None:
-                        return True, f"obs object ok (key={_okey})", sid
-                except Exception:
-                    pass
+                    _read_object = getattr(_st, "read_object", None)
+                    if callable(_read_object):
+                        _data, _obs_kind, _obs_detail = _read_object(_okey)
+                    elif _st.read_bytes(_okey) is not None:
+                        _obs_kind = "ok"
+                    else:
+                        _obs_kind = "missing"
+                except Exception as _re:  # 读入口自身异常 → 上游故障（不得当缺包）
+                    _obs_kind = "upstream"
+                    _obs_detail = {"kind": "upstream", "status": 0, "message": str(_re)}
+                if _obs_kind == "ok":
+                    return True, f"obs object ok (key={_okey})", sid
             else:
                 _storage_unavailable = True
         # 本地目录完整性（SKILL.md + references）
@@ -1683,12 +1714,21 @@ def verify_skill_materializable(skill: str, skill_id: int = 0, repo_key: str = "
             ok, missing, _extra, _vd = validate_skill_dir(os.path.dirname(_full))
             if ok:
                 return True, "local skill dir ok", sid
+            if _obs_kind and _obs_kind not in ("ok", "missing"):
+                # 本地也不完整且 OBS 非「缺包」故障 → 判存储故障，文案不含重传指引
+                _reason = _obs_gate_failure_reason(skill, sid, _obs_kind, _obs_detail)
+                log.warning(f"skill gate: {_reason}")
+                return False, _reason, sid
             _st_note = "storage unavailable; " if _storage_unavailable else ""
             return False, (f"skill '{skill}' (sid={sid}) materialization source missing: "
                            f"{_st_note}no readable obs object"
                            + (f" (key={_okey})" if _okey else " (file_path empty)")
                            + f", local dir incomplete (missing: {', '.join(missing[:5])}); "
                            f"re-upload the skill package to fix"), sid
+        if _obs_kind and _obs_kind not in ("ok", "missing"):
+            _reason = _obs_gate_failure_reason(skill, sid, _obs_kind, _obs_detail)
+            log.warning(f"skill gate: {_reason}")
+            return False, _reason, sid
         _st_note = "storage unavailable; " if _storage_unavailable else ""
         return False, (f"skill '{skill}' (sid={sid}) materialization source missing: "
                        f"{_st_note}no obs file_path and no local skill dir; "
