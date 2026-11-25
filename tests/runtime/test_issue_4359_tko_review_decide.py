@@ -9,7 +9,10 @@
 6. 重复调用幂等（changed=false，无状态跳变、不报错）；
 7. 每次决策写审计：谁 / 何时 / 哪个 issue / pass|reject / 真实变更；
 8. tk_ 原路径不变（review-pass/reject 语义、done 400）；
-9. tko_ 不能扩用到 pending-review（能力只落在 review 决策两端点）。
+9. tko_ 不能扩用到 pending-review（能力只落在 review 决策两端点）；
+10. tko_ 调 confirm-done / awaiting-input → 403（人工闸与 agent_self 能力位不扩权）；
+11. tko_ review-reject target=processing 打回；
+12. 审计写失败不回滚已落状态，只告警（状态与响应仍按真实变更返回）。
 """
 import json
 import os
@@ -335,3 +338,74 @@ def test_takeover_agent_outside_devops_forbidden():
 
     assert r.status_code == 403
     assert _status(cid) == "pending_review"
+
+
+# ───────── 9. 补测（QA 复审）：人工闸 / agent_self 端点对 tko_ 的边界 ─────────
+
+def test_takeover_confirm_done_forbidden_403():
+    """confirm-done 是人专属（user_scope），接管 token 无该能力位 → 403 且状态不变。"""
+    cid = _seed_issue()
+    _seed_takeover()
+    _set_user(_takeover_user())
+
+    r = client.post(f"/api/issues/{cid}/confirm-done", json={"confirmation": "本地 qa 代为确认"})
+
+    assert r.status_code == 403
+    assert "Session token not allowed" in r.json()["detail"]["message"]
+    assert _status(cid) == "pending_review"
+
+
+def test_takeover_awaiting_input_forbidden():
+    """awaiting-input 属 agent_self（仅 tk_），接管 token → 403 且状态不变。"""
+    cid = _seed_issue(status="processing")
+    _seed_takeover()
+    _set_user(_takeover_user())
+
+    r = client.post(f"/api/issues/{cid}/awaiting-input", json={"questions": "需要澄清"})
+
+    assert r.status_code == 403
+    assert _status(cid) == "processing"
+
+
+def test_takeover_reject_target_processing_pushes_back():
+    """打回默认路径：pending_review → processing，审计记录 target=processing。"""
+    cid = _seed_issue()
+    _seed_takeover()
+    _set_user(_takeover_user())
+    mark = _audit_mark()
+
+    r = client.post(f"/api/issues/{cid}/review-reject",
+                    json={"target": "processing", "reason": "缺验收证据，打回继续改"})
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["changed"] is True
+    assert body["result"] == "rejected_processing"
+    assert body["status"] == "processing"
+    assert _status(cid) == "processing"
+    rows = _audit_rows(mark)
+    assert len(rows) == 1 and rows[0][0]["target"] == "processing"
+
+
+def test_takeover_audit_failure_keeps_status_and_only_warns(monkeypatch):
+    """审计写抛异常：状态照常落地、响应仍 200，只落一条告警（不回滚、不 500）。"""
+    cid = _seed_issue()
+    _seed_takeover()
+    _set_user(_takeover_user())
+    warnings = []
+
+    import src.domains.mgmt.public as mgmt_public
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("audit chain broken")
+
+    monkeypatch.setattr(mgmt_public, "log_audit", _boom)
+    monkeypatch.setattr("src.domains.runtime.routes.issues.log.warning",
+                        lambda msg, *a, **k: warnings.append(str(msg)))
+
+    r = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
+
+    assert r.status_code == 200, r.text
+    assert r.json()["changed"] is True
+    assert _status(cid) == "processing"
+    assert any("review-decide" in w and "audit failed" in w for w in warnings)
