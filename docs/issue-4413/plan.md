@@ -61,10 +61,15 @@
 ### 6. 告警（S6 值班侧）
 
 - `deploy/alerts.yml` 新增 `GrapeObsOpFailureRateHigh`：
-  `sum(rate(grape_obs_op_failures_total{kind=~"denied|upstream"}[5m])) /
-   clamp_min(sum(rate(grape_obs_op_duration_seconds_count[5m])), 1) > 0.05`，`for: 5m`，
-  severity=warning；同时给 `GrapeObsOpDeniedBurst`（纯 403 计数 > 20/5m，critical）。
-- 阈值与分母口径写入 `docs/issue-4413/observability.md`。
+  `sum by (op)(increase(grape_obs_op_failures_total{kind=~"denied|upstream"}[5m])) /
+   clamp_min(sum by (op)(increase(grape_obs_op_duration_seconds_count[5m])), 1) > 0.05`，`for: 5m`，
+  severity=warning；同时给 `GrapeObsOpDeniedBurst`（纯 403 计数 > 20/5m，critical）与
+  `GrapeObsOpDeniedVolumeHigh`（纯 403 计数 > 20/30m，critical）——后者兜底现场「32 分钟
+  50 次」的慢速剖面（均摊 5m 仅 7.8 次 < 20，突发规则会漏）。
+  计数口径用 `increase` 而非 `rate`（`rate`+`clamp_min(分母,1)` 会把现场剖面压到 2.6%），
+  并按 `op` 分组防止 `put` 故障被健康 `get` 稀释。
+- 阈值与分母口径写入 `docs/issue-4413/observability.md`；
+  `tests/deploy/test_issue_4413_obs_alerts.py` 按现场剖面回放验证触发。
 
 ## 测试方案（TDD）
 

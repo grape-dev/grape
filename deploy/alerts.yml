@@ -511,6 +511,10 @@ groups:
           description: "More than 10 webhook requests per minute for repo {{ $labels.repo }} were rejected with a token mismatch for 5 minutes. Those events were dropped and will not be replayed. Correlate `token_fp=`/`expected_fp=` fingerprints in the webhook log or look up `obs_webhook_rejects` by (ip, token_fp), then remove the stale webhook secret on the platform side. See Issue #3750."
 
       # Issue #4413：OBS 操作 5 分钟失败率（403/401 与 5xx/超时）。
+      # 计数口径：分子/分母都用 increase(...[5m])（窗口内增量），并按 op 分组；
+      # 不用 rate()+clamp_min(分母,1)——现场剖面 32 分钟 50 次失败均摊仅 ≈0.026 次/秒，
+      # clamp_min 把分母抬到 1 后算得失败率 ≈2.6% < 5%，规则会静默空转。
+      # 按 op 分组避免 put 故障被健康 get 稀释（现场技能写 100% 失败被读流量摊薄）。
       # 分母 = grape_obs_op_duration_seconds_count（每个 op 的请求总数，存储层每 op 都计时），
       # 分子 = grape_obs_op_failures_total 中 denied|upstream 档。
       # 2026-11-25 现场基线：32 分钟内 50 次技能上传/更新 502、4 次附件预上传 500，
@@ -518,15 +522,15 @@ groups:
       # 之上、正常运维重试之下；观察一周后按实际噪声调参。
       - alert: GrapeObsOpFailureRateHigh
         expr: |
-          sum(rate(grape_obs_op_failures_total{kind=~"denied|upstream"}[5m]))
+          sum by (op) (increase(grape_obs_op_failures_total{kind=~"denied|upstream"}[5m]))
           /
-          clamp_min(sum(rate(grape_obs_op_duration_seconds_count[5m])), 1) > 0.05
+          clamp_min(sum by (op) (increase(grape_obs_op_duration_seconds_count[5m])), 1) > 0.05
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "OBS operation failure rate > 5% (5m)"
-          description: "More than 5% of OBS operations failed with denied/upstream in the last 5 minutes. Correlate the `obs_op_failed op=... key=... status=... errorCode=... requestId=...` ERROR logs (requestId is the OBS-side `x-obs-request-id`): 401/403 means AK/SK rotation, bucket policy change or request signing; 5xx/timeouts mean the OBS endpoint. Check host clock skew (>15min → RequestTimeSkewed). See Issue #4413."
+          summary: "OBS operation failure rate > 5% (5m, op={{ $labels.op }})"
+          description: "More than 5% of OBS {{ $labels.op }} operations failed with denied/upstream in the last 5 minutes. Correlate the `obs_op_failed op=... key=... status=... errorCode=... requestId=...` ERROR logs (requestId is the OBS-side `x-obs-request-id`): 401/403 means AK/SK rotation, bucket policy change or request signing; 5xx/timeouts mean the OBS endpoint. Check host clock skew (>15min → RequestTimeSkewed). See Issue #4413."
 
       # Issue #4413：OBS 401/403 突发（凭据失效/桶策略/时钟偏移的确定性信号）。
       # 单看失败率会被 5xx 摊薄；本规则按 status 分档直接抓「拒绝类」突增：
@@ -539,3 +543,15 @@ groups:
         annotations:
           summary: "OBS denied burst op={{ $labels.op }} status={{ $labels.status }}"
           description: "More than 20 OBS {{ $labels.op }} calls failed with HTTP {{ $labels.status }} in 5 minutes. This is the 2026-11-25 incident shape (skills upload/update 502, attachment pre-upload 500, skill gate blocked): verify AK/SK rotation, bucket policy and host NTP skew, then confirm the exact call with `obs_op_failed op=... status=... errorCode=... requestId=...` ERROR logs (requestId = OBS-side `x-obs-request-id`). See Issue #4413."
+
+      # Issue #4413：denied 绝对量兜底（30m > 20）。
+      # 32 分钟剖面的 denied 均摊到 5 分钟仅 ≈7.8 次 < 20，突发规则可能漏报；
+      # 本规则用 30m 绝对量兜底（50 次 × 30/32 ≈ 46.9 > 20），覆盖慢速持续拒绝。
+      - alert: GrapeObsOpDeniedVolumeHigh
+        expr: sum by (op, status) (increase(grape_obs_op_failures_total{kind="denied"}[30m])) > 20
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OBS denied volume high op={{ $labels.op }} status={{ $labels.status }}"
+          description: "More than 20 OBS {{ $labels.op }} calls failed with HTTP {{ $labels.status }} in 30 minutes — the slow-burn shape of the 2026-11-25 incident (50 skill write failures over 32 minutes). Verify AK/SK rotation, bucket policy and host NTP skew, then confirm with `obs_op_failed op=... status=... errorCode=... requestId=...` ERROR logs (requestId = OBS-side `x-obs-request-id`). See Issue #4413."

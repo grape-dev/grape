@@ -20,23 +20,32 @@
 ## 失败率口径（5 分钟窗口）
 
 ```
-sum(rate(grape_obs_op_failures_total{kind=~"denied|upstream"}[5m]))
+sum by (op) (increase(grape_obs_op_failures_total{kind=~"denied|upstream"}[5m]))
 /
-clamp_min(sum(rate(grape_obs_op_duration_seconds_count[5m])), 1)
+clamp_min(sum by (op) (increase(grape_obs_op_duration_seconds_count[5m])), 1)
 ```
 
 分母用 duration 的 `_count` 而非额外 total 计数器：每个 op 无论成败都计时，
 `_count` 天然等于该窗口请求数，避免「成功计数器」与「失败计数器」双源漂移。
 
+用 `increase`（窗口内增量）而非 `rate`（每秒速率）：现场剖面 32 分钟 50 次失败
+均摊仅 ≈0.026 次/秒，`rate` + `clamp_min(分母,1)` 会把分母抬到 1 后算得 ≈2.6% < 5%，
+规则静默空转。按 `op` 分组避免 `put` 故障被健康 `get` 流量稀释（现场技能写 100% 失败，
+全局聚合会被读流量摊薄到 5% 以下）。
+
 ## 告警规则（`deploy/alerts.yml`）
 
 | 告警 | 表达式 | for | severity | 判据 |
 |---|---|---|---|---|
-| `GrapeObsOpFailureRateHigh` | 失败率 > 0.05 | 5m | warning | 偶发单点之上、正常重试之下 |
-| `GrapeObsOpDeniedBurst` | `increase(...{kind="denied"}[5m]) by (op,status)` > 20 | 5m | critical | 401/403 突发（凭据/策略/时钟面） |
+| `GrapeObsOpFailureRateHigh` | `sum by (op)(increase(...{kind=~"denied\|upstream"}[5m])) / clamp_min(sum by (op)(increase(..._count[5m])),1)` > 0.05 | 5m | warning | 偶发单点之上、正常重试之下 |
+| `GrapeObsOpDeniedBurst` | `sum by (op,status)(increase(...{kind="denied"}[5m]))` > 20 | 5m | critical | 401/403 突发（凭据/策略/时钟面） |
+| `GrapeObsOpDeniedVolumeHigh` | `sum by (op,status)(increase(...{kind="denied"}[30m]))` > 20 | 5m | critical | denied 绝对量兜底（慢速持续拒绝） |
 
 阈值依据：2026-11-25 17:31–18:03 现场 32 分钟内 50 次技能上传/更新 502、
 4 次附件预上传 500、52 次门禁阻断，失败率≈100%；取证到位后按一周噪声调参。
+现场 denied 均摊到 5 分钟仅 ≈7.8 次 < 20，故 `GrapeObsOpDeniedBurst` 单独会漏报；
+`GrapeObsOpDeniedVolumeHigh` 用 30m 绝对量兜底（50 × 30/32 ≈ 46.9 > 20）。
+`tests/deploy/test_issue_4413_obs_alerts.py` 按该剖面回放，验证两条规则确实触发。
 
 ## 日志口径（ERROR，`obs_op_failed`）
 
