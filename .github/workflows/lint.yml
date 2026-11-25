@@ -107,3 +107,13 @@ jobs:
                             tests/mgmt/test_d105m_workflows_capability.py \
                             tests/mgmt/test_github_oauth_scope.py
 
+      - name: "Env_extra periodic re-encrypt sweep regression (issue #4444)"
+        # PR #2302 QA 复审 Required：本单 12 例新增回归此前只在本地跑过——`make lint` 只
+        # 执行 AST 门禁、本 job 逐文件列举且无全量 pytest 兜底，于是「批处理回写原值 CAS
+        # （并发 token 轮换不被旧快照覆盖）/ 失败行 id 进 [4444-sweep] 日志 / Gauge 反映
+        # 全局存量 / 小时间隔到期判定 / 行级告警节流有界」五条不变量被改坏都不会变红
+        # （与 #3770/#4347 同一复审判据）。#3770 套件一并跑：CAS 幂等不变量是本单改动面。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4444_env_extra_cycle.py \
+                            tests/runtime/test_issue_3770_env_extra_plaintext.py

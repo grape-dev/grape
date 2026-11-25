@@ -607,7 +607,17 @@ jobs:
         # 明文行自愈/写入侧收口/迁移失败保留策略回退只能靠人工 pytest，CI 绿≠用例执行。
         env:
           GITCODE_API_TOKEN: test_token
-        run: python -m pytest tests/test_issue_3770_env_extra_plaintext.py -v
+        run: python -m pytest tests/runtime/test_issue_3770_env_extra_plaintext.py -v
+
+      - name: "Env_extra periodic re-encrypt sweep regression tests (issue #4444)"
+        # PR #2302 QA 复审 Required（同 #3770 先例）：新增用例
+        # test_issue_4444_env_extra_cycle.py 此前未接入本门禁，本 job 逐文件列举、无全量
+        # pytest 兜底——周期 sweep 的原值 CAS（并发轮换不被旧快照覆盖）、失败行 id 可定位、
+        # 存量 Gauge、行级告警节流回退只能靠人工 pytest，CI 绿≠用例执行。
+        # 上一 step 的 #3770 套件路径随 tests 按域分目录（dfcb3f80a）同步修正。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_4444_env_extra_cycle.py -v
 
       - name: "Sweeper own-DSN dialect layer + restart grace window regressions (issue #4303)"
         # Issue #4303：三库拓扑下 per-seq 回收的游标方言层回归（裸 pymysql 游标绕过
