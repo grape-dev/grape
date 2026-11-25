@@ -3797,9 +3797,13 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
 
         _d = _decide_scene(_Scene.PROJECT_INFO, user.get("repo_key") or "", repo_key)
         if not _d.ok:
+            # Issue #4246：作用域不匹配单独错误码，不得与「未托管」混淆。
             raise HTTPException(status_code=403, detail={
-                "code": 403, "error_code": _d.code,
+                "code": "scope_mismatch", "error_code": _d.code,
                 "message": f"无权读取该项目知识（{_d.message}）"})
+    # Issue #4246：鉴权/作用域校验通过后，再判定仓库是否已托管（未托管统一 403 unhosted）。
+    from src.domains.mgmt.repo_hosting import ensure_repo_hosted
+    ensure_repo_hosted(owner, repo)
     files, meta = load_project_info(repo_key)
     return {"repo_key": repo_key, "files": files, "meta": meta}
 

@@ -734,6 +734,11 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     for r in repos:
         if repo_key_casefold(r["repo_key"]) in candidates:
             return  # 用户有权访问
+    # Issue #4246：区分「仓库未托管」与「已托管但无权访问」——前者统一 code=unhosted
+    # （dashboard / pipeline 与 project-info / settings 同一错误体），后者保持通用 403。
+    from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
+    if not is_repo_hosted(repo_key):
+        raise UnhostedRepoError(repo_key=repo_key)
     raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to access this repository"})
 
 # D40/S60：刷新实现注册（渠道能力声明集中一处，替代调用点字符串相等；

@@ -27,6 +27,10 @@ def _clean():
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         db.cursor().execute("DELETE FROM session_api_tokens WHERE id LIKE 'test_%' OR id LIKE 'sess_%' OR session_key LIKE 'test_%'")
+        # Issue #4246：project-info 现在要求仓库已托管；本文件的用例对象视为已托管仓库。
+        db.cursor().execute(
+            "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?,?,?,?)", (REPO, "org", "pi-repo", "org/pi-repo"))
         db.commit()
     yield
     with db_lock:

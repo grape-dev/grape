@@ -79,6 +79,8 @@ def _retry_after_s() -> int:
         val = _RETRY_AFTER_DEFAULT_S
     return max(1, val)
 
+from src.domains.mgmt.repo_hosting import UnhostedRepoError
+
 
 def log_api_error(request: Request, exc: BaseException, *, reason: str = "") -> str:
     """5xx 四项 ERROR 日志的唯一实现（exc_type / exc_repr / request_id / 截断堆栈）。
@@ -136,6 +138,12 @@ def install_exception_handlers(app: FastAPI) -> None:
                 "request_id": rid,
             },
         )
+
+    @app.exception_handler(UnhostedRepoError)
+    async def unhosted_repo_handler(request: Request, exc: UnhostedRepoError):
+        # Issue #4246：未托管仓库在仓库级读接口统一 403 + code=unhosted。
+        # 与 HTTPException 的响应信封保持一致（错误体放在 detail 下）。
+        return JSONResponse(status_code=403, content={"detail": exc.as_body()})
 
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):

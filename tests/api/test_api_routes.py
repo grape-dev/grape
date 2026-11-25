@@ -1236,6 +1236,13 @@ class TestSettings:
         assert r.status_code == 200
 
     def test_gitcode_repo(self):
+        # Issue #4246：仓库级读接口要求仓库已托管；先登记再读。
+        with db_lock:
+            db.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                       ("gitcode:owner/repo", "owner", "repo", "owner/repo"))
+            db.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, is_join, is_admin) VALUES (?,?,1,1)",
+                       (_uid["id"], "gitcode:owner/repo"))
+            db.commit()
         r = client.get("/api/settings/gitcode-repo/owner/repo", headers=_headers)
         assert r.status_code == 200
 

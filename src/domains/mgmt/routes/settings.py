@@ -882,6 +882,9 @@ def update_notifications(body: NotificationPrefs, user: dict = Depends(require_n
 
 @router.get("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_get", summary="Get repo GitCode config", description="Returns GitCode config for a specific repo.")
 def get_gitcode_repo_config(owner: str, repo: str, user: dict = Depends(require_no_session_token)):
+    # Issue #4246：仓库级读接口统一先做托管校验——未托管一律 403 code=unhosted。
+    from src.domains.mgmt.repo_hosting import ensure_repo_hosted
+    ensure_repo_hosted(owner, repo)
     # R25.7: 用 TokenResolver.resolve() 替换 get_repo_token_with_refresh，返回 level 供前端分级显示
     from src.kernel.token_resolver import TokenResolver
     from src.domains.mgmt.vcs import create_provider_from_repo_key
