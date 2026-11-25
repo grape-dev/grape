@@ -1,0 +1,77 @@
+# Issue #3906 方案设计
+
+## 为什么要「指标 + 告警」而不是只补日志
+
+现有拒绝日志（Issue #3897 已补 token 指纹）能回答「两边 token 是否一致」，但回答不了
+「这个仓到底丢了多少事件、要不要现在叫醒人」——分母（该仓总投递）只在日志里，没有指标就
+没有比率。所以本方案分四层：**日志可定位 → 指标可计算 → 告警可触发 → 文档可执行**，
+校验逻辑本身（#860 的恒定时间比较）一行不改。
+
+## 1. 拒绝日志：hook 两级定位
+
+`src/domains/runtime/routes/webhook.py`
+
+- `_webhook_hook_id(headers, payload)`：请求头（`x-gitcode-hook-id` / `x-gitee-hook-id` /
+  `x-gitlab-webhook-id` / `x-github-hook-id` / `x-hub-hook-id` / `x-hook-id` / `x-webhook-id`）
+  → payload（`hook_id` / `hook.id`）→ `absent`。GitCode 实测多数不带 hook id，此时指纹是区分手段。
+- `_managed_hook_id(repo, provider)`：经 GSB 读 mgmt 的 `get_repo_webhook_config()` 取
+  `webhook_id`，输出 `managed_hook=<id|absent>`。这是**唯一能告诉运维「哪条 hook 是平台建的」**的字段。
+- 三个验签入口（gitcode / github / generic）的拒绝日志统一带 `hook=`；token mismatch 另带
+  `expected= / actual= / managed_hook=`。脱敏口径沿用 #3897：只输出 `sha256:` 前 12 位，绝不回显明文。
+
+`src/domains/contracts/local/mgmt_local.py`：`get_repo_webhook_config()` 返回值补 `webhook_id`
+（整行 `SELECT *` 已在手里，纯加法；远程契约是 dict 直透，无需改路由）。
+
+## 2. 指标：kernel 定义 + insight 注册
+
+`src/kernel/webhook_metrics.py`（新增，与 `comment_metrics` / `startup_metrics` 同形态）：
+
+| 指标 | 类型 | labels | 语义 |
+|---|---|---|---|
+| `grape_webhook_deliveries_total` | Counter | `provider` | 已解析出仓库、进入验签的投递数（比率分母） |
+| `grape_webhook_rejected_total` | Counter | `provider`,`reason` | 被拒数 |
+
+- `reason` 限枚举：`token_mismatch` / `signature_mismatch` / `missing_credentials` / `unmanaged` / `other`；
+  **repo 不进 label**（单仓基数会随仓库数线性膨胀），repo 只在日志里。
+- `install(registry)` 按 registry 幂等；未安装（worker 包无 prometheus_client / 未开 `METRICS_ADDR`）
+  时 `record_*` 是 no-op；record 对所有已注册收集器同步计数（测试各自 new registry）。
+- 注册点：`src/domains/insight/observability/__init__.py`（CollectorRegistry 归 insight 域持有，kernel 不 import domains）。
+
+打点位置（三入口一致：解析出 repo 后记投递，每个拒绝分支记一次）：
+
+| 入口 | 投递 | 拒绝 reason |
+|---|---|---|
+| `gitcode_webhook` | ✔ | `unmanaged` / `token_mismatch` |
+| `_process_github_webhook` | ✔ | `unmanaged` / `missing_credentials` / `signature_mismatch` / `token_mismatch` |
+| `generic_vcs_webhook` | ✔ | `unmanaged` / `missing_credentials`（方言 `missing*`）/ `signature_mismatch` |
+
+## 3. 告警：`deploy/alerts.yml`（grape-business 组）
+
+- `GrapeWebhookTokenMismatch`：`increase(grape_webhook_rejected_total[10m]) > 0`（by provider,reason），`for: 5m`。
+  拒绝不该是常态，出现即报；reason 直接给出分派依据。
+- `GrapeWebhookRejectRatioHigh`：拒绝速率 / 投递速率 > 0.05（by provider），`for: 15m`；
+  分母 `clamp_min(..., 1)` 防低投递量除零放大（本仓实测 42% 会持续命中）。
+
+## 4. 文档
+
+`docs/issue-3906/webhook-token-rotation.md`：双 token 并存窗口期的顺序（先加新 hook → 观察转正 →
+再删旧 hook）、`managed_repos.webhook_token` 侧同步与回滚、以及「拒绝日志怎么读」的操作手册。
+
+## 风险与缓解
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| 新增日志字段踩 #860/#3897 脱敏红线 | 高 | 只输出 sha256 指纹，hook id 是平台内部 id 非凭据 |
+| label 基数膨胀 | 中 | provider/reason 均枚举；repo 不入 label |
+| 低投递量比率误报 | 中 | `for: 15m` + `clamp_min(denominator, 1)` |
+| 指标不可用（worker 包） | 低 | install 失败降级 no-op，webhook 主流程零影响 |
+| `get_repo_webhook_config` 加字段破坏契约测试 | 低 | 纯加法，现有断言只取已知键（TC-5.1 已随测试更新） |
+
+## 任务拆解
+
+1. `src/kernel/webhook_metrics.py`（新增）+ insight 注册；
+2. `webhook.py`：`_header_get` / `_webhook_hook_id` / `_managed_hook_id` + 三入口打点与日志字段；
+3. `mgmt_local.py` / `mgmt_service.py`：`webhook_id` 透出；
+4. `deploy/alerts.yml`：两条规则；
+5. `docs/issue-3906/*`：spec / plan / 轮换手册；
+6. `tests/runtime/test_issue_3906_webhook_reject_observability.py`：指纹、hook id 优先级、指标递增、告警规则存在。
