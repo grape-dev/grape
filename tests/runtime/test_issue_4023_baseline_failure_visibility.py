@@ -100,7 +100,9 @@ class TestBaselineErrorFormatting:
                      "ahead=2", "behind=5", "reason=diverged",
                      "requested_baseline=main"):
             assert frag in line
-        assert line.endswith("requested_baseline=main"), "不得以半截单词结尾"
+        # Issue #4429：失败单行追加恢复入口，末尾不再是 requested_baseline。
+        assert line.endswith("recovery_endpoint=/api/issues/{issue_id}/workspace/reset"), \
+            "不得以半截单词结尾"
 
     def test_requested_baseline_only_appended_when_different(self):
         err = WorkspaceBaselineError(3564, PATH, "arch-weekly-11-ljt",
