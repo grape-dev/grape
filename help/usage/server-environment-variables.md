@@ -85,6 +85,13 @@
 | `RUNTIME_AUTH_FAIL_HOUR_LIMIT` | 同 IP 每 3600s 鉴权失败上限，超过进入短期封禁 | `60` | `domains/runtime/routes/auth_failure_budget.py` |
 | `RUNTIME_AUTH_BAN_SECONDS` | 短期封禁时长（秒），封禁期内入口直接 429 | `600` | `domains/runtime/routes/auth_failure_budget.py` |
 | `RUNTIME_AUTH_FAIL_MAX_IPS` | 进程内计数条目上界：超出先清过期项，仍满按最久未见逐条淘汰（保留活跃封禁） | `10000` | `domains/runtime/routes/auth_failure_budget.py` |
+| `RUNTIME_DISK_REPORT_STALE_SECONDS` | 节点磁盘容量上报陈旧窗口（秒）：超窗的内存/水位序列置 stale 并归零，claim 守卫 fail-open 计数 | `120` | `insight/observability/node_disk.py`、`runtime/service.py` |
+| `RUNTIME_CLAIM_MIN_DISK_AVAIL_BYTES` | claim 派发预检：目标节点根分区可用字节下限，低于则跳过该节点（FIFO 跳过 / bound fail-closed） | `2147483648`（2 GiB） | `runtime/service.py` |
+| `RUNTIME_CLAIM_MIN_INODE_AVAIL` | claim 派发预检：目标节点 inode 余量下限（仅 POSIX，`disk_inode_total>0` 时生效） | `1000` | `runtime/service.py` |
+| `GRAPE_WORKTREE_ARCHIVE_KEEP` | 每 issue 重置归档快照保留份数（唯一份数保留开关，worktree_guard 与 sweeper 共用） | `10` | `runtime/engine/worktree_guard.py` |
+| `SWEEPER_BUNDLE_MAX_BYTES` | 归档 bundle 全局字节上限，超限按 mtime 回收最旧（每 issue 最新一份不删） | `2147483648`（2 GiB），`0`=关闭 | `runtime/engine/cleanup.py` |
+| `SWEEPER_BUILD_CACHE_MAX_BYTES` | bun 构建缓存全局字节上限，超限按条目回收最旧 | `2147483648`（2 GiB），`0`=关闭 | `runtime/engine/cleanup.py` |
+| `SWEEPER_BUILD_CACHE_ROOT` | 构建缓存回收根（缺省 = `bun_cache_dir()`，即 `~/.cache/grape/bun-compile`；`GRAPE_BUN_CACHE_DIR` 可覆盖该默认） | 空（用 `bun_cache_dir()`） | `runtime/engine/cleanup.py` |
 | `HERMES_HOME` | hermes 主目录 | `~/.hermes` | `config.py` |
 | `HERMES_TOOL_PROGRESS_MODE` | hermes 进度模式 | 代码默认 | `runtime/hermes.py` |
 | `GRAPE_LOCAL_CLAIMER` | 本地 claimer 模式 | 代码默认 | `runtime/local_claimer.py` |
