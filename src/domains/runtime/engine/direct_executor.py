@@ -517,6 +517,14 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _ext = evt.get("_env_extra") or {}
     if isinstance(_ext, dict):
         env_extra.update(_ext)
+    # Issue #4429：a2a payload 的 workspace_strict 透传（请求 > 进程 env > 默认 1）。
+    try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload
+        _ws_strict = workspace_strict_from_payload(evt)
+        if _ws_strict is not None:
+            env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
+    except Exception as _ws_e:
+        log.debug(f"Exec agent: workspace_strict resolve failed: {_ws_e}")
     _inject_issue_pr_env(env_extra, evt, repo_key)
 
     # git worktree（coding/qa/sre，direct 模式；见 multi-issue-isolation-design.md §3.4.1）

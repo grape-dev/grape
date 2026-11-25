@@ -9,7 +9,7 @@
   辅助脚本读已注入的 `$BOT_GITCODE_TOKEN`（不落盘、随目录清理）。
 """
 
-import base64, errno, json, os, re, shutil, subprocess, sys, threading, time
+import base64, errno, glob, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 from src.kernel import config
 
@@ -76,6 +76,45 @@ def _workspace_strict(override=None) -> bool:
     return raw not in ("0", "false", "off", "no")
 
 
+# Issue #4429：请求级 workspace_strict 归一（a2a payload / 任务 env）。
+# 只接受显式开关字面量；非法值返回 None，调用方保持进程 env / 默认 1，不因脏值静默降级。
+_STRICT_TRUE = ("1", "true", "on", "yes")
+_STRICT_FALSE = ("0", "false", "off", "no")
+
+
+def normalize_workspace_strict(raw) -> str | None:
+    """把请求侧 workspace_strict 归一为 "0"/"1"；非法/缺省 → None（保持默认）。"""
+    val = str(raw).strip().lower() if raw is not None else ""
+    if not val:
+        return None
+    if val in _STRICT_FALSE:
+        return "0"
+    if val in _STRICT_TRUE:
+        return "1"
+    return None
+
+
+# Issue #4429：失败 result 的恢复指引（字段与调用示例，供人/自动化直接照做）。
+WORKSPACE_RESET_ENDPOINT = "/api/issues/{issue_id}/workspace/reset"
+WORKSPACE_RESET_EXAMPLE = (
+    "curl -X POST \"$GRAPE_SERVER_URL/api/issues/<issue_id>/workspace/reset\" "
+    "-H \"Authorization: Bearer <token>\" -H \"Content-Type: application/json\" "
+    "-d '{\"agent\":\"coding\"}'")
+
+
+def workspace_strict_from_payload(payload) -> str | None:
+    """从事件 payload / evt 提取 workspace_strict（含嵌套 payload），非法值 → None。"""
+    if not isinstance(payload, dict):
+        return None
+    val = normalize_workspace_strict(payload.get("workspace_strict"))
+    if val is not None:
+        return val
+    inner = payload.get("payload")
+    if isinstance(inner, dict):
+        return normalize_workspace_strict(inner.get("workspace_strict"))
+    return None
+
+
 class WorkspaceBaselineError(Exception):
     """Issue #2514：HEAD 与基线分叉/不可达——预置阶段显式失败，阻断任务进入 Agent 执行。
 
@@ -112,6 +151,8 @@ class WorkspaceBaselineError(Exception):
             msg += f" expected_baseline_tip={self.expected_baseline_tip}"
         if self.expected_baseline_tip_at:
             msg += f" expected_baseline_tip_at={self.expected_baseline_tip_at}"
+        # Issue #4429：失败可操作——把平台侧恢复端点写进错误文本。
+        msg += f" recovery_endpoint={WORKSPACE_RESET_ENDPOINT}"
         super().__init__(msg)
 
     def to_dict(self) -> dict:
@@ -128,6 +169,9 @@ class WorkspaceBaselineError(Exception):
             # Issue #4410：期望基线 tip 的 sha / 生成时间（未知时为空串，解析侧同默认）
             "expected_baseline_tip": self.expected_baseline_tip,
             "expected_baseline_tip_at": self.expected_baseline_tip_at,
+            # Issue #4429：平台侧一键恢复入口 + 调用示例（issue_id = issue 内部主键）。
+            "recovery_endpoint": WORKSPACE_RESET_ENDPOINT,
+            "recovery_example": WORKSPACE_RESET_EXAMPLE,
         }
 
     def to_log_fields(self) -> dict:
@@ -160,13 +204,15 @@ class WorkspaceBaselineError(Exception):
         rb = d.get("requested_baseline") or ""
         if rb and rb != (d.get("expected_baseline") or ""):
             line += f" requested_baseline={rb}"
-        # Issue #4410：顺序必须与 __init__ 的消息拼装一致（format_one_line == str(err)）
+# Issue #4410：顺序必须与 __init__ 的消息拼装一致（format_one_line == str(err)）
         tip = d.get("expected_baseline_tip") or ""
         if tip:
             line += f" expected_baseline_tip={tip}"
         tip_at = d.get("expected_baseline_tip_at") or ""
         if tip_at:
             line += f" expected_baseline_tip_at={tip_at}"
+        # Issue #4429：单行失败日志同样带恢复入口（与 __str__ 同口径）。
+        line += f" recovery_endpoint={d.get('recovery_endpoint')}"
         return line
 
 
@@ -175,7 +221,9 @@ class WorkspaceBaselineError(Exception):
 # 单行与 JSON 落库在「对象来源 / 字符串来源」两条路径上同构。
 _BASELINE_ERROR_FIELDS = ("issue", "path", "expected_baseline", "actual_head",
                           "ahead", "behind", "reason", "requested_baseline",
-                          "expected_baseline_tip", "expected_baseline_tip_at")
+"ahead", "behind", "reason", "requested_baseline",
+                          "expected_baseline_tip", "expected_baseline_tip_at",
+                          "recovery_endpoint")
 
 
 def parse_baseline_error_text(text) -> dict:
@@ -200,10 +248,13 @@ def parse_baseline_error_text(text) -> dict:
     # requested_baseline 仅在发生基线回退时才出现在文本里；与 to_dict() 恒含该 key
     # 对齐，避免 errors JSON 在 requested == expected 时缺字段。
     fields.setdefault("requested_baseline", "")
-    # Issue #4410：expected 基线 tip sha / 生成时间同样恒含（未采集时为空串），
+# Issue #4410：expected 基线 tip sha / 生成时间同样恒含（未采集时为空串），
     # 保持「对象来源 / 字符串来源」两条路径的同构（#4023 契约）。
     fields.setdefault("expected_baseline_tip", "")
     fields.setdefault("expected_baseline_tip_at", "")
+    # Issue #4429：恢复指引恒与 to_dict() 同构（旧文本无该字段时补默认常量）。
+    fields.setdefault("recovery_endpoint", WORKSPACE_RESET_ENDPOINT)
+    fields.setdefault("recovery_example", WORKSPACE_RESET_EXAMPLE)
     for key in ("ahead", "behind"):
         val = fields.get(key)
         if val == "unknown":
@@ -532,6 +583,80 @@ def _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
     log.warning(f"workspace baseline mismatch (strict=off, reuse anyway): {err}")
 
 
+_FEATURE_BRANCH_PREFIX = "feat/issue-"
+
+
+def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branch_name,
+                               head, ahead, behind, token: str = "") -> bool:
+    """Issue #4429：本流水线分支（feat/issue-*）真分叉时的自愈。
+
+    只处理「工作区干净 + 属本流水线分支」：先 rebase origin/<baseline>（保留提交历史），
+    冲突则把旧 tip 存 refs/grape-preserved/ 后 reset --hard 基线并重放自有提交
+    （format-patch → am --3way）。重放仍失败 → 恢复原 tip（提交不丢）并返回 False，
+    由调用方按 STRICT 语义显式失败。
+
+    返回 True = 已对齐基线（behind=0），False = 未自愈（调用方按原闸门语义处理）。
+    """
+    if not (branch_name or "").startswith(_FEATURE_BRANCH_PREFIX):
+        return False
+    if not expected:
+        return False
+    dirty, _cur_branch, _cur_head = _worktree_state(issue_dir, token=token)
+    if dirty != 0:
+        log.warning(f"workspace.baseline_self_heal_skipped issue={issue_num} "
+                    f"agent={agent_type} path={issue_dir} dirty={dirty} "
+                    f"(not a clean worktree, keep explicit failure)")
+        return False
+    preserved = _preserve_diverged_branch(issue_dir, branch_name, issue_num, token=token)
+    rb = _run_git(["-C", issue_dir, "rebase", f"origin/{expected}"], token=token, timeout=300)
+    if rb is not None and rb.returncode == 0:
+        log.info(f"workspace.baseline_self_heal issue={issue_num} agent={agent_type} "
+                 f"path={issue_dir} baseline={expected} strategy=rebase "
+                 f"preserved={preserved or '-'} head={head} ahead={ahead} behind={behind}")
+        return True
+    # rebase 冲突/失败 → 回滚到分叉原点，改用 reset + 重放自有提交
+    _run_git(["-C", issue_dir, "rebase", "--abort"], token=token)
+    tmpdir = tempfile.mkdtemp(prefix="grape-baseline-replay-")
+    try:
+        fp = _run_git(["-C", issue_dir, "format-patch", "--binary", "-o", tmpdir,
+                       f"origin/{expected}..HEAD"], token=token, timeout=300)
+        if fp is None or fp.returncode != 0:
+            log.warning(f"workspace.baseline_self_heal_failed issue={issue_num} "
+                        f"agent={agent_type} path={issue_dir} stage=format_patch "
+                        f"preserved={preserved or '-'}")
+            return False
+        patches = sorted(glob.glob(os.path.join(tmpdir, "*.patch")))
+        if not patches:
+            log.warning(f"workspace.baseline_self_heal_failed issue={issue_num} "
+                        f"agent={agent_type} path={issue_dir} stage=no_patches "
+                        f"preserved={preserved or '-'}")
+            return False
+        rs = _run_git(["-C", issue_dir, "reset", "--hard", f"origin/{expected}"], token=token)
+        if rs is None or rs.returncode != 0:
+            log.warning(f"workspace.baseline_self_heal_failed issue={issue_num} "
+                        f"agent={agent_type} path={issue_dir} stage=reset "
+                        f"preserved={preserved or '-'}")
+            return False
+        am = _run_git(["-C", issue_dir, "am", "--3way", *patches], token=token, timeout=300)
+        if am is not None and am.returncode == 0:
+            log.info(f"workspace.baseline_self_heal issue={issue_num} agent={agent_type} "
+                     f"path={issue_dir} baseline={expected} strategy=reset_replay "
+                     f"commits={len(patches)} preserved={preserved or '-'} "
+                     f"head={head} ahead={ahead} behind={behind}")
+            return True
+        # 重放失败：恢复原 tip（preserved ref 是提交不丢的最后保障），保持显式失败
+        _run_git(["-C", issue_dir, "am", "--abort"], token=token)
+        if preserved:
+            _run_git(["-C", issue_dir, "reset", "--hard", preserved], token=token)
+        log.warning(f"workspace.baseline_self_heal_failed issue={issue_num} "
+                    f"agent={agent_type} path={issue_dir} stage=replay "
+                    f"preserved={preserved or '-'} "
+                    f"err={((am.stderr if am is not None else '') or '')[:200]}")
+        return False
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              token: str = "", requested: str = "", repo_key: str = "",
                              strict_override=None, expected_branch: str = "",
@@ -541,7 +666,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     `expected` 必须是 `_resolve_base_branch` 返回的 resolved 基线（已在远端核实）。
     - ahead=0, behind=0 → 直通；
     - ahead=0, behind>0 → fast-forward 并记 `workspace.baseline_fast_forward`；
-    - ahead>0 且 behind>0（真分叉）→ **先尝试自愈对齐**（#4410，preserve 旧 tip + rebase），
+- ahead>0 且 behind>0（真分叉）→ **先尝试自愈对齐**（#4410，preserve 旧 tip + rebase；
+      #4429 补 rebase 冲突后的 reset + 重放自有提交兜底），
       成功记 `workspace.diverged_aligned` 并继续启动 agent；冲突/脏树/校验不达标才
       `workspace.gate_blocked` + 结构化失败（STRICT=0 降级 warn 继续复用）；
     - rev-list 失败（HEAD 不可达基线）→ 结构化失败（不对齐，无法判断分叉形态）。
@@ -563,9 +689,11 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
     if sha is not None and sha.returncode == 0:
         head = (sha.stdout or "").strip()[:12]
+    branch_name = ""
     br = _run_git(["-C", issue_dir, "rev-parse", "--abbrev-ref", "HEAD"], token=token)
     if br is not None and br.returncode == 0:
-        head = f"{(br.stdout or '').strip()}@{head}"
+        branch_name = (br.stdout or "").strip()
+        head = f"{branch_name}@{head}"
     if r is None or r.returncode != 0:
         _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
                                None, None, "head_unreachable", strict_override, requested,
@@ -593,7 +721,7 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                  f"path={issue_dir} baseline={expected} head={head} behind={behind}")
         return
     if ahead > 0 and behind > 0:
-        # Issue #4410：真分叉不再直接阻断——先尝试自愈（旧实现这里必然 failed，
+# Issue #4410：真分叉不再直接阻断——先尝试自愈（旧实现这里必然 failed，
         # 是「同一 Issue 逐轮重派」的确定性根因）。
         # 同一次 ensure_issue_worktree 里预检/建树后对齐已失败的不再重试：不可自愈的
         # 冲突会白白多付一次 rebase/abort，并放大 diverged_preserved 指标。
@@ -4014,16 +4142,32 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             # 放在 save_baseline 之前：保真基线必须取对齐后的树，否则任务收尾会误报「基线漂移」。
             if (not foreign_kept and not is_inspector_agent(agent_type)
                     and _diverged_st and not _align_failed):
+                _align_ok = False
+                _fail_reason = "rebase_conflict"
                 try:
                     _align_res = align_diverged_worktree(
                         issue_dir, issue_num, agent_type, base_branch, token=token,
                         repo_key=repo_key, source="reuse", expected_branch=branch)
-                    if not _align_res.get("ok"):
-                        _align_failed = _align_res.get("reason") or "rebase_conflict"
+                    _align_ok = bool(_align_res.get("ok"))
+                    _fail_reason = _align_res.get("reason") or "rebase_conflict"
                 except Exception as _al_e:  # noqa: BLE001 - 对齐失败交给闸门判定
-                    _align_failed = "rebase_conflict"
                     log.warning(f"workspace.diverged_align_failed issue={issue_num} "
                                 f"agent={agent_type} reason=exception: {_al_e}")
+                if not _align_ok:
+                    # Issue #4429：rebase 对不齐时，本流水线分支（feat/issue-*）再走
+                    # reset + 重放自有提交兜底（format-patch → am --3way），仍失败才阻断。
+                    try:
+                        if _self_heal_diverged_branch(
+                                issue_dir, issue_num, agent_type, base_branch, branch,
+                                "", _diverged_st.get("ahead"), _diverged_st.get("behind"),
+                                token=token):
+                            _align_ok = True
+                        else:
+                            _align_failed = _fail_reason
+                    except Exception as _sh_e:  # noqa: BLE001 - 兜底失败按原语义阻断
+                        _align_failed = _fail_reason
+                        log.warning(f"workspace.diverged_self_heal_failed issue={issue_num} "
+                                    f"agent={agent_type} reason=exception: {_sh_e}")
             # foreign_kept：保留的是拒绝复用的外来脏树，不得在其分支上落保真基线/装守卫
             if not foreign_kept:
                 # Issue #752（M2）：新建/复用 worktree 都重置保真基线（任务结束时比对）

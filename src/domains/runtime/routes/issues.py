@@ -27,7 +27,7 @@ import time as _time_cache
 
 from fastapi import APIRouter, HTTPException, Depends, Query, File, UploadFile, Request
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
@@ -1115,6 +1115,98 @@ def get_issue_status(issue_id: int, user: dict = Depends(get_current_user_or_api
         "stage": _stage,
         "review_status": derive_review_status(_stage, _status),
     }
+
+class _WorkspaceResetBody(BaseModel):
+    agent: str = Field(default="coding", description="工作区角色（默认 coding）")
+    pr_number: str = Field(default="", description="PR 维度工作区编号（可选，同 Issue 多 PR 隔离）")
+
+
+@router.post("/{issue_id}/workspace/reset", operation_id="issues_workspace_reset", summary="Reset issue workspace (idempotent)", description="Issue #4429: idempotently clears an issue's coding workdir (returns success when absent). Archives unpushed commits/patches before removal and writes an admin_action audit event (operator/issue/workdir/result). Used to recover from a deterministic workspace baseline gate block without logging into the worker.")
+def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
+                    user: dict = Depends(require_no_session_token)):
+    """Issue #4429：幂等清理 Issue 工作区并留审计（平台侧解除基址闸门死锁）。
+
+    - 工作区不存在 → 直接成功（幂等，可重复调用）；
+    - 存在 → 先由归档守卫保留未推送提交/补丁，再移除；拒绝删除时如实回报；
+    - 审计：写 admin_action 事件（action=workspace_reset，含操作者/issue/workdir/结果）。
+    """
+    from src.kernel.session_manager import db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute("SELECT repo_key, issue_number FROM issue WHERE id=?", (issue_id,))
+        row = c.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
+    repo_key = row[0] or ""
+    issue_number = str(row[1] or "").lstrip("#")
+    agent = ((body.agent if body else "") or "coding").strip()
+    pr_number = (body.pr_number if body else "") if body else ""
+    if agent not in ("coding", "qa", "sre"):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "invalid agent: expected one of coding/qa/sre"})
+    if not repo_key or not issue_number:
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": "issue 缺少 repo_key/issue_number，无法定位工作区"})
+
+    from src.domains.runtime.engine import repogit
+    workdir = repogit.issue_dir_for(repo_key, agent, issue_number, pr_number=pr_number)
+    existed = os.path.isdir(workdir)
+    removed = False
+    result = "absent"
+    if existed:
+        try:
+            removed = repogit.cleanup_issue_worktree(
+                repo_key, agent, issue_number,
+                reason="workspace_reset", pr_number=pr_number)
+            result = "removed" if removed else "kept_archive_refused"
+        except Exception as e:  # noqa: BLE001 - 端点如实回报，不伪造成功
+            log.warning(f"issues: workspace reset failed issue=#{issue_number} "
+                        f"agent={agent} path={workdir}: {e}")
+            result = f"error: {e}"
+
+    operator = (user or {}).get("username", "") or (user or {}).get("login", "") or "unknown"
+    try:
+        from datetime import datetime, timezone
+        from src.api.event_store import append_event
+        append_event(
+            repo_key=repo_key,
+            event_type="admin_action",
+            title=f"Admin workspace_reset: issue #{issue_number}",
+            issue_id=f"#{issue_number}",
+            agent_type=agent,
+            source="admin",
+            actor=operator,
+            summary=(f"{operator} 重置 Issue #{issue_number} 的 {agent} 工作区"
+                     f"（path={workdir} result={result}）"),
+            payload={
+                "action": "workspace_reset",
+                "actor": operator,
+                "time": datetime.now(timezone.utc).isoformat(),
+                "issue": f"#{issue_number}",
+                "issue_number": issue_number,
+                "workdir": workdir,
+                "agent": agent,
+                "pr_number": pr_number,
+                "existed": existed,
+                "removed": removed,
+                "result": result,
+            },
+            status="completed",
+        )
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断恢复动作，但必须可观测
+        log.warning(f"issues: workspace reset audit failed issue=#{issue_number}: {e}")
+
+    return {
+        "status": "ok",
+        "issue": f"#{issue_number}",
+        "agent": agent,
+        "workdir": workdir,
+        "existed": existed,
+        "removed": removed,
+        "result": result,
+        "idempotent": True,
+    }
+
 
 class _IssueStatusBody(BaseModel):
     status: str = ""
@@ -3958,8 +4050,6 @@ def list_production_releases(issue_id: int, user: dict = Depends(require_no_sess
     releases = list_release_subissues(_repo_key, _issue_num)
     return {"issue_id": issue_id, "issue_number": _issue_num, "repo_key": _repo_key,
             "releases": releases, "total": len(releases)}
-
-from pydantic import BaseModel, Field
 
 from src.api.issues_center import cancel_issue_rows
 

@@ -1801,6 +1801,13 @@ class A2AHandoffBody(BaseModel):
                     "开启后，场景节点 engine_runtime_ids 命中本机时派发前 hold 形成接管窗口；"
                     "默认关闭，未显式请求行为与现状一致。也可放 payload.allow_queue。"
                     "三态：未传→环境变量；显式 false→禁用（覆盖 env=1）；显式 true→启用。")
+    # Issue #4429：请求级 STRICT 覆盖（也可放 payload.workspace_strict，body 顶层优先）。
+    # 仅显式 0/false/off/no 才降级为 warn 不阻断；其它非法值保持默认 1，不静默放宽。
+    workspace_strict: str = Field(
+        default="",
+        description="Issue #4429：请求级基线闸门 STRICT 覆盖（1/0，也接受 true/false/on/off）。"
+                    "优先级：请求 > worker 进程 GRAPE_WORKSPACE_STRICT > 默认 1；非法值保持默认。"
+                    "传 0 表示基线分叉无法自愈时降级为告警并继续复用工作区。")
 
 
 
@@ -2062,6 +2069,7 @@ def _cross_pipeline_handoff(
     carried_context: dict, target_assignee: str, engine_config, context: str,
     repository: str, account: str, source_seq: int = 0,
     guard_state: dict | None = None, degraded: dict | None = None,
+    workspace_strict: str = "",
 ) -> dict:
     """Issue #329: Cross-pipeline handoff — redirect A2A to target scene's vod node.
 
@@ -2352,6 +2360,7 @@ def _cross_pipeline_handoff(
                 # patrol.structured_handoff_exists 匹配不到 → 合法交棒被判断链。
                 "source_seq": int(source_seq or 0),
                 "ref_seq": int(source_seq or 0),
+                **({"workspace_strict": workspace_strict} if workspace_strict else {}),
             },
             status="running",
             scene_id=target_scene_id,
@@ -2387,8 +2396,11 @@ def _cross_pipeline_handoff(
                 "target_scene_id": target_scene_id,
                 "source_seq": int(source_seq or 0),
                 "ref_seq": int(source_seq or 0),
+                **({"workspace_strict": workspace_strict} if workspace_strict else {}),
             },
         }
+        if workspace_strict:
+            _handoff_evt["_env_extra"] = {"GRAPE_WORKSPACE_STRICT": workspace_strict}
         _dispatch_res = _dispatch_handoff_a2a(
             repo_key, seq, target_node, _handoff_evt,
             issue_number=issue_number, repository=repository,
@@ -2825,6 +2837,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     """Agent-to-Agent 协议端点：对外安全路由（JWT/会话 token/API Key）+ 内部 bot-token 兼容。"""
     agent_name = body.agent or ""
     payload = body.payload or {}
+    # Issue #4429：请求级 workspace_strict（body 顶层优先，payload 兼容；非法值保持默认）。
+    from src.domains.runtime.engine.repogit import (
+        normalize_workspace_strict as _normalize_ws_strict,
+    )
+    _ws_strict = _normalize_ws_strict(
+        getattr(body, "workspace_strict", "") or payload.get("workspace_strict", ""))
+    if _ws_strict is not None:
+        payload["workspace_strict"] = _ws_strict
     # Issue #2050：结构化 handoff 的源段 seq（body 顶层优先，payload 兼容）。
     try:
         _source_seq = int(body.source_event_seq or payload.get("source_event_seq")
@@ -3074,6 +3094,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 carried_context, target_assignee, engine_config, context, repository, account,
                 source_seq=_source_seq, guard_state=_cross_guard,
                 degraded=_a2a_degraded,
+                workspace_strict=_ws_strict or "",
             )
             if _redirect.get("ok"):
                 # Issue #2327 评审 O7：ok=True 只表示「redirect 分支已处理」，不代表派发成功——
@@ -3568,6 +3589,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             "_skill_path": skill_path,
             "payload": _payload,
         }
+        # Issue #4429：请求级 STRICT 覆盖随事件 env 下传（direct / worker 同源消费）。
+        if _ws_strict is not None:
+            _evt_ext = evt.get("_env_extra")
+            if not isinstance(_evt_ext, dict):
+                _evt_ext = {}
+            _evt_ext["GRAPE_WORKSPACE_STRICT"] = _ws_strict
+            evt["_env_extra"] = _evt_ext
 
         # _force / _queue / _a2a_ctx_key 已在 Issue #2248 幂等命中判定前解析并复用：
         # _a2a_ctx_key 基于调用方原始键（重派派生键不改变活跃/排队去重维度）。
@@ -3886,6 +3914,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #476：源事件 seq（触发本次交办的调用方事件；无 session 时为 0）。
 # Issue #1948 / #1973：已在派发门禁前解析，复用同一值，保证门禁排除与落库引用一致。
         _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "idempotency_key": _idem_key, "fingerprint": _fingerprint}, payload), _skipped_nodes)
+        # Issue #4429：请求级 STRICT 覆盖落库（重派/接管读快照时仍可还原）。
+        if _ws_strict is not None:
+            _a2a_payload["workspace_strict"] = _ws_strict
         if issue_number and not _force:
             # Issue #1770（审查 P4）：门禁复查 + 事件落库在同一 db_lock 内原子完成，
             # 消除并发同键「查询都未命中 → 双落库」的 TOCTOU。
