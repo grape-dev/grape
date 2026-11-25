@@ -47,4 +47,5 @@
 ## 已知取舍
 
 - 低于基线的 UA 不再渲染半截界面，而是升级页；`window.stop()` 会让文档停在 loading 状态（升级页本身已完整渲染，这是刻意的）。
+- 入口能力检测本次只接在主壳 `shell/index.html`（验收路径：工作台首页 + skill-registry）。`admin.html` / `register.html` / `forgot.html` 同样消费 `/static/js/api.js`，但不在本单验收面内，复用同一检测脚本与提示页块即可覆盖（后续单）。
 - `shell-dist` 是构建产物：部署线与发布包都做了 fail-loud 校验，未构建的 checkout 会回退源码（页面可用但不兼容），这是有意的降级而非静默。

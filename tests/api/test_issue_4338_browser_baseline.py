@@ -191,3 +191,8 @@ def test_gate_detects_operators_and_ignores_literals(gate):
 
     ok = 'var s="a?.b";var t=/\\d?.\\d/;var u=1?.5:0;/* x?.y */var w=`p?.q`;'
     assert gate.scan_source(ok) == []
+
+    # 模板插值里是真代码：必须能扫到（否则 `${a?.b}` 成绕过口）
+    tpl = 'var x = `${a?.b}`;var y = `text ${ {k: c ?? 1}.k } end`;'
+    tokens = {t for t, _, _ in gate.scan_source(tpl)}
+    assert tokens == {"?.", "??"}, tokens

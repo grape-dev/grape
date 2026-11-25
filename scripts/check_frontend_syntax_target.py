@@ -78,6 +78,46 @@ def _regex_starts_here(src, i):
     return False
 
 
+def _find_matching_brace(src: str, open_idx: int) -> int:
+    """从 `${` 的 `{` 位置起找匹配的 `}`（跳过字符串/模板/注释/嵌套花括号）。"""
+    depth = 0
+    i = open_idx
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c in "\"'`":
+            q = c
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == q:
+                    j += 1
+                    break
+                if src[j] == "\n" and q != "`":
+                    break
+                j += 1
+            i = j
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] in "/*":
+            if src[i + 1] == "/":
+                j = src.find("\n", i)
+                i = n if j == -1 else j
+            else:
+                j = src.find("*/", i + 2)
+                i = n if j == -1 else j + 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
 def strip_literals(src: str) -> str:
     """把字符串 / 注释 / 模板字面量 / 正则字面量替换为空格（保留换行，行号可对）。"""
     buf = list(src)
@@ -111,15 +151,29 @@ def strip_literals(src: str) -> str:
             i = j
         elif c == "`":
             j = i + 1
+            _blank(buf, i, j)  # 开引号
             while j < n:
                 if src[j] == "\\":
+                    _blank(buf, j, min(j + 2, n))
                     j += 2
                     continue
                 if src[j] == "`":
+                    _blank(buf, j, j + 1)
                     j += 1
                     break
+                if src[j] == "$" and j + 1 < n and src[j + 1] == "{":
+                    # 插值里是代码：递归剥离后原样保留（长度不变），否则 ${a?.b} 会被漏检
+                    k = _find_matching_brace(src, j + 1)
+                    if k == -1:
+                        _blank(buf, j, n)
+                        j = n
+                        break
+                    inner = strip_literals(src[j + 2:k])
+                    buf[j + 2:k] = list(inner)
+                    j = k + 1
+                    continue
+                _blank(buf, j, j + 1)
                 j += 1
-            _blank(buf, i, j)
             i = j
         elif c == "/" and _regex_starts_here(src, i):
             j = i + 1
