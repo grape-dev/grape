@@ -151,3 +151,21 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4444_env_extra_cycle.py \
                             tests/runtime/test_issue_3770_env_extra_plaintext.py
+      - name: Auto-advance rollback / runtime domain routing regression (issue #4375)
+        # PR #2251 第 2 轮复审 Required：本单 20 例新增回归 + 3 条源码棘轮此前只在本机跑过，
+        # CI 里没有对应 pytest step，PR head 也没有 check run——「20 passed」无法在 PR 上复算，
+        # 合入后「回滚只走 runtime 域只读口」「_any_cursor 只认内核 route_of」两条不变量被改坏
+        # 都不会变红（与 #4203/#4248/#3923/#2158/#4295 同一复审判据）。
+        # 同时纳入 4 个拓扑模拟 fixture 补钉 route_of 的既有用例，让「只 patch uses_own_dsn 会
+        # 落回单库分支」这条复审判据在 CI 可复现。两个文件里与本单无关的基线红用例按 node id
+        # 精确排除（#3763 迁移版本号已漂移、ensure_agent_session 增加 PRAGMA 前置查询），
+        # 避免把既有红混进本 gate 而无法区分新增回归。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4375_auto_advance_rollback.py \
+                            tests/runtime/test_3738_meta_upsert_idempotent.py \
+                            tests/kernel/test_s126_credential_usage_log.py \
+                            tests/api/test_issue_3763_autopilot_exec_domain.py::test_mgmt_cross_domain_write_routes_to_runtime_connection \
+                            tests/api/test_runtime_write_primitive.py::test_credential_usage_log_insert_many_empty_is_noop \
+                            tests/api/test_runtime_write_primitive.py::test_credential_usage_log_insert_many_keeps_column_order \
+                            tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_two_step_per_page \
+                            tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_no_rows_is_noop
