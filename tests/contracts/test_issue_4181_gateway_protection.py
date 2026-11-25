@@ -80,6 +80,9 @@ BUSINESS_PATHS = [
     "/api/dashboard/overview",
     "/api/obs/metrics",
     "/api/search?q=issue",
+    "/api/search?q=../etc",                 # query 里的穿越文本不是 path 特征，不得误拦
+    "/api/webhook/gitcode?url=file://x",    # 同理：file:// 仅在 path 段才是扫描特征
+    "/api/search?q=%00",                    # %00 在 query 里由 nginx 处理，不归扫描 map
     "/api/latency",
     "/api/task-logs/1",
     "/api/issue-4181/notes",                 # 路径里出现 issue 号不构成扫描特征
@@ -201,8 +204,9 @@ def test_business_paths_are_not_blocked(rel):
 def test_nul_byte_is_rejected_by_nginx_itself():
     """//etc/passwd%00 不靠 map：nginx 在 URI 解析阶段回 400（真实进程测试覆盖）。"""
     conf = _read(TEMPLATES[1])
-    # %00 仍留在原始串 map 里做纵深防御（配置回退/非标准解析时生效）
-    assert re.search(r'"~?\*?%00"', _map_block(conf, "map $request_uri $grape_scan_raw"))
+    # %00 仍留在原始串 map 里做纵深防御（配置回退/非标准解析时生效）；
+    # 现在只匹配 path 段（^[^?]*），query 里的 %00 不误拦。
+    assert '"~*^[^?]*%00" 1;' in _map_block(conf, "map $request_uri $grape_scan_raw")
 
 
 # --------------------------------------------------------------------------- 真实 nginx
@@ -225,7 +229,14 @@ def _build_prefix(rel, port):
     scanner.log 的真实路径 /var/log/nginx 在 CI/沙箱里不可写（nginx 启动即 [emerg]），
     所以测试把它重定向到 prefix 内——测的是同一行配置的语法与行为，不是路径本身。
     four-process 模板的 443 ssl 需要证书，测试降级为明文端口（TLS 不在本次契约范围）。
+
+    upstream peer 也重写到本用例独占的空端口：模板默认的 38081–38084 在装有本机
+    grape 栈的主机上可能有真实服务应答（如 38083 worker 对 GET 回 405），那样
+    「业务路径透传」就不再必然是 502。改成确定无监听端口，断言与环境无关。
     """
+    dead_port = _free_port()
+    while dead_port == port:
+        dead_port = _free_port()
     tmp = tempfile.mkdtemp(prefix="grape-nginx-4181-")
     inc_dir = os.path.join(tmp, "conf.d")
     os.makedirs(inc_dir, exist_ok=True)
@@ -241,6 +252,8 @@ def _build_prefix(rel, port):
     body = body.replace("listen 443 ssl;", f"listen {port};")
     for listen in ("listen 80;", "listen 38080;"):
         body = body.replace(listen, f"listen {port};")
+    # 只重写 upstream peer（server 127.0.0.1:3808x），listen 已在上面处理。
+    body = re.sub(r"server 127\.0\.0\.1:3808\d\b", f"server 127.0.0.1:{dead_port}", body)
     for sub in ("logs", "tmp"):
         os.makedirs(os.path.join(tmp, sub), exist_ok=True)
     wrapper = f"""

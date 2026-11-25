@@ -101,7 +101,7 @@ fail2ban 模板完成封禁闭环。
 
 - [x] 四份网关配置 `nginx -t` 校验通过（本机 nginx 1.21.5 实测；compose 变体因服务名 upstream
       需 DNS，仅做文本契约断言）；既有测试无回归。
-- [x] 同一 IP 的扫描特征请求返回 444 且不写 `access.log`（不落 Loki）；12 条事故样本实测全拦。
+- [x] 同一 IP 的扫描特征请求返回 444 且不写 `access.log`（不落 Loki）；15 条事故样本（`SCANNER_SAMPLES`）实测全拦。
 - [x] 通用限速：单 IP 20 r/s、burst 40 内正常请求无 429/444；超限返回 429（120 次突发实测 86 个 429）。
 - [x] 业务 404 与探测 4xx 在指标/Loki 可区分（`status=444/429/404` 分线 + path label）。
 - [x] 核心接口（`/api/*`、`/static/*`、`/openapi.json`、`/health`）不被扫描特征误拦（27 条业务路径校验）。
