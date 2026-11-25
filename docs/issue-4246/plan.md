@@ -25,6 +25,12 @@
 - 新增 `tests/mgmt/test_issue_4246_unhosted_repo_parity.py`：四接口未托管 403 / 已托管 200 / 作用域不匹配 403 `scope_mismatch`。
 - 更新 `tests/mgmt/test_repos_session_project_info.py`：会话 token 用例对象登记为已托管仓库。
 
+### 切片 5：复审收敛（PR #2258 R1-R3）
+- `src/domains/mgmt/user/db.py` 新增 `managed_repo_exists_any_ci(candidates)`：候选集 + `LOWER(repo_key)` 大小写不敏感判定，且**不吞异常**（`LockAcquireTimeout` 上抛）。
+- `repo_hosting.is_repo_hosted` 收敛为单一三态入口：候选集走 `repo_key_candidates_ci`（#3397 读取口径）→ `managed_repo_exists_any_ci`；`LockAcquireTimeout` 原样上抛（#4295 → 503 + `Retry-After`），其它查询异常按已托管失败开放。
+- `.github/workflows/lint.yml` 登记本单回归 step（与「测试」段同一命令）。
+- 文档标注错误体信封层（`detail.code`）；`check_repo_access` 文档注明 tk_ 通道不产生 `unhosted`。
+
 ## 验证
-- `python -m pytest tests/mgmt/test_issue_4246_unhosted_repo_parity.py`
+- `python -m pytest tests/mgmt/test_issue_4246_unhosted_repo_parity.py`（15 passed）
 - 回归：project-info 会话、scene_policy、efficiency board、check_repo_access 前缀用例。

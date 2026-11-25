@@ -5934,6 +5934,30 @@ def managed_repo_exists(repo_key: str) -> bool:
         log.warning(f"Managed repo exists check failed: {e}")
         return False
 
+
+def managed_repo_exists_any_ci(repo_keys) -> bool:
+    """候选 repo_keys 中任一已登记即视为「已托管」（大小写不敏感，Issue #4246）。
+
+    与 ``managed_repo_exists`` 的差别是**不吞异常**：``LockAcquireTimeout``（#4295
+    等锁超预算）与查询失败原样上抛，由调用方按三态处理——「本进程繁忙」不得被静默
+    降级成「仓库未托管」（403 unhosted 不可重试，与 503 语义相悖）。
+    大小写不敏感与 ``resolve_repo_key_ci``（#3397 读取侧）同一比对口径：登记写法与
+    请求路径大小写可能不一致（`SongSpace/Flask-Blog` 登记、全小写路径访问）。
+    空候选集恒假（不匹配任何行）。
+    """
+    from src.kernel.repo_key import repo_key_casefold
+    folded = tuple(sorted({f for f in (repo_key_casefold(k) for k in (repo_keys or []) if k)
+                           if f}))
+    if not folded:
+        return False
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            f"SELECT 1 FROM managed_repos WHERE LOWER(repo_key) IN ({','.join('?' * len(folded))}) LIMIT 1",
+            folded)
+        return bool(c.fetchone())
+
+
 def _webhook_url_for_provider(base_url: str, provider: str) -> str:
     """webhook 回调 URL 的平台段由平台卡 webhook_path 决定（数据驱动，无平台字面量）。
 

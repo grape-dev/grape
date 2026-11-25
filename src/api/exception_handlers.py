@@ -19,6 +19,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
+from src.domains.mgmt.repo_hosting import UnhostedRepoError
 from src.kernel.db_lock_metrics import LockAcquireTimeout
 
 _INSTALLED_ATTR = "_grape_exception_handlers_installed"
@@ -78,8 +79,6 @@ def _retry_after_s() -> int:
     except (TypeError, ValueError):
         val = _RETRY_AFTER_DEFAULT_S
     return max(1, val)
-
-from src.domains.mgmt.repo_hosting import UnhostedRepoError
 
 
 def log_api_error(request: Request, exc: BaseException, *, reason: str = "") -> str:

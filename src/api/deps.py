@@ -712,7 +712,9 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     """校验当前用户是否有权访问指定仓库（managed_repos 中存在该仓库）。
     
     用于 dashboard/events/pipeline/agents 等按 repo_key 查询的接口，防止用户访问他人仓库的数据。
-    session_token / api_key 认证方式跳过校验（已由 token 作用域限定）。
+    session_token / api_key 认证方式跳过校验（已由 token 作用域限定）——**该通道不产生
+    `code=unhosted`**：tk_ 的 403 语义由作用域校验（`scope_mismatch` 等）独占，托管判定
+    只作用于 JWT / API-key 用户通道，避免同一次请求出现两个来源的 403 错误码。
     同时检查 gitcode: 和 github: 前缀——前端 URL 不含平台前缀，to_repo_key 默认加 gitcode:，
     但用户可能通过 GitHub OAuth 登录，仓库实际是 github: 前缀。
     """

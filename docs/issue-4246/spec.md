@@ -13,7 +13,8 @@
 - `/api/settings/gitcode-repo/<o>/<r>` 增加托管校验。
 - 抽出统一托管校验 `ensure_repo_hosted` / `is_repo_hosted` 与 `UnhostedRepoError`。
 - dashboard / pipeline 现有 403 路径复用同一错误体。
-- 统一错误体：`{"code":"unhosted","message":"...","repo":"<o/r>","host_required":true}`。
+- 统一错误体：`{"detail": {"code":"unhosted","message":"...","repo":"<o/r>","host_required":true}}`
+  （与 `HTTPException` 的 FastAPI 信封一致，错误码在 `detail` 层；前端按 `body.detail.code` 解析）。
 
 ### Out of Scope
 - 不改托管/解除托管的业务写接口语义。
@@ -35,3 +36,6 @@
 - [x] 会话令牌作用域不匹配仍 403，`code=scope_mismatch`
 - [x] 三种矩阵测试覆盖（未托管 / 已托管 / 作用域不匹配）
 - [x] 相关现有测试通过
+- [x] （复审 R1）登记写法与请求路径大小写不一致的已托管仓仍 200（`repo_key_candidates_ci` + 大小写不敏感判定）
+- [x] （复审 R3）托管判定查询不出时不落到未托管：`LockAcquireTimeout` → 503 + `Retry-After`（#4295），其它查询异常按已托管失败开放
+- [x] （复审 R2）新增回归登记进 `.github/workflows/lint.yml`，CI 可复算用例数

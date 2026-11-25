@@ -12,6 +12,7 @@ from __future__ import annotations
 from fastapi import HTTPException
 
 from src.kernel.config import log
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 
 UNHOSTED_CODE = "unhosted"
 
@@ -47,21 +48,36 @@ class UnhostedRepoError(HTTPException):
         }
 
 
-def is_repo_hosted(owner: str, repo: str = "") -> bool:
-    """仓库是否已托管（managed_repos 全局登记）。
+def _hosting_candidates(repo_key: str) -> "list[str]":
+    """托管判定的候选集：平台前缀候选 + 登记实际大小写候选（#3397 读取侧入口）。
 
-    查询异常按「已托管」失败开放：读接口的兼容优先，避免瞬时 DB 故障把正常仓库
-    误判成未托管而 403。
+    路由只拿到裸 owner/repo，且请求路径可能全小写；裸 ``to_repo_key`` 会按默认
+    ``gitcode:`` 前缀派生、且与登记写法大小写不一致时漏查 → 已托管仓被误判未托管。
+    候选集只负责「把可能命中的键都带上」；大小写不敏感的权威比对在
+    ``managed_repo_exists_any_ci`` 的 ``LOWER(repo_key)`` 一次查询内完成。
+    """
+    from src.kernel.repo_key import repo_key_candidates_ci, to_repo_key
+    return repo_key_candidates_ci(to_repo_key(repo_key))
+
+
+def is_repo_hosted(owner: str, repo: str = "") -> bool:
+    """仓库是否已托管（managed_repos 全局登记，大小写不敏感）。
+
+    三态口径（Issue #4246 复审 R1/R3）：
+    - 登记命中任一候选键 → True（与 ``resolve_repo_key_ci`` 同一大小写不敏感口径）；
+    - 未登记 → False（调用方据此 403 ``unhosted``）；
+    - **判定不出不落到未托管**：``LockAcquireTimeout`` 原样上抛（交 #4295 处理器
+      返回 503 + Retry-After，本进程繁忙可重试），其它查询异常按「已托管」失败开放
+      并告警，保持改动前「不新增 403」的读兼容。
     """
     if not repo and "/" in (owner or ""):
         owner, repo = owner.split("/", 1)
     repo_key = f"{owner}/{repo}" if repo else (owner or "")
     try:
-        from src.domains.mgmt.user.db import (managed_repo_exists,
-                                              resolve_managed_repo_key)
-        # 路由只拿到裸 owner/repo；先按 managed_repos 候选集解析真实平台前缀，
-        # 再走唯一的托管行判定，避免 github/gitee 仓库被误判未托管。
-        return bool(managed_repo_exists(resolve_managed_repo_key(owner, repo)))
+        from src.domains.mgmt.user.db import managed_repo_exists_any_ci
+        return bool(managed_repo_exists_any_ci(_hosting_candidates(repo_key)))
+    except LockAcquireTimeout:
+        raise  # 等锁超预算 ≠ 未托管：不得静默降级成 403 unhosted（#4295 语义分层）
     except Exception as e:  # noqa: BLE001 - 判定不出时保持旧行为（不新增 403）
         log.warning(f"is_repo_hosted: managed_repos probe failed for {repo_key}: {e}")
         return True
