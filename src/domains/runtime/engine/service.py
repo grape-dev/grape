@@ -997,7 +997,9 @@ def _encrypt_env_extra_for_write(env: dict) -> str:
 # Issue #4444：存量明文 env_extra 的周期增量重加密（不再只依赖启动迁移）。
 ENV_EXTRA_REENCRYPT_BATCH_SIZE = 1000
 ENV_EXTRA_REENCRYPT_MAX_BATCHES = 10
-ENV_EXTRA_REENCRYPT_INTERVAL_SEC = 3600
+# 周期间隔单点定义在 scheduler._ENV_EXTRA_REENCRYPT_INTERVAL_SEC（本模块不重复声明，
+# 避免两处常量漂移）；日志/告警保留的失败行 id 上限与 #3770 迁移口径一致。
+_ENV_EXTRA_FAILED_IDS_LOG_LIMIT = 20
 
 # 选行口径与验收 SQL 单一来源：非空且非 enc:v1:（含前导空格等脏值）。
 _ENV_EXTRA_PLAINTEXT_WHERE = (
@@ -1008,14 +1010,21 @@ def _reencrypt_env_extra_batch(*, limit: int = ENV_EXTRA_REENCRYPT_BATCH_SIZE,
                                last_id: str = "") -> dict:
     """加密一批明文 env_extra 行（keyset 分页，失败行保留原值）。
 
-    返回 ``{"rows", "healed", "failed", "failed_ids", "last_id"}``；``rows`` 为本批选中行数
-    （0 表示已无明文行）。写通道统一 ``runtime_agent_tasks_write()``（#3770 QA 锁序口径）。
+    返回 ``{"rows", "healed", "skipped", "failed", "failed_ids", "last_id"}``；``rows``
+    为本批选中行数（0 表示已无明文行）。写通道统一 ``runtime_agent_tasks_write()``
+    （#3770 QA 锁序口径）。
+
+    QA #4444 Required-1：回写必须带原值 CAS（``AND env_extra=?``，读到该行时的原文）——
+    三库拓扑下 sweep 只持 ``owner_lock("runtime")``，与 ``sync_task_session_token`` 的
+    ``db_lock`` + MySQL 命名锁不互斥；无 CAS 时「读旧明文（含旧 token）→ 轮换写入新
+    信封（新 token）→ sweep 用旧快照覆盖」会把 env_extra 回退成已作废凭据。rowcount=0
+    记 ``heal_skipped``（与 ``heal_env_extra_plaintext_row`` 同一不变量口径），不覆盖新值。
     """
     import json as _json
 
     from src.domains.runtime.engine.env_extra_security import (
         encrypt_env_extra, record_env_extra_plaintext, runtime_agent_tasks_write)
-    healed, failed, failed_ids = 0, 0, []
+    healed, skipped, failed, failed_ids = 0, 0, 0, []
     rows: list = []
     with runtime_agent_tasks_write() as db:
         c = db.cursor()
@@ -1029,20 +1038,33 @@ def _reencrypt_env_extra_batch(*, limit: int = ENV_EXTRA_REENCRYPT_BATCH_SIZE,
                 env = _json.loads(raw)
                 if not isinstance(env, dict):
                     raise ValueError("env_extra 不是 JSON 对象")
-                c.execute("UPDATE agent_tasks SET env_extra=? WHERE id=?",
-                          (encrypt_env_extra(env), row_id))
-                healed += 1
-                record_env_extra_plaintext("healed")
+                sealed = encrypt_env_extra(env)
+                # 原值 CAS：读后被别的路径（token 轮换 / 读侧自愈）改写则放弃覆盖。
+                c.execute(
+                    "UPDATE agent_tasks SET env_extra=? WHERE id=? "
+                    "AND env_extra IS NOT NULL AND env_extra<>'' "
+                    "AND env_extra NOT LIKE 'enc:v1:%' AND env_extra=?",
+                    (sealed, row_id, raw))
+                changed = (getattr(c, "rowcount", 0) or 0) > 0
             except Exception:
-                # #3770：保留原值（不置 NULL）+ 计数 + 告警；本轮不再选中该行
+                # #3770：保留原值（不置 NULL）+ 计数 + 告警行 id；本轮不再选中该行
                 failed += 1
                 record_env_extra_plaintext("heal_failed")
-                if len(failed_ids) < 20:
+                if len(failed_ids) < _ENV_EXTRA_FAILED_IDS_LOG_LIMIT:
                     failed_ids.append(str(row_id))
+                continue
+            if changed:
+                healed += 1
+                record_env_extra_plaintext("healed")
+            else:
+                # rowcount=0：行已被并发路径加密/覆盖/删除——不覆盖新值，下周期重读
+                skipped += 1
+                record_env_extra_plaintext("heal_skipped")
         db.commit()
     return {
         "rows": len(rows),
         "healed": healed,
+        "skipped": skipped,
         "failed": failed,
         "failed_ids": failed_ids,
         "last_id": str(rows[-1][0]) if rows else last_id,
@@ -1065,15 +1087,23 @@ def sweep_env_extra_plaintext_rows(
 
     - 单轮最多 ``max_batches × batch_size`` 行，避免一次扫描压垮 DB；
     - 加密失败行保留原值，下一周期重试；``remaining`` 反映尚未收敛的行数；
+    - QA #4444 Required-2：失败行 id 汇总（≤``_ENV_EXTRA_FAILED_IDS_LOG_LIMIT``）写入
+      ``[4444-sweep]`` 日志——告警 ``GrapeEnvExtraPlaintextRows`` 指引值班按该日志定位行，
+      只累加计数会让「密钥缺失/脏值」导致的永久失败行没有处置入口；
     - Gauge ``grape_env_extra_plaintext_rows_remaining`` 归零即「1 小时增量为 0」的收敛判据。
     """
-    healed, failed, batches = 0, 0, 0
+    healed, skipped, failed, batches = 0, 0, 0, 0
+    failed_ids: list[str] = []
     last_id = ""
     for _ in range(max(1, int(max_batches))):
         batch = _reencrypt_env_extra_batch(limit=batch_size, last_id=last_id)
         batches += 1
         healed += batch["healed"]
+        skipped += batch.get("skipped", 0)
         failed += batch["failed"]
+        for _fid in batch["failed_ids"]:
+            if len(failed_ids) < _ENV_EXTRA_FAILED_IDS_LOG_LIMIT:
+                failed_ids.append(_fid)
         if not batch["rows"]:
             break
         last_id = batch["last_id"]
@@ -1083,11 +1113,15 @@ def sweep_env_extra_plaintext_rows(
         set_env_extra_plaintext_rows(remaining)
     except Exception as _obs_e:  # noqa: BLE001 - 观测失败不拖垮修复
         log.debug(f"sweep_env_extra_plaintext_rows: 指标刷新失败: {_obs_e}")
-    if healed or failed or remaining:
-        log.info(f"[4444-sweep] env_extra re-encrypt: healed={healed} kept_failed={failed} "
-                 f"batches={batches} remaining={remaining}")
-    return {"batches": batches, "healed": healed, "failed": failed,
-            "remaining": remaining}
+    if healed or skipped or failed or remaining:
+        log.info(f"[4444-sweep] env_extra re-encrypt: healed={healed} heal_skipped={skipped} "
+                 f"kept_failed={failed} batches={batches} remaining={remaining} "
+                 f"failed_rows={failed_ids}")
+    if failed:
+        log.warning(f"[4444-sweep] env_extra 加密失败 {failed} 行，已保留原值（未置 NULL）: "
+                    f"rows={failed_ids} —— 需人工介入（密钥/脏值），修好后下周期自动重试")
+    return {"batches": batches, "healed": healed, "skipped": skipped, "failed": failed,
+            "failed_ids": failed_ids, "remaining": remaining}
 
 
 def _fn_migrate_env_extra_encryption() -> None:
@@ -1119,7 +1153,7 @@ def _fn_migrate_env_extra_encryption() -> None:
         done += batch["healed"]
         failures += batch["failed"]
         for _fid in batch["failed_ids"]:
-            if len(failed_ids) < 20:
+            if len(failed_ids) < _ENV_EXTRA_FAILED_IDS_LOG_LIMIT:
                 failed_ids.append(_fid)
         batches += 1
         last_id = batch["last_id"]

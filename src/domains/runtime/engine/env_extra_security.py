@@ -15,7 +15,9 @@ M1-c（Issue #3770，存量明文行收口）：
 - 读侧命中明文行**就地自愈**（重新加密后条件 UPDATE 回写：`AND env_extra NOT LIKE 'enc:v1:%'`
   + 原值 CAS `AND env_extra=?`，保证幂等/并发安全——不覆盖已加密行、不用旧快照覆盖并发新值）；
   自愈失败或不可自愈（无行 id / 无 runtime 库）才告警；
-- 告警按 `(host, 行类型)` 节流——每进程每小时 ≤1 条，超限只计数；计数器
+- 告警按 `(host, 行类型, 行 id)` 节流（#4444 起细到行）——同一行每进程每小时 ≤1 条；
+  另设每 `(host, 行类型)` 每小时 ≤`PLAINTEXT_ALERT_MAX_PER_HOST_KIND` 条的聚合上限，
+  节流表按窗口淘汰 + LRU 上界（`PLAINTEXT_ALERT_MAX_KEYS`），超限只计数；计数器
   `grape_env_extra_plaintext_rows_total{outcome}` 承担「不再刷屏但仍可见」；
 - outcome 口径（QA #3770 审查）：`healed` 仅在 UPDATE 真正改行（rowcount>0）时计；
   rowcount=0（已被并发加密/删除/覆盖）计 `heal_skipped`；`report` 策略与无行 id 的读点
@@ -122,8 +124,17 @@ PLAINTEXT_POLICIES = ("heal", "report")
 # 明文行支持的「行类型」（当前仅 agent_tasks.env_extra）
 PLAINTEXT_ROW_KINDS = ("agent_tasks",)
 
-_plaintext_alert_at: dict = {}      # (host, kind) → 上次告警时间戳
+_plaintext_alert_at: dict = {}      # (host, kind, row|*) → 上次告警时间戳
 _plaintext_alert_lock = threading.Lock()
+
+# 节流表上界（进程级）：长跑进程按明文行数会无界增长，故插入时先淘汰窗口外 key，
+# 仍超上界再按最旧时间戳淘汰（LRU 上界）。
+PLAINTEXT_ALERT_MAX_KEYS = 4096
+# 每 (host, 行类型) 每窗口的告警总量上限——行级粒度把「1 条/小时」放大为 N 条/小时，
+# 保留一条聚合总量上限，避免整表明文时刷屏。
+PLAINTEXT_ALERT_MAX_PER_HOST_KIND = 20
+
+_plaintext_alert_budget: dict = {}   # (host, kind) → [窗口内已发出告警的时间戳]
 
 
 def _alert_host() -> str:
@@ -139,6 +150,30 @@ def reset_plaintext_alert_throttle() -> None:
     """清空节流状态（测试 seam / 进程内告警重置）。"""
     with _plaintext_alert_lock:
         _plaintext_alert_at.clear()
+        _plaintext_alert_budget.clear()
+
+
+def _prune_plaintext_alert_at(now: float) -> None:
+    """淘汰窗口外 key；仍超上界时按最旧时间戳淘汰（调用方持 ``_plaintext_alert_lock``）。
+
+    Minor #4444：节流粒度细化到行后 key 数随明文行数增长，无淘汰 = 长跑进程内存无界
+    增长；这里在每次插入前收敛窗口，再按 LRU 上界裁到 ``PLAINTEXT_ALERT_MAX_KEYS``。
+    """
+    for _k in [k for k, ts in _plaintext_alert_at.items()
+               if now - ts >= PLAINTEXT_ALERT_INTERVAL_SEC]:
+        _plaintext_alert_at.pop(_k, None)
+    overflow = len(_plaintext_alert_at) - PLAINTEXT_ALERT_MAX_KEYS + 1
+    if overflow > 0:
+        for _k, _ in sorted(_plaintext_alert_at.items(), key=lambda kv: kv[1])[:overflow]:
+            _plaintext_alert_at.pop(_k, None)
+
+
+def _plaintext_alert_budget_allows(host: str, kind: str, now: float) -> bool:
+    """每 (host, 行类型) 每窗口的告警总量上限（调用方持 ``_plaintext_alert_lock``）。"""
+    window = [ts for ts in _plaintext_alert_budget.get((host, kind), ())
+              if now - ts < PLAINTEXT_ALERT_INTERVAL_SEC]
+    _plaintext_alert_budget[(host, kind)] = window
+    return len(window) < PLAINTEXT_ALERT_MAX_PER_HOST_KIND
 
 
 def _plaintext_alert_allowed(host: str, kind: str, row_id: str = "",
@@ -147,6 +182,8 @@ def _plaintext_alert_allowed(host: str, kind: str, row_id: str = "",
 
     Issue #4444：节流粒度细到行——同一任务（行 id）每小时最多 1 条 WARNING，
     不同任务/主机各自可观测；无行 id 的读点仍按 `*` 聚合（保持既有行为）。
+    Minor #4444：行级粒度把告警量从「1 条/小时」放大到 N 条/小时，故叠加
+    ``PLAINTEXT_ALERT_MAX_PER_HOST_KIND`` 聚合上限，并对节流表做窗口淘汰 + LRU 上界。
     """
     ts = time.time() if now is None else now
     key = (host, kind, row_id or "*")
@@ -154,7 +191,11 @@ def _plaintext_alert_allowed(host: str, kind: str, row_id: str = "",
         last = _plaintext_alert_at.get(key)
         if last is not None and ts - last < PLAINTEXT_ALERT_INTERVAL_SEC:
             return False
+        if not _plaintext_alert_budget_allows(host, kind, ts):
+            return False
+        _prune_plaintext_alert_at(ts)
         _plaintext_alert_at[key] = ts
+        _plaintext_alert_budget.setdefault((host, kind), []).append(ts)
         return True
 
 
