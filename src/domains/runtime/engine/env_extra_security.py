@@ -49,6 +49,17 @@ from src.kernel.scene_custom_env import is_secret_name
 # 加密信封前缀（区别于明文 JSON 与 credential_crypto 裸密文）
 ENVELOPE_PREFIX = "enc:v1:"
 
+# 读侧解密结果码（Issue #4368：区分「解不开」与「本来未配置」）
+# - ""                             ：成功（或明文行解析成功）
+# - ENV_EXTRA_NOT_CONFIGURED       ：该任务本来就没有 env_extra（不是故障）
+# - ENV_EXTRA_KEY_UNKNOWN           ：信封 kid 不在本进程密钥环（读写侧密钥环不一致）
+# - ENV_EXTRA_DECRYPT_FAILED        ：kid 在环内但密文损坏/认证失败
+# - ENV_EXTRA_CRYPTO_UNAVAILABLE    ：本进程缺 cryptography 库，无法解密
+ENV_EXTRA_NOT_CONFIGURED = "ENV_EXTRA_NOT_CONFIGURED"
+ENV_EXTRA_KEY_UNKNOWN = "ENV_EXTRA_KEY_UNKNOWN"
+ENV_EXTRA_DECRYPT_FAILED = "ENV_EXTRA_DECRYPT_FAILED"
+ENV_EXTRA_CRYPTO_UNAVAILABLE = "ENV_EXTRA_CRYPTO_UNAVAILABLE"
+
 # 机器级静态 OV conf 路径（C2：共享引擎全任务共用一个 OV 账号）
 _STATIC_OV_CONF_SUBPATH = os.path.join(".openviking", "ovcli.conf")
 
@@ -223,19 +234,27 @@ def record_env_extra_plaintext(outcome: str) -> None:
 
 # ---------- M2（#4367 C）：信封解密失败可观测（诊断槽 + 计数） ----------
 
-# 解密失败 code 口径：
+# 解密失败 code 口径（#4367 C 计数器 / agent_tasks.errors.error_code 取值，**小写 snake**）：
 # - env_extra_unknown_kid：信封 kid 不在本进程密钥环（生产事故主体是写入侧误发的
 #   kid=dev 公开常量信封——配了真实 credential_keys 的执行侧永远解不开）；
 # - env_extra_decrypt_failed：其余解密失败（密文损坏/cryptography 缺失/密钥拒发）。
+# ⚠️ 与上方 #4368 读侧 status（大写 ENV_EXTRA_* 取值）是两套口径：常量名不得复用
+# （同名重新赋值会让 status 被诊断 code 覆盖），映射见 ENV_EXTRA_DIAG_CODE_BY_STATUS。
 ENV_EXTRA_UNKNOWN_KID = "env_extra_unknown_kid"
-ENV_EXTRA_DECRYPT_FAILED = "env_extra_decrypt_failed"
+ENV_EXTRA_DIAG_DECRYPT_FAILED = "env_extra_decrypt_failed"
+
+ENV_EXTRA_DIAG_CODE_BY_STATUS = {
+    ENV_EXTRA_KEY_UNKNOWN: ENV_EXTRA_UNKNOWN_KID,
+    ENV_EXTRA_DECRYPT_FAILED: ENV_EXTRA_DIAG_DECRYPT_FAILED,
+    ENV_EXTRA_CRYPTO_UNAVAILABLE: ENV_EXTRA_DIAG_DECRYPT_FAILED,
+}
 
 _DECRYPT_DIAG_MESSAGES = {
     ENV_EXTRA_UNKNOWN_KID: (
         "env_extra envelope sealed with a kid missing from this process's key ring "
         "(often the public built-in dev key); task continues with an empty env — "
         "re-issue credentials and fix the writer's configs/security.json (Issue #4367)"),
-    ENV_EXTRA_DECRYPT_FAILED: (
+    ENV_EXTRA_DIAG_DECRYPT_FAILED: (
         "env_extra envelope failed to decrypt; task continues with an empty env — "
         "re-issue credentials (Issue #4367)"),
 }
@@ -298,10 +317,26 @@ def _persist_env_extra_decrypt_diag(task_id: str, code: str, kid: str,
         log.debug(f"env_extra 解密失败诊断槽写入失败（task={task_id} code={code}）: {_diag_e}")
 
 
-def _report_decrypt_failure(code: str, kid: str, *, task_id: str, error: Exception) -> None:
-    """解密失败统一观测（#4367 C）：WARNING（既有检索词不变）+ 计数 + 诊断槽。"""
+def _report_decrypt_failure(code: str, kid: str, *, task_id: str, error: Exception,
+                            status: str = "", row_kind: str = "agent_tasks",
+                            credential_id=None) -> None:
+    """解密失败统一观测（#4367 C 计数 + 诊断槽；#4368 结构化 WARNING）。
+
+    一次失败只落**一条** WARNING：保留既有检索词（前缀「env_extra 解密失败（按空 env
+    处理，任务凭据需重新下发）」+ 异常文案「credential key unknown for kid=」），再补
+    ``status/task_id/credential_id/host/kind/kid/code``——27 条/h 的事故可按行定位来源；
+    同时递增 ``grape_env_extra_decrypt_failures_total{code,kid}`` 并写
+    ``agent_tasks.errors`` 诊断槽（嵌套持 db_lock 时跳过写）。绝不输出密文或明文。
+    """
     _record_decrypt_failure(code, kid)
-    log.warning(f"env_extra 解密失败（按空 env 处理，任务凭据需重新下发）: {error}")
+    log.warning(
+        "env_extra 解密失败（按空 env 处理，任务凭据需重新下发）: %s "
+        "status=%s task_id=%s credential_id=%s host=%s kind=%s kid=%s code=%s —— "
+        "kid 不在本进程密钥环时请统一 4 主控+worker 的 credential_keys（同一 kid 集合）；"
+        "生产写路径已拒绝 dev 信封",
+        error, status or "-", task_id or "-",
+        credential_id if credential_id is not None else "-",
+        _decrypt_alert_host(), row_kind or "agent_tasks", kid or "-", code)
     if task_id and not _nested_under_process_db_lock():
         _persist_env_extra_decrypt_diag(task_id, code, kid, reason=str(error))
 
@@ -471,8 +506,67 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
     return env
 
 
+def _decrypt_alert_host() -> str:
+    """读侧告警里的进程身份（多主控/worker 可区分），失败回落 unknown。"""
+    try:
+        from src.kernel.host_identity import engine_host
+        return engine_host() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def decrypt_env_extra_with_status(raw, *, task_id: str = "", row_kind: str = "agent_tasks",
+                                  plaintext_policy: str = "heal",
+                                  agent_type: str = "", credential_id=None) -> tuple[dict, str]:
+    """env_extra 回读（带原因码，Issue #4368）：返回 ``(env, status)``。
+
+    status ∈ 见 `ENV_EXTRA_*` 常量；``decrypt_env_extra`` 委托本函数并只返回 env，
+    既有调用点契约不变。参数含义同 ``decrypt_env_extra``；``agent_type`` 为告警归属
+    （#4444，只进日志不进指标标签）；``credential_id`` 仅用于告警定位
+    （任务 runtime 的宿主凭据 id，未知传 None）。
+    """
+    if isinstance(raw, dict):
+        return raw, ""
+    if not isinstance(raw, str) or not raw:
+        return {}, ENV_EXTRA_NOT_CONFIGURED
+    if not raw.startswith(ENVELOPE_PREFIX):
+        return _handle_plaintext_row(raw, task_id=task_id, row_kind=row_kind,
+                                     plaintext_policy=plaintext_policy,
+                                     agent_type=agent_type), ""
+    text = raw[len(ENVELOPE_PREFIX):]
+    if text.lstrip().startswith("{"):
+        # 开发模式（无 cryptography 库）信封内为明文 JSON（credential_crypto 降级）
+        return _parse_env_json(text), ""
+    from src.domains.mgmt.auth.credential_crypto import UnknownKeyError, decrypt
+    kid = text.split(":", 1)[0] if ":" in text else ""
+    try:
+        return _parse_env_json(decrypt(text)), ""
+    except UnknownKeyError as e:
+        _report_decrypt_failure(ENV_EXTRA_UNKNOWN_KID, getattr(e, "kid", "") or kid,
+                                task_id=task_id, error=e,
+                                status=ENV_EXTRA_KEY_UNKNOWN, row_kind=row_kind,
+                                credential_id=credential_id)
+        return {}, ENV_EXTRA_KEY_UNKNOWN
+    except RuntimeError as e:
+        _report_decrypt_failure(ENV_EXTRA_DIAG_DECRYPT_FAILED, kid, task_id=task_id, error=e,
+                                status=ENV_EXTRA_CRYPTO_UNAVAILABLE, row_kind=row_kind,
+                                credential_id=credential_id)
+        return {}, ENV_EXTRA_CRYPTO_UNAVAILABLE
+    except Exception as e:
+        # Issue #4367 C：计数器让「env 被清空」可告警（deploy/alerts.yml
+        # GrapeEnvExtraDecryptFailing），agent_tasks.errors 诊断槽记录 kid
+        # （code=env_extra_decrypt_failed），供任务详情/追溯按行定位。
+        # Issue #4368：同一处 WARNING 补齐 status/task_id/credential_id/host/kid。
+        _kid = getattr(e, "kid", "") or kid
+        _report_decrypt_failure(ENV_EXTRA_DIAG_DECRYPT_FAILED, _kid, task_id=task_id, error=e,
+                                status=ENV_EXTRA_DECRYPT_FAILED, row_kind=row_kind,
+                                credential_id=credential_id)
+        return {}, ENV_EXTRA_DECRYPT_FAILED
+
+
 def decrypt_env_extra(raw, *, task_id: str = "", row_kind: str = "agent_tasks",
-                      plaintext_policy: str = "heal", agent_type: str = "") -> dict:
+                      plaintext_policy: str = "heal",
+                      agent_type: str = "", credential_id=None) -> dict:
     """env_extra 回读：enc:v1 信封解密；存量明文 JSON 按策略自愈/告警；坏值 → {}。
 
     参数（#3770 新增，默认值保持旧调用点行为不变）：
@@ -480,32 +574,12 @@ def decrypt_env_extra(raw, *, task_id: str = "", row_kind: str = "agent_tasks",
     - ``row_kind``：行类型（节流维度，当前仅 ``agent_tasks``）；
     - ``plaintext_policy``：见 ``PLAINTEXT_POLICIES``；
     - ``agent_type``：告警归属（#4444），只进日志不进指标标签。
+
+    Issue #4368：解密失败在 WARNING 中带 status/task_id/credential_id/host/kid；
+    需要区分「解不开」与「未配置」时改用 ``decrypt_env_extra_with_status``。
     """
-    if isinstance(raw, dict):
-        return raw
-    if not isinstance(raw, str) or not raw:
-        return {}
-    if not raw.startswith(ENVELOPE_PREFIX):
-        return _handle_plaintext_row(raw, task_id=task_id, row_kind=row_kind,
-                                     plaintext_policy=plaintext_policy,
-                                     agent_type=agent_type)
-    text = raw[len(ENVELOPE_PREFIX):]
-    if text.lstrip().startswith("{"):
-        # 开发模式（无 cryptography 库）信封内为明文 JSON（credential_crypto 降级）
-        return _parse_env_json(text)
-    from src.domains.mgmt.auth.credential_crypto import UnknownKeyError, decrypt
-    try:
-        return _parse_env_json(decrypt(text))
-    except Exception as e:
-        # Issue #4367 C：不再只是一条 WARNING + 空 env 静默降级——计数器让
-        # 「env 被清空」可告警（deploy/alerts.yml GrapeEnvExtraDecryptFailing），
-        # agent_tasks.errors 诊断槽记录 kid（结构化 code=env_extra_unknown_kid），
-        # 供任务详情/追溯按行定位「哪条信封解不开、为什么」。
-        _kid = getattr(e, "kid", "") or ""
-        if not _kid:
-            # 非 UnknownKeyError（密文损坏/库缺失等）异常不带 kid——从信封体补齐，
-            # 保证计数器与诊断槽的 kid 维度一致可聚合。
-            _kid = text.split(":", 1)[0]
-        _code = ENV_EXTRA_UNKNOWN_KID if isinstance(e, UnknownKeyError) else ENV_EXTRA_DECRYPT_FAILED
-        _report_decrypt_failure(_code, _kid, task_id=task_id, error=e)
-        return {}
+    env, _status = decrypt_env_extra_with_status(
+        raw, task_id=task_id, row_kind=row_kind,
+        plaintext_policy=plaintext_policy, agent_type=agent_type,
+        credential_id=credential_id)
+    return env

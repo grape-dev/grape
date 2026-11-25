@@ -2633,9 +2633,12 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
     # Issue #3770（QA 审查 Optional）：env_extra 不再原样返回——信封行返回的是密文
     # （接管重建实际已失效），明文行则把凭据直接给到 API。改走 decrypt_env_extra：
     # 两种形态都还原为明文 JSON 串（类型不变，契约无感），顺带对存量明文行就地自愈。
+    env_extra_error = ""
     try:
-        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
-        _env_ctx = decrypt_env_extra(env_extra, task_id=task_id)
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
+        _cred_id = service.runtime_credential_id(runtime_id)
+        _env_ctx, env_extra_error = decrypt_env_extra_with_status(
+            env_extra, task_id=task_id, credential_id=_cred_id)
         env_extra = json.dumps(_env_ctx if isinstance(_env_ctx, dict) else {},
                                ensure_ascii=False)
     except Exception as _env_e:
@@ -2648,6 +2651,7 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
         "skill": skill or "",
         "prompt": prompt or "",
         "env_extra": env_extra or "{}",
+        "env_extra_error": env_extra_error,
         "cwd": cwd or "",
         "runtime_id": runtime_id or 0,
         "repo_key": task_repo_key or "",

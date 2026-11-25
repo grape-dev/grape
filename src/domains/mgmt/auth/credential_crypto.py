@@ -18,6 +18,42 @@ _current_key_id: str = ""
 _loaded = False
 _load_lock = threading.Lock()
 
+# 内置开发常量密钥的 kid（公开常量；生产环境禁止用它签发信封）
+DEV_KID = "dev"
+
+# 启动自检声明的跨进程统一历史 kid 集合（可选，逗号分隔；未设置时只做本进程环自检）
+REQUIRED_KIDS_ENV = "GRAPE_REQUIRED_CREDENTIAL_KIDS"
+
+
+def _parse_keyring(raw: str) -> tuple[dict[str, bytes], list[str], list[str]]:
+    """解析 `kid1:key1,kid2:key2` 配置。
+
+    返回 `(parsed, ordered, invalid)`：parsed 为 kid→32 字节密钥，ordered 保留配置顺序，
+    invalid 为无法解析/长度非 32 字节的 kid 列表（用于启动自检告警，不静默跳过）。
+    """
+    parsed: dict[str, bytes] = {}
+    ordered: list[str] = []
+    invalid: list[str] = []
+    for pair in (raw or "").split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        if ":" not in pair:
+            invalid.append(pair)
+            continue
+        kid, key_b64 = pair.split(":", 1)
+        try:
+            key = base64.b64decode(key_b64)
+        except Exception:
+            invalid.append(kid or pair)
+            continue
+        if len(key) != 32:
+            invalid.append(kid or pair)
+            continue
+        parsed[kid] = key
+        ordered.append(kid)
+    return parsed, ordered, invalid
+
 
 def _load_keys():
     """从 security_config 加载密钥，格式：kid1:key1,kid2:key2
@@ -27,6 +63,9 @@ def _load_keys():
        首个读到空配置的进程会永久写 dev 信封，且再也解不开 cred1，直到重启）；
     2. 生产环境密钥环只剩内置 dev 常量时直接抛错——那是公开常量，
        写出的信封在配了 credential_keys 的 worker 侧解不开，属于静默数据损坏。
+
+    Issue #4368：生产环境即使配置里同时含 `dev` 与真实密钥，也**不选 dev 作为当前签发
+    kid**（仍保留在环中用于解历史信封）；配置中无法解析的 kid 逐项告警。
     """
     global _loaded, _current_key_id
     if _loaded:
@@ -36,24 +75,17 @@ def _load_keys():
         if _loaded:
             return
 
-        from src.kernel.security_config import forbid_dev_envelope_reason, get_credential_keys
+        from src.kernel.security_config import (
+            forbid_dev_envelope_reason, get_credential_keys, is_production)
         raw = get_credential_keys()
 
-        parsed: dict[str, bytes] = {}
-        first_kid = ""
-        for pair in raw.split(","):
-            pair = pair.strip()
-            if not pair or ":" not in pair:
-                continue
-            kid, key_b64 = pair.split(":", 1)
-            try:
-                key = base64.b64decode(key_b64)
-                if len(key) == 32:
-                    parsed[kid] = key
-                    if not first_kid:
-                        first_kid = kid
-            except Exception:
-                log.warning(f"Invalid credential key for kid={kid}, skip")
+        parsed, ordered, invalid = _parse_keyring(raw)
+        if invalid:
+            log.warning(
+                "credential_keys: %d 个 kid 项无法解析已跳过 kids=%s —— "
+                "存在历史信封依赖这些 kid 时读侧会解不开（unknown key），"
+                "请检查 configs/security.json 的 credential_keys 格式 kid:base64-32B",
+                len(invalid), ",".join(invalid))
 
         if not parsed:
             # 不 latch：允许下次调用重试（security_config._load 失败也不缓存了）
@@ -65,8 +97,10 @@ def _load_keys():
         # Issue #4367 B：生产拒 dev 条件从 is_production() 扩展为禁令（判据叠加：
         # 目标库 DSN/env 命中 prod、进程在 prod 主机同样算）——即使 security.json
         # 缺失/误配让 is_production() 恒 False，连着生产库的进程也不得签发 dev 信封。
+        # Issue #4368：签发 kid 的选择同样按生产判据跳过 dev（见下方 _current_key_id）。
         _forbidden = forbid_dev_envelope_reason()
-        if _forbidden and set(parsed) == {"dev"}:
+        prod = is_production()
+        if _forbidden and set(parsed) == {DEV_KID}:
             raise RuntimeError(
                 "refusing built-in 'dev' credential key in production（公开常量，等价明文存凭据）"
                 f"：生产判据命中：{_forbidden}。请在 configs/security.json 配置真实 "
@@ -75,7 +109,9 @@ def _load_keys():
 
         _keys.update(parsed)
         if not _current_key_id:
-            _current_key_id = first_kid
+            # Issue #4368：生产写侧禁止以 dev 签发——配置同时含 dev 与真实 kid 时跳过 dev。
+            candidates = [k for k in ordered if not (prod and k == DEV_KID)]
+            _current_key_id = (candidates or ordered)[0]
         _loaded = True
 
 
@@ -91,6 +127,70 @@ def _get_key_by_id(key_id: str) -> bytes | None:
     """按 key_id 查找密钥（用于解密旧密钥加密的数据）。"""
     _load_keys()
     return _keys.get(key_id)
+
+
+def keyring_kids() -> list[str]:
+    """当前进程已加载的 kid 列表（诊断/启动自检用，按配置顺序）。"""
+    _load_keys()
+    return list(_keys)
+
+
+def audit_keyring(required_kids: list[str] | None = None) -> dict:
+    """启动自检（Issue #4368）：返回密钥环快照并告警不可用/缺失的 kid。
+
+    - 配置中无法解析的 kid 项 → `invalid`（`_load_keys` 已逐项 WARNING）；
+    - `required_kids`（缺省读环境变量 ``GRAPE_REQUIRED_CREDENTIAL_KIDS``，逗号分隔）
+      不在本进程环中 → `missing`，WARNING 列出缺失列表——多主控/worker 的 kid 集合
+      不一致时在启动期可见，而不是等任务 env 被按空处理；
+    - 生产环境环中含 `dev` 时 ERROR 提示（`_load_keys` 只拒绝「仅 dev」，
+      同时含真实密钥时 dev 仍可用于解历史信封，但不得再签发——见 `_load_keys` 选择逻辑）。
+
+    本函数不改变执行语义（仅告警）；密钥环为空/生产仅 dev 时 `_load_keys` 的异常
+    由调用方捕获，这里不重复抛错。
+    """
+    from src.kernel.security_config import get_credential_keys, is_production
+    try:
+        raw = get_credential_keys()
+    except RuntimeError as e:
+        return {"kids": [], "current": "", "has_dev": False,
+                "invalid": [], "missing": [], "error": str(e)}
+    _parsed, _ordered, invalid = _parse_keyring(raw)
+    try:
+        _load_keys()
+    except RuntimeError as e:
+        return {"kids": [], "current": "", "has_dev": False,
+                "invalid": invalid, "missing": [], "error": str(e)}
+    kids = list(_keys)
+    if required_kids is None:
+        required_kids = [x.strip() for x in
+                         (os.environ.get(REQUIRED_KIDS_ENV) or "").split(",") if x.strip()]
+    missing = [k for k in required_kids if k not in _keys]
+    has_dev = DEV_KID in _keys
+    result = {
+        "kids": kids,
+        "current": _current_key_id,
+        "has_dev": has_dev,
+        "invalid": invalid,
+        "missing": missing,
+        "error": "",
+    }
+    if missing:
+        try:
+            from src.kernel.host_identity import engine_host
+            host = engine_host() or "unknown"
+        except Exception:
+            host = "unknown"
+        log.warning(
+            "credential keyring missing historical kids=%s (local kids=%s current=%s host=%s) —— "
+            "多主控/worker 的 credential_keys 必须同一 kid 集合；缺失 kid 的信封在读写侧会"
+            "解不开（任务 env 按空处理）。请统一 configs/security.json 的 credential_keys",
+            ",".join(missing), ",".join(kids) or "-", _current_key_id or "-", host)
+    if is_production() and has_dev:
+        log.error(
+            "credential keyring still contains built-in 'dev' kid in production（公开常量）。"
+            "当前签发 kid=%s，不会再签发 dev 信封；存量 dev 信封请按 issue-4367 重加密迁移。",
+            _current_key_id or "-")
+    return result
 
 
 def encrypt(plaintext: str) -> str:
@@ -136,9 +236,10 @@ def encrypt(plaintext: str) -> str:
         return plaintext
 
     kid, key = _get_current_key()
-    if _forbidden and kid == "dev":
-        # 密钥环显式配置了 dev kid（或混配环 dev 排首）时同样拒发——
-        # 「当前签发密钥」就是信封 kid，此处是 dev 信封落库前的最后闸口。
+    # Issue #4368：生产写侧兜底拒绝 dev 信封（正常路径已在 _load_keys 选择非 dev kid）。
+    # Issue #4367 B：判据从 is_production() 扩展为禁令（目标库 DSN/env/主机命中即算），
+    # 此处是 dev 信封落库前的最后闸口；环内仍有真实 kid 时 _load_keys 已改选，不会走到这里。
+    if _forbidden and kid == DEV_KID:
         raise RuntimeError(
             "refusing to seal credentials with the built-in 'dev' key while dev-envelope "
             f"issuance is forbidden (production signals: {_forbidden}): the sealed rows "

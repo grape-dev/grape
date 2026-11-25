@@ -3817,7 +3817,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     env = {}
     try:
         from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
-        env = decrypt_env_extra(task.get("env_extra"))  # enc:v1 信封解密（#2423）
+        env = decrypt_env_extra(task.get("env_extra"), task_id=str(task.get("id") or tid),
+                                credential_id=task.get("credential_id"))  # enc:v1 信封解密（#2423/#4368）
     except Exception:
         pass
     # Fetch latest env (AK/SK) from server DB — overrides stale snapshot

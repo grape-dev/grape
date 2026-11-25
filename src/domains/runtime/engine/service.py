@@ -2822,11 +2822,16 @@ def get_task(task_id) -> dict | None:
     # 其 db_lock 段内调用本函数，此时 heal 检测到嵌套持锁会降级为 report_only（不自愈），
     # 避免自愈 commit 提前提交 claim 未完成的事务。
     try:
-        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
         if isinstance(_t.get("env_extra"), str) and _t["env_extra"]:
-            _t["env_extra"] = decrypt_env_extra(
+            _cred_id = runtime_credential_id(_t.get("runtime_id"))
+            _t["env_extra"], _env_err = decrypt_env_extra_with_status(
                 _t["env_extra"], task_id=_t.get("id") or task_id,
-                agent_type=_t.get("agent_type") or "")
+                agent_type=_t.get("agent_type") or "",
+                credential_id=_cred_id)
+            if _env_err:
+                # Issue #4368：读侧「解不开」与「未配置」可分辨——坏信封在出参留原因码
+                _t["env_extra_error"] = _env_err
     except Exception:
         pass
     return _t
