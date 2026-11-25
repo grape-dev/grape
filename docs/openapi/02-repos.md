@@ -92,6 +92,11 @@
 上游 VCS 已不存在的孤儿仓库卡被熔断（`vcs_missing`）后，仓库内逐 issue 读不再打上游。
 重绑 provider 或确认上游已恢复后调用本端点清除台账，下一次读自动重新探测。
 
+**口径（QA 复审 Optional）**：`vcs_missing` = **平台仓储读凭据在该仓库上读不到**，不等于
+「仓库已从上游删除」——私有仓/机器人被移出协作者时上游 `/repos/{owner}/{repo}` 同样返 404。
+出现熔断先核对机器人在该仓的可见性（协作者/组织成员），再决定是否 `reset`：凭据修好后
+`reset` 即恢复；仓库确已删除则保持熔断（熔断期逐 issue 读 0 上游请求）。
+
 | Path | `{owner}` `{repo}` |
 | 出参 | `{"repo_key", "before": {"vcs_status", "vcs_missing_since", "vcs_last_error_code"}, "after": {"vcs_status", "vcs_fail_count"}, "message"}` |
 | 返回 | 200（幂等）；403 无仓库权限 |

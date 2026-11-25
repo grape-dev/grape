@@ -4,7 +4,7 @@
 |---|------|------|------|
 | T1 | 窗口日志去重原语（kernel） | done | `src/kernel/log_dedupe.py`；`tests/kernel/test_issue_3759_log_dedupe.py`（8 例） |
 | T2 | 永久失败判定 + 退避档位 | done | `is_permanent_status` / `backoff_seconds`；`TestClassification`（14 参数化例） |
-| T3 | 仓库级存在性探测 + 台账列 + 幂等迁移 | done | `probe_repo`；`migrations/repo_vcs_health_columns.py`（`202611250005`，原 202611250001 撞号已 renumber） |
+| T3 | 仓库级存在性探测 + 台账列 + 幂等迁移 | done | `probe_repo`；`migrations/repo_vcs_health_columns.py`（`202611250005`，基线 #4262 renumber 后分配，`db_setup.py` 字面量登记） |
 | T4 | 熔断判定与短路（`_vcs_get_issue` / `issues get` 路由） | done | `TestProbeAndFuse` / `TestReadPathShortCircuit` |
 | T5 | 自动恢复 + 运维 reset 入口 + 列表字段 | done | `note_recovery` / `POST vcs-health/reset` / `/managed` 的 `vcs_*` |
 | T6 | `_vcs_req` 与 `api_client` 日志降噪 | done | `TestUpstreamReqDedupe`（含 429 不标 permanent 与状态码透传回归） |
@@ -14,6 +14,9 @@
 | T10 | 复审 Required 2：`allow_read` 原子占位 + 60s 租约 + unknown 保留熔断 | done | `TestProbeRelease`（4 例） |
 | T11 | 复审 Optional：`note_recovery` 缓存优先、记账节流单锁、api_client 折叠用例、契约 `change_reason` 列明吸收的漂移 | done | `TestRecoveryCache` / `TestApiClientLogDedupe`；两份 baseline `change_reason` |
 | T12 | 复审 Nit：`_VCS_HEALTH_COLUMNS` 私有化；reset 写语义下沉 mgmt | done | `test_ops_reset_clears_ledger_through_mgmt`；`tests/kernel/test_gsb_route.py` |
+| T13 | 二轮复审 Required 1：rebase 基线尖端 + 迁移 renumber 到未占用的 `202611250003` + `db_setup.py` 字面量登记（守卫可见） | done | `test_migration_registered_literally_and_uniquely`；`MIGRATION["version"]` 断言 |
+| T14 | 二轮复审 Required 2：`_vcs_get_issue` 凭据解析/客户端构建放回 try，异常降级 `unknown`（不抛异常契约） | done | `test_s28_credential_resolution_error_degrades_to_unknown` |
+| T15 | 二轮复审 Optional：熔断口径写入端点文档/plan；`note_caller_error` 日志窗口聚合 | done | `docs/openapi/02-repos.md`、`help/api/02-repos.md`；`TestCallerErrorLogDedupe`（2 例） |
 
 ## 回归命令
 

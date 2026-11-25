@@ -29,8 +29,8 @@
 | `src/domains/runtime/pipeline/event_pipeline.py` | 修改 | `_vcs_get_issue` 熔断短路；404/401/403 落台账；成功清熔断 |
 | `src/domains/mgmt/public/__init__.py` | 修改 | 新增 `get_repo_vcs_health` / `set_repo_vcs_health`（列白名单 + 单库拓扑回落） |
 | `src/domains/mgmt/user/db.py` | 修改 | 新装库 DDL 带 8 列；`get_managed_repos` 暴露 `vcs_*` 字段 |
-| `src/domains/mgmt/migrations/repo_vcs_health_columns.py` | 新增 | 迁移 `202611250005`（原 202611250001 撞号已 renumber）：存量库幂等补 8 列 + 后置校验 |
-| `src/api/db_setup.py` | 修改 | 注册迁移（只接线，实现住 mgmt 域） |
+| `src/domains/mgmt/migrations/repo_vcs_health_columns.py` | 新增 | 迁移 `202611250005`（基线 #4262 renumber 后分配；存量库幂等补 8 列 + 后置校验）|
+| `src/api/db_setup.py` | 修改 | 注册迁移（只接线，实现住 mgmt 域；version/name/kind 用**字面量**登记）|
 | `src/domains/mgmt/routes/repos.py` | 修改 | `/managed` 暴露 `vcs_missing` 等字段；新增 `POST /{o}/{r}/vcs-health/reset` |
 | `src/kernel/gsb/route_config.py` | 修改 | 登记两个新 public 原语（PUBLIC_PRIMITIVES） |
 
@@ -47,6 +47,10 @@
 | 探测不确定 | 熔断 / 不熔断 | **不熔断（fail-open）** | 401/403 可能只是 token 局部失效，误熔断会伤健康仓库 |
 | 日志去重 | 永久抑制 / 窗口 | **固定窗口 + 滚动汇总** | 永久抑制会把「反复失败」静默掉 |
 | 线程安全 | 无锁 / 单锁 | **单锁 + 惰性单例** | 读路径 8 并发复核会同时打同一 key |
+| 迁移登记形式 | `register_migration(**_MIGRATION)` / 字面量 | **字面量** | 静态唯一性/格式守卫只解析字面量与模块级字符串常量，`**_M` 对守卫不可见 → 撞号无法在 CI 暴露（复审 Required 1） |
+| 迁移取号 | 按本地最大号 +1 / 先 rebase 后核对基线尖端 | **先 rebase 到基线尖端再取号** | 本 PR 第一版取 `202611250001` 时基线尖端已被 #3877 占用，且 `202611250002` 又被 #4339 占用 → 顺延到 `202611250003` |
+| 读路径凭据异常 | 裸抛 / 降级 unknown | **降级 unknown（fail-open）+ WARNING** | `_vcs_get_issue` 的对外契约是「不抛异常」，调用方无 try 包裹（复审 Required 2） |
+| 调用方错误日志 | 逐请求 info / 窗口聚合 | **窗口聚合（复用 `WindowDeduper`）** | 轮询不存在 issue 时 info 逐请求增长，抵掉本 Issue 的降噪收益（复审 Optional） |
 
 ## 4. 风险与缓解
 
@@ -59,6 +63,9 @@
 | 跨域写失败 | `cross_write` 幂等意图 + lib 失败回落；写失败降级为进程内状态，不改变读路径 404/403 契约 |
 | MySQL 补列默认值坑 | 8 列全部 `VARCHAR(255)/INTEGER NOT NULL DEFAULT`，`allow_copy=True` + `raise_on_guard=True` + 后置校验（不盖章即重试） |
 | 熔断误伤批量删除复核（`_confirm_missing`） | 该路径复用 `fetch_issue_via_vcs`，熔断期返回 `missing` 与「仓库已不存在」事实一致 |
+| 迁移与基线撞号（并入即启动期 ERROR、DDL 不执行） | 取号前先 rebase 到基线尖端并以 `db_setup.py` 的 `version="..."` 字面量全集核对；登记一律字面量，让 `tests/api/test_migration_track_guard.py` 能在 CI 判红 |
+| 熔断被误读成「仓库已删」 | 运维口径与端点文档写明：`vcs_missing` = 平台仓储凭据读不到该仓库，私有仓/机器人失可见性同样 404；先核对可见性再 `reset`（复审 Optional） |
+| 凭据刷新异常打穿读路径 | `_vcs_get_issue` 的凭据解析/客户端构建包在 try 内，异常降级 `unknown` + WARNING，调用方拿到空串而非 5xx（复审 Required 2） |
 
 ## 5. 运维操作
 
