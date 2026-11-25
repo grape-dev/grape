@@ -11,3 +11,6 @@
 - [x] R2-3 统一闸门生效面与账本扫描事件族（PR_EVENT_TYPES + a2a_event）
 - [x] R2-4 evt 去重留痕改 list（JSON 可序列化）
 - [x] R2-5 补并发/非 opened-updated 事件族测试
+- [x] R3-1 条件窃取期望值改取账本登记的 claim_token（payload 落库），修复终态重试并发双派发（QA 第二轮复审 Required）
+- [x] R3-2 fail-closed：守卫 token 与登记不一致 / 旧登记无 token 均不窃取，skip 留痕 status=in_flight
+- [x] R3-3 补测：并发 in-flight 窃取拦截、无 token 旧登记 fail-closed、孤儿守卫窗口内拦截+过期自愈

@@ -211,8 +211,13 @@ class TestPRReviewDedupeUnit:
         _clean()
 
     def _seed_registered_event(self, key, status="pending", age_clause="datetime('now')",
-                               skill="qa-cli", event_type="a2a_event", agent_type="qa"):
-        """age_clause 为 SQLite 时间表达式（内插，测试内控），如 datetime('now','-1 hour')。"""
+                               skill="qa-cli", event_type="a2a_event", agent_type="qa",
+                               claim_token=""):
+        """age_clause 为 SQLite 时间表达式（内插，测试内控），如 datetime('now','-1 hour')。
+        claim_token 随 payload 落库（生产由闸门登记），终态重试据此做条件窃取。"""
+        _payload = {"_pr_review_dedupe_keys": {skill: key}}
+        if claim_token:
+            _payload["_pr_review_dedupe_claim_token"] = claim_token
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -221,7 +226,7 @@ class TestPRReviewDedupeUnit:
                 f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,{age_clause})",
                 (_REPO, "#pr_88_scene-A", event_type, "a2a", agent_type, "PR 订阅 QA: scene-A",
                  "grape_bot", "PR 订阅并行: scene=scene-A → qa",
-                 json.dumps({"_pr_review_dedupe_keys": {skill: key}}),
+                 json.dumps(_payload),
                  status, "", "scene-A", "pull_request"))
             seq = c.lastrowid
             db.commit()
@@ -384,14 +389,74 @@ class TestPRReviewDedupeUnit:
         assert len(out1b) == 1, "同一事件的自身登记应放行（不重复留痕）"
 
     def test_failed_event_steals_stale_guard(self):
-        """既有登记为 failed 终态：条件窃取旧守卫，允许立即重派（失败重试口径）。"""
+        """既有登记为 failed 终态：按登记事件记录的旧 token 条件窃取守卫，允许立即重派。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         from src.api.event_store import claim_pr_review_dedupe_guard
         key = ep._pr_review_dedupe_key(_REPO, 88, "sha-fail", "qa-cli")
-        self._seed_registered_event(key, status="failed")
+        self._seed_registered_event(key, status="failed", claim_token="old-token")
         old = claim_pr_review_dedupe_guard(_REPO, key, 600, "old-token")
         assert old.get("claimed")
         evt = self._evt("sha-fail")
         out = ep._gate_pr_review_matches(_REPO, evt, "pull_request_opened",
                                          [("scene-A", "qa-cli", [], "", [])])
         assert len(out) == 1, "failed 登记应允许窃取守卫后重派"
+        # 守卫已被本次重派抢占为新 token；claim_token 已随 payload 登记
+        assert evt["payload"]["_pr_review_dedupe_claim_token"] == \
+            evt["_pr_review_dedupe_claim_token"]
+
+    def test_failed_registration_guard_reclaimed_skips(self):
+        """QA 第三轮 Required：failed 登记 + 守卫已被**另一 token** 抢占（并发
+        in-flight、事件尚未落库）→ 第二个闸门必须 skip，不得窃走守卫双派发。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        from src.api.event_store import claim_pr_review_dedupe_guard
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-fail2", "qa-cli")
+        # 既有 failed 登记（记录旧 token T1）
+        self._seed_registered_event(key, status="failed", claim_token="T1")
+        # W2 已抢到守卫（新 token T2），但其派发事件尚未落库
+        w2 = claim_pr_review_dedupe_guard(_REPO, key, 600, "T2")
+        assert w2.get("claimed")
+        # W3 终态重试：账本只有 T1 登记 → 期望 T1 ≠ 当前守卫 T2 → 不得窃取
+        evt = self._evt("sha-fail2")
+        out = ep._gate_pr_review_matches(_REPO, evt, "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == [], "守卫已被并发 in-flight 抢占时必须 skip，不得无条件窃取"
+        detail = _skips()[-1][1]
+        assert "reason=duplicate_pr_head" in detail and "status=in_flight" in detail, detail
+        # 守卫仍归 W2（T2），未被 W3 窃走
+        from src.api.event_store import find_pr_review_dedupe_guard
+        assert find_pr_review_dedupe_guard(_REPO, key).get("claim_token") == "T2"
+
+    def test_failed_registration_without_token_fails_closed(self):
+        """升级前落库的终态登记无 claim_token 记录：不窃取守卫（fail-closed，
+        窗口后自愈），避免对旧事件退回「读当前守卫行」的无条件窃取。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        from src.api.event_store import claim_pr_review_dedupe_guard
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-legacy", "qa-cli")
+        self._seed_registered_event(key, status="failed")  # 无 token 字段
+        claim_pr_review_dedupe_guard(_REPO, key, 600, "legacy-guard-token")
+        out = ep._gate_pr_review_matches(_REPO, self._evt("sha-legacy"), "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == [], "无登记 token 的终态登记不得窃取守卫"
+        assert "status=in_flight" in _skips()[-1][1]
+
+    def test_orphan_guard_blocks_then_self_heals_after_window(self):
+        """孤儿守卫（闸门抢到守卫后异常、事件未落库）：窗口内 fail-closed 拦截
+        并留痕，窗口过后守卫过期自愈、允许重派（QA 第三轮判断项补测）。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        from src.api.event_store import claim_pr_review_dedupe_guard
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-orphan", "qa-cli")
+        # 模拟：闸门抢到守卫后主路由前异常 → 无账本登记，守卫成孤儿
+        assert claim_pr_review_dedupe_guard(_REPO, key, 600, "orphan-token").get("claimed")
+        out = ep._gate_pr_review_matches(_REPO, self._evt("sha-orphan"), "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == [], "孤儿守卫窗口内应拦截（并发同键口径）"
+        assert "status=in_flight" in _skips()[-1][1]
+        # 窗口过后：claim 前先删过期守卫 → 自愈允许重派
+        with db_lock:
+            db.cursor().execute(
+                "UPDATE grape_t_pr_review_dedupe_guard SET created_at=datetime('now','-20 minutes') "
+                "WHERE repo_key=? AND dedupe_key=?", (_REPO, key))
+            db.commit()
+        out2 = ep._gate_pr_review_matches(_REPO, self._evt("sha-orphan"), "pull_request_opened",
+                                          [("scene-A", "qa-cli", [], "", [])])
+        assert len(out2) == 1, "窗口过后孤儿守卫应自愈放行"

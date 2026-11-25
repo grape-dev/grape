@@ -48,3 +48,18 @@ skip detail 字段齐全；无 head_sha 行为不变（回归）；既有 multis
 - evt 内去重留痕改为 list（不再放 set），避免 evt 浅拷贝进事件 JSON 时的序列化风险。
 - 测试新增：LIKE `_`/`%` 不误命中、note_hook_pr/pull_request_review 族命中、守卫唯一抢占、
   并发 in-flight 第二事件拦截、failed 登记窃取守卫重派。
+
+### 审查修复轮（Round 3，QA 第二轮复审遗留 Required）
+- 条件窃取期望值改为「账本登记记录」：claim_token 随派发事件 payload 落库
+  （`_pr_review_dedupe_claim_token`）；终态重试用登记事件记录的旧 token 作
+  expected，**禁止读当前守卫行**——SELECT 与 UPDATE 同锁恒相等，旧实现
+  「读守卫行→传 expected」等于无条件窃取：W2 抢到守卫但事件未落库时，W3
+  读到 W2 新 token 仍能窃走 → 两方都派发。
+- 当前守卫 token ≠ 登记记录 = 并发 in-flight → 不窃取，claim 失败走 skip 留痕
+  （status=in_flight）；登记无 token（升级前旧事件）同样不窃取（fail-closed，
+  窗口后自愈）。`claim_pr_review_dedupe_guard` 的 expected_created_at 留空
+  （token 已精确）。
+- 孤儿守卫（抢到守卫后主路由前异常）：补测锁定行为——窗口内 fail-closed 拦截
+  并留痕，窗口过后 claim 前先删过期守卫行自愈放行。
+- 测试新增：failed 登记+守卫被另一 token 抢占 → 第二闸门必 skip；无 token
+  旧登记 fail-closed；孤儿守卫拦截+窗口自愈。

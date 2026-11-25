@@ -2775,9 +2775,13 @@ def claim_pr_review_dedupe_guard(repo_key: str, dedupe_key: str, window_seconds:
     - claimed=False：窗口内已有其他事件的抢占（in-flight 或活跃），按去重命中处理，
       hit_* 回显守卫行信息（事件 seq 由调用方的事件账本扫描补足）。
 
-    expected_claim_token/expected_created_at：仅当调用方已确认该键的既有事件均为可重派
-    终态（failed/cancelled/timeout）时传入，用于「条件窃取」过期/失败守卫——UPDATE
-    以旧 token+created_at 为条件，避免误抢并发新事件的合法抢占。窗口外守卫先删后插。
+    expected_claim_token：仅当调用方已确认该键的既有事件均为可重派终态
+    （failed/cancelled/timeout）时传入，用于「条件窃取」过期/失败守卫——UPDATE
+    以旧 token 为条件，避免误抢并发新事件的合法抢占。期望值必须取自账本里登记
+    事件记录的旧 claim_token（payload `_pr_review_dedupe_claim_token`），禁止读
+    当前守卫行：SELECT 与 UPDATE 同锁恒相等会让条件窃取退化为无条件窃取
+    （Issue #4385 QA 第三轮 Required）。expected_created_at 留空（token 已精确）。
+    窗口外守卫先删后插。
     fail-open：键不全/窗口关闭/异常均放行，去重是优化项不得阻断派发。
     """
     _allow = {"claimed": True, "own": True, "hit_seq": 0, "hit_created_at": "",
