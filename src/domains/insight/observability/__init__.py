@@ -120,10 +120,17 @@ from src.kernel.cascade_converge_metrics import install as _install_cascade_conv
 # db_lock 的等待/持锁直方图与持有者 gauge（owner = 归一化请求路径）。
 # 与 lock_instrument 的慢锁计数器互补：这里看「等了多久、谁在持」，那里看「临界区在哪」。
 from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
+# Issue #4413：OBS 操作失败/时延指标（grape_obs_op_failures_total{op,status,kind} /
+# grape_obs_op_duration_seconds{op}）。此前 OBS 403/5xx 只有一条无结构化字段的 WARNING，
+# /metrics 上没有任何 OBS 失败序列，32 分钟无人定位；收集器定义在 kernel，这里注册进
+# 本模块 registry，5 分钟失败率告警（deploy/alerts.yml GrapeObsOpFailureRateHigh）以此为源。
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
 _install_db_lock_metrics(registry)
+from src.kernel.obs_metrics import install as _install_obs_metrics
+
+_install_obs_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的
 # 启动降级变成可巡检指标；未安装前 record 是 no-op。
 _install_startup_metrics(registry)
