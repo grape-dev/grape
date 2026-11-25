@@ -28,7 +28,6 @@ from src.kernel.config import log
 from src.domains.runtime.engine.takeover_window import (
     HOLD_RUNNING_GUIDANCE,
     HOLD_RUNNING_REASON,
-    TERMINAL_EVENT_STATUSES,
     WINDOW_PASSED_REASON,
 )
 
@@ -37,11 +36,6 @@ TERMINAL_PR_MARKER = "needs-human-terminal"
 CONFLICT_SCOPE_INTERSECT = "intersect"
 MANUAL_ISSUE_STATUS = PAUSED_ISSUE_STATUSES[0]
 TERMINAL_SKIP_REASON = "needs_human_terminal"
-
-
-def is_terminal_event_status(status) -> bool:
-    """事件状态是否已终态（窗口已过，不允许再接管/重派）。"""
-    return str(status or "").strip().lower() in TERMINAL_EVENT_STATUSES
 
 
 def window_passed_response(agent_name: str, *, event_status: str = "",

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair
@@ -25,7 +25,9 @@ from src.kernel.owner_db import db_pair
 db, db_lock = db_pair("runtime")
 
 PLACEHOLDER_EVENT_TYPE = "__takeover_placeholder__"
-TAKEOVER_PLACEHOLDER_POOL_SOURCE = "auto"
+# 独立来源标记：不复用 engine_select.POOL_SOURCE_AUTO，避免 placeholder 混入
+# _check_stale_queued_tasks 的 auto→degraded 放行分支（清空白名单后被任意引擎认领）。
+TAKEOVER_PLACEHOLDER_POOL_SOURCE = "takeover"
 
 ALLOW_QUEUE_ENV = "GRAPE_ALLOW_QUEUE_TAKEOVER"
 HOLD_WINDOW_ENV = "GRAPE_TAKEOVER_HOLD_WINDOW_SECONDS"
@@ -35,11 +37,10 @@ HOLD_WINDOW_MIN_SECONDS = 10
 WINDOW_PASSED_REASON = "window_passed"
 HOLD_RUNNING_REASON = "hold_running"
 
-# 事件终态（不再允许任何接管/重复派发）
-TERMINAL_EVENT_STATUSES = (
-    "completed", "failed", "cancelled", "timeout",
-    "skipped_takeover", "superseded",
-)
+# 事件终态（不再允许任何接管/重复派发）。
+# 口径对齐 src/api/pipeline_constants.REPLAY_BLOCKING_EVENT_STATUSES：
+# 仅 completed/cancelled 不可重放；failed/timeout 保持既有失败重试语义。
+TERMINAL_EVENT_STATUSES = ("completed", "cancelled")
 # placeholder 视为仍占用节点的活跃态
 PLACEHOLDER_ACTIVE_STATUSES = ("running", "dispatched", "pending_self_report")
 
@@ -93,25 +94,6 @@ def normalize_engine_ids(raw) -> list[int]:
         if num and num not in out:
             out.append(num)
     return out
-
-
-def local_engine_ids() -> list[int]:
-    """本机 direct 引擎（credential_id=0 + global + online）。
-
-    与 local_claimer._local_direct_engine_ids 同口径；此处独立查询，避免
-    takeover_window → local_claimer → service → takeover_window 的模块环。
-    """
-    try:
-        with db_lock:
-            c = db.cursor()
-            rows = c.execute(
-                "SELECT id FROM agent_runtimes "
-                "WHERE status='online' AND credential_id=0 AND scope='global'"
-            ).fetchall()
-        return [int(r[0]) for r in rows if r and r[0]]
-    except Exception as exc:  # noqa: BLE001 - 发现失败不得阻断主链路
-        log.warning(f"takeover_window: local engine discovery failed: {exc}")
-        return []
 
 
 def directed_local_engine(node_engine_ids, local_ids) -> int:
@@ -208,6 +190,25 @@ def placeholder_expired(row: dict, window_seconds: int | None = None,
     return (current - created).total_seconds() >= window
 
 
+_CANCEL_PLACEHOLDER_SQL = (
+    "UPDATE agent_tasks SET status='cancelled', result_text=?, completed_at=? "
+    "WHERE id=? AND status='queued' AND event_type=?"
+)
+
+
+def cancel_placeholder_with_cursor(cursor, task_id: str,
+                                   reason: str = WINDOW_PASSED_REASON) -> bool:
+    """在调用方事务内原子清理 placeholder（CAS），返回是否由本次调用完成。
+
+    单源 SQL：service 认领事务与 takeover_window 自带连接共用，避免两处漂移。
+    """
+    cursor.execute(
+        _CANCEL_PLACEHOLDER_SQL,
+        (str(reason or WINDOW_PASSED_REASON)[:200],
+         _utc_now().isoformat(), task_id, PLACEHOLDER_EVENT_TYPE))
+    return bool(cursor.rowcount)
+
+
 def mark_placeholder_cancelled(task_id: str, reason: str = WINDOW_PASSED_REASON) -> bool:
     """原子清理过期/不可接管的 placeholder；返回是否由本次调用完成 CAS。"""
     if not task_id:
@@ -215,12 +216,7 @@ def mark_placeholder_cancelled(task_id: str, reason: str = WINDOW_PASSED_REASON)
     try:
         with db_lock:
             c = db.cursor()
-            c.execute(
-                "UPDATE agent_tasks SET status='cancelled', result_text=?, completed_at=? "
-                "WHERE id=? AND status='queued' AND event_type=?",
-                (str(reason or WINDOW_PASSED_REASON)[:200],
-                 _utc_now().isoformat(), task_id, PLACEHOLDER_EVENT_TYPE))
-            changed = bool(c.rowcount)
+            changed = cancel_placeholder_with_cursor(c, task_id, reason)
             db.commit()
         if changed:
             log.info(f"takeover_window: placeholder cancelled task={task_id} reason={reason}")
@@ -234,27 +230,25 @@ def mark_placeholder_cancelled(task_id: str, reason: str = WINDOW_PASSED_REASON)
         return False
 
 
-def mark_placeholder_claimed(task_id: str) -> None:
-    """认领成功后留痕（best-effort，不改状态——状态由 claim 的原子 UPDATE 负责）。"""
-    if not task_id:
-        return
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "UPDATE agent_tasks SET result_text=? "
-                "WHERE id=? AND event_type=? AND status='running'",
-                ("takeover claimed", task_id, PLACEHOLDER_EVENT_TYPE))
-            db.commit()
-    except Exception as exc:  # noqa: BLE001
-        log.debug(f"takeover_window: mark claimed failed task={task_id}: {exc}")
+def _reload_placeholder(repo_key: str, event_seq: int, agent_type: str,
+                        task_id: str) -> dict | None:
+    for row in find_placeholders(repo_key, event_seq, agent_type):
+        if str(row.get("id") or "") == str(task_id or ""):
+            return row
+    return None
 
 
 def _has_competing_placeholder(rows: list[dict], task_id: str) -> bool:
+    """同事件是否存在「更早的非 cancelled 占位」。
+
+    ``rows`` 已按 created_at/id 升序：只看排在自身之前的行——更早的占位无论
+    queued/running/completed 都视为已占用节点。这样即便创建端并发落了重复占位，
+    后建者永远无法认领（首个占位完成后也不会被第二个重复执行），先到先得。
+    """
     for row in rows:
         if str(row.get("id") or "") == str(task_id or ""):
-            continue
-        if str(row.get("status") or "").strip().lower() in PLACEHOLDER_ACTIVE_STATUSES:
+            return False
+        if str(row.get("status") or "").strip().lower() != "cancelled":
             return True
     return False
 
@@ -276,7 +270,11 @@ def placeholder_claimable(row: dict, *, allow_queue: bool,
         return False, "allow_queue_off"
     agent_type = str(row.get("agent_type") or "").strip()
     stage = str(current_stage or "").strip()
-    if stage and agent_type and stage != agent_type:
+    # current stage 不可判定（无 issue 卡片 / 读取失败返回空串）→ fail-closed，
+    # 拒绝接管，避免跨 stage 或过期占位被认领。
+    if not stage or not agent_type:
+        return False, "stage_unknown"
+    if stage != agent_type:
         return False, "stage_advanced"
     if placeholder_expired(row, window_seconds, now=now):
         if cancel_expired:
@@ -289,30 +287,30 @@ def placeholder_claimable(row: dict, *, allow_queue: bool,
     return True, ""
 
 
-def _hold_result(row: dict, window_seconds: int, action: str = "held") -> dict:
-    created = _parse_dt((row or {}).get("created_at"))
-    expires = ""
-    if created is not None:
-        expires = (created.replace(microsecond=0)
-                   + _delta(window_seconds)).isoformat()
-    return {
+def hold_response(repo_key: str, event_seq: int, issue_id, agent_type: str,
+                  placeholder_task_id: str, runtime_id: int, *,
+                  window_seconds: int | None = None, created_at=None,
+                  action: str = "held", notice: str = "") -> dict:
+    """统一构造 held 响应（pre-dispatch hold 与 placeholder 新建共用）。
+
+    ``created_at`` 为空时以当前时间计算 hold_until；窗口起点取 placeholder.created_at。
+    """
+    window = hold_window_seconds(window_seconds)
+    created = _parse_dt(created_at) or _utc_now()
+    expires = (created.replace(microsecond=0) + timedelta(seconds=window)).isoformat()
+    payload = {
         "action": action,
         "status": "held",
         "reason": "pre_dispatch_window",
-        "active_key": active_key(str(row.get("repo_key") or ""),
-                                 str(row.get("issue_id") or ""),
-                                 str(row.get("agent_type") or ""),
-                                 int(row.get("event_seq") or 0)),
-        "placeholder_task_id": str(row.get("id") or ""),
-        "window_seconds": window_seconds,
+        "active_key": active_key(repo_key, issue_id, agent_type, event_seq),
+        "placeholder_task_id": str(placeholder_task_id or ""),
+        "window_seconds": window,
         "hold_until": expires,
-        "runtime_id": int(row.get("runtime_id") or 0),
+        "runtime_id": int(runtime_id or 0),
     }
-
-
-def _delta(seconds: int):
-    from datetime import timedelta
-    return timedelta(seconds=int(seconds or 0))
+    if notice:
+        payload["notice"] = notice
+    return payload
 
 
 def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
@@ -324,8 +322,8 @@ def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
     返回 action：
     - ``proceed``：不 hold，按原路径派发；
     - ``needs_hold``：需要调用方创建 placeholder；
-    - ``held`` / ``already_held``：窗口内已 hold（幂等）；
-    - ``hold_running``：同节点已有接管任务在跑；
+    - ``already_held``：窗口内已有 queued placeholder（幂等，不重复创建）；
+    - ``hold_running``：同节点已有接管任务在跑（含过期清理 CAS 落败于 claim）；
     - ``window_passed``：节点已终态，窗口已过，不再派发。
     """
     if not allow_queue_enabled(allow_queue):
@@ -358,10 +356,34 @@ def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
             if str(row.get("status") or "").strip().lower() != "queued":
                 continue
             if placeholder_expired(row, window, now=now):
-                mark_placeholder_cancelled(str(row.get("id") or ""), WINDOW_PASSED_REASON)
+                _tid = str(row.get("id") or "")
+                if mark_placeholder_cancelled(_tid, WINDOW_PASSED_REASON):
+                    return {"action": "proceed", "reason": WINDOW_PASSED_REASON,
+                            "window_seconds": window}
+                # CAS 落败：可能是并发清理已完成（cancelled）→ 仍可放行；也可能是
+                # claimer 已抢先 queued→running → 必须 hold_running，否则占位执行 +
+                # 云端派发会形成双通道。
+                _latest = _reload_placeholder(
+                    str(row.get("repo_key") or ""), int(row.get("event_seq") or 0),
+                    str(row.get("agent_type") or ""), _tid)
+                if str((_latest or {}).get("status") or "").strip().lower() in PLACEHOLDER_ACTIVE_STATUSES:
+                    return {
+                        "action": HOLD_RUNNING_REASON,
+                        "status": "held",
+                        "reason": HOLD_RUNNING_REASON,
+                        "active_key": active_key_value,
+                        "placeholder_task_id": _tid,
+                        "window_seconds": window,
+                        "guidance": HOLD_RUNNING_GUIDANCE,
+                    }
                 return {"action": "proceed", "reason": WINDOW_PASSED_REASON,
                         "window_seconds": window}
-            return _hold_result(row, window, action="already_held")
+            return hold_response(
+                str(row.get("repo_key") or ""), int(row.get("event_seq") or 0),
+                str(row.get("issue_id") or ""), str(row.get("agent_type") or ""),
+                str(row.get("id") or ""), int(row.get("runtime_id") or 0),
+                window_seconds=window, created_at=row.get("created_at"),
+                action="already_held")
         # 存在已终态占位（cancelled/failed）→ 窗口已过，不再新建，按原路径派发。
         return {"action": "proceed", "reason": WINDOW_PASSED_REASON,
                 "window_seconds": window}
@@ -376,21 +398,3 @@ def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
     }
 
 
-def hold_created(repo_key: str, event_seq: int, issue_id, agent_type: str,
-                 placeholder_task_id: str, runtime_id: int,
-                 window_seconds: int | None = None) -> dict:
-    """placeholder 创建成功后的 held 响应（含预派发通知字段）。"""
-    window = hold_window_seconds(window_seconds)
-    from datetime import timedelta
-    expires = (_utc_now().replace(microsecond=0) + timedelta(seconds=window)).isoformat()
-    return {
-        "action": "held",
-        "status": "held",
-        "reason": "pre_dispatch_window",
-        "active_key": active_key(repo_key, issue_id, agent_type, event_seq),
-        "placeholder_task_id": str(placeholder_task_id or ""),
-        "window_seconds": window,
-        "hold_until": expires,
-        "runtime_id": int(runtime_id or 0),
-        "notice": "pre-dispatch hold created for local bound engine takeover",
-    }

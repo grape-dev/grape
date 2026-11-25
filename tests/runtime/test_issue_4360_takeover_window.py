@@ -340,6 +340,112 @@ def test_run_a2a_dispatch_hold_creates_placeholder(memdb, monkeypatch):
     assert json.loads(created.get("placeholder_engine_ids")) == [1]
 
 
+def test_terminal_events_align_with_replay_blocking(monkeypatch):
+    from src.api.pipeline_constants import REPLAY_BLOCKING_EVENT_STATUSES
+
+    assert tw.TERMINAL_EVENT_STATUSES == REPLAY_BLOCKING_EVENT_STATUSES
+    assert "failed" not in tw.TERMINAL_EVENT_STATUSES
+    assert "timeout" not in tw.TERMINAL_EVENT_STATUSES
+
+
+def test_failed_event_keeps_retry_semantics(memdb):
+    _event(memdb, 301, "failed")
+    plan = tw.pre_dispatch_plan(
+        "gitcode:o/r", 301, "#4360", "coding", [1], [1], allow_queue=True)
+    assert plan["action"] == "needs_hold"
+
+
+def test_stage_unknown_fails_closed(memdb, monkeypatch):
+    _engine(memdb)
+    tid = _placeholder(memdb)
+    monkeypatch.setattr(service, "_current_stage_for_claim",
+                        lambda repo_key, issue_id: "")
+    assert service.claim_by_tag("coding", 1, allow_queue=True) is None
+    assert _status(memdb, tid) == "queued"
+
+
+def test_expired_cas_lost_to_claim_returns_hold_running(memdb, monkeypatch):
+    _event(memdb, 101, "running")
+    tid = _placeholder(memdb, created_at=_now_iso(-3600))
+
+    def _claim_wins(task_id, reason=tw.WINDOW_PASSED_REASON):
+        memdb.execute("UPDATE agent_tasks SET status='running' WHERE id=?", (task_id,))
+        memdb.commit()
+        return False
+
+    monkeypatch.setattr(tw, "mark_placeholder_cancelled", _claim_wins)
+    plan = tw.pre_dispatch_plan(
+        "gitcode:o/r", 101, "#4360", "coding", [1], [1], allow_queue=True)
+    assert plan["action"] == tw.HOLD_RUNNING_REASON
+    assert plan["placeholder_task_id"] == tid
+
+
+def test_expired_cas_lost_to_concurrent_cleanup_proceeds(memdb, monkeypatch):
+    _event(memdb, 102, "running")
+    tid = _placeholder(memdb, tid="t_ph_102", seq=102, created_at=_now_iso(-3600))
+
+    def _other_cleanup_wins(task_id, reason=tw.WINDOW_PASSED_REASON):
+        memdb.execute("UPDATE agent_tasks SET status='cancelled' WHERE id=?", (task_id,))
+        memdb.commit()
+        return False
+
+    monkeypatch.setattr(tw, "mark_placeholder_cancelled", _other_cleanup_wins)
+    plan = tw.pre_dispatch_plan(
+        "gitcode:o/r", 102, "#4360", "coding", [1], [1], allow_queue=True)
+    assert plan["action"] == "proceed"
+    assert plan["reason"] == tw.WINDOW_PASSED_REASON
+    assert _status(memdb, tid) == "cancelled"
+
+
+def test_newer_placeholder_blocked_after_first_completed(memdb):
+    _engine(memdb)
+    _placeholder(memdb, tid="t_ph_old", seq=103, status="completed",
+                 created_at=_now_iso(-120))
+    tid_new = _placeholder(memdb, tid="t_ph_new", seq=103, status="queued",
+                           created_at=_now_iso(-10))
+    assert service.claim_by_tag("coding", 1, allow_queue=True) is None
+    assert _status(memdb, tid_new) == "queued"
+
+
+def test_claimer_allow_queue_reads_env(monkeypatch):
+    from src.domains.runtime.engine import local_claimer as _lc
+
+    monkeypatch.delenv(tw.ALLOW_QUEUE_ENV, raising=False)
+    assert _lc._claimer_allow_queue() is False
+    monkeypatch.setenv(tw.ALLOW_QUEUE_ENV, "1")
+    assert _lc._claimer_allow_queue() is True
+    monkeypatch.setenv(tw.ALLOW_QUEUE_ENV, "0")
+    assert _lc._claimer_allow_queue() is False
+
+
+def test_placeholder_enqueue_is_idempotent(memdb, monkeypatch):
+    import src.domains.runtime.storage as _storage
+
+    monkeypatch.setattr(_storage, "get_storage", lambda: None)
+    monkeypatch.setattr(service, "_collect_server_env", lambda *a, **k: {})
+    monkeypatch.setattr(service, "issue_and_inject_session_token", lambda *a, **k: "")
+    monkeypatch.setattr(service, "_runtime_timeout_env_kv", lambda: {})
+    monkeypatch.setattr(service, "acquire_repo_dispatch_lease", lambda repo: ("", 0.0))
+    from src.domains.runtime.engine.session_tmpdir import inject_session_tmpdir_env
+    monkeypatch.setattr("src.domains.runtime.engine.session_tmpdir.inject_session_tmpdir_env",
+                        lambda *a, **k: None)
+    kwargs = dict(
+        agent_session_id="sess-4360", runtime_id=0, prompt="p", cwd=".",
+        event_seq=105, issue_id="#4360", repo_key="gitcode:o/r", agent_type="coding",
+        event_type=tw.PLACEHOLDER_EVENT_TYPE, pool_tag="coding",
+        pool_agent_type="coding", pool_engine_ids="[1]",
+        pool_engine_source=tw.TAKEOVER_PLACEHOLDER_POOL_SOURCE,
+        project_info_files={}, knowledge_files={},
+    )
+    first = service.enqueue_task(**kwargs)
+    second = service.enqueue_task(**kwargs)
+    assert first == second
+    rows = memdb.execute(
+        "SELECT COUNT(*) FROM agent_tasks WHERE event_seq=105 AND event_type=?",
+        (tw.PLACEHOLDER_EVENT_TYPE,)).fetchone()[0]
+    assert rows == 1
+
+
 def test_run_a2a_dispatch_window_passed(memdb, monkeypatch):
     from src.api import a2a_dispatch as ad
     import src.api.session_store as _ss

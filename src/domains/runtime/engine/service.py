@@ -2292,26 +2292,49 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                     _insert_vals["trace_context"] = _task_trace_context
             except Exception:
                 pass
-            c.execute(
-                f"INSERT INTO agent_tasks ({', '.join(_insert_cols)}) VALUES ({','.join(['?'] * len(_insert_cols))})",
-                [_insert_vals[x] for x in _insert_cols],
-            )
-            _rt_db.commit()
-            # Issue #4443：派发前置空候选闸门——池任务（runtime_id=0 + 路由标签）在
-            # 「标签匹配 ∧ scope 覆盖」后没有任何可认领引擎时立即 failed + 结构化原因，
-            # 不再静默无限 queued（生产实测 sre 池滞留 2h53m、日志面零告警）。
-            # 注册表冷启动 / 瞬态不可用（离线·满载·低健康分）不在此判死，交龄期扫描。
+            # Issue #4360：placeholder 幂等去重——同 event/agent 已有未终态占位则复用。
+            # repo dispatch 租约已在上方串行化「检查 + 插入」整段，条件插入等价唯一约束。
+            _reuse_placeholder_id = ""
             try:
-                from src.domains.runtime.engine import queue_starve as _qs
-                if _qs.should_gate(runtime_id=runtime_id, pool_tag=pool_tag,
-                                   pool_agent_type=pool_agent_type):
-                    _probe = _qs.probe_claim_candidates(
-                        c, pool_tag=pool_tag or pool_agent_type,
-                        repo_key=repo_key or "", user_id=user_id or 0)
-                    _qs.apply_structural_gate(
-                        c, task_id=task_id, probe=_probe, commit=_rt_db.commit)
-            except Exception as _qs_e:
-                log.warning(f"enqueue: queue-starved gate skipped for {task_id}: {_qs_e}")
+                from src.domains.runtime.engine.takeover_window import (
+                    PLACEHOLDER_EVENT_TYPE as _PH_EVENT_TYPE,
+                )
+                if event_type == _PH_EVENT_TYPE:
+                    _ph_row = c.execute(
+                        "SELECT id FROM agent_tasks WHERE repo_key=? AND event_seq=? "
+                        "AND agent_type=? AND event_type=? "
+                        "AND status IN ('queued','dispatched','running','pending_self_report') "
+                        "ORDER BY created_at ASC, id ASC LIMIT 1",
+                        (repo_key or "", event_seq, agent_type or "",
+                         _PH_EVENT_TYPE)).fetchone()
+                    _reuse_placeholder_id = str(_ph_row[0] or "") if _ph_row else ""
+            except Exception as _phe:
+                log.warning(f"enqueue_task: placeholder dedupe check failed: {_phe}")
+            if _reuse_placeholder_id:
+                task_id = _reuse_placeholder_id
+                log.info(f"enqueue_task: reuse unfinished placeholder task={task_id} "
+                         f"seq={event_seq} agent={agent_type}")
+            else:
+                c.execute(
+                    f"INSERT INTO agent_tasks ({', '.join(_insert_cols)}) VALUES ({','.join(['?'] * len(_insert_cols))})",
+                    [_insert_vals[x] for x in _insert_cols],
+                )
+                _rt_db.commit()
+                # Issue #4443：派发前置空候选闸门——池任务（runtime_id=0 + 路由标签）在
+                # 「标签匹配 ∧ scope 覆盖」后没有任何可认领引擎时立即 failed + 结构化原因，
+                # 不再静默无限 queued（生产实测 sre 池滞留 2h53m、日志面零告警）。
+                # 注册表冷启动 / 瞬态不可用（离线·满载·低健康分）不在此判死，交龄期扫描。
+                try:
+                    from src.domains.runtime.engine import queue_starve as _qs
+                    if _qs.should_gate(runtime_id=runtime_id, pool_tag=pool_tag,
+                                       pool_agent_type=pool_agent_type):
+                        _probe = _qs.probe_claim_candidates(
+                            c, pool_tag=pool_tag or pool_agent_type,
+                            repo_key=repo_key or "", user_id=user_id or 0)
+                        _qs.apply_structural_gate(
+                            c, task_id=task_id, probe=_probe, commit=_rt_db.commit)
+                except Exception as _qs_e:
+                    log.warning(f"enqueue: queue-starved gate skipped for {task_id}: {_qs_e}")
     finally:
         if dispatch_lease_key:
             release_lock(dispatch_lease_key)
@@ -3169,14 +3192,30 @@ def _takeover_placeholder_row(cursor, task_id: str) -> dict | None:
     return dict(zip(cols, row))
 
 
+# Issue #4360：get_issue_stage 可能走 GSB provider 一次 HTTP hop，而 claim_by_tag
+# 在全局 db_lock 临界区内调用它。短 TTL 缓存把「锁内网络 IO」降为每 key 5s 至多一次。
+_STAGE_CACHE_TTL_SECONDS = 5.0
+_STAGE_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_STAGE_CACHE_LOCK = threading.Lock()
+
+
 def _current_stage_for_claim(repo_key: str, issue_id) -> str:
+    cache_key = (str(repo_key or ""), str(issue_id or ""))
+    now = time.monotonic()
+    with _STAGE_CACHE_LOCK:
+        hit = _STAGE_CACHE.get(cache_key)
+        if hit and now - hit[0] < _STAGE_CACHE_TTL_SECONDS:
+            return hit[1]
     try:
         from src.api.session_store import get_issue_stage
         st = get_issue_stage(repo_key, issue_id) or {}
-        return str(st.get("stage") or "")
+        stage = str(st.get("stage") or "")
     except Exception as _se:
         log.warning(f"claim_by_tag: read issue stage failed {repo_key}/{issue_id}: {_se}")
-        return ""
+        stage = ""
+    with _STAGE_CACHE_LOCK:
+        _STAGE_CACHE[cache_key] = (now, stage)
+    return stage
 
 
 def _takeover_placeholder_gate(cursor, task_id: str, allow_queue: bool) -> tuple[bool, str]:
@@ -3191,15 +3230,21 @@ def _takeover_placeholder_gate(cursor, task_id: str, allow_queue: bool) -> tuple
     ok, why = placeholder_claimable(
         row, allow_queue=True, current_stage=stage, cancel_expired=False)
     if not ok and why == "window_passed":
-        # 同一事务内清理过期占位，避免跨连接 commit 打断认领事务。
+        # 同一事务内清理过期占位，避免跨连接 commit 打断认领事务；
+        # 本 gate 认领失败会提前 return None（不走到 claim 的 commit），故就地提交，
+        # 防止清理 UPDATE 落库不确定（延迟到下一次共享连接 commit）。
         from src.domains.runtime.engine.takeover_window import (
-            PLACEHOLDER_EVENT_TYPE, WINDOW_PASSED_REASON,
+            WINDOW_PASSED_REASON, cancel_placeholder_with_cursor,
         )
-        cursor.execute(
-            "UPDATE agent_tasks SET status='cancelled', result_text=?, completed_at=? "
-            "WHERE id=? AND status='queued' AND event_type=?",
-            (WINDOW_PASSED_REASON, datetime.now(timezone.utc).isoformat(),
-             task_id, PLACEHOLDER_EVENT_TYPE))
+        try:
+            cancel_placeholder_with_cursor(cursor, task_id, WINDOW_PASSED_REASON)
+            _rt_db.commit()
+        except Exception as _ce:
+            log.warning(f"claim_by_tag: cancel expired placeholder {task_id} failed: {_ce}")
+            try:
+                _rt_db.rollback()
+            except Exception:
+                pass
     return ok, why
 
 

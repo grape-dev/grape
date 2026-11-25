@@ -212,7 +212,7 @@ def _maybe_pre_dispatch_hold(repo_key: str, seq: int, agent_name: str, evt: dict
     try:
         from src.domains.runtime.engine.takeover_window import (
             HOLD_RUNNING_REASON, WINDOW_PASSED_REASON,
-            allow_queue_enabled, hold_created, pre_dispatch_plan,
+            allow_queue_enabled, hold_response, pre_dispatch_plan,
         )
         if not allow_queue_enabled(allow_queue):
             return None
@@ -232,9 +232,9 @@ def _maybe_pre_dispatch_hold(repo_key: str, seq: int, agent_name: str, evt: dict
             repo_key, seq, f"#{issue_number}", agent_name,
             _node_engine_ids, _local_ids, allow_queue=True)
         action = str((plan or {}).get("action") or "")
-        if action in ("held", "already_held"):
+        if action == "already_held":
             _record_takeover(repo_key, issue_number, agent_name,
-                             "held", plan)
+                             "already_held", plan)
             return dict(plan, status="held", seq=int(seq or 0),
                         allow_queue=True)
         if action == HOLD_RUNNING_REASON:
@@ -274,8 +274,10 @@ def _maybe_pre_dispatch_hold(repo_key: str, seq: int, agent_name: str, evt: dict
                 log.warning(f"A2A #4360: hold placeholder creation failed seq={seq} "
                             f"agent={agent_name}, fallback to normal dispatch")
                 return None
-            result = hold_created(repo_key, seq, f"#{issue_number}", agent_name,
-                                  _tid, _rid, plan.get("window_seconds") or 0)
+            result = hold_response(
+                repo_key, seq, f"#{issue_number}", agent_name, _tid, _rid,
+                window_seconds=plan.get("window_seconds") or 0,
+                notice="pre-dispatch hold created for local bound engine takeover")
             _record_takeover(repo_key, issue_number, agent_name, "held", result)
             log.info(f"A2A #4360: pre-dispatch hold seq={seq} agent={agent_name} "
                      f"task={_tid} runtime={_rid} window={result.get('window_seconds')}s")

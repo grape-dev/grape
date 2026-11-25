@@ -55,6 +55,18 @@ def _claimer_enabled() -> bool:
     """循环内实时读取开关（QA 审查建议：支持运行态热切换，无需 reload/restart）。"""
     return os.environ.get("GRAPE_LOCAL_CLAIMER", "1").strip().lower() in ("1", "true", "yes", "on")
 
+def _claimer_allow_queue() -> bool:
+    """本机 claimer 是否允许认领 takeover 占位。
+
+    语义分层（Issue #4360）：请求级 ``allow_queue`` 只决定是否创建派发前 hold
+    占位；本机 claimer 的接管由环境开关 ``GRAPE_ALLOW_QUEUE_TAKEOVER`` 控制，
+    默认关闭（循环内实时读取，支持运行态热切换）。两者同时开启才真正本机接管，
+    否则占位窗口过期后回落原派发路径。
+    """
+    from src.domains.runtime.engine.takeover_window import allow_queue_enabled
+    return allow_queue_enabled()
+
+
 def _local_direct_engine_ids() -> list[int]:
     """本机 direct 引擎发现：credential_id=0（本机直连）且 scope='global' 且在线。
 
@@ -427,10 +439,10 @@ async def local_claimer_loop():
         _disabled_logged = False
         try:
             from src.domains.runtime.engine.service import claim_by_tag
-            # Issue #4360：placeholder 只由显式 allow_queue 请求创建，存在即代表
-            # 本机定向接管；故本机 claimer 始终允许认领 placeholder（远端 worker
-            # 仍用默认 allow_queue=False，placeholder 对其不可见）。
-            _allow_queue = True
+            # Issue #4360：请求级 allow_queue 只负责创建 hold 占位；本机是否接管
+            # 由环境开关 GRAPE_ALLOW_QUEUE_TAKEOVER 控制（默认关，循环内热读取）。
+            # 远端 worker 恒用默认 allow_queue=False，placeholder 对其不可见。
+            _allow_queue = _claimer_allow_queue()
             # 本循环跑在事件循环里：所有同步 DB 访问（引擎发现/满载查询/打标签/让位判定
             # 与回滚）都必须进线程池，否则一条慢查询就把 loop 卡住 —— worker 心跳随之停发，
             # 引擎被判失联、健康分强制 0（py-spy 实证 MainThread 停在
