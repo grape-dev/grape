@@ -918,6 +918,22 @@ Issue 对象字段：
 | 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
 | 返回 | 200；400 仅已取消可恢复；403；404 |
 
+### POST /api/issues/{issue_id}/workspace/reset — 重置 Issue 工作区（幂等）
+
+> Issue #4429：运维侧解除「基线换血后 coding 工作区既 ahead 又 behind」的确定性阻断，
+> 无需登录 worker 手工清理。幂等：工作区不存在时同样返回成功，可重复调用。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
+| Body | `{"agent": "coding", "pr_number": ""}`（可选；`agent` ∈ coding/qa/sre，`pr_number` 用于同 Issue 多 PR 隔离） |
+| 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "existed", "removed", "result", "idempotent": true}` |
+| 返回 | 200（`result=absent/removed`）；409 归档守卫拒绝删除（`result=kept_archive_refused`）；500 清理异常（`result=error: ...`）；400 非法 agent；404 需求不存在 |
+
+> 删除前先由归档守卫保留未推送提交/补丁；拒绝删除时如实返回非 2xx（不会把恢复失败伪装成成功）。
+> 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/issue/workdir/result）。
+
 ### GET /api/issues/{issue_id}/pipeline — 流水线路线图
 
 > CLI：grape issues detail --owner {owner} --repo {repo} --number {number} 更常用；或按 op issues_pipeline_detail（无独立命令，CLI 合并到 detail/pipeline）——查 grape issues -h。

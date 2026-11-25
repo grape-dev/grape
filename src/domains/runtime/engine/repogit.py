@@ -608,6 +608,15 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                     f"(not a clean worktree, keep explicit failure)")
         return False
     preserved = _preserve_diverged_branch(issue_dir, branch_name, issue_num, token=token)
+    # Issue #4429（QA 必修）：preservation ref 是「提交不丢」的最后保障。落 ref 失败
+    # 时 fail-closed，直接放弃自愈——绝不进入 reset+重放（replay 失败且无 ref 可恢复
+    # 会让自有提交只余 reflog，违反本 PR 自身不变量）。
+    if not preserved:
+        log.warning(f"workspace.baseline_self_heal_failed issue={issue_num} "
+                    f"agent={agent_type} path={issue_dir} stage=preserve "
+                    f"branch={branch_name} head={head} ahead={ahead} behind={behind} "
+                    f"(refs/grape-preserved not written, refuse reset/replay)")
+        return False
     rb = _run_git(["-C", issue_dir, "rebase", f"origin/{expected}"], token=token, timeout=300)
     if rb is not None and rb.returncode == 0:
         log.info(f"workspace.baseline_self_heal issue={issue_num} agent={agent_type} "
@@ -721,7 +730,7 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                  f"path={issue_dir} baseline={expected} head={head} behind={behind}")
         return
     if ahead > 0 and behind > 0:
-# Issue #4410：真分叉不再直接阻断——先尝试自愈（旧实现这里必然 failed，
+        # Issue #4410：真分叉不再直接阻断——先尝试自愈（旧实现这里必然 failed，
         # 是「同一 Issue 逐轮重派」的确定性根因）。
         # 同一次 ensure_issue_worktree 里预检/建树后对齐已失败的不再重试：不可自愈的
         # 冲突会白白多付一次 rebase/abort，并放大 diverged_preserved 指标。

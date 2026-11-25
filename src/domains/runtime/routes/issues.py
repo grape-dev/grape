@@ -1140,7 +1140,7 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
     repo_key = row[0] or ""
     issue_number = str(row[1] or "").lstrip("#")
     agent = ((body.agent if body else "") or "coding").strip()
-    pr_number = (body.pr_number if body else "") if body else ""
+    pr_number = body.pr_number if body else ""
     if agent not in ("coding", "qa", "sre"):
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "invalid agent: expected one of coding/qa/sre"})
@@ -1195,6 +1195,20 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
         )
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断恢复动作，但必须可观测
         log.warning(f"issues: workspace reset audit failed issue=#{issue_number}: {e}")
+
+    # Issue #4429（QA 必修）：失败不得伪装成 2xx ok——归档守卫拒绝删除 / 清理异常时
+    # 运维必须能直接从 HTTP 状态区分「已恢复」与「未恢复」。
+    if result.startswith("error:"):
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "message": f"workspace reset failed: {result}",
+            "issue": f"#{issue_number}", "agent": agent, "workdir": workdir,
+            "result": result})
+    if result == "kept_archive_refused":
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": "workspace reset refused: archive guard kept workdir "
+                                    "(unpushed commits/changes not safely archived)",
+            "issue": f"#{issue_number}", "agent": agent, "workdir": workdir,
+            "result": result})
 
     return {
         "status": "ok",

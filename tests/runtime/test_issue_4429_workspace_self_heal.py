@@ -151,6 +151,31 @@ def test_diverged_coding_unrecoverable_conflict_blocks_and_preserves(git_src):
         "失败前必须保留旧 tip（提交不丢）"
 
 
+def test_preserve_failure_fails_closed_without_reset(git_src, monkeypatch, caplog):
+    """QA 必修：preservation ref 落地失败 → fail-closed，不进入 reset+重放，原 tip 不动。"""
+    wt = _wt()
+    csha = _commit(wt, "coding-work.txt", "wip")
+    _advance_base(git_src, "v2")
+    monkeypatch.setattr(repogit, "_preserve_diverged_branch", lambda *a, **kw: "")
+
+    reset_calls = []
+    orig = repogit._run_git
+
+    def _spy(args, **kw):
+        if "reset" in args:
+            reset_calls.append(list(args))
+        return orig(args, **kw)
+
+    monkeypatch.setattr(repogit, "_run_git", _spy)
+    caplog.set_level("WARNING")
+    with pytest.raises(WorkspaceBaselineError) as ei:
+        _wt()
+    assert ei.value.reason == "diverged"
+    assert not reset_calls, "preserve 失败时禁止 reset（提交可能只余 reflog）"
+    assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == csha, "原 tip 必须保持不变"
+    assert any("stage=preserve" in r.getMessage() for r in caplog.records)
+
+
 def test_request_strict_zero_downgrades_unrecoverable_conflict(git_src):
     """请求级 strict_override=0 → 自愈失败也不抛错（降级 warn 复用）。"""
     wt = _wt()
@@ -228,6 +253,50 @@ def test_workspace_reset_endpoint_idempotent_and_audited(tmp_path, monkeypatch):
     assert events[-1]["payload"]["removed"] is True
     assert events[-1]["actor"] == "alice"
     assert events[-1]["issue_id"] == "#4429"
+
+
+def _reset_body():
+    from src.domains.runtime.routes import issues as issues_routes
+    return issues_routes._WorkspaceResetBody(agent="coding")
+
+
+def test_workspace_reset_endpoint_error_returns_non_2xx(tmp_path, monkeypatch):
+    """QA 必修：清理异常 → 非 2xx，不得伪装 status=ok。"""
+    from src.domains.runtime.routes import issues as issues_routes
+    from fastapi import HTTPException
+
+    workdir = tmp_path / "issues" / "4429" / "coding"
+    workdir.mkdir(parents=True)
+    monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
+    monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
+    monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+
+    def _boom(*a, **kw):
+        raise RuntimeError("worktree busy")
+
+    monkeypatch.setattr(repogit, "cleanup_issue_worktree", _boom)
+    with pytest.raises(HTTPException) as ei:
+        issues_routes.reset_workspace(21220, _reset_body(), user={"username": "alice"})
+    assert ei.value.status_code == 500
+    assert ei.value.detail["result"].startswith("error:")
+
+
+def test_workspace_reset_endpoint_archive_refused_returns_409(tmp_path, monkeypatch):
+    """QA 必修：归档守卫拒绝删除 → 409（未恢复不得报成功）。"""
+    from src.domains.runtime.routes import issues as issues_routes
+    from fastapi import HTTPException
+
+    workdir = tmp_path / "issues" / "4429" / "coding"
+    workdir.mkdir(parents=True)
+    monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
+    monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
+    monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+    monkeypatch.setattr(repogit, "cleanup_issue_worktree", lambda *a, **kw: False)
+
+    with pytest.raises(HTTPException) as ei:
+        issues_routes.reset_workspace(21220, _reset_body(), user={"username": "alice"})
+    assert ei.value.status_code == 409
+    assert ei.value.detail["result"] == "kept_archive_refused"
 
 
 def test_workspace_reset_endpoint_rejects_unknown_agent(monkeypatch):
