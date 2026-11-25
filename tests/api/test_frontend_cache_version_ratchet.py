@@ -28,6 +28,7 @@ FROZEN = {
         'auth.css': '1',
         'auto-recovery.js': '2',
         'autopilot-view.js': '78',
+        'browser-check.js': '1',
         'chat-view.js': '65',
         'dashboard-view.js': '97',
         'deeplink.js': '1',
