@@ -31,8 +31,9 @@ def _wire(monkeypatch, *, platform="", meta="", seed="", migrated="1",
     monkeypatch.setattr(user_db, "get_meta_value", _meta)
     monkeypatch.setattr(user_db, "_bot_seed_value",
                         lambda provider, kind: seed if kind == "token" else "")
-    monkeypatch.setattr(user_db, "global_bot_token_decrypt_failed",
-                        lambda provider: undecryptable)
+    if undecryptable is not None:  # None = 用真实判据（接线守卫用例）
+        monkeypatch.setattr(user_db, "global_bot_token_decrypt_failed",
+                            lambda provider: undecryptable)
 
 
 def test_source_platform_row_wins_for_new_providers(monkeypatch):
@@ -104,3 +105,32 @@ def test_public_entry_delegates(monkeypatch):
     assert mgmt_public.global_bot_token_source("gitlab") == "platform_row"
     _wire(monkeypatch)
     assert mgmt_public.global_bot_token_source("gitlab") == "none"
+
+def test_source_uses_the_real_decrypt_failure_predicate(monkeypatch):
+    """接线守卫：`platform_row_undecryptable` 走**真实** `global_bot_token_decrypt_failed`。
+
+    上一条用例打桩了判据本身；本条只桩平台行，让真实解密路径生效：
+    `credential_crypto.decrypt` 对 `{kid}:{nonce}:{ct}` 形式的密文在 kid 不存在/解密
+    失败时抛异常（D46 P1-10），判据据此报「有密文但解不开」。若把判据换成「有
+    token_enc 即报损坏」或将本档漏接，这条会红。
+
+    注意口径边界：**无冒号**的值按迁移期兼容当明文返回（`decrypt` 文档语义），因此
+    「无冒号的乱码」不算解密失败——那属于「平台行给了个不可用明文」，来源仍报
+    platform_row。本用例同时锁住这条边界，防止把兼容明文误标成密文损坏。
+    """
+    _wire(monkeypatch, platform="", undecryptable=None)  # 判据走真实实现
+    monkeypatch.setattr(user_db, "_platform_bot_row",
+                        lambda provider: {"token_enc": "rotated-out:AAAA:BBBB",
+                                          "username": "bot"})
+
+    assert user_db.global_bot_token_source("gitee") == "platform_row_undecryptable"
+
+
+def test_source_plaintext_platform_row_is_not_reported_as_undecryptable(monkeypatch):
+    """兼容明文（无冒号）不算密文损坏：真实解析会把它当 token，来源仍是 platform_row。"""
+    _wire(monkeypatch, platform="legacy-plaintext-token", undecryptable=None)
+    monkeypatch.setattr(user_db, "_platform_bot_row",
+                        lambda provider: {"token_enc": "legacy-plaintext-token",
+                                          "username": "bot"})
+
+    assert user_db.global_bot_token_source("gitee") == "platform_row"
