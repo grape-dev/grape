@@ -7,8 +7,9 @@ failed，autopilot 下一 tick 立刻新建 exec 再投同一份载荷（1 小�
 - 键 = ``payload_guard.payload_hash``（归一化指令的 SHA-256），抗空白/编码/大小写改写；
 - ``record_dispatch`` 在**建 execution 之前**调用：已进 dead-letter 即返回
   ``allowed=False``，调度器据此跳过建 exec、把任务标记为不可派发并告警；
-- ``record_failure`` 由 fake completion guard 降级 failed（及调度侧非环境性失败）时调用：
-  同一载荷累计失败/拒绝达到阈值即进 dead-letter，避免「拒绝 → 重试」被无限放大。
+- ``record_failure`` 由 fake completion guard 降级 failed（agent 拒绝执行、exit 0 且无
+  写入动作）时调用：同一载荷累计失败/拒绝达到阈值即进 dead-letter，避免「拒绝 → 重试」
+  被无限放大。调度侧其它失败（环境性/超时）不参与熔断（Spec：熔断只由拒绝驱动）。
   **熔断只由失败驱动**：正常周期任务天天同指令（从未失败）不应被停派（Spec Risks）。
 - 台账行保留 ``status=dead_letter`` 与 ``reason``，执行/死信记录可直接 SQL 查询。
 
@@ -24,6 +25,9 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 from src.kernel.db_registry import cursor_for as _rt_cursor_for
+# Issue #3818 复审 Optional：惰性建表复用 canonical DDL（schema_ddl 单一事实源），
+# 不在本模块另存一份，避免后续改列两处漂移。
+from src.domains.runtime.schema_ddl import _AUTOPILOT_PAYLOAD_GUARD_DDL as DDL
 
 TABLE = "grape_t_autopilot_payload_guard"
 
@@ -43,24 +47,22 @@ _ENV_LIMIT = "GRAPE_AUTOPILOT_PAYLOAD_DISPATCH_LIMIT"
 #: <undecided: 同载荷重复投递的失败间隔 P50/P95 实测>。
 DEFAULT_LIMIT = 3
 
-DDL = """
-CREATE TABLE IF NOT EXISTS grape_t_autopilot_payload_guard (
-    id VARCHAR(32) NOT NULL PRIMARY KEY,
-    payload_hash VARCHAR(64) NOT NULL,
-    task_id INTEGER NOT NULL DEFAULT 0,
-    repo_key VARCHAR(255) NOT NULL DEFAULT '',
-    dispatch_count INTEGER NOT NULL DEFAULT 0,
-    failure_count INTEGER NOT NULL DEFAULT 0,
-    status VARCHAR(32) NOT NULL DEFAULT 'active',
-    reason VARCHAR(128) NOT NULL DEFAULT '',
-    first_seen_at VARCHAR(32) NOT NULL DEFAULT '',
-    last_seen_at VARCHAR(32) NOT NULL DEFAULT '',
-    updated_at VARCHAR(32) NOT NULL DEFAULT '',
-    UNIQUE(payload_hash)
-)
-"""
-
 _TABLE_READY = False
+
+# 台账 fail-open 的可观测面：每个失败阶段进程内只打一条 ERROR（表名 + 阶段 + 异常类型），
+# 避免每 tick 刷日志；Spec 要求「fail-open + 告警」，无告警时熔断长期静默失效无从发现
+# （QA PR #2189 第三轮 Optional）。
+_LEDGER_ALERT_SEEN: set[str] = set()
+
+
+def _warn_fail_open(stage: str, exc: BaseException) -> None:
+    """台账不可用的限频 ERROR（每阶段进程内一次）。"""
+    if stage in _LEDGER_ALERT_SEEN:
+        return
+    _LEDGER_ALERT_SEEN.add(stage)
+    log.error(
+        f"autopilot payload guard ledger unavailable: table={TABLE} stage={stage} "
+        f"exception={type(exc).__name__} ensure_table={stage != 'ensure_table'}")
 
 
 def guard_enabled() -> bool:
@@ -101,7 +103,8 @@ def ensure_table() -> bool:
             c.execute(DDL)
         _TABLE_READY = True
         return True
-    except Exception:  # noqa: BLE001 - 台账不可用不得阻断派发（Spec：fail-open + 告警）
+    except Exception as _e:  # noqa: BLE001 - 台账不可用不得阻断派发（Spec：fail-open + 告警）
+        _warn_fail_open("ensure_table", _e)
         return False
 
 
@@ -210,7 +213,8 @@ def record_dispatch(payload_hash: str, task_id: int = 0, repo_key: str = "") -> 
         return {"allowed": allowed, "status": state["status"],
                 "reason": "" if allowed else (state["reason"] or REASON_REPEAT_REJECTION),
                 "dispatch_count": state["dispatch_count"]}
-    except Exception:  # noqa: BLE001 - 台账故障 fail-open（不得阻断正常派发）
+    except Exception as _e:  # noqa: BLE001 - 台账故障 fail-open（不得阻断正常派发）
+        _warn_fail_open("record_dispatch", _e)
         return {"allowed": True, "status": STATUS_ACTIVE, "reason": "",
                 "dispatch_count": 0}
 
@@ -238,6 +242,7 @@ def record_failure(payload_hash: str, task_id: int = 0, repo_key: str = "") -> d
         return {"blocked": blocked, "status": state["status"],
                 "reason": (state["reason"] or REASON_REPEAT_REJECTION) if blocked else "",
                 "failure_count": state["failure_count"]}
-    except Exception:  # noqa: BLE001
+    except Exception as _e:  # noqa: BLE001
+        _warn_fail_open("record_failure", _e)
         return {"blocked": False, "status": STATUS_ACTIVE, "reason": "",
                 "failure_count": 0}

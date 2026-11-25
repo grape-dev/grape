@@ -12930,9 +12930,13 @@ def _postcheck_create_grape_t_autopilot_payload_guard_table() -> None:
 
 
 register_migration(
-    # 202611250004（PR #2157 门禁复审 Critical）：原与本条同批三条迁移共用
-    # 202611250001，被台账按 version 判「已执行」永久跳过；重新编号后首跑必执行，
-    # 且补了 post_check，不收敛会显式不盖章。
+    # Issue #3818 复审：原登记 202611250001，与基线并行合入的
+    # repo-vcs-health-breaker-columns / events-cascade-compensation-columns /
+    # issue4339-events-payload-mediumtext 撞号，导入期被判「已执行」而永久跳过
+    # （台账表存量库永远建不出来）。采用基线已定的当日未占用号 202611250004
+    # （PR #2157 门禁复审 Critical 同号段：002=卡片表 mediumtext、003=events
+    # payload mediumtext、004=本条、005=repo-vcs-health-breaker-columns），
+    # 重新编号后首跑必执行，且补了 post_check，不收敛会显式不盖章。
     version="202611250004",
     name="create-autopilot-payload-guard-table",
     kind="safe",
