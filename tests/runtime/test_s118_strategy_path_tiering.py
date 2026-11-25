@@ -101,6 +101,11 @@ def test_uc22_path_tiering_behavior(tmp_path, monkeypatch, caplog):
 
     resolver = TR.TokenResolver(provider)
 
+    # Issue #4351 复审：告警窗口是进程级 3600s 固定窗口，同进程若先有同 key
+    # （`gitcode:org/repo`）告警，这里的「首条必须可见」断言会被折叠成假红。
+    # 断言前复位窗口，消除执行顺序依赖（`reset_global_bot_missing_dedupe` 即为此提供）。
+    TR.reset_global_bot_missing_dedupe()
+
     with caplog.at_level(logging.WARNING):
         result = resolver.resolve("gitcode:org/repo")
     assert result.token == "", "路径 A GlobalBot 缺失应返回空（不降级到用户 token）"
