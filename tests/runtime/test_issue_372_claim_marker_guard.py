@@ -3,7 +3,8 @@ webhook 清空 + TRUSTED_HOSTS + guard TTL 保护测试
 
 测试覆盖：
 - T17-01: claim_by_tag 返回的 task 包含非空 repo_gitcode_token
-- T17-02: update_issue body 含 grape-auto-comment marker
+- T17-02: issues 写面仍含 grape-auto-comment marker；pulls 正文写面已迁出
+  标记（Issue #4439：写入 body 与入参逐字节一致，回声判定走 outbound_ledger 台账）
 - T17-03: detect_webhook_from_host 配置 TRUSTED_HOSTS 时拒绝非白名单 host
 - T17-04: detect_webhook_from_host 未配置 TRUSTED_HOSTS 时放行
 """
@@ -67,19 +68,24 @@ def test_claim_by_tag_injects_token():
 # ===========================================================================
 
 def test_update_issue_adds_marker():
-    """T17-02: update_issue body 含 grape-auto-comment marker。
-
-    修复前：update_issue 不加 marker → 自循环检测漏拦截。
-    修复后：body 字段追加 marker。
+    """T17-02（Issue #4439 后口径）：issues 写面仍含 grape-auto-comment marker；
+    pulls 正文写面（create_pull/update_pull）已迁出标记（写入 body 与入参逐字节
+    一致，回声判定走 outbound_ledger 台账编号键）。
     """
     import inspect
     from src.api.git_repo_api import update_issue, create_pull, create_issue, update_pull
 
-    for fn_name, fn in [("update_issue", update_issue), ("create_pull", create_pull),
-                        ("create_issue", create_issue), ("update_pull", update_pull)]:
+    for fn_name, fn in [("update_issue", update_issue), ("create_issue", create_issue)]:
         src = inspect.getsource(fn)
         assert "grape-auto-comment" in src, (
             f"{fn_name} 必须包含 grape-auto-comment marker 逻辑"
+        )
+        assert "_body" in src, f"{fn_name} 必须有 _body 变量处理 body 字段"
+    for fn_name, fn in [("create_pull", create_pull), ("update_pull", update_pull)]:
+        src = inspect.getsource(fn)
+        # 钉完整标记字面量（注释里允许提及迁移背景，但不得残留追加点）
+        assert "<!-- grape-auto-comment -->" not in src, (
+            f"{fn_name} 是 PR 正文写点（Issue #4439），不得包含 grape-auto-comment 标记追加逻辑"
         )
         assert "_body" in src, f"{fn_name} 必须有 _body 变量处理 body 字段"
 
