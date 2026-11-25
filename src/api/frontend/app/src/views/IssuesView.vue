@@ -344,14 +344,14 @@
               </button>
               <template v-if="!sel.is_pr_event">
                 <button
-                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled'"
+                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled' && sel.status !== 'failed'"
                   class="tsk-btn tsk-btn-primary"
                   @click="confirmTaskDone(sel, $event)"
                 >
                   ✓ {{ t('confirm_done') }}
                 </button>
                 <button
-                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled'"
+                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled' && sel.status !== 'failed'"
                   :class="
                     isRepoAdmin ? 'tsk-btn tsk-btn-primary isk-admin-btn' : 'tsk-btn tsk-btn-ghost'
                   "
@@ -369,7 +369,7 @@
                   ✕ {{ t('cancel_task') }}
                 </button>
                 <button
-                  v-if="sel.status === 'cancelled'"
+                  v-if="sel.status === 'cancelled' || sel.status === 'failed'"
                   class="tsk-btn tsk-btn-primary"
                   @click="resumeTask(sel)"
                 >
@@ -575,7 +575,7 @@
           <button class="tsk-btn tsk-btn-ghost" @click="openCopyModal(detailView)">
             ⎘ {{ td('detail.copy_task') }}
           </button>
-          <template v-if="detailView.status !== 'completed' && detailView.status !== 'cancelled'">
+          <template v-if="detailView.status !== 'completed' && detailView.status !== 'cancelled' && detailView.status !== 'failed'">
             <button class="tsk-btn tsk-btn-primary" @click="confirmTaskDone(detailView, $event)">
               ✓ {{ t('confirm_done') }}
             </button>
@@ -596,8 +596,16 @@
               ✕ {{ t('cancel_task') }}
             </button>
           </template>
+          <template v-if="detailView.status === 'failed'">
+            <button
+              class="tsk-btn tsk-btn-ghost isk-danger"
+              @click="cancelTask(detailView, $event)"
+            >
+              ✕ {{ t('cancel_task') }}
+            </button>
+          </template>
           <button
-            v-if="detailView.status === 'cancelled'"
+            v-if="detailView.status === 'cancelled' || detailView.status === 'failed'"
             class="tsk-btn tsk-btn-primary"
             @click="resumeTask(detailView)"
           >
@@ -981,6 +989,7 @@ const TASK_DEFAULTS = {
   'status.tag_pending_review': '待审核',
   'status.tag_completed': '已完成',
   'status.tag_cancelled': '已取消',
+  'status.tag_failed': '失败待处置',
   'status.detail_completed': '已完成',
   'status.detail_processing': '处理中',
   'status.detail_pending': '待处理',
@@ -1169,6 +1178,7 @@ function toggleSort() {
 // ═══════════ 状态映射（与老 _mapStatusL/_mapStatus 等价） ═══════════
 function mapStatusL(tk) {
   if (tk.status === 'cancelled') return 'cancelled'
+  if (tk.status === 'failed') return 'failed'
   if (tk.status === 'completed' || tk.stage === 'done') return 'done'
   if (tk.status === 'pending_review' || tk.stage === 'pending_review') return 'pending_review'
   if (tk.status === 'awaiting_input') return 'awaiting_input'
@@ -1187,6 +1197,7 @@ const STATUS_VIEW_MAP = {
   pending_review: { api: ['pending_review'], labelKey: 'status.tag_pending_review', fallback: '待审核' },
   done: { api: ['completed'], labelKey: 'status.tag_completed', fallback: '已完成', strip: true },
   cancelled: { api: ['cancelled'], labelKey: 'status.tag_cancelled', fallback: '已取消' },
+  failed: { api: ['failed'], labelKey: 'status.tag_failed', fallback: '失败待处置' },
 }
 function viewStatusLabel(k) {
   const v = STATUS_VIEW_MAP[k]
@@ -1218,6 +1229,7 @@ const STATUS_COLORS = {
   pending_review: 'var(--g)',
   done: 'var(--g)',
   cancelled: 'var(--t3)',
+  failed: '#ef4444',
 }
 const STAGE_LABELS = computed(() => ({
   vod: 'VOD',
@@ -1250,6 +1262,7 @@ function statusInfo(tk) {
     pending_review: { ic: '◉', cls: 'tsk-tag-pr', rIc: 'tsk-ic-pr' },
     done: { ic: '✓', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
     cancelled: { ic: '✕', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
+    failed: { ic: '!', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
   }
   const c = m[ms] || m.pending
   // Issue #4234：卡片状态点文案与列头同源（STATUS_VIEW_MAP），列「处理中」卡「待处理」不再出现
@@ -1351,6 +1364,7 @@ const statusOpts = computed(() => [
   { k: 'pending_review', lbl: STATUS_LABELS.value.pending_review },
   { k: 'done', lbl: STATUS_LABELS.value.done },
   { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled },
+  { k: 'failed', lbl: STATUS_LABELS.value.failed },
 ])
 const assignees = computed(() =>
   [...new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))].sort()
@@ -1436,6 +1450,7 @@ const boardCols = computed(() => [
     lbl: STATUS_LABELS.value.pending_review,
     color: STATUS_COLORS.pending_review,
   },
+  { k: 'failed', lbl: STATUS_LABELS.value.failed, color: STATUS_COLORS.failed },
   { k: 'done', lbl: STATUS_LABELS.value.done, color: STATUS_COLORS.done },
   { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled, color: STATUS_COLORS.cancelled },
 ])
@@ -1462,6 +1477,7 @@ const BOARD_CURSOR_OF_COL = {
   pending_review: 'pending_review',
   done: 'done',
   cancelled: 'cancelled',
+  failed: 'failed',
 }
 // Issue #4234：游标 statuses 口径同样由 STATUS_VIEW_MAP 派生（待处理+进行中共用一条
 // active_flow 游标 = 两列 api 集合并集，值仍为 'active,processing'，行为不变）
@@ -1471,6 +1487,7 @@ const BOARD_CURSOR_STATUSES = {
   pending_review: TASK_STATUS_TO_API.pending_review.join(','),
   done: TASK_STATUS_TO_API.done.join(','),
   cancelled: TASK_STATUS_TO_API.cancelled.join(','),
+  failed: TASK_STATUS_TO_API.failed.join(','),
 }
 const colCursor = reactive({}) // cursor -> {page, hasMore, loading, total, seq}
 // Issue #2649：整刷回合化（旧前端 issues.js 的语义等价迁移）
@@ -1813,6 +1830,7 @@ const detailCardHtml = computed(() => {
   const isDone = ms === 'done'
   const isProc = ms === 'in_progress'
   const isCancelled = ms === 'cancelled'
+  const isFailed = ms === 'failed'
   const reasonText =
     tk.completed_reason === 'issue_closed'
       ? t('status.reason_issue_closed')
@@ -1825,11 +1843,13 @@ const detailCardHtml = computed(() => {
             : tk.completed_reason || ''
   const tagText = isCancelled
     ? t('status.tag_cancelled') || '已取消'
-    : isDone
-      ? t('status.detail_completed') + reasonText
-      : isProc
-        ? t('status.detail_processing')
-        : t('status.detail_pending')
+    : isFailed
+      ? t('status.tag_failed') || '失败待处置'
+      : isDone
+        ? t('status.detail_completed') + reasonText
+        : isProc
+          ? t('status.detail_processing')
+          : t('status.detail_pending')
   const sceneName = tk.scene_id ? tk.scene_name || tk.scene_id : '—'
   const sceneBadge =
     tk.scene_source === 'vod'
@@ -1850,9 +1870,11 @@ const detailCardHtml = computed(() => {
     ? 'var(--g)'
     : isCancelled
       ? 'var(--t3)'
-      : isProc
-        ? '#3b82f6'
-        : 'var(--t3)'
+      : isFailed
+        ? '#ef4444'
+        : isProc
+          ? '#3b82f6'
+          : 'var(--t3)'
   return `
     <div class="isk-card isk-card-rel">
       <div class="isk-card-tt">${esc(td('detail_title'))}</div>

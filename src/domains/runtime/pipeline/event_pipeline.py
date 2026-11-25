@@ -4534,6 +4534,17 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             _rt_db.commit()
             if c.rowcount > 0:
                 log.info(f"Pipeline: synced agent_tasks event_seq={seq} -> failed")
+        # Issue #4238：失败终态回写需求——无其它在跑节点时 issue.status -> failed。
+        try:
+            from src.domains.runtime.issues_center import mark_issue_failed_if_no_active_nodes
+            with db_lock:
+                _fk = _rt_db.cursor()
+                _fk.execute("SELECT repo_key, issue_id FROM events WHERE seq=?", (seq,))
+                _fr = _fk.fetchone()
+            if _fr:
+                mark_issue_failed_if_no_active_nodes(_fr[0] or "", _fr[1] or "", int(seq))
+        except Exception as _ife:
+            log.warning(f"Pipeline: _fail_event issue writeback failed seq={seq}: {_ife}")
         # Issue #2118 复审：自动推进事件失败时回滚被提前推进的 stage（幂等）。
         _rollback_auto_advance_stage(seq)
         log.info(f"Pipeline: event {seq} -> failed ({_result[:80]})")

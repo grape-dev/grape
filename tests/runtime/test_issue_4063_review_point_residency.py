@@ -162,10 +162,14 @@ def test_agent_self_comment_keeps_pending_review(monkeypatch):
 
 
 def test_awaiting_input_still_resumes_on_comment():
-    """对照：awaiting_input 不受影响，用户回复仍恢复 processing。"""
+    """对照：awaiting_input 仍先被用户回复恢复；测试环境无引擎 → 单节点派发失败。
+
+    Issue #4238 变更：失败终态回写需求后，用户回复恢复 processing 的单据若随后节点
+    派发失败且无其它在跑节点，应收敛为 failed（原断言 processing 属旧口径）。
+    """
     _seed(status="awaiting_input", stage="qa", owner_agent="qa")
     _run_pipeline(_comment_payload(username="realuser", note="回答澄清问题"), replay=False)
-    assert _row()[0] == "processing"
+    assert _row()[0] == "failed"
 
 
 # ---------- AC3：置位幂等 / 内容变更 ----------

@@ -881,6 +881,15 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, **extra) -> dic
     if token_reissued is not None:
         resp["token_reissued"] = bool(token_reissued)
     resp.update(extra)
+    # Issue #4238：重派成功 → 失败待处置需求回到 processing（幂等，仅 failed 命中）。
+    try:
+        _rid_seq = int(event_seq or 0)
+        _ev = _load_event(_rid_seq) if _rid_seq else None
+        if _ev:
+            from src.domains.runtime.issues_center import resume_issue_from_failed
+            resume_issue_from_failed(_ev.get("repo_key") or "", _ev.get("issue_id") or "")
+    except Exception as _rfe:
+        log.warning(f"[redispatch] issue failed->processing resume failed seq={event_seq}: {_rfe}")
     return resp
 
 

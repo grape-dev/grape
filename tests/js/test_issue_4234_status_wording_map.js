@@ -58,6 +58,7 @@ const ZH = {
   'status.tag_pending_review': '待审核',
   'status.tag_completed': '已完成',
   'status.tag_cancelled': '已取消',
+  'status.tag_failed': '失败待处置',
 }
 const t = (k) => ZH[k]
 const stripTag = (v) => String(v || '').replace(/<[^>]*>/g, '')
@@ -105,8 +106,8 @@ test('T2 行为不变：statuses= 下发口径与共享游标取值与修复前�
   const colKeys = [...boardSrc.matchAll(/k: '(\w+)'/g)].map((m) => m[1])
   assert.deepEqual(
     colKeys,
-    ['pending', 'in_progress', 'awaiting_input', 'pending_review', 'done', 'cancelled'],
-    '看板列 key 集合不得变化'
+    ['pending', 'in_progress', 'awaiting_input', 'pending_review', 'failed', 'done', 'cancelled'],
+    '看板列 key 集合应含失败列（Issue #4238）'
   )
 })
 
@@ -133,6 +134,9 @@ test('T3 列名与卡片名一致：同一 status 落列后卡片取同一词条
   assert.strictEqual(mapStatusL({ status: 'cancelled', stage: '' }), 'cancelled')
   assert.strictEqual(mapStatusL({ status: 'awaiting_input', stage: '' }), 'awaiting_input')
   assert.strictEqual(mapStatusL({ status: 'pending_review', stage: '' }), 'pending_review')
+  // Issue #4238：failed 独立失败列，不再被 stage 映射成 in_progress/cancelled
+  assert.strictEqual(mapStatusL({ status: 'failed', stage: 'coding' }), 'failed')
+  assert.strictEqual(mapStatusL({ status: 'failed', stage: '' }), 'failed')
 })
 
 test('T4 详情状态点改走 mapStatusL 派生口径（与列/卡片同源）', () => {

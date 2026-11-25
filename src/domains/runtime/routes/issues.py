@@ -320,7 +320,7 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
         elif _status == "completed":
             _task_status = "completed"
         elif _status == "failed":
-            _task_status = "cancelled"
+            _task_status = "failed"
         else:
             _task_status = "pending"
         # Issue #542：qa_history 截最近 50 条（rows 按 seq DESC，最新在前），
@@ -1353,6 +1353,9 @@ def confirm_issue_done(issue_id: int, body: _IssueConfirmBody, user: dict = Depe
                     "issue_closed": {"gitcode": "skipped", "github": "skipped"}}
         if _status == 'cancelled':
             raise HTTPException(status_code=400, detail={"code": 400, "message": "已取消需求不可确认完成"})
+        if _status == 'failed':
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "失败待处置需求不可直接确认完成，请先重派或取消"})
         c.execute(
             "UPDATE issue SET status='completed', completed_reason=?, completed_at=datetime('now') WHERE id=?",
             (body.confirmation, issue_id))
@@ -1452,6 +1455,9 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
                 "issue_closed": {"gitcode": "skipped", "github": "skipped"}}
     if _status == 'cancelled':
         raise HTTPException(status_code=400, detail={"code": 400, "message": "已取消需求不可确认完成"})
+    if _status == 'failed':
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "失败待处置需求不可直接确认完成，请先重派或取消"})
 
     # 5) 终态落库 + 流水线收敛（同一 db_lock 串行，防并发双写）
     with db_lock:
@@ -2663,7 +2669,7 @@ def _count_issues(where: str, params: list, label: str = "issues") -> int | None
         return None
 
 @router.get("/mine", operation_id="issues_mine", summary="My issues (personal dimension)", description="My issues (issue-center personal dimension), enriched with scene/stage/is_running/agent_statuses. Issue #2082 paging (semantics unified with issues_list/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), is clamped to a max of 100 and 0 means explicit full list. With per_page>0 the response carries total/page/per_page/has_more (total counts the filtered set).")
-def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|)?$"),
+def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)?$"),
                     repo_key: str = Query("", description="按仓库过滤"),
                     sort_order: str = Query("desc", pattern="^(desc|asc)$", description="按创建时间排序方向"),
                     mode: str = Query("default", pattern="^(default|time)$", description="default=状态优先；time=纯时间序"),
@@ -2772,7 +2778,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     issues_out = _query_tasks(where, params, _order_by, include_user_id=False)
     return {"issues": issues_out, "sort_order": sort_order, "mode": mode}
 
-_STATUS_PRIORITY = {"active": 0, "processing": 1, "awaiting_input": 2, "pending_review": 3}
+_STATUS_PRIORITY = {"active": 0, "processing": 1, "awaiting_input": 2, "pending_review": 3, "failed": 4}
 
 def _status_order_sql() -> str:
     """Issue #926：default 模式状态优先序的 SQL CASE 片段（单一事实源）。
@@ -3001,7 +3007,7 @@ def _cached_repo_list(ttl: float = 5.0):
 @router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`.")
 @_cached_repo_list(5.0)
 def list_repo_issues(owner: str, repo: str,
-                     status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|)$"),
+                     status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)$"),
                      sort_order: str = Query("desc", pattern="^(desc|asc)$", description="按创建时间排序方向"),
                      mode: str = Query("default", pattern="^(default|time)$", description="default=状态优先；time=纯时间序"),
                      assignees: str = Query("", description="按责任人筛选(逗号分隔)"),
@@ -3159,10 +3165,10 @@ def list_repo_issues(owner: str, repo: str,
         issues = _query_tasks(where, params, _order_by, include_user_id=True)
     else:
         # ---- 默认截断：非终态全量 + 终态最近 recent_terminal 条 ----
-        # mode=default 的 CASE 优先序（非终态 0-3 < 终态 4）下两段拼接即全局序；
+        # mode=default 的 CASE 优先序（非终态 0-4；failed 与终态同兜底 4）下两段拼接即全局序；
         # mode=time 时合并后按 created_at 重排
-        _nt_where = where + " AND status IN ('active','processing','awaiting_input','pending_review')"
-        _t_where = where + " AND status NOT IN ('active','processing','awaiting_input','pending_review')"
+        _nt_where = where + " AND status IN ('active','processing','awaiting_input','pending_review','failed')"
+        _t_where = where + " AND status NOT IN ('active','processing','awaiting_input','pending_review','failed')"
         issues = _query_tasks(_nt_where, params, _order_by, include_user_id=True)
         _terminal = _query_tasks(_t_where, params, f"created_at {_order_dir}", include_user_id=True,
                                  limit=recent_terminal)

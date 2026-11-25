@@ -16,8 +16,15 @@ TERMINAL_ISSUE_STAGES = ("done", "pending_review", "cancelled")
 TERMINAL_TASK_STATUSES = ("completed", "cancelled", "pending_review")
 # 「等用户」暂停态：既非终态，也不代表流水线停滞/断链（人工等待中，禁止自动重派发）
 PAUSED_ISSUE_STATUSES = ("awaiting_input",)
+# Issue #4238：需求层失败态（展示「失败待处置」）。与组织聚合目标态
+# ``_ORG_AGG_TERMINAL_TARGETS`` 的 failed 语义无关，此处只描述 issue.status。
+FAILED_ISSUE_STATUS = "failed"
 # 人工处置可恢复/可收敛的 issue.status 集合（new_carrier/reassign/close 共用单源）
-RESUMABLE_ISSUE_STATUSES = ("active", "processing") + PAUSED_ISSUE_STATUSES + ("pending_review",)
+# Issue #4238：failed 纳入可恢复集合——重派/人工处置可回 processing。
+RESUMABLE_ISSUE_STATUSES = (
+    ("active", "processing") + PAUSED_ISSUE_STATUSES + ("pending_review",)
+    + (FAILED_ISSUE_STATUS,)
+)
 # 允许被置为人工态（暂停）的起始状态：避免把已完成/已取消单据拉回。
 # Issue #2816 复审：pending_review 亦是终态载体可命中的在途状态，命中后同样要落
 # 「stage 置人工态」，故纳入可标记集合（completed/cancelled 仍排除）。
