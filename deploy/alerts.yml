@@ -509,3 +509,33 @@ groups:
         annotations:
           summary: "Webhook token mismatch for {{ $labels.repo }} (>10/min)"
           description: "More than 10 webhook requests per minute for repo {{ $labels.repo }} were rejected with a token mismatch for 5 minutes. Those events were dropped and will not be replayed. Correlate `token_fp=`/`expected_fp=` fingerprints in the webhook log or look up `obs_webhook_rejects` by (ip, token_fp), then remove the stale webhook secret on the platform side. See Issue #3750."
+
+      # Issue #4413：OBS 操作 5 分钟失败率（403/401 与 5xx/超时）。
+      # 分母 = grape_obs_op_duration_seconds_count（每个 op 的请求总数，存储层每 op 都计时），
+      # 分子 = grape_obs_op_failures_total 中 denied|upstream 档。
+      # 2026-11-25 现场基线：32 分钟内 50 次技能上传/更新 502、4 次附件预上传 500，
+      # 失败率≈100%，但 /metrics 无任何 OBS 序列 → 32 分钟无人定位。阈值 5% 取「偶发单点」
+      # 之上、正常运维重试之下；观察一周后按实际噪声调参。
+      - alert: GrapeObsOpFailureRateHigh
+        expr: |
+          sum(rate(grape_obs_op_failures_total{kind=~"denied|upstream"}[5m]))
+          /
+          clamp_min(sum(rate(grape_obs_op_duration_seconds_count[5m])), 1) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OBS operation failure rate > 5% (5m)"
+          description: "More than 5% of OBS operations failed with denied/upstream in the last 5 minutes. Correlate the `obs_op_failed op=... key=... status=... errorCode=... requestId=...` ERROR logs (requestId is the OBS-side `x-obs-request-id`): 401/403 means AK/SK rotation, bucket policy change or request signing; 5xx/timeouts mean the OBS endpoint. Check host clock skew (>15min → RequestTimeSkewed). See Issue #4413."
+
+      # Issue #4413：OBS 401/403 突发（凭据失效/桶策略/时钟偏移的确定性信号）。
+      # 单看失败率会被 5xx 摊薄；本规则按 status 分档直接抓「拒绝类」突增：
+      # 四台主控同时命中即共享凭据/策略/时钟面问题（非单机网络）。
+      - alert: GrapeObsOpDeniedBurst
+        expr: sum by (op, status) (increase(grape_obs_op_failures_total{kind="denied"}[5m])) > 20
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OBS denied burst op={{ $labels.op }} status={{ $labels.status }}"
+          description: "More than 20 OBS {{ $labels.op }} calls failed with HTTP {{ $labels.status }} in 5 minutes. This is the 2026-11-25 incident shape (skills upload/update 502, attachment pre-upload 500, skill gate blocked): verify AK/SK rotation, bucket policy and host NTP skew, then confirm the exact call with `obs_op_failed op=... status=... errorCode=... requestId=...` ERROR logs (requestId = OBS-side `x-obs-request-id`). See Issue #4413."
