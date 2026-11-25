@@ -63,7 +63,9 @@ def test_assignee_task_card_insert_writes_stage(monkeypatch):
 
     _row = c.execute("SELECT assignee, stage FROM issue WHERE id=?", (_card,)).fetchone()
     assert _row[0] == "alice"
-    assert _row[1] == "vod", "建档 INSERT 必须显式写 stage（否则该列无默认值 → NULL 脏行）"
+    # #4354 合并后：0 号 assignee 订阅卡属合成卡，显式写专用阶段 synthetic/pr
+    #（真实卡缺省 vod；两处建档共用 _stage_for_new_card 单点判定）。
+    assert _row[1] == "synthetic/pr", "合成卡建档 INSERT 必须显式写 stage"
 
 
 def test_issue_center_webhook_insert_writes_stage(monkeypatch):
@@ -117,4 +119,6 @@ def test_ensure_issue_card_minimal_insert_writes_stage():
 
     _sql = rt_public._ANY_QUERIES["issue_card_ensure_insert_plain"]
     assert "stage" in _sql, "最小建档 INSERT 必须写 stage 列"
-    assert "'vod'" in _sql, "最小建档 INSERT 必须写 'vod' 默认值"
+    # #4354 合并后 stage 改由 ensure_issue_card 按合成/真实卡传参（synthetic/pr | vod），
+    # SQL 里保留占位符即可，不再写字面量默认值。
+    assert "(?,?,?,?,'active',?,?)" in _sql

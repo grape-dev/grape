@@ -13196,7 +13196,6 @@ register_migration(
     post_check=_postcheck_release_guard_audit_table,
 )
 
-
 # ===== Issue #3819：task_messages.tool_call_id 补列 =====
 # tool_use/tool_finish 的 ACP toolCallId 此前只在实时 SSE fanout 透传，task_messages
 # 无该列 → 页面刷新/断线重连的 SSE 存量补发、跨 master DB 尾随与 GET /messages 回源
@@ -13222,7 +13221,6 @@ register_migration(
     post_check=_post_task_messages_tool_call_id,
 )
 
-
 # ===== Issue #4356：issue.stage 空值存量回填（202611250010，kind=backfill）=====
 # 15 行 stage NULL/'' 每次列表请求在 /mine、query_tasks 出口逐行 WARN（4 台主控合计
 # 174+ 条/小时），并被归一成 vod 让历史单在看板上显示错阶段。回填 SQL 住属主域
@@ -13245,4 +13243,21 @@ register_migration(
     domains=("runtime",),
     fn=_fn_issue_stage_backfill,
     post_check=_post_issue_stage_backfill,
+)
+
+# ===== Issue #4354：合成卡 stage 回填（存量修正，新建档已显式写 stage）=====
+# issue 归 runtime；版本号 202611260003：变基到 arch-weekly-11-ljt 后基线已占用
+# 202611260001（#4446 跨单放行审计表）与 202611260002（#3819 task_messages
+# tool_call_id 补列）；同号异名会被台账判「已执行」永久跳过。
+from src.domains.runtime.migrations.issue_synthetic_stage_backfill import (  # noqa: E402
+    backfill_synthetic_stage as _fn_issue_synthetic_stage_backfill,
+    verify_synthetic_stage as _post_issue_synthetic_stage_backfill,
+)
+register_migration(
+    version="202611260003",
+    name="issue4354-synthetic-stage-backfill",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue_synthetic_stage_backfill,
+    post_check=_post_issue_synthetic_stage_backfill,
 )

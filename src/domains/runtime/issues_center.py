@@ -14,6 +14,10 @@ import asyncio
 
 import os
 
+import threading
+
+import time
+
 from datetime import datetime
 
 from fastapi import Depends, HTTPException, Query, Request
@@ -296,6 +300,48 @@ def _get_gitcode_user_by_user_id(user_id) -> str:
         log.warning(f"_get_gitcode_user_by_user_id({uid}) failed: {e}")
         return ""
 
+# Issue #4354：assignee/PR 订阅合成卡口径——`issue_number=0`（numeric 列落 0 的合成
+# ident）与 `pr_<N>_<uuid>` 伪 id 都不是真实需求。建档与 /mine 出口共用同一判定，
+# 避免两处口径漂移（Spec 决策：抽公共判定）。
+_SYNTHETIC_STAGE = "synthetic/pr"
+
+
+def _is_synthetic_ident(issue_number, ident=None) -> bool:
+    """是否为合成任务卡 ident（`0` / 空 / `pr_`/`pr-` 前缀）。"""
+    raw = ident if ident is not None else issue_number
+    text = str(raw if raw is not None else "").strip().lstrip("#").strip()
+    if text in ("", "0"):
+        return True
+    return text.lower().startswith(("pr_", "pr-", "pr:"))
+
+
+def _synthetic_kind(issue_number, ident=None) -> str:
+    """合成卡细分：PR 订阅卡返回 `pr_subscription`，其余合成键返回空串。"""
+    raw = ident if ident is not None else issue_number
+    text = str(raw if raw is not None else "").strip().lstrip("#").strip().lower()
+    return "pr_subscription" if text.startswith(("pr_", "pr-", "pr:")) else ""
+
+
+def _stage_for_new_card(repo_key: str, issue_number) -> str:
+    """新卡落库 stage：合成卡固定 `synthetic/pr`，真实卡沿用当前阶段、缺省 `vod`。
+
+    Issue #4354：原 INSERT 列清单不含 stage，列无有效默认值 → NULL，随后 /mine 出口
+    逐行归一告警；显式写入消除根因。真实卡缺省 `vod` 与列 DEFAULT 及 /mine 归一口径
+    对齐（#4356 基线）。
+    """
+    if _is_synthetic_ident(issue_number):
+        return _SYNTHETIC_STAGE
+    try:
+        from src.api.session_store import get_issue_stage
+        _st = get_issue_stage(repo_key, f"#{issue_number}") or {}
+        _cur = str(_st.get("stage") or "").strip()
+        if _cur:
+            return _cur
+    except Exception as _e:  # noqa: BLE001 - 阶段解析失败不阻断建档
+        log.debug(f"_stage_for_new_card: stage lookup skipped ({repo_key}#{issue_number}): {_e}")
+    return "vod"
+
+
 def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue_number: int,
                                title: str, task_description: str) -> int | None:
     """为「指定 assignee + Issue」建/复用任务中心卡片（active）；区别于移除的 create，仅服务 notify 分配语义。
@@ -329,9 +375,10 @@ def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue
             log.debug(f"_ensure_assignee_task_card: created_by lookup skipped: {_e}")
             _cb = ""
         c.execute(
-            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, created_by, stage) "
-            "VALUES (?,?,?,?,?,?,'active',?,?,?,?,'vod')",
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, created_by) "
+            "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?)",
             (user_id, assignee, repo_key, issue_number, title, task_description,
+             _stage_for_new_card(repo_key, issue_number),
              _get_issue_subtask_mode(repo_key, issue_number), _get_issue_parent(repo_key, issue_number),
              _get_issue_parent_id(repo_key, issue_number), _cb or (assignee or ""))
         )
@@ -573,9 +620,10 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
             # 不回退 assignee/target（责任人 ≠ 创建人），与 #805 创建人口径一致。
             _created_by_insert = (creator or "").strip() or (sender or "").strip()
             c.execute(
-                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by, stage) "
-                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,'vod')",
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
+                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?)",
                 (user_id, target, repo_key, issue_number, title, description,
+                 _stage_for_new_card(repo_key, issue_number),
                  _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
                  _created_by_insert)
             )
@@ -5598,7 +5646,12 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         _st = _stage_map.get((_rk, _issue_id))
         _issue_scene_id = (_st.get("scene_id") or "") if _st else ""
         _stage = (_st.get("stage") or "") if _st else ""
-        if not _stage:
+        # Issue #4354：合成卡（issue_number=0 / pr_* 伪 id）不是真实需求——固定
+        # synthetic/pr 口径且**逐行 WARNING 豁免**（原 3 行 × ~80 请求/小时 ≈ 244 条/h）。
+        _is_synthetic = _is_synthetic_ident(r[3])
+        if _is_synthetic:
+            _stage = _SYNTHETIC_STAGE
+        elif not _stage:
             # Issue #2111（#1214/#1999 遗留收敛，#1214 移植）：/mine 出口空值归一——建档/阶段推进
             # 窗口 issue 表该列可为 NULL/空串，原样透传（""）与 detail/list 出口
             # 「恒非空 vod」口径分歧；与 DB 默认值一致归一并打 warning 保留可观测性。
@@ -5637,6 +5690,9 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             "scene_name": _scene_name,
             "scene_source": _scene_source,
             "stage": _stage,
+            # Issue #4354：合成卡标识（前端据此隐藏 `#0` 并标注「PR 订阅卡」）。
+            "is_synthetic": _is_synthetic,
+            "synthetic_kind": _synthetic_kind(r[3]),
             "is_running": _has_running_agent,
             "agent_statuses": _agent_status_map.get((_rk, _issue_id), []),
             "is_pr": (_rk, _issue_id) in _pr_issue_keys,

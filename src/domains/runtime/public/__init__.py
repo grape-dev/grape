@@ -2783,12 +2783,13 @@ _ANY_QUERIES: dict[str, str] = {
     'autopilot_execution_brief': 'SELECT id, task_id FROM autopilot_executions WHERE id=?',
     'autopilot_execution_findings': (
         'SELECT task_id, findings_json FROM autopilot_executions WHERE id=?'),
+    # Issue #4354：建档显式写入 stage（原列清单缺失 → 无有效默认值落 NULL，
+    # 导致 /mine 出口逐行归一 WARNING）。合成 ident 固定 synthetic/pr，真实卡 issue。
     'issue_card_ensure_insert_plain': (
-        # Issue #4356：建档最小行显式写 stage（='vod'，对齐建列默认口径）。
-        # 此前不写该列 → 该列在存量库无 DB 默认值 → 行落库即 stage=NULL，
-        # 列表出口每请求归一 WARN；后续 UPDATE 收编字段若不含 stage 就一直脏着。
-        "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, created_by, stage) "
-        "VALUES (?,?,?,?,'active',?,'vod')"),
+        # Issue #4356/#4354：建档最小行显式写 stage（合成卡 synthetic/pr，真实卡 vod），
+        # 由 ensure_issue_card 传参决定；此前不写该列 → 存量库无 DB 默认值 → 落 NULL。
+        "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, stage, created_by) "
+        "VALUES (?,?,?,?,'active',?,?)"),
     'issue_state_legacy_row': 'SELECT id, stage, owner_agent, a2a_seq, updated_at, assignee, scene_id, scene_user_id, parent_issue_id, is_subtask_mode, allow_scene_override FROM issue_state WHERE repo_key=? AND issue_id=?',
     'issue_children_by_parent': 'SELECT issue_number, stage, owner_agent FROM issue WHERE repo_key=? AND parent_issue_id=? ORDER BY issue_number',
     'issue_release_children': "SELECT id, issue_number, title, status, stage, release_candidate_sha, release_target_env, release_evidence_ref, release_result, release_failure_reason, release_approved_by, release_approved_at, created_at, completed_at FROM issue WHERE repo_key=? AND parent_issue_number=? AND release_target_env != '' ORDER BY id DESC",
@@ -4924,8 +4925,10 @@ def ensure_issue_card(repo_key: str, issue_number, assignee: str = "",
     except Exception as exc:  # noqa: BLE001 - 身份解析失败按 "无绑定用户" 处理（原 COALESCE 语义）
         log.warning(f"ensure_issue_card: user_id lookup failed ({assignee}): {exc}")
         _uid = 0
+    _ident = str(issue_number if issue_number is not None else "").strip().lstrip("#").lower()
+    _stage = "synthetic/pr" if (_ident in ("", "0") or _ident.startswith(("pr_", "pr-", "pr:"))) else "issue"
     try:
-        exec_any("issue_card_ensure_insert_plain", (_uid, assignee, repo_key, issue_number, assignee))
+        exec_any("issue_card_ensure_insert_plain", (_uid, assignee, repo_key, issue_number, _stage, assignee))
         return True
     except Exception:
         # 并发下唯一键冲突 → 行已由对端建好，等同"无行才建"的幂等语义
