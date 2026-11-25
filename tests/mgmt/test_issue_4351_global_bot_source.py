@@ -1,0 +1,81 @@
+"""Issue #4351：路径 A 全局 bot token「来源显式化」用例。
+
+背景（生产 2026-11-25）：`grape-dsh`（gitlab / gitee）路径 A 仓库拿不到全局 bot
+凭据，`GlobalBotToken._fetch` 拿到空串就静默返回，运维只能看到同一句 WARNING，
+无法区分「没配」「配错」「被删」。本用例锁定新增的 `global_bot_token_source`：
+
+- 判定序与 `get_global_bot_token_for` **同序同判据**（平台行 → meta → 种子文件 → none）；
+- provider 泛型：gitlab / gitee 与存量平台走同一套键派生（不按平台名硬编码）；
+- 域外只经 `src.domains.mgmt.public` 消费（不直连 mgmt.user.db）。
+"""
+from __future__ import annotations
+
+from src.domains.mgmt import public as mgmt_public
+from src.domains.mgmt.user import db as user_db
+
+
+def _wire(monkeypatch, *, platform="", meta="", seed="", migrated="1"):
+    """打桩三处来源 + 迁移标记（不动真库）。"""
+    monkeypatch.setattr(user_db, "_platform_bot_token", lambda provider: platform)
+
+    def _meta(key):
+        if key == "global_bot_token_migrated":
+            return migrated
+        if key.startswith("global_bot_") and key.endswith("_token"):
+            return meta
+        return ""
+
+    monkeypatch.setattr(user_db, "get_meta_value", _meta)
+    monkeypatch.setattr(user_db, "_bot_seed_value",
+                        lambda provider, kind: seed if kind == "token" else "")
+
+
+def test_source_platform_row_wins_for_new_providers(monkeypatch):
+    """D110 真源（平台行 bot_token_enc）命中 → platform_row（gitee / gitlab 同口径）。"""
+    _wire(monkeypatch, platform="enc-token", meta="meta-token", seed="seed-token")
+    assert user_db.global_bot_token_source("gitee") == "platform_row"
+    assert user_db.global_bot_token_source("gitlab") == "platform_row"
+
+
+def test_source_meta_is_provider_derived(monkeypatch):
+    """平台行空 → meta `global_bot_<provider>_token`（新平台不落 gitcode/github 字面量）。"""
+    _wire(monkeypatch, meta="meta-token")
+    assert user_db.global_bot_token_source("gitlab") == "meta"
+    assert user_db.global_bot_token_source("gitee") == "meta"
+    assert user_db.global_bot_token_source("gitcode") == "meta"
+
+
+def test_source_file_only_before_migration(monkeypatch):
+    """种子文件 fallback 仅在迁移未完成窗口内算来源（同 _cached_get_meta 判据）。"""
+    _wire(monkeypatch, seed="seed-token", migrated="0")
+    assert user_db.global_bot_token_source("gitee") == "file"
+    # 迁移完成后文件不再是权威：meta 空即「未配置」，不能被旧文件顶回来
+    _wire(monkeypatch, seed="seed-token", migrated="1")
+    assert user_db.global_bot_token_source("gitee") == "none"
+
+
+def test_source_none_when_every_chain_empty(monkeypatch):
+    """三处皆空 → none（路径 A 必然无可用凭据，可归因结论而非猜测量）。"""
+    _wire(monkeypatch)
+    assert user_db.global_bot_token_source("gitlab") == "none"
+
+
+def test_source_matches_token_resolution(monkeypatch):
+    """来源结论与实际解析一致：来源≠none ⇔ token 非空。"""
+    _wire(monkeypatch, meta="meta-token")
+    monkeypatch.setattr(user_db, "_cached_get_meta", lambda key, file_fallback_fn=None: "meta-token")
+    assert user_db.global_bot_token_source("gitee") == "meta"
+    assert user_db.get_global_bot_token_for("gitee") == "meta-token"
+
+    _wire(monkeypatch)
+    monkeypatch.setattr(user_db, "_cached_get_meta", lambda key, file_fallback_fn=None: "")
+    assert user_db.global_bot_token_source("gitee") == "none"
+    assert user_db.get_global_bot_token_for("gitee") == ""
+
+
+def test_public_entry_delegates(monkeypatch):
+    """域外唯一入口：`mgmt.public.global_bot_token_source` 与 db 层同结论。"""
+    _wire(monkeypatch, platform="enc-token")
+    assert mgmt_public.global_bot_token_source("gitlab") == "platform_row"
+    _wire(monkeypatch)
+    assert mgmt_public.global_bot_token_source("gitlab") == "none"

@@ -6387,6 +6387,16 @@ def global_bot_token_for(provider: str) -> str:
     return _impl(provider)
 
 
+def global_bot_token_source(provider: str) -> str:
+    """路径 A 全局 bot token 的实际来源（platform_row/meta/file/none，Issue #4351）。
+
+    域外（api / runtime）判定「缺凭据」时用：不直连 `mgmt.user.db`。
+    """
+    from src.domains.mgmt.user.db import global_bot_token_source as _impl
+
+    return _impl(provider)
+
+
 def global_gitcode_bot_token() -> str:
     """全局 GitCode bot token（统一入口的向后兼容名）。"""
     from src.domains.mgmt.user.db import _get_global_bot_token as _impl

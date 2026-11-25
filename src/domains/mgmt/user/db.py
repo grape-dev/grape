@@ -6099,6 +6099,36 @@ def get_global_bot_token_for(provider: str) -> str:
     # D110：种子文件按 provider 取值（不再限于 gitcode/github 两平台的历史字段名）
     return _cached_get_meta(key, file_fallback_fn=lambda: _bot_seed_value(provider, "token"))
 
+#: 路径 A 全局 bot token 的来源标识（Issue #4351）
+GLOBAL_BOT_TOKEN_SOURCES = ("platform_row", "meta", "file", "none")
+
+
+def global_bot_token_source(provider: str) -> str:
+    """路径 A 全局 bot token 的**实际来源**（Issue #4351「空串不再静默」）。
+
+    与 `get_global_bot_token_for` **同序同判据**（不新增第二套优先级）：
+      1. `platform_row` = grape_t_repo_platforms.bot_token_enc 有值且可解密（D110 真源）；
+      2. `meta`         = meta `global_bot_<provider>_token` 有值；
+      3. `file`         = 种子文件 `<provider>.token` 有值且迁移未完成窗口内生效；
+      4. `none`         = 三处皆空 —— 路径 A 仓库必然无可用凭据。
+
+    只在 token 为空时被消费（缺 token 告警 / 缺凭据 HTTP 回执），把「静默空串」
+    变成可归因结论：运维据此区分「没配」与「配错/被清」。空值不缓存（同
+    `_cached_get_meta` 的 D22 口径），故来源判定与当次解析结论一致。
+    """
+    try:
+        if _platform_bot_token(provider):
+            return "platform_row"
+        if get_meta_value(f"global_bot_{provider}_token"):
+            return "meta"
+        _migrated = get_meta_value("global_bot_token_migrated") == "1"
+        if not _migrated and _bot_seed_value(provider, "token"):
+            return "file"
+    except Exception as e:
+        log.debug(f"global_bot_token_source({provider}) failed: {e}")
+        return "none"
+    return "none"
+
 def get_global_gitee_bot_username() -> str:
     """统一入口：DB meta 表读取（60s 缓存）。
 
