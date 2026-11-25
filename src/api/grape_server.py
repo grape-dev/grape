@@ -166,11 +166,8 @@ async def lifespan(app: FastAPI):
 
     # Issue #4368：凭据密钥环启动自检（非法 kid / 缺失历史 kid / 生产含 dev 告警）。
     # 仅提升可见性，不阻断启动；密钥环为空或生产仅 dev 时 _startup_security_check 已拦截。
-    try:
-        from src.domains.mgmt.auth.credential_crypto import audit_keyring
-        audit_keyring()
-    except Exception as _kr_err:
-        log.warning(f"credential keyring startup audit skipped (non-fatal): {_kr_err}")
+    from src.domains.mgmt.auth.credential_crypto import startup_audit
+    startup_audit()
 
     # GSB：注册本进程 + 起 30s 心跳（失败只告警，不影响 mgmt 启动）。
     # 注册走 HTTP，注册端慢或不可达时会把端口监听一起拖住；

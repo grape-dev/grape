@@ -2824,11 +2824,11 @@ def get_task(task_id) -> dict | None:
     try:
         from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
         if isinstance(_t.get("env_extra"), str) and _t["env_extra"]:
-            _cred_id = runtime_credential_id(_t.get("runtime_id"))
+            # QA #4368 Optional：credential_id 仅在失败告警时反查，成功路径不多查一次库。
             _t["env_extra"], _env_err = decrypt_env_extra_with_status(
                 _t["env_extra"], task_id=_t.get("id") or task_id,
                 agent_type=_t.get("agent_type") or "",
-                credential_id=_cred_id)
+                credential_id=lambda: runtime_credential_id(_t.get("runtime_id")))
             if _env_err:
                 # Issue #4368：读侧「解不开」与「未配置」可分辨——坏信封在出参留原因码
                 _t["env_extra_error"] = _env_err

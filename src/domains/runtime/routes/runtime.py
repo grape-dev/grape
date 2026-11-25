@@ -2678,6 +2678,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token)
         "skill": task.get("skill") or "",
         "prompt": task.get("prompt") or "",
         "env_extra": task.get("env_extra") or "{}",
+        "env_extra_error": task.get("env_extra_error") or "",
         "cwd": _cwd,
         "repo_key": task.get("repo_key") or "",
         "issue_id": task.get("issue_id") or "",

@@ -55,10 +55,12 @@ ENVELOPE_PREFIX = "enc:v1:"
 # - ENV_EXTRA_KEY_UNKNOWN           ：信封 kid 不在本进程密钥环（读写侧密钥环不一致）
 # - ENV_EXTRA_DECRYPT_FAILED        ：kid 在环内但密文损坏/认证失败
 # - ENV_EXTRA_CRYPTO_UNAVAILABLE    ：本进程缺 cryptography 库，无法解密
+# - ENV_EXTRA_PLAINTEXT_INVALID      ：非信封（存量明文）行不是 JSON 对象，无法解析
 ENV_EXTRA_NOT_CONFIGURED = "ENV_EXTRA_NOT_CONFIGURED"
 ENV_EXTRA_KEY_UNKNOWN = "ENV_EXTRA_KEY_UNKNOWN"
 ENV_EXTRA_DECRYPT_FAILED = "ENV_EXTRA_DECRYPT_FAILED"
 ENV_EXTRA_CRYPTO_UNAVAILABLE = "ENV_EXTRA_CRYPTO_UNAVAILABLE"
+ENV_EXTRA_PLAINTEXT_INVALID = "ENV_EXTRA_PLAINTEXT_INVALID"
 
 # 机器级静态 OV conf 路径（C2：共享引擎全任务共用一个 OV 账号）
 _STATIC_OV_CONF_SUBPATH = os.path.join(".openviking", "ovcli.conf")
@@ -327,7 +329,14 @@ def _report_decrypt_failure(code: str, kid: str, *, task_id: str, error: Excepti
     ``status/task_id/credential_id/host/kind/kid/code``——27 条/h 的事故可按行定位来源；
     同时递增 ``grape_env_extra_decrypt_failures_total{code,kid}`` 并写
     ``agent_tasks.errors`` 诊断槽（嵌套持 db_lock 时跳过写）。绝不输出密文或明文。
+    ``credential_id`` 可为 callable：仅在真正告警（失败）时才反查 runtime 的凭据 id，
+    成功路径不额外查库。
     """
+    if callable(credential_id):
+        try:
+            credential_id = credential_id()
+        except Exception:  # noqa: BLE001 - 定位字段查询失败只降级为 "-"
+            credential_id = None
     _record_decrypt_failure(code, kid)
     log.warning(
         "env_extra 解密失败（按空 env 处理，任务凭据需重新下发）: %s "
@@ -453,8 +462,12 @@ def _parse_env_json(text: str) -> dict:
 
 
 def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
-                          plaintext_policy: str, agent_type: str = "") -> dict:
-    """存量明文行：按策略自愈/报告，返回解析出的 env（坏值 → {}）。"""
+                          plaintext_policy: str, agent_type: str = "") -> tuple[dict, str]:
+    """存量明文行：按策略自愈/报告，返回 ``(env, status)``。
+
+    坏值（非 JSON 对象）映射到 ``ENV_EXTRA_PLAINTEXT_INVALID``，不再与「正常但为空」
+    混同（QA #4368 Optional）。
+    """
     kind = (row_kind or "agent_tasks").strip() or "agent_tasks"
     policy = (plaintext_policy or "heal").strip().lower()
     if policy not in PLAINTEXT_POLICIES:
@@ -467,7 +480,7 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
         # 坏值（非 JSON 对象）：无法加密 → 保留原值，计数 + 节流告警
         _plaintext_report("unparseable", task_id=task_id, kind=kind,
                           agent_type=agent_type)
-        return {}
+        return {}, ENV_EXTRA_PLAINTEXT_INVALID
     env = parsed
     if policy == "heal" and task_id:
         # QA #3770 Required：嵌套在 claim 的 db_lock 段内（单库/同域拓扑）时不自愈
@@ -475,7 +488,7 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
         if _nested_under_process_db_lock():
             _plaintext_report("report_only", task_id=task_id, kind=kind, env=env,
                               agent_type=agent_type)
-            return env
+            return env, ""
         err = ""
         sealed = ""
         try:
@@ -493,17 +506,17 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
                     # rowcount=0：行已被并发路径加密/删除/覆盖——按 heal_skipped 计数
                     # （不告警）；若被覆盖为新明文，下一次读会再次自愈
                     _record_plaintext("heal_skipped")
-                return env
+                return env, ""
             except Exception as e:
                 err = type(e).__name__
         _plaintext_report("heal_failed", task_id=task_id, kind=kind, env=env, err=err,
                           agent_type=agent_type)
-        return env
+        return env, ""
     # report 策略 / 无行 id（无 DB 写通道）：按设计不自愈——计数 + 节流告警
-    # （QA #3770：与真失败分开计，heal_failed 不虚高）
+    # （QA #3770：与 heal_failed 分开计，heal_failed 不虚高）
     _plaintext_report("report_only", task_id=task_id, kind=kind, env=env,
                       agent_type=agent_type)
-    return env
+    return env, ""
 
 
 def _decrypt_alert_host() -> str:
@@ -523,7 +536,8 @@ def decrypt_env_extra_with_status(raw, *, task_id: str = "", row_kind: str = "ag
     status ∈ 见 `ENV_EXTRA_*` 常量；``decrypt_env_extra`` 委托本函数并只返回 env，
     既有调用点契约不变。参数含义同 ``decrypt_env_extra``；``agent_type`` 为告警归属
     （#4444，只进日志不进指标标签）；``credential_id`` 仅用于告警定位
-    （任务 runtime 的宿主凭据 id，未知传 None）。
+    （任务 runtime 的宿主凭据 id，未知传 None；也可传 callable，仅在失败告警
+    时反查，成功路径不额外查库）。
     """
     if isinstance(raw, dict):
         return raw, ""
@@ -532,18 +546,26 @@ def decrypt_env_extra_with_status(raw, *, task_id: str = "", row_kind: str = "ag
     if not raw.startswith(ENVELOPE_PREFIX):
         return _handle_plaintext_row(raw, task_id=task_id, row_kind=row_kind,
                                      plaintext_policy=plaintext_policy,
-                                     agent_type=agent_type), ""
+                                     agent_type=agent_type)
     text = raw[len(ENVELOPE_PREFIX):]
     if text.lstrip().startswith("{"):
         # 开发模式（无 cryptography 库）信封内为明文 JSON（credential_crypto 降级）
         return _parse_env_json(text), ""
-    from src.domains.mgmt.auth.credential_crypto import UnknownKeyError, decrypt
+    from src.domains.mgmt.auth.credential_crypto import (
+        KeyringConfigError, UnknownKeyError, decrypt)
     kid = text.split(":", 1)[0] if ":" in text else ""
     try:
         return _parse_env_json(decrypt(text)), ""
     except UnknownKeyError as e:
         _report_decrypt_failure(ENV_EXTRA_UNKNOWN_KID, getattr(e, "kid", "") or kid,
                                 task_id=task_id, error=e,
+                                status=ENV_EXTRA_KEY_UNKNOWN, row_kind=row_kind,
+                                credential_id=credential_id)
+        return {}, ENV_EXTRA_KEY_UNKNOWN
+    except KeyringConfigError as e:
+        # 密钥环拒绝（如生产仅含 dev）：本进程用不了这枚 kid，按 KEY_UNKNOWN 归因，
+        # 不能误报成「缺 cryptography 库」（QA #4368 Optional）。
+        _report_decrypt_failure(ENV_EXTRA_UNKNOWN_KID, kid, task_id=task_id, error=e,
                                 status=ENV_EXTRA_KEY_UNKNOWN, row_kind=row_kind,
                                 credential_id=credential_id)
         return {}, ENV_EXTRA_KEY_UNKNOWN

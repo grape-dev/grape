@@ -25,9 +25,11 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 from src.domains.mgmt.auth import credential_crypto as cc  # noqa: E402
 from src.domains.runtime.engine.env_extra_security import (  # noqa: E402
     ENVELOPE_PREFIX,
+    ENV_EXTRA_CRYPTO_UNAVAILABLE,
     ENV_EXTRA_DECRYPT_FAILED,
     ENV_EXTRA_KEY_UNKNOWN,
     ENV_EXTRA_NOT_CONFIGURED,
+    ENV_EXTRA_PLAINTEXT_INVALID,
     decrypt_env_extra_with_status,
     encrypt_env_extra,
 )
@@ -71,7 +73,7 @@ def test_audit_keyring_reports_invalid_and_missing(monkeypatch, caplog):
     assert res["kids"] == ["real"]
     assert res["current"] == "real"
     assert res["missing"] == ["legacy-kid"]
-    assert set(res["invalid"]) == {"bad-no-sep", "badshort"}
+    assert set(res["invalid"]) == {"#2(no-kid)", "badshort(bad-length)"}
     assert "legacy-kid" in caplog.text
     assert "badshort" in caplog.text
 
@@ -90,9 +92,32 @@ def test_audit_keyring_no_required_kids_is_quiet(monkeypatch, caplog):
     assert "missing historical kids" not in caplog.text
 
 
+def test_invalid_keyring_entry_never_echoes_raw_key_material(monkeypatch, caplog):
+    """裸 base64 密钥漏写 kid: 时，告警/返回值不得回显该密钥材料（QA #4368 Optional）。"""
+    from src.kernel import security_config as sc
+
+    bare_key = REAL_KEY_B64
+    monkeypatch.setattr(
+        sc, "get_credential_keys", lambda: f"real:{REAL_KEY_B64},{bare_key}")
+    monkeypatch.setattr(sc, "is_production", lambda: False)
+    monkeypatch.delenv(cc.REQUIRED_KIDS_ENV, raising=False)
+
+    with caplog.at_level(logging.WARNING):
+        res = cc.audit_keyring()
+
+    assert bare_key not in caplog.text
+    assert all(bare_key not in item for item in res["invalid"])
+
+
+def test_startup_audit_never_raises(monkeypatch):
+    monkeypatch.setattr(cc, "audit_keyring", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    cc.startup_audit()
+
+
 # ─────────────────────────── 生产写侧收口 ───────────────────────────
 
 def test_production_skips_dev_as_current_signing_key(monkeypatch):
+    pytest.importorskip("cryptography")
     from src.kernel import security_config as sc
 
     monkeypatch.setattr(
@@ -115,6 +140,24 @@ def test_production_only_dev_still_rejected(monkeypatch):
 
     with pytest.raises(RuntimeError):
         cc._get_current_key()
+
+
+def test_production_reselects_non_dev_when_latched_as_dev(monkeypatch):
+    """进程先以非生产判定 latch dev、之后变生产：加密应改选非 dev 而非硬失败。"""
+    pytest.importorskip("cryptography")
+    from src.kernel import security_config as sc
+
+    monkeypatch.setattr(
+        sc, "get_credential_keys", lambda: f"dev:{DEV_KEY_B64},real:{REAL_KEY_B64}")
+    monkeypatch.setattr(sc, "is_production", lambda: True)
+    cc._keys.update({"dev": base64.b64decode(DEV_KEY_B64),
+                     "real": base64.b64decode(REAL_KEY_B64)})
+    cc._current_key_id = "dev"
+    cc._loaded = True
+
+    sealed = cc.encrypt("secret-value")
+    assert sealed.startswith("real:")
+    assert cc._current_key_id == "real"
 
 
 # ─────────────────────────── 读侧原因码 / 告警 ───────────────────────────
@@ -144,10 +187,36 @@ def test_unknown_kid_status_and_warning_is_locatable(monkeypatch, caplog):
 
 
 def test_corrupt_envelope_status_distinguishes_decrypt_failure(monkeypatch):
+    pytest.importorskip("cryptography")
     _dev_keyring(monkeypatch)
     raw = ENVELOPE_PREFIX + f"dev:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA=="
     env, status = decrypt_env_extra_with_status(raw, task_id="t_corrupt")
     assert env == {} and status == ENV_EXTRA_DECRYPT_FAILED
+
+
+def test_crypto_unavailable_status_when_library_missing(monkeypatch):
+    def _raise(_text):
+        raise RuntimeError("cryptography library not installed, cannot decrypt")
+
+    monkeypatch.setattr(cc, "decrypt", _raise)
+    env, status = decrypt_env_extra_with_status(
+        ENVELOPE_PREFIX + "real:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA==")
+    assert env == {} and status == ENV_EXTRA_CRYPTO_UNAVAILABLE
+
+
+def test_keyring_refusal_maps_to_key_unknown_not_crypto_unavailable(monkeypatch):
+    def _raise(_text):
+        raise cc.KeyringConfigError("refusing built-in 'dev' in production")
+
+    monkeypatch.setattr(cc, "decrypt", _raise)
+    env, status = decrypt_env_extra_with_status(
+        ENVELOPE_PREFIX + "dev:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA==")
+    assert env == {} and status == ENV_EXTRA_KEY_UNKNOWN
+
+
+def test_unparseable_plaintext_row_has_distinct_status():
+    env, status = decrypt_env_extra_with_status("not-json{")
+    assert env == {} and status == ENV_EXTRA_PLAINTEXT_INVALID
 
 
 # ─────────────────────────── get_task 出参 ───────────────────────────
@@ -177,3 +246,19 @@ def test_get_task_surfaces_env_extra_error(monkeypatch):
             c.execute("DELETE FROM events WHERE repo_key=?", (repo,))
             c.execute("DELETE FROM devops_agent_session WHERE repo_key=?", (repo,))
             db.commit()
+
+
+def test_task_detail_route_surfaces_env_extra_error(monkeypatch):
+    """QA #4368 Required：任务详情端点必须透出 env_extra_error，与接管详情同口径。"""
+    from src.domains.runtime.routes import runtime as rt
+
+    monkeypatch.setattr(rt.service, "get_task", lambda _tid: {
+        "id": "t_detail_4368", "status": "failed", "agent_type": "coding",
+        "skill": "coding-cli", "prompt": "p", "env_extra": {},
+        "env_extra_error": ENV_EXTRA_KEY_UNKNOWN, "cwd": "/tmp/w",
+        "repo_key": "gitcode:owner/repo", "issue_id": "#4368",
+        "runtime_id": 0, "event_seq": 1, "server_url": "http://localhost",
+    })
+
+    res = rt.get_task_detail("t_detail_4368", user={})
+    assert res["env_extra_error"] == ENV_EXTRA_KEY_UNKNOWN

@@ -4,12 +4,13 @@
 
 | 文件 | 改动 |
 |---|---|
-| `src/domains/mgmt/auth/credential_crypto.py` | 抽出 `_parse_keyring`；生产环境当前签发 kid 跳过 `dev`；新增 `keyring_kids()` / `audit_keyring()`；非法 kid 项告警 |
-| `src/domains/runtime/engine/env_extra_security.py` | 新增状态常量与 `decrypt_env_extra_with_status()`；`decrypt_env_extra` 委托；WARNING 补 `status/task_id/credential_id/host/kid` |
-| `src/domains/runtime/engine/service.py` | `get_task` 走带状态解密，坏信封写 `env_extra_error` |
-| `src/domains/runtime/routes/runtime.py` | 接管详情返回 `env_extra_error` |
+| `src/domains/mgmt/auth/credential_crypto.py` | 抽出 `_parse_keyring`；生产环境当前签发 kid 跳过 `dev`（latch 后也会改选）；新增 `audit_keyring()` / `startup_audit()`；非法项告警不回显原始配置 |
+| `src/domains/runtime/engine/env_extra_security.py` | 新增状态常量与 `decrypt_env_extra_with_status()`；`decrypt_env_extra` 委托；WARNING 补 `status/task_id/credential_id/host/kid`；坏明文行独立原因码 |
+| `src/domains/runtime/engine/service.py` | `get_task` 走带状态解密，坏信封写 `env_extra_error`；credential_id 仅失败时反查 |
+| `src/domains/runtime/routes/runtime.py` | 任务详情 / 接管详情均返回 `env_extra_error` |
 | `src/domains/runtime/engine/agent.py`、`cloud_worker.py` 等调用点 | 传入 `task_id`/`credential_id`，让 worker 侧 WARNING 可定位 |
-| `src/api/main.py`、`src/api/grape_server.py` | lifespan 启动自检调用 `audit_keyring()`（非阻断） |
+| `src/api/main.py`、`src/api/grape_server.py` | lifespan 单点调用 `startup_audit()`（非阻断） |
+| `.env.example`、`help/developer/06-security-and-engine.md` | 补 `GRAPE_REQUIRED_CREDENTIAL_KIDS` 与「4 主控 + worker 同一 kid 集合」说明 |
 
 ## 关键设计决策
 

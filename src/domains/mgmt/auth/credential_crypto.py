@@ -18,6 +18,10 @@ _current_key_id: str = ""
 _loaded = False
 _load_lock = threading.Lock()
 
+# 最近一次解析结果（audit_keyring 与 _load_keys 同源，避免重复解析 raw）
+_last_ordered: list[str] = []
+_last_invalid: list[str] = []
+
 # 内置开发常量密钥的 kid（公开常量；生产环境禁止用它签发信封）
 DEV_KID = "dev"
 
@@ -25,30 +29,39 @@ DEV_KID = "dev"
 REQUIRED_KIDS_ENV = "GRAPE_REQUIRED_CREDENTIAL_KIDS"
 
 
+class KeyringConfigError(RuntimeError):
+    """密钥环配置在当前环境不可用（如生产环境仅含内置 dev）——区别于「缺库」。"""
+
+
 def _parse_keyring(raw: str) -> tuple[dict[str, bytes], list[str], list[str]]:
     """解析 `kid1:key1,kid2:key2` 配置。
 
     返回 `(parsed, ordered, invalid)`：parsed 为 kid→32 字节密钥，ordered 保留配置顺序，
-    invalid 为无法解析/长度非 32 字节的 kid 列表（用于启动自检告警，不静默跳过）。
+    invalid 为无法解析/长度非 32 字节的项（用于启动自检告警，不静默跳过）。
+
+    invalid 只记录序号与原因（如 `#3(no-kid)` / `cred1(bad-length)`），**绝不回显
+    原始配置片段**——运维把裸 base64 密钥漏写 `kid:` 贴进 credential_keys 时，
+    密钥材料不能随日志进 Loki。
     """
     parsed: dict[str, bytes] = {}
     ordered: list[str] = []
     invalid: list[str] = []
-    for pair in (raw or "").split(","):
+    for idx, pair in enumerate((raw or "").split(","), start=1):
         pair = pair.strip()
         if not pair:
             continue
         if ":" not in pair:
-            invalid.append(pair)
+            invalid.append(f"#{idx}(no-kid)")
             continue
         kid, key_b64 = pair.split(":", 1)
+        label = kid.strip() or f"#{idx}"
         try:
             key = base64.b64decode(key_b64)
         except Exception:
-            invalid.append(kid or pair)
+            invalid.append(f"{label}(bad-base64)")
             continue
         if len(key) != 32:
-            invalid.append(kid or pair)
+            invalid.append(f"{label}(bad-length)")
             continue
         parsed[kid] = key
         ordered.append(kid)
@@ -67,7 +80,7 @@ def _load_keys():
     Issue #4368：生产环境即使配置里同时含 `dev` 与真实密钥，也**不选 dev 作为当前签发
     kid**（仍保留在环中用于解历史信封）；配置中无法解析的 kid 逐项告警。
     """
-    global _loaded, _current_key_id
+    global _loaded, _current_key_id, _last_ordered, _last_invalid
     if _loaded:
         return
 
@@ -80,6 +93,8 @@ def _load_keys():
         raw = get_credential_keys()
 
         parsed, ordered, invalid = _parse_keyring(raw)
+        _last_ordered = ordered
+        _last_invalid = invalid
         if invalid:
             log.warning(
                 "credential_keys: %d 个 kid 项无法解析已跳过 kids=%s —— "
@@ -101,7 +116,7 @@ def _load_keys():
         _forbidden = forbid_dev_envelope_reason()
         prod = is_production()
         if _forbidden and set(parsed) == {DEV_KID}:
-            raise RuntimeError(
+            raise KeyringConfigError(
                 "refusing built-in 'dev' credential key in production（公开常量，等价明文存凭据）"
                 f"：生产判据命中：{_forbidden}。请在 configs/security.json 配置真实 "
                 "credential_keys；应急放行需显式设置 GRAPE_ALLOW_DEV_ENVELOPE=1（Issue #4367 B）"
@@ -110,9 +125,14 @@ def _load_keys():
         _keys.update(parsed)
         if not _current_key_id:
             # Issue #4368：生产写侧禁止以 dev 签发——配置同时含 dev 与真实 kid 时跳过 dev。
-            candidates = [k for k in ordered if not (prod and k == DEV_KID)]
-            _current_key_id = (candidates or ordered)[0]
+            _current_key_id = _select_signing_kid(ordered, prod)
         _loaded = True
+
+
+def _select_signing_kid(ordered: list[str], prod: bool) -> str:
+    """选择当前签发 kid：生产环境跳过内置 dev，其余保持配置顺序。"""
+    candidates = [k for k in ordered if not (prod and k == DEV_KID)]
+    return (candidates or ordered)[0]
 
 
 def _get_current_key() -> tuple[str, bytes]:
@@ -129,16 +149,11 @@ def _get_key_by_id(key_id: str) -> bytes | None:
     return _keys.get(key_id)
 
 
-def keyring_kids() -> list[str]:
-    """当前进程已加载的 kid 列表（诊断/启动自检用，按配置顺序）。"""
-    _load_keys()
-    return list(_keys)
-
-
 def audit_keyring(required_kids: list[str] | None = None) -> dict:
     """启动自检（Issue #4368）：返回密钥环快照并告警不可用/缺失的 kid。
 
-    - 配置中无法解析的 kid 项 → `invalid`（`_load_keys` 已逐项 WARNING）；
+    - 配置中无法解析的项 → `invalid`（`_load_keys` 已逐项 WARNING；同一次解析结果，
+      不再重复解析 raw）；
     - `required_kids`（缺省读环境变量 ``GRAPE_REQUIRED_CREDENTIAL_KIDS``，逗号分隔）
       不在本进程环中 → `missing`，WARNING 列出缺失列表——多主控/worker 的 kid 集合
       不一致时在启动期可见，而不是等任务 env 被按空处理；
@@ -148,19 +163,14 @@ def audit_keyring(required_kids: list[str] | None = None) -> dict:
     本函数不改变执行语义（仅告警）；密钥环为空/生产仅 dev 时 `_load_keys` 的异常
     由调用方捕获，这里不重复抛错。
     """
-    from src.kernel.security_config import get_credential_keys, is_production
-    try:
-        raw = get_credential_keys()
-    except RuntimeError as e:
-        return {"kids": [], "current": "", "has_dev": False,
-                "invalid": [], "missing": [], "error": str(e)}
-    _parsed, _ordered, invalid = _parse_keyring(raw)
+    from src.kernel.security_config import is_production
     try:
         _load_keys()
     except RuntimeError as e:
-        return {"kids": [], "current": "", "has_dev": False,
-                "invalid": invalid, "missing": [], "error": str(e)}
-    kids = list(_keys)
+        return {"kids": [], "current": "", "has_dev": DEV_KID in _keys,
+                "invalid": list(_last_invalid), "missing": [], "error": str(e)}
+    kids = [k for k in _last_ordered if k in _keys] or list(_keys)
+    invalid = list(_last_invalid)
     if required_kids is None:
         required_kids = [x.strip() for x in
                          (os.environ.get(REQUIRED_KIDS_ENV) or "").split(",") if x.strip()]
@@ -191,6 +201,40 @@ def audit_keyring(required_kids: list[str] | None = None) -> dict:
             "当前签发 kid=%s，不会再签发 dev 信封；存量 dev 信封请按 issue-4367 重加密迁移。",
             _current_key_id or "-")
     return result
+
+
+def startup_audit() -> None:
+    """lifespan 单点启动自检（main / grape_server 共用）：异常降级为 WARNING，不阻断启动。"""
+    try:
+        res = audit_keyring()
+        if res.get("error"):
+            log.warning("credential keyring startup audit: %s", res["error"])
+    except Exception as e:  # noqa: BLE001 - 自检只提升可见性，不阻断启动
+        log.warning("credential keyring startup audit skipped (non-fatal): %s", e)
+
+
+def _ensure_signable_key() -> tuple[str, bytes]:
+    """获取签发密钥；生产环境若先前 latch 了 dev，改选环内非 dev（QA #4368 Optional）。
+
+    `_current_key_id` 只在为空时赋值且 `_loaded` 会短路重选——进程若先以非生产判定
+    latch 了 dev、之后配置变为生产，旧实现会让此后所有凭据加密硬失败。这里与
+    `_load_keys` 的选择逻辑同源：环内有非 dev 就改选，只剩 dev 才拒绝。
+    """
+    global _current_key_id
+    kid, key = _get_current_key()
+    if kid != DEV_KID:
+        return kid, key
+    from src.kernel.security_config import is_production
+    if not is_production():
+        return kid, key
+    with _load_lock:
+        non_dev = [k for k in _keys if k != DEV_KID]
+        if not non_dev:
+            raise KeyringConfigError(
+                "refusing to issue built-in 'dev' credential envelope in production"
+                "（公开常量，等价明文存凭据）：请配置真实 credential_keys")
+        _current_key_id = non_dev[0]
+        return _current_key_id, _keys[_current_key_id]
 
 
 def encrypt(plaintext: str) -> str:
@@ -235,12 +279,11 @@ def encrypt(plaintext: str) -> str:
         log.warning("cryptography library not installed, storing plaintext (dev mode)")
         return plaintext
 
-    kid, key = _get_current_key()
-    # Issue #4368：生产写侧兜底拒绝 dev 信封（正常路径已在 _load_keys 选择非 dev kid）。
-    # Issue #4367 B：判据从 is_production() 扩展为禁令（目标库 DSN/env/主机命中即算），
-    # 此处是 dev 信封落库前的最后闸口；环内仍有真实 kid 时 _load_keys 已改选，不会走到这里。
+    # Issue #4368：生产写侧不签发 dev 信封（环内有非 dev 就改选，只剩 dev 才拒绝）。
+    kid, key = _ensure_signable_key()
+    # Issue #4367 B：禁令判据叠加（目标库 DSN/env/主机命中即算）——信封 kid 落库前最后闸口。
     if _forbidden and kid == DEV_KID:
-        raise RuntimeError(
+        raise KeyringConfigError(
             "refusing to seal credentials with the built-in 'dev' key while dev-envelope "
             f"issuance is forbidden (production signals: {_forbidden}): the sealed rows "
             "would be undecryptable on credential-key-configured workers. Configure real "

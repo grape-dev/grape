@@ -34,8 +34,11 @@ JWT_SECRET=<your-strong-random-secret>
 
 - `credential_keys`：第三方凭据的 AES-256-GCM 加密密钥，格式 `kid:base64key`（32 字节）；留空则从 `JWT_SECRET` 派生。
 - 生成方式：`python3 -c "import base64,secrets; print('prod:'+base64.b64encode(secrets.token_bytes(32)).decode())"`
+- **4 台主控 + worker 必须使用同一 kid 集合**：一方写入的 `env_extra` 信封若 kid 不在另一方的密钥环内，会被按空 env 处理。
+- 统一历史 kid 集合自检（可选）：环境变量 `GRAPE_REQUIRED_CREDENTIAL_KIDS`（逗号分隔，如 `cred1,cred2`）。启动时对不在本进程密钥环内的声明 kid 打 WARNING，接入 Loki 后可在换版/扩容时发现配置漂移；未设置时只做本进程环自检。
+- 生产环境当前签发 kid 永不选择内置 `dev`（公开常量）；`dev` 仅保留用于解历史信封，存量 `kid=dev` 行由 [#4367](https://gitcode.com/grape-dev/grape/issues/4367) 统一重加密。
 
-**如何验证**：配置后新增一个引擎凭据（控制台「引擎管理」）→ DB 中该凭据密文存储；解密使用正常即生效。
+**如何验证**：配置后新增一个引擎凭据（控制台「引擎管理」）→ DB 中该凭据密文存储；解密使用正常即生效。启动日志检查 `credential keyring` 相关 WARNING/ERROR。
 
 ## 7.3 COOKIE_SECURE（HTTPS）
 
