@@ -2784,8 +2784,11 @@ _ANY_QUERIES: dict[str, str] = {
     'autopilot_execution_findings': (
         'SELECT task_id, findings_json FROM autopilot_executions WHERE id=?'),
     'issue_card_ensure_insert_plain': (
-        "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, created_by) "
-        "VALUES (?,?,?,?,'active',?)"),
+        # Issue #4356：建档最小行显式写 stage（='vod'，对齐建列默认口径）。
+        # 此前不写该列 → 该列在存量库无 DB 默认值 → 行落库即 stage=NULL，
+        # 列表出口每请求归一 WARN；后续 UPDATE 收编字段若不含 stage 就一直脏着。
+        "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, created_by, stage) "
+        "VALUES (?,?,?,?,'active',?,'vod')"),
     'issue_state_legacy_row': 'SELECT id, stage, owner_agent, a2a_seq, updated_at, assignee, scene_id, scene_user_id, parent_issue_id, is_subtask_mode, allow_scene_override FROM issue_state WHERE repo_key=? AND issue_id=?',
     'issue_children_by_parent': 'SELECT issue_number, stage, owner_agent FROM issue WHERE repo_key=? AND parent_issue_id=? ORDER BY issue_number',
     'issue_release_children': "SELECT id, issue_number, title, status, stage, release_candidate_sha, release_target_env, release_evidence_ref, release_result, release_failure_reason, release_approved_by, release_approved_at, created_at, completed_at FROM issue WHERE repo_key=? AND parent_issue_number=? AND release_target_env != '' ORDER BY id DESC",

@@ -329,8 +329,8 @@ def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue
             log.debug(f"_ensure_assignee_task_card: created_by lookup skipped: {_e}")
             _cb = ""
         c.execute(
-            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, created_by) "
-            "VALUES (?,?,?,?,?,?,'active',?,?,?,?)",
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, created_by, stage) "
+            "VALUES (?,?,?,?,?,?,'active',?,?,?,?,'vod')",
             (user_id, assignee, repo_key, issue_number, title, task_description,
              _get_issue_subtask_mode(repo_key, issue_number), _get_issue_parent(repo_key, issue_number),
              _get_issue_parent_id(repo_key, issue_number), _cb or (assignee or ""))
@@ -573,8 +573,8 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
             # 不回退 assignee/target（责任人 ≠ 创建人），与 #805 创建人口径一致。
             _created_by_insert = (creator or "").strip() or (sender or "").strip()
             c.execute(
-                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
-                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?)",
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by, stage) "
+                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,'vod')",
                 (user_id, target, repo_key, issue_number, title, description,
                  _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
                  _created_by_insert)
