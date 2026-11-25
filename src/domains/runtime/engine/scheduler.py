@@ -3482,6 +3482,24 @@ def _reap_terminal_exec_running_tasks() -> int:
     return reaped
 
 
+# Issue #4444：env_extra 存量明文行的周期增量重加密。调度循环每 tick 检查是否到期，
+# 到期后抢分布式锁执行（四台主控只允许一台跑，避免重复扫描），单轮有界批。
+# 不依赖进程重启——启动迁移 202611220003 盖章后新出现的明文行也能被自动修复。
+_ENV_EXTRA_REENCRYPT_INTERVAL_SEC = 3600
+_last_env_extra_reenencrypt_at = 0.0
+
+
+def _env_extra_reenencrypt_due(now: float | None = None) -> bool:
+    """到期判定并登记时间戳（先登记再抢锁：抢锁失败/无锁也不每 tick 重试）。"""
+    global _last_env_extra_reenencrypt_at
+    ts = time.time() if now is None else now
+    if (_last_env_extra_reenencrypt_at
+            and ts - _last_env_extra_reenencrypt_at < _ENV_EXTRA_REENCRYPT_INTERVAL_SEC):
+        return False
+    _last_env_extra_reenencrypt_at = ts
+    return True
+
+
 async def scheduler_loop():
     """Autopilot 调度主循环——每 60 秒扫描到期任务。
 
@@ -3554,6 +3572,19 @@ async def scheduler_loop():
             await asyncio.to_thread(_sweep_no_progress_tasks)
         except Exception as _np:
             log.warning(f"Autopilot no-progress sweep error: {_np}")
+        # Issue #4444：周期增量重加密 env_extra 存量明文行（不依赖启动迁移）。
+        try:
+            if _env_extra_reenencrypt_due():
+                async with run_with_distributed_lock("env_extra_reencrypt", ttl=600) as _env_acq:
+                    if _env_acq:
+                        from src.domains.runtime.engine.service import (
+                            sweep_env_extra_plaintext_rows as _sweep_env_extra)
+                        _env_res = await asyncio.to_thread(_sweep_env_extra)
+                        if (_env_res.get("healed") or _env_res.get("failed")
+                                or _env_res.get("remaining")):
+                            log.info("env_extra re-encrypt sweep: %s", _env_res)
+        except Exception as _ee:
+            log.warning(f"Autopilot env_extra re-encrypt sweep error: {_ee}")
 
         await asyncio.sleep(_SCHEDULER_INTERVAL)
 

@@ -808,6 +808,28 @@ ENV_EXTRA_PLAINTEXT_ROWS = Counter(
     registry=registry,
 )
 
+# Issue #4444：当前存量明文行数（Gauge），由周期增量重加密任务刷新。与上面的累计
+# counter 互补——counter 看「事件速率」，gauge 看「此刻还有多少行待收敛」。验收
+# 「1 小时增量恒 0」可直接用 gauge 的值判断；归零后告警规则 GrapeEnvExtraPlaintextRows
+# 自动恢复。
+ENV_EXTRA_PLAINTEXT_ROWS_GAUGE_METRIC = "grape_env_extra_plaintext_rows_remaining"
+
+ENV_EXTRA_PLAINTEXT_ROWS_GAUGE = Gauge(
+    ENV_EXTRA_PLAINTEXT_ROWS_GAUGE_METRIC,
+    "当前 agent_tasks.env_extra 中「非空且非 enc:v1:」的明文行数；周期增量重加密"
+    "（Issue #4444）修复后应恒为 0。",
+    registry=registry,
+)
+
+
+def set_env_extra_plaintext_rows(count) -> None:
+    """刷新当前明文行数（负数/非数值归 0；观测失败静默）。"""
+    try:
+        value = max(0, int(count))
+    except (TypeError, ValueError):
+        value = 0
+    ENV_EXTRA_PLAINTEXT_ROWS_GAUGE.set(value)
+
 
 def record_runtime_tags_probe_failure(host: str, reason: str, detail: str = ""):
     """标签探活失败计数（`/api/runtime/runtime-tags-probe/signal` 的承接落点）。

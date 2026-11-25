@@ -141,10 +141,15 @@ def reset_plaintext_alert_throttle() -> None:
         _plaintext_alert_at.clear()
 
 
-def _plaintext_alert_allowed(host: str, kind: str, now: float | None = None) -> bool:
-    """(host, 行类型) 每小时 ≤1 条：允许则登记时间戳并返回 True。"""
+def _plaintext_alert_allowed(host: str, kind: str, row_id: str = "",
+                             now: float | None = None) -> bool:
+    """(host, 行类型, 行 id) 每小时 ≤1 条：允许则登记时间戳并返回 True。
+
+    Issue #4444：节流粒度细到行——同一任务（行 id）每小时最多 1 条 WARNING，
+    不同任务/主机各自可观测；无行 id 的读点仍按 `*` 聚合（保持既有行为）。
+    """
     ts = time.time() if now is None else now
-    key = (host, kind)
+    key = (host, kind, row_id or "*")
     with _plaintext_alert_lock:
         last = _plaintext_alert_at.get(key)
         if last is not None and ts - last < PLAINTEXT_ALERT_INTERVAL_SEC:
@@ -344,18 +349,20 @@ def heal_env_extra_plaintext_row(row_id: str, sealed: str, *,
 
 
 def _plaintext_report(outcome: str, *, task_id: str = "", kind: str = "agent_tasks",
-                      env=None, err: str = "") -> None:
-    """计数 + 节流告警（文案只含 host/行类型/行 id/键名，不含值）。"""
+                      env=None, err: str = "", agent_type: str = "") -> None:
+    """计数 + 节流告警（文案只含 host/行类型/行 id/键名/agent，不含值）。"""
     _record_plaintext(outcome)
     host = _alert_host()
-    if not _plaintext_alert_allowed(host, kind):
+    if not _plaintext_alert_allowed(host, kind, task_id):
         return
     keys = ",".join(sorted(env)) if isinstance(env, dict) and env else "-"
     log.warning(
-        "env_extra: 存量明文落库行（C3）host=%s kind=%s row=%s outcome=%s keys=%s%s —— "
-        "读侧自愈%s；请执行迁移 202611220003（issue2423-env-extra-encrypt-backfill）加密存量行；"
-        "同一 (host, 行类型) 每小时最多 1 条告警，计数见 grape_env_extra_plaintext_rows_total",
-        host, kind, task_id or "-", outcome, keys,
+        "env_extra: 存量明文落库行（C3）host=%s kind=%s row=%s agent=%s outcome=%s keys=%s%s —— "
+        "读侧自愈%s；周期增量重加密见 Issue #4444；存量迁移 202611220003"
+        "（issue2423-env-extra-encrypt-backfill）；同一 (host, 行类型, 行) 每小时最多 1 条告警，"
+        "当前存量见 grape_env_extra_plaintext_rows_remaining、事件计数见 "
+        "grape_env_extra_plaintext_rows_total",
+        host, kind, task_id or "-", (agent_type or "-"), outcome, keys,
         (" err=" + err) if err else "",
         "失败或不可用" if outcome == "heal_failed" else "不适用",
     )
@@ -370,7 +377,7 @@ def _parse_env_json(text: str) -> dict:
 
 
 def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
-                          plaintext_policy: str) -> dict:
+                          plaintext_policy: str, agent_type: str = "") -> dict:
     """存量明文行：按策略自愈/报告，返回解析出的 env（坏值 → {}）。"""
     kind = (row_kind or "agent_tasks").strip() or "agent_tasks"
     policy = (plaintext_policy or "heal").strip().lower()
@@ -382,14 +389,16 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
         parsed = None
     if not isinstance(parsed, dict):
         # 坏值（非 JSON 对象）：无法加密 → 保留原值，计数 + 节流告警
-        _plaintext_report("unparseable", task_id=task_id, kind=kind)
+        _plaintext_report("unparseable", task_id=task_id, kind=kind,
+                          agent_type=agent_type)
         return {}
     env = parsed
     if policy == "heal" and task_id:
         # QA #3770 Required：嵌套在 claim 的 db_lock 段内（单库/同域拓扑）时不自愈
         # ——heal 的 commit 会把外层未提交事务一并提交；降级为 report_only（只计数）。
         if _nested_under_process_db_lock():
-            _plaintext_report("report_only", task_id=task_id, kind=kind, env=env)
+            _plaintext_report("report_only", task_id=task_id, kind=kind, env=env,
+                              agent_type=agent_type)
             return env
         err = ""
         sealed = ""
@@ -411,22 +420,25 @@ def _handle_plaintext_row(raw: str, *, task_id: str, row_kind: str,
                 return env
             except Exception as e:
                 err = type(e).__name__
-        _plaintext_report("heal_failed", task_id=task_id, kind=kind, env=env, err=err)
+        _plaintext_report("heal_failed", task_id=task_id, kind=kind, env=env, err=err,
+                          agent_type=agent_type)
         return env
     # report 策略 / 无行 id（无 DB 写通道）：按设计不自愈——计数 + 节流告警
     # （QA #3770：与真失败分开计，heal_failed 不虚高）
-    _plaintext_report("report_only", task_id=task_id, kind=kind, env=env)
+    _plaintext_report("report_only", task_id=task_id, kind=kind, env=env,
+                      agent_type=agent_type)
     return env
 
 
 def decrypt_env_extra(raw, *, task_id: str = "", row_kind: str = "agent_tasks",
-                      plaintext_policy: str = "heal") -> dict:
+                      plaintext_policy: str = "heal", agent_type: str = "") -> dict:
     """env_extra 回读：enc:v1 信封解密；存量明文 JSON 按策略自愈/告警；坏值 → {}。
 
     参数（#3770 新增，默认值保持旧调用点行为不变）：
     - ``task_id``：agent_tasks 行 id——有它才可能就地自愈；
     - ``row_kind``：行类型（节流维度，当前仅 ``agent_tasks``）；
-    - ``plaintext_policy``：见 ``PLAINTEXT_POLICIES``。
+    - ``plaintext_policy``：见 ``PLAINTEXT_POLICIES``；
+    - ``agent_type``：告警归属（#4444），只进日志不进指标标签。
     """
     if isinstance(raw, dict):
         return raw
@@ -434,7 +446,8 @@ def decrypt_env_extra(raw, *, task_id: str = "", row_kind: str = "agent_tasks",
         return {}
     if not raw.startswith(ENVELOPE_PREFIX):
         return _handle_plaintext_row(raw, task_id=task_id, row_kind=row_kind,
-                                     plaintext_policy=plaintext_policy)
+                                     plaintext_policy=plaintext_policy,
+                                     agent_type=agent_type)
     text = raw[len(ENVELOPE_PREFIX):]
     if text.lstrip().startswith("{"):
         # 开发模式（无 cryptography 库）信封内为明文 JSON（credential_crypto 降级）

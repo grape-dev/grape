@@ -367,6 +367,19 @@ groups:
         annotations:
           summary: "Task env_extra envelopes failing to decrypt (kid={{ $labels.kid }})"
           description: "agent_tasks.env_extra envelopes with kid={{ $labels.kid }} failed to decrypt at least once in the last hour, so those tasks ran with an empty env (no AK/SK, no repo credentials). kid=dev rows are sealed with the public built-in constant and never decryptable. Query grape_env_extra_decrypt_failures_total by code/kid, check agent_tasks.errors diagnostics (code=env_extra_unknown_kid), verify the writer's configs/security.json (env=production + credential_keys), and rewrap existing rows with scripts/migrations/008_rewrap_dev_env_extra.py. See Issue #4367."
+      # Issue #4444：agent_tasks.env_extra 仍有「非空且非 enc:v1:」的明文凭据行。
+      # 语义：当前存量明文行数（Gauge，由周期增量重加密任务刷新）> 0 持续 30m，
+      # 说明周期修复未收敛（多半是加密持续失败或新的明文写路径）。归零后自动恢复。
+      # 排查：scheduler 日志 "[4444-sweep] env_extra re-encrypt" 的 remaining/kept_failed；
+      # 加密失败行保留原值（不丢凭据），核对密钥/configs/security.json 后下周期重试。
+      - alert: GrapeEnvExtraPlaintextRows
+        expr: max(grape_env_extra_plaintext_rows_remaining) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "agent_tasks.env_extra still has plaintext credential rows"
+          description: "grape_env_extra_plaintext_rows_remaining reports {{ $value }} rows whose env_extra is non-empty and not an enc:v1 envelope. The hourly incremental re-encryption sweep (Issue #4444) is not converging — check the scheduler log '[4444-sweep] env_extra re-encrypt' for kept_failed/remaining, verify credential keys and the writer's configs/security.json, and re-run the backfill 202611220003 if needed."
       # Issue #4203：内核 OOM killer 选中本机任一进程即 P1（critical，值班立即响应）。
       # 语义：<host> 曾 24h 内多次 OOM kill，前 3 次选中引擎子进程（无外显），
       # 第 4 次选中 worker 主进程才 数百次 502 + 终态/消息回执丢失。任何增量都说明

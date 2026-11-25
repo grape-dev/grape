@@ -994,6 +994,102 @@ def _encrypt_env_extra_for_write(env: dict) -> str:
     return encrypt_env_extra(env)
 
 
+# Issue #4444：存量明文 env_extra 的周期增量重加密（不再只依赖启动迁移）。
+ENV_EXTRA_REENCRYPT_BATCH_SIZE = 1000
+ENV_EXTRA_REENCRYPT_MAX_BATCHES = 10
+ENV_EXTRA_REENCRYPT_INTERVAL_SEC = 3600
+
+# 选行口径与验收 SQL 单一来源：非空且非 enc:v1:（含前导空格等脏值）。
+_ENV_EXTRA_PLAINTEXT_WHERE = (
+    "env_extra IS NOT NULL AND env_extra<>'' AND env_extra NOT LIKE 'enc:v1:%'")
+
+
+def _reencrypt_env_extra_batch(*, limit: int = ENV_EXTRA_REENCRYPT_BATCH_SIZE,
+                               last_id: str = "") -> dict:
+    """加密一批明文 env_extra 行（keyset 分页，失败行保留原值）。
+
+    返回 ``{"rows", "healed", "failed", "failed_ids", "last_id"}``；``rows`` 为本批选中行数
+    （0 表示已无明文行）。写通道统一 ``runtime_agent_tasks_write()``（#3770 QA 锁序口径）。
+    """
+    import json as _json
+
+    from src.domains.runtime.engine.env_extra_security import (
+        encrypt_env_extra, record_env_extra_plaintext, runtime_agent_tasks_write)
+    healed, failed, failed_ids = 0, 0, []
+    rows: list = []
+    with runtime_agent_tasks_write() as db:
+        c = db.cursor()
+        c.execute(
+            "SELECT id, env_extra FROM agent_tasks WHERE " + _ENV_EXTRA_PLAINTEXT_WHERE +
+            " AND id > ? ORDER BY id LIMIT ?",
+            (last_id, int(limit)))
+        rows = c.fetchall()
+        for row_id, raw in rows:
+            try:
+                env = _json.loads(raw)
+                if not isinstance(env, dict):
+                    raise ValueError("env_extra 不是 JSON 对象")
+                c.execute("UPDATE agent_tasks SET env_extra=? WHERE id=?",
+                          (encrypt_env_extra(env), row_id))
+                healed += 1
+                record_env_extra_plaintext("healed")
+            except Exception:
+                # #3770：保留原值（不置 NULL）+ 计数 + 告警；本轮不再选中该行
+                failed += 1
+                record_env_extra_plaintext("heal_failed")
+                if len(failed_ids) < 20:
+                    failed_ids.append(str(row_id))
+        db.commit()
+    return {
+        "rows": len(rows),
+        "healed": healed,
+        "failed": failed,
+        "failed_ids": failed_ids,
+        "last_id": str(rows[-1][0]) if rows else last_id,
+    }
+
+
+def _count_env_extra_plaintext_rows() -> int:
+    """当前明文 env_extra 行数（Gauge 数据源；与验收 SQL 同口径）。"""
+    from src.domains.runtime.engine.env_extra_security import runtime_agent_tasks_write
+    with runtime_agent_tasks_write() as db:
+        row = db.cursor().execute(
+            "SELECT COUNT(*) FROM agent_tasks WHERE " + _ENV_EXTRA_PLAINTEXT_WHERE).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def sweep_env_extra_plaintext_rows(
+        *, batch_size: int = ENV_EXTRA_REENCRYPT_BATCH_SIZE,
+        max_batches: int = ENV_EXTRA_REENCRYPT_MAX_BATCHES) -> dict:
+    """周期增量修复（Issue #4444）：有界多批重加密明文行，并刷新当前存量 Gauge。
+
+    - 单轮最多 ``max_batches × batch_size`` 行，避免一次扫描压垮 DB；
+    - 加密失败行保留原值，下一周期重试；``remaining`` 反映尚未收敛的行数；
+    - Gauge ``grape_env_extra_plaintext_rows_remaining`` 归零即「1 小时增量为 0」的收敛判据。
+    """
+    healed, failed, batches = 0, 0, 0
+    last_id = ""
+    for _ in range(max(1, int(max_batches))):
+        batch = _reencrypt_env_extra_batch(limit=batch_size, last_id=last_id)
+        batches += 1
+        healed += batch["healed"]
+        failed += batch["failed"]
+        if not batch["rows"]:
+            break
+        last_id = batch["last_id"]
+    remaining = _count_env_extra_plaintext_rows()
+    try:
+        from src.domains.insight.observability import set_env_extra_plaintext_rows
+        set_env_extra_plaintext_rows(remaining)
+    except Exception as _obs_e:  # noqa: BLE001 - 观测失败不拖垮修复
+        log.debug(f"sweep_env_extra_plaintext_rows: 指标刷新失败: {_obs_e}")
+    if healed or failed or remaining:
+        log.info(f"[4444-sweep] env_extra re-encrypt: healed={healed} kept_failed={failed} "
+                 f"batches={batches} remaining={remaining}")
+    return {"batches": batches, "healed": healed, "failed": failed,
+            "remaining": remaining}
+
+
 def _fn_migrate_env_extra_encryption() -> None:
     """backfill（#2423 移植；口径按 #3770 修正）：存量 env_extra 明文行批量加密（幂等，分批 1000 行）。
 
@@ -1007,47 +1103,26 @@ def _fn_migrate_env_extra_encryption() -> None:
       留待人工介入；并用 keyset 分页（`id > last_id ORDER BY id`）保证失败行不会被本轮重复选中
       （否则「保留原值」会让批次循环永远选到同一批行）。
 
+    Issue #4444：批处理下沉到 `_reencrypt_env_extra_batch`，由周期任务
+    `sweep_env_extra_plaintext_rows` 复用——迁移盖章后新出现的明文行不再只能等重启。
+
     读取兼容不依赖本迁移：decrypt_env_extra 对存量明文就地自愈/降级解析并节流告警。
     """
-    import json as _json
-
-    from src.domains.runtime.engine.env_extra_security import (
-        encrypt_env_extra, record_env_extra_plaintext, runtime_agent_tasks_write)
     done, batches, failures = 0, 0, 0
     failed_ids: list[str] = []
     last_id = ""
     while True:
-        # #3770 审查 R1/R2：写通道走 runtime_agent_tasks_write——单库/同域拓扑只持
-        # session_manager.db_lock（与本仓 agent_tasks 写路径同一把锁，不叠加 owner_lock）；
-        # 三库拓扑只持 owner_lock("runtime")（owner DSN 独立连接）。
-        with runtime_agent_tasks_write() as db:
-            c = db.cursor()
-            c.execute(
-                "SELECT id, env_extra FROM agent_tasks "
-                "WHERE env_extra IS NOT NULL AND env_extra<>'' "
-                "AND env_extra NOT LIKE 'enc:v1:%' AND id > ? ORDER BY id LIMIT 1000",
-                (last_id,))
-            rows = c.fetchall()
-            if not rows:
-                break
-            for row_id, raw in rows:
-                try:
-                    env = _json.loads(raw)
-                    if not isinstance(env, dict):
-                        raise ValueError("env_extra 不是 JSON 对象")
-                    c.execute("UPDATE agent_tasks SET env_extra=? WHERE id=?",
-                              (encrypt_env_extra(env), row_id))
-                    done += 1
-                    record_env_extra_plaintext("healed")
-                except Exception:
-                    # #3770：保留原值（不置 NULL）+ 计数 + 告警；本轮不再选中该行
-                    failures += 1
-                    record_env_extra_plaintext("heal_failed")
-                    if len(failed_ids) < 20:
-                        failed_ids.append(str(row_id))
-            db.commit()
-            batches += 1
-            last_id = str(rows[-1][0])
+        batch = _reencrypt_env_extra_batch(limit=ENV_EXTRA_REENCRYPT_BATCH_SIZE,
+                                           last_id=last_id)
+        if not batch["rows"]:
+            break
+        done += batch["healed"]
+        failures += batch["failed"]
+        for _fid in batch["failed_ids"]:
+            if len(failed_ids) < 20:
+                failed_ids.append(_fid)
+        batches += 1
+        last_id = batch["last_id"]
     if done or failures:
         log.info(f"[3770-migrate] env_extra encryption backfill: encrypted={done} "
                  f"kept_failed={failures} batches={batches}")
@@ -2486,7 +2561,9 @@ def get_task(task_id) -> dict | None:
     try:
         from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
         if isinstance(_t.get("env_extra"), str) and _t["env_extra"]:
-            _t["env_extra"] = decrypt_env_extra(_t["env_extra"], task_id=_t.get("id") or task_id)
+            _t["env_extra"] = decrypt_env_extra(
+                _t["env_extra"], task_id=_t.get("id") or task_id,
+                agent_type=_t.get("agent_type") or "")
     except Exception:
         pass
     return _t
@@ -7048,7 +7125,9 @@ def sync_task_session_token(task_id: str, force: bool = False) -> str:
                     # #3770：这里不自愈（plaintext_policy="report"）——本函数在下面会以加密态
                     # 整行回写，嵌套写反而把 open 事务/owner 连接搞得更复杂；明文行按
                     # (host, 行类型) 节流计数 + 告警，由本次加密回写或读侧自愈收敛。
-                    env = (decrypt_env_extra(_raw_env, task_id=task_id, plaintext_policy="report")
+                    env = (decrypt_env_extra(
+                        _raw_env, task_id=task_id, plaintext_policy="report",
+                        agent_type=agent_type)
                            if _raw_env else {})
                 except Exception as _env_e:
                     log.error(f"sync_task_session_token: env_extra 解析失败 task={task_id}: {_env_e}")
