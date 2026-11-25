@@ -407,6 +407,16 @@ jobs:
         # check-run。纳入本 job 后探活分级/连续阈值/认领闸门/拒绝限流/指标可复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_4219_probe_trip.py
+      - name: Unhosted repo read parity regression (issue #4246)
+        # PR #2258 两轮复审 Required：本单新增回归此前只在本地跑过——`make lint` 只执行
+        # AST 门禁、不跑用例，CI 里没有 pytest step 登记，于是「未托管四接口 403
+        # code=unhosted / 已托管 200 / 作用域不匹配仍 scope_mismatch / 非默认平台前缀
+        # 不误判 / 混合大小写登记不误判 / 等锁超预算 503 不降级 403 / 查询异常不静默
+        # 判未托管」七条不变量被改坏都不会变红（与 #4295/#4347 同一复审判据）。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_4246_unhosted_repo_parity.py
+
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
   # ?. / ?? / ??= / ||= / &&=」只是配置层的自说自话（本 job 是本单验收项「门禁接入
