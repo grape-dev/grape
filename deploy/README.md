@@ -371,3 +371,82 @@ XFF 首段，C1 的伪造面在短窗口内回归。
 - 同机 nginx + worker 为默认安全形态；分容器/跨机部署须在 `.env` 显式设置
   `TRUSTED_PROXY_IPS=<代理地址,...>`，否则应用只信 TCP 对端（容器网关地址），
   预算键退化为网关 IP（限流仍生效但会按出口聚合）。
+
+## 网关通用防护：per-IP 限流 + 扫描特征直拦 + 4xx 降噪（Issue #4181）
+
+事故（2026-11-24 10:59:54–11:00:31 CST）：单 IP `122.9.35.150` 在 37 秒内打 1,334 次
+（≈35 req/s、1,181 条不同路径、1,291 个 404、0 次被拦），其中 1,291 条探测 404 占该小时
+网关 404 的 55% —— 网关既无通用限流，探测噪声又把「网关 404」指标打成不可判读。
+
+四份网关配置（`nginx-grape*.conf`）现均含两层防护，**不需要**再改线上 `/etc/nginx/conf.d/`
+临时文件（那是会随重装回退的）：
+
+| 层 | 配置 | 行为 |
+|---|---|---|
+| 扫描特征直拦 | `map $uri $grape_scan_path` + `map $request_uri $grape_scan_raw` + `error_page 418 = @grape_scanner_block` | 命中 → `return 444`（断连，不回包），记录只写 `/var/log/nginx/scanner.log` |
+| 全站 per-IP 限速 | `limit_req_zone $binary_remote_addr zone=grape_perip:10m rate=20r/s` + `limit_req zone=grape_perip burst=40 nodelay` | 超限 → `429`（对外可见、用户可重试） |
+
+要点：
+
+- **444 不进 `access.log`**，所以不进 Loki —— `{job="nginx-access", status="404"}` 的计数与
+  warn 通道不再被探测污染；`scanner.log` 保留按 IP 聚合的证据，供封禁与探测强度告警。
+- **限速阈值** 20r/s + burst 40 是「卡住 35 req/s 扫描、又不打断单页 SPA 并发首屏」的折中；
+  上线后按 `nginx_gateway_status_total{status="429"}` 的 path 分布决定是否调 burst。
+- **前置条件**：`/var/log/nginx/` 必须存在（发行版包与 nginx 官方镜像自带；自定义 prefix
+  部署先 `sudo install -d -m 0755 /var/log/nginx`），否则 nginx 启动即
+  `[emerg] open() "/var/log/nginx/scanner.log" failed`。
+- **一次只装一份网关配置**：四份模板各自声明 `limit_req_zone` / `map`，同一 nginx 里装两份
+  会报 `duplicate zone` / 变量重定义（与既有 `map $http_upgrade` 同一约束）。
+
+### 下发与验证
+
+```bash
+# 1) 语法（四份模板同一套逻辑，下线前务必用线上实际加载的那份）
+sudo cp deploy/nginx-grape-four-process.conf /etc/nginx/conf.d/grape.conf   # 按实际拓扑选一份
+sudo nginx -t && sudo nginx -s reload
+
+# 2) 扫描特征被直拦（444 是断连，curl 输出 000）
+curl -s -o /dev/null -w '%{http_code}\n' https://www.grapedev.cn/jmx-console/HtmlAdaptor   # 000
+curl -s -o /dev/null -w '%{http_code}\n' https://www.grapedev.cn/.env                     # 000
+sudo tail -n 5 /var/log/nginx/scanner.log          # 出现 444 行；access.log 里没有 444
+
+# 3) 正常业务不受影响（首页/契约/核心接口）
+for u in / /openapi.json /api/issues/1 /api/runtime/heartbeat; do
+  curl -s -o /dev/null -w "%{http_code}  $u\n" "https://www.grapedev.cn$u"
+done
+
+# 4) 限速生效（同 IP 突发 120 次，应出现 429 且仍是可用状态而非断连）
+seq 1 120 | xargs -P 20 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
+  https://www.grapedev.cn/api/issues/1 | sort | uniq -c
+
+# 5) 指标与告警
+curl -s http://127.0.0.1:12345/metrics | grep -E 'nginx_scanner_blocks_total|nginx_gateway_status_total'
+promtool check rules deploy/alerts.yml     # grape-gateway 组三条规则
+```
+
+### 观测与告警（探测 / 业务分线）
+
+| 信号 | 来源 | 告警（`deploy/alerts.yml`） | 用途 |
+|---|---|---|---|
+| 444 扫描直拦 | `/var/log/nginx/scanner.log` → alloy → `nginx_scanner_blocks_total` | `GrapeGatewayScannerBlockBurst`（>200/5m） | 探测强度；按 IP 封禁 |
+| 429 限流超限 | `access.log` → `nginx_gateway_status_total{status="429"}` | `GrapeGatewayRateLimitedBurst`（>100/5m） | 探测或阈值偏紧 |
+| 404 业务缺失 | `access.log` → `nginx_gateway_status_total{status="404"}` | `GrapeGatewayBusinessNotFoundBurst`（>300/5m） | 真实路由/前端资源缺失 |
+
+Loki 侧查询（探测已被拦在网关，剩下的 4xx 是业务侧）：
+
+```logql
+# 业务 404 的 path 分布（探测 404 已 444 拦掉，不再混在里面）
+sum by (path) (count_over_time({job="nginx-access", status="404", path=~"/api/.*"}[5m]))
+# 被限速的请求落在哪些 path 上（判断是探测还是阈值偏紧）
+sum by (path) (count_over_time({job="nginx-access", status="429"}[5m]))
+```
+
+探测行本身**不在 Loki**（只写 `scanner.log`），要看原始证据：`sudo tail -n 500 /var/log/nginx/scanner.log`
+按 `remote_addr` 聚合。
+
+### 自动封禁（fail2ban 模板，运维执行）
+
+`deploy/fail2ban/` 提供 filter + jail + 安装验证文档：`grape-gateway-scan`（读 `scanner.log`，
+20 次/60s 封 1h）与 `grape-gateway-ratelimit`（读 `access.log`，200 次/60s 封 10min），
+`ignoreip` 放行回环与内网段（worker/主控经内网访问网关，误封会断派发链路）。
+完整步骤见 `deploy/fail2ban/README.md`。
