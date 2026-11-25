@@ -78,22 +78,11 @@ def test_contributing_documents_version_policy():
 
 
 def test_deploy_readme_pins_the_test_contract_channel():
-    """部署清单必须写明测试契约通道承载预发布契约。
-
-    通道域名按部署环境注入（本仓为公开仓，按 §1-11/§1-12 不落真实内网域名），
-    因此这里只校验「有通道口径 + 承载预发布」两条事实，不钉具体域名。
-    """
     text = (REPO_ROOT / "deploy" / "README.md").read_text(encoding="utf-8")
-    assert "测试契约通道" in text, "部署清单必须写明测试契约通道"
+    assert "topxtopx" in text, "部署清单必须写明测试契约通道域名"
     assert "预发布" in text, "部署清单必须写明测试通道承载预发布契约（a/b/rc）"
 
 
 def test_version_policy_design_note_exists():
-    """版本策略正文必须入仓：正文落在 `CONTRIBUTING.md` §9.1（公开、可审）。
-
-    此前正文放在 `docs/issue-2784/version-policy.md`，该文件属内部规划文档，
-    已按开源合规 §1-11/§3-7 移出仓库；门禁改成校验公开落点，避免两条规范互相拉扯。
-    """
-    text = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-    assert "### 9.1 契约版本号策略" in text, "版本策略正文必须落在 CONTRIBUTING.md §9.1"
-    assert "CONTRACT_VERSION" in text, "策略正文必须指向单一事实源实现"
+    note = REPO_ROOT / "docs" / "issue-2784" / "version-policy.md"
+    assert note.is_file(), "版本策略设计说明必须入仓，供后续 bump 时查证判据"

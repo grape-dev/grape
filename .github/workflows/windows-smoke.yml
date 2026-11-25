@@ -296,3 +296,10 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/kernel/test_worker_package_build_lock.py -v
+      - name: Issues update labels type validation tests (issue #4323)
+        # Issue #4323：issues update labels 仅接受字符串数组（非数组 422、校验先于
+        # 落库零上游调用、数组入参行为不变）。新用例文件须接入 CI 门禁（先例
+        # #1613/#1982/#2133/#2245/#3490 均由 QA 要求补齐），否则本地绿、CI 永不执行。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_4323_labels_type_validation.py -v

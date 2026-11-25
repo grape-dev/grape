@@ -4,7 +4,6 @@
 列表/详情的 liked_by_me 联动。
 """
 import os
-from src.kernel.id_gen import uuid7_str
 import sys
 import uuid
 
@@ -39,24 +38,23 @@ def setup_module():
 
 def teardown_module():
     with db_lock:
-        db.execute("DELETE FROM grape_t_plugin WHERE name LIKE 'plike-%'")
-        db.execute("DELETE FROM grape_t_plugin_likes WHERE plugin_id NOT IN (SELECT id FROM grape_t_plugin)")
+        db.execute("DELETE FROM plugin WHERE name LIKE 'plike-%'")
+        db.execute("DELETE FROM plugin_likes WHERE plugin_id NOT IN (SELECT id FROM plugin)")
         db.commit()
 
 
 def _insert_plugin(name, like_count=0):
     with db_lock:
         c = db.cursor()
-        pid = uuid7_str()
-        c.execute(
-            "INSERT OR IGNORE INTO grape_t_plugin (id, name, version, display_name, description, manifest, "
+        cur = c.execute(
+            "INSERT OR IGNORE INTO plugin (name, version, display_name, description, manifest, "
             "like_count, object_key, scope, owner_id, created_by, status) "
-            "VALUES (?,?,?,?,'{}','{}',?,?,'user',?,?,'active')",
-            (pid, name, "1.0.0", name, like_count,
+            "VALUES (?,?,?,?, '{}', ?, ?, 'user', ?, ?, 'active')",
+            (name, "1.0.0", name, "", like_count,
              f"test/plugins/user/{_uid['id']}/{name}/{name}-1.0.0.zip",
              str(_uid["id"]), name))
         db.commit()
-        return pid
+        return cur.lastrowid
 
 
 class TestPluginLike:

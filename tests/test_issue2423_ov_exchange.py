@@ -109,18 +109,18 @@ def _clean():
     yield
     with db_lock:
         c = db.cursor()
-        c.execute("DELETE FROM grape_t_plugin WHERE name=?", (PLUGIN,))
-        c.execute("DELETE FROM grape_t_plugin WHERE name=?", (MARKER_PLUGIN,))
-        c.execute("DELETE FROM grape_t_plugin_call_logs WHERE plugin=?", (PLUGIN,))
+        c.execute("DELETE FROM plugin WHERE name=?", (PLUGIN,))
+        c.execute("DELETE FROM plugin WHERE name=?", (MARKER_PLUGIN,))
+        c.execute("DELETE FROM plugin_call_logs WHERE plugin=?", (PLUGIN,))
         c.execute("DELETE FROM session_api_tokens WHERE repo_key=?", (REPO_KEY,))
         c.execute("DELETE FROM user_credentials WHERE provider=?", (f"plugin:{PLUGIN}",))
         c.execute("DELETE FROM user_credentials WHERE provider=?", (f"plugin:{MARKER_PLUGIN}",))
-        c.execute("DELETE FROM grape_t_ov_credential_cells WHERE org_id=?", (ORG_ID,))
-        c.execute("DELETE FROM grape_t_ov_credential_cell_revocations WHERE org_id=?", (ORG_ID,))
+        c.execute("DELETE FROM ov_credential_cells WHERE org_id=?", (ORG_ID,))
+        c.execute("DELETE FROM ov_credential_cell_revocations WHERE org_id=?", (ORG_ID,))
         for uid in _user_ids():
-            c.execute("DELETE FROM grape_t_ov_credential_cells WHERE user_id=?", (uid,))
-            c.execute("DELETE FROM grape_t_ov_credential_cell_revocations WHERE user_id=?", (uid,))
-            c.execute("DELETE FROM grape_t_plugin_credential_vault WHERE owner_id=?", (str(uid),))
+            c.execute("DELETE FROM ov_credential_cells WHERE user_id=?", (uid,))
+            c.execute("DELETE FROM ov_credential_cell_revocations WHERE user_id=?", (uid,))
+            c.execute("DELETE FROM plugin_credential_vault WHERE owner_id=?", (str(uid),))
             c.execute("DELETE FROM grape_accounts WHERE id=?", (uid,))
         for rk in _ORG_TEST_REPOS:
             c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
@@ -145,13 +145,13 @@ def _user_ids():
 def _market_upsert(manifest=None):
     with db_lock:
         m = manifest or _manifest()
-        db.cursor().execute("DELETE FROM grape_t_plugin WHERE name=?", (m["name"],))
+        db.cursor().execute("DELETE FROM plugin WHERE name=?", (m["name"],))
         db.cursor().execute(
-            "INSERT INTO grape_t_plugin (id, name, version, display_name, description, manifest, "
+            "INSERT INTO plugin (name, version, display_name, description, manifest, "
             "manifest_hash, category_id, author, like_count, object_key, content_hash, "
             "namespace_owner, scope, owner_id, created_by, status, certification, org_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (uuid.uuid4().hex, m["name"], "0.0.1", m["name"], "", json.dumps(m, ensure_ascii=False),
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (m["name"], "0.0.1", m["name"], "", json.dumps(m, ensure_ascii=False),
              uuid.uuid4().hex, 0, "tester", 0, "", "", "", "user", 1, 1, "active", "none", 0))
         db.commit()
 

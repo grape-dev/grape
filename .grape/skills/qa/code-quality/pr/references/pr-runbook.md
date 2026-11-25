@@ -29,7 +29,7 @@ grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_N
 grape git-repo issues comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" \
   --json '{"body":"📌 关联 PR #'"$PR_NUMBER"'"}'
 grape git-repo issues update --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" \
-  --json '{"labels":"bug,triaged"}'    # 仅当对应 Issue 是 bug
+  --json '{"labels":["bug","triaged"]}'    # 仅当对应 Issue 是 bug；labels 必须为数组
 ```
 
 ## Step 2 · 变更检视（断点续跑）
