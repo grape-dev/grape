@@ -534,7 +534,8 @@ def _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
 
 def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              token: str = "", requested: str = "", repo_key: str = "",
-                             strict_override=None) -> None:
+                             strict_override=None, expected_branch: str = "",
+                             pre_align_failed: str = "") -> None:
     """#2514 闸门三：HEAD 与 origin/<expected> 的一致性显式校验（#4410 改「先自愈」）。
 
     `expected` 必须是 `_resolve_base_branch` 返回的 resolved 基线（已在远端核实）。
@@ -594,9 +595,30 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     if ahead > 0 and behind > 0:
         # Issue #4410：真分叉不再直接阻断——先尝试自愈（旧实现这里必然 failed，
         # 是「同一 Issue 逐轮重派」的确定性根因）。
+        # 同一次 ensure_issue_worktree 里预检/建树后对齐已失败的不再重试：不可自愈的
+        # 冲突会白白多付一次 rebase/abort，并放大 diverged_preserved 指标。
+        if pre_align_failed:
+            _reason = ("diverged_unaligned" if pre_align_failed in (
+                "rebase_conflict", "dirty", "head_not_aligned", "preserve_failed",
+                "no_branch") else "diverged")
+            log.warning(f"workspace.gate_pre_align_reused issue={issue_num} agent={agent_type} "
+                        f"path={issue_dir} reason={_reason} prior_failure={pre_align_failed} "
+                        f"(skip duplicate rebase)")
+            _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
+                                   ahead, behind, _reason, strict_override, requested,
+                                   token=token, tip_info=tip_info)
+            return
         _align = align_diverged_worktree(issue_dir, issue_num, agent_type, expected,
-                                         token=token, repo_key=repo_key, source="gate")
+                                         token=token, repo_key=repo_key, source="gate",
+                                         expected_branch=expected_branch)
         if _align.get("ok"):
+            # 闸门内对齐发生在 save_baseline 之后，成功的 rebase 会改写树上文件；
+            # 不刷新保真基线会让收尾 verify_fidelity 把基线带来的变更误报为「工作区被改动」。
+            try:
+                from src.domains.runtime.engine.worktree_guard import save_baseline
+                save_baseline(issue_dir, token=token)
+            except Exception as _fg_e:  # noqa: BLE001 - 快照失败不阻断已对齐的工作区
+                log.warning(f"repogit fidelity baseline refresh failed {repo_key}: {_fg_e}")
             log.warning(
                 f"workspace.diverged_aligned issue={issue_num} agent={agent_type} "
                 f"path={issue_dir} baseline={expected} "
@@ -606,7 +628,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                 f"(self-healed before start)")
             return
         _reason = "diverged_unaligned" if _align.get("reason") in (
-            "rebase_conflict", "dirty", "head_not_aligned", "preserve_failed") else "diverged"
+            "rebase_conflict", "dirty", "head_not_aligned", "preserve_failed",
+            "no_branch") else "diverged"
         _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
                                ahead, behind, _reason, strict_override, requested,
                                token=token, tip_info=tip_info)
@@ -2620,17 +2643,21 @@ def _preserve_tip_ref(work_dir: str, issue_num, token: str = "") -> dict:
 
 def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_branch: str,
                             token: str = "", repo_key: str = "",
-                            source: str = "reuse") -> dict:
+                            source: str = "reuse", expected_branch: str = "") -> dict:
     """#4410：作者类分叉工作区自愈对齐（preserve 旧 tip → rebase → 校验 behind==0）。
 
     只在工作区**干净**时动手（脏树 rebase 会带着改动冲突或丢失，直接保留旧树交给上层）；
     rebase 冲突 → `rebase --abort` 回退到 preserve 的旧 tip（保留旧树）；成功后必须校验
     `HEAD...origin/<base>` 的 behind 归零，不达标按失败处理（不允许「对齐了但仍在基线后」）。
 
+    ``expected_branch`` 非空时先校验当前 HEAD 所在分支 == 期望分支：残留/借用/分支不符的
+    工位不得按「期望分支的分叉计数」被 rebase（那会改写另一条分支）。detached HEAD 同样按
+    ``no_branch`` 失败，由上层复用闸门拒绝并重建。
+
     Returns:
         {ok, reason, preserved, old_sha, head_sha, ahead, behind, source}
-        reason ∈ {"", "dirty", "preserve_failed", "rebase_conflict", "head_not_aligned",
-                  "rebase_failed"}
+        reason ∈ {"", "no_workdir", "no_branch", "dirty", "preserve_failed",
+                  "rebase_conflict", "head_not_aligned", "rebase_failed"}
     """
     out = {"ok": False, "reason": "", "preserved": "", "old_sha": "", "head_sha": "",
            "ahead": -1, "behind": -1, "source": source}
@@ -2645,6 +2672,16 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
         log.warning(f"workspace.diverged_align_failed issue={issue_num} agent={agent_type} "
                     f"source={source} path={work_dir} reason=dirty dirty_files={dirty} "
                     f"(keep old tree, baseline gate decides)")
+        return out
+    # 分支归属校验（#4410 复审 Required）：只对齐期望分支，不按「当前 HEAD」盲 rebase
+    if expected_branch and _branch != expected_branch:
+        out["reason"] = "no_branch"
+        out["head_sha"] = worktree_head_sha(work_dir, token=token)
+        _metric_bump("diverged_align_failed")
+        log.warning(f"workspace.diverged_align_failed issue={issue_num} agent={agent_type} "
+                    f"source={source} path={work_dir} reason=no_branch "
+                    f"expected_branch={expected_branch} actual_branch={_branch or '-'} "
+                    f"(branch mismatch, do not rebase)")
         return out
     # 1) 先落旧 tip —— 失败即放弃（不允许 rebase 掉不可找回的历史）
     pres = _preserve_tip_ref(work_dir, issue_num, token=token)
@@ -2661,14 +2698,22 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
     if rb is None or rb.returncode != 0:
         stderr = ((rb.stderr if rb is not None else "") or "")[:300]
         abort = _run_git(["-C", work_dir, "rebase", "--abort"], token=token)
+        abort_ok = abort is not None and abort.returncode == 0
+        _recovered = ""
+        if not abort_ok and out["old_sha"]:
+            # abort 失败会留下 rebase 中间态（下一轮判脏 → 复用被拒 → 存证重建）；
+            # 用 preserve 的旧 sha 硬复位兜底，保证「冲突必须回旧树」的最后一公里。
+            _rst = _run_git(["-C", work_dir, "reset", "--hard", out["old_sha"]], token=token)
+            _recovered = "reset_old_sha" if _rst is not None and _rst.returncode == 0 else "reset_failed"
         out["reason"] = "rebase_conflict"
         out["head_sha"] = worktree_head_sha(work_dir, token=token)
         _metric_bump("diverged_align_failed")
         log.warning(f"workspace.diverged_align_failed issue={issue_num} agent={agent_type} "
                     f"source={source} path={work_dir} reason=rebase_conflict "
                     f"preserved={out['preserved']} "
-                    f"abort={'ok' if abort is not None and abort.returncode == 0 else 'failed'} "
-                    f"stderr={stderr}")
+                    f"abort={'ok' if abort_ok else 'failed'} "
+                    f"recover={_recovered or '-'} "
+                    f"head={out['head_sha'][:12]} stderr={stderr}")
         return out
     # 3) 校验：behind 必须归零（对齐成功的唯一客观判据）
     rel = _run_git(["-C", work_dir, "rev-list", "--left-right", "--count",
@@ -2698,10 +2743,14 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
 
 def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_branch: str,
                                 base: str = "", work_branch: str = "", token: str = "",
-                                threshold=None, work_dir: str = "") -> dict:
+                                threshold=None, work_dir: str = "", pr_number="") -> dict:
     """#4410：派发前预检——比较 `origin/<baseline>` tip，behind 超阈值先对齐再派。
 
+    - inspector（qa）工作区 HEAD 按交付 sha 对齐、**不走基线闸门**（另两处接入点同口径），
+      预检同样直接 not_needed，绝不 rebase/ff qa 工位分支；
     - fetch 由 `_branch_vs_baseline` 负责（只读 gitdir 时沿用已有 refs）；
+    - 分支按 `_issue_branch(issue_num, pr_number)` 解析：PR 维度工位用 pr 分支判定，
+      与建树/闸门口径一致；
     - behind 未超阈值 / 分支不存在 → 不动手，返回 not_needed；
     - ahead==0 → 直接重置到基线（无本地提交可丢），日志 `workspace.precheck_aligned mode=ff`；
     - ahead>0 且给定 work_dir → preserve + rebase，日志 `workspace.precheck_aligned mode=rebase`；
@@ -2717,7 +2766,12 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
     if not base or not base_branch:
         out["reason"] = "no_repo_or_baseline"
         return out
-    branch = _issue_branch(issue_num)
+    if is_inspector_agent(agent_type):
+        out["reason"] = "inspector"
+        log.info(f"workspace.precheck_skipped issue={issue_num} agent={agent_type} "
+                 f"reason=inspector (head aligned to delivery, no baseline gate)")
+        return out
+    branch = _issue_branch(issue_num, pr_number)
     st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
     out.update({"ahead": st.get("ahead", -1), "behind": st.get("behind", -1)})
     if not st.get("exists") or st.get("behind", -1) < thr:
@@ -2727,6 +2781,18 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
         # 检出的 HEAD 真的前移；无工作区只能改分支 ref）。
         _wt_ok = bool(work_dir) and os.path.exists(os.path.join(work_dir, ".git"))
         if _wt_ok:
+            # 分支归属校验（#4410 复审 Required）：ff 只能落在期望分支上——残留/
+            # 借用/分支不符的工位不得按本 Issue 的分叉计数被快进。
+            _cur = _run_git(["-C", work_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+                            token=token)
+            _cur_b = ((_cur.stdout or "").strip()
+                      if _cur is not None and _cur.returncode == 0 else "")
+            if _cur_b != branch:
+                out.update({"ok": False, "action": "failed", "reason": "no_branch"})
+                log.warning(f"workspace.precheck_failed issue={issue_num} "
+                            f"agent={agent_type} reason=no_branch expected_branch={branch} "
+                            f"actual_branch={_cur_b or '-'} (do not fast-forward)")
+                return out
             _ff = _run_git(["-C", work_dir, "merge", "--ff-only", f"origin/{base_branch}"],
                            token=token)
             _ok = _ff is not None and _ff.returncode == 0
@@ -2751,7 +2817,8 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
                  f"reason=no_worktree (aligns at build time)")
         return out
     res = align_diverged_worktree(work_dir, issue_num, agent_type, base_branch,
-                                  token=token, repo_key=repo_key, source="precheck")
+                                  token=token, repo_key=repo_key, source="precheck",
+                                  expected_branch=branch)
     out.update({"ahead": res.get("ahead", -1), "behind": res.get("behind", -1),
                 "reason": res.get("reason") or ""})
     if res.get("ok"):
@@ -3291,20 +3358,6 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
     # #2514：基线只解析一次并贯穿全函数（标记 baseline / 新建起点 / 闸门同一口径）
     base_branch, requested_branch, _fb_reason = _resolve_base_branch(
         base, token, repo_key, env_work_branch=work_branch)
-    # Issue #4410：派发前预检——fetch 比较 origin/<baseline> tip，behind 超阈值先对齐再派。
-    # 纯落后 → 直接重置（无本地提交可丢）；已 ahead 且有工作区 → preserve + rebase
-    # （`workspace.precheck_aligned`）；无工作区 → 记 skipped，交给下面的建树路径对齐。
-    try:
-        _pre = precheck_baseline_alignment(
-            repo_key, agent_type, issue_num, base_branch, base=base,
-            work_branch=work_branch, token=token, work_dir=issue_dir)
-        if _pre.get("action") not in ("not_needed",):
-            log.info(f"workspace.precheck issue={issue_num} agent={agent_type} "
-                     f"action={_pre.get('action')} baseline={base_branch} "
-                     f"behind={_pre.get('behind')} threshold={_pre.get('threshold')} "
-                     f"reason={_pre.get('reason') or '-'}")
-    except Exception as _pre_e:  # noqa: BLE001 - 预检失败不得阻断建树（闸门兜底）
-        log.warning(f"workspace.precheck_failed issue={issue_num} agent={agent_type}: {_pre_e}")
     with _repo_lock(base):
         try:
             # Issue #4353：建树前先**判定目标路径**（不再是「磁盘上有没有 .git」的
@@ -3337,6 +3390,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             # #4410：分叉状态（复用/建树两条路径都可能在上面算过一次）——对齐段直接消费，
             # 避免为「判断是否需要自愈」再付一次 fetch 代价（基线 fetch 是网络调用）。
             _diverged_st = None
+            # #4410 复审 Required：同一次 ensure 内已尝试过的对齐失败原因——闸门直接
+            # 复用该结论 fail-closed，不再重复 rebase（不可自愈冲突只付一次代价）。
+            _align_failed = ""
             # 拒绝复用但移除失败 → 保留的是「外来脏树」，不得重写归属标记（跳过标记落盘）
             foreign_kept = False
             if _has_git:
@@ -3379,9 +3435,51 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                         reuse = True
                         foreign_kept = True
                 else:
+                    # #4410：派发前预检只对「归属/分支校验已通过的可复用工位」执行——
+                    # 预检会 ff/rebase 工作区，绝不能落在残留/借用/分支不符的工位上；
+                    # inspector（qa）工位按交付 sha 对齐，预检内部直接 not_needed。
+                    if not is_inspector_agent(agent_type):
+                        try:
+                            _pre = precheck_baseline_alignment(
+                                repo_key, agent_type, issue_num, base_branch, base=base,
+                                work_branch=work_branch, token=token, work_dir=issue_dir,
+                                pr_number=pr_number)
+                            if _pre.get("action") == "aligned":
+                                # 已对齐 → 不再走建树后的自愈段（避免二次 rebase）
+                                _diverged_st = None
+                            elif _pre.get("action") == "failed":
+                                _align_failed = _pre.get("reason") or "rebase_conflict"
+                                _diverged_st = None
+                            if _pre.get("action") not in ("not_needed",):
+                                log.info(f"workspace.precheck issue={issue_num} "
+                                         f"agent={agent_type} action={_pre.get('action')} "
+                                         f"baseline={base_branch} behind={_pre.get('behind')} "
+                                         f"threshold={_pre.get('threshold')} "
+                                         f"reason={_pre.get('reason') or '-'}")
+                        except Exception as _pre_e:  # noqa: BLE001 - 预检失败不阻断建树
+                            log.warning(f"workspace.precheck_failed issue={issue_num} "
+                                        f"agent={agent_type}: {_pre_e}")
                     log.info(f"workspace.reuse_ok issue={issue_num} agent={agent_type} "
                              f"path={issue_dir} baseline={base_branch}")
                     reuse = True
+            elif not is_inspector_agent(agent_type):
+                # 无合法 worktree：target 归属已由 prepare_worktree_target 校验，这里只
+                # 按分支 ref 做「纯落后 fast-forward」；ahead>0 无工作区 → skipped，留给
+                # 建树后对齐（分支 ref 改写与 add 必须在同一把锁内串行）。
+                try:
+                    _pre = precheck_baseline_alignment(
+                        repo_key, agent_type, issue_num, base_branch, base=base,
+                        work_branch=work_branch, token=token, work_dir="",
+                        pr_number=pr_number)
+                    if _pre.get("action") not in ("not_needed",):
+                        log.info(f"workspace.precheck issue={issue_num} agent={agent_type} "
+                                 f"action={_pre.get('action')} baseline={base_branch} "
+                                 f"behind={_pre.get('behind')} "
+                                 f"threshold={_pre.get('threshold')} "
+                                 f"reason={_pre.get('reason') or '-'}")
+                except Exception as _pre_e:  # noqa: BLE001
+                    log.warning(f"workspace.precheck_failed issue={issue_num} "
+                                f"agent={agent_type}: {_pre_e}")
             _branch_reused = False
             if not reuse:
                 br = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
@@ -3564,12 +3662,16 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             # （coding）时，先落 refs/grape-preserved/ 再 rebase 到最新基线；冲突/脏树
             # 则保留旧树，由闸门（下一段）判 gateway 阻断并触发人工升级。
             # 放在 save_baseline 之前：保真基线必须取对齐后的树，否则任务收尾会误报「基线漂移」。
-            if not foreign_kept and not is_inspector_agent(agent_type) and _diverged_st:
+            if (not foreign_kept and not is_inspector_agent(agent_type)
+                    and _diverged_st and not _align_failed):
                 try:
-                    align_diverged_worktree(issue_dir, issue_num, agent_type,
-                                            base_branch, token=token,
-                                            repo_key=repo_key, source="reuse")
+                    _align_res = align_diverged_worktree(
+                        issue_dir, issue_num, agent_type, base_branch, token=token,
+                        repo_key=repo_key, source="reuse", expected_branch=branch)
+                    if not _align_res.get("ok"):
+                        _align_failed = _align_res.get("reason") or "rebase_conflict"
                 except Exception as _al_e:  # noqa: BLE001 - 对齐失败交给闸门判定
+                    _align_failed = "rebase_conflict"
                     log.warning(f"workspace.diverged_align_failed issue={issue_num} "
                                 f"agent={agent_type} reason=exception: {_al_e}")
             # foreign_kept：保留的是拒绝复用的外来脏树，不得在其分支上落保真基线/装守卫
@@ -3597,7 +3699,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             # #2514 闸门三：HEAD 与 resolved 基线显式校验（分叉抛错阻断）
             _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,
                                      token=token, requested=requested_branch,
-                                     strict_override=strict_override)
+                                     strict_override=strict_override,
+                                     expected_branch=branch,
+                                     pre_align_failed=_align_failed)
             clear_worktree_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
             return issue_dir
         except WorkspaceBaselineError:

@@ -397,3 +397,153 @@ class TestPrecheck:
         assert os.path.exists(os.path.join(wt, "dirty.txt")), "脏树必须原样保留"
         msgs = [r.getMessage() for r in caplog.records]
         assert any("reason=dirty" in m for m in msgs)
+
+class TestNeedsHumanLabelWiring:
+    """C1 复审：标签写路径的 provider 必须是平台标识字符串。
+
+    只桩化 TokenResolver / VcsApiClient（不发网络请求），**不桩**
+    ``_mark_issue_needs_human_label`` 本身——断言的正是它传给客户端的实参形态。
+    """
+
+    def test_provider_passed_to_client_is_platform_string(self, monkeypatch):
+        import src.domains.runtime.vcs.api_client as api_mod
+        import src.kernel.token_resolver as tr_mod
+        from src.domains.runtime.engine import service as svc
+
+        sentinel = object()
+
+        class _Resolver:
+            def __init__(self, provider):
+                assert provider is sentinel, "TokenResolver 仍应收 provider 实例"
+
+            def get_token(self, repo_key):
+                return "tok"
+
+        monkeypatch.setattr(tr_mod, "TokenResolver", _Resolver)
+        monkeypatch.setattr("src.domains.mgmt.public.create_provider_from_repo_key",
+                            lambda repo_key: sentinel)
+
+        seen = {}
+
+        class _Client:
+            def __init__(self, provider, token, owner, repo):
+                seen.update(provider=provider, token=token, owner=owner, repo=repo)
+
+            def add_issue_labels(self, number, labels):
+                seen.update(number=number, labels=list(labels))
+                return {"labels": list(labels), "changed": True}
+
+        monkeypatch.setattr(api_mod, "VcsApiClient", _Client)
+
+        status = svc._mark_issue_needs_human_label("gitcode:owner/repo", "#7")
+        assert status == "applied", "标签写入成功必须回报 applied（add_issue_labels 真被调用）"
+        assert isinstance(seen["provider"], str), \
+            "VcsApiClient 必须收平台标识字符串；传 provider 实例会让 _platform_card() 恒 None"
+        assert seen["provider"] == "gitcode"
+        assert seen["owner"] == "owner" and seen["repo"] == "repo"
+        assert seen["token"] == "tok"
+        assert seen["number"] == 7 and seen["labels"] == ["needs-human"]
+
+
+class TestPrecheckGuards:
+    """R1/R2 复审：预检在锁内、只作用于归属/分支校验通过后的工位，且豁免 inspector。"""
+
+    def test_precheck_runs_inside_repo_lock(self, git_env, monkeypatch):
+        orig = repogit.precheck_baseline_alignment
+        locked_at = []
+
+        def _spy(*a, **k):
+            locked_at.append(repogit._repo_lock(repogit.repo_base_dir(GR)).locked())
+            return orig(*a, **k)
+
+        monkeypatch.setattr(repogit, "precheck_baseline_alignment", _spy)
+        _wt()
+        assert locked_at, "预检必须被调用（clean 工位）"
+        assert all(locked_at), "预检的 git 写操作必须在 _repo_lock(base) 内串行化"
+
+    def test_precheck_not_run_on_unowned_worktree(self, git_env, monkeypatch):
+        wt = _wt()
+        marker = repogit._read_workspace_marker(wt)
+        marker["issue_number"] = "9999"
+        with open(repogit._marker_path(wt), "w", encoding="utf-8") as f:
+            json.dump(marker, f)
+        _advance(git_env, "stale", times=3)
+
+        seen_dirs = []
+
+        def _spy(*a, **k):
+            seen_dirs.append(k.get("work_dir"))
+            return {"ok": True, "action": "not_needed", "reason": "", "ahead": -1,
+                    "behind": -1, "threshold": 50, "aligned": False}
+
+        monkeypatch.setattr(repogit, "precheck_baseline_alignment", _spy)
+        _wt()
+        assert wt not in seen_dirs, \
+            "残留/无归属工位必须先过归属校验，预检不得直接 ff/rebase 该工位"
+
+    def test_precheck_skips_inspector_agent(self, git_env):
+        wt = _wt("qa")
+        head = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+        branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
+        _advance(git_env, "qa", times=3)
+        res = repogit.precheck_baseline_alignment(
+            GR, "qa", NUM, "main", base=_base(), threshold=1, work_dir=wt)
+        assert res["action"] == "not_needed" and res["reason"] == "inspector"
+        assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == head, \
+            "qa 工位按交付 sha 对齐，预检不得 fast-forward/rebase"
+        assert _git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip() == branch
+
+    def test_precheck_refuses_branch_mismatch(self, git_env):
+        wt = _wt()
+        _git(["checkout", "-b", "other"], wt)
+        head = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+        _advance(git_env, "mismatch", times=3)
+        res = repogit.precheck_baseline_alignment(
+            GR, "coding", NUM, "main", base=_base(), threshold=1, work_dir=wt)
+        assert res["action"] == "failed" and res["reason"] == "no_branch"
+        assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == head, \
+            "HEAD 不在期望分支上时不得按本 Issue 的分叉计数快进/改写"
+        assert _git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip() == "other"
+
+    def test_precheck_uses_pr_scoped_branch(self, git_env):
+        wt = repogit.ensure_issue_worktree(GR, "coding", NUM, pr_number=7)
+        assert wt
+        branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
+        assert branch == "feat/issue-4410-pr-7", "PR 维度工位必须用 pr 分支建树"
+        with open(os.path.join(wt, "wip.txt"), "w", encoding="utf-8") as f:
+            f.write("wip")
+        _git(["add", "-A"], wt)
+        _git(["commit", "-m", "wip"], wt)
+        head_before = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+        _advance(git_env, "pr", times=2)
+
+        no_pr = repogit.precheck_baseline_alignment(
+            GR, "coding", NUM, "main", base=_base(), threshold=1, work_dir=wt)
+        assert no_pr["action"] == "not_needed", \
+            "无 pr_number 时按 feat/issue-N 判定（与建树口径不同，必须显式区分）"
+        assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == head_before
+
+        with_pr = repogit.precheck_baseline_alignment(
+            GR, "coding", NUM, "main", base=_base(), threshold=1, work_dir=wt,
+            pr_number=7)
+        assert with_pr["action"] == "aligned" and with_pr["behind"] == 0
+        assert _git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip() == \
+            "feat/issue-4410-pr-7"
+
+    def test_unhealable_conflict_rebased_once_per_dispatch(self, git_env, monkeypatch):
+        """O2 复审：预检失败后建树后对齐/闸门不再重复 rebase（1 次尝试、指标不放大）。"""
+        monkeypatch.setenv("GRAPE_BASELINE_PRECHECK_BEHIND_THRESHOLD", "1")
+        wt = _wt()
+        with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("local edit")
+        _git(["add", "-A"], wt)
+        _git(["commit", "-m", "local edit"], wt)
+        _advance(git_env, "once", times=1)
+        repogit._reset_workspace_metrics_for_tests()
+        with pytest.raises(WorkspaceBaselineError):
+            _wt()
+        metrics = repogit.workspace_metrics()
+        assert metrics["diverged_preserved"] == 1, \
+            "不可自愈冲突一次派发只允许 preserve/rebase 一次（预检已尝试，后续不得重试）"
+        assert metrics["diverged_align_failed"] == 1
+        assert metrics["gate_blocked"] == 1, "对齐失败仍须 fail-closed（闸门阻断）"

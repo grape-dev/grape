@@ -6318,7 +6318,10 @@ def _mark_issue_needs_human_label(repo_key: str, issue_num, label: str = "needs-
         if not token:
             return "no_token"
         _prov, owner, name = parse_repo_key(repo_key)
-        client = VcsApiClient(provider or _prov, token, owner, name)
+        # VcsApiClient 的 platform/provider 形参是**字符串标识**（平台卡按名字索引）；
+        # 传 provider 实例会让 _platform_card() 恒 None → unsupported provider，#4410
+        # 的 needs-human 标签臂在生产路径恒失败。实例只用于 TokenResolver 取 token。
+        client = VcsApiClient(_prov, token, owner, name)
         res = client.add_issue_labels(int(str(issue_num).lstrip("#")), [label])
         if not isinstance(res, dict) or "error" in res:
             log.warning(f"baseline escalation: label write failed issue=#{issue_num} "
