@@ -1795,6 +1795,11 @@ class A2AHandoffBody(BaseModel):
         default=0,
         description="Issue #2050：源段事件 seq（结构化 handoff 调用必带）。"
                     "用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。")
+    allow_queue: bool = Field(
+        default=False,
+        description="Issue #4360：允许本地绑定引擎接管当前 stage 的 queued 节点。"
+                    "开启后，场景节点 engine_runtime_ids 命中本机时派发前 hold 形成接管窗口；"
+                    "默认关闭，未显式请求行为与现状一致。也可放 payload.allow_queue。")
 
 
 
@@ -2017,6 +2022,7 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                 issue_number=str(issue_number or ""),
                 repository=repository, ref_seq=int(ref_seq or 0),
                 guard_state=guard_state,
+                allow_queue=False,
             )
         except Exception as _de:
             result = {"status": "failed", "seq": 0, "error": str(_de)}
@@ -3910,6 +3916,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             except Exception as _storm_e:
                 log.warning(f"A2A #1770: storm detection failed: {_storm_e}")
 
+        _allow_queue_req = True if (body.allow_queue or (
+            isinstance(body.payload, dict) and body.payload.get("allow_queue"))) else None
         _dispatch_result = run_a2a_dispatch(
             repo_key, seq, agent_name, evt,
             skill_name=skill_name, skill_id=skill_id, skill_path=skill_path,
@@ -3921,6 +3929,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             # 同时透传入口已算好的 guard 结果，避免在事件循环内二次同步读 VCS。
             force=bool(_force),
             guard_state=(_terminal if (issue_number and not _force) else None),
+            allow_queue=_allow_queue_req,
         )
         return _a2a_stamp_degraded(_augment_a2a_dispatch_response(
             _dispatch_result, agent_name, issue_number, source_seq=_source_seq,

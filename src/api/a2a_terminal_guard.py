@@ -25,12 +25,51 @@ from collections import OrderedDict
 
 from src.api.pipeline_constants import PAUSED_ISSUE_STATUSES
 from src.kernel.config import log
+from src.domains.runtime.engine.takeover_window import (
+    HOLD_RUNNING_GUIDANCE,
+    HOLD_RUNNING_REASON,
+    TERMINAL_EVENT_STATUSES,
+    WINDOW_PASSED_REASON,
+)
 
 TERMINAL_ISSUE_LABELS = ("needs-human",)
 TERMINAL_PR_MARKER = "needs-human-terminal"
 CONFLICT_SCOPE_INTERSECT = "intersect"
 MANUAL_ISSUE_STATUS = PAUSED_ISSUE_STATUSES[0]
 TERMINAL_SKIP_REASON = "needs_human_terminal"
+
+
+def is_terminal_event_status(status) -> bool:
+    """事件状态是否已终态（窗口已过，不允许再接管/重派）。"""
+    return str(status or "").strip().lower() in TERMINAL_EVENT_STATUSES
+
+
+def window_passed_response(agent_name: str, *, event_status: str = "",
+                           window_seconds: int = 0, detail: str = "") -> dict:
+    """Issue #4360：节点已终态时的「窗口已过」终态响应（客户端不再重试）。"""
+    return {
+        "status": "skipped",
+        "skipped": WINDOW_PASSED_REASON,
+        "reason": f"{WINDOW_PASSED_REASON}:{detail or event_status or 'node terminal'}",
+        "agent": agent_name,
+        "window_seconds": int(window_seconds or 0),
+        "event_status": str(event_status or ""),
+        "retriable": False,
+    }
+
+
+def hold_running_response(agent_name: str, *, placeholder_task_id: str = "",
+                          window_seconds: int = 0) -> dict:
+    """Issue #4360：节点已有接管任务运行中时的 hold 引导响应。"""
+    return {
+        "status": "held",
+        "reason": HOLD_RUNNING_REASON,
+        "agent": agent_name,
+        "placeholder_task_id": str(placeholder_task_id or ""),
+        "window_seconds": int(window_seconds or 0),
+        "guidance": HOLD_RUNNING_GUIDANCE,
+        "retriable": False,
+    }
 
 _CACHE_TTL_SECONDS = int(os.environ.get("A2A_TERMINAL_GUARD_TTL", "60"))
 # 单次 VCS 请求超时（秒）：由上面总预算推导 —— 一次 miss 最多 4 次请求

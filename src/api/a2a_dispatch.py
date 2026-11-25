@@ -199,12 +199,113 @@ async def _on_handoff_dispatch(event):
         )
 
 
+def _maybe_pre_dispatch_hold(repo_key: str, seq: int, agent_name: str, evt: dict,
+                             issue_number, skill_name: str, skill_id: int,
+                             skill_path: str, backend: str, allow_queue,
+                             runtime_id: int = 0) -> dict | None:
+    """Issue #4360：本地定向节点的派发前 hold 窗口。
+
+    仅显式 allow_queue（请求体或环境开关）时生效；默认返回 None，走原派发路径。
+    命中时返回 held / hold_running / window_passed 结构化响应；需要新建占位
+    task 时由本函数调用 `_enqueue_pipeline_task(takeover_placeholder=True)`。
+    """
+    try:
+        from src.domains.runtime.engine.takeover_window import (
+            HOLD_RUNNING_REASON, WINDOW_PASSED_REASON,
+            allow_queue_enabled, hold_created, pre_dispatch_plan,
+        )
+        if not allow_queue_enabled(allow_queue):
+            return None
+        if not repo_key or not seq or not issue_number:
+            return None
+        from src.api.session_store import get_issue_scene
+        from src.api.pipeline_config import get_node_by_tag
+        _scene_id, _scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
+        _node = get_node_by_tag(_scene_id or "default", agent_name,
+                                repo_key=repo_key, user_id=_scene_uid)
+        _node_engine_ids = (_node or {}).get("engine_runtime_ids") or []
+        if not _node_engine_ids:
+            return None
+        from src.domains.runtime.engine.local_claimer import _local_direct_engine_ids
+        _local_ids = _local_direct_engine_ids()
+        plan = pre_dispatch_plan(
+            repo_key, seq, f"#{issue_number}", agent_name,
+            _node_engine_ids, _local_ids, allow_queue=True)
+        action = str((plan or {}).get("action") or "")
+        if action in ("held", "already_held"):
+            _record_takeover(repo_key, issue_number, agent_name,
+                             "held", plan)
+            return dict(plan, status="held", seq=int(seq or 0),
+                        allow_queue=True)
+        if action == HOLD_RUNNING_REASON:
+            from src.api.a2a_terminal_guard import hold_running_response
+            _record_takeover(repo_key, issue_number, agent_name,
+                             HOLD_RUNNING_REASON, plan)
+            _resp = hold_running_response(
+                agent_name,
+                placeholder_task_id=plan.get("placeholder_task_id") or "",
+                window_seconds=plan.get("window_seconds") or 0)
+            _resp["seq"] = int(seq or 0)
+            return _resp
+        if action == WINDOW_PASSED_REASON:
+            from src.api.a2a_terminal_guard import window_passed_response
+            _record_takeover(repo_key, issue_number, agent_name,
+                             WINDOW_PASSED_REASON, plan)
+            _resp = window_passed_response(
+                agent_name, event_status=plan.get("event_status") or "",
+                window_seconds=plan.get("window_seconds") or 0,
+                detail=plan.get("reason") or "")
+            _resp["seq"] = int(seq or 0)
+            return _resp
+        if action == "needs_hold":
+            from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
+            import json as _json
+            _rid = int(plan.get("runtime_id") or 0)
+            if not _rid:
+                return None
+            _tid = _enqueue_pipeline_task(
+                repo_key, seq, agent_name, backend or "", skill_name, evt,
+                skill_id, skill_path or "", _rid,
+                f"#{issue_number}" if issue_number else "",
+                takeover_placeholder=True,
+                placeholder_engine_ids=_json.dumps([_rid]),
+            )
+            if not _tid:
+                log.warning(f"A2A #4360: hold placeholder creation failed seq={seq} "
+                            f"agent={agent_name}, fallback to normal dispatch")
+                return None
+            result = hold_created(repo_key, seq, f"#{issue_number}", agent_name,
+                                  _tid, _rid, plan.get("window_seconds") or 0)
+            _record_takeover(repo_key, issue_number, agent_name, "held", result)
+            log.info(f"A2A #4360: pre-dispatch hold seq={seq} agent={agent_name} "
+                     f"task={_tid} runtime={_rid} window={result.get('window_seconds')}s")
+            return result
+        return None
+    except Exception as _he:
+        log.warning(f"A2A #4360: pre-dispatch hold check failed seq={seq}: {_he}")
+        return None
+
+
+def _record_takeover(repo_key: str, issue_number, agent_name: str,
+                     reason: str, plan: dict) -> None:
+    try:
+        from src.api.a2a_dispatch_guard import record_takeover_window
+        _detail = (f"target={agent_name} seq={plan.get('event_seq') or ''} "
+                   f"active_key={plan.get('active_key') or ''} "
+                   f"placeholder={plan.get('placeholder_task_id') or ''} "
+                   f"window={plan.get('window_seconds') or 0}s")
+        record_takeover_window(repo_key, issue_number, agent_name, reason, detail=_detail)
+    except Exception as _ae:
+        log.warning(f"A2A #4360: record takeover window failed: {_ae}")
+
+
 def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                      skill_name: str = "", skill_id: int = 0, skill_path: str = "",
                      runtime_id: int = 0, backend: str = "", issue_number="",
                      repository: str = "", ref_seq: int = 0,
                      reissue: bool = False, force: bool = False,
-                     guard_state: dict | None = None) -> dict:
+                     guard_state: dict | None = None,
+                     allow_queue=None) -> dict:
     """派发已创建的 A2A 事件（plugin 事件总线优先，legacy 派发兜底）。
 
     Issue #1667：从 webhook.a2a_endpoint 抽出，供正常 A2A 与排队 drain 复用。
@@ -307,6 +408,17 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "skipped": TERMINAL_EVENT_REPLAY_REASON,
                     "reason": f"{TERMINAL_EVENT_REPLAY_REASON}:{_replay.get('seq', seq)}",
                     "original_event": _replay}
+    if allow_queue is None:
+        _raw_aq = evt.get("allow_queue") if isinstance(evt, dict) else None
+        if _raw_aq is None:
+            _raw_aq = _evt_payload.get("allow_queue")
+        if _raw_aq is not None:
+            allow_queue = bool(_raw_aq)
+    _hold = _maybe_pre_dispatch_hold(
+        repo_key, seq, agent_name, evt, issue_number, skill_name,
+        skill_id, skill_path, backend, allow_queue, runtime_id=runtime_id)
+    if _hold is not None:
+        return _hold
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT, EXEC_MODE_REMOTE

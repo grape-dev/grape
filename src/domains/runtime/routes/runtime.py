@@ -1865,6 +1865,9 @@ class RuntimeClaimBody(BaseModel):
     # 原子校验目标任务身份，未命中返回无任务，绝不回退 FIFO。
     expected_task_id: str = ""
     expected_event_seq: int = 0
+    # Issue #4360：允许接管当前 stage 的 queued 节点（占位 task）。
+    # 默认 false：placeholder 对 claim_by_tag 不可见，行为与现状一致。
+    allow_queue: bool = False
 
     @model_validator(mode="after")
     def _expected_pair(self):
@@ -2254,6 +2257,7 @@ def _claim_by_tag_impl(runtime_id: int, tag: str,
         tag, runtime_id,
         expected_task_id=(body.expected_task_id or None) if body else None,
         expected_event_seq=(body.expected_event_seq or None) if body else None,
+        allow_queue=bool(body.allow_queue) if body else False,
     )
     # 检查是否有 pending skill scan 指令（与 claim 端点一致）
     scan_request = False
@@ -2498,7 +2502,8 @@ def _claim_body_v1(body: RuntimeClaimBodyV2 | None) -> RuntimeClaimBody | None:
         supports_obs_url=body.supports_obs_url,
         prefer_fallback=body.prefer_fallback,
         expected_task_id=body.expected_task_id,
-        expected_event_seq=body.expected_event_seq)
+        expected_event_seq=body.expected_event_seq,
+        allow_queue=body.allow_queue)
 
 
 @router.post("/runtimes/uid/{engine_uid}/tasks/claim")

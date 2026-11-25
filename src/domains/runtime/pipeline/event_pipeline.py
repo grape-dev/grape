@@ -4727,6 +4727,9 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
             issue_number=_issue_number,
             repository=payload.get("repository") or "",
             ref_seq=int(payload.get("ref_seq") or 0),
+            # Issue #4360：排队 drain 不加 hold 窗口（事件已被抢占为 running，
+            # hold 会留下无人补派的占位）；接管窗口只走显式 /api/a2a 请求。
+            allow_queue=False,
         )
         if isinstance(result, dict) and result.get("status") == "skipped":
             # Issue #2816 复审：派发入口终态短路命中的排队事件不是失败，也不是
@@ -5101,9 +5104,14 @@ def _resolve_pool_engine_source(pool_engine_ids, pool_engine_source: str, evt: d
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
                            is_scene_recommend=False, pool_engine_source="", pool_selector="",
-                           scene_id=""):
+                           scene_id="",
+                           takeover_placeholder=False, placeholder_engine_ids=""):
     """init_event_json -> enqueue_task (deterministic routing runtime_id).
     Local worker / remote RuntimeAgent consume.
+
+    Issue #4360：``takeover_placeholder=True`` 时创建「接管占位 task」——
+    status=queued、绑定 pool_engine_ids=[本机]、event_type=__takeover_placeholder__，
+    默认对 claim_by_tag 不可见，只有 allow_queue=True 的认领路径能纳入。
 
     Plugin mode (GRAPE_PIPELINE_MODE=plugin): sets pool_tag on enqueue
     so workers with matching engine tags can claim via claim_by_tag.
@@ -5381,6 +5389,20 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
 
     try:
         _pool_tag = agent_type if is_plugin_mode() else ""
+        _task_event_type = evt.get("type", "")
+        if takeover_placeholder:
+            # Issue #4360：接管占位 task——绑定本机引擎的 queued 占位。
+            # 占位创建本身就是「显式 allow_queue 请求」的落点（调用方已校验），
+            # 这里不再二次读环境变量，避免请求显式开启却被默认关的 env 拦掉。
+            from src.domains.runtime.engine.takeover_window import (
+                PLACEHOLDER_EVENT_TYPE, TAKEOVER_PLACEHOLDER_POOL_SOURCE,
+            )
+            runtime_id = 0
+            _pool_agent_type = agent_type
+            _pool_tag = agent_type
+            pool_engine_ids = placeholder_engine_ids or ""
+            pool_engine_source = TAKEOVER_PLACEHOLDER_POOL_SOURCE
+            _task_event_type = PLACEHOLDER_EVENT_TYPE
         # P0 (#596) 对称补齐：execution_mode=direct 且选中的是本机直连引擎时，
         # 本机引擎只能被 local_claimer 以 claim_by_tag 认领（只认 runtime_id=0 + pool_tag），
         # 远端 worker 又只轮询自己的 runtime_id —— 两边都不认领会让任务永久 queued。
@@ -5407,7 +5429,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             prompt=prompt, cwd=ws,
             runtime_session_id=oc_session_id,
             issue_session_id=issue_session_id,
-            event_type=evt.get("type", ""),
+            event_type=_task_event_type,
             account=_resolved_account,
             user_id=user_id,
             repo_gitcode_token="",  # D101: 行值退役恒空，claim 现取
