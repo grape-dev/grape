@@ -321,3 +321,102 @@ class TestRunIdentity:
         from src.domains.runtime.engine.run_identity import get_task_run, ensure_task_run
         assert get_task_run("") == ("", 0)
         assert ensure_task_run("") == ("", 0)
+
+
+# --------------------------------------------------------------------- S5 启发式精度
+
+class TestPresenceHeuristic:
+    """QA S5：branch 关键字优先、commit 仅接受 commit/sha 语义或完整 40 位 sha。"""
+
+    def test_branch_with_numeric_suffix_not_commit(self):
+        key, _ = na._presence_from_entry("branch release/20261125")
+        assert key == "branch"
+
+    def test_bare_branch_name_detected(self):
+        assert na._presence_from_entry("feat/issue-4362")[0] == "branch"
+
+    def test_commit_requires_semantics_or_full_sha(self):
+        assert na._presence_from_entry("commit abcdef1")[0] == "commit"
+        assert na._presence_from_entry("a" * 40)[0] == "commit"
+        # 裸 8 位 hex（如分支名片段）不再被当成 commit
+        assert na._presence_from_entry("deadbeef")[0] == ""
+
+    def test_validate_branch_present_commit_missing(self):
+        decl = {"enforce": True,
+                "required": [{"key": "branch", "source": "git"},
+                             {"key": "commit", "source": "git"}],
+                "optional": []}
+        out = na.validate(decl, ["branch release/20261125"])
+        assert "branch" not in out["missing"] and "commit" in out["missing"]
+
+
+# --------------------------------------------------------------------- S1 deploy_evidence by-source
+
+class TestDeployEvidenceBySource:
+    def test_by_source_skips_skill_gate(self):
+        from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
+        # 非部署 skill 名，但节点显式声明 source=deploy_evidence → 仍执行校验
+        res = check_deploy_evidence(
+            {"skill": "qa", "prompt": "review code", "result_text": "ok",
+             "env_extra": {"EXPECTED_VERSION": "1.0"}, "runtime_id": 0},
+            by_source=True)
+        assert res["checked"] is True
+
+    def test_validate_runs_declared_evidence_checker(self, monkeypatch):
+        import src.domains.runtime.engine.deploy_evidence as de
+        captured = {}
+
+        def _fake(task, by_source=False):
+            captured["by_source"] = by_source
+            captured["task"] = task
+            return {"checked": True, "passed": False, "reason": "version mismatch"}
+
+        monkeypatch.setattr(de, "check_deploy_evidence", _fake)
+        decl = {"enforce": True,
+                "required": [{"key": "deploy_evidence", "source": "deploy_evidence"}],
+                "optional": []}
+        task = {"id": "t1", "skill": "qa", "prompt": "x", "result_text": "deploy done",
+                "env_extra": "{}", "runtime_id": 0}
+        out = na.validate(decl, ["deploy done"], task=task)
+        assert captured["by_source"] is True and captured["task"]["skill"] == "qa"
+        assert "deploy_evidence.evidence" in out["missing"]
+
+
+# --------------------------------------------------------------------- S3 event payload 序列化
+
+class TestEventPayloadSerialization:
+    def test_compact_dump_matches_like_pattern(self):
+        from src.domains.runtime.engine.run_identity import (
+            dumps_event_payload, event_run_id_like_patterns)
+        s = dumps_event_payload({"run_id": "abc", "generation": 1})
+        assert '"run_id":"abc"' in s and '": ' not in s
+        compact, spaced = event_run_id_like_patterns("abc")
+        assert compact.startswith("%") and compact.endswith("%")
+        assert compact.strip("%") in s
+
+    def test_spaced_pattern_matches_legacy_rows(self):
+        import json
+        from src.domains.runtime.engine.run_identity import event_run_id_like_patterns
+        legacy = json.dumps({"run_id": "abc", "generation": 1})
+        _compact, spaced = event_run_id_like_patterns("abc")
+        assert spaced.strip("%") in legacy
+
+
+# --------------------------------------------------------------------- S2 runs 返回体整形
+
+class TestRunsResponseShape:
+    def test_shape_commits_has_sha_and_branch(self):
+        from src.domains.runtime.routes.runs import _shape_commits
+        out = _shape_commits(["a" * 40, "feat/issue-4362"])
+        assert out == [{"sha": "a" * 40, "branch": ""},
+                       {"sha": "", "branch": "feat/issue-4362"}]
+
+    def test_collect_artifacts_from_result_text(self):
+        import json
+        from src.domains.runtime.routes.runs import _collect_artifacts
+        tasks = [{"result_text": json.dumps(
+            {"artifacts": ["PR #12", "commit abcdef1234"]})}]
+        arts, refs, prs = _collect_artifacts(tasks)
+        assert arts == ["PR #12", "commit abcdef1234"]
+        assert prs == [12]
+        assert "abcdef1234" in refs

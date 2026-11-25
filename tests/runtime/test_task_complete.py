@@ -196,3 +196,69 @@ def _restore_shared_db_env():
     本文件自身用例在 fixture 生效前已绑定各自连接，不受影响。"""
     yield
     os.environ["DEVOPS_DB_PATH"] = os.path.join(ROOT, "data", "test_sessions.db")
+
+
+# ===== Issue #4362：finish artifacts 闸门端到端 + run 反查端点 =====
+
+def test_t11_artifact_gate_409_end_to_end(monkeypatch):
+    """空产物 + 节点声明 required → 真正走 self_complete_task 的 409 分支。"""
+    from src.domains.runtime.routes import tasks as tasks_mod
+    _seed_task("running")
+    monkeypatch.setattr(tasks_mod, "_issue_scene_cfg_for_task", lambda rk, iid: {
+        "fallback": False,
+        "nodes": [{"id": "vod", "artifacts": {"enforce": True,
+                                              "required": ["branch", "commit"]}}]})
+    monkeypatch.setattr(tasks_mod, "_run_gate_readback", lambda tid, rk, arts: {
+        "run_id": "", "generation": 0, "commit_message": "", "pr_body": ""})
+    r = _post_complete(_session_token(), {
+        "result_text": "x", "client_version": "9.9.9", "artifacts": []})
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["code"] == "artifact_required"
+    assert set(detail["missing"]) == {"branch", "commit"}
+    assert _task_status() == "running"  # 未收尾
+
+
+def test_t12_runs_status_reverse_lookup(monkeypatch):
+    """GET /api/runs/{run_id}：Spec D2 字段（takeover_session_id/events{seq,type,agent}/
+    commits{sha,branch}/artifacts）与 run_id→event 反查链路。"""
+    import json
+    from src.domains.runtime.engine.run_identity import dumps_event_payload
+    _seed_task("running")
+    arts = ["PR #12", "commit abcdef1234"]
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM events WHERE repo_key=? AND issue_id=?", (REPO, "#1"))
+        c.execute("UPDATE agent_tasks SET run_id=?, generation=?, issue_id=?, result_text=? "
+                  "WHERE id=?", ("runxyz", 1, "#1",
+                                 json.dumps({"artifacts": arts}), TASK))
+        c.execute("INSERT INTO events (repo_key, event_type, issue_id, payload, agent_type, status) "
+                  "VALUES (?,?,?,?,?,?)",
+                  (REPO, "a2a_event", "#1",
+                   dumps_event_payload({"run_id": "runxyz", "generation": 1}),
+                   "vod", "completed"))
+        db.commit()
+    try:
+        r = _client.get("/api/runs/runxyz",
+                        headers={"Authorization": f"Bearer {_session_token()}"})
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert d["run_id"] == "runxyz" and d["generation"] == 1
+        assert "takeover_session_id" in d
+        assert d["artifacts"] == arts
+        assert d["commits"] == [{"sha": "abcdef1234", "branch": ""}]
+        assert d["pull_requests"] == [{"number": 12}]
+        assert d["events"] and all(
+            {"seq", "type", "agent"} <= set(e) for e in d["events"])
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM events WHERE repo_key=? AND issue_id=?",
+                                (REPO, "#1"))
+            db.commit()
+
+
+def test_t13_runs_status_unknown_run_404_string_code():
+    r = _client.get("/api/runs/nope_run",
+                    headers={"Authorization": f"Bearer {_session_token()}"})
+    assert r.status_code == 404
+    assert r.json()["detail"]["code"] == "run_not_found"
