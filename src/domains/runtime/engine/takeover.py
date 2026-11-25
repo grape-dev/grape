@@ -138,34 +138,108 @@ def next_takeover_generation(repo_key: str, event_seq: Any) -> int:
 
 
 def renew_takeover_lease(sess: dict, *, now: int | None = None,
-                         token_expires_at: int | None = None) -> dict:
+                         token_expires_at: int | None = None,
+                         persist_token_expires_at: int | None = None) -> dict:
     """刷新会话租约（progress / status / renew / attach 四路径共用）。
 
     返回刷新后的 ``{lease_expires_at, last_heartbeat_at}``；非 active 会话只读返回空。
-    token 到期时间可显式覆盖（renew 路径续期 token 后应以新值封顶）。
+    token 到期时间可显式覆盖（renew 路径续期 token 后应以新值封顶）；传
+    ``persist_token_expires_at`` 时把新 token 到期时间与租约同一条 UPDATE 原子落库
+    （renew 成功分支复用本函数，避免重复实现租约计算 + 状态守卫）。
+
+    rowcount 守卫（QA 复审判断项）：条件 UPDATE 未命中（会话已被 sweeper 回收/收尾）
+    时**不得**返回伪造的续租成功——回读状态确认非 active 即返回 ``{}``，调用方据此
+    知道心跳已失效。MySQL 对「值未变化」的 UPDATE 可能报 affected=0，故 rowcount=0 时
+    以一次状态回读区分「未命中」与「同值更新」。
     失败只告警：心跳/续租不得阻断主业务（进展上报、状态查询）。
     """
     if not sess:
         return {}
     if str(sess.get("status") or "") != ST_ACTIVE:
         return {}
+    sid = str(sess.get("id") or "")
     _now_i = int(now if now is not None else _now())
-    _tok_exp = (token_expires_at if token_expires_at is not None
-                else int(sess.get("token_expires_at") or 0))
+    if persist_token_expires_at is not None:
+        _tok_exp = int(persist_token_expires_at)
+    elif token_expires_at is not None:
+        _tok_exp = int(token_expires_at)
+    else:
+        _tok_exp = int(sess.get("token_expires_at") or 0)
     lease = _lease_expires_at(now=_now_i, token_expires_at=_tok_exp)
     try:
         with db_lock:
             c = db.cursor()
-            c.execute(
-                "UPDATE takeover_sessions SET lease_expires_at=?, last_heartbeat_at=?, "
-                "updated_at=? WHERE id=? AND status=?",
-                (lease, _now_i, _now_iso(), str(sess.get("id") or ""), ST_ACTIVE),
-            )
+            if persist_token_expires_at is not None:
+                cur = c.execute(
+                    "UPDATE takeover_sessions SET token_expires_at=?, lease_expires_at=?, "
+                    "last_heartbeat_at=?, updated_at=? WHERE id=? AND status=?",
+                    (_tok_exp, lease, _now_i, _now_iso(), sid, ST_ACTIVE),
+                )
+            else:
+                cur = c.execute(
+                    "UPDATE takeover_sessions SET lease_expires_at=?, last_heartbeat_at=?, "
+                    "updated_at=? WHERE id=? AND status=?",
+                    (lease, _now_i, _now_iso(), sid, ST_ACTIVE),
+                )
+            if not (getattr(cur, "rowcount", 0) or 0):
+                c.execute("SELECT status FROM takeover_sessions WHERE id=?", (sid,))
+                row = c.fetchone()
+                db.commit()
+                if not row or str(row[0] or "") != ST_ACTIVE:
+                    log.info(f"takeover: lease heartbeat skipped (not active) session={sid}")
+                    return {}
             db.commit()
     except Exception as e:  # noqa: BLE001 - 续租失败不阻断主业务
         log.warning(f"takeover: renew lease failed session={sess.get('id')}: {e}")
         return {}
     return {"lease_expires_at": lease, "last_heartbeat_at": _now_i}
+
+
+def _claim_finish_slot(sess: dict, generation: int | None) -> dict:
+    """原子收尾抢占：复核代际 + CAS 把 active 会话置 finished（在事件终态写入之前）。
+
+    为什么必须在写事件之前：入口围栏与事件写入之间，sweeper 可能刚好把会话置 expired
+    并把代际 +1。此处用单条 CAS（``status='active' AND generation=<当前代际>``）抢占：
+    sweeper 抢先 → rowcount=0 → 409 stale_run，调用方据此**不写事件终态**；本函数抢先
+    → 会话变 finished，sweeper 的 ``status='active'`` 条件同样失配，不会再回收。
+    两侧都只靠单语句原子性，三库独立连接下同样成立（QA 复审 Spec#1）。
+    返回抢占时读取的最新会话行（代际以它为准）。
+    """
+    sid = str(sess.get("id") or "")
+    with db_lock:
+        fresh = get_session(sid) or sess
+        assert_run_generation(fresh, generation)
+        _gen = int(fresh.get("generation") or 0)
+        c = db.cursor()
+        cur = c.execute(
+            "UPDATE takeover_sessions SET status=?, active_key=NULL, finished_at=?, updated_at=? "
+            "WHERE id=? AND status=? AND generation=?",
+            (ST_FINISHED, _now_iso(), _now_iso(), sid, ST_ACTIVE, _gen),
+        )
+        _rc = getattr(cur, "rowcount", 0) or 0
+        db.commit()
+    if _rc == 0:
+        raise TakeoverError(
+            409, ERR_STALE_RUN,
+            "会话已被回收或代际已推进，本次收尾作废（不覆盖事件）",
+            {"generation": _gen},
+        )
+    return fresh
+
+
+def _revert_finish_claim(session_id: str, sess: dict) -> None:
+    """事件终态写入失败时，把已抢占的 finished 会话还原 active（允许幂等重试）。"""
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "UPDATE takeover_sessions SET status=?, active_key=?, finished_at=NULL, "
+                "updated_at=? WHERE id=? AND status=?",
+                (ST_ACTIVE, sess.get("active_key"), _now_iso(), session_id, ST_FINISHED),
+            )
+            db.commit()
+    except Exception as e:  # noqa: BLE001 - 还原失败仅告警；事件未写，会话待巡检
+        log.warning(f"takeover: revert finish claim failed session={session_id}: {e}")
 
 
 def assert_run_generation(sess: dict, generation: int | None) -> None:
@@ -1831,18 +1905,14 @@ def renew_takeover_session(*, session_id: str, user: dict) -> dict:
                 "reason": "max_ttl_reached", **_lease}
 
     renew_takeover_token(sess.get("task_id") or "", new_exp)
-    _lease_exp = _lease_expires_at(now=now, token_expires_at=int(new_exp))
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("UPDATE takeover_sessions SET token_expires_at=?, lease_expires_at=?, "
-                      "last_heartbeat_at=?, updated_at=? WHERE id=? AND status=?",
-                      (int(new_exp), _lease_exp, now, _now_iso(), session_id, ST_ACTIVE))
-            db.commit()
-    except Exception as e:
-        log.warning(f"takeover: renew persist failed: {e}")
-    return {"renewed": True, "remaining": new_exp - now, "expires_at": new_exp,
-            "lease_expires_at": _lease_exp, "last_heartbeat_at": now}
+    # token 新到期时间与租约同一条 UPDATE 原子落库；复用租约函数的状态守卫 + rowcount 口径。
+    _lease = renew_takeover_lease(sess, now=now, persist_token_expires_at=int(new_exp))
+    if _lease:
+        return {"renewed": True, "remaining": new_exp - now, "expires_at": new_exp, **_lease}
+    # 会话在续期过程中被并发收尾/回收：token 已续但租约未写，如实返回未续租。
+    log.info(f"takeover: renew session={session_id} raced to inactive; lease not persisted")
+    return {"renewed": False, "remaining": remaining, "expires_at": exp,
+            "reason": "not_active"}
 
 
 # ----------------------------------------------------------------------------- finish / abort
@@ -2341,6 +2411,10 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
     if outcome not in ("completed", "failed"):
         raise TakeoverError(400, "bad_request", "outcome 只能是 completed / failed")
 
+    # Issue #4361（QA 复审 Spec#1）：先把会话以 CAS 抢占为 finished 再写事件终态——
+    # 与 sweeper 抢占互斥，保证「旧代 finish 不覆盖新 run 事件」在窄竞态窗口内也成立。
+    sess = _claim_finish_slot(sess, generation)
+
     repo_key = sess.get("repo_key") or ""
     issue_number = _issue_num(sess.get("issue_id") or "")
     event_seq = int(sess.get("event_seq") or 0)
@@ -2369,6 +2443,8 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                                   allow_from_takeover=True)
             event_status = outcome
         except Exception as e:
+            # 事件未写成功 → 还原会话抢占，允许幂等重试（不留「已收尾但事件未终态」半状态）。
+            _revert_finish_claim(session_id, sess)
             raise TakeoverError(500, "event_finalize_failed", f"事件终态写入失败：{e}")
         if outcome == "completed":
             # Issue #3834：让渡补偿事件不再以「系统合成补偿（is_agent_conclusion=false）」身份
@@ -2411,17 +2487,18 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
         except Exception as e:
             log.warning(f"takeover: patch structured_output next_step failed: {e}")
 
-    # ③ 关会话 + 吊销 token（必须先做，否则会被"接管中禁止派发"守卫挡住）
+    # ③ 回填会话结论（状态/active_key/finished_at 已由 ② 前的 CAS 抢占落下）——
+    # 必须先落 finished 再派发，否则会被"接管中禁止派发"守卫挡住。
     try:
         with db_lock:
             c = db.cursor()
             _rj = _structured
-            c.execute("UPDATE takeover_sessions SET status=?, active_key=NULL, summary=?, evidence=?, "
-                      "next_agent=?, result_json=?, finished_at=?, updated_at=? WHERE id=?",
-                      (ST_FINISHED, (summary or "")[:8000], (evidence or "")[:4000],
+            c.execute("UPDATE takeover_sessions SET summary=?, evidence=?, "
+                      "next_agent=?, result_json=?, updated_at=? WHERE id=?",
+                      ((summary or "")[:8000], (evidence or "")[:4000],
                        (next_agent_resolved or next_agent or "")[:32],
                        _json.dumps(_rj, ensure_ascii=False) if _rj else "",
-                       _now_iso(), _now_iso(), session_id))
+                       _now_iso(), session_id))
             db.commit()
     except Exception as e:
         raise TakeoverError(500, "finish_failed", f"会话收尾失败：{e}")

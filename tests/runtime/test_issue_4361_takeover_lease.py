@@ -36,7 +36,6 @@ def _bind_db():
     """绑定被测代码实际使用的连接（全树收集时模块级 db 句柄可能过期）。"""
     svc.db, svc.db_lock = _proc_db, _proc_lock
     _cleanup_mod.db, _cleanup_mod.db_lock = _proc_db, _proc_lock
-    sweep_mod.db, sweep_mod.db_lock = _proc_db, _proc_lock
     yield
 
 
@@ -349,3 +348,138 @@ def test_sweeper_redispatch_failure_converges_event_failed(client, monkeypatch):
     ev = _get("SELECT status, COALESCE(result,'') FROM events WHERE seq=?", (SEQ,))
     assert ev[0] == "failed", "重派失败必须收敛 failed，不留 queued 悬挂"
     assert "no healthy engine" in ev[1]
+
+# ===========================================================================
+# 5) QA 复审补强：代际围栏与写入原子（时序）/ request-finish 旧代 / 真实重派
+# ===========================================================================
+
+def _bump_generation_externally(sid, gen=2):
+    """模拟 sweeper 在「入口围栏已过、收尾写入之前」把会话置 expired 且代际 +1。"""
+    _exec("UPDATE takeover_sessions SET status='expired', active_key=NULL, generation=? "
+          "WHERE id=?", (gen, sid))
+
+
+def test_inflight_old_finish_after_sweep_does_not_overwrite_event(client):
+    """时序：入口围栏已过（旧代 gen=1），sweeper 抢先置 expired+gen=2。
+
+    `_claim_finish_slot` 在写事件前重新读会话并复核代际 → 409 stale_run，事件不被覆盖。
+    这里直接驱动收尾抢占点，复现 QA 指出的「过围栏之后、写库之前」竞态。
+    """
+    _seed()
+    sid = _start(client)["takeover_id"]
+    stale_snapshot = _session_row()          # 入口围栏时读到的 gen=1 快照
+    assert int(stale_snapshot["generation"]) == 1
+    _bump_generation_externally(sid, gen=2)  # sweeper 抢占
+
+    with pytest.raises(svc.TakeoverError) as _ei:
+        svc._claim_finish_slot(stale_snapshot, 1)
+    assert _ei.value.status == 409
+    assert _ei.value.code == "stale_run"
+    # 事件仍保持 takeover：收尾抢占失败时绝不写终态
+    ev = _get("SELECT status, COALESCE(completed_at,'') FROM events WHERE seq=?", (SEQ,))
+    assert ev[0] == "takeover"
+    assert not ev[1]
+    assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "expired"
+
+
+def test_claim_finish_slot_wins_and_blocks_sweeper(client):
+    """时序反向：收尾抢占成功（status=finished）后，sweeper 不得再回收该会话。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    _force_stale_lease(sid)
+    claimed = svc._claim_finish_slot(_session_row(), 1)
+    assert claimed["id"] == sid
+    assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "finished"
+    assert sweep_mod.sweep_expired_takeover_leases_once(now=int(time.time()) + 120) == 0
+
+
+def test_old_generation_request_finish_returns_409(client):
+    """旧代 request-finish（提交完成内容）同样被 409 stale_run 拒收，不落 summary。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    _seed_newer_generation()
+    r = client.post(f"/api/takeover/sessions/{sid}/request-finish",
+                    json={"summary": "旧代完成申请", "generation": 1})
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "stale_run"
+    summary = _get("SELECT COALESCE(summary,'') FROM takeover_sessions WHERE id=?", (sid,))[0]
+    assert not summary, "旧代 request-finish 不得写 summary"
+
+
+def _seed_runtime():
+    """种一个健康 runtime + devops_agent_session，供真实内部重派通道解析路由。"""
+    with _proc_lock:
+        c = _proc_db.cursor()
+        c.execute("DELETE FROM runtime_credentials WHERE name='lease-cred'")
+        c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, "
+                  "owner_name, status) VALUES ('hlease','lease-cred','lease-dev','global',"
+                  "'tester','active')")
+        cid = c.lastrowid
+        c.execute("INSERT INTO agent_runtimes (name, display_name, credential_id, status, "
+                  "last_seen_at, scope, owner_id, installed, healthy) VALUES "
+                  "('opencode','opencode',?, 'online', datetime('now'), 'global', '', 1, 1)",
+                  (cid,))
+        rid = c.lastrowid
+        c.execute("INSERT OR REPLACE INTO devops_agent_session "
+                  "(id, repo_key, agent_type, runtime_id, status) "
+                  "VALUES ('lease-sess',?, 'coding',?,'idle')", (REPO, rid))
+        c.execute("INSERT OR REPLACE INTO issue_agent_session "
+                  "(id, repo_key, agent_type, issue_id, runtime_session_id, status) "
+                  "VALUES ('iss-lease',?, 'coding',?,'','idle')", (REPO, f"#{ISSUE}"))
+        _proc_db.commit()
+        return rid
+
+
+def _cleanup_runtime():
+    with _proc_lock:
+        c = _proc_db.cursor()
+        for sql in (
+            "DELETE FROM devops_agent_session WHERE id='lease-sess'",
+            "DELETE FROM issue_agent_session WHERE id='iss-lease'",
+            "DELETE FROM agent_runtimes WHERE credential_id IN "
+            "(SELECT id FROM runtime_credentials WHERE name='lease-cred')",
+            "DELETE FROM runtime_credentials WHERE name='lease-cred'",
+        ):
+            try:
+                c.execute(sql)
+            except Exception:
+                pass
+        _proc_db.commit()
+
+
+def test_sweeper_real_redispatch_creates_new_task(client):
+    """不 mock 内部重派通道：真实走 redispatch_event_internal，验证「回落重派不悬挂」。
+
+    覆盖 QA 指出的「重派核心路径未被真实执行」缺口：sweeper 回收后事件回到可执行状态，
+    并落一条真实的新 agent_task（旧任务被重派取消/替换），同时回收+重派审计都在。
+    """
+    _seed()
+    _seed_runtime()
+    try:
+        sid = _start(client)["takeover_id"]
+        _force_stale_lease(sid)
+        n = sweep_mod.sweep_expired_takeover_leases_once(now=int(time.time()) + 120)
+        assert n == 1
+        assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "expired"
+        # 事件不得停留在 takeover：已被内部通道重派（running/queued）
+        ev = _get("SELECT status, COALESCE(result,'') FROM events WHERE seq=?", (SEQ,))
+        assert ev[0] in ("running", "queued", "dispatched"), ev
+        # 真实重派创建了新任务（不是原来被接管的 TASK）
+        new_cnt = _get("SELECT COUNT(*) FROM agent_tasks WHERE event_seq=? AND id<>?",
+                       (SEQ, TASK))[0]
+        assert int(new_cnt) >= 1, "内部重派应创建新任务"
+        # 审计：回收 + 重派两条 admin_action 都可查
+        acts = []
+        with _proc_lock:
+            c = _proc_db.cursor()
+            c.execute("SELECT payload FROM events WHERE repo_key=? AND event_type='admin_action' "
+                      "ORDER BY seq ASC", (REPO,))
+            for (p,) in c.fetchall():
+                try:
+                    acts.append(json.loads(p or "{}").get("action"))
+                except Exception:
+                    pass
+        assert "takeover_lease_expired" in acts
+        assert "redispatch" in acts or "redispatch_failed" in acts
+    finally:
+        _cleanup_runtime()

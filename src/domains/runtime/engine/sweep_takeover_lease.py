@@ -27,7 +27,6 @@ import os
 import time
 
 from src.kernel.config import log
-from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine.cleanup import _ReplicaLock, _sweep_cursor
 
 # 租约过期后的宽限：避免边界处「心跳已在途」被误判失联（15min 租约 + 60s ≪ 20min 验收）。
@@ -132,15 +131,20 @@ def _prepare_event_queued(seq: int) -> bool:
     try:
         from src.kernel.lock_instrument import event_lock
 
-        with db_lock, event_lock(seq):
-            c = db.cursor()
+        # events / takeover_sessions 均归 runtime：统一走 runtime owner 游标（QA 复审硬违规 #2）。
+        # 锁序与 update_event_status 一致（db_lock → event_lock）；own 模式由 _sweep_cursor 的
+        # 独立连接 + autocommit 承担，避免与管理进程库混用导致「读不到刚抢占的会话」。
+        with _sweep_cursor() as c, event_lock(seq):
             cur = c.execute(
                 "UPDATE events SET status='queued' "
                 "WHERE seq=? AND status NOT IN ('completed','failed','cancelled')",
                 (seq,),
             )
             if getattr(cur, "rowcount", 0) or 0:
-                db.commit()
+                try:
+                    c.connection.commit()
+                except Exception:  # noqa: BLE001 - own 模式 autocommit，commit 无害
+                    pass
                 return True
             c.execute("SELECT status FROM events WHERE seq=?", (seq,))
             row = c.fetchone()
@@ -196,8 +200,7 @@ def _session_still_expired(session_id: str) -> bool:
     if not session_id:
         return False
     try:
-        with db_lock:
-            c = db.cursor()
+        with _sweep_cursor() as c:
             c.execute("SELECT status FROM takeover_sessions WHERE id=?", (session_id,))
             row = c.fetchone()
         return bool(row) and str(row[0] or "") == "expired"
