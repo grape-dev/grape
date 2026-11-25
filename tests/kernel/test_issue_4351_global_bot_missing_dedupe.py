@@ -27,18 +27,61 @@ class _Provider:
         return "global_gitee_bot_token_status"
 
 
+class _FakeTokensPort:
+    """`tokens` 端口替身：本文件只消费这三个符号，显式列全。
+
+    为什么不用 `monkeypatch.setattr(TR._tokens, ...)`：端口模块是 PEP 562 转发器，
+    `monkeypatch` 会在模块上留下**真实属性**，teardown 还原的是「当时的转发结果」
+    而非「无此属性」——此后该名字恒指向旧实现，同进程后续用例再 patch 实现模块
+    也不再生效（实测污染
+    `tests/runtime/test_s118_strategy_path_tiering.py::test_uc22_path_tiering_behavior`）。
+    直接绑端口替身则按快照还原，跨用例零残留。
+    """
+
+    def __init__(self) -> None:
+        self.host_user_id: "str | int" = 0  # 路径 A
+        self.token = ""
+        self.source: "str | object" = "none"  # str 或可调用（模拟来源探测爆炸）
+
+    def get_host_user_id(self, repo_key: str):
+        return self.host_user_id
+
+    def get_global_bot_token_for(self, provider: str) -> str:
+        return self.token
+
+    def global_bot_token_source(self, provider: str):
+        if callable(self.source):
+            return self.source(provider)
+        return self.source
+
+
 @pytest.fixture
-def clock(monkeypatch):
+def fake_tokens():
+    """把 `tokens` 端口换成替身，用例结束按快照还原（端口是进程级绑定）。"""
+    from src.kernel.ports._base import PortNotBound, _bind_registry, get_binding
+
+    try:
+        prev = get_binding("tokens")
+    except PortNotBound:
+        prev = None
+    fake = _FakeTokensPort()
+    # 直接走注册表：端口公用的 bind() 会重放装配层 on_bind 钩子，测试替身不需要。
+    _bind_registry().bind("tokens", fake, replace=True)
+    try:
+        yield fake
+    finally:
+        if prev is not None:
+            _bind_registry().bind("tokens", prev, replace=True)
+
+
+@pytest.fixture
+def clock(monkeypatch, fake_tokens):
     """假时钟 + 独立去重器（不 sleep、不跨用例串状态）。"""
     from src.kernel.log_dedupe import WindowDeduper
 
     now = {"t": 1000.0}
     deduper = WindowDeduper(3600.0, clock=lambda: now["t"])
     monkeypatch.setattr(TR, "global_bot_missing_deduper", lambda: deduper)
-    # 来源链与 token 读取都走端口：打桩成「三处皆空」
-    monkeypatch.setattr(TR._tokens, "get_global_bot_token_for", lambda provider: "")
-    monkeypatch.setattr(TR._tokens, "global_bot_token_source", lambda provider: "none")
-    monkeypatch.setattr(TR._tokens, "get_host_user_id", lambda repo_key: 0)  # 路径 A
     return now
 
 
@@ -89,9 +132,9 @@ def test_key_isolation_by_provider_and_repo(clock, caplog):
     assert len(_alerts(caplog)) == 3
 
 
-def test_alert_carries_source_conclusion_and_repair_entry(clock, caplog, monkeypatch):
+def test_alert_carries_source_conclusion_and_repair_entry(clock, caplog, fake_tokens):
     """告警必须自带来源结论 + 修复入口（「空串不再静默」的可执行形态）。"""
-    monkeypatch.setattr(TR._tokens, "global_bot_token_source", lambda provider: "none")
+    fake_tokens.source = "none"
     strat = TR.GlobalBotToken(_Provider())
     with caplog.at_level(logging.WARNING):
         strat.get_token(REPO)
@@ -101,13 +144,13 @@ def test_alert_carries_source_conclusion_and_repair_entry(clock, caplog, monkeyp
     assert "meta global_bot_gitee_token" in alert, alert
 
 
-def test_source_probe_failure_does_not_break_resolution(clock, caplog, monkeypatch):
+def test_source_probe_failure_does_not_break_resolution(clock, caplog, fake_tokens):
     """来源归因自身异常 → 降级 unknown，但解析语义（返回空串/告警）不变。"""
 
     def _boom(provider):
         raise RuntimeError("port unbound")
 
-    monkeypatch.setattr(TR._tokens, "global_bot_token_source", _boom)
+    fake_tokens.source = _boom
     strat = TR.GlobalBotToken(_Provider())
     with caplog.at_level(logging.WARNING):
         assert strat.get_token(REPO) == ""
@@ -115,9 +158,9 @@ def test_source_probe_failure_does_not_break_resolution(clock, caplog, monkeypat
     assert "结论=unknown(RuntimeError)" in alert, alert
 
 
-def test_path_b_repo_skips_alert_and_window(clock, caplog, monkeypatch):
+def test_path_b_repo_skips_alert_and_window(clock, caplog, fake_tokens):
     """路径 B 仓库按原语义直接空返回，不进告警（去重窗口也不被占用）。"""
-    monkeypatch.setattr(TR._tokens, "get_host_user_id", lambda repo_key: 42)
+    fake_tokens.host_user_id = 42
     strat = TR.GlobalBotToken(_Provider())
     with caplog.at_level(logging.WARNING):
         assert strat.get_token(REPO) == ""

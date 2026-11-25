@@ -36,6 +36,27 @@ class _FakeProvider:
         return _COL
 
 
+class _PortStub:
+    """转发型端口桩：未被覆盖的名字继续走真实端口。
+
+    为什么不写成 `monkeypatch.setattr(TR._tokens, "<name>", ...)`：端口模块是 PEP 562
+    转发器，`monkeypatch` 的还原会在模块上留下**静态属性**（还原的是「当时的转发结果」
+    而非「无此属性」）；此后同进程任何「patch 实现模块」都不再生效——实测污染
+    `tests/runtime/test_s118_strategy_path_tiering.py::test_uc22_path_tiering_behavior`
+    与 `tests/kernel/test_issue_4351_global_bot_missing_dedupe.py`（Issue #4351 复盘）。
+    改绑 `TR._tokens` / `TR._repos` 这两个模块级引用：teardown 复原引用本身，端口模块零残留。
+    """
+
+    def __init__(self, real, **overrides):
+        self._real = real
+        self._overrides = overrides
+
+    def __getattr__(self, name):
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(self._real, name)
+
+
 @pytest.fixture
 def strategy(monkeypatch):
     """把 port 层打桩：rc 恒 miss、历史列恒命中、解密恒等。
@@ -44,12 +65,20 @@ def strategy(monkeypatch):
     本用例锁的是「每次真实存储读 ⇒ 每小时 1 条 WARNING」，故关掉缓存（TTL=0），
     否则 N 次 fetch 只会产生 1 次存储读、1 条日志，限频语义无从观察。
     """
+    from src.kernel.ports import repos as _repos_port
+    from src.kernel.ports import tokens as _tokens_port
+
     monkeypatch.setenv("GRAPE_REPO_BOT_TOKEN_CACHE_TTL", "0")
-    monkeypatch.setattr(TR._tokens, "get_repo_credential_meta", lambda rk, kind: None)
-    monkeypatch.setattr(TR._tokens, "get_host_user_id", lambda rk: "")
-    monkeypatch.setattr(TR._tokens, "repo_secret_decrypt", lambda raw: raw)
-    monkeypatch.setattr(TR._repos, "repo_bot_token_from_legacy_column_any",
-                        lambda rk, col: _TOKEN if col == _COL else "")
+    monkeypatch.setattr(TR, "_tokens", _PortStub(
+        _tokens_port,
+        get_repo_credential_meta=lambda rk, kind: None,
+        get_host_user_id=lambda rk: "",
+        repo_secret_decrypt=lambda raw: raw,
+    ))
+    monkeypatch.setattr(TR, "_repos", _PortStub(
+        _repos_port,
+        repo_bot_token_from_legacy_column_any=lambda rk, col: _TOKEN if col == _COL else "",
+    ))
     TR._fallback_warn_at.clear()
     TR.invalidate_repo_bot_token_cache()
 
