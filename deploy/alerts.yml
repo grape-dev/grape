@@ -268,6 +268,38 @@ groups:
           summary: "Result comment posting keeps failing (repo={{ $labels.repo_key }})"
           description: "repo {{ $labels.repo_key }} has {{ $value }} consecutive result-comment post failures — not transient. Verify the repo bot credentials (bot identity token), the repo's existence/visibility, and whether the ident form is still deliverable. Check logs for 'RESULT_COMMENT_ALERT'."
 
+      # Issue #3906：webhook 被拒（token mismatch / 签名不符 / 未托管）
+      # 现场：grape-dev/grape 1h 148 条 `Webhook rejected: token mismatch`（占该仓投递 42%），
+      # 24h 1,751 条；现象只存在于日志 → 无指标、无告警，靠人翻 Loki。
+      # 语义：窗口内出现任何拒绝即告警（拒绝本身不应该是常态），按 provider/reason 分派。
+      # 排查：`grape_webhook_rejected_total` 与日志
+      # `Webhook rejected: token mismatch for repo=... expected=<指纹> actual=<指纹> hook=... managed_hook=<id>`；
+      # expected 与 actual 指纹相同 = 比对失败的另一类问题，不同 = 平台 Secret 与 Grape 配置不一致
+      # （多为 GitCode 后台残留的陈旧 hook，只保留 managed_hook 指向那条，删掉其余）。
+      - alert: GrapeWebhookTokenMismatch
+        expr: sum by (provider, reason) (increase(grape_webhook_rejected_total[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Webhook rejected (provider={{ $labels.provider }}, reason={{ $labels.reason }})"
+          description: "{{ $value }} webhook deliveries were rejected in the last 10 minutes (provider={{ $labels.provider }}, reason={{ $labels.reason }}). token_mismatch = delivered token differs from managed_repos value (usually a stale duplicate hook on the platform side); signature_mismatch = HMAC mismatch; missing_credentials = no token/signature sent; unmanaged = repo no longer hosted. Check grape-event logs for 'Webhook rejected' (repo, token fingerprint, hook id, managed_hook id) and the platform-side hook list. See Issue #3906."
+
+      # Issue #3906：被拒 / 总投递 比率 > 5%（15m 窗口）——单条拒绝可能只是配置抖动，
+      # 持续高比率说明某仓一直在丢事件（grape-dev/grape 实测 42%）。分母 = 已解析出仓库的
+      # 投递数（grape_webhook_deliveries_total），不是日志行数。
+      # 低投递量前的误报由 for: 15m + clamp_min(…, 1) 抑制（分母 <1 视为 1 次，避免除零放大）。
+      - alert: GrapeWebhookRejectRatioHigh
+        expr: |
+          sum by (provider) (rate(grape_webhook_rejected_total[15m])) /
+          clamp_min(sum by (provider) (rate(grape_webhook_deliveries_total[15m])), 1) > 0.05
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Webhook reject ratio > 5% (provider={{ $labels.provider }})"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.provider }} webhook deliveries were rejected over the last 15 minutes — events are being dropped for some repo. Compare grape_webhook_rejected_total by reason, then read grape-event logs 'Webhook rejected: token mismatch for repo=...' to find the repo and hook; delete or unify the stale duplicate hook on the platform side (keep the one whose id equals managed_hook). See Issue #3906."
+
       # Issue #4082：worker 标签探活连续失败（runtime 在线但拿不到标签 → 派发依据为空）
       # 语义：worker 以 host+reason 上报连续 N 次探活失败（N=RUNTIME_TAGS_PROBE_ALERT_AFTER，
       # 默认 3）；每条上报本身已代表「≥3 次连续失败」（之后每 3 次再报），故 15m 内出现
