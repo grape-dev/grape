@@ -5,6 +5,8 @@
 无法区分「没配」「配错」「被删」。本用例锁定新增的 `global_bot_token_source`：
 
 - 判定序与 `get_global_bot_token_for` **同序同判据**（平台行 → meta → 种子文件 → none）；
+- `none` 只能是「三处皆空」：平台行有密文却解不开 = `platform_row_undecryptable`
+  （复审 Required，见下 `test_source_platform_row_undecryptable_*`）；
 - provider 泛型：gitlab / gitee 与存量平台走同一套键派生（不按平台名硬编码）；
 - 域外只经 `src.domains.mgmt.public` 消费（不直连 mgmt.user.db）。
 """
@@ -14,8 +16,9 @@ from src.domains.mgmt import public as mgmt_public
 from src.domains.mgmt.user import db as user_db
 
 
-def _wire(monkeypatch, *, platform="", meta="", seed="", migrated="1"):
-    """打桩三处来源 + 迁移标记（不动真库）。"""
+def _wire(monkeypatch, *, platform="", meta="", seed="", migrated="1",
+          undecryptable=False):
+    """打桩三处来源 + 迁移标记 + 密文损坏判据（不动真库）。"""
     monkeypatch.setattr(user_db, "_platform_bot_token", lambda provider: platform)
 
     def _meta(key):
@@ -28,6 +31,8 @@ def _wire(monkeypatch, *, platform="", meta="", seed="", migrated="1"):
     monkeypatch.setattr(user_db, "get_meta_value", _meta)
     monkeypatch.setattr(user_db, "_bot_seed_value",
                         lambda provider, kind: seed if kind == "token" else "")
+    monkeypatch.setattr(user_db, "global_bot_token_decrypt_failed",
+                        lambda provider: undecryptable)
 
 
 def test_source_platform_row_wins_for_new_providers(monkeypatch):
@@ -55,9 +60,29 @@ def test_source_file_only_before_migration(monkeypatch):
 
 
 def test_source_none_when_every_chain_empty(monkeypatch):
-    """三处皆空 → none（路径 A 必然无可用凭据，可归因结论而非猜测量）。"""
+    """三处皆空（且无密文损坏）→ none（路径 A 必然无可用凭据，可归因结论而非猜测量）。"""
     _wire(monkeypatch)
     assert user_db.global_bot_token_source("gitlab") == "none"
+
+
+def test_source_platform_row_undecryptable_is_not_none(monkeypatch):
+    """复审 Required：平台行有密文但解密失败 → 独立来源，不得折叠成 none。
+
+    `none` 的唯一语义是「三处皆空」；把「密钥轮换/密文损坏」报成 none 会让运维
+    按「没配」去配置（重复写同一份坏密文），查不到真正原因。判据复用既有
+    `global_bot_token_decrypt_failed`（db.py，Issue #3427 起就有）。
+    """
+    _wire(monkeypatch, platform="", undecryptable=True)
+    assert user_db.global_bot_token_source("gitlab") == "platform_row_undecryptable"
+    assert user_db.global_bot_token_source("gitee") == "platform_row_undecryptable"
+    # 契约面：新来源必须在声明集合里（消费方按集合渲染，不得出现游离值）
+    assert "platform_row_undecryptable" in user_db.GLOBAL_BOT_TOKEN_SOURCES
+
+
+def test_source_undecryptable_row_still_yields_to_meta(monkeypatch):
+    """平台行密文坏了但 meta 有值 → 实际生效的是 meta，来源如实指向 meta（不误报损坏）。"""
+    _wire(monkeypatch, platform="", meta="meta-token", undecryptable=True)
+    assert user_db.global_bot_token_source("gitee") == "meta"
 
 
 def test_source_matches_token_resolution(monkeypatch):

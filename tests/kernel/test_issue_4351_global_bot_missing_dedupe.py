@@ -57,21 +57,26 @@ class _FakeTokensPort:
 
 @pytest.fixture
 def fake_tokens():
-    """把 `tokens` 端口换成替身，用例结束按快照还原（端口是进程级绑定）。"""
-    from src.kernel.ports._base import PortNotBound, _bind_registry, get_binding
+    """把 `tokens` 端口换成替身，用例结束按快照还原（端口是进程级绑定）。
+
+    走 `ports.tokens.bind()`（等价于直连注册表：`_Registry.bind` 自身就会重放
+    `_POST_BIND_HOOKS`，两边都会触发装配层 on_bind 钩子，其建表灌入有幂等闸，
+    测试替身无害）；差别只在少一层包装。
+    """
+    from src.kernel.ports import tokens as tokens_port
+    from src.kernel.ports._base import PortNotBound, get_binding
 
     try:
         prev = get_binding("tokens")
     except PortNotBound:
         prev = None
     fake = _FakeTokensPort()
-    # 直接走注册表：端口公用的 bind() 会重放装配层 on_bind 钩子，测试替身不需要。
-    _bind_registry().bind("tokens", fake, replace=True)
+    tokens_port.bind(fake, replace=True)
     try:
         yield fake
     finally:
         if prev is not None:
-            _bind_registry().bind("tokens", prev, replace=True)
+            tokens_port.bind(prev, replace=True)
 
 
 @pytest.fixture
@@ -142,6 +147,22 @@ def test_alert_carries_source_conclusion_and_repair_entry(clock, caplog, fake_to
     assert "结论=none" in alert, alert
     assert "PUT /api/admin/repo-platforms/gitee/bot" in alert, alert
     assert "meta global_bot_gitee_token" in alert, alert
+
+
+def test_alert_names_undecryptable_platform_row(clock, caplog, fake_tokens):
+    """复审 Required 的观测面：平台行密文解不开时，告警必须点明「有密文但解密失败」。
+
+    `none`（三处皆空）与 `platform_row_undecryptable`（有配置却拿不到）处置动作不同，
+    折叠成同一句话会让运维按「没配」去重复写同一份坏密文。
+    """
+    fake_tokens.source = "platform_row_undecryptable"
+    strat = TR.GlobalBotToken(_Provider())
+    with caplog.at_level(logging.WARNING):
+        strat.get_token(REPO)
+    alert = _alerts(caplog)[0]
+    assert "结论=platform_row_undecryptable" in alert, alert
+    assert "有密文但解密失败" in alert, alert
+    assert "PUT /api/admin/repo-platforms/gitee/bot" in alert, alert
 
 
 def test_source_probe_failure_does_not_break_resolution(clock, caplog, fake_tokens):

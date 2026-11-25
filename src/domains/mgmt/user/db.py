@@ -6100,7 +6100,10 @@ def get_global_bot_token_for(provider: str) -> str:
     return _cached_get_meta(key, file_fallback_fn=lambda: _bot_seed_value(provider, "token"))
 
 #: 路径 A 全局 bot token 的来源标识（Issue #4351）
-GLOBAL_BOT_TOKEN_SOURCES = ("platform_row", "meta", "file", "none")
+#: `platform_row_undecryptable` 专指「平台行**有密文却解不开**」——与 `none`（三处皆空）
+#: 必须分开：前者是配置错/密钥轮换，后者是根本没配，运维处置完全不同。
+GLOBAL_BOT_TOKEN_SOURCES = ("platform_row", "meta", "file",
+                            "platform_row_undecryptable", "none")
 
 
 def global_bot_token_source(provider: str) -> str:
@@ -6111,6 +6114,12 @@ def global_bot_token_source(provider: str) -> str:
       2. `meta`         = meta `global_bot_<provider>_token` 有值；
       3. `file`         = 种子文件 `<provider>.token` 有值且迁移未完成窗口内生效；
       4. `none`         = 三处皆空 —— 路径 A 仓库必然无可用凭据。
+
+    第四档之前先判「有配置却拿不到」：平台行 `bot_token_enc` 有密文但解密失败时返回
+    `platform_row_undecryptable`（复用 `global_bot_token_decrypt_failed` 的既有判据），
+    不得折叠成 `none` —— 把「密钥轮换/密文损坏」误归因成「没配」会让运维查错方向。
+    该分支只在前三级都拿不到 token 时才走：若平台行坏了而 meta/文件有值，实际生效的是
+    meta/文件，来源结论仍如实指向它们。
 
     只在 token 为空时被消费（缺 token 告警 / 缺凭据 HTTP 回执），把「静默空串」
     变成可归因结论：运维据此区分「没配」与「配错/被清」。空值不缓存（同
@@ -6124,6 +6133,8 @@ def global_bot_token_source(provider: str) -> str:
         _migrated = get_meta_value("global_bot_token_migrated") == "1"
         if not _migrated and _bot_seed_value(provider, "token"):
             return "file"
+        if global_bot_token_decrypt_failed(provider):
+            return "platform_row_undecryptable"
     except Exception as e:
         log.debug(f"global_bot_token_source({provider}) failed: {e}")
         return "none"

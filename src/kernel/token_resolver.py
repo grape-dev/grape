@@ -709,11 +709,17 @@ class GlobalBotToken(TokenStrategy):
                 f"global bot token missing for provider={provider} (repo_key={repo_key}): "
                 f"上一窗口（{int(global_bot_missing_deduper().window_seconds)}s）内另有 "
                 f"{decision.folded} 次同类告警已折叠（来源={source}）")
+        # Issue #4351 复审：来源 `platform_row_undecryptable` 是「有配置却拿不到」，
+        # 处置动作与「没配」不同（重写 token vs. 首次配置），文案必须点明。
+        _hint = ""
+        if source == "platform_row_undecryptable":
+            _hint = ("（平台行 bot_token_enc 有密文但解密失败：加密密钥轮换/不一致，"
+                     "需经管理面重新写入 bot token）")
         log.warning(
             f"global bot token missing for provider={provider} "
             f"(repo_key={repo_key}): 路径 A 仓库策略链将无可用凭据——"
             f"来源链（平台行 bot_token_enc → meta global_bot_{provider}_token → "
-            f"种子文件）结论={source}；修复入口：管理面 "
+            f"种子文件）结论={source}{_hint}；修复入口：管理面 "
             f"PUT /api/admin/repo-platforms/{provider}/bot（或写 meta "
             f"global_bot_{provider}_token）"
         )
