@@ -2,7 +2,7 @@
 
 | # | 任务 | 文件 | 完成判据 |
 |---|------|------|----------|
-| T1 | 来源判定原语 | `src/domains/mgmt/user/db.py` | `global_bot_token_source(provider)` 返回 platform_row/meta/file/none，与 `get_global_bot_token_for` 同序 |
+| T1 | 来源判定原语 | `src/domains/mgmt/user/db.py` | `global_bot_token_source(provider)` 返回 platform_row/meta/file/platform_row_undecryptable/none，与 `get_global_bot_token_for` 同序；密文损坏不得折叠成 none |
 | T2 | 域外导出 | `src/domains/mgmt/public/__init__.py` | `global_bot_token_source` 可经 public 调用（域外禁止直连 `mgmt.user.db`） |
 | T3 | D91 告警去重 | `src/kernel/token_resolver.py` | `_warn_missing` 窗口内 1 条、滚动补汇总、文案含来源结论；`reset_global_bot_missing_dedupe()` 供测试 |
 | T4 | 全空回执 | `src/api/git_repo_api.py::_repo_token` | 424 + `CREDENTIAL_NOT_CONFIGURED` + `credential_source` |

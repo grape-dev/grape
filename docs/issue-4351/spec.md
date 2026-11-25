@@ -46,6 +46,8 @@
 ## 6. 验收
 
 - 1h 窗口内 `global bot token missing` ≤ 1 条/`(provider, repo_key)`（窗口滚动补 `folded=N` 汇总，不丢观测）。
-- 缺凭据写评论：HTTP 424 + `error_code=CREDENTIAL_NOT_CONFIGURED` + `credential_source`（platform_row/meta/file/none）。
+- 缺凭据写评论：HTTP 424 + `error_code=CREDENTIAL_NOT_CONFIGURED` + `credential_source`（platform_row/meta/file/platform_row_undecryptable/none）。
+- 来源只能是四档判定 + 两档失败态：`none` **仅**表示「三处皆空」；平台行有密文但解密失败必须报 `platform_row_undecryptable`（复审 Required，不得与「没配」混为一档）。
+- 424/502 的符号码统一落在 `error_code` 字段（git-credential 端与 git-repo 写失败回执同名同值），两端既有 `detail.code` 形态各自保留。
 - 凭据无权限：HTTP 403 + `error_code=TOKEN_PERMISSION_INSUFFICIENT`。
 - 现有测试全过；新增 3 条路径回归（凭据来源解析 / 告警去重窗口 / 写失败回执）。

@@ -22,6 +22,7 @@ tests/...                  3 条路径回归
 | `platform_row` | `grape_t_repo_platforms.bot_token_enc` 有值且可解密（D110 真源） |
 | `meta` | meta `global_bot_<provider>_token` 有值 |
 | `file` | 种子文件 `<provider>.token` 有值且 `global_bot_token_migrated != "1"`（迁移窗口） |
+| `platform_row_undecryptable` | 平台行 `bot_token_enc` **有密文但解密失败**（复用既有 `global_bot_token_decrypt_failed` 判据）；只在前三级都拿不到 token 时才判，故 `meta`/`file` 有值时不误报 |
 | `none` | 三处皆空 —— 路径 A 仓库必然无可用凭据 |
 
 只在 token 为空时被调用，用于把「静默空串」写成可归因结论（运维据此区分「没配」与「配错/被清」）。
@@ -47,7 +48,8 @@ mgmt 域外消费一律经 `src.domains.mgmt.public.global_bot_token_source`（�
 | bot + 用户链均返回空 | 424 | `CREDENTIAL_NOT_CONFIGURED` | `provider` / `repo_key` / `credential_source` |
 | 上游 401/403 | 401/403（原样透传） | `TOKEN_PERMISSION_INSUFFICIENT` | 上游 message（既有脱敏口径） |
 
-- 424 与 `GET /api/repos/{owner}/{repo}/git-credential` 的既有 424 + `CREDENTIAL_NOT_CONFIGURED` 同口径，Agent 侧只需认一个码。
+- 424 与 `GET /api/repos/{owner}/{repo}/git-credential` 的既有 424 + `CREDENTIAL_NOT_CONFIGURED` 同口径：**符号码统一在 `error_code` 字段**（两端同名同值），`code` 各端保留既有形态（本端 int 状态码、git-credential 端语法码），既有 `detail["code"]` 断言不变。
+- 502 同样在 git-credential 端补 `error_code=CREDENTIAL_RESOLVE_FAILED`，使两端的失败分档只用一套符号码。
 - 403/401 加 `error_code` 是**增量字段**，上游状态码与 message 语义零变更（#549/#558 契约保持）。
 - 不改 `_repo_token` 的身份门禁（仅接受 `tk_`/`tko_`，用户级 Key 403）——越权边界原样保留。
 
