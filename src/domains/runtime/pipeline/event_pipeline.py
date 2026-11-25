@@ -7775,11 +7775,21 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
     #
     # ⚠️ 顺序：先解析凭据再判熔断。无 token 是「无法核实」（unknown，调用方 fail-open），
     # 不能被熔断改写成 missing——熔断只替代**真的会打上游**的那次读。
+    # ⚠️ 凭据解析/客户端构建必须在 try 内（QA 复审 Required 2）：本函数对外契约是
+    # 「不抛异常」（`_fetch_issue_assignee` / `_fetch_issue_title_via_api` docstring：
+    # 无法核实一律降级空串），而调用方（`event_pipeline.py` 的标题/责任人回填、
+    # `routes/issues.py` 的 awaiting-input 兜底）都没有 try 包裹——token 刷新撞上
+    # DB 抖动/凭据刷新异常时，裸抛会把 pipeline 读路径打成 5xx，与 fail-open 相反。
     if client is None:
-        tok = _resolve_issue_read_token(_rk)
-        if not tok:
+        try:
+            tok = _resolve_issue_read_token(_rk)
+            if not tok:
+                return ("unknown", {})
+            client = _build_issue_read_client(_rk, tok)
+        except Exception as e:  # noqa: BLE001 - 凭据/客户端构建失败一律降级为 unknown
+            log.warning(f"_vcs_get_issue: credential resolution failed for {_rk}#{num}: "
+                        f"{type(e).__name__}: {e} — degraded to unknown (fail-open)")
             return ("unknown", {})
-        client = _build_issue_read_client(_rk, tok)
     from src.domains.runtime.vcs import issue_poll_breaker as _breaker
     try:
         _allowed, _st = _breaker.allow_read(_rk)
