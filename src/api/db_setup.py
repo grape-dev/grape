@@ -9525,7 +9525,8 @@ register_migration(
 from src.domains.runtime.migrations.ensure_cloud_sandboxes_table import MIGRATION as _M_CLOUD_SB
 register_migration(**_M_CLOUD_SB)
 # Issue #4366：events.agent_logs 拆条进 append-only 子表 + 存量 >100KB 大行清理（可回滚）。
-# 版本号 202611250012：202611250001..011 已被并行线全部占用（撞号会被判「已执行」永久跳过）。
+# 版本号 202611250014：基线前进后 202611250001..013 全部被占用（012=webhook_rejects_uuid_pk、
+# 013=payload_guard_uuid_pk），撞号会被版本表判「已执行」永久跳过，启动期还会 ERROR 报撞号。
 from src.domains.runtime.migrations.event_agent_logs import MIGRATION as _M_EVENT_AGENT_LOGS
 register_migration(**_M_EVENT_AGENT_LOGS)
 # 2026-11-18 Issue #113/seq 9946：agent_runtimes 缺 runtime_type / runtime_info 两列，

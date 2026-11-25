@@ -52,7 +52,8 @@
   - `rollback_cleanup(conn=None)`：按 `event_seq` keyset 分批（批间释放锁）从备份表
     恢复 `events.agent_logs`；可单测调用。
 - `schema_ddl` 同步建表（新装库直接带表）；`_NEW_TABLES` 登记；`register_migration` 版本号
-  取未被占用的 `202611250012`（已核对 202611250001..011 全部占用）。
+  取未被占用的 `202611250014`（基线前进后 202611250001..013 已全部占用：012/013 属并行线
+  `webhook_rejects_uuid_pk` / `payload_guard_uuid_pk`，撞号会被判「已执行」永久跳过）。
 - `configs/table_ownership.json` 登记 `grape_t_event_agent_logs` / `_backup` 归 runtime。
 
 ## 4. db_lock 持有护栏
