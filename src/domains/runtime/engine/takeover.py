@@ -1493,6 +1493,22 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
               "handoff": n.get("handoff") or "a2a"}
              for n in (pipeline_cfg.get("nodes") or [])]
 
+    # Issue #4362：claim/takeover 前置提示（不拦截）——把当前节点的 artifacts 声明
+    # 塞进 bundle，客户端在动手前就知道 finish 需要哪些产物。
+    expected_artifacts = {}
+    try:
+        from src.domains.runtime.engine.node_artifacts import (
+            parse_declaration, resolve_current_node)
+        _node, _nw = resolve_current_node(task, pipeline_cfg)
+        _decl = parse_declaration(_node) if _node else None
+        if _decl:
+            expected_artifacts = {"node": (_node.get("id") or _node.get("tag") or ""),
+                                  "enforce": _decl.get("enforce"),
+                                  "required": _decl.get("required") or [],
+                                  "optional": _decl.get("optional") or []}
+    except Exception as _ae:
+        log.warning(f"takeover: expected_artifacts resolve failed (ignored): {_ae}")
+
     # —— env：入队快照 + 服务端 fresh env + 接管专用覆盖 ——
     env: dict[str, Any] = {}
     try:
@@ -1536,6 +1552,13 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     })
     if scene_id:
         env["GRAPE_SCENE_ID"] = scene_id
+    # Issue #4362：run_id 贯穿——claim 侧已生成，这里幂等回填并注入执行环境
+    # （GRAPE_RUN_ID / GRAPE_GENERATION）；客户端据此写 commit trailer / PR body 标记块。
+    try:
+        from src.domains.runtime.engine.run_identity import inject_run_env
+        inject_run_env(env, task.get("id") or "")
+    except Exception as _rie:
+        log.warning(f"takeover: inject run env failed (ignored): {_rie}")
 
     # —— history：字符预算 + 头尾保留（不是「最近 200 条」硬上限） ——
     messages: list[dict] = []
@@ -1632,6 +1655,9 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
                       "cwd_hint": task.get("cwd") or ""},
         "instructions": {"prompt": prompt, "mode": "interactive", "template_version": "1",
                          "finish_rules": "完成后由用户点「完成并交回流水线」；不要自行 A2A"},
+        # Issue #4362：前置提示（非闸门）——expected_artifacts 只披露、不拦截；
+        # 真正的权威校验在 POST /tasks/complete 的 finish 闸门。
+        "expected_artifacts": expected_artifacts,
         "env": env,
         "platform": {"host_os": normalize_host_os(host_os),
                      "host_arch": (platform_meta or {}).get("arch") or "",
@@ -1750,12 +1776,22 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             raise TakeoverError(503, "token_issue_failed", "接管 token 签发失败")
 
         # ③ 占位：同一任务只能一个 active（唯一索引兜底跨进程）
-        # Issue #4361：会话创建即写租约三字段——generation 按同事件 MAX+1 单调分配；
-        # lease 从 now+15min 起、以 token 到期封顶；last_heartbeat_at 记起点。
+        # Issue #4361：会话创建即写租约三字段——lease 从 now+15min 起、以 token 到期封顶；
+        # last_heartbeat_at 记起点。
         _evt_seq = int(task.get("event_seq") or 0)
-        _gen = next_takeover_generation(repo_key, _evt_seq)
         _now_i = _now()
         _lease = _lease_expires_at(now=_now_i, token_expires_at=int(tok["expires_at"]))
+        # Issue #4362：run_id 在 claim（start_takeover）时服务端生成（uuid4，幂等），
+        # 落 agent_tasks.run_id/generation + takeover_sessions.run_id + 执行环境
+        # GRAPE_RUN_ID/GRAPE_GENERATION（build_bundle 内注入）；任何异常不阻断 claim，
+        # 异常时 generation 回退 #4361 的同事件 MAX+1 口径。
+        _run_id = ""
+        try:
+            from src.domains.runtime.engine.run_identity import ensure_task_run
+            _run_id, _gen = ensure_task_run(task_id)
+        except Exception as _re:
+            log.warning(f"takeover: ensure_task_run failed task={task_id} (ignored): {_re}")
+            _gen = next_takeover_generation(repo_key, _evt_seq)
         try:
             with db_lock:
                 c = db.cursor()
@@ -1782,6 +1818,21 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             if "unique" in msg or "duplicate" in msg:
                 raise TakeoverError(409, "taken_by_other", "该任务已被他人接管")
             raise TakeoverError(500, "start_failed", f"接管会话写入失败：{e}")
+
+        # Issue #4362：run_id 落 takeover session（列缺失/异常静默降级，不阻断 claim）
+        if _run_id:
+            try:
+                from src.domains.runtime.engine.run_identity import bind_takeover_session
+                bind_takeover_session(session_id, _run_id)
+            except Exception as _be:
+                log.warning(f"takeover: bind session run_id failed (ignored): {_be}")
+            # events.payload 落 run_id/generation（PR → run_id → event seq 反查链路）
+            try:
+                from src.domains.runtime.engine.run_identity import merge_event_run_payload
+                if int(task.get("event_seq") or 0):
+                    merge_event_run_payload(int(task["event_seq"]), _run_id, _gen)
+            except Exception as _pe:
+                log.warning(f"takeover: merge event run payload failed (ignored): {_pe}")
 
         # ④ 取消原任务（内部：槽位释放 / 事件级联 cancelled / 撤销 worker tk_）
         cancel_ok, cancel_err = True, ""
