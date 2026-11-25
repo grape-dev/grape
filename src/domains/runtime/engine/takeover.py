@@ -1289,14 +1289,20 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     # 优先用调用方实际访问的地址（request.base_url）：配置里的 worker_connect_url 是给
     # 远端 worker 的（本机常写成 3000），本地接管会话用它必然 connection refused。
     base = (base_url or "").rstrip("/") or env.get("GRAPE_SERVER_URL") or _internal_base_url(0)
+    # Issue #4087：REPO_OWNER/REPO_NAME 与事件/chat/autopilot 同源——一律由
+    # derive_repo_identity 派生，禁止在此用 repo_key.split 临时拼装：GitLab 子组路径
+    # gitlab:grp/sub/proj 会切成 owner=grp、name=sub/proj，gitcode:owner/ 会得到空
+    # REPO_NAME（正是 #4087 的 404/405 根因）。env 内已有值（入队快照）时不覆盖。
+    from src.kernel.repo_key import derive_repo_identity, from_repo_key
+    _tko_full, _tko_owner, _tko_name = derive_repo_identity(from_repo_key(repo_key), repo_key)
     env.update({
         "GRAPE_SERVER_URL": base,
         "GRAPE_SESSION_TOKEN": token,
         "GRAPE_CLI_MODE": "ALL",           # 人是接管者，不再继承 worker 的 WORKER
         "GRAPE_BOUND_SKILL": task.get("skill") or "",
-        "REPO_FULL_NAME": env.get("REPO_FULL_NAME") or repo_key.split(":", 1)[-1],
-        "REPO_OWNER": env.get("REPO_OWNER") or repo_key.split(":", 1)[-1].split("/")[0],
-        "REPO_NAME": env.get("REPO_NAME") or repo_key.split("/")[-1],
+        "REPO_FULL_NAME": env.get("REPO_FULL_NAME") or _tko_full,
+        "REPO_OWNER": env.get("REPO_OWNER") or _tko_owner,
+        "REPO_NAME": env.get("REPO_NAME") or _tko_name,
         "ISSUE_NUMBER": str(issue_number),
         "AGENT_NAME": agent_type,
         "ISSUE_ID": f"#{issue_number}",
