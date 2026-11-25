@@ -46,8 +46,14 @@ KNOWN_SOURCES = ("git", "vcs", "deploy_evidence")
 
 # 客户端产物串中的标识提取（best-effort，只做键存在性判定，不做身份校验）
 _PR_RE = re.compile(r"(?:PR|pull request|merge request|合并请求)\s*#?\s*(\d{1,8})", re.IGNORECASE)
-_COMMIT_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
-_BRANCH_RE = re.compile(r"(?:branch|分支)\s*[:：=]?\s*([A-Za-z0-9._\-/]+)", re.IGNORECASE)
+# commit 只认「显式 commit/sha/提交 语义 + hex」或「完整 40 位 sha」——避免把
+# branch 名里的数字/短 hex（如 release/20261125）误判成 commit（QA S5）。
+_COMMIT_KW_RE = re.compile(r"(?:commit|sha|提交)\s*[:：#=]?\s*([0-9a-f]{7,40})\b", re.IGNORECASE)
+_SHA_FULL_RE = re.compile(r"\b([0-9a-f]{40})\b", re.IGNORECASE)
+# branch 认「显式 branch/分支 关键字」或「裸的含 `/` 名字」（feat/issue-4362、release/20261125）。
+_BRANCH_KW_RE = re.compile(r"(?:branch|分支)\s*[:：=]?\s*([A-Za-z0-9._\-/]+)", re.IGNORECASE)
+_BRANCH_BARE_RE = re.compile(
+    r"(?<![\w/:.-])([A-Za-z0-9._-]+/[A-Za-z0-9._\-/]+)(?![\w/])")
 
 # run 标记解析（双路兼容）：
 # ① grape 前缀写法（commit trailer）：`Grape-Run-Id: <id>` / `Grape-Generation: <n>`；
@@ -58,11 +64,15 @@ _GEN_RE = re.compile(r"grape[-_]generation\s*[:=]\s*([0-9]+)", re.IGNORECASE)
 _RUN_ID_BARE_RE = re.compile(r"(?m)^\s*run[-_]id\s*[:=]\s*(\S+)\s*$", re.IGNORECASE)
 _GEN_BARE_RE = re.compile(r"(?m)^\s*generation\s*[:=]\s*([0-9]+)\s*$", re.IGNORECASE)
 
-# 产物字符串键归类（简写产物 → 声明 key 的启发式映射；命中即视为该 key 已产出）
+# 产物字符串键归类（简写产物 → 声明 key 的启发式映射；命中即视为该 key 已产出）。
+# 顺序：pr → branch → commit —— branch 先于 commit，避免分支名里的数字/短 hex
+# 被 commit 规则抢占（QA S5）；commit 规则本身也已收紧为显式语义/40 位 sha。
 _KEY_HINTS = (
     ("pr", _PR_RE),
-    ("commit", _COMMIT_RE),
-    ("branch", _BRANCH_RE),
+    ("branch", _BRANCH_KW_RE),
+    ("branch", _BRANCH_BARE_RE),
+    ("commit", _COMMIT_KW_RE),
+    ("commit", _SHA_FULL_RE),
     ("decision", re.compile(r"decision|结论|审查意见|decision\s*=", re.IGNORECASE)),
     ("deploy_evidence", re.compile(r"deploy|部署|发布|evidence", re.IGNORECASE)),
 )
@@ -210,7 +220,9 @@ def _guess_from_text(text: str, detail: dict) -> tuple[str, dict]:
         if not m:
             continue
         detail = dict(detail)
-        detail.setdefault("value", m.group(1))
+        # 部分归类规则（decision/deploy_evidence）没有捕获组，用整段命中兜底。
+        _val = m.group(1) if m.groups() else m.group(0)
+        detail.setdefault("value", _val)
         return key, detail
     return "", detail
 
@@ -237,6 +249,17 @@ def extract_pr_numbers(artifacts) -> list[int]:
     return sorted(set(nums))
 
 
+def _refs_from_text(text: str) -> list[str]:
+    """从一段产物文本提取 commit sha / 分支名（best-effort，sha 优先但不丢分支）。"""
+    refs: list[str] = []
+    for pattern in (_COMMIT_KW_RE, _SHA_FULL_RE, _BRANCH_KW_RE, _BRANCH_BARE_RE):
+        for m in pattern.finditer(text or ""):
+            v = str(m.group(1) or "").strip()
+            if v and v not in refs:
+                refs.append(v)
+    return refs
+
+
 def extract_commit_refs(artifacts) -> list[str]:
     """从产物清单提取 commit sha / 分支名（VCS 回读用，best-effort）。"""
     refs: list[str] = []
@@ -248,13 +271,18 @@ def extract_commit_refs(artifacts) -> list[str]:
                     refs.append(v)
             continue
         if isinstance(entry, str):
-            m = _COMMIT_RE.search(entry) or _BRANCH_RE.search(entry)
-            if m:
-                refs.append(m.group(1))
+            refs.extend(_refs_from_text(entry))
     # sha（7-40 位 hex）优先于分支名，但不丢分支名（/commits?sha=<branch> 同样可回读）
     shas = [r for r in refs if re.fullmatch(r"[0-9a-f]{7,40}", r, re.IGNORECASE)]
     ordered = shas + [r for r in refs if r not in shas]
-    return ordered
+    # 去重保序
+    seen: set[str] = set()
+    out: list[str] = []
+    for r in ordered:
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
 
 
 # --------------------------------------------------------------------- run 标记
@@ -284,34 +312,30 @@ def extract_run_marker(text: str) -> dict:
     return {"run_id": run_id, "generation": gen}
 
 
-def check_commit_trailer(commit_message: str, run_id: str, generation: int) -> list:
-    """服务端回读 commit message：验 Grape-Run-Id / Grape-Generation 一致。
+def _check_run_marker(text: str, run_id: str, generation: int, subkey: str) -> list:
+    """通用回读校验：text 内 run_id/generation 与期望一致，否则回指 subkey。
 
-    返回缺失/不一致子键列表（空 = 通过）。task 无 run_id（未生成，如老任务）时
-    跳过一致性比对（返回空），由调用方决定是否记 warning。
+    commit trailer 与 PR body marker 共用同一口径（QA Standards #4：去重复代码）。
+    task 无 run_id（未生成，如老任务）时跳过一致性比对（返回空），由调用方决定是否记 warning。
     """
     if not run_id:
         return []
-    parsed = extract_run_marker(commit_message)
-    missing = []
+    parsed = extract_run_marker(text or "")
     if parsed.get("run_id") != str(run_id):
-        missing.append("commit.trailer")
-    elif generation and parsed.get("generation") != int(generation):
-        missing.append("commit.trailer")
-    return missing
+        return [subkey]
+    if generation and parsed.get("generation") != int(generation):
+        return [subkey]
+    return []
+
+
+def check_commit_trailer(commit_message: str, run_id: str, generation: int) -> list:
+    """服务端回读 commit message：验 Grape-Run-Id / Grape-Generation 一致。"""
+    return _check_run_marker(commit_message, run_id, generation, "commit.trailer")
 
 
 def check_pr_marker(pr_body: str, run_id: str, generation: int) -> list:
     """服务端回读 PR body：验 `<!-- grape:run -->` 块 run_id/generation 一致。"""
-    if not run_id:
-        return []
-    parsed = extract_run_marker(pr_body or "")
-    missing = []
-    if parsed.get("run_id") != str(run_id):
-        missing.append("pr.marker")
-    elif generation and parsed.get("generation") != int(generation):
-        missing.append("pr.marker")
-    return missing
+    return _check_run_marker(pr_body, run_id, generation, "pr.marker")
 
 
 # --------------------------------------------------------------------- 校验主体
@@ -377,28 +401,28 @@ def validate(decl: dict | None, artifacts, task: dict | None = None,
                     result["missing"].append(sub)
         if source == "deploy_evidence" and task:
             from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
-            ev = check_deploy_evidence(task) or {}
+            # by_source=True：节点声明 source=deploy_evidence 即视为要校验证据，
+            # 不再走 is_deploy_task(skill/prompt) 角色硬编码判定（QA S1）。
+            ev = check_deploy_evidence(task, by_source=True) or {}
             if not ev.get("passed", True):
-                result["missing"].append(key if key not in result["missing"] else f"{key}.evidence")
-                result["warnings"].append(f"deploy_evidence 校验未通过：{ev.get('reason') or ''}")
+                marker = f"{key}.evidence"
+                if marker not in result["missing"]:
+                    result["missing"].append(marker)
+                result["warnings"].append(
+                    f"deploy_evidence 校验未通过：{ev.get('reason') or ''}")
     return result
 
 
 # --------------------------------------------------------------------- 灰度门槛
 
-#: artifacts 闸门灰度版本：客户端 trailer 写入与闸门同版本发布；
-#: 低于该版本的旧客户端缺项只降级为 artifacts_warnings（零回归）。
-_DEFAULT_GATE_FLOOR = "0.3.5"
-
-
 def gate_version_floor() -> tuple | None:
-    """闸门生效版本门槛（环境变量 GRAPE_ARTIFACT_GATE_VERSION 可覆盖/关闭）。"""
-    import os
-    raw = os.environ.get("GRAPE_ARTIFACT_GATE_VERSION", _DEFAULT_GATE_FLOOR)
-    if raw.strip().lower() in ("", "none", "off", "0"):
-        return None
-    from src.kernel.cli_version import parse_version
-    return parse_version(raw)
+    """闸门生效版本门槛（复用 `src.kernel.cli_version` 的 #4362 功能门，单源）。
+
+    环境变量 `GRAPE_ARTIFACT_GATE_VERSION` 可覆盖/关闭，机制与 `intercept_floor` 一致
+    （QA S6：不另起第二套版本门/解析实现）。
+    """
+    from src.kernel.cli_version import artifact_gate_floor
+    return artifact_gate_floor()
 
 
 def client_version_ok(client_version: str) -> bool:

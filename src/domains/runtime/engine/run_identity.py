@@ -17,7 +17,44 @@ import uuid
 from src.kernel.config import log
 
 __all__ = ["new_run_id", "ensure_task_run", "get_task_run", "inject_run_env",
-           "bind_takeover_session", "merge_event_run_payload"]
+           "bind_takeover_session", "merge_event_run_payload",
+           "event_run_id_like_patterns", "dumps_event_payload"]
+
+
+def dumps_event_payload(payload: dict) -> str:
+    """events.payload 统一序列化（紧凑分隔符，无 `": "` 空格）。
+
+    写侧（本模块）与读侧（`routes/runs.py` 反查）必须同一口径：默认
+    ``json.dumps`` 会产出 ``"run_id": "x"``（冒号后带空格），而紧凑形态为
+    ``"run_id":"x"``；两侧不一致会导致 LIKE 反查恒不匹配（Issue #4362 QA S3）。
+    """
+    import json as _json
+    return _json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def event_run_id_like_patterns(run_id: str) -> tuple[str, str]:
+    """events.payload 里 run_id 的两种历史序列化形态 LIKE 模式（读侧共用）。
+
+    返回 (紧凑形态, 带空格形态)：新写入走紧凑形态；带空格形态兼容旧行，避免
+    反查在历史数据上失效（S3 的兼容面）。
+    """
+    return f'%"run_id":"{run_id}"%', f'%"run_id": "{run_id}"%'
+
+
+def _is_missing_column_error(exc: Exception) -> bool:
+    """区分「旧库缺列（迁移未跑）」与代码错误（QA Standards #3）。"""
+    _m = str(exc).lower()
+    return ("no such column" in _m or "unknown column" in _m
+            or "1054" in _m or "1146" in _m)
+
+
+def _log_degrade(op: str, exc: Exception, **fields) -> None:
+    """降级日志：缺列（滚动窗口）用 warning，其余代码错误用 error 便于巡检发现。"""
+    detail = " ".join(f"{k}={v}" for k, v in fields.items())
+    if _is_missing_column_error(exc):
+        log.warning(f"run_identity: {op} degraded (缺列/迁移未跑) {detail}: {exc}")
+    else:
+        log.error(f"run_identity: {op} degraded (非缺列错误，需排查) {detail}: {exc}")
 
 
 def new_run_id() -> str:
@@ -44,7 +81,7 @@ def get_task_run(task_id: str) -> tuple[str, int]:
             return "", 0
         return str(row[0] or ""), int(row[1] or 0)
     except Exception as e:
-        log.warning(f"run_identity: get_task_run failed task={task_id}: {e}")
+        _log_degrade("get_task_run failed", e, task=task_id)
         return "", 0
 
 
@@ -77,7 +114,7 @@ def ensure_task_run(task_id: str) -> tuple[str, int]:
             db.commit()
         return run_id, generation
     except Exception as e:
-        log.warning(f"run_identity: ensure_task_run failed task={task_id}: {e}")
+        _log_degrade("ensure_task_run failed", e, task=task_id)
         return "", 0
 
 
@@ -97,7 +134,7 @@ def inject_run_env(env: dict, task_id: str) -> dict:
             env.setdefault("GRAPE_RUN_ID", run_id)
             env.setdefault("GRAPE_GENERATION", str(generation or 1))
     except Exception as e:
-        log.warning(f"run_identity: inject_run_env failed task={task_id}: {e}")
+        _log_degrade("inject_run_env failed", e, task=task_id)
     return env
 
 
@@ -113,7 +150,7 @@ def bind_takeover_session(session_id: str, run_id: str) -> bool:
             db.commit()
         return True
     except Exception as e:
-        log.warning(f"run_identity: bind_takeover_session failed session={session_id}: {e}")
+        _log_degrade("bind_takeover_session failed", e, session=session_id)
         return False
 
 
@@ -145,9 +182,9 @@ def merge_event_run_payload(event_seq: int, run_id: str, generation: int = 0) ->
             payload.setdefault("run_id", run_id)
             payload.setdefault("generation", int(generation or 0))
             c.execute("UPDATE events SET payload=? WHERE seq=?",
-                      (_json.dumps(payload, ensure_ascii=False), int(event_seq)))
+                      (dumps_event_payload(payload), int(event_seq)))
             db.commit()
         return True
     except Exception as e:
-        log.warning(f"run_identity: merge_event_run_payload failed seq={event_seq}: {e}")
+        _log_degrade("merge_event_run_payload failed", e, seq=event_seq)
         return False
