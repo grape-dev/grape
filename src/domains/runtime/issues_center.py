@@ -5443,6 +5443,32 @@ def get_handoff_targets(repo_key: str, issue_number: int, current_scene_id: str 
         targets = []
     return {"targets": targets, "current_scene_id": _cur}
 
+# Issue #4356 / #4354：出口空 stage 归一告警去重（进程内，按 (repo_key, issue_number)）。
+# 15 行存量脏行 × 每小时列表请求数 = 174~244 条/小时同文案 WARN（4 台主控合计），
+# 把真实告警淹没。首见保留一条 WARN（可观测性不丢），同 key 复现降 debug。
+# 脏行由 backfill 迁移 202611250007 收敛后，本集合自然不再增长。
+_STAGE_EMPTY_WARNED_MAX = 2048
+_stage_empty_warned: set = set()
+
+
+def _warn_stage_empty_once(repo_key: str, issue_number, exit_name: str = "mine/query_tasks") -> None:
+    """空 stage 归一告警去重：同一 ``(repo_key, issue_number)`` 进程内只 WARN 一次。
+
+    容量上限 2048，超限整体清空（脏行修完后不残留无界集合；清空后最多再刷一轮 WARN，
+    不会放大到「每请求一条」）。归一逻辑本身不变，仅降噪。
+    """
+    _key = (str(repo_key or ""), str(issue_number))
+    _msg = (f"issues: issue #{issue_number} stage empty from issue table "
+            f"({exit_name} exit), normalized to 'vod'")
+    if _key in _stage_empty_warned:
+        log.debug(f"{_msg} (repeat, warn suppressed)")
+        return
+    if len(_stage_empty_warned) >= _STAGE_EMPTY_WARNED_MAX:
+        _stage_empty_warned.clear()
+    _stage_empty_warned.add(_key)
+    log.warning(_msg)
+
+
 def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool = False,
                  limit: int = None, offset: int = 0) -> list[dict]:
     """查询 tasks 并富化（scene / stage / is_running / is_pr）为对外 dict（my_tasks / repo_all_tasks 共享）。
@@ -5526,8 +5552,9 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             # Issue #2111（#1214/#1999 遗留收敛，#1214 移植）：/mine 出口空值归一——建档/阶段推进
             # 窗口 issue 表该列可为 NULL/空串，原样透传（""）与 detail/list 出口
             # 「恒非空 vod」口径分歧；与 DB 默认值一致归一并打 warning 保留可观测性。
-            log.warning(f"issues: issue #{r[3]} stage empty from issue table "
-                        f"(mine/query_tasks exit), normalized to 'vod'")
+            # Issue #4356：告警按 (repo_key, issue_number) 进程内去重（首见 WARN、复现 debug），
+            # 否则同一脏行每次列表请求都刷一条（174+ 条/小时）。归一逻辑本身不变。
+            _warn_stage_empty_once(_rk, r[3])
             _stage = "vod"
         if _issue_scene_id:
             _scene_id = _issue_scene_id
