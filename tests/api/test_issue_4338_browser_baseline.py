@@ -70,6 +70,36 @@ def test_config_gate_passes():
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+# ---------------------------------------------------------------- CI 接线
+
+
+def test_ci_frontend_job_installs_python_deps():
+    """门禁 job 的 pytest 依赖项目包：只装 pytest 会在干净 runner 上 ModuleNotFoundError。
+
+    本 job 跑的不只是纯文本断言——`test_static_js_mount_serves_built_then_falls_back`
+    import fastapi/starlette（TestClient 需要 httpx），`tests/conftest.py` 在模块级
+    import `src.domains.mgmt.plugin_market.*`。缺依赖 → job 变红 → 本单验收项
+    「门禁接入 CI」不可复算（PR #2204 复审 Required）。
+    """
+    wf = (ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
+    marker = "frontend-browser-baseline:"
+    assert marker in wf, "CI 必须保留 frontend-browser-baseline job（本单验收项的可复算入口）"
+    job = wf.split(marker, 1)[1]
+    # 截到下一个 job（两空格缩进的 key），避免把 lint job 的安装步骤算进来
+    nxt = re.search(r"\n  [A-Za-z0-9_-]+:\s*\n", job)
+    if nxt:
+        job = job[: nxt.start()]
+
+    assert 'pip install -e ".[all,dev]"' in job, (
+        "frontend-browser-baseline 必须与 lint job 同口径安装项目依赖"
+        "（fastapi/starlette/httpx + conftest 的 src.* 导入）"
+    )
+    assert re.search(r"^\s+pip install pytest\s*$", job, re.M) is None, "不得只装 pytest"
+    assert "tests/api/test_issue_4338_browser_baseline.py" in job
+    # 依赖必须在跑用例之前装好
+    assert job.find('pip install -e ".[all,dev]"') < job.find("python -m pytest")
+
+
 # ---------------------------------------------------------------- 转译产物
 
 
