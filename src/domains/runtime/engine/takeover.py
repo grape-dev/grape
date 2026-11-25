@@ -39,6 +39,15 @@ ST_EXPIRED = "expired"
 
 _TAKEOVER_SESSION_ID_PREFIX = "tkos_"   # 资源 id（与 token 明文区分，避免日志里两者混淆）
 
+# Issue #4361：接管租约与运行代际。
+#   · 租约 = 15min 滚动续租（progress/status/renew/attach 任一心跳刷新），
+#     上限恒为会话 token 的到期时间（token 一失效，租约不得越界）；
+#   · 代际 = 同一事件（event_seq）的运行序号：新会话创建时 MAX+1，sweeper 回收时
+#     把被回收会话 +1，旧 LocalRun 带旧代写回即 409 stale_run。
+# 环境变量仅用于运维调参；默认值即验收口径。
+TAKEOVER_LEASE_TTL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_TTL", "900"))  # 15min
+ERR_STALE_RUN = "stale_run"
+
 
 class TakeoverError(Exception):
     """带 HTTP 语义的业务错误（路由层直接映射为响应）。"""
@@ -89,6 +98,103 @@ def _row_dict(cursor, row) -> dict | None:
 
 def _issue_num(issue_id: str) -> str:
     return str(issue_id or "").lstrip("#")
+
+
+# ----------------------------------------------------------------------------- 租约 / 代际
+
+def _lease_expires_at(*, now: int | None = None, token_expires_at: int | None = None) -> int:
+    """租约到期 = min(now + 15min, token 到期)。token 未记录（0）时不设上限。"""
+    _now_i = int(now if now is not None else _now())
+    lease = _now_i + max(0, TAKEOVER_LEASE_TTL)
+    _tok = int(token_expires_at or 0)
+    if _tok > 0:
+        lease = min(lease, _tok)
+    return lease
+
+
+def _sessions_generation_ceil(repo_key: str, event_seq: Any) -> int:
+    """同一事件（repo_key + event_seq）已存在的最大代际；无行回 0。
+
+    代际按事件维度单调：新会话 = MAX+1，sweeper 回收 = 被回收会话 +1。
+    """
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT COALESCE(MAX(generation),0) FROM takeover_sessions "
+                "WHERE repo_key=? AND event_seq=?",
+                (str(repo_key or ""), int(event_seq or 0)),
+            )
+            row = c.fetchone()
+            return int((row[0] if row else 0) or 0)
+    except Exception as e:  # noqa: BLE001 - 代际查询失败降级（新会话从 1 起，不阻断接管）
+        log.warning(f"takeover: generation ceil query failed (degrade): {e}")
+        return 0
+
+
+def next_takeover_generation(repo_key: str, event_seq: Any) -> int:
+    """为即将创建的会话分配代际（同事件 MAX+1，无则 1）。"""
+    return _sessions_generation_ceil(repo_key, event_seq) + 1
+
+
+def renew_takeover_lease(sess: dict, *, now: int | None = None,
+                         token_expires_at: int | None = None) -> dict:
+    """刷新会话租约（progress / status / renew / attach 四路径共用）。
+
+    返回刷新后的 ``{lease_expires_at, last_heartbeat_at}``；非 active 会话只读返回空。
+    token 到期时间可显式覆盖（renew 路径续期 token 后应以新值封顶）。
+    失败只告警：心跳/续租不得阻断主业务（进展上报、状态查询）。
+    """
+    if not sess:
+        return {}
+    if str(sess.get("status") or "") != ST_ACTIVE:
+        return {}
+    _now_i = int(now if now is not None else _now())
+    _tok_exp = (token_expires_at if token_expires_at is not None
+                else int(sess.get("token_expires_at") or 0))
+    lease = _lease_expires_at(now=_now_i, token_expires_at=_tok_exp)
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "UPDATE takeover_sessions SET lease_expires_at=?, last_heartbeat_at=?, "
+                "updated_at=? WHERE id=? AND status=?",
+                (lease, _now_i, _now_iso(), str(sess.get("id") or ""), ST_ACTIVE),
+            )
+            db.commit()
+    except Exception as e:  # noqa: BLE001 - 续租失败不阻断主业务
+        log.warning(f"takeover: renew lease failed session={sess.get('id')}: {e}")
+        return {}
+    return {"lease_expires_at": lease, "last_heartbeat_at": _now_i}
+
+
+def assert_run_generation(sess: dict, generation: int | None) -> None:
+    """运行代际围栏：旧代写入 → 409 ``stale_run``（不落事件）。
+
+    兼容渐进（Issue #4361 Spec）：
+      · ``generation`` 未携带（None / 0）→ 不围栏；
+      · 存量会话 ``generation<=0``（迁移前创建）→ 不围栏。
+    两侧都携带时，要求「请求代际 == 会话代际 == 同事件当前最大代际」，
+    任一不满足即说明该写入来自被取代的旧 LocalRun。
+    """
+    if generation is None:
+        return
+    try:
+        _gen = int(generation)
+    except (TypeError, ValueError):
+        raise TakeoverError(400, "bad_request", "generation 必须是整数")
+    if _gen <= 0:
+        return
+    _sess_gen = int(sess.get("generation") or 0)
+    if _sess_gen <= 0:
+        return
+    _cur = _sessions_generation_ceil(sess.get("repo_key") or "", sess.get("event_seq"))
+    if _gen != _sess_gen or _sess_gen < _cur:
+        raise TakeoverError(
+            409, ERR_STALE_RUN,
+            f"运行代际已过期（请求 {_gen}，会话 {_sess_gen}，当前 {_cur or _sess_gen}）",
+            {"generation": _sess_gen, "current_generation": _cur or _sess_gen},
+        )
 
 
 def _local_port() -> int:
@@ -285,7 +391,7 @@ def list_takeovers(repo_key: str, issue_id: str = "", status: str = "active",
     sql = "SELECT id, task_id, event_seq, repo_key, issue_id, agent_type, username, status, " \
           "       next_agent, handoff_seq, created_at, updated_at, finished_at, " \
           "       client_session, host, summary, finish_requested_at, token_expires_at, token_issued_at, " \
-          "       result_json " \
+          "       result_json, lease_expires_at, last_heartbeat_at, generation " \
           "FROM takeover_sessions WHERE repo_key=?"
     args: list[Any] = [repo_key]
     if issue_id:
@@ -1525,6 +1631,12 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             raise TakeoverError(503, "token_issue_failed", "接管 token 签发失败")
 
         # ③ 占位：同一任务只能一个 active（唯一索引兜底跨进程）
+        # Issue #4361：会话创建即写租约三字段——generation 按同事件 MAX+1 单调分配；
+        # lease 从 now+15min 起、以 token 到期封顶；last_heartbeat_at 记起点。
+        _evt_seq = int(task.get("event_seq") or 0)
+        _gen = next_takeover_generation(repo_key, _evt_seq)
+        _now_i = _now()
+        _lease = _lease_expires_at(now=_now_i, token_expires_at=int(tok["expires_at"]))
         try:
             with db_lock:
                 c = db.cursor()
@@ -1533,14 +1645,16 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
                     "(id, active_key, task_id, event_seq, repo_key, issue_id, agent_type, user_id, username, "
                     " runtime_id, platform, host, client_version, status, token_sha256, token_expires_at, "
                     " token_issued_at, bundle_json, warnings_json, created_at, updated_at, "
-                    " host_os, host_arch, host_shell) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (session_id, task_id, task_id, int(task.get("event_seq") or 0), repo_key, issue_id,
+                    " host_os, host_arch, host_shell, "
+                    " lease_expires_at, last_heartbeat_at, generation) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (session_id, task_id, task_id, _evt_seq, repo_key, issue_id,
                      task.get("agent_type") or "", _user_key(user.get("id")), user.get("username") or "",
                      int(task.get("runtime_id") or 0), platform or "", host or "", client_version or "",
-                     ST_ACTIVE, tok["token_sha256"], int(tok["expires_at"]), _now(), "", "[]",
+                     ST_ACTIVE, tok["token_sha256"], int(tok["expires_at"]), _now_i, "", "[]",
                      _now_iso(), _now_iso(),
-                     normalize_host_os(host_os), host_arch or "", host_shell or ""),
+                     normalize_host_os(host_os), host_arch or "", host_shell or "",
+                     _lease, _now_i, _gen),
                 )
                 db.commit()
         except Exception as e:
@@ -1633,14 +1747,18 @@ def _rebuild_for_session(sess: dict, user: dict) -> dict:
         node_advanced_detail(task.get("repo_key") or "", sess.get("issue_id") or "",
                              task.get("event_seq")),
         warnings, bundle, persist)
+    # 重连同样是一次心跳：刷新租约（以重签后的 token 到期封顶，Issue #4361）。
+    _hb = _now()
+    _lease = _lease_expires_at(now=_hb, token_expires_at=int(tok["expires_at"]))
     try:
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE takeover_sessions SET token_sha256=?, token_expires_at=?, bundle_json=?, "
-                      "warnings_json=?, updated_at=? WHERE id=?",
+                      "warnings_json=?, lease_expires_at=?, last_heartbeat_at=?, updated_at=? WHERE id=?",
                       (tok["token_sha256"], int(tok["expires_at"]),
                        json.dumps(persist, ensure_ascii=False),
-                       json.dumps(warnings, ensure_ascii=False), _now_iso(), sess["id"]))
+                       json.dumps(warnings, ensure_ascii=False),
+                       _lease, _hb, _now_iso(), sess["id"]))
             db.commit()
     except Exception as e:
         log.warning(f"takeover: persist reconnect failed: {e}")
@@ -1656,20 +1774,37 @@ def attach_client_session(*, session_id: str, user: dict, client_session: str,
     if not _same_user(sess.get("user_id"), user):
         raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
     cs = (client_session or "").strip()[:128]
+    # Issue #4361：attach 也是心跳——同一事务内刷新租约（active 会话才刷新）。
+    _now_i = _now()
+    _is_active = str(sess.get("status") or "") == ST_ACTIVE
+    _lease = _lease_expires_at(now=_now_i,
+                               token_expires_at=int(sess.get("token_expires_at") or 0))
     try:
         with db_lock:
             c = db.cursor()
-            c.execute("UPDATE takeover_sessions SET client_session=?, host=COALESCE(NULLIF(?, ''), host), "
-                      "client_version=COALESCE(NULLIF(?, ''), client_version), updated_at=? WHERE id=?",
-                      (cs, host or "", client_version or "", _now_iso(), session_id))
+            if _is_active:
+                c.execute("UPDATE takeover_sessions SET client_session=?, host=COALESCE(NULLIF(?, ''), host), "
+                          "client_version=COALESCE(NULLIF(?, ''), client_version), "
+                          "lease_expires_at=?, last_heartbeat_at=?, updated_at=? WHERE id=?",
+                          (cs, host or "", client_version or "", _lease, _now_i,
+                           _now_iso(), session_id))
+            else:
+                c.execute("UPDATE takeover_sessions SET client_session=?, host=COALESCE(NULLIF(?, ''), host), "
+                          "client_version=COALESCE(NULLIF(?, ''), client_version), updated_at=? WHERE id=?",
+                          (cs, host or "", client_version or "", _now_iso(), session_id))
             db.commit()
     except Exception as e:
         raise TakeoverError(500, "attach_failed", f"记录本地会话失败：{e}")
-    return {"ok": True, "client_session": cs}
+    return {"ok": True, "client_session": cs,
+            **({"lease_expires_at": _lease, "last_heartbeat_at": _now_i} if _is_active else {})}
 
 
 def renew_takeover_session(*, session_id: str, user: dict) -> dict:
-    """续期（剩余 <2h 且未到 24h 上限时）。不换 token，只延长 expires_at。"""
+    """续期（剩余 <2h 且未到 24h 上限时）。不换 token，只延长 expires_at。
+
+    Issue #4361：renew 同时是心跳路径 —— 无论 token 是否续期成功都刷新租约；
+    token 续期后租约上限随新 token 到期时间抬升。
+    """
     from src.kernel.auth_sdk.auth_token import (TAKEOVER_RENEW_WINDOW, TAKEOVER_TOKEN_MAX_TTL,
                                     TAKEOVER_TOKEN_TTL, renew_takeover_token)
     sess = get_session(session_id)
@@ -1684,23 +1819,30 @@ def renew_takeover_session(*, session_id: str, user: dict) -> dict:
     exp = int(sess.get("token_expires_at") or 0)
     remaining = max(0, exp - now)
     if remaining > TAKEOVER_RENEW_WINDOW:
-        return {"renewed": False, "remaining": remaining, "expires_at": exp, "reason": "not_needed"}
+        _lease = renew_takeover_lease(sess, now=now)
+        return {"renewed": False, "remaining": remaining, "expires_at": exp,
+                "reason": "not_needed", **_lease}
 
     issued = int(sess.get("token_issued_at") or 0) or now
     new_exp = min(now + TAKEOVER_TOKEN_TTL, issued + TAKEOVER_TOKEN_MAX_TTL)
     if new_exp <= now:
-        return {"renewed": False, "remaining": remaining, "expires_at": exp, "reason": "max_ttl_reached"}
+        _lease = renew_takeover_lease(sess, now=now)
+        return {"renewed": False, "remaining": remaining, "expires_at": exp,
+                "reason": "max_ttl_reached", **_lease}
 
     renew_takeover_token(sess.get("task_id") or "", new_exp)
+    _lease_exp = _lease_expires_at(now=now, token_expires_at=int(new_exp))
     try:
         with db_lock:
             c = db.cursor()
-            c.execute("UPDATE takeover_sessions SET token_expires_at=?, updated_at=? WHERE id=?",
-                      (int(new_exp), _now_iso(), session_id))
+            c.execute("UPDATE takeover_sessions SET token_expires_at=?, lease_expires_at=?, "
+                      "last_heartbeat_at=?, updated_at=? WHERE id=? AND status=?",
+                      (int(new_exp), _lease_exp, now, _now_iso(), session_id, ST_ACTIVE))
             db.commit()
     except Exception as e:
         log.warning(f"takeover: renew persist failed: {e}")
-    return {"renewed": True, "remaining": new_exp - now, "expires_at": new_exp}
+    return {"renewed": True, "remaining": new_exp - now, "expires_at": new_exp,
+            "lease_expires_at": _lease_exp, "last_heartbeat_at": now}
 
 
 # ----------------------------------------------------------------------------- finish / abort
@@ -2065,7 +2207,7 @@ def _dispatch_next(*, repo_key: str, issue_number: str, next_agent: str, context
 def request_finish(*, session_id: str, user: dict, summary: str = "", evidence: str = "",
                    files_written: list | None = None, actions: list | None = None,
                    artifacts: list | None = None, next_step: str = "",
-                   issue_summary: str = "") -> dict:
+                   issue_summary: str = "", generation: int | None = None) -> dict:
     """本地 agent 提交"完成申请"（不推进流水线，派发仍由用户点确认）。
 
     为什么要这一步：finish 是 user_scope（tko_ 调不动，403），而 agent 才是知道
@@ -2082,6 +2224,9 @@ def request_finish(*, session_id: str, user: dict, summary: str = "", evidence: 
             raise TakeoverError(403, "not_owner", "该接管 token 不属于此会话")
     elif not _same_user(sess.get("user_id"), user):
         raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+    # Issue #4361：旧代写完成内容同样拒收（围栏在状态判定之前，被 sweeper 回收的旧代
+    # 也返回 stale_run 而不是笼统 not_active）。
+    assert_run_generation(sess, generation)
     if sess.get("status") != ST_ACTIVE:
         raise TakeoverError(409, "not_active", f"接管会话已结束（{sess.get('status')}）")
 
@@ -2123,6 +2268,7 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                     handoff: str = "a2a", next_agent: str = "",
                     actions: list | None = None, artifacts: list | None = None,
                     issue_summary: str = "",
+                    generation: int | None = None,
                     auth_headers: dict | None = None, base_url: str = "") -> dict:
     from fastapi import HTTPException
     from src.kernel.auth_sdk.auth_token import revoke_takeover_token
@@ -2133,6 +2279,9 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
         raise TakeoverError(404, "not_found", "接管会话不存在")
     if not _same_user(sess.get("user_id"), user):
         raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+    # Issue #4361：代际围栏必须在任何事件/会话写入之前（含幂等分支之前）：
+    # 被新 run / sweeper 取代的旧代 finish = 409 stale_run，绝不覆盖事件。
+    assert_run_generation(sess, generation)
 
     # Issue #3201：本次接管期间被守门忽略的自动派发条数（面板可观测）。
     _skipped_count = skipped_dispatch_count(sess)

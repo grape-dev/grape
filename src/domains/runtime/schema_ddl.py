@@ -650,6 +650,14 @@ CREATE TABLE IF NOT EXISTS takeover_sessions (
     token_issued_at   INTEGER NOT NULL DEFAULT 0,
     handoff_seq       INTEGER NOT NULL DEFAULT 0,
     next_agent        VARCHAR(32) NOT NULL DEFAULT '',
+    -- Issue #4361：接管租约 + 运行代际围栏
+    --   lease_expires_at：租约到期（epoch 秒）；progress/status/renew/attach 滚动续租，
+    --                     上限 = token_expires_at；过期由 sweeper 回收重派。
+    --   last_heartbeat_at：最近一次心跳（epoch 秒），仅观测用。
+    --   generation：同一事件的运行代际（会话创建时 MAX+1）；旧代写入 409 stale_run。
+    lease_expires_at  INTEGER NOT NULL DEFAULT 0,
+    last_heartbeat_at INTEGER NOT NULL DEFAULT 0,
+    generation        INTEGER NOT NULL DEFAULT 0,
     bundle_json       MEDIUMTEXT,
     warnings_json     TEXT,
     summary           MEDIUMTEXT,

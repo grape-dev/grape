@@ -12390,6 +12390,25 @@ register_migration(
     post_check=_post_content_generation_category,
 )
 
+# ===== takeover 会话租约 + 运行代际（Issue #4361）=====
+# takeover_sessions 归 runtime（跨域守卫 P0-2），补列 SQL 住 runtime/migrations 下；
+# 新装库由 schema_ddl._TAKEOVER_SESSIONS_DDL 直接带列，本迁移只服务存量库。
+# 存量 generation=0 不做代际围栏（渐进收紧），active 会话租约回填 token 到期时间。
+# 字面量登记 version/name/kind，供 tests/api/test_migration_track_guard.py 解析。
+
+from src.domains.runtime.migrations.takeover_lease_columns import (
+    add_takeover_lease_columns as _fn_takeover_lease_columns,
+    verify_takeover_lease_columns as _post_takeover_lease_columns,
+)
+register_migration(
+    version="202611250012",
+    name="takeover-lease-generation-columns",
+    kind="safe",
+    fn=_fn_takeover_lease_columns,
+    domains=("runtime",),
+    post_check=_post_takeover_lease_columns,
+)
+
 
 # ===== 存量 custom_fields 保留前缀清理（Issue #4066）=====
 # 写侧此前不校验 autopilot custom_fields，非法/保留条目长期留库、每次执行刷

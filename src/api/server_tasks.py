@@ -515,11 +515,13 @@ class _LegacyIMRetired(Exception):
     """legacy IM 装配已退役（引擎模式 on），非错误。"""
 
 
-async def start_event_tasks(app, include_sweep_events: bool = True) -> dict:
+async def start_event_tasks(app, include_sweep_events: bool = True,
+                            include_lease_sweep: bool = True) -> dict:
     """Event 进程定时任务（设计 §5.2）。返回关闭句柄字典。
 
     单进程并集模式（main.py）传 include_sweep_events=False：僵尸事件回收由
-    单进程的合并 sweep_loop 负责。
+    单进程的合并 sweep_loop 负责。takeover 租约 sweeper（Issue #4361）是独立
+    60s 循环，两种拓扑都由本函数启动（main 与 Event 进程各一份、跨副本单飞）。
     """
     h = {}
     if include_sweep_events:
@@ -529,6 +531,18 @@ async def start_event_tasks(app, include_sweep_events: bool = True) -> dict:
             log.info("Event sweeper loop started (15min)")
         except Exception as e:
             log.warning(f"Event sweeper loop start failed: {e}")
+
+    # Issue #4361：takeover 租约过期回收 → 事件回落 queued → 重派当前节点。
+    if include_lease_sweep:
+        try:
+            from src.domains.runtime.engine.sweep_takeover_lease import (
+                takeover_lease_sweep_loop,
+            )
+            h["takeover_lease_sweep_task"] = asyncio.create_task(
+                takeover_lease_sweep_loop())
+            log.info("Takeover lease sweeper loop started (60s)")
+        except Exception as e:
+            log.warning(f"Takeover lease sweeper loop start failed: {e}")
 
     # Issue #3580/P3：webhook 事件持久收件箱消费 worker（先入队、再消费、可重放）
     try:
@@ -552,6 +566,13 @@ async def start_event_tasks(app, include_sweep_events: bool = True) -> dict:
 
 async def stop_event_tasks(app, h: dict) -> None:
     """Event 进程关闭。"""
+    _lt = h.get("takeover_lease_sweep_task")
+    if _lt:
+        _lt.cancel()
+        try:
+            await asyncio.wait_for(_lt, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
     _t = h.get("sweep_events_task")
     if _t:
         _t.cancel()

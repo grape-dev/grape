@@ -7727,6 +7727,9 @@ start_takeover = _takeover_impl.start_takeover
 # 与 GET /api/takeover/sessions/{id} 恒 500（issue-3201 引入的守门计数）。
 skipped_dispatch_count = _takeover_impl.skipped_dispatch_count
 skipped_dispatch_message = _takeover_impl.skipped_dispatch_message
+# Issue #4361：租约续期（progress/status/attach/renew 心跳）与运行代际围栏（409 stale_run）。
+renew_takeover_lease = _takeover_impl.renew_takeover_lease
+assert_run_generation = _takeover_impl.assert_run_generation
 
 # ── 引擎实例 / 选择 / 健康派生门面（2026-11-18）──────────────────────────────
 # 外域（mgmt 路由与 user.db、insight 看板与告警）此前直接
