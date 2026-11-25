@@ -30,6 +30,7 @@ fail-open**（不短路）——宁可多打一次上游，也不能把健康仓
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -83,13 +84,36 @@ _LAST_NOTE_AT: dict[str, datetime] = {}
 _PROBE_LEASES: dict[str, float] = {}
 _CACHE_LOCK = threading.Lock()
 
+#: 调用方错误日志的窗口去重器（惰性单例）。窗口与上游日志同源：
+#: ``GRAPE_UPSTREAM_LOG_WINDOW_SECONDS``（默认 60s，与巡检/回填周期同量级）。
+_CALLER_LOG_DEDUPER = None
+_CALLER_LOG_LOCK = threading.Lock()
+
+
+def _caller_log_deduper():
+    global _CALLER_LOG_DEDUPER
+    if _CALLER_LOG_DEDUPER is None:
+        with _CALLER_LOG_LOCK:
+            if _CALLER_LOG_DEDUPER is None:
+                from src.kernel.log_dedupe import WindowDeduper
+                try:
+                    _win = max(1.0, float(os.environ.get(
+                        "GRAPE_UPSTREAM_LOG_WINDOW_SECONDS", "") or 60.0))
+                except (TypeError, ValueError):
+                    _win = 60.0
+                _CALLER_LOG_DEDUPER = WindowDeduper(_win)
+    return _CALLER_LOG_DEDUPER
+
 
 def clear_cache() -> None:
     """清空进程内台账缓存（测试 / 运维手动刷新用）。"""
+    global _CALLER_LOG_DEDUPER
     with _CACHE_LOCK:
         _STATE_CACHE.clear()
         _LAST_NOTE_AT.clear()
         _PROBE_LEASES.clear()
+    with _CALLER_LOG_LOCK:
+        _CALLER_LOG_DEDUPER = None
 
 
 def is_permanent_status(status: Any) -> bool:
@@ -369,9 +393,17 @@ def note_caller_error(repo_key: str, status_code: Any, *,
     rk = to_repo_key(repo_key)
     if not rk or not is_permanent_status(status_code):
         return state(rk)
-    log.info(f"issue_poll_breaker: caller-scoped permanent failure {rk} "
-             f"(status={status_code} on {operation or 'read'}); "
-             f"repo ledger untouched (credential/request error, not repo absence)")
+    # QA 复审 Optional：调用方轮询不存在的 issue 时本函数逐请求打一条 info，会抵掉
+    # 本 Issue 的降噪收益 → 复用 kernel 的窗口去重（同 key 窗口内首条 info，其余
+    # 降 debug 并计入折叠数），窗口长度与上游日志同源（GRAPE_UPSTREAM_LOG_WINDOW_SECONDS）。
+    _msg = (f"issue_poll_breaker: caller-scoped permanent failure {rk} "
+            f"(status={status_code} on {operation or 'read'}); "
+            f"repo ledger untouched (credential/request error, not repo absence)")
+    _dec = _caller_log_deduper().note(f"{rk}:{status_code}:{operation or 'read'}")
+    if _dec.emit_full:
+        log.info(_msg + (f" (deduped folded={_dec.folded})" if _dec.folded else ""))
+    else:
+        log.debug(_msg + f" (windowed folded={_dec.folded})")
     return state(rk)
 
 

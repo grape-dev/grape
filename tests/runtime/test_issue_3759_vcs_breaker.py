@@ -414,6 +414,33 @@ class TestApiClientLogDedupe:
         assert rolled.emit_full is True and rolled.folded == 4
 
 
+class TestCallerErrorLogDedupe:
+    """QA 复审 Optional：``note_caller_error`` 逐请求 info 已纳入窗口聚合。"""
+
+    def test_same_repo_and_status_logs_once_per_window(self, store, caplog):
+        with caplog.at_level("DEBUG"):
+            for _ in range(5):
+                br.note_caller_error(RK, 404, operation="issue_read")
+        infos = [r for r in caplog.records if r.levelname == "INFO"
+                 and "caller-scoped permanent failure" in r.getMessage()]
+        debugs = [r for r in caplog.records if r.levelname == "DEBUG"
+                  and "caller-scoped permanent failure" in r.getMessage()]
+        # 窗口内首条 info（完整事件）+ 其余降 debug（防刷屏，仍留痕）
+        assert len(infos) == 1, [r.getMessage() for r in infos]
+        assert len(debugs) == 4
+        assert "folded=4" in debugs[-1].getMessage()
+        # 调用方失败零台账写（Required 1 的解耦不能被日志聚合破坏）
+        assert store.writes == []
+
+    def test_distinct_status_codes_are_not_folded(self, store, caplog):
+        with caplog.at_level("DEBUG"):
+            br.note_caller_error(RK, 404, operation="issue_read")
+            br.note_caller_error(RK, 403, operation="issue_read")
+        infos = [r for r in caplog.records if r.levelname == "INFO"
+                 and "caller-scoped permanent failure" in r.getMessage()]
+        assert len(infos) == 2
+
+
 class TestUpstreamReqDedupe:
     def test_repeated_404_logs_once_per_window(self, monkeypatch, caplog):
         from src.api import git_repo_api as api
