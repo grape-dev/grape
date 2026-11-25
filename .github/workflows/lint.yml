@@ -348,3 +348,10 @@ jobs:
                             tests/deploy/test_issue_4458_lifecycle_alerts.py \
                             tests/runtime/test_webhook_inbox_lifecycle.py \
                             tests/kernel/test_issue_4458_db_lock_bg.py
+
+      - name: Webhook reject observability regression (issue #3906)
+        # PR #2168 复审 Required：14 例新增测试此前只在本地跑过，未接入任何 CI 白名单，
+        # 合入后 hook id 优先级 / 指纹脱敏（#860/#3897 红线）/ reason 枚举（卡 webhook_verify
+        # 分派）/ 告警规则口径四类断言无门禁——后续批量改 deploy/alerts.yml 时不复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3906_webhook_reject_observability.py

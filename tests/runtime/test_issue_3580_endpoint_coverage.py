@@ -64,7 +64,7 @@ def test_gitlab_hooks_single_source_parity(monkeypatch):
 
 
 def _client(monkeypatch, provider: str):
-    monkeypatch.setattr(wh, "_expected_webhook_token", lambda repo, prov: "sekret")
+    monkeypatch.setattr(wh, "_webhook_config", lambda repo, prov: {"webhook_token": "sekret"})
     app = FastAPI()
     app.include_router(wh.router)
     return TestClient(app)

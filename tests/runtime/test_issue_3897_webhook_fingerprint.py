@@ -33,7 +33,7 @@ def test_token_fingerprint_is_irreversible_and_stable():
 
 
 def test_gitcode_token_mismatch_logs_fingerprints(monkeypatch, caplog):
-    monkeypatch.setattr(W, "_expected_webhook_token", lambda repo, provider: _EXPECTED)
+    monkeypatch.setattr(W, "_webhook_config", lambda repo, provider: {"webhook_token": _EXPECTED})
     monkeypatch.setattr(W, "run_pipeline", lambda *a, **k: pytest.fail("must not dispatch"))
     caplog.set_level("WARNING")
 
@@ -50,7 +50,7 @@ def test_gitcode_token_mismatch_logs_fingerprints(monkeypatch, caplog):
 
 
 def test_gitcode_missing_token_logs_absent(monkeypatch, caplog):
-    monkeypatch.setattr(W, "_expected_webhook_token", lambda repo, provider: _EXPECTED)
+    monkeypatch.setattr(W, "_webhook_config", lambda repo, provider: {"webhook_token": _EXPECTED})
     monkeypatch.setattr(W, "run_pipeline", lambda *a, **k: pytest.fail("must not dispatch"))
     caplog.set_level("WARNING")
 
