@@ -405,9 +405,11 @@ async def start_mgmt_tasks(app) -> dict:
                         from src.api.event_store import (
                             purge_stale_comment_dispatch_guards,
                             purge_stale_event_guards,
+                            purge_stale_pr_review_dedupe_guards,
                         )
                         await asyncio.to_thread(purge_stale_event_guards)
                         await asyncio.to_thread(purge_stale_comment_dispatch_guards)
+                        await asyncio.to_thread(purge_stale_pr_review_dedupe_guards)
                 except Exception as e:
                     log.warning(f"Session token purge failed: {e}")
 

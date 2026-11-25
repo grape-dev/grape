@@ -2732,272 +2732,152 @@ def purge_stale_comment_dispatch_guards() -> int:
         return 0
 
 
+# ====== Issue #4385：PR 审查 fan-out 去重原子抢占守卫 ======
+# 判重扫描（events payload）与事件落库不在同一事务，且 a2a_event 豁免
+# event_active_guard 唯一约束 → 并发相同 webhook 可同时判空并重复派发。
+# 本守卫以 (repo_key, dedupe_hash) 唯一约束做 INSERT OR IGNORE 原子抢占：
+# 并发同键只有一方 claimed；同一事件两通道复用同一 claim_token 视为自身登记，
+# 不重复留痕。事件账本仍是窗口去重/报告复用的状态来源，本守卫只补 in-flight 互斥。
 
 
-# ===== Issue #4366：events.agent_logs append-only 子表（写侧）=====
-#
-# 生产根因：report_messages 曾在进程级全局 db_lock 内对 events.agent_logs 做
-# 「SELECT 全量 → 拼接 → UPDATE 整列」，单行最大 833KB；四主控并发回报时整列重写
-# + InnoDB 行锁排队 → db_lock 持有 78–121s（252 slow wait / 819 次 499 / 212 次 502）。
-#
-# 这里改为只 INSERT 到 grape_t_event_agent_logs（PK(event_seq, idx)），上限用窗口
-# DELETE 维持：<=500 行且 <=256KB，单条 data 序列化 >8KB 截断（truncated=1）。
-# 旧列 events.agent_logs 不再被本路径 UPDATE；读侧 get_agent_logs 与旧列合并（去重后按上限裁剪）。
-
-EVENT_AGENT_LOGS_TABLE = "grape_t_event_agent_logs"
-AGENT_LOGS_MAX_ROWS = 500
-AGENT_LOGS_MAX_BYTES = 262_144
-AGENT_LOG_ENTRY_MAX_BYTES = 8 * 1024
-
-#: Required-3：可重试的并发冲突。UNIQUE/1062 = 同事件并发抢 (event_seq, idx)；
-#: InnoDB 1213（死锁）/1205（等锁超时）是多主并发写同一 idx 区间时的常态，
-#: 之前漏在重试条件外 → 整批 agent_logs 静默丢弃。
-_APPEND_RETRYABLE = ("UNIQUE", "Duplicate", "1062", "1213", "1205")
-
-#: 追加批次彻底丢弃次数（观测/测试用；Prometheus 由进程指标另行采集）。
-_APPEND_DROP_COUNT = 0
+def _pr_review_dedupe_hash(dedupe_key: str) -> str:
+    import hashlib
+    return hashlib.sha256(str(dedupe_key or "").encode("utf-8")).hexdigest()
 
 
-def agent_logs_append_drop_count() -> int:
-    """append_event_agent_logs 重试耗尽后丢弃的批次数（单调递增）。"""
-    return _APPEND_DROP_COUNT
-
-
-def _agent_log_serialize(data) -> tuple[str, int]:
-    """单条 data → (JSON 文本, truncated)。超 8KB 截断并标注。"""
+def find_pr_review_dedupe_guard(repo_key: str, dedupe_key: str) -> dict:
+    """读取键的当前守卫行（窗口外视为不存在），返回 {claim_token, created_at, dedupe_key}。"""
+    if not (repo_key and dedupe_key):
+        return {}
     try:
-        raw = json.dumps(data, ensure_ascii=False, default=str)
-    except Exception:
-        raw = str(data)
-    if len(raw.encode("utf-8")) <= AGENT_LOG_ENTRY_MAX_BYTES:
-        return raw, 0
-    cut = raw.encode("utf-8")[:AGENT_LOG_ENTRY_MAX_BYTES]
-    while True:
-        try:
-            return cut.decode("utf-8"), 1
-        except UnicodeDecodeError:
-            cut = cut[:-1]
+        _hash = _pr_review_dedupe_hash(dedupe_key)
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT dedupe_key, claim_token, created_at FROM grape_t_pr_review_dedupe_guard "
+                "WHERE repo_key=? AND dedupe_hash=?", (repo_key, _hash))
+            row = c.fetchone()
+        if not row:
+            return {}
+        return {"dedupe_key": row[0] or "", "claim_token": row[1] or "",
+                "created_at": row[2] or ""}
+    except Exception as e:
+        log.warning(f"find_pr_review_dedupe_guard failed ({repo_key}): {e}")
+        return {}
 
 
+def claim_pr_review_dedupe_guard(repo_key: str, dedupe_key: str, window_seconds: int,
+                                 claim_token: str, expected_claim_token: str = "",
+                                 expected_created_at: str = "") -> dict:
+    """原子抢占 PR 审查去重键；返回 claimed/own/hit_* 判定字典。
 
+    - claimed=True：本次抢占成功（首次或同一 claim_token 的两通道重入），可派发；
+    - claimed=False：窗口内已有其他事件的抢占（in-flight 或活跃），按去重命中处理，
+      hit_* 回显守卫行信息（事件 seq 由调用方的事件账本扫描补足）。
 
-
-def _agent_logs_trim(c, event_seq: int) -> None:
-    """按 500 条 / 256KB 窗口裁剪（从最旧删）。"""
-    row = c.execute(
-        f"SELECT MAX(idx) FROM {EVENT_AGENT_LOGS_TABLE} WHERE event_seq=?",
-        (event_seq,)).fetchone()
-    max_idx = int((row[0] if row else 0) or 0)
-    if max_idx > AGENT_LOGS_MAX_ROWS:
-        c.execute(
-            f"DELETE FROM {EVENT_AGENT_LOGS_TABLE} WHERE event_seq=? AND idx <= ?",
-            (event_seq, max_idx - AGENT_LOGS_MAX_ROWS))
-    rows = c.execute(
-        f"SELECT idx, LENGTH(data) FROM {EVENT_AGENT_LOGS_TABLE} "
-        "WHERE event_seq=? ORDER BY idx ASC", (event_seq,)).fetchall()
-    total = sum(int(r[1] or 0) for r in rows)
-    for r in rows:
-        if total <= AGENT_LOGS_MAX_BYTES:
-            break
-        c.execute(
-            f"DELETE FROM {EVENT_AGENT_LOGS_TABLE} WHERE event_seq=? AND idx=?",
-            (event_seq, int(r[0])))
-        total -= int(r[1] or 0)
-
-
-def append_event_agent_logs(event_seq: int, logs: list) -> int:
-    """把一批执行消息追加到 agent_logs 子表（Issue #4366）。
-
-    - 只 INSERT/DELETE，不读旧列、不整列重写；
-    - 批内保持顺序（idx = MAX(idx)+1 起递增）；并发撞号时整批回滚后按新 MAX 重试 ≤3；
-    - 写入后维持 <=500 条 / <=256KB 窗口；
-    - 用 runtime 域锁（`db_lock` 来自 `db_pair("runtime")`，与进程级
-      `session_manager.db_lock` 是两把不同的锁），不占全局锁。
-    返回写入条数（失败返回 0，调用方仅告警不阻断 messages 主流程）。
+    expected_claim_token/expected_created_at：仅当调用方已确认该键的既有事件均为可重派
+    终态（failed/cancelled/timeout）时传入，用于「条件窃取」过期/失败守卫——UPDATE
+    以旧 token+created_at 为条件，避免误抢并发新事件的合法抢占。窗口外守卫先删后插。
+    fail-open：键不全/窗口关闭/异常均放行，去重是优化项不得阻断派发。
     """
-    global _APPEND_DROP_COUNT
-    entries = [m for m in (logs or []) if isinstance(m, dict)]
-    if not entries or not event_seq:
-        return 0
-    rows = []
-    for m in entries:
-        raw, truncated = _agent_log_serialize(m.get("data"))
-        rows.append((str(m.get("type") or "log")[:64], str(m.get("ts") or "")[:64],
-                     raw, truncated))
-    for attempt in range(3):
-        try:
-            with db_lock:
-                c = db.cursor()
-                row = c.execute(
-                    f"SELECT MAX(idx) FROM {EVENT_AGENT_LOGS_TABLE} WHERE event_seq=?",
-                    (event_seq,)).fetchone()
-                base = int((row[0] if row else 0) or 0)
-                payload = [(event_seq, base + i + 1, t, ts, data, tr)
-                           for i, (t, ts, data, tr) in enumerate(rows)]
-                if hasattr(c, "executemany"):
-                    c.executemany(
-                        f"INSERT INTO {EVENT_AGENT_LOGS_TABLE} "
-                        "(event_seq, idx, type, ts, data, truncated) VALUES (?,?,?,?,?,?)",
-                        payload)
-                else:  # pragma: no cover - 兼容极简游标
-                    for p in payload:
-                        c.execute(
-                            f"INSERT INTO {EVENT_AGENT_LOGS_TABLE} "
-                            "(event_seq, idx, type, ts, data, truncated) VALUES (?,?,?,?,?,?)",
-                            p)
-                _agent_logs_trim(c, event_seq)
+    _allow = {"claimed": True, "own": True, "hit_seq": 0, "hit_created_at": "",
+              "hit_claim_token": "", "hit_key": dedupe_key}
+    if not (repo_key and dedupe_key and claim_token) or int(window_seconds or 0) <= 0:
+        return _allow
+    _hash = _pr_review_dedupe_hash(dedupe_key)
+    _now = _utc_now_str()
+    _cutoff = _utc_now_str(-int(window_seconds))
+    try:
+        with db_lock:
+            c = db.cursor()
+            # 窗口外旧守卫先清理（自然失效），再原子抢占
+            c.execute(
+                "DELETE FROM grape_t_pr_review_dedupe_guard "
+                "WHERE repo_key=? AND dedupe_hash=? AND created_at < ?",
+                (repo_key, _hash, _cutoff))
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_pr_review_dedupe_guard "
+                "(repo_key, dedupe_hash, dedupe_key, claim_token, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (repo_key, _hash, dedupe_key, claim_token, _now))
+            if c.rowcount == 1:
                 db.commit()
-                return len(payload)
-        except Exception as e:
-            try:
-                db.rollback()
-            except Exception:
-                pass
-            # 并发冲突（撞号/死锁/等锁超时）：重新取 MAX 退避再试，最多 3 次
-            if attempt < 2 and any(tok in str(e) for tok in _APPEND_RETRYABLE):
-                time.sleep(0.05 * (2 ** attempt))
-                continue
-            _APPEND_DROP_COUNT += 1
-            log.warning(
-                f"append_event_agent_logs seq={event_seq} dropped batch "
-                f"n={len(rows)} drops_total={_APPEND_DROP_COUNT}: {e}")
-            return 0
-    return 0
+                return {"claimed": True, "own": True, "hit_seq": 0, "hit_created_at": "",
+                        "hit_claim_token": claim_token, "hit_key": dedupe_key}
+            c.execute(
+                "SELECT dedupe_key, claim_token, created_at FROM grape_t_pr_review_dedupe_guard "
+                "WHERE repo_key=? AND dedupe_hash=?", (repo_key, _hash))
+            row = c.fetchone()
+            if row:
+                _key, _token, _created = row[0] or "", row[1] or "", row[2] or ""
+                # 同一事件的两通道（1.5 预派发 + 主路由）复用 claim_token → 自身登记
+                if _token and _token == claim_token:
+                    db.commit()
+                    return {"claimed": True, "own": True, "hit_seq": 0,
+                            "hit_created_at": _created, "hit_claim_token": _token,
+                            "hit_key": _key or dedupe_key}
+                # 仅按调用方已观测到的旧行做条件窃取（失败终态允许立即重派）
+                if (expected_claim_token and _token == expected_claim_token
+                        and (not expected_created_at or _created == expected_created_at)):
+                    c.execute(
+                        "UPDATE grape_t_pr_review_dedupe_guard SET claim_token=?, created_at=? "
+                        "WHERE repo_key=? AND dedupe_hash=? AND claim_token=? AND created_at=?",
+                        (claim_token, _now, repo_key, _hash, _token, _created))
+                    if c.rowcount == 1:
+                        db.commit()
+                        return {"claimed": True, "own": True, "hit_seq": 0,
+                                "hit_created_at": _now, "hit_claim_token": claim_token,
+                                "hit_key": _key or dedupe_key}
+                    # 窃取失败（被新事件抢占）→ 重读命中行
+                    c.execute(
+                        "SELECT dedupe_key, claim_token, created_at FROM "
+                        "grape_t_pr_review_dedupe_guard WHERE repo_key=? AND dedupe_hash=?",
+                        (repo_key, _hash))
+                    row = c.fetchone()
+                    if row:
+                        _key, _token, _created = row[0] or "", row[1] or "", row[2] or ""
+                db.commit()
+                return {"claimed": False, "own": False, "hit_seq": 0,
+                        "hit_created_at": _created, "hit_claim_token": _token,
+                        "hit_key": _key or dedupe_key}
+            db.commit()
+            # 守卫行在 INSERT IGNORE 后被并发删除（窗口清理/释放）→ fail-open 放行
+            return _allow
+    except Exception as e:
+        log.warning(f"claim_pr_review_dedupe_guard failed ({repo_key}/{dedupe_key}): {e}")
+        return _allow
 
 
-def _agent_log_row_item(r: tuple) -> dict:
-    """子表行 ``(idx, type, ts, data, truncated)`` → 日志条目。"""
-    _idx, etype, ts, raw, tr = r
-    item = {"type": str(etype or "log"), "data": None, "ts": str(ts or "")}
-    try:
-        item["data"] = json.loads(raw) if raw not in (None, "") else raw
-    except Exception:
-        item["data"] = raw
-    if tr:
-        item["truncated"] = True
-    return item
+def purge_stale_pr_review_dedupe_guards(window_seconds: int = 0) -> int:
+    """TTL 兜底清理 PR 审查去重守卫过期行（窗口外允许重新派发）。
 
-
-def _agent_log_key(item: dict) -> tuple:
-    """合并去重键：type + ts（旧列用 ``time``）+ data 序列化。
-
-    带上 data 是为了在 ``ts`` 缺失/相同（升级期早期日志、同批消息）时不误删
-    不同内容的条目；仅折叠真正的同一条重复记录。
+    窗口外守卫不阻断新派发（claim 前先删过期行），这里只回收历史键，
+    避免 head_sha 轮转导致行无限增长；事件账本仍是窗口内去重的权威来源。
+    window_seconds<=0 时按 PR_REVIEW_DEDUPE_WINDOW_SECONDS 口径读取（默认 600，
+    300–600 clamp）；调用方也可显式传窗口（与闸门同源，避免双处解析漂移）。
     """
+    window = int(window_seconds or 0)
+    if window <= 0:
+        raw = (os.environ.get("PR_REVIEW_DEDUPE_WINDOW_SECONDS") or "").strip()
+        try:
+            window = int(raw) if raw else 600
+        except ValueError:
+            window = 600
+        window = max(300, min(600, window))
+    if window <= 0:
+        return 0
     try:
-        _data = json.dumps(item.get("data"), ensure_ascii=False, default=str, sort_keys=True)
-    except Exception:
-        _data = str(item.get("data"))
-    return (str(item.get("type") or "log"),
-            str(item.get("ts") or item.get("time") or ""),
-            _data)
-
-
-def _agent_logs_from_legacy_items(raw) -> list[dict]:
-    """旧列（JSON 数组）→ 日志条目列表（不裁剪）。"""
-    if not raw:
-        return []
-    try:
-        logs = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
-        return []
-    if not isinstance(logs, list):
-        return []
-    return [entry if isinstance(entry, dict) else {"type": "log", "data": entry}
-            for entry in logs]
-
-
-def _merge_agent_logs(legacy_items: list, sub_items: list,
-                      max_bytes: int, max_rows: int) -> tuple[list, bool]:
-    """Required-1：旧列与子表**合并**（不再二选一）。
-
-    旧列条目在前、子表条目在后，按 ``(type, ts)`` 去重；再按条数/字节上限从最新
-    往回裁剪。这样 direct 终态写入的标注（技能物化降级 / ``SKILL_CONSISTENCY_KEY`` /
-    ``BOT_USERNAME_SOURCE``）与升级期早期日志都不会因「子表非空」被静默丢读。
-    """
-    seen = set()
-    combined: list[dict] = []
-    for item in list(legacy_items) + list(sub_items):
-        key = _agent_log_key(item)
-        if key in seen:
-            continue
-        seen.add(key)
-        combined.append(item)
-    truncated = len(combined) > max_rows
-    combined = combined[-max_rows:]
-    kept: list[dict] = []
-    total = 0
-    for item in reversed(combined):
-        size = len(json.dumps(item, ensure_ascii=False, default=str).encode("utf-8"))
-        if kept and total + size > max_bytes:
-            truncated = True
-            break
-        kept.append(item)
-        total += size
-    kept.reverse()
-    if any(it.get("truncated") for it in kept):
-        truncated = True
-    return kept, truncated
-
-
-def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
-                   max_rows: int = AGENT_LOGS_MAX_ROWS) -> tuple[list, bool]:
-    """读事件处理记录（Issue #4366）：子表 + 旧列**合并**后按上限投影。
-
-    返回 (logs, truncated)。单次读 <= max_rows 条且 <= max_bytes 字节（先到为准）。
-    Required-1：旧列与子表都有数据时按时间序合并（旧列在前、``(type, ts)`` 去重），
-    避免 direct 路径终态标注与升级期早期日志在子表非空时不可见。
-    """
-    if not event_seq:
-        return [], False
-    try:
+        _cutoff = _utc_now_str(-int(window))
         with db_lock:
             c = db.cursor()
-            rows = c.execute(
-                f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
-                "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
-                (event_seq, max_rows + 1)).fetchall()
-            row = c.execute(
-                "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
-        sub_items = [_agent_log_row_item(r) for r in reversed(rows)]
-        legacy_items = _agent_logs_from_legacy_items(row[0] if row else None)
-        return _merge_agent_logs(legacy_items, sub_items, max_bytes, max_rows)
+            c.execute(
+                "DELETE FROM grape_t_pr_review_dedupe_guard WHERE created_at < ?",
+                (_cutoff,))
+            _n = c.rowcount
+            db.commit()
+        return _n
     except Exception as e:
-        log.warning(f"get_agent_logs seq={event_seq} failed: {e}")
-        return [], False
+        log.warning(f"purge_stale_pr_review_dedupe_guards failed: {e}")
+        return 0
 
 
-def get_agent_logs_map(event_seqs, max_bytes: int = AGENT_LOGS_MAX_BYTES,
-                       max_rows: int = AGENT_LOGS_MAX_ROWS) -> dict:
-    """批量版 get_agent_logs：seqs -> (logs, truncated)。用于事件列表按需补日志。
-
-    Required-1：每条事件同样把旧列与子表合并（旧列在前、``(type, ts)`` 去重），
-    不再「有子表行就完全不看旧列」。
-    """
-    seqs = [int(s) for s in (event_seqs or []) if s]
-    out: dict[int, tuple[list, bool]] = {s: ([], False) for s in seqs}
-    if not seqs:
-        return out
-    try:
-        placeholders = ",".join("?" * len(seqs))
-        with db_lock:
-            c = db.cursor()
-            rows = c.execute(
-                f"SELECT event_seq, idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
-                f"WHERE event_seq IN ({placeholders}) ORDER BY event_seq, idx DESC",
-                seqs).fetchall()
-            grouped: dict[int, list] = {}
-            for r in rows:
-                grouped.setdefault(int(r[0]), []).append(r[1:])
-            lrows = c.execute(
-                f"SELECT seq, agent_logs FROM events WHERE seq IN ({placeholders})",
-                seqs).fetchall()
-            legacy: dict = {int(r[0]): r[1] for r in lrows}
-        for s in seqs:
-            sub_items = [_agent_log_row_item(r) for r in reversed(grouped.get(s, []))]
-            legacy_items = _agent_logs_from_legacy_items(legacy.get(s))
-            out[s] = _merge_agent_logs(legacy_items, sub_items, max_bytes, max_rows)
-        return out
-    except Exception as e:
-        log.warning(f"get_agent_logs_map failed n={len(seqs)}: {e}")
-        return out

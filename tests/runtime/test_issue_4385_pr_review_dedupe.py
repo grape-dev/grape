@@ -28,7 +28,8 @@ def _clean():
     with db_lock:
         c = db.cursor()
         for t in ("agent_tasks", "events", "issue_state", "issue", "devops_agent_session",
-                  "devops_pipeline_scene", "managed_repos", "event_skipped", "event_active_guard"):
+                  "devops_pipeline_scene", "managed_repos", "event_skipped", "event_active_guard",
+                  "grape_t_pr_review_dedupe_guard"):
             c.execute(f"DELETE FROM {t} WHERE repo_key LIKE 'gitcode:XOcto/pr-dedupe-repo%'")
         c.execute("DELETE FROM devops_agent_session WHERE id LIKE 'sess-pr-dedupe-%'")
         c.execute("DELETE FROM agent_runtimes WHERE name LIKE '%pr-dedupe-%'")
@@ -209,7 +210,8 @@ class TestPRReviewDedupeUnit:
         yield
         _clean()
 
-    def _seed_registered_event(self, key, status="pending", age_clause="datetime('now')"):
+    def _seed_registered_event(self, key, status="pending", age_clause="datetime('now')",
+                               skill="qa-cli", event_type="a2a_event", agent_type="qa"):
         """age_clause 为 SQLite 时间表达式（内插，测试内控），如 datetime('now','-1 hour')。"""
         with db_lock:
             c = db.cursor()
@@ -217,9 +219,9 @@ class TestPRReviewDedupeUnit:
                 "INSERT INTO events (repo_key, issue_id, event_type, source, agent_type, title, actor, "
                 "summary, payload, status, result, scene_id, entity_type, created_at) "
                 f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,{age_clause})",
-                (_REPO, "#pr_88_scene-A", "a2a_event", "a2a", "qa", "PR 订阅 QA: scene-A",
+                (_REPO, "#pr_88_scene-A", event_type, "a2a", agent_type, "PR 订阅 QA: scene-A",
                  "grape_bot", "PR 订阅并行: scene=scene-A → qa",
-                 json.dumps({"_pr_review_dedupe_keys": {"qa-cli": key}}),
+                 json.dumps({"_pr_review_dedupe_keys": {skill: key}}),
                  status, "", "scene-A", "pull_request"))
             seq = c.lastrowid
             db.commit()
@@ -318,3 +320,78 @@ class TestPRReviewDedupeUnit:
         out = ep._gate_pr_review_matches(_REPO, self._evt(), "pull_request_opened",
                                          [("scene-A", "qa-cli", [], "", [])])
         assert len(out) == 1, "skill 前缀不得误命中"
+
+    def test_like_wildcards_escaped_no_false_hit(self):
+        """skill 含 `_`/`%`：LIKE 通配符不得把不同键误判为命中（审查 §1）。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key_underscore = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa_cli")
+        self._seed_registered_event(key_underscore, skill="qa_cli")
+        # 未转义时 `_` 会匹配 `qa-cli` 的任意字符 → 误跳过正常审查
+        out = ep._gate_pr_review_matches(_REPO, self._evt(), "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert len(out) == 1, "`_` 不得作为 LIKE 通配符误命中"
+        key_pct = ep._pr_review_dedupe_key(_REPO, 88, "sha-aaa", "qa%cli")
+        self._seed_registered_event(key_pct, skill="qa%cli")
+        out2 = ep._gate_pr_review_matches(_REPO, self._evt(), "pull_request_opened",
+                                          [("scene-B", "qaXcli", [], "", [])])
+        assert len(out2) == 1, "`%` 不得作为 LIKE 通配符误命中"
+
+    def test_non_opened_updated_event_family_blocks(self):
+        """闸门全 PR 事件族生效：note_hook_pr / pull_request_review 登记同样可扫描（审查 §3）。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key_note = ep._pr_review_dedupe_key(_REPO, 88, "sha-note", "qa-cli")
+        seq_note = self._seed_registered_event(key_note, skill="qa-cli",
+                                                event_type="note_hook_pr")
+        evt = {"payload": {"pull_request": {"number": 88, "head": {"sha": "sha-note"}}}}
+        out = ep._gate_pr_review_matches(_REPO, evt, "note_hook_pr",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == [], "note_hook_pr 首派登记必须被闸门扫描命中"
+        assert f"existing_task_seq={seq_note}" in _skips()[-1][1]
+
+        key_rev = ep._pr_review_dedupe_key(_REPO, 88, "sha-rev", "qa-cli")
+        seq_rev = self._seed_registered_event(key_rev, skill="qa-cli",
+                                              event_type="pull_request_review")
+        evt2 = {"payload": {"pull_request": {"number": 88, "head": {"sha": "sha-rev"}}}}
+        out2 = ep._gate_pr_review_matches(_REPO, evt2, "pull_request_review",
+                                          [("scene-A", "qa-cli", [], "", [])])
+        assert out2 == [], "pull_request_review 首派登记必须被闸门扫描命中"
+        assert f"existing_task_seq={seq_rev}" in _skips()[-1][1]
+
+    def test_guard_atomic_claim_single_winner(self):
+        """并发同键守卫：唯一约束原子抢占，多 token 仅一次 claimed（审查 §2）。"""
+        from src.api.event_store import claim_pr_review_dedupe_guard
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-race", "qa-cli")
+        results = [claim_pr_review_dedupe_guard(_REPO, key, 600, f"tok-{i}")
+                   for i in range(5)]
+        assert sum(1 for r in results if r.get("claimed")) == 1, results
+
+    def test_concurrent_inflight_gate_second_skipped(self):
+        """首个 webhook 已抢守卫但事件未落库时，第二个并发 webhook 被拦截留痕。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        evt1, evt2 = self._evt(), self._evt()
+        out1 = ep._gate_pr_review_matches(_REPO, evt1, "pull_request_opened",
+                                          [("scene-A", "qa-cli", [], "", [])])
+        assert len(out1) == 1, "首个事件应抢到守卫"
+        out2 = ep._gate_pr_review_matches(_REPO, evt2, "pull_request_opened",
+                                          [("scene-A", "qa-cli", [], "", [])])
+        assert out2 == [], "并发同键第二个事件应被拦截"
+        detail = _skips()[-1][1]
+        assert "reason=duplicate_pr_head" in detail and "status=in_flight" in detail
+        # 同事件两通道复用 claim_token：自身登记重入不得被判重复
+        out1b = ep._gate_pr_review_matches(_REPO, evt1, "pull_request_opened",
+                                           [("scene-A", "qa-cli", [], "", [])])
+        assert len(out1b) == 1, "同一事件的自身登记应放行（不重复留痕）"
+
+    def test_failed_event_steals_stale_guard(self):
+        """既有登记为 failed 终态：条件窃取旧守卫，允许立即重派（失败重试口径）。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        from src.api.event_store import claim_pr_review_dedupe_guard
+        key = ep._pr_review_dedupe_key(_REPO, 88, "sha-fail", "qa-cli")
+        self._seed_registered_event(key, status="failed")
+        old = claim_pr_review_dedupe_guard(_REPO, key, 600, "old-token")
+        assert old.get("claimed")
+        evt = self._evt("sha-fail")
+        out = ep._gate_pr_review_matches(_REPO, evt, "pull_request_opened",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert len(out) == 1, "failed 登记应允许窃取守卫后重派"

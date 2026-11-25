@@ -6,3 +6,8 @@
 - [x] T4 窗口生命周期：登记幂等（键写 payload 随事件落库）；窗口过期自然失效；head_sha 变化生成新键正常重审；merge/无新 commit 不订阅保持现状。
 - [x] T5 测试：tests/runtime/test_issue_4385_pr_review_dedupe.py 全用例 + 既有 PR 订阅/派发回归。
 - [x] T6 观测：skip/reuse 字段固定 key/reason/existing_task_seq/report_id（event_skipped.detail + 日志）。
+- [x] R2-1 修复 LIKE 通配符未转义（ESCAPE + 结构化精确比对）
+- [x] R2-2 判重-登记原子化（`grape_t_pr_review_dedupe_guard` 唯一键 INSERT OR IGNORE 抢占）
+- [x] R2-3 统一闸门生效面与账本扫描事件族（PR_EVENT_TYPES + a2a_event）
+- [x] R2-4 evt 去重留痕改 list（JSON 可序列化）
+- [x] R2-5 补并发/非 opened-updated 事件族测试

@@ -37,3 +37,14 @@
 T5 用例：同 head 重复 webhook 窗口内跳过并留痕；跨 skill 多 scene 单次派发后重复 webhook 全跳过；
 换 head 正常派发；窗口过期可重派（回溯 created_at）；completed 复用 reason=reuse_pr_report + report_id；
 skip detail 字段齐全；无 head_sha 行为不变（回归）；既有 multiscene/#318 用例回归。
+
+### 审查修复轮（Round 2）
+- LIKE 通配符：`_pr_review_like_escape` 转义 `!`/`%`/`_` + `ESCAPE '!'`，命中判定改用
+  `_payload_has_exact_dedupe_key` 结构化精确比对（粗筛只缩小候选集）。
+- 非原子竞态：新增 `grape_t_pr_review_dedupe_guard`（PK `repo_key + dedupe_hash`）+
+  `claim_pr_review_dedupe_guard` INSERT OR IGNORE 原子抢占；同事件复用 claim_token；
+  failed/cancelled/timeout 登记按旧 token+created_at 条件窃取守卫（保持立即重派）。
+- 生效面/扫描面统一：扫描 event_type 覆盖 `PR_EVENT_TYPES + a2a_event`。
+- evt 内去重留痕改为 list（不再放 set），避免 evt 浅拷贝进事件 JSON 时的序列化风险。
+- 测试新增：LIKE `_`/`%` 不误命中、note_hook_pr/pull_request_review 族命中、守卫唯一抢占、
+  并发 in-flight 第二事件拦截、failed 登记窃取守卫重派。

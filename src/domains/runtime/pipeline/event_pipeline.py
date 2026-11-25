@@ -640,15 +640,21 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
 # 多 scene 并行订阅同一 PR 时，同一 head_sha 的同 skill 审查在去重窗口内只派发一次；
 # 命中写 event_skipped（reason + 命中任务 seq/报告 id）+ 日志，禁止静默丢派发。
 # 账本 = 事件 payload 内嵌键（`_pr_review_dedupe_keys`，skill→key），随事件落 events 表
-# 即完成登记——复用 #3349 本地台账幂等查重模式，不新建第二套去重语义/新表。
+# 即完成登记；另配 `grape_t_pr_review_dedupe_guard` 唯一键做派发前 in-flight 原子抢占
+# （见 event_store.claim_pr_review_dedupe_guard），补「判重 SELECT → 事件落库」竞态窗口。
 PR_REVIEW_DEDUPE_KEY_FIELD = "_pr_review_dedupe_keys"
 PR_REVIEW_SKIP_REASON = "duplicate_pr_head"
 PR_REVIEW_REUSE_REASON = "reuse_pr_report"
 # 判重扫描上限：窗口内 PR/QA 派发事件远小于该值（对齐 COMMENT_DEDUP_SCAN_LIMIT 口径）。
 _PR_REVIEW_DEDUPE_SCAN_LIMIT = 200
+# 扫描事件族 = 全部 PR 事件 + a2a_event：闸门对 PR_EVENT_TYPES 全族生效，账本扫描必须
+# 同面覆盖（note_hook_pr/pull_request_review 单场景首派只落自身事件类型，漏扫即去重失效）。
+_PR_REVIEW_DEDUPE_SCAN_EVENT_TYPES = tuple(sorted(set(PR_EVENT_TYPES) | {"a2a_event"}))
 # 命中即跳过的状态集：pending/queued/dispatched/running = 活跃任务；completed = 报告已产出
 # （复用路径）。failed/cancelled/timeout 允许立即重派，与 a2a_dispatch_guard 失败重试口径一致。
 _PR_REVIEW_DEDUPE_HIT_STATUS = ("pending", "queued", "dispatched", "running", "completed")
+# LIKE 转义符：选 '!' 避开 SQLite/MySQL 反斜杠字面量差异（键内同样转义 '!'）。
+_PR_REVIEW_LIKE_ESCAPE = "!"
 
 
 def _pr_review_dedupe_window_seconds() -> int:
@@ -713,34 +719,68 @@ def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str
     return f"prrev:{repo_key}|{pr_number}|{head_sha}|{qa_skill}"
 
 
-def _find_pr_review_dedupe_hit(repo_key: str, dedupe_key: str, window_seconds: int) -> dict:
-    """窗口内同键已有登记事件则返回 {seq, status, created_at}，无命中返回 {}。
+def _pr_review_like_escape(value: str) -> str:
+    """LIKE 模式转义：`!`/`%`/`_` 全部前置 `!`（配合 `ESCAPE '!'`）。
 
-    扫描近期 PR/QA 派发事件行（seq DESC 有界扫描），payload 以 JSON 文本落库，
-    LIKE 带引号闭合（`%"<key>"`）避免 skill 前缀互相误命中；created_at 经
-    ``normalize_event_time`` 归一 UTC 后比对窗口（禁止写死时区偏移，#512 同构教训）。
+    repo/skill 名可能含 `_`/`%`，不转义会被 LIKE 当通配符，把不同键误判为命中并
+    静默丢派发（Issue #4385 审查 §1）。SQL 仅用于缩小候选集，最终仍做精确 payload 比对。
+    """
+    out = str(value or "")
+    for ch in (_PR_REVIEW_LIKE_ESCAPE, "%", "_"):
+        out = out.replace(ch, _PR_REVIEW_LIKE_ESCAPE + ch)
+    return out
+
+
+def _payload_has_exact_dedupe_key(raw_payload, dedupe_key: str) -> bool:
+    """事件 payload 的 `_pr_review_dedupe_keys` 是否**精确**登记了该键。
+
+    LIKE 只负责粗筛；命中判定以结构化字段的精确值为准，杜绝通配符/子串误命中。
+    """
+    if not dedupe_key or not raw_payload:
+        return False
+    try:
+        payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    keys = payload.get(PR_REVIEW_DEDUPE_KEY_FIELD)
+    if not isinstance(keys, dict):
+        return False
+    return dedupe_key in {str(v) for v in keys.values()}
+
+
+def _query_pr_review_dedupe_rows(repo_key: str, dedupe_key: str,
+                                 window_seconds: int) -> list:
+    """窗口内同键登记事件行（seq DESC，精确键校验），返回 [{seq,status,created_at}]。
+
+    created_at 经 ``normalize_event_time`` 归一 UTC 后比对窗口（禁止写死时区偏移，
+    #512 同构教训）。查询失败按「无登记」处理（fail-open，去重不阻断派发）。
     """
     if not dedupe_key or window_seconds <= 0:
-        return {}
+        return []
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
     cutoff = _dt.now(_tz.utc) - _td(seconds=window_seconds)
-    needle = f'%"{dedupe_key}"%'
+    needle = f'%"{_pr_review_like_escape(dedupe_key)}"%'
+    _types = _PR_REVIEW_DEDUPE_SCAN_EVENT_TYPES
+    _placeholders = ",".join("?" for _ in _types)
     try:
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
-                "SELECT seq, status, created_at, payload FROM events "
-                "WHERE repo_key=? AND event_type IN ('a2a_event','pull_request_opened','pull_request_updated') "
-                "AND payload LIKE ? ORDER BY seq DESC LIMIT ?",
-                (repo_key, needle, _PR_REVIEW_DEDUPE_SCAN_LIMIT))
+                f"SELECT seq, status, created_at, payload FROM events "
+                f"WHERE repo_key=? AND event_type IN ({_placeholders}) "
+                f"AND payload LIKE ? ESCAPE '{_PR_REVIEW_LIKE_ESCAPE}' "
+                f"ORDER BY seq DESC LIMIT ?",
+                (repo_key, *_types, needle, _PR_REVIEW_DEDUPE_SCAN_LIMIT))
             rows = c.fetchall()
     except Exception as _e:
         log.warning(f"Pipeline: PR review dedupe query failed (allow-through): {_e}")
-        return {}
+        return []
     from src.api.time_utils import normalize_event_time
+    out = []
     for seq, status, created_at, _payload_raw in rows or []:
-        _status = str(status or "").strip()
-        if _status not in _PR_REVIEW_DEDUPE_HIT_STATUS:
+        if not _payload_has_exact_dedupe_key(_payload_raw, dedupe_key):
             continue
         raw = str(created_at or "").strip()
         if not raw:
@@ -753,8 +793,9 @@ def _find_pr_review_dedupe_hit(repo_key: str, dedupe_key: str, window_seconds: i
             dt = dt.replace(tzinfo=timezone.utc)
         if dt.astimezone(timezone.utc) < cutoff:
             continue
-        return {"seq": seq, "status": _status, "created_at": created_at}
-    return {}
+        out.append({"seq": seq, "status": str(status or "").strip(),
+                    "created_at": created_at})
+    return out
 
 
 def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key: str, hit: dict):
@@ -762,22 +803,24 @@ def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key
 
     detail 固定含 key / reason / existing_task_seq / report_id / status；
     completed → reason=reuse_pr_report（报告复用路径），其余活跃态 → duplicate_pr_head。
-    report_id 优先取命中事件的 agent_tasks.id，取不到回退事件 seq（可追溯引用）。
+    report_id 优先取命中事件的 agent_tasks.id，取不到回退事件 seq；in-flight 竞态
+    （守卫抢占失败但事件尚未落库）标记 status=in_flight / report_id=unknown。
     """
     _seq = int((hit or {}).get("seq") or 0)
-    _status = str((hit or {}).get("status") or "")
+    _status = str((hit or {}).get("status") or "") or "in_flight"
     reason = PR_REVIEW_REUSE_REASON if _status == "completed" else PR_REVIEW_SKIP_REASON
-    report_id = _seq
-    try:
-        with db_lock:
-            c = _rt_db.cursor()
-            c.execute("SELECT id FROM agent_tasks WHERE repo_key=? AND event_seq=? "
-                      "ORDER BY id DESC LIMIT 1", (repo_key, _seq))
-            _row = c.fetchone()
-            if _row and _row[0]:
-                report_id = _row[0]
-    except Exception:
-        pass
+    report_id = str(_seq) if _seq > 0 else "unknown"
+    if _seq > 0:
+        try:
+            with db_lock:
+                c = _rt_db.cursor()
+                c.execute("SELECT id FROM agent_tasks WHERE repo_key=? AND event_seq=? "
+                          "ORDER BY id DESC LIMIT 1", (repo_key, _seq))
+                _row = c.fetchone()
+                if _row and _row[0]:
+                    report_id = _row[0]
+        except Exception:
+            pass
     detail = (f"key={dedupe_key} reason={reason} existing_task_seq={_seq} "
               f"report_id={report_id} status={_status}")
     try:
@@ -792,9 +835,10 @@ def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key
 def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: list) -> list:
     """PR 订阅 fan-out 派发前闸门（Issue #4385 T2）。
 
-    对过滤后的订阅匹配逐场景计键查窗口：命中已有登记事件 → 丢弃该匹配并留痕
-    （skip/reuse），未命中 → 登记键（写入 evt payload，随本通道派发的事件落库即账本）。
-    head_sha / PR 号缺失或窗口非法 → 原样放行（闸门关闭，现状行为不变）。
+    逐场景计键：① 窗口内已有活跃/已完成事件 → 丢弃并留痕（skip/reuse）；
+    ② 无命中 → 用 (repo, dedupe_hash) 唯一守卫原子抢占，抢不到（并发同键）同样丢弃；
+    ③ 抢到 → 登记键到 evt payload（随派发事件落库即账本）。同一事件两通道复用
+    claim_token，自身登记不重复留痕。head_sha / PR 号缺失或窗口非法 → 原样放行。
     """
     if not matches:
         return matches
@@ -813,8 +857,19 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
         window = _pr_review_dedupe_window_seconds()
         if window <= 0:
             return matches
-        # 同一事件两通道（1.5 预匹配 + 主路由）共跑一次闸门：同键只留痕一次
-        _skipped_once = evt.setdefault("_pr_review_dedupe_skipped", set())
+        from src.api.event_store import (
+            claim_pr_review_dedupe_guard, find_pr_review_dedupe_guard,
+        )
+        # 同一事件两通道（1.5 预匹配 + 主路由）共用 claim_token；已留痕键用 list
+        # 记录（list 可 JSON 序列化，evt 会被 dict() 浅拷贝进事件 JSON，禁止 set）。
+        claim_token = str(evt.get("_pr_review_dedupe_claim_token") or "")
+        if not claim_token:
+            claim_token = uuid.uuid4().hex
+            evt["_pr_review_dedupe_claim_token"] = claim_token
+        _skipped_once = evt.get("_pr_review_dedupe_skipped")
+        if not isinstance(_skipped_once, list):
+            _skipped_once = []
+            evt["_pr_review_dedupe_skipped"] = _skipped_once
         allowed = []
         for m in matches:
             qa_skill = str(m[1] or "").strip()
@@ -822,11 +877,32 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
                 allowed.append(m)
                 continue
             key = _pr_review_dedupe_key(repo_key, pr_number, head_sha, qa_skill)
-            hit = _find_pr_review_dedupe_hit(repo_key, key, window)
+            rows = _query_pr_review_dedupe_rows(repo_key, key, window)
+            hit = next((r for r in rows if r["status"] in _PR_REVIEW_DEDUPE_HIT_STATUS), None)
             if hit:
                 if key not in _skipped_once:
-                    _skipped_once.add(key)
+                    _skipped_once.append(key)
                     _record_pr_review_skip(repo_key, event_type, pr_number, key, hit)
+                continue
+            # 既有登记均为可重派终态（rows 非空且无命中）→ 条件窃取其守卫
+            # （仅按观测到的旧 token+时间；无登记则可能并发 in-flight，不窃取）
+            expected_token = expected_created = ""
+            if rows:
+                _guard = find_pr_review_dedupe_guard(repo_key, key)
+                if _guard:
+                    expected_token = str(_guard.get("claim_token") or "")
+                    expected_created = str(_guard.get("created_at") or "")
+            claim = claim_pr_review_dedupe_guard(
+                repo_key, key, window, claim_token,
+                expected_claim_token=expected_token,
+                expected_created_at=expected_created)
+            if not claim.get("claimed"):
+                # 并发同键已在派发（事件尚未落库）→ 视为重复，留痕后丢弃
+                if key not in _skipped_once:
+                    _skipped_once.append(key)
+                    _record_pr_review_skip(repo_key, event_type, pr_number, key, {
+                        "seq": 0, "status": "in_flight",
+                        "created_at": claim.get("hit_created_at") or ""})
                 continue
             allowed.append(m)
             # 键登记（幂等）：随派发事件 payload 落库，成为后续判重账本

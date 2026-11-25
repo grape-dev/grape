@@ -494,6 +494,21 @@ CREATE TABLE IF NOT EXISTS grape_t_comment_dispatch_guard (
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (repo_key, agent_type, comment_id)
 )"""),
+    # ===== PR 审查 fan-out 去重原子抢占守卫（Issue #4385）=====
+    # 判重 SELECT 与事件落库之间不是同一事务，且 a2a_event 豁免 event_active_guard，
+    # 并发相同 webhook 可同时判空并重复派发。这里用 (repo_key, dedupe_hash) 唯一约束
+    # INSERT OR IGNORE 原子抢占；dedupe_hash 为四元组键 sha256（定长，避开 MySQL
+    # TEXT 索引长度限制），dedupe_key 保留可读文本用于排障。事件 payload 账本仍是
+    # 窗口去重/报告复用的状态来源，本表只负责 in-flight 互斥。
+    ("grape_t_pr_review_dedupe_guard", """
+CREATE TABLE IF NOT EXISTS grape_t_pr_review_dedupe_guard (
+    repo_key    TEXT NOT NULL,
+    dedupe_hash VARCHAR(64) NOT NULL,
+    dedupe_key  TEXT NOT NULL DEFAULT '',
+    claim_token VARCHAR(64) NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (repo_key, dedupe_hash)
+)"""),
     ("api_tokens", """
 CREATE TABLE IF NOT EXISTS api_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
