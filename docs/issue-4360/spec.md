@@ -22,10 +22,11 @@
 ## Behavior
 1. `claim_by_tag(..., allow_queue=False)`：原有候选集不变，并显式排除 placeholder。
 2. `claim_by_tag(..., allow_queue=True)`：额外纳入绑定到本机的 placeholder，认领前校验：
-   - 节点 current stage 必须等于目标角色；
+   - 节点 current stage 必须等于目标角色（stage 不可判定/读取失败 → fail-closed 拒绝接管）；
    - hold 窗口未过期；
-   - 同一 event_seq 无其它 running placeholder（单通道）。
+   - 同一 event_seq 无更早的非 cancelled placeholder（先到先得单通道，防止首个完成后重复执行）。
    校验失败则跳过并继续尝试下一个任务；认领成功仍是 `UPDATE ... WHERE status='queued'` 原子 CAS。
+   认领端 `allow_queue` 由环境开关 `GRAPE_ALLOW_QUEUE_TAKEOVER` 控制（默认关）。
 3. 派发前 hold：`run_a2a_dispatch` 在显式 `allow_queue` 下，若场景节点 `engine_runtime_ids`
    与本机在线 direct 引擎有交集：
    - 事件已终态 → 返回 `skipped/window_passed`，不重复派发；
@@ -33,7 +34,7 @@
    - placeholder 在窗口内 queued → 返回 `held/already_held`（幂等）；
    - 无 placeholder → 创建 placeholder（queued + pool_engine_ids=[本机]）并返回 held；
    - placeholder 已过期 → 标记 cancelled 后放行正常派发（窗口已过不阻塞主链路）。
-4. 默认关闭：`allow_queue=False` / 环境变量未开启时，不创建 placeholder、不改变任何派发/认领行为。
+4. 默认关闭：请求级 `allow_queue=false` 时不创建 placeholder；环境变量未开启时本地 claimer 不认领 placeholder，均不改变任何派发/认领行为。
 
 ## Acceptance Criteria
 - [ ] `allow_queue=true` 时当前 stage 的 queued placeholder 可接管，事件/task 状态一致。
