@@ -7733,6 +7733,20 @@ def get_skill_storage():
     return _impl()
 
 
+def sanitize_storage_error_text(text, limit: int = 300) -> str:
+    """Issue #4413 S5：存储错误文本脱敏（剔除 AK/SK/Signature/securityToken）+ 截断。"""
+    from src.domains.runtime.storage import sanitize_error_text as _impl
+
+    return _impl(text, limit=limit)
+
+
+def storage_error_diagnostics(exc, limit: int = 300):
+    """Issue #4413 S5：StorageError → 脱敏白名单诊断 dict（非 StorageError → None）。"""
+    from src.domains.runtime.storage import storage_error_payload as _impl
+
+    return _impl(exc, limit=limit)
+
+
 def skill_key(scope: str, owner: str, skill_name: str, version: int | None = None,
               rand8: str | None = None) -> str:
     """生成技能 zip 对象键（与 storage 同一口径）。"""

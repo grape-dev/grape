@@ -64,6 +64,36 @@ def _validate_repo_param(repo: str) -> None:
     })
 
 
+def _storage_502_detail(exc, *, label: str, log_action: str, log_context: str) -> dict:
+    """Issue #4413 S5：存储失败兜底统一出口——ERROR 日志 + 脱敏可诊断 502 detail。
+
+    - 日志：`<log_action> storage failed: <log_context> err=<脱敏异常串>`，带 exc_info；
+    - detail：白名单 `obs_error{op,status,kind,errorCode,requestId,message}`（仅 StorageError），
+      message 只回状态/错误码/请求号，**不回显对象键与凭据**；
+    - 非 StorageError（普通异常）→ 通用脱敏文案，不伪造 obs_error。
+    """
+    from src.kernel.config import log as _log
+    from src.domains.runtime.public import (
+        sanitize_storage_error_text as _sanitize,
+        storage_error_diagnostics as _diag,
+    )
+
+    obs_error = _diag(exc)
+    _log.error(f"{log_action} storage failed: {log_context} err={_sanitize(str(exc))}",
+               exc_info=True)
+    if obs_error:
+        message = (f"{label}存储失败: op={obs_error.get('op') or '-'} "
+                   f"status={obs_error.get('status')} kind={obs_error.get('kind') or '-'} "
+                   f"errorCode={obs_error.get('errorCode') or '-'} "
+                   f"requestId={obs_error.get('requestId') or '-'}")
+    else:
+        message = f"{label}存储失败: " + _sanitize(f"{type(exc).__name__}: {exc}", limit=200)
+    detail: dict = {"code": 502, "message": message}
+    if obs_error:
+        detail["obs_error"] = obs_error
+    return detail
+
+
 def _resolve_repo_key(repo: str, strict: bool = False) -> str:
     """查 DB 确定实际 repo_key 前缀（gitcode: 或 github:）。
 
@@ -1478,7 +1508,10 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
             except HTTPException:
                 raise
             except Exception as e:
-                raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能上传存储失败: {e}"})
+                # Issue #4413 S5：存储失败不能只回客户端——ERROR 级日志 + 脱敏可诊断 body
+                raise HTTPException(status_code=502, detail=_storage_502_detail(
+                    e, label="技能上传", log_action="skill upload",
+                    log_context=f"skill={skill_name} storage={storage.backend_name()}"))
             return {"message": f"技能 {skill_name} 上传成功"}
         # 存储后端不可用（obs-only 且 OBS 未配置）
         raise HTTPException(status_code=503, detail={"code": 503, "message": "OBS 存储未启用且本地存储被禁用，技能上传失败。请检查服务端存储配置后重试。"})
@@ -1746,7 +1779,10 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
         except HTTPException:
             raise
         except Exception as e:
-            raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能更新存储失败: {e}"})
+            # Issue #4413 S5：同 upload——ERROR 日志 + 脱敏可诊断 body（不含对象键/凭据）
+            raise HTTPException(status_code=502, detail=_storage_502_detail(
+                e, label="技能更新", log_action="skill update",
+                log_context=f"skill={skill_name} skill_id={skill_id}"))
         return {"message": f"技能 {skill_name} 更新成功", "skill_id": int(skill_id), "skill_name": skill_name}
     except HTTPException:
         raise
