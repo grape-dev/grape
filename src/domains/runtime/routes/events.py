@@ -1,11 +1,14 @@
 """Events 路由：事件列表、详情、Event 对话（event-conversation-design.md）"""
 import asyncio
 import os
+from typing import Annotated
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.kernel.config import log
-from src.kernel.issue_ident import native_issue_number  # Issue #3055
+from src.kernel.issue_ident import (  # Issue #3055；Issue #4162 归一化收敛内核
+    native_issue_number, canonical_issue_ref, issue_id_candidates, is_pr_subscription_ref,
+)
 
 
 class _OwnedCursor:
@@ -238,6 +241,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
 
     result = {
         "seq": row[0],
+        # Issue #4162：seq 作用域标注——本视图 seq 为本部署 events 表全局单调序号
+        # （与 events list 同源，跨实例/跨环境不保证相同；archive 序列另属一个域）
+        "seq_scope": "live",
         "repo_key": row[1] or "",
         "issue_id": row[2],
         "event_type": row[3],
@@ -3047,11 +3053,13 @@ def flow_reset(seq: int, body: FlowResetBody, request: Request):
     return {"ok": True, "stage": to_stage, "cancelled": cancelled}
 
 
-@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters.")
+@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).")
 def list_events(owner: str, repo: str,
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=100),
                       status: str = Query("", pattern="^(pending|running|completed|failed)?$"),
+                      issue: Annotated[str | None, Query(description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result")] = None,
+                      seq: Annotated[int | None, Query(ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored")] = None,
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
     repo_key = to_repo_key(f"{owner}/{repo}")
@@ -3077,10 +3085,35 @@ def list_events(owner: str, repo: str,
     _rk_placeholders = ",".join("?" * len(_repo_keys))
 
     where_clauses = [f"e.repo_key IN ({_rk_placeholders})"]
-    params = _repo_keys
+    params = list(_repo_keys)
     if status:
         where_clauses.append("e.status=?")
         params.append(status)
+    # Issue #4162：可选 issue 过滤——归一化/候选集**只**经内核
+    # （canonical_issue_ref / issue_id_candidates），本路由不再内联 # 处理规则；
+    # #pr_<n> 形态原样透传；空或 #0 直接返回空结果（显式过滤意图，不回退全量）。
+    # 判据用 `is not None`（Annotated 声明的默认值就是 None，不依赖 isinstance 猜默认对象）。
+    if issue is not None:
+        _issue_ids = issue_id_candidates(issue)
+        if not _issue_ids or canonical_issue_ref(issue) == "#0":
+            return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
+        where_clauses.append(f"e.issue_id IN ({','.join('?' * len(_issue_ids))})")
+        params.extend(_issue_ids)
+        # QA P2-1：与 issues 视图同口径——issues 的 _group_events_by_issue 排除
+        # entity_type='pull_request'（Issue #252），PR 类事件以「关联 issue 的 #N +
+        # entity_type='pull_request'」落库（event_pipeline.py:2880/2940-2945）。
+        # 此处若只按 issue_id 匹配，同一 Issue 的事件数就会大于
+        # issues detail.events_count / issues events.total，文档「与 issues 视图计数一致」
+        # 随之失真。`#pr_<n>` 伪 id 不受该条影响（伪 id 行本身即 PR 实体，走透传分支）。
+        # COALESCE：历史行 entity_type 可能为 NULL，`!=` 会把 NULL 行一并误杀。
+        if not is_pr_subscription_ref(issue):
+            where_clauses.append("COALESCE(e.entity_type,'')!='pull_request'")
+    # Issue #4162：可选 seq 过滤——按 e.seq 精确匹配（0/1 命中）。
+    # 授权收敛：e.repo_key IN (...) 候选集条件恒在前面，seq 只在授权集合内收窄，
+    # 不构成跨仓库越权读取；与 issue 同时给出时按 AND 组合（不一致 → 空结果）。
+    if seq is not None:
+        where_clauses.append("e.seq=?")
+        params.append(seq)
 
     where_sql = " AND ".join(where_clauses)
 
@@ -3090,7 +3123,9 @@ def list_events(owner: str, repo: str,
             c.execute(f"SELECT COUNT(*) FROM events e WHERE {where_sql}", params)
             total = c.fetchone()[0]
 
-            offset = (page - 1) * page_size
+            # Issue #4162：seq 精确取回（0/1 命中）时跳过分页偏移——
+            # ?seq=S&page=2 仍应取到该事件，而不是被 offset 推空
+            offset = 0 if seq is not None else (page - 1) * page_size
             # Issue #476：列表补 result / issue_id / task_id（LEFT JOIN 取最新 task）
             # result 摘要由前端截断展示；task_id 为空表示未关联任务（仍可跳 Issue）
             c.execute(
@@ -3107,9 +3142,11 @@ def list_events(owner: str, repo: str,
                 for r in c.fetchall()
             ]
         except Exception:
-            return {"events": [], "total": 0, "page": page, "page_size": page_size}
+            return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
 
-    return {"events": events, "total": total, "page": page, "page_size": page_size}
+    # Issue #4162：seq 作用域显式标注——本视图 seq 为本部署 events 表全局单调序号
+    # （跨实例/跨环境不保证相同）；archive 序列另属一个域（seq_source=archive）
+    return {"events": events, "total": total, "page": page, "page_size": page_size, "seq_scope": "live"}
 
 
 # ===== Issue #596 P1：B 进程操作端点子路由（ops_router） =====

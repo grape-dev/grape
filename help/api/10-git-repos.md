@@ -1,4 +1,4 @@
-﻿# Git 仓库统一接口（/api/git-repo）
+# Git 仓库统一接口（/api/git-repo）
 
 > 设计：技能/第三方访问 Git 仓库资源（Issue/PR/内容/分支等）时，统一走 grape 的 Git 仓库 API。
 > ⚠️ **grape `/api/repos` 是平台业务接口**（托管/同步/成员/部署 URL 等，见 02-repos.md）；**本接口 `/api/git-repo` 是 Git 仓库透传**（Issue/PR/内容/分支等由 gitcode/github/gitlab 提供）。
@@ -318,12 +318,42 @@ git log origin/<branch> --oneline -30
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
 > CLI：`grape git-repo issues comments list --owner {owner} --repo {repo} --number {number}` / `issues comments create ... --json '{"body":"..."}'`（operation_id=`gitrepo_issues_comments_list` / `gitrepo_issues_comments_create`）。
 
-- **GET**：返回评论数组 `[{"id":1,"body":"...","user":{"username":"x"},"created_at":"..."}]`
+- **GET**（Issue #4092 分页，口径与 `issues list` / `milestones` 一致）：查询参数
+  `page`（1-based，默认 1）、`per_page`（默认 20，上限 100 超出夹取，`0`=显式全量）、
+  `shape`（`envelope` 默认 / `array` 兼容期顶层数组）。
+  服务端逐页拉全量后本地切页，**默认返回信封**：
+
+  ```json
+  {"comments": [{"id": 1, "body": "...", "user": {"username": "x"}, "created_at": "..."}],
+   "total": 137, "page": 1, "per_page": 20, "has_more": true, "truncated": false}
+  ```
+
+  `total`/`has_more` 反映全量集合（长评论链不再被上游默认窗口静默截断），可一直翻页至
+  `has_more=false`。`truncated=true` 表示上游翻页触顶安全上限（20 页 × 100 条），此时
+  `total`/`has_more` 只描述已取到的子集——集合可能不完整，按 id 精读请改用 comments get。
+  条目顺序为上游默认序（GitCode/GitHub：创建时间升序），最新评论是最后一页的最后一条。
+  兼容期取旧行为用 `--shape array`（顶层数组全量，`jq '.[]'` 直接可用）。
+  上游返回非数组形态（错误包络/契约漂移）→ **502** 显式报错，不静默降级为空评论列表。
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
 
 > **发布前一致性断言（Issue #2225 P1）**：会话任务可确定时，评论目标 Issue 与正文首个
 > `Issue #N` 主语锚点必须与当前任务一致；不一致返回 **409**（`ISSUE_ASSERT_MISMATCH`）
 > 且不产生线上写入。讨论区 chat 会话代发与用户 JWT / API Key 不受影响。该断言无放行参数；确需在其他 Issue 评论区发言时，请在目标 Issue 自己的会话（或用户 JWT / API Key 身份）下发起。
+
+### GET /api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo issues comments get --owner {owner} --repo {repo} --number {number} --comment_id {id}`（operation_id=`gitrepo_issues_comments_get`）。
+
+按 comment id 精读单条评论（Issue #4092：id 级取证、回执去重与「事件↔评论」对齐）。
+优先走上游扁平单条端点 `/issues/comments/{id}`；该端点是**仓库范围**的，因此仅在返回对象的
+Issue 归属（`issue_url` 尾段 / `issue_number` / 内嵌 `issue.number`）等于路径 `{number}` 时才采信。
+归属不匹配或平台不返回归属字段（以及平台不提供该端点：404/405/501）→ 回退逐页扫描**本 Issue**
+的评论直到 id 命中，**任何 provider 上都可按 id 定位**，且同仓其它 Issue 的 comment id 不会被
+当成本 Issue 的评论返回。
+
+**返回（200）**：单条评论对象（与 list 条目同结构）。
+**错误**：401 / 403（权限类错误原样透传，不回退成 404）/ **404（该 Issue 上不存在该 id；若扁平端点
+证明该 id 属于同仓另一 Issue，文案点名那个 Issue 号）**。
 
 ---
 

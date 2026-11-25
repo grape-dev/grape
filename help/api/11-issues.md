@@ -64,6 +64,11 @@
 
 > 仓库列表为公开只读聚合（对齐原 `issues_list` 行为，无仓库权限门禁）。
 >
+> **Issue #4162：`events_count` 读失败可区分**——事件聚合读失败时卡片
+> `events_count` 仍为 0，但同时带 `events_read_error: true`；调用方据此区分
+> 「确实没有事件」与「本次读不到事件」（同一标识也出现在 `issues detail`、
+> `issues pipeline`、`tasks/current` 出口，口径一致）。
+>
 > **Issue #995：VCS 存在性过滤**——服务端按 provider（`gitcode:`/`github:` 分别对齐）批量拉取 VCS issue 编号
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
 > 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
@@ -141,8 +146,20 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` 仓库 + Issue 编号 |
-| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+<<<<<<< HEAD
+| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
+=======
+| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+>>>>>>> origin/arch11-weekly-1102-zrr
 | 返回 | 200 成功；404 Issue 不存在（含语义区分，见下）；401 未认证 |
+
+> **events_count 一致性（Issue #4162）**：`events_count` = 本地 events 条目数，与
+> `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
+> 本地存在该 number 的事件时收窄重查回填真实条数与事件（无事件才为 0）。DB 聚合读失败
+> 经收窄重查仍失败时，响应携带 `events_read_error: true` 可区分标识（不伪装成「0 条」假阴性）。
+> **seq 来源标注**：`events[]` 条目带 `seq_source: "live"`（本部署 events 表全局单调序号，
+> 与 `events list/detail` 同一序列，可按 seq 精确互查）；`pipeline.segments[]` 带
+> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与本地 seq 混淆）。
 
 > **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
 > `owner/repo + number` 调 VCS API 核实 Issue 存在性：存在 → 自动补建内部需求卡行并正常返回
@@ -158,6 +175,11 @@ Issue 对象字段：
 > `grape git-repo issues get` 返回的 `id` 是 **GitCode 侧 id**，与平台内部 id **不可混用**——
 > 严禁把 `number` 或 GitCode 侧 `id` 传入 `--issue_id`（否则 404/403）。无 issue 卡片行（过渡期兜底）时
 > `issue_id` 为 null，此时用 `$GRAPE_ISSUE_ID`。
+
+> **顶层 `state` / `labels`（Issue #4092）**：出参与 `git-repo issues get` 同数据源、同口径原值
+> （不做二次归一）——单次 `issues detail` 即可复核 Issue 状态与标签，不必再补 1-2 次
+> `git-repo issues get`。VCS 通道不可用/无可用 token 时降级为 `state=""`、`labels=[]`
+> （字段恒在场，详情主链路不失败）；本地未命中转 VCS 兜底出口同样带 `labels`。
 
 `events` 结构（seq 升序）：
 
@@ -193,10 +215,15 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（`grape_`/JWT/`tk_`）；`tk_` 限定其绑定仓库（跨仓库 → 403） |
 | Path | `{owner}` / `{repo}` / `{number}`（`5` 或 `#5` 均可，`#` 需 URL 编码 `%23`） |
-| 出参 | `{events: Event[], segments: 同 events, total: int}` |
+| 出参 | `{events: Event[], segments: 同 events, total: int, read_error?}` |
 | segments[].output | `{actions, conclusion, artifacts, next_step, issue_summary}`（来自 events.structured_output，无则省略） |
 | segments[].logs | 执行消息列表（来自 events.agent_logs） |
 | 返回 | 200（含空列表 → segments=[]）；403（tk_ 跨仓库）；404 Issue 不存在；401 未认证 |
+
+> **total 一致性与 seq_source（Issue #4162）**：`total` 与 `issues detail.events_count` 同口径
+> 同源（本地 events 条目数，seq 升序）；`events[]`/`segments[]` 条目带 `seq_source: "live"`
+> ——seq 为本部署 events 表全局单调序号，与 `events list --seq` / `events detail` 精确互查
+> 同一事件。DB 聚合读失败经收窄重查仍失败时，响应携带 `read_error: true`（区分读失败与真 0 条）。
 
 > 仅返回该 Issue 的事件，seq 升序；只读聚合，不影响 issue_state/events。该接口是事件数据在
 > Issues 主题下的按 Issue 聚合视图（operation_id=`issues_events`，CLI 根组为 `issues`）。
@@ -211,8 +238,12 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` |
-| 出参 | `{issue: object, summary: string, status: string, segments: Segment[]}` + Issue #539 可选业务状态字段（见下） |
+| 出参 | `{issue: object, summary: string, status: string, segments: Segment[], events_read_error?}` + Issue #539 可选业务状态字段（见下） |
 | 返回 | 200 成功；404 Issue 不存在；401 未认证 |
+
+> **Issue #4162：读失败不伪装 404**——事件聚合读失败（收窄重查仍失败）时返回
+> 200 + `events_read_error: true`（`segments` 可能为空，语义是「读不到」而非
+> 「Issue 不存在」）；archive 档案段的 `seq_source=archive` 仍照常下发。
 
 `segments[].output`：
 

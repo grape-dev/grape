@@ -148,6 +148,15 @@
       ]
     },
     {
+      "operationId": "gitrepo_issues_comments_get",
+      "method": "get",
+      "path": "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}",
+      "command": "grape git-repo issues comments get",
+      "sources": [
+        "issue#4092：#4092 评论 id 级取证（comments get）"
+      ]
+    },
+    {
       "operationId": "gitrepo_issues_comments_list",
       "method": "get",
       "path": "/api/git-repo/{owner}/{repo}/issues/{number}/comments",

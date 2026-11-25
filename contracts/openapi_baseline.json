@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.0a1",
-  "endpoint_count": 397,
-  "min_endpoint_count": 357,
+  "endpoint_count": 398,
+  "min_endpoint_count": 358,
   "groups": [
     "a2a",
     "agents",
@@ -36,6 +36,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "sync: arch-weekly-11 into arch11-weekly-1102-zrr — adds issues_trigger_pending_pipeline (#3621), contract 396->397",
-  "source_commit": "12d7adf31"
+  "change_reason": "issue#4092: comments list paging envelope (page/per_page/shape + total/has_more), new gitrepo_issues_comments_get, issues detail top-level state/labels; 397->398 endpoints",
+  "source_commit": "7bb717795"
 }
