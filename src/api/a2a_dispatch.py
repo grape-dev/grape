@@ -199,13 +199,28 @@ async def _on_handoff_dispatch(event):
         )
 
 
+def _takeover_binding(repo_key: str, issue_number, agent_name: str) -> tuple[list, list]:
+    """解析场景节点绑定与命中本机的 direct 引擎列表（无绑定返回空列表对）。"""
+    from src.api.session_store import get_issue_scene
+    from src.api.pipeline_config import get_node_by_tag
+    _scene_id, _scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
+    _node = get_node_by_tag(_scene_id or "default", agent_name,
+                            repo_key=repo_key, user_id=_scene_uid)
+    _node_engine_ids = (_node or {}).get("engine_runtime_ids") or []
+    if not _node_engine_ids:
+        return [], []
+    from src.domains.runtime.engine.local_claimer import _local_direct_engine_ids
+    return _node_engine_ids, _local_direct_engine_ids()
+
+
 def _maybe_pre_dispatch_hold(repo_key: str, seq: int, agent_name: str, evt: dict,
                              issue_number, skill_name: str, skill_id: int,
                              skill_path: str, backend: str, allow_queue,
-                             runtime_id: int = 0) -> dict | None:
+                             force: bool = False, reissue: bool = False) -> dict | None:
     """Issue #4360：本地定向节点的派发前 hold 窗口。
 
     仅显式 allow_queue（请求体或环境开关）时生效；默认返回 None，走原派发路径。
+    ``force``/``reissue`` 属人工处置，直接跳过 hold（与终态/重放守卫的放行口径一致）。
     命中时返回 held / hold_running / window_passed 结构化响应；需要新建占位
     task 时由本函数调用 `_enqueue_pipeline_task(takeover_placeholder=True)`。
     """
@@ -214,20 +229,15 @@ def _maybe_pre_dispatch_hold(repo_key: str, seq: int, agent_name: str, evt: dict
             HOLD_RUNNING_REASON, WINDOW_PASSED_REASON,
             allow_queue_enabled, hold_response, pre_dispatch_plan,
         )
+        if force or reissue:
+            return None
         if not allow_queue_enabled(allow_queue):
             return None
         if not repo_key or not seq or not issue_number:
             return None
-        from src.api.session_store import get_issue_scene
-        from src.api.pipeline_config import get_node_by_tag
-        _scene_id, _scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
-        _node = get_node_by_tag(_scene_id or "default", agent_name,
-                                repo_key=repo_key, user_id=_scene_uid)
-        _node_engine_ids = (_node or {}).get("engine_runtime_ids") or []
+        _node_engine_ids, _local_ids = _takeover_binding(repo_key, issue_number, agent_name)
         if not _node_engine_ids:
             return None
-        from src.domains.runtime.engine.local_claimer import _local_direct_engine_ids
-        _local_ids = _local_direct_engine_ids()
         plan = pre_dispatch_plan(
             repo_key, seq, f"#{issue_number}", agent_name,
             _node_engine_ids, _local_ids, allow_queue=True)
@@ -411,14 +421,15 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "reason": f"{TERMINAL_EVENT_REPLAY_REASON}:{_replay.get('seq', seq)}",
                     "original_event": _replay}
     if allow_queue is None:
-        _raw_aq = evt.get("allow_queue") if isinstance(evt, dict) else None
-        if _raw_aq is None:
-            _raw_aq = _evt_payload.get("allow_queue")
-        if _raw_aq is not None:
-            allow_queue = bool(_raw_aq)
+        # 请求级三态：显式 false 优先于 env=1；未传保持 None 交给 env（claimer 闸门）。
+        from src.domains.runtime.engine.takeover_window import request_allow_queue
+        allow_queue = request_allow_queue(None, evt)
+        if allow_queue is None:
+            allow_queue = request_allow_queue(None, _evt_payload)
     _hold = _maybe_pre_dispatch_hold(
         repo_key, seq, agent_name, evt, issue_number, skill_name,
-        skill_id, skill_path, backend, allow_queue, runtime_id=runtime_id)
+        skill_id, skill_path, backend, allow_queue,
+        force=bool(force), reissue=bool(_manual_replay))
     if _hold is not None:
         return _hold
     try:

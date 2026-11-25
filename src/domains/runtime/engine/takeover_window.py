@@ -43,6 +43,16 @@ HOLD_RUNNING_REASON = "hold_running"
 TERMINAL_EVENT_STATUSES = ("completed", "cancelled")
 # placeholder 视为仍占用节点的活跃态
 PLACEHOLDER_ACTIVE_STATUSES = ("running", "dispatched", "pending_self_report")
+# 创建端去重口径 = queued + 活跃态：service.enqueue_task 直接复用，避免 SQL 与常量漂移。
+PLACEHOLDER_OCCUPYING_STATUSES = ("queued",) + PLACEHOLDER_ACTIVE_STATUSES
+
+# 占位行 SELECT 列清单（find_placeholders 与 service._takeover_placeholder_row 共用，
+# 避免两处各写一份 11 列清单产生漂移）。
+PLACEHOLDER_COLUMN_NAMES = (
+    "id", "status", "event_type", "created_at", "repo_key", "issue_id",
+    "agent_type", "event_seq", "runtime_id", "pool_engine_ids", "result_text",
+)
+PLACEHOLDER_SELECT_SQL = ", ".join(PLACEHOLDER_COLUMN_NAMES)
 
 HOLD_RUNNING_GUIDANCE = (
     "节点已有接管任务在运行（hold running）：请勿重复派发，等待该任务终态后再推进；"
@@ -59,6 +69,19 @@ def allow_queue_enabled(requested=None) -> bool:
     if requested is not None:
         return bool(requested)
     return _truthy(os.environ.get(ALLOW_QUEUE_ENV, "0"))
+
+
+def request_allow_queue(explicit=None, payload=None):
+    """请求级 allow_queue 三态解析：显式 true/false 优先，未传返回 None（交给 env）。
+
+    webhook / run_a2a_dispatch 共用，避免「显式 false」被收敛成 None 后又回落 env=1，
+    导致请求级关闭失效。
+    """
+    if explicit is not None:
+        return bool(explicit)
+    if isinstance(payload, dict) and "allow_queue" in payload:
+        return bool(payload.get("allow_queue"))
+    return None
 
 
 def hold_window_seconds(requested=None) -> int:
@@ -161,8 +184,7 @@ def find_placeholders(repo_key: str, event_seq: int, agent_type: str = "") -> li
     try:
         with db_lock:
             c = db.cursor()
-            sql = ("SELECT id, status, event_type, created_at, repo_key, issue_id, "
-                   "agent_type, event_seq, runtime_id, pool_engine_ids, result_text "
+            sql = (f"SELECT {PLACEHOLDER_SELECT_SQL} "
                    "FROM agent_tasks WHERE repo_key=? AND event_seq=? AND event_type=?")
             params: list = [repo_key, int(event_seq), PLACEHOLDER_EVENT_TYPE]
             if agent_type:
@@ -178,6 +200,10 @@ def find_placeholders(repo_key: str, event_seq: int, agent_type: str = "") -> li
 
 def is_placeholder(row: dict | None) -> bool:
     return bool(row) and str(row.get("event_type") or "") == PLACEHOLDER_EVENT_TYPE
+
+
+def _row_status(row: dict | None) -> str:
+    return str((row or {}).get("status") or "").strip().lower()
 
 
 def placeholder_expired(row: dict, window_seconds: int | None = None,
@@ -248,7 +274,7 @@ def _has_competing_placeholder(rows: list[dict], task_id: str) -> bool:
     for row in rows:
         if str(row.get("id") or "") == str(task_id or ""):
             return False
-        if str(row.get("status") or "").strip().lower() != "cancelled":
+        if _row_status(row) != "cancelled":
             return True
     return False
 
@@ -313,6 +339,19 @@ def hold_response(repo_key: str, event_seq: int, issue_id, agent_type: str,
     return payload
 
 
+def _hold_running_payload(active_key_value: str, placeholder_task_id,
+                          window: int) -> dict:
+    return {
+        "action": HOLD_RUNNING_REASON,
+        "status": "held",
+        "reason": HOLD_RUNNING_REASON,
+        "active_key": active_key_value,
+        "placeholder_task_id": str(placeholder_task_id or ""),
+        "window_seconds": window,
+        "guidance": HOLD_RUNNING_GUIDANCE,
+    }
+
+
 def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
                       node_engine_ids, local_ids, *,
                       allow_queue=None, window_seconds=None,
@@ -339,45 +378,34 @@ def pre_dispatch_plan(repo_key: str, event_seq: int, issue_id, agent_type: str,
     window = hold_window_seconds(window_seconds)
     rows = find_placeholders(repo_key, int(event_seq or 0), agent_type)
     if rows:
-        # 活跃 placeholder 优先（running 即已接管）；否则看窗口内 queued。
+        # 活跃 placeholder 优先（running/dispatched/... 即已接管）。
         for row in rows:
-            st = str(row.get("status") or "").strip().lower()
-            if st in PLACEHOLDER_ACTIVE_STATUSES:
-                return {
-                    "action": HOLD_RUNNING_REASON,
-                    "status": "held",
-                    "reason": HOLD_RUNNING_REASON,
-                    "active_key": active_key_value,
-                    "placeholder_task_id": str(row.get("id") or ""),
-                    "window_seconds": window,
-                    "guidance": HOLD_RUNNING_GUIDANCE,
-                }
+            if _row_status(row) in PLACEHOLDER_ACTIVE_STATUSES:
+                return _hold_running_payload(active_key_value, row.get("id"), window)
+        # 单通道边界：先清理「全部」过期 queued，再对剩余窗口内 queued 决策。
+        # 若只处理最早一条并清理后立即放行，其后仍在窗口内的占位不再被
+        # _has_competing_placeholder 阻断 → 可被 claimer 执行，形成双通道。
+        surviving: list[dict] = []
         for row in rows:
-            if str(row.get("status") or "").strip().lower() != "queued":
+            if _row_status(row) != "queued":
                 continue
-            if placeholder_expired(row, window, now=now):
-                _tid = str(row.get("id") or "")
-                if mark_placeholder_cancelled(_tid, WINDOW_PASSED_REASON):
-                    return {"action": "proceed", "reason": WINDOW_PASSED_REASON,
-                            "window_seconds": window}
-                # CAS 落败：可能是并发清理已完成（cancelled）→ 仍可放行；也可能是
-                # claimer 已抢先 queued→running → 必须 hold_running，否则占位执行 +
-                # 云端派发会形成双通道。
-                _latest = _reload_placeholder(
-                    str(row.get("repo_key") or ""), int(row.get("event_seq") or 0),
-                    str(row.get("agent_type") or ""), _tid)
-                if str((_latest or {}).get("status") or "").strip().lower() in PLACEHOLDER_ACTIVE_STATUSES:
-                    return {
-                        "action": HOLD_RUNNING_REASON,
-                        "status": "held",
-                        "reason": HOLD_RUNNING_REASON,
-                        "active_key": active_key_value,
-                        "placeholder_task_id": _tid,
-                        "window_seconds": window,
-                        "guidance": HOLD_RUNNING_GUIDANCE,
-                    }
-                return {"action": "proceed", "reason": WINDOW_PASSED_REASON,
-                        "window_seconds": window}
+            if not placeholder_expired(row, window, now=now):
+                surviving.append(row)
+                continue
+            _tid = str(row.get("id") or "")
+            if mark_placeholder_cancelled(_tid, WINDOW_PASSED_REASON):
+                continue
+            # CAS 落败：并发清理已完成（cancelled/已消失）→ 视作已清理；
+            # claimer 抢先 queued→running（或其它仍占用节点）→ 必须 hold_running，
+            # 否则占位执行 + 云端派发会形成双通道。
+            _latest = _reload_placeholder(
+                str(row.get("repo_key") or ""), int(row.get("event_seq") or 0),
+                str(row.get("agent_type") or ""), _tid)
+            _latest_status = _row_status(_latest)
+            if _latest_status in PLACEHOLDER_OCCUPYING_STATUSES + ("completed",):
+                return _hold_running_payload(active_key_value, _tid, window)
+        if surviving:
+            row = surviving[0]
             return hold_response(
                 str(row.get("repo_key") or ""), int(row.get("event_seq") or 0),
                 str(row.get("issue_id") or ""), str(row.get("agent_type") or ""),

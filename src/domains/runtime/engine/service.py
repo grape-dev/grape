@@ -2298,15 +2298,17 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
             try:
                 from src.domains.runtime.engine.takeover_window import (
                     PLACEHOLDER_EVENT_TYPE as _PH_EVENT_TYPE,
+                    PLACEHOLDER_OCCUPYING_STATUSES as _PH_OCCUPYING,
                 )
                 if event_type == _PH_EVENT_TYPE:
+                    _ph_status_sql = ",".join("?" * len(_PH_OCCUPYING))
                     _ph_row = c.execute(
                         "SELECT id FROM agent_tasks WHERE repo_key=? AND event_seq=? "
                         "AND agent_type=? AND event_type=? "
-                        "AND status IN ('queued','dispatched','running','pending_self_report') "
+                        f"AND status IN ({_ph_status_sql}) "
                         "ORDER BY created_at ASC, id ASC LIMIT 1",
                         (repo_key or "", event_seq, agent_type or "",
-                         _PH_EVENT_TYPE)).fetchone()
+                         _PH_EVENT_TYPE, *_PH_OCCUPYING)).fetchone()
                     _reuse_placeholder_id = str(_ph_row[0] or "") if _ph_row else ""
             except Exception as _phe:
                 log.warning(f"enqueue_task: placeholder dedupe check failed: {_phe}")
@@ -3176,12 +3178,12 @@ def _claim_priority_gate(cursor, task_id: str, runtime_id: int) -> tuple[bool, s
 
 def _takeover_placeholder_row(cursor, task_id: str) -> dict | None:
     """读取 takeover placeholder 行（非 placeholder 返回 None）。"""
-    from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE
+    from src.domains.runtime.engine.takeover_window import (
+        PLACEHOLDER_EVENT_TYPE, PLACEHOLDER_SELECT_SQL,
+    )
     try:
         cursor.execute(
-            "SELECT id, status, event_type, created_at, repo_key, issue_id, "
-            "agent_type, event_seq, runtime_id, pool_engine_ids, result_text "
-            "FROM agent_tasks WHERE id=? AND event_type=?",
+            f"SELECT {PLACEHOLDER_SELECT_SQL} FROM agent_tasks WHERE id=? AND event_type=?",
             (task_id, PLACEHOLDER_EVENT_TYPE))
         row = cursor.fetchone()
     except Exception:
@@ -3195,6 +3197,8 @@ def _takeover_placeholder_row(cursor, task_id: str) -> dict | None:
 # Issue #4360：get_issue_stage 可能走 GSB provider 一次 HTTP hop，而 claim_by_tag
 # 在全局 db_lock 临界区内调用它。短 TTL 缓存把「锁内网络 IO」降为每 key 5s 至多一次。
 _STAGE_CACHE_TTL_SECONDS = 5.0
+# 长跑进程按 repo+issue 单调增长的风险 → 硬上限 + 过期优先/LRU 淘汰。
+_STAGE_CACHE_MAX_ENTRIES = 1024
 _STAGE_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 _STAGE_CACHE_LOCK = threading.Lock()
 
@@ -3214,6 +3218,13 @@ def _current_stage_for_claim(repo_key: str, issue_id) -> str:
         log.warning(f"claim_by_tag: read issue stage failed {repo_key}/{issue_id}: {_se}")
         stage = ""
     with _STAGE_CACHE_LOCK:
+        if len(_STAGE_CACHE) >= _STAGE_CACHE_MAX_ENTRIES:
+            _expired = [k for k, v in _STAGE_CACHE.items()
+                        if now - v[0] >= _STAGE_CACHE_TTL_SECONDS]
+            for _k in _expired:
+                _STAGE_CACHE.pop(_k, None)
+            while len(_STAGE_CACHE) >= _STAGE_CACHE_MAX_ENTRIES:
+                _STAGE_CACHE.pop(next(iter(_STAGE_CACHE)), None)
         _STAGE_CACHE[cache_key] = (now, stage)
     return stage
 

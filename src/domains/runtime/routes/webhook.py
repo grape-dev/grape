@@ -1795,11 +1795,12 @@ class A2AHandoffBody(BaseModel):
         default=0,
         description="Issue #2050：源段事件 seq（结构化 handoff 调用必带）。"
                     "用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。")
-    allow_queue: bool = Field(
-        default=False,
+    allow_queue: Optional[bool] = Field(
+        default=None,
         description="Issue #4360：允许本地绑定引擎接管当前 stage 的 queued 节点。"
                     "开启后，场景节点 engine_runtime_ids 命中本机时派发前 hold 形成接管窗口；"
-                    "默认关闭，未显式请求行为与现状一致。也可放 payload.allow_queue。")
+                    "默认关闭，未显式请求行为与现状一致。也可放 payload.allow_queue。"
+                    "三态：未传→环境变量；显式 false→禁用（覆盖 env=1）；显式 true→启用。")
 
 
 
@@ -3916,8 +3917,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             except Exception as _storm_e:
                 log.warning(f"A2A #1770: storm detection failed: {_storm_e}")
 
-        _allow_queue_req = True if (body.allow_queue or (
-            isinstance(body.payload, dict) and body.payload.get("allow_queue"))) else None
+        # 请求级三态：显式 false 必须保留（覆盖 env=1），未传才交给环境变量。
+        from src.domains.runtime.engine.takeover_window import request_allow_queue
+        _allow_queue_req = request_allow_queue(body.allow_queue, body.payload)
         _dispatch_result = run_a2a_dispatch(
             repo_key, seq, agent_name, evt,
             skill_name=skill_name, skill_id=skill_id, skill_path=skill_path,
