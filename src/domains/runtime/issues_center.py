@@ -547,6 +547,11 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                 # 仅显式 POST /issues/{id}/resume 可恢复（避免取消后卡片重新回到待澄清列表）。
                 log.info(f"ensure_issue_task: keep cancelled issue #{issue_number} repo={repo_key} "
                          f"(late event must not revive; resume endpoint only)")
+            elif _cur_st == "failed":
+                # Issue #4238：failed（失败待处置）同为保留态，迟到事件（issue_comment/a2a/
+                # agent 回调）不得静默复活，仅显式重派成功或 POST /issues/{id}/resume 可恢复。
+                log.info(f"ensure_issue_task: keep failed issue #{issue_number} repo={repo_key} "
+                         f"(late event must not revive; redispatch/resume only)")
             elif _cur_st not in ("active", "processing", "pending_review"):
                 # 复用终态/待澄清卡：重新武装为 active（继续在任务中心处理，避免另建新卡）
                 # Issue #4063：pending_review 审核点只能由显式审核动作（review-pass /
@@ -953,7 +958,9 @@ def _resume_issue_waiting(repo_key: str, issue_number: int,
         return False
 
 # 可被审核点置位覆盖的源状态（与旧 UPDATE 的 IN 集合严格一致）。
-_PENDING_REVIEW_SOURCE_STATUSES = ("active", "processing", "awaiting_input")
+# Issue #4238：failed 与 finalize_issue_to_pending_review/_review_pass 的 SQL 口径对齐，
+# 失败单据被迟到审核通过/审核点结算时可收口到 pending_review。
+_PENDING_REVIEW_SOURCE_STATUSES = ("active", "processing", "awaiting_input", "failed")
 
 
 def _set_issue_pending_review_with_prior(repo_key: str, issue_number: int,
@@ -2764,12 +2771,15 @@ class TaskStatusBody(BaseModel):
     status: str = ""
 
 _TASK_STATUS_FLOWS = {
-    "active": ("processing", "awaiting_input", "pending_review", "cancelled"),
-    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active"),
+    "active": ("processing", "awaiting_input", "pending_review", "cancelled", "failed"),
+    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active", "failed"),
     "awaiting_input": ("processing", "pending_review", "cancelled"),
     "pending_review": ("processing", "completed", "cancelled"),
     "completed": ("pending_review",),
     "cancelled": ("active",),
+    # Issue #4238：failed 为可恢复终态，只允许回到 processing（重派/恢复）或 cancelled；
+    # 禁止直接 completed（confirm-done/admin-confirm-done 另有 400 拦截）。
+    "failed": ("processing", "cancelled", "pending_review"),
 }
 
 class TaskConfirmBody(BaseModel):

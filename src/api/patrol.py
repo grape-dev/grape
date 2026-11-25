@@ -590,12 +590,14 @@ def _build_evidence(prefiltered: list) -> _ScanEvidence:
 def issue_terminal(repo_key: str, issue_id: str) -> str:
     """issue 终态判定（评审五轮修正①：人已处置证据——终检/检测双守卫）。
 
-    返回终态值（'completed' / 'pending_review' / 'cancelled'），非终态/查不到返回 ''。
+    返回终态值（'completed' / 'pending_review' / 'cancelled' / 'failed'），非终态/查不到返回 ''。
     依据：用户不走修链而直接收敛 issue（confirm_issue_done 置 completed，
     issues.py:676；审阅流可置 pending_review）。此时 L1/L2 找不到"交棒证据"
     是正常的——链已被人关闭，补偿会把已收敛 issue 复活（派发下游 agent、
     评论、回推 stage），属行为伤害。a2a 端点只拦 cancelled（webhook.py:1010
     附近），completed/pending_review 不拦——巡检必须自守。
+    Issue #4238：failed（失败待处置）同为需求层终态，巡检不得自动补偿再派发，
+    仅显式重派/恢复可变。
     """
     if not repo_key or not issue_id:
         return ""

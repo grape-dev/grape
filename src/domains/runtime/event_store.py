@@ -1551,7 +1551,7 @@ def _status_label(status: str) -> str:
     return {"completed": "已完成", "failed": "失败", "cancelled": "已终止"}.get(status, status)
 
 
-def _mark_issue_failed_after_event(repo_key: str, issue_id: str, agent_type: str, seq: int) -> None:
+def _mark_issue_failed_after_event(repo_key: str, issue_id: str, seq: int) -> None:
     """Issue #4238：失败终态回写需求（无其它在跑节点时 issue.status -> failed）。
 
     通知与状态回写分离：通知去重/失败都不影响状态口径，异常只记日志。
@@ -1688,7 +1688,7 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
             log.warning(f"Failed to update event {seq}: {e}")
     # Issue #2432：失败终态通知（锁外执行，通知内部会再次读库，避免嵌套加锁）
     if status == "failed" and _notify_repo:
-        _mark_issue_failed_after_event(_notify_repo, _notify_issue, _notify_agent, seq)
+        _mark_issue_failed_after_event(_notify_repo, _notify_issue, seq)
         _notify_pipeline_failure(_notify_repo, _notify_issue, _notify_agent, seq)
     if status in _TERMINAL:
         # 释放活跃守卫（独立 db_lock；避免在临界区内嵌套获取非可重入锁）
@@ -2062,7 +2062,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         log.warning(f"Failed to update event complete {seq}: {e}")
     # Issue #2432：失败终态（执行失败/超时/重试耗尽）→ 异步通知飞书群，异常不阻断
     if _terminal_written and status == "failed" and _repo_key:
-        _mark_issue_failed_after_event(_repo_key, _issue_id, _agent_type, seq)
+        _mark_issue_failed_after_event(_repo_key, _issue_id, seq)
         _notify_pipeline_failure(_repo_key, _issue_id, _agent_type, seq)
     # 事件进入终态 → 释放活跃守卫（允许同 (issue,agent) 开启新事件）
     if status in ("completed", "failed", "cancelled"):
