@@ -12749,8 +12749,8 @@
         "tags": [
           "skills"
         ],
-        "summary": "List skills",
-        "description": "Lists skills: official visible to all, user visible to owner, repo visible to members. Supports scope/agent_type/sub_scene filtering, sort and paging. Issue #1790: repo param format = owner/repo (optional gitcode:/github: provider prefix); bare repo names and other malformed values return 400 with a format hint instead of silently falling back to the official list.",
+        "summary": "List skills (repo scoping: --repo owner/repo = $REPO_FULL_NAME; no separate --owner, owner is part of repo)",
+        "description": "Lists skills: official visible to all, user visible to owner, repo visible to members. Supports scope/agent_type/sub_scene filtering, sort and paging. Issue #1790: repo param format = owner/repo (optional gitcode:/github: provider prefix); bare repo names and other malformed values return 400 with a format hint instead of silently falling back to the official list. Issue #3994: repository scoping uses --repo owner/repo; $REPO_FULL_NAME is that same owner/repo form with no provider prefix, while an optional gitcode:/github: provider prefix is also accepted. There is no separate --owner option: owner is already part of the repo full name, and this list endpoint filters by that repo value and checks member access from the caller identity (it does not derive an owner).",
         "operationId": "skills_list",
         "parameters": [
           {
@@ -12759,11 +12759,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "仓库过滤，格式 owner/repo（可带 gitcode:/github: 前缀）；裸仓库名等不合规值返回 400（Issue #1790）",
+              "description": "仓库过滤，取值 owner/repo（$REPO_FULL_NAME 为无 provider 前缀形式；另接受可选 gitcode:/github: 前缀）；无独立 `--owner`——owner 已含在 repo 全名中，列表按 repo 过滤、按调用方身份鉴权，不做 owner 派生；裸仓库名等不合规值返回 400（Issue #1790）",
               "default": "",
               "title": "Repo"
             },
-            "description": "仓库过滤，格式 owner/repo（可带 gitcode:/github: 前缀）；裸仓库名等不合规值返回 400（Issue #1790）"
+            "description": "仓库过滤，取值 owner/repo（$REPO_FULL_NAME 为无 provider 前缀形式；另接受可选 gitcode:/github: 前缀）；无独立 `--owner`——owner 已含在 repo 全名中，列表按 repo 过滤、按调用方身份鉴权，不做 owner 派生；裸仓库名等不合规值返回 400（Issue #1790）"
           },
           {
             "name": "scope",
@@ -12771,9 +12771,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "按技能归属维度过滤：official=官方技能 / repo=仓库技能 / user=个人技能 / all=全部维度（官方+个人+所有仓库）；缺省不传 = 返回全部（兼容旧逻辑）",
               "default": "",
               "title": "Scope"
-            }
+            },
+            "description": "按技能归属维度过滤：official=官方技能 / repo=仓库技能 / user=个人技能 / all=全部维度（官方+个人+所有仓库）；缺省不传 = 返回全部（兼容旧逻辑）"
           },
           {
             "name": "agent_type",
@@ -12781,9 +12783,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "按 agent_type 过滤：vod / issue / coding / qa / sre / chat",
               "default": "",
               "title": "Agent Type"
-            }
+            },
+            "description": "按 agent_type 过滤：vod / issue / coding / qa / sre / chat"
           },
           {
             "name": "category_id",
@@ -12791,9 +12795,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "按分类 ID 过滤（Issue #179 一级分类），0 = 不过滤",
               "default": 0,
               "title": "Category Id"
-            }
+            },
+            "description": "按分类 ID 过滤（Issue #179 一级分类），0 = 不过滤"
           },
           {
             "name": "cat_l1_id",
@@ -12801,9 +12807,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "按一级分类 ID 过滤（统一分类树），0 = 不过滤",
               "default": 0,
               "title": "Cat L1 Id"
-            }
+            },
+            "description": "按一级分类 ID 过滤（统一分类树），0 = 不过滤"
           },
           {
             "name": "cat_l2_id",
@@ -12811,9 +12819,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "按二级分类 ID 过滤（统一分类树，须与一级配套），0 = 不过滤",
               "default": 0,
               "title": "Cat L2 Id"
-            }
+            },
+            "description": "按二级分类 ID 过滤（统一分类树，须与一级配套），0 = 不过滤"
           },
           {
             "name": "q",
@@ -12821,9 +12831,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "搜索词，按 skill_name / display_name / description 模糊匹配；空 = 不过滤",
               "default": "",
               "title": "Q"
-            }
+            },
+            "description": "搜索词，按 skill_name / display_name / description 模糊匹配；空 = 不过滤"
           },
           {
             "name": "sort",
@@ -12831,9 +12843,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "排序：latest=按 updated_at 降序 / hot=按 like_count 降序；缺省 = agent_type, skill_name 字典序",
               "default": "",
               "title": "Sort"
-            }
+            },
+            "description": "排序：latest=按 updated_at 降序 / hot=按 like_count 降序；缺省 = agent_type, skill_name 字典序"
           },
           {
             "name": "page",
@@ -12841,9 +12855,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "页码（从 1 起）；page_size>0 时生效",
               "default": 1,
               "title": "Page"
-            }
+            },
+            "description": "页码（从 1 起）；page_size>0 时生效"
           },
           {
             "name": "page_size",
@@ -12851,9 +12867,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "每页条数；0 = 不分页返回全部（兼容旧逻辑）",
               "default": 0,
               "title": "Page Size"
-            }
+            },
+            "description": "每页条数；0 = 不分页返回全部（兼容旧逻辑）"
           }
         ],
         "responses": {
@@ -13258,8 +13276,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字，按 id 精确查询，同名多 scope 记录无歧义）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字，按 id 精确查询，同名多 scope 记录无歧义）"
           },
           {
             "name": "repo",
@@ -13267,9 +13287,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能仅按「声明的 repo_key 与技能归属仓库相等」匹配（只做归属相等校验，不校验调用方成员/上传者身份；成员/上传者授权口径见 skills_detail，Issue #3924）；缺省时 repo 级技能对全部可见集返回",
               "default": "",
               "title": "Repo"
-            }
+            },
+            "description": "可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能仅按「声明的 repo_key 与技能归属仓库相等」匹配（只做归属相等校验，不校验调用方成员/上传者身份；成员/上传者授权口径见 skills_detail，Issue #3924）；缺省时 repo 级技能对全部可见集返回"
           }
         ],
         "responses": {
@@ -13312,7 +13334,7 @@
           "skills"
         ],
         "summary": "Skill detail (incl. SKILL.md)",
-        "description": "Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller.",
+        "description": "Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller. Issue #4018: skills_list items carry access/readable flags computed by this same predicate — a list item readable=true reads 200 here, readable=false reads 403 with guidance.",
         "operationId": "skills_detail",
         "parameters": [
           {
@@ -13321,8 +13343,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "技能 id 或技能名（Issue #630）：纯数字按 id 精确查询；非数字按 skill_name 解析（本人 user 技能 > 可见 repo 技能 > official），未知名称返回 404 而非 422",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id 或技能名（Issue #630）：纯数字按 id 精确查询；非数字按 skill_name 解析（本人 user 技能 > 可见 repo 技能 > official），未知名称返回 404 而非 422"
           },
           {
             "name": "repo",
@@ -13330,9 +13354,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式；另接受可选 gitcode:/github: 前缀）——repo 级技能读授权判定用（Issue #3924）；缺省不改变既有判定",
               "default": "",
               "title": "Repo"
-            }
+            },
+            "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式；另接受可选 gitcode:/github: 前缀）——repo 级技能读授权判定用（Issue #3924）；缺省不改变既有判定"
           }
         ],
         "responses": {
@@ -13446,7 +13472,7 @@
           "skills"
         ],
         "summary": "Skill version history",
-        "description": "Returns the skill version history (latest first) for the detail page.",
+        "description": "Returns the skill version history (latest first) for the detail page. Access matches skills_detail (Issue #3924/#4018 shared predicate).",
         "operationId": "skills_versions",
         "parameters": [
           {
@@ -13455,8 +13481,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           }
         ],
         "responses": {
@@ -13499,7 +13527,7 @@
           "skills"
         ],
         "summary": "Skill package file tree",
-        "description": "Returns the skill package file list with sizes for the detail page resources tab.",
+        "description": "Returns the skill package file list with sizes for the detail page resources tab. Issue #3924: optional repo param (owner/repo) supplies the repo context for read authorization, aligned with skills_detail; omitted keeps the existing behavior.",
         "operationId": "skills_files",
         "parameters": [
           {
@@ -13508,8 +13536,22 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式）——repo 级技能读授权判定用（Issue #3924），与 skills_detail 口径一致；缺省保持既有判定",
+              "default": "",
+              "title": "Repo"
+            },
+            "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式）——repo 级技能读授权判定用（Issue #3924），与 skills_detail 口径一致；缺省保持既有判定"
           }
         ],
         "responses": {
@@ -13561,8 +13603,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           }
         ],
         "responses": {
@@ -13614,8 +13658,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           },
           {
             "name": "page",
@@ -13623,9 +13669,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "页码（默认 1）",
               "default": 1,
               "title": "Page"
-            }
+            },
+            "description": "页码（默认 1）"
           },
           {
             "name": "page_size",
@@ -13633,9 +13681,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "每页条数（默认 20，上限 50）",
               "default": 20,
               "title": "Page Size"
-            }
+            },
+            "description": "每页条数（默认 20，上限 50）"
           }
         ],
         "responses": {
@@ -13973,7 +14023,7 @@
           "skills"
         ],
         "summary": "List sub-skills of a skill package",
-        "description": "Lists a skill package's sub-skills from the references/ directory.",
+        "description": "Lists a skill package's sub-skills from the references/ directory. Access matches skills_detail: official public, user=owner, repo=readable by caller (Issue #4018: sub list shares the detail-family read predicate).",
         "operationId": "skills_sub_list",
         "parameters": [
           {
@@ -13982,8 +14032,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           }
         ],
         "responses": {
@@ -14026,7 +14078,7 @@
           "skills"
         ],
         "summary": "Read sub-skill SKILL.md",
-        "description": "Reads a sub-skill's SKILL.md content.",
+        "description": "Reads a sub-skill's SKILL.md content. Access matches skills_detail: official public, user=owner, repo=readable by caller (Issue #4018: shares the detail-family read predicate).",
         "operationId": "skills_sub_get",
         "parameters": [
           {
@@ -14035,8 +14087,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           },
           {
             "name": "sub_name",
@@ -14044,8 +14098,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "子技能名（references/ 下的目录名）",
               "title": "Sub Name"
-            }
+            },
+            "description": "子技能名（references/ 下的目录名）"
           }
         ],
         "responses": {
@@ -35635,6 +35691,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "f0bea5c71",
-  "x-generated-at": "2026-11-24T03:27:37.722621+00:00"
+  "x-source-commit": "c9658eb2f",
+  "x-generated-at": "2026-11-25T02:11:08.259327+00:00"
 }
