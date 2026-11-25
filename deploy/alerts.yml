@@ -666,3 +666,47 @@ groups:
         annotations:
           summary: "obs_metric_rollup read side is unavailable"
           description: "obs_rollup_available has been 0 for 10 minutes: this process cannot resolve the insight rollup owner DB (missing GRAPE_DSN_INSIGHT or connection failure). Readings fall back to live, so rollup-based trends/SLO may be stale. See Issue #4336."
+
+  # Issue #4181：网关通用防护——探测强度（444 直拦）/ 限流触发（429）/ 业务 404 突增。
+  # 三条规则**必须分线**：探测 404 已被 nginx 444 直拦且只写 /var/log/nginx/scanner.log
+  # （不进 Loki），若与业务 404 混在同一条规则里，就又回到事故前「网关 404 = 探测 + 真故障
+  # 混在一起」的不可判读状态。指标来自 deploy/alloy-config.alloy：
+  #   nginx_scanner_blocks_total              ← scanner.log（444，探测强度）
+  #   nginx_gateway_status_total{status=...}  ← access.log（429 / 404，业务侧）
+  - name: grape-gateway
+    rules:
+      # 探测强度：扫描特征路径 5 分钟内被 444 直拦超过 200 次。
+      # 阈值口径：事故基线单 IP 37 秒 1,334 次（≈216/5m），一条正常爬虫/监控不会接近该量级。
+      # 排查：tail -n 500 /var/log/nginx/scanner.log 按 remote_addr 聚合；已装
+      # deploy/fail2ban/ 时由 jail grape-gateway-scan 自动封禁（20 次/60s）。
+      - alert: GrapeGatewayScannerBlockBurst
+        expr: sum(increase(nginx_scanner_blocks_total[5m])) > 200
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway blocked scanner-signature requests (>200 in 5m)"
+          description: "{{ $value }} requests hit scanner-signature rules and were closed with 444 in the last 5 minutes (incident baseline: 1,334 hits / 1,181 distinct paths in 37s from a single IP). These rows are written only to /var/log/nginx/scanner.log (never Loki). Aggregate by remote_addr, then ban the source (fail2ban jail grape-gateway-scan, or an emergency `iptables -I INPUT -s <ip> -j DROP`)."
+
+      # 限流触发：per-IP 20r/s + burst 40 nodelay 在 5 分钟内触发 100+ 次 429。
+      # 既可能是探测/爬取，也可能说明阈值对正常业务偏紧（SPA 首次加载并发静态请求）。
+      # 排查：Loki {job="nginx-access", status="429"} 看 path 分布；确定误伤后调
+      # deploy/nginx-grape*.conf 的 burst/rate 再 reload（不要直接改线上 conf.d）。
+      - alert: GrapeGatewayRateLimitedBurst
+        expr: sum(increase(nginx_gateway_status_total{status="429"}[5m])) > 100
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway per-IP rate limit triggered often (>100 in 5m)"
+          description: "{{ $value }} requests were rejected with 429 by the per-IP limit (20r/s, burst 40 nodelay) in the last 5 minutes. Check the path distribution in Loki: {job=\"nginx-access\", status=\"429\"} — many distinct paths from one IP means probing (ban it), while a tight cluster on /static/* means the burst is too small for the SPA and the template threshold needs tuning."
+
+      # 业务 404：网关 404 5 分钟内超过 300 次。
+      # 阈值口径：修复前 888/h（≈74/5m，其中 55% 是扫描探测）；探测特征路径如今在网关
+      # 即被 444 拦掉，故本指标只剩真实路由/前端资源缺失，300/5m ≈ 基线 4 倍即视为异常。
+      # 排查：Loki {job="nginx-access", status="404", path=~"/api/.*"} 看 path 分布。
+      - alert: GrapeGatewayBusinessNotFoundBurst
+        expr: sum(increase(nginx_gateway_status_total{status="404"}[5m])) > 300
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway business 404 burst (>300 in 5m)"
+          description: "{{ $value }} 404 responses in the last 5 minutes (pre-fix baseline ~888/h where 55% were scanner probes). Scanner-signature paths now get 444 at the edge and are excluded here, so this reflects real missing routes/assets or clients on a stale deployment. Check the path distribution in Loki: {job=\"nginx-access\", status=\"404\", path=~\"/api/.*\"}."

@@ -39,6 +39,33 @@ loki.process "nginx_502" {
     stage.regex {
       expression = "^(?P<remote_addr>\\S+) \\S+ \\S+ \\[(?P<time>[^\\]]+)\\] \\\"(?P<method>\\S+) (?P<path>\\S+)[^\\\"]*\\\" (?P<status>\\d{3}) (?P<bytes>\\S+)"
     }
+    // Issue #4181：status 单独先入 label——下面的状态码聚合计数要用它当选择子。
+    // （path 的入 label 挪到后面的独立 stage，理由见那段注释。）
+    stage.labels {
+      values = { status = "" }
+    }
+  }
+
+  // Issue #4181：网关状态码聚合计数（job/host/status 三个 label，基数可控）。
+  // 语义分流：444 = 扫描特征直拦（正常态下行只写 scanner.log，此处只作配置回退兜底计数）、
+  // 429 = per-IP 限速超限（对外可见，误伤复盘看 path 分布）、404 = 真实路由/前端资源缺失
+  // （本次事故里 55% 的探测 404 已被 444 拦掉，不再计入）。
+  // **故意排在 path 入 label 之前**：探测/404 长尾 path 一旦成为 Prometheus label，序列基数
+  // 会随扫描量爆炸（Issue #3969 复审 R8 同一教训）。
+  stage.match {
+    selector = "{job=\"nginx-access\", status=~\"404|429|444\"}"
+    stage.metrics {
+      metric.counter {
+        name        = "nginx_gateway_status_total"
+        description = "nginx gateway responses by status: 444 scanner-blocked / 429 rate-limited / 404 not-found"
+        match_all   = false
+        action      = "inc"
+      }
+    }
+  }
+
+  stage.match {
+    selector = "{job=\"nginx-access\"}"
     // Issue #3969 复审 R8：path 含 runtime_id/task_id 会让 Loki 流与 Prometheus label
     // 基数随业务量增长；入 label 前把 ids 归一为 <id>（如 runtimes/123/tags →
     // runtimes/<id>/tags），告警仍用 `/api/runtime/` 前缀匹配。
@@ -48,7 +75,7 @@ loki.process "nginx_502" {
       replace    = "${1}/<id>"
     }
     stage.labels {
-      values = { status = "", path = "" }
+      values = { path = "" }
     }
   }
 
@@ -85,6 +112,42 @@ loki.process "nginx_502" {
     }
   }
 }
+
+// ============ Issue #4181：扫描探测（444）独立采集 ============
+// nginx 网关对扫描特征路径 `return 444` 并且只写 /var/log/nginx/scanner.log
+// （见 deploy/nginx-grape*.conf 的 location @grape_scanner_block）：探测行不进
+// access.log，因此**不会**污染 {job="nginx-access", status="404"} 的计数、warn 通道与
+// 「网关 404」看板。
+// 这里单独采集 scanner.log **只为派生计数**（nginx_scanner_blocks_total：探测强度告警
+// 与封禁取证用），日志行本身 forward 到 loki.echo 丢弃 —— 探测流量不进 Loki 存储
+// （Issue #4181 验收：444 记录不落 Loki）。行内容仅出现在 alloy 自身 stdout。
+// 若改为 `loki.write.default.receiver`，则探测行会重新进入 Loki，等于放弃本条验收。
+local.file_match "nginx_scanner" {
+  path_targets = [
+    {__path__ = "/var/log/nginx/scanner.log", job = "nginx-scanner", host = sys.env("HOST_IP")},
+  ]
+}
+
+loki.source.file "nginx_scanner" {
+  targets    = local.file_match.nginx_scanner.targets
+  forward_to = [loki.process.nginx_scanner.receiver]
+}
+
+loki.process "nginx_scanner" {
+  forward_to = [loki.echo.scanner_sink.receiver]
+
+  stage.metrics {
+    metric.counter {
+      name        = "nginx_scanner_blocks_total"
+      description = "nginx gateway requests blocked by scanner-signature rules (status 444)"
+      match_all   = false
+      action      = "inc"
+    }
+  }
+}
+
+// 丢弃 sink：接收条目只打印到 stdout，不写 Loki。
+loki.echo "scanner_sink" {}
 
 loki.write "default" {
   endpoint {
