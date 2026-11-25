@@ -111,11 +111,18 @@ def _status(card_id):
     return (row[0] if row else "") or ""
 
 
-def _audit_rows(number=_NUM, repo=_REPO):
+def _audit_mark():
+    """本次决策前的审计水位（audit_logs 是跨用例累积的哈希链，只断言新增行）。"""
+    with db_lock:
+        row = db.cursor().execute("SELECT COALESCE(MAX(seq), 0) FROM audit_logs").fetchone()
+    return int(row[0] or 0)
+
+
+def _audit_rows(since=0, number=_NUM, repo=_REPO):
     with db_lock:
         rows = db.cursor().execute(
             "SELECT detail, created_at FROM audit_logs "
-            "WHERE event_type='issue_review_decided' ORDER BY seq").fetchall()
+            "WHERE event_type='issue_review_decided' AND seq > ? ORDER BY seq", (since,)).fetchall()
     out = []
     for detail, created_at in rows:
         try:
@@ -133,6 +140,7 @@ def test_takeover_review_pass_changes_status_and_audits():
     cid = _seed_issue()
     _seed_takeover()
     _set_user(_takeover_user())
+    mark = _audit_mark()
 
     r = client.post(f"/api/issues/{cid}/review-pass",
                     json={"target": "processing", "evidence": "本地 qa 复核通过"})
@@ -144,7 +152,7 @@ def test_takeover_review_pass_changes_status_and_audits():
     assert body["status"] == "processing"
     assert _status(cid) == "processing"
 
-    rows = _audit_rows()
+    rows = _audit_rows(mark)
     assert len(rows) == 1
     detail, created_at = rows[0]
     assert detail["decision"] == "pass"
@@ -162,6 +170,7 @@ def test_takeover_review_reject_changes_status_and_audits():
     cid = _seed_issue()
     _seed_takeover()
     _set_user(_takeover_user())
+    mark = _audit_mark()
 
     r = client.post(f"/api/issues/{cid}/review-reject",
                     json={"target": "awaiting_input", "reason": "需要补充验收证据"})
@@ -173,7 +182,7 @@ def test_takeover_review_reject_changes_status_and_audits():
     assert body["status"] == "awaiting_input"
     assert _status(cid) == "awaiting_input"
 
-    rows = _audit_rows()
+    rows = _audit_rows(mark)
     assert len(rows) == 1
     assert rows[0][0]["decision"] == "reject"
 
@@ -184,13 +193,14 @@ def test_takeover_cross_issue_forbidden():
     cid = _seed_issue()                      # 本 issue = #4359
     _seed_takeover(number=_OTHER_NUM)        # 接管会话绑定 #4399
     _set_user(_takeover_user())
+    mark = _audit_mark()
 
     r = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
 
     assert r.status_code == 403
     assert "仅限本 issue" in r.json()["detail"]["message"]
     assert _status(cid) == "pending_review"
-    assert _audit_rows() == []
+    assert _audit_rows(mark) == []
 
 
 def test_takeover_cross_repo_forbidden():
@@ -262,6 +272,7 @@ def test_takeover_repeat_pass_idempotent():
     cid = _seed_issue()
     _seed_takeover()
     _set_user(_takeover_user())
+    mark = _audit_mark()
 
     first = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
     second = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
@@ -274,7 +285,7 @@ def test_takeover_repeat_pass_idempotent():
     assert body["status"] == "processing"
     assert _status(cid) == "processing"
     # 两次决策都留痕，幂等那次标记 changed=false
-    assert [r[0]["changed"] for r in _audit_rows()] == [True, False]
+    assert [r[0]["changed"] for r in _audit_rows(mark)] == [True, False]
 
 
 # ───────── 7. tk_ 原路径不变 ─────────

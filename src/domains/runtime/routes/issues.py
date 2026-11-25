@@ -1939,22 +1939,69 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
 
     return {"ok": True, "issue_id": issue_card_id, "status": "awaiting_input", "changed": changed}
 
-def _session_devops_issue(issue_id: int, user: dict) -> dict:
-    """待审核系列端点通用鉴权：仅 tk_ 会话；agent_type∈(devops 白名单 ∪ issue 绑定场景节点集)（Issue #655）；
+_TAKEOVER_SESSION_KEY_PREFIX = "takeover:"
+
+
+def _takeover_review_context(user: dict) -> dict:
+    """解析 tko_ 接管会话，给出 review 决策的授权范围（Issue #4359）。
+
+    接管 token 是「人以 agent 身份在本地接力」的短期凭据（kind='takeover'，
+    session_key='takeover:<task_id>'）。review 决策只允许落在**自己那条、仍 active**
+    的接管会话上：会话缺失 / 已结束 / token 未携带接管会话标识一律 403（fail-closed）。
+    repo / issue 绑定由调用方与 issue 行比对（本函数只负责取会话事实）。
+    """
+    from src.kernel.session_manager import db_lock as _dl
+    _sk = str(user.get("session_key") or "")
+    if not _sk.startswith(_TAKEOVER_SESSION_KEY_PREFIX):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管 token 缺少接管会话标识，不能做 review 决策"})
+    _task_id = _sk[len(_TAKEOVER_SESSION_KEY_PREFIX):]
+    with _dl:
+        c = _rt_db.cursor()
+        c.execute("SELECT id, task_id, repo_key, issue_id, agent_type, status FROM takeover_sessions "
+                  "WHERE task_id=? ORDER BY created_at DESC LIMIT 1", (_task_id,))
+        _r = c.fetchone()
+    if not _r:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管会话不存在，review 决策被拒绝"})
+    if str(_r[5] or "") != "active":
+        # finish/abort 会立即吊销 token；这里按 DB 再校验一次会话生命周期（同 #3620 口径）。
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管会话已结束，review 决策被拒绝"})
+    return {"session_id": _r[0], "task_id": _r[1], "repo_key": _r[2] or "",
+            "issue_id": _r[3] or "", "agent_type": _r[4] or ""}
+
+
+def _session_devops_issue(issue_id: int, user: dict, *,
+                          allow_takeover_review: bool = False) -> dict:
+    """待审核系列端点通用鉴权：tk_ 会话；agent_type∈(devops 白名单 ∪ issue 绑定场景节点集)（Issue #655）；
     issue.repo_key==token.repo_key；返回 issue 行。
 
     Issue #672：双路径解析——内部主键 miss（404）或 scope 不匹配（403，GitCode number 撞上
     其它仓库的内部 id）时，把 issue_id 视作 GitCode number 在会话仓库作用域内二次解析；
     本地亦无行但远端（number+owner/repo）存在时建最小行（同步修复，覆盖存量缺行）。
+
+    Issue #4359（review_decide，方案 A）：**仅 review-pass / review-reject 两端点**
+    （`allow_takeover_review=True`）额外接受接管 token（tko_），最小权限——
+    ① 只放行该 token 自己那条接管会话（仍 active，随任务生命周期）；
+    ② 只放行本仓库 + 本 issue（跨仓/跨 issue → 403）；
+    ③ pending-review / awaiting-input 等其余 session-only 端点仍只认 tk_（不扩权）。
+    tk_ 原判定与返回保持不变。
     """
-    from src.kernel.session_manager import db as _db, db_lock as _dl
-    from src.kernel.repo_key import to_repo_key, parse_repo_key
-    if user.get("auth_type") != "session_token":
+    from src.kernel.session_manager import db_lock as _dl
+    from src.kernel.repo_key import to_repo_key
+    _auth = str(user.get("auth_type") or "")
+    _tko: dict | None = None
+    if _auth == "takeover" and allow_takeover_review:
+        _tko = _takeover_review_context(user)
+    elif _auth != "session_token":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）可调用（Agent 执行期）"})
     _agent = user.get("agent_type") or ""
     if _agent not in _DEV_OPS_AGENTS:
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"agent_type={_agent} 不在本接口范围（devops agent）"})
     _repo = user.get("repo_key") or ""
+    if not _repo and _tko is not None:
+        _repo = _tko.get("repo_key") or ""
     if not _repo:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 缺少仓库作用域"})
     with _dl:
@@ -1963,11 +2010,24 @@ def _session_devops_issue(issue_id: int, user: dict) -> dict:
         _r = c.fetchone()
     if not _r:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
-    from src.kernel.repo_key import to_repo_key
     if _r[1] and to_repo_key(_r[1]) != to_repo_key(_repo):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
-    return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2], "assignee": _r[3] or "",
-            "user_id": _r[4] or 0, "title": _r[5] or "", "status": _r[6] or ""}
+    if _tko is not None:
+        # 接管会话自身也必须落在同一仓库（token 作用域与会话事实双向一致才放行）
+        if to_repo_key(_tko.get("repo_key") or "") != to_repo_key(_r[1] or _repo):
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配（接管会话）"})
+        _tko_issue = str(_tko.get("issue_id") or "").lstrip("#").strip()
+        _row_issue = str(_r[2] if _r[2] is not None else "").lstrip("#").strip()
+        if not _tko_issue or _tko_issue != _row_issue:
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": f"该接管 token 仅限本 issue（#{_tko_issue or '?'}），不能操作 #{_row_issue or '?'}"})
+    _it = {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2], "assignee": _r[3] or "",
+           "user_id": _r[4] or 0, "title": _r[5] or "", "status": _r[6] or "",
+           "auth_type": _auth}
+    if _tko is not None:
+        _it["takeover"] = _tko
+    return _it
 
 # ===== Issue #2695（#2695 移植）：pending-review 的 issue_id 前置校验（空/非法 → 400，不再误导性 405/422）=====
 
@@ -2075,14 +2135,49 @@ def _review_outcome(_out: str) -> tuple:
         return "noop", _reason
     return _out, ""
 
+
+def _audit_review_decision(it: dict, user: dict, decision: str, target: str,
+                           result: str, changed: bool) -> None:
+    """review 决策审计留痕（Issue #4359）：谁 / 何时（audit_logs.created_at）/ 哪个 issue / pass|reject。
+
+    接管 token（tko_）的决策必须可查；审计写失败只告警，不回滚已真实落地的状态
+    （与 issue_terminal_disposition 同口径）。
+    """
+    try:
+        from src.domains.mgmt.public import log_audit
+        _tko = it.get("takeover") or {}
+        log_audit("issue_review_decided",
+                  user_id=user.get("id", 0) or 0,
+                  operator_id=user.get("id", 0) or 0,
+                  detail={"repo_key": it.get("repo_key") or "",
+                          "issue_id": it.get("id"),
+                          "issue_number": it.get("issue_number"),
+                          "decision": decision,
+                          "target": target,
+                          "result": result,
+                          "changed": bool(changed),
+                          "auth_type": it.get("auth_type") or "",
+                          "username": user.get("username") or "",
+                          "task_id": _tko.get("task_id") or "",
+                          "takeover_session_id": _tko.get("session_id") or ""})
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断审核决策
+        log.warning(f"[review-decide] audit failed #{it.get('issue_number')}: {e}")
+
+
 @router.post("/{issue_id}/review-pass", operation_id="issues_review-pass",
              summary="Agent decides review passed",
-             description="Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。")
+             description="Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律拒绝（需求完成只能由人工 confirm-done；tk_ 400、接管 token 403）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。凭证：tk_（devops agent）或 tko_（接管会话，Issue #4359：仅自己那条仍 active 的会话、仅本仓库+本 issue、仅 pass/reject），仓库作用域匹配。")
 async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
                             user: dict = Depends(get_current_user_or_api_key)):
-    it = _session_devops_issue(issue_id, user)
+    it = _session_devops_issue(issue_id, user, allow_takeover_review=True)
     if str(body.target or "").strip().lower() == "done":
-        # 人工闸：agent 没有终态通道，完成只能由人在平台上确认
+        # 人工闸：agent 没有终态通道，完成只能由人在平台上确认。
+        # Issue #4359：接管 token（tko_）只承接 pass/reject，越界调 done 按能力边界 403。
+        if str(user.get("auth_type") or "") == "takeover":
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": "接管 token（tko_）只能 review-pass/review-reject，不能把需求置为完成；完成仍需人工 confirm-done",
+                "reason": "agent_finalize_forbidden"})
         raise HTTPException(status_code=400, detail={
             "code": 400,
             "message": "agent 不能直接完成需求（target=done 已禁用）；请调用 review-pass target=processing 让需求进入 pending_review，由人工确认完成",
@@ -2092,21 +2187,25 @@ async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
                         pr_number=body.pr_number or 0)
     _result, _reason = _review_outcome(_out)
     _st = _read_issue_status(it["repo_key"], it["issue_number"]) or it["status"]
+    _changed = _result != "noop"
+    _audit_review_decision(it, user, "pass", body.target or "processing", _result, _changed)
     return {"ok": True, "issue_id": it["id"], "status": _st,
-            "changed": _result != "noop", "result": _result, "reason": _reason}
+            "changed": _changed, "result": _result, "reason": _reason}
 
 @router.post("/{issue_id}/review-reject", operation_id="issues_review-reject",
              summary="Agent decides review rejected",
-             description="Agent 判定用户未通过审核：仅 pending_review → processing（打回）或 awaiting_input（转澄清）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review）。noop 排查：`grape issues detail --json-out` 查看 issue_task_status。Session-only (tk_)，repo 匹配，devops agent。")
+             description="Agent 判定用户未通过审核：仅 pending_review → processing（打回）或 awaiting_input（转澄清）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review）。noop 排查：`grape issues detail --json-out` 查看 issue_task_status。凭证：tk_（devops agent）或 tko_（接管会话，Issue #4359：仅自己那条仍 active 的会话、仅本仓库+本 issue、仅 pass/reject），仓库作用域匹配。")
 async def issue_review_reject(issue_id: int, body: _ReviewRejectBody,
                               user: dict = Depends(get_current_user_or_api_key)):
-    it = _session_devops_issue(issue_id, user)
+    it = _session_devops_issue(issue_id, user, allow_takeover_review=True)
     _out = _review_reject(it["repo_key"], it["issue_number"],
                           target=body.target or "processing", reason=body.reason or "")
     _result, _reason = _review_outcome(_out)
     _st = _read_issue_status(it["repo_key"], it["issue_number"]) or it["status"]
+    _changed = _result != "noop"
+    _audit_review_decision(it, user, "reject", body.target or "processing", _result, _changed)
     return {"ok": True, "issue_id": it["id"], "status": _st,
-            "changed": _result != "noop", "result": _result, "reason": _reason}
+            "changed": _changed, "result": _result, "reason": _reason}
 
 class _IssueClarifyBody(BaseModel):
     message: str = ""

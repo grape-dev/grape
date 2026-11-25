@@ -475,13 +475,14 @@ Issue 对象字段：
 
 | 项 | 值 |
 |----|-----|
-| scope | **session_only**（`tk_`；devops agent） |
-| Body | `{"target":"processing"\|"done", "evidence":"用户确认引用"}` |
-| 出参 | `{"ok": true, "issue_id": 217, "status": "completed"\|"processing", "result": "passed_done"\|"passed_processing"\|"noop"}` |
-| 返回 | 200；403 鉴权；404 |
+| scope | **session_only**（`tk_` devops agent，或 `tko_` 接管会话 — Issue #4359） |
+| Body | `{"target":"processing", "evidence":"用户确认引用"}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "processing"\|"pending_review", "changed": true\|false, "result": "passed_processing"\|"pending_review"\|"noop", "reason": ""}` |
+| 返回 | 200；400（`target=done`，tk_）；403 鉴权/越权；404 |
 
-> 仅 `pending_review` 可退出；`target=processing` → 继续流水线；`target=done` → `completed` + `stage=done`（合入/收尾）。幂等。
-> 归一兜底：`target=processing` 但当前 `stage` 已是流水线末节点（`next=done`）时，无下游可续 → 自动按 `done` 处理（`completed` + `stage=done`）。`target=done` 在**末节点**且 `status` 为 `active/processing/awaiting_input`（CLI 流水线可能从未进入待审核）时同样放行 `completed`+`stage=done`；非末节点仍仅 `pending_review` 可退出。`review-reject` 的 `processing`（打回继续改）不归一。
+> 人工闸：`target=done` 一律不可由 agent 落终态——`tk_` 返回 400、`tko_` 返回 403（`reason=agent_finalize_forbidden`），需求完成只走人工 `confirm-done`。
+> 仅 `pending_review` 可退出；`target=processing` → 继续流水线；当前 `stage` 已是流水线末节点（`next=done`）时无下游可续 → 归一为 `pending_review`（等人工确认，不写 `completed`）。幂等（重复调用 200 + `changed:false` + `reason:already_target`）。
+> **`tko_`（Issue #4359，review_decide）**：仅放行该 token 自己那条**仍 active**的接管会话，且限定**本仓库 + 本 issue**；跨仓/跨 issue/会话已结束 → 403。只承接 pass/reject，`pending-review` 等其余 session-only 端点仍只认 `tk_`。每次决策写入审计 `issue_review_decided`（谁/何时/哪个 issue/pass|reject）。
 
 ### POST /api/issues/{issue_id}/review-reject — Agent 判定审核未通过
 
@@ -489,12 +490,13 @@ Issue 对象字段：
 
 | 项 | 值 |
 |----|-----|
-| scope | **session_only**（`tk_`；devops agent） |
+| scope | **session_only**（`tk_` devops agent，或 `tko_` 接管会话 — Issue #4359） |
 | Body | `{"target":"processing"\|"awaiting_input", "reason":"打回原因"}` |
-| 出参 | `{"ok": true, "issue_id": 217, "status": "processing"\|"awaiting_input", "result": "rejected_processing"\|"rejected_awaiting_input"\|"noop"}` |
-| 返回 | 200；403 鉴权；404 |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "processing"\|"awaiting_input", "changed": true\|false, "result": "rejected_processing"\|"rejected_awaiting_input"\|"noop"}` |
+| 返回 | 200；403 鉴权/越权；404 |
 
 > 仅 `pending_review` 可退出；默认 `processing`（打回继续改）；`awaiting_input`（转澄清）。幂等。
+> `tko_` 的授权范围与 `review-pass` 相同（仅本仓+本 issue、仅自己那条 active 接管会话、仅 pass/reject）；每次决策写入审计 `issue_review_decided`。
 
 ### POST /api/issues/{issue_id}/attachments — 上传附件
 

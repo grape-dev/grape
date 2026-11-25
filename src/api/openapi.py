@@ -95,6 +95,8 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     # Agent 执行期动作（tasks.py / issues.py，体内 _require_session_repo_token / auth_type 强制 session）
     "tasks_current", "tasks_notify",
     # awaiting-input / pending-review 归属 issues（等用户双态），session_only 显式登记
+    # review-pass / review-reject（Issue #4359）：session 族 = tk_ ∪ 接管 tko_（仅本仓+本 issue、
+    # 仅 pass/reject），与 git-repo 传输端点同口径（#3620 先例）；用户级 grape_/JWT 仍 403。
     "issues_awaiting-input", "issues_pending-review", "issues_review-pass", "issues_review-reject",
 })
 
