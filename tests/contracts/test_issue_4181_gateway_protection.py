@@ -133,6 +133,38 @@ def _hits(conf, sample):
     return False
 
 
+def _alloy_blocks(conf, header):
+    """按花括号配平截取 alloy 里所有 `header { ... }` 块（同名块可能有多个）。"""
+    out, idx = [], 0
+    while True:
+        start = conf.find(header, idx)
+        if start < 0:
+            return out
+        open_brace = conf.index("{", start)
+        depth = 0
+        for pos in range(open_brace, len(conf)):
+            if conf[pos] == "{":
+                depth += 1
+            elif conf[pos] == "}":
+                depth -= 1
+                if depth == 0:
+                    out.append(conf[start:pos + 1])
+                    idx = pos + 1
+                    break
+        else:
+            return out
+
+
+_ALLOY_BIN = os.environ.get("ALLOY_BIN") or shutil.which("alloy") or ""
+
+
+def _http_get(url, timeout=5):
+    import urllib.request
+
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
 # --------------------------------------------------------------------------- 模板契约
 
 @pytest.mark.parametrize("rel", TEMPLATES)
@@ -412,6 +444,130 @@ class TestAlloyPipeline:
         assert "nginx_upstream_requests_total" in conf
         assert '"127.0.0.1:12345"' in conf
 
+    def test_counters_without_source_must_match_all(self):
+        """无 `source` 的 metric.counter 必须 `match_all = true`，否则指标永不创建。
+
+        alloy/loki 的 `metric.counter` 在 `match_all = false` 时不是「统计到达该 stage 的
+        日志」，而是到 extracted map 里取 `source`（未设时缺省 = 指标名）；日志行里没有
+        同名 extracted 键 → 该 counter 一条序列都不产生（`stages/metric.go`）。本 PR 新增
+        的两条 counter 与 #3969 / #4081 既有的两条同因失效，告警因此成为死指标
+        （Issue #4181 复审 Required）。
+        """
+        conf = _read("deploy/alloy-config.alloy")
+        counters = _alloy_blocks(conf, "metric.counter")
+        assert len(counters) >= 4, f"应至少 4 个 counter，实际 {len(counters)}"
+        unfiltered, bad = [], []
+        for block in counters:
+            code = re.sub(r"//[^\n]*", "", block)  # 去掉注释，避免注释里的字样干扰
+            name_m = re.search(r'name\s*=\s*"([^"]+)"', code)
+            assert name_m, f"counter 缺 name：{block[:80]}"
+            name = name_m.group(1)
+            if re.search(r"^\s*source\s*=", code, re.M):
+                continue  # 有 source 时才允许 match_all = false（按 extracted 键取值）
+            unfiltered.append(name)
+            m = re.search(r"^\s*match_all\s*=\s*(\w+)", code, re.M)
+            if not m or m.group(1) != "true":
+                bad.append(f"{name}={m.group(1) if m else 'unset'}")
+        assert unfiltered, "本配置的 counter 都不带 source，断言面不应为空"
+        assert not bad, (
+            "metric.counter 无 source 却未 match_all = true，指标永不创建（告警无数据）："
+            + ", ".join(bad)
+        )
+
+
+@pytest.mark.skipif(not _ALLOY_BIN, reason="本机无 alloy 二进制（可用 ALLOY_BIN 指定）")
+def test_live_alloy_counters_are_created_and_selector_still_filters():
+    """真跑 deploy/alloy-config.alloy 的日志→指标链路：counter 必须出现序列并自增。
+
+    直接用仓库里的真实配置（不另写副本，避免转义/结构失真），只做三处部署期无害替换：
+    去掉 Prometheus/Tempo 段（不需要后端）、Loki sink 换成本地 `loki.echo`（不写存储）、
+    日志路径指向临时目录。断言面 = 本 PR 新增的两条 counter 是否被创建，以及
+    `{status=~"404|429|444"}` 选择子是否仍把 200 行排除（match_all = true 不等于全量统计）。
+    """
+    conf = _read("deploy/alloy-config.alloy")
+    conf = conf.split("// ============ 指标采集 → Prometheus ============", 1)[0]
+    workdir = tempfile.mkdtemp(prefix="alloy-4181-")
+    access = os.path.join(workdir, "access.log")
+    scanner = os.path.join(workdir, "scanner.log")
+    for p in (access, scanner):
+        open(p, "w").close()
+    conf = conf.replace("/var/log/nginx/access.log", access)
+    conf = conf.replace("/var/log/nginx/scanner.log", scanner)
+    conf = conf.replace("forward_to = [loki.write.default.receiver]",
+                        "forward_to = [loki.echo.scanner_sink.receiver]")
+    cfg_path = os.path.join(workdir, "config.alloy")
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        fh.write(conf)
+
+    metrics_port = _free_port()
+    env = dict(os.environ, HOST_IP="127.0.0.1")
+    alloy_log = os.path.join(workdir, "alloy.log")
+    log_fh = open(alloy_log, "w+", encoding="utf-8")
+    proc = subprocess.Popen(
+        [_ALLOY_BIN, "run", cfg_path,
+         "--server.http.listen-addr", f"127.0.0.1:{metrics_port}",
+         "--storage.path", os.path.join(workdir, "data")],
+        stdout=log_fh, stderr=subprocess.STDOUT, text=True, env=env,
+    )
+
+    def _alloy_log_tail():
+        log_fh.flush()
+        log_fh.seek(0)
+        return log_fh.read()[-3000:]
+
+    access_lines = [
+        '1.2.3.4 - - [24/Nov/2026:10:59:54 +0800] "GET /wls-wsat/x HTTP/1.1" 444 0 "-" "M"',
+        '1.2.3.4 - - [24/Nov/2026:10:59:55 +0800] "GET /api/issues/1 HTTP/1.1" 200 8412 "-" "M"',
+        '1.2.3.4 - - [24/Nov/2026:10:59:56 +0800] "GET /api/issues/1 HTTP/1.1" 429 157 "-" "M"',
+    ]
+    scanner_lines = [
+        '1.2.3.4 - - [24/Nov/2026:10:59:54 +0800] "GET /jmx-console/HtmlAdaptor HTTP/1.1" 444 0 "-" "M"',
+    ]
+    text = ""
+    try:
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                pytest.fail(f"alloy 退出：{_alloy_log_tail()}")
+            with open(access, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(access_lines) + "\n")
+            with open(scanner, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(scanner_lines) + "\n")
+            time.sleep(2)
+            try:
+                text = _http_get(f"http://127.0.0.1:{metrics_port}/metrics")
+            except OSError:
+                continue
+            if ("nginx_gateway_status_total" in text
+                    and "nginx_scanner_blocks_total" in text):
+                break
+        assert "nginx_gateway_status_total" in text, (
+            "nginx_gateway_status_total 未被创建（match_all=false → 取不到 source 即不计数）："
+            + text[-2000:]
+        )
+        assert "nginx_scanner_blocks_total" in text, (
+            "nginx_scanner_blocks_total 未被创建（match_all=false → 取不到 source 即不计数）："
+            + text[-2000:]
+        )
+        series = re.findall(r'nginx_gateway_status_total\{([^}]*)\}\s+([\d.]+)', text)
+        assert series, "counter 创建了但没有 label 序列：" + text[-2000:]
+        statuses = set()
+        for label_blob, _ in series:
+            m = re.search(r'status="([^"]*)"', label_blob)
+            if m:
+                statuses.add(m.group(1))
+        assert {"444", "429"} <= statuses, f"444/429 未计数：{series}"
+        assert "200" not in statuses, f"200 行被误计入 status 选择子：{series}"
+        assert sum(float(v) for _, v in series) >= 2, f"计数未自增：{series}"
+        scan_series = re.findall(r"nginx_scanner_blocks_total(?:\{[^}]*\})?\s+([\d.]+)", text)
+        assert scan_series and sum(float(v) for v in scan_series) >= 1, (
+            "scanner 计数未自增：" + text[-2000:]
+        )
+    finally:
+        proc.kill()
+        proc.wait(timeout=15)
+        log_fh.close()
+        shutil.rmtree(workdir, ignore_errors=True)
 
 class TestAlertRules:
     def _rule(self, name):

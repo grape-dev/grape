@@ -58,7 +58,10 @@ loki.process "nginx_502" {
       metric.counter {
         name        = "nginx_gateway_status_total"
         description = "nginx gateway responses by status: 444 scanner-blocked / 429 rate-limited / 404 not-found"
-        match_all   = false
+        // 必须 match_all = true：match_all = false 时 alloy 到 extracted map 里取 `source`
+        // （缺省 = 指标名），本行为无同名 extracted 键 → 永不计数、指标不创建（Issue #4181 复审 Required）。
+        // 状态维度的选择子已由上一条 stage.match / 行内 status label 完成，这里不需要再按 source 过滤。
+        match_all   = true
         action      = "inc"
       }
     }
@@ -91,7 +94,8 @@ loki.process "nginx_502" {
       metric.counter {
         name        = "nginx_upstream_requests_total"
         description = "nginx requests to worker runtime control plane and plugin-agent endpoints"
-        match_all   = false
+        // 同上：无 `source` 时必须 match_all = true，否则指标永不创建（#4081 死指标修复）。
+        match_all   = true
         action      = "inc"
       }
     }
@@ -106,7 +110,8 @@ loki.process "nginx_502" {
       metric.counter {
         name        = "nginx_upstream_502_total"
         description = "nginx 502 responses (upstream refused/unavailable)"
-        match_all   = false
+        // 同上：无 `source` 时必须 match_all = true，否则指标永不创建（#3969 死指标修复）。
+        match_all   = true
         action      = "inc"
       }
     }
@@ -140,7 +145,8 @@ loki.process "nginx_scanner" {
     metric.counter {
       name        = "nginx_scanner_blocks_total"
       description = "nginx gateway requests blocked by scanner-signature rules (status 444)"
-      match_all   = false
+      // 同上：无 `source` 时必须 match_all = true，否则 scanner 计数永不创建。
+      match_all   = true
       action      = "inc"
     }
   }

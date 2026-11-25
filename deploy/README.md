@@ -444,6 +444,13 @@ sum by (path) (count_over_time({job="nginx-access", status="429"}[5m]))
 探测行本身**不在 Loki**（只写 `scanner.log`），要看原始证据：`sudo tail -n 500 /var/log/nginx/scanner.log`
 按 `remote_addr` 聚合。
 
+> ⚠️ **改 `deploy/alloy-config.alloy` 的 `metric.counter` 时注意**：不写 `source` 就必须写
+> `match_all = true`。`match_all = false` 时 alloy 不是「统计到达该 stage 的日志」，而是到
+> extracted map 里取 `source`（缺省 = 指标名），取不到就一条序列都不产生 → 指标不创建、
+> 上面的告警永远无数据（`/metrics` 里 grep 不到该名字）。过滤条件交给外层 `stage.match`
+> 选择子，`match_all = true` 不会让未匹配的日志被计入。契约看护：
+> `tests/contracts/test_issue_4181_gateway_protection.py::TestAlloyPipeline::test_counters_without_source_must_match_all`。
+
 ### 自动封禁（fail2ban 模板，运维执行）
 
 `deploy/fail2ban/` 提供 filter + jail + 安装验证文档：`grape-gateway-scan`（读 `scanner.log`，
