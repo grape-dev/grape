@@ -466,3 +466,12 @@ jobs:
           python -m pytest -q tests/mgmt/test_issue_4355_patrol_keyset_cursor.py \
                             tests/mgmt/test_issue_4355_patrol_scan_batch.py \
                             tests/mgmt/test_issue_3813_patrol_scan_cost.py
+      - name: QA delivery env contract + import gate regression (issue #4423)
+        # Issue #4423：`_build_qa_delivery_env` 此前全仓不存在，direct 路径在函数体 try 里
+        # import 它 → 100% ImportError 被 `except Exception` 吞成一条 WARNING，四键从未注入、
+        # 交付基线门禁只剩 no_delivery_sha 的 degraded 分支。`make lint` 只跑 AST 门禁、
+        # 不跑用例，因此「四键齐全 / 两路径同源 / 读写对称 / 任务级降级留痕」与「try 包裹的
+        # src.* 导入同样校验符号」两条不变量必须在这里显式登记，否则改坏也不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_qa_delivery_env_contract.py \
+                            tests/test_import_symbol_integrity.py
