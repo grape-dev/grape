@@ -1,5 +1,5 @@
 """Webhook & A2A 端点 — 集成事件管道"""
-import json, os, time
+import json, os, re, time
 from typing import Optional
 from fastapi import APIRouter, Request, HTTPException, Depends
 from fastapi.responses import JSONResponse
@@ -60,22 +60,28 @@ _REPO_DELETE_EVENT_HEADERS = {
 _REPO_DELETE_ACTION_EVENTS = {"delete", "deleted", "destroyed"}
 
 
-def _expected_webhook_token(repo: str, provider: str) -> str:
-    """webhook 校验的预期 token（四进程/分域库兼容读法）。
+def _webhook_config(repo: str, provider: str) -> dict:
+    """webhook 验签配置：预期 `webhook_token` + 平台记录的 `webhook_id`，单次读。
 
     Issue #699 四进程拆分遗留（yaw 实弹 2026-11-13 发现）：webhook 端点挂载在
     event 进程（连 runtime 库），而 managed_repos / grape_t_repo_credentials 是
     mgmt 域表——直查本地库在分域库形态下 1146 → 误判 unmanaged 404。改走 GSB
     服务总线（get_service("mgmt").get_repo_webhook_config）：单机=LocalProvider
     行为与直查完全一致；集群+remote=内部 API 跨进程读 mgmt 库。
+
+    Issue #3906 复审 Optional：拒绝日志需要 token 与 hook id 两项，此前分两次读
+    （期望 token 一次、`managed_hook` 一次，每次内含 `SELECT *`）。陈旧 hook 风暴下
+    一轮两次同步读落 async 路由，现统一从这一次读里取，读次数 2 → 1。
+    读失败（GSB 抖动 / 旧库无该列）返回空 dict，调用方各自降级（token 空 → unmanaged，
+    hook id 空 → `absent`），不影响拒绝语义。
     """
     try:
         from src.kernel.gsb.provider import get_service
-        cfg = get_service("mgmt").get_repo_webhook_config(f"{provider}:{repo}") or {}
-        return str(cfg.get("webhook_token") or "")
+        cfg = get_service("mgmt").get_repo_webhook_config(f"{provider}:{repo}")
+        return cfg if isinstance(cfg, dict) else {}
     except Exception as e:
-        log.warning(f"webhook expected-token lookup via GSB failed (repo={repo}): {e}")
-        return ""
+        log.warning(f"webhook config lookup via GSB failed (repo={repo}): {e}")
+        return {}
 
 
 def _webhook_web_url(payload: dict) -> str:
@@ -196,42 +202,83 @@ def _header_get(headers, name: str) -> str:
     return ""
 
 
+_HOOK_ID_UNSAFE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _clean_hook_id(value) -> str:
+    """hook id 落日志前过滤控制字符/换行（payload 可被外部构造，防 Loki 行注入）。"""
+    return _HOOK_ID_UNSAFE.sub("", str(value or ""))[:64]
+
+
 def _webhook_hook_id(headers, payload: dict | None = None) -> str:
     """拒绝日志用 hook id：请求头优先 → payload（hook_id / hook.id）兜底 → ``absent``。
 
     Issue #3906：拒绝日志此前只有 repo 与 token 指纹。指纹能区分「两个不同的 token」，
-    但运维还要知道**该保留哪一条 hook**——配合 `_managed_hook_id()` 输出的平台记录
-    id（`managed_hook=<id>`），一眼即可判断「哪条是平台建的、另一条该删」。
+    但运维还要知道**该保留哪一条 hook**——配合 `managed_hook=` 输出的平台记录
+    id（`managed_repos.webhook_id`），一眼即可判断「哪条是平台建的、另一条该删」。
     """
     for name in _HOOK_ID_HEADERS:
         v = _header_get(headers, name).strip()
         if v:
-            return f"header:{v[:64]}"
+            return f"header:{_clean_hook_id(v)}"
     if isinstance(payload, dict):
         for key in ("hook_id", "hookId"):
             v = payload.get(key)
             if v:
-                return f"payload:{str(v)[:64]}"
+                return f"payload:{_clean_hook_id(v)}"
         hook = payload.get("hook")
         if isinstance(hook, dict):
             for key in ("id", "hook_id"):
                 if hook.get(key):
-                    return f"payload:{str(hook.get(key))[:64]}"
+                    return f"payload:{_clean_hook_id(hook.get(key))}"
     return "absent"
 
 
-def _managed_hook_id(repo: str, provider: str) -> str:
-    """平台侧记录的 hook id（`managed_repos.webhook_id`）；读不到 → ``absent``。
-
-    只用于日志诊断，取不到（GSB 抖动 / 旧库无该列）不影响拒绝语义。
-    """
+def _hook_id_label(cfg) -> str:
+    """配置里的平台 hook id → 日志字段值（缺失/脏值 → ``absent``，绝不抛）。"""
     try:
-        from src.kernel.gsb.provider import get_service
-        cfg = get_service("mgmt").get_repo_webhook_config(f"{provider}:{repo}") or {}
-        hid = cfg.get("webhook_id")
+        hid = (cfg or {}).get("webhook_id")
         return str(int(hid)) if hid else "absent"
-    except Exception:
+    except (TypeError, ValueError, AttributeError):
         return "absent"
+
+
+# 明文 token 比对头（token_compare 卡的真实凭据头名）与 HMAC 签名头；
+# 用于把方言的 `signature mismatch` 归到 card 决定的 reason（Issue #3906 复审）。
+_TOKEN_COMPARE_HEADERS = ("x-gitcode-token", "x-gitee-token", "x-gitee-signature",
+                          "x-gitlab-token", "x-github-token")
+_HMAC_SIGNATURE_HEADERS = ("x-hub-signature-256", "x-hub-signature")
+
+
+def _verify_reject_reason(provider: str, reason: str, headers) -> str:
+    """把方言验签失败的 reason 归到指标枚举（Issue #3906 复审 Required）。
+
+    归因由平台卡的 `webhook_verify` 决定，不再按「reason 文案里有没有 signature」猜——
+    Gitee 卡是 `token_compare`（明文密码比对，dialects.GiteeDialect 失败文案也叫
+    "signature mismatch"），旧写法把它记成 `signature_mismatch`，值班会去查 HMAC，
+    与本单「按 reason 分派」的目标相悖。
+
+    - 缺凭据（方言 `missing*`）→ `missing_credentials`；
+    - 卡 = `token_compare` 且请求带了 token 头 → `token_mismatch`（陈旧/不一致的 hook）；
+    - 卡 = `token_compare` 但请求只带 HMAC 签名头（Gitee `X-Hub-Signature-256`）
+      → `signature_mismatch`（真 HMAC 校验，不能记成 token）；
+    - 其余（卡 = `hmac` / 卡未知）→ `signature_mismatch`。
+    """
+    if "missing" in str(reason):
+        return "missing_credentials"
+    verify = ""
+    try:
+        from src.domains.runtime.vcs.platform_card import get_platform_card
+        verify = str(getattr(get_platform_card(provider), "webhook_verify", "") or "")
+    except Exception:
+        verify = ""
+    if verify == "token_compare":
+        if any(_header_get(headers, h) for h in _TOKEN_COMPARE_HEADERS):
+            return "token_mismatch"
+        if any(_header_get(headers, h) for h in _HMAC_SIGNATURE_HEADERS):
+            return "signature_mismatch"
+        return "token_mismatch"
+    return "signature_mismatch"
 
 
 def _is_repo_delete_event(event_header: str, payload: dict) -> bool:
@@ -1295,7 +1342,9 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
     # 2. 用 repo 查 managed_repos 的预期 token
     # 扫雷⑦（中危④）：显式传 provider——跨平台同名仓不互串预期 token
     # Issue #699 四进程：经 GSB 读 mgmt 域（event 进程本地库无 managed_repos）
-    expected = _expected_webhook_token(repo, "gitcode")
+    # Issue #3906 复审：这里只读一次，token 与平台 hook id 同取，拒绝分支不再二次读。
+    _wh_cfg = _webhook_config(repo, "gitcode")
+    expected = str(_wh_cfg.get("webhook_token") or "")
     log.info(f"Webhook: expected_token={'found' if expected else 'none (unmanaged repo)'}")
 
     # 3. 未托管仓库拒绝：不在 managed_repos 的仓库不接收事件（防止幽灵 webhook / 无主事件 / 绕过校验）
@@ -1325,7 +1374,7 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
                     f"expected_fp={_token_fingerprint(expected)} "
                     f"reason={_reason} "
                     f"hook={_webhook_hook_id(request.headers, payload)} "
-                    f"managed_hook={_managed_hook_id(repo, 'gitcode')} "
+                    f"managed_hook={_hook_id_label(_wh_cfg)} "
                     f"ip={client_host} xff={xff or 'none'}")
         _record_webhook_reject(repo, "gitcode", event_header, client_host, token, expected)
         _webhook_metrics.record_reject("gitcode", "token_mismatch")
@@ -1419,8 +1468,9 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
     log.info(f"GitHub Webhook: extracted repo={repo}, event={event_header}")
     _webhook_metrics.record_delivery("github")
 
-    # Issue #699 四进程：经 GSB 读 mgmt 域
-    expected = _expected_webhook_token(repo, "github")
+    # Issue #699 四进程：经 GSB 读 mgmt 域；Issue #3906 复审：一次读拿 token + hook id
+    _wh_cfg = _webhook_config(repo, "github")
+    expected = str(_wh_cfg.get("webhook_token") or "")
 
     if not expected:
         # Issue #3750：404 与 403 同口径带 event/ip（request 传入后本入口同样有来源 IP）
@@ -1464,7 +1514,7 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
                         f"expected_fp={_token_fingerprint(expected)} "
                         f"reason={_reason} "
                         f"hook={_webhook_hook_id(headers)} "
-                        f"managed_hook={_managed_hook_id(repo, 'github')} "
+                        f"managed_hook={_hook_id_label(_wh_cfg)} "
                         f"ip={client_host} xff={xff or 'none'}")
             _record_webhook_reject(repo, "github", event_header, client_host,
                                    token_header, expected)
@@ -3978,7 +4028,9 @@ async def generic_vcs_webhook(provider: str, request: Request):
     # 未托管仓库拒绝（与 gitcode 端点同语义：防幽灵 webhook）
     # 扫雷⑦（中危④）：显式传 provider——跨平台同名仓不互串预期 token
     # Issue #699 四进程：经 GSB 读 mgmt 域
-    expected = _expected_webhook_token(repo, str(provider or "").lower())
+    # Issue #3906 复审：一次读拿 token + hook id（拒绝分支不再二次读）
+    _wh_cfg = _webhook_config(repo, str(provider or "").lower())
+    expected = str(_wh_cfg.get("webhook_token") or "")
     _webhook_metrics.record_delivery(str(provider or "").lower())
     if not expected:
         # Issue #3750：unmanaged 拒绝补齐 event/来源 IP（与专用端点同口径）
@@ -3995,12 +4047,14 @@ async def generic_vcs_webhook(provider: str, request: Request):
     # 多余的封闭点（第 5 平台新头名被它截断）；透传不改变方言行为（特征测试锁）。
     ok, reason = backend.verify(headers, body, expected)
     if not ok:
+        # Issue #3906 复审 Required：reason 由平台卡 `webhook_verify` 决定——
+        # Gitee/GitLab 是明文 token 比对（卡 token_compare），方言失败文案也叫
+        # "signature mismatch"，旧写法一律记 signature_mismatch，值班被派去查 HMAC。
+        _reject_reason = _verify_reject_reason(str(provider or "").lower(), reason, headers)
         log.warning(f"generic webhook rejected: {reason} provider={provider} repo={repo} "
-                    f"hook={_webhook_hook_id(headers)}")
-        # Issue #3906：方言 reason 归到枚举（missing* → missing_credentials，其余验签失败 → signature_mismatch）
-        _webhook_metrics.record_reject(
-            str(provider or "").lower(),
-            "missing_credentials" if "missing" in str(reason) else "signature_mismatch")
+                    f"hook={_webhook_hook_id(headers)} "
+                    f"managed_hook={_hook_id_label(_wh_cfg)} reason={_reject_reason}")
+        _webhook_metrics.record_reject(str(provider or "").lower(), _reject_reason)
         code = 401 if "missing" in reason else 403
         return JSONResponse(status_code=code, content={"code": code, "message": f"invalid webhook signature: {reason}"})
 
