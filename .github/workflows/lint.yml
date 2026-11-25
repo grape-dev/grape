@@ -355,3 +355,32 @@ jobs:
         # 分派）/ 告警规则口径四类断言无门禁——后续批量改 deploy/alerts.yml 时不复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_3906_webhook_reject_observability.py
+
+  # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
+  # ?. / ?? / ??= / ||= / &&=」只是配置层的自说自话（本 job 是本单验收项「门禁接入
+  # CI」的唯一可复算入口）。
+  frontend-browser-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install frontend deps
+        working-directory: src/api/frontend/app
+        run: npm ci --no-audit --no-fund
+      - name: Build (vue chunks + legacy shell translation)
+        working-directory: src/api/frontend/app
+        run: npm run build
+      - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
+        run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
+      - name: Baseline regression tests (issue #4338)
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest
+          python -m pytest -q tests/api/test_issue_4338_browser_baseline.py
+          node tests/js/test_issue_4338_browser_check.js

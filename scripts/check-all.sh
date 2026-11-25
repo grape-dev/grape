@@ -22,6 +22,9 @@ echo "=== Running all contract checks ==="
 # zh/en 是否对称，检不出"调用处有、词条无"的缺口。
 "$PY" scripts/check-i18n-usage.py || exit 1
 "$PY" scripts/check-css-vars.py || exit 1
+# Issue #4338：浏览器基线一致性 + 前端产物语法门禁（?. / ?? / ??= / ||= / &&=）。
+# 产物未构建时只检查配置并 SKIP 产物扫描；CI / 部署构建后带 --require-artifacts。
+"$PY" scripts/check_frontend_syntax_target.py || exit 1
 "$PY" scripts/check-health-contract.py || exit 1
 "$PY" scripts/check-secrets.py || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口

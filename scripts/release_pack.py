@@ -243,6 +243,14 @@ def pack_backend(ts):
                 print(f"        {r}")
             print("        请重新构建：cd src/api/frontend/app && npm ci && npm run build")
             sys.exit(1)
+    # Issue #4338：legacy shell js 的转译产物（/static/js 的挂载源）。缺它不会白屏，
+    # 但会把带 ?. / ??= 的源码原样下发——正是本单要消除的整页 SyntaxError，故与
+    # static-dist 缺件同口径 fail-loud。
+    shell_dist_api = os.path.join(ROOT, "src", "api", "frontend", "shell-dist", "js", "api.js")
+    if not os.path.isfile(shell_dist_api):
+        print("[FATAL] 缺少 legacy shell js 转译产物: src/api/frontend/shell-dist/js/api.js")
+        print("        打包前请先构建：cd src/api/frontend/app && npm ci && npm run build")
+        sys.exit(1)
     # Issue #3756：登记表缺件即 FATAL（与 static-dist 缺产物同口径）。
     assert_contracts_ready(ROOT)
     make_subtar_gz(_backend_file_items(), out)
