@@ -179,6 +179,29 @@ def test_all_empty_raises_424_not_502(selector, monkeypatch):
     assert ei.value.detail["code"] == "CREDENTIAL_NOT_CONFIGURED"
 
 
+# ── 5b. 424/502 的符号码与 /api/git-repo 写失败回执同口径 ──────────────
+def test_424_symbolic_code_is_shared_with_git_repo_write_receipt(selector, monkeypatch):
+    """Issue #4351 复审 Optional：两个 424 端点的「同一个码」都落在 `error_code`。
+
+    本端（git-credential）`code` 是语法码、/api/git-repo 端是 int 状态码，客户端读
+    `detail.code` 拿不到同一个值；统一符号码放 `error_code`，两端同名同值。
+    既有 `detail["code"]` 断言保持不变（见上一条用例）。
+    """
+    _set_host(monkeypatch, "")
+    _set_user_token(monkeypatch, "")
+
+    with pytest.raises(HTTPException) as ei:
+        _repo_platform_token("o", "r", dict(SESSION_USER), "gitee")
+
+    assert ei.value.detail["error_code"] == "CREDENTIAL_NOT_CONFIGURED"
+    # 另一端（src/api/git_repo_api.py::_repo_token）的 424 必须产出**同值**符号码
+    import src.api.git_repo_api as gra
+
+    receipt = inspect.getsource(gra._repo_token)
+    assert '"error_code": "CREDENTIAL_NOT_CONFIGURED"' in receipt, (
+        "git-repo 写失败回执的 424 符号码与本端不一致——客户端需认两个码")
+
+
 # ── 6. 归属者查询异常不打断整条链 ──────────────────────────────────────
 def test_owner_username_falls_back_to_repo_owner(selector, monkeypatch):
     """host_vcs_username 为空时回落仓库 owner 段（OAuth 档按 username 匹配要它）。"""

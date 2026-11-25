@@ -4011,7 +4011,8 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     身份判定由能力位 `repo_session` 驱动（`src/api/auth_caps.CAPABILITIES`）：
     worker 会话（tk_）与接管会话（tko_）均为 True，API Key / JWT / internal 为 False。
     Issue #3620：tko_ 额外做 repo_key 仓级严格校验 + 接管会话 active 校验。
-    chat agent → 用户 token；devops 事件 agent → 仓库 bot token；一种缺失交叉回退；均缺失 502。
+    chat agent → 用户 token；devops 事件 agent → 仓库 bot token；一种缺失交叉回退；
+    均缺失且无解析异常 → 424（配置问题），链上异常 → 502（服务端故障）。
     Issue #1063：分别记录 bot 读取异常 / user 刷新异常 / 两者均空，失败响应带 stage 与错误码。
     """
     from src.api.auth_caps import REPO_SESSION, has_capability
@@ -4230,11 +4231,17 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     if exc:
         raise HTTPException(status_code=502, detail={
             "code": 502,
+            # Issue #4351 复审：符号码统一进 `error_code`，与 /api/git-repo 写失败回执
+            # 同名同值（客户端只认这一个字段判档位）；`code` 保留各端既有形态。
+            "error_code": "CREDENTIAL_RESOLVE_FAILED",
             "stage": stage or "",
             "message": f"{_provider_display(provider)} 仓库 token 解析失败（{type(exc).__name__}）",
         })
     raise HTTPException(status_code=424, detail={
         "code": "CREDENTIAL_NOT_CONFIGURED",
+        # Issue #4351 复审：`error_code` 与 /api/git-repo 的 424 同值 —— 两个 424 端点
+        # 的「同一个码」落在这个字段上（既有 `code` 断言保持不变）。
+        "error_code": "CREDENTIAL_NOT_CONFIGURED",
         "message": f"{_provider_display(provider)} 该仓库未配置任何可用凭据（无 bot，也无归属者/会话用户凭据）",
     })
 

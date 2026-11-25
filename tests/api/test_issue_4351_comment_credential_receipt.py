@@ -42,17 +42,20 @@ def test_missing_credential_returns_attributable_424(monkeypatch):
     exc = ei.value
     assert exc.status_code == 424, f"缺凭据应是 424（可判定），实际 {exc.status_code}"
     assert exc.detail["error_code"] == "CREDENTIAL_NOT_CONFIGURED"
+    # 与 git-credential 的 424 同口径：符号码同名同值（本端 code 保留 int 状态码形态）
+    assert exc.detail["code"] == 424
     assert exc.detail["credential_source"] == "none"
     assert exc.detail["provider"] == _P and exc.detail["repo_key"] == f"{_P}:grape-dev/{_REPO}"
     assert "global_bot_gitee_token" in exc.detail["message"]
 
 
 def test_missing_credential_reports_configured_source(monkeypatch):
-    """来源链有值却解析为空（如平台行密文解不开）→ 回执仍给出来源，供归因。"""
-    _wire_empty_chain(monkeypatch, source="platform_row")
+    """来源链有值却解析为空（平台行密文解不开）→ 回执仍给出来源，供归因。"""
+    _wire_empty_chain(monkeypatch, source="platform_row_undecryptable")
     with pytest.raises(HTTPException) as ei:
         gra._repo_token("grape-dev", _REPO, _USER, _P)
-    assert ei.value.detail["credential_source"] == "platform_row"
+    assert ei.value.status_code == 424
+    assert ei.value.detail["credential_source"] == "platform_row_undecryptable"
 
 
 def test_resolver_exception_keeps_502_with_own_code(monkeypatch):

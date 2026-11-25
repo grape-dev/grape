@@ -644,7 +644,9 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     token 按会话 agent_type 决定平台凭据：
     - chat agent → **用户 token**（用户身份）
     - devops 事件 agent → **仓库 bot token**（仓库身份）
-    - 一种缺失 → 交叉回退；均缺失 → 502。
+    - 一种缺失 → 交叉回退；bot + 用户链均返回空 → **424** `CREDENTIAL_NOT_CONFIGURED`
+      （配置问题，可自助修复）；链上解析异常 → **502** `CREDENTIAL_RESOLVE_FAILED`
+      （服务端故障，需查链路）。
     """
     if not _is_supported_provider(provider):
         raise ValueError(f"Git provider 未支持: {provider}")
@@ -761,7 +763,8 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     except Exception as _e:  # noqa: BLE001 - 归因失败不影响失败语义，降级为 none
         log.debug(f"git-repo credential source probe failed ({rk}): {_e}")
     # 424 = 可判定、可自助修复的凭据问题（与 GET /api/repos/{owner}/{repo}/git-credential
-    # 的 424 + CREDENTIAL_NOT_CONFIGURED 同口径：Agent 侧只需认一个码）。
+    # 的 424 同口径：两端的符号码同名同值，都落在 `error_code` 字段——客户端只认这一个
+    # 字段判档位，不必再区分一端是 int `code`、一端是语法码。
     raise HTTPException(status_code=424, detail={
         "code": 424,
         "error_code": "CREDENTIAL_NOT_CONFIGURED",
