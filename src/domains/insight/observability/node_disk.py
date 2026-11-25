@@ -124,7 +124,19 @@ def evaluate_rows(rows, now: float | None = None) -> list[dict]:
         except (TypeError, ValueError):
             rid_int = 0
         reported_ts = _parse_iso(reported)
-        has_data = avail is not None and total is not None and float(total or 0) > 0
+        # 脏类型（BIGINT 被写成字符串/null 混排）必须在此归一：只靠调用方 try 兜底
+        # 会让单行脏数据把整批采样打断（QA #2259 Nit）。
+        try:
+            total_f = float(total or 0)
+        except (TypeError, ValueError):
+            total_f = 0.0
+        has_data = avail is not None and total is not None and total_f > 0
+        try:
+            avail_i = int(avail or 0) if has_data else 0
+            total_i = int(total_f) if has_data else 0
+            inode_i = int(inode_avail) if inode_avail is not None else 0
+        except (TypeError, ValueError):
+            has_data, avail_i, total_i, inode_i = False, 0, 0, 0
         stale = not has_data
         if has_data and reported_ts is not None:
             stale = (now - reported_ts) > threshold
@@ -132,10 +144,10 @@ def evaluate_rows(rows, now: float | None = None) -> list[dict]:
             "host": host,
             "runtime_id": rid_int,
             "stale": 1 if stale else 0,
-            "avail": int(avail or 0) if has_data else 0,
-            "total": int(total or 0) if has_data else 0,
+            "avail": avail_i,
+            "total": total_i,
             "used_percent": _used_percent(avail, total) if has_data else 0.0,
-            "inode_avail": int(inode_avail) if inode_avail is not None else 0,
+            "inode_avail": inode_i,
         })
     return out
 

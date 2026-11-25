@@ -83,6 +83,25 @@ def test_max_used_percent_ignores_stale_and_none(node_disk):
     assert nd.max_used_percent(rows=rows, now=time.time()) == 90.0
 
 
+def test_dirty_capacity_types_do_not_break_batch(node_disk):
+    """脏类型（字符串/null 混排）单行降级 stale=1，不得打断整批采样。
+
+    QA #2259 Nit：``float(total or 0)`` 原先在 try 之外，脏类型会抛 ValueError
+    让调用方整批丢弃（其余健康节点也失去水位）。
+    """
+    nd, _reg = node_disk
+    now_iso = datetime.now(timezone.utc).isoformat()
+    out = nd.evaluate_rows([
+        (1, 1, "dirty-1", {}, "nonsense", None, None, now_iso, ""),
+        (1, 2, "dirty-2", "12abc", 100, None, None, now_iso, ""),
+        _row(avail=4 * 1024 ** 3, total=40 * 1024 ** 3, host="ok", rid=3),
+    ], now=time.time())
+    assert len(out) == 3
+    assert out[0]["stale"] == 1 and out[0]["total"] == 0
+    assert out[1]["stale"] == 1 and out[1]["used_percent"] == 0.0
+    assert out[2]["stale"] == 0 and out[2]["used_percent"] == 90.0
+
+
 def test_seed_rules_and_yml_two_levels_aligned():
     from src.domains.insight.observability import alerts as al
 
