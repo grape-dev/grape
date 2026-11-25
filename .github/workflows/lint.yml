@@ -276,6 +276,7 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4444_env_extra_cycle.py \
                             tests/runtime/test_issue_3770_env_extra_plaintext.py
+
       - name: Auto-advance rollback / runtime domain routing regression (issue #4375)
         # PR #2251 第 2 轮复审 Required：本单 20 例新增回归 + 3 条源码棘轮此前只在本机跑过，
         # CI 里没有对应 pytest step，PR head 也没有 check run——「20 passed」无法在 PR 上复算，
@@ -454,3 +455,14 @@ jobs:
         run: |
           python -m pytest -q tests/api/test_issue_4338_browser_baseline.py
           node tests/js/test_issue_4338_browser_check.js
+      - name: Patrol completed-window keyset + batch evidence regression (issue #4355)
+        # PR #2232 复审 Required：本单新增回归此前只在作者本地跑过，5 个 workflow
+        # （lint / inbox-mysql / lock-regression / windows-smoke / worktree-archive）
+        # 均无 #4355 入口——合入后「复合游标不漏不重」「轮内批量证据与逐候选单查
+        # 判定等价」「段级失败按键回退单查」「零候选轮 5 条常量探针」「分查询计时齐备」
+        # 五族静默回归不可见（与 #4158/#4203/#4248/#3741 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_4355_patrol_keyset_cursor.py \
+                            tests/mgmt/test_issue_4355_patrol_scan_batch.py \
+                            tests/mgmt/test_issue_3813_patrol_scan_cost.py

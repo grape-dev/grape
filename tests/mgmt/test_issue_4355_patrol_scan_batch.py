@@ -8,9 +8,10 @@
 
 验收对齐（Issue #4355 Spec）：
 - AC② 分查询计时：detect_broken_chains 的 timings 分段键齐备且单调可加；
-- AC③ 分页/探针计划：候选分页与 completed 探针 EXPLAIN 命中复合索引（SQLite 侧），
-  MySQL 侧不走 Spec 建议的复合游标（实测 filesort 慢 40 倍，依据见 _iter_completed_tasks
-  docstring，本文件用一条断言把该「有据不改」钉住，防后续被无声改回）；
+- AC③ 分页/探针计划：候选分页与 completed 探针 EXPLAIN 命中复合索引（SQLite 侧）；
+  MySQL 侧按 Spec 走复合游标 + FORCE INDEX（单页 500 行 107.5ms vs 原 id 键集
+  2.9ms，代价与依据见 _iter_completed_tasks docstring，本文件用一条断言把该
+  「按 Spec 保留、待拍板」的形态钉住，防后续被无声改回）；
 - AC④ 零候选轮：仍为 5 条常量级 LIMIT 1 探针，批量预取一条都不发；
 - AC⑤ 回归：批量化前后 findings 完全等价 + 单查询回退路径（预取失败）行为不变。
 """

@@ -1538,8 +1538,11 @@ def _scan_probes(cutoff: str) -> list:
     cutoff 空（audit 档）时 completed 路走无窗的 tasks_probe_completed_all：
     不得把 runtime 窗下推进探针（下推=漏候选=静默漏扫）。
 
-    Issue #4355：completed 路的 SQL 已改为 `ORDER BY completed_at, id LIMIT 1`
-    （与联合索引列序一致），绑定参数因此只剩窗口起点一个。
+    Issue #4355：completed 路的 SQL 是**无排序**的
+    `WHERE status='completed' AND completed_at > ? LIMIT 1`（复审 Optional ④：
+    存在性判定对排序零信息量，而 TEXT 前缀索引满足不了 `ORDER BY completed_at, id`，
+    排序在 MySQL 下等于整窗 filesort 取 1 行；无排序即索引区间首行即停），
+    绑定参数因此只剩窗口起点一个。
     """
     if cutoff:
         first = ("completed_cutoff", "tasks_probe_completed_cutoff", (cutoff,))

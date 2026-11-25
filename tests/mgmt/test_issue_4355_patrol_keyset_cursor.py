@@ -248,6 +248,6 @@ def test_slow_scan_warning_keeps_contract_and_appends_phases():
         patrol_mod.run_patrol_once("runtime")
     assert any(w.startswith("[patrol] slow scan: duration=") for w in rec.warnings), \
         f"slow scan 告警本体必须保留: {rec.warnings}"
-    # 归因口径：全量轮的 phases 走独立告警行；短路轮并入原告警行尾部（同一 phrases 容器）。
+    # 归因口径：全量轮的 phases 走独立告警行；短路轮并入原告警行尾部（同一 timings 容器）。
     assert any("phases=[" in w and "completed_cutoff=" in w for w in rec.warnings), \
         f"慢扫描必须输出分查询归因: {rec.warnings}"
