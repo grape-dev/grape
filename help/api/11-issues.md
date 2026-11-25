@@ -926,13 +926,14 @@ Issue 对象字段：
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| 鉴权 | 需仓库访问权（真实 repo 成员；API Key 按 managed_repos 复核归属），否则 403 |
 | Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
 | Body | `{"agent": "coding", "pr_number": ""}`（可选；`agent` ∈ coding/qa/sre，`pr_number` 用于同 Issue 多 PR 隔离） |
 | 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "existed", "removed", "result", "idempotent": true}` |
-| 返回 | 200（`result=absent/removed`）；409 归档守卫拒绝删除（`result=kept_archive_refused`）；500 清理异常（`result=error: ...`）；400 非法 agent；404 需求不存在 |
+| 返回 | 200（`result=absent/removed`）；409 归档守卫拒绝删除（`result=kept_archive_refused`）；500 清理异常（`result=error`）；400 非法 agent；403 无仓库访问权；404 需求不存在 |
 
 > 删除前先由归档守卫保留未推送提交/补丁；拒绝删除时如实返回非 2xx（不会把恢复失败伪装成成功）。
-> 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/issue/workdir/result）。
+> 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/actor_id/auth_type/issue/workdir/result）。
 
 ### GET /api/issues/{issue_id}/pipeline — 流水线路线图
 

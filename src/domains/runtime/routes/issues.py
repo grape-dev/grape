@@ -1121,7 +1121,7 @@ class _WorkspaceResetBody(BaseModel):
     pr_number: str = Field(default="", description="PR 维度工作区编号（可选，同 Issue 多 PR 隔离）")
 
 
-@router.post("/{issue_id}/workspace/reset", operation_id="issues_workspace_reset", summary="Reset issue workspace (idempotent)", description="Issue #4429: idempotently clears an issue's coding workdir (returns success when absent). Archives unpushed commits/patches before removal and writes an admin_action audit event (operator/issue/workdir/result). Used to recover from a deterministic workspace baseline gate block without logging into the worker.")
+@router.post("/{issue_id}/workspace/reset", operation_id="issues_workspace_reset", summary="Reset issue workspace (idempotent)", description="Issue #4429: idempotently clears an issue's coding workdir (returns success when absent). Archives unpushed commits/patches before removal and writes an admin_action audit event (operator/issue/workdir/result). Used to recover from a deterministic workspace baseline gate block without logging into the worker. Requires repository access (real repo membership); API keys are re-checked against managed repos.", responses={409: {"description": "Archive guard refused removal (workdir kept)"}, 500: {"description": "Workspace cleanup failed"}})
 def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
                     user: dict = Depends(require_no_session_token)):
     """Issue #4429：幂等清理 Issue 工作区并留审计（平台侧解除基址闸门死锁）。
@@ -1148,6 +1148,21 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
         raise HTTPException(status_code=409, detail={
             "code": 409, "message": "issue 缺少 repo_key/issue_number，无法定位工作区"})
 
+    actor_id = str((user or {}).get("id") or "")
+    auth_type = str((user or {}).get("auth_type") or "jwt")
+
+    from src.api.deps import check_repo_access
+    check_repo_access(user, repo_key)
+    if auth_type == "api_key":
+        from src.domains.mgmt.public import get_managed_repos
+        from src.kernel.repo_key import to_repo_key, repo_key_candidates, repo_key_casefold
+        _cands = {repo_key_casefold(c) for c in repo_key_candidates(to_repo_key(repo_key))}
+        if not actor_id or not any(
+                repo_key_casefold(r["repo_key"]) in _cands
+                for r in get_managed_repos(actor_id)):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": "No permission to access this repository"})
+
     from src.domains.runtime.engine import repogit
     workdir = repogit.issue_dir_for(repo_key, agent, issue_number, pr_number=pr_number)
     existed = os.path.isdir(workdir)
@@ -1162,9 +1177,10 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
         except Exception as e:  # noqa: BLE001 - 端点如实回报，不伪造成功
             log.warning(f"issues: workspace reset failed issue=#{issue_number} "
                         f"agent={agent} path={workdir}: {e}")
-            result = f"error: {e}"
+            result = "error"
 
-    operator = (user or {}).get("username", "") or (user or {}).get("login", "") or "unknown"
+    operator = ((user or {}).get("username", "") or (user or {}).get("login", "")
+                or actor_id or "unknown")
     try:
         from datetime import datetime, timezone
         from src.api.event_store import append_event
@@ -1181,6 +1197,8 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
             payload={
                 "action": "workspace_reset",
                 "actor": operator,
+                "actor_id": actor_id,
+                "auth_type": auth_type,
                 "time": datetime.now(timezone.utc).isoformat(),
                 "issue": f"#{issue_number}",
                 "issue_number": issue_number,
@@ -1198,11 +1216,11 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
 
     # Issue #4429（QA 必修）：失败不得伪装成 2xx ok——归档守卫拒绝删除 / 清理异常时
     # 运维必须能直接从 HTTP 状态区分「已恢复」与「未恢复」。
-    if result.startswith("error:"):
+    if result.startswith("error"):
         raise HTTPException(status_code=500, detail={
-            "code": 500, "message": f"workspace reset failed: {result}",
-            "issue": f"#{issue_number}", "agent": agent, "workdir": workdir,
-            "result": result})
+            "code": 500, "message": "workspace reset failed",
+            "issue": f"#{issue_number}", "agent": agent,
+            "result": "error"})
     if result == "kept_archive_refused":
         raise HTTPException(status_code=409, detail={
             "code": 409, "message": "workspace reset refused: archive guard kept workdir "

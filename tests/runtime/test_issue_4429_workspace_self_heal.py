@@ -227,6 +227,7 @@ def test_workspace_reset_endpoint_idempotent_and_audited(tmp_path, monkeypatch):
     workdir = tmp_path / "issues" / "4429" / "coding"
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
 
     events = []
     monkeypatch.setattr("src.api.event_store.append_event",
@@ -255,6 +256,41 @@ def test_workspace_reset_endpoint_idempotent_and_audited(tmp_path, monkeypatch):
     assert events[-1]["issue_id"] == "#4429"
 
 
+def test_workspace_reset_endpoint_requires_repo_access(monkeypatch):
+    """QA 必修：破坏性 reset 必须校验仓库归属，跨租户 issue id 不可重置。"""
+    from src.domains.runtime.routes import issues as issues_routes
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
+    monkeypatch.setattr(
+        "src.api.deps.check_repo_access",
+        lambda *a, **k: (_ for _ in ()).throw(HTTPException(
+            status_code=403, detail={"code": 403, "message": "No permission"})))
+    cleanup_calls = []
+    monkeypatch.setattr(repogit, "cleanup_issue_worktree",
+                        lambda *a, **kw: cleanup_calls.append(kw) or True)
+    with pytest.raises(HTTPException) as ei:
+        issues_routes.reset_workspace(21220, _reset_body(), user={"username": "bob"})
+    assert ei.value.status_code == 403
+    assert cleanup_calls == []
+
+
+def test_workspace_reset_api_key_requires_managed_repo(monkeypatch):
+    """QA 必修：API Key 通道 check_repo_access 会跳过，需按 managed_repos 复核真实归属。"""
+    from src.domains.runtime.routes import issues as issues_routes
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.mgmt.public.get_managed_repos", lambda uid: [])
+    with pytest.raises(HTTPException) as ei:
+        issues_routes.reset_workspace(
+            21220, _reset_body(),
+            user={"id": "u1", "auth_type": "api_key", "username": "bob"})
+    assert ei.value.status_code == 403
+
+
+
 def _reset_body():
     from src.domains.runtime.routes import issues as issues_routes
     return issues_routes._WorkspaceResetBody(agent="coding")
@@ -269,6 +305,7 @@ def test_workspace_reset_endpoint_error_returns_non_2xx(tmp_path, monkeypatch):
     workdir.mkdir(parents=True)
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
     monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
 
     def _boom(*a, **kw):
@@ -278,7 +315,7 @@ def test_workspace_reset_endpoint_error_returns_non_2xx(tmp_path, monkeypatch):
     with pytest.raises(HTTPException) as ei:
         issues_routes.reset_workspace(21220, _reset_body(), user={"username": "alice"})
     assert ei.value.status_code == 500
-    assert ei.value.detail["result"].startswith("error:")
+    assert ei.value.detail["result"] == "error"
 
 
 def test_workspace_reset_endpoint_archive_refused_returns_409(tmp_path, monkeypatch):
@@ -290,6 +327,7 @@ def test_workspace_reset_endpoint_archive_refused_returns_409(tmp_path, monkeypa
     workdir.mkdir(parents=True)
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
     monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
     monkeypatch.setattr(repogit, "cleanup_issue_worktree", lambda *a, **kw: False)
 
@@ -304,6 +342,7 @@ def test_workspace_reset_endpoint_rejects_unknown_agent(monkeypatch):
     from fastapi import HTTPException
 
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
     with pytest.raises(HTTPException) as ei:
         issues_routes.reset_workspace(
             21220, issues_routes._WorkspaceResetBody(agent="issue"), user={"username": "alice"})
