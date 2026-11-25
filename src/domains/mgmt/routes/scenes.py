@@ -2245,6 +2245,9 @@ class CreateSceneRequest(BaseModel):
     scene_type: str = "standard"  # deprecated, 保留向后兼容
     pr_subscription_enabled: bool = False
     linked_repos: list = []  # [{repo_key, branch}] 关联仓库（跨仓库协同开发）
+    # 可选：仓库标识（owner/repo）。query 的 repo 优先；放 body 也接受，避免
+    # 「客户端把 repo 写进 body → 被忽略 → 报仓库级场景需要先选择仓库」的坑（C4）。
+    repo: str = ""
 
 class UpdateSceneRequest(BaseModel):
     name: str | None = None
@@ -2516,6 +2519,10 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
 
     if repo:
         repo_key = _resolve_repo_key(repo)
+    elif (getattr(body, "repo", "") or "").strip():
+        # C4（宿主实测）：repo 是 query 参数，客户端把 repo 放 body 会被忽略并报
+        # 「仓库级场景需要先选择仓库」。这里同时接受 body.repo，保持 query 优先。
+        repo_key = _resolve_repo_key(body.repo.strip())
     else:
         repo_key = ""
         try:
@@ -3313,6 +3320,104 @@ def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str =
         db.commit()
     if appended:
         log.info(f"merge_preset_custom_fields: scene={scene_id} repo={repo_key} appended={appended}")
+
+class SceneNodeSkillBody(BaseModel):
+    """节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"""
+    skill_id: int
+    skill: str = ""       # 可选：技能名（缺省按 skill_id 反查，避免客户端自己拼错）
+    strict: bool = False  # true=同步校验引擎可用性（与 scenes/apply 的 strict 同义）
+
+
+@router.patch("/{scene_id}/nodes/{node_id}/skill", operation_id="scenes_node_skill_set",
+              summary="Set one scene node's skill",
+              description=("Replaces the skill bound to a single node and leaves every other node untouched. "
+                           "Validates the skill exists/is active, that a repo-scoped scene does not reference a "
+                           "user-scoped skill, then reads the scene back and returns the node. Use this instead of "
+                           "re-submitting the whole scene for a one-skill change."))
+def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
+                         user: dict = Depends(require_no_session_token), repo: str = ""):
+    """节点级换技能（宿主实测 D5 缺口：此前只能整场景 PUT 才能换一个节点的技能）。
+
+    语义三条：
+    1. 只动目标节点：nodes 里其它节点逐字段保留（含 engine_runtime_ids/enabled/tag）。
+    2. 校验与保存同源：节点角色枚举、引擎归属、技能 scope 三条规则一个不减
+       （复用 create/update 的 _validate_* 与 _rt_scenes.skills_by_ids）。
+    3. 写后回读：返回改后的节点与全量 nodes，调用方不必再 GET 一次。
+    """
+    from src.api.pipeline_config import (
+        update_custom_scene, _query_scene_by_id, invalidate_scene_cache, _query_scenes_from_db,
+    )
+
+    repo_arg = (repo or "").strip()
+    if not repo_arg:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库（repo=owner/name）"})
+    repo_key = _resolve_repo_key(repo_arg)
+    existing = _query_scene_by_id(scene_id, repo_key=repo_key)
+    if not existing:
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": (f"仓库 {repo_arg} 下没有场景 '{scene_id}'：节点技能只能改在仓库级场景副本上"
+                        f"（先应用市场场景生成 custom-xxxxxxxx）。"),
+            "scene_ids": [s.get("id", "") for s in (_query_scenes_from_db(repo_key=repo_key) or [])][:10],
+        })
+
+    nodes = [dict(n) for n in (existing.get("nodes") or []) if isinstance(n, dict)]
+    target = (node_id or "").strip()
+    idx = next((i for i, n in enumerate(nodes)
+                if target and target in (str(n.get("id") or ""), str(n.get("tag") or ""))), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": f"场景 '{scene_id}' 没有节点 '{node_id}'",
+            "node_ids": [str(n.get("id") or n.get("tag") or "") for n in nodes],
+        })
+
+    rows = _rt_scenes.skills_by_ids([body.skill_id])
+    if not rows:
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": f"技能 id={body.skill_id} 不存在或已停用",
+        })
+    row = rows[0]
+    skill_name = (row[1] or "").strip()
+    if body.skill and body.skill.strip() and body.skill.strip() != skill_name:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"skill_id={body.skill_id} 对应技能名是 '{skill_name}'，与传入 '{body.skill.strip()}' 不一致——只传 skill_id 即可",
+        })
+
+    before = {k: nodes[idx].get(k) for k in ("id", "tag", "skill", "skill_id")}
+    nodes[idx]["skill"] = skill_name
+    nodes[idx]["skill_id"] = int(body.skill_id)
+
+    # 与保存同源的三条校验（角色枚举 / 引擎归属 / repo 场景不得引用 user 技能）
+    _validate_scene_node_roles(nodes)
+    try:
+        _validate_scene_engine_ids(nodes, repo_key, user.get("username") or "")
+    except HTTPException:
+        raise
+    _validate_scene_skill_scope(nodes, repo_key)
+
+    update_custom_scene(scene_id=scene_id, repo_key=repo_key, nodes=nodes)
+    try:
+        invalidate_scene_cache()
+    except Exception as _e:  # 缓存失效失败不阻断写入结果
+        log.warning(f"set_scene_node_skill: invalidate_scene_cache failed: {_e}")
+
+    after = _query_scene_by_id(scene_id, repo_key=repo_key) or {}
+    after_nodes = [n for n in (after.get("nodes") or []) if isinstance(n, dict)]
+    node_after = next((n for n in after_nodes
+                       if target in (str(n.get("id") or ""), str(n.get("tag") or ""))), None)
+    log.info(f"scene node skill set: scene={scene_id} repo={repo_key} node={target} "
+             f"{before.get('skill_id')}->{body.skill_id} by={user.get('username')}")
+    return {
+        "message": f"节点 {before.get('id') or target} 的技能已切换为 '{skill_name}'（id={body.skill_id}）",
+        "scene_id": scene_id,
+        "node": node_after or {"id": target, "skill": skill_name, "skill_id": int(body.skill_id)},
+        "before": before,
+        "nodes": after_nodes,
+    }
+
 
 class AdvancedOptionsRequest(BaseModel):
     work_branch: str = "main"

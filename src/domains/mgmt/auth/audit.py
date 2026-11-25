@@ -50,6 +50,7 @@ EVENT_TYPES = frozenset({
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
     "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
+    "a2a_force_handoff",            # force 越过 A2A 派发门禁（E1：宿主可用 CLI 带 force，必须服务端留痕）
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
     "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）

@@ -209,3 +209,82 @@ def test_advanced_options_404_explains_scope(monkeypatch):
     assert "仓库级场景副本" in msg, "必须说清只接受仓库副本（作用域语义），而不是含糊的「场景不存在」"
     assert "custom-xxxxxxxx" in msg, "必须给出副本 id 形状，用户才知道下一步去哪拿"
     assert ei.value.detail["scene_ids"] == ["custom-abc123"]
+
+
+# ── C4：创建场景接受 body.repo（query 优先，body 兜底） ──────────────────────
+
+def test_create_scene_body_accepts_repo_field():
+    from src.domains.mgmt.routes.scenes import CreateSceneRequest
+    body = CreateSceneRequest(name="x", repo="o/r")
+    assert body.repo == "o/r", "repo 必须能从 body 传（宿主实测：放 body 被忽略则报「需要先选择仓库」）"
+    # query 为空时才用 body 兜底：函数里顺序是 repo → body.repo → app_current_repo
+    src = open("src/domains/mgmt/routes/scenes.py", encoding="utf-8").read()
+    idx_repo = src.index("def create_scene(")
+    seg = src[idx_repo: idx_repo + 2000]
+    assert "getattr(body, \"repo\", \"\")" in seg, "create_scene 必须读 body.repo 兜底"
+
+
+# ── D5：节点级换技能（只动目标节点 + 三条校验 + 写后回读） ──────────────────
+
+def test_set_scene_node_skill_updates_only_target_node(monkeypatch):
+    from src.domains.mgmt.routes import scenes as sr
+
+    state = {"nodes": [
+        {"id": "vod", "tag": "vod", "skill": "vod-cli", "skill_id": 2753},
+        {"id": "coding", "tag": "coding", "skill": "coding-cli", "skill_id": 2754,
+         "engine_runtime_ids": [12], "enabled": True},
+    ]}
+    written = {}
+
+    def fake_query(sid, repo_key=""):
+        return {"scene_id": sid, "name": "通用开发", "nodes": [dict(n) for n in state["nodes"]]}
+
+    def fake_update(scene_id, repo_key, nodes, **kw):
+        state["nodes"] = [dict(n) for n in nodes]
+        written["nodes"] = nodes
+        return 1
+
+    monkeypatch.setattr(sr, "_resolve_repo_key", lambda r: f"gitcode:{r}")
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config._query_scene_by_id", fake_query)
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config.update_custom_scene", fake_update)
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config.invalidate_scene_cache", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config._query_scenes_from_db", lambda repo_key="": [{"id": "custom-abc"}])
+    monkeypatch.setattr(sr, "_validate_scene_node_roles", lambda nodes: None)
+    monkeypatch.setattr(sr, "_validate_scene_engine_ids", lambda *a, **k: None)
+    monkeypatch.setattr(sr, "_validate_scene_skill_scope", lambda *a, **k: None)
+    monkeypatch.setattr(sr._rt_scenes, "skills_by_ids",
+                        lambda ids: [(3625, "deploy-playbook", "部署手册", "sre", "", "repo")])
+
+    out = sr.set_scene_node_skill("custom-abc", "coding",
+                                  sr.SceneNodeSkillBody(skill_id=3625), {"id": 1, "username": "u"},
+                                  repo="o/r")
+
+    coding = next(n for n in state["nodes"] if n["id"] == "coding")
+    vod = next(n for n in state["nodes"] if n["id"] == "vod")
+    assert coding["skill_id"] == 3625 and coding["skill"] == "deploy-playbook"
+    assert coding["engine_runtime_ids"] == [12] and coding["enabled"] is True, "其它字段必须原样保留"
+    assert vod == {"id": "vod", "tag": "vod", "skill": "vod-cli", "skill_id": 2753}, "非目标节点不得改动"
+    assert out["before"]["skill_id"] == 2754
+    assert out["node"]["skill_id"] == 3625
+    assert len(out["nodes"]) == 2
+
+
+def test_set_scene_node_skill_rejects_unknown_scene_node_and_skill(monkeypatch):
+    from src.domains.mgmt.routes import scenes as sr
+
+    monkeypatch.setattr(sr, "_resolve_repo_key", lambda r: f"gitcode:{r}")
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config._query_scene_by_id",
+                        lambda sid, repo_key="": {"scene_id": sid, "nodes": [{"id": "vod"}]})
+    monkeypatch.setattr("src.domains.mgmt.pipeline_config._query_scenes_from_db",
+                        lambda repo_key="": [{"id": "custom-abc"}])
+    monkeypatch.setattr(sr._rt_scenes, "skills_by_ids", lambda ids: [])
+
+    # 节点不存在 → 404 + 可用节点 id
+    with pytest.raises(HTTPException) as e1:
+        sr.set_scene_node_skill("custom-abc", "sre", sr.SceneNodeSkillBody(skill_id=1), {"id": 1}, repo="o/r")
+    assert e1.value.status_code == 404 and e1.value.detail["node_ids"] == ["vod"]
+
+    # 技能不存在 → 404
+    with pytest.raises(HTTPException) as e2:
+        sr.set_scene_node_skill("custom-abc", "vod", sr.SceneNodeSkillBody(skill_id=99999), {"id": 1}, repo="o/r")
+    assert e2.value.status_code == 404 and "不存在或已停用" in e2.value.detail["message"]

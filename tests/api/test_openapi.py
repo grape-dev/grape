@@ -291,6 +291,7 @@ EXPECTED_PUBLIC = {
     "scenes_engine_status": ("get", "/api/scenes/{scene_id}/engine-status"),
     "scenes_list": ("get", "/api/scenes"),
     "scenes_market_applied": ("get", "/api/scenes/market/{market_id}/applied"),
+    "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
     "scenes_market_apply": ("post", "/api/scenes/market/{market_id}/apply"),
     "scenes_market_categories": ("get", "/api/scenes/market/categories"),
     "scenes_market_create": ("post", "/api/scenes/market"),

@@ -2214,6 +2214,24 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     _queue = bool(getattr(body, "queue", False) or payload.get("queue"))
     _a2a_ctx_key = _a2a_context_key(_idem_key, context)
 
+    # E1（宿主实测）：force 是「越过派发门禁」的开关，kit 侧已用提示语禁止，
+    # 但宿主仍可直接调 CLI 带 force —— 服务端至少必须留痕，事后能追到谁在什么时候
+    # 用 force 越过了哪道门禁（detail 只放标识，不放 payload 正文）。
+    if _force:
+        try:
+            from src.domains.mgmt.auth import audit as _audit
+            _audit.log_audit(
+                "a2a_force_handoff",
+                user_id=(user or {}).get("id", 0),
+                operator_id=(user or {}).get("id", 0),
+                detail={"repo_key": repo_key, "agent": agent_name,
+                        "issue_number": issue_number_early, "idempotency_key": _idem_key},
+            )
+            log.warning(f"A2A force=true: repo={repo_key} agent={agent_name} "
+                        f"issue={issue_number_early} idem={_idem_key} (dispatch gate bypassed)")
+        except Exception as _fe:
+            log.warning(f"A2A force audit failed: {_fe}")
+
     # ── Issue #544 L3：失败留痕 ──
     # 请求指纹（幂等键缺省时核对接口按它查询）；处理异常且尚未建事件 → 落失败留痕事件
     import hashlib as _hashlib
