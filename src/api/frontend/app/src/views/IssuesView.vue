@@ -631,6 +631,10 @@
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div class="isk-muted">{{ t('loading') }}</div>
         </div>
+        <div v-else-if="dispatchPersonal" class="isk-card isk-dispatch-card">
+          <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
+          <div class="isk-muted">{{ t('dispatch.personal_hint') }}</div>
+        </div>
         <div v-else-if="dispatchDetails.length" class="isk-card isk-dispatch-card">
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div
@@ -875,6 +879,7 @@
 import {
   ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
 import {
   boardFrameKey,
   createBoardRound,
@@ -1054,6 +1059,7 @@ const ISSUE_DEFAULTS = {
   'dispatch.issue': 'Issue',
   'dispatch.status': '状态',
   'dispatch.empty': '尚未派发',
+  'dispatch.personal_hint': '个人空间无组织派发',
 }
 function t(key, params) {
   const full = 'tasks.' + key
@@ -2189,6 +2195,8 @@ function currentDetailTask() {
 // ═══════════ 任务派发详情（组织需求 → 目标仓库 / 场景 / 子 Issue） ═══════════
 const dispatchDetails = ref([])
 const dispatchLoading = ref(false)
+// Issue #4237：当前组织的 is_personal 标记——个人空间下短路派发请求并渲染静态说明
+const dispatchPersonal = ref(false)
 let dispatchReqSeq = 0
 const DISPATCH_STATUS_LABELS = {
   planning: '计划中',
@@ -2209,6 +2217,25 @@ function dispatchTaskOrgId(tk) {
   // 只认 Issue 自己的组织归属；不回退 localStorage，避免跨组织同号议题误读批次。
   return tk && tk.org_id ? String(tk.org_id) : ''
 }
+// profile/orgs 接口的 is_personal 标记缓存（短 TTL，组织切换后重新拉取）
+let personalOrgMapPromise = null
+let personalOrgMapAt = 0
+const PERSONAL_ORG_TTL_MS = 30000
+function fetchPersonalOrgMap() {
+  const now = Date.now()
+  if (personalOrgMapPromise && now - personalOrgMapAt < PERSONAL_ORG_TTL_MS) {
+    return personalOrgMapPromise
+  }
+  personalOrgMapAt = now
+  personalOrgMapPromise = G.API.get('/orgs')
+    .then(function (orgs) {
+      return buildPersonalOrgMap(orgs)
+    })
+    .catch(function () {
+      return {}
+    })
+  return personalOrgMapPromise
+}
 function loadDispatchDetails(tk) {
   const seq = ++dispatchReqSeq
   dispatchDetails.value = []
@@ -2226,37 +2253,53 @@ function loadDispatchDetails(tk) {
   const _ownRaw = String((tk && tk.issue_number) || '').replace(/^#/, '')
   const issueNumber = Number(_ownRaw) || 0
   if (!tk || tk.is_pr_event || !orgId || !issueNumber || _parentRaw) {
+    dispatchPersonal.value = false
     dispatchLoading.value = false
     return
   }
   dispatchLoading.value = true
-  G.API.get(
-    '/orgs/' + encodeURIComponent(orgId) + '/dispatches?org_issue_number=' +
-      encodeURIComponent(String(issueNumber)) + '&limit=20'
-  )
-    .then(function (d) {
-      const items = (d && (d.items || d.dispatches)) || []
-      return Promise.all(
-        items.map(function (it) {
-          if (!it || !it.id) return it
-          return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/dispatches/' + it.id).catch(
-            function () {
-              return it
-            }
-          )
-        })
-      )
-    })
-    .then(function (list) {
-      if (seq !== dispatchReqSeq) return
-      dispatchDetails.value = (list || []).filter(Boolean)
-    })
-    .catch(function () {
-      if (seq === dispatchReqSeq) dispatchDetails.value = []
-    })
-    .then(function () {
-      if (seq === dispatchReqSeq) dispatchLoading.value = false
-    })
+  // Issue #4237：个人组织不支持组织派发（后端 /orgs/{id}/dispatches 一律 400
+  // INVALID_ORG_CONTEXT），先按 is_personal 短路请求，区块渲染静态说明。
+  fetchPersonalOrgMap().then(function (map) {
+    if (seq !== dispatchReqSeq) return
+    if (isPersonalOrg(orgId, map)) {
+      dispatchPersonal.value = true
+      dispatchDetails.value = []
+      dispatchLoading.value = false
+      return
+    }
+    dispatchPersonal.value = false
+    G.API.get(
+      '/orgs/' +
+        encodeURIComponent(orgId) +
+        '/dispatches?org_issue_number=' +
+        encodeURIComponent(String(issueNumber)) +
+        '&limit=20'
+    )
+      .then(function (d) {
+        const items = (d && (d.items || d.dispatches)) || []
+        return Promise.all(
+          items.map(function (it) {
+            if (!it || !it.id) return it
+            return G.API.get('/orgs/' + encodeURIComponent(orgId) + '/dispatches/' + it.id).catch(
+              function () {
+                return it
+              }
+            )
+          })
+        )
+      })
+      .then(function (list) {
+        if (seq !== dispatchReqSeq) return
+        dispatchDetails.value = (list || []).filter(Boolean)
+      })
+      .catch(function () {
+        if (seq === dispatchReqSeq) dispatchDetails.value = []
+      })
+      .then(function () {
+        if (seq === dispatchReqSeq) dispatchLoading.value = false
+      })
+  })
 }
 function openDispatchRepo(t) {
   const repoKey = String((t && t.repo_key) || '')
