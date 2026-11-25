@@ -9,7 +9,6 @@
 
 出参结构 = gitcode 平台实际结构（与技能 `gitcode-api-reference.md` 一致，见 docs/openapi/10-git-repos.md）。
 """
-import contextvars
 import os
 import re
 import threading
@@ -552,10 +551,28 @@ router.dependencies.append(Depends(_canonical_repo_path))
 _REPO_404_BREAKER_THRESHOLD = max(1, int(os.environ.get("GRAPE_REPO_404_BREAKER_THRESHOLD", "3")))
 _REPO_404_BREAKER_WINDOW_S = float(os.environ.get("GRAPE_REPO_404_BREAKER_WINDOW_S", "60"))
 _REPO_404_BREAKER_COOLDOWN_S = float(os.environ.get("GRAPE_REPO_404_BREAKER_COOLDOWN_S", "30"))
-_REPO_IDENT_VAR: "contextvars.ContextVar[str]" = contextvars.ContextVar(
-    "git_repo_ident", default="")
 _repo_404_state: dict = {}
 _bot_names_cache = {"ts": 0.0, "provider": "", "names": []}
+
+
+class _IdentToken(str):
+    """携带仓库身份的 token 字符串（ident 随 token 显式传递）。
+
+    Issue #4087 / PR #2186 复审 Optional：此前用进程内 ``ContextVar`` 传 ident 且只
+    set 不 reset——新增 async 端点/后台任务后会把 404 归因到上一个仓库、给错的 ident
+    开熔断。身份本来就是 ``_repo_token`` 的解析产物，直接挂在它返回的 token 上：
+    调用方（``_vcs_req(..., token, ...)``）零改动，进程内也不留任何跨请求状态。
+    """
+
+    def __new__(cls, token: str, ident: str = ""):
+        _obj = super().__new__(cls, token)
+        _obj.ident = ident          # 形如 "gitcode:owner/repo"；空串=无归属
+        return _obj
+
+
+def _ident_of(token) -> str:
+    """从 token 取仓库身份（非 ``_IdentToken`` / 已转普通 str 时返回空串，宁可无归属）。"""
+    return str(getattr(token, "ident", "") or "")
 
 
 def _bot_account_usernames(provider: str) -> list:
@@ -565,7 +582,9 @@ def _bot_account_usernames(provider: str) -> list:
             and now - _bot_names_cache["ts"] <= 60):
         return _bot_names_cache["names"]
     try:
-        from src.domains.mgmt.user.db import get_global_bot_usernames_for
+        # PR #2186 复审 Optional：域间调用走公共门面（src.domains.mgmt.public 已薄转发
+        # mgmt.user.db），不直接 import 其它域的内部 db 模块。
+        from src.domains.mgmt.public import get_global_bot_usernames_for
         names = [u for u in (get_global_bot_usernames_for(provider) or []) if u]
     except Exception as e:  # noqa: BLE001 - 解析失败不误拦（空名单）
         log.debug(f"bot account names resolve failed ({provider}): {e}")
@@ -640,7 +659,6 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         raise HTTPException(status_code=400,
                             detail=_repo_identity_error_detail(_ident_err, owner, repo))
     _ident = f"{provider}:{owner}/{repo}"
-    _REPO_IDENT_VAR.set(_ident)
     # Issue #4087：短熔断——近期反复 Project not found 的仓库直接 404，不再打上游。
     if _repo_404_breaker_open(_ident):
         raise HTTPException(status_code=404, detail={
@@ -706,17 +724,17 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if user.get("agent_type") == "chat":
         tok = _user()
         if tok:
-            return tok
+            return _IdentToken(tok, _ident)
         tok = _bot()
         if tok:
-            return tok
+            return _IdentToken(tok, _ident)
     else:
         tok = _bot()
         if tok:
-            return tok
+            return _IdentToken(tok, _ident)
         tok = _user()
         if tok:
-            return tok
+            return _IdentToken(tok, _ident)
     raise HTTPException(status_code=502, detail={"code": 502, "message": f"{provider} 仓库 token 解析失败"})
 
 
@@ -958,8 +976,9 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # WARNING（含 permanent/hint），后续折叠为 debug 计数。
         _log_upstream_failure(method, provider, url, e.status_code, str(e))
         # Issue #4087：只对「Project not found」这类身份错位 404 记熔断，ref/文件级 404 不误伤。
+        # 归属取自本次 token 携带的 ident（显式传递，不读进程内 ContextVar）。
         if e.status_code == 404 and "project not found" in (e.message or "").lower():
-            _repo_404_note(_REPO_IDENT_VAR.get(), url)
+            _repo_404_note(_ident_of(token), url)
         msg = e.message or f"{provider} API 上游错误 ({e.status_code})"
         # Issue #3397：仓库级 404 且仓登记显示写法不同 → 返回可诊断文案而非裸 404。
         if e.status_code == 404:
