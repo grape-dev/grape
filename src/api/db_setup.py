@@ -1224,8 +1224,10 @@ def _create_indexes():
                 if len(_rows) < 2:
                     continue
                 def _pri(_st):
+                    # Issue #4238：failed（失败待处置）需保留以供人工处置，优先级高于
+                    # completed/cancelled，避免重复行收口时把失败卡删掉。
                     return {"processing": 5, "awaiting_input": 4, "active": 4, "pending_review": 3,
-                            "completed": 2, "cancelled": 1}.get(_st or "", 0)
+                            "failed": 3, "completed": 2, "cancelled": 1}.get(_st or "", 0)
                 _keep = max(_rows, key=lambda r: (_pri(r[1]), r[2] or "", r[0]))
                 for _r in _rows:
                     if _r[0] != _keep[0]:

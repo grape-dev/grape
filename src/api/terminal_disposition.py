@@ -15,14 +15,18 @@ from __future__ import annotations
 import json
 import time
 
-from src.api.pipeline_constants import DISPATCHABLE_AGENTS, RESUMABLE_ISSUE_STATUSES
+from src.api.pipeline_constants import (
+    DISPATCHABLE_AGENTS, FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES)
 from src.kernel.config import log
 
 TERMINAL_ACTIONS = ("new_carrier", "reassign", "close")
 
 # close 可收敛的 issue.status：常规运行态 + 「等用户」暂停态 + 待审核态。
 # 与 resume 共用 pipeline_constants 单源，避免 awaiting_input 在此再次硬编码分叉。
-_CLOSABLE_ISSUE_STATUSES = RESUMABLE_ISSUE_STATUSES
+# Issue #4238：failed 属「失败待处置」，不得经此旁路直接置 completed（绕过 confirm-done
+# 的 400 门），故从可关闭集合中排除；失败单只能经 resume / 人工取消处置。
+_CLOSABLE_ISSUE_STATUSES = tuple(
+    s for s in RESUMABLE_ISSUE_STATUSES if s != FAILED_ISSUE_STATUS)
 
 _CARRIER_META_PREFIX = "terminal-disposition:carrier:"
 _OVERRIDE_META_PREFIX = "terminal-disposition:override:"

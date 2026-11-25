@@ -226,6 +226,7 @@
 .tsk-r-ic{width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;flex-shrink:0}
 .tsk-ic-p{background:linear-gradient(135deg,#fef0e4,#fde8f0);color:var(--or);box-shadow:inset 0 0 0 1px rgba(234,90,12,.12)}
 .tsk-ic-d{background:linear-gradient(135deg,#e7f9ee,#e3edfd);color:var(--g);box-shadow:inset 0 0 0 1px rgba(28,164,76,.12)}
+.tsk-ic-f{background:linear-gradient(135deg,#fdeaea,#fde8f0);color:#dc2626;box-shadow:inset 0 0 0 1px rgba(220,38,38,.12)}
 .tsk-ic-pr{background:linear-gradient(135deg,#e3edfd,#f3e9fe);color:var(--a);box-shadow:inset 0 0 0 1px rgba(37,99,235,.12)}
 .tsk-r-main{flex:1;min-width:0}
 .tsk-r-title{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--t)}
@@ -236,6 +237,8 @@
 .tsk-tag-p b{width:5px;height:5px;border-radius:50%;background:var(--or);display:inline-block}
 .tsk-tag-d{background:rgba(28,164,76,.08);color:#1a9c52}
 .tsk-tag-d b{width:5px;height:5px;border-radius:50%;background:var(--g);display:inline-block}
+.tsk-tag-f{background:rgba(220,38,38,.08);color:#c0392b}
+.tsk-tag-f b{width:5px;height:5px;border-radius:50%;background:#dc2626;display:inline-block}
 .tsk-tag-pr{background:rgba(37,99,235,.08);color:#2563eb}
 .tsk-tag-pr b{width:5px;height:5px;border-radius:50%;background:var(--a);display:inline-block}
 .tsk-empty{text-align:center;padding:48px 20px;color:var(--t2)}
@@ -1548,6 +1551,12 @@
   color: #34c759 !important;
   box-shadow: inset 0 0 0 1px rgba(52,199,89,0.12) !important;
 }
+:root .tsk-ic-f,
+:root .tsk-det-ic-f {
+  background: linear-gradient(135deg, #fdeaea, #ffe4e8) !important;
+  color: #ff3b30 !important;
+  box-shadow: inset 0 0 0 1px rgba(255,59,48,0.12) !important;
+}
 :root .tsk-ic-pr,
 :root .tsk-det-ic-pr {
   background: linear-gradient(135deg, #e3edfd, #f3e9fe) !important;
@@ -1575,6 +1584,13 @@
 }
 :root .tsk-tag-d b {
   background: #34c759 !important;
+}
+:root .tsk-tag-f {
+  background: rgba(255,59,48,0.1) !important;
+  color: #c0392b !important;
+}
+:root .tsk-tag-f b {
+  background: #ff3b30 !important;
 }
 :root .tsk-tag-pr {
   background: rgba(0,113,227,0.08) !important;
@@ -2027,6 +2043,7 @@
 :root[data-theme-mode="dark"] .tg-d { background: var(--chip-bg); color: var(--t2); }
 :root[data-theme-mode="dark"] .tsk-ic-p, .tsk-det-ic-p { background: linear-gradient(135deg,rgba(234,90,12,.18),rgba(216,48,118,.16)); color: #ffb27a; box-shadow: inset 0 0 0 1px rgba(234,90,12,.14); }
 :root[data-theme-mode="dark"] .tsk-ic-d, .tsk-det-ic-d { background: linear-gradient(135deg,rgba(28,164,76,.18),rgba(49,104,224,.16)); color: #7ee0a0; box-shadow: inset 0 0 0 1px rgba(28,164,76,.14); }
+:root[data-theme-mode="dark"] .tsk-ic-f, .tsk-det-ic-f { background: linear-gradient(135deg,rgba(220,38,38,.18),rgba(216,48,118,.16)); color: #ff9b9b; box-shadow: inset 0 0 0 1px rgba(220,38,38,.14); }
 :root[data-theme-mode="dark"] .tsk-ic-pr, .tsk-det-ic-pr { background: linear-gradient(135deg,rgba(49,104,224,.18),rgba(123,60,242,.16)); color: #9dc0ff; box-shadow: inset 0 0 0 1px rgba(49,104,224,.14); }
 :root[data-theme-mode="dark"] .project-hero-welcome { background: linear-gradient(135deg,rgba(49,104,224,.09) 0%,rgba(123,60,242,.07) 45%,rgba(216,48,118,.05) 100%); box-shadow: 0 12px 32px rgba(0,0,0,.45); }
 
@@ -2048,6 +2065,7 @@
   :root[data-theme-mode="auto"] .tg-d { background: var(--chip-bg); color: var(--t2); }
   :root[data-theme-mode="auto"] .tsk-ic-p, .tsk-det-ic-p { background: linear-gradient(135deg,rgba(234,90,12,.18),rgba(216,48,118,.16)); color: #ffb27a; box-shadow: inset 0 0 0 1px rgba(234,90,12,.14); }
   :root[data-theme-mode="auto"] .tsk-ic-d, .tsk-det-ic-d { background: linear-gradient(135deg,rgba(28,164,76,.18),rgba(49,104,224,.16)); color: #7ee0a0; box-shadow: inset 0 0 0 1px rgba(28,164,76,.14); }
+  :root[data-theme-mode="auto"] .tsk-ic-f, .tsk-det-ic-f { background: linear-gradient(135deg,rgba(220,38,38,.18),rgba(216,48,118,.16)); color: #ff9b9b; box-shadow: inset 0 0 0 1px rgba(220,38,38,.14); }
   :root[data-theme-mode="auto"] .tsk-ic-pr, .tsk-det-ic-pr { background: linear-gradient(135deg,rgba(49,104,224,.18),rgba(123,60,242,.16)); color: #9dc0ff; box-shadow: inset 0 0 0 1px rgba(49,104,224,.14); }
   :root[data-theme-mode="auto"] .project-hero-welcome { background: linear-gradient(135deg,rgba(49,104,224,.09) 0%,rgba(123,60,242,.07) 45%,rgba(216,48,118,.05) 100%); box-shadow: 0 12px 32px rgba(0,0,0,.45); }
   :root[data-theme-mode="auto"] .project-card { border-color: rgba(255,255,255,0.08) !important; }

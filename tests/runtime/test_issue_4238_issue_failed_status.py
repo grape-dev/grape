@@ -239,3 +239,72 @@ class TestFailedStatus:
         assert {"processing", "cancelled"} <= set(_TASK_STATUS_FLOWS["failed"])
         assert "completed" not in _TASK_STATUS_FLOWS["failed"]
         assert "failed" in _PENDING_REVIEW_SOURCE_STATUSES
+    def test_recover_orphan_event_terminal_backfills_issue_failed(self):
+        """孤儿/超时 sweeper 判死（Issue #4238 原始复现路径）→ issue 落 failed（QA B1）。"""
+        from src.domains.runtime.engine.service import _recover_orphan_event_terminal
+        _mk_issue("processing")
+        seq = _mk_event("running")
+        with db_lock:
+            c = db.cursor()
+            changed = _recover_orphan_event_terminal(
+                c, seq, reason="engine offline (sweeper)", phase="timeout")
+            db.commit()
+        assert changed == 1
+        assert _issue_status() == "failed"
+
+    def test_recover_orphan_event_terminal_keeps_processing_with_other_node(self):
+        """仍有其它在跑节点 → 孤儿判死不回写 failed（多节点中途失败口径）。"""
+        from src.domains.runtime.engine.service import _recover_orphan_event_terminal
+        _mk_issue("processing")
+        seq = _mk_event("running")
+        _mk_task("t4238-other", seq + 1, "running")
+        with db_lock:
+            c = db.cursor()
+            changed = _recover_orphan_event_terminal(
+                c, seq, reason="engine offline (sweeper)", phase="timeout")
+            db.commit()
+        assert changed == 1
+        assert _issue_status() == "processing"
+
+    def test_cascade_event_terminal_backfills_issue_failed(self):
+        """update_task_status / converge 走的级联判死 → issue 落 failed（QA B1）。"""
+        from src.domains.runtime.engine.service import _cascade_event_terminal
+        _mk_issue("processing")
+        seq = _mk_event("running")
+        _mk_task("t4238-self", seq, "failed")
+        with db_lock:
+            c = db.cursor()
+            assert _cascade_event_terminal(c, seq, "failed", exit_code=1) is True
+            db.commit()
+        assert _issue_status() == "failed"
+
+    def test_cascade_event_terminal_not_write_failed_on_cancelled(self):
+        """任务 cancelled 级联 → 不把 issue 置 failed。"""
+        from src.domains.runtime.engine.service import _cascade_event_terminal
+        _mk_issue("processing")
+        seq = _mk_event("running")
+        _mk_task("t4238-self", seq, "cancelled")
+        with db_lock:
+            c = db.cursor()
+            assert _cascade_event_terminal(c, seq, "cancelled") is True
+            db.commit()
+        assert _issue_status() == "processing"
+
+    def test_converge_event_to_task_backfills_issue_failed(self):
+        """补偿收敛入口 converge_event_to_task → issue 落 failed（QA B1 调用方）。"""
+        from src.domains.runtime.engine.service import converge_event_to_task
+        _mk_issue("processing")
+        seq = _mk_event("running")
+        _mk_task("t4238-self", seq, "failed")
+        out = converge_event_to_task("t4238-self")
+        assert out.get("status") == "converged", out
+        assert _issue_status() == "failed"
+
+    def test_terminal_disposition_close_excludes_failed(self):
+        """terminal_disposition.close_issue 不得把 failed 旁路成 completed（QA X8）。"""
+        from src.api.terminal_disposition import _CLOSABLE_ISSUE_STATUSES, close_issue
+        assert "failed" not in _CLOSABLE_ISSUE_STATUSES
+        _mk_issue("failed")
+        close_issue(_REPO, _NUM)
+        # failed 不在可关闭集合 → 状态不被改为 completed
+        assert _issue_status() == "failed"

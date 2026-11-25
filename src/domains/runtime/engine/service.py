@@ -4309,6 +4309,21 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
         # 1054 时整段跳过 → 守卫残留 30min）。
         _release_event_active_guard(cursor, event_seq, triggered_by, _task_status)
     _cascade_clear_failure(event_seq)
+    # Issue #4238：级联判失败（超时/孤儿/引擎离线兜底）同样回写需求层 failed，
+    # 与 _fail_event/update_event_status 口径一致；无其它在跑节点才迁移。
+    if _event_status == "failed":
+        try:
+            _evt = cursor.execute(
+                "SELECT repo_key, issue_id FROM events WHERE seq=?",
+                (event_seq,)).fetchone()
+            if _evt and _evt[0]:
+                from src.domains.runtime.issues_center import (
+                    mark_issue_failed_with_cursor)
+                mark_issue_failed_with_cursor(
+                    cursor, _evt[0] or "", _evt[1] or "", event_seq)
+        except Exception as _ife:  # noqa: BLE001 - 回写失败不得阻断收敛
+            log.warning(f"_cascade_event_terminal: issue failed writeback "
+                        f"failed seq={event_seq}: {_ife}")
     if _missing:
         _missing_label = _cascade_metrics.observe_degraded(_missing)
         log.warning(f"_cascade_event_terminal: degraded for event {event_seq} -> {status} "
@@ -4434,7 +4449,21 @@ def _recover_orphan_event_terminal(cursor, event_seq: int, *, reason: str, phase
         "UPDATE events SET status='failed', exit_code=?, completed_at=?, result=?"
         + _failure_sql + f" WHERE seq=? AND status IN ({_placeholders})",
         (exit_code, _now, reason) + _failure_param + (event_seq, *statuses))
-    return getattr(cur, "rowcount", 0) or 0
+    _changed = getattr(cur, "rowcount", 0) or 0
+    # Issue #4238：孤儿/超时判死（runtime 离线 sweeper 兜底回收等）同样回写需求层 failed，
+    # 否则 Issue #4238 原始复现场景下 issue 仍停留 processing。无其它在跑节点才迁移。
+    if _changed:
+        try:
+            _evt = cursor.execute(
+                "SELECT repo_key, issue_id FROM events WHERE seq=?",
+                (event_seq,)).fetchone()
+            if _evt and _evt[0]:
+                from src.domains.runtime.issues_center import mark_issue_failed_with_cursor
+                mark_issue_failed_with_cursor(cursor, _evt[0] or "", _evt[1] or "", event_seq)
+        except Exception as _ife:
+            log.warning(f"_recover_orphan_event_terminal: issue failed writeback "
+                        f"failed seq={event_seq}: {_ife}")
+    return _changed
 
 
 def mark_task_takeover(task_id: str) -> dict:

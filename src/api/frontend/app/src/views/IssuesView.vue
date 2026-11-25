@@ -344,14 +344,14 @@
               </button>
               <template v-if="!sel.is_pr_event">
                 <button
-                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled' && sel.status !== 'failed'"
+                  v-if="!isTerminal(sel.status)"
                   class="tsk-btn tsk-btn-primary"
                   @click="confirmTaskDone(sel, $event)"
                 >
                   ✓ {{ t('confirm_done') }}
                 </button>
                 <button
-                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled' && sel.status !== 'failed'"
+                  v-if="!isTerminal(sel.status)"
                   :class="
                     isRepoAdmin ? 'tsk-btn tsk-btn-primary isk-admin-btn' : 'tsk-btn tsk-btn-ghost'
                   "
@@ -575,7 +575,7 @@
           <button class="tsk-btn tsk-btn-ghost" @click="openCopyModal(detailView)">
             ⎘ {{ td('detail.copy_task') }}
           </button>
-          <template v-if="detailView.status !== 'completed' && detailView.status !== 'cancelled' && detailView.status !== 'failed'">
+          <template v-if="!isTerminal(detailView.status)">
             <button class="tsk-btn tsk-btn-primary" @click="confirmTaskDone(detailView, $event)">
               ✓ {{ t('confirm_done') }}
             </button>
@@ -1253,6 +1253,10 @@ const STAGE_COLORS = {
   done: 'var(--g)',
   '': 'var(--t3)',
 }
+// Issue #4238：卡片终态判定单点（completed/cancelled/failed 均不可再走确认完成/管理员确认）。
+function isTerminal(status) {
+  return status === 'completed' || status === 'cancelled' || status === 'failed'
+}
 function statusInfo(tk) {
   const ms = mapStatusL(tk)
   const m = {
@@ -1262,7 +1266,8 @@ function statusInfo(tk) {
     pending_review: { ic: '◉', cls: 'tsk-tag-pr', rIc: 'tsk-ic-pr' },
     done: { ic: '✓', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
     cancelled: { ic: '✕', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
-    failed: { ic: '!', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
+    // Issue #4238：失败待处置用独立失败样式，不再复用完成/取消的绿色完成态。
+    failed: { ic: '!', cls: 'tsk-tag-f', rIc: 'tsk-ic-f' },
   }
   const c = m[ms] || m.pending
   // Issue #4234：卡片状态点文案与列头同源（STATUS_VIEW_MAP），列「处理中」卡「待处理」不再出现

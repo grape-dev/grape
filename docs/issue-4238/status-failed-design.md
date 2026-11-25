@@ -23,14 +23,25 @@
 
 ## 失败回写判定
 
-失败终态收口（`_fail_event`、`update_event_status`、`update_event_complete`）统一调用
-`issues_center.mark_issue_failed_if_no_active_nodes(repo_key, issue_id, event_seq)`：
+失败终态收口统一走**同一份判定口径**，分两个入口复用同一实现：
+
+- 事件终态钩子已持独立事务（`_fail_event`、`update_event_status`、
+  `update_event_complete`）→ `issues_center.mark_issue_failed_if_no_active_nodes`；
+- 已在 `db_lock` / sweeper 专用连接事务内的级联与孤儿判死路径
+  （`_cascade_event_terminal`、`_recover_orphan_event_terminal`，及其调用方
+  `update_task_status`、`converge_event_to_task`、`engine/cleanup.py` 的
+  stuck-event sweeper、`sweep_no_session.py`）→
+  `issues_center.mark_issue_failed_with_cursor`（同口径、不加锁、不提交，避免在
+  临界区内嵌套获取不可重入的 `db_lock`）。
+
+判定条件：
 
 1. 该需求 `agent_tasks` 中除本次失败事件外不存在 `ACTIVE_TASK_STATUSES`
    （`queued` / `dispatched` / `running` / `pending_self_report`）节点；
 2. 该需求当前 `status` 为 `active` 或 `processing`。
 
-两个条件同时满足才把 `issue.status` 置 `failed`，否则保持原状态。
+两个条件同时满足才把 `issue.status` 置 `failed`，否则保持原状态。因此
+「runtime 离线、sweeper 兜底回收」这条 Issue #4238 原始复现路径同样会落 `failed`。
 
 ## 多节点中途失败口径
 
@@ -61,6 +72,11 @@
 - `finalize_org_issue_aggregation`：组织聚合目标态已由聚合结果决定（含 `failed` /
   `needs_review` / `completed` / `cancelled`），此处按聚合目标覆盖子需求终态，属于
   聚合结算而非用户直接确认完成。
+
+**明确排除**：`terminal_disposition.close_issue` 从 `_CLOSABLE_ISSUE_STATUSES` 中排除
+`failed`（该集合虽与 `RESUMABLE_ISSUE_STATUSES` 同源，但单列失败移除），避免「终态载体
+人工处置 → close」把失败单旁路成 `completed` 而绕过 confirm-done 的 400 门。失败单只能
+经 `resume` 恢复或人工取消。
 
 ## 看板与查询
 

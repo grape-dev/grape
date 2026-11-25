@@ -35,6 +35,19 @@ from src.kernel.issue_ident import (SYNTHETIC_CARD_STAGE, card_stage_for_new_iss
 from src.kernel.config import log, WORKSPACE_DIR
 
 from src.kernel import task_conversation_metrics
+from src.api.pipeline_constants import FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES
+
+# Issue #4238：failed 状态在 SQL IN 子句中的单源派生，避免字面量在多处散落漂移。
+# 可被「关闭 / 组织聚合 / 末节点收口」推进的来源状态（常规运行态 + 暂停态 + 待审核 + 失败）。
+_PROGRESS_SOURCE_STATUSES = (
+    "active", "processing", "awaiting_input", "pending_review", FAILED_ISSUE_STATUS)
+_PROGRESS_SOURCE_SQL = ",".join(f"'{s}'" for s in _PROGRESS_SOURCE_STATUSES)
+# 末节点收口（finalize_issue_to_pending_review）来源：不含已在 pending_review 的单。
+_FINALIZE_SOURCE_STATUSES = tuple(
+    s for s in _PROGRESS_SOURCE_STATUSES if s != "pending_review")
+_FINALIZE_SOURCE_SQL = ",".join(f"'{s}'" for s in _FINALIZE_SOURCE_STATUSES)
+# 无其它在跑节点时的收口来源（待审核 / 人工关闭）。
+_ACTIVE_OR_FAILED_SQL = f"'active','processing','{FAILED_ISSUE_STATUS}'"
 
 
 class _OwnedCursor:
@@ -670,7 +683,7 @@ def close_issue_tasks(repo_key: str, issue_number: int) -> int:
             # 只认人工推进的 done（Web 确认 / 管理员确认）→ directly completed
             c.execute(
                 "UPDATE issue SET status='completed', completed_reason='issue_closed', completed_at=datetime('now') "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing','awaiting_input','pending_review','failed')",
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_PROGRESS_SOURCE_SQL})",
                 (repo_key, issue_number)
             )
         elif _stage == "done":
@@ -698,7 +711,7 @@ def close_issue_tasks(repo_key: str, issue_number: int) -> int:
             # Issue #85: 无 issue_state 记录（stage 为空）时也走此路径
             c.execute(
                 "UPDATE issue SET status='pending_review', completed_reason=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing','failed')",
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_ACTIVE_OR_FAILED_SQL})",
                 (repo_key, issue_number)
             )
             _promoted_review = c.rowcount
@@ -761,7 +774,7 @@ def _close_issue_tasks_bot_takeover(repo_key: str, issue_number: int) -> int:
             # 没有 agent 在运行 → 设为 pending_review（Issue #85: 同步 processing 任务）
             c.execute(
                 "UPDATE issue SET status='pending_review', completed_reason=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing','failed')",
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_ACTIVE_OR_FAILED_SQL})",
                 (repo_key, issue_number))
             _promoted_review = c.rowcount
             set_issue_stage(repo_key, _issue_id, "pending_review", "bot_takeover")
@@ -959,8 +972,8 @@ def _resume_issue_waiting(repo_key: str, issue_number: int,
 
 # 可被审核点置位覆盖的源状态（与旧 UPDATE 的 IN 集合严格一致）。
 # Issue #4238：failed 与 finalize_issue_to_pending_review/_review_pass 的 SQL 口径对齐，
-# 失败单据被迟到审核通过/审核点结算时可收口到 pending_review。
-_PENDING_REVIEW_SOURCE_STATUSES = ("active", "processing", "awaiting_input", "failed")
+# 失败单据被迟到审核通过/审核点结算时可收口到 pending_review；直接复用同一份单源集合。
+_PENDING_REVIEW_SOURCE_STATUSES = _FINALIZE_SOURCE_STATUSES
 
 
 def _set_issue_pending_review_with_prior(repo_key: str, issue_number: int,
@@ -1251,14 +1264,14 @@ def finalize_org_issue_aggregation(dispatch: dict, targets: list[dict],
             c.execute(
                 "UPDATE issue SET status=?, completed_reason=?, completed_at=datetime('now') "
                 "WHERE repo_key=? AND issue_number=? AND status IN "
-                "('active','processing','awaiting_input','pending_review','failed')",
+                f"({_PROGRESS_SOURCE_SQL})",
                 (target_status, reason, org_repo_key, issue_number),
             )
         else:
             c.execute(
                 "UPDATE issue SET status=?, completed_reason=NULL, completed_at=NULL "
                 "WHERE repo_key=? AND issue_number=? AND status IN "
-                "('active','processing','awaiting_input','pending_review','failed')",
+                f"({_PROGRESS_SOURCE_SQL})",
                 (target_status, org_repo_key, issue_number),
             )
         _rt_db.commit()
@@ -1355,8 +1368,13 @@ def _read_issue_status(repo_key: str, issue_number: int, c=None) -> str:
         log.warning(f"read issue status failed {repo_key}/#{issue_number}: {_e}")
         return ""
 
-def mark_issue_failed_if_no_active_nodes(repo_key: str, issue_ref, event_seq: int = 0) -> bool:
-    """Issue #4238：节点失败时在「无其它在跑节点」前提下把需求置为 failed。
+def mark_issue_failed_with_cursor(cursor, repo_key: str, issue_ref,
+                                  event_seq: int = 0) -> bool:
+    """Issue #4238：cursor/事务内版失败回写（不加锁、不提交，由调用方持有事务）。
+
+    与 :func:`mark_issue_failed_if_no_active_nodes` 同口径，供已持 ``db_lock`` 或
+    sweeper 专用连接游标的终态收敛路径复用（级联/孤儿/引擎离线 sweeper），避免在
+    临界区内嵌套获取不可重入的 ``db_lock``。
 
     口径（Spec v2）：
     - 仅当该 issue 当前 status ∈ {active, processing} 时允许迁移，避免覆盖
@@ -1365,27 +1383,41 @@ def mark_issue_failed_if_no_active_nodes(repo_key: str, issue_ref, event_seq: in
       本次失败事件 ``event_seq``，其自身任务行不计入「其它在跑节点」；
     - 任一条件不满足即不动状态（多节点中途失败仍保持 processing）。
     """
+    from src.api.pipeline_constants import FAILED_ISSUE_STATUS
     from src.kernel.issue_ident import card_ident_number
     from src.kernel.task_states import ACTIVE_TASK_STATUSES
     num = card_ident_number(issue_ref)
     if not num:
         return False
+    _ph = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
+    cursor.execute(
+        "SELECT 1 FROM agent_tasks WHERE repo_key=? "
+        "AND (issue_id=? OR issue_id=?) AND status IN (" + _ph + ") "
+        "AND (event_seq IS NULL OR event_seq<>?) LIMIT 1",
+        (repo_key, f"#{num}", str(num), *ACTIVE_TASK_STATUSES, int(event_seq or 0)))
+    if cursor.fetchone() is not None:
+        return False
+    cursor.execute(
+        "UPDATE issue SET status=?, completed_reason=NULL, completed_at=NULL "
+        "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing')",
+        (FAILED_ISSUE_STATUS, repo_key, num))
+    return bool(getattr(cursor, "rowcount", 0) or 0)
+
+
+def mark_issue_failed_if_no_active_nodes(repo_key: str, issue_ref, event_seq: int = 0) -> bool:
+    """Issue #4238：节点失败时在「无其它在跑节点」前提下把需求置为 failed（加锁提交版）。
+
+    供事件终态钩子（``_fail_event`` / ``update_event_status`` / ``update_event_complete``）
+    调用；已持有事务的路径改用 :func:`mark_issue_failed_with_cursor`。
+    """
+    from src.kernel.issue_ident import card_ident_number
+    num = card_ident_number(issue_ref)
+    if not num:
+        return False
     try:
-        _ph = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
         with db_lock:
             c = _rt_db.cursor()
-            c.execute(
-                "SELECT 1 FROM agent_tasks WHERE repo_key=? "
-                "AND (issue_id=? OR issue_id=?) AND status IN (" + _ph + ") "
-                "AND (event_seq IS NULL OR event_seq<>?) LIMIT 1",
-                (repo_key, f"#{num}", str(num), *ACTIVE_TASK_STATUSES, int(event_seq or 0)))
-            if c.fetchone() is not None:
-                return False
-            c.execute(
-                "UPDATE issue SET status=?, completed_reason=NULL, completed_at=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing')",
-                ("failed", repo_key, num))
-            changed = c.rowcount > 0
+            changed = mark_issue_failed_with_cursor(c, repo_key, num, event_seq)
             _rt_db.commit()
         if changed:
             log.info(f"Issue #{num} -> failed (no other active nodes, seq={event_seq})")
@@ -1702,7 +1734,7 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             c = _rt_db.cursor()
             c.execute(
                 "UPDATE issue SET status='pending_review', completed_reason=NULL, completed_at=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing','awaiting_input','failed')",
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_FINALIZE_SOURCE_SQL})",
                 (repo_key, _num))
             _rt_db.commit()
             _changed = c.rowcount > 0
@@ -1779,7 +1811,7 @@ def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processi
                 c.execute(
                     "UPDATE issue SET status='pending_review', completed_reason=NULL, completed_at=NULL "
                     "WHERE repo_key=? AND issue_number=? "
-                    "AND status IN ('active','processing','awaiting_input','pending_review','failed')",
+                    f"AND status IN ({_PROGRESS_SOURCE_SQL})",
                     (repo_key, issue_number))
                 _rt_db.commit()
                 _changed = c.rowcount > 0
@@ -2771,15 +2803,16 @@ class TaskStatusBody(BaseModel):
     status: str = ""
 
 _TASK_STATUS_FLOWS = {
-    "active": ("processing", "awaiting_input", "pending_review", "cancelled", "failed"),
-    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active", "failed"),
+    "active": ("processing", "awaiting_input", "pending_review", "cancelled", FAILED_ISSUE_STATUS),
+    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active", FAILED_ISSUE_STATUS),
     "awaiting_input": ("processing", "pending_review", "cancelled"),
     "pending_review": ("processing", "completed", "cancelled"),
     "completed": ("pending_review",),
     "cancelled": ("active",),
-    # Issue #4238：failed 为可恢复终态，只允许回到 processing（重派/恢复）或 cancelled；
-    # 禁止直接 completed（confirm-done/admin-confirm-done 另有 400 拦截）。
-    "failed": ("processing", "cancelled", "pending_review"),
+    # Issue #4238：failed 为可恢复终态，允许回到 processing（重派/恢复）、cancelled（人工取消）
+    # 或 pending_review（迟到审核点结算）；禁止直接 completed（confirm-done/admin-confirm-done
+    # 另有 400 拦截）。
+    FAILED_ISSUE_STATUS: ("processing", "cancelled", "pending_review"),
 }
 
 class TaskConfirmBody(BaseModel):
@@ -4135,7 +4168,8 @@ def _rollback_pending_issue_trigger(repo_key: str, issue_num) -> bool:
             return False
         c.execute(
             "UPDATE issue SET stage='created', owner_agent=?, "
-            "status=CASE WHEN status IN ('cancelled','completed') THEN status ELSE 'active' END, "
+            f"status=CASE WHEN status IN ('cancelled','completed','{FAILED_ISSUE_STATUS}') "
+            "THEN status ELSE 'active' END, "
             "updated_at=datetime('now') "
             "WHERE repo_key=? AND issue_number=? AND stage='vod'",
             (_STAGE_CREATED_OWNER, repo_key, str(issue_num)))
@@ -6016,4 +6050,5 @@ def _collect_issue_media_attachments(owner: str, repo: str, issue_number, texts,
 # 用户手工上传的附件一律保留。
 _AUTO_TRANSFER_PREFIXES = ("user-image-", "user-attachment-")
 
-_CANCELLABLE_ISSUE_STATUSES = ("active", "processing", "awaiting_input", "pending_review", "failed")
+# Issue #4238：可取消集合与「人工处置可恢复」同源（含 failed）。
+_CANCELLABLE_ISSUE_STATUSES = RESUMABLE_ISSUE_STATUSES
