@@ -1636,6 +1636,14 @@ def toggle_scene_like(market_id: int, user: dict = Depends(require_no_session_to
     return {"liked": liked, "like_count": like_count}
 
 class CreateBranchRequest(BaseModel):
+    """建分支入参（Issue #3922）。
+
+    - ``branch_name``：只收**分支名**（不收 ``refs/heads/x`` 全 ref）；非法即
+      400 ``INVALID_BRANCH_NAME``（field=branch_name）。
+    - ``refs``：来源分支名**或提交 SHA**（commit-ish），默认 ``main``；非法即
+      400 ``INVALID_SOURCE_REF``（field=refs）。
+    """
+
     branch_name: str
     refs: str = "main"
 

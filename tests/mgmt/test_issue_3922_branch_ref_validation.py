@@ -206,6 +206,39 @@ class TestMapUpstreamError:
         placeholder = em.upstream_error_message("token: required")
         assert placeholder == "token: required", placeholder
 
+    def test_json_without_readable_reason_uses_fallback(self):
+        # 合法 JSON 但无 message 键：不得把报文碎片（"code":"x","url":"）当原因回吐
+        detail = '{"code":"x","url":"https://api.gitcode.com/v5/repos/o/r/pulls/1"}'
+        exc = em.map_upstream_error(400, {"status_code": 400, "detail": detail},
+                                    stage="scenes_branch_create",
+                                    message="创建分支被上游拒绝")
+        assert exc.status_code == 400
+        assert exc.detail["message"] == "创建分支被上游拒绝", exc.detail["message"]
+        assert '"url"' not in exc.detail["message"]
+        _assert_no_upstream_leak(str(exc.detail))
+
+    def test_truncated_json_uses_fallback(self):
+        # 截断 JSON（解析失败）同样不得回吐原文碎片
+        for detail in ('{"error":{"message":"branch locked","url":"https://api.gitcode.com/v5/r',
+                       '{"token":"abc123def456","x":'):
+            assert em.upstream_error_message(detail) == "", detail
+            exc = em.map_upstream_error(400, {"status_code": 400, "detail": detail},
+                                        stage="scenes_branch_create",
+                                        message="创建分支被上游拒绝")
+            assert exc.detail["message"] == "创建分支被上游拒绝", exc.detail["message"]
+            assert '"url"' not in exc.detail["message"]
+            assert '"token"' not in exc.detail["message"]
+            _assert_no_upstream_leak(str(exc.detail))
+
+    def test_json_form_credentials_are_masked(self):
+        # JSON 形态 `"token":"值"`（键后为引号再接冒号）也必须脱敏（#3922 复审 Required）
+        for raw in ('bad request: {"token":"abc123def456"} rejected',
+                    'upstream said "token":"abc123def456" rejected',
+                    '{"error_message":"bad request: {\\"token\\":\\"abc123def456\\"}"}'):
+            msg = em.upstream_error_message(raw)
+            assert "abc123def456" not in msg, msg
+            assert '"token":"***"' in msg, msg
+
     def test_upstream_400_without_detail_uses_fallback_message(self):
         exc = em.map_upstream_error(400, "", stage="scenes_branch_create",
                                     message="创建分支被上游拒绝")

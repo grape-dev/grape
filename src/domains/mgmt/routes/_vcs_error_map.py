@@ -54,11 +54,13 @@ _MESSAGE_KEYS = ("error_message", "message", "msg", "detail",
                  "error_description", "reason", "error")
 
 # 上游报文里的凭据字段：透传前必须脱敏（URL 由 sanitize_upstream_error 剥离）
-# 不再要求「值 ≥8 字符」（短凭据如 `token=abc123` 同样是秘密）；用占位词白名单
-# 保住 "token: required" 这类可读原因，`Authorization: Bearer <token>` 的 Bearer 保留、只遮令牌
+# - 不再要求「值 ≥8 字符」（短凭据如 `token=abc123` 同样是秘密）；
+# - 键后允许一个引号再跟分隔符，覆盖 JSON 形态 `"token":"value"`（#3922 复审 Required）；
+# - `Authorization: Bearer <token>` 只遮令牌、保留 Bearer；
+# - 用占位词白名单保住 "token: required" 这类可读原因。
 _SECRET_RE = re.compile(
     r"(?i)\b(access_token|private_token|refresh_token|token|authorization)\b"
-    r"(\s*[=:]\s*)(\"?)((?:bearer\s+)?)([^\s&\"',;}]+)")
+    r"(\s*\"?\s*[=:]\s*)(\"?)((?:bearer\s+)?)([^\s&\"',;}]+)")
 _SECRET_MASK = "***"
 _SECRET_PLACEHOLDERS = frozenset({
     "required", "missing", "invalid", "expired", "absent", "none", "null",
@@ -67,7 +69,10 @@ _SECRET_PLACEHOLDERS = frozenset({
 
 
 def _mask_secret(match: "re.Match") -> str:
-    """按需遮盖凭据值：占位词/被引号收尾的空值保持原样，其余替换为 ``***``。"""
+    """按需遮盖凭据值：占位词保持原样（保留可读原因），其余值替换为 ``***``。
+
+    空值不匹配正则，因此无需特判；`Authorization: Bearer x` 只替换令牌部分。
+    """
     value = match.group(5)
     if value.lower() in _SECRET_PLACEHOLDERS:
         return match.group(0)
@@ -80,29 +85,12 @@ _BARE_STATUS_RE = re.compile(r"(?i)HTTP\s+\d{3}")
 _MAX_MESSAGE_DEPTH = 3
 
 
-def _pick_message(value, depth: int = 0) -> str:
-    """从上游 detail（dict / JSON 字符串 / 异常）里抽出面向用户的可读 message。"""
-    if value is None or depth > _MAX_MESSAGE_DEPTH:
-        return ""
-    if isinstance(value, dict):
-        for key in _MESSAGE_KEYS:
-            candidate = value.get(key)
-            if isinstance(candidate, str) and candidate.strip():
-                text = candidate.strip()
-                # 候选本身可能是嵌套 JSON（如 VcsApiClient 的 detail 字段），
-                # 直接 return 会把原始报文回吐给用户，必须先递归解析出可读原因
-                if text[0] in "{[":
-                    nested = _pick_message(text, depth + 1)
-                    if nested:
-                        return nested
-                return text
-        for key in _MESSAGE_KEYS:
-            candidate = value.get(key)
-            if isinstance(candidate, (dict, list)):
-                nested = _pick_message(candidate, depth + 1)
-                if nested:
-                    return nested
-        return ""
+def _message_from_text(value, depth: int = 0) -> str:
+    """文本候选 → 可读原因；形似 JSON 但解析不出可读原因时返回空串。
+
+    返回原文会把上游报文碎片（如 ``{"code":"x","url":"`` ）透给客户端（#3922 复审 Required），
+    因此解析失败一律回空、由调用方兜底文案接管。
+    """
     text = str(value).strip()
     if not text:
         return ""
@@ -110,7 +98,7 @@ def _pick_message(value, depth: int = 0) -> str:
         try:
             return _pick_message(json.loads(text), depth + 1)
         except (ValueError, TypeError):
-            return text
+            return ""
     # 异常形态 ``... failed (400): {json}`` → 只取报文尾部再解析，避免前缀噪声进用户文案
     match = _UPSTREAM_FAILED_CODE_RE.search(text)
     if match:
@@ -118,6 +106,30 @@ def _pick_message(value, depth: int = 0) -> str:
         if tail and tail != text:
             return _pick_message(tail, depth + 1)
     return text
+
+
+def _pick_message(value, depth: int = 0) -> str:
+    """从上游 detail（dict / JSON 字符串 / 异常）里抽出面向用户的可读 message。
+
+    抽不出可读原因时一律返回空串，绝不回吐原始报文（明文/截断 JSON 都算不可读）。
+    """
+    if value is None or depth > _MAX_MESSAGE_DEPTH:
+        return ""
+    if isinstance(value, dict):
+        for key in _MESSAGE_KEYS:
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                # 候选本身可能是嵌套 JSON（如 VcsApiClient 的 detail 字段），
+                # 直接 return 会把原始报文回吐给用户，必须先递归解析出可读原因
+                return _message_from_text(candidate, depth + 1)
+        for key in _MESSAGE_KEYS:
+            candidate = value.get(key)
+            if isinstance(candidate, (dict, list)):
+                nested = _pick_message(candidate, depth + 1)
+                if nested:
+                    return nested
+        return ""
+    return _message_from_text(value, depth)
 
 
 def upstream_error_message(detail) -> str:
