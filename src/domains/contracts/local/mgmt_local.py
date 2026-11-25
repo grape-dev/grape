@@ -137,6 +137,9 @@ class MgmtServiceLocal(MgmtService):
             "webhook_token": webhook_token,
             "bot_username": data.get("bot_username") or "",
             "org_id": data.get("org_id") or 0,
+            # Issue #3906：平台记录的 hook id。拒绝日志据此区分「哪条 hook 是平台建的、
+            # 哪条是 GitCode 后台残留的陈旧副本」——只读诊断字段，不参与验签。
+            "webhook_id": int(data.get("webhook_id") or 0),
         }
 
     def get_agent_session(self, repo_key: str, agent_type: str) -> dict:
