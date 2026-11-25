@@ -41,6 +41,12 @@ class TestShellcheck:
     def test_script_clean(self):
         exe = shutil.which("shellcheck")
         if not exe:
+            # QA 复审 Suggestion：`make lint` 不含 shellcheck，CI 里 skip 等于不设门禁。
+            if os.environ.get("CI"):
+                pytest.fail(
+                    "shellcheck not installed in CI: install it in the CI image "
+                    "(apt-get install shellcheck) so this guard actually runs"
+                )
             pytest.skip("shellcheck not installed in this environment")
         proc = subprocess.run(
             [exe, "-S", "warning", SCRIPT], capture_output=True, text=True
@@ -84,6 +90,12 @@ class TestStaticContract:
         assert "restarts_total" in text
         assert "grape_watchdog_giveup_total" in text
         assert "# TYPE restarts_total counter" in text
+        # QA 复审 Required 4：systemd 自愈重启也要入指标（NRestarts 含看门狗发起的那部分）
+        assert "systemctl show \"$UNIT\" -p NRestarts" in text
+        assert "grape_worker_unit_nrestarts_total" in text
+        assert "# TYPE grape_worker_unit_nrestarts_total counter" in text
+        # QA 复审 Suggestion：看门狗自身存活心跳序列
+        assert "grape_watchdog_probe_timestamp_seconds" in text
 
     def test_unit_file_contract(self):
         unit = _read(UNIT_FILE)
@@ -92,6 +104,11 @@ class TestStaticContract:
         assert "Restart=on-failure" in unit
         assert "Restart=always" not in unit
         assert "EnvironmentFile=-/etc/grape/grape.env" in unit
+        # QA 复审 Suggestion：root 常驻进程最低加固
+        for directive in ("NoNewPrivileges=yes", "ProtectSystem=strict",
+                          "PrivateTmp=yes", "ProtectHome=read-only"):
+            assert directive in unit, directive
+        assert "StateDirectory=grape/watchdog" in unit
 
     def test_installer_ships_watchdog_from_repo(self):
         ins = _read(INSTALLER)
@@ -103,6 +120,49 @@ class TestStaticContract:
         # 幂等覆盖：restart 对已停单元等同 start（重跑脚本即替换线上旧版）
         assert "systemctl restart grape-worker-watchdog.service" in ins
 
+    def test_installer_installs_watchdog_after_worker_health(self):
+        """QA 复审 Required 1：看门狗必须在 enable --now + 健康核对之后启动。"""
+        ins = _read(INSTALLER)
+        enable_at = ins.index("systemctl enable --now $units")
+        health_at = ins.index("# ── 5. 健康核对")
+        call_at = ins.index("install_worker_watchdog", health_at)
+        assert enable_at < health_at < call_at, "看门狗安装不能早于 worker enable/健康核对"
+
+    def test_installer_port_guard_uses_worker_fact_source(self):
+        """QA 复审 Required 2：端口与事实源不一致必须 exit 1，不能静默进入熔断。"""
+        ins = _read(INSTALLER)
+        assert "worker_port_fact_source" in ins
+        assert "grape-systemd-run.sh" in ins
+        assert "GRAPE_WATCHDOG_PORT" in ins
+        assert "exit 1" in ins
+        assert "不一致" in ins
+
+    def test_worker_port_fact_source_parses_runner(self):
+        """事实源解析不能误取 mport（39083）；必须取 worker 的 port=。"""
+        ins = _read(INSTALLER)
+        start = ins.index("worker_port_fact_source() {")
+        end = ins.index("\n}", start) + 2
+        func = ins[start:end]
+        code = "REPO=%r\n%s\nworker_port_fact_source\n" % (ROOT, func)
+        proc = subprocess.run(
+            ["bash", "-c", code], capture_output=True, text=True, timeout=30
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "38083"
+
+    def test_installer_seeds_last_restart_ts(self):
+        """QA 复审 Required 1：首启给 last_restart_ts 一个宽限基准。"""
+        ins = _read(INSTALLER)
+        assert "last_restart_ts" in ins
+        assert "date +%s" in ins
+
+    def test_script_fails_closed_on_unwritable_state_dir(self):
+        """QA 复审 Required 3：不可写必须 fail-closed，而非 fail-open。"""
+        text = _read(SCRIPT)
+        assert "ensure_state_dir" in text
+        assert "refusing to run fail-open" in text
+        assert "STATE_DIR not writable" in text
+
     def test_alert_rules(self):
         pytest.importorskip("yaml")
         import yaml
@@ -112,10 +172,17 @@ class TestStaticContract:
         giveup = rules["GrapeWorkerWatchdogGiveup"]
         assert giveup["labels"]["severity"] == "critical"
         assert "increase(grape_watchdog_giveup_total[1h]) > 0" in giveup["expr"]
+        assert "STOPPED INTERVENING" in giveup["annotations"]["description"], "giveup 文案应为「看门狗停止介入」"
         storm = rules["GrapeWorkerWatchdogRestartStorm"]
         assert storm["labels"]["severity"] == "warning"
-        # 与验收阈值同口径：单机 restarts_total 1h 增量 ≤ 2
-        assert "increase(restarts_total[1h]) > 2" in storm["expr"]
+        # QA 复审 Required 4：总重启用 systemd NRestarts（含自愈），并限定 worker unit
+        assert "grape_worker_unit_nrestarts_total" in storm["expr"]
+        assert 'unit="grape@worker.service"' in storm["expr"]
+        assert "> 2" in storm["expr"]
+        # QA 复审 Suggestion：看门狗心跳陈旧告警
+        stale = rules["GrapeWorkerWatchdogStale"]
+        assert stale["labels"]["severity"] == "warning"
+        assert "grape_watchdog_probe_timestamp_seconds" in stale["expr"]
 
 
 # ───────────────────── 行为级状态机（shim 假体驱动 cycle()）─────────────────────
@@ -125,6 +192,13 @@ echo "systemctl $*" >> "$CALLS"
 case "$*" in
     *"ActiveEnterTimestamp"*)
         if [ -s "$UNIT_TS" ]; then cat "$UNIT_TS"; else echo 0; fi
+        ;;
+    *"NRestarts"*)
+        echo "${NRESTARTS:-0}"
+        ;;
+    restart\ *)
+        if [ "${RESTART_FAIL:-0}" = "1" ]; then exit 1; fi
+        exit 0
         ;;
     *) exit 0 ;;
 esac
@@ -319,6 +393,14 @@ class TestThresholdAndReset:
         assert _state(state, "fail_count") == "0"
         assert "systemctl restart" not in calls
 
+    def test_restart_failure_is_logged(self):
+        """QA 复审 Suggestion：systemctl restart 失败分支必须显式记录。"""
+        out, calls, state = _run_cycles(
+            None, cycles=1, env={"GRAPE_WATCHDOG_THRESHOLD": "1", "RESTART_FAIL": "1"}
+        )
+        assert "systemctl restart grape@worker.service failed" in out
+        assert _state(state, "restarts_total") == "1"
+
 
 class TestReadyPollAndBackoff:
     def test_ready_poll_restores_and_resets_rounds(self):
@@ -343,6 +425,18 @@ class TestReadyPollAndBackoff:
         assert "exponential backoff 5s before next restart round" in out
         assert "sleep 5" in calls, "第 1 轮失败后退避 5s"
 
+    def test_prom_exports_systemd_nrestarts_and_heartbeat(self):
+        """QA 复审 Required 4 + Suggestion：NRestarts（含自愈）与看门狗心跳入 prom。"""
+        out, calls, state = _run_cycles(
+            None, cycles=1, probe_status="ok", env={"NRESTARTS": "7"}
+        )
+        with open(os.path.join(str(state), "watchdog.prom")) as f:
+            prom = f.read()
+        assert 'grape_worker_unit_nrestarts_total{unit="grape@worker.service"} 7' in prom
+        assert "grape_watchdog_probe_timestamp_seconds{unit=\"grape@worker.service\"}" in prom
+        # 每轮 cycle 都会刷新心跳（即使探活成功也会 write_prom）
+        assert "systemctl show grape@worker.service -p NRestarts --value" in calls
+
     def test_backoff_sequence_is_exponential(self):
         """> 根因④前半：失败轮次之间按 5→30→120 退避（600 为封顶值）。"""
         out, calls, state = _run_cycles(
@@ -352,6 +446,26 @@ class TestReadyPollAndBackoff:
         assert "sleep 30" in calls
         assert "sleep 120" in calls
         assert _state(state, "rounds") == "3"
+
+    def test_backoff_600_is_the_cap(self, tmp_path):
+        """QA 复审 Suggestion：600 是 rows>4 的封顶（默认 4 轮即熔断，不会走到 600）。"""
+        driver = _write_exec(
+            tmp_path,
+            "backoff_driver.sh",
+            "#!/usr/bin/env bash\nset -uo pipefail\nsource \"$SCRIPT_PATH\"\n"
+            "for r in 1 2 3 4 5 9; do echo \"$r=$(backoff_for \"$r\")\"; done\n",
+        )
+        env = dict(os.environ, SCRIPT_PATH=SCRIPT)
+        proc = subprocess.run(
+            ["bash", driver], capture_output=True, text=True, env=env, timeout=30
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "1=5" in proc.stdout
+        assert "2=30" in proc.stdout
+        assert "3=120" in proc.stdout
+        assert "4=600" in proc.stdout
+        assert "5=600" in proc.stdout
+        assert "9=600" in proc.stdout
 
 
 class TestGiveupBreaker:
@@ -389,6 +503,15 @@ class TestGiveupBreaker:
         )
         assert calls.count("systemctl restart grape@worker.service") == 1
         assert _state(state, "rounds") == "1"
+
+    def test_giveup_log_is_throttled(self):
+        """QA 复审 Suggestion：熔断态日志节流，避免每 20s 刷 journal。"""
+        out, calls, state = _run_cycles(
+            None, cycles=8, env={"GRAPE_WATCHDOG_THRESHOLD": "1"}
+        )
+        # 进入熔断后的第一个周期记一条 WARN，其后 5min 内不再重复
+        assert out.count("manual attention required") == 1
+        assert _state(state, "giveup_total") == "1"
 
 
 class TestProbeRealSockets:
@@ -465,6 +588,70 @@ class TestProbeRealSockets:
             srv.close()
             for conn in accepted:
                 conn.close()
+
+    def test_http_error_5xx(self, tmp_path):
+        """QA 复审 Suggestion：5xx 必须归类为 http-error:<code>，不能误判为 ok。"""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b"unavailable")
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            out = self._run_probe(tmp_path, port)
+            assert "PROBE_RC=1 STATUS=http-error:503" in out
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestStateDirFailClosed:
+    """QA 复审 Required 3：STATE_DIR 不可写必须 fail-closed（不能 fail-open 永不重启）。"""
+
+    def test_unwritable_state_dir_exits_nonzero(self, tmp_path):
+        blocker = tmp_path / "state-is-a-file"
+        blocker.write_text("not a directory")
+        env = dict(os.environ)
+        env["GRAPE_WATCHDOG_STATE_DIR"] = str(blocker)
+        env["GRAPE_WATCHDOG_PROM_FILE"] = str(blocker / "watchdog.prom")
+        proc = subprocess.run(
+            ["bash", SCRIPT], capture_output=True, text=True, env=env, timeout=15
+        )
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "not creatable/writable" in (proc.stdout + proc.stderr)
+
+    def test_first_boot_seeds_last_restart_ts(self, tmp_path):
+        """QA 复审 Required 1：首启 last_restart_ts 缺失时补宽限基准。"""
+        state_dir = tmp_path / "state"
+        prom = tmp_path / "watchdog.prom"
+        env = dict(os.environ)
+        env.update({
+            "GRAPE_WATCHDOG_STATE_DIR": str(state_dir),
+            "GRAPE_WATCHDOG_PROM_FILE": str(prom),
+            "GRAPE_WATCHDOG_PORT": str(_free_port()),
+            # 探活周期设大，确保进入循环后很快被 timeout 杀掉；
+            # 只需检查 ensure_state_dir 已写入 last_restart_ts 即可。
+            "GRAPE_WATCHDOG_INTERVAL": "60",
+        })
+        before = int(time.time())
+        try:
+            subprocess.run(
+                ["bash", SCRIPT], capture_output=True, text=True, env=env, timeout=3
+            )
+        except subprocess.TimeoutExpired:
+            pass  # main_loop 常驻是预期；只验证启动期副作用
+        seeded = (state_dir / "last_restart_ts").read_text().strip()
+        assert seeded.isdigit()
+        assert int(seeded) >= before
 
 
 class _TmpDir:
