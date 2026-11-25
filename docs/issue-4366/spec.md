@@ -44,13 +44,13 @@
 | 决策 | 选择 | 理由 |
 |---|---|---|
 | 落地形态 | `grape_t_event_agent_logs(event_seq, idx, type, ts, data, truncated)`，PK(event_seq, idx) | 子表天然规避 MEDIUMTEXT 整行重写；A6 规则要求新表 `grape_t_` 前缀 |
-| 写入方式 | 只 INSERT（`MAX(idx)+1` 起批量），冲突重试 ≤3 | 无读-改-写；旧列不再被 report_messages UPDATE |
+| 写入方式 | 只 INSERT（`MAX(idx)+1` 起批量），UNIQUE/1062/1213/1205 冲突退避重试 ≤3 | 无读-改-写；旧列不再被 report_messages UPDATE；多主死锁/等锁超时不丢整批 |
 | 上限口径 | 行数 500 与字节 256KB **先到为准** | 条数防高频碎日志，字节防单条巨型 |
 | 单条上限 | data 序列化 >8KB → 截断 + `truncated=1` | 防单条巨型撑爆窗口 |
-| 读侧 | 倒序取 limit 再正序拼装；新表空 → 回退旧列 | 灰度双读，direct 路径（只写旧列）不受影响 |
+| 读侧 | 倒序取 limit 再正序拼装；子表 + 旧列合并去重 | direct 路径（只写旧列）的终态标注与早期日志不丢 |
 | 锁 | 写路径用 runtime 域锁（`event_store.db_lock`）或不持锁短事务，**不持 `session_manager.db_lock`** | 与 #3927 口径统一；域锁与进程全局锁是两把 |
 | 持有护栏 | `DB_LOCK_HOLD_MAX_S` 超限 ERROR + 计数 + 降级标记，不 kill | 强 rollback 会丢 messages 回报形成数据缺口 |
-| 存量清理 | 分批 `INSERT OR IGNORE` 拆条 → 旧列置 NULL → 备份表留快照 | 在线可回滚，不持全局锁 |
+| 存量清理 | 分批 `INSERT OR IGNORE` 拆条 → 旧列置 NULL → 备份表留快照；post_check 以起始 max(seq) 为水位 | 在线可回滚，不持全局锁，不因迁移后写入永不收敛 |
 
 ## 4. 数据模型
 

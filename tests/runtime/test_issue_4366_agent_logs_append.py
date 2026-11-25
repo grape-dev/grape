@@ -3,13 +3,14 @@
 覆盖上游 Spec 的验收切片：
 - report_messages 不再整列读-改-写 events.agent_logs（旧列保持原值）；
 - 子表单条 >8KB 截断（truncated=1）、行数 <=500、字节 <=256KB；
-- 读侧 get_agent_logs 上限投影 + 新表空回退旧列；
+- 读侧 get_agent_logs 上限投影 + 子表与旧列合并去重；
 - task_messages 并发回报 seq 连续、无重复、无丢；
 - messages 写路径不持进程级全局 db_lock（源码 + 行为）；
 - 存量清理迁移可回滚。
 """
 import inspect
 import json
+import sqlite3
 import threading
 import time
 
@@ -283,3 +284,172 @@ def test_migration_cleanup_and_rollback(tmp_path):
         assert int(n_after) == 0
     finally:
         conn.close()
+
+
+def test_migration_post_check_ignores_writes_after_cutoff(tmp_path):
+    """Critical-1：迁移起始 max(seq) 之后的新旧列写入不得再判「未收敛」。"""
+    import sqlite3
+    from src.domains.runtime.migrations.event_agent_logs import (
+        migrate_event_agent_logs,
+        verify_event_agent_logs,
+    )
+
+    conn = sqlite3.connect(str(tmp_path / "i4366-cutoff.db"))
+    try:
+        conn.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, agent_logs MEDIUMTEXT)")
+        conn.execute("INSERT INTO events (seq, agent_logs) VALUES (?,?)",
+                     (10, json.dumps([{"type": "text", "data": "old"}])))
+        conn.execute("INSERT INTO events (seq, agent_logs) VALUES (?,?)", (11, "[]"))
+        conn.commit()
+
+        stats = migrate_event_agent_logs(conn=conn)
+        assert stats["cutoff"] == 11
+        verify_event_agent_logs(conn=conn)
+
+        # 迁移后其它实例完成 direct 任务 → 新 seq 写旧列（非 NULL）
+        conn.execute("INSERT INTO events (seq, agent_logs) VALUES (?,?)",
+                     (12, json.dumps([{"type": "materialize", "data": "degraded"}])))
+        conn.commit()
+        verify_event_agent_logs(conn=conn)
+
+        # 存量行仍未清理（水位内）→ 必须拒绝盖章
+        conn.execute("UPDATE events SET agent_logs=? WHERE seq=?", ("[]", 10))
+        conn.commit()
+        with pytest.raises(RuntimeError):
+            verify_event_agent_logs(conn=conn)
+    finally:
+        conn.close()
+
+
+def test_read_merges_subtable_and_legacy_column():
+    """Required-1：子表非空时旧列条目仍要可见（合并而非二选一）。"""
+    from src.domains.runtime.event_store import append_event_agent_logs, get_agent_logs
+
+    seq = BASE_SEQ + 7
+    _seed_event(seq, json.dumps([
+        {"type": "materialize", "data": "skill degraded", "time": "t-legacy"},
+        {"type": "text", "data": "early-1", "time": "t-early"},
+    ]))
+    append_event_agent_logs(seq, [
+        {"type": "text", "data": "new-1", "ts": "t-new-1"},
+        {"type": "text", "data": "new-2", "ts": "t-new-2"},
+    ])
+    logs, _truncated = get_agent_logs(seq)
+    kinds = [(x.get("type"), x.get("data")) for x in logs]
+    assert ("materialize", "skill degraded") in kinds, "终态标注被旧列读取丢弃"
+    assert ("text", "early-1") in kinds
+    assert ("text", "new-1") in kinds and ("text", "new-2") in kinds
+
+    logs_map = __import__(
+        "src.domains.runtime.event_store", fromlist=["get_agent_logs_map"]
+    ).get_agent_logs_map([seq])
+    map_kinds = [(x.get("type"), x.get("data")) for x in logs_map[seq][0]]
+    assert ("materialize", "skill degraded") in map_kinds, "批量读同样必须合并旧列"
+
+
+def test_rollback_batches_keyset(monkeypatch, tmp_path):
+    """Required-2：回滚按 keyset 分批，不在单次锁内全表循环。"""
+    import sqlite3
+    from src.domains.runtime.migrations.event_agent_logs import (
+        _batch_size,
+        migrate_event_agent_logs,
+        rollback_cleanup,
+    )
+
+    monkeypatch.setenv("GRAPE_EVENT_AGENT_LOGS_BATCH", "1")
+    assert _batch_size() == 1
+
+    conn = sqlite3.connect(str(tmp_path / "i4366-rb.db"))
+    try:
+        conn.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, agent_logs MEDIUMTEXT)")
+        for seq in (1, 2, 3):
+            conn.execute("INSERT INTO events (seq, agent_logs) VALUES (?,?)",
+                         (seq, json.dumps([{"type": "text", "data": f"m{seq}"}])))
+        conn.commit()
+        migrate_event_agent_logs(conn=conn)
+        stats = rollback_cleanup(conn=conn)
+        assert stats["restored"] == 3
+        assert stats["batches"] >= 3, "逐行全表在锁内 = batches 恒为 1"
+    finally:
+        conn.close()
+
+
+class _FakeRetryCursor:
+    def __init__(self, owner, fail_times, message):
+        self._owner = owner
+        self._fail_times = fail_times
+        self._message = message
+
+    def execute(self, sql, params=()):
+        _s = sql.strip().upper()
+        self._owner.executed += 1
+        if _s.startswith("SELECT MAX(IDX)"):
+            return self
+        if _s.startswith("SELECT IDX, LENGTH"):
+            return self
+        return self
+
+    def executemany(self, sql, payload):
+        self._owner.insert_attempts += 1
+        if self._owner.insert_attempts <= self._fail_times:
+            raise sqlite3.OperationalError(self._message)
+        return None
+
+    def fetchone(self):
+        return (0,)
+
+    def fetchall(self):
+        return []
+
+
+class _FakeRetryDb:
+    def __init__(self, fail_times, message):
+        self.fail_times = fail_times
+        self.message = message
+        self.insert_attempts = 0
+        self.executed = 0
+
+    def cursor(self):
+        return _FakeRetryCursor(self, self.fail_times, self.message)
+
+    def rollback(self):
+        return None
+
+    def commit(self):
+        return None
+
+    def execute(self, *a, **k):
+        return None
+
+
+@pytest.mark.parametrize("code", ["1213", "1205"])
+def test_append_retries_deadlock_and_lock_timeout(monkeypatch, code):
+    """Required-3：1213/1205 与 UNIQUE 同属可重试，退避重试后不应丢整批。"""
+    from src.domains.runtime import event_store
+
+    fake = _FakeRetryDb(fail_times=2, message=f"OperationalError ({code}, 'conflict')")
+    monkeypatch.setattr(event_store, "db", fake)
+    monkeypatch.setattr(event_store, "db_lock", __import__("contextlib").nullcontext())
+    before = event_store.agent_logs_append_drop_count()
+
+    n = event_store.append_event_agent_logs(
+        424242, [{"type": "text", "data": "retry-me"}])
+    assert n == 1, "死锁/等锁超时应退避重试，不得整批丢弃"
+    assert fake.insert_attempts == 3
+    assert event_store.agent_logs_append_drop_count() == before
+
+
+def test_append_counts_dropped_batch_after_retry_exhausted(monkeypatch):
+    """Required-3：重试耗尽才丢弃，丢弃次数进计数供观测。"""
+    from src.domains.runtime import event_store
+
+    fake = _FakeRetryDb(fail_times=99, message="OperationalError (1213, 'deadlock')")
+    monkeypatch.setattr(event_store, "db", fake)
+    monkeypatch.setattr(event_store, "db_lock", __import__("contextlib").nullcontext())
+    before = event_store.agent_logs_append_drop_count()
+
+    n = event_store.append_event_agent_logs(
+        424243, [{"type": "text", "data": "drop-me"}])
+    assert n == 0
+    assert fake.insert_attempts == 3, "重试次数上限仍为 3"
+    assert event_store.agent_logs_append_drop_count() == before + 1

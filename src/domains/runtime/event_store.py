@@ -1779,14 +1779,22 @@ def _write_event_payload_fields(seq: int, agent_logs, structured_output) -> bool
     锁外），但仍**不持进程级全局锁**——MySQL 下无锁并行，SQLite 由外层
     `_write_guard` 短临界区覆盖（审查 R4）。
 
+    Issue #4366 审查 Required/Critical：agent_logs 空值（None/``[]``）不再改写旧列。
+    旧实现每次终态都落 ``'[]'``，使迁移 post_check「旧列全 NULL」永不收敛并在每次
+    启动重跑清理、把新写入的物化/一致性标注再次置 NULL。只有非空日志（direct 路径
+    的终态处理记录）才写旧列，其余交给 append-only 子表。
+
     返回是否写成功；失败由调用方登记 pending 标记（重复 complete 短路时自愈补写），
     不回滚已落库的终态字段。
     """
-    try:
-        _logs_json = json.dumps(agent_logs or [])
-    except Exception as e:  # noqa: BLE001 - 大字段脏数据不阻断终态
-        log.warning(f"Event {seq}: serialize agent_logs failed: {e}")
-        return False
+    _write_logs = bool(agent_logs)
+    _logs_json = None
+    if _write_logs:
+        try:
+            _logs_json = json.dumps(agent_logs, ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001 - 大字段脏数据不阻断终态
+            log.warning(f"Event {seq}: serialize agent_logs failed: {e}")
+            return False
     _structured_json = None
     if structured_output is not None:
         try:
@@ -1794,14 +1802,23 @@ def _write_event_payload_fields(seq: int, agent_logs, structured_output) -> bool
         except Exception as e:  # noqa: BLE001
             log.warning(f"Event {seq}: serialize structured_output failed: {e}")
             return False
+    if not _write_logs and _structured_json is None:
+        return True
     try:
         c = db.cursor()
         cols = _events_columns(c)
+        _sets = []
+        _params = []
         if "structured_output" in cols and _structured_json is not None:
-            c.execute("UPDATE events SET agent_logs=?, structured_output=? WHERE seq=?",
-                      (_logs_json, _structured_json, seq))
-        else:
-            c.execute("UPDATE events SET agent_logs=? WHERE seq=?", (_logs_json, seq))
+            _sets.append("structured_output=?")
+            _params.append(_structured_json)
+        if _write_logs:
+            _sets.append("agent_logs=?")
+            _params.append(_logs_json)
+        if not _sets:
+            return True
+        c.execute("UPDATE events SET " + ", ".join(_sets) + " WHERE seq=?",
+                  tuple(_params) + (seq,))
         db.commit()
         return True
     except Exception as e:  # noqa: BLE001
@@ -2646,12 +2663,25 @@ def purge_stale_comment_dispatch_guards() -> int:
 #
 # 这里改为只 INSERT 到 grape_t_event_agent_logs（PK(event_seq, idx)），上限用窗口
 # DELETE 维持：<=500 行且 <=256KB，单条 data 序列化 >8KB 截断（truncated=1）。
-# 旧列 events.agent_logs 不再被本路径 UPDATE；读侧 get_agent_logs 新表空时回退旧列。
+# 旧列 events.agent_logs 不再被本路径 UPDATE；读侧 get_agent_logs 与旧列合并（去重后按上限裁剪）。
 
 EVENT_AGENT_LOGS_TABLE = "grape_t_event_agent_logs"
 AGENT_LOGS_MAX_ROWS = 500
 AGENT_LOGS_MAX_BYTES = 262_144
 AGENT_LOG_ENTRY_MAX_BYTES = 8 * 1024
+
+#: Required-3：可重试的并发冲突。UNIQUE/1062 = 同事件并发抢 (event_seq, idx)；
+#: InnoDB 1213（死锁）/1205（等锁超时）是多主并发写同一 idx 区间时的常态，
+#: 之前漏在重试条件外 → 整批 agent_logs 静默丢弃。
+_APPEND_RETRYABLE = ("UNIQUE", "Duplicate", "1062", "1213", "1205")
+
+#: 追加批次彻底丢弃次数（观测/测试用；Prometheus 由进程指标另行采集）。
+_APPEND_DROP_COUNT = 0
+
+
+def agent_logs_append_drop_count() -> int:
+    """append_event_agent_logs 重试耗尽后丢弃的批次数（单调递增）。"""
+    return _APPEND_DROP_COUNT
 
 
 def _agent_log_serialize(data) -> tuple[str, int]:
@@ -2706,6 +2736,7 @@ def append_event_agent_logs(event_seq: int, logs: list) -> int:
       `session_manager.db_lock` 是两把不同的锁），不占全局锁。
     返回写入条数（失败返回 0，调用方仅告警不阻断 messages 主流程）。
     """
+    global _APPEND_DROP_COUNT
     entries = [m for m in (logs or []) if isinstance(m, dict)]
     if not entries or not event_seq:
         return 0
@@ -2743,47 +2774,100 @@ def append_event_agent_logs(event_seq: int, logs: list) -> int:
                 db.rollback()
             except Exception:
                 pass
-            # 唯一键撞号（多主控并发同事件回报）：重新取 MAX 再试，最多 3 次
-            if attempt < 2 and ("UNIQUE" in str(e) or "Duplicate" in str(e) or "1062" in str(e)):
+            # 并发冲突（撞号/死锁/等锁超时）：重新取 MAX 退避再试，最多 3 次
+            if attempt < 2 and any(tok in str(e) for tok in _APPEND_RETRYABLE):
+                time.sleep(0.05 * (2 ** attempt))
                 continue
-            log.warning(f"append_event_agent_logs seq={event_seq} failed: {e}")
+            _APPEND_DROP_COUNT += 1
+            log.warning(
+                f"append_event_agent_logs seq={event_seq} dropped batch "
+                f"n={len(rows)} drops_total={_APPEND_DROP_COUNT}: {e}")
             return 0
     return 0
 
 
-def _agent_logs_from_rows(rows: list, max_bytes: int, max_rows: int) -> tuple[list, bool]:
-    """子表行 → 日志列表（倒序取、正序拼装、按字节从新到旧裁剪）。"""
-    truncated = len(rows) > max_rows
-    rows = rows[:max_rows]
-    logs: list[dict] = []
+def _agent_log_row_item(r: tuple) -> dict:
+    """子表行 ``(idx, type, ts, data, truncated)`` → 日志条目。"""
+    _idx, etype, ts, raw, tr = r
+    item = {"type": str(etype or "log"), "data": None, "ts": str(ts or "")}
+    try:
+        item["data"] = json.loads(raw) if raw not in (None, "") else raw
+    except Exception:
+        item["data"] = raw
+    if tr:
+        item["truncated"] = True
+    return item
+
+
+def _agent_log_key(item: dict) -> tuple:
+    """合并去重键：type + ts（旧列用 ``time``）+ data 序列化。
+
+    带上 data 是为了在 ``ts`` 缺失/相同（升级期早期日志、同批消息）时不误删
+    不同内容的条目；仅折叠真正的同一条重复记录。
+    """
+    try:
+        _data = json.dumps(item.get("data"), ensure_ascii=False, default=str, sort_keys=True)
+    except Exception:
+        _data = str(item.get("data"))
+    return (str(item.get("type") or "log"),
+            str(item.get("ts") or item.get("time") or ""),
+            _data)
+
+
+def _agent_logs_from_legacy_items(raw) -> list[dict]:
+    """旧列（JSON 数组）→ 日志条目列表（不裁剪）。"""
+    if not raw:
+        return []
+    try:
+        logs = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return []
+    if not isinstance(logs, list):
+        return []
+    return [entry if isinstance(entry, dict) else {"type": "log", "data": entry}
+            for entry in logs]
+
+
+def _merge_agent_logs(legacy_items: list, sub_items: list,
+                      max_bytes: int, max_rows: int) -> tuple[list, bool]:
+    """Required-1：旧列与子表**合并**（不再二选一）。
+
+    旧列条目在前、子表条目在后，按 ``(type, ts)`` 去重；再按条数/字节上限从最新
+    往回裁剪。这样 direct 终态写入的标注（技能物化降级 / ``SKILL_CONSISTENCY_KEY`` /
+    ``BOT_USERNAME_SOURCE``）与升级期早期日志都不会因「子表非空」被静默丢读。
+    """
+    seen = set()
+    combined: list[dict] = []
+    for item in list(legacy_items) + list(sub_items):
+        key = _agent_log_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        combined.append(item)
+    truncated = len(combined) > max_rows
+    combined = combined[-max_rows:]
+    kept: list[dict] = []
     total = 0
-    # rows 已按 idx DESC（最新在前）：从最新往回累计字节，超限即停，最后 reverse 成正序
-    for r in rows:
-        _idx, etype, ts, raw, tr = r
-        item = {"type": str(etype or "log"), "data": None, "ts": str(ts or "")}
-        try:
-            item["data"] = json.loads(raw) if raw not in (None, "") else raw
-        except Exception:
-            item["data"] = raw
-        if tr:
-            item["truncated"] = True
-            truncated = True
-        size = len(str(raw or "").encode("utf-8"))
-        if logs and total + size > max_bytes:
+    for item in reversed(combined):
+        size = len(json.dumps(item, ensure_ascii=False, default=str).encode("utf-8"))
+        if kept and total + size > max_bytes:
             truncated = True
             break
-        logs.append(item)
+        kept.append(item)
         total += size
-    logs.reverse()
-    return logs, truncated
+    kept.reverse()
+    if any(it.get("truncated") for it in kept):
+        truncated = True
+    return kept, truncated
 
 
 def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
                    max_rows: int = AGENT_LOGS_MAX_ROWS) -> tuple[list, bool]:
-    """读事件处理记录（Issue #4366）：新表倒序取→正序拼装；新表空回退旧列。
+    """读事件处理记录（Issue #4366）：子表 + 旧列**合并**后按上限投影。
 
-    返回 (logs, truncated)。单次读 <= max_rows 条且 <= max_bytes 字节（先到为准），
-    超出置 truncated=True。旧列回退仅覆盖「未迁移 / direct executor 只写旧列」的事件。
+    返回 (logs, truncated)。单次读 <= max_rows 条且 <= max_bytes 字节（先到为准）。
+    Required-1：旧列与子表都有数据时按时间序合并（旧列在前、``(type, ts)`` 去重），
+    避免 direct 路径终态标注与升级期早期日志在子表非空时不可见。
     """
     if not event_seq:
         return [], False
@@ -2794,45 +2878,23 @@ def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
                 f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
                 "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
                 (event_seq, max_rows + 1)).fetchall()
-            if rows:
-                return _agent_logs_from_rows(rows, max_bytes, max_rows)
             row = c.execute(
                 "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
-        return _agent_logs_from_legacy(row[0] if row else None, max_bytes, max_rows)
+        sub_items = [_agent_log_row_item(r) for r in reversed(rows)]
+        legacy_items = _agent_logs_from_legacy_items(row[0] if row else None)
+        return _merge_agent_logs(legacy_items, sub_items, max_bytes, max_rows)
     except Exception as e:
         log.warning(f"get_agent_logs seq={event_seq} failed: {e}")
         return [], False
 
 
-def _agent_logs_from_legacy(raw, max_bytes: int, max_rows: int) -> tuple[list, bool]:
-    """旧列（JSON 数组）按同一上限投影（灰度双读回退）。"""
-    if not raw:
-        return [], False
-    try:
-        logs = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
-        return [], False
-    if not isinstance(logs, list):
-        return [], False
-    truncated = len(logs) > max_rows
-    logs = logs[-max_rows:]
-    out: list[dict] = []
-    total = 0
-    for entry in reversed(logs):
-        item = entry if isinstance(entry, dict) else {"type": "log", "data": entry}
-        size = len(json.dumps(item, ensure_ascii=False, default=str).encode("utf-8"))
-        if out and total + size > max_bytes:
-            truncated = True
-            break
-        out.append(item)
-        total += size
-    out.reverse()
-    return out, truncated
-
-
 def get_agent_logs_map(event_seqs, max_bytes: int = AGENT_LOGS_MAX_BYTES,
                        max_rows: int = AGENT_LOGS_MAX_ROWS) -> dict:
-    """批量版 get_agent_logs：seqs -> (logs, truncated)。用于事件列表按需补日志。"""
+    """批量版 get_agent_logs：seqs -> (logs, truncated)。用于事件列表按需补日志。
+
+    Required-1：每条事件同样把旧列与子表合并（旧列在前、``(type, ts)`` 去重），
+    不再「有子表行就完全不看旧列」。
+    """
     seqs = [int(s) for s in (event_seqs or []) if s]
     out: dict[int, tuple[list, bool]] = {s: ([], False) for s in seqs}
     if not seqs:
@@ -2848,18 +2910,14 @@ def get_agent_logs_map(event_seqs, max_bytes: int = AGENT_LOGS_MAX_BYTES,
             grouped: dict[int, list] = {}
             for r in rows:
                 grouped.setdefault(int(r[0]), []).append(r[1:])
-            missing = [s for s in seqs if s not in grouped]
-            legacy: dict = {}
-            if missing:
-                mholders = ",".join("?" * len(missing))
-                lrows = c.execute(
-                    f"SELECT seq, agent_logs FROM events WHERE seq IN ({mholders})",
-                    missing).fetchall()
-                legacy = {int(r[0]): r[1] for r in lrows}
-        for s, rs in grouped.items():
-            out[s] = _agent_logs_from_rows(rs, max_bytes, max_rows)
-        for s in missing:
-            out[s] = _agent_logs_from_legacy(legacy.get(s), max_bytes, max_rows)
+            lrows = c.execute(
+                f"SELECT seq, agent_logs FROM events WHERE seq IN ({placeholders})",
+                seqs).fetchall()
+            legacy: dict = {int(r[0]): r[1] for r in lrows}
+        for s in seqs:
+            sub_items = [_agent_log_row_item(r) for r in reversed(grouped.get(s, []))]
+            legacy_items = _agent_logs_from_legacy_items(legacy.get(s))
+            out[s] = _merge_agent_logs(legacy_items, sub_items, max_bytes, max_rows)
         return out
     except Exception as e:
         log.warning(f"get_agent_logs_map failed n={len(seqs)}: {e}")

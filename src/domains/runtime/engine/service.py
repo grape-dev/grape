@@ -4499,7 +4499,7 @@ def report_messages(task_id, messages, seq_start: int | None = None) -> dict | N
     # Issue #4366：执行消息落 events.agent_logs 改 append-only 子表（不再全局锁内整列重写）。
     # 旧实现「SELECT 全量 → 拼接 → UPDATE 整列」在生产单行 833KB 时把 db_lock 拖成 78–121s；
     # 现在只 INSERT 到 grape_t_event_agent_logs，上限（500 条/256KB/单条 8KB 截断）由该
-    # 函数内部窗口维持。读侧 get_agent_logs 新表空时回退旧列（direct executor 路径兼容）。
+    # 函数内部窗口维持。读侧 get_agent_logs 与旧列合并（direct executor 路径兼容）。
     if task.get("event_seq"):
         try:
             _logs = [{"type": m.get("type", "log"),

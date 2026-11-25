@@ -219,7 +219,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     with db_lock:
         c = db.cursor()
         # Issue #4366：agent_logs 已拆进 append-only 子表，主查询用 NULL 占位（列序不变），
-        # 详情组装时按上限从 get_agent_logs 读取（新表空回退旧列），避免整列读 833KB 大字段。
+        # 详情组装时按上限从 get_agent_logs 读取（子表 + 旧列合并），避免整列读 833KB 大字段。
         _base_cols = ("seq, repo_key, issue_id, event_type, source, agent_type, title, actor, "
                       "summary, payload, status, created_at, runtime, skill, exit_code, duration, "
                       "NULL AS agent_logs, started_at, completed_at, result, structured_output, scene_id")
@@ -247,7 +247,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     except Exception:
         pass
 
-    # Issue #4366：处理记录从 append-only 子表读（<=256KB/<=500 条），新表空回退旧列
+    # Issue #4366：处理记录从 append-only 子表读（<=256KB/<=500 条），并与旧列合并
     from src.domains.runtime.event_store import get_agent_logs
     agent_logs, _agent_logs_truncated = get_agent_logs(seq)
 

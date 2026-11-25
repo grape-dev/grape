@@ -33,7 +33,8 @@
 
 - 新增 `event_store.get_agent_logs(event_seq, max_bytes=262144, max_rows=500) -> tuple[list, bool]`：
   - 新表倒序取 `max_rows`，正序拼装，按 `max_bytes` 从新到旧裁剪；返回 `(logs, truncated)`。
-  - 新表无行 → 回退旧列 `events.agent_logs`（同样按上限裁剪）。
+  - 子表与旧列 `events.agent_logs` **合并**（旧列条目在前，按 `(type, ts, data)` 去重），
+    再按上限裁剪；子表非空时旧列的终态标注/升级期早期日志仍可见。
   - 输出元素结构与旧列一致：`{"type","data","ts"}`（`truncated` 条目附带标记）。
 - 消费点改造：
   - `routes/events.py::get_event_detail`：`SELECT` 去掉 `agent_logs` 大列，改用 `get_agent_logs`。
@@ -45,8 +46,11 @@
 - `src/domains/runtime/migrations/event_agent_logs.py`：
   - `fn`：建主表 + 备份表 + 索引；分批（100 事件/批）读 `events.agent_logs` 非空行 →
     拆条 `INSERT OR IGNORE` 到主表并按上限裁剪 → 写备份 → `UPDATE events SET agent_logs=NULL`。
-  - `post_check`：主表存在；且 `SELECT COUNT(*) FROM events WHERE agent_logs IS NOT NULL` 为 0。
-  - `rollback_cleanup(conn=None)`：从备份表恢复 `events.agent_logs`；可单测调用。
+  - `post_check`：主表存在；且迁移起始水位 `cutoff=MAX(events.seq)` 内
+    `SELECT COUNT(*) FROM events WHERE agent_logs IS NOT NULL AND seq<=cutoff` 为 0
+    （水位之后的迁移后写入不影响盖章，避免永不收敛）。
+  - `rollback_cleanup(conn=None)`：按 `event_seq` keyset 分批（批间释放锁）从备份表
+    恢复 `events.agent_logs`；可单测调用。
 - `schema_ddl` 同步建表（新装库直接带表）；`_NEW_TABLES` 登记；`register_migration` 版本号
   取未被占用的 `202611250012`（已核对 202611250001..011 全部占用）。
 - `configs/table_ownership.json` 登记 `grape_t_event_agent_logs` / `_backup` 归 runtime。

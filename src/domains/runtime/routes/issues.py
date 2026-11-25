@@ -3419,7 +3419,7 @@ def _attach_event_payloads(group_map: dict) -> None:
             # >32KB 时解析失败，导致 files/guard_impact 静默丢失；投影后仅保留
             # files/guard_impact 两个视图，内存占用随行释放。
             # Issue #4366：agent_logs 不再整列读（已拆进 append-only 子表），
-            # 日志由 get_agent_logs_map 按上限投影（新表空回退旧列）。
+            # 日志由 get_agent_logs_map 按上限投影（子表 + 旧列合并）。
             c.execute(
                 f"SELECT seq, SUBSTR(structured_output, 1, {cap + 1}), payload "
                 f"FROM events WHERE seq IN ({placeholders})",

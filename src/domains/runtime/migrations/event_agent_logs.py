@@ -18,7 +18,7 @@
 为什么必须拆条后置 NULL（而不是保留旧列双写）
 --------------------------------------------
 旧列只要还在被写，就仍然是「整列重写」的来源；灰度期由读侧 `get_agent_logs`
-「新表空 → 回退旧列」兜住 direct 路径（direct executor 只在终态写旧列，不进 report_messages）。
+「子表 + 旧列合并」兜住 direct 路径（direct executor 只在终态写旧列，不进 report_messages）。
 
 为什么不一次性持全局锁扫全表
 ----------------------------
@@ -45,6 +45,11 @@ MAX_ENTRY_BYTES = 8 * 1024
 
 MIGRATION_VERSION = "202611250012"
 MIGRATION_NAME = "issue4366-event-agent-logs-append-only"
+
+#: 本次迁移开始时的 events.seq 水位（QA Critical-1）。
+#: post_check 只校验 seq <= 水位的存量行；水位之后新写入旧列的终态/直连路径
+#: 属「迁移后写」，不影响盖章，避免 post_check 永不收敛并反复把新标注清空。
+_MIGRATION_CUTOFF: int | None = None
 
 
 def _db_setup():
@@ -165,15 +170,33 @@ def _trim_window(c, event_seq: int) -> None:
         total -= int(r[1] or 0)
 
 
+def _current_cutoff(active) -> int:
+    """迁移起始水位 = ``MAX(events.seq)``；表缺失/空表按 0 处理。"""
+    ds = _db_setup()
+    c = active.cursor()
+    if not ds._table_present(c, SOURCE_TABLE):
+        return 0
+    row = c.execute(f"SELECT MAX(seq) FROM {SOURCE_TABLE}").fetchone()
+    try:
+        return int((row[0] if row else 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def migrate_event_agent_logs(conn: Any = None) -> dict:
     """建表 + 存量拆条清理；返回统计（日志/用例断言用）。"""
+    global _MIGRATION_CUTOFF
     ds = _db_setup()
     ensure_tables(conn)
     active = _migration_conn(conn)
-    stats = {"events": 0, "rows": 0, "batches": 0, "skipped": False}
+    stats = {"events": 0, "rows": 0, "batches": 0, "skipped": False, "cutoff": 0}
     if ds._owned_skip(TABLE, "migration"):
         stats["skipped"] = True
         return stats
+
+    # Critical-1：进入清理前抓取 seq 水位并留档，post_check 只按它判定存量收敛。
+    _MIGRATION_CUTOFF = _current_cutoff(active)
+    stats["cutoff"] = _MIGRATION_CUTOFF
 
     batch = _batch_size()
     last_seq = 0
@@ -218,7 +241,7 @@ def migrate_event_agent_logs(conn: Any = None) -> dict:
             break
     log.info(
         f"[Issue #4366] event agent_logs migration: events={stats['events']} "
-        f"rows={stats['rows']} batches={stats['batches']}")
+        f"rows={stats['rows']} batches={stats['batches']} cutoff={stats['cutoff']}")
     return stats
 
 
@@ -226,28 +249,54 @@ def rollback_cleanup(conn: Any = None) -> dict:
     """回滚存量清理：备份表 → events.agent_logs，并删除对应子表行。
 
     只恢复备份表里存在的事件（迁移过的事件）；其它事件不受影响。
+
+    Required-2：与 migrate 一样按 ``event_seq`` keyset 分批，批间提交释放
+    runtime 域锁——备份表里是 833KB 级存量原文，全表拉取+逐行写在锁内会把
+    进程级全局锁（单库拓扑）拖到分钟级，正是本 Issue 要消除的故障形态。
     """
     ds = _db_setup()
     active = _migration_conn(conn)
-    stats = {"restored": 0, "deleted_rows": 0}
-    with (ds.db_lock if active is ds.db else _null()):
-        c = active.cursor()
-        if not ds._table_present(c, BACKUP_TABLE):
-            return stats
-        rows = c.execute(
-            f"SELECT event_seq, agent_logs FROM {BACKUP_TABLE}").fetchall()
-        for seq, raw in rows:
-            seq = int(seq)
-            c.execute(f"UPDATE {SOURCE_TABLE} SET agent_logs=? WHERE seq=?", (raw, seq))
-            c.execute(f"DELETE FROM {TABLE} WHERE event_seq=?", (seq,))
-            stats["restored"] += 1
-        active.commit()
-    log.warning(f"[Issue #4366] rollback_cleanup: restored={stats['restored']} events")
+    stats = {"restored": 0, "deleted_rows": 0, "batches": 0}
+    batch = _batch_size()
+    last_seq = 0
+    while True:
+        with (ds.db_lock if active is ds.db else _null()):
+            c = active.cursor()
+            if not ds._table_present(c, BACKUP_TABLE):
+                return stats
+            rows = c.execute(
+                f"SELECT event_seq, agent_logs FROM {BACKUP_TABLE} "
+                "WHERE event_seq > ? ORDER BY event_seq ASC LIMIT ?",
+                (last_seq, batch)).fetchall()
+            if not rows:
+                active.commit()
+                break
+            for seq, raw in rows:
+                seq = int(seq)
+                last_seq = seq
+                c.execute(f"UPDATE {SOURCE_TABLE} SET agent_logs=? WHERE seq=?", (raw, seq))
+                c.execute(f"DELETE FROM {TABLE} WHERE event_seq=?", (seq,))
+                stats["restored"] += 1
+            active.commit()
+        stats["batches"] += 1
+        if len(rows) < batch:
+            break
+    log.warning(
+        f"[Issue #4366] rollback_cleanup: restored={stats['restored']} events "
+        f"batches={stats['batches']}")
     return stats
 
 
 def verify_event_agent_logs(conn: Any = None) -> None:
-    """post_check：主表在位且旧列已无残留（NULL），否则不盖章、下次启动重试。"""
+    """post_check：主表在位且**迁移水位内的**旧列已无残留（NULL）。
+
+    Critical-1：判据必须以 fn 起始 ``MAX(events.seq)`` 为界。旧列仍在被终态写路径
+    （``_write_event_payload_fields``）与 direct 路径写入，若校验全表非 NULL，
+    滚动重启时其它实例完成任一任务就会把迁移判为「未收敛」→ 永不盖章 → 每次启动
+    重跑 fn 并把新写入的物化/一致性标注再次置 NULL。水位之后的写入属「迁移后写」，
+    不影响盖章。水位在无法确定时（既非本进程 fn 留档、备份表也无从推断）拒绝盖章，
+    让迁移在下次启动重跑，避免假绿。
+    """
     ds = _db_setup()
     if ds._owned_skip(TABLE, "post_check"):
         return
@@ -258,14 +307,27 @@ def verify_event_agent_logs(conn: Any = None) -> None:
             f"[Issue #4366] {TABLE} 缺失（建表迁移未生效，不盖章，下次启动重试）")
     if not ds._table_present(c, SOURCE_TABLE):
         return
+    cutoff = _MIGRATION_CUTOFF
+    if cutoff is None:
+        # 跨进程/撞号 reconcile：从备份表最高 event_seq 还原水位（-1=无存量）
+        if ds._table_present(c, BACKUP_TABLE):
+            row = c.execute(f"SELECT MAX(event_seq) FROM {BACKUP_TABLE}").fetchone()
+            if row and row[0] is not None:
+                cutoff = max(0, int(row[0]))
+    if cutoff is None:
+        raise RuntimeError(
+            "[Issue #4366] 无法确定迁移水位 cutoff（迁移未在本进程留档且备份表为空）"
+            "（不盖章，下次启动重跑）")
     row = c.execute(
-        f"SELECT COUNT(*) FROM {SOURCE_TABLE} WHERE agent_logs IS NOT NULL").fetchone()
+        f"SELECT COUNT(*) FROM {SOURCE_TABLE} WHERE agent_logs IS NOT NULL AND seq <= ?",
+        (cutoff,)).fetchone()
     left = int((row[0] if row else 0) or 0)
     if left:
         raise RuntimeError(
-            f"[Issue #4366] {SOURCE_TABLE}.agent_logs 仍有 {left} 行非 NULL"
-            "（存量清理未完成，不盖章，下次启动重试）")
-    log.info(f"[Issue #4366] post_check 通过：{TABLE} 在位且旧列已全部置 NULL")
+            f"[Issue #4366] {SOURCE_TABLE}.agent_logs 在迁移水位 seq<={cutoff} 内仍有 "
+            f"{left} 行非 NULL（存量清理未完成，不盖章，下次启动重试）")
+    log.info(
+        f"[Issue #4366] post_check 通过：{TABLE} 在位，旧列在水位 seq<={cutoff} 内已全部置 NULL")
 
 
 MIGRATION = {
