@@ -9591,6 +9591,10 @@ register_migration(**_M_EVENT_AGENT_LOGS)
 # claim 查询 1054 → 引擎不 spawn。迁移只在 runtime 域执行（列在该域的表上）。
 from src.domains.runtime.migrations.ensure_runtime_type_info_columns import MIGRATION as _M_RT_COLS
 register_migration(**_M_RT_COLS)
+# Issue #4362：agent_tasks.run_id/generation + takeover_sessions.run_id（run_id 贯穿）。
+# 列在 runtime 域基表上，迁移只在 runtime 域执行。
+from src.domains.runtime.migrations.agent_run_columns import MIGRATION as _M_AGENT_RUN_COLS
+register_migration(**_M_AGENT_RUN_COLS)
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),
