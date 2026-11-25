@@ -9,8 +9,11 @@
 - 两条 POST 路径都注册且指向**同一 endpoint**（禁止复制实现造成行为漂移）；
 - 两路径均不返回 405；未配 `GRAPE_FARO_UPSTREAM` 时均 503 且响应体一致；
 - 跨源 403、超限 413 分支两路径行为一致（前缀不同不得绕过安全语义）；
-- `GET /faro/collect` 仍 405（不允许方法漂移）；`GET /api/faro/collect` 不得 2xx；
-- `api/` 前缀的其他未注册路径仍 404（兜底语义不漂移）。
+- 配置上游时 204 透传对两前缀等价；
+- GET 两个前缀都不是上报通道：`/api/faro/collect` 走 `api/` 前缀兜底 404，
+  `/faro/collect` 命中 SPA 兜底 200 HTML（既有页面语义，不在本单范围）；
+- `api/` 前缀的其他未注册路径仍 404（兜底语义不漂移）；
+- 访问日志把两前缀的 feature-off 503 都记为 debug，不升级为 ERROR。
 """
 import pytest
 from fastapi import FastAPI
@@ -28,20 +31,20 @@ def _spa_app(monkeypatch, upstream: str | None = None) -> FastAPI:
 
 
 def _post_route_endpoints(app: FastAPI) -> dict:
-    """(path, method) → endpoint 名，用于断言两条路由键复用同一处理器。"""
+    """(path, method) → endpoint 对象，用于断言两条路由键复用同一处理器。"""
     out = {}
     for r in app.routes:
         if isinstance(r, APIRoute) and "POST" in r.methods:
-            out[r.path] = r.endpoint.__name__
+            out[r.path] = r.endpoint
     return out
 
 
 def test_both_prefixes_registered_on_same_endpoint(monkeypatch):
-    """两条 POST 路由键都存在，且指向同一个 handler（复用而非复制实现）。"""
+    """两条 POST 路由键都存在，且指向同一个 handler 对象（复用而非复制实现）。"""
     endpoints = _post_route_endpoints(_spa_app(monkeypatch))
-    assert endpoints.get("/faro/collect") == "faro_collect_proxy", endpoints
-    assert endpoints.get("/api/faro/collect") == "faro_collect_proxy", endpoints
-    assert endpoints["/faro/collect"] == endpoints["/api/faro/collect"]
+    assert endpoints.get("/faro/collect").__name__ == "faro_collect_proxy", endpoints
+    assert endpoints.get("/api/faro/collect").__name__ == "faro_collect_proxy", endpoints
+    assert endpoints["/faro/collect"] is endpoints["/api/faro/collect"]
 
 
 @pytest.mark.parametrize("path", ["/faro/collect", "/api/faro/collect"])
@@ -121,3 +124,62 @@ def test_frontend_collect_url_constant_matches_backend():
     assert m.group(1) == "/faro/collect", m.group(1)
     # 不允许字面量散落（常量收口后 initializeFaro 只经 FARO_COLLECT_URL）
     assert "url: '/faro/collect'" not in faro_js
+
+
+@pytest.mark.parametrize("path", ["/faro/collect", "/api/faro/collect"])
+def test_upstream_2xx_passthrough_both_prefixes(monkeypatch, path):
+    """配置上游时两前缀都按上游状态码透传（204），不是只有拒绝面等价。"""
+    import http.server
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *a):  # 静默
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        upstream = f"http://127.0.0.1:{port}/collect"
+        client = TestClient(_spa_app(monkeypatch, upstream=upstream))
+        r = client.post(path, json={"events": []})
+        assert r.status_code == 204, f"{path} 应透传上游 204"
+    finally:
+        srv.shutdown()
+
+
+def _install_server_common(app):
+    from src.api import server_common
+    server_common._attach_request_log(app)
+
+
+def _install_middleware(app):
+    from src.api import middleware
+    middleware.install_request_middleware(app)
+
+
+@pytest.mark.parametrize("install", [_install_server_common, _install_middleware])
+@pytest.mark.parametrize("path", ["/faro/collect", "/api/faro/collect"])
+def test_feature_off_503_logged_debug_for_both_prefixes(install, path, monkeypatch, caplog):
+    """未配上游时两前缀的 503 访问日志都降为 debug，不升级为 ERROR（feature-off 噪音）。"""
+    import logging
+
+    app = _spa_app(monkeypatch, upstream=None)
+    install(app)
+    client = TestClient(app)
+
+    with caplog.at_level(logging.DEBUG, logger="devops-bot"):
+        r = client.post(path, content=b"{}", headers={"content-type": "application/json"})
+
+    assert r.status_code == 503
+    records = [rec for rec in caplog.records
+               if path in rec.getMessage() and "status=503" in rec.getMessage()]
+    assert len(records) == 1, [(rec.levelname, rec.getMessage()) for rec in records]
+    assert records[0].levelno == logging.DEBUG, (records[0].levelname, records[0].getMessage())
+    assert not any(rec.levelno >= logging.ERROR for rec in caplog.records), \
+        [(rec.levelname, rec.getMessage()) for rec in caplog.records if rec.levelno >= logging.ERROR]

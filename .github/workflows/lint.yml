@@ -51,6 +51,14 @@ jobs:
         run: |
           python -m pytest -q tests/insight/test_issue_4248_faro_client_disconnect.py \
                             tests/api/test_issue_4248_api_error_classname.py
+      - name: Faro dual-prefix route + observability regression (issue #3743)
+        # PR #2201 复审 Required：双前缀契约测试此前只在本地跑，CI 无入口；
+        # 且观测面（访问日志分级 / 2xx 透传）必须与路由同口径。纳入本 job 后
+        # 「POST /api/faro/collect 不 405」与双前缀等价性可在 PR 上直接复算。
+        run: |
+          python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
+                            tests/insight/test_pr1077_observability_endpoints.py \
+                            tests/api/test_frontend_cache_version_ratchet.py
       - name: Autopilot no-progress stall regression (issue #3741)
         # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「指纹判据 / 重派耗尽收口 / poll 超时终止 / 反向残留 sweep」四族静默回归不可见。

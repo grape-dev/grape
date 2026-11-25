@@ -172,7 +172,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "100 * (sum(rate(grape_http_requests_total{env=~\"$env\",status=~\"5..\",route!=\"/faro/collect\"}[5m])) or vector(0)) / scalar(sum(rate(grape_http_requests_total{env=~\"$env\"}[5m])))",
+     "expr": "100 * (sum(rate(grape_http_requests_total{env=~\"$env\",status=~\"5..\",route!~\"(/api)?/faro/collect\"}[5m])) or vector(0)) / scalar(sum(rate(grape_http_requests_total{env=~\"$env\"}[5m])))",
      "refId": "A",
      "editorMode": "code",
      "range": true
@@ -219,7 +219,7 @@
     },
     "overrides": []
    },
-   "description": "已排除 /faro/collect 的 503（RUM 反代未配置时的 feature-off 状态，单独面板可见）"
+   "description": "已排除 /faro/collect 与 /api/faro/collect 的 503（RUM 反代未配置时的 feature-off 状态，单独面板可见）"
   },
   {
    "id": 28,
@@ -360,7 +360,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "100 * (1 - (sum(increase(grape_http_requests_total{env=~\"$env\",status=~\"5..\",route!=\"/faro/collect\"}[7d])) / scalar(sum(increase(grape_http_requests_total{env=~\"$env\"}[7d])) * 0.01)))",
+     "expr": "100 * (1 - (sum(increase(grape_http_requests_total{env=~\"$env\",status=~\"5..\",route!~\"(/api)?/faro/collect\"}[7d])) / scalar(sum(increase(grape_http_requests_total{env=~\"$env\"}[7d])) * 0.01)))",
      "refId": "A",
      "editorMode": "code",
      "range": true
@@ -995,7 +995,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(rate(grape_http_requests_total{env=~\"$env\",route=\"/faro/collect\",status=\"503\"}[5m])) or vector(0)",
+     "expr": "sum(rate(grape_http_requests_total{env=~\"$env\",route=~\"(/api)?/faro/collect\",status=\"503\"}[5m])) or vector(0)",
      "refId": "A",
      "editorMode": "code",
      "range": true
@@ -1038,7 +1038,7 @@
     },
     "overrides": []
    },
-   "description": "GRAPE_FARO_UPSTREAM 未配置时 /faro/collect 固定 503（代码里的 feature-off 分支），不是故障；>0 说明前端在持续上报但数据被丢掉"
+   "description": "GRAPE_FARO_UPSTREAM 未配置时 /faro/collect 与 /api/faro/collect 均固定 503（代码里的 feature-off 分支），不是故障；>0 说明前端在持续上报但数据被丢掉"
   },
   {
    "id": 43,
@@ -1140,7 +1140,7 @@
    },
    "options": {
     "mode": "markdown",
-    "content": "**这张看板回答一个问题：用户从入口看到的东西到底好不好。**\n\n- 进程全绿但这里 5xx 高 → 问题在网关/入口层或某个已被摘流的接口，不在业务代码。\n- 「5xx 比例」已排除 `/faro/collect`：该路由在 `GRAPE_FARO_UPSTREAM` 未配置时固定返回 503，是 feature-off 而非故障，单独用「RUM 反代 503」面板跟踪。归因表里仍能看到它，那是刻意保留的原始口径。\n- 「未匹配路由占比」当前约 8%，拆状态码看：绝大多数是静态资源的 200/304，真 404 极低。占比突然升高且伴随 404 上升，才是新增接口没进路由标签。\n- 「RUM 反代 503」为 0 表示 Faro 反代已配置并工作；持续 >0 说明 GRAPE_FARO_UPSTREAM 没配上，浏览器 RUM 数据在丢。\n- 「错误预算剩余」按 7 天窗口滚动；负数 = 已经透支 SLO，优先处理不是加面板。",
+    "content": "**这张看板回答一个问题：用户从入口看到的东西到底好不好。**\n\n- 进程全绿但这里 5xx 高 → 问题在网关/入口层或某个已被摘流的接口，不在业务代码。\n- 「5xx 比例」已排除 `/faro/collect` 与 `/api/faro/collect` 双前缀：该路由在 `GRAPE_FARO_UPSTREAM` 未配置时固定返回 503，是 feature-off 而非故障，单独用「RUM 反代 503」面板跟踪。归因表里仍能看到它，那是刻意保留的原始口径。\n- 「未匹配路由占比」当前约 8%，拆状态码看：绝大多数是静态资源的 200/304，真 404 极低。占比突然升高且伴随 404 上升，才是新增接口没进路由标签。\n- 「RUM 反代 503」覆盖 `/faro/collect` 与 `/api/faro/collect` 双前缀（新旧前端产物），为 0 表示 Faro 反代已配置并工作；持续 >0 说明 GRAPE_FARO_UPSTREAM 没配上，浏览器 RUM 数据在丢。\n- 「错误预算剩余」按 7 天窗口滚动；负数 = 已经透支 SLO，优先处理不是加面板。",
     "code": {
      "language": "plaintext",
      "showLineNumbers": false,
