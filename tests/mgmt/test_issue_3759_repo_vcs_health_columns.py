@@ -36,15 +36,39 @@ def test_migration_is_idempotent():
     from src.domains.mgmt.migrations.repo_vcs_health_columns import (
         MIGRATION, add_repo_vcs_health_columns, verify_repo_vcs_health_columns)
 
-    # 202611250005（PR #2157 门禁复审 Critical）：原为 202611250001，与
+    # 202611250005（基线 #4262 renumber 后分配）：原为 202611250001，与
     # events-cascade / events-payload-mediumtext / payload-guard 三条撞号；
-    # 001 保留给 events-cascade-compensation-columns。
+    # 001 保留给 events-cascade，003/004 分别给 events payload 与 payload-guard。
     assert MIGRATION["version"] == "202611250005"
     assert MIGRATION["domains"] == ("mgmt",)
     # 列已在位 → 再跑一次零改动且不抛错（盖章后重跑/新库双路径都安全）
     add_repo_vcs_health_columns()
     add_repo_vcs_health_columns()
     verify_repo_vcs_health_columns()
+
+
+def test_migration_registered_literally_and_uniquely():
+    """迁移以**字面量**登记在 db_setup，且号与基线已占用号不撞（复审 Required 1）。
+
+    为什么锁死：`register_migration(**_MIGRATION)` 形式对
+    `tests/api/test_migration_track_guard.py` 的静态唯一性守卫不可见——守卫只解析
+    字面量与模块级字符串常量，撞号因此无法在 CI 暴露（本 PR 第一版正是这样漏掉了
+    与 #3877 的 202611250001 撞号）。字面量登记 + 取号前核对基线尖端已占用号，
+    两者缺一都会让「同号被判已执行、DDL 永远不执行」复发。
+    """
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    src = (root / "src" / "api" / "db_setup.py").read_text(encoding="utf-8")
+    assert 'version="202611250005"' in src, "迁移未以字面量登记（**_MIGRATION 对守卫不可见）"
+    assert "register_migration(**_M_REPO_VCS_HEALTH)" not in src, (
+        "统配形式登记对静态唯一性守卫不可见，请改字面量")
+
+    registered = re.findall(r'^\s*version="(\d{12})"', src, re.M)
+    dup = {v: registered.count(v) for v in set(registered) if registered.count(v) > 1}
+    assert "202611250005" not in dup, f"本迁移与其它迁移撞号: {dup}"
+    assert registered.count("202611250005") == 1
 
 
 def _seed_repo():

@@ -46,3 +46,10 @@
 
 - 改动 `src/domains/runtime/engine/`、`src/domains/runtime/pipeline/` 后运行：`python3 -m pytest tests/runtime/test_repogit.py tests/runtime/test_issue_3482_workspace_order.py tests/runtime/test_issue_2245_git_writable.py -q`，并跑 `make lint` 与 `python3 scripts/check-arch.py`（R5 禁止新增模块级环）。
 - 影响面清单须按「引用被删符号 + 源级守卫（getsource 断言）」机械检索生成，不靠人工记忆圈定（第四轮 D37 守卫漏检教训）。
+
+## 7. 迁移取号与登记（Issue #3759 第二轮复审复盘）
+
+新增 `register_migration` 迁移时必须两条同时做到，否则「同号被判已执行、DDL 永不执行」会静默上线：
+
+- **先 rebase 再取号**：取号前 `git fetch origin <基线>` 把本地切到基线尖端，用 `grep -oE 'version="[0-9]{12}"' src/api/db_setup.py | sort -u | tail -1` 核对已占用号（本地落后的分支会把别的 PR 刚占的号再占一次——#3759 的 `202611250001` 撞 #3877、`202611250002` 又撞 #4339，正是落后基线 5 个提交所致）。
+- **字面量登记**：`register_migration(version="...", name="...", kind="...", fn=..., domains=(...), post_check=...)`，禁止 `register_migration(**_MIGRATION)`——`tests/api/test_migration_track_guard.py` 的静态唯一性/格式守卫只解析字面量与模块级字符串常量，`**_M` 形式对守卫不可见，撞号在 CI 不会红。

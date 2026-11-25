@@ -82,6 +82,10 @@ def verify_repo_vcs_health_columns(conn: Any = None) -> None:
 
 
 MIGRATION = {
+    # 版本号 202611250005：本迁移原定 202611250001，基线尖端 #4262 已把
+    # events-cascade(#3877)/events-payload-mediumtext(#4339)/payload-guard 与本条
+    # 重新编排为 001/003/004/005，本条沿用基线分配的 005（同号会被版本表判
+    # 「已执行」永久跳过）。
     "version": "202611250005",
     "name": "repo-vcs-health-breaker-columns",
     "kind": "safe",

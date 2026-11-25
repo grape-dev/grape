@@ -10070,11 +10070,26 @@ register_migration(
 
 # Issue #3759：managed_repos 补仓库级 VCS 存在性熔断台账列（孤儿仓库卡 4xx 熔断）。
 # 实现住 mgmt 域（managed_repos 归 mgmt），本处只做注册接线。
+#
+# version/name/kind 用字面量登记（不用 `**_MIGRATION`，与 #3877/#4339 同口径）：
+# tests/api/test_migration_track_guard.py 的静态唯一性/格式守卫只解析字面量与
+# 模块级字符串常量，`**_M` 形式对守卫不可见 → 撞号无法在 CI 暴露，只能等上线后
+# 由启动期「同号不同名」守卫报错（该号会被判已执行永久跳过，DDL 不执行）。
+# 取号以基线尖端为准：基线 #4262 已把 001/003/004/005 重新编排
+# （001=events-cascade、003=events-payload-mediumtext、004=payload-guard），
+# 本条沿用基线分配给 repo-vcs-health 的 202611250005。
 from src.domains.mgmt.migrations.repo_vcs_health_columns import (  # noqa: E402
-    MIGRATION as _M_REPO_VCS_HEALTH,
+    add_repo_vcs_health_columns as _fn_repo_vcs_health_columns,
+    verify_repo_vcs_health_columns as _post_repo_vcs_health_columns,
 )
-
-register_migration(**_M_REPO_VCS_HEALTH)
+register_migration(
+    version="202611250005",
+    name="repo-vcs-health-breaker-columns",
+    kind="safe",
+    fn=_fn_repo_vcs_health_columns,
+    domains=("mgmt",),
+    post_check=_post_repo_vcs_health_columns,
+)
 
 
 # ======================================================================
