@@ -24,11 +24,17 @@ kit / 旧端在握手前无从查询服务端支持哪些能力，只能「探�
 | `takeover_bundle.v2` | `src/domains/runtime/engine/takeover.py` 模块常量 `BUNDLE_SCHEMA_VERSION`（int） | `>= 2`：bundle 实际产出 schema 版本 ≥ 2 |
 | `skills.multi` | 同模块常量 `BUNDLE_SKILL_MODEL`（str，`single` / `multi`） | `== "multi"`：一个 bundle 承载多个 skill |
 | `next_seq` | 路由模块 `router.routes`（任务 / 事件路由） | 存在「客户端发布前预取下一个 seq」端点 |
-| `review.decide` | 路由模块 `router.routes`（Issue / review 路由） | 存在 review 决策端点 |
+| `review.decide` | 路由模块 `router.routes`（Issue / review 路由）+ takeover 会话授权链 | review 决策端点已对 takeover 会话（`tko_`）开放 |
 
 基线代码四项均无上述落点（bundle 只有 `instructions.template_version`，bundle
 `capabilities` 只有 `supports_progress/finish/abort`；issues 路由只有 `review-pass` /
-`review-reject` 状态流转，没有决策端点）⇒ 实装前四项一律不出现。
+`review-reject` 状态流转，且只接受 `tk_` 会话、没有 takeover 决策授权）⇒ 实装前四项
+一律不出现。
+
+`review.decide` 的落点按同批 #4359（`tko_ review_decide`，方案 A）的实际形态对齐：
+不改端点路径，而是在 review-pass / review-reject 上补 takeover 会话授权
+（`_takeover_review_context` / `_session_devops_issue(allow_takeover_review=...)`）。
+落点改名时须同步更新本谓词，否则能力会漏报（漏报是安全方向，但仍是缺陷）。
 
 路由类能力判定的是**路由模块声明**（`APIRouter.routes`，即 `@router.*` 装饰器注册的
 端点表）而不是某个进程的运行中 app：`/api/health` 在 mgmt / insight / dev 多个进程都挂载，
@@ -38,6 +44,7 @@ kit / 旧端在握手前无从查询服务端支持哪些能力，只能「探�
 from __future__ import annotations
 
 import importlib
+import inspect
 import logging
 import re
 from typing import Callable
@@ -66,8 +73,9 @@ _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 #: seq 预取语义的动词面（端点路径/operation_id 里与 `seq` 同现即视为预取端点）。
 _SEQ_PREFETCH_HINTS = frozenset({"next", "reserve", "peek"})
 
-#: review 决策语义的动词面（端点路径/operation_id 里与 `review` 同现即视为决策端点）。
-_REVIEW_DECIDE_HINTS = frozenset({"decide", "decision"})
+#: review 决策语义的动词面：端点路径/operation_id 里与 `review` 同现即视为决策端点
+#: （现网 review-pass / review-reject，以及将来可能出现的 review-decide）。
+_REVIEW_DECIDE_HINTS = frozenset({"pass", "reject", "decide", "decision"})
 
 
 # --------------------------------------------------------------------------
@@ -104,36 +112,35 @@ def _skills_multi() -> bool:
 # 谓词：路由类能力（真实实现落点 = 路由模块声明的端点）
 # --------------------------------------------------------------------------
 
-def _router_tokens(module_paths: tuple[str, ...]) -> list[frozenset[str]]:
-    """取候选路由模块声明的端点 token 集合（path + operation_id）。
-
-    模块不存在 / 导入失败按「该落点无端点」处理——`reviews` 这类未来模块缺失是正常态。
-    """
-    tokens: list[frozenset[str]] = []
+def _candidate_modules(module_paths: tuple[str, ...]):
+    """逐个导入候选落点模块；不可用（尚未实装 / 导入失败）的落点跳过。"""
     for module_path in module_paths:
         try:
-            module = importlib.import_module(module_path)
+            yield importlib.import_module(module_path)
         except Exception as exc:  # noqa: BLE001 - 候选落点不可用 ≠ health 失败
             log.debug(f"capabilities: probe module {module_path} unavailable: {exc}")
-            continue
-        router = getattr(module, "router", None)
-        for route in getattr(router, "routes", None) or []:
-            text = f"{getattr(route, 'path', '')} {getattr(route, 'operation_id', '') or ''}"
-            tokens.append(frozenset(t for t in _TOKEN_SPLIT_RE.split(text.lower()) if t))
-    return tokens
 
 
-def _declares_endpoint(module_paths: tuple[str, ...], anchor: str, hints: frozenset[str]) -> bool:
-    """端点存在性判定：同一端点同时出现 `anchor` 与 `hints` 中的任一词。
+def _declares_endpoint_in_module(module, anchor: str, hints: frozenset[str]) -> bool:
+    """该模块的 `router.routes` 里是否有一条端点同时出现 `anchor` 与 `hints` 任一词。
 
     `anchor` 同时接受单复数形态（`review` / `reviews`、`seq` / `seqs`），避免端点
     落在 `/api/reviews/*` 这类复数资源路径上时谓词假阴性。
     """
     anchor_forms = (anchor, anchor + "s")
-    return any(
-        bool(toks & hints) and any(form in toks for form in anchor_forms)
-        for toks in _router_tokens(module_paths)
-    )
+    router = getattr(module, "router", None)
+    for route in getattr(router, "routes", None) or []:
+        text = f"{getattr(route, 'path', '')} {getattr(route, 'operation_id', '') or ''}"
+        toks = frozenset(t for t in _TOKEN_SPLIT_RE.split(text.lower()) if t)
+        if toks & hints and any(form in toks for form in anchor_forms):
+            return True
+    return False
+
+
+def _declares_endpoint(module_paths: tuple[str, ...], anchor: str, hints: frozenset[str]) -> bool:
+    """端点存在性判定：任一候选落点模块声明了对应的端点。"""
+    return any(_declares_endpoint_in_module(m, anchor, hints)
+               for m in _candidate_modules(module_paths))
 
 
 def _next_seq() -> bool:
@@ -146,12 +153,36 @@ def _next_seq() -> bool:
 
 
 def _review_decide() -> bool:
-    """是否存在 review 决策端点（`review.decide`）。
+    """review 决策是否可由 takeover 会话（`tko_`）落地（`review.decide`）。
 
     基线 issues 路由只有 `/pending-review`、`/review-pass`、`/review-reject`
-    （Issue 状态流转），没有决策端点 ⇒ 未实现。
+    （Issue 状态流转），且只接受 `tk_` 会话、没有 takeover 决策授权 ⇒ 未实现。
+    落点见模块 docstring：授权链（`_takeover_review_context` 或
+    `_session_devops_issue(allow_takeover_review=...)`）+ review 决策端点。
     """
-    return _declares_endpoint(_ROUTE_MODULES["review.decide"], "review", _REVIEW_DECIDE_HINTS)
+    for module_path in _ROUTE_MODULES["review.decide"]:
+        try:
+            module = importlib.import_module(module_path)
+        except Exception as exc:  # noqa: BLE001 - 候选落点不可用 ≠ health 失败
+            log.debug(f"capabilities: probe module {module_path} unavailable: {exc}")
+            continue
+        if _declares_endpoint_in_module(module, "review", _REVIEW_DECIDE_HINTS) \
+                and _accepts_takeover_review(module):
+            return True
+    return False
+
+
+def _accepts_takeover_review(module) -> bool:
+    """该路由模块是否已把 review 决策授权给 takeover 会话（Issue #4359 授权链落点）。"""
+    if hasattr(module, "_takeover_review_context"):
+        return True
+    guard = getattr(module, "_session_devops_issue", None)
+    if not callable(guard):
+        return False
+    try:
+        return "allow_takeover_review" in inspect.signature(guard).parameters
+    except (TypeError, ValueError):  # 签名不可得（C 扩展 / 装饰器遮蔽）
+        return False
 
 
 CAPABILITIES.update({

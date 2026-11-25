@@ -161,7 +161,53 @@ def test_capabilities_only_reports_true_predicates(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# 4) 无硬编码：handler / 注册表不得复制契约版本字面量
+# 4) 落点契约：谓词指向真实实现落点——落点出现即翻转，注册表一个字不改
+# --------------------------------------------------------------------------
+
+def test_bundle_capabilities_flip_on_bundle_contract_declaration(monkeypatch):
+    """bundle 构建方声明 schema 版本 / 技能模型后，两项 bundle 能力自动成立。"""
+    from src.domains.runtime.engine import takeover as bundle_builder
+
+    monkeypatch.setattr(bundle_builder, "BUNDLE_SCHEMA_VERSION", 1, raising=False)
+    monkeypatch.setattr(bundle_builder, "BUNDLE_SKILL_MODEL", "single", raising=False)
+    assert hc._takeover_bundle_v2() is False
+    assert hc._skills_multi() is False
+
+    monkeypatch.setattr(bundle_builder, "BUNDLE_SCHEMA_VERSION", 2, raising=False)
+    monkeypatch.setattr(bundle_builder, "BUNDLE_SKILL_MODEL", "multi", raising=False)
+    assert hc._takeover_bundle_v2() is True
+    assert hc._skills_multi() is True
+
+
+def test_review_decide_flips_on_takeover_review_authorization(monkeypatch):
+    """review 决策端点对 takeover 会话开放后（同批 #4359 落点），能力自动成立。"""
+    from src.domains.runtime.routes import issues as issues_routes
+
+    monkeypatch.delattr(issues_routes, "_takeover_review_context", raising=False)
+    assert hc._review_decide() is False
+
+    monkeypatch.setattr(issues_routes, "_takeover_review_context", lambda user: {}, raising=False)
+    assert hc._review_decide() is True
+
+
+def test_next_seq_flips_on_prefetch_endpoint(monkeypatch):
+    """任务路由声明 seq 预取端点后，next_seq 能力自动成立。"""
+    from src.domains.runtime.routes import runtime as runtime_routes
+
+    assert hc._next_seq() is False
+
+    original = list(runtime_routes.router.routes)
+
+    class _StubRoute:
+        path = "/api/runtime/tasks/{task_id}/next-seq"
+        operation_id = "runtime_tasks_next_seq"
+
+    monkeypatch.setattr(runtime_routes.router, "routes", original + [_StubRoute()])
+    assert hc._next_seq() is True
+
+
+# --------------------------------------------------------------------------
+# 5) 无硬编码：handler / 注册表不得复制契约版本字面量
 # --------------------------------------------------------------------------
 
 def test_no_contract_version_literal_in_health_code():
