@@ -1160,6 +1160,228 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                  f"{[(t, 'completed' if ok else 'failed') for t, _, _, _, ok in dead]}")
     return fixed
 
+# ===== Issue #4374：bundle / 构建缓存保留上限与清理失败摘流 =====
+# 只回收「归档副本 / 可重建缓存」，绝不触碰未推送 worktree（worktree 清理仍走
+# worktree_guard 保全闸）。任一轮清理失败 → 本节点凭据置 disk_pressure_state=
+# cleanup_failed，claim 守卫据此摘流；恢复由下一次成功清理或运维手动清除。
+
+_DEFAULT_BUNDLE_MAX_BYTES = 2 * 1024 ** 3
+_DEFAULT_BUILD_CACHE_MAX_BYTES = 2 * 1024 ** 3
+_DEFAULT_BUNDLE_KEEP = 10
+
+
+def _sweeper_env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(float(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _path_size_bytes(path: str) -> int:
+    """目录/文件体积（best-effort；读不了的条目按 0 计，不阻断清理）。"""
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+    except OSError:
+        return 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                continue
+    return total
+
+
+def _iter_reset_archives(workspace: str | None = None):
+    """遍历所有仓库的 worktree 重置归档目录：yield (issue_dir, archive_dirs)。"""
+    root = workspace or config.WORKSPACE_DIR
+    if not os.path.isdir(root):
+        return
+    for dirpath, dirnames, _filenames in os.walk(root):
+        # 归档根：<workspace>/<provider>/<owner>/<repo>/.grape/archive
+        if os.path.basename(dirpath) != ".grape" or "archive" not in dirnames:
+            continue
+        archive_root = os.path.join(dirpath, "archive")
+        try:
+            issue_names = [n for n in os.listdir(archive_root)
+                           if os.path.isdir(os.path.join(archive_root, n))]
+        except OSError:
+            continue
+        for issue_name in issue_names:
+            issue_dir = os.path.join(archive_root, issue_name)
+            try:
+                dirs = [n for n in os.listdir(issue_dir)
+                        if os.path.isdir(os.path.join(issue_dir, n))]
+            except OSError:
+                continue
+            yield issue_dir, [os.path.join(issue_dir, d) for d in dirs]
+        # .grape 下没有别的需要继续下钻的目录
+        dirnames[:] = []
+
+
+def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
+    """归档 bundle 保留上限：先按 issue 保留份数，再按全局字节上限回收最旧。
+
+    返回 ``(cleaned, failed)``；只删时间戳快照目录（bundle/patch/快照都在这层，
+    reset 记录文件在 issue 目录层不受影响）。
+    """
+    keep = _sweeper_env_int("SWEEPER_BUNDLE_KEEP", _DEFAULT_BUNDLE_KEEP, minimum=1)
+    max_bytes = _sweeper_env_int("SWEEPER_BUNDLE_MAX_BYTES",
+                                 _DEFAULT_BUNDLE_MAX_BYTES)
+    cleaned = 0
+    failed = 0
+    entries: list[tuple[float, str]] = []
+    for issue_dir, snapshot_dirs in _iter_reset_archives(workspace):
+        try:
+            snapshot_dirs.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        except OSError:
+            snapshot_dirs.sort(reverse=True)
+        for old in snapshot_dirs[keep:]:
+            try:
+                shutil.rmtree(old, ignore_errors=False)
+                cleaned += 1
+            except Exception as e:  # noqa: BLE001 - 失败计数后置摘流
+                failed += 1
+                log.warning(f"sweeper bundle retention failed {old}: {e}")
+        for d in snapshot_dirs[:keep]:
+            try:
+                entries.append((os.path.getmtime(d), d))
+            except OSError:
+                entries.append((0.0, d))
+    if max_bytes > 0 and entries:
+        entries.sort(key=lambda t: t[0])  # 旧 → 新
+        total = sum(_path_size_bytes(p) for _ts, p in entries)
+        for _ts, path in entries:
+            if total <= max_bytes:
+                break
+            size = _path_size_bytes(path)
+            try:
+                shutil.rmtree(path, ignore_errors=False)
+                total -= size
+                cleaned += 1
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                log.warning(f"sweeper bundle max-bytes prune failed {path}: {e}")
+    if cleaned:
+        log.info(f"sweeper bundle retention cleaned {cleaned} archive snapshot(s) "
+                 f"(keep={keep}, max={max_bytes}B)")
+    return cleaned, failed
+
+
+def _build_cache_root() -> str:
+    env = (os.environ.get("SWEEPER_BUILD_CACHE_ROOT") or "").strip()
+    if env:
+        return env
+    try:
+        from src.domains.runtime.engine.os_adapter import bun_cache_dir
+        return os.path.dirname(bun_cache_dir()) or bun_cache_dir()
+    except Exception:
+        return os.path.join(os.path.expanduser("~"), ".cache", "grape")
+
+
+def _prune_build_cache_retention(root: str | None = None) -> tuple[int, int]:
+    """构建缓存按全局字节上限回收最旧条目（默认 ~/.cache/grape）。"""
+    max_bytes = _sweeper_env_int("SWEEPER_BUILD_CACHE_MAX_BYTES",
+                                 _DEFAULT_BUILD_CACHE_MAX_BYTES)
+    root = root or _build_cache_root()
+    if max_bytes <= 0 or not os.path.isdir(root):
+        return 0, 0
+    entries: list[tuple[float, str, int]] = []
+    try:
+        names = os.listdir(root)
+    except OSError as e:
+        log.warning(f"sweeper build cache scan failed {root}: {e}")
+        return 0, 1
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            entries.append((os.path.getmtime(path), path, _path_size_bytes(path)))
+        except OSError:
+            continue
+    entries.sort(key=lambda t: t[0])  # 旧 → 新
+    total = sum(e[2] for e in entries)
+    cleaned = failed = 0
+    for _ts, path, size in entries:
+        if total <= max_bytes:
+            break
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=False)
+            else:
+                os.remove(path)
+            total -= size
+            cleaned += 1
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            log.warning(f"sweeper build cache prune failed {path}: {e}")
+    if cleaned:
+        log.info(f"sweeper build cache retention cleaned {cleaned} entrie(s) "
+                 f"under {root} (max={max_bytes}B)")
+    return cleaned, failed
+
+
+def _local_device_name() -> str:
+    name = (os.environ.get("RUNTIME_DEVICE_NAME") or "").strip()
+    if name:
+        return name
+    try:
+        from src.domains.runtime.engine.os_adapter import hostname
+        return (hostname() or "").strip()
+    except Exception:
+        return ""
+
+
+def _mark_local_disk_pressure(state: str) -> int:
+    """把本节点凭据的 disk_pressure_state 置为 state（空串=恢复可调度）。
+
+    只匹配 device_name == 本机名（worker 注册时的自报值），避免误摘其它节点；
+    列不存在（迁移未跑）或本机名缺失 → 跳过，不影响清理主流程。
+    """
+    device = _local_device_name()
+    if not device:
+        return 0
+    try:
+        with _sweep_cursor() as c:
+            c.execute("UPDATE runtime_credentials SET disk_pressure_state=? "
+                      "WHERE device_name=? AND status != 'revoked'",
+                      (state, device))
+            return c.rowcount or 0
+    except Exception as e:  # noqa: BLE001 - 非 worker 库/缺列时静默降级
+        log.debug(f"sweeper disk pressure state update skipped: {e}")
+        return 0
+
+
+def sweep_disk_retention_once() -> dict:
+    """一轮 bundle/构建缓存回收；失败即摘流，成功即恢复。
+
+    返回 ``{"cleaned": int, "failed": int, "state": str}``。
+    """
+    cleaned = failed = 0
+    for name, fn in (("bundle", _prune_bundle_retention),
+                     ("build_cache", _prune_build_cache_retention)):
+        try:
+            _c, _f = fn()
+            cleaned += _c
+            failed += _f
+        except Exception as e:  # noqa: BLE001 - 单类失败不影响另一类，但要摘流
+            failed += 1
+            log.warning(f"sweeper {name} retention failed: {e}")
+    state = "cleanup_failed" if failed else ""
+    try:
+        _mark_local_disk_pressure(state)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"sweeper disk pressure mark failed: {e}")
+    if failed:
+        log.error(f"sweeper disk retention failed ({failed} item(s)) -> node "
+                  f"marked cleanup_failed, claim guard will skip dispatch")
+    return {"cleaned": cleaned, "failed": failed, "state": state}
+
+
 def sweep_once() -> int:
     cleaned = 0
     try:
@@ -1306,6 +1528,12 @@ def sweep_once() -> int:
         if ws_cleaned:
             log.info(f"sweeper cleaned {ws_cleaned} stale workspace repo dir(s)")
             cleaned += ws_cleaned
+        # Issue #4374：bundle / 构建缓存保留上限 + 清理失败摘流（本节点）
+        try:
+            _ret = sweep_disk_retention_once()
+            cleaned += int(_ret.get("cleaned") or 0)
+        except Exception as e:
+            log.warning(f"sweeper disk retention skipped: {e}")
         if cleaned:
             log.info(f"sweeper cleaned {cleaned} issue workdir(s)")
         return cleaned

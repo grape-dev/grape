@@ -40,6 +40,28 @@ groups:
           summary: "All runtimes offline"
           description: "No runtimes (local or remote) are online. New tasks cannot execute."
 
+      # Issue #4374：worker 节点根分区水位（90% warning / 95% critical，带 host）
+      # 背景：两台 worker 根分区 0 字节可用 ≥24h 仍被 claim，任务实测 ENOSPC，平台
+      # 无任何磁盘告警。stale="1" 的序列是「心跳未上报/过期」，不得参与告警（旧值
+      # 已显式归零，但过滤掉 stale 变体语义更清楚）。
+      - alert: GrapeRuntimeDiskPressureWarning
+        expr: max by (host) (grape_runtime_disk_used_percent{stale="0"}) >= 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker node root disk usage >= 90% ({{ $labels.host }})"
+          description: "Node {{ $labels.host }} root filesystem is {{ $value | humanize }}% used. Check /metrics grape_runtime_disk_avail_bytes{host=\"{{ $labels.host }}\"} and run sweeper/cleanup before it hits ENOSPC."
+
+      - alert: GrapeRuntimeDiskPressureCritical
+        expr: max by (host) (grape_runtime_disk_used_percent{stale="0"}) >= 95
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Worker node root disk usage >= 95% ({{ $labels.host }})"
+          description: "Node {{ $labels.host }} root filesystem is {{ $value | humanize }}% used — ENOSPC task failures are imminent/likely. Drain the node from dispatch or clean/expand the disk."
+
       # MySQL 连接池使用率 > 80%
       # 分母必须是**配置上限** max_connections（grape_db_max_connections），
       # 不能用 Max_used_connections —— 那是历史峰值（高水位），分母用错会让比值长期贴近 1

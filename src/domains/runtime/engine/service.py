@@ -785,6 +785,148 @@ def _selector_guard_blocks(c, task_id: str, runtime_id: int) -> bool:
         return False
 
 
+# ===== Issue #4374：claim 第 ⑦ 级磁盘容量派发预检 =====
+# 层级表在上（①-⑥）末尾新增：盘满/清理失败的节点不得再被 claim。
+# 语义与既有守卫一致：
+#   - 缺数据（旧 worker 未上报 / 凭据无列）→ fail-open，不得全站停派；
+#   - 上报陈旧（> RUNTIME_DISK_REPORT_STALE_SECONDS）→ fail-open + 计数；
+#   - 有值且可用字节/inode 低于阈值 → 拒绝；FIFO 跳过该任务，bound fail-closed；
+#   - disk_pressure_state=cleanup_failed → 拒绝（清理失败摘流）。
+# 统一日志前缀 `claim guard [disk]`；跳过计数在 kernel/claim_disk_metrics。
+
+_DISK_SKIP_LOG_INTERVAL = 60.0
+_disk_skip_log_cache: dict = {}
+
+# 阈值默认值（spec 口径）：2 GiB 可用字节、120s 上报陈旧窗口。
+_DEFAULT_MIN_DISK_AVAIL_BYTES = 2 * 1024 ** 3
+_DEFAULT_MIN_INODE_AVAIL = 1000
+_DEFAULT_DISK_STALE_SECONDS = 120
+
+
+def _disk_guard_config() -> dict:
+    """磁盘守卫阈值（每次调用读 env，运维调参 ≤1 次 claim 生效）。"""
+    def _int(name: str, default: int, minimum: int = 0) -> int:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            return default
+        try:
+            return max(minimum, int(float(raw)))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "min_avail": _int("RUNTIME_CLAIM_MIN_DISK_AVAIL_BYTES",
+                          _DEFAULT_MIN_DISK_AVAIL_BYTES),
+        "min_inode": _int("RUNTIME_CLAIM_MIN_INODE_AVAIL", _DEFAULT_MIN_INODE_AVAIL),
+        "stale": _int("RUNTIME_DISK_REPORT_STALE_SECONDS",
+                      _DEFAULT_DISK_STALE_SECONDS, minimum=1),
+    }
+
+
+def _parse_disk_reported_at(raw) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _disk_guard_decision(c, task_id: str, runtime_id: int):
+    """返回 None=放行，或 ``(reason, host, blocking)``。
+
+    只读判定、不写库、不抛异常（列缺失/迁移未跑 → 返回 None = fail-open）。
+    Lock contract：调用方已持有 db_lock。
+    """
+    row = c.execute(
+        "SELECT rc.name, rc.disk_avail_bytes, rc.disk_total_bytes, rc.disk_inode_avail,"
+        " rc.disk_inode_total, rc.disk_reported_at, rc.disk_pressure_state"
+        " FROM agent_runtimes ar JOIN runtime_credentials rc"
+        " ON rc.id=ar.credential_id WHERE ar.id=?", (runtime_id,)).fetchone()
+    if not row:
+        return None
+    name, avail, _total, inode_avail, inode_total, reported, pressure = row
+    host = str(name or "").strip() or "unknown"
+    if str(pressure or "").strip().lower() == "cleanup_failed":
+        return ("cleanup_failed", host, True)
+    if avail is None:
+        # 旧 worker 未升级 / 最小在线态心跳：不拿「没数据」当满盘
+        return None
+    cfg = _disk_guard_config()
+    reported_ts = _parse_disk_reported_at(reported)
+    now_ts = time.time()
+    if reported_ts is None or (now_ts - reported_ts) > cfg["stale"]:
+        # 陈旧 → fail-open + 计数（滚动升级期间不能让新守卫把旧节点全停派）
+        return ("stale", host, False)
+    try:
+        avail_i = int(avail)
+    except (TypeError, ValueError):
+        return None
+    if avail_i < cfg["min_avail"]:
+        return ("low_avail", host, True)
+    try:
+        if inode_avail is not None and inode_total is not None and int(inode_total) > 0:
+            if int(inode_avail) < cfg["min_inode"]:
+                return ("low_inode", host, True)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _log_disk_skip_once(task_id, runtime_id: int, reason: str, host: str,
+                        blocking: bool):
+    """磁盘守卫取证日志（每 task+engine+reason 60s 至多一条，防 claim 轮询刷屏）。"""
+    key = (task_id, runtime_id, reason)
+    now = time.time()
+    try:
+        if _disk_skip_log_cache.get(key, 0.0) + _DISK_SKIP_LOG_INTERVAL > now:
+            return
+    except Exception:
+        pass
+    _disk_skip_log_cache[key] = now
+    if len(_disk_skip_log_cache) > 1000:
+        _stale = [k for k, v in _disk_skip_log_cache.items()
+                  if v + _DISK_SKIP_LOG_INTERVAL < now]
+        for k in _stale:
+            _disk_skip_log_cache.pop(k, None)
+    msg = (f"claim guard [disk]: engine {runtime_id}({host}) reason={reason} "
+           f"task {task_id} " + ("reject" if blocking else "fail-open (Issue #4374)"))
+    if blocking:
+        log.info(msg)
+    else:
+        log.debug(msg)
+
+
+def _disk_guard_blocks(c, task_id: str, runtime_id: int) -> bool:
+    """Issue #4374 claim 第 ⑦ 级守卫：目标节点磁盘容量不足/清理失败 → 拒绝认领。
+
+    - 放行返回 False；拒绝返回 True（调用方 FIFO 跳过 / bound fail-closed）；
+    - 守卫自身异常 fail-open（不误杀，与既有守卫容错口径一致）；
+    - 命中即计 ``grape_claim_skip_disk_total{host,reason}``（stale 也计数，便于
+      观察旧 worker 覆盖进度，但不阻断派发）。
+    Lock contract：调用方已持有 db_lock。
+    """
+    try:
+        decision = _disk_guard_decision(c, task_id, runtime_id)
+        if not decision:
+            return False
+        reason, host, blocking = decision
+        try:
+            from src.kernel.claim_disk_metrics import observe_skip as _observe_skip
+            _observe_skip(host=host, reason=reason)
+        except Exception:
+            pass
+        _log_disk_skip_once(task_id, runtime_id, reason, host, blocking)
+        return bool(blocking)
+    except Exception as e:
+        log.debug(f"claim guard [disk] check failed for task {task_id}: {e}")
+        return False
+
+
 def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
                                    task_user_id: int = 0) -> bool:
     """Issue #1208：selector 可达性 = 有引擎满足 selector 且物理可达（#259 同一把尺子）。
@@ -2337,12 +2479,19 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     if _selector_guard_blocks(c, task_id, runtime_id):
                         db.commit()
                         return None
+                    # Issue #4374 ⑦：磁盘容量守卫（bound fail-closed，不尝试其他任务）
+                    if _disk_guard_blocks(c, task_id, runtime_id):
+                        db.commit()
+                        return None
                     break  # Issue #520 bound claim：目标已原子校验（含 pool_engine_ids 守卫），不进入 FIFO 跳过循环
                 c.execute("SELECT pool_engine_ids FROM agent_tasks WHERE id=?", (task_id,))
                 _pe_row = c.fetchone()
                 _skip = False
                 # Issue #1208 ③：selector 守卫（同 claim_by_tag，FIFO 跳过不阻塞）
                 if _selector_guard_blocks(c, task_id, runtime_id):
+                    _skip = True
+                # Issue #4374 ⑦：磁盘容量守卫（FIFO 跳过该任务、继续尝试下一个）
+                if not _skip and _disk_guard_blocks(c, task_id, runtime_id):
                     _skip = True
                 if not _skip and _pe_row and _pe_row[0]:
                     import json as _json
@@ -3029,6 +3178,9 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                     # 层级在角色②之后、名单④之前——顺序即语义）
                     if _selector_guard_blocks(c, task_id, runtime_id):
                         return None
+                    # Issue #4374 ⑦：磁盘容量守卫（bound fail-closed，不尝试其他任务）
+                    if _disk_guard_blocks(c, task_id, runtime_id):
+                        return None
                     break
                 c.execute("SELECT pool_engine_ids, pool_tag FROM agent_tasks WHERE id=?", (task_id,))
                 _pe_row = c.fetchone()
@@ -3047,6 +3199,10 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 # Issue #1208 ③：selector 守卫（层级在角色②之后、名单④之前——顺序即语义）——
                 # 不匹配跳过该任务继续尝试下一个（与 #658 同款跳过语义，不阻塞队列）
                 if not _skip and _selector_guard_blocks(c, task_id, runtime_id):
+                    _skip = True
+                # Issue #4374 ⑦：磁盘容量守卫（层级在 selector③ 之后、名单④ 之前；
+                # FIFO 跳过该任务继续尝试下一个，不阻塞队列）
+                if not _skip and _disk_guard_blocks(c, task_id, runtime_id):
                     _skip = True
                 if _pe_row and _pe_row[0]:
                     import json as _json

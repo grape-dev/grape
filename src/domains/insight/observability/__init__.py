@@ -157,6 +157,22 @@ from src.domains.insight.observability.tmp_usage import (
 
 _install_tmp_usage(registry)
 
+# Issue #4374：worker 节点根分区容量水位（可用字节/总量/已用%/inode）。
+# gauge 定义在 node_disk（install 模式），采样在 on_metrics_scrape 拉取时执行；
+# 盘满节点因此能在 /metrics 与告警中心可见，而不是只留在任务 reasoning 里。
+from src.domains.insight.observability.node_disk import (
+    install as _install_node_disk,
+    collect_node_disk,
+)
+
+_install_node_disk(registry)
+
+# Issue #4374：claim 磁盘预检跳过计数（grape_claim_skip_disk_total{host,reason}）。
+# 收集器定义在 kernel（runtime engine 可直接调用，不反向依赖 insight）。
+from src.kernel.claim_disk_metrics import install as _install_claim_disk_metrics
+
+_install_claim_disk_metrics(registry)
+
 HTTP_IN_FLIGHT = Gauge(
     "grape_http_in_flight_requests",
     "Current number of in-flight HTTP requests served by the API server.",
@@ -1187,3 +1203,5 @@ def on_metrics_scrape():
     collect_process_memory()
     # Issue #4445：/tmp tmpfs 水位 + janitor 清理量（拉取时采样）
     collect_tmp_usage()
+    # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
+    collect_node_disk()

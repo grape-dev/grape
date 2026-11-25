@@ -83,6 +83,23 @@ SEED_RULES: List[Dict[str, Any]] = [
         "severity": "critical", "seed_source": "GrapeAllRuntimesOffline",
         "description": "全部引擎离线（平台级，L2 健康中心可见）",
     },
+    # Issue #4374：节点根分区水位（90%/95% 两级，与 deploy/alerts.yml 同名规则对齐）。
+    # 生产两台 worker 0 字节可用 ≥24h 仍被 claim —— 平台面必须能看见并告警。
+    # 指标取「非陈旧节点中的最大已用百分比」；无数据(None) 不告警（未知≠健康，但也不造假）。
+    {
+        "name": "runtime_disk_pressure_warning", "kind": "metric", "level": "platform",
+        "metric": "runtime_disk_max_used_percent", "comparator": "gte", "threshold": 90,
+        "window_sec": 300, "for_sec": 300, "severity": "warning",
+        "seed_source": "GrapeRuntimeDiskPressureWarning",
+        "description": "有 worker 节点根分区已用超过 90%（host 见 /metrics 标签）",
+    },
+    {
+        "name": "runtime_disk_pressure_critical", "kind": "metric", "level": "platform",
+        "metric": "runtime_disk_max_used_percent", "comparator": "gte", "threshold": 95,
+        "window_sec": 300, "for_sec": 300, "severity": "critical",
+        "seed_source": "GrapeRuntimeDiskPressureCritical",
+        "description": "有 worker 节点根分区已用超过 95%，ENOSPC 失败风险高（需清理/扩容或摘流）",
+    },
     {
         "name": "db_pool_usage", "kind": "metric", "level": "platform", "metric": "db_pool_usage",
         "comparator": "gt", "threshold": 0.8, "window_sec": 300, "for_sec": 300,
@@ -549,6 +566,15 @@ def _platform_metrics() -> Dict[str, float]:
         vals["runtimes_online"] = float(online)
     except Exception as e:
         log.warning(f"obs platform runtimes_online failed: {e}")
+
+    # Issue #4374：节点根分区最大已用百分比（非陈旧节点；无数据 = 不参与告警）
+    try:
+        from src.domains.insight.observability import node_disk as _node_disk
+        _disk_pct = _node_disk.max_used_percent()
+        if _disk_pct is not None:
+            vals["runtime_disk_max_used_percent"] = float(_disk_pct)
+    except Exception as e:
+        log.debug(f"obs platform runtime disk metrics skipped: {e}")
 
     # MySQL 状态：连接使用率 + 中止连接增量
     try:

@@ -129,19 +129,22 @@ def test_seed_rules_idempotent_and_levels():
                           "agent_tasks_rows_high", "agent_tasks_size_high",
                           # Issue #516 M3：超时失败聚合告警
                           "task_timeout",
-                          # Issue #1938：事件回报丢失补偿（用户面可见，仓库维度计数）
-                          "cascade_compensation",
+                          # Issue #3822：模型配置故障（用户面 24h 升级）
+                          "task_model_config_alert",
                           # Issue #3750：webhook 验签拒绝速率（用户面可见，仓库维度计数）
-                          "webhook_token_mismatch_rate"}
-    assert len(al.list_rules()) == 16, \
-        "种子规则应为 16 条（9 指标 + 2 缺失 + 1 突变 + 2 表体积 + 1 补偿 + 1 webhook 拒绝速率）"
+                          "webhook_token_mismatch_rate",
+                          # Issue #4374：节点根分区水位（平台面，90%/95% 两级）
+                          "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"}
+    assert len(al.list_rules()) == 18, \
+        "种子规则应为 18 条（16 指标/突变/体积 + 2 数据缺失）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
-                          "task_timeout", "cascade_compensation",
+                          "task_timeout", "task_model_config_alert",
                           "webhook_token_mismatch_rate"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
-                 "http_error_rate_5xx_critical", "all_runtimes_offline"):
+                 "http_error_rate_5xx_critical", "all_runtimes_offline",
+                 "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):
         assert rules[name]["level"] == "platform"
     assert float(rules["http_error_rate_5xx_warning"]["threshold"]) == 0.005
     assert float(rules["http_error_rate_5xx_critical"]["threshold"]) == 0.02
