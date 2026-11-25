@@ -38,10 +38,29 @@ setTimeout(function(){document.documentElement.classList.remove('i18n-loading');
 html.i18n-loading [data-i18n]{visibility:hidden}
 html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 [data-logged-in="1"] .mn{display:flex}
+/* Issue #4338：低于浏览器基线（不支持 ?. / ??=）时由 /static/js/browser-check.js
+   揭示升级提示页并 window.stop()，整页不给旧引擎渲染半截界面的机会。 */
+#browserUpgrade{display:none}
+#browserUpgrade.bu-on{display:flex;box-sizing:border-box;position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147483600;align-items:center;justify-content:center;background:#f5f5f7;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+#browserUpgrade .bu-card{max-width:560px;background:#fff;border-radius:18px;padding:28px 32px;box-shadow:0 8px 32px rgba(0,0,0,.08);color:#1d1d1f}
+#browserUpgrade h1{font-size:18px;line-height:1.4;margin:0 0 12px;font-weight:600}
+#browserUpgrade p{font-size:14px;line-height:1.7;color:#6e6e73;margin:0 0 10px}
+#browserUpgrade p:last-child{margin-bottom:0}
 </style>
 <script src="/static/js/i18n.js?v=20261120-4" defer></script>
 </head>
 <body>
+<!-- Issue #4338：浏览器基线能力检测的静态提示页（browser-check.js 只在检测失败时揭示）。
+     检测脚本必须紧跟本块之后、先于任何业务脚本执行：低于基线时它 window.stop() 中止
+     后续解析，因此不会再加载 ?. / ??= 产物，也就不产生 SyntaxError 与 30s 重试。 -->
+<div id="browserUpgrade" hidden>
+<div class="bu-card">
+<h1>浏览器版本过低 · Browser update required</h1>
+<p>当前浏览器无法解析本站点必需的 JavaScript 语法，页面无法正常加载。请升级到 Chrome 80+、Edge 80+、Safari 13+ 或更新版本后重试。</p>
+<p>Your browser cannot parse the JavaScript this site requires. Please upgrade to Chrome 80+, Edge 80+, Safari 13+ or newer, then reload.</p>
+</div>
+</div>
+<script src="/static/js/browser-check.js?v=1"></script>
 <div class="auth-page" id="loginView">
 <!-- 登录卡片 = Vue 组件宿主：口径 v7（纯 logo 圆形第三方登录）由 src/views/LoginView.vue 渲染。
      行为契约不变——表单 id（loginUser/loginPass/loginBtn/loginUserErr/loginPassErr）、
@@ -145,6 +164,9 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
     try {
       // 只在应用内页（/app/...）启用；登录/注册页没有 #pageContent.loading，误报会挡住表单
       if (location.pathname.indexOf('/app') !== 0) return;
+      // Issue #4338：低于基线的浏览器已由 browser-check.js 给出升级提示页，
+      // 不再叠加 30s「重试」入口（重试必然复现）。
+      if (window.__GRAPE_BROWSER_UNSUPPORTED__) return;
       if (window._currentView) return;
       var pc = document.getElementById('pageContent');
       if (!pc || !pc.querySelector('.loading')) return;
