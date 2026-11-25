@@ -52,4 +52,4 @@
 新增 `register_migration` 迁移时必须两条同时做到，否则「同号被判已执行、DDL 永不执行」会静默上线：
 
 - **先 rebase 再取号**：取号前 `git fetch origin <基线>` 把本地切到基线尖端，用 `grep -oE 'version="[0-9]{12}"' src/api/db_setup.py | sort -u | tail -1` 核对已占用号（本地落后的分支会把别的 PR 刚占的号再占一次——#3759 的 `202611250001` 撞 #3877、`202611250002` 又撞 #4339，正是落后基线 5 个提交所致）。
-- **字面量登记**：`register_migration(version="...", name="...", kind="...", fn=..., domains=(...), post_check=...)`，禁止 `register_migration(**_MIGRATION)`——`tests/api/test_migration_track_guard.py` 的静态唯一性/格式守卫只解析字面量与模块级字符串常量，`**_M` 形式对守卫不可见，撞号在 CI 不会红。
+- **字面量登记**：`register_migration(version="...", name="...", kind="...", fn=..., domains=(...), post_check=...)`，不使用 `register_migration(**_MIGRATION)`——基线的 `tests/api/test_migration_track_guard.py` 现已支持展开式解析（`_resolve_spread_version`），但字面量让迁移号在注册处直接可读、取号核对无需再跳转模块，仍是本仓约定。

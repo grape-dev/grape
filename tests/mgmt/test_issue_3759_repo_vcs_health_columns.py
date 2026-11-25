@@ -50,20 +50,20 @@ def test_migration_is_idempotent():
 def test_migration_registered_literally_and_uniquely():
     """迁移以**字面量**登记在 db_setup，且号与基线已占用号不撞（复审 Required 1）。
 
-    为什么锁死：`register_migration(**_MIGRATION)` 形式对
-    `tests/api/test_migration_track_guard.py` 的静态唯一性守卫不可见——守卫只解析
-    字面量与模块级字符串常量，撞号因此无法在 CI 暴露（本 PR 第一版正是这样漏掉了
-    与 #3877 的 202611250001 撞号）。字面量登记 + 取号前核对基线尖端已占用号，
-    两者缺一都会让「同号被判已执行、DDL 永远不执行」复发。
+    为什么锁死：字面量登记 + 取号前核对基线尖端已占用号，两者缺一都会让
+    「同号被判已执行、DDL 永远不执行」复发（本 PR 第一版取 202611250001 时撞了
+    #3877，当时静态守卫还解析不了 `register_migration(**_MIGRATION)` 展开式；
+    基线 #4262 已补上展开式解析，但字面量仍是本仓约定——迁移号在注册处可读，
+    取号核对无需跳转模块）。
     """
     import pathlib
     import re
 
     root = pathlib.Path(__file__).resolve().parents[2]
     src = (root / "src" / "api" / "db_setup.py").read_text(encoding="utf-8")
-    assert 'version="202611250005"' in src, "迁移未以字面量登记（**_MIGRATION 对守卫不可见）"
+    assert 'version="202611250005"' in src, "迁移未以字面量登记（迁移号应在注册处可读）"
     assert "register_migration(**_M_REPO_VCS_HEALTH)" not in src, (
-        "统配形式登记对静态唯一性守卫不可见，请改字面量")
+        "统一用字面量登记，便于静态审查与撞号核对")
 
     registered = re.findall(r'^\s*version="(\d{12})"', src, re.M)
     dup = {v: registered.count(v) for v in set(registered) if registered.count(v) > 1}

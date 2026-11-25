@@ -14,7 +14,7 @@
 | T10 | 复审 Required 2：`allow_read` 原子占位 + 60s 租约 + unknown 保留熔断 | done | `TestProbeRelease`（4 例） |
 | T11 | 复审 Optional：`note_recovery` 缓存优先、记账节流单锁、api_client 折叠用例、契约 `change_reason` 列明吸收的漂移 | done | `TestRecoveryCache` / `TestApiClientLogDedupe`；两份 baseline `change_reason` |
 | T12 | 复审 Nit：`_VCS_HEALTH_COLUMNS` 私有化；reset 写语义下沉 mgmt | done | `test_ops_reset_clears_ledger_through_mgmt`；`tests/kernel/test_gsb_route.py` |
-| T13 | 二轮复审 Required 1：rebase 基线尖端 + 迁移 renumber 到未占用的 `202611250003` + `db_setup.py` 字面量登记（守卫可见） | done | `test_migration_registered_literally_and_uniquely`；`MIGRATION["version"]` 断言 |
+| T13 | 二轮复审 Required 1：rebase 基线尖端 + 迁移沿用基线分配号 `202611250005` + `db_setup.py` 字面量登记（迁移号在注册处可读） | done | `test_migration_registered_literally_and_uniquely`；`MIGRATION["version"]` 断言 |
 | T14 | 二轮复审 Required 2：`_vcs_get_issue` 凭据解析/客户端构建放回 try，异常降级 `unknown`（不抛异常契约） | done | `test_s28_credential_resolution_error_degrades_to_unknown` |
 | T15 | 二轮复审 Optional：熔断口径写入端点文档/plan；`note_caller_error` 日志窗口聚合 | done | `docs/openapi/02-repos.md`、`help/api/02-repos.md`；`TestCallerErrorLogDedupe`（2 例） |
 
