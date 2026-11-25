@@ -2613,14 +2613,18 @@ def list_pulls(owner: str, repo: str, state: str = Query("open"),
 @router.post("/{owner}/{repo}/pulls", operation_id="gitrepo_pulls_create", summary="Create pull request", description="Creates a pull request (title/head/base). Provider-adapted: gitcode inner_issue_nums; github Closes #N body.", openapi_extra=_write_idempotency_contract())
 def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(get_current_user_or_api_key),
                 p: str = Depends(_provider)):
-    # Issue #372 §30: PR body 追加 grape-auto-comment 标记（与 create_issue_comment 一致）
+    # Issue #4439：PR body 不再追加 grape-auto-comment 标记——写入 body 与入参
+    # 逐字节一致（Agent 按 body 逐字节比对/原样展示不再漂移）。回声判定不依赖
+    # 正文标记：pull_request_opened 回声走 outbound_ledger 台账编号键对账
+    # （本函数下方记 "pr" 台账）；存量带标记正文的对账兼容见
+    # outbound_ledger.strip_marker / content_hash_md5（两侧同剥离口径，保持不动）。
+    # 评论写点（create_pull_comment）的标记保留（#4289/#4060 独立跟踪）。
     _body = body.body or ""
     related = list(body.related_issue_nums or [])
     # Issue #2225：发布前一致性断言——PR 标题/正文主语/关联 Issue 与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation="pulls create", title=body.title or "",
                           body=_body, related_issue_nums=related)
-    if _body and "<!-- grape-auto-comment -->" not in _body:
-        _body = _body + "\n<!-- grape-auto-comment -->"
+    # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
     # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
     # body 非空时，剥离代码块/行内反引号/引用块后提取 Issue 号（非语义语境的 #N
     # 不再被自动关联捕获；显式 related_issue_nums 优先，不受过滤影响）。
@@ -2748,13 +2752,16 @@ def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_
 @router.patch("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_update", summary="Update pull request", description="Updates a pull request (title/body/labels/state). `state` accepts open/closed and is forwarded to the provider PATCH body (empty = unchanged); providers without state semantics keep returning the unchanged pull request.", openapi_extra=_write_idempotency_contract())
 def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
                 user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
-    # Issue #372 §30: PR body 追加 grape-auto-comment 标记
+    # Issue #4439：PR body 不再追加 grape-auto-comment 标记——写入 body 与入参
+    # 逐字节一致，多轮 update 回写不再逐次补写（原 #372 §30 旧行为会让回读
+    # 永远带标记）。pull_request_updated 回声判定走 outbound_ledger 台账编号键
+    # 对账（本函数下方记 "pr" 台账），不依赖正文标记；存量带标记正文的对账
+    # 兼容见 outbound_ledger.strip_marker / content_hash_md5（保持不动）。
     _body = body.body or ""
     # Issue #2225：发布前一致性断言（PR 标题/正文主语与当前会话任务一致）。
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
                           body=_body)
-    if _body and "<!-- grape-auto-comment -->" not in _body:
-        _body = _body + "\n<!-- grape-auto-comment -->"
+    # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
     # Issue #581：labels 双通道适配（GitHub→数组 / GitCode→逗号字符串透传）；空值过滤语义不变。
     # GitHub "Update a pull request" 端点不接受 labels 字段（真实调用 422），PR 标签
     # 必须走 PATCH /issues/{n}（GitHub PR 复用 issue 元数据端点）——labels 单独拆分请求。
