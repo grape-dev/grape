@@ -1167,7 +1167,6 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
 
 _DEFAULT_BUNDLE_MAX_BYTES = 2 * 1024 ** 3
 _DEFAULT_BUILD_CACHE_MAX_BYTES = 2 * 1024 ** 3
-_DEFAULT_BUNDLE_KEEP = 10
 
 
 def _sweeper_env_int(name: str, default: int, minimum: int = 0) -> int:
@@ -1198,67 +1197,96 @@ def _path_size_bytes(path: str) -> int:
 
 
 def _iter_reset_archives(workspace: str | None = None):
-    """遍历所有仓库的 worktree 重置归档目录：yield (issue_dir, archive_dirs)。"""
+    """遍历所有仓库的 worktree 重置归档目录：yield (issue_dir, archive_dirs)。
+
+    只走固定层级（``<provider>/<owner>/<repo>/.grape`` 与旧 ``<owner>/<repo>/.grape``），
+    不做无深度限制的 ``os.walk``：sweeper 每 15min 一轮，全递归会把所有活跃 worktree
+    的 ``.git`` / ``node_modules`` / ``.venv`` 全部过一遍（QA #2259 Optional-1，同文件
+    既有仓库枚举是三层 ``listdir``）。
+    """
     root = workspace or config.WORKSPACE_DIR
     if not os.path.isdir(root):
         return
-    for dirpath, dirnames, _filenames in os.walk(root):
-        # 归档根：<workspace>/<provider>/<owner>/<repo>/.grape/archive
-        if os.path.basename(dirpath) != ".grape" or "archive" not in dirnames:
-            continue
-        archive_root = os.path.join(dirpath, "archive")
+
+    def _subdirs(path: str) -> list:
         try:
-            issue_names = [n for n in os.listdir(archive_root)
-                           if os.path.isdir(os.path.join(archive_root, n))]
+            return sorted(n for n in os.listdir(path)
+                          if os.path.isdir(os.path.join(path, n)))
         except OSError:
+            return []
+
+    def _has_grape(path: str) -> bool:
+        return os.path.isdir(os.path.join(path, ".grape"))
+
+    repo_dirs: list = []
+    for l1 in _subdirs(root):
+        p1 = os.path.join(root, l1)
+        if _has_grape(p1):
+            repo_dirs.append(p1)          # 兼容：repo 直接放在工作区根
             continue
-        for issue_name in issue_names:
-            issue_dir = os.path.join(archive_root, issue_name)
-            try:
-                dirs = [n for n in os.listdir(issue_dir)
-                        if os.path.isdir(os.path.join(issue_dir, n))]
-            except OSError:
+        for l2 in _subdirs(p1):
+            p2 = os.path.join(p1, l2)
+            if _has_grape(p2):
+                repo_dirs.append(p2)      # 旧结构 <owner>/<repo>/.grape
                 continue
-            yield issue_dir, [os.path.join(issue_dir, d) for d in dirs]
-        # .grape 下没有别的需要继续下钻的目录
-        dirnames[:] = []
+            for l3 in _subdirs(p2):
+                p3 = os.path.join(p2, l3)
+                if _has_grape(p3):
+                    repo_dirs.append(p3)  # 新结构 <provider>/<owner>/<repo>/.grape
+    for repo_dir in repo_dirs:
+        archive_root = os.path.join(repo_dir, ".grape", "archive")
+        for issue_name in _subdirs(archive_root):
+            issue_dir = os.path.join(archive_root, issue_name)
+            yield issue_dir, [os.path.join(issue_dir, d) for d in _subdirs(issue_dir)]
 
 
 def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
-    """归档 bundle 保留上限：先按 issue 保留份数，再按全局字节上限回收最旧。
+    """归档 bundle 保留上限：份数保留交回 worktree_guard，这里只做全局字节回收。
 
-    返回 ``(cleaned, failed)``；只删时间戳快照目录（bundle/patch/快照都在这层，
-    reset 记录文件在 issue 目录层不受影响）。
+    - 份数保留（每 issue 最新 N 份，``GRAPE_WORKTREE_ARCHIVE_KEEP``）只存在于归档侧
+      canonical 实现 ``worktree_guard._prune_archive_snapshots``，本 sweeper 直接复用，
+      **不再自建 ``SWEEPER_BUNDLE_KEEP``**：两个 env 控同一策略必然分叉（QA #2259
+      Required-1）。
+    - 只处理 ``worktree_guard.archive_snapshot_dirs``（``_SNAPSHOT_NAME_RE`` 命中）的
+      时间戳快照目录；bundle/patch/manifest 文件与运维手工放在同层的目录一律不碰。
+    - 全局字节上限回收时 **每 issue 最新一份永不删除**：bundle 是 reset 后未推送
+      commit / 未提交改动 / 未跟踪文件的唯一副本，磁盘压力下宁超上限也不丢副本
+      （QA #2259 Required-2）。
+
+    返回 ``(cleaned, failed)``。
     """
-    keep = _sweeper_env_int("SWEEPER_BUNDLE_KEEP", _DEFAULT_BUNDLE_KEEP, minimum=1)
     max_bytes = _sweeper_env_int("SWEEPER_BUNDLE_MAX_BYTES",
                                  _DEFAULT_BUNDLE_MAX_BYTES)
     cleaned = 0
     failed = 0
-    entries: list[tuple[float, str]] = []
-    for issue_dir, snapshot_dirs in _iter_reset_archives(workspace):
+    from src.domains.runtime.engine import worktree_guard
+    entries: list[tuple[float, str, bool]] = []   # (mtime, path, 是否该 issue 最新)
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
         try:
-            snapshot_dirs.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            cleaned += worktree_guard._prune_archive_snapshots(issue_dir)
+        except Exception as e:  # noqa: BLE001 - canonical 侧异常不阻断字节回收
+            failed += 1
+            log.warning(f"sweeper bundle keep prune failed {issue_dir}: {e}")
+        snapshots = worktree_guard.archive_snapshot_dirs(issue_dir)
+        if not snapshots:
+            continue
+        try:
+            newest = max(snapshots, key=os.path.getmtime)
         except OSError:
-            snapshot_dirs.sort(reverse=True)
-        for old in snapshot_dirs[keep:]:
+            newest = snapshots[-1]
+        for path in snapshots:
             try:
-                shutil.rmtree(old, ignore_errors=False)
-                cleaned += 1
-            except Exception as e:  # noqa: BLE001 - 失败计数后置摘流
-                failed += 1
-                log.warning(f"sweeper bundle retention failed {old}: {e}")
-        for d in snapshot_dirs[:keep]:
-            try:
-                entries.append((os.path.getmtime(d), d))
+                ts = os.path.getmtime(path)
             except OSError:
-                entries.append((0.0, d))
+                ts = 0.0
+            entries.append((ts, path, path == newest))
     if max_bytes > 0 and entries:
-        entries.sort(key=lambda t: t[0])  # 旧 → 新
-        total = sum(_path_size_bytes(p) for _ts, p in entries)
-        for _ts, path in entries:
+        total = sum(_path_size_bytes(p) for _ts, p, _keep in entries)
+        for _ts, path, protected in sorted(entries, key=lambda t: t[0]):  # 旧 → 新
             if total <= max_bytes:
                 break
+            if protected:
+                continue    # 每 issue 最新一份是唯一副本，不参与回收
             size = _path_size_bytes(path)
             try:
                 shutil.rmtree(path, ignore_errors=False)
@@ -1267,9 +1295,12 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
             except Exception as e:  # noqa: BLE001
                 failed += 1
                 log.warning(f"sweeper bundle max-bytes prune failed {path}: {e}")
+        if total > max_bytes:
+            log.info(f"sweeper bundle retention stops at per-issue floor: "
+                     f"{total}B > max {max_bytes}B (newest bundle per issue is kept)")
     if cleaned:
         log.info(f"sweeper bundle retention cleaned {cleaned} archive snapshot(s) "
-                 f"(keep={keep}, max={max_bytes}B)")
+                 f"(max={max_bytes}B)")
     return cleaned, failed
 
 
@@ -1279,13 +1310,19 @@ def _build_cache_root() -> str:
         return env
     try:
         from src.domains.runtime.engine.os_adapter import bun_cache_dir
-        return os.path.dirname(bun_cache_dir()) or bun_cache_dir()
+        return bun_cache_dir()
     except Exception:
-        return os.path.join(os.path.expanduser("~"), ".cache", "grape")
+        return os.path.join(os.path.expanduser("~"), ".cache", "grape", "bun-compile")
 
 
 def _prune_build_cache_retention(root: str | None = None) -> tuple[int, int]:
-    """构建缓存按全局字节上限回收最旧条目（默认 ~/.cache/grape）。"""
+    """构建缓存按全局字节上限回收最旧条目（默认 ``bun_cache_dir()``）。
+
+    回收根固定为 ``bun_cache_dir()``（``GRAPE_BUN_CACHE_DIR`` 可覆盖），**不是它的
+    父目录** ``~/.cache/grape``：父目录下还有其它 grape 缓存，且按父目录回收会在超限
+    时把整个 ``bun-compile`` 一次删掉 = 全量缓存失效、下轮任务全量重编译（QA #2259
+    Required-3）。超限时按条目（entry）最旧优先回收。
+    """
     max_bytes = _sweeper_env_int("SWEEPER_BUILD_CACHE_MAX_BYTES",
                                  _DEFAULT_BUILD_CACHE_MAX_BYTES)
     root = root or _build_cache_root()

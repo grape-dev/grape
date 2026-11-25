@@ -728,11 +728,13 @@ def _atomic_json_write(path: str, data: dict) -> bool:
         return False
 
 
-def _prune_archive_snapshots(issue_archive_dir: str) -> int:
-    """按时间戳目录名保留最新 N 份快照，返回删除份数（best-effort，不影响归档结论）。
+def archive_snapshot_dirs(issue_archive_dir: str) -> list:
+    """本 issue 归档目录下的时间戳快照目录（绝对路径，字典序 = 旧→新）。
 
-    快照目录名形如 ``20261124T045905Z-1b625ca2``，字典序即时间序；只处理本 issue
-    归档目录下一层，不动 bundle/patch/manifest 文件。
+    只认 ``_SNAPSHOT_NAME_RE`` 命中的目录名：bundle/patch/manifest 文件、运维手工
+    放在同层的目录一律不在其列。**所有**归档回收方（本模块的份数保留、sweeper 的
+    字节上限）都必须用这个函数取快照集合，不得把 ``os.listdir`` 的任意子目录当快照
+    删除（Issue #4374 QA Required-1：否则会删掉非快照内容）。
     """
     try:
         names = sorted(
@@ -741,15 +743,27 @@ def _prune_archive_snapshots(issue_archive_dir: str) -> int:
             and os.path.isdir(os.path.join(issue_archive_dir, d))
         )
     except Exception:
-        return 0
+        return []
+    return [os.path.join(issue_archive_dir, n) for n in names]
+
+
+def _prune_archive_snapshots(issue_archive_dir: str) -> int:
+    """按时间戳目录名保留最新 N 份快照，返回删除份数（best-effort，不影响归档结论）。
+
+    保留口径唯一来源 = ``GRAPE_WORKTREE_ARCHIVE_KEEP``（``_archive_keep_limit()``）；
+    sweeper 复用本函数做份数保留，不得另立 ``SWEEPER_*KEEP`` 开关（同一策略两个 env
+    会分叉）。快照目录名形如 ``20261124T045905Z-1b625ca2``，字典序即时间序；只处理
+    本 issue 归档目录下一层，不动 bundle/patch/manifest 文件与其它目录。
+    """
+    snapshots = archive_snapshot_dirs(issue_archive_dir)
     keep = _archive_keep_limit()
     removed = 0
-    for name in names[:-keep]:
+    for path in snapshots[:-keep]:
         try:
-            shutil.rmtree(os.path.join(issue_archive_dir, name), ignore_errors=True)
+            shutil.rmtree(path, ignore_errors=True)
             removed += 1
         except Exception as e:  # noqa: BLE001 - 清理失败不影响归档主流程
-            log.warning(f"worktree reset guard: prune snapshot failed {name}: {e}")
+            log.warning(f"worktree reset guard: prune snapshot failed {path}: {e}")
     if removed:
         log.info(f"worktree reset guard: pruned {removed} old snapshot(s) under "
                  f"{issue_archive_dir} (keep={keep})")

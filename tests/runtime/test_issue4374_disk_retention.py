@@ -2,6 +2,13 @@
 
 只回收归档副本与可重建缓存；失败计数会经由 ``sweep_disk_retention_once`` 把本节点
 置 ``cleanup_failed``，供 claim 守卫摘流。
+
+QA #2259 复审后的口径：
+- 份数保留唯一来源 ``GRAPE_WORKTREE_ARCHIVE_KEEP``（canonical ``worktree_guard``），
+  sweeper 不再有 ``SWEEPER_BUNDLE_KEEP``；
+- sweeper 只删 ``_SNAPSHOT_NAME_RE`` 命中的时间戳目录；
+- 全局字节上限保留「每 issue 最新一份」下限；
+- 构建缓存回收根 = ``bun_cache_dir()``，不碰其父目录。
 """
 import os
 
@@ -18,21 +25,48 @@ def _archive(workspace, issue="1"):
     return os.path.join(workspace, "gitcode", "o", "r", ".grape", "archive", issue)
 
 
-def test_bundle_keep_prunes_oldest(tmp_path, monkeypatch):
+def _snapshot(issue_dir, name, size=100, mtime=None):
+    d = os.path.join(issue_dir, name)
+    _write(os.path.join(d, "worktree.bundle"), size)
+    if mtime is not None:
+        os.utime(d, (mtime, mtime))
+    return d
+
+
+def test_bundle_keep_uses_canonical_archive_keep(tmp_path, monkeypatch):
     from src.domains.runtime.engine import cleanup
 
     issue_dir = _archive(str(tmp_path))
     for i in range(4):
-        d = os.path.join(issue_dir, f"2026112{i}T000000Z-aaaa000{i}")
-        _write(os.path.join(d, "worktree.bundle"), 100)
-        os.utime(d, (1000 + i, 1000 + i))  # mtime 递增：i 越大越新
-    monkeypatch.setenv("SWEEPER_BUNDLE_KEEP", "2")
+        _snapshot(issue_dir, f"2026112{i}T000000Z-aaaa000{i}", mtime=1000 + i)
+    # 份数保留只认 canonical 开关；SWEEPER_BUNDLE_KEEP 已不存在（设了也不生效）
+    monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_KEEP", "2")
+    monkeypatch.setenv("SWEEPER_BUNDLE_KEEP", "1")
     monkeypatch.setenv("SWEEPER_BUNDLE_MAX_BYTES", "1000000")
 
     cleaned, failed = cleanup._prune_bundle_retention(str(tmp_path))
     assert cleaned == 2 and failed == 0
+    assert sorted(os.listdir(issue_dir)) == [
+        "20261122T000000Z-aaaa0002", "20261123T000000Z-aaaa0003"]
+
+
+def test_bundle_keep_never_deletes_non_snapshot_dirs(tmp_path, monkeypatch):
+    from src.domains.runtime.engine import cleanup
+
+    issue_dir = _archive(str(tmp_path))
+    for i in range(3):
+        _snapshot(issue_dir, f"2026112{i}T000000Z-bbbb000{i}", mtime=1000 + i)
+    # 运维手工放在同层的目录 + reset 记录文件都不属于快照
+    notes = os.path.join(issue_dir, "manual-notes")
+    _write(os.path.join(notes, "readme.txt"), 10)
+    _write(os.path.join(issue_dir, "reset-records.json"), 10)
+    monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_KEEP", "1")
+    monkeypatch.setenv("SWEEPER_BUNDLE_MAX_BYTES", "1000000")
+
+    cleaned, failed = cleanup._prune_bundle_retention(str(tmp_path))
+    assert failed == 0 and cleaned == 2
     left = sorted(os.listdir(issue_dir))
-    assert left == ["20261122T000000Z-aaaa0002", "20261123T000000Z-aaaa0003"]
+    assert left == ["20261122T000000Z-bbbb0002", "manual-notes", "reset-records.json"]
 
 
 def test_bundle_max_bytes_prunes_oldest_kept(tmp_path, monkeypatch):
@@ -40,17 +74,80 @@ def test_bundle_max_bytes_prunes_oldest_kept(tmp_path, monkeypatch):
 
     issue_dir = _archive(str(tmp_path))
     for i in range(3):
-        d = os.path.join(issue_dir, f"2026112{i}T000000Z-bbbb000{i}")
-        _write(os.path.join(d, "worktree.bundle"), 500)
-        os.utime(d, (1000 + i, 1000 + i))
-    monkeypatch.setenv("SWEEPER_BUNDLE_KEEP", "10")
+        _snapshot(issue_dir, f"2026112{i}T000000Z-cccc000{i}", size=500, mtime=1000 + i)
+    monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_KEEP", "10")
     monkeypatch.setenv("SWEEPER_BUNDLE_MAX_BYTES", "600")
 
     cleaned, failed = cleanup._prune_bundle_retention(str(tmp_path))
     assert failed == 0
     assert cleaned >= 2
-    left = os.listdir(issue_dir)
-    assert left == ["20261122T000000Z-bbbb0002"], "只保留最新一份直到低于上限"
+    assert os.listdir(issue_dir) == ["20261122T000000Z-cccc0002"], \
+        "只保留最新一份直到低于上限"
+
+
+def test_bundle_max_bytes_keeps_only_bundle_of_each_issue(tmp_path, monkeypatch):
+    """磁盘压力下每 issue 的最新一份（唯一副本）不得被字节上限回收。"""
+    from src.domains.runtime.engine import cleanup
+
+    for issue in ("1", "2"):
+        _snapshot(_archive(str(tmp_path), issue), "20261120T000000Z-dddd0001",
+                  size=500, mtime=1000)
+    monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_KEEP", "10")
+    monkeypatch.setenv("SWEEPER_BUNDLE_MAX_BYTES", "100")   # 远小于实际占用
+
+    cleaned, failed = cleanup._prune_bundle_retention(str(tmp_path))
+    assert (cleaned, failed) == (0, 0)
+    assert sorted(os.listdir(_archive(str(tmp_path), "1"))) == ["20261120T000000Z-dddd0001"]
+    assert sorted(os.listdir(_archive(str(tmp_path), "2"))) == ["20261120T000000Z-dddd0001"]
+
+
+def test_bundle_max_bytes_floor_across_issues(tmp_path, monkeypatch):
+    from src.domains.runtime.engine import cleanup
+
+    busy = _archive(str(tmp_path), "1")
+    for i in range(3):
+        _snapshot(busy, f"2026112{i}T000000Z-eeee000{i}", size=500, mtime=1000 + i)
+    _snapshot(_archive(str(tmp_path), "2"), "20261120T000000Z-eeee0009",
+              size=500, mtime=900)
+    monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_KEEP", "10")
+    monkeypatch.setenv("SWEEPER_BUNDLE_MAX_BYTES", "1200")   # 总量 2000
+
+    cleaned, failed = cleanup._prune_bundle_retention(str(tmp_path))
+    assert failed == 0 and cleaned == 2
+    assert os.listdir(busy) == ["20261122T000000Z-eeee0002"]
+    assert os.listdir(_archive(str(tmp_path), "2")) == ["20261120T000000Z-eeee0009"]
+
+
+def test_build_cache_root_defaults_to_bun_cache_dir(tmp_path, monkeypatch):
+    from src.domains.runtime.engine import cleanup
+    from src.domains.runtime.engine import os_adapter
+
+    bun = str(tmp_path / "grape" / "bun-compile")
+    monkeypatch.delenv("SWEEPER_BUILD_CACHE_ROOT", raising=False)
+    monkeypatch.setattr(os_adapter, "bun_cache_dir", lambda: bun)
+    assert cleanup._build_cache_root() == bun
+
+
+def test_build_cache_prune_never_reaches_parent_dir(tmp_path, monkeypatch):
+    """回收根 = bun_cache_dir()：父目录下的其它 grape 缓存不受影响。"""
+    from src.domains.runtime.engine import cleanup
+    from src.domains.runtime.engine import os_adapter
+
+    grape_cache = tmp_path / "grape"
+    bun = grape_cache / "bun-compile"
+    _write(str(grape_cache / "other-cache" / "keep.bin"), 500)
+    for i in range(3):
+        p = bun / f"entry-{i}"
+        _write(str(p / "bin.js"), 500)
+        os.utime(p, (1000 + i, 1000 + i))
+    monkeypatch.delenv("SWEEPER_BUILD_CACHE_ROOT", raising=False)
+    monkeypatch.setattr(os_adapter, "bun_cache_dir", lambda: str(bun))
+    monkeypatch.setenv("SWEEPER_BUILD_CACHE_MAX_BYTES", "600")
+
+    cleaned, failed = cleanup._prune_build_cache_retention()
+    assert failed == 0 and cleaned == 2
+    assert os.listdir(str(bun)) == ["entry-2"], "只回收 bun 缓存条目（最旧优先）"
+    assert os.path.isdir(str(grape_cache / "other-cache")), "父目录其它缓存不得被删"
 
 
 def test_build_cache_max_bytes_prunes_oldest(tmp_path, monkeypatch):
