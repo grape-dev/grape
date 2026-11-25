@@ -18466,7 +18466,7 @@
           "issues"
         ],
         "summary": "Agent decides review passed",
-        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
+        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律拒绝（需求完成只能由人工 confirm-done；tk_ 400、接管 token 403）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。凭证：tk_（devops agent）或 tko_（接管会话，Issue #4359：仅自己那条仍 active 的会话、仅本仓库+本 issue、仅 pass/reject），仓库作用域匹配。",
         "operationId": "issues_review-pass",
         "parameters": [
           {
@@ -18529,7 +18529,7 @@
           "issues"
         ],
         "summary": "Agent decides review rejected",
-        "description": "Agent 判定用户未通过审核：仅 pending_review → processing（打回）或 awaiting_input（转澄清）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review）。noop 排查：`grape issues detail --json-out` 查看 issue_task_status。Session-only (tk_)，repo 匹配，devops agent。",
+        "description": "Agent 判定用户未通过审核：仅 pending_review → processing（打回）或 awaiting_input（转澄清）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review）。noop 排查：`grape issues detail --json-out` 查看 issue_task_status。凭证：tk_（devops agent）或 tko_（接管会话，Issue #4359：仅自己那条仍 active 的会话、仅本仓库+本 issue、仅 pass/reject），仓库作用域匹配。",
         "operationId": "issues_review-reject",
         "parameters": [
           {
@@ -35850,6 +35850,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "8caeec924",
-  "x-generated-at": "2026-11-25T02:53:30.563832+00:00"
+  "x-source-commit": "e1cc7734b",
+  "x-generated-at": "2026-11-25T06:03:40.664110+00:00"
 }
