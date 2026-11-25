@@ -356,6 +356,117 @@ class TaskSelfCompleteBody(BaseModel):
     node: str = ""
     repository: str = ""
     session_id: str = ""
+    # Issue #4362：客户端版本（灰度判据）——低于闸门门槛的旧客户端缺项只降级为
+    # artifacts_warnings，不 409（老客户端零回归）。缺省视为旧客户端。
+    client_version: str = ""
+
+
+# ===== Issue #4362：finish artifacts 闸门（POST /tasks/complete 权威校验） =====
+
+def _issue_scene_cfg_for_task(repo_key: str, issue_id: str) -> dict | None:
+    """解析任务关联场景配置（异常 → None = fail-open，不拿幽灵场景拦单）。"""
+    try:
+        from src.api.session_store import get_issue_scene
+        from src.api.pipeline_config import get_pipeline_config
+        scene_id = ""
+        sc = get_issue_scene(repo_key, issue_id)
+        if sc and sc[0]:
+            scene_id = sc[0]
+        return get_pipeline_config(scene_id or "default", repo_key=repo_key) or None
+    except Exception as e:
+        log.warning(f"finish gate: scene resolve failed repo={repo_key} "
+                    f"issue={issue_id} (fail-open): {e}")
+        return None
+
+
+def _vcs_readback_texts(repo_key: str, artifacts) -> dict:
+    """服务端回读 commit message / PR body 原文（best-effort，永不抛错）。
+
+    只在产物里带得出 commit sha/分支 或 PR 编号时才发起 VCS 读；读失败/无凭据
+    → 文本留空（闸门侧跳过 trailer/marker 一致性校验并记 warning）。
+    """
+    out = {"commit_message": "", "pr_body": ""}
+    try:
+        from src.domains.runtime.engine.node_artifacts import (
+            extract_commit_refs, extract_pr_numbers)
+        refs = extract_commit_refs(artifacts)
+        prs = extract_pr_numbers(artifacts)
+        if not refs and not prs:
+            return out
+        from src.kernel.repo_key import parse_repo_key
+        provider, owner, repo = parse_repo_key(repo_key)
+        from src.api.git_repo_api import _provider_module, _vcs_req, _vcs_url
+        mod = _provider_module(provider)
+        if mod is None:
+            return out
+        token = ""
+        try:
+            from src.kernel.token_service import get_bot_identity_token
+            token = get_bot_identity_token(repo_key) or ""
+        except Exception:
+            token = ""
+        if not token:
+            try:
+                token = mod.bot_token(repo_key) or ""
+            except Exception:
+                token = ""
+        if not token:
+            return out
+        if refs:
+            try:
+                data = _vcs_req(provider, "GET",
+                                _vcs_url(owner, repo, "/commits",
+                                         {"sha": refs[0], "per_page": 1}, provider), token)
+                rows = data if isinstance(data, list) else []
+                if rows and isinstance(rows[0], dict):
+                    commit = rows[0].get("commit") or {}
+                    out["commit_message"] = str(commit.get("message") or "")
+            except Exception as e:
+                log.warning(f"finish gate: commit readback failed repo={repo_key}: {e}")
+        if prs:
+            try:
+                data = _vcs_req(provider, "GET",
+                                _vcs_url(owner, repo, f"/pulls/{int(prs[0])}",
+                                         None, provider), token)
+                if isinstance(data, dict):
+                    out["pr_body"] = str(data.get("body") or "")
+            except Exception as e:
+                log.warning(f"finish gate: PR readback failed repo={repo_key}: {e}")
+    except Exception as e:
+        log.warning(f"finish gate: readback setup failed repo={repo_key} (ignored): {e}")
+    return out
+
+
+def _run_gate_readback(task_id: str, repo_key: str, artifacts) -> dict:
+    """组装闸门回读上下文：run_id/generation + VCS 原文（全部 best-effort）。"""
+    run_id, generation = "", 0
+    try:
+        from src.domains.runtime.engine.run_identity import get_task_run
+        run_id, generation = get_task_run(task_id)
+    except Exception as e:
+        log.warning(f"finish gate: get_task_run failed task={task_id} (ignored): {e}")
+    texts = _vcs_readback_texts(repo_key, artifacts) if run_id else {
+        "commit_message": "", "pr_body": ""}
+    return {"run_id": run_id, "generation": generation, **texts}
+
+
+def _evaluate_finish_artifacts(task: dict, body: TaskSelfCompleteBody) -> dict:
+    """finish 闸门评估（Issue #4362）：active 且缺项 → 409 artifact_required。
+
+    - active=False（未声明/enforce=false/版本低于门槛/场景解析失败）→ 不拦截，
+      缺项以 ``artifacts_warnings[]`` 附加到响应（老客户端零回归）；
+    - 409 body ``{"code":"artifact_required","missing":[],"required":[],"node":...}``
+      与 #4361 的 ``stale_run`` 同一字符串 code 命名空间（客户端按 code 分派）。
+    """
+    from src.domains.runtime.engine.node_artifacts import evaluate_finish_gate
+    scene_cfg = _issue_scene_cfg_for_task(task.get("repo_key") or "",
+                                           task.get("issue_id") or "")
+    readback = _run_gate_readback(str(task.get("id") or ""),
+                                  task.get("repo_key") or "", body.artifacts)
+    return evaluate_finish_gate(task=task, scene_cfg=scene_cfg,
+                                artifacts=body.artifacts,
+                                client_version=body.client_version,
+                                readback=readback)
 
 
 def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str:
@@ -436,6 +547,23 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
         body.issue_number, node, result_text,
         task_id=task_id, session=session,
         actor=str(user.get("username") or ""))
+    # Issue #4362：外部结论上报不 409（用户态上报不得误伤）——缺项只记
+    # events.payload.artifacts_missing 告警，供 Issue 页/巡检侧提示。
+    try:
+        _scene_cfg = _issue_scene_cfg_for_task(repo_key, f"#{int(body.issue_number)}")
+        from src.domains.runtime.engine.node_artifacts import evaluate_finish_gate
+        _outcome = evaluate_finish_gate(
+            task={"agent_type": node}, scene_cfg=_scene_cfg, artifacts=body.artifacts,
+            client_version=body.client_version, readback={"run_id": "", "generation": 0})
+        if _outcome.get("missing"):
+            fields["payload"]["artifacts_missing"] = _outcome["missing"]
+            if _outcome.get("node"):
+                fields["payload"]["artifacts_node"] = _outcome["node"]
+            log.info(f"external complete #4362: artifacts_missing recorded "
+                     f"repo={repo_key} issue=#{body.issue_number} node={node} "
+                     f"missing={_outcome['missing']}")
+    except Exception as _ge:
+        log.warning(f"external complete #4362: artifacts hint failed (ignored): {_ge}")
     seq = append_event(repo_key=repo_key, **fields)
     created = seq > 0
     if seq < 0:
@@ -484,11 +612,14 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
 
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT id, repo_key, status, self_reported FROM agent_tasks WHERE id=?", (task_id,))
+        c.execute("SELECT id, repo_key, status, self_reported, agent_type, issue_id "
+                  "FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
     _repo, _status, _self_reported = row[1], row[2], row[3] or 0
+    _gate_task = {"id": task_id, "repo_key": _repo, "status": _status,
+                  "agent_type": row[4] or "", "issue_id": row[5] or ""}
 
     if user.get("auth_type") == "session_token":
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:
@@ -502,6 +633,26 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         # 取消不提升（单信号下唯不可补挂的终态）
         return {"ok": True, "task_id": task_id, "status": _status, "already": True}
 
+    # Issue #4362：finish artifacts 闸门（服务端权威校验）——在 _compose_structured_result
+    # 之前评估；active（enforce != false 且客户端版本 ≥ 门槛）且缺 required 项 →
+    # 409 artifact_required；否则缺项只降级为 artifacts_warnings（老客户端零回归）。
+    _gate = _evaluate_finish_artifacts(_gate_task, body)
+    if _gate.get("active") and _gate.get("missing"):
+        log.warning(f"finish gate: artifact_required task={task_id} "
+                    f"node={_gate.get('node') or '-'} missing={_gate.get('missing')}")
+        raise HTTPException(status_code=409, detail={
+            "code": "artifact_required",
+            "message": "产物声明校验未通过（artifact_required）：缺 required 项 "
+                       f"{_gate.get('missing')}，请补产物后重新自报完成",
+            "missing": _gate.get("missing") or [],
+            "required": _gate.get("required") or [],
+            "node": _gate.get("node") or "",
+        })
+    _gate_warnings = list(_gate.get("warnings") or [])
+    if not _gate.get("active") and _gate.get("missing"):
+        _gate_warnings.append(
+            f"artifacts_missing(未拦截): {', '.join(_gate.get('missing'))}")
+
     # 结构化产出：始终组装为结构化 JSON——结构化字段缺失时用叙述 result_text 回填 conclusion/issue_summary，
     # 保证 event.json archive.seg.output 有结论/动作/产出（issue-219：仅传叙述文本会丢结构化归档，
     # 详情页「处理记录与答复结论」为空）。组装口径与外部结论上报共用 `_compose_structured_result`。
@@ -514,14 +665,16 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     _svc.set_task_signal(task_id, "self_reported", result_text)
     _enriched = _svc.enrich_task_on_late_report(task_id, result_text)
     if _enriched in ("attached", "promoted"):
-        return {"ok": True, "task_id": task_id, "status": "completed", "enriched": _enriched}
+        return {"ok": True, "task_id": task_id, "status": "completed", "enriched": _enriched,
+                "artifacts_warnings": _gate_warnings}
     _cur = _svc.get_task(task_id) or {}
     _cur_status = _cur.get("status") or "queued"
     if _cur_status in ("completed", "failed", "cancelled", "timeout_failed"):
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
-                "self_reported": True}
+                "self_reported": True, "artifacts_warnings": _gate_warnings}
     return {"ok": True, "task_id": task_id, "status": _cur_status, "self_reported": True,
-            "pending_finalize": _cur.get("stream_ended") != 1}
+            "pending_finalize": _cur.get("stream_ended") != 1,
+            "artifacts_warnings": _gate_warnings}
 
 
 @router.get("/current", operation_id="tasks_current", summary="Get current task detail (Agent runtime)", description="Agent runtime introspection: returns the current execution instance (task + issue + events) for this session token. Session-only (tk_); API key/JWT -> 403.")
