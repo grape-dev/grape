@@ -2956,8 +2956,12 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     # 一条子句对应 4 个参数；按子句下标 pop 参数会删错位置的值 → 绑定整体错位）。
     _st_list = [x.strip() for x in (statuses or "").split(",") if x.strip()]
     if _st_list:
-        # Issue #4412（QA 第二轮）：blocked 随终态词汇表扩展（derive_review_status
-        # 依赖该值），statuses 过滤集合同步收编，不再漏认。
+        # Issue #4412（QA 第三轮）：blocked 是「任务/评审」维度终态，本列表的
+        # statuses 过滤作用在 issue.status 列，而 issue.status 不写入 blocked
+        # （blocked 只由 attach_observability 以 review_status 叠加暴露，见
+        # /pipeline 与 Issue 详情）。此处保留 blocked 于白名单仅为兼容调用方
+        # 传参不报 422，语义上 ?statuses=blocked 在本列表维度恒空——真正的
+        # blocked 视图请读 pipeline/detail 的 review_status。
         _allowed = {"active", "processing", "awaiting_input",
                     "pending_review", "completed", "cancelled", "failed", "timeout_failed",
                     "blocked"}

@@ -200,12 +200,15 @@ def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
         return "", ""
 
     if done_when == DONE_WHEN_TASK_TERMINAL:
-        if task_status == "completed":
-            return "completed", ""
-        if task_status in ("failed", "timeout_failed"):
+        # Issue #4412（QA 第三轮）：终态判定直接消费 kernel.task_states 单源，
+        # blocked（401/403/缺配置）与 failed/timeout_failed 同为终态——否则
+        # 阻塞子任务落空、target 一直等到 2h 超时才收口（静默停摆复现面）。
+        if task_status in TASK_TERMINAL_STATUSES:
+            if task_status == "completed":
+                return "completed", ""
+            if task_status == "cancelled":
+                return "cancelled", ""
             return "failed", f"task_terminal: 子任务状态 {task_status}"
-        if task_status == "cancelled":
-            return "cancelled", ""
         if issue_status == "completed" or stage == "done":
             return "completed", ""
         if issue_status == "pending_review":
@@ -1405,6 +1408,7 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
     - ``awaiting_input`` 一律 needs_review（子任务已停住等用户）；
     - ``pr_merged``：仅 pull_request_merged 事件（或子 Issue 已 completed）→ completed；
     - ``task_terminal``：最新 agent_tasks 终态 → completed/failed/cancelled，
+      ``blocked``（401/403/缺配置）同样收口为 failed（需人工修复后重试），
       未达任务终态但子 Issue pending_review → needs_review。
     """
     changed_terminal = False
@@ -1444,9 +1448,13 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
                 if _a2a_err and not _target_has_inflight(c, repo_key, f"#{issue_number}"):
                     terminal = "failed"
                     error = _a2a_err
-            if not terminal and task_status in ("failed", "timeout_failed", "cancelled"):
-                # issue_done 只看 issue 状态时，QA/coding 任务失败会把 target 拖到 2h
-                # 超时。最新任务已失败且没有在途重试时直接收口，让批次可以聚合。
+            # Issue #4412（QA 第三轮）：消费 kernel 终态单源（含 blocked），
+            # completed 交给 _terminal_status_for 的 done_when 分支判定，这里只
+            # 收口失败/取消/阻塞类终态。
+            if (not terminal and task_status in TASK_TERMINAL_STATUSES
+                    and task_status != "completed"):
+                # issue_done 只看 issue 状态时，QA/coding 任务失败/阻塞会把 target
+                # 拖到 2h 超时。最新任务已终态且没有在途重试时直接收口，让批次可聚合。
                 if not _target_has_inflight(c, repo_key, f"#{issue_number}"):
                     terminal = "cancelled" if task_status == "cancelled" else "failed"
                     error = f"task_terminal: 子任务状态 {task_status}"

@@ -782,7 +782,9 @@ def _latest_blocking_error(messages: List[Dict[str, Any]],
         if reason:
             reason["detected_at"] = str(m.get("created_at") or reason.get("detected_at"))
             return reason
-        return None
+        # Issue #4412（QA 第三轮）：最新一条 error 非阻塞类时继续向前扫描，
+        # 避免更早的 401/403 被最新无关错误遮蔽而漏判。
+        continue
     return None
 
 

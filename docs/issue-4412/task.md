@@ -40,3 +40,20 @@
 - [x] Standards-风格：新增文件补末尾换行。
 - [x] 回归：`test_repogit` / `test_issue_3482_workspace_order` / `test_issue_2245_git_writable`
       + 业务回归（见 PR 评论证据）。
+
+## QA 第三轮修复（PR #2276）
+
+- [x] Required：`mgmt/org_dispatch.py` 真正消费 `kernel.task_states.TERMINAL_TASK_STATUSES`
+      ——`_terminal_status_for` 的 `task_terminal` 分支与 `_refresh_targets_from_issues`
+      失败收口集合均纳入 `blocked`；阻塞子任务收口为 target `failed`（可经 retry 重试），
+      不再等 2h 超时。
+- [x] Standards：`event_store.py` 的 `_TERMINAL_TASK_STATUSES` 收敛为 kernel 单源别名，
+      删除本地字面量副本。
+- [x] Standards：`public.latest_task_messages` 查询异常补 `log.warning`，不再静默 `[]`。
+- [x] 判断项：`routes/issues.py` `my_issues` 的 `statuses=blocked` 作用于 `issue.status`
+      而该列不落 blocked —— 代码注释明确说明语义（blocked 经 pipeline/detail 的
+      `review_status` 暴露），白名单保留仅为兼容传参不报 422。
+- [x] 低危：`_latest_blocking_error` 向前扫描最近 error 消息，避免更早的 401/403 被
+      最新无关错误遮蔽。
+- [x] 测试：`tests/mgmt/test_org_dispatch.py` 新增 blocked 子任务终态化用例
+      （`task_terminal` 与 `issue_done` 两条收口路径）。

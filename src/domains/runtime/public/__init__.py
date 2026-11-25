@@ -4248,7 +4248,10 @@ def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
                 "SELECT type, tool, input_json, content, created_at, seq FROM task_messages "
                 "WHERE task_id=? ORDER BY seq DESC LIMIT ?", (task_id, int(limit)))
             rows = c.fetchall() or []
-        except Exception:
+        except Exception as exc:
+            # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）
+            # 对 [] 只是降级，外层 try 捕获不到静默 return，不能丢可观测性。
+            log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
             return []
     out = [{"type": r[0], "tool": r[1], "input_json": r[2], "content": r[3],
             "created_at": r[4], "seq": r[5]} for r in rows]
