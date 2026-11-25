@@ -33,6 +33,8 @@ import time
 
 from datetime import datetime, timedelta, timezone
 
+from typing import Any
+
 from src.kernel.config import CONFIG_DIR, log
 from src.kernel.issue_ident import (
     native_issue_number, is_actionable_issue_number,
@@ -402,6 +404,189 @@ def _is_pr_subscription_chain(issue_id: str) -> bool:
     """PR 订阅链伪 ID（`#pr_` 前缀）：a2a 端点设计性拦截、本无交棒语义（D17）。"""
     return (issue_id or "").startswith(_PR_SUB_PREFIX)
 
+# ===== Issue #4355：轮内批量证据缓存 =====
+# 实测归因（巡检 leader ecs-grape-master-004，7 天窗）：单轮 ~100s 的成本分布是
+# issue_terminal 4,167 次 × 4.5ms（18.9s）、l2_downstream_exists 233 次 × 85ms
+# （19.2s，SQL 无可用索引 → type=ALL 扫 13 万行）、structured_handoff_exists
+# 1,662 次 × 1.7ms（2.8s）、场景推导 322 次 × 9.6ms（3.1s）；而候选分页 18 页
+# 仅 126ms（见 _iter_completed_tasks 注释）。
+# 逐候选单行查询的轮成本 = O(7 天窗内完成任务数) × 单次往返，窗口内任务越多越慢，
+# 与经期无关——这正是「每轮固定 ~100s」的来源。本缓存把同一批键在轮内一次批量
+# 拉回（分块 IN），判定循环仍走原函数入口（便于 patch/单测），命中即零查询。
+
+_MISS: Any = object()
+
+
+class _ScanEvidence:
+    """一轮扫描的批量证据快照（只读；每条语义与对应单行查询逐字等价）。"""
+
+    __slots__ = ("terminal", "terminal_keys", "events", "event_keys",
+                 "seqs", "seq_keys", "downstream", "downstream_repos",
+                 "stage", "derived", "subtask", "incomplete")
+
+    def __init__(self):
+        self.terminal: dict = {}          # (repo_key, native_num) -> status
+        self.terminal_keys: set = set()   # 已批量取过的键（含「确实无行」）
+        self.events: dict = {}            # (repo_key, issue_id) -> [(created, agent, status, payload)]
+        self.event_keys: set = set()
+        self.seqs: dict = {}              # task_id -> event_seq
+        self.seq_keys: set = set()
+        self.downstream: dict = {}        # repo_key -> {(issue_id, agent_type): [created_at]}
+        self.downstream_repos: set = set()
+        self.stage: dict = {}             # (repo_key, issue_id) -> stage（轮内记忆）
+        self.derived: dict = {}           # (repo_key, issue_id, agent_type) -> target
+        self.subtask: dict = {}           # (repo_key, issue_id) -> parent_issue（轮内记忆）
+        # 段级失败态（Issue #4355 复审 Required）：某段预取「只成功了一部分」时记录段名，
+        # 供日志/用例断言「本段确实回退了」；**回退粒度仍是键级**——未确认的键压根不进
+        # *_keys，判定函数读到 _MISS 即自行回退单行查询，已确认的键继续走批量结果。
+        self.incomplete: set = set()
+
+    def terminal_status(self, repo_key: str, native_num: str):
+        key = (repo_key, native_num)
+        if key not in self.terminal_keys:
+            return _MISS
+        return self.terminal.get(key)
+
+    def a2a_rows(self, repo_key: str, issue_id: str):
+        key = (repo_key, issue_id)
+        if key not in self.event_keys:
+            return _MISS
+        return self.events.get(key) or []
+
+    def task_seq(self, task_id: str):
+        if task_id not in self.seq_keys:
+            return _MISS
+        return self.seqs.get(task_id, 0)
+
+    def downstream_rows(self, repo_key: str, issue_id: str, agent_type: str):
+        if repo_key not in self.downstream_repos:
+            return _MISS
+        return self.downstream.get((repo_key, issue_id, agent_type)) or []
+
+
+_EVIDENCE = None   # 当前轮的 _ScanEvidence（仅 detect_broken_chains 轮内有效）
+
+
+def _evidence():
+    """当前轮证据缓存（None = 无缓存，调用方走单行查询）。"""
+    return _EVIDENCE
+
+
+def _build_evidence(prefiltered: list) -> _ScanEvidence:
+    """从幸存候选批量预取证据（fail-open：任一段失败则该键回退逐条查询）。
+
+    「失败」的判定粒度是**键**，不是调用：读口按块分片，块级异常可能只毁掉其中
+    一片（a2a 段既可能整段抛错，也可能只毁一块而返回其余块）。只有确认取到结果
+    的键才写进 ``*_keys``——没有完成标记的键留在 _MISS 侧，判定函数据此回退单行
+    查询。禁止「调用没抛异常」→「全部键都已确认」这种推断（Issue #4355 复审
+    Required：那正是 a2a 段误报不自愈的入口）。
+    """
+    ev = _ScanEvidence()
+    nums_by_repo: dict = {}
+    pairs: list = []
+    seen_pairs: set = set()
+    task_ids: list = []
+    repos: list = []
+    for (_tid, repo_key, issue_id, agent_type, completed_at, _age) in prefiltered:
+        if repo_key and repo_key not in repos:
+            repos.append(repo_key)
+        num = str(issue_id or "").lstrip("#")
+        if repo_key and num and not num.startswith("pr_"):
+            nums_by_repo.setdefault(repo_key, []).append(_native_issue_number(num))
+        if repo_key and issue_id and (repo_key, issue_id) not in seen_pairs:
+            seen_pairs.add((repo_key, issue_id))
+            pairs.append((repo_key, issue_id))
+        if _tid:
+            task_ids.append(_tid)
+    # ① issue 终态（每仓分块 IN）
+    for repo_key, nums in nums_by_repo.items():
+        uniq = list(dict.fromkeys(nums))
+        try:
+            got = _rt_patrol.issue_statuses_by_numbers(repo_key, uniq)
+        except Exception as e:  # noqa: BLE001 - 该仓回退逐条查询
+            log.warning(f"[patrol] issue status batch prefetch failed repo={repo_key}: {e}")
+            continue
+        for num in uniq:
+            ev.terminal_keys.add((repo_key, str(num)))
+        for num, status in got.items():
+            ev.terminal[(repo_key, str(num))] = status
+    # ①-2 issue 卡片关键列（stage / 子任务归属）：轮内记忆的批量来源
+    for repo_key, nums in nums_by_repo.items():
+        uniq = list(dict.fromkeys(nums))
+        try:
+            cards = _rt_patrol.issue_card_batch(repo_key, uniq)
+        except Exception as e:  # noqa: BLE001 - 回退逐条 get_issue_stage
+            log.warning(f"[patrol] issue card batch prefetch failed repo={repo_key}: {e}")
+            continue
+        by_num = {str(num): cand[2] for cand in prefiltered
+                  if cand[1] == repo_key
+                  for num in [_native_issue_number(str(cand[2] or "").lstrip("#"))]}
+        for num, (stage, parent, sub) in cards.items():
+            raw_issue = by_num.get(str(num))
+            if not raw_issue:
+                continue
+            if str(stage or "").strip():
+                ev.stage[(repo_key, str(raw_issue))] = str(stage).strip()
+            try:
+                _sub = int(sub or 0)
+            except (TypeError, ValueError):
+                _sub = 0
+            ev.subtask[(repo_key, str(raw_issue))] = (
+                str(parent or "").strip() if _sub == 1 and parent else "")
+    # ② a2a 事件证据（structured handoff / L1 / 新段判定共用）
+    if pairs:
+        got: dict = {}
+        confirmed: set = set()
+        try:
+            got = _rt_patrol.a2a_events_by_issues(pairs)
+        except Exception as e:  # noqa: BLE001 - 回退逐条查询
+            log.warning(f"[patrol] a2a evidence batch prefetch failed: {e}")
+        else:
+            # 读口回块级完成标记：只有确认取到结果的键才可登记（Issue #4355 复审
+            # Required）。缺标记（普通 dict）一律视为未确认 → 全段回退单行查询。
+            confirmed = set(getattr(got, "completed_keys", None) or ())
+        confirmed &= set(pairs)
+        missing = [p for p in pairs if p not in confirmed]
+        if missing:
+            # 关键：未确认的键**不登记**。登记了就等于把「这一块没查成功」说成
+            # 「确实无证据」，structured_handoff_exists / l1_event_exists /
+            # has_newer_issue_event 会按 False 抑制，误报随 insert_findings_batch
+            # 落库进 known 集且不自愈。不登记则 a2a_rows() 返回 _MISS，三条判定
+            # 各自回退单行查询（与其余 4 段同口径）。
+            ev.incomplete.add("a2a")
+            log.warning(f"[patrol] a2a evidence batch incomplete: {len(missing)}/"
+                        f"{len(pairs)} keys fall back to single-row queries")
+        for pair in confirmed:
+            ev.event_keys.add(pair)
+            rows = got.get(pair) or []
+            if rows:
+                ev.events[pair] = rows
+    # ③ 源任务 event_seq（structured handoff 的 source_seq）
+    if task_ids:
+        try:
+            ev.seqs.update(_rt_patrol.task_event_seqs(list(dict.fromkeys(task_ids))))
+            ev.seq_keys.update(str(t) for t in task_ids)
+        except Exception as e:  # noqa: BLE001 - 回退逐条查询
+            log.warning(f"[patrol] task event_seq batch prefetch failed: {e}")
+    # ④ L2 下游任务（跨仓一次全表扫；阈值取本轮最早 completed_at 的双格式并集）
+    done_all = [str(c[4] or "") for c in prefiltered if c[4]]
+    if repos and done_all:
+        earliest = min(_parse_dt(x) or datetime.max.replace(tzinfo=timezone.utc)
+                       for x in done_all)
+        iso = earliest.isoformat()
+        space = earliest.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            rows = _rt_patrol.tasks_created_at_by_repos(repos, iso, space)
+        except Exception as e:  # noqa: BLE001 - 回退逐条查询
+            log.warning(f"[patrol] L2 created_at batch prefetch failed: {e}")
+            rows = {}
+        else:
+            ev.downstream_repos.update(repos)
+        for (rk, iid, agent), created_list in rows.items():
+            ev.downstream[(rk, iid, agent)] = created_list
+    return ev
+
+
 def issue_terminal(repo_key: str, issue_id: str) -> str:
     """issue 终态判定（评审五轮修正①：人已处置证据——终检/检测双守卫）。
 
@@ -419,9 +604,16 @@ def issue_terminal(repo_key: str, issue_id: str) -> str:
     # 原 isdigit 门槛把 gitee 已收敛 issue 视为未关闭 → 巡检补偿会复活它。
     if not num or num.startswith("pr_"):
         return ""
-    row = _rt_patrol.read_one_any("issue_status_by_repo_number",
-                                 (repo_key, _native_issue_number(num)))
-    status = (row[0] or "").strip() if row else ""
+    native = _native_issue_number(num)
+    # Issue #4355：轮内批量预取命中即零查询（未预取/单条调用走原路径）
+    _ev = _evidence()
+    _cached = _ev.terminal_status(repo_key, str(native)) if _ev is not None else _MISS
+    if _cached is _MISS:
+        row = _rt_patrol.read_one_any("issue_status_by_repo_number",
+                                      (repo_key, native))
+        status = (row[0] or "").strip() if row else ""
+    else:
+        status = str(_cached or "").strip()
     if status in TERMINAL_TASK_STATUSES or status in PAUSED_ISSUE_STATUSES:
         return status
     return ""
@@ -433,6 +625,10 @@ def issue_stage_value(repo_key: str, issue_id: str) -> str:
     num = str(issue_id).lstrip("#")
     if not is_actionable_issue_number(num):
         return ""
+    _ev = _evidence()
+    _ckey = (repo_key, str(issue_id))
+    if _ev is not None and _ckey in _ev.stage:   # Issue #4355：轮内记忆
+        return _ev.stage[_ckey]
     stage = ""
     try:
         row = _rt_patrol.read_one_any("issue_stage_by_repo_number", (repo_key, native_issue_number(num)))
@@ -447,6 +643,8 @@ def issue_stage_value(repo_key: str, issue_id: str) -> str:
             stage = str(st.get("stage") or "").strip()
         except Exception:
             stage = ""
+    if _ev is not None:
+        _ev.stage[_ckey] = stage
     return stage
 
 
@@ -462,6 +660,16 @@ def has_newer_issue_event(repo_key: str, issue_id: str, completed_at: str) -> bo
     if done_dt is None or not repo_key or not issue_id:
         return False
     types = tuple(PIPELINE_SEGMENT_EVENT_TYPES)
+    _ev = _evidence()
+    if _ev is not None and set(types) == {"a2a_event"}:
+        # Issue #4355：轮内 a2a 事件批量预取命中即零查询（类型面等价）
+        _cached = _ev.a2a_rows(repo_key, issue_id)
+        if _cached is not _MISS:
+            for _row in _cached:
+                dt = _parse_dt(_row[0] or "")
+                if dt is not None and dt > done_dt:
+                    return True
+            return False
     try:
         rows = _rt_patrol.event_created_ats_by_types(repo_key, issue_id, types)
     except Exception as e:
@@ -492,21 +700,38 @@ def structured_handoff_exists(repo_key: str, issue_id: str, task_id: str) -> boo
     """
     if not repo_key or not issue_id or not task_id:
         return False
-    try:
-        row = _rt_patrol.read_one_any("task_event_seq", (task_id,))
-        source_seq = int((row[0] if row else 0) or 0)
-    except Exception as e:
-        log.warning(f"[patrol] structured handoff source seq read failed task={task_id}: {e}")
-        return False
+    _ev = _evidence()
+    _seq_cached = _MISS
+    _rows_cached = _MISS
+    if _ev is not None:
+        _seq_cached = _ev.task_seq(str(task_id))
+        _rows_cached = _ev.a2a_rows(repo_key, issue_id)
+    if _seq_cached is not _MISS:
+        source_seq = int(_seq_cached or 0)
+    else:
+        try:
+            row = _rt_patrol.read_one_any("task_event_seq", (task_id,))
+            source_seq = int((row[0] if row else 0) or 0)
+        except Exception as e:
+            log.warning(f"[patrol] structured handoff source seq read failed task={task_id}: {e}")
+            return False
     if source_seq <= 0:
         return False
-    try:
-        rows = _rt_patrol.read_all_any("event_payload_status_a2a", (repo_key, issue_id))
-    except Exception as e:
-        log.warning(f"[patrol] structured handoff evidence query failed "
-                    f"repo={repo_key} issue={issue_id}: {e}")
-        return False
-    for payload_raw, ev_status in rows:
+    if _rows_cached is not _MISS:
+        rows = _rows_cached
+    else:
+        try:
+            rows = _rt_patrol.read_all_any("event_payload_status_a2a", (repo_key, issue_id))
+        except Exception as e:
+            log.warning(f"[patrol] structured handoff evidence query failed "
+                        f"repo={repo_key} issue={issue_id}: {e}")
+            return False
+    for row in rows:
+        if len(row) >= 4:
+            # 批量预取行：(created_at, agent_type, status, payload)
+            _created, _agent, ev_status, payload_raw = row[0], row[1], row[2], row[3]
+        else:
+            payload_raw, ev_status = row[0], row[1]
         if str(ev_status or "").strip().lower() not in HANDOFF_LIVE_EVENT_STATUSES:
             # 失败/取消的事件不是交棒证据（Issue #2050 审查 C4）。
             continue
@@ -530,6 +755,18 @@ def structured_handoff_exists(repo_key: str, issue_id: str, task_id: str) -> boo
 
 def derive_next_target_from_scene(repo_key: str, issue_id: str, agent_type: str) -> str:
     """按当前场景流水线阶段序推导下一棒（无法唯一确定/已到终点 → ''）。"""
+    _ev = _evidence()
+    _ckey = (repo_key, str(issue_id), str(agent_type or ""))
+    if _ev is not None and _ckey in _ev.derived:
+        return _ev.derived[_ckey]   # Issue #4355：轮内记忆（场景解析 + stage 读口 9.6ms/次）
+    target = _derive_next_target_from_scene_uncached(repo_key, issue_id, agent_type)
+    if _ev is not None:
+        _ev.derived[_ckey] = target
+    return target
+
+
+def _derive_next_target_from_scene_uncached(repo_key: str, issue_id: str,
+                                            agent_type: str) -> str:
     try:
         from src.api.a2a_dispatch_guard import resolve_scene, pipeline_order
         _scene_id, nodes = resolve_scene(repo_key, str(issue_id or "").lstrip("#"))
@@ -606,6 +843,22 @@ def l1_event_exists(repo_key: str, issue_id: str, completed_at: str,
     if done_dt is None:
         # 完成时间不可解析 → 无法关联，保守视为无证据（交给 L2/窗口）
         return False
+    _ev = _evidence()
+    _cached = _ev.a2a_rows(repo_key, issue_id) if _ev is not None else _MISS
+    if _cached is not _MISS:
+        for row in _cached:
+            created = row[0]
+            evt_agent = str(row[1] or "").strip().lower() if len(row) > 1 else ""
+            evt_status = str(row[2] or "").strip().lower() if len(row) > 2 else ""
+            if evt_status == "failed":
+                continue   # 与单行查询同口径（COALESCE(status,'') != 'failed'）
+            evt_dt = _parse_dt(created or "")
+            if evt_dt is None or evt_dt < done_dt:
+                continue
+            if target_agent and evt_agent != str(target_agent).strip().lower():
+                continue  # S32：其他棒次的交棒不算本棒证据
+            return True
+        return False
     rows = _rt_patrol.read_all_any("event_a2a_created_agent", (repo_key, issue_id))
     for row in rows:
         created = row[0]
@@ -628,6 +881,23 @@ def l2_downstream_exists(repo_key: str, issue_id: str, target_agent: str,
     done_dt = _parse_dt(completed_at)
     if done_dt is None:
         return False
+    if parent_issue:
+        _key_issue, _agent_for_key = parent_issue, target_agent
+    else:
+        if not target_agent:
+            return False
+        _key_issue, _agent_for_key = issue_id, target_agent
+    _ev = _evidence()
+    if _ev is not None:
+        _cached = _ev.downstream_rows(repo_key, _key_issue, _agent_for_key)
+        if _cached is not _MISS:
+            # Issue #4355：整仓一次拉取（created_at > 本轮最早 completed_at 的双格式安全超集），
+            # 精确比较仍按解析后的 datetime 逐条完成 —— 与单行查询判定等价。
+            for created in _cached:
+                dt = _parse_dt(created or "")
+                if dt is not None and dt > done_dt:
+                    return True
+            return False
     if parent_issue:
         rows = _rt_patrol.read_all_any("task_created_at_by_agent",
                                        (repo_key, parent_issue, target_agent))
@@ -654,6 +924,10 @@ def _subtask_parent(repo_key: str, issue_id: str) -> str:
     """
     if not repo_key or not issue_id:
         return ""
+    _ev = _evidence()
+    _ckey = (repo_key, str(issue_id))
+    if _ev is not None and _ckey in _ev.subtask:
+        return _ev.subtask[_ckey]   # Issue #4355：轮内记忆（get_issue_stage 5.6ms/次）
     try:
         from src.api.session_store import get_issue_stage
         st = get_issue_stage(repo_key, issue_id) or {}
@@ -664,7 +938,10 @@ def _subtask_parent(repo_key: str, issue_id: str) -> str:
     except (TypeError, ValueError):
         sub = 0
     parent = (st.get("parent_issue_id") or "").strip()
-    return parent if (sub == 1 and parent) else ""
+    result = parent if (sub == 1 and parent) else ""
+    if _ev is not None:
+        _ev.subtask[_ckey] = result
+    return result
 
 def _resolve_owner(repo_key: str) -> "str | int":
     """D16：归属人维度，与 D14 托管模式同源。
@@ -757,18 +1034,33 @@ def _fetch_result_texts(task_ids: list, chunk: int = 500) -> dict:
     return _rt_patrol.tasks_result_texts(task_ids, chunk)
 
 def _iter_completed_tasks(cutoff: str, chunk: int = 500):
-    """keyset 分页流式拉取候选（S49/R20-C）。
+    """keyset 分页流式拉取候选（S49/R20-C / Issue #4355 复合游标）。
 
     audit 全历史一次 fetchall 的峰值内存=O(全历史行)（万级任务下 Python
-    元组对象开销 ~500B/行）；改为按 id > 游标 ORDER BY id LIMIT chunk 分页：
-    每页独立完整查询（锁内取页、锁外处理——cursor 不跨锁存活，规避共享
-    连接上并发执行语句的迭代语义风险），峰值内存 O(500 行)。
-    分页期间并发插入的新任务由 INSERT OR IGNORE 幂等兜底（同发现不重插）。
-    id 为 TEXT 主键（自动索引），id > '' 匹配全部非空 id。
+    元组对象开销 ~500B/行）；改为游标分页（LIMIT chunk）：每页独立完整查询
+    （锁内取页、锁外处理——cursor 不跨锁存活，规避共享连接上并发执行语句的
+    迭代语义风险），峰值内存 O(500 行)。分页期间并发插入的新任务由
+    INSERT OR IGNORE 幂等兜底（同发现不重插）。
 
-    不漏不重（Issue #3813 AC⑥）：游标取上一页尾 id 单调推进——同轮内每行
-    恰好访问一次；分页窗口内新插入行（UUID 字典序可小于游标）本轮错过、
-    下轮覆盖，finding 幂等保证不丢（S49 原语义保持）。
+    Issue #4355：runtime 窗分支的游标由「单个 id」改为 `(completed_at, id)`
+    二元组，排序与 `idx_tasks_status_completed_id(status, completed_at, id)` 列序
+    一致，MySQL 方言另注入 `FORCE INDEX` 兜底；同一 completed_at 的多行靠 id
+    次级键推进（游标严格大于上一页尾，不漏不重）。audit 分支（cutoff 空）保持
+    id 单调推进的原语义。
+
+    ⚠️ 生产实测（MySQL 8.4，7 天窗 27,828 行 / 全表 124,440 行，巡检 leader 实机）：
+      · 本形态：`key=idx_tasks_status_completed_id`，但计划里**仍有 Using filesort**
+        （`completed_at`/`status` 是 TEXT 前缀索引 sub_part=191，无法满足排序），
+        单页 500 行实测 107.5ms；
+      · 原 `id > ? ORDER BY id` 形态：`key=PRIMARY` 区间扫描，单页实测 2.9ms。
+      也就是说：AC③ 要求「不再 PRIMARY 区间扫描」与本查询的单页成本是**冲突**的，
+      本形态每轮多付 ~6s（56 页 × 107.5ms vs 0.16s）。选它是因为 AC③ 明确指定，
+      代价与对比数据见 docs/issue-4355/plan.md §2；若要回到 2.9ms/页，改回
+      id 键集即可（无需动索引，索引本就是为探针与状态过滤准备的）。
+
+    不漏不重（Issue #3813 AC⑥）：游标取上一页尾行，同轮内每行恰好访问一次；
+    分页窗口内新插入行（排序键小于游标）本轮错过、下轮覆盖，finding 幂等保证
+    不丢（S49 原语义保持）。
 
     批间让步（S54/Issue #3813「单轮不长时间独占」三层模型的最后一层）：
       1. 事件循环：run_patrol_once 整体经 to_thread 卸载（D23，不动）；
@@ -776,25 +1068,44 @@ def _iter_completed_tasks(cutoff: str, chunk: int = 500):
       3. 批间让步：每拉到一页后调 _scan_batch_yield（默认 time.sleep(0) 让出
          GIL——单库拓扑下同进程等待 db_lock 的 API 线程获得插入机会；长轮次
          可经 meta patrol:scan_yield_ms 调大让步窗口，默认 0 行为不变）。
+
+    ===== Issue #4355：慢扫描的真正成本来源（与分页无关）=====
+    单轮 ~100s 的实测分布（同一实机、真实运行库、7 天窗）：候选分页 18 页合计
+    126ms（可忽略），而逐候选单行查询占满其余时间——issue_terminal 4,167 次 ×
+    4.5ms（18.9s）、l2_downstream_exists 233 次 × 85ms（19.2s，其 SQL 无可用索引
+    → type=ALL 扫 13 万行）、structured_handoff_exists 1,662 次 × 1.7ms（2.8s）、
+    场景推导 322 次 × 9.6ms（3.1s）。因此本轮修复的主体是轮内批量证据缓存
+    （见 _ScanEvidence / _build_evidence），而不是分页 SQL。
     """
     last_id = ""
+    last_completed_at = cutoff or ""
     while True:
         # 一页一查询（连接不跨页存活）；D17 存量核对模式走无 cutoff 分支
-        rows = _rt_patrol.tasks_completed_page(cutoff, last_id, chunk)
+        rows = _rt_patrol.tasks_completed_page(cutoff, last_id, chunk,
+                                              last_completed_at)
         if not rows:
             return
         _scan_batch_yield()   # S54：批间让步（页已到手、锁已释放，处理前让出）
         for row in rows:
             yield row
         last_id = rows[-1][0]
+        if cutoff:
+            # 复合游标次级键：同 completed_at 的跨页行靠 id 继续推进
+            last_completed_at = rows[-1][4] or ""
 
-def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None) -> list[dict]:
+def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
+                         timings: dict = None) -> list[dict]:
     """三层判定断链（Phase 1 只读）。返回 finding 描述列表（不落库，由调用方聚合）。
 
     known：S31 已知集共享参数（S51/R22——轮内一次拉取、双检测共享引用；
     None=自行拉取，兼容独立调用/旧签名）。语义等价：落库发生在两检测之后
     （run_patrol_once 批量落库），轮内两检测看到同一快照恒成立。
+
+    timings（Issue #4355，可选）：传入 dict 时写入本检测的分段耗时
+    （page/prefilter/evidence/prefetch 各毫秒），供 run_patrol_once 汇总成
+    单行 `[patrol] scan timing` 日志——实测归因的事实源。
     """
+    t_phase = time.time()
     confirm_minutes = patrol_runtime_config()["confirm_minutes"]
     findings = []
     if known is None:
@@ -802,10 +1113,8 @@ def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None) -> li
     # S49/R20-C：keyset 分页流式（每页独立查询、锁内取页锁外处理）——
     # P1/S45 的轻量列语义不变（result_text 不随候选拉取，阶段 2 幸存者回捞）
     rows = _iter_completed_tasks(lookback_cutoff_iso)
-    # 阶段 1 短路（全部不依赖 result_text）：已知→PR 订阅→缺键→未超窗→issue 终态
-    # （S47/R19 谓词顺序修正：缺键/超窗是零成本纯谓词，issue_terminal 每候选一条
-    # issue 表查询——未超窗任务占候选大头时先查库再被超窗丢弃=查询白做；
-    # 纯谓词交换不变性，结果集与产出顺序零变化）
+    # 阶段 1 预过滤（全部为不依赖 result_text 的纯谓词）：已知→PR 订阅→缺键→未超窗
+    # （S47/R19 谓词顺序：缺键/超窗是零成本纯谓词，数据库谓词放在批量预取之后）
     prefiltered = []
     for (tid, repo_key, issue_id, agent_type, completed_at) in rows:
         try:
@@ -819,67 +1128,99 @@ def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None) -> li
             age_min = _minutes_since(done_dt)
             if age_min < 0 or age_min < confirm_minutes:
                 continue  # L3：未超窗静默
-            if issue_terminal(repo_key, issue_id or ""):
-                continue  # 评审五轮修正①：issue 已被人收敛，链已处置，非断链
             prefiltered.append((tid, repo_key, issue_id, agent_type,
                                 completed_at, age_min))
         except Exception as e:
             log.warning(f"[patrol] broken-chain prefilter failed task={tid}: {e}")
-    # 阶段 2：只对幸存候选批量回捞 result_text（短路语义与顺序不变——
-    # 全部谓词为纯函数，重排不改变结果集与产出顺序）
-    texts = _fetch_result_texts([t[0] for t in prefiltered])
-    for (tid, repo_key, issue_id, agent_type, completed_at, age_min) in prefiltered:
-        try:
-            raw_text = texts.get(tid) or ""
-            next_step = extract_next_step(raw_text)
-            # Issue #2050 主触发源：结构化 handoff 引用本任务 event_seq 即视为已交棒，
-            # 与结论文本无关（文本只是人工可读的降级格式）。
-            if structured_handoff_exists(repo_key, issue_id or "", tid):
-                continue
-            target_agent, target_source = resolve_handoff_target(
-                repo_key, issue_id or "", agent_type or "", raw_text)
-            # 显式非 a2a 意图（next_step=review 等）/ 流水线终点：保持不报。
-            if target_source in (TARGET_SOURCE_NOT_HANDOFF, TARGET_SOURCE_TERMINAL):
-                continue
-            if target_agent:
-                if l1_event_exists(repo_key, issue_id, completed_at or "", target_agent):
-                    continue  # L1 命中：交棒已发生
-                if l2_downstream_exists(repo_key, issue_id, target_agent, completed_at or "",
-                                        _subtask_parent(repo_key, issue_id or "")):
-                    continue  # L2 命中：下游任务已出现
-            # Issue #2050 兜底判据：文本缺失/仅场景推导的候选才有「通用新段证据」；
-            # 原有文本 A2A 候选保持 L1/L2 口径，避免同族场景（#1973/#1948）从可报变漏报。
-            if target_source not in (TARGET_SOURCE_TEXT, TARGET_SOURCE_LEGACY_TEXT):
-                if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
-                    continue  # 已有新段：链在推进
-            _reason = ("no_handoff_text" if not next_step
-                       else ("handoff_keyword_only" if target_source == TARGET_SOURCE_UNKNOWN
-                             else "handoff_missing"))
-            findings.append({
-                "kind": "broken_chain",
-                "task_id": tid,
-                "event_seq": 0,
-                "repo_key": repo_key,
-                "issue_id": issue_id,
-                "detail": json.dumps({
-                    "agent_type": agent_type or "",
-                    "next_step": next_step,
-                    "target_agent": target_agent,
-                    "target_source": target_source,
-                    "reason": _reason,
-                    "completed_at": completed_at or "",
-                    "age_minutes": round(age_min, 1),
-                    "l1": "miss", "l2": "miss",
-                }, ensure_ascii=False),
-                "suggestion": (
-                    f"文本无交棒声明，按场景序推导建议下一棒 → {target_agent}"
-                    f"（仅告警，不自动派发，需人工确认）"
-                    if target_source == TARGET_SOURCE_PIPELINE else
-                    (f"补发交棒 → {target_agent}" if target_agent
-                     else "段已完成但下一棒无法唯一确定，人工核对（needs_human）")),
-            })
-        except Exception as e:
-            log.warning(f"[patrol] broken-chain judge failed task={tid}: {e}")
+    if timings is not None:
+        timings["broken.prefilter"] = int((time.time() - t_phase) * 1000)
+    # ===== Issue #4355：轮内批量证据预取（逐候选 N+1 → 常量级分块查询）=====
+    # issue 终态 / a2a 事件证据 / 源任务 event_seq / L2 下游 created_at 各批量拉一次；
+    # 判定循环仍调 issue_terminal / structured_handoff_exists / l1 / l2 等原函数
+    # 入口（可 patch、可单测），命中缓存即零查询，未命中（预取失败）自动回退单行查询。
+    t_phase = time.time()
+    evidence = _build_evidence(prefiltered)
+    if timings is not None:
+        timings["broken.prefetch"] = int((time.time() - t_phase) * 1000)
+        timings["broken.candidates"] = len(prefiltered)
+    # 阶段 1（续）：issue 终态短路（评审五轮修正①：issue 已被人收敛，链已处置）
+    t_phase = time.time()
+    global _EVIDENCE
+    survived = []
+    _EVIDENCE = evidence
+    try:
+        for cand in prefiltered:
+            try:
+                if issue_terminal(cand[1], cand[2] or ""):
+                    continue
+                survived.append(cand)
+            except Exception as e:
+                log.warning(f"[patrol] broken-chain prefilter failed task={cand[0]}: {e}")
+        if timings is not None:
+            timings["broken.terminal"] = int((time.time() - t_phase) * 1000)
+        # 阶段 2：只对幸存候选批量回捞 result_text（短路语义与顺序不变——
+        # 全部谓词为纯函数，重排不改变结果集与产出顺序）
+        t_phase = time.time()
+        texts = _fetch_result_texts([t[0] for t in survived])
+        if timings is not None:
+            timings["broken.texts"] = int((time.time() - t_phase) * 1000)
+        t_phase = time.time()
+        for (tid, repo_key, issue_id, agent_type, completed_at, age_min) in survived:
+            try:
+                raw_text = texts.get(tid) or ""
+                next_step = extract_next_step(raw_text)
+                # Issue #2050 主触发源：结构化 handoff 引用本任务 event_seq 即视为已交棒，
+                # 与结论文本无关（文本只是人工可读的降级格式）。
+                if structured_handoff_exists(repo_key, issue_id or "", tid):
+                    continue
+                target_agent, target_source = resolve_handoff_target(
+                    repo_key, issue_id or "", agent_type or "", raw_text)
+                # 显式非 a2a 意图（next_step=review 等）/ 流水线终点：保持不报。
+                if target_source in (TARGET_SOURCE_NOT_HANDOFF, TARGET_SOURCE_TERMINAL):
+                    continue
+                if target_agent:
+                    if l1_event_exists(repo_key, issue_id, completed_at or "", target_agent):
+                        continue  # L1 命中：交棒已发生
+                    if l2_downstream_exists(repo_key, issue_id, target_agent, completed_at or "",
+                                            _subtask_parent(repo_key, issue_id or "")):
+                        continue  # L2 命中：下游任务已出现
+                # Issue #2050 兜底判据：文本缺失/仅场景推导的候选才有「通用新段证据」；
+                # 原有文本 A2A 候选保持 L1/L2 口径，避免同族场景（#1973/#1948）从可报变漏报。
+                if target_source not in (TARGET_SOURCE_TEXT, TARGET_SOURCE_LEGACY_TEXT):
+                    if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
+                        continue  # 已有新段：链在推进
+                _reason = ("no_handoff_text" if not next_step
+                           else ("handoff_keyword_only" if target_source == TARGET_SOURCE_UNKNOWN
+                                 else "handoff_missing"))
+                findings.append({
+                    "kind": "broken_chain",
+                    "task_id": tid,
+                    "event_seq": 0,
+                    "repo_key": repo_key,
+                    "issue_id": issue_id,
+                    "detail": json.dumps({
+                        "agent_type": agent_type or "",
+                        "next_step": next_step,
+                        "target_agent": target_agent,
+                        "target_source": target_source,
+                        "reason": _reason,
+                        "completed_at": completed_at or "",
+                        "age_minutes": round(age_min, 1),
+                        "l1": "miss", "l2": "miss",
+                    }, ensure_ascii=False),
+                    "suggestion": (
+                        f"文本无交棒声明，按场景序推导建议下一棒 → {target_agent}"
+                        f"（仅告警，不自动派发，需人工确认）"
+                        if target_source == TARGET_SOURCE_PIPELINE else
+                        (f"补发交棒 → {target_agent}" if target_agent
+                         else "段已完成但下一棒无法唯一确定，人工核对（needs_human）")),
+                })
+            except Exception as e:
+                log.warning(f"[patrol] broken-chain judge failed task={tid}: {e}")
+        if timings is not None:
+            timings["broken.judge"] = int((time.time() - t_phase) * 1000)
+    finally:
+        _EVIDENCE = None
     return findings
 
 def _engine_unreachable(runtime_id: int) -> bool:
@@ -1191,35 +1532,55 @@ def _scan_batch_yield():
 # 五路全部为 LIMIT 1 有界索引查询（新复合索引支撑，EXPLAIN type != ALL）——
 # 零候选轮次的查询数=5（常量级），known-set 全表拉取 / 逐行判定 / 落库 /
 # TTL 清理全部短路跳过（见 _run_patrol_once_inner）。
-def _scan_probe_has_candidates(cutoff: str) -> bool:
+def _scan_probes(cutoff: str) -> list:
+    """五路候选探针的 (label, 具名查询, 绑定参数)——顺序 cheap-first。
+
+    cutoff 空（audit 档）时 completed 路走无窗的 tasks_probe_completed_all：
+    不得把 runtime 窗下推进探针（下推=漏候选=静默漏扫）。
+
+    Issue #4355：completed 路的 SQL 已改为 `ORDER BY completed_at, id LIMIT 1`
+    （与联合索引列序一致），绑定参数因此只剩窗口起点一个。
+    """
+    if cutoff:
+        first = ("completed_cutoff", "tasks_probe_completed_cutoff", (cutoff,))
+    else:   # audit 档：全历史无窗（不得把 runtime 窗下推进探针=漏候选）
+        first = ("completed_all", "tasks_probe_completed_all", ("",))
+    return [first,
+            ("running", "tasks_probe_running", ()),
+            ("queued", "tasks_probe_queued", ()),
+            ("unclaimed", "events_probe_unclaimed", ()),
+            ("failed_dispatch", "events_probe_failed_dispatch", ())]
+
+def _scan_probe_has_candidates(cutoff: str, timings: dict = None) -> bool:
     """候选存在性探针：completed 窗内首页 / running / queued / 两形态 a2a 事件。
 
+    timings：可选分查询计时容器（Issue #4355 M1）——每路已执行的探针写入
+    ``label -> 毫秒``；未执行的后续路不写（cheap-first 命中即返回）。
+    传入 None 时零额外开销（计时是观测面，不反压判定语义）。
+
     fail-open 铁律（S53）：任一路探针异常 → 返回 True（判定失败=有候选），
-    短路静默漏扫是被禁止的失败形态（与 dispatch 检测的容错口径一致）。
-    单路异常不中止其余路（每路独立 try，全部失败仍返回 True）。
+    短路静默漏扫是被禁止的失败形态（与 dispatch 检测的容错口径一致）；
+    该路异常即结束探针面（不再探后续路），整面判失败同样 fail-open。
     """
     try:
-        if cutoff:
-            if _rt_patrol.read_one_any("tasks_probe_completed_cutoff",
-                                        (cutoff, "")) is not None:
+        for label, name, params in _scan_probes(cutoff):
+            started = time.time()
+            try:
+                hit = _rt_patrol.read_one_any(name, params) is not None
+            finally:
+                if timings is not None:
+                    timings[label] = int((time.time() - started) * 1000)
+            if hit:
                 return True
-        else:   # audit 档：全历史无窗（不得把 runtime 窗下推进探针=漏候选）
-            if _rt_patrol.read_one_any("tasks_probe_completed_all",
-                                        ("",)) is not None:
-                return True
-        if _rt_patrol.read_one_any("tasks_probe_running") is not None:
-            return True
-        if _rt_patrol.read_one_any("tasks_probe_queued") is not None:
-            return True
-        if _rt_patrol.read_one_any("events_probe_unclaimed") is not None:
-            return True
-        if _rt_patrol.read_one_any("events_probe_failed_dispatch") is not None:
-            return True
     except Exception as e:
         # 探针面整体异常（缺表/拓扑断连）→ fail-open 全量路径，日志留痕
         log.warning(f"[patrol] scan probe failed (fail-open to full scan): {e}")
         return True
     return False
+
+def _fmt_scan_timings(timings: dict) -> str:
+    """分查询计时行内格式化（Issue #4355 M1）：`label=NNms ...`，空则不输出。"""
+    return " ".join(f"{k}={v}ms" for k, v in (timings or {}).items())
 
 # ===== Issue #3813 / S55：慢扫描采样日志（AC⑤ 脱敏 + 限频）=====
 # 采样对象=五路候选查询（36-42s 固定成本主源）；known-set 有 S53 短路 + covering
@@ -1232,7 +1593,9 @@ _EXPLAIN_SAMPLE_STATE: dict = {"ts": 0.0}
 # 采样参数用占位常量（cutoff 空串/空游标/LIMIT 1）：EXPLAIN 只取执行计划、
 # 不回数据行，计划形状不受参数值影响——参数无需携带真实数据，零字面量泄漏面。
 _PROBE_SAMPLE_CALLS = (
-    ("tasks_completed_page_cutoff", ("", "", 1)),
+    # Issue #4355：分页语句的游标已成 (completed_at, id) 复合二元组 + 窗口谓词
+    # （5 个占位符：cutoff / 游标 completed_at ×2 / 游标 id / LIMIT）
+    ("tasks_completed_page_cutoff", ("", "", "", "", 1)),
     ("tasks_running_rows", ()),
     ("tasks_queued_rows", ()),
     ("patrol_a2a_unclaimed_rows", ()),
@@ -1340,39 +1703,61 @@ def _run_patrol_once_inner(mode: str) -> dict:
     # 不膨胀；过期终态行的清理延迟到下一个有候选轮（DELETE 按 cutoff 一次清
     # 齐，天级粒度无感）——漏清理不丢数据、延迟可接受。
     # 探针 fail-open（_scan_probe_has_candidates 内铁律）：探针异常走全量路径。
-    if not _scan_probe_has_candidates(cutoff):
+    # Issue #4355 M1：分查询计时——100s 必须先归因到具体语句，不能只凭 EXPLAIN 猜。
+    probe_timings: dict = {}
+    if not _scan_probe_has_candidates(cutoff, probe_timings):
         duration_ms = int((time.time() - t0) * 1000)
         log.info(f"[patrol] scan short-circuited: zero candidates "
                  f"(probes=5 constant, 0 row-level queries); "
-                 f"duration={duration_ms}ms")
+                 f"duration={duration_ms}ms phases=[{_fmt_scan_timings(probe_timings)}]")
         # S40 告警在短路轮同样成立：常量级探针若仍超阈值，说明探针本身退化为
         # 大范围扫描（索引失效/优化器计划漂移）——那正是要暴露的异常，禁止静默。
         if duration_ms > _SLOW_SCAN_WARN_MS:
             log.warning(f"[patrol] slow scan: duration={duration_ms}ms > "
                         f"{_SLOW_SCAN_WARN_MS}ms threshold (candidates=0, "
                         f"short-circuited); check patrol probe indexes "
-                        f"(idx_events_type_status_seq / idx_tasks_status_completed_id)")
+                        f"(idx_events_type_status_seq / idx_tasks_status_completed_id); "
+                        f"phases=[{_fmt_scan_timings(probe_timings)}]")
         return {"broken": 0, "zombie": 0, "stalled": 0, "inserted": 0,
                 "purged": 0, "duration_ms": duration_ms}
-    known = _known_task_ids()   # S51/R22：轮内一次拉取，双检测共享引用（原两检测各自全表拉同一集合）
-    broken = detect_broken_chains(cutoff, known)
-    zombies = detect_zombies(known)
-    dispatch_stalled = detect_dispatch_stalled(cutoff, known)   # Issue #2327
+    # ===== Issue #4355 M1：分查询计时（归因事实源 + 验收证据）=====
+    # 两级粒度：本轮各阶段（known/检测/落库/清理）与断链检测内部各段
+    # （prefilter/prefetch/terminal/texts/judge，由 detect_broken_chains 回填）。
+    # 「100s 花在哪」必须由日志读出，不能只凭 EXPLAIN 猜（AC②）。
+    phase_timings: dict = dict(probe_timings)
+
+    def _timed(label: str, fn, *args):
+        """分段计时（Issue #4355 M1）：耗时写 phases，返回值原样透传。"""
+        started = time.time()
+        try:
+            return fn(*args)
+        finally:
+            phase_timings[label] = int((time.time() - started) * 1000)
+
+    known = _timed("known_set", _known_task_ids)   # S51/R22：轮内一次拉取，双检测共享引用（原两检测各自全表拉同一集合）
+    broken = _timed("broken_chain", lambda: detect_broken_chains(
+        cutoff, known, timings=phase_timings))
+    zombies = _timed("zombie", detect_zombies, known)
+    dispatch_stalled = _timed("dispatch_stalled", detect_dispatch_stalled, cutoff, known)   # Issue #2327
     stalled = derive_stalled_issues(broken) + dispatch_stalled
-    inserted = insert_findings_batch(broken + zombies + stalled)   # S48/R20-A：批量攒批+单块单 commit
-    purged = cleanup_terminal_findings()   # R11/D21：终态行 TTL 随轮执行（0=关闭）
+    inserted = _timed("insert", insert_findings_batch, broken + zombies + stalled)   # S48/R20-A：批量攒批+单块单 commit
+    purged = _timed("purge", cleanup_terminal_findings)   # R11/D21：终态行 TTL 随轮执行（0=关闭）
     duration_ms = int((time.time() - t0) * 1000)
     log.info(f"[patrol] scan done: broken={len(broken)} zombie={len(zombies)} "
              f"stalled={len(stalled)} dispatch_stalled={len(dispatch_stalled)} "
-             f"inserted={inserted} purged={purged} duration={duration_ms}ms")
+             f"inserted={inserted} purged={purged} duration={duration_ms}ms "
+             f"phases=[{_fmt_scan_timings(phase_timings)}]")
     # S40/R15：慢扫描告警（F 项落地——检测+报告零危害口径）：duration 超阈值
     # 即告警不熔断（阈值拍太紧=告警噪音，太松=无感；30s=约 60× 当前实测上界，
     # 命中即说明量级变化需复核索引/短路健康度）。
     if duration_ms > _SLOW_SCAN_WARN_MS:
-        # S40 告警行逐字保留（Loki 查询口径 `{service_name="grape-mgmt"} |= "slow scan"` 兼容）
+        # S40 告警行逐字保留（Loki 查询口径 `{service_name="grape-mgmt"} |= "slow scan"` 兼容）；
+        # Issue #4355 的归因数据走紧随其后的 phases 行（不改告警本体）。
         log.warning(f"[patrol] slow scan: duration={duration_ms}ms > "
                     f"{_SLOW_SCAN_WARN_MS}ms threshold (candidates={len(broken) + len(zombies)}); "
                     f"check S31 known-set short-circuit and event/task indexes")
+        log.warning(f"[patrol] slow scan phases: duration={duration_ms}ms "
+                    f"[{_fmt_scan_timings(phase_timings)}]")
         # S55/Issue #3813（AC⑤）：慢扫描采样——脱敏 SQL 形状 + EXPLAIN 计划摘要，
         # 限频（默认 600s 窗，见 _slow_scan_explain_samples）防告警风暴下的日志放大。
         for _sample in _slow_scan_explain_samples():

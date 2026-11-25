@@ -3137,9 +3137,17 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT seq FROM events WHERE event_type='a2a_event' AND status='failed' "
         "AND (" + _A2A_FAILED_DISPATCH_LIKE_PRED + ") "
         "ORDER BY seq DESC LIMIT 1"),
+    # Issue #4355：completed 窗候选分页按复合游标 `(completed_at, id)` 排序，与
+    # idx_tasks_status_completed_id 列序对齐（见下方 _MYSQL_INDEX_HINTS 与
+    # tasks_completed_page 注释）——原 `id > ? ORDER BY id` 促使优化器改走
+    # PRIMARY 区间扫描，每轮固定 ~100s。
+    #
+    # 探针**不要** ORDER BY（复审 Optional ④）：它只回答「窗内有没有候选」，排序
+    # 对结论零信息量；而 TEXT 前缀索引（sub_part=191）满足不了
+    # `ORDER BY completed_at, id`，MySQL 下等于对整窗做 filesort 取 1 行，成本落在
+    # 每一轮（含零候选轮）的第一条探针上。无排序即索引区间首行即停。
     "tasks_probe_completed_cutoff": (
-        "SELECT id FROM agent_tasks WHERE status='completed' AND completed_at > ? "
-        "AND id > ? ORDER BY id LIMIT 1"),
+        "SELECT id FROM agent_tasks WHERE status='completed' AND completed_at > ? LIMIT 1"),
     "tasks_probe_completed_all": (
         "SELECT id FROM agent_tasks WHERE status='completed' AND id > ? "
         "ORDER BY id LIMIT 1"),
@@ -3181,9 +3189,15 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_health_bits": (
         "SELECT credential_id, status, last_seen_at, installed, healthy "
         "FROM agent_runtimes WHERE id=?"),
+    # Issue #4355：复合游标 `(completed_at, id)` + 同序列 ORDER BY —— 与
+    # idx_tasks_status_completed_id(status, completed_at, id) 列序一致，消除
+    # `ORDER BY id` 的 filesort（优化器此前为此改选 PRIMARY 区间扫描）。
+    # 首屏游标取 (cutoff, '')：窗口谓词 completed_at > ? 仍在，保持原严格下界语义。
     "tasks_completed_page_cutoff": (
         "SELECT id, repo_key, issue_id, agent_type, completed_at FROM agent_tasks "
-        "WHERE status='completed' AND completed_at > ? AND id > ? ORDER BY id LIMIT ?"),
+        "WHERE status='completed' AND completed_at > ? "
+        "AND (completed_at > ? OR (completed_at = ? AND id > ?)) "
+        "ORDER BY completed_at, id LIMIT ?"),
     "tasks_completed_page_all": (
         "SELECT id, repo_key, issue_id, agent_type, completed_at FROM agent_tasks "
         "WHERE status='completed' AND id > ? ORDER BY id LIMIT ?"),
@@ -3636,11 +3650,32 @@ def _owner_cursor(cursor: Any = None):
         yield c
 
 
+# Issue #4355：MySQL 固定计划兜底。SQL 已改写为与联合索引列序一致的复合游标，
+# 优化器正常即选中该索引；`FORCE INDEX` 只防「数据分布/统计信息漂移时优化器又翻回
+# PRIMARY 区间扫描」这一退化（100s/轮的原始形态）。SQLite 无 index hint 语法，
+# 故仅在 MySQL 方言注入——注入点集中在 _any_sql，读路径/EXPLAIN 采样共用同一文本。
+_MYSQL_INDEX_HINTS = {
+    "tasks_completed_page_cutoff": "idx_tasks_status_completed_id",
+    "tasks_probe_completed_cutoff": "idx_tasks_status_completed_id",
+}
+
+
 def _any_sql(name: str) -> str:
-    """取具名查询 SQL；未登记抛 KeyError（不静默退回任意 SQL）。"""
+    """取具名查询 SQL；未登记抛 KeyError（不静默退回任意 SQL）。
+
+    MySQL 方言下对登记了 _MYSQL_INDEX_HINTS 的语句注入 `FORCE INDEX`（见该常量的
+    注释）；SQLite 返回登记的原文。调用方（read_one_any / tasks_completed_page /
+    named_query_sql / explain_named_query）因此看到的生产语句与采样语句始终同源。
+    """
     sql = _ANY_QUERIES.get(name)
     if sql is None:
         raise KeyError(f"unknown portable query: {name}")
+    hint = _MYSQL_INDEX_HINTS.get(name)
+    if hint:
+        from src.kernel.session_manager import _is_mysql_backend
+        if _is_mysql_backend():
+            sql = sql.replace("FROM agent_tasks ",
+                              f"FROM agent_tasks FORCE INDEX ({hint}) ", 1)
     return sql
 
 
@@ -5582,14 +5617,191 @@ def tasks_result_texts(task_ids, chunk: int = 500) -> dict:
     return out
 
 
-def tasks_completed_page(cutoff: str, last_id: str, chunk: int = 500) -> list[tuple]:
-    """keyset 分页取候选任务（一页一查询；锁/连接不跨页存活）。"""
+def tasks_completed_page(cutoff: str, last_id: str, chunk: int = 500,
+                         last_completed_at: str = "") -> list[tuple]:
+    """keyset 分页取候选任务（一页一查询；锁/连接不跨页存活）。
+
+    Issue #4355：runtime 窗分支的游标改为 `(completed_at, id)` 复合二元组，与
+    `idx_tasks_status_completed_id(status, completed_at, id)` 列序一致——原
+    `id > ? ORDER BY id` 迫使优化器为排序改走 PRIMARY 区间扫描，每页从主键区间
+    起点重扫，单轮 ~100s。`last_completed_at` 为空（首屏）时取 cutoff 作起始
+    游标：窗口谓词 `completed_at > cutoff` 仍在，与原严格下界语义一致。
+    audit 分支（全历史无窗）保持 `id > ? ORDER BY id` 语义不变。
+    """
     with _any_cursor() as c:
         if cutoff:
-            c.execute(_any_sql("tasks_completed_page_cutoff"), (cutoff, last_id, int(chunk)))
+            # 绑定序：(窗口下界, 游标 completed_at ×2, 游标 id, LIMIT)——窗口谓词与
+            # 复合游标并存，首屏（last_completed_at 空）游标起点取 cutoff 本身，
+            # 严格 `completed_at > cutoff` 的下界语义由窗口谓词保持。
+            cursor_ts = last_completed_at or cutoff
+            c.execute(_any_sql("tasks_completed_page_cutoff"),
+                      (cutoff, cursor_ts, cursor_ts, last_id, int(chunk)))
         else:
             c.execute(_any_sql("tasks_completed_page_all"), (last_id, int(chunk)))
         return [tuple(r) for r in (c.fetchall() or [])]
+
+
+# ---------- 巡检轮内批量读口（Issue #4355：逐候选 N+1 查询的批量化）----------
+#
+# 背景（实测归因）：单轮扫描 ~100s 的真实成本不在候选分页（18 页/126ms），而在
+# 判定循环里的逐候选单行查询——issue_terminal（4,167 次 × 4.5ms）、
+# l2_downstream_exists（233 次 × 85ms，其 SQL 无可用索引 → type=ALL 全表 13 万行）、
+# structured_handoff_exists（1,662 次 × 1.7ms，两次查询）。候选数随 7 天窗任务数
+# 线性放大。下列函数把同一批键一次性拉回（分块 IN，沿用 tasks_result_texts 的
+# 动态占位先例），调用方在轮内建索引后逐条命中，语义与单行查询逐字等价。
+
+def issue_statuses_by_numbers(repo_key: str, numbers, chunk: int = 500) -> dict:
+    """批量取 issue 状态：``{issue_number: status}``（同号多行取首行，等价 LIMIT 1）。"""
+    out: dict = {}
+    nums = [str(n) for n in (numbers or []) if str(n)]
+    if not repo_key or not nums:
+        return out
+    with _any_cursor() as c:
+        for i in range(0, len(nums), chunk):
+            part = nums[i:i + chunk]
+            ph = ",".join(["?"] * len(part))
+            c.execute(f"SELECT issue_number, status FROM issue WHERE repo_key=? "
+                      f"AND issue_number IN ({ph})", (repo_key, *part))
+            for num, status in (c.fetchall() or []):
+                out.setdefault(str(num), status or "")
+    return out
+
+
+def task_event_seqs(task_ids, chunk: int = 500) -> dict:
+    """批量取任务 event_seq：``{task_id: event_seq}``（缺失键即无行）。"""
+    out: dict = {}
+    ids = [str(t) for t in (task_ids or []) if str(t)]
+    if not ids:
+        return out
+    with _any_cursor() as c:
+        for i in range(0, len(ids), chunk):
+            part = ids[i:i + chunk]
+            ph = ",".join(["?"] * len(part))
+            c.execute(f"SELECT id, event_seq FROM agent_tasks WHERE id IN ({ph})",
+                      tuple(part))
+            for tid, seq in (c.fetchall() or []):
+                out[str(tid)] = int(seq or 0)
+    return out
+
+
+class BatchRows(dict):
+    """分块批量读口的结果容器：键值语义不变，额外携带「确认取到结果」的键集合。
+
+    Issue #4355 复审 Required：调用方必须能区分「这一块确实没有行」与「这一块
+    没查成功」。块级异常被吞掉（S5 容错限定的是块的隔离，不是结果的真实性），
+    若调用方仍按传给读口的键登记缓存，就会把「没查」记成「无证据」——判定从
+    「查了但没有」翻转成「没有」，且不再回退单行查询。
+
+    因此以 ``dict`` 子类返回：``completed_keys`` 只收**成功块**覆盖的键（成功块
+    内的「无行」也算已确认），失败块的键不进集合，调用方据此回退单行查询。
+    普通 dict 语义（下标 / 遍历 / len / setdefault）完全不变，既有 caller 无需
+    改动；没有该属性的普通 dict 视为「全部未确认」，调用方一律回退（fail-closed
+    到单行查询，语义永远正确，只损失批量收益）。
+    """
+
+    __slots__ = ("completed_keys",)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.completed_keys: set = set()
+
+
+def a2a_events_by_issues(pairs, chunk: int = 200) -> "BatchRows":
+    """批量取若干 (repo_key, issue_id) 的 a2a_event 行。
+
+    返回 ``{(repo_key, issue_id): [(created_at, agent_type, status, payload), ...]}``
+    （列序与 events 侧既有单行查询对齐）。按 repo 分组、按 issue 分块，单块失败
+    吞掉其余块照常（S5 容错口径，缺块退化为调用方逐条查询）。
+
+    块级完成情况经 ``BatchRows.completed_keys`` 回给调用方——只含成功块覆盖的键；
+    失败块的键缺席即代表「未查」，调用方必须回退单行查询，不得当成「无行」。
+    """
+    out = BatchRows()
+    grouped: dict = {}
+    for pair in (pairs or []):
+        try:
+            rk, iid = pair
+        except Exception:  # noqa: BLE001 - 键形状异常跳过
+            continue
+        rk, iid = str(rk or ""), str(iid or "")
+        if rk and iid:
+            grouped.setdefault(rk, [])
+            if iid not in grouped[rk]:
+                grouped[rk].append(iid)
+    if not grouped:
+        return out
+    with _any_cursor() as c:
+        for rk, ids in grouped.items():
+            for i in range(0, len(ids), chunk):
+                part = ids[i:i + chunk]
+                ph = ",".join(["?"] * len(part))
+                try:
+                    c.execute("SELECT issue_id, created_at, agent_type, status, payload "
+                              "FROM events WHERE repo_key=? AND event_type='a2a_event' "
+                              f"AND issue_id IN ({ph})", (rk, *part))
+                    for iid, created, agent, status, payload in (c.fetchall() or []):
+                        out.setdefault((rk, str(iid or "")), []).append(
+                            (created, agent, status, payload))
+                except Exception as exc:  # noqa: BLE001 - 单块失败留其余块
+                    log.warning(f"a2a evidence batch fetch failed (repo={rk}): {exc}")
+                else:
+                    # 只有成功块登记完成标记（含块内确实无行的键）；失败块留空，
+                    # 让调用方回退单行查询。
+                    out.completed_keys.update((rk, str(_iid or "")) for _iid in part)
+    return out
+
+
+def issue_card_batch(repo_key: str, numbers, chunk: int = 500) -> dict:
+    """批量取 issue 卡片关键列：``{issue_number: (stage, parent_issue_id, is_subtask_mode)}``。
+
+    Issue #4355：巡检逐候选调 ``get_issue_stage``（provider/直连 5.6ms/次，单轮 545 次
+    ≈ 3.2s）。轮内只需 stage / 子任务归属三个字段，一次分块 IN 拉回即可，调用方按
+    issue_id 建索引命中；本函数不替代 get_issue_stage 的完整卡片口径（其余字段仍走
+    原读口）。
+    """
+    out: dict = {}
+    nums = [str(n) for n in (numbers or []) if str(n)]
+    if not repo_key or not nums:
+        return out
+    with _any_cursor() as c:
+        for i in range(0, len(nums), chunk):
+            part = nums[i:i + chunk]
+            ph = ",".join(["?"] * len(part))
+            c.execute(f"SELECT issue_number, stage, parent_issue_id, is_subtask_mode "
+                      f"FROM issue WHERE repo_key=? AND issue_number IN ({ph})",
+                      (repo_key, *part))
+            for num, stage, parent, sub in (c.fetchall() or []):
+                out.setdefault(str(num), (stage or "", parent or "", sub or 0))
+    return out
+
+
+def tasks_created_at_by_repos(repo_keys, after_iso: str, after_space: str) -> dict:
+    """批量取若干仓 created_at 晚于阈值的任务：``{(repo_key, issue_id, agent_type): [created_at]}``。
+
+    L2（下游任务存在性）只需「同键下是否存在 created_at > 本任务 completed_at」的
+    行。agent_tasks 的 repo_key/issue_id/agent_type 均无可用索引（实测逐条查询
+    type=ALL 扫 13 万行、85ms/次；候选涉及几十个仓 → 单轮 5s+），故改为一次
+    跨仓全表扫（``repo_key IN (...)``），轮内只付一次扫描成本。
+    ``agent_tasks.created_at`` 混有两种存量格式（``YYYY-MM-DD HH:MM:SS`` 与
+    ``YYYY-MM-DDTHH:MM:SS.ffffff+00:00``）：同格式字符串比较成立，跨格式只可能
+    少取该行——故阈值取双格式并集（安全超集），精确比较由调用方按解析后的
+    datetime 完成，判定语义不变。
+    """
+    out: dict = {}
+    keys = [str(r) for r in (repo_keys or []) if str(r)]
+    if not keys:
+        return out
+    with _any_cursor() as c:
+        for i in range(0, len(keys), 500):
+            part = keys[i:i + 500]
+            ph = ",".join(["?"] * len(part))
+            c.execute("SELECT repo_key, issue_id, agent_type, created_at FROM agent_tasks "
+                      f"WHERE repo_key IN ({ph}) AND (created_at > ? OR created_at > ?)",
+                      (*part, after_iso, after_space))
+            for rk, iid, agent, created in (c.fetchall() or []):
+                out.setdefault((str(rk or ""), str(iid or ""), str(agent or "")),
+                               []).append(created)
+    return out
 
 
 # ---------- 看板聚合（insight dashboard 只读；过滤条件由调用方给，SQL 留在本域）----------

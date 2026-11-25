@@ -315,7 +315,9 @@ def test_patrol_candidate_queries_hit_new_indexes():
     cutoff = _old(7 * 1440)
     plan = " ".join(str(col) for row in
                     rt_pub.explain_named_query("tasks_completed_page_cutoff",
-                                               (cutoff, "", 500))
+                                               # Issue #4355：复合游标 (completed_at, id)
+                                               # + 窗口谓词的 5 个占位参数
+                                               (cutoff, cutoff, cutoff, "", 500))
                     for col in row)
     assert "idx_tasks_status_completed_id" in plan, \
         f"断链候选键集分页必须走新复合索引，实际计划: {plan}"

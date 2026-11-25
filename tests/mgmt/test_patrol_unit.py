@@ -100,7 +100,15 @@ class FakeDb:
         # 如 confirm 窗收紧前后的两轮 detect）
         for i, (frag, rows) in enumerate(self._results):
             if frag in sql:
-                # S49 keyset 分页感知：候选分页查询（id > ? ORDER BY id LIMIT ?）
+                # Issue #4355 复合游标感知：runtime 窗分页（(completed_at, id) 二元组
+                # 游标 + ORDER BY completed_at, id）按二元组游标过滤脚本行——否则
+                # 同一脚本行被每页重放，分页循环不终止（行 [4]=completed_at）。
+                if ("ORDER BY completed_at, id" in sql and "completed_at = ?" in sql
+                        and "LIMIT 1" not in sql and len(params) >= 3):
+                    cur = (str(params[-3]), str(params[-2]))
+                    page = [r for r in rows if (str(r[4] or ""), str(r[0])) > cur]
+                    return page[:params[-1]]      # LIMIT 同步感知（真库语义）
+                # S49 keyset 分页感知（audit 分支）：id > ? ORDER BY id LIMIT ?
                 # 按游标过滤脚本行——否则同一脚本行被每页重放，分页循环不终止
                 if "ORDER BY id" in sql and "id > ?" in sql and len(params) >= 2:
                     cursor = params[-2]
@@ -1517,8 +1525,8 @@ def test_s34_4_run_once_reports_purged():
     # （_scan_probe_has_candidates）放行全路径，验证有候选轮的清理契约不变。
     with patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c: True), \
-         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None: []), \
+         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
+         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 7):
@@ -1742,7 +1750,7 @@ def test_s40_1_slow_scan_warns_and_does_not_block():
     with patch.object(patrol_mod, "log", rec), \
          patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None: []), \
+         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0), \
@@ -1769,7 +1777,7 @@ def test_s40_2_threshold_boundary_strict():
     with patch.object(patrol_mod, "log", rec), \
          patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None: []), \
+         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0), \
@@ -2084,10 +2092,13 @@ def test_s46_1_runtime_window_pushed_into_phase1_sql():
     sql, params = phase1[0]
     assert "completed_at > ?" in sql, "runtime 分支必须带窗口谓词（防谓词丢失=全历史扫描）"
     assert params[0] == "2026-10-26T00:00:00+00:00", "窗口参数必须以绑定参数承载"
-    assert params[-1] == 500 and "ORDER BY id" in sql, "S49 keyset 分页形态"
+    assert params[-1] == 500 and "ORDER BY completed_at, id" in sql, \
+        "Issue #4355 复合游标分页形态（排序与联合索引列序一致）"
+    assert ("completed_at = ?" in sql and "id > ?" in sql), \
+        "runtime 分支游标必须是 (completed_at, id) 二元组（防回退为单 id 游标=PRIMARY 区间扫描）"
     assert "result_text" not in sql, "阶段 1 不得拉大字段（P1 两分支同语义）"
     if len(phase1) == 2:
-        assert phase1[1][1][-2] == "t-rt", "第二页游标=首页末行 id（keyset 语义）"
+        assert phase1[1][1][-2] == "t-rt", "第二页游标=首页末行 id（keyset 次级键）"
     in_q = [p for (sql, p) in fake.executed if "id IN" in sql and "result_text" in sql]
     assert in_q == [("t-rt",)], "幸存者仍走 IN 回捞"
     assert [f["task_id"] for f in out] == ["t-rt"]
@@ -2342,8 +2353,8 @@ def test_s50_1_run_once_wires_detect_to_batch_insert():
         return 5
     with patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c: True), \
-         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None: [d1]), \
+         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
+         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: [d1]), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: [z1]), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "insert_findings_batch", _batch), \
@@ -2396,7 +2407,7 @@ def test_s51_1_known_set_shared_within_round():
     # 同一集合对象（原两检测各自全表拉同一集合=轮内双拉的封口）
     seen = []
 
-    def _broken(cutoff, known=None):
+    def _broken(cutoff, known=None, **k):
         seen.append(("broken", id(known), known))
         return []
 
@@ -2413,7 +2424,7 @@ def test_s51_1_known_set_shared_within_round():
          patch.object(patrol_mod, "detect_zombies", _zombies), \
          patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c: True), \
+         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
          patch.object(patrol_mod, "insert_findings_batch", lambda fs, chunk=500: 0), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0):
         patrol_mod.run_patrol_once()
