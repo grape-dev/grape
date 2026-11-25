@@ -112,9 +112,15 @@ def _messages_write_db():
     conn = None
     try:
         from src.kernel import db_registry
-        if db_registry.current_domain() == "runtime" and not db_registry.uses_own_dsn("runtime"):
+        # 判据只看拓扑，不看进程域：`task_messages` 与进程主库同文件（runtime 域不独占 DSN）
+        # 时，主连接被全局 `db_lock` 串行化，出锁后并发写必须各自持连。原判据按进程域
+        # （current_domain 等于 runtime）判定，在非 runtime 进程/测试环境下会回落共享主连接，
+        # 四个线程在同一条连接上交织隐式事务 → `cannot start a transaction within a
+        # transaction` / `bad parameter or other API misuse`，重试把已插入的消息再插一遍
+        # （实测 4×10 条落成 41~45 行、seq 出现重复内容）。
+        if not db_registry.uses_own_dsn("runtime"):
             from src.kernel import session_manager
-            conn = session_manager.new_sqlite_connection()
+            conn = session_manager.new_sqlite_connection()  # MySQL 后端返回 None
     except Exception as _e:  # noqa: BLE001 - 连接探测失败回落 _rt_db（旧语义零回归）
         log.debug(f"messages write conn probe failed: {_e}")
         conn = None

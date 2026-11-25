@@ -195,6 +195,23 @@ def test_report_messages_source_has_no_global_db_lock():
     assert "_messages_write_db" in src
 
 
+def test_messages_write_conn_follows_topology_not_process_domain():
+    """单库 SQLite 拓扑下每个线程必须各持一条连接：判据只看拓扑，不看进程域。
+
+    回归（基线前进后 4×10 并发用例稳定复现）：原判据 `current_domain() == "runtime"`
+    在非 runtime 进程/测试环境回落**共享主连接**，四个线程在同一条连接上交织隐式事务 →
+    `cannot start a transaction within a transaction` / `bad parameter or other API usage`，
+    重试把已插入的消息再插一遍（40 条落成 41~45 行、同内容重复）。连接选择改按
+    `uses_own_dsn("runtime")` 拓扑判定后，每线程 new_sqlite_connection() 独立事务，用例稳定绿。
+    """
+    from src.domains.runtime.engine import service
+
+    src = inspect.getsource(service._messages_write_db)
+    assert "current_domain()" not in src, "落库连接判据不得依赖进程域，应按拓扑（uses_own_dsn）"
+    assert 'uses_own_dsn("runtime")' in src
+    assert "new_sqlite_connection()" in src
+
+
 def test_report_messages_skips_legacy_column_write():
     """report_messages 后旧 agent_logs 不变、子表有新行。"""
     from src.domains.runtime.engine import service
