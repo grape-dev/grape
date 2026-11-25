@@ -126,6 +126,25 @@ for role in $ROLES; do
     fi
 done
 
+# ── 2.5 worker 看门狗（Issue #4438：探活宽限/指数退避/熔断告警，仓库受控）────────
+# 生产事故复盘（master-004，47min 37 次自激重启 / 18,267 次 502）后，watchdog 脚本
+# 与 unit 纳入仓库受控；本段幂等覆盖 /usr/local/bin 的线上旧版（版本切换期不双源）。
+if [ -f "$REPO/deploy/systemd/grape-worker-watchdog.sh" ]; then
+    run "install -m 755 '$REPO/deploy/systemd/grape-worker-watchdog.sh' '/usr/local/bin/grape-worker-watchdog.sh'"
+    if [ -f "$REPO/deploy/systemd/grape-worker-watchdog.service" ]; then
+        run "install -m 644 '$REPO/deploy/systemd/grape-worker-watchdog.service' '$UNIT_DIR/grape-worker-watchdog.service'"
+        run "systemctl daemon-reload"
+        run "systemctl enable grape-worker-watchdog.service"
+        # restart 对已停单元等同 start：重跑本脚本即可把在跑的旧版换成本仓库版本
+        run "systemctl restart grape-worker-watchdog.service"
+        say "watchdog → /usr/local/bin/grape-worker-watchdog.sh + grape-worker-watchdog.service (Issue #4438)"
+    else
+        echo "WARN: 缺少 $REPO/deploy/systemd/grape-worker-watchdog.service，只更新脚本不动 unit" >&2
+    fi
+else
+    echo "WARN: 缺少 $REPO/deploy/systemd/grape-worker-watchdog.sh，跳过看门狗安装" >&2
+fi
+
 # ── 3. 停掉 nohup 遗留进程（否则会和 Restart=always 抢同一端口）──────────────
 stop_nohup() {
     local stopped=0 role f pid port unit_pid
