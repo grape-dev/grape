@@ -1087,9 +1087,9 @@ def _write_issue_status(c, issue_id: int, ns: str, revert_to_review: bool) -> No
         (ns, ns, ns, ns, issue_id)
     )
 
-@router.put("/{issue_id}/status", operation_id="issues_status", summary="Update issue status", description="Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.")
+@router.put("/{issue_id}/status", operation_id="issues_status", summary="Update issue status", description="Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled/failed flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.")
 def change_issue_status(issue_id: int, body: _IssueStatusBody, user: dict = Depends(require_no_session_token)):
-    """Issue 状态迁移（active/processing/awaiting_input/pending_review/completed/cancelled 流转规则）。
+    """Issue 状态迁移（active/processing/awaiting_input/pending_review/completed/cancelled/failed 流转规则）。
 
     user_only：状态是**需求中心视角（用户可读）**，且 awaiting_input/completed/cancelled 允许用户直接
     设置（高优先级覆盖）；若放行 tk_ 会话 token，Agent 执行期可随意改状态，与 pipeline 驱动的 stage
@@ -1501,9 +1501,9 @@ async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_to
 
     return cancel_issue_core(issue_id, user_id=user["id"])
 
-@router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled issue", description="Resumes a cancelled requirement from its pre-cancel stage.")
+@router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled or failed issue", description="Resumes a cancelled or failed requirement from its last completed stage.")
 async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
-    """恢复已取消的需求：回到取消前 stage 继续流转。"""
+    """恢复已取消或失败的需求：回到最后完成节点继续流转（Issue #4238 放开 failed）。"""
     from src.api.session_store import get_issue_stage
     from src.kernel.session_manager import db, db_lock
     with db_lock:
@@ -1514,14 +1514,15 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         if not row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
         status, repo_key, issue_number = row[0], row[1], row[2]
-        if status != 'cancelled':
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消需求可恢复"})
+        if status not in ('cancelled', 'failed'):
+            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消或失败的需求可恢复"})
         # Issue #1741：同一 repo_key+issue_number 多行全量幂等恢复（只改状态，不插入新卡，
         # 避免恢复后产生重复卡片）。
+        # Issue #4238：failed 与 cancelled 同走恢复入口，恢复后回到 processing 并重派。
         if repo_key and issue_number:
             c.execute(
                 "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status='cancelled'",
+                "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
                 (repo_key, issue_number))
         else:
             c.execute(
@@ -2727,7 +2728,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     _st_list = [x.strip() for x in (statuses or "").split(",") if x.strip()]
     if _st_list:
         _allowed = {"active", "processing", "awaiting_input",
-                    "pending_review", "completed", "cancelled", "timeout_failed"}
+                    "pending_review", "completed", "cancelled", "failed", "timeout_failed"}
         _st_ok = [x for x in _st_list if x in _allowed]
     else:
         _st_ok = []
@@ -3075,13 +3076,13 @@ def list_repo_issues(owner: str, repo: str,
     # Issue #926：多状态服务端过滤（白名单校验，防注入）
     statuses_set = set()
     if statuses:
-        _allowed = {"active", "processing", "awaiting_input", "pending_review", "completed", "cancelled"}
+        _allowed = {"active", "processing", "awaiting_input", "pending_review", "completed", "cancelled", "failed"}
         statuses_set = {s.strip() for s in statuses.split(",") if s.strip()} & _allowed
         if not statuses_set:
             # Issue #926：全部为白名单外值时与 status 参数 pattern 校验（400）口径一致，
             # 显式拒绝而非静默退化为无过滤
             raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "statuses 参数不含任何合法状态值（active/processing/awaiting_input/pending_review/completed/cancelled）"})
+                "code": 400, "message": "statuses 参数不含任何合法状态值（active/processing/awaiting_input/pending_review/completed/cancelled/failed）"})
         clauses.append(f"status IN ({','.join('?' * len(statuses_set))})")
         params.extend(sorted(statuses_set))
     # Issue #926：q 搜索（标题/编号子串，大小写不敏感）
