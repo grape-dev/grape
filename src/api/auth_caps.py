@@ -11,7 +11,12 @@
 - repo_session     : 可调用 session-only 端点（git-repo 代理 / workspace / git-credential），
                      并应接受 repo 域校验。worker 会话与接管会话都有。
 - agent_self       : 可调用"agent 自证"端点（tasks/current、self-complete、awaiting-input、
-                     pending-review/review-pass、session-bound scene）。仅 worker 会话有。
+                     pending-review、session-bound scene）。仅 worker 会话有。
+- review_decide    : 可调用"审核决策"端点（review-pass / review-reject）。worker 会话与接管会话
+                     都有——Issue #4359：本地 qa 用 tko_ 接手审批卡点后要能真实落 review 状态，
+                     但该能力**只覆盖这两个端点**，其余 agent_self 端点（pending-review /
+                     awaiting-input）仍只认 tk_。新增/收紧 review 端点时必须改这里，不得再按
+                     auth_type 字面量判定。
 - user_scope       : 可调用"人"才能做的账户/平台管理端点（user_only）。API Key / JWT / internal 有。
 - interactive_only : 必须是交互登录（JWT）。改密码、换邮箱等。
 
@@ -34,23 +39,25 @@ INTERNAL: Final[str] = "internal"            # 平台内部调用（autopilot �
 # ---- 能力位 ----
 REPO_SESSION: Final[str] = "repo_session"
 AGENT_SELF: Final[str] = "agent_self"
+REVIEW_DECIDE: Final[str] = "review_decide"
 USER_SCOPE: Final[str] = "user_scope"
 INTERACTIVE_ONLY: Final[str] = "interactive_only"
 
 _DENY: Final[dict[str, bool]] = {
     REPO_SESSION: False,
     AGENT_SELF: False,
+    REVIEW_DECIDE: False,
     USER_SCOPE: False,
     INTERACTIVE_ONLY: False,
 }
 
 #: 能力矩阵（唯一事实源）。改这里必须同步 tests/test_auth_caps.py。
 CAPABILITIES: Final[dict[str, dict[str, bool]]] = {
-    SESSION_TOKEN: {REPO_SESSION: True,  AGENT_SELF: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False},
-    TAKEOVER:      {REPO_SESSION: True,  AGENT_SELF: False, USER_SCOPE: False, INTERACTIVE_ONLY: False},
-    API_KEY:       {REPO_SESSION: False, AGENT_SELF: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
-    JWT:           {REPO_SESSION: False, AGENT_SELF: False, USER_SCOPE: True,  INTERACTIVE_ONLY: True},
-    INTERNAL:      {REPO_SESSION: False, AGENT_SELF: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
+    SESSION_TOKEN: {REPO_SESSION: True,  AGENT_SELF: True,  REVIEW_DECIDE: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False},
+    TAKEOVER:      {REPO_SESSION: True,  AGENT_SELF: False, REVIEW_DECIDE: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False},
+    API_KEY:       {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
+    JWT:           {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: True},
+    INTERNAL:      {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
 }
 
 _warned: set[str] = set()
@@ -105,6 +112,8 @@ def _resolve_user():
 _MESSAGES: Final[dict[str, str]] = {
     USER_SCOPE: "Session token not allowed on this endpoint (account/platform management)",
     AGENT_SELF: "This endpoint is for the executing agent session only",
+    REVIEW_DECIDE: ("This endpoint is for review decisions: worker session (tk_) "
+                    "or takeover session (tko_)"),
     REPO_SESSION: "This endpoint requires a repo-scoped session credential",
     INTERACTIVE_ONLY: ("This endpoint requires interactive login (JWT). "
                        "API keys and session tokens are not allowed."),
