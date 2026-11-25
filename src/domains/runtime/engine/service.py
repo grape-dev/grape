@@ -3151,18 +3151,82 @@ def _claim_priority_gate(cursor, task_id: str, runtime_id: int) -> tuple[bool, s
 
 
 
-def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_event_seq=None) -> dict | None:
+def _takeover_placeholder_row(cursor, task_id: str) -> dict | None:
+    """读取 takeover placeholder 行（非 placeholder 返回 None）。"""
+    from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE
+    try:
+        cursor.execute(
+            "SELECT id, status, event_type, created_at, repo_key, issue_id, "
+            "agent_type, event_seq, runtime_id, pool_engine_ids, result_text "
+            "FROM agent_tasks WHERE id=? AND event_type=?",
+            (task_id, PLACEHOLDER_EVENT_TYPE))
+        row = cursor.fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    cols = [d[0] for d in (cursor.description or [])]
+    return dict(zip(cols, row))
+
+
+def _current_stage_for_claim(repo_key: str, issue_id) -> str:
+    try:
+        from src.api.session_store import get_issue_stage
+        st = get_issue_stage(repo_key, issue_id) or {}
+        return str(st.get("stage") or "")
+    except Exception as _se:
+        log.warning(f"claim_by_tag: read issue stage failed {repo_key}/{issue_id}: {_se}")
+        return ""
+
+
+def _takeover_placeholder_gate(cursor, task_id: str, allow_queue: bool) -> tuple[bool, str]:
+    """claim 前 placeholder 校验（stage/窗口/单通道）；非 placeholder 恒放行。"""
+    if not allow_queue:
+        return True, ""
+    row = _takeover_placeholder_row(cursor, task_id)
+    if not row:
+        return True, ""
+    from src.domains.runtime.engine.takeover_window import placeholder_claimable
+    stage = _current_stage_for_claim(row.get("repo_key") or "", row.get("issue_id") or "")
+    ok, why = placeholder_claimable(
+        row, allow_queue=True, current_stage=stage, cancel_expired=False)
+    if not ok and why == "window_passed":
+        # 同一事务内清理过期占位，避免跨连接 commit 打断认领事务。
+        from src.domains.runtime.engine.takeover_window import (
+            PLACEHOLDER_EVENT_TYPE, WINDOW_PASSED_REASON,
+        )
+        cursor.execute(
+            "UPDATE agent_tasks SET status='cancelled', result_text=?, completed_at=? "
+            "WHERE id=? AND status='queued' AND event_type=?",
+            (WINDOW_PASSED_REASON, datetime.now(timezone.utc).isoformat(),
+             task_id, PLACEHOLDER_EVENT_TYPE))
+    return ok, why
+
+
+def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_event_seq=None,
+                 allow_queue: bool = False) -> dict | None:
     """按标签认领任务 + scope 隔离（event-dispatch-redesign-v2.md §2.4）
 
     scope=global → 可认领所有仓库的 queued 任务
     scope=repo   → 只认领 owner_id 对应仓库的 queued 任务
     scope=user   → 只认领该用户创建的任务
 
+    Issue #4360：``allow_queue=True``（默认关）额外纳入绑定本机的 takeover
+    placeholder（当前 stage queued 节点），并在认领前校验 stage/窗口/单通道；
+    默认 False 时 placeholder 对 claim_by_tag 不可见（SQL 显式排除）。
+
     Issue #3927（审查 R5）：同 claim，lock_owner 归因 db_lock 慢等待的持有方。
     """
     from src.kernel.lock_instrument import lock_owner
+    from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE
     with lock_owner("claim_by_tag"), db_lock:
         c = _rt_db.cursor()
+        # 旧库/测试独立 schema 可能没有 event_type 列：缺列时无从排除，保持原 SQL。
+        _has_event_type = "event_type" in _table_columns("agent_tasks")
+        _ph_guard_t = "" if (allow_queue or not _has_event_type) else (
+            f" AND COALESCE(t.event_type,'') <> '{PLACEHOLDER_EVENT_TYPE}'")
+        _ph_guard = "" if (allow_queue or not _has_event_type) else (
+            f" AND COALESCE(event_type,'') <> '{PLACEHOLDER_EVENT_TYPE}'")
         try:
             # Issue #3928：runtime 级熔断 / 后端不可用 → 不参与认领（冷却后半开）。
             _cooldown_gate_passed = False
@@ -3276,7 +3340,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 params.append(f"github:{owner_id}")
                 sql = (
                     "SELECT t.id FROM agent_tasks t "
-                    f"WHERE { _tag_match} AND t.status='queued' AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?) "
+                    f"WHERE { _tag_match} AND t.status='queued'{_ph_guard_t} AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?) "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM agent_tasks a2 WHERE a2.status IN ('dispatched','running') AND ("
                     "    (t.issue_session_id != '' AND a2.issue_session_id = t.issue_session_id)"
@@ -3289,7 +3353,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 params.append(uid)
                 sql = (
                     "SELECT t.id FROM agent_tasks t "
-                    f"WHERE { _tag_match} AND t.status='queued' AND t.user_id=? "
+                    f"WHERE { _tag_match} AND t.status='queued'{_ph_guard_t} AND t.user_id=? "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM agent_tasks a2 WHERE a2.status IN ('dispatched','running') AND ("
                     "    (t.issue_session_id != '' AND a2.issue_session_id = t.issue_session_id)"
@@ -3299,7 +3363,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             else:
                 sql = (
                     "SELECT id FROM agent_tasks "
-                    f"WHERE {_tag_match_noprefix} AND status='queued' "
+                    f"WHERE {_tag_match_noprefix} AND status='queued'{_ph_guard} "
                     "AND NOT EXISTS ("
                     "  SELECT 1 FROM agent_tasks a2 WHERE a2.status IN ('dispatched','running') AND ("
                     "    (agent_tasks.issue_session_id != '' AND a2.issue_session_id = agent_tasks.issue_session_id)"
@@ -3380,6 +3444,12 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                     # 层级在角色②之后、名单④之前——顺序即语义）
                     if _selector_guard_blocks(c, task_id, runtime_id):
                         return None
+                    # Issue #4360：bound claim 同样受 placeholder stage/窗口/单通道校验。
+                    _ph_ok, _ph_why = _takeover_placeholder_gate(c, task_id, allow_queue)
+                    if not _ph_ok:
+                        log.info(f"claim_by_tag: bound placeholder {task_id} not claimable "
+                                 f"({_ph_why}), reject")
+                        return None
                     # Issue #4374 ⑦：磁盘容量守卫（bound fail-closed，不尝试其他任务）
                     if _disk_guard_blocks(c, task_id, runtime_id):
                         return None
@@ -3442,6 +3512,14 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                     except Exception:
                         pass
                 if not _skip:
+                    # Issue #4360：placeholder 接管校验（stage/窗口/单通道）。
+                    # 仅 allow_queue=True 时会命中；非 placeholder 恒放行。
+                    _ph_ok, _ph_why = _takeover_placeholder_gate(c, task_id, allow_queue)
+                    if not _ph_ok:
+                        log.info(f"claim_by_tag: placeholder {task_id} not claimable "
+                                 f"({_ph_why}), skip")
+                        _skip = True
+                if not _skip:
                     # === 健康分检查（Plugin 模式增强层，Issue #134 扩展）===
                     # 引擎健康分过低或连续失败过多时拒绝认领，避免低质量引擎抢任务后失败。
                     # Issue #259/seq#2310：force_refresh=True 现算，避免读 5min 前持久化的 0 分
@@ -3478,7 +3556,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                     # （上方 repo_key=? x3）同口径：tag 1 坑 + 仓库 3 坑 = 4 值。
                     c.execute(
                         f"SELECT t.id FROM agent_tasks t "
-                        f"WHERE {_tag_match} AND t.status='queued' AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?) "
+                        f"WHERE {_tag_match} AND t.status='queued'{_ph_guard_t} AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?) "
                         f"AND t.id NOT IN ({_tried_str}) "
                         f"AND NOT EXISTS ("
                         f"  SELECT 1 FROM agent_tasks a2 WHERE a2.status IN ('dispatched','running') AND ("
@@ -3490,7 +3568,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 elif scope == "user":
                     c.execute(
                         f"SELECT t.id FROM agent_tasks t "
-                        f"WHERE {_tag_match} AND t.status='queued' AND t.user_id=? "
+                        f"WHERE {_tag_match} AND t.status='queued'{_ph_guard_t} AND t.user_id=? "
                         f"AND t.id NOT IN ({_tried_str}) "
                         f"AND NOT EXISTS ("
                         f"  SELECT 1 FROM agent_tasks a2 WHERE a2.status IN ('dispatched','running') AND ("
@@ -3502,7 +3580,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 else:
                     c.execute(
                         f"SELECT id FROM agent_tasks "
-                        f"WHERE {_tag_match_noprefix} AND status='queued' "
+                        f"WHERE {_tag_match_noprefix} AND status='queued'{_ph_guard} "
                         f"AND id NOT IN ({_tried_str}) "
                         f"AND NOT EXISTS ("
                         f"  SELECT 1 FROM agent_tasks a2 WHERE a2.status IN ('dispatched','running') AND ("
@@ -5745,6 +5823,8 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
             skill_path=str(_next_node.get("skill_path") or ""),
             issue_number=issue_number, repository=repository,
             ref_seq=int(task.get("event_seq") or 0),
+            # Issue #4360：自动推进内部派发不启用 hold 窗口（仅显式 A2A 请求开启）。
+            allow_queue=False,
         )
     except Exception as e:
         log.warning(f"auto-advance dispatch failed issue={issue_id} seq={_seq}: {e}")

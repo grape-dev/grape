@@ -427,6 +427,10 @@ async def local_claimer_loop():
         _disabled_logged = False
         try:
             from src.domains.runtime.engine.service import claim_by_tag
+            # Issue #4360：placeholder 只由显式 allow_queue 请求创建，存在即代表
+            # 本机定向接管；故本机 claimer 始终允许认领 placeholder（远端 worker
+            # 仍用默认 allow_queue=False，placeholder 对其不可见）。
+            _allow_queue = True
             # 本循环跑在事件循环里：所有同步 DB 访问（引擎发现/满载查询/打标签/让位判定
             # 与回滚）都必须进线程池，否则一条慢查询就把 loop 卡住 —— worker 心跳随之停发，
             # 引擎被判失联、健康分强制 0（py-spy 实证 MainThread 停在
@@ -441,7 +445,7 @@ async def local_claimer_loop():
                 if not claimed:
                     for tag in await asyncio.to_thread(_engine_tags, rid):
                         # 与远端 worker 完全相同的认领入口（含白名单/健康分/满载/守卫全套检查）
-                        task = await asyncio.to_thread(claim_by_tag, tag, rid)
+                        task = await asyncio.to_thread(claim_by_tag, tag, rid, allow_queue=_allow_queue)
                         if task:
                             claimed = task
                             break
