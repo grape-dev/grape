@@ -56,8 +56,6 @@ from src.api.issues_center import (  # noqa: F401
     _get_issue_parent,
     _get_issue_parent_id,
     _get_issue_subtask_mode,
-    _is_synthetic_ident,
-    _stage_for_new_card,
     _get_issue_title,
     _get_task_issue_info,
     _get_user_id_by_gitcode,
@@ -70,6 +68,7 @@ from src.api.issues_center import (  # noqa: F401
     _require_session_repo_token,
     _resolve_user_chat_bot,
     _run_notify,
+    _stage_for_new_card,
     cancel_issue_task,
     close_issue_tasks,
     confirm_issue_done,
@@ -107,15 +106,16 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
         owner = split_owner_repo(repo_key)[0] or ""
     except Exception:
         owner = ""
-    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee
-    if not assignee:
-        try:
-            from src.api.session_store import get_issue_stage
-            _st = get_issue_stage(repo_key, f"#{issue_number}")
-            if _st and _st.get("assignee"):
-                assignee = _st["assignee"]
-        except Exception:
-            pass
+    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee。
+    # Issue #4354：同一次查询结果供建档 stage 复用（锁外取好），避免 db_lock 内再查一次。
+    _stage_info = None
+    try:
+        from src.api.session_store import get_issue_stage
+        _stage_info = get_issue_stage(repo_key, f"#{issue_number}")
+    except Exception:
+        _stage_info = None
+    if not assignee and _stage_info and _stage_info.get("assignee"):
+        assignee = _stage_info["assignee"]
     # Issue #178: assignee 仍为空 → 使用 webhook 操作用户（sender），最后降级 owner
     if not assignee:
         if sender:
@@ -196,7 +196,8 @@ def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
                 "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
                 "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?)",
                 (user_id, target, repo_key, issue_number, title, description,
-                 _stage_for_new_card(repo_key, issue_number),
+                 _stage_for_new_card(repo_key, issue_number,
+                                     str((_stage_info or {}).get("stage") or "").strip()),
                  _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
                  sender.strip() or _get_gitcode_user_by_user_id(user_id or 0))
             )

@@ -32,7 +32,45 @@ STRING_IDENT_PROVIDERS = ("gitee",)
 SYNTHETIC_CARD_PREFIX = "autopilot-"
 
 # Issue #4065：订阅伪 id（`pr_123`、`#pr_123_scene_id`）永不对应真实 Issue，也永不对应卡片。
-PSEUDO_IDENT_PREFIXES = ("pr_", "pr-")
+# Issue #4354：补 `pr:` 前缀（#3055 迁移把 0 号行改写成 `pr:<id>` 的旧形态）。
+PSEUDO_IDENT_PREFIXES = ("pr_", "pr-", "pr:")
+
+# Issue #4354：任务中心卡片建档 stage 口径的单一来源（建档三处 + 迁移 + /mine 出口共用）：
+# 合成卡（`0`/空 ident、`pr_*` 伪 id）不是真实需求，固定 `synthetic/pr`；真实卡缺省
+# `vod`，与 `issue.stage` 列 DEFAULT 'vod' 及 /mine 出口空值归一值一致。
+SYNTHETIC_CARD_STAGE = "synthetic/pr"
+DEFAULT_CARD_STAGE = "vod"
+
+
+def _card_ident_text(value, ident=None) -> str:
+    raw = ident if ident is not None else value
+    return str(raw if raw is not None else "").strip().lstrip("#").strip()
+
+
+def is_synthetic_card_ident(value, ident=None) -> bool:
+    """是否为合成任务卡 ident（`0` / 空 / `pr_`/`pr-`/`pr:` 前缀）。"""
+    text = _card_ident_text(value, ident)
+    if text in ("", "0"):
+        return True
+    return text.lower().startswith(PSEUDO_IDENT_PREFIXES)
+
+
+def synthetic_card_kind(value, ident=None) -> str:
+    """合成卡细分：`pr_*` 伪 id → `pr_subscription`；0 号 assignee 卡 → `assignee_subscription`。"""
+    text = _card_ident_text(value, ident).lower()
+    if text.startswith(PSEUDO_IDENT_PREFIXES):
+        return "pr_subscription"
+    if text in ("", "0"):
+        return "assignee_subscription"
+    return ""
+
+
+def card_stage_for_new_issue(value, current_stage: str = "") -> str:
+    """新卡落库 stage：合成卡固定 `synthetic/pr`；真实卡沿用当前阶段，缺省 `vod`。"""
+    if is_synthetic_card_ident(value):
+        return SYNTHETIC_CARD_STAGE
+    current = str(current_stage or "").strip()
+    return current or DEFAULT_CARD_STAGE
 
 # Issue #3908：autopilot 任务不使用 events 表，agent_tasks.event_seq 用高位命名空间
 # （900_000_000 + autopilot_executions.id）隔离。判据下沉 kernel 单点，scheduler 与

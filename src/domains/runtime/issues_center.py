@@ -28,7 +28,9 @@ from src.api.deps import get_current_user_or_api_key
 
 from src.kernel.time_utils import normalize_event_time
 
-from src.kernel.issue_ident import is_actionable_issue_number, native_issue_number
+from src.kernel.issue_ident import (SYNTHETIC_CARD_STAGE, card_stage_for_new_issue,
+                                  is_actionable_issue_number, is_synthetic_card_ident,
+                                  native_issue_number, synthetic_card_kind)
 
 from src.kernel.config import log, WORKSPACE_DIR
 
@@ -300,46 +302,33 @@ def _get_gitcode_user_by_user_id(user_id) -> str:
         log.warning(f"_get_gitcode_user_by_user_id({uid}) failed: {e}")
         return ""
 
-# Issue #4354：assignee/PR 订阅合成卡口径——`issue_number=0`（numeric 列落 0 的合成
-# ident）与 `pr_<N>_<uuid>` 伪 id 都不是真实需求。建档与 /mine 出口共用同一判定，
-# 避免两处口径漂移（Spec 决策：抽公共判定）。
-_SYNTHETIC_STAGE = "synthetic/pr"
+# Issue #4354：assignee/PR 订阅合成卡口径——判定与 stage 取值下沉 kernel.issue_ident
+# 单一来源（`is_synthetic_card_ident` / `card_stage_for_new_issue`），issues_center、
+# routes.tasks、runtime.public 与迁移共用，避免三处各写一份。
+_SYNTHETIC_STAGE = SYNTHETIC_CARD_STAGE
+_is_synthetic_ident = is_synthetic_card_ident
+_synthetic_kind = synthetic_card_kind
 
 
-def _is_synthetic_ident(issue_number, ident=None) -> bool:
-    """是否为合成任务卡 ident（`0` / 空 / `pr_`/`pr-` 前缀）。"""
-    raw = ident if ident is not None else issue_number
-    text = str(raw if raw is not None else "").strip().lstrip("#").strip()
-    if text in ("", "0"):
-        return True
-    return text.lower().startswith(("pr_", "pr-", "pr:"))
-
-
-def _synthetic_kind(issue_number, ident=None) -> str:
-    """合成卡细分：PR 订阅卡返回 `pr_subscription`，其余合成键返回空串。"""
-    raw = ident if ident is not None else issue_number
-    text = str(raw if raw is not None else "").strip().lstrip("#").strip().lower()
-    return "pr_subscription" if text.startswith(("pr_", "pr-", "pr:")) else ""
-
-
-def _stage_for_new_card(repo_key: str, issue_number) -> str:
+def _stage_for_new_card(repo_key: str, issue_number, current_stage: str | None = None) -> str:
     """新卡落库 stage：合成卡固定 `synthetic/pr`，真实卡沿用当前阶段、缺省 `vod`。
 
     Issue #4354：原 INSERT 列清单不含 stage，列无有效默认值 → NULL，随后 /mine 出口
-    逐行归一告警；显式写入消除根因。真实卡缺省 `vod` 与列 DEFAULT 及 /mine 归一口径
-    对齐（#4356 基线）。
+    逐行归一告警；显式写入消除根因。缺省沿用 `vod`（与 `issue.stage` 列默认值、
+    #2111 出口归一值一致）；调用方已在锁外取到当前阶段时传 `current_stage` 复用，
+    避免在 `db_lock` 内新增一次 `get_issue_stage` 查询。
     """
     if _is_synthetic_ident(issue_number):
         return _SYNTHETIC_STAGE
-    try:
-        from src.api.session_store import get_issue_stage
-        _st = get_issue_stage(repo_key, f"#{issue_number}") or {}
-        _cur = str(_st.get("stage") or "").strip()
-        if _cur:
-            return _cur
-    except Exception as _e:  # noqa: BLE001 - 阶段解析失败不阻断建档
-        log.debug(f"_stage_for_new_card: stage lookup skipped ({repo_key}#{issue_number}): {_e}")
-    return "vod"
+    if current_stage is None:
+        try:
+            from src.api.session_store import get_issue_stage
+            _st = get_issue_stage(repo_key, f"#{issue_number}") or {}
+            current_stage = str(_st.get("stage") or "").strip()
+        except Exception as _e:  # noqa: BLE001 - 阶段解析失败不阻断建档
+            log.debug(f"_stage_for_new_card: stage lookup skipped ({repo_key}#{issue_number}): {_e}")
+            current_stage = ""
+    return card_stage_for_new_issue(issue_number, current_stage)
 
 
 def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue_number: int,
@@ -349,6 +338,8 @@ def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue
     2026-10-06：按 (repo_key, issue_number) 去重复用（任何状态），避免 awaiting/completed 卡导致 notify 另建新卡；
     复用卡时同步 assignee/user_id。
     """
+    # 锁外先取 stage（remote 拓扑下 get_issue_stage 是一次 HTTP hop，不进 db_lock 临界区）。
+    _new_stage = _stage_for_new_card(repo_key, issue_number)
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
@@ -378,7 +369,7 @@ def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue
             "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, created_by) "
             "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?)",
             (user_id, assignee, repo_key, issue_number, title, task_description,
-             _stage_for_new_card(repo_key, issue_number),
+             _new_stage,
              _get_issue_subtask_mode(repo_key, issue_number), _get_issue_parent(repo_key, issue_number),
              _get_issue_parent_id(repo_key, issue_number), _cb or (assignee or ""))
         )
@@ -499,15 +490,16 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
         owner = split_owner_repo(repo_key)[0] or ""
     except Exception:
         owner = ""
-    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee
-    if not assignee:
-        try:
-            from src.api.session_store import get_issue_stage
-            _st = get_issue_stage(repo_key, f"#{issue_number}")
-            if _st and _st.get("assignee"):
-                assignee = _st["assignee"]
-        except Exception:
-            pass
+    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee。
+    # Issue #4354：同一次查询结果供建档 stage 复用（锁外取好），避免 db_lock 内再查一次。
+    _stage_info = None
+    try:
+        from src.api.session_store import get_issue_stage
+        _stage_info = get_issue_stage(repo_key, f"#{issue_number}")
+    except Exception:
+        _stage_info = None
+    if not assignee and _stage_info and _stage_info.get("assignee"):
+        assignee = _stage_info["assignee"]
     # Issue #178: assignee 仍为空 → 使用 webhook 操作用户（sender），最后降级 owner
     if not assignee:
         if sender:
@@ -623,7 +615,8 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                 "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
                 "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?)",
                 (user_id, target, repo_key, issue_number, title, description,
-                 _stage_for_new_card(repo_key, issue_number),
+                 _stage_for_new_card(repo_key, issue_number,
+                                     str((_stage_info or {}).get("stage") or "").strip()),
                  _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
                  _created_by_insert)
             )

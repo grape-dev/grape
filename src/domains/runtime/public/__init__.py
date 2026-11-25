@@ -26,6 +26,7 @@ except ImportError:  # pragma: no cover - worker 无 web 框架
     Request = Any  # type: ignore[assignment,misc]
 
 from src.kernel import db_registry
+from src.kernel.issue_ident import card_stage_for_new_issue
 
 
 def _rows(cur) -> list[dict[str, Any]]:
@@ -4925,8 +4926,9 @@ def ensure_issue_card(repo_key: str, issue_number, assignee: str = "",
     except Exception as exc:  # noqa: BLE001 - 身份解析失败按 "无绑定用户" 处理（原 COALESCE 语义）
         log.warning(f"ensure_issue_card: user_id lookup failed ({assignee}): {exc}")
         _uid = 0
-    _ident = str(issue_number if issue_number is not None else "").strip().lstrip("#").lower()
-    _stage = "synthetic/pr" if (_ident in ("", "0") or _ident.startswith(("pr_", "pr-", "pr:"))) else "issue"
+    # Issue #4354：合成判定与 stage 取值走 kernel.issue_ident 单一来源（与建档
+    # issues_center / routes.tasks 及迁移同源），此处不再内联复制判定。
+    _stage = card_stage_for_new_issue(issue_number)
     try:
         exec_any("issue_card_ensure_insert_plain", (_uid, assignee, repo_key, issue_number, _stage, assignee))
         return True
