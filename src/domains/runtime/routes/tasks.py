@@ -612,14 +612,20 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
 
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT id, repo_key, status, self_reported, agent_type, issue_id "
+        c.execute("SELECT id, repo_key, status, self_reported, agent_type, issue_id, "
+                  "skill, prompt, result_text, env_extra, runtime_id "
                   "FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
     _repo, _status, _self_reported = row[1], row[2], row[3] or 0
+    # Issue #4362：闸门需完整 task（source=deploy_evidence 校验依赖
+    # skill/prompt/result_text/env_extra/runtime_id，不能只喂 id/repo/status）
     _gate_task = {"id": task_id, "repo_key": _repo, "status": _status,
-                  "agent_type": row[4] or "", "issue_id": row[5] or ""}
+                  "agent_type": row[4] or "", "issue_id": row[5] or "",
+                  "skill": row[6] or "", "prompt": row[7] or "",
+                  "result_text": row[8] or "", "env_extra": row[9] or "",
+                  "runtime_id": row[10] or 0}
 
     if user.get("auth_type") == "session_token":
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:
@@ -776,19 +782,9 @@ class TaskClarifyBody(BaseModel):
     message: str = ""
 
 
-def _require_repo_access(user: dict, repo_key: str):
-    """校验调用方可访问指定仓库（防 IDOR，Issue #113 审查修复）。
-
-    - 用户级（JWT / API Key）：repo_key 必须在该用户托管仓库（get_managed_repos）内
-    - 会话 token（tk_）：repo_key 必须匹配 token 作用域（session_key 对应仓库）
-    """
-    from src.kernel.repo_key import repo_key_casefold
-    if user.get("auth_type") == "session_token":
-        if not user.get("repo_key") or repo_key_casefold(user.get("repo_key")) != repo_key_casefold(repo_key):
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该仓库任务（作用域不匹配）"})
-        return
-    from src.domains.mgmt import public as _user_db
-    _managed = {repo_key_casefold(r.get("repo_key")) for r in _user_db.get_managed_repos(user.get("id") or 0)}
-    if repo_key_casefold(repo_key) not in _managed:
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该仓库任务"})
+# 仓库作用域校验实现已抽到 runtime.routes.repo_access（runs 反查端点共用，
+# 避免跨模块私有导入）；此处保留旧符号名，兼容既有调用与测试 monkeypatch。
+from src.domains.runtime.routes.repo_access import (  # noqa: E402
+    require_repo_access as _require_repo_access,
+)
 

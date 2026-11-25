@@ -154,14 +154,18 @@ def _check_health(url: str) -> Optional[bool]:
         return None
 
 
-def check_deploy_evidence(task: dict) -> dict:
+def check_deploy_evidence(task: dict, by_source: bool = False) -> dict:
     """部署类任务收口证据校验（幂等、只读、永不抛错）。
 
     入参 task：agent_tasks 行 dict，至少含 skill/prompt/result_text/env_extra/runtime_id；
     可选 instruction（autopilot 指令文本）。
 
+    ``by_source=True``：调用方（节点 artifacts 声明 source=deploy_evidence）已把该项
+    显式声明为部署证据，**跳过 is_deploy_task(skill/prompt) 角色硬编码判定**直接校验
+    版本/健康维度（Issue #4362 QA S1）。默认 False 保持既有收口侧行为不变。
+
     返回：
-      checked    - 是否为部署类任务（False = 跳过，调用方按原逻辑收口）
+      checked    - 是否执行了证据校验（False = 跳过，调用方按原逻辑收口）
       passed     - 是否通过证据校验（True = 可 success；False = 应转 failed）
       reason     - 结果说明（失败时含 evidence 详情）
       version_ok - 版本指纹：None=无显式预期或信息不足跳过 / True / False
@@ -172,7 +176,8 @@ def check_deploy_evidence(task: dict) -> dict:
         skill = task.get("skill") or ""
         prompt = task.get("prompt") or ""
         result_text = task.get("result_text") or ""
-        if not is_deploy_task(skill, prompt, result_text, task.get("instruction") or ""):
+        if not by_source and not is_deploy_task(
+                skill, prompt, result_text, task.get("instruction") or ""):
             return {"checked": False, "passed": True, "reason": "非部署类任务，跳过 evidence 校验",
                     "version_ok": None, "health_ok": None,
                     "expected_version": "", "actual_version": "",
