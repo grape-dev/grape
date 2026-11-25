@@ -11,6 +11,7 @@
 """
 from src.kernel.user_ids import has_user_id
 import urllib.parse
+import datetime as _dt
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any
@@ -1348,11 +1349,22 @@ _MILESTONE_FETCH_MAX_PAGES = 21
 _MILESTONE_SCAN_MAX_PAGES = 10
 
 
-def _fetch_gitcode_milestones(owner: str, repo: str, user: dict, p: str, want=None):
-    """Issue #1005：分页取全量里程碑（用于 milestone_id 的 id/number 解析）。
+def _fetch_gitcode_milestones(owner: str, repo: str, user: dict, p: str, want=None,
+                              want_id: bool = False):
+    """Issue #1005：分页取里程碑（milestone_id 解析 / #2996 回填与读回）。
 
-    ``want`` 给定时（issues update 的解析路径）：一旦本页出现匹配的 id/number 就停止翻页，
-    把常见情形的上游往返从「整表 6~10 次」降到 1~2 次（Issue #1076 复审的延迟尖峰）。
+    ``want`` 给定时一旦本页出现匹配项就停止翻页，把常见情形的上游往返从
+    「整表 6~10 次」降到 1~2 次（Issue #1076 复审的延迟尖峰）。匹配口径由
+    ``want_id`` 显式选择，两处调用方语义不同，不做隐式合并：
+
+    - ``want_id=True``（#1005 issues update 解析路径）：id 优先、number 兜底，
+      与 `_resolve_gitcode_milestone` 同口径——该路径的入参是 `milestone_id`
+      （默认取上游 `id`，小整数），只比 number 会永不命中并扫满全量页。
+    - ``want_id=False``（#2996 回填/读回路径，默认）：只比 number——该路径入参
+      是 URL 里的 `number`，id 回退会把 id==number 碰撞的无关里程碑提前带回，
+      因此 #2996 的 seam 明确收敛为 number-only（代价：仅当目标不在首屏时需要
+      多翻页，但该路径本就以「精确定位」为先）。
+
     未命中时仍按空页/重复页扫到底，保证「不存在」判定不被短页欺骗。
     """
     items = []
@@ -1370,11 +1382,11 @@ def _fetch_gitcode_milestones(owner: str, repo: str, user: dict, p: str, want=No
             break
         prev_page = data
         items.extend(_normalize_milestone_states(data))
-        if want is not None and _resolve_gitcode_milestone(items, want) is not None:
+        if want is not None and (
+                _milestone_by_number(items, want) is not None
+                or (want_id and _milestone_by_id(items, want) is not None)):
             break
     return items
-
-
 def _resolve_gitcode_milestone(milestones, milestone_id):
     """Issue #1005：milestone_id 取值口径 id 优先、number 兼容。"""
     try:
@@ -1445,6 +1457,223 @@ def _gitcode_milestone_number_exists(owner: str, repo: str, number: int,
 _DATE_ONLY_RE = _re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+def _same_milestone_number(a, b) -> bool:
+    try:
+        return int(a) == int(b)
+    except (TypeError, ValueError):
+        return False
+
+
+def _milestone_id_needs_canonicalization(item) -> bool:
+    """Issue #2908：create 响应 id 缺失或等于 number（GitCode 内部 id 漂移）时需回查 list。"""
+    if not isinstance(item, dict):
+        return False
+    _id = item.get("id")
+    _number = item.get("number")
+    if _id is None:
+        return True
+    return _number is not None and _same_milestone_number(_id, _number)
+
+
+def _canonicalize_created_milestone(owner: str, repo: str, data, user: dict, p: str):
+    """Issue #2908：create 的 id/number 与 list 对齐（上游 list 的 id 优先）。
+
+    GitCode POST 响应的 id 可能是里程碑 number 而非上游 id，直接透传会让
+    create/list 对同一里程碑返回不同 id（如 create=1130213、list=5）。此处按
+    number 回查 milestones list 取上游 id；回查失败仅告警并回退 POST 响应（不影响
+    创建结果本身）。
+    """
+    out = _normalize_milestone_states(data)
+    if not _milestone_id_needs_canonicalization(out):
+        return out
+    _number = out.get("number")
+    if _number is None:
+        return out
+    try:
+        items = _fetch_gitcode_milestones(owner, repo, user, p)
+    except Exception as e:
+        log.warning(f"milestones create: canonicalize id via list failed: {e}")
+        return out
+    for item in items:
+        if isinstance(item, dict) and _same_milestone_number(item.get("number"), _number):
+            return item
+    return out
+
+
+# Issue #900：per_page 上限（超出钳制到该值而非 422，与 Spec「大 per_page 不被 422」对齐）
+
+
+_DATE_HEAD_RE = _re.compile(r"^(\d{4}-\d{2}-\d{2})(?:[T ](.+))?$")
+
+
+def _milestone_due_on_invalid(provider: str, due: str) -> HTTPException:
+    """Issue #2996：due_on 非法格式的本地 400（替代 due[:10] 原样透传后上游泛化报错）。"""
+    return HTTPException(status_code=400, detail={
+        "code": 400,
+        "message": (f"'{provider}' 里程碑 due_on 格式非法：{due!r}。仅支持 'YYYY-MM-DD' "
+                    f"或 ISO8601 日期时间（如 \"2026-11-30\" / "
+                    f"\"2026-11-30T00:00:00Z\"，GitCode 取日期部分归一、不做时区换算）；不接受 "
+                    f"\"2026/11/30\" 等非 ISO 分隔格式或非法日历日期。")})
+
+
+def _validate_milestone_due_on(provider: str, due: str) -> str:
+    """校验 due_on 并返回 YYYY-MM-DD 日期部分；非法格式/非法日期 → 400。"""
+    m = _DATE_HEAD_RE.match(due)
+    if not m:
+        raise _milestone_due_on_invalid(provider, due)
+    date_part, time_part = m.group(1), m.group(2)
+    try:
+        _dt.date.fromisoformat(date_part)
+    except ValueError:
+        raise _milestone_due_on_invalid(provider, due)
+    if time_part:
+        try:
+            _dt.datetime.fromisoformat(due.replace("Z", "+00:00"))
+        except ValueError:
+            raise _milestone_due_on_invalid(provider, due)
+    return date_part
+
+
+def _milestone_by_number(milestones, number):
+    """Issue #2996：按 number 精确定位里程碑（number-only，不做 id 回退）。
+
+    回填/读回的入参是路径 `number`；上游 id 与 number 可能碰撞，id 回退会命中
+    无关里程碑。#2996 的读回路径按本函数口径早停（`want_id=False`），#1005 的
+    milestone_id 解析路径另有 id 优先口径（见 `_milestone_by_id`）。
+    """
+    target = str(number)
+    for m in milestones:
+        if not isinstance(m, dict) or m.get("number") is None:
+            continue
+        if str(m.get("number")) == target:
+            return m
+    return None
+
+
+def _milestone_due_day(value) -> str:
+    """due_on 日期口径比较（上游可能回显 datetime，只比 YYYY-MM-DD）。"""
+    s = str(value or "").strip()
+    return s[:10] if len(s) >= 10 else s
+
+
+def _milestone_by_id(milestones, milestone_id):
+    """Issue #1005：按 id 定位里程碑（id 优先口径，供 issues update 解析早停）。
+
+    `_resolve_gitcode_milestone` 先比 id 再兜底 number；早停若只比 number，
+    调用方传小整数 id（如 #1005 的 `milestone_id=3`）时永不命中，扫描退化到
+    全量页（#1076 复审的延迟尖峰回潮）。
+    """
+    if milestone_id is None:
+        return None
+    try:
+        want = int(milestone_id)
+    except (TypeError, ValueError):
+        return None
+    for m in milestones:
+        if not isinstance(m, dict) or m.get("id") is None:
+            continue
+        try:
+            if int(m.get("id")) == want:
+                return m
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _verify_milestone_due_on(owner: str, repo: str, user: dict, p: str,
+                             resp, target_due: str, *, number=None):
+    """Issue #2996：里程碑写后读回校验 due_on 是否落库。
+
+    - 回读到目标里程碑 → 以回读值为准合并进响应；due_on 与请求日期不一致
+      （含上游静默忽略成 null）→ 422 显式报错，不再假成功；
+    - 回读 GET 异常（上游不可用/超时）→ 502 显式报错：写请求可能已成功，按
+      「结果未知」处理，不回滚也不降级为写入响应（与 #640/#1005 写后守卫的
+      502 语义一致，由幂等键重放收口）；
+    - 回读成功但未命中该里程碑（已删除/不可见/分页截断）→ 保留写入响应并留
+      warning 痕迹；回读列表非列表、或无 number（测试桩、上游方言差异）→ 保留
+      写入响应。
+    """
+    if (not target_due or not isinstance(resp, dict) or "error" in resp
+            or not _pflag(p, "MILESTONE_VERIFY_READBACK")):
+        return resp
+    # 族②融合（#3281 口径）：仅 v5 系（GitCode/Gitee，响应不回显 due_on 的实证平台）
+    # 才回读校验；GitHub 响应恒回显 → 缺失时保留写入响应 + warning（不放大为 422/502）
+    if not _pflag(p, "MILESTONE_DUE_ON_REQUIRED"):
+        if not resp.get("due_on"):
+            log.warning(f"milestone due_on 回显缺失（{p}）且非回读校验平台：保留写入响应")
+        return resp
+    # 族②融合（#3281）：写响应自身已回显 due_on 且与请求一致 → 直接通过，零额外回读
+    if resp.get("due_on") and _milestone_due_day(resp.get("due_on")) == _milestone_due_day(target_due):
+        return resp
+    num = number if number is not None else resp.get("number")
+    if num is None:
+        return resp
+    items = _milestone_readback(owner, repo, user, p, num,
+                               purpose="milestone due_on 回读校验失败")
+    found = _locate_milestone(items, num)
+    if found is None:
+        log.warning(f"milestone due_on 回读未命中 #{num}（{p} {owner}/{repo}，"
+                    f"请求 due_on={target_due!r}）：保留写入响应")
+        return resp
+    got = found.get("due_on")
+    if _milestone_due_day(got) != _milestone_due_day(target_due):
+        raise HTTPException(status_code=422, detail={
+            "code": 422,
+            "message": (f"里程碑 #{num} 的 due_on 未落库：请求 {target_due!r}，"
+                        f"回读 {got!r}。上游返回成功但回读 due_on 与请求不一致"
+                        f"（可能静默忽略或读回滞后；已显式报错，避免误以为排期已生效）。")})
+    merged = dict(resp)
+    merged.update(found)
+    return merged
+
+
+def _milestone_readback(owner: str, repo: str, user: dict, p: str, number,
+                        *, purpose: str):
+    """Issue #2996：读回里程碑列表（回填/写后校验共用）。
+
+    读回失败一律 502 显式报错，不回滚也不降级为写入响应（与 #640/#1005 写后
+    守卫的 502 语义一致，由幂等键重放收口）：`_vcs_req` 已把连接异常/超时归一
+    为 502 HTTPException 并原样透传；此处兜底其它未预期异常。写后校验路径下写
+    请求可能已成功（结果未知），写前回填路径下写尚未发生——502 文案只说明上游
+    不可用，不假定写已落地。
+    """
+    # 族②融合（#3281+#2996）：优先单体 GET /milestones/{number}（省调用，三平台均有该端点）；
+    # 单体 404 / 空对象 / 无 number-id 形态 → 回落 list 扫描。两路都失败才 502。
+    try:
+        _single = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/milestones/{number}", None, p),
+                           _repo_token(owner, repo, user, p))
+        if isinstance(_single, dict) and (_single.get("number") is not None or _single.get("id") is not None):
+            return [_single]
+        if isinstance(_single, list) and _single:
+            return _single
+    except HTTPException as e:
+        if e.status_code != 404:
+            raise
+        # 404 → 回落 list 扫描
+    except Exception as _e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail={
+            "code": 502,
+            "message": f"{purpose}（#{number}，上游不可用）：{_e}"})
+    try:
+        return _fetch_gitcode_milestones(owner, repo, user, p, want=number)
+    except HTTPException:
+        raise
+    except Exception as _e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail={
+            "code": 502,
+            "message": f"{purpose}（#{number}，上游不可用）：{_e}"})
+
+
+def _locate_milestone(items, number):
+    """Issue #2996：仅按 number 精确定位（number-only 早停，不回退 id）。
+
+    回填/读回的入参是路径 `number`，故只按 number 比对；上游 id 与 number 可能
+    碰撞，走 #1005 的 id 优先解析会命中别的里程碑并把其 title/due_on 回填进目标。
+    #1005 的 `milestone_id` 解析路径不经过本函数（见 `_resolve_gitcode_milestone`），
+    两处口径各自显式声明，不共用。
+    """
+    return _milestone_by_number(items, number)
+
 def _milestone_due_on(provider: str, due_on: str, *, required: bool = False) -> str:
     """milestones due_on 方言归一（provider 契约开关派生，无平台枚举）。
 
@@ -1452,7 +1681,9 @@ def _milestone_due_on(provider: str, due_on: str, *, required: bool = False) -> 
       文案（零上游外呼；不静默补缺省——假日期会污染逾期/排序口径）；
     - `MILESTONE_DUE_DATE_ONLY=True`（gitcode）→ 截为 YYYY-MM-DD（ISO 时间戳 400）；
     - `MILESTONE_DUE_TIME_ONLY=True`（github）→ 纯日期补 T00:00:00Z（纯日期 422）；
-    - 全缺省 → 原样透传（通用契约）。
+    - 全缺省 → 校验后原样透传（通用契约）。
+    - Issue #2996：非空值先做 ISO8601 + 日历日期校验，非法输入（如 2026/11/30）
+      本地 400 明确报错，不再 due[:10] 截断后原样透传。
     """
     due = (due_on or "").strip()
     if not due:
@@ -1463,17 +1694,14 @@ def _milestone_due_on(provider: str, due_on: str, *, required: bool = False) -> 
                             f"不可为空（空值返回 400 \"due_on must not be empty\"）；"
                             f"GitHub 可省略（due_on 可选）。示例：\"2026-12-31\"。")})
         return ""
+    date_part = _validate_milestone_due_on(provider, due)
     if _pflag(provider, "MILESTONE_DUE_DATE_ONLY"):
-        if not _DATE_ONLY_RE.match(due):
-            due = due[:10]
-    elif _pflag(provider, "MILESTONE_DUE_TIME_ONLY"):
-        if _DATE_ONLY_RE.match(due):
-            due = f"{due}T00:00:00Z"
+        return date_part
+    if _pflag(provider, "MILESTONE_DUE_TIME_ONLY"):
+        return due if len(due) > 10 else f"{date_part}T00:00:00Z"
     return due
 
 
-# Issue #2082（#2082 移植）：milestones 服务端分页——上游翻页拉全量的每页条数（provider
-# 上限 100 夹取）与安全页数上限（100 × 20 = 2000 条，超出仅告警返回已拉部分，与 branches q 扫描同模式）
 _MILESTONES_FETCH_PER_PAGE = 100
 _MILESTONES_FETCH_MAX_PAGES = 20
 
@@ -1561,27 +1789,102 @@ def list_milestones(owner: str, repo: str, state: str = Query("all",
             "has_more": has_more}
 
 
-@router.post("/{owner}/{repo}/milestones", operation_id="gitrepo_milestones_create", summary="Create milestone", description="Creates a repository milestone (title required; due_on is REQUIRED on GitCode/Gitee — those upstreams reject an empty due_on with 400, intercepted locally with a readable 400 — and optional on GitHub, ISO datetime). Provider passthrough, returns the created milestone with id; returned `state` is normalized to open/closed (active→open).", openapi_extra=_write_idempotency_contract())
+@router.post("/{owner}/{repo}/milestones", operation_id="gitrepo_milestones_create", summary="Create milestone", description="Creates a repository milestone (title required; due_on is REQUIRED on GitCode/Gitee and optional on GitHub; due_on accepts YYYY-MM-DD or ISO8601 datetime — non-ISO input rejected locally with a readable 400). Provider passthrough, returns the created milestone with id; returned `state` is normalized to open/closed (active→open).", openapi_extra=_write_idempotency_contract())
 def create_milestone(owner: str, repo: str, body: MilestoneCreateBody,
                      user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
-    # Issue #632（对齐 #577）：字段语义一致 → 直调透传（同 labels 模式）；due_on 走
-    # provider 契约开关归一（必填拦截 / 日期化 / datetime 化，见 _milestone_due_on）。
+    # Issue #632：字段语义一致 → 直调透传；due_on 走 provider 契约开关归一
+    #（必填拦截/格式校验/日期化/datetime 化，见 _milestone_due_on）。
+    due_on = _milestone_due_on(p, body.due_on, required=True)
     payload = {k: v for k, v in
                {"title": body.title, "description": body.description,
-                "due_on": _milestone_due_on(p, body.due_on, required=True)}.items() if v != ""}
+                "due_on": due_on}.items() if v != ""}
     data = _vcs_req(p, "POST", _vcs_url(owner, repo, "/milestones", None, p),
                     _repo_token(owner, repo, user, p), payload)
+    # Issue #3281（含 #3283）：GitCode/Gitee 上游 POST 响应不回显 due_on（恒 null，
+    # 落库实为成功）——返回前回读补真实 due_on，与 list/detail 口径一致。
+    if (_pflag(p, "MILESTONE_DUE_ON_REQUIRED") and isinstance(data, dict)
+            and not data.get("due_on") and due_on):
+        _num = data.get("number")
+        if _num is None:
+            _num = data.get("id")
+        if _num is None:
+            _num = _milestone_id_from_url(data.get("url"))
+        if _num is not None:
+            try:
+                items = _milestone_readback(owner, repo, user, p, _num,
+                                            purpose="milestone due_on 回读校验失败")
+                created = _locate_milestone(items, _num) if items else None
+                if isinstance(created, dict):
+                    if created.get("due_on"):
+                        data = {**data, "due_on": created["due_on"]}
+                    elif due_on:
+                        # 回读成功但 due_on 仍空 = 上游 200 静默忽略（写失败）→ 422（#2996）
+                        raise HTTPException(status_code=422, detail={
+                            "code": 422,
+                            "message": (f"里程碑 #{_num} 的 due_on 未落库：请求 {due_on!r}，"
+                                        f"回读 {created.get('due_on')!r}。上游返回成功但未持久化"
+                                        f"（静默忽略）；已显式报错，避免误以为排期已生效。")})
+                else:
+                    # 回读未命中该里程碑（分页截断/不可见）：保留写入响应 + warning（#2996）
+                    log.warning(f"milestone due_on 回读未命中 #{_num}（{p} {owner}/{repo}）：保留写入响应")
+            except HTTPException as e:
+                if e.status_code == 502:
+                    # create 回读上游故障（#3281 族②终裁）：写已成功，不吞成功也不引导重试
+                    #（create 无幂等防护，502 会诱发重复建里程碑）→ 降级保留原响应
+                    log.warning(f"gitrepo_milestones: create due_on readback unavailable "
+                                f"for {owner}/{repo} milestone #{_num}: {e.detail}")
+                else:
+                    raise
+            except Exception as e:
+                log.warning(f"gitrepo_milestones: create due_on readback failed "
+                            f"for {owner}/{repo} milestone {_num}: {e}")
+    # Issue #2908：create 的 id 与 list 对齐（消除内部 id 漂移；number 不变）。
+    if _pflag(p, "MILESTONE_CREATE_RESOLVE_ID"):
+        return _canonicalize_created_milestone(owner, repo, data, user, p)
     return _normalize_milestone_states(data)
 
 
-@router.patch("/{owner}/{repo}/milestones/{number}", operation_id="gitrepo_milestones_update", summary="Update milestone", description="Updates a repository milestone by number (title/description/due_on/state; empty fields are not passed through). Provider passthrough; returned `state` is normalized to open/closed (active→open). GitCode caveat (live-fire evidence): its PATCH requires non-empty title AND due_on on every update (partial updates get upstream 400 'title must not be empty' / 'due_on must not be empty') — pass the full field set when updating GitCode milestones.", openapi_extra=_write_idempotency_contract())
+@router.patch("/{owner}/{repo}/milestones/{number}", operation_id="gitrepo_milestones_update", summary="Update milestone", description="Updates a repository milestone by number (title/description/due_on/state; empty fields are not passed through). Partial updates are supported: on upstreams whose PATCH requires non-empty title AND due_on (GitCode only — live-fire evidence; Gitee/GitHub do not declare that constraint), missing fields are automatically backfilled from a read-back of the current milestone, so passing only due_on (or any subset of fields) no longer triggers upstream 400 'title must not be empty' / 'due_on must not be empty'. due_on accepts 'YYYY-MM-DD' or an ISO8601 datetime (GitCode normalizes to the date part as supplied, no timezone conversion; GitHub keeps the datetime); non-ISO input and invalid calendar dates are rejected locally with a readable 400. After writing, on providers with read-back verification declared from live evidence (GitCode/GitHub) the milestone is read back to confirm due_on was persisted (upstream silent-ignore → 422; read-back upstream failure → 502, the write may have succeeded) and the response returns the persisted due_on; `state` is normalized to open/closed (active→open).", openapi_extra=_write_idempotency_contract())
 def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBody,
                      user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    due_on = _milestone_due_on(p, body.due_on)
     payload = {k: v for k, v in
                {"title": body.title, "description": body.description,
-                "due_on": _milestone_due_on(p, body.due_on), "state": body.state}.items() if v != ""}
+                "due_on": due_on, "state": body.state}.items() if v != ""}
+    # Issue #2996/#3281：GitCode PATCH 为全量语义（缺 title/due_on → 400 "must not be
+    # empty"）。PATCH 前先读回当前里程碑，把缺失必填字段用现值补齐（支持部分更新）。
+    if payload and _pflag(p, "MILESTONE_UPDATE_FULL_REQUIRED") and (
+            "title" not in payload or "due_on" not in payload):
+        items = _milestone_readback(owner, repo, user, p, number,
+                                    purpose=f"{p} PATCH 必填字段回填失败（update_milestone）")
+        current = _locate_milestone(items, number) if items else None
+        if current is None:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": (f"更新里程碑 #{number} 需回填 title/due_on，但读回未找到该里程碑"
+                            f"（已删除或当前身份不可见）；无法补齐上游 PATCH 必填字段。")})
+        if "title" not in payload:
+            _title = str(current.get("title") or "").strip()
+            if not _title:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "message": (f"更新里程碑 #{number} 需回填 title，但读回 title 为空"
+                                f"（上游数据异常）；无法补齐上游 PATCH 必填字段。")})
+            payload["title"] = _title
+        if "due_on" not in payload:
+            _cur_due = str(current.get("due_on") or "").strip()
+            if _cur_due:
+                payload["due_on"] = _cur_due
+            else:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "message": (f"更新里程碑 #{number} 需回填 due_on，但读回 due_on 为空"
+                                f"（该里程碑从未设置截止日）；请显式传 due_on。")})
     data = _vcs_req(p, "PATCH", _vcs_url(owner, repo, f"/milestones/{number}", None, p),
                     _repo_token(owner, repo, user, p), payload)
+    # Issue #2996：写后读回校验 due_on 落库（GitCode/GitHub 实证开关；v5 响应不回显），
+    # 响应回显落库值；上游静默忽略 → 422；回读上游故障 → 502（update 有幂等键可重放）。
+    data = _verify_milestone_due_on(owner, repo, user, p, data, due_on, number=number)
     return _normalize_milestone_states(data)
 
 
@@ -1694,7 +1997,7 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     # Issue #1005：milestone_id 取值口径 id 优先、number 兼容。先解析到具体里程碑，
     # 再以解析出的上游 number 写 PATCH（id 与 number 混用不再静默落空）。
     if _pflag(p, "MILESTONE_ID_RESOLVE_TO_NUMBER") and _want_milestone:
-        _milestones = _fetch_gitcode_milestones(owner, repo, user, p, want=body.milestone_id)
+        _milestones = _fetch_gitcode_milestones(owner, repo, user, p, want=body.milestone_id, want_id=True)
         _resolved_milestone = _resolve_gitcode_milestone(_milestones, body.milestone_id)
         if _resolved_milestone is None:
             _available = []

@@ -221,28 +221,26 @@ def test_contract_descriptions_match_new_behavior():
 # ---------- 5. 回读异常出口 + 文档/provider 口径一致（QA 复审） ----------
 
 def test_readback_get_failure_returns_502_after_write(monkeypatch):
-    """写已返回 200、GET 回读异常 → 整体 502（结果未知），不静默假成功。
+    """族②终裁（#3281 语义）：create 写已成功、回读上游故障 → 降级保留写入响应。
 
-    与 #640/#1005 写后守卫的 502 语义一致：不回滚、不降级为写入响应。
+    与 update 的 502 透传不同：create 无幂等防护，502 会引导重试导致重复建里程碑。
     """
     calls = _transport(monkeypatch, create_resp={"number": 9001, "title": "probe",
                                                  "state": "active"},
                        get_error=RuntimeError("upstream 502 while listing milestones"))
-    with pytest.raises(HTTPException) as ei:
-        gra.create_milestone("example-user", "example-repo",
-                             gra.MilestoneCreateBody(title="probe",
-                                                     due_on="2026-11-30"),
-                             user=_USER, p="gitcode")
-    assert ei.value.status_code == 502
-    msg = str(ei.value.detail)
-    assert "回读" in msg and "上游不可用" in msg, f"502 文案须点明回读与上游不可用: {msg}"
-    assert len([c for c in calls if c["method"] == "POST"]) == 1, "写请求已发出，502 为结果未知"
+    resp = gra.create_milestone("example-user", "example-repo",
+                                gra.MilestoneCreateBody(title="probe",
+                                                        due_on="2026-11-30"),
+                                user=_USER, p="gitcode")
+    assert resp["number"] == 9001, "回读故障降级：保留写入响应（不伪造 422/502）"
+    assert len([c for c in calls if c["method"] == "POST"]) == 1, "写请求已发出且成功"
 
 
 def test_readback_miss_keeps_write_response_and_logs_warning(monkeypatch, caplog):
     """回读未命中（列表里没有该里程碑）→ 保留写入响应 + warning 留痕（不静默）。"""
+    # GitCode 实证：POST 响应恒不回显 due_on（None）→ 走回读；回读列表未命中该里程碑
     _transport(monkeypatch, create_resp={"number": 9001, "title": "probe",
-                                        "state": "active", "due_on": "2026-11-30"},
+                                        "state": "active", "due_on": None},
                get_items=[{"number": 42, "title": "other", "state": "active",
                            "due_on": "2026-11-30"}])
     with caplog.at_level("WARNING"):
@@ -250,8 +248,8 @@ def test_readback_miss_keeps_write_response_and_logs_warning(monkeypatch, caplog
                                     gra.MilestoneCreateBody(title="probe",
                                                             due_on="2026-11-30"),
                                     user=_USER, p="gitcode")
-    assert resp["number"] == 9001 and resp["due_on"] == "2026-11-30", \
-        "未命中时保留写入响应（不伪造 422/502）"
+    # 族②终裁：回读未命中 → 保留写入响应（due_on 维持上游回显 None）+ warning 痕迹
+    assert resp["number"] == 9001, "未命中时保留写入响应（不伪造 422/502）"
     assert any("回读未命中" in r.message or "9001" in r.message
                for r in caplog.records), "回读未命中须留 warning 痕迹"
 
