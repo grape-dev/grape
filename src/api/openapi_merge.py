@@ -183,7 +183,15 @@ def compose_contract(own_app) -> dict:
     attach_contract_meta(merged)
     # Issue #4326：mgmt 的 /openapi.json 与 /static/openapi.json 同源（同一份合并契约）。
     # 只是 schema 合并，不注册任何真实路由（口径同 openapi._side_process_openapi_paths）。
-    own_app.openapi_schema = merged
+    # 复审修复：合并结果**不得**反写 `own_app.openapi_schema` —— own 源正是
+    # `custom_openapi(own_app, check_baseline=False)` 的缓存，反写会让合并结果（含降级
+    # preserve 回流的磁盘旧 path）成为下一轮合并源：端点数恒 > 基线 → 门禁永假 → 重试
+    # 自锁，且已删端点被固化进对外契约。改存独立字段，由 `dump_contract` 在门禁通过后
+    # 统一回写 `/openapi.json` 的对外 schema。
+    try:
+        own_app._merged_public_contract = merged
+    except AttributeError:  # 测试替身等不支持属性赋值
+        pass
     return merged
 
 
@@ -275,21 +283,34 @@ def dump_contract(app) -> ContractDumpResult:
         error = f"contract integrity check error: {e}"
         log.warning("OpenAPI: contract dump degraded (gate error, fail-open): %s", e)
 
+    # 复审修复：降级轮的 preserve / 标注只作用于**落盘专用深拷贝**，磁盘旧 path 不得
+    # 进入合并结果或 `app.openapi_schema`（否则回流为下一轮 own 源）。门禁通过时才
+    # 把合并结果回写对外 schema，保证 `/openapi.json` 与落盘契约同源且必然过门禁。
     if not gate_complete:
+        disk_schema = json.loads(json.dumps(schema))
         # 降级时保留磁盘既有 path：本次合并缺失的多为其它进程暂时不可达的运维端点，
         # 不能因一次降级把全量契约写小（Issue #1931 防缩水）。
-        added = _preserve_disk_only_paths(schema)
+        added = _preserve_disk_only_paths(disk_schema)
         if added:
             log.warning("OpenAPI: contract dump preserved %d disk-only path(s)", added)
-
-    _annotate_contract(schema, complete=gate_complete, report=report, error=error)
-    # 让 mgmt 的 /openapi.json（compose 时装回的合并 schema）与落盘契约携带同一份标注：
-    # 降级时两边都能读到 x-contract-missing-groups，而不是只有静态文件有。
-    if hasattr(app, "__dict__"):
-        app.openapi_schema = schema
-    n = len(schema.get("paths") or {})
-    # 完整契约允许收缩（磁盘上的已删端点应刷新掉）；降级契约走防缩水守卫。
-    written = write_openapi_contract(schema, allow_partial=gate_complete)
+        _annotate_contract(disk_schema, complete=False, report=report, error=error)
+        # preserve 之后按实际 paths 重算 x-endpoint-count / x-groups（否则契约根元信息失真）。
+        from src.api.openapi import attach_contract_meta as _attach_meta
+        _attach_meta(disk_schema)
+        n = len(disk_schema.get("paths") or {})
+        written = write_openapi_contract(disk_schema, allow_partial=False)
+        schema_for_log = disk_schema
+    else:
+        _annotate_contract(schema, complete=True, report=report)
+        try:
+            app.openapi_schema = schema       # 仅 gate_complete 回写：两边同源且必然过门禁
+            app._contract_baseline_ok = True  # 免去 /openapi.json 首次请求重复校验
+        except AttributeError:  # 测试替身等不支持属性赋值
+            pass
+        n = len(schema.get("paths") or {})
+        # 完整契约允许收缩（磁盘上的已删端点应刷新掉）。
+        written = write_openapi_contract(schema, allow_partial=True)
+        schema_for_log = schema
     complete = gate_complete and bool(written)
     missing_groups = tuple((report or {}).get("missing_groups") or ())
     result = ContractDumpResult(
@@ -304,7 +325,7 @@ def dump_contract(app) -> ContractDumpResult:
     if complete:
         _DUMPED = True
         log.info("OpenAPI: contract dumped (%d paths, version=%s) -> /static/openapi.json",
-                 written, schema.get("info", {}).get("version"))
+                 written, schema_for_log.get("info", {}).get("version"))
     elif written:
         log.warning(
             "OpenAPI: contract dumped DEGRADED (%d paths, missing groups=%s) "

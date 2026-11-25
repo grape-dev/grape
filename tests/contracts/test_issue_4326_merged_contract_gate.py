@@ -130,8 +130,10 @@ def test_compose_contract_merges_peers_and_legacy_then_recomputes_meta(monkeypat
     assert merged["x-endpoint-count"] == 5
     assert {"tasks", "plugins", "plugin", "sandbox"} <= set(merged["x-groups"])
     assert "PluginIn" in merged["components"]["schemas"]
-    # mgmt 的 /openapi.json 与 /static/openapi.json 同源（仅 schema，不注册真实路由）
-    assert app.openapi_schema is merged
+    # 复审修复：合并结果存独立字段，**不反写** app.openapi_schema（own 渲染缓存即合并
+    # 下一轮的 own 源，反写会让降级 preserve 的磁盘旧 path 回流污染）。
+    assert merged is app._merged_public_contract
+    assert app.openapi_schema is None
 
 
 def test_build_contract_runs_gate_on_merged_spec(monkeypatch):
@@ -262,6 +264,69 @@ def test_dump_contract_fail_open_annotates_and_keeps_retry(monkeypatch):
     assert third.skipped is True
     assert third.complete is True
     assert third.paths == 0
+
+
+def test_degraded_dump_preserve_stays_out_of_own_source_and_recovers(monkeypatch):
+    """Required 回归：降级轮 preserve 的磁盘旧 path 不得进入合并源/`app.openapi_schema`。
+
+    首轮降级（磁盘比合并多 1 个已删 path）→ `complete is False`，落盘深拷贝含该 path，
+    但 `app.openapi_schema` 不被污染；次轮 peer 恢复后 `complete is True` 且
+    `paths == baseline_endpoint_count`，已删 path 不回流。
+    """
+    from src.api import openapi, openapi_merge
+    from src.kernel import help_page_gen
+
+    monkeypatch.setattr(openapi_merge, "_DUMPED", False)
+    monkeypatch.setattr(
+        openapi_merge, "compose_contract",
+        lambda app: json.loads(json.dumps(_own_spec())))
+    # 模拟磁盘契约比本轮合并多 1 个已随基线删除的 path（只应补进落盘深拷贝）。
+    monkeypatch.setattr(
+        openapi_merge, "_preserve_disk_only_paths",
+        lambda schema: (schema.setdefault("paths", {}).update(
+            {"/api/deleted-old": {"get": {"operationId": "deleted_old"}}}) or 1))
+
+    writes: list = []
+
+    def _fake_write(schema, allow_partial=False):
+        writes.append((json.loads(json.dumps(schema)), allow_partial))
+        return len(schema.get("paths") or {})
+
+    monkeypatch.setattr(help_page_gen, "write_openapi_contract", _fake_write)
+
+    class _App:
+        openapi_schema = None
+
+    app = _App()
+    monkeypatch.setattr(
+        openapi, "contract_integrity",
+        lambda schema: _report(
+            complete=False, missing_groups=["tasks"],
+            groups=["scenes"], endpoint_count=1, baseline_endpoint_count=1))
+
+    first = openapi_merge.dump_contract(app)
+
+    assert first.complete is False
+    # 落盘副本保留防缩水 path，但对外 schema 未被写回（不污染下一轮 own 源）
+    assert "/api/deleted-old" in writes[0][0]["paths"]
+    assert app.openapi_schema is None
+    assert openapi_merge._DUMPED is False
+
+    # 次轮：peer 恢复 → 合并结果 = 基线端点集，门禁通过
+    monkeypatch.setattr(
+        openapi, "contract_integrity",
+        lambda schema: _report(complete=True, groups=["scenes"], endpoint_count=1,
+                               baseline_endpoint_count=1))
+    monkeypatch.setattr(openapi_merge, "_preserve_disk_only_paths", lambda schema: 0)
+
+    second = openapi_merge.dump_contract(app)
+
+    assert second.complete is True
+    assert second.paths == second.baseline_endpoint_count == 1
+    assert writes[-1][1] is True
+    assert app.openapi_schema is not None
+    assert "/api/deleted-old" not in app.openapi_schema["paths"]
+    assert openapi_merge._DUMPED is True
 
 
 def test_dump_contract_write_refused_keeps_retry(monkeypatch):

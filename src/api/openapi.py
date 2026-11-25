@@ -763,15 +763,9 @@ def custom_openapi(app, check_baseline: bool = True):
         # 装回的合并契约）——此时再以 True 调用不能被缓存静默放行，须对缓存结果补过门禁，
         # 通过后打标记避免每次请求重复校验。
         if check_baseline and not getattr(app, "_contract_baseline_ok", False):
-            try:
-                _report = contract_integrity(app.openapi_schema)
-                if _report.get("missing_groups") or _report.get("missing_operations") \
-                        or _report.get("degraded"):
-                    raise ContractDegradedError(_report)
-            except ContractDegradedError:
-                raise
-            except Exception as _e:
-                raise RuntimeError(f"contract integrity check error: {_e}")
+            # 单一门禁口径：缓存路径复用严格入口（complete = 组集合双向钉死 + 端点数精确
+            # 相等 + 登记清单全量在场），不再用 `degraded` 这种报告里不存在的死键放行。
+            enforce_contract_integrity(app.openapi_schema)
             app._contract_baseline_ok = True
         return app.openapi_schema
     schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
@@ -877,15 +871,7 @@ def custom_openapi(app, check_baseline: bool = True):
     if not check_baseline:
         app.openapi_schema = schema
         return schema
-    try:
-        _report = contract_integrity(schema)
-        _bad = _report.get("missing_groups") or _report.get("missing_operations") or _report.get("degraded")
-        if _bad:
-            raise ContractDegradedError(_report)
-    except ContractDegradedError:
-        raise
-    except Exception as _e:
-        raise RuntimeError(f"contract integrity check error: {_e}")
+    enforce_contract_integrity(schema)
     app._contract_baseline_ok = True
     app.openapi_schema = schema
     return schema
