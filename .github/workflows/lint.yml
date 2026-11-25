@@ -356,6 +356,15 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3906_webhook_reject_observability.py
 
+      - name: Synthetic card stage write / mine warning throttle regression (issue #4354)
+        # PR #2255 复审 Required：本单 11 例新增回归此前只在本地跑过——`make lint`
+        # 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是「三处建档
+        # 显式写 stage」「真实卡缺省 vod / 合成卡 synthetic」等不变量被改坏都不会变红
+        #（与 #4203/#4248/#3741/#4347 同一复审判据）。与 PR 描述「测试」段同一命令，
+        # PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4354_synthetic_stage.py
+
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
   # ?. / ?? / ??= / ||= / &&=」只是配置层的自说自话（本 job 是本单验收项「门禁接入
   # CI」的唯一可复算入口）。
