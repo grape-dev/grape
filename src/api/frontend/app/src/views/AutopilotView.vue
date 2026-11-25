@@ -1117,10 +1117,24 @@ const app = () => G.app
 const _DISPATCH_REASON_I18N = {
   blocked_empty_instruction: { list: 'list.not_dispatchable',
                                detail: 'detail.not_dispatchable_desc' },
+  // Issue #3818：载荷审查拦截 / 同载荷重复投递熔断（后端 reason 为 payload_rejected:<规则名>
+  // 或 payload_repeat_rejection，按状态 code 归一后取语言包，不再误显示「指令为空」）。
+  blocked_payload: { list: 'list.not_dispatchable_payload',
+                     detail: 'detail.not_dispatchable_payload_desc' },
+  blocked_payload_repeat: { list: 'list.not_dispatchable_payload_repeat',
+                            detail: 'detail.not_dispatchable_payload_repeat_desc' },
+}
+
+function _normalizeDispatchReason(code) {
+  if (typeof code !== 'string' || !code) return ''
+  if (code === 'payload_rejected' || code.indexOf('payload_rejected:') === 0) return 'blocked_payload'
+  if (code === 'payload_repeat_rejection') return 'blocked_payload_repeat'
+  return code
 }
 
 function dispatchReasonText(code, where) {
-  const mapped = _DISPATCH_REASON_I18N[code] && _DISPATCH_REASON_I18N[code][where]
+  const norm = _normalizeDispatchReason(code)
+  const mapped = _DISPATCH_REASON_I18N[norm] && _DISPATCH_REASON_I18N[norm][where]
   return tt(mapped || (where === 'list' ? 'list.not_dispatchable'
                                         : 'detail.not_dispatchable_desc'))
 }

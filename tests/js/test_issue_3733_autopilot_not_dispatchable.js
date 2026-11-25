@@ -29,6 +29,11 @@ const NEW_KEYS = [
   ['detail', 'not_dispatchable_title'],
   ['detail', 'not_dispatchable_desc'],
   ['detail', 'not_dispatchable_fix'],
+  // Issue #3818：载荷审查拦截 / 同载荷熔断两类不可派发原因
+  ['list', 'not_dispatchable_payload'],
+  ['list', 'not_dispatchable_payload_repeat'],
+  ['detail', 'not_dispatchable_payload_desc'],
+  ['detail', 'not_dispatchable_payload_repeat_desc'],
 ];
 
 let passed = 0;
@@ -41,13 +46,24 @@ function check(name, fn) {
 check('列表状态列按「已启用且指令为空」渲染 ⚠ 徽标', function () {
   const i = VIEW.indexOf('v-if="t.enabled && t.dispatchable === false"');
   assert.ok(i > 0, '状态列应判 t.enabled && t.dispatchable === false（暂停态不告警）');
-  const block = VIEW.slice(i, i + 320);
+  // 窗口覆盖状态列全部徽标（#3909 解绑降级徽标并入后仍有启停圆点），不依赖固定小窗口
+  const block = VIEW.slice(i, i + 900);
   assert.ok(block.indexOf('apv-warn') >= 0, '应使用 apv-warn 徽标样式');
   assert.ok(block.indexOf('t.dispatch_state_reason') >= 0, 'title 应带后端原因');
-  assert.ok(block.indexOf("tt('list.not_dispatchable')") >= 0, '无原因时回落词条');
+  // Issue #3818：原因 code → 词条 收口到 dispatchReasonText（载荷拦截/熔断也要走同一映射）
+  assert.ok(block.indexOf("dispatchReasonText(t.dispatch_state_reason, 'list')") >= 0,
+    'title 应经 dispatchReasonText 按原因 code 取词条');
   // 启停圆点不能被徽标挤掉（原有语义保留）
   assert.ok(block.indexOf('t.enabled') >= 0 && block.indexOf('apv-off') >= 0,
     '徽标之外仍要显示启停圆点');
+});
+
+check('dispatchReasonText 无原因时回落到「指令为空」词条', function () {
+  const i = VIEW.indexOf('function dispatchReasonText');
+  assert.ok(i > 0, '应有 dispatchReasonText 映射函数');
+  const block = VIEW.slice(i, i + 600);
+  assert.ok(block.indexOf("'list.not_dispatchable'") >= 0, '列表回落词条应存在');
+  assert.ok(block.indexOf("'detail.not_dispatchable_desc'") >= 0, '详情回落词条应存在');
 });
 
 check('详情页有不可派发提示条 + 补齐入口', function () {
@@ -56,9 +72,19 @@ check('详情页有不可派发提示条 + 补齐入口', function () {
   const block = VIEW.slice(i, i + 520);
   assert.ok(block.indexOf('apv-blocked') >= 0, '应使用 apv-blocked 提示条');
   assert.ok(block.indexOf('detail.dispatch_state_reason') >= 0, '提示条应带后端原因');
-  assert.ok(block.indexOf("tt('detail.not_dispatchable_desc')") >= 0, '无原因时回落说明词条');
+  assert.ok(block.indexOf("dispatchReasonText(detail.dispatch_state_reason, 'detail')") >= 0,
+    '说明文案应经 dispatchReasonText 按原因 code 取词条');
   assert.ok(block.indexOf("tt('detail.not_dispatchable_fix')") >= 0, '应提供补齐指令按钮文案');
   assert.ok(block.indexOf('editTask(detail.id)') >= 0, '补齐入口应复用编辑弹窗');
+});
+
+check('载荷拦截/熔断原因 code 映射到专用词条（Issue #3818）', function () {
+  assert.ok(VIEW.indexOf('blocked_payload:') >= 0, '应有 blocked_payload 映射');
+  assert.ok(VIEW.indexOf('blocked_payload_repeat:') >= 0, '应有 blocked_payload_repeat 映射');
+  assert.ok(VIEW.indexOf('list.not_dispatchable_payload') >= 0, '应引用载荷拦截列表词条');
+  assert.ok(VIEW.indexOf('list.not_dispatchable_payload_repeat') >= 0, '应引用熔断列表词条');
+  assert.ok(VIEW.indexOf('payload_rejected:') >= 0, 'payload_rejected:<规则名> 应按前缀归一');
+  assert.ok(VIEW.indexOf('payload_repeat_rejection') >= 0, 'payload_repeat_rejection 应归一');
 });
 
 check('apv-warn / apv-blocked 有对应样式', function () {

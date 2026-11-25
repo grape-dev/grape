@@ -70,6 +70,8 @@ _AUTOPILOT_CAUSE_TAIL_MAX = 300
 _AUTOPILOT_EXIT_CODE_UNKNOWN = -1
 
 _RUNNING_TASKS: set[int] = set()  # 内存互斥锁：正在执行的 task_id 集合
+# Issue #3818 复审 F4：载荷拦截告警的进程内去重键 (task_id, state)，避免每 tick 一条 ERROR。
+_PAYLOAD_ALERT_SEEN: set[tuple[int, str]] = set()
 
 # Issue #3763：autopilot_executions 归 runtime 域；缺表必须显式失败/告警，不能静默吞掉。
 _AUTOPILOT_EXECUTIONS_TABLE = "autopilot_executions"
@@ -468,7 +470,8 @@ def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
     parts.append("## 定时任务\n")
     parts.append(f"任务名称: {task['name']}\n")
     parts.append(f"仓库: {repository}\n")
-    parts.append(f"任务指令:\n{task.get('instruction', '')}\n")
+    parts.append(f"任务指令:\n{_payload_guard.INSTRUCTION_BEGIN}\n{task.get('instruction', '')}\n"
+                 f"{_payload_guard.INSTRUCTION_END}\n")
 
     # skill 注入（可选）
     skill_name = task.get("skill_name", "")
@@ -2094,12 +2097,25 @@ def _refuse_payload_task(task: dict, gate: dict) -> None:
     _reason = gate.get("reason") or "payload_rejected"
     changed = _mark_not_dispatchable(
         task_id, _state, _reason, task.get("dispatch_state") or "")
-    log.error(
-        f"[autopilot-alert] task={task_id} code=AUTOPILOT_PAYLOAD_BLOCKED "
-        f"state={_state} reason={_reason} repo_key={task.get('repo_key') or ''} "
-        f"payload_hash={gate.get('payload_hash') or ''} "
-        f"dispatch_count={gate.get('dispatch_count') or 0} "
-        f"changed={int(bool(changed))}")
+    # Issue #3818 复审 F4：告警一次性。被拦截任务每 tick 都会走到这里，无条件 ERROR
+    # 等于 1 条/分钟/任务的日志噪音（#3733 已治理过同类问题）；仅状态变化或进程内
+    # 首次命中时 ERROR，其余降 debug。
+    _alert_key = (int(task_id or 0), str(_state))
+    _first_in_process = _alert_key not in _PAYLOAD_ALERT_SEEN
+    if changed or _first_in_process:
+        if len(_PAYLOAD_ALERT_SEEN) > 2048:
+            _PAYLOAD_ALERT_SEEN.clear()
+        _PAYLOAD_ALERT_SEEN.add(_alert_key)
+        log.error(
+            f"[autopilot-alert] task={task_id} code=AUTOPILOT_PAYLOAD_BLOCKED "
+            f"state={_state} reason={_reason} repo_key={task.get('repo_key') or ''} "
+            f"payload_hash={gate.get('payload_hash') or ''} "
+            f"dispatch_count={gate.get('dispatch_count') or 0} "
+            f"changed={int(bool(changed))}")
+    else:
+        log.debug(
+            f"Autopilot: task {task_id} still refused by payload guard "
+            f"({_state}/{_reason}); alert already emitted")
     if changed:
         log.warning(
             f"Autopilot: task {task_id} refused by payload guard ({_state}/{_reason})"
