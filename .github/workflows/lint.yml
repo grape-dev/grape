@@ -169,3 +169,12 @@ jobs:
                             tests/api/test_runtime_write_primitive.py::test_credential_usage_log_insert_many_keeps_column_order \
                             tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_two_step_per_page \
                             tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_no_rows_is_noop
+
+      - name: Redispatch plugin event emit regression (issue #4442)
+        # Issue #4442：重派（sync 路由 / AnyIO 线程池线程）里 get_event_loop() 抛 RuntimeError
+        # 被整体吞掉 → plugin 模式 pipeline/node/requeued 零 emit 且无指标（生产 24h 4 次）。
+        # 本条把「无 loop 线程恰好 emit 一次 / 有 loop 与主 loop 投递同样一次 / emit 异常
+        # 五字段 WARNING + 指标 / 源级无 get_event_loop」四族不变量纳入门禁——
+        # 退回 ensure_future / get_event_loop 会直接在 CI 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_4442_plugin_event_emit.py
