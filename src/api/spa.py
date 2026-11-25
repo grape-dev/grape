@@ -96,10 +96,15 @@ def install_spa_routes(app: FastAPI) -> None:
         app.mount("/static/community_uploads", StaticFiles(directory=_COMMUNITY_UPLOAD_DIR), name="community_uploads")
 
     # Vue refactor: static root moved to frontend/shell (phase 1); keep serving under /static
-    _legacy_dir = os.path.join(_api_dir, "frontend", "shell")
-    STATIC_DIR = _legacy_dir if os.path.isdir(_legacy_dir) else os.path.join(_api_dir, "static")
+    # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），必须先于 /static 挂载
+    # （Starlette 按注册顺序匹配，更长的前缀先命中）；其它资源仍走 shell/。
+    from src.api.frontend_assets import resolve_frontend_static_dirs
+    STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if not os.path.isdir(STATIC_DIR):
         return
+
+    if STATIC_JS_DIR and "static_js" not in _mounted:
+        app.mount("/static/js", StaticFiles(directory=STATIC_JS_DIR), name="static_js")
 
     if "static" not in _mounted:
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

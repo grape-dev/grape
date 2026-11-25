@@ -751,9 +751,13 @@ def attach_frontend(app: FastAPI) -> None:
 
     # Vue 迁移后的静态根：优先 frontend/shell（本仓布局），回退 arch 线的 static
     _api_dir = os.path.dirname(os.path.abspath(__file__))
-    _legacy_dir = os.path.join(_api_dir, "frontend", "shell")
-    STATIC_DIR = _legacy_dir if os.path.isdir(_legacy_dir) else os.path.join(_api_dir, "static")
+    # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），先于 /static 注册；
+    # 其它资源（html/img/locales/vendor）仍来自 shell/。
+    from src.api.frontend_assets import resolve_frontend_static_dirs
+    STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if os.path.isdir(STATIC_DIR):
+        if STATIC_JS_DIR and not any(getattr(r, "name", None) == "static_js" for r in app.routes):
+            app.mount("/static/js", StaticFiles(directory=STATIC_JS_DIR), name="static_js")
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     # Vue 构建产物（phase 1 Gate 0 方案 A 的临时挂载）：迁移前保持与 /static-vue 等价入口
