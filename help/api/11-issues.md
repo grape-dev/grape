@@ -482,7 +482,8 @@ Issue 对象字段：
 
 > 人工闸：`target=done` 一律不可由 agent 落终态——`tk_` 返回 400、`tko_` 返回 403（`reason=agent_finalize_forbidden`），需求完成只走人工 `confirm-done`。
 > 仅 `pending_review` 可退出；`target=processing` → 继续流水线；当前 `stage` 已是流水线末节点（`next=done`）时无下游可续 → 归一为 `pending_review`（等人工确认，不写 `completed`）。幂等（重复调用 200 + `changed:false` + `reason:already_target`）。
-> **`tko_`（Issue #4359，review_decide）**：仅放行该 token 自己那条**仍 active**的接管会话，且限定**本仓库 + 本 issue**；跨仓/跨 issue/会话已结束 → 403。只承接 pass/reject，`pending-review` 等其余 session-only 端点仍只认 `tk_`。每次决策写入审计 `issue_review_decided`（谁/何时/哪个 issue/pass|reject）。
+> **`tko_`（Issue #4359，review_decide）**：仅放行该 token 自己那条**仍 active**的接管会话，且限定**本仓库 + 本 issue**；跨仓/跨 issue/会话已结束 → 403。只承接 pass/reject，`pending-review` 等其余 session-only 端点仍只认 `tk_`。
+> **审计（`tk_` 与 `tko_` 两条路径都写）**：每次决策落 `issue_review_decided`（谁/何时/哪个 issue/pass|reject/target/result/changed/auth_type/task_id），`auth_type` 可区分决策来源；审计写失败只告警、不回滚已落地的状态（响应仍按真实变更返回 200）。
 
 ### POST /api/issues/{issue_id}/review-reject — Agent 判定审核未通过
 
@@ -496,7 +497,7 @@ Issue 对象字段：
 | 返回 | 200；403 鉴权/越权；404 |
 
 > 仅 `pending_review` 可退出；默认 `processing`（打回继续改）；`awaiting_input`（转澄清）。幂等。
-> `tko_` 的授权范围与 `review-pass` 相同（仅本仓+本 issue、仅自己那条 active 接管会话、仅 pass/reject）；每次决策写入审计 `issue_review_decided`。
+> `tko_` 的授权范围与 `review-pass` 相同（仅本仓+本 issue、仅自己那条 active 接管会话、仅 pass/reject）；每次决策（`tk_` 与 `tko_`）都写审计 `issue_review_decided`，写失败只告警不回滚状态。
 
 ### POST /api/issues/{issue_id}/attachments — 上传附件
 
