@@ -2636,3 +2636,231 @@ def purge_stale_comment_dispatch_guards() -> int:
         return 0
 
 
+
+
+# ===== Issue #4366：events.agent_logs append-only 子表（写侧）=====
+#
+# 生产根因：report_messages 曾在进程级全局 db_lock 内对 events.agent_logs 做
+# 「SELECT 全量 → 拼接 → UPDATE 整列」，单行最大 833KB；四主控并发回报时整列重写
+# + InnoDB 行锁排队 → db_lock 持有 78–121s（252 slow wait / 819 次 499 / 212 次 502）。
+#
+# 这里改为只 INSERT 到 grape_t_event_agent_logs（PK(event_seq, idx)），上限用窗口
+# DELETE 维持：<=500 行且 <=256KB，单条 data 序列化 >8KB 截断（truncated=1）。
+# 旧列 events.agent_logs 不再被本路径 UPDATE；读侧 get_agent_logs 新表空时回退旧列。
+
+EVENT_AGENT_LOGS_TABLE = "grape_t_event_agent_logs"
+AGENT_LOGS_MAX_ROWS = 500
+AGENT_LOGS_MAX_BYTES = 262_144
+AGENT_LOG_ENTRY_MAX_BYTES = 8 * 1024
+
+
+def _agent_log_serialize(data) -> tuple[str, int]:
+    """单条 data → (JSON 文本, truncated)。超 8KB 截断并标注。"""
+    try:
+        raw = json.dumps(data, ensure_ascii=False, default=str)
+    except Exception:
+        raw = str(data)
+    if len(raw.encode("utf-8")) <= AGENT_LOG_ENTRY_MAX_BYTES:
+        return raw, 0
+    cut = raw.encode("utf-8")[:AGENT_LOG_ENTRY_MAX_BYTES]
+    while True:
+        try:
+            return cut.decode("utf-8"), 1
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+
+
+
+
+
+def _agent_logs_trim(c, event_seq: int) -> None:
+    """按 500 条 / 256KB 窗口裁剪（从最旧删）。"""
+    row = c.execute(
+        f"SELECT MAX(idx) FROM {EVENT_AGENT_LOGS_TABLE} WHERE event_seq=?",
+        (event_seq,)).fetchone()
+    max_idx = int((row[0] if row else 0) or 0)
+    if max_idx > AGENT_LOGS_MAX_ROWS:
+        c.execute(
+            f"DELETE FROM {EVENT_AGENT_LOGS_TABLE} WHERE event_seq=? AND idx <= ?",
+            (event_seq, max_idx - AGENT_LOGS_MAX_ROWS))
+    rows = c.execute(
+        f"SELECT idx, LENGTH(data) FROM {EVENT_AGENT_LOGS_TABLE} "
+        "WHERE event_seq=? ORDER BY idx ASC", (event_seq,)).fetchall()
+    total = sum(int(r[1] or 0) for r in rows)
+    for r in rows:
+        if total <= AGENT_LOGS_MAX_BYTES:
+            break
+        c.execute(
+            f"DELETE FROM {EVENT_AGENT_LOGS_TABLE} WHERE event_seq=? AND idx=?",
+            (event_seq, int(r[0])))
+        total -= int(r[1] or 0)
+
+
+def append_event_agent_logs(event_seq: int, logs: list) -> int:
+    """把一批执行消息追加到 agent_logs 子表（Issue #4366）。
+
+    - 只 INSERT/DELETE，不读旧列、不整列重写；
+    - 批内保持顺序（idx = MAX(idx)+1 起递增）；并发撞号时整批回滚后按新 MAX 重试 ≤3；
+    - 写入后维持 <=500 条 / <=256KB 窗口；
+    - 用 runtime 域锁（`db_lock` 来自 `db_pair("runtime")`，与进程级
+      `session_manager.db_lock` 是两把不同的锁），不占全局锁。
+    返回写入条数（失败返回 0，调用方仅告警不阻断 messages 主流程）。
+    """
+    entries = [m for m in (logs or []) if isinstance(m, dict)]
+    if not entries or not event_seq:
+        return 0
+    rows = []
+    for m in entries:
+        raw, truncated = _agent_log_serialize(m.get("data"))
+        rows.append((str(m.get("type") or "log")[:64], str(m.get("ts") or "")[:64],
+                     raw, truncated))
+    for attempt in range(3):
+        try:
+            with db_lock:
+                c = db.cursor()
+                row = c.execute(
+                    f"SELECT MAX(idx) FROM {EVENT_AGENT_LOGS_TABLE} WHERE event_seq=?",
+                    (event_seq,)).fetchone()
+                base = int((row[0] if row else 0) or 0)
+                payload = [(event_seq, base + i + 1, t, ts, data, tr)
+                           for i, (t, ts, data, tr) in enumerate(rows)]
+                if hasattr(c, "executemany"):
+                    c.executemany(
+                        f"INSERT INTO {EVENT_AGENT_LOGS_TABLE} "
+                        "(event_seq, idx, type, ts, data, truncated) VALUES (?,?,?,?,?,?)",
+                        payload)
+                else:  # pragma: no cover - 兼容极简游标
+                    for p in payload:
+                        c.execute(
+                            f"INSERT INTO {EVENT_AGENT_LOGS_TABLE} "
+                            "(event_seq, idx, type, ts, data, truncated) VALUES (?,?,?,?,?,?)",
+                            p)
+                _agent_logs_trim(c, event_seq)
+                db.commit()
+                return len(payload)
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            # 唯一键撞号（多主控并发同事件回报）：重新取 MAX 再试，最多 3 次
+            if attempt < 2 and ("UNIQUE" in str(e) or "Duplicate" in str(e) or "1062" in str(e)):
+                continue
+            log.warning(f"append_event_agent_logs seq={event_seq} failed: {e}")
+            return 0
+    return 0
+
+
+def _agent_logs_from_rows(rows: list, max_bytes: int, max_rows: int) -> tuple[list, bool]:
+    """子表行 → 日志列表（倒序取、正序拼装、按字节从新到旧裁剪）。"""
+    truncated = len(rows) > max_rows
+    rows = rows[:max_rows]
+    logs: list[dict] = []
+    total = 0
+    # rows 已按 idx DESC（最新在前）：从最新往回累计字节，超限即停，最后 reverse 成正序
+    for r in rows:
+        _idx, etype, ts, raw, tr = r
+        item = {"type": str(etype or "log"), "data": None, "ts": str(ts or "")}
+        try:
+            item["data"] = json.loads(raw) if raw not in (None, "") else raw
+        except Exception:
+            item["data"] = raw
+        if tr:
+            item["truncated"] = True
+            truncated = True
+        size = len(str(raw or "").encode("utf-8"))
+        if logs and total + size > max_bytes:
+            truncated = True
+            break
+        logs.append(item)
+        total += size
+    logs.reverse()
+    return logs, truncated
+
+
+def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
+                   max_rows: int = AGENT_LOGS_MAX_ROWS) -> tuple[list, bool]:
+    """读事件处理记录（Issue #4366）：新表倒序取→正序拼装；新表空回退旧列。
+
+    返回 (logs, truncated)。单次读 <= max_rows 条且 <= max_bytes 字节（先到为准），
+    超出置 truncated=True。旧列回退仅覆盖「未迁移 / direct executor 只写旧列」的事件。
+    """
+    if not event_seq:
+        return [], False
+    try:
+        with db_lock:
+            c = db.cursor()
+            rows = c.execute(
+                f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
+                "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
+                (event_seq, max_rows + 1)).fetchall()
+            if rows:
+                return _agent_logs_from_rows(rows, max_bytes, max_rows)
+            row = c.execute(
+                "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
+        return _agent_logs_from_legacy(row[0] if row else None, max_bytes, max_rows)
+    except Exception as e:
+        log.warning(f"get_agent_logs seq={event_seq} failed: {e}")
+        return [], False
+
+
+def _agent_logs_from_legacy(raw, max_bytes: int, max_rows: int) -> tuple[list, bool]:
+    """旧列（JSON 数组）按同一上限投影（灰度双读回退）。"""
+    if not raw:
+        return [], False
+    try:
+        logs = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return [], False
+    if not isinstance(logs, list):
+        return [], False
+    truncated = len(logs) > max_rows
+    logs = logs[-max_rows:]
+    out: list[dict] = []
+    total = 0
+    for entry in reversed(logs):
+        item = entry if isinstance(entry, dict) else {"type": "log", "data": entry}
+        size = len(json.dumps(item, ensure_ascii=False, default=str).encode("utf-8"))
+        if out and total + size > max_bytes:
+            truncated = True
+            break
+        out.append(item)
+        total += size
+    out.reverse()
+    return out, truncated
+
+
+def get_agent_logs_map(event_seqs, max_bytes: int = AGENT_LOGS_MAX_BYTES,
+                       max_rows: int = AGENT_LOGS_MAX_ROWS) -> dict:
+    """批量版 get_agent_logs：seqs -> (logs, truncated)。用于事件列表按需补日志。"""
+    seqs = [int(s) for s in (event_seqs or []) if s]
+    out: dict[int, tuple[list, bool]] = {s: ([], False) for s in seqs}
+    if not seqs:
+        return out
+    try:
+        placeholders = ",".join("?" * len(seqs))
+        with db_lock:
+            c = db.cursor()
+            rows = c.execute(
+                f"SELECT event_seq, idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
+                f"WHERE event_seq IN ({placeholders}) ORDER BY event_seq, idx DESC",
+                seqs).fetchall()
+            grouped: dict[int, list] = {}
+            for r in rows:
+                grouped.setdefault(int(r[0]), []).append(r[1:])
+            missing = [s for s in seqs if s not in grouped]
+            legacy: dict = {}
+            if missing:
+                mholders = ",".join("?" * len(missing))
+                lrows = c.execute(
+                    f"SELECT seq, agent_logs FROM events WHERE seq IN ({mholders})",
+                    missing).fetchall()
+                legacy = {int(r[0]): r[1] for r in lrows}
+        for s, rs in grouped.items():
+            out[s] = _agent_logs_from_rows(rs, max_bytes, max_rows)
+        for s in missing:
+            out[s] = _agent_logs_from_legacy(legacy.get(s), max_bytes, max_rows)
+        return out
+    except Exception as e:
+        log.warning(f"get_agent_logs_map failed n={len(seqs)}: {e}")
+        return out

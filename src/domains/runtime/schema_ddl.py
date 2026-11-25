@@ -751,3 +751,35 @@ CREATE TABLE IF NOT EXISTS grape_t_autopilot_payload_guard (
     UNIQUE(payload_hash)
 )
 """
+
+# Issue #4366：events.agent_logs 的 append-only 落库表。
+#
+# 背景：report_messages 曾在进程级全局 db_lock 内对 events.agent_logs 做
+# 「SELECT 全量 → 拼接 → UPDATE 整列」。生产单行最大 852,523 字符（≈833KB），
+# 四主控并发回报时整列重写 + InnoDB 行锁排队，把 db_lock 拖成 78–121s。
+#
+# 形态：每条日志一行（PK(event_seq, idx) 天然幂等），写入只 INSERT、上限靠
+# 窗口 DELETE；读侧倒序取再正序拼装（event_store.get_agent_logs）。
+# idx = 事件内单调序号（1 起）；truncated=1 表示该条 data 序列化超 8KB 被截断。
+# 旧列 events.agent_logs 保留一段灰度期作双读回退（存量迁移置 NULL）。
+_EVENT_AGENT_LOGS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs (
+    event_seq  BIGINT      NOT NULL,
+    idx        INTEGER     NOT NULL,
+    type       VARCHAR(64) NOT NULL DEFAULT 'log',
+    ts         VARCHAR(64) DEFAULT '',
+    data       MEDIUMTEXT,
+    truncated  TINYINT     NOT NULL DEFAULT 0,
+    PRIMARY KEY (event_seq, idx)
+)
+"""
+
+# Issue #4366：存量清理快照（供迁移回滚恢复 events.agent_logs）。
+_EVENT_AGENT_LOGS_BACKUP_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs_backup (
+    event_seq  BIGINT NOT NULL,
+    agent_logs MEDIUMTEXT,
+    created_at VARCHAR(64) DEFAULT '',
+    PRIMARY KEY (event_seq)
+)
+"""

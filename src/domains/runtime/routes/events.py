@@ -218,9 +218,11 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     db = _rt_db
     with db_lock:
         c = db.cursor()
+        # Issue #4366：agent_logs 已拆进 append-only 子表，主查询用 NULL 占位（列序不变），
+        # 详情组装时按上限从 get_agent_logs 读取（新表空回退旧列），避免整列读 833KB 大字段。
         _base_cols = ("seq, repo_key, issue_id, event_type, source, agent_type, title, actor, "
                       "summary, payload, status, created_at, runtime, skill, exit_code, duration, "
-                      "agent_logs, started_at, completed_at, result, structured_output, scene_id")
+                      "NULL AS agent_logs, started_at, completed_at, result, structured_output, scene_id")
         # Issue #3433：按列名探测决定是否选 failure_info（历史库/未迁移库无该列），
         # 仅缺列降级，其他 DB 错误不吞并（交由调用方按真实错误处理）。
         from src.api.event_store import _events_column_exists
@@ -245,11 +247,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     except Exception:
         pass
 
-    agent_logs = []
-    try:
-        agent_logs = json.loads(row[16]) if row[16] else []
-    except Exception:
-        pass
+    # Issue #4366：处理记录从 append-only 子表读（<=256KB/<=500 条），新表空回退旧列
+    from src.domains.runtime.event_store import get_agent_logs
+    agent_logs, _agent_logs_truncated = get_agent_logs(seq)
 
     result = {
         "seq": row[0],
@@ -269,6 +269,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "exit_code": row[14],
         "duration": row[15],
         "agent_logs": agent_logs,
+        "agent_logs_truncated": _agent_logs_truncated,
         "started_at": normalize_event_time(row[17] or ""),
         "completed_at": normalize_event_time(row[18] or ""),
         "result": row[19] or "",

@@ -101,6 +101,9 @@ from src.domains.runtime.schema_ddl import (
     _BRANCH_GUARD_STATE_DDL,
     _AUTOPILOT_EXECUTIONS_DDL,
     _AUTOPILOT_PAYLOAD_GUARD_DDL,
+    # Issue #4366：events.agent_logs append-only 子表 + 存量清理快照
+    _EVENT_AGENT_LOGS_DDL,
+    _EVENT_AGENT_LOGS_BACKUP_DDL,
     _CUL_DDL,
     _SC_DDL,
     _TAKEOVER_SESSIONS_DDL,
@@ -565,6 +568,9 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("autopilot_tasks", _AUTOPILOT_TASKS_DDL),
     ("autopilot_executions", _AUTOPILOT_EXECUTIONS_DDL),
     ("grape_t_autopilot_payload_guard", _AUTOPILOT_PAYLOAD_GUARD_DDL),
+    # Issue #4366：report_messages 的 agent_logs 只追加子表（不再整列重写 events）。
+    ("grape_t_event_agent_logs", _EVENT_AGENT_LOGS_DDL),
+    ("grape_t_event_agent_logs_backup", _EVENT_AGENT_LOGS_BACKUP_DDL),
     ("autopilot_subscriptions", _AUTOPILOT_SUBSCRIPTIONS_DDL),
 ]
 
@@ -9518,6 +9524,10 @@ register_migration(
 # （mgmt 那份 0 行、runtime 反而缺）。迁移内容在 owner 域，只为把表补到正确库。
 from src.domains.runtime.migrations.ensure_cloud_sandboxes_table import MIGRATION as _M_CLOUD_SB
 register_migration(**_M_CLOUD_SB)
+# Issue #4366：events.agent_logs 拆条进 append-only 子表 + 存量 >100KB 大行清理（可回滚）。
+# 版本号 202611250012：202611250001..011 已被并行线全部占用（撞号会被判「已执行」永久跳过）。
+from src.domains.runtime.migrations.event_agent_logs import MIGRATION as _M_EVENT_AGENT_LOGS
+register_migration(**_M_EVENT_AGENT_LOGS)
 # 2026-11-18 Issue #113/seq 9946：agent_runtimes 缺 runtime_type / runtime_info 两列，
 # claim 查询 1054 → 引擎不 spawn。迁移只在 runtime 域执行（列在该域的表上）。
 from src.domains.runtime.migrations.ensure_runtime_type_info_columns import MIGRATION as _M_RT_COLS

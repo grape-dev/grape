@@ -157,7 +157,9 @@
     "grape_t_skill_version": "runtime",
     "grape_t_skill_file": "runtime",
     "grape_t_skill_comment": "runtime",
-    "grape_t_comment_dispatch_guard": "runtime"
+    "grape_t_comment_dispatch_guard": "runtime",
+    "grape_t_event_agent_logs": "runtime",
+    "grape_t_event_agent_logs_backup": "runtime"
   },
   "views": {
     "admin_accounts": [

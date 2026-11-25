@@ -189,14 +189,15 @@ def _collect_tool_uses_from_agent_logs(event_seq) -> list:
     if not event_seq:
         return []
     try:
-        with db_lock:
-            c = db.cursor()
-            row = c.execute("SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
-        if not row or not row[0]:
+        # Issue #4366：agent_logs 已拆进 append-only 子表，统一走带上限的读侧
+        # （新表空回退旧列，灰度期两种落库形态都能回查到写操作证据）。
+        from src.domains.runtime.event_store import get_agent_logs
+        _logs, _truncated = get_agent_logs(event_seq)
+        if not _logs:
             return []
-        _logs = json.loads(row[0]) if isinstance(row[0], str) else (row[0] or [])
-        if not isinstance(_logs, list):
-            return []
+        if _truncated:
+            # 截断只影响早期日志；tool_use 证据通常落在最近窗口，仍按窗口内结果判定
+            log.debug(f"transient_retry: agent_logs truncated for seq={event_seq}")
         _tus = []
         for _entry in _logs:
             if not isinstance(_entry, dict):

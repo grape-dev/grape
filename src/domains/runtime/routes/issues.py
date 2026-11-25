@@ -3418,19 +3418,22 @@ def _attach_event_payloads(group_map: dict) -> None:
             # payload 不截断：Issue #996 复审指出先 SUBSTR 再 json.loads 会在
             # >32KB 时解析失败，导致 files/guard_impact 静默丢失；投影后仅保留
             # files/guard_impact 两个视图，内存占用随行释放。
+            # Issue #4366：agent_logs 不再整列读（已拆进 append-only 子表），
+            # 日志由 get_agent_logs_map 按上限投影（新表空回退旧列）。
             c.execute(
-                f"SELECT seq, SUBSTR(structured_output, 1, {cap + 1}), "
-                f"SUBSTR(agent_logs, 1, {cap + 1}), payload "
+                f"SELECT seq, SUBSTR(structured_output, 1, {cap + 1}), payload "
                 f"FROM events WHERE seq IN ({placeholders})",
                 seqs)
-            rows = {int(r[0]): (r[1], r[2], r[3] if len(r) > 3 else None)
+            rows = {int(r[0]): (r[1], r[2] if len(r) > 2 else None)
                     for r in c.fetchall()}
+        from src.domains.runtime.event_store import get_agent_logs_map
+        logs_map = get_agent_logs_map(seqs, max_bytes=cap)
     except Exception:
         return
     picked = set()
     for p in picks:
         picked.add(id(p))
-        raw_so, raw_logs, raw_payload = rows.get(int(p["seq"]), (None, None, None))
+        raw_so, raw_payload = rows.get(int(p["seq"]), (None, None))
         if raw_payload:
             from src.api.event_payload_view import payload_view_from_json
             p.update(payload_view_from_json(raw_payload, seq=p["seq"]))
@@ -3442,14 +3445,11 @@ def _attach_event_payloads(group_map: dict) -> None:
                     p["output"] = _json.loads(raw_so)
                 except Exception:
                     p["output"] = None
-        if raw_logs:
-            if len(raw_logs) > cap:
-                p["logs_truncated"] = True
-            else:
-                try:
-                    p["logs"] = _json.loads(raw_logs)
-                except Exception:
-                    p["logs"] = []
+        _logs, _logs_truncated = logs_map.get(int(p["seq"]), ([], False))
+        if _logs:
+            p["logs"] = _logs
+        if _logs_truncated:
+            p["logs_truncated"] = True
     for evs in group_map.values():
         for e in evs:
             if id(e) not in picked:

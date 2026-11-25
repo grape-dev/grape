@@ -5,7 +5,7 @@
 → stream_runtime → report/complete/fail。本机引擎走 direct（`_execute_agent`），不走队列。
 """
 from src.kernel.user_ids import has_user_id
-import os, json, re, threading, time, uuid
+import os, json, re, threading, time, uuid, contextlib
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
 from src.kernel.config import log
@@ -94,6 +94,40 @@ class _DomainDbProxy:
 
 
 _rt_db = _DomainDbProxy()
+#: 默认实例（测试会 monkeypatch `service._rt_db` 为假连接；据此判断是否被替换）
+_DEFAULT_RT_DB = _rt_db
+
+
+@contextlib.contextmanager
+def _messages_write_db():
+    """messages 落库连接（Issue #4366）：不持进程级全局 db_lock。
+
+    - 测试/调用方替换 `_rt_db`：沿用替换对象（Issue #2524 回归契约：commit/rollback 可断言）；
+    - 生产单库 SQLite：每次一次性独立连接（不跨线程共用主连接，避免事务交织）；
+    - 三库/MySQL：`_rt_db` 走域连接/连接池，每条 cursor 独立连接（等价 autocommit 短事务）。
+    """
+    if _rt_db is not _DEFAULT_RT_DB:
+        yield _rt_db
+        return
+    conn = None
+    try:
+        from src.kernel import db_registry
+        if db_registry.current_domain() == "runtime" and not db_registry.uses_own_dsn("runtime"):
+            from src.kernel import session_manager
+            conn = session_manager.new_sqlite_connection()
+    except Exception as _e:  # noqa: BLE001 - 连接探测失败回落 _rt_db（旧语义零回归）
+        log.debug(f"messages write conn probe failed: {_e}")
+        conn = None
+    if conn is None:
+        yield _rt_db
+        return
+    try:
+        yield conn
+    finally:
+        try:
+            conn.close()
+        except Exception as _e:  # noqa: BLE001
+            log.debug(f"messages write conn close failed: {_e}")
 
 
 def _cursor_for(domain: str, write: bool = False):
@@ -4462,40 +4496,22 @@ def report_messages(task_id, messages, seq_start: int | None = None) -> dict | N
                                              issue_num_hint=hint)
         except Exception as e:
             log.warning(f"report_messages archive failed: {e}")
-    # weekly-05：执行消息同时落 events.agent_logs（详情页「处理记录」，替代 event.json logs 依赖）
+    # Issue #4366：执行消息落 events.agent_logs 改 append-only 子表（不再全局锁内整列重写）。
+    # 旧实现「SELECT 全量 → 拼接 → UPDATE 整列」在生产单行 833KB 时把 db_lock 拖成 78–121s；
+    # 现在只 INSERT 到 grape_t_event_agent_logs，上限（500 条/256KB/单条 8KB 截断）由该
+    # 函数内部窗口维持。读侧 get_agent_logs 新表空时回退旧列（direct executor 路径兼容）。
     if task.get("event_seq"):
         try:
-            import json as _json
             _logs = [{"type": m.get("type", "log"),
                       "data": m.get("data"),
                       "ts": datetime.now(timezone.utc).isoformat()}
                      for m in (messages or []) if isinstance(m, dict)]
             if _logs:
-                from src.kernel.session_manager import db as _edb, db_lock as _edbl
-                with _edbl:
-                    _c2 = _rt_db.cursor()
-                    _c2.execute(
-                        "SELECT agent_logs FROM events WHERE seq=?",
-                        (task["event_seq"],))
-                    _row = _c2.fetchone()
-                    _prev = []
-                    try:
-                        _prev = _json.loads(_row[0]) if (_row and _row[0]) else []
-                    except Exception:
-                        _prev = []
-                    _c2.execute(
-                        "UPDATE events SET agent_logs=? WHERE seq=?",
-                        (_json.dumps(_prev + _logs, ensure_ascii=False), task["event_seq"]))
-                    _rt_db.commit()
+                from src.domains.runtime.event_store import append_event_agent_logs
+                append_event_agent_logs(task["event_seq"], _logs)
         except Exception as e:
-            # 分库后这条连接是 autocommit=False 的线程级连接：异常时不回滚会把事务
-            # 和行锁一直挂着，后续任何写 events/task_messages 的会话都要等满
-            # innodb_lock_wait_timeout(50s) 才 1205，回报随之丢失（流水线停在上一棒）。
-            try:
-                _rt_db.rollback()
-            except Exception:
-                pass
-            log.warning(f"report_messages events.agent_logs failed: {e}")
+            # 追加失败不影响 messages 主流程（与旧实现一致的「告警不阻断」语义）
+            log.warning(f"report_messages event_agent_logs append failed: {e}")
     # 结构化落库（task_messages，双后端一致；seq 服务端生成 MAX+1，UNIQUE 防重放）
     # 收集落库后的 (原始消息, seq) 对，供 fanout 透传 seq（前端按 seq 去重，跨主 DB 尾随双通道不重复渲染）
     # QA 复审（Spec #1/#4）：只对 dict 消息消耗 seq；INSERT 命中 UNIQUE（预留 seq 与
@@ -4504,43 +4520,67 @@ def report_messages(task_id, messages, seq_start: int | None = None) -> dict | N
     _seq_messages: list[dict] = []
     _receipt: dict | None = None
     if _persistable:
+        # Issue #4366：messages 落库移出进程级全局 db_lock（原 `with db_lock:` 整段）。
+        # 全局锁内 SELECT MAX+INSERT 会被 4 主控并发回报拖成分钟级持有；改为独立短事务
+        # （MySQL 走域连接/连接池每 cursor 独连；SQLite 单库用一次性独立连接），
+        # 一致性由 UNIQUE(task_id, seq) + 冲突重试 ≤3 兜底。
         try:
-            with db_lock:
-                c = _rt_db.cursor()
-                if seq_start is not None:
-                    seq = int(seq_start)
-                else:
-                    c.execute("SELECT COALESCE(MAX(seq),0) FROM task_messages WHERE task_id=?", (task_id,))
-                    seq = (c.fetchone()[0] or 0) + 1
+            with _messages_write_db() as _mdb:
+                c = _mdb.cursor()
                 _seq_first = None
-                for m in _persistable:
+                _reserved = int(seq_start) if seq_start is not None else None
+                for _off, m in enumerate(_persistable):
                     _t = m.get("type", "log")
                     _d = m.get("data")
                     tool, content, input_json, output = _normalize_message(_t, _d)
                     # created_at 显式写 UTC ISO（时间本地化：MySQL 表默认 now() 为 CST 无时区，
                     # 双后端存储语义统一，读时 normalize_event_time 幂等）
-                    _row = (task_id, seq, _t, tool, content, input_json, output,
-                            datetime.now(timezone.utc).isoformat())
-                    try:
-                        c.execute(
-                            "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                            _row)
-                    except Exception as _ie:
-                        # seq 撞号（预留范围与异步落库/补报重放并发）：改用 MAX+1 重试一次，
-                        # 不允许 INSERT OR IGNORE 式静默丢消息（QA Spec #4 seq 重复风险）
-                        c.execute("SELECT COALESCE(MAX(seq),0) FROM task_messages WHERE task_id=?", (task_id,))
-                        seq = (c.fetchone()[0] or 0) + 1
-                        c.execute(
-                            "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                            (task_id, seq, _t, tool, content, input_json, output,
-                             datetime.now(timezone.utc).isoformat()))
-                        log.warning(f"report_messages: task={task_id} seq conflict, reallocated to {seq}")
+                    _now = datetime.now(timezone.utc).isoformat()
+                    _ok = False
+                    _last_err = None
+                    for _attempt in range(3):
+                        try:
+                            if _reserved is not None:
+                                # 路由层已 peek 预留批次起点：沿用显式 seq（撞号时重新分配）
+                                seq = _reserved + _off
+                                c.execute(
+                                    "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                                    (task_id, seq, _t, tool, content, input_json, output, _now))
+                            else:
+                                # Issue #4366：单语句原子分配 seq（INSERT ... SELECT MAX+1），
+                                # 不持全局锁也能保证跨主控不撞号；UNIQUE(task_id, seq) 兜底重试。
+                                c.execute(
+                                    "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, created_at) "
+                                    "SELECT ?, COALESCE(MAX(seq),0)+1, ?, ?, ?, ?, ?, ? "
+                                    "FROM task_messages WHERE task_id=?",
+                                    (task_id, _t, tool, content, input_json, output, _now, task_id))
+                                _rid = getattr(c, "lastrowid", None)
+                                if _rid:
+                                    _sr = c.execute(
+                                        "SELECT seq FROM task_messages WHERE id=?", (_rid,)).fetchone()
+                                    seq = int(_sr[0]) if _sr else 0
+                                else:
+                                    _sr = c.execute(
+                                        "SELECT COALESCE(MAX(seq),0) FROM task_messages WHERE task_id=?",
+                                        (task_id,)).fetchone()
+                                    seq = int((_sr[0] if _sr else 0) or 0)
+                            _ok = True
+                            break
+                        except Exception as _ie:
+                            # seq 撞号（并发落库/重放/预留范围）：重新分配并退避，重试 ≤3。
+                            # 不允许 INSERT OR IGNORE 式静默丢消息（QA Spec #4 seq 重复风险）。
+                            _last_err = _ie
+                            _reserved = None  # 预留起点撞号 → 后续尝试改单语句原子分配
+                            if _attempt < 2:
+                                time.sleep(0.01 * (2 ** _attempt))
+                    if not _ok:
+                        raise _last_err or RuntimeError("task_messages insert retries exhausted")
                     if _seq_first is None:
                         _seq_first = seq
                     # 透传 seq 给 fanout（done 终态消息 _to_payload 返回 None 不会推送，但 seq 仍记录）
                     _seq_messages.append({**m, "seq": seq})
                     seq += 1
-                _rt_db.commit()
+                _mdb.commit()
                 _receipt = {"count": len(_seq_messages), "seq_start": _seq_first,
                             "seq_end": _seq_messages[-1].get("seq")}
                 # Issue #975：批次回执日志（seq 起止 + 条数）——master 侧对账凭证
@@ -4548,9 +4588,10 @@ def report_messages(task_id, messages, seq_start: int | None = None) -> dict | N
                     log.info(f"report_messages: task={task_id} persisted count={len(_seq_messages)} "
                              f"seq_range={_seq_first}..{_seq_messages[-1].get('seq')}")
         except Exception as e:
-            # 同上：半批插入失败后必须回滚，否则线程级连接把已插入行的锁带到后续任务
+            # 半批插入失败必须回滚，否则连接把已插入行的锁带到后续任务（Issue #2524）
             try:
-                _rt_db.rollback()
+                _mdb_ref = locals().get("_mdb", _rt_db)
+                _mdb_ref.rollback()
             except Exception:
                 pass
             log.warning(f"report_messages task_messages insert failed: {e}")

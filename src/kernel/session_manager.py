@@ -291,6 +291,25 @@ class _LazyDB:
 db = _LazyDB()
 
 
+def new_sqlite_connection():
+    """单库拓扑下的一次性独立 SQLite 连接（Issue #4366）。
+
+    为什么要独立连接：进程主连接（`db`）被全局 `db_lock` 串行化，messages 落库要移出
+    全局锁后不能再与其它线程共用同一事务状态。WAL + busy_timeout=5000 保证跨连接写安全。
+    MySQL 后端返回 None（调用方走域连接/连接池，每 cursor 独立连接）。
+    """
+    if _is_mysql_backend():
+        return None
+    path = os.path.abspath(os.environ.get("DEVOPS_DB_PATH", default_db_path()))
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            pass
+    return _build_sqlite_db(path)
+
+
 def reset_db_connection() -> None:
     """丢弃当前连接，下次访问自动重连（测试重建库后调用）。"""
     lock = object.__getattribute__(db, "_lock")

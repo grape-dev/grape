@@ -63,6 +63,11 @@ _HOLDER: Any = None
 _HOLDS: Any = None
 _TIMEOUTS: Any = None
 _WATCHDOG_HITS_METRIC: Any = None
+_HOLD_MAX_HITS: Any = None
+
+# Issue #4366：持锁上限护栏（默认 5s）。超限只告警 + 计数 + 降级标记，**不 kill**：
+# 强制 rollback 会丢 messages 回报形成数据缺口；降级由调用方把幂等追加写改走无锁短事务。
+HOLD_MAX_ENV = "DB_LOCK_HOLD_MAX_S"
 
 # 从毫秒到 5 分钟：卡顿现场一次就是 100s 量级，桶要覆盖到
 _BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
@@ -71,6 +76,11 @@ _SLOW_WAIT_S = float(os.environ.get("DB_LOCK_SLOW_WAIT_S", "2.0") or 2.0)
 _SLOW_HOLD_S = float(os.environ.get("DB_LOCK_SLOW_HOLD_S", "2.0") or 2.0)
 
 # ===== 有界等锁预算（Issue #4295）：配置在调用时按 env 现读，便于单测 monkeypatch =====
+
+def hold_max_s() -> float:
+    """持锁上限（秒，``DB_LOCK_HOLD_MAX_S``，默认 5；<=0 关闭）。调用时现读。"""
+    return _env_float(HOLD_MAX_ENV, 5.0)
+
 
 ACQUIRE_TIMEOUT_ENV = "DB_LOCK_ACQUIRE_TIMEOUT_S"
 _ACQUIRE_TIMEOUT_DEFAULT_S = 5.0
@@ -261,7 +271,7 @@ def install(registry: Any) -> None:
     collector 并清空 `_CHILD_CACHE` —— 缓存的子 metric 属于上一个 registry，不清空
     会让新 registry 永远读到 0。生产只有一份 registry，行为不受影响。
     """
-    global _WAIT, _HOLD, _WAITERS, _HOLDER, _HOLDS, _TIMEOUTS, _WATCHDOG_HITS_METRIC
+    global _WAIT, _HOLD, _WAITERS, _HOLDER, _HOLDS, _TIMEOUTS, _WATCHDOG_HITS_METRIC, _HOLD_MAX_HITS
     from prometheus_client import Counter, Gauge, Histogram
 
     try:
@@ -307,6 +317,13 @@ def install(registry: Any) -> None:
             ["owner"],
             registry=registry,
         )
+        # Issue #4366：持锁超 DB_LOCK_HOLD_MAX_S 的次数（只告警+降级，不 kill）。
+        _HOLD_MAX_HITS = Counter(
+            "grape_db_lock_hold_max_exceeded_total",
+            "db_lock holds that exceeded DB_LOCK_HOLD_MAX_S (Issue #4366).",
+            ["owner"],
+            registry=registry,
+        )
     except ValueError:  # pragma: no cover - 同一 registry 重复注册（幂等）
         return None
     # 子 metric 已绑定到新 registry：旧 registry 的子 metric 缓存必须失效。
@@ -349,6 +366,23 @@ def _current_holder_desc() -> str:
             if st.get("depth", 0) > 0:
                 return f"{st.get('owner')}#{st.get('rid')}"
     return "-"
+
+
+def over_hold_budget(now: float | None = None) -> bool:
+    """当前线程是否已持有 db_lock 超过 ``DB_LOCK_HOLD_MAX_S``（Issue #4366）。
+
+    供「幂等追加写」在临界区内判断是否降级为无锁短事务。只读快照，不取锁、不 kill。
+    """
+    limit = hold_max_s()
+    if limit <= 0:
+        return False
+    now = time.perf_counter() if now is None else float(now)
+    tid = threading.get_ident()
+    with _STATE_GUARD:
+        st = _STATE.get(tid)
+        if not st or st.get("depth", 0) <= 0:
+            return False
+        return (now - float(st.get("since") or now)) >= limit
 
 
 class TrackedRLock:
@@ -535,6 +569,27 @@ class TrackedRLock:
                 )
             except Exception as _le:
                 _dbg.debug("db_lock slow-hold log failed: %s", _le)
+        # Issue #4366：持有上限护栏——超限 ERROR + 计数 + 降级标记（release 后该线程
+        # 的幂等追加写可走无锁短事务）。不 rollback、不 kill，避免丢 messages 回报。
+        limit = hold_max_s()
+        if limit > 0 and held >= limit:
+            if _HOLD_MAX_HITS is not None:
+                try:
+                    _HOLD_MAX_HITS.labels(owner=st["owner"]).inc()
+                except Exception as _me:  # pragma: no cover
+                    _dbg.debug("db_lock hold-max metric failed: %s", _me)
+            try:
+                _log().error(
+                    "db_lock hold max exceeded: held=%.2fs limit=%.2fs owner=%s "
+                    "(degraded, not killed; idempotent appends may bypass lock)",
+                    held, limit, f"{st['owner']}#{st['rid']}",
+                    extra={"db_lock_held_s": round(held, 3),
+                           "db_lock_hold_max_s": round(limit, 3),
+                           "db_lock_owner": st["owner"],
+                           "db_lock_degraded": True},
+                )
+            except Exception as _le:
+                _dbg.debug("db_lock hold-max log failed: %s", _le)
 
 
 def snapshot() -> list[dict]:

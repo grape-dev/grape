@@ -638,10 +638,9 @@ def test_retry_notify_emits_task_retry_event():
         c.execute("UPDATE events SET status='running' WHERE seq=?", (seq,))
         db.commit()
     assert tr.retry_transient_task(TID, -1, "connection reset by peer") is True
-    with db_lock:
-        row = db.cursor().execute(
-            "SELECT agent_logs FROM events WHERE seq=?", (seq,)).fetchone()
-    logs = json.loads(row[0]) if row and row[0] else []
+    # Issue #4366：agent_logs 已拆进 append-only 子表，统一走带上限的读侧
+    from src.domains.runtime.event_store import get_agent_logs
+    logs, _truncated = get_agent_logs(seq)
     assert any(l.get("type") == "task:retry" and "第 1/3 次" in str(l.get("data"))
                for l in logs)
 
@@ -862,9 +861,9 @@ def test_do_requeue_archives_prior_errors_to_agent_logs():
     errs = _task_errors()
     assert len(errs) == 1 and errs[0].get("error_code") == "TRANSIENT_RETRY"
     # 事件侧 agent_logs 有归档（含旧诊断、不含 TRANSIENT_RETRY 自身记录）
-    with db_lock:
-        logs = db.cursor().execute("SELECT agent_logs FROM events WHERE seq=?", (seq,)).fetchone()
-    entries = json.loads(logs[0]) if logs and logs[0] else []
+    # Issue #4366：agent_logs 已拆进 append-only 子表，统一走带上限的读侧
+    from src.domains.runtime.event_store import get_agent_logs
+    entries, _truncated = get_agent_logs(seq)
     _arch = [l for l in entries if "重试轮次归档" in str(l.get("data", ""))]
     assert _arch, "archive entry missing in agent_logs"
     _archived_txt = _arch[-1]["data"]
