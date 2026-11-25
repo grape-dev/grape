@@ -542,15 +542,6 @@ def _run_regen_update_baseline(monkeypatch, tmp_path, current_paths,
                         calls.append(schema) or {
                             "endpoint_count": len(schema["paths"]),
                             "change_reason": change_reason})
-    # 组级完整性基线同样隔离：写真实 contracts/openapi_baseline.json 会把仓库文件
-    # 覆盖成合成 schema（QA G-5 新增的第二条基线通道）
-    integrity_calls = []
-    monkeypatch.setattr(regen, "write_contract_integrity_baseline",
-                        lambda schema, change_reason="", path=None:
-                        integrity_calls.append(schema) or {
-                            "endpoint_count": len(schema["paths"]),
-                            "groups": [],
-                            "change_reason": change_reason})
     rc = regen.main(["--update-baseline", "--reason", reason])
     return rc, calls
 

@@ -1,4 +1,4 @@
-"""（#2084 移植：路径适配 arch11 domains 形态）Issue #2084：写操作幂等键（Idempotency-Key 请求头 + grape_t_idempotency_keys 表）。
+"""（#2084 移植：路径适配 arch11 domains 形态）Issue #2084：写操作幂等键（Idempotency-Key 请求头 + idempotency_keys 表）。
 
 背景（eval-F10 残留 / chat send 重复通知 id 9/10 实证）：写超时（504 uncertain）后
 调用方只能回读核对，缺服务端防重复机制——同一逻辑操作的重试/重复提交会再次执行上游
@@ -45,12 +45,12 @@ def tk(monkeypatch):
 
 @pytest.fixture()
 def _cleanup_idem_rows():
-    """每用例清空 grape_t_idempotency_keys（隔离，防同键跨用例串扰）。"""
+    """每用例清空 idempotency_keys（隔离，防同键跨用例串扰）。"""
     from src.session_manager import db, db_lock
     from src.domains.mgmt import idempotency
     idempotency.ensure_table()
     with db_lock:
-        db.execute("DELETE FROM grape_t_idempotency_keys")
+        db.execute("DELETE FROM idempotency_keys")
         db.commit()
     yield
 
@@ -62,9 +62,9 @@ def _age_rows(seconds: int, status: str | None = None):
     past = (datetime.now() - timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")
     with db_lock:
         if status is None:
-            db.execute("UPDATE grape_t_idempotency_keys SET created_at=?, updated_at=?", (past, past))
+            db.execute("UPDATE idempotency_keys SET created_at=?, updated_at=?", (past, past))
         else:
-            db.execute("UPDATE grape_t_idempotency_keys SET created_at=?, updated_at=? WHERE status=?",
+            db.execute("UPDATE idempotency_keys SET created_at=?, updated_at=? WHERE status=?",
                        (past, past, status))
         db.commit()
 

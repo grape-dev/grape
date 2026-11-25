@@ -2508,7 +2508,7 @@
           "git-repo"
         ],
         "summary": "Repository contents: root directory listing",
-        "description": "Repository root directory listing (empty path returns the GitCode root array).",
+        "description": "Repository root directory listing (empty path returns the GitCode root array). On upstream 404 the response keeps HTTP 404 and detail.code=404 but adds detail.error_code distinguishing ref_not_found / path_not_in_ref / type_mismatch, echoing the effective ref and requested path; indeterminate causes pass the upstream 404 through unchanged (Issue #3317). An empty upstream array is re-resolved via the single-level tree so entries are never silently dropped (Issue #9768).",
         "operationId": "gitrepo_contents_root",
         "parameters": [
           {
@@ -2582,7 +2582,7 @@
           "git-repo"
         ],
         "summary": "Repository contents: dir listing or file content (base64)",
-        "description": "Repository contents via the Git provider: empty/root or directory returns an entry list; a file returns base64 content.",
+        "description": "Repository contents via the Git provider: empty/root or directory returns an entry list; a file returns base64 content. On upstream 404 the response keeps HTTP 404 and detail.code=404 but adds detail.error_code distinguishing ref_not_found / path_not_in_ref / type_mismatch, echoing the effective ref and requested path; indeterminate causes pass the upstream 404 through unchanged (Issue #3317). Directory listing behaves the same with or without a trailing slash, and an empty upstream array is re-resolved via the single-level tree so entries are never silently dropped (Issue #9768).",
         "operationId": "gitrepo_contents",
         "parameters": [
           {
@@ -2618,11 +2618,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "分支/引用",
+              "description": "分支/tag/commit SHA；空=默认分支",
               "default": "",
               "title": "Ref"
             },
-            "description": "分支/引用"
+            "description": "分支/tag/commit SHA；空=默认分支"
           }
         ],
         "responses": {
@@ -35933,6 +35933,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "7da91ca1a",
-  "x-generated-at": "2026-11-25T06:57:35.057857+00:00"
+  "x-source-commit": "4bed59a3d",
+  "x-generated-at": "2026-11-25T08:11:53.007173+00:00"
 }

@@ -10,7 +10,8 @@
 出参结构 = gitcode 平台实际结构（与技能 `gitcode-api-reference.md` 一致，见 docs/openapi/10-git-repos.md）。
 """
 from src.kernel.user_ids import has_user_id
-from fastapi import APIRouter, Depends, HTTPException, Query
+import urllib.parse
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any
 
@@ -828,7 +829,6 @@ def _default_ref(p: str, owner: str, repo: str, user: dict) -> str:
         log.warning(f"gitrepo_tree: resolve default ref failed: {e}")
     return "main"
 
-
 def _ref_to_tree_sha(p: str, owner: str, repo: str, ref: str, user: dict) -> str | None:
     """ref 解析为无斜杠的 tree/commit sha（git-repo-tree-slash-ref-design §3.1）。
 
@@ -886,42 +886,404 @@ def _github_tree_sha(owner: str, repo: str, ref: str, user: dict) -> str:
     return ref
 
 
-@router.get("/{owner}/{repo}/contents", operation_id="gitrepo_contents_root", summary="Repository contents: root directory listing", description="Repository root directory listing (empty path returns the GitCode root array).")
+def _norm_contents_path(path: str) -> str:
+    """contents 路径归一（Issue #3311）：压掉前导/重复/尾随斜杠与 `.` 段。
+
+    结尾斜杠只影响「首查形态」（调用方写法保留，见 get_file_content），此处产出用于
+    重试变体与存在性探测的规范形态；文件路径与 `..` 段不在归一范围（语义交上游判定）。
+    """
+    return "/".join(s for s in (path or "").strip().split("/") if s not in ("", "."))
+
+
+def _contents_get(p: str, owner: str, repo: str, path: str, ref: str, token: str):
+    """contents 单次列举/取文（path 为规范形态，结尾斜杠由调用方显式拼）。"""
+    return _vcs_req(p, "GET", _vcs_url(owner, repo, "/contents/" + path, {"ref": ref}, p), token)
+
+
+def _is_empty_listing(data) -> bool:
+    """contents 的「空目录列举」形态：空数组（单文件对象/非空数组均不是）。"""
+    return isinstance(data, list) and not data
+
+
+_CONTENTS_NOTE_HEADER = "X-Grape-Contents-Note"
+
+
+def _contents_note(path: str, exists: bool | None) -> str:
+    """空结果提示头（HTTP 头值须 latin-1 安全 → 路径 percent-encode）。"""
+    _hp = urllib.parse.quote(path, safe="/")
+    if exists:
+        return (f"empty-directory: {_hp} exists on the ref but its listing is empty; "
+                "Git trees normally keep no empty directory - check the ref/path")
+    return (f"listing-empty: {_hp} returned no entries for both path forms and the "
+            "existence probe could not complete (upstream error) - result undetermined")
+
+
+def _validate_contents_ref(p: str, owner: str, repo: str, ref: str, user: dict) -> str:
+    """Issue #3518：contents ref 存在性预校验（与 tree #734 语义对齐）。
+
+    - 空 ref：保持默认分支行为不变，直接返回。
+    - 完整 40-hex SHA：直连零回归（不做提交解析，避免 tree sha 误判）。
+    - 其余 ref（branch/tag）：复用 `_ref_to_tree_sha` 经 `commits?sha={ref}` 校验；
+      解析不到 → 404 统一包络 `ref not found: <ref>`（PR 编号等非法 ref 不再静默
+      返回其他分支内容）。
+    """
+    ref = (ref or "").strip()
+    if not ref or _FULL_SHA_RE.fullmatch(ref):
+        return ref, None
+    _sha = _ref_to_tree_sha(p, owner, repo, ref, user)
+    if not _sha:
+        raise HTTPException(status_code=404, detail=_vcs_404_detail(
+            404, f"ref not found: {ref}", owner, repo, ref))
+    return ref, _sha  # path 由调用方在包络外补（见 _contents_resolve_or_404 的 raise 处）
+
+
+_CONTENTS_PATH_NOT_IN_REF = "path_not_in_ref"
+_CONTENTS_TYPE_MISMATCH = "type_mismatch"
+
+
+def _default_ref_lookup(p: str, owner: str, repo: str, user: dict) -> str | None:
+    """解析默认分支；解析失败返回 None（Issue #3317 QA 复审：不让猜测的 main 冒充事实）。
+
+    S89/D65 树家族卡派生——github_api 族读仓库详情 default_branch，v5 系用 branches[0]。
+    与 `_default_ref` 的唯一差别是失败语义：tree/产物清理等既有调用方需要「总能拿到一个
+    分支名」的历史行为，故保留 `_default_ref` 的 main 兜底；contents 归因必须区分
+    「默认分支已解析」与「解析失败」（失败 = 归因不可判定 → 透传），因此用本函数。
+    """
+    try:
+        if _tree_family(p) == "github_api":
+            data = _vcs_req(p, "GET", _vcs_url(owner, repo, "", None, p), _repo_token(owner, repo, user, p))
+            if isinstance(data, dict) and data.get("default_branch"):
+                return data["default_branch"]
+        else:
+            data = _vcs_req(p, "GET", _vcs_url(owner, repo, "/branches", {"per_page": 1}, p),
+                            _repo_token(owner, repo, user, p))
+            if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("name"):
+                return data[0]["name"]
+    except Exception as e:
+        log.warning(f"gitrepo_tree: resolve default ref failed: {e}")
+    return None
+
+
+def _default_ref(p: str, owner: str, repo: str, user: dict) -> str:
+    """解析默认分支（ref 空时）；解析失败兜底 "main"（历史语义，tree/产物清理沿用）。
+
+    ⚠️ contents 归因（Issue #3317）不要用本函数：兜底 "main" 会在**另一个分支**上做归因，
+    归因必须能区分「默认分支已解析」与「解析失败」→ 用 `_default_ref_lookup`。
+    """
+    try:
+        if _tree_family(p) == "github_api" or _hooks_mod_of(p) is not None:
+            data = _vcs_req(p, "GET", _vcs_url(owner, repo, "", None, p), _repo_token(owner, repo, user, p))
+            if isinstance(data, dict) and data.get("default_branch"):
+                return data["default_branch"]
+        if _hooks_mod_of(p) is not None:
+            return "main"
+        return _tree_sha_of(p, owner, repo, "main", user) and "main" or "main"
+    except Exception:
+        return "main"
+
+
+def _contents_404(error_code: str, message: str, owner: str, repo: str, ref: str,
+                  path: str):
+    """contents 组 404 统一包络：code 保持 int 404（契约不变）+ error_code 成因字符串。"""
+    raise HTTPException(status_code=404, detail=_vcs_404_detail(
+        404, message, owner, repo, ref, path, error_code=error_code))
+
+
+def _contents_ref_probe(p: str, owner: str, repo: str, ref: str,
+                        user: dict) -> tuple[str, str | None]:
+    """一次解析 ref：存在性 + 根 tree sha（Issue #3317 QA 复审：commits 探测只打一次）。
+
+    返回 (state, root_tree_sha)：
+    - ``("exists", sha)``  ref 可解析（sha = 该 ref 最新 commit 的 tree sha；结构异常时 None）
+    - ``("missing", None)`` 上游确认 ref 不存在（404 / 空列表）
+    - ``("unknown", None)`` 探测失败（上游 5xx / 传输异常 / 结构异常）→ 归因不可判定
+    """
+    try:
+        if _tree_family(p) == "github_api":
+            data = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/commits/{ref}", {"per_page": 1}, p),
+                            _repo_token(owner, repo, user, p))
+        else:
+            data = _vcs_req(p, "GET", _vcs_url(owner, repo, "/commits", {"sha": ref, "per_page": 1}, p),
+                            _repo_token(owner, repo, user, p))
+    except HTTPException as e:
+        log.warning(f"gitrepo_contents: ref probe HTTP {e.status_code} for ref={ref}")
+        return ("missing", None) if e.status_code == 404 else ("unknown", None)
+    except Exception as e:
+        log.warning(f"gitrepo_contents: ref probe failed for ref={ref}: {e}")
+        return ("unknown", None)
+    if isinstance(data, list):
+        commit = data[0] if data else None
+    elif isinstance(data, dict):
+        commit = data
+    else:
+        commit = None
+    if commit is None:
+        return ("missing", None)
+    if not isinstance(commit, dict):
+        return ("unknown", None)
+    commit_obj = commit.get("commit")
+    tree = commit_obj.get("tree") if isinstance(commit_obj, dict) else None
+    tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+    return ("exists", tree_sha or commit.get("sha") or None)
+
+
+def _contents_tree_entries(p: str, owner: str, repo: str, sha: str, user: dict) -> list | None:
+    """单层 tree 条目；None = 探测失败（上游错误/结构异常），调用方按 unknown 透传。"""
+    try:
+        data = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/git/trees/{sha}", None, p),
+                        _repo_token(owner, repo, user, p))
+    except Exception as e:
+        log.warning(f"gitrepo_contents: tree lookup failed sha={sha}: {e}")
+        return None
+    entries = data.get("tree") if isinstance(data, dict) else data
+    return entries if isinstance(entries, list) else None
+
+
+def _contents_path_locate(p: str, owner: str, repo: str, root_sha: str, path: str,
+                          user: dict) -> tuple[str, str | None, str]:
+    """在 ref 的树里定位 path（Issue #3317 QA 复审：四态可判定，探测失败不冒充不存在）。
+
+    返回 ``(state, sha, blocked_at)``：
+    - ``("tree", sha, "")``     末段是目录（sha 为其 tree sha）
+    - ``("blob", sha, "")``     末段是文件（含 submodule ``commit`` 条目）
+    - ``("blocked", None, seg)`` 中途某段是文件（继续下钻 = 文件当目录，与末段文件同因）
+    - ``("absent", None, "")``  逐层树均正常，某段无匹配（**确认**不存在）
+    - ``("unknown", None, "")`` 上游错误/结构异常 → 归因不可判定，调用方透传
+
+    逐段单层下钻（避免 GitCode recursive 丢 blob 的破碎树）。
+    """
+    segs = [s for s in (path or "").split("/") if s]
+    if not segs:
+        return ("tree", root_sha, "")
+    sha = root_sha
+    for i, seg in enumerate(segs):
+        entries = _contents_tree_entries(p, owner, repo, sha, user)
+        if entries is None:
+            return ("unknown", None, "")
+        entry = next((e for e in entries if isinstance(e, dict)
+                      and (e.get("name") == seg or e.get("path") == seg)), None)
+        if entry is None:
+            return ("absent", None, "")
+        kind = entry.get("type")
+        if i == len(segs) - 1:
+            if kind == "tree":
+                return ("tree", entry.get("sha") or None, "")
+            if kind in ("blob", "commit"):
+                return ("blob", entry.get("sha") or None, "")
+            return ("unknown", None, "")
+        if kind != "tree":
+            return ("blocked", None, "/".join(segs[:i + 1]))
+        sha = entry.get("sha")
+        if not sha:
+            return ("unknown", None, "")
+    return ("unknown", None, "")
+
+
+def _contents_dir_listing(p: str, owner: str, repo: str, dir_sha: str, dir_path: str,
+                          user: dict) -> list | None:
+    """用单层 tree 条目合成 contents 目录列表（#9768：上游 200 [] 丢条目时补齐）。
+
+    条目形状对齐 contents 契约（type=dir/file + name/path/sha，path 为仓库相对路径）；
+    目录为空或探测失败 → None（调用方原样返回上游空数组）。
+    """
+    entries = _contents_tree_entries(p, owner, repo, dir_sha, user)
+    if not entries:
+        return None
+    out = []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("name"):
+            continue
+        name = e["name"]
+        out.append({"name": name,
+                    "path": f"{dir_path}/{name}" if dir_path else name,
+                    "type": "dir" if e.get("type") == "tree" else "file",
+                    "sha": e.get("sha") or ""})
+    return sorted(out, key=lambda item: item["name"]) if out else None
+
+
+def _contents_fill_empty_listing(p: str, owner: str, repo: str, path: str, ref: str,
+                                 user: dict, data):
+    """#9768 空数组形态收敛：上游「不带尾斜杠 → 200 []」（条目丢失）时按 tree 补齐。
+
+    仅当响应恰为空数组时触发（正常 200 非空列举零额外调用）：
+    - tree 确认该 path 是目录且有条目 → 返回条目列表（列举不再丢条目，带/不带尾斜杠一致）
+    - tree 确认 path 不存在 / 中途被文件挡住 → 404 path_not_in_ref / type_mismatch（可判定）
+    - 探测不可判定、空目录、末段是文件 → 原样返回上游空数组（透传零破坏）
+    """
+    if not isinstance(data, list) or data:
+        return data
+    norm_path = (path or "").strip("/")
+    req_ref = (ref or "").strip()
+    eff_ref = req_ref or _default_ref_lookup(p, owner, repo, user)
+    if not eff_ref:
+        return data
+    status, root_sha = _contents_ref_probe(p, owner, repo, eff_ref, user)
+    if status != "exists" or not root_sha:
+        return data
+    # Issue #3311：先按带斜杠形态重试一次（原生 contents 条目最完整），拿到非空即返回；
+    # 仍空/失败再走 tree 合成（#9768 语义），两路互为兜底。
+    if norm_path:
+        try:
+            retried = _vcs_req(p, "GET", _vcs_url(owner, repo, "/contents/" + norm_path + "/",
+                                                  {"ref": ref} if (ref or "").strip() else None, p),
+                               _repo_token(owner, repo, user, p))
+            if isinstance(retried, list) and retried:
+                return retried
+        except HTTPException:
+            pass
+        except Exception:
+            pass
+    state, sha, blocked_at = _contents_path_locate(p, owner, repo, root_sha, norm_path, user)
+    if state == "tree" and sha:
+        return _contents_dir_listing(p, owner, repo, sha, norm_path, user) or data
+    if state == "absent" and norm_path:
+        _contents_404(_CONTENTS_PATH_NOT_IN_REF, f"path not found in ref '{eff_ref}': {norm_path}",
+                      owner, repo, eff_ref, path or "")
+    if state == "blocked":
+        _contents_404(_CONTENTS_TYPE_MISMATCH,
+                      f"path traverses file '{blocked_at}' in ref '{eff_ref}', "
+                      f"not a directory: {norm_path}", owner, repo, eff_ref, path or "")
+    return data
+
+
+def _contents_passthrough(upstream: HTTPException, owner: str, repo: str, ref: str,
+                          path: str) -> HTTPException:
+    """归因不可判定 → 构造原样透传异常（上游状态码/message 不变，仅增量回带 ref/path）。
+
+    与归因分支的差别只在「不写 error_code」：成因不可判定时不臆造成因，但请求入参
+    照 Spec AC 回带（调用方仍能定位到自己请求的 ref/path），message 保持上游原文。
+    统一由调用方 `raise _contents_passthrough(...)` 抛出，便于类型收窄（ref 已确定非空）。
+    """
+    detail = dict(upstream.detail) if isinstance(upstream.detail, dict) else {
+        "message": str(upstream.detail)}
+    detail.setdefault("code", upstream.status_code)
+    detail.update({"owner": owner, "repo": repo, "ref": ref, "path": path})
+    return HTTPException(status_code=upstream.status_code, detail=detail)
+
+
+def _contents_fetch(p: str, owner: str, repo: str, path: str, ref: str, user: dict):
+    return _vcs_req(p, "GET", _vcs_url(owner, repo, "/contents/" + (path or ""), {"ref": ref}, p),
+                    _repo_token(owner, repo, user, p))
+
+
+def _contents_resolve_or_404(p: str, owner: str, repo: str, path: str, ref: str, user: dict):
+    """contents 读取：404 按成因归因；200 空数组按 #9768 补齐；正常路径零额外调用。
+
+    - ref 不存在 → 404 error_code=ref_not_found
+    - path 不在该 ref 下 → 404 error_code=path_not_in_ref
+    - 类型不符（文件带尾斜杠 / 文件当目录继续下钻）→ 404 error_code=type_mismatch（同因同码）
+    - 目录列举尾斜杠：path 为目录时去尾斜杠重试，使「带/不带尾斜杠 × 带/不带 ref」四组合一致
+    - 归因不可判定（默认分支解析失败 / 探测异常 / 目录存在但上游列举不可用）→ 原样透传上游 404
+      （透传也回带 ref/path，仅不给 error_code）
+    """
+    req_ref = (ref or "").strip()
+    req_path = path or ""
+    norm_path = req_path.strip("/")
+    # Issue #3517：显式 ref 先做存在性预校验（分支/tag/SHA；PR 编号等非法 ref → 404 ref not found）。
+    # 预校验内部经 commits 解析 → 已确认 ref 存在；探测失败（异常向上抛）时按归因不可判定
+    # 透传上游 404（不放大为 500）。
+    _probe_state: tuple[str, str | None] = ("unknown", None)
+    if req_ref:
+        try:
+            _req_ref_v, _probe_sha = _validate_contents_ref(p, owner, repo, req_ref, user)
+            _probe_state = ("exists", _probe_sha)
+        except HTTPException as e:
+            if e.status_code == 404:
+                # ref 不存在：404 ref not found（预校验语义）；包络补 path 回带（#3094）
+                if isinstance(e.detail, dict):
+                    e.detail.setdefault("path", req_path)
+                raise
+            if e.status_code == 403:
+                raise  # 权限拒绝：透传真实 403（#3094 口径，不许误归因为 path/ref）
+            # 探测上游 5xx/传输异常（#3317 归因口径）：归因不可判定 → unknown → 透传
+            log.warning(f"gitrepo_contents: ref precheck HTTP {e.status_code} for ref={req_ref}")
+        except Exception as e:
+            # 探测上游异常（UpstreamAPIError 等，Issue #3317 归因口径）：归因不可判定，
+            # 保持 ("unknown", None) → 后续归因走透传，不放大为 500
+            log.warning(f"gitrepo_contents: ref precheck failed for ref={req_ref}: {e}")
+    try:
+        data = _contents_fetch(p, owner, repo, path, ref, user)
+    except HTTPException as e:
+        if e.status_code != 404:
+            raise
+        upstream = e
+    else:
+        return _contents_fill_empty_listing(p, owner, repo, norm_path, ref, user, data)
+
+    # 默认分支解析失败 → ref 名未知，任何归因都建立在猜测之上 → 透传（QA 复审 P1）
+    eff_ref = req_ref or _default_ref_lookup(p, owner, repo, user)
+    if not eff_ref:
+        raise _contents_passthrough(upstream, owner, repo, req_ref, req_path)
+    if req_ref and _probe_state[0] == "exists":
+        status, root_sha = _probe_state
+    else:
+        status, root_sha = _contents_ref_probe(p, owner, repo, eff_ref, user)
+    if status == "unknown":
+        raise _contents_passthrough(upstream, owner, repo, eff_ref, req_path)
+    if status == "missing":
+        if req_ref:
+            _contents_404(_CONTENTS_REF_NOT_FOUND, f"ref not found: {req_ref}",
+                          owner, repo, req_ref, req_path)
+        raise _contents_passthrough(upstream, owner, repo, eff_ref, req_path)
+
+    state, _sha, blocked_at = ("unknown", None, "")
+    if root_sha:
+        state, _sha, blocked_at = _contents_path_locate(
+            p, owner, repo, root_sha, norm_path, user)
+    if state == "unknown":
+        raise _contents_passthrough(upstream, owner, repo, eff_ref, req_path)
+    if state == "tree":
+        # 目录：尾斜杠形态去斜杠重试（#9768/#3317 四组合归一），仍 404 → 上游列举不可用 → 透传
+        if norm_path != req_path:
+            try:
+                retry = _contents_fetch(p, owner, repo, norm_path, ref, user)
+            except HTTPException:
+                # 重试失败（含非 404 上游故障）不改写 404 语义，按不可判定透传
+                raise _contents_passthrough(upstream, owner, repo, eff_ref, req_path)
+            return _contents_fill_empty_listing(p, owner, repo, norm_path, eff_ref, user, retry)
+        raise _contents_passthrough(upstream, owner, repo, eff_ref, req_path)
+    if state == "blob":
+        _contents_404(_CONTENTS_TYPE_MISMATCH,
+                      f"path is a file in ref '{eff_ref}', not a directory: {norm_path}",
+                      owner, repo, eff_ref, req_path)
+    if state == "blocked":
+        _contents_404(_CONTENTS_TYPE_MISMATCH,
+                      f"path traverses file '{blocked_at}' in ref '{eff_ref}', "
+                      f"not a directory: {norm_path}", owner, repo, eff_ref, req_path)
+    if norm_path:
+        _contents_404(_CONTENTS_PATH_NOT_IN_REF, f"path not found in ref '{eff_ref}': {norm_path}",
+                      owner, repo, eff_ref, req_path)
+    raise _contents_passthrough(upstream, owner, repo, eff_ref, req_path)
+
+
+@router.get("/{owner}/{repo}/contents", operation_id="gitrepo_contents_root", summary="Repository contents: root directory listing", description="Repository root directory listing (empty path returns the GitCode root array). On upstream 404 the response keeps HTTP 404 and detail.code=404 but adds detail.error_code distinguishing ref_not_found / path_not_in_ref / type_mismatch, echoing the effective ref and requested path; indeterminate causes pass the upstream 404 through unchanged (Issue #3317). An empty upstream array is re-resolved via the single-level tree so entries are never silently dropped (Issue #9768).")
 def list_root_contents(owner: str, repo: str, ref: str = Query("", description="分支/引用"),
                        user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     """取仓库根目录条目列表（空 path → GitCode contents 返回根目录数组）。"""
-    _hooks, _api_base = _repo_path_hooks(p)
-    if _hooks is not None and not (ref or "").strip():
-        ref = _default_ref(p, owner, repo, user)      # GitLab 不接受 ref=HEAD
-    if _hooks is not None:
-        return _hooks_paged(_hooks, getattr(_hooks, "dir_url"), p, _repo_token(owner, repo, user, p),
-                            _api_base, owner, repo, "", ref)
-    return _vcs_req(p, "GET", _vcs_url(owner, repo, "/contents/", {"ref": ref}, p),
-                    _repo_token(owner, repo, user, p))
+    return _contents_resolve_or_404(p, owner, repo, "", ref, user)
 
 
-@router.get("/{owner}/{repo}/contents/{path:path}", operation_id="gitrepo_contents", summary="Repository contents: dir listing or file content (base64)", description="Repository contents via the Git provider: empty/root or directory returns an entry list; a file returns base64 content.")
-def get_file_content(owner: str, repo: str, path: str = "", ref: str = Query("", description="分支/引用"),
+@router.get("/{owner}/{repo}/contents/{path:path}", operation_id="gitrepo_contents", summary="Repository contents: dir listing or file content (base64)", description="Repository contents via the Git provider: empty/root or directory returns an entry list; a file returns base64 content. On upstream 404 the response keeps HTTP 404 and detail.code=404 but adds detail.error_code distinguishing ref_not_found / path_not_in_ref / type_mismatch, echoing the effective ref and requested path; indeterminate causes pass the upstream 404 through unchanged (Issue #3317). Directory listing behaves the same with or without a trailing slash, and an empty upstream array is re-resolved via the single-level tree so entries are never silently dropped (Issue #9768).")
+def get_file_content(owner: str, repo: str, path: str = "", ref: str = Query("", description="分支/tag/commit SHA；空=默认分支"), response: Response = None,
                      user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
-    # GitLab 方言族：/contents/{path} 无对应端点。先按**文件**取（/repository/files/{path}），
-    # 上游 404 说明是目录 → 回落目录列表（/repository/tree?path=），与网关「文件/目录同端点」
-    # 语义对齐（PR #1854 的 contents 404 回退同口径）。
-    _hooks, _api_base = _repo_path_hooks(p)
-    if _hooks is not None:
-        if not (ref or "").strip():
-            ref = _default_ref(p, owner, repo, user)  # GitLab 不接受 ref=HEAD
-        _token = _repo_token(owner, repo, user, p)
-        try:
-            data = _vcs_req(p, "GET", getattr(_hooks, "file_url")(_api_base, owner, repo, path, ref), _token)
-        except HTTPException as e:
-            if e.status_code != 404:
-                raise
-            return _hooks_paged(_hooks, getattr(_hooks, "dir_url"), p, _token,
-                                _api_base, owner, repo, path, ref)
-        _norm = getattr(_hooks, "normalize_file", None)
-        return _norm(data, path) if callable(_norm) else data
-    return _vcs_req(p, "GET", _vcs_url(owner, repo, "/contents/" + path, {"ref": ref}, p),
-                    _repo_token(owner, repo, user, p))
+    _data = _contents_resolve_or_404(p, owner, repo, path, ref, user)
+    # Issue #3311：空结果显式判读——存在但空目录挂 note 头；探测不可用维持 []（fail-open）
+    if isinstance(_data, list) and not _data and response is not None:
+        _np = (path or "").strip("/")
+        if _np:
+            _rr = (ref or "").strip()
+            _exists = None
+            try:
+                _er = _rr or _default_ref_lookup(p, owner, repo, user)
+                if _er:
+                    _st, _rsha = _contents_ref_probe(p, owner, repo, _er, user)
+                    if _st == "exists" and _rsha:
+                        _s2, _, _ = _contents_path_locate(p, owner, repo, _rsha, _np, user)
+                        _exists = (_s2 == "tree")
+            except Exception:
+                _exists = None  # note 探测 fail-open（#3311）：失败不影响主响应
+            response.headers[_CONTENTS_NOTE_HEADER] = _contents_note(_np, _exists)
+    return _data
 
 
 @router.get("/{owner}/{repo}/labels", operation_id="gitrepo_labels_list", summary="List labels", description="Lists repository labels.")
@@ -2654,12 +3016,14 @@ def clean_issue_artifacts_endpoint(owner: str, repo: str, number: int | str, bod
 # ===================== CI 检查状态（Issue #2035，#2035 移植：checks list / statuses list 只读端点）=====
 
 def _vcs_404_detail(code: str, message: str, owner: str, repo: str, ref: str,
-                    path: str | None = None) -> dict:
+                    path: str | None = None, error_code: str | None = None) -> dict:
     """git-repo 组统一 404 detail 包络（Issue #1871/#2035 QA 复审去重共体）：
     code 语义可判定，回显 owner/repo/ref（contents 组另回显请求 path）。"""
     detail = {"code": code, "message": message, "owner": owner, "repo": repo, "ref": ref}
     if path is not None:
         detail["path"] = path
+    if error_code is not None:
+        detail["error_code"] = error_code
     return detail
 
 

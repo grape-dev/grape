@@ -7,7 +7,6 @@
 - scope 校验（user/repo）、repo scope 需指定 repo
 """
 import io
-from src.kernel.id_gen import uuid7_str
 import os
 import sys
 import uuid
@@ -45,7 +44,7 @@ def setup_module():
 
 def teardown_module():
     with db_lock:
-        db.execute("DELETE FROM grape_t_plugin WHERE scope='user' AND owner_id=?",
+        db.execute("DELETE FROM plugin WHERE scope='user' AND owner_id=?",
                    (str(_uid["id"]),))
         db.commit()
 
@@ -161,7 +160,7 @@ class TestPluginUpload:
         with db_lock:
             c = db.cursor()
             row = c.execute(
-                "SELECT name, version, scope, owner_id, object_key, status FROM grape_t_plugin "
+                "SELECT name, version, scope, owner_id, object_key, status FROM plugin "
                 "WHERE name='hello-plugin' AND scope='user' AND owner_id=?",
                 (str(_uid["id"]),)).fetchone()
         assert row is not None
@@ -183,7 +182,7 @@ class TestPluginUpload:
         # 非法插件不入库
         with db_lock:
             c = db.cursor()
-            n = c.execute("SELECT COUNT(*) FROM grape_t_plugin WHERE name='no-manifest'").fetchone()[0]
+            n = c.execute("SELECT COUNT(*) FROM plugin WHERE name='no-manifest'").fetchone()[0]
         assert n == 0
 
     def test_upload_manifest_missing_required_field_rejected(self):
@@ -210,7 +209,7 @@ class TestPluginUpload:
         assert detail.get("degraded") is False
         with db_lock:
             c = db.cursor()
-            n = c.execute("SELECT COUNT(*) FROM grape_t_plugin WHERE name='l0-invalid'").fetchone()[0]
+            n = c.execute("SELECT COUNT(*) FROM plugin WHERE name='l0-invalid'").fetchone()[0]
         assert n == 0
 
     def test_upload_valid_plugin_no_l0_degraded_hint(self):
@@ -284,7 +283,7 @@ class TestPluginUploadRootDetection:
         assert r.status_code == 200, r.text
         with db_lock:
             c = db.cursor()
-            row = c.execute("SELECT version FROM grape_t_plugin WHERE name='prefixed-plugin' "
+            row = c.execute("SELECT version FROM plugin WHERE name='prefixed-plugin' "
                             "AND scope='user' AND owner_id=?", (str(_uid["id"]),)).fetchone()
         assert row is not None and row[0] == "2.0.0"
 
