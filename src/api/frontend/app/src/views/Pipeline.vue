@@ -172,6 +172,14 @@
               </td>
               <td>{{ p.current_owner || '—' }}</td>
             </tr>
+            <tr v-if="pagePipes.length === 0" class="pl__empty-row">
+              <td colspan="8">
+                <div class="pl__empty">
+                  <div class="pl__empty-title">{{ emptyState.title }}</div>
+                  <div v-if="emptyState.hint" class="pl__empty-hint">{{ emptyState.hint }}</div>
+                </div>
+              </td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -372,6 +380,32 @@ const tweShown = computed(function () {
 const tweMore = computed(function () {
   const n = (props.data.tasks_without_events || []).length
   return n > 5 ? n - 5 : 0
+})
+// Issue #4236：表格空态与顶部提示条同源——数量 N 直接取 tasks_without_events
+const tweTotal = computed(function () {
+  return (props.data.tasks_without_events || []).length
+})
+const hasTasksWithoutEvents = computed(function () {
+  return !!props.data.has_tasks_without_events || tweTotal.value > 0
+})
+const hasAppliedQuery = computed(function () {
+  return !!String(appliedQuery.value || '').trim()
+})
+const emptyState = computed(function () {
+  if (pagePipes.value.length > 0) return { title: '', hint: '' }
+  if (hasTasksWithoutEvents.value) {
+    return {
+      title: t('pipeline.empty_no_events_title'),
+      hint: t('pipeline.empty_no_events_hint', { count: tweTotal.value }),
+    }
+  }
+  if (hasAppliedQuery.value) {
+    return {
+      title: t('pipeline.empty_no_match_title'),
+      hint: t('pipeline.empty_no_match_hint'),
+    }
+  }
+  return { title: t('pipeline.empty_no_records_title'), hint: '' }
 })
 
 function nodeStatus(i) {
@@ -1009,6 +1043,27 @@ onBeforeUnmount(function () {
 }
 .pl__table tbody tr:hover td {
   background: var(--c-bg);
+}
+/* Issue #4236：表格空态行不参与选中/hover 交互 */
+.pl__table tbody tr.pl__empty-row {
+  cursor: default;
+}
+.pl__table tbody tr.pl__empty-row:hover td {
+  background: transparent;
+}
+.pl__empty {
+  padding: 40px 16px;
+  text-align: center;
+}
+.pl__empty-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--c-text-2);
+}
+.pl__empty-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--c-text-3);
 }
 .pl__table tbody tr.sel td {
   background: var(--c-accent-soft);
