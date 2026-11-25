@@ -67,7 +67,7 @@ def test_metadata_only_readback_skips_body_field(install_upstream):
     up = install_upstream(current)
 
     gra.update_issue(OWNER, REPO, NUMBER,
-                     gra.IssueUpdateBody(labels="bug,P1", body=current),
+                     gra.IssueUpdateBody(labels=["bug","P1"], body=current),
                      user=_USER, p="gitcode")
 
     assert len(up.patches) == 1
@@ -83,7 +83,7 @@ def test_repeated_metadata_readback_does_not_grow_body(install_upstream):
     for _ in range(5):
         readback = up.body
         gra.update_issue(OWNER, REPO, NUMBER,
-                         gra.IssueUpdateBody(labels="bug", state="close", body=readback),
+                         gra.IssueUpdateBody(labels=["bug"], state="close", body=readback),
                          user=_USER, p="gitcode")
 
     assert up.body == current
@@ -144,7 +144,7 @@ def test_cli_readback_roundtrips_keep_body_identical(cli_client, install_upstrea
     base = f"/api/git-repo/{OWNER}/{REPO}/issues/{NUMBER}"
 
     for _ in range(3):
-        r = cli_client.patch(base, json={"labels": "bug", "body": up.body})
+        r = cli_client.patch(base, json={"labels": ["bug"], "body": up.body})
         assert r.status_code == 200
 
     assert up.body == current
