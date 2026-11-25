@@ -27,7 +27,7 @@ import os
 import time
 
 from src.kernel.config import log
-from src.domains.runtime.engine.cleanup import _ReplicaLock, _sweep_cursor
+from src.domains.runtime.engine.cleanup import _ReplicaLock, _commit, _sweep_cursor
 
 # 租约过期后的宽限：避免边界处「心跳已在途」被误判失联（15min 租约 + 60s ≪ 20min 验收）。
 LEASE_GRACE_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_LEASE_GRACE", "60"))
@@ -95,10 +95,11 @@ def _claim_expired(now: int) -> list[dict]:
                     "lease_expires_at": int(lease_exp or 0),
                     "last_heartbeat_at": int(heartbeat or 0),
                 })
-            try:
-                c.connection.commit()  # legacy 模式（own 模式 autocommit，此调用无害）
-            except Exception as _ce:  # noqa: BLE001
-                log.debug(f"takeover-lease sweeper: commit failed: {_ce}")
+            # Issue #4361 复审 Standards#1：提交必须走 cleanup._commit() 惯用法，
+            # 禁用游标直连 commit（connection 属性）——legacy 单库 MySQL 下
+            # MySQLCompatCursor 无该属性，AttributeError 被吞 = 条件 UPDATE
+            # 从未显式提交（#4303 同类缺陷）。own 模式 autocommit 由 _commit 短路。
+            _commit()
     except Exception as e:  # noqa: BLE001 - 扫描失败下轮重试
         log.warning(f"takeover-lease sweeper: scan failed: {e}")
         return []
@@ -141,10 +142,10 @@ def _prepare_event_queued(seq: int) -> bool:
                 (seq,),
             )
             if getattr(cur, "rowcount", 0) or 0:
-                try:
-                    c.connection.commit()
-                except Exception:  # noqa: BLE001 - own 模式 autocommit，commit 无害
-                    pass
+                # 同 Standards#1：禁止游标直连 commit（legacy 单库 MySQLCompatCursor
+                # 无 connection 属性），统一 _commit() 惯用法；db_lock 为 RLock，
+                # _sweep_cursor 临界区内重入安全（#4303）。
+                _commit()
                 return True
             c.execute("SELECT status FROM events WHERE seq=?", (seq,))
             row = c.fetchone()

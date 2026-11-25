@@ -242,6 +242,51 @@ def _revert_finish_claim(session_id: str, sess: dict) -> None:
         log.warning(f"takeover: revert finish claim failed session={session_id}: {e}")
 
 
+def _backfill_finished_event_terminal(sess: dict, outcome: str, *, summary: str = "",
+                                      actions: list | None = None,
+                                      artifacts: list | None = None,
+                                      issue_summary: str = "",
+                                      next_agent: str = "") -> str:
+    """finished 会话的事件终态补写（Issue #4361 复审 Spec#2：kill 半状态收敛）。
+
+    进程在 ``_claim_finish_slot`` 落下 finished 与事件终态写入之间被 kill 时，留下
+    「session=finished + event=takeover」半状态；sweeper 只扫 ``status='active'``
+    不会回收 finished 会话——必须由幂等 finish 分支在补派发之前先补写事件终态，
+    否则事件永久悬挂且 ``_retry_handoff`` 只派发下一节点、不补写当前事件。
+
+    返回：``"written"``（本次补写）/ ``"terminal"``（事件已终态，无需补写）/
+    ``"failed"``（补写失败，调用方据此披露 partial）。
+    """
+    from src.api.event_store import update_event_complete
+
+    seq = int(sess.get("event_seq") or 0)
+    if not seq or str(sess.get("status") or "") != ST_FINISHED:
+        return "terminal"
+    try:
+        snap = event_conclusion_snapshot(seq)
+        if snap.get("status") in ("completed", "failed", "cancelled"):
+            return "terminal"
+        import json as _json
+        _structured = {
+            "conclusion": (summary or "")[:4000],
+            "actions": [str(a)[:300] for a in (actions or [])][:30],
+            "artifacts": [str(a)[:300] for a in (artifacts or [])][:30],
+            "next_step": (next_agent or sess.get("next_agent") or "")[:200],
+            "issue_summary": (issue_summary or summary or "")[:2000],
+        }
+        update_event_complete(seq, outcome, result=(summary or "")[:4000],
+                              structured_output=_structured, allow_from_takeover=True)
+        if outcome == "completed":
+            # 与主路径同口径：补偿事件回填真实结论后改判归因（改判仅补空缺）。
+            mark_backfilled_conclusion(seq, prev=snap, prev_task_status="cancelled")
+        log.info(f"takeover: backfilled event {seq} terminal ({outcome}) for finished "
+                 f"session {sess.get('id')} (half-state heal)")
+        return "written"
+    except Exception as e:  # noqa: BLE001 - 补写失败仅告警，由调用方披露 partial
+        log.warning(f"takeover: backfill event terminal failed session={sess.get('id')}: {e}")
+        return "failed"
+
+
 def assert_run_generation(sess: dict, generation: int | None) -> None:
     """运行代际围栏：旧代写入 → 409 ``stale_run``（不落事件）。
 
@@ -2384,14 +2429,29 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
     if not next_agent:
         next_agent = str(_stored.get("next_step") or "")
 
-    # 幂等：已结束 → 仅在需要补派发时重试
+    # 幂等：已结束 → 先补写事件终态（kill 半状态收敛，复审 Spec#2），再按需补派发。
+    # 「无接管中悬挂」：sweeper 只扫 active 不回收 finished，半状态只能在此收敛。
     if sess.get("status") != ST_ACTIVE:
+        _bf_outcome = (outcome or "completed").lower()
+        if _bf_outcome not in ("completed", "failed"):
+            raise TakeoverError(400, "bad_request", "outcome 只能是 completed / failed")
+        _terminal_backfill = _backfill_finished_event_terminal(
+            sess, _bf_outcome, summary=summary, actions=actions, artifacts=artifacts,
+            issue_summary=issue_summary, next_agent=next_agent)
         retry = (sess.get("status") == ST_FINISHED and handoff == "a2a" and not sess.get("handoff_seq"))
         if not retry:
             _sess_view = dict(sess)
             _sess_view["skipped_dispatches"] = _skipped_count
-            return {"ok": True, "changed": False, "status": sess.get("status"),
-                    "session": sess}
+            out = {"ok": True, "changed": False, "status": sess.get("status"),
+                   "session": _sess_view,
+                   "skipped_dispatches": _skipped_count,
+                   "skipped_message": _skipped_message,
+                   "event_terminal_backfill": _terminal_backfill}
+            if _terminal_backfill == "failed":
+                # 事件仍非终态：不得呈现为干净成功（半状态未收敛，需人工/后续重试）
+                out["partial"] = True
+                out["warnings"] = ["event_terminal_backfill_failed"]
+            return out
         retry_ok = _retry_handoff(sess, user, next_agent=next_agent, summary=summary,
                                   auth_headers=auth_headers, base_url=base_url)
         _sess_view = get_session(session_id) or sess
@@ -2400,11 +2460,15 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
         out = {"ok": bool(retry_ok), "changed": False, "status": sess.get("status"),
                "session": _sess_view,
                "skipped_dispatches": _skipped_count,
-               "skipped_message": _skipped_message}
+               "skipped_message": _skipped_message,
+               "event_terminal_backfill": _terminal_backfill}
         if not retry_ok:
             # 补派发失败：不得呈现为干净成功（Spec 验收：handoff.ok=false 时不伪装 ok:true）
             out["partial"] = True
             out["warnings"] = ["handoff_retry_failed"]
+        elif _terminal_backfill == "failed":
+            out["partial"] = True
+            out["warnings"] = ["event_terminal_backfill_failed"]
         return out
 
     outcome = (outcome or "completed").lower()

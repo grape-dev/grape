@@ -483,3 +483,99 @@ def test_sweeper_real_redispatch_creates_new_task(client):
         assert "redispatch" in acts or "redispatch_failed" in acts
     finally:
         _cleanup_runtime()
+
+
+# ===========================================================================
+# 6) QA 第二轮复审修复回归（Standards#1 commit 惯用法 / Spec#2 kill 半状态收敛）
+# ===========================================================================
+
+def test_sweeper_uses_cleanup_commit_idiom():
+    """Standards#1：sweeper 提交一律走 cleanup._commit()，禁用 c.connection.commit()。
+
+    legacy 单库 MySQL 下 MySQLCompatCursor 无 .connection 属性，AttributeError 被
+    except 吞掉 = 条件 UPDATE 从未显式提交（#4303 同类缺陷）。源级守卫防复发。
+    """
+    import inspect
+
+    src = inspect.getsource(sweep_mod)
+    assert "c.connection.commit" not in src, \
+        "sweeper 禁止 c.connection.commit()（MySQLCompatCursor 无 .connection 属性）"
+    assert "_commit()" in src, "提交必须走 cleanup._commit() 惯用法"
+    # 引用一致性：_commit 必须来自 cleanup（own 模式短路 / legacy 模式 db_lock 重入提交）
+    assert sweep_mod._commit is _cleanup_mod._commit
+
+
+def test_idempotent_finish_backfills_event_terminal_after_kill_half_state(client):
+    """Spec#2：kill 半状态（session=finished + event 非终态）由幂等 finish 收敛。
+
+    进程在 _claim_finish_slot 落下 finished 之后、事件终态写入之前被 kill：
+    sweeper 只扫 active 不回收 finished，重复 finish 必须先补写事件终态再补派发，
+    不许只走 _retry_handoff 派发下一节点而让当前事件永久悬挂。
+    """
+    _seed()
+    sid = _start(client)["takeover_id"]
+    # 模拟 kill 半状态：收尾抢占已落（finished），事件终态未写
+    svc._claim_finish_slot(_session_row(), 1)
+    assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "finished"
+    ev = _get("SELECT status FROM events WHERE seq=?", (SEQ,))[0]
+    assert ev in ("takeover", "running", "queued", "dispatched"), ev
+
+    # sweeper 不回收 finished 会话（只扫 active）
+    assert sweep_mod.sweep_expired_takeover_leases_once(now=int(time.time()) + 120) == 0
+    assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "finished"
+
+    # 幂等重复 finish（handoff=none：无补派发，验证纯补写路径）
+    r = client.post(f"/api/takeover/sessions/{sid}/finish",
+                    json={"outcome": "completed", "summary": "kill 后重试收尾",
+                          "handoff": "none"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True
+    assert body.get("event_terminal_backfill") == "written", body
+    assert not body.get("partial"), body
+    ev = _get("SELECT status, COALESCE(result,''), COALESCE(completed_at,'') "
+              "FROM events WHERE seq=?", (SEQ,))
+    assert ev[0] == "completed", "半状态必须被补写事件终态"
+    assert "kill 后重试收尾" in ev[1]
+    assert ev[2], "终态 ⇒ completed_at 非空不变量"
+
+
+def test_idempotent_finish_backfills_terminal_then_retries_handoff(client, monkeypatch):
+    """Spec#2（补派发路径）：半状态 + handoff=a2a → 先补写终态、再补派发。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    svc._claim_finish_slot(_session_row(), 1)
+    _exec("UPDATE events SET status='takeover' WHERE seq=?", (SEQ,))
+
+    dispatched = []
+    monkeypatch.setattr(svc, "_dispatch_next",
+                        lambda **kw: dispatched.append(kw) or {"ok": True, "seq": 9436199})
+
+    r = client.post(f"/api/takeover/sessions/{sid}/finish",
+                    json={"outcome": "completed", "summary": "半状态补派发",
+                          "handoff": "a2a"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body.get("event_terminal_backfill") == "written", body
+    assert _get("SELECT status FROM events WHERE seq=?", (SEQ,))[0] == "completed"
+    assert dispatched, "补写终态后必须补派发下一节点"
+
+
+def test_idempotent_finish_keeps_existing_terminal_event(client):
+    """事件已终态时幂等 finish 不覆盖（补写短路，返回 terminal）。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    svc._claim_finish_slot(_session_row(), 1)
+    _exec("UPDATE events SET status='completed', completed_at='2026-01-01T00:00:00+00:00', "
+          "result='首次结论' WHERE seq=?", (SEQ,))
+
+    r = client.post(f"/api/takeover/sessions/{sid}/finish",
+                    json={"outcome": "completed", "summary": "迟到的重复 finish",
+                          "handoff": "none"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body.get("event_terminal_backfill") == "terminal", body
+    assert not body.get("partial"), body
+    ev = _get("SELECT status, COALESCE(result,'') FROM events WHERE seq=?", (SEQ,))
+    assert ev[0] == "completed"
+    assert ev[1] == "首次结论", "已终态事件不得被幂等 finish 覆盖"
