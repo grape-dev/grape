@@ -31,9 +31,8 @@ if _REPO_ROOT not in sys.path:
 
 from src.domains.runtime.engine.test_evidence import (  # noqa: E402
     build_evidence,
-    check_consistency,
+    diff_evidence,
     record_from_dict,
-    record_to_dict,
     render_summary,
 )
 
@@ -76,7 +75,7 @@ def _cmd_collect(args) -> int:
         source=args.source,
         category_rules=_parse_categories(args.category),
     )
-    _write(args.out, json.dumps(record_to_dict(record), ensure_ascii=False, indent=2))
+    _write(args.out, json.dumps(record.to_dict(), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -92,12 +91,12 @@ def _cmd_render(args) -> int:
 def _cmd_check(args) -> int:
     pr = record_from_dict(json.loads(_read(args.pr)))
     qa = record_from_dict(json.loads(_read(args.qa)))
-    result = check_consistency(pr, qa)
-    if result["consistent"]:
+    differences = diff_evidence(pr, qa)
+    if not differences:
         print("一致：PR 与 QA 证据来自同一记录")
         return 0
     print("不一致：PR 与 QA 证据存在差异")
-    for item in result["differences"]:
+    for item in differences:
         print(f"- {item}")
     return 1
 

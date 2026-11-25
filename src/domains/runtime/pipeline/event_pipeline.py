@@ -6519,6 +6519,30 @@ def _task_real_issue_number(task_id, seq, repo_key) -> str:
     return ""
 
 
+def _attach_test_evidence_section(text: str, parsed, agent_type: str) -> str:
+    """Issue #4419：若结构化产出携带 test_evidence，则追加同源统计段。
+
+    PR / QA 报告都从同一证据记录渲染，audience 只影响标题标签；无证据或解析
+    失败时原样返回，不猜测数字。
+    """
+    if not isinstance(parsed, dict) or not parsed.get("test_evidence"):
+        return text
+    try:
+        from src.domains.runtime.engine.test_evidence import (
+            merge_report_section, render_report_section,
+        )
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"test evidence section unavailable: {_e}")
+        return text
+    audience = "qa" if str(agent_type or "").lower().startswith("qa") else "pr"
+    section = render_report_section(
+        parsed.get("test_evidence"),
+        audience=audience,
+        counterpart=parsed.get("counterpart_test_evidence"),
+    )
+    return merge_report_section(text, section)
+
+
 def _apply_agent_result_policy(result_text: str, structured_conclusion: str, plain_text: str,
                                task_id, seq, repo_key, issue_number, agent_type):
     """Issue #1545 A3/B3：对 agent 产出套用回帖策略。
@@ -6572,9 +6596,11 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
         pass
     # 过滤：优先提取结构化 conclusion，避免思考过程/JSON 块泄漏到 Issue 评论
     _conclusion = ""
+    _parsed_out = None
     try:
         from src.api.event_store import parse_agent_output_json
-        _parsed = parse_agent_output_json(result_text)
+        _parsed_out = parse_agent_output_json(result_text)
+        _parsed = _parsed_out
         if _parsed and _parsed.get("conclusion"):
             _conclusion = _parsed["conclusion"]
     except Exception:
@@ -6630,6 +6656,7 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
                 return True
         # agent 没发评论，系统补发（只发 conclusion，不发原始 result_text）
         _comment = f"[{agent_type.upper()} Agent] {_conclusion}"
+        _comment = _attach_test_evidence_section(_comment, _parsed_out, agent_type)
         _comment += "\n<!-- grape-auto-comment -->"
         _posted = _post_issue_comment_ledgered(repository, _deliver_ident, _comment, bot_token,
                                               repo_key=repo_key)
@@ -6760,9 +6787,11 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
         log.debug(f"PR 回帖 bot 身份解析失败 ({_rk}): {_e}")
     # 提取 conclusion
     _conclusion = ""
+    _parsed_out = None
     try:
         from src.api.event_store import parse_agent_output_json
-        _parsed = parse_agent_output_json(result_text)
+        _parsed_out = parse_agent_output_json(result_text)
+        _parsed = _parsed_out
         if _parsed and _parsed.get("conclusion"):
             _conclusion = _parsed["conclusion"]
     except Exception:
@@ -6788,6 +6817,7 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
         if not _conclusion:
             return
     _comment = f"[{agent_type.upper()} Agent] {_conclusion}"
+    _comment = _attach_test_evidence_section(_comment, _parsed_out, agent_type)
     _comment += "\n<!-- grape-auto-comment -->"
     try:
         # D29/S49：PR 评论路径按卡派生（不比 provider 名）：

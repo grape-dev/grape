@@ -19,11 +19,12 @@ from src.domains.runtime.engine.test_evidence import (  # noqa: E402
     BASELINE_CONFIRMED,
     BASELINE_UNCONFIRMED,
     build_evidence,
-    check_consistency,
     diff_evidence,
+    merge_report_section,
+    parse_evidence,
     parse_test_ids,
     record_from_dict,
-    record_to_dict,
+    render_report_section,
     render_summary,
 )
 
@@ -151,7 +152,7 @@ def test_pr_and_qa_share_record_and_render_same_stats():
     pr_body = "\n".join(pr_text.splitlines()[1:])
     qa_body = "\n".join(qa_text.splitlines()[1:])
     assert pr_body == qa_body
-    assert check_consistency(record, record) == {"consistent": True, "differences": []}
+    assert diff_evidence(record, record) == []
 
 
 def test_diff_detects_discrepancy_and_renders_notice():
@@ -165,8 +166,7 @@ def test_diff_detects_discrepancy_and_renders_notice():
         execution_log="log", category_rules=_CATEGORY_RULES)
     diffs = diff_evidence(pr, qa)
     assert any("新增方法数" in d for d in diffs)
-    result = check_consistency(pr, qa)
-    assert result["consistent"] is False
+    assert diff_evidence(pr, qa)
 
     text = render_summary(pr, counterpart=qa)
     assert "一致性差异" in text
@@ -218,13 +218,13 @@ def test_record_json_round_trip():
     record = build_evidence(
         _case_discovery(), baseline=_case_baseline(),
         commit_sha="sha", execution_log="log", category_rules=_CATEGORY_RULES)
-    restored = record_from_dict(json.loads(json.dumps(record_to_dict(record))))
+    restored = record_from_dict(json.loads(json.dumps(record.to_dict())))
     assert restored.total == record.total
     assert restored.existing == record.existing
     assert restored.added == record.added
     assert [(c.name, c.count) for c in restored.categories] == \
         [(c.name, c.count) for c in record.categories]
-    assert check_consistency(record, restored)["consistent"] is True
+    assert diff_evidence(record, restored) == []
 
 
 def test_cli_collect_render_and_check(tmp_path):
@@ -260,3 +260,128 @@ def test_cli_collect_render_and_check(tmp_path):
     )
     assert check.returncode == 0
     assert "一致" in check.stdout
+
+def test_category_classification_is_rule_order_independent():
+    """规则乱序（order|cli 排在 checkout 之前）不得改变归类与计数。"""
+    records = []
+    for rules in (_CATEGORY_RULES, list(reversed(_CATEGORY_RULES))):
+        record = build_evidence(
+            _case_discovery(), baseline=_case_baseline(), commit_sha="abc123",
+            execution_log="log", category_rules=rules)
+        cats = {c.name: c.count for c in record.categories}
+        assert cats["checkout 回归"] == 2
+        assert cats["订单 / CLI"] == 10
+        assert sum(cats.values()) == record.added == 12
+        records.append(cats)
+    assert records[0] == records[1]
+
+
+def test_parse_evidence_accepts_dict_json_but_not_file_path(tmp_path):
+    record = build_evidence(
+        _case_discovery(), baseline=_case_baseline(), commit_sha="abc123",
+        execution_log="log", category_rules=_CATEGORY_RULES)
+    evidence_path = tmp_path / "evidence.json"
+    evidence_path.write_text(json.dumps(record.to_dict()), encoding="utf-8")
+
+    assert parse_evidence(record.to_dict()).total == 21
+    assert parse_evidence(json.dumps(record.to_dict())).added == 12
+    # 报告链路只接受内存数据，不接受请求方提供的任意路径读取本地文件
+    assert parse_evidence(str(evidence_path)) is None
+    assert parse_evidence("not-json") is None
+
+
+def test_merge_report_section_is_idempotent():
+    record = build_evidence(
+        _case_discovery(), baseline=_case_baseline(), commit_sha="abc123",
+        execution_log="log", category_rules=_CATEGORY_RULES)
+    section = render_report_section(record, audience="pr")
+    once = merge_report_section("## 测试\n- 11 passed", section)
+    twice = merge_report_section(once, section)
+    assert once.count("## 测试证据（PR 描述）") == 1
+    assert twice == once
+
+
+def _evidence_dict():
+    return build_evidence(
+        _case_discovery(), baseline=_case_baseline(), commit_sha="abc123",
+        execution_log="log", category_rules=_CATEGORY_RULES).to_dict()
+
+
+def _stats_lines(text):
+    keys = ("- 提交 SHA", "- 执行日志", "- 基线状态", "- 测试方法总数",
+            "- 原有方法", "- 新增方法", "- 参数组合", "- 类别子集")
+    return [line for line in text.splitlines() if line.startswith(keys)]
+
+
+def test_create_pull_renders_pr_description_from_test_evidence():
+    """PR 描述生成入口（create_pull）必须消费共享证据记录。"""
+    from unittest.mock import patch as _patch
+    from src.api import git_repo_api
+
+    captured = {}
+
+    def _fake_vcs_req(provider, method, url, token, body=None):
+        captured["payload"] = body
+        return {"number": 2275, "html_url": "https://example/2275"}
+
+    with _patch.object(git_repo_api, "_vcs_req", _fake_vcs_req), \
+            _patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"), \
+            _patch.object(git_repo_api, "_provider", "gitcode"):
+        git_repo_api.create_pull(
+            "grape-dev", "grape",
+            git_repo_api.PRCreateBody(
+                title="feat: #4419 test", head="feat/issue-4419", base="weekly-mys",
+                body="## 概述\n\n手写测试段", test_evidence=_evidence_dict()),
+            user={"id": 1, "username": "tester", "auth_type": "session_token"},
+            p="gitcode")
+
+    pr_body = captured["payload"]["body"]
+    assert "## 测试证据（PR 描述）" in pr_body
+    assert "测试方法总数: 21" in pr_body
+    assert "原有方法: 9" in pr_body
+    assert "新增方法: 12" in pr_body
+    assert "checkout 回归: 2" in pr_body
+
+
+def test_qa_report_comment_and_pr_description_share_same_stats():
+    """PR 描述与 QA 报告（_post_result_to_pr）从同一证据渲染，统计一致。"""
+    from unittest.mock import patch as _patch
+    from src.domains.runtime.pipeline import event_pipeline as ep
+
+    evidence = _evidence_dict()
+    captured = {}
+
+    class _FakeClient:
+        owner = "grape-dev"
+        repo = "grape"
+        _project_path = "grape-dev/grape"
+
+        def _platform_card(self):
+            return None
+
+        def _request(self, method, path, body=None):
+            captured["body"] = body
+            return {"id": 1}
+
+    result_text = json.dumps({
+        "conclusion": "审查通过，建议合入",
+        "test_evidence": evidence,
+    }, ensure_ascii=False)
+
+    with _patch("src.domains.runtime.vcs.api_client.create_client",
+                return_value=_FakeClient()), \
+            _patch("src.kernel.token_service.get_bot_identity_token",
+                   return_value=""), \
+            _patch("src.domains.runtime.pipeline.event_pipeline._ledger_record_comment"):
+        ep._post_result_to_pr("grape-dev/grape", "2275", result_text, "tok", "qa",
+                              repo_key="gitcode:grape-dev/grape", agent_result=False)
+
+    qa_comment = captured["body"]["body"]
+    assert "## 测试证据（QA 报告）" in qa_comment
+    assert "新增方法: 12" in qa_comment
+
+    pr_section = render_report_section(evidence, audience="pr")
+    qa_section = render_report_section(evidence, audience="qa")
+    pr_lines = _stats_lines(pr_section)
+    assert pr_lines == _stats_lines(qa_section)
+    assert pr_lines == _stats_lines(qa_comment)

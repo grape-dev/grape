@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,9 +32,10 @@ __all__ = [
     "build_evidence",
     "render_summary",
     "diff_evidence",
-    "check_consistency",
-    "record_to_dict",
     "record_from_dict",
+    "parse_evidence",
+    "render_report_section",
+    "merge_report_section",
 ]
 
 BASELINE_CONFIRMED = "confirmed"
@@ -250,18 +252,41 @@ def _normalize_rules(category_rules) -> list[tuple[str, str]]:
     return out
 
 
+def _match_key(pattern: str, method_id: str) -> Optional[tuple[int, int]]:
+    """返回 (命中长度, 命中起点)；无效正则或未命中返回 None。"""
+    try:
+        match = re.search(pattern, method_id)
+    except re.error:
+        return None
+    if not match:
+        return None
+    return match.end() - match.start(), match.start()
+
+
 def _classify(added_methods: list[str], rules: list[tuple[str, str]]) -> list[CategorySubset]:
+    """按「命中具体度」归类，不依赖规则顺序。
+
+    同一方法命中多条规则时，取命中文本最长者（更具体的类别）；命中长度与起点
+    都相同时才按规则声明顺序兜底。这样把 `order|cli` 排在 `checkout` 之前也不会
+    把 `test_checkout_order` 误归入订单/CLI，计数不随规则书写顺序漂移。
+    """
     if not rules:
         return []
     buckets: dict[str, list[str]] = {name: [] for name, _ in rules}
     for method_id in added_methods:
-        for name, pattern in rules:
-            try:
-                if re.search(pattern, method_id):
-                    buckets[name].append(method_id)
-                    break
-            except re.error:
+        best_name = None
+        best_key: Optional[tuple[int, int, int]] = None
+        for index, (name, pattern) in enumerate(rules):
+            span = _match_key(pattern, method_id)
+            if span is None:
                 continue
+            # 长度越大越具体；同长取更靠前命中；再同则更早声明的规则优先。
+            key = (span[0], -span[1], -index)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_name = name
+        if best_name is not None:
+            buckets[best_name].append(method_id)
     return [CategorySubset(name=name, method_ids=ids, subset_of="added")
             for name, ids in buckets.items() if ids]
 
@@ -387,17 +412,6 @@ def diff_evidence(a: TestEvidenceRecord, b: TestEvidenceRecord) -> list[str]:
     return diffs
 
 
-def check_consistency(pr: TestEvidenceRecord,
-                      qa: TestEvidenceRecord) -> dict:
-    """一致性校验结果（供报告链路在落库/发帖前判断是否提示差异）。"""
-    differences = diff_evidence(pr, qa)
-    return {"consistent": not differences, "differences": differences}
-
-
-def record_to_dict(record: TestEvidenceRecord) -> dict:
-    return record.to_dict()
-
-
 def record_from_dict(data: dict) -> TestEvidenceRecord:
     """从 JSON 证据记录还原（PR / QA 共用同一份落盘证据）。"""
     data = data or {}
@@ -424,3 +438,59 @@ def record_from_dict(data: dict) -> TestEvidenceRecord:
         param_combo_count=int(data.get("param_combo_count") or 0),
         categories=categories,
     )
+
+_MAX_EVIDENCE_JSON = 256 * 1024
+
+
+def parse_evidence(value) -> Optional[TestEvidenceRecord]:
+    """把外部证据（dict / JSON 文本 / 记录对象）还原为证据记录。
+
+    仅接受内存中的结构化数据，不读取请求方给出的文件路径——报告链路接入口
+    不允许用任意路径读取服务器本地文件。无法解析或超限返回 None（调用方按
+    「无证据」降级，不猜测数字）。
+    """
+    if value is None or isinstance(value, TestEvidenceRecord):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or len(text) > _MAX_EVIDENCE_JSON:
+            return None
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(value, dict):
+        return None
+    payload = value.get("test_evidence")
+    if isinstance(payload, dict):
+        value = payload
+    try:
+        return record_from_dict(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def render_report_section(evidence, *, audience: str = "pr",
+                          counterpart=None, title: str = "") -> str:
+    """报告链路入口：从同一证据记录渲染统计段（无有效证据返回空串）。"""
+    record = parse_evidence(evidence)
+    if record is None:
+        return ""
+    return render_summary(
+        record,
+        audience=audience,
+        counterpart=parse_evidence(counterpart),
+        title=title,
+    )
+
+
+def merge_report_section(body: str, section: str) -> str:
+    """把统计段幂等并入报告正文（已包含同一段时不再重复追加）。"""
+    body = body or ""
+    section = (section or "").strip()
+    if not section:
+        return body
+    if section in body:
+        return body
+    base = body.rstrip()
+    return f"{base}\n\n{section}" if base else section

@@ -7,4 +7,6 @@
 - [ ] 新增 `scripts/test_evidence.py`（collect/render/check）
 - [ ] 新增 21/9/12 验收案例与差异、缺失基线回归用例
 - [ ] 现有测试回归通过；make lint + check-arch 通过
-- [ ] 创建 PR + Issue 评论 + A2A QA
+- [ ] 接入生产 PR 描述与 QA 报告回帖链路
+- [ ] 补乱序规则、解析入口与端到端同源用例
+- [x] 创建 PR + Issue 评论 + A2A QA（PR #2275 修复轮）
