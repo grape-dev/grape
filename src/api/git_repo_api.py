@@ -1459,11 +1459,233 @@ def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(g
     return resp
 
 
-@router.get("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_list", summary="List issue comments", description="Lists comments on an issue.")
-def list_issue_comments(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
+# Issue #4092：issue comments 分页（与 #2082 milestones 同口径）
+#   上游逐页拉全量（每页 100 夹取，短页/空页/重复页终止，安全上限 20 页）→ 本地切页，
+#   因此 total/has_more 反映全量集合，不再被上游默认窗口静默截断；
+#   触顶 20×100 时信封带 truncated=true（区分「真有这么多」与「只见到这么多」）。
+_COMMENTS_FETCH_PER_PAGE = 100
+_COMMENTS_FETCH_MAX_PAGES = 20
+
+
+def _comments_envelope_schema() -> dict:
+    """Issue #4092：comments list 出参契约（openapi_extra 合并进默认 200）。
+
+    默认信封 {comments,total,page,per_page,has_more,truncated}（与 #2082 milestones 同 D3 决策）；
+    `shape=array` 兼容期保留顶层数组（旧 `jq '.[]'` 消费方零回归）→ oneOf(array, object)。
+    """
+    return {"responses": {"200": {"content": {"application/json": {"schema": {"oneOf": [
+        {"type": "object", "properties": {
+            "comments": {"type": "array", "items": {}},
+            "total": {"type": "integer"},
+            "page": {"type": "integer"},
+            "per_page": {"type": "integer"},
+            "has_more": {"type": "boolean"},
+            "truncated": {"type": "boolean",
+                          "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"}}},
+        {"type": "array", "items": {}},
+    ]}}}}}}
+
+
+_COMMENTS_PAGE_SHAPE_ERROR = (
+    "上游 issue comments 返回了非数组形态（错误包络/契约漂移）。为避免把上游错误"
+    "静默当成「该 Issue 无评论」（total=0 与真的无评论不可区分），此处显式报错。")
+
+
+def _iter_issue_comment_pages(owner: str, repo: str, number: "int | str", token: str,
+                              p: str):
+    """逐页产出上游评论页（#4092 单一实现：list 全量与 comments get 扫描共用）。
+
+    空页 / 短页 / 与上一页重复（上游忽略 page）即停，页数上限防死循环；
+    非数组形态显式 502，不再吞成空集合。
+    """
+    prev_page = None
+    for page_no in range(1, _COMMENTS_FETCH_MAX_PAGES + 1):
+        data = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}/comments",
+                                           {"page": page_no,
+                                            "per_page": _COMMENTS_FETCH_PER_PAGE}, p), token)
+        if not isinstance(data, list):
+            raise HTTPException(status_code=502, detail={
+                "code": 502, "message": _COMMENTS_PAGE_SHAPE_ERROR,
+                "upstream_type": type(data).__name__})
+        if not data or data == prev_page:
+            return              # 空页 / 上游忽略 page（恒返回同一页）→ 继续翻页无意义
+        prev_page = data
+        yield page_no, data
+        if len(data) < _COMMENTS_FETCH_PER_PAGE:
+            return              # 短页 = 末页
+
+
+def _fetch_all_issue_comments(owner: str, repo: str, number: "int | str", token: str,
+                              p: str) -> "tuple[list, bool]":
+    """逐页拉取 issue 全部评论（#4092）：返回 `(items, truncated)`。
+
+    `truncated=True` 表示翻页触顶（20 页且最后一页仍满）——集合可能不完整，
+    响应必须让消费方看得见，不能只留一条 log。
+    """
+    items: list = []
+    truncated = False
+    for page_no, data in _iter_issue_comment_pages(owner, repo, number, token, p):
+        items.extend(data)
+        if page_no == _COMMENTS_FETCH_MAX_PAGES and len(data) >= _COMMENTS_FETCH_PER_PAGE:
+            truncated = True
+    if truncated:
+        log.warning(f"gitrepo_issues_comments_list: upstream fetch hit page cap "
+                    f"({_COMMENTS_FETCH_MAX_PAGES}) for {owner}/{repo}#{number}; "
+                    f"response flags truncated=true")
+    return items, truncated
+
+
+@router.get("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_list",
+            summary="List issue comments",
+            description="Lists comments on an issue. "
+                        "Issue #4092 paging (semantics unified with issues_list/issues_mine/"
+                        "gitrepo_milestones): page is 1-based; per_page defaults to 20, is clamped "
+                        "to a max of 100 and 0 means explicit full list. The server fetches all "
+                        "upstream pages (per_page=100 each) and slices locally, so `total`/"
+                        "`has_more` reflect the full set — long comment chains are no longer "
+                        "silently truncated. When upstream paging hits the safety cap "
+                        "(20 pages × 100) the envelope carries `truncated=true` (total/has_more "
+                        "then describe only the fetched subset). Default response is the envelope "
+                        "{comments, total, page, per_page, has_more, truncated}; `shape=array` "
+                        "keeps the legacy top-level array "
+                        "(full list) for one compatibility version. Item order is the upstream "
+                        "default (GitCode/GitHub: creation ascending), so the newest comment is the "
+                        "last item of the last page — stable for 'latest' determination. A "
+                        "non-array upstream shape is reported as 502 (never silently degraded to "
+                        "an empty comment list).",
+            openapi_extra=_comments_envelope_schema())
+def list_issue_comments(owner: str, repo: str, number: int | str,
+                        page: int = Query(1, ge=1, description="页码（1-based）"),
+                        per_page: int = Query(20, ge=0,
+                                              description="每页条数；默认 20；0=显式全量；上限 100，超限夹取"),
+                        shape: str = Query("envelope", pattern="^(array|envelope)$",
+                                           description="出参形态：envelope={comments,total,page,per_page,has_more,truncated}（默认）；"
+                                                       "array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）"),
+                        user: dict = Depends(get_current_user_or_api_key),
                         p: str = Depends(_provider)):
-    return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
-                    _repo_token(owner, repo, user, p))
+    """Issue #4092：issue 评论分页（终结「单次固定 20 条且无 total」的定位困难）。
+
+    - 上游逐页拉全量 → total/has_more 基于全量集合（不静默截断）
+    - per_page=0 → 显式全量（逃生口）；超 100 夹取 100（不 400，防流水线中断）
+    - shape=array → 顶层数组全量（兼容期，既有 `jq '.[]'` 消费方零回归）
+    """
+    items, truncated = _fetch_all_issue_comments(owner, repo, number,
+                                                 _repo_token(owner, repo, user, p), p)
+    if shape == "array":
+        return items
+    page = max(1, int(page))
+    per_page = max(0, min(int(per_page), _COMMENTS_FETCH_PER_PAGE))
+    total = len(items)
+    if per_page <= 0:
+        return {"comments": items, "total": total, "page": 1, "per_page": 0,
+                "has_more": False, "truncated": truncated}
+    window = items[(page - 1) * per_page: page * per_page]
+    has_more = (page - 1) * per_page + len(window) < total
+    return {"comments": window, "total": total, "page": page, "per_page": per_page,
+            "has_more": has_more, "truncated": truncated}
+
+
+def _comment_id_candidates(comment: dict) -> "set[str]":
+    """评论对象的可匹配 id 形态（Issue #4092）：只取有写侧同源佐证的字段。
+
+    `outbound_ledger.extract_content_id`（写侧）与 webhook 读侧（`comment.id` /
+    `object_attributes.id`）都以 `id` / `comment_id` 为评论 id——与之一致。
+    不再投机 `note_id`（无 provider 卡/契约/用例佐证）。
+    """
+    return {str(comment.get(k)) for k in ("id", "comment_id")
+            if comment.get(k) is not None and str(comment.get(k)) != ""}
+
+
+def _normalize_issue_ref(value) -> str:
+    """issue 编号归一：# 前缀剥离、纯数字去前导零；D105 字符串 ident 原样保留。"""
+    ref = str(value if value is not None else "").strip()
+    if ref.startswith("#"):
+        ref = ref[1:]
+    return str(int(ref)) if ref.isdigit() else ref
+
+
+def _comment_issue_ref(comment: dict) -> "str | None":
+    """评论对象里可证明「属于哪个 issue」的归属字段（Issue #4092）。
+
+    上游扁平端点 `/issues/comments/{id}` 是**仓库范围**的：只比对 comment id 会把
+    同仓其它 Issue 的评论当成本 Issue 的（与端点「404 when the id is not on this
+    issue」矛盾）。归属按字段存在性派生（不按 provider 分支）：`issue_url` 尾段
+    （GitHub/GitCode issue comment 均带）→ `issue_number` → 内嵌 `issue.number`。
+    都取不到时返回 None（该平台无归属字段），调用方须回退本 Issue 逐页扫描取证。
+    """
+    if not isinstance(comment, dict):
+        return None
+    for key in ("issue_url", "issue_html_url"):
+        url = comment.get(key)
+        if isinstance(url, str) and url.strip():
+            tail = url.rstrip("/").rsplit("/", 1)[-1].split("?")[0]
+            if tail.isdigit():
+                return str(int(tail))
+    raw = comment.get("issue_number")
+    if raw is not None and str(raw).strip():
+        return _normalize_issue_ref(raw)
+    nested = comment.get("issue")
+    if isinstance(nested, dict) and nested.get("number") is not None:
+        return _normalize_issue_ref(nested.get("number"))
+    return None
+
+
+@router.get("/{owner}/{repo}/issues/{number}/comments/{comment_id}",
+            operation_id="gitrepo_issues_comments_get",
+            summary="Get single issue comment by id",
+            description="Reads one issue comment by comment id (Issue #4092). Preferred path is "
+                        "the upstream flat endpoint /issues/comments/{id}; that endpoint is "
+                        "repository-scoped, so the result is accepted only when its issue "
+                        "attribution (issue_url tail / issue_number / issue.number) matches "
+                        "{number}. Otherwise (mismatch, or the provider returns no attribution "
+                        "field) the proxy walks this issue's comment pages until the id matches — "
+                        "so an id can be located on any provider without string-matching bodies, "
+                        "and an id belonging to another issue of the same repo is never returned "
+                        "as this issue's comment. 404 when the id is not on this issue (message "
+                        "names the id and the issue; if it belongs to another issue, that number "
+                        "is named); permission errors (401/403) are passed through unchanged. "
+                        "A non-array upstream comment page is reported as 502.")
+def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
+                      user: dict = Depends(get_current_user_or_api_key),
+                      p: str = Depends(_provider)):
+    """Issue #4092：按 comment id 精读单条评论（id 级取证 / 回执去重）。
+
+    ① 扁平单条端点优先（一次调用，但仅当归属可证明且等于 {number} 时采信）；
+    ② 平台不提供（404/405/501）、归属不匹配或无归属字段 → 回退本 Issue 逐页扫描
+    （与 comments list 同口径，任何 provider 都能按 id 定位）；
+    ③ 仍未命中 → 404 带 id；若扁平端点证明该 id 属于同仓其它 Issue，文案点名该 Issue。
+    权限类错误（401/403 等）直接透传，不回退成 404。
+    """
+    target_ref = _normalize_issue_ref(number)
+    token = _repo_token(owner, repo, user, p)
+    flat_comment = None
+    try:
+        resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/comments/{comment_id}",
+                                           None, p), token)
+    except HTTPException as e:
+        if getattr(e, "status_code", 0) not in (404, 405, 501):
+            raise
+    else:
+        if isinstance(resp, dict) and str(comment_id) in _comment_id_candidates(resp):
+            flat_comment = resp
+            if _comment_issue_ref(resp) == target_ref:
+                return resp          # 归属可证明且属于本 Issue → 一次命中
+            # 归属不匹配 / 无归属字段 → 不采信（扁平端点是仓库范围的），走本 Issue 扫描
+    for _page_no, data in _iter_issue_comment_pages(owner, repo, number, token, p):
+        for item in data:
+            if isinstance(item, dict) and str(comment_id) in _comment_id_candidates(item):
+                return item
+    other_ref = _comment_issue_ref(flat_comment) if flat_comment else None
+    if other_ref and other_ref != target_ref:
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": f"comment id={comment_id} 属于 Issue #{other_ref}，不在 Issue #{number} 上"
+                       f"（扁平端点按仓库范围返回，已按归属拒绝）。"})
+    raise HTTPException(status_code=404, detail={
+        "code": 404,
+        "message": f"Issue #{number} 上不存在 comment id={comment_id}（已回退逐页扫描全部评论）。"
+                   f"核对 id 可用 `grape git-repo issues comments list --owner {owner} "
+                   f"--repo {repo} --number {number} --per_page 100` 逐页遍历定位。"})
 
 
 @router.post("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_create", summary="Create issue comment", description="Creates a comment on an issue (body required).", openapi_extra=_write_idempotency_contract())

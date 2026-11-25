@@ -3712,7 +3712,7 @@
           "git-repo"
         ],
         "summary": "List issue comments",
-        "description": "Lists comments on an issue.",
+        "description": "Lists comments on an issue. Issue #4092 paging (semantics unified with issues_list/issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20, is clamped to a max of 100 and 0 means explicit full list. The server fetches all upstream pages (per_page=100 each) and slices locally, so `total`/`has_more` reflect the full set — long comment chains are no longer silently truncated. When upstream paging hits the safety cap (20 pages × 100) the envelope carries `truncated=true` (total/has_more then describe only the fetched subset). Default response is the envelope {comments, total, page, per_page, has_more, truncated}; `shape=array` keeps the legacy top-level array (full list) for one compatibility version. Item order is the upstream default (GitCode/GitHub: creation ascending), so the newest comment is the last item of the last page — stable for 'latest' determination. A non-array upstream shape is reported as 502 (never silently degraded to an empty comment list).",
         "operationId": "gitrepo_issues_comments_list",
         "parameters": [
           {
@@ -3748,6 +3748,45 @@
               ],
               "title": "Number"
             }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "页码（1-based）",
+              "default": 1,
+              "title": "Page"
+            },
+            "description": "页码（1-based）"
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "每页条数；默认 20；0=显式全量；上限 100，超限夹取",
+              "default": 20,
+              "title": "Per Page"
+            },
+            "description": "每页条数；默认 20；0=显式全量；上限 100，超限夹取"
+          },
+          {
+            "name": "shape",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(array|envelope)$",
+              "description": "出参形态：envelope={comments,total,page,per_page,has_more,truncated}（默认）；array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）",
+              "default": "envelope",
+              "title": "Shape"
+            },
+            "description": "出参形态：envelope={comments,total,page,per_page,has_more,truncated}（默认）；array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）"
           }
         ],
         "responses": {
@@ -3755,7 +3794,39 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "comments": {
+                          "type": "array",
+                          "items": {}
+                        },
+                        "total": {
+                          "type": "integer"
+                        },
+                        "page": {
+                          "type": "integer"
+                        },
+                        "per_page": {
+                          "type": "integer"
+                        },
+                        "has_more": {
+                          "type": "boolean"
+                        },
+                        "truncated": {
+                          "type": "boolean",
+                          "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"
+                        }
+                      }
+                    },
+                    {
+                      "type": "array",
+                      "items": {}
+                    }
+                  ]
+                }
               }
             }
           },
@@ -3897,6 +3968,93 @@
                     "reason": "idempotency_in_flight",
                     "message": "同键请求正在执行中：请等待本次完成，或按 504 uncertain 回读指引先核对落地状态（禁止盲重试；接管窗口外的 in_flight 记录可带原键重试）"
                   }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
+    "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}": {
+      "get": {
+        "tags": [
+          "git-repo"
+        ],
+        "summary": "Get single issue comment by id",
+        "description": "Reads one issue comment by comment id (Issue #4092). Preferred path is the upstream flat endpoint /issues/comments/{id}; that endpoint is repository-scoped, so the result is accepted only when its issue attribution (issue_url tail / issue_number / issue.number) matches {number}. Otherwise (mismatch, or the provider returns no attribution field) the proxy walks this issue's comment pages until the id matches — so an id can be located on any provider without string-matching bodies, and an id belonging to another issue of the same repo is never returned as this issue's comment. 404 when the id is not on this issue (message names the id and the issue; if it belongs to another issue, that number is named); permission errors (401/403) are passed through unchanged. A non-array upstream comment page is reported as 502.",
+        "operationId": "gitrepo_issues_comments_get",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "title": "Number"
+            }
+          },
+          {
+            "name": "comment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comment Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -19144,7 +19302,7 @@
           "issues"
         ],
         "summary": "Issue detail (stage+events+pipeline)",
-        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments. D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).",
+        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments. Issue #4092: top-level `state`/`labels` come from the same git-repo source as `git-repo issues get` (upstream values, no re-normalization) so one call is enough to check status/labels; they degrade to `state=\"\"`/`labels=[]` when the VCS channel is unavailable (keys always present). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).",
         "operationId": "issues_detail",
         "parameters": [
           {
@@ -35648,6 +35806,7 @@
   "x-changelog": {
     "version": "2.3.0a1",
     "added": [
+      "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}",
       "/api/issues/{issue_id}/pipeline/trigger"
     ],
     "removed": [],
@@ -35656,7 +35815,7 @@
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 397,
+  "x-endpoint-count": 398,
   "x-groups": [
     "a2a",
     "agents",
@@ -35691,6 +35850,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "c9658eb2f",
-  "x-generated-at": "2026-11-25T02:11:08.259327+00:00"
+  "x-source-commit": "8caeec924",
+  "x-generated-at": "2026-11-25T02:53:30.563832+00:00"
 }

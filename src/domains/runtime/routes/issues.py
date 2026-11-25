@@ -2814,7 +2814,7 @@ async def create_issue(owner: str, repo: str, body: dict = None,
     )
     return await create_task_via_issue(b, user)
 
-@router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments. D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).")
+@router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments. Issue #4092: top-level `state`/`labels` come from the same git-repo source as `git-repo issues get` (upstream values, no re-normalization) so one call is enough to check status/labels; they degrade to `state=\"\"`/`labels=[]` when the VCS channel is unavailable (keys always present). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).")
 def get_issue_detail(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
@@ -2839,7 +2839,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
     if num not in stage_map and num not in status_map and num not in group_map:
         # Issue #672：本地聚合 miss 时按 number+owner/repo 走 git-repo 通道兜底，
         # 消除 issues detail 与 git-repo issues get 同编号 404/正常分裂（eduSwarm 实测）。
-        _vcs = _vcs_issue_lookup(owner, repo, number, user)
+        # Issue #4092：传归一后的 num（`#4092` 前缀在路由层被容忍，原样传给 VCS 会 404→误判不存在）
+        _vcs = _vcs_issue_lookup(owner, repo, num, user)
         if _vcs:
             _vi = _vcs.get("issue") or {}
             _asg = _vi.get("assignee") or ""
@@ -2867,6 +2868,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
             else:
                 _pipe = {"issue": {"number": _native_issue_number(number)}, "summary": "",
                          "status": "unknown", "segments": []}
+            # Issue #4092：state/labels 走与聚合出口同一归一实现（此前只有 state 且可为 None）
+            _fb_state, _fb_labels = _state_labels_from_issue(_vi)
             _ret = {
                 "number": _native_issue_number(number),
                 "issue_id": None,
@@ -2886,14 +2889,17 @@ def get_issue_detail(owner: str, repo: str, number: str,
                 "source": "vcs",
                 "vcs_provider": _vcs.get("provider", ""),
                 "vcs_id": _vi.get("id"),
-                "state": _vi.get("state", ""),
+                "state": _fb_state,
+                # Issue #4092：VCS 兜底出口同样带 labels（此前只有 state，消费方仍需补
+                # git-repo issues get 才能复核标签）
+                "labels": _fb_labels,
             }
             if _events_read_error:
                 _ret["events_read_error"] = True
             return _ret
         # Issue #667：三表未命中 → VCS 兜底核实并自动补建内部行（存在）/
         # 语义区分 404（不存在 vs 内部缺行且无法核实）
-        _state = _sync_missing_issue_row(repo_keys, number)
+        _state = _sync_missing_issue_row(repo_keys, num)
         if _state != "exists":
             raise _detail_404("issue_not_found" if _state == "missing" else "internal_sync_missing", number)
         stage_map = _issue_stage_map(repo_keys)
@@ -2911,7 +2917,10 @@ def get_issue_detail(owner: str, repo: str, number: str,
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
-    _out = {**base, "events": events, "pipeline": pipeline}
+    # Issue #4092：顶层补 state/labels（与 git-repo issues get 同数据源、同口径原值）——
+    # 消费方单次 issues detail 即可复核状态/标签，不必再补 1-2 次 git-repo issues get。
+    _state, _labels = _issue_state_labels(owner, repo, num, user)
+    _out = {**base, "state": _state, "labels": _labels, "events": events, "pipeline": pipeline}
     if _events_read_error:
         _out["events_read_error"] = True
     return _out
@@ -3297,6 +3306,39 @@ def _scene_agent_allowlist(repo_key: str, scene_id: str) -> set:
     except Exception as e:
         log.warning(f"[issue-655] scene agent allowlist resolve failed scene={sid}: {e}")
         return set()
+
+def _state_labels_from_issue(issue: "dict | None") -> "tuple[str, list]":
+    """issue 原值 → (state, labels) 归一出口（Issue #4092 单一实现）。
+
+    两条出口（本地聚合命中 / 本地未命中转 VCS 兜底）共用：state 缺省/None → ""，
+    labels 非数组 → []，字段恒在场；上游原值不做二次归一（与 `git-repo issues get` 同口径）。
+    """
+    _issue = issue if isinstance(issue, dict) else {}
+    _state = _issue.get("state") or ""
+    _labels = _issue.get("labels")
+    return _state, (_labels if isinstance(_labels, list) else [])
+
+
+def _issue_state_labels(owner: str, repo: str, number: "int | str",
+                        user: dict) -> "tuple[str, list]":
+    """Issue #4092：issue 的 state/labels（与 git-repo issues get 同口径）。
+
+    复用 `_vcs_issue_lookup` 的 git-repo 通道（同数据源、不做二次归一，上游原值透出），
+    供 `issues detail` 顶层 state/labels 直接消费。VCS 不可用/无可用 token 时降级为
+    ("", [])——详情主链路不因状态字段补齐而失败，字段恒在场便于消费方判定。
+    `number` 在本函数内做同一归一（`#4092` / 前导零 / D105 字符串 ident），
+    避免路由层容忍的 `#` 前缀原样打到上游 `/issues/#4092` → 静默空值。
+    """
+    _num = _num_from_issue_id(str(number)) or str(number)
+    try:
+        _vcs = _vcs_issue_lookup(owner, repo, _num, user)
+    except Exception as e:
+        log.warning(f"Issue #4092 state/labels lookup failed {owner}/{repo}#{_num}: {e}")
+        return "", []
+    if not _vcs:
+        return "", []
+    return _state_labels_from_issue(_vcs.get("issue"))
+
 
 def _vcs_issue_lookup(owner: str, repo: str, number: "int | str", user: dict) -> dict | None:
     """Issue #672：按 GitCode number + owner/repo 走 git-repo 通道核对远端 issue 是否存在。
