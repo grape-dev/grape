@@ -1174,7 +1174,9 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
             source_branch=source_branch, user=user,
             upload_repo_key=(upload_repo_key if scope == "repo" else ""))
 
-        from src.domains.mgmt.routes.skills import _normalize_skill_zip
+        from src.domains.mgmt.routes.skills import (
+            _normalize_skill_zip, _read_prev_bytes_for_rollback,
+        )
         from src.kernel.session_manager import db, db_lock
         from src.kernel.config import log
         storage = _get_plugin_storage()
@@ -1193,7 +1195,10 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
                 object_key = _plugin_key(scope, owner, m_name, m_version)
                 zip_bytes = _normalize_skill_zip(plugin_dir, m_name)
                 # 写序对齐 skills #444：save 前留存旧对象字节，upsert 失败回滚
-                _prev_bytes = storage.read_bytes(object_key)
+                _prev_bytes = _read_prev_bytes_for_rollback(
+                    storage, object_key, label="插件上传",
+                    log_action="plugin upload pre-read",
+                    log_context=f"plugin={m_name}@{m_version} storage={storage.backend_name()}")
                 storage.save_bytes(object_key, zip_bytes)
                 content_hash = hashlib.sha256(zip_bytes).hexdigest()
                 manifest_hash = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()

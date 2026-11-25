@@ -94,6 +94,38 @@ def _storage_502_detail(exc, *, label: str, log_action: str, log_context: str) -
     return detail
 
 
+def _read_prev_bytes_for_rollback(storage, object_key: str, *, label: str,
+                                  log_action: str, log_context: str):
+    """覆盖前留存旧对象字节，按读三态分流（Issue #4413 review Required）。
+
+    - `ok` → 旧字节；`missing` → None（**唯一**允许「无旧值」的档）；
+    - `denied/upstream/error` → 覆盖前直接 502（带 `obs_error`），绝不把故障折叠成
+      None，否则随后 upsert 冲突时会跳过回滚却在 409 里谎称「已回滚」，造成
+      OBS 已是新字节、DB hash 停留旧值的不一致窗口。
+    """
+    _read_object = getattr(storage, "read_object", None)
+    if callable(_read_object):
+        data, kind, detail = _read_object(object_key)
+        if kind in ("ok", "missing"):
+            return data
+        detail = detail or {}
+        from src.domains.runtime.storage import StorageError
+        err = StorageError(
+            f"pre-read failed: kind={kind}",
+            op=detail.get("op") or "get",
+            key=object_key,
+            status=detail.get("status") or 0,
+            error_code=detail.get("errorCode") or "",
+            error_message=detail.get("message") or "",
+            request_id=detail.get("requestId") or "",
+            kind=kind,
+        )
+        raise HTTPException(status_code=502, detail=_storage_502_detail(
+            err, label=label, log_action=log_action, log_context=log_context))
+    # 旧后端无 read_object：保持 read_bytes 兼容语义（无法区分故障与缺包）
+    return storage.read_bytes(object_key)
+
+
 def _resolve_repo_key(repo: str, strict: bool = False) -> str:
     """查 DB 确定实际 repo_key 前缀（gitcode: 或 github:）。
 
@@ -1463,7 +1495,10 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
                 # 同名 409）时恢复，防止"存储已是新字节、DB hash 停留旧值"的指纹
                 # 失真窗口（写序 save_bytes → upsert，最后写者胜；409 输者恢复旧字节
                 # 使存储与 DB 记录回到一致）。对齐 convert 409 分支的回滚语义。
-                _prev_bytes = storage.read_bytes(object_key)
+                _prev_bytes = _read_prev_bytes_for_rollback(
+                    storage, object_key, label="技能上传",
+                    log_action="skill upload pre-read",
+                    log_context=f"skill={skill_name} storage={storage.backend_name()}")
                 storage.save_bytes(object_key, zip_bytes)
                 # Issue #444 (P47)：写入 content_hash，使另一进程读时校验可感知覆盖更新
                 content_hash = hashlib.sha256(zip_bytes).hexdigest()
@@ -1747,7 +1782,10 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
             "custom" if skill_scope == "user" else skill_scope, owner_id, skill_name)
         try:
             zip_bytes = _normalize_skill_zip(skill_dir, skill_name)
-            _prev_bytes = storage.read_bytes(object_key)
+            _prev_bytes = _read_prev_bytes_for_rollback(
+                storage, object_key, label="技能更新",
+                log_action="skill update pre-read",
+                log_context=f"skill={skill_name} skill_id={skill_id} storage={storage.backend_name()}")
             storage.save_bytes(object_key, zip_bytes)
             content_hash = hashlib.sha256(zip_bytes).hexdigest()
             new_id = upsert_skill_obs(skill_scope, owner_id, skill_name, new_agent_type,
@@ -1755,9 +1793,15 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
                                       new_category_id, content_hash,
                                       display_name=None)  # #3855：保留已录入名称，为空才回填源名称
             if not new_id or int(new_id) != int(skill_id):
+                _rolled_back = False
                 if _prev_bytes is not None:
                     storage.save_bytes(object_key, _prev_bytes)  # 回滚旧对象（DB 行未动）
-                raise HTTPException(status_code=409, detail={"code": 409, "message": f"技能 {skill_name} 记录更新失败（并发冲突或同名记录漂移），已回滚，请重试"})
+                    _rolled_back = True
+                # Issue #4413 review：原对象不存在时不会回滚，409 文案不得谎称「已回滚」
+                _rollback_note = "已回滚，请重试" if _rolled_back else "原对象不存在，未回滚，请重试"
+                raise HTTPException(status_code=409, detail={
+                    "code": 409,
+                    "message": f"技能 {skill_name} 记录更新失败（并发冲突或同名记录漂移），{_rollback_note}"})
             if update_cat_tags:
                 try:
                     _rt_skills.update_skill_category_tags(

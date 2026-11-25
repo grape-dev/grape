@@ -176,3 +176,101 @@ class TestByIdUpdate502:
             with db_lock:
                 db.cursor().execute("DELETE FROM skill WHERE id=?", (sid,))
                 db.commit()
+
+class _PreReadStorage:
+    """可编排预读三态的存储替身：save_bytes 记录调用，便于断言「覆盖前失败」。"""
+
+    def __init__(self, kind: str, detail: dict | None = None):
+        self.kind = kind
+        self.detail = detail
+        self.saves: list[bytes] = []
+
+    def backend_name(self):
+        return "obs"
+
+    def read_object(self, key):
+        return None, self.kind, self.detail
+
+    def read_bytes(self, key):
+        return None
+
+    def save_bytes(self, key, data):
+        self.saves.append(data)
+        return key
+
+
+def _pre_read_denied_detail():
+    return {"op": "get", "status": 403, "kind": "denied",
+            "errorCode": "AccessDenied", "requestId": "rid-4413-preread"}
+
+
+class TestPreReadRollbackSafety:
+    """Issue #4413 review Required：预读 denied/upstream 不得折叠成 None 后继续覆盖。"""
+
+    def test_upload_denied_pre_read_fails_before_overwrite(self, monkeypatch):
+        import src.domains.runtime.storage as storage_mod
+
+        fake = _PreReadStorage("denied", _pre_read_denied_detail())
+        monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: fake)
+
+        r = _upload("obsprereaddenied")
+        assert r.status_code == 502, r.text[:300]
+        payload = r.json()["detail"]
+        assert payload["code"] == 502
+        obs_error = payload.get("obs_error") or {}
+        assert obs_error.get("kind") == "denied"
+        assert obs_error.get("status") == 403
+        assert obs_error.get("errorCode") == "AccessDenied"
+        assert obs_error.get("requestId") == "rid-4413-preread"
+        assert fake.saves == [], "预读 denied 时不得覆盖既有对象"
+
+    def test_update_upstream_pre_read_fails_before_overwrite(self, monkeypatch):
+        import src.domains.runtime.storage as storage_mod
+
+        sname = "obsprereadupstream"
+        sid = _mk_skill_row(sname)
+        detail = {"op": "get", "status": 503, "kind": "upstream",
+                  "errorCode": "ServiceUnavailable", "requestId": "rid-4413-upstream"}
+        fake = _PreReadStorage("upstream", detail)
+        monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: fake)
+        try:
+            r = _client.post(f"/api/skills/by-id/{sid}/update",
+                             data={"agent_type": "vod"},
+                             files={"file": (f"{sname}.zip", _zip_bytes(sname),
+                                             "application/zip")},
+                             headers={"Authorization": "Bearer test-4413"})
+            assert r.status_code == 502, r.text[:300]
+            payload = r.json()["detail"]
+            assert (payload.get("obs_error") or {}).get("kind") == "upstream"
+            assert (payload.get("obs_error") or {}).get("status") == 503
+            assert fake.saves == [], "预读 upstream 时不得覆盖既有对象"
+        finally:
+            with db_lock:
+                db.cursor().execute("DELETE FROM skill WHERE id=?", (sid,))
+                db.commit()
+
+    def test_update_conflict_without_old_object_reports_not_rolled_back(self, monkeypatch):
+        import src.domains.mgmt.user.db as user_db
+        import src.domains.runtime.storage as storage_mod
+
+        sname = "obsprereadmissing"
+        sid = _mk_skill_row(sname)
+        fake = _PreReadStorage("missing", None)  # missing 是唯一允许无旧值的档
+        monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: fake)
+        monkeypatch.setattr(user_db, "upsert_skill_obs",
+                            lambda *a, **kw: sid + 100000)  # 冲突：返回不同 id
+        try:
+            r = _client.post(f"/api/skills/by-id/{sid}/update",
+                             data={"agent_type": "vod"},
+                             files={"file": (f"{sname}.zip", _zip_bytes(sname),
+                                             "application/zip")},
+                             headers={"Authorization": "Bearer test-4413"})
+            assert r.status_code == 409, r.text[:300]
+            message = r.json()["detail"]["message"]
+            assert "未回滚" in message, message
+            assert "已回滚" not in message, message
+            assert len(fake.saves) == 1, "只写入新对象一次，不会伪造回滚"
+        finally:
+            with db_lock:
+                db.cursor().execute("DELETE FROM skill WHERE id=?", (sid,))
+                db.commit()
