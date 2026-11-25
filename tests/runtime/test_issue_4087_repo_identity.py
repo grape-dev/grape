@@ -85,6 +85,86 @@ class TestRepoIdentitySource:
         assert rk.repo_identity_source("", "chat:1") == ""
         assert rk.repo_identity_source("", "") == ""
 
+    def test_source_matches_identity_when_repository_is_malformed(self):
+        # PR #2186 复审 Required 1：repository="owner/"（repo 段为空）实际回退 repo_key，
+        # 来源必须标 fallback —— 旧实现只判 "/" in cand，身份回退却标 invoked。
+        full, owner, name = rk.derive_repo_identity("owner/", "gitcode:a/b")
+        assert (full, owner, name) == ("a/b", "a", "b")
+        assert rk.repo_identity_source("owner/", "gitcode:a/b") == rk.REPO_IDENTITY_SOURCE_FALLBACK
+        assert rk.derive_repo_identity("owner/", "") == ("", "", "")
+        assert rk.repo_identity_source("owner/", "") == ""
+
+    def test_source_and_identity_come_from_one_resolution(self):
+        # 同一次判据：有身份必有来源，无身份必无来源，不存在"身份为空却标 invoked/fallback"。
+        cases = [("owner/", "gitcode:a/b"), ("owner/", ""), ("", "gitcode:a/b"),
+                 ("qq/eos", "gitcode:a/b"), ("", ""), ("", "chat:1"), ("chat:1", "chat:1")]
+        for repository, repo_key in cases:
+            full, _, _ = rk.derive_repo_identity(repository, repo_key)
+            source = rk.repo_identity_source(repository, repo_key)
+            assert bool(full) == bool(source), (repository, repo_key, full, source)
+
+
+class TestSubgroupIdentity:
+    """PR #2186 复审 Required 2：owner/name 切分必须与 parse_repo_key 同方言。"""
+
+    def test_gitlab_subgroup_owner_keeps_full_path(self):
+        full, owner, name = rk.derive_repo_identity("", "gitlab:grp/sub/proj")
+        assert (full, owner, name) == ("grp/sub/proj", "grp/sub", "proj")
+        res = rk.resolve_repo_identity("grp/sub/proj", "gitlab:grp/sub/proj")
+        assert (res["full_name"], res["owner"], res["name"]) == (
+            "grp/sub/proj", "grp/sub", "proj")
+        assert res["source"] == rk.REPO_IDENTITY_SOURCE_INVOKED
+
+    def test_non_namespace_provider_keeps_first_slash_split(self):
+        # 零回归：gitcode/github 仍是首个 '/' 切分语义
+        assert rk.derive_repo_identity("acme-org/demo-portal", "gitcode:x/y") == (
+            "acme-org/demo-portal", "acme-org", "demo-portal")
+
+
+class TestSingleIdentityImplementation:
+    """PR #2186 复审 Required 1/2：身份、来源、错误码只允许一处判据/一套切分。"""
+
+    def test_all_views_delegate_to_one_resolver(self):
+        import inspect
+        for fn in (rk.derive_repo_identity, rk.repo_identity_source, rk.resolve_repo_identity):
+            assert "_resolve_identity(" in inspect.getsource(fn), fn.__name__
+
+    def test_no_second_owner_name_split_in_identity_views(self):
+        import inspect
+        for fn in (rk.repo_identity_source, rk.resolve_repo_identity):
+            body = inspect.getsource(fn)
+            assert 'partition("/")' not in body, fn.__name__
+            assert "validate_owner_repo(" not in body, fn.__name__
+
+
+class TestTakeoverUsesSharedDerivation:
+    """PR #2186 复审 Required 3：接管路径不得再用 repo_key.split 临时拼装身份。"""
+
+    def test_takeover_bundle_derives_repo_identity(self):
+        import inspect
+        from src.domains.runtime.engine import takeover
+        src = inspect.getsource(takeover.build_bundle)
+        assert "derive_repo_identity" in src
+        assert 'repo_key.split(":", 1)[-1].split("/")[0]' not in src
+        assert 'repo_key.split("/")[-1]' not in src
+
+
+class TestRepoIdentityAttributionIsExplicit:
+    """PR #2186 复审 Optional：ident 随 token 显式传递，不读进程内 ContextVar。"""
+
+    def test_ident_token_carries_identity(self):
+        from src.api import git_repo_api as g
+        tok = g._IdentToken("tk_abc", "gitcode:acme-org/demo-portal")
+        assert tok == "tk_abc"
+        assert g._ident_of(tok) == "gitcode:acme-org/demo-portal"
+        # 普通 str / 已转换的 token 无归属 → 宁可没有归属，也不给错仓库开熔断
+        assert g._ident_of("tk_abc") == ""
+        assert g._ident_of(str(tok)) == ""
+
+    def test_no_process_wide_ident_contextvar(self):
+        from src.api import git_repo_api as g
+        assert not hasattr(g, "_REPO_IDENT_VAR")
+
 
 class TestRepoTokenOutboundValidation:
     """出站前硬校验（_repo_token）：畸形身份 400，合法身份放行到鉴权层（403）。"""

@@ -35,6 +35,12 @@ jobs:
                             tests/runtime/im/test_im_notify_fanout.py \
                             tests/runtime/test_issue_3510_im_uuid_notify.py \
                             tests/api/test_runtime_public_lib.py
+      - name: Repo identity single-source regression (issue #4087)
+        # PR #2186 复审 Optional：新回归文件未挂 CI，合入后「身份单点解析 + 出站硬校验 +
+        # 404 熔断归因」只靠人工 pytest。本步把 #4087 用例与 #1660 派生口径一起纳入门禁。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4087_repo_identity.py \
+                            tests/runtime/test_issue_1660_repo_env_derivation.py
       - name: Worker OOM / outbox / launcher regression (issue #4203)
         # PR #2092 复审 Required：34 例新增测试此前只在本地跑过，未接入任何 CI 白名单，
         # 合入后指标/告警/outbox/预 bind 回归无门禁（改动静默破坏不可见）。
