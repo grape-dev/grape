@@ -104,7 +104,7 @@ fail2ban 模板完成封禁闭环。
 - [x] 同一 IP 的扫描特征请求返回 444 且不写 `access.log`（不落 Loki）；15 条事故样本（`SCANNER_SAMPLES`）实测全拦。
 - [x] 通用限速：单 IP 20 r/s、burst 40 内正常请求无 429/444；超限返回 429（120 次突发实测 86 个 429）。
 - [x] 业务 404 与探测 4xx 在指标/Loki 可区分（`status=444/429/404` 分线 + path label）。
-- [x] 核心接口（`/api/*`、`/static/*`、`/openapi.json`、`/health`）不被扫描特征误拦（27 条业务路径校验）。
+- [x] 核心接口（`/api/*`、`/static/*`、`/openapi.json`、`/health`）不被扫描特征误拦（30 条业务路径校验）。
 - [x] fail2ban 模板与部署说明就绪（线上生效由运维执行）。
 
 ## Risks & Mitigations
@@ -112,7 +112,7 @@ fail2ban 模板完成封禁闭环。
 | 风险 | 影响 | 缓解 |
 |---|---|---|
 | 限速误伤正常用户（SPA 首屏并发） | Med | burst=40 nodelay 一次性放行并发静态请求；`GrapeGatewayRateLimitedBurst` 触发后按 path 分布调 burst |
-| 扫描特征过宽误拦合法路径 | Med | 特征避开 `/api/*`、`/static/*` 等业务前缀；测试对 27 条业务路径做「不得命中」断言 |
+| 扫描特征过宽误拦合法路径 | Med | 特征避开 `/api/*`、`/static/*` 等业务前缀；测试对 30 条业务路径做「不得命中」断言 |
 | `.gz`/archive 扩展名误伤（worker 安装包） | Med | 故意不拦 archive 扩展名，`/api/runtime/grape-worker.tar.gz` 列入业务路径回归 |
 | 四份 conf 改动不一致 | Med | 测试断言四份 map 块完全一致 + 四份 `nginx -t` |
 | `/var/log/nginx` 不存在导致 nginx 启动失败 | Med | README 与 fail2ban 文档写明需 `install -d /var/log/nginx`；测试用临时 prefix 重定向该路径 |

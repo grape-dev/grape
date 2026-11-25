@@ -104,7 +104,7 @@ promtool check rules deploy/alerts.yml
 ```
 
 实测结论（本机 nginx 1.21.5，cluster 模板 + 空上游）：`SCANNER_SAMPLES` 15 条事故样本
-全部 444 且只写 `scanner.log`；`BUSINESS_PATHS` 27 条正则以正则求值零命中，真实进程 4 条
+全部 444 且只写 `scanner.log`；`BUSINESS_PATHS` 30 条正则以正则求值零命中，真实进程 4 条
 业务路径全部透传（502 表示已到达上游）；120 次突发 = 34 个 502 + 86 个 429；
 `access.log` 无 444 行。
 

@@ -40,7 +40,7 @@
 ## 测试与门禁
 
 - [x] T4.1 `tests/contracts/test_issue_4181_gateway_protection.py`（47 例）：
-      模板一致性、http 上下文位置、正则按正则求值（15 条事故样本必拦 / 27 条业务路径不得命中）、
+      模板一致性、http 上下文位置、正则按正则求值（15 条事故样本必拦 / 30 条业务路径不得命中）、
       真实 nginx `-t`、真实进程 444/429/透传、alloy/alerts/fail2ban 契约。
 - [x] T4.2 既有网关契约回归：`#3847`/`#3969`/`#1616`/`test_deploy_preflight_upstream.py`
       基线 8 failed + 3 errors 全部为环境原因（沙箱缺 nginx 用户与 `/var/log`），
