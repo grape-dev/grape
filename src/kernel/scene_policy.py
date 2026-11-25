@@ -41,12 +41,14 @@ class ScenePolicy:
     credential_source: str                  # explicit_rc_first | resolver_chain | none
     allow_cross_repo: bool = False
     allow_pseudo_scope: bool = False        # chat:<uid> 伪作用域是否可走用户可见权校验
+    allow_linked_repos: bool = False        # 场景 linked_repos 白名单内的跨仓是否放行
     legacy_unbound_ok: bool = False         # 空 repo_key（历史 token）是否按旧行为放行
     require_same_provider: bool = False     # 同名不同平台不算同仓（两套凭据）
     code_pseudo: str = "SESSION_NOT_REPO_BOUND"
     code_mismatch: str = "REPO_SCOPE_MISMATCH"
     code_cross: str = "CROSS_REPO_DENIED"
     code_provider: str = "PROVIDER_SCOPE_MISMATCH"
+    code_linked_scope: str = "REPO_NOT_IN_SCENE_LINKED_SCOPE"
 
 
 #: 策略表是唯一真源：改行为改这里，不改调用点。
@@ -54,6 +56,8 @@ SCENE_POLICIES: dict[Scene, ScenePolicy] = {
     Scene.GIT_CREDENTIAL: ScenePolicy(
         scope="repo_bound", credential_source="explicit_rc_first",
         require_same_provider=True,
+        # Issue #4393：换券授权 = 本仓 ∪ 会话任务绑定场景的 linked_repos。
+        allow_linked_repos=True,
         legacy_unbound_ok=True),  # 历史 tk_ 无 repo_key 的行：保持旧行为，待存量清零后关闭
     Scene.PROJECT_INFO: ScenePolicy(scope="repo_bound", credential_source="none",
                                     legacy_unbound_ok=True),
@@ -79,6 +83,7 @@ class Decision:
     message: str = ""
     cross_repo: bool = False
     pseudo_scope: bool = False
+    linked_repo: bool = False
 
 
 def is_pseudo_scope(repo_key: str) -> bool:
@@ -96,9 +101,29 @@ def _split(repo_key: str) -> "tuple[str, str]":
     return "gitcode", rk
 
 
+def _norm_repo_key(repo_key: str) -> str:
+    """归一成 `provider:owner/repo`（无前缀按 gitcode，大小写不敏感）。"""
+    provider, rest = _split(repo_key)
+    return f"{provider.strip().lower()}:{rest.strip().lower()}"
+
+
+def _linked_repo_set(linked_repos) -> "set[str]":
+    """场景关联仓库集合归一：兼容 `[{repo_key, branch}]` 与裸字符串。"""
+    out: "set[str]" = set()
+    for item in linked_repos or ():
+        if isinstance(item, dict):
+            rk = item.get("repo_key") or ""
+        else:
+            rk = item or ""
+        rk = str(rk).strip()
+        if rk:
+            out.add(_norm_repo_key(rk))
+    return out
+
+
 def decide(scene: Scene, session_repo_key: str, target_repo_key: str, *,
            session_provider: str = "", target_provider: str = "",
-           access_check=None) -> Decision:
+           access_check=None, linked_repos=None) -> Decision:
     """场景化作用域判定。
 
     Args:
@@ -108,6 +133,8 @@ def decide(scene: Scene, session_repo_key: str, target_repo_key: str, *,
         session_provider / target_provider: 平台标识（不传则从 repo_key 前缀取）
         access_check: `(repo_key) -> bool`，任务平面跨仓/伪作用域时用它校验
                       「该会话用户对目标仓是否有可见权」；None 视为无权。
+        linked_repos: 会话任务绑定场景的关联仓库列表（Issue #4393）；仅策略
+                      `allow_linked_repos=True` 时参与放行，命中即视为授权跨仓。
     """
     policy = SCENE_POLICIES.get(scene)
     if policy is None:  # 未登记场景一律拒绝，逼调用方显式声明
@@ -153,13 +180,21 @@ def decide(scene: Scene, session_repo_key: str, target_repo_key: str, *,
                         "会话 token 未绑定仓库作用域，且当前用户对目标仓无可见权",
                         pseudo_scope=True)
 
-    # 真实作用域但不同仓
+    # 真实作用域但不同仓：场景显式登记的关联仓库（Issue #4393）
+    if policy.allow_linked_repos and _norm_repo_key(target) in _linked_repo_set(linked_repos):
+        return Decision(True, cross_repo=True, linked_repo=True)
+
     if policy.allow_cross_repo:
         if access_check is not None and access_check(target):
             return Decision(True, cross_repo=True)
         return Decision(False, policy.code_cross,
                         f"跨仓操作被拒：会话绑定 {session_repo_key}，目标 {target}，"
                         f"且当前用户对目标仓无可见权")
+    if policy.allow_linked_repos:
+        # Issue #4393：区分「不在场景关联范围」与通用作用域不匹配，
+        # 供 CLI credential injection warning 原样展示。
+        return Decision(False, policy.code_linked_scope,
+                        "仓库不在场景关联范围（会话作用域=本仓 ∪ 场景关联仓库）")
     return Decision(False, policy.code_mismatch,
                     "仓库作用域不匹配")
 

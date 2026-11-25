@@ -5164,6 +5164,61 @@ def _strip_provider_prefix(owner: str) -> str:
     return s
 
 
+def _session_scene_linked_repo_keys(user: dict) -> frozenset:
+    """会话任务绑定场景的关联仓库 repo_key 集合（Issue #4393）。
+
+    链路：session_key → agent_tasks(issue_id, repo_key) → issue 绑定场景 →
+    devops_pipeline_scene.linked_repos（独立列优先，advanced_options 回退）。
+
+    容错口径：任何一步缺失/异常都返回空集合——换券仍按原「仅本仓」作用域拒绝，
+    **绝不因解析失败而放宽**。takeover 会话 key 带 `takeover:` 前缀，先剥离再查任务。
+    """
+    try:
+        session_key = str(user.get("session_key") or "").strip()
+        if session_key.startswith("takeover:"):
+            session_key = session_key[len("takeover:"):]
+        if not session_key:
+            return frozenset()
+        from src.domains.runtime import public as _rt_public
+        row = _rt_public.task_issue_repo(session_key)
+        if not row:
+            return frozenset()
+        issue_id = str(row[0] or "")
+        repo_key = str(user.get("repo_key") or row[1] or "")
+        if not repo_key:
+            return frozenset()
+        from src.api.session_store import resolve_scene_id
+        scene_id = resolve_scene_id(repo_key, issue_id)
+        if not scene_id:
+            return frozenset()
+        from src.domains.mgmt import public as _mgmt_public
+        scene_row = _mgmt_public.scene_linked_repos_any(scene_id, repo_key)
+        if not scene_row:
+            return frozenset()
+        import json as _json
+        raw = scene_row[0]
+        if not raw and len(scene_row) > 1 and scene_row[1]:
+            try:
+                raw = (_json.loads(scene_row[1]) or {}).get("linked_repos") or "[]"
+            except Exception:
+                raw = "[]"
+        try:
+            items = _json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except Exception:
+            return frozenset()
+        from src.kernel.repo_key import to_repo_key
+        keys = set()
+        for item in items or []:
+            rk = (item.get("repo_key") if isinstance(item, dict) else item) or ""
+            rk = str(rk).strip()
+            if rk:
+                keys.add(to_repo_key(rk))
+        return frozenset(keys)
+    except Exception as e:
+        log.debug(f"scene linked repos resolve skipped: {e}")
+        return frozenset()
+
+
 GIT_CREDENTIAL_ERROR_CODE = "GIT_CREDENTIAL_UNAVAILABLE"
 GIT_CREDENTIAL_RETRY_AFTER_S = 15
 
@@ -5251,11 +5306,17 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     from src.kernel.scene_policy import Scene as _Scene, decide as _decide_scene
 
     _target_rk = _trk(f"{provider}:{_strip_provider_prefix(owner)}/{repo}")
+    # Issue #4393：换券授权 = 本仓 ∪ 会话任务绑定场景的 linked_repos
+    # （takeover 分支上面已做仓级严格校验，这里只对 worker 会话生效）。
+    _linked_repo_keys = (frozenset() if user.get("auth_type") == "takeover"
+                         else _session_scene_linked_repo_keys(user))
     _scope = _decide_scene(_Scene.GIT_CREDENTIAL, user.get("repo_key") or "", _target_rk,
-                           target_provider=provider)
+                           target_provider=provider, linked_repos=_linked_repo_keys)
     if not _scope.ok:
+        from src.kernel.config import request_id_var
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": _scope.code,
+            "request_id": request_id_var.get(),
             "message": f"无权使用该仓库的 git 凭据（{_scope.message}）"})
     _start = time.monotonic()
 
@@ -5456,6 +5517,13 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             "error_code": "CREDENTIAL_RESOLVE_FAILED",
             "stage": stage or "",
             "message": f"{_provider_display(provider)} 仓库 token 解析失败（{type(exc).__name__}）",
+        })
+    if _scope.linked_repo:
+        # Issue #4393：关联仓库在场景白名单内但未托管凭据——区分于「作用域不匹配」。
+        raise HTTPException(status_code=424, detail={
+            "code": "CREDENTIAL_NOT_CONFIGURED",
+            "message": (f"{_provider_display(provider)} 关联仓库未托管 git 凭据（{rk} "
+                        "在场景关联范围内，但无 bot、归属者或会话用户凭据），请先在平台托管该仓库凭据"),
         })
     raise HTTPException(status_code=424, detail={
         "code": "CREDENTIAL_NOT_CONFIGURED",
