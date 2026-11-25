@@ -3282,6 +3282,69 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     return {"message": "智能推荐规则已保存"}
 
 
+class SetDefaultSceneBody(BaseModel):
+    """scene_id 为空串 = 清空默认场景（回到智能推荐）。"""
+    scene_id: str = ""
+
+
+@router.put("/{owner}/{repo}/default-scene", operation_id="repos_default_scene_set",
+            summary="Set repo default scene",
+            description=("Binds the repository default pipeline scene (managed_repos.dev_scene): new issues "
+                         "without an explicit scene_id use it. scene_id must be a scene under this repo "
+                         "(market apply creates one) or '' to clear. Read back after write; returns dev_scene."))
+def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
+                      user: dict = Depends(require_no_session_token)):
+    """把仓库默认场景（managed_repos.dev_scene）设为指定场景副本（grape-kit 测试报告 P3/P5）。
+
+    此前没有任何通用端点能改 dev_scene：模板建仓/组织供给/悬空清理会写它，
+    但「应用市场场景」（只创建副本）和「scenes/apply」（只写节点技能+引擎绑定）
+    都不写。结果 WebUI 与各宿主工具都只能靠猜——应用了场景，新单却仍走旧场景。
+    语义定死三条：
+    1. 只接受本仓库内已存在的场景副本（scene_exists_in_repo），否则 404 并列可用 id；
+       空串 = 清空（回落智能推荐），与 set_repo_scene 的幂等语义一致。
+    2. 写后回读校验，返回真实 dev_scene（不信接口回执）。
+    3. 只影响「新建 issue 的默认场景」，不改已存在 issue 的 scene_id 快照。
+    """
+    from src.domains.mgmt.user.db import set_repo_scene, get_repo_scene
+    from src.api.pipeline_config import scene_exists_in_repo, get_scenes
+
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo)
+    sid = (body.scene_id or "").strip()
+    if sid and not scene_exists_in_repo(sid, repo_key):
+        try:
+            _valid = [s.get("id", "") for s in get_scenes(repo_key=repo_key)]
+        except Exception:
+            _valid = []
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": (f"场景 '{sid}' 不在仓库 {owner}/{repo} 下。先应用市场场景（会创建仓库副本），"
+                        f"再把它设为默认；数字 market id 不能直接当 scene_id 用。"),
+            "scene_ids": _valid,
+        })
+
+    set_repo_scene(repo_key, sid)
+    readback = get_repo_scene(repo_key) or ""
+    if readback != sid:
+        raise HTTPException(status_code=500, detail={
+            "code": 500,
+            "message": f"默认场景写入未生效（期望 '{sid}'，回读 '{readback}'）——请查 managed_repos 行是否存在",
+            "repo_key": repo_key, "dev_scene": readback,
+        })
+    log_audit(
+        "repo_default_scene_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "scene_id": sid, "dev_scene": readback},
+    )
+    return {
+        "message": (f"仓库默认场景已设为 '{readback}'" if readback
+                    else "仓库默认场景已清空（新建 issue 回落智能推荐）"),
+        "repo_key": repo_key,
+        "dev_scene": readback,
+        "scope_note": "只影响后续新建且未显式选场景的 issue；已存在的 issue 保留其 scene_id 快照",
+    }
+
+
 # ===================== git 传输支撑（方案③，grape 平台私有能力）=====================
 # git-credential / workspace 是 grape 自身能力（非 gitcode/github/gitlab 平台原生），
 # 故置于 /api/repos（grape 平台业务）而非 /api/git-repo（平台透传）。

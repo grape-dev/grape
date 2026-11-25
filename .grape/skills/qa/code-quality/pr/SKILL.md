@@ -115,7 +115,7 @@ tools:
 | 评论统一最后发 | 各能力项结果先记录 review_comments，最后合并一条发送——不得中间单独发 |
 | 变更检视 | 读 `../.last_pr_review/{pr_number}.sha`——相同跳过/不同继续（断点续跑）|
 | 验证外部 claim | `fixes #N`/`tests pass`/`small fix` 都是 claim → 打开原对象核对（pulls get/files/commits）|
-| 关联 Issue 打标 | 对应 Issue 是 bug → `issues update --json '{"labels":"bug,triaged"}'` |
+| 关联 Issue 打标 | 对应 Issue 是 bug → `issues update --json '{"labels":["bug","triaged"]}'`（**必须数组**；逗号字符串 → 422）|
 | 长 body | `--json @file`（总结评论长——先写文件再发）|
 | 命令失败 | 先看完整 stderr（去 `\| tail`）→ 按 runbook 错误排查速查 → 不反复盲试 |
 

@@ -1998,6 +1998,78 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo}/default-scene": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Set repo default scene",
+        "description": "Binds the repository default pipeline scene (managed_repos.dev_scene): new issues without an explicit scene_id use it. scene_id must be a scene under this repo (market apply creates one) or '' to clear. Read back after write; returns dev_scene.",
+        "operationId": "repos_default_scene_set",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDefaultSceneBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/{owner}/{repo}/git-credential": {
       "get": {
         "tags": [
@@ -2436,7 +2508,7 @@
           "git-repo"
         ],
         "summary": "Repository contents: root directory listing",
-        "description": "Repository root directory listing (empty path returns the GitCode root array).",
+        "description": "Repository root directory listing (empty path returns the GitCode root array). On upstream 404 the response keeps HTTP 404 and detail.code=404 but adds detail.error_code distinguishing ref_not_found / path_not_in_ref / type_mismatch, echoing the effective ref and requested path; indeterminate causes pass the upstream 404 through unchanged (Issue #3317). An empty upstream array is re-resolved via the single-level tree so entries are never silently dropped (Issue #9768).",
         "operationId": "gitrepo_contents_root",
         "parameters": [
           {
@@ -2510,7 +2582,7 @@
           "git-repo"
         ],
         "summary": "Repository contents: dir listing or file content (base64)",
-        "description": "Repository contents via the Git provider: empty/root or directory returns an entry list; a file returns base64 content.",
+        "description": "Repository contents via the Git provider: empty/root or directory returns an entry list; a file returns base64 content. On upstream 404 the response keeps HTTP 404 and detail.code=404 but adds detail.error_code distinguishing ref_not_found / path_not_in_ref / type_mismatch, echoing the effective ref and requested path; indeterminate causes pass the upstream 404 through unchanged (Issue #3317). Directory listing behaves the same with or without a trailing slash, and an empty upstream array is re-resolved via the single-level tree so entries are never silently dropped (Issue #9768).",
         "operationId": "gitrepo_contents",
         "parameters": [
           {
@@ -2546,11 +2618,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "分支/引用",
+              "description": "分支/tag/commit SHA；空=默认分支",
               "default": "",
               "title": "Ref"
             },
-            "description": "分支/引用"
+            "description": "分支/tag/commit SHA；空=默认分支"
           }
         ],
         "responses": {
@@ -32534,20 +32606,18 @@
           "labels": {
             "anyOf": [
               {
-                "type": "string"
-              },
-              {
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
+              },
+              {
+                "type": "null"
               }
             ],
             "title": "Issue labels",
-            "description": "Comma-separated label string or label array. GitHub channel forwards an array; GitCode channel forwards a comma-separated string.",
-            "default": "",
+            "description": "Label array of strings (e.g. [\"bug\",\"P1\"]); the only accepted update form. Non-array input (including a comma-separated string like \"bug,P1\") is rejected with 422 before any upstream write (Issue #4323). No update: the field omitted, or null/\"\" (both normalized to null), or an empty array []; labels cannot be cleared through this field — [] is a no-op, not a wipe. GitHub channel forwards the array; GitCode channel joins it into a comma-separated string.",
             "examples": [
-              "bug,P1",
               [
                 "bug",
                 "P1"
@@ -34180,6 +34250,18 @@
         "type": "object",
         "title": "SceneTagsBody"
       },
+      "SetDefaultSceneBody": {
+        "properties": {
+          "scene_id": {
+            "type": "string",
+            "title": "Scene Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SetDefaultSceneBody",
+        "description": "scene_id 为空串 = 清空默认场景（回到智能推荐）。"
+      },
       "SetPasswordBody": {
         "properties": {
           "code": {
@@ -35807,7 +35889,8 @@
     "version": "2.3.0a1",
     "added": [
       "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}",
-      "/api/issues/{issue_id}/pipeline/trigger"
+      "/api/issues/{issue_id}/pipeline/trigger",
+      "/api/repos/{owner}/{repo}/default-scene"
     ],
     "removed": [],
     "deprecated": [
@@ -35815,7 +35898,7 @@
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 398,
+  "x-endpoint-count": 399,
   "x-groups": [
     "a2a",
     "agents",
@@ -35850,6 +35933,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "8caeec924",
-  "x-generated-at": "2026-11-25T02:53:30.563832+00:00"
+  "x-source-commit": "4bed59a3d",
+  "x-generated-at": "2026-11-25T08:11:53.007173+00:00"
 }
