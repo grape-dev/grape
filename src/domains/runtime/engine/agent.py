@@ -40,7 +40,7 @@ _CODEARTS_ALLOW_PERMS = [
 from src.kernel.config import log, CHAT_CWD_BASE, log_context
 from src.domains.runtime.engine.client import CredentialRevokedError
 from src.domains.runtime.engine.metrics_collect import (
-    _unix_metrics_psutil_fill, _windows_metrics_fallback,
+    _unix_metrics_psutil_fill, _windows_metrics_fallback, disk_capacity_snapshot,
 )
 # Issue #4082：runtime_id 守卫的结构化错误（id 缺失/非法时不发请求）
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
@@ -1591,6 +1591,10 @@ def _collect_worker_metrics() -> dict:
             metrics.update(worker_metrics_snapshot())
         except Exception:
             pass
+        try:
+            metrics.update(disk_capacity_snapshot())
+        except Exception:
+            pass
         return metrics
 
     # ===== Unix: /proc 采集（保持原有行为不变）=====
@@ -1715,6 +1719,13 @@ def _collect_worker_metrics() -> dict:
     # 真的是 0），用 psutil 补同一口径的数字；已有值的字段不动。
     if not metrics.get("memory_percent") or not metrics.get("disk_percent"):
         _unix_metrics_psutil_fill(metrics)
+
+    # Issue #4374：节点级容量（可用/总量/inode）随心跳上报，服务端据此做水位指标
+    # 与 claim 派发预检。采样失败字段为 None（旧 worker 不上报 → 服务端 fail-open）。
+    try:
+        metrics.update(disk_capacity_snapshot())
+    except Exception:
+        pass
 
     return metrics
 

@@ -12308,6 +12308,22 @@ register_migration(
     post_check=_post_tmp_janitor_metrics_columns,
 )
 
+# ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
+# 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
+# 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。
+from src.domains.runtime.migrations.node_disk_capacity_columns import (
+    add_node_disk_capacity_columns as _fn_node_disk_capacity_columns,
+    verify_node_disk_capacity_columns as _post_node_disk_capacity_columns,
+)
+register_migration(
+    version="202611250015",
+    name="issue4374-node-disk-capacity-columns",
+    kind="safe",
+    fn=_fn_node_disk_capacity_columns,
+    domains=("runtime",),
+    post_check=_post_node_disk_capacity_columns,
+)
+
 # ===== Issue #3877：events 级联补偿五列（存量 runtime 库仍缺列，1054 持续）=====
 # 背景：`cascade_reason` / `report_missing` / `triggered_by` / `cascade_task_status` /
 # `cascade_prev_event_status` 此前只登记在

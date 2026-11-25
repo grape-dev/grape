@@ -400,6 +400,12 @@ class HeartbeatBody(BaseModel):
     cpu_percent: float | None = None
     memory_percent: float | None = None
     disk_percent: float | None = None
+    # Issue #4374：节点级磁盘容量（可用/总量/inode）。整数绝对值，缺省 None =
+    # 本次心跳未上报（旧 worker / 最小在线态心跳），服务端不得覆盖已有真实值。
+    disk_avail_bytes: int | None = None
+    disk_total_bytes: int | None = None
+    disk_inode_avail: int | None = None
+    disk_inode_total: int | None = None
     tmp_percent: float | None = None
     bandwidth_percent: float | None = None
     bandwidth_mbps: float | None = None
@@ -962,9 +968,14 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         # （看板几秒内「有数据 → 全 0 → 有数据」来回跳的根因）。
         _set = ["last_seen_at=?", "last_ip=?"]
         _vals: list = [now, client_ip]
+        _disk_reported = False
         for _col, _val in (("cpu_percent", body.cpu_percent),
                            ("memory_percent", body.memory_percent),
                            ("disk_percent", body.disk_percent),
+                           ("disk_avail_bytes", body.disk_avail_bytes),
+                           ("disk_total_bytes", body.disk_total_bytes),
+                           ("disk_inode_avail", body.disk_inode_avail),
+                           ("disk_inode_total", body.disk_inode_total),
                            ("tmp_percent", body.tmp_percent),
                            ("bandwidth_percent", body.bandwidth_percent),
                            ("bandwidth_mbps", body.bandwidth_mbps),
@@ -972,6 +983,12 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _val is not None:
                 _set.append(f"{_col}=?")
                 _vals.append(_val)
+                if _col.startswith("disk_"):
+                    _disk_reported = True
+        # 上报时间由服务端落库（worker 时钟不可信）；陈旧判定用它与 now 比较。
+        if _disk_reported:
+            _set.append("disk_reported_at=?")
+            _vals.append(now)
         # spec 为空时不覆盖（兼容旧版 worker 不上报 spec）
         if body.spec:
             _set.append("spec=?")

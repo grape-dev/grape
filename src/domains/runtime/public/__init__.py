@@ -6294,6 +6294,34 @@ def alerts_credential_heartbeats() -> list[tuple]:
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+def disk_sampler_snapshot_any() -> list[tuple]:
+    """节点磁盘容量快照（Issue #4374）：一条查询取全部未吊销凭据的容量列。
+
+    返回列序：
+    ``(credential_id, runtime_id, host, disk_avail_bytes, disk_total_bytes,
+       disk_inode_avail, disk_inode_total, disk_reported_at, disk_pressure_state)``
+
+    - 一个凭据 = 一台 worker 节点；``runtime_id`` 取其名下最小引擎 id（无引擎则 0），
+      供 /metrics 的 ``{host,runtime_id}`` 标签；不按引擎展开（避免同节点多序列）；
+    - 旧 worker 未上报 → 容量列为 NULL，由调用方判「无数据」而不是当作 0 字节；
+    - 列不存在（迁移未跑）→ 返回空列表并 debug 日志，调用方降级不告警。
+    """
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT rc.id, "
+                " COALESCE((SELECT MIN(ar.id) FROM agent_runtimes ar "
+                "           WHERE ar.credential_id=rc.id), 0) AS runtime_id,"
+                " COALESCE(NULLIF(rc.name,''), NULLIF(rc.device_name,''), 'unknown') AS host,"
+                " rc.disk_avail_bytes, rc.disk_total_bytes, rc.disk_inode_avail,"
+                " rc.disk_inode_total, rc.disk_reported_at, rc.disk_pressure_state"
+                " FROM runtime_credentials rc WHERE rc.status != 'revoked'")
+            return [tuple(r) for r in (c.fetchall() or [])]
+    except Exception as e:  # noqa: BLE001 - 迁移未跑/列缺失时调用方 fail-open
+        log.debug(f"disk sampler snapshot skipped: {e}")
+        return []
+
+
 # 可见性查询的仓库 IN 分块上限：guest 组织可能命中上千个 repo_key，
 # 单条 IN 会在 MySQL 上撑大解析与包体；分块后按 id 去重，结果集不变。
 _CRED_VIS_CHUNK = 200

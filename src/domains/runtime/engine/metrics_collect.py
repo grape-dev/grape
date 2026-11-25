@@ -32,6 +32,57 @@ def _empty_metrics() -> dict:
             "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0,
             "load_avg": "", "spec": ""}
 
+
+# Issue #4374：节点级磁盘容量口径集中在 metrics_collect（平台差异唯一入口）。
+# 只报「可用/总量/inode」绝对值，百分比由服务端派生——41 GB 盘 95% 与 2 GB 可用
+# 不等价，派发预检必须看绝对可用字节。
+_DISK_CAPACITY_KEYS = ("disk_avail_bytes", "disk_total_bytes",
+                       "disk_inode_avail", "disk_inode_total")
+
+
+def _disk_capacity_path() -> str:
+    """采样路径 = worker 工作区根（任务 worktree/bundle 所在盘）。"""
+    env = (os.environ.get("DEVOPS_WORKSPACE_DIR") or "").strip()
+    if env:
+        return env
+    try:
+        from src.kernel.config import WORKSPACE_DIR
+        return WORKSPACE_DIR or os.path.abspath(os.sep)
+    except Exception:
+        return os.path.abspath(os.sep)
+
+
+def disk_capacity_snapshot(path: str | None = None) -> dict:
+    """采样根分区字节与 inode（Issue #4374）。
+
+    - 字节：`shutil.disk_usage`（全平台）；
+    - inode：`os.statvfs` 仅 POSIX 有意义，Windows / 采样失败报 None（不伪装 0）；
+    - 路径不存在时回退到其已存在祖先，再回退到 `/`；全部失败 → 全 None。
+    返回键与 worker 心跳 payload 一一对应（服务端 HeartbeatBody 同名字段）。
+    """
+    target = path or _disk_capacity_path()
+    while target and not os.path.exists(target):
+        parent = os.path.dirname(target)
+        if parent == target:
+            break
+        target = parent
+    out = {k: None for k in _DISK_CAPACITY_KEYS}
+    try:
+        du = _shutil.disk_usage(target or os.path.abspath(os.sep))
+        out["disk_avail_bytes"] = int(du.free)
+        out["disk_total_bytes"] = int(du.total)
+    except Exception:
+        return out
+    try:
+        from src.domains.runtime.engine.os_adapter import is_windows as _is_win
+        if not _is_win():
+            st = os.statvfs(target or os.path.abspath(os.sep))
+            out["disk_inode_avail"] = int(st.f_bavail)
+            out["disk_inode_total"] = int(st.f_files)
+    except Exception:
+        pass
+    return out
+
 def _unix_metrics_psutil_fill(metrics: dict) -> None:
     """Unix 上 /proc 读失败时用 psutil 补空缺字段（只填空值，不覆盖已有采样）。"""
     try:
