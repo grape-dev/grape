@@ -5439,7 +5439,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             pool_tag=_pool_tag,
             pool_agent_type=_pool_agent_type,
             pool_engine_ids=pool_engine_ids,
-            pool_engine_source=pool_engine_source,
             pool_selector=pool_selector,
             # Issue #3790：来源必须随入队落 agent_tasks.pool_engine_source——
             # 此前此处漏传，scene/auto/directed/scene_missing 全部落成空串（降级判定
