@@ -30,8 +30,10 @@ from src.domains.mgmt.routes import _vcs_error_map as em
 from src.domains.mgmt.routes import scenes as scenes_mod
 from src.kernel.git_ref import (
     MAX_BRANCH_NAME_LENGTH,
+    is_commit_sha,
     is_valid_branch_name,
     validate_branch_name,
+    validate_source_ref,
 )
 
 OWNER = "t3922"
@@ -124,9 +126,19 @@ class TestValidateBranchName:
 
     def test_valid_names_accepted(self):
         for name in ("main", "master", "feat/issue-3922", "release/v1.2.3",
-                     "a-b_c.d", "x/y/z", "fix/3922-branch-ref"):
+                     "a-b_c.d", "x/y/z", "fix/3922-branch-ref", "feat/功能-x"):
             assert validate_branch_name(name) == "", f"合法分支名被误拒: {name!r}"
             assert is_valid_branch_name(name)
+
+    def test_source_ref_allows_sha_and_branch_names(self):
+        # 来源 ref 允许提交 SHA，其余复用分支名规则
+        for ref in ("main", "feat/功能-x", "a1b2c3d", "0" * 40):
+            assert validate_source_ref(ref) == "", f"合法来源 ref 被误拒: {ref!r}"
+        assert is_commit_sha("a1b2c3d")
+        assert is_commit_sha("0" * 40)
+        assert not is_commit_sha("feat/issue-3922")
+        assert validate_source_ref("-x"), "非法来源 ref 必须被拒绝"
+        assert validate_source_ref("refs/heads/main")
 
     def test_reason_is_actionable(self):
         assert "'.lock'" in validate_branch_name("x.lock")
@@ -153,9 +165,22 @@ class TestMapUpstreamError:
         assert exc.detail["code"] == 400
         assert exc.detail["upstream"]["status"] == 400
         assert exc.detail["retryable"] is False
-        assert UPSTREAM_REASON in exc.detail["message"], exc.detail["message"]
+        # 必须是解析出的可读原因，不能是原始 JSON 报文（含 url 字段碎片）
+        assert exc.detail["message"] == UPSTREAM_REASON, exc.detail["message"]
+        assert '"url"' not in exc.detail["message"], exc.detail["message"]
         assert "https://" not in str(exc.detail)
         assert UPSTREAM_TOKEN not in str(exc.detail)
+
+    def test_upstream_408_429_are_retryable(self):
+        for code in (408, 429):
+            exc = em.map_upstream_error(
+                code, {"error": f"HTTP {code}", "status_code": code,
+                       "detail": '{"error_message":"rate limited"}'},
+                stage="scenes_branch_create")
+            assert exc.status_code == code
+            assert exc.detail["retryable"] is True
+            assert exc.detail["upstream"]["retryable"] is True
+            assert exc.detail["retry_hint"] == em._RETRY_HINT_TRANSIENT
 
     def test_bare_status_is_not_a_readable_reason(self):
         # 只有 "HTTP 400" 不含语义 → 走兜底文案而不是把状态码当原因
@@ -169,6 +194,17 @@ class TestMapUpstreamError:
             '{"error_message":"bad request: access_token=' + UPSTREAM_TOKEN + ' rejected"}')
         assert UPSTREAM_TOKEN not in msg, msg
         assert "access_token=***" in msg, msg
+
+    def test_upstream_error_message_masks_short_and_bearer_tokens(self):
+        short = em.upstream_error_message("bad credentials token=abc123 rejected")
+        assert "abc123" not in short, short
+        assert "token=***" in short, short
+        bearer = em.upstream_error_message("Authorization: Bearer abc123 rejected")
+        assert "abc123" not in bearer, bearer
+        assert "Authorization: Bearer ***" in bearer, bearer
+        # 占位词不能被当成凭据吃掉，保留可读原因
+        placeholder = em.upstream_error_message("token: required")
+        assert placeholder == "token: required", placeholder
 
     def test_upstream_400_without_detail_uses_fallback_message(self):
         exc = em.map_upstream_error(400, "", stage="scenes_branch_create",
@@ -261,8 +297,31 @@ class TestCreateBranchRefPaths:
         assert r.status_code == 400, r.text
         detail = r.json()["detail"]
         assert detail["code"] == 400
-        assert UPSTREAM_REASON in detail["message"], "应透传可读原因"
+        assert detail["message"] == UPSTREAM_REASON, detail["message"]
+        assert '"url"' not in detail["message"], detail["message"]
         _assert_no_upstream_leak(r.text)
+
+    def test_invalid_source_ref_rejected_without_calling_upstream(self):
+        upstream = MagicMock(return_value={"name": "feat/issue-3922"})
+        with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh",
+                   return_value="tok") as token_mock, \
+             patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_branch",
+                   upstream):
+            r = _post("feat/issue-3922", refs="a b")
+        assert r.status_code == 400, r.text
+        detail = r.json()["detail"]
+        assert detail["error_code"] == "INVALID_SOURCE_REF"
+        assert detail["field"] == "refs"
+        assert upstream.call_count == 0
+        assert token_mock.call_count == 0
+
+    def test_source_ref_sha_accepted(self):
+        with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value="tok"), \
+             patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_branch",
+                   return_value={"name": "feat/issue-3922"}) as upstream:
+            r = _post("feat/issue-3922", refs="a1b2c3d")
+        assert r.status_code == 200, r.text
+        assert upstream.call_args == (("feat/issue-3922", "a1b2c3d"),)
 
     def test_upstream_400_exception_form_maps_to_400(self):
         def _raise(*a, **k):
