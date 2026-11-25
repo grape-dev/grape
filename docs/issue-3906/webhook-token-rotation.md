@@ -45,9 +45,11 @@ Webhook rejected: token mismatch for repo=grape-dev/grape \
 
 ## 四、告警与巡检
 
-- `GrapeWebhookTokenMismatch`：10 分钟内出现任何拒绝即告警（按 `provider` / `reason` 分派）。
-- `GrapeWebhookRejectRatioHigh`：拒绝速率 / 投递速率 > 5%（15 分钟窗口）告警——单条拒绝可能只是抖动，
-  持续高比率说明某仓一直在丢事件。
+- `GrapeWebhookRejected`：10 分钟内出现任何拒绝即告警（按 `provider` / `reason` 分派）。
+- `GrapeWebhookRejectRatioHigh`：15 分钟内「拒绝条数 / 投递条数」> 5%（`increase` 计数口径）告警——
+  单条拒绝可能只是抖动，持续高比率说明某仓一直在丢事件。
+  ⚠️ 必须是计数口径：旧写法 `rate()` + `clamp_min(…, 1)` 的下限是每秒 1 次投递（3,600/h），
+  353 投递/h + 148 拒绝/h 的现场会被稀释成 4.1%、永不触发；低样本仓由「15m 投递 ≥ 10 条」闸门抑制。
 - 指标：`grape_webhook_deliveries_total{provider}`（分母）、
   `grape_webhook_rejected_total{provider,reason}`（枚举 `token_mismatch` /
   `signature_mismatch` / `missing_credentials` / `unmanaged`）。

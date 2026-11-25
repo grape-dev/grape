@@ -22,7 +22,8 @@
 
 - [x] 拒绝日志含 `hook=`（请求头/payload，缺失 `absent`）与 `managed_hook=`（`managed_repos.webhook_id`）、token 指纹；不含 token 明文
 - [x] `grape_webhook_deliveries_total{provider}` / `grape_webhook_rejected_total{provider,reason}` 在 `/metrics` 可见并随投递/拒绝递增
-- [x] `deploy/alerts.yml` 新增 `GrapeWebhookTokenMismatch`、`GrapeWebhookRejectRatioHigh`（>5%，`for: 15m`）
+- [x] `deploy/alerts.yml` 新增 `GrapeWebhookRejected`（窗口内出现任何拒绝即报，按 provider/reason 分派）、
+      `GrapeWebhookRejectRatioHigh`（15m 窗口 拒绝条数/投递条数 > 5%，`increase` 计数口径 + 投递 `>= 10` 条闸门，`for: 15m`）
 - [x] `docs/issue-3906/webhook-token-rotation.md` 落库
 - [x] 单测覆盖：指纹不可逆、hook id 取值优先级、指标按 provider/reason 递增、告警规则存在
 - [ ] 运维侧（维护者执行）：删除陈旧 hook 后该仓 `token mismatch` 归零 —— 独立验收
