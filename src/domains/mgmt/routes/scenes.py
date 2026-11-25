@@ -12,7 +12,7 @@ from src.api.deps import get_current_user_or_api_key, require_no_session_token
 from src.api.oauth_token import with_oauth_token
 
 from src.kernel.config import log
-from src.kernel.git_ref import validate_branch_name
+from src.kernel.git_ref import validate_branch_name, validate_source_ref
 from src.kernel.tags import MAX_TAGS, encode_tags, prepare_tags, suggest_tags
 
 # 技能/引擎/任务表归运行域：查询走该域 public（三库独立后 mgmt 连接看不到这些表）
@@ -1838,6 +1838,18 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
             "field": "branch_name",
         })
 
+    # Issue #3922：来源 ref（refs，默认 main）走同一套 ref 规则（提交 SHA 除外），
+    # 避免非法来源分支只靠上游 4xx 兜底
+    _source_ref = (body.refs or "main").strip()
+    _invalid_source = validate_source_ref(_source_ref)
+    if _invalid_source:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "INVALID_SOURCE_REF",
+            "message": f"来源分支（refs）非法：{_invalid_source}",
+            "field": "refs",
+        })
+
     _rk = to_repo_key(f"{owner}/{repo}", provider=provider)
     # R12.13: get_repo_token_with_refresh（路径 B 仓库返回用户 token，不会 403）
     token = get_repo_token_with_refresh(_rk) or ""
@@ -1858,7 +1870,7 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
                        retry_hint="可稍后重试；若持续失败请确认仓库地址与 Token 权限",
                        log_prefix=_log_prefix)
     try:
-        result = _client.create_branch(_branch_name, body.refs or "main")
+        result = _client.create_branch(_branch_name, _source_ref)
     except HTTPException:
         raise
     except Exception as e:

@@ -17,10 +17,14 @@
 
 from __future__ import annotations
 
+import re
+
 __all__ = [
     "MAX_BRANCH_NAME_LENGTH",
+    "is_commit_sha",
     "is_valid_branch_name",
     "validate_branch_name",
+    "validate_source_ref",
 ]
 
 # git 未限制长度，平台（GitCode/GitHub）ref 名上限 255
@@ -33,6 +37,10 @@ _FULL_REF_PREFIXES = ("refs/heads/", "refs/remotes/")
 _EXTRA_FORBIDDEN_CHARS = ("'", '"')
 
 _HINT_CHARSET = "仅支持字母、数字、'-'、'_'、'/'、'.'"
+
+# 提交 SHA（完整/缩写）：4~40 位十六进制。纯十六进制本身也是合法分支名，
+# 命中即按 SHA 放行，不会误拒。
+_SHA_RE = re.compile(r"(?i)[0-9a-f]{4,40}")
 
 
 def validate_branch_name(name) -> str:
@@ -96,3 +104,24 @@ def validate_branch_name(name) -> str:
 def is_valid_branch_name(name) -> bool:
     """分支名是否合法（``validate_branch_name(name) == ""`` 的布尔快捷方式）。"""
     return not validate_branch_name(name)
+
+
+def is_commit_sha(ref) -> bool:
+    """ref 是否形似提交 SHA（完整 40 位或缩写，4~40 位十六进制）。"""
+    return bool(_SHA_RE.fullmatch(str(ref if ref is not None else "").strip()))
+
+
+def validate_source_ref(ref) -> str:
+    """校验建分支的来源 ref（分支名或提交 SHA）。
+
+    来源 ref 允许直接填提交 SHA（上游按 commit-ish 解析），SHA 以外复用
+    ``validate_branch_name`` 的同一套 ref 规则，避免只校验新分支名而让非法来源
+    打到上游再被 4xx 兜底。
+
+    Returns:
+        合法返回空串 ``""``；非法返回面向上游用户的可操作原因。
+    """
+    text = str(ref if ref is not None else "").strip()
+    if is_commit_sha(text):
+        return ""
+    return validate_branch_name(text)

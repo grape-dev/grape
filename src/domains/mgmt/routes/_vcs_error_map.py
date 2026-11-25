@@ -45,16 +45,33 @@ _RETRY_HINT_HOST = ("可稍后重试；若 webhook 已创建但托管未完成�
 _MESSAGE_CLIENT_ERROR = "请求参数有误，请检查输入后重试"
 _RETRY_HINT_CLIENT = "请按提示修正输入后重试；此类错误重试无效"
 
+# 4xx 里允许重试的特例：408（请求超时）/429（限流）属暂时性错误，稍后重试可恢复
+_RETRYABLE_CLIENT_CODES = (408, 429)
+_RETRY_HINT_TRANSIENT = "请求暂时无法处理，请稍后重试"
+
 # 上游可读 message 的取值键（顺序即优先级）；`VcsApiClient` 把说明放在 detail 里
 _MESSAGE_KEYS = ("error_message", "message", "msg", "detail",
                  "error_description", "reason", "error")
 
 # 上游报文里的凭据字段：透传前必须脱敏（URL 由 sanitize_upstream_error 剥离）
-# 值长 ≥8 才脱敏：避免把 "token: required" 这类可读原因一起吃掉
+# 不再要求「值 ≥8 字符」（短凭据如 `token=abc123` 同样是秘密）；用占位词白名单
+# 保住 "token: required" 这类可读原因，`Authorization: Bearer <token>` 的 Bearer 保留、只遮令牌
 _SECRET_RE = re.compile(
     r"(?i)\b(access_token|private_token|refresh_token|token|authorization)\b"
-    r"(\s*[=:]\s*)(\"?)([^\s&\"',;}]{8,})")
+    r"(\s*[=:]\s*)(\"?)((?:bearer\s+)?)([^\s&\"',;}]+)")
 _SECRET_MASK = "***"
+_SECRET_PLACEHOLDERS = frozenset({
+    "required", "missing", "invalid", "expired", "absent", "none", "null",
+    "true", "false", "empty", "unknown",
+})
+
+
+def _mask_secret(match: "re.Match") -> str:
+    """按需遮盖凭据值：占位词/被引号收尾的空值保持原样，其余替换为 ``***``。"""
+    value = match.group(5)
+    if value.lower() in _SECRET_PLACEHOLDERS:
+        return match.group(0)
+    return f"{match.group(1)}{match.group(2)}{match.group(3)}{match.group(4)}{_SECRET_MASK}"
 
 # 纯状态码形态（"HTTP 400"）不含语义，不能当作可读原因透传
 _BARE_STATUS_RE = re.compile(r"(?i)HTTP\s+\d{3}")
@@ -71,7 +88,14 @@ def _pick_message(value, depth: int = 0) -> str:
         for key in _MESSAGE_KEYS:
             candidate = value.get(key)
             if isinstance(candidate, str) and candidate.strip():
-                return candidate.strip()
+                text = candidate.strip()
+                # 候选本身可能是嵌套 JSON（如 VcsApiClient 的 detail 字段），
+                # 直接 return 会把原始报文回吐给用户，必须先递归解析出可读原因
+                if text[0] in "{[":
+                    nested = _pick_message(text, depth + 1)
+                    if nested:
+                        return nested
+                return text
         for key in _MESSAGE_KEYS:
             candidate = value.get(key)
             if isinstance(candidate, (dict, list)):
@@ -106,8 +130,7 @@ def upstream_error_message(detail) -> str:
     if _BARE_STATUS_RE.fullmatch(message):
         # 只有 "HTTP 400" 这类状态码时不算「可读原因」，交给调用方兜底文案
         return ""
-    message = _SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{_SECRET_MASK}",
-                             message)
+    message = _SECRET_RE.sub(_mask_secret, message)
     return message.strip()[:300]
 
 
@@ -282,13 +305,16 @@ def map_upstream_error(status_code, detail="", *, stage: str = "vcs", message: s
             "message": permission_message or _MESSAGE_PERMISSION,
         })
     if 400 <= code < 500:
+        # 408/429 是暂时性错误（超时/限流），允许稍后重试；其余 4xx 盲重试无效
+        retryable = code in _RETRYABLE_CLIENT_CODES
         return HTTPException(status_code=code, detail={
             "code": code,
             "error_code": f"UPSTREAM_{stage.upper()}_{code}",
             "message": upstream_error_message(detail) or message or _MESSAGE_CLIENT_ERROR,
-            "upstream": {"stage": stage, "status": code, "retryable": False},
-            "retryable": False,
-            "retry_hint": retry_hint or _RETRY_HINT_CLIENT,
+            "upstream": {"stage": stage, "status": code, "retryable": retryable},
+            "retryable": retryable,
+            "retry_hint": retry_hint or (
+                _RETRY_HINT_TRANSIENT if retryable else _RETRY_HINT_CLIENT),
         })
     return HTTPException(status_code=502, detail=host_502_detail(
         stage, _detail_with_status(code, detail), message=message,
