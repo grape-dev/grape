@@ -3395,6 +3395,10 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
         base, token, repo_key, env_work_branch=work_branch)
     with _repo_lock(base):
         try:
+            # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
+            # 避免陈旧登记把分支/路径判定成「已占用」而升级为 refuse degrade；
+            # prune 只清失效元数据，不影响活的工作树（Issue #4353 统一辅助函数）。
+            _prune_worktree_registrations(base, token=token)
             # Issue #4353：建树前先**判定目标路径**（不再是「磁盘上有没有 .git」的
             # 单一 stat 判据）——三条路径各自可区分、可观测：
             #   ① 已是本仓合法 worktree → 复用，不重复 add（eliminates already exists）；

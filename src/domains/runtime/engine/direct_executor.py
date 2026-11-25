@@ -465,9 +465,12 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # Issue #94（weekly-09）的「exec_account 带平台前缀全名，naive split 会得到
     # gitcode:<owner>」问题已由上面的 derive_repo_identity 统一覆盖（它与入队
     # 484/2829/3134 同一入口、同样剥 provider 前缀）。**不要**再在此处用
-    # `split_owner_repo(exec_account or repository)` 覆盖 REPO_OWNER/REPO_NAME——
-    # 那会把触发人账号（exec_account）当成仓库 owner（Issue #1660 回归，反馈 2874）；
-    # 该覆盖块由 #2157 合并基线时带入，已按 #1660 口径删除。
+    # split_owner_repo 二次拆分覆盖 REPO_OWNER/REPO_NAME——那会把触发人账号
+    # （exec_account）当成仓库 owner（Issue #1660 回归，反馈 2874）；该覆盖块由
+    # #2157 合并基线时带入，已按 #1660 口径删除。
+    # Issue #4087：任务终态带 repo_identity_source（invoked/fallback）让「回退过一次」可见。
+    from src.kernel.repo_key import repo_identity_source as _identity_source_env
+    env_extra["REPO_IDENTITY_SOURCE"] = _identity_source_env(repository, repo_key)
     # base 侧 #3482-rebase 移植：env 供 agent 复述/脱敏定位（与 worker 口径一致）
     env_extra["REPO_KEY"] = repo_key or repository
 

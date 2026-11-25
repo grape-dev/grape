@@ -9,9 +9,11 @@
 
 出参结构 = gitcode 平台实际结构（与技能 `gitcode-api-reference.md` 一致，见 docs/openapi/10-git-repos.md）。
 """
+import contextvars
 import os
 import re
 import threading
+import time
 
 from src.kernel.user_ids import has_user_id
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -546,6 +548,72 @@ def _repo_case_mismatch_hint() -> str:
 router.dependencies.append(Depends(_canonical_repo_path))
 
 
+# Issue #4087：仓库身份出站硬校验 + GitCode 404 短熔断/告警。
+_REPO_404_BREAKER_THRESHOLD = max(1, int(os.environ.get("GRAPE_REPO_404_BREAKER_THRESHOLD", "3")))
+_REPO_404_BREAKER_WINDOW_S = float(os.environ.get("GRAPE_REPO_404_BREAKER_WINDOW_S", "60"))
+_REPO_404_BREAKER_COOLDOWN_S = float(os.environ.get("GRAPE_REPO_404_BREAKER_COOLDOWN_S", "30"))
+_REPO_IDENT_VAR: "contextvars.ContextVar[str]" = contextvars.ContextVar(
+    "git_repo_ident", default="")
+_repo_404_state: dict = {}
+_bot_names_cache = {"ts": 0.0, "provider": "", "names": []}
+
+
+def _bot_account_usernames(provider: str) -> list:
+    """bot 账号名单（Issue #4087 REPO_OWNER_IS_BOT 判据，60s 进程内缓存）。"""
+    now = time.monotonic()
+    if (_bot_names_cache["provider"] == provider
+            and now - _bot_names_cache["ts"] <= 60):
+        return _bot_names_cache["names"]
+    try:
+        from src.domains.mgmt.user.db import get_global_bot_usernames_for
+        names = [u for u in (get_global_bot_usernames_for(provider) or []) if u]
+    except Exception as e:  # noqa: BLE001 - 解析失败不误拦（空名单）
+        log.debug(f"bot account names resolve failed ({provider}): {e}")
+        names = []
+    _bot_names_cache.update({"ts": now, "provider": provider, "names": names})
+    return names
+
+
+def _repo_identity_error_detail(error_code: str, owner: str, repo: str) -> dict:
+    if error_code == "REPO_OWNER_IS_BOT":
+        return {"code": 400, "error_code": error_code, "reason": error_code,
+                "message": ("REPO_OWNER must be the repository owner, got a bot account "
+                            f"({owner!r}); derive owner/repo from repo_key/repository, "
+                            "never from a bot/login account")}
+    return {"code": 400, "error_code": error_code, "reason": error_code,
+            "message": ("invalid repository full name: owner and repo segments must be "
+                        "non-empty and must not contain '/' "
+                        f"(owner={owner!r}, repo={repo!r})")}
+
+
+def _repo_404_breaker_open(ident: str) -> bool:
+    if not ident:
+        return False
+    st = _repo_404_state.get(ident)
+    return bool(st and st.get("open_until", 0.0) > time.monotonic())
+
+
+def _repo_404_note(ident: str, upstream_url: str) -> None:
+    """记录一次 GitCode「Project not found」404；窗口内达阈值即短熔断并告警（Issue #4087）。"""
+    if not ident:
+        return
+    now = time.monotonic()
+    st = _repo_404_state.setdefault(ident, {"hits": [], "open_until": 0.0})
+    st["hits"] = [t for t in st.get("hits", []) if now - t <= _REPO_404_BREAKER_WINDOW_S]
+    st["hits"].append(now)
+    if len(st["hits"]) >= _REPO_404_BREAKER_THRESHOLD and st.get("open_until", 0.0) <= now:
+        st["open_until"] = now + _REPO_404_BREAKER_COOLDOWN_S
+        log.warning(
+            "repo_identity.project_not_found_alert "
+            f"repo={ident} hits={len(st['hits'])} window={_REPO_404_BREAKER_WINDOW_S:.0f}s "
+            f"cooldown={_REPO_404_BREAKER_COOLDOWN_S:.0f}s upstream={upstream_url}")
+    # 防状态表无界增长：清理窗口外且未熔断的陈旧条目。
+    if len(_repo_404_state) > 4096:
+        for _k in [k for k, v in _repo_404_state.items()
+                   if v.get("open_until", 0.0) <= now]:
+            _repo_404_state.pop(_k, None)
+
+
 def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     """解析仓库平台 token（git-repo 透传端点共用）。
 
@@ -561,6 +629,25 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     """
     if not _is_supported_provider(provider):
         raise ValueError(f"Git provider 未支持: {provider}")
+    # Issue #4087：出站前硬校验 owner/repo——空段/含 '/' → 400 INVALID_REPO_FULL_NAME，
+    # bot 账号当 owner → 400 REPO_OWNER_IS_BOT；不让畸形身份拼进上游路径。
+    from src.kernel.repo_key import validate_owner_repo
+    _ident_err = validate_owner_repo(owner, repo, _bot_account_usernames(provider),
+                                     provider=provider)
+    if _ident_err:
+        log.warning(f"repo_identity.reject_outbound {_ident_err} provider={provider} "
+                    f"owner={owner!r} repo={repo!r}")
+        raise HTTPException(status_code=400,
+                            detail=_repo_identity_error_detail(_ident_err, owner, repo))
+    _ident = f"{provider}:{owner}/{repo}"
+    _REPO_IDENT_VAR.set(_ident)
+    # Issue #4087：短熔断——近期反复 Project not found 的仓库直接 404，不再打上游。
+    if _repo_404_breaker_open(_ident):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_FOUND_CIRCUIT_OPEN",
+            "reason": "REPO_NOT_FOUND_CIRCUIT_OPEN",
+            "message": (f"repository {_ident} repeatedly returned 'Project not found'; "
+                        "short circuit is open, retry later")})
     from src.kernel.repo_key import to_repo_key
     mod = _provider_module(provider)
     if mod is None:
@@ -870,6 +957,9 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # _log_upstream_failure 的「provider+资源+错误码」窗口聚合：窗口内首条完整
         # WARNING（含 permanent/hint），后续折叠为 debug 计数。
         _log_upstream_failure(method, provider, url, e.status_code, str(e))
+        # Issue #4087：只对「Project not found」这类身份错位 404 记熔断，ref/文件级 404 不误伤。
+        if e.status_code == 404 and "project not found" in (e.message or "").lower():
+            _repo_404_note(_REPO_IDENT_VAR.get(), url)
         msg = e.message or f"{provider} API 上游错误 ({e.status_code})"
         # Issue #3397：仓库级 404 且仓登记显示写法不同 → 返回可诊断文案而非裸 404。
         if e.status_code == 404:

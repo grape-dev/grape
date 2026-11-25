@@ -699,6 +699,7 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
     from src.kernel.prompt_builder import resolve_task_server_env
     # Issue #1660：REPO_OWNER/REPO_NAME 由 REPO_FULL_NAME 派生（缺失回退 repo_key）。
     from src.kernel.repo_key import derive_repo_identity
+    from src.kernel.repo_key import repo_identity_source
     _full_name, _repo_owner, _repo_name = derive_repo_identity(repository, repo_key)
     # Issue #1819：autopilot 无事件 actor，不得把仓库全名（owner/repo）注入 $ACCOUNT。
     # Issue #3905：解析顺序 = 任务创建者（task_creator_account，autopilot_tasks.created_by
@@ -709,6 +710,8 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
         "REPO_FULL_NAME": _full_name or repository,
         "REPO_OWNER": _repo_owner,
         "REPO_NAME": _repo_name,
+        # Issue #4087：任务终态可见的身份来源（invoked/fallback）。
+        "REPO_IDENTITY_SOURCE": repo_identity_source(repository, repo_key),
         "ACCOUNT": _autopilot_account,
         # Issue #1577：与事件/chat 同源注入两项服务基址，远端 autopilot worker
         # 的业务命令免 --base-url 可用（direct 模式注入本机回环同样正确）。

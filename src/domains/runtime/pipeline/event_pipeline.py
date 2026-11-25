@@ -1053,14 +1053,23 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             env_extra.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(env_extra, evt, repo_key)
+        # Issue #4087：事件携带 REPO_FULL_NAME 时来源为 invoked（build_task_env 默认
+        # 只有 repo_key → fallback），让任务终态的身份来源可审计。
+        _repository = evt.get("repository", "") or ""
+        if _repository:
+            from src.kernel.repo_key import repo_identity_source as _ident_src
+            env_extra["REPO_IDENTITY_SOURCE"] = _ident_src(_repository, repo_key)
     except Exception as _env_e:  # noqa: BLE001 - 装配失败不得丢失败快照
         log.warning(f"create_failed_task: env snapshot assemble failed seq={seq}: {_env_e}")
         env_extra = {}
         try:
             from src.kernel.repo_key import derive_repo_identity
+            from src.kernel.repo_key import repo_identity_source as _ident_src
             _full_name, _repo_owner, _repo_name = derive_repo_identity(repo_key, repo_key)
             env_extra = {"REPO_FULL_NAME": _full_name or repo_key,
-                         "REPO_OWNER": _repo_owner, "REPO_NAME": _repo_name}
+                         "REPO_OWNER": _repo_owner, "REPO_NAME": _repo_name,
+                         "REPO_IDENTITY_SOURCE": _ident_src(evt.get("repository", "") or "",
+                                                            repo_key)}
             if repo_key:
                 env_extra["REPO_KEY"] = repo_key
             if _resolved_account:
@@ -5292,8 +5301,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     _, _ident_env2 = _repo_identity_env(
         repo_key, repository, where=" (enqueue)")
     _resolved_account = resolve_actor_account(evt, repo_key)
+    from src.kernel.repo_key import repo_identity_source as _ident_src2
     env_extra = {
         **_ident_env2,
+        # Issue #4087：任务终态可见的身份来源（invoked/fallback）。
+        "REPO_IDENTITY_SOURCE": _ident_src2(repository, repo_key),
         "ACCOUNT": _resolved_account,
         # Issue #1577：GRAPE_SERVER_URL 承载业务 API 基址（issues/git-repo 全量端点），
         # worker runtime / A2A 回连基址由 RUNTIME_SERVER_URL 独立承载（语义拆分）。
@@ -5591,6 +5603,7 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     from src.kernel.repo_key import derive_repo_identity as _derive_env
     from src.kernel.repo_key import from_repo_key as _from_rk_env
     from src.kernel.repo_key import canonicalize_repo_key as _canon_env_rk
+    from src.kernel.repo_key import repo_identity_source as _ident_src_env
     # Issue #3397：重派只有 repo_key，注入前按仓登记回填权威大小写。
     try:
         _canon_env_key = _canon_env_rk(repo_key) or repo_key
@@ -5602,6 +5615,8 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
 
     env["REPO_OWNER"] = _owner
     env["REPO_NAME"] = _repo_name
+    # Issue #4087：重派/对话入队只有 repo_key，来源口径为 fallback（无 REPO_FULL_NAME 事实源）。
+    env["REPO_IDENTITY_SOURCE"] = _ident_src_env("", repo_key)
     # Issue #1819：重派/对话入队复用公共回退链（候选校形 → Issue creator → 告警），
     # 禁止把仓库全名注入 $ACCOUNT，也避免与 resolve_actor_account 双实现漂移。
     env["ACCOUNT"] = _resolve_account_chain(

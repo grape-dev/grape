@@ -94,6 +94,29 @@ def _redact_path(path: str) -> str:
     return _WEBHOOK_PREFIX + "[redacted]"
 
 
+_GIT_REPO_PATH_PREFIX = "/api/git-repo/"
+
+
+def _git_repo_identity_guard(path: str) -> dict | None:
+    """Issue #4087：git-repo 路径身份段硬校验（返回 400 detail，None=放行）。
+
+    只拦「空段 / ``.`` / ``..``」——owner/repo 任一段为空（双斜杠）即畸形，所有平台方言
+    都非法；正常内容（含 GitLab 多级 owner 命名空间）一律放行，不在此处做含 ``/`` 判定
+    （该判定由 ``_repo_token`` 按 provider 方言做，避免误伤 gitlab 子组仓库）。
+    """
+    if not path.startswith(_GIT_REPO_PATH_PREFIX):
+        return None
+    segs = path[len(_GIT_REPO_PATH_PREFIX):].split("/")
+    owner = segs[0] if len(segs) > 0 else ""
+    repo = segs[1] if len(segs) > 1 else ""
+    if (not owner or not repo or owner in (".", "..") or repo in (".", "..")):
+        return {"code": 400, "error_code": "INVALID_REPO_FULL_NAME",
+                "reason": "INVALID_REPO_FULL_NAME",
+                "message": ("invalid repository path: owner and repo segments must be "
+                            f"non-empty (got {owner!r}//{repo!r})")}
+    return None
+
+
 def install_request_middleware(app: FastAPI) -> None:
     """request_id 注入 + HTTP 请求日志中间件（与 main.py 原实现一致）。"""
 
@@ -101,6 +124,18 @@ def install_request_middleware(app: FastAPI) -> None:
     async def request_id_and_log_middleware(request: Request, call_next):
         rid = request.headers.get("X-Request-ID") or _uuid.uuid4().hex[:12]
         request.scope["request_id"] = rid
+
+        # Issue #4087：git-repo 畸形路径（空 owner/repo 段 → 双斜杠）预路由拦截。
+        # 空段路径匹配不到路由会落到框架层恒 405，掩盖真正的仓库身份错位；这里前置
+        # 返回 400 + INVALID_REPO_FULL_NAME，让畸形路径不进路由（不设置 contextvar，
+        # 直接 return 不触发 finally 的 reset 泄漏）。
+        _bad = _git_repo_identity_guard(request.url.path)
+        if _bad is not None:
+            from fastapi.responses import JSONResponse
+            _log.warning(f"{request.method} {request.url.path} status=400 [invalid repo identity]")
+            return JSONResponse(status_code=400, content={"detail": _bad},
+                                headers={"X-Request-ID": rid})
+
         token_rid = request_id_var.set(rid)
 
         # 从请求路径提取 repo_key

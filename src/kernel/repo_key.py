@@ -339,6 +339,89 @@ def derive_repo_identity(repository: str = "", repo_key: str = "") -> tuple[str,
     return "", "", ""
 
 
+# Issue #4087：仓库身份畸形输入的结构化错误码（出站前硬校验统一口径）。
+REPO_IDENTITY_ERR_INVALID = "INVALID_REPO_FULL_NAME"
+REPO_IDENTITY_ERR_OWNER_IS_BOT = "REPO_OWNER_IS_BOT"
+
+# 仓库身份来源（任务终态可审计：是谁给出的 owner/repo）。
+REPO_IDENTITY_SOURCE_INVOKED = "invoked"
+REPO_IDENTITY_SOURCE_FALLBACK = "fallback"
+
+
+def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode") -> str:
+    """出站前硬校验 owner/repo（Issue #4087），返回空串=合法，否则结构化错误码。
+
+    判据（对齐 Issue #4087 期望行为 2/3）：
+    - ``INVALID_REPO_FULL_NAME``：owner 或 repo 为空 / 含路径分隔符（畸形路径不得进路由，
+      否则会落到框架层 405，掩盖真正的身份错位）；``.`` / ``..`` 同样视为非法段。
+    - ``REPO_OWNER_IS_BOT``：owner 命中 bot 账号名（把 bot 账号当仓库属主是 404
+      ``Project not found`` 的直接根因）。
+
+    GitLab 家族（多级命名空间）owner 允许含 ``/``——由 ``_namespace_provider`` 判定，
+    其余平台 owner 段不得含 ``/``（零回归：gitcode/github 语义不变）。
+    """
+    o = str(owner or "").strip()
+    r = str(repo or "").strip()
+    if not o or not r or o in (".", "..") or r in (".", "..") or "/" in r:
+        return REPO_IDENTITY_ERR_INVALID
+    if "/" in o and not _namespace_provider(provider or "gitcode"):
+        return REPO_IDENTITY_ERR_INVALID
+    low = o.lower()
+    for b in bot_accounts or ():
+        bs = str(b or "").strip().lower()
+        if bs and bs == low:
+            return REPO_IDENTITY_ERR_OWNER_IS_BOT
+    return ""
+
+
+def repo_identity_source(repository: str = "", repo_key: str = "") -> str:
+    """仓库身份来源：invoked=直接来自 REPO_FULL_NAME；fallback=回退 repo_key；空=无。
+
+    Issue #4087 期望行为 4：让「回退过一次」在任务终态可见。伪仓库（``chat:``）
+    与全空返回空串（不注入，语义同 ``derive_repo_identity``）。
+    """
+    cand = from_repo_key((repository or "").strip())
+    if cand and "/" in cand:
+        return REPO_IDENTITY_SOURCE_INVOKED
+    rk = (repo_key or "").strip()
+    if rk and not rk.startswith("chat:") and from_repo_key(rk):
+        return REPO_IDENTITY_SOURCE_FALLBACK
+    return ""
+
+
+def resolve_repo_identity(repository: str = "", repo_key: str = "", bot_accounts=()) -> dict:
+    """单点仓库身份解析：产出 (full_name, owner, name, source, error)（Issue #4087）。
+
+    与 ``derive_repo_identity`` 同源（REPO_FULL_NAME 权威、缺失回退 repo_key），
+    但额外带上 **来源** 与 **结构化错误码**，供出站校验/任务终态消费：
+    - 正常：``error=""``，``source`` 为 invoked/fallback；
+    - 空/伪仓库：``error=INVALID_REPO_FULL_NAME``（二者本就为空/``chat:`` 时 error 空、
+      与「无仓库上下文」区分）；
+    - 账号名占位（owner 为 bot）：``error=REPO_OWNER_IS_BOT``。
+    """
+    cand = from_repo_key((repository or "").strip())
+    source = REPO_IDENTITY_SOURCE_INVOKED
+    if not (cand and "/" in cand):
+        cand = from_repo_key((repo_key or "").strip())
+        source = REPO_IDENTITY_SOURCE_FALLBACK
+    rk = (repo_key or "").strip()
+    _repo_repo = (repository or "").strip()
+    has_context = (bool(_repo_repo) and not _repo_repo.startswith("chat:")) or bool(
+        rk and not rk.startswith("chat:"))
+    if not cand or "/" not in cand:
+        return {
+            "full_name": "", "owner": "", "name": "",
+            "source": source if has_context else "",
+            "error": REPO_IDENTITY_ERR_INVALID if has_context else "",
+        }
+    owner, _, name = cand.partition("/")
+    error = validate_owner_repo(owner, name, bot_accounts)
+    return {
+        "full_name": f"{owner}/{name}", "owner": owner, "name": name,
+        "source": source, "error": error,
+    }
+
+
 def workspace_repo_dir(repo_key: str) -> str:
     """返回仓库在工作空间中的根目录（含 provider 隔离）。
 
