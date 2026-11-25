@@ -45,6 +45,14 @@ from src.domains.runtime.engine.metrics_collect import (
 # Issue #4082：runtime_id 守卫的结构化错误（id 缺失/非法时不发请求）
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
 from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
+# Issue #4423：worker 侧 QA 交付环境装配与 direct 共用 repogit 交付段的唯一实现
+# （顶层符号导入 → tests/test_import_symbol_integrity.py 覆盖缺符号；此前 worker 侧
+#  `delivery_info` / `GRAPE_DELIVERY_*` 全文 0 命中，交付环境只存在于 direct 的注释里）。
+from src.domains.runtime.engine.repogit import (
+    QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
+    _build_qa_delivery_env,
+    record_qa_delivery_env_build_failed,
+)
 # R11.4: _get_task_token 抽取到 src/domains/mgmt/user/db.py，统一调用。
 # （2026-10-21 恢复：fbc499c4a 曾把调用点换成裸 task.get("repo_gitcode_token")，
 #   丢失路径 B 托管仓库的实时获取+自动刷新回退，6/29 近期任务 token 为空会受影响。）
@@ -4043,18 +4051,25 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     _wt_wanted = False
     _wt = ""
     _num = 0
+    # Issue #4423：worker 建树段与 direct 路径同口径——inspector（qa）必须传交付上下文，
+    # 否则只补 env 仍是半截（delivery_info 永远为空 → sha 恒空 → 门禁恒 degraded）。
+    _is_inspector = False
+    _delivery_info: dict = {}
     try:
         _num = repogit.issue_num_from(task.get("issue_id") or "")
         _wt_wanted = bool(repogit.is_git_agent(task.get("agent_type") or "") and _num
                           and task.get("issue_session_id"))
         if _wt_wanted:
             _wb = env.get("GRAPE_WORK_BRANCH", "")
+            _is_inspector = repogit.is_inspector_agent(_wt_agent)
             _wt = repogit.ensure_issue_worktree(
                 task.get("repo_key") or "", task.get("agent_type") or "",
                 _num, token=_get_task_token(task),
                 work_branch=_wb, task_id=tid,
                 pr_number=env.get("PR_NUMBER", ""),
-                strict_override=env.get("GRAPE_WORKSPACE_STRICT"))
+                strict_override=env.get("GRAPE_WORKSPACE_STRICT"),
+                delivery_branch=f"feat/issue-{_num}" if _is_inspector else "",
+                delivery_info=_delivery_info if _is_inspector else None)
             # Issue #3713：建树没成且凭据侧不可用 → 把 stage 带进 task errors 并阻断，
             # 不再放任 agent 以「git 元数据只读」自述降级、零交付仍 completed。
             if not _wt:
@@ -4081,6 +4096,21 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 log.error(f"task {tid} {_wt_msg}")
                 _res.dispose()
                 return {"_error": _wt_msg, "_started": False}
+            # Issue #4423：inspector 建树成功后装配交付环境四键——与 direct 路径 import 的
+            # 是同一函数对象（repogit._build_qa_delivery_env），四键口径因此不可能分叉。
+            if _is_inspector:
+                try:
+                    env.update(_build_qa_delivery_env(
+                        env, task.get("repo_key") or "", _num, _wt,
+                        token=_get_task_token(task), delivery_info=_delivery_info,
+                        task_id=tid))
+                except Exception as e:
+                    # 装配失败 = 交付环境缺失（编译期/契约缺陷），定级 ERROR + 结构化指标，
+                    # 不再只留一条 WARNING 在日志里长期漂移。
+                    log.error(f"task {tid} build QA delivery env failed: {e} "
+                              f"(metric={QA_DELIVERY_ENV_BUILD_FAILED_METRIC}, "
+                              f"issue=#{_num}, agent={_wt_agent})")
+                    record_qa_delivery_env_build_failed(_wt_agent)
     except _WsBaselineError as _wb_err:
         log.error(f"task {tid} blocked by workspace baseline guard: {_wb_err} "
                   f"fields={_wb_err.to_dict()}")

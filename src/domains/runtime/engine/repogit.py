@@ -4379,3 +4379,178 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "") 
     return out
 
 
+# ===========================================================================
+# Issue #4423：QA 交付环境装配（direct / worker 单点共用）
+#
+# #1954 的「direct 路径与 worker 路径一致」此前只有注释没有实现：direct 在函数体内
+# `from ...agent import _build_qa_delivery_env`，而被导入的符号全仓不存在 → 100%
+# ImportError 被 `except Exception` 吞成一条 WARNING；`GRAPE_DELIVERY_SHA` 全仓无写入点，
+# 交付基线门禁只剩 `no_delivery_sha` 的 degraded 分支（不阻断）。装配落在这里（与
+# `_delivery_info` / `align_worktree_to_delivery` 同处），两条路径 import 同一函数对象
+# （顶层符号导入 → `tests/test_import_symbol_integrity.py` 可直接覆盖缺失）。
+# ===========================================================================
+
+QA_DELIVERY_ENV_KEYS = ("GRAPE_CASE_DIR", "GRAPE_DELIVERY_REF",
+                        "GRAPE_DELIVERY_SHA", "GRAPE_DELIVERY_WORKSPACE")
+
+# 结构化指标名（insight /metrics 出口：grape_qa_delivery_env_build_failed_total）
+QA_DELIVERY_ENV_BUILD_FAILED_METRIC = "qa_delivery_env_build_failed"
+
+# 任务级降级诊断槽的 error_code（agent_tasks.errors，diagnostic=True）
+DELIVERY_DEGRADED_NO_SHA = "no_delivery_sha"
+
+# 交付产出方角色：inspector 工位同层兄弟目录即产出方工区
+_DELIVERY_PRODUCER_AGENT = "coding"
+
+
+def qa_delivery_ref(issue_num) -> str:
+    """被检交付 ref 口径：coding 交付分支 `feat/issue-{N}`（#1954 约定的同一条分支）。"""
+    try:
+        n = int(str(issue_num).strip().lstrip("#"))
+    except Exception:
+        return ""
+    return f"feat/issue-{n}" if n else ""
+
+
+def qa_delivery_producer_workspace(wt_dir: str) -> str:
+    """产出方（coding）工作区路径：inspector 工位（`...[/pr-{k}]/qa`）的同层兄弟 `coding`。
+
+    取不到（工位布局不是 `{issue}[/pr-{k}]/{agent}`）时回落到被检工区本身——宁可指回
+    自己，也不猜一个可能不存在的路径。
+    """
+    d = (wt_dir or "").rstrip("/")
+    if not d:
+        return ""
+    parent, leaf = os.path.split(d)
+    if parent and leaf in _INSPECTOR_AGENTS:
+        return os.path.join(parent, _DELIVERY_PRODUCER_AGENT)
+    return d
+
+
+def _nested_under_db_lock() -> bool:
+    """当前线程是否已持有进程级 `session_manager.db_lock`（嵌套写会把外层事务提前提交）。"""
+    try:
+        from src.kernel import db_registry
+        if db_registry.uses_own_dsn("runtime"):
+            return False
+        from src.kernel.session_manager import db_lock as _process_db_lock
+        owned = getattr(_process_db_lock, "_is_owned", None)
+        return bool(owned and owned())
+    except Exception:
+        return False
+
+
+def record_qa_delivery_degraded(task_id: str, *, repo_key: str = "",
+                                issue_num: int | str = 0,
+                                reason: str = DELIVERY_DEGRADED_NO_SHA,
+                                wt_dir: str = "") -> dict:
+    """`no_delivery_sha` 任务级显式记录（#4423 AC）：写 agent_tasks.errors 诊断槽。
+
+    以前该场景只有一条 `delivery baseline guard degraded` 日志告警，任务可带着
+    「degraded」跑完且审查结论不可回溯。现在按 error_code 幂等覆盖写进诊断槽
+    （`diagnostic=True`，最多保留 5 条——与 env_extra_security 解密失败诊断同口径），
+    日志告警保留（Loki 检索词不变）。best-effort：写失败只降级日志，不拖垮派发。
+
+    Returns:
+        写入的诊断条目（无 task_id 时也返回，便于调用方/测试核对口径）。
+    """
+    _reason = (reason or "").strip()[:200] or DELIVERY_DEGRADED_NO_SHA
+    entry = {
+        "error_code": DELIVERY_DEGRADED_NO_SHA,
+        "delivery_reason": _reason,
+        "repo_key": repo_key or "",
+        "issue_number": str(issue_num or ""),
+        "case_dir": wt_dir or "",
+        "message": ("本任务无被检交付 sha（no_delivery_sha）：QA 交付环境已注入但 "
+                    "GRAPE_DELIVERY_SHA 为空，交付基线门禁按 degraded 放行（Issue #4423）"),
+        "diagnostic": True,
+    }
+    try:
+        from datetime import datetime, timezone
+        entry["ts"] = datetime.now(timezone.utc).isoformat()
+    except Exception:
+        entry["ts"] = ""
+    log.warning(f"repogit delivery env degraded: {DELIVERY_DEGRADED_NO_SHA} "
+                f"task={task_id or '-'} repo={repo_key or '-'} "
+                f"issue={issue_num or '-'} case_dir={wt_dir or '-'} reason={_reason}")
+    if not task_id:
+        return entry
+    if _nested_under_db_lock():
+        # 嵌套持锁时跳过写：避免把外层未完成事务一并提交（QA #3770 锁序口径）
+        return entry
+    try:
+        from src.domains.runtime.engine.service import _persist_task_diagnostic
+        _persist_task_diagnostic(task_id, entry)
+    except Exception as e:  # noqa: BLE001 - 诊断失败只降级日志，不拖垮派发
+        log.warning(f"repogit delivery degraded diagnostic write failed "
+                    f"task={task_id}: {e}")
+    return entry
+
+
+def record_qa_delivery_env_build_failed(agent_type: str = "") -> None:
+    """装配失败计数转发（insight /metrics）；任何失败静默——观测不得拖垮派发链路。"""
+    try:
+        from src.domains.insight.observability import (
+            record_qa_delivery_env_build_failed as _record_failure,
+        )
+        _record_failure(agent_type)
+    except Exception as e:  # noqa: BLE001 - worker 包无 prometheus 时 insight 自带 no-op 桩
+        log.debug(f"repogit: qa delivery env metric forward failed: {e}")
+
+
+def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
+                           issue_num: int | str = 0,
+                           wt_dir: str = "", token: str = "", delivery_info=None,
+                           task_id: str = "") -> dict:
+    """装配 QA（检测方）交付环境四键 —— Issue #4423 唯一实现，direct/worker 共用。
+
+    纯装配（不执行任何 git 写操作，`token` 仅为调用口径一致）：
+
+    - ``GRAPE_CASE_DIR``：被检交付物落盘工区（= 已按被检 sha 对齐的 inspector 工区，
+      复用 ``wt_dir``；消费侧改造另单）；
+    - ``GRAPE_DELIVERY_REF``：被检交付 ref（默认 ``feat/issue-{N}``）；
+    - ``GRAPE_DELIVERY_SHA``：被检交付提交 sha（``delivery_info`` 已解析值为准；无则空串）；
+    - ``GRAPE_DELIVERY_WORKSPACE``：产出方（coding）工作区路径。
+
+    `env_extra` 中的显式值优先（幂等：以自身产出再装配一次，四键不变）。
+    ``delivery_info`` 无 sha（`reason=no_delivery_sha`）时调用
+    :func:`record_qa_delivery_degraded` 写任务级降级记录。
+
+    Args:
+        env_extra: 现有 env（显式覆盖优先）；None/非 dict 按空处理。
+        repo_key: 仓库键，仅用于降级诊断定位。
+        issue_num: Issue 编号（决定默认交付 ref）。
+        wt_dir: inspector 工作区（已对齐被检交付）。
+        token: git 凭据（本函数不执行 git 操作）。
+        delivery_info: ``_delivery_info()`` 装配的对齐结果（sha/reason/...）。
+        task_id: 任务 id；有值且无 sha 时写 ``agent_tasks.errors`` 诊断槽。
+
+    Returns:
+        恰好四键的 env 增量 dict。
+
+    Raises:
+        装配异常不在本函数吞掉：由调用方定级 ERROR 并打
+        ``qa_delivery_env_build_failed`` 指标（缺符号/缺写入点不再降级成 WARNING）。
+    """
+    base = env_extra if isinstance(env_extra, dict) else {}
+    info = delivery_info if isinstance(delivery_info, dict) else {}
+
+    _sha = ((info.get("sha") or "").strip()
+            or (info.get("new_sha") or "").strip()
+            or (base.get("GRAPE_DELIVERY_SHA") or "").strip())
+    out = {
+        "GRAPE_CASE_DIR": ((base.get("GRAPE_CASE_DIR") or "").strip() or (wt_dir or "")),
+        "GRAPE_DELIVERY_REF": ((info.get("ref") or "").strip()
+                               or (base.get("GRAPE_DELIVERY_REF") or "").strip()
+                               or qa_delivery_ref(issue_num)),
+        "GRAPE_DELIVERY_SHA": _sha,
+        "GRAPE_DELIVERY_WORKSPACE": ((base.get("GRAPE_DELIVERY_WORKSPACE") or "").strip()
+                                     or qa_delivery_producer_workspace(wt_dir)),
+    }
+    if not _sha:
+        record_qa_delivery_degraded(
+            task_id, repo_key=repo_key, issue_num=issue_num,
+            reason=(info.get("reason") or DELIVERY_DEGRADED_NO_SHA), wt_dir=wt_dir)
+    return out
+
+
