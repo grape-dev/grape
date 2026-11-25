@@ -1,0 +1,36 @@
+# Grape Worker Watchdog — Issue #4438（仓库受控，由 scripts/install-grape-systemd.sh 安装）
+#
+# 职责分工（旧版事故根因之四的修复面）：
+#   - worker 的一切重启决策都在脚本内部：启动宽限（grace）、连续失败阈值、
+#     /api/ping 就绪轮询、指数退避（5s→30s→120s→600s）、4 轮熔断 giveup。
+#   - systemd 只在**看门狗自身**异常退出时把它拉起（Restart=on-failure + RestartSec=30），
+#     不存在「脚本 exit 1 → systemd 拉起 → 再重启 worker」的无限循环。
+#
+# 指标：脚本把 restarts_total / grape_watchdog_giveup_total 写到
+# $GRAPE_WATCHDOG_STATE_DIR/watchdog.prom（默认 /var/lib/grape/watchdog/watchdog.prom），
+# 由 node_exporter textfile / alloy 采集（SRE 部署阶段挂载）；
+# 告警规则：deploy/alerts.yml::GrapeWorkerWatchdogGiveup / GrapeWorkerWatchdogRestartStorm。
+#
+# 端口口径：默认探活 127.0.0.1:38083（与 scripts/grape-systemd-run.sh、
+# scripts/install-grape-systemd.sh 的 worker=38083 事实源一致）；
+# 旧单机 8083 部署（如 ecs-grape-master-004）在 /etc/grape/grape.env 覆写：
+#   GRAPE_WATCHDOG_PORT=8083
+# 其余可调参数（GRAPE_WATCHDOG_INTERVAL/GRACE/THRESHOLD/READY_TIMEOUT/GIVEUP_ROUNDS/
+# BACKOFF/UNIT/STATE_DIR/LOG_FILE）见脚本头部注释。
+[Unit]
+Description=Grape Worker Watchdog (probe / backoff restart / giveup breaker, Issue #4438)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/grape-worker-watchdog.sh
+# "-": 文件缺失不阻塞启动（节点按需覆写 GRAPE_WATCHDOG_* 参数）
+EnvironmentFile=-/etc/grape/grape.env
+# 只拉起看门狗自身；worker 重启决策/退避/熔断在脚本内部（见头部注释）
+Restart=on-failure
+RestartSec=30
+# 状态与指标写 /var/lib/grape/watchdog（脚本内 mkdir -p）
+StateDirectory=grape/watchdog
+
+[Install]
+WantedBy=multi-user.target
