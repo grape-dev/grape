@@ -232,3 +232,12 @@ jobs:
         # 处理后一并纳入本白名单。
         run: |
           python -m pytest -q tests/runtime/test_pipeline_reconcile.py
+
+      - name: Workspace diverged self-heal / baseline escalation regression (issue #4410)
+        # PR #2271 复审 Required：本单新增/改写的两条套件此前只在本地跑过，CI 未登记
+        # 任何 pytest step——「分叉自愈 preserve+rebase / 预检锁内且豁免 inspector /
+        # 冲突仍 fail-closed / 连续同因失败升级 needs-human」五条不变量被改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4410_baseline_escalation.py \
+                            tests/runtime/test_worktree_reuse_ahead_guard.py
