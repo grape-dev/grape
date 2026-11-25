@@ -2,10 +2,19 @@
 
 供 K8s livenessProbe / nginx 健康检查 / Docker healthcheck 使用。
 不查数据库、不暴露系统规模。
+
+Issue #4358：新增 `version` / `code_version` / `capabilities`，供 kit / 旧端在握手前
+一次性判定服务端版本与已实现能力（取代「探测失败 → 静默降级」）。版本走既有单一来源，
+能力真值走 `src/api/health_capabilities.py` 注册表——本文件只组装，不判定。
 """
 import logging
 
 from fastapi import APIRouter
+
+# Issue #4358：版本与能力均取既有单一来源，不在 handler 里复制口径/真值
+from src.api.code_version import current_code_version
+from src.api.contract_versioning import CONTRACT_VERSION
+from src.api.health_capabilities import resolve_capabilities
 
 log = logging.getLogger(__name__)
 
@@ -20,6 +29,12 @@ def health():
     无则 server-config.json 兜底）。前端 devspace/设备接入用它替代 window.location.origin
     （用户浏览地址 ≠ CLI 可达地址，如生产 www.grapedev.cn vs worker.grapedev.cn）。
     仅供前端构造安装命令，不含敏感信息；查询失败返回空串（前端回退 origin）。
+
+    version（Issue #4358）：契约版本 `CONTRACT_VERSION`，与 loopback `/health` 同源——
+    同名不同义会让两个健康端点打架，客户端握手首要是契约版本。代码版本另设
+    `code_version`（`current_code_version()`，进程内缓存），两者不混用同一字段。
+    capabilities（Issue #4358）：只列**已实现**能力名（`list[str]`，不出现即不支持），
+    真值由注册表谓词判定；未实现能力不出现，禁止硬编码 true。
     """
     base = ""
     base_configured = True
@@ -81,6 +96,8 @@ def health():
 
     # Issue #455：base_configured/base_warning 供 OSS 用户自检——未配置对外基址时明确告警
     # （OAuth 回调指向 localhost 第三方平台无法回访）。字段新增向后兼容。
+    # Issue #4358：末尾三字段只新增——version（契约版本，与 loopback /health 同源）、
+    # code_version（主控代码版本）、capabilities（已实现能力名，不出现即不支持）。
     return {
         "server": "ok",
         "server_base_url": base,
@@ -93,4 +110,7 @@ def health():
         "url_split_warning": split_warning,
         "agent_runtime": agent_runtime_status,
         "skill_consistency": skill_consistency,
+        "version": CONTRACT_VERSION,
+        "code_version": current_code_version(),
+        "capabilities": resolve_capabilities(),
     }
