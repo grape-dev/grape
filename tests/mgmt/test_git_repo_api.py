@@ -83,6 +83,12 @@ def gitcode_calls(monkeypatch):
         # Issue #3608：PR 评论 create 真实性契约——mock 上游 2xx 必须带数字 note_id
         if method == "POST" and "/comments" in url:
             return {"id": 20261126, "note_id": 20261126, "body": (body or {}).get("body", "")}
+        # Issue #4092：评论 list 分页形状契约——GET /comments 上游必须是数组
+        if method == "GET" and "/comments" in url:
+            return []
+        # Issue #2996：milestone update 回填链——GET /milestones/{n} 单体需可辨（带 number）
+        if method == "GET" and "/milestones/" in url:
+            return {"number": 3, "title": "v1.0", "due_on": "2026-10-01", "state": "active"}
         # Issue #3589：git-credential 的 bot token 在线探测（/user）→ 返回 login（ok）
         if method == "GET" and url.rstrip("/").endswith("/user"):
             return {"login": "probe-bot"}
@@ -241,7 +247,8 @@ def test_issues_crud_mapping(gitcode_calls, _client):
     assert "body" not in last["body"]
 
     assert _get(client, f"{base}/issues/7/comments").status_code == 200
-    assert gitcode_calls[-1]["url"].endswith("/issues/7/comments")
+    # Issue #4092：评论 list 分页取全量——URL 带分页参数（.split("?")[0] 后缀判定）
+    assert gitcode_calls[-1]["url"].split("?")[0].endswith("/issues/7/comments")
 
     r = client.post(f"{base}/issues/7/comments", json={"body": "LGTM"})
     assert r.status_code == 200
@@ -544,7 +551,8 @@ def test_milestones_create_update(gitcode_calls, _client):
     assert r.status_code == 200
     last = gitcode_calls[-1]
     assert last["method"] == "PATCH" and last["url"].endswith("/milestones/3")
-    assert last["body"] == {"title": "v1.1", "state": "closed"}
+    # Issue #2996：gitcode PATCH 全量语义——缺 due_on 由读回回填（v1.0 的 2026-10-01）
+    assert last["body"] == {"title": "v1.1", "state": "closed", "due_on": "2026-10-01"}
 
     # update：全空 body → 空对象透传（不炸）
     r = client.patch(f"{base}/milestones/3", json={})

@@ -3743,6 +3743,109 @@ def _first_digit_id(obj) -> str | None:
 
 
 
+def _resolve_hex_note_id_in_scope(p: str, owner: str, repo: str, number: int | str,
+                                  cid: str, token: str, scope: str) -> str | None:
+    """在指定 scope（issues/pulls）把十六进制评论 id 解析为数字 note_id；失败返回 None。"""
+    single_base, list_path = _comment_scope_paths(p, scope, number)
+    # ① 上游单评论查询（id 路径参数为 string 形态，可透传十六进制 id）
+    try:
+        resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"{single_base}/{cid}", None, p), token)
+        note_id = _first_digit_id(resp)
+        if note_id:
+            return note_id
+    except HTTPException as e:
+        if e.status_code in (401, 403):
+            raise
+        log.warning(f"Issue #3821 {scope} hex comment_id single lookup failed ({cid}): {e.detail}")
+    # ② 回退：评论列表按 id / discussion_id（十六进制同源键）匹配同一评论对象
+    try:
+        items = _vcs_req(p, "GET", _vcs_url(owner, repo, list_path, None, p), token)
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                _keys = {str(it.get("id") or "").lower(),
+                         str(it.get("discussion_id") or "").lower()}
+                if cid.lower() in _keys:
+                    note_id = _first_digit_id(it)
+                    if note_id:
+                        return note_id
+    except HTTPException as e:
+        log.warning(f"Issue #3821 {scope} hex comment_id list fallback failed ({cid}): {e.detail}")
+    return None
+
+
+def _resolve_comment_note_id(p: str, owner: str, repo: str, number: int | str,
+                             comment_id: str, token: str, scope: str = "pulls") -> str:
+    """Issue #623/#3821：评论 id 兼容数字 note_id 与十六进制 id，按 scope 解析。
+
+    - 纯数字 → 直接返回（零额外请求）；
+    - 十六进制 → 先单评论查询，失败回退评论列表按 id/discussion_id 匹配；
+    - 不在声明 PR_COMMENT_ID_HEX 的方言 / 无法解析 → 可读 422。
+    """
+    cid = _normalize_comment_id_or_422(comment_id)
+    if cid.isdigit():
+        return cid
+    if not _pflag(p, "PR_COMMENT_ID_HEX"):
+        raise HTTPException(status_code=422, detail={
+            "code": 422,
+            "message": f"comment_id={cid} 非法：{p} 的评论 id 为数字 note_id，不接受十六进制 id"})
+    note_id = _resolve_hex_note_id_in_scope(p, owner, repo, number, cid, token, scope)
+    if note_id:
+        return note_id
+    raise HTTPException(status_code=422, detail={
+        "code": 422,
+        "message": f"comment_id={cid} 无法解析为 {scope} note_id：该 id 在 {scope} 评论通道不存在或形态不匹配；"
+                   f"请改用列表响应中的数字 note_id（update --comment_id 支持数字 note_id 与 create 响应的十六进制 id）"})
+
+
+def _comment_write_subpath(p: str, scope: str, note_id: str, number: int | str) -> str:
+    """评论 update/delete 的上游子路径（扁平 vs 带号形态，按 provider 能力位）。"""
+    if scope == "issues":
+        if _pflag(p, "ISSUE_COMMENT_FLAT_PATH", True):
+            return f"/issues/comments/{note_id}"
+        return f"/issues/{number}/comments/{note_id}"
+    if _pflag(p, "PR_COMMENT_FLAT_PATH", True):
+        return f"/pulls/comments/{note_id}"
+    return f"/pulls/{number}/comments/{note_id}"
+
+
+def _comment_scope_paths(p: str, scope: str, number: int | str) -> tuple[str, str]:
+    """评论 scope 的（单评论父路径, 列表路径）。
+
+    issues/pulls 均支持扁平单评论端点（/issues|pulls/comments/{id}）；GitLab 等
+    方言用带号路径（rewrite_path 再映射为 notes/{id}），由能力位切换。
+    """
+    if scope == "issues":
+        list_path = f"/issues/{number}/comments"
+        single_base = "/issues/comments" if _pflag(p, "ISSUE_COMMENT_FLAT_PATH", True) else list_path
+        return single_base, list_path
+    list_path = f"/pulls/{number}/comments"
+    single_base = "/pulls/comments" if _pflag(p, "PR_COMMENT_FLAT_PATH", True) else list_path
+    return single_base, list_path
+
+
+def _pull_comment_primary_scope(p: str) -> str:
+    """PR 评论创建同源通道：github=issues（issue 评论端点），其余=pulls。"""
+    return "issues" if _pr_comment_endpoint(p) == "issues" else "pulls"
+
+
+def _normalize_comment_id_or_422(comment_id: str) -> str:
+    """评论 id 形态归一：数字直传；十六进制返回原文；非法/空 → 可读 422。"""
+    import re
+    cid = (comment_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=422, detail={"code": 422, "message": "comment_id 不能为空"})
+    if cid.isdigit():
+        return cid
+    # 严格十六进制识别：全 hex 字符且至少含一个字母，避免纯数字串误判
+    if not re.fullmatch(r"[0-9a-fA-F]+", cid) or not re.search(r"[a-fA-F]", cid):
+        raise HTTPException(status_code=422, detail={
+            "code": 422,
+            "message": "comment_id 非法：仅支持 note_id（数字，推荐）或 create 响应返回的十六进制 id（兼容形态）"})
+    return cid
+
+
 def _resolve_pull_comment_target(p: str, owner: str, repo: str, number: int,
                                  comment_id: str, token: str) -> tuple[str, str]:
     """pulls 评论 update/delete 解析：返回 (数字 note_id, 目标通道 scope)。
