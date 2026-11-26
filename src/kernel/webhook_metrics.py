@@ -46,7 +46,8 @@ def install(registry: Any) -> bool:
     """把 webhook 投递/拒绝计数器注册进给定 CollectorRegistry（按 registry 幂等）。
 
     返回 True 表示本次完成注册；同一 registry 二次调用返回 False（不重复建收集器）。
-    注册失败（重名等）只降级为 no-op，不影响 webhook 主流程。
+    依赖缺失（未装 prometheus_client → ImportError）或重名（ValueError）只降级为 no-op，
+    绝不让 import 本模块的进程在启动期抛异常（本模块 docstring 的承诺）。
     """
     with _LOCK:
         if any(inst["registry"] is registry for inst in _INSTALLS):
@@ -69,7 +70,9 @@ def install(registry: Any) -> bool:
                     registry=registry,
                 ),
             }
-        except ValueError:  # pragma: no cover - 同一 registry 重复注册
+        except (ImportError, ValueError):
+            # ImportError：进程不带 prometheus_client（worker 包 / 精简镜像）；
+            # ValueError：同一 registry 重复注册。两者都只降级为 no-op。
             return False
         _INSTALLS.append(_inst)
         return True

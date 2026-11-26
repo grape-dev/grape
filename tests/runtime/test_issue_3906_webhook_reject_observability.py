@@ -328,3 +328,22 @@ def test_gitcode_missing_token_counts_missing_credentials(monkeypatch, registry)
     assert registry.get_sample_value(
         "grape_webhook_rejected_total",
         {"provider": "gitcode", "reason": "token_mismatch"}) is None
+
+
+def test_install_degrades_to_noop_without_prometheus_client(monkeypatch):
+    """不带 prometheus_client 的进程 import observability 不得启动即抛（复审 Optional）。
+
+    `observability/__init__.py` 顶层就调 `install()`：此前只捕 ValueError，`ImportError`
+    会一路冒到进程启动（ModuleNotFoundError）——worker 包/精简镜像直接起不来。
+    """
+    import sys
+    from prometheus_client import CollectorRegistry
+
+    snapshot = list(WM._INSTALLS)
+    monkeypatch.setitem(sys.modules, "prometheus_client", None)   # import → ImportError
+    try:
+        assert WM.install(CollectorRegistry()) is False
+        assert WM._INSTALLS == snapshot                           # 不落半成品收集器
+        WM.record_delivery("gitcode")                             # 仍是 no-op，不抛
+    finally:
+        WM._INSTALLS[:] = snapshot
