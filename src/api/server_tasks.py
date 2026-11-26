@@ -656,9 +656,10 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
                         obs_loop_beat("pipeline_advance")
                     except Exception as _loop_e:
                         log.debug(f"pipeline_advance loop beat failed: {_loop_e}")
-                    if stats.get("advanced"):
+                    if stats.get("advanced") or stats.get("errored"):
                         log.info(f"Pipeline advance loop: advanced={stats['advanced']} "
-                                 f"scanned={stats.get('scanned', 0)}")
+                                 f"scanned={stats.get('scanned', 0)} "
+                                 f"errored={stats.get('errored', 0)}")
                 except Exception as e:
                     try:
                         from src.domains.insight.public import obs_loop_fail
