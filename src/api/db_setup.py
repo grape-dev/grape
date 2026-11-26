@@ -11236,6 +11236,29 @@ register_migration(
 )
 
 
+def _fn_normalize_org_scene_node_names() -> None:
+    """组织场景节点显示名归一为 vod/issue/coding/qa（幂等）。"""
+    if _owned_skip("devops_pipeline_scene", "normalize org scene node names"):
+        return
+    from src.domains.mgmt import public as _mgmt_public
+
+    _changed = _mgmt_public.normalize_org_scene_node_names()
+    if _changed:
+        log.info(f"Normalized node labels in {_changed} org scene(s)")
+        _audit_ops_event("normalize_org_scene_node_names", {
+            "migration": "202611260011",
+            "changed": _changed,
+        })
+
+
+register_migration(
+    version="202611260011",
+    name="normalize-org-scene-node-labels",
+    kind="safe",
+    fn=_fn_normalize_org_scene_node_names,
+)
+
+
 def _fn_add_managed_repo_analysis_branch() -> None:
     """组织关联仓库的仓库地图分析分支（默认 main → dev，需用户显式选择）。"""
     if _owned_skip("managed_repos", "add analysis_branch"):

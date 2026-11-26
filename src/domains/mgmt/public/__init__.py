@@ -443,6 +443,79 @@ def migrate_org_scene_vod_node() -> list[dict]:
     return changes
 
 
+def normalize_org_scene_node_names() -> int:
+    """把存量组织场景节点的中文名归一为 agent tag（vod/issue/coding/qa）。
+
+    只改 ``scene_type='org'`` 的节点 ``name``；节点 id/tag/skill 与其他字段不动，
+    避免前端场景卡片/流水线链路继续显示“组织需求分析、组织需求接收…”这类长中文名。
+    幂等：已是 tag 的行零写入。返回实际更新的场景数。
+    """
+    import json as _json  # noqa: PLC0415
+
+    name_by_id = {
+        "org_vod": "vod",
+        "org_intake": "issue",
+        "org_dispatch": "coding",
+        "org_aggregate": "qa",
+    }
+    changed = 0
+    with _mgmt_cursor(write=True) as c:
+        rows = c.execute(
+            "SELECT id, nodes_json FROM devops_pipeline_scene WHERE scene_type='org'"
+        ).fetchall()
+        for row in rows:
+            try:
+                nodes = _json.loads(row[1] or "[]")
+            except Exception:
+                continue
+            if not isinstance(nodes, list):
+                continue
+            touched = False
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                tag = name_by_id.get(str(node.get("id") or ""))
+                if tag and str(node.get("name") or "") != tag:
+                    node["name"] = tag
+                    touched = True
+            if not touched:
+                continue
+            c.execute(
+                "UPDATE devops_pipeline_scene SET nodes_json=?, "
+                "updated_at=datetime('now') WHERE id=?",
+                (_json.dumps(nodes, ensure_ascii=False), row[0]),
+            )
+            changed += 1
+        # 官方 org 模板行（scene_market）同样归一名，否则市场里仍显示旧中文名。
+        market_rows = c.execute(
+            "SELECT id, nodes_json FROM scene_market "
+            "WHERE name='org' AND source='official'"
+        ).fetchall()
+        for row in market_rows:
+            try:
+                nodes = _json.loads(row[1] or "[]")
+            except Exception:
+                continue
+            if not isinstance(nodes, list):
+                continue
+            touched = False
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                tag = name_by_id.get(str(node.get("id") or ""))
+                if tag and str(node.get("name") or "") != tag:
+                    node["name"] = tag
+                    touched = True
+            if not touched:
+                continue
+            c.execute(
+                "UPDATE scene_market SET nodes_json=?, updated_at=datetime('now') "
+                "WHERE id=?", (_json.dumps(nodes, ensure_ascii=False), row[0]),
+            )
+            changed += 1
+    return changed
+
+
 def refresh_official_org_scene_template(pipelines_path: str) -> int:
     """刷新 ``scene_market`` 中的官方组织模板行（幂等，注册式迁移专用）。
 

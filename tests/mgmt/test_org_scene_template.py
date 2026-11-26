@@ -284,6 +284,42 @@ def test_create_org_scene_persists_complete_nodes_and_org_metadata():
     assert row[2] == org_id
 
 
+def test_org_scene_node_names_are_normalized_to_tags():
+    """存量组织场景的中文节点名归一为 vod/issue/coding/qa（幂等）。"""
+    from src.api.pipeline_config import get_pipeline_config, invalidate_scene_cache
+    from src.domains.mgmt import public as mgmt_public
+
+    _seed_org_scene()
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT id, nodes_json FROM devops_pipeline_scene "
+            "WHERE scene_id=? AND repo_key=?", (ORG_SCENE_ID, ORG_REPO_KEY),
+        ).fetchone()
+        assert row
+        nodes = json.loads(row[1])
+        for n in nodes:
+            n["name"] = {
+                "org_vod": "组织需求分析",
+                "org_intake": "组织需求接收",
+                "org_dispatch": "组织任务派发",
+                "org_aggregate": "组织结果聚合",
+            }[n["id"]]
+        c.execute(
+            "UPDATE devops_pipeline_scene SET nodes_json=? WHERE id=?",
+            (json.dumps(nodes, ensure_ascii=False), row[0]),
+        )
+        db.commit()
+    invalidate_scene_cache(ORG_SCENE_ID, ORG_REPO_KEY)
+
+    assert mgmt_public.normalize_org_scene_node_names() == 1
+    invalidate_scene_cache(ORG_SCENE_ID, ORG_REPO_KEY)
+    cfg = get_pipeline_config(ORG_SCENE_ID, repo_key=ORG_REPO_KEY)
+    assert {n["name"] for n in cfg["nodes"]} == {"vod", "issue", "coding", "qa"}
+    # 幂等：第二跑零写入
+    assert mgmt_public.normalize_org_scene_node_names() == 0
+
+
 def test_two_node_simplified_template_can_be_created_with_skip():
     from src.api.pipeline_config import (
         create_custom_scene,
