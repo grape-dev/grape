@@ -1184,6 +1184,10 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     # 先清掉再校验，否则跨仓应用会按 id 判 owner 不一致直接 400。
     _rebase_scene_skill_ids(nodes, repo_key, f"market:{market_id}")
 
+    # Issue #4041：市场模板里的个人技能不跨仓携带——剥离为 skill_pending 并在回执列出。
+    _stripped_personal = _strip_personal_skills(
+        nodes, repo_key, f"market:{market_id}")
+
     # Issue #1758：应用市场模板前复核技能 scope——repo 级场景引用 user 技能
     # 一律拒绝（含创建者本人）。
     _validate_scene_skill_scope(nodes, repo_key)
@@ -1308,7 +1312,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         log.warning(f"apply_market_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
     return {"message": f"场景 '{scene['display_name']}' 已创建", "scene_id": scene_id,
-            "credential_required": credential_required}
+            "credential_required": credential_required,
+            "cleared_skills": _stripped_personal}
 
 @router.get("/market/{market_id}/experience-check", operation_id="scenes_market_experience_check", summary="Market scene experience pre-check", description="Pre-check before experiencing: {repo_exists, scene_applied, full_name, scene_name}.")
 def check_market_scene_experience(market_id: int, user: dict = Depends(require_no_session_token)):
@@ -1560,6 +1565,8 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     # Issue #3789：模板带的显式 skill_id 可能属模板属仓/已失效，先清掉再由下方按目标
     # repo_key 重新解析固化，避免跨仓体验时按 id 判 owner 不一致 400。
     _rebase_scene_skill_ids(nodes, experience_repo_key, f"market:{market_id}")
+    # Issue #4041：体验市场模板同样不携带他人个人技能。
+    _strip_personal_skills(nodes, experience_repo_key, f"market:{market_id}")
     nodes_json_str = json.dumps(nodes, ensure_ascii=False)
 
     # display_name 查重：仓库内不能有同名场景（排除自己）
@@ -2390,7 +2397,7 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
     }
 
 
-@router.get("/{scene_id}", operation_id="scenes_detail", summary="Get scene detail", description="Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758: each node additionally exposes resolvable (bool) and scope_check{ok,skill,actual_scope,expected_scope,reason}; resolvable=false means the node skill conflicts with the repo scene scope under the single judge (scene_skill_scope.evaluate): a user-scope skill is rejected even when explicitly bound by an active skill_id or owned by the caller, and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.")
+@router.get("/{scene_id}", operation_id="scenes_detail", summary="Get scene detail", description="Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758/#4041: each node additionally exposes resolvable (bool), skill_scope, skill_owner, is_user_skill and scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason} under the single judge (scene_skill_scope.evaluate). Issue #4041: a user-scope skill with a valid explicit skill_id is allowed (resolvable=true, is_user_skill=true) because the whole repo shares that personal asset; name-only user-scope skills are still rejected and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.")
 def get_scene_detail(scene_id: str, repo: str = "", user: dict = Depends(get_current_user_or_api_key)):
     """返回场景详情（nodes + engine 信息）。
 
@@ -3121,6 +3128,9 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             else:
                 node.pop("engine_priorities", None)
 
+    # Issue #4041：跨仓复制时个人技能一律剥离为 skill_pending（显式 id 也不带走）。
+    cleared_skills = _strip_personal_skills(nodes, repo_key, f"copy:{scene_id}")
+
     # 技能：复用 arch 侧既有 scope 判官（_collect_scene_skill_scope_violations，repo 场景口径），
     # 冲突节点保留原名到 skill_pending，复制不中断（不再自建第二份判定）
     _skill_violations = _collect_scene_skill_scope_violations(
@@ -3458,6 +3468,47 @@ _SCENE_SCOPE_VIOLATION_FIELDS = ("node_id", "node_tag", "skill",
 def _project_scene_scope_violation(v: dict) -> dict:
     """对外 violations[] 的唯一裁剪点（Issue #1564）：去掉内部 owner_id 等字段。"""
     return {k: v[k] for k in _SCENE_SCOPE_VIOLATION_FIELDS}
+
+def _strip_personal_skills(nodes: list, repo_key: str,
+                           scene_id: str = "") -> list:
+    """Issue #4041：跨仓复制/市场应用前剥离 user 档个人技能节点。
+
+    显式同仓保存允许 user 档（个人资产由全仓共享），但跨仓复制/应用会把
+    他人个人技能带入目标仓库——这里统一清 ``skill_id``/``skill``，原名写入
+    ``skill_pending``，由目标仓库重新选择。判定仍走单一判官 ``evaluate``：
+    读取其 ``actual_scope``（对 enabled=False 的节点强制探测，仍要剥离）。
+    返回被剥离节点清单 ``[{node_id, skill, owner}]``（供回执展示）。
+    """
+    if not nodes:
+        return []
+    from src.api.scene_skill_scope import evaluate
+    stripped = []
+    cache: dict = {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        _probe = dict(node)
+        _probe["enabled"] = True
+        try:
+            result = evaluate(_probe, repo_key, "repo",
+                              scene_id=scene_id, cache=cache, on_error="allow")
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断复制，交由后续人工处理
+            log.warning(f"_strip_personal_skills: evaluate failed "
+                        f"(scene={scene_id or '-'} node={node.get('id') or node.get('tag') or '-'}): {e}")
+            continue
+        if (result.get("actual_scope") or "") != "user":
+            continue
+        _orig = node.get("skill") or result.get("skill") or ""
+        _tag = (node.get("id") or node.get("tag") or "").strip()
+        node["skill_pending"] = _orig
+        node["skill"] = ""
+        node["skill_id"] = 0
+        if "skill_display_name" in node:
+            node["skill_display_name"] = ""
+        stripped.append({"node_id": _tag, "skill": _orig,
+                         "owner": result.get("owner_id") or ""})
+    return stripped
+
 
 def _rebase_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> int:
     """Issue #3789：应用/复制场景模板前，清掉「当前仓库不可用」的显式 skill_id。

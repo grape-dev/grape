@@ -1,0 +1,207 @@
+# -*- coding: utf-8 -*-
+"""Issue #4041：repo 级场景允许显式绑定 user 档技能（仅显式 skill_id 放行）。
+
+覆盖：
+  - ``scene_skill_scope.evaluate``：显式有效 skill_id + scope=user 放行；
+    按名解析仍拒绝 user（不隐式落到个人档），返回 rebind_candidates；
+  - detail 投影：resolvable=True + skill_scope/skill_owner/is_user_skill 可见；
+  - 派发门禁 ``_evaluate_skill_scope`` 对显式 user skill_id 放行；
+  - 跨仓复制/市场应用：``_strip_personal_skills`` 剥离为 skill_pending。
+"""
+import json
+import os
+import sys
+import uuid
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+import pytest  # noqa: E402
+
+from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.pipeline_config import (  # noqa: E402
+    create_custom_scene, invalidate_scene_cache)
+
+
+def _unique():
+    return uuid.uuid4().hex[:10]
+
+
+def _repo_key():
+    return f"gitcode:o4041-{_unique()}/r-{_unique()}"
+
+
+def _mk_skill(scope="user", owner="", sname="", agent_type="issue"):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO skill (skill_name, display_name, description, agent_type, "
+            "skill_path, file_path, scope, owner_id, is_active) "
+            "VALUES (?,?,?,?,?,?,?,?,1)",
+            (sname, sname, "desc", agent_type, sname, "", scope, owner))
+        db.commit()
+        return c.lastrowid
+
+
+def _rm_skill(sname):
+    with db_lock:
+        db.cursor().execute("DELETE FROM skill WHERE skill_name=?", (sname,))
+        db.commit()
+
+
+def _cleanup(repo_key, scene_id):
+    with db_lock:
+        db.cursor().execute(
+            "DELETE FROM devops_pipeline_scene WHERE scene_id=? AND repo_key=?",
+            (scene_id, repo_key))
+        db.commit()
+    invalidate_scene_cache(scene_id, repo_key)
+
+
+class TestExplicitUserSkill:
+    def test_explicit_user_skill_id_allowed_with_projection(self):
+        from src.api.scene_skill_scope import evaluate
+        repo = _repo_key()
+        s = f"usk4041_{_unique()}"
+        try:
+            sid = _mk_skill("user", "42", s)
+            ev = evaluate({"id": "issue", "tag": "issue", "skill": s,
+                           "skill_id": sid}, repo, "repo")
+            assert ev["ok"] is True
+            assert ev["source"] == "skill_id"
+            assert ev["skill_scope"] == "user"
+            assert ev["owner"] == "42"
+            assert ev["is_user_skill"] is True
+        finally:
+            _rm_skill(s)
+
+    def test_name_only_user_skill_still_rejected(self):
+        from src.api.scene_skill_scope import evaluate
+        repo = _repo_key()
+        s = f"usk4041_{_unique()}"
+        try:
+            _mk_skill("user", "42", s)
+            ev = evaluate({"id": "issue", "tag": "issue", "skill": s},
+                          repo, "repo")
+            assert ev["ok"] is False
+            assert ev["is_user_skill"] is True
+            assert ev["source"] == "name"
+            assert ev["rebind_candidates"] is not None
+        finally:
+            _rm_skill(s)
+
+    def test_dispatch_gate_allows_explicit_user_skill(self):
+        from src.domains.runtime.pipeline.event_pipeline import _evaluate_skill_scope
+        repo = _repo_key()
+        s = f"usk4041_{_unique()}"
+        try:
+            sid = _mk_skill("user", "42", s)
+            ev = _evaluate_skill_scope(s, repo, skill_id=sid, scene_id="sc-x")
+            assert ev["ok"] is True
+            assert ev["actual_scope"] == "user"
+        finally:
+            _rm_skill(s)
+
+
+class TestSceneDetailProjection:
+    def test_detail_exposes_user_skill_badge_fields(self):
+        from src.domains.mgmt.routes.scenes import get_scene_detail
+        repo = _repo_key()
+        scene_id = f"sc-{_unique()}"
+        s = f"usk4041_{_unique()}"
+        try:
+            sid = _mk_skill("user", "42", s)
+            create_custom_scene(
+                scene_id=scene_id, name=f"scene-{scene_id}", description="d",
+                repo_key=repo,
+                nodes=[{"id": "issue", "tag": "issue", "skill": s,
+                        "skill_id": sid, "enabled": True}])
+            detail = get_scene_detail(
+                scene_id, repo=repo.split(":", 1)[-1],
+                user={"username": "alice", "id": 1})
+            node = detail["nodes"][0]
+            assert node["resolvable"] is True
+            assert node["skill_scope"] == "user"
+            assert node["skill_owner"] == "42"
+            assert node["is_user_skill"] is True
+            assert node["scope_check"]["skill_scope"] == "user"
+            assert node["scope_check"]["owner"] == "42"
+            assert node["scope_check"]["is_user_skill"] is True
+        finally:
+            _cleanup(repo, scene_id)
+            _rm_skill(s)
+
+
+class TestStripPersonalSkills:
+    def test_strip_explicit_user_skill_to_pending(self):
+        from src.domains.mgmt.routes.scenes import _strip_personal_skills
+        repo = _repo_key()
+        s = f"usk4041_{_unique()}"
+        try:
+            sid = _mk_skill("user", "42", s)
+            nodes = [{"id": "issue", "tag": "issue", "skill": s,
+                      "skill_id": sid, "enabled": True}]
+            stripped = _strip_personal_skills(nodes, repo, "copy:test")
+            assert stripped == [{"node_id": "issue", "skill": s, "owner": "42"}]
+            assert nodes[0]["skill_pending"] == s
+            assert nodes[0]["skill"] == ""
+            assert int(nodes[0]["skill_id"]) == 0
+        finally:
+            _rm_skill(s)
+
+    def test_does_not_strip_repo_or_official(self):
+        from src.domains.mgmt.routes.scenes import _strip_personal_skills
+        repo = _repo_key()
+        s_repo = f"rsk4041_{_unique()}"
+        s_off = f"osk4041_{_unique()}"
+        try:
+            sid = _mk_skill("repo", repo, s_repo)
+            oid = _mk_skill("official", "", s_off)
+            nodes = [
+                {"id": "issue", "tag": "issue", "skill": s_repo,
+                 "skill_id": sid, "enabled": True},
+                {"id": "qa", "tag": "qa", "skill": s_off,
+                 "skill_id": oid, "enabled": True},
+            ]
+            assert _strip_personal_skills(nodes, repo, "copy:test") == []
+            assert nodes[0]["skill"] == s_repo
+            assert nodes[1]["skill"] == s_off
+        finally:
+            _rm_skill(s_repo)
+            _rm_skill(s_off)
+
+
+class TestCopySceneStripsPersonalSkill:
+    def test_copy_personal_skill_becomes_pending(self, monkeypatch):
+        from src.domains.mgmt.routes.scenes import copy_scene
+        import src.domains.mgmt.pipeline_config as pc
+        repo = _repo_key()
+        scene_id = f"sc-{_unique()}"
+        s = f"usk4041_{_unique()}"
+        captured = {}
+
+        def _fake_create(**kw):
+            captured.update(kw)
+            return 1
+
+        try:
+            sid = _mk_skill("user", "42", s)
+            create_custom_scene(
+                scene_id=scene_id, name=f"scene-{scene_id}", description="d",
+                repo_key=repo, created_by="alice",
+                nodes=[{"id": "issue", "tag": "issue", "skill": s,
+                        "skill_id": sid, "enabled": True}])
+            monkeypatch.setattr(pc, "create_custom_scene", _fake_create)
+            resp = copy_scene(
+                scene_id, body=None,
+                user={"username": "alice", "id": 1, "org_id": 0,
+                       "auth_type": "session_token"},
+                repo=repo.split(":", 1)[-1])
+            assert resp["cleared_skills"] == [
+                {"node_id": "issue", "skill": s, "owner": "42"}]
+            node = captured["nodes"][0]
+            assert node["skill_pending"] == s
+            assert node["skill"] == ""
+            assert int(node.get("skill_id") or 0) == 0
+        finally:
+            _cleanup(repo, scene_id)
+            _rm_skill(s)

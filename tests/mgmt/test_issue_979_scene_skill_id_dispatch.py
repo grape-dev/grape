@@ -323,11 +323,11 @@ def _make_pr_opened_raw(pr_num=331, target_branch="mys-local"):
         "user": {"username": "human_user"},
     }).encode()
 
-def _make_issue_note_raw(issue_num):
+def _make_issue_note_raw(issue_num, note_id=1):
     return json.dumps({
         "project": {"path_with_namespace": "owner979/repo"},
         "object_attributes": {"noteable_type": "Issue", "noteable_iid": issue_num,
-                              "note": "please review", "id": 1},
+                              "note": "please review", "id": note_id},
         "user": {"username": "tester"},
     }).encode()
 
@@ -430,7 +430,7 @@ class TestPRSubPipelineIntegration:
 
 class TestIssueSceneOverrideIntegration:
     """issue 场景覆盖分支（run_pipeline plugin override）端到端：节点 skill_id
-    权威（repo 档可覆盖同名 official）；显式 user 档仍需 scope 校验（#1758）。"""
+    权威（repo 档可覆盖同名 official）；Issue #4041 起显式有效 user 档 skill_id 放行。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -439,14 +439,14 @@ class TestIssueSceneOverrideIntegration:
         yield
         _integration_clean()
 
-    def _seed_issue_with_scene(self, scene_id, scene_uid):
+    def _seed_issue_with_scene(self, scene_id, scene_uid, issue_number=700):
         with db_lock:
             c = db.cursor()
             c.execute(
                 "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
                 "status, scene_id, scene_user_id) "
-                "VALUES (1, 'tester', ?, 700, 't', 'active', ?, ?)",
-                (_TEST_REPO, scene_id, scene_uid))
+                "VALUES (1, 'tester', ?, ?, 't', 'active', ?, ?)",
+                (_TEST_REPO, issue_number, scene_id, scene_uid))
             db.commit()
 
     def _seed_scene(self, scene_id, nodes):
@@ -480,8 +480,8 @@ class TestIssueSceneOverrideIntegration:
         finally:
             _delete_skills(sname)
 
-    def test_issue_scene_user_skill_id_still_blocked(self):
-        """#1758/#4040：显式 user 档 skill_id 不再视为授权，派发前即被拦截。"""
+    def test_issue_scene_explicit_user_skill_id_dispatched(self):
+        """Issue #4041：显式有效 user 档 skill_id 放行，派发携带该 skill_id（按名仍拒绝）。"""
         sname = f"ovr979g_{uuid.uuid4().hex[:6]}"
         scene_id = f"sc979g_{uuid.uuid4().hex[:8]}"
         try:
@@ -489,24 +489,18 @@ class TestIssueSceneOverrideIntegration:
             self._seed_scene(scene_id, [
                 {"id": "vod", "tag": "vod", "skill": sname, "skill_id": sid_u2,
                  "enabled": True}])
-            self._seed_issue_with_scene(scene_id, 0)
-            captured = _run_hook(_make_issue_note_raw(700), {"X-GitCode-Event": "Note Hook"})
-            assert not captured, "user 档 skill_id 仍需 scope 校验，不应入队"
+            self._seed_issue_with_scene(scene_id, 0, issue_number=701)
+            captured = _run_hook(_make_issue_note_raw(701, note_id=701),
+                                 {"X-GitCode-Event": "Note Hook"})
+            assert captured, "显式 user 档 skill_id 应放行并派发"
+            for kw in captured:
+                assert kw.get("skill_id") == sid_u2, (
+                    f"派发应携带显式 user 档 skill_id {sid_u2}, got {kw.get('skill_id')}")
             with db_lock:
                 failed = db.cursor().execute(
                     "SELECT COUNT(*) FROM events WHERE repo_key=? "
-                    "AND event_type='skill_resolve_failed' AND issue_id IN ('700','#700')",
-                    (_TEST_REPO,)).fetchone()[0]
-                # 新基线（#3582）在派发前按「enabled + 可解析」过滤有效目标：
-                # user 档节点不再解析为合法目标，先落 event_skipped(not_in_scene)；
-                # 旧路径在派发门禁落 skill_resolve_failed。两条路径都必须拦截并留痕，
-                # 且绑定本用例种子 issue(700)/vod 节点，避免被其它存量事件满足。
-                skipped = db.cursor().execute(
-                    "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? "
-                    "AND reason='not_in_scene' AND detail='vod' AND issue_id IN ('700','#700')",
-                    (_TEST_REPO,)).fetchone()[0]
-            assert failed >= 1 or skipped >= 1, (
-                "user 档 skill_id 必须被拦截并留痕（skill_resolve_failed / not_in_scene）")
+                    "AND event_type='skill_resolve_failed'", (_TEST_REPO,)).fetchone()[0]
+            assert failed == 0
         finally:
             _delete_skills(sname)
 

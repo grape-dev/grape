@@ -1193,7 +1193,8 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
     """
     out = {"skill_id": 0, "skill_name": skill_name or "",
            "skill_path": skill_name or "", "degraded": False, "skill": None,
-           "role_mismatch": False, "skill_source": ""}
+           "role_mismatch": False, "skill_source": "",
+           "scope": "", "owner_id": ""}
     if not skill_name and not skill_id:
         return out
     if skill_id:
@@ -1202,7 +1203,9 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
             _name = row.get("skill_name") or skill_name or ""
             out.update(skill_id=int(skill_id), skill_name=_name,
                        skill_path=row.get("skill_path") or _name, skill=row,
-                       skill_source="skill_id")
+                       skill_source="skill_id",
+                       scope=row.get("scope") or "",
+                       owner_id=row.get("owner_id") or "")
             _role = (row.get("agent_type") or "").strip().lower()
             if agent_type and _role and _role != agent_type.strip().lower():
                 out["role_mismatch"] = True
@@ -1235,6 +1238,8 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
         if row:
             out["skill_name"] = row.get("skill_name") or skill_name
             out["skill_path"] = row.get("skill_path") or out["skill_name"]
+            out["scope"] = row.get("scope") or ""
+            out["owner_id"] = row.get("owner_id") or ""
             _role = (row.get("agent_type") or "").strip().lower()
             if agent_type and _role and _role != agent_type.strip().lower():
                 out["role_mismatch"] = True

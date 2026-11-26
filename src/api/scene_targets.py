@@ -62,19 +62,30 @@ def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
     """单节点技能可解析性前置判定（Issue #1721 / #1758）。
 
     判定统一委托给 ``scene_skill_scope.evaluate``：显式 skill_id 仍需 scope
-    校验（user scope 即使由本人显式绑定也不放行），失效 id 回退按名解析，
-    查询异常按统一 fail-closed 策略处理。
-    返回 {resolvable, scope_check{ok,skill,actual_scope,expected_scope,reason}}。
+    校验（Issue #4041 起显式有效 skill_id 的 user 档放行；按名解析仍拒绝
+    user），失效 id 回退按名解析，查询异常按统一 fail-closed 策略处理。
+    返回 {resolvable, skill_scope, skill_owner, is_user_skill,
+    scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,
+    expected_scope,reason}}。
     """
     from src.api.scene_skill_scope import evaluate
     result = evaluate(node, repo_key, "repo", scene_id=scene_id,
                       cache=cache)
+    _scope = result.get("actual_scope") or ""
+    _owner = result.get("owner_id") or ""
     return {
         "resolvable": bool(result["ok"]),
+        # Issue #4041：节点级投影（detail 顶层），供前端「个人技能·所有者」徽标直接消费。
+        "skill_scope": _scope,
+        "skill_owner": _owner,
+        "is_user_skill": _scope == "user",
         "scope_check": {
             "ok": bool(result["ok"]),
             "skill": result.get("skill") or "",
-            "actual_scope": result.get("actual_scope") or "",
+            "actual_scope": _scope,
+            "skill_scope": _scope,
+            "owner": _owner,
+            "is_user_skill": _scope == "user",
             "expected_scope": result.get("expected_scope") or "repo",
             "reason": result.get("reason") or "",
         },

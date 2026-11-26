@@ -84,6 +84,9 @@
                       node.skill_display_name || node.skill || t('select_skill')
                     }}</span>
                   </button>
+                  <span v-if="node.is_user_skill" class="dbv-skill-badge">{{
+                    t('dv2.skill_user_badge', { owner: node.skill_owner || '-' })
+                  }}</span>
                 </template>
                 <span v-else class="ap-nd-none">{{ t('agent_disabled') }}</span>
               </div>
@@ -262,6 +265,9 @@
               <div v-if="!inlineEdit" class="dbv-name-display" @click="enterInlineEdit('name')">
                 {{ detail.display_name || detail.name }}
               </div>
+              <span v-if="detailUserSkillBadge" class="dbv-skill-badge">{{
+                detailUserSkillBadge
+              }}</span>
               <input
                 v-else
                 v-model="inlineName"
@@ -411,6 +417,9 @@
                       nodeSkill(node)
                     }}</span>
                     <span v-else class="ap-nd-none">none</span>
+                    <span v-if="node.is_user_skill" class="dbv-skill-badge">{{
+                      t('dv2.skill_user_badge', { owner: node.skill_owner || '-' })
+                    }}</span>
                   </template>
                   <span v-else class="ap-nd-none">{{
                     flowEditing ? t('agent_disabled') : 'none'
@@ -943,6 +952,7 @@
                   <i class="skm-gline"></i>
                   <span class="skm-gcount">{{ String(g.items.length).padStart(2, '0') }}</span>
                 </div>
+                <div v-if="g.key === 'user'" class="skm-risk">{{ t('dv2.skill_user_risk') }}</div>
                 <button
                   v-for="(s, si) in g.items"
                   :key="skillKeyOf(s)"
@@ -960,6 +970,9 @@
                         class="skm-alias"
                         >{{ s.skill_name }}</span
                       >
+                      <span v-if="s.scope === 'user'" class="skm-badge">{{
+                        t('dv2.skill_user_badge', { owner: s.owner_id || '-' })
+                      }}</span>
                     </span>
                     <span v-if="s.description" class="skm-desc">{{ s.description }}</span>
                   </span>
@@ -1296,6 +1309,25 @@
         <div class="dbv-copy-btns">
           <button class="ap-btn" @click="deleteDlg.open = false">{{ t('cancel') }}</button>
           <button class="ap-btn ap-btn-d" @click="doDeleteScene()">{{ t('delete') }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═══ 个人技能绑定二次确认（Issue #4041） ═══ -->
+    <div v-if="skillConfirm.open" class="rtv-modal-ov" @click.self="cancelPersonalSkill()">
+      <div class="dbv-copymodal">
+        <h3>{{ t('dv2.skill_user_confirm_title') }}</h3>
+        <p class="dbv-copy-hint">
+          {{
+            t('dv2.skill_user_confirm_hint', {
+              name: skillConfirm.name,
+              owner: skillConfirm.owner,
+            })
+          }}
+        </p>
+        <div class="dbv-copy-btns">
+          <button class="ap-btn" @click="cancelPersonalSkill()">{{ t('cancel') }}</button>
+          <button class="ap-btn" @click="confirmPersonalSkill()">{{ t('confirm') }}</button>
         </div>
       </div>
     </div>
@@ -2001,6 +2033,8 @@ const sceneTagsCache = ref(null)
 // 复制/删除/推荐弹窗
 const copyDlg = reactive({ open: false, name: '' })
 const deleteDlg = reactive({ open: false, id: '', name: '' })
+// Issue #4041：选中个人（user 档）技能落库前二次确认（全仓共享个人资产风险）
+const skillConfirm = reactive({ open: false, name: '', owner: '', key: '' })
 const recDlg = reactive({ open: false, fallback: '', scenes: [], rules: [], loaded: false })
 // Issue #885: 密钥字段明文按需取回（密码二次确认）
 const revealDlg = reactive({
@@ -2201,6 +2235,19 @@ function sceneIcon(s) {
 const detailIcon = computed(() => {
   const s = detail.value || {}
   return SCENE_ICONS[s.id] || SCENE_ICONS[s.name] || (s.scope === 'official' ? '⚙' : '📦')
+})
+// Issue #4041：场景卡「个人技能·所有者」徽标（只要场景含 user 档节点即提示）
+const detailUserSkillBadge = computed(() => {
+  const nodes = (detail.value && detail.value.nodes) || []
+  const owners = []
+  nodes.forEach(function (n) {
+    if (n && n.is_user_skill) {
+      const o = n.skill_owner || '-'
+      if (owners.indexOf(o) < 0) owners.push(o)
+    }
+  })
+  if (!owners.length) return ''
+  return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 })
 function nameError(name) {
   if (!name) return ''
@@ -2790,6 +2837,8 @@ function serializeNodes(nodes) {
       skill: n.skill,
       skill_id: n.skill_id || 0,
       skill_display_name: n.skill_display_name,
+      is_user_skill: !!n.is_user_skill,
+      skill_owner: n.skill_owner || '',
       mode: n.mode,
       next: n.next,
       handoff: n.handoff,
@@ -2815,6 +2864,8 @@ function applyDraftNodes(draft) {
       en.skill = dn.skill || ''
       en.skill_id = dn.skill_id || 0
       en.skill_display_name = dn.skill_display_name || ''
+      en.is_user_skill = !!dn.is_user_skill
+      en.skill_owner = dn.skill_owner || ''
       en.engine_runtime_ids = dn.engine_runtime_ids || []
       en.plugins = dn.plugins || []
       en.engine_runtime_uids = dn.engine_runtime_uids || []
@@ -2854,6 +2905,8 @@ function enterCreateMode() {
     skill: '',
     skill_id: 0,
     skill_display_name: '',
+    is_user_skill: false,
+    skill_owner: '',
     mode: 'emit',
     next: 'done',
     handoff: 'a2a',
@@ -3160,6 +3213,8 @@ function openSkillModal(agentType) {
           name: s.skill_name,
           id: s.skill_id || 0,
           display: s.display_name || s.skill_name,
+          scope: s.scope || 'official',
+          owner: s.owner_id || '',
         }
         counts[s.skill_name] = (counts[s.skill_name] || 0) + 1
       })
@@ -3246,6 +3301,9 @@ function pickSkill(skillName, skillKey) {
     }
     if (entry && entry.id) node.skill_id = entry.id
     node.skill_display_name = skillName ? (entry && entry.display) || skillName : ''
+    // Issue #4041：「个人技能·所有者」徽标的节点级投影（与 detail 返回字段同口径）
+    node.is_user_skill = !!(entry && entry.scope === 'user' && skillName)
+    node.skill_owner = node.is_user_skill ? entry.owner || '' : ''
   }
   skillPanel.open = false
   if (mode.value === 'create') saveCreateDraft()
@@ -3263,7 +3321,28 @@ function selectSkill(skillName, skillKey) {
   skillPanel.currentId = 0
 }
 function confirmSkillPick() {
+  // Issue #4041：选中个人（user 档）技能时先二次确认「全仓共享个人资产」风险。
+  const key = skillPanel.currentKey
+  const cache = skillPickCache[skillPanel.agentType] || {}
+  const entry = key ? cache[key] : null
+  if (entry && entry.scope === 'user') {
+    skillConfirm.open = true
+    skillConfirm.name = entry.display || entry.name || ''
+    skillConfirm.owner = entry.owner || '-'
+    skillConfirm.key = key
+    return
+  }
   pickSkill(skillPanel.current, skillPanel.currentKey)
+}
+function confirmPersonalSkill() {
+  skillConfirm.open = false
+  pickSkill(skillPanel.current, skillConfirm.key)
+}
+function cancelPersonalSkill() {
+  skillConfirm.open = false
+  skillConfirm.name = ''
+  skillConfirm.owner = ''
+  skillConfirm.key = ''
 }
 function closeSkillModal() {
   skillPanel.open = false
@@ -3852,6 +3931,8 @@ function buildEditNodes(originalNodes, ags) {
         skill: node.skill || a.skill || a.skill_display_name || '',
         skill_id: node.skill_id || 0,
         skill_display_name: node.skill_display_name || a.skill_display_name || '',
+        is_user_skill: !!node.is_user_skill,
+        skill_owner: node.skill_owner || '',
         mode: node.mode || 'emit',
         next: node.next || 'done',
         handoff: node.handoff || 'a2a',
@@ -5000,6 +5081,40 @@ onBeforeUnmount(function () {
 }
 .dbv-skillbtn.is-unset {
   color: var(--t3);
+}
+/* Issue #4041：个人技能「个人技能·所有者」徽标 + 风险条 */
+.dbv-skill-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--g);
+  border: 1px solid var(--g);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.skm-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--g);
+  border: 1px solid var(--g);
+  white-space: nowrap;
+}
+.skm-risk {
+  margin: 2px 8px 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--t2);
+  background: color-mix(in srgb, var(--g) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--g) 35%, transparent);
 }
 .ap-nd-engbtn {
   font-size: 12px;

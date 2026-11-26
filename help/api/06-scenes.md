@@ -30,6 +30,9 @@
 
 请求体（CreateSceneRequest）：`{scene_id, name, description, scope: "repo"|"user", nodes: [SceneNodeInput], icon}`
 
+> Issue #4041：场景节点可为**显式** `skill_id` 绑定 `user` 档个人技能（`skill` 名按名引用仍拒绝）。
+> 个人技能随场景全仓共享，前端须提示风险；跨仓复制/市场应用会剥离为 `skill_pending`。
+
 | Query | `repo`（可选） |
 | 出参 | `{"ok": true, ...}` |
 | 返回 | 200；400 scope 非法/参数缺失 |
@@ -210,7 +213,7 @@
 
 | Path | `{market_id}` |
 | Query | `repo` |
-| 出参 | `{"ok": true}` |
+| 出参 | `{"ok": true, "scene_id", "credential_required": [...], "cleared_skills": [{node_id, skill, owner}]}`（Issue #4041：模板中的 user 档个人技能被剥离为节点 `skill_pending`，列表回执被剥离节点） |
 | 返回 | 200；400 冲突 |
 
 ---
@@ -247,8 +250,14 @@
 
 | Path | `{scene_id}` |
 | Query | `repo`（可选；Issue #534 缺省按会话上下文解析：显式 `repo` 优先 → `tk_` 绑定仓库 → 请求中间件 repo 上下文，权限校验不放松） |
-| 出参 | `{id, name, nodes[], available_nodes[], valid_targets[], onboarding, scene_type}`（`id`=传入的 scene_id；`nodes`=场景定义全量（含 disabled/unresolvable）；`available_nodes`=可用节点（enabled 且 resolvable）；`valid_targets`=实际可派发目标名（id 或 tag 落在平台白名单内的名字）；`onboarding` 默认 `repo-onboarding`；`scene_type` 默认 `standard`） |
+| 出参 | `{id, name, nodes[], available_nodes[], valid_targets[], onboarding, scene_type}`（`id`=传入的 scene_id；`nodes`=场景定义全量（含 disabled/unresolvable）；`available_nodes`=可用节点（enabled 且 resolvable）；`valid_targets`=实际可派发目标名（id 或 tag 落在平台白名单内的名字）；`onboarding` 默认 `repo-onboarding`；`scene_type` 默认 `standard`；Issue #4041 起每个节点额外含 `resolvable`/`skill_scope`/`skill_owner`/`is_user_skill` 与 `scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason}`） |
 | 返回 | 200；404（报错附「跨仓库场景请附 --repo <owner/repo> 后重试」提示） |
+
+> Issue #4041 技能 scope 口径（单一判官 `scene_skill_scope.evaluate`）：
+> - **显式 `skill_id` 有效 + `scope=user`** → 放行（`resolvable=true`、`is_user_skill=true`、`skill_owner` 可见）。
+>   场景为全仓共享：其他成员触发也会执行该个人技能，技能停用/删除后派发会失败；长期共享请改用仓库级技能。
+> - **仅技能名** → 永不隐式回退 user 档；冲突仍 400 并返回 `rebind_candidates`（保存/`apply_scene`/派发门禁一致）。
+> - 跨仓复制与市场应用：user 档节点一律剥离为 `skill_pending`（保留原名），目标仓不携带他人 `skill_id`。
 
 > Issue #568 两级解析：`tk_` 会话 token 未显式传 `repo` 且仓库作用域未命中该 scene_id 的场景行时，
 > 回落**会话绑定**二级解析（session token → `agent_tasks` → issue 绑定场景，与 a2a handoff
@@ -397,7 +406,9 @@
 |------|------|------|
 | `id` | string | 节点 id |
 | `tag` | string | 标签 |
-| `skill` | string | 技能 |
+| `skill` | string | 技能名 |
+| `skill_id` | int | 权威技能标识（三档同名锁定档位）；0=仅名字（按名解析，永不回退 user 档） |
+| `skill_pending` | string | 跨仓复制/市场应用被剥离的个人技能原名（待目标仓重选） |
 | `mode` | string | emit 等 |
 | `next` | string | 下游节点（done 表示结束） |
 | `handoff` | string | a2a/complete |
