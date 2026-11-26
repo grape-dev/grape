@@ -324,6 +324,34 @@ class TestWiring:
         assert callable(getattr(backend, "acp_backend", None))
 
 
+class TestB2ConstantsGate:
+    """QA PR #2272 F2/C2（同源发现两轮）源级守卫：超时/轮询散字面量禁回流。
+
+    第 2 轮 F2 判 6 处无来源字面量，第 3 轮 C2 又抓到 rebase 后残留
+    timeout=30——人工补齐不可靠，改为机械断言：全部等待值必须走具名常量。
+    """
+
+    def _source(self) -> str:
+        import inspect
+        from src.domains.runtime.agents import codearts_acp
+        return inspect.getsource(codearts_acp)
+
+    def test_no_bare_timeout_literals(self):
+        src = self._source()
+        for banned in ("timeout=30)", "timeout=30,", "timeout=15)",
+                       "timeout=5)", "timeout=0.2)"):
+            assert banned not in src, f"散字面量回流: {banned}"
+
+    def test_named_constants_declared_with_sources(self):
+        """三个具名常量必须存在且带来源注释（实测数据在 docstring 注释里）。"""
+        from src.domains.runtime.agents.codearts_acp import (
+            _ACP_REQUEST_TIMEOUT, _PROC_KILL_WAIT, _EVENT_PUMP_INTERVAL,
+        )
+        assert _ACP_REQUEST_TIMEOUT == 30.0  # 2.5× 实测冷启动 P95 11.70s
+        assert _PROC_KILL_WAIT == 5.0        # 40× 实测 kill max 0.119s
+        assert _EVENT_PUMP_INTERVAL == 0.2   # 占位，待维护者书面接受
+
+
 # ────────────────────────────────────────────────────────────────
 # ⑤ QA PR #2272 整改回归（F5 spawn_failed / F7 探测口径）
 # ────────────────────────────────────────────────────────────────

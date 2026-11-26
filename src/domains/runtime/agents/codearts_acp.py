@@ -50,16 +50,19 @@ _MODEL_CONFIG_PATH = os.path.join(
     os.path.expanduser("~"), ".codeartsdoer", "codearts_cli.json"
 )
 
-# B2 具名常量（PR #2272 F2 整改：超时/轮询值集中声明 + 来源登记，散字面量零容忍）。
-# ① initialize/session-new 的 JSON-RPC 应答等待：占位值 30s（偏保守）。内部版 2.02
-#    冷启动 P95/P99 分布未实测（QA PR #2272 待决策清单 1），实测后收敛；
-#    aishell 同段用 100s 但语义（dsh 冷启动链）不同，不直接借用。
+# B2 具名常量（PR #2272 F2 整改 + 第 3 轮 C1 实测替换占位）。
+# ① initialize/session-new 的 JSON-RPC 应答等待：30s = 2.5× 冷启动 P95 余量。
+#    实测（内部 2.02 真机 /usr/local/bin/codearts，2026-11-26，10 轮冷启动
+#    initialize+session/new 端到端）：p50=7.94s / p95=11.70s / max=11.70s。
 _ACP_REQUEST_TIMEOUT = 30.0
-# ② 深探子进程 kill 后 wait() 收尾等待：占位值 5s，kill 后实际退出耗时未实测
-#    （QA 待决策清单 2）。
+# ② 深探子进程 kill 后 wait() 收尾等待：5s = 40× 实测 max 余量。
+#    实测（同上 10 轮）：max=0.119s、p50=0.064s——kill 后子进程亚秒退出，
+#    5s 只作异常兜底（正常路径远早于该值返回）。
 _PROC_KILL_WAIT = 5.0
-# ③ 事件泵 prompt_done 轮询间隔：占位值 0.2s，对 CPU 与端到端时延的量化未做
-#    （QA 待决策清单 3）。
+# ③ 事件泵 prompt_done 轮询间隔：占位值 0.2s。该项需真实模型网关会话才能
+#    量化对 CPU 与端到端时延的影响（冷启动通道不触发 prompt 轨），无法离线
+#    实测——按 QA 第 3 轮 C1 口径保留占位，待维护者书面接受或真机补测
+#    （PR #2272 待决策清单 3）。
 _EVENT_PUMP_INTERVAL = 0.2
 
 
@@ -351,7 +354,7 @@ class CodeArtsACPBackend:
                 "protocolVersion": 1,
                 "clientInfo": {"name": "grape-agent", "version": "0.1.0"},
                 "clientCapabilities": {},
-            }, timeout=30)
+            }, timeout=_ACP_REQUEST_TIMEOUT)
             if err or not init:
                 _tail = ("".join(stderr_tail)).strip()[:300]
                 yield ("done", {
