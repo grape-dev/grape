@@ -1781,17 +1781,18 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         _evt_seq = int(task.get("event_seq") or 0)
         _now_i = _now()
         _lease = _lease_expires_at(now=_now_i, token_expires_at=int(tok["expires_at"]))
+        # Issue #4361：会话 generation 严格按同事件 MAX+1 单调分配（围栏语义，保持 base 口径）。
+        _gen = next_takeover_generation(repo_key, _evt_seq)
         # Issue #4362：run_id 在 claim（start_takeover）时服务端生成（uuid4，幂等），
-        # 落 agent_tasks.run_id/generation + takeover_sessions.run_id + 执行环境
-        # GRAPE_RUN_ID/GRAPE_GENERATION（build_bundle 内注入）；任何异常不阻断 claim，
-        # 异常时 generation 回退 #4361 的同事件 MAX+1 口径。
+        # 落 agent_tasks.run_id + takeover_sessions.run_id + 执行环境 GRAPE_RUN_ID
+        # （build_bundle 内注入）；agent_tasks.generation 的口径独立于会话 generation，
+        # 任何异常不阻断 claim。
         _run_id = ""
         try:
             from src.domains.runtime.engine.run_identity import ensure_task_run
-            _run_id, _gen = ensure_task_run(task_id)
+            _run_id = ensure_task_run(task_id)[0]
         except Exception as _re:
             log.warning(f"takeover: ensure_task_run failed task={task_id} (ignored): {_re}")
-            _gen = next_takeover_generation(repo_key, _evt_seq)
         try:
             with db_lock:
                 c = db.cursor()
