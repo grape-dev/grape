@@ -178,18 +178,19 @@ jobs:
                             tests/deploy/test_issue_3750_alerts_yml.py
       - name: Migration version / track guard regression (issue #3751 / #2157 / #4262)
         # PR #2198 复审 Required：本单注册式迁移原取 202611250012/202611250013，与基线
-        # webhook-rejects-uuid-pk / payload-guard-uuid-pk 撞号（已改为 202611260006/
-        # 202611260007；002 归 refresh-official-org-scene-template、004 归
-        # issue3819-task-messages-tool-call-id、005 归 #4446 跨单放行审计表），
+        # webhook-rejects-uuid-pk / payload-guard-uuid-pk 撞号（已改为 202611260008/
+        # 202611260009；002 归 refresh-official-org-scene-template、004 归
+        # issue3819-task-messages-tool-call-id、005 归 #4446 跨单放行审计表、
+        # 006 归 #4354 合成阶段回填、007 归 #4219 探活列），
         # 而两条迁移守护套件此前不在任何 CI step 内——撞号只能靠人工
         # 复核发现，同号会被版本台账判「已执行」而永久跳过（#2157/#4262 同形态）。
         # 纳入后 R2 已发布版本稳定 / R3 新号只往后 / 老轨冻结三条不变量在 PR 上可直接复算。
         #
-        # 第八轮复审 Required：基线 tip f22333934 自身仍有三组历史撞号——
+        # 第八轮复审 Required：基线 tip 3a8d9d23 自身仍有三组历史撞号——
         #   202611170031 / 202611170032 / 202611220005（历史并行线遗留）
         # 导致 R1 版本号唯一的三条断言在基线 HEAD 上确定性失败（已用干净 worktree
         # 复跑对照，失败清单与本 PR 工作树逐条一致），与本单
-        # 202611260006/202611260007 无关。为不让新门禁长期红着合入，这里暂时只
+        # 202611260008/202611260009 无关。为不让新门禁长期红着合入，这里暂时只
         # deselect 该三条唯一性断言（其余断言仍全量执行）；基线把上述历史撞号改号后
         # 请删掉下面三个 --deselect，恢复 R1 全量覆盖。
         run: |

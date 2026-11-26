@@ -319,8 +319,8 @@ def verify_table(conn: Any = None) -> None:
 
     target = conn if conn is not None else _migration_conn()
     if not ds._table_present(target.cursor(), TABLE):
-        raise RuntimeError(f"202611260006 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
-    log.info(f"202611260006 post_check 通过：{TABLE} 在位")
+        raise RuntimeError(f"202611260008 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
+    log.info(f"202611260008 post_check 通过：{TABLE} 在位")
 
 
 def ensure_time_index(conn: Any = None) -> bool:
@@ -360,8 +360,8 @@ def verify_time_index(conn: Any = None) -> None:
     target = conn if conn is not None else _migration_conn()
     c = target.cursor()
     if not ds._table_present(c, TABLE):
-        raise RuntimeError(f"202611260007 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
+        raise RuntimeError(f"202611260009 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
     if not ds._index_present(c, TABLE, TIME_INDEX):
         raise RuntimeError(
-            f"202611260007 post_check 未收敛：{TIME_INDEX} 缺失（索引未建成，不盖章，下次启动重试）")
-    log.info(f"202611260007 post_check 通过：{TIME_INDEX} 在位")
+            f"202611260009 post_check 未收敛：{TIME_INDEX} 缺失（索引未建成，不盖章，下次启动重试）")
+    log.info(f"202611260009 post_check 通过：{TIME_INDEX} 在位")
