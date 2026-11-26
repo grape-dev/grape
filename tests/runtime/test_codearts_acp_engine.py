@@ -349,7 +349,52 @@ class TestB2ConstantsGate:
         )
         assert _ACP_REQUEST_TIMEOUT == 30.0  # 2.5× 实测冷启动 P95 11.70s
         assert _PROC_KILL_WAIT == 5.0        # 40× 实测 kill max 0.119s
-        assert _EVENT_PUMP_INTERVAL == 0.2   # 占位，待维护者书面接受
+        assert _EVENT_PUMP_INTERVAL == 0.05   # 同层口径：aishell/hermes/hwcloud 0.05s
+
+
+# ────────────────────────────────────────────────────────────────
+# ⑥ 反能力闸门（PR #2272 过渡：codearts 不与 codearts-acp 双行注册）
+# ────────────────────────────────────────────────────────────────
+
+class TestDiscoverRejectGate:
+    """同一 CLI 双 descriptor 期间的互斥识别（modes 落地后本闸门废除）。
+
+    实证（2026-11-26 本机内部 2.02）：同一 codearts 二进制同时放行 `acp` 与
+    `run`——无闸门时 discover 双行都 installed=True（选择面歧义）。闸门后：
+    acp 放行（内部 2.02）→ 仅 codearts-acp；acp 封禁（公网 26.x）→ 仅 codearts。
+    """
+
+    def _discover(self, monkeypatch, cli_path, acp_capable):
+        from src.domains.runtime.agents import codearts_acp as ca
+        ca.codearts_acp_capable._cache.clear()
+        monkeypatch.setattr("src.domains.runtime.engine.os_adapter.find_cli",
+                            lambda name: cli_path if name == "codearts" else "")
+        monkeypatch.setattr(ca, "codearts_acp_capable",
+                            lambda p: acp_capable)
+        from src.domains.runtime.agents.executor import discover_backends
+        rows = {r["name"]: r for r in discover_backends()}
+        return rows["codearts"], rows["codearts-acp"]
+
+    def test_internal_2x_only_registers_acp_row(self, monkeypatch, tmp_path):
+        """内部 2.02（acp 放行）：codearts 不识别、codearts-acp 出行。"""
+        codearts, codearts_acp = self._discover(
+            monkeypatch, str(tmp_path / "codearts"), acp_capable=True)
+        assert codearts["installed"] is False
+        assert codearts_acp["installed"] is True
+
+    def test_public_26x_only_registers_ndjson_row(self, monkeypatch, tmp_path):
+        """公网 26.x（acp 封禁）：仅 codearts（ndjson）出行。"""
+        codearts, codearts_acp = self._discover(
+            monkeypatch, str(tmp_path / "codearts"), acp_capable=False)
+        assert codearts["installed"] is True
+        assert codearts_acp["installed"] is False
+
+    def test_reject_capability_wired_in_descriptor(self):
+        """descriptor 单源接线：codearts.json 的 reject_capability 必须透传到
+        discover_map（漏配 = 闸门静默失效，drift 面 1 结构自检不拦此字段）。"""
+        from src.domains.runtime.engine.descriptor import get_registry
+        dm = get_registry().discover_map()
+        assert dm["codearts"].get("reject_capability") == "codearts_acp"
 
 
 # ────────────────────────────────────────────────────────────────

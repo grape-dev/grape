@@ -59,11 +59,10 @@ _ACP_REQUEST_TIMEOUT = 30.0
 #    实测（同上 10 轮）：max=0.119s、p50=0.064s——kill 后子进程亚秒退出，
 #    5s 只作异常兜底（正常路径远早于该值返回）。
 _PROC_KILL_WAIT = 5.0
-# ③ 事件泵 prompt_done 轮询间隔：占位值 0.2s。该项需真实模型网关会话才能
-#    量化对 CPU 与端到端时延的影响（冷启动通道不触发 prompt 轨），无法离线
-#    实测——按 QA 第 3 轮 C1 口径保留占位，待维护者书面接受或真机补测
-#    （PR #2272 待决策清单 3）。
-_EVENT_PUMP_INTERVAL = 0.2
+# ③ 事件泵 prompt_done 轮询间隔：0.05s = 同层既有引擎一致口径
+#    （aishell_acp.py:502 / hermes_acp.py:739,2181 / hwcloud_acp.py:588，
+#    QA 第 4 轮 C1' 裁定对齐，不再独立占位）。
+_EVENT_PUMP_INTERVAL = 0.05
 
 
 def _custom_provider_keys() -> str:
