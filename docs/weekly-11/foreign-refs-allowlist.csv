@@ -24,3 +24,4 @@ runtime_credentials,runtime,api,6
 skill,runtime,mgmt,3
 task_messages,runtime,api,2
 user_credentials,mgmt,platform,1
+grape_t_pr_review_dedupe_guard,runtime,api,1
