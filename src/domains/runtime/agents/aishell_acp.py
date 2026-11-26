@@ -44,10 +44,15 @@ from src.domains.runtime.agents.hwcloud_acp import (  # noqa: E402
     _extract_session_id,
     _global_timeout_for,
     _normalize_update_type,
-    _tool_name_from_title,
 )
 # Issue #4346：session/new 失败文案统一带稳定分类标记（服务端据此分流）。
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
+# Issue #3819 审查 Nit：直连 acp_tool_names，不再经 hwcloud_acp 转手 re-export。
+from src.domains.runtime.agents.acp_tool_names import (  # noqa: E402
+    UNKNOWN_TOOL,
+    _tool_name_from_title,
+    resolve_tool_name,
+)
 
 # aishell 默认 trial 路由（无凭据必失败，见模块 docstring ①）
 _TRIAL_MODEL_VALUE = '["aishell","trial"]'
@@ -775,18 +780,34 @@ class _AishellACPClient(_ACPSimpleClient):
             if text:
                 self.on_message("thinking", text)
         elif update_type_norm == "tool_call":
+            tool_call_id = update.get("toolCallId", "")
             title = update.get("title", "")
             name = update.get("name", "")
             raw_input = update.get("rawInput") or update.get("input") or {}
             tool_name = _tool_name_from_title(title) or name
             if tool_name:
-                self.on_message("tool_use", {"tool": tool_name, "input": raw_input})
+                # issue #3819：记住 toolCallId → 工具名，供后续 tool_call_update
+                #（失败/超时场景常只带 toolCallId + status）按 id 取名归因；
+                # 补齐此前缺失的 toolCallId 采集，tool_use 事件带 tool_call_id。
+                self._tool_name_cache.remember(tool_call_id, tool_name)
+                self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
+                                             "tool_call_id": tool_call_id})
         elif update_type_norm == "tool_call_update":
+            tool_call_id = update.get("toolCallId", "")
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
-            tool_name = _tool_name_from_title(title) or title
+            # issue #3819：取名优先级 缓存 → title 解析 → title 原文 → unknown，
+            # 空名恒回落 unknown（与 #976 口径一致），杜绝 "Tool  failed" 双空格。
+            tool_name = resolve_tool_name(self._tool_name_cache.lookup(tool_call_id), title)
             if status in ("completed", "failed"):
-                self.on_message("tool_finish", f"Tool {tool_name} {status}")
+                # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
+                if tool_name != UNKNOWN_TOOL:
+                    self._tool_name_cache.remember(tool_call_id, tool_name)
+                self.on_message("tool_finish", {
+                    "text": f"Tool {tool_name} {status}",
+                    "tool": tool_name,
+                    "tool_call_id": tool_call_id,
+                })
                 output_text = _extract_tool_output(update)
                 if output_text:
                     self.on_message("tool_result", output_text)

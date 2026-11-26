@@ -752,6 +752,15 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 yield ("tool_use", data)
             elif evt_type == "tool_result":
                 yield ("tool_result", _redact_text(data))
+            elif evt_type == "tool_finish":
+                # issue #3819：dict 契约（text/tool/tool_call_id）逐字段脱敏；
+                # 旧 str 路径同样走 _redact_text，两层防线一致（审查 Optional）。
+                if isinstance(data, dict):
+                    data["text"] = _redact_text(data.get("text", ""))
+                    data["tool"] = _redact_text(data.get("tool", ""))
+                else:
+                    data = _redact_text(data)
+                yield ("tool_finish", data)
             elif evt_type == "done":
                 if isinstance(data, dict):
                     data["text"] = _redact_text(data.get("text", ""))
@@ -2516,9 +2525,18 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 elif evt_type == "reasoning":
                     yield ("reasoning", _redact_text(item.get("content", "")))
                 elif evt_type == "tool_use":
-                    yield ("tool_use", {"tool": item.get("tool", ""), "input": item.get("input", {})})
+                    # issue #3819：透传 tool_call_id（acp_wrapper NDJSON 契约）
+                    yield ("tool_use", {"tool": item.get("tool", ""),
+                                        "input": item.get("input", {}),
+                                        "tool_call_id": item.get("tool_call_id", "")})
                 elif evt_type == "tool_finish":
-                    yield ("tool_finish", _redact_text(item.get("content", "")))
+                    # issue #3819：str → dict 契约（text/tool/tool_call_id），与
+                    # 三适配器 tool_finish 事件一致，供日志/前端按 id 关联 tool_use。
+                    yield ("tool_finish", {
+                        "text": _redact_text(item.get("content", "")),
+                        "tool": item.get("tool", ""),
+                        "tool_call_id": item.get("tool_call_id", ""),
+                    })
                 elif evt_type == "tool_result":
                     yield ("tool_result", _redact_text(item.get("content", "")))
                 elif evt_type == "error":

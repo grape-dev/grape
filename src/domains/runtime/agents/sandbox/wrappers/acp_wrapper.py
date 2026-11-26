@@ -41,12 +41,14 @@ def emit_reasoning(content: str):
     if content:
         emit({"type": "reasoning", "content": content})
 
-def emit_tool_use(tool: str, input_data):
-    emit({"type": "tool_use", "tool": tool, "input": input_data or {}})
+def emit_tool_use(tool: str, input_data, tool_call_id: str = ""):
+    emit({"type": "tool_use", "tool": tool, "input": input_data or {},
+          "tool_call_id": tool_call_id})
 
-def emit_tool_finish(content: str):
+def emit_tool_finish(content: str, tool: str = "", tool_call_id: str = ""):
     if content:
-        emit({"type": "tool_finish", "content": content})
+        emit({"type": "tool_finish", "content": content, "tool": tool,
+              "tool_call_id": tool_call_id})
 
 def emit_tool_result(content: str):
     if content:
@@ -130,6 +132,23 @@ class ACPWrapper:
         self._text_buf = []
         self._think_buf = []
         self._BUF_MAX = 200
+        # issue #3819：执行实例作用域 toolCallId → 工具名缓存（tool_call 记忆、
+        # tool_call_update 缺 title 时按 id 取名）；wrapper 每次执行新建，进程
+        # 退出即清理。本脚本在沙箱内独立运行（零 src 依赖），与
+        # src/domains/runtime/agents/acp_tool_names.py 保持同一取名口径。
+        # 容量上限与 ACPToolNameCache._CACHE_MAX(4096) 对齐，超限淘汰最旧一条。
+        self._tool_name_cache: dict = {}
+        self._TOOL_NAME_CACHE_MAX = 4096
+
+    def _remember_tool_name(self, tool_call_id, tool_name) -> None:
+        """toolCallId → 工具名（strip 口径与 ACPToolNameCache 一致；unknown 不落缓存）。"""
+        key = str(tool_call_id or "").strip()
+        val = str(tool_name or "").strip()
+        if not key or not val or val == "unknown":
+            return
+        if key not in self._tool_name_cache and len(self._tool_name_cache) >= self._TOOL_NAME_CACHE_MAX:
+            self._tool_name_cache.pop(next(iter(self._tool_name_cache)), None)
+        self._tool_name_cache[key] = val
 
     def _next(self):
         with self._lock:
@@ -299,14 +318,25 @@ class ACPWrapper:
             title = update.get("title", "")
             raw_input = update.get("rawInput") or update.get("input") or update.get("parameters") or {}
             tool_name = _tool_name_from_title(title) or name
+            # issue #3819：记住 toolCallId → 工具名，供后续 tool_call_update
+            #（失败/超时场景常只带 toolCallId + status）按 id 取名归因。
+            self._remember_tool_name(tool_call_id, tool_name)
             if tool_name:
-                emit_tool_use(tool_name, raw_input)
+                emit_tool_use(tool_name, raw_input, tool_call_id)
         elif update_type_norm == "tool_call_update":
+            tool_call_id = update.get("toolCallId", "")
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
-            tool_name = _tool_name_from_title(title) or title
+            # issue #3819：取名优先级 缓存 → title 解析 → title 原文 → unknown，
+            # 空名恒回落 unknown，杜绝 "Tool  failed" 双空格。
+            tool_name = (self._tool_name_cache.get(tool_call_id, "")
+                         or _tool_name_from_title(title)
+                         or (title if title and str(title).strip() else "")
+                         or "unknown")
             if status in ("completed", "failed"):
-                emit_tool_finish(f"Tool {tool_name} {status}")
+                # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
+                self._remember_tool_name(tool_call_id, tool_name)
+                emit_tool_finish(f"Tool {tool_name} {status}", tool_name, tool_call_id)
                 output = update.get("rawOutput") or update.get("output")
                 if output:
                     output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]

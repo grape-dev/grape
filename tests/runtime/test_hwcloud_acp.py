@@ -93,12 +93,14 @@ class TestNotificationParsing:
     def test_tool_call_maps_to_tool_use(self):
         client, messages, _ = _make_client()
         client.handle_line(UPDATE_TOOL_CALL)
-        assert messages == [("tool_use", {"tool": "terminal", "input": {"command": "ls"}})]
+        assert messages == [("tool_use", {"tool": "terminal", "input": {"command": "ls"},
+                                          "tool_call_id": "t1"})]
 
     def test_tool_call_update_completed_maps_to_finish_and_result(self):
         client, messages, _ = _make_client()
         client.handle_line(UPDATE_TOOL_DONE)
-        assert ("tool_finish", "Tool terminal completed") in messages
+        assert ("tool_finish", {"text": "Tool terminal completed", "tool": "terminal",
+                                "tool_call_id": ""}) in messages
         assert ("tool_result", "file.txt") in messages
 
     def test_noise_updates_are_ignored(self):

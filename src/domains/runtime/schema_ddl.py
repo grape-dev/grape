@@ -368,6 +368,8 @@ CREATE TABLE IF NOT EXISTS task_messages (
     content    MEDIUMTEXT DEFAULT '',         -- text/reasoning/error 内容
     input_json MEDIUMTEXT DEFAULT '',         -- tool_use 入参 JSON(服务端已脱敏)
     output     TEXT DEFAULT '',         -- tool_result 输出(worker 截断 8192)
+    -- tool_use/tool_finish 的 ACP toolCallId（Issue #3819；存量库由 202611260002 补列）
+    tool_call_id VARCHAR(128) DEFAULT '',
     created_at TEXT DEFAULT (datetime('now')),
     -- agent|user：谁产生这条消息（202611160001 引入，同步进基表 DDL）
     actor      VARCHAR(128) NOT NULL DEFAULT 'agent',

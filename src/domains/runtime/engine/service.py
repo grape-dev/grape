@@ -4538,7 +4538,7 @@ def report_messages(task_id, messages, seq_start: int | None = None) -> dict | N
                 for _off, m in enumerate(_persistable):
                     _t = m.get("type", "log")
                     _d = m.get("data")
-                    tool, content, input_json, output = _normalize_message(_t, _d)
+                    tool, content, input_json, output, tool_call_id = _normalize_message(_t, _d)
                     # created_at 显式写 UTC ISO（时间本地化：MySQL 表默认 now() 为 CST 无时区，
                     # 双后端存储语义统一，读时 normalize_event_time 幂等）
                     _now = datetime.now(timezone.utc).isoformat()
@@ -4550,16 +4550,16 @@ def report_messages(task_id, messages, seq_start: int | None = None) -> dict | N
                                 # 路由层已 peek 预留批次起点：沿用显式 seq（撞号时重新分配）
                                 seq = _reserved + _off
                                 c.execute(
-                                    "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                                    (task_id, seq, _t, tool, content, input_json, output, _now))
+                                    "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, tool_call_id, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (task_id, seq, _t, tool, content, input_json, output, tool_call_id, _now))
                             else:
                                 # Issue #4366：单语句原子分配 seq（INSERT ... SELECT MAX+1），
                                 # 不持全局锁也能保证跨主控不撞号；UNIQUE(task_id, seq) 兜底重试。
                                 c.execute(
-                                    "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, created_at) "
-                                    "SELECT ?, COALESCE(MAX(seq),0)+1, ?, ?, ?, ?, ?, ? "
+                                    "INSERT INTO task_messages (task_id, seq, type, tool, content, input_json, output, tool_call_id, created_at) "
+                                    "SELECT ?, COALESCE(MAX(seq),0)+1, ?, ?, ?, ?, ?, ?, ? "
                                     "FROM task_messages WHERE task_id=?",
-                                    (task_id, _t, tool, content, input_json, output, _now, task_id))
+                                    (task_id, _t, tool, content, input_json, output, tool_call_id, _now, task_id))
                                 _rid = getattr(c, "lastrowid", None)
                                 if _rid:
                                     _sr = c.execute(
@@ -4612,15 +4612,18 @@ def report_messages(task_id, messages, seq_start: int | None = None) -> dict | N
     return _receipt
 
 
-def _normalize_message(_t: str, _d) -> tuple[str, str, str, str]:
-    """worker 消息 → (tool, content, input_json, output) 规范化。
+def _normalize_message(_t: str, _d) -> tuple[str, str, str, str, str]:
+    """worker 消息 → (tool, content, input_json, output, tool_call_id) 规范化。
 
-    - tool_use: data 为 dict {tool, input}（input 可能已是 JSON 字符串或 dict）
+    - tool_use: data 为 dict {tool, input, tool_call_id}（input 可能已是 JSON 字符串或 dict）
+    - tool_finish: data 为 dict {text, tool, tool_call_id}
     - text/reasoning/step_*: data 为 str 或 {text/content}
     - output 列保留给未来 tool_result（worker 端暂未上报 tool_result 结构化输出）
+    - tool_call_id（Issue #3819）：ACP toolCallId，实时 SSE 与持久化回源统一透传。
     """
     if isinstance(_d, dict):
         tool = str(_d.get("tool") or "")
+        tool_call_id = str(_d.get("tool_call_id") or "")
         if _t == "tool_use":
             inp = _d.get("input") or {}
             if isinstance(inp, str):
@@ -4631,23 +4634,25 @@ def _normalize_message(_t: str, _d) -> tuple[str, str, str, str]:
                     input_json = json.dumps({"raw": inp}, ensure_ascii=False)
             else:
                 input_json = json.dumps(inp, ensure_ascii=False)
-            return tool, "", input_json, ""
+            return tool, "", input_json, "", tool_call_id
         content = str(_d.get("text") or _d.get("content") or "")
-        return tool, content, "", ""
-    return "", str(_d or ""), "", ""
+        return tool, content, "", "", tool_call_id
+    return "", str(_d or ""), "", "", ""
 
 
 def list_task_messages(task_id, since: int = 0, limit: int = 5000) -> list[dict]:
     """按 seq 增量拉取 task_messages（SSE 断线/新开页补数据用）。
 
-    返回 [{seq, type, tool, content, input, output, created_at}]，input 为解析后的 dict。
+    返回 [{seq, type, tool, content, input, output, tool_call_id, created_at}]，
+    input 为解析后的 dict。tool_call_id 供前端把 tool_use 与 tool_finish 按 id join
+    （Issue #3819：实时 fanout 与持久化回源同字段）。
     """
     import json as _json
     try:
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
-                "SELECT seq, type, tool, content, input_json, output, created_at FROM task_messages "
+                "SELECT seq, type, tool, content, input_json, output, tool_call_id, created_at FROM task_messages "
                 "WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
                 (task_id, since, limit))
             rows = c.fetchall()
@@ -4663,7 +4668,8 @@ def list_task_messages(task_id, since: int = 0, limit: int = 5000) -> list[dict]
             pass
         out.append({"seq": r[0], "type": r[1], "tool": r[2] or "",
                     "content": r[3] or "", "input": inp, "output": r[5] or "",
-                    "created_at": normalize_event_time(r[6] or "")})
+                    "tool_call_id": (r[6] if len(r) > 6 else "") or "",
+                    "created_at": normalize_event_time(r[7] if len(r) > 7 else "")})
     return out
 
 
@@ -4674,14 +4680,15 @@ def list_task_messages_recent(task_id, limit: int = 200) -> list[dict]:
     本函数先按 seq DESC 取尾部再反转，用于「接管」这类只关心当前进展的场景 ——
     否则长任务的接管上下文会停在几小时前的任务开头。
 
-    返回 [{seq, type, tool, content, input, output, created_at}]，input 为解析后的 dict。
+    返回 [{seq, type, tool, content, input, output, tool_call_id, created_at}]，
+    input 为解析后的 dict（tool_call_id 口径同 list_task_messages，Issue #3819）。
     """
     import json as _json
     try:
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
-                "SELECT seq, type, tool, content, input_json, output, created_at FROM task_messages "
+                "SELECT seq, type, tool, content, input_json, output, tool_call_id, created_at FROM task_messages "
                 "WHERE task_id=? ORDER BY seq DESC LIMIT ?",
                 (task_id, limit))
             rows = list(reversed(c.fetchall()))
@@ -4697,7 +4704,8 @@ def list_task_messages_recent(task_id, limit: int = 200) -> list[dict]:
             pass
         out.append({"seq": r[0], "type": r[1], "tool": r[2] or "",
                     "content": r[3] or "", "input": inp, "output": r[5] or "",
-                    "created_at": normalize_event_time(r[6] or "")})
+                    "tool_call_id": (r[6] if len(r) > 6 else "") or "",
+                    "created_at": normalize_event_time(r[7] if len(r) > 7 else "")})
     return out
 
 

@@ -32,6 +32,12 @@ import threading
 import time
 
 from src.kernel.config import log
+from src.domains.runtime.agents.acp_tool_names import (  # noqa: F401
+    UNKNOWN_TOOL,
+    ACPToolNameCache,
+    _tool_name_from_title,
+    resolve_tool_name,
+)
 from src.domains.runtime.agents.sandbox.backends.api import (
     TransportTimeout, TransportClosed, ACPTransport,
 )
@@ -110,20 +116,8 @@ def _normalize_update_type(t: str) -> str:
     return _UPDATE_TYPE_MAP.get(key, "")
 
 
-def _tool_name_from_title(title: str) -> str:
-    if not title:
-        return ""
-    # tool title 格式: "terminal" / "write_file" / "read_file" 等
-    # 或 "💻 $ command" / "✅ Tool N" 等
-    title = title.strip()
-    if title.startswith("💻") or title.startswith("$ "):
-        return "terminal"
-    if title.startswith("✅"):
-        return ""
-    # 直接就是 tool name
-    if title.replace("_", "").replace("-", "").isalnum():
-        return title
-    return title
+# issue #3819：tool title → 工具名解析收敛到 acp_tool_names（唯一实现，模块顶部 import），
+# 本模块 re-export 该名字，供 hermes/hwcloud 薄子类的旧 import 路径继续可用。
 
 
 class _ACPSimpleClient:
@@ -160,6 +154,10 @@ class _ACPSimpleClient:
         self._pending_errors: dict[int, str] = {}
         self._prompt_req_id: int = 0  # session/prompt 的 req_id（只有它才触发 prompt_done）
         self._lock = threading.Lock()
+        # issue #3819：任务实例作用域 toolCallId → 工具名缓存（tool_call 记忆、
+        # tool_call_update 缺 title 时按 id 取名）；client 每次执行新建，实例
+        # 销毁即清理，不跨任务串名。
+        self._tool_name_cache = ACPToolNameCache()
         # reader 线程生命周期管理（transport 模式用）
         self._reader_thread: threading.Thread | None = None
         self._running = False
@@ -472,13 +470,29 @@ class _ACPSimpleClient:
             if text:
                 self.on_message("thinking", text)
         elif update_type_norm == "tool_call":
+            # issue #3819：记住 toolCallId → 工具名，供后续 tool_call_update
+            #（失败/超时场景常只带 toolCallId + status）按 id 取名归因。
+            _tid = update.get("toolCallId", "")
+            _name = _tool_name_from_title(update.get("title", "")) or update.get("name", "")
+            if _name:
+                self._tool_name_cache.remember(_tid, _name)
             self._process_tool_call(update)
         elif update_type_norm == "tool_call_update":
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
-            tool_name = _tool_name_from_title(title) or title
+            tool_call_id = update.get("toolCallId", "")
+            # issue #3819：取名优先级 缓存 → title 解析 → title 原文 → unknown，
+            # 空名恒回落 unknown（与 #976 口径一致），杜绝 "Tool  failed" 双空格。
+            tool_name = resolve_tool_name(self._tool_name_cache.lookup(tool_call_id), title)
             if status in ("completed", "failed"):
-                self.on_message("tool_finish", f"Tool {tool_name} {status}")
+                # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
+                if tool_name != UNKNOWN_TOOL:
+                    self._tool_name_cache.remember(tool_call_id, tool_name)
+                self.on_message("tool_finish", {
+                    "text": f"Tool {tool_name} {status}",
+                    "tool": tool_name,
+                    "tool_call_id": tool_call_id,
+                })
                 # 提取 output
                 output = update.get("rawOutput") or update.get("output")
                 if output:
@@ -507,7 +521,9 @@ class _ACPSimpleClient:
         raw_input = update.get("rawInput") or update.get("input") or update.get("parameters") or {}
         tool_name = _tool_name_from_title(title) or name
         if tool_name:
-            self.on_message("tool_use", {"tool": tool_name, "input": raw_input})
+            # issue #3819：tool_use 透传 tool_call_id，供前端/日志按 id 关联 tool_finish。
+            self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
+                                         "tool_call_id": tool_call_id})
 
     def _process_extra_update(self, update_type_norm: str, update: dict):
         """引擎私有 update 类型 hook。默认丢弃（各引擎现网对未知类型即丢弃）。"""

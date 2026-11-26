@@ -214,7 +214,7 @@ class HermesACPBackend:
         - ("text", str)
         - ("reasoning", str)
         - ("tool_use", {"tool": str, "input": dict})
-        - ("tool_finish", str)
+        - ("tool_finish", {"text": str, "tool": str, "tool_call_id": str})
         - ("tool_result", str)
         - ("step_finish", str)
         - ("usage", dict)   # issue #727：PromptResponse result.usage 直报（LLM 用量采集）

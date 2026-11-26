@@ -13127,3 +13127,28 @@ register_migration(
     fn=_fn_release_guard_audit_table,
     post_check=_postcheck_release_guard_audit_table,
 )
+
+
+# ===== Issue #3819：task_messages.tool_call_id 补列 =====
+# tool_use/tool_finish 的 ACP toolCallId 此前只在实时 SSE fanout 透传，task_messages
+# 无该列 → 页面刷新/断线重连的 SSE 存量补发、跨 master DB 尾随与 GET /messages 回源
+# 都拿不到 id。新装库由 runtime/schema_ddl._TASK_MESSAGES_DDL 直接带列；存量库靠本条
+# 登记式迁移补列（legacy 轨道已盖 stamp，不会执行）。
+# 版本号 202611260002：基线 arch-weekly-11-ljt 已占用 202611250001..015（含 #4262 的
+# autopilot 状态列默认值 007、技能分类补种 008、session 熔断列 009、两张新台账
+# webhook_rejects / payload_guard 的 UUID 主键顺延到 012/013，以及 #4445 的
+# tmp-janitor 指标列 014、#4374 的节点磁盘容量列 015）与 202611260001（#4446 跨单
+# 放行审计表），本迁移继续顺延取 002。同号异名会让台账按 version 判「已执行」永久
+# 跳过（PR #2157 复审 C1；tests/api/test_migration_track_guard.py 撞号门禁红）。
+from src.domains.runtime.migrations.task_messages_tool_call_id import (  # noqa: E402
+    add_task_messages_tool_call_id as _fn_task_messages_tool_call_id,
+    verify_task_messages_tool_call_id as _post_task_messages_tool_call_id,
+)
+register_migration(
+    version="202611260002",
+    name="issue3819-task-messages-tool-call-id",
+    kind="safe",
+    fn=_fn_task_messages_tool_call_id,
+    domains=("runtime",),
+    post_check=_post_task_messages_tool_call_id,
+)

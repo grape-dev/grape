@@ -271,6 +271,18 @@ def _record_autopilot_payload_rejection(seq, repo_key: str, prompt: str) -> None
         log.warning(f"Exec agent: record payload rejection skipped: {_e}")
 
 
+def _archive_log_message(data) -> str:
+    """执行事件 → agent_logs 归档文案（Issue #3819）。
+
+    tool_finish 改 dict 契约（text/tool/tool_call_id）后，归档侧取 text 保持
+    「tool_finish: Tool X failed」文案可 grep，避免详情页「处理记录」显示 dict repr；
+    非 dict / 无 text 的事件沿用 str(data)。
+    """
+    if isinstance(data, dict) and data.get("text"):
+        return str(data.get("text"))
+    return str(data)
+
+
 def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                          backend: str, skill_name: str, evt: dict, runtime_id: int = 0,
                          task_id: str = ""):
@@ -756,8 +768,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             env_extra=env_extra,
             repo_key=repo_key,
         ):
-            # 写库兜底脱敏：即使上游 executor 已脱敏，此处再防御一次（agent 可能在 text/result 复述 token）
-            _msg = str(data)[:500]
+            # 写库兜底脱敏：即使上游 executor 已脱敏，此处再防御一次（agent 可能在 text/result 复述 token）。
+            # issue #3819：tool_finish 改 dict 契约后，归档侧取 text 保持「Tool X failed」文案可 grep，
+            # 避免详情页「处理记录」显示 dict repr（_archive_log_message 单测覆盖）。
+            _msg = _archive_log_message(data)[:500]
             # R20.25.2: 脱敏覆盖所有注入的 token 值（repo_gitcode_token + user_token）
             if repo_gitcode_token:
                 _msg = _msg.replace(repo_gitcode_token, "[REDACTED]")
@@ -858,6 +872,11 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             elif evt_type == "tool_use":
                 tool_uses.append(data if isinstance(data, dict) else {})
                 log.info(f"[agent {agent_type}|repo:{repo_name}] TOOL: {str(data)[:160]}")
+            elif evt_type == "tool_finish":
+                # issue #3819：tool_finish data 为 dict（text/tool/tool_call_id），
+                # 日志保持 "tool_finish: Tool X failed" 文案可 grep（不打印 dict repr）。
+                _tf_text = data.get("text", "") if isinstance(data, dict) else data
+                log.info(f"[agent {agent_type}|repo:{repo_name}] {evt_type}: {str(_tf_text)[:160]}")
             elif evt_type == "text":
                 log.info(f"[agent {agent_type}|repo:{repo_name}] TEXT: {str(data)[:160]}")
             elif evt_type == "reasoning":

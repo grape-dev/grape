@@ -190,7 +190,7 @@ class HwcloudACPBackend:
         - ("text", str)
         - ("reasoning", str)
         - ("tool_use", {"tool": str, "input": dict})
-        - ("tool_finish", str)
+        - ("tool_finish", {"text": str, "tool": str, "tool_call_id": str})
         - ("tool_result", str)
         - ("step_finish", str)
         - ("done", {"exit_code": int, "text": str, "oc_session_id": str, "errors": list, "stderr": str})
