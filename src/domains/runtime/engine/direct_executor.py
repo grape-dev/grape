@@ -335,6 +335,13 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     ws = get_agent_workdir(repo_key, agent_type, issue_id, _pr_num)
     os.makedirs(ws, exist_ok=True)
 
+    # Issue #3441 说明：direct 路径不做 workdir-Issue 一致性启动校验。
+    # 此处 ws 即由本任务 issue_id 经 get_agent_workdir（与校验器同源）派生，
+    # 「校验 ws 与 issue_id 一致」恒真（失败分支不可达）；
+    # 真正存在错配风险的入口是 worker 派发（cwd 来自外部 DB 派发记录），
+    # 已由 dependency_check 第 6 项 fail-fast 硬拦截统一把关。
+    # 此前此处的自校验块已按 QA 审查意见移除（不可达防御 + 无测试覆盖）。
+
     # 读取上次的 oc_session_id（用于延续对话上下文）——Issue 级执行会话优先，回退 repo 级
     # 注意：有关联 Issue 时只用该 Issue 自己的会话（每 Issue 独立 session，见 vod-agent-hang-rootcause-fix.md 方案 A）；
     #       repo 级 session 仅用于无关联 Issue（push/#0）。
@@ -462,12 +469,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         # Issue #1858：direct 执行同样注入三面基址（与 enqueue/重派/worker 同源）。
         **resolve_task_server_env(runtime_id),
     }
-    # Issue #94（weekly-09）的「exec_account 带平台前缀全名，naive split 会得到
-    # gitcode:<owner>」问题已由上面的 derive_repo_identity 统一覆盖（它与入队
-    # 484/2829/3134 同一入口、同样剥 provider 前缀）。**不要**再在此处用
-    # split_owner_repo 二次拆分覆盖 REPO_OWNER/REPO_NAME——那会把触发人账号
-    # （exec_account）当成仓库 owner（Issue #1660 回归，反馈 2874）；该覆盖块由
-    # #2157 合并基线时带入，已按 #1660 口径删除。
+    # Issue #4363（承接 #1660）：仓库身份只认 derive_repo_identity 同源派生结果，
+    # **不得**再用 exec_account（触发人账号或带前缀全名）二次 split 覆盖——exec_account
+    # 是个人登录名（无 `/`）时 split 得 owner=<触发人>、name=""，正是「REPO_OWNER 有值、
+    # REPO_NAME 为空」的派发侧根因。Issue #94 的前缀剥离已由 derive 的 from_repo_key 统一处理。
     # Issue #4087：任务终态带 repo_identity_source（invoked/fallback）让「回退过一次」可见。
     from src.kernel.repo_key import repo_identity_source as _identity_source_env
     env_extra["REPO_IDENTITY_SOURCE"] = _identity_source_env(repository, repo_key)

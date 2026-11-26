@@ -87,6 +87,55 @@ def _is_read_only_statement(sql: str) -> bool:
     return tok in _READ_ONLY_LEADING
 
 
+# Issue #4022：issue.status 专用写代判定——只有真正影响快照所含 status 的
+# 语句才推进计数，events/agent_tasks 等高频写不会让列表状态快照失效。
+# 注意：Cursor.execute 在执行前已经过 `qualify_sql`，schema 模式下 `issue` 会被
+# 改写为 `grape_runtime.issue`（MySQL）或 `rt_issue`（SQLite 前缀）。因此判定不能
+# 直接匹配裸表名，必须先取 SQL 中的目标表标识并归一为逻辑名再比较。
+_WRITE_TARGET_RE = r"(?P<table>[^\s(,;]+)"
+_ISSUE_ROW_WRITE_RE = re.compile(
+    r"^(?:INSERT\s+(?:IGNORE\s+|OR\s+\w+\s+)?INTO|REPLACE\s+INTO|DELETE\s+FROM)\s+"
+    + _WRITE_TARGET_RE,
+    re.IGNORECASE)
+_ISSUE_UPDATE_RE = re.compile(
+    r"^UPDATE\s+" + _WRITE_TARGET_RE, re.IGNORECASE)
+_ISSUE_STATUS_SET_RE = re.compile(r"\bstatus\s*=", re.IGNORECASE)
+_SCHEMA_TABLE_PREFIXES = ("rt_", "mgmt_", "ins_")
+
+
+def _logical_table_name(token: str) -> str:
+    """把带引号/schema 限定/分 Schema 前缀的表标识归一为逻辑表名。
+
+    `grape_runtime.issue` / `` `grape_runtime`.`issue` `` / `rt_issue` / `issue`
+    都归一为 `issue`；`issue_state`、`rt_issue_state` 归一为 `issue_state`，不会
+    与 `issue` 混淆（前缀只在词首且整段剥离后精确比较）。
+    """
+    name = (token or "").strip()
+    if not name:
+        return ""
+    if "." in name:
+        name = name.rsplit(".", 1)[-1]
+    name = name.strip().strip("`\"[]").strip().lower()
+    for _prefix in _SCHEMA_TABLE_PREFIXES:
+        if name.startswith(_prefix):
+            return name[len(_prefix):]
+    return name
+
+
+def _is_issue_status_write(sql: str) -> bool:
+    """判断写语句是否改变 issue 行的 status（含增删行：行存在性也影响快照）。"""
+    head = _strip_sql_leading_noise(sql)
+    if not head:
+        return False
+    m = _ISSUE_ROW_WRITE_RE.match(head)
+    if m and _logical_table_name(m.group("table")) == "issue":
+        return True
+    m = _ISSUE_UPDATE_RE.match(head)
+    if m and _logical_table_name(m.group("table")) == "issue":
+        return bool(_ISSUE_STATUS_SET_RE.search(head))
+    return False
+
+
 def release_all_thread_connections() -> int:
     """把**当前线程**在每个库实例上借的池连接都还回池，返回归还条数。"""
     n = 0
@@ -874,6 +923,21 @@ class MySQLCompatCursor:
         self.description = cur.description
         self._rows = None
         self._idx = 0
+        # Issue #4022：sqlite3.Connection.total_changes 等价物——写语句（按行数）累加
+        # 连接级写代计数，供读侧「状态快照 + 写代校验」判定快照是否仍新鲜。
+        # 计数器在执行点累加（与 sqlite 一致，不依赖 commit），只增不减。
+        if not _is_read_only_statement(t):
+            try:
+                self._conn._bump_total_changes(max(int(getattr(cur, "rowcount", 0) or 0), 1))
+            except Exception:
+                pass
+            # Issue #4022 QA Standards-1：另记 issue.status 专用写代，供列表状态快照
+            # 判定是否仍新鲜（events/agent_tasks 等无关写不再误判过期）。
+            try:
+                if _is_issue_status_write(t):
+                    self._conn._bump_issue_status_write()
+            except Exception:
+                pass
         return self
 
     def executemany(self, sql: str, seq_of_params):
@@ -941,8 +1005,44 @@ class MySQLCompatDB:
         self._local = threading.local()
         self._lock = threading.RLock()  # 兼容层内部兜底锁
         self._pool = None  # PooledDB instance (lazy init)
+        self._total_changes = 0  # sqlite3 total_changes 等价写代计数（Issue #4022）
+        # Issue #4022 QA Standards-1：issue.status 专用写代（只统计影响 issue 行
+        # status 的写，events/agent_tasks 高频写不推进），避免列表状态快照被无关写刷爆。
+        self._issue_status_write_gen = 0
         self._pool_disabled = os.environ.get("DB_POOL_DISABLED", "").lower() in ("1", "true", "yes")
         _DB_INSTANCES.add(self)
+
+    def _bump_total_changes(self, n: int):
+        """累加写代计数（cursor 执行写语句时调用；跨池连接共享同一计数器）。"""
+        with self._lock:
+            self._total_changes += max(int(n or 0), 0)
+
+    def _bump_issue_status_write(self):
+        """推进 issue.status 专用写代（Issue #4022；仅影响 issue 行 status 的写调用）。"""
+        with self._lock:
+            self._issue_status_write_gen += 1
+
+    @property
+    def issue_status_write_generation(self) -> int:
+        """issue.status 专用写代（Issue #4022 QA Standards-1/-2）。
+
+        与 `total_changes` 不同：只有 INSERT/REPLACE/DELETE issue 行或 SET status 的
+        UPDATE 才推进，events/agent_tasks 等高频写不会让列表状态快照失效。读侧
+        （routes/issues.py `_issue_status_by_ids`）优先用它判定快照新鲜度。
+        """
+        with self._lock:
+            return self._issue_status_write_gen
+
+    @property
+    def total_changes(self) -> int:
+        """sqlite3.Connection.total_changes 兼容属性（Issue #4022）。
+
+        自连接建立以来的累计写行数：任何写语句都会使其变化——读侧状态快照
+        （routes/issues.py `_issue_status_by_ids`）用它判定「自上次快照以来是否
+        有写入」，写后即读不因 TTL 削弱；语义与 sqlite（执行点计数）一致。
+        """
+        with self._lock:
+            return self._total_changes
 
     def _ensure_pool(self):
         """Lazy-init the connection pool (called once on first use)."""

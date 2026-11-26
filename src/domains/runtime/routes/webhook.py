@@ -20,6 +20,7 @@ from src.api.pipeline_constants import (
 # Issue #3758：模块级导入 = 符号缺失时进程启动即失败（fail-fast）；
 # 不再在请求内 import 后被 except Exception 吞成静默 WARNING（#1841 失效根因）。
 from src.domains.runtime.engine.repogit import resolve_work_branch
+from src.api.scene_targets import REASON_NOT_IN_SCENE  # Issue #3582 复审：409 skipped/conflict_reason 同源常量
 
 router = APIRouter(tags=["webhook"])
 
@@ -1516,19 +1517,32 @@ def _node_id(node) -> str:
 
 
 def _scene_node_check(repo_key: str, issue_number, agent_name: str) -> dict:
-    """目标 agent 是否在当前 Issue 场景的 pipeline nodes 内（nodes=单一事实源）。
+    """目标 agent 是否在当前 Issue 场景的有效派发目标内（单一数据源）。
 
-    Issue #568: 节点来源统一走 `get_pipeline_config`（与 `scenes detail` 同源：
-    DB 项目场景行 → 市场官方模板 → pipelines.json → default，含进程级缓存），
-    保证「同一 token + 同一 scene_id」在 scenes detail 与 a2a handoff 两路
-    返回一致节点集合（修复 404 vs 409 nodes 口径分歧）。
+    Issue #568: 节点来源统一走 `get_pipeline_config`（与 `scenes detail` 同源）。
+    Issue #3582: 解析收敛到 `scene_targets.resolve_scene_targets`——与
+    `scenes detail` 同一解析函数、同一过滤口径（enabled + resolvable），
+    保证「scenes detail 清单内的合法节点」handoff 均放行；禁用/技能不可
+    解析节点不出现在有效目标集合（两处同步生效）。
+    Issue #3582 复审（#202444109）：valid_targets 仅含实际可投递角色
+    （id 或 tag 中落在 DISPATCHABLE_AGENTS 白名单的名字），conflict_reason
+    由 resolver 直接产出（常量单一来源），此处仅投影。
+    Issue #3582 QA 复审回归（#955/#2118，阻塞项修复）：组织/存量场景
+    `id=org_*/tag=issue|coding|qa` 节点按 tag 产出目标——A2A 以 tag 交办
+    issue/coding/qa 不再被误判 not_in_scene；同时**恢复基线兼容的
+    `node` 键与 id 直达别名**（`node_matches_agent_role` 口径）：可用节点
+    的 id（如 org_dispatch）仍可命中（基线 `test_scene_node_check_matches_org_tag`
+    依赖该语义），展示用 tag（非白名单）依旧不可命中。
     解析优先级：issue 绑定场景（get_issue_scene，与 GRAPE_SCENE_ID 注入同源）
     → 空时回退 default。
-    Issue #2118：节点匹配按 id 或 tag（node_matches_agent_role），组织场景
-    id=org_* / tag=issue|coding|qa 时 A2A 以 tag 交办不应被误判 not_in_scene。
-    返回 {"scene_id", "nodes", "in_scene", "node"}。
+    返回 {"scene_id", "nodes", "in_scene", "node", "valid_targets",
+    "conflict_reason"}。
     """
-    from src.api.pipeline_config import get_pipeline_config
+    from src.api.scene_targets import (
+        empty_scene_targets,
+        node_dispatch_names,
+        resolve_scene_targets,
+    )
     from src.api.session_store import get_issue_scene
     _scene_id = "default"
     try:
@@ -1537,20 +1551,33 @@ def _scene_node_check(repo_key: str, issue_number, agent_name: str) -> dict:
     except Exception:
         _scene_id = "default"
     try:
-        _cfg = get_pipeline_config(_scene_id, repo_key=repo_key)
-        nodes = (_cfg or {}).get("nodes") or []
+        _res = resolve_scene_targets(_scene_id, repo_key=repo_key)
     except Exception:
-        nodes = []
-    from src.domains.runtime.engine.engine_select import node_matches_agent_role
-    _matched = next(
-        (n for n in nodes if isinstance(n, dict) and node_matches_agent_role(n, agent_name)),
+        # 解析异常的空集合复用 resolver 空结果（键结构单一来源，不再散落字面量）
+        _res = empty_scene_targets(_scene_id)
+    nodes = (_res.get("cfg") or {}).get("nodes") or []
+    valid_targets = list(_res.get("valid_targets") or [])
+    available_nodes = _res.get("available_nodes") or []
+    target = str(agent_name or "")
+    # 基线兼容（#2118）：目标命中可用节点的 id（org_* 直达别名）也算在场景内；
+    # 命中谓词收敛到 scene_targets.node_dispatch_names（单一来源）。
+    matched = next(
+        (n for n in available_nodes
+         if isinstance(n, dict) and target in node_dispatch_names(n)),
         None,
     )
+    in_scene = target in valid_targets or matched is not None
+    conflict_reason = ""
+    if not in_scene:
+        target_reasons = _res.get("target_reasons") or {}
+        conflict_reason = target_reasons.get(target) or REASON_NOT_IN_SCENE
     return {
         "scene_id": _scene_id,
         "nodes": nodes,
-        "in_scene": _matched is not None,
-        "node": _matched,
+        "in_scene": in_scene,
+        "node": matched,
+        "valid_targets": valid_targets,
+        "conflict_reason": conflict_reason,
     }
 
 
@@ -2850,17 +2877,28 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         if issue_number:
             _scene_ck = _scene_node_check(repo_key, issue_number, agent_name)
             if not _scene_ck.get("in_scene"):
-                _scene_node_ids = [_node_id(n) for n in _scene_ck.get("nodes") or []]
+                # Issue #3582: 409 结构化——conflict_reason（not_in_scene /
+                # node_disabled / skill_unresolvable）+ valid_targets（当前
+                # 有效目标清单，与 scenes detail 同一解析函数产出），调用方
+                # 可据此修正目标后重试；沿用 #2555 单点收口的 skip 响应。
+                # QA 复审回归：`skipped` 保持稳定枚举 not_in_scene（旧消费方与
+                # help 文档均按此字面判定），粒度归因放 conflict_reason；
+                # 409 契约字段（ok/reason/detail/agent/handoff_result/source_seq）齐全。
+                _reason = _scene_ck.get("conflict_reason") or REASON_NOT_IN_SCENE
+                _valid = list(_scene_ck.get("valid_targets") or [])
+                _scene_node_ids = [_node_id(n) for n in (_scene_ck.get("nodes") or [])]
                 _nis_reason = _a2a_skip_reason("not_in_scene", agent=agent_name)
-                log.info(f"A2A: agent '{agent_name}' not in scene '{_scene_ck.get('scene_id')}' for issue=#{issue_number}, skipped code=not_in_scene reason={_nis_reason} (nodes={_scene_node_ids})")
+                log.info(f"A2A: agent '{agent_name}' not in scene '{_scene_ck.get('scene_id')}' for issue=#{issue_number}, skipped code=not_in_scene reason={_nis_reason} conflict_reason={_reason} valid_targets={_valid} (nodes={_scene_node_ids})")
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     "not_in_scene", agent=agent_name, source_seq=_source_seq,
                     status="skipped", status_code=409,
                     reason=_nis_reason,
-                    detail={"agent": agent_name},
+                    detail={"agent": agent_name, "conflict_reason": _reason},
                     extra={
                         "scene": _scene_ck.get("scene_id"),
-                        "message": f"agent '{agent_name}' is not in the current scene pipeline (scene={_scene_ck.get('scene_id')} nodes={_scene_node_ids})",
+                        "conflict_reason": _reason,
+                        "valid_targets": _valid,
+                        "message": f"agent '{agent_name}' is not accepted by the current scene pipeline (scene={_scene_ck.get('scene_id')}, nodes={_scene_node_ids}, conflict_reason={_reason}, valid_targets={_valid})",
                     }), _a2a_degraded)
 
         # Issue #2792（#2747 子单4，Spec 案 2）：前向跳步披露——零语义变更。

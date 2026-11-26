@@ -1060,6 +1060,30 @@ def mark_reset_record_consumed(repo_key: str, issue_num, agent_type: str,
     return True
 
 
+def _parse_issue_segment(parts: list) -> tuple:
+    """按尾部布局锚定解析 `issues/<segment>`（Issue #3441）。
+
+    返回 (issue_segment, identity_parts, legacy)：
+    - 同 Issue 多 PR `{...}/issues/{segment}/pr-<p>/{agent}`：
+      `parts[-4] == "issues"` 且 `parts[-2].startswith("pr-")`（Issue #3375）；
+    - 新 `{...}/issues/{segment}/{agent}`：`parts[-3] == "issues"`；
+    - 过渡期 `{...}/issues/{segment}`：`parts[-2] == "issues"`。
+
+    仅从路径尾部锚定，避免路径中更早出现的名为 `issues` 的目录/仓库段被误取；
+    `pr-<p>` 分支须先于通用 `issues/{segment}/{agent}` 判定，否则会把 PR 维度
+    目录名误当作 Issue 标识。不匹配 → (None, [], False)。`identity_parts` 为
+    `issues` 之前的部分。
+    """
+    if (len(parts) >= 4 and parts[-4] == "issues"
+            and parts[-2].startswith("pr-")):
+        return parts[-3], parts[:-4], False
+    if len(parts) >= 3 and parts[-3] == "issues":
+        return parts[-2], parts[:-3], False
+    if len(parts) >= 3 and parts[-2] == "issues":
+        return parts[-1], parts[:-3], True
+    return None, [], False
+
+
 def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
     """从 issue workdir 绝对路径解析 (repo_key, issue_num, agent_type)。
 
@@ -1068,9 +1092,11 @@ def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
     - 同 Issue 多 PR `{provider}/{owner}/{repo}/issues/{n}/pr-<p>/{agent}`（Issue #3375）；
     - issue-less PR `{provider}/{owner}/{repo}/prs/<p>/{agent}`（Issue #3375）；
     - 旧 `{owner}/{repo}/issues/{n}/{agent}`（provider 回退 gitcode）；
-    - 过渡期旧 `{repo}/{agent}/issues/{n}`（cleanup._zombie_issue_dirs 仍扫描该布局，
+- 过渡期旧 `{repo}/{agent}/issues/{n}`（cleanup._zombie_issue_dirs 仍扫描该布局，
       不解析会绕开保全闸直接 rmtree）。
-    非该形态 / 非 git agent / 非数字 issue 号 → ("", "", "")。
+    非该形态 / 非 git agent / 过渡期旧布局与同 Issue 多 PR 布局的非数字 issue 号
+    → ("", "", "")；新 `issues/{segment}/{agent}` 布局允许字符串标识（PR 订阅伪
+    id、Gitee 字符串 Issue 标识），与 `extract_workdir_issue_num` 同口径。
     """
     from src.domains.runtime.engine.repogit import is_git_agent
     try:
@@ -1087,24 +1113,20 @@ def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
             identity = parts[:-4]
             if not issue_part.isdigit():
                 return "", "", ""
-        elif len(parts) >= 5 and parts[-3] == "issues":
-            # {..}/issues/{n}/{agent}
-            agent, issue_part = parts[-1], parts[-2]
-            identity = parts[:-3]
         elif len(parts) >= 4 and parts[-3] == "prs":
             # issue-less PR {..}/prs/<p>/{agent}
             agent, issue_part = parts[-1], parts[-2]
             identity = parts[:-3]
             if not issue_part.isdigit():
                 return "", "", ""
-        elif len(parts) >= 4 and parts[-2] == "issues":
-            # 过渡期旧布局 {repo}/{agent}/issues/{n}
-            agent, issue_part = parts[-3], parts[-1]
-            identity = parts[:-3]
-            if not issue_part.isdigit():
-                return "", "", ""
         else:
-            return "", "", ""
+            issue_part, identity, legacy = _parse_issue_segment(parts)
+            if issue_part is None:
+                return "", "", ""
+            # 新布局 {..}/issues/{n}/{agent}；过渡期旧布局 {repo}/{agent}/issues/{n}
+            agent = parts[-3] if legacy else parts[-1]
+            if legacy and not issue_part.isdigit():
+                return "", "", ""
         if not is_git_agent(agent):
             return "", "", ""
         if len(identity) == 3:
@@ -1118,6 +1140,91 @@ def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
         return f"{provider}:{owner}/{repo}", issue_part, agent
     except Exception:
         return "", "", ""
+
+
+# Issue #3441：合成 Issue 标识前缀（autopilot 远端派发用仓库级 cwd，无 issues 段）
+_SYNTHETIC_ISSUE_PREFIXES = ("autopilot-",)
+
+
+def extract_workdir_issue_num(path: str) -> str:
+    """从 workdir 路径提取 `issues/<segment>` 段中的 Issue 标识（Issue #3441）。
+
+    兼容新布局 {provider}/{owner}/{repo}/issues/{segment}/{agent}、同 Issue 多 PR
+    布局 {provider}/{owner}/{repo}/issues/{segment}/pr-<p>/{agent}（Issue #3375）
+    与过渡期 {repo}/{agent}/issues/{segment}，与 parse_issue_workdir 复用同一
+    `_parse_issue_segment`（尾部锚定，避免更早出现的 issues 段被误取）。
+    issue-less PR 布局 {provider}/{owner}/{repo}/prs/<p>/{agent} 不含 Issue 标识
+    → 返回 ''（该类任务无关联 Issue，不会进入本校验）。
+    segment 取目录名原样字符串（非纯数字，与 get_agent_workdir 派生口径一致：
+    PR 订阅伪 id `pr_257_default`、Gitee 字符串 Issue 标识等均可解析）。
+    无法解析出标识 → 返回 ''。
+    """
+    try:
+        raw = str(path or "").strip()
+        if not raw:
+            return ""
+        parts = [p for p in raw.replace("\\", "/").split("/") if p]
+        issue_part, _, _ = _parse_issue_segment(parts)
+        return issue_part or ""
+    except Exception:
+        return ""
+
+
+def validate_workdir_issue_consistency(cwd: str, issue_id: str,
+                                       agent_type: str = "") -> tuple:
+    """任务启动 fail-fast 校验：workdir 中的 Issue 标识必须与任务 Issue 标识一致。
+
+    Issue #3441：并发 coding 任务曾共用同一 workdir 导致 HEAD/分支/提交互相污染
+    （#3383 的提交父链混入 #3350 内容）。本校验在任务启动/就绪入口拦截
+    「workdir 与任务 Issue 不一致」的错配派发，不静默继续。
+
+    比较口径（与 event_pipeline._issue_num_from/get_agent_workdir 一致）：
+    - 任务标识 = issue_id 去掉前导 `#` 后的字符串（不提取数字，兼容
+      PR 订阅伪 id `pr_257_default` 与字符串 Issue 标识）；
+    - workdir 标识 = `issues/<segment>` 目录名原样字符串；
+    - 二者按字符串相等比较。
+
+    返回 (ok: bool, message: str)：
+    - 任务无 Issue 标识（push/#0 等非 Issue 任务）→ (True, "") 不校验；
+    - 任务标识为合成键（`autopilot-<letters>`，autopilot 远端派发用仓库级 cwd）→
+      (True, "") 不校验（该链路 cwd 从来不含 issues/<segment>）；
+    - workdir 根本不是 issues 布局（VOD `vod/<provider>/<repo>`、autopilot
+      `issue-agent` 等既有非 Issue 目录）→ (True, "") 不校验（本闸只负责
+      「同为 issues 布局但标识不同」的错配）；
+    - issues 布局下解析不出 <segment> 或标识不一致 → (False, <显式错误>)。
+    """
+    # 与 event_pipeline._issue_num_from 同口径：仅去前导 #，按字符串比较；
+    # #0/0/空 视为无关联 Issue 任务，不校验
+    task_issue = str(issue_id or "").strip().lstrip("#").strip()
+    if not task_issue or task_issue == "0":
+        return True, ""
+    # Issue #3441 复审：合成 Issue 键（autopilot 远端/广播派发）不走 issues 布局，
+    # 直接跳过，避免对既有链路 fail-fast
+    if task_issue.startswith(_SYNTHETIC_ISSUE_PREFIXES):
+        return True, ""
+    # 只校验「issues 布局」的 workdir：VOD `vod/<provider>/<repo_>`、autopilot
+    # `issue-agent` 等既有非 Issue 目录不属于本闸范围（否则会误伤既有派发）
+    _parts = [p for p in str(cwd or "").replace("\\", "/").split("/") if p]
+    if "issues" not in _parts:
+        return True, ""
+    workdir_issue = extract_workdir_issue_num(cwd)
+    if not workdir_issue:
+        return False, (
+            f"workdir issue mismatch: cannot parse issue number from workdir "
+            f"'{cwd}' (expected issues/{task_issue}/... layout) but task is for "
+            f"issue #{task_issue} (agent={agent_type or 'unknown'}); aborting "
+            f"task start to prevent cross-issue worktree pollution "
+            f"(see docs/issue-3441/workdir-pollution-baseline-rebuild.md)"
+        )
+    if workdir_issue != task_issue:
+        return False, (
+            f"workdir issue mismatch: workdir '{cwd}' belongs to issue "
+            f"#{workdir_issue} but task is for issue #{task_issue} "
+            f"(agent={agent_type or 'unknown'}); aborting task start to prevent "
+            f"cross-issue worktree pollution "
+            f"(see docs/issue-3441/workdir-pollution-baseline-rebuild.md)"
+        )
+    return True, ""
 
 
 def guard_issue_workdir_removal(path: str, reason: str = "zombie_ttl",

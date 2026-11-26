@@ -1274,6 +1274,17 @@ def _is_last_stage_node(repo_key: str, issue_number: int) -> bool:
 # Issue #1599：审核动作未命中原因分类所依赖的终态集合
 _ISSUE_TERMINAL_STATUSES = ("completed", "cancelled")
 
+def issue_status_text(raw) -> str:
+    """issue.status 列的统一出口归一（Issue #4022 QA Standards-2/-4：共用 accessor）。
+
+    status 列可空（schema DDL `TEXT DEFAULT 'active'` 不排除 NULL）：None/空 → ""，
+    统一 strip，避免「缓存 None vs 回读 ""」恒不等的口径分裂。所有读侧
+    （`issues status get` / `_read_issue_status` / `_read_issue_status_by_id` /
+    列表缓存核对）共用本函数，保证同一行读数恒同值。
+    """
+    return ((raw if raw is not None else "") or "").strip()
+
+
 def _read_issue_status(repo_key: str, issue_number: int, c=None) -> str:
     """回读 issue 表真实 status（空串 = 无行或回读失败，由调用方兜底）。
 
@@ -1286,15 +1297,54 @@ def _read_issue_status(repo_key: str, issue_number: int, c=None) -> str:
         if c is not None:
             c.execute(_sql, _args)
             _r = c.fetchone()
-            return ((_r[0] if _r else "") or "").strip()
+            return issue_status_text(_r[0] if _r else "")
         with db_lock:
             _cur = _rt_db.cursor()
             _cur.execute(_sql, _args)
             _r = _cur.fetchone()
-        return ((_r[0] if _r else "") or "").strip()
+        return issue_status_text(_r[0] if _r else "")
     except Exception as _e:
         log.warning(f"read issue status failed {repo_key}/#{issue_number}: {_e}")
         return ""
+
+def read_issue_row_by_id(issue_id) -> tuple:
+    """按内部主键回读需求权威行，返回 `(found, stage, status)`（单次查询）。
+
+    Issue #4022：`issues detail` 顶层、内嵌 pipeline、独立 `/pipeline` 与
+    `issues status get` 全部从同一权威行（内部主键）派生，镜像 repo_key 下同号
+    多行时不会出现同一 Issue 读数相反。
+
+    `found=False`（无行/回读异常）时返回 `(False, "", "")`，调用方可回退聚合兜底；
+    `found=True` 且 status 为空串表示「权威行存在但 status 为空」，调用方必须覆盖
+    为空，不得透出镜像行值。status 经 `issue_status_text` 统一归一（None → ""，
+    统一 strip），与列表/status get 出口同口径。
+    """
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT stage, status FROM issue WHERE id=?", (issue_id,))
+            _r = c.fetchone()
+        if not _r:
+            return (False, "", "")
+        return (True, (_r[0] or ""), issue_status_text(_r[1]))
+    except Exception as _e:
+        log.warning(f"read issue row by id failed #{issue_id}: {_e}")
+        return (False, "", "")
+
+
+def _read_issue_status_by_id(issue_id):
+    """按内部主键回读 issue.status；无行或回读失败 → None（调用方保留兜底值）。
+
+    与 `read_issue_row_by_id` 共用同一查询/归一逻辑，仅把「行不存在/读失败」
+    折叠为 None，便于 detail 顶层区分「可回退兜底」与「权威值为空串」。
+    """
+    _found, _stage, _status = read_issue_row_by_id(issue_id)
+    return _status if _found else None
+
+
+def read_issue_business_status_by_id(issue_id) -> tuple:
+    """按内部主键回读 `(found, stage, status)`；兼容别名，等同 `read_issue_row_by_id`。"""
+    return read_issue_row_by_id(issue_id)
 
 def _review_checkpoint_invalidated(repo_key: str, issue_number: int) -> bool:
     """Issue #2381：判断 processing 是否由「末节点审核点被 redispatch/回复回落」造成。
@@ -5574,7 +5624,7 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         item = {
             "id": r[0], "assignee": r[1], "repo_key": r[2], "issue_number": _issue_number,
             "title": r[4] or "", "task_description": r[5] or "",
-            "conversation_id": r[6] or "", "status": r[7],
+            "conversation_id": r[6] or "", "status": issue_status_text(r[7]),
             "completed_reason": r[8] or "", "created_at": normalize_event_time(r[9]), "completed_at": normalize_event_time(r[10]),
             "is_subtask_mode": r[11] or 0,
             "parent_issue_number": r[12] or 0,

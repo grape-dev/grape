@@ -134,7 +134,9 @@ from src.api.time_utils import normalize_event_time
 from src.api.issues_center import (TaskAwaitingInputBody, TaskPendingReviewBody,
                                    _review_pass, _review_reject, _set_issue_pending_review,
                                    _set_issue_pending_review_with_prior,
-                                   _read_issue_status)
+                                   _read_issue_status, _read_issue_status_by_id,
+                                   issue_status_text, read_issue_business_status_by_id,
+                                   read_issue_row_by_id)
 
 router = APIRouter(prefix="/api/issues", tags=["issues"])
 
@@ -412,17 +414,22 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
         _num_clause = f" AND issue_number IN ({','.join('?' * len(numbers))})"
         _num_params = list(numbers)
     # 1. issue 单表（权威）
+    # Issue #4022 QA Spec-1：同号多行（镜像 repo_key）按 repo_keys 优先级 ORDER BY +
+    # 首个命中（覆盖写），与 `_task_status_map` 同一确定性取行口径——detail 的
+    # internal_id 与 status 才能钉在同一行，pipeline 内嵌业务状态按同一主键回读。
+    _order_sql, _order_params = _repo_key_priority_order(repo_keys)
     try:
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 f"SELECT id, issue_number, stage, owner_agent, assignee, a2a_seq, scene_id, "
                 f"parent_issue_id, is_subtask_mode, scene_user_id, allow_scene_override, org_id "
-                f"FROM issue WHERE repo_key IN ({placeholders}){_num_clause}",
-                repo_keys + _num_params)
+                f"FROM issue WHERE repo_key IN ({placeholders}){_num_clause} "
+                f"ORDER BY {_order_sql}",
+                repo_keys + _num_params + _order_params)
             for r in c.fetchall():
                 n = str(r[1])
-                if not n:
+                if not n or n in out:
                     continue
                 out[n] = {
                     "issue_id": f"#{n}", "internal_id": r[0], "stage": r[2], "owner_agent": r[3],
@@ -435,6 +442,8 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
     except Exception as e:
         log.warning(f"issues: load issue table failed: {e}")
     # 2. issue_state 兜底（无 issue 卡片行但仍有 issue_state 的过渡期数据）
+    #    Issue #4022 QA Standards-3：与 issue 表同一 ORDER BY——同号多行（镜像 repo_key）
+    #    按 repo_keys 优先级 + id 升序取行，过渡期兜底也不随查询行序漂移。
     _iid_clause = ""
     _iid_params: list = []
     if numbers:
@@ -447,8 +456,9 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
             c.execute(
                 f"SELECT issue_id, stage, owner_agent, assignee, a2a_seq, scene_id, "
                 f"parent_issue_id, is_subtask_mode, scene_user_id, allow_scene_override "
-                f"FROM issue_state WHERE repo_key IN ({placeholders}){_iid_clause}",
-                repo_keys + _iid_params)
+                f"FROM issue_state WHERE repo_key IN ({placeholders}){_iid_clause} "
+                f"ORDER BY {_order_sql}",
+                repo_keys + _iid_params + _order_params)
             for r in c.fetchall():
                 # Issue #4341：兜底键与 `issue` 单表同形（完整 ident），
                 # 否则同号在两源落成不同键（`#IKXR3B` 曾成 "3"），兜底行永远补不进。
@@ -466,17 +476,42 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
         log.warning(f"issues: load issue_state failed: {e}")
     return out
 
-def _task_status_map(repo_keys: list[str]) -> dict:
-    """仓库内 issue_number → tasks.status（任务中心状态）。"""
+def _repo_key_priority_order(repo_keys: list[str]) -> tuple:
+    """`ORDER BY CASE repo_key WHEN ? THEN i ...` 子句 + 参数（Issue #4022 QA Standards-3）。
+
+    同号多行（镜像 repo_key）时按 `repo_keys` 顺序确定优先级：repo_keys[0] 最先命中，
+    同级再按内部主键 id 升序（写入先后），保证「首个命中」不随查询行序漂移。
+    """
+    _when = " ".join(f"WHEN ? THEN {_i}" for _i in range(len(repo_keys)))
+    return (f"CASE repo_key {_when} ELSE {len(repo_keys)} END, id ASC", list(repo_keys))
+
+
+def _task_status_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
+    """仓库内 issue_number → tasks.status（任务中心状态）。
+
+    numbers（Issue #4022）：可选 issue_number 集合，非空时按集合收窄（详情只取目标 Issue）。
+    同号多行（镜像 repo_key）时按 repo_keys 顺序**首个命中**为准（`setdefault` +
+    SQL `ORDER BY` 按 repo_keys 优先级排序，QA Standards-3：docstring 承诺与
+    实际取行一致，不因无排序导致 setdefault 取任意行）；status 列可空，
+    出口统一 `or ''` 归一（QA Standards-2），与回读侧 "" 恒可比。
+    """
     from src.kernel.session_manager import db, db_lock
     out = {}
     placeholders = ",".join("?" * len(repo_keys))
+    _num_clause = ""
+    _num_params: list = []
+    if numbers:
+        _num_clause = f" AND issue_number IN ({','.join('?' * len(numbers))})"
+        _num_params = list(numbers)
+    _order_sql, _order_params = _repo_key_priority_order(repo_keys)
     with db_lock:
         c = _rt_db.cursor()
         try:
-            c.execute(f"SELECT issue_number, status FROM issue WHERE repo_key IN ({placeholders})", repo_keys)
+            c.execute(f"SELECT issue_number, status FROM issue WHERE repo_key IN ({placeholders}){_num_clause} "
+                      f"ORDER BY {_order_sql}",
+                      list(repo_keys) + _num_params + _order_params)
             for r in c.fetchall():
-                out[str(r[0])] = r[1]
+                out.setdefault(str(r[0]), r[1] or "")
         except Exception as e:
             log.warning(f"issues: load tasks status failed: {e}")
     return out
@@ -670,6 +705,16 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
     stage = stage_map.get(number) or {}
     events = _issue_group_events(group_map, repo_keys, number)
     latest = events[-1] if events else None
+    # Issue #4022：`task_status` 与 `issues status get` 的 `status` 同源——
+    # 卡片行存在时按内部主键回读权威 status（不受镜像 repo_key 同号多行/聚合 map 影响）。
+    _task_status = status_map.get(number, "")
+    _internal_id = stage.get("internal_id")
+    if _internal_id:
+        # 权威行（内部主键）存在时以其 status 为准（含空串）；None = 行不存在/读失败
+        # 才回退聚合 map（QA 复审：空权威 status 不得透出镜像行值）。
+        _by_id = _read_issue_status_by_id(_internal_id)
+        if _by_id is not None:
+            _task_status = _by_id
     # D105 字符串 ident：数字 ident 保持 int 契约不变；平台字符串 ident（gitee IK*）
     # 原样透传——对 IK* 裸强转 int 会抛 ValueError（2026-11-10 :3001 实测 500）。
     # Issue #3055：数字→int（#995/#2072 契约），平台 ident 原样 str
@@ -693,7 +738,10 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
         # Issue #2111（#1214 移植）：枚举字段出口归一（or 兜 None/空串）——与 /mine 出口（_query_tasks
         # 空值归一 vod）同口径同值，消除 detail/mine 出口 stage 分歧（#1214 遗留）。
         "stage": stage.get("stage") or "vod",
-        "task_status": status_map.get(number, ""),
+        "task_status": _task_status,
+        # Issue #4022：显式 `status` 别名 = `task_status`，与 issues list / status get 同口径，
+        # 调用方无需在两个字段名间做映射（新增字段，旧字段语义不变）。
+        "status": _task_status,
         "owner_agent": stage.get("owner_agent") or "vod",
         "scene_id": stage.get("scene_id", ""),
         "assignee": stage.get("assignee", ""),
@@ -986,13 +1034,15 @@ def get_issue_status(issue_id: int, user: dict = Depends(get_current_user_or_api
     _stage = (row[8] or "")
     # Issue #2072: 数值形态归一为 int，字母 ident（gitee IKSQ4O）原样透传
     # （与 _query_tasks / 详情 _assemble_issue 同口径，禁止无条件 int() 强转）
+    # Issue #4022 QA Standards-4：status 出口与 `_read_issue_status_by_id` 共用同一
+    # 归一 accessor（列可空 None → ""，统一 strip），不再直读 row[1] 造成口径分裂。
     from src.domains.runtime.vcs.api_client import _native_issue_number
     # Issue #4063：status 是权威源；review_point.status 为同一行的派生只读投影，
     # detail.task_status/review_point.status 与本接口在读位上恒等。
     # 与 _review_point_readonly 同口径：归一空白后再判 pending_review（避免尾随空白误判）。
     _in_place = ((row[1] or "") or "").strip() == "pending_review"
     return {
-        "id": row[0], "status": row[1], "repo_key": row[2],
+        "id": row[0], "status": issue_status_text(row[1]), "repo_key": row[2],
         "issue_number": _native_issue_number(row[3]),
         "title": row[4], "completed_reason": row[5] or "", "completed_at": row[6],
         "review_point": {
@@ -2759,6 +2809,141 @@ def _filter_pr_items(pr_items: list[dict], q: str, statuses_set: set) -> list[di
                or _needle in str(it.get("issue_number") or "")]
     return out
 
+# 分块上限 500：主键 IN 回读的批大小（来源 docs/issue-4022/plan.md:34「主键 IN、2 列、
+# 分批…分块上限 500」）。与既有分页常量并列登记、口径同一处裁决：
+#   _PR_SCAN_PAGE_SIZE = 50（src/domains/runtime/issues_center.py:2289，VCS 侧每页扫描）
+#   ISSUES_PER_PAGE_MAX = 100（src/domains/runtime/issues_center.py:4837，对外分页上限）
+# 本常量只约束内部状态快照的 IN 批大小，不参与对外分页，故可大于对外上限。
+_ISSUE_STATUS_REFRESH_CHUNK = 500
+
+# Issue #4022 QA Standards-1：缓存命中的核对走「短 TTL 状态快照 + 连接写代校验」——
+# 快照窗口内（且写代未变）直接复用，不逐请求抢全局 db_lock，保住
+# `@_cached_repo_list`「6 并发削成 1 次」的目标；窗口默认 1s，仅兜底写代探测
+# 覆盖不到的外部写入（跨进程）。写代必须与 `_rt_db` 的读连接同源：
+#   - 读走进程主库（runtime 域进程 / 单库拓扑）→ 用主库 status 专用写代
+#     （MySQL 兼容层 `issue_status_write_generation`，否则回退 `total_changes`）；
+#   - 读走 runtime 自有 DSN（三库拓扑 mgmt 进程）→ 每次 new_connection，主库
+#     `total_changes` 反映不到该连接的写入 → 返回 None，禁用快照复用（每次回读），
+#     read-your-writes 不依赖 1s TTL 兜底（QA 复审阻断项）。
+_ISSUE_STATUS_SNAPSHOT_TTL = 1.0
+_issue_status_snapshot_lock = _th_cache.Lock()
+_issue_status_snapshot: dict = {"ts": 0.0, "changes": -1, "data": {}}
+
+
+def _runtime_status_write_gen():
+    """返回与 `_rt_db` 读连接同源的 issue.status 写代；None = 无法可靠跟踪。
+
+    QA 复审阻断项：三库拓扑下 `_rt_db.cursor()` 返回 runtime 自有 DSN 的新连接，
+    而进程主库 `db.total_changes` 不计其写入。此时必须禁用快照复用，否则置位后
+    1s 内列表缓存命中会复用旧快照，AC「首次读回即见」不成立。
+    """
+    from src.kernel import db_registry
+    if (db_registry.current_domain() != "runtime"
+            and db_registry.uses_own_dsn("runtime")):
+        return None
+    from src.kernel.session_manager import db as _main
+    _gen = getattr(_main, "issue_status_write_generation", None)
+    if _gen is not None:
+        return _gen
+    return getattr(_main, "total_changes", None)
+
+
+def _issue_status_by_ids(ids: list[int]) -> dict:
+    """按内部主键批量回读权威 issue.status（只取 2 列，分块 IN 走主键索引）。
+
+    Issue #4022：列表结果缓存命中时用它核对卡片状态是否已漂移；任何 status 写路径
+    都无需逐个接入缓存失效钩子就能保证「写后即读」。QA Standards-1 改造：
+    命中快照窗口（短 TTL + 同源写代一致）时零 SQL 复用，并发看板刷新不再逐请求
+    串行抢全局 db_lock；写代无法与读连接同源（三库 own-DSN）时禁用复用、每次回读。
+    快照值 None = 该主键行已删除（由 `_cached_list_is_current` 判漂移重算）。
+    """
+    from src.kernel.session_manager import db_lock
+    _ids = sorted({int(i) for i in ids})
+    if not _ids:
+        return {}
+    # 写代（issue.status 专用，本进程自上次快照以来的相关写计数）——无 db_lock 读取，
+    # 仅 int 属性访问；变化 → 快照必然过期（fail-safe 方向），宁可多刷一次。
+    _total = _runtime_status_write_gen()
+    _now = _time_cache.time()
+    with _issue_status_snapshot_lock:
+        _reuse = (
+            _total is not None
+            and _total == _issue_status_snapshot["changes"]
+            and (_now - _issue_status_snapshot["ts"]) < _ISSUE_STATUS_SNAPSHOT_TTL
+        )
+        _missing = [i for i in _ids if i not in _issue_status_snapshot["data"]]
+    if _reuse and not _missing:
+        with _issue_status_snapshot_lock:
+            return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
+    _rows: list = []
+    _queried = _missing if _reuse else _ids
+    _total_after = None
+    for _start in range(0, len(_queried), _ISSUE_STATUS_REFRESH_CHUNK):
+        _part = _queried[_start:_start + _ISSUE_STATUS_REFRESH_CHUNK]
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                f"SELECT id, status FROM issue WHERE id IN ({','.join('?' * len(_part))})",
+                _part)
+            _rows.extend(c.fetchall())
+            if _start + _ISSUE_STATUS_REFRESH_CHUNK >= len(_queried):
+                # 与 SELECT 同一 db_lock 临界区内取写代：锁前的写入已同时体现在
+                # 行集与计数里，锁后的写入会让计数变化 → 下次核对整窗刷新。
+                _total_after = _runtime_status_write_gen()
+    with _issue_status_snapshot_lock:
+        if not _reuse:
+            # 整窗重建：本次未回读到的主键记 None（行已删除，恒判漂移 → 重算）
+            _issue_status_snapshot["data"] = {i: None for i in _ids}
+            _issue_status_snapshot["ts"] = _now
+            _issue_status_snapshot["changes"] = _total_after
+            for _r in _rows:
+                _issue_status_snapshot["data"][int(_r[0])] = issue_status_text(_r[1])
+        elif _total_after == _total:
+            # 仅补查快照缺失的主键（新翻页）且窗口内无写入 → 合并，窗口不变
+            for _r in _rows:
+                _issue_status_snapshot["data"][int(_r[0])] = issue_status_text(_r[1])
+            for i in _queried:
+                if i not in _issue_status_snapshot["data"]:
+                    _issue_status_snapshot["data"][i] = None
+        else:
+            # 补查期间有写入（写代变化）→ 作废窗口，下一次核对整窗刷新
+            _issue_status_snapshot["ts"] = 0.0
+        return {i: _issue_status_snapshot["data"].get(i) for i in _ids}
+
+
+def _cached_list_is_current(payload) -> bool:
+    """校验缓存响应的卡片 status 是否仍与权威 issue 行一致（Issue #4022）。
+
+    - 只核对缓存响应里出现的 issue 卡片（按主键回读，O(页大小) 而非全仓扫描）；
+    - 任一卡片 status 漂移 / 行已删除 → 判定缓存过期，由调用方重算；
+    - 回读异常 → 保守重算（fail-closed），绝不把可能过期的状态当作一致返回；
+    - QA Standards-1：回读走短 TTL 状态快照（`_issue_status_by_ids`），并发命中
+      复用同一快照，不逐请求抢全局 db_lock。
+    """
+    try:
+        _items = payload.get("issues") if isinstance(payload, dict) else None
+        if not isinstance(_items, list) or not _items:
+            return True
+        _pairs = []
+        for _it in _items:
+            if not isinstance(_it, dict) or _it.get("is_pr_event"):
+                continue
+            _id = _it.get("id")
+            if _id is None or not str(_id).isdigit():
+                continue
+            _pairs.append((int(_id), issue_status_text(_it.get("status"))))
+        if not _pairs:
+            return True
+        _live = _issue_status_by_ids([p[0] for p in _pairs])
+        for _id, _cached in _pairs:
+            if _live.get(_id) is None or _live.get(_id) != _cached:
+                return False
+        return True
+    except Exception as _e:  # noqa: BLE001 - 核对失败按缓存过期处理（重算，绝不能返回可能过期的状态）
+        log.warning(f"issues: cached list freshness check failed, recompute: {_e}")
+        return False
+
+
 def _cached_repo_list(ttl: float = 5.0):
     """需求中心列表的短 TTL 结果缓存。
 
@@ -2768,12 +2953,22 @@ def _cached_repo_list(ttl: float = 5.0):
     看门狗（症状：需求中心一直「加载中」→「加载失败: request aborted or timed out」）。
     彻底解法是把 DB 访问换成连接池（架构级改造），这里先用 5s 结果缓存把并发削成 1 次。
 
+    Issue #4022：命中缓存时按主键核对卡片 status（`_cached_list_is_current`），
+    与权威行不一致立即重算——修复 pending-review 置位返回 changed:true 后
+    首次 `issues list` 仍读回 active 的 read-your-writes 抖动。
+
     key 含 user 标识：不同用户看到的需求集合不同，不能跨用户复用。
     （此装饰器曾在 clarify to_thread 提交中被误删，QA G1 判 BLOCKED；此处恢复。）
     """
     def deco(fn):
         _cache: dict = {}
         _lock = _th_cache.Lock()
+
+        def _fresh_hit(_key, _now):
+            _hit = _cache.get(_key)
+            if _hit and (_now - _hit[0]) < ttl and _cached_list_is_current(_hit[1]):
+                return _copy_cache.deepcopy(_hit[1])
+            return None
 
         @_ft_cache.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -2784,15 +2979,14 @@ def _cached_repo_list(ttl: float = 5.0):
                 tuple(str(a) for a in args),
                 tuple(sorted((k, str(v)) for k, v in kwargs.items() if k != "user")),
             )
-            _now = _time_cache.time()
-            _hit = _cache.get(_key)
-            if _hit and (_now - _hit[0]) < ttl:
-                return _copy_cache.deepcopy(_hit[1])
+            _hit = _fresh_hit(_key, _time_cache.time())
+            if _hit is not None:
+                return _hit
             with _lock:
-                _hit = _cache.get(_key)
                 _now = _time_cache.time()
-                if _hit and (_now - _hit[0]) < ttl:
-                    return _copy_cache.deepcopy(_hit[1])
+                _hit = _fresh_hit(_key, _now)
+                if _hit is not None:
+                    return _hit
                 _res = fn(*args, **kwargs)
                 _cache[_key] = (_now, _copy_cache.deepcopy(_res))
                 if len(_cache) > 64:
@@ -3122,7 +3316,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # 非数字（IK*/#IK*）原样透传给 ledger 查找（number: int 会 422 拒掉 gitee ident）。
     num = _normalize_issue_number(number)
     stage_map = _issue_stage_map(repo_keys)
-    status_map = _task_status_map(repo_keys)
+    # Issue #4022：详情只取目标 Issue 的 status（收窄 + 同号行按 repo_keys 顺序首个命中）。
+    status_map = _task_status_map(repo_keys, [num])
     group_map = _group_events_by_issue(repo_keys)
     title_map = _issue_title_map(repo_keys)
     # Issue #3891：存在性解析抽成共用助手——`/pipeline` 与本端点对同一编号同口径裁决，
@@ -3151,6 +3346,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "title": (_vi.get("title") or f"Issue #{number}"),
             "stage": "vod",
             "task_status": "",
+            "status": "",
             "owner_agent": "vod",
             "scene_id": "",
             "assignee": _asg,
@@ -3173,7 +3369,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
         raise _detail_404("issue_not_found" if _resolved["state"] == "missing" else "internal_sync_missing", number)
     if _resolved["synced"]:
         stage_map = _issue_stage_map(repo_keys)
-        status_map = _task_status_map(repo_keys)
+        status_map = _task_status_map(repo_keys, [num])
         group_map = _group_events_by_issue(repo_keys)
         title_map = _issue_title_map(repo_keys)
     base = _assemble_issue(repo_keys, num, stage_map, status_map, group_map, title_map)
@@ -3207,6 +3403,15 @@ def get_issue_detail(owner: str, repo: str, number: str,
         # /mine 同口径），id 行 stage 为空时不得把已归一值覆盖回空串；仅非空时生效。
         # 注意 `_biz_stage` 仍保留 id 行原始空串语义（review_status 派生 unknown），不受出口归一影响。
         base["stage"] = _id_stage or "vod"
+    # Issue #4022 QA Spec-1：pipeline 内嵌业务状态（issue_stage/issue_task_status）同步
+    # 按内部主键回读（镜像 repo 同号多行时与顶层 stage/status 钉同一权威行）。
+    # QA 复审低危项：`found` 为真即覆盖 status（含空串），不得在权威 status 为空时
+    # 透出另一镜像行/兜底值；stage 允许在权威为空时保留兜底。
+    if base.get("issue_id"):
+        _found, _by_id_stage, _by_id_status = read_issue_row_by_id(base["issue_id"])
+        if _found:
+            _biz_stage = _by_id_stage or _biz_stage
+            _biz_status = _by_id_status
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
@@ -3246,15 +3451,16 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     else:
         pipeline = _pipeline_from_archive(repo_keys, num) or {
             "issue": {"number": number}, "summary": "", "status": "unknown", "segments": []}
+    _stage_map = _issue_stage_map(repo_keys, [num])
     if not pipeline.get("segments"):
         # Issue #3891：与主资源共用解析助手（本端点只读，backfill=False）——
         # 外部托管仓既有 issue（内部未登记、issue_id=null）不再 404，
         # 返回 200 + 空 pipeline，并用 `diagnostics` 让「存在但无 pipeline 数据」可判别。
-        stage_map = _issue_stage_map(repo_keys)
-        if not num or num not in stage_map:
+        # Issue #4022：stage_map 收窄到目标 Issue（[num]），与 detail 同口径。
+        if not num or num not in _stage_map:
             _resolved = _resolve_issue_presence(
                 owner, repo, repo_keys, number, user,
-                stage_map=stage_map, group_map=group_map, backfill=False)
+                stage_map=_stage_map, group_map=group_map, backfill=False)
             if _resolved["state"] != "exists":
                 raise _detail_404("issue_not_found" if _resolved["state"] == "missing"
                                   else "internal_sync_missing", number)
@@ -3268,8 +3474,7 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                     "has_pipeline_data": False,
                     "reason": "issue_unregistered",
                     "source": "vcs",
-                }
-    # Issue #539：叠加需求级业务状态 + 各段任务/结果引用（旧字段语义不变，新增字段可选）
+                }    # Issue #539：叠加需求级业务状态 + 各段任务/结果引用（旧字段语义不变，新增字段可选）
     from src.api.pipeline_status import (load_issue_business_status, load_segment_task_refs,
                                          enrich_pipeline_business_status, _pipeline_segment_seqs)
     _biz_stage, _biz_status = load_issue_business_status(repo_keys, num)
@@ -3279,6 +3484,17 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     _id_pair = _issue_stage_status_by_id(_canonical_id)
     if _id_pair is not None:
         _biz_stage, _biz_status = _id_pair
+    else:
+        # Issue #4022 QA Spec-1：独立 /pipeline 同步主键化——按内部主键回读权威行
+        # （与 detail 顶层/内嵌 pipeline 同一行），镜像 repo 同号多行不再按 number 首行漂移。
+        # QA 复审低危项：`found` 为真即覆盖 status（含空串），stage 允许保留兜底。
+        # #4024 未命中规范行时的兜底：以 stage_map 行 internal_id 单源化。
+        _internal_id = (_stage_map.get(num) or {}).get("internal_id")
+        if _internal_id:
+            _found, _by_id_stage, _by_id_status = read_issue_row_by_id(_internal_id)
+            if _found:
+                _biz_stage = _by_id_stage or _biz_stage
+                _biz_status = _by_id_status
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
