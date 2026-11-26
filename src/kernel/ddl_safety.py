@@ -58,8 +58,14 @@ def strip_text_default(ddl: str) -> str:
 
 def is_mdl_timeout(err: Exception) -> bool:
     s = str(err).lower()
-    return ("lock wait timeout" in s or "1205" in s
-            or "metadata lock" in s or "metadata_locks" in s)
+    if ("lock wait timeout" in s or "1205" in s
+            or "metadata lock" in s or "metadata_locks" in s):
+        return True
+    # 2013 Lost connection during query (timed out)：客户端读结果超时 = 服务端在等元数据锁。
+    # 必须归到 MDL 超时（跳过、不降级）：若当成「该算法不支持」去降级 ALGORITHM=INPLACE，
+    # 这条 DDL 会排在队首，MySQL 把整张表的后续读写全排到它后面 —— 2026-11-27 生产事故
+    # （agent_tasks.run_id 补列，全平台 14 分钟无响应、679 会话等锁）就是这个形状。
+    return "2013" in s and "lost connection" in s and ("timed out" in s or "timeout" in s)
 
 
 def default_mysql_backend() -> bool:
