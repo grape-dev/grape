@@ -1355,8 +1355,11 @@ def _contents_resolve_or_404(p: str, owner: str, repo: str, path: str, ref: str,
             _probe_state = ("exists", _probe_sha)
         except HTTPException as e:
             if e.status_code == 404:
-                # ref 不存在：404 ref not found（预校验语义）；包络补 path 回带（#3094）
+                # ref 不存在：404 ref not found（预校验语义）；包络补 ref/path 回带
+                # （#3094/#2253；#4455：上游 commits 404 透传形态缺 ref → 回带补全，
+                #  与本地构造包络一致，「ref 不存在」与「path 不存在」报文可区分）
                 if isinstance(e.detail, dict):
+                    e.detail.setdefault("ref", req_ref)
                     e.detail.setdefault("path", req_path)
                 raise
             if e.status_code == 403:
