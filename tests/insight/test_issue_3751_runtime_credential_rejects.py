@@ -19,8 +19,8 @@ from src.domains.insight.observability import runtime_credential_rejects as rr  
 
 TOKEN = "rta_3751StaleWorkerCredential"
 OTHER_TOKEN = "rta_3751AnotherCredential"
-IP = "124.243.148.211"
-OTHER_IP = "203.0.113.9"
+IP = "203.0.113.9"
+OTHER_IP = "198.51.100.7"
 
 
 def _clean():
@@ -71,7 +71,7 @@ class TestFingerprintAndDim:
         a = rr.dim_key("sha256:aaaaaaaaaaaa", IP)
         b = rr.dim_key("sha256:aaaaaaaaaaaa", OTHER_IP)
         c = rr.dim_key("sha256:bbbbbbbbbbbb", IP)
-        assert a == "cred:sha256:aaaaaaaaaaaa@ip:124.243.148.211"
+        assert a == "cred:sha256:aaaaaaaaaaaa@ip:203.0.113.9"
         assert len({a, b, c}) == 3, "同指纹不同 IP / 同 IP 不同指纹必须各自成维"
         assert rr.dim_key("", "") == "cred:-@ip:-"
 

@@ -411,7 +411,7 @@ def test_alert_throttled_per_host_and_row_kind(monkeypatch, outcomes):
     assert outcomes.count("heal_failed") == 0, "report 策略不得计入 heal_failed"
 
     # 换一台主机 → 各自可观测
-    monkeypatch.setenv("GRAPE_HOSTNAME", "ecs-grape-master-002")
+    monkeypatch.setenv("GRAPE_HOSTNAME", "node-0001")
     decrypt_env_extra(json.dumps({"K": "v"}), plaintext_policy="report")
     assert len(logs.warnings) == 2
 

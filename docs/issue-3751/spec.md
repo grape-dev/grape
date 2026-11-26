@@ -6,7 +6,7 @@
 
 ## 1. 问题陈述
 
-`runtime credential rejected: fp=sha256:... ip=124.243.148.211` 近 1 小时出现 48–52 次，
+`runtime credential rejected: fp=sha256:... ip=<external-ip>` 近 1 小时出现 48–52 次，
 来源固定单 IP、单 token 前缀，约每 70 秒一次。已注册 runtime / 设备表中无该主机，
 即「未注册（已下线/旧部署残留）worker 用失效 rta_ 凭据持续重试」。
 

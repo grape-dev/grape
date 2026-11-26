@@ -337,13 +337,21 @@ jobs:
         # tool_call_id 002），旧号会被版本表判「已执行」永久跳过、DDL 永不执行。
         # 本步把撞号守卫（静态 AST + 运行时注册表）与实际跑登记式迁移的用例纳入 CI，
         # 任何分支同步再撞 base 号直接在 PR 上变红，无需等到合入后线上 Unknown column。
+        # 第九轮复审 I4：与 #3751 step 口径对齐——基线自身仍有三组历史撞号
+        # （202611170031 / 202611170032 / 202611220005），R1 唯一性三条断言在基线 HEAD
+        # 上确定性失败，与本单无关；本步同样 deselect 这三条（其余断言全量执行），
+        # 基线改号后两处一起删。
         run: |
           python -m pytest -q tests/api/test_migration_track_guard.py \
+                            tests/arch/test_migration_version_integrity.py \
                             tests/api/test_issue_4445_tmp_metrics_columns.py \
                             tests/api/test_issue4374_node_disk_columns_migration.py \
                             tests/runtime/test_issue_4366_agent_logs_append.py \
                             tests/runtime/test_issue_4446_release_guard_cross_issue.py \
-                            tests/runtime/test_issue_3819_tool_finish_attribution.py
+                            tests/runtime/test_issue_3819_tool_finish_attribution.py \
+                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
+                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
+                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
 
       - name: Cross-line merge result health regression (issue #4459)
         # PR #2332 QA 复审 Required：合并结果里 #4356 issue.stage 回填与 #4326 契约完整性

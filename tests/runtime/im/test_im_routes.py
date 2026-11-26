@@ -227,7 +227,7 @@ def test_installations_iso_expiry_is_compared_as_time_not_string(ui_db):
     engine_wiring.sync_installation("user", owner_user_id="1234",
                                     app_id="app_lease_iso", app_secret="s")
     inst_id = _inst_id_of(ui_db, "app_lease_iso")
-    _seed_lease(ui_db, inst_id, "ecs-grape-master-002-abcd1234",
+    _seed_lease(ui_db, inst_id, "node-0001-abcd1234",
                 "2000-01-01T00:00:00.000000+00:00")
 
     row = im_installations(repo="", user=_user())["installations"][0]
@@ -270,7 +270,7 @@ def test_mgmt_route_expired_iso_lease_not_connected(ui_db):
     engine_wiring.sync_installation("user", owner_user_id="1234",
                                     app_id="app_mgmt_iso", app_secret="s")
     inst_id = _inst_id_of(ui_db, "app_mgmt_iso")
-    _seed_lease(ui_db, inst_id, "ecs-grape-master-002-abcd1234",
+    _seed_lease(ui_db, inst_id, "node-0001-abcd1234",
                 "2000-01-01T00:00:00.000000+00:00")
 
     row = mgmt_installations(repo="", user=_user())["installations"][0]

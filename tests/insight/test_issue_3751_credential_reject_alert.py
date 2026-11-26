@@ -18,7 +18,7 @@ from src.domains.insight.observability import runtime_credential_rejects as rr  
 RULE = "runtime_credential_rejected_repeat"
 FP = "sha256:0123456789ab"
 FP2 = "sha256:ba9876543210"
-IP = "124.243.148.211"
+IP = "203.0.113.9"
 IP2 = "203.0.113.9"
 
 

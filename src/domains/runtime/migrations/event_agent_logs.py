@@ -43,6 +43,13 @@ MAX_ROWS = 500
 MAX_BYTES = 262_144
 MAX_ENTRY_BYTES = 8 * 1024
 
+#: 备份表保留窗口（A7 五源）：主表按事件窗口裁剪（500 行 / 256KB），备份表若不裁
+#: 会随 events 行数单调增长。这里按「最近 N 个事件」保留原文快照——N=2000 与
+#: events 日均写入同量级，够覆盖「事故当天回查原文」；env 可调
+#: `GRAPE_EVENT_AGENT_LOGS_BACKUP_KEEP_EVENTS`。单条备份 ≈8KB 上限 → 2000 条 ≈16MB。
+#: 实际单日事件量与回查窗口未实测 → <undecided: events 日增量与备份表实际占用实测>。
+BACKUP_KEEP_EVENTS = int(os.environ.get("GRAPE_EVENT_AGENT_LOGS_BACKUP_KEEP_EVENTS", "2000"))
+
 MIGRATION_VERSION = "202611250016"
 MIGRATION_NAME = "issue4366-event-agent-logs-append-only"
 
@@ -170,6 +177,46 @@ def _trim_window(c, event_seq: int) -> None:
         total -= int(r[1] or 0)
 
 
+def _trim_backup(c, watermark: "int | None" = None) -> int:
+    """备份表按 event_seq 窗口裁剪：保留最近 BACKUP_KEEP_EVENTS 个事件的快照。
+
+    ``watermark`` 是本次搬行推进到的事件水位（迁移批内传入当前 seq）；只裁
+    ``<= watermark - keep`` 的行，水位之后的备份（尚未搬行）一律不动。
+    不传水位时退化为按全表 MAX(event_seq) 计算（供 ``trim_backup_window`` 维护调用）。
+
+    返回删除行数。幂等：无可删行时返回 0。
+    """
+    if watermark is None:
+        row = c.execute(f"SELECT MAX(event_seq) FROM {BACKUP_TABLE}").fetchone()
+        hi = int((row[0] if row else 0) or 0)
+    else:
+        hi = int(watermark)
+    keep = max(1, int(BACKUP_KEEP_EVENTS))
+    if hi <= keep:
+        return 0
+    cur = c.execute(f"DELETE FROM {BACKUP_TABLE} WHERE event_seq <= ?", (hi - keep,))
+    return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def trim_backup_window(conn: Any = None) -> int:
+    """维护入口：单独裁一次备份表（供 sweeper/运维脚本调用，与迁移内裁剪同口径）。"""
+    ds = _db_setup()
+    target = ds.db if conn is None else conn
+    with ds.db_lock:
+        c = target.cursor()
+        try:
+            if not ds._table_present(c, BACKUP_TABLE):
+                return 0
+            removed = _trim_backup(c)
+            target.commit()
+        finally:
+            c.close()
+    if removed:
+        log.info(f"event agent logs backup trimmed: removed={removed} "
+                 f"keep_events={BACKUP_KEEP_EVENTS}")
+    return removed
+
+
 def _current_cutoff(active) -> int:
     """迁移起始水位 = ``MAX(events.seq)``；表缺失/空表按 0 处理。"""
     ds = _db_setup()
@@ -232,6 +279,7 @@ def migrate_event_agent_logs(conn: Any = None) -> dict:
                         (seq, idx, etype, ts, data, truncated))
                 if entries:
                     _trim_window(c, seq)
+                _trim_backup(c, seq)
                 c.execute(f"UPDATE {SOURCE_TABLE} SET agent_logs=NULL WHERE seq=?", (seq,))
                 stats["events"] += 1
                 stats["rows"] += len(entries)

@@ -470,3 +470,50 @@ def test_append_counts_dropped_batch_after_retry_exhausted(monkeypatch):
     assert n == 0
     assert fake.insert_attempts == 3, "重试次数上限仍为 3"
     assert event_store.agent_logs_append_drop_count() == before + 1
+
+
+def test_backup_window_is_trimmed(monkeypatch):
+    """A7（PR #2332 复审）：备份表按 event_seq 保留窗口裁剪，不会随 events 单调增长。"""
+    from src.domains.runtime.migrations import event_agent_logs as mig
+
+    monkeypatch.setattr(mig, "BACKUP_KEEP_EVENTS", 5)
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM grape_t_event_agent_logs_backup WHERE event_seq BETWEEN ? AND ?",
+                  (BASE_SEQ, BASE_SEQ + 50))
+        for off in range(10):
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_event_agent_logs_backup "
+                "(event_seq, agent_logs, created_at) VALUES (?,?,?)",
+                (BASE_SEQ + off, "[]", "2026-11-26T00:00:00+00:00"))
+        db.commit()
+
+        removed = mig._trim_backup(c, BASE_SEQ + 9)
+        db.commit()
+        left = [r[0] for r in c.execute(
+            "SELECT event_seq FROM grape_t_event_agent_logs_backup "
+            "WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq",
+            (BASE_SEQ, BASE_SEQ + 50)).fetchall()]
+
+    assert removed == 5, f"应删掉最旧的 5 条，实际 {removed}"
+    assert left == [BASE_SEQ + i for i in range(5, 10)], f"应保留最近 5 个事件，实际 {left}"
+
+
+def test_backup_trim_is_noop_when_under_window(monkeypatch):
+    from src.domains.runtime.migrations import event_agent_logs as mig
+
+    monkeypatch.setattr(mig, "BACKUP_KEEP_EVENTS", 500)
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM grape_t_event_agent_logs_backup WHERE event_seq BETWEEN ? AND ?",
+                  (BASE_SEQ, BASE_SEQ + 50))
+        for off in range(3):
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_event_agent_logs_backup "
+                "(event_seq, agent_logs, created_at) VALUES (?,?,?)",
+                (BASE_SEQ + off, "[]", "2026-11-26T00:00:00+00:00"))
+        db.commit()
+        assert mig._trim_backup(c, BASE_SEQ + 2) == 0, "窗口内不应删除任何行"
+        # 幂等：再裁一次仍是 0
+        assert mig._trim_backup(c, BASE_SEQ + 2) == 0
+        db.commit()

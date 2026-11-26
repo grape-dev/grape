@@ -1,6 +1,6 @@
 """Issue #3751：401 凭据拒绝必须「可定位 + 可统计」——日志补字段，并落一行拒绝事实。
 
-现场：未注册主机 `124.243.148.211` 用失效 `rta_` 凭据每 ~70 秒重试一次（48–52 次/小时），
+现场：未注册主机 `<external-ip>` 用失效 `rta_` 凭据每 ~70 秒重试一次（48–52 次/小时），
 日志只有 `prefix=... ip=...`：分不清被拒动作（claim/heartbeat/env/whoami），而
 `_require_credential_ctx` 的 401 **完全没有日志**。
 
@@ -24,7 +24,7 @@ from src.domains.insight.observability import runtime_credential_rejects as rr
 from src.domains.runtime.routes import runtime as rt
 
 TOKEN = "rta_3751StaleWorkerCredential"
-IP = "124.243.148.211"
+IP = "203.0.113.9"
 
 
 def _req(path="/api/runtime/claim", method="POST", token=TOKEN, ip=IP, xff=None):

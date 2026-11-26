@@ -17,7 +17,7 @@ LOCAL_PROBE_MAX_TOTAL = 35
 MODEL_CALL_TIMEOUT = 5           # hermes 最小模型调用超时（秒，Issue #2545）——沿用单引擎超时预算
 
 # ===== Issue #4219：探活失败分级 =====
-# 现场（2026-11-24 ecs-grape-master-002）：hermes 一次最小模型调用抖动 → healthy=0 →
+# 现场（2026-11-24 <master-node>）：hermes 一次最小模型调用抖动 → healthy=0 →
 # upsert 无条件覆写 → 认领闸门整轮（10 分钟）拒绝 → 同一 WARNING 刷 2,353 条。
 # 单次瞬时失败不该等价于「执行器不可用」，因此把失败分成两类：
 #   硬失败（结构性）—— 未安装 / `--version` 非 0 / CLI 起不来或挂死（spawn）/

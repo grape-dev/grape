@@ -1,6 +1,6 @@
 """Issue #4219：agent_runtimes 补 ``probe_last_ok_at``（本机探活阈值口径的「最近通过」证据列）。
 
-背景（2026-11-24 ecs-grape-master-002 现场）：本机直连引擎一次探活失败即被
+背景（2026-11-24 <master-node> 现场）：本机直连引擎一次探活失败即被
 ``upsert_local_runtimes`` 无条件覆写 ``healthy=0`` + ``probe_ok_streak=0``，认领闸门
 整轮（10 分钟）拒绝，同一 WARNING 刷 2,353 条。修复把本机探活改为「失败分级 +
 连续 N 次软失败才降级」，需要两列配套：

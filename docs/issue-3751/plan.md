@@ -84,7 +84,7 @@ severity=warning  seed_source=GrapeRuntimeCredentialRejectByReason
 ## 5. 日志口径
 
 ```
-runtime credential rejected: fp=sha256:xxxxxxxxxxxx ip=124.243.148.211 method=POST
+runtime credential rejected: fp=sha256:xxxxxxxxxxxx ip=<external-ip> method=POST
   path=/api/runtime/claim cred_id=- status=none reason=not_found
 ```
 

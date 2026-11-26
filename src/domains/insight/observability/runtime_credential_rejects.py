@@ -1,6 +1,6 @@
 """runtime 凭据拒绝事实（`grape_t_obs_runtime_credential_rejects`）——Issue #3751。
 
-背景：未注册主机 `124.243.148.211` 用失效 `rta_` 凭据每 ~70 秒重试一次（48–52 次/小时），
+背景：未注册主机 `<external-ip>` 用失效 `rta_` 凭据每 ~70 秒重试一次（48–52 次/小时），
 `runtime credential rejected` 只有一行 WARNING（prefix + ip）：既没法按窗口做速率统计，
 也没法区分是哪个动作被拒（claim / heartbeat / env / whoami）。且 `_require_credential_ctx`
 的 401 完全不落日志，whoami/env/sandbox 路径被拒时服务端零痕迹。

@@ -1,6 +1,6 @@
 """Issue #4219：本机直连引擎单次探活失败不再封锁认领一整轮 + 拒绝日志限流 + 可观测。
 
-现场（2026-11-24 13:47:34–13:57:36 CST，ecs-grape-master-002）：
+现场（2026-11-24 13:47:34–13:57:36 CST，<master-node>）：
   `claim_by_tag: runtime=17590 has no verified executor (probe=failed, ...)` 10 分钟内
   2,353 条（3.9 条/秒，占本小时 worker WARNING 10.9%），17590 认领断档 14 分 12 秒，
   而此前 `probe_ok_streak=557`——一次最小模型调用抖动被整轮放大。

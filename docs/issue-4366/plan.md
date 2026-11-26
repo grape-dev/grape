@@ -77,3 +77,14 @@
 | 读侧 | 大行只返回 ≤256KB/≤500；新表空回退旧列 |
 | 迁移回滚 | 清理后旧列 NULL；`rollback_cleanup` 恢复原值 |
 | 护栏 | 持锁超 `DB_LOCK_HOLD_MAX_S` → ERROR + 计数 + `over_hold_budget()` True |
+
+## 备份表保留窗口（A7 复审，PR #2332）
+
+主表 `grape_t_event_agent_logs` 按事件窗口有界（`MAX_ROWS=500` / `MAX_BYTES=262144`），
+备份表 `grape_t_event_agent_logs_backup` 原先只写不裁 → 随 `events` 行数单调增长。
+
+| 项 | 取值 | 依据 |
+|---|---|---|
+| 保留窗口 | `BACKUP_KEEP_EVENTS = 2000`（env `GRAPE_EVENT_AGENT_LOGS_BACKUP_KEEP_EVENTS`） | 与 events 日均写入同量级，够覆盖「事故当天回查原文」；单条 ≤8KB → 2000 条 ≈16MB |
+| 裁剪时机 | 迁移每批搬行后 `_trim_backup()`；另有 `trim_backup_window()` 供 sweeper/运维单独调用 | 按 `event_seq` 取最近 N 个，幂等、可重跑 |
+| 未实测 | `<undecided: events 日增量与备份表实际占用实测>` | — |
