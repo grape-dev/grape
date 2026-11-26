@@ -19,6 +19,7 @@ from src.domains.mgmt.user.org_db import transfer_managed_repo_to_org
 from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username, repo_has_bot_credential, resolve_managed_repo_key
 from src.domains.mgmt.user.repo_naming import validate_repo_name
 from src.domains.mgmt.routes import _vcs_error_map
+from src.domains.mgmt.routes import _host_identity
 from src.kernel.credential_errors import CREDENTIAL_ERROR_MESSAGES as _CREDENTIAL_ERROR_MESSAGES
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
@@ -2069,6 +2070,26 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         _fail_record("resolve_token", _host_http_error_code(_detail))
         raise HTTPException(status_code=_detail["code"], detail=_detail)
 
+    # 回归修复（2026-11-25 1f20d90f4）：owner 令牌与 bot 令牌分离。
+    # 解析器命中 rc/global 只决定「哪个 bot 做事」——那是 bot 身份，
+    # 拿它去邀请 bot 自己 / 建 hook 会被上游 403（真因曾被折成 502 兜底文案）。
+    # 所有「以仓库所有者身份」的动作（邀请协作者、路径 B 建/查 webhook、
+    # gitlab 预检）只用 _owner_token；缺失时结构化失败，绝不回落 bot 令牌。
+    _cred_source = ((_cred.source or "") if (_cred is not None and _cred.ok) else "")
+    _owner_token = _host_identity.resolve_owner_token(_legacy_user_token, _cred_source, api_token)
+
+    def _path_b_owner_token() -> str:
+        """路径 B（用户令牌模式）需要的所有者令牌；缺失即结构化失败（400，不触发登出）。"""
+        if not _owner_token:
+            _fail_record("owner_token", "token_missing", "partial")
+            # 用 400 而非 401：401 会被前端当作「登录态失效」触发登出
+            # （与 repair-host 的 TOKEN_NOT_BOUND 口径一致）。
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "TOKEN_NOT_BOUND",
+                "message": "缺少该平台的用户令牌：托管降级为用户令牌模式需要它，请重新登录或绑定 Token 后重试",
+                "missing": ["token"], "step": "owner_token"})
+        return _owner_token
+
     def _finalize_host_write(_repo_key: str, _payload: dict) -> dict:
         """托管写成功的唯一出口：标记加入 + 建默认会话 + 失效 user_repos 缓存。
 
@@ -2220,7 +2241,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 # Issue #3427（复审 Spec-2）：rc 显式绑定 bot 已在绑定接口校验、
                 # 前置预检也用绑定 token 完成——跳过全局 bot 邀请流程。
                 if not _gh_use_path_b and _gh_source != "rc":
-                    _bot_result = _try_github_bot_collaborator(api_token, _gh_bot_token, _gh_bot_username, owner, repo_name)
+                    _bot_result = _try_github_bot_collaborator(_owner_token, _gh_bot_token, _gh_bot_username, owner, repo_name)
                     # R12.3: invite_pending/add_failed 也降级到路径 B
                     # （rc 已由外层 `_gh_source != "rc"` 整体跳过邀请，不会进入本分支）
                     if _bot_result.get("bot_status") in ("error", "invite_pending", "add_failed"):
@@ -2259,7 +2280,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _bot_result = {"bot_collaborator_needed": False}
             # Issue #3427（复审 Spec-2）：rc 显式绑定 bot 跳过全局 bot 邀请流程
             if not _gh_use_path_b and _gh_source != "rc":
-                _bot_result = _try_github_bot_collaborator(api_token, _gh_bot_token, _gh_bot_username, owner, repo_name)
+                _bot_result = _try_github_bot_collaborator(_owner_token, _gh_bot_token, _gh_bot_username, owner, repo_name)
                 # R12.3: invite_pending/add_failed 也降级到路径 B
                 # （rc 已由外层 `_gh_source != "rc"` 整体跳过邀请，不会进入本分支）
                 if _bot_result.get("bot_status") in ("error", "invite_pending", "add_failed"):
@@ -2291,7 +2312,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             # Issue #455: 502 带上下文（stage/上游状态/retryable），原文仅落日志防泄露
             _gh_mark("partial", "github_host", _host_error_text(_classify_host_error(e)))
             log.warning(f"host_repo GitHub failed: {e}")
-            raise HTTPException(status_code=502, detail=_host_502_detail("github_host", e))
+            raise HTTPException(status_code=502, detail=_host_502_detail(
+                "github_host", e, message=_host_error_text(_classify_host_error(e))))
 
     # ===== GitCode 仓库托管 =====
     # Issue #345: 改用统一入口读取全局 bot 配置
@@ -2308,11 +2330,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # 仓库级 bot（source=rc）时，写库不得回填 host_user_id（否则转路径 B 后
     # 后续解析器跳过 rc，显式绑定在 gitee/gitlab 上失效）。webhook 仍可按
     # _use_path_b 用用户 token + 随机密钥，凭据解析则恒定回 rc。
-    _vcs_source = ((_cred.source or "") if (_cred is not None and _cred.ok) else "")
+    _vcs_source = _cred_source
 
     if _use_path_b:
-        # 路径 B：无全局 Bot Token，用用户 Token 建 webhook
-        webhook_token = api_token
+        # 路径 B：无全局 Bot Token，用「所有者」Token 建 webhook
+        # （回归修复：原实现用 api_token——那是解析器命中的 bot 令牌，必然 403）
+        webhook_token = _path_b_owner_token()
         # 生成随机 webhook 验证密钥（与 token 解耦，避免 token 刷新导致 webhook 验证失败）
         import secrets as _secrets
         _webhook_secret = _secrets.token_urlsafe(32)
@@ -2327,9 +2350,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # 并把 _fail_record 传入（Issue #3427：预检各失败出口在函数内落 host_error）。
     try:
         if _dialect == "gitlab_v4":
-            _gitlab_host_precheck(provider, owner, repo_name, api_token)
+            # 预检是「以仓库所有者身份」查身份与权限，必须用 owner 令牌（回归修复）
+            _gitlab_host_precheck(provider, owner, repo_name, _owner_token)
         else:
-            _v5_host_precheck(provider, owner, repo_name, api_token, user, _fail_record)
+            _v5_host_precheck(provider, owner, repo_name, _owner_token, user, _fail_record)
     except HTTPException as _he:
         if _dialect == "gitlab_v4":
             _fail_record("precheck_permission", _host_http_error_code(getattr(_he, "detail", None)), "partial")
@@ -2362,9 +2386,15 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         # bot 是否「真的可用」与 webhook 走哪条路径是两件事（审查三-1）：
         # gitlab_v4 的 webhook 必须路径 B，但 bot 若能进这个仓就应落下 bot 凭据。
         _bot_usable = False
-        if global_bot_token and api_token and global_bot_username:
+        # 回归修复：邀请是「以仓库所有者身份」的动作，只能用 owner 令牌；
+        # 解析器命中 rc（仓库已显式绑定 bot）时跳过全局 bot 邀请——
+        # 与 GitHub 分支 `_gh_source != "rc"` 同口径，绑定接口已校验 bot 权限。
+        if _vcs_source == "rc":
+            _bot_usable = True
+            log.info(f"host: repo bound to repo-level bot (source=rc), skip global bot invite {owner}/{repo_name}")
+        elif global_bot_token and global_bot_username and _owner_token:
             _mark("partial", "invite_bot", "")
-            ok, add_err = add_collaborator(api_token, owner, repo_name, global_bot_username, "maintainer")
+            ok, add_err = add_collaborator(_owner_token, owner, repo_name, global_bot_username, "maintainer")
             if ok:
                 _bot_usable = True
             if not ok:
@@ -2380,7 +2410,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     # §16.1: 非限流异常（401/404）→ 降级到路径 B
                     log.warning(f"host: path A get_member_permission failed, falling back to path B")
                     _use_path_b = True
-                    webhook_token = api_token
+                    webhook_token = _path_b_owner_token()
                     _webhook_secret = _secrets.token_urlsafe(32)
                     _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
                 else:
@@ -2391,7 +2421,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                         # §16.1: bot 权限不足 → 降级到路径 B（原 raise 502）
                         log.warning(f"host: bot access_level={access_level} < 40, falling back to path B")
                         _use_path_b = True
-                        webhook_token = api_token
+                        webhook_token = _path_b_owner_token()
                         _webhook_secret = _secrets.token_urlsafe(32)
                         _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
 
@@ -2408,7 +2438,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                         # §16.1: 权限不足 → 降级到路径 B（原 raise 502）
                         log.warning(f"host: bot perm check inconclusive (level={access_level}), falling back to path B")
                         _use_path_b = True
-                        webhook_token = api_token
+                        webhook_token = _path_b_owner_token()
                         _webhook_secret = _secrets.token_urlsafe(32)
                         _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
                 except _RateLimitedError as _rl:
@@ -2418,9 +2448,15 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     # §16.1: 非限流异常 → 降级到路径 B
                     log.warning(f"host: path A perm check failed, falling back to path B")
                     _use_path_b = True
-                    webhook_token = api_token
+                    webhook_token = _path_b_owner_token()
                     _webhook_secret = _secrets.token_urlsafe(32)
                     _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
+
+        else:
+            # 无 owner 令牌（用户未绑定该平台令牌）→ 无法邀请 bot；
+            # 若 bot 已是协作者，路径 A 仍可成功；否则后续会以结构化失败收场。
+            log.warning(f"host: no owner token for {owner}/{repo_name}, skip bot invite "
+                        f"(owner_token_missing)")
 
         # 4) webhook：路径 A 用 bot token 查/建；路径 B 用用户 token + 随机密钥
         try:
@@ -2504,7 +2540,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         except Exception:
             pass
         log.warning(f"host_repo failed (outer): {e}")
-        raise HTTPException(status_code=502, detail=_host_502_detail("host_setup", e))
+        # 不再用固定「托管服务暂时不可用」吞掉真因——
+        # 403/401 显示权限提示、5xx/网络保留平台不可用文案；原文仍只落日志。
+        raise HTTPException(status_code=502, detail=_host_502_detail(
+            "host_setup", e, message=_host_error_text(_classify_host_error(e))))
 
 
 def _bot_db_fields(cfg: dict, usable: "bool | None" = None) -> tuple:
