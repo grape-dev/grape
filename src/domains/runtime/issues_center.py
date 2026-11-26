@@ -1401,6 +1401,7 @@ def _read_issue_status_by_id(issue_id):
     折叠为 None，便于 detail 顶层区分「可回退兜底」与「权威值为空串」。
     """
     _found, _stage, _status = read_issue_row_by_id(issue_id)
+    return _status if _found else None
 
 
 

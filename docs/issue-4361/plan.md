@@ -8,7 +8,7 @@
 | `src/domains/runtime/engine/sweep_takeover_lease.py` | 过期租约扫描回收：expired + 代际递增 + revoke + 事件回落 queued + 审计 + 重派；`takeover_lease_sweep_loop` |
 | `src/domains/runtime/routes/events.py` | `redispatch_event_internal` 复用（不改） |
 | `src/domains/runtime/migrations/takeover_lease_columns.py` | 三列补列 + 存量 active 会话租约回填 + post_check |
-| `src/api/db_setup.py` | `register_migration(202611250001)` 登记 |
+| `src/api/db_setup.py` | `register_migration(202611250012)` 登记 |
 | `src/domains/runtime/schema_ddl.py` | 新装库 DDL 带列 |
 | `src/domains/mgmt/routes/takeover.py` | status/progress/attach/renew 续租；finish/progress/request-finish 传 generation |
 | `src/domains/runtime/public/__init__.py` | 门面转发 `renew_takeover_lease` / `assert_run_generation` |

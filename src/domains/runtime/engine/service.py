@@ -3195,10 +3195,22 @@ def _takeover_placeholder_row(cursor, task_id: str) -> dict | None:
 
 
 # Issue #4360：get_issue_stage 可能走 GSB provider 一次 HTTP hop，而 claim_by_tag
-# 在全局 db_lock 临界区内调用它。短 TTL 缓存把「锁内网络 IO」降为每 key 5s 至多一次。
-_STAGE_CACHE_TTL_SECONDS = 5.0
-# 长跑进程按 repo+issue 单调增长的风险 → 硬上限 + 过期优先/LRU 淘汰。
-_STAGE_CACHE_MAX_ENTRIES = 1024
+# 在全局 db_lock 临界区内调用它。短 TTL 缓存把「锁内网络 IO」降为每 key 至多一次。
+# 数值口径（架构守护 B2 policy bound）：TTL 与容量均为策略上界，非实测最终值。
+#   _STAGE_CACHE_TTL_SECONDS=5.0 <undecided: 需要 get_issue_stage 的 P95 延迟分布
+#     与 stage 推进频率测量来收敛（窗口内 stage 推进会短暂放行/拒绝接管）>
+#   _STAGE_CACHE_MAX_ENTRIES=1024 <undecided: 需要单进程活跃 repo+issue 峰值测量>
+# 两者保留 env override，测量数据到位后收敛为最终值（见 MR 正文 Pending decisions）。
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+_STAGE_CACHE_TTL_SECONDS = _env_float("GRAPE_STAGE_CACHE_TTL_SECONDS", 5.0)
+_STAGE_CACHE_MAX_ENTRIES = int(os.environ.get("GRAPE_STAGE_CACHE_MAX_ENTRIES") or 1024)
 _STAGE_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 _STAGE_CACHE_LOCK = threading.Lock()
 

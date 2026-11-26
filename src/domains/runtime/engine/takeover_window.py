@@ -34,6 +34,30 @@ HOLD_WINDOW_ENV = "GRAPE_TAKEOVER_HOLD_WINDOW_SECONDS"
 HOLD_WINDOW_DEFAULT_SECONDS = 60
 HOLD_WINDOW_MIN_SECONDS = 10
 
+# A13 观测接入（Issue #4360 架构守护 Informational#3 补齐）：窗口判定结果计数。
+# 注册失败降级 None，不阻断判定路径；模式对齐 stale_uid.py / sweep_takeover_lease.py
+# （同层唯一注册点，tests 直接 import 本模块）。
+_takeover_window_outcome_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    from prometheus_client import Counter as _PC
+    from src.domains.insight import public as _obs_public
+    _takeover_window_outcome_total = _PC(
+        "grape_runtime_takeover_window_outcome_total",
+        "takeover window outcomes (hold_running / window_passed / claimed)",
+        ["outcome"], registry=_obs_public.prometheus_registry())
+except Exception as _e:  # noqa: BLE001
+    _takeover_window_outcome_total = None
+    log.warning(f"takeover window counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def _metrics_inc(outcome: str) -> None:
+    """结果计数（labels: hold_running / window_passed / claimed）；计数器不可用时静默。"""
+    try:
+        if _takeover_window_outcome_total is not None:
+            _takeover_window_outcome_total.labels(outcome=outcome).inc()
+    except Exception:  # noqa: BLE001 - 观测失败不影响判定主路径
+        pass
+
 WINDOW_PASSED_REASON = "window_passed"
 HOLD_RUNNING_REASON = "hold_running"
 
@@ -305,11 +329,14 @@ def placeholder_claimable(row: dict, *, allow_queue: bool,
     if placeholder_expired(row, window_seconds, now=now):
         if cancel_expired:
             mark_placeholder_cancelled(str(row.get("id") or ""), WINDOW_PASSED_REASON)
+        _metrics_inc("window_passed")
         return False, WINDOW_PASSED_REASON
     rows = find_placeholders(str(row.get("repo_key") or ""),
                              int(row.get("event_seq") or 0), agent_type)
     if _has_competing_placeholder(rows, str(row.get("id") or "")):
+        _metrics_inc("hold_running")
         return False, HOLD_RUNNING_REASON
+    _metrics_inc("claimed")
     return True, ""
 
 
