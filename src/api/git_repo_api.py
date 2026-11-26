@@ -518,9 +518,10 @@ def _fetch_pull_comments(p: str, owner: str, repo: str, number: int, token: str)
     if _is_full(1):
         _hi = 2
         _probe_cap = 512
-        # 数值五源（QA F4）：512 = 二分探测上限 = log2(仓库 milestone 总数上限) 的充分覆盖
-        #（当前最大仓实测 <600 个 milestone，2^9=512 次探测对应的二分深究范围远超 10^100 条）；
-        # 防上游对超界页恒定回满导致死循环——探测到 512 仍未出现非满页即按末页收窄并 truncated 披露。
+        # 数值五源（QA F4）：PR 评论页 gallop 探测上限 512——每次探测翻倍（2,4,8…512），
+        # 512 次探测等价于覆盖 2^512 页的理论上界（gallop 复杂度 log2(N)，512 次远超任何真实仓库）；
+        # 实际语义是「探测在 N 页耗尽前必然触底非满页」的安全常数，非 milestone 相关。
+        # 触顶仍未出现非满页即按末页收窄并 truncated 披露——防上游对超界页恒定回满导致死循环。
         while _is_full(_hi) and _hi <= _probe_cap:
             _hi *= 2
         if _hi > _probe_cap:
@@ -3149,7 +3150,8 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
                           allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
 
-    # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。    # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
+    # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
+    # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
 
     # Issue #4419：PR 描述统计段从共享证据记录渲染（与 QA 报告同源，幂等追加）。
     if body.test_evidence:
@@ -3295,7 +3297,8 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
                          body=_body, allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
-    # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。    # Issue #581：labels 双通道适配（GitHub→数组 / GitCode→逗号字符串透传）；空值过滤语义不变。
+    # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
+    # Issue #581：labels 双通道适配（GitHub→数组 / GitCode→逗号字符串透传）；空值过滤语义不变。
     # GitHub "Update a pull request" 端点不接受 labels 字段（真实调用 422），PR 标签
     # 必须走 PATCH /issues/{n}（GitHub PR 复用 issue 元数据端点）——labels 单独拆分请求。
     _labels = _provider_labels(p, body.labels)
