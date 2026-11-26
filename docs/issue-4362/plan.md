@@ -38,7 +38,7 @@ finish 闸门 (POST /tasks/complete) events.payload.run_id
    再 UPDATE）→ `bind_takeover_session` + `merge_event_run_payload`（setdefault，
    不覆盖已有键）；`build_bundle` 内 `inject_run_env` 幂等回填 + bundle 附
    `expected_artifacts`（前置提示不拦截）。
-7. **迁移**：注册式 `register_migration`（202611250001），三列幂等补齐；
+7. **迁移**：注册式 `register_migration`（202611250012，原 202611250001 撞号已 renumber），三列幂等补齐；
    post_check 缺列不盖章；代码读侧全部探列降级（旧库滚动窗口不炸）。
 8. **保存端校验**：`strict_check_nodes` 在 create_scene / update_scene /
    create_market_scene / update_market_scene 四个写入口抛 ValueError → 400；

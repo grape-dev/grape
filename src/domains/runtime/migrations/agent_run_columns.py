@@ -1,6 +1,9 @@
-"""agent_tasks.run_id/generation + takeover_sessions.run_id 补列（迁移 202611250001）。
+"""agent_tasks.run_id/generation + takeover_sessions.run_id 补列（迁移 202611250012）。
 
 Issue #4362：finish artifact 服务端权威校验 + run_id 贯穿。
+版本号说明：原取 202611250001，与基线 events-cascade-compensation-columns 撞号
+（同号后登记者会被版本台账判「已执行」永久跳过）；基线已占用
+202611250001..202611250011，本迁移顺延取下一个空闲号 202611250012。
 
 - ``agent_tasks.run_id``（VARCHAR(64)）：takeover claim 时服务端生成（uuid4），
   经 ``GRAPE_RUN_ID`` 注入执行环境，commit trailer / PR body 标记块回读比对的锚点；
@@ -40,7 +43,7 @@ def add_agent_run_columns(conn=None) -> None:
         for table, col, ddl in TABLE_COLUMNS:
             if not ds._table_present(c, table):
                 raise RuntimeError(
-                    f"202611250001: 表 {table} 不在本库（agent run 列由 runtime 域补齐）")
+                    f"202611250012: 表 {table} 不在本库（agent run 列由 runtime 域补齐）")
             ds._ensure_column(c, table, col, ddl, strict=True)
         conn.commit()
 
@@ -59,13 +62,13 @@ def verify_agent_run_columns(conn=None) -> None:
             missing.append(f"{table}.{col}")
     if missing:
         raise RuntimeError(
-            f"202611250001 post_check 未收敛：缺列 {missing}（不盖章，下次启动重试）")
-    log.info("202611250001 post_check 通过：agent_tasks.run_id/generation + "
+            f"202611250012 post_check 未收敛：缺列 {missing}（不盖章，下次启动重试）")
+    log.info("202611250012 post_check 通过：agent_tasks.run_id/generation + "
              "takeover_sessions.run_id 齐全")
 
 
 MIGRATION = {
-    "version": "202611250001",
+    "version": "202611250012",
     "name": "issue4362-agent-run-columns",
     "kind": "safe",
     "fn": add_agent_run_columns,
