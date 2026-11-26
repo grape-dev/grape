@@ -21,23 +21,28 @@ FROZEN = {
     'index.html': {
         'account-view.js': '71',
         'agent-view.js': '54',
-        'all-views.css': '98',
+        'all-views.css': '95',
         'api.js': '39',
+<<<<<<< HEAD
         'app.css': '11',
-        'app.js': '313',
+        'app.js': '312',
+=======
+        'app.css': '12',
+        'app.js': '311',
+>>>>>>> f72d98778 (chore: #4238 sync static contract and cache versions after rebasing onto refreshed weekly-mys)
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '80',
+        'autopilot-view.js': '78',
         'browser-check.js': '1',
         'chat-view.js': '65',
-        'dashboard-view.js': '99',
+        'dashboard-view.js': '97',
         'deeplink.js': '1',
-        'event-view.js': '70',
+        'event-view.js': '68',
         'faro.js': '9',
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '57',
-        'issues-view.js': '80',
+        'issues-view.js': '79',
         'knowledge-view.js': '49',
         'login-view.js': '2',
         'my-feedback-detail.js': '50',
@@ -45,14 +50,14 @@ FROZEN = {
         'oauth-buttons.js': '2',
         'observability-view.js': '62',
         'onboarding-view.js': '14',
-        'organizations.js': '91',
+        'organizations.js': '88',
         'pipeline.js': '58',
         'platform-icons.js': '2',
         'plugins.js': '58',
         'pwd-blocklist.js': '3',
         'repos-view.js': '71',
-        'runtimes-view.js': '99',
-        'sandbox-view.js': '17',
+        'runtimes-view.js': '97',
+        'sandbox-view.js': '15',
         'scene-market.js': '63',
         'skills-view.js': '67',
         'tokens.css': '2',
@@ -166,7 +171,11 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('98', '9967714a0c4bbaa4')
+<<<<<<< HEAD
+ALL_VIEWS = ('95', 'd8e34e3fedc11166')
+=======
+ALL_VIEWS = ('90', '7f976450d4742400')
+>>>>>>> f72d98778 (chore: #4238 sync static contract and cache versions after rebasing onto refreshed weekly-mys)
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

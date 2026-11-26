@@ -22,14 +22,25 @@ import pytest
 SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend" / "shell"
 LOCALES = SHELL / "locales"
 
-LOCALE_FINGERPRINT = '6fd1222baa67b238'
+<<<<<<< HEAD
+LOCALE_FINGERPRINT = '51d394963c208933'
 
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 CACHE_VER = {
-    'index.html': ('106', '53'),
+    'index.html': ('104', '53'),
     'admin.html': ('20261126-2', '20261114-23'),
     'register.html': ('78', '45'),
     'forgot.html': ('78', '45'),
+=======
+LOCALE_FINGERPRINT = '1ffa2de9d32bdcbe'
+
+# 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
+CACHE_VER = {
+    'index.html': ('99', '53'),
+    'admin.html': ('20261125-6', '20261114-23'),
+    'register.html': ('77', '45'),
+    'forgot.html': ('77', '45'),
+>>>>>>> f72d98778 (chore: #4238 sync static contract and cache versions after rebasing onto refreshed weekly-mys)
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
