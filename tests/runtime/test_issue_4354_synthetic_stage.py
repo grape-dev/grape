@@ -174,7 +174,7 @@ def test_backfill_is_idempotent():
     backfill_synthetic_stage()
     assert _stage_of(0) == "synthetic/pr"
     verify_synthetic_stage()
-    assert MIGRATION["version"] == "202611260003"
+    assert MIGRATION["version"] == "202611260006"
     assert "issue_number='0'" in BACKFILL_WHERE
 
 

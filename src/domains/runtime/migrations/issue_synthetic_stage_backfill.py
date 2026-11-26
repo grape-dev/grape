@@ -1,4 +1,4 @@
-"""Issue #4354：assignee/PR 订阅合成卡 `stage` 回填（迁移 202611260003）。
+"""Issue #4354：assignee/PR 订阅合成卡 `stage` 回填（迁移 202611260006）。
 
 背景：`issue` 表 `stage` 由后加列产生、无有效默认值，assignee/PR 订阅合成卡
 （`issue_number=0`）两处建档 INSERT 未写 `stage` → 落 NULL；`/mine` 出口对
@@ -57,13 +57,13 @@ def verify_synthetic_stage(conn=None) -> None:
     remaining = int((row or [0])[0] or 0)
     if remaining:
         raise RuntimeError(
-            f"202611260003 post_check 未收敛：{TABLE} 仍有 {remaining} 行 0 号非 synthetic/pr"
+            f"202611260006 post_check 未收敛：{TABLE} 仍有 {remaining} 行 0 号非 synthetic/pr"
             "（不盖章，下次启动重试）")
-    log.info("202611260003 post_check 通过：合成卡 stage 已回填 synthetic/pr")
+    log.info("202611260006 post_check 通过：合成卡 stage 已回填 synthetic/pr")
 
 
 MIGRATION = {
-    "version": "202611260003",
+    "version": "202611260006",
     "name": "issue4354-synthetic-stage-backfill",
     "kind": "safe",
     "fn": backfill_synthetic_stage,

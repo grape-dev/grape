@@ -13246,15 +13246,15 @@ register_migration(
 )
 
 # ===== Issue #4354：合成卡 stage 回填（存量修正，新建档已显式写 stage）=====
-# issue 归 runtime；版本号 202611260003：变基到 arch-weekly-11-ljt 后基线已占用
-# 202611260001（#4446 跨单放行审计表）与 202611260002（#3819 task_messages
-# tool_call_id 补列）；同号异名会被台账判「已执行」永久跳过。
+# issue 归 runtime；版本号 202611260006：基线尖端 arch-weekly-11-ljt@7e812a6514 已占用
+# 202611260001..202611260005（003 = #4445 tmp-janitor 改号等）；同号异名会被台账判
+# 「已执行」永久跳过、DDL 永不执行（#3759 取号口径：以 grep 已占号尾号 +1 顺延）。
 from src.domains.runtime.migrations.issue_synthetic_stage_backfill import (  # noqa: E402
     backfill_synthetic_stage as _fn_issue_synthetic_stage_backfill,
     verify_synthetic_stage as _post_issue_synthetic_stage_backfill,
 )
 register_migration(
-    version="202611260003",
+    version="202611260006",
     name="issue4354-synthetic-stage-backfill",
     kind="safe",
     domains=("runtime",),
