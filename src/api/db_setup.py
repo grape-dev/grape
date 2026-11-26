@@ -11961,7 +11961,8 @@ def _fn_add_platform_ca_bundle() -> None:
     takeover-sessions-user-id-uuid-v1（PR #1869，11:08 落库）先行盖帽——三库台账
     同号不同名 → 本迁移永久判「已执行」，列永不落地；mgmt public 的
     repo_platform_cards 查询带 ca_bundle 直接 1054，平台卡整体回落文件（DB 覆盖/
-    enabled 开关全失效）。renumber 到空号 202611200002，并加 strict + 落地回验：
+    enabled 开关全失效）。renumber 到空号 202611243001（2026-11-27：202611200002 已被
+    11-22 热修线盖给 plugin-create-seven-tables-b1，生产台账已存该版本号），并加 strict + 落地回验：
     印章只在列真正存在后写。
     """
     from src.kernel.session_manager import db as _db, db_lock as _lock
@@ -11978,7 +11979,7 @@ def _fn_add_platform_ca_bundle() -> None:
 
 
 register_migration(
-    version="202611200002",
+    version="202611243001",
     name="add-platform-ca-bundle",
     kind="safe",
     domains=("mgmt",),
@@ -12007,7 +12008,7 @@ def _fn_create_webhook_inbox_table() -> None:
 
 
 register_migration(
-    version="202611200003",
+    version="202611243002",
     name="create-webhook-inbox-table",
     kind="safe",
     domains=("runtime",),
@@ -12061,7 +12062,7 @@ def _fn_webhook_inbox_last_error_nullable() -> None:
 
 
 register_migration(
-    version="202611200004",
+    version="202611243003",
     name="webhook-inbox-last-error-nullable",
     kind="safe",
     domains=("runtime",),
