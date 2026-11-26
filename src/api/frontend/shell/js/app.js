@@ -4001,6 +4001,12 @@ function openBetaApply() {
       _showWhitelistGuidance(parts[1] || 'gitcode', parts[2] || '');
       return;
     }
+    // #4468：修复后 signup_closed 只可能在「平台未开放自助注册」时出现（未审批用户走
+    // 上面的 WHITELIST 分支带申请入口），单独给一个说明弹窗而不是一闪而过的 toast。
+    if (decoded === 'signup_closed') {
+      _showSignupClosedGuidance();
+      return;
+    }
     var errorKey = 'app.login.oauth_error_' + decoded;
     var translated = I18N.t(errorKey);
     showToast(translated && translated !== errorKey ? translated : decoded, 6000);
@@ -4028,6 +4034,29 @@ function openBetaApply() {
         + '<div style="display:flex;gap:8px;justify-content:center">'
           + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + I18N.t('app.login.whitelist_apply_btn') + '</button>'
           + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + I18N.t('common.close') + '</button>'
+        + '</div>'
+      + '</div>';
+    document.body.appendChild(overlay);
+    overlay.addEventListener('click', function(e) { if (e.target === overlay) overlay.remove(); });
+  }
+
+  // #4468：自助注册未开放时的说明弹窗。修复后这条码只在「登录白名单开关关闭 + 注册策略
+  // 拒绝」时出现：白名单开着时，未审批的人走更早的 WHITELIST 分支（那里才有内测申请入口），
+  // 已审批的人直接建号。所以这里不能给「申请内测」按钮——白名单都没启用，批准也不生效；
+  // 只解释真实成因（注册关闭 / 邮箱不在允许范围）并指向管理员。原实现是 6s toast + 把原因
+  // 说成「域名不在白名单」，既无解释也无出口。
+  function _showSignupClosedGuidance() {
+    var overlay = document.createElement('div');
+    overlay.id = 'signupClosedModal';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:10001;background:rgba(0,0,0,0.35);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center';
+    overlay.innerHTML =
+      '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
+        + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + I18N.t('app.login.signup_closed_title') + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + I18N.t('app.login.oauth_error_signup_closed') + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + I18N.t('app.login.signup_closed_hint') + '</p>'
+        + '<div style="display:flex;justify-content:center">'
+          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + I18N.t('common.close') + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
