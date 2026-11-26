@@ -1,4 +1,4 @@
-"""建 `grape_release_guard_cross_issue_audit` 到 runtime 域库（迁移 202611260005）。
+"""建 `grape_t_release_guard_cross_issue_audit` 到 runtime 域库（迁移 202611260005）。
 
 背景（Issue #4446）：发布前一致性断言的 `allow_cross_issue` 开关此前是死代码——请求体
 没有字段、7 个调用点全部不传，父子/关联单的协同写入只能恒 409。开关打通后，跨单写入
@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-_TABLE = "grape_release_guard_cross_issue_audit"
+_TABLE = "grape_t_release_guard_cross_issue_audit"
 
 _DDL = f"""
 CREATE TABLE IF NOT EXISTS {_TABLE} (

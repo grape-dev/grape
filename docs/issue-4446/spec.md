@@ -31,7 +31,7 @@
    create/update、pulls create/update、pulls comment）。
 3. 放行收敛：`flag=true` **且** 目标 Issue 在本仓存在（上游 GET 200）**且** token 为本仓
    会话 scope，三者齐备才放行；探测失败 fail-closed。
-4. 审计：runtime 域表 `grape_release_guard_cross_issue_audit`
+4. 审计：runtime 域表 `grape_t_release_guard_cross_issue_audit`
    （session_key / task_issue / target_issue / operation / repo_key / created_at）+
    INFO 日志；表不可写降级 WARNING，不阻断写入。
 5. 文案分流：target / related 提示显式开关；title / anchor 保留原「疑似暂存…」措辞；

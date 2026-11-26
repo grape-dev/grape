@@ -13,7 +13,7 @@
 - 校验不一致时由调用方抛 409（CLI 非零退出），不产生任何线上写入。
 - `allow_cross_issue=True` 为显式覆盖语义（Issue #4446 起真正可达）：请求体字段透传，
   跨单写入时收敛为「本仓会话 scope + 目标 Issue 在本仓存在，探测失败即 fail-closed」，
-  放行落审计表 `grape_release_guard_cross_issue_audit` + INFO 日志。
+  放行落审计表 `grape_t_release_guard_cross_issue_audit` + INFO 日志。
 """
 from __future__ import annotations
 
@@ -252,7 +252,7 @@ def resolve_session_task_issue(user: dict) -> int | None:
     return issue_id if issue_id > 0 else None
 
 
-_AUDIT_TABLE = "grape_release_guard_cross_issue_audit"
+_AUDIT_TABLE = "grape_t_release_guard_cross_issue_audit"
 
 
 def _audit_db_target():

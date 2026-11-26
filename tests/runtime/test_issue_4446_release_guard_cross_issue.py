@@ -61,7 +61,7 @@ def _audit_db(monkeypatch):
     conn.commit()
     lock = __import__("threading").RLock()
     monkeypatch.setattr(release_guard, "_audit_db_target",
-                        lambda: (conn, lock, "grape_release_guard_cross_issue_audit"))
+                        lambda: (conn, lock, "grape_t_release_guard_cross_issue_audit"))
     return conn
 
 
@@ -87,7 +87,7 @@ class _LogSpy:
 def _rows(conn):
     return conn.execute(
         "SELECT session_key, task_issue, target_issue, operation, repo_key "
-        "FROM grape_release_guard_cross_issue_audit").fetchall()
+        "FROM grape_t_release_guard_cross_issue_audit").fetchall()
 
 
 # ---------- 契约字段可达 ----------

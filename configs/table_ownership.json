@@ -23,7 +23,7 @@
     "api_tokens": "mgmt",
     "audit_logs": "mgmt",
     "autopilot_executions": "runtime",
-    "grape_release_guard_cross_issue_audit": "runtime",
+    "grape_t_release_guard_cross_issue_audit": "runtime",
     "grape_t_autopilot_payload_guard": "runtime",
     "autopilot_subscriptions": "mgmt",
     "autopilot_tasks": "mgmt",

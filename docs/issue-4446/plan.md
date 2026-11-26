@@ -41,7 +41,7 @@
    - 幂等建表 + 3 个索引 + post_check（表与索引都在位才盖章）；`domains=("runtime",)`。
 
 6. `configs/table_ownership.json`
-   - `grape_release_guard_cross_issue_audit` → `runtime`（归属唯一权威清单，三库拓扑下
+   - `grape_t_release_guard_cross_issue_audit` → `runtime`（归属唯一权威清单，三库拓扑下
      非 runtime 进程跳过建表）。
 
 7. `contracts/openapi_baseline.json`
