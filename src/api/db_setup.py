@@ -13609,3 +13609,50 @@ register_migration(
     fn=_fn_issue_synthetic_stage_backfill,
     post_check=_post_issue_synthetic_stage_backfill,
 )
+
+# ===== Issue #3635：agent_tasks 串行等待 / 无会话重派专用列 =====
+# 串行占槽时不能改写 created_at（它同时驱动 FIFO ORDER BY 与任务年龄/审计），故新增
+# serial_wait_since 作为 900s 硬窗口的专用计时基线；无会话自动重派也不能复用通用
+# attempts（service.py dispatched/running 回收与 scheduler._do_requeue 都会 +1，会把
+# 重派误抑制），故新增 no_session_redispatch_count 专用计数。
+# 版本号 202611260015：基线已占 202611260001..014（014 = #4385 PR 审查 fan-out 去重
+# 守卫表，202611260013 = takeover 租约列），按 #3759 取号口径尾号 +1 顺延；同号异名
+# 会被台账判「已执行」永久跳过、DDL 永不执行。
+def _fn_add_agent_tasks_issue3635_columns() -> None:
+    with db_lock:
+        c = db.cursor()
+        # 非 owner 库的 agent_tasks 是跨库视图：ALTER 必然 1346/1347，列只能加在
+        # owner 基表（grape_runtime_db）。视图场景跳过，等待 owner 库迁移。
+        if not _table_present(c, "agent_tasks") or not _is_base_table(c, "agent_tasks"):
+            log.info("agent_tasks 在本库非基表（视图/缺表），Issue #3635 列归属 owner 基表，跳过 ALTER")
+            return
+        _ensure_column(c, "agent_tasks", "serial_wait_since", "TEXT DEFAULT NULL",
+                       allow_copy=True, strict=True)
+        _ensure_column(c, "agent_tasks", "no_session_redispatch_count", "INTEGER DEFAULT 0",
+                       allow_copy=True, strict=True)
+        db.commit()
+
+
+def _postcheck_agent_tasks_issue3635_columns() -> None:
+    """后置校验：owner 基表含两列才盖章；非 owner 库/跨库视图直接放行。"""
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "agent_tasks") or not _is_base_table(c, "agent_tasks"):
+            return
+        for _col in ("serial_wait_since", "no_session_redispatch_count"):
+            if not _uc_has_column(c, "agent_tasks", _col):
+                raise RuntimeError(
+                    f"202611260015 post_check 未收敛：agent_tasks 缺列 {_col}"
+                    "（不盖章，下次启动重试）")
+    log.info("202611260015 post_check 通过：agent_tasks.serial_wait_since / "
+             "no_session_redispatch_count 在位")
+
+
+register_migration(
+    version="202611260015",
+    name="issue3635-agent-tasks-serial-wait-redispatch",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_add_agent_tasks_issue3635_columns,
+    post_check=_postcheck_agent_tasks_issue3635_columns,
+)

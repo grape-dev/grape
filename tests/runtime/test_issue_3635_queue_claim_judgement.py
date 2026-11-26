@@ -68,20 +68,22 @@ def _mk_engine(rid: int, *, tag="all", name=None, cred=0, status="online",
 
 def _mk_task(tid: str, status: str, *, seq=None, ago=0, pool=None, tag="coding",
              source="scene", isid=SID, asid=None, runtime_id=0, pending_since=None,
-             errors="", attempts=0):
+             errors="", attempts=0, serial_wait_since=None, redispatch_count=0):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT OR REPLACE INTO agent_tasks (id, status, runtime_id, pool_tag, "
             "pool_engine_ids, pool_engine_source, agent_session_id, issue_session_id, "
             "created_at, agent_type, pool_agent_type, repo_key, event_seq, pending_since, "
-            "started_at, errors, attempts, runtime_session_id, prompt, skill_files) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "started_at, errors, attempts, runtime_session_id, prompt, skill_files, "
+            "serial_wait_since, no_session_redispatch_count) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tid, status, runtime_id, tag, json.dumps(pool) if pool else "",
              source, asid if asid is not None else (tid + "-sess"), isid,
              _iso(ago), "coding", tag, "gitcode:x/3635", seq, pending_since,
              _iso(0) if status in ("running", "dispatched") else None,
-             errors, attempts, "", "test prompt", "{}"))
+             errors, attempts, "", "test prompt", "{}", serial_wait_since,
+             redispatch_count))
         if seq:
             c.execute("INSERT OR REPLACE INTO events (seq, repo_key, event_type, status) "
                       "VALUES (?, 'gitcode:x/3635', 'a2a_event', 'running')", (seq,))
@@ -92,7 +94,8 @@ def _row(tid: str):
     with db_lock:
         return db.cursor().execute(
             "SELECT status, result_text, errors, attempts, started_at, pending_since, "
-            "runtime_id FROM agent_tasks WHERE id=?", (tid,)).fetchone()
+            "runtime_id, no_session_redispatch_count, serial_wait_since, pool_engine_ids, "
+            "pool_engine_source FROM agent_tasks WHERE id=?", (tid,)).fetchone()
 
 
 def _event(seq: int):
@@ -218,22 +221,25 @@ def test_sibling_terminal_resets_hard_window(monkeypatch):
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 3600,
              pool=[36356], isid=SID + "-reset", seq=EVT_BASE + 6)
 
-    # 第一轮：兄弟占槽 → 跳过并重置计时基线 created_at（原值已超硬窗口 3600s）
+    # 第一轮：兄弟占槽 → 跳过并写专用计时基线 serial_wait_since（created_at 保持原值 3600s+）
     svc._check_stale_queued_tasks()
-    assert _row("t_i3635_sib3")[0] == "queued"
+    _r0 = _row("t_i3635_sib3")
+    assert _r0[0] == "queued"
+    from src.domains.runtime.engine.health import parse_dt as _pdt
+    assert _pdt(_r0[8]) and abs(_pdt(_r0[8]) - datetime.now(timezone.utc).timestamp()) < 60, (
+        f"占槽命中必须写专用计时基线 serial_wait_since，实际 {_r0[8]!r}")
     with db_lock:
         _ca = db.cursor().execute(
             "SELECT created_at FROM agent_tasks WHERE id='t_i3635_sib3'"
         ).fetchone()[0]
-    from src.domains.runtime.engine.health import parse_dt as _pdt
-    assert _pdt(_ca) and abs(_pdt(_ca) - datetime.now(timezone.utc).timestamp()) < 60, (
-        f"占槽命中必须把计时基线 created_at 重置为当前时刻，实际 {_ca!r}")
+    assert _pdt(_ca) and _pdt(_ca) < datetime.now(timezone.utc).timestamp() - 3000, (
+        f"占槽命中不得改写 created_at（FIFO/年龄语义），实际 {_ca!r}")
 
     # 兄弟终态；模拟重置基线后已过 500s（低于 900s 硬窗口）→ 不得判死
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET status='completed' WHERE id='t_i3635_hold3'")
-        c.execute("UPDATE agent_tasks SET created_at=? WHERE id='t_i3635_sib3'",
+        c.execute("UPDATE agent_tasks SET serial_wait_since=? WHERE id='t_i3635_sib3'",
                   (_iso(500),))
         db.commit()
     svc._check_stale_queued_tasks()
@@ -243,11 +249,78 @@ def test_sibling_terminal_resets_hard_window(monkeypatch):
     # 从重置基线起超过 900s 仍无人认领 → 才判死
     with db_lock:
         db.cursor().execute(
-            "UPDATE agent_tasks SET created_at=? WHERE id='t_i3635_sib3'",
+            "UPDATE agent_tasks SET serial_wait_since=? WHERE id='t_i3635_sib3'",
             (_iso(svc._STALE_QUEUED_HARD_THRESHOLD + 60),))
         db.commit()
     svc._check_stale_queued_tasks()
     assert _row("t_i3635_sib3")[0] == "failed", "重置基线后超过 900s 仍无人认领应判死"
+
+
+def test_scope_ruler_uses_has_user_id_not_numeric():
+    """D105：user_id 为 TEXT/UUID，scope 判定必须走 has_user_id，禁止数值比较。"""
+    from src.domains.runtime.engine import service as svc
+
+    src = inspect.getsource(svc._engine_scope_ok)
+    assert "has_user_id(task_user_id)" in src
+    assert "task_user_id > 0" not in src
+
+
+def test_pool_unreachable_classifier_uuid_user_scope(monkeypatch):
+    """UUID user_id + user-scope 不匹配 → scope_mismatch（不得因 TypeError 被归 offline）。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT OR REPLACE INTO runtime_credentials "
+                  "(id, token_hash, name, scope, owner_name) VALUES (?,?,?,?,?)",
+                  (36358, "hash-36358", "cred-36358", "user", "someone-else"))
+        db.commit()
+    _mk_engine(36359, tag="coding", cred=36358)
+
+    uuid_uid = "6a70466321cf962857499629"
+    with db_lock:
+        buckets = svc._classify_pool_unreachable_reasons(
+            db.cursor(), [36359], "coding", repo_key="gitcode:x/3635",
+            task_user_id=uuid_uid)
+    assert buckets["scope_mismatch"] == ["eng-36359"], (
+        f"UUID user_id 下 scope 不匹配必须归类 scope_mismatch，实际 {buckets}")
+    assert buckets["offline"] == [], f"不得因数值比较异常误归 offline，实际 {buckets}"
+
+
+def test_passing_engine_never_classified_offline(monkeypatch):
+    """所有尺子都通过的引擎不得被兜底归 offline（无 tag 时归 no_tag）。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36360, tag="coding")
+    with db_lock:
+        buckets = svc._classify_pool_unreachable_reasons(
+            db.cursor(), [36360], "coding", repo_key="gitcode:x/3635")
+    assert buckets["offline"] == [], f"通过健康/probe/scope 的引擎不得标离线，实际 {buckets}"
+    assert buckets["unclassified"] == ["eng-36360"], (
+        f"全通过的引擎应归 unclassified（防御分类漏网），实际 {buckets}")
+
+
+def test_backend_degraded_bucket_not_offline(monkeypatch):
+    """后端 claim_allowed 拒绝 → 归 backend_degraded，不得标 offline / unclaimed。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.backend_health as bh
+
+    monkeypatch.setattr(bh, "claim_allowed", lambda *a, **kw: False)
+    _mk_engine(36362, tag="coding")
+    with db_lock:
+        c = db.cursor()
+        buckets = svc._classify_pool_unreachable_reasons(
+            c, [36362], "coding", repo_key="gitcode:x/3635")
+        reason = svc._classify_unclaimed_reason(
+            c, [36362], "coding", repo_key="gitcode:x/3635")
+    assert buckets["backend_degraded"] == ["eng-36362"], (
+        f"后端降级引擎应归 backend_degraded，实际 {buckets}")
+    assert buckets["offline"] == [], f"后端降级不得标离线，实际 {buckets}"
+    assert reason == "backend_degraded", f"无人认领归因应为 backend_degraded，实际 {reason}"
 
 
 def test_session_holder_query_matches_claim_semantics(monkeypatch):
@@ -273,14 +346,38 @@ def test_session_holder_query_matches_claim_semantics(monkeypatch):
         assert svc._session_serial_holder(c, "t_i3635_next") == ""
 
 
+def test_selector_track_has_hard_window_safety_net(monkeypatch):
+    """selector 轨可达但无人认领，超过 900s 也必须判死（不能永久 continue）。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.engine_select as es
+
+    monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
+    monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
+
+    _mk_task("t_i3635_sel", "queued",
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, pool=None, isid=SID + "-sel")
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET pool_selector=? WHERE id='t_i3635_sel'",
+            (json.dumps({"tags": ["coding"]}),))
+        db.commit()
+
+    svc._check_stale_queued_tasks()
+    status, _rt, errors, *_ = _row("t_i3635_sel")
+    assert status == "failed", f"selector 超 900s 仍无人认领应判死，实际 {status}"
+    assert "SELECTOR_UNCLAIMED" in (errors or ""), (
+        f"硬窗口安全网文案缺失，实际 errors={errors!r}")
+
+
 # ===== 4. 600s 无会话自动重派一次（限 1 次，审计留痕） =====
 
-def _seed_no_session(tid, seq, *, ago=700, errors="", attempts=0, isid=SID + "-ns"):
+def _seed_no_session(tid, seq, *, ago=700, errors="", attempts=0, isid=SID + "-ns",
+                     pool=None, redispatch_count=0):
     # busy=1：模拟该引擎已认领任务（占 1 槽），重派归还后应归零——否则「归还槽位」是空断言
     _mk_engine(36355, tag="coding", busy=1)
-    _mk_task(tid, "pending_self_report", seq=seq, ago=ago, pool=None, tag="coding",
+    _mk_task(tid, "pending_self_report", seq=seq, ago=ago, pool=pool, tag="coding",
              isid=isid, runtime_id=36355, pending_since=_iso(ago), errors=errors,
-             attempts=attempts)
+             attempts=attempts, redispatch_count=redispatch_count)
 
 
 def test_no_session_redispatched_once_then_terminal():
@@ -291,10 +388,12 @@ def test_no_session_redispatched_once_then_terminal():
     _seed_no_session("t_i3635_ns1", EVT_BASE + 10)
     n = _sweep_pending_self_report_timeouts()
 
-    status, _rt, errors, attempts, started_at, pending_since, runtime_id = _row("t_i3635_ns1")
+    status, _rt, errors, attempts, started_at, pending_since, runtime_id, rcount, *_ = _row(
+        "t_i3635_ns1")
     assert n == 0, "首次无会话是重派而非判死"
     assert status == "queued", f"600s 无会话应自动重派一次，实际 {status}"
-    assert int(attempts) == 1
+    assert int(attempts) == 0, "重派不得复用/污染通用 attempts（须走专用计数）"
+    assert int(rcount) == 1, "重派必须递增 no_session_redispatch_count 专用计数"
     assert started_at is None and pending_since is None
     assert runtime_id == 0, "重派必须归零定向引擎以便其它引擎认领"
     entries = json.loads(errors or "[]")
@@ -339,15 +438,56 @@ def test_no_session_redispatch_limited_to_one():
     assert status == "timeout_failed", f"已重派过的任务不得再重派，实际 {status}"
 
 
-def test_no_session_redispatch_attempts_double_lock():
-    """审计条目被挤出 errors 5 槽窗口时，attempts>=MAX 双保险仍阻止二次重派。"""
+def test_no_session_redispatch_ignores_unrelated_attempts():
+    """通用 attempts 被无关回收路径自增，不得抑制 AC3 的自动重派。"""
     from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
 
-    # errors 里没有 NO_SESSION_REDISPATCH 标记（模拟已被后续错误挤出窗口），但 attempts 已 +1
-    _seed_no_session("t_i3635_ns3", EVT_BASE + 12, errors="[]", attempts=1)
+    # dispatched/running 回收与 _do_requeue 会把 attempts 抬到 >= MAX，但无 NO_SESSION 标记
+    _seed_no_session("t_i3635_ns3", EVT_BASE + 12, errors="[]", attempts=5)
 
     _sweep_pending_self_report_timeouts()
-    status, _rt, _errors, attempts, *_ = _row("t_i3635_ns3")
+    status, _rt, _errors, attempts, _sa, _ps, _rid, rcount, *_ = _row("t_i3635_ns3")
+    assert status == "queued", (
+        f"无关 attempts=5 不得抑制无会话重派，实际 {status}")
+    assert int(rcount) == 1, "必须走专用计数完成重派"
+    assert int(attempts) == 5, "重派不得改动通用 attempts"
+
+
+def test_no_session_redispatch_dedicated_count_blocks_second():
+    """专用计数已达到上限（即使 errors 标记被挤出窗口）仍阻止二次重派。"""
+    from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
+
+    _seed_no_session("t_i3635_ns4", EVT_BASE + 13, errors="[]", attempts=0,
+                     redispatch_count=1)
+
+    _sweep_pending_self_report_timeouts()
+    status, _rt, _errors, attempts, _sa, _ps, _rid, rcount, *_ = _row("t_i3635_ns4")
     assert status == "timeout_failed", (
-        f"errors 无标记但 attempts>=1 时不得二次重派，实际 {status}")
-    assert int(attempts) == 1, "双保险路径不得再次 attempts+1"
+        f"专用计数=1 时不得二次重派，实际 {status}")
+    assert int(rcount) == 1, "专用计数不得再次递增"
+
+
+def test_redispatch_clears_pool_and_other_engine_claims(monkeypatch):
+    """重派清空 pool_engine_ids 后，另一健康引擎可真实认领（AC3 闭环）。"""
+    from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    # 原池绑定到故障引擎 36355；重派后应降级广播
+    _mk_engine(36355, tag="coding", busy=1)
+    _mk_engine(36356, tag="coding")
+    _mk_task("t_i3635_pool", "pending_self_report", seq=EVT_BASE + 14, ago=700,
+             pool=[36355], tag="coding", isid=SID + "-pool", runtime_id=36355,
+             pending_since=_iso(700))
+
+    n = _sweep_pending_self_report_timeouts()
+    assert n == 0
+    _r = _row("t_i3635_pool")
+    assert _r[0] == "queued", f"应重派回 queued，实际 {_r[0]}"
+    assert (_r[9] or "") == "", f"重派必须清空 pool_engine_ids，实际 {_r[9]!r}"
+    assert (_r[10] or "") == "degraded", f"重派应标记 degraded 广播，实际 {_r[10]!r}"
+
+    got = svc.claim_by_tag("coding", 36356)
+    assert got and got["id"] == "t_i3635_pool", (
+        f"重派后另一健康引擎必须能认领，实际 {got!r}")

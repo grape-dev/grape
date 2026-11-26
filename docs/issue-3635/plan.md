@@ -10,8 +10,14 @@
 | 重派范围 | 仅带 `issue_session_id` 的流水线任务 | 无会话标识的历史/直连任务无法按会话语义重建 |
 
 ## 兼容性
-- 无 schema 变更：重派计数/审计复用 `agent_tasks.errors` 结构化条目（同 #2793/#3339 惯例）。
-- `attempts` 沿用既有重派计数列。
+- schema：新增两列（同一注册式迁移 `202611260015`，owner=runtime）：
+  - `serial_wait_since`：同会话串行占槽的 900s 计时基线，**不改写** `created_at`
+    （后者同时驱动 FIFO `ORDER BY created_at` 与任务年龄/审计）；
+  - `no_session_redispatch_count`：无会话自动重派专用计数，**不复用** 通用 `attempts`
+    （dispatched/running 回收与 `_do_requeue` 都会自增 attempts，复用会误抑制重派）。
+- 重派同时清空 `pool_engine_ids` / `pool_engine_uids` 并置 `pool_engine_source='degraded'`，
+  降级为广播，保证池绑定任务可被另一健康引擎认领。
+- 审计仍写 `agent_tasks.errors` 结构化条目（`redispatch_attempt=1`，同 #2793/#3339 惯例）。
 - 认领侧不再凭单次可达性快照判死，统一交由 `_check_stale_queued_tasks` 限时窗口裁决
   （恢复 #1487 C 语义，`tests/runtime/test_issue_1487_local_engine_reachability.py` 转绿）。
 

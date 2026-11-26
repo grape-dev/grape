@@ -343,7 +343,8 @@ def _session_serial_holder(c, task_id: str) -> str:
     """Issue #3635：返回占用 ``task_id`` 同会话串行槽的 running/dispatched 兄弟 id。
 
     与 claim SQL 共用 ``_session_serial_conds``，保证「判死前核查」与「能否认领」
-    是同一把尺子。无兄弟/任务不存在/无会话标识 → 返回空串。
+    是同一把尺子。无兄弟/任务不存在/无会话标识 → 返回空串；查询异常 → 返回 None
+    （调用方本轮跳过判死：瞬时 DB 错误不能把合法串行任务误杀，fail-closed 于误杀）。
     Lock contract：调用方已持有 db_lock。
     """
     try:
@@ -366,13 +367,111 @@ def _session_serial_holder(c, task_id: str) -> str:
         return (_r[0] or "") if _r else ""
     except Exception as _e:
         log.warning(f"_session_serial_holder failed for task {task_id}: {_e}")
-        return ""
+        return None
 
 
-def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = "", task_user_id: int = 0) -> bool:
+def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0) -> bool:
+    """Issue #3635：repo/user scope 单一尺子（D105：user_id 走 has_user_id，禁止数值比较）。
+
+    读不到凭据行 / 元数据查询异常 → 放行（与历史口径一致，不因凭据缺失误杀引擎）。
+    Lock contract：调用方已持有 db_lock。
+    """
+    try:
+        from src.kernel.repo_key import from_repo_key as _frk
+        c.execute(
+            "SELECT rc.scope, rc.owner_id, rc.owner_name FROM agent_runtimes r "
+            "LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id WHERE r.id=?",
+            (int(eid),))
+        sr = c.fetchone()
+        if not sr:
+            return True
+        _scope = sr[0] or "global"
+        _owner = sr[1] or ""
+        _owner_name = sr[2] or ""
+        if _scope == "repo" and _owner:
+            _repo_norm = (_frk(repo_key) or "").strip()
+            if _repo_norm and (_frk(_owner) or "").strip() != _repo_norm:
+                return False
+        elif _scope == "user" and has_user_id(task_user_id) and _owner_name:
+            # user scope：引擎 owner_name 对应的 user_id 必须匹配 task.user_id
+            from src.domains.mgmt import public as _mgmt_public_acc
+            _engine_uid = _mgmt_public_acc.account_id_by_username_valid_any(
+                _owner_name, cursor=c) or 0
+            if _engine_uid != task_user_id:
+                return False
+    except Exception:
+        return True
+    return True
+
+
+def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0):
+    """Issue #3635：引擎判定的单一真源（健康 / probe / 后端 / tag / scope）。
+
+    原先可达性、不可达归因、无人认领归因各复制一份判定，scope 口径已漂移成
+    ``>0`` vs ``has_user_id``。这里统一算一次，三个消费方只读同一份 facts。
+
+    Returns None when the engine row is missing/unreadable, otherwise a dict:
+    - raw：name/status/healthy/probe/last_seen_at/cred/installed
+    - health_ok：健康可达唯一真源 engine_health_ok（Issue #592/#259/#1487）
+    - probe_ok：远端 probe 附加关；本机直连（cred=0）豁免
+    - backend_ok：后端健康态 claim_allowed（Issue #3928 R2）
+    - tag_ok / scope_ok：tag 能力与 repo/user scope
+    - physical（健康 + probe）、usable（physical + 后端 + tag + scope）
+
+    Lock contract：调用方已持有 db_lock。
+    """
+    from src.domains.runtime.engine.health import engine_health_ok as _health_ok_fn
+    try:
+        c.execute(
+            "SELECT name, status, healthy, probe_status, last_seen_at, credential_id, installed "
+            "FROM agent_runtimes WHERE id=?", (int(eid),))
+        r = c.fetchone()
+    except Exception:
+        return None
+    if not r:
+        return None
+    _facts = {
+        "id": int(eid), "name": r[0] or str(eid), "status": r[1] or "",
+        "healthy": r[2], "probe": r[3] or "", "last_seen_at": r[4],
+        "cred": r[5] or 0, "installed": r[6],
+    }
+    _facts["health_ok"] = bool(_health_ok_fn(
+        _facts["cred"], _facts["status"], _facts["healthy"], _facts["installed"],
+        _facts["last_seen_at"], stale_seconds=_RUNTIME_STALE_SECONDS))
+    # 认领侧对远端的附加关（既有口径，Issue #1487 未改）：probe 失败 = 引擎跑不了活。
+    # 本机直连不参与心跳/probe，豁免该关。
+    _facts["probe_ok"] = not (
+        _facts["cred"] and _facts["probe"] not in ("ok", "pending", ""))
+    _facts["physical"] = _facts["health_ok"] and _facts["probe_ok"]
+    if _facts["physical"]:
+        try:
+            c.execute(
+                "SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND enabled=1 "
+                "AND (tag=? OR tag='all') LIMIT 1", (_facts["id"], pool_tag))
+            _facts["tag_ok"] = bool(c.fetchone())
+        except Exception:
+            return None
+        _facts["scope_ok"] = _engine_scope_ok(
+            c, _facts["id"], repo_key=repo_key, task_user_id=task_user_id)
+    else:
+        _facts["tag_ok"] = False
+        _facts["scope_ok"] = False
+    try:
+        from src.domains.runtime.engine import backend_health as _bh_reach
+        _facts["backend_ok"] = bool(_bh_reach.claim_allowed(_facts["id"], cursor=c))
+    except Exception:
+        _facts["backend_ok"] = True
+    _facts["usable"] = (_facts["physical"] and _facts["backend_ok"]
+                        and _facts["tag_ok"] and _facts["scope_ok"])
+    return _facts
+
+
+def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = "", task_user_id=0) -> bool:
     """检查 pool_engine_ids 中的引擎是否有任何一个能真正认领该 tag 的任务。
 
-    检查维度：在线 + healthy + probe_status + 心跳新鲜（Issue #259）+ 有 tag 能力 + scope 匹配。
+    检查维度：在线 + healthy + probe_status + 心跳新鲜（Issue #259）+ 后端健康态
+    （Issue #3928 R2）+ 有 tag 能力 + scope 匹配。判定全部收敛到 ``_engine_facts``，
+    禁止在此复制——#1487 的根因就是派发侧与认领侧各拿一把尺子。
     返回 True = 池里有物理可达的引擎，应保留绑定并排队等待容量。
     返回 False = 池里全不可达，由调用方诚实失败，不能放行池外引擎。
     并发容量由实际认领检查；满槽是暂时忙碌，不是不可达（Issue #306）。
@@ -382,76 +481,16 @@ def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = ""
     防饿死由 _check_stale_queued_tasks 超时降级处理。
 
     Lock contract（Issue #259 Optional）：调用方必须已持有 db_lock。
-    本函数不再嵌套 with db_lock——生产 db_lock=RLock（可重入，嵌套无碍），
-    但测试 monkeypatch 裸 Lock（非重入）时嵌套获取会自死锁。
     所有调用点（claim / claim_by_tag / _check_stale_queued_tasks）均在 with db_lock 块内调用。
     """
-    from src.kernel.repo_key import from_repo_key
-    _repo_norm = (from_repo_key(repo_key) or "").strip()
+    c = _rt_db.cursor()
     for eid in engine_ids:
         try:
-            c = _rt_db.cursor()
-            # 健康可达判定统一走唯一真源 engine_health_ok（Issue #592/#259/#1487，对齐 origin/weekly-10）：
-            # 禁止在此复制判定——#1487 的根因就是派发侧与认领侧各拿一把尺子（派发说健康、认领说失联，
-            # 任务入队即判死）。本机直连（credential_id=0）按 installed+healthy，不判心跳新鲜度：
-            # 本机不参与 15s worker 心跳，last_seen_at 仅由 10min 本机探活循环刷新，套 100s 阈值
-            # 会把健康的本机引擎在其探活间隔内误判不可达（Seq #8093 直接 failed 的根因）。
-            c.execute(
-                "SELECT status, healthy, probe_status, last_seen_at, credential_id, installed "
-                "FROM agent_runtimes WHERE id=?", (eid,))
-            r = c.fetchone()
-            if not r:
-                continue
-            from src.domains.runtime.engine.health import engine_health_ok as _health_ok_fn
-            if not _health_ok_fn(r[4] or 0, r[0], r[1], r[5], r[3],
-                                 stale_seconds=_RUNTIME_STALE_SECONDS):
-                continue
-            _probe = r[2] or ""
-            if (r[4] or 0) and _probe not in ("ok", "pending", ""):
-                # 认领侧对远端的附加关（既有口径，Issue #1487 未改）：probe 失败 = 引擎跑不了活
-                continue
-            # Issue #3928 R2：池可达性统一叠加后端健康态（与 claim_allowed 同一把尺子）——
-            # 否则 degraded/unavailable 实例会被算成「池里有可达引擎」，任务入队后
-            # 派发选中又被认领拒绝，空转到 stale 判死。
-            try:
-                from src.domains.runtime.engine import backend_health as _bh_reach
-                if not _bh_reach.claim_allowed(eid, cursor=c):
-                    continue
-            except Exception:
-                pass
-            # 有 tag 能力？
-            c.execute(
-                "SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND enabled=1 "
-                "AND (tag=? OR tag='all') LIMIT 1", (eid, tag))
-            if not c.fetchone():
-                continue
-            # scope 匹配？
-            c.execute(
-                "SELECT rc.scope, rc.owner_id, rc.owner_name FROM agent_runtimes r "
-                "LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id WHERE r.id=?", (eid,))
-            sr = c.fetchone()
-            if sr:
-                _scope = sr[0] or "global"
-                _owner = sr[1] or ""
-                _owner_name = sr[2] or ""
-                if _scope == "repo" and _owner:
-                    _owner_norm = (from_repo_key(_owner) or "").strip()
-                    if _repo_norm and _owner_norm != _repo_norm:
-                        continue  # repo scope 但仓库不匹配
-                elif _scope == "user" and has_user_id(task_user_id) and _owner_name:
-                    # user scope：引擎 owner_name 对应的 user_id 必须匹配 task.user_id
-                    try:
-                        from src.domains.mgmt import public as _mgmt_public_acc
-                        _engine_uid = _mgmt_public_acc.account_id_by_username_valid_any(
-                            _owner_name, cursor=c) or 0
-                        if _engine_uid != task_user_id:
-                            continue  # user scope 但用户不匹配
-                    except Exception:
-                        pass
-            # 全部通过：有能干的引擎（物理可达）
-            return True
+            _facts = _engine_facts(c, eid, tag, repo_key, task_user_id)
         except Exception:
             continue
+        if _facts and _facts["usable"]:
+            return True
     return False
 
 
@@ -479,75 +518,53 @@ def _sync_event_failed(seq, reason: str, exit_code: int = 1, completed_at: str =
 
 
 def _classify_pool_unreachable_reasons(c, engine_ids: list, pool_tag: str = "",
-                                       repo_key: str = "", task_user_id: int = 0) -> dict:
-    """Issue #1487：逐引擎归类不可达原因，供失败文案分类展示（Issue #3635 目标分支缺此实现）。
+                                       repo_key: str = "", task_user_id=0) -> dict:
+    """Issue #1487 / #3635：逐引擎归类不可达原因，供失败文案分类展示。
 
-    分类（互斥，取首个命中）：
-    - offline：远端 status!=online / healthy!=1 / probe 异常；cred0 installed=0 或 healthy=0
-    - stale_heartbeat：远端 last_seen_at 过期或为空（cred0 豁免心跳，不会落此桶）
+    判定与 ``_engine_facts`` 同源，分类（互斥，取首个命中）：
+    - offline：status!=online / healthy!=1 / probe 异常 / cred0 installed=0 或 healthy=0
+    - stale_heartbeat：仅 last_seen_at 过期（cred0 豁免心跳，不会落此桶）
+    - backend_degraded：后端健康态 claim_allowed 拒绝（Issue #3928 R2）
     - no_tag：无 pool_tag 对应能力
     - scope_mismatch：repo/user scope 不匹配
+    - unclassified：所有尺子都通过却仍被判不可达（防御分类漏网，绝不归 offline）
     Lock contract：调用方已持有 db_lock。
     """
-    from src.kernel.repo_key import from_repo_key as _frk
-    _buckets = {"offline": [], "stale_heartbeat": [], "no_tag": [], "scope_mismatch": []}
-    _repo_norm = (_frk(repo_key) or "").strip()
+    _buckets = {"offline": [], "stale_heartbeat": [], "backend_degraded": [],
+                "no_tag": [], "scope_mismatch": [], "unclassified": []}
     for _eid in engine_ids:
         try:
-            c.execute(
-                "SELECT name, status, healthy, probe_status, last_seen_at, credential_id, installed "
-                "FROM agent_runtimes WHERE id=?", (int(_eid),))
-            _r = c.fetchone()
-            if not _r:
-                _buckets["offline"].append(str(_eid))
-                continue
-            _name = _r[0] or str(_eid)
-            _cred = _r[5] or 0
-            from src.domains.runtime.engine.health import engine_health_ok as _health_ok_fn
-            if not _health_ok_fn(_cred, _r[1], _r[2], _r[6], _r[4],
-                                 stale_seconds=_RUNTIME_STALE_SECONDS):
-                # 与 _check_pool_engines_reachable 同一把尺子，仅用于文案归因
-                if _cred == 0 or (_r[1] or "") not in ("online", "active"):
+            _f = _engine_facts(c, _eid, pool_tag, repo_key, task_user_id)
+        except Exception:
+            _f = None
+        if not _f:
+            _buckets["offline"].append(str(_eid))
+            continue
+        _name = _f["name"]
+        if not _f["physical"]:
+            if not _f["health_ok"]:
+                if _f["cred"] == 0 or _f["status"] not in ("online", "active"):
                     _buckets["offline"].append(_name)
-                elif (_r[2] if _r[2] is not None else 0) != 1 \
-                        or (_r[3] or "") not in ("ok", "pending", ""):
+                elif (_f["healthy"] if _f["healthy"] is not None else 0) != 1 \
+                        or _f["probe"] not in ("ok", "pending", ""):
                     _buckets["offline"].append(_name)
                 else:
                     _buckets["stale_heartbeat"].append(_name)
-                continue
-            c.execute(
-                "SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND enabled=1 "
-                "AND (tag=? OR tag='all') LIMIT 1", (int(_eid), pool_tag))
-            if not c.fetchone():
-                _buckets["no_tag"].append(_name)
-                continue
-            c.execute(
-                "SELECT rc.scope, rc.owner_id, rc.owner_name FROM agent_runtimes r "
-                "LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id WHERE r.id=?", (int(_eid),))
-            _sr = c.fetchone()
-            if _sr:
-                _scope = _sr[0] or "global"
-                _owner = _sr[1] or ""
-                _owner_name = _sr[2] or ""
-                if _scope == "repo" and _owner:
-                    _owner_norm = (_frk(_owner) or "").strip()
-                    if _repo_norm and _owner_norm != _repo_norm:
-                        _buckets["scope_mismatch"].append(_name)
-                        continue
-                elif _scope == "user" and task_user_id > 0 and _owner_name:
-                    try:
-                        from src.domains.mgmt import public as _mgmt_public_cls
-                        _engine_uid = _mgmt_public_cls.account_id_by_username_valid_any(
-                            _owner_name, cursor=c) or 0
-                        if _engine_uid != task_user_id:
-                            _buckets["scope_mismatch"].append(_name)
-                            continue
-                    except Exception:
-                        pass
-            # 兜底：逐项未命中 → 归 offline（防御分类漏网）
-            _buckets["offline"].append(_name)
-        except Exception:
-            _buckets["offline"].append(str(_eid))
+            else:
+                # 健康但 probe 失败（远端跑不了活）
+                _buckets["offline"].append(_name)
+            continue
+        if not _f["backend_ok"]:
+            _buckets["backend_degraded"].append(_name)
+            continue
+        if not _f["tag_ok"]:
+            _buckets["no_tag"].append(_name)
+            continue
+        if not _f["scope_ok"]:
+            _buckets["scope_mismatch"].append(_name)
+            continue
+        # 全部尺子通过：绝不再标 offline
+        _buckets["unclassified"].append(_name)
     return _buckets
 
 
@@ -604,6 +621,10 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
         _parts.append(f"无对应标签能力（{', '.join(_buckets['no_tag'])}）")
     if _buckets["scope_mismatch"]:
         _parts.append(f"scope 不匹配（{', '.join(_buckets['scope_mismatch'])}）")
+    if _buckets["backend_degraded"]:
+        _parts.append(f"后端健康降级（{', '.join(_buckets['backend_degraded'])}）")
+    if _buckets["unclassified"]:
+        _parts.append(f"未归类（{', '.join(_buckets['unclassified'])}）")
     _reason_detail = '；'.join(_parts) or '未知原因'
     _now = datetime.now(timezone.utc).isoformat()
     _reason = (f"绑定的 {len(engine_ids)} 台引擎全部不可达，任务停止派发"
@@ -615,16 +636,16 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
 
 
 def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
-                               repo_key: str = "", task_user_id: int = 0) -> str:
+                               repo_key: str = "", task_user_id=0) -> str:
     """Issue #3635：900s 安全网判死前的「无人认领」原因分类。
 
-    四个维度各自独立判定——不预设调用方已确认可达，也不复用会把「可达/能力/scope」
-    揉成单一布尔值的 ``_check_pool_engines_reachable``（否则 capability_mismatch /
-    physically_unreachable 会变成永不可达的死分支，且 scope 语义与判决漂移）：
+    各维度独立判定但共用 ``_engine_facts`` 单一尺子（物理可达 / 后端健康 / tag / scope），
+    不预设调用方已确认可达：
 
     - physically_unreachable：池内没有任何「物理可达」引擎（在线 + 健康 + probe + 心跳）；
-    - capability_mismatch：物理可达引擎里没有一个同时满足 tag 能力与 scope；
-    - all_busy：可用引擎（可达/有 tag 能力/scope 匹配）全部达到 max_concurrent 上限；
+    - backend_degraded：物理可达，但全部被后端健康态 claim_allowed 拒绝；
+    - capability_mismatch：物理可达且后端健康，但没有一个同时满足 tag 能力与 scope；
+    - all_busy：可用引擎（可达/后端/标签/scope 均通过）全部达到 max_concurrent 上限；
     - unclaimed：可用引擎有空槽却始终没有引擎来认领（claimer 未覆盖/进程未跑）。
 
     ``repo_key`` / ``task_user_id`` 用于 scope 判定，必须由调用方透传，保证分类口径与
@@ -632,64 +653,27 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
     """
     if not engine_ids:
         return "physically_unreachable"
-    from src.kernel.repo_key import from_repo_key as _frk
-    from src.domains.runtime.engine.health import engine_health_ok as _health_ok_fn
-    _repo_norm = (_frk(repo_key) or "").strip()
-    # 尺子 1：物理可达（不含 tag/scope，避免把能力问题误报成不可达）
     _physical = []
+    _usable = []
+    _backend_blocked = False
     for _eid in engine_ids:
         try:
-            c.execute(
-                "SELECT status, healthy, probe_status, last_seen_at, credential_id, installed "
-                "FROM agent_runtimes WHERE id=?", (int(_eid),))
-            _r = c.fetchone()
-            if not _r:
-                continue
-            if not _health_ok_fn(_r[4] or 0, _r[0], _r[1], _r[5], _r[3],
-                                 stale_seconds=_RUNTIME_STALE_SECONDS):
-                continue
-            _probe = _r[2] or ""
-            if (_r[4] or 0) and _probe not in ("ok", "pending", ""):
-                continue
-            _physical.append(int(_eid))
+            _f = _engine_facts(c, _eid, pool_tag, repo_key, task_user_id)
         except Exception:
+            _f = None
+        if not _f or not _f["physical"]:
             continue
+        _physical.append(int(_eid))
+        if not _f["backend_ok"]:
+            _backend_blocked = True
+            continue
+        if not (_f["tag_ok"] and _f["scope_ok"]):
+            continue
+        _usable.append(int(_eid))
     if not _physical:
         return "physically_unreachable"
-    # 尺子 2：tag 能力 + scope（可承接该任务）
-    _usable = []
-    for _eid in _physical:
-        try:
-            c.execute(
-                "SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND enabled=1 "
-                "AND (tag=? OR tag='all') LIMIT 1", (_eid, pool_tag))
-            if not c.fetchone():
-                continue
-            c.execute(
-                "SELECT rc.scope, rc.owner_id, rc.owner_name FROM agent_runtimes r "
-                "LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id WHERE r.id=?", (_eid,))
-            _sr = c.fetchone()
-            if _sr:
-                _scope = _sr[0] or "global"
-                _owner = _sr[1] or ""
-                _owner_name = _sr[2] or ""
-                if _scope == "repo" and _owner:
-                    if _repo_norm and (_frk(_owner) or "").strip() != _repo_norm:
-                        continue
-                elif _scope == "user" and has_user_id(task_user_id) and _owner_name:
-                    try:
-                        from src.domains.mgmt import public as _mgmt_public_acc
-                        _engine_uid = _mgmt_public_acc.account_id_by_username_valid_any(
-                            _owner_name, cursor=c) or 0
-                        if _engine_uid != task_user_id:
-                            continue
-                    except Exception:
-                        pass
-            _usable.append(_eid)
-        except Exception:
-            continue
     if not _usable:
-        return "capability_mismatch"
+        return "backend_degraded" if _backend_blocked else "capability_mismatch"
     # 尺子 3：满载判定（与 claim_by_tag 同一把 _real_active_count 尺子）
     for _eid in _usable:
         try:
@@ -705,6 +689,7 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
 
 _UNCLAIMED_REASON_TEXT = {
     "all_busy": "池内引擎全部满载（all_busy）",
+    "backend_degraded": "池内引擎后端健康降级（backend_degraded）",
     "capability_mismatch": "池内引擎能力标签不匹配（capability_mismatch）",
     "physically_unreachable": "池内引擎物理不可达（physically_unreachable）",
     "unclaimed": "池内引擎空闲但无 claimer 认领（unclaimed）",
@@ -1346,8 +1331,6 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
         return False
     from src.domains.runtime.engine.engine_select import _selector_match
     from src.domains.runtime.engine.agent_tags import load_engine_tags
-    from src.kernel.repo_key import from_repo_key
-    _repo_norm = (from_repo_key(repo_key) or "").strip()
     try:
         c = db.cursor()
         c.execute("SELECT id, status, healthy, probe_status, last_seen_at, credential_id "
@@ -1383,25 +1366,8 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
                       "AND (tag=? OR tag='all') LIMIT 1", (rid, tag))
             if not c.fetchone():
                 continue
-            c.execute(
-                "SELECT rc.scope, rc.owner_id, rc.owner_name FROM agent_runtimes r "
-                "LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id WHERE r.id=?", (rid,))
-            sr = c.fetchone()
-            if sr:
-                _scope = sr[0] or "global"
-                _owner = sr[1] or ""
-                _owner_name = sr[2] or ""
-                if _scope == "repo" and _owner:
-                    _owner_norm = (from_repo_key(_owner) or "").strip()
-                    if _repo_norm and _owner_norm != _repo_norm:
-                        continue
-                elif _scope == "user" and task_user_id > 0 and _owner_name:
-                    try:
-                        from src.domains.mgmt import public as _mg_acc2
-                        if _mg_acc2.account_id_by_username(_owner_name) != task_user_id:
-                            continue
-                    except Exception:
-                        pass
+            if not _engine_scope_ok(c, rid, repo_key=repo_key, task_user_id=task_user_id):
+                continue
             return True
     except Exception as e:
         log.warning(f"_check_pool_selector_reachable failed: {e}")
@@ -8233,18 +8199,22 @@ _STALE_QUEUED_HARD_THRESHOLD = int(
 def _mark_waiting_serialized_session(c, tid: str, holder: str):
     """Issue #3635：同会话兄弟仍占槽 → 跳过判死并重置 900s 硬窗口计时基线。
 
-    任务仍是 queued、不改状态；把计时基线 ``created_at`` 重置为当前时刻，使
-    「兄弟终态后重新计时」真正生效——只写 result_text 而不动计时基线，兄弟终态后的
-    下一轮 sweep 仍会拿原始 created_at 立即判死。result_text 记录
-    ``waiting_serialized_session=<holder>`` 供审计；仅当其为空或已是
+    任务仍是 queued、不改状态；计时基线写入专用列 ``serial_wait_since``，**不改写**
+    ``created_at``——后者同时驱动 FIFO（claim/claim_by_tag ``ORDER BY created_at``）
+    与任务年龄/审计，每次 sweep 重写会把排队任务挪到队尾、年龄失真。
+    result_text 记录 ``waiting_serialized_session=<holder>`` 供审计；仅当其为空或已是
     waiting_serialized_session=... 时覆盖，保留更具体的既有说明。
     """
     _now = datetime.now(timezone.utc).isoformat()
     _mark_text = (f"waiting_serialized_session={holder}（同 issue_session 已有 dispatched/running "
                   f"兄弟占槽，排队合法，兄弟终态后重新计时）")
+    # 旧库/精简测试 schema 可能尚无 serial_wait_since：回退旧行为（改写 created_at）保证
+    # 兼容，生产库由注册式迁移 202611260015 补列后走专用列。
+    _baseline_col = ("serial_wait_since" if "serial_wait_since" in _table_columns("agent_tasks")
+                     else "created_at")
     try:
         c.execute(
-            "UPDATE agent_tasks SET created_at=?, "
+            f"UPDATE agent_tasks SET {_baseline_col}=?, "
             "result_text=CASE WHEN COALESCE(result_text,'')='' "
             "OR result_text LIKE 'waiting_serialized_session=%' THEN ? ELSE result_text END "
             "WHERE id=? AND status='queued'",
@@ -8281,31 +8251,68 @@ def _check_stale_queued_tasks():
     try:
         with db_lock:
             c = _rt_db.cursor()
+            # 旧库/精简测试 schema 可能尚无 serial_wait_since：缺列时按空串取，基线回退
+            # created_at（生产库由迁移 202611260015 补列后走专用列）。
+            _serial_sel = ("serial_wait_since"
+                           if "serial_wait_since" in _table_columns("agent_tasks") else "''")
             # 查询超时的 queued 任务（带 pool_engine_ids 限定）
             c.execute(
-                "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at "
-                "FROM agent_tasks "
+                "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
+                f"{_serial_sel} FROM agent_tasks "
                 "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
                 "AND created_at <= ?",
                 (cutoff,))
             stale_tasks = c.fetchall()
+            import json as _json
+            from src.domains.runtime.engine.health import parse_dt as _parse_dt
+
+            def _hard_baseline_epoch(created_at, serial_wait_since):
+                """硬窗口起点 = max(created_at, serial_wait_since) 的 epoch。
+
+                占槽命中写 serial_wait_since（不改 created_at 的 FIFO/年龄语义）；任务被
+                重派/回炉后 created_at 会刷新为 now，取两者较大值即可保证「最近一次计时
+                基线」，无需在 claim/requeue 各路径清列。用 epoch 数值比较（parse_dt）而非
+                ISO 字符串，兼容 ' ' 与 'T' 混排/后端口径差异（Issue #9495 同款教训）。
+                """
+                _epochs = []
+                for _v in (created_at, serial_wait_since):
+                    if not _v:
+                        continue
+                    try:
+                        _e = _parse_dt(_v)
+                    except Exception:
+                        _e = None
+                    if _e is not None:
+                        _epochs.append(_e)
+                return max(_epochs) if _epochs else None
+
+            _hard_cutoff_epoch = (datetime.now(timezone.utc)
+                                  - timedelta(seconds=_STALE_QUEUED_HARD_THRESHOLD)).timestamp()
+            _selector_hard_reason = (
+                f"[SELECTOR_UNCLAIMED] selector 池在 {_STALE_QUEUED_HARD_THRESHOLD}s 内未被任何引擎认领"
+                f"（可达但无 claimer 领取），任务停止派发（Issue #3635 排队超时安全网）")
             # Issue #1208：selector 任务超时降级段（两池列为空，按 pool_selector 圈池判定；
             # 文案分流走单函数现算——重派/重判不信旧结论）
             try:
                 c.execute(
-                    "SELECT id, pool_selector, pool_tag, repo_key, user_id FROM agent_tasks "
+                    "SELECT id, pool_selector, pool_tag, repo_key, user_id, created_at, "
+                    f"{_serial_sel} FROM agent_tasks "
                     "WHERE status='queued' AND pool_selector IS NOT NULL AND pool_selector!='' "
                     "AND created_at <= ?",
                     (cutoff,))
-                for tid, psel, task_tag, task_repo, task_uid in c.fetchall():
+                for (tid, psel, task_tag, task_repo, task_uid,
+                     _t_created, _t_serial) in c.fetchall():
                     try:
                         _sel = json.loads(psel)
                     except Exception:
                         continue
                     if not isinstance(_sel, dict) or not (_sel.get("tags") or []):
                         continue
-                    # Issue #3635：同会话兄弟占槽 → 排队合法，跳过本轮（与 id 轨同源判定）
+                    # Issue #3635：同会话兄弟占槽 → 排队合法，跳过本轮（与 id 轨同源判定）。
+                    # 查询异常（None）→ 本轮跳过判死，不用瞬时 DB 错误误杀合法任务。
                     _holder = _session_serial_holder(c, tid)
+                    if _holder is None:
+                        continue
                     if _holder:
                         _mark_waiting_serialized_session(c, tid, _holder)
                         continue
@@ -8316,36 +8323,37 @@ def _check_stale_queued_tasks():
                                         user_id=task_uid or 0)
                     except Exception as _re:
                         log.warning(f"_check_stale_queued_tasks: selector reason failed for {tid}: {_re}")
-                    # 与 id 轨「池中有健康引擎 → 继续等待」语义对齐（审查整改）：
-                    # - 无失败原因（存在健康命中引擎）→ 继续等待，不误杀；
-                    # - 有失败原因但引擎物理可达（低健康瞬态）→ 仍在限时等待语义内，继续等待；
-                    # 仅当失败原因非空且无可达引擎时才判死（_check_pool_selector_reachable 接线）。
-                    if not _reason:
-                        continue
                     try:
                         _reachable = _check_pool_selector_reachable(
                             _sel, task_tag or "", repo_key=task_repo or "", task_user_id=task_uid or 0)
                     except Exception as _rc:
                         log.warning(f"_check_stale_queued_tasks: selector reachable check failed for {tid}: {_rc}")
                         _reachable = False
-                    if _reachable:
+                    _sel_baseline = _hard_baseline_epoch(_t_created, _t_serial)
+                    _sel_hard_expired = (_sel_baseline is not None
+                                         and _sel_baseline <= _hard_cutoff_epoch)
+                    # 与 id 轨语义对齐：
+                    # - 无失败原因 / 引擎可达（低健康瞬态）→ 硬窗口内继续等待；
+                    # - 超过 _STALE_QUEUED_HARD_THRESHOLD 仍无人认领 → 安全网判死（不再永久 continue）；
+                    # - 有失败原因且无可达引擎 → 配置/物理死，立即判死。
+                    if not _reason or _reachable:
+                        if not _sel_hard_expired:
+                            continue
+                        _fail_task_selector(c, tid, _selector_hard_reason)
                         continue
                     _fail_task_selector(c, tid, _reason)
             except Exception as _se1208:
                 log.warning(f"_check_stale_queued_tasks: selector sweep failed: {_se1208}")
             if not stale_tasks:
                 return
-            import json as _json
-            from src.domains.runtime.engine.health import parse_dt as _parse_dt
-            # Issue #3635：硬窗口起点用 created_at——占槽命中时 _mark_waiting_serialized_session
-            # 会把它重置为当前时刻，兄弟终态后重新获得完整 900s。用 epoch 数值比较（parse_dt）
-            # 而非 ISO 字符串，兼容 ' ' 与 'T' 混排/后端口径差异（Issue #9495 同款教训）。
-            _hard_cutoff_epoch = (datetime.now(timezone.utc)
-                                  - timedelta(seconds=_STALE_QUEUED_HARD_THRESHOLD)).timestamp()
-            for tid, peids, task_tag, task_repo, task_uid, task_created in stale_tasks:
+            for (tid, peids, task_tag, task_repo, task_uid,
+                 task_created, task_serial) in stale_tasks:
                 # Issue #3635：判死前先核查同会话串行占槽。同 issue_session 已有
                 # dispatched/running 兄弟 → 排队合法，本轮跳过并重置计时基线。
+                # 查询异常（None）→ 本轮跳过判死（fail-closed 于误杀）。
                 _holder = _session_serial_holder(c, tid)
+                if _holder is None:
+                    continue
                 if _holder:
                     _mark_waiting_serialized_session(c, tid, _holder)
                     continue
@@ -8359,9 +8367,9 @@ def _check_stale_queued_tasks():
                 _reachable = _check_pool_engines_reachable(
                     _engine_ids, task_tag or "", task_repo or "", task_user_id=task_uid or 0)
                 _has_healthy = _check_pool_has_healthy(_engine_ids)
-                _created_epoch = _parse_dt(task_created)
-                _hard_expired = (_created_epoch is not None
-                                 and _created_epoch <= _hard_cutoff_epoch)
+                _baseline_epoch = _hard_baseline_epoch(task_created, task_serial)
+                _hard_expired = (_baseline_epoch is not None
+                                 and _baseline_epoch <= _hard_cutoff_epoch)
                 if _has_healthy:
                     if not _reachable:
                         log.warning(f"_check_stale_queued_tasks: engine(s) {_engine_ids} healthy by score "

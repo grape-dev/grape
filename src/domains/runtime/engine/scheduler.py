@@ -2653,6 +2653,19 @@ NO_SESSION_REDISPATCH_CODE = "NO_SESSION_REDISPATCH"
 NO_SESSION_REDISPATCH_MAX = 1
 
 
+def _scheduler_agent_task_columns() -> set:
+    """agent_tasks 实际列（旧库/精简测试 schema 兼容探测；MySQL PRAGMA 失败则回退）。"""
+    try:
+        return {str(r[1]) for r in
+                db.cursor().execute("PRAGMA table_info('agent_tasks')").fetchall()}
+    except Exception:
+        try:
+            from src.domains.runtime.engine.service import _table_columns
+            return _table_columns("agent_tasks")
+        except Exception:
+            return set()
+
+
 def _has_no_session_redispatch(errs: list) -> bool:
     """是否已经历过「无会话自动重派」（同 task 只允许一次）。"""
     for e in errs:
@@ -2667,9 +2680,15 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
     """Issue #3635：600s 无会话原地重派一次（原子、可审计）。
 
     把 pending_self_report 任务复位回 queued：清 started_at/pending_since、归零 runtime_id、
-    attempts+1、复位 stream/self_report/exit_code/result，回填 pool_tag/pool_agent_type
-    防永久 queued（对齐 _requeue_no_progress 的重派复位惯例），并把审计条目写入 errors：
+    复位 stream/self_report/exit_code/result，回填 pool_tag/pool_agent_type 防永久 queued
+    （对齐 _requeue_no_progress 的重派复位惯例），并把审计条目写入 errors：
     ``redispatch_attempt=1`` + 原判死原因 + 重派目标。归还 busy slot、事件回 pending。
+
+    关键点（PR #2353 复审）：
+    - 计数只增 ``no_session_redispatch_count`` 专用列，**不碰通用 attempts**——后者会被
+      dispatched/running 回收与 _do_requeue 无关自增，复用会把自动重派误抑制；
+    - 清空 ``pool_engine_ids`` / ``pool_engine_uids``（pool_engine_source 标 degraded），
+      降级为广播——否则池绑定任务重派后仍只能由原（故障）引擎认领。
     返回 True = 本次成功重派；False = 并发下已被其它路径处理（不覆盖终态）。
     """
     from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS
@@ -2685,11 +2704,26 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
         "target_pool_agent_type": _ptype,
         "at": _now,
     }
+    # 旧库/精简测试 schema 可能尚无新列：逐列探测，缺列时回退旧列（生产库由迁移
+    # 202611260015 补齐后走专用列/清池广播）。
+    _cols = _scheduler_agent_task_columns()
+    _rc_assign = ("no_session_redispatch_count=COALESCE(no_session_redispatch_count,0)+1"
+                  if (not _cols or "no_session_redispatch_count" in _cols)
+                  else "attempts=COALESCE(attempts,0)+1")
+    _pool_reset = []
+    if not _cols or "pool_engine_ids" in _cols:
+        _pool_reset.append("pool_engine_ids=''")
+    if not _cols or "pool_engine_uids" in _cols:
+        _pool_reset.append("pool_engine_uids=''")
+    if not _cols or "pool_engine_source" in _cols:
+        _pool_reset.append("pool_engine_source='degraded'")
+    _pool_reset_sql = (", " + ", ".join(_pool_reset)) if _pool_reset else ""
     try:
         cur = c.execute(
             "UPDATE agent_tasks SET status='queued', started_at=NULL, pending_since=NULL, "
-            "runtime_id=0, attempts=COALESCE(attempts,0)+1, stream_ended=0, self_reported=0, "
-            "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?, "
+            f"runtime_id=0, {_rc_assign}, stream_ended=0, self_reported=0, "
+            "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?"
+            f"{_pool_reset_sql}, "
             "errors=? WHERE id=? AND status='pending_self_report'",
             (_tag, _ptype, _now,
              json.dumps((list(errs) + [_entry])[-TASK_ERROR_SLOTS:], ensure_ascii=False),
@@ -2774,10 +2808,14 @@ def _sweep_pending_self_report_timeouts() -> int:
         _full_window_expired = set()
         with db_lock:
             c = db.cursor()
+            # 旧库/精简测试 schema 缺新列时回退 attempts（仅兼容旧库，生产库有专用列）。
+            _cols = _scheduler_agent_task_columns()
+            _rc_sel = ("no_session_redispatch_count"
+                       if (not _cols or "no_session_redispatch_count" in _cols) else "attempts")
             c.execute(
                 "SELECT id, event_seq, runtime_id, pending_since, runtime_session_id, "
                 "self_reported, issue_session_id, errors, pool_tag, pool_agent_type, agent_type, "
-                "attempts "
+                f"{_rc_sel} "
                 "FROM agent_tasks "
                 "WHERE status='pending_self_report' AND pending_since IS NOT NULL "
                 "AND pending_since != ''"
@@ -2822,20 +2860,23 @@ def _sweep_pending_self_report_timeouts() -> int:
                 if float(_ts) > _limit:
                     continue
                 _errs = parse_task_errors(_r[7])
-                _already_redispatched = _has_no_session_redispatch(_errs)
                 try:
-                    _attempts = int(_r[11] or 0)
+                    _redispatch_count = int(_r[11] or 0)
                 except (TypeError, ValueError):
-                    _attempts = 0
+                    _redispatch_count = 0
+                # 专用计数（只数 no_session_redispatch_count + errors 标记），不复用全局
+                # attempts——attempts 会被 dispatched/running 回收与 _do_requeue 无关自增，
+                # 用它当闸门会让「无会话」任务永远拿不到 AC3 的自动重派机会。
+                _already_redispatched = (
+                    _has_no_session_redispatch(_errs)
+                    or _redispatch_count >= NO_SESSION_REDISPATCH_MAX)
                 # Issue #3635：600s 无会话先自动重派一次；重派仍无会话才终态。
                 # 仅当尚在完整自报窗口（< PENDING_SELF_REPORT_TIMEOUT）内才重派——
                 # 已挂满 90 分钟的任务重派也无意义，直接按原逻辑判死。
                 # 只对带 issue_session_id 的流水线任务重派：无会话标识的历史/直连任务
                 # 无法按会话语义重建执行，保持既有判死语义。
-                # 双保险：errors 仅保留最近 TASK_ERROR_SLOTS 条，重派审计条目可能被后续
-                # 错误挤出窗口（→ 二次重派）；attempts 已 +1 亦视为已重派过。
                 if (not _has_session and not _already_redispatched
-                        and _attempts < NO_SESSION_REDISPATCH_MAX
+                        and _redispatch_count < NO_SESSION_REDISPATCH_MAX
                         and float(_ts) > _cutoff_ts
                         and str(_r[6] or "").strip()):
                     if _redispatch_no_session_task(
@@ -2843,10 +2884,12 @@ def _sweep_pending_self_report_timeouts() -> int:
                             _errs, _reason_no_session):
                         _redispatched.append(_r[0])
                         continue
+                    # 返回 False = 并发下已被其它路径处理（可能已 requeue）；
+                    # 不能再把本行塞进 _pending_rows，否则会用 timeout_failed 覆盖它。
+                    continue
                 if float(_ts) <= _cutoff_ts:
                     _full_window_expired.add(_r[0])
-                if not _has_session and (_already_redispatched
-                                         or _attempts >= NO_SESSION_REDISPATCH_MAX):
+                if not _has_session and _already_redispatched:
                     _second_strike.add(_r[0])
                 # 下游按 4 元组解包；把「无会话」标记塞进第 4 位之外的 map
                 _pending_rows.append((_r[0], _r[1], _r[2], _r[3], _has_session))
