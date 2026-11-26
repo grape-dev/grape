@@ -46,7 +46,7 @@
 # 可调参数（环境变量覆盖，watchdog unit 经 /etc/grape/grape.env 注入）：
 #   GRAPE_WATCHDOG_UNIT           探活/重启的 systemd 单元（默认 grape@worker.service）
 #   GRAPE_WATCHDOG_HOST/PORT      探活地址（默认 127.0.0.1:38083，仓库事实源；
-#                                 旧单机 8083 部署如 master-004 需覆写 PORT=8083，
+#                                 旧单机 8083 部署如 example-master-004 需覆写 PORT=8083，
 #                                 安装器会校验其与 worker 端口一致，不一致直接失败）
 #   GRAPE_WATCHDOG_PING_PATH      就绪探活路径（默认 /api/ping）
 #   GRAPE_WATCHDOG_INTERVAL        探活周期秒（默认 20）

@@ -586,7 +586,7 @@ groups:
       # Issue #4438：看门狗重启风暴看护——单机 1 小时总重启增量 > 2 即预警。
       # 总重启 = systemd NRestarts，已含看门狗发起的 restart 与 Restart=always 自愈重启，
       # 因此不再与 restarts_total（仅看门狗归因子集）相加，避免重复计数。
-      # 验收口径：单机 NRestarts 1h 增量 ≤ 2；master-004 事故峰值 37 次/47min。
+      # 验收口径：单机 NRestarts 1h 增量 ≤ 2；example-master-004 事故峰值 37 次/47min。
       # unit 选择器限定到 worker 单元，避免其它同名序列串入。
       - alert: GrapeWorkerWatchdogRestartStorm
         expr: increase(grape_worker_unit_nrestarts_total{unit="grape@worker.service"}[1h]) > 2

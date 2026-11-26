@@ -14,7 +14,7 @@ _cascade_event_terminal: failed for event 108362 -> cancelled: not all arguments
 _cascade_event_terminal: failed for event 108367 -> cancelled: not all arguments converted during string formatting
 ```
 
-- 只涉及 3 个固定事件，4 台主控（ecs-grape-master-001/002/003/004）各按 15 分钟周期重复重试；
+- 只涉及 3 个固定事件，4 台主控（example-master-001/002/003/004）各按 15 分钟周期重复重试；
 - 任务早已终态、事件停在活跃态 → A2A 去重被长期阻断（只能靠 `event_active_guard` TTL 30min 兜底）；
 - 事件终态、补偿归因字段（`cascade_reason`/`report_missing`/`triggered_by`/…）与真实结论全部丢失；
 - 与 #3877（`cascade_reason` 缺列 → 1054）不是同一错误类，两条失败路径并存。

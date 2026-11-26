@@ -10,7 +10,7 @@
 
 - `src/domains/mgmt/auth/credential_crypto.py` `_load_keys`：密钥环无有效项时不 latch；生产环境仅当密钥集合**恰好等于** `{"dev"}` 才拒绝。配置里同时含 `dev` 与真实密钥且 `dev` 排在首位时，当前签发 kid 仍可能是 `dev`。
 - `src/domains/runtime/engine/env_extra_security.py` `decrypt_env_extra`：解不开时只打一条不含 `task_id/host/kid/credential_id` 的 WARNING 后返回 `{}`，与「本来未配置」无法区分。
-- 生产 Loki 2026-11-25 13:00–14:00：该 WARNING 27 条（master-001=9、master-002=18）。
+- 生产 Loki 2026-11-25 13:00–14:00：该 WARNING 27 条（example-master-001=9、example-master-002=18）。
 
 ## 期望行为
 

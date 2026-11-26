@@ -6,7 +6,7 @@
 ## Objective
 
 修复 `grape-worker-watchdog.sh` 在 worker 启动窗口（实测 14–16s，内存压力下更久）把
-「启动中」误判为 wedged 的 4 处叠加缺陷，消除自激重启风暴（master-004 47 分钟 37 次重启、
+「启动中」误判为 wedged 的 4 处叠加缺陷，消除自激重启风暴（example-master-004 47 分钟 37 次重启、
 18,267 次 502），并把看门狗脚本与 systemd unit 纳入仓库 `deploy/systemd/` 受控，使修复
 可通过流水线交付与回归。
 
