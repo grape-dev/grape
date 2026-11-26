@@ -1,4 +1,8 @@
-"""runtime_credentials 的 /tmp janitor 清理计数列（迁移 202611250014）。
+"""runtime_credentials 的 /tmp janitor 清理计数列（迁移 202611260003）。
+
+版本号沿革：原取 202611250014，合入后发现与基线 #4366 的 event_agent_logs 迁移
+撞号（其先合入并已在核号后占用），撞号会被版本表判「已执行」而永久跳过 DDL——
+rebase 至基线尖端（占用至 202611260002）后改号 202611260003（同 #3759 取号口径）。
 
 Issue #4445：worker 节点 ``/tmp`` 为 tmpfs（占用即钉住物理内存），长期被任务派生残留
 占满；新增 janitor 按 TTL 回收后需要可回归的数值证据。worker 在
@@ -58,14 +62,14 @@ def verify_tmp_janitor_metrics_columns(conn=None) -> None:
     missing = [col for col, _ in COLUMNS if col not in present]
     if missing:
         raise RuntimeError(
-            f"202611250014 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202611260003 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202611250014 post_check 通过：{TABLE} tmp janitor 指标列齐全"
+    log.info(f"202611260003 post_check 通过：{TABLE} tmp janitor 指标列齐全"
              f"（{len(COLUMNS)} 列）")
 
 
 MIGRATION = {
-    "version": "202611250014",
+    "version": "202611260003",
     "name": "issue4445-tmp-janitor-metrics-columns",
     "kind": "safe",
     "fn": add_tmp_janitor_metrics_columns,

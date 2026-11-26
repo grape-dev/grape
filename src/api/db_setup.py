@@ -12422,12 +12422,16 @@ register_migration(
     post_check=_post_acp_state_db_metrics_columns,
 )
 
+# Issue #4445：worker /tmp janitor 指标列（注册式迁移，safe + post_check）。
+# 版本号取 202611260003：原 202611250014 与基线 #4366 的 event_agent_logs 迁移撞号
+# （其先合入并经 cb59f600f 核号占用 014），撞号会被版本表判「已执行」永久跳过；
+# rebase 至基线尖端（当日号段占用至 202611260002）后顺延取 003。
 from src.domains.runtime.migrations.tmp_janitor_metrics_columns import (
     add_tmp_janitor_metrics_columns as _fn_tmp_janitor_metrics_columns,
     verify_tmp_janitor_metrics_columns as _post_tmp_janitor_metrics_columns,
 )
 register_migration(
-    version="202611250014",
+    version="202611260003",
     name="issue4445-tmp-janitor-metrics-columns",
     kind="safe",
     fn=_fn_tmp_janitor_metrics_columns,

@@ -8,7 +8,7 @@
 | `src/domains/runtime/engine/state_db_maintenance.py` | `worker_metrics_snapshot()` 合并 janitor 累计量 |
 | `src/domains/runtime/routes/runtime.py` | `HeartbeatBody` 增 2 列并写入 UPDATE |
 | `src/domains/runtime/migrations/tmp_janitor_metrics_columns.py` | 新增注册式迁移（safe + post_check） |
-| `src/api/db_setup.py` | 注册迁移 `202611250014` |
+| `src/api/db_setup.py` | 注册迁移 `202611260003`（原 `202611250014` 与基线 #4366 的 event_agent_logs 迁移撞号改号；撞号会被版本表判「已执行」永久跳过 DDL） |
 | `src/domains/insight/observability/tmp_usage.py` | 新增 tmpfs 水位 + janitor 指标 install/collect；**节点侧** `grape_node_tmp_*` 由心跳落库行采样 |
 | `src/domains/runtime/public/__init__.py` | 登记 `runtime_credentials_tmp_rows`（insight 采样用 owner 读口） |
 | `src/domains/insight/observability/__init__.py` | 注册 install + on_metrics_scrape 采样；`METRICS_ADDR` 已设但缺 `prometheus_client` 时显式 warning |
@@ -42,7 +42,7 @@
 进程也**没有** `/metrics` 端点——只靠 worker 侧 gauge，节点 /tmp 告警永远不会触发。
 
 1. **节点通路（主）**：worker 心跳把 `tmp_percent` 与 janitor 累计量写入 `runtime_credentials`
-   （迁移 202611250014）→ 控制面 `/metrics` scrape 时按 host 采样为
+   （迁移 202611260003）→ 控制面 `/metrics` scrape 时按 host 采样为
    `grape_node_tmp_used_ratio{host}` / `grape_node_tmp_janitor_removed_items_total{host}` /
    `grape_node_tmp_janitor_removed_bytes_total{host}`（同 Issue #3773 的 `grape_acp_state_db_*`）。
 2. **控制面本机通路**：`grape_tmpfs_used_ratio{mount}` / `grape_tmp_janitor_*`，仅在装了

@@ -9,7 +9,7 @@ import pytest
 
 from src.api import db_setup as ds
 
-MIG_VERSION = "202611250014"
+MIG_VERSION = "202611260003"
 MIG_NAME = "issue4445-tmp-janitor-metrics-columns"
 TABLE = "runtime_credentials"
 COLUMNS = (
