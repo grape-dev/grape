@@ -20,9 +20,73 @@ import asyncio
 import contextlib
 import io
 import os
+from typing import TYPE_CHECKING
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.kernel.config import log
+
+if TYPE_CHECKING:  # 仅类型标注；运行期在函数内 import，避免启动链变重
+    from src.api.openapi_merge import ContractDumpResult
+
+
+def _contract_dump_retry_attempts() -> int:
+    """契约 dump 后台重试上限（Issue #4326，默认 3 次）。"""
+    try:
+        return max(1, int(os.environ.get("GRAPE_CONTRACT_DUMP_RETRY_ATTEMPTS") or 3))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _contract_dump_retry_delay_seconds() -> float:
+    """契约 dump 重试间隔秒数（Issue #4326，默认 20s，给 peer 进程就绪/渲染超时留窗口）。"""
+    try:
+        return max(0.0, float(os.environ.get("GRAPE_CONTRACT_DUMP_RETRY_DELAY_SECONDS") or 20))
+    except (TypeError, ValueError):
+        return 20.0
+
+
+async def dump_contract_with_retry(
+    app, *, attempts: int | None = None, delay: float | None = None
+) -> "ContractDumpResult | None":
+    """落盘对外契约并在降级时有上限重试（Issue #4326）。
+
+    背景：四进程下 peer（worker/event/insight）可能稍晚于 mgmt 就绪，或单次渲染超时；
+    `dump_contract` 是 fail-open 的（降级也落盘并标 `x-contract-missing-groups`），
+    但「一次失败 = 永久冻结」的根因是本进程内只有启动期一个调用点。这里补上有上限
+    的后台重试：`complete=True`（合并结果过门禁且已落盘）立即结束，成功后
+    `openapi_merge._DUMPED` 锁存，后续调用幂等短路。
+
+    失败只降级、不抛出（契约落盘不得阻断启动）。
+    """
+    from src.api.openapi_merge import dump_contract
+
+    attempts = attempts if attempts is not None else _contract_dump_retry_attempts()
+    delay = delay if delay is not None else _contract_dump_retry_delay_seconds()
+    attempts = max(1, int(attempts))
+    result: "ContractDumpResult | None" = None
+    for attempt in range(1, attempts + 1):
+        try:
+            result = await asyncio.to_thread(dump_contract, app)
+        except Exception as e:
+            log.warning(f"OpenAPI: contract dump failed (attempt {attempt}/{attempts}): {e}")
+            result = None
+        else:
+            if result.complete:
+                return result
+            log.warning(
+                "OpenAPI: contract dump degraded (attempt %d/%d): missing groups=%s "
+                "paths=%s/%s — fail-open 落盘，继续重试",
+                attempt, attempts, list(result.missing_groups),
+                result.endpoint_count, result.baseline_endpoint_count,
+            )
+        if attempt < attempts and delay > 0:
+            await asyncio.sleep(delay)
+    log.warning(
+        "OpenAPI: contract dump incomplete after %d attempt(s); "
+        "/static/openapi.json 保留 fail-open 草稿（%s），下次启动再重试",
+        attempts, "x-contract-missing-groups",
+    )
+    return result
 
 
 class _StructuredScriptOutput(io.TextIOBase):
@@ -157,11 +221,12 @@ async def start_mgmt_tasks(app) -> dict:
         # 契约落盘同理：合并四进程 spec + 写 JSON 只是产出文件，不影响本进程对外服务。
         # 之前它在启动同步路径上，每次启动都让端口晚几秒可用。
         async def _dump_contract_bg():
+            # Issue #4326：fail-open 落盘 + 有上限后台重试（peer 稍晚就绪/单次超时时再刷新），
+            # 不再「一次失败 = /static/openapi.json 永久冻结」。
             try:
-                from src.api.openapi_merge import dump_contract
-                await asyncio.to_thread(dump_contract, app)
-            except Exception as e:
-                log.warning(f"OpenAPI: contract dump failed: {e}")
+                await dump_contract_with_retry(app)
+            except Exception as e:  # 兜底：契约落盘不得影响启动
+                log.warning(f"OpenAPI: contract dump retry loop failed: {e}")
         asyncio.create_task(_dump_contract_bg())
 
         # lease 模式：默认开启（方式 A），BOT_LEASE_DISABLED=true 退回旧模式

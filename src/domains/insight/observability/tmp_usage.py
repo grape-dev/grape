@@ -25,6 +25,7 @@ observability.__init__ 注册；worker 包无 prometheus_client 时 Gauge 为 no
 """
 import os
 import shutil
+from datetime import datetime, timezone
 
 try:
     from prometheus_client import Gauge
@@ -102,11 +103,43 @@ def collect_tmp_usage() -> None:
         return
 
 
+def _node_metric_stale_seconds() -> float:
+    """节点指标时效窗（秒）：``last_seen_at`` 超窗的 host 不再暴露序列。
+
+    QA 第二轮 Optional：采样只过滤 ``status != 'revoked'`` 时，worker 下线/失联后
+    gauge 会保留最后值——一台曾经 92% 的节点会**永久**触发
+    ``GrapeWorkerTmpUsageCritical``（``for: 5m`` 对静态值无效）。默认 1h（worker 心跳
+    间隔的 12~60 倍），``GRAPE_NODE_TMP_STALE_SECONDS`` 可调。
+    """
+    try:
+        v = float(os.environ.get("GRAPE_NODE_TMP_STALE_SECONDS", "3600") or 3600)
+        return v if v > 0 else 3600.0
+    except (TypeError, ValueError):
+        return 3600.0
+
+
+def _last_seen_stale(raw) -> bool:
+    """``last_seen_at`` 是否超出时效窗（解析不出来的值不判过期，保持原行为）。"""
+    try:
+        _s = str(raw or "").strip().replace("Z", "+00:00")
+        if not _s:
+            return False
+        dt = datetime.fromisoformat(_s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - dt).total_seconds()
+    except Exception:
+        return False
+    return age > _node_metric_stale_seconds()
+
+
 def _collect_node_tmp_metrics() -> None:
     """按 host 采样 worker 心跳上报的 /tmp 水位与 janitor 累计量。
 
     同一 host 可能有多行凭据（worker 上报真实值 + 控制面进程的 0 值行），无 ORDER BY
     的逐行 set 会被后一行覆盖 → 先按 host 取 ``tmp_percent`` 最大的一行（同 #3773）。
+    ``last_seen_at`` 超时效窗的 host 跳过（QA 第二轮 Optional）：否则失联节点会把
+    最后一次读数永久钉在 gauge 上，告警再也不消失。
     """
     if _node_ratio_gauge is None or _node_janitor_items_gauge is None \
             or _node_janitor_bytes_gauge is None:
@@ -118,9 +151,12 @@ def _collect_node_tmp_metrics() -> None:
         return
     best: dict[str, tuple] = {}
     for row in rows or []:
-        values = list(row) + [None] * 5
-        device_name, name, tmp_percent, items, freed = values[:5]
+        values = list(row) + [None] * 6
+        device_name, name, tmp_percent, items, freed, last_seen = values[:6]
         host = str(device_name or name or "unknown")
+        if _last_seen_stale(last_seen):
+            # 失联节点（同 host 若还有新鲜行，下面照常按最优行覆盖）
+            continue
         try:
             rank = float(tmp_percent or 0)
         except (TypeError, ValueError):

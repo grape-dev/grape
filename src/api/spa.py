@@ -336,11 +336,16 @@ document.documentElement.classList.remove('i18n-loading');})();
         html = _inject_email_configured(html)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
+    # Issue #3743：双前缀兼容——同一处理器叠加两条路由键（禁止复制实现）。
+    # 线上仍有旧前端产物按 /api/faro/collect 上报（此前路径命中 GET 兜底 → 405，
+    # 前端 RUM 全丢 6,078 条/日）；补注册 /api 前缀后两路径行为完全等价。
     @_spa_post(app, "/faro/collect")
+    @_spa_post(app, "/api/faro/collect")
     async def faro_collect_proxy(request: Request):
         """Faro 上报反代 → Alloy faro.receiver（前端 RUM）。
 
         同源路径，避免浏览器直连内部地址 + 硬编码 host。
+        路由键两条：/faro/collect（新口径）与 /api/faro/collect（线上旧产物兼容）。
         上游必须由 GRAPE_FARO_UPSTREAM 提供；未配置时返回 503 disabled。
         透传 JSON body（gzip 由 SDK 自带 transport 处理），非 2xx 原样透传状态码。
 

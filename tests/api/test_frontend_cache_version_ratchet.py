@@ -32,7 +32,7 @@ FROZEN = {
         'dashboard-view.js': '96',
         'deeplink.js': '1',
         'event-view.js': '68',
-        'faro.js': '8',
+        'faro.js': '9',
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '57',

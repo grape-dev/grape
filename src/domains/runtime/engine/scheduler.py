@@ -140,7 +140,12 @@ _NOT_DISPATCHABLE_SEEN: dict[int, str] = {}
 # 修复：环境性失败单独归类，走「指数退避 → 连续同因熔断 → 一次性告警 → 恢复自愈」。
 ERROR_ENGINE_OFFLINE = "ENGINE_OFFLINE"   # 绑定引擎全部离线（环境性，重试无意义）
 ERROR_BINDING_STALE = "BINDING_STALE"     # 绑定 uid/id 在 agent_runtimes 中查无此行（需重绑）
-_ENV_FAILURE_CODES = (ERROR_ENGINE_OFFLINE, ERROR_BINDING_STALE)
+# Issue #4445 QA 第二轮 Optional：绑定节点都健康、但 /tmp 水位 ≥ 阈值（默认 90%，可用
+# <10%）→ 容量不足。原实现折进 `healthy` 后被记成 ENGINE_OFFLINE，排查会指向「节点挂了」
+# 而不是「/tmp 满了」。独立错误码，文案带当前水位与阈值，与真正的 offline/stale 区分。
+ERROR_TMP_HEADROOM_EXHAUSTED = "TMP_HEADROOM_EXHAUSTED"
+_ENV_FAILURE_CODES = (ERROR_ENGINE_OFFLINE, ERROR_BINDING_STALE,
+                      ERROR_TMP_HEADROOM_EXHAUSTED)
 
 # ── Issue #3963：repo-dispatch 租约争用（同仓 enqueue busy）归类为「瞬态」──────────
 #
@@ -169,6 +174,9 @@ _OFFLINE_LOG_FINGERPRINT = "all offline (Issue #259)"
 # 分类兜底。本条与 `_binding_failure_code` 的 BINDING_STALE 文案同源（本模块常量），
 # 仅在「列读不到 -> error_code 为空」时按稳定指纹回推分类，不让缺列把退避链路整条断掉。
 _STALE_LOG_FINGERPRINT = "not found in agent_runtimes"
+# Issue #4445：TMP_HEADROOM_EXHAUSTED 的文案指纹（同 #3827 口径），供存量库缺
+# `error_code` 列时回推分类，不让容量不足退回「普通失败」丢失退避语义。
+_TMP_HEADROOM_LOG_FINGERPRINT = "tmp headroom exhausted (Issue #4445)"
 
 
 def _scheduler_now() -> datetime:
@@ -1498,6 +1506,8 @@ def _classify_env_error(error_code: str, error: str) -> str:
         return ERROR_ENGINE_OFFLINE
     if _STALE_LOG_FINGERPRINT in _err:
         return ERROR_BINDING_STALE
+    if _TMP_HEADROOM_LOG_FINGERPRINT in _err:
+        return ERROR_TMP_HEADROOM_EXHAUSTED
     # Issue #3963：存量库缺 `error_code` 列时，busy 同样要靠文案指纹回推——否则瞬态
     # 通道会在老库上整条断掉，又退回「0 重试即 failed」。
     if _BUSY_LOG_FINGERPRINT in _err:
@@ -1670,7 +1680,7 @@ def _probe_task_binding(task: dict, repo_key: str | None = None) -> dict:
     分叉判据沿用 #1011：uids 非空优先，ids 仅在 uids 为空时回落。
     """
     out = {"mode": "", "uids": [], "ids": [], "members": [], "healthy": [],
-           "engine_ids": [], "error": ""}
+           "engine_ids": [], "tmp_blocked": [], "error": ""}
     if not task:
         return out
     raw_uids = _json_list(task.get("engine_runtime_uids"))
@@ -1694,9 +1704,12 @@ def _probe_task_binding(task: dict, repo_key: str | None = None) -> dict:
             out["mode"] = "ids"
             out["ids"] = ids
             out["members"] = _engines_by_ids(ids, _repo, load_engine_selection()) or []
-        # Issue #4445：/tmp 已见底的节点不算可派发（暴露为 ENGINE_OFFLINE 环境性失败）
+        # Issue #4445：/tmp 已见底的节点不算可派发（独立错误码 TMP_HEADROOM_EXHAUSTED，
+        # 不折进 ENGINE_OFFLINE —— 那会让「/tmp 满了」被读成「节点挂了」）
+        _tmp_blocked: list = []
         out["healthy"] = _filter_by_tmp_headroom(
-            [m for m in out["members"] if _health_ok(m)])
+            [m for m in out["members"] if _health_ok(m)], blocked=_tmp_blocked)
+        out["tmp_blocked"] = _tmp_blocked
         out["engine_ids"] = [m.get("runtime_id") for m in out["members"]]
     except Exception as e:  # 探测失败不判死：交回原有「无可用引擎」路径
         out["error"] = str(e)
@@ -1715,6 +1728,16 @@ def _binding_failure_code(probe: dict) -> tuple[str, str]:
     """
     if not probe or probe.get("error") or not probe.get("mode") or probe.get("healthy"):
         return ("", "")
+    if probe.get("members") and probe.get("tmp_blocked"):
+        # 引擎都健康、只是目标节点 /tmp 见底 → 容量不足，不是「引擎离线」
+        _blocked = [b for b in probe.get("tmp_blocked") or [] if b]
+        _worst = max((float(b[1]) for b in _blocked if len(b) > 1), default=0.0)
+        _threshold = max((float(b[2]) for b in _blocked if len(b) > 2), default=0.9)
+        _label = probe.get("uids") if probe.get("mode") == "uid" else probe.get("ids")
+        return (ERROR_TMP_HEADROOM_EXHAUSTED,
+                f"task engines {_label} /tmp usage {_worst:.1%} >= {_threshold:.0%} "
+                f"(available <{max(1 - _threshold, 0.0):.0%}), dispatch refused; "
+                f"{_TMP_HEADROOM_LOG_FINGERPRINT}")
     if probe.get("members"):
         _is_uid = probe.get("mode") == "uid"
         # 报文里报「用户绑的是什么」（uids/ids 原值），不是命中的 runtime_id——
@@ -1910,6 +1933,9 @@ def _alert_task_failure(task: dict, exec_id: int, error_code: str, error: str,
     if error_code == ERROR_BINDING_STALE:
         guidance = ("绑定引擎在引擎列表中已不存在（常见于引擎重注册换了 uid）："
                     "请在自动化任务配置中重新绑定引擎")
+    elif error_code == ERROR_TMP_HEADROOM_EXHAUSTED:
+        guidance = ("绑定引擎可用，但节点 /tmp（tmpfs）使用率已过阈值、可用空间不足："
+                    "请清理该节点 /tmp 残留（tmp janitor / 手工）或换绑其它引擎")
     else:
         guidance = ("请恢复绑定引擎（启动 worker / 修复引擎健康）后任务会自动解除暂停并续跑")
     _state = "已自动暂停（熔断）" if circuit_paused else "已进入退避"
@@ -1962,7 +1988,8 @@ def _handle_environmental_failure(task: dict, exec_id: int, error_code: str, err
     # 告警恰好一次：悬空绑定首派即告警（等下 3 次太晚，用户需要重绑指引）；
     # 全离线则等到「跨越熔断门槛」那一刻，避免抖动刷屏。
     should_alert = ((error_code == ERROR_BINDING_STALE and consecutive == 1)
-                    or (error_code == ERROR_ENGINE_OFFLINE
+                    or (error_code in (ERROR_ENGINE_OFFLINE,
+                                       ERROR_TMP_HEADROOM_EXHAUSTED)
                         and circuit_paused and not was_paused))
     _error_line = error or ""
     if error_code == ERROR_ENGINE_OFFLINE and _OFFLINE_LOG_FINGERPRINT not in _error_line:

@@ -985,6 +985,181 @@ def _redispatch_audit_fields(detail) -> dict:
     return fields
 
 
+# ===== Issue #4442：重派 plugin 事件 emit 可靠投递 + 失败可观测 =====
+#
+# 现象：redispatch_event 是同步路由，FastAPI/Starlette 把它放进 AnyIO 线程池线程执行；
+# Python ≥3.10 在「非主线程 + 本线程无运行中 loop」时 asyncio.get_event_loop() 直接抛
+# RuntimeError: There is no current event loop in thread 'AnyIO worker thread'。旧实现
+# 把该异常连同 emit 一起吞成一条无字段 WARNING → plugin 模式下 pipeline/node/requeued
+# 零投递、无指标、日志无法定位（生产 24h 命中 4 次，seq=111618 可回溯）。
+#
+# 修复：用 get_running_loop() 判定执行上下文，三条路径互斥（协程只创建一次、只交给
+# 一个 loop，保证「恰好 emit 一次」）：
+#   1) 本线程有运行中 loop → loop.create_task(emit)；
+#   2) 无 running loop 但持有主 loop 引用 → run_coroutine_threadsafe(emit, 主 loop)
+#      （不新建 loop，避免把 loop 亲和的 listener 带到别的循环上）；
+#   3) 都拿不到 → asyncio.run(emit)（本线程新建 loop，同步可断言）。
+# 全分支不再调用 get_event_loop()；失败只打点 + 结构化 WARNING，不重试、不回滚。
+
+PIPELINE_EVENT_EMIT_FAIL_METRIC = "grape_pipeline_event_emit_fail_total"
+
+# reason 口径（告警分流用）：
+# - no_running_loop：没有可投递的 loop（主 loop 引用缺失/已关闭，或建任务失败）；
+# - emit_error：loop 正常，emit 协程自身抛异常。
+PIPELINE_EVENT_EMIT_FAIL_REASONS = ("no_running_loop", "emit_error")
+
+
+def _ensure_emit_fail_counter():
+    """取/建 ``pipeline_event_emit_fail_total`` 计数器（幂等，失败返回 None）。
+
+    幂等是硬要求：同一 registry 内同名 Counter 重复注册会抛 DuplicateTimeseries/
+    ValueError —— 历史教训见 runtime.py `_relay_total` 注释（except 把句柄置 None 后
+    指标只剩 HELP/TYPE、没有任何样本，转发照跑但监控全瞎）。这里重复执行本模块
+    （tests 逐用例清 sys.modules、进程内 reload）时直接复用 registry 里在册实例。
+    """
+    try:
+        from src.domains.insight import public as _obs_public
+        registry = _obs_public.prometheus_registry()
+    except Exception as e:  # noqa: BLE001 - 冷启动/降级环境
+        log.warning(f"pipeline event emit counter unavailable: "
+                    f"{type(e).__name__}: {e}")
+        return None
+    existing = getattr(registry, "_names_to_collectors", {}).get(
+        PIPELINE_EVENT_EMIT_FAIL_METRIC)
+    if existing is not None:
+        return existing
+    try:
+        from prometheus_client import Counter as _PluginEmitCounter
+        return _PluginEmitCounter(
+            PIPELINE_EVENT_EMIT_FAIL_METRIC,
+            "Redispatch plugin event (pipeline/node/requeued) emit failures by reason: "
+            "no_running_loop = no loop available to deliver the coroutine, "
+            "emit_error = event bus emit raised.",
+            ["reason"], registry=registry)
+    except Exception as _emit_metric_e:  # noqa: BLE001
+        log.warning(f"pipeline event emit counter unavailable: "
+                    f"{type(_emit_metric_e).__name__}: {_emit_metric_e}")
+        return None
+
+
+pipeline_event_emit_fail_total = _ensure_emit_fail_counter()
+
+
+# 主 loop 引用：同步路由在线程池线程里跑，拿不到 running loop，需要一个「把协程投递
+# 回主 loop」的落点。capture 由本模块的异步端点触发（a2a_redo_event /
+# submit_conversation）；bot_manager.loop 作历史部署兜底（weekly-11 起引擎模式已退役
+# legacy BotManager，该属性通常不存在 → 落到 asyncio.run）。
+_PLUGIN_MAIN_LOOP = None
+
+
+def _capture_plugin_main_loop() -> None:
+    """在异步端点里记下主 loop（幂等：loop 变了才覆盖）。"""
+    global _PLUGIN_MAIN_LOOP
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _PLUGIN_MAIN_LOOP is not loop:
+        _PLUGIN_MAIN_LOOP = loop
+
+
+def _plugin_main_loop():
+    """可投递协程的主 loop；取不到/已关闭 → None（调用方走 asyncio.run）。"""
+    loop = _PLUGIN_MAIN_LOOP
+    if loop is not None and loop.is_running() and not loop.is_closed():
+        return loop
+    try:
+        from src import api as _api_pkg
+        _bm = getattr(getattr(_api_pkg, "main", None), "bot_manager", None)
+    except Exception:
+        return None
+    loop = getattr(_bm, "loop", None)
+    if loop is not None and loop.is_running() and not loop.is_closed():
+        return loop
+    return None
+
+
+def _plugin_emit_fail(reason: str) -> None:
+    """emit 失败打点（未注册/打点异常一律静默，不影响重派主流程）。"""
+    global pipeline_event_emit_fail_total
+    _reason = (reason or "").strip().lower()
+    if _reason not in PIPELINE_EVENT_EMIT_FAIL_REASONS:
+        _reason = "emit_error"
+    try:
+        counter = pipeline_event_emit_fail_total
+        if counter is None:
+            # 模块重复执行导致的注册失败兜底：复用 registry 在册实例（见 _ensure_emit_fail_counter）
+            counter = pipeline_event_emit_fail_total = _ensure_emit_fail_counter()
+        if counter is None:
+            return
+        counter.labels(reason=_reason).inc()
+    except Exception:  # pragma: no cover - 指标注册被并发替换等异常态
+        pass
+
+
+def _emit_redispatch_plugin_event(bus, event, *, seq: int, task_id: str = "",
+                                  repo_key: str = "", issue_id: str = "",
+                                  agent_type: str = "") -> bool:
+    """投递 pipeline/node/requeued（Issue #4442）；返回是否已成功交给 loop。
+
+    False = 投递失败（已按 reason 打点 + 五字段 WARNING；不抛异常、不重试、
+    不回滚重派回执）。三条路径互斥，保证事件恰好 emit 一次。
+    """
+    fields = (f"seq={seq} task_id={task_id or '-'} repo_key={repo_key or '-'} "
+              f"issue_id={issue_id or '-'} agent_type={agent_type or '-'}")
+
+    def _fail(reason: str, exc) -> bool:
+        _plugin_emit_fail(reason)
+        log.warning(f"[redispatch] plugin event emit failed: {type(exc).__name__}: {exc} "
+                    f"reason={reason} {fields}")
+        return False
+
+    def _reap(fut) -> None:
+        """异步路径的异常不回调用栈（Task/Future 自成生命周期）——收在这里打点。"""
+        if fut.cancelled():
+            return
+        try:
+            exc = fut.exception()
+        except Exception:  # pragma: no cover - Future 未结束
+            return
+        if exc is not None:
+            _plugin_emit_fail("emit_error")
+            log.warning(f"[redispatch] plugin event emit failed: "
+                        f"{type(exc).__name__}: {exc} reason=emit_error (async) {fields}")
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop is not None:
+        coro = bus.emit(event)
+        try:
+            task = loop.create_task(coro)
+        except Exception as e:  # noqa: BLE001 - 建任务失败同样必须可见
+            coro.close()        # 未调度 → 关闭，避免 "coroutine was never awaited"
+            return _fail("no_running_loop", e)
+        task.add_done_callback(_reap)
+        return True
+
+    main_loop = _plugin_main_loop()
+    if main_loop is not None:
+        coro = bus.emit(event)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, main_loop)
+        except Exception as e:  # noqa: BLE001 - loop 竞态关闭/线程池拒绝
+            coro.close()
+            return _fail("no_running_loop", e)
+        fut.add_done_callback(_reap)
+        return True
+
+    try:
+        asyncio.run(bus.emit(event))
+    except Exception as e:  # noqa: BLE001
+        return _fail("emit_error", e)
+    return True
+
+
 def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bool):
     """重派公共执行体（公共路由 / 内部通道共用）：回放 → 执行 → 单点审计 + 单点日志。"""
     if not skip_debounce:
@@ -1735,11 +1910,14 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         else:
             requeue_task(task_id)
 
-        # Plugin mode: emit event
+        # Plugin mode: emit event（Issue #4442）
+        # ⚠️ 本路由是同步端点 → 执行在 AnyIO 线程池线程，该线程**没有运行中的 loop**：
+        # 任何 get_event_loop() 都会抛 RuntimeError（旧实现被下面 except 整体吞掉，
+        # 事件零 emit）。投递统一走 _emit_redispatch_plugin_event（get_running_loop
+        # 判定 → 主 loop 投递 / 本线程 asyncio.run），失败按 reason 打点并带五字段。
         try:
             from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
             if is_plugin_mode():
-                import asyncio as _aio
                 from src.api.event_bus import get_event_bus, GrapeEvent, EventDomain
                 from src.api.pipeline_config import get_node_by_tag
                 scene_id = ""
@@ -1755,14 +1933,21 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     payload={"task_id": task_id, "tag": evt["agent_type"] or "",
                              "scene_id": scene_id, "node_id": node["id"] if node else evt["agent_type"]},
                 )
-                loop = _aio.get_event_loop()
-                if loop.is_running():
-                    _aio.ensure_future(_bus.emit(_redispatch_event))
-                else:
-                    _aio.run(_bus.emit(_redispatch_event))
-                log.info(f"[redispatch] seq={seq} plugin: pipeline/node/requeued emitted, task={task_id}, tag={evt['agent_type']}")
+                if _emit_redispatch_plugin_event(
+                        _bus, _redispatch_event, seq=seq, task_id=task_id,
+                        repo_key=evt.get("repo_key") or "",
+                        issue_id=evt.get("issue_id") or "",
+                        agent_type=evt.get("agent_type") or ""):
+                    log.info(f"[redispatch] seq={seq} plugin: pipeline/node/requeued emitted, task={task_id}, tag={evt['agent_type']}")
         except Exception as e:
-            log.warning(f"[redispatch] plugin event emit failed: {e}")
+            # 事件构造/取总线等前置步骤异常同样不得静默（保持既有 WARNING 前缀，
+            # 便于 Loki 既有查询口径继续命中）。
+            _plugin_emit_fail("emit_error")
+            log.warning(f"[redispatch] plugin event emit failed: {type(e).__name__}: {e} "
+                        f"reason=emit_error seq={seq} task_id={task_id or '-'} "
+                        f"repo_key={evt.get('repo_key') or '-'} "
+                        f"issue_id={evt.get('issue_id') or '-'} "
+                        f"agent_type={evt.get('agent_type') or '-'}")
     elif task_id and task_status == "queued":
         # Issue #521：queued 任务重派 → 同一事务内原子复用原任务行（更新 runtime_id 等派发目标字段）。
         # 旧实现把 queued 落入"终态/缺失"分支：enqueue 新任务 + 保留旧 queued 行 → 同一事件两个
@@ -2320,6 +2505,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     幂等：同 seq+agent 30s 内重复补发拒绝；同 issue+agent 已有未终态 A2A 事件
     由 /api/a2a 的 duplicate_a2a 检查拦截（透传给前端）。
     """
+    _capture_plugin_main_loop()  # Issue #4442：主 loop 引用，供 sync 重派路径投递 emit
     import time as _time
     agent_name = (body.agent or "").strip()
     if agent_name not in ("vod", "issue", "coding", "qa", "sre"):
@@ -2898,6 +3084,7 @@ def _cleanup_conv_tasks():
 @router.post("/{seq}/chat/submit", operation_id="events_chat_submit", summary="Submit event conversation (async)", description="Submits a conversation query and immediately returns a task_id; the agent executes in the background.")
 async def submit_conversation(seq: int, body: ConversationMessage, user: dict = Depends(require_no_session_token)):
     """提交对话查询 → 立即返回 task_id。后台异步执行 agent。"""
+    _capture_plugin_main_loop()  # Issue #4442：主 loop 引用，供 sync 重派路径投递 emit
     _cleanup_conv_tasks()
     evt = _load_event(seq)
     gate = _thread_gate(evt["repo_key"], evt["issue_id"])

@@ -81,13 +81,50 @@ _TMP_JANITOR_DEFAULT_PATTERNS = (
     "qa[0-9]*,qa-*,pr[0-9]*,pr-*,verify[0-9]*,verify-*,base[0-9]*,rev[0-9]*,"
     "head[0-9]*,deploy-ws,venv[0-9]*,venv-*,pkg-*,wt-*"
 )
+# QA Optional（第二轮）：`SWEEPER_TMP_PATTERNS` 由 env 覆盖时必须过下限校验——
+# 否则运维一次手误（`*`、`?*`）就把「白名单外第三方文件不碰」的边界交给运气。
+# 判据：pattern 必须以 >=2 个非通配字符起头（`qa`/`qa-`/`pkg-`/`wt-` 通过，
+# `*`/`?`/`[0-9]*`/`a*` 拒收）；全部被拒收则回落默认白名单。
+_TMP_JANITOR_MIN_LITERAL_PREFIX = 2
+
+
+def _sanitize_tmp_patterns(raw) -> tuple:
+    """校验白名单 pattern：拒收以通配符起头/字面前缀过短的过宽模式（QA Optional）。
+
+    返回校验后的 tuple；一个都不剩时回落 ``_TMP_JANITOR_DEFAULT_PATTERNS``，
+    保证「误配」永远比「删多了」先失败。
+    """
+    kept = []
+    for item in raw or ():
+        _pat = str(item or "").strip()
+        if not _pat:
+            continue
+        if _pat[0] in "*?[":
+            log.warning(f"sweeper: reject SWEEPER_TMP_PATTERNS={_pat!r} "
+                        f"(no literal prefix, too broad)")
+            continue
+        _prefix = re.match(r"[0-9A-Za-z_.\-]+", _pat)
+        if not _prefix or len(_prefix.group(0)) < _TMP_JANITOR_MIN_LITERAL_PREFIX:
+            log.warning(f"sweeper: reject SWEEPER_TMP_PATTERNS={_pat!r} "
+                        f"(literal prefix shorter than "
+                        f"{_TMP_JANITOR_MIN_LITERAL_PREFIX})")
+            continue
+        kept.append(_pat)
+    if not kept:
+        log.warning("sweeper: all SWEEPER_TMP_PATTERNS rejected, "
+                    "falling back to the default whitelist")
+        return tuple(p.strip() for p in _TMP_JANITOR_DEFAULT_PATTERNS.split(",")
+                     if p.strip())
+    return tuple(kept)
+
+
 _TMP_JANITOR_MODE = _tmp_janitor_mode()
 _TMP_JANITOR_TTL_SECONDS = _env_int("SWEEPER_TMP_TTL_SECONDS", 7200)
-_TMP_JANITOR_PATTERNS = tuple(
-    p.strip() for p in (os.environ.get(
+_TMP_JANITOR_PATTERNS = _sanitize_tmp_patterns(
+    (os.environ.get(
         "SWEEPER_TMP_PATTERNS",
         _TMP_JANITOR_DEFAULT_PATTERNS,
-    ) or "").split(",") if p.strip())
+    ) or "").split(","))
 # 单轮扫描/删除上限（B2 五源）：目录异常大时避免 sweeper 被单个节点拖住（超限留
 # warning，下一轮继续）。2000 条按 ~50ms/条（stat+rmtree 小目录）≈ 100s/轮，落在 15min
 # sweeper 周期内；env 可调（SWEEPER_TMP_MAX_ITEMS）。单节点 /tmp 残留条目数与单轮耗时
@@ -1612,9 +1649,17 @@ def _opencode_staging_roots() -> set:
 def _query_active_task_ids() -> tuple[bool, set]:
     """(探测是否成功, queued/dispatched/running 的 task_id 集合)。
 
-    Issue #4445 QA Required：janitor 需要 fail-closed——查询失败返回 (False, set())，
-    调用方本轮不删任何东西。原实现只返回空集，把「查不到」当成「没有活跃任务」，
-    共享 /tmp 上正在运行的 qa-*/pr-* 目录会被成批删除。
+    两类失败必须分开（Issue #4445 QA 第二轮 Required）：
+
+    - **缺表/缺列**（``missing_schema``）：worker 进程的本地 SQLite 由打包方随包浇好、
+      agent 从不迁移主库（``src/kernel/db_errors.py`` docstring），默认部署形态下
+      ``SELECT id FROM agent_tasks`` 恒为 ``no such table``。这不是故障，而是「本机
+      没有活跃任务这一概念」——按 ``missing_schema`` 既有语义返回 ``(True, set())``，
+      沿用 #2225 ``_sweep_opencode_tmpdirs`` 口径继续按 TTL 清理；否则 janitor 在所有
+      此类 worker 节点上每轮 0 删除（spec 背景正是 worker 节点 /tmp 见底），
+      ``tmp_janitor_removed_items_total`` 恒 0，还会每轮刷一条 WARNING。
+    - **其它异常**（连接失败/权限/锁超时）：真故障 → ``(False, set())``，调用方本轮
+      不删任何东西（fail-closed），绝不把「查不到」当成「没有活跃任务」。
     """
     ids: set = set()
     try:
@@ -1629,18 +1674,26 @@ def _query_active_task_ids() -> tuple[bool, set]:
     except Exception as e:
         from src.kernel.db_errors import missing_schema
         if missing_schema(e):
-            log.debug(f"sweeper opencode active-task lookup skipped (no local table): {e}")
-        else:
-            log.warning(f"sweeper opencode active-task lookup failed: {e}")
+            # 缺表 = 本机无活跃任务概念（不是故障）：照 #2225 口径继续按 TTL 清理。
+            log.debug("sweeper: local agent_tasks unavailable, treating this round as "
+                      f"'no active tasks': {e}")
+            return True, ids
+        log.warning(f"sweeper active-task lookup failed: {e}")
         return False, ids
 
 
 def _active_session_task_ids() -> set:
-    """Issue #2225：仍在 queued/dispatched/running 的任务 id（其会话子目录跳过）。"""
+    """Issue #2225：仍在 queued/dispatched/running 的任务 id（其会话子目录跳过）。
+
+    便捷访问器（只取 id、丢掉探测成功标志）。Issue #4445 QA 第二轮起，两条本机 /tmp
+    清理都直接用 ``_query_active_task_ids()`` 的 ``(ok, ids)`` 并共用同一次探测——
+    需要「探测失败就别删」的调用方请用后者，别用本函数（否则又回到「查不到 == 没有
+    活跃任务」的老口径）。
+    """
     return _query_active_task_ids()[1]
 
 
-def _sweep_opencode_tmpdirs(now: float, roots=None) -> int:
+def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
     """Issue #2225：清理 `/tmp/opencode` 存量平铺固定名文件与超 TTL 会话子目录。
 
     - 平铺文件仅清理约定固定名残留（body.md/req.json/spec.md/a2a_*.json 等，
@@ -1654,11 +1707,19 @@ def _sweep_opencode_tmpdirs(now: float, roots=None) -> int:
       收敛扫描根到 tmp_path，否则会删掉其他会话的真实暂存目录。
     - QA 复审 Nice-to-have：``{task_id}`` 目录即便超 TTL，只要任务仍处
       queued/dispatched/running 就跳过，避免「长时间不写暂存」的活跃会话被误清。
+    - QA 复审第二轮 Optional：``probe`` 可传入已完成的活跃任务探测结果
+      ``(ok, ids)``，与 janitor 共用同一次查询；``ok is False``（真故障）时本函数
+      **也**跳过会话子目录清理（保留平铺残留清理），两条路径口径统一。
     """
     import shutil as _shutil
     cleaned = 0
     bases = list(roots) if roots is not None else sorted(_opencode_staging_roots())
-    active = _active_session_task_ids()
+    if probe is None:
+        probe = _query_active_task_ids()
+    _probe_ok, active = probe
+    if not _probe_ok:
+        log.warning("sweeper opencode: active-task lookup failed, session dirs kept "
+                    "this round (fail-closed, flat residuals still cleaned)")
     for base in bases:
         if not os.path.isdir(base):
             continue
@@ -1669,6 +1730,8 @@ def _sweep_opencode_tmpdirs(now: float, roots=None) -> int:
                     if now - os.path.getmtime(p) < _TASK_TMPDIR_TTL_SECONDS:
                         continue
                     if os.path.isdir(p) and not os.path.islink(p):
+                        if not _probe_ok:
+                            continue
                         if name in active:
                             continue
                         if not os.path.isfile(os.path.join(p, _SESSION_DIR_MARKER)):
@@ -1750,10 +1813,12 @@ def _sweep_tmp_residuals() -> int:
             except Exception:
                 pass
 
+    # Issue #2225 / #4445：两条本机 /tmp 清理共用同一次活跃任务探测（口径统一）
+    _active_probe = _query_active_task_ids()
     # Issue #2225：/tmp/opencode 治理（平铺固定名文件 + 超 TTL 会话子目录）
-    cleaned += _sweep_opencode_tmpdirs(_now)
+    cleaned += _sweep_opencode_tmpdirs(_now, probe=_active_probe)
     # Issue #4445：/tmp 任务派生残留扩面回收（qa*/pr*/verify* 等无标记目录）
-    cleaned += _sweep_tmp_task_residuals(_now)
+    cleaned += _sweep_tmp_task_residuals(_now, probe=_active_probe)
 
     # 文件类清理（hermes-results 目录内的文件 + 散落文件）
     _file_targets = [
@@ -1872,7 +1937,7 @@ def _tmp_janitor_owned_by_active(name: str, active_ids: set) -> bool:
     return False
 
 
-def _sweep_tmp_task_residuals(now: float | None = None, roots=None) -> int:
+def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) -> int:
     """Issue #4445：按「前缀白名单 + mtime TTL」清理 /tmp 下任务派生残留。
 
     返回清理条目数；清理字节数累计到 ``tmp_janitor_metrics_snapshot()``。
@@ -1884,16 +1949,19 @@ def _sweep_tmp_task_residuals(now: float | None = None, roots=None) -> int:
     - mtime 在 ``SWEEPER_TMP_TTL_SECONDS``（默认 2h）内的仍在写入对象不删；
     - 目录名归属 queued/dispatched/running 的 task_id（含 `qa-<task_id>` 等前缀形态）、
       或路径位于当前 ``TASK_TMPDIR``/会话暂存根之下 → 活跃会话豁免；
-    - 活跃任务探测失败 → 本轮整体跳过（fail-closed，宁漏删不误删）。
+    - 活跃任务探测**真故障**（连接/权限/锁）→ 本轮整体跳过（fail-closed，宁漏删不误删）；
+    - 本地库缺 ``agent_tasks``（worker 默认形态，``missing_schema``）→ 不是故障：
+      视为「本机无活跃任务概念」，照 #2225 口径继续按 TTL 清理（QA 第二轮 Required）。
 
-    ``roots``/``now`` 可注入便于单测（与 ``_sweep_opencode_tmpdirs`` 同款设计）。
+    ``roots``/``now`` 可注入便于单测（与 ``_sweep_opencode_tmpdirs`` 同款设计）；
+    ``probe`` 可传入调用方已取到的 ``(ok, ids)``，避免同一轮重复查询。
     """
     global _tmp_janitor_items_total, _tmp_janitor_bytes_total
     if _TMP_JANITOR_MODE == "off" or not _TMP_JANITOR_PATTERNS:
         return 0
     _now = time.time() if now is None else float(now)
     bases = list(roots) if roots is not None else [tempfile.gettempdir()]
-    _lookup_ok, active_ids = _query_active_task_ids()
+    _lookup_ok, active_ids = probe if probe is not None else _query_active_task_ids()
     if not _lookup_ok:
         log.warning("tmp janitor: active-task lookup failed, skipping this round "
                     "(fail-closed, no deletion)")
@@ -1983,12 +2051,15 @@ def _sweep_local_tmp_once(now: float | None = None, roots=None) -> int:
     """
     _now = time.time() if now is None else float(now)
     cleaned = 0
+    # QA 第二轮 Optional：两条本机清理共用同一次活跃任务探测——口径统一（探测真失败
+    # 时 opencode 会话目录同样保留），也少一次 DB 查询。
+    probe = _query_active_task_ids()
     try:
-        cleaned += _sweep_opencode_tmpdirs(_now, roots=roots)
+        cleaned += _sweep_opencode_tmpdirs(_now, roots=roots, probe=probe)
     except Exception as e:
         log.warning(f"local sweeper: opencode tmp sweep failed: {e}")
     try:
-        cleaned += _sweep_tmp_task_residuals(_now, roots=roots)
+        cleaned += _sweep_tmp_task_residuals(_now, roots=roots, probe=probe)
     except Exception as e:
         log.warning(f"local sweeper: tmp janitor failed: {e}")
     return cleaned

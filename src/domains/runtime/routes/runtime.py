@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import NoReturn
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
+# Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, model_validator
 from src.api.deps import (require_no_session_token, require_org_member,
                            require_runtime_owner_or_admin)
@@ -3644,13 +3646,42 @@ from fastapi.responses import Response as _RelayResponse
 # 同名 Counter 在本文件历史上被定义过两次（第二处重复注册抛 ValueError，except 把
 # _relay_total 置 None），结果是中继一直在转发、指标却只有 HELP/TYPE 没有任何样本。
 # 只保留本处定义；创建失败要留痕，不能再静默降级。
+#
+# Issue #4000（合入 arch-weekly-11-ljt 后重新收敛）：本模块会在同一进程内被重新导入
+# （tests/conftest.py 的 sys.modules 逐用例隔离、进程内 reload），而 insight registry 由
+# 会话级夹具提前载入并跨用例存活——第二次构造同名 collector 抛 DuplicateTimeseries，
+# `_relay_total` 又被 except 吞成 None，中继打点整体静默（#3749 的五条指标用例与本单
+# 打点用例实测变红）。所以构造成功后把对象挂在 registry 上做锚点，重导入直接复用同一个
+# collector：指标连续、sample 的 label 口径不变，且全仓仍只有这一处构造。
+_RELAY_COUNTER_ANCHOR = "_grape_trace_relay_requests_total"
+
+
+def _relay_counter():
+    """取（或首次构造）中继结果 Counter —— 同一 registry 上始终只有一个实例。"""
+    from src.domains.insight import public as _obs_public
+
+    _relay_reg = _obs_public.prometheus_registry()
+    _existing = getattr(_relay_reg, _RELAY_COUNTER_ANCHOR, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter as _PC
+
+    _counter = _PC("grape_trace_relay_requests_total",
+                   "Trace relay requests forwarded to LGTM",
+                   ["status"], registry=_relay_reg)
+    # 锚点写失败只影响「重导入复用」，本次构造的 collector 仍然可用——退化为原行为，
+    # 但必须留痕（与本处「不再静默吞掉锚点失败」的收敛口径一致，不用 contextlib.suppress）。
+    try:
+        setattr(_relay_reg, _RELAY_COUNTER_ANCHOR, _counter)
+    except Exception as _anchor_e:  # noqa: BLE001
+        log.debug(f"trace relay counter anchor unavailable: "
+                  f"{type(_anchor_e).__name__}: {_anchor_e}")
+    return _counter
+
+
 _relay_total = None
 try:
-    from prometheus_client import Counter as _PC
-    from src.domains.insight import public as _obs_public
-    _relay_total = _PC("grape_trace_relay_requests_total",
-                       "Trace relay requests forwarded to LGTM",
-                       ["status"], registry=_obs_public.prometheus_registry())
+    _relay_total = _relay_counter()
 except Exception as _relay_metric_e:  # noqa: BLE001
     _relay_total = None
     log.warning(f"trace relay counter unavailable: "
@@ -3735,7 +3766,21 @@ async def runtime_traces_relay(request: Request,
         return _RelayResponse(status_code=413,
                               content='{"detail":"payload too large"}',
                               media_type="application/json")
-    body = await request.body()
+    # Issue #4000：客户端（worker OTLP exporter 经网关）在 body 读完前断开时，Starlette
+    # 抛 `ClientDisconnect`（`str()` 为空）。此前该异常落在 `try` 之外、一路冒到全局处理器，
+    # 表现为该端点 500 且 `API error (...): ` detail 为空——客户端早已断开，却把「客户端
+    # 主动中止」记成服务端故障（污染 5xx 口径，worker 出口按 5xx 重试放大）。
+    # 现在显式收口：按 OTLP/HTTP 语义返回 204（已接收、无可回执，2xx 不触发 worker 重试），
+    # INFO 记录 request_id 便于关联，并单独计数 status="client_disconnect"。
+    # 只捕获 ClientDisconnect（不 catch Exception）：上游/内部故障仍走 502/500 原路径。
+    try:
+        body = await request.body()
+    except ClientDisconnect:
+        _relay_count("client_disconnect")
+        log.info("trace relay client disconnected before body read: "
+                 f"request_id={request.scope.get('request_id') or '-'} "
+                 f"content_length={request.headers.get('content-length') or '-'}")
+        return _RelayResponse(status_code=204)
     if len(body) > _max_body:
         return _RelayResponse(status_code=413,
                               content='{"detail":"payload too large"}',

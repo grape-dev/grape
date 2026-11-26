@@ -65,25 +65,50 @@ def retention_s() -> float:
 # prometheus 计数器（注册失败降级 None，不阻断请求路径；同名 Counter 重复
 # 注册抛 ValueError 的历史教训见 runtime.py `_relay_total` 注释——本模块是唯一
 # 定义点，tests 直接 import 本模块，不经第二处注册）。
+#
+# Issue #4000（合入 arch-weekly-11-ljt 后重新收敛）：本模块会在同一进程内被重新导入
+# （tests/conftest.py 的 sys.modules 逐用例隔离），而 insight registry 由会话级夹具
+# 提前载入、跨用例存活——第二次构造同名 collector 抛 DuplicateTimeseries，两个计数器
+# 都被置 None 且逐条 WARNING 溢到相邻用例的 caplog 断言里。构造成功后把对象挂在
+# registry 上做锚点，重导入直接复用同一个 collector：指标连续、告警不再复现。
+_STALE_UID_ANCHOR = "_grape_runtime_v2_stale_uid_total"
+_HEARTBEAT_LOST_ANCHOR = "_grape_runtime_v2_heartbeat_uid_lost_total"
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    """取（或首次构造）观测 Counter —— 同一 registry 上始终只有一个实例。"""
+    from src.domains.insight import public as _obs_public
+
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception as _anchor_e:  # noqa: BLE001 - 只读 registry 时不设锚点，退化为原行为
+        log.debug(f"obs counter anchor unavailable: {type(_anchor_e).__name__}: {_anchor_e}")
+    return _counter
+
+
 _stale_uid_total = None
 _heartbeat_lost_total = None
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
-    from prometheus_client import Counter as _PC
-    from src.domains.insight import public as _obs_public
-    _stale_uid_total = _PC(
+    _stale_uid_total = _obs_counter(
+        _STALE_UID_ANCHOR,
         "grape_runtime_v2_stale_uid_total",
         "v2 stale engine_uid occurrences by source (claim resolve / heartbeat)",
-        ["source"], registry=_obs_public.prometheus_registry())
+        ["source"])
 except Exception as _e:  # noqa: BLE001
     _stale_uid_total = None
     log.warning(f"stale uid counter unavailable: {type(_e).__name__}: {_e}")
 try:  # pragma: no cover
-    from prometheus_client import Counter as _PC2
-    from src.domains.insight import public as _obs_public2
-    _heartbeat_lost_total = _PC2(
+    _heartbeat_lost_total = _obs_counter(
+        _HEARTBEAT_LOST_ANCHOR,
         "grape_runtime_v2_heartbeat_uid_lost_total",
-        "v2 heartbeats whose engine_uids were all stale with no runtime_ids fallback (dropped)",
-        registry=_obs_public2.prometheus_registry())
+        "v2 heartbeats whose engine_uids were all stale with no runtime_ids fallback (dropped)")
 except Exception as _e2:  # noqa: BLE001
     _heartbeat_lost_total = None
     log.warning(f"heartbeat lost counter unavailable: {type(_e2).__name__}: {_e2}")

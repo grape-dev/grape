@@ -51,6 +51,14 @@ jobs:
         run: |
           python -m pytest -q tests/insight/test_issue_4248_faro_client_disconnect.py \
                             tests/api/test_issue_4248_api_error_classname.py
+      - name: Faro dual-prefix route + observability regression (issue #3743)
+        # PR #2201 复审 Required：双前缀契约测试此前只在本地跑，CI 无入口；
+        # 且观测面（访问日志分级 / 2xx 透传）必须与路由同口径。纳入本 job 后
+        # 「POST /api/faro/collect 不 405」与双前缀等价性可在 PR 上直接复算。
+        run: |
+          python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
+                            tests/insight/test_pr1077_observability_endpoints.py \
+                            tests/api/test_frontend_cache_version_ratchet.py
       - name: Autopilot no-progress stall regression (issue #3741)
         # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「指纹判据 / 重派耗尽收口 / poll 超时终止 / 反向残留 sweep」四族静默回归不可见。
@@ -86,6 +94,18 @@ jobs:
                             tests/runtime/test_issue_667_detail_fallback.py \
                             tests/runtime/test_event_structured.py \
                             tests/runtime/test_3865_runtime_domain_reads.py
+      - name: Trace relay client disconnect regression (issue #4000)
+        # PR #2206 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
+        # 合入后「入口 ClientDisconnect→204 / 断连打点且不转发 / 正常上报零回归」三条
+        # 不变量静默回归不可见（与 #4203/#4248/#3741 同一复审判据）。
+        # 与相邻 relay（#3699/#3749）及 #4248 全局处理器用例同组，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4000_trace_relay_client_disconnect.py \
+                            tests/runtime/test_issue_3699_trace_relay_noise.py \
+                            tests/runtime/test_issue_3749_trace_relay_observability.py \
+                            tests/runtime/test_issue_3749_trace_relay_deploy_config.py \
+                            tests/insight/test_issue_4248_faro_client_disconnect.py \
+                            tests/api/test_issue_4248_api_error_classname.py
       - name: Hermes overlay profiles policy regression (issue #3904)
         # PR #2208 复审 Required：本单新增用例此前只在本地跑过，未接入任何 CI job，
         # 合入后「构建跳过清单与自检必需清单同源 / profiles 不再 100% 回退共享 home /
@@ -177,3 +197,12 @@ jobs:
                             tests/api/test_runtime_write_primitive.py::test_credential_usage_log_insert_many_keeps_column_order \
                             tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_two_step_per_page \
                             tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_no_rows_is_noop
+
+      - name: Redispatch plugin event emit regression (issue #4442)
+        # Issue #4442：重派（sync 路由 / AnyIO 线程池线程）里 get_event_loop() 抛 RuntimeError
+        # 被整体吞掉 → plugin 模式 pipeline/node/requeued 零 emit 且无指标（生产 24h 4 次）。
+        # 本条把「无 loop 线程恰好 emit 一次 / 有 loop 与主 loop 投递同样一次 / emit 异常
+        # 五字段 WARNING + 指标 / 源级无 get_event_loop」四族不变量纳入门禁——
+        # 退回 ensure_future / get_event_loop 会直接在 CI 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_4442_plugin_event_emit.py

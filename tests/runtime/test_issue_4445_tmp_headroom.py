@@ -48,3 +48,47 @@ def test_query_failure_fail_open(monkeypatch):
                         lambda ids: None)
     members = _members()
     assert engine_select._filter_by_tmp_headroom(members) == members
+
+def test_blocked_out_param_reports_ratio_and_threshold():
+    """第二轮 Optional：被挡成员带出水位数与阈值，供派发侧区分「容量不足/节点离线」。"""
+    blocked = []
+    kept = engine_select._filter_by_tmp_headroom(
+        _members(), ratios={11: 0.95, 12: 0.5}, blocked=blocked)
+    assert [m["runtime_id"] for m in kept] == [2, 3, 4]
+    assert blocked == [(1, pytest.approx(0.95), pytest.approx(0.9))], blocked
+    assert isinstance(blocked[0][1], float)
+
+
+def test_binding_failure_code_distinguishes_tmp_exhausted(monkeypatch):
+    """第二轮 Optional：/tmp 见底 → TMP_HEADROOM_EXHAUSTED（不再报 ENGINE_OFFLINE）。"""
+    from src.domains.runtime.engine import scheduler as S
+
+    probe = {"mode": "ids", "ids": [7], "uids": [],
+             "members": [{"runtime_id": 7}], "healthy": [],
+             "tmp_blocked": [(7, 0.92, 0.9)], "error": ""}
+    code, msg = S._binding_failure_code(probe)
+    assert code == S.ERROR_TMP_HEADROOM_EXHAUSTED, (code, msg)
+    assert "92.0%" in msg and "90%" in msg, msg
+    assert S._OFFLINE_LOG_FINGERPRINT not in msg, "容量不足不得带「全离线」指纹"
+
+
+def test_binding_failure_code_offline_when_no_headroom_block():
+    """无 /tmp 拦截信号时沿用 ENGINE_OFFLINE，原语义不变。"""
+    from src.domains.runtime.engine import scheduler as S
+
+    probe = {"mode": "ids", "ids": [7], "uids": [], "members": [{"runtime_id": 7}],
+             "healthy": [], "tmp_blocked": [], "error": ""}
+    code, msg = S._binding_failure_code(probe)
+    assert code == S.ERROR_ENGINE_OFFLINE, (code, msg)
+    assert S._OFFLINE_LOG_FINGERPRINT in msg
+
+
+def test_classify_env_error_recovers_tmp_headroom_from_fingerprint():
+    """存量库缺 error_code 列时，按文案指纹回推 TMP_HEADROOM_EXHAUSTED（同 #3827）。"""
+    from src.domains.runtime.engine import scheduler as S
+
+    err = ("task engines [7] /tmp usage 92.0% >= 90% (available <10%), dispatch refused; "
+           + S._TMP_HEADROOM_LOG_FINGERPRINT)
+    assert S._classify_env_error("", err) == S.ERROR_TMP_HEADROOM_EXHAUSTED
+    assert S.ERROR_TMP_HEADROOM_EXHAUSTED in S._ENV_FAILURE_CODES
+

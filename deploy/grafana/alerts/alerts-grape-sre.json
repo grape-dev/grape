@@ -107,7 +107,7 @@
      },
      "datasourceUid": "prometheus",
      "model": {
-      "expr": "100 * ((sum(rate(grape_http_requests_total{status=~\"5..\",route!=\"/faro/collect\"}[5m])) or vector(0)) / clamp_min(sum(rate(grape_http_requests_total[5m])), 1))",
+      "expr": "100 * ((sum(rate(grape_http_requests_total{status=~\"5..\",route!~\"(/api)?/faro/collect\"}[5m])) or vector(0)) / clamp_min(sum(rate(grape_http_requests_total[5m])), 1))",
       "refId": "A",
       "instant": true,
       "intervalMs": 60000,
@@ -130,7 +130,7 @@
    "execErrState": "OK",
    "for": "5m",
    "annotations": {
-    "summary": "Server-side 5xx ratio above 0.5% (same threshold as deploy/alerts.yml GrapeHTTPErrorRateWarning), excluding the RUM relay route which answers 503 by design when no upstream is configured.",
+    "summary": "Server-side 5xx ratio above 0.5% (same threshold as deploy/alerts.yml GrapeHTTPErrorRateWarning), excluding the RUM relay routes (/faro/collect and /api/faro/collect) which answer 503 by design when no upstream is configured.",
     "runbook": "Open the entry SLO dashboard, sort routes by 5xx, then correlate with process logs."
    },
    "labels": {

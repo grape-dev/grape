@@ -93,6 +93,15 @@ fi
 "$PY" -m pytest -q tests/api/test_frontend_cache_version_ratchet.py \
                       tests/api/test_i18n_locale_cache_ratchet.py \
                       tests/api/test_frontend_bundle_source_ratchet.py || exit 1
+# Issue #4000（PR #2206 复审 Required）：trace 中继入口断连收口此前只在本地跑过，
+# CI/门禁无白名单入口——入口 ClientDisconnect→204、断连打点且不转发、正常上报零回归
+# 三条不变量静默回归不可见。与相邻 relay（#3699/#3749）及 #4248 用例同组。
+"$PY" -m pytest -q tests/runtime/test_issue_4000_trace_relay_client_disconnect.py \
+                      tests/runtime/test_issue_3699_trace_relay_noise.py \
+                      tests/runtime/test_issue_3749_trace_relay_observability.py \
+                      tests/runtime/test_issue_3749_trace_relay_deploy_config.py \
+                      tests/insight/test_issue_4248_faro_client_disconnect.py \
+                      tests/api/test_issue_4248_api_error_classname.py || exit 1
 # G-01（QA 第 6 轮守卫轴）：异步阻塞棘轮——db_lock 长扫描会让心跳/claim/complete
 # 一起排队（实测 4 次复发为 nginx 504 + 引擎失联）。此前不在本门禁内，PR #1507
 # 曾以 +28 新增形态绕过所有「守卫全绿」自述。请求路径新增读一律走
