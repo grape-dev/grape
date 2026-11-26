@@ -265,6 +265,7 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
         _pool_sel_a2a = ""
         _pool_src_a2a = ""
         _scene_uid = 0
+        _scene_id = ""
         if is_plugin_mode():
             # 获取 issue 级场景 + 场景 user scope（解析/异常留痕/反查兜底单点）
             _scene_id, _scene_uid = resolve_scene_user_scope(
@@ -325,6 +326,7 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
             skill_id, skill_path, runtime_id, issue_id,
             pool_engine_ids=_pool_eids, user_id=_scene_uid if is_plugin_mode() else 0,
             pool_selector=_pool_sel_a2a, pool_engine_source=_pool_src_a2a,
+            scene_id=_scene_id if is_plugin_mode() else "",
         )
         return {"task_id": "enqueued"}
     except Exception as e:

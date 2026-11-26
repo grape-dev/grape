@@ -401,6 +401,38 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     except Exception as _dir_e:
         log.warning(f"A2A: resolve engine_config directive failed: {_dir_e}")
         _directive = None
+    # Issue #3790 复审 R1'：场景池门禁在 pick_engine 之前单点解析一次——direct / remote /
+    # None 早退三条分支同样需要 `pool_engine_source`（scene_missing），否则未登记场景
+    # 在这些链路上仍无法区分「场景未注册」与「引擎离线」。定向派发不读场景池，跳过门禁。
+    _a2a_pool_sel = ""
+    _a2a_pool_eids = ""
+    _a2a_pool_src = ""
+    _a2a_gate_mode = None
+    _a2a_gate_fail = ""
+    if not (_directive and _directive.get("hit")):
+        try:
+            from src.domains.runtime.pipeline.event_pipeline import _scene_pool_gate
+            _gm_a2a, _gp_a2a, _gf_a2a = _scene_pool_gate(
+                _a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
+            _a2a_gate_mode = _gm_a2a
+            if _gm_a2a == "selector":
+                _a2a_pool_sel = _gp_a2a["pool_selector"]
+            elif _gm_a2a == "pool":
+                _a2a_pool_eids = _gp_a2a["pool_engine_ids"]
+                _a2a_pool_src = _gp_a2a.get("pool_engine_source", "") or ""
+            elif _gf_a2a:
+                _a2a_gate_fail = _gf_a2a
+        except Exception as _gate_e:
+            log.warning(f"A2A: scene pool gate failed (fail-open): {_gate_e}")
+        # Issue #3790 复审 Optional：A2A evt 无 scene_id 键，事件 payload 回填必须显式
+        # 用已解析的 Issue 场景，避免事件中心缺 scene_id 维度。
+        try:
+            from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
+            if _a2a_pool_src == POOL_SOURCE_SCENE_MISSING:
+                from src.domains.runtime.pipeline.event_pipeline import _land_scene_missing_payload
+                _land_scene_missing_payload(seq, repo_key, _a2a_scene, agent_name)
+        except Exception as _land_e:
+            log.warning(f"A2A: land scene_missing payload failed seq={seq}: {_land_e}")
     if _directive and _directive.get("hit"):
         engine_id = _directive["runtime_id"]
         log.info(f"A2A (directed): engine_config.runtime_id={engine_id} "
@@ -413,9 +445,19 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         log.info(f"A2A: no available engine for repo={repo_key} agent={agent_name}, seq={seq}, skip")
         # Issue #418：早退统一走 _fail_event，回写 result/exit_code/completed_at
         # （原裸 update_event_status 落库无诊断字段，排障需倒查日志）
+        _fail_reason = (f"A2A 派发失败：无可用引擎（pick_engine=None，agent={agent_name}，"
+                        f"repo={repository}）")
+        # Issue #3790 复审 R1'：None 早退也要带原因码（场景未注册 vs 引擎离线）
+        try:
+            from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
+            if _a2a_pool_src == POOL_SOURCE_SCENE_MISSING:
+                from src.domains.runtime.pipeline.event_pipeline import _scene_missing_failure_reason
+                _fail_reason = _scene_missing_failure_reason(_a2a_scene, agent_name, repo_key)
+        except Exception:
+            pass
         try:
             from src.domains.runtime.pipeline.event_pipeline import _fail_event
-            _fail_event(seq, f"A2A 派发失败：无可用引擎（pick_engine=None，agent={agent_name}，repo={repository}）")
+            _fail_event(seq, _fail_reason)
         except Exception:
             pass
         # a2a-input-validation-fix：派发失败必须如实告知调用方（原先返回 status=ok seq=0，
@@ -427,40 +469,24 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     if engine_id == 0 and _is_plugin() and get_execution_mode() != EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
         _be = backend or "opencode"
-        # [#1208 A2A selector 修复 2026-11-12] 兜底广播分支补三分叉 gate（同 run_pipeline 口径）
-        # Issue #3790：门禁是池语义的唯一解析口——池名单与来源（scene_missing）一并取回，
-        # 不再「先单独取池、再 gate 二次解析」，避免来源被丢弃 + 告警重复计数一次。
-        _pool_sel_a2a = ""
-        _pool_src_a2a = ""
-        _pool_eids = ""
-        _gate_resolved = False
-        try:
-            from src.domains.runtime.pipeline.event_pipeline import _scene_pool_gate
-            _gm_a2a, _gp_a2a, _gf_a2a = _scene_pool_gate(
-                _a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
-            if _gm_a2a == "selector":
-                _pool_sel_a2a = _gp_a2a["pool_selector"]
-                _pool_eids = ""
-                _gate_resolved = True
-            elif _gm_a2a == "pool":
-                _pool_eids = _gp_a2a["pool_engine_ids"]
-                # Issue #3790：门禁上抛来源必须透传——否则入队按「带 scene 上下文」推导成
-                # scene，scene_missing 退化为普通场景绑定（运营无法区分「未注册/离线」）
-                _pool_src_a2a = _gp_a2a.get("pool_engine_source", "") or ""
-                _gate_resolved = True
-            elif _gf_a2a:
+        # [#1208 A2A selector 修复 2026-11-12] 兜底广播分支三分叉 gate（同 run_pipeline 口径）
+        # Issue #3790：门禁在 pick_engine 之前已单点解析（复用其结果），避免「先单独取池、
+        # 再 gate 二次解析」导致来源被丢弃 + 告警重复计数一次。
+        _pool_sel_a2a = _a2a_pool_sel
+        _pool_src_a2a = _a2a_pool_src
+        _pool_eids = _a2a_pool_eids
+        if _a2a_gate_mode not in ("selector", "pool"):
+            if _a2a_gate_fail:
                 log.warning(f"A2A: scene={_a2a_scene} agent={agent_name} selector zero-hit, "
-                            f"skip enqueue (Issue #1208): {_gf_a2a}")
+                            f"skip enqueue (Issue #1208): {_a2a_gate_fail}")
                 try:
                     from src.api.event_pipeline import _fail_event
-                    _fail_event(seq, _gf_a2a)
+                    _fail_event(seq, _a2a_gate_fail)
                 except Exception:
                     from src.api.event_store import update_event_status
                     update_event_status(seq, "failed")
-                return {"status": "failed", "seq": seq, "agent": agent_name, "error": _gf_a2a}
-        except Exception as _gate_e:
-            log.warning(f"A2A: selector gate failed (fail-open): {_gate_e}")
-        if not _gate_resolved:
+                return {"status": "failed", "seq": seq, "agent": agent_name, "error": _a2a_gate_fail}
+        if _a2a_gate_mode not in ("selector", "pool"):
             # 门禁异常 fail-open：回落既有池解析（无来源标记），广播语义不变
             _pool_eids = get_scene_pool_engine_ids(
                 _a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
@@ -498,6 +524,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 *_enq_args,
                 pool_engine_ids=_pool_eids, user_id=_a2a_scene_uid,
                 pool_selector=_pool_sel_a2a, pool_engine_source=_pool_src_a2a,
+                scene_id=_a2a_scene,
             )
         except TypeError as _te:
             # 混合版本滚动升级：a2a_dispatch 已带 pool_selector，但进程内 event_pipeline
@@ -554,9 +581,16 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         from src.domains.runtime.engine.direct_executor import start_direct_agent, _execute_agent
         _issue_id = f"#{issue_number}" if issue_number else ""
         evt["_skill_id"] = skill_id
+        # Issue #3790 复审 R1'：direct 分支不走 _enqueue_pipeline_task，来源需显式落任务行
+        # （定向派发以 directed 收口，定向不读场景池）。
+        from src.domains.runtime.engine.engine_select import POOL_SOURCE_DIRECTED
+        _direct_src = (POOL_SOURCE_DIRECTED
+                       if (_directive and _directive.get("hit"))
+                       else _a2a_pool_src)
         _a2a_task_id = _create_direct_task(repo_key, seq, agent_name, _be,
                             skill_name or agent_name, skill_path or "",
-                            engine_id, evt, _issue_id, skill_id=skill_id)
+                            engine_id, evt, _issue_id, skill_id=skill_id,
+                            pool_engine_source=_direct_src)
         # Issue #3201：守门命中时 _create_direct_task 返回空串——不得继续 start_direct_agent
         # （task_id="" 会让 _execute_agent_inner 无 task 行照常 build prompt / 跑 agent，
         # 与本地接管双写 worktree），按 skipped 如实返回，交给 drain 视作「已跳过」而非失败。
@@ -575,7 +609,9 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                                skill_name or agent_name, evt,
                                skill_id, skill_path, engine_id,
                                f"#{issue_number}" if issue_number else "",
-                               user_id=_a2a_scene_uid)
+                               user_id=_a2a_scene_uid,
+                               pool_engine_source=_a2a_pool_src,
+                               scene_id=_a2a_scene)
         # Issue #3201：接管守门命中时入队返回空串 → 按 skipped 返回；drain 视 skipped 为
         # 已跳过（seq 非空、非 failed），不会误走 _fail_event 把事件改成 failed。
         if not _remote_task_id:

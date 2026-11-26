@@ -791,10 +791,12 @@ def _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type) -> dict | N
 
 def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
                         skill_path, engine_id, evt, issue_id="", skill_id=0,
-                        skip_event_config=False):
+                        skip_event_config=False, pool_engine_source=""):
     """direct 执行前创建 agent_tasks + 设 started_at，防 sweeper 误杀。
 
     skip_event_config=True 时跳过 update_event_config（autopilot 场景：不写 events 表）。
+    Issue #3790：direct 分支同样落 `pool_engine_source`（scene_missing 行可筛），
+    未传保持历史空串语义。
     """
     from src.domains.runtime.engine.service import _TASK_COLUMNS_LIST
     from src.api.session_store import get_or_create_agent_session
@@ -913,7 +915,8 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             pool_engine_uids=_snap[2], engine_uid=_snap[0], engine_name_snapshot=_snap[1],
             # Issue #1208：direct/failed 快照行无 selector 语义（列覆盖契约，值为空）
             pool_selector="",
-            pool_engine_source="", engine_priorities="",
+            # Issue #3790：来源随 direct 任务行落库（scene_missing 可筛；未传保持空串）
+            pool_engine_source=pool_engine_source or "", engine_priorities="",
             status="queued", stream_ended=0, self_reported=0,
             exit_code=None, result_text="", errors="", stderr="",
             usage_json="{}", started_at=now, completed_at=None, created_at=now,
@@ -5076,7 +5079,8 @@ def _resolve_pool_engine_source(pool_engine_ids, pool_engine_source: str, evt: d
 
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
-                           is_scene_recommend=False, pool_engine_source="", pool_selector=""):
+                           is_scene_recommend=False, pool_engine_source="", pool_selector="",
+                           scene_id=""):
     """init_event_json -> enqueue_task (deterministic routing runtime_id).
     Local worker / remote RuntimeAgent consume.
 
@@ -5093,7 +5097,8 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
 
     Issue #3790：显式传入的来源（尤其 scene_missing）优先于上下文推导，并随
     enqueue_task 落到 agent_tasks.pool_engine_source；scene_missing 同时回填事件
-    payload，供事件中心按字段筛选。
+    payload，供事件中心按字段筛选。`scene_id` 为可选显式场景（A2A/事件驱动 evt
+    可能不带 scene_id 键），用于 payload 回填时补齐事件中心筛选维度。
     """
     # Issue #657/#1758：派发前统一 scope 门禁（单一判官）。
     # 所有派发路径（issue / PR 订阅 / fallback / vod / 订阅）都经由本函数入队，
@@ -5169,7 +5174,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     if pool_engine_source == POOL_SOURCE_SCENE_MISSING:
         _land_scene_missing_payload(
             seq, repo_key,
-            evt.get("scene_id") or evt.get("_scene_id") or "",
+            scene_id or evt.get("scene_id") or evt.get("_scene_id") or "",
             agent_type or "")
 
     issue_id = issue_id or evt.get("issue_id", "") or "#0"

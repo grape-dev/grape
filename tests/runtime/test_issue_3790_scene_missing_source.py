@@ -602,3 +602,134 @@ class TestPrMergedSreRetrySource:
         R._dispatch_picked(p, 0, '[1]')
         assert captured.get("pool_engine_source") == "scene", \
             f"无显式来源时应按场景上下文推导为 scene：{captured!r}"
+
+
+class TestA2ANonBroadcastSourcePropagation:
+    """13. A2A 非广播三分支来源闭环（复审 R1'：direct / remote / None）。"""
+
+    def _force_legacy(self, monkeypatch):
+        import src.api.event_bus as event_bus
+        import src.domains.runtime.engine.engine_select as es
+        import src.domains.runtime.pipeline.event_pipeline as ep
+
+        def _boom(*a, **kw):
+            raise RuntimeError("force legacy dispatch")
+
+        monkeypatch.setattr(event_bus, "get_event_bus", _boom)
+        monkeypatch.setattr(es, "resolve_directive_engine",
+                            lambda *a, **kw: {"requested": 0, "runtime_id": 0,
+                                              "hit": False, "reason": "",
+                                              "engine_name": "", "tag_mismatch": False})
+        monkeypatch.setattr(ep, "_scene_pool_gate",
+                            lambda *a, **kw: ("pool",
+                                              {"pool_engine_ids": "",
+                                               "pool_engine_source": "scene_missing"},
+                                              None))
+
+    def test_direct_branch_carries_scene_missing_and_payload_scene(self, monkeypatch):
+        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.engine.direct_executor as de
+        import src.domains.runtime.engine.engine_select as es
+        import src.domains.runtime.engine.service as svc
+        import src.domains.runtime.pipeline.event_pipeline as ep
+
+        captured, landed = {}, []
+
+        self._force_legacy(monkeypatch)
+        monkeypatch.setattr(es, "pick_engine", lambda *a, **kw: 12)
+        monkeypatch.setattr(svc, "runtime_execution_kind",
+                            lambda rid: svc.EXEC_MODE_DIRECT)
+        monkeypatch.setattr(ep, "is_plugin_mode", lambda: False)
+
+        def _fake_create(*a, **kw):
+            captured.update(kw)
+            return "t_3790_direct"
+
+        monkeypatch.setattr(ep, "_create_direct_task", _fake_create)
+        monkeypatch.setattr(ep, "_land_scene_missing_payload",
+                            lambda seq, repo_key, scene_id, agent: landed.append(scene_id) or True)
+        monkeypatch.setattr(de, "start_direct_agent", lambda *a, **kw: None)
+
+        out = ad.run_a2a_dispatch(
+            "gitcode:test3790/r3790-direct", 0, "sre", {"payload": {}},
+            skill_name="sre", issue_number="")
+        assert out["status"] == "ok", out
+        assert captured.get("pool_engine_source") == "scene_missing", \
+            f"A2A direct 分支任务行来源丢失：{captured!r}"
+        assert landed and landed[0] == "default", \
+            f"direct 分支事件 payload 场景回填缺失：{landed!r}"
+
+    def test_remote_branch_carries_scene_missing_and_scene(self, monkeypatch):
+        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.engine.engine_select as es
+        import src.domains.runtime.engine.service as svc
+        import src.domains.runtime.pipeline.event_pipeline as ep
+
+        captured = {}
+
+        self._force_legacy(monkeypatch)
+        monkeypatch.setattr(es, "pick_engine", lambda *a, **kw: 12)
+        monkeypatch.setattr(svc, "runtime_execution_kind",
+                            lambda rid: svc.EXEC_MODE_REMOTE)
+        monkeypatch.setattr(ep, "is_plugin_mode", lambda: False)
+
+        def _fake_enqueue(*a, **kw):
+            captured.update(kw)
+            return "t_3790_remote"
+
+        monkeypatch.setattr(ep, "_enqueue_pipeline_task", _fake_enqueue)
+
+        out = ad.run_a2a_dispatch(
+            "gitcode:test3790/r3790-remote", 0, "sre", {"payload": {}},
+            skill_name="sre", issue_number="")
+        assert out["status"] == "ok", out
+        assert captured.get("pool_engine_source") == "scene_missing", \
+            f"A2A remote 分支入队来源丢失：{captured!r}"
+        assert captured.get("scene_id") == "default", \
+            f"A2A remote 分支未显式传场景：{captured!r}"
+
+    def test_none_branch_uses_scene_missing_reason_and_payload(self, monkeypatch):
+        import src.api.a2a_dispatch as ad
+        import src.domains.runtime.engine.engine_select as es
+        import src.domains.runtime.pipeline.event_pipeline as ep
+
+        captured, landed = {}, []
+
+        self._force_legacy(monkeypatch)
+        monkeypatch.setattr(es, "pick_engine", lambda *a, **kw: None)
+        monkeypatch.setattr(ep, "_land_scene_missing_payload",
+                            lambda seq, repo_key, scene_id, agent: landed.append(scene_id) or True)
+        monkeypatch.setattr(ep, "_fail_event",
+                            lambda seq, reason: captured.update(seq=seq, reason=reason))
+
+        out = ad.run_a2a_dispatch(
+            "gitcode:test3790/r3790-none", 0, "sre", {"payload": {}},
+            skill_name="sre", issue_number="")
+        assert out["status"] == "failed", out
+        assert "scene_missing" in captured.get("reason", ""), \
+            f"None 早退失败文案缺原因码：{captured!r}"
+        assert landed and landed[0] == "default", \
+            f"None 早退未回填场景 payload：{landed!r}"
+
+    def test_direct_task_row_records_source(self, monkeypatch):
+        import src.domains.runtime.pipeline.event_pipeline as ep
+
+        repo_key = _repo_key("direct3790")
+        seq = 3790001
+        try:
+            tid = ep._create_direct_task(
+                repo_key, seq, "sre", "opencode", "sre", skill_path="",
+                engine_id=0, evt={"issue_id": "#3790"}, skip_event_config=True,
+                pool_engine_source="scene_missing")
+            assert tid, "direct 任务行必须创建成功"
+            with db_lock:
+                row = db.cursor().execute(
+                    "SELECT pool_engine_source FROM agent_tasks WHERE id=?", (tid,)).fetchone()
+            assert row and row[0] == "scene_missing", \
+                f"direct 任务行来源丢失：{row!r}"
+        finally:
+            with db_lock:
+                c = db.cursor()
+                c.execute("DELETE FROM agent_tasks WHERE repo_key=?", (repo_key,))
+                c.execute("DELETE FROM devops_agent_session WHERE repo_key=?", (repo_key,))
+                db.commit()
