@@ -570,6 +570,9 @@ class TestDivergedSelfHeal:
         repogit._reset_workspace_metrics_for_tests()
         repo = "gitcode:owner/repo"
         wt = repogit.ensure_issue_worktree(repo, "coding", "4410")
+        # 工位是独立仓库，无全局 git 身份时 commit 会因 author identity unknown 失败
+        _git(["config", "user.email", "test@example.com"], wt)
+        _git(["config", "user.name", "Test User"], wt)
         with open(os.path.join(wt, "wip.txt"), "w", encoding="utf-8") as f:
             f.write("wip")
         _git(["add", "-A"], wt)
