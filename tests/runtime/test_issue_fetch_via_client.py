@@ -6,6 +6,7 @@ import pytest
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.vcs.platform_card import invalidate_platform_card_cache
+from src.domains.runtime.vcs.api_client import clear_ref_404_neg_cache
 
 
 GITEE_CARD = {
@@ -42,6 +43,7 @@ def _isolate_repo_vcs_ledger(monkeypatch):
     为 unknown（零上游请求），用例之间与文件之间互不影响。
     """
     from src.domains.runtime.vcs import issue_poll_breaker as br
+    from src.domains.runtime.vcs.api_client import clear_ref_404_neg_cache
 
     _mem: dict = {}
 
@@ -56,8 +58,13 @@ def _isolate_repo_vcs_ledger(monkeypatch):
     monkeypatch.setattr(br, "_write_state_db", _write)
     monkeypatch.setattr(br, "probe_repo", lambda rk, **kw: "unknown")
     br.clear_cache()
+    # Issue #4343 的 ref 级 404 负缓存同样是进程级全局状态（repo_key+ident → missing，
+    # 默认 TTL 60s）：`_vcs_get_issue` 在 token 解析之前预检它，残留命中会把「无凭据
+    # → unknown」的用例改写成 missing（实测：本文件 404 用例污染同进程后续用例）。
+    clear_ref_404_neg_cache()
     yield
     br.clear_cache()
+    clear_ref_404_neg_cache()
 
 
 class _FakeResp:
@@ -126,7 +133,10 @@ def test_s28_missing_and_unknown(monkeypatch):
     with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value="TK"):
         assert _vcs_get_issue("gitcode:o/r", "9")[0] == "missing"
         assert _fetch_issue_title_via_api("gitcode:o/r", "9") == ""
-    # 无 token → unknown
+    # 无 token → unknown。先清 #4343 的 ref 404 负缓存：上面的 404 已把
+    # (gitcode:o/r, 9) 记为 missing，残留命中会在 token 解析之前短路，
+    # 掩盖本用例要验的「无凭据即 unknown」。
+    clear_ref_404_neg_cache()
     with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value=""):
         assert _vcs_get_issue("gitcode:o/r", "9")[0] == "unknown"
 
