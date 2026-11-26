@@ -106,6 +106,19 @@ jobs:
                             tests/mgmt/test_issue4301_workflows_scope_precheck.py \
                             tests/mgmt/test_d105m_workflows_capability.py \
                             tests/mgmt/test_github_oauth_scope.py
+      - name: Node disk waterline / retention / claim guard regression (issue #4374)
+        # PR #2259 第四轮复审 Required：本单 35 例新增回归（5 个文件）此前只在本地跑过，
+        # lint.yml 逐族白名单与 worktree-archive-regression.yml 都按文件显式登记、全仓无
+        # 目录级 pytest 入口——合入后「磁盘采样 / claim 守卫 / 保留上限与 cleanup_failed
+        # 摘流 / 节点水位指标与两级告警 / 容量列迁移」五族被改坏都不会变红。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue4374_disk_sampling.py \
+                            tests/runtime/test_issue4374_disk_claim_guard.py \
+                            tests/runtime/test_issue4374_disk_retention.py \
+                            tests/api/test_issue4374_node_disk_columns_migration.py \
+                            tests/insight/test_issue4374_node_disk_observability.py \
+                            tests/insight/test_obs_alerts.py::test_seed_rules_idempotent_and_levels
 
       - name: "Env_extra periodic re-encrypt sweep regression (issue #4444)"
         # PR #2302 QA 复审 Required：本单 12 例新增回归此前只在本地跑过——`make lint` 只
