@@ -135,12 +135,12 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
     run_id = str(run_id or "").strip()
     if not run_id:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 run_id"})
-    # run_id 生成侧恒为 32 位 hex（run_identity.new_run_id），形态不符直接 404：
-    # 防 LIKE 通配符（%/_) 放宽 events 匹配并触发宽扫描（架构闸 M-2）。
+    # 形态防护（架构闸 M-2）：LIKE 通配符（%/_) 会放宽 payload 匹配并触发宽扫描；
+    # 生成侧恒为 32 位 hex，存量历史行可能是其它无通配符形态（#4362 t12 AC：
+    # 任意无通配符 run_id 均可反查 events）。含通配符的输入只跳过 events LIKE
+    # 增强项（主体 task/session 精确匹配照常），不断言 404。
     import re as _re
-    if not _re.fullmatch(r"[0-9a-f]{32}", run_id, _re.IGNORECASE):
-        runs_inc("run_not_found")
-        raise _run_not_found(run_id, "invalid run_id form")
+    _form_ok = not _re.search(r"[%_]", run_id)
     db, lock = _rt_pair()
     try:
         with lock:
@@ -180,12 +180,17 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
 
     issue_id = task.get("issue_id") or (sessions[0].get("issue_id") if sessions else "")
     events: list[dict] = []
-    try:
-        with lock:
-            c = db.cursor()
-            events = _load_events(c, repo_key, issue_id, run_id, int(task.get("event_seq") or 0))
-    except Exception as e:  # noqa: BLE001 - events 为反查增强项，不阻断主体读取
-        log.warning(f"runs status: events lookup failed run={run_id}: {e}")
+    if not _form_ok:
+        # 非规范形态不做 LIKE 反查（events 为增强项，缺省不影响主体）
+        log.info(f"runs status: non-canonical run_id form, skipping events LIKE "
+                 f"lookup run={run_id[:4]}***")
+    else:
+        try:
+            with lock:
+                c = db.cursor()
+                events = _load_events(c, repo_key, issue_id, run_id, int(task.get("event_seq") or 0))
+        except Exception as e:  # noqa: BLE001 - events 为反查增强项，不阻断主体读取
+            log.warning(f"runs status: events lookup failed run={run_id}: {e}")
 
     runs_inc("ok")
     artifacts, refs, prs = _collect_artifacts(tasks)
