@@ -152,6 +152,14 @@ jobs:
         # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/mgmt/test_issue_4342_profile_idempotent_save.py
+
+      - name: "Usage collector tmpdir lifecycle regression (issue #4151)"
+        # PR #2175 复审 Required：`_cleanup()` 未复位 `_tmpdir` → 二次 finish() 少计用量。
+        # 三条回归用例（二次 finish 仍采集 / 外部删除目录后重建 / finish 幂等无 errno2）
+        # 此前只跑在本地，合入后缺陷可静默复活；纳入本 job 让 PR 描述的计数可复算。
+        run: |
+          python -m pytest -q tests/insight/test_obs_llm_usage.py \
+                            -k "issue4151 or workdir_rebuilds or idempotent_no_errno2"
       - name: Runtime auth failure budget regression (issue #4347)
         # PR #2233 第三轮复审 Required：本单 19 例新增回归此前只在本地跑过，8 个 pytest
         # step 均未登记——「IP 失败预算 → 429 / 小时封禁 / Retry-After 对齐滑动窗口 /
