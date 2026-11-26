@@ -187,7 +187,9 @@ jobs:
         run: |
           python -m pytest -q tests/insight/test_obs_llm_usage.py \
                             -k "issue4151 or workdir_rebuilds or idempotent_no_errno2"
-      - name: Runtime auth failure budget regression (issue #4347)
+      - name: "Runtime auth failure budget regression (issue #4347)"
+        # step 名整串加引号：`(issue #4347)` 里裸 `#` 前有空格，YAML 会把它后续内容当注释，
+        # CI 面板显示名被截断成「…regression (issue」而丢失单号（同 #3878 step 的判据）。
         # PR #2233 第三轮复审 Required：本单 19 例新增回归此前只在本地跑过，8 个 pytest
         # step 均未登记——「IP 失败预算 → 429 / 小时封禁 / Retry-After 对齐滑动窗口 /
         # XFF 伪造不可改键 / 空 IP 留痕」五条不变量被改坏都不会变红（与 #3741/#4203 同一复审判据）。
@@ -315,3 +317,22 @@ jobs:
                             tests/runtime/test_issue_4356_issue_card_stage.py \
                             tests/runtime/test_issue_4356_mine_stage_warn_dedup.py \
                             tests/runtime/test_issue_4356_stage_empty_exit.py
+
+      - name: "Revoked credential stop + reject observability regression (issue 3878)"
+        # Issue #3878 第四轮复审 Minor：step 名里的 `issue #3878` 中裸 `#` 前有空格，
+        # YAML 把其后内容判为注释 → CI 面板显示名被截断成「…regression (issue」、单号
+        # 丢失。整串加引号（而非仅删 `#`）才能既保留单号又让 YAML 当普通字符串。
+        # Issue #3878 复审 Required：新增测试此前只在本地跑，未接入 CI 白名单，
+        # 合入后 401/403 止损、终态幂等、拒绝聚合与指标基数约束的回归无门禁。
+        # 第三轮复审 Required：`tests/deploy/test_issue_3878_alerts_credential_rejected.py`
+        # （告警表达式分组标签 ≡ 指标注册标签的同源守卫，9 例）同样漏在 CI 之外——
+        # `make lint` 只做 AST 门禁、不跑 pytest，标签再漂移不会变红（与 #3741/#3904/
+        # #3735/#4295 同一复审判据）。
+        # 第四轮复审 Required：回收组合未同步移除 Prometheus child（`/metrics` 时序
+        # 无界）——新增的 `test_registry_children_stay_bounded_across_window_rotation`
+        # 与本步同文件同命令，命中即变红；observability 文件因此由 20 例增至 25 例。
+        # 与 PR 描述「测试」段同一组命令：三文件 13+25+9=47 例，PR 上可直接复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3878_credential_reregister_stop.py \
+                            tests/runtime/test_issue_3878_credential_reject_observability.py \
+                            tests/deploy/test_issue_3878_alerts_credential_rejected.py

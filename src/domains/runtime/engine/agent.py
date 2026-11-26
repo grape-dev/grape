@@ -59,6 +59,113 @@ def _get_task_token(task: dict) -> str:
 # create_task 的异常不穿透主循环，用 Event 跨 task 传递退出信号。
 _credential_revoked = asyncio.Event()
 
+# Issue #3878：被撤权凭据（401/403）是不可恢复错误——无条件 300s 周期重注册只会
+# 制造 401 风暴（生产实测单引擎 24h 1,190 条拒绝日志，同 IP 其余引擎全 200）。
+# 客户端三件事：
+#   1. 按状态码分流：401/403 → 永久错误（落本地终态 + ERROR 告警 + 停止重注册）；
+#      网络/5xx/超时保持既有退避重试；
+#   2. 本地终态文件（~/.grape/worker-credential-state.json，token sha256 锚定）：
+#      daemon/看门狗拉起重启时若 RUNTIME_TOKEN 未换（hash 一致）→ 不发任何注册
+#      请求直接退出（42），把「重启重放 401」的最后一环也止住；
+#   3. 恢复只认显式人工动作：换新 token（hash 不同自动失效）/ 删除终态文件 /
+#      重装；注册成功也会清除终态（服务端撤销是误判时自愈）。
+RUNTIME_CREDENTIAL_INVALID = "RUNTIME_CREDENTIAL_INVALID"
+CREDENTIAL_STATE_FILENAME = "worker-credential-state.json"
+
+
+def _credential_state_path():
+    """凭据终态文件路径（~/.grape；GRAPE_CONFIG_DIR 可覆盖，与契约缓存同目录约定）。"""
+    from src.domains.runtime.engine.contract_guard import cache_dir
+    return cache_dir() / CREDENTIAL_STATE_FILENAME
+
+
+def _note_credential_invalid(client, device_name, installed, *, reason: str) -> bool:
+    """401/403 永久错误：写本地终态 + 一条 ERROR 告警（幂等）。
+
+    - 同一 token 已落终态 → 直接返回 False（不重复写文件、不重复刷告警——
+      daemon 重启循环里反复命中 401 时日志仍是恰好一条）；
+    - 终态文件只存 hash/前缀/设备/引擎名，不落完整 token（沿用服务端脱敏口径）；
+    - 全程 warn-only：终态写失败不影响退出主链路。
+    """
+    token = str(getattr(client, "token", "") or "")
+    if _credential_terminal_state_for(token):
+        return False
+    try:
+        import hashlib as _hashlib
+        _h = _hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
+    except Exception:
+        return False
+    _engines = [str((e or {}).get("name") or "") for e in (installed or [])
+                if (e or {}).get("name")]
+    _now = _datetime.datetime.now(_datetime.timezone.utc).isoformat() + "Z"
+    _state = {"token_hash": _h, "prefix": token[:10], "device_name": device_name or "",
+              "engines": _engines, "reason": reason, "marked_at": _now}
+    try:
+        _path = _credential_state_path()
+        _path.parent.mkdir(parents=True, exist_ok=True)
+        _tmp = str(_path) + ".tmp"
+        with open(_tmp, "w", encoding="utf-8") as _f:
+            json.dump(_state, _f, ensure_ascii=False)
+        os.replace(_tmp, _path)
+    except Exception as _we:
+        log.warning(f"credential terminal state persist failed: {_we}")
+    log.error(
+        f"{RUNTIME_CREDENTIAL_INVALID} credential rejected by server ({reason}): "
+        f"device={device_name or '-'} engines={_engines} token_prefix={token[:10]}... "
+        f"state_file={_credential_state_path()} — periodic re-registration stopped; "
+        f"re-issue the credential on the console, update RUNTIME_TOKEN and restart "
+        f"(or remove the state file to force one retry)")
+    return True
+
+
+def _credential_terminal_state_for(token: str) -> dict | None:
+    """当前 token 是否已处「凭据失效」终态（sha256 全 hash 匹配才算，换 token 自动失效）。"""
+    token = str(token or "")
+    try:
+        import hashlib as _hashlib
+        _h = _hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
+    except Exception:
+        return None
+    try:
+        with open(_credential_state_path(), "r", encoding="utf-8") as _f:
+            _st = json.load(_f)
+        if isinstance(_st, dict) and _st.get("token_hash") == _h:
+            return _st
+    except FileNotFoundError:
+        return None
+    except Exception:
+        log.warning("credential terminal state file unreadable, treating as absent")
+        return None
+    return None
+
+
+def _clear_credential_terminal() -> None:
+    """注册成功后清除终态（token 已换/服务端误判时自愈）。"""
+    try:
+        _path = _credential_state_path()
+        if _path.exists():
+            _path.unlink()
+    except Exception as _ce:
+        log.debug(f"credential terminal state clear failed: {_ce}")
+
+
+def _startup_credential_guard(token: str) -> dict | None:
+    """启动闸门：命中终态返回状态 dict（调用方退出 42，零 HTTP），未命中返回 None。
+
+    独立成函数而非内联在 main()：不发请求、可单测（挂钟/文件系之外零依赖）。
+    """
+    _st = _credential_terminal_state_for(token)
+    if _st:
+        print(f"RUNTIME_TOKEN rejected previously ({_st.get('reason')}, marked at "
+              f"{_st.get('marked_at')}); worker exiting without register. Re-issue "
+              f"the credential and update RUNTIME_TOKEN, or remove "
+              f"{_credential_state_path()} to force one retry.", file=sys.stderr)
+        log.error(
+            f"{RUNTIME_CREDENTIAL_INVALID} startup blocked: token_prefix={token[:10]}... "
+            f"was rejected at {_st.get('marked_at')} (reason={_st.get('reason')}); "
+            f"no register attempt made")
+    return _st
+
 # Worker 日志内存缓冲区——收集最近 ERROR/WARNING 日志，心跳时上报给主控
 import collections as _collections
 import time as _time_mod
@@ -1263,7 +1370,37 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
     _state.update({"did": True,
                    "triggered_by": "forced" if force else ("periodic" if _periodic else "install")})
     _rereg = reregister_fn or _reregister
-    _rr = await _rereg(client, installed, device_name, cli_version=cli_version)
+    # Issue #3878：按状态码分流。401（CredentialRevokedError）/ 403 是**不可恢复**
+    # 认证拒绝——凭据撤权不会自愈，重试只会放大 401 风暴（实测 24h 1,190 条）。
+    # 落本地终态（幂等）+ ERROR 告警后上抛，调用方退出进程（退出码 42）；
+    # 网络/5xx/重试耗尽维持 `ok=False` 的既有退避语义，不进终态。
+    # 记录调用前的错误对象身份：`_reregister` 的瞬时扫描分支不发 HTTP 直接返回
+    # None，此时 last_http_error 会残留上一次的 403；只有本次调用刷新了错误对象
+    #（identity 变化）才认定为永久拒绝，避免把陈旧 403 误判为凭据失效而停 worker。
+    _prev_http_error = getattr(client, "last_http_error", None)
+    try:
+        _rr = await _rereg(client, installed, device_name, cli_version=cli_version)
+    except CredentialRevokedError:
+        _note_credential_invalid(client, device_name, installed,
+                                 reason="401 credential revoked")
+        raise
+    if _rr is None:
+        _state["ok"] = False
+        # `client._request` 对 403 不抛错而是回 None + last_http_error.status=403
+        #（register 端鉴权/范围拒绝），旧语义把它与网络抖动一起无限退避——
+        # 这里补上 401/403 的永久分支（401 正常在上抛路径，此分支兜底对齐
+        # Fake/旧客户端）。status=0（网络/重试耗尽）及其它 4xx 仍走退避。
+        _err = getattr(client, "last_http_error", None)
+        _last_status = 0
+        if _err is not None and _err is not _prev_http_error:
+            try:
+                _last_status = int((_err or {}).get("status") or 0)
+            except (TypeError, ValueError):
+                _last_status = 0
+        if _last_status in (401, 403):
+            _note_credential_invalid(client, device_name, installed,
+                                     reason=f"{_last_status} credential rejected")
+            raise CredentialRevokedError(f"register rejected with HTTP {_last_status}")
     if _rr is not None:
         runtime_ids, engine_by_rid, _installed = _rr
         _state.update({"runtime_ids": runtime_ids, "engine_by_rid": engine_by_rid,
@@ -4711,6 +4848,15 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         _claim_resp = _legacy_resp
                     elif _legacy_resp and _legacy_resp.get("scan_request") and not _claim_resp:
                         _claim_resp = _legacy_resp
+            except CredentialRevokedError:
+                # Issue #3878：claim/claim_by_tag 的 401 同样是凭据失效——此前被下方
+                # 兜底 except 当普通 claim 失败吞掉（streak+1 → 强制重注册 → 又 401，
+                # 无限循环）。与 _reregister_cycle 同口径：落终态（幂等）+ 置全局
+                # 事件，本轮剩余 rid 不再发请求，由循环体的既有检查统一退出进程。
+                _note_credential_invalid(client, device_name, installed,
+                                        reason="401 on claim")
+                _credential_revoked.set()
+                break
             except Exception as e:
                 if isinstance(e, RuntimeIdMissingError):
                     # Issue #4082：claim/claim_by_tag 守卫命中（非法 id 零 HTTP）——
@@ -5622,6 +5768,12 @@ def main():
         print("RUNTIME_TOKEN not set", file=sys.stderr)
         sys.exit(1)
 
+    # Issue #3878：启动闸门——上一进程已把该 token 判「凭据失效」（401/403 终态落盘）
+    # 且 token 未换 → 不发任何注册请求直接退出（42）。daemon/看门狗 Restart=always
+    # 的重启循环在服务端看到的是零 401，直到换新 token（hash 变化）或人工删终态。
+    if _startup_credential_guard(token):
+        raise SystemExit(42)
+
     # 启动早期检测 opencode API key 环境变量缺失（2026-08-28 事故预防）
     _check_opencode_api_keys()
     # Issue #3820：模型名 vs /v1/models 对齐校验（启动即暴露配置错误）
@@ -5719,6 +5871,10 @@ def main():
                                                    cli_version=_read_local_worker_version(),
                                                    local_skills=_local_skills)
         except CredentialRevokedError:
+            # Issue #3878：启动即被拒（凭据在 worker 停机期间被吊销/换签）——落终态，
+            # 下次 daemon/看门狗拉起由启动闸门拦下（零 HTTP），不再每次重启重放一条 401。
+            _note_credential_invalid(client, device, installed,
+                                     reason="401 credential revoked (startup register)")
             print("RUNTIME_TOKEN rejected (revoked or invalid), worker exiting. "
                   "Reinstall with a new credential to rejoin.", file=sys.stderr)
             log.error("register 401: credential revoked/invalid, exiting (code 42)")
@@ -5726,6 +5882,9 @@ def main():
         if _register_failed(ids, installed):
             log.error("Register failed (check RUNTIME_TOKEN / server URL)")
             return
+        # Issue #3878：注册成功 = 服务端认可当前 token——清除历史终态（换 token
+        # 自动失效之外的另一条自愈通道：终态只对被拒绝的 token 有效）。
+        _clear_credential_terminal()
         # Issue #471 C1：无引擎 worker（ids=[]）注册成功即成功——正常状态进入主循环：
         # 心跳维持凭据在线，周期性 re-register 自动拾起后续安装的引擎。
         # 此前判失败退出 → daemon/systemd 无限重启 + 安装脚本 30s 验证失败回滚循环。
@@ -5778,6 +5937,10 @@ def main():
             # 凭据被主控吊销（revoke）——正常退出而非无限重试：
             # 心跳 401 / 任务执行中 401 都会走到这里。
             # 退出码 42 区分于崩溃退出（daemon/看门狗可据此决定是否重启）。
+            # Issue #3878：落终态（幂等——周期/强制重注册路径已写过的直接跳过），
+            # 保证「心跳/任务路径首遇 401」也有本地可见终态，重启后由启动闸门拦下。
+            _note_credential_invalid(client, device, installed,
+                                     reason="credential revoked by server (run loop)")
             print("RUNTIME_TOKEN revoked by server, worker exiting. "
                   "Reinstall with a new credential to rejoin.", file=sys.stderr)
             log.error("credential revoked by server, worker exiting (code 42)")
