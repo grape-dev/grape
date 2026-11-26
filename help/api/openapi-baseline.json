@@ -25398,7 +25398,7 @@
           "orgs"
         ],
         "summary": "Batch link managed repositories",
-        "description": "批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。",
+        "description": "批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。\n\n分支枚举是上游网络调用，先按小并发池预取（最多 4 路），再按输入顺序\n串行落库；避免 N 个仓库 × 上游超时 的串行放大（QA M-2）。",
         "operationId": "org_repos_bind_batch",
         "parameters": [
           {
@@ -31381,6 +31381,15 @@
           "body": {
             "type": "string",
             "title": "Body"
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -31689,7 +31698,8 @@
         "required": [
           "branch_name"
         ],
-        "title": "CreateBranchRequest"
+        "title": "CreateBranchRequest",
+        "description": "建分支入参（Issue #3922）。\n\n- ``branch_name``：只收**分支名**（不收 ``refs/heads/x`` 全 ref）；非法即\n  400 ``INVALID_BRANCH_NAME``（field=branch_name）。\n- ``refs``：来源分支名**或提交 SHA**（commit-ish），默认 ``main``；非法即\n  400 ``INVALID_SOURCE_REF``（field=refs）。"
       },
       "CreateCommentBody": {
         "properties": {
@@ -32921,6 +32931,50 @@
             ],
             "title": "Disk Percent"
           },
+          "disk_avail_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Avail Bytes"
+          },
+          "disk_total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Total Bytes"
+          },
+          "disk_inode_avail": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Inode Avail"
+          },
+          "disk_inode_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Inode Total"
+          },
           "tmp_percent": {
             "anyOf": [
               {
@@ -33074,6 +33128,50 @@
             ],
             "title": "Disk Percent"
           },
+          "disk_avail_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Avail Bytes"
+          },
+          "disk_total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Total Bytes"
+          },
+          "disk_inode_avail": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Inode Avail"
+          },
+          "disk_inode_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Inode Total"
+          },
           "tmp_percent": {
             "anyOf": [
               {
@@ -33220,6 +33318,15 @@
             "type": "string",
             "title": "Assignee",
             "default": ""
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -33322,6 +33429,15 @@
             "type": "string",
             "title": "Body",
             "default": ""
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -33988,6 +34104,15 @@
             "type": "boolean",
             "title": "Prune Source Branch",
             "default": false
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -34053,6 +34178,15 @@
             "examples": [
               "closed",
               "open"
+            ]
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
             ]
           }
         },
@@ -35580,14 +35714,26 @@
       "UpdateProfileBody": {
         "properties": {
           "nickname": {
-            "type": "string",
-            "title": "Nickname",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
           },
           "avatar_url": {
-            "type": "string",
-            "title": "Avatar Url",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
           }
         },
         "type": "object",
@@ -36666,13 +36812,7 @@
   },
   "x-changelog": {
     "version": "2.3.0a1",
-    "added": [
-      "/api/engines/meta",
-      "/api/orgs/{org_id}/repos/{repo_key}/branch",
-      "/api/skills/by-id/{skill_id}/ai-fill",
-      "/api/skills/by-id/{skill_id}/content",
-      "/api/skills/by-id/{skill_id}/convert"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -36715,8 +36855,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "4aac76de8",
-  "x-generated-at": "2026-11-26T10:17:49.647675+00:00",
+  "x-source-commit": "1cf54729d",
+  "x-generated-at": "2026-11-26T10:39:18.902419+00:00",
   "change_reason": "add organization repository analysis branch selection fields and branch update endpoint",
-  "updated_at": "2026-11-26T10:17:49.650727+00:00"
+  "updated_at": "2026-11-26T10:39:18.905615+00:00"
 }
