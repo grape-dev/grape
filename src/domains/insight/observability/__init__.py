@@ -102,6 +102,10 @@ from src.kernel.startup_metrics import install as _install_startup_metrics
 # 此前 autopilot 结果回帖失败只有一条 WARNING，值守无从感知；收集器定义在 kernel
 # （kernel 不依赖 domains），在这里注册进本模块 registry，/metrics 才能带出来。
 from src.kernel.comment_metrics import install as _install_comment_metrics
+# Issue #4446：发布前一致性断言拦截指标（grape_release_guard_blocked_total{branch=target|
+# anchor|title|related}）。此前 24h 526 次拦截只有一行 WARNING、四种因由混在一起，无计数无
+# 告警；收集器定义在 kernel（kernel 不依赖 domains），在这里注册进本模块 registry。
+from src.kernel.release_guard_metrics import install as _install_release_guard_metrics
 # Issue #4183：任务会话 get-or-create 失败指标（grape_task_conversation_ensure_failed_total{reason}）。
 # 旧 Issue 重派撞唯一索引后的「1062 兜底仍查不到」由 WARNING 升级为可巡检指标。
 from src.kernel.task_conversation_metrics import install as _install_task_conversation_metrics
@@ -124,6 +128,7 @@ _install_db_lock_metrics(registry)
 # 启动降级变成可巡检指标；未安装前 record 是 no-op。
 _install_startup_metrics(registry)
 _install_comment_metrics(registry)
+_install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
 _install_cascade_converge_metrics(registry)
 _install_issue_card_metrics(registry)

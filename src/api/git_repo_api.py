@@ -183,6 +183,20 @@ _MILESTONE_ID_INT_HINT = ("'milestone_id' must be an integer milestone number "
                           "(use the `number` field from `grape git-repo milestones`, not the REST internal id)")
 
 
+# Issue #4446：跨 Issue 显式放行开关的契约文案（issues create/update、评论、PR create/update
+# 共用）。此前 check_issue_consistency(allow_cross_issue=True) 已存在但全仓无生产者，父子 /
+# 关联单的协同写入只能恒 409；字段上线后放行收敛为「本仓会话 scope + 目标 Issue 在本仓存在」。
+_ALLOW_CROSS_ISSUE_DESC = (
+    "Explicit opt-in for writing to an Issue/PR whose number differs from the current "
+    "task Issue (parent/child/sibling/collaborating issues). Default false keeps the "
+    "pre-release consistency guard. When true the guard re-authorizes instead of "
+    "bypassing: the session token must belong to this repository and the target Issue "
+    "must exist here (probe failure is fail-closed), and the allowed write is recorded "
+    "in grape_release_guard_cross_issue_audit. Does not change body-anchor semantics for "
+    "other issues beyond opting out for this request."
+)
+
+
 class PRCreateBody(BaseModel):
     title: str = ""
     head: str = ""
@@ -193,6 +207,12 @@ class PRCreateBody(BaseModel):
     # 合并 PR 后是否删除源分支（GitCode 原生 prune_source_branch；GitHub 无此字段，
     # 建 PR 时静默丢弃——其等价能力是仓库级 delete_branch_on_merge）。
     prune_source_branch: bool = False
+    allow_cross_issue: bool = Field(
+        False,
+        title="Allow cross-issue write",
+        description=_ALLOW_CROSS_ISSUE_DESC,
+        examples=[True],
+    )
 
 
 class PRUpdateBody(BaseModel):
@@ -220,6 +240,12 @@ class PRUpdateBody(BaseModel):
                     "Invalid values are rejected with a local 400.",
         examples=["closed", "open"],
     )
+    allow_cross_issue: bool = Field(
+        False,
+        title="Allow cross-issue write",
+        description=_ALLOW_CROSS_ISSUE_DESC,
+        examples=[True],
+    )
 
 
 class PRMergeBody(BaseModel):
@@ -236,6 +262,12 @@ class IssueCreateBody(BaseModel):
     title: str
     body: str = ""
     assignee: str = ""
+    allow_cross_issue: bool = Field(
+        False,
+        title="Allow cross-issue write",
+        description=_ALLOW_CROSS_ISSUE_DESC,
+        examples=[True],
+    )
 
 
 class IssueUpdateBody(BaseModel):
@@ -303,6 +335,12 @@ class IssueUpdateBody(BaseModel):
         json_schema_extra={"enum": ["reopen", "close"]},
     )
     body: str = ""
+    allow_cross_issue: bool = Field(
+        False,
+        title="Allow cross-issue write",
+        description=_ALLOW_CROSS_ISSUE_DESC,
+        examples=[True],
+    )
 
 
 class LabelCreateBody(BaseModel):
@@ -330,6 +368,12 @@ class MilestoneUpdateBody(BaseModel):
 
 class CommentBody(BaseModel):
     body: str
+    allow_cross_issue: bool = Field(
+        False,
+        title="Allow cross-issue write",
+        description=_ALLOW_CROSS_ISSUE_DESC,
+        examples=[True],
+    )
 
 
 def _normalize_labels(value: str | list[str] | None) -> list[str] | str:
@@ -855,26 +899,98 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"{provider} API 调用失败: {str(e)[:120]}"})
 
 
+def _release_guard_scope_ok(user: dict, owner: str, repo: str, provider: str):
+    """跨单放行的会话作用域核验：会话 token 的 repo_key 必须就是本仓库。
+
+    返回 True/False（判定完成），None 表示「不适用」（非会话 token 由 resolve 侧
+    fail-open，缺仓库上下文时不做 scope 断言）。
+    """
+    if not owner or not repo:
+        return None
+    if (user or {}).get("auth_type") != "session_token":
+        return None
+    scope = str((user or {}).get("repo_key") or "").strip()
+    if not scope:
+        return None
+    from src.kernel.repo_key import to_repo_key
+
+    return scope == to_repo_key(f"{owner}/{repo}", provider)
+
+
+def _release_guard_issue_exists(owner: str, repo: str, number, user: dict, provider: str) -> bool:
+    """目标 Issue 是否在本仓存在（跨单放行的存在性核验，一次 GET，不读正文）。
+
+    404 → False（目标单不存在，不放行）；401/403/5xx/网络失败 → 原样抛出，由
+    `check_issue_consistency` 按 fail-closed 转成 409「无法核验」。
+    """
+    try:
+        _vcs_req(provider, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, provider),
+                 _repo_token(owner, repo, user, provider))
+    except HTTPException as e:
+        if e.status_code == 404:
+            return False
+        raise
+    return True
+
+
 def _release_guard_reject(user: dict, *, operation: str, target_issue=None, title: str = "",
                           body: str = "", related_issue_nums=None,
-                          allow_cross_issue: bool = False):
-    """Issue #2225：写操作落上游前校验 Issue 号一致性，不一致 409 中止（无线上写入）。"""
+                          allow_cross_issue: bool = False,
+                          owner: str = "", repo: str = "", provider: str = ""):
+    """Issue #2225：写操作落上游前校验 Issue 号一致性，不一致 409 中止（无线上写入）。
+
+    Issue #4446：`allow_cross_issue=True` 不再是无条件旁路——跨单写入需同时满足
+    「本仓会话 scope + 目标 Issue 在本仓存在（探测失败 fail-closed）」，满足才放行并
+    落审计；409 detail 带 `reason`/`hint`，并按因由记
+    `grape_release_guard_blocked_total{branch}`（15min 突增打 RELEASE_GUARD_ALERT）。
+    """
+    reason = ""
     try:
         from src.domains.runtime.vcs.release_guard import (
-            check_issue_consistency, resolve_session_task_issue)
+            authorize_cross_issue, check_issue_consistency, reason_hint,
+            resolve_session_task_issue)
+
         task_issue = resolve_session_task_issue(user)
-        ok, message = check_issue_consistency(
-            task_issue=task_issue, target_issue=target_issue, title=title, body=body,
-            related_issue_nums=related_issue_nums,
-            allow_cross_issue=allow_cross_issue, operation=operation)
+        if allow_cross_issue:
+            from src.kernel.repo_key import to_repo_key
+            _scope_ok = _release_guard_scope_ok(user, owner, repo, provider)
+            _probe = None
+            if owner and repo:
+                _probe = lambda n: _release_guard_issue_exists(  # noqa: E731
+                    owner, repo, n, user, provider)
+            _allow, _msg, _reason = authorize_cross_issue(
+                task_issue=task_issue, target_issue=target_issue, scope_ok=_scope_ok,
+                issue_exists=_probe, operation=operation,
+                session_key=(user or {}).get("session_key") or "",
+                repo_key=to_repo_key(f"{owner}/{repo}", provider) if owner and repo else "")
+            if not _allow:
+                ok, message, reason = False, _msg, _reason
+            else:
+                _verdict = check_issue_consistency(
+                    task_issue=task_issue, target_issue=target_issue, title=title,
+                    body=body, related_issue_nums=related_issue_nums,
+                    allow_cross_issue=True, operation=operation, with_reason=True)
+                ok, message, reason = _verdict[0], _verdict[1], _verdict[2]
+        else:
+            _verdict = check_issue_consistency(
+                task_issue=task_issue, target_issue=target_issue, title=title,
+                body=body, related_issue_nums=related_issue_nums,
+                allow_cross_issue=False, operation=operation, with_reason=True)
+            ok, message, reason = _verdict[0], _verdict[1], _verdict[2]
     except Exception as _e:
         # 断言自身异常 fail-open（不阻断正常交付），但留告警可定位。
         log.warning(f"release guard skipped ({operation}): {_e}")
         return
     if not ok:
         log.warning(f"release guard blocked {operation}: {message}")
+        try:
+            from src.kernel.release_guard_metrics import observe_blocked as _obs
+            _obs(reason, operation=operation)
+        except Exception as _me:  # noqa: BLE001 - 指标不可用不得改变 409 契约
+            log.debug(f"release guard metrics observe skipped: {_me}")
         raise HTTPException(status_code=409, detail={
-            "code": 409, "error_code": "ISSUE_ASSERT_MISMATCH", "message": message})
+            "code": 409, "error_code": "ISSUE_ASSERT_MISMATCH", "message": message,
+            "reason": reason, "hint": reason_hint(reason)})
 
 
 # ===================== 仓库信息 / 传输支撑 ==============
@@ -1407,7 +1523,9 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     # Issue #2225 P2（QA 裁定 11-16）：新建 Issue 无目标号可比，但正文主语锚点仍可比对
     # ——首个 `Issue #N` 与当前会话任务不一致（暂存被覆写）→ 409 且无线上写入；
     # 无锚点放行，不阻断正常发布。
-    _release_guard_reject(user, operation="issues create", body=_body)
+    _release_guard_reject(user, operation="issues create", body=_body,
+                          allow_cross_issue=body.allow_cross_issue,
+                          owner=owner, repo=repo, provider=p)
     if _body and "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
     neutral = {"title": body.title, "body": _body, "assignee": body.assignee}
@@ -1470,7 +1588,8 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     _body = body.body or ""
     # Issue #2225：发布前一致性断言——目标 Issue / 正文主语与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation=f"issues update #{number}", target_issue=number,
-                          body=_body)
+                          body=_body, allow_cross_issue=body.allow_cross_issue,
+                          owner=owner, repo=repo, provider=p)
     if _body and "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
     # Issue #707：state 非法值前置校验 + 归一——本地 400 文案指向契约字段 `state`
@@ -1678,7 +1797,8 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     # 主语锚点与当前会话任务不一致（暂存被覆写）→ 409 且无线上写入。讨论区 chat 会话
     # 代发的用户真实回复不经断言（resolve 对 chat fail-open）。
     _release_guard_reject(user, operation=f"issues comment #{number}", target_issue=number,
-                          body=body.body or "")
+                          body=body.body or "", allow_cross_issue=body.allow_cross_issue,
+                          owner=owner, repo=repo, provider=p)
     resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
                     _repo_token(owner, repo, user, p), {"body": body.body})
     # Issue #453 代发台账（S12 写入点1）：评论入账，webhook 回流按评论 ID 对账。
@@ -1707,7 +1827,8 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
 def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: str, body: CommentBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     _release_guard_reject(user, operation=f"issues comment #{number}", target_issue=number,
-                          body=body.body or "")
+                          body=body.body or "", allow_cross_issue=body.allow_cross_issue,
+                          owner=owner, repo=repo, provider=p)
     _token = _repo_token(owner, repo, user, p)
     note_id = _resolve_comment_note_id(p, owner, repo, number, comment_id, _token, scope="issues")
     return _vcs_req(p, "PATCH",
@@ -1746,7 +1867,9 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     related = list(body.related_issue_nums or [])
     # Issue #2225：发布前一致性断言——PR 标题/正文主语/关联 Issue 与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation="pulls create", title=body.title or "",
-                          body=_body, related_issue_nums=related)
+                          body=_body, related_issue_nums=related,
+                          allow_cross_issue=body.allow_cross_issue,
+                          owner=owner, repo=repo, provider=p)
     if _body and "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
     # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
@@ -1880,7 +2003,8 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     _body = body.body or ""
     # Issue #2225：发布前一致性断言（PR 标题/正文主语与当前会话任务一致）。
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
-                          body=_body)
+                          body=_body, allow_cross_issue=body.allow_cross_issue,
+                          owner=owner, repo=repo, provider=p)
     if _body and "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
     # Issue #581：labels 双通道适配（GitHub→数组 / GitCode→逗号字符串透传）；空值过滤语义不变。
@@ -2250,7 +2374,9 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # 其他 Issue（暂存被覆写）→ 409 且无线上写入。PR 号与任务 Issue 号属不同号段空间，
     # 不做 target 比对：PR 号恒不等于任务 Issue 号，比对无判别力且会误杀全部正常 PR 评论；
     # 伪造跨 Issue 正文由 body 主语锚点拦（与 pulls create/update 同口径）。
-    _release_guard_reject(user, operation=f"pulls comment #{number}", body=body.body or "")
+    _release_guard_reject(user, operation=f"pulls comment #{number}", body=body.body or "",
+                          allow_cross_issue=body.allow_cross_issue,
+                          owner=owner, repo=repo, provider=p)
     if "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
     # Issue #585 Bug 1: GitHub POST /pulls/{n}/comments 是 inline review comment 端点
