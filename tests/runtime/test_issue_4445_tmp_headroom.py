@@ -83,6 +83,39 @@ def test_binding_failure_code_offline_when_no_headroom_block():
     assert S._OFFLINE_LOG_FINGERPRINT in msg
 
 
+def test_binding_failure_code_mixed_offline_and_tmp_stays_offline():
+    """QA 第三轮 Optional：部分真离线 + 部分 /tmp 见底 = 混合失败，不得整体归为容量不足。
+
+    真离线节点被记成 TMP_HEADROOM_EXHAUSTED 会误诊（「/tmp 满了」）并丢掉
+    ENGINE_OFFLINE 指纹（存量库按指纹回推分类随之失真）。
+    """
+    from src.domains.runtime.engine import scheduler as S
+
+    probe = {"mode": "ids", "ids": [7, 8], "uids": [],
+             "members": [{"runtime_id": 7}, {"runtime_id": 8}],
+             "healthy": [], "tmp_blocked": [(7, 0.95, 0.9)], "error": ""}
+    code, msg = S._binding_failure_code(probe)
+    assert code == S.ERROR_ENGINE_OFFLINE, (code, msg)
+    assert S._OFFLINE_LOG_FINGERPRINT in msg, msg
+    # 并列报出容量原因，供值守区分「谁挂了 / 谁满了」
+    assert "1/2" in msg and "95.0%" in msg and "90%" in msg, msg
+    # 不写 TMP 指纹：分类锚定 ENGINE_OFFLINE，避免缺 error_code 列时回推成容量不足
+    assert S._TMP_HEADROOM_LOG_FINGERPRINT not in msg, msg
+
+
+def test_binding_failure_code_all_members_tmp_blocked_is_headroom():
+    """全体成员都被 /tmp 拦下（含多成员）才是纯容量不足。"""
+    from src.domains.runtime.engine import scheduler as S
+
+    probe = {"mode": "ids", "ids": [7, 8], "uids": [],
+             "members": [{"runtime_id": 7}, {"runtime_id": 8}],
+             "healthy": [], "tmp_blocked": [(7, 0.91, 0.9), (8, 0.97, 0.9)],
+             "error": ""}
+    code, msg = S._binding_failure_code(probe)
+    assert code == S.ERROR_TMP_HEADROOM_EXHAUSTED, (code, msg)
+    assert "97.0%" in msg, msg
+
+
 def test_classify_env_error_recovers_tmp_headroom_from_fingerprint():
     """存量库缺 error_code 列时，按文案指纹回推 TMP_HEADROOM_EXHAUSTED（同 #3827）。"""
     from src.domains.runtime.engine import scheduler as S

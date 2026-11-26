@@ -1731,9 +1731,17 @@ def _binding_failure_code(probe: dict) -> tuple[str, str]:
     """
     if not probe or probe.get("error") or not probe.get("mode") or probe.get("healthy"):
         return ("", "")
-    if probe.get("members") and probe.get("tmp_blocked"):
+    _blocked = [b for b in probe.get("tmp_blocked") or [] if b]
+    _members = [m for m in probe.get("members") or [] if m]
+    # QA 第三轮 Optional：「部分引擎真离线 + 部分 /tmp 见底」是混合失败，不能整体记成
+    # 容量不足——真离线节点会被误诊为「/tmp 满了」，且报文丢掉 ENGINE_OFFLINE 指纹
+    # （存量库缺 error_code 列时按指纹回推分类也随之失真）。只有**全部成员**都被
+    # /tmp 拦下才算纯容量不足，混合场景沿用 ENGINE_OFFLINE 并在报文里并列两类原因。
+    _blocked_ids = {b[0] for b in _blocked if b}
+    _member_ids = {m.get("runtime_id") for m in _members if m}
+    _all_tmp_blocked = bool(_member_ids) and _member_ids <= _blocked_ids
+    if _members and _blocked and _all_tmp_blocked:
         # 引擎都健康、只是目标节点 /tmp 见底 → 容量不足，不是「引擎离线」
-        _blocked = [b for b in probe.get("tmp_blocked") or [] if b]
         _worst = max((float(b[1]) for b in _blocked if len(b) > 1), default=0.0)
         _threshold = max((float(b[2]) for b in _blocked if len(b) > 2), default=0.9)
         _label = probe.get("uids") if probe.get("mode") == "uid" else probe.get("ids")
@@ -1747,8 +1755,20 @@ def _binding_failure_code(probe: dict) -> tuple[str, str]:
         # 排查者对着任务配置能立刻对上号。
         label = probe.get("uids") if _is_uid else probe.get("ids")
         kind = "uid" if _is_uid else ""
+        # 混合失败时并列两类原因：分类锚定 ENGINE_OFFLINE（保住指纹与存量库回推口径），
+        # 值守仍需看到「几个真离线 / 几个 /tmp 见底」。
+        _mixed = ""
+        if _blocked:
+            _tmp_n = len(_blocked_ids & _member_ids)
+            _off_n = max(len(_member_ids) - _tmp_n, 0)
+            _worst = max((float(b[1]) for b in _blocked if len(b) > 1), default=0.0)
+            _threshold = max((float(b[2]) for b in _blocked if len(b) > 2), default=0.9)
+            _mixed = (f" ({_off_n}/{len(_member_ids)} bound engines offline, "
+                      f"{_tmp_n}/{len(_member_ids)} blocked by /tmp usage "
+                      f"{_worst:.1%} >= {_threshold:.0%})")
         return (ERROR_ENGINE_OFFLINE,
-                f"task engines{'(' + kind + ')' if kind else ''} {label} {_OFFLINE_LOG_FINGERPRINT}")
+                f"task engines{'(' + kind + ')' if kind else ''} {label} "
+                f"{_OFFLINE_LOG_FINGERPRINT}{_mixed}")
     if probe.get("mode") == "uid":
         return (ERROR_BINDING_STALE,
                 f"bound engine uids {probe.get('uids')} not found in agent_runtimes; "
