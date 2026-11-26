@@ -481,7 +481,7 @@ class TestIssueSceneOverrideIntegration:
             _delete_skills(sname)
 
     def test_issue_scene_user_skill_id_still_blocked(self):
-        """#1758：显式 user 档 skill_id 不再视为授权，派发门禁 fail-fast 拦截。"""
+        """#1758/#4040：显式 user 档 skill_id 不再视为授权，派发前即被拦截。"""
         sname = f"ovr979g_{uuid.uuid4().hex[:6]}"
         scene_id = f"sc979g_{uuid.uuid4().hex[:8]}"
         try:
@@ -496,7 +496,14 @@ class TestIssueSceneOverrideIntegration:
                 failed = db.cursor().execute(
                     "SELECT COUNT(*) FROM events WHERE repo_key=? "
                     "AND event_type='skill_resolve_failed'", (_TEST_REPO,)).fetchone()[0]
-            assert failed >= 1
+                # 新基线（#3582）在派发前按「enabled + 可解析」过滤有效目标：
+                # user 档节点不再解析为合法目标，先落 event_skipped(not_in_scene)；
+                # 旧路径在派发门禁落 skill_resolve_failed。两条路径都必须拦截并留痕。
+                skipped = db.cursor().execute(
+                    "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? "
+                    "AND reason='not_in_scene' AND detail='vod'", (_TEST_REPO,)).fetchone()[0]
+            assert failed >= 1 or skipped >= 1, (
+                "user 档 skill_id 必须被拦截并留痕（skill_resolve_failed / not_in_scene）")
         finally:
             _delete_skills(sname)
 
