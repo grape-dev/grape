@@ -6,12 +6,14 @@
 对 ``no such table`` 类异常 fail-open → #4385 去重守卫在生产静默失效。
 
 本迁移把同一份 DDL（``CREATE TABLE IF NOT EXISTS``，幂等）注册进
-``register_migration(kind="safe", domains=("api",))``：
+``register_migration(kind="safe", domains=("runtime",))``：
 
-- 表归 runtime 域消费，但 DDL 语义上由 api 域 db_setup 拥有（与
-  ``grape_t_comment_dispatch_guard`` 同型的守卫表：api 域建、runtime 域读写，
-  ``configs/table_ownership.json`` 已登记 owner=runtime；三库拓扑下由 api
-  域进程执行建表，runtime 侧 ``no such table`` 由本迁移收敛）；
+- 表归 runtime 域（``configs/table_ownership.json`` owner=runtime），三库拓扑
+  下建在 ``<db_runtime>``、由 runtime 域进程（event/worker owner=runtime）执行
+  ——迁移域集合只有 mgmt/runtime/insight（``_MIGRATION_DOMAINS``），登记
+  ``("api",)`` 在任何进程都不匹配（架构闸 B-1′ 判例）；连接走
+  ``db_pair("runtime")``（与 ``agent_run_columns`` 同范本，三库模式落到
+  runtime 库、单库模式落到进程默认库）；
 - 全新库首跑已有 ``_NEW_TABLES`` 建过表，``IF NOT EXISTS`` 重跑零写入；
 - 失败必须抛出（不盖章、下次启动重试，Issue #995 口径）。
 
@@ -35,9 +37,10 @@ _DDL = (
 
 def _ensure_pr_review_dedupe_guard_table() -> None:
     from src.kernel.config import log
-    from src.kernel.session_manager import db, db_lock
+    from src.kernel.owner_db import db_pair
 
-    with db_lock:
+    db, lock = db_pair("runtime")
+    with lock:
         c = db.cursor()
         c.execute(_DDL)
         db.commit()
@@ -46,8 +49,9 @@ def _ensure_pr_review_dedupe_guard_table() -> None:
 
 def _verify_pr_review_dedupe_guard_table() -> None:
     from src.kernel.config import log
-    from src.kernel.session_manager import db
+    from src.kernel.owner_db import db_pair
 
+    db, _lock = db_pair("runtime")
     c = db.cursor()
     c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?",
               (_TABLE,))
@@ -61,6 +65,6 @@ MIGRATION = {
     "name": "ensure-pr-review-dedupe-guard-table",
     "kind": "safe",
     "fn": _ensure_pr_review_dedupe_guard_table,
-    "domains": ("api",),
+    "domains": ("runtime",),
     "post_check": _verify_pr_review_dedupe_guard_table,
 }
