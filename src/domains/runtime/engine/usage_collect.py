@@ -367,11 +367,24 @@ class UsageCollector:
             self._cleanup()
 
     def _cleanup(self) -> None:
+        """销毁临时目录并复位指针（issue #4151）。
+
+        finish() 的 finally 会调用本方法。`_report_llm_usage` 在首次采集为空时会等 1.5s
+        再 finish() 一次兜 hermes 账本异步落盘竞态——只 rmtree 不复位的话，二次
+        `_workdir()` 会把已删除路径交回去，`shutil.copy2` 抛 ENOENT，采集恒空
+        （obs_llm_usage 少计 + 每次重试一条 "copy/open sqlite failed" 告警）。
+        销毁与复位同点：任何调用方都不会漏复位。
+        """
         if self._tmpdir and os.path.isdir(self._tmpdir):
             shutil.rmtree(self._tmpdir, ignore_errors=True)
+        self._tmpdir = None
 
     def _workdir(self) -> str:
-        if not self._tmpdir:
+        """取临时目录；指针为空或目录已被外部删除时重建（issue #4151）。
+
+        复位修主因，这里的 `isdir` 校验兜目录被外部清理 / 旧实例残留指针。
+        """
+        if not self._tmpdir or not os.path.isdir(self._tmpdir):
             self._tmpdir = tempfile.mkdtemp(prefix="grape-usage-")
         return self._tmpdir
 
