@@ -13023,3 +13023,22 @@ register_migration(
     domains=("runtime",),
     post_check=_postcheck_agent_tasks_engine_priorities,
 )
+
+
+# ===== Issue #4446：跨单放行审计表（发布前一致性断言的显式开关）=====
+# `allow_cross_issue` 打通后，跨单写入必须可追溯；审计表归 runtime（读写同在
+# src/domains/runtime/vcs/release_guard.py），SQL 住属主域 migrations。
+# 版本号 202611260001：已发布基线 max_version 为 202611250013，未被占用。
+from src.domains.runtime.migrations.release_guard_audit_table import (  # noqa: E402
+    ensure_release_guard_audit_table as _fn_release_guard_audit_table,
+    _postcheck_release_guard_audit as _postcheck_release_guard_audit_table,
+)
+
+register_migration(
+    version="202611260001",
+    name="ensure-release-guard-cross-issue-audit",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_release_guard_audit_table,
+    post_check=_postcheck_release_guard_audit_table,
+)
