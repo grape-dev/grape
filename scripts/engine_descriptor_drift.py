@@ -43,6 +43,7 @@ _FROZEN_PREFIX: dict[str, str] = {
     "aishell-dsh": "aishell-dsh",
     "codex": "codex",
     "codearts": "codearts",
+    "codearts-acp": "codearts-acp",
     "dsh": "dsh",
     "atomcode": "atomcode",
     "mock-acp": "mock-acp",

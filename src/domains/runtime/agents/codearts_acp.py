@@ -50,6 +50,18 @@ _MODEL_CONFIG_PATH = os.path.join(
     os.path.expanduser("~"), ".codeartsdoer", "codearts_cli.json"
 )
 
+# B2 具名常量（PR #2272 F2 整改：超时/轮询值集中声明 + 来源登记，散字面量零容忍）。
+# ① initialize/session-new 的 JSON-RPC 应答等待：占位值 30s（偏保守）。内部版 2.02
+#    冷启动 P95/P99 分布未实测（QA PR #2272 待决策清单 1），实测后收敛；
+#    aishell 同段用 100s 但语义（dsh 冷启动链）不同，不直接借用。
+_ACP_REQUEST_TIMEOUT = 30.0
+# ② 深探子进程 kill 后 wait() 收尾等待：占位值 5s，kill 后实际退出耗时未实测
+#    （QA 待决策清单 2）。
+_PROC_KILL_WAIT = 5.0
+# ③ 事件泵 prompt_done 轮询间隔：占位值 0.2s，对 CPU 与端到端时延的量化未做
+#    （QA 待决策清单 3）。
+_EVENT_PUMP_INTERVAL = 0.2
+
 
 def _custom_provider_keys() -> str:
     """从 codearts_cli.json 的 provider 键派生 CUSTOM_PROVIDER_KEYS（§2 闸门）。
@@ -78,17 +90,31 @@ def codearts_acp_capable(cli_path: str) -> bool:
     `The 'acp' command is not supported.` 且 exit 1 → False；
     内部 2.02：正常打印 usage 且 exit 0 → True。
     判据只看实际行为，不看版本号（§10.6：两版本线参数互斥，版本号不可靠）。
+
+    探测骨架（缓存/负 TTL/env 可调超时/告警去重/显式 utf-8 解码）复用
+    cli_capability_probe.run_capability_probe——#1190 已确立口径单源化
+    （PR #2272 F7 整改），判据差异只在本函数的 judge 回调里。
     """
-    try:
-        r = subprocess.run(
-            [cli_path, "acp", "--help"],
-            capture_output=True, text=True, timeout=15,
-            stdin=subprocess.DEVNULL,
-        )
-        out = (r.stdout or "") + (r.stderr or "")
-        return r.returncode == 0 and "not supported" not in out.lower()
-    except Exception:
+    if not cli_path:
         return False
+
+    def _judge(returncode: int, out: str, tail: str) -> tuple[bool, str]:
+        if returncode != 0:
+            return False, f"exit={returncode}" + (f": {tail}" if tail else "")
+        if "not supported" in out:
+            return False, ("acp command blocked (public 26.x BLOCKED_COMMANDS2)"
+                           + (f": {tail}" if tail else ""))
+        return True, ""
+
+    from src.domains.runtime.agents.cli_capability_probe import run_capability_probe
+    return run_capability_probe(
+        cli_path, ["acp", "--help"], _judge, "codearts-acp",
+        cache=codearts_acp_capable._cache, warned=codearts_acp_capable._warned,
+    )
+
+
+codearts_acp_capable._cache = {}    # cli_path -> (monotonic_ts, capable, ttl_used)
+codearts_acp_capable._warned = set()  # (cli_path, reason) 告警去重
 
 
 def _probe_codearts_acp(cli_path: str) -> dict:
@@ -142,7 +168,7 @@ def _probe_codearts_acp(cli_path: str) -> dict:
             "protocolVersion": 1,
             "clientInfo": {"name": "grape-probe", "version": "0.1.0"},
             "clientCapabilities": {},
-        }, timeout=30)
+        }, timeout=_ACP_REQUEST_TIMEOUT)
         if err or not init:
             _tail = (err_out[-1].strip() if err_out else "")[:200]
             # AK/SK 存在性门禁的失败文案（§5：exit 0 但打印认证失败）
@@ -153,8 +179,8 @@ def _probe_codearts_acp(cli_path: str) -> dict:
                     "error": f"initialize no response ({_tail or err})"}
 
         sess, err = client.request("session/new",
-                                   {"cwd": os.getcwd(), "mcpServers": []},
-                                   timeout=30)
+                                  {"cwd": os.getcwd(), "mcpServers": []},
+                                  timeout=_ACP_REQUEST_TIMEOUT)
         latency = round(_time.time() - start, 1)
         if err or not (sess or {}).get("sessionId"):
             return {"status": "fail", "latency": latency,
@@ -163,9 +189,20 @@ def _probe_codearts_acp(cli_path: str) -> dict:
                 "output": "ACP initialize + session/new OK"}
     except subprocess.TimeoutExpired:
         return {"status": "fail", "latency": round(_time.time() - start, 1),
-                "error": "timeout (30s)"}
+                "error": f"timeout ({_ACP_REQUEST_TIMEOUT}s)"}
     except FileNotFoundError:
         return {"status": "fail", "latency": 0, "error": "CLI not found"}
+    except OSError as e:
+        # spawn 三态（PR #2272 F5 整改）：资源类 spawn 失败（EMFILE/ENOMEM 等）
+        # 单独成态——service.py 认领闸门与 recovery 连续失败告警依赖 spawn_failed
+        # 拦截派单（与 probe_dispatch.py ACP 分支同口径，判定统一走 acp_bootstrap）。
+        from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
+        latency = round(_time.time() - start, 1)
+        _msg = f"{type(e).__name__}: {e}"[:200]
+        if _is_spawn_failure(e):
+            return {"status": "spawn_failed", "latency": latency,
+                    "error": f"spawn failed: {_msg}"}
+        return {"status": "fail", "latency": latency, "error": _msg}
     except Exception as e:
         return {"status": "fail", "latency": round(_time.time() - start, 1),
                 "error": str(e)[:200]}
@@ -173,7 +210,7 @@ def _probe_codearts_acp(cli_path: str) -> dict:
         if proc is not None:
             try:
                 proc.kill()
-                proc.wait(timeout=5)
+                proc.wait(timeout=_PROC_KILL_WAIT)
             except Exception:
                 pass
 
@@ -220,7 +257,9 @@ class CodeArtsACPBackend:
         """ACP 协议执行，yield (event_type, data) 事件（契约与 aishell/hwcloud 一致）。
 
         事件：step_start / text / tool_use / tool_finish / tool_result /
-        done{rc, session_id, text, stderr, stop_reason, errors}
+        done{rc, exit_code, session_id, oc_session_id, text, stderr,
+        stop_reason, errors}（exit_code/oc_session_id 为生产 ACP 契约主键，
+        rc 为兼容别名——PR #2272 F1）。
         resume 一期不做（内部版 sessionCapabilities 含 resume，后续按需补）。
         """
         label = f"{agent_label} " if agent_label else ""
@@ -230,7 +269,8 @@ class CodeArtsACPBackend:
         if not agent_cmd:
             log.error(f"{label}codearts-acp ACP CLI not found in PATH")
             yield ("done", {
-                "rc": -1, "text": "", "session_id": session_id,
+                "rc": -1, "exit_code": -1, "text": "", "session_id": session_id,
+                "oc_session_id": session_id,
                 "errors": ["codearts-acp engine not available: codearts CLI not found in PATH"],
                 "stderr": "",
             })
@@ -315,7 +355,8 @@ class CodeArtsACPBackend:
             if err or not init:
                 _tail = ("".join(stderr_tail)).strip()[:300]
                 yield ("done", {
-                    "rc": -1, "session_id": session_id, "text": "",
+                    "rc": -1, "exit_code": -1, "session_id": session_id,
+                    "oc_session_id": session_id, "text": "",
                     "stderr": _tail,
                     "errors": [f"initialize failed: {err or 'no response'}"],
                 })
@@ -323,11 +364,12 @@ class CodeArtsACPBackend:
 
             sess, err = client.request("session/new",
                                        {"cwd": cwd or os.getcwd(), "mcpServers": []},
-                                       timeout=30)
+                                       timeout=_ACP_REQUEST_TIMEOUT)
             if err or not (sess or {}).get("sessionId"):
                 _tail = ("".join(stderr_tail)).strip()[:300]
                 yield ("done", {
-                    "rc": -1, "session_id": session_id, "text": "",
+                    "rc": -1, "exit_code": -1, "session_id": session_id,
+                    "oc_session_id": session_id, "text": "",
                     "stderr": _tail,
                     "errors": [f"session/new failed: {err or 'no sessionId'}"],
                 })
@@ -362,7 +404,7 @@ class CodeArtsACPBackend:
                 if _t.monotonic() > deadline:
                     timed_out = True
                     break
-                prompt_done.wait(timeout=0.2)
+                prompt_done.wait(timeout=_EVENT_PUMP_INTERVAL)
 
             # 收尾：drain 剩余事件
             with queue_lock:
@@ -373,7 +415,8 @@ class CodeArtsACPBackend:
 
             if timed_out:
                 yield ("done", {
-                    "rc": -1, "session_id": new_session_id, "text": "",
+                    "rc": -1, "exit_code": -1, "session_id": new_session_id,
+                    "oc_session_id": new_session_id, "text": "",
                     "stderr": f"prompt timeout ({max_exec_seconds}s)",
                     "errors": ["prompt timeout"],
                 })
@@ -381,8 +424,12 @@ class CodeArtsACPBackend:
 
             stop_reason = prompt_result.get("stopReason", "")
             rc = 0 if stop_reason in ("end_turn", "") else 1
+            # done 契约对齐生产 ACP 形态（aishell/hermes 同层，PR #2272 F1 整改）：
+            # exit_code 是 direct_executor/worker 侧的判定主键（worker 缺该键按
+            # 「no done event」直接落 failed），oc_session_id 是续聊链路会话号。
             yield ("done", {
-                "rc": rc, "session_id": new_session_id, "text": "",
+                "rc": rc, "exit_code": rc, "session_id": new_session_id,
+                "oc_session_id": new_session_id, "text": "",
                 "stderr": "",
                 "stop_reason": stop_reason, "errors": [],
             })

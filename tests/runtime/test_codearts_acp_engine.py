@@ -203,14 +203,18 @@ class TestStreamExecuteFakeEngine:
         texts = [d for t, d in events if t == "text"]
         assert texts == ["chunk-1 ", "chunk-2"]
         done = [d for t, d in events if t == "done"][0]
-        assert done["rc"] == 0
+        # 生产 ACP 契约主键（PR #2272 F1）：worker 侧缺 exit_code 即按
+        # 「no done event」落 failed；oc_session_id 是续聊链路会话号。
+        assert done["exit_code"] == 0
+        assert done["oc_session_id"] == "sess-fake-1"
         assert done["stop_reason"] == "end_turn"
         assert done["session_id"] == "sess-fake-1"
+        assert done["rc"] == done["exit_code"]  # rc 为兼容别名，恒等
         # usage_update 噪音不得混入 text/事件流
         assert all("100" not in str(d) for t, d in events if t == "text")
 
     def test_error_stop_reason_yields_nonzero_rc(self, fake_cli, tmp_path, monkeypatch):
-        """prompt 回 error stopReason → rc!=0（假完成守卫口径：stopReason 主判）。"""
+        """prompt 回 error stopReason → exit_code!=0（假完成守卫口径：stopReason 主判）。"""
         script = fake_cli
         # 改写假引擎：stopReason=error
         with open(script, encoding="utf-8") as f:
@@ -222,6 +226,7 @@ class TestStreamExecuteFakeEngine:
             CodeArtsACPBackend().stream_execute(
                 prompt="hi", cwd=str(tmp_path), max_exec_seconds=30))
         done = [d for t, d in events if t == "done"][0]
+        assert done["exit_code"] == 1
         assert done["rc"] == 1
         assert done["stop_reason"] == "error"
 
@@ -231,8 +236,52 @@ class TestStreamExecuteFakeEngine:
             CodeArtsACPBackend().stream_execute(
                 prompt="hi", cwd=str(tmp_path), max_exec_seconds=30))
         done = [d for t, d in events if t == "done"][0]
+        assert done["exit_code"] == -1
+        assert done["oc_session_id"] == ""
         assert done["rc"] == -1
         assert "codearts-acp" in done["errors"][0]
+
+    def test_initialize_failure_done_keeps_contract(self, fake_cli, tmp_path):
+        """initialize 失败路径的 done 也必须带生产契约键（F1 五处全覆盖）。"""
+        script = fake_cli
+        with open(script, encoding="utf-8") as f:
+            body = f.read()
+        # 让假引擎对 initialize 直接回 JSON-RPC error → err 分支
+        body = body.replace(
+            'if method == "initialize":',
+            'if method == "initialize":\n'
+            '        send({"id": req["id"], "error": {"code": -32000, '
+            '"message": "init boom"}})\n'
+            '        continue')
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(body)
+        events = self._collect(
+            CodeArtsACPBackend().stream_execute(
+                prompt="hi", cwd=str(tmp_path), max_exec_seconds=30))
+        done = [d for t, d in events if t == "done"][0]
+        assert done["exit_code"] == -1
+        assert done["oc_session_id"] == ""
+        assert done["rc"] == -1
+
+    def test_prompt_timeout_done_keeps_contract(self, fake_cli, tmp_path):
+        """prompt 超时路径的 done 也必须带生产契约键（F1 五处全覆盖）。"""
+        script = fake_cli
+        with open(script, encoding="utf-8") as f:
+            body = f.read()
+        # 假引擎收到 session/prompt 后挂死不回 → max_exec_seconds 到点收口
+        body = body.replace('elif method == "session/prompt":',
+                            'elif method == "session/prompt":\n'
+                            '        import time as _t; _t.sleep(120)')
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(body)
+        events = self._collect(
+            CodeArtsACPBackend().stream_execute(
+                prompt="hi", cwd=str(tmp_path), max_exec_seconds=2))
+        done = [d for t, d in events if t == "done"][0]
+        assert done["exit_code"] == -1
+        assert done["oc_session_id"] == "sess-fake-1"
+        assert done["rc"] == -1
+        assert "timeout" in done["stderr"]
 
 
 # ────────────────────────────────────────────────────────────────
@@ -273,3 +322,100 @@ class TestWiring:
         from src.domains.runtime.agents.executor import get_backend
         backend = get_backend("codearts-acp")
         assert callable(getattr(backend, "acp_backend", None))
+
+
+# ────────────────────────────────────────────────────────────────
+# ⑤ QA PR #2272 整改回归（F5 spawn_failed / F7 探测口径）
+# ────────────────────────────────────────────────────────────────
+
+class TestQaRound2Fixes:
+    """第 2 轮 BLOCKED/Critical 整改的行为级守卫。"""
+
+    def test_probe_spawn_failure_maps_to_spawn_failed_status(self, monkeypatch):
+        """F5：资源类 spawn 失败（EMFILE）必须成态 spawn_failed——service.py
+        认领闸门与 recovery 连续失败告警依赖该态拦截派单，折成普通 fail 即失信号。"""
+        import errno
+        from src.domains.runtime.agents import codearts_acp
+
+        def _boom(*a, **kw):
+            raise OSError(errno.EMFILE, "Too many open files")
+        monkeypatch.setattr(codearts_acp.subprocess, "Popen", _boom)
+        result = codearts_acp._probe_codearts_acp("/fake/codearts")
+        assert result["status"] == "spawn_failed"
+        assert "EMFILE" in result["error"] or "Too many open files" in result["error"]
+
+    def test_probe_generic_failure_stays_fail(self, monkeypatch):
+        """F5 反向：非资源类异常不得误判 spawn_failed。"""
+        from src.domains.runtime.agents import codearts_acp
+
+        def _boom(*a, **kw):
+            raise RuntimeError("boom")
+        monkeypatch.setattr(codearts_acp.subprocess, "Popen", _boom)
+        result = codearts_acp._probe_codearts_acp("/fake/codearts")
+        assert result["status"] == "fail"
+
+    def test_capable_negative_result_cached(self, tmp_path, monkeypatch):
+        """F7：负面结论进程内缓存——第二次判定不得重新拉起子进程（每轮
+        discover 烧 15s+ 超时预算的根治点）。"""
+        from src.domains.runtime.agents import codearts_acp
+        from src.domains.runtime.agents import cli_capability_probe
+
+        codearts_acp.codearts_acp_capable._cache.clear()
+        codearts_acp.codearts_acp_capable._warned.clear()
+        calls = []
+        real_run = cli_capability_probe.subprocess.run
+
+        def _counting_run(*a, **kw):
+            calls.append(1)
+            return real_run(*a, **kw)
+        monkeypatch.setattr(cli_capability_probe.subprocess, "run", _counting_run)
+        monkeypatch.delenv("RUNTIME_PROBE_INTERVAL", raising=False)
+        monkeypatch.delenv("RUNTIME_PROBE_NEGATIVE_TTL", raising=False)
+        monkeypatch.delenv("RUNTIME_ENGINE_CAP_TIMEOUT", raising=False)
+
+        cli = _make_fake_cli(tmp_path, """\
+            #!/bin/sh
+            echo "The 'acp' command is not supported."
+            exit 1
+            """)
+        assert codearts_acp.codearts_acp_capable(cli) is False
+        assert codearts_acp.codearts_acp_capable(cli) is False
+        assert len(calls) == 1  # 第二次命中负缓存，零子进程
+        assert cli in codearts_acp.codearts_acp_capable._cache
+
+    def test_capable_false_logs_warning_once(self, tmp_path, monkeypatch, caplog):
+        """F7：判 False 须告警一次并去重——静默 False 是 #1965 诊断盲区反向。"""
+        import logging as _logging
+        from src.domains.runtime.agents import codearts_acp
+
+        codearts_acp.codearts_acp_capable._cache.clear()
+        codearts_acp.codearts_acp_capable._warned.clear()
+        cli = _make_fake_cli(tmp_path, """\
+            #!/bin/sh
+            exit 7
+            """)
+        with caplog.at_level(_logging.WARNING, logger="devops-bot"):
+            assert codearts_acp.codearts_acp_capable(cli) is False
+            assert codearts_acp.codearts_acp_capable(cli) is False
+        warns = [r for r in caplog.records
+                 if "codearts-acp capability probe failed" in r.getMessage()]
+        assert len(warns) == 1  # (cli_path, reason) 去重，不刷屏
+
+    def test_capable_timeout_is_env_tunable(self, tmp_path, monkeypatch):
+        """F7：超时走 RUNTIME_ENGINE_CAP_TIMEOUT（可调）而非硬编码 15s。"""
+        from src.domains.runtime.agents import codearts_acp
+
+        codearts_acp.codearts_acp_capable._cache.clear()
+        codearts_acp.codearts_acp_capable._warned.clear()
+        monkeypatch.delenv("RUNTIME_PROBE_INTERVAL", raising=False)
+        monkeypatch.delenv("RUNTIME_PROBE_NEGATIVE_TTL", raising=False)
+        cli = _make_fake_cli(tmp_path, """\
+            #!/bin/sh
+            sleep 5
+            exit 0
+            """)
+        monkeypatch.setenv("RUNTIME_ENGINE_CAP_TIMEOUT", "1")
+        assert codearts_acp.codearts_acp_capable(cli) is False
+        # 超时按短 TTL（RUNTIME_PROBE_INTERVAL）缓存而非负 TTL，冷启动可重试
+        hit = codearts_acp.codearts_acp_capable._cache[cli]
+        assert hit[2] <= 600.0
