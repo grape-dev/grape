@@ -178,8 +178,9 @@ jobs:
                             tests/deploy/test_issue_3750_alerts_yml.py
       - name: Migration version / track guard regression (issue #3751 / #2157 / #4262)
         # PR #2198 复审 Required：本单注册式迁移 202611250012/202611250013 与基线
-        # webhook-rejects-uuid-pk / payload-guard-uuid-pk 撞号（已改为 202611260002/
-        # 202611260003），而两条迁移守护套件此前不在任何 CI step 内——撞号只能靠人工
+        # webhook-rejects-uuid-pk / payload-guard-uuid-pk 撞号（已改为 202611260005/
+        # 202611260006，002 被基线 #3819 task-messages 占用、004 归 #4366 agent_logs），
+        # 而两条迁移守护套件此前不在任何 CI step 内——撞号只能靠人工
         # 复核发现，同号会被版本台账判「已执行」而永久跳过（#2157/#4262 同形态）。
         # 纳入后 R1 版本号唯一 / R2 已发布版本稳定 / R3 新号只往后 / 老轨冻结四条不变量
         # 在 PR 上可直接复算。

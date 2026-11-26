@@ -669,8 +669,8 @@ _NEW_TABLES.extend([
 # (token_fp, ip, path) 反查残留 worker；只存 sha256 短指纹，不存明文/前缀。
 # 表名/主键随 PR #2157 架构复审 A6/A12 口径：grape_t_ 前缀 + 写入方生成的
 # 32 位字符串 UUID 主键（BoundedRowWriter uuid_id），禁自增 id。
-# 存量库建表 + (created_at, token_fp, ip) 时间窗索引由注册式迁移 202611260002
-# （建表）/ 202611260003（索引）
+# 存量库建表 + (created_at, token_fp, ip) 时间窗索引由注册式迁移 202611260005
+# （建表）/ 202611260006（索引）
 # 补齐（_NEW_TABLES 只在新装库首跑，与 grape_t_obs_webhook_rejects 同理）。
 _NEW_TABLES.extend([
     ("grape_t_obs_runtime_credential_rejects", _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL),
@@ -1168,7 +1168,7 @@ def _create_indexes():
         # 存量库永不执行 → 生产仍全表扫）。仅保留本注释指向迁移，不再在此建索引。
         # Issue #3751 的 (created_at, token_fp, ip) 索引同理不在老轨建：新表
         # grape_t_obs_runtime_credential_rejects 的建表 + 索引由注册式迁移
-        # 202611260002/202611260003 完成（SQL 住属主域 runtime_credential_rejects）。
+        # 202611260005/202611260006 完成（SQL 住属主域 runtime_credential_rejects）。
         # ===== Issue #103: 知识写入队列索引 =====
         "CREATE INDEX IF NOT EXISTS idx_kwq_status_retry ON knowledge_write_queue(queue_status, next_retry_at)",
         "CREATE INDEX IF NOT EXISTS idx_kwq_dim_created ON knowledge_write_queue(repo_key, scope, agent_type, issue_num, created_at)",
@@ -13135,7 +13135,7 @@ register_migration(
 # 版本号：合并后的基线已占用到 202611250015（#4445 tmp janitor 列 / #4374 节点磁盘列）
 # 与 202611260001（#3790 release guard 审计），且 202611250012 / 202611250013 已被
 # webhook-rejects-uuid-pk / payload-guard-uuid-pk 占用；本单两条迁移顺延取
-# 202611260002（建表）/ 202611260003（时间窗索引）
+# 202611260005（建表）/ 202611260006（时间窗索引）
 # （同号会被判「已执行」而永久跳过，见 tests/arch/test_migration_version_integrity.py R1）。
 from src.domains.insight.observability.runtime_credential_rejects import (  # noqa: E402
     ensure_table as _fn_grape_t_obs_runtime_credential_rejects_table,
@@ -13145,7 +13145,7 @@ from src.domains.insight.observability.runtime_credential_rejects import (  # no
 )
 
 register_migration(
-    version="202611260002",
+    version="202611260005",
     name="create-obs-runtime-credential-rejects-table",
     kind="safe",
     domains=("insight",),
@@ -13154,7 +13154,7 @@ register_migration(
 )
 
 register_migration(
-    version="202611260003",
+    version="202611260006",
     name="obs-runtime-credential-rejects-time-dim-index",
     kind="safe",
     domains=("insight",),
