@@ -518,7 +518,10 @@ def update_profile(user_id: str, nickname: "str | None" = None, avatar_url: "str
                 params,
             )
             _mg_db.commit()
-            return c.rowcount > 0
+            # Issue #4342 A：无 SQL 异常即成功——rowcount==0（MySQL 同值 UPDATE
+            # 影响 0 行）是幂等成功而非失败；真实异常走 except（log + False），
+            # 两者在调用侧可区分。
+            return True
     except Exception as e:
         log.warning(f"Update profile failed: {e}")
         return False

@@ -1161,14 +1161,22 @@ def get_me(user: dict = Depends(require_no_session_token)):
     }
 
 class UpdateProfileBody(BaseModel):
-    nickname: str = ""
-    avatar_url: str = ""
+    # Issue #4342 B：缺省一律 None（未提供），空串是合法值（显式清空），
+    # 不能兼作「未提供」标记；显式携带与否由 exclude_unset 区分。
+    nickname: "str | None" = None
+    avatar_url: "str | None" = None
 
 @router.put("/profile", operation_id="grape_auth_update_profile")
 def update_profile(body: UpdateProfileBody, user: dict = Depends(require_no_session_token)):
     """更新昵称/头像。"""
-    update_profile_fn = grape_account_db.update_profile
-    ok = update_profile_fn(user["id"], nickname=body.nickname, avatar_url=body.avatar_url)
+    # Issue #4342：按「字段是否显式出现在请求体」决定下发——只改昵称时
+    # avatar_url 不进 SET，不再把库中头像覆盖为空串。
+    fields = body.model_dump(exclude_unset=True)
+    ok = grape_account_db.update_profile(
+        user["id"],
+        nickname=fields.get("nickname"),
+        avatar_url=fields.get("avatar_url"),
+    )
     if not ok:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "更新失败"})
     return {"message": "更新成功"}

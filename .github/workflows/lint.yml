@@ -138,7 +138,14 @@ jobs:
         run: |
           python -m pytest -q tests/kernel/test_issue_4295_*.py \
                             tests/api/test_issue_4295_*.py
-
+      - name: "Profile idempotent save / avatar keep regression (issue #4342)"
+        # PR #2209 复审 Required：本单 8 例新增回归此前只在本地跑过，未接入任何 CI
+        # 白名单——`make lint` 只跑 AST 门禁、不跑用例，于是「同值 UPDATE rowcount==0
+        # 判成功（不再 500）」「未携带 avatar_url 不得覆盖库中头像」「显式空串才清空」三条
+        # 不变量被改回都会静默通过（与 #4203/#4248/#3923/#2158/#2205 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_4342_profile_idempotent_save.py
       - name: Runtime auth failure budget regression (issue #4347)
         # PR #2233 第三轮复审 Required：本单 19 例新增回归此前只在本地跑过，8 个 pytest
         # step 均未登记——「IP 失败预算 → 429 / 小时封禁 / Retry-After 对齐滑动窗口 /

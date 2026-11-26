@@ -35484,14 +35484,26 @@
       "UpdateProfileBody": {
         "properties": {
           "nickname": {
-            "type": "string",
-            "title": "Nickname",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
           },
           "avatar_url": {
-            "type": "string",
-            "title": "Avatar Url",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
           }
         },
         "type": "object",
