@@ -98,6 +98,7 @@
     "obs_llm_usage_archive": "insight",
     "obs_log": "insight",
     "obs_metric_rollup": "insight",
+    "grape_t_obs_runtime_credential_rejects": "insight",
     "obs_runtime_samples": "insight",
     "obs_slo": "insight",
     "obs_slo_snapshots": "insight",

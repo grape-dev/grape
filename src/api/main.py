@@ -384,6 +384,13 @@ def _start_obs_sample_task():
                 _nrc = await asyncio.to_thread(_obs_rejects.maybe_cleanup)
                 if _nrc:
                     log.info(f"Observability webhook rejects cleaned: {_nrc} rows")
+                # Issue #3751：runtime 凭据拒绝事实留存（14 天，模块内小时级限流）
+                from src.domains.insight.observability import (
+                    runtime_credential_rejects as _cred_rejects,
+                )
+                _ncc = await asyncio.to_thread(_cred_rejects.maybe_cleanup)
+                if _ncc:
+                    log.info(f"Observability runtime credential rejects cleaned: {_ncc} rows")
                 _obs_loops.beat("obs_sample")
             except Exception as e:
                 _obs_loops.fail("obs_sample", e)

@@ -793,3 +793,22 @@ groups:
         annotations:
           summary: "Gateway business 404 burst (>300 in 5m)"
           description: "{{ $value }} 404 responses in the last 5 minutes (pre-fix baseline ~888/h where 55% were scanner probes). Scanner-signature paths now get 444 at the edge and are excluded here, so this reflects real missing routes/assets or clients on a stale deployment. Check the path distribution in Loki: {job=\"nginx-access\", status=\"404\", path=~\"/api/.*\"}."
+      # Issue #3751：runtime 凭据拒绝速率 > 5/10min（按 reason 聚合；指纹/IP 维度在应用内规则里）。
+      # 与基线 #3878 的 GrapeRuntimeCredentialRejected（按 ip_bucket/hash_bucket/diag 分桶）分工：
+      # #3878 回答「哪台 worker / 哪份凭据在重试」，本规则回答「平台整体拒绝速率是否异常」；
+      # 两者指标不同名（_reject_by_reason_total vs _rejected_total），不重复计数同一序列。
+      # 未注册（已下线/旧部署残留）worker 用失效 rta_ 凭据持续重试（现场 48–52 次/小时 ≈ 8.0–8.7 次/10min，约 70 秒一次）：
+      # 它永远 claim 不到任务，却长期制造日志噪声与无效鉴权流量；明文 token 若仍留在旧主机镜像/
+      # 配置里还有重放风险。定位：grape-webhook 日志 `runtime credential rejected: fp=sha256:xxx
+      # ip=... method=... path=... cred_id=... status=... reason=...`，或按 (token_fp, ip, path)
+      # 反查 grape_t_obs_runtime_credential_rejects；处置：停止旧 worker 进程、清理镜像/配置中的明文 token，
+      # 管理端吊销对应 credential。应用内按 (token_fp, ip) 的每维事件规则见
+      # alerts.SEED_RULES `runtime_credential_rejected_repeat`。
+      - alert: GrapeRuntimeCredentialRejectByReason
+        expr: sum by (reason) (increase(grape_runtime_credential_reject_by_reason_total[10m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime credential rejections (reason={{ $labels.reason }}, >5/10m)"
+          description: "More than 5 runtime API requests were rejected in 10 minutes because the provided rta_ credential was invalid or inactive (reason={{ $labels.reason }}), sustained for 5 minutes. Usually an unregistered / decommissioned worker keeps retrying with a revoked credential. Look up `grape_t_obs_runtime_credential_rejects` by (token_fp, ip, path) to identify the host and endpoint, then stop that worker and revoke/clean the stale credential. See Issue #3751."

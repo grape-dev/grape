@@ -182,6 +182,21 @@ SEED_RULES: List[Dict[str, Any]] = [
         "description": "同仓库 webhook token 不匹配近 60s 超 10 次并持续 5 分钟"
                        "（多为该仓库残留旧 secret / 测试 hook 仍在发事件，事件已被 403 丢弃）",
     },
+    # Issue #3751：同一 runtime 凭据指纹 + 同一来源 IP 连续拒绝——未注册（已下线/旧部署残留）
+    # worker 用失效 rta_ 凭据持续重试（现场 48–52 次/小时，约 70 秒一次）。凭据拒绝发生在
+    # 鉴权层、没有仓库上下文，故用**平台级 + 按 (指纹, IP) 维度**：每维一条事件，
+    # 维度键 `cred:<sha256:12>@ip:<ip>`。阈值 5 次 / 10 分钟（`grape obs alert rule threshold`
+    # 可配）：现场 48–52 次/小时 ≈ 8.0–8.7 次/10 分钟，阈值 10 会把本单要治的稳定重试排除在外；
+    # 取 5 仍对「偶发 1 次」留 5 倍余量。for_sec=0：连续拒绝本身就是「持续重试」信号，
+    # 10 分钟窗口已抑制抖动。
+    {
+        "name": "runtime_credential_rejected_repeat", "kind": "metric", "level": "platform",
+        "metric": "runtime_credential_rejected",
+        "comparator": "gt", "threshold": 5, "window_sec": 600, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeRuntimeCredentialRejectByReason",
+        "description": "同一 runtime 凭据指纹 + 同一来源 IP 在 10 分钟内被拒超过 5 次"
+                       "（未注册/残留 worker 用失效 rta_ 凭据持续重试，需定位主机并回收凭据）",
+    },
 ]
 
 _COMPARATORS = {
@@ -213,6 +228,23 @@ WEBHOOK_REJECT_WINDOW_SEC = 60
 #: 仓库，若拒绝归零就摘掉维度，已 firing 的事件永远等不到 resolved（删掉旧 hook 后看不到恢复）。
 #: 存在期内指标按 60s 计数求值（0 → 条件不满足 → 正常 resolved）。
 WEBHOOK_REJECT_PRESENCE_SEC = 900
+#: Issue #3751：runtime 凭据拒绝的统计窗口（与种子规则 window_sec 一致）。
+#: 现场节奏约 70 秒一次 → 10 分钟窗口内 ~9 次；阈值 5 使稳定重试必告警，
+#: 而「偶发 1 次」仍留 5 倍余量（阈值 10 会把本单要治的场景排除在外）。
+RUNTIME_CRED_REJECT_WINDOW_SEC = 600
+#: Issue #3751：平台多维规则每轮维度上限（按计数 top-N）。`fp` 来自请求头 token、
+#: `ip` 来自 `X-Forwarded-For`，均可任意构造；不封顶会让 `obs_alert_events` 行
+#: 随维度线性增长。超限维度折叠成一条 **稳定键** `dim:folded` 事件（键里不带溢出错位数，
+#: 否则每轮 N 变化都会新建事件/重复通知）；折叠数记录在 `_folded_counts` 供通知正文展示。
+PLATFORM_DIM_LIMIT = 200
+FOLDED_DIM_KEY = "dim:folded"
+#: 最近一轮各规则折叠的维度数：`(rule_name, FOLDED_DIM_KEY) -> N`。仅服务通知正文
+#: 展示「已折叠 N 维」，不参与事件身份（事件身份只用稳定键）。
+_folded_counts: Dict[tuple, int] = {}
+#: Issue #3751：维度的「存在期」——必须 > 统计窗口。求值器只遍历本轮有指标的维度，
+#: 若拒绝一归零就把 (指纹, IP) 从集合里摘掉，已 firing 的事件永远等不到 resolved
+#: （停掉残留 worker 这个修好动作反而看不到恢复）；存在期内指标按窗口计数求值（0 → resolved）。
+RUNTIME_CRED_REJECT_PRESENCE_SEC = 1800
 
 
 def _event_source(rule: Dict[str, Any]) -> str:
@@ -664,6 +696,44 @@ def _platform_metrics() -> Dict[str, float]:
 
 # ---------------------------------------------------------------- 求值
 
+
+def _platform_dim_metrics() -> Dict[str, Dict[str, float]]:
+    """平台级「带维度展开」的指标：`{metric: {dim_key: value}}`（Issue #3751）。
+
+    现有平台指标只有单维 `global`（DB 池 / 引擎在线 / 5xx），而凭据拒绝发生在鉴权层、
+    没有仓库上下文，必须按 (凭据指纹, 来源 IP) 记账才能定位「哪个残留 worker 在重试」。
+    求值器见到本函数里存在的 metric 就展开成「每维一条事件」。
+
+    存在期（`RUNTIME_CRED_REJECT_PRESENCE_SEC`）> 统计窗口：拒绝归零后维度仍参与求值
+    （value=0 → 走 resolved 分支），否则已 firing 的事件永远等不到恢复（#3750 同坑）。
+    独立 try/except：旧库未建表或查询失败只丢这一项指标，不能连带平台其它指标一起变空。
+    """
+    global _platform_dim_metrics_ok
+    _platform_dim_metrics_ok = True
+    out: Dict[str, Dict[str, float]] = {}
+    try:
+        from src.domains.insight.observability import runtime_credential_rejects as _rr
+        from src.kernel.owner_db import db_pair
+        db, db_lock = db_pair("insight")
+        with db_lock:
+            counts = _rr.count_recent_split(db.cursor(), RUNTIME_CRED_REJECT_WINDOW_SEC,
+                                            RUNTIME_CRED_REJECT_PRESENCE_SEC)
+        if counts:
+            out["runtime_credential_rejected"] = {k: float(v) for k, v in counts.items()}
+    except Exception as e:
+        # 查询/建表失败：本轮维度集合不可信，禁止据此收口开放事件（避免误 resolved）
+        _platform_dim_metrics_ok = False
+        log.warning(f"obs runtime credential reject metrics skipped: {e}")
+    return out
+
+
+#: 上一轮 `_platform_dim_metrics()` 是否成功读取（失败时禁用「未出现维度」收口兜底）
+_platform_dim_metrics_ok = True
+#: 走「每维一条事件」的平台指标（只有这批指标才需要「维度未出现 → 收口」兜底；
+#: 无维度的平台规则与用户面规则保持原语义，开放事件的升级/复推不因指标缺失被提前收口）
+_PLATFORM_DIM_METRICS = frozenset({"runtime_credential_rejected"})
+
+
 def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
     """清理超过留存期的告警事件，返回删除行数。
 
@@ -783,6 +853,7 @@ def evaluate_rules() -> Dict[str, Any]:
 
     repo_m = _repo_metrics()
     plat_m = _platform_metrics()
+    plat_dims = _platform_dim_metrics()
 
     # 整轮预取"开放事件"：1 条查询替代原来的「每(规则,维度) 1 条 + 每规则 1 条策略扫描」
     # 全部启用规则（含 gap 规则）：gap 探测共用同一份缓存，两边都不再逐维度发查询
@@ -806,20 +877,42 @@ def evaluate_rules() -> Dict[str, Any]:
                 skipped += 1
                 continue
 
+            _pdims = (plat_dims.get(metric) or {}) if r.get("level") == "platform" else {}
             if r.get("level") == "platform":
-                dims = [("global", "")]
-                getter = lambda _rk, m=metric: plat_m.get(m)          # noqa: E731
+                # Issue #3751：平台级指标若带维度（如凭据拒绝 → (指纹, IP)），每维一条事件；
+                # 无维度的平台指标沿用原单维 global 语义（DB 池 / 引擎在线 / 5xx 不变）。
+                _dims_values: Dict[str, float] = dict(_pdims)
+                if len(_dims_values) > PLATFORM_DIM_LIMIT:
+                    # 维度键由请求方（token 指纹 / X-Forwarded-For）可任意构造：按计数取
+                    # top-N，超限维度折叠成一条 `dim:folded:<N>`，防止事件表随维度线性放大。
+                    _ranked = sorted(_dims_values.items(), key=lambda kv: (-float(kv[1]), kv[0]))
+                    _keep = max(1, PLATFORM_DIM_LIMIT - 1)   # 留 1 个位置给折叠事件
+                    _head = dict(_ranked[:_keep])
+                    _folded = _ranked[_keep:]
+                    _head[FOLDED_DIM_KEY] = float(sum(float(v) for _, v in _folded))
+                    _folded_counts[(name, FOLDED_DIM_KEY)] = len(_folded)
+                    log.warning(f"obs alert dims folded: rule={name} kept={_keep} "
+                                f"folded={len(_folded)}")
+                    _dims_values = _head
+                else:
+                    _folded_counts.pop((name, FOLDED_DIM_KEY), None)
+                dims = [(dk, "") for dk in _dims_values] if _dims_values else [("global", "")]
             else:
+                _dims_values = {}
                 # 用户面规则：逐个有活动的仓库求值；无活动的仓库不产生事件
                 dims = [(f"repo:{rk}", rk) for rk in repo_m.keys()]
-                getter = lambda rk, m=metric: repo_m.get(rk, {}).get(m)  # noqa: E731
 
             _evaluated_dims: set = set()
+            _evaluated_dim_keys: set = set()
             for dim_key, repo_key in dims:
-                val = getter(repo_key)
+                if r.get("level") == "platform":
+                    val = _dims_values.get(dim_key) if _dims_values else plat_m.get(metric)
+                else:
+                    val = repo_m.get(repo_key, {}).get(metric)
                 evaluated += 1
                 key = f"{name}|{dim_key}"
                 _evaluated_dims.add(key)
+                _evaluated_dim_keys.add(dim_key)
 
                 if val is None:
                     # Issue #3750：维度本轮没有该指标（如拒绝已滑出存在期、仓库仍因其它
@@ -888,6 +981,22 @@ def evaluate_rules() -> Dict[str, Any]:
             for _stale in [k for k in _pending
                            if k.startswith(_prefix) and k not in _evaluated_dims]:
                 _pending.pop(_stale, None)
+
+            # Issue #3751：开放维度若本轮未再出现（滑出存在期 / 被 top-N 折叠 / 仓库消失），
+            # 已 firing 的事件不会再进 dims 求值分支，必须显式收口，否则会永久停在 firing
+            # 并被 repeat 反复提名。维度查询失败的一轮不做兜底（避免瞬时故障误 resolved）。
+            if (r.get("level") == "platform" and metric in _PLATFORM_DIM_METRICS
+                    and _platform_dim_metrics_ok):
+                for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
+                    if _odim in _evaluated_dim_keys:
+                        continue
+                    c.execute("UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
+                              " last_seen_at=?, updated_at=? WHERE id=?",
+                              (now_iso, now_iso, now_iso, _oev["id"]))
+                    resolved += 1
+                    _open_cache.pop((rule_id, _odim), None)
+                    _open_by_rule.get(rule_id, {}).pop(_odim, None)
+                    _seen_ids.add(int(_oev["id"]))
 
             # ---- 策略层（P1-1）：开放事件的「升级」与「通知时段恢复后补推」----
             try:
@@ -1217,6 +1326,15 @@ async def send_test_notification(user: Dict[str, Any]) -> Dict[str, Any]:
 def _event_text(ev: Dict[str, Any], rule: Dict[str, Any]) -> str:
     rk = ev.get("repo_key") or ""
     where = rk.split(":", 1)[1] if ":" in rk else (rk or "平台")
+    dk = str(ev.get("dim_key") or "")
+    if not rk and dk.startswith("cred:"):
+        # Issue #3751：平台多维事件（凭据指纹@来源 IP）直接给维度键——
+        # 「@ 平台」对运维没有信息量，必须能一眼看到是哪份凭据、从哪个 IP 在重试。
+        where = dk
+    elif not rk and dk == FOLDED_DIM_KEY:
+        # 超限维度折叠：键必须稳定（否则 N 每轮变化就新建事件），折叠数放到正文。
+        n = _folded_counts.get((str(ev.get("rule_name") or ""), dk))
+        where = f"{dk}（已折叠 {n} 维）" if n else dk
     desc = (rule or {}).get("description") or ""
     val = ev.get("value")
     m = str(ev.get("metric") or "")

@@ -35,6 +35,9 @@ os.environ["OBS_LOG_DB"] = "0"
 # 落库会在 sqlite C 层撞 UAF。测试统一走 sync 模式（同一 `_write_rows` SQL 出口同步落库，
 # 断言零影响、行为等价），生产默认仍是有界队列 + 后台线程。
 os.environ["OBS_WEBHOOK_REJECTS"] = "sync"
+# Issue #3751 同族：runtime 凭据拒绝台账（grape_t_obs_runtime_credential_rejects）共用同一种写线程，
+# 同一失效形态 → 测试同样走 sync 模式（同一 `write_rows` SQL 出口同步落库，行为等价）。
+os.environ["OBS_RUNTIME_CRED_REJECTS"] = "sync"
 
 # S106（孤儿 inode 根因修复）：删除残留测试库必须发生在"任何模块建立 db 连接之前"。
 # 旧实现把删除放在 session fixture（_ensure_test_db）里——pytest 先收集/导入测试

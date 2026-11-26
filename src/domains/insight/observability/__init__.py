@@ -478,6 +478,21 @@ WEBHOOK_TOKEN_MISMATCH_TOTAL = Counter(
     registry=registry,
 )
 
+# Issue #3751：runtime 凭据拒绝计数（bad_prefix / not_found / inactive），只按 reason 一维。
+# 语义：一次 401 拒绝 = 一次自增；与落库 `grape_t_obs_runtime_credential_rejects` 同源不同路
+# （落库失败仍计数，指标反映真实拒绝量）。deploy/alerts.yml 的
+# GrapeRuntimeCredentialRejectByReason 消费本指标；应用内按 (指纹, IP) 维度规则见
+# alerts.SEED_RULES（runtime_credential_rejected_repeat）。
+# ⚠ 不按 token 指纹 / IP 打标签：随机 rta_ token 可被任意客户端构造，做标签会打爆基数。
+# 指标名与基线 #3878 的 grape_runtime_credential_rejected_total（ip_bucket/hash_bucket/diag）
+# 区分开：两者同注册表且标签集不同，同名会 DuplicateTimeseries。
+RUNTIME_CREDENTIAL_REJECTED_TOTAL = Counter(
+    "grape_runtime_credential_reject_by_reason",
+    "Runtime API requests rejected because the provided rta_ credential was invalid or inactive.",
+    ["reason"],
+    registry=registry,
+)
+
 # Issue #4081：插件代理缺插件上报结果（agent negotiation 闭环）。
 # 语义：result=submitted（入统一确认单/队列成功，闭环可用）| degraded（市场契约/
 # 确认队列不可用 → comment 通道降级，需要人看一眼）。此前该结果只有 logger.debug，

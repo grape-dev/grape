@@ -558,7 +558,31 @@ def _credential_reject_fields(request: Request, token: str, hash8: str, row=None
         cred_part = "reason=not_rta_credential"
     else:
         cred_part = cred_hint or "cred=unknown(no row for this hash)"
-    fields = (f" prefix={_log_safe(token[:10], 10)}... hash={hash8} ua={ua!r}"
+    # Issue #3751：拒绝日志字段——不可逆指纹替代明文前缀（#860），并补
+    # path / method / cred_id / status / reason 以区分被拒动作与凭据失效态。
+    try:
+        from src.domains.insight.public import token_fingerprint
+        fp = token_fingerprint(token) if token else "-"
+    except Exception:  # noqa: BLE001 - 指纹不可用只占位，不阻断拒绝
+        fp = "-"
+    method = (request.method or "").upper()
+    _path = request.url.path if request.url else ""
+    try:
+        from src.domains.insight.public import clean_runtime_credential_path
+        _path = clean_runtime_credential_path(_path)
+    except Exception:  # noqa: BLE001 - 归一不可用时沿用原值
+        pass
+    if diag_override == "bad_prefix":
+        reason = "bad_prefix"
+    elif row is None:
+        reason = "not_found"
+    else:
+        reason = "inactive"
+    _cred_id = int(row[0]) if row else 0
+    _cred_status = str(row[3] or "") if row else ""
+    fields = (f" fp={fp} ip={ip} method={method} path={_path}"
+              f" cred_id={_cred_id or '-'} status={_cred_status or 'none'} reason={reason}"
+              f" hash={hash8} ua={ua!r}"
               f" device_name={device_name or '-'} engines={engines} runtime_ids={runtime_ids}"
               f" {cred_part}")
     if cand_engines:
@@ -582,11 +606,46 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
     `hash8` 由调用方给定（真实凭据取 sha256 前 8 位；非 `rta_` 前缀固定 `badprefix`，
     不拿任意字符串当聚合/指标标签，避免键空间无界）。
     """
+    if diag_override == "bad_prefix":
+        reason = "bad_prefix"
+    elif row is None:
+        reason = "not_found"
+    else:
+        reason = "inactive"
+    credential_id = int(row[0]) if row else 0
+    credential_status = str(row[3] or "") if row else ""
+    method = (request.method or "").upper()
+    ip_log = _client_ip(request)
+    _path = request.url.path if request.url else ""
+    _record = None
+    fp = "none"
+    try:
+        from src.domains.insight.public import (
+            clean_runtime_credential_ip,
+            clean_runtime_credential_path,
+            record_runtime_credential_reject,
+            token_fingerprint,
+        )
+        # 台账/采样键与 #3878 的 IP 归一同源（可信 peer / 受信反代 XFF）：
+        # 伪造或轮换 XFF 不能拆散维度（Issue #3751 复审口径）。
+        ip_log = clean_runtime_credential_ip(ip_log)
+        _path = clean_runtime_credential_path(_path)
+        fp = token_fingerprint(token) if token else "none"
+        _record = record_runtime_credential_reject
+    except Exception as _ie:  # noqa: BLE001 - 诊断不可用不改变 401 语义
+        log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
     fields = _credential_reject_fields(request, token, hash8, row, diag_override)
-    prefix = token[:10] if token.startswith("rta_") else "none"
-    outcome = auth_failure_gate.record_failure(ip, prefix, request.url.path)
+    # 预算摘要的凭据维度同样只用不可逆指纹（#860 / Issue #3751 验收）：
+    # 明文前缀即使只有 10 字符也是凭据材料，429/封禁摘要不得重新落一份。
+    outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
     if outcome.log_line:
         log.warning(outcome.log_line + fields)
+    if _record is not None:
+        try:
+            _record(token=token, ip=ip_log, method=method, path=_path, reason=reason,
+                    credential_id=credential_id, credential_status=credential_status)
+        except Exception as _le:  # noqa: BLE001 - 落库失败不影响 401
+            log.debug(f"runtime credential reject ledger skipped: {_le}")
     if outcome.retry_after:
         raise _auth_throttled_exc(outcome.retry_after)
     raise HTTPException(status_code=401, detail=detail_401)
@@ -600,6 +659,8 @@ def _auth_credential(request: Request) -> int:
     Issue #3878：拒绝留痕补齐可对表定位字段（hash 前 8 位 / UA / device_name / 引擎名 /
     候选凭据诊断）并按 (ip, hash8) 聚合告警 + Prometheus 计数；诊断复用同一次凭据查询
     （`_credential_row_by_hash` 一次查回 status，避免把 401 放大成 3 次读）。
+    Issue #3751：拒绝日志补 fp/method/path/cred_id/status/reason，并 best-effort 落
+    一条拒绝事实台账（401 语义不变；匿名探测只 debug、不入台账）。
     """
     token = (request.headers.get("Authorization", "") or "").replace("Bearer ", "").strip()
     ip = _auth_failure_key(request)
@@ -607,6 +668,14 @@ def _auth_credential(request: Request) -> int:
     _banned = auth_failure_gate.check_banned(ip)
     if _banned:
         raise _auth_throttled_exc(_banned)
+    if not token:
+        # 匿名探测（无 Authorization 头）不是凭据失效：只留 debug，不计数、不落台账。
+        try:
+            log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
+        except Exception:  # noqa: BLE001 - 日志失败不得影响 401
+            pass
+        raise HTTPException(status_code=401,
+                            detail={"code": 401, "message": "invalid runtime credential"})
     if not token.startswith("rta_"):
         # 前缀错误（扫描/风暴）此前完全不留痕：并入同一套拒绝留痕（hash 位固定 badprefix，
         # 不拿任意字符串当 hash 标签，避免指标/聚合键无界）。
@@ -642,15 +711,25 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
     解析 Authorization: Bearer rta_*** → sha256 → 查 runtime_credentials(status=active)。
     user scope 时关联 mgmt 的账号表解析 owner_id 为数值 ID（经 mgmt.public，不直查）。
     Issue #4347：鉴权失败同样计入 IP 失败预算（429/短期封禁），拒绝日志按 IP 聚合。
+    Issue #3751：本路径 401 原先零日志，现与 `_auth_credential` 共用同一拒绝出口
+    （`_reject_credential`）：同口径日志 + 拒绝事实台账，不再零痕迹。
     """
     token = (request.headers.get("Authorization", "") or "").replace("Bearer ", "").strip()
     ip = _auth_failure_key(request)
     _banned = auth_failure_gate.check_banned(ip)
     if _banned:
         raise _auth_throttled_exc(_banned)
+    if not token:
+        # 匿名探测不是凭据失效：只留 debug，不入预算、不落台账。
+        try:
+            log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(status_code=401,
+                            detail={"code": 401, "message": "invalid runtime credential"})
     if not token.startswith("rta_"):
-        _reject_auth_failure(request, ip, token,
-                             {"code": 401, "message": "invalid runtime credential"})
+        _reject_credential(request, ip, token, None, "badprefix", "bad_prefix",
+                           {"code": 401, "message": "invalid runtime credential"})
     h = hashlib.sha256(token.encode()).hexdigest()
     with db_lock:
         c = db.cursor()
@@ -671,8 +750,11 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
         if row:
             row = (row[0], row[1], row[2], row[3], row[4], _ua_id)
     if not row:
-        _reject_auth_failure(request, ip, token,
-                             {"code": 401, "message": "runtime credential revoked or not found"})
+        # 二次探测只在 401 分支：区分「凭据被吊销（行还在）」与「凭据根本不存在」，
+        # 供拒绝日志与台账填 cred_id/status（活跃路径零额外查询）。
+        _diag_row = _credential_row_by_hash(h)
+        _reject_credential(request, ip, token, _diag_row, h[:8], None,
+                           {"code": 401, "message": "runtime credential revoked or not found"})
     _scope = (row[1] or "global").strip().lower()
     if _scope == "user" and row[5]:
         _owner_id = str(row[5])
@@ -807,28 +889,6 @@ def _auth_throttled_exc(retry_after: int) -> HTTPException:
                 "message": "too many runtime auth failures from this address, retry later",
                 "retry_after": retry_after},
         headers={"Retry-After": str(retry_after)})
-
-
-def _reject_auth_failure(request: Request, ip: str, token: str, detail_401: dict) -> NoReturn:
-    """鉴权失败统一出口（只计鉴权失败，成功路径不受影响）：
-
-    - 计入 IP 失败预算：同 IP >10 次/分钟 → 429（Retry-After 指向窗口滑出）；
-      1 小时累计 >60 次 → 短期封禁（默认 600s），封禁期内在请求入口直接 429；
-    - 拒绝日志按 IP 聚合：每 IP 每分钟最多 1 条摘要（窗口累计次数 + 首末时间 +
-      prefix/endpoint 集合），保留 "runtime credential rejected" 前缀，兼容既有
-      Loki/Grafana 检索（`|= "runtime credential rejected"` 仍可命中摘要）。
-    """
-    endpoint = request.url.path
-    prefix = token[:10] if token.startswith("rta_") else "none"
-    outcome = auth_failure_gate.record_failure(ip, prefix, endpoint)
-    try:
-        if outcome.log_line:
-            log.warning(outcome.log_line)
-    except Exception:
-        pass
-    if outcome.retry_after:
-        raise _auth_throttled_exc(outcome.retry_after)
-    raise HTTPException(status_code=401, detail=detail_401)
 
 
 class RuntimeRegBody(BaseModel):

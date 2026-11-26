@@ -850,6 +850,37 @@ def record_webhook_reject(repo_key: str, provider: str = "", event: str = "", ip
                  token=token, expected=expected)
 
 
+def record_runtime_credential_reject(token: str = "", ip: str = "", method: str = "",
+                                     path: str = "", reason: str = "not_found",
+                                     credential_id: int = 0, credential_status: str = "") -> bool:
+    """记录一次 runtime 凭据拒绝（#3751）：有界队列落 `grape_t_obs_runtime_credential_rejects` + 计数器。
+
+    指纹由 insight 侧统一计算（`sha256:<12>`），调用方只传原始 token——避免日志口径与
+    落库口径各算一套。任何异常都不上抛，绝不改变 401 返回。
+    """
+    from src.domains.insight.observability.runtime_credential_rejects import record_reject as _impl
+    return _impl(token=token, ip=ip, method=method, path=path, reason=reason,
+                 credential_id=credential_id, credential_status=credential_status)
+
+
+def accept_runtime_credential_log_sample(token_fp: str, ip: str = "") -> bool:
+    """#3751：同一 (指纹, IP) 维度的 WARNING 是否需要输出（每窗口最多 1 条，防日志放大）。"""
+    from src.domains.insight.observability.runtime_credential_rejects import accept_log_sample as _impl
+    return _impl(token_fp=token_fp, ip=ip)
+
+
+def clean_runtime_credential_ip(ip: str = "") -> str:
+    """#3751：来源 IP 归一（截断到 `MAX_IP_LEN`）——日志、采样键、台账三处共用同一口径。"""
+    from src.domains.insight.observability.runtime_credential_rejects import clean_ip as _impl
+    return _impl(ip)
+
+
+def clean_runtime_credential_path(path: str = "") -> str:
+    """#3751：被拒路径归一（剥 query/片段并截断），日志与台账共用。"""
+    from src.domains.insight.observability.runtime_credential_rejects import clean_path as _impl
+    return _impl(path)
+
+
 __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "alert_aggregate_modes", "obs_loop_snapshot", "obs_silent_targets",
             "unified_events", "metric_series", "metric_resolutions", "all_metrics",
@@ -857,4 +888,6 @@ __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "metric_global_dim", "list_slo_summaries", "slo_detail", "create_slo",
             "update_slo", "get_slo", "ingest_logs", "prometheus_registry", "emit_event",
             "resolve_error_messages", "token_fingerprint", "reject_reason",
-            "record_webhook_reject"]
+            "record_webhook_reject", "record_runtime_credential_reject",
+            "accept_runtime_credential_log_sample", "clean_runtime_credential_ip",
+            "clean_runtime_credential_path"]

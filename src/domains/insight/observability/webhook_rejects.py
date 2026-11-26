@@ -21,15 +21,17 @@
 from __future__ import annotations
 
 import hashlib
-import uuid
-import os
-import queue
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
+from src.domains.insight.observability.bounded_writer import (
+    QUEUE_MAXSIZE,
+    BoundedRowWriter,
+    writer_mode,
+)
 
 #: 拒绝行留存期（与 obs_log 的 14 天对齐；只服务速率告警与近期排障）
 RETENTION_DAYS = 14
@@ -37,21 +39,11 @@ RETENTION_DAYS = 14
 #: 单小时最多清掉 1/336 的窗口，DELETE 规模受留存窗口约束，不随 403 速率线性放大。
 #: 403 峰值速率未实测 → <undecided: 峰值 403 速率与单轮 DELETE 行数实测>。
 CLEANUP_INTERVAL_SEC = 3600
-#: 队列上限：宁可丢诊断行，也不在请求路径上排队。1024 行 × 单行 ~200B ≈ 200KB 内存，
-#: 相对 1 次 403 突发（单请求 1 行）留 3 个数量级余量；峰值 QPS 未实测 →
-#: <undecided: 403 峰值 QPS 与突发行数实测>。
-QUEUE_MAXSIZE = 1024
-#: 单批落库上限：executemany 一批 100 行 = SQLite/MySQL 各一次往返；批量再大对
-#: 单行 200B 的诊断行无收益。落库吞吐未实测 →
-#: <undecided: 单批 100 行的落库耗时实测>。
-BATCH_SIZE = 100
 
 #: 写入模式：`1`（默认）= 有界队列 + 后台线程；`sync` = 同步落库（测试/无法起后台线程
 #: 的环境，同 `OBS_LOG_DB=0` 的动机：daemon 线程跨测试库 close/重绑会触发 sqlite UAF）；
-#: `0` = 整体关闭（只留日志）。
-_MODE = os.environ.get("OBS_WEBHOOK_REJECTS", "1").strip().lower()
-_DB_ENABLED = _MODE not in ("0", "false", "no")
-_SYNC_MODE = _MODE == "sync"
+#: `0` = 整体关闭（只留日志）。写线程实现见 `bounded_writer.BoundedRowWriter`（#3751 共用）。
+_DB_ENABLED, _SYNC_MODE = writer_mode("OBS_WEBHOOK_REJECTS")
 
 #: 拒绝原因取值——absent=请求没带 token；mismatch=带了但与托管配置不一致
 REASONS = ("absent", "mismatch")
@@ -89,24 +81,12 @@ def _iso_before(seconds: float = 0, days: float = 0) -> str:
     return (datetime.now(timezone.utc) - delta).isoformat()
 
 
+_WRITER = BoundedRowWriter(label="obs webhook rejects", insert_sql=_INSERT_SQL,
+                          thread_name="obs-webhook-reject-writer", uuid_id=True)
+
 def _write_rows(rows: List[tuple]) -> bool:
-    """同步落一批拒绝行——**唯一 SQL 出口**（队列 writer 与 sync 模式共用，口径不漂移）。
-
-    异常只记日志并返回 False：调用方（403 拒绝路径）绝不能因为诊断落库失败而改变语义。
-    """
-    if not rows:
-        return True
-    # A12：字符串 UUID 主键由写入方生成（一次批量内逐行唯一，跨实例不撞号）
-    rows = [(uuid.uuid4().hex,) + tuple(r) for r in rows]
-    try:
-        from src.kernel.db_registry import cursor_for
-
-        with cursor_for("insight", write=True) as c:
-            c.executemany(_INSERT_SQL, rows)
-        return True
-    except Exception as e:  # noqa: BLE001 - 落库失败只丢诊断行
-        log.warning(f"obs webhook rejects ingest failed ({len(rows)} rows): {e}")
-        return False
+    """同步落一批拒绝行——sync 模式与队列 writer 共用同一 SQL 出口（口径不漂移）。"""
+    return _WRITER.write_rows(rows)
 
 
 def _row(repo_key: str, provider: str, event: str, ip: str,
@@ -115,84 +95,22 @@ def _row(repo_key: str, provider: str, event: str, ip: str,
             token_fp or "", expected_fp or "", reason or "mismatch", _now_iso())
 
 
-class _RejectRecorder:
-    """有界队列 + 后台攒批落库（形态与 `logs.ObsLogHandler` 一致）。
+class _RejectRecorder(BoundedRowWriter):
+    """拒绝事实记录器（有界队列 + 后台攒批落库，实现见 `bounded_writer`）。
 
     - `record()` 只做 `put_nowait`，队满丢弃并计数：**绝不阻塞调用方**
     - 后台 daemon 线程每批 ≤100 行，1s 或攒满即写；写失败只记日志，不重试轰炸
     """
 
     def __init__(self, maxsize: int = QUEUE_MAXSIZE) -> None:
-        self.q: "queue.Queue" = queue.Queue(maxsize=maxsize)
-        self.written = 0
-        self.dropped = 0
-        self.failed = 0
-        #: 入队成功数 / 已完成落库数——`flush()` 以两者相等为排空判据（队列 empty 不等于
-        #: 已落库：writer 取出批次后队列就空了，落库还在途）
-        self._enqueued = 0
-        self._processed = 0
-        self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-
-    def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(target=self._run, name="obs-webhook-reject-writer",
-                                        daemon=True)
-        self._thread.start()
+        super().__init__(label="obs webhook rejects", insert_sql=_INSERT_SQL,
+                         maxsize=maxsize, thread_name="obs-webhook-reject-writer",
+                         uuid_id=True)
 
     def record(self, repo_key: str, provider: str = "", event: str = "", ip: str = "",
                token_fp: str = "", expected_fp: str = "", reason: str = "mismatch") -> bool:
         """入队一条拒绝事实；返回是否入队成功（队满/关闭 → False，绝不抛）。"""
-        try:
-            self.q.put_nowait(_row(repo_key, provider, event, ip,
-                                   token_fp, expected_fp, reason))
-            self._enqueued += 1
-            return True
-        except queue.Full:
-            self.dropped += 1
-            return False
-        except Exception as e:  # noqa: BLE001 - 诊断数据不能影响 403
-            self.failed += 1
-            log.debug(f"obs webhook reject enqueue failed: {e}")
-            return False
-
-    def _run(self) -> None:
-        batch: List[tuple] = []
-        while not self._stop.is_set():
-            rec = None
-            try:
-                rec = self.q.get(timeout=1.0)
-            except queue.Empty:
-                rec = None                      # 空闲轮询：本轮无新行，直接落已有的批
-            if rec is not None:
-                batch.append(rec)
-            while len(batch) < BATCH_SIZE:
-                try:
-                    batch.append(self.q.get_nowait())
-                except queue.Empty:
-                    break
-            if batch:
-                self._flush(batch)
-                self._processed += len(batch)
-                batch = []
-
-    def _flush(self, batch: List[tuple]) -> None:
-        if _write_rows(batch):
-            self.written += len(batch)
-        else:
-            self.failed += len(batch)
-
-    def flush(self, timeout: float = 2.0) -> None:
-        """等待「已入队」的行全部落库（测试/优雅关闭用）；超时返回，不抛。"""
-        target = self._enqueued
-        deadline = time.time() + timeout
-        while time.time() < deadline and self._processed < target:
-            time.sleep(0.02)
-
-    def stats(self) -> Dict[str, int]:
-        return {"queued": self.q.qsize(), "written": self.written,
-                "dropped": self.dropped, "failed": self.failed}
+        return self.enqueue(_row(repo_key, provider, event, ip, token_fp, expected_fp, reason))
 
 
 _recorder: Optional[_RejectRecorder] = None

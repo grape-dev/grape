@@ -21,6 +21,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
+    _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
 )
 from src.domains.mgmt.schema_ddl import (
     _EVENT_ROUTE_CONFIG_DDL,
@@ -663,6 +664,17 @@ _NEW_TABLES.extend([
     ("grape_t_obs_webhook_rejects", _OBS_WEBHOOK_REJECTS_DDL),
 ])
 
+# ===== runtime 凭据拒绝事实（Issue #3751）=====
+# 401 凭据拒绝每次落一行，供「同凭据指纹 + 同来源 IP 拒绝速率」平台告警与
+# (token_fp, ip, path) 反查残留 worker；只存 sha256 短指纹，不存明文/前缀。
+# 表名/主键随 PR #2157 架构复审 A6/A12 口径：grape_t_ 前缀 + 写入方生成的
+# 32 位字符串 UUID 主键（BoundedRowWriter uuid_id），禁自增 id。
+# 存量库建表 + (created_at, token_fp, ip) 时间窗索引由注册式迁移 202611250012
+# 补齐（_NEW_TABLES 只在新装库首跑，与 grape_t_obs_webhook_rejects 同理）。
+_NEW_TABLES.extend([
+    ("grape_t_obs_runtime_credential_rejects", _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL),
+])
+
 # 需要 org_id 列的核心表
 _ORG_ID_TABLES = [
     "managed_repos",
@@ -1153,6 +1165,9 @@ def _create_indexes():
         # (repo_key, created_at) 对这种查询用不上索引，只能全表扫）。
         # ⚠️ 索引本身已改注册式迁移 202611250006（PR #2157 门禁复审：写在这里的索引
         # 存量库永不执行 → 生产仍全表扫）。仅保留本注释指向迁移，不再在此建索引。
+        # Issue #3751 的 (created_at, token_fp, ip) 索引同理不在老轨建：新表
+        # grape_t_obs_runtime_credential_rejects 的建表 + 索引由注册式迁移
+        # 202611250012/202611250013 完成（SQL 住属主域 runtime_credential_rejects）。
         # ===== Issue #103: 知识写入队列索引 =====
         "CREATE INDEX IF NOT EXISTS idx_kwq_status_retry ON knowledge_write_queue(queue_status, next_retry_at)",
         "CREATE INDEX IF NOT EXISTS idx_kwq_dim_created ON knowledge_write_queue(repo_key, scope, agent_type, issue_num, created_at)",
@@ -13109,6 +13124,39 @@ register_migration(
     domains=("insight",),
     fn=_fn_grape_t_obs_webhook_rejects_time_index,
     post_check=_postcheck_grape_t_obs_webhook_rejects_time_index,
+)
+
+
+# ===== Issue #3751：grape_t_obs_runtime_credential_rejects 建表 + 时间窗索引 =====
+# 与 202611240016/202611250006 同一形态：`_NEW_TABLES` 只在新装库首跑，存量库不跑，
+# 台账表必须由注册式迁移自己建（fn 幂等：表/索引缺失才建），post_check 复核表 + 索引。
+# SQL 住属主域（insight）：`runtime_credential_rejects.ensure_table / ensure_time_index / verify_*`。
+# 版本号：202611250001..202611250011 均已被并行线占用（#4262 renumber 后基线 +
+# 202611250010/202611250011 uuid-pk 清理迁移），本迁移顺延取 202611250012
+# （同号会被判「已执行」而永久跳过，见 tests/arch/test_migration_version_integrity.py R1）。
+from src.domains.insight.observability.runtime_credential_rejects import (  # noqa: E402
+    ensure_table as _fn_grape_t_obs_runtime_credential_rejects_table,
+    verify_table as _postcheck_grape_t_obs_runtime_credential_rejects_table,
+    ensure_time_index as _fn_grape_t_obs_runtime_credential_rejects_time_index,
+    verify_time_index as _postcheck_grape_t_obs_runtime_credential_rejects_time_index,
+)
+
+register_migration(
+    version="202611250012",
+    name="create-obs-runtime-credential-rejects-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_runtime_credential_rejects_table,
+    post_check=_postcheck_grape_t_obs_runtime_credential_rejects_table,
+)
+
+register_migration(
+    version="202611250013",
+    name="obs-runtime-credential-rejects-time-dim-index",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_runtime_credential_rejects_time_index,
+    post_check=_postcheck_grape_t_obs_runtime_credential_rejects_time_index,
 )
 
 

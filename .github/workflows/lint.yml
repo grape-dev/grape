@@ -162,6 +162,20 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_4350_cascade_terminal_arity.py \
                             tests/runtime/test_cascade_selfreport_2524.py \
                             tests/runtime/test_issue_3877_cascade_events_columns.py
+      - name: Runtime credential reject ledger regression (issue #3751 / #3750)
+        # Issue #3751 QA 复审 Required：本单 34 例新增回归此前只在本地跑过，CI 里没有任何
+        # pytest 入口，合入后「拒绝台账采样 / ip 截断 / 每维告警 / 存在期收口 / Prometheus
+        # 阈值」这些不变量静默回归不可见（与 #4203/#4248/#3741 同一复审判据）。
+        # 连同 #3750 的拒绝台账用例一起补齐，PR 描述的用例数在 CI 上可复算。
+        run: |
+          python -m pytest -q tests/insight/test_issue_3751_runtime_credential_rejects.py \
+                            tests/insight/test_issue_3751_credential_reject_alert.py \
+                            tests/runtime/test_issue_3751_credential_reject_logging.py \
+                            tests/deploy/test_issue_3751_alerts_yml.py \
+                            tests/insight/test_issue_3750_webhook_rejects.py \
+                            tests/insight/test_issue_3750_webhook_mismatch_alert.py \
+                            tests/runtime/test_issue_3750_webhook_reject_ledger.py \
+                            tests/deploy/test_issue_3750_alerts_yml.py
       - name: Bounded db_lock wait / hold watchdog / external-io gate regression (issue #4295)
         # PR #2205 第 2 轮复审 Required：本单 46 例新增回归此前只在本地跑过——`make lint`
         # 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是「等锁封顶 →

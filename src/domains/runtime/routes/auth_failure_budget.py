@@ -12,7 +12,7 @@
 - 只计鉴权失败（凭据校验不过）；成功注册/心跳不受影响；
 - 封禁期内的请求不再计数（避免封禁被持续重试无限续期）；
 - 拒绝日志按 IP 聚合：每 IP 每个 60s 窗口最多 1 条摘要（窗口累计次数 + 首末时间 +
-  prefix/endpoint 集合 + 自上一条摘要以来被抑制的条数），摘要保留
+  凭据指纹/endpoint 集合 + 自上一条摘要以来被抑制的条数），摘要保留
   "runtime credential rejected" 前缀以兼容既有 Loki/Grafana 检索；
 - 取不到来源 IP 时以固定键 `ip=unknown` 走同一节流器留痕，但不计数/不封禁
   （极端代理场景不能因无 IP 让鉴权拒绝零留痕）。
@@ -209,7 +209,10 @@ class AuthFailureBudget:
         st.agg_count += 1
         st.agg_first = st.agg_first or now
         st.agg_last = now
-        st.agg_prefixes.add(str(prefix)[:16])
+        # 凭据维度按不可逆指纹留存（`sha256:<12>` 共 19 字符）：明文 token 前缀
+        # （即使只有 10 字符）同样是凭据材料（#860 / Issue #3751 验收）。截断留到 24
+        # 只为防御异常长的占位值，正常指纹不丢字符。
+        st.agg_prefixes.add(str(prefix)[:24])
         st.agg_endpoints.add(str(endpoint)[:80])
 
         # 每窗口最多 1 条摘要；ban 是一次性状态迁移，强制可见（不被窗口节流吞掉）
