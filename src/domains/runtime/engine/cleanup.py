@@ -1931,6 +1931,18 @@ async def sweep_tasks_loop() -> None:
             cleaned = await _aio.to_thread(sweep_stuck_agent_tasks_once)
             if cleaned:
                 log.info(f"Task sweeper: cleaned {cleaned} stuck tasks")
+            # Issue #4443：排队饿死收敛——queued ∧ runtime_id=0 的任务超软阈值告警一次
+            # （WARN + 指标）、超硬阈值自动 cancelled，结构性空候选立即 failed；
+            # 否则「无引擎可认领」的池任务只会在队列里静默堆积（生产实测 2h53m 零日志）。
+            try:
+                from src.domains.runtime.engine.queue_starve import sweep_queue_starved_once
+                _starved = await _aio.to_thread(sweep_queue_starved_once,
+                                               cursor_factory=_sweep_cursor)
+                if _starved:
+                    log.info(f"Task sweeper: converged {_starved} starved queued task(s)")
+                cleaned += _starved
+            except Exception as e:
+                log.warning(f"Task sweeper starved sweep failed: {e}")
             _log_round("tasks", cleaned, time.time() - _t0)
         except Exception as e:
             log.warning(f"Task sweeper error: {e}")
@@ -2222,4 +2234,10 @@ def sweep_tasks_once() -> int:
         cleaned += sweep_stuck_agent_tasks_once()
     except Exception as e:
         log.warning(f"sweeper stuck-task sweep failed: {e}")
+    # Issue #4443：排队饿死收敛（与 sweep_tasks_loop 同口径，供单次调用方复用）
+    try:
+        from src.domains.runtime.engine.queue_starve import sweep_queue_starved_once
+        cleaned += sweep_queue_starved_once(cursor_factory=_sweep_cursor)
+    except Exception as e:
+        log.warning(f"sweeper starved-task sweep failed: {e}")
     return cleaned

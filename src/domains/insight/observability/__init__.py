@@ -391,6 +391,17 @@ TASK_QUEUE_WAIT = Histogram(
     registry=registry,
 )
 
+# Issue #4443：排队饿死计数——`queued` 且 `runtime_id=0` 的任务在「标签匹配 ∧ scope 覆盖」
+# 之后没有可认领引擎（产能/归属缺口），超软阈值告警一次即 +1。
+# 标签两维（pool_tag + repo）对应「哪个池、哪个仓库缺引擎」，与告警/看板口径一致；
+# 这是**结构性缺口**信号，区别于 grape_agent_task_failed_total（执行失败）。
+TASK_QUEUE_STARVED = Counter(
+    "grape_task_queue_starved_total",
+    "Queued pool tasks whose tag+scope matched zero claimable engines (starved queue).",
+    ["pool_tag", "repo_key"],
+    registry=registry,
+)
+
 # Issue #3963：repo-dispatch 租约争用（入队侧的排队等待与 busy）。
 # 语义：`lease_wait_seconds` 观测每次 enqueue 抢租约的实际耗时（含排队）；`busy_total`
 # 只在「预算耗尽仍未抢到」时自增——看板据此区分「排队冲突」与「执行失败」。
@@ -630,6 +641,21 @@ def record_task_failed(task_id: str, source: str, runtime_id: int, failure_reaso
     s = _normalize_source(source)
     m = _normalize_mode(_runtime_mode(runtime_id))
     TASK_FAILED.labels(source=s, runtime_mode=m, failure_reason=failure_reason or "unknown").inc()
+
+
+def record_task_queue_starved(pool_tag: str, repo_key: str) -> None:
+    """Issue #4443：观测一次「排队饿死」——池任务超软阈值仍无引擎可认领。
+
+    一次任务只计数一次（去重由调用侧持久化标记保证，见 queue_starve.mark_warned）；
+    pool_tag/repo_key 缺失按 unknown 兜底，异常一律吞掉（埋点不阻断 sweeper）。
+    """
+    try:
+        TASK_QUEUE_STARVED.labels(
+            pool_tag=(pool_tag or "unknown"),
+            repo_key=(repo_key or "unknown"),
+        ).inc()
+    except Exception:  # noqa: BLE001
+        return
 
 
 def record_repo_dispatch_lease_wait(repo_key: str, seconds: float):

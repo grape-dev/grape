@@ -2766,6 +2766,61 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = ""):
                     "message": f"节点 {tag} 的引擎 {_eid} 没有该角色能力标签（{tag}），请重新选择"})
 
 
+def _validate_scene_pool_capability(nodes: list, *, is_new: bool):
+    """Issue #4443：场景节点声明的角色在池内无任何具备该 tag 的引擎 → 保存期提前暴露。
+
+    背景：`claim_by_tag` 在「标签匹配 ∧ scope 覆盖」候选为空时静默 `return None`，
+    声明了 sre 节点却没有 sre 能力引擎的场景，任务入队后永久 `queued`（生产实测
+    6 个 sre 任务滞留 1h35m–2h53m、日志面零告警）。这里在**保存期**把缺口暴露：
+    - 新建场景（`is_new=True`）→ 400 硬阻断（落库即注定滞留）；
+    - 更新存量场景 → WARN 日志，不阻断既有配置的修订保存（灰度分级）。
+
+    只检查「广播模式」节点（无 `engine_runtime_ids`/`engine_runtime_uids`/`engine_selector`）——
+    显式绑定/选择器模式的节点由 `_validate_scene_engine_ids` 的存在性/scope/能力校验负责。
+    引擎注册表为空（冷启动 / 测试环境）→ 直接跳过，避免空环境阻断场景配置。
+    """
+    from src.kernel.session_manager import db, db_lock
+    from src.domains.runtime.public import node_agent_role
+    _checked = set()
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        if node.get("enabled") is False:
+            continue
+        role = (node_agent_role(node) or "").strip().lower()
+        if not role or role in _checked:
+            continue
+        _selector = node.get("engine_selector")
+        _sel_tags = (_selector.get("tags") or []) if isinstance(_selector, dict) else []
+        if (node.get("engine_runtime_ids") or node.get("engine_runtime_uids")
+                or _sel_tags):
+            continue  # 显式绑定 / selector 模式：由 _validate_scene_engine_ids 校验
+        _checked.add(role)
+        try:
+            with db_lock:
+                c = db.cursor()
+                _cnt = c.execute("SELECT COUNT(*) FROM agent_runtimes").fetchone()
+                total = int((_cnt[0] if _cnt else 0) or 0)
+                if total <= 0:
+                    return  # 注册表冷启动：无可判定对象，不阻断保存
+                _cap = c.execute(
+                    "SELECT 1 FROM engine_capabilities WHERE enabled=1 "
+                    "AND (tag=? OR tag='all') LIMIT 1", (role,)).fetchone()
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"_validate_scene_pool_capability: capability probe failed "
+                        f"for role={role}: {e}")
+            continue
+        if _cap:
+            continue
+        _msg = (f"场景声明了 {role} 节点，但当前没有任何启用中的引擎具备 {role} 能力"
+                f"（引擎能力表既无 {role} 也无 'all' 通配）——该节点任务入队后将无引擎可认领，"
+                f"会一直停留在排队中（Issue #4443）。请先在引擎详情里为该角色勾选 {role} 能力，"
+                f"或为该节点显式绑定引擎。")
+        if is_new:
+            raise HTTPException(status_code=400, detail={"code": 400, "message": _msg})
+        log.warning(f"_validate_scene_pool_capability (scene update): {_msg}")
+
+
 def _upgrade_scene_nodes_uid(nodes: list):
     """Issue #1208 D11 保存端透明升格：绑定值一律写 engine_runtime_uids 并清空 ids。
 
@@ -2828,6 +2883,8 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
     # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
     _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
     _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "")
+    # Issue #4443：新建场景若声明了池内无引擎具备的角色 → 400（落库即注定永久 queued）
+    _validate_scene_pool_capability(nodes_json, is_new=True)
     # Issue #1208 D11：保存端透明升格（绑定值一律写 uids 清 ids，前端回读 uid 形态）
     _upgrade_scene_nodes_uid(nodes_json)
 
@@ -3255,6 +3312,8 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     _validate_scene_node_roles(nodes_json)
     if repo_key:
         _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "")
+        # Issue #4443：存量场景只 WARN 不阻断（灰度分级，避免卡住既有配置的日常修订）
+        _validate_scene_pool_capability(nodes_json, is_new=False)
     # Issue #3508：候选范围清洗——非法/悬空引擎 ID 不落库，保存后配置真实生效
     _orig_nodes_json = nodes_json
     nodes_json = _sanitize_scene_engine_ids(nodes_json)

@@ -1874,6 +1874,21 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 [_insert_vals[x] for x in _insert_cols],
             )
             _rt_db.commit()
+            # Issue #4443：派发前置空候选闸门——池任务（runtime_id=0 + 路由标签）在
+            # 「标签匹配 ∧ scope 覆盖」后没有任何可认领引擎时立即 failed + 结构化原因，
+            # 不再静默无限 queued（生产实测 sre 池滞留 2h53m、日志面零告警）。
+            # 注册表冷启动 / 瞬态不可用（离线·满载·低健康分）不在此判死，交龄期扫描。
+            try:
+                from src.domains.runtime.engine import queue_starve as _qs
+                if _qs.should_gate(runtime_id=runtime_id, pool_tag=pool_tag,
+                                   pool_agent_type=pool_agent_type):
+                    _probe = _qs.probe_claim_candidates(
+                        c, pool_tag=pool_tag or pool_agent_type,
+                        repo_key=repo_key or "", user_id=user_id or 0)
+                    if _qs.apply_structural_gate(c, task_id=task_id, probe=_probe):
+                        _rt_db.commit()
+            except Exception as _qs_e:
+                log.warning(f"enqueue: queue-starved gate skipped for {task_id}: {_qs_e}")
     finally:
         if dispatch_lease_key:
             release_lock(dispatch_lease_key)
