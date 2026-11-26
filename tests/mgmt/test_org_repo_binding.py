@@ -476,6 +476,43 @@ def test_bind_repo_requires_branch_when_no_main_dev(client, monkeypatch):
     assert _bound_branch(REPO_KEY) == "release"
 
 
+def test_bind_repo_truncated_branch_list_not_treated_as_missing(client, monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY)
+    names = org_repos._BranchNameList(["release"])
+    names.truncated = True
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: names)
+
+    response = api.post(f"/api/orgs/{org_id}/repos", json={"repo_key": REPO_KEY})
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["error_code"] == "BRANCH_LIST_TRUNCATED"
+    assert detail["branches_truncated"] is True
+
+
+def test_bind_repo_truncated_requested_branch_requires_retry(client, monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY)
+    names = org_repos._BranchNameList(["main"])
+    names.truncated = True
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: names)
+
+    response = api.post(
+        f"/api/orgs/{org_id}/repos",
+        json={"repo_key": REPO_KEY, "branch": "dev"},
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["error_code"] == "BRANCH_LIST_TRUNCATED"
+    assert detail["branches_truncated"] is True
+
+
 def test_bind_repo_rejects_unknown_branch(client, monkeypatch):
     from src.domains.mgmt.routes import org_repos
 
@@ -543,20 +580,38 @@ def test_personal_org_binding_400(client):
     assert response.json()["detail"]["error_code"] == "INVALID_ORG_CONTEXT"
 
 
-def test_update_repo_branch_triggers_analysis(client, monkeypatch):
-    """已关联仓库切换分支：写库 + 触发该仓库重新分析。"""
-    from src.domains.mgmt import org_analysis
+def _branch_audits(repo_key: str) -> list[dict]:
+    import json
 
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT detail FROM audit_logs WHERE event_type='org_repo_branch_set' "
+            "AND detail LIKE ? ORDER BY id",
+            (f"%{repo_key}%",),
+        ).fetchall()
+    return [json.loads(r[0] or "{}") for r in rows]
+
+
+def _stub_branch_refresh(monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    calls = []
+    monkeypatch.setattr(
+        org_repos, "_schedule_context_sync",
+        lambda org_id: calls.append(("context", org_id)))
+    monkeypatch.setattr(
+        org_repos, "_schedule_repo_map_analysis",
+        lambda org_id, repo_key, actor_id=0: calls.append(
+            ("map", org_id, repo_key, actor_id)))
+    return calls
+
+
+def test_update_repo_branch_triggers_analysis(client, monkeypatch):
+    """已关联仓库切换分支：写库 + 审计 + 上下文/地图刷新。"""
     api, _current = client
     org_id = _seed_org(UID, SLUG)
     _seed_repo(REPO_KEY, org_id=org_id)
-    calls = []
-
-    def _fake_request(org, repo_key, *, trigger="link", actor_id=0):
-        calls.append((org, repo_key, trigger, actor_id))
-        return {"ok": True, "reason": ""}
-
-    monkeypatch.setattr(org_analysis, "request_repo_analysis", _fake_request)
+    calls = _stub_branch_refresh(monkeypatch)
 
     response = api.put(
         f"/api/orgs/{org_id}/repos/{REPO_KEY}/branch", json={"branch": "dev"})
@@ -566,18 +621,49 @@ def test_update_repo_branch_triggers_analysis(client, monkeypatch):
     assert body["analysis_triggered"] is True
     assert body["analysis_branch"] == "dev"
     assert _bound_branch(REPO_KEY) == "dev"
-    assert calls == [(org_id, REPO_KEY, "branch_change", UID)]
+    assert ("context", org_id) in calls
+    assert ("map", org_id, REPO_KEY, UID) in calls
+    audits = _branch_audits(REPO_KEY)
+    assert audits and audits[-1]["analysis_branch"] == "dev"
+    assert audits[-1]["source"] == "branch_endpoint"
 
 
-def test_update_repo_branch_same_value_is_noop(client, monkeypatch):
-    from src.domains.mgmt import org_analysis
+def test_bind_existing_repo_branch_writes_audit_and_refreshes(client, monkeypatch):
+    """已关联仓库带 branch 重绑也要留审计并刷新下游。"""
+    from src.domains.mgmt.user.org_db import set_managed_repo_analysis_branch
 
     api, _current = client
     org_id = _seed_org(UID, SLUG)
     _seed_repo(REPO_KEY, org_id=org_id)
-    monkeypatch.setattr(org_analysis, "request_repo_analysis",
-                        lambda *a, **kw: pytest.fail("same branch must not re-analyze"))
-    api.post(f"/api/orgs/{org_id}/repos", json={"repo_key": REPO_KEY, "branch": "main"})
+    set_managed_repo_analysis_branch(REPO_KEY, org_id, "main")
+    calls = _stub_branch_refresh(monkeypatch)
+
+    response = api.post(
+        f"/api/orgs/{org_id}/repos", json={"repo_key": REPO_KEY, "branch": "dev"})
+    assert response.status_code == 200, response.text
+    assert _bound_branch(REPO_KEY) == "dev"
+    assert ("map", org_id, REPO_KEY, UID) in calls
+    audits = _branch_audits(REPO_KEY)
+    assert audits and audits[-1]["old_branch"] == "main"
+    assert audits[-1]["analysis_branch"] == "dev"
+    assert audits[-1]["source"] == "bind_existing"
+
+
+def test_update_repo_branch_same_value_is_noop(client, monkeypatch):
+    from src.domains.mgmt.user.org_db import set_managed_repo_analysis_branch
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY, org_id=org_id)
+    set_managed_repo_analysis_branch(REPO_KEY, org_id, "main")
+    from src.domains.mgmt.routes import org_repos
+
+    monkeypatch.setattr(
+        org_repos, "_schedule_repo_map_analysis",
+        lambda *a, **kw: pytest.fail("same branch must not re-analyze"))
+    monkeypatch.setattr(
+        org_repos, "_schedule_context_sync",
+        lambda *a, **kw: pytest.fail("same branch must not sync context"))
 
     response = api.put(
         f"/api/orgs/{org_id}/repos/{REPO_KEY}/branch", json={"branch": "main"})

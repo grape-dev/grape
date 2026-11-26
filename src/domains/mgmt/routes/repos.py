@@ -2030,6 +2030,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     # Issue #3580 G2（对齐 PR #1854）：托管归属前置校验（全体方言，只读 + 403）。
     # 已托管给他人/他组织 → 403；同用户/同组织重复托管按幂等重入处理。
     from src.kernel.repo_key import to_repo_key as _to_rk_pre
+    # HTTP 大厅路径依赖 require_no_session_token，不注入 org_id，因此这里的
+    # _org_id 恒为 ""；REPO_HOSTED_BY_OTHER_ORG 分支只对显式传 org_id 的
+    # org_provision 调用生效。不要误以为 X-Org-ID 仍参与托管归属校验。
     _host_owner_conflict(_to_rk_pre(body.full_name, provider=provider), user, _org_id)
 
     # Issue #3427：凭据读侧单点解析优先——固定顺序「仓库级 bot（rc）→ 全局 bot
@@ -2100,6 +2103,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                daemon=True).start()
             except Exception as _hook_exc:  # noqa: BLE001
                 log.debug(f"host repo org-analysis hook skipped: {_hook_exc}")
+        # M-3：显式回传归属，调用方可感知「大厅托管=未归属」；
+        # 不再让忽略 X-Org-ID 的语义变更只停留在服务端行为。
+        _payload = dict(_payload or {})
+        _payload["org_id"] = str(_org_id or "")
+        _payload["org_attached"] = bool(_org_id)
         return _payload
 
     # ===== GitHub 仓库托管 =====

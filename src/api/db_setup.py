@@ -11252,7 +11252,10 @@ def _post_add_managed_repo_analysis_branch() -> None:
         return
     with db_lock:
         c = db.cursor()
-        cols = _managed_repos_columns(c)
+        cols, error = _managed_repos_columns_probe(c)
+    if error:
+        raise RuntimeError(
+            f"managed_repos column probe failed after migration: {error}")
     if "analysis_branch" not in cols:
         raise RuntimeError("managed_repos.analysis_branch missing after migration")
 

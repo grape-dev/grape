@@ -1215,7 +1215,14 @@ function openRepoWorkspace(repo) {
     return
   }
   // 进入关联仓库工作台必须保留组织上下文，不能落回个人空间。
-  const orgId = String(detailId.value || localStorage.getItem('current_org_id') || '').trim()
+  let orgId = String(detailId.value || '').trim()
+  if (!orgId) {
+    try {
+      orgId = String(localStorage.getItem('current_org_id') || '').trim()
+    } catch (e) {
+      orgId = ''
+    }
+  }
   try {
     if (orgId) localStorage.setItem('current_org_id', orgId)
   } catch (e) {

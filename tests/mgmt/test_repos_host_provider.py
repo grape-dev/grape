@@ -95,7 +95,7 @@ def test_HT02_full_name_github_prefix_routes_github_not_gitcode(monkeypatch):
     rec = _records()
     _patch_base(monkeypatch, rec)
     _mock_user_tokens(monkeypatch, "gh_tok", "gc_tok")
-    r = client.post("/api/repos/host?provider=github",
+    r = client.post("/api/repos/host",
                     json={"full_name": "github:Jason7602/testhost"}, headers=_HEADERS_GH)
     assert r.status_code == 200, r.text
     assert rec["gh"] == 1 and rec["gc"] == 0, "github: 前缀必须定向 GitHub，不得打 GitCode"
@@ -111,7 +111,7 @@ def test_HT03_managed_github_prefix_routes_github(monkeypatch):
         db.commit()
     _mock_user_tokens(monkeypatch, "gh_tok", "gc_tok")
     try:
-        r = client.post("/api/repos/host?provider=github",
+        r = client.post("/api/repos/host",
                         json={"full_name": "Jason7602/testhost"}, headers=_HEADERS_GH)
         assert r.status_code == 200, r.text
         assert rec["gh"] == 1 and rec["gc"] == 0
@@ -151,7 +151,7 @@ def test_HT06_login_provider_gitcode_but_github_repo_goes_github(monkeypatch):
     rec = _records()
     _patch_base(monkeypatch, rec)
     _mock_user_tokens(monkeypatch, "gh_tok", "gc_tok")
-    r = client.post("/api/repos/host?provider=github",
+    r = client.post("/api/repos/host",
                     json={"full_name": "github:Jason7602/testhost"}, headers=_HEADERS_GH)
     assert r.status_code == 200, r.text
     assert rec["gh"] == 1 and rec["gc"] == 0
@@ -251,6 +251,9 @@ def test_host_repo_does_not_inherit_current_org_header(monkeypatch):
                 "WHERE repo_key='github:Jason7602/testhost'",
             ).fetchone()
         assert row and row[0] == "", "仓库大厅托管不得继承 X-Org-ID 组织上下文"
+        body = r.json()
+        assert body.get("org_id") == "" and body.get("org_attached") is False, \
+            "托管响应必须显式暴露未归属语义"
     finally:
         with db_lock:
             c = db.cursor()

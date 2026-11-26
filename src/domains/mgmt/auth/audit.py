@@ -60,6 +60,7 @@ EVENT_TYPES = frozenset({
     "scene_pin",                    # 场景置顶/取消置顶（Issue #1735：仓库共享状态变更留痕，detail 含 scene_id/repo_key/pinned）
     "im_installation_change",       # IM 渠道安装变更（凭证保存/解绑/引擎启停/卡片配置；detail 只记动作与标识，不含 secret）
     "org_repo_bind",                # 组织关联托管仓库
+    "org_repo_branch_set",          # 组织关联仓库分析分支变更（含首次关联/重绑/独立切换端点）
     "org_repo_map_analyze",         # 组织仓库地图：单仓分析
     "org_repo_map_analyze_all",     # 组织仓库地图：全量分析
     "org_repo_map_sync",            # 组织仓库地图：显式同步汇总文档到 grape-org

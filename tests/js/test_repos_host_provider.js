@@ -27,9 +27,9 @@ check('前缀推导品牌图标与名称', function () {
 });
 
 check('外链域名按前缀拼', function () {
-  assert.ok(/const HOSTS = \{ gitcode: 'gitcode\.com', github: 'github\.com', gitee: 'gitee\.com', gitlab: 'gitlab\.com' \}/.test(VIEW),
-    '应按 provider 映射域名（github/gitcode/gitee/gitlab）');
-  assert.ok(/HOSTS\[prov\] \|\| HOSTS\.gitcode/.test(VIEW), '未知 provider 应回落 gitcode 域名');
+  assert.ok(/window\.platformHost\(prov\)/.test(VIEW),
+    '外链域名应走统一 platformHost(provider)');
+  assert.ok(/\|\| 'gitcode\.com'/.test(VIEW), '未知 provider 应回落 gitcode 域名');
 });
 
 check('筛选按前缀严格匹配（非 includes）', function () {

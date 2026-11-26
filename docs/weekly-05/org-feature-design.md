@@ -1398,7 +1398,7 @@ def create_user(username: str, password: str, created_by: int = 0) -> dict | Non
 | I-05 | Skill 隔离 | 组织 A 的技能列表不含组织 B 的 user/repo scope 技能 | skill 查询加 org_id 过滤 | ⬜ |
 | I-06 | 官方资源不受隔离 | scope='official' 的 Skill 在任何组织中可见 | org_id=0 不加组织过滤 | ⬜ |
 | I-07 | 事件入库填充 | Webhook 触发新事件后，events.org_id 正确填充 | 查 managed_repos.org_id 并写入 | ✅ |
-| I-08 | 创建仓库绑定 org | 托管新仓库时 managed_repos.org_id 填充当前组织 | 写入时带 org_id | ⬜ |
+| I-08 | 创建仓库绑定 org | 组织 provisioning / 模板创建托管新仓库时 managed_repos.org_id 填充当前组织；仓库大厅托管默认未归属 | 显式组织路径写入时带 org_id；大厅托管 org_id=''，需管理员手动关联 | ✅ |
 | I-09 | 跨组织伪造 X-Org-ID | 用户伪造其他组织的 X-Org-ID | 403（resolve_org_context 校验成员关系） | ✅ |
 
 #### 7.2.5 前端 UI 验证

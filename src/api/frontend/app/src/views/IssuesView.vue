@@ -2237,11 +2237,14 @@ function openDispatchRepo(t) {
   const parts = fullName.split('/')
   if (parts.length < 2) return
   const tk = currentDetailTask() || {}
-  const orgId = String(
-    (tk && tk.org_id) ||
-      localStorage.getItem('current_org_id') ||
-      ''
-  ).trim()
+  let orgId = String((tk && tk.org_id) || '').trim()
+  if (!orgId) {
+    try {
+      orgId = String(localStorage.getItem('current_org_id') || '').trim()
+    } catch (e) {
+      orgId = ''
+    }
+  }
   try {
     // 关联仓库跳转必须保留当前组织上下文，不能落回个人空间。
     if (orgId) localStorage.setItem('current_org_id', orgId)

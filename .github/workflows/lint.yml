@@ -27,6 +27,13 @@ jobs:
           pip install -e ".[all,dev]"
       - name: make lint (import / F821 / duplicate-defs / F811 / async-blocking)
         run: make lint
+      - name: Organization frontend source-level regression (tests/js)
+        # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
+        # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
+        run: |
+          node tests/js/test_org_dispatch_ui_guards.js
+          node tests/js/test_org_repo_branch_picker.js
+          node tests/js/test_org_scope_repo_dropdown.js
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。

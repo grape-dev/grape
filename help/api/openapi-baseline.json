@@ -11717,6 +11717,38 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/engines/meta": {
+      "get": {
+        "tags": [
+          "engines"
+        ],
+        "summary": "Get engine metadata",
+        "description": "Read-only engine metadata derived from engine descriptors (canonical/aliases/protocol/display/probe). New engines ship one descriptor JSON and appear here automatically.",
+        "operationId": "engines_meta",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/plugins": {
       "get": {
         "tags": [
@@ -14305,6 +14337,185 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/skills/by-id/{skill_id}/convert": {
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Convert skill scope in place (user ↔ repo)",
+        "description": "Issue #3976: moves a skill between personal(user) and repo scope in place, keeping the skill id, version history, scene references and likes. official skills are read-only.",
+        "operationId": "skills_convert_scope",
+        "parameters": [
+          {
+            "name": "skill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Skill Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConvertScopeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/skills/by-id/{skill_id}/content": {
+      "put": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Save personal skill SKILL.md without bumping version",
+        "description": "Issue #3976: replaces the SKILL.md inside a personal skill package in place. Refreshes content_hash/updated_at but does NOT write a version row. official/repo skills are read-only.",
+        "operationId": "skills_save_content",
+        "parameters": [
+          {
+            "name": "skill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Skill Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkillContentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/skills/by-id/{skill_id}/ai-fill": {
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Suggest skill metadata from SKILL.md via platform LLM",
+        "description": "Issue #3976: reads the skill's SKILL.md and asks the platform LLM to suggest summary/description/five intro slots/tags. Returns suggestions only (nothing persisted). official skills are read-only.",
+        "operationId": "skills_ai_fill",
+        "parameters": [
+          {
+            "name": "skill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Skill Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/skills/{skill_id}/sub": {
       "get": {
         "tags": [
@@ -16506,7 +16717,7 @@
           "scenes"
         ],
         "summary": "Get scene detail",
-        "description": "Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758: each node additionally exposes resolvable (bool) and scope_check{ok,skill,actual_scope,expected_scope,reason}; resolvable=false means the node skill conflicts with the repo scene scope under the single judge (scene_skill_scope.evaluate): a user-scope skill is rejected even when explicitly bound by an active skill_id or owned by the caller, and an invalid/inactive skill_id falls back to name resolution. Re-bind the node to a repo/official skill before dispatch.",
+        "description": "Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758: each node additionally exposes resolvable (bool) and scope_check{ok,skill,actual_scope,expected_scope,reason}; resolvable=false means the node skill conflicts with the repo scene scope under the single judge (scene_skill_scope.evaluate): a user-scope skill is rejected even when explicitly bound by an active skill_id or owned by the caller, and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.",
         "operationId": "scenes_detail",
         "parameters": [
           {
@@ -17737,7 +17948,7 @@
           "issues"
         ],
         "summary": "Query issue status (polling)",
-        "description": "Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand.",
+        "description": "Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand.",
         "operationId": "issues_status_get",
         "parameters": [
           {
@@ -18527,7 +18738,7 @@
           "issues"
         ],
         "summary": "Agent declares issue pending_review (阶段审核点)",
-        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 必须是纯数字内部 id（Issue #2695：空/非数字在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。",
+        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 必须是纯数字内部 id（Issue #2695：空/非数字在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。",
         "operationId": "issues_pending-review",
         "parameters": [
           {
@@ -25244,6 +25455,78 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/orgs/{org_id}/repos/{repo_key}/branch": {
+      "put": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Update linked repository analysis branch",
+        "description": "切换已关联仓库的分析分支；分支变化时触发该仓库的 AI 重新分析。",
+        "operationId": "org_repos_branch_update",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          },
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoBranchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/orgs/{org_id}/repos/{repo_key}/transfer": {
       "post": {
         "tags": [
@@ -30543,6 +30826,11 @@
             "type": "string",
             "title": "Full Name",
             "default": ""
+          },
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "default": ""
           }
         },
         "type": "object",
@@ -30557,6 +30845,14 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "branches": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Branches",
+            "default": {}
           }
         },
         "type": "object",
@@ -31313,6 +31609,24 @@
           "message"
         ],
         "title": "ConversationMessage"
+      },
+      "ConvertScopeRequest": {
+        "properties": {
+          "target_scope": {
+            "type": "string",
+            "title": "Target Scope"
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "target_scope"
+        ],
+        "title": "ConvertScopeRequest"
       },
       "ConvertSkillRequest": {
         "properties": {
@@ -32676,6 +32990,28 @@
             "title": "Acp Resume Skipped Total",
             "default": 0
           },
+          "tmp_janitor_removed_items_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Janitor Removed Items Total"
+          },
+          "tmp_janitor_removed_bytes_total": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Janitor Removed Bytes Total"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -32806,6 +33142,28 @@
             "type": "integer",
             "title": "Acp Resume Skipped Total",
             "default": 0
+          },
+          "tmp_janitor_removed_items_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Janitor Removed Items Total"
+          },
+          "tmp_janitor_removed_bytes_total": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Janitor Removed Bytes Total"
           },
           "log_lines": {
             "items": {
@@ -33931,6 +34289,17 @@
         ],
         "title": "RepoAction"
       },
+      "RepoBranchBody": {
+        "properties": {
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "RepoBranchBody"
+      },
       "RepoConnectionBody": {
         "properties": {
           "token": {
@@ -34648,6 +35017,19 @@
         ],
         "title": "SetPasswordBody"
       },
+      "SkillContentRequest": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "title": "SkillContentRequest"
+      },
       "SloCreateBody": {
         "properties": {
           "name": {
@@ -35138,9 +35520,20 @@
             "default": ""
           },
           "description": {
-            "type": "string",
-            "title": "Description",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "clear_description": {
+            "type": "boolean",
+            "title": "Clear Description",
+            "default": false
           },
           "avatar_url": {
             "type": "string",
@@ -35148,19 +35541,37 @@
             "default": ""
           },
           "max_members": {
-            "type": "integer",
-            "title": "Max Members",
-            "default": 0
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Members"
           },
           "max_workers": {
-            "type": "integer",
-            "title": "Max Workers",
-            "default": 0
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Workers"
           },
           "max_repos": {
-            "type": "integer",
-            "title": "Max Repos",
-            "default": 0
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Repos"
           }
         },
         "type": "object",
@@ -36256,7 +36667,11 @@
   "x-changelog": {
     "version": "2.3.0a1",
     "added": [
-      "/api/repos/{owner}/{repo_name}/bot-token"
+      "/api/engines/meta",
+      "/api/orgs/{org_id}/repos/{repo_key}/branch",
+      "/api/skills/by-id/{skill_id}/ai-fill",
+      "/api/skills/by-id/{skill_id}/content",
+      "/api/skills/by-id/{skill_id}/convert"
     ],
     "removed": [],
     "deprecated": [
@@ -36264,7 +36679,7 @@
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 403,
+  "x-endpoint-count": 408,
   "x-groups": [
     "a2a",
     "agents",
@@ -36273,6 +36688,7 @@
     "chat",
     "dashboard",
     "devstage",
+    "engines",
     "events",
     "feedback",
     "feishu",
@@ -36299,8 +36715,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "c275ccd3d",
-  "x-generated-at": "2026-11-25T05:19:52.363678+00:00",
-  "change_reason": "merge origin/arch-weekly-11 into PR #2157: +1 endpoint from the baseline branch (premerge 402 + base 1), groups unchanged",
-  "updated_at": "2026-11-25T05:19:52.366968+00:00"
+  "x-source-commit": "4aac76de8",
+  "x-generated-at": "2026-11-26T10:17:49.647675+00:00",
+  "change_reason": "add organization repository analysis branch selection fields and branch update endpoint",
+  "updated_at": "2026-11-26T10:17:49.650727+00:00"
 }

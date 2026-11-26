@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.0a1",
-  "endpoint_count": 403,
-  "min_endpoint_count": 362,
+  "endpoint_count": 408,
+  "min_endpoint_count": 367,
   "groups": [
     "a2a",
     "agents",
@@ -10,6 +10,7 @@
     "chat",
     "dashboard",
     "devstage",
+    "engines",
     "events",
     "feedback",
     "feishu",
@@ -36,6 +37,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "merge origin/arch-weekly-11 into PR #2157: +1 endpoint from the baseline branch (premerge 402 + base 1), groups unchanged",
-  "source_commit": "c275ccd3d"
+  "change_reason": "add organization repository analysis branch selection fields and branch update endpoint",
+  "source_commit": "4aac76de8"
 }

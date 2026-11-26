@@ -66,6 +66,29 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
     ).start()
 
 
+def _audit_branch_set(org_id: str, repo_key: str, user: dict, old_branch: str,
+                      new_branch: str, source: str) -> None:
+    """分析分支写入审计：谁在何时把哪个仓库的分析分支改成了什么。"""
+    log_audit(
+        "org_repo_branch_set",
+        user_id=user["id"],
+        operator_id=user["id"],
+        detail={
+            "org_id": org_id,
+            "repo_key": repo_key,
+            "old_branch": str(old_branch or ""),
+            "analysis_branch": str(new_branch or ""),
+            "source": source,
+        },
+    )
+
+
+def _refresh_after_branch_change(org_id: str, repo_key: str, user: dict) -> None:
+    """分支变化后的下游刷新：组织知识上下文 + 仓库地图重新分析。"""
+    _schedule_context_sync(org_id)
+    _schedule_repo_map_analysis(org_id, repo_key, user["id"])
+
+
 def _schedule_context_sync(org_id: str) -> None:
     try:
         from src.domains.mgmt.org_context_repo import schedule_sync
@@ -204,6 +227,15 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     return {"repos": out, "org_repo_key": org_repo_key}
 
 
+_BRANCH_LIST_MAX_PAGES = 20
+
+
+class _BranchNameList(list):
+    """分支名列表；truncated=True 表示上游分页被截断，列表可能不完整。"""
+
+    truncated = False
+
+
 def _repo_branch_names(repo_key: str) -> list[str]:
     """读取仓库分支名（关联时的默认分支选择/校验）。"""
     provider, owner, name = parse_repo_key(repo_key)
@@ -217,26 +249,44 @@ def _repo_branch_names(repo_key: str) -> list[str]:
         raise _error(503, "BRANCH_LIST_FAILED", "无法查询仓库分支：缺少仓库凭据")
     try:
         branches = VcsApiClient(provider, token, owner, name).list_branches(
-            with_truncation=True)
-        if isinstance(branches, tuple):
-            branches, _truncated = branches
+            max_pages=_BRANCH_LIST_MAX_PAGES, with_truncation=True)
     except Exception as exc:  # noqa: BLE001 - 统一转可读 502
-        raise _error(502, "BRANCH_LIST_FAILED", f"查询仓库分支失败：{exc}") from exc
-    names = []
+        log.warning(f"org_repos: list branches failed repo={repo_key}: {exc}")
+        raise _error(502, "BRANCH_LIST_FAILED", "查询仓库分支失败，请稍后重试") from exc
+    truncated = False
+    if isinstance(branches, tuple):
+        branches, truncated = branches
+    names = _BranchNameList()
     for item in branches or []:
         if isinstance(item, str):
             names.append(item)
         elif isinstance(item, dict):
             names.append(str(item.get("name") or ""))
-    return [n for n in names if n]
+    result = _BranchNameList(n for n in names if n)
+    result.truncated = bool(truncated)
+    return result
 
 
 def _resolve_analysis_branch(repo_key: str, requested: str = "") -> str:
-    """选定分析分支：显式值必须存在；否则 main → dev；都没有必须由用户选择。"""
+    """选定分析分支：显式值必须存在；否则 main → dev；都没有必须由用户选择。
+
+    truncated=True 时列表可能不完整：不能把「没翻到」当成「分支不存在」，
+    返回 BRANCH_LIST_TRUNCATED 让调用方重试/改用手动已知分支（#3758）。
+    """
     branches = _repo_branch_names(repo_key)
+    truncated = bool(getattr(branches, "truncated", False))
     requested = str(requested or "").strip()
     if requested:
         if requested not in branches:
+            if truncated:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "error_code": "BRANCH_LIST_TRUNCATED",
+                    "message": (f"分支列表不完整（超过分页上限），无法确认 "
+                                f"'{requested}' 是否存在；请重试"),
+                    "branches": branches,
+                    "branches_truncated": True,
+                })
             raise HTTPException(status_code=400, detail={
                 "code": 400,
                 "error_code": "INVALID_BRANCH",
@@ -248,6 +298,14 @@ def _resolve_analysis_branch(repo_key: str, requested: str = "") -> str:
         return "main"
     if "dev" in branches:
         return "dev"
+    if truncated:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "BRANCH_LIST_TRUNCATED",
+            "message": "分支列表不完整（超过分页上限），无法确认默认分支；请重试或指定已知分支",
+            "branches": branches,
+            "branches_truncated": True,
+        })
     raise HTTPException(status_code=400, detail={
         "code": 400,
         "error_code": "BRANCH_REQUIRED",
@@ -267,8 +325,13 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     current_org = str(row.get("org_id") or "")
     if current_org == org_id:
         if branch:
+            old_branch = str(row.get("analysis_branch") or "")
             resolved = _resolve_analysis_branch(repo_key, branch)
             set_managed_repo_analysis_branch(repo_key, org_id, resolved)
+            if resolved != old_branch:
+                _audit_branch_set(org_id, repo_key, user, old_branch, resolved,
+                                  source="bind_existing")
+                _refresh_after_branch_change(org_id, repo_key, user)
             row = get_managed_repo_binding(repo_key) or row
         return _repo_payload(row)
     allowed_source_org_id = ""
@@ -289,7 +352,12 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     )
     if bind_result == "already_bound":
         if resolved_branch:
+            old_branch = str(row.get("analysis_branch") or "")
             set_managed_repo_analysis_branch(repo_key, org_id, resolved_branch)
+            if resolved_branch != old_branch:
+                _audit_branch_set(org_id, repo_key, user, old_branch, resolved_branch,
+                                  source="bind_already_bound")
+                _refresh_after_branch_change(org_id, repo_key, user)
         return _repo_payload(get_managed_repo_binding(repo_key) or row)
     if bind_result == "quota":
         raise _error(409, "ORG_REPO_QUOTA_EXCEEDED", "Organization repository quota exceeded")
@@ -306,7 +374,8 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
         "org_repo_bind",
         user_id=user["id"],
         operator_id=user["id"],
-        detail={"org_id": org_id, "repo_key": repo_key},
+        detail={"org_id": org_id, "repo_key": repo_key,
+                "analysis_branch": resolved_branch},
     )
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
@@ -383,24 +452,13 @@ def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
             "changed": False, "analysis_triggered": False,
         }
     set_managed_repo_analysis_branch(repo_key, org_id, resolved)
-    from src.domains.mgmt import org_analysis
-
-    result = org_analysis.request_repo_analysis(
-        org_id, repo_key, trigger="branch_change", actor_id=user["id"])
-    log_audit(
-        "org_repo_branch_update",
-        user_id=user["id"], operator_id=user["id"],
-        detail={
-            "org_id": org_id, "repo_key": repo_key,
-            "old_branch": old_branch, "new_branch": resolved,
-            "analysis_ok": bool(result.get("ok")),
-            "analysis_reason": str(result.get("reason") or ""),
-        },
-    )
+    _audit_branch_set(org_id, repo_key, user, old_branch, resolved,
+                      source="branch_endpoint")
+    _refresh_after_branch_change(org_id, repo_key, user)
     return {
         "ok": True, "repo_key": repo_key, "analysis_branch": resolved,
-        "changed": True, "analysis_triggered": bool(result.get("ok")),
-        "analysis": result,
+        "changed": True, "analysis_triggered": True,
+        "analysis": {"scheduled": True, "trigger": "branch_change"},
     }
 
 
