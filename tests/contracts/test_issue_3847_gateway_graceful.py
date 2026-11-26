@@ -666,7 +666,7 @@ def _install_prefix(tmp_path, backend_port=None, listen_port=None):
     (prefix / "logs").mkdir()
     backend_port = backend_port or _free_port()
     listen_port = listen_port or _free_port()
-    conf = _rewrite_for_test(_read("deploy/nginx-grape-compose.conf"), backend_port, listen_port)
+    conf = _rewrite_for_test(_read("deploy/nginx-grape-compose.conf"), backend_port, listen_port, prefix / "logs")
     confd.joinpath("grape.conf").write_text(conf, encoding="utf-8")
     (prefix / "nginx.conf").write_text(
         "worker_processes 1;\n"
@@ -766,10 +766,18 @@ def _free_port():
         s.close()
 
 
-def _rewrite_for_test(conf, backend_port, listen_port):
-    """把模板改写成可在测试环境启动的等价配置（仅地址/端口/TLS 差异）。"""
+def _rewrite_for_test(conf, backend_port, listen_port, log_dir=None):
+    """把模板改写成可在测试环境启动的等价配置（仅地址/端口/TLS/日志路径差异）。"""
     conf = re.sub(r"^(\s*)listen\s+\d+(\s+ssl)?;", rf"\1listen {listen_port};", conf, flags=re.M)
     conf = re.sub(r"^([ \t]*server[ \t]+)\S+([ \t]+[^;\n]*)?;", rf"\g<1>127.0.0.1:{backend_port}\g<2>;", conf, flags=re.M)
+    if log_dir and os.path.isdir(log_dir):
+        # Issue #4181：扫描拦截记录写 /var/log/nginx/scanner.log，该目录仅 root 可写；
+        # 沙箱里 `nginx -t` 会因 open() 失败而 [emerg]。测试把它重定向到本 prefix 的
+        # logs/，测的仍是同一行配置的语法与行为（与 Issue #4181 自己的契约测试同口径）。
+        conf = conf.replace(
+            "access_log /var/log/nginx/scanner.log;",
+            f"access_log {log_dir}/scanner.log;",
+        )
     return conf
 
 
@@ -833,7 +841,7 @@ def nginx_runtime(tmp_path, upstream):
     confd.mkdir(parents=True)
     (prefix / "logs").mkdir()
     listen_port = _free_port()
-    conf = _rewrite_for_test(_read("deploy/nginx-grape.conf"), upstream.server_address[1], listen_port)
+    conf = _rewrite_for_test(_read("deploy/nginx-grape.conf"), upstream.server_address[1], listen_port, prefix / "logs")
     confd.joinpath("grape.conf").write_text(conf, encoding="utf-8")
     for inc in (RETRY_INC, KEEPALIVE_INC):
         confd.joinpath(os.path.basename(inc)).write_text(_read(inc), encoding="utf-8")
@@ -922,7 +930,7 @@ def test_nginx_retries_502_on_second_peer(tmp_path, upstream):
     confd.mkdir(parents=True)
     (prefix / "logs").mkdir()
     listen_port = _free_port()
-    conf = _rewrite_for_test(_read("deploy/nginx-grape.conf"), upstream.server_address[1], listen_port)
+    conf = _rewrite_for_test(_read("deploy/nginx-grape.conf"), upstream.server_address[1], listen_port, prefix / "logs")
     confd.joinpath("grape.conf").write_text(conf, encoding="utf-8")
     for inc in (RETRY_INC, KEEPALIVE_INC):
         confd.joinpath(os.path.basename(inc)).write_text(_read(inc), encoding="utf-8")
@@ -964,7 +972,7 @@ def test_nginx_config_syntax(tmp_path, tpl):
     confd = prefix / "conf.d"
     confd.mkdir(parents=True)
     (prefix / "logs").mkdir()
-    conf = _rewrite_for_test(_read(tpl), _free_port(), _free_port())
+    conf = _rewrite_for_test(_read(tpl), _free_port(), _free_port(), prefix / "logs")
     confd.joinpath("grape.conf").write_text(conf, encoding="utf-8")
     for inc in (RETRY_INC, KEEPALIVE_INC):
         confd.joinpath(os.path.basename(inc)).write_text(_read(inc), encoding="utf-8")

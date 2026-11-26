@@ -395,7 +395,11 @@ class TestAlertsRules:
         alloy = open(os.path.join(os.path.dirname(__file__), "..", "..",
                                   "deploy", "alloy-config.alloy"), encoding="utf-8").read()
         assert 'name        = "nginx_upstream_requests_total"' in alloy
-        assert 'values = { status = "", path = "" }' in alloy
+        # Issue #4181 把 status/path 入 label 拆成两段 stage（status 先入以支撑按状态码
+        # 聚合计数，path 延后入以压住探测长尾的序列基数），故按语义校验两个 label 都被
+        # 采集，而不是匹配某段具体文本。
+        assert 'values = { status = "" }' in alloy
+        assert 'values = { path = "" }' in alloy
         collector = alloy.split('name        = "nginx_upstream_requests_total"', 1)[0]
         selector = collector.rsplit("stage.match", 1)[1]
         assert "plugins/agent" in selector, (
