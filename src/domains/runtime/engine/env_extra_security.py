@@ -125,8 +125,18 @@ def encrypt_env_extra(env: dict) -> str:
 
 # ---------- M1-c（#3770）：明文行自愈 / 节流告警 / 计数 ----------
 
+def _env_positive_int(name: str, default: int) -> int:
+    """读正整数环境变量，非法/非正回退默认。"""
+    try:
+        v = int(float(os.environ.get(name, "") or default))
+    except (TypeError, ValueError):
+        return default
+    return v if v > 0 else default
+
+
 # 告警节流窗口（秒）：同一 (host, 行类型) 每进程每小时最多 1 条 WARNING（#3770）
-PLAINTEXT_ALERT_INTERVAL_SEC = 3600
+PLAINTEXT_ALERT_INTERVAL_SEC = _env_positive_int(
+    "GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_INTERVAL_S", 3600)
 
 # 明文行处理策略：
 # - "heal"：就地自愈（需要行 id + runtime 库）；失败退化为报告；
@@ -142,10 +152,12 @@ _plaintext_alert_lock = threading.Lock()
 
 # 节流表上界（进程级）：长跑进程按明文行数会无界增长，故插入时先淘汰窗口外 key，
 # 仍超上界再按最旧时间戳淘汰（LRU 上界）。
-PLAINTEXT_ALERT_MAX_KEYS = 4096
+PLAINTEXT_ALERT_MAX_KEYS = _env_positive_int(
+    "GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_MAX_KEYS", 4096)
 # 每 (host, 行类型) 每窗口的告警总量上限——行级粒度把「1 条/小时」放大为 N 条/小时，
 # 保留一条聚合总量上限，避免整表明文时刷屏。
-PLAINTEXT_ALERT_MAX_PER_HOST_KIND = 20
+PLAINTEXT_ALERT_MAX_PER_HOST_KIND = _env_positive_int(
+    "GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_MAX_PER_HOST_KIND", 20)
 
 _plaintext_alert_budget: dict = {}   # (host, kind) → [窗口内已发出告警的时间戳]
 

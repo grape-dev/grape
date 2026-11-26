@@ -193,7 +193,7 @@ _ALLOW_CROSS_ISSUE_DESC = (
     "pre-release consistency guard. When true the guard re-authorizes instead of "
     "bypassing: the session token must belong to this repository and the target Issue "
     "must exist here (probe failure is fail-closed), and the allowed write is recorded "
-    "in grape_release_guard_cross_issue_audit. Does not change body-anchor semantics for "
+    "in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for "
     "other issues beyond opting out for this request."
 )
 
@@ -551,7 +551,11 @@ router.dependencies.append(Depends(_canonical_repo_path))
 _REPO_404_BREAKER_THRESHOLD = max(1, int(os.environ.get("GRAPE_REPO_404_BREAKER_THRESHOLD", "3")))
 _REPO_404_BREAKER_WINDOW_S = float(os.environ.get("GRAPE_REPO_404_BREAKER_WINDOW_S", "60"))
 _REPO_404_BREAKER_COOLDOWN_S = float(os.environ.get("GRAPE_REPO_404_BREAKER_COOLDOWN_S", "30"))
+# 防状态表无界增长：条目数超上界时清理窗口外且未熔断的陈旧条目（默认 4096）。
+_REPO_404_STATE_MAX = max(1, int(os.environ.get("GRAPE_REPO_404_STATE_MAX", "4096")))
 _repo_404_state: dict = {}
+# bot 账号名单进程内缓存 TTL（秒，默认 60）。
+_REPO_BOT_NAMES_CACHE_TTL_S = float(os.environ.get("GRAPE_REPO_BOT_NAMES_CACHE_TTL_S", "60"))
 _bot_names_cache = {"ts": 0.0, "provider": "", "names": []}
 
 
@@ -579,7 +583,7 @@ def _bot_account_usernames(provider: str) -> list:
     """bot 账号名单（Issue #4087 REPO_OWNER_IS_BOT 判据，60s 进程内缓存）。"""
     now = time.monotonic()
     if (_bot_names_cache["provider"] == provider
-            and now - _bot_names_cache["ts"] <= 60):
+            and now - _bot_names_cache["ts"] <= _REPO_BOT_NAMES_CACHE_TTL_S):
         return _bot_names_cache["names"]
     try:
         # PR #2186 复审 Optional：域间调用走公共门面（src.domains.mgmt.public 已薄转发
@@ -627,7 +631,7 @@ def _repo_404_note(ident: str, upstream_url: str) -> None:
             f"repo={ident} hits={len(st['hits'])} window={_REPO_404_BREAKER_WINDOW_S:.0f}s "
             f"cooldown={_REPO_404_BREAKER_COOLDOWN_S:.0f}s upstream={upstream_url}")
     # 防状态表无界增长：清理窗口外且未熔断的陈旧条目。
-    if len(_repo_404_state) > 4096:
+    if len(_repo_404_state) > _REPO_404_STATE_MAX:
         for _k in [k for k, v in _repo_404_state.items()
                    if v.get("open_until", 0.0) <= now]:
             _repo_404_state.pop(_k, None)

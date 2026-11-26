@@ -34,7 +34,18 @@ BLOCKED_TOTAL_METRIC = "grape_release_guard_blocked_total"
 # 突增告警：默认 15 分钟窗口内 >20 次（Issue #4446 spec 口径），夹到 1..100000 防误配
 ALERT_THRESHOLD_ENV = "GRAPE_RELEASE_GUARD_ALERT_THRESHOLD"
 DEFAULT_ALERT_THRESHOLD = 20
-DEFAULT_WINDOW_SECONDS = 900
+
+
+def _env_window_seconds() -> float:
+    """告警滑动窗口秒（`GRAPE_RELEASE_GUARD_ALERT_WINDOW_S`，默认 900）。"""
+    try:
+        v = float(os.environ.get("GRAPE_RELEASE_GUARD_ALERT_WINDOW_S", "900") or 900)
+        return v if v > 0 else 900.0
+    except (TypeError, ValueError):
+        return 900.0
+
+
+DEFAULT_WINDOW_SECONDS = _env_window_seconds()
 _MAX_THRESHOLD = 100000
 
 _ALERT_LOG_TAG = "RELEASE_GUARD_ALERT"

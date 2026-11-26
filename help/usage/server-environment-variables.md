@@ -168,7 +168,44 @@
 
 ---
 
-## 十二、常见组合
+## 十二、可调阈值（超时 / 熔断 / TTL / 告警）
+
+> 均为进程级可调阈值，缺省值即当前代码默认；用于线上超时/熔断/TTL/告警调参的复核。
+
+| 环境变量 | 作用 | 默认 | 出处 |
+|----------|------|------|------|
+| `GRAPE_EVENT_SHUTDOWN_GRACE_S` | 事件服务（uvicorn）优雅停机宽限秒：长阻塞退出前留给收尾的时间 | `15` | `apps/runtime/webhook/main.py` |
+| `GRAPE_REPO_404_BREAKER_THRESHOLD` | 仓库身份 404 短熔断：窗口内命中次数阈值，达到即开熔断 | `3` | `api/git_repo_api.py` |
+| `GRAPE_REPO_404_BREAKER_WINDOW_S` | 仓库身份 404 短熔断：统计窗口秒 | `60` | `api/git_repo_api.py` |
+| `GRAPE_REPO_404_BREAKER_COOLDOWN_S` | 仓库身份 404 短熔断：开后冷却秒（冷却期内直接 404 不打上游） | `30` | `api/git_repo_api.py` |
+| `GRAPE_REPO_404_STATE_MAX` | 仓库身份 404 状态表条目上界，超限清理窗口外且未熔断条目（防无界增长） | `4096` | `api/git_repo_api.py` |
+| `GRAPE_REPO_BOT_NAMES_CACHE_TTL_S` | bot 账号名单进程内缓存 TTL（秒） | `60` | `api/git_repo_api.py` |
+| `GRAPE_RELEASE_GUARD_ALERT_THRESHOLD` | 发布前一致性拦截突增告警阈值（窗口内拦截次数） | `20` | `kernel/release_guard_metrics.py` |
+| `GRAPE_RELEASE_GUARD_ALERT_WINDOW_S` | 发布前一致性拦截突增告警滑动窗口秒 | `900` | `kernel/release_guard_metrics.py` |
+| `QUEUE_STARVED_GATE` | 排队饿死派发前置闸门开关（`0/false/off/no` 关闭） | `true` | `runtime/engine/queue_starve.py` |
+| `QUEUE_STARVED_SWEEP` | 排队龄期扫描开关（`0/false/off/no` 关闭） | `true` | `runtime/engine/queue_starve.py` |
+| `QUEUE_STARVED_WARN_SECONDS` | 排队饿死软阈值秒：超龄只告警不改变任务状态 | `1800` | `runtime/engine/queue_starve.py` |
+| `QUEUE_STARVED_CANCEL_SECONDS` | 排队饿死硬阈值秒：超龄自动取消任务（不低于软阈值） | `3600` | `runtime/engine/queue_starve.py` |
+| `QUEUE_STARVED_MIN_AGE_SECONDS` | 排队龄期扫描下限秒：刚入队任务不参与扫描 | `120` | `runtime/engine/queue_starve.py` |
+| `GRAPE_NODE_TMP_STALE_SECONDS` | 节点 /tmp 指标时效窗秒：超窗 host 序列置 stale 并归零 | `3600` | `insight/observability/tmp_usage.py` |
+| `GRAPE_EVENT_AGENT_LOGS_BATCH` | events.agent_logs 拆条迁移单批行数 | `100` | `runtime/migrations/event_agent_logs.py` |
+| `GRAPE_BASELINE_ESCALATE_THRESHOLD` | 同 Issue 连续同因失败升级人工的阈值 | `2` | `runtime/engine/service.py` |
+| `GRAPE_BASELINE_PRECHECK_BEHIND_THRESHOLD` | 派发前基线预检的 behind 提交数阈值 | `50` | `runtime/engine/repogit.py` |
+| `GRAPE_CONTRACT_DUMP_RETRY_ATTEMPTS` | 契约 dump 后台重试上限 | `3` | `api/server_tasks.py` |
+| `GRAPE_CONTRACT_DUMP_RETRY_DELAY_SECONDS` | 契约 dump 重试间隔秒 | `20` | `api/server_tasks.py` |
+| `DEDUP_RETRY_BACKOFF_SEC` | 去重探针降级前退避重试间隔秒（`≤0` 关闭重试） | `1.0` | `runtime/issues_center.py` |
+| `DEDUP_RECHECK_DELAY_SEC` | 降级建单后后台补查重延迟秒 | `30` | `runtime/issues_center.py` |
+| `RUNTIME_CRED_REJECT_ALARM_THRESHOLD` | 运行时凭据拒绝告警阈值（窗口内拒绝组合数） | `5` | `runtime/routes/runtime.py` |
+| `RUNTIME_CRED_REJECT_MAX_KEYS` | 凭据拒绝计数表条目上界（防无界增长） | `2048` | `runtime/routes/runtime.py` |
+| `RUNTIME_CRED_REJECT_MAX_SERIES` | 凭据拒绝指标序列上界 | `500` | `runtime/routes/runtime.py` |
+| `RUNTIME_CRED_REJECT_ALARM_WINDOW` | 凭据拒绝告警滑动窗口秒 | `600` | `runtime/routes/runtime.py` |
+| `GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_INTERVAL_S` | env_extra 明文行告警节流窗口秒（同一 host/行类型每窗口最多 1 条） | `3600` | `runtime/engine/env_extra_security.py` |
+| `GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_MAX_KEYS` | env_extra 明文告警节流表条目上界（LRU 淘汰） | `4096` | `runtime/engine/env_extra_security.py` |
+| `GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_MAX_PER_HOST_KIND` | env_extra 每 (host, 行类型) 每窗口告警总量上限 | `20` | `runtime/engine/env_extra_security.py` |
+
+---
+
+## 十三、常见组合
 
 | 部署形态 | 需关注变量 |
 |----------|------------|
