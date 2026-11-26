@@ -17,6 +17,7 @@ PR #2077 复审的两项 Required 以「切片 8/9」续做。
 | 10 | F811 棘轮 + CI 入口（复审 Optional） | `check_f811.py` 基线 68 → rc=1（负向验证） | `scripts/check_f811.py` + `configs/f811_baseline.json` + `.github/workflows/lint.yml` | ✅ |
 | 11 | 经验沉淀（复审 Optional） | — | `docs/issue-4158/{spec,plan,task}.md` | ✅ |
 | 12 | 缺 ruff 假绿收紧（PR #2077 合入后 DevOps 复核） | `test_rc1_empty_stdout_is_not_zero_hits` / `test_missing_ruff_fails_loud` → 旧实现 rc=0 假绿 | `check_f811._ruff_available()` 前置实查 + `rc ∈ (0,1)` 空 stdout/非 JSON 一律 `RuntimeError` | ✅ |
+| 13 | 回归套件接入 CI（PR #2202 复审 Required） | `.github/workflows/lint.yml` 无该套件入口 → 假绿路径 CI 零覆盖 | `lint.yml` 新增 `pytest -q tests/scripts/test_check_f811_gate.py` step（与 #4203/#4248/#3923 同一判据） | ✅ |
 
 ## 验证命令（可复算）
 

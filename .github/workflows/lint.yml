@@ -153,6 +153,16 @@ jobs:
         # 同目录 conftest.py 的 autouse reset 随本 step 生效；与 PR 描述「测试」段同一命令。
         run: |
           python -m pytest -q tests/runtime/test_4347_auth_failure_budget.py
+      - name: F811 gate fail-loud regression (issue #4158 / #2077 / #2202)
+        # PR #2202 复审 Required：本单 17 例新增回归此前只在本地跑过；上面的
+        # `make lint` 装了 ruff，只走「ruff 在位」分支，缺 ruff（rc=1 + 空 stdout）
+        # 与输出非 JSON 的假绿路径在 CI 里零覆盖——把 `collect()` 改回
+        # `json.loads(proc.stdout or "[]")` 也不会让 CI 变红。
+        # 与 PR 描述「测试」段同一组命令；缺 ruff 的失败语义由本 step 的用例锁住，
+        # 不依赖 CI 环境是否安装 ruff（两个分支都有断言）。
+        run: |
+          python -m pytest -q tests/scripts/test_check_f811_gate.py
+
       - name: GitHub workflow capability regression (issue #4301)
         # PR #2249 复审 Required：本单新增/改动的 4 个能力用例此前只在本地跑过，CI 里没有入口。
         # 合入后 scope 解析（三态）、绑定期预检与落键、spec 阶段阻断、模板未知态保留四族回归
