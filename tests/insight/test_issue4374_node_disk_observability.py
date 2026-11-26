@@ -75,6 +75,27 @@ def test_disappeared_runtime_zeroed(node_disk):
     assert 'grape_runtime_disk_avail_bytes{host="worker-a",runtime_id="9",stale="1"} 0.0' in body
 
 
+def test_disappeared_key_retired_from_known_set(node_disk):
+    """QA #2259 Optional：``_known_keys`` 只增不减 → 消失即归零一次并移出集合。
+
+    凭据吊销/删除后若仍留在集合里，每轮都会重写 4 gauge × 2 stale 变体，序列数随
+    时间单调增长；重新上报时由 ``update(current)`` 重新纳入，不丢序列。
+    """
+    nd, reg = node_disk
+    nd.collect_node_disk(rows=[_row()], now=time.time())
+    assert ("worker-a", 9) in nd._known_keys
+
+    nd.collect_node_disk(rows=[], now=time.time())
+    body = _latest(reg)
+    assert 'grape_runtime_disk_avail_bytes{host="worker-a",runtime_id="9",stale="1"} 0.0' in body
+    assert ("worker-a", 9) not in nd._known_keys, "消失的 key 归零后必须移出集合"
+
+    # 节点恢复上报：重新纳入并写回真实值（不受上一轮退休影响）
+    nd.collect_node_disk(rows=[_row(avail=2 * 1024 ** 3)], now=time.time())
+    assert ("worker-a", 9) in nd._known_keys
+    assert 'stale="0"' in _latest(reg)
+
+
 def test_max_used_percent_ignores_stale_and_none(node_disk):
     nd, _reg = node_disk
     assert nd.max_used_percent(rows=[], now=time.time()) is None

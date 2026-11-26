@@ -165,8 +165,15 @@ def collect_node_disk(rows=None, now: float | None = None) -> None:
             evaluated = evaluate_rows(_snapshot_rows() if rows is None else rows, now=now)
             current = {(r["host"], r["runtime_id"]): r for r in evaluated}
             _known_keys.update(current)
+            # QA #2259 Optional：_known_keys 原先只增不减——凭据吊销/删除后该 key 仍
+            # 每轮写 4 个 gauge × 2 个 stale 变体，序列数随时间单调增长。本轮消失的
+            # key 先按既有语义写一次 stale=1 归零（不保留旧值伪装健康），随后移出集合；
+            # 节点重新上报时由上面的 update 重新纳入，不丢序列。
+            retired: set = set()
             for key in list(_known_keys):
                 item = current.get(key)
+                if item is None:
+                    retired.add(key)
                 host, rid = key
                 for stale_variant in (0, 1):
                     if item is not None and item["stale"] == stale_variant:
@@ -185,6 +192,7 @@ def collect_node_disk(rows=None, now: float | None = None) -> None:
                         _set_series(_gauges["total"], host, rid, stale_variant, 0)
                         _set_series(_gauges["used_percent"], host, rid, stale_variant, 0)
                         _set_series(_gauges["inode_avail"], host, rid, stale_variant, 0)
+            _known_keys.difference_update(retired)
     except Exception:
         return
 
