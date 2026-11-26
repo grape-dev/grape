@@ -105,7 +105,7 @@ class TestSeedRule:
         assert rule["window_sec"] == 600, "10 分钟窗口（需求：稳定重试 8–9 次/10min 必须告警）"
         assert rule["severity"] == "warning"
         assert rule["level"] == "platform", "凭据拒绝无仓库上下文 → 平台级，不进用户面"
-        assert rule["seed_source"] == "GrapeRuntimeCredentialRejected"
+        assert rule["seed_source"] == "GrapeRuntimeCredentialRejectByReason"
 
     def test_seed_idempotent(self):
         from src.kernel.session_manager import db, db_lock

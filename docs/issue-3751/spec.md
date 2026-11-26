@@ -40,9 +40,9 @@
    拒绝停掉后指标归 0 → 已 firing 的事件转 `resolved`（维度存在期 30 分钟 > 统计窗口 10 分钟）；
    每规则每轮维度上限 200（按计数 top-N，超限折叠为一条稳定键 `dim:folded` 事件，折叠数记入正文），
    本轮未出现的开放维度做 `resolved` 兜底（滑出存在期 / 被折叠不再永久 firing）。
-4. **外层 Prometheus 信号**：计数器 `grape_runtime_credential_rejected_total{reason}`（只按
+4. **外层 Prometheus 信号**：计数器 `grape_runtime_credential_reject_by_reason_total{reason}`（只按
    `bad_prefix/not_found/inactive` 三维，**不**按指纹/IP 打标签，避免恶意随机 token 造成
-   基数爆炸），`deploy/alerts.yml` 新增 `GrapeRuntimeCredentialRejected`（10 分钟 > 5 次，与种子规则同口径）。
+   基数爆炸），`deploy/alerts.yml` 新增 `GrapeRuntimeCredentialRejectByReason`（10 分钟 > 5 次，与种子规则同口径）。
 
 ### Out of Scope
 - 不停旧主机进程、不清理镜像/配置中的明文 token、不删/吊销凭据（云账号与管理端权限操作）。
@@ -84,7 +84,7 @@
 | `src/domains/insight/public/__init__.py` | 对外暴露 `record_runtime_credential_reject` |
 | `src/domains/runtime/routes/runtime.py` | 两条鉴权 401 路径补日志字段 + 落拒绝事实 |
 | `src/domains/insight/observability/alerts.py` | 平台规则「每维一条事件」+ 指标 + 种子规则 |
-| `src/domains/insight/observability/__init__.py` | Prometheus 计数器 `grape_runtime_credential_rejected_total` |
-| `deploy/alerts.yml` | 新增 `GrapeRuntimeCredentialRejected` |
+| `src/domains/insight/observability/__init__.py` | Prometheus 计数器 `grape_runtime_credential_reject_by_reason_total` |
+| `deploy/alerts.yml` | 新增 `GrapeRuntimeCredentialRejectByReason` |
 | `src/api/main.py` / `src/api/server_tasks.py` | 留存清理挂点 |
 | `tests/insight/`、`tests/runtime/`、`tests/deploy/` | 新增用例 |

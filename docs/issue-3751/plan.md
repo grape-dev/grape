@@ -33,7 +33,7 @@ _auth_credential / _require_credential_ctx  (401)
         ├─ log.warning(...)  ← 同步、纯内存
         └─ insight.public.record_runtime_credential_reject(...)
                  │
-                 ├─ Counter grape_runtime_credential_rejected_total{reason}.inc()   (旁路)
+                 ├─ Counter grape_runtime_credential_reject_by_reason_total{reason}.inc()   (旁路)
                  └─ BoundedRowWriter.enqueue(row) → 有界队列(1024) → daemon 线程攒批(≤100) → executemany
 ```
 
@@ -68,7 +68,7 @@ _auth_credential / _require_credential_ctx  (401)
 ```
 name=runtime_credential_rejected_repeat  metric=runtime_credential_rejected
 level=platform  comparator=gt  threshold=5  window_sec=600  for_sec=0
-severity=warning  seed_source=GrapeRuntimeCredentialRejected
+severity=warning  seed_source=GrapeRuntimeCredentialRejectByReason
 ```
 
 `for_sec=0`：连续拒绝本身就是「持续重试」信号，10 分钟窗口已起到抑制抖动作用；
@@ -76,9 +76,9 @@ severity=warning  seed_source=GrapeRuntimeCredentialRejected
 
 ## 4. Prometheus / 运维面
 
-- `grape_runtime_credential_rejected_total{reason}`：三值枚举标签，无基数风险；
-- `deploy/alerts.yml` → `GrapeRuntimeCredentialRejected`：
-  `sum by (reason) (increase(grape_runtime_credential_rejected_total[10m])) > 5`，`for: 5m`，warning；
+- `grape_runtime_credential_reject_by_reason_total{reason}`：三值枚举标签，无基数风险；
+- `deploy/alerts.yml` → `GrapeRuntimeCredentialRejectByReason`：
+  `sum by (reason) (increase(grape_runtime_credential_reject_by_reason_total[10m])) > 5`，`for: 5m`，warning；
 - 留存：14 天，`maybe_cleanup()` 每小时最多一次，挂在 `main.py` / `server_tasks.py` 的 obs sample 循环。
 
 ## 5. 日志口径
@@ -102,7 +102,7 @@ runtime credential rejected: fp=sha256:xxxxxxxxxxxx ip=124.243.148.211 method=PO
 | `tests/insight/test_issue_3751_runtime_credential_rejects.py` | 指纹/维度键、写入字段、队满丢弃、窗口×存在期双口径、留存清理、DDL/索引/归属 |
 | `tests/insight/test_issue_3751_credential_reject_alert.py` | 种子规则字段、平台多维求值、按 (fp,ip) 独立 firing、停掉后 resolved、`_pending` 清理 |
 | `tests/runtime/test_issue_3751_credential_reject_logging.py` | 两条 401 路径日志字段、落库一次、落库异常不影响 401、不含明文 token |
-| `tests/deploy/test_issue_3751_alerts_yml.py` | `GrapeRuntimeCredentialRejected` 存在且指标名/维度与计数器一致 |
+| `tests/deploy/test_issue_3751_alerts_yml.py` | `GrapeRuntimeCredentialRejectByReason` 存在且指标名/维度与计数器一致 |
 
 ## 7. 风险
 

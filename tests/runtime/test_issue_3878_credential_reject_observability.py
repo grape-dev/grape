@@ -95,7 +95,9 @@ class TestRejectLogFields:
                     if "runtime credential rejected:" in r.getMessage()]
             assert len(warn) == 1, "拒绝日志必须恰好一条"
             msg = warn[0]
-            assert f"prefix={TOKEN[:10]}..." in msg
+            # Issue #3751 合成单一日志后：明文前缀（凭据材料）改为不可逆指纹
+            assert "fp=sha256:" in msg
+            assert TOKEN[:10] not in msg, "明文前缀同样是凭据材料（#860）"
             assert f"hash={TOKEN_HASH[:8]}" in msg, "hash 前 8 位可对表 token_hash"
             assert f"ua='{UA}'" in msg
             assert "device_name=worker-3878" in msg, "注册体 device_name 必须带出"

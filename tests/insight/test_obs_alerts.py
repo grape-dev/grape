@@ -135,8 +135,8 @@ def test_seed_rules_idempotent_and_levels():
                           "webhook_token_mismatch_rate",
                           # Issue #4374：节点根分区水位（平台面，90%/95% 两级）
                           "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"}
-    assert len(al.list_rules()) == 18, \
-        "种子规则应为 18 条（16 条既有 + 2 条节点磁盘水位）"
+    assert len(al.list_rules()) == 19, \
+        "种子规则应为 19 条（16 条既有 + 2 条节点磁盘水位 + 1 条凭据拒绝速率）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",

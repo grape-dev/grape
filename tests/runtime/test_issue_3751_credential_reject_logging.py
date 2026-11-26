@@ -166,17 +166,21 @@ def test_repeated_same_dimension_warning_is_downsampled(warnings):
     assert warnings.text.count("runtime credential rejected:") == 1, warnings.text
 
 
-def test_long_xff_tail_cannot_bypass_downsampling(warnings):
-    """采样键必须先截断再分组：同一 64 字符前缀 + 不同长尾仍是同一维度。"""
-    prefix = "Z" * 64
+def test_forged_xff_cannot_split_or_amplify_dimension(warnings):
+    """XFF 只在直连 peer 是受信反代时采信（#3878/#4347 同一口径）：
+
+    公网直连伪造/轮换 X-Forwarded-For（含超长长尾）既不能换掉台账/告警的 IP 维度，
+    也不能绕过同维度 60s 降采样把台账行或 WARNING 放大（Issue #3751 复审口径 2）。
+    """
+    forged = "Z" * 64
     for i in range(10):
         with pytest.raises(HTTPException):
-            rt._auth_credential(_req(xff=f"{prefix}-tail-{i}"))
+            rt._auth_credential(_req(xff=f"{forged}-tail-{i}"))
     rows = _rows()
     assert len(rows) == 1, rows
-    assert len(rows[0]["ip"]) == 64 and rows[0]["ip"] == prefix
+    assert rows[0]["ip"] == IP, "非受信 peer 的 XFF 必须整段丢弃，维度只认真实对端"
     assert warnings.text.count("runtime credential rejected:") == 1, warnings.text
-    assert f"ip={prefix}" in warnings.text
+    assert f"ip={IP}" in warnings.text and forged not in warnings.text
 
 
 def test_ledger_failure_does_not_change_401(monkeypatch):
