@@ -1151,6 +1151,33 @@ def _record_webhook_5xx(request: Request, body: bytes, exc: BaseException,
         pass
 
 
+def _log_webhook_5xx(request: Request, exc: BaseException, reason: str = "") -> str:
+    """路由**自行**返回 500 时的四项 ERROR 日志（Issue #4458 复审 Required-3）。
+
+    这两条分支不抛异常 → 不进全局处理器，此前只有一条 warning，没有
+    ``exc_type / exc_repr / request_id / 截断堆栈``。这里复用全局处理器的唯一实现
+    （``exception_handlers.log_api_error``），日志前缀同为 ``API error (<path>)``，
+    Loki 规则 ``API error (/webhook/gitcode)`` 因此对两条路径一视同仁。返回 request_id。
+    """
+    try:
+        from src.api.exception_handlers import log_api_error
+        return log_api_error(request, exc, reason=reason)
+    except Exception:  # noqa: BLE001 - 日志失败不得改变响应码
+        return str(request.scope.get("request_id") or "")
+
+
+def _webhook_5xx_response(request: Request, body: bytes, exc: BaseException,
+                          content: dict, *, reason: str) -> JSONResponse:
+    """两条 500 分支的统一收尾：先 ERROR（四项字段）再落 inbox，最后带 request_id 返回。"""
+    rid = _log_webhook_5xx(request, exc, reason)
+    _record_webhook_5xx(request, body, exc)
+    payload = {"code": 500, **(content or {})}
+    if rid:
+        payload["request_id"] = rid
+    headers = {"X-Request-ID": rid} if rid else None
+    return JSONResponse(status_code=500, content=payload, headers=headers)
+
+
 async def _gitcode_webhook_impl(request: Request, body: bytes):
     # GitHub webhook 误入 /webhook/gitcode 时直接处理（不转发，body 已消费）
     gh_event = request.headers.get("X-GitHub-Event", "")
@@ -1232,11 +1259,14 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
     # Issue #340 触发路径二：仓库删除事件 → 级联清空平台内全部关联数据
     if _is_repo_delete_event(event_header, payload):
         result = _handle_repo_deleted(repo, "gitcode", f"event={event_header}")
-        status_code = 200 if result.get("status") == "repo_deleted" else 500
-        if status_code == 500:
-            _record_webhook_5xx(request, body,
-                                RuntimeError(f"repo delete failed: {result}"))
-        return JSONResponse(status_code=status_code, content=result)
+        if result.get("status") == "repo_deleted":
+            return JSONResponse(status_code=200, content=result)
+        # Issue #4458 复审（Required-3）：这条分支自己返回 500、不进全局处理器，
+        # 因此必须显式落四项 ERROR（exc_type/exc_repr/request_id/截断堆栈）再写
+        # inbox last_error/attempts（占位行 upsert），否则失败现场只剩一条 warning。
+        return _webhook_5xx_response(
+            request, body, RuntimeError(f"repo delete failed: {result}"), result,
+            reason="repo_delete_failed")
 
     # 5. 处理事件 — 异步执行，立即返回 200 避免 GitCode webhook 超时 (503)
     import asyncio as _aio
@@ -1247,9 +1277,11 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
                                      body, dict(request.headers))
     except Exception as _e:
         log.warning(f"Webhook: enqueue failed repo={repo}: {_e}")
-        _record_webhook_5xx(request, body, _e)
-        return JSONResponse(status_code=500, content={
-            "code": 500, "message": "event store failed, retry webhook"})
+        # Issue #4458 复审（Required-3）：同上——四项 ERROR + 占位行落库，
+        # 并在响应体/响应头带 request_id 便于与日志对账。
+        return _webhook_5xx_response(
+            request, body, _e,
+            {"message": "event store failed, retry webhook"}, reason="enqueue_failed")
     log.info(f"Webhook: pipeline queued for repo={repo}, event={event_header}, "
              f"inbox={_enq.get('id')} duplicate={_enq.get('duplicate')}")
     return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),

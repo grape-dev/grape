@@ -80,6 +80,30 @@ def _retry_after_s() -> int:
     return max(1, val)
 
 
+def log_api_error(request: Request, exc: BaseException, *, reason: str = "") -> str:
+    """5xx 四项 ERROR 日志的唯一实现（exc_type / exc_repr / request_id / 截断堆栈）。
+
+    Issue #4458 复审（Required-3）：路由在**自己**返回 500（不进全局处理器）时，
+    也必须落同一形状的日志——否则 enqueue 失败 / 仓删失败两条路径只有 warning，
+    排障时既无异常类型也无 request_id。全局处理器与此处共用本函数，保证
+    ``API error (<path>): exc_type=... exc_repr=... request_id=...`` 日志口径一致
+    （Loki 规则 ``API error (/webhook/gitcode)`` 依赖该前缀）。返回 request_id。
+    """
+    from src.kernel.config import log
+    rid = _request_id(request)
+    fields = exception_log_fields(exc)
+    suffix = f" reason={reason}" if reason else ""
+    log.error(
+        "API error (%s): exc_type=%s exc_repr=%s request_id=%s%s\n%s",
+        request.url.path, fields["exc_type"], fields["exc_repr"], rid, suffix,
+        "\n".join(fields["exc_stack"]),
+        extra={"exc_type": fields["exc_type"], "exc_repr": fields["exc_repr"],
+               "request_id": rid, "exc_stack": fields["exc_stack"],
+               "http_path": request.url.path, "reason": reason},
+    )
+    return rid
+
+
 def install_exception_handlers(app: FastAPI) -> None:
     """注册全局异常处理器（唯一注册点；对同一 app 幂等）。"""
 
@@ -129,15 +153,8 @@ def install_exception_handlers(app: FastAPI) -> None:
                 content={"code": 499, "message": "客户端已断开", "request_id": rid})
         # Issue #4458 C 组：异常原文不回显客户端（#380/#395），但日志必须可诊断——
         # exc_type / repr / request_id / 截断堆栈四项齐全，``str(exc)==""`` 也不再盲区。
-        fields = exception_log_fields(exc)
-        log.error(
-            "API error (%s): exc_type=%s exc_repr=%s request_id=%s\n%s",
-            request.url.path, fields["exc_type"], fields["exc_repr"], rid,
-            "\n".join(fields["exc_stack"]),
-            extra={"exc_type": fields["exc_type"], "exc_repr": fields["exc_repr"],
-                   "request_id": rid, "exc_stack": fields["exc_stack"],
-                   "http_path": request.url.path},
-        )
+        # 与路由自行返回 500 的路径共用同一实现（log_api_error），日志口径唯一。
+        rid = log_api_error(request, exc)
         return JSONResponse(
             status_code=500, headers={"X-Request-ID": rid},
             content={"code": 500, "message": "服务器内部错误，请稍后重试",
