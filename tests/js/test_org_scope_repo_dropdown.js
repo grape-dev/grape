@@ -22,6 +22,8 @@ const path = require('path');
 
 const APP = fs.readFileSync(
   path.resolve(__dirname, '../../src/api/frontend/shell/js/app.js'), 'utf8');
+const ORGS = fs.readFileSync(
+  path.resolve(__dirname, '../../src/api/frontend/app/src/views/Organizations.vue'), 'utf8');
 
 function funcBody(name) {
   const start = APP.indexOf('function ' + name + '(');
@@ -100,4 +102,26 @@ check('紫色「组织项目」胶囊只在「组织上下文 + 组织仓库」�
     '必须同时满足团队组织上下文与 is_org_repo；个人空间/组织关联普通仓库都不显示');
 });
 
-console.log('\n组织上下文 / 仓库下拉作用域回归 全部通过 (' + passed + '/6)');
+check('组织管理返回不会把当前组织反向改写为个人空间', function () {
+  const apply = funcBody('_applyRepoState');
+  assert.ok(/opts && opts\.keepOrgContext/.test(apply),
+    '历史回放应支持保留当前组织上下文');
+  assert.ok(/_keepOrg && localStorage\.getItem\('current_org_id'\)/.test(apply),
+    '已选组织存在时不得被历史仓库的 orgId 覆盖');
+  assert.ok(/window\.addEventListener\('popstate'/.test(APP), '缺少 popstate 监听');
+  const pop = APP.slice(APP.indexOf("window.addEventListener('popstate'"));
+  assert.ok(/_applyRepoState\(s\.repo, \{ keepOrgContext: true \}\)/.test(pop),
+    '浏览器后退恢复仓库时必须保留当前组织');
+  const start = ORGS.indexOf('function closeDetail(');
+  assert.ok(start >= 0, '缺少 closeDetail');
+  const body = ORGS.slice(start, ORGS.indexOf('function closeCreate', start));
+  assert.ok(/localStorage\.setItem\('current_org_id', orgId\)/.test(body),
+    '返回工作台前应锁定当前管理的组织');
+  const open = funcBody('_openOrgManagement');
+  assert.ok(/localStorage\.setItem\('current_org_id', id\)/.test(open),
+    '点击管理进入详情时就应锁定被管理的组织');
+  assert.ok(/nav\('organizations', id\)/.test(open), '锁定后应进入组织详情');
+  assert.ok(/app\._openOrgManagement\(/.test(APP), '组织下拉的「管理」入口应复用该函数');
+});
+
+console.log('\n组织上下文 / 仓库下拉作用域回归 全部通过 (' + passed + '/7)');

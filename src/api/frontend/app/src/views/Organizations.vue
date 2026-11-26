@@ -1412,6 +1412,19 @@ function openDetail(id) {
 function closeDetail() {
   // 详情页返回统一回工作台主页面（有当前仓库→dashboard，无仓库→仓库大厅），
   // 不再回到“组织列表”页。
+  // 从哪个组织进入管理，返回时就锁定哪个组织：避免返回过程中被历史仓库快照
+  // 或过期的组织清单反向覆盖成个人空间。
+  const orgId = String(detailId.value || '').trim()
+  if (orgId) {
+    try {
+      localStorage.setItem('current_org_id', orgId)
+    } catch (e) {
+      /* ignore */
+    }
+    if (G.app && typeof G.app._updateTbOrgName === 'function') {
+      G.app._updateTbOrgName()
+    }
+  }
   detailId.value = null
   detail.value = null
   G.app._accountGoBack()

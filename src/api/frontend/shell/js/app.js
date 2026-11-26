@@ -192,8 +192,9 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
   // 只切换仓库上下文，不触发 nav（用于「跳到目标仓的某个需求详情」：
   // 由调用方紧接着 nav('tasks', issue)，保证 history 只多一条，浏览器返回
   // 能回到来源需求，而不是先卡在目标仓 Dashboard）。
-  function _applyRepoState(repo) {
+  function _applyRepoState(repo, opts) {
     if (!repo || !repo.fullName) return null;
+    const _keepOrg = !!(opts && opts.keepOrgContext);
     // 平台前缀归一：调用方可能把 repo_key（"gitee:owner/repo"）直接当 full_name 传进来。
     // 前缀一旦落进 currentRepo，顶栏「当前项目」和仓库级接口的 owner 段都会带前缀，
     // 所以在这里（唯一的只改上下文入口）统一剥掉，而不是靠各调用方自己记得剥。
@@ -212,7 +213,11 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     if (repo.isOrgRepo !== undefined) state.isOrgRepo = !!repo.isOrgRepo;
     if (repo.orgId !== undefined) state.orgId = repo.orgId;
     sessionStorage.setItem('currentRepo', JSON.stringify(state));
-    if (state.orgId) localStorage.setItem('current_org_id', state.orgId);
+    // 历史回放（浏览器后退）只恢复仓库，不反向改写用户当前选择的组织：
+    // 否则从组织管理返回时会按旧 history.repo.orgId 掉回个人空间。
+    if (state.orgId && !(_keepOrg && localStorage.getItem('current_org_id'))) {
+      localStorage.setItem('current_org_id', state.orgId);
+    }
     _syncAppPath(state.owner, state.name);
     const sel = $('repoSelect');
     if (sel) sel.value = state.fullName;
@@ -1000,6 +1005,24 @@ function loadEngineMeta() {
     });
   }
 
+  // 从组织下拉的「管理」进入组织详情：先把组织上下文锁定为被管理的组织。
+  // 否则详情页只是导航参数，返回工作台/浏览器后退时可能沿用旧仓库或旧快照，
+  // 把 current_org_id 反向改回个人空间。
+  function _openOrgManagement(orgId) {
+    var id = String(orgId || '');
+    if (!id) return;
+    var prev = '';
+    try { prev = localStorage.getItem('current_org_id') || ''; } catch (e) {}
+    // 管理另一个组织时清掉旧组织的当前仓库，避免返回工作台后出现
+    // “B 组织上下文 + A 组织仓库”的错配；管理当前组织则保留当前仓库。
+    if (prev && prev !== id) {
+      try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
+    }
+    try { localStorage.setItem('current_org_id', id); } catch (e) {}
+    _updateTbOrgName();
+    nav('organizations', id);
+  }
+
   // ===== 工作台右上角组织下拉菜单 =====
   function _toggleOrgDropdown() {
     var menu = document.getElementById('tbOrgMenu');
@@ -1154,7 +1177,7 @@ function loadEngineMeta() {
         var manage = '';
         if (!o.is_personal) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
-            + ' onclick="event.stopPropagation();app.nav(\'organizations\',\'' + _escOpt(o.id) + '\');document.getElementById(\'tbOrgMenu\').style.display=\'none\'"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');document.getElementById(\'tbOrgMenu\').style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
             + (I18N.t("common.manage") || "管理") + '</span>';
         }
@@ -1239,7 +1262,7 @@ function loadEngineMeta() {
         var manage = '';
         if (!o.is_personal) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
-            + ' onclick="event.stopPropagation();app.nav(\'organizations\',\'' + _escOpt(o.id) + '\');document.getElementById(\'lobbyOrgMenu\').style.display=\'none\'"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');document.getElementById(\'lobbyOrgMenu\').style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
             + (I18N.t("common.manage") || "管理") + '</span>';
         }
@@ -2912,7 +2935,9 @@ function loadEngineMeta() {
       // 跨仓跳转返回：history 里带了来源仓库，先恢复仓库上下文再回放视图。
       if (s && s.repo && s.repo.fullName) {
         const cur = currentRepo();
-        if (!cur || cur.fullName !== s.repo.fullName) _applyRepoState(s.repo);
+        if (!cur || cur.fullName !== s.repo.fullName) {
+          _applyRepoState(s.repo, { keepOrgContext: true });
+        }
       }
       if (s && s.view === 'repos') goToRepos();          // 全屏仓库选择页
       else if (s && s.view) nav(s.view, s.param);
@@ -4628,7 +4653,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
+  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */
