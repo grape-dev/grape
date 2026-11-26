@@ -12401,7 +12401,7 @@ from src.domains.runtime.migrations.takeover_lease_columns import (
     verify_takeover_lease_columns as _post_takeover_lease_columns,
 )
 register_migration(
-    version="202611250012",
+    version="202611260010",
     name="takeover-lease-generation-columns",
     kind="safe",
     fn=_fn_takeover_lease_columns,
