@@ -3961,6 +3961,16 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
                        if target in (str(n.get("id") or ""), str(n.get("tag") or ""))), None)
     log.info(f"scene node skill set: scene={scene_id} repo={repo_key} node={target} "
              f"{before.get('skill_id')}->{body.skill_id} by={user.get('username')}")
+    # QA F3（Gate 2）：节点级换技能是能力面写操作——补审计（谁在何时把某节点技能换成哪个 id）。
+    # 审计失败只告警不回滚（与 issue_review_decided 同口径）。
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit("scene_node_skill_set", operator_id=user.get("id") or 0,
+            detail={"scene_id": scene_id, "repo_key": repo_key, "node": target,
+                    "before_skill_id": before.get("skill_id"),
+                    "after_skill_id": int(body.skill_id)})
+    except Exception as _ae:
+        log.warning(f"scene_node_skill_set audit failed (write kept): {_ae}")
     return {
         "message": f"节点 {before.get('id') or target} 的技能已切换为 '{skill_name}'（id={body.skill_id}）",
         "scene_id": scene_id,

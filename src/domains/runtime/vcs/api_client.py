@@ -1471,7 +1471,7 @@ class VcsApiClient:
             _rbs.record_invalid(_rk)
         except Exception as e:
             from src.kernel.config import log
-            log.debug(f"VcsApiClient: record invalid bot token failed: {e}")(method, path, data, form=form, timeout=timeout)
+            log.debug("VcsApiClient: record invalid bot token failed: %s", e)
 
     @staticmethod
     def _do_request(url: str, method: str, data: "dict | str | bytes | None" = None,

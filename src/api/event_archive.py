@@ -217,8 +217,6 @@ def build_issue_context(repo_key, issue_num, max_chars=4000) -> str:
             # Issue #4162（QA P2-2）：聚合读失败显式降级到 archive 档案，
             # 不再静默当作「本地没有事件」（否则拼出的上下文看不出是读失败）。
             log.warning(f"event_archive: events 聚合读失败 repo={rk} #{_num}，显式降级到 archive 档案")
-        events = gmap.get(_num) or []
-
         # Issue #4341：桶键 = `<provider>:<ident>`，取值走单一助手
         events = _issue_group_events(gmap, keys, issue_num)
         if events:

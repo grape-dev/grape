@@ -1439,7 +1439,6 @@ def get_skill_detail_by_id_empty():
     raise HTTPException(status_code=400, detail={"code": 400, "message": "invalid_skill_id"})
 
 
-@router.get("/by-id/{skill_id}", operation_id="skills_detail", summary="Skill detail (incl. SKILL.md)", description="Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller.")
 @router.get("/by-id/{skill_id}/versions", operation_id="skills_versions", summary="Skill version history", description="Returns the skill version history (latest first) for the detail page. Access matches skills_detail (Issue #3924/#4018 shared predicate).")
 def list_skill_versions(skill_id: Annotated[int, Path(description="技能 id（数字）")],
                         user: dict = Depends(get_current_user_or_api_key)):

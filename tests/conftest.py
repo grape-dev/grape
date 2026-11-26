@@ -265,7 +265,9 @@ def redispatch_mem_db(monkeypatch):
     );
     CREATE TABLE runtime_credentials (
         id INTEGER PRIMARY KEY, scope TEXT DEFAULT 'global', owner_id TEXT DEFAULT '',
-        owner_name TEXT DEFAULT '', device_name TEXT DEFAULT '', status TEXT DEFAULT 'active'
+        owner_name TEXT DEFAULT '', device_name TEXT DEFAULT '', status TEXT DEFAULT 'active',
+        provider TEXT DEFAULT '', runtime_type TEXT DEFAULT 'local', runtime_info TEXT DEFAULT '',
+        engine_uid VARCHAR(36) DEFAULT NULL
     );
     CREATE TABLE engine_capabilities (
         runtime_id INTEGER, tag TEXT, max_concurrent INTEGER DEFAULT 4, enabled INTEGER DEFAULT 1

@@ -14011,7 +14011,7 @@
           "skills"
         ],
         "summary": "Skill detail (incl. SKILL.md)",
-        "description": "Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller.",
+        "description": "Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller. Issue #4018: skills_list items carry access/readable flags computed by this same predicate — a list item readable=true reads 200 here, readable=false reads 403 with guidance.",
         "operationId": "skills_detail",
         "parameters": [
           {
@@ -14019,11 +14019,23 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
-              "description": "技能 id（数字）",
+              "type": "string",
+              "description": "技能 id 或技能名（Issue #630）：纯数字按 id 精确查询；非数字按 skill_name 解析（本人 user 技能 > 可见 repo 技能 > official），未知名称返回 404 而非 422",
               "title": "Skill Id"
             },
-            "description": "技能 id（数字）"
+            "description": "技能 id 或技能名（Issue #630）：纯数字按 id 精确查询；非数字按 skill_name 解析（本人 user 技能 > 可见 repo 技能 > official），未知名称返回 404 而非 422"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式；另接受可选 gitcode:/github: 前缀）——repo 级技能读授权判定用（Issue #3924）；缺省不改变既有判定",
+              "default": "",
+              "title": "Repo"
+            },
+            "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式；另接受可选 gitcode:/github: 前缀）——repo 级技能读授权判定用（Issue #3924）；缺省不改变既有判定"
           }
         ],
         "responses": {
@@ -37466,6 +37478,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "5986a79fc",
-  "x-generated-at": "2026-11-26T14:18:48.724153+00:00"
+  "x-source-commit": "c285a814f",
+  "x-generated-at": "2026-11-26T14:52:39.547715+00:00"
 }

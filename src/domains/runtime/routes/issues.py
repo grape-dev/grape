@@ -708,6 +708,9 @@ def _assemble_issue(repo_key: str, number: str, stage_map: dict, status_map: dic
 # （此缓存层曾在 clarify to_thread 提交中被误删，QA G1 判 BLOCKED；此处恢复。）
 _ATTACH_CACHE: dict[tuple, tuple[float, dict]] = {}
 _ATTACH_LOCK = __import__("threading").Lock()
+# 数值五源（QA F2）：附件批量索引缓存 15s——detail 多卡片并发时每卡 attachments 查询
+# 去重合并（一次批量查供同页所有卡片复用）；15s 覆盖「上传→列表可读」的典型窗口
+# （Webhook 异步落库 <10s），超出即直查不缓存。后续按附件写入→可读延迟实测调优。
 _ATTACH_TTL = 15.0
 
 
@@ -2909,8 +2912,6 @@ def _session_devops_issue(issue_id: int, user: dict, *,
         c = _rt_db.cursor()
         if _need_tko_scope:
             _tko = _takeover_review_context(user, c)
-        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status FROM issue WHERE id=?", (issue_id,))
-
         c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage "
                   "FROM issue WHERE id=?", (issue_id,))
         _r = c.fetchone()

@@ -298,3 +298,21 @@ def test_verify_bot_token_401_distinguishes_revoked_from_permission(monkeypatch)
                         lambda provider, token: (_ for _ in ()).throw(
                             RuntimeError("GitCode API /user failed (403): forbidden")))
     assert _ac._verify_bot_token_401("gitcode", TOKEN) is False
+
+
+def test_note_auth_failure_dependencies_broken_never_raises(monkeypatch):
+    """QA F4：_note_auth_failure 的 except 分支只吞不冒——记录失效凭据失败 ≠ 本次 VCS 请求失败。"""
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+
+    client = VcsApiClient.__new__(VcsApiClient)
+    client.provider = "gitcode"
+    client.token = "tok_x"
+    client.owner = "o"
+    client.repo = "r"
+
+    def _boom(*a, **k):
+        raise RuntimeError("mgmt db down")
+
+    monkeypatch.setattr("src.kernel.repo_key.to_repo_key", _boom)
+    # 直接调（不触发真实请求）：任何依赖异常都不得从 _note_auth_failure 冒出
+    client._note_auth_failure({"status_code": 401}, "POST")
