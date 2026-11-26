@@ -199,6 +199,36 @@ def test_enforce_contract_integrity_requires_exact_endpoint_count(monkeypatch):
         openapi.enforce_contract_integrity({"paths": {}})
 
 
+def test_own_process_gate_tolerates_baseline_drift(monkeypatch):
+    """legacy 单进程 /openapi.json：额外组（engines）/端点数偏离基线不得判降级。
+
+    合并后严格门禁若下沉到 custom_openapi，legacy 单进程渲染（407 paths + engines 组）
+    会 500，回归 tests/api/test_openapi.py 与 scripts/check-openapi-endpoints.py。
+    """
+    from src.api import openapi
+
+    monkeypatch.setattr(
+        openapi, "contract_integrity",
+        lambda schema: _report(complete=False, endpoint_count=407,
+                               baseline_endpoint_count=403, groups=["engines", "scenes"],
+                               extra_groups=["engines"]))
+
+    openapi.own_process_contract_gate({"paths": {}})
+
+
+def test_own_process_gate_rejects_missing_groups(monkeypatch):
+    """宽松口径仍须 fail-closed：缺失组（基线有、本进程无）必须拒出契约。"""
+    from src.api import openapi
+
+    monkeypatch.setattr(
+        openapi, "contract_integrity",
+        lambda schema: _report(complete=False, groups=["scenes"],
+                               missing_groups=["tasks"]))
+
+    with pytest.raises(openapi.ContractDegradedError):
+        openapi.own_process_contract_gate({"paths": {}})
+
+
 # ---------------------------------------------------------------- 路径 3：fail-open + 重试
 
 def test_dump_contract_fail_open_annotates_and_keeps_retry(monkeypatch):

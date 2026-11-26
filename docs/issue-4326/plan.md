@@ -73,7 +73,7 @@
    - `x-groups` / `x-endpoint-count` 按合并结果重算；
    - dump fail-open：落盘 + 标注 + `_DUMPED` 不锁存 + 第二次（完整）才锁存；
    - 后台重试：降级 → 重试 → 完整即停；attempts 上限。
-2. 实测（本地 sqlite，逐进程渲染）：合并后 paths=401、groups=32 含四组；`/static/openapi.json`
+2. 实测（本地 sqlite，逐进程渲染）：合并后 paths=403、groups=32 含四组；`/static/openapi.json`
    与 `/openapi.json` 同源。
 3. 回归：`tests/api/test_openapi.py`、`tests/contracts/`（1934/2081/command_groups/deprecation）、
    `tests/api/test_write_openapi_contract_no_shrink.py`。

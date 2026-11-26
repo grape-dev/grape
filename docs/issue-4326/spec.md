@@ -3,7 +3,7 @@
 > 来源：Issue #4326 提交描述 + VOD 收敛评论（203571637）+ issue agent 深度可开发性分析（评论 203571571，评级 ready）。
 > 生产实测（2026-11-24 23:52–23:59 CST，`grape-mgmt`）：24h 内 14 条
 > `OpenAPI: contract dump failed: OpenAPI contract degraded: missing command groups [plugin, plugins, sandbox, tasks]`；
-> live `/openapi.json` 367 paths / 28 groups（缺四组），`contracts/openapi_baseline.json` 401 / 32 groups。
+> live `/openapi.json` 367 paths / 28 groups（缺四组），`contracts/openapi_baseline.json` 403 / 32 groups。
 
 ## 1. 问题陈述
 
@@ -32,9 +32,9 @@
 | insight（`src.api.grape_insight_server`） | 60 | a2a/dashboard/obs/runtime/search |
 | 四进程并集 | 371 | 29（仍缺 plugin/plugins/sandbox） |
 | legacy 专属 router（plugin_exec/plugins/plugins_agent/plugin_market/sandbox_admin） | 30 | plugin/plugins/sandbox |
-| 并集 + legacy 补齐 | **401** | **32（= baseline 全量）** |
+| 并集 + legacy 补齐 | **403** | **32（= baseline 全量）** |
 
-结论：合并后契约可以精确等于基线 401/32，因此「门禁上移到合并后」是可实现的，无需改基线。
+结论：合并后契约可以精确等于基线 403/32，因此「门禁上移到合并后」是可实现的，无需改基线。
 
 ## 2. 期望行为
 
@@ -59,7 +59,7 @@
 ## 4. 验收标准
 
 - [ ] 四进程 mgmt 启动后 `/static/openapi.json` 的 `x-groups` 含 `tasks`/`plugin`/`plugins`/`sandbox`，
-      paths = 401（与 baseline 精确一致）
+      paths = 403（与 baseline 精确一致）
 - [ ] `curl 127.0.0.1:8081/openapi.json` 的 `x-groups` 含四组（与静态契约同源）
 - [ ] 连续 3 次重启，`{service_name="grape-mgmt"} |= "contract dump failed"` 计数 0
 - [ ] `grape refresh` 后 `grape tasks complete/wait` 可用（#1931 不回归）

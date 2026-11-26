@@ -756,16 +756,31 @@ def enforce_contract_integrity(schema: dict) -> dict:
     return report
 
 
+def own_process_contract_gate(schema: dict) -> None:
+    """逐进程/legacy 渲染门禁（Issue #4326：宽松口径，仅拒缺失组与缺失操作）。
+
+    严格口径（额外组 / 端点数精确相等）只适用于合并后的对外契约，由
+    `enforce_contract_integrity` 在 `openapi_merge.build_contract` / `dump_contract`
+    执行。legacy 单进程 `src/api/main.py` 的 `/openapi.json` 直接渲染本进程 spec，
+    基线含 tasks 等其它进程组、且可能有额外组（如 engines），按合并口径校验会 500。
+    """
+    try:
+        report = contract_integrity(schema)
+        if report.get("missing_groups") or report.get("missing_operations"):
+            raise ContractDegradedError(report)
+    except ContractDegradedError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"contract integrity check error: {e}")
+
+
 def custom_openapi(app, check_baseline: bool = True):
     """定制 /openapi.json 渲染：注入 securitySchemes + 只保留对外安全路由 + 逐操作 security。"""
     if app.openapi_schema:
-        # Issue #4326：缓存 schema 可能来自 `check_baseline=False` 的局部渲染（含契约聚合器
-        # 装回的合并契约）——此时再以 True 调用不能被缓存静默放行，须对缓存结果补过门禁，
-        # 通过后打标记避免每次请求重复校验。
+        # Issue #4326：缓存 schema 可能来自 `check_baseline=False` 的局部渲染——此时再以
+        # True 调用不能被缓存静默放行，须按本进程口径补过门禁后打标记。
         if check_baseline and not getattr(app, "_contract_baseline_ok", False):
-            # 单一门禁口径：缓存路径复用严格入口（complete = 组集合双向钉死 + 端点数精确
-            # 相等 + 登记清单全量在场），不再用 `degraded` 这种报告里不存在的死键放行。
-            enforce_contract_integrity(app.openapi_schema)
+            own_process_contract_gate(app.openapi_schema)
             app._contract_baseline_ok = True
         return app.openapi_schema
     schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
@@ -866,12 +881,13 @@ def custom_openapi(app, check_baseline: bool = True):
         log.warning(
             "openapi deprecation markup degraded (registry missing/unreadable): %s", _de)
     attach_contract_meta(schema)  # Issue #1863 ③：元信息透出（x-endpoint-count/x-groups/x-source-commit/x-generated-at）
-    # Issue #1863/#2080/#2081：契约完整性 fail-fast——必需操作缺失/端点数偏离基线即拒出契约。
+    # Issue #1863/#2080/#2081：契约完整性 fail-fast——必需操作缺失即拒出契约。
+    # 合并后契约的额外组/端点数严格口径由 enforce_contract_integrity 在聚合器执行。
     # check_baseline=False 供测试/局部渲染上下文跳过（weekly 口径）；生产默认 True。
     if not check_baseline:
         app.openapi_schema = schema
         return schema
-    enforce_contract_integrity(schema)
+    own_process_contract_gate(schema)
     app._contract_baseline_ok = True
     app.openapi_schema = schema
     return schema
