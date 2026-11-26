@@ -3685,8 +3685,11 @@ def _cascade_real_result(cursor, event_seq: int, task_result_text: str = None,
             if task_id:
                 _sql += "AND id=? "
                 _params = (event_seq, task_id)
-            _row = cursor.execute(
-                _sql + "ORDER BY created_at DESC LIMIT 1", _params).fetchone()
+            _sql += "ORDER BY created_at DESC LIMIT 1"
+            # Issue #4350：同一 try 内的查询同样在写入前机械校验占位符/实参数量
+            _assert_sql_arity(_sql, _params, context="agent_tasks result lookup",
+                              event_seq=event_seq, columns=["result_text"])
+            _row = cursor.execute(_sql, _params).fetchone()
             _cand = ((_row[0] if _row else "") or "").strip()
         except Exception as _e:
             log.warning(f"_cascade_real_result: lookup failed for seq={event_seq} task={task_id}: {_e}")
@@ -3699,12 +3702,16 @@ def _cascade_real_result(cursor, event_seq: int, task_result_text: str = None,
 def _cascade_event_terminal(cursor, event_seq: int, status: str, exit_code: int = None,
                             triggered_by: str = _cascade.TRIGGER_UPDATE_TASK_STATUS,
                             task_status: str = "", task_result_text: str = None,
-                            task_id: str = "", failure_phase: str = ""):
+                            task_id: str = "", failure_phase: str = "",
+                            ignore_backoff: bool = False):
     """Issue #3927 审查 R1 复审：级联终态写纳入 event_lock(seq)。
 
     与 `update_event_complete`/`update_event_status` 共用同一把事件维度锁，
     `SELECT status → UPDATE` 对同 seq 的 complete 写者原子；锁序仍
     db_lock（调用方持有）→ event_lock，无交叉死锁面。
+
+    Issue #4350 复审：``ignore_backoff=True`` 供「同轮换新游标重试」强制穿透
+    失败退避（否则同一秒内的降级重试必被 60s 窗口短路，瞬时故障无法同轮恢复）。
     """
     from src.kernel.lock_instrument import event_lock
     with event_lock(event_seq):
@@ -3712,7 +3719,7 @@ def _cascade_event_terminal(cursor, event_seq: int, status: str, exit_code: int 
             cursor, event_seq, status, exit_code=exit_code,
             triggered_by=triggered_by, task_status=task_status,
             task_result_text=task_result_text, task_id=task_id,
-            failure_phase=failure_phase)
+            failure_phase=failure_phase, ignore_backoff=ignore_backoff)
 
 
 # ===== Issue #3877：级联终态 UPDATE 的列清单（按 events 实际列集裁剪）=====
@@ -3744,37 +3751,242 @@ def _is_missing_column_error(exc) -> bool:
     return "1054" in _t or "unknown column" in _t or "no such column" in _t
 
 
+# ===== Issue #4350：终态写入点的游标方言护栏 =====
+#: 裸 pymysql 游标的模块名：没有 ``?``→``%s`` 方言翻译层，含 ``?`` 的语句必抛
+#: ``TypeError: not all arguments converted during string formatting``
+#: （pymysql 执行前对整条语句做 ``query % args``，语句里 0 个格式符 + 1 个实参即抛）。
+_RAW_CURSOR_MODULES = ("pymysql.cursors",)
+#: 已告警过的裸游标类型（同一进程每类只告警一次，避免护栏自身变成刷屏源）
+_DIALECT_GUARD_WARNED: set = set()
+#: 本小节与下方退避小节共用的状态锁（护栏告警去重 + ``_CASCADE_FAIL_STATE``）
+_CASCADE_FAIL_LOCK = threading.Lock()
+
+
+def _as_terminal_cursor(cursor):
+    """把裸 pymysql 游标补回 ``_CompatCursor`` 方言层（Issue #4350 单一写入点兜底）。
+
+    为什么兜在写入点：``?`` 占位符只有 ``db_registry._CompatCursor`` /
+    ``mysql_compat.MySQLCompatCursor`` 会翻译成 ``%s``。调用方一旦把
+    ``c.connection.cursor()``（经 ``_CompatCursor.__getattr__`` 透传到**裸 pymysql
+    连接**再开游标）传进来，方言层被整个绕过——``_cascade_event_terminal_impl``
+    第一条语句 ``SELECT status FROM events WHERE seq=?`` 就抛
+    ``TypeError: not all arguments converted during string formatting``，被同一 try
+    的 ``except`` 吞成 WARNING 并返回 False：事件永不收敛、4 副本 × 15 分钟重试刷屏
+    （生产 seq 107358/108362/108367）。#4303 修掉了 sweeper 里的一个调用点，本单在
+    **唯一写入点**把这一类整体封死：拿到裸 pymysql 游标即包回 ``_CompatCursor``。
+
+    非 pymysql 游标（sqlite3 原生 / ``MySQLCompatCursor`` / 测试替身）原样返回，
+    不做任何包装（sqlite 上 ``?`` 是原生语法，包一层反而会译坏）。
+    """
+    try:
+        if type(cursor).__module__ in _RAW_CURSOR_MODULES:
+            from src.kernel import db_registry
+
+            _kind = type(cursor).__name__
+            _wrapped = db_registry._CompatCursor(cursor)
+            with _CASCADE_FAIL_LOCK:
+                _warn = _kind not in _DIALECT_GUARD_WARNED
+                _DIALECT_GUARD_WARNED.add(_kind)
+            # Issue #4350 复审：进程内告警按类型只打一次 → 跨副本漂移只能靠计数观测
+            _cascade_metrics.observe_raw_cursor(_kind)
+            if _warn:
+                log.warning(
+                    f"_cascade_event_terminal: caller passed a raw pymysql cursor "
+                    f"({_kind}) without the ?->%s dialect layer; it was wrapped in "
+                    f"_CompatCursor at the terminal write point (Issue #4350). Fix the "
+                    f"call site to pass a db_registry/_sweep_cursor cursor.")
+            return _wrapped
+    except Exception as _e:  # noqa: BLE001 - 护栏自身不得阻断收敛
+        log.debug(f"_cascade_event_terminal: cursor dialect guard skipped: {_e}")
+    return cursor
+
+
+# ===== Issue #4350：恒定失败 seq 的退避去重（4 副本 × 15 分钟周期性刷屏）=====
+class _CascadeSkippedOutcome:
+    """退避窗口内跳过：既非「收敛成功」也非「写失败」（Issue #4350 复审 R1）。
+
+    ``False`` 与「写失败」同值会让 sweeper 把跳过当成失败，每轮对同一 stuck seq
+    打 warning + error（恒定失败场景净日志量反而上升）。``bool()`` 仍是 False，
+    ``if _cascade_event_terminal(...)`` 的既有调用方零改动；需要区分的调用方用
+    ``is CASCADE_SKIPPED`` 判定。
+    """
+
+    __slots__ = ()
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "CASCADE_SKIPPED"
+
+
+#: 退避跳过的单例（调用方用 ``is CASCADE_SKIPPED`` 判定，勿用 ``==``）
+CASCADE_SKIPPED = _CascadeSkippedOutcome()
+
+#: ``seq -> {"n": 连续失败次数, "next": 下次允许尝试的 monotonic 时刻,
+#:           "reason": 上次失败原因, "status": 上次失败时的任务终态}``
+_CASCADE_FAIL_STATE: dict = {}
+#: 状态条目上限（Nit 修复）：事件被别处终态化后 seq 不再被扫描，长跑进程避免无界累积
+_CASCADE_FAIL_STATE_MAX = 256
+
+
+def _cascade_backoff_seconds(name: str, default: str):
+    """env 秒数解析（Nit 修复）：非法值回落默认，不让 import 期抛错阻塞 service。"""
+    try:
+        return float(os.environ.get(name, default) or default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+#: 退避基值/上限（秒）：60 → 120 → 240 → 480 → 960 → 1800（封顶 1800 = 30 分钟）。
+#: 本单只抑制「同一 seq 同一失败原因」的重复尝试与刷屏，正常一次收敛不受影响。
+_CASCADE_BACKOFF_BASE = _cascade_backoff_seconds("CASCADE_FAIL_BACKOFF_BASE_SECONDS", "60")
+_CASCADE_BACKOFF_MAX = _cascade_backoff_seconds("CASCADE_FAIL_BACKOFF_MAX_SECONDS", "1800")
+
+
+def _cascade_backoff_delay(n: int) -> float:
+    """第 ``n`` 次连续失败的退避时长（指数增长，封顶 ``_CASCADE_BACKOFF_MAX``）。"""
+    try:
+        _exp = min(20, max(0, int(n) - 1))
+        return min(_CASCADE_BACKOFF_MAX, _CASCADE_BACKOFF_BASE * (2 ** _exp))
+    except Exception:  # noqa: BLE001
+        return _CASCADE_BACKOFF_MAX
+
+
+def _cascade_in_backoff(event_seq) -> bool:
+    """该 seq 是否仍在失败退避窗口内（窗口内跳过重试，不再周期性打日志）。"""
+    try:
+        with _CASCADE_FAIL_LOCK:
+            _st = _CASCADE_FAIL_STATE.get(int(event_seq))
+            return bool(_st) and time.monotonic() < float(_st.get("next") or 0.0)
+    except Exception:  # noqa: BLE001 - 退避状态异常不得阻断收敛
+        return False
+
+
+def _cascade_note_failure(event_seq, task_status: str, reason: str) -> tuple:
+    """登记一次收敛失败，返回 ``(should_log, attempt, delay)``。
+
+    ``should_log`` 只在「首次失败」或「失败原因/任务终态发生变化」时为 True——
+    同一恒定失败的重复尝试不再刷屏，但**失败原因一变立即告警**（不静默新故障）。
+    """
+    try:
+        with _CASCADE_FAIL_LOCK:
+            if (int(event_seq) not in _CASCADE_FAIL_STATE
+                    and len(_CASCADE_FAIL_STATE) >= _CASCADE_FAIL_STATE_MAX):
+                # 条目上限（Nit）：淘汰最早登记的一条，避免长跑进程无界累积
+                try:
+                    _CASCADE_FAIL_STATE.pop(next(iter(_CASCADE_FAIL_STATE)), None)
+                except Exception:  # noqa: BLE001
+                    _CASCADE_FAIL_STATE.clear()
+            _st = _CASCADE_FAIL_STATE.setdefault(
+                int(event_seq), {"n": 0, "next": 0.0, "reason": "", "status": ""})
+            _st["n"] = int(_st.get("n") or 0) + 1
+            _delay = _cascade_backoff_delay(_st["n"])
+            _st["next"] = time.monotonic() + _delay
+            _changed = (_st.get("reason") != reason) or (_st.get("status") != task_status)
+            _st["reason"] = reason
+            _st["status"] = task_status
+            return (bool(_changed or _st["n"] == 1), _st["n"], _delay)
+    except Exception:  # noqa: BLE001
+        return (True, 0, 0.0)
+
+
+def _cascade_clear_failure(event_seq) -> None:
+    """收敛成功/无需收敛 → 清空该 seq 的失败退避状态。"""
+    try:
+        with _CASCADE_FAIL_LOCK:
+            _CASCADE_FAIL_STATE.pop(int(event_seq), None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _reset_cascade_failure_backoff() -> None:
+    """清空全部退避状态（测试用）。"""
+    with _CASCADE_FAIL_LOCK:
+        _CASCADE_FAIL_STATE.clear()
+        _DIALECT_GUARD_WARNED.clear()
+
+
+class CascadeSqlArityError(RuntimeError):
+    """终态 SQL 的占位符数与实参数不一致（Issue #4350）。
+
+    历史上这类错配只会被 ``except Exception`` 吞成一行 WARNING
+    （``not all arguments converted during string formatting``）：事件永不收敛、
+    4 副本周期性重试刷屏、归因字段与真实结论全部丢失。这里改成带完整上下文的
+    显式异常，由 ``stage=update`` 的结构化日志 + 失败指标暴露，杜绝错配静默进生产。
+    """
+
+
+def _count_qmark_placeholders(sql: str) -> int:
+    """统计 ``?`` 占位符个数（跳过 ``'`` / ``"`` / ````` 包裹的字面量与标识符）。"""
+    _n, _quote, _i = 0, None, 0
+    while _i < len(sql):
+        _ch = sql[_i]
+        if _quote:
+            if _ch == _quote and sql[_i - 1:_i] != "\\":
+                _quote = None
+        elif _ch in "'\"`":
+            _quote = _ch
+        elif _ch == "?":
+            _n += 1
+        _i += 1
+    return _n
+
+
+def _assert_sql_arity(sql: str, params, *, context: str = "", event_seq=0,
+                      columns=None) -> None:
+    """写入前显式校验「占位符数 == 实参数」，错配抛 :class:`CascadeSqlArityError`。
+
+    占位符与参数同源生成（同一份字段清单）仍会在两种情况下错配：清单被改动时
+    某一项的 ``?`` 与「是否带参数」标志不再对应；或 SQL 里出现字面 ``?``。
+    这类错配必须在**执行前**以带上下文的异常暴露，不能交给数据库驱动的
+    ``%`` 格式化去抛一句无法归因的 ``not all arguments converted``。
+    """
+    _n_ph = _count_qmark_placeholders(sql)
+    _n_p = len(params or ())
+    if _n_ph != _n_p:
+        _cols = ",".join(columns or []) or "-"
+        raise CascadeSqlArityError(
+            f"placeholder/param arity mismatch: placeholders={_n_ph} params={_n_p} "
+            f"| context={context or '-'} | event_seq={event_seq} | columns={_cols} "
+            f"| sql={sql[:240]}")
+
+
+#: 终态 UPDATE 的字段清单（**唯一**的占位符与参数同源处，Issue #4350）。
+#: 每项 ``(列名, SET 片段, 是否带参数)``：``?`` 只允许出现在 SET 片段里，实参按列名
+#: 从 ``values`` 取（同一份清单 → 同源生成）；数量由 :func:`_assert_sql_arity`
+#: 在返回前机械校验，错配即抛 :class:`CascadeSqlArityError`。
+_CASCADE_TERMINAL_UPDATE_SPECS: tuple = (
+    ("status", "status=?", True),
+    ("exit_code", "exit_code=?", True),
+    ("completed_at", "completed_at=?", True),
+    ("result", "result=?", True),
+    ("structured_output", "structured_output=COALESCE(?, structured_output)", True),
+    ("cascade_reason", "cascade_reason=?", True),
+    ("report_missing", "report_missing=1", False),
+    ("triggered_by", "triggered_by=?", True),
+    ("cascade_task_status", "cascade_task_status=?", True),
+    ("cascade_prev_event_status", "cascade_prev_event_status=?", True),
+    # Issue #3433：failed 终态的结构化归因（只有 ``values`` 带该键时才写，见下方循环）
+    ("failure_info", "failure_info=?", True),
+)
+
+
 def _build_cascade_terminal_update(cols: set, values: dict):
     """按 events 实际列集拼终态 UPDATE，返回 ``(sql, params, missing_cascade)``。
 
     ``cols`` 为空集（探列失败/未知）→ 全列写，保持历史行为。
     ``missing_cascade`` 非空 = 本次**降级**（归因列没写进去，终态字段照常收敛）；
     一列都写不了（连 status 都不在）→ 抛错，绝不发空 SET 子句。
+
+    Issue #4350：占位符与实参由**同一份清单**（:data:`_CASCADE_TERMINAL_UPDATE_SPECS`）
+    生成，返回前再用 :func:`_assert_sql_arity` 机械校验数量一致；不一致即抛
+    :class:`CascadeSqlArityError`（带 event_seq / 列名 / SQL 片段），不再让错配语句
+    流进数据库驱动、被 ``except`` 吞成一句 ``not all arguments converted``。
     """
     _known = set(cols or ())
-    _specs = (
-        # (列名, SET 片段, 是否带参数, 参数值)
-        ("status", "status=?", True, values.get("status")),
-        ("exit_code", "exit_code=?", True, values.get("exit_code")),
-        ("completed_at", "completed_at=?", True, values.get("completed_at")),
-        ("result", "result=?", True, values.get("result")),
-        ("structured_output", "structured_output=COALESCE(?, structured_output)", True,
-         values.get("structured_output")),
-        ("cascade_reason", "cascade_reason=?", True, values.get("cascade_reason")),
-        ("report_missing", "report_missing=1", False, None),
-        ("triggered_by", "triggered_by=?", True, values.get("triggered_by")),
-        ("cascade_task_status", "cascade_task_status=?", True,
-         values.get("cascade_task_status")),
-        ("cascade_prev_event_status", "cascade_prev_event_status=?", True,
-         values.get("cascade_prev_event_status")),
-        # Issue #3433：failed 终态的结构化归因（只有 values 带该键时才写，见调用方）
-        ("failure_info", "failure_info=?", True, values.get("failure_info")),
-    )
-    _sets, _params = [], []
-    if values.get("failure_info") is not None:
-        _specs = _specs + (("failure_info", "failure_info=?", True,
-                            values.get("failure_info")),)
-    for _col, _frag, _has_param, _val in _specs:
+    _sets, _params, _written = [], [], []
+    for _col, _frag, _has_param in _CASCADE_TERMINAL_UPDATE_SPECS:
         if _known and _col not in _known:
             continue
         if _col == "failure_info" and _col not in values:
@@ -3782,13 +3994,17 @@ def _build_cascade_terminal_update(cols: set, values: dict):
             # 其余列（含 report_missing 这类无参常量）始终写。
             continue
         _sets.append(_frag)
+        _written.append(_col)
         if _has_param:
-            _params.append(_val)
+            _params.append(values.get(_col))
     if not _sets:
         raise RuntimeError(f"events no writable terminal column: probed={sorted(_known)}")
     _missing = [c for c in _EVENTS_CASCADE_COLUMNS if _known and c not in _known]
-    return (f"UPDATE events SET {', '.join(_sets)} WHERE seq=?",
-            _params + [values.get("event_seq")], _missing)
+    _sql = f"UPDATE events SET {', '.join(_sets)} WHERE seq=?"
+    _all_params = _params + [values.get("event_seq")]
+    _assert_sql_arity(_sql, _all_params, context="events terminal update",
+                      event_seq=values.get("event_seq") or 0, columns=_written)
+    return (_sql, _all_params, _missing)
 
 
 def _release_event_active_guard(cursor, event_seq: int, triggered_by: str,
@@ -3826,7 +4042,8 @@ def _release_event_active_guard(cursor, event_seq: int, triggered_by: str,
 def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code: int = None,
                                  triggered_by: str = _cascade.TRIGGER_UPDATE_TASK_STATUS,
                                  task_status: str = "", task_result_text: str = None,
-                                 task_id: str = "", failure_phase: str = ""):
+                                 task_id: str = "", failure_phase: str = "",
+                                 ignore_backoff: bool = False):
     """Issue #587/#1938: 任务终态级联事件收敛（事务内，幂等，终态保护）。
 
     仅当事件仍处于活跃态（pending/running/dispatched）时同步为任务终态；
@@ -3845,15 +4062,33 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
     - ``event_active_guard`` 释放移入 ``finally``：UPDATE 失败也删守卫；
     - 失败/降级从静默 WARNING 升级为结构化日志 + 计数指标（Loki/Prometheus 可告警）。
 
-    返回 True 表示本次发生收敛。
+    Issue #4350 变更（``not all arguments converted during string formatting`` 恒定失败）：
+    - 入口过 :func:`_as_terminal_cursor` 方言护栏：裸 pymysql 游标包回 ``_CompatCursor``，
+      ``?`` 占位符不再直送驱动（pymysql 的 ``query % args`` 即该 TypeError 的产生点）；
+    - 终态 UPDATE 的占位符/实参由同一份列清单生成，写入前 :func:`_assert_sql_arity`
+      显式校验数量，错配抛 :class:`CascadeSqlArityError`（带 event_seq/列名/SQL 上下文）；
+    - 恒定失败的 seq 进指数退避（60s → 30min 封顶）并去重日志：同一失败原因只告警一次，
+      原因变化立即再告警；收敛成功即清空状态，正常路径零影响。
+
+    返回 ``True``（本次收敛）/ ``False``（写失败）/ :data:`CASCADE_SKIPPED`
+    （退避窗口内跳过，``bool()`` 为 False 但可被调用方区分，Issue #4350 复审 R1）。
+    ``ignore_backoff=True`` 强制穿透退避窗口（同轮降级重试，复审 R2）。
     """
+    # Issue #4350：单一写入点的方言护栏（裸 pymysql 游标 → 补回 ?→%s 翻译层）
+    cursor = _as_terminal_cursor(cursor)
+    # Issue #4350：恒定失败 seq 退避窗口内直接跳过（不再每 15 分钟 × 4 副本重试刷屏）
+    if not ignore_backoff and _cascade_in_backoff(event_seq):
+        log.debug(f"_cascade_event_terminal: event {event_seq} in failure backoff window, skip")
+        return CASCADE_SKIPPED
     try:
         cursor.execute("SELECT status FROM events WHERE seq=?", (event_seq,))
         row = cursor.fetchone()
         if not row:
+            _cascade_clear_failure(event_seq)
             return False
         _prev_event_status = row[0] or ""
         if _prev_event_status in _TERMINAL_STATUSES:
+            _cascade_clear_failure(event_seq)
             return False
         _task_status = (task_status or status or "").strip()
         _event_status, _event_exit = _cascade.cascade_event_terminal_state(_task_status, exit_code)
@@ -3896,8 +4131,15 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
     except Exception as _e:  # noqa: BLE001
         _reason = _cascade_metrics.classify_failure(_e)
         _cascade_metrics.observe_failed(_reason, stage="prepare")
-        log.error(f"_cascade_event_terminal: failed for event {event_seq} -> {status} "
-                  f"| stage=prepare reason={_reason} | error={_e}")
+        _should_log, _attempt, _delay = _cascade_note_failure(
+            # 复审 Optional：reason 只到 classify_failure 的 4 值枚举会把新故障类
+            # 误判成「原因未变」而吞掉告警；补上异常类名区分（驱动 TypeError / 连接断开等）。
+            event_seq, (task_status or status or ""),
+            f"prepare:{_reason}:{type(_e).__name__}")
+        if _should_log:
+            log.error(f"_cascade_event_terminal: failed for event {event_seq} -> {status} "
+                      f"| stage=prepare reason={_reason} | attempt={_attempt} "
+                      f"backoff={_delay:.0f}s | error={_e}")
         return False
 
     _values = {
@@ -3930,9 +4172,13 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
     except Exception as _e:  # noqa: BLE001
         _reason = _cascade_metrics.classify_failure(_e)
         _cascade_metrics.observe_failed(_reason, stage="update")
-        log.error(f"_cascade_event_terminal: failed for event {event_seq} -> {status} "
-                  f"| stage=update reason={_reason} "
-                  f"missing_columns={','.join(_missing) or '-'} | error={_e}")
+        _should_log, _attempt, _delay = _cascade_note_failure(
+            event_seq, _task_status, f"update:{_reason}:{type(_e).__name__}")
+        if _should_log:
+            log.error(f"_cascade_event_terminal: failed for event {event_seq} -> {status} "
+                      f"| stage=update reason={_reason} "
+                      f"missing_columns={','.join(_missing) or '-'} "
+                      f"| attempt={_attempt} backoff={_delay:.0f}s | error={_e}")
         return False
     finally:
         # Issue #587 审查修复 + #3877：级联收敛须同步释放 event_active_guard（与
@@ -3940,6 +4186,7 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
         # 放在 finally：终态 UPDATE 失败时同样必须释放（原实现写在 UPDATE 之后同一 try，
         # 1054 时整段跳过 → 守卫残留 30min）。
         _release_event_active_guard(cursor, event_seq, triggered_by, _task_status)
+    _cascade_clear_failure(event_seq)
     if _missing:
         _missing_label = _cascade_metrics.observe_degraded(_missing)
         log.warning(f"_cascade_event_terminal: degraded for event {event_seq} -> {status} "

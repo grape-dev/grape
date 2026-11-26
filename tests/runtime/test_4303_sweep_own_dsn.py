@@ -376,13 +376,15 @@ class TestPerSeqDegradation:
         _mk_task("t-i4303-deg", seq_term, "completed", exit_code=0,
                  result_text=real_text)
 
-        with caplog.at_level("WARNING", logger="devops-bot"):
+        # Issue #4350 复审 R1：「级联重试失败」降为 debug（impl 自身已按
+        # reason+异常类名去重打结构化 ERROR + 指标，sweeper 再打 ERROR 会翻倍告警量）。
+        with caplog.at_level("DEBUG", logger="devops-bot"):
             fixed = cleanup.sweep_stuck_events_once(no_start_minutes=10,
                                                    stale_minutes=30)
         assert fixed == 0
         row = _event_row(seq_term)
         assert row[0] == "running", "级联写失败时不得把 completed 任务的事件标成 failed"
-        # 失败原因不静默：per-seq 级联未收敛 + 级联重试失败均有日志
+        # 失败原因不静默：per-seq 级联未收敛为 warning，降级重试失败为 debug
         assert any("per-seq" in r.message and f"seq={seq_term}" in r.message
                    for r in caplog.records)
         assert any("cascade retry failed" in r.message

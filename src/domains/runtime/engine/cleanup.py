@@ -822,7 +822,7 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
        completed/cancelled 任务的事件误标成 failed。
     """
     # Nit 修复（保留）：import 移出 db_lock 临界区（首次导入不应持锁执行）
-    from src.domains.runtime.engine.service import _cascade_event_terminal
+    from src.domains.runtime.engine.service import CASCADE_SKIPPED, _cascade_event_terminal
     fixed = 0
     failed_seqs: list = []
     with _sweep_cursor() as _c:
@@ -841,7 +841,15 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                 if s in terminal_by_seq:
                     # 任务已终态 → 级联到任务终态（探活收敛，幂等）
                     _st, _ec, _tid = terminal_by_seq[s]
-                    if _cascade_event_terminal(_c2, s, _st, exit_code=_ec):
+                    _out = _cascade_event_terminal(_c2, s, _st, exit_code=_ec)
+                    if _out is CASCADE_SKIPPED:
+                        # Issue #4350 复审 R1：退避跳过 ≠ 写失败。只打 debug 且不进
+                        # failed_seqs——否则每轮固定 warning+error 两行，恒定失败场景
+                        # 净日志量反而高于修复前；退避中也不再触发同轮降级重试。
+                        log.debug(f"sweeper: seq={s} in cascade failure backoff window, "
+                                  f"skip retry this round")
+                        continue
+                    if _out:
                         fixed += 1
                         continue
                     # 级联未收敛：事件已终态则本就无需处理；仍活跃说明写路径
@@ -879,11 +887,18 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     # 任务已终态：只级联；级联再失败保留 running 下一轮重试，
                     # 绝不写兜底文案（completed/cancelled 被标 failed 即 #4303
                     # 一刀切事故的复现）。
-                    if _cascade_event_terminal(_fc, s, _rows[-1][0],
-                                               exit_code=_rows[-1][1]):
+                    # Issue #4350 复审 R2：#4303 的「换新游标同轮重试」必须穿透
+                    # 主路径刚才写入的退避窗口，否则同一秒内必被 ≥60s 短路，
+                    # 连接/游标级瞬时故障无法同轮恢复，恢复设计实际失效。
+                    _retry = _cascade_event_terminal(
+                        _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
+                        ignore_backoff=True)
+                    if _retry:
                         fixed += 1
                     else:
-                        log.error(f"sweeper: cascade retry failed for terminal "
+                        # 复审 R1：impl 自身已按 reason+异常类名去重打结构化 ERROR +
+                        # 指标；此处每轮重复 ERROR 只会把恒定失败告警量翻倍，降 debug。
+                        log.debug(f"sweeper: cascade retry failed for terminal "
                                   f"task of seq={s}, leave running for next round")
                     continue
                 _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
@@ -974,13 +989,9 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
         dead = [s for s in seqs if s not in live]
         if dead:
             ph2 = ",".join("?" * len(dead))
-            # 区分「创建任务失败」与「running 超时」：
-            # - 该事件在 agent_tasks 连一条记录都没有 → 极可能是 _create_direct_task/pre 入队失败（INSERT 绑定数错误等），
-            #   结果写明真实根因，避免一律误标"running 超时"（见 agent-tasks-direct-create-binding-fix-design.md §5.4）。
-            # - 有任务记录但非活跃（终态/缺失）→ 才是真正的 running 超时/执行中断。
-            _no_task_txt = "中断：running 超时无任务执行记录，且 agent_tasks 无任何关联行——疑似创建任务失败（create_direct_task/enqueue 未落行，请查服务端日志）"
-            _timeout_txt = "中断：running 超时无活跃任务执行记录（sweeper 兜底回收）"
-            _with_task_rows = set()
+            now_iso = now_utc.isoformat()
+            # 文案区分「创建任务失败」（_NO_TASK_TXT）与「running 超时」（_TIMEOUT_TXT）
+            # 见模块常量注释 / agent-tasks-direct-create-binding-fix-design.md §5.4。
             # Issue #587：超时探活收敛——最近任务已终态时按任务终态映射收敛
             # （cancelled 任务 → 事件 cancelled，不再是 failed；保留业务结论语义），
             # 而非一律标 failed。
@@ -996,38 +1007,11 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
                         _terminal_by_seq[_s] = (_st, _ec, _tid)
             except Exception as _te:
                 log.warning(f"sweeper: terminal task lookup failed: {_te}")
-            try:
-                # Nit 修复：import 移出 db_lock 临界区（首次导入不应持锁执行）
-                from src.domains.runtime.engine.service import (
-                    _cascade_event_terminal, _recover_orphan_event_terminal)
-                with _sweep_cursor() as _c:
-                    _c.execute(f"SELECT DISTINCT event_seq FROM agent_tasks WHERE event_seq IN ({ph2})", dead)
-                    _with_task_rows = {r[0] for r in _c.fetchall()}
-                    # 同一连接上的第二个游标（own 模式不能再用进程主连接 db.cursor()）
-                    _c2 = _c.connection.cursor()
-                    for s in dead:
-                        if s in _terminal_by_seq:
-                            # 任务已终态 → 级联到任务终态（探活收敛，幂等）
-                            _st, _ec, _tid = _terminal_by_seq[s]
-                            if _cascade_event_terminal(_c2, s, _st, exit_code=_ec):
-                                fixed += 1
-                            continue
-                        _has_task_row = s in _with_task_rows
-                        _txt = _timeout_txt if _has_task_row else _no_task_txt
-                        fixed += _recover_orphan_event_terminal(
-                            _c2, s, reason=_txt,
-                            phase="timeout" if _has_task_row else "recover")
-                    _commit()
-            except Exception as e:
-                log.warning(f"sweeper: per-seq recovery failed, fallback bulk: {e}")
-                with _sweep_cursor() as _c:
-                    for s in dead:
-                        try:
-                            fixed += _recover_orphan_event_terminal(
-                                _c, s, reason=_timeout_txt, phase="timeout")
-                        except Exception as _ie:
-                            log.warning(f"sweeper: fallback recovery failed for {s}: {_ie}")
-                    _commit()
+            # Issue #4303：按 seq 逐条精收 + 逐条降级，失败不再整段回落 bulk。
+            # 合并 arch-weekly-11-ljt 时保留本实现：基线侧的批量移植把此处换回了
+            # 裸游标 + _recover_orphan_event_terminal 的旧路径（? 直送驱动必抛
+            # TypeError，正是 #4303/#4350 修掉的缺陷），本 PR 语义以逐条精收为准。
+            fixed += _recover_stuck_events(dead, _terminal_by_seq, now_iso)
             if fixed:
                 log.info(f"sweeper: recovered {fixed} stuck running event(s): {dead}")
             # 取消对应的线程池排队任务（防止 event 已 failed 但子进程还在跑）

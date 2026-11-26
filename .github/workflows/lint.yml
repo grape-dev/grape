@@ -154,7 +154,14 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_3922_branch_ref_validation.py \
                             tests/mgmt/test_issue_4169_scenes_branches_error_map.py
-
+      - name: Cascade terminal arity / backoff regression (issue #4350)
+        # PR #2218 复审 Required：本单新增 17 例 + 退避可见性/同轮重试用例此前只在
+        # 本地跑，未接入 CI 白名单；终态写入点的占位符/实参护栏与退避语义
+        # （skipped 可区分 / ignore_backoff）退回都不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4350_cascade_terminal_arity.py \
+                            tests/runtime/test_cascade_selfreport_2524.py \
+                            tests/runtime/test_issue_3877_cascade_events_columns.py
       - name: Bounded db_lock wait / hold watchdog / external-io gate regression (issue #4295)
         # PR #2205 第 2 轮复审 Required：本单 46 例新增回归此前只在本地跑过——`make lint`
         # 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是「等锁封顶 →

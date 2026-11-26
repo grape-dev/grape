@@ -26,14 +26,19 @@ from typing import Any, Iterable
 
 FAIL_METRIC = "grape_event_cascade_converge_failed_total"
 DEGRADED_METRIC = "grape_event_cascade_converge_degraded_total"
+#: Issue #4350 复审：写入点收到「无 ?→%s 方言层」的裸 pymysql 游标次数。
+#: 进程内告警按游标类型只打一次，跨副本/跨重启的调用方漂移只能靠本计数聚合观测。
+RAW_CURSOR_METRIC = "grape_event_cascade_raw_cursor_total"
 
 #: 收敛失败原因（枚举）：未知列 / 无可写列 / 其它 DB 错误 / 未知
 FAIL_REASONS = ("unknown_column", "no_writable_columns", "db_error", "unknown")
 #: 失败阶段（枚举）：prepare（算终态/取真实结论）/ update（终态 UPDATE）/ guard（守卫释放）
 FAIL_STAGES = ("prepare", "update", "guard")
+#: 裸游标类型标签（枚举）：pymysql 游标类名未知的一律归 other，控制基数
+RAW_CURSOR_TYPES = ("Cursor", "DictCursor", "SSCursor", "SSDictCursor", "other")
 
 _LOCK = threading.Lock()
-#: 已注册的 registry 及其收集器：[{"registry", "failed", "degraded"}]
+#: 已注册的 registry 及其收集器：[{"registry", "failed", "degraded", "raw_cursor"}]
 _INSTALLS: list[dict] = []
 
 
@@ -64,6 +69,13 @@ def install(registry: Any) -> bool:
                     ["missing"],
                     registry=registry,
                 ),
+                "raw_cursor": Counter(
+                    RAW_CURSOR_METRIC,
+                    "Event cascade terminal write point received a raw pymysql cursor "
+                    "without the ?->%s dialect layer (Issue #4350).",
+                    ["cursor_type"],
+                    registry=registry,
+                ),
             }
         except ValueError:  # pragma: no cover - 同一 registry 重复注册
             return False
@@ -92,6 +104,12 @@ def _norm_reason(reason) -> str:
 def _norm_stage(stage) -> str:
     s = (stage or "").strip().lower()
     return s if s in FAIL_STAGES else "update"
+
+
+def cursor_type_label(cursor_type) -> str:
+    """裸游标类型标签值：只放行枚举内的 pymysql 游标类名，其余归 ``other``。"""
+    t = str(cursor_type or "").strip()
+    return t if t in RAW_CURSOR_TYPES else "other"
 
 
 #: 缺列标签最大长度（PR #2157 复审 C3 数值证据门）：Prometheus label 值越长基数越大，
@@ -129,6 +147,20 @@ def observe_degraded(missing_columns: Iterable[str] | None) -> str:
                 inst["degraded"].labels(missing=label).inc()
             except Exception:  # pragma: no cover - prometheus 版本差异
                 pass
+    return label
+
+
+def observe_raw_cursor(cursor_type) -> str:
+    """记录一次「写入点收到裸 pymysql 游标」（Issue #4350 复审），返回标签值。"""
+    label = cursor_type_label(cursor_type)
+    with _LOCK:
+        for inst in _INSTALLS:
+            try:
+                inst["raw_cursor"].labels(cursor_type=label).inc()
+            except Exception:  # pragma: no cover - prometheus 版本差异
+                # 本函数是 PR 新增观测点，按 #4262 ratchet 不新增静默吞异常：
+                # inc 失败即交还标签值（调用方日志照常输出），旁路不阻断主流程。
+                return label
     return label
 
 
