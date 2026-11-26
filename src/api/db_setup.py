@@ -12617,6 +12617,7 @@ register_migration(**_M_SCENE_NODES_SKILL_ID_REPO_SCOPE)
 # ===== Issue #4040：场景 user 档 skill_id 幂等修复（清 id + skill_pending）=====
 # 在 202611240002 之后收口：旧迁移清掉 user 档 id 但未留「待重选」信号；本迁移
 # 改写为 repo/official（同名存在）或清 id + skill_pending（仅 user 档 / 已清历史行）。
+# 版本号 202611260015：原 202611260001 与基线 org 场景 vod 节点补建撞号，刷新基线后顺延改号。
 from src.domains.mgmt.migrations.scene_skill_pending_repair import (
     MIGRATION as _M_SCENE_SKILL_PENDING_REPAIR,
 )

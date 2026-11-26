@@ -1,4 +1,4 @@
-"""场景技能按名禁个人档：存量 user 档 skill_id 幂等修复（Issue #4040，迁移 202611260001）。
+"""场景技能按名禁个人档：存量 user 档 skill_id 幂等修复（Issue #4040，迁移 202611260015）。
 
 背景：#979 的 backfill 曾按 ``user→repo→official`` 把同名个人档写进场景节点
 ``skill_id``；#3789 的 202611240002 把这类 id 清掉但未留下「待重选」信号。
@@ -30,7 +30,7 @@ def _skill_scope(skill_id: int) -> str:
         row = get_skill_by_id(int(skill_id))
         return str((row or {}).get("scope") or "")
     except Exception as e:  # noqa: BLE001 - 读失败按未知档处理，不阻断修复
-        log.warning(f"202611260001: read skill scope failed (id={skill_id}): {e}")
+        log.warning(f"202611260015: read skill scope failed (id={skill_id}): {e}")
         return ""
 
 
@@ -49,7 +49,7 @@ def _user_only(skill_name: str, repo_key: str) -> bool:
         info = get_skill_scope_info(skill_name, repo_key or "")
         return bool(info.get("found")) and not bool(info.get("matched"))
     except Exception as e:  # noqa: BLE001 - 查询失败按「不处理」保守跳过
-        log.warning(f"202611260001: scope lookup failed (name={skill_name}): {e}")
+        log.warning(f"202611260015: scope lookup failed (name={skill_name}): {e}")
         return False
 
 
@@ -125,7 +125,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
                 "SELECT id, repo_key, nodes_json FROM scene_market"
             ).fetchall() or []
         except Exception as e:  # noqa: BLE001 - 表缺失时跳过市场模板
-            log.warning(f"202611260001: scene_market read failed: {e}")
+            log.warning(f"202611260015: scene_market read failed: {e}")
             market_rows = []
 
     for row_id, repo_key, nodes_json in rows:
@@ -133,7 +133,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
         try:
             nodes = json.loads(nodes_json or "[]")
         except Exception as e:  # noqa: BLE001
-            log.warning(f"202611260001: bad nodes_json (scene row={row_id}): {e}")
+            log.warning(f"202611260015: bad nodes_json (scene row={row_id}): {e}")
             continue
         if not isinstance(nodes, list) or not nodes:
             continue
@@ -152,7 +152,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
         try:
             nodes = json.loads(nodes_json or "[]")
         except Exception as e:  # noqa: BLE001
-            log.warning(f"202611260001: bad nodes_json (market row={row_id}): {e}")
+            log.warning(f"202611260015: bad nodes_json (market row={row_id}): {e}")
             continue
         if not isinstance(nodes, list) or not nodes:
             continue
@@ -170,7 +170,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
             report["updated_rows"] += 1
 
     log.info(
-        "202611260001 scene skill user-reference repair report: "
+        "202611260015 scene skill user-reference repair report: "
         f"scanned_rows={report['scanned_rows']} updated_rows={report['updated_rows']} "
         f"rewritten={report['rewritten']} cleared={report['cleared']} "
         f"filled={report['filled']} pending_marked={report['pending_marked']}")
@@ -191,7 +191,7 @@ def verify_scene_skill_pending(conn=None) -> None:
         try:
             nodes = json.loads(nodes_json or "[]")
         except Exception as e:  # noqa: BLE001 - 坏 JSON 已在修复阶段记日志
-            log.debug(f"202611260001: bad nodes_json skipped (scene row={row_id}): {e}")
+            log.debug(f"202611260015: bad nodes_json skipped (scene row={row_id}): {e}")
             continue
         for node in nodes if isinstance(nodes, list) else []:
             if not isinstance(node, dict) or node.get("enabled") is False:
@@ -206,13 +206,13 @@ def verify_scene_skill_pending(conn=None) -> None:
                             node.get("skill") or "", sid))
     if bad:
         raise RuntimeError(
-            "202611260001 post_check 未收敛：repo 级场景仍引用 user 档技能 "
+            "202611260015 post_check 未收敛：repo 级场景仍引用 user 档技能 "
             f"{len(bad)} 处，示例={bad[:5]}")
-    log.info("202611260001 post_check 通过：repo 级场景节点无 user 档技能")
+    log.info("202611260015 post_check 通过：repo 级场景节点无 user 档技能")
 
 
 MIGRATION = {
-    "version": "202611260001",
+    "version": "202611260015",
     "name": "scene-skill-user-reference-pending-repair",
     "kind": "backfill",
     "fn": repair_scene_user_skill_ids,
