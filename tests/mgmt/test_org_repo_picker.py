@@ -105,6 +105,7 @@ def _client(monkeypatch, uid: int = UID, username: str = USERNAME):
     from src.domains.mgmt.routes import org_repos
 
     monkeypatch.setattr(org_repos, "_require_repo_maintainer", lambda user, repo_key: None)
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: ["main", "dev"])
 
     def _fake_user():
         return {"id": uid, "user_id": uid, "username": username, "auth_type": "jwt"}
@@ -168,13 +169,38 @@ def test_batch_bind_links_multiple_and_reports_failures(monkeypatch):
     with db_lock:
         c = db.cursor()
         rows = {
-            r[0]: r[1]
+            r[0]: (r[1], r[2])
             for r in c.execute(
-                "SELECT repo_key, org_id FROM managed_repos WHERE repo_key IN (?, ?)",
+                "SELECT repo_key, org_id, COALESCE(analysis_branch,'') "
+                "FROM managed_repos WHERE repo_key IN (?, ?)",
                 (UNBOUND_KEY, PERSONAL_KEY),
             ).fetchall()
         }
-    assert rows[UNBOUND_KEY] == org_id and rows[PERSONAL_KEY] == org_id
+    assert rows[UNBOUND_KEY] == (org_id, "main")
+    assert rows[PERSONAL_KEY] == (org_id, "main")
+
+
+def test_batch_bind_accepts_branch_map(monkeypatch):
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(UNBOUND_KEY)
+
+    api = _client(monkeypatch)
+    try:
+        r = api.post(
+            f"/api/orgs/{org_id}/repos/batch",
+            json={"repo_keys": [UNBOUND_KEY], "branches": {UNBOUND_KEY: "dev"}},
+        )
+    finally:
+        _close()
+
+    assert r.status_code == 200, r.text
+    assert r.json()["bound"] == 1
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT COALESCE(analysis_branch,'') FROM managed_repos WHERE repo_key=?",
+            (UNBOUND_KEY,),
+        ).fetchone()
+    assert row[0] == "dev"
 
 
 def test_batch_bind_requires_admin(monkeypatch):

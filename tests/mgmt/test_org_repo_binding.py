@@ -102,6 +102,7 @@ def client(monkeypatch):
         return {"id": current["id"], "username": USERNAME, "auth_type": "jwt"}
 
     monkeypatch.setattr(org_repos, "_require_repo_maintainer", lambda user, repo_key: None)
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: ["main", "dev"])
     app.dependency_overrides[get_current_user_or_api_key] = _fake_user
     yield TestClient(app), current
     app.dependency_overrides.clear()
@@ -412,6 +413,100 @@ def test_unbind_uses_cross_instance_dispatch_lease(client, monkeypatch):
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["error_code"] == "ORG_REPO_BUSY"
     assert repo_dispatch_lease_key(REPO_KEY) in seen_keys
+
+
+def _bound_branch(repo_key: str) -> str:
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT COALESCE(analysis_branch,'') FROM managed_repos WHERE repo_key=?",
+            (repo_key,),
+        ).fetchone()
+    return str((row or [""])[0] or "")
+
+
+def test_bind_repo_defaults_to_main_and_persists_branch(client, monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY)
+    monkeypatch.setattr(org_repos, "_repo_branch_names",
+                        lambda repo_key: ["release", "dev", "main"])
+
+    response = api.post(f"/api/orgs/{org_id}/repos", json={"repo_key": REPO_KEY})
+    assert response.status_code == 200, response.text
+    assert response.json()["analysis_branch"] == "main"
+    assert _bound_branch(REPO_KEY) == "main"
+
+
+def test_bind_repo_defaults_to_dev_when_no_main(client, monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY)
+    monkeypatch.setattr(org_repos, "_repo_branch_names",
+                        lambda repo_key: ["release", "dev"])
+
+    response = api.post(f"/api/orgs/{org_id}/repos", json={"repo_key": REPO_KEY})
+    assert response.status_code == 200, response.text
+    assert response.json()["analysis_branch"] == "dev"
+    assert _bound_branch(REPO_KEY) == "dev"
+
+
+def test_bind_repo_requires_branch_when_no_main_dev(client, monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY)
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: ["release"])
+
+    rejected = api.post(f"/api/orgs/{org_id}/repos", json={"repo_key": REPO_KEY})
+    assert rejected.status_code == 400, rejected.text
+    assert rejected.json()["detail"]["error_code"] == "BRANCH_REQUIRED"
+    assert _bound_branch(REPO_KEY) == ""
+
+    accepted = api.post(
+        f"/api/orgs/{org_id}/repos",
+        json={"repo_key": REPO_KEY, "branch": "release"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["analysis_branch"] == "release"
+    assert _bound_branch(REPO_KEY) == "release"
+
+
+def test_bind_repo_rejects_unknown_branch(client, monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY)
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: ["main"])
+
+    response = api.post(
+        f"/api/orgs/{org_id}/repos",
+        json={"repo_key": REPO_KEY, "branch": "dev"},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["error_code"] == "INVALID_BRANCH"
+
+
+def test_bind_repo_accepts_explicit_branch(client, monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY)
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: ["dev", "main"])
+
+    response = api.post(
+        f"/api/orgs/{org_id}/repos",
+        json={"repo_key": REPO_KEY, "branch": "dev"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["analysis_branch"] == "dev"
+    assert _bound_branch(REPO_KEY) == "dev"
 
 
 def test_non_admin_or_non_maintainer_403(client, monkeypatch):

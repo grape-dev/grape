@@ -11234,6 +11234,27 @@ register_migration(
 )
 
 
+def _fn_add_managed_repo_analysis_branch() -> None:
+    """组织关联仓库的仓库地图分析分支（默认 main → dev，需用户显式选择）。"""
+    if _owned_skip("managed_repos", "add analysis_branch"):
+        return
+    with db_lock:
+        c = db.cursor()
+        _ensure_column(
+            c, "managed_repos", "analysis_branch", "TEXT DEFAULT ''",
+            allow_copy=True, strict=True,
+        )
+        db.commit()
+
+
+register_migration(
+    version="202611260003",
+    name="add-managed-repo-analysis-branch",
+    kind="safe",
+    fn=_fn_add_managed_repo_analysis_branch,
+)
+
+
 # ===== Issue #2150：组织上下文 + 组织知识库迁移（存量库幂等补建）=====
 def _fn_create_org_context_table() -> None:
     """建 org_context 表 + 查询索引（CREATE IF NOT EXISTS 幂等）。"""

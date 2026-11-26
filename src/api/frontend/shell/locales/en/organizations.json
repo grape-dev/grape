@@ -206,7 +206,16 @@
       "picker_binding": "Linking...",
       "picker_success": "Linked {n} repository(ies)",
       "picker_partial": "{ok} succeeded, {failed} failed: {msg}",
-      "picker_count": "{n} selected"
+      "picker_count": "{n} selected",
+      "picker_branch": "Analysis branch",
+      "picker_branch_placeholder": "Select a branch",
+      "picker_branch_loading": "Loading branches...",
+      "picker_branch_none": "No branches available; this repository cannot be linked",
+      "picker_branch_load_failed": "Failed to load branches: {msg}",
+      "picker_branch_required": "Select an analysis branch for every selected repository",
+      "picker_branch_hint": "Defaults to main, then dev; select manually when neither exists",
+      "branch_label": "Branch: {branch}",
+      "branch_unset": "Branch: not set (defaults to main / dev)"
     },
     "demands": {
       "title": "Organization Demands",

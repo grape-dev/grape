@@ -98,7 +98,7 @@ def _analysis_instruction(org_id: str) -> str:
         "1. 调用 GET $GRAPE_SERVER_URL/api/orgs/{org_id}/repo-analysis/targets?mode=all "
         "获取目标仓库列表；若为空（组织仅剩组织自动仓库），直接输出 SKIPPED: no linked repos 并结束。\n"
         "2. 对每个目标仓库调用 GET $GRAPE_SERVER_URL/api/orgs/{org_id}/repo-analysis/context/{repo_key} "
-        "获取分析上下文。\n"
+        "获取分析上下文（含 branch；只使用该分支的 README/CAPABILITIES 等内容，不要混用其他分支）。\n"
         "3. 按 org-repo-analyzer 技能要求产出结构化 JSON，并 POST 到 "
         "$GRAPE_SERVER_URL/api/orgs/{org_id}/repo-map/{repo_key}/ai-result。\n"
         "4. 覆盖旧结果；不要修改仓库代码、不要建 Issue/PR。\n"

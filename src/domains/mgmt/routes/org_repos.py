@@ -16,6 +16,7 @@ from src.domains.mgmt.user.org_db import (
     is_org_personal,
     list_bindable_repos,
     list_org_repos,
+    set_managed_repo_analysis_branch,
     transfer_managed_repo_to_org,
     unbind_managed_repo_from_org,
 )
@@ -27,6 +28,7 @@ router = APIRouter(prefix="/api/orgs", tags=["orgs"])
 class BindRepoBody(BaseModel):
     repo_key: str = ""
     full_name: str = ""
+    branch: str = ""
 
 
 class ConfirmBody(BaseModel):
@@ -165,6 +167,7 @@ def _repo_payload(row: dict) -> dict:
         "linked_by": str(row.get("linked_by") or ""),
         "linked_at": row.get("linked_at") or "",
         "webhook_id": int(row.get("webhook_id") or 0),
+        "analysis_branch": str(row.get("analysis_branch") or ""),
     }
 
 
@@ -201,7 +204,60 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     return {"repos": out, "org_repo_key": org_repo_key}
 
 
-def _bind_one(org: dict, org_id: str, user: dict, repo_key: str) -> dict:
+def _repo_branch_names(repo_key: str) -> list[str]:
+    """读取仓库分支名（关联时的默认分支选择/校验）。"""
+    provider, owner, name = parse_repo_key(repo_key)
+    if not (provider and owner and name):
+        raise _error(400, "INVALID_REPO_KEY", "Invalid repository key")
+    from src.domains.mgmt.user.db import get_repo_token_with_refresh
+    from src.domains.runtime.public import VcsApiClient
+
+    token = get_repo_token_with_refresh(repo_key) or ""
+    if not token:
+        raise _error(503, "BRANCH_LIST_FAILED", "无法查询仓库分支：缺少仓库凭据")
+    try:
+        branches = VcsApiClient(provider, token, owner, name).list_branches(
+            with_truncation=True)
+        if isinstance(branches, tuple):
+            branches, _truncated = branches
+    except Exception as exc:  # noqa: BLE001 - 统一转可读 502
+        raise _error(502, "BRANCH_LIST_FAILED", f"查询仓库分支失败：{exc}") from exc
+    names = []
+    for item in branches or []:
+        if isinstance(item, str):
+            names.append(item)
+        elif isinstance(item, dict):
+            names.append(str(item.get("name") or ""))
+    return [n for n in names if n]
+
+
+def _resolve_analysis_branch(repo_key: str, requested: str = "") -> str:
+    """选定分析分支：显式值必须存在；否则 main → dev；都没有必须由用户选择。"""
+    branches = _repo_branch_names(repo_key)
+    requested = str(requested or "").strip()
+    if requested:
+        if requested not in branches:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "error_code": "INVALID_BRANCH",
+                "message": f"分支 '{requested}' 不存在",
+                "branches": branches,
+            })
+        return requested
+    if "main" in branches:
+        return "main"
+    if "dev" in branches:
+        return "dev"
+    raise HTTPException(status_code=400, detail={
+        "code": 400,
+        "error_code": "BRANCH_REQUIRED",
+        "message": "该仓库没有 main/dev 分支，请选择分析分支",
+        "branches": branches,
+    })
+
+
+def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
+              branch: str = "") -> dict:
     """单个仓库关联核心（单条/批量路由共用；鉴权由调用方完成）。"""
     _require_repo_maintainer(user, repo_key)
 
@@ -210,6 +266,10 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str) -> dict:
         raise _error(404, "REPO_NOT_HOSTED", "Repository is not hosted")
     current_org = str(row.get("org_id") or "")
     if current_org == org_id:
+        if branch:
+            resolved = _resolve_analysis_branch(repo_key, branch)
+            set_managed_repo_analysis_branch(repo_key, org_id, resolved)
+            row = get_managed_repo_binding(repo_key) or row
         return _repo_payload(row)
     allowed_source_org_id = ""
     if current_org:
@@ -217,6 +277,7 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str) -> dict:
             allowed_source_org_id = current_org
         else:
             raise _error(409, "REPO_ALREADY_BOUND", "Repository is already bound to another organization")
+    resolved_branch = _resolve_analysis_branch(repo_key, branch)
     bind_result = bind_managed_repo_to_org(
         repo_key,
         org_id,
@@ -224,8 +285,11 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str) -> dict:
         is_org_repo=0,
         max_repos=int(org.get("max_repos") or 0),
         allowed_source_org_id=allowed_source_org_id,
+        analysis_branch=resolved_branch,
     )
     if bind_result == "already_bound":
+        if resolved_branch:
+            set_managed_repo_analysis_branch(repo_key, org_id, resolved_branch)
         return _repo_payload(get_managed_repo_binding(repo_key) or row)
     if bind_result == "quota":
         raise _error(409, "ORG_REPO_QUOTA_EXCEEDED", "Organization repository quota exceeded")
@@ -254,11 +318,12 @@ def bind_repo(org_id: str, body: BindRepoBody, user: dict = Depends(require_no_s
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
     repo_key = _normalize_repo_key(body)
-    return _bind_one(org, org_id, user, repo_key)
+    return _bind_one(org, org_id, user, repo_key, branch=body.branch)
 
 
 class BindReposBatchBody(BaseModel):
     repo_keys: list[str] = []
+    branches: dict[str, str] = {}
 
 
 @router.post("/{org_id}/repos/batch", operation_id="org_repos_bind_batch",
@@ -276,7 +341,10 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
             if repo_key in seen:
                 continue
             seen.add(repo_key)
-            payload = _bind_one(org, org_id, user, repo_key)
+            payload = _bind_one(
+                org, org_id, user, repo_key,
+                branch=str((body.branches or {}).get(raw) or ""),
+            )
             results.append({"repo_key": repo_key, "ok": True, "repo": payload})
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {}

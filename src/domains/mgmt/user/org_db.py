@@ -509,7 +509,8 @@ def get_managed_repo_binding(repo_key: str) -> dict | None:
         c = db.cursor()
         c.execute(
             "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
-            "org_id, is_org_repo, linked_by, linked_at, created_at "
+            "org_id, is_org_repo, linked_by, linked_at, created_at, "
+            "COALESCE(analysis_branch,'') AS analysis_branch "
             "FROM managed_repos WHERE repo_key=?",
             (repo_key,),
         )
@@ -610,7 +611,8 @@ def list_org_repos(org_id: str) -> list[dict]:
             "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
             "org_id, is_org_repo, linked_by, linked_at, created_at, "
             "COALESCE(dev_scene,'') AS dev_scene, "
-            "COALESCE(scene_recommend_config,'') AS scene_recommend_config "
+            "COALESCE(scene_recommend_config,'') AS scene_recommend_config, "
+            "COALESCE(analysis_branch,'') AS analysis_branch "
             "FROM managed_repos WHERE org_id=? ORDER BY full_name",
             (org_id,),
         )
@@ -635,7 +637,8 @@ def list_bindable_repos(org_id: str, user_id: str) -> list[dict]:
         c.execute(
             "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
             "m.org_id, COALESCE(m.is_org_repo, 0) AS is_org_repo, "
-            "m.linked_by, m.linked_at, m.created_at "
+            "m.linked_by, m.linked_at, m.created_at, "
+            "COALESCE(m.analysis_branch,'') AS analysis_branch "
             "FROM managed_repos m "
             "WHERE EXISTS (SELECT 1 FROM user_repos u WHERE u.repo_key=m.repo_key "
             "              AND u.user_id=? AND (u.is_join=1 OR u.is_admin=1)) "
@@ -666,7 +669,8 @@ def count_org_repos(org_id: str) -> int:
 
 def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
                              is_org_repo: int = 0, *, max_repos: int = 0,
-                             allowed_source_org_id: str = "") -> str:
+                             allowed_source_org_id: str = "",
+                             analysis_branch: str = "") -> str:
     """Bind a hosted repo and enforce quota under a DB lease.
 
     Returns: bound / already_bound / conflict / quota / not_hosted / busy.
@@ -731,9 +735,11 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
                     return "quota"
             c.execute(
                 "UPDATE managed_repos "
-                "SET org_id=?, is_org_repo=?, linked_by=?, linked_at=datetime('now') "
+                "SET org_id=?, is_org_repo=?, linked_by=?, linked_at=datetime('now'), "
+                "analysis_branch=COALESCE(NULLIF(?, ''), analysis_branch) "
                 "WHERE repo_key=? AND COALESCE(org_id, 0)=?",
-                (target_org_id, int(bool(is_org_repo)), user_id, repo_key, latest_org),
+                (target_org_id, int(bool(is_org_repo)), user_id,
+                 str(analysis_branch or ""), repo_key, latest_org),
             )
             if c.rowcount <= 0:
                 db.rollback()
@@ -742,6 +748,20 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
             return "bound"
     finally:
         release_lock(lock_key)
+
+
+def set_managed_repo_analysis_branch(repo_key: str, org_id: str, branch: str) -> bool:
+    """更新已关联仓库的分析分支（关联/编辑共用；仅本组织行生效）。"""
+    branch = str(branch or "").strip()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE managed_repos SET analysis_branch=? "
+            "WHERE repo_key=? AND org_id=?",
+            (branch, repo_key, org_id),
+        )
+        db.commit()
+        return c.rowcount > 0
 
 
 def unbind_managed_repo_from_org(repo_key: str, org_id: str) -> str:

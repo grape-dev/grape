@@ -388,6 +388,7 @@ def analysis_context(org_id: str, repo_key: str, *, max_chars: int = 60000) -> d
         "graph": str(sources.get("graph") or ""),
         "org_context": str(sources.get("org_context") or ""),
         "source_commit": str(sources.get("source_commit") or ""),
+        "branch": str(sources.get("branch") or ""),
     }
     # 总体截断，避免 prompt 爆炸（B2：预算值保持 base 60000，调整需独立测量）
     total = 0
@@ -571,44 +572,51 @@ def _owner_identity(org: dict) -> tuple[str, str]:
 
 
 def _repo_sources(org: dict, row: dict) -> dict:
-    """汇总摘要来源：README、project-info、组织上下文镜像、仓库元信息。"""
+    """汇总摘要来源：README、project-info、组织上下文镜像、仓库元信息。
+
+    ``analysis_branch`` 非空时，只读取该分支的远端 README / CAPABILITIES 等文件，
+    不再混入本地默认分支的 project-info，避免分析结果与选择的分支不一致。
+    """
     repo_key = str(row.get("repo_key") or "")
     provider, owner, name = parse_repo_key(repo_key)
+    branch = str(row.get("analysis_branch") or "").strip()
     sources = {
         "readme": "", "readme_local": "", "repo_map_doc": "",
         "capabilities": "", "graph": "", "org_context": "",
         "description": str(row.get("description") or ""), "source_commit": "",
+        "branch": branch,
         "provider": provider, "owner": owner, "name": name,
     }
     repo_root = workspace_repo_dir(repo_key)
-    pi_dir = __import__("os").path.join(repo_root, "project-info")
-    sources["capabilities"] = _read(__import__("os").path.join(pi_dir, "project-capabilities.md"))
-    sources["graph"] = _read(__import__("os").path.join(pi_dir, "project-graph.md"))
-    # 仓库自己维护的能力清单/地图（优先级高于自动生成的能力基线）。
-    for rel in ("REPO_MAP.md", "CAPABILITIES.md", "docs/repo-capabilities.md",
-                "docs/capabilities.md", ".grape/repo-map.md"):
-        doc = _read(__import__("os").path.join(repo_root, rel))
-        if doc:
-            sources["repo_map_doc"] = doc
-            break
-    for rel in ("README.md", "README.zh.md", "docs/README.md"):
-        readme_local = _read(__import__("os").path.join(repo_root, rel))
-        if readme_local:
-            sources["readme_local"] = _clip(readme_local)
-            break
-    meta_raw = _read(__import__("os").path.join(pi_dir, ".metadata.json"))
-    if meta_raw:
-        try:
-            meta = json.loads(meta_raw)
-            sources["source_commit"] = str(meta.get("last_commit_sha") or "")
-            sources["description"] = sources["description"] or str(meta.get("note") or "")
-        except Exception:
-            pass
+    pi_dir = os.path.join(repo_root, "project-info")
+    if not branch:
+        sources["capabilities"] = _read(os.path.join(pi_dir, "project-capabilities.md"))
+        sources["graph"] = _read(os.path.join(pi_dir, "project-graph.md"))
+        # 仓库自己维护的能力清单/地图（优先级高于自动生成的能力基线）。
+        for rel in ("REPO_MAP.md", "CAPABILITIES.md", "docs/repo-capabilities.md",
+                    "docs/capabilities.md", ".grape/repo-map.md"):
+            doc = _read(os.path.join(repo_root, rel))
+            if doc:
+                sources["repo_map_doc"] = doc
+                break
+        for rel in ("README.md", "README.zh.md", "docs/README.md"):
+            readme_local = _read(os.path.join(repo_root, rel))
+            if readme_local:
+                sources["readme_local"] = _clip(readme_local)
+                break
+        meta_raw = _read(os.path.join(pi_dir, ".metadata.json"))
+        if meta_raw:
+            try:
+                meta = json.loads(meta_raw)
+                sources["source_commit"] = str(meta.get("last_commit_sha") or "")
+                sources["description"] = sources["description"] or str(meta.get("note") or "")
+            except Exception:
+                pass
 
     # 组织仓库 org-context 镜像中的仓库条目（如果本地工作副本存在）
     org_repo_key = str(org.get("org_repo_key") or "")
     if org_repo_key:
-        sync_dir = __import__("os").path.join(
+        sync_dir = os.path.join(
             workspace_repo_dir(org_repo_key), "org-context-sync", "org-context", "repos",
             provider or "", owner or "", name or "", "context.md")
         sources["org_context"] = _read(sync_dir)
@@ -628,17 +636,26 @@ def _repo_sources(org: dict, row: dict) -> dict:
                 info = client.get_repo_info() or {}
                 if isinstance(info, dict):
                     sources["description"] = sources["description"] or str(info.get("description") or "")
-                readme = client.get_readme() or {}
-                sources["readme"] = _clip(str(readme.get("content") or ""))
+                if branch:
+                    for rel in ("README.md", "README.zh.md", "readme.md"):
+                        doc = client.get_file(rel, ref=branch) or {}
+                        content = str(doc.get("content") or "")
+                        if content:
+                            sources["readme"] = _clip(content)
+                            break
+                else:
+                    readme = client.get_readme() or {}
+                    sources["readme"] = _clip(str(readme.get("content") or ""))
                 if not sources["repo_map_doc"]:
                     for rel in ("CAPABILITIES.md", "REPO_MAP.md",
                                 "docs/repo-capabilities.md", "docs/capabilities.md"):
-                        doc = client.get_file(rel) or {}
+                        doc = (client.get_file(rel, ref=branch) if branch
+                               else client.get_file(rel)) or {}
                         content = str(doc.get("content") or "")
                         if content:
                             sources["repo_map_doc"] = _clip(content)
                             break
-                if not sources["readme_local"] and not sources["readme"]:
+                if not branch and not sources["readme_local"] and not sources["readme"]:
                     remote_readme = client.get_file("README.md") or {}
                     sources["readme_local"] = _clip(str(remote_readme.get("content") or ""))
     except Exception as exc:
@@ -1196,6 +1213,7 @@ def list_repo_map(org_id: str) -> dict:
             "other_capabilities": ai.get("other_capabilities") or [],
             "confidence": m.get("confidence") or 0,
             "source_commit": m.get("source_commit") or "",
+            "analysis_branch": str(row.get("analysis_branch") or ""),
             "error": m.get("error") or "",
             "analyzed_at": m.get("analyzed_at") or "",
             "has_summary": bool(m.get("summary_md")),

@@ -168,6 +168,14 @@
                     >
                     <span class="org-repo__meta">{{ repo.full_name || repo.repo_key }}</span>
                     <span
+                      v-if="repo.analysis_branch"
+                      class="org-repo-map__branch"
+                      >{{ ct('organizations.workbench.repos.branch_label', { branch: repo.analysis_branch }) }}</span
+                    >
+                    <span v-else class="org-repo-map__branch org-repo-map__branch--unset">{{
+                      ct('organizations.workbench.repos.branch_unset')
+                    }}</span>
+                    <span
                       v-if="((repoMapItem(repo) || {}).domains || []).length"
                       class="org-repo-map__tags"
                     >
@@ -587,34 +595,78 @@
           <div v-else-if="!filteredBindRepos.length" class="org__hint">
             {{ ct('organizations.workbench.repos.picker_empty') }}
           </div>
-          <label
+          <div
             v-for="r in filteredBindRepos"
             :key="r.repo_key"
             class="org-bind__item"
           >
-            <input
-              type="checkbox"
-              :checked="bindRepoSelected.includes(r.repo_key)"
-              @change="toggleBindRepo(r.repo_key)"
-            />
-            <span class="org-bind__info">
-              <span class="org-bind__name">{{ r.full_name || r.repo_key }}</span>
-              <span class="org-bind__meta">{{ r.repo_key }}</span>
+            <label class="org-bind__main">
+              <input
+                type="checkbox"
+                :checked="bindRepoSelected.includes(r.repo_key)"
+                @change="toggleBindRepo(r.repo_key)"
+              />
+              <span class="org-bind__info">
+                <span class="org-bind__name">{{ r.full_name || r.repo_key }}</span>
+                <span class="org-bind__meta">{{ r.repo_key }}</span>
+              </span>
+              <span v-if="r.from_personal" class="org__badge">{{
+                ct('organizations.workbench.repos.picker_from_personal')
+              }}</span>
+            </label>
+            <span
+              v-if="bindRepoSelected.includes(r.repo_key)"
+              class="org-bind__branch"
+            >
+              <span
+                v-if="bindRepoBranchLoading[r.repo_key]"
+                class="org-bind__branch-hint"
+                >{{ ct('organizations.workbench.repos.picker_branch_loading') }}</span
+              >
+              <template v-else-if="(bindRepoBranchOptions[r.repo_key] || []).length">
+                <span class="org-bind__branch-label">{{
+                  ct('organizations.workbench.repos.picker_branch')
+                }}</span>
+                <select
+                  v-model="bindRepoBranches[r.repo_key]"
+                  class="org-bind__branch-select"
+                >
+                  <option value="" disabled>{{
+                    ct('organizations.workbench.repos.picker_branch_placeholder')
+                  }}</option>
+                  <option
+                    v-for="b in bindRepoBranchOptions[r.repo_key]"
+                    :key="b"
+                    :value="b"
+                  >
+                    {{ b }}
+                  </option>
+                </select>
+              </template>
+              <span
+                v-else-if="bindRepoBranchError[r.repo_key]"
+                class="org-bind__branch-error"
+                >{{ bindRepoBranchError[r.repo_key] }}</span
+              >
             </span>
-            <span v-if="r.from_personal" class="org__badge">{{
-              ct('organizations.workbench.repos.picker_from_personal')
-            }}</span>
-          </label>
+          </div>
         </div>
         <div class="org__meta">
           {{ ct('organizations.workbench.repos.picker_count', { n: bindRepoSelected.length }) }}
+        </div>
+        <div class="org__meta">
+          {{ ct('organizations.workbench.repos.picker_branch_hint') }}
         </div>
       </div>
       <template #footer>
         <AGButton size="sm" variant="plain" @click="showBindRepo = false">{{
           ct('common.cancel')
         }}</AGButton>
-        <AGButton size="sm" :disabled="bindRepoSubmitting" @click="submitBindRepos">
+        <AGButton
+          size="sm"
+          :disabled="bindRepoSubmitting || !bindRepoSelectionReady"
+          @click="submitBindRepos"
+        >
           {{
             bindRepoSubmitting
               ? ct('organizations.workbench.repos.picker_binding')
@@ -888,6 +940,10 @@ const bindRepoOptions = ref([])
 const bindRepoSearch = ref('')
 const bindRepoSelected = ref([])
 const bindRepoSubmitting = ref(false)
+const bindRepoBranches = ref({})
+const bindRepoBranchOptions = ref({})
+const bindRepoBranchLoading = ref({})
+const bindRepoBranchError = ref({})
 const showMapSummary = ref(false)
 const mapSummaryTitle = ref('')
 const mapSummary = ref({})
@@ -980,6 +1036,12 @@ const filteredBindRepos = computed(() => {
       String(r.repo_key || '').toLowerCase().includes(q)
     )
   })
+})
+const bindRepoSelectionReady = computed(() => {
+  if (!bindRepoSelected.value.length) return false
+  return bindRepoSelected.value.every(
+    (key) => !bindRepoBranchLoading.value[key] && !!bindRepoBranches.value[key]
+  )
 })
 
 function _summarySection(md, title) {
@@ -1490,6 +1552,10 @@ function openBindRepo() {
   bindRepoSearch.value = ''
   bindRepoSelected.value = []
   bindRepoOptions.value = []
+  bindRepoBranches.value = {}
+  bindRepoBranchOptions.value = {}
+  bindRepoBranchLoading.value = {}
+  bindRepoBranchError.value = {}
   bindRepoLoading.value = true
   G.API.get('/orgs/' + detailId.value + '/repos/available')
     .then(function (d) {
@@ -1510,14 +1576,75 @@ function toggleBindRepo(key) {
   const list = bindRepoSelected.value.slice()
   const idx = list.indexOf(key)
   if (idx >= 0) list.splice(idx, 1)
-  else list.push(key)
+  else {
+    list.push(key)
+    loadBindRepoBranches(key)
+  }
   bindRepoSelected.value = list
+}
+function loadBindRepoBranches(key) {
+  if (!key || bindRepoBranchOptions.value[key] || bindRepoBranchLoading.value[key]) return
+  const row = (bindRepoOptions.value || []).find((r) => r.repo_key === key)
+  const fullName = String((row && row.full_name) || '').trim()
+  const parts = fullName.split('/')
+  if (parts.length < 2) {
+    bindRepoBranchError.value = {
+      ...bindRepoBranchError.value,
+      [key]: ct('organizations.workbench.repos.picker_branch_none'),
+    }
+    return
+  }
+  bindRepoBranchLoading.value = { ...bindRepoBranchLoading.value, [key]: true }
+  G.API.get(
+    '/scenes/branches/' +
+      encodeURIComponent(parts[0]) +
+      '/' +
+      encodeURIComponent(parts[1]) +
+      '?repo_key=' +
+      encodeURIComponent(key)
+  )
+    .then(function (d) {
+      const names = ((d && d.branches) || [])
+        .map((x) => (typeof x === 'string' ? x : String((x && x.name) || '')))
+        .filter(Boolean)
+      bindRepoBranchOptions.value = { ...bindRepoBranchOptions.value, [key]: names }
+      let pick = String(bindRepoBranches.value[key] || '')
+      if (!pick) pick = names.includes('main') ? 'main' : names.includes('dev') ? 'dev' : ''
+      bindRepoBranches.value = { ...bindRepoBranches.value, [key]: pick }
+      bindRepoBranchError.value = {
+        ...bindRepoBranchError.value,
+        [key]: names.length ? '' : ct('organizations.workbench.repos.picker_branch_none'),
+      }
+    })
+    .catch(function (e) {
+      bindRepoBranches.value = { ...bindRepoBranches.value, [key]: '' }
+      bindRepoBranchError.value = {
+        ...bindRepoBranchError.value,
+        [key]: ct('organizations.workbench.repos.picker_branch_load_failed', {
+          msg: (e && e.message) || e,
+        }),
+      }
+    })
+    .then(function () {
+      bindRepoBranchLoading.value = { ...bindRepoBranchLoading.value, [key]: false }
+    })
 }
 function submitBindRepos() {
   const keys = bindRepoSelected.value.slice()
   if (!keys.length) return G.app.showToast(ct('organizations.workbench.repos.picker_none'))
+  const branches = {}
+  for (const key of keys) {
+    const branch = String((bindRepoBranches.value || {})[key] || '').trim()
+    if (!branch) {
+      return G.app.showToast(ct('organizations.workbench.repos.picker_branch_required'))
+    }
+    branches[key] = branch
+  }
   bindRepoSubmitting.value = true
-  G.API.post('/orgs/' + detailId.value + '/repos/batch', { repo_keys: keys }, 120000)
+  G.API.post('/orgs/' + detailId.value + '/repos/batch', {
+    repo_keys: keys,
+    branches,
+  }, 120000)
     .then(function (res) {
       bindRepoSubmitting.value = false
       showBindRepo.value = false
@@ -2572,6 +2699,13 @@ if (props.initialCreate && !props.initialDetailId) {
   font-size: 11px;
   color: var(--c-text-3);
 }
+.org-repo-map__branch {
+  font-size: 11px;
+  color: var(--c-text-3);
+}
+.org-repo-map__branch--unset {
+  opacity: 0.7;
+}
 .org-repo__actions {
   display: flex;
   align-items: center;
@@ -2889,6 +3023,39 @@ if (props.initialCreate && !props.initialDetailId) {
 }
 .org-bind__item:hover {
   background: var(--c-bg);
+}
+.org-bind__main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.org-bind__branch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.org-bind__branch-label,
+.org-bind__branch-hint {
+  font-size: 11px;
+  color: var(--c-text-3);
+}
+.org-bind__branch-select {
+  max-width: 160px;
+  padding: 3px 6px;
+  border: 1px solid var(--glass-border);
+  border-radius: 6px;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-size: 12px;
+}
+.org-bind__branch-error {
+  max-width: 220px;
+  font-size: 11px;
+  color: var(--r);
 }
 .org-bind__item input[type='checkbox'] {
   width: 15px;

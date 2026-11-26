@@ -104,6 +104,91 @@ def test_analyze_repo_builds_summary_and_mirror(monkeypatch):
     ]
 
 
+def test_repo_sources_reads_selected_branch_instead_of_local_default(tmp_path, monkeypatch):
+    from src.domains.mgmt import org_repo_map as mod
+    from src.domains.runtime import public as runtime_public
+
+    org = _seed()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE managed_repos SET analysis_branch='dev' WHERE repo_key=?",
+            (REPO_KEY,),
+        )
+        db.commit()
+    (tmp_path / "README.md").write_text("# local default README", encoding="utf-8")
+    monkeypatch.setattr(mod, "workspace_repo_dir", lambda repo_key: str(tmp_path))
+    monkeypatch.setattr(mod, "_owner_identity", lambda org: ("1", "tester"))
+    import src.api.deps as deps
+    monkeypatch.setattr(deps, "get_user_token_for", lambda *a, **kw: "tok")
+
+    calls = []
+
+    class _FakeClient:
+        def __init__(self, provider, token, owner, name):
+            self.provider = provider
+
+        def get_repo_info(self):
+            return {"description": "remote description"}
+
+        def get_file(self, path, ref=""):
+            calls.append((path, ref))
+            if path == "README.md":
+                return {"content": "# dev branch README"}
+            return {"content": ""}
+
+        def get_readme(self):
+            return {"content": "# default branch README"}
+
+    monkeypatch.setattr(runtime_public, "VcsApiClient", _FakeClient)
+
+    from src.domains.mgmt.user.org_db import list_org_repos
+    row = next(r for r in list_org_repos(org["id"]) if r["repo_key"] == REPO_KEY)
+    sources = mod._repo_sources(org, row)
+
+    assert sources["branch"] == "dev"
+    assert sources["readme"] == "# dev branch README"
+    assert sources["readme_local"] == ""
+    assert ("README.md", "dev") in calls
+    assert all(ref == "dev" for _path, ref in calls)
+
+
+def test_analysis_context_and_map_expose_selected_branch(monkeypatch):
+    from src.domains.mgmt import org_repo_map as mod
+
+    org = _seed()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE managed_repos SET analysis_branch='dev' WHERE repo_key=?",
+            (REPO_KEY,),
+        )
+        db.commit()
+    monkeypatch.setattr(
+        mod, "_repo_sources",
+        lambda org, row: {
+            "readme": "# dev branch README",
+            "capabilities": "",
+            "graph": "",
+            "repo_map_doc": "",
+            "org_context": "",
+            "description": "",
+            "source_commit": "",
+            "branch": "dev",
+            "provider": "gitcode",
+            "owner": "map-org",
+            "name": "order-service",
+        },
+    )
+
+    ctx = mod.analysis_context(org["id"], REPO_KEY)
+    assert ctx["branch"] == "dev"
+    assert ctx["readme"] == "# dev branch README"
+
+    data = mod.list_repo_map(org["id"])
+    assert data["repos"][0]["analysis_branch"] == "dev"
+
+
 def test_save_ai_result_v2_renders_core_first_without_interfaces_or_paths():
     """能力摘要按「核心功能 → 核心职责 → 其他能力」组织，不展示接口/文件路径。"""
     from src.domains.mgmt import org_repo_map as mod

@@ -206,7 +206,16 @@
       "picker_binding": "关联中...",
       "picker_success": "已关联 {n} 个仓库",
       "picker_partial": "成功 {ok} 个，失败 {failed} 个：{msg}",
-      "picker_count": "已选 {n} 个"
+      "picker_count": "已选 {n} 个",
+      "picker_branch": "分析分支",
+      "picker_branch_placeholder": "请选择分支",
+      "picker_branch_loading": "加载分支中...",
+      "picker_branch_none": "该仓库没有可用分支，无法关联",
+      "picker_branch_load_failed": "分支加载失败：{msg}",
+      "picker_branch_required": "请为每个已选仓库选择分析分支",
+      "picker_branch_hint": "默认优先 main，其次 dev；都没有时需手动选择",
+      "branch_label": "分支：{branch}",
+      "branch_unset": "分支：未设置（默认 main / dev）"
     },
     "demands": {
       "title": "组织需求",
