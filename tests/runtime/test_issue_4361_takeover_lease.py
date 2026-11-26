@@ -11,6 +11,7 @@
 """
 
 import json
+import os
 import time
 
 import pytest
@@ -453,6 +454,11 @@ def test_sweeper_real_redispatch_creates_new_task(client):
     覆盖 QA 指出的「重派核心路径未被真实执行」缺口：sweeper 回收后事件回到可执行状态，
     并落一条真实的新 agent_task（旧任务被重派取消/替换），同时回收+重派审计都在。
     """
+    # Issue #4443（weekly-13 新增）派发前置空候选闸门与本用例正交：测试环境不注册
+    # 引擎，结构性空候选会把重派新任务立即判 failed，掩盖「重派是否落库」这一被测
+    # 断言。本用例只验证 sweeper→redispatch 通道，故显式关闭该闸（生产有引擎时
+    # 闸不会命中 takeover 重派；闸与 take 交的交互由 #4443 自带用例覆盖）。
+    os.environ["QUEUE_STARVED_GATE"] = "0"
     _seed()
     _seed_runtime()
     try:
