@@ -58,7 +58,8 @@ def _body():
 
 
 def _post(monkeypatch, token=WRONG):
-    monkeypatch.setattr(W, "_expected_webhook_token", lambda repo, provider: EXPECTED)
+    monkeypatch.setattr(W, "_webhook_config",
+                        lambda repo, provider: {"webhook_token": EXPECTED})
     monkeypatch.setattr(W, "run_pipeline", lambda *a, **k: pytest.fail("must not dispatch"))
     headers = {"X-Gitcode-Token": token, "X-Gitcode-Event": "Push Hook"} if token else \
         {"X-Gitcode-Event": "Push Hook"}
@@ -112,7 +113,7 @@ def test_ledger_failure_does_not_change_403(monkeypatch):
 
 
 def test_gitcode_404_unmanaged_logs_event_and_ip(monkeypatch, caplog):
-    monkeypatch.setattr(W, "_expected_webhook_token", lambda repo, provider: "")
+    monkeypatch.setattr(W, "_webhook_config", lambda repo, provider: {})
     caplog.set_level("WARNING")
     r = TestClient(app).post("/webhook/gitcode", content=_body(),
                              headers={"X-Gitcode-Event": "Push Hook"})
@@ -124,7 +125,8 @@ def test_gitcode_404_unmanaged_logs_event_and_ip(monkeypatch, caplog):
 
 
 def test_github_token_403_also_recorded(monkeypatch, caplog):
-    monkeypatch.setattr(W, "_expected_webhook_token", lambda repo, provider: EXPECTED)
+    monkeypatch.setattr(W, "_webhook_config",
+                        lambda repo, provider: {"webhook_token": EXPECTED})
     monkeypatch.setattr(W, "run_pipeline", lambda *a, **k: pytest.fail("must not dispatch"))
     caplog.set_level("WARNING")
     body = json.dumps({"repository": {"full_name": REPO}}).encode()
@@ -144,7 +146,7 @@ def test_github_token_403_also_recorded(monkeypatch, caplog):
 
 
 def test_github_404_unmanaged_logs_event_and_ip(monkeypatch, caplog):
-    monkeypatch.setattr(W, "_expected_webhook_token", lambda repo, provider: "")
+    monkeypatch.setattr(W, "_webhook_config", lambda repo, provider: {})
     caplog.set_level("WARNING")
     body = json.dumps({"repository": {"full_name": REPO}}).encode()
     r = TestClient(app).post("/webhook/github", content=body,
