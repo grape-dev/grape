@@ -81,7 +81,7 @@ from src.api.issues_center import (  # noqa: F401
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 
-def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
+def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
                       description: str = "", assignee: str = "",
                       event_type: str = "",
                       subtask_mode: int = -1,
@@ -370,7 +370,8 @@ def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str
     }, ensure_ascii=False)
 
 
-def _resolve_issue_task_id(repo_key: str, issue_number: int, title: str = "") -> int:
+def _resolve_issue_task_id(repo_key: str, issue_number: str | int,
+                           title: str = "") -> int:
     """解析 Issue 关联任务 id：已有行（含终态）复用，无行才补建。
 
     Issue #2792：Spec 要求「解析/补建 Issue 任务」，但**已终结任务不覆盖**——
@@ -381,15 +382,17 @@ def _resolve_issue_task_id(repo_key: str, issue_number: int, title: str = "") ->
     try:
         with db_lock:
             c = db.cursor()
+            # Issue #4328：ident 已是平台原生 str|int，禁止再 int() 强转
+            # （gitee 字符串 ident 会 ValueError；INTEGER 亲和对 str 数字等值命中）。
             c.execute("SELECT id FROM issue WHERE repo_key=? AND issue_number=? "
-                      "ORDER BY id DESC LIMIT 1", (repo_key, int(issue_number)))
+                      "ORDER BY id DESC LIMIT 1", (repo_key, issue_number))
             row = c.fetchone()
         if row and row[0]:
             return int(row[0])
     except Exception as e:
         log.warning(f"external complete #2792: issue task lookup failed "
                     f"repo={repo_key} issue=#{issue_number}: {e}")
-    return int(ensure_issue_task(repo_key, int(issue_number), title=title) or 0)
+    return int(ensure_issue_task(repo_key, issue_number, title=title) or 0)
 
 
 def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> dict:
