@@ -112,9 +112,169 @@ def test_record_webhook_failure_truncates_long_error(inbox):
     assert row[0] and len(row[0]) <= 2000
 
 
-def test_record_webhook_failure_missing_row_is_noop(inbox):
-    wi, _db = inbox
+def test_record_webhook_failure_inserts_placeholder_row_for_missing_delivery(inbox):
+    """复审 Required-3：行不存在（enqueue 已 rollback / 仓删不入队）也必须落 last_error。
+
+    旧实现是纯 UPDATE → rowcount=0，last_error/attempts 全丢（两条 500 路径的现场）。
+    """
+    wi, db = inbox
     res = wi.record_webhook_failure(
         repo_key="gitcode:acme/unknown", provider="gitcode",
-        headers={"X-GitCode-Delivery": "nope"}, body=b"{}", error="boom")
-    assert res["updated"] is False
+        headers={"X-GitCode-Delivery": "delivery-orphan-1"}, body=b"{}",
+        error="RuntimeError: event store failed")
+    assert res["updated"] is True and res["rows"] >= 1
+
+    row = _read_row_by_delivery(db, "gitcode:acme/unknown", "delivery-orphan-1")
+    assert row is not None
+    assert row[0] == wi.FAILURE_PLACEHOLDER_STATUS, "占位行不得可被 claim"
+    assert int(row[1]) == 1 and "event store failed" in (row[2] or "")
+
+
+def test_failure_placeholder_is_not_claimable(inbox):
+    """占位行不是真实投递：不得进入 claim 的可消费状态集合。"""
+    import inspect
+
+    wi, _db = inbox
+    wi.record_webhook_failure(
+        repo_key="gitcode:acme/notclaimable", provider="gitcode",
+        headers={"X-GitCode-Delivery": "delivery-orphan-2"}, body=b"{}", error="boom")
+    row = _read_row_by_delivery(_db, "gitcode:acme/notclaimable", "delivery-orphan-2")
+    assert row is not None and row[0] == wi.FAILURE_PLACEHOLDER_STATUS
+    assert row[0] not in ("pending", "failed", "processing")
+    claim_src = inspect.getsource(wi.claim_next)
+    assert "status IN ('pending','failed')" in claim_src
+    assert wi.FAILURE_PLACEHOLDER_STATUS not in claim_src
+
+
+def test_upstream_retry_promotes_failure_placeholder_instead_of_swallowing(inbox):
+    """上游重投同一 delivery 时必须入队（旧实现 duplicate=True 会静默吞事件）。"""
+    wi, db = inbox
+    headers = {"X-GitCode-Delivery": "delivery-promote-1"}
+    wi.record_webhook_failure(repo_key="gitcode:acme/promote", provider="gitcode",
+                              headers=headers, body=b"{}", error="RuntimeError: 500")
+    enq = wi.enqueue_webhook(repo_key="gitcode:acme/promote", provider="gitcode",
+                             event_header="push", body=b'{"hello": "world"}',
+                             headers=headers)
+    assert enq["duplicate"] is False and enq.get("promoted") is True
+
+    row = _read_row(db, enq["id"])
+    assert row[2] == "pending", "重投必须进入可消费状态"
+    payload = _read_payload(db, enq["id"])
+    assert "hello" in payload and "world" in payload
+    assert row[0] and "500" in row[0], "占位行的 last_error 保留作排障线索"
+
+
+def _read_row_by_delivery(db, repo_key, delivery_id):
+    c = db.cursor()
+    c.execute("SELECT status, attempts, last_error FROM grape_t_webhook_inbox "
+              "WHERE repo_key=? AND delivery_id=?", (repo_key, delivery_id))
+    row = c.fetchone()
+    db.commit()
+    return row
+
+
+def _read_payload(db, inbox_id):
+    c = db.cursor()
+    c.execute("SELECT payload FROM grape_t_webhook_inbox WHERE id=?", (inbox_id,))
+    row = c.fetchone()
+    db.commit()
+    return row[0] if row else ""
+
+
+@pytest.fixture()
+def client(inbox, monkeypatch):
+    """挂载 /webhook/gitcode 的测试应用（托管 token 与 DB 均打桩）。"""
+    from src.api.exception_handlers import install_exception_handlers
+    from src.domains.runtime.routes import webhook as wh
+
+    wi, db = inbox
+    app = FastAPI()
+    install_exception_handlers(app)
+    app.include_router(wh.router)
+    monkeypatch.setattr(wh, "_expected_webhook_token", lambda repo, provider: "tok-4458")
+    return TestClient(app, raise_server_exceptions=False), wi, db, wh
+
+
+def _gitcode_headers(delivery: str, request_id: str = "") -> dict:
+    headers = {"X-GitCode-Token": "tok-4458", "X-Gitcode-Event": "push",
+               "X-GitCode-Delivery": delivery}
+    if request_id:
+        headers["X-Request-ID"] = request_id
+    return headers
+
+
+def test_enqueue_failure_logs_four_fields_and_records_last_error(client, monkeypatch, caplog):
+    """复审 Required-3：enqueue 失败 500 必须有四项 ERROR 且落库。"""
+    caplog.set_level(logging.ERROR)
+    c, wi, db, wh = client
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("inbox store unavailable")
+
+    monkeypatch.setattr(wh, "persist_webhook_event", _boom)
+    resp = c.post("/webhook/gitcode",
+                  json={"repository": {"full_name": "acme/enqueuefail"}},
+                  headers=_gitcode_headers("delivery-enq-1", "rid-enq-4458"))
+
+    assert resp.status_code == 500
+    assert resp.headers.get("X-Request-ID") == "rid-enq-4458"
+    assert resp.json().get("request_id") == "rid-enq-4458"
+
+    text = "\n".join(r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
+    assert "API error (/webhook/gitcode)" in text
+    assert "exc_type=RuntimeError" in text
+    assert "exc_repr=" in text and "request_id=rid-enq-4458" in text
+    assert "reason=enqueue_failed" in text
+    assert "Traceback" in text or "File " in text, "截断堆栈必须落地"
+
+    row = _read_row_by_delivery(db, "gitcode:acme/enqueuefail", "delivery-enq-1")
+    assert row is not None, "enqueue 失败也必须留下 inbox 行"
+    assert int(row[1]) >= 1 and "inbox store unavailable" in (row[2] or "")
+
+
+def test_repo_delete_failure_logs_four_fields_and_records_last_error(client, monkeypatch, caplog):
+    """复审 Required-3：仓删失败 500 同样落四项 ERROR 与 last_error/attempts。"""
+    caplog.set_level(logging.ERROR)
+    c, wi, db, wh = client
+    monkeypatch.setattr(wh, "_is_repo_delete_event", lambda header, payload: True)
+    monkeypatch.setattr(wh, "_handle_repo_deleted",
+                        lambda repo, provider, detail: {"status": "error",
+                                                       "message": "cascade failed"})
+
+    resp = c.post("/webhook/gitcode",
+                  json={"repository": {"full_name": "acme/deletefail"}},
+                  headers=_gitcode_headers("delivery-del-1", "rid-del-4458"))
+
+    assert resp.status_code == 500
+    assert resp.json().get("message") == "cascade failed"
+    assert resp.headers.get("X-Request-ID") == "rid-del-4458"
+
+    text = "\n".join(r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
+    assert "exc_type=RuntimeError" in text and "request_id=rid-del-4458" in text
+    assert "reason=repo_delete_failed" in text
+
+    row = _read_row_by_delivery(db, "gitcode:acme/deletefail", "delivery-del-1")
+    assert row is not None
+    assert int(row[1]) >= 1 and "repo delete failed" in (row[2] or "")
+
+
+def test_unhandled_exception_still_reaches_global_handler(client, monkeypatch, caplog):
+    """外层兜底：异常照旧抛给全局处理器（唯一 ERROR 日志来源），同时落库。"""
+    caplog.set_level(logging.ERROR)
+    c, wi, db, wh = client
+
+    async def _boom_impl(_request, _body):
+        raise ValueError("pipeline exploded")
+
+    monkeypatch.setattr(wh, "_gitcode_webhook_impl", _boom_impl)
+    resp = c.post("/webhook/gitcode",
+                  json={"repository": {"full_name": "acme/unhandled"}},
+                  headers=_gitcode_headers("delivery-unh-1"))
+
+    assert resp.status_code == 500
+    logs = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    text = "\n".join(logs)
+    assert text.count("API error (/webhook/gitcode)") == 1, "同一请求不得产生两条 ERROR"
+    assert "exc_type=ValueError" in text
+    row = _read_row_by_delivery(db, "gitcode:acme/unhandled", "delivery-unh-1")
+    assert row is not None and "pipeline exploded" in (row[2] or "")
