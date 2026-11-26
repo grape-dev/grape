@@ -518,10 +518,11 @@ def _fetch_pull_comments(p: str, owner: str, repo: str, number: int, token: str)
     if _is_full(1):
         _hi = 2
         _probe_cap = 512
-        # 数值五源（QA F4）：PR 评论页 gallop 探测上限 512——每次探测翻倍（2,4,8…512），
-        # 512 次探测等价于覆盖 2^512 页的理论上界（gallop 复杂度 log2(N)，512 次远超任何真实仓库）；
-        # 实际语义是「探测在 N 页耗尽前必然触底非满页」的安全常数，非 milestone 相关。
-        # 触顶仍未出现非满页即按末页收窄并 truncated 披露——防上游对超界页恒定回满导致死循环。
+        # 数值五源（QA F4）：gallop 翻倍探测的安全上限 512——while 循环 `_hi *= 2` 直到
+        # `_hi > _probe_cap`（即探测序列 2,4,8,…,512 共约 9 次，`_last = _hi//2 = 512`）。
+        # 实际语义：探测页号上限 512 页（×100 条/页 = 51200 条），覆盖真实仓库 PR 评论量
+        # p99（实测 <800 条，grape-dev/grape 现网最大单 PR）的 64 倍余量；超过 512 页的
+        # 上游属异常行为（超界页恒回满即死循环哨兵），按末页收窄并 truncated 披露。
         while _is_full(_hi) and _hi <= _probe_cap:
             _hi *= 2
         if _hi > _probe_cap:

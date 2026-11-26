@@ -37435,7 +37435,34 @@
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
-    "baseline_available": true
+    "baseline_available": true,
+    "breaking": [
+      {
+        "operationId": "gitrepo_issues_update",
+        "field": "labels",
+        "was": "str | list[str]（字符串逗号串透传）",
+        "now": "list[str] only（非数组 422）",
+        "reason": "#4323 字符串形态静默错挂（用户反馈 14059）——错挂不可逆，宁可显式失败",
+        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]"
+      },
+      {
+        "operationId": "gitrepo_issues_comments_list",
+        "response": "顶层结构",
+        "was": "顶层数组（上游单页 20 条静默截断）",
+        "now": "信封 {comments,total,page,per_page,has_more,truncated}（shape=array 保留兼容期）",
+        "reason": "#4092 静默截断与不可定位",
+        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡"
+      },
+      {
+        "operationId": "gitrepo_contents_root",
+        "status": "错误 ref 行为",
+        "was": "200 + []（与空目录不可区分）",
+        "now": "404 + error_code=ref_not_found（回带 ref/path）",
+        "reason": "#3317/#3518/#4455 静默成功语义修复——证据链错标",
+        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref"
+      }
+    ],
+    "breaking_version": "2.3.0a1"
   },
   "x-endpoint-count": 411,
   "x-groups": [
@@ -37474,6 +37501,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "5c37788da",
-  "x-generated-at": "2026-11-26T16:10:03.392732+00:00"
+  "x-source-commit": "b16837a8c",
+  "x-generated-at": "2026-11-26T17:06:51.693861+00:00"
 }

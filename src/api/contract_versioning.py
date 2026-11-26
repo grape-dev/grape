@@ -50,7 +50,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 DEFAULT_BASELINE_PATH = os.path.join(_REPO_ROOT, "help", "api", "openapi-baseline.json")
 
 #: 契约根 x-changelog 的必备键（CLI refresh --diff 按这些键打印摘要）
-CHANGELOG_KEYS = ("version", "added", "removed", "deprecated")
+CHANGELOG_KEYS = ("version", "added", "removed", "deprecated", "breaking")
 
 
 class VersionInfo(NamedTuple):
@@ -225,6 +225,20 @@ def build_changelog(current_paths, baseline_paths=None, version=None, meta=None)
         "deprecated": sorted(p for p, ops in (current_paths or {}).items() if _is_deprecated(ops)),
         "baseline_available": baseline_paths is not None,
     }
+    # Issue #2372（QA A14/F1）：破坏性语义变更进 x-changelog——CLI refresh --diff 的
+    # 消费方通道。breaking 段从 required_operations.json 的 breaking_changes 读入
+    # （单一事实源），labels/comments/contents 三处变更的 was/now/migration 对
+    # CLI 升级提示可见，不再只写在无人读取的服务端 JSON 里。
+    try:
+        import json as _json, pathlib as _pl
+        _ro = _pl.Path(__file__).resolve().parent.parent.parent / "contracts" / "required_operations.json"
+        if _ro.is_file():
+            _bc = (_json.loads(_ro.read_text(encoding="utf-8")) or {}).get("breaking_changes")
+            if isinstance(_bc, dict) and _bc.get("changes"):
+                changelog["breaking"] = _bc["changes"]
+                changelog["breaking_version"] = _bc.get("version") or changelog["version"]
+    except Exception:
+        pass  # changelog 是通知不是硬依赖（同 docstring 纪律），读取失败不阻断渲染
     meta = meta or {}
     for key in ("change_reason", "source_commit", "updated_at"):
         if meta.get(key):
