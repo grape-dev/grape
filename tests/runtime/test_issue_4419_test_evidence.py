@@ -385,3 +385,15 @@ def test_qa_report_comment_and_pr_description_share_same_stats():
     pr_lines = _stats_lines(pr_section)
     assert pr_lines == _stats_lines(qa_section)
     assert pr_lines == _stats_lines(qa_comment)
+
+
+def test_evidence_only_output_passes_parse_gate():
+    """#4419 验收真缺陷回归：仅带 test_evidence 的产出块此前被
+    parse_agent_output_json 的 _KNOWN_OUTPUT_FIELDS gate 静默丢弃（返回 None），
+    QA/PR 回帖不渲染且无提示。修复后 gate 认识 test_evidence。"""
+    from src.domains.runtime.event_store import parse_agent_output_json
+
+    ev = {"test_evidence": {"total": 12, "passed": 9, "failed": 3, "new": 2}}
+    text = "```json\n" + json.dumps(ev, ensure_ascii=False) + "\n```"
+    parsed = parse_agent_output_json(text)
+    assert isinstance(parsed, dict) and parsed.get("test_evidence") == ev["test_evidence"]

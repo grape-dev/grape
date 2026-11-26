@@ -40,8 +40,6 @@ def _schema_name(path: Path, name: str) -> dict:
 def test_request_schema_matches_implementation(copy_path, module_path, model_name):
     routes = importlib.import_module(module_path)
 
-    routes = org_repos if model_name in (
-        "BindRepoBody", "BindReposBatchBody", "RepoBranchBody") else auth_routes
     model = getattr(routes, model_name)
     impl = model.model_json_schema()
     contract = _schema_name(copy_path, model_name)

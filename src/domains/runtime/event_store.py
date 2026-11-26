@@ -1279,7 +1279,9 @@ def is_event_reissue(seq: int) -> bool:
 def parse_agent_output_json(final_text: str) -> dict | None:
     """从 final_text 提取结构化 JSON 产出块（鲁棒解析，兼容 ACP chunk 损坏）。
 
-    返回含 actions/conclusion/artifacts/next_step/issue_summary 任一字段的 dict，否则 None。
+    返回含 actions/conclusion/artifacts/next_step/issue_summary/test_evidence 任一字段的 dict，否则 None。
+    （test_evidence：#4419 结构化测试证据——仅带该字段的产出此前被 gate 静默丢弃，
+    QA/PR 回帖不渲染且无提示，验收真缺陷修复。）
     """
     if not final_text:
         return None
@@ -1337,7 +1339,7 @@ def parse_agent_output_json(final_text: str) -> dict | None:
     return None
 
 
-_KNOWN_OUTPUT_FIELDS = ("actions", "conclusion", "artifacts", "next_step", "issue_summary")
+_KNOWN_OUTPUT_FIELDS = ("actions", "conclusion", "artifacts", "next_step", "issue_summary", "test_evidence")
 
 
 def _is_valid_output(obj) -> bool:

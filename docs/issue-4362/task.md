@@ -6,7 +6,7 @@
 | 2 | `engine/node_artifacts.py`：节点解析（node_matches_agent_role 复用）+ validate（pass/missing 两分支 + deploy_evidence 校验器复用 + commit.trailer/pr.marker 回读回指）+ run 标记双路解析 | ✅ |
 | 3 | 灰度：gate_version_floor / client_version_ok（GRAPE_ARTIFACT_GATE_VERSION，默认 0.3.5）+ evaluate_finish_gate 闸门评估（active/降级/fail-open） | ✅ |
 | 4 | `engine/run_identity.py`：run_id 生成（uuid4）/ ensure_task_run 幂等落 agent_tasks.run_id/generation / inject_run_env / bind_takeover_session / merge_event_run_payload | ✅ |
-| 5 | 迁移 `migrations/agent_run_columns.py`（202611250013，原 202611250001 撞号已 renumber，三列 + post_check）+ db_setup 注册 | ✅ |
+| 5 | 迁移 `migrations/agent_run_columns.py`（202611260012，原 202611250001 撞号已 renumber，三列 + post_check）+ db_setup 注册 | ✅ |
 | 6 | `routes/tasks.py`：finish 闸门（409 artifact_required + artifacts_warnings 降级 + client_version 字段）+ 外部上报 artifacts_missing 记 events.payload（不 409）+ VCS 回读 helper | ✅ |
 | 7 | `routes/runs.py`：GET /api/runs/{run_id} 只读反查（复用 _require_repo_access，404 run_not_found / 跨仓 403）+ main.py 挂载 | ✅ |
 | 8 | `engine/takeover.py`：claim 生成 run_id + 落 session/events.payload + build_bundle 注入 GRAPE_RUN_ID/GRAPE_GENERATION + expected_artifacts 前置提示 | ✅ |

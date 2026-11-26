@@ -9607,9 +9607,9 @@ register_migration(**_M_EVENT_AGENT_LOGS)
 from src.domains.runtime.migrations.ensure_runtime_type_info_columns import MIGRATION as _M_RT_COLS
 register_migration(**_M_RT_COLS)
 # Issue #4362：agent_tasks.run_id/generation + takeover_sessions.run_id（run_id 贯穿）。
-# 列在 runtime 域基表上，迁移只在 runtime 域执行。版本号 202611250012：原取
-# 202611250001 与 events-cascade-compensation-columns 撞号（同号会被判「已执行」
-# 永久跳过）；基线已占用 202611250001..202611250011，故顺延取下一个空闲号。
+# 列在 runtime 域基表上，迁移只在 runtime 域执行。版本号 202611260012：原取
+# 202611250001 撞号、顺延 202611250013 又与基线 payload_guard_uuid_pk 撞号
+# （同号会被判「已执行」永久跳过）；2026-11-26 搬运 weekly-13 时按两侧并集顺延。
 from src.domains.runtime.migrations.agent_run_columns import MIGRATION as _M_AGENT_RUN_COLS
 register_migration(**_M_AGENT_RUN_COLS)
 register_migration(
@@ -12445,7 +12445,7 @@ from src.domains.runtime.migrations.takeover_lease_columns import (
     verify_takeover_lease_columns as _post_takeover_lease_columns,
 )
 register_migration(
-    version="202611260011",
+    version="202611260013",
     name="takeover-lease-generation-columns",
     kind="safe",
     fn=_fn_takeover_lease_columns,

@@ -34128,6 +34128,12 @@
             "title": "Prune Source Branch",
             "default": false
           },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "default": false,
+            "title": "Allow cross-issue write",
+            "description": "Allow dispatch writes across issues (guard)."
+          },
           "test_evidence": {
             "anyOf": [
               {

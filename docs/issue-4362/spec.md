@@ -46,7 +46,7 @@
 - `src/domains/runtime/routes/runs.py`（新增：只读反查端点）+ `src/api/main.py` 挂载
 - `src/domains/runtime/engine/takeover.py`（claim 生成 run_id + env 注入 +
   bundle `expected_artifacts` 前置提示）
-- `src/domains/runtime/migrations/agent_run_columns.py`（迁移 202611250013：
+- `src/domains/runtime/migrations/agent_run_columns.py`（迁移 202611260012：
   agent_tasks.run_id/generation + takeover_sessions.run_id）+ db_setup 注册
 - `src/domains/mgmt/routes/scenes.py`（SceneNodeInput.artifacts 字段 +
   保存端重复 key 400：create/update/market 三入口）
