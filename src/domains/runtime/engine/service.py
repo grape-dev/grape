@@ -759,6 +759,95 @@ def _log_pool_skip_once(task_id, runtime_id: int, allowed):
              f"of task {task_id}, skip (Issue #605)")
 
 
+# ===== Issue #4219：claim 闸门拒绝日志限流 + 计数 =====
+# 现场：本机直连引擎一次探活失败 → 每个候选评估点都打一条
+# `claim_by_tag: runtime=N has no verified executor ...`，10 分钟内 2,353 条
+# （3.9 条/秒），占本小时 worker WARNING 的 10.9%，真实信号被稀释。
+# 口径：同 `(runtime_id, reason)` 每窗口（默认 600s = 一个探活周期）首条即时 WARNING，
+# 窗口内只累加计数（不发日志），到期后下一条 WARNING 带 `suppressed=N` 摘要；
+# 闸门恢复时补 1 条 INFO。计数同时进 Prometheus（见 src/kernel/claim_metrics.py）。
+_claim_reject_log_cache: dict = {}       # (runtime_id, reason) -> {"ts": float, "suppressed": int}
+_CLAIM_REJECT_LOG_WINDOW_DEFAULT = 600.0
+
+
+def _claim_reject_window_s() -> float:
+    """限流窗口（秒），env `CLAIM_REJECT_LOG_WINDOW_S` 可调，非法值回落 600。"""
+    try:
+        _w = float(os.environ.get("CLAIM_REJECT_LOG_WINDOW_S", "") or _CLAIM_REJECT_LOG_WINDOW_DEFAULT)
+    except Exception:
+        return _CLAIM_REJECT_LOG_WINDOW_DEFAULT
+    return _w if _w >= 1.0 else _CLAIM_REJECT_LOG_WINDOW_DEFAULT
+
+
+def _claim_reject_reason(probe_status: str, credential_id: int, installed, healthy,
+                         backend_status: str = "", cooldown_gate_passed: bool = False) -> str:
+    """把闸门拒绝归一化成固定原因枚举（日志与指标共用，标签基数有界）。"""
+    _ps = (probe_status or "").strip().lower()
+    _bs = (backend_status or "").strip().lower()
+    if _ps in ("spawn_failed",):
+        return "spawn_failed"
+    if _ps in ("failed", "fail"):
+        return "probe_failed"
+    if _ps == "degraded" and not (credential_id or 0):
+        # 仅本机直连行的 degraded 归到 degraded_denied（未安装时闸门拒绝）；
+        # 远端 degraded 交由下面的 backend_status 分支判定，避免 metrics reason 误记。
+        return "degraded_denied"
+    if _ps == "model_unreachable":
+        return "model_unreachable"
+    if _bs in ("degraded", "unavailable"):
+        return "backend_degraded" if (_bs == "degraded" and not cooldown_gate_passed) else f"backend_{_bs}"
+    if _ps == "pending":
+        return "probe_pending"
+    if not (credential_id or 0) and not installed:
+        return "not_installed"
+    if healthy is not None and not bool(healthy):
+        return "unhealthy"
+    return "no_executor"
+
+
+def _log_claim_reject_throttled(runtime_id: int, reason: str, detail: str = "") -> None:
+    """同 `(runtime_id, reason)` 每窗口 ≤1 条 WARNING（Issue #4219，替换逐候选刷屏）。"""
+    key = (int(runtime_id or 0), str(reason or "unknown"))
+    now = time.time()
+    window = _claim_reject_window_s()
+    ent = _claim_reject_log_cache.get(key)
+    if ent is None or (now - float(ent.get("ts") or 0.0)) >= window:
+        suppressed = int((ent or {}).get("suppressed") or 0)
+        _claim_reject_log_cache[key] = {"ts": now, "suppressed": 0}
+        _tail = f", suppressed={suppressed} in last {int(window)}s" if suppressed else ""
+        log.warning(f"claim_by_tag: runtime={key[0]} has no verified executor "
+                    f"(reason={key[1]}{_tail}){detail}, skip claiming")
+    else:
+        ent["suppressed"] = int(ent.get("suppressed") or 0) + 1
+    # 防泄漏：粗剪枝（窗口过期条目最多留 1000 条）
+    if len(_claim_reject_log_cache) > 1000:
+        _stale = [k for k, v in _claim_reject_log_cache.items()
+                  if float(v.get("ts") or 0.0) + window < now]
+        for k in _stale:
+            _claim_reject_log_cache.pop(k, None)
+
+
+def _note_claim_gate_open(runtime_id: int, probe_status: str = "") -> None:
+    """闸门放行：清掉该 runtime 的拒绝限流状态，有历史抑制时补 1 条恢复 INFO。
+
+    同时把「降级状态下仍放行认领」计入 `grape_claim_degraded_total`（Issue #4219）——
+    这是「可认领但降权」的真实发生量，运维据此判断降级窗口是否在持续。
+    """
+    _ps = (probe_status or "").strip().lower()
+    if _ps == "degraded":
+        try:
+            from src.kernel.claim_metrics import record_degraded as _rec_deg
+            _rec_deg(runtime_id, "soft_probe_fail")
+        except Exception:
+            pass
+    _keys = [k for k in list(_claim_reject_log_cache.keys()) if k[0] == int(runtime_id or 0)]
+    for _k in _keys:
+        _st = _claim_reject_log_cache.pop(_k, None) or {}
+        if int(_st.get("suppressed") or 0) > 0:
+            log.info(f"claim_by_tag: runtime={_k[0]} claim gate recovered "
+                     f"(reason={_k[1]}, suppressed={int(_st.get('suppressed') or 0)})")
+
+
 def _pool_filter_allows_uid(c, task_id: str, runtime_id: int) -> bool:
     """Issue #1011 UC-C1：pool 名单 uid 轨等价守卫。
 
@@ -1000,7 +1089,10 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
             if (healthy if healthy is not None else 0) != 1:
                 continue
             if (probe or "") not in ("ok", "pending", ""):
-                continue
+                # Issue #4219：本机直连行的 degraded = 软探活失败未达阈值（仍可认领），
+                # 可达性判定必须与认领闸门同尺，否则池子会被误判「全不可达」→ 任务诚实失败。
+                if not ((probe or "") == "degraded" and not (cred_id or 0)):
+                    continue
             # Issue #3928 R2：selector 池可达性与认领闸门同尺（见 _check_pool_engines_reachable）
             try:
                 from src.domains.runtime.engine import backend_health as _bh_sel
@@ -2862,7 +2954,15 @@ def _has_verified_executor(probe_status: str, worker_version: str,
     _bs = (backend_status or "").strip().lower()
     if _ps in ("spawn_failed", "fail", "failed", "model_unreachable",
                "degraded", "unavailable"):
-        return False
+        # Issue #4219：本机直连行（credential_id=0）的 `degraded` = 软探活失败未达
+        # 连续阈值（ACP 握手/模型超时/预算超时），语义是「可认领但降权」，与远端
+        # worker 上报的 failed 分开——单次瞬时抖动不得封锁认领一整轮（现场实证：
+        # healthy 被无条件覆写为 0 → 10 分钟拒领 + 2,353 条重复 WARNING）。
+        # 未安装的本机行仍硬拒（not_installed），远端行仍原样拒绝。
+        _local_degraded_ok = (_ps == "degraded" and not (credential_id or 0)
+                              and bool(installed) and healthy is not False)
+        if not _local_degraded_ok:
+            return False
     if _bs in ("degraded", "unavailable"):
         # Issue #3928 R1：degraded 的准入由 claim_allowed 的短冷却/半开把关（degraded
         # 不改写 healthy，#1982 阈值语义保留），冷却结束后必须允许一次真实试探才能
@@ -3129,9 +3229,26 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                                           installed=_installed, healthy=_healthy,
                                           backend_status=_backend_status,
                                           cooldown_gate_passed=_cooldown_gate_passed):
-                log.warning(f"claim_by_tag: runtime={runtime_id} has no verified executor "
-                            f"(probe={_probe_status or '-'}, worker_version=-), skip claiming")
+                # Issue #4219：拒绝原因归一枚举 + 每 (runtime, reason) 每窗口 1 条 WARNING
+                # （现场逐候选刷屏 3.9 条/秒）；计数进 grape_claim_rejected_total。
+                _reject_reason = _claim_reject_reason(
+                    _probe_status, _cred_id, _installed, _healthy,
+                    _backend_status, _cooldown_gate_passed)
+                try:
+                    from src.kernel.claim_metrics import record_rejected as _rec_rej
+                    _rec_rej(runtime_id, _reject_reason)
+                except Exception:
+                    pass
+                _log_claim_reject_throttled(
+                    runtime_id, _reject_reason,
+                    detail=(f", credential_id={_cred_id}, installed={'y' if _installed else 'n'}"
+                            f", healthy={'y' if _healthy else 'n'}"))
                 return None
+            # Issue #4219：闸门放行——清限流状态、降级放行计数、历史抑制补恢复 INFO
+            try:
+                _note_claim_gate_open(runtime_id, _probe_status)
+            except Exception:
+                pass
 
             # 2. 引擎级并发槽检查（方案一：标签只做路由，并发纯引擎级）
             # 废弃 engine_capabilities.max_concurrent，统一走 agent_runtimes.max_concurrent

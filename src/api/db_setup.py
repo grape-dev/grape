@@ -12483,6 +12483,26 @@ register_migration(
     post_check=_post_events_cascade_columns,
 )
 
+from src.domains.runtime.migrations.agent_runtimes_probe_columns import (
+    add_agent_runtimes_probe_columns as _fn_issue4219_probe_columns,
+    verify_agent_runtimes_probe_columns as _post_issue4219_probe_columns,
+)
+register_migration(
+    # Issue #4219：本机探活改为「失败分级 + 连续 N 次软失败才降级」，落库侧依赖
+    # probe_last_ok_at（最近一次通过）与既有 probe_fail_count 配套；缺列时写入侧会
+    # 整段降级回旧口径 → 阈值语义永远不生效，故必须走注册式迁移补列（post_check 卡列存在）。
+    # 版本号 202611260007：取号口径同 #3759——先 rebase 到基线尖端再 grep 已占号顺延。
+    # 本条原取 006，base 追平后 #4354 synthetic-stage-backfill 改号占了 006
+    # （001/002 归 org 场景、003 归 #4445、004 归 #3819、005 归 release-guard、
+    # 006 归 #4354），故本条顺延取 007。
+    version="202611260007",
+    name="issue4219-agent-runtimes-probe-last-ok-at",
+    kind="safe",
+    fn=_fn_issue4219_probe_columns,
+    domains=("runtime",),
+    post_check=_post_issue4219_probe_columns,
+)
+
 # ============================================================================
 # Issue #4339：events.payload TEXT(65,535) → MEDIUMTEXT(16,777,215)
 #

@@ -1427,6 +1427,67 @@ def _sync_local_derived_tags(c, rid: int, name: str, scope: str,
         log.warning(f"upsert_local_runtimes: agent_tags derive failed for runtime {rid}: {e}")
 
 
+def _local_probe_trip_threshold() -> int:
+    """本机探活软失败降级阈值（连续 N 次，Issue #4219）。
+
+    默认 2，与远端心跳 `probe_fail_count+1>=2 → healthy=0` 同尺；env
+    `RUNTIME_PROBE_FAIL_TRIP` 可调（≤0/非数字回落 2）。
+    """
+    import os as _os
+    try:
+        _n = int(float(_os.environ.get("RUNTIME_PROBE_FAIL_TRIP", "2") or "2"))
+    except Exception:
+        return 2
+    return _n if _n >= 1 else 2
+
+
+def _read_local_probe_state(c, rid: int):
+    """读本机直连行的探活累计状态 (probe_fail_count, healthy, probe_last_ok_at)。
+
+    老库/测试独立 schema 缺 `probe_fail_count` 或 `probe_last_ok_at` 列时返回 None，
+    调用方回落改动前的写法（不因缺列让本机引擎整批不落库）。
+    """
+    try:
+        _cur = c.execute(
+            "SELECT COALESCE(probe_fail_count,0), COALESCE(healthy,0), "
+            "COALESCE(probe_last_ok_at,'') FROM agent_runtimes WHERE id=?",
+            (rid,))
+        row = _cur.fetchone() if _cur is not None else c.fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    return int(row[0] or 0), int(row[1] or 0), (row[2] or "")
+
+
+def _local_probe_verdict(prev: tuple, agent: dict, trip: int) -> dict:
+    """按「失败分级 + 连续次数阈值」算出本次要落的探活字段（Issue #4219）。
+
+    现场口径：单次软失败（ACP 握手/模型超时/预算超时/未分类异常）不得把 healthy
+    覆写为 0——前 trip-1 次只把 probe_status 标成 `degraded`（可认领但降权），
+    第 trip 次或任一硬失败（未安装/版本失败/spawn/模型不存在）才 healthy=0。
+    """
+    prev_fail, prev_healthy, prev_last_ok = prev
+    ok = bool(agent.get("healthy"))
+    hard = bool(agent.get("hard"))
+    fail_class = str(agent.get("probe_fail_class") or "").strip().lower()
+    if not ok and not fail_class:
+        # 老调用方（不带分级）的失败按硬失败处理：保持改动前的保守语义
+        hard = True
+    if ok:
+        return {"healthy": 1, "probe_status": "ok", "probe_fail_count": 0,
+                "probe_last_ok_at": None}   # None 表示写本次探活时间
+    fail_count = prev_fail + 1
+    # 不变量：最终 healthy=0 时 probe_status 必须是 failed（degraded 只允许承载
+    # healthy=1 的「可认领但降权」语义）。历史 unhealthy 行或自定义 trip>2 时，
+    # 软失败未达阈值也不能落成 degraded+healthy=0 的矛盾组合。
+    if hard or fail_count >= trip or prev_healthy == 0:
+        return {"healthy": 0, "probe_status": "failed", "probe_fail_count": fail_count,
+                "probe_last_ok_at": prev_last_ok}
+    return {"healthy": prev_healthy, "probe_status": "degraded", "probe_fail_count": fail_count,
+            "probe_last_ok_at": prev_last_ok}
+
+
 def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_name: str,
                           now_iso: str) -> dict[str, Any]:
     """本机直连引擎行批量 upsert：SELECT → UPDATE/INSERT → prune → dedupe，**同一事务**。
@@ -1481,17 +1542,31 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                 row = c.fetchone()
             if row:
                 rid = int(row[0])
-                _derived = derive_local_runtime_health(bool(a.get("installed")), bool(a.get("healthy")))
+                # Issue #4219：本机探活改为「失败分级 + 连续次数阈值」——单次软失败不再
+                # 直接把 healthy 覆写为 0（现场：一次模型调用抖动 → 认领闸门拒 10 分钟
+                # → 同一 WARNING 刷 2,353 条）。老库缺 probe_fail_count/probe_last_ok_at
+                # 列时 _read_local_probe_state 返回 None，整体回落改动前的写法。
+                _prev_state = _read_local_probe_state(c, rid)
+                _verdict = (_local_probe_verdict(_prev_state, a, _local_probe_trip_threshold())
+                            if _prev_state is not None else None)
+                _healthy_store = (_verdict["healthy"] if _verdict else (1 if a.get("healthy") else 0))
+                _status_store = (_verdict["probe_status"] if _verdict
+                                 else (a.get("probe_status") or ("ok" if a.get("healthy") else "failed")))
+                _error_store = a.get("probe_error", "")
+                if not _error_store and a.get("probe_fail_class"):
+                    # 软失败没有模型/CLI 错误文案时，把分级原因带进 probe_error 供运行时页取证
+                    _error_store = f"probe_fail_class={a.get('probe_fail_class')}"
+                _derived = derive_local_runtime_health(bool(a.get("installed")), bool(_healthy_store))
                 try:
                     c.execute("UPDATE agent_runtimes SET status='online', last_seen_at=?, health=? "
                               "WHERE id=?", (now_iso, _derived, rid))
                 except Exception:  # noqa: BLE001 - 无遗留 health 列的库
                     c.execute("UPDATE agent_runtimes SET status='online', last_seen_at=? WHERE id=?",
                               (now_iso, rid))
+                # probe_* 必须一起写回：本地探测是直连引擎唯一的健康来源，
+                # 缺了它 probe_status 永远 pending → claim 侧把"未探测"当低分 → 拒绝认领
+                # （2026-11-15 实证：本机 4 个直连引擎全部 pending，任务无人认领或认领后不执行）。
                 c.execute(
-                    # probe_* 必须一起写回：本地探测是直连引擎唯一的健康来源，
-                    # 缺了它 probe_status 永远 pending → claim 侧把"未探测"当低分 → 拒绝认领
-                    # （2026-11-15 实证：本机 4 个直连引擎全部 pending，任务无人认领或认领后不执行）。
                     "UPDATE agent_runtimes SET display_name=?, installed=?, cli_path=?, version=?, "
                     "healthy=?, pip_package=?, updated_at=?, local_skills=?, "
                     "skill_scan_result=?, host_name=?, "
@@ -1500,13 +1575,26 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                     "WHERE id=?",
                     (a.get("display_name", name), 1 if a.get("installed") else 0,
                      a.get("cli_path", ""), a.get("version", ""),
-                     1 if a.get("healthy") else 0, a.get("pip_package", ""), now_iso,
+                     _healthy_store, a.get("pip_package", ""), now_iso,
                      _ls, _detail_json, host_name,
-                     (a.get("probe_status") or ("ok" if a.get("healthy") else "failed")),
+                     _status_store,
                      int(a.get("probe_latency") or 0),
-                     a.get("probe_error", ""), now_iso,
+                     _error_store, now_iso,
                      1 if a.get("healthy") else 0,
                      rid))
+                if _verdict is not None:
+                    # Issue #4219：阈值计数与「最近一次通过」证据列（独立语句 + 缺列静默，
+                    # 不把上面那条主 UPDATE 一起拖进异常路径）。
+                    try:
+                        c.execute(
+                            "UPDATE agent_runtimes SET probe_fail_count=?, probe_last_ok_at=? "
+                            "WHERE id=?",
+                            (_verdict["probe_fail_count"],
+                             now_iso if _verdict["probe_last_ok_at"] is None
+                             else _verdict["probe_last_ok_at"],
+                             rid))
+                    except Exception as _eplo:
+                        log.debug(f"upsert_local_runtimes probe threshold columns skipped: {_eplo}")
                 if _uid_ready:
                     # Issue #646：uid 派生轨道写回（UPDATE 路径）
                     c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?",
@@ -1525,6 +1613,10 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                 continue
             if not a.get("installed"):
                 continue
+            # Issue #4219（review #2195 Required）：新引擎首写与 UPDATE 分支同口径——
+            # 把「刚发现的新行」视作健康起点 prev=(0,1,"") 走失败分级/阈值判定，避免
+            # 首次发现即软失败被直写成 healthy=0（认领闸门与池可达性随即拒掉整轮）。
+            _ins_verdict = _local_probe_verdict((0, 1, ""), a, _local_probe_trip_threshold())
             if _uid_ready:
                 c.execute(
                     "INSERT INTO agent_runtimes (name, display_name, installed, cli_path, version, healthy, "
@@ -1532,9 +1624,9 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                     "last_seen_at, updated_at, probe_status, probe_latency, probe_last, probe_ok_streak, engine_uid) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (name, a.get("display_name", name), 1, a.get("cli_path", ""), a.get("version", ""),
-                     1 if a.get("healthy") else 0, a.get("pip_package", ""), scope, owner_id,
+                     _ins_verdict["healthy"], a.get("pip_package", ""), scope, owner_id,
                      _ls, _detail_json, host_name, now_iso, now_iso,
-                     (a.get("probe_status") or ("ok" if a.get("healthy") else "failed")),
+                     _ins_verdict["probe_status"],
                      int(a.get("probe_latency") or 0), now_iso,
                      1 if a.get("healthy") else 0, _engine_uid))
             else:
@@ -1544,13 +1636,23 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                 "last_seen_at, updated_at, probe_status, probe_latency, probe_last, probe_ok_streak) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, a.get("display_name", name), 1, a.get("cli_path", ""), a.get("version", ""),
-                 1 if a.get("healthy") else 0, a.get("pip_package", ""), scope, owner_id,
+                 _ins_verdict["healthy"], a.get("pip_package", ""), scope, owner_id,
                  _ls, _detail_json, host_name, now_iso, now_iso,
                  # 新引擎首写就带上探测结果，避免"插入即 pending"再走一轮认领被拒
-                 (a.get("probe_status") or ("ok" if a.get("healthy") else "failed")),
+                 _ins_verdict["probe_status"],
                  int(a.get("probe_latency") or 0), now_iso,
                  1 if a.get("healthy") else 0))
             rid = int(c.lastrowid or 0)
+            # Issue #4219：新行首写补阈值列（通过 → 计数清零并写最近通过时间；失败 →
+            # 计数=1 并保留空的最近通过时间），与 UPDATE 分支同口径；老库缺列静默跳过。
+            try:
+                c.execute(
+                    "UPDATE agent_runtimes SET probe_fail_count=?, probe_last_ok_at=? WHERE id=?",
+                    (_ins_verdict["probe_fail_count"],
+                     now_iso if _ins_verdict["probe_last_ok_at"] is None
+                     else _ins_verdict["probe_last_ok_at"], rid))
+            except Exception as _eins:
+                log.debug(f"upsert_local_runtimes insert probe threshold columns skipped: {_eins}")
             # Issue #3396 A8 兼容：本机发现若带角色声明（role_tags），按声明播种；
             # 无声明维持存量口径补 'all'（任意角色可认领）。
             _seed_roles_l: list = []

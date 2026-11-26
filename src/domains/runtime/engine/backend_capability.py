@@ -154,6 +154,9 @@ def status_from_probe(engine_name: str, probe_status: str, error: str = "") -> s
         return STATUS_AVAILABLE
     if ps in ("spawn_failed", "model_unreachable"):
         return STATUS_DEGRADED
+    if ps == "degraded":
+        # Issue #4219：本机探活的软失败窗口（可认领但降权），与 spawn_failed 同归 degraded
+        return STATUS_DEGRADED
     if ps in ("fail", "failed"):
         return STATUS_UNAVAILABLE if is_missing_cli_error(err) else STATUS_DEGRADED
     if ps == "skip":

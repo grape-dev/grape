@@ -2836,10 +2836,17 @@ function healthScoreHtml(rti) {
   )
 }
 function probeIcon(ps) {
-  return { ok: '✅', fail: '❌', skip: '⏭', pending: '⏳' }[ps || 'pending'] || '⏳'
+  // Issue #4219：degraded = 本机探活软失败未达阈值（可认领但降权）
+  return { ok: '✅', fail: '❌', skip: '⏭', pending: '⏳', degraded: '⚠️' }[ps || 'pending'] || '⏳'
 }
 function probeColor(ps) {
-  return ps === 'ok' ? 'var(--g)' : ps === 'fail' ? 'var(--r)' : 'var(--t3)'
+  return ps === 'ok'
+    ? 'var(--g)'
+    : ps === 'fail'
+      ? 'var(--r)'
+      : ps === 'degraded'
+        ? 'var(--y)'
+        : 'var(--t3)'
 }
 function probeStr(ps, pl) {
   return ps === 'ok'
@@ -2848,7 +2855,9 @@ function probeStr(ps, pl) {
       ? t('probe_pending')
       : ps === 'skip'
         ? t('probe_skip')
-        : t('probe_fail')
+        : ps === 'degraded'
+          ? t('probe_degraded')
+          : t('probe_fail')
 }
 // Token 列
 function loadTokCols(force) {

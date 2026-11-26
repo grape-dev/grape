@@ -365,6 +365,12 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4354_synthetic_stage.py
 
+      - name: Local probe trip + claim gate regression (issue #4219)
+        # PR #2195 复审 Required：30 例新增测试此前未接入任何 CI 白名单，且 head 无
+        # check-run。纳入本 job 后探活分级/连续阈值/认领闸门/拒绝限流/指标可复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4219_probe_trip.py
+
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
   # ?. / ?? / ??= / ||= / &&=」只是配置层的自说自话（本 job 是本单验收项「门禁接入
   # CI」的唯一可复算入口）。
