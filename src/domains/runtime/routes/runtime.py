@@ -5,7 +5,7 @@ M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_
 见 agent-runtime-event-full-design.md §6 / tech-impl.md §3。
 """
 
-import asyncio, contextlib, hashlib, json, os, threading
+import asyncio, collections, contextlib, hashlib, json, os, threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import NoReturn
@@ -205,11 +205,401 @@ _pkg_download_lock = threading.Lock()
 
 
 # ===== rta_ 凭据认证中间件（M3，D2 凭据隔离）=====
+
+# Issue #3878：凭据拒绝可观测——被撤权凭据的重注册风暴（生产实测单引擎 24h 1,190 条
+# 401）此前只有 10 位前缀 + IP 可查，多引擎同 IP（现场 5 台）时无法定位引擎/设备，
+# 也没有任何聚合告警。这里两件事：
+#   1. 拒绝日志补齐可对表字段：token hash 前 8 位（可对 runtime_credentials.token_hash）、
+#      UA、请求体可获取的 device_name/engine 名/runtime_ids、凭据候选诊断
+#      （该 hash 是否曾有行、是否已吊销；吊销行带出候选凭据与引擎行）；
+#   2. 按 (ip, hash8) 滑动窗口聚合：窗口内达阈值发**一条**聚合 ERROR（每 key
+#      每窗口至多一条，不逐条刷屏）+ Prometheus 计数器，alerts.yml 消费。
+_CRED_REJECT_STATE: dict = {}          # (ip, hash8) -> {"events": deque, "last_alarm": ts, "last_seen": ts}
+_CRED_REJECT_LOCK = threading.Lock()
+_CRED_REJECT_LAST_PRUNE = 0.0         # 上次全表淘汰的时间戳（摊还：未到间隔不扫表）
+_CRED_REJECT_METRICS = None           # 惰性 Prometheus 接线（insight observability registry）
+_CRED_REJECT_METRICS_LOCK = threading.Lock()
+# 指标标签基数上限：ip 归一为网段、hash8 归一为固定桶后仍可能有海量来源 IP，
+# 超出上限的新标签组合统一记到 overflow 哨兵，保证时序基数有界（防未认证请求打爆）。
+# Issue #3878 第三轮复审 Minor：集合此前只增不删，长跑进程累计满 500 组合后，此后所有
+# **新**组合永久折叠 overflow（指标侧对新事件失去定位能力）→ 改为「组合 -> 最近使用时刻」
+# 并按告警窗口回收：窗口内无事件的组合可被新组合替换，容量上限仍在。
+# 第四轮复审 Required：回收必须**连带移除 registry child**（`_cred_metric_series_remove`），
+# 只 pop 字典会让 `/metrics` 时序与进程内存随组合轮换线性增长（实测 dict=500、
+# registry child=19,999），不变量是「暴露时序集合 ≡ 字典」。
+_CRED_REJECT_METRIC_SERIES: dict = {}  # (ip_bucket, hash_bucket, diag) -> last_seen ts
+_CRED_REJECT_METRIC_LAST_PRUNE = 0.0   # 上次组合集合回收的时间戳（摊还：未到间隔不扫）
+_CRED_REJECT_METRIC_LOCK = threading.Lock()
+
+
+def _cred_reject_threshold() -> int:
+    """聚合告警阈值：窗口内拒绝次数达到即告警（env 可调；非法值回落默认）。
+
+    初值 5：现场风暴速率 48/h ≈ 10 分钟 8 次，能命中；正常配置错误（token 抄错）
+    通常 1-2 次注册尝试，不误报。上限 10000 防止环境变量把 deque 撑大。
+    """
+    try:
+        _v = int(os.environ.get("RUNTIME_CRED_REJECT_ALARM_THRESHOLD", "5"))
+        return _v if 1 <= _v <= 10000 else 5
+    except (TypeError, ValueError):
+        return 5
+
+
+def _cred_reject_max_keys() -> int:
+    """状态表容量上限（env 可调）：未认证请求可构造无限 (ip, hash8)，必须封顶。"""
+    try:
+        _v = int(os.environ.get("RUNTIME_CRED_REJECT_MAX_KEYS", "2048"))
+        return _v if 1 <= _v <= 100000 else 2048
+    except (TypeError, ValueError):
+        return 2048
+
+
+def _cred_reject_metric_series_max() -> int:
+    """Prometheus 标签组合上限（env 可调）。"""
+    try:
+        _v = int(os.environ.get("RUNTIME_CRED_REJECT_MAX_SERIES", "500"))
+        return _v if 1 <= _v <= 100000 else 500
+    except (TypeError, ValueError):
+        return 500
+
+
+def _cred_reject_prune_interval(window: float) -> float:
+    """全表淘汰的最小间隔（秒）：容量未超限时不接待每个新 key 都扫一遍。
+
+    未认证请求可以无限构造 (ip, hash8)（每个新 key 都会走到这里），逐 key O(N) 扫描
+    等于把一次伪造请求放大成 2048 次字典比较。摊还到 60s 一次；容量超限时仍**立即**淘汰
+    （见 `_prune_cred_reject_state`），内存上限不受摊还影响。
+    """
+    return max(60.0, window / 10.0)
+
+
+def _prune_cred_reject_state(now_ts: float, window: float) -> None:
+    """调用方须持有 `_CRED_REJECT_LOCK`：淘汰过期 key，容量超限时按插入序丢最旧。
+
+    按 `_cred_reject_prune_interval` 时间摊还：未到间隔且未超容量时直接返回（不扫表）；
+    容量达上限时不受间隔约束（先按插入序淘汰最旧，保证有界）。
+    """
+    global _CRED_REJECT_LAST_PRUNE
+    if not _CRED_REJECT_STATE:
+        # 空表无需淘汰；同时把摊还时间戳对齐到「现在」，避免空转期后的一次大扫。
+        _CRED_REJECT_LAST_PRUNE = now_ts
+        return
+    _max = _cred_reject_max_keys()
+    if (len(_CRED_REJECT_STATE) < _max
+            and (now_ts - _CRED_REJECT_LAST_PRUNE) < _cred_reject_prune_interval(window)):
+        return
+    _CRED_REJECT_LAST_PRUNE = now_ts
+    for _k in [k for k, s in _CRED_REJECT_STATE.items()
+               if (now_ts - s.get("last_seen", 0.0)) > window]:
+        _CRED_REJECT_STATE.pop(_k, None)
+    while len(_CRED_REJECT_STATE) >= _max:
+        _oldest = next(iter(_CRED_REJECT_STATE), None)
+        if _oldest is None:
+            break
+        _CRED_REJECT_STATE.pop(_oldest, None)
+
+
+def _cred_metric_ip_bucket(ip: str) -> str:
+    """把来源 IP 归一为网段（IPv4 /24、IPv6 /48），去掉高基数原始 IP 标签。"""
+    try:
+        import ipaddress
+        _a = ipaddress.ip_address(ip)
+        _p = 24 if _a.version == 4 else 48
+        return str(ipaddress.ip_network(f"{_a}/{_p}", strict=False))
+    except (ValueError, TypeError):
+        return "unknown"
+
+
+def _cred_metric_series_remove(key: tuple) -> None:
+    """回收组合时**同步移除 Prometheus child**（child 不存在则吞异常）。
+
+    Issue #3878 第四轮复审 Required：`_m.labels(...).inc()` 每出现一个新组合就在 insight
+    `CollectorRegistry` 里新增一个 child，prometheus_client 不随组合「过期」自动回收它。
+    此前回收只 pop 内部字典，暴露时序与 registry 内存仍随组合轮换线性增长（复审实测
+    dict=500 而 registry child=19,999），等于撤掉「未认证请求不得打爆时序基数」的不变量。
+    现在淘汰组合必定连带 remove：暴露时序集合 ≡ 字典（≤MAX_SERIES + overflow 变体）。
+    """
+    _m = _CRED_REJECT_METRICS
+    if _m is None:
+        return
+    try:
+        # 位置参数按注册时的标签顺序（ip_bucket, hash_bucket, diag）：`remove()` 的契约
+        # 是 `remove(*labelvalues)`（prometheus_client 0.26 实证），不接受关键字，
+        # 传 kwargs 会 TypeError 被下面的兜底吞掉 → child 不删、基数照旧无界。
+        _ipb, _hb, _d = key
+        _m.remove(_ipb, _hb, _d)
+    except Exception as _me:
+        log.debug(f"credential reject metric remove skipped: {_me}")
+
+
+def _cred_metric_series_prune(now_ts: float, window: float) -> None:
+    """调用方须持有 `_CRED_REJECT_METRIC_LOCK`：回收窗口内无事件的标签组合。
+
+    与告警同窗口（`RUNTIME_CRED_REJECT_ALARM_WINDOW`）：窗口内还有拒绝的组合同一时间
+    序列仍在被 inc，必须保留；超过窗口没再出现的组合已不在任何告警窗口内，可以回收换
+    新组合进来。按 `_cred_reject_prune_interval` 摊还，避免每个新组合都 O(N) 扫一遍。
+    淘汰时连带移除 registry child（`_cred_metric_series_remove`）——只清字典会让 child
+    泄漏，`/metrics` 时序与内存重新无界（第四轮复审 Required 的成因）。
+    """
+    global _CRED_REJECT_METRIC_LAST_PRUNE
+    if not _CRED_REJECT_METRIC_SERIES:
+        _CRED_REJECT_METRIC_LAST_PRUNE = now_ts
+        return
+    if (now_ts - _CRED_REJECT_METRIC_LAST_PRUNE) < _cred_reject_prune_interval(window):
+        return
+    _CRED_REJECT_METRIC_LAST_PRUNE = now_ts
+    for _k in [k for k, ts in _CRED_REJECT_METRIC_SERIES.items()
+               if (now_ts - ts) > window]:
+        _CRED_REJECT_METRIC_SERIES.pop(_k, None)
+        _cred_metric_series_remove(_k)
+
+
+def _cred_metric_labels(ip: str, hash8: str, diag: str,
+                        now_ts: float | None = None) -> tuple[str, str, str]:
+    """指标标签归一 + 基数上限：超限组合归入 overflow 哨兵，时序基数保持有界。
+
+    达上限时先按窗口回收陈旧组合（`_cred_metric_series_prune`），仍有窗口内活跃组合占满
+    才折叠 overflow——避免长跑进程累计过组合后新事件永久失去定位能力。
+    """
+    import time as _time
+    _now = _time.time() if now_ts is None else float(now_ts)
+    _ipb = _cred_metric_ip_bucket(ip)
+    _hb = (hash8 or "")[:2].lower() or "unknown"
+    _d = (diag or "").strip().lower()
+    if _d not in ("revoked", "unknown"):
+        _d = "other"
+    _key = (_ipb, _hb, _d)
+    with _CRED_REJECT_METRIC_LOCK:
+        if _key in _CRED_REJECT_METRIC_SERIES:
+            _CRED_REJECT_METRIC_SERIES[_key] = _now      # 活跃组合续期
+            return _ipb, _hb, _d
+        if len(_CRED_REJECT_METRIC_SERIES) >= _cred_reject_metric_series_max():
+            _cred_metric_series_prune(_now, _cred_reject_window())
+        if len(_CRED_REJECT_METRIC_SERIES) >= _cred_reject_metric_series_max():
+            return "overflow", "overflow", _d
+        _CRED_REJECT_METRIC_SERIES[_key] = _now
+    return _ipb, _hb, _d
+
+
+def _cred_reject_window() -> float:
+    """聚合告警滑动窗口（秒）与抑制窗口（每 key 两次聚合告警的最小间隔）。"""
+    try:
+        _v = float(os.environ.get("RUNTIME_CRED_REJECT_ALARM_WINDOW", "600"))
+        return _v if _v > 0 else 600.0
+    except (TypeError, ValueError):
+        return 600.0
+
+
+def _cred_reject_metrics():
+    """惰性 Prometheus 接线：`grape_runtime_credential_rejected_total{ip_bucket,hash_bucket,diag}`。
+
+    标签为归一后的网段/固定桶/诊断枚举（非原始 ip/hash），叠加标签组合上限后才 inc，
+    避免未认证请求把时序基数打爆。复用 insight observability 的独立 registry（函数级
+    import 对齐 event_store.py 既有手法，不新增模块级跨域边）；prometheus_client 不可用
+    时本次返回 None（不永久置 False，后续调用可重试）。
+    """
+    global _CRED_REJECT_METRICS
+    if _CRED_REJECT_METRICS is not None:
+        return _CRED_REJECT_METRICS
+    with _CRED_REJECT_METRICS_LOCK:
+        if _CRED_REJECT_METRICS is None:
+            try:
+                from prometheus_client import Counter
+                from src.domains.insight.observability import registry as _obs_registry
+                _CRED_REJECT_METRICS = Counter(
+                    "grape_runtime_credential_rejected_total",
+                    "Runtime credential rejections at auth, labeled by normalized ip "
+                    "bucket, token hash bucket and credential diagnosis.",
+                    ["ip_bucket", "hash_bucket", "diag"], registry=_obs_registry)
+            except Exception as _me:
+                log.debug(f"credential reject prometheus wiring skipped: {_me}")
+                return None
+    return _CRED_REJECT_METRICS
+
+
+def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float | None = None) -> dict:
+    """滑动窗口计数 + 阈值聚合告警。
+
+    返回 `{"count_in_window": int, "burst_alarm": bool}`——`burst_alarm=True` 表示本次
+    恰好触发一条聚合 ERROR（每 (ip,hash8) 每窗口至多一条，抑制期内计数继续、不再出声）。
+    """
+    import time as _time
+    _now = _time.time() if now_ts is None else float(now_ts)
+    _window = _cred_reject_window()
+    _threshold = _cred_reject_threshold()
+    _count = 0
+    _due = False
+    with _CRED_REJECT_LOCK:
+        _st = _CRED_REJECT_STATE.get((ip, hash8))
+        if _st is None:
+            # 新 key 前先淘汰过期/超量 key：未认证来源可无限构造 (ip,hash8)，
+            # 状态表与单 key deque 都必须有界（deque 仅保留计数所需点数）。
+            _prune_cred_reject_state(_now, _window)
+            _st = {"events": collections.deque(maxlen=max(_threshold + 16, 32)),
+                   "last_alarm": 0.0, "last_seen": _now}
+            _CRED_REJECT_STATE[(ip, hash8)] = _st
+        _st["last_seen"] = _now
+        _events = _st["events"]
+        while _events and (_now - _events[0]) > _window:
+            _events.popleft()
+        _events.append(_now)
+        _count = len(_events)
+        if _count >= _threshold and (_now - _st["last_alarm"]) >= _window:
+            _st["last_alarm"] = _now
+            _due = True
+    _m = _cred_reject_metrics()
+    if _m:
+        _ipb, _hb, _d = _cred_metric_labels(ip, hash8, diag, now_ts=_now)
+        try:
+            _m.labels(ip_bucket=_ipb, hash_bucket=_hb, diag=_d).inc()
+        except Exception as _me:
+            log.debug(f"credential reject metric inc failed: {_me}")
+    if _due:
+        log.error(
+            f"runtime credential rejected burst: {_count} rejection(s) within {_window:.0f}s "
+            f"from ip={ip} hash={hash8} diag={diag} — likely a revoked/rotated credential "
+            f"still retrying register/heartbeat on one worker; re-issue it on the console "
+            f"(device/credential matched by hash prefix) or stop that worker")
+    return {"count_in_window": _count, "burst_alarm": _due}
+
+
+def _log_safe(value, limit: int) -> str:
+    """日志字段清洗：剔除控制字符（防换行伪造日志行）并按上限截断。"""
+    return "".join(ch for ch in str(value or "") if ch.isprintable())[:limit]
+
+
+def _request_body_fields(request: Request) -> tuple[str, list, list]:
+    """拒绝日志的请求体线索（best-effort）：device_name / 引擎名 / runtime_ids。
+
+    FastAPI 在 solve_dependencies 之前已 `await request.body()` 缓存（0.162 实证），
+    同步依赖可直接读 `_body`；GET/无 body 端点与旧版行为差异均回落空值。任何解析
+    失败都不影响 401 主链路。
+    """
+    _device, _engines, _rids = "", [], []
+    try:
+        import json as _json
+        _raw = getattr(request, "_body", None)
+        if not _raw:
+            return _device, _engines, _rids
+        _bd = _json.loads(_raw if isinstance(_raw, (str, bytes)) else "")
+        if not isinstance(_bd, dict):
+            return _device, _engines, _rids
+        _device = _log_safe(_bd.get("device_name"), 80)
+        _engines = [_log_safe((r or {}).get("name"), 64)
+                    for r in (_bd.get("runtimes") or [])[:8]
+                    if isinstance(r, dict) and (r or {}).get("name")][:8]
+        _rids = [x for x in (_bd.get("runtime_ids") or [])[:8]
+                 if isinstance(x, int)][:8]
+    except Exception as _be:
+        log.debug(f"credential reject body fields skipped: {_be}")
+    return _device, _engines, _rids
+
+
+def _credential_row_by_hash(h: str):
+    """按 token hash 取凭据行（**不过滤 status**）：返回 (id, name, device_name, status) 或 None。
+
+    认证与拒绝诊断共用这一次查询（Issue #3878 复审 Minor）：401 路径此前对同一 hash 查
+    两次凭据行（先 `status='active'`、再诊断不限 status）再加一次引擎行，持两把 db_lock；
+    伪造 `rta_` token 的洪泛把一次认证失败放大成 3× 读并在同一把锁上串行。查一次，两个
+    用途共用结果（status 是否 active 由调用方判）。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT id, name, device_name, status FROM runtime_credentials "
+                  "WHERE token_hash=?", (h,))
+        return c.fetchone()
+
+
+def _credential_reject_diag(row) -> tuple[str, str, list]:
+    """由**已查出的**凭据行构造拒绝诊断：返回 (diag, cred_hint, candidate_engines)。
+
+    - 未命中（row=None）→ `diag=unknown`（token 抄错或凭据已被物理删除），不再回查一次。
+    - 命中非 active 行 → `diag=revoked`，带出凭据 id/name/device_name 与其引擎行
+      （id+name，运维对表引擎）；命中的 status 其它值原样带出。
+    - 引擎行只在命中凭据时才查一次（未知 token 的洪泛不会额外打库）。
+    """
+    if not row:
+        return "unknown", "", []
+    try:
+        _status = (row[3] or "").strip().lower() or "unknown"
+        _hint = (f"cred id={row[0]} name={row[1]!r} device={_log_safe(row[2], 80) or '-'} "
+                 f"status={row[3]}")
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT id, name FROM agent_runtimes WHERE credential_id=? "
+                      "ORDER BY id LIMIT 8", (row[0],))
+            _engines = [[e[0], e[1]] for e in c.fetchall()]
+        return _status, _hint, _engines
+    except Exception as _de:
+        log.debug(f"credential reject diagnosis skipped: {_de}")
+        return "unknown", "", []
+
+
+def _credential_reject_fields(request: Request, token: str, hash8: str, row=None,
+                              diag_override: str | None = None) -> str:
+    """拒绝留痕的 #3878 定位字段串（**不写日志**，由 `_reject_credential` 并入摘要）。
+
+    顺带把本次拒绝计入 (ip, hash8) 滑动窗口与 Prometheus 计数——指标/告警独立于
+    #4347 的日志节流，被摘要抑制掉的拒绝仍在计数里可见（burst 阈值照常出声）。
+    `row` 为 `_auth_credential` 已查出的凭据行（同一次查询复用，不重复打库）。
+    """
+    ip = _client_ip(request)
+    ua = (request.headers.get("User-Agent", "") or "")[:120]
+    device_name, engines, runtime_ids = _request_body_fields(request)
+    if diag_override is None:
+        diag, cred_hint, cand_engines = _credential_reject_diag(row)
+    else:
+        diag, cred_hint, cand_engines = diag_override, "", []
+    try:
+        _record_credential_rejection(ip, hash8, diag)
+    except Exception as _me:
+        log.debug(f"credential reject metric/count skipped: {_me}")
+    if diag_override == "bad_prefix":
+        cred_part = "reason=not_rta_credential"
+    else:
+        cred_part = cred_hint or "cred=unknown(no row for this hash)"
+    fields = (f" prefix={_log_safe(token[:10], 10)}... hash={hash8} ua={ua!r}"
+              f" device_name={device_name or '-'} engines={engines} runtime_ids={runtime_ids}"
+              f" {cred_part}")
+    if cand_engines:
+        fields += f" candidate_engines={cand_engines}"
+    return fields
+
+
+def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
+                       diag_override: str | None, detail_401: dict) -> NoReturn:
+    """401 拒绝统一出口：Issue #4347 预算/封禁 + Issue #3878 定位字段与聚合告警。
+
+    两条既有能力**合成一条 WARNING**：
+    - #4347 侧：计入 IP 失败预算（>10/min → 429 + Retry-After；>60/h → 短期封禁），
+      拒绝日志每 IP 每 60s 至多一条摘要（窗口累计次数 / 首末时间 / prefix / endpoint
+      集合），保留 `runtime credential rejected` 前缀兼容既有 Loki/Grafana 检索；
+    - #3878 侧：摘要追加 hash 前 8 位 / UA / device_name / 引擎名 / runtime_ids /
+      候选凭据诊断与引擎行，并按 (ip, hash8) 做滑动窗口聚合告警与 Prometheus 计数。
+    同一事件只写一条：分别写两条既破坏 #3878 复审要求的「拒绝日志恰好一条」，也会把
+    #4347 刚压下去的 741 条/小时刷屏重新放大。
+
+    `hash8` 由调用方给定（真实凭据取 sha256 前 8 位；非 `rta_` 前缀固定 `badprefix`，
+    不拿任意字符串当聚合/指标标签，避免键空间无界）。
+    """
+    fields = _credential_reject_fields(request, token, hash8, row, diag_override)
+    prefix = token[:10] if token.startswith("rta_") else "none"
+    outcome = auth_failure_gate.record_failure(ip, prefix, request.url.path)
+    if outcome.log_line:
+        log.warning(outcome.log_line + fields)
+    if outcome.retry_after:
+        raise _auth_throttled_exc(outcome.retry_after)
+    raise HTTPException(status_code=401, detail=detail_401)
+
+
 def _auth_credential(request: Request) -> int:
-    """解析 Authorization: Bearer rta_... → sha256 → 查 runtime_credentials(status=active)。返回 credential_id。
+    """解析 Authorization: Bearer *** → sha256 → 查 runtime_credentials 并校验 status=active。返回 credential_id。
 
     Issue #4347：鉴权失败计入 IP 失败预算——同 IP >10 次/分钟 → 429（Retry-After）；
     1 小时累计 >60 次 → 短期封禁（封禁期内直接 429）。只计鉴权失败，成功注册/心跳不受影响。
+    Issue #3878：拒绝留痕补齐可对表定位字段（hash 前 8 位 / UA / device_name / 引擎名 /
+    候选凭据诊断）并按 (ip, hash8) 聚合告警 + Prometheus 计数；诊断复用同一次凭据查询
+    （`_credential_row_by_hash` 一次查回 status，避免把 401 放大成 3 次读）。
     """
     token = (request.headers.get("Authorization", "") or "").replace("Bearer ", "").strip()
     ip = _auth_failure_key(request)
@@ -218,22 +608,18 @@ def _auth_credential(request: Request) -> int:
     if _banned:
         raise _auth_throttled_exc(_banned)
     if not token.startswith("rta_"):
-        _reject_auth_failure(request, ip, token,
-                             {"code": 401, "message": "invalid runtime credential"})
+        # 前缀错误（扫描/风暴）此前完全不留痕：并入同一套拒绝留痕（hash 位固定 badprefix，
+        # 不拿任意字符串当 hash 标签，避免指标/聚合键无界）。
+        _reject_credential(request, ip, token, None, "badprefix", "bad_prefix",
+                           {"code": 401, "message": "invalid runtime credential"})
     h = hashlib.sha256(token.encode()).hexdigest()
-    with db_lock:
-        c = db.cursor()
-        c.execute("SELECT id FROM runtime_credentials WHERE token_hash=? AND status='active'", (h,))
-        row = c.fetchone()
-    if not row:
-        # 凭据校验失败要留痕：worker 侧只看到 401，服务端此前完全无记录，
-        # 设备一直"离线"时无法判断是 token 抄错、还是根本没连上来。
-        # Issue #4347：留痕改为按 IP 聚合摘要（每 IP 每分钟最多 1 条，含累计次数/
-        # 首末时间/prefix/endpoint 集合，保留 "runtime credential rejected" 前缀兼容
-        # 既有 Loki/Grafana 检索），终止 741 条/小时刷屏；超阈值升级 429/短期封禁。
-        _reject_auth_failure(request, ip, token,
-                             {"code": 401, "message": "runtime credential revoked or not found"})
-    return row[0]
+    row = _credential_row_by_hash(h)
+    if row and (row[3] or "") == "active":
+        return row[0]
+    # 凭据校验失败要留痕（Issue #3878：字段可对表定位 + 聚合告警，见 `_reject_credential`）。
+    # 诊断复用上面这一行的查询结果，不再按 hash 重复查凭据行。
+    _reject_credential(request, ip, token, row, h[:8], None,
+                       {"code": 401, "message": "runtime credential revoked or not found"})
 
 
 @dataclass
@@ -301,40 +687,115 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
     )
 
 
-def _client_ip(request: Request) -> str:
-    """解析来源 IP（经 nginx 反代优先 X-Forwarded-For；仅展示用，**不可作安全/限流唯一键**）。"""
-    xff = request.headers.get("X-Forwarded-For", "")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else ""
+def _valid_ip_literal(value: str) -> str:
+    """仅接受合法 IP 字面量并归一化；非法值返回空串。"""
+    try:
+        import ipaddress
+        return str(ipaddress.ip_address((value or "").strip()))
+    except (ValueError, TypeError):
+        return ""
 
 
-def _trusted_proxy_ips() -> set:
-    """可信反向代理白名单：env `TRUSTED_PROXY_IPS`（逗号分隔），缺省信任本机回环。
+def _cred_trusted_proxies() -> list:
+    """受信反代网段（env `TRUSTED_PROXY_IPS`，逗号分隔 IP/CIDR，默认仅回环）。
 
-    回环对端只可能是本机代理（远端无法伪造 TCP 源地址），因此作为安全默认；
-    nginx 与 worker 分容器/跨机部署时必须显式配置代理所在 IP。
+    与账号体系 `mgmt.routes.grape_auth._get_client_ip`（D46 P2-1）**同一个 env 名**，
+    运维配一处即对两处生效；本函数多支持 CIDR（反代集群网段），非法项静默忽略（env
+    写错不至于让整条认证链路 500）。**本域内它是唯一信任来源**：`_client_ip`（展示/
+    指标分桶）与 `_auth_failure_key`（#4347 限流/封禁键）都只认这里，避免两处对 XFF
+    的信任口径分叉。
+
+    - 未设置该 env → 默认 `127.0.0.0/8,::1`：覆盖 `deploy/nginx-grape*.conf` 的
+      「同机 nginx 反代」形态（peer 是回环），开箱即为真实客户端 IP；
+    - 显式设为空串 → 一律不采信 XFF（只认 TCP 对端），用于「无受信反代」的暴露部署。
     """
-    raw = (os.environ.get("TRUSTED_PROXY_IPS") or "").strip()
-    if not raw:
-        return {"127.0.0.1", "::1"}
-    return {p.strip() for p in raw.split(",") if p.strip()}
+    try:
+        import ipaddress
+        _nets = []
+        for _item in (os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.0/8,::1")
+                      or "").split(","):
+            _s = _item.strip()
+            if not _s:
+                continue
+            try:
+                _nets.append(ipaddress.ip_network(_s, strict=False))
+            except (ValueError, TypeError):
+                continue
+        return _nets
+    except Exception as _pe:
+        log.debug(f"trusted proxy list skipped: {_pe}")
+        return []
+
+
+def _is_trusted_proxy(ip: str, nets: list) -> bool:
+    """`ip` 是否落在受信反代网段内（非法字面量一律视为不可信）。"""
+    try:
+        import ipaddress
+        _a = ipaddress.ip_address(ip)
+    except (ValueError, TypeError):
+        return False
+    return any(_a in _n for _n in nets)
+
+
+def _client_ip(request: Request) -> str:
+    """解析来源 IP（XFF 仅在直连 peer 是受信反代时采信，防伪造轮换 ip_bucket）。
+
+    第四轮复审 Minor 修前：无条件信任客户端自带的 XFF 首段 → 任何请求只要自带
+    `X-Forwarded-For` 就能自由轮换 `ip_bucket`（配随机 `rta_` token 连 `hash_bucket`
+    一起换），是上一轮指标组合基数增长的实际放大器。现在：
+      1. 直连 peer 必须在 `TRUSTED_PROXY_IPS`（默认回环）内，否则整段 XFF 丢弃，
+         直接返回 peer —— 公网直连无法伪造来源；
+      2. 采信时从**右往左**逐跳跳过受信反代，取第一个非受信 hop 作为客户端：本仓
+         `deploy/nginx-grape*.conf` 已改为覆盖式 `X-Forwarded-For $remote_addr`（#4347），
+         但外部/前置反代仍可能是「追加」语义（`$proxy_add_x_forwarded_for`），最左段
+         可被客户端伪造，取首段等于把信任交回给攻击者；
+      3. 非法字面量/缺失一律回落 peer（peer 也非法则 unknown）。
+    聚合与指标均已按网段/固定桶归一，不以原始 XFF 文本作为高基数标签
+    （见 multi-runtime-instance-design §3.2）。
+    """
+    _peer = _valid_ip_literal(request.client.host if request.client else "")
+    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
+    if not _peer:
+        return "unknown"
+    if not xff:
+        return _peer
+    _nets = _cred_trusted_proxies()
+    if not _nets or not _is_trusted_proxy(_peer, _nets):
+        return _peer
+    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
+    for _hop in reversed(_hops):
+        if not _is_trusted_proxy(_hop, _nets):
+            return _hop
+    return _peer
 
 
 def _auth_failure_key(request: Request) -> str:
     """鉴权失败预算/封禁唯一键：默认 TCP 对端；仅可信代理才采信 X-Forwarded-For。
 
     客户端可自带/轮换 `X-Forwarded-For`，直接采信会让攻击者绕过计数或伪造他人
-    IP 触发封禁（复用 `grape_auth._get_client_ip` 的 P2-1 范式）。部署侧 nginx
-    已改为覆盖式 `X-Forwarded-For $remote_addr`，可信代理处的值才代表真实来源。
+    IP 触发封禁（复用 `grape_auth._get_client_ip` 的 P2-1 范式）。与 `_client_ip`
+    **共用同一套信任判定**（`_cred_trusted_proxies`，支持 IP/CIDR，从右往左跳过受信
+    反代后取第一个非受信 hop），避免两处对 XFF 的信任口径分叉：限流键采信伪造段即
+    等于把「换 IP 绕预算 / 伪造受害方 IP 触发封禁」重新打开。
+
+    peer 非 IP 字面量（TestClient 的 `testclient`）原样作为键——保持就地形态的预算
+    计数稳定；空 peer 返回空串（预算侧按 ip=unknown 只留痕、不计数）。
     """
     peer = request.client.host if request.client else ""
-    trusted = _trusted_proxy_ips()
-    if peer and peer in trusted:
-        xff = (request.headers.get("X-Forwarded-For", "") or "").split(",")[0].strip()
-        if xff:
-            return xff
-    return peer
+    if not peer:
+        return ""
+    _peer = _valid_ip_literal(peer)
+    if not _peer:
+        return peer
+    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
+    _nets = _cred_trusted_proxies()
+    if not xff or not _nets or not _is_trusted_proxy(_peer, _nets):
+        return _peer
+    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
+    for _hop in reversed(_hops):
+        if not _is_trusted_proxy(_hop, _nets):
+            return _hop
+    return _peer
 
 
 # ===== Issue #4347：鉴权失败统一出口（IP 失败预算 + 按 IP 聚合日志）=====
@@ -2633,9 +3094,12 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
     # Issue #3770（QA 审查 Optional）：env_extra 不再原样返回——信封行返回的是密文
     # （接管重建实际已失效），明文行则把凭据直接给到 API。改走 decrypt_env_extra：
     # 两种形态都还原为明文 JSON 串（类型不变，契约无感），顺带对存量明文行就地自愈。
+    env_extra_error = ""
     try:
-        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
-        _env_ctx = decrypt_env_extra(env_extra, task_id=task_id)
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
+        _cred_id = service.runtime_credential_id(runtime_id)
+        _env_ctx, env_extra_error = decrypt_env_extra_with_status(
+            env_extra, task_id=task_id, credential_id=_cred_id)
         env_extra = json.dumps(_env_ctx if isinstance(_env_ctx, dict) else {},
                                ensure_ascii=False)
     except Exception as _env_e:
@@ -2648,6 +3112,7 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
         "skill": skill or "",
         "prompt": prompt or "",
         "env_extra": env_extra or "{}",
+        "env_extra_error": env_extra_error,
         "cwd": cwd or "",
         "runtime_id": runtime_id or 0,
         "repo_key": task_repo_key or "",
@@ -2674,6 +3139,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token)
         "skill": task.get("skill") or "",
         "prompt": task.get("prompt") or "",
         "env_extra": task.get("env_extra") or "{}",
+        "env_extra_error": task.get("env_extra_error") or "",
         "cwd": _cwd,
         "repo_key": task.get("repo_key") or "",
         "issue_id": task.get("issue_id") or "",

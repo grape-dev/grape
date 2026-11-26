@@ -510,7 +510,8 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         try:
             if isinstance(_env_extra, str):
                 from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
-                env.update(decrypt_env_extra(_env_extra))
+                env.update(decrypt_env_extra(_env_extra, task_id=str(task.get("id") or ""),
+                                             credential_id=task.get("credential_id")))
             else:
                 env.update(_env_extra)
         except Exception:

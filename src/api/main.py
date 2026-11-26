@@ -445,6 +445,11 @@ async def lifespan(app: FastAPI):
     except SystemExit as e:
         raise
 
+    # Issue #4368：凭据密钥环启动自检（非法 kid / 缺失历史 kid / 生产含 dev 告警）。
+    # 仅提升可见性，不阻断启动；密钥环为空或生产仅 dev 时 _startup_security_check 已拦截。
+    from src.domains.mgmt.auth.credential_crypto import startup_audit
+    startup_audit()
+
     # Issue #3749：worker trace 中继启动自检（单进程模式由本进程承接 POST /api/runtime/traces）。OTLP_RELAY_TARGET 为空时
     # 启动期 WARN 一次并说明 503 语义，配置存在则打印生效端点；自检失败不阻断启动。
     try:

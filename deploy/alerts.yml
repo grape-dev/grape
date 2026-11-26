@@ -289,6 +289,35 @@ groups:
           summary: "Runtime tags probe failing repeatedly (host={{ $labels.host }}, reason={{ $labels.reason }})"
           description: "A worker reported >=3 consecutive runtime tags probe failures in 15m (reason={{ $labels.reason }}): id_missing = no valid runtime id (registration reply not backfilled, check GRAPE_RUNTIME_ID), unauthorized = 401 on probe (config/ownership, not credential revocation), not_found = runtime row deleted or in re-derive window, no_tags = registered engine without claimable tags (empty role_tags/scene_tags breaks dispatch), other = non-contract HTTP failure bucketed by the worker (raw reason in worker/server logs). Check worker logs for RUNTIME_ID_MISSING / 'runtime tags probe', ~/.grape/runtime-tags-probe-alerts.jsonl fallback, and console engine tags."
 
+      # Issue #3878：被撤权 runtime 凭据连续被拒（服务端 auth 401 按 IP 网段/token hash 桶聚合）。
+      # 语义：服务端 `_auth_credential` 拒绝即计数，指标标签是**归一后**的
+      # `{ip_bucket, hash_bucket, diag}`（`runtime.py::_cred_metric_labels`）：
+      # ip_bucket = 来源 IP 网段（IPv4 /24、IPv6 /48），hash_bucket = token sha256 前 2 位，
+      # diag = revoked|unknown|other。同一 (ip_bucket, hash_bucket) 10 分钟内 ≥5 次 =
+      # 一台 worker 的凭据已撤权/轮换但仍在周期重注册（现场实测 48/h、24h 1,190 条）。
+      # ⚠️ 分组标签必须与指标标签同名同源：写 `ip`/`hash8`（原始值）会因标签不存在被
+      # Prometheus 丢弃 → 聚合退化成「每个 diag 一个全局桶」（全平台任意来源合并计数）且
+      # annotation 渲染为空。回归看护：tests/deploy/test_issue_3878_alerts_credential_rejected.py。
+      # diag=revoked = 凭据曾被签发后被吊销；diag=unknown = token 抄错或凭据已被物理删除。
+      # 顺带说明桶的代价：hash_bucket 只有 2 位（256 个桶），**告警命中后按凭据定位靠日志**
+      # "runtime credential rejected:" 里的 hash=<前 8 位>（可对 runtime_credentials.token_hash
+      # 前缀），指标只负责有界告警，不做精确定位（未认证请求不得打爆时序基数）。
+      # 阈值/窗口与代码默认一致（RUNTIME_CRED_REJECT_ALARM_THRESHOLD=5 / _WINDOW=600s；
+      # Alertmanager 无法读进程环境变量，若在服务端覆盖需同步调整本 expr）。
+      # 排查：服务端日志 "runtime credential rejected:"（含 hash8/ua/device_name/
+      # candidate_engines 定位字段）与 "runtime credential rejected burst" 聚合行；
+      # 控制台引擎列表「凭据失效（401）」状态；处置 = 重签凭据 + 更新 worker
+      # RUNTIME_TOKEN，或停止/清理该 worker。已升级 worker 会落
+      # RUNTIME_CREDENTIAL_INVALID 终态并停止重注册（正常路径下本告警应快速自清零）。
+      - alert: GrapeRuntimeCredentialRejected
+        expr: sum by (ip_bucket, hash_bucket, diag) (increase(grape_runtime_credential_rejected_total[10m])) >= 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime credential rejected repeatedly (ip_bucket={{ $labels.ip_bucket }}, hash_bucket={{ $labels.hash_bucket }})"
+          description: "Server rejected >=5 runtime credential requests from one (ip_bucket, hash_bucket) pair in 10m (diag={{ $labels.diag }}, ip_bucket = client /24-/48 network, hash_bucket = first 2 hex chars of token sha256): a revoked/rotated credential is still retrying register/heartbeat on one worker. The metric is deliberately bucketed for bounded cardinality, so locate the credential/engine via server logs 'runtime credential rejected:' (carries hash=<first 8 chars> matchable against runtime_credentials.token_hash, plus ua/device_name/candidate_engines) or the 'runtime credential rejected burst' aggregate line; engine list shows the credential-invalid state. Then re-issue the credential on the console or stop that worker."
+
       # Issue #3749：worker trace 中继 503 持续 5min
       # 语义：主控 OTLP_RELAY_TARGET 未配置（禁用态，确定性分支）或上游 LGTM 不可达；
       # worker 的 OTLP/HTTP span 全部被拒 → Tempo 缺根 span、跨进程调用链断裂。

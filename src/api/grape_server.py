@@ -164,6 +164,11 @@ async def lifespan(app: FastAPI):
     except SystemExit as e:
         raise
 
+    # Issue #4368：凭据密钥环启动自检（非法 kid / 缺失历史 kid / 生产含 dev 告警）。
+    # 仅提升可见性，不阻断启动；密钥环为空或生产仅 dev 时 _startup_security_check 已拦截。
+    from src.domains.mgmt.auth.credential_crypto import startup_audit
+    startup_audit()
+
     # GSB：注册本进程 + 起 30s 心跳（失败只告警，不影响 mgmt 启动）。
     # 注册走 HTTP，注册端慢或不可达时会把端口监听一起拖住；
     # 它不是对外服务的前置条件（进程内调用方拿到 gsb 实例即可），因此给 3s 预算，
