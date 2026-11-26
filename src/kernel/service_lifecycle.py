@@ -34,10 +34,27 @@ Issue #4458 复审（Required-1/2）两处口径修正：
   ``service_lifecycle: unpaired_previous_boot`` 日志。运行中的进程不参与比较，
   因此不再有「正常运行也告警」的误报；判定依据是跨 boot 的状态标记
   （``GRAPE_LIFECYCLE_STATE_DIR``，默认 ``data/.lifecycle``，写失败静默降级）。
+
+Issue #4458 第三轮复审（Required：容器 PID 1 下配对告警失效）口径修正：
+
+- **容器内应用即 PID 1**：docker-compose / hosted entrypoint 直接 ``exec`` 起
+  uvicorn，重启后 pid 仍是 1。此前 key=``service@pid``、``_pid_alive(pid==
+  os.getpid())`` 直返存活 → 上一 boot 的标记总被判「自己仍在跑」，既不计数又
+  被新条目覆盖，``GrapeServiceExitPairingMissing`` 在 SIGKILL/OOM/容器重建下
+  永不触发。现在 **同 key 但 ``boot_id`` 不同即视为上一 boot 已结束**
+  （``boot_id`` 本就每进程唯一），不再依赖 ``os.kill`` 判自己。
+- **key 纳入实例身份**（``GRAPE_INSTANCE_ID`` > ``HOSTNAME``/``gethostname``）：
+  多副本容器各自 PID 1 时 key 仍唯一，不会互判为孤儿。
+- **跨 pid 命名空间不用 ``os.kill``**：仅同一实例（同 hostname/同命名空间）
+  才用 ``os.kill`` 判活；不同实例只看标记 staleness 有界回收，不越权判定。
+- **标记 read-modify-write 跨进程加锁**（``fcntl.flock``），写失败首条提
+  warning（后续 debug），避免四容器并发启动互相覆盖或只读挂载下静默失效。
+- **长跑进程不按 7 天淘汰**：仍存活的条目保留（不再 aging 掉标记）。
 """
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import os
 import signal
@@ -74,7 +91,9 @@ _STACK_FRAMES = 20
 _STACK_LINE_MAX = 240
 _STATE_FILENAME = "service_lifecycle_state.json"
 _STATE_DIR_ENV = "GRAPE_LIFECYCLE_STATE_DIR"
+_INSTANCE_ENV = "GRAPE_INSTANCE_ID"
 _STATE_ENTRY_MAX_AGE_S = 7 * 24 * 3600
+_STATE_WRITE_WARNED = False
 
 _METRIC = None  # 可选 prometheus Counter（install_metrics 注入）
 _METRIC_REGISTRY = None
@@ -148,6 +167,7 @@ def _read_state() -> dict:
 
 
 def _write_state(boots: dict) -> None:
+    global _STATE_WRITE_WARNED
     path = _state_path()
     if not path:
         return
@@ -157,9 +177,82 @@ def _write_state(boots: dict) -> None:
     except Exception as e:  # noqa: BLE001 - 只读挂载/无写权限时降级，不影响启动与退出
         try:
             from src.kernel.config import log
-            log.debug(f"service_lifecycle state write skipped ({path}): {e}")
+            if not _STATE_WRITE_WARNED:
+                # Issue #4458 复审：整条能力失效（只读挂载/权限缺失）必须可见一次，
+                # 否则「配对告警已停用」只能靠猜测。只提一次，避免刷屏。
+                _STATE_WRITE_WARNED = True
+                log.warning(
+                    f"service_lifecycle state write disabled ({path}): {e} "
+                    "— boot pairing alerts will stop working until writable")
+            else:
+                log.debug(f"service_lifecycle state write skipped ({path}): {e}")
         except Exception:  # pragma: no cover
             pass
+
+
+@contextlib.contextmanager
+def _state_lock():
+    """跨进程串行化标记文件的 read-modify-write（多容器共享同一卷并发启动）。
+
+    用同目录 ``<state>.lock`` 上的 ``fcntl.flock``；Windows / 无 fcntl 环境退化为
+    进程内直通（写入仍是 localfs 原子替换，不会半写，只是不串行化）。
+    """
+    path = _state_path()
+    if not path:
+        yield
+        return
+    lock_path = path + ".lock"
+    handle = None
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(lock_path)) or ".", exist_ok=True)
+        handle = open(lock_path, "a+")
+    except Exception:  # pragma: no cover - 目录不可写时直通
+        handle = None
+    if handle is None:
+        yield
+        return
+    fcntl = None
+    try:
+        import fcntl as _fcntl
+        fcntl = _fcntl
+    except Exception:  # pragma: no cover - 非 POSIX
+        fcntl = None
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except Exception:  # pragma: no cover - 锁失败退化为直通
+                pass
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except Exception:  # pragma: no cover
+                pass
+        try:
+            handle.close()
+        except Exception:  # pragma: no cover
+            pass
+
+
+def _instance_id() -> str:
+    """当前实例身份（容器 id / hostname），用于把状态 key 限定在自身 pid 命名空间。
+
+    docker 默认把容器短 id 设为 hostname，故多副本各 PID 1 时 key 仍唯一；
+    显式部署可用 ``GRAPE_INSTANCE_ID`` 覆盖。缺失时退化为 ``unknown``。
+    """
+    explicit = os.environ.get(_INSTANCE_ENV, "").strip()
+    if explicit:
+        return explicit[:128]
+    host = os.environ.get("HOSTNAME", "").strip()
+    if not host:
+        try:
+            import socket
+            host = socket.gethostname()
+        except Exception:  # pragma: no cover
+            host = ""
+    return (host or "unknown")[:128]
 
 
 def _pid_alive(pid) -> bool:
@@ -184,62 +277,95 @@ def _pid_alive(pid) -> bool:
 
 
 def _boot_key() -> str:
-    return f"{_SERVICE}@{os.getpid()}"
+    """状态标记 key：``service@instance@pid``。
+
+    纳入实例身份（hostname/容器 id）后，多副本容器各 PID 1 时 key 仍唯一，
+    不会互判为孤儿（Issue #4458 第三轮复审 Required）。
+    """
+    return f"{_SERVICE}@{_instance_id()}@{os.getpid()}"
 
 
 def _begin_boot_marker() -> list[dict]:
     """登记本次 boot，并返回「上一批已被判定无配对退出」的 boot 记录（Issue #4458）。
 
-    判定口径（复审 Required-2）：只对**同一 service 且进程已不在**的上一 boot 判定
-    「缺 exit」；并发在跑的同类实例（pid 仍存活）与已干净退出的条目都不计入——这正是
-    运行中进程不再被误判为「配对缺失」的原因。
+    判定口径（第三轮复审 Required）：容器内应用即 PID 1，重启后 ``os.getpid()``
+    仍是同一个 1，因此**同 key 但 ``boot_id`` 不同**必须视为「上一 boot 已结束」，
+    改由 boot_id 唯一性判定，不再用 ``os.kill`` 判「自己还活着」。
+
+    - 同实例（同 pid 命名空间）不同 pid 的已死条目 → 用 ``os.kill`` 判活；
+    - 不同实例（跨 pid 命名空间）不用 ``os.kill``，只按 staleness 有界回收，
+      且不越权计数（各实例只判自己上一 boot）；
+    - 仍存活的条目保留（长跑进程不按 7 天淘汰）；干净退出与已判定条目不重复计数。
     """
-    boots = _read_state()
-    now = time.time()
-    unpaired: list[dict] = []
-    keep: dict[str, dict] = {}
-    for key, entry in list(boots.items()):
-        if not isinstance(entry, dict):
-            continue
-        pid = entry.get("pid")
-        alive = _pid_alive(pid)
-        started_at = entry.get("started_at")
-        age = now - float(entry.get("updated_at") or started_at or 0)
-        if alive:
-            # 进程仍在（含并发同类实例）：保留，绝不判定为配对缺失
-            if age < _STATE_ENTRY_MAX_AGE_S:
+    current_key = _boot_key()
+    instance = _instance_id()
+    with _state_lock():
+        boots = _read_state()
+        now = time.time()
+        unpaired: list[dict] = []
+        keep: dict[str, dict] = {}
+        for key, entry in list(boots.items()):
+            if not isinstance(entry, dict):
+                continue
+            if key == current_key:
+                # 同实例键：要么是本次 boot 的幂等重入，要么是同实例上一 boot
+                # （容器 PID 1 重启 / 同主机 pid 复用）。boot_id 每进程唯一，
+                # 不同 boot_id 即上一 boot 已结束——绝不因 pid==自己而判存活。
+                if str(entry.get("boot_id") or "") == _BOOT_ID:
+                    keep[key] = entry
+                    continue
+                if (str(entry.get("service") or "") == _SERVICE
+                        and not bool(entry.get("clean_exit"))):
+                    unpaired.append(entry)  # 已判定 → 移除以避免重复计数
+                continue  # 干净退出 / 已判定：回收
+            same_service = str(entry.get("service") or "") == _SERVICE
+            # 旧格式条目无 instance 字段：保守视为本实例（同命名空间）
+            same_instance = str(entry.get("instance") or instance) == instance
+            age = now - float(entry.get("updated_at") or entry.get("started_at") or 0)
+            if same_instance:
+                alive = _pid_alive(entry.get("pid"))
+                stale = False
+            else:
+                # 跨 pid 命名空间 os.kill 无意义：仅用 staleness 有界回收
+                alive = False
+                stale = age >= _STATE_ENTRY_MAX_AGE_S
+            if alive:
+                # 仍在跑（含并发同类实例）：保留，且不因超龄淘汰（长跑进程不丢标记）
                 keep[key] = entry
-            continue
-        if str(entry.get("service") or "") == _SERVICE:
-            if not bool(entry.get("clean_exit")):
-                unpaired.append(entry)  # 已判定 → 移除，重启多次只计一次
-            continue  # 干净退出 / 已判定：回收
-        # 其它 service 的「已死」条目：留给它自己的下一次启动判定（不能在这里删，
-        # 否则 A 先重启会把 B 的缺 exit 现场抹掉 → 漏报）。有界：超 7 天自然淘汰。
-        if age < _STATE_ENTRY_MAX_AGE_S:
+                continue
+            if same_service and same_instance and not stale:
+                # 同实例、同命名空间的已死上一 boot → 缺 exit 计一次
+                if not bool(entry.get("clean_exit")):
+                    unpaired.append(entry)
+                continue  # 回收（重启多次只计一次）
+            if stale:
+                continue  # 跨实例/跨 service 的超期条目：有界回收，不越权判定
+            # 未超期：留给其自身（或其它 service）的下一次启动判定，不能在此删
             keep[key] = entry
-    keep[_boot_key()] = {
-        "boot_id": _BOOT_ID, "service": _SERVICE, "pid": os.getpid(),
-        "started_at": now, "updated_at": now, "clean_exit": False,
-    }
-    _write_state(keep)
+        keep[current_key] = {
+            "boot_id": _BOOT_ID, "service": _SERVICE, "instance": instance,
+            "pid": os.getpid(), "started_at": now, "updated_at": now,
+            "clean_exit": False,
+        }
+        _write_state(keep)
     return unpaired
 
 
 def _mark_clean_exit() -> None:
     """在跨 boot 标记里把本 boot 标成「已记录退出」（下一 boot 不再判它缺失）。"""
-    boots = _read_state()
     key = _boot_key()
-    entry = boots.get(key) if isinstance(boots, dict) else None
-    if not isinstance(entry, dict):
-        entry = {"boot_id": _BOOT_ID, "service": _SERVICE, "pid": os.getpid(),
-                 "started_at": _STARTED_AT}
-    entry["clean_exit"] = True
-    entry["updated_at"] = time.time()
-    entry["boot_id"] = _BOOT_ID
-    if isinstance(boots, dict):
-        boots[key] = entry
-        _write_state(boots)
+    with _state_lock():
+        boots = _read_state()
+        entry = boots.get(key) if isinstance(boots, dict) else None
+        if not isinstance(entry, dict):
+            entry = {"boot_id": _BOOT_ID, "service": _SERVICE, "pid": os.getpid(),
+                     "instance": _instance_id(), "started_at": _STARTED_AT}
+        entry["clean_exit"] = True
+        entry["updated_at"] = time.time()
+        entry["boot_id"] = _BOOT_ID
+        if isinstance(boots, dict):
+            boots[key] = entry
+            _write_state(boots)
 
 
 def _note_unpaired(prev: dict) -> None:
@@ -550,7 +676,7 @@ def install_lifecycle(service: str = "grape") -> bool:
 def _reset_for_tests() -> None:  # pragma: no cover - 仅测试使用
     global _EMITTED_REASONS, _CURRENT_EXIT, _LAST_REQUEST, _HOOKS_INSTALLED, _PREV_EXCEPTHOOK
     global _START_BOOT, _EXIT_BOOT, _TOTALS, _UNPAIRED_TOTALS, _METRIC, _METRIC_REGISTRY
-    global _UNPAIRED_METRIC
+    global _UNPAIRED_METRIC, _STATE_WRITE_WARNED
     with _LOCK:
         _EMITTED_REASONS = set()
         _CURRENT_EXIT = None
@@ -564,3 +690,4 @@ def _reset_for_tests() -> None:  # pragma: no cover - 仅测试使用
         _METRIC = None
         _METRIC_REGISTRY = None
         _UNPAIRED_METRIC = None
+        _STATE_WRITE_WARNED = False

@@ -223,5 +223,117 @@ def test_exit_marks_state_so_next_boot_sees_clean_shutdown(tmp_path):
     sl.emit_exit("lifespan_shutdown")
 
     boots = json.loads(_state_file(tmp_path).read_text(encoding="utf-8"))["boots"]
-    own = boots[f"event@{os.getpid()}"]
+    own = boots[sl._boot_key()]
     assert own["clean_exit"] is True and own["boot_id"] == sl.boot_id()
+
+
+# --- 第三轮复审 Required：容器 PID 1 下同 pid 不同 boot_id 必须判为上一 boot 结束 ----
+
+def _current_key(service: str = "event") -> str:
+    return f"{service}@{sl._instance_id()}@{os.getpid()}"
+
+
+def test_previous_boot_same_pid_different_boot_counts_once(tmp_path, caplog):
+    """预置 {pid: os.getpid(), boot_id: "prev", clean_exit: false} → 计数=1。
+
+    容器内应用即 PID 1，重启后 pid 不变；同 key 不同 boot_id 即上一 boot 已结束。
+    """
+    caplog.set_level(logging.WARNING)
+    _write_state(tmp_path, {_current_key("event"): {
+        "boot_id": "prev", "service": "event", "instance": sl._instance_id(),
+        "pid": os.getpid(), "started_at": time.time() - 60,
+        "updated_at": time.time() - 60, "clean_exit": False}})
+
+    reg = CollectorRegistry()
+    sl.install_metrics(reg)
+    sl.mark_service("event")
+
+    assert sl.unpaired_boot_count("event") == 1
+    assert _sample(reg, "grape_service_lifecycle_unpaired_boots_total",
+                   {"service": "event"}) == 1.0
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "unpaired_previous_boot" in text
+    assert "previous_boot_id=prev" in text and sl.boot_id() in text
+
+    # 已判定过的 boot 从标记中移除：同一进程内再次触达不重复计数
+    sl.record_start("start")
+    assert sl.unpaired_boot_count("event") == 1
+
+
+def test_previous_boot_same_pid_clean_exit_not_counted(tmp_path):
+    """同 key 但上一 boot 已干净退出（clean_exit=true）不计配对缺失。"""
+    _write_state(tmp_path, {_current_key("event"): {
+        "boot_id": "prev", "service": "event", "instance": sl._instance_id(),
+        "pid": os.getpid(), "started_at": time.time() - 60,
+        "updated_at": time.time() - 60, "clean_exit": True}})
+    sl.mark_service("event")
+    assert sl.unpaired_boot_count("event") == 0
+
+
+def test_container_kill9_restart_reports_previous_boot(tmp_path):
+    """compose 场景：kill -9（无 service_exit）后同容器重启 → 出现 unpaired_previous_boot。"""
+    sl.mark_service("event")                     # 第 1 boot 写标记（pid=os.getpid）
+    assert _current_key("event") in json.loads(
+        _state_file(tmp_path).read_text(encoding="utf-8"))["boots"]
+    prev_boot_id = sl.boot_id()
+
+    # 进程被 SIGKILL：不触发 emit_exit；下一进程重新初始化（同 pid/hostname、新 boot_id）
+    sl._reset_for_tests()
+    sl.new_boot_id()
+    sl.mark_service("event")
+
+    assert sl.boot_id() != prev_boot_id
+    assert sl.unpaired_boot_count("event") == 1
+
+
+def test_sibling_instance_same_pid_is_not_cross_judged(tmp_path):
+    """多副本共享 PID 1：不同实例（hostname）的条目不被本实例越权判为孤儿。"""
+    sibling = f"event@other-container@{os.getpid()}"
+    _write_state(tmp_path, {sibling: {
+        "boot_id": "sibling01", "service": "event", "instance": "other-container",
+        "pid": os.getpid(), "started_at": time.time() - 60,
+        "updated_at": time.time() - 60, "clean_exit": False}})
+
+    sl.mark_service("event")
+
+    assert sl.unpaired_boot_count("event") == 0, "不同实例不得互判为孤儿"
+    boots = json.loads(_state_file(tmp_path).read_text(encoding="utf-8"))["boots"]
+    assert sibling in boots, "未超期的其它实例条目应保留，留给其自身判定"
+
+
+def test_long_running_alive_entry_not_aged_out(tmp_path):
+    """Nit：长跑（>7 天）进程仍存活时标记不得被其它进程启动淘汰。"""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        key = f"event@{sl._instance_id()}@{proc.pid}"
+        old = time.time() - 30 * 24 * 3600
+        _write_state(tmp_path, {key: {
+            "boot_id": "longrun01", "service": "event", "instance": sl._instance_id(),
+            "pid": proc.pid, "started_at": old, "updated_at": old, "clean_exit": False}})
+
+        sl.mark_service("event")
+
+        assert sl.unpaired_boot_count("event") == 0
+        boots = json.loads(_state_file(tmp_path).read_text(encoding="utf-8"))["boots"]
+        assert key in boots, "存活条目不得按 7 天 aging 淘汰"
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
+
+
+def test_state_write_failure_warns_once(tmp_path, monkeypatch, caplog):
+    """Optional：只读挂载下写失败首次提 warning（能力停用可见），后续降为 debug。"""
+    caplog.set_level(logging.DEBUG)
+
+    def _boom(path, content, encoding="utf-8"):
+        raise PermissionError("read-only fs")
+
+    import src.kernel.localfs as localfs
+    monkeypatch.setattr(localfs, "write_text", _boom)
+
+    sl.mark_service("event")   # 写标记失败 → 第一条 warning
+    sl.emit_exit("atexit")     # _mark_clean_exit 再写失败 → 降为 debug
+
+    warns = [r for r in caplog.records
+             if "state write disabled" in r.getMessage() and r.levelno == logging.WARNING]
+    assert len(warns) == 1, "能力停用应只提一次 warning"
