@@ -2,7 +2,7 @@
 
 ## 1. 归因（先测量，再改）
 
-在巡检 leader `ecs-grape-master-004` 上以真实代码 + 真实运行库测量单轮
+在巡检 leader `<master-node>` 上以真实代码 + 真实运行库测量单轮
 `detect_broken_chains`（7 天窗）的分查询成本：
 
 | 环节 | 次数 | 单次 | 合计 |

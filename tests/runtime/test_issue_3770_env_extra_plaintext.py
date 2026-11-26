@@ -399,7 +399,7 @@ def test_heal_failure_reports_and_keeps_row(monkeypatch, outcomes):
 def test_alert_throttled_per_host_and_row_kind(monkeypatch, outcomes):
     logs = _Capture()
     monkeypatch.setattr(sec, "log", logs)
-    monkeypatch.setenv("GRAPE_HOSTNAME", "ecs-grape-master-001")
+    monkeypatch.setenv("GRAPE_HOSTNAME", "node-0001")
 
     for i in range(5):
         decrypt_env_extra(json.dumps({"K%d" % i: "v"}), plaintext_policy="report")
@@ -410,8 +410,8 @@ def test_alert_throttled_per_host_and_row_kind(monkeypatch, outcomes):
     assert outcomes.count("report_only") == 5, "超限只计数，不丢数"
     assert outcomes.count("heal_failed") == 0, "report 策略不得计入 heal_failed"
 
-    # 换一台主机 → 各自可观测
-    monkeypatch.setenv("GRAPE_HOSTNAME", "node-0001")
+    # 换一台主机 → 各自可观测（宿主不同 = 独立节流键）
+    monkeypatch.setenv("GRAPE_HOSTNAME", "node-0002")
     decrypt_env_extra(json.dumps({"K": "v"}), plaintext_policy="report")
     assert len(logs.warnings) == 2
 
@@ -419,7 +419,7 @@ def test_alert_throttled_per_host_and_row_kind(monkeypatch, outcomes):
 def test_alert_text_points_to_real_migration_and_has_no_values(monkeypatch):
     logs = _Capture()
     monkeypatch.setattr(sec, "log", logs)
-    monkeypatch.setenv("GRAPE_HOSTNAME", "ecs-grape-master-003")
+    monkeypatch.setenv("GRAPE_HOSTNAME", "node-0003")
     tid = _insert_plaintext_row(json.dumps({"MY_API_KEY": "sek-3770-leak", "B": "2"}))
 
     decrypt_env_extra(json.dumps({"MY_API_KEY": "sek-3770-leak"}), task_id="t_missing3770",
@@ -437,7 +437,7 @@ def test_alert_text_points_to_real_migration_and_has_no_values(monkeypatch):
 def test_unparseable_plaintext_counted_and_alerted(monkeypatch, outcomes):
     logs = _Capture()
     monkeypatch.setattr(sec, "log", logs)
-    monkeypatch.setenv("GRAPE_HOSTNAME", "ecs-grape-master-004")
+    monkeypatch.setenv("GRAPE_HOSTNAME", "node-0004")
 
     assert decrypt_env_extra("not-json{") == {}
     assert outcomes == ["unparseable"]
@@ -535,7 +535,7 @@ def test_runtime_records_into_counter_end_to_end(monkeypatch):
     """真实链：读侧命中明文 → 计数落到 registry 同一样本（不再依赖 patch）。"""
     from src.domains.insight import observability as obs
 
-    monkeypatch.setenv("GRAPE_HOSTNAME", "ecs-grape-master-001")
+    monkeypatch.setenv("GRAPE_HOSTNAME", "node-0001")
     sec.reset_plaintext_alert_throttle()
     before = obs.registry.get_sample_value(
         "grape_env_extra_plaintext_rows_total", {"outcome": "unparseable"}) or 0

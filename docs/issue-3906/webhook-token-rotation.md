@@ -26,7 +26,7 @@
 ```
 Webhook rejected: token mismatch for repo=grape-dev/grape \
   expected=sha256:1a2b3c4d5e6f actual=sha256:9f8e7d6c5b4a \
-  hook=absent managed_hook=123456 ip=121.36.87.186 xff=...
+  hook=absent managed_hook=123456 ip=198.51.100.23 xff=...
 ```
 
 - `expected` = `managed_repos` 里配的 token 指纹；`actual` = 这次请求带的 token 指纹。

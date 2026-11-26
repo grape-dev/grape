@@ -1432,6 +1432,10 @@ def _local_probe_trip_threshold() -> int:
 
     默认 2，与远端心跳 `probe_fail_count+1>=2 → healthy=0` 同尺；env
     `RUNTIME_PROBE_FAIL_TRIP` 可调（≤0/非数字回落 2）。
+
+    依据（B2 五源）：一次最小模型调用抖动就会误判不可用（2026-11-24 现场），故取 2
+    而非 1；登记在 `.env.example` 与 `help/usage/server-environment-variables.md`。
+    误降级率/恢复时长未实测 → <undecided: 探活抖动误判率实测>。
     """
     import os as _os
     try:

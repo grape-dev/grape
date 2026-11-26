@@ -18,7 +18,7 @@
 | 14 | PR #2259 复审 Required-4：补 `docs/issue-4374/{spec,plan,task}.md` + 7 个 env 登记 `.env.example`、`help/usage/server-environment-variables.md` | 完成 |
 | 15 | PR #2259 复审 Optional（`_iter_reset_archives` 改三层 `listdir`）/ Nit（`node_disk` 脏类型归一入 try） | 完成 |
 | 16 | 复审后复跑：`test_issue4374_disk_retention.py`（10 例）、`test_issue4374_disk_claim_guard.py`、`test_issue4374_disk_sampling.py`、`tests/insight/test_issue4374_node_disk_observability.py`、`make lint`、`scripts/check-arch.py` | 完成 |
-| 17 | 运维处置：两台 0 字节节点（sre-001-0002 / issue-001-0002）摘流 + 清理/扩容 | 待运维（不在代码范围，步骤见 plan.md） |
+| 17 | 运维处置：两台 0 字节节点（<sre-runtime-id> / <issue-runtime-id>）摘流 + 清理/扩容 | 待运维（不在代码范围，步骤见 plan.md） |
 | 18 | 第四轮复审 Required-1：抽 `_sweep_local_disk_once()`，`sweep_loop` 未持锁分支与 `sweep_once` 持锁分支共用（retention + 摘流不再依赖集群锁），补未持锁用例 | 完成 |
 | 19 | 第四轮复审 Required-2：`lint.yml` 新增 step 登记 5 个特性文件 + seed 断言，CI 可复算 39 例 | 完成 |
 | 20 | 第四轮复审 Optional：`node_disk._known_keys` 消失 key 归零一次后移出集合，补「归零/移除/重新上报」用例 | 完成 |

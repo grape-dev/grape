@@ -1,6 +1,6 @@
 """Issue #4181：公网入口网关通用防护——per-IP 限流 + 扫描特征直拦 + 4xx 降噪 + 封禁模板。
 
-事故（2026-11-24 10:59:54–11:00:31 CST，37 秒）：单 IP 122.9.35.150 打 1,334 次请求
+事故（2026-11-24 10:59:54–11:00:31 CST，37 秒）：单 IP 203.0.113.44 打 1,334 次请求
 （≈35 req/s、1,181 条不同路径、1,291 个 404、0 次被拦），全部落到 mgmt/event/worker；
 其中 1,291 条探测 404 占该小时网关 404 的 55%，把「网关 404」指标打成噪声。
 
@@ -614,9 +614,9 @@ def _failregexes():
     return out
 
 
-SCAN_LINE = '122.9.35.150 - - [24/Nov/2026:10:59:54 +0800] "GET /wls-wsat/CoordinatorPortType HTTP/1.1" 444 0 "-" "Mozilla/5.0"'
-RATE_LINE = '122.9.35.150 - - [24/Nov/2026:11:00:01 +0800] "GET /api/issues/1 HTTP/1.1" 429 157 "-" "Mozilla/5.0"'
-OK_LINE = '122.9.35.150 - - [24/Nov/2026:11:00:02 +0800] "GET /api/issues/1 HTTP/1.1" 200 8412 "-" "Mozilla/5.0"'
+SCAN_LINE = '203.0.113.44 - - [24/Nov/2026:10:59:54 +0800] "GET /wls-wsat/CoordinatorPortType HTTP/1.1" 444 0 "-" "Mozilla/5.0"'
+RATE_LINE = '203.0.113.44 - - [24/Nov/2026:11:00:01 +0800] "GET /api/issues/1 HTTP/1.1" 429 157 "-" "Mozilla/5.0"'
+OK_LINE = '203.0.113.44 - - [24/Nov/2026:11:00:02 +0800] "GET /api/issues/1 HTTP/1.1" 200 8412 "-" "Mozilla/5.0"'
 
 
 class TestFail2banTemplate:

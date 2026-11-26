@@ -180,6 +180,8 @@
 | `GRAPE_REPO_404_BREAKER_COOLDOWN_S` | 仓库身份 404 短熔断：开后冷却秒（冷却期内直接 404 不打上游） | `30` | `api/git_repo_api.py` |
 | `GRAPE_REPO_404_STATE_MAX` | 仓库身份 404 状态表条目上界，超限清理窗口外且未熔断条目（防无界增长） | `4096` | `api/git_repo_api.py` |
 | `GRAPE_REPO_BOT_NAMES_CACHE_TTL_S` | bot 账号名单进程内缓存 TTL（秒） | `60` | `api/git_repo_api.py` |
+| `CLAIM_REJECT_LOG_WINDOW_S` | claim 拒绝日志窗口聚合：同 (runtime_id, reason) 每窗口只发首条 WARNING，到期摘要 `suppressed=N` | `600` | `domains/runtime/engine/service.py` |
+| `RUNTIME_PROBE_FAIL_TRIP` | 本机直连引擎探活软失败降级阈值（连续 N 次 → `healthy=0`），与远端心跳同尺 | `2` | `domains/runtime/public/__init__.py` |
 | `GRAPE_RELEASE_GUARD_ALERT_THRESHOLD` | 发布前一致性拦截突增告警阈值（窗口内拦截次数） | `20` | `kernel/release_guard_metrics.py` |
 | `GRAPE_RELEASE_GUARD_ALERT_WINDOW_S` | 发布前一致性拦截突增告警滑动窗口秒 | `900` | `kernel/release_guard_metrics.py` |
 | `QUEUE_STARVED_GATE` | 排队饿死派发前置闸门开关（`0/false/off/no` 关闭） | `true` | `runtime/engine/queue_starve.py` |

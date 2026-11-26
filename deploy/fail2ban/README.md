@@ -54,8 +54,8 @@ sudo fail2ban-client status grape-gateway-scan
 sudo fail2ban-client status grape-gateway-ratelimit
 
 # 手动封 / 解封（应急，与 jail 的 ignoreip 无关，请自行确认目标 IP）
-sudo fail2ban-client set grape-gateway-scan banip 122.9.35.150
-sudo fail2ban-client set grape-gateway-scan unbanip 122.9.35.150
+sudo fail2ban-client set grape-gateway-scan banip 203.0.113.44
+sudo fail2ban-client set grape-gateway-scan unbanip 203.0.113.44
 ```
 
 ## 阈值口径（改阈值前先看这里）

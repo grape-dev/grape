@@ -405,7 +405,7 @@ def _is_pr_subscription_chain(issue_id: str) -> bool:
     return (issue_id or "").startswith(_PR_SUB_PREFIX)
 
 # ===== Issue #4355：轮内批量证据缓存 =====
-# 实测归因（巡检 leader ecs-grape-master-004，7 天窗）：单轮 ~100s 的成本分布是
+# 实测归因（巡检 leader <master-node>，7 天窗）：单轮 ~100s 的成本分布是
 # issue_terminal 4,167 次 × 4.5ms（18.9s）、l2_downstream_exists 233 次 × 85ms
 # （19.2s，SQL 无可用索引 → type=ALL 扫 13 万行）、structured_handoff_exists
 # 1,662 次 × 1.7ms（2.8s）、场景推导 322 次 × 9.6ms（3.1s）；而候选分页 18 页
