@@ -94,6 +94,18 @@ jobs:
                             tests/runtime/test_issue_667_detail_fallback.py \
                             tests/runtime/test_event_structured.py \
                             tests/runtime/test_3865_runtime_domain_reads.py
+      - name: Trace relay client disconnect regression (issue #4000)
+        # PR #2206 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
+        # 合入后「入口 ClientDisconnect→204 / 断连打点且不转发 / 正常上报零回归」三条
+        # 不变量静默回归不可见（与 #4203/#4248/#3741 同一复审判据）。
+        # 与相邻 relay（#3699/#3749）及 #4248 全局处理器用例同组，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4000_trace_relay_client_disconnect.py \
+                            tests/runtime/test_issue_3699_trace_relay_noise.py \
+                            tests/runtime/test_issue_3749_trace_relay_observability.py \
+                            tests/runtime/test_issue_3749_trace_relay_deploy_config.py \
+                            tests/insight/test_issue_4248_faro_client_disconnect.py \
+                            tests/api/test_issue_4248_api_error_classname.py
       - name: Hermes overlay profiles policy regression (issue #3904)
         # PR #2208 复审 Required：本单新增用例此前只在本地跑过，未接入任何 CI job，
         # 合入后「构建跳过清单与自检必需清单同源 / profiles 不再 100% 回退共享 home /
