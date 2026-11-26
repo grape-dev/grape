@@ -12,13 +12,14 @@
 from src.kernel.user_ids import has_user_id
 import urllib.parse
 import datetime as _dt
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from typing import Any
+from typing import Any, Literal
 
 from src.api.deps import get_current_user_or_api_key
 from src.kernel.config import log
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
+from src.domains.insight.observability.logs import redact as _redact_credentials
 from src.domains.runtime import public as _runtime_public
 from src.domains.runtime.vcs.providers import (
     translate_inbound,
@@ -395,6 +396,170 @@ def _pr_comment_endpoint(provider: str) -> str:
     from src.domains.runtime.vcs.platform_card import get_platform_card
     card = get_platform_card(provider)
     return (getattr(card, "pr_comment_endpoint", "") or "pulls")
+
+
+_PR_COMMENTS_MAX_PER_PAGE = 100
+_PR_COMMENTS_FETCH_CAP = 20
+
+
+def _pull_comment_numeric_id(obj) -> int | None:
+    """从评论对象取合法数字 id（note_id 数字/纯数字串，或 id 数字/纯数字串）。
+
+    Issue #3608：十六进制 id（gitcode 偶发「假成功」形态，后续 update/delete 会 422）
+    不是落库凭据，此处不认。
+    """
+    if not isinstance(obj, dict):
+        return None
+    for key in ("note_id", "id"):
+        v = obj.get(key)
+        if v is None or isinstance(v, bool):
+            continue
+        if isinstance(v, int):
+            if v > 0:
+                return v
+        elif isinstance(v, str) and v.strip().isdigit():
+            n = int(v.strip())
+            if n > 0:
+                return n
+    return None
+
+
+def _pull_comment_sort_key(item: dict) -> tuple:
+    """倒序排序键：创建时间优先，同刻（或缺字段）回落数字 id，保证窗口稳定。"""
+    ts = item.get("created_at") or item.get("created_on") or item.get("updated_at") or ""
+    return (str(ts), _pull_comment_numeric_id(item) or 0)
+
+
+def _fetch_pull_comments(p: str, owner: str, repo: str, number: int, token: str):
+    """从尾部（最新）回拉 PR 评论，窗口上限 _PR_COMMENTS_FETCH_CAP × 100 条。
+
+    Issue #3608：上游评论列表按创建时间升序，page=1 是最旧一页。若像旧实现那样从
+    page=1 拉起，>2000 条的 PR 只能拿到**最旧** 2000 条，最新评论永远不可达——与
+    「回读最新」目标相反。这里先探测末页（gallop + 二分），再从末页向前收集，保证
+    任何长度的 PR 都返回最新窗口。
+
+    上游非列表响应（异常形态）在第 1 页时原样返回给调用方，不臆造空列表掩盖问题。
+    翻页期间新评论插入会让 page 窗口后移、同一条跨页重复——按数字 id 去重。
+    """
+    _cache: dict[int, object] = {}
+
+    def _page(page_no: int):
+        if page_no not in _cache:
+            _cache[page_no] = _vcs_req(
+                p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments",
+                                   {"page": page_no,
+                                    "per_page": _PR_COMMENTS_MAX_PER_PAGE}, p), token)
+        return _cache[page_no]
+
+    def _is_full(page_no: int) -> bool:
+        _chunk = _page(page_no)
+        return isinstance(_chunk, list) and len(_chunk) >= _PR_COMMENTS_MAX_PER_PAGE
+
+    _first = _page(1)
+    if not isinstance(_first, list):
+        return _first
+
+    # 定位末页：page=1 已满则按 2、4、8… gallop 到首个非满页，再二分收窄。
+    # 该页可能是「末页之后的空页」（总数恰为 100 的整数倍），随后倒序收集会自然跳过。
+    _last = 1
+    if _is_full(1):
+        _hi = 2
+        _probe_cap = 512                      # 探测上限，防上游对超界页恒定回满导致死循环
+        while _is_full(_hi) and _hi <= _probe_cap:
+            _hi *= 2
+        if _hi > _probe_cap:
+            log.warning(f"Issue #3608 PR comments page probe hit {_probe_cap} pages on "
+                        f"{owner}/{repo}#{number}; treat page {_hi // 2} as the tail")
+            _last = _hi // 2
+        else:
+            _lo = _hi // 2
+            while _lo + 1 < _hi:
+                _mid = (_lo + _hi) // 2
+                if _is_full(_mid):
+                    _lo = _mid
+                else:
+                    _hi = _mid
+            _last = _hi
+
+    _items: list = []
+    _seen_ids: set[int] = set()
+    _window = _PR_COMMENTS_FETCH_CAP * _PR_COMMENTS_MAX_PER_PAGE
+    for _page_no in range(_last, 0, -1):
+        _chunk = _page(_page_no)
+        if not isinstance(_chunk, list):
+            log.warning(f"Issue #3608 PR comments page {_page_no} non-list response "
+                        f"({type(_chunk).__name__}) on {owner}/{repo}#{number}; stop paging")
+            break
+        for _it in _chunk:
+            if not isinstance(_it, dict):
+                continue
+            _id = _pull_comment_numeric_id(_it)
+            if _id is not None:
+                if _id in _seen_ids:
+                    continue
+                _seen_ids.add(_id)
+            _items.append(_it)
+        if len(_items) >= _window:
+            if _page_no > 1:
+                log.warning(f"Issue #3608 PR comments window capped at {_window} on "
+                            f"{owner}/{repo}#{number}: only the newest {_window} comments "
+                            f"are returned (older pages omitted)")
+            break
+    return _items
+
+
+_SENSITIVE_KEY_HINTS = ("token", "secret", "password", "authorization", "cookie",
+                        "api_key", "apikey", "access_key", "private", "signature",
+                        "credential", "session")
+
+
+def _redact_upstream_snippet(resp, limit: int = 400) -> str:
+    """上游响应摘要：凭证类字段打码 + 值形态脱敏 + 值截断，可直接回显在错误详情里。
+
+    字段名命中敏感词直接整体打码；其余字符串值再过一遍 `_redact_credentials`
+    （可观测性域的值形态 `redact()`），覆盖 `body: "token=..."` 这类字段值内嵌凭证。
+    """
+    def _clean(value, depth: int = 0):
+        if depth >= 3:
+            return "…"
+        if isinstance(value, dict):
+            return {str(k): ("***" if any(h in str(k).lower() for h in _SENSITIVE_KEY_HINTS)
+                             else _clean(v, depth + 1))
+                    for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_clean(v, depth + 1) for v in value]
+        if isinstance(value, str):
+            value = _redact_credentials(value)
+            if len(value) > 200:
+                return value[:200] + "…"
+        return value
+
+    try:
+        text = json.dumps(_clean(resp), ensure_ascii=False, default=str)
+    except Exception as _e:  # noqa: BLE001 —— 兜底序列化失败不阻断错误上报，但仍须打码
+        log.warning(f"Issue #3608 upstream snippet serialize failed: {_e}")
+        text = _redact_credentials(str(resp))
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _pull_comment_unverified_detail(resp) -> dict:
+    """create 未取得合法数字 note_id 的错误详情（判定原因 + 脱敏响应摘要）。"""
+    if isinstance(resp, dict):
+        _seen = "、".join(f"{k}={str(resp.get(k))[:60]!r}"
+                         for k in ("note_id", "id") if k in resp)
+        _reason = (f"上游 2xx 响应无合法数字 note_id（{_seen or '缺 note_id/id 字段'}）；"
+                   f"仅十六进制 id 不能证明评论已落库")
+    else:
+        _reason = (f"上游 2xx 响应不是 JSON 对象（{type(resp).__name__}），"
+                   f"无法取得 note_id")
+    return {
+        "code": 502,
+        "verified": False,
+        "reason": _reason,
+        "message": "PR 评论创建未确认落库：需 note_id 数字，或 id 为数字/纯数字串；"
+                   "请用 pulls comments list 回读核对，确认未落库后再重发",
+        "upstream_response": _redact_upstream_snippet(resp),
+    }
 
 
 def _pr_cap(p: str, cap: str, default):
@@ -1944,7 +2109,7 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
     return _normalize_issue_milestone(resp)
 
 
-@router.patch("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_update", summary="Update an issue", description="Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Upstream real failures still return 5xx.", openapi_extra=_write_idempotency_contract())
+@router.patch("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_update", summary="Update an issue", description="Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Read-back verification is response-shape independent: a 200 with an empty body, an array body or an error envelope is verified against the read-back issue as well, so a silently-ignored milestone can never come back as 200 (Issue #3613). Upstream real failures still return 5xx.", openapi_extra=_write_idempotency_contract())
 def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody,
                  user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #372 §30: body 字段追加 grape-auto-comment 标记（与 create_issue_comment 一致）
@@ -2083,7 +2248,12 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     #   - 一致 → 响应回显 milestone（补 id，上游 PATCH 响应可能不回显，以回读值为准）。
     #   - github 并入（2026-11-13 P1-full 实弹）：milestone_id 未映射为上游 `milestone`
     #     时同样 200 假成功——映射已修，回读守卫兜底上游静默忽略（比对基准=请求值）。
-    if _want_milestone and isinstance(resp, dict) and "error" not in resp and _pflag(p, "MILESTONE_VERIFY_READBACK"):
+    # Issue #3613：守卫条件不再依赖 PATCH 响应形状。此前 `isinstance(resp, dict) and
+    # "error" not in resp` 会让「200 + 空体 / 200 + 数组体 / 200 + error 信封」直接绕过
+    # 回读比对 → 静默 200 假成功（用户实测症状）。回读只看请求意图（带了 milestone_id）
+    # 与写是否抛错，响应体只用于回显。
+    _upstream_err = resp.get("error") if isinstance(resp, dict) else None
+    if _want_milestone and _pflag(p, "MILESTONE_VERIFY_READBACK"):
         try:
             _after = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, p),
                               _repo_token(owner, repo, user, p))
@@ -2142,9 +2312,15 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
                 "message": f"milestone_id={body.milestone_id} 未生效（上游忽略）：上游 PATCH 返回 200 但回读校验 "
                            f"milestone={_cur}（与请求不一致——新值可能被上游静默忽略）。"
                            f"合法取值来源为 `grape git-repo milestones` 返回的 `id`（优先）或 `number` 字段"
-                           f"{_rollback_note}"})
-        resp = dict(resp)
+                           f"{_rollback_note}"
+                           + (f"；上游 PATCH 响应携带 error: {_upstream_err}" if _upstream_err else "")})
+        resp = dict(resp) if isinstance(resp, dict) else {"milestone": None}
         resp["milestone"] = _normalize_milestone_states(_ms)
+        # Issue #3613：上游 200 但响应携带 error、回读确认已落库 → 以回读为准并留 warnings 审计
+        if _upstream_err:
+            resp["warnings"] = [
+                f"上游 PATCH 响应携带 error（{_upstream_err}），"
+                f"但回读校验 milestone 已与请求一致，以回读为准"]
     return resp
 
 
@@ -2921,11 +3097,43 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     return resp
 
 
-@router.get("/{owner}/{repo}/pulls/{number}/comments", operation_id="gitrepo_pulls_comments_list", summary="List PR comments", description="Lists PR inline comments.")
-def list_pull_comments(owner: str, repo: str, number: int, user: dict = Depends(get_current_user_or_api_key),
+@router.get("/{owner}/{repo}/pulls/{number}/comments", operation_id="gitrepo_pulls_comments_list",
+            summary="List PR comments",
+            description="Lists PR comments (paged). Issue #3608: page/per_page (per_page clamped to 100, never 422) "
+                        "plus order=asc|desc. Default order=desc returns the newest page first, so a comment just "
+                        "created on a long (>20) PR can be read back; order=asc keeps the legacy oldest-first "
+                        "paging passthrough (only explicitly supplied page/per_page are sent upstream, so a bare "
+                        "order=asc keeps the provider's own default window).")
+def list_pull_comments(owner: str, repo: str, number: int, request: Request,
+                       page: int = Query(1, ge=1, description="页码（1-based）；order=desc 时为「最新页」起点"),
+                       per_page: int = Query(20, ge=1,
+                                             description=f"每页条数；默认 20；上限 {_PR_COMMENTS_MAX_PER_PAGE}，超限夹取"),
+                       order: Literal["asc", "desc"] = Query("desc",
+                                                             description="asc=旧行为（升序分页透传）；"
+                                                                         "desc=按时间倒序（默认，回读最新评论）"),
+                       user: dict = Depends(get_current_user_or_api_key),
                        p: str = Depends(_provider)):
-    return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments", None, p),
-                    _repo_token(owner, repo, user, p))
+    _per_page = min(per_page, _PR_COMMENTS_MAX_PER_PAGE)
+    _token = _repo_token(owner, repo, user, p)
+    if order == "asc":
+        # Issue #3608：order=asc 保留旧行为——只透传调用方显式给的分页参数。
+        # 裸 order=asc（旧调用方未用分页）→ 零 query 参数，上游缺省窗口不变
+        # （GitHub 缺省 per_page=30，不能私自压成 20）。
+        _params: dict = {}
+        if "page" in request.query_params:
+            _params["page"] = page
+        if "per_page" in request.query_params:
+            _params["per_page"] = _per_page
+        return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments",
+                                           _params or None, p), _token)
+    # Issue #3608：默认倒序——本地按时间排序后再切片。上游（gitcode/gitee/github）PR 评论
+    # 列表不提供通用的排序参数，逐页拉全量（每页 100，安全上限 20 页）后倒序是最小闭环；
+    # 逐页短页终止，避免依赖上游 total/静默钳制（同 #1076 判末页口径）。
+    collected = _fetch_pull_comments(p, owner, repo, number, _token)
+    if not isinstance(collected, list):
+        return collected
+    ordered = sorted(collected, key=_pull_comment_sort_key, reverse=True)
+    return ordered[(page - 1) * _per_page: page * _per_page]
 
 
 @router.post("/{owner}/{repo}/pulls/{number}/comments", operation_id="gitrepo_pulls_comments_create", summary="Create PR comment",
@@ -2934,7 +3142,12 @@ def list_pull_comments(owner: str, repo: str, number: int, user: dict = Depends(
                          "GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires "
                          "commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. "
                          "Issue #754: GitCode 405 (PR already merged, not reviewable) automatically falls back to "
-                         "POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics).")
+                         "POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics). "
+                         "Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id "
+                         "(note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of "
+                         "persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted "
+                         "upstream snippet instead of a silent success; read back with pulls comments list before "
+                         "resending.")
 def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #372 R4.1: PR 评论同样追加标记
@@ -2966,6 +3179,13 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                             _token, {"body": _body})
         else:
             raise
+    # Issue #3608：上游 2xx 不等于评论落库——必须取得合法数字 note_id 才算成功。
+    # 「仅有十六进制 id」是已知假成功形态（用户实测拿该 hex id 调 update 返回 422），
+    # 此时返回 502 + 判定原因 + 脱敏响应摘要，杜绝 rc=0 的静默失败。
+    if _pull_comment_numeric_id(resp) is None:
+        log.warning(f"Issue #3608 PR comment create unverified on {owner}/{repo}#{number}: "
+                    f"no numeric note_id in upstream response")
+        raise HTTPException(status_code=502, detail=_pull_comment_unverified_detail(resp))
     # Issue #453 台账（S29-G1，网关 PR 端点族补全）：PR 评论入账——系统内部发 PR 评论
     # 走 event_pipeline 裸 urllib 路径（已入账），此网关端点原先漏账，仅剩外部 API 调用者
     # 的理论路径无台账防线。回流按 note_hook_pr 评论 ID 对账；系统内部 QA 回帖 PR 的
@@ -2979,6 +3199,9 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull_comment) failed: {_e}")
     return resp
+
+
+
 
 
 def _resolve_pull_comment_note_id(p: str, owner: str, repo: str, number: int,

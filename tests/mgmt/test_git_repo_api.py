@@ -43,6 +43,13 @@ def _client(monkeypatch):
     app.dependency_overrides.clear()
 
 @pytest.fixture(autouse=True)
+def _probe_bot_token_ok(monkeypatch):
+    # Issue #3589：git-credential 端点对 bot token 做在线探测——旧用例无失效语义，
+    # 模块级 mock 探测恒 ok（需失效语义的用例在 test_issue_3589 中自行覆盖）
+    from src.domains.mgmt import repo_bot_status as _rbs_mod
+    monkeypatch.setattr(_rbs_mod, "probe_bot_token", lambda p, tok, rk: "ok")
+
+
 def _token(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: BOT)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_github_token", lambda *a, **k: BOT)
@@ -73,6 +80,12 @@ def gitcode_calls(monkeypatch):
         # "/commits?sha="：tree ref 存在性校验（#734）→ 返回带 tree sha 的单条 commit
         if "/commits" in url and "sha=" in url:
             return [{"sha": "c0ffee", "commit": {"tree": {"sha": "tree0f9e8d"}, "message": "m"}}]
+        # Issue #3608：PR 评论 create 真实性契约——mock 上游 2xx 必须带数字 note_id
+        if method == "POST" and "/comments" in url:
+            return {"id": 20261126, "note_id": 20261126, "body": (body or {}).get("body", "")}
+        # Issue #3589：git-credential 的 bot token 在线探测（/user）→ 返回 login（ok）
+        if method == "GET" and url.rstrip("/").endswith("/user"):
+            return {"login": "probe-bot"}
         return {"ok": True, "echo": {"method": method, "url": url, "body": body}, "title": "t"}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
@@ -99,6 +112,9 @@ def github_calls(monkeypatch):
 
     def _fake_gh_req(method, url, token="", body=None):
         recorded.append({"method": method, "url": url, "token": token, "body": body})
+        # Issue #3608：PR 评论 create 真实性契约——mock 上游 2xx 必须带数字 note_id
+        if method == "POST" and "/comments" in url:
+            return {"id": 20261127, "note_id": 20261127, "body": (body or {}).get("body", "")}
         return {"ok": True, "echo": {"method": method, "url": url, "body": body}}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _fake_gh_req)

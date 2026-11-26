@@ -3526,7 +3526,7 @@
           "git-repo"
         ],
         "summary": "Update an issue",
-        "description": "Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Upstream real failures still return 5xx.",
+        "description": "Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Read-back verification is response-shape independent: a 200 with an empty body, an array body or an error envelope is verified against the read-back issue as well, so a silently-ignored milestone can never come back as 200 (Issue #3613). Upstream real failures still return 5xx.",
         "operationId": "gitrepo_issues_update",
         "parameters": [
           {
@@ -4734,7 +4734,7 @@
           "git-repo"
         ],
         "summary": "List PR comments",
-        "description": "Lists PR inline comments.",
+        "description": "Lists PR comments (paged). Issue #3608: page/per_page (per_page clamped to 100, never 422) plus order=asc|desc. Default order=desc returns the newest page first, so a comment just created on a long (>20) PR can be read back; order=asc keeps the legacy oldest-first paging passthrough (only explicitly supplied page/per_page are sent upstream, so a bare order=asc keeps the provider's own default window).",
         "operationId": "gitrepo_pulls_comments_list",
         "parameters": [
           {
@@ -4763,6 +4763,48 @@
               "type": "integer",
               "title": "Number"
             }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "页码（1-based）；order=desc 时为「最新页」起点",
+              "default": 1,
+              "title": "Page"
+            },
+            "description": "页码（1-based）；order=desc 时为「最新页」起点"
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "每页条数；默认 20；上限 100，超限夹取",
+              "default": 20,
+              "title": "Per Page"
+            },
+            "description": "每页条数；默认 20；上限 100，超限夹取"
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "type": "string",
+              "description": "asc=旧行为（升序分页透传）；desc=按时间倒序（默认，回读最新评论）",
+              "default": "desc",
+              "title": "Order"
+            },
+            "description": "asc=旧行为（升序分页透传）；desc=按时间倒序（默认，回读最新评论）"
           }
         ],
         "responses": {
@@ -4803,7 +4845,7 @@
           "git-repo"
         ],
         "summary": "Create PR comment",
-        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) automatically falls back to POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics).",
+        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) automatically falls back to POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics). Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
         "operationId": "gitrepo_pulls_comments_create",
         "parameters": [
           {
@@ -35933,6 +35975,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "1454f3a94",
-  "x-generated-at": "2026-11-25T17:41:58.425232+00:00"
+  "x-source-commit": "e024a32fe",
+  "x-generated-at": "2026-11-26T03:30:24.147827+00:00"
 }

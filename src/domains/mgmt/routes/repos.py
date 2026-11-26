@@ -2504,9 +2504,18 @@ def delete_repo_connection(provider: str, user: dict = Depends(require_no_sessio
 
 @router.get("/bot-token/{owner}/{repo_name}", operation_id="repos_bot_token_get", summary="Get repository bot token", description="Returns whether the repository has a bound DevOps bot token.")
 def get_repo_bot_token(owner: str, repo_name: str, user: dict = Depends(require_no_session_token)):
-    """获取仓库绑定的 DevOps Bot Token 是否存在（P9：卡派生两路径，与 /repos/managed 同一判定口径）"""
+    """获取仓库绑定的 DevOps Bot Token 是否存在（P9：卡派生两路径，与 /repos/managed 同一判定口径）。
+
+    Issue #3589：增量返回 ``bot_token_status``（ok / invalid / unknown），
+    ``has_bot_token`` 保持原语义不变。
+    """
     repo_key = resolve_managed_repo_key(owner, repo_name)
-    return {"has_bot_token": repo_has_bot_credential(repo_key)}
+    _has = bool(repo_has_bot_credential(repo_key))
+    from src.domains.mgmt import repo_bot_status as _rbs
+    return {
+        "has_bot_token": _has,
+        "bot_token_status": _rbs.public_status(repo_key, _has),
+    }
 
 
 @router.put("/bot-token", operation_id="repos_bot_token_set", summary="Set repository bot token", description="Sets the repository DevOps bot token and automatically adds the repo bot as a maintainer.")
@@ -3472,7 +3481,8 @@ def _ensure_takeover_repo_scope(user: dict, repo_key: str) -> None:
             "code": 503, "message": f"接管会话校验失败：{e}"})
 
 
-def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "gitcode") -> str:
+def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "gitcode",
+                         with_source: bool = False):
     """平台 token 解析（repo 域会话凭据 tk_/tko_；用户 API Key / Web JWT 不适用）。
 
     身份判定由能力位 `repo_session` 驱动（`src/api/auth_caps.CAPABILITIES`）：
@@ -3659,15 +3669,19 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             "message": f"{_provider_display(provider)} 该仓库 bot 凭据不可用（{_why}），请轮换",
         })
 
+    _tok_from = ""
     if user.get("agent_type") == "chat":
         tok, stage, exc = _user(chat_first=True)
+        _tok_from = "user"
         if not tok:
             alt, alt_stage, alt_exc = _bot()
             tok = alt
+            _tok_from = "bot" if alt else _tok_from
             if not tok and not stage:
                 stage, exc = alt_stage, alt_exc
     else:
         tok, stage, exc = _bot()
+        _tok_from = "bot" if tok else ""
         if not tok and stage and exc is None:
             # 选择器判定「显式 rc 行存在但不可用」→ 显式失败，不降级到用户身份
             # （机器身份与用户身份混一根链，审计与提交署名都会失真）。
@@ -3675,6 +3689,7 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
         if not tok:
             alt, alt_stage, alt_exc = _user()
             tok = alt
+            _tok_from = "user" if alt else _tok_from
             if not tok and not stage:
                 stage, exc = alt_stage, alt_exc
     if not tok and stage and exc is None:
@@ -3691,6 +3706,11 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             "token_stage": stage or "",
             "duration_ms": round((time.monotonic() - _start) * 1000),
         })
+        if with_source:
+            # Issue #3589：source 标识本次实际所用档位——bot 链（repo bot）或 user 链
+            #（owner_user/session_user），供 git-credential 只对 bot 档套用失效记忆。
+            _src = _tok_from or "user"
+            return tok, _src
         return tok
     # 不再用 502 表达配置问题（2026-11-21）：全空且无异常 = 该仓没配任何凭据，
     # 这是可判定、可自助修复的状态；只有 stage/exc 记录了具体异常才是上游故障。
@@ -3722,7 +3742,31 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     安全取舍：未预期异常同样只记录异常类名（不打 traceback），避免异常原文中的
     token/凭据 URL 落日志；现场由 request_id 关联全局 handler 的 500 记录。
     """
-    token = _repo_platform_token(owner, repo, user, p)
+    from src.domains.mgmt import repo_bot_status as _rbs
+    # Issue #3589：失效记忆命中时直接拒绝——不返回死凭据，也避免 TokenResolver 误报 502
+    from src.domains.mgmt.user.db import repo_has_bot_credential
+    from src.kernel.repo_key import to_repo_key as _rk_ctor
+    _rk_c = _rk_ctor(f"{p}:{_strip_provider_prefix(owner)}/{repo}")
+    _has_bot = bool(repo_has_bot_credential(_rk_c))
+    if user.get("agent_type") != "chat" and _has_bot and _rbs.is_invalid(_rk_c):
+        log.warning("git_credential_bot_token_invalid", extra={
+            "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+        raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
+            "仓库 Bot Token 已失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
+            provider=p, has_bot_token=_has_bot))
+    token, _tok_source = _repo_platform_token(owner, repo, user, p, with_source=True)
+    # Issue #3589：只有实际使用仓库 bot token 时才套用失效记忆/主动探测；
+    # chat agent 使用用户 token 时仅回填仓库 bot 状态（不影响本次换券）。
+    if _tok_source == "bot":
+        _bt_status = _rbs.probe_bot_token(p, token, _rk_c)
+        if _bt_status == _rbs.STATUS_INVALID:
+            log.warning("git_credential_bot_token_invalid", extra={
+                "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+            raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
+                "仓库 Bot Token 在线验证失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
+                provider=p, has_bot_token=_has_bot))
+    else:
+        _bt_status = _rbs.public_status(_rk_c, _has_bot)
     _o = _strip_provider_prefix(owner)
     # 用户名按平台卡 clone_auth 派生、地址同源——过去 username 恒 "x-access-token"，
     # 与 gitee 卡的 clone_auth=basic_password（真实账号 + 令牌当密码）不符，clone 必被拒。
@@ -3760,6 +3804,9 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
         "password": token,
         "clone_url": _cp["clone_url"],
         "expires_in": _CREDENTIAL_TTL,
+        "has_bot_token": _has_bot,
+        # Issue #3589：bot 凭据健康状态（ok / invalid / unknown）——死 token 不再静默 200
+        "bot_token_status": _bt_status,
     }
 
 

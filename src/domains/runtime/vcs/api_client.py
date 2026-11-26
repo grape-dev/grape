@@ -303,6 +303,21 @@ def _dedup_error_text(data: dict) -> str:
     return f"幂等查重失败（token 可能失效）: API request failed {_code}: {_err[:200]}"
 
 
+def _verify_bot_token_401(provider: str, token: str) -> bool:
+    """Issue #3589 在线验证 seam：token 本身也 401 才判凭据失效。
+
+    复用 detect_and_mark_expired 的「先验证后标记」：验证成功（401 来自权限等
+    其他原因）或网络/5xx 失败均返回 False，不得写失效记忆。
+    """
+    try:
+        from src.domains.mgmt import repo_bot_status as _rbs
+        _rbs._verify_token_live(provider, token)
+        return False
+    except Exception as e:
+        from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+        return extract_http_status_from_exc(e) == 401
+
+
 def _native_issue_number(n):
     """D41/S61/#3055：issue number 保持平台原生形态——int 平台（GitCode/GitHub）
     返回 int；字符串 ident 平台（gitee "IKSQ4O"）返回 str（int() 强转
@@ -1013,7 +1028,41 @@ class VcsApiClient:
         鉴权四态按卡 api_auth（query_token / token_header / private_token /
         bearer_header），存量平台请求头逐字节保留原形态（S14 回归锁）。
         """
-        return self._card_request(method, path, data, form=form, timeout=timeout)
+        result = self._card_request(method, path, data, form=form, timeout=timeout)
+        self._note_auth_failure(result, method)
+        return result
+
+    def _note_auth_failure(self, result, method: str) -> None:
+        """Issue #3589：仅**写操作**且**请求所用 token 即仓库 bot token** 的 401
+        才写失效记忆，并沿用 detect_and_mark_expired 的「先验证后标记」。
+
+        用户 token / 会话 token / 全局 token 的 401 不得误标仓库 bot 凭据；只读
+        GET 也不写（Spec In-Scope 3 仅要求写操作拦截）。best-effort，不影响响应语义。
+        """
+        if str(method or "").upper() in ("GET", "HEAD", "OPTIONS"):
+            return
+        if not isinstance(result, dict):
+            return
+        _code = result.get("status_code")
+        if _code is None:
+            from src.domains.runtime.vcs.token_error import extract_http_status_from_result
+            _code = extract_http_status_from_result(result)
+        if _code != 401:
+            return
+        try:
+            from src.kernel.repo_key import to_repo_key
+            from src.domains.mgmt import repo_bot_status as _rbs
+            _rk = to_repo_key(f"{self.owner}/{self.repo}", provider=self.provider)
+            # 「哪个凭据失败」：只有真正的仓库 bot token 才进入失效记忆。
+            if not _rbs.is_repo_bot_token(_rk, self.token):
+                return
+            # 「凭据失效 vs 权限不足」：在线验证也 401 才标记（同 detect_and_mark_expired）。
+            if not _verify_bot_token_401(self.provider, self.token):
+                return
+            _rbs.record_invalid(_rk)
+        except Exception as e:
+            from src.kernel.config import log
+            log.debug(f"VcsApiClient: record invalid bot token failed: {e}")(method, path, data, form=form, timeout=timeout)
 
     @staticmethod
     def _do_request(url: str, method: str, data: "dict | str | bytes | None" = None,
