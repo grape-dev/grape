@@ -133,7 +133,8 @@ def test_hook_template_fail_open_warning_mentions_no_verify():
 
 
 def test_hook_template_version_bumped():
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-09"
+    # Issue #4218：cannot-verify 默认 fail-closed 变更了模板语义，版本递增到 2028-10。
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-10"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 

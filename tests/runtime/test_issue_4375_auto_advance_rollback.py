@@ -33,7 +33,7 @@ from src.kernel.session_manager import db, db_lock
 
 _REPO = "gitcode:org/i4375"
 _ISSUE_ID = "4375001"
-_RUNTIME_DSN = "mysql://rollback_user:***@127.0.0.1:3306/grape_prod_runtime"
+_RUNTIME_DSN = "mysql://rollback_user:***@127.0.0.1:3306/grape_prod_runtime"  # secrets-check: allow (test fixture, placeholder credentials)
 _PROCESS_DB = "grape_prod_mgmt"
 _GUARD_PAYLOAD = json.dumps({"stage_guard": {"from": "coding", "to": "qa"}})
 

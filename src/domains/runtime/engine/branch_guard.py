@@ -13,6 +13,13 @@ PR 已合并后继续向 head 分支 push 无任何提示，修复静默丢失�
   守卫自身**依赖**异常（如租约 lock 模块缺失，Issue #2706）同样 fail-open：
   租约三函数经 ``_lock_module()`` 收敛点惰性导入 ``src.kernel.lock``，缺模块/
   初始化异常打可定位 WARNING 后按「无租约」放行，push 通道不被守卫自身缺陷阻断。
+- Issue #4218：区分「判断结果类」与「守卫自身依赖不可用（cannot-verify）」。
+  pre-push 钩子是独立 Python 进程，未走进程启动装配，``src.kernel.lock`` 抢锁经
+  ``pipeline`` 端口调用域原语时必然 ``PortNotBound``。cannot-verify 异常不再静默
+  fail-open：先尝试在钩子进程内补齐 kernel 端口装配并重试一次；仍不可用则默认
+  fail-closed 阻断（文案含原因/缺失 port 名/恢复指引），仅
+  ``BRANCH_GUARD_ALLOW_UNVERIFIED=1`` 显式确认后放行。判断结果类异常（远端/PR
+  查询抖动、状态表缺失）保持 fail-open + 告警。
 - pre-push 钩子：由 ``repogit.ensure_issue_worktree`` 安装；git 的 hooks 目录是
   仓库共享目录，因此钩子**不固化分支**，运行时从 stdin 的远程 ref 动态判定每个被推
   分支，覆盖同一仓库所有 worktree 的 Agent 手工 push。
@@ -120,7 +127,9 @@ LEASE_LOCK_MODULE = "src.kernel.lock"
 # 解释器解析与 worker 同源（GRAPE_PYTHON → VIRTUAL_ENV → push 树 .venv → PATH）。
 # 2028-09（Issue #2923 rebase）：#3579 运行时解析模板（_hook_runtime_entry_code）
 # 并入 #2923 去噪语义——兜底输出不再 %r 打印原始异常；模板文案变化必须递增版本号。
-HOOK_TEMPLATE_VERSION = "2028-09"
+# 2028-10（Issue #4218）：cannot-verify（kernel port 未绑定）默认 fail-closed，
+# 阻断文案含缺失 port 名/恢复指引；模板语义变化必须递增版本号。
+HOOK_TEMPLATE_VERSION = "2028-10"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 # Issue #3579：钩子只记录仓库相对模块路径，运行时由当前 worktree 顶层解析。
@@ -147,6 +156,14 @@ HOOK_REPAIR_HINT = ("请重装/升级 worker 发行包（scripts/install-worker.
                     "src/kernel/lock.py 等关键模块后重试；仅在确认钩子守卫故障时"
                     "临时用 grape git push --no-verify 推送（分支租约/漂移校验会失效），"
                     "不可日常化使用，推送后必须尽快重装/升级 worker 包。")
+
+# Issue #4218：cannot-verify（守卫自身依赖不可用，如 kernel port 未绑定）默认阻断；
+# 显式设置该环境变量（1/true/yes/on）才允许本次未校验推送（仅限故障期临时使用）。
+UNVERIFIED_ALLOW_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
+UNVERIFIED_REPAIR_HINT = ("请重装/升级 worker 发行包（scripts/install-worker.sh）补齐 "
+                          "src/api/contracts_wiring.py 与 kernel port 依赖后重试；确认允许"
+                          f"本次未校验推送可设置 {UNVERIFIED_ALLOW_ENV}=1（分支租约/漂移校验"
+                          "会失效，仅限故障期临时使用并尽快恢复）。")
 
 
 def lease_key(repo_key: str, head_branch: str) -> str:
@@ -209,6 +226,83 @@ def _lock_module(quiet: bool = False):
         if not quiet:
             _warn_lease_fallback(e)
         return None
+
+
+def _unverified_port_name(exc: Exception) -> str:
+    """识别「kernel port 未绑定」类异常并返回 port 名；其它异常返回空串。
+
+    Issue #4218：``PortNotBound`` 属于「守卫自身依赖不可用（cannot-verify）」，
+    与「判断结果类」异常（远端/PR 查询抖动）语义不同，必须分流处理。除按类型判定
+    外，兼容被包装成 RuntimeError 的文案（``kernel port '<name>' is not bound``）。
+    """
+    try:
+        from src.kernel.ports._base import PortNotBound
+    except Exception:
+        PortNotBound = None  # type: ignore[assignment]
+    if PortNotBound is not None and isinstance(exc, PortNotBound):
+        return str(getattr(exc, "name", "") or "")
+    m = re.search(r"kernel port ['\"]([^'\"]+)['\"] is not bound", str(exc or ""))
+    return m.group(1) if m else ""
+
+
+def _allow_unverified_push() -> bool:
+    """是否显式允许 cannot-verify 状态下放行（Issue #4218）。"""
+    raw = (os.environ.get(UNVERIFIED_ALLOW_ENV) or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _ensure_guard_ports_bound() -> bool:
+    """在钩子进程内补齐 kernel port 装配（Issue #4218 根因修复）。
+
+    pre-push 钩子是独立 Python 进程，未经过 ``contracts_wiring.bind_all``，抢锁经
+    ``pipeline`` 端口时必然 ``PortNotBound``。装配只登记惰性 loader，不会在绑定阶段
+    立即导入域栈，可在钩子进程内安全执行；命中后重试一次租约获取即可恢复守卫。
+    导入/装配失败返回 False，交由 cannot-verify 分支按 fail-closed 处理。
+    """
+    try:
+        from src.api import contracts_wiring
+    except Exception as e:
+        _safe_debug(f"branch guard port wiring module unavailable: "
+                    f"{e.__class__.__name__}: {e}")
+        return False
+    try:
+        contracts_wiring.ensure_bound()
+        return True
+    except Exception as e:
+        _safe_debug(f"branch guard port binding failed: {e.__class__.__name__}: {e}")
+        return False
+
+
+def _unverified_message(port_name: str) -> str:
+    """cannot-verify 阻断/告警文案：原因 + 缺失 port 名 + 恢复指引 + 显式放行方式。"""
+    port_txt = f"kernel port {port_name!r} 未绑定" if port_name else "kernel port 未绑定"
+    return (f"分支守卫无法完成校验（{port_txt}，守卫自身依赖不可用）；为避免在无法校验时"
+            f"放过不该推送的分支，本次推送默认阻断（fail-closed）。恢复指引："
+            f"{UNVERIFIED_REPAIR_HINT}")
+
+
+def _unverified_lease(repo_key: str, head_branch: str, key: str,
+                      port_name: str) -> dict:
+    """cannot-verify 下的租约返回体：默认阻断，显式放行时按无租约降级。"""
+    message = _unverified_message(port_name)
+    if _allow_unverified_push():
+        state = load_lease_state(repo_key, head_branch)
+        allowed_msg = (f"分支守卫无法完成校验（kernel port {port_name or '?'} 未绑定），"
+                       f"已按 {UNVERIFIED_ALLOW_ENV}=1 显式放行（fail-open）；"
+                       f"分支互斥/漂移校验失效，{UNVERIFIED_REPAIR_HINT}")
+        sys.stderr.write(f"\n[branch-guard] WARNING {allowed_msg}\n")
+        try:
+            log.warning(f"branch guard unverified push allowed by "
+                        f"{UNVERIFIED_ALLOW_ENV}: port={port_name or '-'} "
+                        f"{repo_key}:{head_branch}")
+        except Exception:
+            _safe_debug("branch guard unverified allow log write failed")
+        return {"ok": True, "degraded": True, "reason": "guard_unverified_allowed",
+                "lock_key": key, "holder": None, "port": port_name,
+                "message": allowed_msg,
+                "expected_remote_sha": state.get("expected_remote_sha", "")}
+    return {"ok": False, "reason": "guard_unverified", "lock_key": key,
+            "holder": None, "port": port_name, "message": message}
 
 
 def load_lease_state(repo_key: str, head_branch: str) -> dict:
@@ -440,8 +534,29 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                 "expected_remote_sha": state.get("expected_remote_sha", "")}
     holder = _lease_holder(task_id)
     # 新获取或同 holder 重入（renew）均视为成功；仅在两者都失败时判定他人持有。
-    if not (_lock.acquire_lock(key, ttl=ttl, holder=holder)
-            or _lock.renew_lock(key, ttl=ttl, holder=holder)):
+    # Issue #4218：PortNotBound（kernel port 未绑定 = cannot-verify）先尝试在钩子进程内
+    # 补齐装配并重试一次；仍不可用则默认阻断，显式 env 放行时按无租约降级。
+    try:
+        acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
+                    or _lock.renew_lock(key, ttl=ttl, holder=holder))
+    except Exception as e:
+        port_name = _unverified_port_name(e)
+        if not port_name:
+            raise
+        _safe_debug(f"branch guard cannot verify (port unbound) {key}: "
+                    f"port={port_name} {e.__class__.__name__}: {e}")
+        if not _ensure_guard_ports_bound():
+            return _unverified_lease(repo_key, head_branch, key, port_name)
+        try:
+            holder = _lease_holder(task_id)
+            acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
+                        or _lock.renew_lock(key, ttl=ttl, holder=holder))
+        except Exception as e2:
+            port_name = _unverified_port_name(e2) or port_name
+            _safe_debug(f"branch guard cannot verify after port bind {key}: "
+                        f"port={port_name} {e2.__class__.__name__}: {e2}")
+            return _unverified_lease(repo_key, head_branch, key, port_name)
+    if not acquired:
         current, _expires = _peek_holder(key)
         return {
             "ok": False,
@@ -468,7 +583,16 @@ def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> 
     _lock = _lock_module()  # Issue #3414: canonical src.kernel.lock via fail-open convergence point
     if _lock is None:
         return
-    _lock.release_lock(lease_key(repo_key, head_branch), holder=_lease_holder(task_id))
+    try:
+        _lock.release_lock(lease_key(repo_key, head_branch), holder=_lease_holder(task_id))
+    except Exception as e:
+        # Issue #4218：cannot-verify 在释放路径无可恢复动作（TTL 自然过期兜底），
+        # 不得上抛——否则 finally 会把已判定的阻断/放行结果翻掉（#2028 教训）。
+        if _unverified_port_name(e):
+            _safe_debug(f"branch guard release skipped (port unbound) {repo_key}:{head_branch}: "
+                        f"{e.__class__.__name__}: {e}")
+            return
+        raise
 
 
 @contextmanager
@@ -1425,10 +1549,28 @@ def hook_main(argv: list | None = None) -> int:
         except Exception as e:
             # 顶层兜底告警本身已是唯一结论行，避免与聚合行重复输出。
             issues.clear()
-            _fail_open(
-                f"branch guard runtime error {e.__class__.__name__}: {e}",
-                "分支守卫运行异常，推送已放行（fail-open）")
-            rc = 0
+            port_name = _unverified_port_name(e)
+            if port_name:
+                # Issue #4218：cannot-verify 不再静默 fail-open。此处无法回到原调用栈
+                # 重试，只能按端口名给出原因/恢复指引：默认阻断，显式 env 才放行。
+                if _allow_unverified_push():
+                    _fail_open(
+                        f"branch guard cannot verify: kernel port {port_name} not bound",
+                        f"分支守卫无法校验（kernel port {port_name!r} 未绑定），已按 "
+                        f"{UNVERIFIED_ALLOW_ENV}=1 显式放行（fail-open）；"
+                        f"分支租约/漂移校验失效。{UNVERIFIED_REPAIR_HINT}")
+                    rc = 0
+                else:
+                    _block(
+                        f"branch guard blocked push (cannot verify) {repo_key}: "
+                        f"kernel port {port_name} not bound",
+                        _unverified_message(port_name))
+                    rc = 1
+            else:
+                _fail_open(
+                    f"branch guard runtime error {e.__class__.__name__}: {e}",
+                    "分支守卫运行异常，推送已放行（fail-open）")
+                rc = 0
     finally:
         _guard_issue_sink.reset(token)
     # 真实拦截（rc=1）已有独立阻断提示，不再向 stderr 附加 fail-open 聚合告警；

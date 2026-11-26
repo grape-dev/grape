@@ -507,3 +507,11 @@ jobs:
         # 启用时批准不生效）」「zh/en 文案不再把成因说成域名白名单」「其它错误码仍走 toast」，
         # 删掉 _handleOAuthErrorParam 里的路由分支即红（源码切片跑真实分支，不靠字符串比对）。
         run: node tests/js/test_issue4468_signup_closed_prompt.js
+      - name: Session repo binding regression (issue #3752)
+        # Issue #3752：会话 CWD 必须绑定任务目标仓（不得挂到其它仓库）。归属判定、
+        # 开工前 fail-closed 守卫、cwd 派生与两入口建树门禁口径都在本套件里，纳入 CI
+        # 避免「本机跑绿、合入后回退」。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3752_session_repo_binding.py \
+                            tests/runtime/test_issue_2245_git_writable.py \
+                            tests/runtime/test_issue_2514_workspace_binding.py
