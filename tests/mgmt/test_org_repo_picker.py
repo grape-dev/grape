@@ -180,6 +180,40 @@ def test_batch_bind_links_multiple_and_reports_failures(monkeypatch):
     assert rows[PERSONAL_KEY] == (org_id, "main")
 
 
+def test_batch_bind_resolves_branches_concurrently(monkeypatch):
+    """批量关联的分支枚举应并发预取，而不是逐仓串行等上游。"""
+    import threading
+
+    from src.domains.mgmt.routes import org_repos
+
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(UNBOUND_KEY)
+    _seed_repo(PERSONAL_KEY)
+    barrier = threading.Barrier(2)
+    broken = []
+
+    def _slow_branch_names(repo_key):
+        try:
+            barrier.wait(timeout=3)
+        except threading.BrokenBarrierError:
+            broken.append(repo_key)
+        return ["main"]
+
+    monkeypatch.setattr(org_repos, "_repo_branch_names", _slow_branch_names)
+    api = _client(monkeypatch)
+    try:
+        r = api.post(
+            f"/api/orgs/{org_id}/repos/batch",
+            json={"repo_keys": [UNBOUND_KEY, PERSONAL_KEY]},
+        )
+    finally:
+        _close()
+
+    assert r.status_code == 200, r.text
+    assert r.json()["bound"] == 2
+    assert not broken, f"分支枚举未并发：{broken}"
+
+
 def test_batch_bind_accepts_branch_map(monkeypatch):
     org_id = _seed_org(UID, SLUG)
     _seed_repo(UNBOUND_KEY)

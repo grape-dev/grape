@@ -228,6 +228,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
 
 
 _BRANCH_LIST_MAX_PAGES = 20
+_BATCH_BIND_WORKERS = 4
 
 
 class _BranchNameList(list):
@@ -315,8 +316,11 @@ def _resolve_analysis_branch(repo_key: str, requested: str = "") -> str:
 
 
 def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
-              branch: str = "") -> dict:
-    """单个仓库关联核心（单条/批量路由共用；鉴权由调用方完成）。"""
+              branch: str = "", pre_resolved_branch: "str | None" = None) -> dict:
+    """单个仓库关联核心（单条/批量路由共用；鉴权由调用方完成）。
+
+    pre_resolved_branch：批量路由已并发解析好的分支，避免每仓再打一次上游。
+    """
     _require_repo_maintainer(user, repo_key)
 
     row = get_managed_repo_binding(repo_key)
@@ -326,7 +330,8 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     if current_org == org_id:
         if branch:
             old_branch = str(row.get("analysis_branch") or "")
-            resolved = _resolve_analysis_branch(repo_key, branch)
+            resolved = (pre_resolved_branch if pre_resolved_branch is not None
+                        else _resolve_analysis_branch(repo_key, branch))
             set_managed_repo_analysis_branch(repo_key, org_id, resolved)
             if resolved != old_branch:
                 _audit_branch_set(org_id, repo_key, user, old_branch, resolved,
@@ -340,7 +345,8 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
             allowed_source_org_id = current_org
         else:
             raise _error(409, "REPO_ALREADY_BOUND", "Repository is already bound to another organization")
-    resolved_branch = _resolve_analysis_branch(repo_key, branch)
+    resolved_branch = (pre_resolved_branch if pre_resolved_branch is not None
+                       else _resolve_analysis_branch(repo_key, branch))
     bind_result = bind_managed_repo_to_org(
         repo_key,
         org_id,
@@ -403,26 +409,94 @@ class RepoBranchBody(BaseModel):
              summary="Batch link managed repositories")
 def bind_repos_batch(org_id: str, body: BindReposBatchBody,
                      user: dict = Depends(require_no_session_token)):
-    """批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。"""
+    """批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。
+
+    分支枚举是上游网络调用，先按小并发池预取（最多 4 路），再按输入顺序
+    串行落库；避免 N 个仓库 × 上游超时 的串行放大（QA M-2）。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
     seen: set[str] = set()
-    results: list[dict] = []
+    slots: list[dict] = []
     for raw in body.repo_keys or []:
         try:
             repo_key = _normalize_repo_key(BindRepoBody(repo_key=raw))
-            if repo_key in seen:
-                continue
-            seen.add(repo_key)
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            slots.append({
+                "raw": str(raw or ""), "repo_key": "", "branch": "",
+                "error": {
+                    "error_code": detail.get("error_code") or f"HTTP_{exc.status_code}",
+                    "message": detail.get("message") or str(exc.detail),
+                },
+            })
+            continue
+        if repo_key in seen:
+            continue
+        seen.add(repo_key)
+        branches = body.branches or {}
+        slots.append({
+            "raw": str(raw or ""),
+            "repo_key": repo_key,
+            "branch": str(branches.get(raw) or branches.get(repo_key) or ""),
+            "error": None,
+        })
+
+    pending = [s for s in slots if not s["error"]]
+    resolved: dict[str, str] = {}
+    if pending:
+        with ThreadPoolExecutor(
+                max_workers=min(_BATCH_BIND_WORKERS, len(pending))) as pool:
+            futures = {
+                pool.submit(_resolve_analysis_branch, s["repo_key"], s["branch"]):
+                    s["repo_key"]
+                for s in pending
+            }
+            for fut, repo_key in list(futures.items()):
+                try:
+                    resolved[repo_key] = fut.result()
+                except HTTPException as exc:
+                    detail = exc.detail if isinstance(exc.detail, dict) else {}
+                    for s in pending:
+                        if s["repo_key"] == repo_key:
+                            s["error"] = {
+                                "error_code": (detail.get("error_code")
+                                               or f"HTTP_{exc.status_code}"),
+                                "message": detail.get("message") or str(exc.detail),
+                            }
+                            break
+                except Exception as exc:  # noqa: BLE001 - 单仓失败不拖垮整批
+                    for s in pending:
+                        if s["repo_key"] == repo_key:
+                            s["error"] = {
+                                "error_code": "INTERNAL_ERROR",
+                                "message": str(exc),
+                            }
+                            break
+
+    results: list[dict] = []
+    for slot in slots:
+        if slot["error"]:
+            results.append({
+                "repo_key": slot["repo_key"] or slot["raw"],
+                "ok": False,
+                **slot["error"],
+            })
+            continue
+        try:
             payload = _bind_one(
-                org, org_id, user, repo_key,
-                branch=str((body.branches or {}).get(raw) or ""),
+                org, org_id, user, slot["repo_key"],
+                branch=slot["branch"],
+                pre_resolved_branch=resolved.get(slot["repo_key"]),
             )
-            results.append({"repo_key": repo_key, "ok": True, "repo": payload})
+            results.append({
+                "repo_key": slot["repo_key"], "ok": True, "repo": payload})
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             results.append({
-                "repo_key": str(raw or ""),
+                "repo_key": slot["repo_key"],
                 "ok": False,
                 "error_code": detail.get("error_code") or f"HTTP_{exc.status_code}",
                 "message": detail.get("message") or str(exc.detail),
