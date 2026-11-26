@@ -6,7 +6,7 @@
 历史同类（#2706/#2812/#2292/#1657 移植漏段）均为「模块存在但缺符号 / 缺模块」的
 导入齐套性缺陷，逐文件补漏无法根治——本测试用 AST 静态扫描一次性守卫：
 
-对 src/**/*.py 的每个未守卫 import：
+对 src/**/*.py 的每个 import（**含 try 包裹的导入**，Issue #4423 收紧）：
 1. ``from src.x.y import a, b`` → 目标模块文件必须存在，且 a/b 必须在目标模块
    顶层命名空间有定义（含别名 shim 模块：``sys.modules[__name__] = _impl`` 时
    递归解析到 canonical 实现）；
@@ -14,10 +14,13 @@
    LEGACY_MODULE_ALIASES 登记的别名（懒加载 shim，运行期由 meta_path 解析）；
 3. ``import src.x.y`` → 目标模块文件必须存在。
 
-仅 ``try.body`` 内的导入（如 engine_model 内 ``import yaml``、Issue #3414 后
-_attach_engine_models 的降级导入）属**故意降级**，失败不抛错，跳过不查；
-except/orelse/finally 块内的导入失败会正常外抛，仍纳入检查——
-本测试只拦「未守卫、会直接把 ImportError 顶到调用方」的导入。
+Issue #4423（收紧口径）：此前 ``try.body`` 内的导入一律当「故意降级」跳过——而
+``direct_executor`` 恰好在函数体 ``try`` 里 ``from ...agent import _build_qa_delivery_env``，
+被导入的符号全仓不存在 → 100% ImportError 被 ``except Exception`` 吞成一条 WARNING，
+QA 交付环境整整一代没注入、门禁静默降级（Issue #4423）。被宽 except 包裹的**缺失符号**
+不是降级设计，是编译期就该发现的缺陷，因此 ``src.*`` 导入无论是否在 ``try`` 内都校验。
+存量违规（既有代码里真实存在的可选依赖缺失）按 ``_BASELINE_KNOWN_VIOLATIONS`` 逐条登记，
+新回归即红；非 ``src`` 目标（可选第三方依赖，如 ``import yaml``）不在本测试检查范围。
 
 相对导入（from . / from .. import）按文件位置解析为绝对 src 路径后同规则校验。
 """
@@ -25,6 +28,7 @@ except/orelse/finally 块内的导入失败会正常外抛，仍纳入检查—�
 import ast
 import functools
 import os
+import sys
 
 import src
 
@@ -121,15 +125,24 @@ def _module_names(dotted: str, _depth: int = 0) -> tuple[set, bool]:
     return _top_level_names(tree), path.endswith("__init__.py")
 
 
-def _is_guarded_import(node) -> bool:
-    return getattr(node, "_guarded", False) is True
+# Issue #4423：``try.body`` 内的导入不再整体豁免（旧口径见 issue #3414 的 _mark_guarded）。
+# 带 ``except Exception`` 的缺失 ``src.*`` 符号正是最贵的缺陷形态：
+# direct_executor 函数体 ``try: from ...agent import _build_qa_delivery_env`` 导入了一个
+# 全仓不存在的符号 → 100% ImportError 被吞成一条 WARNING，QA 交付环境从未注入、
+# 交付基线门禁静默降级。缺失符号是编译期缺陷，不是「故意降级」，因此两个检查函数
+# 都不再按「是否被 try 包裹」过滤。
 
 
-# Issue #3414 rebase 基线豁免（共 **7** 项，临时豁免）：weekly-mys（arch-weekly-11
+# Issue #3414 rebase 基线豁免（共 **14** 项，临时豁免）：weekly-mys（arch-weekly-11
 # 刷新）上**存量**的导入齐套性缺陷——与本 Issue 改动无关（本 PR 未触碰这些文件），
 # 修复归后续 Issue；登记在此避免冒烟在当前基线上必然红卡住本 PR，同时保持对新回归
 # 的拦截力。新代码出现同类问题时**不得**往此表追加，应修导入本身；后续 Issue 修完
 # 后请同步删除对应条目。
+#
+# Issue #4423（门禁收紧后的存量面）：后 7 项是「一直被 try/except 包裹、旧口径整体跳过
+# 所以从未上报」的存量违规——收紧后必须显式登记，否则门禁一上就红在本 Issue 名下。
+# 它们与本次改动无关（文件均未改动），但**不再无条件豁免**：任何新增（含新增 try 包裹）
+# 的缺符号导入都会直接让本测件红。
 _BASELINE_KNOWN_VIOLATIONS = frozenset({
     "src/domains/insight/observability/master_usage.py: "
     "cannot import name 'UsageCollector' from 'src.domains.runtime.public'",
@@ -145,6 +158,21 @@ _BASELINE_KNOWN_VIOLATIONS = frozenset({
     "cannot import name 'VcsApiClient' from 'src.domains.runtime.public'",
     "src/domains/mgmt/routes/scenes.py: "
     "cannot import name 'VcsApiClient' from 'src.domains.runtime.public'",
+    # ---- Issue #4423 收紧后才可见的存量违规（原被 try.body 豁免跳过）----
+    "src/domains/runtime/engine/plugin_negotiation.py: "
+    "import target module missing: src.api.plugin_market",
+    "src/domains/runtime/routes/events.py: "
+    "import target module missing: src.kernel.storage",
+    "src/domains/runtime/routes/events.py: "
+    "cannot import name 'detect_and_mark_expired' from 'src.kernel.token_service'",
+    "src/domains/mgmt/plugin_market/l0_entry.py: "
+    "import target module missing: src.api.plugin_security",
+    "src/domains/mgmt/routes/im.py: "
+    "import target module missing: src.auth",
+    "src/domains/mgmt/routes/templates.py: "
+    "cannot import name 'VcsApiClient' from 'src.domains.runtime.public'",
+    "src/api/deps.py: "
+    "import target module missing: src.domains.mgmt.user.grape_account_db",
 })
 
 
@@ -152,34 +180,6 @@ def _filter_baseline(problems: list, path: str) -> list:
     rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
     return [p for p in problems
             if f"{rel}: {p}" not in _BASELINE_KNOWN_VIOLATIONS]
-
-
-def _mark_guarded(tree: ast.AST) -> None:
-    """仅给 ``try.body`` 内的 import 打 _guarded 标记（故意降级，跳过检查）。
-
-    except/orelse/finally 块内的 import 失败会正常外抛，不能算作守卫，否则漏报。
-    嵌套在 try.body 里的 if/with/class/try 仍受外层 try 保护，递归标记；
-    function 体内的 import 在调用期才执行、不受模块级 try 保护，不标记。
-    """
-
-    def tag_body(body):
-        for node in body:
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                node._guarded = True
-            elif isinstance(node, (ast.If, ast.With)):
-                tag_body(node.body)
-                tag_body(getattr(node, "orelse", []))
-            elif isinstance(node, ast.Try):
-                tag_body(node.body)
-                for h in node.handlers:
-                    tag_body(h.body)
-                tag_body(node.orelse + node.finalbody)
-            elif isinstance(node, ast.ClassDef):
-                tag_body(node.body)
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Try) and node.handlers:
-            tag_body(node.body)
 
 
 def _iter_src_imports():
@@ -194,7 +194,6 @@ def _iter_src_imports():
                 tree = _parse(path)
             except SyntaxError:
                 continue  # 语法坏文件由编译守卫负责
-            _mark_guarded(tree)
             pkg_parts = os.path.relpath(os.path.dirname(path), ROOT).replace(os.sep, ".").split(".")
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -216,11 +215,15 @@ def _resolve_dotted(path, pkg_parts, node):
     return dotted
 
 
-def test_from_src_imports_resolve_module_and_symbols():
-    """``from src... import sym``：模块文件存在且 sym 已定义（未守卫导入才算违规）。"""
+def _collect_from_import_problems() -> list:
+    """``from src... import sym`` 违规清单（模块缺失 / 符号未定义），已过基线豁免。
+
+    Issue #4423：``try.body`` 内的导入同样纳入检查——缺符号被宽 except 吞掉是缺陷，
+    不是「故意降级」。拆分出来是为了让回归用例可以直接对合成树上跑同一判据。
+    """
     problems = []
     for path, pkg_parts, node in _iter_src_imports():
-        if not isinstance(node, ast.ImportFrom) or _is_guarded_import(node):
+        if not isinstance(node, ast.ImportFrom):
             continue
         if not (node.module or "").startswith("src") and node.level == 0:
             continue
@@ -242,14 +245,42 @@ def test_from_src_imports_resolve_module_and_symbols():
                 if a.name not in names:
                     file_problems.append(f"cannot import name '{a.name}' from '{dotted}'")
         problems.extend(_filter_baseline(file_problems, path))
+    return problems
+
+
+def test_from_src_imports_resolve_module_and_symbols():
+    """``from src... import sym``：模块文件存在且 sym 已定义（含 try 包裹的导入）。"""
+    problems = _collect_from_import_problems()
     assert not problems, "导入符号完整性违规（Issue #3414 防回归）:\n" + "\n".join(problems[:80])
+
+
+def test_try_wrapped_src_import_is_checked(tmp_path, monkeypatch):
+    """Issue #4423 回归：``try`` 包裹的缺符号 ``src.*`` 导入必须被门禁抓到。
+
+    旧口径（_mark_guarded）把 ``try.body`` 内的导入整条跳过，于是 direct_executor 里
+    ``try: from ...agent import _build_qa_delivery_env``（符号全仓不存在）一年未被发现。
+    """
+    pkg = tmp_path / "src" / "demo"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "target.py").write_text("KNOWN = 1\n", encoding="utf-8")
+    (pkg / "caller.py").write_text(
+        "try:\n"
+        "    from src.demo.target import MISSING_SYMBOL\n"
+        "except Exception:\n"
+        "    pass\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "SRC_ROOT", str(tmp_path / "src"))
+
+    problems = _collect_from_import_problems()
+    assert any("MISSING_SYMBOL" in p for p in problems), \
+        f"try 包裹的缺符号导入未被门禁拦截（Issue #4423 回归）: {problems!r}"
 
 
 def test_from_src_root_imports_resolve_alias_or_submodule():
     """``from src import x``：x 须是 src/ 下模块或 LEGACY_MODULE_ALIASES 登记别名。"""
     problems = []
     for path, _pkg, node in _iter_src_imports():
-        if not isinstance(node, ast.ImportFrom) or _is_guarded_import(node):
+        if not isinstance(node, ast.ImportFrom):
             continue
         if node.module != "src":
             continue
@@ -265,10 +296,10 @@ def test_from_src_root_imports_resolve_alias_or_submodule():
 
 
 def test_import_src_modules_resolve_files():
-    """``import src.x.y``：目标模块文件必须存在（未守卫导入）。"""
+    """``import src.x.y``：目标模块文件必须存在（含 try 包裹的导入，Issue #4423）。"""
     problems = []
     for path, _pkg, node in _iter_src_imports():
-        if not isinstance(node, ast.Import) or _is_guarded_import(node):
+        if not isinstance(node, ast.Import):
             continue
         for a in node.names:
             if not a.name.startswith("src"):

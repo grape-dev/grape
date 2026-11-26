@@ -4379,3 +4379,238 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "") 
     return out
 
 
+# ===========================================================================
+# Issue #4423：QA 交付环境装配（direct / worker 单点共用）
+#
+# #1954 的「direct 路径与 worker 路径一致」此前只有注释没有实现：direct 在函数体内
+# `from ...agent import _build_qa_delivery_env`，而被导入的符号全仓不存在 → 100%
+# ImportError 被 `except Exception` 吞成一条 WARNING；`GRAPE_DELIVERY_SHA` 全仓无写入点，
+# 交付基线门禁只剩 `no_delivery_sha` 的 degraded 分支（不阻断）。装配落在这里（与
+# `_delivery_info` / `align_worktree_to_delivery` 同处），两条路径 import 同一函数对象
+# （顶层符号导入 → `tests/test_import_symbol_integrity.py` 可直接覆盖缺失）。
+# ===========================================================================
+
+QA_DELIVERY_ENV_KEYS = ("GRAPE_CASE_DIR", "GRAPE_DELIVERY_REF",
+                        "GRAPE_DELIVERY_SHA", "GRAPE_DELIVERY_WORKSPACE")
+
+# 结构化指标名：与 `observability.QA_DELIVERY_ENV_BUILD_FAILED_METRIC` 同值，即
+# `/metrics` 导出序列名。日志里写导出名（而非裸名 `qa_delivery_env_build_failed`），
+# 按日志名字去 /metrics 对账才查得到（QA PR #2283 Nit）。
+QA_DELIVERY_ENV_BUILD_FAILED_METRIC = "grape_qa_delivery_env_build_failed_total"
+
+# 任务级降级诊断槽的 error_code（agent_tasks.errors，diagnostic=True）：
+# - no_delivery_sha：交付 sha 根本没解析出来（无被检交付 → 门禁按 degraded 放行）；
+# - delivery_unaligned：sha 解析到了但工作区没检出到它（dirty_skip / status_failed /
+#   checkout_failed）。此时 env 的 SHA 必须是空串，否则消费侧拿到「env 声称 X、工作区
+#   实际 Y」且无任何检测——正是本单要消灭的静默降级形态（QA PR #2283 Required）。
+DELIVERY_DEGRADED_NO_SHA = "no_delivery_sha"
+DELIVERY_DEGRADED_UNALIGNED = "delivery_unaligned"
+
+_DELIVERY_DEGRADED_MESSAGES = {
+    DELIVERY_DEGRADED_NO_SHA: (
+        "本任务无被检交付 sha（no_delivery_sha）：QA 交付环境已注入但 GRAPE_DELIVERY_SHA "
+        "为空，交付基线门禁按 degraded 放行（Issue #4423）"),
+    DELIVERY_DEGRADED_UNALIGNED: (
+        "被检交付 sha 已解析但工作区未对齐到它（delivery_unaligned）：GRAPE_DELIVERY_SHA "
+        "已置空，避免 env 声称的 sha 与工作区实际检出不一致（Issue #4423）"),
+}
+
+# 交付产出方角色：inspector 工位同层兄弟目录即产出方工区
+_DELIVERY_PRODUCER_AGENT = "coding"
+
+
+def qa_delivery_ref(issue_num) -> str:
+    """被检交付 ref 口径：coding 交付分支 `feat/issue-{N}`（#1954 约定的同一条分支）。"""
+    try:
+        n = int(str(issue_num).strip().lstrip("#"))
+    except Exception:
+        return ""
+    return f"feat/issue-{n}" if n else ""
+
+
+def qa_delivery_producer_workspace(wt_dir: str) -> str:
+    """产出方（coding）工作区路径：inspector 工位（`...[/pr-{k}]/qa`）的同层兄弟 `coding`。
+
+    取不到（工位布局不是 `{issue}[/pr-{k}]/{agent}`）时回落到被检工区本身——宁可指回
+    自己，也不猜一个可能不存在的路径。
+    """
+    d = (wt_dir or "").rstrip("/")
+    if not d:
+        return ""
+    parent, leaf = os.path.split(d)
+    if parent and leaf in _INSPECTOR_AGENTS:
+        return os.path.join(parent, _DELIVERY_PRODUCER_AGENT)
+    return d
+
+
+def _persist_delivery_degraded_diag(task_id: str, entry: dict) -> None:
+    """把交付降级诊断追加进 `agent_tasks.errors`（同 error_code 幂等覆盖、保留 5 条）。
+
+    写通道复用 ``env_extra_security.runtime_agent_tasks_write()`` —— 仓库既有域感知通道：
+    单库/同域拓扑只持 ``session_manager.db_lock``，三库拓扑只持 ``owner_lock("runtime")``，
+    按拓扑二选一、不嵌套（QA #3770 锁序口径）。此前走
+    ``service._persist_task_diagnostic``：它恒取进程 db_lock，而三库拓扑下 runtime 域
+    连接是独立 DSN → 跨进程无互斥、且持进程锁做域连接 IO，与本仓锁序口径相反
+    （QA PR #2283 Required）。故 repogit 不再反向 import service。
+
+    best-effort：写失败只降级日志，不拖垮派发。
+    """
+    if not task_id:
+        return
+    try:
+        from src.domains.runtime.engine.env_extra_security import runtime_agent_tasks_write
+        with runtime_agent_tasks_write() as _db:
+            cur = _db.cursor()
+            cur.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = cur.fetchone()
+            if not row:
+                return
+            existing: list = []
+            if row[0]:
+                try:
+                    parsed = json.loads(row[0])
+                    existing = parsed if isinstance(parsed, list) else [row[0]]
+                except Exception:
+                    existing = [row[0]]
+            existing = [e for e in existing
+                        if not (isinstance(e, dict)
+                                and e.get("error_code") == (entry or {}).get("error_code"))]
+            existing = (existing + [entry])[-5:]
+            cur.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                        (json.dumps(existing, ensure_ascii=False), task_id))
+            _db.commit()
+    except Exception as e:  # noqa: BLE001 - 诊断失败只降级日志，不拖垮派发
+        log.warning(f"repogit delivery degraded diagnostic write failed "
+                    f"task={task_id}: {e}")
+
+
+def record_qa_delivery_degraded(task_id: str, *, repo_key: str = "",
+                                issue_num: int | str = 0,
+                                reason: str = DELIVERY_DEGRADED_NO_SHA,
+                                wt_dir: str = "",
+                                code: str = DELIVERY_DEGRADED_NO_SHA) -> dict:
+    """交付降级任务级显式记录（#4423 AC）：写 `agent_tasks.errors` 诊断槽。
+
+    以前该场景只有一条 `delivery baseline guard degraded` 日志告警，任务可带着
+    「degraded」跑完且审查结论不可回溯。现在按 error_code 幂等覆盖写进诊断槽
+    （`diagnostic=True`，最多保留 5 条——与 env_extra_security 解密失败诊断同口径），
+    日志告警保留（Loki 检索词不变）。best-effort：写失败只降级日志，不拖垮派发。
+
+    Args:
+        code: ``no_delivery_sha``（sha 未解析）/ ``delivery_unaligned``（解析到但未检出
+            到工作区）——两种形态分 code 记录，事后可区分「无交付」与「有交付但没对上」。
+
+    Returns:
+        写入的诊断条目（无 task_id 时也返回，便于调用方/测试核对口径）。
+    """
+    _code = code if code in _DELIVERY_DEGRADED_MESSAGES else DELIVERY_DEGRADED_NO_SHA
+    _reason = (reason or "").strip()[:200] or _code
+    entry = {
+        "error_code": _code,
+        "delivery_reason": _reason,
+        "repo_key": repo_key or "",
+        "issue_number": str(issue_num or ""),
+        "case_dir": wt_dir or "",
+        "message": _DELIVERY_DEGRADED_MESSAGES[_code],
+        "diagnostic": True,
+    }
+    try:
+        from datetime import datetime, timezone
+        entry["ts"] = datetime.now(timezone.utc).isoformat()
+    except Exception:
+        entry["ts"] = ""
+    log.warning(f"repogit delivery env degraded: {_code} "
+                f"task={task_id or '-'} repo={repo_key or '-'} "
+                f"issue={issue_num or '-'} case_dir={wt_dir or '-'} reason={_reason}")
+    if not task_id:
+        return entry
+    try:
+        from src.domains.runtime.engine.env_extra_security import (
+            _nested_under_process_db_lock,
+        )
+        if _nested_under_process_db_lock():
+            # 嵌套持锁时跳过写：避免把外层未完成事务一并提交（QA #3770 锁序口径）
+            return entry
+    except Exception as e:  # noqa: BLE001 - 判定失败按不嵌套处理（写通道自身有锁）
+        log.debug(f"repogit delivery degraded nested-lock probe failed: {e}")
+    _persist_delivery_degraded_diag(task_id, entry)
+    return entry
+
+
+def record_qa_delivery_env_build_failed(agent_type: str = "") -> None:
+    """装配失败计数转发（insight /metrics）；任何失败静默——观测不得拖垮派发链路。"""
+    try:
+        from src.domains.insight.observability import (
+            record_qa_delivery_env_build_failed as _record_failure,
+        )
+        _record_failure(agent_type)
+    except Exception as e:  # noqa: BLE001 - worker 包无 prometheus 时 insight 自带 no-op 桩
+        log.debug(f"repogit: qa delivery env metric forward failed: {e}")
+
+
+def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
+                           issue_num: int | str = 0,
+                           wt_dir: str = "", token: str = "", delivery_info=None,
+                           task_id: str = "") -> dict:
+    """装配 QA（检测方）交付环境四键 —— Issue #4423 唯一实现，direct/worker 共用。
+
+    纯装配（不执行任何 git 写操作，`token` 仅为调用口径一致）：
+
+    - ``GRAPE_CASE_DIR``：被检交付物落盘工区（= 已按被检 sha 对齐的 inspector 工区，
+      复用 ``wt_dir``；消费侧改造另单）；
+    - ``GRAPE_DELIVERY_REF``：被检交付 ref（``delivery_info["ref"]`` > env 显式值 > 默认
+      ``feat/issue-{N}``）；
+    - ``GRAPE_DELIVERY_SHA``：被检交付提交 sha，**仅当 ``delivery_info["aligned"]`` 为真
+      才写入**（``sha`` / ``new_sha``）；对齐没成功（``dirty_skip`` / ``status_failed`` /
+      ``checkout_failed``）或 sha 没解析出来 → 空串，并调用
+      :func:`record_qa_delivery_degraded` 写任务级记录。env 里的显式 SHA 不再作为兜底：
+      未校验的 sha 会让消费侧拿到「env 声称 X、工作区实际 Y」，而 worker 路径没有
+      ``check_delivery_alignment`` 兜底（QA PR #2283 Required）；
+    - ``GRAPE_DELIVERY_WORKSPACE``：产出方（coding）工作区路径。
+
+    幂等：以自身产出（同源 ``delivery_info``）再装配一次，四键不变。
+    降级留痕按 ``no_delivery_sha``（sha 未解析）/ ``delivery_unaligned``（解析到但未对齐）
+    分 code 记录，事后可区分「无交付」与「有交付但没对上」。
+
+    Args:
+        env_extra: 现有 env（``GRAPE_CASE_DIR`` / ``GRAPE_DELIVERY_WORKSPACE`` / REF 的
+            显式值优先）；None/非 dict 按空处理。
+        repo_key: 仓库键，仅用于降级诊断定位。
+        issue_num: Issue 编号（决定默认交付 ref）。
+        wt_dir: inspector 工作区（已对齐被检交付）。
+        token: git 凭据（本函数不执行 git 操作）。
+        delivery_info: ``_delivery_info()`` 装配的对齐结果（sha/aligned/reason/...）。
+        task_id: 任务 id；有值且 SHA 为空时写 ``agent_tasks.errors`` 诊断槽。
+
+    Returns:
+        恰好四键的 env 增量 dict。
+
+    Raises:
+        装配异常不在本函数吞掉：由调用方定级 ERROR 并打
+        ``grape_qa_delivery_env_build_failed_total`` 指标（缺符号/缺写入点不再降级成 WARNING）。
+    """
+    base = env_extra if isinstance(env_extra, dict) else {}
+    info = delivery_info if isinstance(delivery_info, dict) else {}
+
+    _resolved_sha = ((info.get("sha") or "").strip()
+                     or (info.get("new_sha") or "").strip())
+    _aligned = bool(info.get("aligned"))
+    # 只有「已对齐」的 sha 才进 env（worker 路径无门禁兜底，不能把未检出的 sha 交付出去）
+    _sha = _resolved_sha if (_aligned and _resolved_sha) else ""
+    out = {
+        "GRAPE_CASE_DIR": ((base.get("GRAPE_CASE_DIR") or "").strip() or (wt_dir or "")),
+        "GRAPE_DELIVERY_REF": ((info.get("ref") or "").strip()
+                               or (base.get("GRAPE_DELIVERY_REF") or "").strip()
+                               or qa_delivery_ref(issue_num)),
+        "GRAPE_DELIVERY_SHA": _sha,
+        "GRAPE_DELIVERY_WORKSPACE": ((base.get("GRAPE_DELIVERY_WORKSPACE") or "").strip()
+                                     or qa_delivery_producer_workspace(wt_dir)),
+    }
+    if not _sha:
+        _code = DELIVERY_DEGRADED_UNALIGNED if _resolved_sha else DELIVERY_DEGRADED_NO_SHA
+        record_qa_delivery_degraded(
+            task_id, repo_key=repo_key, issue_num=issue_num,
+            reason=(info.get("reason") or _code), wt_dir=wt_dir, code=_code)
+    return out
+
+

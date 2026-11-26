@@ -986,6 +986,31 @@ def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
     RUNTIME_ENV_CONTRACT_MISSING.labels(backend=b, agent_type=a, var=v).inc()
 
 
+# ===== QA 交付环境装配失败（Issue #4423）=====
+# direct 执行路径的 QA 交付环境注入曾 100% ImportError，被 `except Exception` 吞成一条
+# WARNING——函数缺失这类「编译期就该发现」的缺陷因此能在生产日志里长期漂移（24h 3 条，
+# 频度只取决于 direct QA 任务量）。收敛判据：本计数「清零后 24h 不再增长」；
+# 标签只放 agent_type（短枚举，低基数），repo/issue 号不进标签（防高基数）。
+
+QA_DELIVERY_ENV_BUILD_FAILED_METRIC = "grape_qa_delivery_env_build_failed_total"
+
+QA_DELIVERY_ENV_BUILD_FAILED = Counter(
+    QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
+    "QA delivery env assembly failures (Issue #4423), by agent_type. The four "
+    "GRAPE_CASE_DIR / GRAPE_DELIVERY_REF / GRAPE_DELIVERY_SHA / GRAPE_DELIVERY_WORKSPACE "
+    "keys were NOT injected into the inspector task env; the task keeps running without "
+    "a delivery baseline input. Increase => silent degradation of the QA delivery guard.",
+    ["agent_type"],
+    registry=registry,
+)
+
+
+def record_qa_delivery_env_build_failed(agent_type: str = ""):
+    """QA 交付环境装配失败计数（标签截断 + 缺省归 unknown：不丢数、不加高基数标签）。"""
+    a = (agent_type or "").strip().lower()[:40] or "unknown"
+    QA_DELIVERY_ENV_BUILD_FAILED.labels(agent_type=a).inc()
+
+
 # ===== MySQL 连接池指标（参考 multica metrics/db.go，适配 grape MySQL）=====
 
 DB_THREADS_CONNECTED = Gauge(

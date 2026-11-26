@@ -23,6 +23,16 @@ from src.kernel.session_manager import db, db_lock
 
 from src.kernel.token_service import is_auth_401_error
 
+# Issue #4423：QA 交付环境装配的唯一实现在 repogit 交付段（与 _delivery_info /
+# align_worktree_to_delivery 同处）。顶层符号导入（而非函数体内 import + 宽 except）：
+# 缺符号在 import 期与 tests/test_import_symbol_integrity.py 门禁处直接变红，不再降级成
+# 一条 WARNING；worker 路径（agent.py）import 的是同一函数对象，两路径口径不会再分叉。
+from src.domains.runtime.engine.repogit import (
+    QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
+    _build_qa_delivery_env,
+    record_qa_delivery_env_build_failed,
+)
+
 # 有界并发池（替代无界 threading.Thread，见 engine-selection-design.md §9.3）
 _DIRECT_POOL = ThreadPoolExecutor(
     max_workers=int(os.environ.get("RUNTIME_MAX_CONCURRENT_TASKS", "20")),
@@ -537,14 +547,20 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 delivery_info=_delivery_info if _is_inspector else None,
                 pr_number=_pr_num)
             if _is_inspector and _wt:
-                # Issue #1954：direct 路径与 worker 路径一致，注入 CASE_DIR/交付 ref/sha/产出方工作区
+                # Issue #1954 / #4423：direct 与 worker 共用 repogit 交付段的唯一装配实现
+                # （GRAPE_CASE_DIR / 交付 ref / 交付 sha / 产出方工作区 四键同源同口径）。
                 try:
-                    from src.domains.runtime.engine.agent import _build_qa_delivery_env
                     env_extra.update(_build_qa_delivery_env(
                         env_extra, repo_key, _gnum, _wt,
-                        token=repo_gitcode_token, delivery_info=_delivery_info))
+                        token=repo_gitcode_token, delivery_info=_delivery_info,
+                        task_id=task_id))
                 except Exception as e:
-                    log.warning(f"Exec agent: build QA delivery env failed: {e}")
+                    # 装配失败 = 交付环境缺失（编译期/契约缺陷），定级 ERROR + 结构化指标，
+                    # 不再只留一条 WARNING 在日志里长期漂移。
+                    log.error(f"Exec agent: build QA delivery env failed: {e} "
+                              f"(metric={QA_DELIVERY_ENV_BUILD_FAILED_METRIC}, "
+                              f"task={task_id or '-'}, issue=#{_gnum}, agent={agent_type})")
+                    record_qa_delivery_env_build_failed(agent_type)
     except _WsBaselineError:
         raise
     except Exception as e:
