@@ -113,3 +113,85 @@ def test_unparseable_last_seen_is_not_treated_as_stale(monkeypatch):
     assert tmp_usage._node_ratio_gauge.labels(host="nodeDirty")._value.get() \
         == pytest.approx(0.88)
 
+
+def test_host_that_went_stale_loses_its_series(monkeypatch):
+    """QA 第三轮 Required：曾新鲜导出 → 转失联，序列必须从 /metrics 消失。
+
+    只 ``continue`` 跳过采样时，prometheus_client 的 labeled child 会带着最后一次
+    读数（如 92%）一直暴露，``GrapeWorkerTmpUsageCritical`` 依旧永久钉住。
+    """
+    pytest.importorskip("prometheus_client")
+    from datetime import datetime, timedelta, timezone
+
+    from prometheus_client import generate_latest
+
+    from src.domains.insight import observability as obs
+    from src.domains.runtime import public as rt_public
+
+    fresh = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    stale = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
+
+    monkeypatch.setattr(rt_public, "read_all_any",
+                        lambda _name: [("nodeFlip", "worker", 92.0, 11, 1024.0, fresh)])
+    tmp_usage._collect_node_tmp_metrics()
+    body = generate_latest(obs.registry).decode("utf-8", "replace")
+    assert 'host="nodeFlip"' in body, "新鲜节点应被导出"
+    assert tmp_usage._node_ratio_gauge.labels(host="nodeFlip")._value.get() \
+        == pytest.approx(0.92)
+
+    # 心跳转失联（超时效窗）→ 已导出的 3 条序列全部摘掉
+    monkeypatch.setattr(rt_public, "read_all_any",
+                        lambda _name: [("nodeFlip", "worker", 92.0, 11, 1024.0, stale)])
+    tmp_usage._collect_node_tmp_metrics()
+    body = generate_latest(obs.registry).decode("utf-8", "replace")
+    assert 'host="nodeFlip"' not in body, "失联节点的 92% 读数不得继续暴露"
+    assert "nodeFlip" not in tmp_usage._exported_node_hosts
+
+
+def test_host_deleted_from_rows_loses_its_series(monkeypatch):
+    """行被整条删除（凭据撤销）同样要摘序列，而不是留最后读数。"""
+    pytest.importorskip("prometheus_client")
+    from datetime import datetime, timedelta, timezone
+
+    from prometheus_client import generate_latest
+
+    from src.domains.insight import observability as obs
+    from src.domains.runtime import public as rt_public
+
+    fresh = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    monkeypatch.setattr(rt_public, "read_all_any",
+                        lambda _name: [("nodeGone2", "worker", 91.0, 3, 9.0, fresh)])
+    tmp_usage._collect_node_tmp_metrics()
+    assert 'host="nodeGone2"' in generate_latest(obs.registry).decode("utf-8", "replace")
+
+    monkeypatch.setattr(rt_public, "read_all_any", lambda _name: [])
+    tmp_usage._collect_node_tmp_metrics()
+    assert 'host="nodeGone2"' not in generate_latest(obs.registry).decode("utf-8", "replace")
+
+
+def test_host_recovering_after_stale_gap_is_exported_again(monkeypatch):
+    """摘序列不得误伤「本轮复活」的 host（remove 先于 set 的顺序保证）。"""
+    pytest.importorskip("prometheus_client")
+    from datetime import datetime, timedelta, timezone
+
+    from prometheus_client import generate_latest
+
+    from src.domains.insight import observability as obs
+    from src.domains.runtime import public as rt_public
+
+    fresh = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    stale = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+    monkeypatch.setattr(rt_public, "read_all_any",
+                        lambda _name: [("nodeBack", "worker", 95.0, 4, 8.0, fresh)])
+    tmp_usage._collect_node_tmp_metrics()
+    monkeypatch.setattr(rt_public, "read_all_any",
+                        lambda _name: [("nodeBack", "worker", 95.0, 4, 8.0, stale)])
+    tmp_usage._collect_node_tmp_metrics()
+    monkeypatch.setattr(rt_public, "read_all_any",
+                        lambda _name: [("nodeBack", "worker", 71.0, 4, 8.0, fresh)])
+    tmp_usage._collect_node_tmp_metrics()
+
+    assert 'host="nodeBack"' in generate_latest(obs.registry).decode("utf-8", "replace")
+    assert tmp_usage._node_ratio_gauge.labels(host="nodeBack")._value.get() \
+        == pytest.approx(0.71)
+

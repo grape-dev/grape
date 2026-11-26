@@ -38,6 +38,10 @@ _janitor_bytes_gauge = None
 _node_ratio_gauge = None
 _node_janitor_items_gauge = None
 _node_janitor_bytes_gauge = None
+# 上一轮成功导出过的 host 集合：本轮消失（心跳转失联/行被删）的 host 必须把已导出的
+# 标签序列 `remove()` 掉，否则 prometheus_client 的 labeled children 会带着最后一次
+# 读数一直暴露到进程重启（QA 第三轮 Required）。
+_exported_node_hosts: set[str] = set()
 
 
 def install(registry) -> None:
@@ -133,14 +137,36 @@ def _last_seen_stale(raw) -> bool:
     return age > _node_metric_stale_seconds()
 
 
+def _drop_node_series(host: str) -> None:
+    """把某 host 的 3 条节点 gauge 序列从 registry 里摘掉（不存在时静默）。
+
+    ``prometheus_client`` 的 labeled child 一旦 ``labels(host=...)`` 就常驻，
+    ``value=0`` 与「序列不存在」在 PromQL 上语义不同（前者会继续参与
+    ``>0.9`` 比较并钉住告警的 ``for: 5m``）。no-op 桩（worker 包）没有
+    ``remove``，故一律吞异常——埋点绝不拖垮 /metrics。
+    """
+    for _gauge in (_node_ratio_gauge, _node_janitor_items_gauge,
+                   _node_janitor_bytes_gauge):
+        _remove = getattr(_gauge, "remove", None)
+        if _remove is None:
+            continue
+        try:
+            _remove(host)
+        except Exception:
+            continue
+
+
 def _collect_node_tmp_metrics() -> None:
     """按 host 采样 worker 心跳上报的 /tmp 水位与 janitor 累计量。
 
     同一 host 可能有多行凭据（worker 上报真实值 + 控制面进程的 0 值行），无 ORDER BY
     的逐行 set 会被后一行覆盖 → 先按 host 取 ``tmp_percent`` 最大的一行（同 #3773）。
     ``last_seen_at`` 超时效窗的 host 跳过（QA 第二轮 Optional）：否则失联节点会把
-    最后一次读数永久钉在 gauge 上，告警再也不消失。
+    最后一次读数永久钉在 gauge 上，告警再也不消失。跳过的 host 若上一轮已导出过，
+    还必须 ``remove()`` 其序列（QA 第三轮 Required）：只 ``continue`` 会让 92% 的
+    读数继续被抓取，``GrapeWorkerTmpUsageCritical`` 依旧永久钉住。
     """
+    global _exported_node_hosts
     if _node_ratio_gauge is None or _node_janitor_items_gauge is None \
             or _node_janitor_bytes_gauge is None:
         return
@@ -164,8 +190,13 @@ def _collect_node_tmp_metrics() -> None:
         current = best.get(host)
         if current is None or rank > current[0]:
             best[host] = (rank, items, freed)
+    # 先摘掉本轮不再新鲜的 host（曾导出 → 转失联 / 行被删），再重放新鲜行：
+    # 顺序反了会让「本轮刚好复活的 host」被自己上一次的 remove 抹掉。
+    for host in _exported_node_hosts - set(best):
+        _drop_node_series(host)
     for host, (_percent, items, freed) in best.items():
         ratio = min(max(float(_percent or 0) / 100.0, 0.0), 1.0)
         _node_ratio_gauge.labels(host=host).set(ratio)
         _node_janitor_items_gauge.labels(host=host).set(float(items or 0))
         _node_janitor_bytes_gauge.labels(host=host).set(float(freed or 0))
+    _exported_node_hosts = set(best)
