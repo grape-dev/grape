@@ -2239,7 +2239,6 @@ function openDispatchRepo(t) {
   const tk = currentDetailTask() || {}
   const orgId = String(
     (tk && tk.org_id) ||
-      (t && t.org_id) ||
       localStorage.getItem('current_org_id') ||
       ''
   ).trim()
@@ -2264,13 +2263,11 @@ function openDispatchRepo(t) {
     // 同步侧边栏仓库/顶栏组织上下文，避免目标仓页面显示成个人空间。
     if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
     if (typeof G.app.nav === 'function') G.app.nav('tasks', issueNumber)
-    if (typeof G.app._updateTbOrgName === 'function') G.app._updateTbOrgName()
     return
   }
   if (typeof G.selectRepo === 'function') {
     G.selectRepo(fullName, parts[0], parts[1], repoKey)
     if (G.app && typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
-    if (G.app && typeof G.app._updateTbOrgName === 'function') G.app._updateTbOrgName()
   } else if (G.app && typeof G.app.switchRepo === 'function') {
     G.app.switchRepo(repoKey)
   }
