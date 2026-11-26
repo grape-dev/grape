@@ -37,7 +37,7 @@
    - `_install_release_guard_metrics(registry)`，与 comment/org/db-lock 指标同批注册。
 
 5. `src/domains/runtime/migrations/release_guard_audit_table.py`（新增）+
-   `src/api/db_setup.py` 注册 `202611260001`
+   `src/api/db_setup.py` 注册 `202611260003`（base(weekly-13) 已占 202611260001/002）
    - 幂等建表 + 3 个索引 + post_check（表与索引都在位才盖章）；`domains=("runtime",)`。
 
 6. `configs/table_ownership.json`

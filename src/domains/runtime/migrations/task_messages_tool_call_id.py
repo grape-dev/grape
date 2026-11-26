@@ -1,4 +1,4 @@
-"""task_messages.tool_call_id 补列（登记式迁移 202611260002，Issue #3819）。
+"""task_messages.tool_call_id 补列（登记式迁移 202611260004，Issue #3819）。
 
 背景
 ----
@@ -31,7 +31,7 @@ TABLE = "task_messages"
 COLUMN = "tool_call_id"
 COLUMN_DDL = "VARCHAR(128) DEFAULT ''"  # 与 schema_ddl._TASK_MESSAGES_DDL 逐字一致
 
-MIGRATION_VERSION = "202611260002"
+MIGRATION_VERSION = "202611260004"
 MIGRATION_NAME = "issue3819-task-messages-tool-call-id"
 
 

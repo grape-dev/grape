@@ -1,4 +1,4 @@
-"""建 `grape_release_guard_cross_issue_audit` 到 runtime 域库（迁移 202611260001）。
+"""建 `grape_release_guard_cross_issue_audit` 到 runtime 域库（迁移 202611260003）。
 
 背景（Issue #4446）：发布前一致性断言的 `allow_cross_issue` 开关此前是死代码——请求体
 没有字段、7 个调用点全部不传，父子/关联单的协同写入只能恒 409。开关打通后，跨单写入
@@ -8,7 +8,8 @@
 归属：审计表归 runtime（写路径 `src/domains/runtime/vcs/release_guard.py` 同域读写），
 `domains=("runtime",)` 只有 runtime 角色的进程会跑这条。
 
-版本号：202611260001 —— 已发布基线 max_version 为 202611250013，本号未被占用。
+版本号：202611260003 —— base(weekly-13) 已占用 202611260001（org 场景 vod 节点补建）
+与 202611260002（官方 org 场景模板刷新），本号顺延未占用。
 """
 from __future__ import annotations
 
@@ -63,9 +64,9 @@ def ensure_release_guard_audit_table() -> None:
             try:
                 c.execute(idx)
             except Exception as exc:  # noqa: BLE001 - 索引名冲突等不影响建表
-                log.warning(f"202611260001 建索引跳过: {exc}")
+                log.warning(f"202611260003 建索引跳过: {exc}")
         db.commit()
-    log.info(f"202611260001 {_TABLE} 已在 owner 域（runtime）就位")
+    log.info(f"202611260003 {_TABLE} 已在 owner 域（runtime）就位")
 
 
 def _postcheck_release_guard_audit(conn=None) -> list:
@@ -79,25 +80,25 @@ def _postcheck_release_guard_audit(conn=None) -> list:
     rows = cur.execute(f"PRAGMA table_info({_TABLE})").fetchall()
     if not rows:
         raise RuntimeError(
-            f"202611260001 post_check 未收敛：{_TABLE} 表不存在"
+            f"202611260003 post_check 未收敛：{_TABLE} 表不存在"
             "（不盖章，下次启动重试）")
     existing = {r[1] for r in rows}
     missing_cols = [c for c in _COLUMNS if c not in existing]
     if missing_cols:
         raise RuntimeError(
-            f"202611260001 post_check 未收敛：{_TABLE} 缺列 {missing_cols}")
+            f"202611260003 post_check 未收敛：{_TABLE} 缺列 {missing_cols}")
     existing_idx = {r[1] for r in cur.execute(f"PRAGMA index_list({_TABLE})").fetchall()}
     missing = [name for name in INDEX_NAMES if name not in existing_idx]
     if missing:
         raise RuntimeError(
-            f"202611260001 post_check 未收敛：{_TABLE} 缺索引 {missing}"
+            f"202611260003 post_check 未收敛：{_TABLE} 缺索引 {missing}"
             "（不盖章，下次启动重试）")
-    log.info(f"202611260001 post_check 通过：{_TABLE} 表与 3 索引在位")
+    log.info(f"202611260003 post_check 通过：{_TABLE} 表与 3 索引在位")
     return list(INDEX_NAMES)
 
 
 MIGRATION = {
-    "version": "202611260001",
+    "version": "202611260003",
     "name": "ensure-release-guard-cross-issue-audit",
     "kind": "safe",
     "fn": ensure_release_guard_audit_table,

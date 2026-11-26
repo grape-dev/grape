@@ -30,7 +30,7 @@
 ## T4 审计表迁移
 
 - [x] `src/domains/runtime/migrations/release_guard_audit_table.py`：幂等 DDL + 3 索引 +
-      post_check；`db_setup.register_migration("202611260001", domains=("runtime",))`。
+      post_check；`db_setup.register_migration("202611260003", domains=("runtime",))`（base 已占 001/002，顺延续取 003）。
 - [x] `configs/table_ownership.json` 登记归属 runtime。
 - 验证：`pytest tests/api/test_migration_track_guard.py tests/api/test_table_ownership.py
   tests/kernel/test_check_destructive_ddl.py` → 50 passed。

@@ -43,7 +43,7 @@ MAX_ROWS = 500
 MAX_BYTES = 262_144
 MAX_ENTRY_BYTES = 8 * 1024
 
-MIGRATION_VERSION = "202611250014"
+MIGRATION_VERSION = "202611250016"
 MIGRATION_NAME = "issue4366-event-agent-logs-append-only"
 
 #: 本次迁移开始时的 events.seq 水位（QA Critical-1）。
