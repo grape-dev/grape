@@ -83,8 +83,8 @@
               <AGButton size="sm" variant="plain" @click="openRepoMapSummary">
                 {{ t('detail.repo_map_summary_view') }}
               </AGButton>
-              <AGButton size="sm" variant="plain" :disabled="mapBusy" @click="analyzeAllMap">
-                {{ mapBusy ? t('detail.repo_map_analyzing') : t('detail.repo_map_generate') }}
+              <AGButton size="sm" variant="plain" :disabled="mapRunning" @click="analyzeAllMap">
+                {{ mapRunning ? t('detail.repo_map_analyzing') : t('detail.repo_map_generate') }}
               </AGButton>
             </div>
           </div>
@@ -202,7 +202,7 @@
                     <AGButton
                       size="sm"
                       variant="plain"
-                      :disabled="mapBusy || (repoMapItem(repo) || {}).status === 'analyzing'"
+                      :disabled="mapRunning"
                       @click="analyzeOneMap(repoMapItem(repo) || { repo_key: repo.repo_key })"
                     >
                       {{
@@ -858,6 +858,16 @@ const repos = ref([])
 const repoMap = ref([])
 const repoMapSummary = ref({ total: 0, ready: 0, coverage: 0 })
 const mapBusy = ref(false)
+// 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
+// （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
+const mapRunning = computed(
+  () =>
+    mapBusy.value ||
+    repoMap.value.some((x) => {
+      const st = repoMapStatus(x)
+      return st === 'queued' || st === 'analyzing'
+    })
+)
 const showBindProvider = ref(false)
 const bindProviderTarget = ref('')
 const authProviders = ref([])
@@ -1103,16 +1113,20 @@ function repoName(repo) {
     String((repo && (repo.full_name || '')) || '').split('/')[1] ||
     String((repo && repo.repo_key) || '')
 }
+function repoMapStatus(item) {
+  const ai = String((item && item.ai_status) || '')
+  const aiToMap = { queued: 'queued', running: 'analyzing', succeeded: 'ready', failed: 'failed' }
+  return aiToMap[ai] || String((item && item.status) || 'none')
+}
 function repoMapItem(repo) {
   const key = String((repo && repo.repo_key) || '')
   const item = repoMap.value.find((x) => x.repo_key === key) || null
   if (!item) return null
   // AI 台账优先：链接/生成地图现在都走 AI，地图 status 可能仍是上一次的 ready。
   const ai = String(item.ai_status || '')
-  const aiToMap = { queued: 'queued', running: 'analyzing', succeeded: 'ready', failed: 'failed' }
   return {
     ...item,
-    status: aiToMap[ai] || item.status,
+    status: repoMapStatus(item),
     error: ai === 'failed' ? (item.ai_error || item.error) : item.error,
     analyzed_at: item.ai_analyzed_at || item.analyzed_at,
   }
@@ -1396,6 +1410,13 @@ function loadDetail(id) {
       var mapData = results[3] || {}
       repoMap.value = mapData.repos || []
       repoMapSummary.value = mapData.summary || { total: 0, ready: 0, coverage: 0 }
+      // 进入页面时若已有仓库在排队/分析中，按钮立即置灰并继续轮询。
+      if (repoMap.value.some(function (x) {
+        var st = repoMapStatus(x)
+        return st === 'queued' || st === 'analyzing'
+      })) {
+        _startMapPoll()
+      }
       var list = (results[2] && results[2].repos) || []
       list.sort(function (a, b) {
         var ao = a.is_org_repo ? 0 : 1
@@ -1426,14 +1447,7 @@ function mapStatusLabel(status) {
   return label === 'organizations.' + key ? status || 'none' : label
 }
 function summaryRepoStatus(item) {
-  var raw = String((item && item.ai_status) || '')
-  var mapped = {
-    queued: 'queued',
-    running: 'analyzing',
-    succeeded: 'ready',
-    failed: 'failed',
-  }
-  return mapped[raw] || String((item && item.status) || 'none')
+  return repoMapStatus(item)
 }
 function summaryCoreNames(item) {
   return (item?.core_functions || [])
@@ -1615,7 +1629,8 @@ function _startMapPoll() {
   _mapPollTimer = setInterval(function () {
     loadRepoMap().then(function () {
       var pending = repoMap.value.some(function (x) {
-        return x.status === 'analyzing' || x.status === 'queued'
+        var st = repoMapStatus(x)
+        return st === 'analyzing' || st === 'queued'
       })
       var elapsed = Date.now() - started
       if (!pending && elapsed > 4000) {
@@ -1630,7 +1645,7 @@ function _startMapPoll() {
   }, 2000)
 }
 function analyzeAllMap() {
-  if (!detailId.value || mapBusy.value) return
+  if (!detailId.value || mapRunning.value) return
   mapBusy.value = true
   G.API.post('/orgs/' + detailId.value + '/repo-analysis/run', { mode: 'all' })
     .then(function (d) {
@@ -1664,7 +1679,7 @@ function analyzeAllMap() {
     })
 }
 function analyzeOneMap(item) {
-  if (!detailId.value || !item || !item.repo_key) return
+  if (!detailId.value || !item || !item.repo_key || mapRunning.value) return
   mapBusy.value = true
   G.API.post('/orgs/' + detailId.value + '/repo-analysis/run', {
     mode: 'single',
