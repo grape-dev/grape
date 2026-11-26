@@ -426,6 +426,17 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_4246_unhosted_repo_parity.py
 
+      - name: "OAuth auto-create whitelist + guard regression (issue #4468)"
+        # 复审 Required：本单 15 例新增回归（helper 12 + route 守卫 3）此前只在本地跑过
+        # ——`make lint` 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是
+        # 「白名单命中即放行首次自动建号 / 未命中、开关关闭、空登录名、查询异常仍走注册
+        # 策略」这组不变量被改坏都不会变红（与 #4354/#4246 同一复审判据）。route 那条尤其
+        # 必须跑：把接线退回 check_oauth_signup_allowed 时 helper 单测仍然全绿，只有它会红。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue4468_oauth_auto_create_whitelist.py \
+                            tests/mgmt/test_issue4468_oauth_auto_create_route.py
+
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
   # ?. / ?? / ??= / ||= / &&=」只是配置层的自说自话（本 job 是本单验收项「门禁接入
@@ -483,3 +494,9 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_qa_delivery_env_contract.py \
                             tests/test_import_symbol_integrity.py
+      - name: "Login signup_closed prompt regression (issue #4468)"
+        # 同一复审判据：新 JS 用例此前未登记，本 job 的 node 只跑过 #4338 的 browser_check。
+        # 该用例守「signup_closed 走说明弹窗而不是 6s toast」「不给内测申请入口（白名单未
+        # 启用时批准不生效）」「zh/en 文案不再把成因说成域名白名单」「其它错误码仍走 toast」，
+        # 删掉 _handleOAuthErrorParam 里的路由分支即红（源码切片跑真实分支，不靠字符串比对）。
+        run: node tests/js/test_issue4468_signup_closed_prompt.js
