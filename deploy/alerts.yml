@@ -272,6 +272,11 @@ groups:
       # 现场：grape-dev/grape 1h 148 条 `Webhook rejected: token mismatch`（占该仓投递 42%），
       # 24h 1,751 条；现象只存在于日志 → 无指标、无告警，靠人翻 Loki。
       # 语义：窗口内出现任何拒绝即告警（拒绝本身不应该是常态），按 provider/reason 分派。
+      # 与基线 #3750 `GrapeWebhookTokenMismatch`（同文件下方）分工：本规则是 provider+reason
+      # 维度的「第一响应」（任何 reason、任何量级都报，含现场 2.5/min 的陈旧 hook 风暴）；
+      # #3750 规则是 repo 维度的量级升级（单仓 >10/min 才报，用于区分「某个仓在疯投」）。
+      # 同一次 403 被两个**独立**计数器各记一次是有意的：粒度不同（provider vs repo）、
+      # 响应不同，不能合并成一条（合并后 provider 维度丢失或 repo label 基数膨胀）。
       # 命名不限定 token：expr 覆盖全部 reason，值班按 `reason` label 分派
       # （token_mismatch / signature_mismatch / missing_credentials / unmanaged）。
       # 排查：`grape_webhook_rejected_total` 与日志
@@ -607,6 +612,8 @@ groups:
       # 定位：grape-webhook 日志 `Webhook rejected: token mismatch for repo=... event=...
       # token_fp=sha256:xxx expected_fp=sha256:yyy reason=mismatch ip=...`，或按 (ip, token_fp)
       # 反查 obs_webhook_rejects；处置：核查 GitCode 仓库 webhook 列表，删除/统一旧 secret。
+      # 与 #3906 `GrapeWebhookRejected` 分工：本条是单仓量级升级（repo 维度 >10/min），
+      # 后者是 provider+reason 维度第一响应（任何量级）；两者对同一次 403 各自计数，不互相取代。
       - alert: GrapeWebhookTokenMismatch
         expr: sum by (repo) (increase(grape_webhook_token_mismatch_total[1m])) > 10
         for: 5m

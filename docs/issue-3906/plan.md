@@ -42,22 +42,35 @@
 - `reason` 限枚举：`token_mismatch` / `signature_mismatch` / `missing_credentials` / `unmanaged` / `other`；
   **repo 不进 label**（单仓基数会随仓库数线性膨胀），repo 只在日志里。
 - `install(registry)` 按 registry 幂等；未安装（worker 包无 prometheus_client / 未开 `METRICS_ADDR`）
-  时 `record_*` 是 no-op；record 对所有已注册收集器同步计数（测试各自 new registry）。
+  时 `record_*` 是 no-op；`install` 自身也把 `ImportError`（进程不带 prometheus_client）与
+  `ValueError`（同一 registry 重名）一并降级为 `False`——`observability/__init__.py` 顶层就调
+  `install()`，漏捕会把 ModuleNotFoundError 打到进程启动期。record 对所有已注册收集器同步计数
+  （测试各自 new registry）。
 - 注册点：`src/domains/insight/observability/__init__.py`（CollectorRegistry 归 insight 域持有，kernel 不 import domains）。
 
 打点位置（三入口一致：解析出 repo 后记投递，每个拒绝分支记一次）：
 
 | 入口 | 投递 | 拒绝 reason |
 |---|---|---|
-| `gitcode_webhook` | ✔ | `unmanaged` / `token_mismatch` |
+| `gitcode_webhook` | ✔ | `unmanaged` / `missing_credentials`（token 为空）/ `token_mismatch` |
 | `_process_github_webhook` | ✔ | `unmanaged` / `missing_credentials` / `signature_mismatch` / `token_mismatch` |
 | `generic_vcs_webhook` | ✔ | `unmanaged` / `missing_credentials`（方言 `missing*`）/ 由卡 `webhook_verify` 决定：`token_compare` → `token_mismatch`，`hmac` → `signature_mismatch` |
 
 ## 3. 告警：`deploy/alerts.yml`（grape-business 组）
 
 - `GrapeWebhookRejected`：`increase(grape_webhook_rejected_total[10m]) > 0`（by provider,reason），`for: 5m`。
-  拒绝不该是常态，出现即报；reason 直接给出分派依据。（原先叫 `GrapeWebhookTokenMismatch`，
-  但 expr 覆盖全部 reason，名字误导值班分派 → 改名。）
+  拒绝不该是常态，出现即报；reason 直接给出分派依据。命名不限定 token——expr 覆盖全部
+  reason，叫 `GrapeWebhookTokenMismatch` 会让值班误判「只与 token 有关」。
+- **与基线 `GrapeWebhookTokenMismatch`（#3750，`alerts.yml` 下方 grape-business 组）的分工**：
+  基线合入后同文件已存在 #3750 的同名规则（`sum by (repo)(increase(grape_webhook_token_mismatch_total[1m])) > 10`），
+  本单**没有**改它的名（改名叙述只指本单新增规则的早期草稿名）。两条并行且互补：
+  - `GrapeWebhookRejected`：provider+reason 维度**第一响应**，任何 reason、任何量级都报——
+    现场 148 拒绝/h ≈ 2.5/min，不会触发 #3750 的 >10/min 阈值，靠本条才能被发现；
+  - `GrapeWebhookTokenMismatch`：repo 维度**量级升级**，单仓 >10/min 持续 5 分钟才报，
+    用于区分「某个仓在疯投」并直接给出仓名。
+  同一次 403 被两个独立计数器各记一次是有意的（`grape_webhook_rejected_total` 与
+  `grape_webhook_token_mismatch_total`）：粒度不同、响应不同；合并会让 provider 维度丢失
+  或把 repo 放进 label 导致基数膨胀。
 - `GrapeWebhookRejectRatioHigh`：15 分钟窗口内「拒绝条数 / 投递条数」> 0.05（by provider），`for: 15m`：
   ```
   sum by (provider) (increase(grape_webhook_rejected_total[15m]))

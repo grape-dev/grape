@@ -8,6 +8,7 @@
 | 4 | 文档可执行 | `docs/issue-3906/{spec,plan,task}.md`、`webhook-token-rotation.md` | `docs(#3906)` |
 | 5 | 用例 | `tests/runtime/test_issue_3906_webhook_reject_observability.py` | `test(#3906)` |
 | 6 | 复审 Required/Optional 收口 | 比率规则改计数口径 + 闸门、`_verify_reject_reason` 卡分派、`lint.yml` 接入 CI、`_webhook_config` 单次读、hook id 控制字符过滤、`_as_int` 脏值容错、测试快照恢复 | `fix(#3906)` |
+| 7 | 复审第二轮（变基后）收口 | `tests/runtime/test_issue_3750_webhook_reject_ledger.py` mock 目标随读链迁移到 `_webhook_config`（变基丢失后重做）、gitcode 入口空 token 记 `missing_credentials`、`webhook_metrics.install` 兜 `ImportError`、告警分工叙述 | `fix(#3906)` |
 
 验收钩子：`python3 -m pytest tests/runtime/test_issue_3906_webhook_reject_observability.py -q` 全绿；
 `make lint` 与 `python3 scripts/check-arch.py` PASS；`deploy/alerts.yml` 可被 `yaml.safe_load` 解析。
