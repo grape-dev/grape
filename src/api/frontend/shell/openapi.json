@@ -16947,6 +16947,88 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/scenes/{scene_id}/nodes/{node_id}/skill": {
+      "patch": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Set one scene node's skill",
+        "description": "Replaces the skill bound to a single node and leaves every other node untouched. Validates the skill exists/is active, that a repo-scoped scene does not reference a user-scoped skill, then reads the scene back and returns the node. Use this instead of re-submitting the whole scene for a one-skill change.",
+        "operationId": "scenes_node_skill_set",
+        "parameters": [
+          {
+            "name": "scene_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scene Id"
+            }
+          },
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneNodeSkillBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/scenes/{scene_id}/advanced-options": {
       "get": {
         "tags": [
@@ -31618,6 +31700,11 @@
             "type": "array",
             "title": "Linked Repos",
             "default": []
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "default": ""
           }
         },
         "type": "object",
@@ -34259,6 +34346,30 @@
         ],
         "title": "SceneNodeInput"
       },
+      "SceneNodeSkillBody": {
+        "properties": {
+          "skill_id": {
+            "type": "integer",
+            "title": "Skill Id"
+          },
+          "skill": {
+            "type": "string",
+            "title": "Skill",
+            "default": ""
+          },
+          "strict": {
+            "type": "boolean",
+            "title": "Strict",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "skill_id"
+        ],
+        "title": "SceneNodeSkillBody",
+        "description": "节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"
+      },
       "SceneRecommendConfigBody": {
         "properties": {
           "fallback_scene": {
@@ -35932,7 +36043,8 @@
     "added": [
       "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}",
       "/api/issues/{issue_id}/pipeline/trigger",
-      "/api/repos/{owner}/{repo}/default-scene"
+      "/api/repos/{owner}/{repo}/default-scene",
+      "/api/scenes/{scene_id}/nodes/{node_id}/skill"
     ],
     "removed": [],
     "deprecated": [
@@ -35940,7 +36052,7 @@
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 399,
+  "x-endpoint-count": 400,
   "x-groups": [
     "a2a",
     "agents",
@@ -35975,6 +36087,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "393971085",
-  "x-generated-at": "2026-11-26T09:27:11.102313+00:00"
+  "x-source-commit": "95ad3ab05",
+  "x-generated-at": "2026-11-26T12:50:43.772140+00:00"
 }
