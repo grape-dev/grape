@@ -1424,6 +1424,10 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         agent_type=old.get("agent_type") or "",
         skill=old.get("skill") or "",
         skill_id=old.get("skill_id") or 0,
+        # Issue #4040：重派沿用旧任务的按名解析口径（场景任务 False 不得在重派时
+        # 退回默认 True 重新绑定同名个人技能）。
+        allow_user=bool(int(old.get("skill_allow_user")
+                            if old.get("skill_allow_user") is not None else 1)),
         prompt=old.get("prompt") or "",
         cwd=cwd,
         runtime_session_id=old.get("runtime_session_id") or "",

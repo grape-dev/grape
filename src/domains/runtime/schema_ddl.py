@@ -321,6 +321,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     repo_key          TEXT DEFAULT '',
     agent_type        TEXT DEFAULT '',
     skill             TEXT DEFAULT '',
+    skill_allow_user  INTEGER NOT NULL DEFAULT 1,  -- Issue #4040：按名解析是否允许 user 档（0=场景/自动化只认 repo→official）
     prompt            MEDIUMTEXT NOT NULL,
     cwd               TEXT DEFAULT '',
     runtime_session_id TEXT DEFAULT '',

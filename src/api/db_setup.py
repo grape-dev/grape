@@ -12630,6 +12630,25 @@ register_migration(
     domains=("mgmt",),
     post_check=_post_scene_skill_pending_repair,
 )
+
+# ===== Issue #4040：agent_tasks.skill_allow_user 补列 =====
+# 入队时的 allow_user 口径必须随任务落库：claim 物化（_attach_skill_obs /
+# runtime_task_skill_zip）与物化门禁只能从任务行判断是否允许 user 档；缺列时
+# 默认按 True 重新解析会命中同名个人技能，抵消场景禁个人档主目标。
+# 归属 agent_tasks owner=runtime，故 domains=("runtime",)；新库由
+# runtime/schema_ddl 直接带列，存量库靠本条幂等补列（kind=safe + post_check）。
+from src.domains.runtime.migrations.skill_allow_user_column import (
+    add_skill_allow_user_column as _fn_add_skill_allow_user_column,
+    verify_skill_allow_user_column as _post_skill_allow_user_column,
+)
+register_migration(
+    version="202611260016",
+    name="issue4040-agent-tasks-skill-allow-user",
+    kind="safe",
+    fn=_fn_add_skill_allow_user_column,
+    domains=("runtime",),
+    post_check=_post_skill_allow_user_column,
+)
 # ===== external_identities 关系补齐（Issue #3897 B 组）=====
 from src.domains.mgmt.migrations.external_identities_relation import (
     ensure_identity_relation as _fn_external_identities_relation,

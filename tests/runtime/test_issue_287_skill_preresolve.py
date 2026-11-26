@@ -181,3 +181,94 @@ class TestAutopilotSkillPreResolve:
                 db.cursor().execute("DELETE FROM skill WHERE skill_name=?", (sname,))
                 db.commit()
             _cleanup(uname)
+
+class TestClaimSkillMaterializationScope:
+    """Issue #4040: claim 物化/zip 必须沿用任务持久化的 allow_user 口径。"""
+
+    @staticmethod
+    def _ensure_skill_allow_user_column():
+        from src.domains.runtime.engine import service as _svc
+        from src.domains.runtime.migrations.skill_allow_user_column import (
+            add_skill_allow_user_column,
+        )
+
+        add_skill_allow_user_column()
+        _svc._TABLE_COLS_CACHE.clear()
+
+    def test_claim_and_zip_do_not_hit_user_scope(self):
+        """端到端：agent_tasks.skill_id==0 且 claim skill_key/zip 不命中 user 档。"""
+        self._ensure_skill_allow_user_column()
+        u, uname = _mk_user()
+        sname = f"claim4040_{uuid.uuid4().hex[:6]}"
+        user_key = f"user/{u['id']}/{sname}.zip"
+        repo_key = "gitcode:org/test287"
+        task_id = None
+        sid_u = None
+        try:
+            sid_u = _mk_user_skill(u["id"], sname)
+            with db_lock:
+                db.cursor().execute(
+                    "UPDATE skill SET file_path=? WHERE id=?", (user_key, sid_u))
+                db.commit()
+
+            from src.domains.runtime.engine import service as svc
+            task_id = svc.enqueue_task(
+                agent_session_id="sess-4040-claim", runtime_id=1, prompt="p",
+                event_type="autopilot_event", account="org/test287",
+                user_id=u["id"], repo_key=repo_key, agent_type="",
+                skill=sname, skill_id=0, allow_user=False)
+            assert task_id, "入队应成功"
+            task = svc.get_task(task_id)
+            assert task, "任务行应可读"
+            assert int(task.get("skill_id") or 0) == 0, (
+                "场景/自动化任务行不得因按名回退写回个人档 id")
+            assert task.get("skill_allow_user") is not None, (
+                "allow_user 口径必须随任务持久化")
+            assert int(task.get("skill_allow_user") or 0) == 0, (
+                "任务行必须记录 allow_user=False 口径")
+
+            from src.domains.runtime.routes import runtime as runtime_mod
+
+            class _FakeStorage:
+                def temporary_url(self, key, expires=0):
+                    return f"url:{key}"
+
+            with patch("src.domains.runtime.storage.get_storage",
+                       return_value=_FakeStorage()):
+                runtime_mod._attach_skill_obs(task)
+            assert "skill_key" not in task, (
+                "claim 物化不得命中同名 user 档，"
+                f"got skill_key={task.get('skill_key')!r}")
+
+            captured = {}
+
+            def _fake_zip(key):
+                captured["key"] = key
+                return b"zip"
+
+            with patch.object(svc, "get_task", return_value=task), \
+                    patch("src.domains.runtime.storage.get_skill_zip_bytes",
+                          side_effect=_fake_zip), \
+                    pytest.raises(Exception) as ei:
+                runtime_mod.runtime_task_skill_zip(task_id, credential_id=1)
+            assert getattr(ei.value, "status_code", None) == 404, (
+                "无 repo/official 同名技能时 zip 应 404，而不是命中 user 档")
+            assert captured.get("key") != user_key, (
+                f"skill-zip 不得命中 user 档，got {captured.get('key')!r}")
+
+            # 对照：显式 allow_user=True（历史 chat 口径）仍命中个人档，证明用例有效。
+            task_allow = dict(task)
+            task_allow["skill_allow_user"] = 1
+            with patch("src.domains.runtime.storage.get_storage",
+                       return_value=_FakeStorage()):
+                runtime_mod._attach_skill_obs(task_allow)
+            assert task_allow.get("skill_key") == user_key
+        finally:
+            with db_lock:
+                if task_id:
+                    db.cursor().execute(
+                        "DELETE FROM agent_tasks WHERE id=?", (task_id,))
+                if sid_u:
+                    db.cursor().execute("DELETE FROM skill WHERE id=?", (sid_u,))
+                db.commit()
+            _cleanup(uname)

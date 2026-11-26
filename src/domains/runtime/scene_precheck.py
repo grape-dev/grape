@@ -207,7 +207,9 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
         return False
     try:
         from src.domains.mgmt.public import resolve_skill_id  # 跨域走 owner public
-        if resolve_skill_id(skill_name, repo_key=repo_key, user_id=user_id or ""):
+        # Issue #4040：场景节点按名解析只认 repo→official，与派发/门禁同口径。
+        if resolve_skill_id(skill_name, repo_key=repo_key, user_id=user_id or "",
+                            allow_user=False):
             return True
     except Exception as e:
         log.warning(f"scene_precheck: resolve_skill_id failed (fail-open): {e}")
@@ -218,7 +220,8 @@ def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
     try:
         from src.domains.runtime.engine.service import verify_skill_materializable
         ok, _reason, _sid = verify_skill_materializable(
-            skill_name, skill_id=skill_id, repo_key=repo_key, user_id=user_id or "")
+            skill_name, skill_id=skill_id, repo_key=repo_key, user_id=user_id or "",
+            allow_user=False)
         return bool(ok)
     except Exception as e:
         log.warning(f"scene_precheck: verify_skill_materializable failed (fail-open): {e}")

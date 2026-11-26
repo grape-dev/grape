@@ -1223,6 +1223,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             id=task_id, agent_session_id=agent_session_id, runtime_id=engine_id,
             event_seq=seq, issue_id=issue_id, repo_key=repo_key or "",
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
+            skill_allow_user=0,
             prompt="", cwd="", runtime_session_id="", event_type="",
             user_id=(_dispatch_uid or 0),  # Issue #21 第 2 步：on 模式写派发人 id，其它模式仍 0
             account=(_dispatch_acct if _dispatch_uid else ""),
@@ -1424,6 +1425,7 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             id=task_id, agent_session_id=agent_session_id, runtime_id=runtime_id,
             event_seq=seq, issue_id=issue_id, repo_key=repo_key or "",
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
+            skill_allow_user=0,
             prompt=prompt, cwd=cwd, runtime_session_id="",
             event_type=evt.get("type", "") or "",
             account=_resolved_account, user_id=0,
@@ -5570,8 +5572,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # 不静默降级；技能未配置（推荐模式/无 skill）不阻断，official 内置包兜底放行。
     if skill_name:
         from src.domains.runtime.engine.service import verify_skill_materializable
+        # Issue #4040：场景管线门禁与派发同口径——按名只认 repo→official，
+        # 同名个人技能不得被物化门禁放行（allow_user=False）。
         _gate_ok, _gate_reason, _gate_sid = verify_skill_materializable(
-            skill_name, skill_id=skill_id or 0, repo_key=repo_key, user_id=user_id)
+            skill_name, skill_id=skill_id or 0, repo_key=repo_key, user_id=user_id,
+            allow_user=False)
         if not _gate_ok:
             log.warning(f"Pipeline skill gate BLOCKED seq={seq} agent={agent_type} "
                         f"skill={skill_name} sid={_gate_sid}: {_gate_reason}")
@@ -5773,6 +5778,9 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             # 此前此处漏传，scene/auto/directed/scene_missing 全部落成空串（降级判定
             # 只能按 scene 保守处理，运营无法按来源筛选）。
             pool_engine_source=pool_engine_source or "",
+            # Issue #4040：场景管线按名解析禁个人档；口径随任务落
+            # agent_tasks.skill_allow_user，claim 物化/zip 必须沿用同一口径。
+            allow_user=False,
         )
     except Exception as e:
         log.warning(f"Pipeline enqueue: enqueue_task failed for seq={seq}: {e}")

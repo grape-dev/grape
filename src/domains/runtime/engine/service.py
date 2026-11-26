@@ -694,7 +694,7 @@ def runtime_execution_kind(runtime_id: int) -> str:
 
 _TASK_COLUMNS = (
     "id, agent_session_id, runtime_id, event_seq, issue_id, repo_key, agent_type, skill, "
-    "skill_id, "
+    "skill_id, skill_allow_user, "
     "prompt, cwd, runtime_session_id, event_type, account, user_id, repo_gitcode_token, "
     "user_gitcode_token, "
     "env_extra, skill_files, server_url, issue_session_id, project_info_files, project_info_meta, "
@@ -1206,6 +1206,25 @@ def _table_columns(table: str) -> set:
 
 def _row_to_dict(row):
     return dict(zip(_TASK_COLUMNS_LIST, row))
+
+
+def task_skill_allow_user(task: dict | None) -> bool:
+    """任务持久化的「按名解析是否允许 user 档」口径（Issue #4040）。
+
+    入队时 ``enqueue_task(allow_user=...)`` 落 ``agent_tasks.skill_allow_user``；
+    claim 物化/zip/物化门禁必须沿用同一口径，否则场景任务（False）在 claim
+    阶段按默认 True 重新命中同名个人技能，抵消禁个人档的主目标。
+    历史任务/老库缺列 → True（保持 #367 的 user→repo→official 行为）。
+    """
+    if not task:
+        return True
+    val = task.get("skill_allow_user")
+    if val is None:
+        return True
+    try:
+        return int(val) != 0
+    except (TypeError, ValueError):
+        return str(val).strip().lower() not in ("", "0", "false", "none")
 
 
 def _pack_skill_dir(skill_name, skill_path):
@@ -1768,7 +1787,8 @@ def _obs_gate_failure_reason(skill: str, sid: int, kind: str,
 
 
 def verify_skill_materializable(skill: str, skill_id: int = 0, repo_key: str = "",
-                                user_id: str | int = "") -> tuple:
+                                user_id: str | int = "",
+                                allow_user: bool = True) -> tuple:
     """Issue #630：技能物化完整性校验（Pipeline enqueue 前门禁）。
 
     校验「配置了技能」时是否存在可完整物化的内容源（SKILL.md + references）：
@@ -1791,7 +1811,10 @@ def verify_skill_materializable(skill: str, skill_id: int = 0, repo_key: str = "
     sid = int(skill_id or 0)
     if not sid:
         try:
-            sid = int(resolve_skill_id(skill, repo_key=repo_key, user_id=user_id) or 0)
+            # Issue #4040：场景/自动化门禁沿用入队口径（allow_user=False 只认
+            # repo→official），避免同名个人技能被物化门禁放行。
+            sid = int(resolve_skill_id(skill, repo_key=repo_key, user_id=user_id,
+                                       allow_user=allow_user) or 0)
         except Exception:
             sid = 0
     if sid:
@@ -2268,6 +2291,8 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 "agent_type": agent_type or "", "skill": skill or "",
                 # Issue #3914 B：解析出的权威 id 优先落列（PR 订阅等调用方传 0 时不再恒 0）
                 "skill_id": _resolved_skill_id or (skill_id or 0),
+                # Issue #4040：按名解析口径随任务持久化，claim/zip 沿用同一口径
+                "skill_allow_user": 1 if allow_user else 0,
                 "prompt": prompt, "cwd": cwd or "", "runtime_session_id": runtime_session_id or "",
                 "event_type": event_type or "", "account": account or "", "user_id": user_id or 0,
                 "repo_gitcode_token": repo_gitcode_token or "", "user_gitcode_token": user_gitcode_token or "",
