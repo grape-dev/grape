@@ -192,8 +192,9 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
   // 只切换仓库上下文，不触发 nav（用于「跳到目标仓的某个需求详情」：
   // 由调用方紧接着 nav('tasks', issue)，保证 history 只多一条，浏览器返回
   // 能回到来源需求，而不是先卡在目标仓 Dashboard）。
-  function _applyRepoState(repo) {
+  function _applyRepoState(repo, opts) {
     if (!repo || !repo.fullName) return null;
+    const _keepOrg = !!(opts && opts.keepOrgContext);
     // 平台前缀归一：调用方可能把 repo_key（"gitee:owner/repo"）直接当 full_name 传进来。
     // 前缀一旦落进 currentRepo，顶栏「当前项目」和仓库级接口的 owner 段都会带前缀，
     // 所以在这里（唯一的只改上下文入口）统一剥掉，而不是靠各调用方自己记得剥。
@@ -212,7 +213,11 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     if (repo.isOrgRepo !== undefined) state.isOrgRepo = !!repo.isOrgRepo;
     if (repo.orgId !== undefined) state.orgId = repo.orgId;
     sessionStorage.setItem('currentRepo', JSON.stringify(state));
-    if (state.orgId) localStorage.setItem('current_org_id', state.orgId);
+    // 历史回放（浏览器后退）只恢复仓库，不反向改写用户当前选择的组织：
+    // 否则从组织管理返回时会按旧 history.repo.orgId 掉回个人空间。
+    if (state.orgId && !(_keepOrg && localStorage.getItem('current_org_id'))) {
+      localStorage.setItem('current_org_id', state.orgId);
+    }
     _syncAppPath(state.owner, state.name);
     const sel = $('repoSelect');
     if (sel) sel.value = state.fullName;
@@ -221,8 +226,21 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     return state;
   }
 
+  // Issue #4260：技能详情必需 param。空值/undefined/null 三个哨兵字面量视为缺参，
+  // 用于 nav 守卫与 _pushHistory 半截 hash 收口；其余（含名称深链）原样透传。
+  function _isMissingSkillParam(param) {
+    return param === undefined || param === null || param === '' ||
+      param === 'undefined' || param === 'null';
+  }
+
   function _pushHistory(view, param) {
     if (_replaying) return;
+    // Issue #4260：skill 视图缺参不生成半截 #skill（刷新/复制链接会复现 undefined 请求），
+    // 从生成侧改写为 #skills。
+    if (view === 'skill' && _isMissingSkillParam(param)) {
+      view = 'skills';
+      param = null;
+    }
     const hash = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '');
     if (window.location.hash === hash) return; // 同一视图不重复入栈
     try {
@@ -364,7 +382,7 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     var label = I18N.t('app.repo.org_project') || '组织项目';
     if (!id) return '<span style="color:var(--t2);font-weight:500">' + label + '</span>';
     var safe = id.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    var title = I18N.t('organizations.demands.title') || '组织需求';
+    var title = I18N.t('organizations.workbench.demands.title') || '组织需求';
     return '<a href="javascript:void(0)" onclick="app._openOrgDemandCenter(\'' + safe + '\')" style="color:var(--a);font-weight:600;text-decoration:none" title="' + title + '">' + label + ' ↗</a>';
   }
 
@@ -616,11 +634,13 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
               if (h2.length <= 1) { nav('dash'); return; }
             }
             _restoreNavAfterLogin();
+            _resumeScenePollAfterLogin();
           });
         }, 400);
         return;
       }
       _restoreNavAfterLogin();
+      _resumeScenePollAfterLogin();
     });
   }
 
@@ -714,6 +734,9 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
     // Issue #600：离开/被踢时停掉流水线卡片轮询
     if (typeof stopPipePolling === 'function') stopPipePolling();
+    // Issue #3734：被踢时停掉需求看板轮询（此前只收口了 dashboard/pipe，tasks 仍在
+    // 每 30s 裸发 401 → 单日 2.8 万条噪声）；与 _refreshTimer/pipe 同一收口语义
+    if (typeof _stopScenePoll === 'function') _stopScenePoll();
     // 清除当前视图状态——退出/过期后重新登录时 _restoreNavAfterLogin 需要重新路由
     window._currentView = '';
     renderOAuthButtons();
@@ -724,6 +747,17 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
 function loadAgentTypes() {
   fetch('/api/agents/types').then(r => r.json()).then(d => {
     (d.types || []).forEach(t => { _AGENT_TYPES[t.agent_type] = t; });
+  }).catch(() => {});
+}
+
+// [P0b B6] 引擎元数据（/api/engines/meta，descriptor 派生）——前端不再硬编码
+// 引擎颜色表/名称判定（agents.js 徽标自此读 window._ENGINE_META/_ENGINE_DOT）。
+function loadEngineMeta() {
+  fetch('/api/engines/meta').then(r => r.json()).then(d => {
+    const metas = d.engines || [];
+    window._ENGINE_META = metas;
+    window._ENGINE_DOT = {};
+    metas.forEach(m => { window._ENGINE_DOT[m.canonical] = (m.display && m.display.dot_color) || ''; });
   }).catch(() => {});
 }
 
@@ -755,6 +789,7 @@ function loadAgentTypes() {
     window._currentView = '';
     $('pageContent').innerHTML = '<div class="loading">' + I18N.t('common.loading') + '</div>';
     loadAgentTypes();
+    loadEngineMeta();
     // 串行加载：loadProfile 获取 bindings → 根据绑定状态和 hash 路由决定渲染哪个页面
     loadProfile().then(() => {
       _bootRestore();
@@ -851,6 +886,13 @@ function loadAgentTypes() {
     } else {
       // 有绑定且无 hash/仓库/引导需求 → 停留当前视图（显式空分支：语义=无需路由）
     }
+  }
+
+  // Issue #3734：登录恢复后回启 tasks 看板轮询。登出/被踢只切 DOM、不一定卸载
+  // Vue 组件（onMounted 不会重跑），因此由 showApp 链路显式回启；startPoll 自带
+  // 清旧 timer，重复调用不会产生双定时器。
+  function _resumeScenePollAfterLogin() {
+    if (window._currentView === 'tasks' && typeof _startScenePoll === 'function') _startScenePoll();
   }
 
   // 仓库平台关系刷新（D109 对象模型）：PAT / OAuth 绑定后关系行是服务端写的，
@@ -961,6 +1003,24 @@ function loadAgentTypes() {
         });
       }, 500);
     });
+  }
+
+  // 从组织下拉的「管理」进入组织详情：先把组织上下文锁定为被管理的组织。
+  // 否则详情页只是导航参数，返回工作台/浏览器后退时可能沿用旧仓库或旧快照，
+  // 把 current_org_id 反向改回个人空间。
+  function _openOrgManagement(orgId) {
+    var id = String(orgId || '');
+    if (!id) return;
+    var prev = '';
+    try { prev = localStorage.getItem('current_org_id') || ''; } catch (e) {}
+    // 管理另一个组织时清掉旧组织的当前仓库，避免返回工作台后出现
+    // “B 组织上下文 + A 组织仓库”的错配；管理当前组织则保留当前仓库。
+    if (prev && prev !== id) {
+      try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
+    }
+    try { localStorage.setItem('current_org_id', id); } catch (e) {}
+    _updateTbOrgName();
+    nav('organizations', id);
   }
 
   // ===== 工作台右上角组织下拉菜单 =====
@@ -1117,7 +1177,7 @@ function loadAgentTypes() {
         var manage = '';
         if (!o.is_personal) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
-            + ' onclick="event.stopPropagation();app.nav(\'organizations\',\'' + _escOpt(o.id) + '\');document.getElementById(\'tbOrgMenu\').style.display=\'none\'"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');document.getElementById(\'tbOrgMenu\').style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
             + (I18N.t("common.manage") || "管理") + '</span>';
         }
@@ -1202,7 +1262,7 @@ function loadAgentTypes() {
         var manage = '';
         if (!o.is_personal) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
-            + ' onclick="event.stopPropagation();app.nav(\'organizations\',\'' + _escOpt(o.id) + '\');document.getElementById(\'lobbyOrgMenu\').style.display=\'none\'"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');document.getElementById(\'lobbyOrgMenu\').style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
             + (I18N.t("common.manage") || "管理") + '</span>';
         }
@@ -2489,6 +2549,15 @@ function loadAgentTypes() {
       _stopEventPoll();
     }
 
+    // Issue #4260：技能详情缺 id（空/undefined/null）时回退技能列表，绝不以字面量
+    // undefined 请求 /api/skills/by-id/undefined。守卫必须在任何取数之前 return；
+    // popstate 重放复用本分支，天然覆盖刷新/前进后退。
+    if (view === 'skill' && _isMissingSkillParam(param)) {
+      showToast(I18N.t('common.invalid_param') || '缺少或无效的技能 ID，已返回技能列表');
+      nav('skills');
+      return;
+    }
+
     // 技能详情返回：记录来源视图（pushHistory 之前 history.state 还是上一个视图）
     if (view === 'skill') {
       const _prev = window.history.state;
@@ -2817,7 +2886,18 @@ function loadAgentTypes() {
       title.textContent = I18N.t('app.current_project');
       const _cr = currentRepo();
       const _qs = _cr && _cr.fullName ? '?repo=' + encodeURIComponent(_cr.fullName) : '';
-      API.get('/skills/by-id/' + encodeURIComponent(param) + _qs).then(d => { if (window._currentView !== 'skill') return; renderSkillDetail(d); }).catch(e => { if (e.name === 'AbortError' && e.silent) return; if (window._currentView !== 'skill') return; pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>'; });
+      API.get('/skills/by-id/' + encodeURIComponent(param) + _qs)
+        .then(d => { if (window._currentView !== 'skill') return; renderSkillDetail(d); })
+        .catch(e => {
+          if (e.name === 'AbortError' && e.silent) return;
+          if (window._currentView !== 'skill') return;
+          // Issue #4260：400=参数错误（缺少/无效的技能 ID），必须与 404「技能不存在」文案分离。
+          if (e.status === 400) {
+            pc.innerHTML = '<div class="error">' + (I18N.t('common.invalid_param') || '缺少或无效的技能 ID') + '</div>';
+            return;
+          }
+          pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>';
+        });
     } else if (view === 'skill-sub') {
       // 技能包子技能详情（如 "38/huawei-ecs"）
       title.textContent = I18N.t('app.current_project');
@@ -2855,7 +2935,9 @@ function loadAgentTypes() {
       // 跨仓跳转返回：history 里带了来源仓库，先恢复仓库上下文再回放视图。
       if (s && s.repo && s.repo.fullName) {
         const cur = currentRepo();
-        if (!cur || cur.fullName !== s.repo.fullName) _applyRepoState(s.repo);
+        if (!cur || cur.fullName !== s.repo.fullName) {
+          _applyRepoState(s.repo, { keepOrgContext: true });
+        }
       }
       if (s && s.view === 'repos') goToRepos();          // 全屏仓库选择页
       else if (s && s.view) nav(s.view, s.param);
@@ -3944,6 +4026,12 @@ function openBetaApply() {
       _showWhitelistGuidance(parts[1] || 'gitcode', parts[2] || '');
       return;
     }
+    // #4468：修复后 signup_closed 只可能在「平台未开放自助注册」时出现（未审批用户走
+    // 上面的 WHITELIST 分支带申请入口），单独给一个说明弹窗而不是一闪而过的 toast。
+    if (decoded === 'signup_closed') {
+      _showSignupClosedGuidance();
+      return;
+    }
     var errorKey = 'app.login.oauth_error_' + decoded;
     var translated = I18N.t(errorKey);
     showToast(translated && translated !== errorKey ? translated : decoded, 6000);
@@ -3971,6 +4059,29 @@ function openBetaApply() {
         + '<div style="display:flex;gap:8px;justify-content:center">'
           + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + I18N.t('app.login.whitelist_apply_btn') + '</button>'
           + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + I18N.t('common.close') + '</button>'
+        + '</div>'
+      + '</div>';
+    document.body.appendChild(overlay);
+    overlay.addEventListener('click', function(e) { if (e.target === overlay) overlay.remove(); });
+  }
+
+  // #4468：自助注册未开放时的说明弹窗。修复后这条码只在「登录白名单开关关闭 + 注册策略
+  // 拒绝」时出现：白名单开着时，未审批的人走更早的 WHITELIST 分支（那里才有内测申请入口），
+  // 已审批的人直接建号。所以这里不能给「申请内测」按钮——白名单都没启用，批准也不生效；
+  // 只解释真实成因（注册关闭 / 邮箱不在允许范围）并指向管理员。原实现是 6s toast + 把原因
+  // 说成「域名不在白名单」，既无解释也无出口。
+  function _showSignupClosedGuidance() {
+    var overlay = document.createElement('div');
+    overlay.id = 'signupClosedModal';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:10001;background:rgba(0,0,0,0.35);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center';
+    overlay.innerHTML =
+      '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
+        + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + I18N.t('app.login.signup_closed_title') + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + I18N.t('app.login.oauth_error_signup_closed') + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + I18N.t('app.login.signup_closed_hint') + '</p>'
+        + '<div style="display:flex;justify-content:center">'
+          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + I18N.t('common.close') + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
@@ -4542,7 +4653,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
+  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

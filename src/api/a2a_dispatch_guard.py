@@ -445,3 +445,10 @@ def record_skip(repo_key: str, issue_number, target_agent: str, reason: str,
             issue_id=f"#{issue_number}" if issue_number else "")
     except Exception as _e:
         log.warning(f"A2A guard: record skip failed: {_e}")
+
+
+def record_takeover_window(repo_key: str, issue_number, target_agent: str,
+                           reason: str, detail: str = "") -> None:
+    """Issue #4360：接管窗口 hold/window_passed 审计留痕。"""
+    record_skip(repo_key, issue_number, target_agent,
+                f"takeover_{reason}", detail=detail)

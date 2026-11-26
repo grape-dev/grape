@@ -28,7 +28,16 @@ def test_singletons():
     from src.kernel.owner_db import owner_db, owner_lock
     assert owner_db("insight") is owner_db("insight")
     assert owner_lock("runtime") is owner_lock("runtime")
-    assert isinstance(owner_lock("mgmt"), type(threading.RLock()))
+    # Issue #3927：owner_lock 改为可观测包装（InstrumentedLock），仍保持 RLock
+    # 的可重入协议；这里钉住「进程级单例 + with/acquire/release + 可重入」。
+    lock = owner_lock("mgmt")
+    assert hasattr(lock, "acquire") and hasattr(lock, "release")
+    assert lock.acquire(timeout=0.1)
+    assert lock.acquire(timeout=0.1)
+    lock.release()
+    lock.release()
+    with lock:
+        pass
 
 
 def test_fallback_to_process_db_without_dsn(monkeypatch):
@@ -98,6 +107,40 @@ def test_observability_modules_wired_to_insight_owner():
     db, lock = __import__("src.kernel.owner_db", fromlist=["db_pair"]).db_pair("insight")
     assert isinstance(db, _OwnerDB) and db.domain == "insight"
     assert callable(alerts.list_rules) and callable(metric_rollup.catch_up)
+
+
+def test_domain_route_same_db_is_process(monkeypatch):
+    """Issue #4336：单库/共库拓扑（同名库或都未配置）→ 安全复用进程连接。"""
+    from src.kernel import db_registry
+
+    monkeypatch.delenv("GRAPE_DSN_INSIGHT", raising=False)
+    monkeypatch.delenv("GRAPE_DOMAIN_LIB", raising=False)
+    monkeypatch.delenv("DEVOPS_DB_NAME", raising=False)
+    monkeypatch.delenv("GRAPE_INSIGHT_DB_NAME", raising=False)
+    assert db_registry.domain_route("insight") == "process"
+
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_insight_db")
+    monkeypatch.setenv("GRAPE_INSIGHT_DB_NAME", "grape_insight_db")
+    assert db_registry.domain_route("insight") == "process"
+
+
+def test_domain_route_cross_db_without_dsn_is_unavailable(monkeypatch):
+    """Issue #4336：跨域且缺 DSN → 显式 unavailable，require_owner 抛错而非静默串库。"""
+    from src.kernel import db_registry
+    from src.kernel.owner_db import (OwnerDomainUnavailable, db_pair_strict,
+                                     owner_available, require_owner)
+
+    monkeypatch.delenv("GRAPE_DSN_INSIGHT", raising=False)
+    monkeypatch.delenv("GRAPE_DOMAIN_LIB", raising=False)
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_mgmt_db")
+    monkeypatch.setenv("GRAPE_INSIGHT_DB_NAME", "grape_insight_db")
+
+    assert db_registry.domain_route("insight") == "unavailable"
+    assert owner_available("insight") is False
+    with pytest.raises(OwnerDomainUnavailable):
+        require_owner("insight")
+    with pytest.raises(OwnerDomainUnavailable):
+        db_pair_strict("insight")
 
 
 def test_gsb_route_config_uses_mgmt_owner():

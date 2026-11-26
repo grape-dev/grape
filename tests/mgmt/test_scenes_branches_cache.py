@@ -92,6 +92,19 @@ class TestBranchesTTLCache:
 
         assert calls["n"] == 1, "TTL 内第二次请求不应穿透外部 API"
 
+    def test_truncated_branch_list_is_reported(self, monkeypatch):
+        monkeypatch.setattr(scenes_mod, "_BRANCHES_MAX_PAGES", 1)
+        full_page = [_api_branches(f"b{i}") for i in range(100)]
+
+        with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value="tok"), \
+             patch("src.domains.runtime.vcs.api_client.VcsApiClient._card_or_legacy_get",
+                   return_value=full_page):
+            r = self._get("&refresh=1")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["truncated"] is True
+        assert len(body["branches"]) == 100
+
     def test_refresh_bypasses_cache(self):
         calls = {"n": 0}
 

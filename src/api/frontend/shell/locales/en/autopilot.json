@@ -42,7 +42,10 @@
     "menu_edit": "✎ Edit",
     "menu_delete": "🗑 Delete",
     "confirm_delete_selected": "Delete {{count}} selected tasks?",
-    "confirm_delete_one": "Delete this task?"
+    "confirm_delete_one": "Delete this task?",
+    "not_dispatchable": "Not dispatchable (empty instruction)",
+    "not_dispatchable_payload": "Not dispatchable (instruction flagged as credential exfiltration risk)",
+    "not_dispatchable_payload_repeat": "Not dispatchable (same instruction rejected repeatedly; circuit open)"
   },
   "form": {
     "edit_title": "Edit Automation",
@@ -188,10 +191,16 @@
     "load_failed": "Failed to load: {{msg}}",
     "engine_detached_hint": "Bound engine(s) ",
     "engine_detached_rebind": " went offline (8h+) and were removed from the scene by the system. Task binding is kept; adjust or rebind manually.",
+    "engine_detached_unavailable": "Detach info temporarily unavailable (detach log query failed); retry later.",
     "subscribe": "Subscribe Feishu",
     "subscribed": "Subscribed",
     "subscribe_on": "Subscription on",
-    "subscribe_off": "Subscription off"
+    "subscribe_off": "Subscription off",
+    "not_dispatchable_title": "Enabled but not dispatchable",
+    "not_dispatchable_desc": "The instruction is empty. Fill it in to resume cron dispatch.",
+    "not_dispatchable_fix": "Add instruction",
+    "not_dispatchable_payload_desc": "The instruction hit credential-exfiltration payload review (e.g. inline password, presigned upload link); dispatch is stopped. Remove credentials from the instruction and use platform-managed secrets instead.",
+    "not_dispatchable_payload_repeat_desc": "The same instruction has been rejected repeatedly and moved to dead-letter; dispatch is stopped. Edit the instruction (remove credentials / use managed secrets) and save to resume cron dispatch."
   },
   "advanced": {
     "save": "Save",

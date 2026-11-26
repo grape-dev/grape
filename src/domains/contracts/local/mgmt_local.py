@@ -85,6 +85,22 @@ def _repo_credential(repo_key: str, cred_type: str) -> str:
         return ""
 
 
+def _as_int(value, default: int = 0) -> int:
+    """宽松整数归一：None/空串/非数字脏值 → default（绝不抛）。
+
+    Issue #3906 复审 Optional：`managed_repos.webhook_id` 是只读诊断列，历史存在
+    字符串写入（docs/weekly-08/issue372-user-token-core-requirements.md FR-23），
+    而本函数被 webhook 鉴权读路径调用——int() 直抛会被上层捕获成空配置，让该仓
+    投递全部退化成 unmanaged 404，等于丢事件。
+    """
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class MgmtServiceLocal(MgmtService):
     """同实例模式：直接查 grape_mgmt schema（SQLite 用 mgmt_ 前缀）。"""
 
@@ -137,6 +153,12 @@ class MgmtServiceLocal(MgmtService):
             "webhook_token": webhook_token,
             "bot_username": data.get("bot_username") or "",
             "org_id": data.get("org_id") or 0,
+            # Issue #3906：平台记录的 hook id。拒绝日志据此区分「哪条 hook 是平台建的、
+            # 哪条是 GitCode 后台残留的陈旧副本」——只读诊断字段，不参与验签。
+            # 非数字脏值落 0（该列历史有字符串写入，见 docs/weekly-08/issue372 FR-23）：
+            # 这里是 webhook 鉴权读路径，抛异常会让 `_webhook_config` 归空 → 该仓投递
+            # 全变 unmanaged 404（事件全丢），绝不能因一个诊断字段炸掉验签。
+            "webhook_id": _as_int(data.get("webhook_id")),
         }
 
     def get_agent_session(self, repo_key: str, agent_type: str) -> dict:

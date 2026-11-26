@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import src.domains.runtime.engine.registry  # noqa: E402,F401 先触发（绕开 src.domains.runtime.agents.__init__ 循环导入）
 from src.domains.runtime.agents.hwcloud_acp import (  # noqa: E402
     HwcloudACPBackend,
-    _ACPSimpleClient,
+    _HwcloudACPSimpleClient,
     _build_task_settings,
     _normalize_update_type,
     _extract_session_id,
@@ -70,7 +70,7 @@ class _FakeStdout:
 def _make_client(**kw):
     messages = []
     stdin = _FakeStdin()
-    client = _ACPSimpleClient(stdin=stdin, stdout=_FakeStdout(), label="[test] ",
+    client = _HwcloudACPSimpleClient(stdin=stdin, stdout=_FakeStdout(), label="[test] ",
                               on_message=lambda t, c: messages.append((t, c)), **kw)
     return client, messages, stdin
 
@@ -93,12 +93,14 @@ class TestNotificationParsing:
     def test_tool_call_maps_to_tool_use(self):
         client, messages, _ = _make_client()
         client.handle_line(UPDATE_TOOL_CALL)
-        assert messages == [("tool_use", {"tool": "terminal", "input": {"command": "ls"}})]
+        assert messages == [("tool_use", {"tool": "terminal", "input": {"command": "ls"},
+                                          "tool_call_id": "t1"})]
 
     def test_tool_call_update_completed_maps_to_finish_and_result(self):
         client, messages, _ = _make_client()
         client.handle_line(UPDATE_TOOL_DONE)
-        assert ("tool_finish", "Tool terminal completed") in messages
+        assert ("tool_finish", {"text": "Tool terminal completed", "tool": "terminal",
+                                "tool_call_id": ""}) in messages
         assert ("tool_result", "file.txt") in messages
 
     def test_noise_updates_are_ignored(self):

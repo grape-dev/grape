@@ -100,7 +100,15 @@ class FakeDb:
         # 如 confirm 窗收紧前后的两轮 detect）
         for i, (frag, rows) in enumerate(self._results):
             if frag in sql:
-                # S49 keyset 分页感知：候选分页查询（id > ? ORDER BY id LIMIT ?）
+                # Issue #4355 复合游标感知：runtime 窗分页（(completed_at, id) 二元组
+                # 游标 + ORDER BY completed_at, id）按二元组游标过滤脚本行——否则
+                # 同一脚本行被每页重放，分页循环不终止（行 [4]=completed_at）。
+                if ("ORDER BY completed_at, id" in sql and "completed_at = ?" in sql
+                        and "LIMIT 1" not in sql and len(params) >= 3):
+                    cur = (str(params[-3]), str(params[-2]))
+                    page = [r for r in rows if (str(r[4] or ""), str(r[0])) > cur]
+                    return page[:params[-1]]      # LIMIT 同步感知（真库语义）
+                # S49 keyset 分页感知（audit 分支）：id > ? ORDER BY id LIMIT ?
                 # 按游标过滤脚本行——否则同一脚本行被每页重放，分页循环不终止
                 if "ORDER BY id" in sql and "id > ?" in sql and len(params) >= 2:
                     cursor = params[-2]
@@ -605,6 +613,57 @@ def test_recheck_handler_evidence_and_guards():
          patch.object(patrol_mod, "_subtask_parent", lambda *a: ""):
         assert pc.RecheckHandler().handle(ctx) is False
     assert ctx.verdict == "target_unresolvable" and rec[0][0] == "needs_human"  # S29
+
+
+def test_recheck_pipeline_terminal_labels_and_coding_scope():
+    # Issue #4334：巡检预检须传 Issue 标签校验 external-block，且仅对 target=coding 生效。
+    import src.api.watchdog_redispatch_guard as wdg
+
+    task_row = (_old(60), "qa", json.dumps({"next_step": "a2a-coding"}))
+
+    def _run(target):
+        ctx = pc.CompensateContext(finding_id="f4334", task_id="t4334",
+                                   repo_key=SENTINEL_REPO, issue_id="#4334",
+                                   status="claiming")
+        rec, captured = [], {}
+
+        def _fake_terminal(repo, num, payload=None, labels=()):
+            captured.update(repo=repo, num=num, labels=list(labels))
+            return {"terminal": True, "reason": "external_block",
+                    "criteria_source": "issue.label",
+                    "matched_marker": "external-block"}
+
+        def _fake_skip(*a, **k):
+            captured.setdefault("skips", []).append((a, k))
+
+        fake = FakeDb([("FROM agent_tasks WHERE id=?", [task_row])])
+        with patch.object(_sm, "db", fake), \
+             patch.object(_sm, "db_lock", __import__("threading").Lock()), \
+             patch.object(pc, "_set_finding",
+                          lambda fid, status, meta: rec.append((status, meta))), \
+             patch.object(patrol_mod, "issue_terminal", lambda *a: ""), \
+             patch.object(patrol_mod, "structured_handoff_exists",
+                          lambda *a, **k: False), \
+             patch.object(patrol_mod, "resolve_handoff_target",
+                          lambda *a, **k: (target, pc.TARGET_SOURCE_TEXT)), \
+             patch.object(patrol_mod, "l1_event_exists", lambda *a, **k: False), \
+             patch.object(patrol_mod, "l2_downstream_exists", lambda *a, **k: False), \
+             patch.object(patrol_mod, "_subtask_parent", lambda *a: ""), \
+             patch.object(wdg, "load_issue_labels", lambda *a, **k: ["external-block"]), \
+             patch.object(wdg, "resolve_pipeline_terminal_state", _fake_terminal), \
+             patch.object(wdg, "record_redispatch_skip", _fake_skip):
+            ok = pc.RecheckHandler().handle(ctx)
+        return ok, ctx, rec, captured
+
+    ok, ctx, rec, cap = _run("coding")
+    assert ok is False and ctx.verdict == "false_positive"
+    assert cap["labels"] == ["external-block"] and cap["num"] == "#4334"
+    assert cap.get("skips"), "命中终态必须留痕"
+    assert rec and rec[0][0] == "false_positive"
+
+    ok2, ctx2, _rec2, cap2 = _run("qa")
+    assert ok2 is True, "非 coding 目标不得进入 pipeline 终态预检"
+    assert "labels" not in cap2
 
 
 def test_identity_handler_strategy_chain():
@@ -1460,10 +1519,14 @@ def test_s34_3_retention_bad_value_falls_back():
 
 
 def test_s34_4_run_once_reports_purged():
-    # UC34-4：run_patrol_once 回执带 purged 字段且清理随轮执行（审计可对账）
+    # UC34-4：run_patrol_once 回执带 purged 字段且清理随轮执行（审计可对账）。
+    # Issue #3813：S53 候选短路后「随轮」收窄为「有候选轮」——零候选轮 findings
+    # 集恒定、清理延迟到下个有候选轮（天级粒度无感）。本用例补探针 seam
+    # （_scan_probe_has_candidates）放行全路径，验证有候选轮的清理契约不变。
     with patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None: []), \
+         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
+         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 7):
@@ -1687,7 +1750,7 @@ def test_s40_1_slow_scan_warns_and_does_not_block():
     with patch.object(patrol_mod, "log", rec), \
          patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None: []), \
+         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0), \
@@ -1714,7 +1777,7 @@ def test_s40_2_threshold_boundary_strict():
     with patch.object(patrol_mod, "log", rec), \
          patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None: []), \
+         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0), \
@@ -2029,10 +2092,13 @@ def test_s46_1_runtime_window_pushed_into_phase1_sql():
     sql, params = phase1[0]
     assert "completed_at > ?" in sql, "runtime 分支必须带窗口谓词（防谓词丢失=全历史扫描）"
     assert params[0] == "2026-10-26T00:00:00+00:00", "窗口参数必须以绑定参数承载"
-    assert params[-1] == 500 and "ORDER BY id" in sql, "S49 keyset 分页形态"
+    assert params[-1] == 500 and "ORDER BY completed_at, id" in sql, \
+        "Issue #4355 复合游标分页形态（排序与联合索引列序一致）"
+    assert ("completed_at = ?" in sql and "id > ?" in sql), \
+        "runtime 分支游标必须是 (completed_at, id) 二元组（防回退为单 id 游标=PRIMARY 区间扫描）"
     assert "result_text" not in sql, "阶段 1 不得拉大字段（P1 两分支同语义）"
     if len(phase1) == 2:
-        assert phase1[1][1][-2] == "t-rt", "第二页游标=首页末行 id（keyset 语义）"
+        assert phase1[1][1][-2] == "t-rt", "第二页游标=首页末行 id（keyset 次级键）"
     in_q = [p for (sql, p) in fake.executed if "id IN" in sql and "result_text" in sql]
     assert in_q == [("t-rt",)], "幸存者仍走 IN 回捞"
     assert [f["task_id"] for f in out] == ["t-rt"]
@@ -2287,7 +2353,8 @@ def test_s50_1_run_once_wires_detect_to_batch_insert():
         return 5
     with patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
-         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None: [d1]), \
+         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
+         patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: [d1]), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: [z1]), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "insert_findings_batch", _batch), \
@@ -2340,7 +2407,7 @@ def test_s51_1_known_set_shared_within_round():
     # 同一集合对象（原两检测各自全表拉同一集合=轮内双拉的封口）
     seen = []
 
-    def _broken(cutoff, known=None):
+    def _broken(cutoff, known=None, **k):
         seen.append(("broken", id(known), known))
         return []
 
@@ -2357,6 +2424,7 @@ def test_s51_1_known_set_shared_within_round():
          patch.object(patrol_mod, "detect_zombies", _zombies), \
          patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime"}), \
+         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
          patch.object(patrol_mod, "insert_findings_batch", lambda fs, chunk=500: 0), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0):
         patrol_mod.run_patrol_once()
@@ -2626,3 +2694,31 @@ def test_issue_2327_dispatch_stalled_threshold_source():
     from src.domains.runtime.engine.service import _STALE_QUEUED_THRESHOLD
     assert rt_public.patrol_dispatch_stall_threshold_seconds() == int(_STALE_QUEUED_THRESHOLD)
     assert patrol_mod._DISPATCH_STALL_MIN_SECONDS == 2 * patrol_mod._ENGINE_HEARTBEAT_SECONDS
+
+
+def test_compensate_context_bounded_to_persisted_cap():
+    """B2 round-4 (PR !2290): both compensation context paths must produce
+    a context no longer than what webhook.py persists (context[:500]),
+    with prefix + audit tail intact — so what is sent is byte-identical
+    to what lands in the DB, no silent tail loss on long conclusions."""
+    import src.api.patrol_compensate as pc
+    marker = f"patrol:t_d8e288a3b631:2026-11-26T09:30:00+08:00"
+    long_concl = "结论" * 400                    # ≥600 chars conclusion
+    # main path shape (with finding tail)
+    ctx_text = pc._compensate_context(
+        marker, "t_d8e288a3b631", "coding", long_concl, finding_id="f-123")
+    assert len(ctx_text) <= pc._REDISPATCH_CONTEXT_DB_CAP      # ≤500, no DB truncation
+    assert f"compensated_by={marker}" in ctx_text              # prefix intact
+    assert ctx_text.endswith("finding=f-123")                  # audit tail intact
+    assert "原任务结论：" in ctx_text                             # conclusion present
+    # fallback path shape (no finding tail)
+    fb_text = pc._compensate_context(marker, "t_d8e288a3b631", "coding", long_concl)
+    assert len(fb_text) <= pc._REDISPATCH_CONTEXT_DB_CAP
+    assert f"compensated_by={marker}" in fb_text
+    assert "原任务结论：" in fb_text
+    # short conclusion passes through unclipped
+    short_text = pc._compensate_context(marker, "t_d8e288a3b631", "coding", "修复完成", finding_id="f-1")
+    assert "修复完成" in short_text and len(short_text) <= pc._REDISPATCH_CONTEXT_DB_CAP
+    # empty conclusion wording preserved
+    empty_text = pc._compensate_context(marker, "t_d8e288a3b631", "coding", "")
+    assert "无可读结论" in empty_text

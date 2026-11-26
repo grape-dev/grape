@@ -420,13 +420,15 @@ def get_credentials(user_id: "int | str", include_unreadable: bool = False) -> l
     # 改用 get_user_identities_with_tokens 读取解密后的 token。
     try:
         from src.domains.mgmt.auth.grape_account_db import get_user_identities_with_tokens
-        for ident in get_user_identities_with_tokens(str(user_id)):
+        # strict=True（Issue #3732）：mgmt 域读失败显式标注原因，禁止空列表冒充"无绑定"。
+        for ident in get_user_identities_with_tokens(str(user_id), strict=True):
             provider = ident.get("provider", "")
             token = ident.get("access_token", "")
             if provider and token:
                 result.append({"provider": provider, "config": {"token": token}})
     except Exception as e:
-        log.warning(f"get_credentials: read external_identities failed: {e}")
+        log.warning(f"get_credentials: read external_identities failed "
+                    f"(credential_unavailable: mgmt_read_failed): {e}")
     return result
 
 def get_credential(user_id: "int | str", provider: str, kind: str = "",
@@ -557,6 +559,7 @@ CREATE TABLE IF NOT EXISTS managed_repos (
     full_name TEXT NOT NULL,               -- owner/repo（无前缀，兼容/展示）
     webhook_id INTEGER DEFAULT 0,
     dev_scene TEXT DEFAULT '',      -- 开发场景（仓库已应用场景时写入 scene_id；默认置空=未配置，issue-39 方案 B）
+    analysis_branch TEXT DEFAULT '', -- 组织仓库地图分析使用的分支（关联仓库时选择；''=未设置）
     host_status TEXT DEFAULT '',     -- 托管状态（方案 F：''=完整 / bot_missing / webhook_missing / partial）
     host_step TEXT DEFAULT '',       -- Issue #2126: 托管失败步骤（invite_bot / create_webhook / ...）
     host_error TEXT DEFAULT '',      -- Issue #2126: 托管失败可读原因（不含 token/内部 URL）
@@ -566,9 +569,23 @@ CREATE TABLE IF NOT EXISTS managed_repos (
     bot_username TEXT DEFAULT '',
     host_user_id TEXT DEFAULT '',         -- Issue #372: 路径 B 托管用户 ID（无全局 bot token 时；UUID TEXT，D105 后恒 str，''=未配置）
     webhook_secret TEXT DEFAULT '',       -- Issue #372: webhook 验证密钥（与 token 解耦）
+    -- Issue #4241：托管/修复成功时实际注册到 VCS 的 hook 全路径（如
+    -- https://grape.example.com/webhook/gitcode）。漂移判定基线：与当前权威
+    -- get_webhook_url() 前缀不一致即 webhook_stale；存量行空值=unknown（不误报）。
+    webhook_url TEXT DEFAULT '',
     is_org_repo INTEGER DEFAULT 0,         -- 组织自动 provisioning 的仓库；禁止解绑/迁移
     linked_by TEXT DEFAULT '',             -- 关联到组织的操作用户（D105 后 user id 恒 TEXT）
     linked_at TEXT DEFAULT '',             -- 关联时间
+    -- Issue #3759：仓库级 VCS 存在性熔断台账（孤儿仓库卡的上游 4xx 熔断）。
+    -- 事实源在仓库卡（多副本一致/重启不丢），runtime 进程经 mgmt.public 读写。
+    vcs_status VARCHAR(255) NOT NULL DEFAULT '',         -- ''=未判定 / ok / vcs_missing
+    vcs_missing_since VARCHAR(255) NOT NULL DEFAULT '',  -- 首次判定 vcs_missing 时间
+    vcs_last_error_code VARCHAR(255) NOT NULL DEFAULT '',-- 最近一次永久失败状态码
+    vcs_last_error_at VARCHAR(255) NOT NULL DEFAULT '',  -- 最近一次永久失败时间
+    vcs_probe_result VARCHAR(255) NOT NULL DEFAULT '',   -- exists / missing / unknown
+    vcs_probe_at VARCHAR(255) NOT NULL DEFAULT '',       -- 最近一次仓库级探测时间
+    vcs_next_probe_at VARCHAR(255) NOT NULL DEFAULT '',  -- 退避后的下一次探测放行时间
+    vcs_fail_count INTEGER NOT NULL DEFAULT 0,           -- 连续永久失败计数（退避档位）
     created_at TEXT DEFAULT (datetime('now'))
 )
 """
@@ -787,13 +804,21 @@ def _migrate_repo_key_tables():
             log.warning(f"Add managed_repos.scene_recommend_config failed: {e}")
 
 def _cleanup_usage_log_retention() -> None:
-    """N4-p2：usage_log 保留期清理（启动链 force=True 重启即对齐；运行期
-    由 log_usage 惰性触发 + 30 天节流承接）。异常全吞（清理失败不阻断启动）。"""
+    """N4-p2：usage_log 保留期清理的**启动布防点**（Issue #3848 启动次序）。
+
+    本函数原先直接 ``cleanup_expired_retention(force=True)``，但 init_db 是模块导入期
+    执行的——那时装配层（src/api/contracts_wiring.py）还没 bind tokens 端口，清理每次
+    启动必然空跑，并刷一条 ``retention cleanup failed: kernel port 'tokens' is not
+    bound`` WARNING（30 天节流的「重启即对齐」承诺因此长期失效）。
+
+    现在只「布防」：端口已绑则立即跑一次，未绑则由 kernel 端口的 ``on_bind`` 钩子在
+    ``bind("tokens")`` 之后补跑——本调用点一处覆盖 init/worker/event/insight 四条启动
+    路径。清理失败仍不阻断启动。
+    """
     try:
-        from src.kernel.persistence.credential_usage_log import cleanup_expired_retention
-        _rc_n = cleanup_expired_retention(force=True)
-        if _rc_n:
-            log.info(f"usage_log retention cleanup: {_rc_n} rows")
+        from src.kernel.persistence.credential_usage_log import (
+            defer_startup_retention_cleanup)
+        defer_startup_retention_cleanup()
     except Exception:
         pass
 
@@ -1137,24 +1162,30 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
                            repo_key: str = "", user_id: str | int = "",
                            scene_id: str = "", node_tag: str = "",
                            agent_type: str = "") -> dict:
-    """派发技能解析（Issue #979）：skill_id 权威直查 → 名字降级 + warning。
+    """派发技能解析（Issue #979 / #3789）：skill_id 权威直查 → 名字降级 + warning。
 
     - skill_id 非零且 skill 表命中（is_active=1）→ 直接返回该档（显式绑定，
-      三档同名下锁定用户选择的档位）；
-    - skill_id 缺失（老场景仅名字）或失效（技能被删/停用）→ 按
-      resolve_skill_id 现有规则（user→repo→official）降级解析，并打
-      warning（含场景/节点/降级原因），行为与既有名字派发一致；
-    - 两者都解析不到 → skill_id=0（调用方按 #657 scope 门禁/内置包兜底）。
+      三档同名下锁定用户选择的档位，``skill_source="skill_id"``）；
+    - skill_id 缺失（老场景仅名字）或失效（技能被删/停用）→ 降级按
+      **repo → official** 名字解析（Issue #3789：场景派发不再回退 user 档，
+      避免同名 user 技能被误绑到 repo 级场景），并打 warning（含场景/节点/
+      降级原因），结果标 ``skill_source="name_degraded"``；
+    - 两者都解析不到 → skill_id=0（调用方按 #657 scope 门禁/内置包兜底），
+      ``skill_source="unresolved"``。
+
+    ``user_id`` 参数仅为兼容既有调用方保留，不参与降级顺序（scene scope 一律
+    禁止 user 档技能）。
 
     agent_type 非空时做职责校验：解析到的技能 agent_type 与该节点角色不一致时，
     记 warning 并标 ``role_mismatch=True``——存量错绑（过滤上线前绑的）只告警不阻断，
     避免老场景突然停摆；新绑定由场景页下拉的职责过滤挡住。
 
-    返回 {skill_id, skill_name, skill_path, degraded, skill, role_mismatch}。
+    返回 {skill_id, skill_name, skill_path, degraded, skill, role_mismatch,
+    skill_source}。
     """
     out = {"skill_id": 0, "skill_name": skill_name or "",
            "skill_path": skill_name or "", "degraded": False, "skill": None,
-           "role_mismatch": False}
+           "role_mismatch": False, "skill_source": ""}
     if not skill_name and not skill_id:
         return out
     if skill_id:
@@ -1162,7 +1193,8 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
         if row:
             _name = row.get("skill_name") or skill_name or ""
             out.update(skill_id=int(skill_id), skill_name=_name,
-                       skill_path=row.get("skill_path") or _name, skill=row)
+                       skill_path=row.get("skill_path") or _name, skill=row,
+                       skill_source="skill_id")
             _role = (row.get("agent_type") or "").strip().lower()
             if agent_type and _role and _role != agent_type.strip().lower():
                 out["role_mismatch"] = True
@@ -1179,11 +1211,14 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
             f"resolve_skill_dispatch: node without skill_id "
             f"(scene={scene_id or '-'} node={node_tag or '-'} "
             f"skill_name='{skill_name}'), degrade to name resolution "
-            f"(user→repo→official)")
-    sid = resolve_skill_id(skill_name, repo_key=repo_key, user_id=user_id)
+            f"(repo→official, skill_source=name_degraded)")
+    # Issue #3789：场景派发降级只允许 repo → official（不允许 user 档，
+    # 同名 user 技能不得被误绑到 repo 级场景）。user_id 不参与降级顺序。
+    sid = resolve_skill_id(skill_name, repo_key=repo_key)
     if sid:
         out["skill_id"] = int(sid)
         out["degraded"] = True
+        out["skill_source"] = "name_degraded"
         row = get_skill_by_id(sid)
         out["skill"] = row
         if row:
@@ -1197,6 +1232,7 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
                             f"(scene={scene_id or '-'} node={node_tag or '-'}, warn only)")
     else:
         out["degraded"] = True
+        out["skill_source"] = "unresolved"
     return out
 
 def get_skill_scope_info(skill_name: str, repo_key: str = "",
@@ -1291,7 +1327,8 @@ def get_skill_current_version(skill_id) -> int:
 
 def upsert_skill_obs(scope: str, owner: str, skill_name: str, agent_type: str,
                      description: str, object_key: str, created_by: str = "",
-                     category_id: int = 0, content_hash: str = "") -> int | None:
+                     category_id: int = 0, content_hash: str = "",
+                     display_name: str | None = None) -> int | None:
     """OBS 模式技能记录 upsert（存在则更新固定 key，不存在则插入；v2.5 file_path + by 字段）。
 
     scope: user/repo；owner: user_id 或 repo_key。
@@ -1299,6 +1336,9 @@ def upsert_skill_obs(scope: str, owner: str, skill_name: str, agent_type: str,
     Issue #444: 新增 content_hash 参数（UPDATE/INSERT 补写 content_hash 列，
     读时校验据此感知跨进程覆盖更新）；返回值改为 int | None（技能主键 id，
     失败返回 None——0/None 均为 falsy，既有 `if not ok` 判断语义不变）。
+    Issue #3855: 新增 display_name 参数。显式非空值直接写入（新增/编辑录入的名称）；
+    None（既有调用方/重新上传）表示「保留行内已有非空 display_name，为空才回填源名称」，
+    避免重新上传把用户录入的名称冲回 SKILL.md 源名称。
     """
     try:
         from src.domains.runtime import public as _rt  # noqa: PLC0415
@@ -1307,6 +1347,16 @@ def upsert_skill_obs(scope: str, owner: str, skill_name: str, agent_type: str,
                 "skill_id_by_owner_scope",
                 (skill_name, "repo" if scope == "repo" else "user", owner))
             if row:
+                # Issue #3855：显式传入的名称优先；缺省时保留行内已有非空名称，
+                # 为空则回填源名称（= skill_name），杜绝重新上传覆盖用户命名。
+                _incoming_name = (display_name or "").strip() if display_name is not None else ""
+                if _incoming_name:
+                    _target_name = _incoming_name
+                else:
+                    # Issue #3855：存量非空名称原样保留（不清洗），历史 " Name " 不得被
+                    # strip 静默改写；仅 None/""/纯空白视为空值回填源名称。
+                    _current_name = "" if (len(row) <= 1 or row[1] is None) else str(row[1])
+                    _target_name = _current_name if _current_name.strip() else skill_name
                 # P3-5f：skill 在 runtime 域
                 from src.kernel.domain_read import runtime_lib as _rt_lib_uso
                 from src.kernel import cross_write as _xw_uso
@@ -1318,17 +1368,17 @@ def upsert_skill_obs(scope: str, owner: str, skill_name: str, agent_type: str,
                         _rt_uso_ok, "runtime", "skill_obs_update",
                         f"skill-obs:{row[0]}:{(content_hash or '')[:12]}",
                         {"skill_id": int(row[0]), "object_key": object_key,
-                         "display_name": skill_name, "agent_type": agent_type or "",
+                         "display_name": _target_name, "agent_type": agent_type or "",
                          "description": description or "", "category_id": category_id,
                          "updated_by": created_by or "", "content_hash": content_hash or ""},
                         lambda: _rt_uso_ok.update_skill_obs(
-                            int(row[0]), object_key, skill_name, agent_type or "",
+                            int(row[0]), object_key, _target_name, agent_type or "",
                             description or "", category_id, created_by or "",
                             content_hash or ""), log)
                 if not _uso_done:
                     _rt.exec_any(
                         "skill_obs_update",
-                        (object_key, skill_name, agent_type or "", description or "",
+                        (object_key, _target_name, agent_type or "", description or "",
                          category_id, created_by or "", content_hash or "", row[0]))
                 _mg_db.commit()
                 return int(row[0])
@@ -1343,7 +1393,8 @@ def upsert_skill_obs(scope: str, owner: str, skill_name: str, agent_type: str,
 
                 def _apply_usi() -> None:
                     _usi_out["id"] = _rt_usi_ok.insert_skill(
-                        skill_name, skill_name, description or "", agent_type or "",
+                        skill_name, (display_name or "").strip() or skill_name,
+                        description or "", agent_type or "",
                         object_key, scope, owner, created_by or "", created_by or "",
                         category_id, content_hash or "")
 
@@ -1360,9 +1411,9 @@ def upsert_skill_obs(scope: str, owner: str, skill_name: str, agent_type: str,
                 return int(_usi_out.get("id") or 0)
             _rt.exec_any(
                 "skill_obs_insert",
-                (skill_name, skill_name, description or "", agent_type or "",
-                 object_key, scope, owner, created_by or "", created_by or "", category_id,
-                 content_hash or ""))
+                (skill_name, (display_name or "").strip() or skill_name, description or "",
+                 agent_type or "", object_key, scope, owner, created_by or "",
+                 created_by or "", category_id, content_hash or ""))
             _mg_db.commit()
             _new = _rt.read_one_any(
                 "skill_id_by_owner_scope",
@@ -1486,12 +1537,14 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                      bot_username: str = "", dev_scene: str = "",
                      github_webhook_token: str = "", bot_github_token: str = "",
                      org_id: str = "", host_user_id: str = "", webhook_secret: str = "",
-                     **extra_cols) -> bool:
+                     webhook_url: str = "", **extra_cols) -> bool:
     """写入仓库级托管配置（repo_key 带平台前缀，一仓库一行 upsert）。
 
     org_id > 0 时绑定到指定组织；org_id=0 时为全局（兼容旧逻辑）。
     host_user_id: Issue #372 路径 B 托管时写入当前用户 ID（无全局 bot token 场景）。
     webhook_secret: Issue #372 路径 B webhook 验证密钥（随机生成，与 token 解耦）。
+    webhook_url: Issue #4241 本次实际注册到 VCS 的 hook（全路径），作为地址漂移
+        判定基线；传空串保留存量值（未迁移库无该列时静默跳过，不阻断主写）。
     """
     from src.kernel.repo_key import to_repo_key, from_repo_key
     repo_key = to_repo_key(repo_key)
@@ -1559,7 +1612,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
             # R14.12: 同时查出 webhook_secret / bot_gitcode_token / bot_github_token，
             # 调用方传空串时保留已有值（防止 B→A 升级后二次调用覆盖 bot token / webhook 密钥）。
             c.execute(
-                "SELECT host_user_id, webhook_secret, bot_gitcode_token, bot_github_token "
+                "SELECT host_user_id, webhook_secret, bot_gitcode_token, bot_github_token, "
+                "COALESCE(org_id, '') "
                 "FROM managed_repos WHERE repo_key=?", (repo_key,))
             existing = c.fetchone()
             if existing:
@@ -1578,6 +1632,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                     _final_host = _existing_host
                 # R14.12: webhook_secret 空串时保留已有值（防覆盖路径 B 密钥）
                 _final_secret = webhook_secret if webhook_secret else (existing[1] or "")
+                # 仓库大厅重新托管不能清掉已有组织归属；只有显式传 org_id 才变更。
+                _final_org = org_id if org_id else str(existing[4] or "")
                 # S82：凭据列冻结——UPDATE 不再写 managed_repos 凭据列
                 # （凭据唯一权威=grape_t_repo_credentials，存量值已 backfill 迁入）
                 # D44/S64：动态列——未传的 extra 列保留已有值（与基线列保留语义一致）
@@ -1601,14 +1657,15 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                         "bot_username=?, org_id=?, host_user_id=?, webhook_secret=?"
                         f"{', ' + ', '.join(_extra_cols_sql) if _extra_cols_sql else ''} WHERE repo_key=?",
                         (repo_owner, repo_name, full_name, webhook_id, dev_scene or "",
-                         bot_username, org_id, _final_host, _final_secret, *_extra_vals, repo_key))
+                         bot_username, _final_org, _final_host, _final_secret,
+                         *_extra_vals, repo_key))
                 except Exception:
                     # 列不存在时降级（兼容未迁移的库）
                     c.execute(
                         "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
                         "bot_username=?, org_id=? WHERE repo_key=?",
                         (repo_owner, repo_name, full_name, webhook_id, dev_scene or "",
-                         bot_username, org_id, repo_key))
+                         bot_username, _final_org, repo_key))
             else:
                 # 无记录——INSERT（S82：凭据列冻结，写 ''，凭据唯一权威=grape_t_repo_credentials）
                 try:
@@ -1622,6 +1679,14 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                     c.execute(
                         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id))
+            # Issue #4241：记录本次实际注册的 hook 地址（漂移判定基线）。独立
+            # UPDATE + 列缺失静默跳过——不改变主写语义，也不影响未迁移库。
+            if webhook_url:
+                try:
+                    c.execute("UPDATE managed_repos SET webhook_url=? WHERE repo_key=?",
+                              ((webhook_url or "").strip(), repo_key))
+                except Exception as _wu_e:
+                    log.warning(f"add_managed_repo: webhook_url write skipped ({_wu_e})")
             # S82/D98/D99/F4：grape_t_repo_credentials 单写（唯一权威；cred_type 归一
             # 值域 {'bot','webhook'}，列名/逻辑键经 _cred_type_of 归一映射，
             # N3 value 加密；upsert 两步法防 UNIQUE 冲突）。
@@ -1660,13 +1725,26 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
         log.warning(f"Add managed repo failed: {e}")
         raise
 
-def set_repo_scene(repo_key: str, scene_id: str):
+def set_repo_scene(repo_key: str, scene_id: str) -> str:
     """写入仓库开发场景（managed_repos.dev_scene），幂等。
 
     issue-39 方案 B：无「default」场景，scene_id 为空即清空（仓库未配置场景）。
+
+    Issue #3790：写前校验 scene pool 登记（`scene_pool_binding_warning`）——仓内不存在
+    的 scene_id（典型为模板场景名）只告警并返回提示文案，**不阻断写入**（历史直写路径
+    仍需落库，派发侧按 scene_missing 降级并留痕）。返回空串 = 无需提示。
     """
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
+    _warning = ""
+    if scene_id:
+        try:
+            from src.domains.mgmt.pipeline_config import scene_pool_binding_warning
+            _warning = scene_pool_binding_warning(scene_id, repo_key) or ""
+        except Exception as e:
+            log.warning(f"Set repo scene: scene pool validation failed: {e}")
+        if _warning:
+            log.warning(f"Set repo scene: {_warning} (repo={repo_key}, pool_engine_source=scene_missing)")
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -1674,6 +1752,7 @@ def set_repo_scene(repo_key: str, scene_id: str):
             _mg_db.commit()
     except Exception as e:
         log.warning(f"Set repo scene failed: {e}")
+    return _warning
 
 def get_repo_scene(repo_key: str) -> str:
     """读取仓库开发场景（managed_repos.dev_scene），无记录或未设置返回空字符串。
@@ -1835,6 +1914,27 @@ def get_managed_repo_owner_row(repo_key: str) -> "dict | None":
             "host_status": row[6] or ""}
 
 
+def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: str = ""):
+    """写入托管失败诊断（Issue #3427；复审修正：不再补插诊断行）。
+
+    失败出口（token 解析 / 权限 / 422 / webhook）统一调用本函数，避免
+    `set_host_status` 纯 UPDATE 对未注册仓库静默丢弃诊断。**但诊断绝不
+    INSERT 进 managed_repos 主表**——那会让 `managed_repo_exists` 由 False
+    变 True，短路 repair_host 未注册仓自证放行（Issue #671）、绕过
+    bind_repo_bot_token 的 404 守卫。未注册仓仅记结构化 warning（诊断
+    不落库，由日志排障），注册仓复用 `set_host_status` 同一 UPDATE。
+    """
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(repo_key) or ""
+    _status = status or ""
+    if managed_repo_exists(rk):
+        set_host_status(rk, _status, step, error)
+    elif _status:
+        log.warning(f"upsert_host_status: unregistered repo, drop diagnostic "
+                    f"repo={rk} status={_status} step={step or ''} "
+                    f"error={error or ''}")
+
+
 def get_host_status(repo_key: str) -> str:
     """读取仓库托管状态（managed_repos.host_status），无记录返回空串。"""
     from src.kernel.repo_key import to_repo_key
@@ -1887,7 +1987,12 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
             "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
             "m.bot_gitcode_token, m.gitcode_webhook_token, m.bot_username, m.created_at, "
             "COALESCE(u.is_join,0), COALESCE(u.is_admin,0), COALESCE(m.host_status,''), "
-            "COALESCE(m.org_id,''), COALESCE(o.name,''), COALESCE(m.is_org_repo,0) "
+            "COALESCE(m.org_id,''), COALESCE(o.name,''), COALESCE(m.is_org_repo,0), "
+            # Issue #3759：仓库级 VCS 熔断台账，供列表标红（vcs_missing）
+            "COALESCE(m.vcs_status,''), COALESCE(m.vcs_missing_since,''), "
+            "COALESCE(m.vcs_last_error_code,''), COALESCE(m.vcs_next_probe_at,''), "
+            # Issue #4241：实际注册 hook 地址（webhook 三态判定基线）
+            "COALESCE(m.webhook_url,'') "
             "FROM managed_repos m "
             "LEFT JOIN user_repos u ON u.repo_key=m.repo_key AND u.user_id=? "
             "LEFT JOIN organization o ON o.id=m.org_id "
@@ -1905,7 +2010,10 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
             c.execute(
                 "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
                 "bot_gitcode_token, gitcode_webhook_token, bot_username, created_at, 0, 0, "
-                "COALESCE(host_status,''), COALESCE(org_id,''), '', COALESCE(is_org_repo,0) "
+                "COALESCE(host_status,''), COALESCE(org_id,''), '', COALESCE(is_org_repo,0), "
+                "COALESCE(vcs_status,''), COALESCE(vcs_missing_since,''), "
+                "COALESCE(vcs_last_error_code,''), COALESCE(vcs_next_probe_at,''), "
+                "COALESCE(webhook_url,'') "
                 "FROM managed_repos ORDER BY full_name")
         rows = c.fetchall()
         # autocommit=False 下 SELECT 会打开事务，同线程连接后续 SELECT 看到旧快照。
@@ -1921,6 +2029,14 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
             "org_id": (r[12] or "") if len(r) > 12 else "",
             "org_name": (r[13] or "") if len(r) > 13 else "",
             "is_org_repo": bool(r[14]) if len(r) > 14 else False,
+            # Issue #3759：VCS 存在性熔断（前端据此把孤儿仓库卡标红 + 展示处置提示）
+            "vcs_status": (r[15] or "") if len(r) > 15 else "",
+            "vcs_missing": ((r[15] or "") == "vcs_missing") if len(r) > 15 else False,
+            "vcs_missing_since": (r[16] or "") if len(r) > 16 else "",
+            "vcs_last_error_code": (r[17] or "") if len(r) > 17 else "",
+            "vcs_next_probe_at": (r[18] or "") if len(r) > 18 else "",
+            # Issue #4241：实际注册 hook 地址（空=存量未回填，判 unknown 不误报）
+            "webhook_url": (r[19] or "") if len(r) > 19 else "",
         } for r in rows]
 
 
@@ -2044,8 +2160,12 @@ def update_managed_repo_bot_token(repo_key: str, bot_token: str) -> dict:
         _warning = "webhook 重建失败，请到仓库页执行重检修复"
     # 统一入口：写 token + 清 host_user_id + 清 webhook_secret + 写 webhook_id
     _update_repo_bot_token(repo_key, bot_token, provider,
-                           webhook_token=bot_token, webhook_id=_new_hook_id)
+                           webhook_token=bot_token, webhook_id=_new_hook_id,
+                           # Issue #4241：重建成功时同步记录实际注册地址，供漂移判定
+                           webhook_url=(_webhook_url_for_provider(get_webhook_url(), provider)
+                                        if _new_hook_id else ""))
     return {"ok": True, "warning": _warning, "related_repos": _related_repos}
+
 
 def update_managed_repo_bot_username(repo_key: str, bot_username: str) -> bool:
     try:
@@ -2057,6 +2177,20 @@ def update_managed_repo_bot_username(repo_key: str, bot_username: str) -> bool:
     except Exception as e:
         log.warning(f"Update managed repo bot username failed: {e}")
         return False
+
+
+def get_managed_repo_bot_username(repo_key: str) -> str:
+    """Issue #3427：读托管仓绑定的 bot_username（bind 接口已校验持久化的 rc login）。"""
+    try:
+        with db_lock:
+            _row = _mg_db.cursor().execute(
+                "SELECT bot_username FROM managed_repos WHERE repo_key=? LIMIT 1",
+                (repo_key,)).fetchone()
+        return (_row[0] or "") if _row else ""
+    except Exception as e:
+        log.warning(f"Get managed repo bot username failed: {e}")
+        return ""
+
 
 def resolve_managed_repo_key(repo_owner: str, repo_name: str) -> str:
     """owner/repo → 带前缀 repo_key（按 managed_repos 候选集探针解析真实前缀）。
@@ -2340,6 +2474,21 @@ def _platform_bot_token(provider: str) -> str:
         return _decrypt_repo_secret(enc) or ""
     except Exception:
         return ""
+
+
+def global_bot_token_decrypt_failed(provider: str) -> bool:
+    """Issue #3427（复审 Spec-3）：平台行 bot token 密文存在但解不开。
+
+    `_platform_bot_token` 把解密失败吞成空串（与「未配置」不可区分）；本函数
+    供凭据解析器在读到空 token 时区分「确未配置」与「密文损坏/密钥变更」。
+    """
+    enc = _platform_bot_row(provider).get("token_enc") or ""
+    if not enc:
+        return False
+    try:
+        return not (_decrypt_repo_secret(enc) or "")
+    except Exception:
+        return True
 
 
 def get_global_gitcode_bot_token() -> str:
@@ -2796,11 +2945,14 @@ def _is_github_user_token_repo(repo_key: str) -> bool:
             if owner:
                 acc = get_grape_account_by_username(owner)
                 if acc:
-                    for i in get_user_identities_with_tokens(acc["id"]):
+                    for i in get_user_identities_with_tokens(acc["id"], strict=True):
                         if i.get("provider") == "github" and i.get("access_token"):
                             return False
-        except Exception:
-            pass
+        except Exception as e:
+            # Issue #3732：读失败降级必须可见（原 except:pass 会把 mgmt 库读失败
+            # 静默当"owner 无绑定"），决策继续走下一层（fail-open 口径不变）。
+            log.warning(f"user token degrade check: read external_identities failed "
+                        f"(credential_unavailable: mgmt_read_failed, repo={repo_key}): {e}")
     # 3. 全局 GitHub bot token
     # R12.11: 路径 B 仓库（host_user_id > 0）跳过全局 bot token 层（与主函数一致）
     # R14.13: 复用上方 _hid 避免重复 DB 查询
@@ -2835,11 +2987,12 @@ def get_github_token(repo_key: str = "") -> str:
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username, get_user_identities_with_tokens
             acc = get_grape_account_by_username(owner)
             if acc:
-                for i in get_user_identities_with_tokens(acc["id"]):
+                for i in get_user_identities_with_tokens(acc["id"], strict=True):
                     if i.get("provider") == "github" and i.get("access_token"):
                         return i["access_token"]
     except Exception as e:
-        log.warning(f"get_github_token: D32-patch fallback failed: {e}")
+        log.warning(f"get_github_token: D32-patch fallback failed "
+                    f"(credential_unavailable: mgmt_read_failed): {e}")
     return ""
 
 def _query_path_b_repos(provider: str = "gitcode") -> list[dict]:
@@ -2891,7 +3044,8 @@ def _query_path_b_repos(provider: str = "gitcode") -> list[dict]:
         return []
 
 def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitcode",
-                           webhook_token: str = "", webhook_id: str = ""):
+                           webhook_token: str = "", webhook_id: str = "",
+                           webhook_url: str = ""):
     """Issue #372 §13.2: 写入 managed_repos 的 bot token 字段（路径 B → A 升级用）。
 
     写入后 get_repo_token_with_refresh 第 2 步自动命中，pipeline 切路径 A。
@@ -2973,6 +3127,14 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
                             + " WHERE repo_key=?", (repo_key,))
                 except Exception as _be:
                     log.warning(f"_update_repo_bot_token: legacy column blank-out skipped ({_be})")
+            # Issue #4241：记录本次重建实际注册的 hook 地址（漂移判定基线）；
+            # 列缺失（未迁移库）时跳过，不阻断 token 主写。
+            if webhook_url:
+                try:
+                    c.execute("UPDATE managed_repos SET webhook_url=? WHERE repo_key=?",
+                              ((webhook_url or "").strip(), repo_key))
+                except Exception as _wu_e:
+                    log.warning(f"_update_repo_bot_token: webhook_url write skipped ({_wu_e})")
             _mg_db.commit()
     except Exception as e:
         log.warning(f"_update_repo_bot_token: update failed: {e}")
@@ -3046,7 +3208,9 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
                 setattr(auto_upgrade_path_b_repos, '_webhook_rebuild_failed', _webhook_rebuild_failed)
             else:
                 _update_repo_bot_token(_rk, bot_token, provider,
-                                       webhook_token=bot_token, webhook_id=_new_hook_id)
+                                       webhook_token=bot_token, webhook_id=_new_hook_id,
+                                       # Issue #4241：同步记录实际注册地址
+                                       webhook_url=_webhook_url_for_provider(get_webhook_url(), provider))
                 upgraded += 1
             # 限流保护：每次邀请间隔 1 秒
             time.sleep(1)
@@ -3389,23 +3553,151 @@ def get_webhook_url() -> str:
       `webhook_path` 追加**（`/webhook/gitcode`、`/webhook/gitlab` …），所以值里带的
       `/webhook/xxx` 会被 `_webhook_url_for_provider` 丢弃——填 `https://x/webhook/gitcode`
       与填 `https://x` 等价。
-    - 读取优先级：configs/server-config.json → meta.webhook_url → 空串。
+    - 读取优先级（Issue #4241 收敛为单一事实源）：meta.webhook_url →（为空时）
+      configs/server-config.json 作**种子**播种进 meta 并返回 → 空串。
+      运行时权威是 DB meta（可在线修改、多进程一致）；server-config.json 只在
+      meta 为空时提供一次初始值，避免「文件与 DB 双源漂移」导致 webhook 状态误判。
+      两源并存且取值不同时，首个读取点输出一次 WARN（meta 与新值都打印），提示
+      「运行时以 Admin 控制台为准、改文件不再生效」。
       不设 localhost 兜底，让 repos.py「未配置即拒（422）」的守卫生效。
     - 与 `get_server_base_url()` 同一事实的两个键：后者优先 server_base_url、并会把本键
       剥掉 `/webhook/*` 后缀使用；两个键目前并存（合并成单一键会影响 6 个读取点与自动探测
       落库路径，2026-11-15 裁定暂不合并，只在本注释与配置示例里写明口径）。
     """
+    global _WEBHOOK_URL_SEEDED, _WEBHOOK_URL_DIVERGENCE_CHECKED
     try:
-        from src.kernel.config import read_server_config
-        _wh = (read_server_config().get("webhook_url") or "").strip()
+        _wh = (get_meta_value("webhook_url") or "").strip()
         if _wh:
+            # Issue #4241（QA Notice）：meta 与 server-config.json 并存且取值不同时，
+            # 运行时沿用 meta（Admin 控制台）——首个读取点输出一次 WARN，避免升级后
+            # 「改文件不再生效」被静默吞掉（只做一次比对，不在热路径重复读文件）。
+            if not _WEBHOOK_URL_DIVERGENCE_CHECKED:
+                _WEBHOOK_URL_DIVERGENCE_CHECKED = True
+                try:
+                    from src.kernel.config import read_server_config
+                    _file_wh = (read_server_config().get("webhook_url") or "").strip()
+                except Exception:
+                    _file_wh = ""
+                if _file_wh and (normalize_webhook_address(_file_wh)
+                                 != normalize_webhook_address(_wh)):
+                    log.warning(
+                        "get_webhook_url: meta.webhook_url 与 configs/server-config.json "
+                        f"不一致（meta={_wh}, server-config={_file_wh}），"
+                        "运行时以 meta（Admin 控制台）为准；修改 server-config.json 不再生效")
             return _wh
     except Exception:
         pass
+    # meta 为空 → server-config.json 仅作一次性种子（播种后即成为权威，文件不再参与判定）
     try:
-        return (get_meta_value("webhook_url") or "").strip()
+        from src.kernel.config import read_server_config
+        _seed = (read_server_config().get("webhook_url") or "").strip()
+        if _seed:
+            if not _WEBHOOK_URL_SEEDED:
+                _WEBHOOK_URL_SEEDED = True
+                try:
+                    set_meta_value("webhook_url", _seed)
+                    log.info("get_webhook_url: seeded meta.webhook_url from server-config.json")
+                except Exception as _se:
+                    log.warning(f"get_webhook_url: seed meta.webhook_url failed: {_se}")
+            return _seed
     except Exception:
+        pass
+    return ""
+
+
+# 进程内一次性播种标记（meta 已写入后即不再写；重跑无副作用）
+_WEBHOOK_URL_SEEDED = False
+
+# Issue #4241：进程内一次性的「meta vs server-config.json 不一致」比对标记
+# （只告警一次，避免热路径反复读配置文件）
+_WEBHOOK_URL_DIVERGENCE_CHECKED = False
+
+
+def normalize_webhook_address(url: str) -> str:
+    """比对用地址归一化：scheme/host 小写、去尾斜杠、丢弃默认端口与 query/fragment。
+
+    Issue #4241：漂移判定只比「协议 + 主机 + 路径前缀」，避免尾斜杠/大小写/
+    查询串差异造成误报。
+    """
+    import urllib.parse as _up
+    _raw = (url or "").strip()
+    if not _raw:
         return ""
+    try:
+        _u = _up.urlsplit(_raw)
+    except Exception:
+        return _raw.rstrip("/").lower()
+    if not _u.scheme or not _u.netloc:
+        return _raw.rstrip("/").lower()
+    _scheme = _u.scheme.lower()
+    _netloc = _u.netloc.lower()
+    # 默认端口归一（https:443 / http:80 与省略端口等价）
+    if (_scheme == "https" and _netloc.endswith(":443")) or \
+            (_scheme == "http" and _netloc.endswith(":80")):
+        _netloc = _netloc.rsplit(":", 1)[0]
+    _path = (_u.path or "").rstrip("/")
+    return f"{_scheme}://{_netloc}{_path}"
+
+
+def webhook_state_for_row(webhook_id: int, registered_url: str,
+                          authority_url: str = "") -> str:
+    """Issue #4241 三态判定（纯函数，零远程调用）：ok / stale / absent / unknown。
+
+    - absent：webhook_id 为空/0（从未建立 hook）
+    - unknown：已建 hook 但落盘地址为空（存量行）或权威地址未配置——无判据，不误报 stale
+    - stale：落盘地址与权威地址前缀不一致（地址漂移，实际投递大概率已坏）
+    - ok：落盘地址与权威地址一致（含 hook 全路径 == 权威基址 + 平台路径）
+    """
+    try:
+        _hid = int(webhook_id or 0)
+    except (TypeError, ValueError):
+        _hid = 0
+    if _hid <= 0:
+        return "absent"
+    _registered = normalize_webhook_address(registered_url)
+    if not _registered:
+        return "unknown"
+    _authority = normalize_webhook_address(authority_url if authority_url
+                                           else get_webhook_url())
+    if not _authority:
+        return "unknown"
+    if _registered == _authority or _registered.startswith(_authority + "/"):
+        return "ok"
+    return "stale"
+
+
+def get_managed_webhook_url(repo_key: str) -> str:
+    """读仓库行落盘的「实际注册 hook 地址」（Issue #4241）。"""
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SELECT COALESCE(webhook_url,'') FROM managed_repos WHERE repo_key=?", (repo_key,))
+            row = c.fetchone()
+            return (row[0] or "") if row else ""
+    except Exception as e:
+        log.warning(f"Get managed webhook url failed: {e}")
+        return ""
+
+
+def webhook_state(repo_key: str) -> str:
+    """Issue #4241：仓库 webhook 三态（ok/stale/absent/unknown），纯本地判定。"""
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SELECT webhook_id, COALESCE(webhook_url,'') FROM managed_repos "
+                      "WHERE repo_key=?", (repo_key,))
+            row = c.fetchone()
+    except Exception as e:
+        log.warning(f"webhook_state: read failed for {repo_key}: {e}")
+        return "unknown"
+    if not row:
+        return "absent"
+    return webhook_state_for_row(row[0], row[1], get_webhook_url())
+
 
 def detect_webhook_from_host(host: str, forwarded_host: str = "", forwarded_proto: str = "") -> str:
     """Issue #372 §14.2.2: 从入站请求头推导 webhook_url。
@@ -3589,6 +3881,12 @@ def _read_refresh_token_from_identity(user_id: int, provider: str) -> str:
     - refresh_token 字段为空 → 返回空
     - 解密失败 → 返回空（safe 模式，不抛异常）
     - 解密成功 → 返回明文
+
+    口径 status IN (1, 4)：status=4 是「绑定仍在、token 已过期」，重新授权之外
+    唯一的自愈路径就是用行内 refresh_token 续期；只读 status=1 会让过期行永远
+    读不到 refresh_token（日志表现为 "no refresh_token"），把可续期误报成
+    「用户没给刷新权限」。与 `_has_refresh_token`（同一查询已有的 status IN
+    (1, 4) 口径）保持一致。
     """
     try:
         from src.kernel.session_manager import db_lock as _sm_dl
@@ -3598,7 +3896,7 @@ def _read_refresh_token_from_identity(user_id: int, provider: str) -> str:
             try:
                 c.execute(
                     "SELECT refresh_token FROM external_identities "
-                    "WHERE grape_user_id=? AND provider=? AND status=1",
+                    "WHERE grape_user_id=? AND provider=? AND status IN (1, 4)",
                     (user_id, provider),
                 )
                 row = c.fetchone()
@@ -4490,8 +4788,14 @@ def is_known_engine_name(name: str) -> bool:
     name = (name or "").strip().lower()
     if not name:
         return False
-    # 静态白名单（避免 lazy import 循环引用导致 always False）
-    _KNOWN = {"opencode", "codearts", "hermes", "codex", "cursor", "atomcode"}
+    # [P0b B3] 静态白名单改由 descriptor 派生（device_known 位；原硬编码 6 引擎
+    # 漏 dsh/hwcloud/aishell-dsh 曾致拒建占位行——散布点收编，新增引擎只落
+    # descriptor JSON）。异常回退静态表，防 descriptor 目录缺失时防幽灵失效。
+    try:
+        from src.domains.runtime.engine.descriptor import get_registry
+        _KNOWN = {c for c, d in get_registry().all().items() if d.get("device_known")}
+    except Exception:
+        _KNOWN = {"opencode", "codearts", "hermes", "codex", "cursor", "atomcode"}
     if name in _KNOWN:
         return True
     try:
@@ -5523,16 +5827,27 @@ def _split_url_configured_value(key: str) -> str:
     except Exception:
         return ""
 
+_URL_SPLIT_USAGE = {
+    "browser_callback_url": "浏览器回调",
+    "worker_connect_url": "worker 回连",
+    "task_business_api_url": "任务业务 API",
+}
+
+
 def get_url_split_warning() -> str:
-    """Issue #471 E1：拆分配置项错误的明确报错引导；配置正确返回空串。"""
+    """拆分配置项错误的明确报错引导；配置正确返回空串。
+
+    Issue #471 E1：浏览器回调 / worker 回连指向回环时告警；
+    Issue #3766：任务业务 API 基址（`task_business_api_url`）指向回环时同样告警——
+    远程 Agent 任务无法通过回环访问业务 API，会表现为 issues / git-repo 全 404。
+    """
     warnings = []
-    for _key in ("browser_callback_url", "worker_connect_url"):
+    for _key, _usage in _URL_SPLIT_USAGE.items():
         _v = _split_url_configured_value(_key)
         if not _v:
             continue
         _host = _v.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].lower()
         if _host in _LOOPBACK_HOSTS:
-            _usage = "浏览器回调" if _key == "browser_callback_url" else "worker 回连"
             warnings.append(
                 f"{_key} 当前指向本机回环地址 {_v}，{_usage}对外不可达；"
                 f"请在 configs/server-config.json 配置对外可访问地址后重启。"
@@ -5623,6 +5938,30 @@ def managed_repo_exists(repo_key: str) -> bool:
     except Exception as e:
         log.warning(f"Managed repo exists check failed: {e}")
         return False
+
+
+def managed_repo_exists_any_ci(repo_keys) -> bool:
+    """候选 repo_keys 中任一已登记即视为「已托管」（大小写不敏感，Issue #4246）。
+
+    与 ``managed_repo_exists`` 的差别是**不吞异常**：``LockAcquireTimeout``（#4295
+    等锁超预算）与查询失败原样上抛，由调用方按三态处理——「本进程繁忙」不得被静默
+    降级成「仓库未托管」（403 unhosted 不可重试，与 503 语义相悖）。
+    大小写不敏感与 ``resolve_repo_key_ci``（#3397 读取侧）同一比对口径：登记写法与
+    请求路径大小写可能不一致（`SongSpace/Flask-Blog` 登记、全小写路径访问）。
+    空候选集恒假（不匹配任何行）。
+    """
+    from src.kernel.repo_key import repo_key_casefold
+    folded = tuple(sorted({f for f in (repo_key_casefold(k) for k in (repo_keys or []) if k)
+                           if f}))
+    if not folded:
+        return False
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute(
+            f"SELECT 1 FROM managed_repos WHERE LOWER(repo_key) IN ({','.join('?' * len(folded))}) LIMIT 1",
+            folded)
+        return bool(c.fetchone())
+
 
 def _webhook_url_for_provider(base_url: str, provider: str) -> str:
     """webhook 回调 URL 的平台段由平台卡 webhook_path 决定（数据驱动，无平台字面量）。
@@ -5795,6 +6134,47 @@ def get_global_bot_token_for(provider: str) -> str:
     # D110：种子文件按 provider 取值（不再限于 gitcode/github 两平台的历史字段名）
     return _cached_get_meta(key, file_fallback_fn=lambda: _bot_seed_value(provider, "token"))
 
+#: 路径 A 全局 bot token 的来源标识（Issue #4351）
+#: `platform_row_undecryptable` 专指「平台行**有密文却解不开**」——与 `none`（三处皆空）
+#: 必须分开：前者是配置错/密钥轮换，后者是根本没配，运维处置完全不同。
+GLOBAL_BOT_TOKEN_SOURCES = ("platform_row", "meta", "file",
+                            "platform_row_undecryptable", "none")
+
+
+def global_bot_token_source(provider: str) -> str:
+    """路径 A 全局 bot token 的**实际来源**（Issue #4351「空串不再静默」）。
+
+    与 `get_global_bot_token_for` **同序同判据**（不新增第二套优先级）：
+      1. `platform_row` = grape_t_repo_platforms.bot_token_enc 有值且可解密（D110 真源）；
+      2. `meta`         = meta `global_bot_<provider>_token` 有值；
+      3. `file`         = 种子文件 `<provider>.token` 有值且迁移未完成窗口内生效；
+      4. `none`         = 三处皆空 —— 路径 A 仓库必然无可用凭据。
+
+    第四档之前先判「有配置却拿不到」：平台行 `bot_token_enc` 有密文但解密失败时返回
+    `platform_row_undecryptable`（复用 `global_bot_token_decrypt_failed` 的既有判据），
+    不得折叠成 `none` —— 把「密钥轮换/密文损坏」误归因成「没配」会让运维查错方向。
+    该分支只在前三级都拿不到 token 时才走：若平台行坏了而 meta/文件有值，实际生效的是
+    meta/文件，来源结论仍如实指向它们。
+
+    只在 token 为空时被消费（缺 token 告警 / 缺凭据 HTTP 回执），把「静默空串」
+    变成可归因结论：运维据此区分「没配」与「配错/被清」。空值不缓存（同
+    `_cached_get_meta` 的 D22 口径），故来源判定与当次解析结论一致。
+    """
+    try:
+        if _platform_bot_token(provider):
+            return "platform_row"
+        if get_meta_value(f"global_bot_{provider}_token"):
+            return "meta"
+        _migrated = get_meta_value("global_bot_token_migrated") == "1"
+        if not _migrated and _bot_seed_value(provider, "token"):
+            return "file"
+        if global_bot_token_decrypt_failed(provider):
+            return "platform_row_undecryptable"
+    except Exception as e:
+        log.debug(f"global_bot_token_source({provider}) failed: {e}")
+        return "none"
+    return "none"
+
 def get_global_gitee_bot_username() -> str:
     """统一入口：DB meta 表读取（60s 缓存）。
 
@@ -5958,6 +6338,66 @@ def _encrypt_repo_secret(plaintext: str) -> str:
         return plaintext
     from src.domains.mgmt.auth.credential_crypto import encrypt
     return encrypt(plaintext)
+
+
+def _clear_repo_path_b_identity(rk: str):
+    """写 rc 后的路径 A 化收尾（Issue #3427，仅清路径 B 身份与过期标记）。
+
+    清 managed_repos.host_user_id（否则解析器对路径 B 仓库跳过 rc/global）
+    + 清 bot_token_status 过期标记（新 token 写入时短路自动解除）。
+    注意：与 _update_repo_bot_token 不同口径——后者还清 webhook_secret、
+    写 webhook_id、同步 <p>_webhook_token 列（db.py:3071-3080），本函数不涉及。
+    清身份失败向上抛（调用方转 500），清状态失败仅告警。
+    """
+    from src.kernel.session_manager import db as _db, db_lock as _db_lock
+    with _db_lock:
+        _cur = _db.cursor()
+        _cur.execute("UPDATE managed_repos SET host_user_id='' WHERE repo_key=?", (rk,))
+        _db.commit()
+    try:
+        from src.domains.mgmt.public import set_repo_bot_token_status_any
+        set_repo_bot_token_status_any(rk, "")
+    except Exception as e:
+        log.warning(f"_clear_repo_path_b_identity: clear status failed: {e}")
+
+
+def set_repo_bot_credential_encrypted(repo_key: str, token: str) -> dict:
+    """Issue #3427：显式绑定仓库级 bot token（写入 grape_t_repo_credentials）。
+
+    加密写 rc（cred_type='bot'，S82 起唯一权威），再复用
+    `_clear_repo_path_b_identity`（与存量 _update_repo_bot_token 同一收尾：
+    清 bot_token_status 过期标记 + 清 managed_repos.host_user_id 转路径 A）。
+    调用方（PUT /api/repos/{owner}/{repo}/bot-token）在写入前必须已完成
+    上游校验（GET /user）。返回 upsert 结果 dict。
+    """
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(repo_key) or ""
+    if not rk:
+        raise ValueError("invalid repo_key")
+    from datetime import datetime as _dt
+    _updated_at = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+    from src.domains.insight import public as _insight_public
+    _prev_raw = ""
+    try:
+        _prev_raw = _insight_public.repo_credential_value(rk, "bot") or ""
+    except Exception:
+        _prev_raw = ""
+    _r = _insight_public.upsert_repo_credential_value(
+        rk, "bot", _encrypt_repo_secret(token or ""), _updated_at)
+    # Issue #3427（复审 Spec-5）：显式绑定 = 路径 A，rc 写入后清 host_user_id。
+    # 若清身份失败，回滚本次 rc 写入再向上抛——端点返回 500 时不得留下
+    # 「API 报失败但 rc 实际已写入」的分叉状态（避免旧值被覆盖后无法区分）。
+    try:
+        _clear_repo_path_b_identity(rk)
+    except Exception:
+        try:
+            _insight_public.upsert_repo_credential_value(
+                rk, "bot", _prev_raw, _updated_at)
+        except Exception as _rb_err:
+            log.warning(f"set_repo_bot_credential_encrypted: rollback rc failed "
+                        f"repo={rk}: {_rb_err}")
+        raise
+    return _r
 
 def get_repo_credential_value(repo_key: str, cred_type: str) -> str:
     """S80b：读 grape_t_repo_credentials 单表值（S82 起 rc 唯一权威、无条件；

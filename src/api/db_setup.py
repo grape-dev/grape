@@ -20,6 +20,8 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_DDL,
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
+    _OBS_WEBHOOK_REJECTS_DDL,
+    _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
 )
 from src.domains.mgmt.schema_ddl import (
     _EVENT_ROUTE_CONFIG_DDL,
@@ -81,6 +83,8 @@ from src.domains.runtime.schema_ddl import (
     _CHAT_MESSAGES_DDL,
     _GLOBAL_IM_BOT_CONFIG_DDL,
     _IM_INSTANCE_DDL,
+    # Issue #3799：渠道健康状态表（runtime 域，ret=-14 暂停可观测）
+    _CHANNEL_HEALTH_DDL,
     _VOD_CONVERSATIONS_DDL,
     _ISSUE_DDL,
     _AGENT_TASKS_DDL,
@@ -97,6 +101,10 @@ from src.domains.runtime.schema_ddl import (
     _DISTRIBUTED_LOCKS_DDL,
     _BRANCH_GUARD_STATE_DDL,
     _AUTOPILOT_EXECUTIONS_DDL,
+    _AUTOPILOT_PAYLOAD_GUARD_DDL,
+    # Issue #4366：events.agent_logs append-only 子表 + 存量清理快照
+    _EVENT_AGENT_LOGS_DDL,
+    _EVENT_AGENT_LOGS_BACKUP_DDL,
     _CUL_DDL,
     _SC_DDL,
     _TAKEOVER_SESSIONS_DDL,
@@ -409,6 +417,9 @@ _NEW_TABLES = [
     ("grape_t_skill_file", _SKILL_FILE_DDL),
     ("grape_t_skill_comment", _SKILL_COMMENT_DDL),
     ("grape_im_instance", _IM_INSTANCE_DDL),
+    # Issue #3799：渠道健康状态（ret=-14 风控暂停）——runtime 域状态表，
+    # 管理台/告警与渠道写侧共用同一真源（进程重启后仍可见）。
+    ("grape_t_channel_health", _CHANNEL_HEALTH_DDL),
     ("global_im_bot_config", _GLOBAL_IM_BOT_CONFIG_DDL),
     ("feishu_onboard_task", _FEISHU_ONBOARD_TASK_DDL),
     ("vod_conversations", _VOD_CONVERSATIONS_DDL),
@@ -468,6 +479,20 @@ CREATE TABLE IF NOT EXISTS event_active_guard (
     seq         INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (repo_key, issue_id, agent_type)
+)"""),
+    # ===== 评论派发幂等守卫（Issue #4088）=====
+    # 同一 (repo, agent, comment_id) 只派发一次：派发层先查后派，命中复用/短路
+    # 不新建任务段；event_seq 为首派事件 seq（幂等命中出参回显用），created_at
+    # 支撑重试窗口（GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS，TTL 兜底清理）。
+    ("grape_t_comment_dispatch_guard", """
+CREATE TABLE IF NOT EXISTS grape_t_comment_dispatch_guard (
+    repo_key    TEXT NOT NULL,
+    agent_type  TEXT NOT NULL,
+    comment_id  TEXT NOT NULL,
+    event_seq   INTEGER NOT NULL DEFAULT 0,
+    task_id     TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (repo_key, agent_type, comment_id)
 )"""),
     ("api_tokens", """
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -543,6 +568,10 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     # ===== Issue #150: Autopilot 定时自动化任务表 =====
     ("autopilot_tasks", _AUTOPILOT_TASKS_DDL),
     ("autopilot_executions", _AUTOPILOT_EXECUTIONS_DDL),
+    ("grape_t_autopilot_payload_guard", _AUTOPILOT_PAYLOAD_GUARD_DDL),
+    # Issue #4366：report_messages 的 agent_logs 只追加子表（不再整列重写 events）。
+    ("grape_t_event_agent_logs", _EVENT_AGENT_LOGS_DDL),
+    ("grape_t_event_agent_logs_backup", _EVENT_AGENT_LOGS_BACKUP_DDL),
     ("autopilot_subscriptions", _AUTOPILOT_SUBSCRIPTIONS_DDL),
 ]
 
@@ -626,6 +655,25 @@ _NEW_TABLES.extend([
 # （设计 DDL 无该列，本仓实现多加一列并记入文档：批量上报天然会重试）。
 _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
+])
+
+# ===== webhook 验签拒绝事实（Issue #3750）=====
+# 403 token mismatch 的每次拒绝落一行，供「同仓库 mismatch 速率」告警与
+# (ip, token_fp) 反查残留旧 secret；只存 sha256 短指纹，不存明文/前缀。
+_NEW_TABLES.extend([
+    ("grape_t_obs_webhook_rejects", _OBS_WEBHOOK_REJECTS_DDL),
+])
+
+# ===== runtime 凭据拒绝事实（Issue #3751）=====
+# 401 凭据拒绝每次落一行，供「同凭据指纹 + 同来源 IP 拒绝速率」平台告警与
+# (token_fp, ip, path) 反查残留 worker；只存 sha256 短指纹，不存明文/前缀。
+# 表名/主键随 PR #2157 架构复审 A6/A12 口径：grape_t_ 前缀 + 写入方生成的
+# 32 位字符串 UUID 主键（BoundedRowWriter uuid_id），禁自增 id。
+# 存量库建表 + (created_at, token_fp, ip) 时间窗索引由注册式迁移 202611260008
+# （建表）/ 202611260009（索引）
+# 补齐（_NEW_TABLES 只在新装库首跑，与 grape_t_obs_webhook_rejects 同理）。
+_NEW_TABLES.extend([
+    ("grape_t_obs_runtime_credential_rejects", _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL),
 ])
 
 # 需要 org_id 列的核心表
@@ -1112,6 +1160,15 @@ def _create_indexes():
         "CREATE INDEX IF NOT EXISTS idx_latency_log_path ON api_latency_log(path)",
         "CREATE INDEX IF NOT EXISTS idx_latency_log_duration ON api_latency_log(duration_ms)",
         "CREATE INDEX IF NOT EXISTS idx_latency_log_source ON api_latency_log(source)",
+        # Issue #3750: webhook 验签拒绝按**时间窗口**计数（告警求值 + 14 天留存清理都是
+        # `WHERE created_at >= ?` / `< ?` 且不带 repo_key 等值，故 created_at 必须在前；
+        # repo_key 作覆盖列供 GROUP BY / 反查，放第二列不参与范围裁剪。反序
+        # (repo_key, created_at) 对这种查询用不上索引，只能全表扫）。
+        # ⚠️ 索引本身已改注册式迁移 202611250006（PR #2157 门禁复审：写在这里的索引
+        # 存量库永不执行 → 生产仍全表扫）。仅保留本注释指向迁移，不再在此建索引。
+        # Issue #3751 的 (created_at, token_fp, ip) 索引同理不在老轨建：新表
+        # grape_t_obs_runtime_credential_rejects 的建表 + 索引由注册式迁移
+        # 202611260008/202611260009 完成（SQL 住属主域 runtime_credential_rejects）。
         # ===== Issue #103: 知识写入队列索引 =====
         "CREATE INDEX IF NOT EXISTS idx_kwq_status_retry ON knowledge_write_queue(queue_status, next_retry_at)",
         "CREATE INDEX IF NOT EXISTS idx_kwq_dim_created ON knowledge_write_queue(repo_key, scope, agent_type, issue_num, created_at)",
@@ -1167,8 +1224,10 @@ def _create_indexes():
                 if len(_rows) < 2:
                     continue
                 def _pri(_st):
+                    # Issue #4238：failed（失败待处置）需保留以供人工处置，优先级高于
+                    # completed/cancelled，避免重复行收口时把失败卡删掉。
                     return {"processing": 5, "awaiting_input": 4, "active": 4, "pending_review": 3,
-                            "completed": 2, "cancelled": 1}.get(_st or "", 0)
+                            "failed": 3, "completed": 2, "cancelled": 1}.get(_st or "", 0)
                 _keep = max(_rows, key=lambda r: (_pri(r[1]), r[2] or "", r[0]))
                 for _r in _rows:
                     if _r[0] != _keep[0]:
@@ -1240,15 +1299,54 @@ def _create_indexes():
         log.warning(f"Upgrade idx_tasks_repo_issue to UNIQUE failed: {e}")
 
 
+def _seed_owners_missing() -> list[str]:
+    """种子表归属自检：返回在 `table_ownership.json` 里查不到 owner 的种子表。
+
+    为什么要单独查：`_owned_skip` 只跳过「别家的表」；清单里**没有条目**时它一律放行。
+    三库模式下这种表会变成「谁都不种」——非 owner 库没建表 → 1146，owner 库以为别家
+    会种 → 数据静默缺失。所以每张种子表都必须在归属清单里有 owner。
+
+    守卫/清单本身不可用时放行（与 `_owned_skip` 的「不因守卫故障阻断启动」一致）；
+    只告警不中断启动。
+    """
+    try:
+        from src.kernel import table_ownership as _own
+        mapping = _own.owner_map() or {}
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"seed 归属自检跳过（归属清单不可用：{exc}）")
+        return []
+
+    missing: list[str] = []
+    for seed_key, json_file, table in _SEED_FILES:
+        if not (mapping.get(table) or "").strip():
+            missing.append(table)
+            log.error(
+                f"[SEED_OWNERSHIP] 种子表 `{table}` 在 table_ownership.json 无归属"
+                f"（seed_key={seed_key}, file={json_file}）→ 三库模式下无人导入"
+            )
+    return missing
+
+
 def _seed_from_json():
-    """首次运行时从 JSON 种子文件导入数据"""
+    """首次运行时从 JSON 种子文件导入数据。
+
+    种子表同样受表归属守卫约束：三库模式下别域的种子表由 owner 进程负责。
+    否则非 owner 库既没有种子目标表、也没有 meta 记账表，legacy 首跑必 1146
+    崩启动（2026-11-19 实测：mgmt 库无 agent_type/meta → startup failed）。
+    """
+    _seed_owners_missing()  # 归属清单缺条目会让种子静默不导入（只告警，不阻断）
+    seed_files = [(k, j, t) for (k, j, t) in _SEED_FILES if not _owned_skip(t, "seed")]
+    if not seed_files:
+        log.info("seed: 无本域归属的种子表，跳过（三库模式由 owner 域进程负责）")
+        return
+
     with db_lock:
         c = db.cursor()
         c.execute(runtime_mig.SELECT_META)
         row = c.fetchone()
         seeded_keys = set(row[0].split(",")) if row and row[0] else set()
 
-    for seed_key, json_file, db_table in _SEED_FILES:
+    for seed_key, json_file, db_table in seed_files:
         if seed_key in seeded_keys:
             log.info(f"Seed key '{seed_key}' already run, skip")
             continue
@@ -3318,6 +3416,75 @@ register_migration(
 )
 
 
+def _fn_create_autopilot_executions_table() -> None:
+    """Issue #3763：存量库补建 runtime 域表 autopilot_executions。
+
+    `autopilot_executions` 原先只挂在老轨 `_NEW_TABLES`（legacy 全量首跑清单）里，
+    已盖 legacy-stamp 的存量库启动只跑 `_MIGRATIONS`，所以该表永远不会补建：
+    worker 建执行记录时 `(1146) Table ... doesn't exist`，被 `_execute_task` 外层
+    except 吞成一条无上下文 ERROR，autopilot 静默失效（生产 33 条/时）。
+
+    归属 runtime（configs/table_ownership.json），故只登记 runtime 域并在 owner
+    连接上执行；CREATE IF NOT EXISTS + 幂等补列/索引，存量库重跑零写入。
+    """
+    if _owned_skip("autopilot_executions", "create table"):
+        return
+    conn = _migration_conn("runtime")
+    with (db_lock if conn is db else nullcontext()):
+        c = conn.cursor()
+        if not _table_present(c, "autopilot_executions"):
+            c.execute(_AUTOPILOT_EXECUTIONS_DDL)
+        for _col, _ddl in (
+            ("agent_type", "TEXT DEFAULT ''"),
+            ("findings_json", "MEDIUMTEXT DEFAULT ''"),
+            ("agent_task_id", "TEXT DEFAULT NULL"),
+            ("params_json", "MEDIUMTEXT DEFAULT ''"),
+            ("notified", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            _ensure_column(c, "autopilot_executions", _col, _ddl, strict=True)
+        for _idx in (
+            "CREATE INDEX IF NOT EXISTS idx_autopilot_exec_task "
+            "ON autopilot_executions(task_id)",
+            "CREATE INDEX IF NOT EXISTS idx_autopilot_exec_status "
+            "ON autopilot_executions(status)",
+            "CREATE INDEX IF NOT EXISTS idx_ap_exec_agent_task "
+            "ON autopilot_executions(agent_task_id)",
+        ):
+            c.execute(_idx)
+        conn.commit()
+
+
+def _postcheck_autopilot_executions_table() -> None:
+    """Issue #3763 复审加固：autopilot_executions 真在 runtime owner 库才盖章。
+
+    执行器对「fn 正常返回」即盖章。但本迁移在非 runtime owner 进程会被
+    `_owned_skip` 直接 return（或三库 DSN 缺失时 `_migration_conn` 回落进程库），
+    两种情况下表都没建，台账却被写入 → runtime 进程因「已盖章」不再执行，
+    表永久缺失。此处断言基表存在，缺表 raise 不盖章，交 owner 进程下次启动补齐。
+    """
+    conn = _migration_conn("runtime")
+    with (db_lock if conn is db else nullcontext()):
+        c = conn.cursor()
+        if not _base_table_present(c, "autopilot_executions"):
+            raise RuntimeError(
+                "202611240010 post_check 未收敛：runtime owner 库缺 autopilot_executions "
+                "基表（_owned_skip 跳过 / 回落进程库未命中），不盖章，待 owner 进程重试")
+
+
+register_migration(
+    # R3 换号：基线已发布最大号为 202611230012（tests/arch/test_migration_version_integrity.py
+    # 强制新增迁移必须大于该值），早前顺延到的 202611230006 落在历史区间内会被门禁拦下；
+    # 202611240001..009 均已被占用（含基线侧 #3349 的 202611240003 与 autopilot-task-dispatch-state
+    # 的 202611240007），顺延到未占用的 202611240010（名字/语义不变，仍只登记 runtime 域）。
+    version="202611240010",
+    name="create-autopilot-executions-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_create_autopilot_executions_table,
+    post_check=_postcheck_autopilot_executions_table,
+)
+
+
 def _fn_rebuild_grape_t_patrol_findings_unique() -> None:
     """部署验证实测发现（2026-11-02）：issue 级 finding（stalled_issue）task_id 恒为空串，
     原三列唯一键 UNIQUE(kind, task_id, event_seq) 使全部 issue 级发现共享同一键——
@@ -4627,9 +4794,15 @@ def verify_migration_targets(conn=None, domain: Optional[str] = None,
     检查项（域内目标表必须存在——QA：整表缺失 = 迁移目标没建出来，
     不能用 _table_present 包裹后静默 log.info 通过，必须判为失败）：
     - mgmt（单库/不筛域）：分类字典表必须存在，且一级活跃必须恰好 KEEP_L1_IDS；
+    - mgmt（单库/不筛域）：autopilot_tasks 状态三列的 COLUMN_DEFAULT 必须是空串
+      （`autopilot_dispatch_state.state_column_defaults_converged`）。加这一项的
+      原因：autopilot 状态列默认值迁移（现 202611250007）的判据在 PR #2157 前几版里把 NULL 与 '' 折成同一态，
+      迁移空转却盖章（假绿），那些「已盖章」的库启动时不会再跑 fn——只有把同一
+      后置校验挂到台账之外的核对点，旧判据盖章的库才会在启动日志暴露漂移；
+      SQLite 侧列定义本身带 DEFAULT ''，该函数直接通过（N/A）。
     - runtime（单库/不筛域）：skill 表必须存在，且必须含 cat_l1_id / cat_l2_id。
 
-    实现口径：两个检查项各委托属主域迁移模块的后置校验函数（表缺失/
+    实现口径：检查项各委托属主域迁移模块的后置校验函数（表缺失/
     集合不对/缺列均以 RuntimeError 报出，这里转成失败清单），api 层不再
     复制域内 SQL / id 字面量（tests/arch P0-2 棘轮 + QA C-1 单一真源）。
     表整张缺失 = 迁移目标没建出来，同样判失败（QA：不允许 _table_present
@@ -4663,6 +4836,16 @@ def verify_migration_targets(conn=None, domain: Optional[str] = None,
                 verify_org_repo_create_columns(conn=conn)
             except Exception as e:  # noqa: BLE001
                 failures.append(f"mgmt organization 仓库创建选项列后置校验失败: {e}")
+            try:
+                # PR #2157 复审 Required：台账之外再核一次状态三列默认值。旧判据
+                # （把 COLUMN_DEFAULT NULL 当已收敛）盖章的库不会重跑 202611250007，
+                # 只有这里能让「已盖章但目标未到位」在启动日志暴露。
+                from src.domains.mgmt.migrations.autopilot_dispatch_state import (
+                    state_column_defaults_converged,
+                )
+                state_column_defaults_converged(conn=conn)
+            except Exception as e:  # noqa: BLE001
+                failures.append(f"mgmt autopilot 状态列默认值后置校验失败: {e}")
         if dom in ("", "runtime"):
             try:
                 from src.domains.runtime.migrations.skill_detail_tables import (
@@ -4671,13 +4854,24 @@ def verify_migration_targets(conn=None, domain: Optional[str] = None,
                 verify_skill_classification_columns(conn=conn)
             except Exception as e:  # noqa: BLE001
                 failures.append(f"runtime skill 列后置校验失败: {e}")
+        if dom in ("", "insight"):
+            try:
+                # PR #2157 复审 R1：台账已盖章但目标缺失的存量库（表只在 _NEW_TABLES
+                # 登记过、建表迁移从未跑）不会重跑索引迁移，只有这里能让漂移进启动日志。
+                from src.domains.insight.observability.webhook_rejects import (
+                    verify_time_index as verify_webhook_rejects_index,
+                )
+                verify_webhook_rejects_index()
+            except Exception as e:  # noqa: BLE001
+                failures.append(f"insight grape_t_obs_webhook_rejects 表/时间窗索引后置校验失败: {e}")
     if failures:
         msg = "迁移目标后置校验失败（台账与目标不一致，需按域重跑）: " + "; ".join(failures)
         log.error(msg)
         if raise_on_fail:
             raise RuntimeError(msg)
     else:
-        log.info("迁移目标后置校验通过（分类一级集合 / skill 分类列 / organization 仓库列）")
+        log.info("迁移目标后置校验通过（分类一级集合 / skill 分类列 / organization 仓库列"
+                 " / autopilot 状态列默认值 / grape_t_obs_webhook_rejects 时间窗索引）")
     return failures
 
 
@@ -5274,6 +5468,53 @@ register_migration(
 )
 
 
+def _mig_issue3349_issue_repo_title_index() -> None:
+    """Issue #3349：建单查重改查平台库（`issue` 台账）→ 补 `(repo_key, title)` 索引。
+
+    查重 SQL 先按 `repo_key + title` 精确命中（索引定位，成本与仓内 issue 数无关）；
+    未命中再退回同仓 `TRIM(title)` 比对（兼容历史行标题两端带空白）。缺索引时每次
+    建单都要扫该仓库全部台账行，仓内 issue 越多越慢，正是本单要消除的线性成本。
+    幂等：索引已存在即跳过；失败只告警，不阻断启动（查重退回仓库级扫描仍可用）。
+    """
+    is_mysql = False
+    try:
+        from src.kernel.session_manager import _is_mysql_backend
+        is_mysql = _is_mysql_backend()
+    except Exception:
+        pass
+    _idx = "idx_issue_repo_title"
+    with db_lock:
+        c = db.cursor()
+        try:
+            if is_mysql:
+                # MySQL 下 repo_key/title 是 TEXT，必须带前缀长度
+                c.execute(
+                    "SELECT COUNT(*) FROM information_schema.statistics "
+                    "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='issue' "
+                    "AND INDEX_NAME=%s", (_idx,))
+                if c.fetchone()[0]:
+                    return
+                c.execute(f"CREATE INDEX {_idx} ON issue (repo_key(64), title(191))")
+            else:
+                c.execute("SELECT name FROM sqlite_master WHERE type='index' AND name=?", (_idx,))
+                if c.fetchone():
+                    return
+                c.execute(f"CREATE INDEX {_idx} ON issue (repo_key, title)")
+            db.commit()
+            log.info(f"Issue #3349: created index {_idx} on issue")
+        except Exception as e:
+            log.warning(f"Issue #3349 issue(repo_key,title) index failed (dedupe degrades to repo scan): {e}")
+
+
+register_migration(
+    "202611240003", "issue3349_issue_repo_title_index", "safe",  # Issue #3349: renumbered from 202611190001 (below baseline max 202611240002)
+    _mig_issue3349_issue_repo_title_index,
+    # `issue` 台账归 runtime 域（configs/table_ownership.json），必须登记到 owner 域执行：
+    # 按默认 mgmt 域跑时连接里没有 issue 表，CREATE INDEX 抛错被兜底吞掉，迁移照样盖章，
+    # 结果「已执行」但索引不存在（建单查重继续退化成整仓扫描）。
+    domains=("runtime",))
+
+
 def _ensure_case_insensitive_indexes():
     """Issue #348: 大小写不敏感唯一约束（DB 层纵深防御）。
 
@@ -5480,7 +5721,90 @@ def init_database():
     # 幂等 DDL（列已存在跳过）与盖章迁移语义解耦，每次启动执行。
     # （D44/S64 函数体在合并 squash 时一度丢失，2026-11-13 按 b439764fd 原形恢复。）
     _ensure_platform_storage_columns()
-    # MySQL with session_manager
+    # Issue #3897：启动期 schema 自检——跨域身份关系（external_identities 基表/视图）
+    # 缺失时立刻可诊断（生产曾出现「代码已上线、runtime 库视图未建」→ 每次身份解析 1146）。
+    # 失败不阻断启动（自检只负责可见性，修复交给迁移/部署脚本）。
+    _check_identity_relations()
+
+
+#: 启动自检覆盖的跨域身份关系（owner=mgmt；非 owner 库形态为跨域视图）。
+_IDENTITY_RELATIONS = ("external_identities", "grape_accounts")
+_IDENTITY_RELATION_REMEDIATION = (
+    "python3 scripts/domain_view_freshness.py --repair "
+    "（owner=mgmt 补建跨域视图；存量 mgmt 库缺基表时由迁移 202611230013 补建）")
+#: identity 读写的 owner 域（`grape_account_db` / `identity_lifecycle` 固定 `uow("mgmt")`）。
+_IDENTITY_DOMAIN = "mgmt"
+_IDENTITY_DOMAIN_REMEDIATION = (
+    "worker/event 进程需可见 GRAPE_DSN_MGMT（三库拓扑下不共享该 DSN 时请用 "
+    "GRAPE_3DB_ENV drop-in 统一下发）；缺 DSN 时 mgmt 域不可用，身份解析会降级为 []"
+    "（等同「无身份」，用户绑定/PAT 回填全部失效）")
+
+
+def _check_identity_domain() -> str:
+    """启动期自检：identity owner 域（mgmt）是否可路由。
+
+    Issue #3897 QA R1：identity 读写已固定 `uow("mgmt")`，三库拓扑下
+    `route_of("mgmt")` 在缺 `GRAPE_DSN_MGMT` 时抛 `DomainUnavailable`，被降级成
+    返回 `[]` —— 表现为「用户突然没有身份」，且只在业务日志里零星可见。
+    该检查把部署前置（DSN 可见性）变成启动那一刻的一条 ERROR（含 remediation），
+    不阻断启动：返回路由结果（"local"/"domain"），不可用时返回空串。
+    """
+    try:
+        from src.kernel.db_registry import route_of
+        return route_of(_IDENTITY_DOMAIN)
+    except Exception as _e:
+        log.error(
+            "schema self-check: identity domain '%s' unavailable (%s): starts degraded, "
+            "identity lookups return []; remediation: %s",
+            _IDENTITY_DOMAIN, _e, _IDENTITY_DOMAIN_REMEDIATION)
+        return ""
+
+
+def _check_identity_relations(relation_kind=None) -> list[str]:
+    """启动期自检：当前库是否具备身份域关系（基表或跨域视图）。
+
+    Issue #3897：`external_identities` 在生产 `grape_runtime` 缺失（1146），
+    属于「代码已上线、跨域视图未补建」的 schema 漂移。迁移只会补 owner 基表，
+    非 owner 库的视图由部署脚本 `scripts/domain_view_freshness.py --repair` 建
+    （补建清单在 `scripts/view_create_missing_allowlist.txt`）。
+    本自检把这种漂移在**启动那一刻**变成一条可 grep 的 ERROR（含库名与修复命令），
+    不再等业务请求逐条刷 WARNING。
+
+    返回缺失关系名列表（便于测试/运维断言）；探测异常只 WARN，绝不抛。
+    """
+    from src.domains.runtime.schema_probe import relation_kind as _default_probe
+
+    probe = relation_kind or _default_probe
+    missing: list[str] = []
+    # Issue #3897 QA R1：先确认 owner 域可路由（缺 DSN → ERROR + remediation），
+    # 再探测关系是否存在；两者都不阻断启动。
+    _domain_route = _check_identity_domain()
+    try:
+        from src.kernel.db_registry import current_domain, database_of
+        _db_label = database_of(current_domain() or "") or os.environ.get("DEVOPS_DB_NAME", "")
+    except Exception:
+        _db_label = ""
+    try:
+        with db_lock:
+            c = db.cursor()
+            for _table in _IDENTITY_RELATIONS:
+                if probe(c, _table) is None:
+                    missing.append(_table)
+    except Exception as _e:
+        log.warning(f"schema self-check (identity relations) skipped: {_e}")
+        return []
+    if missing:
+        log.error(
+            "schema self-check: identity relation(s) missing in db=%s (domain=%s route=%s): %s "
+            "(身份解析将 1146/降级); remediation: %s",
+            _db_label or "current", _IDENTITY_DOMAIN, _domain_route or "unavailable",
+            ",".join(missing), _IDENTITY_RELATION_REMEDIATION)
+    else:
+        log.info("schema self-check: identity relations present in db=%s (domain=%s route=%s) (%s)",
+                 _db_label or "current", _IDENTITY_DOMAIN, _domain_route or "unavailable",
+                 ",".join(_IDENTITY_RELATIONS))
+    return missing
+
 
 def _migrate_event_status_pending():
     """事件状态语义迁移（docs/weekly-07/seq-2310-health-gate-stuck-design.md §6.5.4）。
@@ -6761,6 +7085,15 @@ def _migrate_tables():
             log.info("Added managed_repos.host_status column")
     except Exception as e:
         log.warning(f"Add managed_repos.host_status column failed: {e}")
+    # ===== Issue #4241：managed_repos.webhook_url（实际注册 hook 地址，漂移判定基线） =====
+    try:
+        with db_lock:
+            c = db.cursor()
+            _ensure_column(c, "managed_repos", "webhook_url", "TEXT DEFAULT ''")
+            db.commit()
+            log.info("Added managed_repos.webhook_url column")
+    except Exception as e:
+        log.warning(f"Add managed_repos.webhook_url column failed: {e}")
     # ===== Issue #179: skill 表加 category_id 列（老库升级） =====
     try:
         with db_lock:
@@ -6946,6 +7279,10 @@ def _migrate_tables():
                 _ensure_column(c, "runtime_credentials", "tmp_percent", "REAL DEFAULT 0")
                 _ensure_column(c, "runtime_credentials", "bandwidth_percent", "REAL DEFAULT 0")
                 _ensure_column(c, "runtime_credentials", "bandwidth_mbps", "REAL DEFAULT 0")
+                # ⚠️ Issue #3773 的 4 个 acp_state_db_* / acp_resume_skipped_total 列**不在本段**：
+                # 本段属冻结老轨（存量库已盖 legacy-stamp，启动不执行），新增列写在这里
+                # 存量库永远没有该列 → 心跳 UPDATE 报 1054 Unknown column。这 4 列改走
+                # 注册式迁移 202611240006（domains/runtime/migrations/acp_state_db_metrics_columns.py）。
                 # 凭据名全局唯一:先清重(同名多行仅保留最小 id),再建唯一索引
                 c.execute(runtime_mig.DELETE_RUNTIME_CREDENTIALS)
                 c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_runtime_credentials_name ON runtime_credentials(name)")
@@ -7937,6 +8274,97 @@ register_migration(
     name="issue2432-events-failed-node-column",
     kind="safe",
     fn=_fn_add_events_failed_node,
+)
+
+
+def _fn_add_events_failure_info() -> None:
+    """Issue #3433: add events.failure_info for structured failure attribution.
+
+    Stores {"error_type","phase","phase_label","message","runtime","agent","exit_code"}
+    as JSON so the event detail page can render reason + phase + retry guidance.
+
+    events 属 runtime 域：三库拓扑下必须在该域连接上执行（mgmt 连接里没有该表），
+    否则归属守卫会静默跳过 ALTER 却照常盖章，runtime 库永远缺列。
+    """
+    from src.kernel.session_manager import db as _db
+    conn = _migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    _ensure_column(c, "events", "failure_info", "TEXT DEFAULT ''",
+                   allow_copy=True, strict=True, force=True)
+    conn.commit()
+    log.info("Added events.failure_info column (Issue #3433)")
+
+
+def _fn_rename_comment_dispatch_guard() -> None:
+    """Issue #4088 表名合规（架构闸 A6）：租户表必须用 grape_t_ 前缀。
+
+    comment_dispatch_guard 是 #4088 当晚新合入的租户表（按 repo_key/agent/comment 分域），
+    原名未带前缀。已建库的旧表就地 RENAME（保留数据 + 主键），全新库由 DDL 直接建新名；
+    两边都幂等：旧表不存在则跳过，新表已存在则不动。
+    """
+    from src.kernel.session_manager import db as _db
+    from src.kernel.ddl_safety import table_exists as _table_exists
+    conn = _migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    old, new = "comment_dispatch_guard", "grape_t_comment_dispatch_guard"
+    if _table_exists(c, old) and not _table_exists(c, new):
+        c.execute(f"ALTER TABLE {old} RENAME TO {new}")
+        log.info(f"Renamed table {old} -> {new} (Issue #4088 / architecture rule A6)")
+    conn.commit()
+
+
+register_migration(
+    version="202611240013",
+    name="issue3433-events-failure-info-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_add_events_failure_info,
+)
+
+
+register_migration(
+    version="202611240014",
+    name="rename-comment-dispatch-guard-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_rename_comment_dispatch_guard,
+)
+
+
+def _fn_create_comment_dispatch_guard_table() -> None:
+    """Issue #4088 建表迁移（架构闸 A6 轮2）：租户表不能只挂在老轨 `_NEW_TABLES`。
+
+    `_NEW_TABLES` 只在「版本表为空首跑」或 legacy 兜底时执行；存量库已盖 legacy-stamp、
+    三库模式下 runtime 域进程又只跑登记迁移（allow_legacy=False），两条路都到不了这段 →
+    表永不创建，`claim_comment_dispatch_guard` 捕获异常后 fail-open 放行，派发幂等守卫
+    静默失效（#785/#995 同型事故）。本迁移补 kind=safe 建表，幂等：IF NOT EXISTS。
+
+    执行顺序：202611240014（RENAME 旧表）先跑，本迁移（202611240015）随后；
+    若全新库两表都无，014 空跑、本迁移建空表。
+    """
+    from src.kernel.session_manager import db as _db
+    conn = _migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    c.execute("""
+CREATE TABLE IF NOT EXISTS grape_t_comment_dispatch_guard (
+    repo_key    TEXT NOT NULL,
+    agent_type  TEXT NOT NULL,
+    comment_id  TEXT NOT NULL,
+    event_seq   INTEGER NOT NULL DEFAULT 0,
+    task_id     TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (repo_key, agent_type, comment_id)
+)""")
+    conn.commit()
+    log.info("Ensured table grape_t_comment_dispatch_guard (Issue #4088)")
+
+
+register_migration(
+    version="202611240015",
+    name="create-comment-dispatch-guard-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_create_comment_dispatch_guard_table,
 )
 
 
@@ -9153,6 +9581,12 @@ register_migration(
 # （mgmt 那份 0 行、runtime 反而缺）。迁移内容在 owner 域，只为把表补到正确库。
 from src.domains.runtime.migrations.ensure_cloud_sandboxes_table import MIGRATION as _M_CLOUD_SB
 register_migration(**_M_CLOUD_SB)
+# Issue #4366：events.agent_logs 拆条进 append-only 子表 + 存量 >100KB 大行清理（可回滚）。
+# 版本号 202611250016：基线前进后 202611250001..015 全部被占用（012=webhook_rejects_uuid_pk、
+# 013=payload_guard_uuid_pk、015=#4374 节点磁盘容量列；#4445 tmp-janitor 指标列原先占 014，
+# 现改号 202611260010），撞号会被版本表判「已执行」永久跳过，启动期还会 ERROR 报撞号。
+from src.domains.runtime.migrations.event_agent_logs import MIGRATION as _M_EVENT_AGENT_LOGS
+register_migration(**_M_EVENT_AGENT_LOGS)
 # 2026-11-18 Issue #113/seq 9946：agent_runtimes 缺 runtime_type / runtime_info 两列，
 # claim 查询 1054 → 引擎不 spawn。迁移只在 runtime 域执行（列在该域的表上）。
 from src.domains.runtime.migrations.ensure_runtime_type_info_columns import MIGRATION as _M_RT_COLS
@@ -9589,6 +10023,95 @@ register_migration(
 
 
 # ======================================================================
+# ===== Issue #3733：autopilot_tasks「不可派发」状态三列 + 存量一次性自检 =====
+# ======================================================================
+def _migration_202611240007_autopilot_dispatch_state() -> None:
+    """注册式入口：autopilot_tasks 状态三列 + 存量空指令行一次性幂等标记。
+
+    Issue #3733：拦截语义保留，但「拦截」不能再只靠每 tick 一条日志表达——
+    `autopilot_tasks` 此前没有任何「不可派发原因/健康状态」列，运营侧只能翻 Loki。
+
+    实现不在本文件（本模块是启动期装配，9000+ 行只留接线）：见
+    `src/domains/mgmt/migrations/autopilot_dispatch_state.py`。放本域的理由：
+    autopilot_tasks 归 mgmt（configs/table_ownership.json），补列必须由 owner 域执行；
+    含表名的 UPDATE 若留在 api 层会被 tests/arch/test_foreign_table_refs 判成
+    新增跨域引用（autopilot_tasks←api）。
+    """
+    from src.domains.mgmt.migrations.autopilot_dispatch_state import run
+
+    run()
+
+
+# 版本号避让：202611240004 已被 #3846 沙箱表迁移占用，本迁移顺延取
+# 202611240007（register_migration 撞号守卫：同号会被判「已执行」永久跳过）。
+register_migration(
+    version="202611240007",
+    name="autopilot-task-dispatch-state",
+    kind="safe",
+    domains=("mgmt",),   # autopilot_tasks 归 mgmt 域（configs/table_ownership.json）
+    fn=_migration_202611240007_autopilot_dispatch_state,
+)
+
+
+def _migration_202611250007_autopilot_state_column_defaults() -> None:
+    """存量库修列：三列 TEXT NOT NULL 无默认 → VARCHAR(255) NOT NULL DEFAULT ''。
+
+    2026-11-25 部署验证实测：`TEXT NOT NULL DEFAULT ''` 在 MySQL 8.0 落地为
+    `text NOT NULL DEFAULT NULL`，建单 INSERT 不给值即 1364，POST /api/autopilot/tasks
+    直接 500。列已存在时 `_ensure_column` 不改类型/默认，需独立迁移补一刀（幂等 MODIFY）。
+
+    kind=cleanup：MODIFY COLUMN 属危险 DDL，只走 `_destructive_ddl` 唯一入口（过
+    min_code_version 门槛 + MDL 归一）；被门槛拦截时 fn raise → 不盖章，下版本重试。
+    """
+    from src.domains.mgmt.migrations.autopilot_dispatch_state import ensure_state_column_defaults
+
+    ensure_state_column_defaults()
+
+
+def _postcheck_202611250007_autopilot_state_column_defaults() -> None:
+    """盖章前校验三列默认值确已收敛为空串（Issue #3648 第 6 条约定）。"""
+    from src.domains.mgmt.migrations.autopilot_dispatch_state import (
+        state_column_defaults_converged,
+    )
+
+    state_column_defaults_converged()
+
+
+register_migration(
+    version="202611250007",
+    name="autopilot-state-column-defaults",
+    kind="cleanup",
+    domains=("mgmt",),
+    fn=_migration_202611250007_autopilot_state_column_defaults,
+    post_check=_postcheck_202611250007_autopilot_state_column_defaults,
+)
+
+
+# Issue #3759：managed_repos 补仓库级 VCS 存在性熔断台账列（孤儿仓库卡 4xx 熔断）。
+# 实现住 mgmt 域（managed_repos 归 mgmt），本处只做注册接线。
+#
+# version/name/kind 用字面量登记（不用 `**_MIGRATION`，与 #3877/#4339 同口径）：
+# tests/api/test_migration_track_guard.py 的静态唯一性/格式守卫只解析字面量与
+# 模块级字符串常量，`**_M` 形式对守卫不可见 → 撞号无法在 CI 暴露，只能等上线后
+# 由启动期「同号不同名」守卫报错（该号会被判已执行永久跳过，DDL 不执行）。
+# 取号以基线尖端为准：基线 #4262 已把 001/003/004/005 重新编排
+# （001=events-cascade、003=events-payload-mediumtext、004=payload-guard），
+# 本条沿用基线分配给 repo-vcs-health 的 202611250005。
+from src.domains.mgmt.migrations.repo_vcs_health_columns import (  # noqa: E402
+    add_repo_vcs_health_columns as _fn_repo_vcs_health_columns,
+    verify_repo_vcs_health_columns as _post_repo_vcs_health_columns,
+)
+register_migration(
+    version="202611250005",
+    name="repo-vcs-health-breaker-columns",
+    kind="safe",
+    fn=_fn_repo_vcs_health_columns,
+    domains=("mgmt",),
+    post_check=_post_repo_vcs_health_columns,
+)
+
+
+# ======================================================================
 # ===== 沙箱控制面 schema（feat/devbox-sandbox-integration7 移植，2026-11-10）=====
 # ===== i7 侧原注册于 202611040005-009（毒号段），此处以新号 202611100001 重注册，
 # ===== DDL 与列集取自 i7 现值（IF NOT EXISTS/_ensure_column 幂等）。
@@ -9597,7 +10120,8 @@ register_migration(
 _SANDBOX_CONTROL_TABLES: list[tuple[str, str]] = [
     # Issue #3527（2026-11-20）：grape_t_cloud_sandboxes 已从本组摘除。
     # 该表归 runtime（configs/table_ownership.json: tables.grape_t_cloud_sandboxes=runtime），
-    # runtime 侧已有双实现：202611180001 ensure_cloud_sandboxes_table()（带所有权守卫）
+    # runtime 侧已有双实现：202611240004 ensure_cloud_sandboxes_table()（带所有权守卫；
+    # 原号 202611180001 撞号 renumber，Issue #3846）
     # 与 src/domains/runtime/agents/sandbox/schema.py::ensure_sandbox_tables()。
     # 保留在这里会让 mgmt 进程额外建出第三份同名空表，把沙箱列表读成 0 行。
     # 本组剩余表全部归 mgmt；摘表不影响 202611110007 的 _ensure_column 列补齐段。
@@ -9782,7 +10306,8 @@ def _migration_sandbox_control_plane_schema() -> None:
 
     Issue #3527：本组表全部归 mgmt；函数体逐表过归属守卫，使「已配 DSN 但未注入
     迁移属主（不筛域）」形态下 runtime/insight 进程也不会越权建出 mgmt 同名空表。
-    grape_t_cloud_sandboxes 已摘出本组，由 runtime 域 202611180001 建表。
+    grape_t_cloud_sandboxes 已摘出本组，由 runtime 域 202611240004 建表（原号
+    202611180001 撞号 renumber，Issue #3846）。
     """
     with db_lock:
         c = db.cursor()
@@ -9849,7 +10374,8 @@ def _migration_sandbox_control_plane_schema() -> None:
 # 迁移时已顺延到 003）撞号——同号迁移被判「已执行」永久跳过。顺延到 202611110007
 # （004-006 已被 #1208 selector 占用，007 空闲）。迁移为幂等 DDL，重跑无损。
 # [Issue #3527] 本迁移只剩 mgmt 归属表（grape_t_cloud_sandboxes 已摘出并由 runtime
-# 域的 202611180001 负责），显式声明 domains 避免缺省域语义随摘表漂移；函数体内的
+# 域的 202611240004 负责——原号 202611180001 撞号 renumber，Issue #3846），显式声明
+# domains 避免缺省域语义随摘表漂移；函数体内的
 # runtime 列补齐段（runtime_credentials / agent_runtimes）由 _ensure_column 守卫跳过，
 # 真正落地在 runtime 域 202611170045 / 202611180002。
 register_migration(
@@ -10654,6 +11180,120 @@ register_migration(
 )
 
 
+def _fn_migrate_org_scene_vod_node() -> None:
+    """Issue #2321：存量组织场景首部补 org_vod（幂等）。
+
+    只升级仍等于旧 3 节点模板的场景；2 节点精简模板/用户自定义场景不动。
+    迁移失败必须抛出（执行器约定「抛错=不盖章，下次启动重试」），不吞异常。
+    """
+    if _owned_skip("devops_pipeline_scene", "migrate org scene vod node"):
+        return
+    from src.domains.mgmt import public as _mgmt_public
+
+    _changes = _mgmt_public.migrate_org_scene_vod_node()
+    if _changes:
+        log.info(f"Migrated {len(_changes)} org scene(s) to 4-node (org_vod) template")
+        _audit_ops_event("migrate_org_scene_vod_node", {
+            "migration": "202611260001",
+            "changed": len(_changes),
+            "scenes": _changes,
+        })
+
+
+register_migration(
+    version="202611260001",
+    name="add-org-vod-node-to-existing-org-scenes",
+    kind="safe",
+    fn=_fn_migrate_org_scene_vod_node,
+)
+
+
+def _fn_refresh_official_org_scene_template() -> None:
+    """Issue #2321：存量库刷新 scene_market 官方 org 模板（注册式迁移）。
+
+    老轨 ``_migrate_tables`` 在已盖章库不再执行，模板行会永久停在旧 3 节点；
+    这里由注册式迁移调用，保证升级后市场里的 org 模板也是 4 节点。
+    """
+    if _owned_skip("scene_market", "refresh official org scene template"):
+        return
+    from src.domains.mgmt import public as _mgmt_public
+
+    _pp = os.path.join(_CONFIG_DIR, "pipelines.json")
+    _changed = _mgmt_public.refresh_official_org_scene_template(_pp)
+    if _changed:
+        log.info("Refreshed official org scene template to 4-node pipeline")
+        _audit_ops_event("refresh_official_org_scene_template", {
+            "migration": "202611260002",
+            "changed": _changed,
+        })
+
+
+register_migration(
+    version="202611260002",
+    name="refresh-official-org-scene-template",
+    kind="safe",
+    fn=_fn_refresh_official_org_scene_template,
+)
+
+
+def _fn_normalize_org_scene_node_names() -> None:
+    """组织场景节点显示名归一为 vod/issue/coding/qa（幂等）。"""
+    if _owned_skip("devops_pipeline_scene", "normalize org scene node names"):
+        return
+    from src.domains.mgmt import public as _mgmt_public
+
+    _changed = _mgmt_public.normalize_org_scene_node_names()
+    if _changed:
+        log.info(f"Normalized node labels in {_changed} org scene(s)")
+        _audit_ops_event("normalize_org_scene_node_names", {
+            "migration": "202611260011",
+            "changed": _changed,
+        })
+
+
+register_migration(
+    version="202611260011",
+    name="normalize-org-scene-node-labels",
+    kind="safe",
+    fn=_fn_normalize_org_scene_node_names,
+)
+
+
+def _fn_add_managed_repo_analysis_branch() -> None:
+    """组织关联仓库的仓库地图分析分支（默认 main → dev，需用户显式选择）。"""
+    if _owned_skip("managed_repos", "add analysis_branch"):
+        return
+    with db_lock:
+        c = db.cursor()
+        _ensure_column(
+            c, "managed_repos", "analysis_branch", "TEXT DEFAULT ''",
+            allow_copy=True, strict=True,
+        )
+        db.commit()
+
+
+def _post_add_managed_repo_analysis_branch() -> None:
+    if _owned_skip("managed_repos", "check analysis_branch"):
+        return
+    with db_lock:
+        c = db.cursor()
+        cols, error = _managed_repos_columns_probe(c)
+    if error:
+        raise RuntimeError(
+            f"managed_repos column probe failed after migration: {error}")
+    if "analysis_branch" not in cols:
+        raise RuntimeError("managed_repos.analysis_branch missing after migration")
+
+
+register_migration(
+    version="202611260010",
+    name="add-managed-repo-analysis-branch",
+    kind="safe",
+    fn=_fn_add_managed_repo_analysis_branch,
+    post_check=_post_add_managed_repo_analysis_branch,
+)
+
+
 # ===== Issue #2150：组织上下文 + 组织知识库迁移（存量库幂等补建）=====
 def _fn_create_org_context_table() -> None:
     """建 org_context 表 + 查询索引（CREATE IF NOT EXISTS 幂等）。"""
@@ -10721,35 +11361,6 @@ register_migration(
     name="add-org-knowledge-columns",
     kind="safe",
     fn=_fn_add_org_knowledge_columns,
-)
-
-
-def _fn_normalize_org_domain_text() -> None:
-    """D105 第三批：存量 SQLite 库 org 域 id TEXT 化（幂等）。
-
-    背景：organization.id 的 TEXT 主键 DDL 只在全新库生效。存量库建表时仍是
-    ``INTEGER PRIMARY KEY AUTOINCREMENT``，而 create_org 已改为写入 uuid7 字符串
-    （TEXT 主键）——旧库创建组织会直接 ``datatype mismatch``，组织 provisioning
-    全链路不可用。MySQL 环境的 org 域 TEXT 化已由历史迁移盖章，
-    这里只处理 SQLite 旧 DDL（PRAGMA 重建，见 _normalize_org_domain_text）。
-
-    SQLite：organization 整表重建 + 各 org_id 引用列 TEXT 亲和 + 哨兵 0 → ''；
-    若列已 TEXT 且无混型行则零改动（幂等）。
-    """
-    from src.kernel.session_manager import _is_mysql_backend, db as _db, db_lock as _db_lock
-    if _is_mysql_backend():
-        # MySQL：历史迁移已把 org 域改为 VARCHAR/TEXT，无需重复处理。
-        return
-    with _db_lock:
-        _normalize_org_domain_text(_db)
-        _db.commit()
-
-
-register_migration(
-    version="202611183007",
-    name="normalize-org-domain-text",
-    kind="safe",
-    fn=_fn_normalize_org_domain_text,
 )
 
 
@@ -11122,6 +11733,37 @@ def _fn_normalize_org_domain_text() -> None:
     log.info(f"org domain text normalize 完成（本域改动: {n}）")
 
 
+def _fn_normalize_org_domain_text_sqlite() -> None:
+    """D105 第三批：存量 SQLite 库 org 域 id TEXT 化（幂等）。
+
+    背景：organization.id 的 TEXT 主键 DDL 只在全新库生效。存量库建表时仍是
+    ``INTEGER PRIMARY KEY AUTOINCREMENT``，而 create_org 已改为写入 uuid7 字符串
+    （TEXT 主键）——旧库创建组织会直接 ``datatype mismatch``，组织 provisioning
+    全链路不可用。MySQL 环境的 org 域 TEXT 化已由历史迁移盖章，
+    这里只处理 SQLite 旧 DDL（PRAGMA 重建，见 _normalize_org_domain_text）。
+
+    为什么单独保留：迁移 202611183007 已在各环境盖章，删号会让它永久跳过
+    （迁移台账按版本号判「已执行」）。后续的跨域 TEXT 化收敛到
+    202611190100（d105-org-domain-text-normalize），两者并存不重复执行：
+    本迁移在 MySQL 上直接返回，收敛版在 SQLite 上同样幂等。
+    """
+    from src.kernel.session_manager import _is_mysql_backend, db as _db, db_lock as _db_lock
+    if _is_mysql_backend():
+        # MySQL：历史迁移已把 org 域改为 VARCHAR/TEXT，无需重复处理。
+        return
+    with _db_lock:
+        _normalize_org_domain_text(_db)
+        _db.commit()
+
+
+register_migration(
+    version="202611183007",
+    name="normalize-org-domain-text",
+    kind="safe",
+    fn=_fn_normalize_org_domain_text_sqlite,
+)
+
+
 register_migration(
     version=_ORG_TEXT_MIGRATION_VERSION,
     name="d105-org-domain-text-normalize",
@@ -11238,7 +11880,12 @@ def _fn_add_autopilot_exec_params() -> None:
 
 
 def _fn_seed_org_repo_analyzer_skill() -> None:
-    """注册组织 AI 分析技能（通过 runtime public，避免 api 直写 skill 表）。"""
+    """注册组织 AI 分析技能（通过 runtime public，避免 api 直写 skill 表）。
+
+    命名口径（Issue #2321）：技能展示名是「能力名」，与受管自动化任务名分开维护——
+    自动化任务固定叫「组织仓库地图构建分析」（``org_analysis.managed_task_name``），
+    技能行保留「组织仓库 AI 分析」，避免历史技能行与分类清单被动改名。
+    """
     try:
         from src.domains.runtime import public as _rt_public
 
@@ -11522,6 +12169,66 @@ register_migration(
 )
 
 
+def _patrol_scan_indexes_post_check() -> None:
+    """Issue #3813 post_check：runtime 两条巡检索引在位（缺=不盖章）。"""
+    from src.domains.runtime.migrations.patrol_scan_indexes import (
+        verify_patrol_scan_indexes as _impl,
+    )
+    _impl()
+
+
+def _patrol_findings_indexes_post_check() -> None:
+    """Issue #3813 post_check：mgmt 两条 findings 索引在位（缺=不盖章）。"""
+    from src.domains.mgmt.migrations.patrol_findings_indexes import (
+        verify_patrol_findings_indexes as _impl,
+    )
+    _impl()
+
+
+def _fn_patrol_scan_indexes() -> None:
+    """Issue #3813：巡检候选扫描复合索引（events/agent_tasks，runtime 域）。
+
+    列序依据与 EXPLAIN 基线见
+    src/domains/runtime/migrations/patrol_scan_indexes.py 模块 docstring。
+    """
+    from src.domains.runtime.migrations.patrol_scan_indexes import (
+        ensure_patrol_scan_indexes as _impl,
+    )
+    _impl()
+
+
+def _fn_patrol_findings_indexes() -> None:
+    """Issue #3813：findings known-set / TTL 清理索引（grape_t_patrol_findings，mgmt 域）。"""
+    from src.domains.mgmt.migrations.patrol_findings_indexes import (
+        ensure_patrol_findings_indexes as _impl,
+    )
+    _impl()
+
+
+register_migration(
+    # Issue #3813 S52：巡检候选扫描的 events/agent_tasks 复合索引。列序依据
+    # （实测 EXPLAIN：等值列在前、范围列居中、排序/键集游标列在尾）标注在
+    # 迁移模块 docstring；post_check 保证「索引没建成但盖章」不可发生。
+    version="202611231001",
+    name="patrol-scan-composite-indexes",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_patrol_scan_indexes,
+    post_check=_patrol_scan_indexes_post_check,
+)
+
+
+register_migration(
+    # Issue #3813 S52：findings known-set covering 索引 + TTL 清理定位索引。
+    version="202611231002",
+    name="patrol-findings-scan-indexes",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_patrol_findings_indexes,
+    post_check=_patrol_findings_indexes_post_check,
+)
+
+
 register_migration(
     version="202611220005",
     name="session-token-key-column-width",
@@ -11646,3 +12353,1062 @@ from src.domains.runtime.migrations.skill_category_cutover import (
     MIGRATION as _M_SKILL_CUTOVER_MAP,
 )
 register_migration(**_M_SKILL_CUTOVER_MAP)
+
+
+# ===== Autopilot 环境性失败退避/熔断（Issue #3800）=====
+# 材质回写与列名同源于属主域（跨域守卫 P0-2），这里只做登记：
+#   mgmt 侧 202611230003：autopilot_tasks 增 5 列（连续失败/错误码/离线起算/退避截止/熔断位）；
+#   runtime 侧 202611230004：autopilot_executions 增 error_code（失败分类落库）。
+# 两条均 kind=safe + post_check（列存在性可判定才盖章）。version/name/kind 用字面量
+# 登记（不用 `**_MIGRATION`），否则 tests/api/test_migration_track_guard.py 的
+# 版本号唯一性与格式守卫解析不出该条，会漏看。
+
+from src.domains.mgmt.migrations.autopilot_failure_state import (
+    add_failure_state_columns as _fn_autopilot_failure_state_columns,
+    verify_failure_state_columns as _post_autopilot_failure_state_columns,
+)
+register_migration(
+    version="202611230003",
+    name="autopilot-task-failure-state-columns",
+    kind="safe",
+    fn=_fn_autopilot_failure_state_columns,
+    domains=("mgmt",),
+    post_check=_post_autopilot_failure_state_columns,
+)
+
+from src.domains.runtime.migrations.autopilot_execution_error_code import (
+    add_error_code_column as _fn_autopilot_exec_error_code,
+    verify_error_code_column as _post_autopilot_exec_error_code,
+)
+register_migration(
+    version="202611230004",
+    name="autopilot-execution-error-code",
+    kind="safe",
+    fn=_fn_autopilot_exec_error_code,
+    domains=("runtime",),
+    post_check=_post_autopilot_exec_error_code,
+)
+
+
+# ===== 技能分类字典补种 content-generation（Issue #3798）=====
+# 背景：官方技能同步按 sub_scene 解析 skill.category_id，映射源是 mgmt 域
+# skill_category（is_active=1）；15 条种子里没有 content-generation，内容生成类
+# 技能每轮判未命中、category_id 恒 0（原实现还逐技能刷一条 WARNING）。
+# SQL 住属主域 migrations 下（跨域守卫 P0-2），这里只做注册引导。号段核对（提交前）：
+# 基线 arch-weekly-11 已用 202611240011（#3564 引擎优先级）/202611240012（#4063
+# review 点快照列），本迁移与 autopilot 状态列默认值改取 202611250007/008——同号
+# 异名会让台账按 version 判「已执行」永久跳过（PR #2157 复审 C1）。字面量登记
+# version/name/kind，供 tests/api/test_migration_track_guard.py 解析。
+
+from src.domains.mgmt.migrations.skill_category_content_generation_seed import (
+    seed_content_generation_category as _fn_seed_content_generation_category,
+    verify_content_generation_category as _post_content_generation_category,
+)
+register_migration(
+    version="202611250008",
+    name="skill-category-seed-content-generation",
+    kind="backfill",
+    fn=_fn_seed_content_generation_category,
+    domains=("mgmt",),
+    post_check=_post_content_generation_category,
+)
+
+# ===== takeover 会话租约 + 运行代际（Issue #4361）=====
+# takeover_sessions 归 runtime（跨域守卫 P0-2），补列 SQL 住 runtime/migrations 下；
+# 新装库由 schema_ddl._TAKEOVER_SESSIONS_DDL 直接带列，本迁移只服务存量库。
+# 存量 generation=0 不做代际围栏（渐进收紧），active 会话租约回填 token 到期时间。
+# 字面量登记 version/name/kind，供 tests/api/test_migration_track_guard.py 解析。
+
+from src.domains.runtime.migrations.takeover_lease_columns import (
+    add_takeover_lease_columns as _fn_takeover_lease_columns,
+    verify_takeover_lease_columns as _post_takeover_lease_columns,
+)
+register_migration(
+    version="202611260011",
+    name="takeover-lease-generation-columns",
+    kind="safe",
+    fn=_fn_takeover_lease_columns,
+    domains=("runtime",),
+    post_check=_post_takeover_lease_columns,
+)
+
+
+# ===== 存量 custom_fields 保留前缀清理（Issue #4066）=====
+# 写侧此前不校验 autopilot custom_fields，非法/保留条目长期留库、每次执行刷
+# `custom env ... rejected` WARNING。SQL 住属主域 migrations 下（跨域守卫 P0-2）：
+#   mgmt 侧 202611240001：清理 autopilot_tasks.custom_fields 与
+#   devops_pipeline_scene.advanced_options.custom_fields 的非法条目（幂等 + post_check）。
+# 字面量登记 version/name/kind，供 tests/api/test_migration_track_guard.py 解析。
+
+from src.domains.mgmt.migrations.autopilot_custom_fields_cleanup import (
+    cleanup_invalid_custom_fields as _fn_autopilot_cf_cleanup,
+    verify_custom_fields_clean as _post_autopilot_cf_cleanup,
+)
+register_migration(
+    version="202611240001",
+    name="autopilot-custom-fields-cleanup",
+    kind="cleanup",
+    fn=_fn_autopilot_cf_cleanup,
+    domains=("mgmt",),
+    post_check=_post_autopilot_cf_cleanup,
+)
+
+
+# ===== Issue #3789：场景节点 skill_id 存量收敛（repo→official 优先）=====
+# 只读/回写 devops_pipeline_scene + scene_market（mgmt 域），技能档位查询走
+# mgmt.public（skill 在 runtime 域，跨域守卫 P0-2）。幂等；post_check 判定
+# 「repo 级场景节点不得引用 user 档技能」收敛后才盖章。
+# 版本号取 202611240002（原 202611230003 与 Issue #3800 的 autopilot 失败状态列
+# 迁移撞号，合入基线时改号；迁移函数本身幂等，改号后重跑无副作用）。
+
+from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
+    MIGRATION as _M_SCENE_NODES_SKILL_ID_REPO_SCOPE,
+)
+register_migration(**_M_SCENE_NODES_SKILL_ID_REPO_SCOPE)
+# ===== external_identities 关系补齐（Issue #3897 B 组）=====
+from src.domains.mgmt.migrations.external_identities_relation import (
+    ensure_identity_relation as _fn_external_identities_relation,
+    verify_identity_relation as _post_external_identities_relation,
+)
+register_migration(
+    version="202611230013",
+    name="external-identities-relation",
+    kind="safe",
+    fn=_fn_external_identities_relation,
+    domains=("mgmt",),
+    post_check=_post_external_identities_relation,
+)
+
+
+# ===== 部署验证缺口修复：新增列曾经只落在冻结老轨（Issue #3731 / #3773）=====
+# 背景：`convert_fail_count`（#3731 的转换连败计数）曾登记在
+# `mgmt/migrations_ddl.py::ALTERS_USER_FEEDBACK_COLUMNS`；`acp_state_db_*` 4 列
+# （#3773 的 ACP state.db 指标）曾登记在 `runtime/migrations_ddl.py::ALTERS_ENGINE_CREDENTIAL_COLUMNS`
+# + `_migrate_tables()` 的 `_ensure_column` 段。这两个消费点都在**冻结老轨**：
+# 存量库（已盖 legacy-stamp 202610300001）启动时整段不执行 → 列永远不建 →
+# 读/写侧 1054 Unknown column（转换读侧首轮即崩；worker 心跳 UPDATE 全断）。
+# 修法：两批列都改成注册式迁移（kind=safe + post_check，列存在性可判定才盖章）。
+# version/name/kind 用字面量登记（不用 `**_MIGRATION`），否则
+# tests/api/test_migration_track_guard.py 的版本号唯一性/格式守卫解析不出该条。
+
+from src.domains.mgmt.migrations.feedback_convert_fail_count import (
+    add_convert_fail_count_column as _fn_feedback_convert_fail_count,
+    verify_convert_fail_count_column as _post_feedback_convert_fail_count,
+)
+register_migration(
+    version="202611240005",
+    name="issue3731-user-feedback-convert-fail-count",
+    kind="safe",
+    fn=_fn_feedback_convert_fail_count,
+    domains=("mgmt",),
+    post_check=_post_feedback_convert_fail_count,
+)
+
+from src.domains.runtime.migrations.acp_state_db_metrics_columns import (
+    add_acp_state_db_metrics_columns as _fn_acp_state_db_metrics_columns,
+    verify_acp_state_db_metrics_columns as _post_acp_state_db_metrics_columns,
+)
+register_migration(
+    version="202611240006",
+    name="issue3773-acp-state-db-metrics-columns",
+    kind="safe",
+    fn=_fn_acp_state_db_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_acp_state_db_metrics_columns,
+)
+
+# Issue #4445：worker /tmp janitor 指标列（注册式迁移，safe + post_check）。
+# 版本号取 202611260003：原 202611250014 与基线 #4366 的 event_agent_logs 迁移撞号
+# （其先合入并经 cb59f600f 核号占用 014），撞号会被版本表判「已执行」永久跳过；
+# rebase 至基线尖端（当日号段占用至 202611260002）后顺延取 003。
+from src.domains.runtime.migrations.tmp_janitor_metrics_columns import (
+    add_tmp_janitor_metrics_columns as _fn_tmp_janitor_metrics_columns,
+    verify_tmp_janitor_metrics_columns as _post_tmp_janitor_metrics_columns,
+)
+register_migration(
+    version="202611260003",
+    name="issue4445-tmp-janitor-metrics-columns",
+    kind="safe",
+    fn=_fn_tmp_janitor_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_tmp_janitor_metrics_columns,
+)
+
+# ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
+# 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
+# 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。
+from src.domains.runtime.migrations.node_disk_capacity_columns import (
+    add_node_disk_capacity_columns as _fn_node_disk_capacity_columns,
+    verify_node_disk_capacity_columns as _post_node_disk_capacity_columns,
+)
+register_migration(
+    version="202611250015",
+    name="issue4374-node-disk-capacity-columns",
+    kind="safe",
+    fn=_fn_node_disk_capacity_columns,
+    domains=("runtime",),
+    post_check=_post_node_disk_capacity_columns,
+)
+
+# ===== Issue #3877：events 级联补偿五列（存量 runtime 库仍缺列，1054 持续）=====
+# 背景：`cascade_reason` / `report_missing` / `triggered_by` / `cascade_task_status` /
+# `cascade_prev_event_status` 此前只登记在
+#   · `runtime/schema_ddl.py::_EVENTS_TABLE_DDL`（只服务新装库的 CREATE TABLE）；
+#   · `runtime/migrations_ddl.py::ALTERS_SESSION_EVENT_COLUMNS`（只被
+#     `_migrate_tables()` 消费，而它属**已冻结的 legacy 轨道**）。
+# 已盖 legacy-stamp（202610300001）的存量库启动时老轨整段不执行 → 五列永远不存在 →
+# `_cascade_event_terminal()` 的终态收敛 UPDATE 每条都 1054，事件终态不收敛、
+# event_active_guard 只能等 TTL（Issue #3877 生产证据：72 小时 54 次）。
+# 修法同 #3731/#3773：改成注册式迁移（kind=safe + post_check，五列在才盖章）。
+# version/name/kind 用字面量登记（不用 `**_MIGRATION`），否则
+# tests/api/test_migration_track_guard.py 的版本号唯一性/格式守卫解析不出该条。
+# 202611250001 由本条独占（PR #2157 门禁复审 Critical：同号另有 repo-vcs-health
+# / events-payload-mediumtext / payload-guard 三条，已分别 renumber 到
+# 202611250005 / 202611250003 / 202611250004）。
+from src.domains.runtime.migrations.events_cascade_columns import (
+    add_events_cascade_columns as _fn_events_cascade_columns,
+    verify_events_cascade_columns as _post_events_cascade_columns,
+)
+register_migration(
+    version="202611250001",
+    name="events-cascade-compensation-columns",
+    kind="safe",
+    fn=_fn_events_cascade_columns,
+    domains=("runtime",),
+    post_check=_post_events_cascade_columns,
+)
+
+from src.domains.runtime.migrations.agent_runtimes_probe_columns import (
+    add_agent_runtimes_probe_columns as _fn_issue4219_probe_columns,
+    verify_agent_runtimes_probe_columns as _post_issue4219_probe_columns,
+)
+register_migration(
+    # Issue #4219：本机探活改为「失败分级 + 连续 N 次软失败才降级」，落库侧依赖
+    # probe_last_ok_at（最近一次通过）与既有 probe_fail_count 配套；缺列时写入侧会
+    # 整段降级回旧口径 → 阈值语义永远不生效，故必须走注册式迁移补列（post_check 卡列存在）。
+    # 版本号 202611260007：取号口径同 #3759——先 rebase 到基线尖端再 grep 已占号顺延。
+    # 本条原取 006，base 追平后 #4354 synthetic-stage-backfill 改号占了 006
+    # （001/002 归 org 场景、003 归 #4445、004 归 #3819、005 归 release-guard、
+    # 006 归 #4354），故本条顺延取 007。
+    version="202611260007",
+    name="issue4219-agent-runtimes-probe-last-ok-at",
+    kind="safe",
+    fn=_fn_issue4219_probe_columns,
+    domains=("runtime",),
+    post_check=_post_issue4219_probe_columns,
+)
+
+# ============================================================================
+# Issue #4339：events.payload TEXT(65,535) → MEDIUMTEXT(16,777,215)
+#
+# 建表 DDL 已改（src/domains/runtime/schema_ddl.py::_EVENTS_TABLE_DDL），存量的
+# MySQL 库靠本条收敛：类型探测短路（已 mediumtext 零 DDL）+ _destructive_ddl
+# 收口（min_code_version 门槛）+ ALTER 后复检 DATA_TYPE（未生效就不盖章）。
+# 迁移 fn/常量/方言分支都在 runtime 域模块（events 归 runtime）。
+#
+# 版本号 202611250003（PR #2157 门禁复审 Critical）：本条与
+# repo-vcs-health-breaker-columns / events-cascade-compensation-columns /
+# create-autopilot-payload-guard-table 四条曾共用 202611250001——版本台账以
+# version 为键（INSERT OR REPLACE），同号后登记者会被判「已执行」永久跳过。
+# 现号段：001=events-cascade-compensation-columns（保留原号）、
+# 002=卡片表 payload mediumtext、003=本条、004=payload-guard 建表、
+# 005=repo-vcs-health-breaker-columns。
+# ============================================================================
+from src.domains.runtime.migrations.events_payload_mediumtext import (  # noqa: E402
+    migrate_events_payload_mediumtext as _fn_events_payload_mediumtext,
+    verify_events_payload_mediumtext as _post_events_payload_mediumtext,
+)
+register_migration(
+    version="202611250003",
+    name="issue4339-events-payload-mediumtext",
+    kind="safe",
+    fn=_fn_events_payload_mediumtext,
+    domains=("runtime",),
+    post_check=_post_events_payload_mediumtext,
+)
+
+# ============================================================================
+# Issue #4339 同批审计：grape_t_channel_outbound_card.payload 同为 TEXT
+#
+# IM 外发卡片体（markdown 卡片）超 64KB 同样会被 MySQL 静默截断，而该表是外发重试
+# 的唯一事实源 → 截断后重试发出的是坏卡片。形态与上一条完全一致，表归 mgmt 域。
+# ============================================================================
+from src.domains.mgmt.migrations.channel_outbound_card_payload_mediumtext import (  # noqa: E402
+    migrate_channel_outbound_card_payload_mediumtext as _fn_card_payload_mediumtext,
+    verify_channel_outbound_card_payload_mediumtext as _post_card_payload_mediumtext,
+)
+register_migration(
+    version="202611250002",
+    name="issue4339-channel-outbound-card-payload-mediumtext",
+    kind="safe",
+    fn=_fn_card_payload_mediumtext,
+    domains=("mgmt",),
+    post_check=_post_card_payload_mediumtext,
+)
+
+# ============================================================================
+# Issue #3740：bot 凭据回填（managed_repos 历史列 → grape_t_repo_credentials）
+#
+# 根因背景：rc（cred_type='bot'）在生产的 gitcode/github 侧**从未被回填**——此前
+# 只注册了 gitee/gitlab 四列的回填迁移（202611150004），而 gitcode/github 的
+# bot_*_token 列没有回填入口，于是 RepoBotToken 的 rc 查询恒 miss、100% 走 legacy
+# 列回落（8,872 条 WARNING/h）。
+#
+# 执行权责：生产执行由 sre 环节承接（脚本 + 盖章 + 验证），本模块提供三个幂等原语，
+# 不注册自动迁移——回填写生产数据属高风险动作（写错可致全站 token 解析失败），
+# 必须走「先 dry-run → 备份 → apply → verify → stamp」的受控流程。
+# ============================================================================
+
+#: 回填盖章版本号（未在源码注册 register_migration：由脚本显式盖章，幂等；
+#: 与 `grape_t_schema_migrations` 中现有号无冲突，取当日最大号 + 1）
+REPO_BOT_BACKFILL_VERSION = "202611220001"
+REPO_BOT_BACKFILL_NAME = "backfill-repo-bot-token-columns-to-rc"
+
+#: bot 凭据列（cred_type='bot'）：四个平台一一对应
+_REPO_BOT_TOKEN_COLS = ("bot_gitcode_token", "bot_github_token",
+                        "bot_gitee_token", "bot_gitlab_token")
+
+#: 全部平台凭据列（bot + webhook，供 `backfill_repo_credentials_from_columns` 用）
+_REPO_CRED_COLS = ("bot_gitcode_token", "gitcode_webhook_token",
+                   "bot_github_token", "github_webhook_token",
+                   "bot_gitee_token", "gitee_webhook_token",
+                   "bot_gitlab_token", "gitlab_webhook_token")
+
+
+def _managed_repos_columns_probe(c) -> "tuple[set[str], str]":
+    """managed_repos 列集合探测（sqlite PRAGMA / MySQL information_schema 双方言）。
+
+    返回 ``(columns, error)``：``error == ""`` 表示探测成功（``columns`` 可为空，
+    即库确实没有该表/列）；``error != ""`` 表示探测本身失败（驱动/权限/方言异常）。
+    二者必须区分——探列失败若被当成「无列」，回填/验证会静默零写入却报
+    ``coverage == 1.0``（Issue #2432 同族坑 + #3740 复审 Required）。
+    """
+    try:
+        from src.kernel.session_manager import _is_mysql_backend
+
+        is_mysql = bool(_is_mysql_backend())
+    except Exception:  # noqa: BLE001 - 探不到后端就按 sqlite 口径试 PRAGMA
+        is_mysql = False
+    if is_mysql:
+        try:
+            rows = c.execute(
+                "SELECT COLUMN_NAME FROM information_schema.columns "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='managed_repos'").fetchall()
+            return {r[0] for r in rows}, ""
+        except Exception as e:  # noqa: BLE001 - 探列失败显式上报，由调用方拒绝验证/盖章
+            msg = f"managed_repos column probe failed: {e}"
+            log.warning(msg)
+            return set(), msg
+    try:
+        return {r[1] for r in c.execute("PRAGMA table_info(managed_repos)").fetchall()}, ""
+    except Exception as e:  # noqa: BLE001
+        msg = f"managed_repos column probe failed: {e}"
+        log.warning(msg)
+        return set(), msg
+
+
+def _managed_repos_columns(c) -> "set[str]":
+    """managed_repos 列集合探测（仅返回列名，探列失败按「无列」处理）。
+
+    供既有只读调用方使用；需要区分「探列失败 / 真的无列」的验证与盖章路径
+    必须改用 ``_managed_repos_columns_probe``（Issue #3740 复审 Required）。
+    """
+    cols, _error = _managed_repos_columns_probe(c)
+    return cols
+
+
+def backfill_repo_credentials_from_columns() -> int:
+    """managed_repos 平台凭据列 → grape_t_repo_credentials 行（幂等：只填空）。
+
+    D99 归一映射：``bot_*_token`` → ``cred_type='bot'``、``*_webhook_token`` →
+    ``'webhook'``；行 id = UUID 主键首写。值按**原样拷贝**（列值与 rc 值同属 N3
+    通道加密形态，读侧解密口径一致；历史明文由读侧「明文兼容」覆盖）。
+
+    幂等：``INSERT OR IGNORE``（UNIQUE(repo_key, cred_type) 冲突即忽略），重复执行
+    零写入。列存在性守卫（双方言探测）：冷启动库无 gitee/gitlab 列时跳过零写入。
+
+    （Issue #3740：本函数在历史上的 squash 合并中丢失，而 `tests/mgmt/
+    test_s80_repo_credentials.py`、`test_s82_dualwrite_removal.py`、
+    `test_uc41_rc_schema.py` 一直 import 它——缺失即三处 ERROR。按 b439764fd
+    原形恢复，并把列探测改为双方言，避免 MySQL 拓扑静默零写入。）
+    """
+    from src.kernel.id_gen import uuid7_str
+
+    n = 0
+    per_col: dict = {}
+    with db_lock:
+        c = db.cursor()
+        cols = _managed_repos_columns(c)
+        if not cols:
+            return 0
+        for col in _REPO_CRED_COLS:
+            if col not in cols:
+                per_col[col] = 0      # 冷启动库无此列（F4 后新库只留 gitcode/github）
+                continue
+            cred_type = "bot" if col.startswith("bot_") else "webhook"
+            rows = c.execute(mgmt_mig.managed_repos_select_column(col)).fetchall()
+            k = 0
+            for repo_key, val in rows:
+                cur = c.execute(
+                    insight_mig.INSERT_IGNORE_GRAPE_T_REPO_CREDENTIALS,
+                    (uuid7_str(), repo_key, cred_type, val or ""))
+                k += int(getattr(cur, "rowcount", 0) or 0)
+            per_col[col] = k
+            n += k
+        db.commit()
+    if n:
+        log.info(f"grape_t_repo_credentials backfill of repo-registry columns: "
+                 f"{per_col} (rows filled={n})")
+    return n
+
+
+def _rc_bot_repo_keys() -> "set[str]":
+    """rc 中已有非空 bot 行的仓库集合。
+
+    走 insight 域公开读写口（凭据表归 insight），不在 api 层裸读外域表——跨域读
+    清单门禁（scripts/p4/scan_cross_domain_reads.py）按裸 SQL 记账，本函数因此
+    无新增读点；三库拓扑下由 insight public 的任意拓扑游标决定落哪台库。
+    """
+    try:
+        from src.domains.insight import public as _insight_public
+
+        rows = _insight_public.list_repo_credential_rows()
+    except Exception as e:  # noqa: BLE001 - 读失败按「无 rc 行」处理（回填只填空，最坏多插幂等行）
+        log.warning(f"rc bot rows read failed: {e}")
+        return set()
+    return {r[1] for r in rows if len(r) > 4 and r[2] == "bot" and (r[3] or "")}
+
+
+def backfill_repo_bot_token_columns_to_rc(dry_run: bool = False) -> dict:
+    """bot 列专用回填：managed_repos 的 ``bot_*_token`` 四列 → rc ``cred_type='bot'``。
+
+    与 gitee/gitlab 回填同款语义，但覆盖**全部平台**的 bot 列（gitcode/github 正是
+    本次生产 100% legacy 回落的来源），并补上：
+
+    - 值归一：列值可能为 N3 密文或历史明文 → ``_decrypt``（明文直通）→ ``_encrypt``
+      统一回填为密文（与写路径同构，读侧零特判）；单行解密失败 raw-copy 不阻断整档。
+    - 只填空：``INSERT OR IGNORE``，已有 rc 行（可能已轮换）绝不被列值覆盖。
+    - dry-run：默认只算计划（``filled`` 恒 0），供 sre 先看影响面再 apply。
+
+    返回 ``{dry_run, scanned, would_fill, filled, per_column, missing, probe_ok, error}``；
+    ``missing`` = 持有 legacy bot 值但没有 rc bot 行的仓库（回填后应为空）；
+    ``probe_ok=False`` = managed_repos 探列失败（``error`` 带原因），此档不可当作
+    「无缺口」消费——脚本必须失败退出（Issue #3740 复审 Required）。
+    """
+    from src.kernel.id_gen import uuid7_str
+
+    report: dict = {
+        "dry_run": bool(dry_run),
+        "scanned": 0,          # legacy 非空 (repo, col) 条目数
+        "would_fill": 0,       # 计划写入的 rc 行数（按仓库去重）
+        "filled": 0,           # 实际写入行数（dry-run 恒 0）
+        "per_column": {},
+        "missing": [],
+        "probe_ok": True,
+        "error": "",
+    }
+    try:
+        from src.domains.mgmt.user.db import _decrypt_repo_secret, _encrypt_repo_secret
+    except Exception as e:  # noqa: BLE001 - 加解密不可用则不做归一，宁可不动生产数据
+        log.warning(f"bot backfill: crypto import failed, skip: {e}")
+        return report
+
+    missing: "list[str]" = []
+    seen_missing: set = set()
+    rc_bot = _rc_bot_repo_keys()
+    with db_lock:
+        c = db.cursor()
+        cols, probe_error = _managed_repos_columns_probe(c)
+        if probe_error:
+            report["probe_ok"] = False
+            report["error"] = probe_error
+            return report
+        if not cols:
+            return report
+        for col in _REPO_BOT_TOKEN_COLS:
+            filled_col = 0
+            report["per_column"][col] = 0
+            if col not in cols:
+                continue      # 冷启动库无该平台的物理列（F4 终态）
+            for repo_key, val in c.execute(mgmt_mig.managed_repos_select_column(col)).fetchall():
+                report["scanned"] += 1
+                if repo_key in rc_bot:
+                    continue  # 已有 rc bot 行 = 权威，回填不覆盖
+                first_seen = repo_key not in seen_missing
+                if first_seen:
+                    seen_missing.add(repo_key)
+                    missing.append(repo_key)
+                    # (repo_key, 'bot') 一行唯一：计划行数 = 缺口仓库数
+                    report["would_fill"] += 1
+                if dry_run or not first_seen:
+                    # dry-run 只算计划；同仓库第二个 bot 列无新行可写
+                    continue
+                try:
+                    _norm = _encrypt_repo_secret(_decrypt_repo_secret(val or ""))
+                except Exception as _de:  # noqa: BLE001
+                    # 单行解密失败不阻断整档：保留列值原样回填（读侧明文兼容可读）
+                    log.warning(f"bot backfill: decrypt failed for {repo_key}.{col}, "
+                                f"raw copy: {_de}")
+                    _norm = val or ""
+                cur = c.execute(insight_mig.INSERT_IGNORE_GRAPE_T_REPO_CREDENTIALS,
+                                (uuid7_str(), repo_key, "bot", _norm))
+                wrote = int(getattr(cur, "rowcount", 0) or 0)
+                filled_col += wrote
+                report["filled"] += wrote
+            report["per_column"][col] = filled_col
+        if not dry_run:
+            db.commit()
+        else:
+            db.rollback()     # 只读扫描：不留下任何隐性写
+    report["missing"] = missing
+    if report["filled"]:
+        log.info(f"bot credential backfill -> grape_t_repo_credentials: "
+                 f"{report['per_column']} (rows filled={report['filled']})")
+    return report
+
+
+def verify_repo_bot_credential_backfill() -> dict:
+    """回填验证报告：legacy bot 列与 rc bot 行的覆盖差（回落分支下线前置）。
+
+    返回 ``{legacy_repos, rc_bot_rows, missing, coverage, per_column, probe_ok, error}``：
+    - ``legacy_repos``：持有非空 legacy bot 列的仓库数（回填源规模）
+    - ``rc_bot_rows``：rc 中非空 bot 行数（回填目标现状）
+    - ``missing``：持有 legacy 值但 rc 无 bot 行的仓库（回填缺口）
+    - ``coverage``：``1 - len(missing)/legacy_repos``（无 legacy 值时记 1.0）
+    - ``probe_ok``：``False`` = managed_repos 探列失败，``coverage`` 强制 0.0——
+      **探列失败绝不能伪装成「无缺口、覆盖 1.0」**（Issue #3740 复审 Required）。
+
+    验收口径：回填后 ``missing`` 为空、``coverage == 1.0``；生产下线判据再叠加
+    ``grape_repo_bot_legacy_fallback_total`` 窗口增量 == 0 且
+    ``repo_bot_hit_legacy_column`` 审计零命中（日志已限频，不再作为判据）。
+    """
+    report: dict = {"legacy_repos": 0, "rc_bot_rows": 0, "missing": [],
+                    "coverage": 1.0, "per_column": {}, "probe_ok": True, "error": ""}
+    rc_bot = _rc_bot_repo_keys()
+    with db_lock:
+        c = db.cursor()
+        cols, probe_error = _managed_repos_columns_probe(c)
+        if probe_error:
+            report["probe_ok"] = False
+            report["error"] = probe_error
+            report["coverage"] = 0.0
+            return report
+        if not cols:
+            return report
+        report["rc_bot_rows"] = len(rc_bot)
+        legacy: set = set()
+        for col in _REPO_BOT_TOKEN_COLS:
+            if col not in cols:
+                report["per_column"][col] = 0
+                continue
+            keys = {r[0] for r in c.execute(mgmt_mig.managed_repos_select_column(col)).fetchall()}
+            report["per_column"][col] = len(keys)
+            legacy |= keys
+        report["legacy_repos"] = len(legacy)
+        report["missing"] = sorted(legacy - rc_bot)
+    if report["legacy_repos"]:
+        report["coverage"] = round(
+            1.0 - len(report["missing"]) / float(report["legacy_repos"]), 4)
+    return report
+
+
+def stamp_repo_bot_credential_backfill() -> dict:
+    """回填盖章：把 ``REPO_BOT_BACKFILL_VERSION`` 写进 ``grape_t_schema_migrations``。
+
+    回落分支下线 checklist ①「回填迁移全量盖章」的凭证——没有台账行，后续没人能
+    证明「存量值确实进过 rc」，删分支就是拿全站 token 解析冒险。幂等：已存在同号
+    台账行时不重写（``already=True``），避免覆盖首次执行时间。
+    """
+    stamped_at = _now_iso()
+    with db_lock:
+        c = db.cursor()
+        existing = c.execute(
+            mgmt_mig.SELECT_GRAPE_T_SCHEMA_MIGRATIONS + " WHERE version=?",
+            (REPO_BOT_BACKFILL_VERSION,)).fetchone()
+        already = existing is not None
+        if not already:
+            c.execute(
+                mgmt_mig.UPSERT_GRAPE_T_SCHEMA_MIGRATIONS,
+                (REPO_BOT_BACKFILL_VERSION, REPO_BOT_BACKFILL_NAME, "backfill",
+                 stamped_at, 0, _fn_checksum(backfill_repo_bot_token_columns_to_rc)))
+        db.commit()
+    return {"version": REPO_BOT_BACKFILL_VERSION, "name": REPO_BOT_BACKFILL_NAME,
+            "stamped_at": stamped_at, "already": already}
+
+# ===== 引擎后端能力探针 + runtime 熔断（Issue #3928）=====
+# agent_runtimes 增 6 列：backend_status/backend_reason/backend_checked_at +
+# circuit_open_until/circuit_fail_count/circuit_half_open。新装库由
+# runtime schema_ddl 直接带列，本迁移只服务存量库；列在位才盖章。
+# 版本号避让：基线上 202611240001（#4066）、202611240002（#3789）、
+# 202611240010（#3763 autopilot_executions 补建）、202611240004（#3846 沙箱表）、
+# 202611240005（#3731 convert_fail_count）与 202611240006（#3773 ACP 指标列）
+# 已占用，本迁移顺延取 202611240008（register_migration 撞号守卫：同号会被判
+# 「已执行」永久跳过）。
+
+from src.domains.runtime.migrations.backend_health_columns import (
+    add_backend_health_columns as _fn_backend_health_columns,
+    verify_backend_health_columns as _post_backend_health_columns,
+)
+register_migration(
+    version="202611240008",
+    name="backend-capability-circuit-breaker-columns",
+    kind="safe",
+    fn=_fn_backend_health_columns,
+    domains=("runtime",),
+    post_check=_post_backend_health_columns,
+)
+
+# ===== Issue #4346：session 通道熔断 + LLM provider 校验列 =====
+# agent_runtimes 增 9 列：session_fail_streak/session_fail_total/
+# session_circuit_until/session_circuit_half_open/session_last_error_code/
+# session_last_failure_at/session_last_success_at + llm_provider_ok/llm_provider_reason。
+# 新装库由 runtime schema_ddl 直接带列，本迁移只服务存量库；列在位才盖章。
+# 版本号：基线 202611250001..202611250006 已被并行线占用（#4262 renumber 后含同一号码
+# 重复注册的存量撞号）；202611250007/008 随后被 #4262 的 autopilot 状态列默认值与技能
+# 分类补种占用并盖章，本迁移顺延取 202611250009（同号会被判「已执行」永久跳过）。
+from src.domains.runtime.migrations.session_circuit_columns import (
+    add_session_circuit_columns as _fn_session_circuit_columns,
+    verify_session_circuit_columns as _post_session_circuit_columns,
+)
+register_migration(
+    version="202611250009",
+    name="session-circuit-breaker-provider-columns",
+    kind="safe",
+    fn=_fn_session_circuit_columns,
+    domains=("runtime",),
+    post_check=_post_session_circuit_columns,
+)
+
+# ===== Issue #3794: agent_tasks(event_seq, status) 组合索引 =====
+# QA #1981 C1：该索引原先写进老轨 `_create_indexes()`，而老轨只在「版本表为空首跑」或
+# 「执行器异常兜底」时执行；存量库已盖 legacy-stamp 202610300001，启动时完全不跑，
+# 所以 1205 根因之一（NOT EXISTS 复核逐行扫 agent_tasks 热表）在生产实际未消除；
+# 三库模式下 runtime 域进程只跑登记迁移（allow_legacy=False），更是永远到不了那段。
+# 改注册式迁移后，存量库下次启动即补齐并盖章（幂等：IF NOT EXISTS）。
+# 版本号 202611240009：已发布最大号 202611230012，往后 202611240001（#4066）、
+# 202611240002（#3789）、202611240003（#3763）、202611240004（#3846 沙箱表）、
+# 202611240005（#3731 convert_fail_count）、202611240006（#3773 ACP 指标列）、
+# 202611240007（#3733 autopilot-task-dispatch-state）、202611240008（#3928
+# backend-capability-circuit-breaker-columns）在基线上均已占用，故本迁移取下一个
+# 空闲号 202611240009（同号会被判「已执行」而永久跳过，见
+# tests/arch/test_migration_version_integrity.py R1 唯一性守卫）。
+def _index_present(c, table: str, index_name: str) -> bool:
+    """索引是否已存在（MySQL 查 information_schema，SQLite 查 PRAGMA）。"""
+    try:
+        if _mysql_backend():
+            row = c.execute(
+                "SELECT 1 FROM information_schema.statistics "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=? LIMIT 1",
+                (table, index_name)).fetchone()
+            return bool(row)
+        return any(r[1] == index_name
+                   for r in c.execute(f"PRAGMA index_list('{table}')").fetchall())
+    except Exception as e:  # noqa: BLE001 - 判不出存在性按「不存在」处理，DROP 仍会被幂等兜住
+        log.debug(f"_index_present({table}.{index_name}) 探测失败: {e}")
+        return False
+
+
+def _fn_add_agent_tasks_event_seq_status_index() -> None:
+    """Issue #3794：补 (event_seq, status) 组合索引，并回收左前缀冗余索引。
+
+    SQLite 走 `CREATE INDEX IF NOT EXISTS`；MySQL 不支持该语法（1064），且 `status`
+    为 TEXT、建索引必须带前缀长度（否则 1170），故 MySQL 显式写 `status(191)`。
+    索引建不出来必须 raise（不盖章，下次启动重试）——吞掉异常会「版本号盖死、
+    热表仍逐行扫」，正是本次要修的 1205 根因。
+    """
+    from src.kernel.session_manager import db as _db, db_lock
+    # agent_tasks 属 runtime 域：三库模式下必须在该域连接上执行（mgmt 连接里没有该表）。
+    conn = _migration_conn("runtime", default=_db)
+    with (db_lock if conn is _db else nullcontext()):
+        c = conn.cursor()
+        if _mysql_backend():
+            # 三库拓扑下迁移走 db_registry._CompatCursor，mysql_compat 里「自动补 (191)
+            # 前缀」的特判只挂在它自己的 Cursor 上，这里不生效，必须显式写前缀。
+            # 重复索引按 1061 吞（并发/他进程已建，等价幂等）；其余异常上抛不盖章。
+            if not _index_present(c, "agent_tasks", "idx_agent_tasks_event_seq_status"):
+                try:
+                    c.execute(
+                        "CREATE INDEX idx_agent_tasks_event_seq_status "
+                        "ON agent_tasks(event_seq, status(191))")
+                except Exception as e:  # noqa: BLE001
+                    if "1061" in str(e) or "already exists" in str(e).lower():
+                        log.info("idx_agent_tasks_event_seq_status 已存在（1061），视为建成")
+                    else:
+                        conn.rollback()
+                        raise
+        else:
+            try:
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_agent_tasks_event_seq_status "
+                    "ON agent_tasks(event_seq, status)")
+            except Exception:
+                conn.rollback()
+                raise
+        # 左前缀冗余索引回收（QA #1981 M3）：组合索引已覆盖 event_seq 单列查询，
+        # 保留旧索引只会让热表每次状态回写多维护一棵树。不走 _destructive_ddl 的
+        # min_code_version 门槛：旧版本代码只按 event_seq 查询，新组合索引是它的超集，
+        # 删除不改任何查询语义，不存在蓝绿共存风险。
+        if _index_present(c, "agent_tasks", "idx_agent_tasks_event"):
+            try:
+                if _mysql_backend():
+                    # MySQL 的 DROP INDEX 必须带 ON 子句，SQLite 不允许带。
+                    c.execute("DROP INDEX idx_agent_tasks_event ON agent_tasks")
+                else:
+                    c.execute("DROP INDEX idx_agent_tasks_event")
+                log.info("dropped redundant idx_agent_tasks_event（组合索引已覆盖左前缀）")
+            except Exception as e:  # noqa: BLE001 - 冗余索引删不掉不该阻断索引补齐
+                log.warning(f"drop redundant idx_agent_tasks_event failed: {e}")
+        conn.commit()
+# ===== Issue #4063：审核点只读快照列（pending_review 内容幂等判据）=====
+# 语义：review_points / review_refs 记录**当前在位审核点**的内容与参考；
+# 是否在位由 issue.status 唯一决定（review_point.status 为派生投影），
+# 因此不需要额外的状态列，杜绝「内容列/状态列」双写漂移。
+def _fn_issue_review_point_columns() -> None:
+    """[202611240012 safe] Issue #4063：issue 增加 review_points / review_refs。
+
+    存量库补列；全新库由本迁移在 legacy 全量后执行同样补齐（注册式迁移，
+    不写老轨 _migrate_tables，避免已盖章库永不执行）。版本号取 202611240012：
+    基线上 202611240001（#4066）至 202611240010（#3763）已被占用，本 PR 的
+    #3564 引擎优先级迁移取 202611240011，本迁移顺延取 012；迁移函数幂等、
+    改号后重跑无副作用。
+    """
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    _ensure_column(c, "issue", "review_points", "TEXT DEFAULT ''", force=True, strict=True)
+    _ensure_column(c, "issue", "review_refs", "TEXT DEFAULT ''", force=True, strict=True)
+    conn.commit()
+
+
+register_migration(
+    version="202611240009",
+    name="add-agent-tasks-event-seq-status-index",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_add_agent_tasks_event_seq_status_index,
+)
+
+def _fn_create_grape_t_autopilot_payload_guard_table() -> None:
+    """Issue #3818：存量库补建 runtime 域表 grape_t_autopilot_payload_guard。
+
+    autopilot 定时任务反复投递同一份凭据外传载荷（1h 66 次、88+ 轮），调度侧无
+    dead-letter / 熔断。台账表归 runtime，由 owner 连接建；CREATE IF NOT EXISTS 幂等，
+    存量库重跑零写入（调度器首次使用还有一层惰性建表兜底）。
+    """
+    if _owned_skip("grape_t_autopilot_payload_guard", "create table"):
+        return
+    conn = _migration_conn("runtime")
+    with (db_lock if conn is db else nullcontext()):
+        c = conn.cursor()
+        if not _table_present(c, "grape_t_autopilot_payload_guard"):
+            c.execute(_AUTOPILOT_PAYLOAD_GUARD_DDL)
+        conn.commit()
+
+
+def _postcheck_create_grape_t_autopilot_payload_guard_table() -> None:
+    """post_check：台账表在位才盖章（Issue #3818 / PR #2157 复审 Critical）。
+
+    建表 fn 是「表在则零写」，但执行器以「fn 正常返回 = 盖章」为约定：没有后置
+    校验时，守卫跳过 / 撞号顶替的库只会留一行 ERROR，版本号照盖、下次不再重试。
+    本迁移曾是 202611250001 的四条同号迁移里**唯一没有 post_check** 的一条，
+    不收敛也只能靠日志发现，故补上：表缺失即 raise，不盖章、下次启动重试。
+    """
+    if _owned_skip("grape_t_autopilot_payload_guard", "post_check"):
+        return
+    conn = _migration_conn("runtime")
+    cursor = conn.cursor()
+    # 不显式关游标（与建表 fn / verify_repo_vcs_health_columns 同口径）：池化连接上
+    # close 失败会掩盖校验结论，而 arch 静默 except 棘轮也不允许为此新增吞异常。
+    if not _table_present(cursor, "grape_t_autopilot_payload_guard"):
+        raise RuntimeError(
+            "grape_t_autopilot_payload_guard 缺失（建表迁移未生效，不盖章，下次启动重试）")
+
+
+register_migration(
+    # Issue #3818 复审：原登记 202611250001，与基线并行合入的
+    # repo-vcs-health-breaker-columns / events-cascade-compensation-columns /
+    # issue4339-events-payload-mediumtext 撞号，导入期被判「已执行」而永久跳过
+    # （台账表存量库永远建不出来）。采用基线已定的当日未占用号 202611250004
+    # （PR #2157 门禁复审 Critical 同号段：002=卡片表 mediumtext、003=events
+    # payload mediumtext、004=本条、005=repo-vcs-health-breaker-columns），
+    # 重新编号后首跑必执行，且补了 post_check，不收敛会显式不盖章。
+    version="202611250004",
+    name="create-autopilot-payload-guard-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_create_grape_t_autopilot_payload_guard_table,
+    post_check=_postcheck_create_grape_t_autopilot_payload_guard_table,
+)
+
+
+def _migration_202611250013_payload_guard_uuid_pk() -> None:
+    """A6/A12：旧表（自增 id、无 grape_t_ 前缀）→ `grape_t_autopilot_payload_guard`（UUID 主键）。"""
+    from src.domains.runtime.migrations.payload_guard_uuid_pk import migrate
+
+    migrate()
+
+
+def _postcheck_202611250013_payload_guard_uuid_pk() -> None:
+    from src.domains.runtime.migrations.payload_guard_uuid_pk import converged
+
+    converged()
+
+
+register_migration(
+    version="202611250013",
+    name="payload-guard-uuid-pk",
+    kind="cleanup",
+    domains=("runtime",),
+    fn=_migration_202611250013_payload_guard_uuid_pk,
+    post_check=_postcheck_202611250013_payload_guard_uuid_pk,
+)
+
+
+# ===== Issue #3750：grape_t_obs_webhook_rejects 建表 + (created_at, repo_key) 时间窗索引 =====
+# 该索引此前只写在**冻结老轨** `_create_indexes()` 里：存量库已盖 legacy-stamp
+# 202610300001，启动时不跑老轨，于是 #3750 的「按时间窗计数」（告警求值 + 14 天
+# 留存清理都是 `WHERE created_at >= ?`）在生产实际仍是全表扫 —— 正是
+# tests/api/test_migration_track_guard.py::test_legacy_index_ddl_is_frozen 恒红的
+# 原因（该守卫禁止往老轨新增索引）。
+#
+# 两条注册式迁移（PR #2157 复审 C2，缺一不可）：
+#   · 202611240016 create-obs-webhook-rejects-table —— 建表。此前本表只登记在
+#     `_NEW_TABLES`（:643），而 `_create_tables()` 只在新装库首跑，存量库根本不跑，
+#     于是索引迁移每次 1146「no such table」、永远盖不上章，写侧只剩 WARNING 丢行
+#     （webhook_rejects._write_rows）。版本号取 202611240016（基线已占 001..015，
+#     且必须排在 202611250006 之前，否则首次启动建索引仍撞缺表）。
+#   · 202611250006 obs-webhook-rejects-time-repo-index —— 补索引。fn 自己再判一次表
+#     在位（台账已盖章/建表被跳过的库也能补齐），post_check 复核表 + 索引。
+# SQL 住属主域（insight）：`webhook_rejects.ensure_table / ensure_time_index / verify_*`。
+from src.domains.insight.observability.webhook_rejects import (  # noqa: E402
+    ensure_table as _fn_grape_t_obs_webhook_rejects_table,
+    verify_table as _postcheck_grape_t_obs_webhook_rejects_table,
+    ensure_time_index as _fn_grape_t_obs_webhook_rejects_time_index,
+    verify_time_index as _postcheck_grape_t_obs_webhook_rejects_time_index,
+)
+
+register_migration(
+    version="202611240016",
+    name="create-obs-webhook-rejects-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_webhook_rejects_table,
+    post_check=_postcheck_grape_t_obs_webhook_rejects_table,
+)
+
+register_migration(
+    version="202611250006",
+    name="obs-webhook-rejects-time-repo-index",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_webhook_rejects_time_index,
+    post_check=_postcheck_grape_t_obs_webhook_rejects_time_index,
+)
+
+
+# ===== Issue #3751：grape_t_obs_runtime_credential_rejects 建表 + 时间窗索引 =====
+# 与 202611240016/202611250006 同一形态：`_NEW_TABLES` 只在新装库首跑，存量库不跑，
+# 台账表必须由注册式迁移自己建（fn 幂等：表/索引缺失才建），post_check 复核表 + 索引。
+# SQL 住属主域（insight）：`runtime_credential_rejects.ensure_table / ensure_time_index / verify_*`。
+# 版本号：合并后的基线已占用 202611250001..015 与 202611260001..007（001 org 场景 vod
+# 节点补建、002 官方 org 场景模板刷新、003 #4445 tmp janitor 列、004 #3819
+# task_messages.tool_call_id、005 #4446 跨单放行审计表、006 #4354 合成阶段回填、007 #4219 探活列），且 202611250012 / 202611250013 已被
+# webhook-rejects-uuid-pk / payload-guard-uuid-pk 占用；本单两条迁移顺延取
+# 202611260008（建表）/ 202611260009（时间窗索引）
+# （同号会被判「已执行」而永久跳过，见 tests/arch/test_migration_version_integrity.py R1）。
+from src.domains.insight.observability.runtime_credential_rejects import (  # noqa: E402
+    ensure_table as _fn_grape_t_obs_runtime_credential_rejects_table,
+    verify_table as _postcheck_grape_t_obs_runtime_credential_rejects_table,
+    ensure_time_index as _fn_grape_t_obs_runtime_credential_rejects_time_index,
+    verify_time_index as _postcheck_grape_t_obs_runtime_credential_rejects_time_index,
+)
+
+register_migration(
+    version="202611260008",
+    name="create-obs-runtime-credential-rejects-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_runtime_credential_rejects_table,
+    post_check=_postcheck_grape_t_obs_runtime_credential_rejects_table,
+)
+
+register_migration(
+    version="202611260009",
+    name="obs-runtime-credential-rejects-time-dim-index",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_runtime_credential_rejects_time_index,
+    post_check=_postcheck_grape_t_obs_runtime_credential_rejects_time_index,
+)
+
+
+# ===== PR #2157 架构守护：表名前缀 + 字符串 UUID 主键（A6/A12）=====
+# 旧表（自增 id、无 grape_t_ 前缀）若已落库，搬行到新表并生成 UUID 主键后 DROP 旧表；
+# 未落库的库由 schema_ddl 的 CREATE IF NOT EXISTS 直接建新表，本迁移空转即盖章。
+def _migration_202611250012_webhook_rejects_uuid_pk() -> None:
+    from src.domains.insight.migrations.webhook_rejects_uuid_pk import migrate
+
+    migrate()
+
+
+def _postcheck_202611250012_webhook_rejects_uuid_pk() -> None:
+    from src.domains.insight.migrations.webhook_rejects_uuid_pk import converged
+
+    converged()
+
+
+register_migration(
+    version="202611250012",
+    name="webhook-rejects-uuid-pk",
+    kind="cleanup",   # 内含 DROP TABLE（危险 DDL，只走 _destructive_ddl）
+    domains=("insight",),
+    fn=_migration_202611250012_webhook_rejects_uuid_pk,
+    post_check=_postcheck_202611250012_webhook_rejects_uuid_pk,
+)
+
+
+register_migration(
+    version="202611240012",
+    name="issue-review-point-snapshot-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue_review_point_columns,
+)
+
+
+def _fn_add_agent_tasks_engine_priorities() -> None:
+    """Issue #3564：agent_tasks 补 `engine_priorities`（实例绑定优先级映射）。
+
+    场景 node 旁挂 engine_priorities 时，入队把 {engine_id: 1..9}（1 最高）写到本列；
+    空串 = 未配置 = 旧行为（claim_by_tag 优先级闸整体旁路）。存量库必须走
+    register_migration 才能补列（legacy 全量迁移段只在首跑执行）。
+
+    归属：`agent_tasks` owner=runtime（configs/table_ownership.json），故迁移必须
+    声明 `domains=("runtime",)`——否则三库模式下 mgmt 进程跑到跨库视图只会盖章
+    不建列、event(runtime) 进程又被域过滤永不执行，owner 库永远缺列（QA 2026-11-24）。
+    """
+    with db_lock:
+        c = db.cursor()
+        # 非 owner 库的 agent_tasks 是跨库视图：ALTER 必然 1346/1347，列只能加在
+        # owner 基表（grape_runtime_db）。视图场景跳过，等待 owner 库迁移。
+        if not _table_present(c, "agent_tasks") or not _is_base_table(c, "agent_tasks"):
+            log.info("agent_tasks 在本库非基表（视图/缺表），engine_priorities 归属 owner 基表，跳过 ALTER")
+            return
+        _ensure_column(c, "agent_tasks", "engine_priorities", "TEXT DEFAULT ''",
+                       allow_copy=True, strict=True)
+        db.commit()
+
+
+def _postcheck_agent_tasks_engine_priorities() -> None:
+    """后置校验：owner 基表含 `engine_priorities` 才盖章（Issue #3648 口径）。
+
+    非 owner 库/跨库视图没有该列属正常（列由 owner 基表保证），直接放行；只有
+    owner 基表缺列才抛错、不盖章，下次启动重试。
+    """
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "agent_tasks") or not _is_base_table(c, "agent_tasks"):
+            return
+        if not _uc_has_column(c, "agent_tasks", "engine_priorities"):
+            raise RuntimeError(
+                "202611240011 post_check 未收敛：agent_tasks 缺列 engine_priorities"
+                "（不盖章，下次启动重试）")
+    log.info("202611240011 post_check 通过：agent_tasks.engine_priorities 在位")
+
+
+register_migration(
+    version="202611240011",
+    name="issue3564-agent-tasks-engine-priorities",
+    kind="safe",
+    fn=_fn_add_agent_tasks_engine_priorities,
+    domains=("runtime",),
+    post_check=_postcheck_agent_tasks_engine_priorities,
+)
+
+
+# ===== Issue #4446：跨单放行审计表（发布前一致性断言的显式开关）=====
+# `allow_cross_issue` 打通后，跨单写入必须可追溯；审计表归 runtime（读写同在
+# src/domains/runtime/vcs/release_guard.py），SQL 住属主域 migrations。
+# 版本号 202611260005：base(weekly-13) 已占 202611260001（org 场景 vod 节点补建）与
+# 202611260002（官方 org 场景模板刷新），arch 线另占 003（#4445 tmp-janitor 改号）与
+# 004（#3819 tool_call_id），顺延续取 005；同号会被台账判「已执行」永久跳过。
+from src.domains.runtime.migrations.release_guard_audit_table import (  # noqa: E402
+    ensure_release_guard_audit_table as _fn_release_guard_audit_table,
+    _postcheck_release_guard_audit as _postcheck_release_guard_audit_table,
+)
+
+register_migration(
+    version="202611260005",
+    name="ensure-release-guard-cross-issue-audit",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_release_guard_audit_table,
+    post_check=_postcheck_release_guard_audit_table,
+)
+
+# ===== Issue #3819：task_messages.tool_call_id 补列 =====
+# tool_use/tool_finish 的 ACP toolCallId 此前只在实时 SSE fanout 透传，task_messages
+# 无该列 → 页面刷新/断线重连的 SSE 存量补发、跨 master DB 尾随与 GET /messages 回源
+# 都拿不到 id。新装库由 runtime/schema_ddl._TASK_MESSAGES_DDL 直接带列；存量库靠本条
+# 登记式迁移补列（legacy 轨道已盖 stamp，不会执行）。
+# 版本号 202611260004：arch 线已占用 202611250001..015（含 #4262 的 autopilot 状态列
+# 默认值 007、技能分类补种 008、session 熔断列 009、两张新台账 webhook_rejects /
+# payload_guard 的 UUID 主键顺延到 012/013、#4374 节点磁盘容量列 015），base(weekly-13)
+# 另占 202611260001（org 场景 vod 节点补建）与 202611260002（官方 org 场景模板刷新），
+# arch 线再占 003（#4445 tmp-janitor 改号）与 005（#4446 跨单放行审计表），本迁移取 004。
+# 同号异名会让台账按 version 判「已执行」永久跳过（PR #2157 复审 C1；
+# tests/api/test_migration_track_guard.py 撞号门禁红）。
+from src.domains.runtime.migrations.task_messages_tool_call_id import (  # noqa: E402
+    add_task_messages_tool_call_id as _fn_task_messages_tool_call_id,
+    verify_task_messages_tool_call_id as _post_task_messages_tool_call_id,
+)
+register_migration(
+    version="202611260004",
+    name="issue3819-task-messages-tool-call-id",
+    kind="safe",
+    fn=_fn_task_messages_tool_call_id,
+    domains=("runtime",),
+    post_check=_post_task_messages_tool_call_id,
+)
+
+# ===== Issue #4356：issue.stage 空值存量回填（202611250010，kind=backfill）=====
+# 15 行 stage NULL/'' 每次列表请求在 /mine、query_tasks 出口逐行 WARN（4 台主控合计
+# 174+ 条/小时），并被归一成 vod 让历史单在看板上显示错阶段。回填 SQL 住属主域
+# `src/domains/runtime/migrations/issue_stage_backfill.py`（issue/events 归 runtime，
+# P0-2 跨域棘轮：写在 db_setup 会新增 api→runtime 直查），这里只做登记接线。
+# 版本号 202611250010：合入基线 arch-weekly-11-ljt 后该日号段已用到 202611250015
+# （007 autopilot-state-column-defaults、012/013 UUID-PK、014/015 列补建），010/011
+# 仍未占用；取 010 与原 PR 号一致，避免撞号被判「已执行」。
+# 注：基线自身存在 014 撞号（#4366 vs #4445），属基线缺陷，与本条无关。
+# 幂等：WHERE stage IS NULL OR TRIM(stage)='' + 分批；post_check 断言脏行计数=0
+# 才盖章（不收敛则不盖章、下次启动重试）。
+from src.domains.runtime.migrations.issue_stage_backfill import (  # noqa: E402
+    migrate_issue_stage_backfill as _fn_issue_stage_backfill,
+    verify_issue_stage_backfilled as _post_issue_stage_backfill,
+)
+register_migration(
+    version="202611250010",
+    name="issue-stage-empty-backfill",
+    kind="backfill",
+    domains=("runtime",),
+    fn=_fn_issue_stage_backfill,
+    post_check=_post_issue_stage_backfill,
+)
+
+# ===== Issue #4354：合成卡 stage 回填（存量修正，新建档已显式写 stage）=====
+# issue 归 runtime；版本号 202611260006：基线尖端 arch-weekly-11-ljt@7e812a6514 已占用
+# 202611260001..202611260005（003 = #4445 tmp-janitor 改号等）；同号异名会被台账判
+# 「已执行」永久跳过、DDL 永不执行（#3759 取号口径：以 grep 已占号尾号 +1 顺延）。
+from src.domains.runtime.migrations.issue_synthetic_stage_backfill import (  # noqa: E402
+    backfill_synthetic_stage as _fn_issue_synthetic_stage_backfill,
+    verify_synthetic_stage as _post_issue_synthetic_stage_backfill,
+)
+register_migration(
+    version="202611260006",
+    name="issue4354-synthetic-stage-backfill",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue_synthetic_stage_backfill,
+    post_check=_post_issue_synthetic_stage_backfill,
+)

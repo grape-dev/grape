@@ -68,6 +68,7 @@ from src.api.issues_center import (  # noqa: F401
     _require_session_repo_token,
     _resolve_user_chat_bot,
     _run_notify,
+    _stage_for_new_card,
     cancel_issue_task,
     close_issue_tasks,
     confirm_issue_done,
@@ -81,7 +82,7 @@ from src.api.issues_center import (  # noqa: F401
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 
-def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
+def ensure_issue_task(repo_key: str, issue_number: str | int, title: str = "",
                       description: str = "", assignee: str = "",
                       event_type: str = "",
                       subtask_mode: int = -1,
@@ -105,15 +106,16 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
         owner = split_owner_repo(repo_key)[0] or ""
     except Exception:
         owner = ""
-    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee
-    if not assignee:
-        try:
-            from src.api.session_store import get_issue_stage
-            _st = get_issue_stage(repo_key, f"#{issue_number}")
-            if _st and _st.get("assignee"):
-                assignee = _st["assignee"]
-        except Exception:
-            pass
+    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee。
+    # Issue #4354：同一次查询结果供建档 stage 复用（锁外取好），避免 db_lock 内再查一次。
+    _stage_info = None
+    try:
+        from src.api.session_store import get_issue_stage
+        _stage_info = get_issue_stage(repo_key, f"#{issue_number}")
+    except Exception:
+        _stage_info = None
+    if not assignee and _stage_info and _stage_info.get("assignee"):
+        assignee = _stage_info["assignee"]
     # Issue #178: assignee 仍为空 → 使用 webhook 操作用户（sender），最后降级 owner
     if not assignee:
         if sender:
@@ -191,9 +193,11 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
             _subtask_val = subtask_mode if subtask_mode >= 0 else _get_issue_subtask_mode(repo_key, issue_number)
             _parent_val = _get_issue_parent(repo_key, issue_number)
             c.execute(
-                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
-                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?)",
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
+                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?)",
                 (user_id, target, repo_key, issue_number, title, description,
+                 _stage_for_new_card(repo_key, issue_number,
+                                     str((_stage_info or {}).get("stage") or "").strip()),
                  _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
                  sender.strip() or _get_gitcode_user_by_user_id(user_id or 0))
             )
@@ -370,7 +374,8 @@ def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str
     }, ensure_ascii=False)
 
 
-def _resolve_issue_task_id(repo_key: str, issue_number: int, title: str = "") -> int:
+def _resolve_issue_task_id(repo_key: str, issue_number: str | int,
+                           title: str = "") -> int:
     """解析 Issue 关联任务 id：已有行（含终态）复用，无行才补建。
 
     Issue #2792：Spec 要求「解析/补建 Issue 任务」，但**已终结任务不覆盖**——
@@ -381,15 +386,17 @@ def _resolve_issue_task_id(repo_key: str, issue_number: int, title: str = "") ->
     try:
         with db_lock:
             c = db.cursor()
+            # Issue #4328：ident 已是平台原生 str|int，禁止再 int() 强转
+            # （gitee 字符串 ident 会 ValueError；INTEGER 亲和对 str 数字等值命中）。
             c.execute("SELECT id FROM issue WHERE repo_key=? AND issue_number=? "
-                      "ORDER BY id DESC LIMIT 1", (repo_key, int(issue_number)))
+                      "ORDER BY id DESC LIMIT 1", (repo_key, issue_number))
             row = c.fetchone()
         if row and row[0]:
             return int(row[0])
     except Exception as e:
         log.warning(f"external complete #2792: issue task lookup failed "
                     f"repo={repo_key} issue=#{issue_number}: {e}")
-    return int(ensure_issue_task(repo_key, int(issue_number), title=title) or 0)
+    return int(ensure_issue_task(repo_key, issue_number, title=title) or 0)
 
 
 def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> dict:
@@ -568,24 +575,27 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.insight.public import resolve_error_messages
     task["errors"] = resolve_error_messages(task["errors"])
 
-    # 关联需求（repo_key + issue_id 去 '#'）
-    import re as _re
-    _num = _re.sub(r"[^0-9]", "", str(row[5] or ""))
+    # 关联需求（repo_key + 完整 ident）
+    # Issue #4341：不得抠数字串（`#IKXR3B` 曾变 "3"，事件/链接全串号）；
+    # ident 归一转发内核唯一入口。
+    from src.kernel.issue_ident import normalize_issue_ident
+    _num = normalize_issue_ident(row[5])
     task["issue"] = None
     task["events_count"] = 0
     task["latest_event"] = None
     if _num:
         try:
-            from src.domains.runtime.routes.issues import _group_events_by_issue, _group_read_failed
-            # Issue #4162（QA P2-2）：此处曾把单个 repo_key 字符串直接传给按
-            # repo_keys 列表聚合的函数（`str + []` → TypeError 被外层 except 吞掉），
-            # 自省接口的 events_count/latest_event 长期恒为 0——按列表传入修复。
+            from src.domains.runtime.routes.issues import (_group_events_by_issue,
+                                                          _group_read_failed,
+                                                          _issue_group_events)
+            # Issue #4341：桶键 = `<provider>:<ident>`，取值走单一助手
+            # （此前传裸字符串 repo_key，`repo_keys + params` 直接 TypeError 被吞，
+            # events_count/latest_event 恒空）；Issue #4162（QA P2-2）语义由助手统一承接
+            # （读失败→events_read_error 标识，不把 DB 抖动说成「没有事件」）。
             group = _group_events_by_issue([_repo])
-            # Issue #4162（QA P2-2）：聚合读失败时 events_count 仍是 0，但带
-            # events_read_error 标识——自省接口不得把 DB 抖动说成「没有事件」。
             if _group_read_failed(group):
                 task["events_read_error"] = True
-            evs = group.get(_num) or []
+            evs = _issue_group_events(group, [_repo], _num) or []
             task["events_count"] = len(evs)
             task["latest_event"] = evs[-1] if evs else None
             from src.api.session_store import get_issue_stage
@@ -623,12 +633,13 @@ def _require_repo_access(user: dict, repo_key: str):
     - 用户级（JWT / API Key）：repo_key 必须在该用户托管仓库（get_managed_repos）内
     - 会话 token（tk_）：repo_key 必须匹配 token 作用域（session_key 对应仓库）
     """
+    from src.kernel.repo_key import repo_key_casefold
     if user.get("auth_type") == "session_token":
-        if user.get("repo_key") != repo_key:
+        if not user.get("repo_key") or repo_key_casefold(user.get("repo_key")) != repo_key_casefold(repo_key):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该仓库任务（作用域不匹配）"})
         return
     from src.domains.mgmt import public as _user_db
-    _managed = {r.get("repo_key") for r in _user_db.get_managed_repos(user.get("id") or 0)}
-    if repo_key not in _managed:
+    _managed = {repo_key_casefold(r.get("repo_key")) for r in _user_db.get_managed_repos(user.get("id") or 0)}
+    if repo_key_casefold(repo_key) not in _managed:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该仓库任务"})
 

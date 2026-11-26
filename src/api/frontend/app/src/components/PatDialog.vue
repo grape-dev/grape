@@ -9,6 +9,12 @@
           <span v-html="icon"></span>
           <span>{{ t('pat_btn_configure') + ' · ' + name }}</span>
         </h3>
+        <div v-if="betaHint" class="pd__beta">
+          <span class="pd__betatext">{{ t('beta_hint_text') }}</span>
+          <button type="button" class="bt bt-s bt-o pd__betabtn" @click="openBetaApply">
+            {{ t('beta_hint_apply') }}
+          </button>
+        </div>
         <div v-if="!oauthConfigured" class="pd__note">{{ t('pat_no_refresh_hint') }}</div>
         <a v-if="effectivePatUrl" class="bt pd__link" :href="effectivePatUrl" target="_blank" rel="noopener noreferrer">
           {{ t('open_token_page') + (patHost ? ' ' + patHost : '') }}
@@ -18,12 +24,21 @@
           <input v-model="token" type="password" class="kb-input" :placeholder="t('paste_token')" />
         </div>
         <div v-if="error" class="pd__err">{{ error }}</div>
+        <div v-if="warning" class="pd__warn">
+          {{ warning }}
+          <a v-if="effectivePatUrl" :href="effectivePatUrl" target="_blank" rel="noopener noreferrer">{{
+            t('open_token_page')
+          }}</a>
+        </div>
         <details class="pd__help">
           <summary>{{ t('how_to_get_token') }}</summary>
           <div>{{ helpSteps }}</div>
         </details>
-        <button class="bt bt-p pd__wide" :disabled="busy" @click="save()">
+        <button v-if="!warning" class="bt bt-p pd__wide" :disabled="busy || betaHint" @click="save()">
           {{ busy ? t('verifying') : t('save') }}
+        </button>
+        <button v-else class="bt bt-o pd__wide" @click="ackWarning()">
+          {{ t('close') }}
         </button>
       </div>
     </div>
@@ -41,6 +56,7 @@ const props = defineProps({
   name: { type: String, default: '' },
   patUrl: { type: String, default: '' },
   oauthConfigured: { type: Boolean, default: false },
+  betaHint: { type: Boolean, default: false },
 })
 const emit = defineEmits(['close', 'saved'])
 
@@ -54,7 +70,7 @@ const icon = computed(function () {
 })
 // 官方实测过的预选参数链接优先（与 BindDialog 同源），其余取平台卡 pat_create_url
 const PAT_CREATE_URLS = {
-  github: 'https://github.com/settings/tokens/new?scopes=repo&description=Grape%20DevOps',
+  github: 'https://github.com/settings/tokens/new?scopes=repo,workflow,admin:repo_hook&description=Grape%20DevOps',
   gitcode: 'https://gitcode.com/setting/token-classic/create',
 }
 const effectivePatUrl = computed(function () {
@@ -76,7 +92,16 @@ const helpSteps = computed(function () {
 
 const token = ref('')
 const error = ref('')
+const warning = ref('')
 const busy = ref(false)
+
+function openBetaApply() {
+  if (G.app && typeof G.app.openBetaApply === 'function') {
+    G.app.openBetaApply()
+    return
+  }
+  G.window.location.href = '/static-vue/beta-apply'
+}
 
 watch(
   function () {
@@ -86,10 +111,16 @@ watch(
     if (v) {
       token.value = ''
       error.value = ''
+      warning.value = ''
       busy.value = false
     }
   }
 )
+
+function ackWarning() {
+  warning.value = ''
+  emit('saved', props.provider)
+}
 
 function save() {
   const val = (token.value || '').trim()
@@ -101,9 +132,20 @@ function save() {
   error.value = ''
   const body = { platform_tokens: {} }
   body.platform_tokens[props.provider] = val
-  G.API.put('/settings/credentials', body, 15000)
-    .then(function () {
+  // Issue #4301: backend verify budget is 30s; a 15s client timeout reports
+  // failure while the server has already stored the credential.
+  G.API.put('/settings/credentials', body, 35000)
+    .then(function (resp) {
       busy.value = false
+      const warnings = (resp && resp.scope_warnings) || []
+      warnings.forEach(function (w) {
+        if (G.app && G.app.showToast) G.app.showToast(w, 'warning')
+      })
+      const missing = (resp && resp.missing_scopes && resp.missing_scopes[props.provider]) || []
+      if (missing.indexOf('workflow') >= 0) {
+        warning.value = t('github_workflow_scope_missing')
+        return
+      }
       emit('saved', props.provider)
     })
     .catch(function (e) {
@@ -157,6 +199,25 @@ function save() {
   font-size: 12px;
   line-height: 1.6;
 }
+/* Issue #4254：自注册非白名单用户内测提示（非阻断） */
+.pd__beta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 159, 10, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(255, 159, 10, 0.28);
+}
+.pd__betatext {
+  font-size: 12px;
+  color: var(--t2);
+  line-height: 1.6;
+}
+.pd__betabtn {
+  align-self: flex-start;
+}
 .pd__link {
   display: block;
   margin: 0 0 12px;
@@ -169,6 +230,20 @@ function save() {
   padding: 4px 0;
   color: var(--r);
   font-size: 12px;
+}
+.pd__warn {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--c-warning);
+  border-radius: 8px;
+  background: var(--c-warning-soft);
+  color: var(--c-warning);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.pd__warn a {
+  margin-left: 6px;
+  text-decoration: underline;
 }
 .pd__help {
   margin: 8px 0;

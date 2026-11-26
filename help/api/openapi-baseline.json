@@ -804,6 +804,38 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/auth/beta-eligibility": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Get beta whitelist eligibility for current user",
+        "description": "Returns whether the current user is self-registered and whether they already hit the beta whitelist (login_whitelist / signup_whitelist).",
+        "operationId": "auth_beta_eligibility",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/auth/logout": {
       "post": {
         "tags": [
@@ -842,7 +874,7 @@
           "repos"
         ],
         "summary": "List repos I can operate",
-        "description": "Lists repositories the current user can operate. Reads the user_repos cache, auto-refreshing from VCS when empty or stale; prunes managed repos removed upstream. Supports ?provider=gitcode|github to filter by platform (需求 17 项目页按平台切换).",
+        "description": "Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true).",
         "operationId": "repos_member",
         "parameters": [
           {
@@ -1275,6 +1307,68 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/repos/{owner}/{repo}/vcs-health/reset": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Reset repo VCS breaker",
+        "description": "Issue #3759: clears the repo-level VCS missing breaker (`vcs_status`/`vcs_fail_count`/probe ledger). Use after rebinding the provider or confirming the upstream repository exists again; the next issue read re-probes upstream. Idempotent.",
+        "operationId": "repos_vcs_health_reset",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/{provider}/connection": {
       "get": {
         "tags": [
@@ -1519,6 +1613,78 @@
             }
           },
           "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo_name}/bot-token": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Bind repository bot token (explicit)",
+        "description": "Explicitly binds a repository-level bot token: validates it against the upstream platform (GET /user) first, then stores it encrypted in grape_t_repo_credentials (cred_type=bot).",
+        "operationId": "repos_bot_token_bind",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BotTokenBindBody"
+              }
+            }
+          }
         },
         "responses": {
           "200": {
@@ -2004,7 +2170,7 @@
           "repos"
         ],
         "summary": "One-shot git platform credential (CLI internal, TTL)",
-        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). gitcode uses Basic auth with username x-access-token and the configured gitcode token as password. Session-only.",
+        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). gitcode uses Basic auth with username x-access-token and the configured gitcode token as password. Repo-session-only (tk_ worker / tko_ takeover).",
         "operationId": "repos_git_credential",
         "parameters": [
           {
@@ -3916,6 +4082,188 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}": {
+      "patch": {
+        "tags": [
+          "git-repo"
+        ],
+        "summary": "Updates an issue comment",
+        "description": "Updates an issue comment body by comment id (body required). Issue #3821: mirrors the pulls comment update self-correction capability. comment_id accepts the numeric note_id (recommended) or the hex id returned by the create/list response (compat form, resolved to note_id server-side); other forms return a readable 422.",
+        "operationId": "gitrepo_issues_comments_update",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "title": "Number"
+            }
+          },
+          {
+            "name": "comment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comment Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommentBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      },
+      "delete": {
+        "tags": [
+          "git-repo"
+        ],
+        "summary": "Delete issue comment",
+        "description": "Deletes an issue comment by comment id. Issue #3821: mirrors the pulls comment delete self-correction capability. comment_id accepts the numeric note_id or the hex id returned by the create/list response; other forms return a readable 422.",
+        "operationId": "gitrepo_issues_comments_delete",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "title": "Number"
+            }
+          },
+          {
+            "name": "comment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comment Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
     "/api/git-repo/{owner}/{repo}/pulls": {
       "get": {
         "tags": [
@@ -4654,7 +5002,7 @@
           "git-repo"
         ],
         "summary": "Update PR comment",
-        "description": "Updates a PR comment body by comment id (body required). Issue #563: CLI self-correction for mis-sent PR comments. Issue #623 contract: comment_id accepts the numeric note_id (recommended) or the hex id returned by the create/list comment response (compat form, auto-mapped to note_id server-side); other forms return 422.",
+        "description": "Updates a PR comment body by comment id (body required). Issue #563: CLI self-correction for mis-sent PR comments. Issue #623 contract: comment_id accepts the numeric note_id (recommended) or the hex id returned by the create/list comment response (compat form, auto-mapped to note_id server-side); other forms return 422. Issue #3821: routes to the same note channel used at create time (/pulls note vs /issues note for merged-PR fallback).",
         "operationId": "gitrepo_pulls_comments_update",
         "parameters": [
           {
@@ -4742,7 +5090,7 @@
           "git-repo"
         ],
         "summary": "Delete PR comment",
-        "description": "Deletes a PR comment by comment id. Issue #563: CLI self-correction for mis-sent PR comments. comment_id accepts the numeric note_id or the hex id returned by the create/list response (gitcode/gitee: resolved to note_id server-side before DELETE; hex is rejected by those upstreams).",
+        "description": "Deletes a PR comment by comment id. Issue #563: CLI self-correction for mis-sent PR comments. comment_id accepts the numeric note_id or the hex id returned by the create/list response (gitcode/gitee: resolved to note_id server-side before DELETE; hex is rejected by those upstreams). Issue #3821: routes to the same note channel used at create time (/pulls note vs /issues note for merged-PR fallback).",
         "operationId": "gitrepo_pulls_comments_delete",
         "parameters": [
           {
@@ -5904,7 +6252,7 @@
           "agents"
         ],
         "summary": "Get agent config",
-        "description": "Returns the agent session config (runtime/skill/engine bindings) for name/owner/repo.",
+        "description": "Returns the agent session config (runtime/skill/engine bindings) for name/owner/repo. metrics.total_events is the sum of the five whitelisted statuses (pending/completed/running/failed/cancelled, unknown statuses excluded); the unbounded raw count is returned separately as metrics.total_events_raw.",
         "operationId": "agents_detail",
         "parameters": [
           {
@@ -9645,6 +9993,15 @@
               "type": "integer",
               "title": "Rid"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "requestBody": {
@@ -9717,6 +10074,15 @@
               "type": "string",
               "title": "Tag"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "requestBody": {
@@ -9786,6 +10152,15 @@
             "schema": {
               "type": "string",
               "title": "Tag"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -11342,6 +11717,38 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/engines/meta": {
+      "get": {
+        "tags": [
+          "engines"
+        ],
+        "summary": "Get engine metadata",
+        "description": "Read-only engine metadata derived from engine descriptors (canonical/aliases/protocol/display/probe). New engines ship one descriptor JSON and appear here automatically.",
+        "operationId": "engines_meta",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/plugins": {
       "get": {
         "tags": [
@@ -12713,7 +13120,7 @@
           "skills"
         ],
         "summary": "List skills",
-        "description": "Lists skills: official visible to all, user visible to owner, repo visible to members. Supports scope/agent_type/sub_scene filtering, sort and paging.",
+        "description": "Lists skills: official visible to all, user visible to owner, repo visible to members. Supports scope/agent_type/sub_scene filtering, sort and paging. Issue #1790: repo param format = owner/repo (optional gitcode:/github: provider prefix); bare repo names and other malformed values return 400 with a format hint instead of silently falling back to the official list.",
         "operationId": "skills_list",
         "parameters": [
           {
@@ -12722,9 +13129,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "仓库过滤，格式 owner/repo（可带 gitcode:/github: 前缀）；裸仓库名等不合规值返回 400（Issue #1790）",
               "default": "",
               "title": "Repo"
-            }
+            },
+            "description": "仓库过滤，格式 owner/repo（可带 gitcode:/github: 前缀）；裸仓库名等不合规值返回 400（Issue #1790）"
           },
           {
             "name": "scope",
@@ -13817,7 +14226,7 @@
           "skills"
         ],
         "summary": "Skill metadata edit without re-uploading the package",
-        "description": "Issue #3202: updates tags/summary/description/category/agent_type in place. official skills are read-only (403); user skills require ownership; repo skills require the caller to manage the repo. Refreshes updated_at without creating a new version row.",
+        "description": "Issue #3202: updates tags/summary/description/category/agent_type in place. Issue #3855: official skills allow display_name edits by platform admins only (other fields and non-admin callers 403); user skills require ownership; repo skills require the caller to manage the repo. Refreshes updated_at without creating a new version row.",
         "operationId": "skills_patch_meta",
         "parameters": [
           {
@@ -13873,7 +14282,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/skills/convert": {
@@ -13894,6 +14303,185 @@
           },
           "required": true
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/skills/by-id/{skill_id}/convert": {
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Convert skill scope in place (user ↔ repo)",
+        "description": "Issue #3976: moves a skill between personal(user) and repo scope in place, keeping the skill id, version history, scene references and likes. official skills are read-only.",
+        "operationId": "skills_convert_scope",
+        "parameters": [
+          {
+            "name": "skill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Skill Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConvertScopeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/skills/by-id/{skill_id}/content": {
+      "put": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Save personal skill SKILL.md without bumping version",
+        "description": "Issue #3976: replaces the SKILL.md inside a personal skill package in place. Refreshes content_hash/updated_at but does NOT write a version row. official/repo skills are read-only.",
+        "operationId": "skills_save_content",
+        "parameters": [
+          {
+            "name": "skill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Skill Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SkillContentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/skills/by-id/{skill_id}/ai-fill": {
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Suggest skill metadata from SKILL.md via platform LLM",
+        "description": "Issue #3976: reads the skill's SKILL.md and asks the platform LLM to suggest summary/description/five intro slots/tags. Returns suggestions only (nothing persisted). official skills are read-only.",
+        "operationId": "skills_ai_fill",
+        "parameters": [
+          {
+            "name": "skill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Skill Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -14641,7 +15229,7 @@
           "scenes"
         ],
         "summary": "List scenes with pipeline",
-        "description": "Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query.",
+        "description": "Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query. Supports page/page_size (page omitted -> full list) and optional q/sort like /scenes; always returns total; carries card fields (icon/scope/created_by/pin) so the dashboard can use it as its single scene-list source; enrichment (skill display names) runs only for the returned page.",
         "operationId": "scenes_with_pipeline",
         "parameters": [
           {
@@ -14652,6 +15240,57 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 20,
+              "title": "Page Size"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(id|latest)$",
+              "default": "id",
+              "title": "Sort"
             }
           }
         ],
@@ -14768,7 +15407,7 @@
           "scenes"
         ],
         "summary": "Scene engine online status",
-        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning.",
+        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500.",
         "operationId": "scenes_engine_status",
         "parameters": [
           {
@@ -16078,7 +16717,7 @@
           "scenes"
         ],
         "summary": "Get scene detail",
-        "description": "Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758: each node additionally exposes resolvable (bool) and scope_check{ok,skill,actual_scope,expected_scope,reason}; resolvable=false means the node skill conflicts with the repo scene scope under the single judge (scene_skill_scope.evaluate): a user-scope skill is rejected even when explicitly bound by an active skill_id or owned by the caller, and an invalid/inactive skill_id falls back to name resolution. Re-bind the node to a repo/official skill before dispatch.",
+        "description": "Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758: each node additionally exposes resolvable (bool) and scope_check{ok,skill,actual_scope,expected_scope,reason}; resolvable=false means the node skill conflicts with the repo scene scope under the single judge (scene_skill_scope.evaluate): a user-scope skill is rejected even when explicitly bound by an active skill_id or owned by the caller, and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.",
         "operationId": "scenes_detail",
         "parameters": [
           {
@@ -17309,7 +17948,7 @@
           "issues"
         ],
         "summary": "Query issue status (polling)",
-        "description": "Returns the Issue status with context for CLI 'grape issues wait' polling.",
+        "description": "Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand.",
         "operationId": "issues_status_get",
         "parameters": [
           {
@@ -17647,6 +18286,59 @@
         "summary": "Reopen completed issue",
         "description": "Reverts a mistakenly completed requirement back to processing: clears completed_at/completed_reason and blanks stage so it stops reading as done. Does NOT auto redispatch (re-dispatch from the event page when you want the pipeline to continue). Owner-only, multi-row idempotent; the platform Issue itself is not reopened.",
         "operationId": "issues_reopen",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/issues/{issue_id}/pipeline/trigger": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Trigger pending issue pipeline",
+        "description": "Issue #3621: triggers the pipeline for an issue created with `trigger_pipeline=false` (stage=created), reusing the issue_opened sync trigger path. Idempotent: 409 when stage is not created or the issue already has pipeline events. User-only. Issue #3913 (QA C3): a successful trigger writes an audit log entry (`issue_pipeline_triggered_from_created`, detail carries repo_key/issue_id/issue_number/from_stage=created/to_stage=vod/actor/seq; audit failure only warns and never blocks the trigger).",
+        "operationId": "issues_trigger_pending_pipeline",
         "parameters": [
           {
             "name": "issue_id",
@@ -18046,7 +18738,7 @@
           "issues"
         ],
         "summary": "Agent declares issue pending_review (阶段审核点)",
-        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。重复调用幂等（Issue #725）：已是 pending_review 时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 必须是纯数字内部 id（Issue #2695：空/非数字在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。",
+        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 必须是纯数字内部 id（Issue #2695：空/非数字在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。",
         "operationId": "issues_pending-review",
         "parameters": [
           {
@@ -18872,7 +19564,7 @@
           "issues"
         ],
         "summary": "Create issue (unified entry)",
-        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode.",
+        "description": "Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, assignee?, scene_id?, is_subtask_mode?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created).",
         "operationId": "issues_create",
         "parameters": [
           {
@@ -18945,7 +19637,7 @@
           "issues"
         ],
         "summary": "Issue detail (stage+events+pipeline)",
-        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments. D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).",
+        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).",
         "operationId": "issues_detail",
         "parameters": [
           {
@@ -19087,7 +19779,7 @@
           "issues"
         ],
         "summary": "Issue pipeline roadmap",
-        "description": "Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials).",
+        "description": "Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'.",
         "operationId": "issues_pipeline",
         "parameters": [
           {
@@ -19421,7 +20113,7 @@
           "runtime"
         ],
         "summary": "Set role tags",
-        "description": "Sets an engine's role tags (mutual-exclusion applied). engine_capabilities is the single source; agent_tags is the derived cache.",
+        "description": "Sets an engine's role tags (mutual-exclusion applied). engine_capabilities is the single source; agent_tags is the derived cache. Write permission is layered (Issue #3396, 2026-11-24): locally-attached engines (credential_id=0) accept any authenticated user; credential-backed engines accept only a platform admin, the credential owner, or an owner/admin of the credential's org; session_token is always 403. Tag values are domain-validated (400 INVALID_ROLE_TAGS) and empty tag sets are rejected (400 EMPTY_ROLE_TAGS, at least one role must remain).",
         "operationId": "runtime_tags_set",
         "parameters": [
           {
@@ -19431,6 +20123,15 @@
             "schema": {
               "type": "integer",
               "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -24697,7 +25398,7 @@
           "orgs"
         ],
         "summary": "Batch link managed repositories",
-        "description": "批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。",
+        "description": "批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。\n\n分支枚举是上游网络调用，先按小并发池预取（最多 4 路），再按输入顺序\n串行落库；避免 N 个仓库 × 上游超时 的串行放大（QA M-2）。",
         "operationId": "org_repos_bind_batch",
         "parameters": [
           {
@@ -24716,6 +25417,78 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BindReposBatchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/repos/{repo_key}/branch": {
+      "put": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Update linked repository analysis branch",
+        "description": "切换已关联仓库的分析分支；分支变化时触发该仓库的 AI 重新分析。",
+        "operationId": "org_repos_branch_update",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          },
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoBranchBody"
               }
             }
           }
@@ -29173,7 +29946,7 @@
           "im"
         ],
         "summary": "Im Installations",
-        "description": "安装列表：user 轨按 owner_user_id 过滤，repo 轨按仓库访问权限过滤；secret 掩码。",
+        "description": "安装列表：user 轨按 owner_user_id 过滤，repo 轨按仓库访问权限过滤；secret 掩码。\n\nIssue #3799：每条安装带渠道健康字段（`paused / last_pause_at / next_retry_at /\nconsecutive_pauses / alert_state`），前端渠道卡片直接消费，无需二次请求。",
         "operationId": "im_installations_api_im_installations_get",
         "parameters": [
           {
@@ -29187,6 +29960,101 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/channels/health": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Channel Health",
+        "description": "渠道健康面板（Issue #3799）：paused / last_pause_at / next_retry_at / 告警态。\n\n告警可检索入口之一：`alert_state=firing` + `alert_reason`（另见 ERROR 日志\n`[im-channel-health] alert=wechat_channel_unavailable`）。\n\n行级裁剪（PR #1983 审查 Critical）：只返回当前用户可见安装的行——\nuser 轨 owner 过滤、repo 轨仓库访问过滤，与 `/installations` 同口径。",
+        "operationId": "im_channel_health_api_im_channels_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/installations/{installation_id}/recover": {
+      "post": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Installation Recover",
+        "description": "人工恢复入口（Issue #3799）：`relogin / clear_pause / retry_now`。\n\n- `retry_now`：唤醒渠道暂停等待，立即重新 getupdates（成功即 paused 清除）；\n- `relogin`：同 retry_now + 打断扫描窗口（重连重新执行 notifystart）；\n- `clear_pause`：只清暂停态/看板，不动连接。\n无引擎进程（B/C/D）返回 409 `engine_unavailable`——不改状态、不假装成功。",
+        "operationId": "im_installation_recover_api_im_installations__installation_id__recover_post",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Installation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverBody"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -29958,6 +30826,11 @@
             "type": "string",
             "title": "Full Name",
             "default": ""
+          },
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "default": ""
           }
         },
         "type": "object",
@@ -29972,6 +30845,14 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "branches": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Branches",
+            "default": {}
           }
         },
         "type": "object",
@@ -30254,6 +31135,17 @@
             "type": "boolean",
             "title": "Clear Category",
             "default": false
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
           }
         },
         "type": "object",
@@ -30311,6 +31203,20 @@
         "type": "object",
         "title": "BotBody",
         "description": "平台 bot 写入体（D110）：username 空=不改；token 空=不改；token 留空无法清除，清除走 DELETE。"
+      },
+      "BotTokenBindBody": {
+        "properties": {
+          "bot_token": {
+            "type": "string",
+            "title": "Bot Token"
+          }
+        },
+        "type": "object",
+        "required": [
+          "bot_token"
+        ],
+        "title": "BotTokenBindBody",
+        "description": "Issue #3427：显式绑定接口请求体（PUT /{owner}/{repo}/bot-token）。"
       },
       "BotTokenBody": {
         "properties": {
@@ -30475,6 +31381,15 @@
           "body": {
             "type": "string",
             "title": "Body"
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -30704,6 +31619,24 @@
         ],
         "title": "ConversationMessage"
       },
+      "ConvertScopeRequest": {
+        "properties": {
+          "target_scope": {
+            "type": "string",
+            "title": "Target Scope"
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "target_scope"
+        ],
+        "title": "ConvertScopeRequest"
+      },
       "ConvertSkillRequest": {
         "properties": {
           "skill_name": {
@@ -30765,7 +31698,8 @@
         "required": [
           "branch_name"
         ],
-        "title": "CreateBranchRequest"
+        "title": "CreateBranchRequest",
+        "description": "建分支入参（Issue #3922）。\n\n- ``branch_name``：只收**分支名**（不收 ``refs/heads/x`` 全 ref）；非法即\n  400 ``INVALID_BRANCH_NAME``（field=branch_name）。\n- ``refs``：来源分支名**或提交 SHA**（commit-ish），默认 ``main``；非法即\n  400 ``INVALID_SOURCE_REF``（field=refs）。"
       },
       "CreateCommentBody": {
         "properties": {
@@ -31965,44 +32899,172 @@
             "default": []
           },
           "cpu_percent": {
-            "type": "number",
-            "title": "Cpu Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cpu Percent"
           },
           "memory_percent": {
-            "type": "number",
-            "title": "Memory Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Percent"
           },
           "disk_percent": {
-            "type": "number",
-            "title": "Disk Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Percent"
+          },
+          "disk_avail_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Avail Bytes"
+          },
+          "disk_total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Total Bytes"
+          },
+          "disk_inode_avail": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Inode Avail"
+          },
+          "disk_inode_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Inode Total"
           },
           "tmp_percent": {
-            "type": "number",
-            "title": "Tmp Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Percent"
           },
           "bandwidth_percent": {
-            "type": "number",
-            "title": "Bandwidth Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bandwidth Percent"
           },
           "bandwidth_mbps": {
-            "type": "number",
-            "title": "Bandwidth Mbps",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bandwidth Mbps"
           },
           "load_avg": {
-            "type": "string",
-            "title": "Load Avg",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load Avg"
           },
           "spec": {
             "type": "string",
             "title": "Spec",
             "default": ""
+          },
+          "acp_state_db_bytes": {
+            "type": "number",
+            "title": "Acp State Db Bytes",
+            "default": 0.0
+          },
+          "acp_state_db_cleanup_counts": {
+            "type": "string",
+            "title": "Acp State Db Cleanup Counts",
+            "default": ""
+          },
+          "acp_state_db_bytes_freed_total": {
+            "type": "number",
+            "title": "Acp State Db Bytes Freed Total",
+            "default": 0.0
+          },
+          "acp_resume_skipped_total": {
+            "type": "integer",
+            "title": "Acp Resume Skipped Total",
+            "default": 0
+          },
+          "tmp_janitor_removed_items_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Janitor Removed Items Total"
+          },
+          "tmp_janitor_removed_bytes_total": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Janitor Removed Bytes Total"
           },
           "log_lines": {
             "items": {
@@ -32020,7 +33082,8 @@
           }
         },
         "type": "object",
-        "title": "HeartbeatBody"
+        "title": "HeartbeatBody",
+        "description": "心跳 body。\n\nIssue（心跳双写覆盖指标）：worker 有两个心跳循环——完整心跳带 metrics，\n`_presence_heartbeat_loop` 的最小在线态心跳**不带**。旧模型把缺省值定为 0.0 并\n无条件 UPDATE，于是最小心跳每 15~20s 就把真实 cpu/mem/disk 刷成 0，看板来回跳\n「有数据 → 全 0」。现在缺省为 None，服务端只更新**真的上报了**的列。"
       },
       "HeartbeatBodyV2": {
         "properties": {
@@ -32033,44 +33096,172 @@
             "default": []
           },
           "cpu_percent": {
-            "type": "number",
-            "title": "Cpu Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cpu Percent"
           },
           "memory_percent": {
-            "type": "number",
-            "title": "Memory Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Percent"
           },
           "disk_percent": {
-            "type": "number",
-            "title": "Disk Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Percent"
+          },
+          "disk_avail_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Avail Bytes"
+          },
+          "disk_total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Total Bytes"
+          },
+          "disk_inode_avail": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Inode Avail"
+          },
+          "disk_inode_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disk Inode Total"
           },
           "tmp_percent": {
-            "type": "number",
-            "title": "Tmp Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Percent"
           },
           "bandwidth_percent": {
-            "type": "number",
-            "title": "Bandwidth Percent",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bandwidth Percent"
           },
           "bandwidth_mbps": {
-            "type": "number",
-            "title": "Bandwidth Mbps",
-            "default": 0.0
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bandwidth Mbps"
           },
           "load_avg": {
-            "type": "string",
-            "title": "Load Avg",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Load Avg"
           },
           "spec": {
             "type": "string",
             "title": "Spec",
             "default": ""
+          },
+          "acp_state_db_bytes": {
+            "type": "number",
+            "title": "Acp State Db Bytes",
+            "default": 0.0
+          },
+          "acp_state_db_cleanup_counts": {
+            "type": "string",
+            "title": "Acp State Db Cleanup Counts",
+            "default": ""
+          },
+          "acp_state_db_bytes_freed_total": {
+            "type": "number",
+            "title": "Acp State Db Bytes Freed Total",
+            "default": 0.0
+          },
+          "acp_resume_skipped_total": {
+            "type": "integer",
+            "title": "Acp Resume Skipped Total",
+            "default": 0
+          },
+          "tmp_janitor_removed_items_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Janitor Removed Items Total"
+          },
+          "tmp_janitor_removed_bytes_total": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmp Janitor Removed Bytes Total"
           },
           "log_lines": {
             "items": {
@@ -32127,6 +33318,15 @@
             "type": "string",
             "title": "Assignee",
             "default": ""
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -32229,6 +33429,15 @@
             "type": "string",
             "title": "Body",
             "default": ""
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -32895,6 +34104,15 @@
             "type": "boolean",
             "title": "Prune Source Branch",
             "default": false
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -32960,6 +34178,15 @@
             "examples": [
               "closed",
               "open"
+            ]
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue write",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
             ]
           }
         },
@@ -33100,6 +34327,18 @@
         "title": "PutOVCredentialBody",
         "description": "Issue #2423 M2b：管理端 OV 凭据格子配置体（明文仅入 vault，永不回显）。"
       },
+      "RecoverBody": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "default": "retry_now"
+          }
+        },
+        "type": "object",
+        "title": "RecoverBody",
+        "description": "人工恢复动作（Issue #3799）。"
+      },
       "RecoverOrphansBody": {
         "properties": {
           "active_task_ids": {
@@ -33183,6 +34422,17 @@
           "full_name"
         ],
         "title": "RepoAction"
+      },
+      "RepoBranchBody": {
+        "properties": {
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "RepoBranchBody"
       },
       "RepoConnectionBody": {
         "properties": {
@@ -33504,6 +34754,60 @@
         "type": "object",
         "title": "RuntimeRegBody"
       },
+      "RuntimeTagsProbeSignalBody": {
+        "properties": {
+          "host": {
+            "type": "string",
+            "title": "Host",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "runtime_id": {
+            "type": "string",
+            "title": "Runtime Id",
+            "default": ""
+          },
+          "consecutive": {
+            "type": "integer",
+            "title": "Consecutive",
+            "default": 0
+          },
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "default": ""
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail",
+            "default": ""
+          },
+          "scene": {
+            "type": "string",
+            "title": "Scene",
+            "default": ""
+          },
+          "pid": {
+            "type": "integer",
+            "title": "Pid",
+            "default": 0
+          },
+          "ts": {
+            "type": "number",
+            "title": "Ts",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "RuntimeTagsProbeSignalBody",
+        "description": "Issue #4082：worker 标签探活失败信号（按 host/reason 计数）。\n\nreason 取值见 `RUNTIME_TAGS_PROBE_REASONS`（id_missing/unauthorized/not_found/no_tags/other，\nother = worker 归并的契约外失败如 HTTP 403/422）；契约外 reason 服务端按 unknown 兜底计数\n（不丢数、不告警）；host/pid/ts 仅供服务端日志甄别（worker sink 就地补充）；runtime_id/detail 只进日志。"
+      },
       "SandboxProviderReportBody": {
         "properties": {
           "platform": {
@@ -33782,6 +35086,12 @@
             "type": "object",
             "title": "Engine Selector",
             "default": {}
+          },
+          "engine_priorities": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Engine Priorities",
+            "default": {}
           }
         },
         "type": "object",
@@ -33840,6 +35150,19 @@
           "new_password"
         ],
         "title": "SetPasswordBody"
+      },
+      "SkillContentRequest": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "title": "SkillContentRequest"
       },
       "SloCreateBody": {
         "properties": {
@@ -34331,9 +35654,20 @@
             "default": ""
           },
           "description": {
-            "type": "string",
-            "title": "Description",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "clear_description": {
+            "type": "boolean",
+            "title": "Clear Description",
+            "default": false
           },
           "avatar_url": {
             "type": "string",
@@ -34341,19 +35675,37 @@
             "default": ""
           },
           "max_members": {
-            "type": "integer",
-            "title": "Max Members",
-            "default": 0
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Members"
           },
           "max_workers": {
-            "type": "integer",
-            "title": "Max Workers",
-            "default": 0
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Workers"
           },
           "max_repos": {
-            "type": "integer",
-            "title": "Max Repos",
-            "default": 0
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Repos"
           }
         },
         "type": "object",
@@ -34362,14 +35714,26 @@
       "UpdateProfileBody": {
         "properties": {
           "nickname": {
-            "type": "string",
-            "title": "Nickname",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
           },
           "avatar_url": {
-            "type": "string",
-            "title": "Avatar Url",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
           }
         },
         "type": "object",
@@ -35448,17 +36812,14 @@
   },
   "x-changelog": {
     "version": "2.3.0a1",
-    "added": [
-      "/api/repos/create-targets",
-      "/api/repos/{provider}/connection"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 396,
+  "x-endpoint-count": 408,
   "x-groups": [
     "a2a",
     "agents",
@@ -35467,6 +36828,7 @@
     "chat",
     "dashboard",
     "devstage",
+    "engines",
     "events",
     "feedback",
     "feishu",
@@ -35493,8 +36855,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "084561b20",
-  "x-generated-at": "2026-11-23T02:07:42.001490+00:00",
-  "change_reason": "merge arch-weekly-11 80b1b8e92: keep yaw create-targets/connection endpoints together with org scene-catalog/repo-map/patrol endpoints",
-  "updated_at": "2026-11-23T02:07:42.003027+00:00"
+  "x-source-commit": "1cf54729d",
+  "x-generated-at": "2026-11-26T10:39:18.902419+00:00",
+  "change_reason": "add organization repository analysis branch selection fields and branch update endpoint",
+  "updated_at": "2026-11-26T10:39:18.905615+00:00"
 }

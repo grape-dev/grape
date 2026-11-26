@@ -24,9 +24,12 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
+import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -56,15 +59,30 @@ _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_issue_sink", default=None)
 
 
+def _safe_debug(message: str) -> None:
+    """写 debug 明细；日志后端异常不得影响守卫主流程（Issue #2923）。
+
+    显式返回而非 ``pass``：日志写入失败时直接返回，不改变调用方的 fail-open
+    语义，也不触发静默 except ratchet。
+    """
+    try:
+        log.debug(message)
+    except Exception:
+        return
+
+
 def _guard_stage_failed(stage: str, message: str) -> None:
-    """记录单点守卫异常：钩子收集器在场时仅入集合 + debug；否则照常 warning。"""
+    """记录单点守卫异常：钩子内降 debug，服务端 preflight 维持 warning。
+
+    Issue #2923：钩子作用域（收集器在场）只保留 ``stage``，明细写 debug，最终由
+    ``hook_main`` 统一输出一条可读中文结论（``_emit_fail_open_alert``）；无收集器
+    路径（服务端 ``preflight_push`` 等，没有统一聚合输出）仍按原有 WARNING 语义
+    记录，避免服务端异常完全不可见。
+    """
+    _safe_debug(message)
     sink = _guard_issue_sink.get()
     if sink is not None:
-        sink.append({"stage": stage, "error": message})
-        try:
-            log.debug(message)
-        except Exception:
-            return
+        sink.append({"stage": stage})
         return
     try:
         log.warning(message)
@@ -92,12 +110,35 @@ LEASE_LOCK_MODULE = "src.kernel.lock"
 # 告警单行含 --no-verify 指引（Issue #2933）。
 # 2028-06：并入 #2292 修复指引（HOOK_REPAIR_HINT：重装/升级 worker 包），
 # 模板文案变化必须递增版本号，否则存量 worktree 永不升级。
-HOOK_TEMPLATE_VERSION = "2028-06"
+# 2028-07：Issue #2923 顶层兜底不再向 stderr 打印原始异常 repr（去噪），
+# 依赖自检返回值仅含模块名；模板文案变化必须递增版本号。
+# 2028-08（Issue #3579 QA 复审 Required/Optional）：加载优先级反转为
+# 「部署态守卫模块优先，worktree 兜底」——安装时记录守卫模块稳定来源根
+# （# hook-module-root:，issue 工作树内安装不记录），运行时按
+# <module_root>/<rel> → <push_root>/<rel> → 部署态包导入（导入前移除
+# sys.path 的 ''/cwd，避免 -c 模式下又解析回 worktree 同一棵树）；
+# 解释器解析与 worker 同源（GRAPE_PYTHON → VIRTUAL_ENV → push 树 .venv → PATH）。
+# 2028-09（Issue #2923 rebase）：#3579 运行时解析模板（_hook_runtime_entry_code）
+# 并入 #2923 去噪语义——兜底输出不再 %r 打印原始异常；模板文案变化必须递增版本号。
+HOOK_TEMPLATE_VERSION = "2028-09"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
+
+# Issue #3579：钩子只记录仓库相对模块路径，运行时由当前 worktree 顶层解析。
+# 安装发生在 in-flight issue worktree 时，任何绝对路径都会随 worktree 回收而失效
+# （解释器 → exit 127；模块 → 导入失败），且 shell 层 127 早于内联 Python 的
+# try/except，fail-open 无法执行。
+HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
+# Issue #3579 QA 复审：安装进程自身可能跑在会随任务回收的 issue 工作树内
+# （{WORKSPACE}/{provider}/{owner}/{repo}/issues/{n}/{agent_type}，即
+# repogit.issue_dir_for 的布局）。该树不得作为守卫模块稳定来源根写入 marker——
+# 回收后失效正是本 Issue 要根治的形态；仅匹配路径尾部三段，不误伤同名子目录。
+_ISSUE_WORKTREE_PATH_RE = re.compile(r"(?:^|/)issues/\d+/[^/]+$")
 # 钩子运行时自检依赖：缺失时 fail-open 并输出可定位告警（避免 Agent 反复盲重试）。
 # Issue #2292（同 #2147）：lock 随 #2010 布局收敛到 ``src.kernel.lock``，部署树不再保证
 # 顶层 ``src/lock.py``（现存别名仅由 ``src/__init__.py`` 一跳解析）。自检必须直接校验
 # canonical 路径，否则真缺模块时自检恒通过、租约处才抛 ImportError。
+# Issue #3414：自检依赖保持 canonical 路径（旧 ``src.lock`` 别名依赖部署树
+# src/__init__.py 垫片保持最新，过期部署树会在 pre-push 钩子抛 ImportError）。
 HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
 # Issue #2292：fail-open 告警必须带可执行修复动作。此前只打印异常 repr，Agent 只能
 # 手工 ``--no-verify`` 绕行并丢失租约/漂移校验，且每回合重复踩同一个包缺陷。
@@ -359,7 +400,7 @@ def _lease_holder(task_id: str) -> str | None:
     """
     if not task_id:
         return None
-    _lock = _lock_module(quiet=True)
+    _lock = _lock_module(quiet=True)  # Issue #3414: canonical src.kernel.lock via fail-open convergence point
     if _lock is None:
         return None
     return f"{task_id}:{_lock._holder}"
@@ -383,7 +424,7 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
     if not repo_key or not head_branch:
         return {"ok": False, "reason": "invalid_target",
                 "message": "分支租约参数缺失（repo_key/head_branch）"}
-    _lock = _lock_module()
+    _lock = _lock_module()  # Issue #3414: canonical src.kernel.lock via fail-open convergence point
     key = lease_key(repo_key, head_branch)
     if _lock is None:
         # Issue #2706：lock 模块不可用属守卫自身异常——fail-open 按无租约放行
@@ -424,7 +465,7 @@ def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> 
     不向上抛——否则 ``_hook_main`` 的 finally 会把真实拦截的 return 1 顶掉
     （#2028 教训）。
     """
-    _lock = _lock_module()
+    _lock = _lock_module()  # Issue #3414: canonical src.kernel.lock via fail-open convergence point
     if _lock is None:
         return
     _lock.release_lock(lease_key(repo_key, head_branch), holder=_lease_holder(task_id))
@@ -588,6 +629,189 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
             "expected_updated_at": state_row.get("updated_at", ""),
             "pending_expected_sha": state_row.get("pending_expected_sha", ""),
             "pending_prev_sha": state_row.get("pending_prev_sha", "")}
+
+
+# ===================== Issue #3386：GitHub workflow scope 推送预检 =====================
+#
+# 背景：GitHub 对「改动 .github/workflows/**」的 push 强制要求 token 具备 workflow
+# scope，否则远端直接 403/rejected。等推送失败再暴露成本高，因此在 pre-push 阶段
+# （真正传输之前）做一次本地能力判定：
+#   - 只拦 github 且本次 diff 命中 .github/workflows/**；
+#   - 显式能力位 True → 放行；显式 False → 阻断并给修复指引；
+#   - scope 未知（无 X-OAuth-Scopes 头 / 探测失败）→ fail-open + 提示，不误判阻断；
+#   - 仅当 scope 明确缺少 workflow 时阻断。
+
+WORKFLOW_PREFIX = ".github/workflows/"
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """可选秒级超时环境变量：缺省/非法回退默认值并显式告警（fail-open 语义不变）。"""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0.05, float(raw))
+    except ValueError as e:
+        with contextlib.suppress(Exception):
+            log.debug(f"invalid {name} {raw!r}, fallback to {default}: {e}")
+        return default
+
+
+# workflow 预检的 git 子进程超时：rev-list/diff 在万级文件仓库仍需秒级，
+# 15s（短查询）与 30s（rev-list --not --remotes）为量级估算，无 spec 数值来源，
+# 按 L2 登记为待测量项；可用下面两个 env 覆盖。
+_WORKFLOW_GIT_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_TIMEOUT", 15)
+_WORKFLOW_GIT_LONG_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_LONG_TIMEOUT", 30)
+
+
+def decide_workflow_scope_push(provider: str, workflow_files: list,
+                               capability, scopes) -> dict:
+    """纯判定：给定平台/变更文件/显式能力位/探测到的 scope，返回是否允许推送。"""
+    files = [
+        str(f).replace("\\", "/")
+        for f in (workflow_files or [])
+        if str(f).replace("\\", "/").startswith(WORKFLOW_PREFIX)
+    ]
+    if provider != "github" or not files:
+        return {"allowed": True, "reason": "ok", "message": ""}
+    if capability is True:
+        return {"allowed": True, "reason": "ok", "message": ""}
+    if capability is False:
+        return {
+            "allowed": False,
+            "reason": "workflow_scope_missing",
+            "message": (
+                f"本次改动包含 {len(files)} 个 .github/workflows 文件，但当前 GitHub "
+                "凭据被标记为缺少 workflow 权限，推送会被远端拒绝。请重新创建 PAT 并勾选 "
+                "workflow（及 repo）权限后重新绑定；GitHub App token 需在 App 安装配置中"
+                "开启 Workflows 写权限。"
+            ),
+            "workflow_files": files,
+        }
+    if scopes is None:
+        return {
+            "allowed": True,
+            "reason": "workflow_scope_unknown",
+            "message": (
+                "无法确认 GitHub Token 是否具备 workflow scope（X-OAuth-Scopes 缺失，"
+                "常见于 fine-grained token / App token）；本次放行，若远端拒绝请改用"
+                "勾选 workflow 的 classic PAT。"
+            ),
+            "workflow_files": files,
+        }
+    if "workflow" in scopes:
+        return {"allowed": True, "reason": "ok", "message": ""}
+    return {
+        "allowed": False,
+        "reason": "workflow_scope_missing",
+        "message": (
+            f"本次改动包含 {len(files)} 个 .github/workflows 文件，但 GitHub Token 的 "
+            "X-OAuth-Scopes 不含 workflow，推送会被远端拒绝。请重新创建 PAT 并勾选 "
+            "workflow（及 repo）权限后重新绑定。"
+        ),
+        "workflow_files": files,
+    }
+
+
+def _workflow_files_changed(wt_dir: str, base_sha: str, local_sha: str) -> list[str]:
+    """取 base_sha..local_sha 之间变更的工作流文件（失败返回空=不阻断）。
+
+    base_sha 为空（新分支首次推送）时依次尝试 origin/HEAD、枚举所有未推送提交
+    （rev-list --not --remotes=origin 逐提交 diff-tree）——只退回 local_sha^ 会
+    漏判多提交新分支中早先提交的 workflow 改动（Issue #3386 复审）。
+    """
+    if not local_sha:
+        return []
+    try:
+        from src.domains.runtime.engine.repogit import _run_git
+        base = str(base_sha or "").strip()
+        if not base:
+            r_sym = _run_git(
+                ["-C", wt_dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+                timeout=_WORKFLOW_GIT_TIMEOUT)
+            if r_sym is not None and r_sym.returncode == 0 and (r_sym.stdout or "").strip():
+                base = (r_sym.stdout or "").strip()
+        if not base:
+            # origin/HEAD 不可用：枚举所有未推送提交，逐提交收集 workflow 改动
+            r_rev = _run_git(["-C", wt_dir, "rev-list", local_sha,
+                              "--not", "--remotes=origin"], timeout=_WORKFLOW_GIT_LONG_TIMEOUT)
+            if r_rev is None or r_rev.returncode != 0:
+                return []
+            out = []
+            for c in (r_rev.stdout or "").splitlines():
+                c = c.strip()
+                if not c:
+                    continue
+                r_dt = _run_git(["-C", wt_dir, "diff-tree", "--no-commit-id",
+                                 "--name-only", "-r", "--root", c], timeout=_WORKFLOW_GIT_TIMEOUT)
+                if r_dt is None or r_dt.returncode != 0:
+                    continue
+                for line in (r_dt.stdout or "").splitlines():
+                    f = line.strip().replace("\\", "/")
+                    if f.startswith(WORKFLOW_PREFIX):
+                        out.append(f)
+            return sorted(set(out))
+        r = _run_git(["-C", wt_dir, "diff", "--name-only", f"{base}..{local_sha}"],
+                     timeout=_WORKFLOW_GIT_LONG_TIMEOUT)
+        if r is None or r.returncode != 0:
+            return []
+        out = []
+        for line in (r.stdout or "").splitlines():
+            f = line.strip().replace("\\", "/")
+            if f.startswith(WORKFLOW_PREFIX):
+                out.append(f)
+        return sorted(set(out))
+    except Exception as e:
+        with contextlib.suppress(Exception):
+            log.debug(f"workflow files diff failed {wt_dir}: {e}")
+        return []
+
+
+def check_workflow_scope_push(repo_key: str, wt_dir: str, local_sha: str,
+                              remote_sha: str = "", token: str = "",
+                              user_id: str = "") -> dict:
+    """推送前 workflow scope 预检（fail-open：判定所需信息缺失时不阻断）。"""
+    provider = ""
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        provider, _owner, _repo = parse_repo_key(repo_key)
+    except Exception:
+        provider = ""
+    if provider != "github":
+        return {"allowed": True, "reason": "ok", "message": ""}
+    files = _workflow_files_changed(wt_dir, remote_sha, local_sha)
+    if not files:
+        return {"allowed": True, "reason": "ok", "message": ""}
+
+    capability = None
+    try:
+        if str(user_id or "") in ("", "0"):
+            from src.domains.mgmt.public import get_host_user_id
+            user_id = get_host_user_id(repo_key)
+        if str(user_id or "") not in ("", "0"):
+            from src.domains.mgmt.public import credential_workflows_write
+            capability = credential_workflows_write(user_id, provider)
+    except Exception as e:
+        with contextlib.suppress(Exception):
+            log.debug(f"workflow capability read failed {repo_key}: {e}")
+
+    if capability is True:
+        return {"allowed": True, "reason": "ok", "message": ""}
+
+    scopes = None
+    if capability is not False:  # 显式受限无需再探测
+        try:
+            if not token:
+                from src.domains.mgmt.public import get_github_token
+                token = get_github_token(repo_key=repo_key) or ""
+            if token:
+                from src.domains.mgmt.public import github_token_scopes
+                scopes = github_token_scopes(token)
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                log.debug(f"workflow scope probe failed {repo_key}: {e}")
+
+    return decide_workflow_scope_push(provider, files, capability, scopes)
 
 
 def preflight_push(repo_key: str, head_branch: str, token: str = "",
@@ -801,6 +1025,11 @@ def _hook_module_path() -> str:
     return os.path.abspath(__file__)
 
 
+def _hook_module_relpath() -> str:
+    """仓库相对守卫模块路径（写入钩子，运行时按当前 worktree 顶层解析）。"""
+    return HOOK_MODULE_REL_PATH
+
+
 def _hook_root() -> str:
     """仓库/安装根目录：``<root>/src/domains/runtime/engine/branch_guard.py`` 上溯 5 层。"""
     root = _hook_module_path()
@@ -809,31 +1038,88 @@ def _hook_root() -> str:
     return root
 
 
+def _resolve_hook_interpreter() -> str:
+    """钩子运行时解释器：与 shell 模板同一解析顺序（Issue #3579 QA 复审 Optional）。
+
+    ``$GRAPE_PYTHON``（worker 启动解释器，scripts/start-worker.sh 同名变量）→
+    ``$VIRTUAL_ENV/bin/python3``（激活中的 venv）→ ``<根>/.venv/bin/python3``
+    （校验侧以安装进程根近似运行时的 push worktree 根）→ PATH 上的 python3。
+    全部为运行时解析、缺失自动降级，不固化绝对路径；最终权威口径以 shell 模板为准。
+    """
+    cand = os.environ.get("GRAPE_PYTHON", "").strip()
+    if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    venv = os.environ.get("VIRTUAL_ENV", "").strip()
+    if venv:
+        cand = os.path.join(venv, "bin", "python3")
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    cand = os.path.join(_hook_root(), ".venv", "bin", "python3")
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    return shutil.which("python3") or ""
+
+
+def _stable_module_root(wt_dir: str) -> str:
+    """安装进程守卫模块根：issue 工作树（随任务回收）不记录，返回空串。
+
+    Issue #3579 QA 复审 Required：运行时优先加载部署态守卫模块，部署态来源 =
+    安装进程自身加载本模块的树（``_hook_root()``，worker 从部署安装根运行时即
+    部署根）。但该根若本身就是 issue 工作树（开发期 dogfood：安装进程跑在
+    ``issues/<n>/<agent_type>`` 检出内，或恰好就是本次 push 的 worktree），
+    随任务回收后必失效，记录它等于复发 #3579 原始缺陷——返回空串，
+    运行时自动降级为 worktree/部署态包导入兜底链。
+    """
+    try:
+        root = os.path.realpath(_hook_root())
+    except Exception:
+        return ""
+    try:
+        wt = os.path.realpath(wt_dir or "")
+    except Exception:
+        wt = ""
+    if wt and (root == wt or root.startswith(wt + os.sep) or wt.startswith(root + os.sep)):
+        return ""
+    if _ISSUE_WORKTREE_PATH_RE.search(root):
+        return ""
+    return root
+
+
 def _existing_hook_usable(existing: str, repo_key: str) -> bool:
-    """版本指纹命中后仍校验钩子内固化的运行时路径是否可用（Issue #2028）。
+    """版本指纹命中后校验钩子运行时依赖是否可用（Issue #2028 / #3579）。
 
-    钩子通过单行 marker 注释（``# hook-interpreter:/hook-module-path:/hook-repo-key:``）
-    固化解释器绝对路径、守卫模块路径与 repo_key；解释器升级/目录搬迁后旧路径失效
-    会让钩子以 127 退出 → git 拒绝所有 push（fail-closed），fail-open 无从执行。
-    任一项缺失或失效即返回 False，触发重写自愈。
+    2028-08 模板固化：仓库相对模块路径（``# hook-module-rel:``）、守卫模块稳定
+    来源根（``# hook-module-root:``，issue 工作树安装时为空）与 repo_key；解释器
+    运行时按 ``_resolve_hook_interpreter`` 顺序解析。可用性校验与运行时加载链路
+    一致（不再用安装进程的树校验另一棵树的文件）：
+    - repo_key 一致；
+    - 相对模块路径与当前 canonical 布局一致；
+    - 记录了稳定来源根：``<根>/<rel>`` 真实存在（运行时优先加载它）；未记录
+      （issue 工作树安装，运行时走 worktree 兜底）时退回校验安装树自身
+      （``_hook_root()``），与运行时兜底候选同构；
+    - 当前环境仍能解析到 python3 解释器。
 
-    注意不要回退到解析内联 Python 代码（2028-02 的做法）：代码经 shlex.quote 后
-    跨物理行，``splitlines()`` 首行引号未闭合，``shlex.split`` 抛 ValueError 被吞，
-    校验恒 False，「版本命中→校验→幂等跳过」分支退化为死代码（QA 第 2 轮 M-2 复现）。
+    任一项缺失或失效即返回 False，触发重写自愈（存量旧模板的绝对
+    ``# hook-interpreter:`` / ``# hook-module-path:`` marker 同样视为不可用）。
     """
     markers = {}
     for line in existing.splitlines():
-        for key in ("hook-interpreter", "hook-module-path", "hook-repo-key"):
+        for key in ("hook-module-rel", "hook-module-root", "hook-repo-key"):
             prefix = f"# {key}: "
             if line.startswith(prefix):
                 markers[key] = line[len(prefix):].strip()
     if len(markers) != 3:
         return False
-    if not markers["hook-interpreter"] or not os.path.isfile(markers["hook-interpreter"]):
+    if markers["hook-repo-key"] != repo_key:
         return False
-    if not markers["hook-module-path"] or not os.path.isfile(markers["hook-module-path"]):
+    if markers["hook-module-rel"] != _hook_module_relpath():
         return False
-    return markers["hook-repo-key"] == repo_key
+    if not _resolve_hook_interpreter():
+        return False
+    root = markers["hook-module-root"]
+    if root:
+        return os.path.isfile(os.path.join(root, markers["hook-module-rel"]))
+    return os.path.isfile(os.path.join(_hook_root(), markers["hook-module-rel"]))
 
 
 def _hook_entry_code(root: str, module_path: str) -> str:
@@ -842,6 +1128,12 @@ def _hook_entry_code(root: str, module_path: str) -> str:
     Issue #2028：模块加载与 ``hook_main()`` 调用一并纳入 try/except，
     守卫自身异常一律 fail-open（stderr 明确告警 + exit 0），真实违规仍由
     ``hook_main`` 显式 return 1 阻断。
+
+    说明：``module_path`` 为显式文件路径，仅供单元测试/诊断内联生成复用；
+    生产钩子使用 ``_hook_runtime_entry_code`` 在运行时解析仓库相对路径。
+
+    Issue #2923：兜底输出只给可读中文结论，不再用 ``%r`` 打印原始异常——
+    模块加载期 ``ModuleNotFoundError`` / ImportError 原文会污染任务 stderr。
     """
     return (
         "import sys, importlib.util; "
@@ -854,10 +1146,9 @@ def _hook_entry_code(root: str, module_path: str) -> str:
         "    _m = importlib.util.module_from_spec(_spec); "
         "    _spec.loader.exec_module(_m)\n"
         "    _rc = _m.hook_main()\n"
-        "except Exception as _e:\n"
-        f"    sys.stderr.write('\\n[branch-guard] WARNING 守卫自身异常，已放行本次 push "
-        f"(fail-open): %r [module=%s]；如需跳过本钩子可加 --no-verify\\n' "
-        f"% (_e, {json.dumps(module_path)}))\n"
+"except Exception:\n"
+        "    sys.stderr.write('\\n[branch-guard] WARNING 守卫自身异常，"
+        "已放行本次 push（fail-open）；如需跳过本钩子可加 --no-verify\\n')\n"
         # Issue #2292：同一条 WARNING 通道给出可执行修复动作，避免只留裸异常 repr。
         f"    sys.stderr.write('[branch-guard] WARNING 修复指引: %s\\n' "
         f"% {json.dumps(HOOK_REPAIR_HINT)})\n"
@@ -866,30 +1157,95 @@ def _hook_entry_code(root: str, module_path: str) -> str:
     )
 
 
+def _hook_runtime_entry_code() -> str:
+    """生成生产钩子内联代码：运行时解析守卫模块并执行 hook_main（#3579）。
+
+    钩子 shell 层把当前 push worktree 顶层（argv[2]）与安装时记录的守卫模块
+    稳定来源根（argv[3]，issue 工作树安装时为空串）传入。加载优先级
+    （Issue #3579 QA 复审 Required：部署态优先，worktree 降为兜底）：
+    1. ``<guard_root>/<rel>``：部署态守卫——语义由部署版本决定，不受 worktree
+       检出的旧基线（缺 #2314/#2890 等修复）或工作树内篡改影响；
+    2. ``<push_root>/<rel>``、``<cwd>/<rel>``：worktree 兜底（未记录稳定根，
+       与 2028-07 行为一致）；
+    3. 部署态包导入 ``src.domains.runtime.engine.branch_guard``：导入前移除
+       ``sys.path`` 中的 ``''``/cwd——``-c`` 模式下它们指向 worktree，会再次
+       解析回同一棵树，部署安装根反而永远不可达。
+    按文件路径加载时把所属树插回 ``sys.path`` 首位，保证模块自身的
+    ``src.*`` 依赖与模块来自同一棵树。解析/导入/执行任一失败都 fail-open
+    （stderr 单行告警 + exit 0），真实违规仍由 ``hook_main`` 显式返回 1 阻断。
+    """
+    rel = _hook_module_relpath()
+    return (
+        "import sys, os, importlib, importlib.util\n"
+        "_root = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+        "_guard_root = sys.argv[3] if len(sys.argv) > 3 else ''\n"
+        f"_rel = {json.dumps(rel)}\n"
+        "_candidates = []\n"
+        "if _guard_root:\n"
+        "    _candidates.append((_guard_root, os.path.join(_guard_root, _rel)))\n"
+        "if _root:\n"
+        "    _candidates.append((_root, os.path.join(_root, _rel)))\n"
+        "_candidates.append((os.getcwd(), os.path.join(os.getcwd(), _rel)))\n"
+        "_hit = next(((r, p) for r, p in _candidates if os.path.isfile(p)), None)\n"
+        "_module_root = _hit[0] if _hit else ''\n"
+        "_module_path = _hit[1] if _hit else ''\n"
+        "try:\n"
+        "    if _module_path:\n"
+        "        if _module_root and _module_root not in sys.path:\n"
+        "            sys.path.insert(0, _module_root)\n"
+        "        _spec = importlib.util.spec_from_file_location('grape_branch_guard', _module_path)\n"
+        "        if _spec is None or _spec.loader is None:\n"
+        "            raise ImportError('cannot load guard module: %s' % _module_path)\n"
+        "        _m = importlib.util.module_from_spec(_spec)\n"
+        "        _spec.loader.exec_module(_m)\n"
+        "    else:\n"
+        "        _path = [p for p in sys.path if p not in ('', os.getcwd())]\n"
+        "        if _guard_root and _guard_root not in _path:\n"
+        "            _path.insert(0, _guard_root)\n"
+        "        sys.path[:] = _path\n"
+        "        _m = importlib.import_module('src.domains.runtime.engine.branch_guard')\n"
+        "    _rc = _m.hook_main()\n"
+        "except Exception:\n"
+        "    sys.stderr.write('\\n[branch-guard] WARNING 守卫自身异常，已放行本次 push "
+        "（fail-open）；如需跳过本钩子可加 --no-verify\\n')\n"
+        "    sys.stderr.write('[branch-guard] WARNING 修复指引: %s\\n' "
+        f"% {json.dumps(HOOK_REPAIR_HINT)})\n"
+        "    _rc = 0\n"
+        "sys.exit(_rc)"
+    )
+
+
 def _missing_hook_deps() -> list:
-    """钩子依赖自检：返回无法导入的依赖描述列表（空=齐全）。"""
+    """钩子依赖自检：返回无法导入的模块名列表（空=齐全）。
+
+    原始异常文案只写 debug 日志（供排障），返回值仅含模块名，避免经
+    ``_fail_open`` 回流到用户侧 stderr（Issue #2923 AC2/AC3）。
+    """
     missing = []
     for name in HOOK_DEP_MODULES:
         try:
             importlib.import_module(name)
         except Exception as e:
-            missing.append(f"{name} ({e.__class__.__name__}: {e})")
+            missing.append(name)
+            _safe_debug(
+                f"branch guard dependency import failed: {name} "
+                f"({e.__class__.__name__}: {e})")
     return missing
 
 
-def _fail_open(reason: str) -> None:
-    """守卫自身异常/依赖缺失：放行本次 push 并输出可定位告警 + 修复指引。
+def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）") -> None:
+    """守卫自身异常/依赖缺失：放行本次 push，stderr 只给可读中文结论 + 修复指引。
 
-    Issue #2292：告警必须能让执行者直接照做（重装/升级 worker 包），否则只看到
-    裸异常时唯一出路是 ``--no-verify``，分支租约/漂移校验全部失效。
+    原始 ``reason`` 仅写日志（任务日志/debug）便于定位，不再原样写入 stderr
+    （Issue #2923 AC2/AC3：缺 lock/session_manager 或模块加载失败时也不泄漏
+    ImportError 原文）；Issue #2292：告警仍带可执行修复动作与 --no-verify 指引。
     """
-    sys.stderr.write(f"\n[branch-guard] WARNING {reason}；守卫已放行本次 push（fail-open）；"
-                     f"如需跳过本钩子可加 --no-verify\n")
-    sys.stderr.write(f"[branch-guard] WARNING 修复指引: {HOOK_REPAIR_HINT}\n")
+    sys.stderr.write(f"\n[branch-guard] WARNING {user_hint}；如需跳过本钩子可加 --no-verify\n")
+    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
     try:
         log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
     except Exception:
-        pass
+        return
 
 
 def _hook_not_upgraded(repo_key: str, wt_dir: str, reason: str) -> None:
@@ -956,23 +1312,23 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
                     # 任一失效即落到下方重写逻辑自愈；全部可用才幂等跳过。
                     if _existing_hook_usable(existing, repo_key):
                         return True
-            except Exception:
-                pass
-        root = _hook_root()
+            except Exception as e:  # noqa: BLE001 - 探针失败按「不可用」继续重写
+                log.debug(f"existing hook probe failed {repo_key}: {e}")
+        # Issue #3579：模板不再固化解释器/模块绝对路径（worktree 回收后 127/导入失败）。
+        # Issue #3579 QA 复审：运行时加载优先级反转为「部署态守卫优先，worktree 兜底」。
+        # 解释器按 worker 同源顺序运行时解析；模块来源只记录稳定安装根（部署态优先），
+        # issue 工作树内安装不记录（_stable_module_root），避免回收后路径失效复发。
         # Issue #993 R8：钩子按文件路径直接加载本模块，绕过运行时包 __init__ 的重型依赖链。
-        # Issue #2028：模板必须按当前 canonical 布局（src/domains/runtime/engine/）定位，
-        # 不能沿用 #699 迁移前的 src/runtime/ 路径，否则守卫模块加载必失败、静默 no-op。
-        module_path = _hook_module_path()
-        code = _hook_entry_code(root, module_path)
-        interpreter = sys.executable or "python3"
+        code = _hook_runtime_entry_code()
+        module_root = _stable_module_root(wt_dir)
         lines = [
             "#!/bin/sh",
             HOOK_MARKER,
             HOOK_VERSION_LINE,
-            # Issue #2028：固化元数据单行 marker，供 _existing_hook_usable 解析
+            # Issue #2028/#3579：固化元数据单行 marker，供 _existing_hook_usable 解析
             # （2028-02 解析多行内联代码恒 False 的教训，勿再回退）。
-            f"# hook-interpreter: {interpreter}",
-            f"# hook-module-path: {module_path}",
+            f"# hook-module-rel: {_hook_module_relpath()}",
+            f"# hook-module-root: {module_root}",
             f"# hook-repo-key: {repo_key}",
             'STDIN_TMP="$(mktemp "${TMPDIR:-/tmp}/grape-pre-push.XXXXXX" 2>/dev/null)" || STDIN_TMP=""',
             'if [ -z "$STDIN_TMP" ]; then STDIN_TMP="${TMPDIR:-/tmp}/grape-pre-push.$$"; fi',
@@ -987,15 +1343,38 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             "fi",
             'LOCAL="$(dirname "$0")/pre-push.grape-local"',
             'if [ -x "$LOCAL" ]; then "$LOCAL" "$@" < "$STDIN_TMP" || exit $?; fi',
-            f'{shlex.quote(interpreter)} -c {shlex.quote(code)} {shlex.quote(repo_key)} < "$STDIN_TMP"',
+            # Issue #3579：模块来源运行时按「部署态稳定根 → 当前 worktree 顶层」
+            # 解析，不引用安装时 in-flight issue worktree 的绝对路径。
+            'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
+            # Issue #3579 QA 复审 Optional：解释器与 worker 实际解释器同源
+            # （scripts/start-worker.sh 的 GRAPE_PYTHON / .venv 前置）——
+            # GRAPE_PYTHON → 激活 venv → push worktree .venv → PATH python3；
+            # 全部运行时解析，缺失自动降级，不再因固化失效路径 exit 127。
+            'PY=""',
+            'if [ -n "$GRAPE_PYTHON" ] && [ -x "$GRAPE_PYTHON" ]; then PY="$GRAPE_PYTHON"; fi',
+            'if [ -z "$PY" ] && [ -n "$VIRTUAL_ENV" ] && [ -x "$VIRTUAL_ENV/bin/python3" ]; then '
+            'PY="$VIRTUAL_ENV/bin/python3"; fi',
+            'if [ -z "$PY" ] && [ -n "$ROOT" ] && [ -x "$ROOT/.venv/bin/python3" ]; then '
+            'PY="$ROOT/.venv/bin/python3"; fi',
+            'if [ -z "$PY" ]; then PY="$(command -v python3 2>/dev/null || true)"; fi',
+            'if [ -z "$PY" ]; then',
+            ('    echo "[branch-guard] WARNING 未找到可用的 python3 解释器'
+             '（GRAPE_PYTHON/VIRTUAL_ENV/.venv/PATH 均未解析到）；守卫已放行本次 push（fail-open）。'
+             '如需跳过本钩子可加 --no-verify" >&2'),
+            "    exit 0",
+            "fi",
+            # Issue #3579 QA 复审 Required：部署态守卫模块优先（module_root 稳定时），
+            # push worktree 顶层降为兜底；module_root 为空串即未记录稳定根。
+            f'"$PY" -c {shlex.quote(code)} {shlex.quote(repo_key)} "$ROOT" '
+            f'{shlex.quote(module_root)} < "$STDIN_TMP"',
             "",
         ]
         with open(hook_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
         try:
             os.chmod(hook_path, 0o755)
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 - 钩子已写出，权限失败只记日志
+            log.debug(f"chmod branch-guard hook failed {hook_path}: {e}")
         return True
     except Exception as e:
         _hook_not_upgraded(repo_key, wt_dir, f"{e.__class__.__name__}: {e}")
@@ -1003,31 +1382,25 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
 
 
 def _emit_fail_open_alert(repo_key: str, issues: list) -> None:
-    """Issue #2890：把钩子内收集到的守卫异常聚合为唯一一条结构化告警。
+    """把钩子内收集到的守卫异常聚合为唯一一条用户可读中文提示（Issue #2923）。
 
-    缺表等守卫自身异常一律 fail-open 放行；此聚合行是单次 push 的**唯一**结论行，
-    显式带 ``fail_open=true``，避免上层 Agent 把多条单点 WARNING 误判为推送失败。
-    聚合输出本身必须可失败：序列化/stderr 写入异常不得阻断 push。
+    Issue #2890 已把单点 WARNING 收敛为一条聚合告警，但仍把 ``attempts`` 里的
+    原始异常文案（如 ``No module named src.vcs``）写进 stderr，形成误导性噪声。
+    Issue #2923 改为：明细只进 debug 日志，用户侧只输出一条中文结论，保持
+    fail-open 放行语义。输出本身必须可失败：stderr 写入异常不得阻断 push。
     """
     stages = []
     for issue in issues:
         stage = str((issue or {}).get("stage") or "")
         if stage and stage not in stages:
             stages.append(stage)
-    reason = ("branch guard degraded, push allowed (fail-open): "
-              + (", ".join(stages) if stages else "unknown"))
-    payload = {
-        "level": "WARNING",
-        "component": "branch_guard",
-        "event": "branch_guard.fail_open",
-        "message": "branch guard errors aggregated, push allowed (fail-open)",
-        "reason": reason,
-        "repo_key": repo_key,
-        "attempts": issues,
-        "fail_open": True,
-    }
+    if "pr_query" in stages:
+        hint = "分支基线核验暂不可用，推送已放行（fail-open）"
+    else:
+        hint = "分支守卫降级运行，推送已放行（fail-open）"
+    _safe_debug(f"branch guard fail-open stages={stages} repo_key={repo_key}")
     try:
-        sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stderr.write(f"[branch-guard] {hint}\n")
         sys.stderr.flush()
     except Exception:
         return
@@ -1052,7 +1425,9 @@ def hook_main(argv: list | None = None) -> int:
         except Exception as e:
             # 顶层兜底告警本身已是唯一结论行，避免与聚合行重复输出。
             issues.clear()
-            _fail_open(f"branch guard runtime error {e.__class__.__name__}: {e}")
+            _fail_open(
+                f"branch guard runtime error {e.__class__.__name__}: {e}",
+                "分支守卫运行异常，推送已放行（fail-open）")
             rc = 0
     finally:
         _guard_issue_sink.reset(token)
@@ -1067,8 +1442,11 @@ def hook_main(argv: list | None = None) -> int:
             try:
                 log.warning(f"branch guard errors aggregated (push blocked separately) "
                             f"{repo_key}: {_stages}")
-            except Exception:
-                pass
+            except Exception as e:
+                # logger 自身失败兜底写 stderr（#2933 同口径）：守卫异常明细不能因
+                # 日志通道故障而整体丢失。
+                sys.stderr.write(f"\n[branch-guard] WARNING guard errors aggregated "
+                                 f"{repo_key}: {_stages} ({e.__class__.__name__}: {e})\n")
     return rc
 
 
@@ -1127,7 +1505,9 @@ def _hook_main(argv: list | None = None) -> int:
     # config 链，自检的 import 开销只在确有分支要判定时才支付（Issue #2028 复审）。
     missing = _missing_hook_deps()
     if missing:
-        _fail_open("branch guard dependency missing: " + "; ".join(missing))
+        _fail_open(
+            "branch guard dependency missing: " + "; ".join(missing),
+            "分支守卫依赖缺失，推送已放行（fail-open）")
         return 0
 
     held: list[str] = []
@@ -1147,6 +1527,22 @@ def _hook_main(argv: list | None = None) -> int:
                 return 1
             held.append(pushed)
         for pushed, local_sha, remote_sha in refs:
+            # Issue #3386：涉及 .github/workflows/** 的 GitHub 推送在真正传输前先做
+            # workflow scope 预检，避免远端 403/rejected 后才发现。守卫自身异常 fail-open。
+            try:
+                _wf = check_workflow_scope_push(
+                    repo_key, repo_dir or os.getcwd(), local_sha, remote_sha=remote_sha)
+                if not _wf.get("allowed"):
+                    _block(f"workflow scope blocked push {repo_key}:{pushed}: "
+                           f"{_wf.get('reason')}",
+                           _wf.get("message") or "workflow scope missing")
+                    return 1
+                # Spec：未知 scope 仅 fail-open 放行不够——必须可见提示（不阻断）
+                _advise_workflow_scope_unknown(_wf, repo_key, pushed)
+            except Exception as _wf_e:
+                _guard_stage_failed(
+                    "workflow_scope",
+                    f"branch guard workflow scope check failed {repo_key}:{pushed}: {_wf_e}")
             # Issue #2314 缺口 ②：陈旧 expected 在这里按远端实际值先验收敛。
             expected = reconcile_pending(repo_key, pushed, remote_sha, repo_dir=repo_dir)
             pr = _fetch_pr_state_via_grape(repo_key, pushed)
@@ -1182,21 +1578,37 @@ def _hook_main(argv: list | None = None) -> int:
                 # Issue #2028：释放租约的 DB 异常不得覆盖待返回的退出码——真实拦截
                 # （return 1）若被 finally 异常顶掉，会被 hook_main 的 fail-open 兜底
                 # 翻转成放行。这里只告警，不改变既有判定结果。
-                try:
+                with contextlib.suppress(Exception):
                     log.warning(f"branch guard release lease failed {repo_key}:{pushed}: {e}")
-                except Exception:
-                    pass
                 sys.stderr.write(f"\n[branch-guard] WARNING release lease failed "
                                  f"{pushed}: {e}\n")
 
 
 def _block(log_message: str, user_message: str) -> None:
     """阻断提示双通道：git push stderr（用户可见）+ 任务日志（结构化可追溯）。"""
-    try:
+    with contextlib.suppress(Exception):
         log.warning(log_message)
-    except Exception:
-        pass
     sys.stderr.write(f"\n[branch-guard] {user_message}\n")
+
+
+def _warn(log_message: str, user_message: str) -> None:
+    """非阻断告警双通道：stderr 提示 + 任务日志，不改变放行判定（fail-open 提示用）。"""
+    with contextlib.suppress(Exception):
+        log.warning(log_message)
+    sys.stderr.write(f"\n[branch-guard] WARNING {user_message}\n")
+
+
+def _advise_workflow_scope_unknown(verdict: dict, repo_key: str, pushed: str) -> None:
+    """Issue #3386：workflow scope 未知时放行但不静默（Spec：fail-open 仅提示）。
+
+    stderr / 任务日志双通道输出告警文案；判定为其它结果（含明确缺失已阻断）不做任何事。
+    """
+    if not verdict or verdict.get("reason") != "workflow_scope_unknown":
+        return
+    _warn(f"workflow scope unknown push allowed {repo_key}:{pushed}",
+          verdict.get("message") or
+          "无法确认 GitHub Token 是否具备 workflow scope，本次放行；"
+          "若远端拒绝请改用勾选 workflow 的 classic PAT")
 
 
 if __name__ == "__main__":

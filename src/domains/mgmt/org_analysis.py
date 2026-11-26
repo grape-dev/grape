@@ -1,4 +1,4 @@
-"""组织仓库 AI 分析编排（Issue #1820 后续增强）。
+"""组织仓库地图构建分析编排（Issue #1820 后续增强）。
 
 职责：
 - 关联仓库后触发一次 AI 分析（单仓）；
@@ -6,7 +6,7 @@
 - 组织下派前读取分析结果（由 org_repo_map.analysis_context 提供）。
 
 执行载体复用 Autopilot 定时任务：
-- 每个组织在组织仓库上有一条受管任务（name=组织仓库 AI 分析 - <组织名>）；
+- 每个组织在组织仓库上有一条受管任务（name=组织仓库地图构建分析，固定名称不带组织后缀）；
 - 单仓/全量通过 trigger_task_now_with_params 传入本次运行参数；
 - 实际 AI 推理由运行时引擎执行 ``org-repo-analyzer`` 技能完成，结果通过
   ``POST /api/orgs/{id}/repo-map/{repo_key}/ai-result`` 回传。
@@ -68,10 +68,13 @@ def _safe_slug(value: str) -> str:
     return slug[:64] or "org"
 
 
-def managed_task_name(org: dict) -> str:
-    """自动化任务的用户可读默认名（不再用 __org_analysis__ 内部前缀）。"""
-    label = str(org.get("name") or org.get("slug") or org.get("id") or "组织").strip()
-    return (f"组织仓库 AI 分析 - {label}")[:100]
+def managed_task_name(_org: dict | None = None) -> str:
+    """自动化任务的用户可读默认名（固定名称，不再拼接组织名后缀）。
+
+    任务识别仍走 ``repo_key + skill_name``（见 ``ensure_analysis_task`` 的查询），
+    ``name`` 仅用于展示，不承担唯一性。
+    """
+    return "组织仓库地图构建分析"
 
 
 def _next_run(cron_expr: str) -> str:
@@ -95,7 +98,7 @@ def _analysis_instruction(org_id: str) -> str:
         "1. 调用 GET $GRAPE_SERVER_URL/api/orgs/{org_id}/repo-analysis/targets?mode=all "
         "获取目标仓库列表；若为空（组织仅剩组织自动仓库），直接输出 SKIPPED: no linked repos 并结束。\n"
         "2. 对每个目标仓库调用 GET $GRAPE_SERVER_URL/api/orgs/{org_id}/repo-analysis/context/{repo_key} "
-        "获取分析上下文。\n"
+        "获取分析上下文（含 branch；只使用该分支的 README/CAPABILITIES 等内容，不要混用其他分支）。\n"
         "3. 按 org-repo-analyzer 技能要求产出结构化 JSON，并 POST 到 "
         "$GRAPE_SERVER_URL/api/orgs/{org_id}/repo-map/{repo_key}/ai-result。\n"
         "4. 覆盖旧结果；不要修改仓库代码、不要建 Issue/PR。\n"
@@ -187,11 +190,16 @@ def ensure_analysis_task(org_id: str, *, actor_id: str | int = 0) -> int:
             db.commit()
             return task_id
         c.execute(
+            # #3733 三列：MySQL strict 下 NOT NULL 且默认值未归一（1364
+            # `Field 'dispatch_state' doesn't have a default value`）时，不给值这条
+            # INSERT 会把「关联组织仓库 → 建每日分析任务」直接打成 500。
+            # 与 routes/autopilot.py 建单同口径显式写空串，状态由调度器回填。
             "INSERT INTO autopilot_tasks "
             "(name, repo_key, agent_type, instruction, skill_name, cron, max_retry, "
             "enabled, last_run_at, next_run_at, created_at, updated_at, created_by, "
-            "engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids) "
-            "VALUES (?, ?, 'issue', ?, ?, ?, 1, 1, '', ?, ?, ?, ?, ?, '', ?, '')",
+            "engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids, "
+            "dispatch_state, dispatch_state_reason, dispatch_state_at) "
+            "VALUES (?, ?, 'issue', ?, ?, ?, 1, 1, '', ?, ?, ?, ?, ?, '', ?, '', '', '', '')",
             (name, org_repo_key, instruction, ANALYSIS_SKILL, ANALYSIS_CRON,
              next_run, now, now, created_by, engine_ids_json, work_branch),
         )
@@ -395,6 +403,12 @@ def analysis_docs(org_id: str) -> dict:
             "repo_key": item["repo_key"],
             "full_name": item["full_name"],
             "purpose": item.get("purpose") or m.get("purpose") or "",
+            "core_functions": item.get("core_functions") or m.get("core_functions") or [],
+            "core_responsibilities": (item.get("core_responsibilities")
+                                      or m.get("core_responsibilities") or {}),
+            "other_capabilities": (item.get("other_capabilities")
+                                   or m.get("other_capabilities") or []),
+            "routing": item.get("routing") or m.get("routing") or {},
             "domains": item.get("domains") or [],
             "keywords": item.get("keywords") or [],
             "interfaces": item.get("interfaces") or [],

@@ -26,7 +26,7 @@ except ImportError:  # pragma: no cover - worker 无 web 框架
     Request = Any  # type: ignore[assignment,misc]
 
 from src.kernel import db_registry
-from src.kernel.issue_ident import native_issue_number
+from src.kernel.issue_ident import card_stage_for_new_issue
 
 
 def _rows(cur) -> list[dict[str, Any]]:
@@ -68,6 +68,9 @@ _RUNTIME_COLS = (
     "last_seen_at", "local_skills", "skill_scan_result", "agent_tags", "host_name",
     "max_concurrent", "scene_tags", "alias", "worker_version", "org_id",
     "spawn_fail_degraded_at", "detached_from_scenes_at", "probe_spawn_fail_count",
+    # Issue #4349：/runtimes 详情需透出 DB 行 engine_uid（与 _rows_to_runtimes
+    # r[26] 既有口径对齐；此前两路 SELECT 均缺列，出口恒空串）。
+    "engine_uid",
 )
 
 
@@ -141,17 +144,6 @@ def list_runtime_id_uid_rows() -> list[tuple]:
     with db_registry.cursor("runtime") as c:
         c.execute("SELECT id, engine_uid FROM agent_runtimes ORDER BY id")
         return [tuple(r) for r in c.fetchall()]
-
-
-def runtime_ids_by_engine_uids(engine_uids) -> list[int]:
-    """按 engine_uid（大小写不敏感）反查运行时 id 列表。"""
-    keys = [str(u).lower() for u in (engine_uids or []) if u]
-    if not keys:
-        return []
-    ph = ",".join(["%s"] * len(keys))
-    with db_registry.cursor("runtime") as c:
-        c.execute(f"SELECT id FROM agent_runtimes WHERE LOWER(engine_uid) IN ({ph})", tuple(keys))
-        return [int(r[0]) for r in c.fetchall()]
 
 
 def runtime_cred_rows_by_engine_uids(engine_uids) -> list[tuple]:
@@ -358,6 +350,27 @@ def event_payload(seq: int) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def event_routing_payload(seq: int) -> dict[str, Any] | None:
+    """按 seq 取事件的路由字段（repo_key / issue_id / payload），跨域只读口（Issue #4375）。
+
+    `event_payload` 只返回 payload；auto-advance 回滚还需要事件归属（repo_key/issue_id）
+    才能定位并回退 `issue.stage`，故补这条具名查询。payload 按 JSON 解析为 dict；
+    无该 seq / payload 为空 / 非 dict（非法 JSON、数组等）→ 返回 None，由调用方短路。
+    """
+    row = read_one_any("event_routing_payload", (int(seq),))
+    if not row:
+        return None
+    repo_key, issue_id, payload_raw = row[0] or "", row[1] or "", row[2] or ""
+    payload = None
+    if payload_raw:
+        try:
+            _parsed = json.loads(payload_raw)
+        except Exception:
+            _parsed = None
+        payload = _parsed if isinstance(_parsed, dict) else None
+    return {"repo_key": str(repo_key), "issue_id": str(issue_id), "payload": payload}
 
 
 def has_inflight_repo(repo_key: str) -> bool:
@@ -669,6 +682,88 @@ def delete_engine_capability(runtime_id: int, tag: str | None = None) -> int:
         else:
             c.execute("DELETE FROM engine_capabilities WHERE runtime_id=?", (int(runtime_id),))
         return int(c.rowcount or 0)
+
+
+def role_tag_domain() -> tuple:
+    """角色值域单一来源：`('all', <短角色名...>)`（不含 engine:/scene:/scope: 派生行）。
+
+    管理台、settings 单标签接口与角色行统计共用，避免各处硬编码字面量后再分叉
+    （架构守护 M3）。
+    """
+    from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES
+    # sorted：KNOWN_AGENT_ROLES 是 set，直接元组化会随进程哈希种子变序，
+    # 400 文案「可选: …」与前端展示顺序不稳定（QA 复审 Info）。
+    return ("all",) + tuple(sorted(KNOWN_AGENT_ROLES))
+
+
+def role_caps_inventory(runtime_ids: list | None = None) -> dict:
+    """每台引擎的角色行统计 {rid: {"total": n, "enabled": m}}。
+
+    - **只数角色值域行**（`all` 与短角色名，来源 `role_tag_domain()`）。冒号派生行不计；
+      值域外的平铺行同样不计 —— 否则会出现「卡片显示已停用、实际仍可派发」的假阳性
+      （架构守护 M4：判定口径必须与派发守卫一致）。
+    - `runtime_ids` 给定时只统计这些引擎（列表接口按当前页 id 传参，避免无 WHERE 全表
+      聚合，架构守护 M2）。
+    供管理台区分「从未配置角色」(total=0) 与「角色全部停用」(total>0 且 enabled=0)。
+    """
+    domain = list(role_tag_domain())
+    in_tags = ",".join("?" * len(domain))
+    sql = ("SELECT runtime_id, COUNT(*), SUM(CASE WHEN enabled=1 THEN 1 ELSE 0 END) "
+           f"FROM engine_capabilities WHERE tag IN ({in_tags})")
+    params: list = list(domain)
+    if runtime_ids is not None:
+        ids = [int(i) for i in runtime_ids if i]
+        if not ids:
+            return {}
+        sql += f" AND runtime_id IN ({','.join('?' * len(ids))})"
+        params.extend(ids)
+    sql += " GROUP BY runtime_id"
+    from src.kernel.otel import feature_span
+    _n_ids = 0 if runtime_ids is None else len(runtime_ids)
+    with feature_span("runtime.role_caps_inventory", {"runtimes": _n_ids}), _any_cursor() as c:
+        rows = c.execute(sql, tuple(params)).fetchall()
+    out: dict = {}
+    for r in rows or []:
+        try:
+            out[int(r[0])] = {"total": int(r[1] or 0), "enabled": int(r[2] or 0)}
+        except Exception as e:  # noqa: BLE001 - 脏行不影响整表，但必须留痕
+            log.warning(f"role_caps_inventory: skipping malformed row (runtime_id={r[0]!r}): {e}")
+            continue
+    return out
+
+
+def engine_cap_tag_exists(runtime_id, tag: str) -> bool:
+    """该引擎是否存在指定标签行（含 enabled=0）。mgmt 的守卫用它把 404 判定提前。"""
+    with _any_cursor() as c:
+        row = c.execute("SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND tag=? LIMIT 1",
+                        (int(runtime_id or 0), str(tag))).fetchone()
+    return bool(row)
+
+
+def removing_leaves_no_role(runtime_id: int, tag: str) -> bool:
+    """删除/禁用该 tag 后，该引擎是否一个角色行都不剩（`all` 与已知角色都算角色行）。
+
+    供写接口在保存前做「至少保留一个角色」判定：空角色行在 Issue #3396 之后是
+    fail-closed（A7），引擎会变成任何角色都不可调度，必须阻止用户手工造成这种状态。
+    派生行（engine:/scene:/scope:）不计。
+    """
+    from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES
+
+    _tag = (tag or "").strip().lower()
+    with _any_cursor() as c:
+        rows = c.execute(
+            "SELECT tag FROM engine_capabilities WHERE runtime_id=? AND enabled=1",
+            (int(runtime_id),)).fetchall()
+    remaining = []
+    for (t,) in rows:
+        _t = str(t or "").strip().lower()
+        if not _t:
+            continue
+        if _t == _tag:
+            continue  # 即将删除 / 停用的那一行
+        if _t == "all" or _t in KNOWN_AGENT_ROLES:
+            remaining.append(_t)
+    return not remaining
 
 
 def _mgmt_channel_lib():
@@ -1332,6 +1427,71 @@ def _sync_local_derived_tags(c, rid: int, name: str, scope: str,
         log.warning(f"upsert_local_runtimes: agent_tags derive failed for runtime {rid}: {e}")
 
 
+def _local_probe_trip_threshold() -> int:
+    """本机探活软失败降级阈值（连续 N 次，Issue #4219）。
+
+    默认 2，与远端心跳 `probe_fail_count+1>=2 → healthy=0` 同尺；env
+    `RUNTIME_PROBE_FAIL_TRIP` 可调（≤0/非数字回落 2）。
+
+    依据（B2 五源）：一次最小模型调用抖动就会误判不可用（2026-11-24 现场），故取 2
+    而非 1；登记在 `.env.example` 与 `help/usage/server-environment-variables.md`。
+    误降级率/恢复时长未实测 → <undecided: 探活抖动误判率实测>。
+    """
+    import os as _os
+    try:
+        _n = int(float(_os.environ.get("RUNTIME_PROBE_FAIL_TRIP", "2") or "2"))
+    except Exception:
+        return 2
+    return _n if _n >= 1 else 2
+
+
+def _read_local_probe_state(c, rid: int):
+    """读本机直连行的探活累计状态 (probe_fail_count, healthy, probe_last_ok_at)。
+
+    老库/测试独立 schema 缺 `probe_fail_count` 或 `probe_last_ok_at` 列时返回 None，
+    调用方回落改动前的写法（不因缺列让本机引擎整批不落库）。
+    """
+    try:
+        _cur = c.execute(
+            "SELECT COALESCE(probe_fail_count,0), COALESCE(healthy,0), "
+            "COALESCE(probe_last_ok_at,'') FROM agent_runtimes WHERE id=?",
+            (rid,))
+        row = _cur.fetchone() if _cur is not None else c.fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    return int(row[0] or 0), int(row[1] or 0), (row[2] or "")
+
+
+def _local_probe_verdict(prev: tuple, agent: dict, trip: int) -> dict:
+    """按「失败分级 + 连续次数阈值」算出本次要落的探活字段（Issue #4219）。
+
+    现场口径：单次软失败（ACP 握手/模型超时/预算超时/未分类异常）不得把 healthy
+    覆写为 0——前 trip-1 次只把 probe_status 标成 `degraded`（可认领但降权），
+    第 trip 次或任一硬失败（未安装/版本失败/spawn/模型不存在）才 healthy=0。
+    """
+    prev_fail, prev_healthy, prev_last_ok = prev
+    ok = bool(agent.get("healthy"))
+    hard = bool(agent.get("hard"))
+    fail_class = str(agent.get("probe_fail_class") or "").strip().lower()
+    if not ok and not fail_class:
+        # 老调用方（不带分级）的失败按硬失败处理：保持改动前的保守语义
+        hard = True
+    if ok:
+        return {"healthy": 1, "probe_status": "ok", "probe_fail_count": 0,
+                "probe_last_ok_at": None}   # None 表示写本次探活时间
+    fail_count = prev_fail + 1
+    # 不变量：最终 healthy=0 时 probe_status 必须是 failed（degraded 只允许承载
+    # healthy=1 的「可认领但降权」语义）。历史 unhealthy 行或自定义 trip>2 时，
+    # 软失败未达阈值也不能落成 degraded+healthy=0 的矛盾组合。
+    if hard or fail_count >= trip or prev_healthy == 0:
+        return {"healthy": 0, "probe_status": "failed", "probe_fail_count": fail_count,
+                "probe_last_ok_at": prev_last_ok}
+    return {"healthy": prev_healthy, "probe_status": "degraded", "probe_fail_count": fail_count,
+            "probe_last_ok_at": prev_last_ok}
+
+
 def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_name: str,
                           now_iso: str) -> dict[str, Any]:
     """本机直连引擎行批量 upsert：SELECT → UPDATE/INSERT → prune → dedupe，**同一事务**。
@@ -1386,17 +1546,31 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                 row = c.fetchone()
             if row:
                 rid = int(row[0])
-                _derived = derive_local_runtime_health(bool(a.get("installed")), bool(a.get("healthy")))
+                # Issue #4219：本机探活改为「失败分级 + 连续次数阈值」——单次软失败不再
+                # 直接把 healthy 覆写为 0（现场：一次模型调用抖动 → 认领闸门拒 10 分钟
+                # → 同一 WARNING 刷 2,353 条）。老库缺 probe_fail_count/probe_last_ok_at
+                # 列时 _read_local_probe_state 返回 None，整体回落改动前的写法。
+                _prev_state = _read_local_probe_state(c, rid)
+                _verdict = (_local_probe_verdict(_prev_state, a, _local_probe_trip_threshold())
+                            if _prev_state is not None else None)
+                _healthy_store = (_verdict["healthy"] if _verdict else (1 if a.get("healthy") else 0))
+                _status_store = (_verdict["probe_status"] if _verdict
+                                 else (a.get("probe_status") or ("ok" if a.get("healthy") else "failed")))
+                _error_store = a.get("probe_error", "")
+                if not _error_store and a.get("probe_fail_class"):
+                    # 软失败没有模型/CLI 错误文案时，把分级原因带进 probe_error 供运行时页取证
+                    _error_store = f"probe_fail_class={a.get('probe_fail_class')}"
+                _derived = derive_local_runtime_health(bool(a.get("installed")), bool(_healthy_store))
                 try:
                     c.execute("UPDATE agent_runtimes SET status='online', last_seen_at=?, health=? "
                               "WHERE id=?", (now_iso, _derived, rid))
                 except Exception:  # noqa: BLE001 - 无遗留 health 列的库
                     c.execute("UPDATE agent_runtimes SET status='online', last_seen_at=? WHERE id=?",
                               (now_iso, rid))
+                # probe_* 必须一起写回：本地探测是直连引擎唯一的健康来源，
+                # 缺了它 probe_status 永远 pending → claim 侧把"未探测"当低分 → 拒绝认领
+                # （2026-11-15 实证：本机 4 个直连引擎全部 pending，任务无人认领或认领后不执行）。
                 c.execute(
-                    # probe_* 必须一起写回：本地探测是直连引擎唯一的健康来源，
-                    # 缺了它 probe_status 永远 pending → claim 侧把"未探测"当低分 → 拒绝认领
-                    # （2026-11-15 实证：本机 4 个直连引擎全部 pending，任务无人认领或认领后不执行）。
                     "UPDATE agent_runtimes SET display_name=?, installed=?, cli_path=?, version=?, "
                     "healthy=?, pip_package=?, updated_at=?, local_skills=?, "
                     "skill_scan_result=?, host_name=?, "
@@ -1405,17 +1579,37 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                     "WHERE id=?",
                     (a.get("display_name", name), 1 if a.get("installed") else 0,
                      a.get("cli_path", ""), a.get("version", ""),
-                     1 if a.get("healthy") else 0, a.get("pip_package", ""), now_iso,
+                     _healthy_store, a.get("pip_package", ""), now_iso,
                      _ls, _detail_json, host_name,
-                     (a.get("probe_status") or ("ok" if a.get("healthy") else "failed")),
+                     _status_store,
                      int(a.get("probe_latency") or 0),
-                     a.get("probe_error", ""), now_iso,
+                     _error_store, now_iso,
                      1 if a.get("healthy") else 0,
                      rid))
+                if _verdict is not None:
+                    # Issue #4219：阈值计数与「最近一次通过」证据列（独立语句 + 缺列静默，
+                    # 不把上面那条主 UPDATE 一起拖进异常路径）。
+                    try:
+                        c.execute(
+                            "UPDATE agent_runtimes SET probe_fail_count=?, probe_last_ok_at=? "
+                            "WHERE id=?",
+                            (_verdict["probe_fail_count"],
+                             now_iso if _verdict["probe_last_ok_at"] is None
+                             else _verdict["probe_last_ok_at"],
+                             rid))
+                    except Exception as _eplo:
+                        log.debug(f"upsert_local_runtimes probe threshold columns skipped: {_eplo}")
                 if _uid_ready:
                     # Issue #646：uid 派生轨道写回（UPDATE 路径）
                     c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?",
                               (_engine_uid, rid))
+                # Issue #3396 后续：本机发现的 UPDATE 分支原先不补角色行 —— 引擎一旦
+                # 只剩派生行就再也回不来（A7 fail-closed）。这里按「角色行为空才补」补齐。
+                try:
+                    from src.domains.runtime.engine.role_caps import ensure_role_caps as _ensure_rc_u
+                    _ensure_rc_u(c, rid, now_iso=now_iso)
+                except Exception as _ercu:
+                    log.warning(f"upsert_local_runtimes role caps ensure (update) failed (runtime={rid}): {_ercu}")
                 # Issue #1208：本机直连引擎补三维度派生标签（否则 selector 圈池恒不命中）
                 _sync_local_derived_tags(c, rid, name, scope, _engine_uid)
                 out["upserted"] += 1
@@ -1423,6 +1617,10 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                 continue
             if not a.get("installed"):
                 continue
+            # Issue #4219（review #2195 Required）：新引擎首写与 UPDATE 分支同口径——
+            # 把「刚发现的新行」视作健康起点 prev=(0,1,"") 走失败分级/阈值判定，避免
+            # 首次发现即软失败被直写成 healthy=0（认领闸门与池可达性随即拒掉整轮）。
+            _ins_verdict = _local_probe_verdict((0, 1, ""), a, _local_probe_trip_threshold())
             if _uid_ready:
                 c.execute(
                     "INSERT INTO agent_runtimes (name, display_name, installed, cli_path, version, healthy, "
@@ -1430,9 +1628,9 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                     "last_seen_at, updated_at, probe_status, probe_latency, probe_last, probe_ok_streak, engine_uid) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (name, a.get("display_name", name), 1, a.get("cli_path", ""), a.get("version", ""),
-                     1 if a.get("healthy") else 0, a.get("pip_package", ""), scope, owner_id,
+                     _ins_verdict["healthy"], a.get("pip_package", ""), scope, owner_id,
                      _ls, _detail_json, host_name, now_iso, now_iso,
-                     (a.get("probe_status") or ("ok" if a.get("healthy") else "failed")),
+                     _ins_verdict["probe_status"],
                      int(a.get("probe_latency") or 0), now_iso,
                      1 if a.get("healthy") else 0, _engine_uid))
             else:
@@ -1442,18 +1640,45 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
                 "last_seen_at, updated_at, probe_status, probe_latency, probe_last, probe_ok_streak) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, a.get("display_name", name), 1, a.get("cli_path", ""), a.get("version", ""),
-                 1 if a.get("healthy") else 0, a.get("pip_package", ""), scope, owner_id,
+                 _ins_verdict["healthy"], a.get("pip_package", ""), scope, owner_id,
                  _ls, _detail_json, host_name, now_iso, now_iso,
                  # 新引擎首写就带上探测结果，避免"插入即 pending"再走一轮认领被拒
-                 (a.get("probe_status") or ("ok" if a.get("healthy") else "failed")),
+                 _ins_verdict["probe_status"],
                  int(a.get("probe_latency") or 0), now_iso,
                  1 if a.get("healthy") else 0))
             rid = int(c.lastrowid or 0)
-            c.execute("SELECT 1 FROM engine_capabilities WHERE runtime_id=? LIMIT 1", (rid,))
-            if not c.fetchone():
-                c.execute("INSERT INTO engine_capabilities (runtime_id, tag, max_concurrent, priority, "
-                          "enabled, created_at, updated_at) VALUES (?,'all',1,50,1,?,?)",
-                          (rid, now_iso, now_iso))
+            # Issue #4219：新行首写补阈值列（通过 → 计数清零并写最近通过时间；失败 →
+            # 计数=1 并保留空的最近通过时间），与 UPDATE 分支同口径；老库缺列静默跳过。
+            try:
+                c.execute(
+                    "UPDATE agent_runtimes SET probe_fail_count=?, probe_last_ok_at=? WHERE id=?",
+                    (_ins_verdict["probe_fail_count"],
+                     now_iso if _ins_verdict["probe_last_ok_at"] is None
+                     else _ins_verdict["probe_last_ok_at"], rid))
+            except Exception as _eins:
+                log.debug(f"upsert_local_runtimes insert probe threshold columns skipped: {_eins}")
+            # Issue #3396 A8 兼容：本机发现若带角色声明（role_tags），按声明播种；
+            # 无声明维持存量口径补 'all'（任意角色可认领）。
+            _seed_roles_l: list = []
+            try:
+                _dr = a.get("role_tags")
+                if isinstance(_dr, list):
+                    _seed_roles_l = [str(t).strip().lower() for t in _dr if str(t).strip()]
+            except Exception:
+                _seed_roles_l = []
+            try:
+                from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES as _KAR_L
+                _seed_roles_l = [t for t in dict.fromkeys(_seed_roles_l) if t in _KAR_L]
+            except Exception:
+                _seed_roles_l = []
+            # Issue #3396 后续：只按「角色行是否为空」判定（派生行 engine:/scene:/scope: 不算），
+            # 空则按声明/all 补齐 —— 见 engine/role_caps.py（原判定用 LIMIT 1 任意行，
+            # 派生行在表里就再也不会补 all，导致空角色引擎 fail-closed 且永不恢复）。
+            try:
+                from src.domains.runtime.engine.role_caps import ensure_role_caps as _ensure_rc
+                _ensure_rc(c, rid, declared=_seed_roles_l, user_set=0, now_iso=now_iso)
+            except Exception as _erc:
+                log.warning(f"upsert_local_runtimes role caps ensure failed (runtime={rid}): {_erc}")
             c.execute("SELECT tag FROM engine_capabilities WHERE runtime_id=? AND enabled=1 ORDER BY tag",
                       (rid,))
             tags = [r[0] for r in c.fetchall()]
@@ -1541,24 +1766,61 @@ def purge_runtime_credential(cid: str, detach_sessions: bool = True,
                             drop_capabilities: bool = True) -> dict[str, Any]:
     """吊销凭据：删凭据行 + 级联其引擎行（可选摘绑会话 / 删能力），**一个事务**。
 
-    返回 {rids, sessions, caps, engines, deleted}；mgmt 侧还要清理场景 JSON，
+    返回 {rids, sessions, chat_sessions, caps, engines, deleted}；mgmt 侧还要清理场景 JSON，
     所以把 rids 交回调用方（跨域边界不传 mgmt 表名）。
+
+    Issue #4045：`chat_agent_session` 与 `devops_agent_session` 同批摘绑（`runtime_id=0`），
+    **保留 `engine_uid`**——引擎行删除后 uid 虽不可解析，但保留「原绑的是哪台引擎」的可审计/
+    可重绑定线索，读路径可据此重解析（`session_manager._chat_config_row_engine`）。
+
+    默认参数下走 `RuntimeRefReconciler`（reason="revoke"）统一对账：除两张会话表外，
+    还收敛池/能力/历史绑定/场景引用，避免其它删行路径留下同类悬空引用。
     """
     cid_s = str(cid)
-    out: dict[str, Any] = {"rids": [], "sessions": 0, "caps": 0, "engines": 0, "deleted": 0}
+    out: dict[str, Any] = {"rids": [], "sessions": 0, "chat_sessions": 0,
+                           "caps": 0, "engines": 0, "deleted": 0}
     with _any_tx() as c:
         c.execute("SELECT id FROM agent_runtimes WHERE credential_id=?", (cid_s,))
         rids = [int(r[0]) for r in c.fetchall()]
         out["rids"] = rids
         if rids:
             ph = ",".join(["?"] * len(rids))
-            if detach_sessions:
-                c.execute(f"UPDATE devops_agent_session SET runtime_id=0 WHERE runtime_id IN ({ph})",
-                          tuple(rids))
-                out["sessions"] = int(c.rowcount or 0)
-            if drop_capabilities:
-                c.execute(f"DELETE FROM engine_capabilities WHERE runtime_id IN ({ph})", tuple(rids))
-                out["caps"] = int(c.rowcount or 0)
+            if detach_sessions and drop_capabilities:
+                # Issue #4045 / #3097：删引擎行前统一走引用对账（会话/池/能力/绑定/场景），
+                # 避免只覆盖 devops+chat 两张表而漏掉 agent_type_runtime_pool /
+                # devops_agent_runtime_binding / 场景 engine_runtime_ids 等引用。
+                try:
+                    _rep = reconcile_for_caller(c, rids, 0, reason="revoke")
+                except Exception as _re:  # noqa: BLE001 - 兜底不阻断吊销主流程
+                    log.warning(f"purge_runtime_credential reconcile skipped: {_re}")
+                    _rep = {}
+                out["sessions"] = int((_rep or {}).get("sessions_reset", 0) or 0)
+                out["chat_sessions"] = int((_rep or {}).get("chat_sessions_reset", 0) or 0)
+                out["caps"] = int((_rep or {}).get("capability_rows_deleted", 0) or 0)
+                if not _rep:
+                    # 对账通道不可用：至少保证 chat/devops 两条主引用摘绑（保留 engine_uid）
+                    c.execute(f"UPDATE devops_agent_session SET runtime_id=0 WHERE runtime_id IN ({ph})",
+                              tuple(rids))
+                    out["sessions"] = int(c.rowcount or 0)
+                    c.execute(f"UPDATE chat_agent_session SET runtime_id=0 WHERE runtime_id IN ({ph})",
+                              tuple(rids))
+                    out["chat_sessions"] = int(c.rowcount or 0)
+                    c.execute(f"DELETE FROM engine_capabilities WHERE runtime_id IN ({ph})",
+                              tuple(rids))
+                    out["caps"] = int(c.rowcount or 0)
+            else:
+                if detach_sessions:
+                    c.execute(f"UPDATE devops_agent_session SET runtime_id=0 WHERE runtime_id IN ({ph})",
+                              tuple(rids))
+                    out["sessions"] = int(c.rowcount or 0)
+                    # Issue #4045：chat 会话配置同事务摘绑（原缺口：只摘 devops 侧 → runtime_id 悬空
+                    # 持续打 `get_chat_config: runtime_id=… 不存在` 并静默回落本机直连）
+                    c.execute(f"UPDATE chat_agent_session SET runtime_id=0 WHERE runtime_id IN ({ph})",
+                              tuple(rids))
+                    out["chat_sessions"] = int(c.rowcount or 0)
+                if drop_capabilities:
+                    c.execute(f"DELETE FROM engine_capabilities WHERE runtime_id IN ({ph})", tuple(rids))
+                    out["caps"] = int(c.rowcount or 0)
             c.execute(f"DELETE FROM agent_runtimes WHERE id IN ({ph})", tuple(rids))
             out["engines"] = int(c.rowcount or 0)
         c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid_s,))
@@ -1610,6 +1872,17 @@ def change_credential_scope(cid: str, scope: str, repo_key: str, owner_id: str,
                 rid_map[rid] = surviving
             replaced_ids.extend(replaced)
         if replaced_ids:
+            # Issue #4045：删合并行前先把引用改绑到各自的保留行（本仓既有 dedupe 路径口径），
+            # 否则 scope 切换会像 revoke 一样留下悬空 runtime_id。
+            # 按保留行分组：同一 lower(name) 组内的 replaced 只能改绑到该组 surviving。
+            _by_keep: dict[int, list[int]] = {}
+            for _rid, _keep in rid_map.items():
+                _by_keep.setdefault(int(_keep), []).append(int(_rid))
+            for _keep, _gone in _by_keep.items():
+                try:
+                    reconcile_for_caller(c, _gone, _keep, reason="credential-scope-merge")
+                except Exception as _re:  # noqa: BLE001 - 对账失败记 warn，不阻断 scope 切换
+                    log.warning(f"change_credential_scope reconcile skipped: {_re}")
             ph = ",".join(["?"] * len(replaced_ids))
             c.execute(f"DELETE FROM engine_capabilities WHERE runtime_id IN ({ph})", tuple(replaced_ids))
             c.execute(f"DELETE FROM agent_runtimes WHERE id IN ({ph})", tuple(replaced_ids))
@@ -1924,7 +2197,7 @@ __all__ = ['reconcile_pipeline_progress', 'create_task_via_issue',
            "runtime_credentials_visible_rows",
            "list_engine_tags", "query_events", "count_events", "group_events", "get_autopilot_execution", "upsert_engine_capability",
            "delete_engine_capability", "update_engine_capability", "renew_channel_lease", "acquire_channel_lease", "release_channel_lease",
-           "release_all_leases", "heartbeat_instance", "list_active_instances", "health",
+           "role_caps_inventory", "role_tag_domain", "engine_cap_tag_exists", "removing_leaves_no_role", "release_all_leases", "heartbeat_instance", "list_active_instances", "health",
            "runtime_ids_by_engine_uids",
            # P3-5g 写原语（mgmt / insight 进程写 runtime 基表）
            "purge_user_rows", "delete_chat_conversations", "delete_vod_conversations",
@@ -2001,6 +2274,8 @@ __all__ = ['reconcile_pipeline_progress', 'create_task_via_issue',
            "skill_agent_type_by_priority_any", "skill_rebind_candidate_rows_any",
            # QA 结论门禁读口（src/api/qa_gate.py；events 本域）
            "qa_gate_latest_event_any", "qa_gate_latest_pr_payload_any",
+           # auto-advance 回滚的事件路由字段读口（src/domains/runtime/pipeline/event_pipeline.py）
+           "event_routing_payload",
            # 接管会话状态（src/api/git_repo_api.py；takeover_sessions 本域）
            "takeover_session_status_any",
            # 接管会话心跳（src/domains/mgmt/routes/takeover.py；takeover_sessions 本域）
@@ -2358,6 +2633,16 @@ def set_meta_value(key: str, value: str) -> None:
 _CONV_COLS_SQL = ", ".join(_CONV_COLS)
 _MSG_COLS = "id, conversation_id, role, content, created_at, task_id, generate_status, deleted"
 
+# Issue #3813：failed-dispatch LIKE 谓词单源（候选查询与探针共用；漂移=短路漏扫）
+_A2A_FAILED_DISPATCH_LIKE_PRED = (
+    "result LIKE '%[dispatch_failed]%' OR result LIKE '%[a2a_dispatch_failed]%' "
+    "OR result LIKE '%[a2a_dispatch_exception]%' "
+    "OR result LIKE '%[a2a_queue_dispatch_failed]%' "
+    "OR result LIKE '%[a2a_queue_dispatch_exception]%' "
+    "OR result LIKE '%排队超时%' OR result LIKE '%队列超时%' "
+    "OR result LIKE '%未被认领%' OR result LIKE '%queue_timeout%' "
+    "OR result LIKE '%unclaimed%'")
+
 _ANY_QUERIES: dict[str, str] = {
     # ── 免鉴权健康端点的运行时就绪快照（insight/routes/health.py）──
     # `_READ_QUERIES` 里同名键是 %s 方言的 lib 专用版（单库拓扑经 db_registry.cursor
@@ -2402,6 +2687,12 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE user_id=? AND (repo_key='' OR repo_key IS NULL) "
         "ORDER BY last_active_at DESC, id DESC"),
     'agent_runtime_name_by_uid': "SELECT name FROM agent_runtimes WHERE engine_uid=?",
+    # Issue #4045：uid 重解析需要同时拿到 id（回写 runtime_id）与 name（backend 派生）
+    'agent_runtime_row_by_uid': "SELECT id, name FROM agent_runtimes WHERE engine_uid=?",
+    # Issue #4045：读路径 uid 重解析命中后回写配置行的 runtime_id。
+    # CAS：带观测到的旧 runtime_id 守卫，防覆盖用户并发 upsert 写入的新值（0 行即放弃）。
+    'chat_config_runtime_id_backfill': (
+        "UPDATE chat_agent_session SET runtime_id=? WHERE id=? AND runtime_id=?"),
     'chat_config_upsert_uid': (
         "INSERT OR REPLACE INTO chat_agent_session (id, user_id, repo_key, runtime_id, engine_uid, skill, "
         "skill_id, created_at, last_active_at) "
@@ -2423,6 +2714,11 @@ _ANY_QUERIES: dict[str, str] = {
     'conversations_by_user': (
         f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? "
         "ORDER BY updated_at DESC LIMIT ?"),
+    # Issue #4183：任务会话按业务键精确检索（不依赖「最近 N 条」窗口，走
+    # idx_chat_conv_repo_issue 的部分唯一索引列序），供存在性判断与 1062 兜底共用。
+    'conversation_by_repo_issue_type': (
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE user_id=? AND repo_key=? AND issue_number=? AND conv_type=? LIMIT 1"),
     'conversation_by_id': f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE id=?",
     'conversation_by_im_user': (
         f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE im_channel_id=? AND user_id=? "
@@ -2588,17 +2884,23 @@ _ANY_QUERIES: dict[str, str] = {
     'devops_agent_session_insert_uid': "INSERT OR IGNORE INTO devops_agent_session (id, repo_key, agent_type, runtime_id, engine_uid, skill, skill_id, repo_gitcode_token, status, enable, subscribe_events, last_active_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
     'agent_runtime_name_by_id': 'SELECT name FROM agent_runtimes WHERE id=?',
     'issue_card_row': 'SELECT stage, owner_agent, a2a_seq, updated_at, assignee, scene_id, scene_user_id, parent_issue_id, is_subtask_mode, allow_scene_override, carried_context, status FROM issue WHERE repo_key=? AND issue_number=?',
+    # 派发身份：Issue 创建人的 Grape user_id（跨域只读，四进程都读 owner 库权威行）
+    'issue_owner_context_row': 'SELECT user_id, org_id FROM issue WHERE repo_key=? AND issue_number=?',
     'issue_card_exists': 'SELECT id FROM issue WHERE repo_key=? AND issue_number=?',
     'autopilot_execution_brief': 'SELECT id, task_id FROM autopilot_executions WHERE id=?',
     'autopilot_execution_findings': (
         'SELECT task_id, findings_json FROM autopilot_executions WHERE id=?'),
+    # Issue #4354：建档显式写入 stage（原列清单缺失 → 无有效默认值落 NULL，
+    # 导致 /mine 出口逐行归一 WARNING）。合成 ident 固定 synthetic/pr，真实卡 issue。
     'issue_card_ensure_insert_plain': (
-        "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, created_by) "
-        "VALUES (?,?,?,?,'active',?)"),
+        # Issue #4356/#4354：建档最小行显式写 stage（合成卡 synthetic/pr，真实卡 vod），
+        # 由 ensure_issue_card 传参决定；此前不写该列 → 存量库无 DB 默认值 → 落 NULL。
+        "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, stage, created_by) "
+        "VALUES (?,?,?,?,'active',?,?)"),
     'issue_state_legacy_row': 'SELECT id, stage, owner_agent, a2a_seq, updated_at, assignee, scene_id, scene_user_id, parent_issue_id, is_subtask_mode, allow_scene_override FROM issue_state WHERE repo_key=? AND issue_id=?',
     'issue_children_by_parent': 'SELECT issue_number, stage, owner_agent FROM issue WHERE repo_key=? AND parent_issue_id=? ORDER BY issue_number',
     'issue_release_children': "SELECT id, issue_number, title, status, stage, release_candidate_sha, release_target_env, release_evidence_ref, release_result, release_failure_reason, release_approved_by, release_approved_at, created_at, completed_at FROM issue WHERE repo_key=? AND parent_issue_number=? AND release_target_env != '' ORDER BY id DESC",
-    'issue_status_sync': "UPDATE issue SET status=? WHERE repo_key=? AND issue_number=? AND status NOT IN ('completed','cancelled','awaiting_input','pending_review')",
+    'issue_status_sync': "UPDATE issue SET status=? WHERE repo_key=? AND issue_number=? AND status NOT IN ('completed','cancelled','awaiting_input','pending_review','failed')",
     'issue_agent_session_row': 'SELECT id, runtime_session_id, status, last_active_at, session_engine FROM issue_agent_session WHERE repo_key=? AND agent_type=? AND issue_id=?',
     'issue_agent_session_insert': 'INSERT INTO issue_agent_session (id, repo_key, agent_type, issue_id, runtime_session_id, session_engine, status, last_active_at) VALUES (?,?,?,?,?,?,?,?)',
     'issue_agent_sessions_by_repo': 'SELECT id, repo_key, agent_type, issue_id, runtime_session_id, status, last_active_at, created_at FROM issue_agent_session WHERE repo_key=? ORDER BY last_active_at DESC',
@@ -2648,6 +2950,11 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
         "skill_scan_result, worker_version FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
+    # Issue #3396 F3：api 层鉴权（require_runtime_owner_or_admin）读运行域归属的具名查询，
+    # 收敛 `agent_runtimes←api` / `runtime_credentials←api` 的裸 SQL 跨域引用。
+    "runtime_credential_ref_any": "SELECT credential_id FROM agent_runtimes WHERE id=?",
+    "runtime_credential_owner_org_any": (
+        "SELECT COALESCE(owner_name,''), COALESCE(org_id,'') FROM runtime_credentials WHERE id=?"),
     # 引擎实例解析（engine/instances.py：三库独立后同域代码也必须走 owner 连接）
     "runtimes_for_instance_scan": (
         "SELECT ar.id, ar.name, ar.credential_id, rc.device_name, rc.status "
@@ -2759,6 +3066,11 @@ _ANY_QUERIES: dict[str, str] = {
     "skill_resolve_preferred": (
         "SELECT id, skill_name, scope FROM skill WHERE skill_name=? AND is_active=1 "
         "ORDER BY CASE scope WHEN 'official' THEN 0 WHEN 'repo' THEN 1 ELSE 2 END LIMIT 1"),
+    # ── 事件回滚/路由字段（Issue #4375；auto-advance 回滚读 events）──────────────
+    # 回滚需 repo_key + issue_id 定位 `issue` 行（`event_payload` 只给 payload）；
+    # 列序与 `event_routing_payload` 的解包顺序逐字一致，LIMIT 1 按主键即唯一行。
+    "event_routing_payload": (
+        "SELECT repo_key, issue_id, payload FROM events WHERE seq=? LIMIT 1"),
     "event_feedback_row": (
         "SELECT seq, repo_key, issue_id, agent_type, status, runtime, result "
         "FROM events WHERE seq=?"),
@@ -2808,18 +3120,46 @@ _ANY_QUERIES: dict[str, str] = {
         "ORDER BY e.seq DESC"),
     # 形态二/三：failed 且失败语义=派发失败/排队超时（结果文本已含
     # _fail_event 写入的 [code]；LIKE 预筛只用于减少跨库取数，最终归类仍在 patrol）。
+    # Issue #3813：LIKE 谓词提取为模块常量 _A2A_FAILED_DISPATCH_LIKE_PRED——
+    # 候选查询与 events_probe_failed_dispatch 探针共用同一谓词（防双源漂移：
+    # 探针谓词一旦与候选查询漂移，短路会把真候选判空=静默漏扫）。
     "patrol_a2a_failed_dispatch_rows": (
         "SELECT seq, repo_key, issue_id, agent_type, status, runtime, result, "
         "payload, created_at, started_at, completed_at FROM events "
         "WHERE event_type='a2a_event' AND status='failed' AND ("
-        "result LIKE '%[dispatch_failed]%' OR result LIKE '%[a2a_dispatch_failed]%' "
-        "OR result LIKE '%[a2a_dispatch_exception]%' "
-        "OR result LIKE '%[a2a_queue_dispatch_failed]%' "
-        "OR result LIKE '%[a2a_queue_dispatch_exception]%' "
-        "OR result LIKE '%排队超时%' OR result LIKE '%队列超时%' "
-        "OR result LIKE '%未被认领%' OR result LIKE '%queue_timeout%' "
-        "OR result LIKE '%unclaimed%') "
+        + _A2A_FAILED_DISPATCH_LIKE_PRED + ") "
         "ORDER BY seq DESC"),
+    # ===== Issue #3813：巡检候选存在性探针（S53 短路判定唯一事实源）=====
+    # 五路 LIMIT 1 有界索引查询（零候选轮次查询数=常量级，AC③）。形状与候选
+    # 查询逐谓词一致（仅收列到主键 + LIMIT 1）；全部命中
+    # idx_events_type_status_seq / idx_tasks_status_completed_id（EXPLAIN 可证）。
+    "events_probe_unclaimed": (
+        "SELECT e.seq FROM events e LEFT JOIN agent_tasks t ON t.event_seq = e.seq "
+        "WHERE e.event_type='a2a_event' AND e.status='running' "
+        "AND (e.runtime IS NULL OR e.runtime='') AND t.id IS NULL "
+        "ORDER BY e.seq DESC LIMIT 1"),
+    "events_probe_failed_dispatch": (
+        "SELECT seq FROM events WHERE event_type='a2a_event' AND status='failed' "
+        "AND (" + _A2A_FAILED_DISPATCH_LIKE_PRED + ") "
+        "ORDER BY seq DESC LIMIT 1"),
+    # Issue #4355：completed 窗候选分页按复合游标 `(completed_at, id)` 排序，与
+    # idx_tasks_status_completed_id 列序对齐（见下方 _MYSQL_INDEX_HINTS 与
+    # tasks_completed_page 注释）——原 `id > ? ORDER BY id` 促使优化器改走
+    # PRIMARY 区间扫描，每轮固定 ~100s。
+    #
+    # 探针**不要** ORDER BY（复审 Optional ④）：它只回答「窗内有没有候选」，排序
+    # 对结论零信息量；而 TEXT 前缀索引（sub_part=191）满足不了
+    # `ORDER BY completed_at, id`，MySQL 下等于对整窗做 filesort 取 1 行，成本落在
+    # 每一轮（含零候选轮）的第一条探针上。无排序即索引区间首行即停。
+    "tasks_probe_completed_cutoff": (
+        "SELECT id FROM agent_tasks WHERE status='completed' AND completed_at > ? LIMIT 1"),
+    "tasks_probe_completed_all": (
+        "SELECT id FROM agent_tasks WHERE status='completed' AND id > ? "
+        "ORDER BY id LIMIT 1"),
+    # running/queued 探针与候选查询同款内嵌字面量口径（tasks_running_rows 先例；
+    # sqlite mysql_compat 对 TEXT 等值的计划折叠一致，EXPLAIN 形状与候选查询可比）
+    "tasks_probe_running": "SELECT id FROM agent_tasks WHERE status='running' LIMIT 1",
+    "tasks_probe_queued": "SELECT id FROM agent_tasks WHERE status='queued' LIMIT 1",
     # 补偿终检读原任务终态（api/patrol_compensate.py RecheckHandler）：列序与原查询逐字一致
     "task_recheck_row": (
         "SELECT completed_at, agent_type, result_text FROM agent_tasks WHERE id=?"),
@@ -2854,9 +3194,15 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_health_bits": (
         "SELECT credential_id, status, last_seen_at, installed, healthy "
         "FROM agent_runtimes WHERE id=?"),
+    # Issue #4355：复合游标 `(completed_at, id)` + 同序列 ORDER BY —— 与
+    # idx_tasks_status_completed_id(status, completed_at, id) 列序一致，消除
+    # `ORDER BY id` 的 filesort（优化器此前为此改选 PRIMARY 区间扫描）。
+    # 首屏游标取 (cutoff, '')：窗口谓词 completed_at > ? 仍在，保持原严格下界语义。
     "tasks_completed_page_cutoff": (
         "SELECT id, repo_key, issue_id, agent_type, completed_at FROM agent_tasks "
-        "WHERE status='completed' AND completed_at > ? AND id > ? ORDER BY id LIMIT ?"),
+        "WHERE status='completed' AND completed_at > ? "
+        "AND (completed_at > ? OR (completed_at = ? AND id > ?)) "
+        "ORDER BY completed_at, id LIMIT ?"),
     "tasks_completed_page_all": (
         "SELECT id, repo_key, issue_id, agent_type, completed_at FROM agent_tasks "
         "WHERE status='completed' AND id > ? ORDER BY id LIMIT ?"),
@@ -2869,6 +3215,7 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE runtime_id=? AND enabled=1 ORDER BY tag"),
     "engine_cap_tags_sorted": (
         "SELECT tag FROM engine_capabilities WHERE runtime_id=? AND enabled=1 ORDER BY tag"),
+    # 角色行统计（含 enabled=0）：管理台区分「从未配置」与「配过但全停用」
     "engine_caps_by_runtime": (
         "SELECT id, tag, priority, enabled, created_at, updated_at FROM engine_capabilities "
         "WHERE runtime_id=? ORDER BY tag"),
@@ -2916,7 +3263,15 @@ _ANY_QUERIES: dict[str, str] = {
     "skill_id_official": (
         "SELECT id FROM skill WHERE skill_name=? AND scope='official' AND is_active=1 LIMIT 1"),
     "skill_id_by_owner_scope": (
-        "SELECT id FROM skill WHERE skill_name=? AND scope=? AND owner_id=? LIMIT 1"),
+        "SELECT id, display_name FROM skill WHERE skill_name=? AND scope=? AND owner_id=? LIMIT 1"),
+    # Issue #3855：同 scope 重名校验取该 scope 下全部 active 行，比较留 Python 侧
+    # （去首尾空格 + casefold），避免依赖 MySQL/SQLite 各异的 LOWER/TRIM 语义。
+    "skill_display_names_by_scope": (
+        "SELECT id, display_name FROM skill WHERE scope=? AND owner_id=? AND is_active=1"),
+    # 官方技能 owner_id 历史存在 '' 与 0 两种写法（plugins/registry.py 曾用 0），
+    # 重名校验必须只按 scope 取数，不能把 owner_id 当作官方档的过滤条件。
+    "skill_display_names_by_official_scope": (
+        "SELECT id, display_name FROM skill WHERE scope='official' AND is_active=1"),
     "skill_scope_repo_owner": (
         "SELECT id, owner_id FROM skill WHERE skill_name=? AND scope='repo' AND owner_id=? "
         "AND is_active=1 LIMIT 1"),
@@ -2948,6 +3303,13 @@ _ANY_QUERIES: dict[str, str] = {
     "skill_category_tags_update": (
         "UPDATE skill SET cat_l1_id=?, cat_l2_id=?, tags=?, updated_at=datetime('now') "
         "WHERE id=?"),
+    # Issue #3976：原地改 scope——只改归属与对象键，id/版本行/场景引用不变。
+    "skill_scope_move_update": (
+        "UPDATE skill SET scope=?, owner_id=?, file_path=?, updated_by=?, "
+        "updated_at=datetime('now') WHERE id=?"),
+    # Issue #3976：在线保存 SKILL.md——只刷内容指纹，不写版本表（版本号不递增）。
+    "skill_content_hash_update": (
+        "UPDATE skill SET content_hash=?, updated_at=datetime('now') WHERE id=?"),
     "skill_row_create_ignore": (
         "INSERT OR IGNORE INTO skill (skill_name, display_name, description, agent_type, "
         "skill_path, scope, owner_id, created_by, updated_by) VALUES (?,?,?,?,?,?,?,?,?)"),
@@ -2960,8 +3322,8 @@ _ANY_QUERIES: dict[str, str] = {
     "skill_summary_update": "UPDATE skill SET summary=?, updated_at=datetime('now') WHERE id=?",
     "skill_meta_patch_update": (
         "UPDATE skill SET description=?, agent_type=?, category_id=?, cat_l1_id=?, "
-        "cat_l2_id=?, tags=?, summary=?, updated_by=?, updated_at=datetime('now') "
-        "WHERE id=?"),
+        "cat_l2_id=?, tags=?, summary=?, display_name=?, updated_by=?, "
+        "updated_at=datetime('now') WHERE id=?"),
     "skill_download_inc": (
         "UPDATE skill SET download_count=COALESCE(download_count,0)+1 WHERE id=?"),
     "skill_intro_override_update": (
@@ -3002,13 +3364,13 @@ _ANY_QUERIES: dict[str, str] = {
         "updated_at, scope, owner_id, credential_id, status, last_seen_at, local_skills, "
         "skill_scan_result, agent_tags, host_name, max_concurrent, scene_tags, alias, "
         "worker_version, org_id, spawn_fail_degraded_at, detached_from_scenes_at, "
-        "probe_spawn_fail_count FROM agent_runtimes ORDER BY name"),
+        "probe_spawn_fail_count, engine_uid FROM agent_runtimes ORDER BY name"),
     "runtimes_by_scope": (
         "SELECT id, name, display_name, installed, cli_path, version, healthy, pip_package, "
         "updated_at, scope, owner_id, credential_id, status, last_seen_at, local_skills, "
         "skill_scan_result, agent_tags, host_name, max_concurrent, scene_tags, alias, "
         "worker_version, org_id, spawn_fail_degraded_at, detached_from_scenes_at, "
-        "probe_spawn_fail_count FROM agent_runtimes WHERE scope=? AND (owner_id=? OR owner_id='') "
+        "probe_spawn_fail_count, engine_uid FROM agent_runtimes WHERE scope=? AND (owner_id=? OR owner_id='') "
         "ORDER BY name"),
     "runtime_id_local_direct": (
         "SELECT id FROM agent_runtimes WHERE lower(name)=? AND credential_id=0 AND installed=1 "
@@ -3175,6 +3537,25 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credentials_silent_rows": (
         "SELECT id, name, device_name, scope, owner_name, org_id, last_seen_at,"
         " status, repo_key FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── ACP state.db 体积治理指标（insight/observability 采样；Issue #3773）──
+    # worker 心跳把本机 state.db 体积/清理计数写入 runtime_credentials，/metrics
+    # 采样时按 host 暴露 grape_acp_state_db_bytes 等指标。
+    "runtime_credentials_acp_state_rows": (
+        "SELECT device_name, name, acp_state_db_bytes, acp_state_db_cleanup_counts,"
+        " acp_state_db_bytes_freed_total, acp_resume_skipped_total"
+        " FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── 节点 /tmp 水位与 janitor 清理量（insight/observability/tmp_usage.py；Issue #4445）──
+    # worker 最小依赖不含 prometheus_client，远端 agent 进程也没有 /metrics 端点 —— 心跳
+    # 落库是唯一通路；控制面 scrape 时按 host 采样并转成 grape_node_tmp_* 序列（同 #3773）。
+    # `tmp_percent` 是百分数（0~100），比率换算在 insight 侧做，本域只给原始列。
+    # QA 第二轮 Optional：多带 `last_seen_at` 供 insight 侧做时效判定——worker 下线/
+    # 失联后该行仍是 `status='active'`，若只按 host 暴露最后值，一台曾经 92% 的节点会
+    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 5 列
+    # 不变（调用方按下标解包），新列追加在末尾。
+    "runtime_credentials_tmp_rows": (
+        "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
+        " tmp_janitor_removed_bytes_total, last_seen_at"
+        " FROM runtime_credentials WHERE status != 'revoked'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),
@@ -3244,21 +3625,18 @@ _ANY_QUERIES: dict[str, str] = {
 
 @contextmanager
 def _any_cursor(write: bool = False):
-    """runtime 基表游标：自有 DSN 优先（autocommit），单库/测试拓扑回落进程主库。
+    """runtime 基表游标：统一走内核唯一路由判定（`db_registry.cursor_for("runtime")`）。
+
+    Issue #4375：原实现自带第二套判定（`uses_own_dsn("runtime") ? 域连接 : 进程主库`）。
+    三库拓扑下缺 `GRAPE_DSN_RUNTIME` 时它会**静默回落 mgmt 主库**，跨域读落到另一张库的
+    同名表/空壳上（`Table 'grape_prod_mgmt.events' doesn't exist` 1146 的残留口子），
+    与「数据本就不存在」不可区分。现在交给 `route_of`：`domain` → 域连接；`local`
+    （单库拓扑 / 本域进程）→ 进程主库；三库缺 DSN → 显式 `DomainUnavailable`，绝不回落。
 
     `write=True` 时在回落路径提交（自有 DSN 连接本身是 autocommit，无需提交）。
     """
-    if db_registry.uses_own_dsn("runtime"):
-        with db_registry.cursor("runtime") as c:
-            yield c
-        return
-    from src.kernel.session_manager import db as _pdb, db_lock as _plock
-
-    with _plock:
-        c = _pdb.cursor()
+    with db_registry.cursor_for("runtime", write=write) as c:
         yield c
-        if write:
-            _pdb.commit()
 
 
 @contextmanager
@@ -3277,11 +3655,32 @@ def _owner_cursor(cursor: Any = None):
         yield c
 
 
+# Issue #4355：MySQL 固定计划兜底。SQL 已改写为与联合索引列序一致的复合游标，
+# 优化器正常即选中该索引；`FORCE INDEX` 只防「数据分布/统计信息漂移时优化器又翻回
+# PRIMARY 区间扫描」这一退化（100s/轮的原始形态）。SQLite 无 index hint 语法，
+# 故仅在 MySQL 方言注入——注入点集中在 _any_sql，读路径/EXPLAIN 采样共用同一文本。
+_MYSQL_INDEX_HINTS = {
+    "tasks_completed_page_cutoff": "idx_tasks_status_completed_id",
+    "tasks_probe_completed_cutoff": "idx_tasks_status_completed_id",
+}
+
+
 def _any_sql(name: str) -> str:
-    """取具名查询 SQL；未登记抛 KeyError（不静默退回任意 SQL）。"""
+    """取具名查询 SQL；未登记抛 KeyError（不静默退回任意 SQL）。
+
+    MySQL 方言下对登记了 _MYSQL_INDEX_HINTS 的语句注入 `FORCE INDEX`（见该常量的
+    注释）；SQLite 返回登记的原文。调用方（read_one_any / tasks_completed_page /
+    named_query_sql / explain_named_query）因此看到的生产语句与采样语句始终同源。
+    """
     sql = _ANY_QUERIES.get(name)
     if sql is None:
         raise KeyError(f"unknown portable query: {name}")
+    hint = _MYSQL_INDEX_HINTS.get(name)
+    if hint:
+        from src.kernel.session_manager import _is_mysql_backend
+        if _is_mysql_backend():
+            sql = sql.replace("FROM agent_tasks ",
+                              f"FROM agent_tasks FORCE INDEX ({hint}) ", 1)
     return sql
 
 
@@ -3297,6 +3696,29 @@ def read_all_any(name: str, params: tuple = ()) -> list[Any]:
     with _any_cursor() as c:
         c.execute(_any_sql(name), params)
         return list(c.fetchall() or [])
+
+def named_query_sql(name: str) -> str:
+    """具名查询的原始 SQL 文本（Issue #3813 采样日志用：打印脱敏形状的事实源）。
+
+    只读、不执行；与 explain_named_query 共用 _any_sql 的 KeyError 口径。
+    """
+    return _any_sql(name)
+
+
+def explain_named_query(name: str, params: tuple = ()) -> list[tuple]:
+    """具名查询的执行计划（Issue #3813 slow scan 采样专用，只读不写）。
+
+    方言：SQLite 走 ``EXPLAIN QUERY PLAN``（列形状 id/parent/notused/detail），
+    MySQL 走 ``EXPLAIN``（多列，含 type/key/rows/Extra）——统一整行 tuple 返回，
+    由调用方做摘要与限长（本原语不裁剪、不解释，保持 DB 事实原样）。
+    未登记的具名查询抛 KeyError（与 read_*_any 同口径，不静默兜底）。
+    """
+    sql = _any_sql(name)
+    from src.kernel.session_manager import _is_mysql_backend
+    verb = "EXPLAIN" if _is_mysql_backend() else "EXPLAIN QUERY PLAN"
+    with _any_cursor() as c:
+        c.execute(f"{verb} {sql}", params)
+        return [tuple(r) for r in (c.fetchall() or [])]
 
 
 def patrol_dispatch_stall_threshold_seconds() -> int:
@@ -4218,15 +4640,6 @@ def event_dashboard_metrics(repo_keys, week_cutoff: str = "") -> dict[str, Any]:
     return out
 
 
-def dashboard_task_status_counts(repo_keys=(), org_id: int = 0) -> list[tuple]:
-    """任务队列状态分布：[(status, count)]（GROUP BY status，口径同 ops overview）。"""
-    where, args = _rk_scope(repo_keys, org_id)
-    with _any_cursor() as c:
-        c.execute("SELECT status, COUNT(*) FROM agent_tasks WHERE 1=1" + where +
-                  " GROUP BY status", tuple(args))
-        return [tuple(r) for r in (c.fetchall() or [])]
-
-
 def dashboard_issue_status_counts(repo_keys=(), org_id: int = 0) -> list[tuple]:
     """issue 级状态分布：每个 issue 取 MAX(id) 那条 task 的状态再计数。"""
     where, args = _rk_scope(repo_keys, org_id)
@@ -4238,81 +4651,6 @@ def dashboard_issue_status_counts(repo_keys=(), org_id: int = 0) -> list[tuple]:
             " GROUP BY issue_id) latest JOIN agent_tasks t ON t.id = latest.max_id"
             " GROUP BY t.status", tuple(args))
         return [tuple(r) for r in (c.fetchall() or [])]
-
-
-def dashboard_stuck_tasks(cutoff: str, repo_keys=(), org_id: int = 0,
-                          limit: int = 100) -> list[tuple]:
-    """stuck 任务（running 且 started_at < cutoff），按 started_at 升序。"""
-    where, args = _rk_scope(repo_keys, org_id)
-    with _any_cursor() as c:
-        c.execute(
-            "SELECT id, agent_type, runtime_id, started_at, repo_key, issue_id, event_seq "
-            "FROM agent_tasks WHERE status='running' AND started_at IS NOT NULL "
-            "AND started_at < ?" + where + " ORDER BY started_at ASC LIMIT " + str(int(limit)),
-            (cutoff,) + tuple(args))
-        return [tuple(r) for r in (c.fetchall() or [])]
-
-
-def dashboard_failed_tasks(repo_keys=(), org_id: int = 0) -> list[tuple]:
-    """最近 failed 任务（按 completed_at 降序；调用方自行截断，保持原无 LIMIT 口径）。"""
-    where, args = _rk_scope(repo_keys, org_id)
-    with _any_cursor() as c:
-        c.execute(
-            "SELECT id, agent_type, runtime_id, started_at, completed_at, repo_key, issue_id, "
-            "event_seq, result_text, exit_code, errors FROM agent_tasks WHERE status='failed'"
-            + where + " ORDER BY completed_at DESC", tuple(args))
-        return [tuple(r) for r in (c.fetchall() or [])]
-
-
-def dashboard_task_by_source(repo_keys=(), org_id: int = 0) -> list[tuple]:
-    """按 agent_type × status 的排队/运行数（只含 queued/dispatched/running）。"""
-    where, args = _rk_scope(repo_keys, org_id)
-    with _any_cursor() as c:
-        c.execute(
-            "SELECT agent_type, status, COUNT(*) FROM agent_tasks "
-            "WHERE status IN ('queued','dispatched','running')" + where +
-            " GROUP BY agent_type, status", tuple(args))
-        return [tuple(r) for r in (c.fetchall() or [])]
-
-
-def dashboard_today_status_counts(day_prefix: str, repo_keys=(), org_id: int = 0) -> list[tuple]:
-    """今日任务状态分布（UTC 日期前缀匹配 created_at）。"""
-    where, args = _rk_scope(repo_keys, org_id)
-    with _any_cursor() as c:
-        c.execute("SELECT status, COUNT(*) FROM agent_tasks WHERE created_at LIKE ?" + where +
-                  " GROUP BY status", (f"{day_prefix}%",) + tuple(args))
-        return [tuple(r) for r in (c.fetchall() or [])]
-
-
-def dashboard_running_counts(org_id: int = 0) -> dict[int, int]:
-    """每个引擎当前 running 任务数（实时负载）：{runtime_id: n}。"""
-    where, args = _rk_scope((), org_id)
-    with _any_cursor() as c:
-        c.execute("SELECT runtime_id, COUNT(*) FROM agent_tasks WHERE status='running'" + where +
-                  " GROUP BY runtime_id", tuple(args))
-        return {r[0]: int(r[1] or 0) for r in (c.fetchall() or [])}
-
-
-def dashboard_avg_durations(org_id: int = 0) -> dict[int, float]:
-    """每个引擎已完成任务的平均耗时（秒）：{runtime_id: seconds}，双方言兜底。"""
-    where, args = _rk_scope((), org_id)
-    try:
-        with _any_cursor() as c:
-            c.execute(
-                "SELECT runtime_id, AVG(CASE WHEN completed_at IS NOT NULL "
-                "AND started_at IS NOT NULL THEN (strftime('%s', completed_at) - "
-                "strftime('%s', started_at)) ELSE NULL END) as avg_sec "
-                "FROM agent_tasks WHERE status IN ('completed','failed') AND runtime_id > 0"
-                + where + " GROUP BY runtime_id", tuple(args))
-            return {r[0]: round(r[1] or 0, 1) if r[1] else 0 for r in (c.fetchall() or [])}
-    except Exception:  # noqa: BLE001 - sqlite strftime 在 MySQL 上是 1064，走下面的口径
-        with _any_cursor() as c:
-            c.execute(
-                "SELECT runtime_id, AVG(TIMESTAMPDIFF(SECOND, started_at, completed_at)) as avg_sec "
-                "FROM agent_tasks WHERE status IN ('completed','failed') AND runtime_id > 0 "
-                "AND started_at IS NOT NULL AND completed_at IS NOT NULL" + where +
-                " GROUP BY runtime_id", tuple(args))
-            return {r[0]: round(r[1] or 0, 1) if r[1] else 0 for r in (c.fetchall() or [])}
 
 
 _WORKER_COLS = ("id, name, device_name, status, last_seen_at, last_ip, "
@@ -4342,20 +4680,6 @@ def dashboard_workers(stale_cutoff: str, org_id: int = 0, uname: str = "",
     else:
         sql = base + " AND (scope='global' OR (scope='user' AND owner_name=?)) ORDER BY id"
         args = (stale_cutoff, uname)
-    with _any_cursor() as c:
-        c.execute(sql, args)
-        return [tuple(r) for r in (c.fetchall() or [])]
-
-
-def dashboard_local_runtimes(org_id: int = 0) -> list[tuple]:
-    """本机直连引擎（credential_id=0）：7 列，供看板补一条本地 worker。"""
-    sql = ("SELECT ar.id, ar.name, ar.status, ar.last_seen_at, ar.host_name, "
-           "ar.healthy, ar.busy_slots, ar.max_concurrent FROM agent_runtimes ar "
-           "WHERE ar.credential_id = 0")
-    args: tuple = ()
-    if org_id:
-        sql += " AND ar.org_id=?"
-        args = (int(org_id),)
     with _any_cursor() as c:
         c.execute(sql, args)
         return [tuple(r) for r in (c.fetchall() or [])]
@@ -4744,8 +5068,11 @@ def ensure_issue_card(repo_key: str, issue_number, assignee: str = "",
     except Exception as exc:  # noqa: BLE001 - 身份解析失败按 "无绑定用户" 处理（原 COALESCE 语义）
         log.warning(f"ensure_issue_card: user_id lookup failed ({assignee}): {exc}")
         _uid = 0
+    # Issue #4354：合成判定与 stage 取值走 kernel.issue_ident 单一来源（与建档
+    # issues_center / routes.tasks 及迁移同源），此处不再内联复制判定。
+    _stage = card_stage_for_new_issue(issue_number)
     try:
-        exec_any("issue_card_ensure_insert_plain", (_uid, assignee, repo_key, issue_number, assignee))
+        exec_any("issue_card_ensure_insert_plain", (_uid, assignee, repo_key, issue_number, _stage, assignee))
         return True
     except Exception:
         # 并发下唯一键冲突 → 行已由对端建好，等同"无行才建"的幂等语义
@@ -5295,14 +5622,191 @@ def tasks_result_texts(task_ids, chunk: int = 500) -> dict:
     return out
 
 
-def tasks_completed_page(cutoff: str, last_id: str, chunk: int = 500) -> list[tuple]:
-    """keyset 分页取候选任务（一页一查询；锁/连接不跨页存活）。"""
+def tasks_completed_page(cutoff: str, last_id: str, chunk: int = 500,
+                         last_completed_at: str = "") -> list[tuple]:
+    """keyset 分页取候选任务（一页一查询；锁/连接不跨页存活）。
+
+    Issue #4355：runtime 窗分支的游标改为 `(completed_at, id)` 复合二元组，与
+    `idx_tasks_status_completed_id(status, completed_at, id)` 列序一致——原
+    `id > ? ORDER BY id` 迫使优化器为排序改走 PRIMARY 区间扫描，每页从主键区间
+    起点重扫，单轮 ~100s。`last_completed_at` 为空（首屏）时取 cutoff 作起始
+    游标：窗口谓词 `completed_at > cutoff` 仍在，与原严格下界语义一致。
+    audit 分支（全历史无窗）保持 `id > ? ORDER BY id` 语义不变。
+    """
     with _any_cursor() as c:
         if cutoff:
-            c.execute(_any_sql("tasks_completed_page_cutoff"), (cutoff, last_id, int(chunk)))
+            # 绑定序：(窗口下界, 游标 completed_at ×2, 游标 id, LIMIT)——窗口谓词与
+            # 复合游标并存，首屏（last_completed_at 空）游标起点取 cutoff 本身，
+            # 严格 `completed_at > cutoff` 的下界语义由窗口谓词保持。
+            cursor_ts = last_completed_at or cutoff
+            c.execute(_any_sql("tasks_completed_page_cutoff"),
+                      (cutoff, cursor_ts, cursor_ts, last_id, int(chunk)))
         else:
             c.execute(_any_sql("tasks_completed_page_all"), (last_id, int(chunk)))
         return [tuple(r) for r in (c.fetchall() or [])]
+
+
+# ---------- 巡检轮内批量读口（Issue #4355：逐候选 N+1 查询的批量化）----------
+#
+# 背景（实测归因）：单轮扫描 ~100s 的真实成本不在候选分页（18 页/126ms），而在
+# 判定循环里的逐候选单行查询——issue_terminal（4,167 次 × 4.5ms）、
+# l2_downstream_exists（233 次 × 85ms，其 SQL 无可用索引 → type=ALL 全表 13 万行）、
+# structured_handoff_exists（1,662 次 × 1.7ms，两次查询）。候选数随 7 天窗任务数
+# 线性放大。下列函数把同一批键一次性拉回（分块 IN，沿用 tasks_result_texts 的
+# 动态占位先例），调用方在轮内建索引后逐条命中，语义与单行查询逐字等价。
+
+def issue_statuses_by_numbers(repo_key: str, numbers, chunk: int = 500) -> dict:
+    """批量取 issue 状态：``{issue_number: status}``（同号多行取首行，等价 LIMIT 1）。"""
+    out: dict = {}
+    nums = [str(n) for n in (numbers or []) if str(n)]
+    if not repo_key or not nums:
+        return out
+    with _any_cursor() as c:
+        for i in range(0, len(nums), chunk):
+            part = nums[i:i + chunk]
+            ph = ",".join(["?"] * len(part))
+            c.execute(f"SELECT issue_number, status FROM issue WHERE repo_key=? "
+                      f"AND issue_number IN ({ph})", (repo_key, *part))
+            for num, status in (c.fetchall() or []):
+                out.setdefault(str(num), status or "")
+    return out
+
+
+def task_event_seqs(task_ids, chunk: int = 500) -> dict:
+    """批量取任务 event_seq：``{task_id: event_seq}``（缺失键即无行）。"""
+    out: dict = {}
+    ids = [str(t) for t in (task_ids or []) if str(t)]
+    if not ids:
+        return out
+    with _any_cursor() as c:
+        for i in range(0, len(ids), chunk):
+            part = ids[i:i + chunk]
+            ph = ",".join(["?"] * len(part))
+            c.execute(f"SELECT id, event_seq FROM agent_tasks WHERE id IN ({ph})",
+                      tuple(part))
+            for tid, seq in (c.fetchall() or []):
+                out[str(tid)] = int(seq or 0)
+    return out
+
+
+class BatchRows(dict):
+    """分块批量读口的结果容器：键值语义不变，额外携带「确认取到结果」的键集合。
+
+    Issue #4355 复审 Required：调用方必须能区分「这一块确实没有行」与「这一块
+    没查成功」。块级异常被吞掉（S5 容错限定的是块的隔离，不是结果的真实性），
+    若调用方仍按传给读口的键登记缓存，就会把「没查」记成「无证据」——判定从
+    「查了但没有」翻转成「没有」，且不再回退单行查询。
+
+    因此以 ``dict`` 子类返回：``completed_keys`` 只收**成功块**覆盖的键（成功块
+    内的「无行」也算已确认），失败块的键不进集合，调用方据此回退单行查询。
+    普通 dict 语义（下标 / 遍历 / len / setdefault）完全不变，既有 caller 无需
+    改动；没有该属性的普通 dict 视为「全部未确认」，调用方一律回退（fail-closed
+    到单行查询，语义永远正确，只损失批量收益）。
+    """
+
+    __slots__ = ("completed_keys",)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.completed_keys: set = set()
+
+
+def a2a_events_by_issues(pairs, chunk: int = 200) -> "BatchRows":
+    """批量取若干 (repo_key, issue_id) 的 a2a_event 行。
+
+    返回 ``{(repo_key, issue_id): [(created_at, agent_type, status, payload), ...]}``
+    （列序与 events 侧既有单行查询对齐）。按 repo 分组、按 issue 分块，单块失败
+    吞掉其余块照常（S5 容错口径，缺块退化为调用方逐条查询）。
+
+    块级完成情况经 ``BatchRows.completed_keys`` 回给调用方——只含成功块覆盖的键；
+    失败块的键缺席即代表「未查」，调用方必须回退单行查询，不得当成「无行」。
+    """
+    out = BatchRows()
+    grouped: dict = {}
+    for pair in (pairs or []):
+        try:
+            rk, iid = pair
+        except Exception:  # noqa: BLE001 - 键形状异常跳过
+            continue
+        rk, iid = str(rk or ""), str(iid or "")
+        if rk and iid:
+            grouped.setdefault(rk, [])
+            if iid not in grouped[rk]:
+                grouped[rk].append(iid)
+    if not grouped:
+        return out
+    with _any_cursor() as c:
+        for rk, ids in grouped.items():
+            for i in range(0, len(ids), chunk):
+                part = ids[i:i + chunk]
+                ph = ",".join(["?"] * len(part))
+                try:
+                    c.execute("SELECT issue_id, created_at, agent_type, status, payload "
+                              "FROM events WHERE repo_key=? AND event_type='a2a_event' "
+                              f"AND issue_id IN ({ph})", (rk, *part))
+                    for iid, created, agent, status, payload in (c.fetchall() or []):
+                        out.setdefault((rk, str(iid or "")), []).append(
+                            (created, agent, status, payload))
+                except Exception as exc:  # noqa: BLE001 - 单块失败留其余块
+                    log.warning(f"a2a evidence batch fetch failed (repo={rk}): {exc}")
+                else:
+                    # 只有成功块登记完成标记（含块内确实无行的键）；失败块留空，
+                    # 让调用方回退单行查询。
+                    out.completed_keys.update((rk, str(_iid or "")) for _iid in part)
+    return out
+
+
+def issue_card_batch(repo_key: str, numbers, chunk: int = 500) -> dict:
+    """批量取 issue 卡片关键列：``{issue_number: (stage, parent_issue_id, is_subtask_mode)}``。
+
+    Issue #4355：巡检逐候选调 ``get_issue_stage``（provider/直连 5.6ms/次，单轮 545 次
+    ≈ 3.2s）。轮内只需 stage / 子任务归属三个字段，一次分块 IN 拉回即可，调用方按
+    issue_id 建索引命中；本函数不替代 get_issue_stage 的完整卡片口径（其余字段仍走
+    原读口）。
+    """
+    out: dict = {}
+    nums = [str(n) for n in (numbers or []) if str(n)]
+    if not repo_key or not nums:
+        return out
+    with _any_cursor() as c:
+        for i in range(0, len(nums), chunk):
+            part = nums[i:i + chunk]
+            ph = ",".join(["?"] * len(part))
+            c.execute(f"SELECT issue_number, stage, parent_issue_id, is_subtask_mode "
+                      f"FROM issue WHERE repo_key=? AND issue_number IN ({ph})",
+                      (repo_key, *part))
+            for num, stage, parent, sub in (c.fetchall() or []):
+                out.setdefault(str(num), (stage or "", parent or "", sub or 0))
+    return out
+
+
+def tasks_created_at_by_repos(repo_keys, after_iso: str, after_space: str) -> dict:
+    """批量取若干仓 created_at 晚于阈值的任务：``{(repo_key, issue_id, agent_type): [created_at]}``。
+
+    L2（下游任务存在性）只需「同键下是否存在 created_at > 本任务 completed_at」的
+    行。agent_tasks 的 repo_key/issue_id/agent_type 均无可用索引（实测逐条查询
+    type=ALL 扫 13 万行、85ms/次；候选涉及几十个仓 → 单轮 5s+），故改为一次
+    跨仓全表扫（``repo_key IN (...)``），轮内只付一次扫描成本。
+    ``agent_tasks.created_at`` 混有两种存量格式（``YYYY-MM-DD HH:MM:SS`` 与
+    ``YYYY-MM-DDTHH:MM:SS.ffffff+00:00``）：同格式字符串比较成立，跨格式只可能
+    少取该行——故阈值取双格式并集（安全超集），精确比较由调用方按解析后的
+    datetime 完成，判定语义不变。
+    """
+    out: dict = {}
+    keys = [str(r) for r in (repo_keys or []) if str(r)]
+    if not keys:
+        return out
+    with _any_cursor() as c:
+        for i in range(0, len(keys), 500):
+            part = keys[i:i + 500]
+            ph = ",".join(["?"] * len(part))
+            c.execute("SELECT repo_key, issue_id, agent_type, created_at FROM agent_tasks "
+                      f"WHERE repo_key IN ({ph}) AND (created_at > ? OR created_at > ?)",
+                      (*part, after_iso, after_space))
+            for rk, iid, agent, created in (c.fetchall() or []):
+                out.setdefault((str(rk or ""), str(iid or ""), str(agent or "")),
+                               []).append(created)
+    return out
 
 
 # ---------- 看板聚合（insight dashboard 只读；过滤条件由调用方给，SQL 留在本域）----------
@@ -5392,7 +5896,7 @@ def dashboard_today_status_counts(day_prefix: str, repo_keys=None, org_id=None) 
 
 _DASH_WORKER_COLS = (
     "SELECT id, name, device_name, status, last_seen_at, last_ip, cpu_percent, memory_percent, "
-    "disk_percent, tmp_percent, bandwidth_percent, bandwidth_mbps, load_avg, owner_name "
+    "disk_percent, tmp_percent, bandwidth_percent, bandwidth_mbps, load_avg, owner_name, spec "
     "FROM runtime_credentials WHERE status != 'revoked' "
     "AND last_seen_at IS NOT NULL AND last_seen_at >= ?")
 
@@ -5404,10 +5908,18 @@ def dashboard_worker_rows(stale_cutoff: str, org_id=None, uname: str = "",
         if org_id:
             c.execute(_DASH_WORKER_COLS + " AND org_id=? ORDER BY id", (stale_cutoff, org_id))
         elif repo:
+            # 仓库级看板：global + 自己的 user + 该 repo 的 worker。
+            # repo_key 在库里存的是带平台前缀的键（gitcode:owner/repo），
+            # 而 UI/URL 传的是裸 owner/repo；必须按候选集比对，否则仓库级
+            # worker 永远不可见（Worker 卡片缺设备 / 设备管理页却能看到的根因）。
+            from src.kernel.repo_key import repo_key_candidates
+            _base = repo.split(":", 1)[1] if ":" in repo else repo
+            _cands = repo_key_candidates(_base)
+            _ph = ",".join("?" * len(_cands))
             c.execute(_DASH_WORKER_COLS +
-                      " AND (scope='global' OR (scope='user' AND owner_name=?) "
-                      "OR repo_key=? OR repo_key=?) ORDER BY id",
-                      (stale_cutoff, uname, repo_key, repo))
+                      f" AND (scope='global' OR (scope='user' AND owner_name=?) "
+                      f"OR repo_key IN ({_ph})) ORDER BY id",
+                      [stale_cutoff, uname] + list(_cands))
         else:
             c.execute(_DASH_WORKER_COLS +
                       " AND (scope='global' OR (scope='user' AND owner_name=?)) ORDER BY id",
@@ -5465,11 +5977,17 @@ def dashboard_avg_durations(org_id=None) -> list[tuple]:
 
 
 def dashboard_runtime_rows(org_id=None) -> list[tuple]:
-    """引擎行 + 绑定凭据（LEFT JOIN runtime_credentials，含探测字段与 org_id）。"""
+    """引擎行 + 绑定凭据（LEFT JOIN runtime_credentials，含探测字段与 org_id）。
+
+    末列 `installed`（Issue #4228）：本机直连引擎的可用性判据以
+    ``installed && healthy`` 表达（见 ``engine_health_ok``），面板汇总与明细
+    同源派生需要该列；远端行该列无意义，取值不参与远端判定。
+    """
     sql = ("SELECT ar.id, ar.name, ar.credential_id, ar.status, ar.last_seen_at, ar.provider, "
            "ar.healthy, ar.busy_slots, ar.max_concurrent, ar.version, rc.name AS rc_name, "
            "rc.device_name, rc.status AS cred_status, rc.id AS cred_pk, ar.host_name, "
-           "ar.probe_status, ar.probe_latency, ar.probe_last, ar.probe_error, ar.org_id "
+           "ar.probe_status, ar.probe_latency, ar.probe_last, ar.probe_error, ar.org_id, "
+           "ar.installed "
            "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON ar.credential_id = rc.id")
     params: list = []
     if org_id:
@@ -6063,6 +6581,42 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+#: 配置故障升级标记（Issue #3822）：与 `runtime.engine.transient_retry.MODEL_CONFIG_ALERT`
+#: 同一字面量；跨域不 import 对方内部模块，常量在本域单独声明，改动需两侧同步。
+MODEL_CONFIG_ALERT_SIGNATURE = "MODEL_CONFIG_ALERT"
+
+
+def alerts_task_model_config_alert(
+        cutoff: str,
+        signature: str = MODEL_CONFIG_ALERT_SIGNATURE) -> list[tuple]:
+    """窗口内「模型配置故障」失败任务按仓库计数 [(repo_key, count)]。
+
+    口径与 `alerts_task_timeout` 一致（`status='failed'` + `completed_at` 时间下界 + 签名 LIKE），
+    **不新增扫描形态**。签名由 `transient_retry.record_model_config_error` 写入：同一 task 在
+    24h 内 `Model not found` ≥2 次时，errors 里留下 escalated 的 `MODEL_CONFIG_ALERT` 条目，
+    与 #1985 引擎永久离线熔断（runtime 在线数）区分——本条是配置错位反复命中。
+
+    **必须同时命中 escalated 标记**（Issue #3822 审查 Required）：`record_model_config_error`
+    首次命中（count=1）就已写入 `MODEL_CONFIG_ALERT` 条目，仅凭签名会把单次 `Model not found`
+    也算成配置故障（severity=critical）。只有 `escalated: true`（24h 内 ≥2 次）才计入。
+    """
+    like = f"%{signature}%"
+    #: JSON 序列化（errors 列）与 Python repr（result_text 里拼入的调试串）两种形态
+    escalated = ('%"escalated": true%', "%'escalated': True%")
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, COUNT(*) FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND status='failed'"
+            "   AND completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?"
+            "   AND ((errors LIKE ? AND (errors LIKE ? OR errors LIKE ?))"
+            "        OR (result_text LIKE ? AND (result_text LIKE ? OR result_text LIKE ?)))"
+            " GROUP BY repo_key",
+            (cutoff, like, escalated[0], escalated[1],
+             like, escalated[0], escalated[1]))
+        return [tuple(r) for r in (c.fetchall() or [])]
+
+
 def alerts_task_mutation(mut0_cutoff: str, mut1_cutoff: str) -> list[tuple]:
     """突变检测两窗口 [(repo_key, status, 本窗口数, 上一窗口数)]。"""
     with _any_cursor() as c:
@@ -6091,6 +6645,34 @@ def alerts_credential_heartbeats() -> list[tuple]:
         c.execute("SELECT status, last_seen_at FROM runtime_credentials "
                   "WHERE status != 'revoked'")
         return [tuple(r) for r in (c.fetchall() or [])]
+
+
+def disk_sampler_snapshot_any() -> list[tuple]:
+    """节点磁盘容量快照（Issue #4374）：一条查询取全部未吊销凭据的容量列。
+
+    返回列序：
+    ``(credential_id, runtime_id, host, disk_avail_bytes, disk_total_bytes,
+       disk_inode_avail, disk_inode_total, disk_reported_at, disk_pressure_state)``
+
+    - 一个凭据 = 一台 worker 节点；``runtime_id`` 取其名下最小引擎 id（无引擎则 0），
+      供 /metrics 的 ``{host,runtime_id}`` 标签；不按引擎展开（避免同节点多序列）；
+    - 旧 worker 未上报 → 容量列为 NULL，由调用方判「无数据」而不是当作 0 字节；
+    - 列不存在（迁移未跑）→ 返回空列表并 debug 日志，调用方降级不告警。
+    """
+    try:
+        with _any_cursor() as c:
+            c.execute(
+                "SELECT rc.id, "
+                " COALESCE((SELECT MIN(ar.id) FROM agent_runtimes ar "
+                "           WHERE ar.credential_id=rc.id), 0) AS runtime_id,"
+                " COALESCE(NULLIF(rc.name,''), NULLIF(rc.device_name,''), 'unknown') AS host,"
+                " rc.disk_avail_bytes, rc.disk_total_bytes, rc.disk_inode_avail,"
+                " rc.disk_inode_total, rc.disk_reported_at, rc.disk_pressure_state"
+                " FROM runtime_credentials rc WHERE rc.status != 'revoked'")
+            return [tuple(r) for r in (c.fetchall() or [])]
+    except Exception as e:  # noqa: BLE001 - 迁移未跑/列缺失时调用方 fail-open
+        log.debug(f"disk sampler snapshot skipped: {e}")
+        return []
 
 
 # 可见性查询的仓库 IN 分块上限：guest 组织可能命中上千个 repo_key，
@@ -6250,6 +6832,58 @@ def skills_by_ids(skill_ids) -> list[tuple]:
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+def skills_by_names_scoped(skill_names, scopes=("official", "repo")) -> list[tuple]:
+    """按名字批量取技能，**限定作用域**并给出确定性顺序。
+
+    `skill` 表的唯一性是 `UNIQUE (skill_name, scope, owner_id)`，同名技能可在不同 scope
+    下各有一条。因此按名字解析必须限定作用域并固定顺序（scope 优先级 → id 升序），
+    否则会出现「显示/绑定到了另一条同名技能」。
+
+    返回行：(id, skill_name, display_name, agent_type, description, scope)
+    """
+    names = [str(n).strip() for n in (skill_names or []) if str(n).strip()]
+    scopes = tuple(str(s) for s in (scopes or ()) if str(s))
+    if not names or not scopes:
+        return []
+    ph = ",".join(["?"] * len(names))
+    sph = ",".join(["?"] * len(scopes))
+    # 作用域优先级用**参数化** CASE 表达，不拼字面量；非白名单作用域直接拒绝，
+    # 避免调用方透传外部值时成为注入面（与 configs/table_ownership 的域边界一致）。
+    _SCOPE_ALLOW = ("official", "repo")
+    _bad = [s for s in scopes if s not in _SCOPE_ALLOW]
+    if _bad:
+        raise ValueError(f"unsupported skill scope(s): {_bad}; allowed: {_SCOPE_ALLOW}")
+    order = " ".join([f"WHEN ? THEN {k}" for k in range(len(scopes))])
+    with _any_cursor() as c:
+        c.execute(
+            f"SELECT id, skill_name, display_name, agent_type, description, scope "
+            f"FROM skill WHERE skill_name IN ({ph}) AND is_active=1 AND scope IN ({sph}) "
+            f"ORDER BY CASE scope {order} ELSE {len(scopes)} END, id ASC",
+            list(names) + list(scopes) + list(scopes))
+        return [tuple(r) for r in (c.fetchall() or [])]
+
+
+def resolve_skills_by_names(skill_names, scopes=("official", "repo")) -> dict:
+    """名字 → 行（确定性）。同名多命中时取作用域优先级最高、id 最小的一条。"""
+    out = {}
+    for row in skills_by_names_scoped(skill_names, scopes):
+        out.setdefault(str(row[1]), row)
+    return out
+
+
+def skill_names_active_scoped(skill_names, scopes=("official", "repo")) -> set:
+    """名字 → 是否仍有启用且属于给定作用域的技能（「已删除」判定的收窄口径）。
+
+    与 scene_sync._query_active_skill_names 的 `is_active=1 AND scope IN ('official','repo')` 一致。
+    """
+    return set(resolve_skills_by_names(skill_names, scopes).keys())
+
+
+def skill_ids_by_names(skill_names, scopes=("official", "repo")) -> dict:
+    """名字 → id（确定性、限定作用域）；用于把 skill_id=0 的老绑定补齐。"""
+    return {n: int(r[0]) for n, r in resolve_skills_by_names(skill_names, scopes).items()}
+
+
 def skill_ids_active(skill_ids) -> list[int]:
     """批量校验技能 id 仍启用；返回命中的 id 列表。"""
     ids = [int(i) for i in (skill_ids or []) if str(i).strip()]
@@ -6310,10 +6944,48 @@ def runtime_capability_match(runtime_id, tag: str) -> bool:
         return c.fetchone() is not None
 
 
+def pool_capability_snapshot(tag: str) -> tuple[int, int, bool]:
+    """场景保存期池能力快照：(引擎总数, enabled 能力行数, 是否有该 tag 引擎)。
+
+    归属 runtime 域（`agent_runtimes` / `engine_capabilities`），三库拓扑下必须走本域
+    连接；mgmt 路由直查主库会拿到空表/1146，被 `except` 吞成静默跳过（QA 复审 Required 3）。
+
+    - `tag` 精确匹配或 `all` 通配均算命中（与 `runtime_capability_match` 同口径）；
+    - 返回 enabled 能力行数供调用方做「能力数据面未回填」瞬态保护（Required 4）。
+    """
+    _tag = str(tag or "").strip()
+    with _any_cursor() as c:
+        row = c.execute("SELECT COUNT(*) FROM agent_runtimes").fetchone()
+        total = int((row[0] if row else 0) or 0)
+        if total <= 0 or not _tag:
+            return total, 0, False
+        row = c.execute(
+            "SELECT COUNT(*) FROM engine_capabilities WHERE enabled=1").fetchone()
+        caps = int((row[0] if row else 0) or 0)
+        if caps <= 0:
+            return total, 0, False
+        hit = c.execute(
+            "SELECT 1 FROM engine_capabilities WHERE enabled=1 "
+            "AND (tag=? OR tag='all') LIMIT 1", (_tag,)).fetchone()
+    return total, caps, hit is not None
+
+
 def runtime_status_healthy(runtime_id) -> tuple | None:
     """引擎的 (status, healthy) 位；无行返回 None。"""
     with _any_cursor() as c:
         c.execute("SELECT status, healthy FROM agent_runtimes WHERE id=?", (runtime_id,))
+        return c.fetchone()
+
+
+def runtime_health_row(runtime_id) -> tuple | None:
+    """Issue #3508：引擎健康判定所需最小行
+    (display_name, name, credential_id, status, healthy, installed, last_seen_at)；
+    行不存在返回 None。口径与 engine_health_ok 入参一致（mgmt 侧
+    scenes engine-status 据此派生 reachability/health_score 结构化条目）。"""
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT display_name, name, credential_id, status, healthy, installed, last_seen_at "
+            "FROM agent_runtimes WHERE id=?", (runtime_id,))
         return c.fetchone()
 
 
@@ -6999,17 +7671,17 @@ def exec_agent_task(exec_id, agent_task_id: str = "", started_at: str = "",
     agent_task_id 非空按主键直查，为空走受约束兜底。
     """
     from src.domains.runtime.engine.scheduler import _get_exec_agent_task as _impl
-    # 与内部实现同源：_get_exec_agent_task 原本就吃调用方游标，历史上调用方一直用
-    # 进程库（session_manager.db）。这里同样用进程库，保证 agent_tasks 在同一库内解析
-    # （曾经先试 db_registry.connection_for("runtime")，在单库测试环境会连到另一个库、
-    # 查不到数据而返回 None —— 契约测试随即红）。
-    from src.kernel.session_manager import db as _conn
+    # agent_tasks 归 runtime 域：调用方可能是 mgmt 进程（手动触发/管理台），
+    # 进程库是 mgmt 库、没有该表 → 每次解析都刷 1146（实测启动扫描一批 68 条）。
+    # 统一走 db_registry 的域游标：域路由 → runtime 连接；单库/本域 → 进程主库
+    # （与历史行为一致，测试环境仍解析同一库）。
+    from src.kernel.db_registry import cursor_for as _cursor_for
 
-    cur = _conn.cursor()
-    row = _impl(cur, exec_id, agent_task_id, started_at, created_at)
-    if not row:
-        return None
-    cols = [d[0] for d in (cur.description or [])]
+    with _cursor_for("runtime") as cur:
+        row = _impl(cur, exec_id, agent_task_id, started_at, created_at)
+        if not row:
+            return None
+        cols = [d[0] for d in (cur.description or [])]
     return dict(zip(cols, row)) if cols else None
 
 # ── DevStage 云开发环境客户端（2026-11-18）──────────────────────────────────
@@ -7072,6 +7744,9 @@ start_takeover = _takeover_impl.start_takeover
 # 与 GET /api/takeover/sessions/{id} 恒 500（issue-3201 引入的守门计数）。
 skipped_dispatch_count = _takeover_impl.skipped_dispatch_count
 skipped_dispatch_message = _takeover_impl.skipped_dispatch_message
+# Issue #4361：租约续期（progress/status/attach/renew 心跳）与运行代际围栏（409 stale_run）。
+renew_takeover_lease = _takeover_impl.renew_takeover_lease
+assert_run_generation = _takeover_impl.assert_run_generation
 
 # ── 引擎实例 / 选择 / 健康派生门面（2026-11-18）──────────────────────────────
 # 外域（mgmt 路由与 user.db、insight 看板与告警）此前直接
@@ -7207,11 +7882,16 @@ def get_scene_engine_selector(scene_id: str, agent_type: str, repo_key: str = ""
 
 
 def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = "",
-                              user_id: int = 0, issue_creator: str = "") -> str | None:
-    """限定广播引擎列表（JSON 字符串，供 pool_engine_ids 使用）。"""
+                              user_id: int = 0, issue_creator: str = "",
+                              source_out: dict | None = None) -> str | None:
+    """限定广播引擎列表（JSON 字符串，供 pool_engine_ids 使用）。
+
+    Issue #3790：source_out（可选出参）透传 engine_select 的来源上抛契约，
+    场景未在仓内 scene pool 登记时写入 pool_engine_source=scene_missing。
+    """
     from src.domains.runtime.engine.engine_select import get_scene_pool_engine_ids as _impl
 
-    return _impl(scene_id, agent_type, repo_key, user_id, issue_creator)
+    return _impl(scene_id, agent_type, repo_key, user_id, issue_creator, source_out)
 
 
 def resolve_default_engine(repo_key: str, agent_type: str = "") -> int | None:
@@ -7222,11 +7902,15 @@ def resolve_default_engine(repo_key: str, agent_type: str = "") -> int | None:
 
 
 def query_engines(repo_key: str, scope: str, agent_type: str = "",
-                  username: str = "") -> list[dict]:
-    """某仓库在某档位的候选引擎（repo/global/local）。"""
+                  username: str = "", user_id: int | str = 0) -> list[dict]:
+    """某仓库在某档位的候选引擎（repo/global/local/user）。
+
+    user scope：user_id 非空时按 owner_id 精确过滤（2026-11-20），
+    owner_id 为空的存量行用 username 兜底。
+    """
     from src.domains.runtime.engine.engine_select import query_engines as _impl
 
-    return _impl(repo_key, scope, agent_type, username)
+    return _impl(repo_key, scope, agent_type, username, user_id)
 
 
 def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
@@ -7237,8 +7921,12 @@ def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
 
 
 def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = None,
-                              repo_key: str = "") -> list:
-    """查询场景/引擎的被解绑提示信息。"""
+                              repo_key: str = "") -> dict:
+    """查询场景/引擎的被解绑提示信息（Issue #3909：返回 {hints, degraded, reason}）。
+
+    表归 runtime 域，本包装层只做转发；实现内部按域取连接（`cursor_for("runtime")`），
+    失败显式降级，不再把「查询失败」吞成空列表。
+    """
     from src.domains.runtime.engine.engine_select import get_detached_engine_hints as _impl
 
     return _impl(scene_row_id, runtime_ids, repo_key)
@@ -7252,12 +7940,37 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
     return _impl(repo_key, agent_type, scene_id, user_id, issue_creator)
 
 
+def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
+                     stale_seconds: int | None = None) -> bool:
+    """引擎可达性判定的唯一真源（供 mgmt 只读消费，Issue #3508）。"""
+    from src.domains.runtime.engine.health import engine_health_ok as _impl
+
+    return _impl(credential_id, status, healthy, installed, last_seen_at, stale_seconds)
+
+
 def derive_runtime_health(status: str, last_seen_at: str | None,
                           now: float | None = None) -> str:
     """在线态派生的唯一入口（status 为 agent_runtimes 在线态真源）。"""
     from src.domains.runtime.engine.health import derive_runtime_health as _impl
 
     return _impl(status, last_seen_at, now)
+
+
+def probe_blocks_backend(engine_name: str, probe_status: str, error: str = "") -> bool:
+    """探活结果是否表明引擎后端不可用（Issue #4228，复用 #3928 四态判定）。
+
+    唯一判据在 ``backend_capability.status_from_probe``：``degraded``（spawn/模型
+    不可达）与 ``unavailable``（命令缺失/自述未安装）属 :data:`BLOCKING_STATUSES`，
+    即「引擎跑不了活」；``ok``/``pending``/``unknown``（未纳管引擎、探针自身异常）
+    不阻断——不把「没探过」画成「离线」。dashboard 汇总改用本判据，禁止在
+    insight 侧另抄一份 probe 状态黑名单（#1487 各拿一把尺子的根因）。
+    """
+    from src.domains.runtime.engine.backend_capability import (
+        BLOCKING_STATUSES,
+        status_from_probe,
+    )
+
+    return status_from_probe(engine_name, probe_status, error) in BLOCKING_STATUSES
 
 
 # 原名别名：调用点只改模块路径，函数名保持不变（改动面最小）
@@ -7391,6 +8104,20 @@ def get_skill_storage():
     from src.domains.runtime.storage import get_skill_storage as _impl
 
     return _impl()
+
+
+def sanitize_storage_error_text(text, limit: int = 300) -> str:
+    """Issue #4413 S5：存储错误文本脱敏（剔除 AK/SK/Signature/securityToken）+ 截断。"""
+    from src.domains.runtime.storage import sanitize_error_text as _impl
+
+    return _impl(text, limit=limit)
+
+
+def storage_error_diagnostics(exc, limit: int = 300):
+    """Issue #4413 S5：StorageError → 脱敏白名单诊断 dict（非 StorageError → None）。"""
+    from src.domains.runtime.storage import storage_error_payload as _impl
+
+    return _impl(exc, limit=limit)
 
 
 def skill_key(scope: str, owner: str, skill_name: str, version: int | None = None,
@@ -7557,11 +8284,16 @@ def usage_payload(u: dict, engine: str = "") -> dict:
 _usage_payload = usage_payload
 
 
-def get_health_score(runtime_id: int, force_refresh: bool = False) -> dict:
-    """runtime 健康分（缺省走 TTL 缓存）。"""
+def get_health_score(runtime_id: int, force_refresh: bool = False,
+                     allow_compute: bool = True) -> dict:
+    """runtime 健康分（缺省走 TTL 缓存）。
+
+    allow_compute=False 供 mgmt 只读消费（Issue #3508）：查询路径不现算落表，
+    避免 GET 请求向 runtime_health_scores 写脏行。
+    """
     from src.domains.runtime.engine.health_scorer import get_health_score as _impl
 
-    return _impl(runtime_id, force_refresh)
+    return _impl(runtime_id, force_refresh, allow_compute)
 
 
 def reset_health(runtime_id: int) -> dict | None:
@@ -7882,6 +8614,27 @@ def outbox_requeue_for_retry(out_track_id: str) -> bool:
     from src.domains.runtime.im.outbox import requeue_for_retry as _impl
 
     return _impl(out_track_id)
+
+
+def channel_health_rows() -> list:
+    """渠道健康快照（Issue #3799）：paused / last_pause_at / next_retry_at / 告警态。
+
+    管理台渠道卡片与告警面板的**唯一读口**（表 owner=runtime，跨域只能走本函数）。
+    """
+    from src.domains.runtime.im.channel_health import health_rows as _impl
+
+    return _impl()
+
+
+def channel_recover_channel(installation_id: str, action: str, engine=None) -> dict:
+    """人工恢复入口（Issue #3799）：`relogin / clear_pause / retry_now`。
+
+    返回 `{ok, action, installation_id, reason, health}`；无引擎的进程返回
+    `engine_unavailable`（不改状态，不假装成功）。
+    """
+    from src.domains.runtime.im.channel_health import recover_channel as _impl
+
+    return _impl(installation_id, action, engine=engine)
 
 
 def dingtalk_card_client(app_id: str, app_secret: str):

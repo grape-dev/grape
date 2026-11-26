@@ -14,6 +14,10 @@ import asyncio
 
 import os
 
+import threading
+
+import time
+
 from datetime import datetime
 
 from fastapi import Depends, HTTPException, Query, Request
@@ -24,9 +28,26 @@ from src.api.deps import get_current_user_or_api_key
 
 from src.kernel.time_utils import normalize_event_time
 
-from src.kernel.issue_ident import is_actionable_issue_number, native_issue_number
+from src.kernel.issue_ident import (SYNTHETIC_CARD_STAGE, card_stage_for_new_issue,
+                                  is_actionable_issue_number, is_synthetic_card_ident,
+                                  native_issue_number, synthetic_card_kind)
 
 from src.kernel.config import log, WORKSPACE_DIR
+
+from src.kernel import task_conversation_metrics
+from src.api.pipeline_constants import FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES
+
+# Issue #4238：failed 状态在 SQL IN 子句中的单源派生，避免字面量在多处散落漂移。
+# 可被「关闭 / 组织聚合 / 末节点收口」推进的来源状态（常规运行态 + 暂停态 + 待审核 + 失败）。
+_PROGRESS_SOURCE_STATUSES = (
+    "active", "processing", "awaiting_input", "pending_review", FAILED_ISSUE_STATUS)
+_PROGRESS_SOURCE_SQL = ",".join(f"'{s}'" for s in _PROGRESS_SOURCE_STATUSES)
+# 末节点收口（finalize_issue_to_pending_review）来源：不含已在 pending_review 的单。
+_FINALIZE_SOURCE_STATUSES = tuple(
+    s for s in _PROGRESS_SOURCE_STATUSES if s != "pending_review")
+_FINALIZE_SOURCE_SQL = ",".join(f"'{s}'" for s in _FINALIZE_SOURCE_STATUSES)
+# 无其它在跑节点时的收口来源（待审核 / 人工关闭）。
+_ACTIVE_OR_FAILED_SQL = f"'active','processing','{FAILED_ISSUE_STATUS}'"
 
 
 class _OwnedCursor:
@@ -107,6 +128,7 @@ _rt_db = _DomainDbProxy()
 
 
 from src.kernel.session_manager import db, db_lock, get_chat_config, create_conversation, add_message
+from src.kernel.db_lock_metrics import foreground_lock_budget
 
 def _require_session_repo_token(request: Request, repo_key: str, *, scene=None) -> dict:
     """notify 等 agent 动作端点鉴权：仅接受 `tk_` 会话 token；**作用域按场景判定**。
@@ -293,6 +315,35 @@ def _get_gitcode_user_by_user_id(user_id) -> str:
         log.warning(f"_get_gitcode_user_by_user_id({uid}) failed: {e}")
         return ""
 
+# Issue #4354：assignee/PR 订阅合成卡口径——判定与 stage 取值下沉 kernel.issue_ident
+# 单一来源（`is_synthetic_card_ident` / `card_stage_for_new_issue`），issues_center、
+# routes.tasks、runtime.public 与迁移共用，避免三处各写一份。
+_SYNTHETIC_STAGE = SYNTHETIC_CARD_STAGE
+_is_synthetic_ident = is_synthetic_card_ident
+_synthetic_kind = synthetic_card_kind
+
+
+def _stage_for_new_card(repo_key: str, issue_number, current_stage: str | None = None) -> str:
+    """新卡落库 stage：合成卡固定 `synthetic/pr`，真实卡沿用当前阶段、缺省 `vod`。
+
+    Issue #4354：原 INSERT 列清单不含 stage，列无有效默认值 → NULL，随后 /mine 出口
+    逐行归一告警；显式写入消除根因。缺省沿用 `vod`（与 `issue.stage` 列默认值、
+    #2111 出口归一值一致）；调用方已在锁外取到当前阶段时传 `current_stage` 复用，
+    避免在 `db_lock` 内新增一次 `get_issue_stage` 查询。
+    """
+    if _is_synthetic_ident(issue_number):
+        return _SYNTHETIC_STAGE
+    if current_stage is None:
+        try:
+            from src.api.session_store import get_issue_stage
+            _st = get_issue_stage(repo_key, f"#{issue_number}") or {}
+            current_stage = str(_st.get("stage") or "").strip()
+        except Exception as _e:  # noqa: BLE001 - 阶段解析失败不阻断建档
+            log.debug(f"_stage_for_new_card: stage lookup skipped ({repo_key}#{issue_number}): {_e}")
+            current_stage = ""
+    return card_stage_for_new_issue(issue_number, current_stage)
+
+
 def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue_number: int,
                                title: str, task_description: str) -> int | None:
     """为「指定 assignee + Issue」建/复用任务中心卡片（active）；区别于移除的 create，仅服务 notify 分配语义。
@@ -300,6 +351,8 @@ def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue
     2026-10-06：按 (repo_key, issue_number) 去重复用（任何状态），避免 awaiting/completed 卡导致 notify 另建新卡；
     复用卡时同步 assignee/user_id。
     """
+    # 锁外先取 stage（remote 拓扑下 get_issue_stage 是一次 HTTP hop，不进 db_lock 临界区）。
+    _new_stage = _stage_for_new_card(repo_key, issue_number)
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
@@ -326,9 +379,10 @@ def _ensure_assignee_task_card(user_id: str, assignee: str, repo_key: str, issue
             log.debug(f"_ensure_assignee_task_card: created_by lookup skipped: {_e}")
             _cb = ""
         c.execute(
-            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, created_by) "
-            "VALUES (?,?,?,?,?,?,'active',?,?,?,?)",
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, created_by) "
+            "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?)",
             (user_id, assignee, repo_key, issue_number, title, task_description,
+             _new_stage,
              _get_issue_subtask_mode(repo_key, issue_number), _get_issue_parent(repo_key, issue_number),
              _get_issue_parent_id(repo_key, issue_number), _cb or (assignee or ""))
         )
@@ -353,28 +407,27 @@ def _ensure_task_conversation(user_id: str, repo_key: str, issue_number: int,
                               write_context_on_reuse: bool = False) -> str:
     """为任务查找/复用「Issue #N · {title}」对话（任务中心「去对话」入口）。
 
-    - 复用：同用户已有该 Issue 对话（按 conv_type='task' + issue_number 列匹配，
-      旧格式 `Issue #N` 字符串作回退）→ 补 conv_type/issue_number 标记；
+    - 复用：按业务键 (user_id, repo_key, issue_number, conv_type='task') 精确检索
+      （不依赖「最近 N 条」窗口，Issue #4183）；仅旧格式 `Issue #N` 字符串回退
+      仍走窗口扫描，保持存量升级的对外行为不变。
       write_context_on_reuse=True 时再次写入上下文消息（notify 语义：每次分配都刷上下文）
     - 存量升级：复用命中旧标题 `Issue #N` 的会话时刷新为新格式（不覆盖用户自定义标题）
     - 新建：create_conversation(conv_type="task") 并写入任务上下文消息。
-    - 失败返回空串（不抛异常，旁路不影响任务建档）。
+    - 失败返回空串（不抛异常，旁路不影响任务建档）；1062 后仍查不到升级为可观测事件。
     """
-    from src.kernel.session_manager import get_user_conversations, create_conversation, update_conversation, add_message
+    from src.kernel.session_manager import (
+        get_user_conversations, get_conversation_by_repo_issue_type,
+        update_conversation, ConversationDuplicateUnresolved,
+    )
     conv_id = ""
     new_title = _build_task_conversation_title(issue_number, title)
     old_title = f"Issue #{issue_number}"
     try:
-        convs = get_user_conversations(user_id, repo_key=repo_key, limit=50)
-        matched = None
-        for conv in convs:
-            _ct = conv.get("conv_type") or ""
-            _in = conv.get("issue_number") or 0
-            if _ct == "task" and _in == issue_number:
-                matched = conv
-                break
+        matched = get_conversation_by_repo_issue_type(
+            user_id, repo_key, issue_number, conv_type="task")
         if matched is None:
-            for conv in convs:
+            # 旧格式 `Issue #N` 回退：仅此路径保留窗口扫描（存量标题升级语义不变）。
+            for conv in get_user_conversations(user_id, repo_key=repo_key, limit=50):
                 if conv.get("title") == old_title:
                     matched = conv
                     break
@@ -394,6 +447,14 @@ def _ensure_task_conversation(user_id: str, repo_key: str, issue_number: int,
                 add_message(conv_id, "agent", ctx_msg)
             except Exception as e:
                 log.warning(f"Task conversation write context message failed: {e}")
+    except ConversationDuplicateUnresolved as e:
+        # Issue #4183：撞唯一键后按业务键仍查不到 = 数据不一致，必须可观测（计数 + error），
+        # 不再静默成 WARNING；保留旁路语义（返回空串不阻断任务建档）。
+        reason = task_conversation_metrics.observe_unresolved("duplicate_unresolved")
+        log.error(f"Task conversation ensure unresolved after duplicate "
+                  f"(reason={reason}, repo_key={repo_key}, issue_number={issue_number}, "
+                  f"conv_type='task'): {e}")
+        return ""
     except Exception as e:
         log.warning(f"Task conversation ensure failed: {e}")
         return ""
@@ -442,15 +503,16 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
         owner = split_owner_repo(repo_key)[0] or ""
     except Exception:
         owner = ""
-    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee
-    if not assignee:
-        try:
-            from src.api.session_store import get_issue_stage
-            _st = get_issue_stage(repo_key, f"#{issue_number}")
-            if _st and _st.get("assignee"):
-                assignee = _st["assignee"]
-        except Exception:
-            pass
+    # Issue #49: assignee 为空时，优先从 issue_state 读取 assignee。
+    # Issue #4354：同一次查询结果供建档 stage 复用（锁外取好），避免 db_lock 内再查一次。
+    _stage_info = None
+    try:
+        from src.api.session_store import get_issue_stage
+        _stage_info = get_issue_stage(repo_key, f"#{issue_number}")
+    except Exception:
+        _stage_info = None
+    if not assignee and _stage_info and _stage_info.get("assignee"):
+        assignee = _stage_info["assignee"]
     # Issue #178: assignee 仍为空 → 使用 webhook 操作用户（sender），最后降级 owner
     if not assignee:
         if sender:
@@ -498,8 +560,16 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                 # 仅显式 POST /issues/{id}/resume 可恢复（避免取消后卡片重新回到待澄清列表）。
                 log.info(f"ensure_issue_task: keep cancelled issue #{issue_number} repo={repo_key} "
                          f"(late event must not revive; resume endpoint only)")
-            elif _cur_st not in ("active", "processing"):
+            elif _cur_st == "failed":
+                # Issue #4238：failed（失败待处置）同为保留态，迟到事件（issue_comment/a2a/
+                # agent 回调）不得静默复活，仅显式重派成功或 POST /issues/{id}/resume 可恢复。
+                log.info(f"ensure_issue_task: keep failed issue #{issue_number} repo={repo_key} "
+                         f"(late event must not revive; redispatch/resume only)")
+            elif _cur_st not in ("active", "processing", "pending_review"):
                 # 复用终态/待澄清卡：重新武装为 active（继续在任务中心处理，避免另建新卡）
+                # Issue #4063：pending_review 审核点只能由显式审核动作（review-pass /
+                # review-reject / 置位内容变更）驱动，issue_comment 等非审核事件在此
+                # 复用分支不得把在位审核点回落 active（否则 AC2 失败）。
                 c.execute("UPDATE issue SET status='active', completed_reason=NULL, completed_at=NULL WHERE id=?",
                           (task_id,))
             if title:
@@ -560,9 +630,11 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
             # 不回退 assignee/target（责任人 ≠ 创建人），与 #805 创建人口径一致。
             _created_by_insert = (creator or "").strip() or (sender or "").strip()
             c.execute(
-                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
-                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?)",
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by) "
+                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?)",
                 (user_id, target, repo_key, issue_number, title, description,
+                 _stage_for_new_card(repo_key, issue_number,
+                                     str((_stage_info or {}).get("stage") or "").strip()),
                  _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
                  _created_by_insert)
             )
@@ -611,7 +683,7 @@ def close_issue_tasks(repo_key: str, issue_number: int) -> int:
             # 只认人工推进的 done（Web 确认 / 管理员确认）→ directly completed
             c.execute(
                 "UPDATE issue SET status='completed', completed_reason='issue_closed', completed_at=datetime('now') "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing','awaiting_input','pending_review')",
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_PROGRESS_SOURCE_SQL})",
                 (repo_key, issue_number)
             )
         elif _stage == "done":
@@ -639,19 +711,23 @@ def close_issue_tasks(repo_key: str, issue_number: int) -> int:
             # Issue #85: 无 issue_state 记录（stage 为空）时也走此路径
             c.execute(
                 "UPDATE issue SET status='pending_review', completed_reason=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing')",
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_ACTIVE_OR_FAILED_SQL})",
                 (repo_key, issue_number)
             )
             _promoted_review = c.rowcount
             set_issue_stage(repo_key, _issue_id, "pending_review", "issue_closed")
         # else: 有 agent 在运行 → 不修改 stage，等 agent 完成后再判定
         _rt_db.commit()
-        # Issue #2419 修复项 2：Issue 关闭兜底转待审核 = 审核点状态变化，须推 🔎 待审核通知
-        if _promoted_review > 0:
-            maybe_notify_review_point_status(
-                repo_key, issue_number, "pending_review",
-                "VCS Issue 已关闭，关联任务转入待审核，请确认是否完结")
-        return c.rowcount
+        _affected = c.rowcount
+    # Issue #4295：通知投递必须在 db_lock **之外**。maybe_notify_review_point_status
+    # 内部要解析通知目标（issue 行 → conv 兜底建/复用 → open_id → 本人 bot ctx/api → cfg），
+    # 属于"锁内做外部 IO + 多次 DB 往返"，会把前台请求的临界区越滚越大（顶到 99.9s）。
+    # 状态判定与 UPDATE 仍全在锁内（_promoted_review/_affected 已在锁内定格）。
+    if _promoted_review > 0:
+        maybe_notify_review_point_status(
+            repo_key, issue_number, "pending_review",
+            "VCS Issue 已关闭，关联任务转入待审核，请确认是否完结")
+    return _affected
 
 def _close_other_assignee_tasks(repo_key: str, issue_number: int, keep_assignee: str) -> int:
     """换人：不再把需求标完成（reassigned 语义错位，见 reassign-takeover-no-complete-design.md）。
@@ -698,18 +774,83 @@ def _close_issue_tasks_bot_takeover(repo_key: str, issue_number: int) -> int:
             # 没有 agent 在运行 → 设为 pending_review（Issue #85: 同步 processing 任务）
             c.execute(
                 "UPDATE issue SET status='pending_review', completed_reason=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing')",
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_ACTIVE_OR_FAILED_SQL})",
                 (repo_key, issue_number))
             _promoted_review = c.rowcount
             set_issue_stage(repo_key, _issue_id, "pending_review", "bot_takeover")
         # else: 有 agent 在运行 → 不修改 stage，等 agent 完成后再判定
         _rt_db.commit()
-        # Issue #2419 修复项 2：bot 接管兜底转待审核 = 审核点状态变化，须推 🔎 待审核通知
-        if _promoted_review > 0:
-            maybe_notify_review_point_status(
-                repo_key, issue_number, "pending_review",
-                "任务已被 bot 接管并转入待审核，请确认后续处理方式")
-        return c.rowcount
+        _affected = c.rowcount
+    # Issue #4295：同 close_issue_tasks ——通知投递移出 db_lock（目标解析含多次 DB 往返
+    # 与本人 bot 凭证解析，锁内执行等同把外部 IO 拉进临界区）。
+    if _promoted_review > 0:
+        maybe_notify_review_point_status(
+            repo_key, issue_number, "pending_review",
+            "任务已被 bot 接管并转入待审核，请确认后续处理方式")
+    return _affected
+
+# ===== Issue #4170：交付终态（PR merged + Issue closed）判定（单点，派发/复位共用）=====
+
+TERMINAL_DELIVERY_SUPPRESS_REASON = "terminal_delivery_suppressed"
+
+
+def _issue_has_merged_pr(repo_key: str, issue_number) -> bool:
+    """承载 PR 合入证据：events 表中该 Issue 存在真实 ``pull_request_merged`` 事件。
+
+    口径对齐 ``src.domains.mgmt.org_dispatch._pr_evidence``——合入判定只看 VCS 权威
+    的 merge 事件，不猜 PR 状态。兼容 issue_id 带/不带 ``#`` 两种历史落库形态。
+    查询异常返回 False（fail-open：读失败不得误抑制派发）。
+    """
+    _num = str(native_issue_number(issue_number) or "").strip()
+    if not _num:
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT 1 FROM events WHERE repo_key=? AND issue_id IN (?, ?) "
+                "AND event_type='pull_request_merged' LIMIT 1",
+                (repo_key, f"#{_num}", _num))
+            return c.fetchone() is not None
+    except Exception as _e:
+        log.warning(f"terminal-check: merged PR evidence query failed "
+                    f"{repo_key}/#{_num}: {_e}")
+        return False
+
+
+def _issue_repo_state_closed(repo_key: str, issue_number) -> bool:
+    """Issue 仓库态是否 closed（VCS 权威读；无 token/查询失败返回 False 即 fail-open）。"""
+    _num = native_issue_number(issue_number)
+    if not _num:
+        return False
+    try:
+        client = _pr_vcs_client(repo_key)
+        if client is None:
+            return False
+        return client.get_issue_state(_num) == "closed"
+    except Exception as _e:
+        log.warning(f"terminal-check: issue state read failed {repo_key}/#{_num}: {_e}")
+        return False
+
+
+def is_issue_delivery_terminal(repo_key: str, issue_number) -> bool:
+    """Issue 是否已达「交付终态」：承载 PR 已 merged **且** Issue 仓库态 closed（双条件）。
+
+    单一判定点，供两处复用：
+    - `event_pipeline` 的 ``issue_comment`` 派发守卫（终态仅记录、不派发）；
+    - 本模块 ``_resume_issue_waiting`` 的 stage/task_status 复位抑制（终态不写回）。
+
+    reopen 后仓库态变回 open → 脱离终态，守卫自然失效（无需单独 reopen 策略）。
+    任一条件读不到/异常 → False（fail-open，宁放过不错杀在途单）。
+    """
+    try:
+        if not _issue_has_merged_pr(repo_key, issue_number):
+            return False
+        return _issue_repo_state_closed(repo_key, issue_number)
+    except Exception as _e:
+        log.warning(f"terminal-check failed {repo_key}/#{issue_number}: {_e}")
+        return False
+
 
 # 进入 pending_review 时可能写入的哨兵 owner_agent（非真实流水线节点）；
 # resume 回落 stage 时不能直接采用，避免阶段取值非法。
@@ -799,7 +940,14 @@ def _resume_issue_waiting(repo_key: str, issue_number: int,
 
     Issue #2816 复审：状态迁移走 ``_resume_issue_rows`` 单源；仅真实翻转时才回落
     stage（``pending_review`` → ``_resume_stage(owner_agent)``）。
+
+    Issue #4170：交付终态（PR merged + Issue closed）后评论不再复位审核点——
+    终态直接短路，stage/task_status 均不写回（不把 pending_review 打回 processing）。
     """
+    if is_issue_delivery_terminal(repo_key, issue_number):
+        log.info(f"Issue waiting resume suppressed: {repo_key}/#{issue_number} "
+                 f"delivery terminal (PR merged + issue closed), stage/task_status preserved")
+        return False
     _from_statuses = ("awaiting_input",) if preserve_review else ("awaiting_input", "pending_review")
     try:
         _changed, _stage, _owner = _resume_issue_rows(
@@ -822,23 +970,92 @@ def _resume_issue_waiting(repo_key: str, issue_number: int,
         log.warning(f"resume issue from waiting failed {repo_key}/#{issue_number}: {_e}")
         return False
 
-def _set_issue_pending_review(repo_key: str, issue_number: int) -> bool:
-    """Agent 显式设置阶段审核点（幂等）：`active/processing/awaiting_input → pending_review`，不改 stage。"""
+# 可被审核点置位覆盖的源状态（与旧 UPDATE 的 IN 集合严格一致）。
+# Issue #4238：failed 与 finalize_issue_to_pending_review/_review_pass 的 SQL 口径对齐，
+# 失败单据被迟到审核通过/审核点结算时可收口到 pending_review；直接复用同一份单源集合。
+_PENDING_REVIEW_SOURCE_STATUSES = _FINALIZE_SOURCE_STATUSES
+
+
+def _set_issue_pending_review_with_prior(repo_key: str, issue_number: int,
+                                         review_points: str = "",
+                                         references: str = "") -> tuple[str, str, bool]:
+    """设置阶段审核点并回传「写入前状态 → 写后状态」对账三元组（Issue #4103）。
+
+    返回 ``(prior_status, status, changed)``：
+
+    - ``prior_status``：写入前在**同一事务/锁内**实读到的 issue.status（与
+      ``issues status get`` 同源）；
+    - ``status``：写后复读到的真实 issue.status（未写入时为当前实读值）；
+    - ``changed``：**本次是否真实写入**（``cursor.rowcount > 0``）。首次置位、
+      审核点内容变更均为 True；并发方抢先置位导致条件更新命中 0 行时必须保持
+      False，通知也不得重复触发。
+
+    Issue #4063：已在位（``pending_review``）时按 review_points/review_refs 内容判断——
+    内容等价 → 幂等短路零写入；内容变更 → 仅刷新快照，状态不迁移；存量在位行无快照
+    （review_points 为空）→ 无法证明变更，按幂等返回 False（兼容 #725）。
+
+    并发语义：源状态属于 ``active/processing/awaiting_input`` 时用**条件写入**
+    （``WHERE status=prior_status``）把写入基线钉在读取值上；若读后又被并发事件
+    改走，则条件更新不命中，不会覆盖新状态。
+    """
+    _prior = ""
+    _content = (review_points or "").strip()
+    _refs = (references or "").strip()
     try:
         with db_lock:
             c = _rt_db.cursor()
+            _prior = _read_issue_status(repo_key, issue_number, c=c)
             c.execute(
-                "UPDATE issue SET status='pending_review', completed_reason=NULL, completed_at=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing','awaiting_input')",
+                "SELECT review_points, review_refs FROM issue "
+                "WHERE repo_key=? AND issue_number=?",
                 (repo_key, issue_number))
-            _rt_db.commit()
-            _changed = c.rowcount > 0
+            _row = c.fetchone()
+            if not _row:
+                return "", "", False
+            _stored = ((_row[0] if _row[0] is not None else "") or "").strip()
+            _stored_refs = ((_row[1] if len(_row) > 1 and _row[1] is not None else "") or "").strip()
+            _wrote = 0
+            if _prior == "pending_review":
+                if not _stored:
+                    # 存量在位行无内容快照：保持 #725 幂等语义（不重复写会话/通知）
+                    return _prior, _prior, False
+                if _stored == _content and _stored_refs == _refs:
+                    return _prior, _prior, False
+                c.execute(
+                    "UPDATE issue SET review_points=?, review_refs=? "
+                    "WHERE repo_key=? AND issue_number=? AND status='pending_review'",
+                    (_content, _refs, repo_key, issue_number))
+                _wrote = c.rowcount
+                _rt_db.commit()
+            elif _prior in _PENDING_REVIEW_SOURCE_STATUSES:
+                c.execute(
+                    "UPDATE issue SET status='pending_review', completed_reason=NULL, completed_at=NULL, "
+                    "review_points=?, review_refs=? "
+                    "WHERE repo_key=? AND issue_number=? AND status=?",
+                    (_content, _refs, repo_key, issue_number, _prior))
+                _wrote = c.rowcount
+                _rt_db.commit()
+            _status = _read_issue_status(repo_key, issue_number, c=c)
+        _changed = _wrote > 0
         if _changed:
-            log.info(f"Issue pending_review set: {repo_key}/#{issue_number}")
-        return _changed
+            log.info(f"Issue pending_review set: {repo_key}/#{issue_number} "
+                     f"prior={_prior or '<empty>'} status={_status or '<empty>'}")
+        return _prior, _status, _changed
     except Exception as _e:
         log.warning(f"set issue pending_review failed {repo_key}/#{issue_number}: {_e}")
-        return False
+        return _prior, _prior, False
+
+
+def _set_issue_pending_review(repo_key: str, issue_number: int,
+                              review_points: str = "", references: str = "") -> bool:
+    """Agent 显式设置阶段审核点（幂等）：`active/processing/awaiting_input → pending_review`，不改 stage。
+
+    Issue #4103：布尔返回保留给既有调用方；需要 prior/status 对账的入口改用
+    ``_set_issue_pending_review_with_prior``。
+    """
+    _, _, _changed = _set_issue_pending_review_with_prior(
+        repo_key, issue_number, review_points, references)
+    return _changed
 
 # Issue #2381：末节点判据统一口径——`next=="done"` 与空串（无下游）均视为末节点。
 # 此前 _is_last_stage_node 仅认 "done"、_pipeline_last_node_check 同时认 ""，CLI 流水线
@@ -1047,14 +1264,14 @@ def finalize_org_issue_aggregation(dispatch: dict, targets: list[dict],
             c.execute(
                 "UPDATE issue SET status=?, completed_reason=?, completed_at=datetime('now') "
                 "WHERE repo_key=? AND issue_number=? AND status IN "
-                "('active','processing','awaiting_input','pending_review')",
+                f"({_PROGRESS_SOURCE_SQL})",
                 (target_status, reason, org_repo_key, issue_number),
             )
         else:
             c.execute(
                 "UPDATE issue SET status=?, completed_reason=NULL, completed_at=NULL "
                 "WHERE repo_key=? AND issue_number=? AND status IN "
-                "('active','processing','awaiting_input','pending_review')",
+                f"({_PROGRESS_SOURCE_SQL})",
                 (target_status, org_repo_key, issue_number),
             )
         _rt_db.commit()
@@ -1118,19 +1335,157 @@ def _is_last_stage_node(repo_key: str, issue_number: int) -> bool:
 # Issue #1599：审核动作未命中原因分类所依赖的终态集合
 _ISSUE_TERMINAL_STATUSES = ("completed", "cancelled")
 
-def _read_issue_status(repo_key: str, issue_number: int) -> str:
-    """回读 issue 表真实 status（空串 = 无行或回读失败，由调用方兜底）。"""
+def issue_status_text(raw) -> str:
+    """issue.status 列的统一出口归一（Issue #4022 QA Standards-2/-4：共用 accessor）。
+
+    status 列可空（schema DDL `TEXT DEFAULT 'active'` 不排除 NULL）：None/空 → ""，
+    统一 strip，避免「缓存 None vs 回读 ""」恒不等的口径分裂。所有读侧
+    （`issues status get` / `_read_issue_status` / `_read_issue_status_by_id` /
+    列表缓存核对）共用本函数，保证同一行读数恒同值。
+    """
+    return ((raw if raw is not None else "") or "").strip()
+
+
+def _read_issue_status(repo_key: str, issue_number: int, c=None) -> str:
+    """回读 issue 表真实 status（空串 = 无行或回读失败，由调用方兜底）。
+
+    传入 ``c`` 时复用调用方游标（调用方须已持 ``db_lock``），用于同一事务内的读取/写后复读；
+    不传则自取锁与游标。
+    """
+    _sql = "SELECT status FROM issue WHERE repo_key=? AND issue_number=?"
+    _args = (repo_key, issue_number)
     try:
-        with db_lock:
-            c = _rt_db.cursor()
-            c.execute(
-                "SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
-                (repo_key, issue_number))
+        if c is not None:
+            c.execute(_sql, _args)
             _r = c.fetchone()
-        return ((_r[0] if _r else "") or "").strip()
+            return issue_status_text(_r[0] if _r else "")
+        with db_lock:
+            _cur = _rt_db.cursor()
+            _cur.execute(_sql, _args)
+            _r = _cur.fetchone()
+        return issue_status_text(_r[0] if _r else "")
     except Exception as _e:
         log.warning(f"read issue status failed {repo_key}/#{issue_number}: {_e}")
         return ""
+
+def read_issue_row_by_id(issue_id) -> tuple:
+    """按内部主键回读需求权威行，返回 `(found, stage, status)`（单次查询）。
+
+    Issue #4022：`issues detail` 顶层、内嵌 pipeline、独立 `/pipeline` 与
+    `issues status get` 全部从同一权威行（内部主键）派生，镜像 repo_key 下同号
+    多行时不会出现同一 Issue 读数相反。
+
+    `found=False`（无行/回读异常）时返回 `(False, "", "")`，调用方可回退聚合兜底；
+    `found=True` 且 status 为空串表示「权威行存在但 status 为空」，调用方必须覆盖
+    为空，不得透出镜像行值。status 经 `issue_status_text` 统一归一（None → ""，
+    统一 strip），与列表/status get 出口同口径。
+    """
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT stage, status FROM issue WHERE id=?", (issue_id,))
+            _r = c.fetchone()
+        if not _r:
+            return (False, "", "")
+        return (True, (_r[0] or ""), issue_status_text(_r[1]))
+    except Exception as _e:
+        log.warning(f"read issue row by id failed #{issue_id}: {_e}")
+        return (False, "", "")
+
+
+def _read_issue_status_by_id(issue_id):
+    """按内部主键回读 issue.status；无行或回读失败 → None（调用方保留兜底值）。
+
+    与 `read_issue_row_by_id` 共用同一查询/归一逻辑，仅把「行不存在/读失败」
+
+    折叠为 None，便于 detail 顶层区分「可回退兜底」与「权威值为空串」。
+    """
+    _found, _stage, _status = read_issue_row_by_id(issue_id)
+    return _status if _found else None
+
+
+
+def read_issue_business_status_by_id(issue_id) -> tuple:
+    """按内部主键回读 `(found, stage, status)`；兼容别名，等同 `read_issue_row_by_id`。"""
+    return read_issue_row_by_id(issue_id)
+
+
+def mark_issue_failed_with_cursor(cursor, repo_key: str, issue_ref,
+                                  event_seq: int = 0) -> bool:
+    """Issue #4238：cursor/事务内版失败回写（不加锁、不提交，由调用方持有事务）。
+
+    与 :func:`mark_issue_failed_if_no_active_nodes` 同口径，供已持 ``db_lock`` 或
+    sweeper 专用连接游标的终态收敛路径复用（级联/孤儿/引擎离线 sweeper），避免在
+    临界区内嵌套获取不可重入的 ``db_lock``。
+
+    口径（Spec v2）：
+    - 仅当该 issue 当前 status ∈ {active, processing} 时允许迁移，避免覆盖
+      completed/cancelled（并发完成的单据不得被迟到的失败信号拉回）；
+    - 判定依据为 ``agent_tasks`` 是否仍有 ACTIVE_TASK_STATUSES 节点；调用方传入
+      本次失败事件 ``event_seq``，其自身任务行不计入「其它在跑节点」；
+    - 任一条件不满足即不动状态（多节点中途失败仍保持 processing）。
+    """
+    from src.api.pipeline_constants import FAILED_ISSUE_STATUS
+    from src.kernel.issue_ident import card_ident_number
+    from src.kernel.task_states import ACTIVE_TASK_STATUSES
+    num = card_ident_number(issue_ref)
+    if not num:
+        return False
+    _ph = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
+    cursor.execute(
+        "SELECT 1 FROM agent_tasks WHERE repo_key=? "
+        "AND (issue_id=? OR issue_id=?) AND status IN (" + _ph + ") "
+        "AND (event_seq IS NULL OR event_seq<>?) LIMIT 1",
+        (repo_key, f"#{num}", str(num), *ACTIVE_TASK_STATUSES, int(event_seq or 0)))
+    if cursor.fetchone() is not None:
+        return False
+    cursor.execute(
+        "UPDATE issue SET status=?, completed_reason=NULL, completed_at=NULL "
+        "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing')",
+        (FAILED_ISSUE_STATUS, repo_key, num))
+    return bool(getattr(cursor, "rowcount", 0) or 0)
+
+
+def mark_issue_failed_if_no_active_nodes(repo_key: str, issue_ref, event_seq: int = 0) -> bool:
+    """Issue #4238：节点失败时在「无其它在跑节点」前提下把需求置为 failed（加锁提交版）。
+
+    供事件终态钩子（``_fail_event`` / ``update_event_status`` / ``update_event_complete``）
+    调用；已持有事务的路径改用 :func:`mark_issue_failed_with_cursor`。
+    """
+    from src.kernel.issue_ident import card_ident_number
+    num = card_ident_number(issue_ref)
+    if not num:
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            changed = mark_issue_failed_with_cursor(c, repo_key, num, event_seq)
+            _rt_db.commit()
+        if changed:
+            log.info(f"Issue #{num} -> failed (no other active nodes, seq={event_seq})")
+        return changed
+    except Exception as _e:
+        log.warning(f"mark issue failed failed {repo_key}/#{num} seq={event_seq}: {_e}")
+        return False
+
+
+def resume_issue_from_failed(repo_key: str, issue_ref) -> bool:
+    """Issue #4238：失败事件重派成功后把需求从 failed 恢复为 processing。
+
+    幂等：仅 failed 命中，其它状态（含并发完成的 completed/cancelled）一律不动。
+    """
+    from src.kernel.issue_ident import card_ident_number
+    num = card_ident_number(issue_ref)
+    if not num:
+        return False
+    try:
+        changed, _stage, _owner = _resume_issue_rows(repo_key, num, ("failed",))
+        if changed:
+            log.info(f"Issue #{num} resumed from failed -> processing")
+        return changed
+    except Exception as _e:
+        log.warning(f"resume issue from failed failed {repo_key}/#{num}: {_e}")
+        return False
 
 def _review_checkpoint_invalidated(repo_key: str, issue_number: int) -> bool:
     """Issue #2381：判断 processing 是否由「末节点审核点被 redispatch/回复回落」造成。
@@ -1247,21 +1602,33 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
     """该 issue 每个 agent_type 的最新事件状态（seq 最大者），用于「全部节点 completed」检测。
 
     兼容 events.issue_id 带/不带 `#` 两种历史形态（同一 issue 归并后取全局最新）。
+
+    Issue #3444：去重留痕（status='skipped'/'deduped'）不参与「最新事件」判定。
+    这类行由 append_comment_dedup_event 写入，携带真实 agent_type 仅供审计，
+    不代表节点执行进度；若按 MAX(seq) 选中，会把末节点已 completed 的真实状态
+    覆盖成 skipped，使 auto-finalize / 审核点检测卡在 noop:node_pending。
+    内外层查询都排除，口径与 pipeline_status.is_dedup_leftover_event 一致。
     """
     out = {}
     _num_s = (issue_id_tag or "").strip().lstrip("#")
     if not _num_s:
         return out
     try:
+        from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+        _leftover = tuple(DEDUP_LEFTOVER_STATUSES)
+        _leftover_ph = ",".join("?" for _ in _leftover)
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 "SELECT agent_type, status, seq FROM events e WHERE repo_key=? "
                 "AND issue_id IN (?, ?) "
+                f"AND status NOT IN ({_leftover_ph}) "
                 "AND seq = (SELECT MAX(seq) FROM events e2 "
                 "WHERE e2.repo_key=e.repo_key AND e2.issue_id IN (?, ?) "
-                "AND e2.agent_type=e.agent_type)",
-                (repo_key, f"#{_num_s}", _num_s, f"#{_num_s}", _num_s))
+                "AND e2.agent_type=e.agent_type "
+                f"AND e2.status NOT IN ({_leftover_ph}))",
+                (repo_key, f"#{_num_s}", _num_s, *_leftover,
+                 f"#{_num_s}", _num_s, *_leftover))
             for _ag, _st, _seq in c.fetchall():
                 if _ag:
                     _st = _st or ""
@@ -1409,7 +1776,7 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             c = _rt_db.cursor()
             c.execute(
                 "UPDATE issue SET status='pending_review', completed_reason=NULL, completed_at=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('active','processing','awaiting_input')",
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_FINALIZE_SOURCE_SQL})",
                 (repo_key, _num))
             _rt_db.commit()
             _changed = c.rowcount > 0
@@ -1486,7 +1853,7 @@ def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processi
                 c.execute(
                     "UPDATE issue SET status='pending_review', completed_reason=NULL, completed_at=NULL "
                     "WHERE repo_key=? AND issue_number=? "
-                    "AND status IN ('active','processing','awaiting_input','pending_review')",
+                    f"AND status IN ({_PROGRESS_SOURCE_SQL})",
                     (repo_key, issue_number))
                 _rt_db.commit()
                 _changed = c.rowcount > 0
@@ -1768,6 +2135,12 @@ async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
             _im_notify_counter("sent_ok")
         else:
             _im_notify_counter("sent_failed")
+            # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数。
+            # 任务分配族与 awaiting / pending_review 两族必须同口径：修复前三族都由
+            # `_im_notify_skip` 计 skipped_no_ctx，只有这里并进 sent_failed 会让
+            # 「用户没配渠道」在任务族指标里彻底消失（PR #2077 复审 Required）。
+            if not (_res.get("failed") or _res.get("skipped")):
+                _im_notify_counter("skipped_no_ctx")
             log.warning(f"Task notify: no channel delivered (sent={_res.get('sent')} "
                         f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
     except Exception as e:
@@ -1792,12 +2165,8 @@ async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: st
                 log.warning(f"Task awaiting: template write failed: {e}")
 
         _im_notify_begin("awaiting", repo_key, issue_number, user_id, open_id, ctx)
-        try:
-            int(user_id or 0)
-        except (TypeError, ValueError):
-            # arch11 D105：UUID 串 user_id 不适用 im/notify int 体系——可观测 skip。
-            _im_notify_skip("awaiting", issue_number, user_id, ctx, open_id)
-            return
+        # Issue #3510：UUID 账号 id 已由 notify_user/outbox 归一，不得在此 int() 短路——
+        # 否则 D105 后所有 UUID 用户都会退化成 skipped_no_ctx（#4158 事故形态）。
         # A4：全渠道扇出（微信/企微/Slack/企微等没有卡片就降级文本+回数字）
         from src.domains.runtime.im.notify import notify_user
         notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
@@ -1838,13 +2207,8 @@ async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_
                 log.warning(f"Issue pending-review: template write failed: {e}")
 
         _im_notify_begin("pending_review", repo_key, issue_number, user_id, open_id, ctx)
-        try:
-            int(user_id or 0)
-        except (TypeError, ValueError):
-            # arch11 D105：grape_accounts.id 为 UUIDv7 字符串，im/notify（int 体系）不适用——
-            # 等价于「无可达渠道」，走可观测 skip（#2419 移植口径）。
-            _im_notify_skip("pending_review", issue_number, user_id, ctx, open_id)
-            return
+        # Issue #3510：UUID 账号 id 已由 notify_user/outbox 归一，不得在此 int() 短路——
+        # 否则 D105 后待审核通知对 UUID 用户永远 reason=skipped_no_ctx（#4158 事故形态）。
         # A4：全渠道扇出（待审核 = 必须主动触达，用户可能只开着某一个渠）
         from src.domains.runtime.im.notify import notify_user
         notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
@@ -1864,6 +2228,43 @@ async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_
         log.warning(f"Issue pending-review _run_pending_review_notify error: {e}")
 
 
+# 派生通知任务强引用：asyncio 只弱引用 Task，不留引用会被 GC 掉；异常则只剩
+# "Task exception was never retrieved" 一行，投递是否成功无法复盘（Issue #4295 复审）。
+_NOTIFY_TASKS: set = set()
+
+
+async def _notify_without_foreground_budget(coro):
+    """派生通知任务：显式关闭前台 db_lock 等锁预算（Issue #4295 第 2 轮复审 Required）。
+
+    ``asyncio.Task`` 在创建时**复制当前 ContextVars**，所以在 HTTP 请求里派生的通知
+    任务会继承 ``path_var`` → ``acquire_budget_s()`` 给它的 db_lock 等锁套上
+    ``DB_LOCK_ACQUIRE_TIMEOUT_S``（默认 5s）。而通知投递本身要做多次 DB 往返（目标
+    解析 / conv 兜底建 / 本人 bot 凭证 / 写 outbox），拥塞窗口里超预算是常态；此时
+    响应早已发出（进不了 503 处理器）、任务又无人回收异常 → 审核点通知**静默丢失**。
+
+    本包装在任务自己的 context 里把预算关掉：``foreground_lock_budget(0)`` 只写任务
+    复制出来的那份 ContextVar（await 不跨 context），等待真实持锁方即可 —— 与 #4295
+    把通知移出 ``with db_lock`` 之前的「同线程无界等锁」语义一致。三条派发路径
+    （``create_task`` / ``run_coroutine_threadsafe`` / ``asyncio.run``）都先过这一层。
+    """
+    with foreground_lock_budget(0):
+        return await coro
+
+
+def _reap_notify_task(task) -> None:
+    """通知任务收尾：解除强引用；未预期异常显式记日志（不再只剩 never-retrieved）。"""
+    _NOTIFY_TASKS.discard(task)
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except Exception as e:  # pragma: no cover - 任务未结束时取异常会抛
+        log.warning(f"[im-notify] background notify state unreadable: {e}")
+        return
+    if exc is not None:
+        log.warning(f"[im-notify] background notify failed: {exc}")
+
+
 def _fire_notify_coro(coro) -> None:
     """通知协程 fire-and-forget 调度：有事件循环 → create_task（不阻塞端点）；
     无（worker 线程/同步上下文）→ run_coroutine_threadsafe 投递回主 loop 执行。
@@ -1872,26 +2273,36 @@ def _fire_notify_coro(coro) -> None:
     → 跨 loop 抛 "Timeout context manager should be used inside a task"（token
     获取失败 → no token available → 卡片静默丢失）。与 chat.py
     _dispatch_push_to_main_loop 同款修复：投递回 BotManager 保存的主 loop。
-    无主 loop（测试/启动异常）→ 兜底本线程 asyncio.run（同步可断言）。"""
+    无主 loop（测试/启动异常）→ 兜底本线程 asyncio.run（同步可断言）。
+
+    无论走哪条路径，载荷都先包进 ``_notify_without_foreground_budget``：派生任务不得
+    继承请求线程的 db_lock 等锁预算（见该函数 docstring）。"""
+    coro = _notify_without_foreground_budget(coro)
     try:
-        asyncio.get_running_loop().create_task(coro)
+        running_loop = asyncio.get_running_loop()
     except RuntimeError:
-        from src import api as _api_pkg
-        bm = getattr(getattr(_api_pkg, "main", None), "bot_manager", None)
-        loop = getattr(bm, "loop", None)
-        if loop is not None and loop.is_running():
-            try:
-                fut = asyncio.run_coroutine_threadsafe(coro, loop)
-                fut.add_done_callback(
-                    lambda f: log.warning(f"[im-notify] background notify failed: {f.exception()}")
-                    if not f.cancelled() and f.exception() else None)
-                return
-            except Exception as e:
-                log.warning(f"[im-notify] notify dispatch to main loop failed: {e}")
+        running_loop = None
+    if running_loop is not None:
+        task = running_loop.create_task(coro)
+        _NOTIFY_TASKS.add(task)
+        task.add_done_callback(_reap_notify_task)
+        return
+    from src import api as _api_pkg
+    bm = getattr(getattr(_api_pkg, "main", None), "bot_manager", None)
+    loop = getattr(bm, "loop", None)
+    if loop is not None and loop.is_running():
         try:
-            asyncio.run(coro)
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+            fut.add_done_callback(
+                lambda f: log.warning(f"[im-notify] background notify failed: {f.exception()}")
+                if not f.cancelled() and f.exception() else None)
+            return
         except Exception as e:
-            log.warning(f"[im-notify] background notify run failed: {e}")
+            log.warning(f"[im-notify] notify dispatch to main loop failed: {e}")
+    try:
+        asyncio.run(coro)
+    except Exception as e:
+        log.warning(f"[im-notify] background notify run failed: {e}")
 
 
 def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
@@ -2057,30 +2468,6 @@ def _pr_vcs_client(repo_key: str):
         return None
 
 
-def _pr_vcs_client(repo_key: str):
-    """repo_key → VcsApiClient（bot token；解析失败/无 token → None，不抛出）。"""
-    try:
-        from src.kernel.repo_key import parse_repo_key
-        provider, owner, repo = parse_repo_key(repo_key)
-        if not owner or not repo:
-            return None
-        token = ""
-        if provider == "github":
-            from src.domains.mgmt.public import get_github_token as _get_gh
-            token = _get_gh(repo_key=repo_key) or ""
-        else:
-            from src.domains.mgmt.public import get_repo_bot_token as _get_gc
-            token = _get_gc(repo_key=repo_key) or ""
-        if not token:
-            log.info(f"[im-notify] pr client repo={repo_key} reason=no_bot_token")
-            return None
-        from src.domains.runtime.vcs.api_client import VcsApiClient
-        return VcsApiClient(provider, token, owner, repo)
-    except Exception as e:
-        log.warning(f"[im-notify] pr client repo={repo_key} failed: {e}")
-        return None
-
-
 def _pr_ref_of(side) -> str:
     """head/base 兼容提取（dict.ref / dict.label / 裸字符串）。"""
     if isinstance(side, dict):
@@ -2191,555 +2578,6 @@ def _pr_change_stats(client, pr_number: int) -> dict:
     return stats
 
 
-def _im_notify_counter(key: str) -> None:
-    """通知计数器（cluster-im-lease-stability-design.md §3.3）。"""
-    _IM_NOTIFY_COUNTERS[key] = _IM_NOTIFY_COUNTERS.get(key, 0) + 1
-
-
-def get_im_notify_counters() -> dict:
-    return dict(_IM_NOTIFY_COUNTERS)
-
-
-def _im_notify_begin(ntype: str, repo_key, issue_number, user_id, open_id, ctx):
-    _im_notify_counter("attempted")
-    _ctx_name = getattr(ctx, "name", "") if ctx else ""
-    log.info(f"[im-notify] type={ntype} repo={repo_key} issue=#{issue_number} "
-             f"user={user_id} open_id={open_id or ''} ctx={_ctx_name or 'none'}")
-
-
-def _im_notify_skip(ntype: str, issue_number, user_id, ctx, open_id):
-    if not ctx:
-        _reason = "no_ctx"
-    elif not open_id:
-        _reason = "no_openid"
-    else:
-        _reason = "no_api"
-    _im_notify_counter(f"skipped_{_reason}")
-    log.warning(f"[im-notify] type={ntype} issue=#{issue_number} user={user_id} reason={_reason}")
-
-
-async def _run_notify(ctx, api, user_id: int, conv_id: str, open_id: str,
-                      task_description: str, repo_key: str, issue_number: int, cfg: dict):
-    """任务分配通知：仅静态模板消息 + 飞书通知，不执行任何后台 LLM/ChatAgent。
-
-    §十 原则：ChatAgent 只在用户真实回复消息时执行；任务分配/通知不得触发 opencode/stream，
-    也不注入用户个人 token 用于 GitCode 写操作（见 agent-tasks-direct-create-binding-fix-design.md §10.4）。
-    """
-    try:
-        # 静态模板 agent 消息（不生成 LLM 回复，提示用户去任务中心『去对话』）。
-        # 任务上下文/描述已由 _ensure_task_conversation 预写入，此处仅追加指针消息，不重复内容。
-        if conv_id:
-            try:
-                from src.kernel.repo_key import from_repo_key
-                _tpl = (f"📋 任务已分配 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"请到任务中心『去对话』查看并处理。你的第一条回复将创建会话。")
-                add_message(conv_id, "agent", _tpl)
-                log.info(f"Task notify: static template written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Task notify: static template write failed: {e}")
-
-        # 飞书仅作通知（D3）
-        _im_notify_begin("task", repo_key, issue_number, user_id, open_id, ctx)
-        if open_id and api and ctx:
-            notify_text = (f"你有一条新任务待处理。\n\n{task_description}"
-                           if (task_description or "").strip() else "你有一条新任务待处理。")
-            try:
-                await api.send_card_to_user(
-                    ctx, open_id, notify_text, title=_IM_NOTIFY_TITLES["task"],
-                    template=_IM_NOTIFY_TEMPLATES["task"],
-                    actions=_build_notify_actions(repo_key, issue_number, conv_id),
-                    fields=_build_notify_fields(repo_key, issue_number),
-                    note=_notify_note())
-                _im_notify_counter("sent_ok")
-            except Exception as e:
-                _im_notify_counter("sent_failed")
-                log.warning(f"Task notify feishu failed: {e}")
-        else:
-            _im_notify_skip("task", issue_number, user_id, ctx, open_id)
-    except Exception as e:
-        log.warning(f"Task notify _run_notify error: {e}")
-
-
-async def _run_awaiting_notify(ctx, api, user_id: int, conv_id: str, open_id: str,
-                               questions: str, repo_key: str, issue_number: int, cfg: dict):
-    """待澄清通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_notify 同规约）。
-
-    进入 awaiting_input 的语义就是「等用户输入」，必须主动触达用户；fd：本人 chat bot（open_id 为 app 级）。
-    """
-    try:
-        from src.kernel.repo_key import from_repo_key
-        if conv_id:
-            try:
-                _tpl = (f"❓ 需要你补充信息 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"{questions}")
-                add_message(conv_id, "agent", _tpl)
-                log.info(f"Task awaiting: questions written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Task awaiting: template write failed: {e}")
-
-        _im_notify_begin("awaiting", repo_key, issue_number, user_id, open_id, ctx)
-        if open_id and api and ctx:
-            notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
-                           if (questions or "").strip() else "Agent 需要你补充信息。")
-            try:
-                await api.send_card_to_user(
-                    ctx, open_id, notify_text, title=_IM_NOTIFY_TITLES["awaiting"],
-                    template=_IM_NOTIFY_TEMPLATES["awaiting"],
-                    actions=_build_notify_actions(repo_key, issue_number, conv_id),
-                    fields=_build_notify_fields(repo_key, issue_number),
-                    note=_notify_note())
-                _im_notify_counter("sent_ok")
-            except Exception as e:
-                _im_notify_counter("sent_failed")
-                log.warning(f"Task awaiting feishu failed: {e}")
-        else:
-            _im_notify_skip("awaiting", issue_number, user_id, ctx, open_id)
-    except Exception as e:
-        log.warning(f"Task awaiting _run_awaiting_notify error: {e}")
-
-
-async def _run_pending_review_notify(ctx, api, user_id: int, conv_id: str, open_id: str,
-                                     review_points: str, references: str,
-                                     repo_key: str, issue_number: int, cfg: dict):
-    """待审核通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_awaiting_notify 同规约）。
-
-    进入 pending_review 的语义就是「交付审核点请用户拍板」，必须主动触达用户；本机本人 chat bot（open_id 为 app 级）。
-    """
-    try:
-        from src.kernel.repo_key import from_repo_key
-        _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
-        if conv_id:
-            try:
-                _tpl = (f"🔎 需要你审核确认 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"{review_points}{_refs_suffix}")
-                add_message(conv_id, "agent", _tpl)
-                log.info(f"Issue pending-review: review points written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Issue pending-review: template write failed: {e}")
-
-        _im_notify_begin("pending_review", repo_key, issue_number, user_id, open_id, ctx)
-        if open_id and api and ctx:
-            notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
-                           if (review_points or "").strip() else "请审核确认交付结果。")
-            try:
-                await api.send_card_to_user(
-                    ctx, open_id, notify_text, title=_IM_NOTIFY_TITLES["pending_review"],
-                    template=_IM_NOTIFY_TEMPLATES["pending_review"],
-                    actions=_build_notify_actions(repo_key, issue_number, conv_id),
-                    fields=_build_notify_fields(repo_key, issue_number),
-                    note=_notify_note())
-                _im_notify_counter("sent_ok")
-            except Exception as e:
-                _im_notify_counter("sent_failed")
-                log.warning(f"Issue pending-review feishu failed: {e}")
-        else:
-            _im_notify_skip("pending_review", issue_number, user_id, ctx, open_id)
-    except Exception as e:
-        log.warning(f"Issue pending-review _run_pending_review_notify error: {e}")
-
-
-def _build_pr_pending_merge_fields(repo_key: str, issue_number: int, pr_info: dict,
-                                   qa_summary: str) -> list:
-    """PR 待合入通知卡字段：基础三件套（仓库/Issue/标题）+ PR 链接/分支/增删行数/QA 结论。"""
-    fields = _build_notify_fields(repo_key, issue_number)
-    _n = pr_info.get("number") or 0
-    _url = (pr_info.get("url") or "").strip()
-    _pr_link = f"[#{_n}]({_url})" if (_n and _url) else (f"#{_n}" if _n else "—")
-    _head = (pr_info.get("head") or "").strip() or "—"
-    _base = (pr_info.get("base") or "").strip() or "—"
-    fields.append({"is_short": True, "text": {"tag": "lark_md",
-                   "content": f"**📮 PR**\n{_pr_link}"}})
-    fields.append({"is_short": True, "text": {"tag": "lark_md",
-                   "content": f"**🌿 分支**\n{_head} → {_base}"}})
-    fields.append({"is_short": True, "text": {"tag": "lark_md",
-                   "content": f"**📁 变更**\n{pr_info.get('files', 0)} 文件 "
-                              f"+{pr_info.get('additions', 0)}/-{pr_info.get('deletions', 0)}"}})
-    _qa = (qa_summary or "").strip()
-    if _qa:
-        fields.append({"is_short": False, "text": {"tag": "lark_md",
-                       "content": f"**✅ QA 结论**\n{_qa}"}})
-    return fields
-
-
-def _build_pr_pending_merge_actions(repo_key: str, issue_number: int, conv_id: str,
-                                     pr_url: str) -> list:
-    """PR 待合入快捷按钮：基础两件套（进入会话/查看 Issue）+ 查看 PR。"""
-    actions = _build_notify_actions(repo_key, issue_number, conv_id)
-    if pr_url:
-        actions.append({
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "查看 PR ↗"},
-            "url": pr_url,
-        })
-    return actions
-
-
-def _build_pr_pending_merge_conv_message(pr_info: dict, qa_summary: str,
-                                         repo_key: str, issue_number: int) -> str:
-    """会话兜底模板消息（无 chat bot / 发送失败时任务会话仍可见）。"""
-    from src.kernel.repo_key import from_repo_key
-    _n = pr_info.get("number") or 0
-    _url = (pr_info.get("url") or "").strip()
-    lines = [f"📮 PR #{_n} 待合入 · Issue #{issue_number}"]
-    lines.append(f"仓库: {from_repo_key(repo_key) or '—'}")
-    lines.append(f"分支: {(pr_info.get('head') or '—')} → {(pr_info.get('base') or '—')}")
-    lines.append(f"变更: {pr_info.get('files', 0)} 文件"
-                 f"（+{pr_info.get('additions', 0)} / -{pr_info.get('deletions', 0)}）")
-    if _url:
-        lines.append(f"PR 链接: {_url}")
-    _qa = (qa_summary or "").strip()
-    if _qa:
-        lines.append("")
-        lines.append(f"QA 结论：{_qa}")
-    lines.append("")
-    lines.append("QA 已通过，请到仓库完成人工合入。")
-    return "\n".join(lines)
-
-
-async def _run_pr_pending_merge_notify(ctx, api, user_id: int, conv_id: str, open_id: str,
-                                       pr_info: dict, qa_summary: str,
-                                       repo_key: str, issue_number: int, cfg: dict):
-    """PR 待合入通知（Issue #1211）：QA 通过且关联 PR open 待人工合入时主动触达。
-
-    与 _run_pending_review_notify 同规约：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM。
-    兜底：未配置 chat bot / 发送失败 → 任务会话仍写入「📮 PR #n 待合入」模板消息（add_message 路径）。
-    """
-    try:
-        if conv_id:
-            try:
-                _tpl = _build_pr_pending_merge_conv_message(pr_info, qa_summary, repo_key, issue_number)
-                add_message(conv_id, "agent", _tpl)
-                log.info(f"Issue #1211: PR pending-merge template written to conv={conv_id}")
-            except Exception as e:
-                log.warning(f"Issue #1211: PR pending-merge template write failed: {e}")
-
-        _im_notify_begin("pr_pending_merge", repo_key, issue_number, user_id, open_id, ctx)
-        if open_id and api and ctx:
-            _n = pr_info.get("number") or 0
-            notify_text = f"QA 已通过，PR #{_n} 待人工合入。"
-            _qa = (qa_summary or "").strip()
-            if _qa:
-                notify_text += f"\n\n{_qa}"
-            try:
-                await api.send_card_to_user(
-                    ctx, open_id, notify_text, title=_IM_NOTIFY_TITLES["pr_pending_merge"],
-                    template=_IM_NOTIFY_TEMPLATES["pr_pending_merge"],
-                    actions=_build_pr_pending_merge_actions(
-                        repo_key, issue_number, conv_id, (pr_info.get("url") or "").strip()),
-                    fields=_build_pr_pending_merge_fields(repo_key, issue_number, pr_info, qa_summary),
-                    note=_notify_note())
-                _im_notify_counter("sent_ok")
-            except Exception as e:
-                _im_notify_counter("sent_failed")
-                log.warning(f"Issue #1211: PR pending-merge feishu failed: {e}")
-        else:
-            _im_notify_skip("pr_pending_merge", issue_number, user_id, ctx, open_id)
-    except Exception as e:
-        log.warning(f"Issue #1211: _run_pr_pending_merge_notify error: {e}")
-
-
-def _fire_notify_coro(coro) -> None:
-    """通知协程 fire-and-forget 调度：有事件循环 → create_task（不阻塞端点）；
-    无（worker 线程/同步上下文）→ run_coroutine_threadsafe 投递回主 loop 执行。
-
-    直接 asyncio.run 会新建事件循环，而 IM 共享 aiohttp ClientSession 绑定主 loop
-    → 跨 loop 抛 "Timeout context manager should be used inside a task"（token
-    获取失败 → no token available → 卡片静默丢失）。与 chat.py
-    _dispatch_push_to_main_loop 同款修复：投递回 BotManager 保存的主 loop。
-    无主 loop（测试/启动异常）→ 兜底本线程 asyncio.run（同步可断言）。"""
-    try:
-        asyncio.get_running_loop().create_task(coro)
-    except RuntimeError:
-        from src import api as _api_pkg
-        bm = getattr(getattr(_api_pkg, "main", None), "bot_manager", None)
-        loop = getattr(bm, "loop", None)
-        if loop is not None and loop.is_running():
-            try:
-                fut = asyncio.run_coroutine_threadsafe(coro, loop)
-                fut.add_done_callback(
-                    lambda f: log.warning(f"[im-notify] background notify failed: {f.exception()}")
-                    if not f.cancelled() and f.exception() else None)
-                return
-            except Exception as e:
-                log.warning(f"[im-notify] notify dispatch to main loop failed: {e}")
-        try:
-            asyncio.run(coro)
-        except Exception as e:
-            log.warning(f"[im-notify] background notify run failed: {e}")
-
-
-def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
-    """按 issue_id（#N/N）读 issue.status（查询失败/无行 → ''）。"""
-    try:
-        _num = int(str(issue_id or "").lstrip("#"))
-        if not _num:
-            return ""
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
-                      (repo_key, _num))
-            row = c.fetchone()
-        return (row[0] if row else "") or ""
-    except Exception:
-        return ""
-
-
-def _schedule_pending_review_notify(repo_key: str, issue_number: int,
-                                    review_points: str, references: str = ""):
-    """缺口 2（Issue #1211）：解析 issue 归属用户通知目标 → 调度 _run_pending_review_notify。
-
-    复用显式 pending-review 端点同款链路（_resolve_issue_notify_targets + fire-and-forget），
-    best-effort：解析/调度失败仅日志。
-    """
-    try:
-        _num = int(issue_number or 0)
-        if not _num:
-            return
-        targets = _resolve_issue_notify_targets(repo_key, _num)
-        _fire_notify_coro(_run_pending_review_notify(
-            targets["ctx"], targets["api"], targets["user_id"], targets["conv_id"],
-            targets["open_id"], review_points or "请审核确认交付结果", references or "",
-            repo_key, _num, targets["cfg"]))
-    except Exception as e:
-        log.warning(f"[im-notify] schedule pending-review notify {repo_key}#{issue_number} failed: {e}")
-
-
-def _schedule_awaiting_notify(repo_key: str, issue_number: int, questions: str):
-    """Issue #2419：awaiting_input 状态变化通知调度（复用 #1211 目标解析 + fire-and-forget）。
-
-    与 _schedule_pending_review_notify 同链路：_resolve_issue_notify_targets（本人 chat bot
-    open_id / conv 兜底建 / cfg）→ _run_awaiting_notify（❓ 需求待澄清 orange 卡片 + 会话模板）。
-    best-effort：解析/调度失败仅日志。
-    """
-    try:
-        _num = int(issue_number or 0)
-        if not _num:
-            return
-        targets = _resolve_issue_notify_targets(repo_key, _num)
-        _fire_notify_coro(_run_awaiting_notify(
-            targets["ctx"], targets["api"], targets["user_id"], targets["conv_id"],
-            targets["open_id"], questions or "Agent 需要你补充信息。",
-            repo_key, _num, targets["cfg"]))
-    except Exception as e:
-        log.warning(f"[im-notify] schedule awaiting notify {repo_key}#{issue_number} failed: {e}")
-
-
-def maybe_notify_review_point_status(repo_key: str, issue_number: int, new_status: str,
-                                     text: str = "") -> None:
-    """Issue #2419 修复项 2：任务进入审核点状态（pending_review / awaiting_input）统一事件分发。
-
-    状态事件 → 飞书卡片的扩覆盖入口：调用方在确认「状态真实变更」后调用（幂等由各入口
-    UPDATE WHERE 排除当前状态保证，重复置入 0 行不触发——沿用 #1211 机制，防通知风暴）。
-    - new_status == "pending_review" → 🔎 需求待审核（red，review_points=text）
-    - new_status == "awaiting_input" → ❓ 需求待澄清（orange，questions=text）
-    其他状态 no-op。best-effort：失败仅日志，不阻断调用方主流程。
-    复用 #1211 卡片模板与 instance 路由（_resolve_issue_notify_targets → 本人 chat bot）。
-    """
-    try:
-        _num = int(issue_number or 0)
-        if not _num or new_status not in ("pending_review", "awaiting_input"):
-            return
-        if new_status == "pending_review":
-            _schedule_pending_review_notify(repo_key, _num, text or "请审核确认交付结果")
-        else:
-            _schedule_awaiting_notify(repo_key, _num, text or "Agent 需要你补充信息。")
-    except Exception as e:
-        log.warning(f"[im-notify] review-point dispatch {repo_key}#{issue_number}->{new_status} failed: {e}")
-
-
-def set_issue_stage_with_pending_review_notify(repo_key: str, issue_id: str, stage: str,
-                                               owner_agent: str, review_points: str = "",
-                                               references: str = "", **kwargs) -> None:
-    """缺口 2（Issue #1211）：set_issue_stage 调用点包装——stage 流转到 pending_review
-    且状态真实变更时，调度待审核通知（复用显式端点同款 _run_pending_review_notify）。
-
-    其余语义与 session_store.set_issue_stage 完全一致（**kwargs 透传 a2a_seq/assignee）。
-    设计决策（Spec）：不在 session_store 内统一 hook（避免反向依赖 im 层），由
-    a2a/webhook（webhook.py）与 flow/reset（events.py）调用点显式换用本包装。
-
-    「仅真实变更时」双重守卫：
-    - stage 之前不是 pending_review（重复置入不重复打扰）；
-    - issue.status 经 set_issue_stage 同步后为 pending_review（awaiting_input/completed 等
-      被同步排除保持原状的路径不通知）。
-    """
-    from src.api.session_store import set_issue_stage, get_issue_stage_name
-    try:
-        _prev_stage = (get_issue_stage_name(repo_key, issue_id) or "")
-    except Exception:
-        _prev_stage = ""
-    _status_before = _issue_status_by_tag(repo_key, issue_id)
-    set_issue_stage(repo_key, issue_id, stage, owner_agent, **kwargs)
-    try:
-        if stage != "pending_review" or _prev_stage == "pending_review":
-            return
-        _status_after = _issue_status_by_tag(repo_key, issue_id)
-        if _status_after == "pending_review" and _status_before != "pending_review":
-            _num = int(str(issue_id or "").lstrip("#") or 0)
-            if _num:
-                log.info(f"[im-notify] stage→pending_review real change {repo_key}#{_num}, "
-                         f"schedule review notify")
-                _schedule_pending_review_notify(repo_key, _num, review_points, references)
-    except Exception as e:
-        log.warning(f"[im-notify] pending-review stage notify hook {repo_key}/{issue_id} failed: {e}")
-
-
-def _resolve_issue_notify_targets(repo_key: str, issue_number: int) -> dict:
-    """issue 归属用户的通知目标解析（复用 pending-review 显式端点同款链路）。
-
-    issue 行（user_id/assignee/title/conversation_id）→ conv 兜底建/复用 →
-    open_id（user_id 优先，assignee 兜底）→ 本人 chat bot ctx/api → cfg。
-    任一步失败仅日志，字段保持默认空值（runner 走 skip 可观测路径）。
-    """
-    out = {"user_id": 0, "assignee": "", "title": "", "conv_id": "", "open_id": "",
-           "ctx": None, "api": None, "cfg": {}}
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT user_id, assignee, title, conversation_id FROM issue "
-                      "WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
-            row = c.fetchone()
-        if not row:
-            return out
-        out["user_id"] = row[0] or 0
-        out["assignee"] = row[1] or ""
-        out["title"] = row[2] or ""
-        out["conv_id"] = row[3] or ""
-        if out["user_id"] > 0 and not out["conv_id"]:
-            conv_id = _ensure_task_conversation(out["user_id"], repo_key, issue_number,
-                                                out["title"], "", write_context_on_reuse=False)
-            if conv_id:
-                out["conv_id"] = conv_id
-                try:
-                    with db_lock:
-                        c = db.cursor()
-                        c.execute("UPDATE issue SET conversation_id=? WHERE repo_key=? AND issue_number=?",
-                                  (conv_id, repo_key, issue_number))
-                        db.commit()
-                except Exception:
-                    pass
-        out["open_id"] = (_get_feishu_open_id_by_user_id(out["user_id"])
-                          if out["user_id"] else "") or _get_feishu_open_id(out["assignee"], repo_key)
-        try:
-            from src.api import main as api_main
-            bm = api_main.bot_manager
-            if bm:
-                out["ctx"] = _resolve_user_chat_bot(bm, out["user_id"])
-                out["api"] = bm.api
-        except Exception:
-            pass
-        if out["user_id"]:
-            try:
-                out["cfg"] = get_chat_config(out["user_id"]) or {}
-            except Exception:
-                out["cfg"] = {}
-    except Exception as e:
-        log.warning(f"[im-notify] resolve targets {repo_key}#{issue_number} failed: {e}")
-    return out
-
-
-async def _pr_pending_merge_notify_task(repo_key: str, issue_number: int,
-                                        qa_summary: str, pr_number_hint: int):
-    """async 包装：VCS 发现挪出事件循环（端点路径不阻塞 loop）。"""
-    await asyncio.to_thread(maybe_notify_prs_pending_merge, repo_key, issue_number,
-                            qa_summary, pr_number_hint)
-
-
-def maybe_notify_prs_pending_merge(repo_key: str, issue_number: int,
-                                   qa_summary: str = "", pr_number_hint: int = 0) -> int:
-    """Issue #1211 挂钩点：QA 通过/自动结单后检测关联 open PR → 调度「📮 有 PR 待合入」通知。
-
-    - pr_number_hint>0（review-pass 端点显式透传）→ 直接取 PR 详情，state open 才通知；
-      =0 → 扫描仓库 open PR 列表按关联匹配（GitCode issues 原生 / inner_issue_nums / body·title #N）。
-    - (repo_key, pr_number) 进程级去重：同 PR 复审/双路径不重复（skipped_duplicate 计数）。
-    - 无关联 open PR → skipped_no_open_pr；无 bot token → skipped_no_client。
-    - 全链 best-effort：任一步失败仅日志，不影响调用方主流程。返回本次调度通知的 PR 数。
-    """
-    scheduled = 0
-    try:
-        from src.kernel.repo_key import to_repo_key, parse_repo_key
-        repo_key = to_repo_key(repo_key)
-        _num = int(issue_number or 0)
-        if not _num:
-            return 0
-        client = _pr_vcs_client(repo_key)
-        if client is None:
-            _im_notify_counter("skipped_no_client")
-            return 0
-        provider, owner, repo = parse_repo_key(repo_key)
-        candidates = []
-        if pr_number_hint:
-            try:
-                detail = client.get_pr(int(pr_number_hint))
-            except Exception as e:
-                log.warning(f"[im-notify] get pr #{pr_number_hint} error: {e}")
-                detail = {}
-            if isinstance(detail, dict) and not detail.get("error") \
-                    and str(detail.get("state") or "").lower() in ("open", "opened"):
-                candidates = [detail]
-            else:
-                log.info(f"[im-notify] pr pending-merge hint #{pr_number_hint} not open, skip")
-        else:
-            candidates = _find_open_prs_for_issue(client, _num)
-        if not candidates:
-            _im_notify_counter("skipped_no_open_pr")
-            return 0
-        _qa = (qa_summary or "").strip()[:500]
-        targets = _resolve_issue_notify_targets(repo_key, _num)
-        for pr in candidates:
-            pr_info = _pr_info_from(pr, provider, owner, repo)
-            if not pr_info["number"]:
-                continue
-            if _pr_pending_merge_dedup_mark(repo_key, pr_info["number"]):
-                _im_notify_counter("skipped_duplicate")
-                log.info(f"[im-notify] pr pending-merge duplicate skip "
-                         f"repo={repo_key} pr=#{pr_info['number']}")
-                continue
-            pr_info.update(_pr_change_stats(client, pr_info["number"]))
-            _fire_notify_coro(_run_pr_pending_merge_notify(
-                targets["ctx"], targets["api"], targets["user_id"], targets["conv_id"],
-                targets["open_id"], pr_info, _qa, repo_key, _num, targets["cfg"]))
-            scheduled += 1
-        return scheduled
-    except Exception as e:
-        log.warning(f"[im-notify] maybe_notify_prs_pending_merge {repo_key}#{issue_number} error: {e}")
-        return scheduled
-
-
-def _resolve_user_chat_bot(bm, user_id: int):
-    """按用户 chat_agent_session.im_app_id 取其本人 chat bot（open_id 为 app 级，须用本人 bot 发送）。
-
-    用户未配置本人 chat bot → 返回 None（**不通知**，不回落其它 bot，避免用他人 app 发送静默失败）。
-    可观测（cluster-im-lease-stability-design.md §3.1）：区分 no_bm / no_session_row /
-    bot_not_in_memory（sticky-lease 场景）→ 让"未收到通知"有日志可查。
-    """
-    if not bm:
-        log.info(f"[im-notify] resolve user={user_id} reason=no_bm")
-        return None
-    try:
-        bots = bm.get_all_bots()
-        with db_lock:
-            c = db.cursor()
-            row = c.execute(
-                "SELECT im_app_id FROM chat_agent_session WHERE user_id=? AND im_app_id!='' LIMIT 1",
-                (user_id,)).fetchone()
-        if not row or not row[0]:
-            log.warning(f"[im-notify] resolve user={user_id} reason=no_session_row")
-            return None
-        bot = bots.get(row[0])
-        if bot:
-            log.info(f"[im-notify] resolve user={user_id} bot={row[0]} ok")
-        else:
-            log.warning(f"[im-notify] resolve user={user_id} bot={row[0]} reason=bot_not_in_memory hint=sticky-lease")
-        return bot
-    except Exception as e:
-        log.warning(f"[im-notify] resolve user={user_id} reason=bot_error err={e}")
-        return None
-
-
-
 def _build_pr_pending_merge_fields(repo_key: str, issue_number: int, pr_info: dict,
                                    qa_summary: str) -> list:
     """PR 待合入通知卡字段：基础三件套（仓库/Issue/标题）+ PR 链接/分支/增删行数/QA 结论。"""
@@ -2906,6 +2744,7 @@ def maybe_notify_prs_pending_merge(repo_key: str, issue_number: int,
     except Exception as e:
         log.warning(f"[im-notify] maybe_notify_prs_pending_merge {repo_key}#{issue_number} error: {e}")
         return scheduled
+
 
 
 def _resolve_issue_notify_targets(repo_key: str, issue_number: int) -> dict:
@@ -3006,12 +2845,16 @@ class TaskStatusBody(BaseModel):
     status: str = ""
 
 _TASK_STATUS_FLOWS = {
-    "active": ("processing", "awaiting_input", "pending_review", "cancelled"),
-    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active"),
+    "active": ("processing", "awaiting_input", "pending_review", "cancelled", FAILED_ISSUE_STATUS),
+    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active", FAILED_ISSUE_STATUS),
     "awaiting_input": ("processing", "pending_review", "cancelled"),
     "pending_review": ("processing", "completed", "cancelled"),
     "completed": ("pending_review",),
     "cancelled": ("active",),
+    # Issue #4238：failed 为可恢复终态，允许回到 processing（重派/恢复）、cancelled（人工取消）
+    # 或 pending_review（迟到审核点结算）；禁止直接 completed（confirm-done/admin-confirm-done
+    # 另有 400 拦截）。
+    FAILED_ISSUE_STATUS: ("processing", "cancelled", "pending_review"),
 }
 
 class TaskConfirmBody(BaseModel):
@@ -3635,20 +3478,411 @@ def _backfill_release_subissue_result(repo_key: str, issue_number: int,
         log.warning(f"_backfill_release_subissue_result write failed: {_e}")
         return False
 
+# ===== Issue #3349：建单查重与上游超时策略 =====
+# 背景：建单端点 `POST /api/issues/{owner}/{repo}` 是 async 路由，但查重曾逐页翻页
+# （state=open&per_page=50，上限 1000 页）。open issue 越多查重越慢，单个建单请求在
+# await 点之间独占事件循环，并发建单互相排队 → 超过网关 upstream timeout → 502。修法：
+#   ① 查重改查平台库（本地 `issue` 台账，索引定位，成本与 open issue 数无关）；
+#   ② 台账不可判定时才降级 VCS 探针，且**固定页数上限 + 显式单页超时**；
+#   ③ 所有 VCS 出站一律 `asyncio.to_thread`，不允许在 async 路由内同步阻塞。
+# Issue #3349 数值来源（B2 五源闸门，2026-11-24 架构守护条件 1 整改）：
+# 本组常量的**可判定约束**（本项目已有记录）：
+#   - CREATE_UPSTREAM_TIMEOUT 必须显著小于网关 upstream timeout：nginx
+#     `proxy_read_timeout 300s`（deploy/nginx-grape.conf:156/176/211），25s 留 12 倍余量；
+#   - 层级序 DEDUP(8) < HTTP(15) < UPSTREAM(25)：探针/单请求超时逐级放大，
+#     保证查重探针先于建单 socket 超时、socket 超时先于请求级放弃，超时分层可判别；
+#   - RECONCILE(5) + grace(5) < HTTP(15)：对账探针整体必须在建单 socket 超时内完成。
+# 具体取值（8/15/25/5）的**上游延迟实测（建单/查重 P95/P99）尚未进行**，
+# 已按「不成立则登记待决策」口径登记：docs/issue-3349/task.md「待决策数值」节，
+# 实测后以 P99×3 为初值复核本组取值。
+DEDUP_UPSTREAM_TIMEOUT = 8          # 查重探针单页超时（秒）；来源：层级序推导，待上游 P99 实测复核
+DEDUP_FALLBACK_MAX_PAGES = 3       # 台账不可用时的降级扫描页数上限（成本有界：3×50=150 条）
+DEDUP_FALLBACK_PAGE_SIZE = 50      # 与存量 GitCode 查重页大小一致（既有行为，spec §3）
+CREATE_HTTP_TIMEOUT = 15           # 建单 POST socket 超时（秒）；来源：层级序推导，待上游 P99 实测复核
+CREATE_UPSTREAM_TIMEOUT = 25       # 建单请求级放弃阈值（秒）；上界约束=网关 300s（nginx conf）
+CREATE_RECONCILE_TIMEOUT = 5       # 建单超时后的对账探针超时（秒）；来源：层级序推导
+RECONCILE_ABANDON_GRACE = 5         # 对账探针请求级放弃的额外宽限（秒）：wait_for 上限 = 探针超时 + 本宽限，
+#                                   # 使 socket 超时先于放弃阈值触发、超时分支按探针失败而非放弃判别
+
+
+def _dedup_repo_key(owner: str, repo: str, provider: str = "gitcode") -> str:
+    """(owner, repo, provider) → 统一 repo_key（`provider:owner/repo`）。"""
+    from src.kernel.repo_key import to_repo_key
+    return to_repo_key(f"{owner}/{repo}", provider or "gitcode")
+
+
+_OPEN_ISSUE_LEDGER_SQL = (
+    "SELECT issue_number FROM issue "
+    "WHERE repo_key=? AND {title_match} AND vcs_exists=1 "
+    "  AND NOT (status='completed' AND completed_reason='issue_closed') "
+    "ORDER BY id DESC LIMIT 1"
+)
+
+
+def _find_open_issue_by_title_ledger(owner: str, repo: str, title: str,
+                                     provider: str = "gitcode") -> tuple[bool, int | None]:
+    """平台库（本地 `issue` 台账）幂等查重 —— Issue #3349 主路径。
+
+    台账行由两条链路写入：建单成功后的 `ensure_issue_task`、以及 webhook 回流建档，
+    因此「同仓同名 open Issue」在平台侧有完整记录，无需向 VCS 翻页。
+
+    查询分两步：① `repo_key + title` 精确命中（`idx_issue_repo_title` 索引定位，
+    成本与仓内 issue 数无关）；② 未命中再退回同仓 `TRIM(title)` 比对（兼容历史行
+    标题两端带空白，仓库级索引仍然生效）。
+
+    Returns:
+        (authoritative, issue_number)：
+        - ``(True, n)``   台账命中同名 open Issue → 直接复用该单号；
+        - ``(True, None)``该仓库已有台账，确认无同名 open Issue（台账权威，无需打 VCS）；
+        - ``(False, None)``该仓库无台账行或查询异常 → 调用方降级 VCS 探针。
+    """
+    repo_key = _dedup_repo_key(owner, repo, provider)
+    norm_title = (title or "").strip()
+    if not repo_key or not norm_title:
+        return False, None
+    try:
+        with db_lock:
+            c = db.cursor()
+            # 「open」口径：VCS 侧未确认删除，且不是「已关闭」终态
+            # （issue_closed 回流会把 status 置 completed + completed_reason='issue_closed'，
+            #  关闭后同名重开仍应放行，见 Issue #343/#3349 口径一致性）。
+            row = c.execute(
+                _OPEN_ISSUE_LEDGER_SQL.format(title_match="title=?"),
+                (repo_key, norm_title)).fetchone()
+            if not row:
+                row = c.execute(
+                    _OPEN_ISSUE_LEDGER_SQL.format(title_match="TRIM(title)=?"),
+                    (repo_key, norm_title)).fetchone()
+            if row and row[0]:
+                return True, int(row[0])
+            has_any = c.execute("SELECT 1 FROM issue WHERE repo_key=? LIMIT 1",
+                                (repo_key,)).fetchone()
+        return (bool(has_any), None)
+    except Exception as e:
+        log.warning(f"dedup ledger query failed (degrade to VCS probe): repo={repo_key}: {e}")
+        return False, None
+
+
+def _find_open_issue_by_title_vcs(api_token: str, owner: str, repo: str, title: str,
+                                   provider: str = "gitcode",
+                                   max_pages: int = DEDUP_FALLBACK_MAX_PAGES,
+                                   timeout: int = DEDUP_UPSTREAM_TIMEOUT,
+                                   exclude_number=None) -> int | None:
+    """VCS 有界查重探针（平台库不可用时的降级路径，Issue #3349）。
+
+    与存量全量翻页的差别：**不再翻到末页**——页数上限固定，单页显式超时，成本与
+    open issue 总数解耦。策略本体仍在 VcsApiClient.find_open_issue_by_title
+    （D36/S56 端口-适配器，GitHub 走 Search API 单请求精确匹配，其余平台按卡
+    方言分页/状态取值），这里只承载 #3349 的有界参数。
+
+    Issue #4450：`exclude_number` 透传给适配器（降级建单后的后台补查重钩子），
+    用于查找「同名 open Issue 中 number != exclude_number 的另一单」。
+
+    Raises:
+        RuntimeError: 查重失败（凭据失效/网络不可达/上游异常）——保持 Issue #343
+            「查重失败不放行」语义，避免静默重复建单。
+    """
+    from src.domains.runtime.vcs.api_client import create_client
+    _rk = f"{provider}:{owner}/{repo}"   # 恒带前缀：client 按 provider 选卡/策略
+    _client = create_client(_rk, api_token)
+    return _client.find_open_issue_by_title(title, max_pages=max(1, int(max_pages)),
+                                            timeout=timeout,
+                                            exclude_number=exclude_number)
+
+
 def _find_open_issue_by_title(api_token: str, owner: str, repo: str, title: str,
-                             provider: str = "gitcode") -> int | None:
+                             provider: str = "gitcode",
+                             use_ledger: bool = True,
+                             max_pages: int = DEDUP_FALLBACK_MAX_PAGES,
+                             timeout: int = DEDUP_UPSTREAM_TIMEOUT) -> int | None:
     """幂等查找：同仓库已存在同名 open Issue → 返回其 number（避免重复建 issue）。
 
     D36/S56：策略下沉 VcsApiClient.find_open_issue_by_title（端口-适配器形态，
     调用方零平台分支）——github Search API vs 分页遍历、分页终止、
     {data:[]}/list 响应形态、token 失效抛 RuntimeError（#343/#344 契约）
     全部在适配器内部实现并由 S55/S56 用例锁死。
+    Issue #3349：主路径改查平台库（本地 `issue` 台账，`(repo_key,title)` 索引
+    定位），台账无法判定时才降级到**有界** VCS 探针（固定页数 + 显式单页超时，
+    经适配器端口参数承载），使查重成本与 open issue 数解耦；调用方须用
+    `asyncio.to_thread` 卸载，禁止在 async 路由内直接同步调用。
+
     返回 issue number（找到）或 None（真没找到）。token 失效时抛 RuntimeError。
     """
-    from src.domains.runtime.vcs.api_client import create_client
-    _rk = f"{provider}:{owner}/{repo}"   # 恒带前缀：client 按 provider 选卡/策略
-    _client = create_client(_rk, api_token)
-    return _client.find_open_issue_by_title(title)
+    if use_ledger:
+        authoritative, num = _find_open_issue_by_title_ledger(owner, repo, title, provider=provider)
+        if num is not None:
+            return num
+        if authoritative:
+            return None
+    return _find_open_issue_by_title_vcs(api_token, owner, repo, title,
+                                          provider=provider, max_pages=max_pages,
+                                          timeout=timeout)
+
+
+# ===== Issue #4450：建单前置查重失败的语义分流 / 降级 / 后台补查重 =====
+# 背景：查重异常只判 401，其余（403/429/超时/上游 5xx）一律折叠 502 并把上游
+# 原文回吐给调用方——GitCode 的「凭据无权/非成员」恰好用 403 表达，最常见的
+# 凭据失效永远进不了 401 分支；查重是读、建单是写，读失败即禁止写也无降级。
+# 以下 helpers 与 create_task_via_issue / create_standard_task 两处共用同一口径。
+
+# 429 响应头的重试提示（秒）：上游未给 Retry-After 时的兜底建议值
+DEDUP_RATE_LIMIT_RETRY_AFTER = 30
+
+
+def _dedup_upstream_status(exc: Exception) -> int:
+    """查重异常 → 上游 HTTP 状态码（无码返回 0）。
+
+    复用 token_error.extract_http_status_from_exc（`(NNN)` 括号形态，#343 契约，
+    api_client._dedup_error_text 保证错误文本携带该形态），再按 `HTTP NNN` 形态
+    兜底——对齐 `_vcs_error_map.upstream_status_code` 的双正则口径，但不直接
+    import mgmt 路由模块（runtime 域跨域走 mgmt.public 公共面，避免分层违规）。
+    """
+    from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+    _code = extract_http_status_from_exc(exc)
+    if _code:
+        return int(_code)
+    import re as _re
+    _m = _re.search(r"HTTP (\d{3})", str(exc))
+    return int(_m.group(1)) if _m else 0
+
+
+def _dedup_is_degradable(upstream_code: int) -> bool:
+    """无码（超时/网络）或上游 5xx → 可降级建单（Issue #4450 Spec-3）。
+
+    这些失败不指向「凭据/权限/参数」等确定性错误，重试也无解；查重是读、
+    建单是写，读路径抖动不应硬阻断写入口——降级建单（dedup_skipped=true）
+    + 后台补查重兜底重复风险。
+    """
+    return upstream_code == 0 or 500 <= upstream_code < 600
+
+
+def _dedup_skip_reason_for(upstream_code: int) -> str:
+    """降级原因（响应 dedup_skip_reason 字段 + 日志）：upstream_unavailable / upstream_5xx。"""
+    return "upstream_5xx" if 500 <= int(upstream_code or 0) < 600 else "upstream_unavailable"
+
+
+# Issue #4450：查重失败的确定性错误（非降级类）→ 语义化 HTTPException 的单点构造，
+# 主分流分支与退避重试失败共用同一口径（防两处 detail 漂移）。
+def _dedup_hard_error_for(upstream_code: int, *, using_user_token: bool,
+                          trace_id: str, idempotency_key: str,
+                          provider: str = "") -> HTTPException:
+    """401/403/429/404/其它 4xx → 对应语义错误；调用方 `raise` 即可。
+
+    用户 token 401 在此不走刷新链（本 helper 只服务「退避重试后仍失败」的兜底——
+    已失败两次，直接给重新登录引导），首次用户 401 的刷新重试在主分支内联维护。
+    """
+    from src.domains.runtime.vcs.token_error import (BOT_TOKEN_INVALID_MSG,
+                                                     GITCODE_USER_TOKEN_INVALID_MSG)
+    if upstream_code == 401:
+        if using_user_token:
+            # 评审 B-1：401 重授权出口必须带 provider 并按平台给文案，
+            # 否则前端把未知平台归一为 gitcode（GitHub 用户被导向 GitCode 授权页）。
+            from src.api.oauth_token import reauth_required_detail
+            from src.domains.runtime.vcs.token_error import user_token_invalid_msg
+            _detail = reauth_required_detail(provider)
+            _detail["message"] = f"查重失败，{user_token_invalid_msg(provider)}"
+            _detail["trace_id"] = trace_id
+            _detail["idempotency_key"] = idempotency_key
+            return HTTPException(status_code=401, detail=_detail)
+        return HTTPException(status_code=401, detail={
+            "code": 401,
+            "error_code": "TOKEN_REJECTED_UPSTREAM",
+            "message": f"查重失败，{BOT_TOKEN_INVALID_MSG}",
+            "trace_id": trace_id,
+            "idempotency_key": idempotency_key})
+    if upstream_code == 403:
+        return HTTPException(status_code=403, detail={
+            "code": 403,
+            "error_code": "TOKEN_PERMISSION_INSUFFICIENT",
+            "message": "查重失败：Token 权限不足或非成员（上游 403），"
+                       "请检查仓库凭据权限或改用有权限的 Token 后重试",
+            "trace_id": trace_id,
+            "idempotency_key": idempotency_key})
+    if upstream_code == 429:
+        return HTTPException(
+            status_code=429,
+            detail={"code": 429,
+                    "error_code": "UPSTREAM_RATE_LIMITED",
+                    "message": "查重失败：上游限流（429），请稍后重试",
+                    "retryable": True,
+                    "trace_id": trace_id,
+                    "idempotency_key": idempotency_key},
+            headers={"Retry-After": str(DEDUP_RATE_LIMIT_RETRY_AFTER)})
+    if upstream_code == 404:
+        return HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": "查重失败：仓库不存在或无权访问（上游 404）",
+            "trace_id": trace_id,
+            "idempotency_key": idempotency_key})
+    # 其它 4xx：不猜归因，保留 502 网关语义，但不回吐上游原文（#4450 防泄露）
+    return HTTPException(status_code=502, detail={
+        "code": 502,
+        "message": f"查重失败：上游返回异常（HTTP {upstream_code}），请稍后重试",
+        "trace_id": trace_id,
+        "idempotency_key": idempotency_key})
+
+
+def _dedup_retry_backoff_sec() -> float:
+    """降级前的退避重试间隔（秒）；env DEDUP_RETRY_BACKOFF_SEC，非法/负数回退 1.0。
+
+    ≤0 表示关闭重试、探针失败即降级（上游已确认瘫了时省一次无谓等待）。
+    """
+    try:
+        _v = float(os.environ.get("DEDUP_RETRY_BACKOFF_SEC", "1.0"))
+    except (TypeError, ValueError):
+        return 1.0
+    return _v if _v > 0 else 0.0
+
+
+def _dedup_recheck_delay_sec() -> float:
+    """降级建单后的后台补查重延迟（秒）；env DEDUP_RECHECK_DELAY_SEC，缺省 30。
+
+    给上游恢复 + webhook 回流留窗口，避免补查重撞上同一波抖动。
+    """
+    try:
+        _v = float(os.environ.get("DEDUP_RECHECK_DELAY_SEC", "30"))
+    except (TypeError, ValueError):
+        return 30.0
+    return _v if _v >= 0 else 30.0
+
+
+def _observe_dedup_fail(upstream_code: int) -> str:
+    """建单查重失败计数（grape_issue_create_dedup_failed_total{code}，Issue #4450 Spec-4）。
+
+    收集器未安装（worker 包无 prometheus_client）/导入失败时 no-op，
+    不影响建单主流程；返回归一后的 code 标签供测试断言。
+    """
+    try:
+        from src.kernel.issue_create_metrics import observe_dedup_failed
+        return observe_dedup_failed(upstream_code)
+    except Exception:  # pragma: no cover - 指标是旁路，绝不阻断建单
+        return ""
+
+
+def _close_duplicate_issue_and_linkback(api_token: str, provider: str, owner: str,
+                                         repo: str, dup_num, orig_num,
+                                         title: str, trace_id: str = "") -> dict:
+    """补查重确认重复 → 自动关闭新建单并在其上回链原单（同步核心，线程卸载执行）。
+
+    关单与回链各自独立容错：关单失败时仍尝试回链（至少留痕指路），
+    两者结果都带回给调用方记日志。响应/评论文案不含上游原文与内部 URL。
+    """
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    _client = VcsApiClient(provider, api_token, owner, repo)
+    out = {"closed": False, "commented": False}
+    try:
+        _close = _client.close_issue(dup_num)
+        out["closed"] = bool(isinstance(_close, dict) and "error" not in _close)
+    except Exception as _e:
+        log.warning(f"dedup recheck: close duplicate issue #{dup_num} failed: {_e}")
+    try:
+        _body = (f"重复建单自动关闭：查重降级建单后的后台补查重确认，本单与已存在的 "
+                 f"Issue #{orig_num}（{title.strip()[:80]}）标题重复。"
+                 f"请前往原单 #{orig_num} 继续跟进，本单将被关闭。"
+                 + (f"（trace_id: {trace_id}）" if trace_id else ""))
+        _cm = _client.post_issue_comment(dup_num, _body)
+        out["commented"] = bool(isinstance(_cm, dict) and "error" not in _cm)
+    except Exception as _e:
+        log.warning(f"dedup recheck: linkback comment on #{dup_num} failed: {_e}")
+    return out
+
+
+def _post_create_dedup_recheck_once(api_token: str, provider: str, owner: str,
+                                     repo: str, title: str, created_num,
+                                     trace_id: str = "") -> dict:
+    """降级建单后的补查重（同步核心，调用方须卸载到工作线程执行，Issue #4450 Spec-3）。
+
+    探测「同名 open Issue 中 number != 本次新建号」的另一单（台账与标题缓存
+    都已被新建单污染/遮蔽，必须走 exclude VCS 探针）：
+    - 探测失败：status=recheck_failed（不重试，后续 webhook/人工建单重试兜底）；
+    - 未命中：status=no_duplicate（降级未引入重复，无动作）；
+    - 命中：status=duplicate_closed → 自动关单 + 回链原单。
+    """
+    try:
+        _other = _find_open_issue_by_title_vcs(api_token, owner, repo, title,
+                                               provider=provider,
+                                               exclude_number=created_num)
+    except RuntimeError as _e:
+        _code = _dedup_upstream_status(_e)
+        _observe_dedup_fail(_code)
+        log.warning(f"create_task: dedup recheck failed (repo={owner}/{repo}, "
+                    f"upstream_status={_code or 'nocode'}): {_e}")
+        return {"status": "recheck_failed", "created_number": created_num}
+    if _other is None:
+        log.info(f"create_task: dedup recheck found no duplicate (repo={owner}/{repo} "
+                 f"issue=#{created_num}) — degraded create stands")
+        return {"status": "no_duplicate", "created_number": created_num}
+    _act = _close_duplicate_issue_and_linkback(api_token, provider, owner, repo,
+                                               created_num, _other, title,
+                                               trace_id=trace_id)
+    log.warning(f"create_task: dedup recheck confirmed duplicate — auto-closed #{created_num} "
+                f"(linkback to #{_other}, closed={_act['closed']}, commented={_act['commented']}) "
+                f"repo={owner}/{repo}")
+    return {"status": "duplicate_closed", "created_number": created_num,
+            "original_number": _other, **_act}
+
+
+async def _post_create_dedup_recheck(api_token: str, provider: str, owner: str,
+                                      rname: str, title: str, created_num,
+                                      trace_id: str = "", delay: float | None = None) -> dict:
+    """async 路径补查重包装：延迟 → 线程卸载执行同步核心（#3349 卸载纪律）。"""
+    _delay = _dedup_recheck_delay_sec() if delay is None else float(delay)
+    if _delay > 0:
+        await asyncio.sleep(_delay)
+    return await asyncio.to_thread(
+        _post_create_dedup_recheck_once, api_token, provider, owner, rname,
+        title, created_num, trace_id)
+
+
+# 与 _knowledge_warm_tasks 同款任务集合：持有引用防 GC，完成即摘除
+_dedup_recheck_tasks: set = set()
+
+
+def _schedule_post_create_dedup_recheck(api_token: str, provider: str, owner: str,
+                                        rname: str, title: str, created_num,
+                                        trace_id: str = "") -> None:
+    """调度后台补查重（async 上下文，create_task_via_issue 降级建单后调用）。
+
+    调度失败（无事件循环等）只告警不抛——补查重是兜底保障，
+    不能反过来阻断已成功的建单响应。
+    """
+    try:
+        _t = asyncio.ensure_future(_post_create_dedup_recheck(
+            api_token, provider, owner, rname, title, created_num, trace_id=trace_id))
+        _dedup_recheck_tasks.add(_t)
+        _t.add_done_callback(_dedup_recheck_tasks.discard)
+    except Exception as _e:  # pragma: no cover - 调度兜底
+        log.warning(f"create_task: schedule dedup recheck failed (repo={owner}/{rname}): {_e}")
+
+
+def _post_create_dedup_recheck_sync(api_token: str, provider: str, owner: str,
+                                    rname: str, title: str, created_num,
+                                    trace_id: str = "", delay: float | None = None) -> dict:
+    """同步路径补查重包装（onboarding create_standard_task 等无事件循环上下文）。"""
+    import time as _time
+    _delay = _dedup_recheck_delay_sec() if delay is None else float(delay)
+    if _delay > 0:
+        _time.sleep(_delay)
+    return _post_create_dedup_recheck_once(api_token, provider, owner, rname,
+                                           title, created_num, trace_id)
+
+
+def _schedule_post_create_dedup_recheck_thread(api_token: str, provider: str, owner: str,
+                                               rname: str, title: str, created_num,
+                                               trace_id: str = "") -> None:
+    """调度后台补查重（同步上下文，守护线程；与 async 版同一核心/同一延迟口径）。"""
+    try:
+        import threading as _threading
+        _t = _threading.Thread(
+            target=_post_create_dedup_recheck_sync,
+            args=(api_token, provider, owner, rname, title, created_num),
+            kwargs={"trace_id": trace_id},
+            daemon=True,
+            name=f"dedup-recheck-{owner}-{rname}-{created_num}")
+        _t.start()
+    except Exception as _e:  # pragma: no cover - 调度兜底
+        log.warning(f"create_standard_task: schedule dedup recheck failed "
+                    f"(repo={owner}/{rname}): {_e}")
 
 
 def _gitcode_assignee_member_check(api_token: str, owner: str, repo: str, username: str) -> str:
@@ -3785,11 +4019,41 @@ def create_standard_task(repo_key: str, title: str, description: str,
     if not assignee:
         assignee = owner or ""
     # Issue #344: 查重失败时返回明确错误，不抛异常中断 onboarding 流程
+    # Issue #4450: 与 create_task_via_issue 同口径分流——401 才是 Bot Token 失效；
+    # 403 = Token 权限不足/非成员（不再误报「Bot Token 可能失效」）；429 = 上游限流；
+    # 无码/5xx = 上游不可用 → 降级建单（dedup_skipped）+ 后台补查重，不硬阻断。
+    _dedup_skipped = False
+    _dedup_skip_reason = ""
     try:
         issue_num = _find_open_issue_by_title(bot_token, owner, rname, title.strip(),
                                               provider=_provider)
     except RuntimeError as e:
-        return {"ok": False, "code": 502, "message": f"查重失败，Bot Token 可能失效: {str(e)[:200]}"}
+        _dedup_code = _dedup_upstream_status(e)
+        _observe_dedup_fail(_dedup_code)
+        # 防泄露（#383/#395/#4169）：上游原文只落服务端日志
+        log.warning(f"create_standard_task: dedup probe failed (repo={repo_key}, "
+                    f"upstream_status={_dedup_code or 'nocode'}): {e}")
+        from src.domains.runtime.vcs.token_error import is_auth_error_exc, BOT_TOKEN_INVALID_MSG
+        if is_auth_error_exc(e):
+            return {"ok": False, "code": 401, "message": f"查重失败，{BOT_TOKEN_INVALID_MSG}"}
+        if _dedup_code == 403:
+            return {"ok": False, "code": 403,
+                    "message": "查重失败：Token 权限不足或非成员（上游 403），"
+                               "请检查仓库 Bot Token 权限"}
+        if _dedup_code == 429:
+            return {"ok": False, "code": 429, "retryable": True,
+                    "message": "查重失败：上游限流（429），请稍后重试"}
+        if not _dedup_is_degradable(_dedup_code):
+            # 其它 4xx：不猜归因，保留 502 网关语义但不回吐上游原文
+            return {"ok": False, "code": 502,
+                    "message": f"查重失败：上游返回异常（HTTP {_dedup_code}），请稍后重试"}
+        # 无码/5xx → 降级建单：查重是读、建单是写，上游抖动不硬阻断 onboarding
+        _dedup_skipped = True
+        _dedup_skip_reason = _dedup_skip_reason_for(_dedup_code)
+        issue_num = None
+        log.warning(f"create_standard_task: dedup degraded (dedup_skipped=true, "
+                    f"reason={_dedup_skip_reason}) repo={repo_key} — proceed to create, "
+                    f"background recheck scheduled")
     created = False
     if issue_num is not None:
         # 已有同标题 open Issue → 直接建档（幂等：不再重复创建 Issue）
@@ -3824,27 +4088,24 @@ def create_standard_task(repo_key: str, title: str, description: str,
             remember_open_issue_title(_provider, owner, rname, title.strip(), issue_num)
         except Exception:
             pass
+    # Issue #4450：查重降级建单 → 后台补查重（确认重复 → 自动关单 + 回链原单）
+    if _dedup_skipped and created:
+        _schedule_post_create_dedup_recheck_thread(bot_token, _provider, owner, rname,
+                                                   title.strip(), issue_num)
     task_id = ensure_issue_task(repo_key, issue_num, title.strip(), description or "",
                                 assignee=assignee, event_type="onboarding")
     if not task_id:
         return {"ok": False, "code": 500, "message": "任务建档失败"}
     # task_id 语义 = 需求卡片 issue.id（issues_center P2：主字段 issue_id，兼容保留 task_id）
-    return {"ok": True, "issue_id": task_id, "task_id": task_id,
+    _out = {"ok": True, "issue_id": task_id, "task_id": task_id,
             "issue_number": issue_num, "created": created,
             "message": "任务已创建（Issue 已同步）" if created else "任务已创建（复用已有 Issue）"}
-
-def _refresh_user_gitcode_token(user: dict) -> str:
-    """用户自己的 GitCode token 401 时主动刷新一次（带锁，防并发）。
-
-    返回刷新后的新 token；无 refresh_token / 刷新失败返回空串（不抛异常，
-    由调用方决定最后提示「重新绑定/登录 GitCode」）。
-    """
-    try:
-        from src.api.deps import try_refresh_gitcode_token
-        return try_refresh_gitcode_token(str(user.get("id") or "")) or ""
-    except Exception as _e:
-        log.warning(f"create_task: refresh user gitcode token failed: {_e}")
-        return ""
+    # Issue #4450：降级建单的返回标记（调用方/看板可对账「这单没查重」）
+    if _dedup_skipped:
+        _out["dedup_skipped"] = True
+        _out["dedup_skip_reason"] = _dedup_skip_reason
+        _out["message"] += "（查重降级：上游查重暂不可用，已建单并安排后台补查重；如确认重复将自动关单并回链原单）"
+    return _out
 
 def _knowledge_warm_budget() -> float:
     """Issue #2132 B1 建单预热时延预算（秒），env KNOWLEDGE_WARM_BUDGET_SEC 可调。
@@ -3939,7 +4200,8 @@ def _rollback_pending_issue_trigger(repo_key: str, issue_num) -> bool:
             return False
         c.execute(
             "UPDATE issue SET stage='created', owner_agent=?, "
-            "status=CASE WHEN status IN ('cancelled','completed') THEN status ELSE 'active' END, "
+            f"status=CASE WHEN status IN ('cancelled','completed','{FAILED_ISSUE_STATUS}') "
+            "THEN status ELSE 'active' END, "
             "updated_at=datetime('now') "
             "WHERE repo_key=? AND issue_number=? AND stage='vod'",
             (_STAGE_CREATED_OWNER, repo_key, str(issue_num)))
@@ -4083,6 +4345,45 @@ async def trigger_pending_issue_pipeline(repo_key: str, issue_num, actor: str = 
     return {"ok": True, "issue_number": issue_num, "stage": "vod", "seq": _seq}
 
 
+def _is_upstream_timeout(exc: Exception) -> bool:
+    """判断异常是否为上游超时（socket 超时 / 请求级放弃 / urllib 超时包装）。
+
+    Issue #3349：建单超时必须走「对账 + 504 可判别失败」分支，不能与普通 5xx 混淆。
+    """
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    _msg = str(exc).lower()
+    return "timed out" in _msg or "timeout" in _msg
+
+
+async def _run_upstream(fn, *args, abandon_after: float = CREATE_UPSTREAM_TIMEOUT, **kwargs):
+    """同步上游调用卸载到工作线程，并施加请求级放弃阈值（Issue #3349）。
+
+    事件循环只等 ``await``，线程里跑的是同步 urllib/requests；超过 ``abandon_after``
+    立刻释放事件循环与请求。线程内的调用无法真正中断（可能仍在完成），因此调用方在
+    超时分支必须做一次对账探针，避免把「其实已建成」当成失败。
+    """
+    return await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=abandon_after)
+
+
+async def _reconcile_created_issue(api_token: str, owner: str, repo: str, title: str,
+                                   provider: str = "gitcode") -> int | None:
+    """建单超时后的对账探针：确认上游是否其实已经建成（Issue #3349）。
+
+    只查 VCS 最新一页（有界、短超时），命中即按建成处理（写台账 + 返回成功），
+    从而把「超时但已建成」和「超时且未建成」区分开；探针自身失败返回 None，
+    由调用方返回 504（retryable + 幂等键），重试会先查重，不会重复建单。
+    """
+    try:
+        return await _run_upstream(
+            _find_open_issue_by_title_vcs, api_token, owner, repo, title,
+            provider=provider, max_pages=1, timeout=CREATE_RECONCILE_TIMEOUT,
+            abandon_after=CREATE_RECONCILE_TIMEOUT + RECONCILE_ABANDON_GRACE)
+    except Exception as e:
+        log.warning(f"create reconcile probe failed (report upstream_timeout): {e}")
+        return None
+
+
 async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_current_user_or_api_key)):
     """Task Center 新建任务：同步在 GitCode 仓库创建 Issue，并按既有流程建档。
 
@@ -4105,47 +4406,86 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     # JWT 登录用户的 token 是 session JWT 不是 GitCode API token，不能走此路径
     # grape_ 前缀的是用户级 API Key（CLI 用户），同样不是 GitCode token，不能走此路径
     _preauth_token = ""
+    # token 来源标记（Issue #3427 复审 Spec-1）：
+    # _resolver_source: 单点解析器命中层（rc/global/user），空 = 解析器未命中；
+    # _token_from_user_fallback: legacy 用户 token 兜底是否真正提供了本次 token。
+    _resolver_source = ""
+    _token_from_user_fallback = False
+    _fell_back = False  # 403 回落后写身份已切到解析器凭据（评审 C-1：独立标记，勿混用来源）
     if user.get("auth_type") in ("api_key", "internal") and user.get("token"):
         _token_val = user["token"]
         if not _token_val.startswith("grape_"):
             _preauth_token = _token_val
     if _preauth_token:
         api_token = _preauth_token
-    elif _is_github:
-        # Issue #343: GitHub 写操作走仓库 bot token；
-        # B2 补齐（对齐 gitcode/gitee 链）：bot token 缺席时回落用户 token
-        # （get_user_token_for_repo 按 repo_key 前缀派生 provider——github PAT
-        # 绑定后建单不再 400「Bot Token 未配置」）。
-        from src.domains.mgmt.public import get_github_token  # 跨域走 owner public
-        api_token = get_github_token(repo_key=repo_key) or ""
-        if not api_token:
-            from src.api.deps import get_user_token_for_repo
-            api_token = get_user_token_for_repo(repo_key, user["username"],
-                                                user_id=str(user.get("id") or ""))
-        if not api_token:
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库 GitHub Bot Token 未配置，且当前用户未绑定 GitHub Token，请绑定后重试"})
     else:
-        # S70（D37/S57 漏点收口，实弹发现）：用户 token 按 repo_key 前缀派生
-        # provider（get_user_token_for_repo）——gitee 仓不再折叠为 gitcode 链
-        # （原 get_user_token_with_refresh 仅 gitcode，gitee PAT 绑定后仍取空 → 400）。
-        # 语义保持：token 缺失/失效 ≠ 回落 bot——明确引导用户重新绑定/登录对应平台。
-        from src.api.deps import get_user_token_for_repo
-        api_token = get_user_token_for_repo(repo_key, user["username"], user_id=user["id"])
-        if not api_token:
+        # D107 后续（2026-11-26）：提单是「人」的动作，创建者必须落在提单人自己的
+        # 平台身份上。Issue #3427 解析器顺序 rc(bot) -> global -> user，其中 user 层
+        # 取的是 managed_repos.host_user_id（凭据归属者，不是调用者），路径 A 则是
+        # bot——协作者/组织成员提单会挂在托管者或 bot 名下（与 gitcode 链不对称）。
+        # 现口径：先取当前登录用户的平台凭据；缺席才走 #3427 单点解析器（保留
+        # probe 探活与分层 error_code，路径 A 无个人凭据的仓库仍可提单）。
+        # 调用者凭据取法走 human_token 单一入口（与澄清/关单链同源，避免两处漂移）
+        from src.domains.runtime.vcs.human_token import user_token as _caller_token_for_repo
+        # 凭据读取含 DB 读 + 临近过期预刷新（可能出站），不得在事件循环上同步执行。
+        _caller_token = await asyncio.to_thread(_caller_token_for_repo, repo_key, user) or ""
+        if _caller_token:
+            api_token = _caller_token
+            _token_from_user_fallback = True
+            _resolver_source = "caller"
+            log.info(f"create_task: caller credential hit repo={repo_key}")
+        else:
+            # Issue #3427（复审 Spec-1）：建单入口与 host 同口径——单点解析器首选
+            # （固定顺序 rc → global → user，probe=True 对命中 token 探活，过期但
+            # 非空的 bot token 也能暴露为 TOKEN_REJECTED_UPSTREAM → 401）。
+            # 用户 token 仅在解析器全链未命中（TOKEN_MISSING / TOKEN_DECRYPT_FAILED）
+            # 时兜底；解析器已判 401 时禁止兜底（继续用同一失效 token 只会再失败）。
+            # github / gitcode / gitee 等所有 provider 分支同口径（含分层 error_code）。
+            from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
+            from src.kernel.credential_errors import (CredentialErrorCode,
+                                                      credential_error_code_for,
+                                                      credential_error_detail_for)
             _p_name = _provider
             try:
                 from src.domains.runtime.vcs.platform_card import get_platform_card
                 _c = get_platform_card(_provider)
                 _p_name = (_c.name if _c else _provider) or _provider
             except Exception as _e:
-                log.debug(f"cursor close failed: {_e}")
-            raise HTTPException(status_code=400, detail={
-                "code": 400,
-                "message": f"{_p_name} Token 未配置或已失效，请重新绑定/登录后重试",
-            })
+                log.debug(f"platform card lookup failed: {_e}")
+            api_token = ""
+            _cred = resolve_credential_detailed(repo_key, probe=True)
+            if _cred and _cred.ok and _cred.token:
+                log.info(f"create_task: credential resolver hit "
+                         f"source={_cred.source} repo={repo_key}")
+                api_token = _cred.token
+                _resolver_source = _cred.source or ""
+            elif (credential_error_code_for(_cred)
+                    in (CredentialErrorCode.TOKEN_MISSING.value,
+                        CredentialErrorCode.TOKEN_DECRYPT_FAILED.value)):
+                # 兜底：用户 token（get_user_token_for_repo 按 repo_key 前缀派生
+                # provider——S70/D37 口径：gitee 仓不折叠为 gitcode 链）。
+                from src.api.deps import get_user_token_for_repo
+                api_token = get_user_token_for_repo(repo_key, user["username"],
+                                                    user_id=str(user.get("id") or ""))
+                _token_from_user_fallback = bool(api_token)
+                if api_token:
+                    _resolver_source = "caller"
+            if not api_token:
+                # Spec：按错误码分层返回 400/401（status 取 detail["code"]）
+                _detail = credential_error_detail_for(_cred, _p_name)
+                raise HTTPException(status_code=_detail["code"], detail=_detail)
+
     # 是否使用「用户自己的 GitCode token」：用于 401 时区分「用户登录失效」（引导重新绑定）
     # 与「仓库 bot token 失效」（提示检查仓库 Bot Token 配置）两套文案。
-    _using_user_token = (not _preauth_token) and (not _is_github)
+    # Issue #3427 复审 Spec-1：按 token 实际来源判定——仅 legacy 用户 token 兜底命中
+    # 或解析器 source=user（用户身份）时为 True；rc/global bot 来源 401 属仓库 bot
+    # 配置问题，走 bot-token 文案/分层码，不触发用户刷新与 OAuth 跳转。
+    # GitHub 语境下 source=user 同样是用户凭据失效（需 401，不得当 bot 502），
+    # 但 GitHub 无 GitCode OAuth 刷新链路——下方 401 分支对 _is_github 单独文案、
+    # 不返回 action=reauth_required（复审 Spec-2）。
+    _using_user_token = ((not _preauth_token)
+                         and (_token_from_user_fallback
+                              or _resolver_source in ("caller", "user")))
     # Issue #649: assignee 不再默认填创建者——非成员默认指派会触发上游 403，
     # 误导排查方向。不传 assignee 时留空，由仓库方后续分派；显式传入时走下方成员资格预校验。
     assignee = (body.assignee or "").strip()
@@ -4162,56 +4502,179 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 break
     except Exception:
         pass  # 查不到就用 grape username fallback
+    # Issue #3349: 建单幂等键（沿用查重键 owner/repo/title）——随 409/502/504 响应返回，
+    # 调用方重试时可直接对账「上一发到底有没有建成」。
+    _idempotency_key = f"{owner}/{rname}/{body.title.strip()}"
+    # Issue #649: 本次建单请求级 trace_id（错误响应附带，便于排查定位）
+    # Issue #4450: 生成点上移到查重之前——查重失败（401/403/429/502）的响应也要携带。
+    import uuid as _uuid
+    _trace_id = f"tr_{_uuid.uuid4().hex[:16]}"
+    # Issue #4450：查重降级标记（无码/5xx → 退避重试仍失败 → 降级建单 + 后台补查重）
+    _dedup_skipped = False
+    _dedup_skip_reason = ""
     # 1) 幂等：同 title open issue 已存在 → 提示用户任务已存在
     # Issue #343: 查重失败（token 失效）时给明确提示，不静默放行导致重复建单
+    # Issue #3349: 查重（台账查询 + 可能的有界 VCS 探针）是同步 IO，必须离开事件循环，
+    # 否则上游变慢时单个建单请求会独占事件循环、并发建单整体排队 → 网关 502。
     try:
         # 同步 urllib 出站调用必须离开事件循环（否则 GitCode 慢响应会把整个进程卡住，
         # 实测单次 15~20s 期间所有 UI 请求一起排队）
         issue_num = await asyncio.to_thread(
             _find_open_issue_by_title, api_token, owner, rname, body.title.strip(),
-            provider=_provider)
+            provider=_provider, timeout=DEDUP_UPSTREAM_TIMEOUT)
     except RuntimeError as _dedup_err:
         from src.domains.runtime.vcs.token_error import is_auth_error_exc, BOT_TOKEN_INVALID_MSG, GITCODE_USER_TOKEN_INVALID_MSG
-        if is_auth_error_exc(_dedup_err) and _using_user_token:
-            # 用户自己的 GitCode token 401 → 主动刷新一次并重试；仍失败给「重新登录」引导
-            _renewed = _refresh_user_gitcode_token(user)
+        # Issue #4450: 查重异常按上游状态码分流，不再折叠 502——GitCode 的
+        # 「凭据无权/非成员」用 403 表达（24h 66 次），此前永远进不了 401 分支；
+        # 429 = 上游限流；无码/5xx = 上游不可用 → 退避重试一次 → 仍失败降级建单。
+        _dedup_code = _dedup_upstream_status(_dedup_err)
+        # Spec-4：指标 issue_create_dedup_failed{code}（未安装收集器时 no-op）
+        _observe_dedup_fail(_dedup_code)
+        # 防泄露（#383/#395/#4169）：上游原文只落服务端日志，响应体只留短提示 + trace_id
+        log.warning(f"create_task: dedup probe failed (repo={repo_key}, "
+                    f"upstream_status={_dedup_code or 'nocode'}): {_dedup_err}")
+        # D107 后续：调用者凭据在查重阶段被上游 403（非成员/无读权限）时，
+        # 先用 #3427 单点解析器（仓库/平台 bot）凭据重查一次——否则「用户有
+        # OAuth 但不是仓库成员」的路径 A 场景会停在查重这一步（#4450 会判
+        # 硬错误）。只有重查仍失败才交下方 #4450 的状态码分流。
+        # 显式 assignee 时不回落（403 往往是成员资格问题，换身份会掩盖真实原因）。
+        if (_dedup_code == 403 and (not _preauth_token) and _token_from_user_fallback
+                and not (body.assignee or "").strip()):
+            _fb_token = ""
+            try:
+                from src.domains.mgmt.auth.credential_resolver import (
+                    resolve_credential_detailed as _resolve_fb_dedup)
+                _fb = await asyncio.to_thread(_resolve_fb_dedup, repo_key, probe=False)
+                _fb_token = (_fb.token if (_fb and _fb.ok and _fb.token) else "")
+            except Exception as _fb_err:
+                log.warning(f"create_task: 查重 403 回落取凭据失败: {_fb_err}")
+            if _fb_token and _fb_token != api_token:
+                try:
+                    issue_num = await asyncio.to_thread(
+                        _find_open_issue_by_title, _fb_token, owner, rname,
+                        body.title.strip(), provider=_provider, timeout=DEDUP_UPSTREAM_TIMEOUT)
+                except RuntimeError as _dedup_err_fb:
+                    _dedup_err = _dedup_err_fb
+                    _dedup_code = _dedup_upstream_status(_dedup_err_fb)
+                    # 指标只记一次（评审 I-1）：同一请求首查已计过，回落重查失败
+                    # 不再重复 +1，否则 403 率看板翻倍。
+                else:
+                    # 只降级「读」（查重探针用解析器凭据），不切换写身份：
+                    # 读权限抖动不应改写提单归属（评审 I-3）。写仍用调用者凭据；
+                    # 若写也被上游 403，下方建单链有自己的回落与 identity_fallback 标注。
+                    _dedup_err = None
+                    _dedup_code = 0
+                    log.info(f"create_task: dedup 403 retried with resolver credential "
+                             f"(read-only degradation, write identity stays caller) repo={repo_key}")
+        if _dedup_err is None:
+            pass  # 403 回落成功：跳过 #4450 状态码分流，继续建单
+        elif is_auth_error_exc(_dedup_err) and _using_user_token:
+            # 评审 I-2/I-3：查重腿与建单腿同一口径——所有平台统一走注册表刷新
+            # （gitcode/github 均已在 deps 注册），刷新出站离开事件循环。
+            from src.domains.runtime.vcs.human_token import refresh_user_token as _refresh_any
+            _renewed = await asyncio.to_thread(_refresh_any, user, _provider)
             if _renewed:
                 api_token = _renewed
+                # 评审 I-1：刷新得到的是调用者新凭据 → 归属标记同步切回 caller
+                _token_from_user_fallback = True
+                _resolver_source = "caller"
                 try:
                     issue_num = await asyncio.to_thread(
                         _find_open_issue_by_title, api_token, owner, rname, body.title.strip(),
-                        provider=_provider)
+                        provider=_provider, timeout=DEDUP_UPSTREAM_TIMEOUT)
                 except RuntimeError as _dedup_err2:
                     _dedup_err = _dedup_err2
                 else:
                     _dedup_err = None
             if _dedup_err is not None:
-                # 用户自己的 GitCode token 确认失效（刷新失败或重试仍 401）
-                # → 401 + reauth_required：前端 handleResp 收到后自动跳 GitCode OAuth 授权页，强制重新授权
-                raise HTTPException(status_code=401, detail={
-                    "code": 401,
-                    "message": f"查重失败，{GITCODE_USER_TOKEN_INVALID_MSG}",
-                    "action": "reauth_required",
-                })
+                # 评审 B-1：用户凭据确认失效（刷新失败或重试仍 401）→ 401 重授权。
+                # 必须按协议带 provider 并按平台给文案：缺 provider 时前端把未知平台
+                # 归一为 gitcode，GitHub 用户会被导向 GitCode 授权页（Issue #3563）。
+                from src.api.oauth_token import reauth_required_detail
+                from src.domains.runtime.vcs.token_error import user_token_invalid_msg
+                _detail = reauth_required_detail(_provider)
+                _detail["message"] = f"查重失败，{user_token_invalid_msg(_provider)}"
+                _detail["idempotency_key"] = _idempotency_key
+                raise HTTPException(status_code=401, detail=_detail)
         elif is_auth_error_exc(_dedup_err):
-            raise HTTPException(status_code=502, detail={"code": 502,
-                                                         "message": f"查重失败，{BOT_TOKEN_INVALID_MSG}: {str(_dedup_err)[:200]}"})
+            # bot 来源 401（rc/global bot token 失效）→ bot-token 文案 + 分层码，
+            # 不触发用户 token 刷新与 OAuth 跳转（Issue #3427 复审 Spec-1）。
+            # 状态码与 credential_errors 映射对齐：TOKEN_REJECTED_UPSTREAM → 401。
+            # Issue #4450: 不再回吐上游原文（`: {str(_dedup_err)[:200]}` 删除），
+            # 原文已落上方 log.warning；补 trace_id 供排查。
+            raise HTTPException(status_code=401, detail={"code": 401,
+                                                          "error_code": "TOKEN_REJECTED_UPSTREAM",
+                                                          "message": f"查重失败，{BOT_TOKEN_INVALID_MSG}",
+                                                          "trace_id": _trace_id,
+                                                          "idempotency_key": _idempotency_key})
+        elif _dedup_code == 403:
+            # Issue #4450 Spec-1: 上游 403 = Token 权限不足/非成员（GitCode
+            # `Unauthorized access` 的凭据语义），不再折叠 502 误导调用方盲重试。
+            raise _dedup_hard_error_for(_dedup_code, provider=_provider, using_user_token=_using_user_token,
+                                        trace_id=_trace_id, idempotency_key=_idempotency_key)
+        elif _dedup_code == 429:
+            # Issue #4450 Spec-1: 上游限流 → 429 + Retry-After（重试有解，
+            # 与 502「网关故障」语义区分，避免调用方立即盲重试放大限流）。
+            raise _dedup_hard_error_for(_dedup_code, provider=_provider, using_user_token=_using_user_token,
+                                        trace_id=_trace_id, idempotency_key=_idempotency_key)
+        elif _dedup_is_degradable(_dedup_code):
+            # Issue #4450 Spec-3: 无码（超时/网络）或上游 5xx → 一次退避重试；
+            # 仍失败 → 降级建单（dedup_skipped=true）+ 后台补查重兜底——
+            # 查重是读、建单是写，上游抖动不得硬阻断写入口（此前 30s 后重试仍 502）。
+            _backoff = _dedup_retry_backoff_sec()
+            if _backoff > 0:
+                await asyncio.sleep(_backoff)
+                try:
+                    issue_num = await asyncio.to_thread(
+                        _find_open_issue_by_title, api_token, owner, rname, body.title.strip(),
+                        provider=_provider, timeout=DEDUP_UPSTREAM_TIMEOUT)
+                except RuntimeError as _dedup_err2:
+                    _dedup_code2 = _dedup_upstream_status(_dedup_err2)
+                    _observe_dedup_fail(_dedup_code2)
+                    log.warning(f"create_task: dedup retry failed (repo={repo_key}, "
+                                f"upstream_status={_dedup_code2 or 'nocode'}): {_dedup_err2}")
+                    if not _dedup_is_degradable(_dedup_code2):
+                        # 重试命中确定性错误（401/403/429/404/其它 4xx）→ 按语义
+                        # 码拦截（凭据/权限问题不会自愈，不得降级放行继续建单）
+                        raise _dedup_hard_error_for(_dedup_code2, provider=_provider,
+                                                    using_user_token=_using_user_token,
+                                                    trace_id=_trace_id,
+                                                    idempotency_key=_idempotency_key)
+                    _dedup_skipped = True
+                    _dedup_skip_reason = _dedup_skip_reason_for(_dedup_code2)
+                # 重试成功：命中同名 → 下方 409 分支；无同名 → 正常建单（不降级）
+            else:
+                _dedup_skipped = True
+                _dedup_skip_reason = _dedup_skip_reason_for(_dedup_code)
+            if _dedup_skipped:
+                issue_num = None
+                log.warning(f"create_task: dedup degraded (dedup_skipped=true, "
+                            f"reason={_dedup_skip_reason}) repo={repo_key} "
+                            f"title={body.title.strip()[:80]} — proceed to create, "
+                            f"background recheck scheduled (auto-close+linkback if duplicate)")
+        elif _dedup_code == 404:
+            # Issue #4450: 上游 404 = 仓库不存在或无权访问（#4169 读路径口径），
+            # 语义化返回而非 502（网关故障会误导排查方向）。
+            raise _dedup_hard_error_for(_dedup_code, provider=_provider, using_user_token=_using_user_token,
+                                        trace_id=_trace_id, idempotency_key=_idempotency_key)
         else:
-            raise HTTPException(status_code=502, detail={"code": 502,
-                                                         "message": f"查重失败: {str(_dedup_err)[:200]}"})
+            # 其它 4xx：不猜归因，保留 502 网关语义，但不回吐上游原文（#4450 防泄露）
+            raise _dedup_hard_error_for(_dedup_code, provider=_provider, using_user_token=_using_user_token,
+                                        trace_id=_trace_id, idempotency_key=_idempotency_key)
     created = False
     if issue_num is not None:
         raise HTTPException(status_code=409, detail={"code": 409,
                                                      "message": f"任务已存在（Issue #{issue_num}），请输入新的任务标题",
-                                                     "issue_number": issue_num})
+                                                     "issue_number": issue_num,
+                                                     "idempotency_key": _idempotency_key})
     if issue_num is None:
-        # Issue #649: 本次建单请求级 trace_id（错误响应附带，便于排查定位）
-        import uuid as _uuid
-        _trace_id = f"tr_{_uuid.uuid4().hex[:16]}"
         # Issue #649: 显式 assignee + GitCode → 上游创建前预校验成员资格；
         # 非成员直接给出「非成员」语义错误（含 trace_id），不再无谓打上游 403 再误报。
+        # （_trace_id 已上移到查重之前生成——查重错误响应也要携带，Issue #4450）
         if (not _is_github) and assignee:
-            _member_state = _gitcode_assignee_member_check(api_token, owner, rname, assignee)
+            # Issue #3349：该预校验是一次同步 VCS 调用，卸载到线程，不占事件循环。
+            _member_state = await asyncio.to_thread(
+                _gitcode_assignee_member_check, api_token, owner, rname, assignee)
             if _member_state == "not_member":
                 raise HTTPException(status_code=403, detail={
                     "code": 403,
@@ -4259,79 +4722,199 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         if _attach_md:
             _desc_with_attach += _attach_md
         # Issue #343 问题十一修复: 捕获建单 API 403/422，转成友好报错而非 500
+
+        async def _reconcile_or_504() -> dict:
+            # Issue #3349：超时/放弃 ≠ 一定没建成。先做一次有界对账探针：
+            # 命中 → 视作建成并继续正常建档（不重复建单）；探不到 → 504 + 幂等键。
+            # 首次建单与 401 刷新后的建单重试共用本路径，超时语义保持一致。
+            _reconciled_num = await _reconcile_created_issue(
+                api_token, owner, rname, body.title.strip(), provider=_provider)
+            if _reconciled_num is not None:
+                log.info(f"create_task: upstream timeout but issue #{_reconciled_num} exists "
+                         f"(reconciled) repo={repo_key} title={body.title.strip()[:80]}")
+                return {"number": _reconciled_num, "reconciled": True}
+            raise HTTPException(status_code=504, detail={
+                "code": 504,
+                "error": "upstream_timeout",
+                "message": f"创建 Issue 超时（{CREATE_UPSTREAM_TIMEOUT}s 内上游未返回），结果未知；"
+                           f"可用同一标题重试：重试会先按标题查重，若上游已建成将返回 409（含 issue_number），"
+                           f"不会重复建单。",
+                "retryable": True,
+                "idempotency_key": _idempotency_key,
+                "trace_id": _trace_id,
+                "verify_hint": f"可先 GET /api/issues/{owner}/{rname}?q={body.title.strip()} "
+                               f"确认上游是否已建成，再决定是否重试",
+            })
+
         try:
             # D35/S55：统一建单入口（卡驱动；gitee 自动正确，存量平台内置卡对齐）
-            resp = await asyncio.to_thread(
+            # Issue #3349：建单 POST 卸载到工作线程 + 请求级放弃阈值（25s），
+            # 避免上游饱和时请求在网关排队到 upstream timeout（502）。
+            resp = await _run_upstream(
                 _create_issue_unified, api_token, _provider, owner, rname,
-                body.title.strip(), _desc_with_attach, assignee=assignee)
+                body.title.strip(), _desc_with_attach, assignee=assignee,
+                abandon_after=CREATE_UPSTREAM_TIMEOUT)
         except Exception as _create_err:
+            # Issue #3349：超时/放弃走有界对账探针：命中按建成返回；探不到 504 + 幂等键。
+            if _is_upstream_timeout(_create_err):
+                resp = await _reconcile_or_504()
+                _create_err = None
             _err_msg = str(_create_err)
-            # 从 RuntimeError 消息提取 HTTP code（格式: "failed (403): ..."）
+            # 从异常消息提取 HTTP code——统一走 token_error 双形态识别：
+            # 既认 "failed (403): ..." 也认生产真实形态
+            # "create issue failed: {'error': 'HTTP 403', 'status_code': 403, ...}"
+            # （_create_issue_unified 把 VcsApiClient 的 dict 错误拼进异常文本）。
+            # 此前只认括号形态，生产 401/403 全部落 _http_code=0 → 502（评审 B-1）。
             import re as _re
-            _codes = _re.findall(r'\((\d{3})\)', _err_msg)
-            _http_code = int(_codes[0]) if _codes else 0
+            from src.domains.runtime.vcs.token_error import extract_http_status_from_exc as _status_of
+            _http_code = (_status_of(_create_err) if _create_err is not None else 0) or 0
             if _http_code == 401 and _using_user_token:
-                # 用户自己的 GitCode token 401 → 刷新一次再重试；仍失败走下方 401 分支给「重新登录」引导
-                _renewed = _refresh_user_gitcode_token(user)
+                # 评审 I-4：三条链统一走注册表刷新（deps 已注册 gitcode/github），
+                # 不再「GitHub 直接 401、GitCode 才刷新」的两套口径。
+                from src.domains.runtime.vcs.human_token import refresh_user_token as _refresh_any
+                _renewed = await asyncio.to_thread(_refresh_any, user, _provider)
                 if _renewed:
                     api_token = _renewed
+                    # 评审 I-1：刷新拿到的是调用者新凭据 → 归属标记同步切回 caller
+                    _token_from_user_fallback = True
+                    _resolver_source = "caller"
                     try:
-                        resp = await asyncio.to_thread(
+                        resp = await _run_upstream(
                             _create_issue_unified, api_token, _provider, owner, rname,
                             body.title.strip(), _desc_with_attach,
-                                                     assignee=assignee)
+                            assignee=assignee,
+                            abandon_after=CREATE_UPSTREAM_TIMEOUT)
                     except Exception as _create_err2:
-                        _create_err = _create_err2
+                        # Issue #3349（QA 审查）：刷新后的建单重试超时与首次建单保持同一语义——
+                        # 走有界对账探针（命中按建成返回；探不到 504 + 幂等键），
+                        # 不再落入下方按错误码提取的 502 通用分支。
+                        if _is_upstream_timeout(_create_err2):
+                            resp = await _reconcile_or_504()
+                            _create_err = None
+                        else:
+                            _create_err = _create_err2
                         _err_msg = str(_create_err2)
-                        _codes = _re.findall(r'\((\d{3})\)', _err_msg)
-                        _http_code = int(_codes[0]) if _codes else 0
+                        _http_code = _status_of(_create_err2) or 0
                     else:
                         # 刷新重试成功：交由下方统一「响应无 issue number」校验提取 number
                         _create_err = None
             if _create_err is None:
                 pass  # 刷新重试成功，跳过异常分支
             elif _http_code == 403:
-                # Issue #523: 403 不再仅凭状态码断言 assignee 无效——提取上游响应正文（脱敏+截断）按语义分流
-                _up_403_parts = _re.split(r'\(403\):\s*', _err_msg, maxsplit=1)
-                _up_403 = _up_403_parts[1].strip() if len(_up_403_parts) > 1 else ''
-                # 基础脱敏：token/凭据类键值不回显
-                _up_403 = _re.sub(
-                    r'(?i)(access_token|refresh_token|token|password|authorization|api[_-]?key|secret[_-]?key|ak|sk)[=:]\s*\S+',
-                    r'\1=***', _up_403)[:200]
-                _up_403_low = _up_403.lower()
-                if 'prohibited for model repository and dataset repository' in _up_403_low:
-                    # GitCode Space/模型仓/数据集仓能力限制 → 仓库类型不支持建单
-                    raise HTTPException(status_code=403, detail={
-                        "code": 403,
-                        "message": "创建 Issue 失败：当前仓库类型（如 GitCode Space/模型仓/数据集仓）"
-                                   "不支持创建 Issue，请改用普通代码仓发起协作"
-                                   + (f"（上游响应: {_up_403}）" if _up_403 else "")
-                    })
-                if _up_403 and any(kw in _up_403_low for kw in (
-                        'user not found', 'user is not found', 'permission', 'forbidden',
-                        'member', 'privilege', 'unauthorized', 'not authorized')):
-                    # Issue #649: 上游 403 权限/成员类 → 归类为「非成员/无权指派」语义错误，
-                    # 主文案指向真实原因（成员资格），不再误报「assignee 用户名无效」误导排查；
-                    # trace_id + 上游脱敏原文作为辅助字段（detail，非主文案）保留可追溯。
-                    if assignee:
+                # D107 后续（2026-11-26）：调用者本人凭据存在但无提单权限（403）时，
+                # 用 #3427 单点解析器（仓库/平台 bot）重试一次——避免「原先 bot 能提、
+                # 现在人提不了」的可用性回归。assignee 显式传入时不回落（403 往往是
+                # 成员资格问题，换身份会掩盖真实原因，沿用下方 #523 分流文案）。
+                _fb_retried = False
+                if _token_from_user_fallback and not _preauth_token and not assignee:
+                    _fb_token = ""
+                    _fb = None
+                    try:
+                        from src.domains.mgmt.auth.credential_resolver import (
+                            resolve_credential_detailed as _resolve_fb)
+                        _fb = await asyncio.to_thread(_resolve_fb, repo_key, probe=False)
+                        _fb_token = (_fb.token if (_fb and _fb.ok and _fb.token) else "")
+                    except Exception as _fb_err:
+                        log.warning(f"create_task: 403 fallback credential resolve failed: {_fb_err}")
+                    if _fb_token and _fb_token != api_token:
+                        api_token = _fb_token
+                        _token_from_user_fallback = False
+                        _using_user_token = False
+                        # 归属按回落凭据的真实来源标注（rc/global/user），
+                        # 不再硬编码为 repo_bot（评审 C-1）
+                        _resolver_source = (getattr(_fb, "source", "") or "") if _fb else ""
+                        _fell_back = True
+                        # 评审 I-5：写身份从调用者改判到解析器凭据是审计事件，
+                        # 除响应字段外必须留服务端日志（含 from/to 便于统计再归属规模）。
+                        log.warning(f"create_task: write identity fallback caller -> "
+                                    f"{(getattr(_fb, 'source', '') or 'unknown')} repo={repo_key} "
+                                    f"title={body.title.strip()[:60]}")
+                        try:
+                            # 与首建/刷新腿同语义：请求级放弃阈值 + 超时对账（评审 I-2）。
+                            resp = await _run_upstream(
+                                _create_issue_unified, api_token, _provider, owner, rname,
+                                body.title.strip(), _desc_with_attach, assignee=assignee,
+                                abandon_after=CREATE_UPSTREAM_TIMEOUT)
+                        except Exception as _err_fb:
+                            if _is_upstream_timeout(_err_fb):
+                                resp = await _reconcile_or_504()
+                                _create_err = None
+                                _fb_retried = True
+                            else:
+                                _create_err = _err_fb
+                                _err_msg = str(_err_fb)
+                                _http_code = _status_of(_err_fb) or 0
+                        else:
+                            _create_err = None
+                            _fb_retried = True
+                if not _fb_retried:
+                    from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
+                    # 回落重试若以 401/422/其他状态失败，按重试的真实状态码分流；
+                    # 否则会把 401 报成 403、把 5xx 报成 403（原文与码不一致）。
+                    if _http_code == 401:
+                        raise HTTPException(status_code=401, detail={
+                            "code": 401,
+                            "error_code": "TOKEN_REJECTED_UPSTREAM",
+                            "message": f"创建 Issue 失败：{BOT_TOKEN_INVALID_MSG}",
+                        })
+                    if _http_code == 422:
+                        raise HTTPException(status_code=422, detail={
+                            "code": 422,
+                            "message": f"创建 Issue 失败：参数错误: {_err_msg[:200]}",
+                        })
+                    if _http_code != 403:
+                        # 评审 I-1：0（无状态码/连接类异常）必须走 502，
+                        # 不能被下面的 403 分支吞成 403（原文与码不一致）。
+                        raise HTTPException(status_code=502, detail={
+                            "code": 502,
+                            "message": f"创建 Issue 失败: {_err_msg[:200]}",
+                        })
+                    # Issue #523: 403 不再仅凭状态码断言 assignee 无效——提取上游响应正文（脱敏+截断）按语义分流
+                    _up_403_parts = _re.split(r'\(403\):\s*', _err_msg, maxsplit=1)
+                    _up_403 = _up_403_parts[1].strip() if len(_up_403_parts) > 1 else ''
+                    # 基础脱敏：token/凭据类键值不回显
+                    _up_403 = _re.sub(
+                        r'(?i)(access_token|refresh_token|token|password|authorization|api[_-]?key|secret[_-]?key|ak|sk)[=:]\s*\S+',
+                        r'\1=***', _up_403)[:200]
+                    _up_403_low = _up_403.lower()
+                    if 'prohibited for model repository and dataset repository' in _up_403_low:
+                        # GitCode Space/模型仓/数据集仓能力限制 → 仓库类型不支持建单
                         raise HTTPException(status_code=403, detail={
                             "code": 403,
-                            "message": f"创建 Issue 失败：无权指派 assignee（assignee={assignee}，"
-                                       f"非仓库 {owner}/{rname} 成员或无指派权限）。"
-                                       f"可不传 assignee（留空由仓库方分派）后重试。",
-                            "trace_id": _trace_id,
-                            "upstream_detail": _up_403,
+                            "message": "创建 Issue 失败：当前仓库类型（如 GitCode Space/模型仓/数据集仓）"
+                                       "不支持创建 Issue，请改用普通代码仓发起协作"
+                                       + (f"（上游响应: {_up_403}）" if _up_403 else "")
                         })
-                    # assignee 为空的权限类 403（创建者自身无权限等）→ 通用提示附上游脱敏正文
+                    if _up_403 and any(kw in _up_403_low for kw in (
+                            'user not found', 'user is not found', 'permission', 'forbidden',
+                            'member', 'privilege', 'unauthorized', 'not authorized')):
+                        # Issue #649: 上游 403 权限/成员类 → 归类为「非成员/无权指派」语义错误，
+                        # 主文案指向真实原因（成员资格），不再误报「assignee 用户名无效」误导排查；
+                        # trace_id + 上游脱敏原文作为辅助字段（detail，非主文案）保留可追溯。
+                        if assignee:
+                            raise HTTPException(status_code=403, detail={
+                                "code": 403,
+                                "message": f"创建 Issue 失败：无权指派 assignee（assignee={assignee}，"
+                                           f"非仓库 {owner}/{rname} 成员或无指派权限）。"
+                                           f"可不传 assignee（留空由仓库方分派）后重试。",
+                                "trace_id": _trace_id,
+                                "upstream_detail": _up_403,
+                            })
+                        # assignee 为空的权限类 403（创建者自身无权限等）→ 通用提示附上游脱敏正文
+                        raise HTTPException(status_code=403, detail={
+                            "code": 403,
+                            "message": f"创建 Issue 失败（上游 403）: {_up_403}"
+                        })
+                    # 无法识别的 403 → 通用提示附上游脱敏正文，不猜测归因
+                    # 评审 I-2：生产 dict 形态没有 "(403):" 标记 → _up_403 为空，
+                    # 兜底文本必须过脱敏（剥离内部端点/凭据键值）再回吐。
+                    from src.api.oauth_token import sanitize_upstream_error as _sanitize
+                    _detail_403 = _up_403 or _sanitize(_err_msg)[:200]
                     raise HTTPException(status_code=403, detail={
                         "code": 403,
-                        "message": f"创建 Issue 失败（上游 403）: {_up_403}"
+                        "message": f"创建 Issue 失败（上游 403）: {_detail_403}"
                     })
-                # 无法识别的 403 → 通用提示附上游脱敏正文，不猜测归因
-                raise HTTPException(status_code=403, detail={
-                    "code": 403,
-                    "message": f"创建 Issue 失败（上游 403）: {_up_403 or _err_msg[:200]}"
-                })
+
             elif _http_code == 422:
                 raise HTTPException(status_code=422, detail={
                     "code": 422,
@@ -4340,17 +4923,28 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             elif _http_code == 401:
                 # Issue #345: 区分用户 token / bot token 两套 401 提示
                 if _using_user_token:
-                    # 用户自己的 GitCode token 401 且刷新失败 → 401 + reauth_required，
-                    # 前端自动跳 GitCode OAuth 授权页强制重新授权（用户登录凭据已失效）
                     from src.domains.runtime.vcs.token_error import GITCODE_USER_TOKEN_INVALID_MSG
-                    raise HTTPException(status_code=401, detail={
-                        "code": 401,
-                        "message": f"创建 Issue 失败：{GITCODE_USER_TOKEN_INVALID_MSG}",
-                        "action": "reauth_required",
-                    })
+                    if _is_github:
+                        # GitHub 无 GitCode OAuth 授权页：给重新绑定文案，不带 action
+                        raise HTTPException(status_code=401, detail={
+                            "code": 401,
+                            "error_code": "TOKEN_REJECTED_UPSTREAM",
+                            "message": "创建 Issue 失败：GitHub 用户凭据已被上游拒绝（401，已失效或被吊销），"
+                                       "请重新绑定 GitHub 账号或改用仓库 Bot Token 后重试",
+                        })
+                    # 用户凭据 401 且刷新失败（非 GitHub）→ 401 重授权。
+                    # 评审 B-1：带 provider 并按平台给文案（gitee/gitlab 不得被当 gitcode）。
+                    from src.api.oauth_token import reauth_required_detail
+                    from src.domains.runtime.vcs.token_error import user_token_invalid_msg
+                    _d = reauth_required_detail(_provider)
+                    _d["message"] = f"创建 Issue 失败：{user_token_invalid_msg(_provider)}"
+                    raise HTTPException(status_code=401, detail=_d)
                 from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
-                raise HTTPException(status_code=502, detail={
-                    "code": 502,
+                # 状态码与 credential_errors 映射对齐：TOKEN_REJECTED_UPSTREAM → 401
+                # （bot 401 与用户 401 同码不同文案，不再套 502）。
+                raise HTTPException(status_code=401, detail={
+                    "code": 401,
+                    "error_code": "TOKEN_REJECTED_UPSTREAM",
                     "message": f"创建 Issue 失败：{BOT_TOKEN_INVALID_MSG}",
                 })
             else:
@@ -4408,6 +5002,12 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                         os.rename(_old_path, os.path.join(_new_dir, _fname))
                     except Exception as _e:
                         log.warning(f"attachment file rename failed: {_e}")
+    # Issue #4450：查重降级建单 → 后台补查重（延迟后跑一次 exclude VCS 探针；
+    # 确认与既有单重复 → 自动关单 + 回链原单，未命中则降级建单就此成立）
+    if _dedup_skipped and created:
+        _schedule_post_create_dedup_recheck(api_token, _provider, owner, rname,
+                                            body.title.strip(), issue_num,
+                                            trace_id=_trace_id)
     # 2) 场景选择：用户选了具体场景 → 写入 scene_id（issue_opened 读到有值则跳过推荐）
     #    选智能推荐（vod-auto）或留空 → 仓库无默认场景时不写 scene_id → issue_opened 走智能推荐
     #    Issue #415: 无显式场景且仓库配置默认场景（managed_repos.dev_scene）→ 回退写入，
@@ -4479,12 +5079,17 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             log.warning(f"create_task: set_subtask_mode failed: {_e}")
         try:
             _marker = "\n\n---\n[multi-task-mode] 本任务启用多任务模式，将由 Issue Agent 自动判断是否拆分为子任务执行。"
+            # Issue #3349：PATCH 是同步 VCS 调用，卸载到工作线程（否则多任务模式建单同样阻塞事件循环）
             if _is_github:
                 # Issue #343: GitHub 写操作走 bot token
-                _patch_github_issue_body(api_token, owner, rname, issue_num, (body.description or "") + _marker)
+                await asyncio.to_thread(
+                    _patch_github_issue_body, api_token, owner, rname, issue_num,
+                    (body.description or "") + _marker)
             else:
                 # Issue #343: GitCode 写操作走 bot token
-                _patch_issue_body(api_token, owner, rname, issue_num, (body.description or "") + _marker)
+                await asyncio.to_thread(
+                    _patch_issue_body, api_token, owner, rname, issue_num,
+                    (body.description or "") + _marker)
         except HTTPException:
             raise  # reauth_required 需要传递给前端
         except Exception as _e:
@@ -4578,12 +5183,35 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             log.info(f"create_task: triggered pipeline for #{issue_num}, seq={_pipe_result.get('seq', 0)}")
         except Exception as _e:
             log.warning(f"create_task: sync pipeline trigger failed: {_e}")
-    return {"ok": True, "issue_id": task_id, "task_id": task_id,
-            "issue_number": issue_num, "created": created,
-            "assignee": assignee, "is_subtask_mode": _auto_subtask_mode,
-            "trigger_pipeline": bool(_trigger_pipeline),
-            "message": ("任务已创建（挂单，未触发流水线）" if (created and not _trigger_pipeline)
-                        else ("任务已创建，Issue 已同步" if created else "任务已创建（复用已有 Issue）"))}
+    # 归属可见化（D107 后续）：403 回落成功时实际写身份已从调用者切到
+    # 仓库/平台 bot，响应显式标注，前端/审计不必再从日志反推。
+    # 归属按真实凭据来源派生（评审 C-1）：
+    #   caller = 调用者本人；rc→repo_bot；global→global_bot；
+    #   user→host_user（托管仓路径 B 的宿主/托管者凭据，不是调用者）；
+    #   bot_chain = 未能确认真实来源；service = 内部 preauth 调用。
+    from src.domains.runtime.vcs.human_token import identity_label as _identity_of
+    if _preauth_token:
+        _cred_identity = "service"
+    elif _token_from_user_fallback:
+        _cred_identity = "caller"
+    else:
+        _cred_identity = _identity_of(_resolver_source)
+    _identity_fallback = bool(_fell_back)
+    _resp = {"ok": True, "issue_id": task_id, "task_id": task_id,
+             "issue_number": issue_num, "created": created,
+             "assignee": assignee, "is_subtask_mode": _auto_subtask_mode,
+             "credential_identity": _cred_identity,
+             "identity_fallback": _identity_fallback,
+             "trigger_pipeline": bool(_trigger_pipeline),
+             "message": ("任务已创建（挂单，未触发流水线）" if (created and not _trigger_pipeline)
+                         else ("任务已创建，Issue 已同步" if created else "任务已创建（复用已有 Issue）"))}
+    # Issue #4450 Spec-3：降级建单的响应标记（dedup_skipped=true，验收 A2）
+    if _dedup_skipped:
+        _resp["dedup_skipped"] = True
+        _resp["dedup_skip_reason"] = _dedup_skip_reason
+        _resp["trace_id"] = _trace_id
+        _resp["message"] += "（查重降级：上游查重暂不可用，已建单并安排后台补查重；如确认重复将自动关单并回链原单）"
+    return _resp
 
 _ATTACH_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}
 
@@ -5041,6 +5669,7 @@ def _batch_fetch_agent_statuses(keys: list) -> dict:
         {(repo_key, issue_id): [{agent, label, status, status_num, latest_seq, latest_title}, ...]}
     """
     from src.domains.runtime.routes.pipeline import AGENT_ORDER, AGENT_LABELS, STAGE_STATUS_MAP
+    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
 
     out: dict = {}
     if not keys:
@@ -5076,7 +5705,11 @@ def _batch_fetch_agent_statuses(keys: list) -> dict:
         _statuses = []
         for i, agent in enumerate(AGENT_ORDER):
             # row: (repo_key, issue_id, agent_type, status, seq, title)
-            _agent_events = [e for e in _issue_events if e[2] == agent]
+            # Issue #3444：status='skipped'/'deduped' 为去重留痕（真实 agent_type 仅
+            # 供审计），取「最新事件」时排除，避免覆盖 running/completed 的真实状态。
+            _agent_events = [
+                e for e in _issue_events
+                if e[2] == agent and str(e[3] or "") not in DEDUP_LEFTOVER_STATUSES]
             if not _agent_events:
                 _statuses.append({
                     "agent": agent,
@@ -5144,6 +5777,32 @@ def get_handoff_targets(repo_key: str, issue_number: int, current_scene_id: str 
         log.warning(f"get_handoff_targets failed repo={repo_key} issue=#{issue_number}: {_e}")
         targets = []
     return {"targets": targets, "current_scene_id": _cur}
+
+# Issue #4356 / #4354：出口空 stage 归一告警去重（进程内，按 (repo_key, issue_number)）。
+# 15 行存量脏行 × 每小时列表请求数 = 174~244 条/小时同文案 WARN（4 台主控合计），
+# 把真实告警淹没。首见保留一条 WARN（可观测性不丢），同 key 复现降 debug。
+# 脏行由 backfill 迁移 202611250010 收敛后，本集合自然不再增长。
+_STAGE_EMPTY_WARNED_MAX = 2048
+_stage_empty_warned: set = set()
+
+
+def _warn_stage_empty_once(repo_key: str, issue_number, exit_name: str = "mine/query_tasks") -> None:
+    """空 stage 归一告警去重：同一 ``(repo_key, issue_number)`` 进程内只 WARN 一次。
+
+    容量上限 2048，超限整体清空（脏行修完后不残留无界集合；清空后最多再刷一轮 WARN，
+    不会放大到「每请求一条」）。归一逻辑本身不变，仅降噪。
+    """
+    _key = (str(repo_key or ""), str(issue_number))
+    _msg = (f"issues: issue #{issue_number} stage empty from issue table "
+            f"({exit_name} exit), normalized to 'vod'")
+    if _key in _stage_empty_warned:
+        log.debug(f"{_msg} (repeat, warn suppressed)")
+        return
+    if len(_stage_empty_warned) >= _STAGE_EMPTY_WARNED_MAX:
+        _stage_empty_warned.clear()
+    _stage_empty_warned.add(_key)
+    log.warning(_msg)
+
 
 def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool = False,
                  limit: int = None, offset: int = 0) -> list[dict]:
@@ -5224,12 +5883,18 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         _st = _stage_map.get((_rk, _issue_id))
         _issue_scene_id = (_st.get("scene_id") or "") if _st else ""
         _stage = (_st.get("stage") or "") if _st else ""
-        if not _stage:
+        # Issue #4354：合成卡（issue_number=0 / pr_* 伪 id）不是真实需求——固定
+        # synthetic/pr 口径且**逐行 WARNING 豁免**（原 3 行 × ~80 请求/小时 ≈ 244 条/h）。
+        _is_synthetic = _is_synthetic_ident(r[3])
+        if _is_synthetic:
+            _stage = _SYNTHETIC_STAGE
+        elif not _stage:
             # Issue #2111（#1214/#1999 遗留收敛，#1214 移植）：/mine 出口空值归一——建档/阶段推进
             # 窗口 issue 表该列可为 NULL/空串，原样透传（""）与 detail/list 出口
             # 「恒非空 vod」口径分歧；与 DB 默认值一致归一并打 warning 保留可观测性。
-            log.warning(f"issues: issue #{r[3]} stage empty from issue table "
-                        f"(mine/query_tasks exit), normalized to 'vod'")
+            # Issue #4356：告警按 (repo_key, issue_number) 进程内去重（首见 WARN、复现 debug），
+            # 否则同一脏行每次列表请求都刷一条（174+ 条/小时）。归一逻辑本身不变。
+            _warn_stage_empty_once(_rk, r[3])
             _stage = "vod"
         if _issue_scene_id:
             _scene_id = _issue_scene_id
@@ -5249,7 +5914,7 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         item = {
             "id": r[0], "assignee": r[1], "repo_key": r[2], "issue_number": _issue_number,
             "title": r[4] or "", "task_description": r[5] or "",
-            "conversation_id": r[6] or "", "status": r[7],
+            "conversation_id": r[6] or "", "status": issue_status_text(r[7]),
             "completed_reason": r[8] or "", "created_at": normalize_event_time(r[9]), "completed_at": normalize_event_time(r[10]),
             "is_subtask_mode": r[11] or 0,
             "parent_issue_number": r[12] or 0,
@@ -5262,6 +5927,9 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             "scene_name": _scene_name,
             "scene_source": _scene_source,
             "stage": _stage,
+            # Issue #4354：合成卡标识（前端据此隐藏 `#0` 并标注「PR 订阅卡」）。
+            "is_synthetic": _is_synthetic,
+            "synthetic_kind": _synthetic_kind(r[3]),
             "is_running": _has_running_agent,
             "agent_statuses": _agent_status_map.get((_rk, _issue_id), []),
             "is_pr": (_rk, _issue_id) in _pr_issue_keys,
@@ -5280,10 +5948,6 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             item["user_id"] = r[16] or 0
         tasks_out.append(item)
     return tasks_out
-
-from src.kernel.config import log
-
-from src.kernel.config import WORKSPACE_DIR
 
 from src.domains.runtime.vcs.api_client import _native_issue_number  # S73：issue ident 平台原生形态
 
@@ -5382,23 +6046,31 @@ def cancel_issue_rows(c, repo_key: str, issue_number: int) -> int:
     评论取消路径（cancel_issue_task）与 cancel 端点共用，避免跨层重复实现；
     completed/cancelled 行保持终态不变，重复取消不再刷新 completed_at（幂等）。
     """
+    _ph = ",".join("?" for _ in _CANCELLABLE_ISSUE_STATUSES)
     c.execute(
         "UPDATE issue SET status='cancelled', completed_reason='user_cancelled', completed_at=datetime('now') "
-        "WHERE repo_key=? AND issue_number=? AND status IN (?,?,?,?)",
+        "WHERE repo_key=? AND issue_number=? AND status IN (" + _ph + ")",
         (repo_key, issue_number, *_CANCELLABLE_ISSUE_STATUSES))
     return c.rowcount
 
 def _create_issue_unified(api_token: str, provider: str, owner: str, repo: str,
-                          title: str, body_text: str = "", assignee: str = "") -> dict:
+                          title: str, body_text: str = "", assignee: str = "",
+                          timeout: int = CREATE_HTTP_TIMEOUT) -> dict:
     """D35/S55：建单统一入口——VcsApiClient.create_issue（卡驱动路径 + 方言
     assignee 语义，gitee 自动正确）；存量平台行为由内置卡对齐（github token 头
     + JSON、gitcode form）。供手工建单链与 onboarding 共用，_post_github_issue /
     _post_gitcode_issue 的分派收敛至此。失败抛 RuntimeError（调用方 403/422
-    友好化与 401 刷新重试逻辑语义保持）。"""
+    友好化与 401 刷新重试逻辑语义保持）。
+
+    Issue #3349（架构守护条件 3 整改）：``timeout`` 接线建单 POST 的 socket
+    超时（默认 ``CREATE_HTTP_TIMEOUT``，spec §4.2），经 VcsApiClient.create_issue
+    透传到统一请求入口——此前该常量仅测试引用，生产路径实际走 urllib 默认 30s，
+    与 spec 声明的 15s 不符。
+    """
     from src.domains.runtime.vcs.api_client import VcsApiClient
     try:
         resp = VcsApiClient(provider, api_token, owner, repo).create_issue(
-            title, body_text, assignee=assignee)
+            title, body_text, assignee=assignee, timeout=timeout)
     except Exception as e:
         raise RuntimeError(f"create issue failed: {e}")
     if not isinstance(resp, dict) or "error" in resp:
@@ -5559,4 +6231,5 @@ def _collect_issue_media_attachments(owner: str, repo: str, issue_number, texts,
 # 用户手工上传的附件一律保留。
 _AUTO_TRANSFER_PREFIXES = ("user-image-", "user-attachment-")
 
-_CANCELLABLE_ISSUE_STATUSES = ("active", "processing", "awaiting_input", "pending_review")
+# Issue #4238：可取消集合与「人工处置可恢复」同源（含 failed）。
+_CANCELLABLE_ISSUE_STATUSES = RESUMABLE_ISSUE_STATUSES

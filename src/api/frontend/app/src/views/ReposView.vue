@@ -119,6 +119,28 @@
                 </div>
                 <div class="project-section-header-right">
                   <button
+                    class="project-refresh-btn"
+                    :title="t('repos.lobby.refresh_title')"
+                    :disabled="refreshing"
+                    @click="refresh"
+                  >
+                    {{ refreshing ? t('repos.sync.syncing') : t('repos.lobby.refresh_btn') }}
+                  </button>
+                  <label
+                    class="project-hosted-filter"
+                    :title="t('repos.lobby.scope_hosted_title')"
+                  >
+                    <input v-model="onlyHosted" type="checkbox" @change="resetPage" />
+                    <span>{{ t('repos.lobby.scope_hosted') }}</span>
+                  </label>
+                  <input
+                    v-model="searchQuery"
+                    class="project-search"
+                    type="text"
+                    :placeholder="'🔍 ' + t('repos.lobby.search_placeholder')"
+                    @input="resetPage"
+                  />
+                  <button
                     class="project-new-btn"
                     :title="t('repos.lobby.new_project_btn')"
                     @click="openCreateModal"
@@ -137,28 +159,6 @@
                     </svg>
                     <span>{{ t('repos.lobby.new_project_btn') }}</span>
                   </button>
-                  <button
-                    class="project-refresh-btn"
-                    :title="onlyHosted ? t('repos.lobby.scope_hosted_title') : t('repos.lobby.scope_all_title')"
-                    @click="onlyHosted = !onlyHosted"
-                  >
-                    {{ onlyHosted ? t('repos.lobby.scope_hosted') : t('repos.lobby.scope_all') }}
-                  </button>
-                  <button
-                    class="project-refresh-btn"
-                    :title="t('repos.lobby.refresh_title')"
-                    :disabled="refreshing"
-                    @click="refresh"
-                  >
-                    {{ refreshing ? t('repos.sync.syncing') : t('repos.lobby.refresh_btn') }}
-                  </button>
-                  <input
-                    v-model="searchQuery"
-                    class="project-search"
-                    type="text"
-                    :placeholder="'🔍 ' + t('repos.lobby.search_placeholder')"
-                    @input="onSearch"
-                  />
                 </div>
               </div>
               <div v-if="platforms.length > 1" class="rv-platform-bar">
@@ -191,14 +191,19 @@
                   </div>
                   <span
                     class="project-card-status"
-                    :class="r.is_hosted ? 'project-card-status-hosted' : 'project-card-status-none'"
-                    >{{
-                      r.is_hosted
-                        ? t('repos.card.status_hosted')
-                        : t('repos.card.status_not_joined')
-                    }}</span
+                    :class="repoStatusClass(r)"
+                    >{{ repoStatusText(r) }}</span
                   >
                   <div class="project-card-actions">
+                    <!-- Issue #4241：webhook 地址漂移 → 一键修复托管（回写实际注册地址后自愈） -->
+                    <button
+                      v-if="r.is_hosted && r.webhook_state === 'stale'"
+                      class="project-card-btn project-card-btn-warn"
+                      :disabled="repairingRepo === r.full_name"
+                      @click.stop="repairHostFor(r, $event)"
+                    >
+                      {{ repairingRepo === r.full_name ? t('repos.card.repair_host_running') : t('repos.card.repair_host') }}
+                    </button>
                     <button
                       v-if="r.is_hosted"
                       class="project-card-btn project-card-btn-outline"
@@ -215,17 +220,19 @@
                     </button>
                     <button
                       v-else
-                      class="project-card-btn project-card-btn-outline"
-                      @click.stop="hostNoPermission"
+                      class="project-card-btn project-card-btn-outline project-card-btn-disabled"
+                      :title="t('repos.card.no_permission_host_title')"
+                      disabled
+                      @click.stop
                     >
-                      {{ t('repos.card.join_and_host') }}→
+                      {{ t('repos.card.no_permission_host') }}
                     </button>
                   </div>
                 </div>
                 <div v-if="filteredRepos.length === 0" class="lobby-empty rv-empty">
-                  <div class="lobby-empty-ic">{{ onlyHosted ? '📦' : '🔭' }}</div>
-                  <h3>{{ onlyHosted ? t('repos.lobby.empty_hosted_title') : t('repos.lobby.empty_title') }}</h3>
-                  <p>{{ onlyHosted ? t('repos.lobby.empty_hosted_desc') : t('repos.lobby.empty_desc') }}</p>
+                  <div class="lobby-empty-ic">{{ showHostedEmpty ? '📦' : '🔭' }}</div>
+                  <h3>{{ showHostedEmpty ? t('repos.lobby.empty_hosted_title') : t('repos.lobby.empty_title') }}</h3>
+                  <p>{{ showHostedEmpty ? t('repos.lobby.empty_hosted_desc') : t('repos.lobby.empty_desc') }}</p>
                 </div>
                 <div v-if="pages > 1" class="project-pager">
                   <button :disabled="repoPage === 0" @click="goPage(-1)">‹</button>
@@ -437,6 +444,7 @@ const repoPage = ref(0)
 const onlyHosted = ref(true)
 const platformFilter = ref('')
 const refreshing = ref(false)
+const repairingRepo = ref('')
 const wsLoaded = ref(false)
 const templatesRef = ref(null)
 const crNameRef = ref(null)
@@ -535,6 +543,12 @@ const platforms = computed(() => {
     .map((k) => ({ key: k, name: (typeof window.platformLabel === 'function' ? window.platformLabel(k) : k) }))
 })
 const hostedCount = computed(() => repos.value.filter((r) => r.is_hosted).length)
+const hasUnhostedRepos = computed(() => repos.value.some((r) => !r.is_hosted))
+// 三态空态：仅当「只看已托管」选中、确实没有已托管仓库、且存在未托管候选时，
+// 才引导用户取消勾选浏览全部；搜索/平台筛选命中 0 条时仍走通用「未找到匹配」空态。
+const showHostedEmpty = computed(
+  () => onlyHosted.value && hostedCount.value === 0 && hasUnhostedRepos.value
+)
 
 // ── list / search / pager (identical sort+filter logic) ──
 const allRepos = computed(() => {
@@ -667,7 +681,7 @@ function switchPlatform(key) {
 function initials(r) {
   return (r.name || '?').substring(0, 2).toUpperCase()
 }
-function onSearch() {
+function resetPage() {
   repoPage.value = 0
 }
 function goPage(dir) {
@@ -875,8 +889,39 @@ function hostAndSelect(r, event) {
   }
 }
 
-function hostNoPermission() {
-  G.app.showToast(t('repos.card.no_permission_host'))
+// ── Issue #4241：托管三态徽标 + webhook 地址漂移一键修复 ──
+// 后端 /repos/member 每行带 webhook_state，值域固定为 ok/stale/absent/unknown
+// （webhook_state_for_row 生成，纯本地比对）。注意与 host_status 的 'webhook_stale'
+// 区分：本字段不含 webhook_ 前缀，stale = 实际注册地址与当前权威 webhook_url 不一致
+// → 显示「需修复托管」。
+function repoStatusClass(r) {
+  if (!r || !r.is_hosted) return 'project-card-status-none'
+  if (r.webhook_state === 'stale') return 'project-card-status-stale'
+  return 'project-card-status-hosted'
+}
+function repoStatusText(r) {
+  if (!r || !r.is_hosted) return t('repos.card.status_not_joined')
+  if (r.webhook_state === 'stale') return t('repos.card.status_webhook_stale')
+  return t('repos.card.status_hosted')
+}
+function repairHostFor(r) {
+  if (!r || !r.owner || !r.name || repairingRepo.value) return
+  repairingRepo.value = r.full_name
+  G.API.post('/repos/' + r.owner + '/' + r.name + '/repair-host', {})
+    .then((d) => {
+      repairingRepo.value = ''
+      if (d && d.status === 'ok') {
+        G.app.showToast(t('repos.card.repair_host_ok'))
+        loadProjects({ silent: true })
+      } else {
+        G.app.showToast((d && d.message) || t('repos.card.repair_host_failed'))
+      }
+    })
+    .catch((e) => {
+      repairingRepo.value = ''
+      const det = (e && (e.detail || {})) || {}
+      G.app.showToast(t('repos.card.repair_host_failed') + ' ' + (det.message || (e && e.message) || ''))
+    })
 }
 
 function unhostRepo(fullName, event) {
@@ -1245,5 +1290,14 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 4px;
+}
+/* 无托管权限（can_host=false）：禁用态与可点击态明确区分，hover 不出现实心高亮 */
+.project-card-btn-disabled,
+.project-card-btn-disabled:hover {
+  border-color: var(--hairline);
+  background: transparent;
+  color: var(--t3);
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 </style>

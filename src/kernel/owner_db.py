@@ -27,9 +27,11 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from src.kernel.db_lock_metrics import TrackedRLock
+
 _VALID = ("mgmt", "runtime", "insight")
 
-_locks: dict[str, threading.RLock] = {}
+_locks: dict[str, "TrackedRLock"] = {}
 _locks_guard = threading.Lock()
 
 
@@ -146,6 +148,47 @@ class _RetryCursor:
         return getattr(self._cursor(), item)
 
 
+class OwnerDomainUnavailable(RuntimeError):
+    """目标域没有可用的 owner 连接，且回落进程库会读到错误的库（Issue #4336）。
+
+    调用方必须显式降级（如回退 live 查询 / 标记 available=false），
+    不能把静默回落进程库得到的空结果当成真实数据。
+    """
+
+
+def owner_available(domain: str) -> bool:
+    """目标域是否可安全读取（owner 连接或同库进程连接）。"""
+    from src.kernel import db_registry
+    route = db_registry.domain_route(domain)
+    if route == "unavailable":
+        return False
+    if route == "owner":
+        try:
+            return db_registry.domain_db(domain) is not None
+        except Exception:  # noqa: BLE001 - 连接判定失败按不可用处理
+            return False
+    return True
+
+
+def require_owner(domain: str) -> _OwnerDB:
+    """取域代理，但目标域不可解析时抛 ``OwnerDomainUnavailable``（禁止静默串库）。
+
+    与 ``owner_db`` 的区别：后者保持旧行为（回落进程库，兼容存量调用）；
+    本函数给「读侧数据真实性敏感」的路径使用（如 obs_metric_rollup 读）。
+    """
+    if not owner_available(domain):
+        raise OwnerDomainUnavailable(
+            f"domain '{domain}' owner DB unavailable: missing GRAPE_DSN_{domain.upper()} "
+            f"(or GRAPE_{domain.upper()}_DB_NAME != DEVOPS_DB_NAME / connection failed); "
+            f"refusing silent fallback to the process DB")
+    return owner_db(domain)
+
+
+def db_pair_strict(domain: str) -> tuple[_OwnerDB, "TrackedRLock"]:
+    """``db_pair`` 的严格版本：目标域不可解析时抛 ``OwnerDomainUnavailable``。"""
+    return require_owner(domain), owner_lock(domain)
+
+
 _proxies: dict[str, _OwnerDB] = {}
 
 
@@ -159,20 +202,21 @@ def owner_db(domain: str) -> _OwnerDB:
     return _proxies[dom]
 
 
-def owner_lock(domain: str) -> threading.RLock:
-    """该域配套的进程级可重入锁。"""
+def owner_lock(domain: str) -> "TrackedRLock":
+    """该域配套的进程级可重入锁（TrackedRLock：与 RLock 接口一致，额外记录等待/持有）。"""
     dom = (domain or "").strip().lower()
     if dom not in _VALID:
         raise ValueError(f"unknown domain: {domain}")
     with _locks_guard:
         if dom not in _locks:
-            _locks[dom] = threading.RLock()
+            _locks[dom] = TrackedRLock()
         return _locks[dom]
 
 
-def db_pair(domain: str) -> tuple[_OwnerDB, threading.RLock]:
+def db_pair(domain: str) -> tuple[_OwnerDB, "TrackedRLock"]:
     """便捷组合：`db, db_lock = db_pair("insight")`。"""
     return owner_db(domain), owner_lock(domain)
 
 
-__all__ = ["owner_db", "owner_lock", "db_pair"]
+__all__ = ["owner_db", "owner_lock", "db_pair", "require_owner", "db_pair_strict",
+           "owner_available", "OwnerDomainUnavailable"]

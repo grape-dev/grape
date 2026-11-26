@@ -13,7 +13,8 @@ from pydantic import BaseModel
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import require_no_session_token, require_org_member
+from src.api.deps import (require_no_session_token, require_org_member,
+                           require_settings_runtime_owner_or_admin)
 
 from src.kernel.config import log
 
@@ -347,10 +348,77 @@ def _is_placeholder(value: str) -> bool:
         return True
     return "xxxx" in v.lower()
 
+
+# Issue #3386：GitHub workflow scope 探测结果接入绑定响应。
+# - 已知有 workflow → 显式落 ``workflows_write=True``（D105-18 凭据能力位），
+#   模板初始化不再删 .github/workflows；
+# - 已知缺失 → 返回 ``missing_scopes`` + ``scope_warnings``，前端提示重新授权；
+# - 未知（fine-grained PAT / App token / 代理无 X-OAuth-Scopes）→ 不落能力位、不阻断，
+#   只给提示（Spec：未知不误判阻断）。
+_GITHUB_WORKFLOW_SCOPE = "workflow"
+
+# 「未探测」哨兵：与「探测到未知（None）」区分——调用方已复用校验响应头时
+# 不再兜底打第二次 GET /user（Issue #3386 复审：去掉重复上游请求）。
+_SCOPES_UNPROBED = object()
+
+
+def _github_scopes_from_headers(headers) -> "set[str] | None":
+    """从 token 校验响应头解析 X-OAuth-Scopes（异常按未知处理，不阻断）。"""
+    try:
+        from src.domains.mgmt.user.repo_manager import parse_x_oauth_scopes
+        return parse_x_oauth_scopes(headers)
+    except Exception:
+        return None
+
+
+def _apply_github_scope_probe(token: str, pat_cfg: dict,
+                              scopes=_SCOPES_UNPROBED) -> tuple[list[str] | None, str | None]:
+    """探测 GitHub PAT scope 并更新凭据配置；返回 (缺失 scope 列表, 告警文案)。
+
+    scopes：调用方直接传入「复用 token 校验响应（GET /user）解析出的 scope 集合」，
+    ``None``=校验响应未带 X-OAuth-Scopes（未知，不再二次探测）；缺省哨兵时兜底自探测。
+    """
+    if scopes is _SCOPES_UNPROBED:
+        try:
+            from src.domains.mgmt.user.repo_manager import get_github_token_scopes
+            scopes = get_github_token_scopes(token)
+        except Exception as e:
+            log.warning(f"GitHub scope probe failed: {e}")
+            scopes = None
+    if scopes is None:
+        return None, ("github: 无法读取 Token 的 X-OAuth-Scopes（fine-grained token / "
+                      "App token / 代理可能不返回该头），本次未校验 workflow 权限")
+    has_workflow = _GITHUB_WORKFLOW_SCOPE in scopes
+    pat_cfg["workflows_write"] = has_workflow
+    if has_workflow:
+        return None, None
+    return [_GITHUB_WORKFLOW_SCOPE], (
+        "github: Token 缺少 workflow 权限，涉及 .github/workflows 的推送会被 GitHub 拒绝；"
+        "请重新创建 PAT 并勾选 workflow（及 repo）权限后重新绑定"
+    )
+
+
 @router.put("/credentials", operation_id="settings_credentials_update", summary="Update third-party credentials", description="Updates third-party credentials; placeholder/demo values are rejected. Sending an empty string explicitly clears the field; omitting a field leaves it unchanged.")
 def update_credentials(body: UpdateCredentials, user: dict = Depends(require_no_session_token)):
     # D32: 写入 user_credentials 表，不写 user_accounts
     explicit = body.model_dump(exclude_unset=True)
+    # Issue #3386：绑定期能力探测结果（先初始化，供 GitHub 专用/泛型两条路径累加）
+    _scope_warnings: list[str] = []
+    _missing_scopes: dict[str, list[str]] = {}
+
+    # Issue #4254（第二阶段，负责人拍板 2026-11-24）：凭据配置只对内测白名单用户开放。
+    # 判据与 /api/auth/beta-eligibility 同源（login_whitelist 命中即放行，无绑定 =
+    # 未命中 = 拒绝），读取异常 fail-open，避免 DB 抖动锁死已授权用户。
+    from src.domains.mgmt.auth.signup_policy import (
+        BETA_APPLY_URL, is_beta_whitelisted_user,
+    )
+    if not is_beta_whitelisted_user(user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "error_code": "BETA_WHITELIST_REQUIRED",
+            "message": "该能力处于内测阶段，需申请内测白名单后使用。",
+            "apply_url": BETA_APPLY_URL,
+        })
 
     def _apply_ak_sk(provider: str, ak_field: str, sk_field: str):
         """统一 AK/SK 写入逻辑（user_credentials 表）"""
@@ -389,8 +457,18 @@ def update_credentials(body: UpdateCredentials, user: dict = Depends(require_no_
                     # 身份行（external_identities）只由 OAuth 首登或设置页 OAuth
                     # 绑定产生，因此这里不再有 409 / 转移票据分支。
                     from src.domains.mgmt.user.db import set_credential as _sc
+                    # Issue #3386：绑定期探测 workflow scope（不阻断，只记录能力位/预警）
+                    # —— 校验 GET /user 的响应头直接复用，不再重复打一次 /user
+                    _gh_cfg = {"token": _gh_tok, "login": gh_login}
+                    _miss, _warn = _apply_github_scope_probe(
+                        _gh_tok, _gh_cfg,
+                        scopes=_github_scopes_from_headers(_resp.headers))
+                    if _miss:
+                        _missing_scopes["github"] = _miss
+                    if _warn:
+                        _scope_warnings.append(_warn)
                     # 写失败必须 loud：静默 False 会留下「前端看到成功、凭据没落库」
-                    if not _sc(user["id"], "github", {"token": _gh_tok, "login": gh_login}, kind="pat"):
+                    if not _sc(user["id"], "github", _gh_cfg, kind="pat"):
                         raise HTTPException(status_code=500, detail={"code": 500, "message": "凭据保存失败"})
                     log.info(f"GitHub token saved for user={user['username']}, github_login={gh_login}")
                     # Issue #372 §12.8: 同步写入 unified_user_mapping.github_login
@@ -531,7 +609,19 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
                 try:
                     from src.domains.mgmt.vcs import create_provider
                     _provider = create_provider(_p)
-                    _info = _provider.verify_token(_tok)
+                except HTTPException:
+                    raise
+                except Exception as _ve:
+                    raise HTTPException(status_code=502, detail={
+                        "code": 502, "message": f"{_p} token 验证失败: {_ve}"})
+                # Issue #3386：github 校验时同步取响应头（X-OAuth-Scopes 复用，
+                # 免得 scope 探测再打一次 /user）；其余平台不取头。
+                _verify_headers = None
+                try:
+                    if _p == "github" and hasattr(_provider, "verify_token_with_headers"):
+                        _info, _verify_headers = _provider.verify_token_with_headers(_tok)
+                    else:
+                        _info = _provider.verify_token(_tok)
                 except HTTPException:
                     raise
                 except Exception as _ve:
@@ -561,6 +651,15 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
                     _pat_cfg["expires_at"] = str(_exp_meta["expires_at"])
                 if _wf_declared:
                     _pat_cfg["workflows_write"] = _wf_write  # 显式 False 也落库（三态）
+                if _p == "github":
+                    # Issue #3386：以校验响应的 X-OAuth-Scopes 为准覆盖显式声明
+                    #（探测未知时保留声明；不再重复 GET /user）
+                    _miss, _warn = _apply_github_scope_probe(
+                        _tok, _pat_cfg, scopes=_github_scopes_from_headers(_verify_headers))
+                    if _miss:
+                        _missing_scopes["github"] = _miss
+                    if _warn:
+                        _scope_warnings.append(_warn)
                 # 写失败必须 loud（2026-11-13 复核）：原实现丢弃返回值，凭据没写成
                 # 也照样打 "PAT bound" 成功日志。PAT 不碰身份行后无需补偿身份。
                 if not set_credential(user["id"], _p, _pat_cfg, kind="pat"):
@@ -595,7 +694,6 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
     # SETTINGS_TOKEN_FIELD_SUFFIX（LABEL_COLOR 同款模式）：声明 "token" 的平台
     # （gitcode/github 存量专用字段）用 <p>_token，其余平台走 <p>_pat 凭据键
     # （与凭据域 D31 存储口径一致）；模块缺失/未声明时回退 <p>_pat 泛型口径。
-    _scope_warnings = []
     try:
         from src.domains.runtime.public import list_vcs_platforms as _lvp
         _probe_platforms = _lvp()
@@ -656,10 +754,13 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
     # 触发依赖），不同步则"清 PAT 后空项目页而非引导页"
     from src.domains.mgmt.auth.grape_account_db import get_user_identities
     remaining = [i["provider"] for i in get_user_identities(user["id"])]
+    _resp_body = {"message": "凭据已更新", "bindings": remaining}
     if _scope_warnings:
-        return {"message": "凭据已更新", "scope_warnings": _scope_warnings,
-                "bindings": remaining}
-    return {"message": "凭据已更新", "bindings": remaining}
+        _resp_body["scope_warnings"] = _scope_warnings
+    if _missing_scopes:
+        # Issue #3386：前端据此在绑定弹窗展示 workflow 缺失预警与重新授权入口
+        _resp_body["missing_scopes"] = _missing_scopes
+    return _resp_body
 
 class CreateApiKeyBody(BaseModel):
     name: str = ""
@@ -781,6 +882,9 @@ def update_notifications(body: NotificationPrefs, user: dict = Depends(require_n
 
 @router.get("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_get", summary="Get repo GitCode config", description="Returns GitCode config for a specific repo.")
 def get_gitcode_repo_config(owner: str, repo: str, user: dict = Depends(require_no_session_token)):
+    # Issue #4246：仓库级读接口统一先做托管校验——未托管一律 403 code=unhosted。
+    from src.domains.mgmt.repo_hosting import ensure_repo_hosted
+    ensure_repo_hosted(owner, repo)
     # R25.7: 用 TokenResolver.resolve() 替换 get_repo_token_with_refresh，返回 level 供前端分级显示
     from src.kernel.token_resolver import TokenResolver
     from src.domains.mgmt.vcs import create_provider_from_repo_key
@@ -903,20 +1007,49 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
         except Exception:
             pass  # 查询失败不阻断
 
+    _wf_warnings: list[str] = []
     if body.bot_token and not _is_placeholder(body.bot_token):
         token = body.bot_token.strip()
         # FR-9.1: verify token 有效性（与 R15 同口径）
         from src.domains.mgmt.vcs import create_provider_from_repo_key
         _vcs_provider = create_provider_from_repo_key(repo_key)
         _verified_login = ""
+        _bot_headers: dict = {}
         try:
-            _info = _vcs_provider.verify_token(token) or {}
+            # Reuse the baseline header capture (#3386 verify_token_with_headers) so
+            # the workflow verdict costs no extra /user round-trip.
+            _verify = getattr(_vcs_provider, "verify_token_with_headers", None)
+            if callable(_verify):
+                _info, _bot_headers = _verify(token)
+            else:
+                _info = _vcs_provider.verify_token(token)
             _verified_login = str((_info or {}).get("login") or "").strip()
         except Exception:
             raise HTTPException(status_code=400, detail={
                 "code": 400, "error_code": "TOKEN_INVALID",
                 "message": "Bot Token 无效，请检查后重试"
             })
+        # Issue #4301: the settings page is the SECOND writer of the repository bot
+        # token (the canonical one is PUT /repos/bot-token). Both entries must apply
+        # the same workflow precheck, otherwise a bot bound here stays silent.
+        from src.domains.mgmt.user.repo_manager import (
+            parse_x_oauth_scopes as _parse_bot_scopes,
+            workflows_probe_supported as _wf_probe_ok,
+        )
+        _wf_cap = None
+        _provider_str = repo_key.split(":", 1)[0] if ":" in repo_key else ""
+        _bot_scopes = _parse_bot_scopes(_bot_headers) if _bot_headers else None
+        if _wf_probe_ok(_provider_str):
+            _wf_cap = None if _bot_scopes is None else ("workflow" in _bot_scopes)
+            if _wf_cap is False:
+                _wf_warnings.append(
+                    "该 Bot Token 缺少 workflow 权限：涉及 .github/workflows 的推送会被 GitHub "
+                    "拒绝。请用含 workflow 权限的令牌重新绑定（经典 PAT 勾选 workflow；"
+                    "细粒度 PAT 把 Workflows 设为 Read and write）。")
+            elif _wf_cap is None:
+                _wf_warnings.append(
+                    "未能从令牌确认 workflow 权限（通常为细粒度 PAT）：请确认 Workflows 权限为 "
+                    "Read and write，否则涉及 .github/workflows 的推送会被拒绝。")
         # 先校验最终会写下去的用户名（显式值优先，其次令牌所属账号），再写令牌
         _assert_bot_username_free((body.bot_username or _verified_login or "").strip())
         _result = update_managed_repo_bot_token(repo_key, token)
@@ -931,6 +1064,23 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
             body.bot_username = _verified_login
             _log.info(f"settings: bot username auto-filled from token owner: {_verified_login}")
         _log.info(f"settings: bot token updated for {repo_key} by user {user.get('id')}")
+        # Issue #4301: persist the known capability for the chain-based diagnosis
+        # (rc row, data-only, no DDL); unknown stays unpersisted on purpose.
+        if _wf_cap is not None:
+            try:
+                from datetime import datetime, timezone
+                from src.domains.insight.public import upsert_repo_credential_value as _rc_upsert
+                _rc_upsert(repo_key, "workflows_write", "true" if _wf_cap else "false",
+                           datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+                # Issue #4301 review F1/C3: same audit as the /repos/bot-token entry (see there).
+                from src.domains.mgmt.auth.audit import log_audit as _log_audit
+                _log_audit("repo_workflows_capability_set",
+                           user_id=str((user or {}).get("id") or ""),
+                           operator_id=str((user or {}).get("id") or ""),
+                           detail={"repo_key": repo_key, "cred_type": "workflows_write",
+                                   "capability": bool(_wf_cap), "source": "settings_gitcode_repo"})
+            except Exception as _wfe:
+                _log.warning(f"settings: persist workflows_write failed: {_wfe}")
     else:
         _result = {"ok": True, "warning": "", "related_repos": []}
     if body.bot_username:
@@ -939,11 +1089,15 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
             _assert_bot_username_free(body.bot_username.strip())
         update_managed_repo_bot_username(repo_key, body.bot_username)
     # FR-20.11: 返回 warning + related_repos
-    _response = {"message": "GitCode Repo 配置已更新"}
+    _response: dict = {"message": "GitCode Repo 配置已更新"}
     if _result.get("warning"):
         _response["warning"] = _result["warning"]
+    _scope_warnings = list(_wf_warnings)
     if _result.get("related_repos"):
-        _response["scope_warnings"] = [f"该 Token 变更将影响 {len(_result['related_repos'])} 个关联仓库的跨仓信任域"]
+        _scope_warnings.append(
+            f"该 Token 变更将影响 {len(_result['related_repos'])} 个关联仓库的跨仓信任域")
+    if _scope_warnings:
+        _response["scope_warnings"] = _scope_warnings
     return _response
 
 @router.get("/oauth", operation_id="settings_oauth_get", summary="Get GitCode OAuth config", description="Returns whether GitCode OAuth is configured (client id/redirect uri; secret masked).")
@@ -1052,6 +1206,19 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
     from src.domains.mgmt.user import db as user_db
     from src.domains.runtime.public import instance_name
     from src.kernel.session_manager import db, db_lock
+    # Issue #4349：engine_uid 比对结果（DB 行 uid vs 引擎上报 uid）的 stale 报告源
+    # ——v2 claim/heartbeat 解析失效时的进程内 TTL 注册表（runtime 域 stale_uid）。
+    from src.domains.runtime.engine import stale_uid as _stale_uid
+    _stale_reps_cache: dict = {}
+
+    def _stale_reps_for(cid: int) -> list:
+        """同凭据多引擎行共享一次快照（列表页 N 引擎 × 1 次注册表扫描）。"""
+        if cid not in _stale_reps_cache:
+            try:
+                _stale_reps_cache[cid] = _stale_uid.reports_for_credential(cid)
+            except Exception:
+                _stale_reps_cache[cid] = []
+        return _stale_reps_cache[cid]
 
     uid = str(user.get("id") or "")
     uname = user.get("username") or ""
@@ -1170,6 +1337,15 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
             rt["repo_key"] = from_repo_key(cred.get("repo_key", ""))
         rt["is_local"] = (cid == 0)          # 本机直连（credential_id=0，恒 direct），前端分组/标签用
         rt["spec"] = cred.get("spec") or ""
+        # Issue #4349：engine_uid 比对结果——DB 行 engine_uid vs 引擎上报 uid。
+        # stale 报告来自 v2 claim/heartbeat 解析失效时的进程内 TTL 注册表；
+        # 报告尽力关联的 runtime 行（claim/heartbeat 回退 id）标 stale，无报告
+        # 或未关联到本行 → matched。详情端点（get_agent_runtime_detail）复用
+        # 本函数，前端引擎详情弹窗据此展示 stale 标记（RuntimesView.vue）。
+        rt["engine_uid_stale_reports"] = _stale_reps_for(cid)
+        rt["engine_uid_status"] = ("stale" if any(
+            rt.get("id") in (rep.get("runtime_ids") or [])
+            for rep in rt["engine_uid_stale_reports"]) else "matched")
         # Issue #2133：spawn_failed 时间窗降级 / 场景解绑恢复入口（前端 degraded 高亮 + 一键加回）
         rt["spawn_fail_degraded"] = bool(rt.get("spawn_fail_degraded_at"))
         rt["detached_from_scenes"] = bool(rt.get("detached_from_scenes_at"))
@@ -1186,7 +1362,10 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
         _ri_platform = (_ri.get("platform") or "").strip() if isinstance(_ri, dict) else ""
         _name_platform = ""
         _name_parts = (rt.get("name") or "").split(":")
-        if _name_parts and _name_parts[0] in ("hermes", "opencode", "codearts", "codex", "aishell"):
+        # [B5] 引擎名白名单派生自 descriptor（sandbox_installable 引擎的箱内
+        # CLI 名；hwcloud 以别名 aishell 出现——原手抄元组即此口径）。
+        from src.domains.runtime.engine.descriptor import get_registry as _engine_reg
+        if _name_parts and _name_parts[0] in _engine_reg().sandbox_engine_names():
             if len(_name_parts) >= 4:
                 _name_platform = _name_parts[2]
             elif len(_name_parts) == 3:
@@ -1300,6 +1479,21 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
     # Issue #472 全局口径：筛选标签（类型/场景/标签）从全量可见集派生（分页/筛选后不消失）
     _avail_types = list(set(_engine_type_of(rt) for rt in visible_runtimes if _engine_type_of(rt)))
     _avail_scenes = sorted({s for rt in visible_runtimes for s in (rt.get("scene_tags") or []) if s})
+    # 角色停用 vs 未配置（2026-11-24 用户裁定「把已停用展示出来」）：
+    # 两种状态在派发上都是不可选，但「配过又全关掉」必须区别于「从没配过」。
+    _rc_inv: dict = {}
+    try:
+        # 独立别名：本函数内 `_rt` 已被 `for _rt in cached:` 的循环变量遮蔽成 dict
+        from src.domains.runtime import public as _rt_role_counts
+        # 只统计当前可见引擎（避免无 WHERE 全表聚合，架构守护 M2）
+        _rc_inv = _rt_role_counts.role_caps_inventory(
+            [int(rt.get("id") or 0) for rt in visible_runtimes]) or {}
+    except Exception as _rc_e:  # noqa: BLE001
+        log.warning(f"settings: role_caps_inventory failed: {_rc_e.__class__.__name__}: {_rc_e}")
+    for rt in visible_runtimes:
+        _st = _rc_inv.get(int(rt.get("id") or 0)) or {}
+        rt["roles_disabled"] = bool(_st.get("total")) and not bool(_st.get("enabled"))
+
     _avail_tags = sorted({t for rt in visible_runtimes for t in (rt.get("agent_tags") or []) if t})
 
     # Issue #472 全局口径：q/type/scene/tag 在分页切片前对全量可见集过滤
@@ -1336,6 +1530,10 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
     health_stats = _health_stats(visible_runtimes)
 
     # Issue #185: 分页（page_size>0 时对 visible_runtimes 切片，total 为过滤后总数）
+    # [B6 尾/C08-A2] 每行 annotate page_type（单源派生）——前端三页类型归并/水印图
+    # 读此字段，不再 includes 名字归并（dashboard/autopilot/runtimes 零引擎名判定）。
+    for rt in visible_runtimes:
+        rt["page_type"] = _engine_type_of(rt)
     total_runtimes = len(visible_runtimes)
     if page_size and page_size > 0:
         _page = max(page, 1)
@@ -1354,45 +1552,11 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
             "health_stats": health_stats}
 
 def _engine_type_of(rt: dict) -> str:
-    """从引擎名派生类型标签——走 canonical_engine 查表后转展示类型名
-    （canonical 是后端键：aishell/hwcloud → hwcloud；本函数是页面类型：
-    旧 AI Shell 显示 aishell、新引擎 aishell-dsh，与前端 _availTypes 一致）。
-    非前缀形态的历史名保留 includes 兜底（旧轨判定不变）。"""
-    n = (rt.get("instance_name") or rt.get("name") or "").lower()
-    if not n:
-        return ""
-    from src.domains.runtime.public import canonical_engine
-
-    c = canonical_engine(n)
-    if c == "aishell-dsh":
-        return "aishell-dsh"
-    if c == "hwcloud":
-        return "aishell"
-    # [云四段名] engine:template:platform:provider——canonical 已按首段解析出权威类型。
-    # 不得落入下方旧轨 includes 兜底：模板名段可含任意引擎词（hermes-git-a-ode），
-    # 旧序 hermes 先于 opencode → opencode:hermes-* 被误判为 hermes，引擎页
-    # hermes 筛选出现 opencode 云引擎（aw11 E-02 实测 2026-11-16；前端
-    # DashboardView.engEngineTypeOf 2026-11-12 已同族修复，此处对齐）。
-    if ":" in n:
-        return c
-    if c != "opencode":
-        return c
-    # 旧轨兜底：名字中段包含引擎词的历史形态（与改造前 includes 判定一致）
-    if "aishell-dsh" in n:
-        return "aishell-dsh"
-    if "aishell" in n or "hwcloud" in n:
-        return "aishell"
-    if "hermes" in n:
-        return "hermes"
-    if "opencode" in n:
-        return "opencode"
-    if "codearts" in n:
-        return "codearts"
-    if "codex" in n:
-        return "codex"
-    if "atomcode" in n:
-        return "atomcode"
-    return ""
+    """从引擎名派生类型标签（[B6 尾] 判定单源迁移至 instances.page_type_of_instance，
+    本函数保留为薄委托——既有测试/调用面 import 路径不变）。"""
+    from src.domains.runtime.engine.instances import page_type_of_instance
+    return page_type_of_instance(
+        (rt.get("instance_name") or rt.get("name") or ""))
 
 _HEALTH_STAT_KEYS = ("online", "recently_lost", "offline", "about_to_gc")
 
@@ -1876,16 +2040,17 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
             "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
 
 def _device_engine_types(d: dict) -> list:
-    """从设备的引擎列表派生引擎类型标签（与前端 _availTypes 的 includes 判定一致）。"""
-    _KNOWN = [("hermes", "hermes"), ("opencode", "opencode"),
-              ("codearts", "codearts"), ("codex", "codex"),
-              ("atomcode", "atomcode")]
+    """从设备的引擎列表派生引擎类型标签（与前端 _availTypes 的 includes 判定一致）。
+    [B3 点 7] 清单经 registry.device_type_engines() descriptor 派生（原手抄
+    _KNOWN 5 家元组）；includes 历史名扫描留代码。"""
+    from src.domains.runtime.engine.descriptor import get_registry
+    _engines = get_registry().device_type_engines()
     found = []
     for rt in d.get("runtimes", []):
         n = (rt.get("name") or "").lower()
-        for _kw, _label in _KNOWN:
-            if _kw in n and _label not in found:
-                found.append(_label)
+        for _eng in _engines:
+            if _eng in n and _eng not in found:
+                found.append(_eng)
     return found
 
 # 兼容别名：旧路径 /backend-agents（≥2 发布周期，见 agent-runtime-design.md §6.2）
@@ -2513,7 +2678,8 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
                 _csb_purge(_purged_rids, commit=False)
             db.commit()
             log.info(f"revoke {cid} via lib: engines={_purged.get('engines')} "
-                     f"sessions={_purged.get('sessions')} caps={_purged.get('caps')}")
+                     f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
+                     f"caps={_purged.get('caps')}")
             return {"message": f"凭据 {cid} 已吊销并删除"}
         # 运行域半区（会话摘绑 + 能力 + 引擎行 + 凭据行）是 owner 域的组合原语，一次事务：
         # 单库拓扑回落进程库，三库拓扑走 owner 连接，与 lib 分支同一实现。
@@ -2523,7 +2689,8 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
             # mgmt 半区：清理场景 nodes_json 里对被删 runtime 的悬空引用（Issue #250）
             _cleanup_scene_engine_runtime_ids(_purged_rids)
         log.info(f"revoke {cid}: engines={_purged.get('engines')} "
-                 f"sessions={_purged.get('sessions')} caps={_purged.get('caps')}")
+                 f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
+                 f"caps={_purged.get('caps')}")
     # 沙箱链级联（纯 DB：模板/绑定/Provider 删除 + 沙箱记录置 orphaned + 孤儿兜底）
     _sb_cleanup = _sb_revoke_cleanup(cid)
     return {"message": f"凭据 {cid} 已吊销并删除"}
@@ -2592,6 +2759,25 @@ def _sync_agent_tags(rid: int, cursor):
             return
     _rt.set_agent_tags(int(rid), list(tags))
 
+def _audit_engine_tag_change(action: str, rid: int, tag: str, user: dict,
+                             request: Request | None = None, **extra) -> None:
+    """标签写入审计（Issue #3396 F2 / C3）。
+
+    audit_logs 归 mgmt，本文件即 mgmt 域，直接经 auth.audit 写；detail 只记标识与
+    变更值，不含任何凭据原文。审计失败只告警，不回滚已提交的标签写入。
+    """
+    try:
+        from src.domains.mgmt.auth import audit as _auth_audit
+        _auth_audit.log_audit(
+            "engine_tag_change",
+            operator_id=user.get("id") or 0,
+            ip=(request.client.host if request is not None and request.client else ""),
+            detail={"runtime_id": rid, "tag": tag, "action": action,
+                    "operator": user.get("username") or "", **extra})
+    except Exception as _ae:
+        log.warning(f"engine tag audit failed: action={action} rid={rid} tag={tag}: {_ae}")
+
+
 @router.get("/agent-runtimes/{rid}/tags", operation_id="settings_engine_tags", summary="List engine tags", description="Lists an engine's tags.")
 def get_engine_tags(rid: int, user: dict = Depends(require_no_session_token)):
     """获取引擎的标签列表"""
@@ -2621,14 +2807,19 @@ def get_engine_tags(rid: int, user: dict = Depends(require_no_session_token)):
     ]}
 
 @router.post("/agent-runtimes/{rid}/tags", operation_id="settings_engine_tag_create", summary="Add engine tag", description="Adds an engine tag (idempotent: updates if present).")
-def add_engine_tag(rid: int, body: EngineTagBody, user: dict = Depends(require_no_session_token)):
+def add_engine_tag(rid: int, body: EngineTagBody, request: Request,
+                   user: dict = Depends(require_settings_runtime_owner_or_admin)):
     """为引擎添加标签（幂等：已有则更新）"""
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     tag = (body.tag or "").strip().lower()
-    if tag not in ("vod", "issue", "coding", "qa", "sre", "chat"):
-        raise HTTPException(status_code=400, detail={"code": 400, "message": f"无效标签: {tag}，可选: vod/issue/coding/qa/sre/chat"})
+    # 值域单一来源（架构守护 M3）：与 PUT tags / 派发守卫共用 role_tag_domain()，
+    # 新增角色时不会只有一侧更新。单标签接口不接受 'all'（全能由 PUT tags 折叠产生）。
+    from src.domains.runtime.public import role_tag_domain as _role_domain
+    _roles = [r for r in _role_domain() if r != "all"]
+    if tag not in _roles:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": f"无效标签: {tag}，可选: {'/'.join(_roles)}"})
     with db_lock:
         c = db.cursor()
         try:
@@ -2658,17 +2849,20 @@ def add_engine_tag(rid: int, body: EngineTagBody, user: dict = Depends(require_n
             db.rollback()
             raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
     log.info(f"Engine tag added: runtime={rid} tag={tag} priority={body.priority}")
+    _audit_engine_tag_change("add", rid, tag, user, request, priority=body.priority)
     return {"message": f"标签 {tag} 已添加", "tag": tag}
 
 @router.put("/agent-runtimes/{rid}/tags/{tag}", operation_id="settings_engine_tag_update", summary="Update engine tag", description="Updates an engine tag configuration.")
-def update_engine_tag(rid: int, tag: str, body: EngineTagUpdateBody,
-                            user: dict = Depends(require_no_session_token)):
+def update_engine_tag(rid: int, tag: str, body: EngineTagUpdateBody, request: Request,
+                            user: dict = Depends(require_settings_runtime_owner_or_admin)):
     """修改引擎标签配置"""
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     tag = tag.strip().lower()
     with db_lock:
+        if not int(body.enabled or 0):
+            _guard_last_role_or_400(rid, tag)
         c = db.cursor()
         try:
             from src.kernel.domain_read import runtime_lib as _rt_upd
@@ -2696,14 +2890,59 @@ def update_engine_tag(rid: int, tag: str, body: EngineTagUpdateBody,
         except Exception as e:
             db.rollback()
             raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+    _audit_engine_tag_change("update", rid, tag, user, request,
+                              priority=body.priority, enabled=body.enabled)
     return {"message": f"标签 {tag} 已更新"}
 
+def _guard_last_role_or_400(rid: int, tag: str) -> None:
+    """不允许把最后一个角色行删掉/停用（空角色行在 Issue #3396 后是 fail-closed）。
+
+    判定走运行域 public 具名原语 `removing_leaves_no_role`（mgmt 不直连 runtime 表）。
+    """
+    # QA 复审 Info：派生行（engine:/scene:/scope:）与领域外标签不参与「最后一个角色」判定，
+    # 也不该被它挡住 —— 零角色行的引擎删派生行必须照常成功。存在性先判，交给上层 404。
+    try:
+        from src.domains.runtime.public import role_tag_domain as _role_domain
+        if tag not in _role_domain():
+            return
+        from src.domains.runtime.public import engine_cap_tag_exists as _tag_exists
+        if not _tag_exists(rid, tag):
+            return
+    except Exception as _de:  # noqa: BLE001
+        log.warning(f"engine tag guard pre-check failed (rid={rid} tag={tag}): {_de}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "ROLE_GUARD_UNAVAILABLE",
+            "message": "暂时无法校验标签状态，已拒绝本次修改，请稍后重试",
+        })
+    try:
+        from src.domains.runtime.public import removing_leaves_no_role as _no_role
+        _empty = _no_role(rid, tag)
+    except Exception as _ge:  # noqa: BLE001
+        # QA 架构守护 I3：守卫自身故障必须 fail-closed——放行等于让「禁止清空」失效，
+        # 与守卫目标相反。这里拒绝本次操作（503，可重试），而不是静默删除。
+        log.warning(f"engine tag last-role guard failed (rid={rid} tag={tag}): {_ge}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "ROLE_GUARD_UNAVAILABLE",
+            "code_note": "last-role guard unavailable, refusing to change tags",
+            "message": "暂时无法校验角色数量，已拒绝本次修改，请稍后重试",
+        }) from _ge
+    if _empty:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "EMPTY_ROLE_TAGS",
+            "message": "至少要保留一个角色（「全能」或任一角色），不能全部取消——空角色会让该引擎对任何任务都不再可选",
+        })
+
+
 @router.delete("/agent-runtimes/{rid}/tags/{tag}", operation_id="settings_engine_tag_delete", summary="Delete engine tag", description="Deletes an engine tag.")
-def delete_engine_tag(rid: int, tag: str, user: dict = Depends(require_no_session_token)):
-    """删除引擎标签"""
+def delete_engine_tag(rid: int, tag: str, request: Request,
+                      user: dict = Depends(require_settings_runtime_owner_or_admin)):
+    """删除引擎标签（不允许删掉最后一个角色行，见 2026-11-23 裁定）"""
     from src.kernel.session_manager import db, db_lock
     tag = tag.strip().lower()
+    # QA I3：判定与删除放在同一把锁内，避免 check-then-act 竞态（并发两次删除各看到 2 行）
     with db_lock:
+        _guard_last_role_or_400(rid, tag)
         c = db.cursor()
         try:
             from src.kernel.domain_read import runtime_lib as _rt_del
@@ -2731,6 +2970,7 @@ def delete_engine_tag(rid: int, tag: str, user: dict = Depends(require_no_sessio
             db.rollback()
             raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
     log.info(f"Engine tag deleted: runtime={rid} tag={tag}")
+    _audit_engine_tag_change("delete", rid, tag, user, request)
     return {"message": f"标签 {tag} 已删除"}
 
 class EventActionFilterBody(BaseModel):
@@ -3116,10 +3356,23 @@ def _attach_engine_models(runtimes: list[dict]) -> None:
       服务端读本机配置兜底（model_source=local_config，复用 worker 同一解析器）
     仅附加模型名字段，绝不输出 base_url/api_key/环境变量值。
     """
-    from src.domains.runtime.public import detect_engine_model
+    # Issue #3414：自部署机若连 public 门面本身都陈旧/缺符号，
+    # ``from src.domains.runtime.public import detect_engine_model`` 会抛 ImportError →
+    # /agent-runtimes 500 → 引擎绑定/派单链路整体断裂（新任务 runtime_id=0 永久 queued）。
+    # 说明：public wrapper 调用期的 engine_model 导入已由下方内层 try/except 兜住；
+    # 本外层降级只覆盖「public 门面自身导入失败」这一场景。模型附加是增强字段，
+    # 按 engine_model 自身降级原则（任何解析失败返回空串）此处必须 fail-open：
+    # 导入失败仅告警，跳过 local_config 兜底，recent_models（DB 聚合）照常附加。
+    try:
+        from src.domains.runtime.public import detect_engine_model
+    except Exception as e:
+        log.warning(f"agent-runtimes: engine_model import degraded (Issue #3414): {e}")
+        detect_engine_model = None
     recent = _recent_models_by_runtime([rt.get("id") for rt in runtimes])
     for rt in runtimes:
         rt["recent_models"] = recent.get(rt.get("id"), [])
+        if detect_engine_model is None:
+            continue
         if not (rt.get("model_name") or "") and (rt.get("credential_id") or 0) == 0:
             try:
                 _m = detect_engine_model(rt.get("name") or "")

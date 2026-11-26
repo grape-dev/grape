@@ -25,13 +25,15 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.routing import APIRoute
 
 from src.api.version_check import ensure_python_version
+# Issue #4248：全局异常处理器的唯一实现（本模块 build_app 只装配、不再内联一份）
+from src.api.exception_handlers import install_exception_handlers
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
-from src.api.frontend_flags import apply_feature_flags
+from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
 # Issue #2784：契约版本号单一来源（健康探针与 /openapi.json 必须是同一个号）
 from src.api.contract_versioning import CONTRACT_VERSION
 from src.kernel.config import log
-from src.kernel.config import (issue_var, request_id_var, repo_var, seq_var, span_id_var,
-                               trace_id_var, user_var)
+from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
+                               span_id_var, trace_id_var, user_var)
 
 __all__ = [
     "ensure_python_version",
@@ -40,9 +42,14 @@ __all__ = [
     "attach_frontend",
     "init_process_db",
     "is_loopback",
+    "is_direct_loopback",
     "include_selected",
     "check_and_sync_templates",
     "attach_internal_routes",
+    "has_route",
+    "assert_route_registry_unique",
+    "route_registry_conflicts",
+    "RouteRegistryConflict",
 ]
 
 
@@ -61,6 +68,17 @@ def is_loopback(request: Request) -> bool:
     if xri in ("127.0.0.1", "::1"):
         return True
     return False
+
+
+def is_direct_loopback(request: Request) -> bool:
+    """判断直连来源是否为本机（**不信任** X-Forwarded-For / X-Real-IP）。
+
+    Issue #3969 复审 R7：worker uvicorn 绑 0.0.0.0，直连端口即可伪造 XFF 为 127.0.0.1；
+    `/internal/*` 等危险端点必须只看 TCP 对端（`request.client.host`），否则绕过网关
+    deny 就能触发摘流。普通只读健康探针可保留 `is_loopback()`（兼容反代）。
+    """
+    client = request.client
+    return bool(client and client.host in ("127.0.0.1", "::1", "localhost"))
 
 
 def build_app(
@@ -147,13 +165,10 @@ def build_app(
         """前端会话保活 / Failed to fetch 恢复预检的轻量探针（无鉴权、不查 DB、浏览器可达）。"""
         return {"ok": True, "ts": _dt.now(_tz.utc).isoformat()}
 
-    @app.exception_handler(Exception)
-    async def global_exception_handler(request: Request, exc: Exception):
-        # Issue #380/#395: 异常原文（含 DB/SQL 错误细节）不回显给客户端——原文仅落服务端日志，
-        # 响应体返回通用文案 + request_id（便于关联排障）
-        log.warning(f"API error ({request.url.path}): {exc}")
-        rid = request.scope.get("request_id", "-")
-        return JSONResponse(status_code=500, content={"code": 500, "message": "服务器内部错误，请稍后重试", "request_id": rid})
+    # Issue #4248：全局兜底处理器只有一份实现（exception_handlers.py），此处只做装配。
+    # 各入口在 build_app 之后再次调用 install_exception_handlers 是幂等的 no-op，
+    # 不再出现「后注册覆盖前者、改动落在不生效的那份」。
+    install_exception_handlers(app)
 
     return app
 
@@ -176,6 +191,15 @@ def _redact_path(path: str) -> str:
 _LOG_SKIP_PATHS = frozenset({"/health", "/healthz", "/readyz", "/metrics"})
 # Worker 轮询路径跳过请求日志（13 台 worker × 3s × 3 请求 = ~24 行/秒, 膨胀日志）
 _LOG_SKIP_PREFIXES = ("/api/runtime/runtimes/", "/api/runtime/heartbeat", "/api/runtime/tasks/", "/api/ping")
+
+# Issue #3699：trace 中继禁用态（主控未配 OTLP_RELAY_TARGET）是配置态 feature-off，
+# 不是事故。中继侧用该响应头标记；访问日志据此把 503 降为 debug，避免每批 worker
+# 上报都刷 ERROR。上游 LGTM 故障透传的 5xx 不带该头 → 仍按 ERROR 记录。
+_RELAY_DISABLED_HEADER = "x-grape-trace-relay"
+
+
+def _is_relay_disabled_503(status: int, headers) -> bool:
+    return status == 503 and (headers.get(_RELAY_DISABLED_HEADER) or "") == "disabled"
 
 
 _ISSUE_PATH_RE = _re.compile(r"^/api/issues/([^/]+)")
@@ -258,6 +282,7 @@ def _attach_request_log(app: FastAPI) -> None:
 
         # 从请求路径提取 repo_key（如 /api/dashboard/requiredsa/hello-flask → requiredsa/hello-flask）
         path = request.url.path
+        token_path = path_var.set(path)
         _repo = ""
         _path_parts = path.strip("/").split("/")
         if len(_path_parts) >= 4 and _path_parts[0] == "api":
@@ -337,14 +362,23 @@ def _attach_request_log(app: FastAPI) -> None:
         skip_log = path in _LOG_SKIP_PATHS or path.startswith(_LOG_SKIP_PREFIXES)
         start = _time.time()
         status = 500
+        relay_disabled = False
         try:
             response = await call_next(request)
             status = response.status_code
+            # 需在 return 前取：finally 里 response 未绑定（call_next 抛异常分支）
+            relay_disabled = _is_relay_disabled_503(status, response.headers)
             response.headers["X-Request-ID"] = rid
             return response
         except Exception:
             raise
         finally:
+            # Issue #4458 A 组：最后处理的请求写进进程退出记录（skip_log 的健康探针也记）。
+            try:
+                from src.kernel.service_lifecycle import record_request
+                record_request(request.method, _redact_path(path), status)
+            except Exception:
+                pass
             if not skip_log:
                 duration = (_time.time() - start) * 1000
                 redacted_path = _redact_path(path)
@@ -355,11 +389,18 @@ def _attach_request_log(app: FastAPI) -> None:
                     "duration_ms": round(duration),
                 }
                 msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
-                # 同 middleware.py：RUM 反代未配置时 /faro/collect 固定 503（feature-off，非事故）
-                if redacted_path == "/faro/collect" and status == 503:
+                # 同 middleware.py：RUM 反代未配置时 /faro/collect 与 /api/faro/collect 固定 503（feature-off，非事故）
+                if redacted_path in ("/faro/collect", "/api/faro/collect") and status == 503:
                     _log.debug(msg, extra=extra)
                 elif status >= 500:
-                    _log.error(msg, extra=extra)
+                    # Issue #3699：中继禁用（配置缺失）是 feature-off，非事故 → debug；
+                    # 其他 5xx（含上游 LGTM 故障透传）保持 ERROR，不被误抑制。
+                    if relay_disabled:
+                        _log.debug(msg, extra=extra)
+                    else:
+                        _log.error(msg, extra=extra)
+                # 499（客户端中止）无需单列：它已由下方 `status >= 400` 记 warning，
+                # 本就不进 5xx ERROR / 错误率（Issue #4248）。
                 elif status == 401:
                     if path.startswith("/api/runtime/"):
                         _log.warning(msg, extra=extra)
@@ -382,6 +423,7 @@ def _attach_request_log(app: FastAPI) -> None:
                     except Exception as _exc:
                         log.debug(f"api_latency_log insert skipped: {_exc}")
             request_id_var.reset(token_rid)
+            path_var.reset(token_path)
             repo_var.reset(token_repo)
             user_var.reset(token_uid)
             issue_var.reset(token_issue)
@@ -442,11 +484,14 @@ def init_process_db() -> None:
     _load_accounts()
 
 
-def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = False) -> None:
+def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = False,
+                  drain_file: "str | None" = None) -> None:
     """Liveness / readiness health endpoints.
 
     - /health: liveness（loopback 内网专用，外网 403）；返回 service 名便于四进程区分
     - /healthz + /readyz + /health/realtime + /metrics: Mgmt 进程独占（readiness=True）
+    - drain_file（Issue #3969）：停机摘流标记存在时 /readyz 立即 503 not_ready，
+      供 systemd ExecStartPost/ExecStop 与发布编排判定；未传则不做摘流判定。
     """
     _PROCESS_STARTED_AT = _dt.now(_tz.utc).isoformat()
 
@@ -498,8 +543,20 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
         if cached and now < _readiness_cache["expires_at"]:
             return cached
 
+        # Issue #3969：排空期优先判 not_ready，且短路 DB 探测（停机中不再服务新流量）。
+        if drain_file and os.path.exists(drain_file):
+            resp = JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "checks": {"draining": "draining"}},
+            )
+            _readiness_cache["result"] = resp
+            _readiness_cache["expires_at"] = now + _READINESS_CACHE_TTL
+            return resp
+
         from src.kernel.session_manager import db, db_lock
         checks = {"db": "ok", "tables": "ok"}
+        if drain_file:
+            checks["draining"] = "false"
         status = "ok"
         http_status = 200
         try:
@@ -694,9 +751,13 @@ def attach_frontend(app: FastAPI) -> None:
 
     # Vue 迁移后的静态根：优先 frontend/shell（本仓布局），回退 arch 线的 static
     _api_dir = os.path.dirname(os.path.abspath(__file__))
-    _legacy_dir = os.path.join(_api_dir, "frontend", "shell")
-    STATIC_DIR = _legacy_dir if os.path.isdir(_legacy_dir) else os.path.join(_api_dir, "static")
+    # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），先于 /static 注册；
+    # 其它资源（html/img/locales/vendor）仍来自 shell/。
+    from src.api.frontend_assets import resolve_frontend_static_dirs
+    STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if os.path.isdir(STATIC_DIR):
+        if STATIC_JS_DIR and not any(getattr(r, "name", None) == "static_js" for r in app.routes):
+            app.mount("/static/js", StaticFiles(directory=STATIC_JS_DIR), name="static_js")
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     # Vue 构建产物（phase 1 Gate 0 方案 A 的临时挂载）：迁移前保持与 /static-vue 等价入口
@@ -872,13 +933,16 @@ document.documentElement.classList.remove('i18n-loading');})();
                 f'<script>window.__EMAIL_CONFIGURED__={val};document.documentElement.className+=" {cls} {oauth_classes}";'
                 f'window.__OAUTH_CONFIGURED__={oauth_json};'
                 f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
-                f'window.__I18N_BOOST__={boost_json};</script>'
+                f'window.__I18N_BOOST__={boost_json};'
+                f'window.__FARO_ENABLED__={"true" if faro_enabled() else "false"};</script>'
             )
             html = html.replace('</head>', head_inject + '</head>', 1)
             html = html.replace('</body>', _EARLY_TRANSLATE_SCRIPT + '</body>', 1)
             html = html.replace('</head>', _EARLY_EXCHANGE_SCRIPT + '</head>', 1)
             # Issue #3395：注入前端功能开关（flag=0 时移除侧边栏插件入口整块）
             html = apply_feature_flags(html)
+            # 前端 RUM（Faro）：未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复
+            html = apply_faro_toggle(html)
             return html
 
         def _serve_auth_page(filename: str) -> HTMLResponse:
@@ -1042,6 +1106,7 @@ def include_selected(
     router,
     methods=None,
     paths=None,
+    exclude_ops=None,
 ) -> None:
     """把已有 APIRouter 中满足条件（HTTP method / 路径子串）的路由挂到 app 上。
 
@@ -1049,9 +1114,13 @@ def include_selected(
     不复制 handler、不改共享路由文件。mount 后的路由对象保留原有 path/methods/
     dependencies/openapi 元数据。
 
-    - methods: 允许的 HTTP method 集合（如 {"GET"} / {"POST"}）；None=全部
-    - paths:   路径子串过滤器（任一命中即挂载）；None=全部
+    - methods:     允许的 HTTP method 集合（如 {"GET"} / {"POST"}）；None=全部
+    - paths:       路径子串过滤器（任一命中即挂载）；None=全部
+    - exclude_ops: 需要排除的 `(METHOD, path)` 集合（Issue #3757）。用于「同一批
+      handler 已被另一个 router 挂过」的场景——交集若补挂进来，同一端点会进
+      `app.routes` 两遍，契约的 operationId / (method,path) 唯一性随之失守。
     """
+    _excluded = {(str(m).upper(), p) for m, p in (exclude_ops or set())}
     routes = []
     for r in router.routes:
         if not isinstance(r, APIRoute):
@@ -1060,11 +1129,110 @@ def include_selected(
             continue
         if paths is not None and not any(p in r.path for p in paths):
             continue
+        if _excluded and any((str(m).upper(), r.path) in _excluded for m in (r.methods or set())):
+            continue
         routes.append(r)
     if routes:
         from fastapi import APIRouter
         sub = APIRouter(routes=routes)
         app.include_router(sub)
+
+
+def has_route(app: FastAPI, path: str, method: str = None) -> bool:
+    """幂等装配判定：app 上是否已注册该 path（可选限 method）（Issue #3757）。
+
+    用途：同一批端点被两个装配函数（`attach_health` / `attach_frontend` 与
+    `install_health_endpoints` / `install_spa_routes`）依次装配时，先注册者才是
+    生效实现（Starlette 按注册顺序匹配），第二份必须跳过而非再注册一遍。
+    """
+    _m = str(method).upper() if method else None
+    for route in getattr(app, "routes", []) or []:
+        if getattr(route, "path", None) != path:
+            continue
+        if _m is None:
+            return True
+        methods = {str(m).upper() for m in (getattr(route, "methods", None) or set())}
+        if _m in methods:
+            return True
+    return False
+
+
+class RouteRegistryConflict(RuntimeError):
+    """路由注册表违反契约唯一性（Issue #3757）。"""
+
+
+def _contract_surface_ops(app: FastAPI) -> list:
+    """列出进 OpenAPI 契约的路由 `(METHOD, path, operation_id)`（Issue #3757）。
+
+    口径与 `openapi.py` 对齐：只算 `/api/` 前缀且 `include_in_schema` 不为 False 的
+    路由（内部端点 / 健康探针 / SPA 兜底不进契约，也不是 operationId 警告的来源）。
+    `app.routes` 在 fastapi>=0.140 是 `_IncludedRouter` 惰性包装，必须复用
+    `openapi._iter_routes` 展开——直接读 `r.path` 会取不到 APIRoute，门禁假绿。
+    """
+    from src.api.openapi import _iter_routes
+
+    ops = []
+    for route in getattr(app, "routes", []) or []:
+        for r in _iter_routes(route):
+            if getattr(r, "include_in_schema", True) is False:
+                continue
+            path = getattr(r, "path", None)
+            if not path or not str(path).startswith("/api/"):
+                continue
+            for m in (getattr(r, "methods", None) or set()):
+                ops.append((str(m).upper(), path, getattr(r, "operation_id", None)))
+    return ops
+
+
+def route_registry_conflicts(app: FastAPI) -> list:
+    """返回契约面重复注册项（空列表 = 唯一性成立）。
+
+    FastAPI 对 operationId 重复只打 `UserWarning`，schema 里后写覆盖前写：契约的
+    唯一性承诺实际失守但进程照常启动（Issue #3757 实测 456 个 id 各告警一次）。
+    """
+    from collections import Counter
+
+    ops = _contract_surface_ops(app)
+    errors = []
+    seen_ops = {}
+    seen_ids = {}
+    for method, path, operation_id in ops:
+        key = (method, path)
+        if key in seen_ops:
+            errors.append(f"duplicate route registration: {method} {path}")
+        else:
+            seen_ops[key] = method
+        # operation_id 缺省时 FastAPI 用 route.unique_id 作契约 id；这里只校验
+        # 显式声明的 id（隐式 id 由 `(method,path)` 唯一性覆盖）。
+        if not operation_id:
+            continue
+        if operation_id in seen_ids:
+            errors.append(
+                f"duplicate operationId '{operation_id}' at "
+                f"{seen_ids[operation_id]} and {method} {path}")
+        else:
+            seen_ids[operation_id] = f"{method} {path}"
+    if errors:
+        _dupe = Counter(e.split(":")[0] for e in errors)
+        errors.append(f"contract surface: {len(ops)} operations, "
+                      f"{len(set((m, p) for m, p, _ in ops))} distinct (method,path), "
+                      f"{len(set(i for _, _, i in ops if i))} distinct operationId "
+                      f"({dict(_dupe)})")
+    return errors
+
+
+def assert_route_registry_unique(app: FastAPI) -> None:
+    """启动自检：契约面 (method,path) 与 operationId 必须严格唯一（Issue #3757）。
+
+    应用组装完成后调用（本仓入口：`src/api/grape_server.py`）。重复即抛
+    `RouteRegistryConflict` fail-fast，不再依赖 FastAPI 的 UserWarning。
+    """
+    conflicts = route_registry_conflicts(app)
+    if not conflicts:
+        return
+    raise RouteRegistryConflict(
+        f"route registry violates contract uniqueness ({len(conflicts)} conflict line(s)): "
+        + " | ".join(conflicts))
 
 
 def attach_internal_routes(app: FastAPI, domain: str) -> None:

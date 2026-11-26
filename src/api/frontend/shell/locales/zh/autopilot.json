@@ -42,7 +42,10 @@
     "menu_edit": "✎ 编辑",
     "menu_delete": "🗑 删除",
     "confirm_delete_selected": "确定删除选中的 {{count}} 个任务吗？",
-    "confirm_delete_one": "确定删除此任务吗？"
+    "confirm_delete_one": "确定删除此任务吗？",
+    "not_dispatchable": "不可派发（指令为空）",
+    "not_dispatchable_payload": "不可派发（指令命中凭据外传风险）",
+    "not_dispatchable_payload_repeat": "不可派发（同一指令重复被拒，已熔断）"
   },
   "form": {
     "edit_title": "编辑自动化",
@@ -179,6 +182,7 @@
     "engine_count": "{{count}} 个引擎",
     "engine_detached_hint": "绑定的引擎 ",
     "engine_detached_rebind": " 已离线（超 8 小时）被系统从场景移除，任务绑定仍保留，请自行调整或重新绑定。",
+    "engine_detached_unavailable": "解绑信息暂不可用（引擎解绑记录查询失败），请稍后重试。",
     "max_retry_label": "最大重试:",
     "created_at_label": "创建时间:",
     "instruction_label": "任务指令:",
@@ -191,7 +195,12 @@
     "subscribe": "订阅飞书通知",
     "subscribed": "已订阅",
     "subscribe_on": "已开启订阅",
-    "subscribe_off": "已取消订阅"
+    "subscribe_off": "已取消订阅",
+    "not_dispatchable_title": "已启用但不可派发",
+    "not_dispatchable_desc": "任务指令为空，补齐巡检指令后将自动恢复按 cron 派发",
+    "not_dispatchable_fix": "补齐指令",
+    "not_dispatchable_payload_desc": "任务指令命中凭据外传载荷审查（如内联口令、预签名上传链接），已停止派发；请移除指令中的凭据并改用平台安全凭据注入后保存。",
+    "not_dispatchable_payload_repeat_desc": "同一指令已多次被拒并进入死信，已停止派发；请修改指令（移除凭据 / 改用安全凭据）后保存以恢复按 cron 派发。"
   },
   "advanced": {
     "save": "保存",

@@ -40,6 +40,9 @@ from src.kernel.owner_db import db_pair
 # 都是 runtime 基表，进程本域连接会 1146（通知因此静默不发）。绑 runtime owner 代理。
 db, db_lock = db_pair("runtime")
 
+# Issue #3510：user id 归一内核唯一入口（UUID 账号原样保留）
+from src.kernel.user_ids import norm_uid
+
 log = logging.getLogger(__name__)
 
 RETRY = 2                 # 每渠发送尝试次数（1 次首发 + 1 次重试）
@@ -61,6 +64,7 @@ _STATS: dict[str, int] = {
     "degraded_text": 0,       # 卡片降级为文本（无 RICH_CARD）
     "deduped": 0,
     "queued": 0,              # #2261：入队待租约持有实例接力（engine_down/offline 场景）
+    "channel_paused": 0,      # #3799：渠道被风控暂停 → 不投递（内容留 pending，恢复后补投）
 }
 
 
@@ -203,7 +207,7 @@ def _db_cursor():
             log.debug(f"src/domains/runtime/im/notify.py cursor close skipped: {_e}")
 
 
-def active_targets(user_id) -> list[dict]:   # Issue #3510：接受 UUID 字符串
+def active_targets(user_id: int | str) -> list[dict]:   # Issue #3510：接受 UUID 字符串
     """该用户可通知的安装：每渠道取最新一条 active（多渠并存全都要）。"""
     from src.domains.mgmt import public as mgmt_public
     out: list[dict] = []
@@ -301,8 +305,13 @@ def _engine():
     return resolve_engine()
 
 
-def _issue_owner(repo_key: str, issue_number: "int | str") -> tuple[int, str, str]:
-    """(user_id, conv_id, title) —— 通知目标缺失时为空值。"""
+def _issue_owner(repo_key: str, issue_number: "int | str") -> tuple[int | str, str, str]:
+    """(user_id, conv_id, title) —— 通知目标缺失时为空值。
+
+    ``issue.user_id`` 是 TEXT（D105 后可为 UUIDv7），这里统一走 ``norm_uid``：
+    数字转 int、UUID 原样保留字符串（Issue #3510），避免 UUID 归属 Issue 的通知被
+    裸 ``int()`` 抛 ValueError 后静默吞成 uid=0。
+    """
     try:
         with db_lock:
             c = db.cursor()
@@ -312,7 +321,7 @@ def _issue_owner(repo_key: str, issue_number: "int | str") -> tuple[int, str, st
                 (repo_key, native_issue_number(issue_number))).fetchone()
         if not row:
             return 0, "", ""
-        return int(row[0] or 0), str(row[1] or ""), str(row[2] or "")
+        return norm_uid(row[0] or 0), str(row[1] or ""), str(row[2] or "")
     except Exception as e:
         log.warning("[im-notify] resolve issue owner failed %s#%s: %s", repo_key, issue_number, e)
         return 0, "", ""
@@ -369,7 +378,20 @@ def _render(channel, channel_type: str, card, text_card=None) -> tuple[Any, bool
 
 async def _deliver(engine, target: dict, chat_id: str, card,
                    text_card=None) -> tuple[bool, bool, str]:
-    """(ok, degraded, reason)。单个渠道内重试 RETRY 次。"""
+    """(ok, degraded, reason)。单个渠道内重试 RETRY 次。
+
+    Issue #3799：发送前查渠道健康——暂停（ret=-14 风控）的渠道直接返回
+    `channel_paused`，不再把 outbox 行打成 failed（内容随行保留，恢复后补投）。
+    """
+    health = getattr(engine, "health_tracker", None) if engine is not None else None
+    if health is not None:
+        try:
+            # 首次调用是全表 SELECT（同步 sqlite）→ 移出事件循环（PR #1983 审查 Optional）
+            if await asyncio.to_thread(health.is_paused,
+                                       str(target.get("installation_id") or "")):
+                return False, False, "channel_paused"
+        except Exception as e:      # 健康态读失败 → fail-open，走原路径
+            log.debug("[im-notify] health check skipped: %s", e)
     sup = getattr(engine, "supervisor", None)
     entry = getattr(sup, "_channels", {}).get(target["installation_id"]) if sup else None
     if not entry:
@@ -392,11 +414,15 @@ async def _deliver(engine, target: dict, chat_id: str, card,
 
 
 def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
-                  conv_id: str, uid, note: str) -> dict:
-    """入队 payload（键集 = _PAYLOAD_KEYS，消费侧 build_cards_from_payload 同口径）。"""
+                  conv_id: str, uid: int | str, note: str) -> dict:
+    """入队 payload（键集 = _PAYLOAD_KEYS，消费侧 build_cards_from_payload 同口径）。
+
+    ``user_id`` 统一走 ``norm_uid``：数字仍是 int（兼容既有消费侧），UUID 保留字符串
+    （Issue #3510）。不要再在消费侧对它做裸 ``int()``。
+    """
     return {"kind": kind, "text": text, "repo_key": repo_key or "",
             "issue_number": native_issue_number(issue_number or 0), "conv_id": conv_id or "",
-            "user_id": uid, "note": note}
+            "user_id": norm_uid(uid), "note": note}
 
 
 def _event_bucket() -> str:
@@ -431,7 +457,7 @@ async def _backfill_existing_row(track: str, ctype: str,
     return True
 
 
-async def _handle_target(target: dict, *, uid, kind: str, text: str,
+async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                          repo_key: str, issue_number: int, conv_id: str,
                          note: str, eng, dedupe: bool, OB) -> None:
     """单渠道：入队 → 认领 → 投递 → 落终态（notify_user 的循环体，QA #1314 S2 抽取）。"""
@@ -503,6 +529,24 @@ async def _handle_target(target: dict, *, uid, kind: str, text: str,
         # 行保持 pending（不置失败）：等租约持有者消费 —— 引擎不在本进程不是行的错
         return
 
+    # Issue #3799：暂停渠道不投递（先于认领判，行保持 pending，内容不丢）
+    health = getattr(eng, "health_tracker", None) if eng is not None else None
+    if health is not None:
+        try:
+            # 同步 sqlite 读移出事件循环（PR #1983 审查 Optional）
+            if await asyncio.to_thread(health.is_paused, inst):
+                _bump("channel_paused")
+                skipped[ctype] = "channel_paused"
+                # 在 **target** 上打标记（PR #1983 R2 复审 Optional）：`skipped` 是
+                # ctype 级汇总，同类型多安装时健康那条会被误判成暂停（并在收尾记一次
+                # 降级、覆盖 skipped 文案）。
+                target["_paused_reason"] = "channel_paused"
+                log.info("[im-notify] channel paused, delivery deferred inst=%s type=%s",
+                         inst, ctype)
+                return
+        except Exception as e:      # 健康态读失败 → fail-open，走原路径
+            log.debug("[im-notify] health check skipped inst=%s: %s", inst, e)
+
     # 内联投递前原子认领（QA #1314 M1）：pending → sending，与 1s 消费者互斥
     if OB is not None and track:
         try:
@@ -551,7 +595,7 @@ async def _handle_target(target: dict, *, uid, kind: str, text: str,
             log.warning("[im-notify] outbox mark failed inst=%s: %s", inst, e)
 
 
-async def notify_user(user_id, kind: str, text: str, *,
+async def notify_user(user_id: int | str, kind: str, text: str, *,
                       repo_key: str = "", issue_number: int = 0, conv_id: str = "",
                       targets: Optional[Iterable[dict]] = None,
                       engine: Any = None, dedupe: bool = True) -> dict:
@@ -568,7 +612,7 @@ async def notify_user(user_id, kind: str, text: str, *,
          由持有该安装租约的 A 实例消费者接力（≤1s 轮询）；
       4. 同单号已存在（sent/sending/pending/failed...）→ 本轮不再投递（防重复发送）。
     """
-    uid = _norm_uid(user_id)   # Issue #3510：UUID 账号不得 int() 强转
+    uid = norm_uid(user_id or 0)      # UUID 原样保留；数字仍为 int（Issue #3510）
     if not uid:
         return {"skipped": "no_user", "sent": [], "failed": []}
     key = f"{uid}:{kind}:{repo_key}:{issue_number}"
@@ -600,25 +644,42 @@ async def notify_user(user_id, kind: str, text: str, *,
         for target in pick
     ])
 
+    # 已成功的 target（installation → channel_type）。降级判定按 **installation** 区分
+    # 「其它渠道」（PR #1983 审查 Optional）：同一收件人另一条**同类型**健康微信实例
+    # 送达也是成功降级，不能按 channel_type 去重记成 no_fallback。
+    ok_by_inst = {str(t.get("installation_id") or ""): str(t.get("channel_type") or "")
+                  for t in pick if t.get("_sent")}
     sent = [c for t in pick for c in t.pop("_sent", [])]
     failed = [c for t in pick for c in t.pop("_failed", [])]
     skipped: dict = {}
     for t in pick:
         skipped.update(t.pop("_skipped", {}))
 
+    # Issue #3799：暂停渠道的降级记录——本次扇出里已成功的其它安装即「改用 X 且成功」；
+    # 一个都没有 → no_fallback（内容留在 outbox pending，恢复后补投）。
+    health = getattr(eng, "health_tracker", None) if eng is not None else None
+    if health is not None:
+        for target in pick:
+            # 按 target 标记判定（PR #1983 R2 复审 Optional）：同类型两条安装时
+            # ctype 级 `skipped` 分不清哪条被暂停，健康那条会被误记一次降级。
+            paused = str(target.pop("_paused_reason", "") or "")
+            ctype = str(target.get("channel_type") or "")
+            inst = str(target.get("installation_id") or "")
+            if not ctype or not inst or paused != "channel_paused":
+                continue
+            alt = next((c for i2, c in ok_by_inst.items() if i2 != inst and c), "")
+            if alt:
+                skipped[ctype] = f"channel_paused_degraded_to:{alt}"
+            try:
+                # 事件循环内不做同步 sqlite 写（insert+commit）：与 outbox 侧口径一致
+                await asyncio.to_thread(health.record_degraded_delivery,
+                                        inst, ctype, to=alt, ok=bool(alt))
+            except Exception as e:      # 降级记录失败不得影响通知结果
+                log.warning("[im-notify] record degradation failed inst=%s: %s", inst, e)
+
     log.info("[im-notify] kind=%s user=%s issue=%s#%s sent=%s failed=%s skipped=%s",
              kind, uid, repo_key, issue_number, sent, failed, skipped)
     return {"sent": sent, "failed": failed, "skipped": skipped}
-
-
-def _norm_uid(value):
-    """user id 归一：纯数字转 int，其余（D105 后 grape_accounts.id 是 UUID）原样保留。
-
-    实现收敛在 `outbox.norm_user_id`（出单号与异步投递同一口径，Issue #3510）。
-    """
-    from src.domains.runtime.im.outbox import norm_user_id
-
-    return norm_user_id(value)
 
 
 def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True) -> bool:
@@ -630,7 +691,7 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True) -
     """
     from src.domains.runtime.im import outbox as OB
 
-    uid = _norm_uid(user_id)
+    uid = norm_uid(user_id or 0)   # UUID 原样保留，禁止裸 int()（Issue #3510）
     if not uid:
         return False
     try:
@@ -670,13 +731,15 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True) -
     return queued
 
 
-def schedule_notify(user_id, kind: str, text: str, **kw) -> bool:
-    """fire-and-forget；**没有事件循环时同步入队**（不再静默 skip）。
+def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
+    """fire-and-forget（调用方不等待通知发送，不阻塞主流程）。
 
-    返回是否真的产生了一次通知动作（调度成功或入队成功），上层据此判断成败，
-    不再出现「no running loop, skip」却对外报成功（Issue #3469 复审 P1）。
+    返回是否真的产生了一次通知动作（调度成功或入队成功）：UUID/数字账号均经
+    ``norm_uid`` 归一（Issue #3510：UUID 原样保留、禁止裸 int()，无有效 uid 返回
+    ``False``）；无运行中事件循环时同步入队（Issue #3469 复审 P1），不再静默
+    skip 却对外报成功。
     """
-    uid = _norm_uid(user_id)
+    uid = norm_uid(user_id or 0)      # UUID 原样保留，禁止裸 int()（Issue #3510）
     if not uid:
         return False
     try:

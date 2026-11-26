@@ -14,7 +14,10 @@ class MgmtService(ABC):
 
     @abstractmethod
     def get_repo_webhook_config(self, repo_key: str) -> dict:
-        """B 校验 webhook token——返回 repo_key, webhook_token, bot_username, org_id。"""
+        """B 校验 webhook token——返回 repo_key, webhook_token, bot_username, org_id, webhook_id。
+
+        webhook_id 为平台记录的 hook id（Issue #3906），仅供拒绝日志诊断，不参与验签。
+        """
 
     @abstractmethod
     def get_agent_session(self, repo_key: str, agent_type: str) -> dict:

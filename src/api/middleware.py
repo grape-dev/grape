@@ -74,6 +74,15 @@ _LOG_SKIP_PATHS = frozenset({"/health", "/healthz", "/readyz", "/metrics"})
 # Worker 轮询路径跳过请求日志（13 台 worker × 3s × 3 请求 ≈ 24 行/秒）
 _LOG_SKIP_PREFIXES = ("/api/runtime/runtimes/", "/api/runtime/heartbeat", "/api/runtime/tasks/", "/api/ping")
 
+# Issue #3699：trace 中继禁用态（主控未配 OTLP_RELAY_TARGET）是配置态 feature-off，
+# 不是事故。中继侧用该响应头标记；访问日志据此把 503 降为 debug。与 server_common.py
+# 的同名判据保持一致（单进程/四进程共用一套分级口径）。
+_RELAY_DISABLED_HEADER = "x-grape-trace-relay"
+
+
+def _is_relay_disabled_503(status: int, headers) -> bool:
+    return status == 503 and (headers.get(_RELAY_DISABLED_HEADER) or "") == "disabled"
+
 
 def _redact_path(path: str) -> str:
     """webhook 路径中的 token 段替换为 [redacted]。"""
@@ -85,6 +94,29 @@ def _redact_path(path: str) -> str:
     return _WEBHOOK_PREFIX + "[redacted]"
 
 
+_GIT_REPO_PATH_PREFIX = "/api/git-repo/"
+
+
+def _git_repo_identity_guard(path: str) -> dict | None:
+    """Issue #4087：git-repo 路径身份段硬校验（返回 400 detail，None=放行）。
+
+    只拦「空段 / ``.`` / ``..``」——owner/repo 任一段为空（双斜杠）即畸形，所有平台方言
+    都非法；正常内容（含 GitLab 多级 owner 命名空间）一律放行，不在此处做含 ``/`` 判定
+    （该判定由 ``_repo_token`` 按 provider 方言做，避免误伤 gitlab 子组仓库）。
+    """
+    if not path.startswith(_GIT_REPO_PATH_PREFIX):
+        return None
+    segs = path[len(_GIT_REPO_PATH_PREFIX):].split("/")
+    owner = segs[0] if len(segs) > 0 else ""
+    repo = segs[1] if len(segs) > 1 else ""
+    if (not owner or not repo or owner in (".", "..") or repo in (".", "..")):
+        return {"code": 400, "error_code": "INVALID_REPO_FULL_NAME",
+                "reason": "INVALID_REPO_FULL_NAME",
+                "message": ("invalid repository path: owner and repo segments must be "
+                            f"non-empty (got {owner!r}//{repo!r})")}
+    return None
+
+
 def install_request_middleware(app: FastAPI) -> None:
     """request_id 注入 + HTTP 请求日志中间件（与 main.py 原实现一致）。"""
 
@@ -92,6 +124,18 @@ def install_request_middleware(app: FastAPI) -> None:
     async def request_id_and_log_middleware(request: Request, call_next):
         rid = request.headers.get("X-Request-ID") or _uuid.uuid4().hex[:12]
         request.scope["request_id"] = rid
+
+        # Issue #4087：git-repo 畸形路径（空 owner/repo 段 → 双斜杠）预路由拦截。
+        # 空段路径匹配不到路由会落到框架层恒 405，掩盖真正的仓库身份错位；这里前置
+        # 返回 400 + INVALID_REPO_FULL_NAME，让畸形路径不进路由（不设置 contextvar，
+        # 直接 return 不触发 finally 的 reset 泄漏）。
+        _bad = _git_repo_identity_guard(request.url.path)
+        if _bad is not None:
+            from fastapi.responses import JSONResponse
+            _log.warning(f"{request.method} {request.url.path} status=400 [invalid repo identity]")
+            return JSONResponse(status_code=400, content={"detail": _bad},
+                                headers={"X-Request-ID": rid})
+
         token_rid = request_id_var.set(rid)
 
         # 从请求路径提取 repo_key
@@ -179,9 +223,12 @@ def install_request_middleware(app: FastAPI) -> None:
         skip_log = path in _LOG_SKIP_PATHS or path.startswith(_LOG_SKIP_PREFIXES)
         start = time.time()
         status = 500
+        relay_disabled = False
         try:
             response = await call_next(request)
             status = response.status_code
+            # 需在 return 前取：finally 里 response 未绑定（call_next 抛异常分支）
+            relay_disabled = _is_relay_disabled_503(status, response.headers)
             response.headers["X-Request-ID"] = rid
             return response
         except Exception:
@@ -197,12 +244,19 @@ def install_request_middleware(app: FastAPI) -> None:
                     "duration_ms": round(duration),
                 }
                 msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
-                # RUM 反代未配置（GRAPE_FARO_UPSTREAM 空）时 /faro/collect 固定 503：
+                # RUM 反代未配置（GRAPE_FARO_UPSTREAM 空）时 /faro/collect 与 /api/faro/collect 固定 503：
                 # 这是 feature-off 状态而非事故，前端会持续上报 → 降到 debug，避免刷 ERROR。
-                if redacted_path == "/faro/collect" and status == 503:
+                if redacted_path in ("/faro/collect", "/api/faro/collect") and status == 503:
                     _log.debug(msg, extra=extra)
                 elif status >= 500:
-                    _log.error(msg, extra=extra)
+                    # Issue #3699：中继禁用（配置缺失）是 feature-off，非事故 → debug；
+                    # 其他 5xx（含上游 LGTM 故障透传）保持 ERROR，不被误抑制。
+                    if relay_disabled:
+                        _log.debug(msg, extra=extra)
+                    else:
+                        _log.error(msg, extra=extra)
+                # 499（客户端中止）无需单列：它已由下方 `status >= 400` 记 warning，
+                # 本就不进 5xx ERROR / 错误率（Issue #4248）。
                 elif status == 401:
                     if path.startswith("/api/runtime/"):
                         _log.warning(msg, extra=extra)

@@ -22,6 +22,35 @@ import src.domains.runtime.routes.pipeline as pipeline_mod
 import src.domains.runtime.pipeline.event_pipeline as ep_mod
 
 
+@pytest.fixture(autouse=True)
+def _isolate_repo_vcs_ledger(monkeypatch):
+    """隔离仓库级熔断台账（Issue #3759）：`_vcs_get_issue` 的失败/成功都会写
+    `managed_repos.vcs_*`（DB 级全局状态），且首次 404 会真探测上游。
+
+    不隔离的后果（实测）：本文件某用例把 `gitcode:o/r` 记成 `vcs_missing` 后，
+    同进程后跑的 `test_pipeline_title_backfill_2925.py` 里同一 repo_key 的批量标题
+    兜底全部被短路成 missing → 单跑绿、连跑红。这里把台账读写压成内存态、探测固定
+    为 unknown（零上游请求），用例之间与文件之间互不影响。
+    """
+    from src.domains.runtime.vcs import issue_poll_breaker as br
+
+    _mem: dict = {}
+
+    def _read(rk):
+        return dict(_mem.get(rk, {}))
+
+    def _write(rk, fields):
+        _mem[rk] = {**_mem.get(rk, {}), **fields}
+        return True
+
+    monkeypatch.setattr(br, "_read_state_db", _read)
+    monkeypatch.setattr(br, "_write_state_db", _write)
+    monkeypatch.setattr(br, "probe_repo", lambda rk, **kw: "unknown")
+    br.clear_cache()
+    yield
+    br.clear_cache()
+
+
 class _FakeCursor:
     """最小可用的 issue 表假游标：解析 WHERE，支持标记读取 + title/title_fetched_at 写回。
 

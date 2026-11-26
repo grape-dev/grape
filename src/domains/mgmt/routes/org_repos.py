@@ -16,6 +16,7 @@ from src.domains.mgmt.user.org_db import (
     is_org_personal,
     list_bindable_repos,
     list_org_repos,
+    set_managed_repo_analysis_branch,
     transfer_managed_repo_to_org,
     unbind_managed_repo_from_org,
 )
@@ -27,6 +28,7 @@ router = APIRouter(prefix="/api/orgs", tags=["orgs"])
 class BindRepoBody(BaseModel):
     repo_key: str = ""
     full_name: str = ""
+    branch: str = ""
 
 
 class ConfirmBody(BaseModel):
@@ -62,6 +64,29 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
     threading.Thread(
         target=_run, name=f"org-repo-map-{org_id}-{repo_key}", daemon=True,
     ).start()
+
+
+def _audit_branch_set(org_id: str, repo_key: str, user: dict, old_branch: str,
+                      new_branch: str, source: str) -> None:
+    """分析分支写入审计：谁在何时把哪个仓库的分析分支改成了什么。"""
+    log_audit(
+        "org_repo_branch_set",
+        user_id=user["id"],
+        operator_id=user["id"],
+        detail={
+            "org_id": org_id,
+            "repo_key": repo_key,
+            "old_branch": str(old_branch or ""),
+            "analysis_branch": str(new_branch or ""),
+            "source": source,
+        },
+    )
+
+
+def _refresh_after_branch_change(org_id: str, repo_key: str, user: dict) -> None:
+    """分支变化后的下游刷新：组织知识上下文 + 仓库地图重新分析。"""
+    _schedule_context_sync(org_id)
+    _schedule_repo_map_analysis(org_id, repo_key, user["id"])
 
 
 def _schedule_context_sync(org_id: str) -> None:
@@ -165,6 +190,7 @@ def _repo_payload(row: dict) -> dict:
         "linked_by": str(row.get("linked_by") or ""),
         "linked_at": row.get("linked_at") or "",
         "webhook_id": int(row.get("webhook_id") or 0),
+        "analysis_branch": str(row.get("analysis_branch") or ""),
     }
 
 
@@ -201,15 +227,123 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     return {"repos": out, "org_repo_key": org_repo_key}
 
 
-def _bind_one(org: dict, org_id: str, user: dict, repo_key: str) -> dict:
-    """单个仓库关联核心（单条/批量路由共用；鉴权由调用方完成）。"""
-    _require_repo_maintainer(user, repo_key)
+# 与 VcsApiClient.paginate_pages 的默认窗口一致：单页 100 × 20 页 = 2000 分支，
+# 覆盖当前最大仓库（VOD-Project 实测 69 分支）且有充足余量；UI 侧同窗口。
+_BRANCH_LIST_MAX_PAGES = 20
+# 与 knowledge worker pool 的 4 路并发对齐；批量落库仍串行，4 路只用于上游
+# 鉴权/分支枚举，避免 DB 锁串行时把 VCS 连接池打满。
+_BATCH_BIND_WORKERS = 4
+
+
+class _BranchNameList(list):
+    """分支名列表；truncated=True 表示上游分页被截断，列表可能不完整。"""
+
+    truncated = False
+
+
+def _repo_branch_names(repo_key: str) -> list[str]:
+    """读取仓库分支名（关联时的默认分支选择/校验）。"""
+    provider, owner, name = parse_repo_key(repo_key)
+    if not (provider and owner and name):
+        raise _error(400, "INVALID_REPO_KEY", "Invalid repository key")
+    from src.domains.mgmt.user.db import get_repo_token_with_refresh
+    from src.domains.runtime.public import VcsApiClient
+
+    token = get_repo_token_with_refresh(repo_key) or ""
+    if not token:
+        raise _error(503, "BRANCH_LIST_FAILED", "无法查询仓库分支：缺少仓库凭据")
+    try:
+        branches = VcsApiClient(provider, token, owner, name).list_branches(
+            max_pages=_BRANCH_LIST_MAX_PAGES, with_truncation=True)
+    except Exception as exc:  # noqa: BLE001 - 统一转可读 502
+        log.warning(f"org_repos: list branches failed repo={repo_key}: {exc}")
+        raise _error(502, "BRANCH_LIST_FAILED", "查询仓库分支失败，请稍后重试") from exc
+    truncated = False
+    if isinstance(branches, tuple):
+        branches, truncated = branches
+    names = _BranchNameList()
+    for item in branches or []:
+        if isinstance(item, str):
+            names.append(item)
+        elif isinstance(item, dict):
+            names.append(str(item.get("name") or ""))
+    result = _BranchNameList(n for n in names if n)
+    result.truncated = bool(truncated)
+    return result
+
+
+def _resolve_analysis_branch(repo_key: str, requested: str = "") -> str:
+    """选定分析分支：显式值必须存在；否则 main → dev；都没有必须由用户选择。
+
+    truncated=True 时列表可能不完整：不能把「没翻到」当成「分支不存在」，
+    返回 BRANCH_LIST_TRUNCATED 让调用方重试/改用手动已知分支（#3758）。
+    """
+    branches = _repo_branch_names(repo_key)
+    truncated = bool(getattr(branches, "truncated", False))
+    requested = str(requested or "").strip()
+    if requested:
+        if requested not in branches:
+            if truncated:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "error_code": "BRANCH_LIST_TRUNCATED",
+                    "message": (f"分支列表不完整（超过分页上限），无法确认 "
+                                f"'{requested}' 是否存在；请重试"),
+                    "branches": branches,
+                    "branches_truncated": True,
+                })
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "error_code": "INVALID_BRANCH",
+                "message": f"分支 '{requested}' 不存在",
+                "branches": branches,
+            })
+        return requested
+    if "main" in branches:
+        return "main"
+    if "dev" in branches:
+        return "dev"
+    if truncated:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "BRANCH_LIST_TRUNCATED",
+            "message": "分支列表不完整（超过分页上限），无法确认默认分支；请重试或指定已知分支",
+            "branches": branches,
+            "branches_truncated": True,
+        })
+    raise HTTPException(status_code=400, detail={
+        "code": 400,
+        "error_code": "BRANCH_REQUIRED",
+        "message": "该仓库没有 main/dev 分支，请选择分析分支",
+        "branches": branches,
+    })
+
+
+def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
+              branch: str = "", pre_resolved_branch: "str | None" = None,
+              pre_authorized: bool = False) -> dict:
+    """单个仓库关联核心（单条/批量路由共用；鉴权由调用方完成）。
+
+    pre_resolved_branch：批量路由已并发解析好的分支，避免每仓再打一次上游。
+    """
+    if not pre_authorized:
+        _require_repo_maintainer(user, repo_key)
 
     row = get_managed_repo_binding(repo_key)
     if not row:
         raise _error(404, "REPO_NOT_HOSTED", "Repository is not hosted")
     current_org = str(row.get("org_id") or "")
     if current_org == org_id:
+        if branch:
+            old_branch = str(row.get("analysis_branch") or "")
+            resolved = (pre_resolved_branch if pre_resolved_branch is not None
+                        else _resolve_analysis_branch(repo_key, branch))
+            set_managed_repo_analysis_branch(repo_key, org_id, resolved)
+            if resolved != old_branch:
+                _audit_branch_set(org_id, repo_key, user, old_branch, resolved,
+                                  source="bind_existing")
+                _refresh_after_branch_change(org_id, repo_key, user)
+            row = get_managed_repo_binding(repo_key) or row
         return _repo_payload(row)
     allowed_source_org_id = ""
     if current_org:
@@ -217,6 +351,8 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str) -> dict:
             allowed_source_org_id = current_org
         else:
             raise _error(409, "REPO_ALREADY_BOUND", "Repository is already bound to another organization")
+    resolved_branch = (pre_resolved_branch if pre_resolved_branch is not None
+                       else _resolve_analysis_branch(repo_key, branch))
     bind_result = bind_managed_repo_to_org(
         repo_key,
         org_id,
@@ -224,8 +360,16 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str) -> dict:
         is_org_repo=0,
         max_repos=int(org.get("max_repos") or 0),
         allowed_source_org_id=allowed_source_org_id,
+        analysis_branch=resolved_branch,
     )
     if bind_result == "already_bound":
+        if resolved_branch:
+            old_branch = str(row.get("analysis_branch") or "")
+            set_managed_repo_analysis_branch(repo_key, org_id, resolved_branch)
+            if resolved_branch != old_branch:
+                _audit_branch_set(org_id, repo_key, user, old_branch, resolved_branch,
+                                  source="bind_already_bound")
+                _refresh_after_branch_change(org_id, repo_key, user)
         return _repo_payload(get_managed_repo_binding(repo_key) or row)
     if bind_result == "quota":
         raise _error(409, "ORG_REPO_QUOTA_EXCEEDED", "Organization repository quota exceeded")
@@ -242,7 +386,8 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str) -> dict:
         "org_repo_bind",
         user_id=user["id"],
         operator_id=user["id"],
-        detail={"org_id": org_id, "repo_key": repo_key},
+        detail={"org_id": org_id, "repo_key": repo_key,
+                "analysis_branch": resolved_branch},
     )
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
@@ -254,34 +399,115 @@ def bind_repo(org_id: str, body: BindRepoBody, user: dict = Depends(require_no_s
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
     repo_key = _normalize_repo_key(body)
-    return _bind_one(org, org_id, user, repo_key)
+    return _bind_one(org, org_id, user, repo_key, branch=body.branch)
 
 
 class BindReposBatchBody(BaseModel):
     repo_keys: list[str] = []
+    branches: dict[str, str] = {}
+
+
+class RepoBranchBody(BaseModel):
+    branch: str = ""
 
 
 @router.post("/{org_id}/repos/batch", operation_id="org_repos_bind_batch",
              summary="Batch link managed repositories")
 def bind_repos_batch(org_id: str, body: BindReposBatchBody,
                      user: dict = Depends(require_no_session_token)):
-    """批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。"""
+    """批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。
+
+    分支枚举是上游网络调用，先按小并发池预取（最多 4 路），再按输入顺序
+    串行落库；避免 N 个仓库 × 上游超时 的串行放大（QA M-2）。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
     seen: set[str] = set()
-    results: list[dict] = []
+    slots: list[dict] = []
     for raw in body.repo_keys or []:
         try:
             repo_key = _normalize_repo_key(BindRepoBody(repo_key=raw))
-            if repo_key in seen:
-                continue
-            seen.add(repo_key)
-            payload = _bind_one(org, org_id, user, repo_key)
-            results.append({"repo_key": repo_key, "ok": True, "repo": payload})
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            slots.append({
+                "raw": str(raw or ""), "repo_key": "", "branch": "",
+                "error": {
+                    "error_code": detail.get("error_code") or f"HTTP_{exc.status_code}",
+                    "message": detail.get("message") or str(exc.detail),
+                },
+            })
+            continue
+        if repo_key in seen:
+            continue
+        seen.add(repo_key)
+        branches = body.branches or {}
+        slots.append({
+            "raw": str(raw or ""),
+            "repo_key": repo_key,
+            "branch": str(branches.get(raw) or branches.get(repo_key) or ""),
+            "error": None,
+        })
+
+    pending = [s for s in slots if not s["error"]]
+    resolved: dict[str, str] = {}
+    if pending:
+        with ThreadPoolExecutor(
+                max_workers=min(_BATCH_BIND_WORKERS, len(pending))) as pool:
+            def _prepare(slot):
+                # 先在并发 worker 内完成 maintainer 授权，再做分支枚举；
+                # 未授权仓库不会触发额外的上游分支调用（QA M-4）。
+                _require_repo_maintainer(user, slot["repo_key"])
+                return _resolve_analysis_branch(slot["repo_key"], slot["branch"])
+
+            futures = {
+                pool.submit(_prepare, s): s["repo_key"] for s in pending
+            }
+            for fut, repo_key in list(futures.items()):
+                try:
+                    resolved[repo_key] = fut.result()
+                except HTTPException as exc:
+                    detail = exc.detail if isinstance(exc.detail, dict) else {}
+                    for s in pending:
+                        if s["repo_key"] == repo_key:
+                            s["error"] = {
+                                "error_code": (detail.get("error_code")
+                                               or f"HTTP_{exc.status_code}"),
+                                "message": detail.get("message") or str(exc.detail),
+                            }
+                            break
+                except Exception as exc:  # noqa: BLE001 - 单仓失败不拖垮整批
+                    for s in pending:
+                        if s["repo_key"] == repo_key:
+                            s["error"] = {
+                                "error_code": "INTERNAL_ERROR",
+                                "message": str(exc),
+                            }
+                            break
+
+    results: list[dict] = []
+    for slot in slots:
+        if slot["error"]:
+            results.append({
+                "repo_key": slot["repo_key"] or slot["raw"],
+                "ok": False,
+                **slot["error"],
+            })
+            continue
+        try:
+            payload = _bind_one(
+                org, org_id, user, slot["repo_key"],
+                branch=slot["branch"],
+                pre_resolved_branch=resolved.get(slot["repo_key"]),
+                pre_authorized=True,
+            )
+            results.append({
+                "repo_key": slot["repo_key"], "ok": True, "repo": payload})
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             results.append({
-                "repo_key": str(raw or ""),
+                "repo_key": slot["repo_key"],
                 "ok": False,
                 "error_code": detail.get("error_code") or f"HTTP_{exc.status_code}",
                 "message": detail.get("message") or str(exc.detail),
@@ -289,6 +515,39 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
     bound = sum(1 for r in results if r["ok"])
     return {"ok": bound == len(results), "results": results,
             "bound": bound, "failed": len(results) - bound}
+
+
+@router.put("/{org_id}/repos/{repo_key:path}/branch",
+            operation_id="org_repos_branch_update",
+            summary="Update linked repository analysis branch")
+def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
+                       user: dict = Depends(require_no_session_token)):
+    """切换已关联仓库的分析分支；分支变化时触发该仓库的 AI 重新分析。"""
+    _require_team_org(org_id)
+    _require_admin(user["id"], org_id)
+    row = _binding_or_404(_normalize_repo_key(BindRepoBody(repo_key=repo_key)), org_id)
+    if bool(row.get("is_org_repo")):
+        raise _error(400, "ORG_REPO_NOT_ANALYZED", "组织自动仓库不参与仓库地图分析")
+    repo_key = str(row.get("repo_key") or repo_key)
+    # 与 bind/transfer/unbind 同口径：改分支也是仓库级写操作，要求 maintainer。
+    _require_repo_maintainer(user, repo_key)
+    resolved = _resolve_analysis_branch(repo_key, body.branch)
+    old_branch = str(row.get("analysis_branch") or "")
+    if resolved == old_branch:
+        return {
+            "ok": True, "repo_key": repo_key, "analysis_branch": resolved,
+            "changed": False, "analysis_triggered": False,
+            "analysis": {"scheduled": False, "reason": "unchanged"},
+        }
+    set_managed_repo_analysis_branch(repo_key, org_id, resolved)
+    _audit_branch_set(org_id, repo_key, user, old_branch, resolved,
+                      source="branch_endpoint")
+    _refresh_after_branch_change(org_id, repo_key, user)
+    return {
+        "ok": True, "repo_key": repo_key, "analysis_branch": resolved,
+        "changed": True, "analysis_triggered": True,
+        "analysis": {"scheduled": True, "trigger": "branch_change"},
+    }
 
 
 @router.post("/{org_id}/repos/{repo_key:path}/transfer",

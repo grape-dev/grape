@@ -108,7 +108,7 @@
             <button
               v-if="tab === 'repo' || tab === 'user'"
               class="bt bt-p bt-s sk__upload-btn"
-              @click="showUpload = true"
+              @click="openUpload"
             >
               {{ tt2('action.add_skill') }}
             </button>
@@ -360,7 +360,21 @@
               {{ tt('download_skill') }}
             </button>
             <button
-              v-if="detail.scope !== 'official'"
+              v-if="detail.scope === 'repo'"
+              class="skd-btn"
+              @click="askScopeConvert(detail)"
+            >
+              {{ tt2('action.convert_to_user') }}
+            </button>
+            <button
+              v-else-if="detail.scope === 'user'"
+              class="skd-btn"
+              @click="askScopeConvert(detail)"
+            >
+              {{ tt2('action.convert_to_repo') }}
+            </button>
+            <button
+              v-if="detail.scope !== 'official' || detail.can_edit_display_name"
               class="skd-btn"
               @click="askEditMeta(detail)"
             >
@@ -449,9 +463,25 @@
           </div>
         </div>
 
-        <!-- SKILL.md -->
+        <!-- SKILL.md（个人技能可在线编辑，Issue #3976） -->
         <div v-else-if="skdTab === 'skillmd'" class="skd-panel">
-          <div class="skd-card skd-md-layout">
+          <div v-if="detail.scope === 'user'" class="skd-card skd-md-toolbar">
+            <template v-if="!mdEdit.editing">
+              <button class="skd-btn" @click="startEditMd(detail)">
+                {{ tt2('action.edit_skill_md') }}
+              </button>
+            </template>
+            <template v-else>
+              <button class="skd-btn" @click="cancelEditMd">{{ tt2('action.cancel') }}</button>
+              <button class="skd-btn skd-btn-primary" :disabled="mdEdit.busy" @click="saveSkillMd">
+                {{ mdEdit.busy ? tt2('action.saving') : tt2('action.save') }}
+              </button>
+            </template>
+          </div>
+          <div v-if="mdEdit.editing" class="skd-card">
+            <textarea v-model="mdEdit.content" class="skd-textarea skd-md-textarea" rows="24"></textarea>
+          </div>
+          <div v-else class="skd-card skd-md-layout">
             <aside v-if="skillToc.length" class="skd-toc">
               <div class="skd-toc-title">{{ tt('toc_title') }}</div>
               <a v-for="h in skillToc" :key="'toc-' + h.id" @click="jumpToHeading(h.id)">{{ h.text }}</a>
@@ -594,6 +624,17 @@
         <div v-if="tab === 'repo'" class="srow sk__srow">
           <label>{{ tt2('upload.repo') }}</label
           ><span>{{ currentRepo }}</span>
+        </div>
+        <div class="srow sk__srow">
+          <label>{{ tt('upload_display_name') }}</label>
+          <div class="sk__f1 sk__summary-fld">
+            <input
+              v-model="uploadForm.displayName"
+              class="sk__f1"
+              :placeholder="tt('upload_display_name_ph')"
+            />
+            <span class="sk__counter">{{ displayNameLen(uploadForm.displayName) }}/{{ SKILL_DISPLAY_NAME_MAX }}</span>
+          </div>
         </div>
         <div class="srow sk__srow">
           <label>{{ tt2('upload.agent_type') }}</label>
@@ -742,8 +783,29 @@
       @close="metaCtx.open = false"
     >
       <div class="sk__form sk__meta-form">
+        <div class="sk__ai-row">
+          <AGButton
+            size="sm"
+            variant="plain"
+            :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || metaCtx.busy"
+            @click="aiFillMeta"
+          >
+            {{ metaCtx.aiBusy ? tt2('action.ai_filling') : tt2('action.ai_fill') }}
+          </AGButton>
+          <span class="sk__ai-hint">{{ tt('ai_fill_hint') }}</span>
+        </div>
         <div class="sk__grp">
           <div class="sk__grp-title">{{ tt('edit_grp_base') }}</div>
+          <div class="sk__fld">
+            <label>{{ tt('upload_display_name') }}</label>
+            <div class="sk__summary-fld">
+              <input
+                v-model="metaCtx.displayName"
+                :placeholder="tt('upload_display_name_ph')"
+              />
+              <span class="sk__counter">{{ displayNameLen(metaCtx.displayName) }}/{{ SKILL_DISPLAY_NAME_MAX }}</span>
+            </div>
+          </div>
           <div class="sk__fld">
             <label>{{ tt2('upload.agent_type') }}</label>
             <AGSelect v-model="metaCtx.agentType" :options="agentOpts" />
@@ -858,20 +920,20 @@
     </AGModal>
 
     <!-- ═══ 转换（复制）确认弹窗 ═══ -->
-    <AGModal :open="convertCtx.open" :title="td('convert_title')" @close="convertCtx.open = false">
+    <AGModal :open="convertCtx.open" :title="tt2('convert_title')" @close="convertCtx.open = false">
       <div class="sk__conf">
         <div class="sk__conf-ic sk__conf-ic--blue">🔄</div>
         <h3>
-          {{ td('convert_name').replace('{name}', convertCtx.skill ? convertCtx.skill.name : '') }}
+          {{ tt2('convert_name').replace('{name}', convertCtx.skill ? convertCtx.skill.name : '') }}
         </h3>
         <div class="sk__conf-desc">{{ convertDesc }}</div>
       </div>
       <template #footer>
         <AGButton size="sm" variant="plain" @click="convertCtx.open = false">{{
-          td('cancel')
+          tt2('action.cancel')
         }}</AGButton>
         <AGButton size="sm" :disabled="convertCtx.busy" @click="confirmConvert">
-          {{ convertCtx.busy ? td('converting') : td('confirm_convert') }}
+          {{ convertCtx.busy ? tt2('converting') : tt2('confirm_convert') }}
         </AGButton>
       </template>
     </AGModal>
@@ -940,7 +1002,12 @@ const KEY_DEFAULTS = {
   upload_tags_ph: '输入后回车或逗号确认',
   upload_summary: '摘要（必填，≤50 字）',
   upload_summary_ph: '一句话说明用途，不要使用 → 或 -> 流程链',
+  upload_display_name: '名称（必填，≤20 字）',
+  upload_display_name_ph: '技能名称，可直接用于卡片与详情展示',
+  display_name_required: '名称不能为空',
+  display_name_too_long: '名称不能超过 20 个字符',
   edit_meta: '编辑信息',
+  ai_fill_hint: 'AI 识别 SKILL.md 自动填写，仅填充空白项',
   edit_grp_base: '基本信息',
   edit_grp_class: '分类与标签',
   field_description: '概述',
@@ -1041,6 +1108,21 @@ const KEY2_DEFAULTS = {
   'toast.select_zip': '请选择技能 ZIP 文件',
   'toast.update_success': '更新成功',
   'toast.update_failed': '更新失败',
+  // Issue #3976：scope 互转 / SKILL.md 在线编辑 / AI 填写
+  'action.convert_to_user': '转为个人技能',
+  'action.convert_to_repo': '转为仓库技能',
+  'action.convert_to_user_desc': '原地转为个人技能：技能 ID、历史版本与场景引用保持不变',
+  'action.convert_to_repo_desc': '原地转为仓库技能：技能 ID、历史版本与场景引用保持不变',
+  'action.edit_skill_md': '编辑 SKILL.md',
+  'action.ai_fill': 'AI 填写',
+  'action.ai_filling': 'AI 填写中...',
+  'toast.convert_success': '转换成功',
+  'toast.convert_failed': '转换失败: {{msg}}',
+  'toast.skill_md_saved': 'SKILL.md 已保存（版本号不变）',
+  'toast.skill_md_failed': '保存失败: {{msg}}',
+  'toast.skill_md_empty': 'SKILL.md 内容不能为空',
+  'toast.ai_filled': 'AI 已自动填写',
+  'toast.ai_fill_failed': 'AI 填写失败: {{msg}}',
 }
 const HUAWEI_DEFAULTS = {
   back: '返回',
@@ -1057,11 +1139,6 @@ const D = {
   to_user: '转个人',
   scope_repo: '仓库技能',
   scope_user: '个人技能',
-  convert_title: '确认复制',
-  convert_name: '确认复制「{name}」',
-  cancel: '取消',
-  converting: '复制中...',
-  confirm_convert: '确认复制',
 }
 function td(key) {
   return D[key]
@@ -1087,6 +1164,7 @@ const FEAT_GRADIENT = {
 }
 const agentList = ['vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'auto']
 //: 技能标签上限（Issue #3202；场景市场仍为 3）
+const SKILL_DISPLAY_NAME_MAX = 20
 const SKILL_MAX_TAGS = 5
 const SKILL_MAX_TAG_LEN = 12
 const SKILL_SUMMARY_MAX = 120
@@ -2062,6 +2140,9 @@ function openDetail(id, tabKey) {
   pkg.value = null
   subSkill.value = null
   resetDetailPanels()
+  mdEdit.editing = false
+  mdEdit.content = ''
+  mdEdit.busy = false
   detailLoading.value = true
   G.API.get('/skills/by-id/' + encodeURIComponent(id))
     .then(function (d) {
@@ -2267,6 +2348,7 @@ const uploadDone = ref(false)
 const uploadPct = ref(0)
 const uploadForm = reactive({
   agentType: '',
+  displayName: '',
   categoryId: '0',
   catL1: '0',
   catL2: '0',
@@ -2296,6 +2378,26 @@ function downloadTemplate() {
   var token = encodeURIComponent(G.window.localStorage.getItem('token') || '')
   G.window.open('/api/skills/template?token=' + token, '_blank')
 }
+// Issue #3855：显示名称统一口径——去首尾空格、按 Unicode 码点计数（emoji 计 1）。
+function displayNameLen(v) {
+  return Array.from(String(v || '').trim()).length
+}
+function validateDisplayName(v) {
+  var t = String(v || '').trim()
+  if (!t) {
+    G.app.showToast(tt('display_name_required'))
+    return ''
+  }
+  if (displayNameLen(t) > SKILL_DISPLAY_NAME_MAX) {
+    G.app.showToast(tt('display_name_too_long'))
+    return ''
+  }
+  return t
+}
+function openUpload() {
+  uploadForm.displayName = ''
+  showUpload.value = true
+}
 function doUpload() {
   if (!uploadForm.file) {
     G.app.showToast(
@@ -2305,6 +2407,8 @@ function doUpload() {
     )
     return
   }
+  var displayName = validateDisplayName(uploadForm.displayName)
+  if (!displayName) return
   if (!uploadForm.agentType) {
     G.app.showToast('请选择 Agent 类型')
     return
@@ -2316,6 +2420,7 @@ function doUpload() {
   commitTag(uploadForm)
   var fd = new FormData()
   fd.append('file', uploadForm.file)
+  fd.append('display_name', displayName)
   fd.append('scope', tab.value)
   fd.append('agent_type', uploadForm.agentType)
   fd.append('category_id', String(parseInt(uploadForm.categoryId, 10)))
@@ -2421,6 +2526,7 @@ const metaCtx = reactive({
   id: 0,
   name: '',
   scope: 'user',
+  displayName: '',
   agentType: '',
   catL1: '0',
   catL2: '0',
@@ -2430,6 +2536,7 @@ const metaCtx = reactive({
   description: '',
   intro: { scope: '', steps: '', products: '', constraints: '', review: '' },
   busy: false,
+  aiBusy: false,
 })
 // 抽屉头部的归属上下文：scope · 仓库 · 元信息编辑不覆盖 SKILL.md 正文
 const editMetaSubtitle = computed(function () {
@@ -2458,6 +2565,7 @@ function askEditMeta(s) {
   metaCtx.id = s && s.id
   metaCtx.name = (s && (s.display_name || s.name)) || ''
   metaCtx.scope = (s && s.scope) || 'user'
+  metaCtx.displayName = (s && (s.display_name || s.name)) || ''
   metaCtx.agentType = (s && s.agent_type) || ''
   metaCtx.catL1 = String((s && s.cat_l1_id) || 0)
   metaCtx.catL2 = String((s && s.cat_l2_id) || 0)
@@ -2474,8 +2582,63 @@ function askEditMeta(s) {
   })
   metaCtx.intro = intro
   metaCtx.busy = false
+  metaCtx.aiBusy = false
+}
+// Issue #3976：AI 填写——异步识别 SKILL.md，只回填当前为空的字段，失败不清空已填内容。
+function aiFillMeta() {
+  if (metaCtx.scope === 'official' || metaCtx.aiBusy) return
+  metaCtx.aiBusy = true
+  G.API.post('/skills/by-id/' + encodeURIComponent(metaCtx.id) + '/ai-fill', {})
+    .then(function (r) {
+      metaCtx.aiBusy = false
+      if (!r) return
+      if (!String(metaCtx.summary || '').trim() && r.summary) metaCtx.summary = r.summary
+      if (!String(metaCtx.description || '').trim() && r.description) {
+        metaCtx.description = r.description
+      }
+      var intro = r.intro || {}
+      Object.keys(metaCtx.intro || {}).forEach(function (k) {
+        if (!String(metaCtx.intro[k] || '').trim() && intro[k]) {
+          metaCtx.intro[k] = String(intro[k])
+        }
+      })
+      ;(r.tags || []).forEach(function (t) {
+        var name = String((t && t.name) || t || '').trim()
+        if (!name || metaCtx.tagsArr.length >= SKILL_MAX_TAGS) return
+        var exists = metaCtx.tagsArr.some(function (x) {
+          return String(x.name || '').toLowerCase() === name.toLowerCase()
+        })
+        if (!exists) metaCtx.tagsArr.push({ name: name, source: 'manual' })
+      })
+      G.app.showToast(tt2('toast.ai_filled'))
+    })
+    .catch(function (e) {
+      metaCtx.aiBusy = false
+      G.app.showToast(tt2('toast.ai_fill_failed').replace('{{msg}}', (e && e.message) || ''))
+    })
 }
 function doEditMeta() {
+  var displayName = validateDisplayName(metaCtx.displayName)
+  if (!displayName) return
+  if (metaCtx.scope === 'official') {
+    // 官方技能仅放开显示名称编辑（其余元信息后端维持 403）。
+    metaCtx.busy = true
+    G.API.patch('/skills/' + encodeURIComponent(metaCtx.id), { display_name: displayName })
+      .then(function (r) {
+        metaCtx.busy = false
+        metaCtx.open = false
+        G.app.showToast((r && r.message) || tt('save'))
+        loadAll()
+        if (detail.value && String(detail.value.id) === String(metaCtx.id)) {
+          openDetail(metaCtx.id, 'overview')
+        }
+      })
+      .catch(function (e) {
+        metaCtx.busy = false
+        G.app.showToast((e && e.message) || '保存失败')
+      })
+    return
+  }
   if (!String(metaCtx.summary || '').trim()) {
     tagToast('summary_required')
     return
@@ -2484,6 +2647,7 @@ function doEditMeta() {
   var l1 = parseInt(metaCtx.catL1, 10) || 0
   var l2 = parseInt(metaCtx.catL2, 10) || 0
   var payload = {
+    display_name: displayName,
     agent_type: metaCtx.agentType,
     tags: (metaCtx.tagsArr || []).map(function (t) {
       return { name: t.name, source: 'manual' }
@@ -2517,6 +2681,40 @@ function doEditMeta() {
     })
 }
 
+// ── Issue #3976：个人技能在线编辑 SKILL.md（保存不升版本） ──
+const mdEdit = reactive({ editing: false, content: '', busy: false })
+function startEditMd(d) {
+  mdEdit.content = (d && d.content) || ''
+  mdEdit.busy = false
+  mdEdit.editing = true
+}
+function cancelEditMd() {
+  mdEdit.editing = false
+  mdEdit.content = ''
+  mdEdit.busy = false
+}
+function saveSkillMd() {
+  if (!detail.value) return
+  if (!String(mdEdit.content || '').trim()) {
+    G.app.showToast(tt2('toast.skill_md_empty'))
+    return
+  }
+  mdEdit.busy = true
+  G.API.put('/skills/by-id/' + encodeURIComponent(detail.value.id) + '/content', {
+    content: mdEdit.content,
+  })
+    .then(function (r) {
+      mdEdit.busy = false
+      mdEdit.editing = false
+      G.app.showToast((r && r.message) || tt2('toast.skill_md_saved'))
+      openDetail(detail.value.id, 'skillmd')
+    })
+    .catch(function (e) {
+      mdEdit.busy = false
+      G.app.showToast(tt2('toast.skill_md_failed').replace('{{msg}}', (e && e.message) || ''))
+    })
+}
+
 // ── 删除 ──
 const deleteCtx = reactive({ open: false, skill: null, busy: false })
 function askDelete(s) {
@@ -2539,40 +2737,45 @@ function confirmDelete() {
     })
 }
 
-// ── 转换（复制） ──
-const convertCtx = reactive({ open: false, skill: null, sourceScope: 'user', busy: false })
+// ── Issue #3976：原地互转 scope（user ↔ repo，保留 id/历史版本/场景引用） ──
+const convertCtx = reactive({ open: false, skill: null, targetScope: 'user', busy: false })
 const convertDesc = computed(function () {
   if (!convertCtx.skill) return ''
-  var isUserToRepo = convertCtx.sourceScope === 'user'
-  var sourceLabel = isUserToRepo ? '个人' : '仓库'
-  var targetDesc = isUserToRepo ? '此仓库的仓库' : '个人'
-  return '将' + sourceLabel + '技能复制为' + targetDesc + '技能，原' + sourceLabel + '技能保留'
+  if (convertCtx.targetScope === 'user') {
+    return tt2('action.convert_to_user_desc')
+  }
+  return tt2('action.convert_to_repo_desc')
 })
-function askConvert(s, sourceScope) {
+function askScopeConvert(s) {
+  if (!s || s.scope === 'official') return
   convertCtx.skill = s
-  convertCtx.sourceScope = sourceScope || 'user'
+  convertCtx.targetScope = s.scope === 'repo' ? 'user' : 'repo'
   convertCtx.busy = false
   convertCtx.open = true
 }
 function confirmConvert() {
-  if (!convertCtx.skill || !currentRepo.value) {
-    G.app.showToast('请先选择仓库')
+  if (!convertCtx.skill) return
+  const target = convertCtx.targetScope
+  if (target === 'repo' && !currentRepo.value) {
+    G.app.showToast(tt2('toast.select_repo_first'))
     return
   }
   convertCtx.busy = true
-  G.API.post('/skills/convert', {
-    skill_name: convertCtx.skill.name,
-    repo: currentRepo.value,
-    source_scope: convertCtx.sourceScope,
+  G.API.post('/skills/by-id/' + encodeURIComponent(convertCtx.skill.id) + '/convert', {
+    target_scope: target,
+    repo: target === 'repo' ? currentRepo.value : '',
   })
     .then(function (r) {
       convertCtx.open = false
-      G.app.showToast(r.message || '复制成功')
+      G.app.showToast((r && r.message) || tt2('toast.convert_success'))
       loadAll()
+      if (detail.value && String(detail.value.id) === String(convertCtx.skill.id)) {
+        openDetail(convertCtx.skill.id, skdTab.value)
+      }
     })
     .catch(function (e) {
       convertCtx.busy = false
-      G.app.showToast('复制失败：' + ((e && e.message) || ''))
+      G.app.showToast(tt2('toast.convert_failed').replace('{{msg}}', (e && e.message) || ''))
     })
 }
 
@@ -3686,6 +3889,28 @@ onMounted(function () {
   font-size: 12px;
   color: var(--t2);
   cursor: pointer;
+}
+.skd-md-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.skd-md-textarea {
+  min-height: 480px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  line-height: 1.6;
+}
+.sk__ai-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--b);
+}
+.sk__ai-hint {
+  font-size: 11px;
+  color: var(--t3);
 }
 .skd-md-body {
   min-width: 0;

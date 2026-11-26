@@ -135,30 +135,74 @@ class _FakeCursor:
         return False
 
 
-class _FakeDb:
-    def __init__(self):
-        self.log = []
-        self.committed = 0
-
-    def cursor(self):
-        return _FakeCursor(self.log)
-
-    def commit(self):
-        self.committed += 1
+def _old(days: float = 0, hours: float = 0) -> str:
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(days=days, hours=hours)).isoformat()
 
 
-def test_purge_only_touches_consumed_and_dead(monkeypatch):
-    fake = _FakeDb()
-    monkeypatch.setattr(wi, "db", fake)
-    monkeypatch.setattr(wi, "db_lock", __import__("threading").Lock())
+def _inbox_conn(tmp_path):
+    """临时 sqlite 库：清扫口径必须在真实 SQL 上验证（批量 select→delete 分页）。"""
+    import sqlite3
+    from src.domains.runtime.schema_ddl import (
+        _WEBHOOK_INBOX_DDL, _WEBHOOK_INBOX_ARCHIVE_DDL,
+    )
+    conn = sqlite3.connect(tmp_path / "inbox.db")
+    conn.execute(_WEBHOOK_INBOX_DDL)
+    conn.execute(_WEBHOOK_INBOX_ARCHIVE_DDL)
+    return conn
+
+
+def _insert_inbox_rows(conn):
+    rows = [
+        # (id, status, finished_at, created_at, updated_at)
+        ("c-old", "consumed", _old(hours=48), _old(hours=48), _old(hours=48)),
+        ("c-new", "consumed", _old(hours=1), _old(hours=1), _old(hours=1)),
+        ("d-old", "dead", "", _old(days=10), _old(days=10)),
+        ("p-fresh", "pending", "", _old(hours=1), _old(hours=1)),
+        ("p-stale", "pending", "", _old(days=40), _old(days=40)),
+        ("o-old", wi.FAILURE_PLACEHOLDER_STATUS, "", _old(days=10), _old(days=10)),
+        ("o-fresh", wi.FAILURE_PLACEHOLDER_STATUS, "", _old(hours=1), _old(hours=1)),
+    ]
+    for _id, status, finished, created, updated in rows:
+        conn.execute(
+            "INSERT INTO grape_t_webhook_inbox "
+            "(id, repo_key, provider, delivery_id, event_header, payload, headers, status, "
+            " attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at, "
+            " finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (_id, "gitcode:acme/purge", "gitcode", f"did-{_id}", "push", "{}", "{}",
+             status, 0, 5, "", "", created, updated, finished))
+    conn.commit()
+
+
+def _remaining(conn) -> set:
+    return {r[0] for r in conn.execute("SELECT id FROM grape_t_webhook_inbox").fetchall()}
+
+
+def test_purge_only_touches_consumed_dead_and_orphans(monkeypatch, tmp_path):
+    """清扫口径（A7/#4458）：consumed/dead/超期 pending/超期 5xx 占位行才清，其余保活。
+
+    分段实现（每批 SELECT→DELETE、段间释放锁）后，原「假 DB」无法验证分页，
+    这里改用真实 sqlite：既能断言计数，也能断言「谁被留下」。
+    """
+    import threading
+
+    conn = _inbox_conn(tmp_path)
+    _insert_inbox_rows(conn)
+    monkeypatch.setattr(wi, "db", conn)
+    monkeypatch.setattr(wi, "db_lock", threading.Lock())
+
     out = wi.purge_finished()
-    sql = " | ".join(s for s, _ in fake.log)
-    assert out["consumed"] == 3 and out["dead"] == 1
-    assert "stale_pending" in out, "超期未消费的 pending 会被归档（A7）"
-    assert "status='consumed'" in sql and "status='dead'" in sql
-    # pending/failed 只在超期（30 天）时才被搬走，保留期内不得清理
-    assert "created_at<?" in sql
-    assert fake.committed == 1
+    assert out["consumed"] == 1, "只清超过 24h 的 consumed 行"
+    assert out["dead"] == 1, "dead 行超过 7 天才清"
+    assert out["stale_pending"] == 1, "超期 30 天的 pending 搬进归档表"
+    assert out["orphan_5xx"] == 1, "5xx 占位行同样要有界（按 dead 同口径）"
+
+    left = _remaining(conn)
+    assert left == {"c-new", "p-fresh", "o-fresh"}, left
+    # 归档表承接（A7：先搬再删，保留现场）
+    archived = {r[0] for r in conn.execute(
+        "SELECT delivery_id FROM grape_t_webhook_inbox_archive").fetchall()}
+    assert {"did-d-old", "did-p-stale", "did-o-old"} <= archived, archived
 
 
 def test_finish_claim_success_keeps_note():

@@ -810,8 +810,8 @@ def is_node_skipped(scene_id: str, node_id: str, repo_key: str = "") -> bool:
 def node_role(node: dict) -> str:
     """节点对外角色名：tag（阶段/agent_type）优先，缺省回退 id。
 
-    Issue #2118：组织节点 id=org_intake/org_dispatch/org_aggregate，但对外仍复用
-    issue/coding/qa tag。所有阶段的推进、A2A 目标与 pending_review 判定都必须用
+    Issue #2118：组织节点 id=org_vod/org_intake/org_dispatch/org_aggregate，但对外仍复用
+    vod/issue/coding/qa tag。所有阶段的推进、A2A 目标与 pending_review 判定都必须用
     tag 作为角色键，不能只按 id 比对。
     """
     if not isinstance(node, dict):
@@ -855,12 +855,27 @@ def get_pipeline_transition(scene_id: str, agent_role: str,
 
 # ===== Scene CRUD (for custom scenes) =====
 
+ORG_SCENE_DESCRIPTION = "组织需求分析、接收、任务下派与结果聚合"
+
 ORG_SCENE_NODES = [
+    {
+        "id": "org_vod",
+        "tag": "vod",
+        "skill": "vod-cli",
+        "name": "vod",
+        "mode": "emit",
+        "next": "org_intake",
+        "handoff": "a2a",
+        "skip": [],
+        "enabled": True,
+        "auto_advance": True,
+        "engine_runtime_ids": [],
+    },
     {
         "id": "org_intake",
         "tag": "issue",
         "skill": "org-intake-cli",
-        "name": "组织需求接收",
+        "name": "issue",
         "mode": "emit",
         "next": "org_dispatch",
         "handoff": "a2a",
@@ -873,7 +888,7 @@ ORG_SCENE_NODES = [
         "id": "org_dispatch",
         "tag": "coding",
         "skill": "org-dispatch-cli",
-        "name": "组织任务派发",
+        "name": "coding",
         "mode": "emit",
         "next": "org_aggregate",
         "handoff": "a2a",
@@ -886,7 +901,7 @@ ORG_SCENE_NODES = [
         "id": "org_aggregate",
         "tag": "qa",
         "skill": "org-aggregate-cli",
-        "name": "组织结果聚合",
+        "name": "qa",
         "mode": "emit",
         "next": "done",
         "handoff": "complete",
@@ -898,6 +913,49 @@ ORG_SCENE_NODES = [
 ]
 
 
+def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
+                              resolver=None) -> list:
+    """Issue #3914 E：场景节点「存名必存 id」——返回补齐 skill_id 后的节点列表。
+
+    背景：节点只落 ``skill`` 名时，派发侧只能按名解析（user→repo→official 三档同名
+    无法锁定用户选择档位）；落 id 后走 #979 的权威 id 直查。
+
+    语义：
+    - 节点已有**非 0** skill_id → 保留（不覆盖前端显式选择）；``skill_id=0`` 或缺省
+      → 视为「未存 id」按名解析回填（存量/老前端只落 0 的节点正需回填）；
+    - 无技能名 / 非 dict 节点 → 原样返回；
+    - 有技能名无 id → 按 name 解析回填；解析不到保持原样（派发时按名降级 + warning，
+      与 #979 存量回填同口径）。
+    ``resolver`` 仅供测试注入（默认 mgmt.user.db.resolve_skill_id）。
+    纯内存变换：不就地改入参、异常不外抛（保存链不得因解析失败被阻断）。
+    """
+    _resolve = resolver
+    if _resolve is None:
+        from src.domains.mgmt.user.db import resolve_skill_id as _resolve
+    out: list = []
+    for n in nodes or []:
+        if not isinstance(n, dict):
+            out.append(n)
+            continue
+        _name = str(n.get("skill") or "").strip()
+        # 只认 truthy 的既有 skill_id 为「已存」：0/缺省 → 按名回填（0 不是有效选择，
+        # 与 docstring 语义一致）；非数值的脏值保持原样不覆盖（不猜前端意图）。
+        if not _name or n.get("skill_id"):
+            out.append(n)
+            continue
+        try:
+            _sid = int(_resolve(_name, repo_key=repo_key or "",
+                                user_id=user_id or 0) or 0)
+        except Exception as e:
+            log.warning(f"scene node skill resolve failed (skill={_name}): {e}")
+            _sid = 0
+        if _sid:
+            n = dict(n)
+            n["skill_id"] = _sid
+        out.append(n)
+    return out
+
+
 def create_custom_scene(scene_id: str, name: str, description: str,
                         repo_key: str, nodes: list, onboarding: str = "repo-onboarding",
                         display_name: str = "", created_by: str = "", icon: str = "",
@@ -905,7 +963,8 @@ def create_custom_scene(scene_id: str, name: str, description: str,
                         linked_repos: list = None) -> int:
     """Create or reactivate a repo-scoped custom scene in DB. Returns DB id."""
     db, lock = _db()
-    nodes_json = json.dumps(nodes, ensure_ascii=False)
+    # Issue #3914 E：存名必存 id（仓库级场景只允许 repo/official 档 → user_id=0）
+    nodes_json = json.dumps(fill_scene_nodes_skill_id(nodes, repo_key), ensure_ascii=False)
     linked_repos_json = json.dumps(linked_repos or [], ensure_ascii=False)
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -957,8 +1016,8 @@ def create_org_scene(scene_id: str, org_name: str, repo_key: str,
     """
     db_id = create_custom_scene(
         scene_id=scene_id,
-        name=f"组织任务下派 - {org_name or 'Organization'}",
-        description="组织需求接收、任务下派与结果聚合",
+        name="组织需求下派",
+        description=ORG_SCENE_DESCRIPTION,
         repo_key=repo_key,
         nodes=ORG_SCENE_NODES,
         onboarding="repo-onboarding",
@@ -1096,7 +1155,8 @@ def update_custom_scene(scene_id: str, repo_key: str,
                         linked_repos: list | None = None):
     """Update a repo-scoped custom scene."""
     db, lock = _db()
-    nodes_json = json.dumps(nodes, ensure_ascii=False)
+    # Issue #3914 E：存名必存 id（保存链路单点收口，复制/组织场景同样受益）
+    nodes_json = json.dumps(fill_scene_nodes_skill_id(nodes, repo_key), ensure_ascii=False)
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     with lock:
@@ -1259,6 +1319,26 @@ def scene_exists_in_repo(scene_id: str, repo_key: str) -> bool:
         return False
 
 
+def scene_pool_binding_warning(scene_id: str, repo_key: str) -> str:
+    """Issue #3790：场景未在仓内 scene pool 登记时的保存/建仓提示（空串 = 已登记）。
+
+    与派发侧 `get_scene_pool_engine_ids` 的 scene_missing 判定同源（同一个
+    `scene_exists_in_repo`）：场景里绑的 scene_id 不是该仓库的副本（典型为误绑模板
+    场景名）时，派发会跳过全局模板回退并降级为 scene_missing，运营只能看到「引擎离线」。
+    写侧只提示不阻断——历史直写路径仍需落库（派发侧另有 fail-closed 防线）。
+    """
+    if not scene_id or not repo_key:
+        return ""
+    try:
+        if scene_exists_in_repo(scene_id, repo_key):
+            return ""
+    except Exception as e:
+        log.warning(f"scene_pool_binding_warning: check failed ({scene_id}/{repo_key}): {e}")
+        return ""
+    return (f"场景 {scene_id} 未在仓库 {repo_key} 的 scene pool 登记（scene_missing）："
+            f"派发将跳过全局模板回退并降级为无引擎派发，请先应用/创建仓内场景副本")
+
+
 def _query_official_scene_ids() -> set[str]:
     """Return set of official scene_ids available in scene_market(source='official')."""
     db, lock = _db()
@@ -1274,11 +1354,62 @@ def _query_official_scene_ids() -> set[str]:
             return set()
 
 
+# Issue #3564：实例绑定优先级档位常量（唯一真源；service / routes / copy_scene 共用）。
+ENGINE_PRIORITY_MIN = 1   # 最高档
+ENGINE_PRIORITY_MAX = 9  # 最低档
+ENGINE_PRIORITY_DEFAULT = 9  # 未配置优先级的引擎默认按最低档处理
+
+
+def normalize_engine_priorities(raw, allowed_ids=None, strict: bool = False) -> dict[str, int]:
+    """Issue #3564：engine_priorities 归一化唯一真源（4 处调用收敛：写侧校验 /
+    get_scene_engine_binding 读侧 / copy_scene 清洗 / runtime service 任务侧）。
+
+    - raw 非 dict：strict 抛 ValueError，非 strict 返回 {}；
+    - 键必须可 int 化，且（allowed_ids 非 None 时）在绑定引擎集合内：孤儿键不产生
+      派发语义；allowed_ids 显式传空集合 = 不允许任何键（节点无绑定引擎时优先级整体拒绝/丢弃）；
+    - 值必须为 ENGINE_PRIORITY_MIN..ENGINE_PRIORITY_MAX 整数（1 最高）；
+    - strict=True：任一非法条目抛 ValueError（保存侧拒绝，避免落库后静默失效）；
+      strict=False：非法条目静默丢弃（读侧 / 复制清洗兼容手写与历史 JSON）。
+    返回 {str(engine_id): priority}，空 dict 表示未配置（旧行为）。
+    """
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("engine_priorities 必须为对象（engine_id → 1..9）")
+        return {}
+    filter_keys = allowed_ids is not None
+    allowed: set[str] = set()
+    for _a in (allowed_ids or []):
+        try:
+            allowed.add(str(int(_a)))
+        except (TypeError, ValueError):
+            log.warning("normalize_engine_priorities: skip non-numeric allowed id %r", _a)
+            continue
+    out: dict[str, int] = {}
+    for _k, _v in raw.items():
+        try:
+            _eid, _p = int(_k), int(_v)
+        except (TypeError, ValueError):
+            if strict:
+                raise ValueError(f"engine_priorities 含非法键/值：{_k!r}={_v!r}")
+            continue
+        if filter_keys and str(_eid) not in allowed:
+            if strict:
+                raise ValueError(f"优先级引擎 {_eid} 不在已绑定引擎列表中")
+            continue
+        if not (ENGINE_PRIORITY_MIN <= _p <= ENGINE_PRIORITY_MAX):
+            if strict:
+                raise ValueError(f"引擎 {_eid} 优先级必须为 1..9（1 最高）")
+            continue
+        out[str(_eid)] = _p
+    return out
+
+
 def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
                              user_id: int = 0) -> dict:
     """Issue #653：解析场景节点的 engine_runtime_ids 绑定状态（空值语义单点收口）。
 
-    返回 {"status": <状态>, "engine_ids": [...], "engine_uids": [...]}，status 四态：
+    返回 {"status": <状态>, "engine_ids": [...], "engine_uids": [...],
+    "engine_priorities": {...}}，status 四态：
     - "no_scene"：场景配置整体不存在（查询失败 / 未创建）
     - "no_node" ：场景存在但无该 agent 节点
     - "unbound" ：节点存在但引擎绑定字段全空（未配置 → 保持全量广播）
@@ -1288,20 +1419,27 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
     ——双非空由保存端拒绝，此处以 uids 为权威防双轨漂移），空则回落 engine_runtime_ids
     （legacy 只读兼容）。存量 id 节点 uids 恒空 → 读侧行为零变化。
 
+    Issue #3564：engine_priorities 为节点旁挂的实例绑定优先级映射
+    （{str(engine_id): 1..9}，1 最高）；空 dict = 未配置 = 旧行为，调用方不得
+    据此改变认领顺序。优先级仅对 engine_runtime_ids 实例绑定生效（uid 池不产
+    生机器粒度排序，恒为空）。
+
     此前 get_scene_engine_ids 对「节点不存在/查询失败」与「未配置」均返回 []，
     派发侧无法区分，已配置节点解析落空时被静默当作未配置回退全局池（#653 根因）。
     """
+    _empty = {"status": "no_scene", "engine_ids": [], "engine_uids": [],
+              "engine_priorities": {}}
     try:
         cfg = get_pipeline_config(scene_id, repo_key=repo_key)
     except Exception as e:
         log.warning(f"get_scene_engine_binding: scene query failed: {e}")
-        return {"status": "no_scene", "engine_ids": [], "engine_uids": []}
+        return _empty
     if not cfg:
-        return {"status": "no_scene", "engine_ids": [], "engine_uids": []}
+        return _empty
     # pipelines.json default 兜底（fallback=True）：请求的 scene_id 未解析到真实场景
     # → 视为 no_scene（Issue #653：不得把兜底 default 节点当作真实绑定语义）
     if cfg.get("fallback"):
-        return {"status": "no_scene", "engine_ids": [], "engine_uids": []}
+        return _empty
     node = None
     # Issue #955：id 优先、tag 兜底——节点 id 即角色名（agent_type），tag 为展示
     # 阶段名；非标准 tag（如中文阶段名）的存量场景按 id 匹配恢复引擎绑定
@@ -1311,7 +1449,8 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
             node = n
             break
     if node is None:
-        return {"status": "no_node", "engine_ids": [], "engine_uids": []}
+        return {"status": "no_node", "engine_ids": [], "engine_uids": [],
+                "engine_priorities": {}}
     uids = [str(u or "").strip().lower() for u in (node.get("engine_runtime_uids") or [])
             if str(u or "").strip()]
     out_ids = []
@@ -1319,14 +1458,20 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
         try:
             _xi = int(_x)
         except (TypeError, ValueError):
+            log.warning("resolve_node_engines: skip non-numeric engine_runtime_ids entry %r", _x)
             continue
         if _xi:
             out_ids.append(_xi)
     if not uids and not out_ids:
-        return {"status": "unbound", "engine_ids": [], "engine_uids": []}
+        return {"status": "unbound", "engine_ids": [], "engine_uids": [],
+                "engine_priorities": {}}
     if uids:
-        return {"status": "bound", "engine_ids": [], "engine_uids": uids}
-    return {"status": "bound", "engine_ids": out_ids, "engine_uids": []}
+        return {"status": "bound", "engine_ids": [], "engine_uids": uids,
+                "engine_priorities": {}}
+    priorities = normalize_engine_priorities(
+        node.get("engine_priorities"), set(out_ids))
+    return {"status": "bound", "engine_ids": out_ids, "engine_uids": [],
+            "engine_priorities": priorities}
 
 
 def get_scene_engine_ids(scene_id: str, agent_type: str, repo_key: str = "", user_id: int = 0) -> list[int]:

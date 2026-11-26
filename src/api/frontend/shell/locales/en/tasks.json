@@ -62,7 +62,8 @@
     "detail_pending": "● Pending",
     "reason_issue_closed": "Issue closed",
     "reason_reassigned": "Reassigned",
-    "reason_bot_takeover": "Bot takeover"
+    "reason_bot_takeover": "Bot takeover",
+    "tag_failed": "Failed"
   },
   "section": {
     "pending": "Pending",
@@ -166,7 +167,9 @@
   },
   "board": {
     "refresh_failed_keep": "Board refresh failed, showing the last data",
-    "retry": "Retry"
+    "retry": "Retry",
+    "session_expired": "Session expired, please log in again",
+    "relogin": "Log in again"
   },
   "dispatch": {
     "title": "Dispatch details",

@@ -3,7 +3,7 @@
 > 对外公开（部分只读），认证：`get_current_user_or_api_key`。
 > scope（x-token-scope）：平台业务接口（managed/member/sync/check-name/create/host/repair/bot-token/deploy-url/remove/project-info 等）= **user_only**；
 > `{owner}/{repo}/git-credential`、`{owner}/{repo}/workspace`（CLI 私有） = **session_only**（仅 `tk_`）。
-> ⚠️ **与 `/api/git-repo` 区分**：本接口（`/api/repos`）是 **grape 平台的仓库接口**，承载 grape 平**台业务属性
+> ⚠️ **与 `/api/git-repo` 区分**：本接口（`/api/repos`）是 **grape 平台的仓库接口**，承载 grape 平台业务属性
 > （托管/同步/成员/bot token/部署 URL/项目知识等）；而 `/api/git-repo`（见 10-git-repos.md）是
 > **Git 仓库透传接口**（Issue/PR/内容/分支等由 gitcode/github/gitlab 提供，后端由 token 的 repo_key 前缀判定）。
 
@@ -83,6 +83,23 @@
 | Path | `{owner}` `{repo}` |
 | 出参 | `{"ok": true, ...}` |
 | 返回 | 200；未托管 404 |
+
+---
+
+## POST /api/repos/{owner}/{repo}/vcs-health/reset — 清除仓库 VCS 熔断（Issue #3759）
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+
+上游 VCS 已不存在的孤儿仓库卡被熔断（`vcs_missing`）后，仓库内逐 issue 读不再打上游。
+重绑 provider 或确认上游已恢复后调用本端点清除台账，下一次读自动重新探测。
+
+**口径（QA 复审 Optional）**：`vcs_missing` = **平台仓储读凭据在该仓库上读不到**，不等于
+「仓库已从上游删除」——私有仓/机器人被移出协作者时上游 `/repos/{owner}/{repo}` 同样返 404。
+出现熔断先核对机器人在该仓的可见性（协作者/组织成员），再决定是否 `reset`：凭据修好后
+`reset` 即恢复；仓库确已删除则保持熔断（熔断期逐 issue 读 0 上游请求）。
+
+| Path | `{owner}` `{repo}` |
+| 出参 | `{"repo_key", "before": {"vcs_status", "vcs_missing_since", "vcs_last_error_code"}, "after": {"vcs_status", "vcs_fail_count"}, "message"}` |
+| 返回 | 200（幂等）；403 无仓库权限 |
 
 ---
 

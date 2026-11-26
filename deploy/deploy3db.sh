@@ -137,6 +137,14 @@ start_one() {
   echo $! > "/home/grape/$role.pid"
 }
 
+# Issue #3764：重启前先校验网关 /api/runtime* 上游归属，错配（如 127.0.0.1:8181）
+# 会让 claim/install 405/502 且 error 日志刷屏；非 0 一律中止部署。
+if ! "$PY" scripts/verify_nginx_upstream.py; then
+  echo "[3db] FAIL: 网关 /api/runtime* 上游归属校验未通过（见上），已中止部署。" >&2
+  echo "[3db]       可用 GRAPE_NGINX_CONF 指定待检的网关配置；过渡端口用 GRAPE_PROCESS_PORTS。" >&2
+  exit 1
+fi
+
 if [ "$_SYSTEMD_MODE" = "1" ]; then
   # 单元自己负责拉起进程（Restart=always / 启动顺序），这里只触发重启并等健康。
   # 三库 DSN 已在文件头 source 过（.grape-rds-stage.env），unit 侧另有 GRAPE_3DB_ENV drop-in。
@@ -252,6 +260,17 @@ fi
 # 浏览器按 module script 严格校验 MIME，报 "Expected a JavaScript-or-Wasm module script"。
 _APP="$_SELF/src/api/frontend/app"
 _DIST="$_SELF/src/api/frontend/static-dist/viewjs"
+# Issue #4338：以「哨兵文件」判已构建，空目录/半套产物不算（与门禁 / resolver 同口径）
+_VUE_SENTINEL="$_SELF/src/api/frontend/static-dist/index.html"
+# Issue #4338：legacy shell js 的转译产物（/static/js 挂的就是它），同样不随 git 同步
+_SHELL_SRC="$_SELF/src/api/frontend/shell/js"
+_SHELL_DIST="$_SELF/src/api/frontend/shell-dist/js"
+_SHELL_SENTINEL="$_SHELL_DIST/api.js"
+if [ ! -f "$_SHELL_SENTINEL" ] || [ ! -f "$_VUE_SENTINEL" ]; then
+  _fe_missing=1
+else
+  _fe_missing=0
+fi
 # npm 常装在 checkout 属主的用户目录（~/.local/node/bin），root 跑部署时 PATH 里看不到它；
 # 用 root 自带的 /usr/bin/npm 又可能指向不存在的 node。按属主补 PATH 最稳。
 _self_owner=$(stat -c %U "$_SELF" 2>/dev/null || echo root)
@@ -260,24 +279,45 @@ for _nbin in "/home/$_self_owner/.local/node/bin" "/home/$_self_owner/.nvm/versi
 done
 export PATH
 if [ -d "$_APP/node_modules" ] && command -v npm >/dev/null 2>&1; then
-  _stale=0
-  [ -d "$_DIST" ] || _stale=1
+  _stale=$_fe_missing
   if [ "$_stale" = "0" ]; then
     # 源码目录里有比产物更新的文件（新增/修改视图）才算落后
-    [ -n "$(find "$_APP/src" -type f -newer "$_DIST" -print -quit 2>/dev/null)" ] && _stale=1
+    [ -n "$(find "$_APP/src" -type f -newer "$_VUE_SENTINEL" -print -quit 2>/dev/null)" ] && _stale=1
+    [ -n "$(find "$_SHELL_SRC" -type f -newer "$_SHELL_SENTINEL" -print -quit 2>/dev/null)" ] && _stale=1
   fi
   if [ "$_stale" = "1" ]; then
     echo "[3db] frontend: 源码比产物新，开始构建"
     if ( cd "$_APP" && npm run build >/tmp/grape-fe-build.log 2>&1 ); then
-      echo "[3db] frontend: 构建完成（$(ls "$_DIST" 2>/dev/null | wc -l) 个 view）"
+      echo "[3db] frontend: 构建完成（$(ls "$_DIST" 2>/dev/null | wc -l) 个 view，$(ls "$_SHELL_DIST" 2>/dev/null | wc -l) 个 shell js）"
+      # Issue #4338：产物语法门禁——构建成功但产物仍含 ?. / ??= 时，Chrome<80
+      # 整页 SyntaxError。构建线必须 fail-loud，而不是部署一版打不开的页面。
+      if command -v python3 >/dev/null 2>&1; then
+        if ! python3 "$_SELF/scripts/check_frontend_syntax_target.py" --require-artifacts; then
+          echo "[3db] FAIL: 前端产物含 ES2020+ 语法（见上），部署中止；修 build.target 后重新构建" >&2
+          exit 1
+        fi
+      else
+        echo "[3db] WARN: 无 python3，跳过前端产物语法门禁" >&2
+      fi
     else
-      echo "[3db] WARN: 前端构建失败，页面可能白屏（日志 /tmp/grape-fe-build.log）" >&2
+      if [ ! -f "$_SHELL_SENTINEL" ]; then
+        echo "[3db] FAIL: 前端构建失败且无转译产物（$_SHELL_SENTINEL），部署中止；日志 /tmp/grape-fe-build.log" >&2
+        exit 1
+      fi
+      echo "[3db] WARN: 前端构建失败，沿用既有产物（日志 /tmp/grape-fe-build.log）" >&2
     fi
   else
     echo "[3db] frontend: 产物已最新，跳过构建"
   fi
 else
-  echo "[3db] frontend: 无 node_modules 或 npm，跳过构建（页面可能用了旧产物）"
+  # Issue #4338：没有 npm 无法构建时，必须已有转译产物；否则 /static/js 会回退源码，
+  # 把带 ?. / ??= 的 legacy js 原样下发（正是本单要消除的整页 SyntaxError）→ fail-loud。
+  if [ ! -f "$_SHELL_SENTINEL" ]; then
+    echo "[3db] FAIL: 无 node_modules 或 npm，且缺少 legacy shell 转译产物（$_SHELL_SENTINEL），部署中止" >&2
+    echo "        请先在有 npm 的环境构建：cd src/api/frontend/app && npm ci && npm run build" >&2
+    exit 1
+  fi
+  echo "[3db] WARN: 无 node_modules 或 npm，沿用既有产物（无法重新构建）"
 fi
 
 # 技能树镜像：引擎物化技能读的是 <checkout>/.grape/skills，不是仓库根的 skills/。
@@ -323,6 +363,14 @@ for _co in /home/*/grape-new-version2; do
       echo "[3db] frontend dist mirrored -> $_co（$(ls "$_co/src/api/frontend/static-dist/viewjs" 2>/dev/null | wc -l) 个 view，备份 $_co/src/api/frontend/static-dist.bak）"
     else
       echo "[3db] WARN: frontend dist 镜像失败 -> $_co（备份仍保留在 $_co/src/api/frontend/static-dist.bak）" >&2
+    fi
+  fi
+  # Issue #4338：shell js 转译产物同理（缺它则该 checkout 回退下发带 ?. 的源码）
+  if [ -d "$_SELF/src/api/frontend/shell-dist" ]; then
+    if _mirror_dir "$_SELF/src/api/frontend/shell-dist" "$_co/src/api/frontend/shell-dist" "$_own"; then
+      echo "[3db] shell-dist mirrored -> $_co（$(ls "$_co/src/api/frontend/shell-dist/js" 2>/dev/null | wc -l) 个 js，备份 $_co/src/api/frontend/shell-dist.bak）"
+    else
+      echo "[3db] WARN: shell-dist 镜像失败 -> $_co（备份仍保留在 $_co/src/api/frontend/shell-dist.bak）" >&2
     fi
   fi
 done

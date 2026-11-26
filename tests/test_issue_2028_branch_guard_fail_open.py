@@ -86,7 +86,10 @@ def test_hook_entry_code_fail_open_when_hook_main_raises(tmp_path):
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
     assert r.returncode == 0, r.stderr
-    assert "fail-open" in r.stderr and "cannot import name lock" in r.stderr
+    # Issue #2923：stderr 只给可读结论，原始异常文案不得回流。
+    assert "fail-open" in r.stderr
+    assert "守卫自身异常" in r.stderr
+    assert "cannot import name lock" not in r.stderr
 
 
 def test_hook_entry_code_fail_open_when_module_missing(tmp_path):
@@ -96,7 +99,8 @@ def test_hook_entry_code_fail_open_when_module_missing(tmp_path):
                        input="", text=True, capture_output=True)
     assert r.returncode == 0, r.stderr
     assert "fail-open" in r.stderr
-    assert "does_not_exist.py" in r.stderr
+    # Issue #2923：不再向 stderr 打印模块路径/原始异常。
+    assert "does_not_exist.py" not in r.stderr
 
 
 def test_hook_entry_code_fail_open_when_spec_is_none(tmp_path):
@@ -126,16 +130,21 @@ def test_hook_main_missing_dependency_reports_locatable_error(monkeypatch, capsy
     real_import = importlib.import_module
 
     def _fake_import(name, *a, **k):
-        # Issue #2292（同 #2147）：自检依赖已迁 canonical ``src.kernel.lock``。
+        # Issue #2292（同 #2147）/ #3414：自检依赖已迁 canonical ``src.kernel.lock``。
         if name == "src.kernel.lock":
-            raise ImportError("cannot import name lock from src")
+            raise ImportError("cannot import name lock from src.kernel")
         return real_import(name, *a, **k)
 
     monkeypatch.setattr(bg.importlib, "import_module", _fake_import)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
     assert bg.hook_main([REPO_KEY]) == 0
     err = capsys.readouterr().err
-    assert "src.kernel.lock" in err and "fail-open" in err
+# Issue #2923：依赖缺失只给可读中文结论，不回传模块名/ImportError 原文；
+    # Issue #2292：仍需保留可执行修复指引（重装/升级 worker 包）。
+    assert "分支守卫依赖缺失" in err and "fail-open" in err
+    assert "修复指引" in err
+    assert "src.lock" not in err
+    assert "cannot import name lock" not in err
 
 
 def test_hook_main_still_fail_closed_on_real_block(monkeypatch, capsys):
@@ -249,29 +258,29 @@ def _write_stale_hook(tmp_path, stale):
     return repo, hooks
 
 
-def test_install_rewrites_hook_when_interpreter_missing(tmp_path):
+def test_install_template_does_not_pin_interpreter_absolute_path(tmp_path):
+    """Issue #3579：模板不再固化 sys.executable（worktree 回收后会 exit 127）。"""
+    repo = _init_repo(tmp_path / "repo")
+    assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
+    content = (repo / ".git" / "hooks" / "pre-push").read_text(encoding="utf-8")
+    assert "# hook-interpreter:" not in content
+    assert sys.executable not in content
+    assert "command -v python3" in content
+
+
+def test_install_rewrites_hook_when_module_relpath_mismatch(tmp_path):
+    """Issue #3579：相对模块路径失配 → 视为不可用并重写升级。"""
     stale = _current_version_hook_with([
-        (sys.executable, "/nonexistent/venv/bin/python3.0"),
+        (f"# hook-module-rel: {bg._hook_module_relpath()}",
+         "# hook-module-rel: src/runtime/branch_guard.py"),
     ], tmp_path)
     repo, hooks = _write_stale_hook(tmp_path, stale)
 
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     content = (hooks / "pre-push").read_text(encoding="utf-8")
-    assert "/nonexistent/venv/bin/python3.0" not in content
-    assert sys.executable in content
-
-
-def test_install_rewrites_hook_when_module_path_missing(tmp_path):
-    missing_module = "/nonexistent/src/domains/runtime/engine/branch_guard.py"
-    stale = _current_version_hook_with([
-        (bg._hook_module_path(), missing_module),
-    ], tmp_path)
-    repo, hooks = _write_stale_hook(tmp_path, stale)
-
-    assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
-    content = (hooks / "pre-push").read_text(encoding="utf-8")
-    assert missing_module not in content
-    assert bg._hook_module_path() in content
+    assert "src/runtime/branch_guard.py" not in content
+    assert f"# hook-module-rel: {bg._hook_module_relpath()}" in content
+    assert bg._hook_module_path() not in content
 
 
 def test_install_rewrites_hook_when_repo_key_changed(tmp_path):
@@ -299,6 +308,6 @@ def test_existing_hook_usable_accepts_freshly_installed_hook(tmp_path):
     assert bg._existing_hook_usable(hook, REPO_KEY) is True
     # repo_key 不一致 → False（触发重写自愈）
     assert bg._existing_hook_usable(hook, "gitcode:other/repo") is False
-    # marker 缺失（如 2028-02 旧模板无 marker）→ False → 重写升级
+    # marker 缺失（旧模板无相对模块 marker）→ False → 重写升级
     assert bg._existing_hook_usable(
-        hook.replace("# hook-interpreter: ", "# removed: "), REPO_KEY) is False
+        hook.replace("# hook-module-rel: ", "# removed: "), REPO_KEY) is False

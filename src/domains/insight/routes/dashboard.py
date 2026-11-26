@@ -529,6 +529,49 @@ def get_efficiency_issues(repo: str = "", kind: str = "aging", bucket: str = "",
         return {"repo": repo_key_out, "items": [], "total": 0, "empty": True,
                 "error": "aggregation_failed"}
 
+def _metrics_age_seconds(last_seen_at) -> int | None:
+    """last_seen_at → 距现在的秒数；解析不出返回 None（调用方按「未知」处理）。"""
+    raw = str(last_seen_at or "").strip()
+    if not raw:
+        return None
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        d = _dt.fromisoformat(raw.replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=_tz.utc)
+        return max(0, int((_dt.now(_tz.utc) - d).total_seconds()))
+    except Exception:
+        return None
+
+
+_SPEC_RE = None
+
+
+def _spec_cpu_mem(spec) -> tuple[int | None, int | None]:
+    """把凭据上的 spec 串（如 "8C14G"）解析成 (CPU 核数, 内存总量 MB)。
+
+    worker 心跳只上报**百分比**（cpu_percent / memory_percent），库里没有绝对值。
+    spec 是心跳一起上报的机型串，解析后就能把百分比还原成「已用 / 总量」给看板用。
+    解析不出（空串、非 "NC MG" 形态、Windows 桌面机）一律返回 (None, None)：调用方
+    退回只显示百分比，不编造分母。
+    """
+    global _SPEC_RE
+    if _SPEC_RE is None:
+        import re
+        _SPEC_RE = re.compile(r"^\s*(\d+)\s*C\s*(\d+(?:\.\d+)?)\s*G\s*$", re.I)
+    m = _SPEC_RE.match(str(spec or ""))
+    if not m:
+        return None, None
+    try:
+        cores = int(m.group(1)) or None
+        mem_gb = float(m.group(2))
+    except Exception:
+        return None, None
+    if not mem_gb or mem_gb <= 0:
+        return cores, None
+    return cores, int(round(mem_gb * 1024))
+
+
 @router.get("/ops/overview", operation_id="dashboard_ops_overview", summary="Ops overview", description="Real-time ops overview: task queue depth, running count, stuck detection and runtime online status.")
 def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
     """实时运维概览：任务队列深度、运行数、卡住检测、runtime 在线状态。
@@ -737,20 +780,39 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             # 三种可见性口径（组织隔离 / 仓库级 / 个人组织全局）在 owner 域原语里分支
             for w in _rt_dash.dashboard_worker_rows(
                     _stale_cutoff, _filter_org_id, _uname, repo_key, repo):
-                wid, wname, wdevice, wstatus, wlast_seen, wip, wcpu, wmem, wdisk, wtmp, wbw, wbm, wload, wowner = w
+                # 兼容 14 列（旧 provider / 灰度期远端实现）与 15 列（含 spec）
+                _row = tuple(w)
+                (wid, wname, wdevice, wstatus, wlast_seen, wip, wcpu, wmem,
+                 wdisk, wtmp, wbw, wbm, wload, wowner) = _row[:14]
+                wspec = _row[14] if len(_row) > 14 else ""
                 worker_total += 1
                 w_health = derive_runtime_health(wstatus or "offline", wlast_seen, now_ts)
                 w_online = w_health == "online"
                 if w_online:
                     worker_online += 1
+                _cores, _mem_total_mb = _spec_cpu_mem(wspec)
+                _mem_used_mb = None
+                if _mem_total_mb and wmem:
+                    _mem_used_mb = int(round(_mem_total_mb * float(wmem) / 100.0))
+                _m_age = _metrics_age_seconds(wlast_seen)
                 worker_list.append({
                     "id": wid, "name": wname or "", "device_name": wdevice or "",
                     "status": wstatus or "offline", "health": w_health,
+                    # 心跳断了以后 cpu/mem 等是最后一次采样值（很多是 0）——前端据此显示「无采样」
+                    "metrics_age_seconds": _m_age,
+                    # 过期判据复用健康态派生（derive_runtime_health，阈值 RUNTIME_STALE_SECONDS
+                    # 默认 100s，env 可调）：卡片圆点显示「失联」时指标就不再按实时渲染，
+                    # 不再自造第二个新鲜度阈值（架构守护 B2）。
+                    "metrics_stale": w_health != "online",
                     "last_seen_at": normalize_event_time(wlast_seen), "last_ip": wip or "",
                     "cpu_percent": wcpu or 0, "memory_percent": wmem or 0,
                     "disk_percent": wdisk or 0, "tmp_percent": wtmp or 0,
                     "bandwidth_percent": wbw or 0,
                     "bandwidth_mbps": wbm or 0,
+                    # 「已用 / 总量」的绝对量：只有 spec 解析成功才有分母
+                    "cpu_cores": _cores, "memory_total_mb": _mem_total_mb,
+                    "memory_used_mb": _mem_used_mb,
+                    "spec": wspec or "",
                     "load_avg": wload or "",
                     "owner_name": wowner or "",
                 })
@@ -768,21 +830,41 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             if _local_rts:
                 _has_local_worker = any(w.get("device_name") == (_local_hostname or "本机直连") for w in worker_list)
                 if not _has_local_worker:
+                    _lc_cores = None
+                    _lc_mem_total = None
+                    try:
+                        _lc_cores = _ps.cpu_count() or None
+                        _lc_mem_total = int(_ps.virtual_memory().total // (1024 * 1024)) or None
+                    except Exception:
+                        pass
                     worker_list.append({
                         "id": 0, "name": _local_hostname or "本机直连",
                         "device_name": _local_hostname or "本机直连",
                         "status": "online", "health": "online",
+                        "metrics_age_seconds": 0, "metrics_stale": False,
                         "last_seen_at": "", "last_ip": "127.0.0.1",
                         "cpu_percent": _local_cpu, "memory_percent": _local_mem,
                         "disk_percent": _local_disk, "tmp_percent": _local_tmp,
                         "bandwidth_percent": _local_bw_pct,
                         "bandwidth_mbps": _local_bw_mbps,
+                        "cpu_cores": _lc_cores, "memory_total_mb": _lc_mem_total,
+                        "memory_used_mb": (
+                            int(round(_lc_mem_total * float(_local_mem) / 100.0))
+                            if (_lc_mem_total and _local_mem) else None),
+                        "spec": "",
                         "load_avg": _local_load, "owner_name": "",
                     })
                     worker_total += 1
                     worker_online += 1
                 else:
                     # 本机直连设备已在 worker_list 中（hostname 匹配），更新实时指标
+                    _g_cores = None
+                    _g_mem_total = None
+                    try:
+                        _g_cores = _ps.cpu_count() or None
+                        _g_mem_total = int(_ps.virtual_memory().total // (1024 * 1024)) or None
+                    except Exception:
+                        pass
                     for w in worker_list:
                         if w.get("device_name") == (_local_hostname or "本机直连"):
                             w["cpu_percent"] = _local_cpu
@@ -791,6 +873,17 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                             w["tmp_percent"] = _local_tmp
                             w["bandwidth_percent"] = _local_bw_pct
                             w["bandwidth_mbps"] = _local_bw_mbps
+                            w["metrics_age_seconds"] = 0
+                            w["metrics_stale"] = False
+                            # 本机是当前进程自己的机器：核数/内存总量直接用 psutil，
+                            # 不依赖凭据行上的 spec（root 安装形态常上报空 spec）。
+                            if _g_cores:
+                                w["cpu_cores"] = _g_cores
+                            if _g_mem_total:
+                                w["memory_total_mb"] = _g_mem_total
+                                w["memory_used_mb"] = (
+                                    int(round(_g_mem_total * float(_local_mem) / 100.0))
+                                    if _local_mem else None)
                             w["load_avg"] = _local_load
                             break
         except Exception as _e:
@@ -800,6 +893,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         runtimes_online = 0
         runtimes_total = 0
         runtime_by_mode = {"local": 0, "remote": 0, "unknown": 0}
+        # 上面三个计数是「runtimes 段整体失败」时的兜底默认值；正常路径在 runtimes
+        # 段末尾按已交付的 list 重新派生（Issue #4228：汇总计数与明细同判据）。
         runtime_list = []
         # 查每个 runtime 当前 running 任务数（实时负载）
         _running_counts = {}
@@ -820,7 +915,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _note("runtimes", _e)
         try:
             for r in _rt_dash.dashboard_runtime_rows(_filter_org_id):
-                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id = r
+                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled = r
                 # 跳过已注销（revoked）凭据绑定的远端引擎（与 Workers 视图一致）。
                 # Issue #417：吊销=物理删除凭据行，LEFT JOIN 得 NULL（cred_pk 为 None）
                 # 的孤儿 agent_runtimes 行同样跳过——否则已吊销设备在 runtime 表残留显示
@@ -854,39 +949,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                         pass
                     if _cred_scope == 'user' and _cred_owner != _uname:
                         continue
-                runtimes_total += 1
                 base_health = derive_runtime_health(rstatus or "offline", rlast_seen, now_ts)
                 mode = "remote" if (cid or 0) > 0 else "local"
-                # 本机直连引擎始终算在线
-                is_online = (cid or 0) == 0 or base_health == "online"
-                if is_online:
-                    runtimes_online += 1
-                    runtime_by_mode[mode] = runtime_by_mode.get(mode, 0) + 1
-                # running 任务数（实时负载）
-                running = _running_counts.get(rid, 0)
-                max_conc = rmax or 0
-                # 本机直连引擎（credential_id=0）始终可用，不看心跳
-                if (cid or 0) == 0:
-                    if running == 0:
-                        health = "idle"
-                    elif running < max_conc:
-                        health = "normal"
-                    elif running < max_conc * 2:
-                        health = "busy"
-                    else:
-                        health = "overload"
-                # 远端引擎：先看心跳，online 时再看负载
-                elif base_health == "online":
-                    if running == 0:
-                        health = "idle"
-                    elif running < max_conc:
-                        health = "normal"
-                    elif running < max_conc * 2:
-                        health = "busy"
-                    else:
-                        health = "overload"
-                else:
-                    health = base_health
                 # 引擎探测结果：本机用内存（engine_probe），远端用 DB（心跳上报）
                 if (cid or 0) == 0:
                     _probe = _probe_results.get(rname or "", {})
@@ -897,6 +961,35 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                         "last_probe": rprobe_last or "",
                         "error": rprobe_error or "",
                     }
+                # 探活失败 = 引擎跑不了活（#3928 四态 degraded/unavailable），判据单一
+                # 来源在 runtime 域；探针自身异常 / 从未探过不判死（不把「没探过」画成离线）。
+                try:
+                    _probe_blocked = bool(_rt_dash.probe_blocks_backend(
+                        rname, _probe.get("status"), _probe.get("error", "")))
+                except Exception as _e:
+                    _probe_blocked = False
+                    log.warning(f"ops/overview probe gate failed for {rname}: {_e}")
+                # Issue #4228：本机直连引擎不再无条件在线。汇总计数与明细 status 由
+                # 同一判据派生——installed && healthy（engine_health_ok 唯一真源）且探活
+                # 未失败；远端另需 status 在线 + 心跳新鲜（已在 engine_health_ok 内判定）。
+                _installed = True if rinstalled is None else bool(rinstalled)
+                available = (not _probe_blocked) and bool(_rt_dash.engine_health_ok(
+                    cid or 0, rstatus, rhealthy, _installed, rlast_seen))
+                # running 任务数（实时负载）
+                running = _running_counts.get(rid, 0)
+                max_conc = rmax or 0
+                # 负载态只对可用引擎有意义；不可用引擎的 health 与 status 同口径，否则
+                # 明细列会再制造一次「status=offline 但 health=idle/online」的矛盾。
+                if not available:
+                    health = "offline" if (mode == "local" or base_health == "online") else base_health
+                elif running == 0:
+                    health = "idle"
+                elif running < max_conc:
+                    health = "normal"
+                elif running < max_conc * 2:
+                    health = "busy"
+                else:
+                    health = "overload"
                 # 本机直连引擎的 device_name 用 host_name（区分多台主控机）
                 # 远端引擎 device_name = 凭据自定义名 rc.name 唯一来源（Issue #701 收口）：
                 # 为空下发空值，前端统一占位「未命名设备」，不回退边端自报 device_name
@@ -906,7 +999,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     _dev_name = (rc_name or "").strip()
                 from src.domains.runtime.public import to_display as _td
                 runtime_list.append({
-                    "id": rid, "name": _td(rname or ""), "status": rstatus or "offline",
+                    "id": rid, "name": _td(rname or ""), "status": "online" if available else "offline",
                     "health": health, "mode": mode,
                     "provider": rprovider or "", "last_seen_at": normalize_event_time(rlast_seen),
                     "healthy": bool(rhealthy), "busy_slots": rbusy or 0, "max_concurrent": max_conc,
@@ -928,6 +1021,16 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     runtime_list[-1]["health_score"] = None
         except Exception as _e:
             _note("runtimes", _e)
+
+        # Issue #4228：汇总计数一律由已交付的明细派生（同判据、同数据源），
+        # 因此同响应内 online/offline 与 list[].status 不可能再自相矛盾，
+        # 且 online + offline == total == len(list) 恒成立。
+        runtimes_total = len(runtime_list)
+        runtimes_online = sum(1 for _rt in runtime_list if _rt.get("status") == "online")
+        for _rt in runtime_list:
+            if _rt.get("status") == "online":
+                _m = _rt.get("mode") or "unknown"
+                runtime_by_mode[_m] = runtime_by_mode.get(_m, 0) + 1
 
         # --- 今日任务统计（UTC 日期前缀匹配 created_at ISO 时间戳）---
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1387,15 +1490,19 @@ async def get_a2a_health(user: dict = Depends(require_org_member)):
     _A2A_PROBE_CACHE["payload"] = result
     return result
 
-def _check_host_status(owner: str, repo: str, repo_key: str) -> str:
+def _check_host_status(owner: str, repo: str, repo_key: str,
+                       webhook_state: str = None) -> str:
     """方案 X（F-2 落地）：纯本地判定托管状态，零 GitCode API 调用。
 
-    - webhook 检测：读本地 managed_repos.webhook_id，>0 即视为存在（不远程比对 URL，杜绝 URL 漂移误报）。
+    - webhook 检测：读本地 managed_repos.webhook_id，>0 即视为存在；Issue #4241 起
+      再按「落盘注册地址 vs 当前权威 webhook_url 前缀」判三态，地址漂移输出
+      webhook_stale（同样零远程比对 URL，只比本地落盘事实，杜绝 429）。
     - bot 检测：读本地已落库的 host_status；仅当原值为 bot_missing/partial 且 bot 实际应存在时
       维持原值（不额外远程查权限，避免限流）。
     - Issue #2126: partial 超过 30 分钟仍在复查时按诊断步骤重新判定——bot 相关步骤收敛为 bot_missing，
       仅 webhook 相关步骤且 webhook 已存在才收敛为完整；空/未知时间不做回收（视为未知）。
     - 不调用任何远程 API，避免 429；真实"webhook 被手动删除"的漏报由 repair-host 手动确认兜底。
+    - `webhook_state` 由调用方传入时复用（同一请求只读一次三态，QA Notice）；None 时自行读取。
     """
     from src.kernel.config import log as _log
     try:
@@ -1410,6 +1517,20 @@ def _check_host_status(owner: str, repo: str, repo_key: str) -> str:
                                 detail.get("error") or "webhook 未创建")
             return "webhook_missing"
         # webhook 存在：
+        # Issue #4241：地址漂移三态——落盘注册地址与当前权威 webhook_url 前缀不一致
+        # → webhook_stale（前端显示「需修复托管」，复用 repair-host 回写后自愈）。
+        # 仅在本状态无更具体的失败诊断（partial/bot_missing）时接管，避免覆盖 #2126 诊断。
+        if cur not in ("partial", "bot_missing"):
+            _ws = webhook_state
+            if _ws is None:
+                from src.domains.mgmt.public import webhook_state as _webhook_state
+                _ws = _webhook_state(repo_key)
+            if _ws == "stale":
+                if cur != "webhook_stale":
+                    _log.info(f"Dashboard: webhook address drifted for {repo_key}")
+                    set_host_status(repo_key, "webhook_stale", "configure_webhook_url",
+                                    "webhook 地址已漂移（与实际注册地址不一致），需修复托管")
+                return "webhook_stale"
         if cur == "partial":
             if _host_partial_stale(detail.get("updated_at", "")):
                 step = detail.get("step", "") or ""
@@ -1624,6 +1745,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     try:
         from src.domains.runtime.public import query_engines
         from src.domains.runtime.public import instance_name, to_display
+        from src.domains.runtime.engine.instances import page_type_of_instance
         _uname = user.get("username") or ""
 
         # Issue #1310（对齐 origin/weekly-10 dashboard.py）：凭据名缓存，供前端引擎下拉展示
@@ -1645,16 +1767,15 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
             _cred_name_cache[_cid] = _n
             return _n
         for atype in all_types:
-            # SRE 专属（sre-repo-worker-relax §1.3）：user + repo 两档
-            # （global 池不放行：SRE 执行部署/运维命令，广播责任边界不清）
-            if atype == "sre":
-                engines = (query_engines(repo_key, "user", agent_type="sre", username=_uname)
-                           + query_engines(repo_key, "repo", agent_type="sre"))
-            else:
-                engines = (query_engines(repo_key, "global", agent_type=atype)
-                           + query_engines(repo_key, "user", agent_type=atype, username=_uname)
-                           + query_engines(repo_key, "repo", agent_type=atype)
-                           + query_engines(repo_key, "local", agent_type=atype, username=_uname))
+            # Issue #3396：SRE 不再有「只查 user+repo」的特例。原
+            # sre-repo-worker-relax §1.3 把 global 池挡在候选之外（UID 时代 SRE 执行部署/
+            # 运维命令，广播责任边界不清）；#3396 已删除调度侧 `_sre_no_broadcast` 并放行
+            # global 池，若候选列表仍按旧口径过滤，会出现「调度允许但界面选不到引擎」——
+            # 用户实测「选择引擎-SRE 没有引擎列表」即此。现与其它角色同口径查四档。
+            engines = (query_engines(repo_key, "global", agent_type=atype)
+                       + query_engines(repo_key, "user", agent_type=atype, username=_uname)
+                       + query_engines(repo_key, "repo", agent_type=atype)
+                       + query_engines(repo_key, "local", agent_type=atype, username=_uname))
             _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
             from src.domains.runtime.public import derive_runtime_health, derive_local_runtime_health
             import time as _time
@@ -1688,6 +1809,9 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                                                      else _cred_name(e.get("credential_id") or 0)),
                                      "engine_uid": e.get("engine_uid") or "",
                                      "engine_type": e.get("name") or "",
+                                     # [B6 尾/C08-A2] page_type=实例名→页面类型单源派生
+                                     # （dashboard 弹窗 availTypes/autopilot 类型归并读此字段，前端零引擎名判定）
+                                     "page_type": page_type_of_instance(e.get("name") or ""),
                                      "role_tags": _parse_role_tags(e.get("role_tags_raw") or ""),
                                      "device": e.get("device_name", ""), "cred_name": e.get("owner_name", ""),
                                      # Issue #592（对齐 origin/weekly-10 dashboard.py）：本机直连（credential_id=0）
@@ -1738,7 +1862,18 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     metrics["active_agents"] = sum(1 for a in agent_sessions if a["status"] == "running")
 
     # 方案 F-2：实时复查托管状态（bot 是否维护者 + webhook 是否存在），更新 host_status
-    host_status = _check_host_status(owner, repo, _actual_repo_key)
+    # Issue #4241：webhook 三态本请求只读一次——既作为 _check_host_status 的漂移判据，
+    # 也透出给前端替换「Webhook 正常」静态标签（stale 时不能再显示正常）。
+    _webhook_state_value = None
+    try:
+        from src.domains.mgmt.public import webhook_state as _webhook_state_read
+        _webhook_state_value = _webhook_state_read(_actual_repo_key)
+    except Exception:
+        _webhook_state_value = None
+    host_status = _check_host_status(owner, repo, _actual_repo_key,
+                                     webhook_state=_webhook_state_value)
+    if _webhook_state_value is None:
+        _webhook_state_value = ""
     # Issue #2126: 同步透出失败步骤/原因与结构化缺失项
     try:
         from src.domains.mgmt.public import get_host_detail
@@ -1771,6 +1906,11 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         "agent_engines": agent_engines,
         "scene_nodes": scene_nodes,
         "host_status": host_status,
+        # Issue #4241：ok / stale / absent / unknown（前端据此渲染「Webhook 正常/需修复」标签）
+        "webhook_state": _webhook_state_value,
+        # Issue #3354: 透出失败步骤与可读原因，供前端「托管失败，点击重试」展示
+        "host_step": _host_detail.get("step", ""),
+        "host_error": _host_detail.get("error", ""),
     }
 
 import re

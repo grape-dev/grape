@@ -13,6 +13,48 @@ import time
 import urllib.request
 import urllib.error
 from src.kernel.config import log
+# Issue #4064：日志统一脱敏入口（只作用于日志，请求与返回值不变）
+from src.domains.runtime.vcs.redact import redact_text, redact_url
+
+# Issue #3737：日志是凭据唯一泄露通道，URL 与上游 error body 写日志前一律先过
+# redact_url / redact_text（单一出口收口在 vcs.redact，Issue #4064），随后再按
+# _LOG_BODY_MAX 截断：既保留可排障的上游摘要，又避免整段 body 把日志撑爆。
+# 先脱敏后截断：截断只会切到已掩码的 ***，不会把凭据切成半截片段。
+_LOG_BODY_MAX = 500
+
+# ── Issue #3759：上游 4xx 失败日志窗口聚合 ────────────────────────────────────
+# key = 仓库 + 归一资源 + 错误码（数字段归一为 {n}，issues/62 与 issues/63 同 key）。
+# 目的：孤儿仓库卡的 404 不再因 issue 数线性放大 WARNING；窗口滚动时补一条折叠计数。
+_ERROR_LOG_DEDUPER = None
+_ERROR_LOG_LOCK = threading.Lock()
+
+
+def _error_log_key(url: str, status_code) -> str:
+    path = str(url or "").split("?", 1)[0]
+    norm = re.sub(r"/\d+(?=/|$)", "/{n}", path)
+    m = re.search(r"/(?:repos|projects)/([^/]+)(?:/([^/]+))?", norm)
+    scope = "/".join(g for g in (m.group(1), m.group(2)) if g) if m else norm
+    return f"{scope}:{status_code}"
+
+
+def _error_log_deduper():
+    global _ERROR_LOG_DEDUPER
+    if _ERROR_LOG_DEDUPER is None:
+        with _ERROR_LOG_LOCK:
+            if _ERROR_LOG_DEDUPER is None:
+                from src.kernel.log_dedupe import WindowDeduper
+                try:
+                    _win = max(1.0, float(os.environ.get(
+                        "GRAPE_UPSTREAM_LOG_WINDOW_SECONDS", "") or 60.0))
+                except (TypeError, ValueError):
+                    _win = 60.0
+                _ERROR_LOG_DEDUPER = WindowDeduper(_win)
+    return _ERROR_LOG_DEDUPER
+
+
+# Issue #3348 复审：避免 404 魔法字面量散落（用户查询/存在性判定共用）。
+_HTTP_NOT_FOUND = 404
+_GITLAB_USERS_ENDPOINT = "/users?username={name}"
 
 
 # ── 建单幂等：open 标题索引缓存（Issue #3250）────────────────────────────────
@@ -27,6 +69,131 @@ _OPEN_TITLE_TTL_SECONDS = float(os.environ.get("ISSUE_DEDUP_TITLE_CACHE_TTL", "6
 _OPEN_TITLE_MAX_REPOS = int(os.environ.get("ISSUE_DEDUP_TITLE_CACHE_REPOS_MAX", "200"))
 _open_title_cache: dict[tuple, dict] = {}
 _open_title_lock = threading.Lock()
+
+
+# Issue #4343：ref 级 404 负缓存（repo_key + ident → 明确 Issue Not Found）。
+# 复用 src/api/issue_vcs_index.py 的进程内 TTL 缓存模式（#3759 口径：共用既有
+# 模式，不另建设施）。只缓存上游明确 404——401/403/5xx/网络异常是鉴权/运行
+# 故障，语义不得回退为「不存在」（Spec 关键验收项）。
+# TTL env 可调（GRAPE_VCS_REF_404_TTL_SECONDS），默认 60s，夹取 [60, 300]：
+# 上游同号 issue 恢复最多一个 TTL 后自动重探。
+_REF_404_TTL_ENV = "GRAPE_VCS_REF_404_TTL_SECONDS"
+_REF_404_TTL_DEFAULT = 60
+_REF_404_TTL_MIN = 60
+_REF_404_TTL_MAX = 300
+# 容量上限（B2 五源）：每条缓存值 ~ (repo_key+ident) 键 + 已截断的 detail dict，
+# 按 300B/条估算，10000 条 ≈ 3MB 常驻，与 token_resolver / open-title 两个同类缓存
+# 同量级；env 可调（GRAPE_VCS_REF_404_MAX_ENTRIES）以应对 OOM 时降档。
+# 单进程负缓存常驻内存与命中率未实测 → <undecided: 10000 条常驻内存与 404 命中率实测>。
+_REF_404_MAX_ENTRIES_ENV = "GRAPE_VCS_REF_404_MAX_ENTRIES"
+_REF_404_MAX_ENTRIES_DEFAULT = 10000
+
+
+def _ref_404_max_entries() -> int:
+    """负缓存条目上限：env 可调，下限 100（太小会让负缓存形同虚设）。"""
+    try:
+        raw = int(os.environ.get(_REF_404_MAX_ENTRIES_ENV,
+                                 str(_REF_404_MAX_ENTRIES_DEFAULT)))
+    except (TypeError, ValueError):
+        raw = _REF_404_MAX_ENTRIES_DEFAULT
+    return max(100, raw)
+_ref_404_cache: dict[str, tuple[float, dict]] = {}
+_ref_404_lock = threading.Lock()
+
+
+def ref_404_neg_cache_ttl() -> int:
+    """负缓存 TTL（秒）：env 可调，夹取 [60, 300]。"""
+    try:
+        raw = int(os.environ.get(_REF_404_TTL_ENV, str(_REF_404_TTL_DEFAULT)))
+    except (TypeError, ValueError):
+        raw = _REF_404_TTL_DEFAULT
+    return max(_REF_404_TTL_MIN, min(_REF_404_TTL_MAX, raw))
+
+
+
+def _ref_404_log_quiet(url: str) -> bool:
+    """该 GET 404 是否已由负缓存写入口收口（只有 issue 单条读路径）。
+
+    `get_issue` 在 404 时写负缓存并落 1 条带 repo/ident 的 WARNING；其余读路径
+    没有这个收口，必须保留窗口聚合 WARNING（PR #2245 C2）。
+    """
+    u = str(url or "")
+    return "/issues/" in u or "/issues?" in u
+
+def _ref_404_key(repo_key: str, ident) -> str:
+    return f"{str(repo_key or '').lower()}#{str(ident or '')}"
+
+
+def get_cached_ref_404(repo_key: str, ident) -> "dict | None":
+    """负缓存命中 → 返回缓存的 404 错误 dict（neg_cached=True）；未命中返回 None。
+
+    命中路径零上游调用、零告警（首次写入已落 1 条可归因 WARNING）。
+    """
+    key = _ref_404_key(repo_key, ident)
+    now = time.monotonic()
+    with _ref_404_lock:
+        entry = _ref_404_cache.get(key)
+        if entry and entry[0] > now:
+            return dict(entry[1])
+        if entry:
+            _ref_404_cache.pop(key, None)
+    return None
+
+
+def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True) -> dict:
+    """上游明确 404 → 写入负缓存，返回缓存形态的错误 dict。
+
+    warn=True（默认）落 1 条可归因 WARNING（TTL 窗口内唯一告警点）；
+    扇出/候选探测场景传 warn=False，由调用方聚合后只告警 1 条。
+    """
+    ttl = ref_404_neg_cache_ttl()
+    payload = {"error": "HTTP 404", "status_code": 404, "error_code": "ref_not_found",
+               "detail": str(detail or "")[:_LOG_BODY_MAX], "neg_cached": True}
+    now = time.monotonic()
+    with _ref_404_lock:
+        # 有界防御：超阈值时先惰性清除过期项（物理占用随读取清除，长轮询
+        # 场景仍可能堆积已过期键，此处显式兜底防无界增长）。
+        if len(_ref_404_cache) >= _ref_404_max_entries():
+            for k in [k for k, v in _ref_404_cache.items() if v[0] <= now]:
+                _ref_404_cache.pop(k, None)
+            # QA Optional 收口：清理后仍超阈值（全为未过期键）时驱逐最早到期项，
+            # 保证物理条目不越过上限，而不是只靠 TTL 自愈短暂超限。
+            if len(_ref_404_cache) >= _ref_404_max_entries():
+                _overflow = len(_ref_404_cache) - _ref_404_max_entries() + 1
+                for k, _entry in sorted(_ref_404_cache.items(),
+                                        key=lambda kv: kv[1][0])[:_overflow]:
+                    _ref_404_cache.pop(k, None)
+        _ref_404_cache[_ref_404_key(repo_key, ident)] = (now + ttl, payload)
+    if warn:
+        log.warning(f"VcsApiClient: issue ref negative-cached repo_key={repo_key} "
+                    f"ident={ident} ttl={ttl}s (upstream 404, retry suppressed until TTL)")
+    return dict(payload)
+
+
+def clear_ref_404_neg_cache() -> None:
+    """清空 ref 级 404 负缓存（测试/运维复位用）。"""
+    with _ref_404_lock:
+        _ref_404_cache.clear()
+
+
+def _status_to_error_code(code) -> str:
+    """Issue #4343：HTTP 状态码 → error_code 分类（供调用方编程判别失败类别）。
+
+    404=not_found（读路径由 get_issue 细化为 ref_not_found 并入负缓存）；
+    401/403=auth_failed（鉴权故障，不得回退为「不存在」语义）；
+    >=500=upstream_error；其余 http_error。
+    """
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return "http_error"
+    if code == 404:
+        return "not_found"
+    if code in (401, 403):
+        return "auth_failed"
+    if code >= 500:
+        return "upstream_error"
+    return "http_error"
 
 
 def _open_title_key(provider: str, owner: str, repo: str) -> tuple:
@@ -92,6 +259,10 @@ _USER_ATTACHMENT_URL_RE = re.compile(r"https://gitcode\.com/user-attachments/[^\
 _USER_ATTACHMENT_URL_PREFIX = "https://gitcode.com/user-attachments/"
 USER_ATTACHMENT_MAX_SIZE = 50 * 1024 * 1024    # 与视频理解 50MB 阈值一致，避免整段下载后才判超限
 USER_ATTACHMENT_TIMEOUT = 60                   # 下载 60s 超时（视频较大）
+# Issue #3349（架构守护条件 3 整改）：建单 POST 默认 socket 超时。issues_center
+# 建单链经 `_create_issue_unified` 显式传入 `CREATE_HTTP_TIMEOUT`（15s）；
+# 此默认值 30s 仅为其它直接调用方保持既有行为（继承自统一请求入口的既有默认）。
+CREATE_ISSUE_HTTP_TIMEOUT = 30
 # 单次评论最多采集的媒体附件数。取值依据（Issue #1748 复审，MR !1145 Critical-3）：
 # 与同族 USER_IMAGE_MAX_COUNT（编辑器上传图片）对齐为 8，避免「同一评论里图片比编辑器
 # 图片少采 2 个」的口径分裂；8 也是单条评论里人工可一次性上传/贴链的实际上限，
@@ -201,17 +372,17 @@ def _download_authed(url: str, token: str, *, allowed_prefix: str, ctype_prefixe
             content = b"".join(chunks)
             return {"content": content, "content_type": ctype, "size": total}
     except urllib.error.HTTPError as e:
-        log.warning(f"{label} download failed: {url} -> HTTP {e.code}")
+        log.warning(f"{label} download failed: {redact_url(url)} -> HTTP {e.code}")
         return {"error": f"HTTP {e.code}"}
     except urllib.error.URLError as e:
         _reason = getattr(e, "reason", e)
         if "timed out" in str(_reason).lower() or "timeout" in str(_reason).lower():
-            log.warning(f"{label} download failed: {url} -> timeout ({timeout}s)")
+            log.warning(f"{label} download failed: {redact_url(url)} -> timeout ({timeout}s)")
             return {"error": "timeout"}
-        log.warning(f"{label} download failed: {url} -> {_reason}")
+        log.warning(f"{label} download failed: {redact_url(url)} -> {redact_text(_reason)}")
         return {"error": str(_reason)}
     except Exception as e:
-        log.warning(f"{label} download failed: {url} -> {e}")
+        log.warning(f"{label} download failed: {redact_url(url)} -> {redact_text(e)}")
         return {"error": str(e)}
 
 
@@ -326,6 +497,37 @@ def _native_issue_number(n):
     return native_issue_number(n)
 
 
+def _issue_label_names(issue) -> list:
+    """Issue 标签归一为名称列表（保留原始大小写，按大小写不敏感去重）。
+
+    支持 ``["bug"]`` / ``"bug,needs-human"`` / ``[{"name": "bug"}]``（GitHub/GitCode/
+    gitlab 返回对象数组）。Issue #4410：升级写标签前要先读现值再合并，直接盲写
+    会把用户手工维护的其它标签整批覆盖掉。
+    """
+    if not isinstance(issue, dict):
+        return []
+    raw = issue.get("labels")
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, dict):
+        items = [raw]
+    else:
+        items = list(raw)
+    out: list = []
+    seen = set()
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("name") or item.get("title") or ""
+        name = str(item or "").strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        out.append(name)
+    return out
+
+
 class VcsPathContractError(ValueError):
     """平台方言的路径契约被违反（例：gitlab 卡下拼出 /repos/ 前缀）。
 
@@ -387,7 +589,6 @@ class VcsApiClient:
                             issue_number=str(issue_number or ""),
                             content_hash=content_hash_md5(body) if body else "")
         except Exception as e:
-            from src.kernel.config import log
             log.warning(f"VcsApiClient ledger record failed (non-blocking): {e}")
 
     def post_issue_comment(self, issue_number: int, body: str) -> dict:
@@ -470,8 +671,15 @@ class VcsApiClient:
     # === Issue 查询 ===
 
 
-    def create_issue(self, title: str, body: str = "", assignee: str = "") -> dict:
-        """创建 Issue（D20/S31，命令面补齐：卡驱动路径+鉴权，方言 assignee 语义）。"""
+    def create_issue(self, title: str, body: str = "", assignee: str = "",
+                     timeout: int = CREATE_ISSUE_HTTP_TIMEOUT) -> dict:
+        """创建 Issue（D20/S31，命令面补齐：卡驱动路径+鉴权，方言 assignee 语义）。
+
+        ``timeout``：建单 POST 的 socket 超时。Issue #3349 接线：issues_center
+        的 ``CREATE_HTTP_TIMEOUT``（15s）经 ``_create_issue_unified`` 透传至此
+        （架构守护条件 3：常量定义后必须被生产路径消费）；默认 30s 仅供其它
+        直接调用方保持既有行为。
+        """
         # D22：全平台统一走卡路径（gitcode/gitee form 语义、github JSON+token 头，
         # gitlab 走 projects/issues——后者为此前 unsupported 的新增能力）
         card = self._platform_card()
@@ -494,15 +702,113 @@ class VcsApiClient:
         if card.issue_write_form == "owner_param":
             data = dict(data)
             data["repo"] = self.repo
-            return self._request("POST", f"/repos/{self.owner}/issues", data, form=_form)
+            return self._request("POST", f"/repos/{self.owner}/issues", data,
+                                 form=_form, timeout=timeout)
         return self._request("POST", self._generic_path(
-            f"/repos/{self.owner}/{self.repo}/issues", "/issues"), data, form=_form)
+            f"/repos/{self.owner}/{self.repo}/issues", "/issues"), data,
+            form=_form, timeout=timeout)
 
     def get_issue(self, issue_number: int, timeout: float = 30.0) -> dict:
-        """获取 Issue 详情。"""
-        return self._request("GET", self._generic_path(
+        """获取 Issue 详情。
+
+        Issue #4343：ref 级 404 负缓存——上游明确 404（Issue Not Found）按
+        (repo_key, ident) 缓存一个 TTL（env 可调，夹取 [60,300]）；命中期内
+        直接返回缓存错误，零上游调用。401/403/5xx/网络异常不缓存、照常告警
+        （鉴权故障不得被误判为「不存在」，语义不回退）。
+        """
+        from src.kernel.repo_key import to_repo_key
+        _rk = to_repo_key(f"{self.owner}/{self.repo}", self.provider)
+        _cached = get_cached_ref_404(_rk, issue_number)
+        if _cached is not None:
+            return _cached
+        d = self._request("GET", self._generic_path(
             f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
             f"/issues/{issue_number}"), timeout=timeout)
+        if isinstance(d, dict) and "error" not in d:
+            return d
+        if isinstance(d, dict) and str(d.get("status_code", "")) == "404":
+            # 上游明确 404 = ref_not_found：写入负缓存（落 1 条可归因告警）
+            return remember_ref_404(_rk, issue_number,
+                                    str(d.get("detail", "") or ""))
+        return d
+
+    def _ability(self, name: str, default: bool = False) -> bool:
+        """能力位：平台卡显式声明（含 False）优先，键缺席回退 providers/<p>.py 模块开关。
+
+        与 api 层 ``_pflag`` 同口径（卡 > 模块 > 默认）。api_client 此前没有该入口，
+        ``create_issue``/``close_issue`` 只读卡字段（None 当假）——本方法供 #4410 的
+        issue 标签写路径做能力判别，不改变既有端点的取值语义。
+        """
+        card = self._platform_card()
+        if card is not None:
+            val = getattr(card, name, None)
+            if isinstance(val, bool):
+                return val
+        try:
+            from importlib import import_module
+            mod = import_module(f"src.domains.runtime.vcs.providers.{self.provider}")
+        except Exception:
+            return default
+        val = getattr(mod, name.upper(), None)
+        if val is None:
+            return default
+        return bool(val)
+
+    def add_issue_labels(self, issue_number: int, labels: list, timeout: int = 30) -> dict:
+        """给 Issue **追加**标签（幂等：已含目标标签则不写）。
+
+        Issue #4410：连续同因失败升级需要 ``needs-human`` 在 Issue 上可见——它同时是
+        ``a2a_terminal_guard`` 的停派判据（``TERMINAL_ISSUE_LABELS``），标签一落，
+        后续非 force 派发即短路，无需再引入第二套暂停开关。
+
+        形态按平台卡派生（无平台名字面量）：
+        - GitLab → ``PUT /issues/{n}`` + ``add_labels``（原生追加语义）；
+        - GitCode/Gitee v5（``issue_update_owner_path``）→ ``PATCH /repos/{owner}/issues/{n}``，
+          body 必带 ``repo``（``issue_body_repo_bare`` 决定裸仓名/全名）与 ``title``（回取）；
+          gitee 走 form（``issue_write_form=owner_param``），与 ``close_issue`` 同款；
+        - GitHub 系 → ``PATCH /repos/{o}/{r}/issues/{n}``，labels 数组形态
+          （``labels_array_form``；逗号串会 422）。
+        """
+        card = self._platform_card()
+        if card is None:
+            return self._unsupported()
+        want = [str(x).strip() for x in (labels or []) if str(x).strip()]
+        if not want:
+            return {"labels": [], "changed": False}
+        cur = self.get_issue(issue_number, timeout=timeout)
+        if not isinstance(cur, dict) or "error" in cur:
+            return {"error": "issue_read_failed", "detail": str(cur)[:200]}
+        existing = _issue_label_names(cur)
+        _have = {x.lower() for x in existing}
+        if all(w.lower() in _have for w in want):
+            return {"labels": existing, "changed": False}
+        merged = existing + [w for w in want if w.lower() not in _have]
+        if self._dialect_is_gitlab():
+            _resp = self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
+                                  {"add_labels": ",".join(want)}, timeout=timeout)
+        elif self._ability("issue_update_owner_path"):
+            _payload: dict = {"labels": (merged if self._ability("labels_array_form")
+                                         else ",".join(merged))}
+            _payload["repo"] = (self.repo if self._ability("issue_body_repo_bare")
+                                else f"{self.owner}/{self.repo}")
+            _title = str(cur.get("title") or "").strip()
+            if _title:
+                _payload["title"] = _title
+            _resp = self._request(
+                "PATCH", f"/repos/{self.owner}/issues/{issue_number}", _payload,
+                form=getattr(card, "issue_write_form", "repo_path") == "owner_param",
+                timeout=timeout)
+        else:
+            _resp = self._request(
+                "PATCH", self._generic_path(
+                    f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
+                    f"/issues/{issue_number}"),
+                {"labels": merged if self._ability("labels_array_form") else ",".join(merged)},
+                timeout=timeout)
+        if isinstance(_resp, dict) and "error" not in _resp:
+            # Issue #453 台账（S19 口径）：非 body 元数据修改记 issue_meta
+            self._ledger("issue_meta", issue_number, issue_number)
+        return _resp
 
     # === Issue 关闭 ===
 
@@ -552,7 +858,9 @@ class VcsApiClient:
 
     # === Issue 查重（D36/S56 端口方法）===
 
-    def find_open_issue_by_title(self, title: str, max_pages: int = 1000) -> "int | None":
+    def find_open_issue_by_title(self, title: str, max_pages: int = 1000,
+                                 timeout: int = 30,
+                                 exclude_number=None) -> "int | None":
         """按标题查找同名 open Issue，返回其 number（无则 None）。
 
         D36/S56：策略归适配器内部——github 走 Search API 精确匹配
@@ -560,23 +868,32 @@ class VcsApiClient:
         分页遍历（while 靠末页不足 50 条终止，#344 取消页上限语义）。
         传输 error（含 token 失效 401）抛 RuntimeError——不静默放行
         重复建单（#343 契约）。调用方零平台分支（端口-适配器形态）。
+
+        Issue #4450：`exclude_number` 为建单降级后的后台补查重钩子——
+        查找「同名 open Issue 中 number != exclude_number 的那一单」。
+        该模式下跳过标题缓存读、命中过滤 exclude 号且不回写缓存
+        （新建单已污染缓存/台账，正常查重路径会先命中新建单）。
         """
         try:
-            return self._find_open_issue_impl(title, max_pages)
+            return self._find_open_issue_impl(title, max_pages, timeout,
+                                               exclude_number=exclude_number)
         except RuntimeError:
             raise
         except Exception as e:
             raise RuntimeError(f"幂等查重失败（token 可能失效）: {e}")
 
-    def _find_open_issue_impl(self, title: str, max_pages: int) -> "int | None":
+    def _find_open_issue_impl(self, title: str, max_pages: int, timeout: int = 30,
+                              exclude_number=None) -> "int | None":
         import urllib.parse as _up
         # D36/S56：策略按卡能力位分派（issue_search），不比平台名——
         # 有搜索端点的平台走精确匹配，无则分页遍历（第 5 平台配卡即得）
         _card = self._platform_card()
+        # Issue #4450：补查重模式跳过标题缓存（缓存已被新建单写入遮蔽）
+        _use_cache = exclude_number is None
         if _card is not None and _card.issue_search:
             # 搜索端点策略：Search API 精确匹配（in:title + repo scope，#344 语义）
             _q = _up.quote(f'{title} in:title repo:{self.owner}/{self.repo} is:issue is:open')
-            data = self._request("GET", f"/search/issues?q={_q}&per_page=5")
+            data = self._request("GET", f"/search/issues?q={_q}&per_page=5", timeout=timeout)
             if isinstance(data, dict) and "error" in data:
                 raise RuntimeError(_dedup_error_text(data))
             if not isinstance(data, dict) or "items" not in data:
@@ -587,13 +904,17 @@ class VcsApiClient:
             for it in (data.get("items") or []):
                 if isinstance(it, dict) and str(it.get("title") or "").strip() == title.strip():
                     n = it.get("number")
-                    if n:
-                        return _native_issue_number(n)
+                    if not n:
+                        continue
+                    # Issue #4450：补查重模式过滤掉本次新建的单
+                    if exclude_number is not None and str(_native_issue_number(n)) == str(exclude_number):
+                        continue
+                    return _native_issue_number(n)
             return None
         # 非 github：分页遍历（形态兼容 {data:[]}/items/records 与 list）
         # Issue #3250：先查短 TTL 的仓库标题索引；命中/完整索引判无 → 不再翻页。
         _title = title.strip()
-        _cached = _open_title_get(self.provider, self.owner, self.repo)
+        _cached = _open_title_get(self.provider, self.owner, self.repo) if _use_cache else None
         if _cached is not None:
             if _title in _cached["titles"]:
                 return _cached["titles"][_title]
@@ -612,7 +933,7 @@ class VcsApiClient:
                 self._generic_path(
                     f"/repos/{self.owner}/{self.repo}/issues?state=open&per_page=50&page={page}",
                     f"/issues?state=opened&per_page=50&page={page}",
-                ))
+                ), timeout=timeout)
             if isinstance(data, dict):
                 if "error" in data:
                     raise RuntimeError(_dedup_error_text(data))
@@ -636,6 +957,10 @@ class VcsApiClient:
                     continue
                 _seen.setdefault(_t, _native_issue_number(n))
                 if _t == _title and _found is None:
+                    # Issue #4450：补查重模式过滤掉本次新建的单
+                    if (exclude_number is not None
+                            and str(_native_issue_number(n)) == str(exclude_number)):
+                        continue
                     _found = _native_issue_number(n)
                     break
             if _found is not None:
@@ -644,7 +969,10 @@ class VcsApiClient:
                 _complete = True
                 break
             page += 1
-        _open_title_put(self.provider, self.owner, self.repo, _seen, _complete)
+        # Issue #4450：补查重模式不回写缓存（_seen 已被 exclude 过滤，回写会
+        # 让正常查重路径漏记被过滤的那一单）
+        if _use_cache:
+            _open_title_put(self.provider, self.owner, self.repo, _seen, _complete)
         return _found  # type: ignore[return-value]
 
     def get_issue_state(self, issue_number: int) -> str:
@@ -700,8 +1028,15 @@ class VcsApiClient:
     # === 仓库信息 ===
 
 
-    def list_branches(self, max_pages: int = 5, per_page: int = 100) -> "list[dict]":
-        """分支列表（D13 命令面，卡驱动分页）：[{name, protected}]。"""
+    def list_branches(self, max_pages: int = 5, per_page: int = 100,
+                      with_truncation: bool = False):
+        """分支列表（D13 命令面，卡驱动分页）：[{name, protected}]。
+
+        ``with_truncation=True`` 时返回 ``(branches, truncated)``：达到分页上限仍满页，
+        说明列表被截断，调用方不能把「未命中」当作「分支确实不存在」（#3758）。
+        查询失败时 ``_request`` 返回 ``{"error": ...}``，此处显式抛出 ``RuntimeError``，
+        让调用方按预期运行期失败处理，而不是静默得到空列表。
+        """
         branches: list[dict] = []
         if self._dialect_is_gitlab():
             path = f"/projects/{self._project_path}/repository/branches"
@@ -710,15 +1045,38 @@ class VcsApiClient:
         page = 1
         while page <= max_pages:
             data = self._card_or_legacy_get(f"{path}?per_page={per_page}&page={page}")
+            if isinstance(data, dict) and data.get("error"):
+                # 兼容旧调用方：默认形态失败返回空列表；需要区分「失败 vs 空仓库」的
+                # 调用方（with_truncation=True）显式拿到 RuntimeError。
+                if with_truncation:
+                    raise RuntimeError(str(data.get("error")))
+                break
             if not isinstance(data, list) or not data:
                 break
             for b in data:
                 branches.append({"name": b.get("name", ""),
                                  "protected": bool(b.get("protected", False))})
             if len(data) < per_page:
-                break
+                return (branches, False) if with_truncation else branches
             page += 1
-        return branches
+        truncated = page > max_pages
+        return (branches, truncated) if with_truncation else branches
+
+    def get_default_branch(self) -> str:
+        """读取仓库默认分支（方言正确，gitlab 走 project 编码路径）。
+
+        ``get_repo_info`` 的 gitlab 分支历史上返回 ``/repos/...``（GitLab 404），
+        导致默认分支读取为空并让回退落到任意分支（#3758 R3）。这里显式按方言
+        选择路径，取不到时返回空串，由调用方决定「不回退任意分支」。
+        """
+        if self._dialect_is_gitlab():
+            path = f"/projects/{self.owner}%2F{self.repo}"
+        else:
+            path = f"/repos/{self.owner}/{self.repo}"
+        info = self._request("GET", path)
+        if isinstance(info, dict) and not info.get("error"):
+            return str(info.get("default_branch") or "")
+        return ""
 
     def list_prs(self, state: str = "all", head: str = "",
                  max_pages: int = 20) -> list | dict:
@@ -756,6 +1114,22 @@ class VcsApiClient:
         card = self._platform_card()
         return bool(card is not None and card.dialect == "gitlab")
 
+    def _gitlab_users_by_username(self, username: str, timeout: "int | None" = None) -> "list | dict":
+        """GitLab `GET /users?username=<name>` 列表查询（Issue #3348 复审：去重）。
+
+        `_gitlab_assignee_ids` 与 `get_user` 共用。返回 list（成功）或错误 dict
+        （网络/HTTP 异常，`_request` 原样透出），调用方据此区分"空结果"与"查询失败"：
+        前者是真实不存在，后者必须 fail-open，不能当成 404（Issue #3348 二轮复审）。
+        """
+        from urllib.parse import quote as _quote
+        _name = str(username or "").strip()
+        if not _name:
+            return []
+        _path = _GITLAB_USERS_ENDPOINT.format(name=_quote(_name, safe=""))
+        if timeout is None:
+            return self._request("GET", _path)
+        return self._request("GET", _path, timeout=timeout)
+
     def _gitlab_assignee_ids(self, assignee: str) -> list:
         """GitLab 指派：用户名 → assignee_ids（Issue #3580 复审，对齐 PR #1854）。
 
@@ -769,13 +1143,16 @@ class VcsApiClient:
             return []
         if _raw.isdigit():
             return [int(_raw)]
-        from urllib.parse import quote as _quote
         try:
-            users = self._request("GET", f"/users?username={_quote(_raw)}")
+            users = self._gitlab_users_by_username(_raw)
         except Exception as e:  # noqa: BLE001
             log.warning(f"gitlab assignee resolve failed ({_raw}): {e}")
             return []
-        for u in users if isinstance(users, list) else []:
+        if not isinstance(users, list):
+            # 网络/HTTP 错误 dict：指派是可选语义，解析不到只告警放弃。
+            log.warning(f"gitlab assignee resolve failed ({_raw}): {users}")
+            return []
+        for u in users:
             if not isinstance(u, dict):
                 continue
             if str(u.get("username", "")).lower() == _raw.lower() and u.get("id"):
@@ -907,18 +1284,50 @@ class VcsApiClient:
         return self._request("GET", path)
 
 
-    def get_repo_info(self) -> dict:
+    def get_repo_info(self, timeout: int = 30) -> dict:
         """获取仓库信息。"""
         return self._request("GET", self._generic_path(
-            f"/repos/{self.owner}/{self.repo}", ""))
+            f"/repos/{self.owner}/{self.repo}", ""), timeout=timeout)
 
-    def repo_exists(self) -> bool:
+    def get_user(self, username: str, timeout: "int | None" = None) -> dict:
+        """查询平台用户信息（Issue #3348：BOT_USERNAME 注入前有效性校验）。
+
+        github/gitcode/gitee 走 `GET /users/{username}`；gitlab 走
+        `GET /users?username=...`（精确匹配 username，避免模糊命中他人后误判有效）。
+        不存在返回平台 404 error dict（含 status_code=404），调用方据此判定
+        user_not_found；网络/HTTP 异常原样返回错误 dict（无 404 语义），调用方按
+        fail-open 处理，不能伪造 404（Issue #3348 二轮复审）。
+        `timeout` 供派发热路径限时，避免平台变慢拖住任务派发。
+        """
+        from urllib.parse import quote as _quote
+        _name = str(username or "").strip()
+        if not _name:
+            return {"error": "empty username"}
+        if self._dialect_is_gitlab():
+            # 与 _gitlab_assignee_ids 共用列表查询（复审去重）；仅精确匹配才算存在。
+            _data = self._gitlab_users_by_username(_name, timeout=timeout)
+            if isinstance(_data, dict):
+                # 网络/HTTP 错误原样返回，交给调用方 fail-open（不得伪造成 404）。
+                return _data
+            if not isinstance(_data, list):
+                return {"error": "unexpected gitlab users response"}
+            for _user in _data:
+                if not isinstance(_user, dict):
+                    continue
+                if str(_user.get("username") or "").strip().lower() == _name.lower():
+                    return _user
+            return {"error": f"HTTP {_HTTP_NOT_FOUND}", "status_code": _HTTP_NOT_FOUND}
+        if timeout is None:
+            return self._request("GET", f"/users/{_quote(_name, safe='')}")
+        return self._request("GET", f"/users/{_quote(_name, safe='')}", timeout=timeout)
+
+    def repo_exists(self, timeout: int = 30) -> bool:
         """探测仓库是否存在（Issue #340 代码仓删除感知）。
 
         404 → False（已删除）；200 → True；其他错误（403/网络）→ True（不误判，
         交由探活轮询/webhook 双通道兜底）。
         """
-        info = self.get_repo_info()
+        info = self.get_repo_info(timeout=timeout)
         if isinstance(info, dict) and str(info.get("error", "")).strip() == "HTTP 404":
             return False
         return True
@@ -1102,23 +1511,50 @@ class VcsApiClient:
                         _span.set_attribute("vcs.result", "ok" if "error" not in payload else "api_error")
                     return payload
             except urllib.error.HTTPError as e:
-                # Issue #558：错误 dict 补 status_code、detail 保留上游全文（不截断），
-                # 供调用方保留上游状态语义；error 键不变保兼容
+                # Issue #4343：错误 dict 增补 error_code 分类（404→not_found /
+                # 401,403→auth_failed / >=500→upstream_error / 其余 http_error），
+                # 供调用方编程区分「不存在」与「鉴权/网络故障」（负缓存只认 404）。
                 err_body = ""
                 try:
                     err_body = e.read().decode()
                 except Exception:
                     pass
-                log.warning(f"VcsApiClient: {method} {url} → HTTP {e.code}: {err_body}")
+                _err_code = _status_to_error_code(e.code)
+                # Issue #4343 / PR #2245 C2：读路径 404 是「资源不存在」的语义结果而非
+                # 运行故障，但**不能整体降 DEBUG**——负缓存只覆盖 get_issue 一条读路径，
+                # 其余（repo info / branches / tree / contents / labels / milestones）
+                # 若零留痕，孤儿仓库/删库/owner 拼错在运维侧无法归因。
+                # 折中：所有 404 一律走下面的「仓库+资源+错误码」窗口聚合，窗口内只留
+                # 首条 WARNING，后续折叠为 debug 计数；这样既降噪又不丢可归因记录。
+                if method == "GET" and e.code == 404 and _ref_404_log_quiet(url):
+                    log.debug(f"VcsApiClient: {method} {redact_url(url)} → HTTP 404 "
+                              f"(covered by ref-404 negative cache)")
+                else:
+                    # Issue #3759：上游 4xx 在此同样逐次刷 WARNING（孤儿仓库卡 404 轮询的
+                    # 另一半噪声源）。按「仓库 + 资源 + 错误码」窗口聚合，窗口内只留首条。
+                    try:
+                        _dec = _error_log_deduper().note(
+                            _error_log_key(url, e.code))
+                    except Exception:  # noqa: BLE001
+                        _dec = None
+                    if _dec is None or _dec.emit_full:
+                        log.warning(f"VcsApiClient: {method} {redact_url(url)} → HTTP {e.code}: "
+                                    f"{redact_text(err_body)[:_LOG_BODY_MAX]}"
+                                    + (f" | folded_prev_window={_dec.folded}" if _dec and _dec.folded
+                                       else ""))
+                    else:
+                        log.debug(f"VcsApiClient: {method} {redact_url(url)} → HTTP {e.code} "
+                                  f"(deduped folded={_dec.folded})")
                 if _span is not None:
                     _span.set_attribute("http.status_code", e.code)
                     _span.set_attribute("vcs.result", "http_error")
-                return {"error": f"HTTP {e.code}", "status_code": e.code, "detail": err_body}
+                return {"error": f"HTTP {e.code}", "status_code": e.code,
+                        "detail": err_body, "error_code": _err_code}
             except Exception as e:
-                log.warning(f"VcsApiClient: {method} {url} → {e}")
+                log.warning(f"VcsApiClient: {method} {redact_url(url)} → {redact_text(e)}")
                 if _span is not None:
                     _span.set_attribute("vcs.result", "exception")
-                return {"error": str(e)}
+                return {"error": str(e), "error_code": "network_error"}
 
 
 def create_pr_for_repo(repo_key: str, token: str, title: str, head: str, base: str,

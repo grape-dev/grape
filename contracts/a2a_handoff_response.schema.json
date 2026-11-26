@@ -18,7 +18,11 @@
     "event": {"type": "object"},
     "ok": {"type": "boolean", "description": "Issue #2555: false on every skipped response; existing ok paths keep their value."},
     "reason": {"type": "string", "description": "Issue #2555: why the handoff was skipped + next step. Human-readable Chinese for the Issue #2555 skip codes; pre-existing dedup/dispatch-guard codes keep '<kind>[:<seq>]'. Never contains tokens, internal paths, scene ids or node lists for the Issue #2555 codes."},
-    "detail": {"type": "object", "additionalProperties": true, "description": "Issue #2555: code-specific locator fields; present (possibly {}) on every skipped (non-queued) response."}
+    "detail": {"type": "object", "additionalProperties": true, "description": "Issue #2555: code-specific locator fields; present (possibly {}) on every skipped (non-queued) response."},
+    "error_code": {"type": "string", "description": "Issue #4091: structured failure/gate code from src.kernel.repo_key.A2A_ERROR_CODES (e.g. A2A_TARGET_NOT_MANAGED, A2A_UPSTREAM_NOT_FOUND, A2A_GATE_DUPLICATE_KEY). Present on failed/rejected responses so callers never infer the failure from reason text."},
+    "repo_key": {"type": "string", "description": "Issue #4091: effective target repo_key. A dispatchable key only appears when resolution_source is explicit or managed_repos; on resolution failure the HTTP 400 detail carries a diagnostic probe attempt key in this field (never dispatchable - the candidate set is in detail.attempted_keys), and skipped responses omit the field entirely when unset."},
+    "resolution_source": {"type": "string", "description": "Issue #4091: how the target repo_key was resolved: explicit = caller-supplied provider prefix; managed_repos = bare owner/repo hit the registry; empty/absent = resolution failed and nothing was dispatched."},
+    "idempotency_key": {"type": "string", "description": "Issue #4091: original caller idempotency key preserved on skipped/rejected responses (including 409 already_taken_over / not_in_scene) so retries keep the same key and never rewrite the repo key."}
   },
   "required": ["handoff_result", "source_seq"],
   "additionalProperties": true

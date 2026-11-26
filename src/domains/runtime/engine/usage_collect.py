@@ -48,6 +48,44 @@ def _hermes_iso_home(cwd: str) -> str:
     return os.path.join(root, _cwd_hash(cwd))
 
 
+def _hermes_shared_home_fallback(cwd: str) -> bool:
+    """本进程内该 cwd 是否因 overlay 不可用回退到了共享 HERMES_HOME。
+
+    标记由 `agents/hermes_acp.py` 的 `stream_execute` 在真正回退时写入；拿不到
+    标记（模块导入失败/未回退）一律按「未回退」处理 —— 宁可少读共享账本，也不能
+    把共享库里别的历史累计当成本次用量。
+    """
+    try:
+        from src.domains.runtime.agents.hermes_acp import shared_home_fallback_cwds
+        return (cwd or ".") in shared_home_fallback_cwds()
+    except Exception:  # noqa: BLE001 - 采集不能因标记缺失而报错
+        return False
+
+
+def _hermes_shared_state_db_path() -> str:
+    shared_home = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
+    return os.path.join(shared_home, "state.db")
+
+
+def _hermes_state_db_paths(cwd: str, include_shared: bool = False) -> List[str]:
+    """hermes 账本候选路径（overlay 优先，回退过的 cwd 追加共享 HERMES_HOME）。
+
+    Issue #3904：overlay 被可用性自检判不可用时整个目录会被 `_remove_overlay_tree`
+    删掉、引擎改用共享 HERMES_HOME —— 账本也随之写在共享 `state.db` 里。只认
+    overlay 路径会在回退场景逐任务刷 `copy/open sqlite failed ... No such file`
+    并丢失用量。回退事实由 hermes_acp 打标，命中才追加共享候选。
+
+    ``include_shared``：记基线时必须无条件带上共享候选。回退标记由
+    `stream_execute` 在 `start()` **之后**才写入，只按标记选路径会让基线漏掉
+    共享账本 → finish 读全量、基线为空，把共享库里别的历史累计当成本次用量。
+    """
+    paths = [os.path.join(_hermes_iso_home(cwd), "state.db")]
+    shared = _hermes_shared_state_db_path()
+    if (include_shared or _hermes_shared_home_fallback(cwd)) and shared not in paths:
+        paths.append(shared)
+    return paths
+
+
 def _hwcloud_iso_home(cwd: str) -> str:
     root = os.path.join(os.path.expanduser("~"), ".cache", "hwcloud-acp-homes")
     return os.path.join(root, _cwd_hash(cwd))
@@ -85,6 +123,11 @@ def _open_sqlite_readonly(path: str, workdir: str, copy_max_mb: int = 64) -> Opt
             if os.path.exists(path + suffix):
                 shutil.copy2(path + suffix, base + suffix)
         return sqlite3.connect(f"file:{base}?mode=ro", uri=True)
+    except FileNotFoundError as e:
+        # Issue #3904：回退共享 home 时 overlay 目录被删，探测与复制之间的竞态必然
+        # 触发 ENOENT —— 这是既知降级形态，不该逐任务刷 WARNING。
+        log.info(f"usage_collect: state.db vanished before copy {path}: {e}")
+        return None
     except Exception as e:
         log.warning(f"usage_collect: copy/open sqlite failed {path}: {e}")
         return None
@@ -237,24 +280,33 @@ class UsageCollector:
 
     # -------------------------------------------------- 生命周期
 
+    def _usage_mode(self) -> str:
+        """[B5] 账本分派模式来自 descriptor（alias 归一：aishell→hwcloud）。"""
+        from src.domains.runtime.engine.descriptor import get_registry
+        return get_registry().usage_mode(self.engine)
+
     def start(self) -> None:
         """任务开始前调用:记累计型账本的基线。失败静默降级。"""
         self._started = True
         try:
-            if self.engine == "aishell-dsh":
-                # M1（QA #1230）：resume 复用同一 session_id 时全量解析会重复计入
-                # 历史轮次——start 记水位（会话文件已存在的记录条数），finish 只
-                # 解析水位之后部分（对齐 hwcloud 按字节偏移的先例）。新会话文件
-                # 不存在时水位为 0（全量即增量，行为不变）。
-                self._baseline = {"aishell_dsh_records": _aishell_records_so_far(self.cwd, self.session_id)}
-                return
-            if self.engine == "hermes":
-                self._baseline = {"hermes": self._hermes_snapshot()}
-            elif self.engine in ("hwcloud", "aishell"):
-                # aishell 是 hwcloud 的换名,采集路径一致
+            # [B5] 账本分派模式来自 descriptor（alias 归一：aishell→hwcloud）；
+            # 键语义随基线 #3904/M1 对齐：hermes 落 hermes_by_path（路径快照，回退后
+            # finish 仍对同一本账），aishell-dsh 落水位键 aishell_dsh_records。
+            mode = self._usage_mode()
+            if mode == "hermes_cumulative":
+                self._baseline = {"hermes_by_path": self._hermes_snapshot()}
+            elif mode == "hwcloud_offset":
                 self._baseline = {"hwcloud": self._hwcloud_offset()}
-            elif self.engine == "opencode":
+            elif mode == "opencode_watermark":
                 self._baseline = {"opencode": self._opencode_watermark()}
+            elif mode == "aishell_dsh_watermark":
+                # 二期解析轨（arch 基线已落地）：M1（QA #1230）——resume 复用同一
+                # session_id 时全量解析会重复计入历史轮次，start 记水位（会话
+                # 文件已存在的记录条数），finish 只解析水位之后部分（对齐 hwcloud
+                # 按字节偏移的先例）。新会话文件不存在时水位为 0。
+                self._baseline = {"aishell_dsh_records": _aishell_records_so_far(self.cwd, self.session_id)}
+            # event_stream: 每轮增量由 feed 喂入,无需基线。
+            # none: 无 token 账本——不落基线、不误入 hwcloud/aishell 别名分支。
         except Exception as e:
             log.warning(f"usage_collect: baseline failed engine={self.engine}: {e}")
             self._baseline = {}
@@ -291,20 +343,22 @@ class UsageCollector:
         if session_id:
             self.session_id = session_id
         try:
-            if self.engine == "aishell-dsh":
+            mode = self._usage_mode()
+            if mode == "event_stream":
+                return self._fed
+            if mode == "opencode_watermark":
+                return self._opencode_usage()
+            if mode == "hermes_cumulative":
+                return self._hermes_usage()
+            if mode == "hwcloud_offset":
+                return self._hwcloud_usage()
+            if mode == "aishell_dsh_watermark":
                 # 二期解析轨：session.v4.jsonl.zstd 全量解析（zstd 三级依赖 + fail-open），
                 # resume 场景按 start() 水位截取增量（M1）
                 recs = parse_aishell_session_usage(self.cwd, self.session_id)
                 _skip = int((self._baseline or {}).get("aishell_dsh_records") or 0)
                 return recs[_skip:] if _skip > 0 else recs
-            if self.engine in ("codex", "atomcode"):
-                return self._fed
-            if self.engine == "opencode":
-                return self._opencode_usage()
-            if self.engine == "hermes":
-                return self._hermes_usage()
-            if self.engine in ("hwcloud", "aishell"):
-                return self._hwcloud_usage()
+            # none: 无账本——不误入 hwcloud/aishell 别名分支（防归因混账）。
             return []
         except Exception as e:
             log.warning(f"usage_collect: finish failed engine={self.engine}: {e}")
@@ -313,11 +367,24 @@ class UsageCollector:
             self._cleanup()
 
     def _cleanup(self) -> None:
+        """销毁临时目录并复位指针（issue #4151）。
+
+        finish() 的 finally 会调用本方法。`_report_llm_usage` 在首次采集为空时会等 1.5s
+        再 finish() 一次兜 hermes 账本异步落盘竞态——只 rmtree 不复位的话，二次
+        `_workdir()` 会把已删除路径交回去，`shutil.copy2` 抛 ENOENT，采集恒空
+        （obs_llm_usage 少计 + 每次重试一条 "copy/open sqlite failed" 告警）。
+        销毁与复位同点：任何调用方都不会漏复位。
+        """
         if self._tmpdir and os.path.isdir(self._tmpdir):
             shutil.rmtree(self._tmpdir, ignore_errors=True)
+        self._tmpdir = None
 
     def _workdir(self) -> str:
-        if not self._tmpdir:
+        """取临时目录；指针为空或目录已被外部删除时重建（issue #4151）。
+
+        复位修主因，这里的 `isdir` 校验兜目录被外部清理 / 旧实例残留指针。
+        """
+        if not self._tmpdir or not os.path.isdir(self._tmpdir):
             self._tmpdir = tempfile.mkdtemp(prefix="grape-usage-")
         return self._tmpdir
 
@@ -387,10 +454,23 @@ class UsageCollector:
 
     # -------------------------------------------------- hermes
 
-    def _hermes_rows(self) -> Dict[str, Dict[str, int]]:
-        """{key: 计数} —— key = f"{session_id}|{model}|{task}"。"""
-        iso = _hermes_iso_home(self.cwd)
-        db_path = os.path.join(iso, "state.db")
+    def _hermes_db_path(self) -> str:
+        """本次采集实际要读的账本路径（overlay 优先，回退命中才用共享）。"""
+        # Issue #3904：overlay 优先；回退共享 home 时账本在共享 HERMES_HOME/state.db
+        candidates = _hermes_state_db_paths(self.cwd)
+        db_path = next((p for p in candidates if os.path.exists(p)), "")
+        if not db_path:
+            # 两个位置都没有账本：任务未跑模型步或账本已随 overlay 清理 —— DEBUG 即可
+            log.debug(f"usage_collect: hermes state.db not found (tried {candidates})")
+        elif db_path != candidates[0]:
+            log.info(f"usage_collect: hermes ledger from shared home {db_path} "
+                     f"(overlay missing: {candidates[0]})")
+        return db_path
+
+    def _hermes_rows_at(self, db_path: str) -> Dict[str, Dict[str, int]]:
+        """读指定账本：{key: 计数} —— key = f"{session_id}|{model}|{task}"。"""
+        if not db_path:
+            return {}
         conn = _open_sqlite_readonly(db_path, self._workdir())
         if conn is None:
             return {}
@@ -413,13 +493,33 @@ class UsageCollector:
         finally:
             conn.close()
 
-    def _hermes_snapshot(self) -> Dict[str, Dict[str, int]]:
-        return self._hermes_rows()
+    def _hermes_rows(self) -> Dict[str, Dict[str, int]]:
+        return self._hermes_rows_at(self._hermes_db_path())
+
+    def _hermes_snapshot(self) -> Dict[str, Dict[str, Dict[str, int]]]:
+        """基线：按账本路径分别快照（overlay + 共享候选都可能被 finish 选中）。
+
+        Issue #3904 Required：start() 时回退标记尚未写入，不能只快照 overlay ——
+        否则「先 start 基线、后回退」的时序下 finish 读共享全量、基线为空，会把
+        共享库里其他任务的历史累计计入本次。按路径分账，finish 用实际读取路径
+        对应的那份基线算差值。
+        """
+        snapshot: Dict[str, Dict[str, Dict[str, int]]] = {}
+        for path in _hermes_state_db_paths(self.cwd, include_shared=True):
+            if os.path.exists(path):
+                snapshot[path] = self._hermes_rows_at(path)
+        return snapshot
 
     def _hermes_usage(self) -> List[Dict[str, Any]]:
         """累计值 → 取差值(本任务新增部分)。续接会话时这是唯一正确做法。"""
-        before: Dict[str, Dict[str, int]] = (self._baseline or {}).get("hermes") or {}
-        after = self._hermes_rows()
+        db_path = self._hermes_db_path()
+        # 新格式按路径分账；兼容手工注入的旧格式 {"hermes": {rowkey: {...}}}。
+        by_path = (self._baseline or {}).get("hermes_by_path")
+        if isinstance(by_path, dict):
+            before: Dict[str, Dict[str, int]] = by_path.get(db_path) or {}
+        else:
+            before = (self._baseline or {}).get("hermes") or {}
+        after = self._hermes_rows_at(db_path)
         recs: List[Dict[str, Any]] = []
         for key, cur in after.items():
             base = before.get(key) or {}

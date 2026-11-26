@@ -3,7 +3,7 @@
 from src.kernel.domain_db import cursor as _domain_cursor
 import io as _io
 
-import hashlib, os, tempfile, zipfile, json, shutil, stat as _stat
+import hashlib, os, re, tempfile, zipfile, json, shutil, stat as _stat
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Response, Query, Body, Path
 from typing import Annotated, NamedTuple
@@ -13,7 +13,11 @@ from src.domains.mgmt.user import db as user_db
 
 from src.domains.mgmt.user.validator import validate_skill as validate_custom_skill, parse_skill_frontmatter
 
-from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
+from src.api.deps import (get_current_user_or_api_key,
+                          get_current_user_or_api_key_or_admin,
+                          require_no_session_token,
+                          require_no_session_token_or_admin,
+                          require_org_member)
 from src.kernel.tags import (MAX_TAG_LEN, encode_tags, oversized_tags,
                              parse_tags, prepare_tags, suggest_tags)
 
@@ -30,6 +34,97 @@ router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 # 解压后总大小上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）
 MAX_EXTRACT_BYTES = int(os.environ.get("SKILL_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
+
+#: 合规 repo 参数：owner/repo，可带已注册 provider 前缀（Issue #1790/#1786 移植）
+_REPO_PARAM_RE = re.compile(r"^(?:([a-z][a-z0-9_-]{0,20}):)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+#: 400 文案与既有回归契约 tests/test_issue_1790_1786_port.py 精确对齐（完整句）。
+_REPO_PARAM_FORMAT_MESSAGE = "repo 参数格式应为 owner/repo"
+
+
+def _validate_repo_param(repo: str) -> None:
+    """repo 查询参数三态校验：未传 / 合规 owner/repo / 不合规。
+
+    不合规（裸仓库名、未知 provider 前缀、残留冒号、http/git@ 地址、多级路径）
+    直接 400。此前这类参数会被静默忽略、回退成官方列表——前端看起来是「这个仓
+    没有技能」，实际是参数写错了，故障被藏起来（#1790：「不再静默回退官方列表」）。
+    """
+    if repo is None:
+        return
+    raw = str(repo).strip()
+    if not raw:
+        return
+    from src.kernel.repo_key import provider_prefixes
+
+    m = _REPO_PARAM_RE.match(raw)
+    if m and (not m.group(1) or m.group(1) in provider_prefixes()):
+        return
+    raise HTTPException(status_code=400, detail={
+        "code": 400,
+        "message": _REPO_PARAM_FORMAT_MESSAGE,
+    })
+
+
+def _storage_502_detail(exc, *, label: str, log_action: str, log_context: str) -> dict:
+    """Issue #4413 S5：存储失败兜底统一出口——ERROR 日志 + 脱敏可诊断 502 detail。
+
+    - 日志：`<log_action> storage failed: <log_context> err=<脱敏异常串>`，带 exc_info；
+    - detail：白名单 `obs_error{op,status,kind,errorCode,requestId,message}`（仅 StorageError），
+      message 只回状态/错误码/请求号，**不回显对象键与凭据**；
+    - 非 StorageError（普通异常）→ 通用脱敏文案，不伪造 obs_error。
+    """
+    from src.kernel.config import log as _log
+    from src.domains.runtime.public import (
+        sanitize_storage_error_text as _sanitize,
+        storage_error_diagnostics as _diag,
+    )
+
+    obs_error = _diag(exc)
+    _log.error(f"{log_action} storage failed: {log_context} err={_sanitize(str(exc))}",
+               exc_info=True)
+    if obs_error:
+        message = (f"{label}存储失败: op={obs_error.get('op') or '-'} "
+                   f"status={obs_error.get('status')} kind={obs_error.get('kind') or '-'} "
+                   f"errorCode={obs_error.get('errorCode') or '-'} "
+                   f"requestId={obs_error.get('requestId') or '-'}")
+    else:
+        message = f"{label}存储失败: " + _sanitize(f"{type(exc).__name__}: {exc}", limit=200)
+    detail: dict = {"code": 502, "message": message}
+    if obs_error:
+        detail["obs_error"] = obs_error
+    return detail
+
+
+def _read_prev_bytes_for_rollback(storage, object_key: str, *, label: str,
+                                  log_action: str, log_context: str):
+    """覆盖前留存旧对象字节，按读三态分流（Issue #4413 review Required）。
+
+    - `ok` → 旧字节；`missing` → None（**唯一**允许「无旧值」的档）；
+    - `denied/upstream/error` → 覆盖前直接 502（带 `obs_error`），绝不把故障折叠成
+      None，否则随后 upsert 冲突时会跳过回滚却在 409 里谎称「已回滚」，造成
+      OBS 已是新字节、DB hash 停留旧值的不一致窗口。
+    """
+    _read_object = getattr(storage, "read_object", None)
+    if callable(_read_object):
+        data, kind, detail = _read_object(object_key)
+        if kind in ("ok", "missing"):
+            return data
+        detail = detail or {}
+        from src.domains.runtime.storage import StorageError
+        err = StorageError(
+            f"pre-read failed: kind={kind}",
+            op=detail.get("op") or "get",
+            key=object_key,
+            status=detail.get("status") or 0,
+            error_code=detail.get("errorCode") or "",
+            error_message=detail.get("message") or "",
+            request_id=detail.get("requestId") or "",
+            kind=kind,
+        )
+        raise HTTPException(status_code=502, detail=_storage_502_detail(
+            err, label=label, log_action=log_action, log_context=log_context))
+    # 旧后端无 read_object：保持 read_bytes 兼容语义（无法区分故障与缺包）
+    return storage.read_bytes(object_key)
+
 
 def _resolve_repo_key(repo: str, strict: bool = False) -> str:
     """查 DB 确定实际 repo_key 前缀（gitcode: 或 github:）。
@@ -122,6 +217,13 @@ _COMMENT_PAGE_MAX = 50
 # 加 5px 余量；单项文本 400 字对齐 _clean_summary 的概述截断口径（QA B2：数值须具名）。
 _INTRO_KEY_MAX = 32
 _INTRO_TEXT_MAX = 400
+# AI 填写截断口径（Issue #3976 QA B2 登记，五源占位 + env 可配，实测定值后回填）：
+# 五源登记：_AI_FILL_CONTENT_MAX_CHARS = <undecided: SKILL.md 正文字长分布 + 截断
+#           导致的字段缺失率实测>，暂用 20000；
+#           _AI_FILL_DESCRIPTION_MAX = <undecided: DB 列宽 / 前端展示长度约束核对>，
+#           暂用 2000。
+_AI_FILL_CONTENT_MAX_CHARS = int(os.environ.get("GRAPE_AI_FILL_CONTENT_MAX_CHARS", "20000"))
+_AI_FILL_DESCRIPTION_MAX = int(os.environ.get("GRAPE_AI_FILL_DESCRIPTION_MAX", "2000"))
 # 列宽切片上限（与 schema_ddl 的列定义逐字一致，防双后端 silent truncation 漂移）：
 _VERSION_MAX = 64            # grape_t_skill_version.version VARCHAR(64)
 _UPLOADER_MAX = 64           # grape_t_skill_version.uploaded_by VARCHAR(64)
@@ -130,6 +232,106 @@ _FILE_PATH_MAX = 512         # grape_t_skill_file.path VARCHAR(512)
 _COMMENT_NAME_MAX = 128     # grape_t_skill_comment.user_name VARCHAR(128)
 # 评论分页缺省 20（UI「加载更多」步长），上限见 _COMMENT_PAGE_MAX。
 _COMMENT_PAGE_DEFAULT = 20
+# Issue #3855：显示名称独立于 SKILL.md frontmatter name，最长 20 个 Unicode 码点
+# （汉字/字母/数字/空格/emoji 各计 1，去除首尾空格后计数）。
+SKILL_DISPLAY_NAME_MAX = 20
+# Issue #3855：复用/转换写路径 ~N 后缀去重枚举上界。
+# 五源登记：DEDUP_SUFFIX_MAX = <undecided: 需要同 scope 同名变体规模测量>。
+# 现为防死循环的工程护栏（无业务口径），耗尽即 409，绝不静默返回重名值。
+# QA B2 同批整改：env 可配 + 占位登记，实测定值后回填五源。
+DEDUP_SUFFIX_MAX = int(os.environ.get("GRAPE_DEDUP_SUFFIX_MAX", "999"))
+
+
+def _normalize_skill_display_name(raw) -> str:
+    """去首尾空格；None 归一为空串（必填/长度校验由 _validate 负责）。"""
+    return str(raw if raw is not None else "").strip()
+
+
+def _skill_display_name_conflict(scope: str, owner_id: str, name: str,
+                                 exclude_id: int | None = None) -> bool:
+    """同 scope 内显示名称是否重复（去首尾空格 + 大小写不敏感）。
+
+    决策（Issue #3855 spec §7.1/§8.2）：只约束用户录入的 display_name 列；
+    空名存量行回退展示的源名称不纳入重名约束，历史源名称天然重复按 §8.2
+    接受（按 id 区分）。因此同 scope 可能出现「有效展示名相同」的存量行，
+    这是需求明确允许的口径，而非漏检。跨 scope 允许同名；比较留在 Python
+    侧 casefold，规避 MySQL/SQLite LOWER/TRIM 语义差异（含 Unicode）。
+    """
+    target = _normalize_skill_display_name(name).casefold()
+    if not target:
+        return False
+    if (scope or "") == "official":
+        # 官方档 owner_id 历史存在 '' 与 0 两种写法，唯一性边界只按 scope 取数。
+        rows = _rt_skills.read_all_any("skill_display_names_by_official_scope")
+    else:
+        rows = _rt_skills.read_all_any(
+            "skill_display_names_by_scope", (scope or "", owner_id or ""))
+    for row in rows or []:
+        row_id = int(row[0] or 0)
+        if exclude_id and row_id and row_id == int(exclude_id):
+            continue
+        if _normalize_skill_display_name(row[1]).casefold() == target:
+            return True
+    return False
+
+
+def _validate_skill_display_name(raw, *, scope: str, owner_id: str,
+                                 exclude_id: int | None = None) -> str:
+    """校验显示名称：必填、≤20 Unicode 码点、同 scope 去重。
+
+    错误语义：空值/仅空格/超长 → 400；同 scope 重名 → 409「名称已存在」。
+    """
+    name = _normalize_skill_display_name(raw)
+    if not name:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "名称不能为空"})
+    if len(name) > SKILL_DISPLAY_NAME_MAX:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"名称不能超过 {SKILL_DISPLAY_NAME_MAX} 个字符"})
+    if _skill_display_name_conflict(scope, owner_id, name, exclude_id=exclude_id):
+        raise HTTPException(status_code=409, detail={"code": 409, "message": "名称已存在"})
+    return name
+
+
+def _converted_display_name(scope: str, owner_id: str, source_display,
+                            source_name) -> str:
+    """转换/复制新行的有效展示名：≤20 且同 scope 不重名。
+
+    源自定义名称优先；缺省或超长时回退源名称并截断到上限，避免存量超长源名称
+    作为 display_name 写入新行绕过 20 字约束；目标 scope 重名时追加 `~N` 后缀。
+    （重名约束仍只针对 display_name 列，见 `_skill_display_name_conflict`。）
+    """
+    candidate = (_normalize_skill_display_name(source_display)
+                 or _normalize_skill_display_name(source_name))
+    if not candidate:
+        candidate = "技能"
+    if len(candidate) > SKILL_DISPLAY_NAME_MAX:
+        candidate = candidate[:SKILL_DISPLAY_NAME_MAX].strip()
+    if not candidate:
+        candidate = "技能"
+    if not _skill_display_name_conflict(scope, owner_id, candidate):
+        return candidate
+    # ~N 去重枚举（上界见 DEDUP_SUFFIX_MAX 五源登记）：耗尽仍重名即 409，不静默返回重名值。
+    for seq in range(2, DEDUP_SUFFIX_MAX + 1):
+        suffix = f"~{seq}"
+        head = candidate[:SKILL_DISPLAY_NAME_MAX - len(suffix)].rstrip()
+        trial = f"{head}{suffix}" if head else suffix.lstrip("~")
+        if not _skill_display_name_conflict(scope, owner_id, trial):
+            return trial
+    raise HTTPException(status_code=409, detail={"code": 409, "message": "名称已存在"})
+
+
+def _is_official_skill_admin(user: dict) -> bool:
+    """官方技能显示名称编辑权限：仅平台管理员（admin_accounts）可改。
+
+    CONTRIBUTING §7「不弱化鉴权」：官方技能为部署内置物，不能任意登录用户改名。
+    只信任认证依赖解析出的管理台身份：`require_admin` /
+    `get_current_user_or_api_key_or_admin` 已校验 JWT role=admin 且
+    admin_accounts token_version 一致后才置 `token_type='admin'`，此处直接复用
+    该已解析身份，不再重复查库。**禁止**用 username 跨账户体系匹配——
+    grape_accounts 与 admin_accounts 完全独立，同名普通账号不能借此取得改名权。
+    """
+    return (isinstance(user, dict)
+            and str(user.get("token_type") or "") == "admin")
 
 
 def _clean_summary(text: str, limit: int = _SUMMARY_MAX) -> str:
@@ -585,6 +787,9 @@ def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) 
     payload["created_by"] = (extra[4] if extra else "") or ""
     payload["updated_by"] = (extra[5] if extra else "") or ""
     payload["summary"] = _clean_summary(summary or payload.get("description") or "")
+    # Issue #3855：前端编辑入口与后端鉴权同源——官方技能仅管理员可改名。
+    payload["can_edit_display_name"] = (
+        scope != "official") or _is_official_skill_admin(user)
     # 概览 Tab 技能介绍人工改写（issue：概览可编辑）——JSON 解析失败按空处理
     try:
         _ov = _rt_skills.read_one_any("skill_intro_override_by_id", (sid,))
@@ -795,7 +1000,6 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
     if use_paging:
         return {"skills": skills, "total": total, "page": page, "page_size": page_size}
     return {"skills": skills}
-
 @router.post("/{skill_id}/like", operation_id="skills_like_toggle", summary="Toggle skill like", description="Toggles a skill like.")
 def toggle_skill_like(skill_id: int, user: dict = Depends(require_no_session_token)):
     """点赞 toggle：已赞→取消，未赞→点赞"""
@@ -1228,6 +1432,14 @@ def get_skill_detail_by_id(skill_id: Annotated[str, Path(description="技能 id 
         "tags": tags,
     }, user, scope, content)
 
+
+@router.get("/by-id/", include_in_schema=False)
+def get_skill_detail_by_id_empty():
+    """空 id（路径末段缺失）属参数错误，返回 400 而非 404「技能未找到」（Issue #4260）。"""
+    raise HTTPException(status_code=400, detail={"code": 400, "message": "invalid_skill_id"})
+
+
+@router.get("/by-id/{skill_id}", operation_id="skills_detail", summary="Skill detail (incl. SKILL.md)", description="Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller.")
 @router.get("/by-id/{skill_id}/versions", operation_id="skills_versions", summary="Skill version history", description="Returns the skill version history (latest first) for the detail page. Access matches skills_detail (Issue #3924/#4018 shared predicate).")
 def list_skill_versions(skill_id: Annotated[int, Path(description="技能 id（数字）")],
                         user: dict = Depends(get_current_user_or_api_key)):
@@ -1334,8 +1546,14 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
                        category_id: int = Form(0), cat_l1_id: int = Form(0),
                        cat_l2_id: int = Form(0), tags: str = Form(""),
                        summary: "str | None" = Form(None), change_note: str = Form(""),
-                       clear_category: bool = Form(False)):
-    """上传技能 ZIP。scope=user 存个人技能；scope=repo 存仓库技能（需指定 repo）。agent_type 必填（技能类型）。category_id 可选（分类ID，Issue #179）。"""
+                       clear_category: bool = Form(False),
+                       display_name: "str | None" = Form(None)):
+    """上传技能 ZIP。scope=user 存个人技能；scope=repo 存仓库技能（需指定 repo）。agent_type 必填（技能类型）。category_id 可选（分类ID，Issue #179）。
+
+    Issue #3855：display_name 为新增技能必填名称（表单必传）。为兼容无名称的
+    历史 API 调用，缺省（None）时回退源名称；显式传入空串/仅空格/超长/同 scope
+    重名均阻断保存。
+    """
     # 直接调用（非 FastAPI 注入）时 Form 默认值不是 bool，避免误判为「清空分类」
     if not isinstance(clear_category, bool):
         clear_category = False
@@ -1437,6 +1655,12 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
             db_scope = "repo" if scope == "repo" else "user"
             _existing = _rt_skills.read_one_any(
                 "skill_id_by_owner_scope", (skill_name, db_scope, owner))
+            _target_display = None
+            # 直接调用（非 FastAPI 注入）时缺省值是 Form 对象而非 None，按未传处理。
+            if isinstance(display_name, str):
+                _target_display = _validate_skill_display_name(
+                    display_name, scope=db_scope, owner_id=owner,
+                    exclude_id=int(_existing[0]) if _existing else None)
             target_version = (_next_skill_version(int(_existing[0]), incoming_version)
                               if _existing else (incoming_version or "1.0.0"))
             try:
@@ -1449,13 +1673,17 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
                 # 同名 409）时恢复，防止"存储已是新字节、DB hash 停留旧值"的指纹
                 # 失真窗口（写序 save_bytes → upsert，最后写者胜；409 输者恢复旧字节
                 # 使存储与 DB 记录回到一致）。对齐 convert 409 分支的回滚语义。
-                _prev_bytes = storage.read_bytes(object_key)
+                _prev_bytes = _read_prev_bytes_for_rollback(
+                    storage, object_key, label="技能上传",
+                    log_action="skill upload pre-read",
+                    log_context=f"skill={skill_name} storage={storage.backend_name()}")
                 storage.save_bytes(object_key, zip_bytes)
                 # Issue #444 (P47)：写入 content_hash，使另一进程读时校验可感知覆盖更新
                 content_hash = hashlib.sha256(zip_bytes).hexdigest()
                 skill_id = upsert_skill_obs(db_scope, owner, skill_name, agent_type,
                                             description, object_key, str(user["id"]),
-                                            category_id, content_hash)
+                                            category_id, content_hash,
+                                            display_name=_target_display)
                 if not skill_id:
                     if _prev_bytes is not None:
                         storage.save_bytes(object_key, _prev_bytes)   # 恢复旧对象（DB 行未动）
@@ -1493,7 +1721,10 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
             except HTTPException:
                 raise
             except Exception as e:
-                raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能上传存储失败: {e}"})
+                # Issue #4413 S5：存储失败不能只回客户端——ERROR 级日志 + 脱敏可诊断 body
+                raise HTTPException(status_code=502, detail=_storage_502_detail(
+                    e, label="技能上传", log_action="skill upload",
+                    log_context=f"skill={skill_name} storage={storage.backend_name()}"))
             return {"message": f"技能 {skill_name} 上传成功"}
         # 存储后端不可用（obs-only 且 OBS 未配置）
         raise HTTPException(status_code=503, detail={"code": 503, "message": "OBS 存储未启用且本地存储被禁用，技能上传失败。请检查服务端存储配置后重试。"})
@@ -1729,16 +1960,26 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
             "custom" if skill_scope == "user" else skill_scope, owner_id, skill_name)
         try:
             zip_bytes = _normalize_skill_zip(skill_dir, skill_name)
-            _prev_bytes = storage.read_bytes(object_key)
+            _prev_bytes = _read_prev_bytes_for_rollback(
+                storage, object_key, label="技能更新",
+                log_action="skill update pre-read",
+                log_context=f"skill={skill_name} skill_id={skill_id} storage={storage.backend_name()}")
             storage.save_bytes(object_key, zip_bytes)
             content_hash = hashlib.sha256(zip_bytes).hexdigest()
             new_id = upsert_skill_obs(skill_scope, owner_id, skill_name, new_agent_type,
                                       description, object_key, str(user["id"]),
-                                      new_category_id, content_hash)
+                                      new_category_id, content_hash,
+                                      display_name=None)  # #3855：保留已录入名称，为空才回填源名称
             if not new_id or int(new_id) != int(skill_id):
+                _rolled_back = False
                 if _prev_bytes is not None:
                     storage.save_bytes(object_key, _prev_bytes)  # 回滚旧对象（DB 行未动）
-                raise HTTPException(status_code=409, detail={"code": 409, "message": f"技能 {skill_name} 记录更新失败（并发冲突或同名记录漂移），已回滚，请重试"})
+                    _rolled_back = True
+                # Issue #4413 review：原对象不存在时不会回滚，409 文案不得谎称「已回滚」
+                _rollback_note = "已回滚，请重试" if _rolled_back else "原对象不存在，未回滚，请重试"
+                raise HTTPException(status_code=409, detail={
+                    "code": 409,
+                    "message": f"技能 {skill_name} 记录更新失败（并发冲突或同名记录漂移），{_rollback_note}"})
             if update_cat_tags:
                 try:
                     _rt_skills.update_skill_category_tags(
@@ -1760,7 +2001,10 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
         except HTTPException:
             raise
         except Exception as e:
-            raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能更新存储失败: {e}"})
+            # Issue #4413 S5：同 upload——ERROR 日志 + 脱敏可诊断 body（不含对象键/凭据）
+            raise HTTPException(status_code=502, detail=_storage_502_detail(
+                e, label="技能更新", log_action="skill update",
+                log_context=f"skill={skill_name} skill_id={skill_id}"))
         return {"message": f"技能 {skill_name} 更新成功", "skill_id": int(skill_id), "skill_name": skill_name}
     except HTTPException:
         raise
@@ -1771,18 +2015,21 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
 
 @router.patch("/{skill_id}", operation_id="skills_patch_meta",
               summary="Skill metadata edit without re-uploading the package",
-              description="Issue #3202: updates tags/summary/description/category/agent_type in place. official skills are read-only (403); user skills require ownership; repo skills require the caller to manage the repo. Refreshes updated_at without creating a new version row.")
+              description="Issue #3202: updates tags/summary/description/category/agent_type in place. Issue #3855: official skills allow display_name edits by platform admins only (other fields and non-admin callers 403); user skills require ownership; repo skills require the caller to manage the repo. Refreshes updated_at without creating a new version row.")
 def patch_skill_meta(skill_id: int, body: dict = Body(...),
-                     user: dict = Depends(require_no_session_token)):
+                     user: dict = Depends(require_no_session_token_or_admin)):
     """免传包更新技能元信息（C8）：tags/summary/description/category/agent_type。
 
-    权限对齐 delete/update：official 403；user 需本人；repo 需当前用户托管该仓库。
+    权限对齐 delete/update：user 需本人；repo 需当前用户托管该仓库。
+    Issue #3855：official 技能仅放开 display_name（其余元信息维持 403）；
+    user/repo 在既有字段白名单上追加 display_name。
     版本号不变（不写 grape_t_skill_version），仅刷新 updated_at。
     """
     row = _rt_skills.read_one_any("skill_detail_by_id", (int(skill_id),))
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
     skill_name = row[0] or ""
+    cur_display = row[1] or ""
     cur_desc = row[2] or ""
     cur_agent = row[3] or ""
     skill_scope = row[5] or "user"
@@ -1792,25 +2039,46 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
     cur_l2 = int(row[13] or 0) if len(row) > 13 else 0
     cur_tags = row[14] if len(row) > 14 else ""
 
+    body = body if isinstance(body, dict) else {}
     if skill_scope == "official":
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "官方技能不允许修改"})
-    if skill_scope == "user" and owner_id != str(user.get("id")):
+        # 官方技能改名为管理员专属操作（否则任意 JWT/API Key 可改名官方技能）；
+        # 且只放开名称编辑，任何其它元信息字段仍拒绝。
+        if not _is_official_skill_admin(user):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": "官方技能仅管理员可修改名称"})
+        _non_name = sorted(set(body) - {"display_name"})
+        if _non_name:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": "官方技能仅允许修改显示名称"})
+    elif str(user.get("token_type") or "") == "admin":
+        # Issue #3855：管理台 JWT 只允许改官方技能名称。admin_accounts.id 与
+        # grape_accounts.id 独立自增，撞号时不能按 owner_id/托管仓库放行到
+        # user/repo 技能（否则管理员可改他人技能元信息）。
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "管理台账号仅可修改官方技能名称"})
+    elif skill_scope == "user" and owner_id != str(user.get("id")):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权修改该技能"})
-    if skill_scope == "repo":
+    elif skill_scope == "repo":
         from src.domains.mgmt.user.db import get_user_repos
         user_repo_keys = {r["repo_key"] for r in (get_user_repos(user["id"]) if user.get("id") else [])}
         if owner_id not in user_repo_keys:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权修改该技能"})
 
-    body = body if isinstance(body, dict) else {}
     allowed = {"tags", "summary", "description", "category_id",
-               "cat_l1_id", "cat_l2_id", "agent_type", "clear_category", "intro"}
+               "cat_l1_id", "cat_l2_id", "agent_type", "clear_category", "intro",
+               "display_name"}
     unknown = sorted(set(body) - allowed)
     if unknown:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": f"不支持更新的字段：{'、'.join(unknown)}"})
     if not any(k in body for k in allowed):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "没有可更新的字段"})
+
+    new_display = cur_display
+    if "display_name" in body:
+        new_display = _validate_skill_display_name(
+            body.get("display_name"), scope=skill_scope, owner_id=owner_id,
+            exclude_id=int(skill_id))
 
     extra = _rt_skills.read_one_any("skill_detail_extra_by_id", (int(skill_id),))
     cur_summary = (extra[0] if extra else "") or ""
@@ -1889,7 +2157,7 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
 
     _rt_skills.exec_any("skill_meta_patch_update", (
         new_desc, new_agent, int(new_category_id or 0), int(target_l1 or 0),
-        int(target_l2 or 0), tags_json, new_summary,
+        int(target_l2 or 0), tags_json, new_summary, new_display,
         str(user.get("username") or user.get("id") or "")[:_UPLOADER_MAX], int(skill_id)))
     # C3 非查询操作审计：元信息免传包更新留痕（detail 只记字段名，不记值）
     from src.domains.mgmt.auth import audit as _skill_audit
@@ -1905,6 +2173,7 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
         "message": f"技能 {skill_name} 信息已更新",
         "skill_id": int(skill_id),
         "summary": new_summary,
+        "display_name": new_display,
         "tags": parse_tags(tags_json, limit=SKILL_MAX_TAGS),
         "agent_type": new_agent,
         "category_id": int(new_category_id or 0),
@@ -2002,9 +2271,17 @@ def convert_skill(body: ConvertSkillRequest, user: dict = Depends(require_no_ses
         if src_zip is None:
             src_zip = get_skill_zip_bytes(src_key) or b""
         content_hash = _src_hash or (hashlib.sha256(src_zip).hexdigest() if src_zip else "")
+        # Issue #3855：复制/转换保留源自定义显示名称（新建行不再回退 skill_name）。
+        # 显式计算有效展示名：≤20 字上限 + 目标 scope 唯一，避免存量超长源名称
+        # 因传 display_name=None 回填而绕过长度限制写入新行。
+        _src_detail = _rt_skills.read_one_any("skill_detail_by_id", (int(skill_rec["id"]),))
+        _src_display = (_src_detail[1] if _src_detail and len(_src_detail) > 1 else "") or ""
+        _target_display = _converted_display_name(
+            dst_scope, dst_owner, _src_display, skill_name)
         skill_id = upsert_skill_obs(dst_scope, dst_owner, skill_name, skill_rec.get("agent_type", ""),
                                     skill_rec.get("description", ""), dst_key, user_id,
-                                    skill_rec.get("category_id", 0), content_hash)
+                                    skill_rec.get("category_id", 0), content_hash,
+                                    display_name=_target_display)
         if not skill_id:
             storage.delete_object(dst_key)
             raise HTTPException(status_code=409, detail={"code": 409, "message": dedup_msg})
@@ -2018,6 +2295,393 @@ def convert_skill(body: ConvertSkillRequest, user: dict = Depends(require_no_ses
 
     # local 分支已移除：均衡负载环境下 local 存储会导致文件只存在单机
     raise HTTPException(status_code=503, detail={"code": 503, "message": "OBS 存储未启用，技能转换失败。请检查服务端 OBS 配置后重试。"})
+
+
+# ===== Issue #3976：详情页原地改 scope / 在线保存 SKILL.md / AI 填写 =====
+
+class ConvertScopeRequest(BaseModel):
+    target_scope: str  # user 或 repo
+    repo: str = ""      # target_scope=repo 时必填
+
+
+class SkillContentRequest(BaseModel):
+    content: str
+
+
+#: AI 填写允许的概览槽位（与前端 metaCtx.intro 的五个键一致）
+_AI_INTRO_KEYS = ("scope", "steps", "products", "constraints", "review")
+#: 在线保存 SKILL.md 的正文大小上限（1MB，远小于 zip 的 10MB 上限）
+# 五源登记：_SKILL_MD_MAX_BYTES = <undecided: SKILL.md 正文字长分布实测>，
+# 暂用 1MB（相对 zip 10MB 上限的工程护栏），env 可配（QA Informational 2 登记形态对齐）。
+_SKILL_MD_MAX_BYTES = int(os.environ.get("GRAPE_SKILL_MD_MAX_BYTES", str(1024 * 1024)))
+
+
+def _user_repo_keys(user: dict) -> set[str]:
+    """当前用户托管仓库的 repo_key 集合（技能归属校验共用）。"""
+    try:
+        from src.domains.mgmt.user.db import get_user_repos
+        return {r["repo_key"] for r in (get_user_repos(user.get("id")) or [])}
+    except Exception as e:  # noqa: BLE001 - 仓库读取失败按「无托管」处理（403 兜底）
+        from src.kernel.config import log as _repo_log
+        _repo_log.warning(
+            f"读取用户 {user.get('id')} 托管仓库失败，按无托管处理: {e}")
+        return set()
+
+
+def _require_skill_write_access(row: tuple, user: dict) -> tuple[str, str, str, str]:
+    """按 id 校验技能写权限，返回 (skill_name, scope, owner_id, user_id)。
+
+    口径对齐 update/delete：official 只读；user 需本人；repo 需托管该仓库。
+    """
+    skill_name = row[0] or ""
+    scope = row[1] or ""
+    owner_id = str(row[2] or "")
+    user_id = str(user.get("id") or "")
+    if scope == "official":
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "官方技能为只读，不允许修改"})
+    if scope == "user" and owner_id != user_id:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "无权修改该技能"})
+    if scope == "repo" and owner_id not in _user_repo_keys(user):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "无权修改该技能"})
+    return skill_name, scope, owner_id, user_id
+
+
+def _load_skill_md_for_action(skill_id: int, skill_name: str) -> tuple[str, str, object]:
+    """读取技能包 SKILL.md 正文，返回 (object_key, content, storage)。"""
+    from src.domains.runtime.public import get_skill_storage, skill_md_content
+    from src.domains.mgmt.user.db import get_skill_object_key
+    storage = get_skill_storage()
+    if storage is None:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "message": "OBS 存储未启用，无法处理技能内容。请检查服务端存储配置后重试。"})
+    object_key = get_skill_object_key(int(skill_id))
+    if not object_key:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "message": "技能包对象缺失（历史数据未迁移），无法处理"})
+    content = skill_md_content(object_key, skill_name) or ""
+    return object_key, content, storage
+
+
+def _rewrite_skill_md_in_zip(zip_bytes: bytes, skill_name: str, content: str) -> bytes:
+    """重写 zip 内 {skill_name}/SKILL.md，保留其它条目与权限位（Issue #3976）。"""
+    buf = _io.BytesIO()
+    target = f"{skill_name}/SKILL.md"
+    replaced = False
+    with zipfile.ZipFile(_io.BytesIO(zip_bytes), "r") as src, \
+            zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            if info.filename.lower() == target.lower() and not info.is_dir():
+                mode = (info.external_attr >> 16) & 0o777
+                zi = zipfile.ZipInfo(target)
+                zi.external_attr = (mode or 0o644) << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                dst.writestr(zi, content.encode("utf-8"))
+                replaced = True
+            else:
+                dst.writestr(info, src.read(info.filename))
+        if not replaced:
+            zi = zipfile.ZipInfo(target)
+            zi.external_attr = 0o644 << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            dst.writestr(zi, content.encode("utf-8"))
+    return buf.getvalue()
+
+
+def _extract_json_object(text: str) -> dict | None:
+    """从模型输出中健壮提取 JSON 对象（容忍代码块围栏/前后说明）。"""
+    import re as _re
+    t = (text or "").strip()
+    if t.startswith("```"):
+        t = _re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", t)
+        t = _re.sub(r"\s*```$", "", t)
+    try:
+        data = json.loads(t)
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001 - 继续尝试括号截取
+        pass
+    m = _re.search(r"\{[\s\S]*\}", t)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001 - 模型输出不可解析
+        return None
+
+
+def _normalize_ai_tags(raw) -> list[dict[str, str]]:
+    """AI 标签规整：≤5 个 / 每个 ≤12 字 / 去重 / 过滤系统标签（AI 输出不可信，过滤不报错）。"""
+    items = raw if isinstance(raw, list) else []
+    system_names = _system_tag_names()
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in items:
+        name = item.get("name") if isinstance(item, dict) else item
+        name = str(name or "").strip()
+        if not name:
+            continue
+        name = name[:MAX_TAG_LEN]
+        key = name.casefold()
+        if key in seen or key in system_names:
+            continue
+        seen.add(key)
+        out.append({"name": name, "source": "manual"})
+        if len(out) >= SKILL_MAX_TAGS:
+            break
+    return out
+
+
+def _normalize_ai_meta(raw_text: str) -> dict:
+    """把模型输出规整为前端可直接回填的结构；无有效内容返回空 dict。"""
+    data = _extract_json_object(raw_text) or {}
+    if not data:
+        return {}
+    summary = _clean_summary(str(data.get("summary") or ""), limit=_SUMMARY_MAX)
+    description = str(data.get("description") or "").strip()[:_AI_FILL_DESCRIPTION_MAX]
+    intro_in = data.get("intro") if isinstance(data.get("intro"), dict) else {}
+    intro: dict[str, str] = {}
+    for key in _AI_INTRO_KEYS:
+        val = str(intro_in.get(key) or "").strip()
+        if val:
+            intro[key] = val[:_INTRO_TEXT_MAX]
+    tags = _normalize_ai_tags(data.get("tags"))
+    # 合法 JSON 但字段全空：返回空 dict，让上层按 502 处理，避免前端误报「AI 已填写」。
+    if not summary and not description and not intro and not tags:
+        return {}
+    return {
+        "summary": summary,
+        "description": description,
+        "intro": intro,
+        "tags": tags,
+    }
+
+
+def _platform_llm_chat(prompt: str, *, max_tokens: int) -> str:
+    """调用平台既有 LLM（公共封装 `src/kernel/llm.py`），返回文本内容。
+
+    max_tokens 无默认值：数值单一来源在 kernel 侧 AI_FILL_*（QA B2，消除双处维护）。
+    """
+    from src.kernel.config import log as _log
+    from src.kernel.llm import (AI_FILL_MAX_TOKENS, LLMConfigError,
+                                LLMRequestError, chat_completion)
+
+    try:
+        return chat_completion(prompt, max_tokens=max_tokens, caller="skills.ai_fill")
+    except LLMConfigError as e:  # 配置缺失/不完整 → 503
+        raise HTTPException(status_code=503, detail={"code": 503, "message": str(e)})
+    except LLMRequestError as e:  # 网络/上游失败 → 502 由前端提示
+        _log.warning(f"skill ai-fill LLM call failed: {e}")
+        raise HTTPException(status_code=502, detail={"code": 502, "message": f"AI 填写失败: {e}"})
+
+
+def _resolve_convert_target(target: str, body_repo: str, user: dict) -> tuple[str, str]:
+    """校验目标 scope 并解析目标 owner，返回 (target_owner, repo_label)。"""
+    user_id = str(user.get("id") or "")
+    if target != "repo":
+        return user_id, ""
+    repo = (body_repo or "").strip()
+    if not repo:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "转为仓库技能必须指定目标仓库"})
+    target_owner = _resolve_repo_key(repo, strict=True)
+    if target_owner not in _user_repo_keys(user):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "无权操作该仓库的技能"})
+    return target_owner, repo
+
+
+def _assert_convert_uniqueness(skill_id: int, skill_name: str, target: str,
+                               target_owner: str) -> None:
+    """目标 scope 的同名/显示名唯一性校验（原地保留 id，排除自身）。"""
+    if target == "user":
+        existing = _rt_skills.read_one_any("skill_id_user_owner", (skill_name, target_owner))
+    else:
+        existing = _rt_skills.read_one_any("skill_id_repo_owner", (skill_name, target_owner))
+    if existing and int(existing[0]) != int(skill_id):
+        target_label = "个人" if target == "user" else "该仓库"
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": f"{target_label}已存在同名技能「{skill_name}」"})
+    _disp_row = _rt_skills.read_one_any("skill_detail_by_id", (int(skill_id),))
+    if _disp_row and len(_disp_row) > 1 and (_disp_row[1] or "").strip():
+        _validate_skill_display_name(str(_disp_row[1]), scope=target,
+                                     owner_id=target_owner, exclude_id=int(skill_id))
+
+
+def _copy_skill_object_for_move(skill_id: int, skill_name: str, target: str,
+                                target_owner: str):
+    """把技能包复制到目标 scope 的对象键，返回 (storage, src_key, dst_key)。"""
+    from src.domains.runtime.public import get_skill_storage, skill_key
+    from src.domains.mgmt.user.db import get_skill_object_key
+    storage = get_skill_storage()
+    if storage is None:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "message": "OBS 存储未启用，技能转换失败。请检查服务端 OBS 配置后重试。"})
+    src_key = get_skill_object_key(int(skill_id))
+    if not src_key:
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": "技能包对象缺失（历史数据未迁移），无法原地转换"})
+    dst_key = skill_key("custom" if target == "user" else "repo", target_owner, skill_name)
+    if dst_key == src_key:
+        raise HTTPException(status_code=409, detail={"code": 409, "message": "目标存储键与源相同，无法转换"})
+    if not storage.copy_object(src_key, dst_key):
+        raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能包复制失败: {src_key} -> {dst_key}"})
+    return storage, src_key, dst_key
+
+
+def _drop_source_and_warm_cache(storage, src_key: str, dst_key: str, skill_id: int) -> None:
+    """删除源对象并回填目标缓存（缓存失败不影响主流程）。"""
+    from src.kernel.config import log as _log
+    from src.domains.runtime.public import zip_cache_put, mem_cache_invalidate
+    try:
+        storage.delete_object(src_key)
+    except Exception as e:  # QA #2234 I1：删除失败不阻断主流程，仅告警（源对象残留可接受）
+        _log.warning(f"drop source object failed (orphan acceptable): {src_key}: {e}")
+    mem_cache_invalidate(src_key)
+    mem_cache_invalidate(dst_key)
+    try:
+        new_bytes = storage.read_bytes(dst_key)
+        if new_bytes:
+            zip_cache_put(dst_key, new_bytes, hashlib.sha256(new_bytes).hexdigest(), int(skill_id))
+    except Exception:  # noqa: BLE001, S110 - 缓存写失败不影响主流程
+        pass
+
+
+@router.post("/by-id/{skill_id}/convert", operation_id="skills_convert_scope",
+             summary="Convert skill scope in place (user ↔ repo)",
+             description="Issue #3976: moves a skill between personal(user) and repo scope in place, keeping the skill id, version history, scene references and likes. official skills are read-only.")
+def convert_skill_scope(skill_id: int, body: ConvertScopeRequest,
+                        user: dict = Depends(require_no_session_token)):
+    """原地改 scope：校验 → 复制存储对象 → 更新归属 → 删除旧对象；失败回滚新对象。"""
+    row = _rt_skills.read_one_any("skill_meta_row", (int(skill_id),))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    skill_name, scope, _owner_id, user_id = _require_skill_write_access(row, user)
+    target = (body.target_scope or "").strip()
+    if target not in ("user", "repo"):
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "目标作用域必须为 user 或 repo"})
+    if target == scope:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "技能已处于目标作用域，无需转换"})
+    if scope not in ("user", "repo"):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "官方技能为只读，不允许转换"})
+
+    target_owner, repo = _resolve_convert_target(target, body.repo, user)
+    _assert_convert_uniqueness(skill_id, skill_name, target, target_owner)
+    storage, src_key, dst_key = _copy_skill_object_for_move(skill_id, skill_name, target, target_owner)
+
+    actor = str(user.get("username") or user.get("id") or "")[:_UPLOADER_MAX]
+    try:
+        _rt_skills.exec_any("skill_scope_move_update",
+                            (target, target_owner, dst_key, actor, int(skill_id)))
+    except Exception as e:  # noqa: BLE001 - DB 失败回滚新对象
+        storage.delete_object(dst_key)
+        raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能归属更新失败: {e}"})
+
+    _drop_source_and_warm_cache(storage, src_key, dst_key, skill_id)
+
+    from src.domains.mgmt.auth import audit as _skill_audit
+    _skill_audit.log_audit("skill_scope_converted",
+                           user_id=user_id, operator_id=user_id,
+                           detail={"skill_id": int(skill_id), "from": scope, "to": target})
+    label = f"仓库 {repo}" if target == "repo" else "个人技能"
+    return {"message": f"技能 {skill_name} 已原地转换为{label}", "skill_id": int(skill_id),
+            "scope": target, "repo": repo}
+
+
+@router.put("/by-id/{skill_id}/content", operation_id="skills_save_content",
+            summary="Save personal skill SKILL.md without bumping version",
+            description="Issue #3976: replaces the SKILL.md inside a personal skill package in place. Refreshes content_hash/updated_at but does NOT write a version row. official/repo skills are read-only.")
+def save_skill_content(skill_id: int, body: SkillContentRequest,
+                       user: dict = Depends(require_no_session_token)):
+    """在线保存个人技能 SKILL.md：只替换包内正文与内容指纹，版本号不递增。"""
+    row = _rt_skills.read_one_any("skill_meta_row", (int(skill_id),))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    skill_name, scope, _owner_id, user_id = _require_skill_write_access(row, user)
+    if scope != "user":
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅个人技能可在线编辑 SKILL.md"})
+
+    content = body.content
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "SKILL.md 内容不能为空"})
+    if len(content.encode("utf-8")) > _SKILL_MD_MAX_BYTES:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"SKILL.md 不能超过 {_SKILL_MD_MAX_BYTES // 1024}KB"})
+
+    object_key, _old_content, storage = _load_skill_md_for_action(int(skill_id), skill_name)
+    try:
+        prev_bytes = storage.read_bytes(object_key)
+    except Exception as e:  # noqa: BLE001 - 读取失败按存储不可用处理
+        raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能包读取失败: {e}"})
+    if prev_bytes is None:
+        raise HTTPException(status_code=503, detail={"code": 503, "message": "技能包对象缺失，保存失败"})
+    try:
+        new_zip = _rewrite_skill_md_in_zip(prev_bytes, skill_name, content)
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=502, detail={"code": 502, "message": "技能包不是有效的 ZIP，无法保存 SKILL.md"})
+
+    storage.save_bytes(object_key, new_zip)
+    content_hash = hashlib.sha256(new_zip).hexdigest()
+    _hash_row = _rt_skills.read_one_any("skill_hash_by_id", (int(skill_id),))
+    old_hash = (_hash_row[1] if _hash_row and len(_hash_row) > 1 else "") or ""
+    try:
+        _rt_skills.exec_any("skill_content_hash_update", (content_hash, int(skill_id)))
+        _replace_skill_files(int(skill_id), _list_zip_entries(new_zip))
+    except Exception as e:  # noqa: BLE001 - DB 失败回滚 zip 字节 + 内容指纹 + 文件表
+        storage.save_bytes(object_key, prev_bytes)
+        try:
+            _rt_skills.exec_any("skill_content_hash_update", (old_hash, int(skill_id)))
+            _replace_skill_files(int(skill_id), _list_zip_entries(prev_bytes))
+        except Exception:  # noqa: BLE001, S110 - 回滚尽力而为，不掩盖原始错误
+            pass
+        raise HTTPException(status_code=502, detail={"code": 502, "message": f"SKILL.md 保存失败: {e}"})
+
+    from src.domains.runtime.public import zip_cache_put, mem_cache_invalidate
+    zip_cache_put(object_key, new_zip, content_hash, int(skill_id))
+    mem_cache_invalidate(object_key)
+
+    latest = _rt_skills.read_one_any("skill_version_latest", (int(skill_id),))
+    from src.domains.mgmt.auth import audit as _skill_audit
+    _skill_audit.log_audit("skill_content_saved",
+                           user_id=user_id, operator_id=user_id,
+                           detail={"skill_id": int(skill_id), "content_hash": content_hash[:12]})
+    return {"message": f"技能 {skill_name} 的 SKILL.md 已保存（版本号不变）",
+            "skill_id": int(skill_id), "content_hash": content_hash,
+            "version": (latest[0] if latest else "") or ""}
+
+
+@router.post("/by-id/{skill_id}/ai-fill", operation_id="skills_ai_fill",
+             summary="Suggest skill metadata from SKILL.md via platform LLM",
+             description="Issue #3976: reads the skill's SKILL.md and asks the platform LLM to suggest summary/description/five intro slots/tags. Returns suggestions only (nothing persisted). official skills are read-only.")
+async def ai_fill_skill_meta(skill_id: int, user: dict = Depends(require_no_session_token)):
+    """AI 填写：读 SKILL.md → 平台 LLM → 返回结构化建议（不落库）。"""
+    import asyncio
+    from src.kernel.llm import AI_FILL_MAX_TOKENS
+    # QA A4：async handler 内不做同步 DB / OBS 读——全部卸载到线程，避免阻塞事件循环。
+    row = await asyncio.to_thread(_rt_skills.read_one_any, "skill_meta_row", (int(skill_id),))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
+    # QA #2234 round-4 Critical-1：权限校验内部有同步 SQL（db_lock），同样卸载到线程
+    skill_name, _scope, _owner_id, _user_id = await asyncio.to_thread(
+        _require_skill_write_access, row, user)
+    _object_key, content, _storage = await asyncio.to_thread(
+        _load_skill_md_for_action, int(skill_id), skill_name)
+    if not content.strip():
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "SKILL.md 为空，无法 AI 填写"})
+
+    prompt = (
+        "你是技能元信息助手。请阅读下面的 SKILL.md，只输出一个 JSON 对象，不要代码块、不要解释。\n"
+        "字段要求：\n"
+        f"- summary: 不超过{_SUMMARY_MAX}字的中文摘要（单句，不要出现「→」或「->」）\n"
+        "- description: 120-300字的中文描述\n"
+        f"- intro: 对象，键为 scope/steps/products/constraints/review，每项不超过{_INTRO_TEXT_MAX}字，无信息用空字符串\n"
+        f"- tags: 3-{SKILL_MAX_TAGS}个中文标签数组，每个不超过{MAX_TAG_LEN}字，不要使用 vod/issue/coding/qa/sre/chat/auto 或分类名\n"
+        f"SKILL.md 内容：\n{content[:_AI_FILL_CONTENT_MAX_CHARS]}"
+    )
+    raw = await asyncio.to_thread(_platform_llm_chat, prompt, max_tokens=AI_FILL_MAX_TOKENS)
+    meta = _normalize_ai_meta(raw)
+    if not meta:
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "message": "AI 填写失败：模型未返回有效字段"})
+    return meta
+
 
 def _get_sub_skill_zip(skill_id: int, skill_name: str) -> bytes | None:
     """子技能端点 OBS 分支共用（Issue #448）：取技能 zip 字节。

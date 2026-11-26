@@ -5,19 +5,35 @@ M3：/api/runtime/* 协议端点（register/heartbeat/claim/report），仅 rta_
 见 agent-runtime-event-full-design.md §6 / tech-impl.md §3。
 """
 
-import asyncio, contextlib, hashlib, json, os, threading
+import asyncio, collections, contextlib, hashlib, json, os, threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import NoReturn
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
+# Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, model_validator
-from src.api.deps import require_no_session_token, require_org_member
+from src.api.deps import (require_no_session_token, require_org_member,
+                           require_runtime_owner_or_admin)
 from src.domains.runtime.engine.health import apply_runtime_state
 from src.kernel.config import log
 from src.kernel.domain_db import cursor as _domain_cursor
+from src.domains.runtime.engine import stale_uid as _stale_uid
+
+# Issue #4082：`/runtimes/{runtime_id}/*` 非法 id 统一 400 的路由类
+from src.domains.runtime.routes.runtime_id_validation import RuntimeIdGuardRoute
+
+# Issue #4347：鉴权失败 IP 失败预算（>10/min → 429；>60/h → 短期封禁）
+# + 拒绝日志按 IP 聚合节流（每 IP 每分钟最多 1 条摘要）；纯进程内实现，无迁移。
+from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
 
 from src.api.time_utils import normalize_event_time
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import service
+# Issue #3396：角色标签值域唯一来源 = engine_select.KNOWN_AGENT_ROLES（Issue #955 角色全集）。
+# 本模块不再维护第二份字面量：两份不同步会让新角色被静默过滤/误折叠。
+from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES as AGENT_TAGS, _PRIO_GLOBAL
+from src.domains.runtime.engine.role_caps import _DEFAULT_MAX_CONCURRENT
 from src.domains.runtime.engine.health import apply_runtime_state, parse_dt  # Issue #1496 unified writer
 
 # Issue #1982 复审：spawn_failed 独立计数兜底阈值——连续 N 次 spawn_failed（资源类
@@ -100,7 +116,87 @@ def _register_healthy_guard(c, rid: int, reported: bool) -> int:
         return 1 if reported else 0
 
 
-router = APIRouter(prefix="/api/runtime", tags=["runtime"])
+# 角色值域唯一来源：文件头部的 AGENT_TAGS（= engine_select.KNOWN_AGENT_ROLES 别名）。
+# 播种在调用期取值，本模块不再维护第二份字面量——两份不同步会让新角色被静默过滤。
+
+
+def seed_role_caps_from_declared(c, rid: int, declared=None, user_set=None) -> list:
+    """Issue #3396 A8b：按声明的 role_tags 播种角色能力行（声明即收窄）。
+
+    特殊场景机器（如 only-sre）用 role_tags 声明受限角色，口径切到
+    engine_capabilities 后不能因为「能力行为空」被补成 'all' 而失去收窄。
+
+    - declared=None → 读 agent_runtimes.role_tags（存量行迁移面）；
+    - 仅在「尚无角色行」或「只有自动补的 all」时改写（接口/UI 写入的非 all 行不动）；
+    - tags_user_set=1（用户手工配置过）一律不动；
+    - 声明里无合法角色值 → 返回 []（由调用方决定是否回落 'all'）。
+
+    返回实际播种的标签列表（未改写返回 []）。
+    """
+    try:
+        if declared is None or user_set is None:
+            row = c.execute(
+                "SELECT ifnull(role_tags,''), ifnull(tags_user_set,0) FROM agent_runtimes WHERE id=?",
+                (rid,)).fetchone()
+            if not row:
+                return []
+            if declared is None:
+                try:
+                    _p = json.loads(row[0] or "[]")
+                    declared = _p if isinstance(_p, list) else []
+                except Exception:
+                    declared = []
+            if user_set is None:
+                user_set = row[1] or 0
+        if user_set:
+            return []
+        tags = [str(t).strip().lower() for t in (declared or []) if str(t).strip()]
+        tags = [t for t in dict.fromkeys(tags) if t in AGENT_TAGS]
+        if not tags:
+            return []
+        # QA 第 6 轮 Required：存在性判定不得只看 enabled=1——「只剩显式停用的角色行」
+        # 会被当成「没配过」而复活（违反 spec A8c/PR §4「停用行一律不覆盖、不重开」）。
+        # 唯一允许改写的状态 = 仅有一条 enabled=1 的自动 'all'（声明即收窄，原语义）；
+        # 其余任何角色行状态（含停用行、含非 all 行）一律返回 [] 交 ensure_role_caps 判定。
+        rows = c.execute(
+            "SELECT tag, enabled FROM engine_capabilities WHERE runtime_id=?", (rid,)).fetchall()
+        cur_roles = []
+        for _t, _e in rows:
+            _t = str(_t or "").strip().lower()
+            if _t == "all" or _t in AGENT_TAGS:
+                cur_roles.append((_t, int(_e or 0)))
+        if not cur_roles:
+            pass  # 零角色行 → 直接按声明播种（声明即收窄，不走 ensure 的值域回落 all）
+        elif cur_roles != [("all", 1)]:
+            return []  # 已有角色行（含 enabled=0 停用、含非 all）→ 不覆盖、不重开
+        else:
+            c.execute("DELETE FROM engine_capabilities WHERE runtime_id=? AND tag='all'", (rid,))
+        _now = datetime.now(timezone.utc).isoformat()
+        # 单条多行原子写入（QA 第 6 轮 Required）：逐条 INSERT 撞唯一键会把异常整体吞成
+        # log.warning，留下「半组启用行」却返回 []；同一语句一次落整组或整组失败。
+        _rows_sql = " UNION ALL ".join(
+            "SELECT ? AS runtime_id, ? AS tag, %d AS max_concurrent, %d AS priority,"
+            " 1 AS enabled, ? AS created_at, ? AS updated_at"
+            % (_DEFAULT_MAX_CONCURRENT, _PRIO_GLOBAL) for _t in tags)
+        c.execute(
+            "INSERT INTO engine_capabilities "
+            "(runtime_id, tag, max_concurrent, priority, enabled, created_at, updated_at) "
+            "SELECT runtime_id, tag, max_concurrent, priority, enabled, created_at, updated_at"
+            " FROM (" + _rows_sql + ") AS _seed_rows WHERE NOT EXISTS ("
+            "  SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND tag IN ("
+            + ",".join("?" * (len(AGENT_TAGS) + 1)) + "))",
+            tuple(v for _t in tags for v in (rid, _t, _now, _now))
+            + (rid, "all", *sorted(AGENT_TAGS)))
+        log.info(f"role caps seeded: rid={rid} tags={tags} (declared role_tags)")
+        return tags
+    except Exception as _se:
+        log.warning(f"role caps seed failed (runtime={rid}): {_se}")
+        return []
+
+
+router = APIRouter(prefix="/api/runtime", tags=["runtime"],
+                   # Issue #4082：`/runtimes/{runtime_id}/*` 非法 id 统一 400（先于鉴权/参数校验）
+                   route_class=RuntimeIdGuardRoute)
 
 # Worker 包下载并发限制（防止多 worker 同时下载占满带宽）
 _PKG_DOWNLOAD_LIMIT = int(os.environ.get("PKG_DOWNLOAD_MAX_CONCURRENT", "5"))
@@ -109,25 +205,490 @@ _pkg_download_lock = threading.Lock()
 
 
 # ===== rta_ 凭据认证中间件（M3，D2 凭据隔离）=====
-def _auth_credential(request: Request) -> int:
-    """解析 Authorization: Bearer rta_... → sha256 → 查 runtime_credentials(status=active)。返回 credential_id。"""
-    token = (request.headers.get("Authorization", "") or "").replace("Bearer ", "").strip()
-    if not token.startswith("rta_"):
-        raise HTTPException(status_code=401, detail={"code": 401, "message": "invalid runtime credential"})
-    h = hashlib.sha256(token.encode()).hexdigest()
+
+# Issue #3878：凭据拒绝可观测——被撤权凭据的重注册风暴（生产实测单引擎 24h 1,190 条
+# 401）此前只有 10 位前缀 + IP 可查，多引擎同 IP（现场 5 台）时无法定位引擎/设备，
+# 也没有任何聚合告警。这里两件事：
+#   1. 拒绝日志补齐可对表字段：token hash 前 8 位（可对 runtime_credentials.token_hash）、
+#      UA、请求体可获取的 device_name/engine 名/runtime_ids、凭据候选诊断
+#      （该 hash 是否曾有行、是否已吊销；吊销行带出候选凭据与引擎行）；
+#   2. 按 (ip, hash8) 滑动窗口聚合：窗口内达阈值发**一条**聚合 ERROR（每 key
+#      每窗口至多一条，不逐条刷屏）+ Prometheus 计数器，alerts.yml 消费。
+_CRED_REJECT_STATE: dict = {}          # (ip, hash8) -> {"events": deque, "last_alarm": ts, "last_seen": ts}
+_CRED_REJECT_LOCK = threading.Lock()
+_CRED_REJECT_LAST_PRUNE = 0.0         # 上次全表淘汰的时间戳（摊还：未到间隔不扫表）
+_CRED_REJECT_METRICS = None           # 惰性 Prometheus 接线（insight observability registry）
+_CRED_REJECT_METRICS_LOCK = threading.Lock()
+# 指标标签基数上限：ip 归一为网段、hash8 归一为固定桶后仍可能有海量来源 IP，
+# 超出上限的新标签组合统一记到 overflow 哨兵，保证时序基数有界（防未认证请求打爆）。
+# Issue #3878 第三轮复审 Minor：集合此前只增不删，长跑进程累计满 500 组合后，此后所有
+# **新**组合永久折叠 overflow（指标侧对新事件失去定位能力）→ 改为「组合 -> 最近使用时刻」
+# 并按告警窗口回收：窗口内无事件的组合可被新组合替换，容量上限仍在。
+# 第四轮复审 Required：回收必须**连带移除 registry child**（`_cred_metric_series_remove`），
+# 只 pop 字典会让 `/metrics` 时序与进程内存随组合轮换线性增长（实测 dict=500、
+# registry child=19,999），不变量是「暴露时序集合 ≡ 字典」。
+_CRED_REJECT_METRIC_SERIES: dict = {}  # (ip_bucket, hash_bucket, diag) -> last_seen ts
+_CRED_REJECT_METRIC_LAST_PRUNE = 0.0   # 上次组合集合回收的时间戳（摊还：未到间隔不扫）
+_CRED_REJECT_METRIC_LOCK = threading.Lock()
+
+
+def _cred_reject_threshold() -> int:
+    """聚合告警阈值：窗口内拒绝次数达到即告警（env 可调；非法值回落默认）。
+
+    初值 5：现场风暴速率 48/h ≈ 10 分钟 8 次，能命中；正常配置错误（token 抄错）
+    通常 1-2 次注册尝试，不误报。上限 10000 防止环境变量把 deque 撑大。
+    """
+    try:
+        _v = int(os.environ.get("RUNTIME_CRED_REJECT_ALARM_THRESHOLD", "5"))
+        return _v if 1 <= _v <= 10000 else 5
+    except (TypeError, ValueError):
+        return 5
+
+
+def _cred_reject_max_keys() -> int:
+    """状态表容量上限（env 可调）：未认证请求可构造无限 (ip, hash8)，必须封顶。"""
+    try:
+        _v = int(os.environ.get("RUNTIME_CRED_REJECT_MAX_KEYS", "2048"))
+        return _v if 1 <= _v <= 100000 else 2048
+    except (TypeError, ValueError):
+        return 2048
+
+
+def _cred_reject_metric_series_max() -> int:
+    """Prometheus 标签组合上限（env 可调）。"""
+    try:
+        _v = int(os.environ.get("RUNTIME_CRED_REJECT_MAX_SERIES", "500"))
+        return _v if 1 <= _v <= 100000 else 500
+    except (TypeError, ValueError):
+        return 500
+
+
+def _cred_reject_prune_interval(window: float) -> float:
+    """全表淘汰的最小间隔（秒）：容量未超限时不接待每个新 key 都扫一遍。
+
+    未认证请求可以无限构造 (ip, hash8)（每个新 key 都会走到这里），逐 key O(N) 扫描
+    等于把一次伪造请求放大成 2048 次字典比较。摊还到 60s 一次；容量超限时仍**立即**淘汰
+    （见 `_prune_cred_reject_state`），内存上限不受摊还影响。
+    """
+    return max(60.0, window / 10.0)
+
+
+def _prune_cred_reject_state(now_ts: float, window: float) -> None:
+    """调用方须持有 `_CRED_REJECT_LOCK`：淘汰过期 key，容量超限时按插入序丢最旧。
+
+    按 `_cred_reject_prune_interval` 时间摊还：未到间隔且未超容量时直接返回（不扫表）；
+    容量达上限时不受间隔约束（先按插入序淘汰最旧，保证有界）。
+    """
+    global _CRED_REJECT_LAST_PRUNE
+    if not _CRED_REJECT_STATE:
+        # 空表无需淘汰；同时把摊还时间戳对齐到「现在」，避免空转期后的一次大扫。
+        _CRED_REJECT_LAST_PRUNE = now_ts
+        return
+    _max = _cred_reject_max_keys()
+    if (len(_CRED_REJECT_STATE) < _max
+            and (now_ts - _CRED_REJECT_LAST_PRUNE) < _cred_reject_prune_interval(window)):
+        return
+    _CRED_REJECT_LAST_PRUNE = now_ts
+    for _k in [k for k, s in _CRED_REJECT_STATE.items()
+               if (now_ts - s.get("last_seen", 0.0)) > window]:
+        _CRED_REJECT_STATE.pop(_k, None)
+    while len(_CRED_REJECT_STATE) >= _max:
+        _oldest = next(iter(_CRED_REJECT_STATE), None)
+        if _oldest is None:
+            break
+        _CRED_REJECT_STATE.pop(_oldest, None)
+
+
+def _cred_metric_ip_bucket(ip: str) -> str:
+    """把来源 IP 归一为网段（IPv4 /24、IPv6 /48），去掉高基数原始 IP 标签。"""
+    try:
+        import ipaddress
+        _a = ipaddress.ip_address(ip)
+        _p = 24 if _a.version == 4 else 48
+        return str(ipaddress.ip_network(f"{_a}/{_p}", strict=False))
+    except (ValueError, TypeError):
+        return "unknown"
+
+
+def _cred_metric_series_remove(key: tuple) -> None:
+    """回收组合时**同步移除 Prometheus child**（child 不存在则吞异常）。
+
+    Issue #3878 第四轮复审 Required：`_m.labels(...).inc()` 每出现一个新组合就在 insight
+    `CollectorRegistry` 里新增一个 child，prometheus_client 不随组合「过期」自动回收它。
+    此前回收只 pop 内部字典，暴露时序与 registry 内存仍随组合轮换线性增长（复审实测
+    dict=500 而 registry child=19,999），等于撤掉「未认证请求不得打爆时序基数」的不变量。
+    现在淘汰组合必定连带 remove：暴露时序集合 ≡ 字典（≤MAX_SERIES + overflow 变体）。
+    """
+    _m = _CRED_REJECT_METRICS
+    if _m is None:
+        return
+    try:
+        # 位置参数按注册时的标签顺序（ip_bucket, hash_bucket, diag）：`remove()` 的契约
+        # 是 `remove(*labelvalues)`（prometheus_client 0.26 实证），不接受关键字，
+        # 传 kwargs 会 TypeError 被下面的兜底吞掉 → child 不删、基数照旧无界。
+        _ipb, _hb, _d = key
+        _m.remove(_ipb, _hb, _d)
+    except Exception as _me:
+        log.debug(f"credential reject metric remove skipped: {_me}")
+
+
+def _cred_metric_series_prune(now_ts: float, window: float) -> None:
+    """调用方须持有 `_CRED_REJECT_METRIC_LOCK`：回收窗口内无事件的标签组合。
+
+    与告警同窗口（`RUNTIME_CRED_REJECT_ALARM_WINDOW`）：窗口内还有拒绝的组合同一时间
+    序列仍在被 inc，必须保留；超过窗口没再出现的组合已不在任何告警窗口内，可以回收换
+    新组合进来。按 `_cred_reject_prune_interval` 摊还，避免每个新组合都 O(N) 扫一遍。
+    淘汰时连带移除 registry child（`_cred_metric_series_remove`）——只清字典会让 child
+    泄漏，`/metrics` 时序与内存重新无界（第四轮复审 Required 的成因）。
+    """
+    global _CRED_REJECT_METRIC_LAST_PRUNE
+    if not _CRED_REJECT_METRIC_SERIES:
+        _CRED_REJECT_METRIC_LAST_PRUNE = now_ts
+        return
+    if (now_ts - _CRED_REJECT_METRIC_LAST_PRUNE) < _cred_reject_prune_interval(window):
+        return
+    _CRED_REJECT_METRIC_LAST_PRUNE = now_ts
+    for _k in [k for k, ts in _CRED_REJECT_METRIC_SERIES.items()
+               if (now_ts - ts) > window]:
+        _CRED_REJECT_METRIC_SERIES.pop(_k, None)
+        _cred_metric_series_remove(_k)
+
+
+def _cred_metric_labels(ip: str, hash8: str, diag: str,
+                        now_ts: float | None = None) -> tuple[str, str, str]:
+    """指标标签归一 + 基数上限：超限组合归入 overflow 哨兵，时序基数保持有界。
+
+    达上限时先按窗口回收陈旧组合（`_cred_metric_series_prune`），仍有窗口内活跃组合占满
+    才折叠 overflow——避免长跑进程累计过组合后新事件永久失去定位能力。
+    """
+    import time as _time
+    _now = _time.time() if now_ts is None else float(now_ts)
+    _ipb = _cred_metric_ip_bucket(ip)
+    _hb = (hash8 or "")[:2].lower() or "unknown"
+    _d = (diag or "").strip().lower()
+    if _d not in ("revoked", "unknown"):
+        _d = "other"
+    _key = (_ipb, _hb, _d)
+    with _CRED_REJECT_METRIC_LOCK:
+        if _key in _CRED_REJECT_METRIC_SERIES:
+            _CRED_REJECT_METRIC_SERIES[_key] = _now      # 活跃组合续期
+            return _ipb, _hb, _d
+        if len(_CRED_REJECT_METRIC_SERIES) >= _cred_reject_metric_series_max():
+            _cred_metric_series_prune(_now, _cred_reject_window())
+        if len(_CRED_REJECT_METRIC_SERIES) >= _cred_reject_metric_series_max():
+            return "overflow", "overflow", _d
+        _CRED_REJECT_METRIC_SERIES[_key] = _now
+    return _ipb, _hb, _d
+
+
+def _cred_reject_window() -> float:
+    """聚合告警滑动窗口（秒）与抑制窗口（每 key 两次聚合告警的最小间隔）。"""
+    try:
+        _v = float(os.environ.get("RUNTIME_CRED_REJECT_ALARM_WINDOW", "600"))
+        return _v if _v > 0 else 600.0
+    except (TypeError, ValueError):
+        return 600.0
+
+
+def _cred_reject_metrics():
+    """惰性 Prometheus 接线：`grape_runtime_credential_rejected_total{ip_bucket,hash_bucket,diag}`。
+
+    标签为归一后的网段/固定桶/诊断枚举（非原始 ip/hash），叠加标签组合上限后才 inc，
+    避免未认证请求把时序基数打爆。复用 insight observability 的独立 registry（函数级
+    import 对齐 event_store.py 既有手法，不新增模块级跨域边）；prometheus_client 不可用
+    时本次返回 None（不永久置 False，后续调用可重试）。
+    """
+    global _CRED_REJECT_METRICS
+    if _CRED_REJECT_METRICS is not None:
+        return _CRED_REJECT_METRICS
+    with _CRED_REJECT_METRICS_LOCK:
+        if _CRED_REJECT_METRICS is None:
+            try:
+                from prometheus_client import Counter
+                from src.domains.insight.observability import registry as _obs_registry
+                _CRED_REJECT_METRICS = Counter(
+                    "grape_runtime_credential_rejected_total",
+                    "Runtime credential rejections at auth, labeled by normalized ip "
+                    "bucket, token hash bucket and credential diagnosis.",
+                    ["ip_bucket", "hash_bucket", "diag"], registry=_obs_registry)
+            except Exception as _me:
+                log.debug(f"credential reject prometheus wiring skipped: {_me}")
+                return None
+    return _CRED_REJECT_METRICS
+
+
+def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float | None = None) -> dict:
+    """滑动窗口计数 + 阈值聚合告警。
+
+    返回 `{"count_in_window": int, "burst_alarm": bool}`——`burst_alarm=True` 表示本次
+    恰好触发一条聚合 ERROR（每 (ip,hash8) 每窗口至多一条，抑制期内计数继续、不再出声）。
+    """
+    import time as _time
+    _now = _time.time() if now_ts is None else float(now_ts)
+    _window = _cred_reject_window()
+    _threshold = _cred_reject_threshold()
+    _count = 0
+    _due = False
+    with _CRED_REJECT_LOCK:
+        _st = _CRED_REJECT_STATE.get((ip, hash8))
+        if _st is None:
+            # 新 key 前先淘汰过期/超量 key：未认证来源可无限构造 (ip,hash8)，
+            # 状态表与单 key deque 都必须有界（deque 仅保留计数所需点数）。
+            _prune_cred_reject_state(_now, _window)
+            _st = {"events": collections.deque(maxlen=max(_threshold + 16, 32)),
+                   "last_alarm": 0.0, "last_seen": _now}
+            _CRED_REJECT_STATE[(ip, hash8)] = _st
+        _st["last_seen"] = _now
+        _events = _st["events"]
+        while _events and (_now - _events[0]) > _window:
+            _events.popleft()
+        _events.append(_now)
+        _count = len(_events)
+        if _count >= _threshold and (_now - _st["last_alarm"]) >= _window:
+            _st["last_alarm"] = _now
+            _due = True
+    _m = _cred_reject_metrics()
+    if _m:
+        _ipb, _hb, _d = _cred_metric_labels(ip, hash8, diag, now_ts=_now)
+        try:
+            _m.labels(ip_bucket=_ipb, hash_bucket=_hb, diag=_d).inc()
+        except Exception as _me:
+            log.debug(f"credential reject metric inc failed: {_me}")
+    if _due:
+        log.error(
+            f"runtime credential rejected burst: {_count} rejection(s) within {_window:.0f}s "
+            f"from ip={ip} hash={hash8} diag={diag} — likely a revoked/rotated credential "
+            f"still retrying register/heartbeat on one worker; re-issue it on the console "
+            f"(device/credential matched by hash prefix) or stop that worker")
+    return {"count_in_window": _count, "burst_alarm": _due}
+
+
+def _log_safe(value, limit: int) -> str:
+    """日志字段清洗：剔除控制字符（防换行伪造日志行）并按上限截断。"""
+    return "".join(ch for ch in str(value or "") if ch.isprintable())[:limit]
+
+
+def _request_body_fields(request: Request) -> tuple[str, list, list]:
+    """拒绝日志的请求体线索（best-effort）：device_name / 引擎名 / runtime_ids。
+
+    FastAPI 在 solve_dependencies 之前已 `await request.body()` 缓存（0.162 实证），
+    同步依赖可直接读 `_body`；GET/无 body 端点与旧版行为差异均回落空值。任何解析
+    失败都不影响 401 主链路。
+    """
+    _device, _engines, _rids = "", [], []
+    try:
+        import json as _json
+        _raw = getattr(request, "_body", None)
+        if not _raw:
+            return _device, _engines, _rids
+        _bd = _json.loads(_raw if isinstance(_raw, (str, bytes)) else "")
+        if not isinstance(_bd, dict):
+            return _device, _engines, _rids
+        _device = _log_safe(_bd.get("device_name"), 80)
+        _engines = [_log_safe((r or {}).get("name"), 64)
+                    for r in (_bd.get("runtimes") or [])[:8]
+                    if isinstance(r, dict) and (r or {}).get("name")][:8]
+        _rids = [x for x in (_bd.get("runtime_ids") or [])[:8]
+                 if isinstance(x, int)][:8]
+    except Exception as _be:
+        log.debug(f"credential reject body fields skipped: {_be}")
+    return _device, _engines, _rids
+
+
+def _credential_row_by_hash(h: str):
+    """按 token hash 取凭据行（**不过滤 status**）：返回 (id, name, device_name, status) 或 None。
+
+    认证与拒绝诊断共用这一次查询（Issue #3878 复审 Minor）：401 路径此前对同一 hash 查
+    两次凭据行（先 `status='active'`、再诊断不限 status）再加一次引擎行，持两把 db_lock；
+    伪造 `rta_` token 的洪泛把一次认证失败放大成 3× 读并在同一把锁上串行。查一次，两个
+    用途共用结果（status 是否 active 由调用方判）。
+    """
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT id FROM runtime_credentials WHERE token_hash=? AND status='active'", (h,))
-        row = c.fetchone()
+        c.execute("SELECT id, name, device_name, status FROM runtime_credentials "
+                  "WHERE token_hash=?", (h,))
+        return c.fetchone()
+
+
+def _credential_reject_diag(row) -> tuple[str, str, list]:
+    """由**已查出的**凭据行构造拒绝诊断：返回 (diag, cred_hint, candidate_engines)。
+
+    - 未命中（row=None）→ `diag=unknown`（token 抄错或凭据已被物理删除），不再回查一次。
+    - 命中非 active 行 → `diag=revoked`，带出凭据 id/name/device_name 与其引擎行
+      （id+name，运维对表引擎）；命中的 status 其它值原样带出。
+    - 引擎行只在命中凭据时才查一次（未知 token 的洪泛不会额外打库）。
+    """
     if not row:
-        # 凭据校验失败要留痕：worker 侧只看到 401，服务端此前完全无记录，
-        # 设备一直"离线"时无法判断是 token 抄错、还是根本没连上来。
+        return "unknown", "", []
+    try:
+        _status = (row[3] or "").strip().lower() or "unknown"
+        _hint = (f"cred id={row[0]} name={row[1]!r} device={_log_safe(row[2], 80) or '-'} "
+                 f"status={row[3]}")
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT id, name FROM agent_runtimes WHERE credential_id=? "
+                      "ORDER BY id LIMIT 8", (row[0],))
+            _engines = [[e[0], e[1]] for e in c.fetchall()]
+        return _status, _hint, _engines
+    except Exception as _de:
+        log.debug(f"credential reject diagnosis skipped: {_de}")
+        return "unknown", "", []
+
+
+def _credential_reject_fields(request: Request, token: str, hash8: str, row=None,
+                              diag_override: str | None = None) -> str:
+    """拒绝留痕的 #3878 定位字段串（**不写日志**，由 `_reject_credential` 并入摘要）。
+
+    顺带把本次拒绝计入 (ip, hash8) 滑动窗口与 Prometheus 计数——指标/告警独立于
+    #4347 的日志节流，被摘要抑制掉的拒绝仍在计数里可见（burst 阈值照常出声）。
+    `row` 为 `_auth_credential` 已查出的凭据行（同一次查询复用，不重复打库）。
+    """
+    ip = _client_ip(request)
+    ua = (request.headers.get("User-Agent", "") or "")[:120]
+    device_name, engines, runtime_ids = _request_body_fields(request)
+    if diag_override is None:
+        diag, cred_hint, cand_engines = _credential_reject_diag(row)
+    else:
+        diag, cred_hint, cand_engines = diag_override, "", []
+    try:
+        _record_credential_rejection(ip, hash8, diag)
+    except Exception as _me:
+        log.debug(f"credential reject metric/count skipped: {_me}")
+    if diag_override == "bad_prefix":
+        cred_part = "reason=not_rta_credential"
+    else:
+        cred_part = cred_hint or "cred=unknown(no row for this hash)"
+    # Issue #3751：拒绝日志字段——不可逆指纹替代明文前缀（#860），并补
+    # path / method / cred_id / status / reason 以区分被拒动作与凭据失效态。
+    try:
+        from src.domains.insight.public import token_fingerprint
+        fp = token_fingerprint(token) if token else "-"
+    except Exception:  # noqa: BLE001 - 指纹不可用只占位，不阻断拒绝
+        fp = "-"
+    method = (request.method or "").upper()
+    _path = request.url.path if request.url else ""
+    try:
+        from src.domains.insight.public import clean_runtime_credential_path
+        _path = clean_runtime_credential_path(_path)
+    except Exception:  # noqa: BLE001 - 归一不可用时沿用原值
+        pass
+    if diag_override == "bad_prefix":
+        reason = "bad_prefix"
+    elif row is None:
+        reason = "not_found"
+    else:
+        reason = "inactive"
+    _cred_id = int(row[0]) if row else 0
+    _cred_status = str(row[3] or "") if row else ""
+    fields = (f" fp={fp} ip={ip} method={method} path={_path}"
+              f" cred_id={_cred_id or '-'} status={_cred_status or 'none'} reason={reason}"
+              f" hash={hash8} ua={ua!r}"
+              f" device_name={device_name or '-'} engines={engines} runtime_ids={runtime_ids}"
+              f" {cred_part}")
+    if cand_engines:
+        fields += f" candidate_engines={cand_engines}"
+    return fields
+
+
+def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
+                       diag_override: str | None, detail_401: dict) -> NoReturn:
+    """401 拒绝统一出口：Issue #4347 预算/封禁 + Issue #3878 定位字段与聚合告警。
+
+    两条既有能力**合成一条 WARNING**：
+    - #4347 侧：计入 IP 失败预算（>10/min → 429 + Retry-After；>60/h → 短期封禁），
+      拒绝日志每 IP 每 60s 至多一条摘要（窗口累计次数 / 首末时间 / prefix / endpoint
+      集合），保留 `runtime credential rejected` 前缀兼容既有 Loki/Grafana 检索；
+    - #3878 侧：摘要追加 hash 前 8 位 / UA / device_name / 引擎名 / runtime_ids /
+      候选凭据诊断与引擎行，并按 (ip, hash8) 做滑动窗口聚合告警与 Prometheus 计数。
+    同一事件只写一条：分别写两条既破坏 #3878 复审要求的「拒绝日志恰好一条」，也会把
+    #4347 刚压下去的 741 条/小时刷屏重新放大。
+
+    `hash8` 由调用方给定（真实凭据取 sha256 前 8 位；非 `rta_` 前缀固定 `badprefix`，
+    不拿任意字符串当聚合/指标标签，避免键空间无界）。
+    """
+    if diag_override == "bad_prefix":
+        reason = "bad_prefix"
+    elif row is None:
+        reason = "not_found"
+    else:
+        reason = "inactive"
+    credential_id = int(row[0]) if row else 0
+    credential_status = str(row[3] or "") if row else ""
+    method = (request.method or "").upper()
+    ip_log = _client_ip(request)
+    _path = request.url.path if request.url else ""
+    _record = None
+    fp = "none"
+    try:
+        from src.domains.insight.public import (
+            clean_runtime_credential_ip,
+            clean_runtime_credential_path,
+            record_runtime_credential_reject,
+            token_fingerprint,
+        )
+        # 台账/采样键与 #3878 的 IP 归一同源（可信 peer / 受信反代 XFF）：
+        # 伪造或轮换 XFF 不能拆散维度（Issue #3751 复审口径）。
+        ip_log = clean_runtime_credential_ip(ip_log)
+        _path = clean_runtime_credential_path(_path)
+        fp = token_fingerprint(token) if token else "none"
+        _record = record_runtime_credential_reject
+    except Exception as _ie:  # noqa: BLE001 - 诊断不可用不改变 401 语义
+        log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
+    fields = _credential_reject_fields(request, token, hash8, row, diag_override)
+    # 预算摘要的凭据维度同样只用不可逆指纹（#860 / Issue #3751 验收）：
+    # 明文前缀即使只有 10 字符也是凭据材料，429/封禁摘要不得重新落一份。
+    outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
+    if outcome.log_line:
+        log.warning(outcome.log_line + fields)
+    if _record is not None:
         try:
-            log.warning(f"runtime credential rejected: prefix={token[:10]}... ip={_client_ip(request)}")
-        except Exception:
+            _record(token=token, ip=ip_log, method=method, path=_path, reason=reason,
+                    credential_id=credential_id, credential_status=credential_status)
+        except Exception as _le:  # noqa: BLE001 - 落库失败不影响 401
+            log.debug(f"runtime credential reject ledger skipped: {_le}")
+    if outcome.retry_after:
+        raise _auth_throttled_exc(outcome.retry_after)
+    raise HTTPException(status_code=401, detail=detail_401)
+
+
+def _auth_credential(request: Request) -> int:
+    """解析 Authorization: Bearer *** → sha256 → 查 runtime_credentials 并校验 status=active。返回 credential_id。
+
+    Issue #4347：鉴权失败计入 IP 失败预算——同 IP >10 次/分钟 → 429（Retry-After）；
+    1 小时累计 >60 次 → 短期封禁（封禁期内直接 429）。只计鉴权失败，成功注册/心跳不受影响。
+    Issue #3878：拒绝留痕补齐可对表定位字段（hash 前 8 位 / UA / device_name / 引擎名 /
+    候选凭据诊断）并按 (ip, hash8) 聚合告警 + Prometheus 计数；诊断复用同一次凭据查询
+    （`_credential_row_by_hash` 一次查回 status，避免把 401 放大成 3 次读）。
+    Issue #3751：拒绝日志补 fp/method/path/cred_id/status/reason，并 best-effort 落
+    一条拒绝事实台账（401 语义不变；匿名探测只 debug、不入台账）。
+    """
+    token = (request.headers.get("Authorization", "") or "").replace("Bearer ", "").strip()
+    ip = _auth_failure_key(request)
+    # 短期封禁期内直接 429（不计数，避免封禁被持续重试无限续期）
+    _banned = auth_failure_gate.check_banned(ip)
+    if _banned:
+        raise _auth_throttled_exc(_banned)
+    if not token:
+        # 匿名探测（无 Authorization 头）不是凭据失效：只留 debug，不计数、不落台账。
+        try:
+            log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
+        except Exception:  # noqa: BLE001 - 日志失败不得影响 401
             pass
-        raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
-    return row[0]
+        raise HTTPException(status_code=401,
+                            detail={"code": 401, "message": "invalid runtime credential"})
+    if not token.startswith("rta_"):
+        # 前缀错误（扫描/风暴）此前完全不留痕：并入同一套拒绝留痕（hash 位固定 badprefix，
+        # 不拿任意字符串当 hash 标签，避免指标/聚合键无界）。
+        _reject_credential(request, ip, token, None, "badprefix", "bad_prefix",
+                           {"code": 401, "message": "invalid runtime credential"})
+    h = hashlib.sha256(token.encode()).hexdigest()
+    row = _credential_row_by_hash(h)
+    if row and (row[3] or "") == "active":
+        return row[0]
+    # 凭据校验失败要留痕（Issue #3878：字段可对表定位 + 聚合告警，见 `_reject_credential`）。
+    # 诊断复用上面这一行的查询结果，不再按 hash 重复查凭据行。
+    _reject_credential(request, ip, token, row, h[:8], None,
+                       {"code": 401, "message": "runtime credential revoked or not found"})
 
 
 @dataclass
@@ -149,10 +710,26 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
 
     解析 Authorization: Bearer rta_*** → sha256 → 查 runtime_credentials(status=active)。
     user scope 时关联 mgmt 的账号表解析 owner_id 为数值 ID（经 mgmt.public，不直查）。
+    Issue #4347：鉴权失败同样计入 IP 失败预算（429/短期封禁），拒绝日志按 IP 聚合。
+    Issue #3751：本路径 401 原先零日志，现与 `_auth_credential` 共用同一拒绝出口
+    （`_reject_credential`）：同口径日志 + 拒绝事实台账，不再零痕迹。
     """
     token = (request.headers.get("Authorization", "") or "").replace("Bearer ", "").strip()
+    ip = _auth_failure_key(request)
+    _banned = auth_failure_gate.check_banned(ip)
+    if _banned:
+        raise _auth_throttled_exc(_banned)
+    if not token:
+        # 匿名探测不是凭据失效：只留 debug，不入预算、不落台账。
+        try:
+            log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(status_code=401,
+                            detail={"code": 401, "message": "invalid runtime credential"})
     if not token.startswith("rta_"):
-        raise HTTPException(status_code=401, detail={"code": 401, "message": "invalid runtime credential"})
+        _reject_credential(request, ip, token, None, "badprefix", "bad_prefix",
+                           {"code": 401, "message": "invalid runtime credential"})
     h = hashlib.sha256(token.encode()).hexdigest()
     with db_lock:
         c = db.cursor()
@@ -173,7 +750,11 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
         if row:
             row = (row[0], row[1], row[2], row[3], row[4], _ua_id)
     if not row:
-        raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
+        # 二次探测只在 401 分支：区分「凭据被吊销（行还在）」与「凭据根本不存在」，
+        # 供拒绝日志与台账填 cred_id/status（活跃路径零额外查询）。
+        _diag_row = _credential_row_by_hash(h)
+        _reject_credential(request, ip, token, _diag_row, h[:8], None,
+                           {"code": 401, "message": "runtime credential revoked or not found"})
     _scope = (row[1] or "global").strip().lower()
     if _scope == "user" and row[5]:
         _owner_id = str(row[5])
@@ -188,12 +769,126 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
     )
 
 
+def _valid_ip_literal(value: str) -> str:
+    """仅接受合法 IP 字面量并归一化；非法值返回空串。"""
+    try:
+        import ipaddress
+        return str(ipaddress.ip_address((value or "").strip()))
+    except (ValueError, TypeError):
+        return ""
+
+
+def _cred_trusted_proxies() -> list:
+    """受信反代网段（env `TRUSTED_PROXY_IPS`，逗号分隔 IP/CIDR，默认仅回环）。
+
+    与账号体系 `mgmt.routes.grape_auth._get_client_ip`（D46 P2-1）**同一个 env 名**，
+    运维配一处即对两处生效；本函数多支持 CIDR（反代集群网段），非法项静默忽略（env
+    写错不至于让整条认证链路 500）。**本域内它是唯一信任来源**：`_client_ip`（展示/
+    指标分桶）与 `_auth_failure_key`（#4347 限流/封禁键）都只认这里，避免两处对 XFF
+    的信任口径分叉。
+
+    - 未设置该 env → 默认 `127.0.0.0/8,::1`：覆盖 `deploy/nginx-grape*.conf` 的
+      「同机 nginx 反代」形态（peer 是回环），开箱即为真实客户端 IP；
+    - 显式设为空串 → 一律不采信 XFF（只认 TCP 对端），用于「无受信反代」的暴露部署。
+    """
+    try:
+        import ipaddress
+        _nets = []
+        for _item in (os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.0/8,::1")
+                      or "").split(","):
+            _s = _item.strip()
+            if not _s:
+                continue
+            try:
+                _nets.append(ipaddress.ip_network(_s, strict=False))
+            except (ValueError, TypeError):
+                continue
+        return _nets
+    except Exception as _pe:
+        log.debug(f"trusted proxy list skipped: {_pe}")
+        return []
+
+
+def _is_trusted_proxy(ip: str, nets: list) -> bool:
+    """`ip` 是否落在受信反代网段内（非法字面量一律视为不可信）。"""
+    try:
+        import ipaddress
+        _a = ipaddress.ip_address(ip)
+    except (ValueError, TypeError):
+        return False
+    return any(_a in _n for _n in nets)
+
+
 def _client_ip(request: Request) -> str:
-    """解析来源 IP（经 nginx 反代优先 X-Forwarded-For；仅展示用，不入唯一键，见 multi-runtime-instance-design §3.2）。"""
-    xff = request.headers.get("X-Forwarded-For", "")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else ""
+    """解析来源 IP（XFF 仅在直连 peer 是受信反代时采信，防伪造轮换 ip_bucket）。
+
+    第四轮复审 Minor 修前：无条件信任客户端自带的 XFF 首段 → 任何请求只要自带
+    `X-Forwarded-For` 就能自由轮换 `ip_bucket`（配随机 `rta_` token 连 `hash_bucket`
+    一起换），是上一轮指标组合基数增长的实际放大器。现在：
+      1. 直连 peer 必须在 `TRUSTED_PROXY_IPS`（默认回环）内，否则整段 XFF 丢弃，
+         直接返回 peer —— 公网直连无法伪造来源；
+      2. 采信时从**右往左**逐跳跳过受信反代，取第一个非受信 hop 作为客户端：本仓
+         `deploy/nginx-grape*.conf` 已改为覆盖式 `X-Forwarded-For $remote_addr`（#4347），
+         但外部/前置反代仍可能是「追加」语义（`$proxy_add_x_forwarded_for`），最左段
+         可被客户端伪造，取首段等于把信任交回给攻击者；
+      3. 非法字面量/缺失一律回落 peer（peer 也非法则 unknown）。
+    聚合与指标均已按网段/固定桶归一，不以原始 XFF 文本作为高基数标签
+    （见 multi-runtime-instance-design §3.2）。
+    """
+    _peer = _valid_ip_literal(request.client.host if request.client else "")
+    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
+    if not _peer:
+        return "unknown"
+    if not xff:
+        return _peer
+    _nets = _cred_trusted_proxies()
+    if not _nets or not _is_trusted_proxy(_peer, _nets):
+        return _peer
+    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
+    for _hop in reversed(_hops):
+        if not _is_trusted_proxy(_hop, _nets):
+            return _hop
+    return _peer
+
+
+def _auth_failure_key(request: Request) -> str:
+    """鉴权失败预算/封禁唯一键：默认 TCP 对端；仅可信代理才采信 X-Forwarded-For。
+
+    客户端可自带/轮换 `X-Forwarded-For`，直接采信会让攻击者绕过计数或伪造他人
+    IP 触发封禁（复用 `grape_auth._get_client_ip` 的 P2-1 范式）。与 `_client_ip`
+    **共用同一套信任判定**（`_cred_trusted_proxies`，支持 IP/CIDR，从右往左跳过受信
+    反代后取第一个非受信 hop），避免两处对 XFF 的信任口径分叉：限流键采信伪造段即
+    等于把「换 IP 绕预算 / 伪造受害方 IP 触发封禁」重新打开。
+
+    peer 非 IP 字面量（TestClient 的 `testclient`）原样作为键——保持就地形态的预算
+    计数稳定；空 peer 返回空串（预算侧按 ip=unknown 只留痕、不计数）。
+    """
+    peer = request.client.host if request.client else ""
+    if not peer:
+        return ""
+    _peer = _valid_ip_literal(peer)
+    if not _peer:
+        return peer
+    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
+    _nets = _cred_trusted_proxies()
+    if not xff or not _nets or not _is_trusted_proxy(_peer, _nets):
+        return _peer
+    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
+    for _hop in reversed(_hops):
+        if not _is_trusted_proxy(_hop, _nets):
+            return _hop
+    return _peer
+
+
+# ===== Issue #4347：鉴权失败统一出口（IP 失败预算 + 按 IP 聚合日志）=====
+def _auth_throttled_exc(retry_after: int) -> HTTPException:
+    """429（带 Retry-After 头）：分钟失败预算超限，或小时累计超限进入的短期封禁期内。"""
+    return HTTPException(
+        status_code=429,
+        detail={"code": 429,
+                "message": "too many runtime auth failures from this address, retry later",
+                "retry_after": retry_after},
+        headers={"Retry-After": str(retry_after)})
 
 
 class RuntimeRegBody(BaseModel):
@@ -216,15 +911,37 @@ class LogLineBody(BaseModel):
 
 
 class HeartbeatBody(BaseModel):
+    """心跳 body。
+
+    Issue（心跳双写覆盖指标）：worker 有两个心跳循环——完整心跳带 metrics，
+    `_presence_heartbeat_loop` 的最小在线态心跳**不带**。旧模型把缺省值定为 0.0 并
+    无条件 UPDATE，于是最小心跳每 15~20s 就把真实 cpu/mem/disk 刷成 0，看板来回跳
+    「有数据 → 全 0」。现在缺省为 None，服务端只更新**真的上报了**的列。
+    """
+
     runtime_ids: list[int] = []
-    cpu_percent: float = 0.0
-    memory_percent: float = 0.0
-    disk_percent: float = 0.0
-    tmp_percent: float = 0.0
-    bandwidth_percent: float = 0.0
-    bandwidth_mbps: float = 0.0
-    load_avg: str = ""
+    cpu_percent: float | None = None
+    memory_percent: float | None = None
+    disk_percent: float | None = None
+    # Issue #4374：节点级磁盘容量（可用/总量/inode）。整数绝对值，缺省 None =
+    # 本次心跳未上报（旧 worker / 最小在线态心跳），服务端不得覆盖已有真实值。
+    disk_avail_bytes: int | None = None
+    disk_total_bytes: int | None = None
+    disk_inode_avail: int | None = None
+    disk_inode_total: int | None = None
+    tmp_percent: float | None = None
+    bandwidth_percent: float | None = None
+    bandwidth_mbps: float | None = None
+    load_avg: str | None = None
     spec: str = ""
+    acp_state_db_bytes: float = 0.0
+    acp_state_db_cleanup_counts: str = ""
+    acp_state_db_bytes_freed_total: float = 0.0
+    acp_resume_skipped_total: int = 0
+    # Issue #4445：缺省 None = 本次心跳没上报（最小在线态心跳不携带指标），不覆盖旧值；
+    # 默认 0 会被每 15~20s 的最小心跳刷掉 janitor 累计量（同 cpu/mem 的「全 0 抖动」根因）。
+    tmp_janitor_removed_items_total: int | None = None
+    tmp_janitor_removed_bytes_total: float | None = None
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}  # {engine_name: {status, latency, last_probe, error}}
 
@@ -424,9 +1141,32 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             # 不在此列（向后兼容——旧包误报 True 需 worker 升级后才被此层拦截）。
             _inst_raw = rt.get("installed")
             if _inst_raw is not None and str(_inst_raw).strip().lower() in ("false", "0"):
-                c.execute("UPDATE agent_runtimes SET installed=0 "
-                          "WHERE credential_id=? AND lower(name)=?",
-                          (credential_id, name))
+                # Issue #3928 根因修复：旧实现只写 installed=0 就 continue，既不改
+                # healthy 也不记录后端能力，CLI 被移除后的存量行一直 healthy=1 继续认领
+                #（17641 codearts-cred0 缺 CLI 的注册侧成因）。现在同步标记不可用并熔断。
+                _cap0 = rt.get("backend_capability") if isinstance(rt.get("backend_capability"), dict) else {}
+                _cap0_status = str(_cap0.get("status") or "unavailable").strip().lower()
+                _cap0_reason = str(_cap0.get("reason") or "backend CLI not found / engine not installed")
+                _cap0_checked = str(_cap0.get("checked_at") or datetime.now(timezone.utc).isoformat())
+                _row0 = c.execute(
+                    "SELECT id FROM agent_runtimes WHERE credential_id=? AND lower(name)=? "
+                    "ORDER BY id DESC LIMIT 1", (credential_id, name)).fetchone()
+                if _row0:
+                    _rid0 = _row0[0]
+                    try:
+                        from src.domains.runtime.engine import backend_health as _bh_reg
+                        _bh_reg.observe_capability(c, _rid0, _cap0_status,
+                                                   _cap0_reason, _cap0_checked)
+                    except Exception as _bhe:
+                        log.warning(f"register: capability observe failed for runtime={_rid0}: {_bhe}")
+                    c.execute("UPDATE agent_runtimes SET installed=0, healthy=0, "
+                              "backend_status=?, backend_reason=?, backend_checked_at=? "
+                              "WHERE id=?", (_cap0_status, _cap0_reason, _cap0_checked, _rid0))
+                else:
+                    # 无存量行 = 从未成功注册过，不可能被认领；不告警避免每轮注册刷屏。
+                    log.debug(
+                        f"register: engine {name} not installed/unavailable "
+                        f"(credential={credential_id}); no runtime row to mark")
                 continue
             _ls_json = skills_by_name.get(name, "[]")
             # Issue #646：engine_uid 优先查找（UUIDv5 稳定键，表重建 uid 不漂移）；
@@ -594,6 +1334,26 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
                 rid = c.lastrowid
                 _row_desired_json = "[]"
+            # Issue #3928：注册上报的后端能力落库（available 清熔断；unavailable
+            # 立即 healthy=0 + 熔断；degraded 仅挡认领，保留 #1982 healthy 语义）。
+            try:
+                _cap = rt.get("backend_capability")
+                if isinstance(_cap, dict) and _cap.get("status"):
+                    from src.domains.runtime.engine import backend_health as _bh_reg2
+                    _bh_reg2.observe_capability(
+                        c, rid, str(_cap.get("status")), str(_cap.get("reason") or ""),
+                        str(_cap.get("checked_at") or ""))
+            except Exception as _cap_e:
+                log.warning(f"register: backend capability apply failed for {name}: {_cap_e}")
+            # Issue #4346：LLM provider 注册/启用期校验——worker 上报的 provider 状态
+            # 落库；明确缺失 → llm_provider_ok=0 + healthy=0（存量行不进调度池，
+            # 派发链路不再产生 `No LLM provider configured` 500）。
+            try:
+                from src.domains.runtime.engine import provider_check as _pc_reg
+                _pc_reg.apply_registration_state(
+                    c, rid, name, rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None)
+            except Exception as _pc_e:
+                log.warning(f"register: llm provider check failed for {name}: {_pc_e}")
             # Issue #1011：锚快照持久化（engine_type/provider_id/template_id/
             # provider_uid/template_uid 五列，001 迁移加列）——派生源修正后
             # 存量行可离线重算（002 重派派生迁移消费）；未迁移旧库缺列时降级跳过。
@@ -605,27 +1365,37 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                      _anchor[3] or "", _anchor[4] or "", rid))
             except Exception:
                 pass
-            # 自动写入默认 "all" 标签——新引擎默认可认领任意角色任务。
-            # 若已有 capabilities 行则跳过（用户手动配置过标签的不覆盖）。
-            # tags_user_set=1 时也跳过（用户已手动清空/设过标签，心跳不再自动补 'all'）
-            c.execute("SELECT tags_user_set FROM agent_runtimes WHERE id=?", (rid,))
+            # Issue #3396 A8b：声明即收窄——worker 上报的 role_tags 播种为角色能力行，
+            # 特殊场景机器（如 only-sre）升级后仍只认领声明角色；
+            # 未声明维持存量口径：自动补 'all'（任意角色可认领）；
+            # tags_user_set=1 或已有非 all 角色行 → 不覆盖。
+            c.execute("SELECT ifnull(tags_user_set,0), ifnull(role_tags,'') FROM agent_runtimes WHERE id=?", (rid,))
             _ts_row = c.fetchone()
             _user_set = (_ts_row[0] if _ts_row else 0) or 0
-            c.execute("SELECT 1 FROM engine_capabilities WHERE runtime_id=? LIMIT 1", (rid,))
-            if not c.fetchone() and not _user_set:
-                from datetime import datetime as _dt, timezone as _tz
-                _now_ec = _dt.now(_tz.utc).isoformat()
-                c.execute(
-                    "INSERT INTO engine_capabilities (runtime_id, tag, max_concurrent, priority, enabled, created_at, updated_at) "
-                    "VALUES (?, 'all', 1, 50, 1, ?, ?)",
-                    (rid, _now_ec, _now_ec))
-                # Issue #646：默认标签行同步 engine_uid（引用切换，孤儿防护）
+            _declared_src = _role_tags_json or ((_ts_row[1] if _ts_row else "") or "")
+            _declared: list = []
+            try:
+                _parsed = json.loads(_declared_src) if _declared_src else []
+                if isinstance(_parsed, list):
+                    _declared = [str(t).strip().lower() for t in _parsed if str(t).strip()]
+            except Exception:
+                _declared = []
+            _seeded = seed_role_caps_from_declared(c, rid, _declared, _user_set)
+            # Issue #3396 后续：补齐判定只看角色行（旧口径用「任意一行」→ 派生行会
+            # 永久挡住补 all）。声明非法/为空 → 补 all；UI 手工清空（user_set）→ 不动。
+            if not _seeded:
                 try:
-                    c.execute(
-                        "UPDATE engine_capabilities SET engine_uid=? WHERE runtime_id=? AND (engine_uid IS NULL OR engine_uid='')",
-                        (_engine_uid, rid))
-                except Exception:
-                    pass
+                    from src.domains.runtime.engine.role_caps import ensure_role_caps as _ensure_rc
+                    _ensure_rc(c, rid, declared=_declared, user_set=_user_set, source="register")
+                except Exception as _erc:
+                    log.warning(f"runtime_register: role caps ensure failed rid={rid}: {_erc}")
+            # Issue #646：标签行同步 engine_uid（引用切换，孤儿防护）
+            try:
+                c.execute(
+                    "UPDATE engine_capabilities SET engine_uid=? WHERE runtime_id=? AND (engine_uid IS NULL OR engine_uid='')",
+                    (_engine_uid, rid))
+            except Exception:
+                pass
             # capabilities 写入后同步 agent_tags 派生缓存（注册路径原先漏了这一步，
             # 导致新机器 agent_tags 为空、前端按 tags 过滤时被漏掉——sre-personal-machine 修复）
             from src.domains.mgmt.routes.settings import _sync_agent_tags
@@ -716,13 +1486,54 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     client_ip = _client_ip(request)
     cancelled_tasks = []
     with _runtime_cursor() as c:
+        # 只更新本次真的上报了的指标列：worker 的「最小在线态心跳」只保 last_seen，
+        # 不带 metrics；旧实现无条件写 0.0，会把它之前完整心跳采到的真实值抹成 0
+        # （看板几秒内「有数据 → 全 0 → 有数据」来回跳的根因）。
+        _set = ["last_seen_at=?", "last_ip=?"]
+        _vals: list = [now, client_ip]
+        _disk_reported = False
+        for _col, _val in (("cpu_percent", body.cpu_percent),
+                           ("memory_percent", body.memory_percent),
+                           ("disk_percent", body.disk_percent),
+                           ("disk_avail_bytes", body.disk_avail_bytes),
+                           ("disk_total_bytes", body.disk_total_bytes),
+                           ("disk_inode_avail", body.disk_inode_avail),
+                           ("disk_inode_total", body.disk_inode_total),
+                           ("tmp_percent", body.tmp_percent),
+                           ("bandwidth_percent", body.bandwidth_percent),
+                           ("bandwidth_mbps", body.bandwidth_mbps),
+                           ("load_avg", body.load_avg)):
+            if _val is not None:
+                _set.append(f"{_col}=?")
+                _vals.append(_val)
+                if _col.startswith("disk_"):
+                    _disk_reported = True
+        # 上报时间由服务端落库（worker 时钟不可信）；陈旧判定用它与 now 比较。
+        if _disk_reported:
+            _set.append("disk_reported_at=?")
+            _vals.append(now)
         # spec 为空时不覆盖（兼容旧版 worker 不上报 spec）
         if body.spec:
-            c.execute("UPDATE runtime_credentials SET last_seen_at=?, last_ip=?, cpu_percent=?, memory_percent=?, disk_percent=?, tmp_percent=?, bandwidth_percent=?, bandwidth_mbps=?, load_avg=?, spec=? WHERE id=?",
-                      (now, client_ip, body.cpu_percent, body.memory_percent, body.disk_percent, body.tmp_percent, body.bandwidth_percent, body.bandwidth_mbps, body.load_avg, body.spec, credential_id))
-        else:
-            c.execute("UPDATE runtime_credentials SET last_seen_at=?, last_ip=?, cpu_percent=?, memory_percent=?, disk_percent=?, tmp_percent=?, bandwidth_percent=?, bandwidth_mbps=?, load_avg=? WHERE id=?",
-                      (now, client_ip, body.cpu_percent, body.memory_percent, body.disk_percent, body.tmp_percent, body.bandwidth_percent, body.bandwidth_mbps, body.load_avg, credential_id))
+            _set.append("spec=?")
+            _vals.append(body.spec)
+        # ACP 状态库指标（本分支特性，迁移见 runtime/migrations/acp_state_db_metrics_columns.py）：
+        # 模型字段恒有默认值，随心跳一并写回；基线侧的动态 SET 构造未覆盖这四列。
+        for _acp_col, _acp_val in (("acp_state_db_bytes", body.acp_state_db_bytes),
+                                   ("acp_state_db_cleanup_counts", body.acp_state_db_cleanup_counts),
+                                   ("acp_state_db_bytes_freed_total", body.acp_state_db_bytes_freed_total),
+                                   ("acp_resume_skipped_total", body.acp_resume_skipped_total)):
+            _set.append(f"{_acp_col}=?")
+            _vals.append(_acp_val)
+        # Issue #4445：janitor 累计量只在本次心跳真的携带时写，避免最小在线态心跳清零。
+        for _jan_col, _jan_val in (("tmp_janitor_removed_items_total",
+                                    body.tmp_janitor_removed_items_total),
+                                   ("tmp_janitor_removed_bytes_total",
+                                    body.tmp_janitor_removed_bytes_total)):
+            if _jan_val is not None:
+                _set.append(f"{_jan_col}=?")
+                _vals.append(_jan_val)
+        c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
+                  _vals + [credential_id])
         if body.runtime_ids:
             ph = ",".join("?" for _ in body.runtime_ids)
             c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? WHERE id IN ({ph}) AND credential_id=?",
@@ -754,6 +1565,22 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             (_pstatus, _platency, _plast, _perror, _pname, credential_id)
                         )
                         continue
+                    # Issue #3928：新观测落后端能力态（缺 CLI 立即 healthy=0 + 熔断；
+                    # ok 清熔断；degraded 只挡认领不碰 #1982 healthy 阈值）。
+                    if _prid:
+                        try:
+                            _cap_status = str(_pdata.get("backend_status") or "").strip().lower()
+                            _cap_reason = str(_pdata.get("backend_reason") or _perror or "")
+                            if not _cap_status:
+                                from src.domains.runtime.engine.backend_capability import (
+                                    status_from_probe as _status_from_probe)
+                                _cap_status = _status_from_probe(_pname, _pstatus, _perror)
+                            if _cap_status:
+                                from src.domains.runtime.engine import backend_health as _bh_hb
+                                _bh_hb.observe_capability(c, _prid, _cap_status, _cap_reason, _plast)
+                        except Exception as _cap_e:
+                            log.warning(f"runtime heartbeat capability observe failed "
+                                        f"(runtime={_prid}): {_cap_e}")
                     # 新观测（last_probe 不同 / 旧 Worker 无 last_probe 回退 now 每次不同）：
                     # probe_status 联动 healthy：ok→升级（纠正 --version 误判），fail→降级（实际不能干活）
                     # skip/pending/refused 不动 healthy，保留 --version 的结果
@@ -873,7 +1700,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags as _sdat_hb
                 for _rid in body.runtime_ids:
                     _hb_row = c.execute(
-                        "SELECT r.name, r.scene_tags, r.engine_uid, COALESCE(rc.scope,'global'), r.runtime_info "
+                        "SELECT r.name, r.scene_tags, r.engine_uid, COALESCE(rc.scope,'global'), r.runtime_info, "
+                        "ifnull(r.role_tags,''), ifnull(r.tags_user_set,0) "
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.id=? AND r.credential_id=?", (_rid, credential_id)).fetchone()
                     if _hb_row:
@@ -882,6 +1710,32 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             _et_hb = (json.loads(_hb_row[4] or "{}").get("engine_type") or "")
                         except Exception:
                             _et_hb = ""
+                        # Issue #3396 后续：心跳兜底改成「角色行为空就补」——
+                        # 有声明按声明（A8b 声明即收窄），无声明补 all。
+                        # 2026-11-24：不再用 tags_user_set 做闸门——清空已被前端+接口双层
+                        # 禁止（EMPTY_ROLE_TAGS），`user_set=1 且零角色行`只剩历史遗留，
+                        # 闸门会让它永久 fail-closed；是否覆盖由两步原语内部判定
+                        # （seed 见 user_set 即返回空，ensure 只在 has_role_rows 为假时补）。
+                        # 顺序：先补角色行，再刷新派生标签快照，否则快照不含新行，
+                        # `GET /runtimes/{id}/tags` 会滞后到下一跳（QA 复审 Info）。
+                        _user_set_hb = _hb_row[6] or 0
+                        try:
+                            _p_decl = json.loads(_hb_row[5] or "[]")
+                            if not isinstance(_p_decl, list):
+                                _p_decl = []
+                        except Exception:
+                            _p_decl = []
+                        try:
+                            # 两步：①声明即收窄（只有自动 all 时改写为声明集合）；
+                            # ②角色行为空才补（有声明按声明，无声明补 all）。
+                            _seeded = (seed_role_caps_from_declared(c, _rid, _p_decl, _user_set_hb)
+                                       if _p_decl else [])
+                            if not _seeded:
+                                from src.domains.runtime.engine.role_caps import ensure_role_caps as _ensure_rc_hb
+                                _ensure_rc_hb(c, _rid, declared=_p_decl, user_set=_user_set_hb,
+                                              source="heartbeat")
+                        except Exception as _sde:
+                            log.warning(f"heartbeat role caps ensure failed (runtime={_rid}): {_sde}")
                         # [云引擎标签修复] engine: 维度按 engine_type 派生（云四段名不入标签）
                         _sdat_hb(c, _rid, _hb_row[0], _hb_row[3], _hb_row[1], engine_uid=_hb_row[2] or "",
                                  engine_type=_et_hb)
@@ -1011,6 +1865,9 @@ class RuntimeClaimBody(BaseModel):
     # 原子校验目标任务身份，未命中返回无任务，绝不回退 FIFO。
     expected_task_id: str = ""
     expected_event_seq: int = 0
+    # Issue #4360：允许接管当前 stage 的 queued 节点（占位 task）。
+    # 默认 false：placeholder 对 claim_by_tag 不可见，行为与现状一致。
+    allow_queue: bool = False
 
     @model_validator(mode="after")
     def _expected_pair(self):
@@ -1400,6 +2257,7 @@ def _claim_by_tag_impl(runtime_id: int, tag: str,
         tag, runtime_id,
         expected_task_id=(body.expected_task_id or None) if body else None,
         expected_event_seq=(body.expected_event_seq or None) if body else None,
+        allow_queue=bool(body.allow_queue) if body else False,
     )
     # 检查是否有 pending skill scan 指令（与 claim 端点一致）
     scan_request = False
@@ -1556,6 +2414,22 @@ class ProgressBodyV2(ProgressBody):
     engine_uid: str = ""
 
 
+def _lookup_fallback_runtime_id(fallback_runtime_id: int, credential_id: int) -> int:
+    """并存期兜底查询：body.runtime_id 属本凭据则返回该行 id，否则 0（不抛）。
+
+    Issue #4349 从 `_resolve_runtime_by_uid` 的内联查询抽出（uid 命中路径保持
+    单次查询不变，stale/空 uid 路径才查兜底），供 stale 报告的回退行关联复用。
+    """
+    if not fallback_runtime_id:
+        return 0
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT id FROM agent_runtimes WHERE id=? AND credential_id=? LIMIT 1",
+            (fallback_runtime_id, credential_id)).fetchone()
+    return row[0] if row else 0
+
+
 def _resolve_runtime_by_uid(engine_uid: str, fallback_runtime_id: int,
                             credential_id: int) -> int:
     """v2 寻址解析：uid → runtime_id（限本 rta_ 凭据），双失效 404 UNKNOWN_ENGINE_UID。
@@ -1564,6 +2438,12 @@ def _resolve_runtime_by_uid(engine_uid: str, fallback_runtime_id: int,
     - uid 未命中（失效：引擎删除/合流重派生窗口/未迁移 NULL uid）且
       fallback_runtime_id 非 0 且命中本凭据 → 回退该行 id（并存期兜底）；
     - 双失效 → 404（fail-fast，不静默造行；message 含 NULL uid 引擎的重注册提示）。
+
+    Issue #4349（stale 刷屏治理）：uid 失效由「每请求一条 WARNING」改为
+    **一次性 ERROR + 按 (uid, credential_id) 窗口限频**（vod-dev-002 三引擎
+    1 小时曾刷 2,733 条 WARNING，占该小时 worker WARNING 36%）；每次失效
+    照常计入 grape_runtime_v2_stale_uid_total{source="resolve"} 指标，回退
+    命中时把 stale 报告关联到回退行（/runtimes 详情的 stale 标记来源）。
     """
     uid = (engine_uid or "").strip().lower()
     if uid:
@@ -1574,16 +2454,21 @@ def _resolve_runtime_by_uid(engine_uid: str, fallback_runtime_id: int,
                 (uid, credential_id)).fetchone()
         if row:
             return row[0]
-        log.warning(f"v2 resolve: engine_uid not found (stale?): uid={uid} "
-                    f"credential={credential_id} fallback_runtime_id={fallback_runtime_id}")
-    if fallback_runtime_id:
-        with db_lock:
-            c = db.cursor()
-            row = c.execute(
-                "SELECT id FROM agent_runtimes WHERE id=? AND credential_id=? LIMIT 1",
-                (fallback_runtime_id, credential_id)).fetchone()
-        if row:
-            return row[0]
+        fallback_hit = _lookup_fallback_runtime_id(fallback_runtime_id, credential_id)
+        _stale_uid.record_and_log(
+            uid, credential_id, "resolve",
+            f"v2 resolve: engine_uid not found (stale?): uid={uid} "
+            f"credential={credential_id} fallback_runtime_id={fallback_runtime_id}"
+            f"{' (fallback hit)' if fallback_hit else ' (no fallback)'}"
+            f" — rate-limited: one ERROR per {_stale_uid.log_window_s():.0f}s"
+            " per uid+credential; re-register to obtain a fresh uid",
+            runtime_ids=(fallback_hit,) if fallback_hit else ())
+        if fallback_hit:
+            return fallback_hit
+    else:
+        fallback_hit = _lookup_fallback_runtime_id(fallback_runtime_id, credential_id)
+        if fallback_hit:
+            return fallback_hit
     raise HTTPException(status_code=404, detail={
         "code": "UNKNOWN_ENGINE_UID",
         "message": f"engine_uid '{uid or '(empty)'}' not found"
@@ -1617,7 +2502,8 @@ def _claim_body_v1(body: RuntimeClaimBodyV2 | None) -> RuntimeClaimBody | None:
         supports_obs_url=body.supports_obs_url,
         prefer_fallback=body.prefer_fallback,
         expected_task_id=body.expected_task_id,
-        expected_event_seq=body.expected_event_seq)
+        expected_event_seq=body.expected_event_seq,
+        allow_queue=body.allow_queue)
 
 
 @router.post("/runtimes/uid/{engine_uid}/tasks/claim")
@@ -1722,25 +2608,36 @@ async def runtime_heartbeat_v2(body: HeartbeatBodyV2, request: Request,
         return resolved_ids, stale_uids
 
     resolved_ids, stale_uids = await asyncio.to_thread(_resolve_uids)
+    # Issue #4349（stale 刷屏治理）：stale 段由每 uid 一条 WARNING 改为
+    # 一次性 ERROR + 按 (uid, credential_id) 窗口限频；每次失效照常计入
+    # grape_runtime_v2_stale_uid_total{source="heartbeat"}，同请求携带的
+    # body.runtime_ids 尽力关联到报告（/runtimes 详情的 stale 标记来源）。
     for uid in stale_uids:
-        log.warning(f"heartbeat-v2: engine_uid not found (stale, no row created): "
-                    f"uid={uid} credential={credential_id}")
+        _stale_uid.record_and_log(
+            uid, credential_id, "heartbeat",
+            f"heartbeat-v2: engine_uid not found (stale, no row created): "
+            f"uid={uid} credential={credential_id} — rate-limited: one ERROR per "
+            f"{_stale_uid.log_window_s():.0f}s per uid+credential; re-register to "
+            "obtain a fresh uid",
+            runtime_ids=body.runtime_ids or [])
     merged = list(resolved_ids)
     for rid in (body.runtime_ids or []):
         if rid not in merged:
             merged.append(rid)
-    v1_body = HeartbeatBody(
-        runtime_ids=merged,
-        cpu_percent=body.cpu_percent,
-        memory_percent=body.memory_percent,
-        disk_percent=body.disk_percent,
-        tmp_percent=body.tmp_percent,
-        bandwidth_percent=body.bandwidth_percent,
-        bandwidth_mbps=body.bandwidth_mbps,
-        load_avg=body.load_avg,
-        spec=body.spec,
-        log_lines=body.log_lines,
-        probe_results=body.probe_results)
+    # Issue #4349（心跳丢失可观测）：stale_uids 非空且无 runtime_ids 回退 →
+    # 本次心跳的引擎状态整体丢弃（响应虽回 engine_uids_stale 计数，但此前
+    # 无指标/日志，SRE 只能靠日志行数发现）。显式计数
+    # grape_runtime_v2_heartbeat_uid_lost_total + 按凭据限频 ERROR。
+    if stale_uids and not (body.runtime_ids or []):
+        _stale_uid.record_heartbeat_lost(
+            credential_id,
+            f"heartbeat-v2: {len(stale_uids)} stale engine_uid(s) with no "
+            f"runtime_ids fallback — heartbeat lost (uids={stale_uids} "
+            f"credential={credential_id}); re-register to obtain fresh uids")
+    # 透传 v1 全部字段（含 #3773 的 acp_state_db_bytes / cleanup_counts /
+    # bytes_freed_total / resume_skipped_total）；逐字段重建会静默丢弃这些指标，
+    # 而 worker 默认 v2-first 且 200 即 return，v1 落库分支永远走不到 → /metrics 恒 0。
+    v1_body = HeartbeatBody(**{**body.model_dump(), "runtime_ids": merged})
     resp = await runtime_heartbeat(v1_body, request, credential_id)
     resp["engine_uids_resolved"] = len(resolved_ids)
     resp["engine_uids_stale"] = len(stale_uids)
@@ -2173,12 +3070,16 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
             continue
         try:
             from src.api.event_store import update_event_complete
+            from src.domains.runtime.agents.failure_info import build_failure_info
             _reason = _fail_reason_by_tid.get(tid) or (
                 "recover-orphans attempts cap reached (possible self-restart loop)")
             update_event_complete(
                 _seq, "failed", exit_code=1,
                 completed_at=datetime.now(timezone.utc).isoformat(),
-                result=f"{_reason}, 任务判死")
+                result=f"{_reason}, 任务判死",
+                failure_info=build_failure_info(
+                    error_type="AttemptsExhausted", phase="recover",
+                    message=_reason, exit_code=1))
         except Exception as e:
             log.warning(f"recover-orphans event writeback failed tid={tid}: {e}")
     if recovered or skipped_active or force_failed or skipped_young:
@@ -2209,7 +3110,8 @@ def get_task_status(task_id: str, user: dict = Depends(require_no_session_token)
         "completed_at": task.get("completed_at"),
     }
 
-def _cwd_or_derived(cwd: str, repo_key: str, agent_type: str, issue_id: str, task_id: str) -> str:
+def _cwd_or_derived(cwd: str, repo_key: str, agent_type: str, issue_id: str, task_id: str,
+                    pr_number: str = "") -> str:
     """任务工作目录：原值为空时按平台同一规则推导。
 
     `agent_tasks.cwd` 只有部分入队路径会回填；走 claim 的任务常常留空——worker 执行时
@@ -2220,7 +3122,7 @@ def _cwd_or_derived(cwd: str, repo_key: str, agent_type: str, issue_id: str, tas
         return cwd
     try:
         from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
-        return get_agent_workdir(repo_key, agent_type, issue_id or "")
+        return get_agent_workdir(repo_key, agent_type, issue_id or "", pr_number)
     except Exception as e:
         log.warning(f"cwd fallback failed (task={task_id}): {e}")
         return cwd
@@ -2254,6 +3156,20 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
     # ② 查最近 200 条消息（必须取"最新"而非"最早"，否则长任务接管时看到的
     #    是几小时前的任务开头，而不是当前进展。先按 seq DESC 取，再反转为正序阅读）
     messages = service.list_task_messages_recent(task_id, limit=200)
+    # Issue #3770（QA 审查 Optional）：env_extra 不再原样返回——信封行返回的是密文
+    # （接管重建实际已失效），明文行则把凭据直接给到 API。改走 decrypt_env_extra：
+    # 两种形态都还原为明文 JSON 串（类型不变，契约无感），顺带对存量明文行就地自愈。
+    env_extra_error = ""
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
+        _cred_id = service.runtime_credential_id(runtime_id)
+        _env_ctx, env_extra_error = decrypt_env_extra_with_status(
+            env_extra, task_id=task_id, credential_id=_cred_id)
+        env_extra = json.dumps(_env_ctx if isinstance(_env_ctx, dict) else {},
+                               ensure_ascii=False)
+    except Exception as _env_e:
+        log.warning(f"takeover_context: env_extra 解密失败，返回空对象 task={task_id}: {_env_e}")
+        env_extra = "{}"
     return {
         "task_id": task_id,
         "status": status,
@@ -2261,6 +3177,7 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
         "skill": skill or "",
         "prompt": prompt or "",
         "env_extra": env_extra or "{}",
+        "env_extra_error": env_extra_error,
         "cwd": cwd or "",
         "runtime_id": runtime_id or 0,
         "repo_key": task_repo_key or "",
@@ -2275,8 +3192,11 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+    from src.kernel.pr_scope import pr_number_from_env_extra
+    _pr_cwd = pr_number_from_env_extra(task.get("env_extra"))
     _cwd = _cwd_or_derived(task.get("cwd") or "", task.get("repo_key") or "",
-                           task.get("agent_type") or "", task.get("issue_id") or "", task_id)
+                           task.get("agent_type") or "", task.get("issue_id") or "", task_id,
+                           _pr_cwd)
     return {
         "id": task["id"],
         "status": task["status"],
@@ -2284,6 +3204,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token)
         "skill": task.get("skill") or "",
         "prompt": task.get("prompt") or "",
         "env_extra": task.get("env_extra") or "{}",
+        "env_extra_error": task.get("env_extra_error") or "",
         "cwd": _cwd,
         "repo_key": task.get("repo_key") or "",
         "issue_id": task.get("issue_id") or "",
@@ -2723,6 +3644,9 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
     - local_engines：discover_backends() 本机扫描（沙箱内通常全空）
     - remote_engines：agent_runtimes 在线引擎（按上述可见性过滤）
     - needs_worker：无任何可用引擎（本地全未装 且 可见远端零在线）时 true
+    - degraded / engines_unavailable_reason：runtime 域读失败时置 true 并给出原因码
+      （`query_failed` / `runtime_domain_unavailable`）；此时 needs_worker 语义不变，
+      由前端依据 degraded 区分「确实无引擎」与「查询失败」，不做误引导。
     """
     from src.domains.mgmt.public import get_server_base_url  # 跨域走 owner public
     from src.domains.runtime.engine.executor import discover_backends
@@ -2738,9 +3662,17 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
     # repo 匹配值：单一真源等值匹配（engine_onboarding_repo_key）——带前缀原样、
     # 裸形态查 managed_repos 定唯一前缀。不做多形态撒网 IN（跨平台同名仓库泄漏）。
     _rk = engine_onboarding_repo_key(repo or "")
+    # Issue #3857：agent_runtimes / runtime_credentials 属 runtime 域，此前用进程主库
+    # （持进程锁的 session_manager 连接）读取——三库拓扑下 mgmt 进程主库没有这两张表，必 1146；
+    # 异常被下面 except 吞成 WARNING，remote 恒空、needs_worker 恒 true（4 台主控约
+    # 216 条/小时）。改走内核唯一路由 `cursor_for("runtime")`：domain → 域连接；
+    # local → 进程主库（单库拓扑/本域进程零回归）；三库缺 DSN → DomainUnavailable
+    # （绝不静默回落 mgmt）。只读查询，无需事务提交。
+    degraded = False
+    degraded_reason = ""
     try:
-        with db_lock:
-            c = db.cursor()
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
             # 判定语义：本端点回答"该用户是否还有可用的执行引擎"——
             # global（本组织内免提示）+ 本人 user-scope + 本人名下所有 repo-scope
             # （不限当前 repo）。repo_key 用于 remote_engines 的上下文过滤（展示）。
@@ -2775,7 +3707,22 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
             else:
                 remote = [e for e in _all if e.get("scope") != "repo"]
     except Exception as e:
-        log.warning(f"engine-onboarding: query agent_runtimes failed: {e}")
+        degraded = True
+        degraded_reason = "query_failed"
+        # 路由定位字段（同 #3826/#3865 口径）：单行日志即可回答「本进程连的是哪个库」，
+        # 避免「旧进程未重启」与「仍在打 mgmt 库」两种根因在日志上同形。
+        _route = "unknown"
+        try:
+            _route = _dbreg.route_of("runtime")
+        except _dbreg.DomainUnavailable:
+            _route = "unavailable"
+            degraded_reason = "runtime_domain_unavailable"
+        except Exception as _re:  # noqa: BLE001 - 仅日志字段
+            _route = f"unknown:{type(_re).__name__}"
+        log.warning(
+            f"engine-onboarding: agent_runtimes read degraded ({degraded_reason}) — "
+            f"route={_route} target_db=runtime pid={os.getpid()} "
+            f"host={_dbreg.host_label()}: {e}")
 
     local_usable = [e["name"] for e in local if e.get("installed")]
     needs_worker = not local_usable and not _user_visible
@@ -2787,6 +3734,9 @@ def runtime_engine_onboarding(repo: str = "", user: dict = Depends(require_org_m
         "local_engines": local,
         "remote_engines": remote,
         "needs_worker": needs_worker,
+        # Issue #3857：查询失败不再与「确实无引擎」同形——前端据此抑制误引导
+        "degraded": degraded,
+        "engines_unavailable_reason": degraded_reason,
     }
 
 
@@ -2930,13 +3880,17 @@ def runtime_skills_report(runtime_id: int, body: dict, credential_id: int = Depe
 
 # ===== Engine 角色标签 =====
 
+# Issue #3396：AGENT_TAGS 在文件头部由 engine_select.KNOWN_AGENT_ROLES 别名而来
+# （值域单点常量；'all' 为折叠态不在此列，前端 RT_TAG_OPTIONS 由测试对账锁定）。
+
+
 def _apply_tag_rules(tags: list[str]) -> list[str]:
     """应用标签互斥规则。
     - 全能与其他互斥：有其他标签时去掉全能。
-    - 5 个角色全选时自动替换为全能。
-    - 允许空标签（不自动回全能）。
+    - 6 个角色全选时自动替换为全能（Issue #3396：chat 进值域，5→6）。
+    - 空标签集合被端点层拒绝（400 EMPTY_ROLE_TAGS：至少保留一个角色；A7 下空集
+      等同 fail-closed，因此不允许用户把自己锁死）。
     """
-    AGENT_TAGS = {"vod", "issue", "coding", "qa", "sre"}
     tag_set = set(tags)
     has_all = "all" in tag_set
     has_others = tag_set & AGENT_TAGS
@@ -2961,24 +3915,57 @@ def get_runtime_tags(runtime_id: int, user: dict = Depends(require_no_session_to
     return {"tags": json.loads(row[0]) if row[0] else []}
 
 
-@router.put("/runtimes/{runtime_id}/tags", operation_id="runtime_tags_set", summary="Set role tags", description="Sets an engine's role tags (mutual-exclusion applied). engine_capabilities is the single source; agent_tags is the derived cache.")
-def set_runtime_tags(runtime_id: int, body: dict, user: dict = Depends(require_no_session_token)):
+@router.put("/runtimes/{runtime_id}/tags", operation_id="runtime_tags_set", summary="Set role tags", description="Sets an engine's role tags (mutual-exclusion applied). engine_capabilities is the single source; agent_tags is the derived cache. Write permission is layered (Issue #3396, 2026-11-24): locally-attached engines (credential_id=0) accept any authenticated user; credential-backed engines accept only a platform admin, the credential owner, or an owner/admin of the credential's org; session_token is always 403. Tag values are domain-validated (400 INVALID_ROLE_TAGS) and empty tag sets are rejected (400 EMPTY_ROLE_TAGS, at least one role must remain).")
+def set_runtime_tags(runtime_id: int, body: dict, request: Request,
+                     user: dict = Depends(require_runtime_owner_or_admin)):
     """设置 engine 的角色标签。应用互斥规则后写入。
 
     以 engine_capabilities 为单一数据源，agent_tags 列为派生缓存。
     写入顺序：先写 engine_capabilities，再 sync_agent_tags 回写 agent_tags。
+    写权限（Issue #3396 A5，2026-11-24 分层裁定）：
+    - 本机直连（credential_id=0，主控机资产、与个人凭据无归属关系）→ 任意登录用户可改；
+    - 凭据引擎（credential_id≠0）→ 仅平台管理员 / 凭据 owner 本人 /
+      凭据所属 org 的 owner+admin 可改，仓库管理员与其他登录用户 403；
+    - session_token（tk_）→ 403；目标 runtime 不存在 → 404。
+    值域校验：值域外标签一律 400 INVALID_ROLE_TAGS，不写行、不改 flags
+    （此前值域外标签会先删光真实角色行再插入 bogus，引擎从此不可调度）。
+    非空校验：空标签集合一律 400 EMPTY_ROLE_TAGS，至少保留一个角色（空集在 A7 下 fail-closed）。
     """
     from datetime import datetime, timezone
     from src.domains.mgmt.public import sync_agent_tags
-    tags = _apply_tag_rules(body.get("tags") or [])
+    _raw_tags = [str(t).strip().lower() for t in (body.get("tags") or []) if str(t).strip()]
+    # QA 架构守护 A1（Critical）：开放接口必须校验角色值域。此前值域外标签会通过
+    # 「非空」守卫，先删光真实角色行、再插入 bogus 并置 tags_user_set=1 —— 引擎从此
+    # 对任何任务都不可选。值域外一律 400，且不写任何行、不改 flags。
+    _allowed = {"all"} | set(AGENT_TAGS)
+    _bad = sorted({t for t in _raw_tags if t not in _allowed})
+    if _bad:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "INVALID_ROLE_TAGS",
+            "message": f"无效的角色标签：{', '.join(_bad)}；允许的值为 all 或 {', '.join(sorted(AGENT_TAGS))}",
+        })
+    tags = _apply_tag_rules(_raw_tags)
+    if not tags:
+        # 2026-11-23 用户裁定：不允许把所有角色都取消——空角色行在 A7 下是 fail-closed，
+        # 引擎会变成任何角色都不可调度。保存直接失败并给出用户可读提示。
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "EMPTY_ROLE_TAGS",
+            "message": "至少要保留一个角色（勾选「全能」或任一角色），不能全部取消——空角色会让该引擎对任何任务都不再可选",
+        })
     now = datetime.now(timezone.utc).isoformat()
     # Issue #3350：engine_capabilities / agent_runtimes 归 runtime 域，按域取连接
     with _runtime_cursor() as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
-        # 先写 engine_capabilities：先删旧标签，再插新标签
-        c.execute("DELETE FROM engine_capabilities WHERE runtime_id=?", (runtime_id,))
+        # 先写 engine_capabilities：先删旧标签，再插新标签。
+        # Issue #3396 复审（2026-11-20）：只删「平铺角色行」，保留冒号派生行
+        # （engine:/scene:/scope: 由 sync_derived_agent_tags 维护）。此前无条件 DELETE
+        # 会把派生行一并清掉，需等下一次心跳重派生，窗口内按场景/作用域筛引擎会漏这台。
+        c.execute("DELETE FROM engine_capabilities WHERE runtime_id=? AND tag NOT LIKE '%:%'",
+                  (runtime_id,))
         for tag in tags:
             try:
                 c.execute(
@@ -2995,6 +3982,16 @@ def set_runtime_tags(runtime_id: int, body: dict, user: dict = Depends(require_n
         if not _dbreg.uses_own_dsn("runtime"):
             db.commit()
     log.info(f"Runtime tags set: rid={runtime_id} tags={tags} (engine_capabilities → agent_tags synced)")
+    # Issue #3396 F2（C3）：标签写入审计，经 mgmt public 写（runtime 域不直连 audit_logs）。
+    try:
+        from src.domains.mgmt.public import log_audit as _log_audit
+        _log_audit("engine_tag_change", operator_id=user.get("id") or 0,
+                   ip=_client_ip(request),
+                   detail={"runtime_id": runtime_id, "action": "set", "tags": list(tags),
+                           "operator": user.get("username") or "",
+                           "source": "runtime_tags_set"})
+    except Exception as _ae:
+        log.warning(f"Runtime tags audit failed: rid={runtime_id}: {_ae}")
     return {"tags": tags}
 
 
@@ -3151,6 +4148,9 @@ def _relay_target() -> str:
 
 
 _relay_warn_ts = 0.0
+# Issue #3749：启动自检只跑一次（进程内）；与请求期提示共用 _warn_relay_disabled
+# 的 10 分钟窗口，避免启动就 WARN 一次、首个请求又 WARN 一次。
+_relay_selfcheck_done = False
 
 
 def _warn_relay_disabled() -> None:
@@ -3161,25 +4161,113 @@ def _warn_relay_disabled() -> None:
         return
     _relay_warn_ts = now
     log.warning("trace relay disabled: OTLP_RELAY_TARGET 未配置，worker trace 出口返回 "
-                "503（仅影响 trace 上报，不影响业务）")
+                "503（仅影响 trace 上报，不影响业务）。该变量应为 LGTM 的 OTLP/HTTP "
+                "基址且不含 /v1/traces（如 http://<lgtm-host>:4318），在进程环境变量 "
+                "（.env / systemd EnvironmentFile）中配置后中继即启用。")
 
+
+# Issue #3699：禁用态是**配置态确定性分支**（不是事故）——给响应加确定性标记头，
+# 让访问日志分级能精确区分「中继自己拒绝的 503」与「上游 LGTM 故障透传的 5xx」。
+# 告警频次由 _warn_relay_disabled 的 10 分钟窗口统一节制（13 台 worker × 每 5s 一批，
+# 逐条告警会刷屏）。
+RELAY_DISABLED_HEADER = "X-Grape-Trace-Relay"
 
 from fastapi.responses import Response as _RelayResponse
 
 # 同名 Counter 在本文件历史上被定义过两次（第二处重复注册抛 ValueError，except 把
 # _relay_total 置 None），结果是中继一直在转发、指标却只有 HELP/TYPE 没有任何样本。
 # 只保留本处定义；创建失败要留痕，不能再静默降级。
+#
+# Issue #4000（合入 arch-weekly-11-ljt 后重新收敛）：本模块会在同一进程内被重新导入
+# （tests/conftest.py 的 sys.modules 逐用例隔离、进程内 reload），而 insight registry 由
+# 会话级夹具提前载入并跨用例存活——第二次构造同名 collector 抛 DuplicateTimeseries，
+# `_relay_total` 又被 except 吞成 None，中继打点整体静默（#3749 的五条指标用例与本单
+# 打点用例实测变红）。所以构造成功后把对象挂在 registry 上做锚点，重导入直接复用同一个
+# collector：指标连续、sample 的 label 口径不变，且全仓仍只有这一处构造。
+_RELAY_COUNTER_ANCHOR = "_grape_trace_relay_requests_total"
+
+
+def _relay_counter():
+    """取（或首次构造）中继结果 Counter —— 同一 registry 上始终只有一个实例。"""
+    from src.domains.insight import public as _obs_public
+
+    _relay_reg = _obs_public.prometheus_registry()
+    _existing = getattr(_relay_reg, _RELAY_COUNTER_ANCHOR, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter as _PC
+
+    _counter = _PC("grape_trace_relay_requests_total",
+                   "Trace relay requests forwarded to LGTM",
+                   ["status"], registry=_relay_reg)
+    # 锚点写失败只影响「重导入复用」，本次构造的 collector 仍然可用——退化为原行为，
+    # 但必须留痕（与本处「不再静默吞掉锚点失败」的收敛口径一致，不用 contextlib.suppress）。
+    try:
+        setattr(_relay_reg, _RELAY_COUNTER_ANCHOR, _counter)
+    except Exception as _anchor_e:  # noqa: BLE001
+        log.debug(f"trace relay counter anchor unavailable: "
+                  f"{type(_anchor_e).__name__}: {_anchor_e}")
+    return _counter
+
+
 _relay_total = None
 try:
-    from prometheus_client import Counter as _PC
-    from src.domains.insight import public as _obs_public
-    _relay_total = _PC("grape_trace_relay_requests_total",
-                       "Trace relay requests forwarded to LGTM",
-                       ["status"], registry=_obs_public.prometheus_registry())
+    _relay_total = _relay_counter()
 except Exception as _relay_metric_e:  # noqa: BLE001
     _relay_total = None
     log.warning(f"trace relay counter unavailable: "
                 f"{type(_relay_metric_e).__name__}: {_relay_metric_e}")
+
+
+def _relay_count(status: str) -> None:
+    """中继结果打点（未注册/异常时静默，不影响请求路径）。
+
+    Issue #3749：禁用态（未配 OTLP_RELAY_TARGET）同样按 status="503" 计数——
+    配置缺失必须能被指标与告警捕获，而不是只靠人工翻日志。
+    """
+    if _relay_total is None:
+        return
+    try:
+        _relay_total.labels(status=status).inc()
+    except Exception:
+        pass
+
+
+def trace_relay_selfcheck() -> dict:
+    """启动期一次中继自检（Issue #3749）：把「部署漏配」在启动阶段就说清楚。
+
+    - `OTLP_RELAY_TARGET` 为空 → WARNING 一次（复用 `_warn_relay_disabled` 的限频文案，
+      含变量名、503 语义与配置方式），并占用该 10 分钟窗口，请求期不再立刻重复刷；
+    - 非空 → INFO 打印生效端点 `<target>/v1/traces`（与请求路径同口径）；若变量误带了
+      `/v1/traces` 后缀 → 额外 WARNING：拼出的 `/v1/traces/v1/traces` 会被上游 404，
+      `status="404"` 不命中 503 告警，等于静默失效。
+
+    幂等：同一进程只输出一次；返回
+    `{enabled, upstream, endpoint, misconfigured}` 便于启动日志/测试断言。
+    """
+    global _relay_selfcheck_done
+    target = _relay_target()
+    endpoint = (target.rstrip("/") + "/v1/traces") if target else ""
+    misconfigured = bool(target) and target.rstrip("/").endswith("/v1/traces")
+    info = {"enabled": bool(target),
+            "upstream": target,
+            "endpoint": endpoint,
+            "misconfigured": misconfigured}
+    if _relay_selfcheck_done:
+        return info
+    _relay_selfcheck_done = True
+    if not target:
+        _warn_relay_disabled()
+    else:
+        if misconfigured:
+            log.warning(
+                "[trace-relay] selfcheck: OTLP_RELAY_TARGET must be the OTLP/HTTP "
+                "base endpoint without the /v1/traces suffix; got "
+                f"{target!r}. Forwarded URL would be {endpoint}, which the upstream "
+                "rejects (404) — status=\"404\" does not match the 503 alert, so "
+                "the relay fails silently.")
+        log.info(f"[trace-relay] selfcheck: enabled — forwarding to {endpoint}")
+    return info
 
 
 @router.post("/traces", operation_id="runtime_traces_relay",
@@ -3193,10 +4281,15 @@ async def runtime_traces_relay(request: Request,
                                credential_id: int = Depends(_require_credential)):
     target = _relay_target()
     if not target:
+        # Issue #3699：配置缺失是确定性禁用（重试无意义）。body/状态码契约不变，
+        # 只加标记头供访问日志精确降噪；补配置提示按 10 分钟限频（见 _warn_relay_disabled）。
         _warn_relay_disabled()
+        # Issue #3749：禁用态也要计入 status="503"——否则「没配」永远进不了指标/告警。
+        _relay_count("503")
         return _RelayResponse(status_code=503,
                               content='{"detail":"trace relay disabled"}',
-                              media_type="application/json")
+                              media_type="application/json",
+                              headers={RELAY_DISABLED_HEADER: "disabled"})
     # 公开端点（虽要求 runtime token）仍需限体：OTLP 批量包通常 <512KB。
     # 架构守护 Medium-1：先按 content-length 拒绝，避免超大包整块读入内存造成尖峰。
     _max_body = int(os.environ.get("GRAPE_TRACE_RELAY_MAX_BODY", str(2 * 1024 * 1024)))
@@ -3204,7 +4297,21 @@ async def runtime_traces_relay(request: Request,
         return _RelayResponse(status_code=413,
                               content='{"detail":"payload too large"}',
                               media_type="application/json")
-    body = await request.body()
+    # Issue #4000：客户端（worker OTLP exporter 经网关）在 body 读完前断开时，Starlette
+    # 抛 `ClientDisconnect`（`str()` 为空）。此前该异常落在 `try` 之外、一路冒到全局处理器，
+    # 表现为该端点 500 且 `API error (...): ` detail 为空——客户端早已断开，却把「客户端
+    # 主动中止」记成服务端故障（污染 5xx 口径，worker 出口按 5xx 重试放大）。
+    # 现在显式收口：按 OTLP/HTTP 语义返回 204（已接收、无可回执，2xx 不触发 worker 重试），
+    # INFO 记录 request_id 便于关联，并单独计数 status="client_disconnect"。
+    # 只捕获 ClientDisconnect（不 catch Exception）：上游/内部故障仍走 502/500 原路径。
+    try:
+        body = await request.body()
+    except ClientDisconnect:
+        _relay_count("client_disconnect")
+        log.info("trace relay client disconnected before body read: "
+                 f"request_id={request.scope.get('request_id') or '-'} "
+                 f"content_length={request.headers.get('content-length') or '-'}")
+        return _RelayResponse(status_code=204)
     if len(body) > _max_body:
         return _RelayResponse(status_code=413,
                               content='{"detail":"payload too large"}',
@@ -3219,19 +4326,11 @@ async def runtime_traces_relay(request: Request,
         async with httpx.AsyncClient(timeout=10) as hc:
             r = await hc.post(target.rstrip("/") + "/v1/traces",
                               content=body, headers=fwd_headers)
-        if _relay_total is not None:
-            try:
-                _relay_total.labels(status=str(r.status_code)).inc()
-            except Exception:
-                pass
+        _relay_count(str(r.status_code))
         return _RelayResponse(status_code=r.status_code, content=r.content,
                               media_type=r.headers.get("content-type", "application/x-protobuf"))
     except Exception as e:
-        if _relay_total is not None:
-            try:
-                _relay_total.labels(status="relay_unreachable").inc()
-            except Exception:
-                pass
+        _relay_count("relay_unreachable")
         log.warning(f"trace relay unreachable: {type(e).__name__}")
         return _RelayResponse(status_code=502,
                               content='{"detail":"lgtm unreachable"}',
@@ -4166,6 +5265,24 @@ class ContractGuardSignalBody(BaseModel):
     ts: float = 0
 
 
+class RuntimeTagsProbeSignalBody(BaseModel):
+    """Issue #4082：worker 标签探活失败信号（按 host/reason 计数）。
+
+    reason 取值见 `RUNTIME_TAGS_PROBE_REASONS`（id_missing/unauthorized/not_found/no_tags/other，
+    other = worker 归并的契约外失败如 HTTP 403/422）；契约外 reason 服务端按 unknown 兜底计数
+    （不丢数、不告警）；host/pid/ts 仅供服务端日志甄别（worker sink 就地补充）；runtime_id/detail 只进日志。
+    """
+    host: str = ""
+    reason: str
+    runtime_id: str = ""
+    consecutive: int = 0
+    code: str = ""
+    detail: str = ""
+    scene: str = ""
+    pid: int = 0
+    ts: float = 0
+
+
 @router.get("/platform-cards", operation_id="runtime_platform_cards")
 def runtime_platform_cards(credential_id: int = Depends(_require_credential)):
     """Issue #3632：平台卡契约端点（worker/engine 进程取卡的唯一通道）。
@@ -4211,4 +5328,35 @@ def runtime_contract_guard_signal(body: ContractGuardSignalBody,
     if body.detail:
         log.info(f"contract guard signal: outcome={outcome} host={body.host or '?'}"
                  f" detail={body.detail[:200]}")
+    return {"status": "ok"}
+
+
+@router.post("/runtime-tags-probe/signal", operation_id="runtime_tags_probe_signal")
+def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
+                              credential_id: int = Depends(_require_credential)):
+    """Issue #4082：承接 worker 标签探活失败信号 → `grape_runtime_tags_probe_failure_total`。
+
+    worker 侧（`runtime_id_guard.ProbeFailureReporter`）在连续 N 次探活失败后上报一次
+    （防每轮刷爆），服务端按 host/reason 计数，`deploy/alerts.yml` 的
+    `GrapeRuntimeTagsProbeFailing` 规则消费。承接失败只记日志不报错——告警链路故障
+    不得影响 worker 探活主链路（worker 侧另有本地 JSONL 兜底落点）。
+
+    PR #2066 审查 Optional ③：契约外 reason **不再 400**——与 `observability`
+    「未知 reason 归 `unknown` 不丢数」口径统一（旧行为下新版本 worker 新增的 reason 会被
+    HTTP 层拒绝，只剩本地 JSONL 兜底，指标直接缺数）。
+    """
+    from src.domains.insight.observability import (RUNTIME_TAGS_PROBE_REASONS,
+                                                   record_runtime_tags_probe_failure)
+    reason = (body.reason or "").strip().lower()
+    try:
+        record_runtime_tags_probe_failure(body.host, reason, body.detail)
+    except Exception as e:
+        log.warning(f"runtime tags probe signal record failed: {e}")
+    if reason not in RUNTIME_TAGS_PROBE_REASONS:
+        log.warning(f"runtime tags probe signal with reason outside the contract: "
+                    f"reason={reason or '?'} host={body.host or '?'} — counted as 'unknown'")
+    log.warning(f"runtime tags probe failure signal: host={body.host or '?'} reason={reason or '?'} "
+                f"raw_detail={(body.detail or '')[:200]} "
+                f"runtime_id={body.runtime_id or '-'} consecutive={body.consecutive} "
+                f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}

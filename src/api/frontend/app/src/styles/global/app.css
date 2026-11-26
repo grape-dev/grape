@@ -59,6 +59,9 @@
 .project-refresh-btn{display:inline-flex;align-items:center;gap:6px;padding:4px 14px;border-radius:999px;border:1px solid color-mix(in srgb,var(--a) 42%,transparent);background:transparent;color:var(--a);font-size:12px;font-weight:600;cursor:pointer;transition:background .18s,color .18s,border-color .18s;white-space:nowrap}
 .project-refresh-btn:hover:not(:disabled){border-color:var(--a);background:var(--a);color:#fff}
 .project-refresh-btn:disabled{opacity:.6;cursor:not-allowed}
+.project-hosted-filter{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--t2);cursor:pointer;user-select:none;white-space:nowrap}
+.project-hosted-filter input{accent-color:var(--a);width:14px;height:14px;cursor:pointer;margin:0}
+.project-hosted-filter:hover{color:var(--t)}
 .project-new-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 18px;border-radius:999px;border:none;background:var(--a);color:#fff;font-size:13px;font-weight:600;cursor:pointer;transition:background .18s,filter .18s;white-space:nowrap}
 .project-new-btn:hover{background:var(--ah);filter:brightness(1.06)}
 .project-new-btn:active{transform:scale(.97)}
@@ -76,10 +79,15 @@
 .project-card-status-hosted::before{content:'';width:4px;height:4px;border-radius:50%;background:#1a9c52}
 .project-card-status-none{background:var(--bg);color:var(--t3)}
 .project-card-status-none::before{content:'';width:4px;height:4px;border-radius:50%;background:var(--t3)}
+/* Issue #4241：webhook 地址漂移（托管已失效，可一键修复） */
+.project-card-status-stale{background:var(--c-warning-soft);color:color-mix(in srgb,var(--c-warning) 55%,#000)}
+.project-card-status-stale::before{content:'';width:4px;height:4px;border-radius:50%;background:var(--c-warning)}
 .project-card-actions{display:flex;align-items:center;gap:4px;flex-shrink:0;margin-left:4px}
 .project-card-btn{padding:2px 10px;border-radius:12px;font-size:11px;font-weight:500;cursor:pointer;white-space:nowrap;transition:all .2s;text-decoration:none;display:inline-flex;align-items:center;gap:3px}
 .project-card-btn-outline{background:transparent;border:1px solid color-mix(in srgb,var(--a) 42%,transparent);color:var(--a);padding:2px 10px}
 .project-card-btn-outline:hover{border-color:var(--a);background:var(--a);color:#fff}
+.project-card-btn-warn{background:var(--c-warning-soft);border:1px solid color-mix(in srgb,var(--c-warning) 50%,transparent);color:color-mix(in srgb,var(--c-warning) 55%,#000);padding:2px 10px}
+.project-card-btn-warn:hover{border-color:var(--c-warning);background:var(--c-warning);color:#fff}
 
 .project-pager{display:flex;align-items:center;justify-content:center;gap:12px;margin-top:16px;grid-column:1/-1}
 .project-pager button{width:32px;height:32px;border-radius:50%;border:1px solid var(--hairline);background:var(--c);color:var(--t2);font-size:15px;cursor:pointer;transition:all .2s;display:flex;align-items:center;justify-content:center}
@@ -218,6 +226,7 @@
 .tsk-r-ic{width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;flex-shrink:0}
 .tsk-ic-p{background:linear-gradient(135deg,#fef0e4,#fde8f0);color:var(--or);box-shadow:inset 0 0 0 1px rgba(234,90,12,.12)}
 .tsk-ic-d{background:linear-gradient(135deg,#e7f9ee,#e3edfd);color:var(--g);box-shadow:inset 0 0 0 1px rgba(28,164,76,.12)}
+.tsk-ic-f{background:linear-gradient(135deg,#fdeaea,#fde8f0);color:#dc2626;box-shadow:inset 0 0 0 1px rgba(220,38,38,.12)}
 .tsk-ic-pr{background:linear-gradient(135deg,#e3edfd,#f3e9fe);color:var(--a);box-shadow:inset 0 0 0 1px rgba(37,99,235,.12)}
 .tsk-r-main{flex:1;min-width:0}
 .tsk-r-title{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--t)}
@@ -228,6 +237,8 @@
 .tsk-tag-p b{width:5px;height:5px;border-radius:50%;background:var(--or);display:inline-block}
 .tsk-tag-d{background:rgba(28,164,76,.08);color:#1a9c52}
 .tsk-tag-d b{width:5px;height:5px;border-radius:50%;background:var(--g);display:inline-block}
+.tsk-tag-f{background:rgba(220,38,38,.08);color:#c0392b}
+.tsk-tag-f b{width:5px;height:5px;border-radius:50%;background:#dc2626;display:inline-block}
 .tsk-tag-pr{background:rgba(37,99,235,.08);color:#2563eb}
 .tsk-tag-pr b{width:5px;height:5px;border-radius:50%;background:var(--a);display:inline-block}
 .tsk-empty{text-align:center;padding:48px 20px;color:var(--t2)}
@@ -1060,14 +1071,16 @@
 }
 :root ::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,0.25); }
 
-/* 日志框（黑底）滚动条：使用亮色，避免黑底黑滚动条不可见 */
-:root #tlBody::-webkit-scrollbar { width: 6px; }
-:root #tlBody::-webkit-scrollbar-track { background: rgba(255,255,255,0.05); }
-:root #tlBody::-webkit-scrollbar-thumb {
+/* Dark log panel scrollbar: keep the thumb light; a dark thumb on a #000 background is invisible.
+   Since the Vue port this container is class="ev__tl-body" (task log modal in EventView,
+   log pane in AutopilotView) instead of id="tlBody", so the selector has to follow the class. */
+:root .ev__tl-body::-webkit-scrollbar { width: 6px; }
+:root .ev__tl-body::-webkit-scrollbar-track { background: rgba(255,255,255,0.05); }
+:root .ev__tl-body::-webkit-scrollbar-thumb {
   background: rgba(255,255,255,0.25);
   border-radius: 3px;
 }
-:root #tlBody::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.4); }
+:root .ev__tl-body::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.4); }
 
 /* ── 3. Login Screen ── */
 /* P2-10: auth-page 自包含块 — 深色认证页面 */
@@ -1538,6 +1551,12 @@
   color: #34c759 !important;
   box-shadow: inset 0 0 0 1px rgba(52,199,89,0.12) !important;
 }
+:root .tsk-ic-f,
+:root .tsk-det-ic-f {
+  background: linear-gradient(135deg, #fdeaea, #ffe4e8) !important;
+  color: #ff3b30 !important;
+  box-shadow: inset 0 0 0 1px rgba(255,59,48,0.12) !important;
+}
 :root .tsk-ic-pr,
 :root .tsk-det-ic-pr {
   background: linear-gradient(135deg, #e3edfd, #f3e9fe) !important;
@@ -1565,6 +1584,13 @@
 }
 :root .tsk-tag-d b {
   background: #34c759 !important;
+}
+:root .tsk-tag-f {
+  background: rgba(255,59,48,0.1) !important;
+  color: #c0392b !important;
+}
+:root .tsk-tag-f b {
+  background: #ff3b30 !important;
 }
 :root .tsk-tag-pr {
   background: rgba(0,113,227,0.08) !important;
@@ -2017,6 +2043,7 @@
 :root[data-theme-mode="dark"] .tg-d { background: var(--chip-bg); color: var(--t2); }
 :root[data-theme-mode="dark"] .tsk-ic-p, .tsk-det-ic-p { background: linear-gradient(135deg,rgba(234,90,12,.18),rgba(216,48,118,.16)); color: #ffb27a; box-shadow: inset 0 0 0 1px rgba(234,90,12,.14); }
 :root[data-theme-mode="dark"] .tsk-ic-d, .tsk-det-ic-d { background: linear-gradient(135deg,rgba(28,164,76,.18),rgba(49,104,224,.16)); color: #7ee0a0; box-shadow: inset 0 0 0 1px rgba(28,164,76,.14); }
+:root[data-theme-mode="dark"] .tsk-ic-f, .tsk-det-ic-f { background: linear-gradient(135deg,rgba(220,38,38,.18),rgba(216,48,118,.16)); color: #ff9b9b; box-shadow: inset 0 0 0 1px rgba(220,38,38,.14); }
 :root[data-theme-mode="dark"] .tsk-ic-pr, .tsk-det-ic-pr { background: linear-gradient(135deg,rgba(49,104,224,.18),rgba(123,60,242,.16)); color: #9dc0ff; box-shadow: inset 0 0 0 1px rgba(49,104,224,.14); }
 :root[data-theme-mode="dark"] .project-hero-welcome { background: linear-gradient(135deg,rgba(49,104,224,.09) 0%,rgba(123,60,242,.07) 45%,rgba(216,48,118,.05) 100%); box-shadow: 0 12px 32px rgba(0,0,0,.45); }
 
@@ -2038,6 +2065,7 @@
   :root[data-theme-mode="auto"] .tg-d { background: var(--chip-bg); color: var(--t2); }
   :root[data-theme-mode="auto"] .tsk-ic-p, .tsk-det-ic-p { background: linear-gradient(135deg,rgba(234,90,12,.18),rgba(216,48,118,.16)); color: #ffb27a; box-shadow: inset 0 0 0 1px rgba(234,90,12,.14); }
   :root[data-theme-mode="auto"] .tsk-ic-d, .tsk-det-ic-d { background: linear-gradient(135deg,rgba(28,164,76,.18),rgba(49,104,224,.16)); color: #7ee0a0; box-shadow: inset 0 0 0 1px rgba(28,164,76,.14); }
+  :root[data-theme-mode="auto"] .tsk-ic-f, .tsk-det-ic-f { background: linear-gradient(135deg,rgba(220,38,38,.18),rgba(216,48,118,.16)); color: #ff9b9b; box-shadow: inset 0 0 0 1px rgba(220,38,38,.14); }
   :root[data-theme-mode="auto"] .tsk-ic-pr, .tsk-det-ic-pr { background: linear-gradient(135deg,rgba(49,104,224,.18),rgba(123,60,242,.16)); color: #9dc0ff; box-shadow: inset 0 0 0 1px rgba(49,104,224,.14); }
   :root[data-theme-mode="auto"] .project-hero-welcome { background: linear-gradient(135deg,rgba(49,104,224,.09) 0%,rgba(123,60,242,.07) 45%,rgba(216,48,118,.05) 100%); box-shadow: 0 12px 32px rgba(0,0,0,.45); }
   :root[data-theme-mode="auto"] .project-card { border-color: rgba(255,255,255,0.08) !important; }

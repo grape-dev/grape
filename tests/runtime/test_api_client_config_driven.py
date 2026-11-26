@@ -1,6 +1,7 @@
 """S14/D13：VCS API 命令层配置驱动——gitee 走 VcsApiClient 零代码命令面。"""
 import io
 import json
+import urllib.error
 from unittest.mock import patch
 
 import pytest
@@ -222,6 +223,47 @@ def test_gitlab_dialect_refuses_github_style_path(gitlab_card):
         client._generic_path("/repos/account-a/demo/issues")
 
 
+def test_query_token_auth_failure_log_redacted(gitee_card, monkeypatch, caplog):
+    """query 形态（Issue #4064）：请求 URL 仍带 token，日志只留 `access_token=***`。"""
+    import src.kernel.upstream_http as _uh
+    seen = {}
+
+    def boom(req, **kw):
+        seen["url"] = req.full_url
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {},
+                                     io.BytesIO(b'{"error":"bad token"}'))
+
+    monkeypatch.setattr(_uh, "open_with_policy", boom)
+    with caplog.at_level("WARNING"):
+        VcsApiClient("gitee", "TK_SECRET_QUERY", "oschina", "grape").get_issue(5)
+    assert seen["url"].endswith("?access_token=TK_SECRET_QUERY")   # 鉴权形态不变
+    assert "access_token=TK_SECRET_QUERY" not in caplog.text
+    assert "access_token=***" in caplog.text
+
+
+@pytest.mark.parametrize("provider,token,header", [
+    ("github", "TK_SECRET_HEADER", "Authorization"),
+    ("gitlab", "TK_SECRET_PRIVATE", "PRIVATE-TOKEN"),
+])
+def test_header_token_auth_failure_log_redacted(provider, token, header, monkeypatch, caplog):
+    """header 形态（Issue #4064）：URL 不含 token，异常串回显 header 也须打码。"""
+    import src.kernel.upstream_http as _uh
+    seen = {}
+
+    def boom(req, **kw):
+        seen["headers"] = dict(req.headers or {})
+        seen["url"] = req.full_url
+        dumped = "; ".join(f"{k}: {v}" for k, v in seen["headers"].items())
+        raise ConnectionError(f"upstream refused {req.full_url} ({dumped})")
+
+    monkeypatch.setattr(_uh, "open_with_policy", boom)
+    with caplog.at_level("WARNING"):
+        VcsApiClient(provider, token, "own", "repo").get_issue(1)
+    assert token in "".join(seen["headers"].values())            # 请求本身仍带凭据
+    assert token not in caplog.text
+    assert "VcsApiClient: GET" in caplog.text
+
+
 def test_every_generic_path_call_site_declares_gitlab_form():
     """静态守卫：新增端点若忘记给 gitlab_style，这里直接红（防止再漏一个 /repos/）。"""
     import ast
@@ -237,3 +279,39 @@ def test_every_generic_path_call_site_declares_gitlab_form():
             if len(node.args) < 2 and not has_kw:
                 offenders.append(node.lineno)
     assert not offenders, f"_generic_path 调用点未声明 GitLab 形态（行号）: {offenders}"
+
+
+def test_issue_3348_get_user_hits_card_users_endpoint(gitee_card, monkeypatch):
+    """Issue #3348：BOT_USERNAME 校验走 GET /users/{username}（卡 api_base + 鉴权）。"""
+    seen = _calls(monkeypatch)
+    c = VcsApiClient("gitee", "TK", "oschina", "grape")
+    resp = c.get_user("grape bot")
+    assert "error" not in resp
+    req = seen[-1]
+    assert req.url == "https://gitee.com/api/v5/users/grape%20bot?access_token=TK"
+    assert req.method == "GET"
+
+
+def test_issue_3348_gitlab_get_user_exact_match(gitlab_card, monkeypatch):
+    """GitLab 用户查询需 username 精确匹配，避免模糊命中他人后误判有效。"""
+    client = VcsApiClient("gitlab", "tok", "grp", "repo")
+    seen = {}
+
+    def _fake_request(method, path, data=None, form=False, timeout=30):
+        seen["path"] = path
+        return [{"username": "grape_bot_extra"}, {"username": "grape_bot", "id": 7}]
+
+    monkeypatch.setattr(client, "_request", _fake_request)
+    user = client.get_user("grape_bot")
+    assert seen["path"] == "/users?username=grape_bot"
+    assert user["id"] == 7
+
+
+def test_issue_3348_gitlab_get_user_network_error_not_404(gitlab_card, monkeypatch):
+    """GitLab 网络异常应原样返回错误 dict（非 404），由调用方 fail-open。"""
+    client = VcsApiClient("gitlab", "tok", "grp", "repo")
+    monkeypatch.setattr(client, "_request",
+                        lambda *a, **kw: {"error": "connection reset"})
+    resp = client.get_user("grape_bot")
+    assert resp.get("error") == "connection reset"
+    assert resp.get("status_code") is None

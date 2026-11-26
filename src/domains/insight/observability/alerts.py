@@ -32,8 +32,9 @@ from src.domains.runtime import public as _rt_timeout
 _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
 
 # ===== 种子规则 =====
-# 7 条与 deploy/alerts.yml 一一对应（seed_source 记原名）；后 3 条是 P1-3 新增的
-# 数据缺失（kind='gap'）与突变检测（metric 以 _mutation 结尾）规则。
+# 与 deploy/alerts.yml 一一对应（seed_source 记原名）。Issue #3847 把原单条 10% 的
+# HTTP 5xx 规则拆成 warning 0.5% / critical 2% 两条（与发布门禁同阈值）。后 3 条是
+# P1-3 新增的数据缺失（kind='gap'）与突变检测（metric 以 _mutation 结尾）规则。
 # level='user'   → 用户面可见（按仓库维度）
 # level='platform' → 仅 L2/L3（DB/主机/全局引擎），用户面查询一律过滤掉
 # kind='metric'（默认）→ 走指标阈值求值；kind='gap' → 走 gap.py 的数据缺失探测
@@ -57,6 +58,18 @@ SEED_RULES: List[Dict[str, Any]] = [
         "severity": "warning", "seed_source": "GrapeTaskTimeout",
         "description": "近 10 分钟有任务因超时被强制失败（timed out after），建议预拆分长任务或上调该 skill/仓库超时配置",
     },
+    # Issue #3822 轨 C：模型配置故障告警——同一 task 24h 内 `Model not found` ≥2 次即升级，
+    # 不再按瞬时抖动沉默。与 #1985 引擎永久离线熔断（runtimes_online）区分：本条是
+    # 「引擎配置模型名与网关 /v1/models 不一致」反复命中，修法是改模型清单/默认模型，
+    # 而不是排查引擎进程。数据源：transient_retry.record_model_config_error 写入的 errors 签名。
+    {
+        "name": "task_model_config_alert", "kind": "metric", "level": "user",
+        "metric": "task_model_config_alert",
+        "comparator": "gt", "threshold": 0, "window_sec": 86400, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeModelConfigFault",
+        "description": "近 24h 有任务因「同一 task 内 Model not found ≥2 次」升级为配置故障"
+                       "（网关模型清单 vs 引擎配置模型名错位），需运维核对 /v1/models 与引擎默认模型",
+    },
     {
         "name": "task_queue_backlog", "kind": "metric", "level": "user", "metric": "task_queued",
         "comparator": "gt", "threshold": 10, "window_sec": 600, "for_sec": 600,
@@ -69,6 +82,23 @@ SEED_RULES: List[Dict[str, Any]] = [
         "comparator": "lte", "threshold": 0, "window_sec": 300, "for_sec": 600,
         "severity": "critical", "seed_source": "GrapeAllRuntimesOffline",
         "description": "全部引擎离线（平台级，L2 健康中心可见）",
+    },
+    # Issue #4374：节点根分区水位（90%/95% 两级，与 deploy/alerts.yml 同名规则对齐）。
+    # 生产两台 worker 0 字节可用 ≥24h 仍被 claim —— 平台面必须能看见并告警。
+    # 指标取「非陈旧节点中的最大已用百分比」；无数据(None) 不告警（未知≠健康，但也不造假）。
+    {
+        "name": "runtime_disk_pressure_warning", "kind": "metric", "level": "platform",
+        "metric": "runtime_disk_max_used_percent", "comparator": "gte", "threshold": 90,
+        "window_sec": 300, "for_sec": 300, "severity": "warning",
+        "seed_source": "GrapeRuntimeDiskPressureWarning",
+        "description": "有 worker 节点根分区已用超过 90%（host 见 /metrics 标签）",
+    },
+    {
+        "name": "runtime_disk_pressure_critical", "kind": "metric", "level": "platform",
+        "metric": "runtime_disk_max_used_percent", "comparator": "gte", "threshold": 95,
+        "window_sec": 300, "for_sec": 300, "severity": "critical",
+        "seed_source": "GrapeRuntimeDiskPressureCritical",
+        "description": "有 worker 节点根分区已用超过 95%，ENOSPC 失败风险高（需清理/扩容或摘流）",
     },
     {
         "name": "db_pool_usage", "kind": "metric", "level": "platform", "metric": "db_pool_usage",
@@ -84,10 +114,20 @@ SEED_RULES: List[Dict[str, Any]] = [
         "description": "MySQL 中止连接 10 分钟内新增超过 5（平台级）",
     },
     {
-        "name": "http_error_rate_5xx", "kind": "metric", "level": "platform", "metric": "http_5xx_rate",
-        "comparator": "gt", "threshold": 0.1, "window_sec": 300, "for_sec": 300,
-        "severity": "warning", "seed_source": "GrapeHTTPErrorRateHigh",
-        "description": "HTTP 5xx 占比超过 10%（平台级）",
+        "name": "http_error_rate_5xx_warning", "kind": "metric", "level": "platform",
+        "metric": "http_5xx_rate",
+        "comparator": "gt", "threshold": 0.005, "window_sec": 300, "for_sec": 300,
+        "severity": "warning", "seed_source": "GrapeHTTPErrorRateWarning",
+        "description": "HTTP 5xx 占比超过 0.5%（发布窗口可容忍上限，与 deploy/alerts.yml "
+                       "GrapeHTTPErrorRateWarning / scripts/deploy-drain.sh 同口径）",
+    },
+    {
+        "name": "http_error_rate_5xx_critical", "kind": "metric", "level": "platform",
+        "metric": "http_5xx_rate",
+        "comparator": "gt", "threshold": 0.02, "window_sec": 300, "for_sec": 120,
+        "severity": "critical", "seed_source": "GrapeHTTPErrorRateCritical",
+        "description": "HTTP 5xx 占比超过 2%（需立即回滚，与 deploy/alerts.yml "
+                       "GrapeHTTPErrorRateCritical 同口径）",
     },
     # ----- P1-3：数据缺失（"该报数却没报"）-----
     {
@@ -130,6 +170,33 @@ SEED_RULES: List[Dict[str, Any]] = [
         "description": "agent_tasks 表体积超过 2GB"
                        "（Issue #463：7 天置空大字段 + 90 天删行后应回落）",
     },
+    # Issue #3750：同仓库 webhook 验签 token 不匹配速率——被 403 丢弃的事件**不会重放**
+    # （Push Hook 丢失 → PR 关联/事件驱动会话/巡检 pipeline 漏事件），必须显式告警，
+    # 否则「多条 hook 残留旧 secret」可以长期静默丢事件。阈值 10/min + 持续 5 分钟，
+    # 与 deploy/alerts.yml 的 GrapeWebhookTokenMismatch 对齐（warning 级不阻断业务）。
+    {
+        "name": "webhook_token_mismatch_rate", "kind": "metric", "level": "user",
+        "metric": "webhook_token_mismatch",
+        "comparator": "gt", "threshold": 10, "window_sec": 60, "for_sec": 300,
+        "severity": "warning", "seed_source": "GrapeWebhookTokenMismatch",
+        "description": "同仓库 webhook token 不匹配近 60s 超 10 次并持续 5 分钟"
+                       "（多为该仓库残留旧 secret / 测试 hook 仍在发事件，事件已被 403 丢弃）",
+    },
+    # Issue #3751：同一 runtime 凭据指纹 + 同一来源 IP 连续拒绝——未注册（已下线/旧部署残留）
+    # worker 用失效 rta_ 凭据持续重试（现场 48–52 次/小时，约 70 秒一次）。凭据拒绝发生在
+    # 鉴权层、没有仓库上下文，故用**平台级 + 按 (指纹, IP) 维度**：每维一条事件，
+    # 维度键 `cred:<sha256:12>@ip:<ip>`。阈值 5 次 / 10 分钟（`grape obs alert rule threshold`
+    # 可配）：现场 48–52 次/小时 ≈ 8.0–8.7 次/10 分钟，阈值 10 会把本单要治的稳定重试排除在外；
+    # 取 5 仍对「偶发 1 次」留 5 倍余量。for_sec=0：连续拒绝本身就是「持续重试」信号，
+    # 10 分钟窗口已抑制抖动。
+    {
+        "name": "runtime_credential_rejected_repeat", "kind": "metric", "level": "platform",
+        "metric": "runtime_credential_rejected",
+        "comparator": "gt", "threshold": 5, "window_sec": 600, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeRuntimeCredentialRejectByReason",
+        "description": "同一 runtime 凭据指纹 + 同一来源 IP 在 10 分钟内被拒超过 5 次"
+                       "（未注册/残留 worker 用失效 rta_ 凭据持续重试，需定位主机并回收凭据）",
+    },
 ]
 
 _COMPARATORS = {
@@ -151,6 +218,33 @@ FAILURE_WINDOW_SEC = 300
 MUTATION_WINDOW_SEC = 1800
 #: 突变检测最小样本：两个窗口各自至少这么多终态任务才出指标（防小样本误报）
 MUTATION_MIN_SAMPLES = 3
+#: Issue #3822：模型配置故障告警窗口——与 `transient_retry.MODEL_CONFIG_ALERT_WINDOW_SEC`
+#: （24h 累计窗口）保持一致；改一处必须同步另一处。
+MODEL_CONFIG_ALERT_WINDOW_SEC = 24 * 3600
+#: Issue #3750：webhook 验签拒绝速率的统计窗口（与种子规则 window_sec 一致）。
+#: 取值 60s：mismatch 是「配置错配」的持续信号，1 分钟粒度足以区分持续错配与偶发抖动。
+WEBHOOK_REJECT_WINDOW_SEC = 60
+#: Issue #3750：拒绝仓库的「维度存在期」——比统计窗口长 15 倍。求值器只遍历本轮有指标的
+#: 仓库，若拒绝归零就摘掉维度，已 firing 的事件永远等不到 resolved（删掉旧 hook 后看不到恢复）。
+#: 存在期内指标按 60s 计数求值（0 → 条件不满足 → 正常 resolved）。
+WEBHOOK_REJECT_PRESENCE_SEC = 900
+#: Issue #3751：runtime 凭据拒绝的统计窗口（与种子规则 window_sec 一致）。
+#: 现场节奏约 70 秒一次 → 10 分钟窗口内 ~9 次；阈值 5 使稳定重试必告警，
+#: 而「偶发 1 次」仍留 5 倍余量（阈值 10 会把本单要治的场景排除在外）。
+RUNTIME_CRED_REJECT_WINDOW_SEC = 600
+#: Issue #3751：平台多维规则每轮维度上限（按计数 top-N）。`fp` 来自请求头 token、
+#: `ip` 来自 `X-Forwarded-For`，均可任意构造；不封顶会让 `obs_alert_events` 行
+#: 随维度线性增长。超限维度折叠成一条 **稳定键** `dim:folded` 事件（键里不带溢出错位数，
+#: 否则每轮 N 变化都会新建事件/重复通知）；折叠数记录在 `_folded_counts` 供通知正文展示。
+PLATFORM_DIM_LIMIT = 200
+FOLDED_DIM_KEY = "dim:folded"
+#: 最近一轮各规则折叠的维度数：`(rule_name, FOLDED_DIM_KEY) -> N`。仅服务通知正文
+#: 展示「已折叠 N 维」，不参与事件身份（事件身份只用稳定键）。
+_folded_counts: Dict[tuple, int] = {}
+#: Issue #3751：维度的「存在期」——必须 > 统计窗口。求值器只遍历本轮有指标的维度，
+#: 若拒绝一归零就把 (指纹, IP) 从集合里摘掉，已 firing 的事件永远等不到 resolved
+#: （停掉残留 worker 这个修好动作反而看不到恢复）；存在期内指标按窗口计数求值（0 → resolved）。
+RUNTIME_CRED_REJECT_PRESENCE_SEC = 1800
 
 
 def _event_source(rule: Dict[str, Any]) -> str:
@@ -191,6 +285,25 @@ def seed_rules() -> int:
     n = 0
     with db_lock:
         c = db.cursor()
+        # Issue #3847 迁移：原单条 10% 的 5xx 规则已拆成 0.5%/2% 两条。seed 只插不改，
+        # 旧库里会残留 10% 规则继续求值；仅在它仍是代码默认（threshold=0.1）时停用，
+        # 运维手工调过阈值的不动（保持「种子不覆盖用户配置」的约定）。
+        try:
+            c.execute("SELECT id, threshold FROM obs_alert_rules "
+                      "WHERE name='http_error_rate_5xx' AND enabled=1")
+            legacy = c.fetchone()
+            if legacy and abs(float(legacy[1]) - 0.1) < 1e-9:
+                c.execute(
+                    "UPDATE obs_alert_rules SET enabled=0, description=? WHERE id=? AND enabled=1",
+                    ("已弃用：Issue #3847 拆分为 http_error_rate_5xx_warning（0.5%）/"
+                     "http_error_rate_5xx_critical（2%），与 deploy/alerts.yml 对齐",
+                     legacy[0]))
+                if c.rowcount:
+                    log.warning("obs alert legacy rule http_error_rate_5xx disabled "
+                                "(split into warning 0.5% / critical 2%)")
+                    n += 1
+        except Exception as e:
+            log.warning(f"obs seed rule legacy migrate failed: {e}")
         for r in SEED_RULES:
             try:
                 c.execute("SELECT id FROM obs_alert_rules WHERE name=?", (r["name"],))
@@ -347,6 +460,8 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
     fail_cutoff = _iso(now - timedelta(seconds=FAILURE_WINDOW_SEC))
     mut0_cutoff = _iso(now - timedelta(seconds=MUTATION_WINDOW_SEC))
     mut1_cutoff = _iso(now - timedelta(seconds=2 * MUTATION_WINDOW_SEC))
+    #: Issue #3822：模型配置故障告警窗口（与 transient_retry 的 24h 累计窗口对齐）
+    model_config_cutoff = _iso(now - timedelta(seconds=MODEL_CONFIG_ALERT_WINDOW_SEC))
 
     def _row(m: Dict[str, float]) -> Dict[str, float]:
         return m
@@ -383,6 +498,38 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                                               "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                               "_mut1_tot": 0.0, "_mut1_bad": 0.0})
                 m["task_timeout"] = m.get("task_timeout", 0.0) + float(n or 0)
+            # ②c Issue #3822 轨 C：模型配置故障（同一 task 24h 内 Model not found ≥2 次已升级）
+            # 按仓库聚合。窗口独立于 5 分钟失败率窗口（24h），与 task_timeout 同口径查询
+            # （status='failed' + completed_at 下界 + 签名 LIKE），不新增扫描形态。
+            for repo_key, n in _rt_alerts.alerts_task_model_config_alert(model_config_cutoff):
+                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                              "_done": 0.0, "_bad": 0.0,
+                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["task_model_config_alert"] = m.get("task_model_config_alert", 0.0) + float(n or 0)
+            # ②d Issue #3750：webhook 验签拒绝（近 60s 按仓库计数）——按仓库维度记账，
+            # 全局计数会被正常 webhook 流量稀释导致漏报。**独立 try/except**：旧库未建表
+            # 或查询失败只丢这一项指标，绝不能连带其它七项指标一起变空。
+            #
+            # 维度存在期（PRESENCE）比统计窗口长：本求值器只遍历「本轮有指标的仓库」，
+            # 若拒绝一到 0 就把仓库从维度集合里摘掉，已 firing 的事件永远等不到 resolved
+            # ——「把旧 secret 的 hook 删掉」这个修好动作反而看不到恢复。故按 15 分钟存在期
+            # 保留维度、指标值取 60s 计数（0 = 已恢复 → 正常走 resolved 分支）。
+            try:
+                from src.domains.insight.observability import webhook_rejects as _wr
+                # 一次条件聚合同时回答「哪些仓库仍在存在期内」与「各窗口内计数」：
+                # 原实现对 15 分钟/60 秒窗口各发一条全表范围扫描，两遍读同一批行。
+                # 结果里的每个 key 都处于存在期内，value=0 即「已恢复」→ 走 resolved 分支。
+                _split = _wr.count_recent_split(c, WEBHOOK_REJECT_WINDOW_SEC,
+                                                WEBHOOK_REJECT_PRESENCE_SEC)
+                for repo_key, _n in _split.items():
+                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                                  "_done": 0.0, "_bad": 0.0,
+                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                    m["webhook_token_mismatch"] = float(_n or 0)
+            except Exception as _e:
+                log.warning(f"obs webhook reject metrics skipped: {_e}")
             # ③ 突变检测的两个相邻窗口（本窗口 / 上一窗口），同样 SQL 侧计数
             for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
                 m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
@@ -451,6 +598,15 @@ def _platform_metrics() -> Dict[str, float]:
         vals["runtimes_online"] = float(online)
     except Exception as e:
         log.warning(f"obs platform runtimes_online failed: {e}")
+
+    # Issue #4374：节点根分区最大已用百分比（非陈旧节点；无数据 = 不参与告警）
+    try:
+        from src.domains.insight.observability import node_disk as _node_disk
+        _disk_pct = _node_disk.max_used_percent()
+        if _disk_pct is not None:
+            vals["runtime_disk_max_used_percent"] = float(_disk_pct)
+    except Exception as e:
+        log.debug(f"obs platform runtime disk metrics skipped: {e}")
 
     # MySQL 状态：连接使用率 + 中止连接增量
     try:
@@ -539,6 +695,44 @@ def _platform_metrics() -> Dict[str, float]:
 
 
 # ---------------------------------------------------------------- 求值
+
+
+def _platform_dim_metrics() -> Dict[str, Dict[str, float]]:
+    """平台级「带维度展开」的指标：`{metric: {dim_key: value}}`（Issue #3751）。
+
+    现有平台指标只有单维 `global`（DB 池 / 引擎在线 / 5xx），而凭据拒绝发生在鉴权层、
+    没有仓库上下文，必须按 (凭据指纹, 来源 IP) 记账才能定位「哪个残留 worker 在重试」。
+    求值器见到本函数里存在的 metric 就展开成「每维一条事件」。
+
+    存在期（`RUNTIME_CRED_REJECT_PRESENCE_SEC`）> 统计窗口：拒绝归零后维度仍参与求值
+    （value=0 → 走 resolved 分支），否则已 firing 的事件永远等不到恢复（#3750 同坑）。
+    独立 try/except：旧库未建表或查询失败只丢这一项指标，不能连带平台其它指标一起变空。
+    """
+    global _platform_dim_metrics_ok
+    _platform_dim_metrics_ok = True
+    out: Dict[str, Dict[str, float]] = {}
+    try:
+        from src.domains.insight.observability import runtime_credential_rejects as _rr
+        from src.kernel.owner_db import db_pair
+        db, db_lock = db_pair("insight")
+        with db_lock:
+            counts = _rr.count_recent_split(db.cursor(), RUNTIME_CRED_REJECT_WINDOW_SEC,
+                                            RUNTIME_CRED_REJECT_PRESENCE_SEC)
+        if counts:
+            out["runtime_credential_rejected"] = {k: float(v) for k, v in counts.items()}
+    except Exception as e:
+        # 查询/建表失败：本轮维度集合不可信，禁止据此收口开放事件（避免误 resolved）
+        _platform_dim_metrics_ok = False
+        log.warning(f"obs runtime credential reject metrics skipped: {e}")
+    return out
+
+
+#: 上一轮 `_platform_dim_metrics()` 是否成功读取（失败时禁用「未出现维度」收口兜底）
+_platform_dim_metrics_ok = True
+#: 走「每维一条事件」的平台指标（只有这批指标才需要「维度未出现 → 收口」兜底；
+#: 无维度的平台规则与用户面规则保持原语义，开放事件的升级/复推不因指标缺失被提前收口）
+_PLATFORM_DIM_METRICS = frozenset({"runtime_credential_rejected"})
+
 
 def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
     """清理超过留存期的告警事件，返回删除行数。
@@ -659,6 +853,7 @@ def evaluate_rules() -> Dict[str, Any]:
 
     repo_m = _repo_metrics()
     plat_m = _platform_metrics()
+    plat_dims = _platform_dim_metrics()
 
     # 整轮预取"开放事件"：1 条查询替代原来的「每(规则,维度) 1 条 + 每规则 1 条策略扫描」
     # 全部启用规则（含 gap 规则）：gap 探测共用同一份缓存，两边都不再逐维度发查询
@@ -682,20 +877,48 @@ def evaluate_rules() -> Dict[str, Any]:
                 skipped += 1
                 continue
 
+            _pdims = (plat_dims.get(metric) or {}) if r.get("level") == "platform" else {}
             if r.get("level") == "platform":
-                dims = [("global", "")]
-                getter = lambda _rk, m=metric: plat_m.get(m)          # noqa: E731
+                # Issue #3751：平台级指标若带维度（如凭据拒绝 → (指纹, IP)），每维一条事件；
+                # 无维度的平台指标沿用原单维 global 语义（DB 池 / 引擎在线 / 5xx 不变）。
+                _dims_values: Dict[str, float] = dict(_pdims)
+                if len(_dims_values) > PLATFORM_DIM_LIMIT:
+                    # 维度键由请求方（token 指纹 / X-Forwarded-For）可任意构造：按计数取
+                    # top-N，超限维度折叠成一条 `dim:folded:<N>`，防止事件表随维度线性放大。
+                    _ranked = sorted(_dims_values.items(), key=lambda kv: (-float(kv[1]), kv[0]))
+                    _keep = max(1, PLATFORM_DIM_LIMIT - 1)   # 留 1 个位置给折叠事件
+                    _head = dict(_ranked[:_keep])
+                    _folded = _ranked[_keep:]
+                    _head[FOLDED_DIM_KEY] = float(sum(float(v) for _, v in _folded))
+                    _folded_counts[(name, FOLDED_DIM_KEY)] = len(_folded)
+                    log.warning(f"obs alert dims folded: rule={name} kept={_keep} "
+                                f"folded={len(_folded)}")
+                    _dims_values = _head
+                else:
+                    _folded_counts.pop((name, FOLDED_DIM_KEY), None)
+                dims = [(dk, "") for dk in _dims_values] if _dims_values else [("global", "")]
             else:
+                _dims_values = {}
                 # 用户面规则：逐个有活动的仓库求值；无活动的仓库不产生事件
                 dims = [(f"repo:{rk}", rk) for rk in repo_m.keys()]
-                getter = lambda rk, m=metric: repo_m.get(rk, {}).get(m)  # noqa: E731
 
+            _evaluated_dims: set = set()
+            _evaluated_dim_keys: set = set()
             for dim_key, repo_key in dims:
-                val = getter(repo_key)
+                if r.get("level") == "platform":
+                    val = _dims_values.get(dim_key) if _dims_values else plat_m.get(metric)
+                else:
+                    val = repo_m.get(repo_key, {}).get(metric)
                 evaluated += 1
                 key = f"{name}|{dim_key}"
+                _evaluated_dims.add(key)
+                _evaluated_dim_keys.add(dim_key)
 
                 if val is None:
+                    # Issue #3750：维度本轮没有该指标（如拒绝已滑出存在期、仓库仍因其它
+                    # 指标在集合里）→ 条件「未命中」，pending 必须一起清掉；留着会让
+                    # 恢复后的首轮直接满足 for_sec，绕过持续判定。
+                    _pending.pop(key, None)
                     skipped += 1
                     continue
 
@@ -750,6 +973,30 @@ def evaluate_rules() -> Dict[str, Any]:
                                   " last_seen_at=?, updated_at=? WHERE id=?",
                                   (now_iso, now_iso, now_iso, open_ev["id"]))
                         resolved += 1
+
+            # Issue #3750：清掉本轮维度集合之外的 `_pending`。拒绝中断超过存在期（15 分钟）
+            # 后该仓库会从 `repo_m` 里整体消失，维度不再被遍历；若 pending 仍留着陈旧的首
+            # 个命中时刻，恢复后首轮即满足 `for_sec`，绕过 300s 持续判定直接 firing。
+            _prefix = f"{name}|"
+            for _stale in [k for k in _pending
+                           if k.startswith(_prefix) and k not in _evaluated_dims]:
+                _pending.pop(_stale, None)
+
+            # Issue #3751：开放维度若本轮未再出现（滑出存在期 / 被 top-N 折叠 / 仓库消失），
+            # 已 firing 的事件不会再进 dims 求值分支，必须显式收口，否则会永久停在 firing
+            # 并被 repeat 反复提名。维度查询失败的一轮不做兜底（避免瞬时故障误 resolved）。
+            if (r.get("level") == "platform" and metric in _PLATFORM_DIM_METRICS
+                    and _platform_dim_metrics_ok):
+                for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
+                    if _odim in _evaluated_dim_keys:
+                        continue
+                    c.execute("UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
+                              " last_seen_at=?, updated_at=? WHERE id=?",
+                              (now_iso, now_iso, now_iso, _oev["id"]))
+                    resolved += 1
+                    _open_cache.pop((rule_id, _odim), None)
+                    _open_by_rule.get(rule_id, {}).pop(_odim, None)
+                    _seen_ids.add(int(_oev["id"]))
 
             # ---- 策略层（P1-1）：开放事件的「升级」与「通知时段恢复后补推」----
             try:
@@ -1079,6 +1326,15 @@ async def send_test_notification(user: Dict[str, Any]) -> Dict[str, Any]:
 def _event_text(ev: Dict[str, Any], rule: Dict[str, Any]) -> str:
     rk = ev.get("repo_key") or ""
     where = rk.split(":", 1)[1] if ":" in rk else (rk or "平台")
+    dk = str(ev.get("dim_key") or "")
+    if not rk and dk.startswith("cred:"):
+        # Issue #3751：平台多维事件（凭据指纹@来源 IP）直接给维度键——
+        # 「@ 平台」对运维没有信息量，必须能一眼看到是哪份凭据、从哪个 IP 在重试。
+        where = dk
+    elif not rk and dk == FOLDED_DIM_KEY:
+        # 超限维度折叠：键必须稳定（否则 N 每轮变化就新建事件），折叠数放到正文。
+        n = _folded_counts.get((str(ev.get("rule_name") or ""), dk))
+        where = f"{dk}（已折叠 {n} 维）" if n else dk
     desc = (rule or {}).get("description") or ""
     val = ev.get("value")
     m = str(ev.get("metric") or "")

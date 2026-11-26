@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.0a1",
-  "endpoint_count": 398,
-  "min_endpoint_count": 358,
+  "endpoint_count": 408,
+  "min_endpoint_count": 367,
   "groups": [
     "a2a",
     "agents",
@@ -10,6 +10,7 @@
     "chat",
     "dashboard",
     "devstage",
+    "engines",
     "events",
     "feedback",
     "feishu",
@@ -36,6 +37,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "issue#4092: comments list paging envelope (page/per_page/shape + total/has_more), new gitrepo_issues_comments_get, issues detail top-level state/labels; 397->398 endpoints",
-  "source_commit": "7bb717795"
+  "change_reason": "add organization repository analysis branch selection fields and branch update endpoint",
+  "source_commit": "1cf54729d"
 }

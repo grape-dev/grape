@@ -17,6 +17,15 @@ from datetime import datetime, timezone
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 
+# Issue #3733：autopilot 任务派发状态口径（常量/原因文案单一事实源，runtime 调度器由此取）
+from src.domains.mgmt.autopilot_state import (  # noqa: F401
+    AUTOPILOT_EMPTY_INSTRUCTION_REASON,
+    AUTOPILOT_STATE_BLOCKED_EMPTY_INSTRUCTION,
+    AUTOPILOT_STATE_OK,
+    dispatch_reason,
+    reason_for_state,
+)
+
 from typing import Any
 
 from src.kernel import db_registry
@@ -62,6 +71,9 @@ _TABLES: dict[str, set[str]] = {
         "host_status", "scene_recommend_config", "org_id", "host_user_id", "webhook_secret",
         "bot_token_status", "host_vcs_username", "host_step", "host_error", "host_updated_at",
         "bot_gitcode_token", "gitcode_webhook_token", "bot_github_token", "github_webhook_token",
+        # Issue #3759：仓库级 VCS 存在性熔断台账
+        "vcs_status", "vcs_missing_since", "vcs_last_error_code", "vcs_last_error_at",
+        "vcs_probe_result", "vcs_probe_at", "vcs_next_probe_at", "vcs_fail_count",
     },
     "organization": {"id", "is_personal", "org_scene_id"},
     "devops_pipeline_scene": {
@@ -86,6 +98,8 @@ _TABLES: dict[str, set[str]] = {
         "issue_number", "max_retry", "enabled", "last_run_at", "next_run_at", "created_at",
         "updated_at", "created_by", "agent_type", "instruction", "skill_name",
         "engine_runtime_ids", "custom_fields", "work_branch",
+        # Issue #3733：不可派发状态三列（状态/原因/时间，库内为跨进程权威）
+        "dispatch_state", "dispatch_state_reason", "dispatch_state_at",
     },
     "grape_accounts": {
         "id", "username", "email", "email_source", "password_hash", "nickname",
@@ -191,6 +205,70 @@ def set_repo_fields(repo_key: str, fields: dict[str, Any]) -> int:
         return int(c.rowcount or 0)
 
 
+# ---------- Issue #3759：仓库级 VCS 存在性熔断台账 ----------
+#
+# 「上游 VCS 已不存在」的孤儿仓库卡（如 huaweicloud-mate/repository-requests）
+# 没有任何承载事实的字段：每次巡检都逐 issue 打上游、逐条打 404 WARNING，
+# 永不收敛。事实源放仓库卡（managed_repos 归 mgmt 域），runtime 进程经本 lib
+# 读写；进程内只做短 TTL 缓存，重启不丢、多副本一致。
+_VCS_HEALTH_COLUMNS: tuple[str, ...] = (
+    "vcs_status",          # ''=未判定 / ok=仓库在上游存在 / vcs_missing=上游已不存在
+    "vcs_missing_since",   # 首次判定 vcs_missing 的时间（ISO8601 UTC）
+    "vcs_last_error_code", # 最近一次永久失败的上游状态码（'404'/'403'/'401'）
+    "vcs_last_error_at",   # 最近一次永久失败时间
+    "vcs_probe_result",    # 最近一次仓库级存在性探测结论：exists/missing/unknown
+    "vcs_probe_at",        # 最近一次探测时间
+    "vcs_next_probe_at",   # 退避后的下一次探测时间（熔断期间不早于此刻放行）
+    "vcs_fail_count",      # 连续永久失败计数（决定退避档位）
+)
+_VCS_HEALTH_INT_COLUMNS = {"vcs_fail_count"}
+
+
+def get_repo_vcs_health(repo_key: str) -> dict:
+    """读取仓库 VCS 存在性台账；无卡/无值返回空 dict（调用方 fail-open）。"""
+    row = fetch_one("managed_repos", list(_VCS_HEALTH_COLUMNS), "repo_key=%s", (repo_key,))
+    if not row:
+        return {}
+    return dict(zip(_VCS_HEALTH_COLUMNS, row))
+
+
+def set_repo_vcs_health(repo_key: str, fields: dict[str, Any]) -> int:
+    """更新仓库 VCS 存在性台账，返回变更行数（幂等：同值 0 行）。
+
+    只允许 `_VCS_HEALTH_COLUMNS` 内的列；仓库卡不存在时返回 0（不新建卡）。
+    拓扑：本域有自有 DSN（三库）走 lib 连接；单库/测试拓扑回退进程主库
+    （与 `fetch_rows` 同款 G-2 口径，否则 sqlite 单实例下熔断状态无处落）。
+    """
+    unknown = [k for k in fields if k not in _VCS_HEALTH_COLUMNS]
+    if unknown:
+        raise ValueError(f"column(s) {unknown} not writable through mgmt lib")
+    cols = [k for k in fields if k in _VCS_HEALTH_COLUMNS]
+    if not cols:
+        return 0
+    sets = ", ".join(f"{c}=%s" for c in cols)
+    sql = f"UPDATE managed_repos SET {sets} WHERE repo_key=%s"
+    params = tuple(fields[c] for c in cols) + (repo_key,)
+    if db_registry.uses_own_dsn("mgmt"):
+        with db_registry.cursor("mgmt") as c:
+            c.execute(sql, params)
+            return int(c.rowcount or 0)
+    from src.kernel import session_manager
+    from src.kernel.session_manager import _is_mysql_backend, db_lock
+
+    with db_lock:
+        c = session_manager.db.cursor()
+        try:
+            c.execute(sql if _is_mysql_backend() else sql.replace("%s", "?"), params)
+            changed = int(c.rowcount or 0)
+            session_manager.db.commit()
+            return changed
+        finally:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def ensure_repo_row(repo_key: str, repo_owner: str, repo_name: str, full_name: str = "") -> int:
     """幂等补录 managed_repos 最小行（已存在则不动），返回 1=新建 / 0=已存在。"""
     with db_registry.cursor("mgmt") as c:
@@ -251,6 +329,241 @@ def migrate_org_scene_type() -> None:
             c.execute(
                 f"UPDATE devops_pipeline_scene SET scene_type='org' "
                 f"WHERE {legacy} AND {prefix}")
+
+
+_LEGACY_ORG_SCENE_NODE_IDS = ("org_intake", "org_dispatch", "org_aggregate")
+_LEGACY_ORG_SCENE_SKILLS = ("org-intake-cli", "org-dispatch-cli", "org-aggregate-cli")
+
+
+def _is_legacy_org_scene_nodes(nodes) -> bool:
+    """判断节点是否仍是旧的 3 节点组织模板（只升级这一种，不碰自定义场景）。"""
+    if not isinstance(nodes, list) or len(nodes) != 3:
+        return False
+    try:
+        return (
+            tuple(str(n.get("id") or "") for n in nodes) == _LEGACY_ORG_SCENE_NODE_IDS
+            and tuple(str(n.get("skill") or "") for n in nodes) == _LEGACY_ORG_SCENE_SKILLS
+        )
+    except Exception:
+        return False
+
+
+def migrate_org_scene_vod_node() -> list[dict]:
+    """存量组织场景首部补 ``org_vod``（幂等）。
+
+    Issue #2321：4 节点组织模板新增 ``org_vod`` 后，已完成 provisioning 的组织
+    不会重跑 ``create_org_scene``。这里只升级仍等于旧 3 节点模板的场景，避免
+    覆盖用户自定义节点或 2 节点精简模板（``skip`` 含 org_intake）；旧场景名
+    ``组织任务下派 - <org>`` 只在同一守卫命中时改为固定名「组织需求下派」，
+    并同步 ``display_name`` / ``description``，避免前端仍显示旧可见名。
+
+    返回每条实际改写记录的摘要（scene_id / repo_key / 旧名→新名 / 节点数），
+    供启动迁移写审计；不含节点内容。
+    """
+    import json as _json  # noqa: PLC0415
+
+    from src.domains.mgmt.pipeline_config import (  # noqa: PLC0415
+        ORG_SCENE_DESCRIPTION,
+        ORG_SCENE_NODES,
+        _get_scene_columns,
+        fill_scene_nodes_skill_id,
+    )
+
+    cols = _get_scene_columns() or set()
+    has_display = "display_name" in cols
+    has_desc = "description" in cols
+    select_fields = ["id", "scene_id", "repo_key", "name", "nodes_json"]
+    if has_display:
+        select_fields.append("display_name")
+    if has_desc:
+        select_fields.append("description")
+    pos = {name: i for i, name in enumerate(select_fields)}
+
+    vod_node = dict(ORG_SCENE_NODES[0])
+    changes: list[dict] = []
+    touched: list[tuple[str, str]] = []
+    with _mgmt_cursor(write=True) as c:
+        rows = c.execute(
+            "SELECT " + ", ".join(select_fields) +
+            " FROM devops_pipeline_scene WHERE scene_type='org'").fetchall()
+        for row in rows:
+            scene_id = row[pos["scene_id"]]
+            repo_key = row[pos["repo_key"]]
+            name = row[pos["name"]]
+            try:
+                nodes = _json.loads(row[pos["nodes_json"]] or "[]")
+            except Exception:
+                continue
+            if not isinstance(nodes, list) or not _is_legacy_org_scene_nodes(nodes):
+                continue
+            old_name = str(name or "")
+            old_len = len(nodes)
+            nodes = fill_scene_nodes_skill_id(
+                [dict(vod_node)] + nodes, repo_key=str(repo_key or ""))
+            new_name = ("组织需求下派" if old_name.startswith("组织任务下派")
+                        else old_name)
+            old_display = (str(row[pos["display_name"]] or "") if has_display
+                           else old_name) or old_name
+            new_display = ("组织需求下派" if old_display.startswith("组织任务下派")
+                           else old_display)
+            old_desc = (str(row[pos["description"]] or "") if has_desc else "")
+            new_desc = (ORG_SCENE_DESCRIPTION
+                        if old_desc in ("", "组织需求接收、任务下派与结果聚合")
+                        else old_desc)
+            set_parts = ["name=?", "nodes_json=?", "updated_at=datetime('now')"]
+            values: list = [new_name, _json.dumps(nodes, ensure_ascii=False)]
+            if has_display:
+                set_parts.append("display_name=?")
+                values.append(new_display)
+            if has_desc:
+                set_parts.append("description=?")
+                values.append(new_desc)
+            c.execute(
+                "UPDATE devops_pipeline_scene SET " + ", ".join(set_parts) +
+                " WHERE id=?", tuple(values + [row[pos["id"]]]),
+            )
+            changes.append({
+                "scene_id": str(scene_id or ""),
+                "repo_key": str(repo_key or ""),
+                "old_name": old_name,
+                "new_name": new_name,
+                "old_display_name": old_display,
+                "new_display_name": new_display,
+                "nodes_before": old_len,
+                "nodes_after": len(nodes),
+            })
+            touched.append((str(scene_id or ""), str(repo_key or "")))
+    if touched:
+        try:
+            from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: PLC0415
+            for scene_id, repo_key in touched:
+                invalidate_scene_cache(scene_id, repo_key)
+        except Exception:
+            pass
+    return changes
+
+
+def normalize_org_scene_node_names() -> int:
+    """把存量组织场景节点的中文名归一为 agent tag（vod/issue/coding/qa）。
+
+    只改 ``scene_type='org'`` 的节点 ``name``；节点 id/tag/skill 与其他字段不动，
+    避免前端场景卡片/流水线链路继续显示“组织需求分析、组织需求接收…”这类长中文名。
+    幂等：已是 tag 的行零写入。返回实际更新的场景数。
+    """
+    import json as _json  # noqa: PLC0415
+
+    name_by_id = {
+        "org_vod": "vod",
+        "org_intake": "issue",
+        "org_dispatch": "coding",
+        "org_aggregate": "qa",
+    }
+    changed = 0
+    with _mgmt_cursor(write=True) as c:
+        rows = c.execute(
+            "SELECT id, nodes_json FROM devops_pipeline_scene WHERE scene_type='org'"
+        ).fetchall()
+        for row in rows:
+            try:
+                nodes = _json.loads(row[1] or "[]")
+            except Exception:
+                continue
+            if not isinstance(nodes, list):
+                continue
+            touched = False
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                tag = name_by_id.get(str(node.get("id") or ""))
+                if tag and str(node.get("name") or "") != tag:
+                    node["name"] = tag
+                    touched = True
+            if not touched:
+                continue
+            c.execute(
+                "UPDATE devops_pipeline_scene SET nodes_json=?, "
+                "updated_at=datetime('now') WHERE id=?",
+                (_json.dumps(nodes, ensure_ascii=False), row[0]),
+            )
+            changed += 1
+        # 官方 org 模板行（scene_market）同样归一名，否则市场里仍显示旧中文名。
+        market_rows = c.execute(
+            "SELECT id, nodes_json FROM scene_market "
+            "WHERE name='org' AND source='official'"
+        ).fetchall()
+        for row in market_rows:
+            try:
+                nodes = _json.loads(row[1] or "[]")
+            except Exception:
+                continue
+            if not isinstance(nodes, list):
+                continue
+            touched = False
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                tag = name_by_id.get(str(node.get("id") or ""))
+                if tag and str(node.get("name") or "") != tag:
+                    node["name"] = tag
+                    touched = True
+            if not touched:
+                continue
+            c.execute(
+                "UPDATE scene_market SET nodes_json=?, updated_at=datetime('now') "
+                "WHERE id=?", (_json.dumps(nodes, ensure_ascii=False), row[0]),
+            )
+            changed += 1
+    return changed
+
+
+def refresh_official_org_scene_template(pipelines_path: str) -> int:
+    """刷新 ``scene_market`` 中的官方组织模板行（幂等，注册式迁移专用）。
+
+    Issue #2321：原 ``seed_official_scene_market`` 只在老轨首跑执行，存量库不会
+    再调用，导致 ``name='org'`` 的行永久停在旧 3 节点模板。此函数由注册式迁移
+    调用；不存在该行时补插，存在时仅在内容变化时更新。
+    """
+    import json as _json  # noqa: PLC0415
+    import os as _os  # noqa: PLC0415
+
+    if not _os.path.exists(pipelines_path):
+        return 0
+    with open(pipelines_path, "r", encoding="utf-8") as fh:
+        data = _json.load(fh)
+    scene = (data.get("scenes") or {}).get("org") or {}
+    if not scene:
+        return 0
+    nodes = _json.dumps(scene.get("nodes", []), ensure_ascii=False)
+    display = scene.get("name", "org")
+    desc = scene.get("description", "")
+    onb = scene.get("onboarding", "repo-onboarding")
+    with _mgmt_cursor(write=True) as c:
+        row = c.execute(
+            "SELECT id, display_name, description, nodes_json, onboarding, scope "
+            "FROM scene_market WHERE name='org' AND source='official' "
+            "AND COALESCE(repo_key,'')='' AND COALESCE(source_user_id,'0')='0' "
+            "ORDER BY CASE WHEN scope='org' THEN 0 ELSE 1 END, id LIMIT 1"
+        ).fetchone()
+        if row:
+            cur = (str(row[1] or ""), str(row[2] or ""), str(row[3] or ""),
+                   str(row[4] or ""), str(row[5] or ""))
+            if cur == (display, desc, nodes, onb, "org"):
+                return 0
+            c.execute(
+                "UPDATE scene_market SET scope='org', display_name=?, description=?, "
+                "nodes_json=?, onboarding=?, updated_at=datetime('now') WHERE id=?",
+                (display, desc, nodes, onb, row[0]),
+            )
+            return 1
+        c.execute(
+            "INSERT OR IGNORE INTO scene_market "
+            "(name, display_name, version, description, market_description, "
+            "category_id, is_featured, like_count, source, source_user_id, "
+            "recommended_template, nodes_json, onboarding, is_active, scope) "
+            "VALUES ('org', ?, '1.0.0', '', ?, 1, 0, 0, 'official', 0, '', ?, ?, 1, 'org')",
+            (display, display, nodes, onb),
+        )
+        return 1
 
 
 def seed_official_scene_market(pipelines_path: str) -> int:
@@ -384,6 +697,38 @@ _SCENE_FIELD_ALIASES: dict[str, str] = {
 }
 _SCENE_REQUIRED = ("name", "source", "scope")
 
+#: 分类列（Issue #3796）：内容 hash 未变时仍需比对的回填列
+_SCENE_CATEGORY_COLS = ("cat_l1_id", "cat_l2_id", "category_id")
+
+
+def _scene_category_backfill_cols(payload: dict[str, Any], old_category_id: int,
+                                  old_l1: int, old_l2: int) -> list[str]:
+    """内容未变（content_hash 相同）时仍需落库的分类列（Issue #3796）。
+
+    同步侧解析出的分类目标可能因 legacy 别名 / 字典收敛而与库内旧值不同；hash 幂等层
+    若直接 skipped，存量行分类就永不停更（PR #1982 审查 Required）。这里只挑出
+    「目标明确且与库内不同」的分类列，由调用方执行一次窄 UPDATE（不碰内容列）。
+
+    未命中语义不变（Skill/场景同一契约，Issue #2761）：分类列缺席或目标为 0 一律视为
+    「保留库内旧值」；`cat_l1_id` 沿用 `sync_category_target`（一级变更且来源未给二级时
+    重置旧二级），并在 payload 上就地写回收敛后的目标，供 UPDATE 取用。
+    """
+    changed: list[str] = []
+    if "cat_l1_id" in payload:
+        from src.kernel.category import sync_category_target  # noqa: PLC0415
+        l1, l2 = sync_category_target(payload.get("cat_l1_id"), payload.get("cat_l2_id"),
+                                      old_l1, old_l2)
+        payload["cat_l1_id"], payload["cat_l2_id"] = l1, l2
+        if int(l1 or 0) != int(old_l1 or 0):
+            changed.append("cat_l1_id")
+        if int(l2 or 0) != int(old_l2 or 0):
+            changed.append("cat_l2_id")
+    new_category_id = int(payload.get("category_id") or 0)
+    if new_category_id and new_category_id != int(old_category_id or 0):
+        changed.append("category_id")
+    # 列序固定（_SCENE_CATEGORY_COLS）：UPDATE 的 SET/参数顺序不随分支顺序漂移
+    return [col for col in _SCENE_CATEGORY_COLS if col in changed]
+
 
 def _scene_where(scene_id: str | None, row_id: int | None, repo_key: str | None):
     """按（scene_id / id / repo_key 组合）定位场景行，返回 (where, params)。"""
@@ -438,6 +783,14 @@ def set_scene_nodes(nodes_json: str, scene_id: str | None = None, row_id: int | 
             return {"action": "mismatch", "changed": 0, "hash": new_hash}
         c.execute(f"UPDATE devops_pipeline_scene SET nodes_json=%s, updated_at=NOW() WHERE {where}",
                   (nodes_json,) + params)
+        # Issue #3582 复审（#202444109 AC4）：节点写路径立即失效 pipeline 配置缓存，
+        # 保证 scenes detail 与 a2a handoff 同步读到新节点（不再依赖 60s TTL 兜底）。
+        # 进程内立即生效；跨进程读侧最多 60s TTL 陈旧（与 create/update 同口径）。
+        try:
+            from src.domains.mgmt.pipeline_config import invalidate_scene_cache
+            invalidate_scene_cache(scene_id or "", repo_key or "")
+        except Exception as exc:  # Issue #3582: explicit trace, no silent swallow (ratchet)
+            log.warning("scene_nodes_write invalidate_scene_cache failed: %s", exc)
         return {"action": "updated", "changed": int(c.rowcount or 0), "hash": new_hash}
 
 
@@ -514,6 +867,35 @@ def set_autopilot_engine_ids(task_id: int, engine_runtime_ids_json: str) -> int:
     with db_registry.cursor("mgmt") as c:
         c.execute("UPDATE autopilot_tasks SET engine_runtime_ids=%s WHERE id=%s",
                   (engine_runtime_ids_json, int(task_id)))
+        return int(c.rowcount or 0)
+
+
+def set_autopilot_failure_state(task_id: int, consecutive_failures: int, last_error_code: str,
+                                offline_since: str, backoff_until: str, circuit_paused: int,
+                                updated_at: str) -> int:
+    """Issue #3800：写入环境性失败的退避/熔断状态（同一条 UPDATE 推进运行时间）。
+
+    `autopilot_tasks` 归 mgmt；runtime 调度器经 `cross_write` 意图通道调用本原语。
+    幂等语义：整行状态覆盖（同值重复执行 0 行变更），调用方可安全重试。
+    `backoff_until` 同时作为 `next_run_at`（对外展示「下次预计运行时间」即退避截止）。
+    """
+    with db_registry.cursor("mgmt") as c:
+        c.execute("UPDATE autopilot_tasks SET last_run_at=%s, next_run_at=%s, "
+                  "consecutive_failures=%s, last_error_code=%s, offline_since=%s, "
+                  "backoff_until=%s, circuit_paused=%s, updated_at=%s WHERE id=%s",
+                  (updated_at, backoff_until or "", int(consecutive_failures or 0),
+                   last_error_code or "", offline_since or "", backoff_until or "",
+                   1 if circuit_paused else 0, updated_at, int(task_id)))
+        return int(c.rowcount or 0)
+
+
+def clear_autopilot_failure_state(task_id: int, next_run_at: str, updated_at: str) -> int:
+    """Issue #3800：清空退避/熔断状态（引擎恢复后自愈续跑），只推进 `next_run_at`。"""
+    with db_registry.cursor("mgmt") as c:
+        c.execute("UPDATE autopilot_tasks SET next_run_at=%s, consecutive_failures=0, "
+                  "last_error_code='', offline_since='', backoff_until='', circuit_paused=0, "
+                  "updated_at=%s WHERE id=%s",
+                  (next_run_at or "", updated_at, int(task_id)))
         return int(c.rowcount or 0)
 
 
@@ -596,21 +978,31 @@ def upsert_scene_content(name: str, payload: dict[str, Any], source: str = "offi
                          scope: str = "official", repo_key: str = "", source_user_id: str = "") -> dict[str, Any]:
     """写入场景内容（只写内容列，**绝不触碰 is_active / is_featured**）。
 
-    返回 {"action": inserted|updated|skipped, "id": ..., "changed": n}。
-    幂等：payload 的 content_hash 与库内一致时直接 skipped。
+    返回 {"action": inserted|updated|skipped|backfilled, "id": ..., "changed": n}。
+    幂等：payload 的 content_hash 与库内一致时不写内容列；但分类目标与库内不同时
+    执行一次窄 UPDATE（只动分类列）并返回 backfilled（Issue #3796）。
     """
     # 历史键名（market_desc / tags_str）先映射成列名，否则这两列会被静默丢掉
     payload = {_SCENE_FIELD_ALIASES.get(k, k): v for k, v in (payload or {}).items()}
     cols = [c for c in _SCENE_CONTENT_COLS if c in payload]
     with db_registry.cursor("mgmt") as cur:
-        cur.execute("SELECT id, content_hash, tags, cat_l1_id, cat_l2_id FROM scene_market "
-                    "WHERE name=%s AND source=%s LIMIT 1", (name, source))
+        cur.execute("SELECT id, content_hash, tags, cat_l1_id, cat_l2_id, category_id "
+                    "FROM scene_market WHERE name=%s AND source=%s LIMIT 1", (name, source))
         row = cur.fetchone()
         if row:
             sid, old_hash, old_tags = row[0], (row[1] or ""), (row[2] or "")
             old_l1, old_l2 = (row[3] if len(row) > 3 else 0), (row[4] if len(row) > 4 else 0)
+            old_cat = row[5] if len(row) > 5 else 0
             if payload.get("content_hash") and payload.get("content_hash") == old_hash:
-                return {"action": "skipped", "id": sid, "changed": 0}
+                # Issue #3796：内容未变不等于分类可停更——只回填分类列，不动内容列
+                backfill = _scene_category_backfill_cols(payload, old_cat, old_l1, old_l2)
+                if not backfill:
+                    return {"action": "skipped", "id": sid, "changed": 0}
+                sets = ", ".join(f"{col}=%s" for col in backfill)
+                cur.execute(f"UPDATE scene_market SET {sets}, updated_at=NOW() WHERE id=%s",
+                            tuple(payload[col] for col in backfill) + (sid,))
+                return {"action": "backfilled", "id": sid, "changed": int(cur.rowcount or 0),
+                        "backfilled": backfill}
             if not cols:
                 return {"action": "skipped", "id": sid, "changed": 0}
             if "tags" in payload:
@@ -962,14 +1354,18 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            # 巡检任务调度（runtime/engine/scheduler.py；任意拓扑）
            "autopilot_subscribers_any", "list_enabled_autopilot_tasks_any",
            "autopilot_task_row_any", "autopilot_task_last_run_any",
-           "set_autopilot_run_info_any",
+           "set_autopilot_run_info_any", "set_autopilot_dispatch_state_any",
+           # Issue #3733：不可派发状态口径（常量 / 原因文案，runtime 调度器与 mgmt 路由共用）
+           "AUTOPILOT_STATE_OK", "AUTOPILOT_STATE_BLOCKED_EMPTY_INSTRUCTION",
+           "AUTOPILOT_STATE_BLOCKED_PAYLOAD", "AUTOPILOT_STATE_BLOCKED_PAYLOAD_REPEAT",
+           "AUTOPILOT_EMPTY_INSTRUCTION_REASON", "reason_for_state", "dispatch_reason",
            # 反馈状态联动（api/feedback_status.py；任意拓扑）
            "feedback_external_sync_page", "feedback_mark_status_if_live",
            "feedback_internal_sync_page", "feedback_apply_statuses",
            # 反馈 → Issue 转换（api/feedback_issue_converter.py；任意拓扑）
            "feedback_pending_conversions", "feedback_mark_converted",
            "feedback_claim_row", "feedback_release_claim", "feedback_list_claims",
-           "feedback_mark_converted_from_claim",
+           "feedback_mark_converted_from_claim", "feedback_bump_convert_fail",
            # 场景计数（api/session_store.py 首次托管判定；任意拓扑）
            "count_active_scenes_any",
            # 登录白名单判定（kernel/config.py；任意拓扑）
@@ -1079,70 +1475,6 @@ def read_all(query: str, params: tuple = ()) -> list[Any]:
 # ---------- W2 渠道写原语（runtime IM 进程写 mgmt 归属表；方案 §3.5 M1–M6） ----------
 # 统一约束：函数内 SQL 固定、参数化、幂等（UPDATE→INSERT 或 INSERT IGNORE）、
 # 目标表均为 mgmt 归属，调用方（runtime/insight）经 lib 或 N13 端点写入。
-
-def acquire_channel_lease(lease_key: str, token: str, owner: str = "",
-                          ttl_seconds: int = 60) -> bool:
-    """抢占渠道租约（W2）：条件 UPDATE（空/过期/同 token 重入），无行则 INSERT。
-
-    幂等：同 token 重入返回 True；并发插入撞主键 → False（未抢到）。
-    """
-    from datetime import datetime, timedelta, timezone
-
-    now = datetime.now(timezone.utc)
-    expires = (now + timedelta(seconds=int(ttl_seconds))).isoformat()
-    stamp = now.isoformat()
-    channel_type = lease_key.split(":", 1)[0] if ":" in lease_key else ""
-    with db_registry.cursor("mgmt") as c:
-        c.execute(
-            "UPDATE grape_t_channel_lease SET lease_token=%s, lease_owner=%s, "
-            "lease_expires_at=%s, lease_acquired_at=IFNULL(lease_acquired_at, %s), "
-            "updated_at=%s WHERE lease_key=%s AND (lease_token IS NULL OR "
-            "lease_token=%s OR lease_expires_at IS NULL OR lease_expires_at < %s)",
-            (token, owner, expires, stamp, stamp, lease_key, token, stamp))
-        if int(c.rowcount or 0) > 0:
-            return True
-        try:
-            c.execute(
-                "INSERT INTO grape_t_channel_lease (lease_key, channel_type, lease_token, "
-                "lease_owner, lease_expires_at, lease_acquired_at, updated_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                (lease_key, channel_type, token, owner, expires, stamp, stamp))
-            return True
-        except Exception as exc:  # noqa: BLE001 - 并发抢占时主键冲突即为失败
-            log.info(f"channel lease not acquired ({lease_key}): {exc}")
-            return False
-
-
-def renew_channel_lease(lease_key: str, token: str, owner: str = "", ttl_seconds: int = 60,
-                        expected_token: str | None = None) -> bool:
-    """租约续约（W2）：仅当 token 为空或等于 expected_token 时写入。"""
-    from datetime import datetime, timedelta, timezone
-
-    now = datetime.now(timezone.utc)
-    expires = (now + timedelta(seconds=int(ttl_seconds))).isoformat()
-    stamp = now.isoformat()
-    if expected_token:
-        sql = ("UPDATE grape_t_channel_lease SET lease_token=%s, lease_owner=%s, "
-               "lease_expires_at=%s, lease_acquired_at=IFNULL(lease_acquired_at, %s), "
-               "updated_at=%s WHERE lease_key=%s AND (lease_token IS NULL OR lease_token=%s)")
-        args = (token, owner, expires, stamp, stamp, lease_key, expected_token)
-    else:
-        sql = ("UPDATE grape_t_channel_lease SET lease_token=%s, lease_owner=%s, "
-               "lease_expires_at=%s, lease_acquired_at=IFNULL(lease_acquired_at, %s), "
-               "updated_at=%s WHERE lease_key=%s AND lease_token IS NULL")
-        args = (token, owner, expires, stamp, stamp, lease_key)
-    with db_registry.cursor("mgmt") as c:
-        c.execute(sql, args)
-        return int(c.rowcount or 0) > 0
-
-
-def release_channel_lease(lease_key: str, token: str) -> bool:
-    """释放租约（W2）：仅当 token 匹配时清空；已释放返回 False（幂等）。"""
-    with db_registry.cursor("mgmt") as c:
-        c.execute("UPDATE grape_t_channel_lease SET lease_token=NULL, lease_owner=NULL, "
-                  "lease_expires_at=NULL, updated_at=NOW() "
-                  "WHERE lease_key=%s AND lease_token=%s", (lease_key, token))
-        return int(c.rowcount or 0) > 0
 
 
 def release_all_leases(pairs: list[tuple[str, str]]) -> int:
@@ -2022,6 +2354,13 @@ _ANY_QUERIES: dict[str, str] = {
     "scene_id_active_by_repo_scene": (
         "SELECT scene_id FROM devops_pipeline_scene "
         "WHERE scene_id=? AND repo_key=? AND is_active=1 LIMIT 1"),
+    # 跨流水线交办刷新 Issue 场景时回填归属人（uid=0 冲掉旧归属人的事故）
+    "scene_created_by_by_repo": (
+        "SELECT created_by FROM devops_pipeline_scene "
+        "WHERE scene_id=? AND repo_key=? AND is_active=1 LIMIT 1"),
+    "scene_created_by_generic": (
+        "SELECT created_by FROM devops_pipeline_scene "
+        "WHERE scene_id=? AND is_active=1 LIMIT 1"),
     "scene_deploy_url_set": (
         "UPDATE devops_pipeline_scene SET deploy_url=? "
         "WHERE scene_id=? AND repo_key=? AND is_active=1"),
@@ -2203,15 +2542,36 @@ _ANY_QUERIES: dict[str, str] = {
         "JOIN autopilot_tasks t ON s.task_id=t.id WHERE s.task_id=?"),
     "autopilot_tasks_enabled_full": (
         "SELECT id, name, repo_key, agent_type, instruction, skill_name, "
-        "cron, max_retry, created_by, engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids "
+        "cron, max_retry, created_by, engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids, "
+        "consecutive_failures, last_error_code, offline_since, backoff_until, circuit_paused, "
+        # Issue #3733：状态三列**追加在末尾**——原有 r[0..12] 下标解包保持不变
+        "dispatch_state, dispatch_state_reason, dispatch_state_at "
         "FROM autopilot_tasks WHERE enabled=1"),
     "autopilot_task_full_row": (
         "SELECT id, name, repo_key, agent_type, instruction, skill_name, "
-        "cron, max_retry, created_by, engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids "
+        "cron, max_retry, created_by, engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids, "
+        "consecutive_failures, last_error_code, offline_since, backoff_until, circuit_paused, "
+        "dispatch_state, dispatch_state_reason, dispatch_state_at "
         "FROM autopilot_tasks WHERE id=?"),
+    # Issue #3733：状态写入（幂等）。`AND dispatch_state<>?` 让「状态未变更」返回 0 行——
+    # 并发多副本同时发现同一空指令任务时，只有一处 UPDATE 命中，日志只在那一处留痕；
+    # 重启/重复写入也不会刷新 dispatch_state_at（该列是状态进入时刻）。
+    "autopilot_dispatch_state_set": (
+        "UPDATE autopilot_tasks SET dispatch_state=?, dispatch_state_reason=?, "
+        "dispatch_state_at=?, updated_at=? WHERE id=? AND dispatch_state<>?"),
     "autopilot_task_last_run": "SELECT last_run_at FROM autopilot_tasks WHERE id=?",
     "autopilot_run_info_set": (
         "UPDATE autopilot_tasks SET last_run_at=?, next_run_at=?, updated_at=? WHERE id=?"),
+    # Issue #3800：环境性失败的退避/熔断状态。运行时间与失败状态同一条 UPDATE 落库——
+    # 拆两次跨域写会出现「状态写了、下次运行时间没写」的半写窗口。占位符顺序即调用方
+    # 参数顺序（set/clear 各自成条，语义自解释）。
+    "autopilot_failure_state_set": (
+        "UPDATE autopilot_tasks SET last_run_at=?, next_run_at=?, consecutive_failures=?, "
+        "last_error_code=?, offline_since=?, backoff_until=?, circuit_paused=?, updated_at=? "
+        "WHERE id=?"),
+    "autopilot_failure_state_clear": (
+        "UPDATE autopilot_tasks SET next_run_at=?, consecutive_failures=0, last_error_code='', "
+        "offline_since='', backoff_until='', circuit_paused=0, updated_at=? WHERE id=?"),
     # ── 事件知识清理 + 账户名解析（runtime/routes/events.py：原「mgmt_lib 优先 + 本地兜底 SQL」
     # 的兜底侧与引擎 scope 子查询上移；列序/谓词与原语句逐字一致，写语句不含 SQL 专有语法）──
     "knowledge_obs_keys_scoped": (
@@ -2371,19 +2731,22 @@ _ANY_QUERIES: dict[str, str] = {
     # ── 反馈 → Issue 转换（api/feedback_issue_converter.py；user_feedback 归 mgmt）──
     # 原实现在 api 进程主库直发（`_fetch_pending` 读 + 组内逐行回写）：三库拓扑下
     # api 进程库没有 user_feedback（视图 0 → 1146），待转换队列恒空、转换器整体停摆。
-    # 列序（15 列）/ 谓词 / ORDER BY / LIMIT 逐字照抄；只用 `?` 占位符。
+    # 列序（16 列，末列为 Issue #3731 的连续失败轮次）/ 谓词 / ORDER BY / LIMIT
+    # 逐字照抄；只用 `?` 占位符。
     # 入选口径照抄：未转换（issue_url='')、未软删，且 source='agent' 或
     # source='user' 且带仓库上下文（repo_key 非空，Issue #673）—— 不额外加过滤。
     "feedback_pending_rows": (
         "SELECT id, repo_key, task_id, agent_type, skill_name, skill_scope, "
         "title, description, fail_summary, event_seq, issue_id, issue_number, feedback_kind, "
-        "source, username "
+        "source, username, convert_fail_count "
         "FROM user_feedback WHERE issue_url='' AND is_deleted=0 "
         "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='')) "
         "ORDER BY id LIMIT ?"),
     # 回写守卫 `issue_url=''` 逐字保留：已转换行不被二次覆盖（重放 / 并发安全）。
+    # Issue #3731：建单成功即清零连败计数（同一条语句，避免多一次往返）。
     "feedback_mark_converted": (
-        "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=? "
+        "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=?, "
+        "convert_fail_count=0 "
         "WHERE id=? AND issue_url=''"),
     # 占位（claim）：把空 issue_url 改成本次 worker 的占位值，单条条件 UPDATE 即领走该行。
     # 多进程 / 多机（共享同一库）下只有一个能 rowcount=1，这就是跨进程去重的那道闸。
@@ -2397,9 +2760,18 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_list_claims": (
         "SELECT id, issue_url FROM user_feedback WHERE issue_url LIKE ?"),
     # 回写时同时接受「空」与「本次占位」：占位挡着自己回写会让建出来的单永远记不上。
+    # Issue #3731：与 feedback_mark_converted 同步清零连败计数。
     "feedback_mark_converted_from_claim": (
-        "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=? "
+        "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=?, "
+        "convert_fail_count=0 "
         "WHERE id=? AND (issue_url='' OR issue_url LIKE ?)"),
+    # Issue #3731：累计一次转换失败轮次（路由解析 / 无 token / 建单失败统一口径），
+    # 达阈值由调用方升级 ERROR；成功后由上面两条回写语句清零。
+    "feedback_bump_convert_fail": (
+        "UPDATE user_feedback SET convert_fail_count=COALESCE(convert_fail_count,0)+1 "
+        "WHERE id=?"),
+    "feedback_convert_fail_count": (
+        "SELECT convert_fail_count FROM user_feedback WHERE id=?"),
     # ── 登录白名单（kernel/config.py 的登录判定；login_whitelist 归 mgmt）────────
     # 原实现在 kernel 里用进程主库游标直发：三库拓扑下进程库没有 login_whitelist
     # （无视图 → 1146），被 `_is_login_whitelist_enabled` / `is_user_allowed` 的
@@ -2862,6 +3234,39 @@ def set_autopilot_run_info_any(task_id, last_run_at: str, next_run_at: str) -> i
     """回写 last_run_at / next_run_at / updated_at（updated_at 与原实现一致 = last_run_at）。"""
     return exec_any("autopilot_run_info_set",
                     (last_run_at, next_run_at, last_run_at, int(task_id)))
+
+
+def set_autopilot_dispatch_state_any(task_id, state: str, reason: str = "") -> int:
+    """写任务的不可派发状态（状态 + 原因 + 进入时间），返回变更行数。
+
+    Issue #3733：**返回值就是「状态是否真的变更」**——语句带 `AND dispatch_state<>?`
+    谓词，库内已是目标状态时返回 0 行：
+
+    - 并发多副本同时扫描到同一空指令任务时，只有一处 UPDATE 命中 → 只有那一处留痕，
+      日志量不随副本数、tick 频率增长；
+    - 调用方据此决定是否打 WARNING，跨重启也以库内状态为权威（进程内记忆只做节流）。
+
+    `state` 取 `autopilot_state` 中的常量（`''` = 恢复正常可派发）。
+    """
+    _now = datetime.now(timezone.utc).isoformat()
+    return exec_any("autopilot_dispatch_state_set",
+                    (state or "", reason or "", _now, _now, int(task_id), state or ""))
+
+
+def set_autopilot_failure_state_any(task_id, consecutive_failures, last_error_code,
+                                    offline_since, backoff_until, circuit_paused,
+                                    updated_at) -> int:
+    """Issue #3800：任意拓扑写退避/熔断状态（与 lib 原语同语义、同一条 UPDATE）。"""
+    return exec_any("autopilot_failure_state_set",
+                    (updated_at, backoff_until or "", int(consecutive_failures or 0),
+                     last_error_code or "", offline_since or "", backoff_until or "",
+                     1 if circuit_paused else 0, updated_at, int(task_id)))
+
+
+def clear_autopilot_failure_state_any(task_id, next_run_at, updated_at) -> int:
+    """Issue #3800：任意拓扑清空退避/熔断状态（引擎恢复自愈）。"""
+    return exec_any("autopilot_failure_state_clear",
+                    (next_run_at or "", updated_at, int(task_id)))
 
 
 # ---------- 仓库级 bot token / 登录名（kernel/token_resolver；任意拓扑） ----------
@@ -3804,7 +4209,17 @@ def scene_nodes_write_by_id(nodes_json: str, now_iso: str, row_id: int,
     """
     with _same_domain_write_cursor(cursor) as c:
         cur = c.execute(_any_sql("scene_nodes_write_by_id"), (nodes_json, now_iso, row_id))
-        return int(getattr(cur, "rowcount", 0) or 0)
+        changed = int(getattr(cur, "rowcount", 0) or 0)
+        # Issue #3582 复审（#202444109 AC4）：按行号覆写节点后失效 pipeline 配置
+        # 缓存。此处只有 row_id、无法定位 (scene_id, repo_key)，按安全兜底清空
+        # 全部缓存（低频运维路径，代价可接受）。
+        if changed:
+            try:
+                from src.domains.mgmt.pipeline_config import invalidate_scene_cache
+                invalidate_scene_cache()
+            except Exception as exc:  # Issue #3582: explicit trace, no silent swallow (ratchet)
+                log.warning("scene_nodes_write_by_id invalidate_scene_cache failed: %s", exc)
+        return changed
 
 
 def list_pr_subscription_scenes_any(repo_key: str) -> list[tuple]:
@@ -3835,6 +4250,25 @@ def scene_id_exists_any(scene_id: str, repo_key: str) -> str:
     """场景在该仓库下是否在用；命中返回 scene_id 原值，否则空串。"""
     row = read_one_any("scene_id_active_by_repo_scene", (scene_id, repo_key))
     return str(row[0] or "") if row else ""
+
+
+def scene_created_by_any(scene_id: str, repo_key: str = "") -> str:
+    """场景创建者（平台账号名）——交办刷新 Issue 场景时回填归属人用。
+
+    优先本仓库行，其次 repo_key='' 的通用行；只认在用场景（is_active=1）。
+    无行/空值返回空串（调用方据此保持 Issue 原归属人不变，不要写 0）。
+    """
+    if not scene_id:
+        return ""
+    for _key, _params in (("scene_created_by_by_repo", (scene_id, repo_key or "")),
+                          ("scene_created_by_generic", (scene_id,))):
+        try:
+            row = read_one_any(_key, _params)
+        except Exception:
+            row = None
+        if row and row[0]:
+            return str(row[0])
+    return ""
 
 
 def scene_active_flags_any(scene_id: str, repo_key: str) -> list[Any]:
@@ -3952,6 +4386,21 @@ def mark_default_featured_any(names: list[str]) -> int:
         return int(getattr(c, "rowcount", 0) or 0)
 
 
+def count_unresolved_scene_skill_ref(scene_id: int) -> int:
+    """scene_skill_ref 中 skill_id<=0 的引用行数（mgmt 归属表的读原语，任意拓扑）。
+
+    为什么需要它：`scene_skill_ref` 归属 mgmt（configs/table_ownership.json），
+    runtime 进程直读会触发跨域读棘轮门禁（架构守护 A11）。runtime 侧的「绑定自愈」
+    判定一律走本原语：三库拓扑经 mgmt lib，单库/测试拓扑回落进程主库。
+    """
+    with _any_cursor() as c:
+        row = c.execute(
+            "SELECT COUNT(*) FROM scene_skill_ref "
+            "WHERE scene_id=? AND (skill_id IS NULL OR skill_id<=0)",
+            (int(scene_id),)).fetchone()
+    return int(row[0]) if row else 0
+
+
 def replace_scene_skill_ref_any(scene_id: int, refs: list[dict[str, Any]]) -> dict[str, int]:
     """重建某场景的技能引用：同一事务里先删后插（`INSERT OR IGNORE` 幂等）。
 
@@ -3973,7 +4422,7 @@ def replace_scene_skill_ref_any(scene_id: int, refs: list[dict[str, Any]]) -> di
 def upsert_scene_content_any(name: str, fields: dict[str, Any], source: str = "official") -> dict[str, Any]:
     """按 content_hash 幂等的场景内容写入（任意拓扑，可移植方言）。
 
-    返回 {"action": inserted|updated|skipped, "id": int|0, "old_version": str|None}。
+    返回 {"action": inserted|updated|skipped|backfilled, "id": int|0, "old_version": str|None}。
     只写内容列：**绝不触碰** is_featured / like_count / source_user_id；UPDATE 时
     保留库内既有 is_active（admin 设置不被同步覆盖），INSERT 时按原实现落
     is_featured=0 / like_count=0 / source_user_id=0 / is_active=1。
@@ -3982,15 +4431,25 @@ def upsert_scene_content_any(name: str, fields: dict[str, Any], source: str = "o
     content_hash = payload.get("content_hash") or ""
     cols = [c for c in _SCENE_CONTENT_COLS if c in payload]
     with _any_tx() as c:
-        c.execute("SELECT id, version, content_hash, is_active, tags, cat_l1_id, cat_l2_id "
-                  "FROM scene_market WHERE name=? AND source=? LIMIT 1", (name, source))
+        c.execute("SELECT id, version, content_hash, is_active, tags, cat_l1_id, cat_l2_id, "
+                  "category_id FROM scene_market WHERE name=? AND source=? LIMIT 1", (name, source))
         row = c.fetchone()
         if row:
             sid, old_version, old_hash, preserved_active, old_tags = (
                 int(row[0]), row[1], (row[2] or ""), row[3], (row[4] or ""))
             old_l1, old_l2 = (row[5] if len(row) > 5 else 0), (row[6] if len(row) > 6 else 0)
+            old_cat = row[7] if len(row) > 7 else 0
             if old_hash == content_hash:
-                return {"action": "skipped", "id": sid, "old_version": old_version}
+                # Issue #3796：内容未变不等于分类可停更——只回填分类列，不动内容列
+                backfill = _scene_category_backfill_cols(payload, old_cat, old_l1, old_l2)
+                if not backfill:
+                    return {"action": "skipped", "id": sid, "old_version": old_version}
+                sets = ", ".join(f"{col}=?" for col in backfill)
+                c.execute(f"UPDATE scene_market SET {sets}, updated_at=datetime('now') "
+                          f"WHERE id=?", tuple(payload[col] for col in backfill) + (sid,))
+                return {"action": "backfilled", "id": sid, "old_version": old_version,
+                        "backfilled": backfill,
+                        "changed": int(getattr(c, "rowcount", 0) or 0)}
             if not cols:
                 return {"action": "skipped", "id": sid, "old_version": old_version}
             if "tags" in payload:
@@ -4453,20 +4912,6 @@ def managed_repo_host_user(repo_key: str) -> str:
         c.execute("SELECT host_user_id FROM managed_repos WHERE repo_key=?", (repo_key,))
         row = c.fetchone()
     return str(row[0]) if row and row[0] else ""
-
-
-def get_github_token(repo_key: str) -> str:
-    """按仓库取 GitHub 平台 token（空=无；契约出口，runtime 不得直连 mgmt.user.db）。"""
-    from src.domains.mgmt.user.db import get_github_token as _impl
-
-    return _impl(repo_key)
-
-
-def get_repo_bot_token(repo_key: str) -> str:
-    """按仓库取 bot token（契约出口）。"""
-    from src.domains.mgmt.user.db import get_repo_bot_token as _impl
-
-    return _impl(repo_key)
 
 
 def user_can_manage_repo(user_id: Any, repo_key: str) -> bool:
@@ -5812,6 +6257,22 @@ def feedback_mark_converted_from_claim(items: list[tuple], prefix: str) -> int:
             done += int(getattr(c, "rowcount", 0) or 0)
     return done
 
+
+def feedback_bump_convert_fail(fid) -> int:
+    """累计一次「反馈 → Issue」转换失败轮次，返回累计值（Issue #3731）。
+
+    失败原因（路由解析崩溃 / 无 bot token / 建单 400）都不该只留一条每 tick 的
+    WARNING：计数落 `user_feedback.convert_fail_count`（跨 worker 共享库可见，
+    admin 可查），调用方按阈值把日志升级为 ERROR。成功后由
+    `feedback_mark_converted[_from_claim]` 在同一条 UPDATE 里清零。
+    同事务「先自增再读回」，多 worker 并发时各自拿到自增后的值，不会互相覆盖。
+    """
+    with _any_tx() as c:
+        c.execute(_any_sql("feedback_bump_convert_fail"), (fid,))
+        c.execute(_any_sql("feedback_convert_fail_count"), (fid,))
+        row = c.fetchone()
+    return int(row[0] or 0) if row else 0
+
 # ── 跨域异常类再导出（2026-11-18）──────────────────────────────────────────
 # runtime 的 VCS providers（gitcode/gitee/gitlab/card_module）在调用上游 API 失败时
 # 要抛/捕获与 mgmt repo_manager 同一套异常类型，调用方才能统一处理。此前直接
@@ -5999,6 +6460,16 @@ def global_bot_token_for(provider: str) -> str:
     return _impl(provider)
 
 
+def global_bot_token_source(provider: str) -> str:
+    """路径 A 全局 bot token 的实际来源（platform_row/meta/file/none，Issue #4351）。
+
+    域外（api / runtime）判定「缺凭据」时用：不直连 `mgmt.user.db`。
+    """
+    from src.domains.mgmt.user.db import global_bot_token_source as _impl
+
+    return _impl(provider)
+
+
 def global_gitcode_bot_token() -> str:
     """全局 GitCode bot token（统一入口的向后兼容名）。"""
     from src.domains.mgmt.user.db import _get_global_bot_token as _impl
@@ -6077,6 +6548,17 @@ def get_managed_repos(user_id: int, org_id: int = 0, personal_org: bool = False)
     return _impl(user_id, org_id, personal_org)
 
 
+def webhook_state(repo_key: str) -> str:
+    """仓库 webhook 三态（Issue #4241）：ok / stale / absent / unknown。
+
+    纯本地判定（落盘注册地址 vs 当前权威 get_webhook_url 前缀），零远程调用——
+    insight 域仪表盘健康检查经此取值，不直连 managed_repos。
+    """
+    from src.domains.mgmt.user.db import webhook_state as _impl
+
+    return _impl(repo_key)
+
+
 def dispatch_user_id_mode() -> str:
     """派发身份开关（off/shadow/on，默认 on）——Issue #21 第 2 步。"""
     from src.domains.mgmt.auth.dispatch_identity import current_mode
@@ -6130,10 +6612,24 @@ def get_host_user_id(repo_key: str):
     return _impl(repo_key)
 
 
+def credential_workflows_write(user_id: str, provider: str):
+    """该用户在某 VCS provider 上的 workflow 写能力（True/False/None=未知）。"""
+    from src.domains.mgmt.user.repo_manager import credential_workflows_write as _impl
+
+    return _impl(user_id, provider)
+
+
+def github_token_scopes(token: str):
+    """探测 GitHub token 的 OAuth scope 集合（None 表示未知）。"""
+    from src.domains.mgmt.user.repo_manager import get_github_token_scopes as _impl
+
+    return _impl(token)
+
+
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",
                            user_id: "str | int" = "", scene_id: str = "",
                            node_tag: str = "", agent_type: str = "") -> dict:
-    """派发技能解析：skill_id 权威直查 → 名字降级（user→repo→official）。"""
+    """派发技能解析：skill_id 权威直查 → 名字降级（repo→official，Issue #3789）。"""
     from src.domains.mgmt.user.db import resolve_skill_dispatch as _impl
 
     return _impl(skill_name, skill_id, repo_key, user_id, scene_id, node_tag, agent_type)

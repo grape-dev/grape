@@ -83,8 +83,8 @@
               <AGButton size="sm" variant="plain" @click="openRepoMapSummary">
                 {{ t('detail.repo_map_summary_view') }}
               </AGButton>
-              <AGButton size="sm" variant="plain" :disabled="mapBusy" @click="analyzeAllMap">
-                {{ mapBusy ? t('detail.repo_map_analyzing') : t('detail.repo_map_generate') }}
+              <AGButton size="sm" variant="plain" :disabled="mapRunning" @click="analyzeAllMap">
+                {{ mapRunning ? t('detail.repo_map_analyzing') : t('detail.repo_map_generate') }}
               </AGButton>
             </div>
           </div>
@@ -167,6 +167,46 @@
                       >{{ (repoMapItem(repo) || {}).purpose }}</span
                     >
                     <span class="org-repo__meta">{{ repo.full_name || repo.repo_key }}</span>
+                    <span class="org-repo-map__branch" @click.stop>
+                      <template v-if="canManageRepos">
+                        <AGLazySelect
+                          :model-value="repo.analysis_branch || ''"
+                          :options="bindableBranchList(repo)"
+                          :disabled="
+                            mapRunning || linkedBranchUpdating[repo.repo_key]
+                          "
+                          :placeholder="
+                            ct('organizations.workbench.repos.picker_branch_placeholder')
+                          "
+                          :loading="linkedBranchLoading[repo.repo_key]"
+                          :loading-text="ct('organizations.workbench.repos.branch_loading')"
+                          :empty-text="ct('organizations.workbench.repos.picker_branch_none')"
+                          :error="linkedBranchError[repo.repo_key] || ''"
+                          @open="loadLinkedBranchOptions(repo)"
+                          @update:model-value="changeLinkedRepoBranch(repo, $event)"
+                        />
+                        <span
+                          v-if="linkedBranchTruncated[repo.repo_key] && !linkedBranchLoading[repo.repo_key]"
+                          class="org-repo-map__branch-hint"
+                          >{{ ct('organizations.workbench.repos.picker_branch_truncated') }}</span
+                        >
+                        <span
+                          v-if="linkedBranchUpdating[repo.repo_key]"
+                          class="org-repo-map__branch-hint"
+                          >{{ ct('organizations.workbench.repos.branch_switching') }}</span
+                        >
+                      </template>
+                      <template v-else>
+                        <span v-if="repo.analysis_branch">{{
+                          ct('organizations.workbench.repos.branch_label', {
+                            branch: repo.analysis_branch,
+                          })
+                        }}</span>
+                        <span v-else class="org-repo-map__branch--unset">{{
+                          ct('organizations.workbench.repos.branch_unset')
+                        }}</span>
+                      </template>
+                    </span>
                     <span
                       v-if="((repoMapItem(repo) || {}).domains || []).length"
                       class="org-repo-map__tags"
@@ -202,7 +242,7 @@
                     <AGButton
                       size="sm"
                       variant="plain"
-                      :disabled="mapBusy || (repoMapItem(repo) || {}).status === 'analyzing'"
+                      :disabled="mapRunning"
                       @click="analyzeOneMap(repoMapItem(repo) || { repo_key: repo.repo_key })"
                     >
                       {{
@@ -554,8 +594,8 @@
             type="number"
           />
           <AGInput
-            v-model="editForm.max_workers"
-            :label="t('detail.worker_limit') || 'Worker 上限'"
+            v-model="editForm.max_repos"
+            :label="t('detail.repo_limit') || '仓库上限'"
             type="number"
           />
         </div>
@@ -587,34 +627,59 @@
           <div v-else-if="!filteredBindRepos.length" class="org__hint">
             {{ ct('organizations.workbench.repos.picker_empty') }}
           </div>
-          <label
+          <div
             v-for="r in filteredBindRepos"
             :key="r.repo_key"
             class="org-bind__item"
           >
-            <input
-              type="checkbox"
-              :checked="bindRepoSelected.includes(r.repo_key)"
-              @change="toggleBindRepo(r.repo_key)"
-            />
-            <span class="org-bind__info">
-              <span class="org-bind__name">{{ r.full_name || r.repo_key }}</span>
-              <span class="org-bind__meta">{{ r.repo_key }}</span>
+            <label class="org-bind__main">
+              <input
+                type="checkbox"
+                :checked="bindRepoSelected.includes(r.repo_key)"
+                @change="toggleBindRepo(r.repo_key)"
+              />
+              <span class="org-bind__info">
+                <span class="org-bind__name">{{ r.full_name || r.repo_key }}</span>
+                <span class="org-bind__meta">{{ r.repo_key }}</span>
+              </span>
+              <span v-if="r.from_personal" class="org__badge">{{
+                ct('organizations.workbench.repos.picker_from_personal')
+              }}</span>
+            </label>
+            <span class="org-bind__branch">
+              <span class="org-bind__branch-label">{{
+                ct('organizations.workbench.repos.picker_branch')
+              }}</span>
+              <AGLazySelect
+                :model-value="bindRepoBranches[r.repo_key] || ''"
+                :options="bindRepoBranchList(r)"
+                :placeholder="ct('organizations.workbench.repos.picker_branch_placeholder')"
+                :loading="bindRepoBranchLoading[r.repo_key]"
+                :loading-text="ct('organizations.workbench.repos.picker_branch_loading')"
+                :empty-text="ct('organizations.workbench.repos.picker_branch_none')"
+                :error="bindRepoBranchError[r.repo_key] || ''"
+                @open="loadBindRepoBranches(r.repo_key)"
+                @update:model-value="setBindRepoBranch(r, $event)"
+              />
             </span>
-            <span v-if="r.from_personal" class="org__badge">{{
-              ct('organizations.workbench.repos.picker_from_personal')
-            }}</span>
-          </label>
+          </div>
         </div>
         <div class="org__meta">
           {{ ct('organizations.workbench.repos.picker_count', { n: bindRepoSelected.length }) }}
+        </div>
+        <div class="org__meta">
+          {{ ct('organizations.workbench.repos.picker_branch_hint') }}
         </div>
       </div>
       <template #footer>
         <AGButton size="sm" variant="plain" @click="showBindRepo = false">{{
           ct('common.cancel')
         }}</AGButton>
-        <AGButton size="sm" :disabled="bindRepoSubmitting" @click="submitBindRepos">
+        <AGButton
+          size="sm"
+          :disabled="bindRepoSubmitting || !bindRepoSelectionReady"
+          @click="submitBindRepos"
+        >
           {{
             bindRepoSubmitting
               ? ct('organizations.workbench.repos.picker_binding')
@@ -681,49 +746,52 @@
           </div>
         </div>
 
-        <section v-if="mapSummaryCapabilities.length" class="org-cap__section">
+        <section v-if="mapCoreFunctions.length" class="org-cap__section">
           <div class="org-cap__label">{{ ct('organizations.workbench.map_summary.capabilities') }}</div>
           <ul class="org-cap__list">
-            <li v-for="item in mapSummaryCapabilities" :key="'cap-' + item">{{ item }}</li>
+            <li v-for="item in mapCoreFunctions" :key="'cap-' + item.name">
+              <strong>{{ item.name }}</strong>
+              <template v-if="item.description">：{{ item.description }}</template>
+              <div v-if="item.task_examples && item.task_examples.length" class="org-cap__hint">
+                {{ ct('organizations.workbench.map_summary.typical_tasks') }}：{{
+                  item.task_examples.slice(0, 2).join('；')
+                }}
+              </div>
+            </li>
           </ul>
         </section>
 
-        <section v-if="mapSummaryInterfaces.length" class="org-cap__section">
-          <div class="org-cap__label">{{ ct('organizations.workbench.map_summary.interfaces') }}</div>
-          <div class="org-cap__chips">
-            <code v-for="item in mapSummaryInterfaces" :key="'if-' + item">{{ item }}</code>
+        <section v-if="mapResponsibilitiesVisible" class="org-cap__section">
+          <div class="org-cap__label">
+            {{ ct('organizations.workbench.map_summary.responsibilities') }}
           </div>
-        </section>
-
-        <section v-if="mapSummaryDepends.length" class="org-cap__section">
-          <div class="org-cap__label">{{ ct('organizations.workbench.map_summary.depends') }}</div>
-          <div class="org-cap__chips">
-            <span v-for="item in mapSummaryDepends" :key="'dep-' + item">{{
-              shortRepo(item)
-            }}</span>
-          </div>
-        </section>
-
-        <section v-if="mapSummaryNotOwns.length" class="org-cap__section">
-          <div class="org-cap__label">{{ ct('organizations.workbench.map_summary.not_owns') }}</div>
-          <ul class="org-cap__list org-cap__list--muted">
-            <li v-for="item in mapSummaryNotOwns" :key="'no-' + item">{{ item }}</li>
+          <ul class="org-cap__list">
+            <li v-if="mapCoreResponsibilities.owns.length">
+              <strong>{{ ct('organizations.workbench.map_summary.owns') }}：</strong
+              >{{ mapCoreResponsibilities.owns.join('、') }}
+            </li>
+            <li v-if="mapCoreResponsibilities.notOwns.length">
+              <strong>{{ ct('organizations.workbench.map_summary.not_owns') }}：</strong
+              >{{ mapCoreResponsibilities.notOwns.join('、') }}
+            </li>
+            <li v-if="mapCoreResponsibilities.role">
+              <strong>{{ ct('organizations.workbench.map_summary.role') }}：</strong
+              >{{ mapCoreResponsibilities.role }}
+            </li>
           </ul>
         </section>
 
-        <section v-if="mapSummaryTags.length" class="org-cap__section">
-          <div class="org-cap__label">{{ ct('organizations.workbench.map_summary.keywords') }}</div>
+        <section v-if="mapOtherCapabilities.length" class="org-cap__section">
+          <div class="org-cap__label">
+            {{ ct('organizations.workbench.map_summary.other_capabilities') }}
+          </div>
           <div class="org-cap__chips">
-            <span v-for="item in mapSummaryTags" :key="'tag-' + item">{{ item }}</span>
+            <span v-for="item in mapOtherCapabilities" :key="'other-' + item">{{ item }}</span>
           </div>
         </section>
 
         <div
-          v-if="
-            !mapSummaryCapabilities.length &&
-            !mapSummaryInterfaces.length &&
-            !mapSummaryNotOwns.length
-          "
+          v-if="!mapCoreFunctions.length && !mapResponsibilitiesVisible"
           class="org-cap__empty"
         >
           {{ ct('organizations.workbench.map_summary.empty') }}
@@ -782,12 +850,15 @@
             <div class="org-summary__repo-purpose">
               {{ item.purpose || t('detail.repo_map_no_purpose') }}
             </div>
-            <div v-if="(item.domains || []).length" class="org-cap__chips">
-              <span
-                v-for="d in (item.domains || []).slice(0, 8)"
-                :key="'summary-tag-' + item.repo_key + '-' + d"
-                >{{ d }}</span
-              >
+            <div v-if="summaryCoreNames(item).length" class="org-summary__repo-purpose">
+              {{ ct('organizations.workbench.map_summary.capabilities') }}：{{
+                summaryCoreNames(item).join('、')
+              }}
+            </div>
+            <div v-if="summaryResponsibilityText(item)" class="org-summary__repo-purpose">
+              {{ ct('organizations.workbench.map_summary.responsibilities') }}：{{
+                summaryResponsibilityText(item)
+              }}
             </div>
           </div>
         </div>
@@ -817,6 +888,7 @@ import AGButton from '@/components/ui/AGButton.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
+import AGLazySelect from '@/components/ui/AGLazySelect.vue'
 import BindDialog from '@/components/BindDialog.vue'
 
 const G = globalThis
@@ -851,7 +923,22 @@ const members = ref([])
 const repos = ref([])
 const repoMap = ref([])
 const repoMapSummary = ref({ total: 0, ready: 0, coverage: 0 })
+const linkedBranchOptions = ref({})
+const linkedBranchLoading = ref({})
+const linkedBranchUpdating = ref({})
+const linkedBranchError = ref({})
+const linkedBranchTruncated = ref({})
 const mapBusy = ref(false)
+// 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
+// （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
+const mapRunning = computed(
+  () =>
+    mapBusy.value ||
+    repoMap.value.some((x) => {
+      const st = repoMapStatus(x)
+      return st === 'queued' || st === 'analyzing'
+    })
+)
 const showBindProvider = ref(false)
 const bindProviderTarget = ref('')
 const authProviders = ref([])
@@ -872,6 +959,11 @@ const bindRepoOptions = ref([])
 const bindRepoSearch = ref('')
 const bindRepoSelected = ref([])
 const bindRepoSubmitting = ref(false)
+const bindRepoBranches = ref({})
+const bindRepoBranchOptions = ref({})
+const bindRepoBranchLoading = ref({})
+const bindRepoBranchError = ref({})
+const bindRepoBranchTruncated = ref({})
 const showMapSummary = ref(false)
 const mapSummaryTitle = ref('')
 const mapSummary = ref({})
@@ -909,7 +1001,7 @@ const editForm = reactive({
   name: '',
   description: '',
   max_members: 50,
-  max_workers: 10,
+  max_repos: 20,
   isPersonal: false,
 })
 
@@ -965,10 +1057,13 @@ const filteredBindRepos = computed(() => {
     )
   })
 })
+const bindRepoSelectionReady = computed(() => {
+  if (!bindRepoSelected.value.length) return false
+  return bindRepoSelected.value.every(
+    (key) => !bindRepoBranchLoading.value[key] && !!bindRepoBranches.value[key]
+  )
+})
 
-function shortRepo(key) {
-  return String(key || '').replace(/^[^:]+:/, '')
-}
 function _summarySection(md, title) {
   const text = String(md || '')
   const head = text.search(new RegExp('^##[ \\t]*' + title + '[ \\t]*$', 'm'))
@@ -977,40 +1072,116 @@ function _summarySection(md, title) {
   const next = after.search(/^##[ \t]+/m)
   return next >= 0 ? after.slice(0, next) : after
 }
-const mapSummaryCapabilities = computed(() => {
-  const body = _summarySection(mapSummary.value.summary_md, '负责的功能')
-  const items = String(body || '')
-    .split('\n')
-    .map((line) => line.replace(/^[-*+]\s*/, '').trim())
-    .filter((line) => line && !/^（.*）$/.test(line))
-  if (items.length) return items.slice(0, 12)
-  return (mapSummary.value.domains || []).filter(Boolean).slice(0, 6)
-})
-const mapSummaryInterfaces = computed(() =>
-  (mapSummary.value.interfaces || []).filter(Boolean).slice(0, 12)
-)
-const mapSummaryDepends = computed(() =>
-  (mapSummary.value.depends_on || [])
-    .filter((item) => item && !['n/a', 'none'].includes(String(item).toLowerCase()))
-    .slice(0, 10)
-)
-const mapSummaryNotOwns = computed(() =>
-  (mapSummary.value.not_owns || []).filter(Boolean).slice(0, 10)
-)
-const mapSummaryTags = computed(() => {
-  const out = []
-  const seen = new Set()
-  for (const item of [
-    ...(mapSummary.value.domains || []),
-    ...(mapSummary.value.keywords || []),
-  ]) {
-    const text = String(item || '').trim()
-    if (!text || text.length > 14 || seen.has(text)) continue
-    seen.add(text)
-    out.push(text)
-    if (out.length >= 12) break
+function _parseFunctionBullet(line) {
+  let text = String(line || '')
+    .replace(/^[-*+]\s*/, '')
+    .trim()
+  if (!text || /^（.*）$/.test(text)) return null
+  const matched = text.match(/^\*\*(.+?)\*\*\s*[：:]\s*(.*)$/)
+  if (matched) {
+    return { name: matched[1].trim(), description: matched[2].trim() }
   }
-  return out
+  text = text.replace(/[*_`]/g, '').trim()
+  return text ? { name: text, description: '' } : null
+}
+const mapCoreFunctions = computed(() => {
+  const structured = Array.isArray(mapSummary.value.core_functions)
+    ? mapSummary.value.core_functions
+    : []
+  if (structured.length) {
+    return structured
+      .map((item) => {
+        if (typeof item === 'string') return { name: item, description: '' }
+        const name = String(item?.name || item?.title || '').trim()
+        return {
+          name,
+          description: String(item?.description || item?.summary || '').trim(),
+        }
+      })
+      .filter((item) => item.name)
+      .slice(0, 6)
+  }
+  const body =
+    _summarySection(mapSummary.value.summary_md, '核心功能') ||
+    _summarySection(mapSummary.value.summary_md, '负责的功能')
+  return String(body || '')
+    .split('\n')
+    .map(_parseFunctionBullet)
+    .filter(Boolean)
+    .slice(0, 6)
+})
+const mapCoreResponsibilities = computed(() => {
+  const structured = mapSummary.value.core_responsibilities || {}
+  let role = String(structured.role || structured.summary || '').trim()
+  let owns = (structured.owns || structured.responsible_for || [])
+    .map((item) => String(item || '').trim())
+    .filter(Boolean)
+  let notOwns = (structured.not_owns || structured.does_not_own || [])
+    .map((item) => String(item || '').trim())
+    .filter(Boolean)
+  if (!notOwns.length) {
+    notOwns = (mapSummary.value.not_owns || [])
+      .map((item) => String(item || '').trim())
+      .filter(Boolean)
+  }
+  if (!role || (!owns.length && !notOwns.length)) {
+    const body = _summarySection(mapSummary.value.summary_md, '核心职责')
+    for (const raw of String(body || '').split('\n')) {
+      const line = raw.replace(/^[-*+]\s*/, '').trim()
+      if (!line || /^（.*）$/.test(line)) continue
+      const matched = line.match(/^\*{0,2}(负责|不负责|组织角色)\*{0,2}\s*[：:]\s*(.*)$/)
+      if (!matched) continue
+      const value = matched[2].replace(/[*_`]/g, '').trim()
+      if (!value) continue
+      if (matched[1] === '负责') {
+        owns = value
+          .split(/[、,，]/)
+          .map((item) => item.trim())
+          .filter(Boolean)
+      } else if (matched[1] === '不负责') {
+        notOwns = value
+          .split(/[、,，]/)
+          .map((item) => item.trim())
+          .filter(Boolean)
+      } else if (!role) {
+        role = value
+      }
+    }
+  }
+  return {
+    role: role.slice(0, 300),
+    owns: owns.slice(0, 8),
+    notOwns: notOwns.slice(0, 8),
+  }
+})
+const mapResponsibilitiesVisible = computed(
+  () =>
+    !!mapCoreResponsibilities.value.role ||
+    !!mapCoreResponsibilities.value.owns.length ||
+    !!mapCoreResponsibilities.value.notOwns.length
+)
+const mapOtherCapabilities = computed(() => {
+  const structured = Array.isArray(mapSummary.value.other_capabilities)
+    ? mapSummary.value.other_capabilities
+    : []
+  if (structured.length) {
+    return structured
+      .map((item) => {
+        if (typeof item === 'string') return item.trim()
+        return String(item?.name || item?.title || item?.description || '').trim()
+      })
+      .filter(Boolean)
+      .slice(0, 10)
+  }
+  const body = _summarySection(mapSummary.value.summary_md, '其他能力')
+  return String(body || '')
+    .split('\n')
+    .map((line) => line.replace(/^[-*+]\s*/, '').replace(/[。.]$/, '').trim())
+    .filter((line) => line && !/^（.*）$/.test(line))
+    .flatMap((line) => line.split(/[、,，]/))
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, 10)
 })
 const mapConfidencePct = computed(() =>
   Math.round(Number(mapSummary.value.confidence || 0) * 100)
@@ -1024,16 +1195,20 @@ function repoName(repo) {
     String((repo && (repo.full_name || '')) || '').split('/')[1] ||
     String((repo && repo.repo_key) || '')
 }
+function repoMapStatus(item) {
+  const ai = String((item && item.ai_status) || '')
+  const aiToMap = { queued: 'queued', running: 'analyzing', succeeded: 'ready', failed: 'failed' }
+  return aiToMap[ai] || String((item && item.status) || 'none')
+}
 function repoMapItem(repo) {
   const key = String((repo && repo.repo_key) || '')
   const item = repoMap.value.find((x) => x.repo_key === key) || null
   if (!item) return null
   // AI 台账优先：链接/生成地图现在都走 AI，地图 status 可能仍是上一次的 ready。
   const ai = String(item.ai_status || '')
-  const aiToMap = { queued: 'queued', running: 'analyzing', succeeded: 'ready', failed: 'failed' }
   return {
     ...item,
-    status: aiToMap[ai] || item.status,
+    status: repoMapStatus(item),
     error: ai === 'failed' ? (item.ai_error || item.error) : item.error,
     analyzed_at: item.ai_analyzed_at || item.analyzed_at,
   }
@@ -1046,13 +1221,31 @@ function openRepoWorkspace(repo) {
     G.app.showToast(t('detail.open_workspace_failed'))
     return
   }
-  // 进入仓库工作台前先把当前组织切到该仓库所属组织，避免请求带着旧 X-Org-ID。
+  // 进入关联仓库工作台必须保留组织上下文，不能落回个人空间。
+  let orgId = String(detailId.value || '').trim()
+  if (!orgId) {
+    try {
+      orgId = String(localStorage.getItem('current_org_id') || '').trim()
+    } catch (e) {
+      orgId = ''
+    }
+  }
   try {
-    localStorage.setItem('current_org_id', String(detailId.value || ''))
+    if (orgId) localStorage.setItem('current_org_id', orgId)
   } catch (e) {
     /* ignore */
   }
-  if (typeof G.selectRepo === 'function') {
+  if (G.app && typeof G.app.setRepoContext === 'function') {
+    G.app.setRepoContext({
+      fullName: fullName,
+      owner: parts[0],
+      name: parts[1],
+      repoKey: repoKey,
+      orgId: orgId,
+    })
+    if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
+    if (typeof G.app.nav === 'function') G.app.nav('dash')
+  } else if (typeof G.selectRepo === 'function') {
     G.selectRepo(fullName, parts[0], parts[1], repoKey)
   } else if (G.app && typeof G.app.switchRepo === 'function') {
     G.app.switchRepo(repoKey)
@@ -1233,6 +1426,19 @@ function openDetail(id) {
 function closeDetail() {
   // 详情页返回统一回工作台主页面（有当前仓库→dashboard，无仓库→仓库大厅），
   // 不再回到“组织列表”页。
+  // 从哪个组织进入管理，返回时就锁定哪个组织：避免返回过程中被历史仓库快照
+  // 或过期的组织清单反向覆盖成个人空间。
+  const orgId = String(detailId.value || '').trim()
+  if (orgId) {
+    try {
+      localStorage.setItem('current_org_id', orgId)
+    } catch (e) {
+      /* ignore */
+    }
+    if (G.app && typeof G.app._updateTbOrgName === 'function') {
+      G.app._updateTbOrgName()
+    }
+  }
   detailId.value = null
   detail.value = null
   G.app._accountGoBack()
@@ -1289,6 +1495,11 @@ function loadDetail(id) {
   repos.value = []
   repoMap.value = []
   repoMapSummary.value = { total: 0, ready: 0, coverage: 0 }
+  linkedBranchOptions.value = {}
+  linkedBranchLoading.value = {}
+  linkedBranchUpdating.value = {}
+  linkedBranchError.value = {}
+  linkedBranchTruncated.value = {}
   Promise.all([
     G.API.get('/orgs/' + id),
     G.API.get('/orgs/' + id + '/members'),
@@ -1306,6 +1517,13 @@ function loadDetail(id) {
       var mapData = results[3] || {}
       repoMap.value = mapData.repos || []
       repoMapSummary.value = mapData.summary || { total: 0, ready: 0, coverage: 0 }
+      // 进入页面时若已有仓库在排队/分析中，按钮立即置灰并继续轮询。
+      if (repoMap.value.some(function (x) {
+        var st = repoMapStatus(x)
+        return st === 'queued' || st === 'analyzing'
+      })) {
+        _startMapPoll()
+      }
       var list = (results[2] && results[2].repos) || []
       list.sort(function (a, b) {
         var ao = a.is_org_repo ? 0 : 1
@@ -1336,14 +1554,25 @@ function mapStatusLabel(status) {
   return label === 'organizations.' + key ? status || 'none' : label
 }
 function summaryRepoStatus(item) {
-  var raw = String((item && item.ai_status) || '')
-  var mapped = {
-    queued: 'queued',
-    running: 'analyzing',
-    succeeded: 'ready',
-    failed: 'failed',
+  return repoMapStatus(item)
+}
+function summaryCoreNames(item) {
+  return (item?.core_functions || [])
+    .map((x) => (typeof x === 'string' ? x : String(x?.name || x?.title || '')))
+    .map((x) => String(x || '').trim())
+    .filter(Boolean)
+    .slice(0, 5)
+}
+function summaryResponsibilityText(item) {
+  const raw = item?.core_responsibilities || {}
+  const owns = (raw.owns || []).filter(Boolean).slice(0, 4)
+  const notOwns = (raw.not_owns || item?.not_owns || []).filter(Boolean).slice(0, 4)
+  const parts = []
+  if (owns.length) parts.push(`${ct('organizations.workbench.map_summary.owns')} ${owns.join('、')}`)
+  if (notOwns.length) {
+    parts.push(`${ct('organizations.workbench.map_summary.not_owns')} ${notOwns.join('、')}`)
   }
-  return mapped[raw] || String((item && item.status) || 'none')
+  return parts.join('；')
 }
 let _mapPollTimer = null
 function _stopMapPoll() {
@@ -1363,11 +1592,105 @@ function loadRepoMap() {
       /* ignore */
     })
 }
+function loadLinkedBranchOptions(repo) {
+  const key = String((repo && repo.repo_key) || '')
+  if (!key || linkedBranchOptions.value[key] || linkedBranchLoading.value[key]) return
+  const fullName = String((repo && repo.full_name) || '').trim()
+  const parts = fullName.split('/')
+  if (parts.length < 2) return
+  linkedBranchLoading.value = { ...linkedBranchLoading.value, [key]: true }
+  G.API.get(
+    '/scenes/branches/' +
+      encodeURIComponent(parts[0]) +
+      '/' +
+      encodeURIComponent(parts[1]) +
+      '?repo_key=' +
+      encodeURIComponent(key)
+  )
+    .then(function (d) {
+      const names = ((d && d.branches) || [])
+        .map((x) => (typeof x === 'string' ? x : String((x && x.name) || '')))
+        .filter(Boolean)
+      linkedBranchOptions.value = { ...linkedBranchOptions.value, [key]: names }
+      linkedBranchTruncated.value = {
+        ...linkedBranchTruncated.value,
+        [key]: !!(d && d.truncated),
+      }
+      linkedBranchError.value = {
+        ...linkedBranchError.value,
+        [key]: names.length
+          ? ''
+          : ct('organizations.workbench.repos.picker_branch_none'),
+      }
+    })
+    .catch(function (e) {
+      linkedBranchError.value = {
+        ...linkedBranchError.value,
+        [key]: ct('organizations.workbench.repos.picker_branch_load_failed', {
+          msg: (e && e.message) || e,
+        }),
+      }
+    })
+    .then(function () {
+      linkedBranchLoading.value = { ...linkedBranchLoading.value, [key]: false }
+    })
+}
+function bindableBranchList(repo) {
+  const key = String((repo && repo.repo_key) || '')
+  const options = (linkedBranchOptions.value[key] || []).slice()
+  const current = String((repo && repo.analysis_branch) || '')
+  if (current && !options.includes(current)) options.unshift(current)
+  return options
+}
+function changeLinkedRepoBranch(repo, value) {
+  const key = String((repo && repo.repo_key) || '')
+  const branch = String(value || '').trim()
+  const old = String((repo && repo.analysis_branch) || '')
+  if (!key || !branch || branch === old || linkedBranchUpdating.value[key]) return
+  linkedBranchUpdating.value = { ...linkedBranchUpdating.value, [key]: true }
+  linkedBranchError.value = { ...linkedBranchError.value, [key]: '' }
+  G.API.put(
+    '/orgs/' + detailId.value + '/repos/' + encodeURIComponent(key) + '/branch',
+    { branch: branch }
+  )
+    .then(function (d) {
+      if (!d || d.changed === false) return
+      repo.analysis_branch = branch
+      const mapRow = (repoMap.value || []).find((x) => x.repo_key === key)
+      if (mapRow) mapRow.analysis_branch = branch
+      if (d && d.analysis_triggered) {
+        G.app.showToast(ct('organizations.workbench.repos.branch_change_success'))
+      } else {
+        const reason = String((d && d.analysis && d.analysis.reason) || '')
+        G.app.showToast(
+          ct('organizations.workbench.repos.branch_change_pending', { reason: reason })
+        )
+      }
+      setTimeout(loadRepoMap, 400)
+      _startMapPoll()
+    })
+    .catch(function (e) {
+      repo.analysis_branch = old
+      G.app.showToast(
+        ct('organizations.workbench.repos.branch_change_failed', {
+          msg: (e && e.message) || e,
+        })
+      )
+    })
+    .then(function () {
+      linkedBranchUpdating.value = { ...linkedBranchUpdating.value, [key]: false }
+    })
+}
 function openBindRepo() {
   showBindRepo.value = true
   bindRepoSearch.value = ''
   bindRepoSelected.value = []
   bindRepoOptions.value = []
+  bindRepoBranches.value = {}
+  bindRepoBranchOptions.value = {}
+  bindRepoBranchLoading.value = {}
+  bindRepoBranchError.value = {}
+  bindRepoBranchTruncated.value = {}
   bindRepoLoading.value = true
   G.API.get('/orgs/' + detailId.value + '/repos/available')
     .then(function (d) {
@@ -1384,18 +1707,103 @@ function openBindRepo() {
       G.app.showToast((e && e.message) || String(e))
     })
 }
+function bindRepoBranchList(row) {
+  const key = String((row && row.repo_key) || '')
+  const options = (bindRepoBranchOptions.value[key] || []).slice()
+  const current = String((bindRepoBranches.value || {})[key] || '')
+  if (current && !options.includes(current)) options.unshift(current)
+  return options
+}
+function setBindRepoBranch(row, value) {
+  const key = String((row && row.repo_key) || '')
+  const branch = String(value || '').trim()
+  if (!key || !branch) return
+  bindRepoBranches.value = { ...bindRepoBranches.value, [key]: branch }
+  if (!bindRepoSelected.value.includes(key)) {
+    bindRepoSelected.value = bindRepoSelected.value.concat(key)
+  }
+}
 function toggleBindRepo(key) {
   const list = bindRepoSelected.value.slice()
   const idx = list.indexOf(key)
   if (idx >= 0) list.splice(idx, 1)
-  else list.push(key)
+  else {
+    list.push(key)
+    loadBindRepoBranches(key)
+  }
   bindRepoSelected.value = list
+}
+function loadBindRepoBranches(key) {
+  if (!key || bindRepoBranchOptions.value[key] || bindRepoBranchLoading.value[key]) return
+  const row = (bindRepoOptions.value || []).find((r) => r.repo_key === key)
+  const fullName = String((row && row.full_name) || '').trim()
+  const parts = fullName.split('/')
+  if (parts.length < 2) {
+    bindRepoBranchError.value = {
+      ...bindRepoBranchError.value,
+      [key]: ct('organizations.workbench.repos.picker_branch_none'),
+    }
+    return
+  }
+  bindRepoBranchLoading.value = { ...bindRepoBranchLoading.value, [key]: true }
+  G.API.get(
+    '/scenes/branches/' +
+      encodeURIComponent(parts[0]) +
+      '/' +
+      encodeURIComponent(parts[1]) +
+      '?repo_key=' +
+      encodeURIComponent(key)
+  )
+    .then(function (d) {
+      const names = ((d && d.branches) || [])
+        .map((x) => (typeof x === 'string' ? x : String((x && x.name) || '')))
+        .filter(Boolean)
+      bindRepoBranchOptions.value = { ...bindRepoBranchOptions.value, [key]: names }
+      bindRepoBranchTruncated.value = {
+        ...bindRepoBranchTruncated.value,
+        [key]: !!(d && d.truncated),
+      }
+      let pick = String(bindRepoBranches.value[key] || '')
+      // 只有已勾选的仓库才自动兜底 main/dev；未勾选时保留空值，
+      // 让用户点开下拉真正做出选择（选择后自动勾选该仓库）。
+      if (!pick && bindRepoSelected.value.includes(key)) {
+        pick = names.includes('main') ? 'main' : names.includes('dev') ? 'dev' : ''
+      }
+      bindRepoBranches.value = { ...bindRepoBranches.value, [key]: pick }
+      bindRepoBranchError.value = {
+        ...bindRepoBranchError.value,
+        [key]: names.length ? '' : ct('organizations.workbench.repos.picker_branch_none'),
+      }
+    })
+    .catch(function (e) {
+      bindRepoBranches.value = { ...bindRepoBranches.value, [key]: '' }
+      bindRepoBranchError.value = {
+        ...bindRepoBranchError.value,
+        [key]: ct('organizations.workbench.repos.picker_branch_load_failed', {
+          msg: (e && e.message) || e,
+        }),
+      }
+    })
+    .then(function () {
+      bindRepoBranchLoading.value = { ...bindRepoBranchLoading.value, [key]: false }
+    })
 }
 function submitBindRepos() {
   const keys = bindRepoSelected.value.slice()
   if (!keys.length) return G.app.showToast(ct('organizations.workbench.repos.picker_none'))
+  const branches = {}
+  for (const key of keys) {
+    const branch = String((bindRepoBranches.value || {})[key] || '').trim()
+    if (!branch) {
+      return G.app.showToast(ct('organizations.workbench.repos.picker_branch_required'))
+    }
+    branches[key] = branch
+  }
   bindRepoSubmitting.value = true
-  G.API.post('/orgs/' + detailId.value + '/repos/batch', { repo_keys: keys }, 120000)
+  G.API.post('/orgs/' + detailId.value + '/repos/batch', {
+    repo_keys: keys,
+    branches,
+  }, 120000)
     .then(function (res) {
       bindRepoSubmitting.value = false
       showBindRepo.value = false
@@ -1507,7 +1915,8 @@ function _startMapPoll() {
   _mapPollTimer = setInterval(function () {
     loadRepoMap().then(function () {
       var pending = repoMap.value.some(function (x) {
-        return x.status === 'analyzing' || x.status === 'queued'
+        var st = repoMapStatus(x)
+        return st === 'analyzing' || st === 'queued'
       })
       var elapsed = Date.now() - started
       if (!pending && elapsed > 4000) {
@@ -1522,7 +1931,7 @@ function _startMapPoll() {
   }, 2000)
 }
 function analyzeAllMap() {
-  if (!detailId.value || mapBusy.value) return
+  if (!detailId.value || mapRunning.value) return
   mapBusy.value = true
   G.API.post('/orgs/' + detailId.value + '/repo-analysis/run', { mode: 'all' })
     .then(function (d) {
@@ -1556,7 +1965,7 @@ function analyzeAllMap() {
     })
 }
 function analyzeOneMap(item) {
-  if (!detailId.value || !item || !item.repo_key) return
+  if (!detailId.value || !item || !item.repo_key || mapRunning.value) return
   mapBusy.value = true
   G.API.post('/orgs/' + detailId.value + '/repo-analysis/run', {
     mode: 'single',
@@ -1808,18 +2217,28 @@ function deleteOrg() {
 function openEdit() {
   editForm.name = detail.value.name || ''
   editForm.description = detail.value.description || ''
-  editForm.max_members = detail.value.max_members || 50
-  editForm.max_workers = detail.value.max_workers || 10
+  // 保留历史 0（不限）语义：只有字段缺失/为 null 时才回退默认值。
+  editForm.max_members = detail.value.max_members ?? 50
+  editForm.max_repos = detail.value.max_repos ?? 20
   editForm.isPersonal = !!detail.value.is_personal
   showEdit.value = true
 }
 
 function saveEdit() {
   if (!editForm.name.trim()) return G.app.showToast(t('create.name_required') || '名称不能为空')
-  const payload = { name: editForm.name.trim(), description: editForm.description.trim() }
+  const desc = editForm.description.trim()
+  const payload = { name: editForm.name.trim(), description: desc }
+  // A14：空串默认表示“不修改”，只有用户确实要清空时才显式声明。
+  if (!desc && String(detail.value.description || '').trim()) {
+    payload.clear_description = true
+  }
   if (!editForm.isPersonal) {
-    payload.max_members = parseInt(editForm.max_members) || 0
-    payload.max_workers = parseInt(editForm.max_workers) || 0
+    // Worker 上限暂不在编辑组织弹窗中开放（后端仍保留字段，其他入口可继续使用）。
+    // 0 保留历史“不限”语义，后端把 0 视为不修改；空值回退默认 50/20。
+    const maxMembers = parseInt(editForm.max_members)
+    const maxRepos = parseInt(editForm.max_repos)
+    payload.max_members = Number.isFinite(maxMembers) && maxMembers >= 0 ? maxMembers : 50
+    payload.max_repos = Number.isFinite(maxRepos) && maxRepos >= 0 ? maxRepos : 20
   }
   G.API.put('/orgs/' + detailId.value, payload)
     .then(function () {
@@ -2439,6 +2858,34 @@ if (props.initialCreate && !props.initialDetailId) {
   font-size: 11px;
   color: var(--c-text-3);
 }
+.org-repo-map__branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--c-text-3);
+}
+.org-repo__branch-select {
+  max-width: 160px;
+  padding: 2px 6px;
+  border: 1px solid var(--glass-border);
+  border-radius: 6px;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-size: 11px;
+}
+.org-repo-map__branch-hint {
+  font-size: 11px;
+  color: var(--c-text-3);
+}
+.org-repo-map__branch-error {
+  max-width: 180px;
+  font-size: 11px;
+  color: var(--r);
+}
+.org-repo-map__branch--unset {
+  opacity: 0.7;
+}
 .org-repo__actions {
   display: flex;
   align-items: center;
@@ -2652,6 +3099,12 @@ if (props.initialCreate && !props.initialDetailId) {
 .org-cap__list--muted li::before {
   background: var(--c-text-3);
 }
+.org-cap__hint {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--c-text-3);
+  line-height: 1.5;
+}
 .org-cap__chips {
   display: flex;
   flex-wrap: wrap;
@@ -2750,6 +3203,39 @@ if (props.initialCreate && !props.initialDetailId) {
 }
 .org-bind__item:hover {
   background: var(--c-bg);
+}
+.org-bind__main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.org-bind__branch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.org-bind__branch-label,
+.org-bind__branch-hint {
+  font-size: 11px;
+  color: var(--c-text-3);
+}
+.org-bind__branch-select {
+  max-width: 160px;
+  padding: 3px 6px;
+  border: 1px solid var(--glass-border);
+  border-radius: 6px;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-size: 12px;
+}
+.org-bind__branch-error {
+  max-width: 220px;
+  font-size: 11px;
+  color: var(--r);
 }
 .org-bind__item input[type='checkbox'] {
   width: 15px;

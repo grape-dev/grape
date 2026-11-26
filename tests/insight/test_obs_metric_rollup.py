@@ -249,7 +249,8 @@ def test_series_aggregation_over_dims():
 
 def test_overview_trends_from_rollup_and_fallback():
     from src.domains.insight.observability import overview
-    base = _now().replace(second=0, microsecond=0) - timedelta(minutes=10)
+    # 末端桶需在 10 分钟滞后阈值内（Issue #4336 起超阈值视为 stale 并回退 live）
+    base = _now().replace(second=0, microsecond=0) - timedelta(minutes=2)
     mr.write_bucket(mr.RES_MINUTE, base, {mr._repo_dim(REPO): {
         "task_done": (2.0, 2), "task_failed": (1.0, 1), "token_input": (500.0, 2)}})
     out = mr.overview_trends([mr._repo_dim(REPO)], base, 60, 3)
@@ -299,6 +300,69 @@ def test_overview_rollup_exception_falls_back_to_live(monkeypatch):
     assert "charts" in ov
 
     monkeypatch.setattr(mr_mod, "overview_trends", orig)
+
+
+def test_rollup_lag_minutes_and_status():
+    """Issue #4336：读侧滞后 = now - 末端桶；状态含 available。"""
+    base = mr.floor_bucket(_now() - timedelta(minutes=4), mr.RES_MINUTE)
+    mr.write_bucket(mr.RES_MINUTE, base, {"global": {"task_done": (1.0, 1)}})
+    assert mr.rollup_lag_minutes(now=base + timedelta(minutes=4)) == pytest.approx(4.0, abs=0.1)
+    status = mr.rollup_status(now=base + timedelta(minutes=4))
+    assert status["available"] is True
+    assert status["lag_minutes"] == pytest.approx(4.0, abs=0.1)
+
+
+def test_zero_activity_bucket_is_recomputed():
+    """Issue #4336：已写入但业务指标全 0 的最近桶要能被重算（源恢复后覆盖冻结的 0）。"""
+    base = mr.floor_bucket(_now() - timedelta(minutes=2), mr.RES_MINUTE)
+    _mk_task("t_rl_zero", REPO, "completed", base + timedelta(seconds=5),
+             base + timedelta(seconds=10), base + timedelta(seconds=20))
+    # 模拟源抖动时写死的零桶（桶已存在 → 不会进入 missing_buckets）
+    mr.write_bucket(mr.RES_MINUTE, base, {mr._repo_dim(REPO): {"task_done": (0.0, 0)}})
+    stats = mr.catch_up(now=base + timedelta(minutes=2), minute_back_min=10,
+                        hour_back_hours=0, max_minutes=10)
+    assert stats["minute_recomputed"] >= 1, stats
+    got = mr.series(["task_done"], [mr._repo_dim(REPO)], base, base, mr.RES_MINUTE)
+    assert got["task_done"] and got["task_done"][0]["value"] == 1.0, got
+
+
+def test_rollup_stale_falls_back_to_live():
+    """Issue #4336：末端桶滞后 >10min → overview_trends 返回 None（总览回退 live）。"""
+    old = mr.floor_bucket(_now() - timedelta(minutes=30), mr.RES_MINUTE)
+    mr.write_bucket(mr.RES_MINUTE, old, {mr._repo_dim(REPO): {
+        "task_done": (2.0, 2), "token_input": (100.0, 2)}})
+    stale = mr.overview_trends([mr._repo_dim(REPO)], old, 60, 31, max_lag_minutes=10)
+    assert stale is None, "落后的 rollup 不得被渲染成趋势"
+    fresh = mr.overview_trends([mr._repo_dim(REPO)], old, 60, 31, max_lag_minutes=60)
+    assert fresh is not None
+
+
+def test_series_and_overview_explicit_when_insight_unavailable(monkeypatch, caplog):
+    """Issue #4336：读侧跨域不可用必须显式（error 日志 + 空/None），禁止静默当真实数据。"""
+    from src.kernel import db_registry
+
+    monkeypatch.setattr(db_registry, "domain_route", lambda d: "unavailable")
+    assert mr.rollup_available() is False
+    now = _now()
+    with caplog.at_level("ERROR"):
+        got = mr.series(["task_done"], [mr._repo_dim(REPO)], now - timedelta(minutes=5), now)
+        trend = mr.overview_trends([mr._repo_dim(REPO)], now - timedelta(minutes=5), 60, 5)
+    assert got["task_done"] == []
+    assert trend is None
+    assert any("unavailable" in str(r.message) for r in caplog.records)
+
+
+def test_metrics_scrape_exposes_rollup_lag():
+    """Issue #4336：/metrics 需暴露 obs_rollup_lag_minutes 与可用性。"""
+    from prometheus_client import generate_latest
+    from src.domains.insight import observability as obs
+
+    base = mr.floor_bucket(_now() - timedelta(minutes=2), mr.RES_MINUTE)
+    mr.write_bucket(mr.RES_MINUTE, base, {"global": {"task_done": (1.0, 1)}})
+    obs.collect_rollup_metrics()
+    body = generate_latest(obs.registry).decode()
+    assert "obs_rollup_lag_minutes" in body
+    assert "obs_rollup_available" in body
 
 
 def _grant(repo_key):
@@ -371,6 +435,8 @@ def test_l1_and_l2_series_routes():
             assert body["global"] is False
             assert body["dim_keys"] == [f"repo:{REPO}"], body["dim_keys"]      # 只含可见仓库
             assert body["series"]["task_done"][-1]["value"] == 2.0, "他人仓库不能被算进来"
+            assert body["source"] == "rollup" and body["available"] is True, body
+            assert "rollup_lag_minutes" in body
             # 未知指标 / 非法分辨率 → 400
             assert cli.get("/api/obs/metrics/series", params={"metric": "nope"}).status_code == 400
             assert cli.get("/api/obs/metrics/series",

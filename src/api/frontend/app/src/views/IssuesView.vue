@@ -1,5 +1,12 @@
 <template>
   <div class="tsk-page isk">
+    <!-- Issue #3734：会话失效软横幅（保留页面，给明确重新登录入口） -->
+    <div v-if="sessionExpired" class="isk-session-banner">
+      <span>⚠ {{ t('board.session_expired') }}</span>
+      <button class="tsk-btn tsk-btn-primary" @click="relogin">
+        {{ t('board.relogin') }}
+      </button>
+    </div>
     <!-- ═══ 加载/错误态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <div v-else-if="!loaded" class="loading">{{ t('loading') }}</div>
@@ -230,6 +237,72 @@
         <div class="tsk-detail isk-detail">
           <template v-if="sel">
             <div v-html="detailCardHtml"></div>
+            <!-- 与全屏详情共用 dispatchDetails；列表右侧详情同样展示下派仓库/子 Issue -->
+            <div v-if="dispatchLoading" class="isk-card isk-dispatch-card">
+              <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
+              <div class="isk-muted">{{ t('loading') }}</div>
+            </div>
+            <div v-else-if="dispatchDetails.length" class="isk-card isk-dispatch-card">
+              <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
+              <div v-for="d in dispatchDetails" :key="'side-dispatch-' + d.id" class="isk-dispatch">
+                <div class="isk-dispatch-head">
+                  <b>{{ t('dispatch.batch') }} #{{ d.id }}</b>
+                  <span class="isk-dispatch-badge">{{ dispatchStatusLabel(d.status) }}</span>
+                  <span class="isk-muted">{{ fmtLocal(d.created_at).substring(0, 16) }}</span>
+                  <span v-if="(d.targets || []).length" class="isk-muted">
+                    {{ (d.targets || []).length }} {{ t('dispatch.targets') }}
+                  </span>
+                </div>
+                <div v-if="!(d.targets || []).length" class="isk-muted">
+                  {{ t('dispatch.empty') }}
+                </div>
+                <div
+                  v-for="tgt in d.targets || []"
+                  :key="d.id + '-side-' + tgt.repo_key"
+                  class="isk-dispatch-target"
+                >
+                  <div class="isk-dispatch-row">
+                    <span>{{ t('dispatch.repo') }}</span>
+                    <a class="isk-link" @click.prevent="openDispatchRepo(tgt)">
+                      {{ bareRepo(tgt.repo_key) }} ↗
+                    </a>
+                  </div>
+                  <div class="isk-dispatch-row">
+                    <span>{{ t('dispatch.scene') }}</span>
+                    <b>{{ tgt.scene_name || tgt.scene_id || '—' }}</b>
+                    <span v-if="tgt.scene_name && tgt.scene_id" class="isk-muted"
+                      >({{ tgt.scene_id }})</span
+                    >
+                  </div>
+                  <div class="isk-dispatch-row">
+                    <span>{{ t('dispatch.issue') }}</span>
+                    <a
+                      v-if="tgt.child_issue_number"
+                      class="isk-link"
+                      :href="vcsUrl(tgt.repo_key, '/issues/' + tgt.child_issue_number)"
+                      target="_blank"
+                      rel="noopener"
+                      >#{{ tgt.child_issue_number }} ↗</a
+                    >
+                    <span v-else class="isk-muted">—</span>
+                  </div>
+                  <div v-if="tgt.pr_number" class="isk-dispatch-row">
+                    <span>PR</span>
+                    <a
+                      class="isk-link"
+                      :href="vcsUrl(tgt.repo_key, '/pull/' + tgt.pr_number)"
+                      target="_blank"
+                      rel="noopener"
+                      >#{{ tgt.pr_number }} ↗</a
+                    >
+                  </div>
+                  <div v-if="tgt.error" class="isk-dispatch-row">
+                    <span></span>
+                    <span class="isk-dispatch-error">{{ tgt.error }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
             <div v-html="reviewBannerHtml"></div>
             <div @click="onPipelineClick($event)" v-html="agentStatusCardHtml"></div>
             <!-- 附件区 -->
@@ -261,24 +334,24 @@
             <!-- 操作按钮行 -->
             <div class="isk-actions">
               <button class="tsk-btn tsk-btn-ghost" @click="openIssueLink(sel)">
-                ↗ {{ td('view_issue') }}
+                ↗ {{ td('detail.view_issue') }}
               </button>
               <button class="tsk-btn tsk-btn-ghost" @click="openTaskConversation(sel)">
-                {{ td('go_conversation') }}
+                {{ td('detail.go_conversation') }}
               </button>
               <button class="tsk-btn tsk-btn-ghost" @click="openCopyModal(sel)">
-                ⎘ {{ td('copy_task') }}
+                ⎘ {{ td('detail.copy_task') }}
               </button>
               <template v-if="!sel.is_pr_event">
                 <button
-                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled'"
+                  v-if="!isTerminal(sel.status)"
                   class="tsk-btn tsk-btn-primary"
                   @click="confirmTaskDone(sel, $event)"
                 >
                   ✓ {{ t('confirm_done') }}
                 </button>
                 <button
-                  v-if="sel.status !== 'completed' && sel.status !== 'cancelled'"
+                  v-if="!isTerminal(sel.status)"
                   :class="
                     isRepoAdmin ? 'tsk-btn tsk-btn-primary isk-admin-btn' : 'tsk-btn tsk-btn-ghost'
                   "
@@ -296,7 +369,7 @@
                   ✕ {{ t('cancel_task') }}
                 </button>
                 <button
-                  v-if="sel.status === 'cancelled'"
+                  v-if="sel.status === 'cancelled' || sel.status === 'failed'"
                   class="tsk-btn tsk-btn-primary"
                   @click="resumeTask(sel)"
                 >
@@ -363,7 +436,11 @@
           <div class="isk-board-head">
             <span
               class="isk-board-dot"
-              :style="{ background: col.color, boxShadow: '0 0 6px ' + col.color + '40' }"
+              :style="{
+                background: col.color,
+                // R-Δ1：光晕同走 color-mix（token 拼不上 alpha 后缀）
+                boxShadow: '0 0 6px ' + 'color-mix(in srgb, ' + col.color + ' 25%, transparent)',
+              }"
             ></span>
             <span class="isk-board-name">{{ col.lbl }}</span>
             <span class="isk-board-cnt">{{ boardColCount(col.k) }}</span>
@@ -490,15 +567,15 @@
         </div>
         <div class="isk-dp-actions">
           <button class="tsk-btn tsk-btn-ghost" @click="openIssueLink(detailView)">
-            ↗ {{ td('view_issue') }}
+            ↗ {{ td('detail.view_issue') }}
           </button>
           <button class="tsk-btn tsk-btn-ghost" @click="openTaskConversation(detailView)">
-            {{ td('go_conversation') }}
+            {{ td('detail.go_conversation') }}
           </button>
           <button class="tsk-btn tsk-btn-ghost" @click="openCopyModal(detailView)">
-            ⎘ {{ td('copy_task') }}
+            ⎘ {{ td('detail.copy_task') }}
           </button>
-          <template v-if="detailView.status !== 'completed' && detailView.status !== 'cancelled'">
+          <template v-if="!isTerminal(detailView.status)">
             <button class="tsk-btn tsk-btn-primary" @click="confirmTaskDone(detailView, $event)">
               ✓ {{ t('confirm_done') }}
             </button>
@@ -519,8 +596,16 @@
               ✕ {{ t('cancel_task') }}
             </button>
           </template>
+          <template v-if="detailView.status === 'failed'">
+            <button
+              class="tsk-btn tsk-btn-ghost isk-danger"
+              @click="cancelTask(detailView, $event)"
+            >
+              ✕ {{ t('cancel_task') }}
+            </button>
+          </template>
           <button
-            v-if="detailView.status === 'cancelled'"
+            v-if="detailView.status === 'cancelled' || detailView.status === 'failed'"
             class="tsk-btn tsk-btn-primary"
             @click="resumeTask(detailView)"
           >
@@ -742,6 +827,14 @@
                 ⚠️ {{ modal.sceneWarn.reason }}
                 <a @click="goSceneRebind">去换绑 →</a>
               </div>
+              <!-- Issue #3508：健康探测接口失败兜底——可读错误 + 重试，不白屏 -->
+              <div v-else-if="modal.sceneHealth.error" class="isk-scene-warn">
+                ⚠️ {{ modal.sceneHealth.error }}
+                <a @click="retrySceneWarn">{{ td('retry') }}</a>
+              </div>
+              <div v-else-if="modal.sceneHealth.loading" class="isk-fld-hint">
+                {{ td('engine_health_checking') }}
+              </div>
             </div>
             <div class="isk-fld-hint">{{ t('create.assignee_hint') }}</div>
             <!-- 附件（创建/PR介入） -->
@@ -789,6 +882,8 @@ import {
   aggregateBoardTasks,
   decideBoardRound,
 } from '../lib/boardRound.js'
+// Issue #3734：轮询决策纯函数（401 立即停机 / 连续失败降频 / 成功复位）
+import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGuard.js'
 
 const G = globalThis
 
@@ -829,6 +924,10 @@ const viewPopover = ref(false)
 const statusExpanded = ref(false)
 const creatorExpanded = ref(false)
 const loadError = ref('')
+// Issue #3734：会话失效态（横幅 + 停轮询）；连续失败计数与当前轮询节奏
+const sessionExpired = ref(false)
+let pollFailures = 0
+let pollIntervalMs = POLL_INTERVAL_MS
 const attachments = reactive({ state: 'idle', list: [] })
 const pipeline = reactive({ loading: false, data: null })
 const deployUrl = ref('')
@@ -858,6 +957,8 @@ const TASK_DEFAULTS = {
   page_title: '需求中心',
   'board.refresh_failed_keep': '看板刷新失败，已保留上次数据',
   'board.retry': '重试',
+  'board.session_expired': '登录已失效，请重新登录',
+  'board.relogin': '重新登录',
   view_mine: '我的需求',
   view_repo_all: '仓库全部',
   view_list: '列表',
@@ -888,6 +989,7 @@ const TASK_DEFAULTS = {
   'status.tag_pending_review': '待审核',
   'status.tag_completed': '已完成',
   'status.tag_cancelled': '已取消',
+  'status.tag_failed': '失败待处置',
   'status.detail_completed': '已完成',
   'status.detail_processing': '处理中',
   'status.detail_pending': '待处理',
@@ -962,13 +1064,18 @@ function td(key, params) {
   const full = 'issues.' + key
   const v = G.I18N.t(full, params)
   if (v && v !== full) return v
-  // 模板里有 td('view_issue') 与 td('detail.view_issue') 两种写法，默认表两种都要能命中，
+  // 默认表按 detail.* 命名；兼容未带 detail. 前缀的历史写法，两种都要能命中，
   // 否则按钮会直接显示 view_issue 这种标识符（2026-11-12 主人报的「按钮显示函数名」）
   const alt = key.indexOf('.') === -1 ? 'detail.' + key : key.replace(/^detail\./, '')
   return ISSUE_DEFAULTS[key] || ISSUE_DEFAULTS[alt] || key
 }
 function t2(key, params) {
   return td(key, params)
+}
+function tp(key, params) {
+  const full = 'pipeline.' + key
+  const v = G.I18N.t(full, params)
+  return v && v !== full ? v : key
 }
 function tc(key) {
   const map = {
@@ -1071,6 +1178,7 @@ function toggleSort() {
 // ═══════════ 状态映射（与老 _mapStatusL/_mapStatus 等价） ═══════════
 function mapStatusL(tk) {
   if (tk.status === 'cancelled') return 'cancelled'
+  if (tk.status === 'failed') return 'failed'
   if (tk.status === 'completed' || tk.stage === 'done') return 'done'
   if (tk.status === 'pending_review' || tk.stage === 'pending_review') return 'pending_review'
   if (tk.status === 'awaiting_input') return 'awaiting_input'
@@ -1078,24 +1186,50 @@ function mapStatusL(tk) {
   if (tk.status === 'processing') return 'in_progress'
   return 'pending'
 }
+// Issue #4234：统一状态词表（单一事实来源）。每个视图状态在这里集中定义：
+//   api      → 看板列游标 / statuses= 筛选下发的服务端原始 status 集（行为不变：pending=active、in_progress=active,processing）
+//   labelKey → 列头、卡片、详情共用的展示名词条键（列名与卡片名从此同源，杜绝两套口径）
+//   fallback → 词条缺失时的兜底文案；strip=true 的词条过 stripTag（与旧 STATUS_LABELS 行为一致）
+const STATUS_VIEW_MAP = {
+  pending: { api: ['active'], labelKey: 'status.tag_pending', fallback: '待处理', strip: true },
+  in_progress: { api: ['active', 'processing'], labelKey: 'status.tag_processing', fallback: '处理中', strip: true },
+  awaiting_input: { api: ['awaiting_input'], labelKey: 'status.tag_awaiting_input', fallback: '待澄清' },
+  pending_review: { api: ['pending_review'], labelKey: 'status.tag_pending_review', fallback: '待审核' },
+  done: { api: ['completed'], labelKey: 'status.tag_completed', fallback: '已完成', strip: true },
+  cancelled: { api: ['cancelled'], labelKey: 'status.tag_cancelled', fallback: '已取消' },
+  failed: { api: ['failed'], labelKey: 'status.tag_failed', fallback: '失败待处置' },
+}
+function viewStatusLabel(k) {
+  const v = STATUS_VIEW_MAP[k]
+  if (!v) return ''
+  const raw = t(v.labelKey) || v.fallback
+  return v.strip ? stripTag(raw) : raw
+}
+// Issue #4234：列游标 / statuses= 筛选的下发口径改由 STATUS_VIEW_MAP 派生（原字面量搬移，值不变）
+const TASK_STATUS_TO_API = Object.fromEntries(
+  Object.entries(STATUS_VIEW_MAP).map(([k, v]) => [k, v.api])
+)
 function stripTag(v) {
   return String(v || '').replace(/<[^>]*>/g, '')
 }
-const STATUS_LABELS = computed(() => ({
-  pending: stripTag(t('status.tag_pending')) || '待处理',
-  in_progress: stripTag(t('status.tag_processing')) || '处理中',
-  awaiting_input: t('status.tag_awaiting_input') || '待澄清',
-  pending_review: t('status.tag_pending_review') || '待审核',
-  done: stripTag(t('status.tag_completed')) || '已完成',
-  cancelled: t('status.tag_cancelled') || '已取消',
-}))
+// 列头文案（看板列名、状态筛选选项、卡片/详情状态点共用）同样从 STATUS_VIEW_MAP 派生
+const STATUS_LABELS = computed(() => {
+  const out = {}
+  Object.keys(STATUS_VIEW_MAP).forEach((k) => {
+    out[k] = viewStatusLabel(k)
+  })
+  return out
+})
+// #4234 状态色走主题语义 token（QA Medium：原硬编码 hex 不随暗色主题适配）：
+// 进行中=accent、待输入=橙、待审核/完成=绿、未开始/已取消=次级文本色。
 const STATUS_COLORS = {
   pending: 'var(--t3)',
-  in_progress: '#3b82f6',
-  awaiting_input: '#f59e0b',
-  pending_review: '#10b981',
+  in_progress: 'var(--a)',
+  awaiting_input: 'var(--or)',
+  pending_review: 'var(--g)',
   done: 'var(--g)',
   cancelled: 'var(--t3)',
+  failed: '#ef4444',
 }
 const STAGE_LABELS = computed(() => ({
   vod: 'VOD',
@@ -1107,57 +1241,37 @@ const STAGE_LABELS = computed(() => ({
   done: t('status.tag_completed') || '已完成',
   '': '—',
 }))
+// 阶段标签色同走语义 token：vod=粉、issue=红、coding=accent、qa=紫、sre=橙、
+// 待审核/完成=绿。
 const STAGE_COLORS = {
-  vod: '#ec4899',
-  issue: '#ef4444',
-  coding: '#3b82f6',
-  qa: '#a855f7',
-  sre: '#f59e0b',
-  pending_review: '#10b981',
+  vod: 'var(--pk)',
+  issue: 'var(--r)',
+  coding: 'var(--a)',
+  qa: 'var(--pu)',
+  sre: 'var(--or)',
+  pending_review: 'var(--g)',
   done: 'var(--g)',
   '': 'var(--t3)',
+}
+// Issue #4238：卡片终态判定单点（completed/cancelled/failed 均不可再走确认完成/管理员确认）。
+function isTerminal(status) {
+  return status === 'completed' || status === 'cancelled' || status === 'failed'
 }
 function statusInfo(tk) {
   const ms = mapStatusL(tk)
   const m = {
-    pending: {
-      ic: '#',
-      cls: 'tsk-tag-p',
-      rIc: 'tsk-ic-p',
-      text: t('status.tag_pending') || '待处理',
-    },
-    in_progress: {
-      ic: '⏳',
-      cls: 'tsk-tag-pr',
-      rIc: 'tsk-ic-pr',
-      text: t('status.tag_processing') || '处理中',
-    },
-    awaiting_input: {
-      ic: '?',
-      cls: 'tsk-tag-pr',
-      rIc: 'tsk-ic-pr',
-      text: t('status.tag_awaiting_input') || '待澄清',
-    },
-    pending_review: {
-      ic: '◉',
-      cls: 'tsk-tag-pr',
-      rIc: 'tsk-ic-pr',
-      text: t('status.tag_pending_review') || '待审核',
-    },
-    done: {
-      ic: '✓',
-      cls: 'tsk-tag-d',
-      rIc: 'tsk-ic-d',
-      text: t('status.tag_completed') || '已完成',
-    },
-    cancelled: {
-      ic: '✕',
-      cls: 'tsk-tag-d',
-      rIc: 'tsk-ic-d',
-      text: t('status.tag_cancelled') || '已取消',
-    },
+    pending: { ic: '#', cls: 'tsk-tag-p', rIc: 'tsk-ic-p' },
+    in_progress: { ic: '⏳', cls: 'tsk-tag-pr', rIc: 'tsk-ic-pr' },
+    awaiting_input: { ic: '?', cls: 'tsk-tag-pr', rIc: 'tsk-ic-pr' },
+    pending_review: { ic: '◉', cls: 'tsk-tag-pr', rIc: 'tsk-ic-pr' },
+    done: { ic: '✓', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
+    cancelled: { ic: '✕', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
+    // Issue #4238：失败待处置用独立失败样式，不再复用完成/取消的绿色完成态。
+    failed: { ic: '!', cls: 'tsk-tag-f', rIc: 'tsk-ic-f' },
   }
-  return m[ms] || m.pending
+  const c = m[ms] || m.pending
+  // Issue #4234：卡片状态点文案与列头同源（STATUS_VIEW_MAP），列「处理中」卡「待处理」不再出现
+  return { ic: c.ic, cls: c.cls, rIc: c.rIc, text: viewStatusLabel(ms) || viewStatusLabel('pending') }
 }
 
 // ═══════════ 过滤/分页 ═══════════
@@ -1255,6 +1369,7 @@ const statusOpts = computed(() => [
   { k: 'pending_review', lbl: STATUS_LABELS.value.pending_review },
   { k: 'done', lbl: STATUS_LABELS.value.done },
   { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled },
+  { k: 'failed', lbl: STATUS_LABELS.value.failed },
 ])
 const assignees = computed(() =>
   [...new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))].sort()
@@ -1340,6 +1455,7 @@ const boardCols = computed(() => [
     lbl: STATUS_LABELS.value.pending_review,
     color: STATUS_COLORS.pending_review,
   },
+  { k: 'failed', lbl: STATUS_LABELS.value.failed, color: STATUS_COLORS.failed },
   { k: 'done', lbl: STATUS_LABELS.value.done, color: STATUS_COLORS.done },
   { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled, color: STATUS_COLORS.cancelled },
 ])
@@ -1366,13 +1482,17 @@ const BOARD_CURSOR_OF_COL = {
   pending_review: 'pending_review',
   done: 'done',
   cancelled: 'cancelled',
+  failed: 'failed',
 }
+// Issue #4234：游标 statuses 口径同样由 STATUS_VIEW_MAP 派生（待处理+进行中共用一条
+// active_flow 游标 = 两列 api 集合并集，值仍为 'active,processing'，行为不变）
 const BOARD_CURSOR_STATUSES = {
-  active_flow: 'active,processing',
-  awaiting_input: 'awaiting_input',
-  pending_review: 'pending_review',
-  done: 'completed',
-  cancelled: 'cancelled',
+  active_flow: [...new Set([...TASK_STATUS_TO_API.pending, ...TASK_STATUS_TO_API.in_progress])].join(','),
+  awaiting_input: TASK_STATUS_TO_API.awaiting_input.join(','),
+  pending_review: TASK_STATUS_TO_API.pending_review.join(','),
+  done: TASK_STATUS_TO_API.done.join(','),
+  cancelled: TASK_STATUS_TO_API.cancelled.join(','),
+  failed: TASK_STATUS_TO_API.failed.join(','),
 }
 const colCursor = reactive({}) // cursor -> {page, hasMore, loading, total, seq}
 // Issue #2649：整刷回合化（旧前端 issues.js 的语义等价迁移）
@@ -1442,6 +1562,11 @@ function boardFetch(key, opts) {
   if (!repo || !cur) return Promise.resolve()
   const merge = !!(opts && opts.merge)
   const round = (opts && opts.round) || null
+  // Issue #3734：会话已失效时整轮短路（把每轮 5 条 401 压到 1 条），回合照常收敛。
+  if (sessionExpired.value) {
+    if (round) abandonBoardRound(round)
+    return Promise.resolve()
+  }
   const epoch = boardEpoch.value // Issue #2649：捕获回合序号，reset 后过期响应整体丢弃
   if (cur.loading) {
     // Issue #2649（QA 第 2 轮）：列在途时本次取数跳过，但回合必须收敛——否则
@@ -1484,6 +1609,7 @@ function boardFetch(key, opts) {
       if (epoch !== boardEpoch.value) return // Issue #2649：过期回合（then 侧丢弃）
       if (seq !== cur.seq) return // 已被本列更新的请求取代
       cur.loading = false
+      notePollSuccess() // Issue #3734：任一列成功即复位失败计数与 30s 节奏
       const items = d.issues || d.tasks || []
       // 游标推进：整刷（含渐进）与滚动追加都要推进——否则滚到底永远重拉 page=1
       if (!merge || round) cur.page = page + 1
@@ -1514,10 +1640,19 @@ function boardFetch(key, opts) {
         if (round) abandonBoardRound(round)
         return
       }
+      // Issue #3734：401/会话失效 → 收敛回合并立即停轮询（不再等下一个 30s 周期）。
+      // 放在 left-view 守卫之前：api.js 先 showLogin 再广播，_currentView 已清空，
+      // 若被守卫拦掉就看板不会进入失效态（横幅丢失）。
+      if (isAuthError(e) || sessionExpired.value) {
+        if (round) abandonBoardRound(round)
+        markSessionExpired()
+        return
+      }
       if (G.window._currentView !== 'tasks') {
         if (round) abandonBoardRound(round)
         return
       }
+      notePollFailure(e) // Issue #3734：非 401 连续失败达 3 次 → 降频 60s
       if (round) {
         round.failed = true
         round.error = e
@@ -1677,9 +1812,13 @@ function stageStyle(tk) {
   return { color: c, background: 'color-mix(in srgb, ' + c + ' 9%, transparent)' }
 }
 function radarBg(tk) {
+  // R-Δ1：token 迁移后不得按位拼 alpha（var(--xx) 拼不上）；改 color-mix 生成半透明档，
+  // 明暗主题与 token 同源，雷达扫描在两主题下均可见（同 stageStyle 的既有先例）。
   const c = stageColor(tk)
   return {
-    background: 'conic-gradient(from 0deg, transparent 0deg, ' + c + '14 40deg, transparent 90deg)',
+    background:
+      'conic-gradient(from 0deg, transparent 0deg, ' +
+      'color-mix(in srgb, ' + c + ' 10%, transparent) 40deg, transparent 90deg)',
   }
 }
 
@@ -1690,9 +1829,13 @@ const detailTarget = computed(
 const detailCardHtml = computed(() => {
   const tk = detailTarget.value
   if (!tk || tk.is_pr_event) return ''
-  const isDone = tk.status === 'completed'
-  const isProc = tk.status === 'processing'
-  const isCancelled = tk.status === 'cancelled'
+  // Issue #4234：详情状态点改走 mapStatusL 派生口径（与看板列/卡片同源）——
+  // status=active 且 stage 已在流水线内时不再误显「待处理」
+  const ms = mapStatusL(tk)
+  const isDone = ms === 'done'
+  const isProc = ms === 'in_progress'
+  const isCancelled = ms === 'cancelled'
+  const isFailed = ms === 'failed'
   const reasonText =
     tk.completed_reason === 'issue_closed'
       ? t('status.reason_issue_closed')
@@ -1705,11 +1848,13 @@ const detailCardHtml = computed(() => {
             : tk.completed_reason || ''
   const tagText = isCancelled
     ? t('status.tag_cancelled') || '已取消'
-    : isDone
-      ? t('status.detail_completed') + reasonText
-      : isProc
-        ? t('status.detail_processing')
-        : t('status.detail_pending')
+    : isFailed
+      ? t('status.tag_failed') || '失败待处置'
+      : isDone
+        ? t('status.detail_completed') + reasonText
+        : isProc
+          ? t('status.detail_processing')
+          : t('status.detail_pending')
   const sceneName = tk.scene_id ? tk.scene_name || tk.scene_id : '—'
   const sceneBadge =
     tk.scene_source === 'vod'
@@ -1730,9 +1875,11 @@ const detailCardHtml = computed(() => {
     ? 'var(--g)'
     : isCancelled
       ? 'var(--t3)'
-      : isProc
-        ? '#3b82f6'
-        : 'var(--t3)'
+      : isFailed
+        ? '#ef4444'
+        : isProc
+          ? '#3b82f6'
+          : 'var(--t3)'
   return `
     <div class="isk-card isk-card-rel">
       <div class="isk-card-tt">${esc(td('detail_title'))}</div>
@@ -1780,12 +1927,16 @@ const agentStatusCardHtml = computed(() => {
     const isRunningS = s.status === 'running'
     const isCompletedS = s.status === 'completed'
     const isFailedS = s.status === 'failed'
-    const pulseStyle = isRunningS ? ';animation:iskPulse 1.2s ease-in-out infinite' : ''
+    // Pulse via a class: Vue renames @keyframes inside a scoped style block
+    // (iskPulse-<hash>) and never rewrites an inline animation name, so an
+    // inline `animation:iskPulse ...` silently stops matching and the dot
+    // stops breathing.
+    const pulseCls = isRunningS ? ' isk-pulse' : ''
     const seq = s.latest_seq
     const clickable = (isRunningS || isCompletedS || isFailedS) && seq
     const clickAttr = clickable ? ` data-isk-jump="${seq}" style="cursor:pointer"` : ''
     html += `<div class="isk-node"${clickAttr}>`
-    html += `<div class="isk-node-dot" style="background:${si.bg}${pulseStyle}">${si.icon}</div>`
+    html += `<div class="isk-node-dot${pulseCls}" style="background:${si.bg}">${si.icon}</div>`
     html += `<span class="isk-node-lbl" style="color:${si.color}">${esc(s.label || s.agent || '')}</span>`
     html += '</div>'
     if (i < statuses.length - 1) {
@@ -1878,7 +2029,7 @@ const pipelineCardHtml = computed(() => {
     html +=
       '<div style="font-size:11px;color:var(--r);background:rgba(255,59,48,.08);' +
       'border-radius:8px;padding:6px 10px;margin-bottom:10px"><b>' +
-      esc(t('pipeline.status_failed')) +
+      esc(tp('status_failed')) +
       '</b> · ' +
       esc(String(data.failed_node_name)) +
       '</div>'
@@ -1915,7 +2066,8 @@ const pipelineCardHtml = computed(() => {
               : isSkipped
                 ? 'var(--t3)'
                 : 'var(--chip-bg)'
-      const pulse = isCurrent ? ';animation:iskPulse 1.2s ease-in-out infinite' : ''
+      // Pulse via a class, for the same reason as the agent-status dots above.
+      const pulseCls = isCurrent ? ' isk-pulse' : ''
       const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
       // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
       const clickable = isCurrent || isCompleted || isFailed || isCancelledN
@@ -1927,7 +2079,7 @@ const pipelineCardHtml = computed(() => {
       const cursor = clickable ? ';cursor:pointer' : ''
       const icon = isCompleted ? '✓' : isFailed ? '✕' : isCancelledN ? '⊘' : isSkipped ? '–' : i + 1
       html += `<div class="isk-fnode"${clickAttr} style="cursor:${clickable ? 'pointer' : 'default'}">`
-      html += `<div class="isk-fdot" style="background:${bg}${pulse}">${icon}</div>`
+      html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
       html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}</span>`
       html += '</div>'
       if (i < nodes.length - 1) {
@@ -2054,15 +2206,26 @@ function dispatchStatusLabel(status) {
   return DISPATCH_STATUS_LABELS[String(status || '')] || String(status || '—')
 }
 function dispatchTaskOrgId(tk) {
-  return String((tk && tk.org_id) || '')
+  // 只认 Issue 自己的组织归属；不回退 localStorage，避免跨组织同号议题误读批次。
+  return tk && tk.org_id ? String(tk.org_id) : ''
 }
 function loadDispatchDetails(tk) {
   const seq = ++dispatchReqSeq
   dispatchDetails.value = []
   const orgId = dispatchTaskOrgId(tk)
-  // 子 Issue 看父组织需求；组织需求看自己。
-  const issueNumber = Number((tk && (tk.parent_issue_number || tk.issue_number)) || 0)
-  if (!tk || tk.is_pr_event || !orgId || !issueNumber) {
+  // 只有「组织需求本身」（组织仓库里的父需求）才展示下派详情。
+  // 关联仓库里的子 Issue 带 parent_issue_id / parent_issue_number，不展示父需求的下派卡片。
+  let _parentRaw = ''
+  for (const _cand of [tk && tk.parent_issue_id, tk && tk.parent_issue_number]) {
+    const _v = String(_cand || '').replace(/^#/, '')
+    if (_v && _v !== '0') {
+      _parentRaw = _v
+      break
+    }
+  }
+  const _ownRaw = String((tk && tk.issue_number) || '').replace(/^#/, '')
+  const issueNumber = Number(_ownRaw) || 0
+  if (!tk || tk.is_pr_event || !orgId || !issueNumber || _parentRaw) {
     dispatchLoading.value = false
     return
   }
@@ -2101,8 +2264,17 @@ function openDispatchRepo(t) {
   const parts = fullName.split('/')
   if (parts.length < 2) return
   const tk = currentDetailTask() || {}
+  let orgId = String((tk && tk.org_id) || '').trim()
+  if (!orgId) {
+    try {
+      orgId = String(localStorage.getItem('current_org_id') || '').trim()
+    } catch (e) {
+      orgId = ''
+    }
+  }
   try {
-    if (tk.org_id) localStorage.setItem('current_org_id', String(tk.org_id))
+    // 关联仓库跳转必须保留当前组织上下文，不能落回个人空间。
+    if (orgId) localStorage.setItem('current_org_id', orgId)
   } catch (e) {
     /* ignore */
   }
@@ -2116,13 +2288,16 @@ function openDispatchRepo(t) {
       owner: parts[0],
       name: parts[1],
       repoKey: repoKey,
-      orgId: tk.org_id || '',
+      orgId: orgId,
     })
+    // 同步侧边栏仓库/顶栏组织上下文，避免目标仓页面显示成个人空间。
+    if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
     if (typeof G.app.nav === 'function') G.app.nav('tasks', issueNumber)
     return
   }
   if (typeof G.selectRepo === 'function') {
     G.selectRepo(fullName, parts[0], parts[1], repoKey)
+    if (G.app && typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
   } else if (G.app && typeof G.app.switchRepo === 'function') {
     G.app.switchRepo(repoKey)
   }
@@ -2131,7 +2306,14 @@ watch(
   function () {
     const tk = currentDetailTask()
     return tk
-      ? [tk.id, tk.org_id, tk.issue_number, tk.parent_issue_number, tk.is_pr_event].join('|')
+      ? [
+          tk.id,
+          tk.org_id,
+          tk.issue_number,
+          tk.parent_issue_number,
+          tk.parent_issue_id,
+          tk.is_pr_event,
+        ].join('|')
       : ''
   },
   function () {
@@ -2666,7 +2848,8 @@ const modal = reactive({
   desc: '',
   sceneId: '',
   scenes: [],
-  sceneWarn: null, // {reason, sceneId}
+  sceneWarn: null, // {reason, sceneId}（Issue #3508：由 engine-status 按需探测生成）
+  sceneHealth: { loading: false, error: '' }, // Issue #3508：健康探测请求态（可重试）
   error: '',
   submitting: false,
   crossTargets: [],
@@ -2796,13 +2979,7 @@ function loadScenes(repoName, withOfflineWarn) {
       modal.scenes = (d.scenes || []).map(function (s) {
         return {
           id: s.id,
-          label:
-            (s.display_name || s.name || s.id) +
-            (s.scope === 'repo' ? ' 【仓库级】' : '') +
-            (withOfflineWarn && s.all_offline ? ' ⚠️' : ''),
-          all_offline: !!s.all_offline,
-          offline_nodes: s.offline_nodes || [],
-          sre_unbound: !!s.sre_unbound,
+          label: (s.display_name || s.name || s.id) + (s.scope === 'repo' ? ' ' + td('repo_scope_tag') : ''),
         }
       })
       updateSceneWarn()
@@ -2811,20 +2988,77 @@ function loadScenes(repoName, withOfflineWarn) {
       /* ignore */
     })
 }
+// ═══ Issue #3508：引擎健康按需探测（双指标 + 错误兜底可重试）═══
+// with-pipeline 自 Issue #501 起不再返回 all_offline——旧实现读不到字段导致
+// 健康告警永远不显示（用户反馈「不好查看」）。这里改为选中场景后按需
+// 调用 /scenes/{id}/engine-status，区分「物理不可达」与「健康分不足」双指标。
+function buildSceneWarn(sceneId, d) {
+  if (d && d.degraded) {
+    modal.sceneHealth.error = d.error || td('engine_health_error')
+    return null
+  }
+  const offline = (d && d.offline_nodes) || []
+  const lowScore = (d && d.low_score_nodes) || []
+  // Issue #3396：SRE 空绑定 = 广播模式，不再作为告警条件（sre_unbound 恒 False）。
+  if (!offline.length && !lowScore.length) return null
+  const parts = []
+  if (offline.length) parts.push(td('engine_unreachable_nodes', { nodes: offline.join('、') }))
+  if (lowScore.length) parts.push(td('engine_low_score_nodes', { nodes: lowScore.join('、') }))
+  const reasons = ((d && d.engines) || [])
+    .filter(function (e) {
+      return e.reason
+    })
+    .map(function (e) {
+      const code = e.health_reason
+      return e.name + ': ' + (code ? td('engine_reason_' + code) : '')
+    })
+  const reason =
+    td('scene_engine_warning_prefix') +
+    parts.join('；') +
+    td('scene_engine_warning_suffix') +
+    (reasons.length ? td('scene_engine_reason_prefix') + reasons.join('；') : '。')
+  return { sceneId: sceneId, reason: reason }
+}
+function fetchSceneEngineWarn(sceneId) {
+  const repo = currentRepo()
+  const repoName = repo ? repo.fullName || (repo.owner || '') + '/' + (repo.name || '') : ''
+  modal.sceneHealth.loading = true
+  modal.sceneHealth.error = ''
+  API()
+    .get(
+      '/scenes/' +
+        encodeURIComponent(sceneId) +
+        '/engine-status?repo=' +
+        encodeURIComponent(repoName)
+    )
+    .then(function (d) {
+      // Issue #3508：快速切换场景时丢弃过期响应，避免告警挂到错误场景
+      if (modal.sceneId !== sceneId) return
+      modal.sceneHealth.loading = false
+      const warn = buildSceneWarn(sceneId, d)
+      modal.sceneWarn = warn // 无异常时为 null（探测失败不阻塞创建）
+    })
+    .catch(function (e) {
+      // Issue #3508：过期请求（已切换到别的场景）不覆盖当前场景的告警/错误
+      if (modal.sceneId !== sceneId) return
+      // 接口错误兜底：可读错误 + 重试入口，不白屏、不静默
+      modal.sceneHealth.loading = false
+      modal.sceneHealth.error =
+        td('engine_health_error_prefix') +
+        ((e && e.detail && e.detail.message) || (e && e.message) || td('retry_later'))
+      modal.sceneWarn = null
+    })
+}
+function retrySceneWarn() {
+  if (modal.sceneId) fetchSceneEngineWarn(modal.sceneId)
+}
 function updateSceneWarn() {
   modal.sceneWarn = null
+  modal.sceneHealth.error = ''
   if (modal.mode !== 'create') return
   const s = modal.scenes.find((x) => x.id === modal.sceneId)
-  if (!s || !s.all_offline) return
-  const nodes = (s.offline_nodes || []).join('、')
-  modal.sceneWarn = {
-    sceneId: s.id,
-    reason: s.sre_unbound
-      ? 'SRE 节点未选择机器（SRE 不支持广播模式），部署任务无法执行。请为 SRE 节点绑定个人或仓库级机器。'
-      : '该场景绑定的引擎当前全部离线' +
-        (nodes ? '（离线节点：' + nodes + '）' : '') +
-        '，创建后任务将无法派发。',
-  }
+if (!s) return
+  fetchSceneEngineWarn(s.id)
 }
 function goSceneRebind() {
   modal.open = false
@@ -3015,7 +3249,7 @@ function saveDeployUrl() {
   if (!repo) return
   const url = deployDraft.value.trim()
   if (url && !url.startsWith('http://') && !url.startsWith('https://')) {
-    app().showToast(t('save_failed', { msg: 'URL 必须以 http:// 或 https:// 开头' }))
+    app().showToast(td('save_failed', { msg: 'URL 必须以 http:// 或 https:// 开头' }))
     return
   }
   API()
@@ -3023,10 +3257,10 @@ function saveDeployUrl() {
     .then(function () {
       deployUrl.value = url
       deployEditing.value = false
-      app().showToast(t('deploy_url_saved'))
+      app().showToast(td('deploy_url_saved'))
     })
     .catch(function (e) {
-      app().showToast(t('save_failed', { msg: (e.detail && e.detail.message) || e.message }))
+      app().showToast(td('save_failed', { msg: (e.detail && e.detail.message) || e.message }))
     })
 }
 function deployLongPressStart() {
@@ -3047,16 +3281,9 @@ function deployLongPressEnd() {
 //   opts.append：列表滚动追加下一屏；opts.merge：轮询只拉第 1 屏做增量对账；缺省：重置回第 1 屏
 // Issue #2984d027a：重置类请求不再用 loading 闸门拦截（重复进页的第二发会被 nav 的 abort 吃掉 → 永久卡加载），
 //   改由 taskReqSeq 让最新一发胜出；只有滚动追加做并发去重。
-// 状态 → 服务端 issue.status 多值映射（statuses= 参数）；in_progress 下发 active+processing，
+// 状态 → 服务端 issue.status 多值映射（statuses= 参数）：Issue #4234 起由 STATUS_VIEW_MAP
+// 统一派生（见上方 mapStatusL 区块），此处不再重复定义；in_progress 下发 active+processing，
 //   服务端粗筛后仍由 filtered 按 stage 精筛（保持旧口径）。
-const TASK_STATUS_TO_API = {
-  pending: ['active'],
-  in_progress: ['active', 'processing'],
-  awaiting_input: ['awaiting_input'],
-  pending_review: ['pending_review'],
-  done: ['completed'],
-  cancelled: ['cancelled'],
-}
 // 重置回第 1 屏（筛选/搜索/板↔列表切换/换模式）：看板走列游标，列表走全局分屏
 function resetAndLoad() {
   tasksHasMore.value = false
@@ -3144,6 +3371,7 @@ function loadTasks(opts) {
         tasksAppendLoading.value = false
         return // stale guard
       }
+      notePollSuccess() // Issue #3734：成功即复位失败计数与 30s 节奏
       tasksAppendLoading.value = false
       tasksLoading.value = false
       const items = d.issues || d.tasks || []
@@ -3266,9 +3494,18 @@ function loadTasks(opts) {
         loaded.value = true
         return
       }
+      // Issue #3734：401/会话失效 → 停轮询 + 会话失效横幅（不再裸发下个周期）。
+      // 置于 left-view 守卫之前：api.js 先 showLogin 再广播，_currentView 已清空。
+      if (isAuthError(e) || sessionExpired.value) {
+        G.window._pendingTaskDetailId = null
+        G.window._deeplinkIssueNumber = null
+        markSessionExpired()
+        return
+      }
       if (G.window._currentView !== 'tasks') return
       G.window._pendingTaskDetailId = null
       G.window._deeplinkIssueNumber = null
+      notePollFailure(e) // Issue #3734：非 401 连续失败达 3 次 → 降频 60s
       loadError.value = t('load_failed', { msg: e.message })
       loaded.value = true
     })
@@ -3288,6 +3525,7 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         id: d.issue_id,
         issue_number: d.number,
         number: d.number,
+        org_id: d.org_id || '',
         title: d.title || '',
         status: d.task_status || 'active',
         task_status: d.task_status || '',
@@ -3298,7 +3536,7 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         creator: d.creator || '',
         is_subtask_mode: d.is_subtask_mode || 0,
         parent_issue_id: d.parent_issue_id || '',
-        repo_key: repo.repoKey || repo.fullName || '',
+        repo_key: d.repo_key || repo.repoKey || repo.fullName || '',
         created_at: '',
         events_count: d.events_count || 0,
         is_running: false,
@@ -3382,25 +3620,80 @@ function armLoadWatchdog() {
 function disarmLoadWatchdog() {
   if (_loadWatchdog) { clearTimeout(_loadWatchdog); _loadWatchdog = null }
 }
-function startPoll() {
+// Issue #3734：401 判定（API 层把 401 挂在 e.status 上）
+function isAuthError(e) {
+  return !!e && (e.status === 401 || e.status === '401')
+}
+// Issue #3734：会话失效收敛——停机 + 收敛在途回合 + 展示重新登录横幅（幂等）
+function markSessionExpired() {
+  stopPoll()
+  if (sessionExpired.value) return
+  sessionExpired.value = true
+  loadError.value = ''
+  loaded.value = true
+  if (boardRound.value) abandonBoardRound(boardRound.value)
+}
+// Issue #3734：成功即复位失败计数；若已降频，恢复 30s 节奏（清旧 timer 防双跑）
+function notePollSuccess() {
+  pollFailures = 0
+  if (pollIntervalMs !== POLL_INTERVAL_MS) {
+    pollIntervalMs = POLL_INTERVAL_MS
+    if (pollTimer) armPollTimer()
+  }
+}
+// Issue #3734：失败计数 → 401 停机 / 连续 3 次降频 60s
+function notePollFailure(e) {
+  if (isAuthError(e) || sessionExpired.value) {
+    markSessionExpired()
+    return
+  }
+  pollFailures += 1
+  const action = nextPollAction({
+    status: e && e.status,
+    failures: pollFailures,
+    sessionExpired: sessionExpired.value,
+  })
+  if (action === 'stop') {
+    markSessionExpired()
+    return
+  }
+  if (action === 'degrade') {
+    pollIntervalMs = pollIntervalFor(action)
+    if (pollTimer) armPollTimer()
+  }
+}
+// Issue #3734：按当前节奏挂表（先清旧 timer，确保任何路径都不会双定时器）
+function armPollTimer() {
   if (pollTimer) clearInterval(pollTimer)
-  pollTimer = setInterval(function () {
-    const needRefresh = tasks.value.some(function (tk) {
-      return (
-        ((tk.status === 'active' || tk.status === 'processing') && tk.scene_source !== 'vod') ||
-        tk.status === 'processing'
-      )
-    })
-    if (needRefresh) {
-      // Issue #926：分屏视图只刷新第 1 屏做增量对账，不重置已滚动加载的分屏
-      if (boardPagedView.value) loadBoardAll({ merge: true })
-      else if (serverPagedView.value) loadTasks({ merge: true })
-      else loadTasks()
-    } else {
-      clearInterval(pollTimer)
-      pollTimer = null
-    }
-  }, 30000)
+  pollTimer = null
+  if (!sessionExpired.value) pollTimer = setInterval(pollTick, pollIntervalMs)
+}
+function pollTick() {
+  if (sessionExpired.value) {
+    stopPoll()
+    return
+  }
+  const needRefresh = tasks.value.some(function (tk) {
+    return (
+      ((tk.status === 'active' || tk.status === 'processing') && tk.scene_source !== 'vod') ||
+      tk.status === 'processing'
+    )
+  })
+  if (needRefresh) {
+    // Issue #926：分屏视图只刷新第 1 屏做增量对账，不重置已滚动加载的分屏
+    if (boardPagedView.value) loadBoardAll({ merge: true })
+    else if (serverPagedView.value) loadTasks({ merge: true })
+    else loadTasks()
+  } else {
+    stopPoll()
+  }
+}
+function startPoll() {
+  // Issue #3734：开场复位（重新登录后重启轮询不该继承旧的失效态/失败计数）
+  pollFailures = 0
+  pollIntervalMs = POLL_INTERVAL_MS
+  sessionExpired.value = false
+  armPollTimer()
 }
 function stopPoll() {
   if (pollTimer) {
@@ -3410,6 +3703,8 @@ function stopPoll() {
 }
 // app.js 离开 tasks 时调用（typeof 判空安全，保持函数名契约）
 G.window._stopScenePoll = stopPoll
+// Issue #3734：与 _stopScenePoll 对称——重新登录后 app.js 无需重挂 Vue 组件即可回启轮询
+G.window._startScenePoll = startPoll
 
 // ═══════════ 跨模块桥接（window 契约） ═══════════
 // 批8 EventView「返回需求详情」按钮引用（legacy 从未定义——本批补齐）
@@ -3437,8 +3732,18 @@ watch(serverPagedView, function () {
   })
 })
 
+// Issue #3734：api.js 401 清 token 后广播；看板收到即停机并给出重新登录入口
+function onSessionExpired() {
+  // 不按 _currentView 过滤：api.js 先 showLogin（会清空 _currentView）再广播，
+  // 过滤会导致看板永远进不了失效态、横幅丢失；停机本身幂等且组件重挂会复位。
+  markSessionExpired()
+}
+function relogin() {
+  if (app() && app().showLogin) app().showLogin()
+}
 onMounted(function () {
   G.window._currentView = 'tasks' // renderTasks 入口契约（app.js 已设，防御性再设）
+  G.window.addEventListener('grape:session-expired', onSessionExpired)
   // Issue #341: 纯数字 param 视为深链 issue_number
   if (
     props.initialParam !== undefined &&
@@ -3458,6 +3763,7 @@ onMounted(function () {
   armLoadWatchdog()
 })
 onBeforeUnmount(function () {
+  G.window.removeEventListener('grape:session-expired', onSessionExpired)
   disarmLoadWatchdog()
   stopPoll()
   teardownListObserver()
@@ -4206,6 +4512,23 @@ onBeforeUnmount(function () {
   flex-shrink: 0;
   min-height: 0;
 }
+/* Issue #3734：会话失效横幅（顶部居中的可点击重新登录入口） */
+.isk-session-banner {
+  position: relative;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--c-issue) 14%, transparent);
+  color: var(--c-issue);
+  font-size: 12px;
+}
+.isk-session-banner .tsk-btn {
+  padding: 1px 10px;
+  font-size: 12px;
+}
 /* Issue #2649：整刷失败的软横幅（绝对定位于看板顶部，不挤占列宽） */
 .isk-board-banner {
   position: absolute;
@@ -4706,10 +5029,10 @@ onBeforeUnmount(function () {
   margin-top: 4px;
   padding: 8px 12px;
   border-radius: 8px;
-  background: rgba(245, 158, 11, 0.08);
-  border: 1px solid rgba(245, 158, 11, 0.3);
+  background: color-mix(in srgb, var(--c-warning) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c-warning) 30%, transparent);
   font-size: 12px;
-  color: #b45309;
+  color: var(--c-warning);
   line-height: 1.6;
   display: flex;
   align-items: center;
@@ -4747,5 +5070,12 @@ onBeforeUnmount(function () {
     transform: scale(1.1);
     box-shadow: 0 0 0 6px rgba(59, 130, 246, 0);
   }
+}
+/* Running-node pulse. The animation declaration must live in this scoped
+   block so the compiler renames it together with the @keyframes above; an
+   inline style would keep the unhashed name and match nothing. */
+.isk :deep(.isk-fdot.isk-pulse),
+.isk :deep(.isk-node-dot.isk-pulse) {
+  animation: iskPulse 1.2s ease-in-out infinite;
 }
 </style>

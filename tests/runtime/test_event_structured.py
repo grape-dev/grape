@@ -152,10 +152,9 @@ def test_report_messages_writes_to_events_agent_logs():
             {"type": "step_start", "data": {"step": 1}},
             {"type": "tool_use", "data": {"tool": "read", "input": {"filePath": "/x"}}},
         ])
-    with db_lock:
-        c = db.cursor()
-        c.execute("SELECT agent_logs FROM events WHERE seq=?", (8260,))
-        logs = json.loads(c.fetchone()[0] or "[]")
+    # Issue #4366：agent_logs 已拆进 append-only 子表，统一走带上限的读侧
+    from src.domains.runtime.event_store import get_agent_logs
+    logs, _truncated = get_agent_logs(8260)
     assert len(logs) >= 2
     kinds = [l["type"] for l in logs]
     assert "step_start" in kinds and "tool_use" in kinds

@@ -9,7 +9,10 @@ import os
 import shutil
 
 from src.kernel.config import log
-from src.domains.runtime.storage import StorageBackend
+from src.domains.runtime.storage import (
+    StorageBackend, STORAGE_KIND_ERROR, STORAGE_KIND_MISSING,
+    STORAGE_KIND_OK, STORAGE_KIND_UPSTREAM,
+)
 
 
 class LocalStorage(StorageBackend):
@@ -53,6 +56,23 @@ class LocalStorage(StorageBackend):
         except Exception as e:
             log.warning(f"LocalStorage read failed {key}: {e}")
             return None
+
+    def read_object(self, key: str) -> tuple[bytes | None, str, dict | None]:
+        """带分类读（Issue #4413 S3）：本地后端缺失=missing，读失败=upstream。"""
+        try:
+            p = self._path(key)
+        except ValueError as e:
+            return None, STORAGE_KIND_ERROR, {"op": "get", "status": 0,
+                                              "kind": STORAGE_KIND_ERROR, "message": str(e)}
+        if not os.path.isfile(p):
+            return None, STORAGE_KIND_MISSING, None
+        try:
+            with open(p, "rb") as f:
+                return f.read(), STORAGE_KIND_OK, None
+        except Exception as e:
+            return None, STORAGE_KIND_UPSTREAM, {"op": "get", "status": 0,
+                                                "kind": STORAGE_KIND_UPSTREAM,
+                                                "message": str(e)}
 
     def read_file(self, key: str, local_path: str) -> bool:
         data = self.read_bytes(key)

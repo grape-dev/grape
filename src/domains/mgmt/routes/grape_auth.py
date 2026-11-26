@@ -1161,14 +1161,22 @@ def get_me(user: dict = Depends(require_no_session_token)):
     }
 
 class UpdateProfileBody(BaseModel):
-    nickname: str = ""
-    avatar_url: str = ""
+    # Issue #4342 B：缺省一律 None（未提供），空串是合法值（显式清空），
+    # 不能兼作「未提供」标记；显式携带与否由 exclude_unset 区分。
+    nickname: "str | None" = None
+    avatar_url: "str | None" = None
 
 @router.put("/profile", operation_id="grape_auth_update_profile")
 def update_profile(body: UpdateProfileBody, user: dict = Depends(require_no_session_token)):
     """更新昵称/头像。"""
-    update_profile_fn = grape_account_db.update_profile
-    ok = update_profile_fn(user["id"], nickname=body.nickname, avatar_url=body.avatar_url)
+    # Issue #4342：按「字段是否显式出现在请求体」决定下发——只改昵称时
+    # avatar_url 不进 SET，不再把库中头像覆盖为空串。
+    fields = body.model_dump(exclude_unset=True)
+    ok = grape_account_db.update_profile(
+        user["id"],
+        nickname=fields.get("nickname"),
+        avatar_url=fields.get("avatar_url"),
+    )
     if not ok:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "更新失败"})
     return {"message": "更新成功"}
@@ -1200,6 +1208,77 @@ def _check_whitelist(provider: str, external_login: str) -> bool:
     """
     from src.kernel.config import is_user_allowed
     return is_user_allowed(provider, external_login)
+
+
+def _oauth_auto_create_allowed(provider: str, external_login: str,
+                               oauth_email: str, email_verified: bool) -> bool:
+    """OAuth 首次自动建号是否放行（#4468）。
+
+    白名单即审批：login_whitelist 启用且 `(provider, external_login)` 命中，说明运营
+    已明确批准此人进门，直接放行——否则审批通过但还没建号的人会卡在注册策略上报
+    `signup_closed`（白名单管"谁能进"，注册策略管"能不能自助注册"，语义不同）。
+    未命中才回落原注册策略 `check_oauth_signup_allowed`；白名单查询异常不改变原语义
+    （继续走注册策略，由它 fail-closed）。
+    """
+    if external_login:
+        try:
+            from src.kernel.config import is_user_allowed, _is_login_whitelist_enabled
+            if _is_login_whitelist_enabled() and is_user_allowed(provider, external_login):
+                log.info(f"OAuth auto-create allowed by login whitelist: provider={provider}")
+                return True
+        except Exception as e:
+            log.warning(f"OAuth auto-create whitelist check failed: provider={provider}: {e}")
+    from src.domains.mgmt.auth import signup_policy as _signup_policy
+    return _signup_policy.check_oauth_signup_allowed(oauth_email, bool(email_verified))
+
+
+def _bind_whitelist_allows(provider: str, external_id: str, external_login: str,
+                           binding_user_id) -> bool:
+    """绑定侧白名单闸的放行判定（Issue #4254 收口）。
+
+    Issue #4254 在绑定回调最前面加的白名单闸只比对「本次要绑的第三方登录名」，
+    与登录侧口径不一致，导致两类正常用户被挡住：
+    1. token 过期（status=4）后重新授权——登录路径对 status IN (1, 4) 的既有
+       绑定本就不查白名单，绑定路径却查，而重新授权正是过期后唯一的自愈路径；
+    2. 已通过其它绑定平台命中白名单的账号（/api/auth/beta-eligibility 认为其
+       有资格），绑定第二个平台却被拒。
+
+    放行条件（任一命中）：
+    a. 本次身份自身命中 login_whitelist——原有行为；
+    b. 该 external_id 已在本账号名下（status 0/1/4）——这是续期/恢复，不是新绑定；
+    c. 本账号任一已绑定身份命中白名单——与 /api/auth/beta-eligibility 同口径。
+
+    读取失败一律 **fail-closed（拒绝）**：`get_external_identity_any_status` 与
+    `get_grape_account_by_id` 自身吞异常并返回 None，调用方无法区分「确实没有」
+    与「读不出来」，因此这里以「未知即拒绝」收口——与 `is_user_allowed` 对 DB
+    不可用的既有口径（拒绝）一致。本闸是产品门禁而非安全边界，但 DB 抖动时本次
+    绑定写入本身也会失败，不需要为一条执行不了的放行改写真值语义。
+    """
+    if _check_whitelist(provider, external_login):
+        return True
+    try:
+        from src.domains.mgmt.auth.grape_account_db import get_external_identity_any_status
+        own = get_external_identity_any_status(provider, external_id)
+        if own and str(own.get("grape_user_id") or "") == str(binding_user_id or ""):
+            log.info(f"OAuth bind whitelist: identity renewal allowed "
+                     f"(provider={provider}, user={binding_user_id}, status={own.get('status')})")
+            return True
+    except Exception as e:
+        log.warning(f"OAuth bind whitelist: identity lookup failed ({type(e).__name__}): {e} —— refuse")
+        return False
+    try:
+        from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+        from src.domains.mgmt.auth.signup_policy import is_beta_whitelisted_user
+        account = get_grape_account_by_id(binding_user_id)
+        # account 为 None = 读失败或账号不存在（未知态）：不判资格，按拒绝收口。
+        if account and is_beta_whitelisted_user(account):
+            log.info(f"OAuth bind whitelist: beta eligibility allowed "
+                     f"(provider={provider}, user={binding_user_id})")
+            return True
+    except Exception as e:
+        log.warning(f"OAuth bind whitelist: eligibility check failed ({type(e).__name__}): {e} —— refuse")
+        return False
+    return False
 
 def _build_redirect_url(request: Request, path: str = "/", params: dict | None = None,
                         hash_frag: str = "", popup: bool = False) -> str:
@@ -1535,11 +1614,28 @@ def _handle_oauth_delete(request, provider, external_id, user_info, delete_accou
     return RedirectResponse(url=url, status_code=302)
 
 def _handle_oauth_bind(request, provider, external_id, user_info, access_token, refresh_token, binding_user_id, popup=False, expires_in=0):
-    """绑定流程——检查重复绑定 → 写入 external_identities → 重定向回用户中心。
+    """绑定流程——白名单闸 → 检查重复绑定 → 写入 external_identities → 重定向回用户中心。
 
     需求 6：占位账号合并与新绑定创建在同一个 with db_lock 事务内执行。
     执行顺序：unbind 旧绑定 → create 新绑定 → mark 占位账号 status=4。
+
+    Issue #4254（负责人拍板）：绑定与登录同源白名单闸。未命中 login_whitelist 的
+    第三方身份不建立绑定——否则会出现「绑得上却登不进、资格也不增加」的尴尬态。
+    拦截形态与登录侧完全一致（oauth_error=WHITELIST:<provider>:<ticket>），前端复用
+    同一套「申请内测」引导与预填票据。
+
+    闸的放行口径见 `_bind_whitelist_allows`：既有身份续期、以及账号任一已绑身份
+    命中白名单（与 /api/auth/beta-eligibility 同口径）都不拦——登录侧对这些用户
+    本就不查白名单，绑定侧拦住只会让 token 过期用户无路恢复。
     """
+    _external_login = (user_info or {}).get("external_login", "")
+    if not _bind_whitelist_allows(provider, external_id, _external_login, binding_user_id):
+        _wl_code = "WHITELIST:" + provider if _WL_PROVIDER_KEY_RE.match(provider or "") else "WHITELIST"
+        if _WL_PROVIDER_KEY_RE.match(provider or ""):
+            _wl_code += ":" + _issue_beta_prefill_ticket(provider, _external_login)
+        log.info(f"OAuth bind refused by login whitelist: provider={provider}")
+        return _oauth_error_redirect(request, _wl_code, popup=popup)
+
     from src.domains.mgmt.auth.grape_account_db import (
         get_external_identity, get_external_identity_any_status, save_binding_ticket,
         is_placeholder_account_mergeable,
@@ -1904,9 +2000,11 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
     # P3-6（Issue #3054 QA）：自动建号是注册行为，必须与 /register 同受注册策略约束。
     # 原实现只对「邮箱已注册 → 二选一页」两分支做了 check_signup_allowed，
     # 自动建号这条主路径直接 create_grape_account_oauth → 关注册/域白名单形同虚设。
-    from src.domains.mgmt.auth import signup_policy as _signup_policy
 
-    if not _signup_policy.check_oauth_signup_allowed(oauth_email, bool(oauth_email_verified)):
+    # 白名单即审批（#4468）：命中 login_whitelist 直接放行建号，未命中才走注册策略。
+    if not _oauth_auto_create_allowed(
+        provider, external_login, oauth_email, bool(oauth_email_verified)
+    ):
         log.warning(f"OAuth auto-create blocked by signup policy: provider={provider}")
         return _oauth_error_redirect(request, "signup_closed", popup=popup)
     account = create_grape_account_oauth(

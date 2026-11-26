@@ -53,13 +53,28 @@ _TRANSIENT_RE = re.compile("|".join(TRANSIENT_PATTERNS), re.I)
 TRANSIENT = "upstream_transient"   # 上游瞬时抖动 → 可重试
 EMPTY_OUTPUT = "empty_output"      # exit 0 空输出（假完成降级）→ 可重试
 AUTH_CONFIG = "auth_config"        # VCS token/权限配置错误 → 不重试
+CONFIG_ERROR = "config_error"      # 模型名不在网关可用列表（404 Model not found）→ 不重试
 TASK_FAILURE = "task_failure"      # 其余（默认业务失败）→ 不重试
+
+# ── Issue #3822 轨 C-1：同一 task 24h 内 Model not found ≥2 次 → 配置故障告警 ──
+#: 累计计数载体（agent_tasks.errors 的结构化条目，同一 task 只保留一条）
+MODEL_CONFIG_ALERT = "MODEL_CONFIG_ALERT"
+#: 累计窗口（秒）：24h 内反复命中同一配置错位才算「配置故障」，跨窗重置
+MODEL_CONFIG_ALERT_WINDOW_SEC = 24 * 3600
+#: 升级阈值：第 2 次命中即升级（首次失败已由 #1986 判死，不再静默重试）
+MODEL_CONFIG_ALERT_ESCALATE_AT = 2
+#: 日志签名（Loki/值班可 `|= "[MODEL_CONFIG_ALERT]"` 检索，与 #1985 引擎离线熔断区分）
+MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
 _RETRYABLE = (TRANSIENT, EMPTY_OUTPUT)
 
 
 def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dict:
-    """R50：失败分类。返回 {error_class, transient, reason}。"""
+    """R50：失败分类。返回 {error_class, transient, reason}。
+
+    Issue #3820：404 `Model not found`（配置模型名不在网关 key 可用列表）是配置类错误，
+    优先于瞬时特征判定——即便错误文案同时带 retry/retryable 字样也不得进入重试链路。
+    """
     _txt = (error_text or "").strip()
     # 配置类错误优先（401/token 过期）——即便文本同时带 retry 字样也不盲目重试
     try:
@@ -68,6 +83,14 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
             return {"error_class": AUTH_CONFIG, "transient": False, "reason": _txt[:300]}
     except Exception:
         pass
+    # Issue #3820：模型名不存在（404 + Model not found）→ config_error，不可重试
+    if _txt:
+        try:
+            from src.domains.runtime.engine.engine_model import is_model_not_found_error
+            if is_model_not_found_error(_txt):
+                return {"error_class": CONFIG_ERROR, "transient": False, "reason": _txt[:300]}
+        except Exception as e:
+            log.warning(f"transient_retry: model-not-found detection failed: {e}")
     if _txt and _TRANSIENT_RE.search(_txt):
         return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300]}
     # exit 0 但无可信产出（假完成硬门槛降级路径）→ 模型流静默中断
@@ -166,14 +189,15 @@ def _collect_tool_uses_from_agent_logs(event_seq) -> list:
     if not event_seq:
         return []
     try:
-        with db_lock:
-            c = db.cursor()
-            row = c.execute("SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
-        if not row or not row[0]:
+        # Issue #4366：agent_logs 已拆进 append-only 子表，统一走带上限的读侧
+        # （新表空回退旧列，灰度期两种落库形态都能回查到写操作证据）。
+        from src.domains.runtime.event_store import get_agent_logs
+        _logs, _truncated = get_agent_logs(event_seq)
+        if not _logs:
             return []
-        _logs = json.loads(row[0]) if isinstance(row[0], str) else (row[0] or [])
-        if not isinstance(_logs, list):
-            return []
+        if _truncated:
+            # 截断只影响早期日志；tool_use 证据通常落在最近窗口，仍按窗口内结果判定
+            log.debug(f"transient_retry: agent_logs truncated for seq={event_seq}")
         _tus = []
         for _entry in _logs:
             if not isinstance(_entry, dict):
@@ -221,6 +245,7 @@ _CLASS_LABELS = {
     TRANSIENT: "上游瞬时抖动",
     EMPTY_OUTPUT: "exit 0 空输出（模型流静默中断）",
     AUTH_CONFIG: "配置类错误（鉴权/凭据）",
+    CONFIG_ERROR: "模型配置错误（不可重试）",
     TASK_FAILURE: "任务执行失败",
 }
 
@@ -235,7 +260,7 @@ def format_stream_failure_result(error_class: str, attempts: int, max_retries: i
     """
     parts = []
     _label = _CLASS_LABELS.get(error_class, "模型流异常")
-    if error_class == AUTH_CONFIG:
+    if error_class in (AUTH_CONFIG, CONFIG_ERROR):
         parts.append(f"{_label}，未自动重试")
     elif attempts:
         parts.append(f"上游瞬时抖动（{_label}），自动重试 {attempts}/{max_retries} 次后仍失败")
@@ -300,6 +325,98 @@ def _append_task_error(task_id, entry: dict):
         db.commit()
 
 
+def _is_model_config_alert(entry) -> bool:
+    return isinstance(entry, dict) and entry.get("error_code") == MODEL_CONFIG_ALERT
+
+
+def record_model_config_error(task_id, reason: str = "", error_class: str = CONFIG_ERROR) -> dict:
+    """累计同一 task 24h 内「模型配置错误」命中次数，≥2 次升级为「配置故障」告警。
+
+    背景（Issue #3822）：生产 24h 内 125 次真实 `Model not found`、39 个任务、35 个 issue，
+    同一任务被反复重试放大 3 倍，错误以 `upstream_transient` 呈现，值班按「上游抖动」放行。
+    #1986 只做到「首次失败即判死」，**没有累积语义**——同一配置错位在不同轮次/重派里反复命中时
+    依然只剩一条孤立的失败记录，监控面看不到「这是配置故障，不是抖动」。
+
+    计数载体是 `agent_tasks.errors` 里的**唯一条** `MODEL_CONFIG_ALERT` 条目：
+      {error_code, error_class, count, first_seen_at, last_seen_at, escalated, escalated_at,
+       window_sec, reason}
+    跨窗口（>24h）重置为 1；`_do_requeue` 复位 errors 时显式保留该条目（跨轮次累计不丢）。
+
+    升级动作：
+      - 首次跨过阈值写 `escalated=true` 并 `log.error` 固定签名 `[MODEL_CONFIG_ALERT]`
+        （Loki 可直接检索；与 #1985 引擎永久离线熔断区分——本条是配置错位反复命中）；
+      - 后续命中只更新 count/last_seen_at（不重复刷 error 日志）。
+
+    返回 ``{"count": int, "escalated": bool}``；任务不存在/DB 故障时返回 `count=0` 且不抛错
+    （累计失败不得阻断主失败路径）。
+    """
+    out = {"count": 0, "escalated": False}
+    if not task_id:
+        return out
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    try:
+        with db_lock:
+            c = db.cursor()
+            row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                return out
+            entries = parse_task_errors(row[0])
+            prior, kept = None, []
+            for entry in entries:
+                if _is_model_config_alert(entry):
+                    prior = entry          # 只保留最后一条，历史重复条目丢弃
+                else:
+                    kept.append(entry)
+            count, first_seen = 1, now_iso
+            escalated, escalated_at = False, ""
+            if prior:
+                fs = None
+                try:
+                    fs = datetime.fromisoformat(str(prior.get("first_seen_at") or ""))
+                    if fs.tzinfo is None:
+                        fs = fs.replace(tzinfo=timezone.utc)
+                except Exception:
+                    fs = None
+                if fs and (now - fs).total_seconds() <= MODEL_CONFIG_ALERT_WINDOW_SEC:
+                    count = int(prior.get("count") or 1) + 1
+                    first_seen = prior.get("first_seen_at") or now_iso
+                    escalated = bool(prior.get("escalated"))
+                    escalated_at = str(prior.get("escalated_at") or "")
+            newly_escalated = count >= MODEL_CONFIG_ALERT_ESCALATE_AT and not escalated
+            if count >= MODEL_CONFIG_ALERT_ESCALATE_AT:
+                escalated = True
+                escalated_at = escalated_at or now_iso
+            kept.append({
+                "error_code": MODEL_CONFIG_ALERT,
+                "error_class": error_class,
+                "count": count,
+                "first_seen_at": first_seen,
+                "last_seen_at": now_iso,
+                "escalated": escalated,
+                "escalated_at": escalated_at,
+                "window_sec": MODEL_CONFIG_ALERT_WINDOW_SEC,
+                "reason": (reason or "")[:200],
+            })
+            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                      (json.dumps(kept[-TASK_ERROR_SLOTS:]), task_id))
+            db.commit()
+    except Exception as e:
+        log.warning(f"transient_retry: record model config error failed for {task_id}: {e}")
+        return out
+
+    out = {"count": count, "escalated": escalated}
+    if newly_escalated:
+        log.error(
+            f"{MODEL_CONFIG_ALERT_LOG_TAG} task {task_id} 24h 内第 {count} 次 Model not found"
+            f" — 模型配置故障（非上游瞬时抖动，不重试）：引擎配置模型名与网关 /v1/models 不一致，"
+            f"需运维核对模型清单/引擎默认模型；原因: {(reason or '')[:150]}")
+    else:
+        log.info(f"transient_retry: task {task_id} model config error #{count}"
+                 f" (escalated={escalated})")
+    return out
+
+
 def _do_requeue(task_id):
     """R51：重置回 queued（含信号/产出字段复位，防 cleanup 双信号判死误收）。
 
@@ -323,11 +440,14 @@ def _do_requeue(task_id):
             # 归档旧 errors 到事件侧 agent_logs（第 9 轮外审：note 声称 archived 但无实现）——
             # 旧诊断（NO_TOKEN/COMMENT_POST_FAILED 等）不随 5 槽清空丢失，任务详情外仍可查
             _archived = []
+            _carried = []          # Issue #3822：累计计数条目跨轮次保留（不归档、不清空）
             try:
                 _pe = json.loads(_prior_errors) if _prior_errors else []
                 if isinstance(_pe, list):
+                    _carried = [e for e in _pe if _is_model_config_alert(e)][-1:]
                     _archived = [e for e in _pe if not (
-                        isinstance(e, dict) and str(e.get("error_code", "")).startswith("TRANSIENT_RETRY"))]
+                        isinstance(e, dict) and str(e.get("error_code", "")).startswith("TRANSIENT_RETRY"))
+                        and not _is_model_config_alert(e)]
             except Exception:
                 pass
             # 归零 runtime_id 时回填 pool_tag/pool_agent_type（claim 兜底回收同款，
@@ -343,12 +463,13 @@ def _do_requeue(task_id):
                 "WHERE id=? AND status='running'",
                 (_tag, _pool_agent_type,
                  datetime.now(timezone.utc).isoformat(),
-                 json.dumps([{"error_code": "TRANSIENT_RETRY",
+                 json.dumps(_carried + [{"error_code": "TRANSIENT_RETRY",
                               "attempt": (attempts_hint or 0) + 1,
                               "note": "prior-round errors archived to event agent_logs; "
                                       "cleared to keep the 5-slot list from filling with "
                                       "retry records and feeding stale transient keywords "
-                                      "back into classification"}]),
+                                      "back into classification; "
+                                      "MODEL_CONFIG_ALERT(counter) is carried over (#3822)"}]),
                  task_id))
             ret = c.rowcount > 0
             if ret:
@@ -420,7 +541,8 @@ def _do_requeue(task_id):
 
 
 def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool = False,
-                          tool_uses=None, result_text: str = "") -> bool:
+                          tool_uses=None, result_text: str = "",
+                          delivery_out: dict | None = None) -> bool:
     """判定层收口入口：可重试则安排退避 requeue 并返回 True。
 
     调用契约：仅在任务仍为 running、且调用方终态幂等检查之后调用
@@ -460,16 +582,22 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         # 非瞬时失败（auth_config/task_failure）：不重试，但把分类结果记进
         # errors——fail_task 终态摘要按 TRANSIENT_RETRY* 记录触发，配置类错误
         # 直接判死路径无记录会导致摘要回落原文（部署实测 D2 抓到）。
-        # 仅 auth_config 记录（task_failure 是默认分类，记了是噪音）。
-        if _cls["error_class"] == AUTH_CONFIG:
+        # 仅 auth_config / config_error 记录（task_failure 是默认分类，记了是噪音）。
+        # Issue #3820：config_error 用独立 error_code（不写 TRANSIENT_RETRY），
+        # 失败摘要按该键取分类，记录中不出现 upstream_transient。
+        if _cls["error_class"] in (AUTH_CONFIG, CONFIG_ERROR):
+            _record_code = "CONFIG_ERROR" if _cls["error_class"] == CONFIG_ERROR else "TRANSIENT_RETRY"
             try:
                 _append_task_error(task_id, {
-                    "error_code": "TRANSIENT_RETRY",
-                    "error_class": AUTH_CONFIG,
+                    "error_code": _record_code,
+                    "error_class": _cls["error_class"],
                     "reason": _cls["reason"][:200],
-                    "note": "classified non-transient; not retried"})
-            except Exception:
-                pass
+                    "note": "classified non-transient (config error); not retried"})
+            except Exception as e:
+                log.warning(f"transient_retry: record config error failed for {task_id}: {e}")
+            # Issue #3822：24h 内累积次数，≥2 次升级「配置故障」告警（日志签名 + 结构化计数）
+            if _cls["error_class"] == CONFIG_ERROR:
+                record_model_config_error(task_id, _cls["reason"])
         return False
     # R52 副作用闸门：调用方未传 tool_uses 且有 event_seq 时，回查 agent_logs
     # 补全写操作证据（worker 上报路径：tool_use 已由 report_messages 落库）
@@ -483,6 +611,25 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         # 「不重试」≠「判死」：降级 completed + errors 留诊断（可追溯原始错误）。
         # 仅 has_output（有实质输出）才降级；纯崩溃空跑维持原 fail 路径。
         if has_output:
+            # Issue #4440：瞬时降级为 completed 也是成功通道，不得绕过交付核实——
+            # 写证据/结构化自述不是 PR 交付证据；核实未通过则不降级，交调用方判死
+            # （failed + CODING_DELIVERY_UNVERIFIED 留痕）。
+            from src.domains.runtime.engine.delivery_verify import (
+                delivery_unverified_error_entry, is_delivery_unverified,
+                verify_task_delivery)
+            _dv = verify_task_delivery(task_id)
+            if is_delivery_unverified(_dv):
+                # 回传核实结果给调用方：统一落 exit_code=1 + 「Coding 未交付」前缀，
+                # 避免调用方沿用原 exit_code 且事件 result 无原因。
+                if delivery_out is not None:
+                    delivery_out.update(_dv)
+                try:
+                    _append_task_error(task_id, delivery_unverified_error_entry(_dv))
+                except Exception:
+                    pass
+                log.warning(f"transient_retry: task {task_id} transient degrade blocked "
+                            f"by coding delivery verify (code={_dv.get('code')})")
+                return False
             _degrade_note = (f"收尾瞬时故障降级为完成：实质产出已留痕，收尾动作遇"
                              f"{_cls['error_class']}（{_cls['reason'][:150]}），未重试")
             try:

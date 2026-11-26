@@ -40,6 +40,28 @@ groups:
           summary: "All runtimes offline"
           description: "No runtimes (local or remote) are online. New tasks cannot execute."
 
+      # Issue #4374：worker 节点根分区水位（90% warning / 95% critical，带 host）
+      # 背景：两台 worker 根分区 0 字节可用 ≥24h 仍被 claim，任务实测 ENOSPC，平台
+      # 无任何磁盘告警。stale="1" 的序列是「心跳未上报/过期」，不得参与告警（旧值
+      # 已显式归零，但过滤掉 stale 变体语义更清楚）。
+      - alert: GrapeRuntimeDiskPressureWarning
+        expr: max by (host) (grape_runtime_disk_used_percent{stale="0"}) >= 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker node root disk usage >= 90% ({{ $labels.host }})"
+          description: "Node {{ $labels.host }} root filesystem is {{ $value | humanize }}% used. Check /metrics grape_runtime_disk_avail_bytes{host=\"{{ $labels.host }}\"} and run sweeper/cleanup before it hits ENOSPC."
+
+      - alert: GrapeRuntimeDiskPressureCritical
+        expr: max by (host) (grape_runtime_disk_used_percent{stale="0"}) >= 95
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Worker node root disk usage >= 95% ({{ $labels.host }})"
+          description: "Node {{ $labels.host }} root filesystem is {{ $value | humanize }}% used — ENOSPC task failures are imminent/likely. Drain the node from dispatch or clean/expand the disk."
+
       # MySQL 连接池使用率 > 80%
       # 分母必须是**配置上限** max_connections（grape_db_max_connections），
       # 不能用 Max_used_connections —— 那是历史峰值（高水位），分母用错会让比值长期贴近 1
@@ -66,17 +88,64 @@ groups:
           summary: "MySQL aborted connections"
           description: "{{ $value }} connections aborted in the last 10 minutes."
 
-      # HTTP 5xx 错误率
-      - alert: GrapeHTTPErrorRateHigh
+      # HTTP 5xx 错误率——分级（Issue #3847）
+      # 背景：发布/热加载窗口 5xx 率 1.63%（基线 0.077%）时旧单阈值 10% 完全哑火。
+      # 分级：warning ≥0.5%（发布窗口可容忍上限），critical ≥2%（需立即回滚）。
+      # 阈值常量与 scripts/deploy-drain.sh 的 GATEWAY_502_THRESHOLD=0.005 保持一致。
+      - alert: GrapeHTTPErrorRateWarning
         expr: |
           sum(rate(grape_http_requests_total{status=~"5.."}[5m])) /
-          clamp_min(sum(rate(grape_http_requests_total[5m])), 1) > 0.1
+          clamp_min(sum(rate(grape_http_requests_total[5m])), 1) > 0.005
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "HTTP 5xx error rate > 10%"
-          description: "More than 10% of HTTP requests are returning 5xx errors."
+          summary: "HTTP 5xx error rate > 0.5%"
+          description: "More than 0.5% of HTTP requests are returning 5xx errors (baseline ~0.08%)."
+
+      - alert: GrapeHTTPErrorRateCritical
+        expr: |
+          sum(rate(grape_http_requests_total{status=~"5.."}[5m])) /
+          clamp_min(sum(rate(grape_http_requests_total[5m])), 1) > 0.02
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "HTTP 5xx error rate > 2%"
+          description: "More than 2% of HTTP requests are returning 5xx errors; roll back the release."
+
+      # 网关 502 告警在 Loki 侧（deploy/loki-rules.yml，Issue #3847 审查整改）：
+      # nginx 产生的 502 只落在 /var/log/nginx/access.log（alloy-config.alloy 的
+      # job="nginx-access" → Loki），不进应用侧 grape_http_requests_total —— 事故时段
+      # （1,173 次 502）该指标恒为 0，挂在应用指标上的网关 502 规则结构上不会触发。
+      # 应用侧可见的上游 5xx 由上面两条 GrapeHTTPErrorRate* 覆盖；网关 502 请用
+      # deploy/loki-rules.yml 的 GrapeGateway502RateWarning / Critical（阈值同为 0.5%/2%）。
+
+      # Issue #3969：nginx 层 /api/runtime/ 502 率 >1%/5min
+      # 语义：worker 重启/不可达时网关直接 502，runtime 控制面（心跳/注册/认领/任务态/
+      # 消息/完成/标签）整体不可用。应用层 5xx 告警看不到「网关根本没转发出去」的 502，
+      # 故在 nginx access.log 派生指标上单独设阈值（基线事故 1,178 次/91s）。
+      - alert: GrapeRuntime502RateHigh
+        expr: |
+          sum(rate(nginx_upstream_502_total{path=~"/api/runtime/.*"}[5m])) /
+          clamp_min(sum(rate(nginx_upstream_requests_total{path=~"/api/runtime/.*"}[5m])), 1) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nginx /api/runtime/ 502 rate > 1%"
+          description: "{{ $value | humanizePercentage }} of /api/runtime/* requests returned 502 in the last 5 minutes — worker upstream restart/unreachable or gateway failover failure. Check nginx-gateway error log and worker /readyz."
+
+      # Issue #3969 复审 R9：短窗绝对量突发告警。上面的 5m 比率在 91s 级事故里要等
+      # 窗口铺满才触发，且低流量端点会被 clamp_min(分母,1) 稀释；这里用 2m 绝对增量兜底。
+      - alert: GrapeRuntime502Burst
+        expr: sum(increase(nginx_upstream_502_total{path=~"/api/runtime/.*"}[2m])) > 50
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "nginx /api/runtime/ 502 burst (>50 in 2m)"
+          description: "{{ $value }} /api/runtime/* requests returned 502 in the last 2 minutes — worker restart/unreachable. Check nginx-gateway error log, worker /readyz and upstream peers."
 
       # 队列积压
       - alert: GrapeTaskQueueBacklog
@@ -87,6 +156,58 @@ groups:
         annotations:
           summary: "Task queue backlog"
           description: "{{ $value }} tasks queued for more than 10 minutes."
+
+      # Issue #3963：同仓 repo-dispatch 租约争用（task enqueue busy）连续发生
+      # 语义：入队侧等待预算（≈租约 TTL）耗尽仍未抢到租约 → execution 记
+      # error_code=REPO_DISPATCH_BUSY 并 requeue 下一 tick（不判 failed、定时任务不丢）。
+      # 连续 busy = 同仓临界区长期超时（#3927 db_lock 长持有）或派发风暴，需人工介入。
+      # 指标 grape_repo_dispatch_busy_total 未出现（旧版本/未开 METRICS_ADDR）时规则不触发。
+      - alert: GrapeRepoDispatchBusyHigh
+        expr: sum by (repo) (increase(grape_repo_dispatch_busy_total[5m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repo dispatch lease busy repeated (repo={{ $labels.repo }})"
+          description: "{{ $value }} repo-dispatch lease waits exhausted their budget in 5m for repo {{ $labels.repo }} — enqueue is queueing behind a long-held lease (see #3927 db_lock) and autopilot runs are being requeued; check lease_wait_seconds and db_lock hold time."
+
+      # Issue #4081：插件代理缺插件上报降级（`report-missing` 回补闭环不可用）
+      # 语义：result=degraded 表示市场契约与统一确认队列都不可用，Agent 只能回帖协商
+      # 文本，补装闭环静默失效（此前该结果只有 logger.debug，值守只能翻 nginx 日志）。
+      # 排查：日志 grep "plugin report-missing degraded"；核对 plugin_install_requests
+      # 表与 src.api.plugin_market.create_plugin_install_request 可用性。
+      - alert: GrapePluginMissingReportDegraded
+        expr: sum by (result) (increase(grape_plugin_missing_report_total{result="degraded"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Plugin missing report degraded (comment fallback)"
+          description: "{{ $value }} report-missing submissions fell back to the comment channel in the last 10 minutes — the unified install-confirmation queue / plugin market contract is unavailable, so the missing-plugin discovery-to-refill loop is silent for the reporting agent."
+
+      # Issue #4081：插件代理端点不可用（本构建未实现 / 旧构建裸 404-405）
+      # 语义：第一分支 grape_plugin_agent_unimplemented_total 由 /api/plugins/agent/*
+      # 的路由级兜底自增（501 NOT_IMPLEMENTED，不再裸 404/405，只在本构建内可见）；
+      # 第二分支兜住**未升级的旧构建**：那里的请求根本不进本 router，应用侧只有
+      # SPA catch-all 的 404（route="/{path}"）与 Starlette 的 405（route="unmatched"），
+      # 应用指标 `grape_http_requests_total{route=...}` 的 route 是路由模板、永远不匹配
+      # `/api/plugins/agent/.*`（#3847 复盘：网关侧 404/405 不进应用侧指标）。因此第二
+      # 分支必须用 Alloy 从 nginx access.log 派生的 `nginx_upstream_requests_total`
+      # （deploy/alloy-config.alloy：path=真实请求路径、status=三位状态码）。
+      # 排查：GET /api/plugins/agent/capabilities 看 available / missing_operations
+      # （`/api/ping` 由 worker 进程承载、没有插件代理 router，不提供该能力位）；
+      # 对比发布版本（生产 8081 是否包含 src/domains/mgmt/routes/plugins_agent.py）。
+      - alert: GrapePluginAgentEndpointMissing
+        expr: |
+          sum by (method) (increase(grape_plugin_agent_unimplemented_total[10m])) > 0
+          or
+          sum(rate(nginx_upstream_requests_total{path=~"/api/plugins/agent/.*", status=~"404|405|501"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Plugin agent endpoint unavailable (404/405/501)"
+          description: "Plugin-agent calls are being answered as not-implemented (501) or 404/405 in the last minutes — the running build does not serve /api/plugins/agent/* for the calling runtime. Risk: missing-plugin discovery and install negotiation are dead on every runtime host. Check GET /api/plugins/agent/capabilities (available / missing_operations) and the deployed build version."
 
       # Issue #1938：事件回报丢失补偿频发
       # 语义：任务已终态但事件回报未落库，服务端级联收敛并自行生成/回填结论。
@@ -116,3 +237,578 @@ groups:
         annotations:
           summary: "Worker contract guard failed (contract degradation or rebuild failure)"
           description: "Contract guard reported failures in the last 10 minutes (outcome label: degraded = CLI contract cache degradation detected, rebuild_failed = full-contract rebuild from master failed). Risk: business command groups (git-repo/issues/scenes/a2a/knowledge/repos) may vanish from CLI. Check worker logs for 'contract guard', ~/.grape/contract-guard-alerts.jsonl fallback file, and master /static/openapi.json reachability."
+
+      # Issue #4065：任务结果评论投递失败（reason 枚举：non_numeric_ident/http_4xx/
+      # http_5xx/network/unknown）
+      # 语义：agent 任务跑完但结果评论发不出去 → 用户与看板看不到结论（此前只有一条
+      # WARNING，1 小时 7 次结果静默丢失）。任何 reason 的失败增量都要人看一眼：
+      # non_numeric_ident 说明仍有非数字 ident 漏过归一（不该出现，出现即回归）；
+      # http_4xx 多为 token/权限/参数形态；http_5xx 为上游故障。
+      # 排查：日志 grep "failed to post result comment" / "RESULT_COMMENT_SKIPPED"。
+      - alert: GrapeResultCommentPostFailed
+        expr: increase(grape_comment_post_failed_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Result comment post failed (reason={{ $labels.reason }})"
+          description: "{{ $value }} result comments failed to post in the last 10 minutes (reason={{ $labels.reason }}). Risk: task results are invisible to users and the dashboard. Check worker/master logs for 'failed to post result comment' and the target repo credentials."
+
+      # Issue #4065：同一仓库结果评论连续失败（默认阈值 5，GRAPE_COMMENT_POST_FAIL_ALERT_THRESHOLD）
+      # 语义：**连续**失败 = 不是偶发抖动而是链路坏了（token 失效/仓库被删/ident 形态错），
+      # 成功投递即清零。达阈值时进程内同时打 ERROR 结构化行
+      # `RESULT_COMMENT_ALERT consecutive=N threshold=N reason=...`（worker 不暴露
+      # /metrics，Loki 侧靠这行兜底）。
+      - alert: GrapeResultCommentPostConsecutiveFailures
+        expr: grape_comment_post_consecutive_failures >= 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Result comment posting keeps failing (repo={{ $labels.repo_key }})"
+          description: "repo {{ $labels.repo_key }} has {{ $value }} consecutive result-comment post failures — not transient. Verify the repo bot credentials (bot identity token), the repo's existence/visibility, and whether the ident form is still deliverable. Check logs for 'RESULT_COMMENT_ALERT'."
+
+      # Issue #3906：webhook 被拒（token mismatch / 签名不符 / 未托管）
+      # 现场：grape-dev/grape 1h 148 条 `Webhook rejected: token mismatch`（占该仓投递 42%），
+      # 24h 1,751 条；现象只存在于日志 → 无指标、无告警，靠人翻 Loki。
+      # 语义：窗口内出现任何拒绝即告警（拒绝本身不应该是常态），按 provider/reason 分派。
+      # 与基线 #3750 `GrapeWebhookTokenMismatch`（同文件下方）分工：本规则是 provider+reason
+      # 维度的「第一响应」（任何 reason、任何量级都报，含现场 2.5/min 的陈旧 hook 风暴）；
+      # #3750 规则是 repo 维度的量级升级（单仓 >10/min 才报，用于区分「某个仓在疯投」）。
+      # 同一次 403 被两个**独立**计数器各记一次是有意的：粒度不同（provider vs repo）、
+      # 响应不同，不能合并成一条（合并后 provider 维度丢失或 repo label 基数膨胀）。
+      # 命名不限定 token：expr 覆盖全部 reason，值班按 `reason` label 分派
+      # （token_mismatch / signature_mismatch / missing_credentials / unmanaged）。
+      # 排查：`grape_webhook_rejected_total` 与日志
+      # `Webhook rejected: token mismatch for repo=... expected=<指纹> actual=<指纹> hook=... managed_hook=<id>`；
+      # expected 与 actual 指纹相同 = 比对失败的另一类问题，不同 = 平台 Secret 与 Grape 配置不一致
+      # （多为 GitCode 后台残留的陈旧 hook，只保留 managed_hook 指向那条，删掉其余）。
+      - alert: GrapeWebhookRejected
+        expr: sum by (provider, reason) (increase(grape_webhook_rejected_total[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Webhook rejected (provider={{ $labels.provider }}, reason={{ $labels.reason }})"
+          description: "{{ $value }} webhook deliveries were rejected in the last 10 minutes (provider={{ $labels.provider }}, reason={{ $labels.reason }}). token_mismatch = delivered token differs from managed_repos value (usually a stale duplicate hook on the platform side); signature_mismatch = HMAC mismatch; missing_credentials = no token/signature sent; unmanaged = repo no longer hosted. Check grape-event logs for 'Webhook rejected' (repo, token fingerprint, hook id, managed_hook id) and the platform-side hook list. See Issue #3906."
+
+      # Issue #3906：被拒 / 总投递 比率 > 5%（15m 窗口）——单条拒绝可能只是配置抖动，
+      # 持续高比率说明某仓一直在丢事件（grape-dev/grape 实测 42%）。分母 = 已解析出仓库的
+      # 投递数（grape_webhook_deliveries_total），不是日志行数。
+      # ⚠️ 计数口径：`increase(...[15m])` 是「15 分钟内的条数」，所以 clamp_min(分母, 1)
+      # 的下限是「1 条投递」（防除零）。此前写成 `rate()` + clamp_min(…, 1)，而 rate 的
+      # 单位是每秒 → 下限实为每秒 1 次投递（3,600 次/小时），现场 353 投递/h + 148 拒绝/h
+      # 被稀释成 4.1% < 5%，规则永不触发（PR #2168 复审 Required）。
+      # 低样本仓由 `>= 10` 条投递闸门抑制（15m 内不足 10 条的比率不可信），取代旧
+      # clamp_min 的「低基数放大」职责：15m 代入现场（拒绝 ≈37 / 投递 ≈88）→ 41.9% 命中。
+      - alert: GrapeWebhookRejectRatioHigh
+        expr: |
+          sum by (provider) (increase(grape_webhook_rejected_total[15m]))
+          / clamp_min(sum by (provider) (increase(grape_webhook_deliveries_total[15m])), 1) > 0.05
+          and sum by (provider) (increase(grape_webhook_deliveries_total[15m])) >= 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Webhook reject ratio > 5% (provider={{ $labels.provider }})"
+          description: "{{ $value | humanizePercentage }} of {{ $labels.provider }} webhook deliveries were rejected over the last 15 minutes — events are being dropped for some repo. Compare grape_webhook_rejected_total by reason, then read grape-event logs 'Webhook rejected: token mismatch for repo=...' to find the repo and hook; delete or unify the stale duplicate hook on the platform side (keep the one whose id equals managed_hook). See Issue #3906."
+
+      # Issue #4082：worker 标签探活连续失败（runtime 在线但拿不到标签 → 派发依据为空）
+      # 语义：worker 以 host+reason 上报连续 N 次探活失败（N=RUNTIME_TAGS_PROBE_ALERT_AFTER，
+      # 默认 3）；每条上报本身已代表「≥3 次连续失败」（之后每 3 次再报），故 15m 内出现
+      # ≥1 次上报即告警（for: 5m 去抖），而非累计 ≥3 次上报（那需约 9 次连续失败）。
+      # reason 区分 id_missing（未注册/注册回包未回填真实 id，本条缺陷主犯）/
+      # unauthorized（401，凭据或归属不对，**不是**凭据吊销）/ not_found（runtime 行已删）/
+      # no_tags（已注册但一个标签都没有，引擎 role_tags/scene_tags 为空）/
+      # other（契约外失败如 HTTP 403/422，worker 归并桶，原始 reason 见 worker/服务端日志）。
+      # 排查：worker 日志 "RUNTIME_ID_MISSING" 与 "runtime tags probe"；
+      # ~/.grape/runtime-tags-probe-alerts.jsonl（存在即上报链路自身不可用）；
+      # 控制台「引擎标签」是否有配置；reason=id_missing 时核对 GRAPE_RUNTIME_ID 与注册回包。
+      # reason=unknown 不参与本告警：那是服务端兜底桶（连 worker 都没能归类），只计数不告警，避免噪声。
+      - alert: GrapeRuntimeTagsProbeFailing
+        expr: sum by (host, reason) (increase(grape_runtime_tags_probe_failure_total{reason!="unknown"}[15m])) >= 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime tags probe failing repeatedly (host={{ $labels.host }}, reason={{ $labels.reason }})"
+          description: "A worker reported >=3 consecutive runtime tags probe failures in 15m (reason={{ $labels.reason }}): id_missing = no valid runtime id (registration reply not backfilled, check GRAPE_RUNTIME_ID), unauthorized = 401 on probe (config/ownership, not credential revocation), not_found = runtime row deleted or in re-derive window, no_tags = registered engine without claimable tags (empty role_tags/scene_tags breaks dispatch), other = non-contract HTTP failure bucketed by the worker (raw reason in worker/server logs). Check worker logs for RUNTIME_ID_MISSING / 'runtime tags probe', ~/.grape/runtime-tags-probe-alerts.jsonl fallback, and console engine tags."
+
+      # Issue #3878：被撤权 runtime 凭据连续被拒（服务端 auth 401 按 IP 网段/token hash 桶聚合）。
+      # 语义：服务端 `_auth_credential` 拒绝即计数，指标标签是**归一后**的
+      # `{ip_bucket, hash_bucket, diag}`（`runtime.py::_cred_metric_labels`）：
+      # ip_bucket = 来源 IP 网段（IPv4 /24、IPv6 /48），hash_bucket = token sha256 前 2 位，
+      # diag = revoked|unknown|other。同一 (ip_bucket, hash_bucket) 10 分钟内 ≥5 次 =
+      # 一台 worker 的凭据已撤权/轮换但仍在周期重注册（现场实测 48/h、24h 1,190 条）。
+      # ⚠️ 分组标签必须与指标标签同名同源：写 `ip`/`hash8`（原始值）会因标签不存在被
+      # Prometheus 丢弃 → 聚合退化成「每个 diag 一个全局桶」（全平台任意来源合并计数）且
+      # annotation 渲染为空。回归看护：tests/deploy/test_issue_3878_alerts_credential_rejected.py。
+      # diag=revoked = 凭据曾被签发后被吊销；diag=unknown = token 抄错或凭据已被物理删除。
+      # 顺带说明桶的代价：hash_bucket 只有 2 位（256 个桶），**告警命中后按凭据定位靠日志**
+      # "runtime credential rejected:" 里的 hash=<前 8 位>（可对 runtime_credentials.token_hash
+      # 前缀），指标只负责有界告警，不做精确定位（未认证请求不得打爆时序基数）。
+      # 阈值/窗口与代码默认一致（RUNTIME_CRED_REJECT_ALARM_THRESHOLD=5 / _WINDOW=600s；
+      # Alertmanager 无法读进程环境变量，若在服务端覆盖需同步调整本 expr）。
+      # 排查：服务端日志 "runtime credential rejected:"（含 hash8/ua/device_name/
+      # candidate_engines 定位字段）与 "runtime credential rejected burst" 聚合行；
+      # 控制台引擎列表「凭据失效（401）」状态；处置 = 重签凭据 + 更新 worker
+      # RUNTIME_TOKEN，或停止/清理该 worker。已升级 worker 会落
+      # RUNTIME_CREDENTIAL_INVALID 终态并停止重注册（正常路径下本告警应快速自清零）。
+      - alert: GrapeRuntimeCredentialRejected
+        expr: sum by (ip_bucket, hash_bucket, diag) (increase(grape_runtime_credential_rejected_total[10m])) >= 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime credential rejected repeatedly (ip_bucket={{ $labels.ip_bucket }}, hash_bucket={{ $labels.hash_bucket }})"
+          description: "Server rejected >=5 runtime credential requests from one (ip_bucket, hash_bucket) pair in 10m (diag={{ $labels.diag }}, ip_bucket = client /24-/48 network, hash_bucket = first 2 hex chars of token sha256): a revoked/rotated credential is still retrying register/heartbeat on one worker. The metric is deliberately bucketed for bounded cardinality, so locate the credential/engine via server logs 'runtime credential rejected:' (carries hash=<first 8 chars> matchable against runtime_credentials.token_hash, plus ua/device_name/candidate_engines) or the 'runtime credential rejected burst' aggregate line; engine list shows the credential-invalid state. Then re-issue the credential on the console or stop that worker."
+
+      # Issue #3749：worker trace 中继 503 持续 5min
+      # 语义：主控 OTLP_RELAY_TARGET 未配置（禁用态，确定性分支）或上游 LGTM 不可达；
+      # worker 的 OTLP/HTTP span 全部被拒 → Tempo 缺根 span、跨进程调用链断裂。
+      # 排查：启动日志 "[trace-relay] selfcheck"，进程环境变量 / EnvironmentFile 的
+      # OTLP_RELAY_TARGET（LGTM OTLP/HTTP 基址，不含 /v1/traces），以及 LGTM :4318 可达性。
+      - alert: GrapeTraceRelayRejected
+        expr: sum(rate(grape_trace_relay_requests_total{status="503"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker trace relay rejected with 503 (OTLP_RELAY_TARGET unset or LGTM unreachable)"
+          description: "POST /api/runtime/traces has returned 503 for 5 minutes: OTLP_RELAY_TARGET is not configured (trace relay disabled) or the LGTM OTLP endpoint is failing. Worker spans are dropped, so Tempo traces for service.name=grape-worker lose their root span. Check the master startup log line '[trace-relay] selfcheck' and the OTLP_RELAY_TARGET entry in the process environment / systemd EnvironmentFile."
+
+      # Issue #3749：中继上游不可达（LGTM 网络/端口问题，与配置缺失区分开）
+      - alert: GrapeTraceRelayUnreachable
+        expr: sum(rate(grape_trace_relay_requests_total{status="relay_unreachable"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Trace relay cannot reach LGTM"
+          description: "The master failed to POST to <OTLP_RELAY_TARGET>/v1/traces for 5 minutes (502 lgtm unreachable). Check LGTM :4318 reachability from the master (security group / process health)."
+
+      # Issue #3773：hermes ACP state.db 体积治理（worker 心跳上报，按 host 聚合）
+      # state.db 超阈值会触发就地清理；清理失败或仍超阈值时归档重建并跳过 resume。
+      # 阈值与代码默认口径对齐：50MB = ACP_STATE_DB_MAX_MB，100MB = 2x 阈值；
+      # 若在 worker 上覆盖 ACP_STATE_DB_MAX_MB，请同步调整这两条 expr（Alertmanager
+      # 无法读取 worker 环境变量，只能在此声明式对齐）。
+      - alert: GrapeAcpStateDbTooLarge
+        expr: grape_acp_state_db_bytes > 52428800
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "hermes ACP state.db exceeds 50MB"
+          description: "host={{ $labels.host }} state.db={{ $value }} bytes (>50MB for 10m). Cleanup should prune old sessions and VACUUM; check cleanup_total{result=\"failed\"} and worker logs for ACP_RESUME_SKIPPED."
+      - alert: GrapeAcpStateDbCritical
+        expr: grape_acp_state_db_bytes > 104857600
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "hermes ACP state.db exceeds 100MB"
+          description: "host={{ $labels.host }} state.db={{ $value }} bytes (>100MB for 5m). Immediate risk of skipped resume / disk pressure; run scripts/ops/hermes_acp_state_db_cleanup.py --dry-run then cleanup."
+      - alert: GrapeAcpResumeSkipped
+        # increase 窗口已覆盖 15m 判定，不再叠加 for:15m（否则最长 30m 才触发）。
+        expr: increase(grape_acp_resume_skipped_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "hermes ACP resume is being skipped"
+          description: "host={{ $labels.host }} skipped resume {{ $value }} times in 15m because state.db stayed too large; session context is being lost. Check cleanup_total{result} and state.db bytes."
+
+      # Issue #3772：no_progress 无进展检测扫描连续失败
+      # 语义：扫描入口异常被吞后 return 0 = 本轮不检测；若只留 WARNING，检测停摆不可见
+      # （实测：MySQLCompatCursor 缺迭代协议时，多台主控每小时恒数十至数百条失败）。
+      # 阈值：扫描周期 60s，5 分钟内累计 5 次失败 ≈ 连续停摆 5 个周期。
+      # 排查：scheduler 日志 "no_progress: scan running tasks failed"；确认 DB 后端
+      # cursor 迭代/上下文协议与 SQL 方言；修复后指标增量应归零。
+      - alert: GrapeNoProgressScanFailing
+        expr: increase(grape_no_progress_scan_failures_total[5m]) >= 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No-progress task scan is failing repeatedly"
+          description: "The no_progress sweep has failed at least 5 times in 5 minutes, so stuck running tasks may never be auto-requeued. Check master scheduler logs for 'no_progress: scan running tasks failed', then verify the DB backend cursor iteration/context protocol and SQL dialect."
+      # Issue #3905：运行时 env 契约三变量（ACCOUNT/GRAPE_ISSUE_ID/GRAPE_WORK_BRANCH）
+      # 持续缺失。语义：issue 任务全程 degraded env（拿不到内部卡片 id 与场景基线，
+      # A2A 交办无 account 主体）。修复后本指标增量应归零。
+      # 排查：指标按 backend/agent_type/var 拆分定位丢 env 的派发路径；
+      # 服务端日志 "runtime env contract missing" / "on N consecutive tasks"；
+      # 核对 agent_tasks.env_extra 快照是否为空（direct/failed 快照组装，Issue #3905）。
+      - alert: GrapeRuntimeEnvContractMissing
+        expr: sum by (var) (increase(grape_runtime_env_contract_missing_total[30m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime env contract variable {{ $labels.var }} keeps missing"
+          description: "{{ $labels.var }} was missing on at least 10 task starts in 30m after the fallback chain, so issue/autopilot tasks run with a degraded env. Query grape_runtime_env_contract_missing_total by backend/agent_type to find the dispatch path, then check agent_tasks.env_extra snapshot assembly (Issue #3905)."
+      # Issue #4367：env_extra 信封解密失败（空 env 静默降级）从一条 WARNING 升级为指标。
+      # 语义：执行侧解不开任务凭据信封——多数为写入侧误发的 kid=dev 公开常量信封
+      # （本进程密钥环没有该 kid），任务按空 env 运行（缺 AK/SK、缺仓库凭据），
+      # 每次失败同时写 agent_tasks.errors 诊断槽（code=env_extra_unknown_kid）。
+      # 阈值：1 小时窗口任意增量即告警，直接对应验收口径「1 小时
+      # credential key unknown for kid=dev WARN = 0」；写入侧 fail-closed 上线后
+      # 增量应归零，非零即仍有写入单元在发解不开的信封。
+      # 排查：按 kid 聚合定位写入方；核对写入进程 configs/security.json
+      # （env=production + credential_keys 非空）；存量行用
+      # scripts/migrations/008_rewrap_dev_env_extra.py 重封（dry-run → --apply → 二次 dry-run=0）。
+      - alert: GrapeEnvExtraDecryptFailing
+        expr: sum by (kid) (increase(grape_env_extra_decrypt_failures_total[1h])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Task env_extra envelopes failing to decrypt (kid={{ $labels.kid }})"
+          description: "agent_tasks.env_extra envelopes with kid={{ $labels.kid }} failed to decrypt at least once in the last hour, so those tasks ran with an empty env (no AK/SK, no repo credentials). kid=dev rows are sealed with the public built-in constant and never decryptable. Query grape_env_extra_decrypt_failures_total by code/kid, check agent_tasks.errors diagnostics (code=env_extra_unknown_kid), verify the writer's configs/security.json (env=production + credential_keys), and rewrap existing rows with scripts/migrations/008_rewrap_dev_env_extra.py. See Issue #4367."
+      # Issue #4444：agent_tasks.env_extra 仍有「非空且非 enc:v1:」的明文凭据行。
+      # 语义：当前存量明文行数（Gauge，由周期增量重加密任务刷新）> 0 持续 30m，
+      # 说明周期修复未收敛（多半是加密持续失败或新的明文写路径）。归零后自动恢复。
+      # 排查：scheduler 日志 "[4444-sweep] env_extra re-encrypt" 的 remaining/kept_failed
+      # 与同轮 "[4444-sweep] ... rows=[...]" 警告里的失败行 id（≤20，保留原值）；
+      # 回写带原值 CAS（并发 token 轮换不被旧快照覆盖），加密失败行保留原值（不丢凭据）。
+      - alert: GrapeEnvExtraPlaintextRows
+        expr: max(grape_env_extra_plaintext_rows_remaining) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "agent_tasks.env_extra still has plaintext credential rows"
+          description: "grape_env_extra_plaintext_rows_remaining reports {{ $value }} rows whose env_extra is non-empty and not an enc:v1 envelope. The hourly incremental re-encryption sweep (Issue #4444) is not converging — check the scheduler log '[4444-sweep] env_extra re-encrypt' for kept_failed/remaining and the '[4444-sweep] env_extra encryption failed ... rows=[...]' warning for the failing row ids (kept as-is, retried next cycle), verify credential keys and the writer's configs/security.json, and re-run the backfill 202611220003 if needed."
+      # Issue #4203：内核 OOM killer 选中本机任一进程即 P1（critical，值班立即响应）。
+      # 语义：<host> 曾 24h 内多次 OOM kill，前 3 次选中引擎子进程（无外显），
+      # 第 4 次选中 worker 主进程才 数百次 502 + 终态/消息回执丢失。任何增量都说明
+      # 进程内存失控或 cgroup 限额(MemoryMax)生效，必须当场取证。
+      # 排查：dmesg -T | grep -i -E "oom|killed process" 取 victim 名称与 total-vm/rss；
+      # systemctl show grape-worker-server -p MemoryMax,MemoryHigh,MemoryAccounting；
+      # /metrics 的 grape_process_memory_rss_bytes / grape_engine_child_rss_bytes 定位
+      # 是主进程还是引擎子进程在长。
+      - alert: GrapeWorkerOOMKilled
+        expr: increase(node_vmstat_oom_kill[1h]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "OOM killer killed a process on {{ $labels.instance }}"
+          description: "node_vmstat_oom_kill increased on {{ $labels.instance }}: the kernel OOM killer fired within the last hour. Grab `dmesg -T | grep -i -E 'oom|killed process'` for the victim (total-vm/rss), check worker cgroup limits via `systemctl show grape-worker-server -p MemoryMax,MemoryHigh,MemoryAccounting`, and watch grape_process_memory_rss_bytes / grape_engine_child_rss_bytes to locate the growth source. See Issue #4203."
+
+      # Issue #4203：worker 进程 RSS 距 cgroup 上限 < 20%（ratio > 0.8）持续 10 分钟。
+      # 分母是 grape_process_memory_limit_bytes（cgroup memory.max）；未设限额时该序列
+      # 恒为 0、ratio 恒为 0，本规则不触发（由启动日志 WARNING 与 unbounded=1 序列兜底）。
+      - alert: GrapeProcessMemoryNearLimit
+        expr: grape_process_memory_ratio{process="worker"} > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker process RSS near cgroup memory limit ({{ $labels.process }})"
+          description: "RSS of process {{ $labels.process }} has been above 80% of its cgroup memory limit for 10 minutes — approaching MemoryMax, an OOM kill is imminent. Check grape_process_memory_rss_bytes vs grape_process_memory_limit_bytes and long-running tasks' engine children (grape_engine_child_rss_bytes). See Issue #4203."
+
+      # Issue #4203：worker RSS 30 分钟持续增长（斜率为正且增量超 512MiB）。
+      # 语义：接近上限的比值是「快撞了」，本条抓「还在一直涨」——泄漏类增长在撞限前
+      # 就该被看到（004 事故 RSS 爬升数小时无人感知）。deriv>0 连续 30m + 增量阈值
+      # 双条件去抖，避免正常业务波动误报。
+      - alert: GrapeWorkerRSSGrowth
+        expr: |
+          deriv(grape_process_memory_rss_bytes{process="worker"}[30m]) > 0
+          and increase(grape_process_memory_rss_bytes{process="worker"}[30m]) > (512 * 1024 * 1024)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker process RSS keeps growing ({{ $labels.process }})"
+          description: "RSS of process {{ $labels.process }} grew by more than 512MiB over the last 30 minutes with a consistently positive slope — memory leak or runaway task suspected. Correlate with grape_engine_child_rss_bytes per engine and long-running agent tasks. See Issue #4203."
+
+      # Issue #4445：节点 /tmp（tmpfs，占用即钉住物理内存）水位告警。
+      # 24h 内已有 3 台节点可用字节见底（issue-001-0001/0002、coding-001-0002），
+      # 且同批节点 24h OOM 达 132 次；>80% 预警、>90% 立即处置（清理残留/迁移临时根）。
+      #
+      # 两条数据通路都要告警，覆盖不同部署形态：
+      #   ① grape_node_tmp_used_ratio{host}：worker 心跳上报的 tmp_percent（runtime_credentials），
+      #      由控制面 scrape 采样。远端 worker 最小依赖不含 prometheus_client、agent 进程也
+      #      没有 /metrics 端点，心跳是**唯一**可用通路（同 Issue #3773 的 acp_state_db_*）。
+      #   ② grape_tmpfs_used_ratio{mount="/tmp"}：控制面进程本机 /tmp（scrape 时 disk_usage，
+      #      只对装了 prometheus_client 且配了 METRICS_ADDR 的进程生效）。
+      #   ① 的 host = worker device_name；② 的 instance = 控制面进程。
+      # 取证：df -h /tmp；du -sh /tmp/* | sort -h | tail -20；看
+      # grape_node_tmp_janitor_removed_items_total / _bytes_total 是否在增长。
+      - alert: GrapeWorkerTmpUsageWarning
+        expr: grape_node_tmp_used_ratio > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker node /tmp (tmpfs) usage above 80% on {{ $labels.host }}"
+          description: "Worker node {{ $labels.host }} reported /tmp usage above 80% for 10 minutes (heartbeat tmp_percent). /tmp is tmpfs, so its occupancy pins physical memory and amplifies OOM risk. Run `df -h /tmp` and `du -sh /tmp/* | sort -h | tail -20` on that node, check grape_node_tmp_janitor_removed_items_total / _bytes_total are advancing, and review long-lived agent temp dirs. Hosts whose heartbeat `last_seen_at` is older than `GRAPE_NODE_TMP_STALE_SECONDS` (default 3600s) are no longer exported, so a lost worker's last reading cannot pin this alert forever. See Issue #4445."
+
+      - alert: GrapeWorkerTmpUsageCritical
+        expr: grape_node_tmp_used_ratio > 0.9
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Worker node /tmp (tmpfs) usage above 90% on {{ $labels.host }}"
+          description: "Worker node {{ $labels.host }} reported /tmp usage above 90% for 5 minutes — available space is below 10%, task temp writes will fail and tmpfs pinning can trigger OOM. Dispatch to this node is refused by the tmp headroom guard. Free space now: `du -sh /tmp/* | sort -h | tail -20`, inspect /tmp/opencode and task-derived qa*/pr*/verify*/venv* dirs, and confirm `SWEEPER_TMP_JANITOR` is not off on that node. Stale hosts (heartbeat `last_seen_at` older than `GRAPE_NODE_TMP_STALE_SECONDS`, default 3600s) stop being exported, so this alert resolves once the node's heartbeat stops. See Issue #4445."
+
+      - alert: GrapeHostTmpUsageWarning
+        expr: grape_tmpfs_used_ratio{mount="/tmp"} > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host /tmp (tmpfs) usage above 80% on {{ $labels.instance }}"
+          description: "/tmp usage of the metrics-emitting host itself has been above 80% for 10 minutes (grape_tmpfs_used_ratio, scrape-time disk_usage). Run `df -h /tmp` and `du -sh /tmp/* | sort -h | tail -20`, check grape_tmp_janitor_removed_items_total / _bytes_total are advancing, and review long-lived agent temp dirs. See Issue #4445."
+
+      - alert: GrapeHostTmpUsageCritical
+        expr: grape_tmpfs_used_ratio{mount="/tmp"} > 0.9
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Host /tmp (tmpfs) usage above 90% on {{ $labels.instance }}"
+          description: "/tmp usage of the metrics-emitting host itself has been above 90% for 5 minutes — available space is below 10%, task temp writes will fail and tmpfs pinning can trigger OOM. Free space now: `du -sh /tmp/* | sort -h | tail -20`, inspect /tmp/opencode and task-derived qa*/pr*/verify*/venv* dirs, and confirm `SWEEPER_TMP_JANITOR` is not off. See Issue #4445."
+
+      # Issue #4438：worker 看门狗熔断——按指数退避（5s→30s→120s，第 4 轮熔断；600s 为
+      # rounds>4 的封顶）连续重启 GIVEUP_ROUNDS（默认 4）轮后服务仍未恢复，watchdog 已停止
+      # 自动重启。systemd（Restart=always 路径）可能仍在自愈拉起，但看门狗不再介入；
+      # 必须人工介入；探活成功后 watchdog 自动复归。
+      # 指标来自 deploy/systemd/grape-worker-watchdog.sh 写的 textfile
+      # （/var/lib/grape/watchdog/watchdog.prom，node_exporter textfile / alloy 采集）。
+      - alert: GrapeWorkerWatchdogGiveup
+        expr: increase(grape_watchdog_giveup_total[1h]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Worker watchdog gave up restarting {{ $labels.unit }} on {{ $labels.instance }}"
+          description: "grape-worker-watchdog exhausted its backoff restart rounds within the last hour and STOPPED INTERVENING for {{ $labels.unit }}. systemd Restart=always may still be relaunching the process, but the watchdog breaker will not issue further restarts until probes recover or an operator acts. Check `journalctl -u grape-worker-watchdog -n 100`, `journalctl -u {{ $labels.unit }}` and `systemctl show {{ $labels.unit }} -p NRestarts`. See Issue #4438."
+
+      # Issue #4438：看门狗重启风暴看护——单机 1 小时总重启增量 > 2 即预警。
+      # 总重启 = systemd NRestarts，已含看门狗发起的 restart 与 Restart=always 自愈重启，
+      # 因此不再与 restarts_total（仅看门狗归因子集）相加，避免重复计数。
+      # 验收口径：单机 NRestarts 1h 增量 ≤ 2；example-master-004 事故峰值 37 次/47min。
+      # unit 选择器限定到 worker 单元，避免其它同名序列串入。
+      - alert: GrapeWorkerWatchdogRestartStorm
+        expr: increase(grape_worker_unit_nrestarts_total{unit="grape@worker.service"}[1h]) > 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker restart storm on {{ $labels.instance }}"
+          description: "systemd restarted {{ $labels.unit }} more than 2 times in the last hour (NRestarts includes watchdog-issued and Restart=always self-healing restarts) — the worker keeps failing probes/starting after restarts. Correlate with GrapeRuntime502Burst / GrapeRuntime502RateHigh, `journalctl -u grape-worker-watchdog` and `journalctl -u {{ $labels.unit }}`. See Issue #4438."
+
+      # Issue #4438：看门狗存活心跳——hang（非 exit，Restart=on-failure 不会拉起）时
+      # 没有任何指标可告，保护静默失效。超过 3 个探活周期未见心跳即预警。
+      - alert: GrapeWorkerWatchdogStale
+        expr: time() - grape_watchdog_probe_timestamp_seconds > 60
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker watchdog heartbeat stale for {{ $labels.unit }} on {{ $labels.instance }}"
+          description: "grape-worker-watchdog has not written a probe timestamp for more than 60s (3× default 20s interval). The process may be hung without exiting (Restart=on-failure cannot recover it), so worker protection is silently disabled. Check `systemctl status grape-worker-watchdog` and `journalctl -u grape-worker-watchdog`. See Issue #4438."
+
+      # Issue #3750：同仓库 webhook 验签 token 不匹配速率 > 10/min 且持续 5 分钟。
+      # 被 403 丢弃的 webhook **不会重放**（Push Hook 丢失 → PR 关联 / push 触发 / 巡检 pipeline
+      # 漏事件且无补偿），典型成因是该仓库残留旧 secret / 测试 hook / 镜像 hook 仍在投递。
+      # 定位：grape-webhook 日志 `Webhook rejected: token mismatch for repo=... event=...
+      # token_fp=sha256:xxx expected_fp=sha256:yyy reason=mismatch ip=...`，或按 (ip, token_fp)
+      # 反查 obs_webhook_rejects；处置：核查 GitCode 仓库 webhook 列表，删除/统一旧 secret。
+      # 与 #3906 `GrapeWebhookRejected` 分工：本条是单仓量级升级（repo 维度 >10/min），
+      # 后者是 provider+reason 维度第一响应（任何量级）；两者对同一次 403 各自计数，不互相取代。
+      - alert: GrapeWebhookTokenMismatch
+        expr: sum by (repo) (increase(grape_webhook_token_mismatch_total[1m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Webhook token mismatch for {{ $labels.repo }} (>10/min)"
+          description: "More than 10 webhook requests per minute for repo {{ $labels.repo }} were rejected with a token mismatch for 5 minutes. Those events were dropped and will not be replayed. Correlate `token_fp=`/`expected_fp=` fingerprints in the webhook log or look up `obs_webhook_rejects` by (ip, token_fp), then remove the stale webhook secret on the platform side. See Issue #3750."
+
+      # Issue #4413：OBS 操作 5 分钟失败率（403/401 与 5xx/超时）。
+      # 计数口径：分子/分母都用 increase(...[5m])（窗口内增量），并按 op 分组；
+      # 不用 rate()+clamp_min(分母,1)——现场剖面 32 分钟 50 次失败均摊仅 ≈0.026 次/秒，
+      # clamp_min 把分母抬到 1 后算得失败率 ≈2.6% < 5%，规则会静默空转。
+      # 按 op 分组避免 put 故障被健康 get 稀释（现场技能写 100% 失败被读流量摊薄）。
+      # 分母 = grape_obs_op_duration_seconds_count（每个 op 的请求总数，存储层每 op 都计时），
+      # 分子 = grape_obs_op_failures_total 中 denied|upstream 档。
+      # 2026-11-25 现场基线：32 分钟内 50 次技能上传/更新 502、4 次附件预上传 500，
+      # 失败率≈100%，但 /metrics 无任何 OBS 序列 → 32 分钟无人定位。阈值 5% 取「偶发单点」
+      # 之上、正常运维重试之下；观察一周后按实际噪声调参。
+      - alert: GrapeObsOpFailureRateHigh
+        expr: |
+          sum by (op) (increase(grape_obs_op_failures_total{kind=~"denied|upstream"}[5m]))
+          /
+          clamp_min(sum by (op) (increase(grape_obs_op_duration_seconds_count[5m])), 1) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OBS operation failure rate > 5% (5m, op={{ $labels.op }})"
+          description: "More than 5% of OBS {{ $labels.op }} operations failed with denied/upstream in the last 5 minutes. Correlate the `obs_op_failed op=... key=... status=... errorCode=... requestId=...` ERROR logs (requestId is the OBS-side `x-obs-request-id`): 401/403 means AK/SK rotation, bucket policy change or request signing; 5xx/timeouts mean the OBS endpoint. Check host clock skew (>15min → RequestTimeSkewed). See Issue #4413."
+
+      # Issue #4413：OBS 401/403 突发（凭据失效/桶策略/时钟偏移的确定性信号）。
+      # 单看失败率会被 5xx 摊薄；本规则按 status 分档直接抓「拒绝类」突增：
+      # 四台主控同时命中即共享凭据/策略/时钟面问题（非单机网络）。
+      - alert: GrapeObsOpDeniedBurst
+        expr: sum by (op, status) (increase(grape_obs_op_failures_total{kind="denied"}[5m])) > 20
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OBS denied burst op={{ $labels.op }} status={{ $labels.status }}"
+          description: "More than 20 OBS {{ $labels.op }} calls failed with HTTP {{ $labels.status }} in 5 minutes. This is the 2026-11-25 incident shape (skills upload/update 502, attachment pre-upload 500, skill gate blocked): verify AK/SK rotation, bucket policy and host NTP skew, then confirm the exact call with `obs_op_failed op=... status=... errorCode=... requestId=...` ERROR logs (requestId = OBS-side `x-obs-request-id`). See Issue #4413."
+
+      # Issue #4413：denied 绝对量兜底（30m > 20）。
+      # 32 分钟剖面的 denied 均摊到 5 分钟仅 ≈7.8 次 < 20，突发规则可能漏报；
+      # 本规则用 30m 绝对量兜底（50 次 × 30/32 ≈ 46.9 > 20），覆盖慢速持续拒绝。
+      - alert: GrapeObsOpDeniedVolumeHigh
+        expr: sum by (op, status) (increase(grape_obs_op_failures_total{kind="denied"}[30m])) > 20
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OBS denied volume high op={{ $labels.op }} status={{ $labels.status }}"
+          description: "More than 20 OBS {{ $labels.op }} calls failed with HTTP {{ $labels.status }} in 30 minutes — the slow-burn shape of the 2026-11-25 incident (50 skill write failures over 32 minutes). Verify AK/SK rotation, bucket policy and host NTP skew, then confirm with `obs_op_failed op=... status=... errorCode=... requestId=...` ERROR logs (requestId = OBS-side `x-obs-request-id`). See Issue #4413."
+
+      # Issue #4450：建单前置查重探针失败（code 枚举：401/403/429/4xx/5xx/nocode）。
+      # 语义：查重失败此前被折叠成 502 硬阻断建单且无告警（24h 4 次建单 502、
+      # 上游 GitCode 403 66 次）。#4450 后 401/403/429 已按语义码返回、
+      # nocode/5xx 降级建单（dedup_skipped），但**探针失败事实**仍全量计数：
+      # 403 高频 = 仓库凭据无权/非成员集中爆发；nocode/5xx 高频 = 上游不可用，
+      # 降级建单越多说明查重保障越弱（dedup_skipped 响应可对账）。
+      # 排查：日志 grep "dedup probe failed"（服务端保留上游原文），
+      # 按 code 分流——401/403 查仓库凭据，429 查上游限流，5xx/nocode 查上游健康。
+      - alert: GrapeIssueCreateDedupFailed
+        expr: sum by (code) (increase(grape_issue_create_dedup_failed_total[1h])) > 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Issue-create dedup probe failures (code={{ $labels.code }}) above 3/hour"
+          description: "More than 3 issue-create dedup probe failures per hour for code={{ $labels.code }} sustained for 5 minutes. code=401/403 means repo credentials are rejected or lack permission (check the repo Bot Token); code=429 means upstream rate limiting; code=5xx/nocode means upstream unavailability — creation is degraded with dedup_skipped=true and a background recheck runs. Check the app log for 'dedup probe failed' lines (upstream raw text is server-side only). See Issue #4450."
+
+      # Issue #4458 B 组：后台任务 db_lock 超预算持有（owner 已命名 bg:<job>#<slot>）。
+      # 2026-11-26 现场：bg:asyncio_9 held=102.83s 堵死 /webhook/gitcode 102.4s。
+      - alert: GrapeDbLockBackgroundHoldExceeded
+        expr: sum by (owner) (increase(grape_db_lock_hold_max_exceeded_total{owner=~"bg:.*"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Background db_lock hold exceeded budget (owner={{ $labels.owner }})"
+          description: "A background task has exceeded DB_LOCK_HOLD_MAX_S in the last 10 minutes. The owner label is now bg:<job>#<slot> (Issue #4458); correlate the `db_lock hold max exceeded` / `db_lock watchdog` ERROR logs for owner_kind/holder_stack, and check whether the task should use segmented locking (segmented_hold). See Issue #4458."
+
+      # Issue #4458 C 组：/webhook/gitcode 5xx 率（重启窗口 20 次 500 的入口）。
+      # 5xx 现在必带 exc_type/repr/request_id/截断堆栈，并写 inbox last_error/attempts。
+      - alert: GrapeWebhookGitcode5xx
+        expr: sum(rate(grape_http_requests_total{route="/webhook/gitcode",status=~"5.."}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "POST /webhook/gitcode is returning 5xx"
+          description: "The webhook ingress is returning 5xx. Check `API error (/webhook/gitcode): exc_type=... exc_repr=... request_id=...` ERROR logs and the grape_t_webhook_inbox row's last_error/attempts for the failed delivery; upstream retries keep the event (final consumed guarantee unchanged). See Issue #4458."
+
+      # Issue #4458 A 组：启动/退出配对缺失（boot 维度；运行中的进程不参与比较）。
+      # 口径修正（#2328 审查 Required-2）：旧口径 `increase(start[1h]) > increase(exit[1h])`
+      # 对「仍在运行、尚未退出」的进程天然成立（start=1 / exit=0），长期误报。
+      # 现口径：只统计「上一次 boot 登记过 start，但进程已消失且没有配对 exit」的次数
+      # （由服务启动时判定上一个 boot，见 src/kernel/service_lifecycle.py），
+      # 运行中的进程不产生该增量，因此只有孤儿 boot 才会 > 0。
+      # 排查：日志 `service_lifecycle: unpaired_previous_boot previous_boot_id=... boot_id=...`，
+      # 用两个 boot_id 与 `kernel ports bound ... boot_id=` / `service_exit boot_id=` 配对，
+      # 确认该进程的 SIGTERM/SIGINT/atexit/lifespan 钩子是否安装、是否被 SIGKILL/OOM 带走。
+      - alert: GrapeServiceExitPairingMissing
+        expr: sum by (service) (increase(grape_service_lifecycle_unpaired_boots_total[1h])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Process boot without paired service_exit (service={{ $labels.service }})"
+          description: "A previous process boot (service={{ $labels.service }}) stopped without emitting a structured service_exit record; detected at the next boot, while a still-running process is never counted. grep `service_lifecycle: unpaired_previous_boot` for both boot_ids, pair them with `kernel ports bound ... boot_id=` / `service_exit boot_id=...`, and confirm SIGTERM/SIGINT/atexit/lifespan hooks are installed (SIGKILL/OOM bypass them — check dmesg and the container exit status). See Issue #4458."
+
+      # Issue #4336：obs 预聚合读侧滞后。写侧每分钟落桶，读侧末端桶若持续落后
+      # >10 分钟，总览趋势会出现「整段全 0 而 KPI 正常」的自相矛盾（实测 15:44Z
+      # 停桶）。排查：/metrics 的 obs_rollup_lag_minutes / obs_rollup_available；
+      # 确认 insight 进程 obs_rollup 循环在跑，且读侧进程配置了 GRAPE_DSN_INSIGHT。
+      - alert: GrapeObsRollupLag
+        expr: obs_rollup_lag_minutes > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_metric_rollup read side lags {{ $value }} minutes"
+          description: "The newest obs_metric_rollup bucket is more than 10 minutes behind now for 5 minutes — overview trends will read as all-zero while KPIs look normal. Check obs_rollup loop health (grape_obs_loop_*{loop=\"obs_rollup\"}) and that the reader process has GRAPE_DSN_INSIGHT (otherwise it silently reads the process DB). See Issue #4336."
+
+      # Issue #4336：rollup 读侧不可用（跨域进程缺 DSN，或 owner 连接失败）。
+      # 此时读侧必须显式降级/告警，而不是返回静默空序列。
+      - alert: GrapeObsRollupUnavailable
+        expr: obs_rollup_available == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_metric_rollup read side is unavailable"
+          description: "obs_rollup_available has been 0 for 10 minutes: this process cannot resolve the insight rollup owner DB (missing GRAPE_DSN_INSIGHT or connection failure). Readings fall back to live, so rollup-based trends/SLO may be stale. See Issue #4336."
+
+  # Issue #4181：网关通用防护——探测强度（444 直拦）/ 限流触发（429）/ 业务 404 突增。
+  # 三条规则**必须分线**：探测 404 已被 nginx 444 直拦且只写 /var/log/nginx/scanner.log
+  # （不进 Loki），若与业务 404 混在同一条规则里，就又回到事故前「网关 404 = 探测 + 真故障
+  # 混在一起」的不可判读状态。指标来自 deploy/alloy-config.alloy：
+  #   nginx_scanner_blocks_total              ← scanner.log（444，探测强度）
+  #   nginx_gateway_status_total{status=...}  ← access.log（429 / 404，业务侧）
+  - name: grape-gateway
+    rules:
+      # 探测强度：扫描特征路径 5 分钟内被 444 直拦超过 200 次。
+      # 阈值口径：事故基线单 IP 37 秒 1,334 次（≈216/5m），一条正常爬虫/监控不会接近该量级。
+      # 排查：tail -n 500 /var/log/nginx/scanner.log 按 remote_addr 聚合；已装
+      # deploy/fail2ban/ 时由 jail grape-gateway-scan 自动封禁（20 次/60s）。
+      - alert: GrapeGatewayScannerBlockBurst
+        expr: sum(increase(nginx_scanner_blocks_total[5m])) > 200
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway blocked scanner-signature requests (>200 in 5m)"
+          description: "{{ $value }} requests hit scanner-signature rules and were closed with 444 in the last 5 minutes (incident baseline: 1,334 hits / 1,181 distinct paths in 37s from a single IP). These rows are written only to /var/log/nginx/scanner.log (never Loki). Aggregate by remote_addr, then ban the source (fail2ban jail grape-gateway-scan, or an emergency `iptables -I INPUT -s <ip> -j DROP`)."
+
+      # 限流触发：per-IP 20r/s + burst 40 nodelay 在 5 分钟内触发 100+ 次 429。
+      # 既可能是探测/爬取，也可能说明阈值对正常业务偏紧（SPA 首次加载并发静态请求）。
+      # 排查：Loki {job="nginx-access", status="429"} 看 path 分布；确定误伤后调
+      # deploy/nginx-grape*.conf 的 burst/rate 再 reload（不要直接改线上 conf.d）。
+      - alert: GrapeGatewayRateLimitedBurst
+        expr: sum(increase(nginx_gateway_status_total{status="429"}[5m])) > 100
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway per-IP rate limit triggered often (>100 in 5m)"
+          description: "{{ $value }} requests were rejected with 429 by the per-IP limit (20r/s, burst 40 nodelay) in the last 5 minutes. Check the path distribution in Loki: {job=\"nginx-access\", status=\"429\"} — many distinct paths from one IP means probing (ban it), while a tight cluster on /static/* means the burst is too small for the SPA and the template threshold needs tuning."
+
+      # 业务 404：网关 404 5 分钟内超过 300 次。
+      # 阈值口径：修复前 888/h（≈74/5m，其中 55% 是扫描探测）；探测特征路径如今在网关
+      # 即被 444 拦掉，故本指标只剩真实路由/前端资源缺失，300/5m ≈ 基线 4 倍即视为异常。
+      # 排查：Loki {job="nginx-access", status="404", path=~"/api/.*"} 看 path 分布。
+      - alert: GrapeGatewayBusinessNotFoundBurst
+        expr: sum(increase(nginx_gateway_status_total{status="404"}[5m])) > 300
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway business 404 burst (>300 in 5m)"
+          description: "{{ $value }} 404 responses in the last 5 minutes (pre-fix baseline ~888/h where 55% were scanner probes). Scanner-signature paths now get 444 at the edge and are excluded here, so this reflects real missing routes/assets or clients on a stale deployment. Check the path distribution in Loki: {job=\"nginx-access\", status=\"404\", path=~\"/api/.*\"}."
+      # Issue #3751：runtime 凭据拒绝速率 > 5/10min（按 reason 聚合；指纹/IP 维度在应用内规则里）。
+      # 与基线 #3878 的 GrapeRuntimeCredentialRejected（按 ip_bucket/hash_bucket/diag 分桶）分工：
+      # #3878 回答「哪台 worker / 哪份凭据在重试」，本规则回答「平台整体拒绝速率是否异常」；
+      # 两者指标不同名（_reject_by_reason_total vs _rejected_total），不重复计数同一序列。
+      # 未注册（已下线/旧部署残留）worker 用失效 rta_ 凭据持续重试（现场 48–52 次/小时 ≈ 8.0–8.7 次/10min，约 70 秒一次）：
+      # 它永远 claim 不到任务，却长期制造日志噪声与无效鉴权流量；明文 token 若仍留在旧主机镜像/
+      # 配置里还有重放风险。定位：grape-webhook 日志 `runtime credential rejected: fp=sha256:xxx
+      # ip=... method=... path=... cred_id=... status=... reason=...`，或按 (token_fp, ip, path)
+      # 反查 grape_t_obs_runtime_credential_rejects；处置：停止旧 worker 进程、清理镜像/配置中的明文 token，
+      # 管理端吊销对应 credential。应用内按 (token_fp, ip) 的每维事件规则见
+      # alerts.SEED_RULES `runtime_credential_rejected_repeat`。
+      - alert: GrapeRuntimeCredentialRejectByReason
+        expr: sum by (reason) (increase(grape_runtime_credential_reject_by_reason_total[10m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Runtime credential rejections (reason={{ $labels.reason }}, >5/10m)"
+          description: "More than 5 runtime API requests were rejected in 10 minutes because the provided rta_ credential was invalid or inactive (reason={{ $labels.reason }}), sustained for 5 minutes. Usually an unregistered / decommissioned worker keeps retrying with a revoked credential. Look up `grape_t_obs_runtime_credential_rejects` by (token_fp, ip, path) to identify the host and endpoint, then stop that worker and revoke/clean the stale credential. See Issue #3751."

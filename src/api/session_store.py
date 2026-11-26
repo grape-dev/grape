@@ -65,9 +65,12 @@ def get_issue_stage(repo_key: str, issue_id: str) -> dict | None:
             if _card:
                 return _card
         except Exception as _ge:  # noqa: BLE001
-            # 模块顶部已 import log，直接记；不要再套一层 try/except（那会多出一个静默 except，
-            # 棘轮会按口径漂移拦下）
-            log.debug(f"session_store.get_issue_stage: provider failed, fallback to _any: {_ge}")
+            # Issue #3999：provider 失败由 debug 提升为 warning，带 ident 与 repo_key，
+            # 不再让 stage 解析降级完全不可见。
+            log.warning(
+                "session_store.get_issue_stage: provider failed, fallback to _any: "
+                f"repo_key={repo_key} issue_id={issue_id!r} ident={_num!r}: {_ge}"
+            )
         try:
             row = rt.read_one_any("issue_card_row", (repo_key, _num))
             if row:
@@ -78,8 +81,21 @@ def get_issue_stage(repo_key: str, issue_id: str) -> dict | None:
                         "parent_issue_id": row[7] or "",
                         "is_subtask_mode": row[8] or 0,
                         "allow_scene_override": row[9] or 0}
-        except Exception:
-            pass
+        except Exception as _fe:
+            # Issue #3999：回退直读失败不再静默（原为 `pass`），带 ident 与 repo_key。
+            log.warning(
+                "session_store.get_issue_stage: card fallback read failed: "
+                f"repo_key={repo_key} issue_id={issue_id!r} ident={_num!r}: {_fe}"
+            )
+    elif str(issue_id or "").strip():
+        # Issue #3999：ident 无法归一为卡片主键（pr_* 伪 id / 垃圾形态）→ 不触达 provider，
+        # 计数 + debug 留痕，避免静默丢失可观测性。
+        from src.kernel.gsb.issue_card_metrics import observe_invalid_ident
+        _provider = observe_invalid_ident(repo_key)
+        log.debug(
+            "session_store.get_issue_stage: ident not usable as card key, skip provider: "
+            f"repo_key={repo_key} issue_id={issue_id!r} provider={_provider}"
+        )
     # 2. issue_state 兜底（过渡期兼容）
     try:
         row = rt.read_one_any("issue_state_legacy_row", (repo_key, issue_id))
@@ -135,10 +151,13 @@ def set_issue_stage(repo_key: str, issue_id: str, stage: str, owner_agent: str,
     scene_id 初始为空，由 Task Center set_issue_scene 或智能推荐写入。
     """
     # Phase C3：写 issue 单表（无卡片行则建档最小行）
-    _sync_issue_fields(repo_key, issue_id, {
-        "stage": stage, "owner_agent": owner_agent, "assignee": assignee or "",
-        "a2a_seq": a2a_seq,
-    }, ensure_row=True, assignee=assignee)
+    # Issue #3646：assignee 只在**显式传入**时写——A2A 推进路径（`set_issue_stage(rk, iid, next, next)`）
+    # 只带角色不带责任人，原实现 `assignee or ""` 会把真实责任人一次推进就抹成空串，
+    # 流水线「当前责任人」随之退化为内部账号推断。
+    _fields = {"stage": stage, "owner_agent": owner_agent, "a2a_seq": a2a_seq}
+    if assignee:
+        _fields["assignee"] = assignee
+    _sync_issue_fields(repo_key, issue_id, _fields, ensure_row=True, assignee=assignee)
     from src.kernel.config import log
     log.info(f"IssueState: repo={repo_key} issue={issue_id} stage={stage} owner={owner_agent} assignee={assignee}")
 
@@ -175,6 +194,45 @@ def get_issue_assignee(repo_key: str, issue_id: str) -> str:
     return (st["assignee"] if st else "") or ""
 
 
+def sync_issue_assignee(repo_key: str, issue_id: str, assignee: str) -> bool:
+    """指派/更新事件把 VCS 当前 assignee 回填 Issue 卡片（Issue #3646）。
+
+    历史实现只在 `issue_opened` 初始化 assignee，而 A2A 推进路径又不携带责任人，
+    卡片 assignee 因此长期为空，流水线「当前责任人」只能靠 event actor 推断——
+    内部 Agent 账号（`gcw_*`）就是这样被展示出来的。
+
+    口径：
+    - 只写 `assignee` 单字段（不动 stage / owner_agent / updated_at，也不动 user_id 归属）；
+    - **仅空值回填**：已有非空责任人（人类或机器人接管值）一律不覆盖，人类责任人优先；
+    - 空 assignee / 非法 issue 标识 → 不写，返回 False。
+    """
+    _asg = str(assignee or "").strip()
+    _num = _issue_num_or_ident(issue_id)
+    if not _asg or not _num:
+        return False
+    try:
+        _st = get_issue_stage(repo_key, issue_id) or {}
+        if (_st.get("assignee") or "").strip():
+            return False
+        # 返回值取真实写入行数：无卡片行时不假装回填成功（对账口径）。
+        return bool(rt.update_issue_card_fields(repo_key, _num, {"assignee": _asg},
+                                                touch_updated_at=False))
+    except Exception as e:  # noqa: BLE001 - 回填是旁路，失败不阻断事件主流程
+        from src.kernel.config import log as _log
+        _log.warning(f"sync_issue_assignee failed for {repo_key} #{_num}: {e}")
+        return False
+
+
+def _scene_uid_or_zero(value):
+    """scene_user_id 归一：D105 哨兵 ''/'0'/'none'/'null' 一律视为 0。
+
+    MySQL 列是 varchar，历史行默认值是字符串 '0'——直接 `or 0` 会保留 truthy 的
+    '0'，让调用方误以为已有归属用户，跳过 Issue 创建人回退。
+    """
+    raw = str(value or "").strip()
+    return 0 if raw.lower() in ("", "0", "none", "null") else value
+
+
 def get_issue_scene(repo_key: str, issue_id: str) -> tuple:
     """读取 Issue 级开发场景。issue_state.scene_id 为空时回退到 issue 表。
 
@@ -194,14 +252,14 @@ def get_issue_scene(repo_key: str, issue_id: str) -> tuple:
         return _m.group(1), 0
     st = get_issue_stage(repo_key, issue_id)
     if st and st.get("scene_id"):
-        return st["scene_id"], st.get("scene_user_id", 0) or 0
+        return st["scene_id"], _scene_uid_or_zero(st.get("scene_user_id", 0))
     # 回退：从 issue 表直接读 scene_id（Phase C3 权威源）
     _num = _issue_num_or_ident(issue_id)
     if _num:
         try:
             r = rt.read_one_any("issue_card_row", (repo_key, _num))
             if r and r[5]:
-                return r[5], r[6] or 0
+                return r[5], _scene_uid_or_zero(r[6])
         except Exception:
             pass
     # Issue #415: Issue 级场景为空 → 回退仓库默认场景（managed_repos.dev_scene），
@@ -238,24 +296,36 @@ def get_issue_bound_scene(repo_key: str, issue_id: str) -> tuple:
         return _m.group(1), 0
     st = get_issue_stage(repo_key, issue_id)
     if st and st.get("scene_id"):
-        return st["scene_id"], st.get("scene_user_id", 0) or 0
+        return st["scene_id"], _scene_uid_or_zero(st.get("scene_user_id", 0))
     _num = _issue_num_or_ident(issue_id)
     if _num:
         try:
             r = rt.read_one_any("issue_card_row", (repo_key, _num))
             if r and r[5]:
-                return r[5], r[6] or 0
+                return r[5], _scene_uid_or_zero(r[6])
         except Exception:
             pass
     return "", 0
 
 
-def set_issue_scene(repo_key: str, issue_id: str, scene_id: str, scene_user_id: int = 0):
-    """写入 Issue 级开发场景（VOD 判定后调用，幂等）。Phase C3：仅写 issue 单表。"""
-    _sync_issue_fields(repo_key, issue_id, {"scene_id": scene_id or "", "scene_user_id": scene_user_id},
-                       ensure_row=True)
+def set_issue_scene(repo_key: str, issue_id: str, scene_id: str, scene_user_id: int | None = None):
+    """写入 Issue 级开发场景（VOD 判定后调用，幂等）。Phase C3：仅写 issue 单表。
+
+    scene_user_id=None（默认）= **不覆盖**已有归属人，只更新 scene_id。
+    原因：交办刷新场景的调用方拿不到新场景归属人时，原实现默认写 0，会把已绑定的
+    归属人静默冲成 0；随后按 Issue 场景取归属人建任务 → agent_tasks.user_id=0 →
+    scope=user 的个人引擎在 claim_by_tag 的 scope 过滤（`t.user_id=<owner id>`）
+    里永远领不到该任务（无日志、任务永久 queued）。
+    与 `set_issue_stage` 的 assignee「只在显式传入时写」（Issue #3646）同款口径：
+    显式传 0 仍是「确实没有归属人」，照写；不传则保留旧值。
+    """
+    _fields: dict = {"scene_id": scene_id or ""}
+    if scene_user_id is not None:
+        _fields["scene_user_id"] = scene_user_id
+    _sync_issue_fields(repo_key, issue_id, _fields, ensure_row=True)
     from src.kernel.config import log
-    log.info(f"IssueScene: repo={repo_key} issue={issue_id} scene={scene_id} uid={scene_user_id}")
+    _uid_desc = "preserve" if scene_user_id is None else scene_user_id
+    log.info(f"IssueScene: repo={repo_key} issue={issue_id} scene={scene_id} uid={_uid_desc}")
 
 
 def get_carried_context(repo_key: str, issue_number: int) -> dict:
@@ -615,14 +685,47 @@ def remove_agent_sessions(repo_key: str) -> int:
 # 与 devops_agent_session（repo+agent 配置）分离：issue_agent_session 只承载 Issue 级
 # 会话续接指针（runtime_session_id）+ 状态，作为 agent_tasks.issue_session_id 的串行粒度。
 
-def get_or_create_issue_session(repo_key: str, agent_type: str, issue_id: str) -> dict:
-    """获取或创建 Issue 级执行会话，per (repo_key, agent_type, issue_id) 独立。
+_ISSUE_SESSION_PR_SEP = "::pr"
+
+
+def issue_session_key(issue_id: str, pr_number="") -> str:
+    """Issue 级会话键（Issue #3375）：有 PR 时追加 `::pr<n>`，同 Issue 多 PR 各持会话。
+
+    无 PR 时与原键（issue_id）完全一致，历史 Issue 会话零改动。会话行的 issue_id
+    保持真实编号 + PR 后缀，读取侧用 split_issue_session_key 还原真实 Issue 号。
+    """
+    from src.kernel.pr_scope import normalize_pr_number
+    base = issue_id or ""
+    _pr = normalize_pr_number(pr_number)
+    if not _pr or base.endswith(f"{_ISSUE_SESSION_PR_SEP}{_pr}"):
+        return base
+    return f"{base}{_ISSUE_SESSION_PR_SEP}{_pr}"
+
+
+def split_issue_session_key(key: str) -> tuple[str, str]:
+    """拆分会话键 → (真实 issue_id, pr_number)；无 PR 后缀时 pr_number=''。"""
+    from src.kernel.pr_scope import normalize_pr_number
+    text = str(key or "")
+    idx = text.rfind(_ISSUE_SESSION_PR_SEP)
+    if idx < 0:
+        return text, ""
+    _pr = normalize_pr_number(text[idx + len(_ISSUE_SESSION_PR_SEP):])
+    if not _pr:
+        return text, ""
+    return text[:idx], _pr
+
+
+def get_or_create_issue_session(repo_key: str, agent_type: str, issue_id: str,
+                                pr_number="") -> dict:
+    """获取或创建 Issue 级执行会话，per (repo_key, agent_type, issue_id[, pr]) 独立。
 
     每个 Issue 拥有完全独立的 opencode session：新 Issue 首次创建时 runtime_session_id 为空
     （不继承 repo 级 devops_agent_session 的指针，避免多 Issue 共用同一 session 导致 cwd/上下文错位，
     见 vod-agent-hang-rootcause-fix.md 方案 A）；第一次执行由 opencode 生成全新 session 后回写本行。
+
+    Issue #3375：pr_number 有值时按 PR 维度再隔离（同 Issue 多 PR 不共享 oc_session_id）。
     """
-    issue_id = issue_id or ""
+    issue_id = issue_session_key(issue_id, pr_number)
     row = None
     try:
         row = rt.read_one_any("issue_agent_session_row", (repo_key, agent_type, issue_id))
@@ -671,8 +774,10 @@ def update_issue_session(session_id: str, runtime_session_id: str = None, status
         log.warning(f"Failed to persist session {session_id}: {e}")
 
 
-def get_issue_session(repo_key: str, agent_type: str, issue_id: str) -> dict | None:
-    """按 (repo, agent, issue) 查 Issue 级执行会话；无记录返回 None。"""
+def get_issue_session(repo_key: str, agent_type: str, issue_id: str,
+                      pr_number="") -> dict | None:
+    """按 (repo, agent, issue[, pr]) 查 Issue 级执行会话；无记录返回 None。"""
+    issue_id = issue_session_key(issue_id, pr_number)
     row = rt.read_one_any("issue_agent_session_row", (repo_key, agent_type, issue_id))
     if not row:
         return None
@@ -711,10 +816,15 @@ def list_issue_sessions(repo_key: str, agent_type: str = "") -> list[dict]:
             rows = rt.read_all_any("issue_agent_sessions_by_repo", (repo_key,))
     except Exception:
         return []
-    return [{"id": r[0], "repo_key": r[1], "agent_type": r[2], "issue_id": r[3],
-             "runtime_session_id": r[4] or "", "status": r[5],
-             "last_active_at": normalize_event_time(r[6]),
-             "created_at": normalize_event_time(r[7])} for r in rows]
+    out = []
+    for r in rows:
+        _issue_id, _pr = split_issue_session_key(r[3])
+        out.append({"id": r[0], "repo_key": r[1], "agent_type": r[2],
+                    "issue_id": _issue_id, "pr_number": _pr,
+                    "runtime_session_id": r[4] or "", "status": r[5],
+                    "last_active_at": normalize_event_time(r[6]),
+                    "created_at": normalize_event_time(r[7])})
+    return out
 
 
 def remove_issue_sessions(repo_key: str):
@@ -737,13 +847,14 @@ def _issue_num_or_ident(issue_id) -> "int | str | None":
     原样 str 返回；空/None 返回 None。此前 set_issue_stage/_sync_issue_fields
     等保存路径一律 int() 强转，字符串 ident 必炸被 except 吞掉 → stage/scene/
     status 静默不落库（gitee confirm-done 后 stage 恒 'vod' 的写入点）。
+
+    Issue #4065：卡片主键口径收敛到 `card_ident_number`——`autopilot-*` 合成键
+    （issue 表真实主键）照常可查/可写；`pr_*` 订阅伪 id / 空 / 含分隔文本一律
+    None（此前原样透传，使 get_issue_stage 拿伪 id 打卡片端点 → 244 条/小时 422）。
     """
-    _raw = str(issue_id or "").lstrip("#")
-    if not _raw:
-        return None
     # Issue #3055：判定/强转统一走内核唯一入口（数字→int，ident→str）
-    from src.kernel.issue_ident import native_issue_number
-    return native_issue_number(_raw)
+    from src.kernel.issue_ident import card_ident_number
+    return card_ident_number(issue_id)
 
 
 def _scene_binding_active(repo_key: str, scene_id: str) -> bool:

@@ -209,17 +209,29 @@ def list_user_orgs(user_id: str) -> list[dict]:
         return [dict(zip(cols, r)) for r in rows]
 
 
-def update_org(org_id: str, name: str = "", description: str = "",
-               avatar_url: str = "", settings: str = "",
-               max_members: int = 0, max_workers: int = 0,
-               max_repos: int = 0) -> bool:
-    """更新组织信息（仅非空/非零字段）。"""
+def update_org(org_id: str, name: str | None = None,
+               description: str | None = None,
+               avatar_url: str | None = None, settings: str | None = None,
+               max_members: int | None = None, max_workers: int | None = None,
+               max_repos: int | None = None, clear_description: bool = False) -> bool:
+    """更新组织信息。
+
+    字段语义：
+    - ``None`` = 不修改；空字符串 = 历史“不修改”，避免旧客户端整包 PUT 时清空描述；
+      显式清空必须传 ``clear_description=True``（A14 兼容面）。
+    - 上限字段 ``None``/``0`` = 不修改；``0`` 保留历史语义，避免旧客户端把额度误改为 0。
+    - 组织存在但本次没有字段变化 → 返回 True，不能再用 ``rowcount=0`` 判成“组织不存在”
+      （MySQL 下同值 UPDATE 的 affected rows 为 0，会误报 404）。
+    """
     sets = []
     params = []
     if name:
         sets.append("name=?")
         params.append(name)
-    if description is not None and description != "":
+    if clear_description:
+        sets.append("description=?")
+        params.append("")
+    elif description is not None and description != "":
         sets.append("description=?")
         params.append(description)
     if avatar_url:
@@ -228,24 +240,29 @@ def update_org(org_id: str, name: str = "", description: str = "",
     if settings:
         sets.append("settings=?")
         params.append(settings)
-    if max_members and max_members > 0:
+    if max_members is not None and max_members > 0:
         sets.append("max_members=?")
         params.append(max_members)
-    if max_workers and max_workers > 0:
+    if max_workers is not None and max_workers > 0:
         sets.append("max_workers=?")
         params.append(max_workers)
-    if max_repos and max_repos > 0:
+    if max_repos is not None and max_repos > 0:
         sets.append("max_repos=?")
         params.append(max_repos)
-    if not sets:
-        return True
-    sets.append("updated_at=datetime('now')")
-    params.append(org_id)
     with db_lock:
         c = db.cursor()
+        if not sets:
+            c.execute("SELECT 1 FROM organization WHERE id=?", (org_id,))
+            return c.fetchone() is not None
+        sets.append("updated_at=datetime('now')")
+        params.append(org_id)
         c.execute(f"UPDATE organization SET {', '.join(sets)} WHERE id=?", params)
         db.commit()
-        return c.rowcount > 0
+        if c.rowcount > 0:
+            return True
+        # rowcount=0 只说明字段值没变化，不能据此判断组织不存在。
+        c.execute("SELECT 1 FROM organization WHERE id=?", (org_id,))
+        return c.fetchone() is not None
 
 
 def delete_org(org_id: str) -> bool:
@@ -387,6 +404,12 @@ def get_org_id_by_repo_key(repo_key: str) -> str:
         return str(row[0]) if row and row[0] else ""
 
 
+def get_repo_org_id(repo_key: str) -> str:
+    """repo_key → 托管组织，统一 ``"0"`` 哨兵与未归属为空串（Issue #4352）。"""
+    org_id = get_org_id_by_repo_key(repo_key)
+    return "" if org_id in ("", "0") else org_id
+
+
 _PROVISION_FIELDS = frozenset({
     "org_repo_key",
     "org_repo_provider",
@@ -486,7 +509,8 @@ def get_managed_repo_binding(repo_key: str) -> dict | None:
         c = db.cursor()
         c.execute(
             "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
-            "org_id, is_org_repo, linked_by, linked_at, created_at "
+            "org_id, is_org_repo, linked_by, linked_at, created_at, "
+            "COALESCE(analysis_branch,'') AS analysis_branch "
             "FROM managed_repos WHERE repo_key=?",
             (repo_key,),
         )
@@ -587,7 +611,8 @@ def list_org_repos(org_id: str) -> list[dict]:
             "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
             "org_id, is_org_repo, linked_by, linked_at, created_at, "
             "COALESCE(dev_scene,'') AS dev_scene, "
-            "COALESCE(scene_recommend_config,'') AS scene_recommend_config "
+            "COALESCE(scene_recommend_config,'') AS scene_recommend_config, "
+            "COALESCE(analysis_branch,'') AS analysis_branch "
             "FROM managed_repos WHERE org_id=? ORDER BY full_name",
             (org_id,),
         )
@@ -612,7 +637,8 @@ def list_bindable_repos(org_id: str, user_id: str) -> list[dict]:
         c.execute(
             "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
             "m.org_id, COALESCE(m.is_org_repo, 0) AS is_org_repo, "
-            "m.linked_by, m.linked_at, m.created_at "
+            "m.linked_by, m.linked_at, m.created_at, "
+            "COALESCE(m.analysis_branch,'') AS analysis_branch "
             "FROM managed_repos m "
             "WHERE EXISTS (SELECT 1 FROM user_repos u WHERE u.repo_key=m.repo_key "
             "              AND u.user_id=? AND (u.is_join=1 OR u.is_admin=1)) "
@@ -643,7 +669,8 @@ def count_org_repos(org_id: str) -> int:
 
 def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
                              is_org_repo: int = 0, *, max_repos: int = 0,
-                             allowed_source_org_id: str = "") -> str:
+                             allowed_source_org_id: str = "",
+                             analysis_branch: str = "") -> str:
     """Bind a hosted repo and enforce quota under a DB lease.
 
     Returns: bound / already_bound / conflict / quota / not_hosted / busy.
@@ -708,9 +735,11 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
                     return "quota"
             c.execute(
                 "UPDATE managed_repos "
-                "SET org_id=?, is_org_repo=?, linked_by=?, linked_at=datetime('now') "
+                "SET org_id=?, is_org_repo=?, linked_by=?, linked_at=datetime('now'), "
+                "analysis_branch=COALESCE(NULLIF(?, ''), analysis_branch) "
                 "WHERE repo_key=? AND COALESCE(org_id, 0)=?",
-                (target_org_id, int(bool(is_org_repo)), user_id, repo_key, latest_org),
+                (target_org_id, int(bool(is_org_repo)), user_id,
+                 str(analysis_branch or ""), repo_key, latest_org),
             )
             if c.rowcount <= 0:
                 db.rollback()
@@ -719,6 +748,20 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
             return "bound"
     finally:
         release_lock(lock_key)
+
+
+def set_managed_repo_analysis_branch(repo_key: str, org_id: str, branch: str) -> bool:
+    """更新已关联仓库的分析分支（关联/编辑共用；仅本组织行生效）。"""
+    branch = str(branch or "").strip()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE managed_repos SET analysis_branch=? "
+            "WHERE repo_key=? AND org_id=?",
+            (branch, repo_key, org_id),
+        )
+        db.commit()
+        return c.rowcount > 0
 
 
 def unbind_managed_repo_from_org(repo_key: str, org_id: str) -> str:

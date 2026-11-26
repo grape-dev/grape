@@ -2,6 +2,8 @@
 
 import sys, os, json, io
 
+import pytest
+
 # 强制使用独立测试库，防止 TestClient 误连生产库（双保险，即使 conftest 未加载）
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
@@ -799,9 +801,15 @@ class TestChat:
             row = c.execute("SELECT id FROM agent_runtimes WHERE credential_id=0 AND lower(name)='opencode'").fetchone()
             if row:
                 c.execute("UPDATE agent_runtimes SET installed=1, healthy=1, status='online' WHERE id=?", (row[0],))
+                rid = row[0]
             else:
                 c.execute("INSERT INTO agent_runtimes (name, display_name, credential_id, installed, healthy, status, scope, owner_id) "
                           "VALUES ('opencode','opencode',0,1,1,'online','global','')")
+                rid = c.lastrowid
+            # Issue #3396 / A8：角色守卫单一事实源改为 engine_capabilities，空标签 fail-closed，
+            # chat 兜底按 chat/all 过滤；注册默认自动补 'all'，此处对齐该口径，避免该兜底引擎被排除
+            c.execute("INSERT OR IGNORE INTO engine_capabilities (runtime_id, tag, enabled) VALUES (?, 'all', 1)", (rid,))
+            c.execute("UPDATE engine_capabilities SET enabled=1 WHERE runtime_id=? AND tag='all'", (rid,))
             db.commit()
         # D105: 走 create_grape_account（UUIDv7 id 应用层生成）
         _chat_uname = "chat_def_" + _uuid.uuid4().hex[:6]
@@ -1098,6 +1106,17 @@ class TestChat:
 
 # ===================== 9. Settings =====================
 class TestSettings:
+    @pytest.fixture(autouse=True)
+    def _beta_whitelisted(self, monkeypatch):
+        """Issue #4254：凭据配置接口只对内测白名单开放。
+
+        本组用例验的是「写入 / 空串清除 / 省略不改」的凭据语义，白名单门禁另有
+        tests/api/test_issue4254_beta_eligibility.py 覆盖；这里显式放行，避免用例
+        结果随 login_whitelist 种子数据（各环境不同）漂移。
+        """
+        from src.domains.mgmt.auth import signup_policy
+        monkeypatch.setattr(signup_policy, "is_beta_whitelisted_user", lambda user: True)
+
     def test_credentials(self):
         r = client.get("/api/settings/credentials", headers=_headers)
         assert r.status_code == 200
@@ -1217,6 +1236,13 @@ class TestSettings:
         assert r.status_code == 200
 
     def test_gitcode_repo(self):
+        # Issue #4246：仓库级读接口要求仓库已托管；先登记再读。
+        with db_lock:
+            db.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                       ("gitcode:owner/repo", "owner", "repo", "owner/repo"))
+            db.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, is_join, is_admin) VALUES (?,?,1,1)",
+                       (_uid["id"], "gitcode:owner/repo"))
+            db.commit()
         r = client.get("/api/settings/gitcode-repo/owner/repo", headers=_headers)
         assert r.status_code == 200
 

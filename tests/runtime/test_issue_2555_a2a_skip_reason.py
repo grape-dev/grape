@@ -31,12 +31,34 @@ OTHER_REPO = "gitcode:other/repo"
 REPOS = (REPO, OTHER_REPO)
 
 
+def _seed_managed_repos():
+    """Issue #4091：A2A 入口对未注册仓库 fail-fast（defer 放行已删），本文件的用例
+    针对「跳过分支」语义，目标仓需处于生产同款「已托管」状态。
+
+    审查 Optional E：建行属于**前置条件**，放在模块初始化（每个用例开始前状态即成立），
+    不再写在清理函数 ``_clean()`` 里——否则行数据跨用例残留、并由清理动作隐式决定
+    后续用例的判定前提，可能掩盖「未注册即拒绝」类用例。
+    """
+    with db_lock:
+        c = db.cursor()
+        for _repo in REPOS:
+            _owner, _, _name = _repo.split(":", 1)[-1].partition("/")
+            c.execute(
+                "INSERT OR REPLACE INTO managed_repos "
+                "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                (_repo, _owner, _name, f"{_owner}/{_name}"))
+        db.commit()
+
+
 def _clean():
     with db_lock:
         c = db.cursor()
         for _repo in REPOS:
             c.execute("DELETE FROM issue WHERE repo_key=?", (_repo,))
         db.commit()
+
+
+_seed_managed_repos()
 
 
 def _set_issue(repo_key, number, status="processing"):
@@ -290,12 +312,13 @@ class TestNotInSceneEndpoint:
         assert data["ok"] is False
         assert data["skipped"] == "not_in_scene"
         assert data["reason"] and "目标 Agent" in data["reason"]
-        assert data["detail"] == {"agent": "coding"}
+        assert data["detail"] == {"agent": "coding", "conflict_reason": "not_in_scene"}
         assert data["status"] == "skipped"
         assert data["handoff_result"] == "rejected"
         # Issue #2427：scene 与 message 同源携带 scene_id
         assert data["scene"] == "scene-2427"
         assert "scene=scene-2427" in data["message"]
+        assert "nodes=[]" in data["message"]
 
     def test_not_in_scene_with_non_empty_nodes_keeps_409(self):
         """Issue #2555/#2427：场景有节点但缺目标 agent 时仍是 409 skip，不得退化为 500。
@@ -317,8 +340,9 @@ class TestNotInSceneEndpoint:
         data = resp.json()
         assert data["ok"] is False
         assert data["skipped"] == "not_in_scene"
-        assert data["detail"] == {"agent": "coding"}
+        assert data["detail"] == {"agent": "coding", "conflict_reason": "not_in_scene"}
         assert data["handoff_result"] == "rejected"
+        assert "scene=scene-2427" in data["message"]
         assert "nodes=['vod', 'issue']" in data["message"]
 
     def test_node_id_falls_back_to_tag(self):

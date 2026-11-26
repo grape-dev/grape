@@ -215,8 +215,20 @@ class TestIssuePipeline:
         assert p["segments"][0]["seq"] >= 1
 
     def test_pipeline_not_found(self):
-        resp = client.get(f"/api/issues/{OWNER}/{REPO}/99997/pipeline", headers=_headers)
+        """Issue #3891：内部未登记 + VCS 侧明确无此 issue → 仍 404，且 reason/error_code 可判别。
+
+        VCS 两个外呼 seam 均 patch（单测不得真实请求平台）。
+        """
+        from unittest.mock import patch
+        from src.domains.runtime.routes import issues as issues_mod
+        with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None), \
+             patch("src.domains.runtime.pipeline.event_pipeline.fetch_issue_via_vcs",
+                   return_value=("missing", {})):
+            resp = client.get(f"/api/issues/{OWNER}/{REPO}/99997/pipeline", headers=_headers)
         assert resp.status_code == 404
+        detail = resp.json()["detail"]
+        assert detail["reason"] == "issue_not_found"
+        assert detail["error_code"] == "issue_not_found"
 
 class TestCreateIssue:
     def test_create_missing_fields(self):
@@ -266,7 +278,7 @@ class TestCreateIssue:
             raise RuntimeError("GitCode API GET https://gitcode.com/api/v5/repos/o/r/issues?state=open failed (401): UNAUTHORIZED")
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", side_effect=_raise_401), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value=""):
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value=""):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
                                json={"title": "t_401", "description": "d", "repo_key": REPO_KEY},
                                headers=_headers)
@@ -288,7 +300,7 @@ class TestCreateIssue:
             return None  # 刷新后重试成功：无同名 open issue
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", side_effect=_dedup), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value="new_tok"), \
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value="new_tok"), \
              patch("src.api.issues_center._create_issue_unified", return_value={"number": 23}), \
              patch("src.api.issues_center.ensure_issue_task", return_value=23):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
@@ -305,7 +317,7 @@ class TestCreateIssue:
             raise RuntimeError("GitCode API GET ... failed (401): UNAUTHORIZED")
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", side_effect=_raise_401), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value="new_tok"):
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value="new_tok"):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
                                json={"title": "t_401c", "description": "d", "repo_key": REPO_KEY},
                                headers=_headers)
@@ -322,7 +334,7 @@ class TestCreateIssue:
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
              patch("src.api.issues_center._create_issue_unified", side_effect=_raise_401), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value=""):
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value=""):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
                                json={"title": "t_post401", "description": "d", "repo_key": REPO_KEY},
                                headers=_headers)
@@ -344,7 +356,7 @@ class TestCreateIssue:
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
              patch("src.api.issues_center._create_issue_unified", side_effect=_post), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value="new_tok"), \
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value="new_tok"), \
              patch("src.api.issues_center.ensure_issue_task", return_value=24):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
                                json={"title": "t_post401b", "description": "d", "repo_key": REPO_KEY},
@@ -354,22 +366,32 @@ class TestCreateIssue:
         assert resp.json()["issue_number"] == 24
 
     def test_create_dedup_401_github_bot_token_message(self):
-        """GitHub 建单走仓库 bot token → 401 仍返回 502 提示检查「仓库 Bot Token 配置」，不带 reauth_required
-        （bot token 失效不需要用户重新授权 GitCode）。"""
+        """GitHub 建单走仓库 bot token → 查重 401 返回 401 + TOKEN_REJECTED_UPSTREAM，
+        提示检查「仓库 Bot Token 配置」、不带 reauth_required（bot token 失效不需要用户重新授权）。
+        Issue #4450：消息不再回吐上游原文（防泄露 #383/#395/#4169），并携带 trace_id。"""
         from unittest.mock import patch
         def _raise_401(*a, **k):
             raise RuntimeError("GitHub API GET ... failed (401): unauthorized")
-        with patch("src.domains.mgmt.user.db.get_github_token", return_value="gh_bot_tok"), \
-             patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request",
-                   return_value={"error": "HTTP 401"}):
+        # #3427 后建单凭据走单点解析器（resolve_credential_detailed），旧桩
+        # get_github_token 不再命中——按解析器 docstring 的「单一打桩目标」直接桩
+        # CredentialResolution(ok=True, source="rc") 模拟仓库 bot token 命中。
+        from src.domains.mgmt.auth.credential_resolver import CredentialResolution
+        with patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
+                   return_value=CredentialResolution(ok=True, token="gh_bot_tok",
+                                                     source="rc", level="repo_bot")), \
+             patch("src.api.issues_center._find_open_issue_by_title", side_effect=_raise_401):
             resp = client.post("/api/issues/gh_owner/gh_repo",
                                json={"title": "t_gh", "description": "d",
                                      "repo_key": "github:gh_owner/gh_repo"},
                                headers=_headers)
-        assert resp.status_code == 502, resp.text
+        assert resp.status_code == 401, resp.text
         detail = resp.json()["detail"]
+        assert detail.get("error_code") == "TOKEN_REJECTED_UPSTREAM", detail
         assert "Bot Token" in detail["message"], detail
         assert "action" not in detail, detail
+        # Issue #4450：上游原文只落服务端日志，不进响应体；错误响应带 trace_id
+        assert "unauthorized" not in detail["message"].lower(), detail
+        assert detail.get("trace_id", "").startswith("tr_"), detail
 
 class TestListIssuesPaging:
     """Issue #542：/api/issues/{o}/{r} 真分页（page/per_page）与默认终态截断（recent_terminal）。

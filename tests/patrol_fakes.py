@@ -59,7 +59,16 @@ class FakeDb:
         # 如 confirm 窗收紧前后的两轮 detect）
         for i, (frag, rows) in enumerate(self._results):
             if frag in sql:
-                # S49 keyset 分页感知：候选分页查询（id > ? ORDER BY id LIMIT ?）
+                # Issue #4355 复合游标感知：runtime 窗分页（(completed_at, id) 二元组
+                # 游标 + ORDER BY completed_at, id）按二元组游标过滤脚本行——
+                # 否则同一脚本行被每页重放，分页循环不终止。行形状
+                # (id, repo_key, issue_id, agent_type, completed_at) → [4]=completed_at。
+                if ("ORDER BY completed_at, id" in sql and "completed_at = ?" in sql
+                        and "LIMIT 1" not in sql and len(params) >= 3):
+                    cur = (str(params[-3]), str(params[-2]))
+                    page = [r for r in rows if (str(r[4] or ""), str(r[0])) > cur]
+                    return page[:params[-1]]      # LIMIT 同步感知（真库语义）
+                # S49 keyset 分页感知（audit 分支）：id > ? ORDER BY id LIMIT ?
                 # 按游标过滤脚本行——否则同一脚本行被每页重放，分页循环不终止
                 if "ORDER BY id" in sql and "id > ?" in sql and len(params) >= 2:
                     cursor = params[-2]

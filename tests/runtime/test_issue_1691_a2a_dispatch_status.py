@@ -50,7 +50,13 @@ def test_augment_skips_failed_and_zero_seq():
 
 
 def _patch_success_path(monkeypatch, dispatch_result):
-    monkeypatch.setattr(webhook, "_resolve_a2a_repo_key", lambda repository: "grape-dev/grape")
+    from src.domains.runtime.a2a_repo_scope import RepoKeyResolution
+    monkeypatch.setattr(
+        webhook, "_resolve_a2a_repo_scope",
+        lambda repository: RepoKeyResolution(
+            repository="grape-dev/grape", candidates=("gitcode:grape-dev/grape",),
+            repo_key="gitcode:grape-dev/grape", resolved=True,
+            resolution_source="managed_repos"))
     monkeypatch.setattr(webhook, "_authorize_a2a",
                         lambda request, repo_key: {"user_id": 1, "username": "u"})
     monkeypatch.setattr(webhook, "_a2a_repo_fallback_check", lambda repo_key, hint: "ok")

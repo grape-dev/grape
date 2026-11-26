@@ -55,6 +55,18 @@ def _claimer_enabled() -> bool:
     """循环内实时读取开关（QA 审查建议：支持运行态热切换，无需 reload/restart）。"""
     return os.environ.get("GRAPE_LOCAL_CLAIMER", "1").strip().lower() in ("1", "true", "yes", "on")
 
+def _claimer_allow_queue() -> bool:
+    """本机 claimer 是否允许认领 takeover 占位。
+
+    语义分层（Issue #4360）：请求级 ``allow_queue`` 只决定是否创建派发前 hold
+    占位；本机 claimer 的接管由环境开关 ``GRAPE_ALLOW_QUEUE_TAKEOVER`` 控制，
+    默认关闭（循环内实时读取，支持运行态热切换）。两者同时开启才真正本机接管，
+    否则占位窗口过期后回落原派发路径。
+    """
+    from src.domains.runtime.engine.takeover_window import allow_queue_enabled
+    return allow_queue_enabled()
+
+
 def _local_direct_engine_ids() -> list[int]:
     """本机 direct 引擎发现：credential_id=0（本机直连）且 scope='global' 且在线。
 
@@ -205,6 +217,28 @@ def _engine_busy(runtime_id: int) -> bool:
     except Exception:
         return True  # 查询失败保守视为忙（不抢）
 
+def _obs_key_from_skill_files(skill_files, skill: str) -> str:
+    """Issue #3914：从任务行 skill_files 提取 OBS 对象键（存量行 skill_id=0 的取包桥）。
+
+    enqueue 侧单写形态为 ``{<skill>: {"__obs_key__": <对象键>}}``；全量内联文本、
+    非法 JSON、无该键 → 返回空串（保持既有「按名 + 官方目录」降级语义）。
+    """
+    if not skill_files:
+        return ""
+    try:
+        data = json.loads(skill_files) if isinstance(skill_files, str) else skill_files
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    entry = data.get(skill) if skill else None
+    if entry is None and not skill and len(data) == 1:
+        entry = next(iter(data.values()))
+    if isinstance(entry, dict):
+        return str(entry.get("__obs_key__") or "")
+    return ""
+
+
 def _rebuild_evt_from_task(task: dict) -> dict:
     """按任务行 + events 表重建 _execute_agent 所需的 evt。
 
@@ -221,6 +255,27 @@ def _rebuild_evt_from_task(task: dict) -> dict:
         "account": task.get("account") or "",
         "repository": (task.get("repo_key") or "").split(":", 1)[-1],
     }
+    # Issue #3914 B：技能标识桥接。direct 用的 evt 由本函数重建（入队那份 dict 不入库），
+    # 不桥接 _skill_id → _materialize_direct_workdir 退化为「按名找官方目录」→ #617
+    # 官方检查器兜底 → #887 门禁按「本地缓存残留」误拒（[skill_mismatch]，QA 随机断链）。
+    # 桥接必须落在这里（入队处补 evt 无效）：skill_id>0 → 权威 id + 解析路径；
+    # 存量行 id=0 → 名字降级 + 任务行 __obs_key__ 取包桥（见 _obs_key_from_skill_files）。
+    _skill = task.get("skill") or ""
+    _sid = int(task.get("skill_id") or 0)
+    if _sid:
+        evt["_skill_id"] = _sid
+        try:
+            from src.domains.mgmt.public import get_skill_path
+            _sp = get_skill_path(_sid) or ""
+        except Exception as _spe:
+            _sp = ""
+            log.warning(f"local_claimer: skill path resolve failed for sid={_sid}: {_spe}")
+        evt["_skill_path"] = _sp or _skill
+    elif _skill:
+        evt["_skill_path"] = _skill
+    _okey = _obs_key_from_skill_files(task.get("skill_files"), _skill)
+    if _okey:
+        evt["_skill_obs_key"] = _okey
     seq = task.get("event_seq") or 0
     if not seq:
         return evt
@@ -384,6 +439,10 @@ async def local_claimer_loop():
         _disabled_logged = False
         try:
             from src.domains.runtime.engine.service import claim_by_tag
+            # Issue #4360：请求级 allow_queue 只负责创建 hold 占位；本机是否接管
+            # 由环境开关 GRAPE_ALLOW_QUEUE_TAKEOVER 控制（默认关，循环内热读取）。
+            # 远端 worker 恒用默认 allow_queue=False，placeholder 对其不可见。
+            _allow_queue = _claimer_allow_queue()
             # 本循环跑在事件循环里：所有同步 DB 访问（引擎发现/满载查询/打标签/让位判定
             # 与回滚）都必须进线程池，否则一条慢查询就把 loop 卡住 —— worker 心跳随之停发，
             # 引擎被判失联、健康分强制 0（py-spy 实证 MainThread 停在
@@ -398,7 +457,7 @@ async def local_claimer_loop():
                 if not claimed:
                     for tag in await asyncio.to_thread(_engine_tags, rid):
                         # 与远端 worker 完全相同的认领入口（含白名单/健康分/满载/守卫全套检查）
-                        task = await asyncio.to_thread(claim_by_tag, tag, rid)
+                        task = await asyncio.to_thread(claim_by_tag, tag, rid, allow_queue=_allow_queue)
                         if task:
                             claimed = task
                             break

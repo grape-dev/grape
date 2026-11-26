@@ -25,6 +25,12 @@ from src.kernel.repo_key import from_repo_key, parse_repo_key, to_repo_key
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime import public as runtime_public
 from src.domains.mgmt import public as mgmt_public
+from src.domains.mgmt.org_repo_map_present import ROLE_MAX_CHARS
+
+# <undecided: 下派提示词裁剪容量，沿用历史实现；待下派提示词回归基线后确认>
+DISPATCH_CORE_MAX = 5
+DISPATCH_OWNS_MAX = 5
+DISPATCH_NOT_OWNS_MAX = 6
 
 # dispatch 状态机
 DISPATCH_IN_FLIGHT = ("dispatching", "running", "aggregating")
@@ -481,6 +487,23 @@ def _resolve_target_scene(repo_key: str, requested_scene_id: str = "",
 # 建单（复用 create_task_via_issue）
 # ---------------------------------------------------------------------------
 
+def _child_issue_org_id(repo_key: str, dispatch_org_id: str = "") -> str:
+    """子 Issue 所属组织：目标仓库当前托管组织，缺失时回退 dispatch 归属组织。
+
+    子 Issue 落库的 ``issue.org_id`` 由 ``managed_repos.org_id`` 权威决定；正文内嵌的
+    ``org_id`` 必须与之一致，否则 ``grape org dispatches context`` 会因组织不匹配而
+    无法读取同一批次快照（Issue #4352）。
+    """
+    org_id = ""
+    try:
+        from src.domains.mgmt.user.org_db import get_repo_org_id
+
+        org_id = str(get_repo_org_id(repo_key) or "")
+    except Exception as exc:  # noqa: BLE001 - 解析失败回退 dispatch 组织，不阻断建单
+        log.warning(f"org-dispatch: resolve child org failed repo={repo_key}: {exc}")
+    return org_id or str(dispatch_org_id or "")
+
+
 def _child_description(org_repo_key: str, org_issue_number, org_title: str,
                        description: str, context: dict | str | None, *,
                        org_id: str = "", dispatch_id: str = "") -> str:
@@ -498,12 +521,16 @@ def _child_description(org_repo_key: str, org_issue_number, org_title: str,
             "",
             "## 组织上下文",
             "组织硬规则、组织简介/架构、目标仓库目录、需求 brief、下派计划和验收结论"
-            "已生成该批次上下文快照，并物化到工作区 `.org-context/`；需要完整内容时执行：",
+            "由服务端生成该批次上下文快照，并通常在任务工作区物化为 `.org-context/`"
+            "（该目录存在时优先读取其中的 `rules.md` / `architecture.md` / `repos/`）。",
+            "若工作区未生成 `.org-context/`，需要完整内容时执行：",
             "",
             "```bash",
             f'grape org dispatches context --org_id "{org_id}" '
             f"--dispatch_id {dispatch_id} --json-out",
             "```",
+            "",
+            "命令失败时记录返回的 `request_id`，并读取同批次兄弟仓库 Issue 评论作为替代取证。",
             "",
             "优先级：组织硬规则 > 本次任务明确要求 > 目标仓库目录规则 > "
             "目标仓库仓库级规则 > 组织通用规范 > 组织知识/历史经验。",
@@ -529,15 +556,21 @@ def _target_scope_md(org_id: str, repo_key: str) -> str:
         "## 本仓职责（仓库地图）",
         f"- 定位：{m.get('purpose') or '（未填写）'}",
     ]
-    if m.get("interfaces"):
-        lines.append("- 对外接口：" + ", ".join(
-            f"`{x}`" for x in (m.get("interfaces") or [])[:8]))
-    if m.get("not_owns"):
-        lines.append("- 不负责：" + "、".join(
-            str(x) for x in (m.get("not_owns") or [])[:6]))
-    if m.get("keywords"):
-        lines.append("- 能力关键词：" + "、".join(
-            str(x) for x in (m.get("keywords") or [])[:10]))
+    core = [str(x.get("name") or "").strip() for x in (m.get("core_functions") or [])
+            if isinstance(x, dict) and str(x.get("name") or "").strip()]
+    if core:
+        lines.append("- 核心功能：" + "、".join(core[:DISPATCH_CORE_MAX]))
+    responsibilities = m.get("core_responsibilities") or {}
+    owns = [str(x) for x in (responsibilities.get("owns") or []) if str(x).strip()]
+    not_owns = [str(x) for x in (responsibilities.get("not_owns")
+                                 or m.get("not_owns") or []) if str(x).strip()]
+    role = str(responsibilities.get("role") or "").strip()
+    if owns:
+        lines.append("- 负责：" + "、".join(owns[:DISPATCH_OWNS_MAX]))
+    if not_owns:
+        lines.append("- 不负责：" + "、".join(not_owns[:DISPATCH_NOT_OWNS_MAX]))
+    if role:
+        lines.append("- 组织角色：" + role[:ROLE_MAX_CHARS])
     lines.append("- 只改本仓职责内的部分；跨仓依赖通过组织上下文协调，不要越界修改其他仓库。")
     return "\n".join(lines)
 
@@ -572,7 +605,9 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
         return _mark_target_failed(target["id"], "BOT_TOKEN_MISSING: 目标仓库 Bot Token 未配置")
 
     child_title = f"[Org #{native_issue_number(dispatch['org_issue_number'])}] {title}"
-    scope_md = _target_scope_md(str(dispatch.get("org_id") or ""), repo_key)
+    dispatch_org_id = str(dispatch.get("org_id") or "")
+    context_org_id = _child_issue_org_id(repo_key, dispatch_org_id)
+    scope_md = _target_scope_md(dispatch_org_id, repo_key)
     child_description = (description or "")
     if scope_md:
         child_description = child_description.rstrip() + "\n" + scope_md
@@ -582,7 +617,7 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
         "description": _child_description(
             dispatch["org_repo_key"], native_issue_number(dispatch["org_issue_number"]),
             org_title or title, child_description, context,
-            org_id=str(dispatch.get("org_id") or ""),
+            org_id=context_org_id,
             dispatch_id=str(dispatch.get("id") or "")),
         "assignee": "",
         "scene_id": scene_id,

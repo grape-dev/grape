@@ -252,3 +252,55 @@ def test_last_error_accepts_null(compat_db):
         compat_db, "SELECT last_error FROM grape_t_webhook_inbox WHERE id=?", (item["id"],)
     )
     assert row[0] is None
+
+# --- Issue #4458 复审 Optional：5xx 占位行 upsert 的 MySQL 方言路径 -----------------
+
+def test_record_failure_upsert_and_promote_on_mysql(compat_db, monkeypatch):
+    """`record_webhook_failure` 的 `ON CONFLICT(repo_key, delivery_id) DO UPDATE` 在
+    MySQL 上必须翻译成 `ON DUPLICATE KEY UPDATE`：
+
+    - 无既有投递行 → 插入 `orphan_5xx` 占位行（last_error/attempts 落库，不可被 claim）；
+    - 同一投递再次 5xx → `attempts+1`（方言翻译错误会在此处 1064/静默丢行）；
+    - 上游重投 → enqueue 把占位行升级为 pending（不吞成 duplicate）。
+    """
+    import src.domains.runtime.webhook_inbox as wi
+
+    # 直接复用隔离 MySQL 连接（生产上由 _open_failure_conn 选独立短连接）。
+    monkeypatch.setattr(wi, "_open_failure_conn", lambda: (compat_db, False))
+
+    wi.ensure_webhook_inbox_table()
+    repo_key = "gitlab-corp:grp/failure-upsert"
+    common = dict(repo_key=repo_key, provider="gitlab-corp",
+                  headers={"X-Gitlab-Event": "Push Hook"},
+                  body=b'{"ref":"main"}', delivery_id="d-upsert")
+
+    first = wi.record_webhook_failure(error="upstream 502", **common)
+    assert first["updated"] is True
+    row = _read(
+        compat_db,
+        "SELECT status, attempts, last_error FROM grape_t_webhook_inbox "
+        "WHERE repo_key=? AND delivery_id=?",
+        (repo_key, "d-upsert"),
+    )
+    assert row[0] == wi.FAILURE_PLACEHOLDER_STATUS and int(row[1]) == 1
+    assert "upstream 502" in str(row[2])
+
+    # 第二次失败走 ON DUPLICATE KEY UPDATE attempts=attempts+1
+    second = wi.record_webhook_failure(error="upstream 503", **common)
+    assert second["updated"] is True
+    row = _read(
+        compat_db,
+        "SELECT status, attempts, last_error FROM grape_t_webhook_inbox "
+        "WHERE repo_key=? AND delivery_id=?",
+        (repo_key, "d-upsert"),
+    )
+    assert row[0] == wi.FAILURE_PLACEHOLDER_STATUS and int(row[1]) == 2
+    assert "upstream 503" in str(row[2])
+
+    # 占位行不可被 claim；上游重投时升级为 pending
+    assert wi.claim_next("owner-ci") is None
+    promoted = wi.enqueue_webhook(
+        repo_key=repo_key, provider="gitlab-corp", event_header="Push Hook",
+        body=b'{"ref":"main"}', headers={}, delivery_id="d-upsert",
+    )
+    assert promoted["promoted"] is True and promoted["status"] == "pending"

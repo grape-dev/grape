@@ -27,6 +27,37 @@ class PermanentChannelError(ChannelError):
     """永久失败（凭证无效/app 不存在等）→ Supervisor 置 revoked 不再重试（继承 A5）。"""
 
 
+class ChannelRegistrationConflict(ChannelError):
+    """并发注册冲突：服务端对同一 app 的并发长连接数已达上限，拒绝本次注册。
+
+    例：飞书 WS 关闭码 ``3001 (registered) too many connections``。
+    仍属**可重试**的链路失败（继承 ChannelError），但同一时刻重连只会继续撞上限，
+    因此 Supervisor 需按独立归因（`ws_register_conflict`）走更长退避并在连续多次
+    失败后升级告警，而不是当作普通链路抖动每 15s 重试一次。
+    """
+
+
+class ChannelWsClosed(ChannelError):
+    """传输层 WS 关闭：对端/服务端发来关闭帧（含关闭码）。
+
+    例：飞书 ``3003 (registered) ping timeout``——服务端主动关闭，是**预期内的传输层
+    抖动**，不是适配器 bug。携带关闭码让 Supervisor 按 ``ws_close_<code>`` 独立归因、
+    记 WARNING 单行，而不是落进 ``channel crashed (unexpected)`` 全栈 ERROR（Issue #3795）。
+
+    仍属可重试（继承 ChannelError → 既有指数退避重连）。
+    """
+
+    def __init__(self, message: str = "", close_code: Optional[int] = None) -> None:
+        self.close_code = close_code
+        super().__init__(message or f"ws closed code={close_code}")
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        if "ws closed code=" in base:
+            return base
+        return f"{base} (ws closed code={self.close_code})"
+
+
 class CancelContext:
     """连接生命周期取消信号；必须容忍在新 ctx 上被重复调用（继承 run_bot 语义）。"""
 
@@ -90,5 +121,7 @@ ChannelFactory = Callable[[ChannelConfig], Channel]
 
 __all__ = [
     "Channel", "ChannelConfig", "ChannelFactory", "ChannelError",
-    "PermanentChannelError", "CancelContext", "InboundHandler",
+    "ChannelRegistrationConflict", "ChannelWsClosed", "PermanentChannelError",
+    "CancelContext",
+    "InboundHandler",
 ]

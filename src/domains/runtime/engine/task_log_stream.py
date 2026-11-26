@@ -125,15 +125,20 @@ def _to_payload(m: dict) -> dict | None:
         payload["seq"] = seq
     if isinstance(d, dict):
         tool = str(d.get("tool") or "")
+        # Issue #3819：tool_use / tool_finish 透传 tool_call_id（缺失为空串），
+        # 前端/日志可按 id join 同一次工具调用。
+        tool_call_id = str(d.get("tool_call_id") or "")
         if t == "tool_use":
             try:
                 inp = json.loads(d.get("input") or "{}") if isinstance(d.get("input"), str) else (d.get("input") or {})
             except Exception:
                 inp = {}
-            payload.update({"tool": tool, "content": "", "input": inp, "output": "", "created_at": _now})
+            payload.update({"tool": tool, "content": "", "input": inp, "output": "",
+                            "tool_call_id": tool_call_id, "created_at": _now})
             return payload
         content = str(d.get("text") or d.get("content") or "")
-        payload.update({"tool": tool, "content": content, "input": {}, "output": "", "created_at": _now})
+        payload.update({"tool": tool, "content": content, "input": {}, "output": "",
+                        "tool_call_id": tool_call_id, "created_at": _now})
         # Issue #887：技能来源标注字段透传（绑定值 vs 实际值）
         _ss = d.get("skill_source")
         if isinstance(_ss, dict):

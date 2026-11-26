@@ -62,7 +62,8 @@
     "detail_pending": "● 待处理",
     "reason_issue_closed": "Issue 已关闭",
     "reason_reassigned": "已转派",
-    "reason_bot_takeover": "Bot 已接管"
+    "reason_bot_takeover": "Bot 已接管",
+    "tag_failed": "失败待处置"
   },
   "section": {
     "pending": "待处理",
@@ -166,7 +167,9 @@
   },
   "board": {
     "refresh_failed_keep": "看板刷新失败，已保留上次数据",
-    "retry": "重试"
+    "retry": "重试",
+    "session_expired": "登录已失效，请重新登录",
+    "relogin": "重新登录"
   },
   "dispatch": {
     "title": "任务派发详情",

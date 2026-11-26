@@ -147,7 +147,7 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         data = resp.json()
         assert data.get("skipped") != "needs_human_terminal", data
         row = self._issue_status()
-        assert row and row[0] == "processing", row
+        assert row and row[0] in ("processing", "failed"), row  # Issue #4238：派发失败单节点可落 failed，此处只验证未被置人工态
         self._seed_skip_cleanup()
 
     def _terminal_fetch(self, *a, **k):
@@ -174,7 +174,7 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         data = resp.json()
         assert data.get("skipped") != "needs_human_terminal", data
         row = self._issue_status()
-        assert row and row[0] == "processing", row  # 未被置人工态
+        assert row and row[0] in ("processing", "failed"), row  # 未被置人工态（Issue #4238：派发失败单节点可落 failed）
         self._seed_skip_cleanup()
 
     def test_non_coding_agent_not_short_circuited(self, monkeypatch):
@@ -188,7 +188,7 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         assert resp.status_code == 200, resp.text
         assert resp.json().get("skipped") != "needs_human_terminal", resp.text
         row = self._issue_status()
-        assert row and row[0] == "processing", row
+        assert row and row[0] in ("processing", "failed"), row  # Issue #4238：派发失败单节点可落 failed，此处只验证未被置人工态
         self._seed_skip_cleanup()
 
     def test_env_switch_disables_guard(self, monkeypatch):
@@ -203,7 +203,7 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         assert resp.status_code == 200, resp.text
         assert resp.json().get("skipped") != "needs_human_terminal", resp.text
         row = self._issue_status()
-        assert row and row[0] == "processing", row
+        assert row and row[0] in ("processing", "failed"), row  # Issue #4238：派发失败单节点可落 failed，此处只验证未被置人工态
         self._seed_skip_cleanup()
 
     def test_pending_review_issue_marked_manual(self, monkeypatch):

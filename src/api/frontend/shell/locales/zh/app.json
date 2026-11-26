@@ -89,7 +89,9 @@
     "oauth_error_channel_disabled": "该平台登录渠道已停用，请联系管理员",
     "oauth_error_account_deactivating": "该账号正在注销中（冷静期），暂时无法登录",
     "oauth_error_account_deleted": "该账号已注销，无法登录",
-    "oauth_error_signup_closed": "注册已关闭或域名不在白名单，无法通过第三方登录自动创建账号",
+    "oauth_error_signup_closed": "当前环境未开放第三方登录自动建号：注册通道关闭，或所用邮箱不在允许注册范围内",
+    "signup_closed_title": "暂未开放自助注册",
+    "signup_closed_hint": "本环境无法自助注册，如需开通账号请联系管理员。",
     "oauth_error_original_account_deactivating": "原账号正在注销冷静期，暂时无法恢复",
     "oauth_error_create_failed": "自动创建账号失败，请重试",
     "oauth_error_bind_failed": "绑定失败，请重试",
@@ -397,6 +399,8 @@
     "open_new_tab": "在新标签页打开"
   },
   "feedback": {
+    "choose_file": "选择附件",
+    "cancel": "取消",
     "title": "问题反馈",
     "link_text": "反馈",
     "category_bug": "Bug 缺陷",
@@ -465,6 +469,8 @@
     "status_skipped": "已跳过"
   },
   "account": {
+    "hide_plaintext": "隐藏明文",
+    "llm_tab": "LLM 凭据",
     "account_security": "账号安全",
     "basic_info": "基本信息",
     "username": "用户名",
@@ -602,7 +608,8 @@
     "go_credentials_btn": "去凭据管理",
     "re_authorize": "重新授权",
     "authorize": "前往授权",
-    "github_token_help": "1. 前往 github.com → Settings<br>2. Developer settings → Personal access tokens<br>3. 生成新令牌（需 repo 权限）",
+    "github_token_help": "1. 前往 github.com → Settings<br>2. Developer settings → Personal access tokens<br>3. 生成新令牌，勾选 repo、workflow（涉及 .github/workflows 推送必需）与 admin:repo_hook 权限",
+    "github_workflow_scope_missing": "当前 GitHub Token 缺少 workflow 权限，涉及 .github/workflows 的推送会被 GitHub 拒绝。请点击上方「创建令牌」链接重新生成 PAT 并勾选 workflow（及 repo）后重新绑定。",
     "gitee_token_help": "1. 前往 gitee.com → 设置<br>2. 私人令牌 → 生成新令牌<br>3. 勾选 projects 权限",
     "gitcode_token_help": "1. 前往 gitcode.com → 设置<br>2. 私人令牌 → 新建令牌<br>3. 勾选项目读写权限",
     "pat_token_help_generic": "1. 前往 {{host}} → 设置<br>2. 私人令牌 / Personal Access Tokens → 新建令牌<br>3. 勾选项目读写权限",
@@ -753,7 +760,9 @@
     "transfer_need_reauth": "绑定已转移，请再授权一次以启用仓库列表",
     "pat_expires_ok": "PAT 到期日 {date}",
     "pat_expires_soon": "PAT 将在 {days} 天后过期（{date}），请尽快重新配置",
-    "pat_expires_expired": "PAT 已于 {date} 过期，仓库同步与智能体任务会全部失败，请重新配置"
+    "pat_expires_expired": "PAT 已于 {date} 过期，仓库同步与智能体任务会全部失败，请重新配置",
+    "beta_hint_text": "该能力处于内测阶段，需申请内测白名单后使用。",
+    "beta_hint_apply": "申请内测白名单"
   },
   "error": {
     "TOKEN_EXPIRED": "您的 Token 已过期或被撤销，请在设置页重新绑定 Token。",
@@ -771,6 +780,11 @@
     "NOT_REPO_OWNER": "只有仓库托管人或管理员可配置 Bot Token。",
     "UNKNOWN": "操作失败，请稍后重试。",
     "NOT_LOGGED_IN": "请先登录",
+    "reauth_expired": "{{label}} 授权已过期，请到 账号设置 → 第三方绑定 重新授权",
+    "reauth_retry_later": "{{label}} 授权入口请求过于频繁，请稍后重试",
+    "reauth_not_configured": "{{label}} OAuth 未配置，请联系管理员完成平台应用配置",
+    "reauth_redirect_failed": "{{label}} 授权跳转失败，请稍后重试",
+    "reauth_go_settings": "去账号设置",
     "SESSION_EXPIRED": "会话过期，请重新登录",
     "USER_NOT_FOUND": "用户不存在",
     "SESSION_REVOKED": "您的账号在其他设备上修改了密码，请重新登录",

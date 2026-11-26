@@ -318,6 +318,31 @@ def require_admin(authorization: str = Header(None)) -> dict:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_REVOKED", "message": "Session revoked"})
     return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_ADMIN}
 
+
+def get_current_user_or_api_key_or_admin(request: Request) -> dict:
+    """业务 API 认证入口 + 管理台 JWT 兜底（Issue #3855）。
+
+    普通用户 JWT / API Key / 会话 token 按 `get_current_user_or_api_key` 原样解析；
+    Bearer 若是合法管理台 JWT（role=admin + admin_accounts token_version 校验），
+    则以 `token_type='admin'` 返回管理台身份（不进入 grape_accounts 查询）。
+
+    为什么单独开一个入口：admin JWT 的 sub 是 admin_accounts id，与 grape_accounts
+    完全独立，走 get_current_user 必然 401；但不能把 admin 身份塞进通用
+    `get_current_user_or_api_key`，否则管理台 token 会顺带获得普通用户能力位。
+    只有同时服务普通用户与管理员的端点（官方技能改名/详情）才使用本依赖。
+    """
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        # 管理台 JWT 先走 require_admin（role=admin + admin_accounts token_version），
+        # 避免把 admin id 误送 grape_accounts 查询；非 admin / 非法 token 回落常规链路。
+        if token and not token.startswith(("tk_", "grape_", "tko_")):
+            from src.kernel.auth_sdk.jwt_utils import verify_access_token
+            _payload = verify_access_token(token)
+            if _payload and _payload.get("role") == TOKEN_TYPE_ADMIN:
+                return require_admin(authorization=auth)
+    return get_current_user_or_api_key(request)
+
 def require_user_or_takeover(user: dict = Depends(get_current_user_or_api_key)) -> dict:
     """允许"用户身份"或"接管 token"（tko_）。
 
@@ -350,6 +375,22 @@ def require_no_session_token(user: dict = Depends(get_current_user_or_api_key)) 
     return user
 
 
+def require_no_session_token_or_admin(
+        user: dict = Depends(get_current_user_or_api_key_or_admin)) -> dict:
+    """`require_no_session_token` + 管理台 JWT（Issue #3855）。
+
+    常规用户/API Key 维持 user_scope 能力校验；管理台 JWT（token_type='admin'）
+    直接放行，供官方技能改名这类「管理员专属」端点复用同一路由。
+    """
+    if str(user.get("token_type") or "") == TOKEN_TYPE_ADMIN:
+        return user
+    from src.api.auth_caps import USER_SCOPE, has_capability
+    if not has_capability(user, USER_SCOPE):
+        raise HTTPException(status_code=403, detail={"code": 403,
+                                                     "message": "Session token not allowed on this endpoint (account/platform management)"})
+    return user
+
+
 def require_org_api_user(user: dict = Depends(get_current_user_or_api_key)) -> dict:
     """组织运行态 API 鉴权：允许 JWT / API Key / 任务会话 token（dual）。
 
@@ -357,6 +398,98 @@ def require_org_api_user(user: dict = Depends(get_current_user_or_api_key)) -> d
     放行三类凭据；具体路由仍必须执行组织成员/管理员校验以及仓库或目标范围校验。
     """
     return user
+def _resolve_user_or_platform_admin(request: Request, authorization: str = Header(None)) -> dict:
+    """解析「平台管理员 或 登录用户」身份（Issue #3396）。
+
+    平台管理员（admin_accounts 独立身份体系，与 grape_accounts 解耦）：role=admin
+    的 JWT 且 token_version 与 admin_accounts 一致 → 直接返回并标记
+    is_platform_admin=True；否则回落通用用户认证（JWT 用户 / 用户级 API Key），
+    is_platform_admin=False。session_token 语义由调用方按需拒绝。
+    """
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.replace("Bearer ", "").strip()
+        try:
+            from src.api.jwt_utils import verify_access_token
+            payload = verify_access_token(token)
+        except Exception:
+            payload = None
+        if payload and payload.get("role") == TOKEN_TYPE_ADMIN:
+            uid = int(payload.get("sub", 0) or 0)
+            try:
+                from src.domains.mgmt.admin.db import get_admin_token_version
+                db_ver = get_admin_token_version(uid)
+            except Exception:
+                db_ver = -1
+            if uid and db_ver >= 0 and int(payload.get("ver", 0) or 0) == db_ver:
+                return {"id": uid, "username": payload.get("username", ""), "token": token,
+                        "token_type": TOKEN_TYPE_ADMIN, "auth_type": "jwt",
+                        "is_platform_admin": True}
+    user = get_current_user_or_api_key(request)
+    return {**user, "is_platform_admin": False}
+
+
+def _check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
+    """角色标签写权限（两个路由命名空间的依赖共用同一判定）。
+
+    **2026-11-24 用户裁定（修正 11-23 的整体放开）**：
+    - 本机直连引擎（`credential_id=0`，主控机资产，与个人凭据无归属关系）→ **任意登录用户可改**；
+    - 由他人凭据注册的引擎 → 仍然只允许 **平台管理员 / 凭据 owner 本人 / 凭据所属 org 的
+      owner+admin**；仓库管理员与其他登录用户 403。
+
+    始终生效的两条：`session_token`（`tk_`）→ 403；目标 runtime 不存在 → 404。
+    写接口自身的值域校验（`INVALID_ROLE_TAGS`）、非空校验（`EMPTY_ROLE_TAGS`）与
+    `engine_tag_change` 审计不受本依赖影响。
+    """
+    if user.get("auth_type") == "session_token":
+        raise HTTPException(status_code=403, detail={"code": 403,
+                                                     "message": "Session token not allowed on this endpoint (account/platform management)"})
+    # 存在性校验：读到行即放行，读不到按 404（跨域读走运行域具名查询，保持棘轮基线）
+    from src.domains.runtime.public import read_one_any as _runtime_read_one
+    row = _runtime_read_one("runtime_credential_ref_any", (runtime_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
+    credential_id = row[0] or 0
+    if credential_id == 0:
+        # 本机直连：放开给任意登录用户（11-24 裁定）
+        return user
+    if user.get("is_platform_admin"):
+        return user
+    cred = _runtime_read_one("runtime_credential_owner_org_any", (credential_id,))
+    if not cred:
+        raise HTTPException(status_code=403, detail={"code": 403,
+                                                     "message": "引擎凭据不存在或已注销，禁止修改角色标签"})
+    owner_name = (cred[0] or "").strip()
+    org_id = str(cred[1] or "").strip()      # uuid；'' = 未归属哨兵
+    uid = user.get("id") or 0
+    username = (user.get("username") or "").strip()
+    if owner_name and username and owner_name.lower() == username.lower():
+        return user
+    if org_id:
+        try:
+            from src.domains.mgmt.user.org_db import get_member_role
+            if get_member_role(str(uid), org_id) in ("owner", "admin"):
+                return user
+        except Exception as e:
+            log.warning(f"require_runtime_owner_or_admin: org role check failed: {e}")
+    raise HTTPException(status_code=403, detail={"code": 403,
+                                                  "message": "仅引擎凭据所有者（本人/组织管理员）或平台管理员可修改角色标签"})
+
+
+def require_runtime_owner_or_admin(runtime_id: int,
+                                   user: dict = Depends(_resolve_user_or_platform_admin)) -> dict:
+    """运行域 `PUT /runtimes/{runtime_id}/tags` 的写权限依赖（Issue #3396 / A5）。"""
+    return _check_runtime_owner_or_admin(runtime_id, user)
+
+
+def require_settings_runtime_owner_or_admin(rid: int,
+                                            user: dict = Depends(_resolve_user_or_platform_admin)) -> dict:
+    """settings 面 `.../agent-runtimes/{rid}/tags` 的写权限依赖（Issue #3396 F1 / A9）。
+
+    路径参数名是 `rid`（沿用既有 settings 契约，不改 OpenAPI）；判定与运行域
+    `require_runtime_owner_or_admin` 共用 `_check_runtime_owner_or_admin`，避免
+    同一张 engine_capabilities 出现第二套权限口径。
+    """
+    return _check_runtime_owner_or_admin(rid, user)
 
 
 def require_jwt_only(user: dict = Depends(get_current_user_or_api_key)) -> dict:
@@ -579,7 +712,9 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     """校验当前用户是否有权访问指定仓库（managed_repos 中存在该仓库）。
     
     用于 dashboard/events/pipeline/agents 等按 repo_key 查询的接口，防止用户访问他人仓库的数据。
-    session_token / api_key 认证方式跳过校验（已由 token 作用域限定）。
+    session_token / api_key 认证方式跳过校验（已由 token 作用域限定）——**该通道不产生
+    `code=unhosted`**：tk_ 的 403 语义由作用域校验（`scope_mismatch` 等）独占，托管判定
+    只作用于 JWT / API-key 用户通道，避免同一次请求出现两个来源的 403 错误码。
     同时检查 gitcode: 和 github: 前缀——前端 URL 不含平台前缀，to_repo_key 默认加 gitcode:，
     但用户可能通过 GitHub OAuth 登录，仓库实际是 github: 前缀。
     """
@@ -592,14 +727,20 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     uid = str(user.get("id") or "")
     if not uid or not repo_key:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to access this repository"})
-    from src.kernel.repo_key import to_repo_key, repo_key_candidates
+    from src.kernel.repo_key import to_repo_key, repo_key_candidates, repo_key_casefold
     rk = to_repo_key(repo_key)
     # D16/S25：候选集由平台卡清单派生（新平台自动加入，修复双前缀功能 bug）
-    candidates = set(repo_key_candidates(rk))
+    candidates = {repo_key_casefold(c) for c in repo_key_candidates(rk)}
+    # Issue #3397：仓库归属比对大小写不敏感（登记写法与请求路径大小写可能不一致）。
     repos = user_db.get_managed_repos(uid)
     for r in repos:
-        if r["repo_key"] in candidates:
+        if repo_key_casefold(r["repo_key"]) in candidates:
             return  # 用户有权访问
+    # Issue #4246：区分「仓库未托管」与「已托管但无权访问」——前者统一 code=unhosted
+    # （dashboard / pipeline 与 project-info / settings 同一错误体），后者保持通用 403。
+    from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
+    if not is_repo_hosted(repo_key):
+        raise UnhostedRepoError(repo_key=repo_key)
     raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to access this repository"})
 
 # D40/S60：刷新实现注册（渠道能力声明集中一处，替代调用点字符串相等；

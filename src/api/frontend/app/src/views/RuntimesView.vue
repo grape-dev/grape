@@ -207,7 +207,12 @@
             :style="cardLeftBorder(rt.health || rt.status || 'offline', rt)"
             @click="openEngineDetail(rt.id)"
           >
-            <img v-if="watermark(rt.name)" :src="watermark(rt.name)" class="rtv-watermark" alt="" />
+            <img
+              v-if="watermark(rt.page_type)"
+              :src="watermark(rt.page_type)"
+              class="rtv-watermark"
+              alt=""
+            />
             <div class="rtv-ecard-head">
               <span :class="['rtv-hbadge', rt.health || 'offline']"
                 ><span class="rtv-dot7"></span>{{ healthLabel(rt.health) }}</span
@@ -224,6 +229,12 @@
                 class="rtv-pdisabled"
                 :title="t('label.platform_disabled_tip')"
                 >⏸ {{ t('label.platform_disabled') }}</span
+              ><!-- 角色标签全部停用：与「未分配」区分，否则会被误读成从未配置 -->
+              <span
+                v-if="rt.roles_disabled"
+                class="rtv-rdisabled"
+                :title="t('label.roles_disabled_tip')"
+                >⏸ {{ t('label.roles_disabled') }}</span
               ><span
                 v-if="rt.spawn_fail_degraded"
                 class="rtv-degraded"
@@ -504,6 +515,19 @@
             <span class="rtv-k" style="min-width: 70px">IP</span>
             {{ engineDetail.worker_ip || '—' }}
           </div>
+          <!-- Issue #4349：engine_uid 比对结果（DB 行 uid vs 引擎上报 uid，stale 标记） -->
+          <div class="rtv-kv">
+            <span class="rtv-k" style="min-width: 70px">{{ t('label.engine_uid') }}</span>
+            <span
+              v-if="engineDetail.engine_uid_status === 'stale'"
+              class="rtv-uid-stale"
+              :title="engineUidStaleTitle(engineDetail)"
+              >{{ engineDetail.engine_uid || '—' }} · {{ t('label.engine_uid_stale') }}</span
+            >
+            <span v-else :title="engineDetail.engine_uid || ''">{{
+              engineDetail.engine_uid || '—'
+            }}</span>
+          </div>
           <div class="rtv-kv">
             <span class="rtv-k" style="min-width: 70px">{{ t('label.scope_label') }}</span>
             {{ scopeLabel(engineDetail.scope) }}
@@ -587,12 +611,12 @@
           <div class="rtv-ed-tags">
             <label v-for="tg in edTagOptions" :key="tg" class="rtv-ed-taglbl">
               <input
-                v-model="edAgentTags"
                 type="checkbox"
                 :value="tg"
+                :checked="edTagChecked(tg)"
                 :disabled="edTagDisabled(tg)"
                 :style="{ accentColor: RT_TAG_COLORS[tg] }"
-                @change="onEdTagChange(tg)"
+                @change="onEdTagChange(tg, $event)"
               />
               <span class="rtv-tagpill" :style="{ '--tag': RT_TAG_COLORS[tg] }">{{
                 rtTagLabel(tg)
@@ -1244,8 +1268,17 @@
 </template>
 
 <script setup>
+import {
+  initialRoles,
+  visibleRoles,
+  isChecked,
+  toggle as toggleRoleTag,
+  toPayload,
+  droppedByScene,
+} from './runtime-tag-link.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { pluginsEnabled } from '@/lib/features'
+import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
@@ -1296,6 +1329,7 @@ const SCENE_TAG_COLORS = {
   'api-skill-dev': 'var(--rtv-scn-api-skill-dev)',
   'blog-publish': 'var(--rtv-scn-blog-publish)',
 }
+// Issue #3396：chat 进角色标签值域（与后端 AGENT_TAGS 对账锁定，6 角色）
 const RT_TAG_COLORS = {
   all: 'var(--rtv-tg-all)',
   vod: 'var(--rtv-tg-vod)',
@@ -1303,8 +1337,13 @@ const RT_TAG_COLORS = {
   coding: 'var(--rtv-tg-coding)',
   qa: 'var(--rtv-tg-qa)',
   sre: 'var(--rtv-tg-sre)',
+  chat: 'var(--rtv-tg-chat)',
 }
-const RT_TAG_OPTIONS = ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
+const RT_TAG_OPTIONS = ['all', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat']
+// 不参与「场景可用角色」过滤的角色档（Issue #3396 复审 b 方案）：
+// all = 互斥哨兵；chat = 对话助手能力位，不属于任何流水线场景（场景节点的 tag 只有
+// vod/issue/coding/qa/sre），若让它参与场景过滤，绑了场景的引擎永远勾不上 Chat。
+const SCENE_FILTER_EXEMPT_TAGS = ['all', 'chat']
 const HEALTH_ORDER = { online: 0, recently_lost: 1, offline: 2, about_to_gc: 3 }
 const DEV_STATUS_COLORS = {
   'cde.0000': '#64748b',
@@ -1449,6 +1488,17 @@ function warnText(code) {
   const key = WARN_I18N[code]
   return key ? t(key) : t('credential.warn_unknown', { code: String(code) })
 }
+// Issue #4349：engine_uid 比对结果——引擎上报 uid 未命中平台记录（stale）时的
+// 提示文案：列出近期失效上报的 uid 与次数，指向重新注册回填。
+function engineUidStaleTitle(rt) {
+  const reps = rt && rt.engine_uid_stale_reports ? rt.engine_uid_stale_reports : []
+  const uids = reps
+    .map(function (r) {
+      return r.uid + ' ×' + r.count
+    })
+    .join(', ')
+  return t('label.engine_uid_stale_tip', { uids: uids })
+}
 function tc(key) {
   const v = G.I18N.t('common.' + key)
   return v && v !== 'common.' + key
@@ -1512,7 +1562,7 @@ function scopeBadgeLabel(rt) {
 function rtTagLabel(tg) {
   return tg === 'all'
     ? t('tag.all')
-    : { vod: 'VOD', issue: 'Issue', coding: 'Coding', qa: 'QA', sre: 'SRE' }[tg] || tg
+    : { vod: 'VOD', issue: 'Issue', coding: 'Coding', qa: 'QA', sre: 'SRE', chat: 'Chat' }[tg] || tg
 }
 function sceneDisplayName(name) {
   if (!sceneTagsCache.value) return name
@@ -1577,14 +1627,12 @@ function copyText(txt) {
     app().showToast(t('credential.toast_copied'))
   }
 }
-function watermark(name) {
-  const n = (name || '').toLowerCase()
-  if (n.includes('aishell') || n.includes('hwcloud')) return '/static/img/engines/AIShell.svg'
-  if (n.includes('opencode')) return '/static/img/engines/opencode.png'
-  if (n.includes('hermes')) return '/static/img/engines/Hermes.png'
-  if (n.includes('codearts')) return '/static/img/engines/codearts.jpg'
-  if (n.includes('codex')) return '/static/img/engines/codex.png'
-  return ''
+// 引擎半透明底图：logo 图片水印（右下角）
+// [B6 尾/C08-A2] 图标资产从 /api/engines/meta display.icon（descriptor 派生）读取，
+// 键=后端 annotate 的 page_type（hwcloud 与 aishell 共用 AIShell.svg、aishell-dsh
+// 独立资产——2026-11-09 裁定两文件分开存可独立替换）；meta 未载入或缺 icon 返回空。
+function watermark(pageType) {
+  return engineWatermark(pageType)
 }
 function healthScoreHtml(rt) {
   const s = rt.health_score
@@ -1643,6 +1691,8 @@ function cardLeftBorder(h, rt) {
   }
   // B5：沙箱平台禁用 → 红边框警示（同 legacy _platformDisabled）
   if (rt && platformDisabled(rt)) return { borderLeft: '3px solid var(--bar-bad)', boxShadow: ABNORMAL_RING }
+  // 角色标签全部停用 → 同样红框：这台引擎现在不会被任何任务选中
+  if (rt && rt.roles_disabled) return { borderLeft: '3px solid var(--bar-bad)', boxShadow: ABNORMAL_RING }
   // 旧页（origin/weekly-11）引擎卡：任何健康态都给 3px 状态色左边条，在线即绿条
   return { borderLeft: '3px solid ' + (RUNTIME_COLOR[h] || 'var(--t3)') }
 }
@@ -1870,21 +1920,10 @@ function pageNums(which) {
 // 筛选选项
 const availTypes = computed(() => {
   if (tab.value === 'engines') {
+    // [B6 尾/C08-A2] 类型筛选标签=后端 annotate 的 page_type 单源派生，前端零引擎名判定
     const types = []
     runtimes.value.forEach((e) => {
-      const n = (e.display_name || e.name || e.instance_name || '').toLowerCase()
-      const tn =
-        n.includes('aishell') || n.includes('hwcloud')
-          ? 'aishell'
-          : n.includes('hermes')
-            ? 'hermes'
-            : n.includes('opencode')
-              ? 'opencode'
-              : n.includes('codearts')
-                ? 'codearts'
-                : n.includes('codex')
-                  ? 'codex'
-                  : ''
+      const tn = e.page_type || ''
       if (tn && !types.includes(tn)) types.push(tn)
     })
     return types
@@ -2054,7 +2093,8 @@ function upgradeEngineDetail(runtimeId) {
 function renderEngineDetail(rt) {
   engineDetail.value = rt
   edSceneTags.value = (rt.scene_tags || []).slice()
-  edAgentTags.value = (rt.agent_tags || []).slice()
+  // 'all' 展开成完整角色集合（UI 上全勾 + 全能勾）
+  edAgentTags.value = initialRoles(rt.agent_tags || [])
   edMaxConcurrent.value = rt.max_concurrent || 20
   edSkillQuery.value = ''
   ensureSceneTags()
@@ -2134,8 +2174,9 @@ function copyEngineName(rt) {
 }
 // 场景可用角色
 function sceneAvailableRoles(sceneTags) {
+  // 默认表含 chat（Issue #3396，与 RT_TAG_OPTIONS 同源）
   if (!sceneTagsCache.value || !sceneTags || sceneTags.length === 0)
-    return ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
+    return ['all', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat']
   const roles = []
   sceneTags.forEach(function (sn) {
     const s = sceneTagsCache.value.find(function (x) {
@@ -2164,32 +2205,30 @@ const edSceneTagsDesc = computed(() => {
 const edTagOptions = computed(() => {
   const allowed = sceneAvailableRoles(edSceneTags.value)
   return edSceneTags.value.length > 0
-    ? RT_TAG_OPTIONS.filter((x) => x === 'all' || allowed.indexOf(x) >= 0)
+    ? RT_TAG_OPTIONS.filter((x) => SCENE_FILTER_EXEMPT_TAGS.indexOf(x) >= 0 || allowed.indexOf(x) >= 0)
     : RT_TAG_OPTIONS
 })
 function edTagDisabled(tg) {
   const allowed = sceneAvailableRoles(edSceneTags.value)
-  return edSceneTags.value.length > 0 && tg !== 'all' && allowed.indexOf(tg) < 0
+  return (
+    edSceneTags.value.length > 0 &&
+    SCENE_FILTER_EXEMPT_TAGS.indexOf(tg) < 0 &&
+    allowed.indexOf(tg) < 0
+  )
 }
 function onEdSceneTagChange() {
   // 角色标签选项随场景变化（v-model 已更新，选项 computed 自动联动）
 }
-function onEdTagChange(tag) {
-  // all 与具体角色互斥（与老 onEngineTagChange 等价）
-  if (tag === 'all') {
-    if (edAgentTags.value.includes('all')) {
-      edAgentTags.value = ['all']
-    }
-  } else {
-    const i = edAgentTags.value.indexOf('all')
-    if (i >= 0) edAgentTags.value.splice(i, 1)
-    const agents = ['vod', 'issue', 'coding', 'qa', 'sre'].filter((x) =>
-      edAgentTags.value.includes(x)
-    )
-    if (agents.length === 5) {
-      edAgentTags.value = ['all']
-    }
-  }
+// 角色联动规则集中在 views/runtime-tag-link.js（纯函数，有 node 行为回归看护）。
+// 判定基准是「当前可勾的角色集合」：场景过滤掉某角色时，全能 = 可见角色全勾，
+// 不会因为固定六档而永远点不亮（用户 2026-11-20 追问补充）。
+const edVisibleRoles = computed(() => visibleRoles(edTagOptions.value))
+function edTagChecked(tg) {
+  return isChecked(edAgentTags.value, tg, edVisibleRoles.value)
+}
+function onEdTagChange(tag, ev) {
+  const checked = !!(ev && ev.target && ev.target.checked)
+  edAgentTags.value = toggleRoleTag(edAgentTags.value, tag, checked, edVisibleRoles.value)
 }
 function saveSceneTags(rt) {
   if (!edSceneTags.value.length) {
@@ -2212,17 +2251,35 @@ function saveSceneTags(rt) {
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
 function saveEngineTags(rt) {
+  // 可见角色全勾 → 只下发全能（后端 _apply_tag_rules 亦会折叠，这里显式单一来源）；
+  // 否则只下发「当前场景可见」的已勾角色（2026-11-24 裁定：切场景后保存即按场景收窄）
+  const _payload = toPayload(edAgentTags.value, edVisibleRoles.value)
+  // 2026-11-23 裁定：不允许把所有角色都取消（空角色 = 该引擎对任何任务都不可选）
+  const _dropped = droppedByScene(edAgentTags.value, edVisibleRoles.value)
+  const _droppedLabels = _dropped.map((r) => rtTagLabel(r) || r).join('、')
+  if (!_payload.length) {
+    // 空载荷分两种：当前场景下一个角色都勾不到（收窄后为空） vs 用户本来就全取消
+    app().showToast(_dropped.length
+      ? t('toast.tags_scene_none', { roles: _droppedLabels })
+      : t('toast.tags_need_one'))
+    return
+  }
+  if (_dropped.length && !window.confirm(t('toast.tags_scene_drop_confirm', { roles: _droppedLabels }))) return
   API()
-    .put('/runtime/runtimes/' + rt.id + '/tags', { tags: edAgentTags.value })
+    .put('/runtime/runtimes/' + rt.id + '/tags', { tags: _payload })
     .then(function (d) {
-      const target = runtimes.value.find((r) => r.id === rt.id)
-      if (target) target.agent_tags = d.tags
+      // I2：保存即写入 enabled=1 的角色行，服务端 roles_disabled 必然变 false；
+      // 这里同步清掉本地标记，否则「已停用」徽标与红框要等下次拉列表才消失。
+      function syncRow(r) {
+        if (!r) return
+        r.agent_tags = d.tags
+        r.roles_disabled = false
+      }
+      syncRow(runtimes.value.find((r) => r.id === rt.id))
       devices.value.forEach(function (dev) {
-        const r = (dev.runtimes || []).find((x) => x.id === rt.id)
-        if (r) r.agent_tags = d.tags
+        syncRow((dev.runtimes || []).find((x) => x.id === rt.id))
       })
-      if (engineDetail.value && engineDetail.value.id === rt.id)
-        engineDetail.value.agent_tags = d.tags
+      if (engineDetail.value && engineDetail.value.id === rt.id) syncRow(engineDetail.value)
       app().showToast(t('toast.tags_saved'))
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
@@ -2855,6 +2912,7 @@ function onPluginConfigSaved() {
   if (engineDetail.value) loadRtPlugins(engineDetail.value)
 }
 onMounted(function () {
+  loadEngineMeta() // [P0b B6] 引擎水印图标元数据（/api/engines/meta，descriptor 派生）
   G.window._currentView = 'runtimes' // app.js nav 契约（已设，防御）
   document.addEventListener('click', onDocClick)
   G.window.addEventListener('grape:plugin-config-saved', onPluginConfigSaved)
@@ -2926,6 +2984,7 @@ onBeforeUnmount(function () {
   /* 异常描边语义：浅色档与旧口径等价（整卡 1px 红环 + 3px 纯红条） */
   --ring: 0 0 0 1px var(--r);
   --bar-bad: var(--r);
+  --rtv-tg-chat: #0c92d4;
   min-height: 100%;
 }
 /* 暗色档（2026-11-18 用户报「暗色下 Engines/Workers 卡片还是白底」）：
@@ -2975,6 +3034,7 @@ onBeforeUnmount(function () {
   /* 2026-11-20：深底上 #ff453a 全不透明 1px 环=霓虹，环降到 40%，左条 55%↔卡片 */
   --ring: 0 0 0 1px color-mix(in srgb, var(--r) 40%, transparent);
   --bar-bad: color-mix(in srgb, var(--r) 55%, var(--c));
+  --rtv-tg-chat: #38bdf8;
 }
 
 /* 暗色档：危险按钮（.bt-r）由实心红改成「卡片同色底 + 红描边 + 红字」。
@@ -3242,6 +3302,17 @@ onBeforeUnmount(function () {
 }
 /* B5：沙箱平台禁用徽标 */
 .rtv-pdisabled {
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  --tag: var(--rtv-bad);
+  background: color-mix(in srgb, var(--tag) 14%, transparent);
+  color: var(--tag);
+  border: 1px solid color-mix(in srgb, var(--tag) 32%, transparent);
+  font-weight: 700;
+}
+/* 角色标签全部停用（enabled=0）——与沙箱平台禁用同色系，但语义是「角色被关掉」 */
+.rtv-rdisabled {
   font-size: 10px;
   padding: 2px 8px;
   border-radius: 999px;
@@ -3569,6 +3640,11 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+/* Issue #4349：引擎详情弹窗的 engine_uid stale 标记（引擎上报 uid 失效） */
+.rtv-uid-stale {
+  color: var(--rtv-warn);
+  font-weight: 600;
 }
 /* Issue #865：模型行跨两列 + 值省略号（不与 .rtv-ellipsis 的弱化字色混用） */
 .rtv-kv-full {

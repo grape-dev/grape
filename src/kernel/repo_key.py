@@ -88,6 +88,112 @@ def _warn(msg: str) -> None:
     _log.warning(msg)
 
 
+def canonical_repo_key(repo_key: str) -> str:
+    """规范化 repo_key 的外形：provider 前缀小写，owner/repo 大小写原样保留。
+
+    Issue #3397：仓库路径大小写的权威口径是 VCS 实际路径（`full_name`），
+    provider 前缀只做小写归一。本函数**不做**大小写猜测（不查库、不改 owner/repo
+    写法），供纯函数路径使用；需要按已存数据回填权威写法时用
+    `canonicalize_repo_key` / `resolve_repo_key_ci`。
+    伪仓库（`chat:xxx`）与无前缀裸键幂等返回。
+    """
+    s = (repo_key or "").strip()
+    if not s:
+        return ""
+    provider, sep, rest = s.partition(":")
+    if not sep or "/" not in rest:
+        return f"{provider.lower()}:{rest}" if sep else s
+    owner, _, repo = rest.partition("/")
+    return f"{provider.lower()}:{owner}/{repo}"
+
+
+def repo_key_casefold(repo_key: str) -> str:
+    """repo_key 的大小写不敏感比较形态（canonical 外形 + casefold）。"""
+    return canonical_repo_key(repo_key).casefold()
+
+
+def same_repo_key(left: str, right: str) -> bool:
+    """两个 repo_key 是否指向同一仓库（大小写不敏感，provider 前缀小写归一）。"""
+    if not left or not right:
+        return False
+    return repo_key_casefold(left) == repo_key_casefold(right)
+
+
+def _managed_repo_keys_ci(key: str) -> "set[str]":
+    """managed_repos 中与 key 大小写不敏感相等的 repo_key 集合。
+
+    经 kernel.owner_db("mgmt") 直读 owner 库（三库拓扑连对 mgmt 库；单库/测试
+    形态回落进程主库），kernel 不 import domains（check-arch R1；对齐
+    kernel/gsb/route_config.py 的既有形态）。`?` 占位符由 db_registry 的
+    _CompatConn 按 owner 方言翻译。
+    """
+    from src.kernel.owner_db import owner_db, owner_lock
+    try:
+        with owner_lock("mgmt"):
+            c = owner_db("mgmt").cursor()
+            rows = c.execute(
+                "SELECT repo_key FROM managed_repos WHERE LOWER(repo_key)=LOWER(?)",
+                (key,)).fetchall()
+        return {str(r[0]) for r in rows if r and r[0]}
+    except Exception as e:
+        _log.warning(f"resolve_repo_key_ci DB lookup failed ({key!r}): {e}")
+        return set()
+
+
+def repo_keys_ci(repo_key: str) -> "set[str]":
+    """已存登记（managed_repos）中与 repo_key 大小写不敏感相等的候选键集合。
+
+    Issue #3397：`resolve_repo_key_ci` 与歧义诊断（404 文案）共用同一查询口径，
+    避免「反查一处、诊断另一处」的漂移。未登记 / 查询失败 → 空集。
+    """
+    key = canonical_repo_key(repo_key)
+    if not key or ":" not in key:
+        return set()
+    return _managed_repo_keys_ci(key)
+
+
+def resolve_repo_key_ci(repo_key: str) -> str:
+    """按大小写不敏感在已存仓库登记（managed_repos）中反查权威 repo_key。
+
+    Issue #3397 读取侧兜底：
+    - 精确命中优先（原样返回请求键对应的已存写法）；
+    - 精确未命中再按大小写不敏感查回**唯一**已存键；
+    - 模糊命中多条（同一 owner 下仅大小写不同的多个仓库）→ 视为歧义，
+      返回空串并告警，**禁止合并**；
+    - 未登记 / 查询失败 → 返回空串（调用方保留原键语义）。
+    """
+    key = canonical_repo_key(repo_key)
+    if not key or ":" not in key:
+        return ""
+    keys = repo_keys_ci(key)
+    if key in keys:
+        return key
+    if len(keys) == 1:
+        return next(iter(keys))
+    if len(keys) > 1:
+        _log.warning(f"resolve_repo_key_ci({key!r}) ambiguous: {sorted(keys)}")
+    return ""
+
+
+def canonicalize_repo_key(repo_key: str) -> str:
+    """把 repo_key 归一为已存登记的权威写法（无登记/歧义时保留 canonical 外形）。
+
+    写入侧（webhook / 注入）使用：让 `repo_key` 及其派生的 `REPO_*` 与 VCS 实际
+    路径逐字符一致，避免全小写路径被固化成唯一口径。
+    """
+    key = canonical_repo_key(repo_key)
+    if not key:
+        return ""
+    resolved = resolve_repo_key_ci(key)
+    return resolved or key
+
+
+def canonicalize_repo_full_name(owner_repo: str, provider: str = "gitcode") -> str:
+    """把 `owner/repo` 归一为已存登记的权威写法（无前缀全名，含真实大小写）。"""
+    key = canonicalize_repo_key(to_repo_key(owner_repo, provider))
+    return from_repo_key(key)
+
+
 def _catalog_providers() -> set[str]:
     """平台前缀名单：数据驱动单一入口，禁止平台字面量枚举。
 
@@ -159,6 +265,16 @@ def _catalog_providers_from_dir() -> set[str]:
     return names
 
 
+def provider_prefixes() -> set[str]:
+    """repo_key 合法 provider 前缀集：已注册平台 + 默认前缀。
+
+    供入参校验做前缀白名单（#1790/#1786）：只放行平台卡注册表内（或目录兜底）
+    的 provider，未知前缀（如 `foo:owner/repo`）不得当作合规 repo_key 静默入库。
+    空集兜底不误拒默认平台：未带平台卡的进程仍接受默认 `gitcode:` 前缀。
+    """
+    return _catalog_providers() | {"gitcode"}
+
+
 def strip_provider_prefix(owner: str) -> str:
     """剥离 owner 段的 provider 前缀（gitcode:/github:/gitee:…），URL/workspace 拼接用。
 
@@ -176,6 +292,105 @@ def strip_provider_prefix(owner: str) -> str:
     return s
 
 
+# Issue #4087：仓库身份畸形输入的结构化错误码（出站前硬校验统一口径）。
+REPO_IDENTITY_ERR_INVALID = "INVALID_REPO_FULL_NAME"
+REPO_IDENTITY_ERR_OWNER_IS_BOT = "REPO_OWNER_IS_BOT"
+
+# 仓库身份来源（任务终态可审计：是谁给出的 owner/repo）。
+REPO_IDENTITY_SOURCE_INVOKED = "invoked"
+REPO_IDENTITY_SOURCE_FALLBACK = "fallback"
+
+
+def _identity_warn(msg: str) -> None:
+    """身份派生告警：优先走 config.log（统一 handler/上下文过滤器），失败静默。"""
+    try:
+        from src.kernel.config import log as _cfg_log
+        _cfg_log.warning(msg)
+    except Exception:
+        pass
+
+
+def _identity_provider(repository: str = "", repo_key: str = "") -> str:
+    """身份切分所用的 provider 方言：取带 `provider:` 前缀的那一侧，缺省 gitcode。
+
+    REPO_FULL_NAME（repository）通常是剥前缀的裸名，方言只能从 `repo_key` 拿；
+    两者都带前缀时以 `repository` 为准（它是身份事实源）。
+    """
+    for raw in (repository, repo_key):
+        s = str(raw or "").strip()
+        if not s or s.startswith("chat:") or ":" not in s:
+            continue
+        prov, _, rest = s.partition(":")
+        if prov and rest:
+            return prov
+    return "gitcode"
+
+
+def _split_owner_name(segment: str, provider: str) -> tuple[str, str]:
+    """按 provider 方言切 owner/name；复用 parse_repo_key，不复制子组切分逻辑。
+
+    GitLab 家族（多级命名空间）按最后一段切分：`grp/sub/proj` → owner `grp/sub`、
+    name `proj`；其余平台首个 `/` 切分（零回归）。未带 `/` 的段不是合法仓库全名。
+    """
+    if not segment or "/" not in segment:
+        return "", ""
+    _prov, owner, name = parse_repo_key(f"{provider or 'gitcode'}:{segment}")
+    return owner, name
+
+
+def _resolve_identity(repository: str = "", repo_key: str = "", bot_accounts=()) -> dict:
+    """**唯一**的仓库身份解析实现：一次判据同时产出身份、来源与错误码。
+
+    `derive_repo_identity`（身份三元组）、`repo_identity_source`（来源）与
+    `resolve_repo_identity`（身份+来源+错误码）都只是本函数的视图——禁止再写第二份
+    「owner/name 均非空」判据，否则会出现「身份实际回退成 repo_key、来源却标
+    invoked」的分叉（PR #2186 复审 Required 1），也禁止再写第二套 owner/name 切分
+    （复审 Required 2）。
+
+    判据（Issue #1660）：
+    - 优先拆 `repository`（可带 provider 前缀，先剥前缀），owner 与 name 均非空 → invoked；
+    - 否则回退拆 `repo_key`（伪仓库 `chat:` 除外）并告警 → fallback；
+    - 两者都拆不出 → 空身份，`source` 为空串（无来源可归因），有仓库上下文时
+      `error=INVALID_REPO_FULL_NAME`（与「无仓库上下文」的一般对话区分开）。
+    """
+    provider = _identity_provider(repository, repo_key)
+    _cand_repository = from_repo_key((repository or "").strip())
+    owner, name = _split_owner_name(_cand_repository, provider)
+    source = REPO_IDENTITY_SOURCE_INVOKED if (owner and name) else ""
+    if owner and name:
+        # Issue #3397：REPO_FULL_NAME 与 repo_key 指向同一仓库但大小写不同 →
+        # 告警（调用方应在注入前用 canonicalize_repo_key 归一权威写法）。
+        _rk_full = from_repo_key((repo_key or "").strip())
+        if _rk_full and _rk_full != _cand_repository \
+                and _rk_full.casefold() == _cand_repository.casefold():
+            _identity_warn(f"derive_repo_identity: repository/repo_key casing differ "
+                           f"(repository={repository!r}, repo_key={repo_key!r})")
+    if not (owner and name):
+        owner, name = "", ""
+        rk = (repo_key or "").strip()
+        if rk and not rk.startswith("chat:"):
+            owner, name = _split_owner_name(from_repo_key(rk), provider)
+            if owner and name:
+                source = REPO_IDENTITY_SOURCE_FALLBACK
+                _identity_warn(f"derive_repo_identity: REPO_FULL_NAME missing/invalid "
+                               f"(repository={repository!r}), fallback to repo_key={rk!r}")
+            else:
+                owner, name = "", ""
+    _repository = (repository or "").strip()
+    _rk = (repo_key or "").strip()
+    has_context = ((bool(_repository) and not _repository.startswith("chat:"))
+                   or (bool(_rk) and not _rk.startswith("chat:")))
+    if not (owner and name):
+        if has_context:
+            _identity_warn(f"derive_repo_identity: cannot derive owner/name "
+                           f"(repository={repository!r}, repo_key={repo_key!r})")
+        return {"full_name": "", "owner": "", "name": "", "source": "",
+                "error": REPO_IDENTITY_ERR_INVALID if has_context else ""}
+    return {"full_name": f"{owner}/{name}", "owner": owner, "name": name,
+            "source": source,
+            "error": validate_owner_repo(owner, name, bot_accounts, provider=provider)}
+
+
 def derive_repo_identity(repository: str = "", repo_key: str = "") -> tuple[str, str, str]:
     """由 REPO_FULL_NAME（repository）统一派生 (full_name, owner, name)。
 
@@ -184,37 +399,70 @@ def derive_repo_identity(repository: str = "", repo_key: str = "") -> tuple[str,
     - 优先拆 `repository`（允许带 provider 前缀，先剥前缀）；
     - `repository` 为空/无法拆出 owner+name 时，回退拆分 `repo_key` 并告警；
     - 二者均为空或伪仓库（`chat:`）→ 返回 ("", "", "")，由调用方决定不注入。
+
+    实现在 `_resolve_identity`（与来源/错误码同一处判据）。
     """
-    _log = None
+    res = _resolve_identity(repository, repo_key)
+    return res["full_name"], res["owner"], res["name"]
 
-    def _warn(msg: str) -> None:
-        nonlocal _log
-        try:
-            if _log is None:
-                from src.kernel.config import log as _log
-            _log.warning(msg)
-        except Exception:
-            pass
 
-    candidate = from_repo_key((repository or "").strip())
-    if candidate and "/" in candidate:
-        owner, _, name = candidate.partition("/")
-        if owner and name:
-            return f"{owner}/{name}", owner, name
+def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode") -> str:
+    """出站前硬校验 owner/repo（Issue #4087），返回空串=合法，否则结构化错误码。
 
-    rk = (repo_key or "").strip()
-    if rk and not rk.startswith("chat:"):
-        fallback = from_repo_key(rk)
-        owner, _, name = fallback.partition("/")
-        if owner and name:
-            _warn(f"derive_repo_identity: REPO_FULL_NAME missing/invalid "
-                  f"(repository={repository!r}), fallback to repo_key={rk!r}")
-            return f"{owner}/{name}", owner, name
+    判据（对齐 Issue #4087 期望行为 2/3）：
+    - ``INVALID_REPO_FULL_NAME``：owner 或 repo 为空 / 含路径分隔符（畸形路径不得进路由，
+      否则会落到框架层 405，掩盖真正的身份错位）；``.`` / ``..`` 同样视为非法段。
+    - ``REPO_OWNER_IS_BOT``：owner 命中 bot 账号名（把 bot 账号当仓库属主是 404
+      ``Project not found`` 的直接根因）。
 
-    if (repository or "").strip() or (rk and not rk.startswith("chat:")):
-        _warn(f"derive_repo_identity: cannot derive owner/name "
-              f"(repository={repository!r}, repo_key={repo_key!r})")
-    return "", "", ""
+    GitLab 家族（多级命名空间）owner 允许含 ``/``——由 ``_namespace_provider`` 判定，
+    其余平台 owner 段不得含 ``/``（零回归：gitcode/github 语义不变）。
+
+    依赖声明（PR #2186 复审 Optional）：``_namespace_provider`` 读平台卡方言
+    （``configs/platforms/*.json`` 装载的 vcs_cards 端口）。**卡不可用（端口未绑定 /
+    装载失败）时按「非多级命名空间」处理 = fail-closed**：GitLab 子组仓库的
+    ``grp/sub`` 会被判 ``INVALID_REPO_FULL_NAME``。因此部署时须随包下发平台卡目录
+    （worker 包已内置 ``configs/platforms``，或由 ``GRAPE_CONFIG_DIR`` 指定），
+    自建 GitLab 实例卡（``dialect: gitlab``）同理需在卡注册表内。
+    """
+    o = str(owner or "").strip()
+    r = str(repo or "").strip()
+    if not o or not r or o in (".", "..") or r in (".", "..") or "/" in r:
+        return REPO_IDENTITY_ERR_INVALID
+    if "/" in o and not _namespace_provider(provider or "gitcode"):
+        return REPO_IDENTITY_ERR_INVALID
+    low = o.lower()
+    for b in bot_accounts or ():
+        bs = str(b or "").strip().lower()
+        if bs and bs == low:
+            return REPO_IDENTITY_ERR_OWNER_IS_BOT
+    return ""
+
+
+def repo_identity_source(repository: str = "", repo_key: str = "") -> str:
+    """仓库身份来源：invoked=直接来自 REPO_FULL_NAME；fallback=回退 repo_key；空=无。
+
+    Issue #4087 期望行为 4：让「回退过一次」在任务终态可见。来源由
+    ``_resolve_identity`` 产出（与身份同一处判据），不在这里重复判 ``/``。伪仓库
+    （``chat:``）与全空返回空串（不注入，语义同 ``derive_repo_identity``）。
+    """
+    return _resolve_identity(repository, repo_key)["source"]
+
+
+def resolve_repo_identity(repository: str = "", repo_key: str = "", bot_accounts=()) -> dict:
+    """单点仓库身份解析视图：产出 (full_name, owner, name, source, error)（Issue #4087）。
+
+    与 ``derive_repo_identity`` 同一实现（``_resolve_identity``），额外暴露 **来源** 与
+    **结构化错误码**，供出站校验/任务终态消费：
+    - 正常：``error=""``，``source`` 为 invoked/fallback；
+    - 空/伪仓库：``error=INVALID_REPO_FULL_NAME``（二者本就为空/``chat:`` 时 error 空、
+      与「无仓库上下文」区分）；此时 ``source`` 为空串（无可归因来源）；
+    - 账号名占位（owner 为 bot）：``error=REPO_OWNER_IS_BOT``。
+
+    owner/name 的切分按 provider 方言（``parse_repo_key``）进行，GitLab 子组全路径
+    ``grp/sub/proj`` 得到 owner ``grp/sub``、name ``proj``，错误码校验同样带上 provider。
+    """
+    return _resolve_identity(repository, repo_key, bot_accounts)
 
 
 def workspace_repo_dir(repo_key: str) -> str:
@@ -314,6 +562,32 @@ def repo_key_candidates(base: str) -> "list[str]":
     return cands
 
 
+def repo_key_candidates_ci(base: str) -> "list[str]":
+    """跨平台候选集 + 仓登记实际大小写候选（Issue #3397 读取侧统一入口）。
+
+    请求路径可能全小写，而 `events`/`issue` 行的 `repo_key` 与历史会话 token 可能
+    使用 VCS 实际大小写（`SongSpace/Flask-Blog`）。仅按请求原样派生候选会漏查存量
+    行、403 拒放行；故在 `repo_key_candidates` 之外补入按登记反查到的**唯一**实际
+    写法的候选。歧义（仅大小写不同的多仓）不合并——`resolve_repo_key_ci` 返回空串，
+    候选集保持请求形态，由调用方按其语义处理。
+    """
+    cands = repo_key_candidates(base)
+    if not cands:
+        return []
+    try:
+        provider, _, bare = base.partition(":")
+        if not bare:
+            provider, bare = "gitcode", base
+        resolved = resolve_repo_key_ci(to_repo_key(bare, provider))
+    except Exception:
+        resolved = ""
+    if resolved:
+        for _rk in repo_key_candidates(from_repo_key(resolved)):
+            if _rk not in cands:
+                cands.append(_rk)
+    return cands
+
+
 def repo_key_in_params(repo: str) -> "tuple[str, tuple[str, ...]]":
     """repo_key 候选集 IN 参数原子产物（S101/D76）：一次调用同时产出
     (占位符串, 参数元组)——占位符数与参数数由同一构造保证，杜绝
@@ -385,3 +659,115 @@ def _host_for_provider(provider: str) -> str:
     except Exception:
         pass
     return "gitcode.com"
+
+
+# ====== Issue #4091：A2A 目标仓解析失败错误码（单点定义）======
+#
+# 事故：A2A 跨仓派发在候选键全部不在 managed_repos 时仍 `defaulting to
+# '<provider>:<account>/<repo>'`，把 bot 账号当仓库属主继续打上游 → 404 被
+# `defer to downstream` 吞掉，交办静默丢失。错误码在此单点定义，路由、
+# 事件终态与技能回执共用同一套字符串，禁止在调用点写字面量。
+A2A_TARGET_NOT_MANAGED = "A2A_TARGET_NOT_MANAGED"
+"""目标仓不在 managed_repos（或无可达性正向证据）→ 解析失败，禁止出站。"""
+
+A2A_TARGET_ACCOUNT_OWNER = "A2A_TARGET_ACCOUNT_OWNER"
+"""owner 段是 bot/账号名形态（如 grape_dev_bot）→ 不是仓库属主维度，禁止出站。"""
+
+A2A_TARGET_INVALID_KEY = "A2A_TARGET_INVALID_KEY"
+"""repo_key 形态非法（空键 / 缺 owner 或 repo / 含空白或 @）。"""
+
+A2A_TARGET_INVALID_PROVIDER = "A2A_TARGET_INVALID_PROVIDER"
+"""provider 前缀不在平台注册表内（含自建平台卡）。"""
+
+A2A_TARGET_LOOKUP_FAILED = "A2A_MANAGED_LOOKUP_FAILED"
+"""managed_repos 读口异常 → 视为未注册（fail-closed），需正向证据才放行。"""
+
+A2A_UPSTREAM_NOT_FOUND = "A2A_UPSTREAM_NOT_FOUND"
+"""上游平台明确 404（仓库/Issue 不存在）→ 硬失败并落事件终态。"""
+
+A2A_UPSTREAM_FORBIDDEN = "A2A_UPSTREAM_FORBIDDEN"
+"""上游平台明确 403（仓库存在但无权限）→ 硬失败并落事件终态。"""
+
+A2A_UPSTREAM_UNREACHABLE = "A2A_UPSTREAM_UNREACHABLE"
+"""上游网络/异常，无法判定可达性 → 硬失败并落事件终态。"""
+
+A2A_ALREADY_TAKEN_OVER = "A2A_ALREADY_TAKEN_OVER"
+"""Issue 正被人工接管 → 409 拒绝派发（保留原始幂等键，不建议改键重试）。"""
+
+A2A_AGENT_NOT_IN_SCENE = "A2A_AGENT_NOT_IN_SCENE"
+"""目标 Agent 不在当前场景流水线节点内 → 409 拒绝派发（勿改仓库键重试）。"""
+
+A2A_GATE_DOWNSTREAM_RUNNING = "A2A_GATE_DOWNSTREAM_RUNNING"
+"""下游同 Issue 事件仍在运行 → 派发门禁跳过（可 queue=true 排队）。"""
+
+A2A_GATE_ACTIVE_DISPATCH = "A2A_GATE_ACTIVE_DISPATCH"
+"""同 Issue+场景+Agent 已有活跃派发 → 派发门禁跳过。"""
+
+A2A_GATE_DUPLICATE_KEY = "A2A_GATE_DUPLICATE_KEY"
+"""幂等时间窗内重复键 → 派发门禁跳过。"""
+
+A2A_GATE_ERROR_CODES = {
+    "downstream_running": A2A_GATE_DOWNSTREAM_RUNNING,
+    "active_dispatch": A2A_GATE_ACTIVE_DISPATCH,
+    "duplicate_key": A2A_GATE_DUPLICATE_KEY,
+}
+"""派发门禁 kind → 结构化错误码（禁止在调用点拼 ``A2A_GATE_{kind}``）。"""
+
+
+def a2a_gate_error_code(kind: str) -> str:
+    """派发门禁 kind → 结构化错误码；未知 kind 按同名派生，行为不回退。"""
+    _kind = str(kind or "").strip().lower()
+    return A2A_GATE_ERROR_CODES.get(_kind, f"A2A_GATE_{_kind.upper()}")
+
+
+A2A_ERROR_CODES = (
+    A2A_TARGET_NOT_MANAGED,
+    A2A_TARGET_ACCOUNT_OWNER,
+    A2A_TARGET_INVALID_KEY,
+    A2A_TARGET_INVALID_PROVIDER,
+    A2A_TARGET_LOOKUP_FAILED,
+    A2A_UPSTREAM_NOT_FOUND,
+    A2A_UPSTREAM_FORBIDDEN,
+    A2A_UPSTREAM_UNREACHABLE,
+    A2A_ALREADY_TAKEN_OVER,
+    A2A_AGENT_NOT_IN_SCENE,
+    A2A_GATE_DOWNSTREAM_RUNNING,
+    A2A_GATE_ACTIVE_DISPATCH,
+    A2A_GATE_DUPLICATE_KEY,
+)
+"""全部 A2A 目标仓/门禁错误码（事件终态 / 响应 detail 的唯一枚举）。"""
+
+
+def outbound_repo_key_error(repo_key: str, account_names=(), *,
+                            skip_provider_check: bool = False) -> str:
+    """Issue #4091：出站前 owner/repo 硬校验（返回空串=通过，否则错误码）。
+
+    校验项（Spec「出站前 owner/repo 硬校验」）：
+    ① 非空且能拆出 owner + repo 两段；
+    ② provider 前缀在平台注册表内（`provider_prefixes()`，数据驱动）；
+    ③ 不含空白 / owner 不含 `@`（Git 账号形态的明显残留）；
+    ④ owner **不得**是账号名（`account_names`：managed_repos.bot_username +
+       全局 bot 名单）——账号名不是仓库属主维度，回退即事故路径。
+
+    `account_names` 由调用方注入（kernel 不读 managed_repos，保持无 DB 依赖）。
+    ``skip_provider_check`` 由调用方在「键已由 managed_repos / 可达性补录背书」时
+    置 True（Issue #4091 审查 Required）：provider 白名单依赖运行时平台卡枚举，
+    枚举退化（老 worker 无 ``configs/platforms``）不得把已注册的 gitee/github 仓
+    判成非法前缀——注册表命中本身就是比运行时枚举更强的证据。
+    """
+    key = str(repo_key or "").strip()
+    if not key:
+        return A2A_TARGET_INVALID_KEY
+    if any(ch.isspace() for ch in key):
+        return A2A_TARGET_INVALID_KEY
+    provider, owner, repo = parse_repo_key(key)
+    if not owner or not repo:
+        return A2A_TARGET_INVALID_KEY
+    if "@" in owner:
+        return A2A_TARGET_INVALID_KEY
+    if not skip_provider_check and provider not in provider_prefixes():
+        return A2A_TARGET_INVALID_PROVIDER
+    names = {str(n).strip().lower() for n in (account_names or ()) if str(n).strip()}
+    if owner.strip().lower() in names:
+        return A2A_TARGET_ACCOUNT_OWNER
+    return ""

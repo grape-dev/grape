@@ -27,12 +27,18 @@ factory.py + 各平台 <dialect>.py）；
   resolve_exec_token()  — 唯一执行凭据选择器（换券面 + 建树面共用，带 stage 分类）
 """
 
+import threading
+import time
+
 from abc import ABC, abstractmethod
 
 from dataclasses import dataclass, field
 
+import os
+
 from typing import Optional
 
+from src.kernel import repo_bot_observability as _repo_bot_obs
 from src.kernel.config import log
 from src.kernel.ports import accounts as _accounts
 from src.kernel.ports import pipeline as _pipeline
@@ -40,7 +46,9 @@ from src.kernel.ports import repos as _repos
 from src.kernel.ports import tokens as _tokens
 from src.kernel.ports import vcs_cards as _vcs_cards
 from src.kernel.ports import vcs_provider as _vcs_provider
+from src.kernel.ports._base import PortNotBound as _PortNotBound
 from src.kernel.ports.vcs_provider import VCSProviderPort
+from src.kernel.ports.vcs_provider import create_provider_from_repo_key
 
 # 凭据不可用分类（Issue #3713）——**唯一一份**枚举，两个消费面各自渲染：
 #   换券面（HTTP）  424 + code + stage（前端/CLI 需区分该轮换还是该重新配置）
@@ -53,6 +61,136 @@ CREDENTIAL_STAGE_UNDECRYPTABLE = "undecryptable"
 CREDENTIAL_STAGE_EXPIRED = "expired"
 CREDENTIAL_STAGES = (CREDENTIAL_STAGE_EMPTY, CREDENTIAL_STAGE_UNDECRYPTABLE,
                      CREDENTIAL_STAGE_EXPIRED)
+
+
+# 归因状态
+# Issue #3740：RepoBotToken 解析结果进程内短 TTL 缓存
+#
+# 动因：token 解析是热路径（每次 VCS 调用前都走），一次 issue 收尾会对同一
+# (repo_key, field) 连解析 3-4 次——每次一次 rc 查询 + 一次 managed_repos 列读 +
+# 解密。缓存把「同请求重复解析」折叠成一次，同时把 legacy 回落日志/审计写入
+# 从 O(解析次数) 降到 O(存储读次数)。
+#
+# 口径（spec 已接受）：TTL ≤60s，凭据轮换最多延迟一个 TTL 窗口；同进程内写路径
+# （rc upsert/clear）与过期标记路径会主动失效，轮换即时可见。TTL=0 关闭缓存。
+# ────────────────────────────────────────────────────────────────────────────
+_REPO_BOT_CACHE_DEFAULT_TTL = 60.0
+_REPO_BOT_CACHE_MAX_ENTRIES = 2048
+_repo_bot_cache: dict = {}
+
+
+# ── D91 缺 token 告警去重（Issue #4351）─────────────────────────────────────
+# 动因：`GlobalBotToken._fetch` 每被调用一次就打一条
+# `global bot token missing for provider=...`，单仓被反复请求即放大成 54 条/小时，
+# 「配置错误」这条唯一观测点自己变成了噪声。
+#
+# 口径（验收「1 小时窗口 0~1 条」）：
+#   - key = `(provider, repo_key)`，与告警文案里的两个可归因维度一致；
+#   - 窗口内首条：完整告警（含来源结论 + 修复入口）；
+#   - 窗口内后续：只计数（debug），不再 WARNING；
+#   - 窗口滚动：先补一条「上一窗口另有 N 次已折叠」汇总，再输出新首条
+#     ——固定窗口而非永久抑制，周期性复发仍然可见（同 #3759 口径）。
+_GLOBAL_BOT_MISSING_WINDOW_DEFAULT = 3600.0
+_global_bot_missing_deduper = None
+_global_bot_missing_deduper_lock = threading.Lock()
+
+
+def _global_bot_missing_window_seconds() -> float:
+    """去重窗口（秒）；`GRAPE_GLOBAL_BOT_MISSING_WINDOW_SECONDS` 可覆盖（测试/调参）。"""
+    try:
+        return max(1.0, float(os.environ.get("GRAPE_GLOBAL_BOT_MISSING_WINDOW_SECONDS", "")
+                              or _GLOBAL_BOT_MISSING_WINDOW_DEFAULT))
+    except (TypeError, ValueError):
+        return _GLOBAL_BOT_MISSING_WINDOW_DEFAULT
+
+
+def global_bot_missing_deduper():
+    """惰性构造 D91 告警窗口去重器（进程内单例）。"""
+    global _global_bot_missing_deduper
+    if _global_bot_missing_deduper is None:
+        with _global_bot_missing_deduper_lock:
+            if _global_bot_missing_deduper is None:
+                from src.kernel.log_dedupe import WindowDeduper
+                _global_bot_missing_deduper = WindowDeduper(_global_bot_missing_window_seconds())
+    return _global_bot_missing_deduper
+
+
+def reset_global_bot_missing_dedupe() -> None:
+    """清空 D91 告警窗口状态（测试/运维用；纯进程内状态，无外部副作用）。"""
+    global_bot_missing_deduper().reset()
+
+
+def repo_bot_token_cache_ttl() -> float:
+    """解析缓存 TTL（秒）：``GRAPE_REPO_BOT_TOKEN_CACHE_TTL`` 可覆盖，钳制到 [0, 60]。"""
+    raw = os.environ.get("GRAPE_REPO_BOT_TOKEN_CACHE_TTL", "")
+    try:
+        ttl = float(raw) if str(raw).strip() != "" else _REPO_BOT_CACHE_DEFAULT_TTL
+    except (TypeError, ValueError):
+        ttl = _REPO_BOT_CACHE_DEFAULT_TTL
+    if ttl <= 0:
+        return 0.0
+    return min(float(ttl), _REPO_BOT_CACHE_DEFAULT_TTL)
+
+
+def _repo_bot_cache_get(key: tuple):
+    """取未过期缓存项 (expires_at, source, value, cred_id)；无/过期返回 None。"""
+    entry = _repo_bot_cache.get(key)
+    if not entry:
+        return None
+    if entry[0] <= time.monotonic():
+        _repo_bot_cache.pop(key, None)
+        return None
+    return entry
+
+
+#: 不入缓存的解析来源：存储读失败（``error``）以及「rc 读失败后 legacy 回落」
+#: （``legacy_rc_error``）。两者都是瞬时故障态，缓存会把错误冻结一个 TTL 窗口。
+_UNCACHEABLE_SOURCES = frozenset({"error", "legacy_rc_error"})
+
+
+def _repo_bot_cache_put(key: tuple, source: str, value: str, cred_id: str = "") -> None:
+    """写缓存。存储读失败 / rc 读失败后的 legacy 回落不入缓存——瞬时故障不该被冻结一个 TTL。"""
+    ttl = repo_bot_token_cache_ttl()
+    if ttl <= 0 or source in _UNCACHEABLE_SOURCES:
+        return
+    if len(_repo_bot_cache) >= _REPO_BOT_CACHE_MAX_ENTRIES:
+        now = time.monotonic()
+        for stale in [k for k, v in _repo_bot_cache.items() if v[0] <= now]:
+            _repo_bot_cache.pop(stale, None)
+        if len(_repo_bot_cache) >= _REPO_BOT_CACHE_MAX_ENTRIES:
+            _repo_bot_cache.clear()
+    _repo_bot_cache[key] = (time.monotonic() + ttl, source, value or "", cred_id or "")
+
+
+def invalidate_repo_bot_token_cache(repo_key: str = "", field: str = "") -> int:
+    """失效解析缓存：给定 repo_key（可选 field）清对应项，空参清全表。
+
+    返回清理条数。rc 写路径（upsert/clear）、过期标记路径与运维手工刷新调用；
+    失效范围 = 进程内，跨进程仍受 ≤60s TTL 约束。
+    """
+    if not repo_key:
+        n = len(_repo_bot_cache)
+        _repo_bot_cache.clear()
+        return n
+    if field:
+        return 1 if _repo_bot_cache.pop((str(repo_key), str(field)), None) is not None else 0
+    stale_keys = [k for k in _repo_bot_cache if k[0] == str(repo_key)]
+    for key in stale_keys:
+        _repo_bot_cache.pop(key, None)
+    return len(stale_keys)
+
+# 归因状态（Issue #3923）——「没有凭据」与「归因做不了」必须分开：
+#   no_credential  链跑完仍为空：确实没有可用凭据（任务面渲染 credential_not_configured）
+#   unavailable    本进程没有装配层（vcs_cards/vcs_provider 端口未绑定），归因不成立
+#   unattributed   归因过程异常/无法判定：不得默认当成「没配凭据」
+# worker 进程永远不会绑定装配层（MANIFEST 不含 src/api/contracts_wiring.py），
+# 所以 worker 上任何 git 失败都不得落 no_credential —— 那是猜测。
+CREDENTIAL_ATTRIBUTION_RESOLVED = "resolved"
+CREDENTIAL_ATTRIBUTION_NONE = "no_credential"
+CREDENTIAL_ATTRIBUTION_UNAVAILABLE = "unavailable"
+CREDENTIAL_ATTRIBUTION_UNATTRIBUTED = "unattributed"
+CREDENTIAL_ATTRIBUTIONS = (CREDENTIAL_ATTRIBUTION_RESOLVED, CREDENTIAL_ATTRIBUTION_NONE,
+                           CREDENTIAL_ATTRIBUTION_UNAVAILABLE, CREDENTIAL_ATTRIBUTION_UNATTRIBUTED)
 
 # 链首显式仓库 bot 行的级别标识（换券面 / 任务面 / 审计共用同一个词）
 EXPLICIT_REPO_BOT_LEVEL = "rc_bot"
@@ -100,6 +238,10 @@ class TokenResult:
     stage: str = ""               # Issue #3713: 显式失败分类（empty/undecryptable/expired），
                                   # 空串 = 未失败。换券面渲染 424+stage，任务面渲染
                                   # credential_<stage>（分类统一、渲染分离）。
+    attribution: str = ""         # Issue #3923: 归因状态（CREDENTIAL_ATTRIBUTIONS）。
+                                  # resolved/no_credential 是「跑完了」，unavailable/unattributed
+                                  # 是「跑不了/没跑完」——后者严禁当成「没配凭据」。
+    attribution_detail: str = ""  # 归因不可用的原因（端口名/异常摘要），只用于日志与事实陈述。
 
 class TokenStrategy:
     """token 获取策略基类。每个子类代表 fallback 链中的一级。
@@ -321,6 +463,35 @@ class ExplicitRepoBotToken(TokenStrategy):
             log.warning(f"ExplicitRepoBotToken.clear_expired: {e}")
 
 
+# ── Issue #3897 D：RepoBotToken 历史列回退日志降噪 ─────────────────────────────
+# 生产 3.9 万条/小时 `historical column fallback hit (rc miss)`：token 解析是高频路径，
+# 每条历史数据命中都打 WARNING 会把真正的告警淹掉。降噪口径（验收：0 条/h 或 debug）：
+#   · 默认 DEBUG（仍可 `log.debug` 取证 / 灰度期临时调级别）；
+#   · 同一 `(repo_key, field)` 保留 1 条 WARNING / 小时——下线判据 grep 仍能拿到
+#     「还有哪些仓库在吃历史列」，不至于降噪后彻底失明；
+#   · 按 repo 限频（不是全局一次），避免一条日志掩盖受影响面。
+_FALLBACK_WARN_INTERVAL_SECONDS = 3600.0
+_fallback_warn_at: dict = {}
+_fallback_warn_lock = threading.Lock()
+
+
+def _legacy_fallback_log(repo_key: str, field: str) -> None:
+    """历史列命中日志：DEBUG 常态 + 每 (repo, field) 每小时最多 1 条 WARNING。"""
+    _key = (repo_key, field)
+    _now = time.monotonic()
+    with _fallback_warn_lock:
+        _last = _fallback_warn_at.get(_key, 0.0)
+        _should_warn = (_now - _last) >= _FALLBACK_WARN_INTERVAL_SECONDS
+        if _should_warn:
+            _fallback_warn_at[_key] = _now
+    _msg = (f"RepoBotToken: historical column fallback hit (rc miss) "
+            f"repo={repo_key} field={field}")
+    if _should_warn:
+        log.warning(_msg)
+    else:
+        log.debug(_msg)
+
+
 class RepoBotToken(TokenStrategy):
     """第 2 级：managed_repos.{token_storage_field}
 
@@ -339,6 +510,11 @@ class RepoBotToken(TokenStrategy):
         return "repo_bot"
 
     def _fetch(self, repo_key: str) -> str:
+        """读仓库 bot token：先看进程内短 TTL 缓存，未命中才真正解析。
+
+        缓存的 key 是 ``(repo_key, field)``——field 参与 key，是因为同一仓库的
+        gitcode/github 两套存量列在平台切换前后可能各命中一次，混用会串值。
+        """
         repo_key = self._normalize_repo_key(repo_key)
         if not repo_key:
             return ""
@@ -347,6 +523,25 @@ class RepoBotToken(TokenStrategy):
         if self._is_path_b(repo_key) and not self.bypass_path_b:
             return ""
         field = self.provider.token_storage_field()  # bot_gitcode_token / bot_github_token
+        cache_key = (repo_key, field or "")
+        cached = _repo_bot_cache_get(cache_key)
+        if cached is not None:
+            return cached[2]
+        token, source, cred_id = self._resolve_bot_token(repo_key, field)
+        _repo_bot_cache_put(cache_key, source, token, cred_id)
+        return token
+
+    def _resolve_bot_token(self, repo_key: str, field: str) -> "tuple[str, str, str]":
+        """真正解析 bot token，返回 ``(token, source, cred_id)``。
+
+        source ∈ {``rc``, ``legacy``, ``legacy_rc_error``, ``none``, ``error``}：
+        ``error`` = 存储读失败、``legacy_rc_error`` = rc 读失败后回落的 legacy 值——
+        二者均不写缓存（瞬时故障不该被冻结一个 TTL）；``none`` = rc miss 且 legacy
+        列空（含 rc miss 标记，正是要缓存的那类重复解析）。
+        审计口径 =「一次实际存储读一行」：缓存命中不经过本函数，故写入随缓存降频
+        （Issue #3740 明列的写放大待消除项）。
+        """
+        _rc_error = False
         # S82：grape_t_repo_credentials 唯一权威（rc 优先无条件；列=历史回落）
         # D99：cred_type 归一='bot'（值域 {'bot','webhook'}，平台由 repo_key 承载）
         try:
@@ -361,13 +556,14 @@ class RepoBotToken(TokenStrategy):
                               operation="repo_bot_hit", repo_key=repo_key)
                 except Exception:
                     pass  # 审计失败不阻断
-                return _rc["value"]
+                return _rc["value"], "rc", str(_rc.get("id") or "")
         except Exception as _rc_err:
+            _rc_error = True
             log.warning(f"RepoBotToken: grape_t_repo_credentials read failed: {_rc_err}")
         # F4/D106（终态第一批）：卡列空平台（gitee/gitlab）无物理列——
         # legacy 列回落分支对其不存在，直接返回空（不触发下方 SQL 报错噪音）。
         if not field:
-            return ""
+            return "", ("error" if _rc_error else "none"), ""
         # ------------------------------------------------------------------
         # LEGACY 列回落分支（F4/D106 显式标记）：
         # 仅为 gitcode/github 存量行服务；gitee/gitlab 侧由 D106 回填迁移
@@ -376,18 +572,24 @@ class RepoBotToken(TokenStrategy):
         # 独立消费审计（operation=repo_bot_hit_legacy_column，与 rc 命中的
         # repo_bot_hit 区分）：回填窗口内旧列消费不留审计盲区。
         # 退出 checklist（满足后本分支可删）：
-        # ①回填迁移全量盖章 → ②写路径轮换置空存量列 → ③生产日志连续
-        #   观察期零 "historical column fallback hit"（下线判据）→
+        # ①回填迁移全量盖章 → ②写路径轮换置空存量列 → ③生产观察期
+        #   grape_repo_bot_legacy_fallback_total 窗口增量 == 0 **且** 审计
+        #   operation=repo_bot_hit_legacy_column 零命中（下线判据）→
         # ④删除本分支 + 评估 DROP COLUMN。
+        #
+        # Issue #3740：counter 全量计数（日志可降噪，计数不可）。日志降噪沿用
+        # 基线 Issue #3897 口径（DEBUG 常态 + 每 (repo, field) 每小时 1 条
+        # WARNING）；日志文本保持原样，仅用于 grep 定位——**日志不再是下线
+        # 判据**，判据只认 counter 窗口增量与审计零命中。
         # ------------------------------------------------------------------
         try:
             # managed_repos 归 mgmt：列名与语句都由归属域持有（本文件不再拼 SQL）。
             # 任意拓扑原语：自有 DSN → mgmt 连接；单库回落进程库（同一份语句）。
             raw = _repos.repo_bot_token_from_legacy_column_any(repo_key, field)
             if raw:
-                # 挂账 #12 观测：log.warning 即采集（下线判据 = grep 此日志零命中）
-                log.warning(f"RepoBotToken: historical column fallback hit "
-                            f"(rc miss) repo={repo_key} field={field}")
+                provider, repo = _repo_bot_obs.repo_labels(repo_key)
+                _repo_bot_obs.observe_legacy_fallback(provider, repo)
+                _legacy_fallback_log(repo_key, field)
                 # N3：managed_repos 列同走通道加密，读侧解密（明文兼容覆盖存量）
                 # F4/D106：legacy 列命中独立消费审计（回填期旧列消费可观测，
                 # 与 rc 命中审计分离——旧列消费清零是回落分支下线前置）
@@ -399,10 +601,16 @@ class RepoBotToken(TokenStrategy):
                               repo_key=repo_key)
                 except Exception:
                     pass
-                return _tokens.repo_secret_decrypt(raw)
+                # rc 读失败时仍回落 legacy 值（可用性优先），但**不缓存**：
+                # 瞬时 rc 故障不该把 legacy 结果冻结一个 TTL；下一次解析必须
+                # 重新尝试 rc，避免过期 legacy token 被缓存拖过一个窗口
+                # （复审 Required#3）。source 用独立标记，缓存层据此跳过。
+                return (_tokens.repo_secret_decrypt(raw),
+                        ("legacy_rc_error" if _rc_error else "legacy"), "")
+            return "", ("error" if _rc_error else "none"), ""
         except Exception as e:
             log.warning(f"RepoBotToken._fetch: {e}")
-        return ""
+            return "", "error", ""
 
     def _is_expired(self, repo_key: str) -> bool:
         repo_key = self._normalize_repo_key(repo_key)
@@ -422,6 +630,9 @@ class RepoBotToken(TokenStrategy):
             _repos.set_repo_bot_token_status_any(repo_key, "expired")
         except Exception as e:
             log.warning(f"RepoBotToken.mark_expired: {e}")
+        # Issue #3740：过期标记使缓存值失效——回帖链在 401 后必须读到轮换后的新值，
+        # 不能继续吃 TTL 窗口内的旧 token。
+        invalidate_repo_bot_token_cache(repo_key)
 
     def clear_expired(self, repo_key: str):
         repo_key = self._normalize_repo_key(repo_key)
@@ -431,6 +642,7 @@ class RepoBotToken(TokenStrategy):
             _repos.set_repo_bot_token_status_any(repo_key, "")
         except Exception as e:
             log.warning(f"RepoBotToken.clear_expired: {e}")
+        invalidate_repo_bot_token_cache(repo_key)
 
 class GlobalBotToken(TokenStrategy):
     """第 3 级：全局 bot token（meta 表 {global_bot_meta_key}）
@@ -458,13 +670,59 @@ class GlobalBotToken(TokenStrategy):
         # D91：缺失告警（路径 A 全局 bot 是主力凭据，静默空串会让"配置错误不可见"
         # ——失败只在任务报错时暴露，运维无从区分"未配置"与"配置错/被误删"）。
         # 路径 A UserToken 不生效，此处空串=策略链必然失败，告警是唯一观测点。
+        # Issue #4351（承接 #4343 降噪方向）：配置缺失是静态事实而非每次请求的
+        # 运行故障——按 (provider, repo_key) 窗口去重（默认 3600s，env 可调），
+        # 窗口内只落 1 条带来源结论的 WARNING，防止解析候选链逐键触发刷爆告警。
         if not token:
-            log.warning(
-                f"global bot token missing for provider={self.provider.provider_name} "
-                f"(repo_key={repo_key}): 路径 A 仓库策略链将无可用凭据——"
-                f"请检查 meta key global_bot_{self.provider.provider_name}_token 或文件 fallback"
-            )
+            self._warn_missing(repo_key)
         return token
+
+    def _warn_missing(self, repo_key: str) -> None:
+        """D91 缺 token 告警（Issue #4351：按 (provider, repo_key) 窗口去重 + 来源显式化）。
+
+        原实现每次解析都打一条 WARNING，单仓反复请求即刷成 54 条/小时的噪声，
+        运维只看到「同一句话」而看不到「查过哪几处」。现在：
+          - 窗口内只留首条完整告警，后续只计数（debug），窗口滚动补 `folded=N` 汇总；
+          - 文案给出**来源结论**（平台行 / meta / 种子文件 / 三处皆空），
+            据此可直接区分「没配」与「配错/被删」。
+        """
+        provider = self.provider.provider_name
+        # key 归一：repo_key 常带 `provider:` 前缀（resolve() 已 to_repo_key），
+        # 拼 key 前剥掉，避免 `gitee:gitee:owner/repo` 这类双前缀
+        _key_repo = str(repo_key or "")
+        if _key_repo.startswith(f"{provider}:"):
+            _key_repo = _key_repo[len(provider) + 1:]
+        decision = global_bot_missing_deduper().note(f"{provider}:{_key_repo}")
+        if not decision.emit_full:
+            # 热路径（缺凭据仓被频繁解析）：折叠档不查来源——来源探测要读 meta/
+            # 平台行/种子文件，只有真要打完整告警时才值得付这份代价。
+            log.debug(
+                f"global bot token missing for provider={provider} (repo_key={repo_key}): "
+                f"窗口内第 {decision.folded} 次同类告警已折叠")
+            return
+        try:
+            source = _tokens.global_bot_token_source(provider)
+        except Exception as e:  # noqa: BLE001 - 归因失败不阻断解析，降级为 unknown
+            source = f"unknown({type(e).__name__})"
+        if decision.folded:
+            log.warning(
+                f"global bot token missing for provider={provider} (repo_key={repo_key}): "
+                f"上一窗口（{int(global_bot_missing_deduper().window_seconds)}s）内另有 "
+                f"{decision.folded} 次同类告警已折叠（来源={source}）")
+        # Issue #4351 复审：来源 `platform_row_undecryptable` 是「有配置却拿不到」，
+        # 处置动作与「没配」不同（重写 token vs. 首次配置），文案必须点明。
+        _hint = ""
+        if source == "platform_row_undecryptable":
+            _hint = ("（平台行 bot_token_enc 有密文但解密失败：加密密钥轮换/不一致，"
+                     "需经管理面重新写入 bot token）")
+        log.warning(
+            f"global bot token missing for provider={provider} "
+            f"(repo_key={repo_key}): 路径 A 仓库策略链将无可用凭据——"
+            f"来源链（平台行 bot_token_enc → meta global_bot_{provider}_token → "
+            f"种子文件）结论={source}{_hint}；修复入口：管理面 "
+            f"PUT /api/admin/repo-platforms/{provider}/bot（或写 meta "
+            f"global_bot_{provider}_token）"
+        )
 
     def _is_expired(self, repo_key: str) -> bool:
         status_key = self.provider.global_bot_status_meta_key()
@@ -579,13 +837,42 @@ def resolve_exec_token(repo_key: str) -> TokenResult:
     """模块级便捷入口（Issue #3713）：按 repo_key 造 provider → 统一执行凭据选择器。
 
     建树面（worker `repogit`）与换券面（mgmt 路由）都从这里取判定，避免再各写一遍。
-    provider 造不出来时返回空结果（stage 空 = 无法归因，交回上层原语义）。
+    provider 造不出来时**不再返回「空结果 = 无凭据」**（Issue #3923）：worker 进程
+    MANIFEST 不含 `src/api/contracts_wiring.py`，`vcs_provider` 端口永远绑不上，
+    任何 git 失败都会被上层误渲染成 `credential_not_configured`。这里显式区分：
+    - `PortNotBound` → attribution=unavailable（归因不可用，不是没有凭据）；
+    - 其它异常 → attribution=unattributed（归因没跑成，同样不是没有凭据）。
     """
+    if not repo_key:
+        return TokenResult(token="", level="", repo_key="",
+                           attribution=CREDENTIAL_ATTRIBUTION_UNATTRIBUTED,
+                           attribution_detail="empty repo_key")
     try:
-        return TokenResolver(_vcs_provider.create_provider_from_repo_key(repo_key)).resolve_exec_token(repo_key)
+        provider = _vcs_provider.create_provider_from_repo_key(repo_key)
+    except _PortNotBound as e:
+        log.warning(f"resolve_exec_token({repo_key}) unavailable: {e}")
+        return TokenResult(token="", level="", repo_key=repo_key,
+                           attribution=CREDENTIAL_ATTRIBUTION_UNAVAILABLE,
+                           attribution_detail=f"vcs_provider 端口未绑定（{e}）")
+    except Exception as e:  # noqa: BLE001 - 归因不可用不得打断任务
+        log.warning(f"resolve_exec_token({repo_key}) provider failed: {e}")
+        return TokenResult(token="", level="", repo_key=repo_key,
+                           attribution=CREDENTIAL_ATTRIBUTION_UNATTRIBUTED,
+                           attribution_detail=f"provider 构造失败（{e}）")
+    try:
+        return TokenResolver(provider).resolve_exec_token(repo_key)
     except Exception as e:
         log.warning(f"resolve_exec_token({repo_key}) failed: {e}")
-        return TokenResult(token="", level="", repo_key=repo_key or "")
+        return TokenResult(token="", level="", repo_key=repo_key,
+                           attribution=CREDENTIAL_ATTRIBUTION_UNATTRIBUTED,
+                           attribution_detail=f"选择器异常（{e}）")
+
+
+# Issue #3427（QA 复审 R1 修复）：带原因码的单点凭据解析器
+# resolve_credential_detailed / _probe_credential_token / CredentialResolution
+# 已整体迁到 src/domains/mgmt/auth/credential_resolver.py（解析器需要读
+# mgmt/insight 域内数据，kernel 不得 import domains）。调用方（repos host /
+# POST /api/issues / a2a）从 mgmt 域侧取解析器；本模块不再持有该职责。
 
 
 class TokenResolver:
@@ -671,11 +958,13 @@ class TokenResolver:
             if stage:
                 return TokenResult(token="", level=EXPLICIT_REPO_BOT_LEVEL,
                                    provider=self.provider, repo_key=repo_key,
-                                   config_level=EXPLICIT_REPO_BOT_LEVEL, stage=stage)
+                                   config_level=EXPLICIT_REPO_BOT_LEVEL, stage=stage,
+                                   attribution=CREDENTIAL_ATTRIBUTION_RESOLVED)
             if explicit_token:
                 return TokenResult(token=explicit_token, level=EXPLICIT_REPO_BOT_LEVEL,
                                    provider=self.provider, repo_key=repo_key,
-                                   config_level=EXPLICIT_REPO_BOT_LEVEL)
+                                   config_level=EXPLICIT_REPO_BOT_LEVEL,
+                                   attribution=CREDENTIAL_ATTRIBUTION_RESOLVED)
         for strategy in self.strategies:
             if strategy is head:
                 continue
@@ -684,8 +973,11 @@ class TokenResolver:
                 return TokenResult(token=token, level=strategy.level,
                                    provider=self.provider, repo_key=repo_key,
                                    expired=strategy._is_expired(repo_key),
-                                   config_level=strategy.level)
-        return TokenResult(token="", level="", provider=self.provider, repo_key=repo_key)
+                                   config_level=strategy.level,
+                                   attribution=CREDENTIAL_ATTRIBUTION_RESOLVED)
+        # 链跑完仍为空 = 确实没有可用凭据（这是「已完成归因」的结论，不是猜测）
+        return TokenResult(token="", level="", provider=self.provider, repo_key=repo_key,
+                           attribution=CREDENTIAL_ATTRIBUTION_NONE)
 
     def get_token(self, repo_key: str) -> str:
         """获取可用执行 token。含过期短路。返回空串=无可用 token。
@@ -1126,10 +1418,14 @@ def _post_comment_via_provider(provider: VCSProviderPort, repo_key: str,
 def credential_workflows_write(user_id: str, provider: str) -> "bool | None":
     """D105-18：凭据级 workflows 写能力（三态，gh-aw ADR-0002 显式声明制）。
 
-    返回：True=显式声明有写权限（push 不删 workflows）；False=显式声明受限
-    （删）；None=未声明（调用方回退平台名旧逻辑，保证存量零回归）。
-    高权限是凭据配置时显式声明、可审计的事实——不做运行时内省（平台不
-    暴露 token scope）。声明位置：凭据域 <p>_pat 配置的 workflows_write 键。
+    返回：True=声明有写权限（push 不删 workflows）；False=声明受限（删）；
+    None=未声明（调用方按未知态处理：不阻断、不删目录、不落键，见 #4301 决策 A）。
+    声明位置：凭据域 <p>_pat 配置的 workflows_write 键。写入源（Issue #4301，
+    PR#2135 复审 O-3 契约对齐）：① 用户显式声明（platform_tokens 对象形态）；
+    ② 绑定期预检——经典 PAT 解析 X-OAuth-Scopes 后自动落键，细粒度 PAT 无
+    该响应头不落键（未知）。本函数（push 消费方）运行时仍不做逐次内省、
+    只读落库值；经典 PAT 的 scope 头在绑定期已可探测（token_resolver 侧
+    不发网络请求）。
     """
     try:
         cfg = _tokens.get_credential(user_id, provider, kind="pat") or {}

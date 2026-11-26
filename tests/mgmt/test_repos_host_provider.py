@@ -125,8 +125,9 @@ def test_HT04_github_no_token_400_not_gitcode(monkeypatch):
     r = client.post("/api/repos/host?provider=github",
                     json={"full_name": "Jason7602/testhost"}, headers=_HEADERS_GH)
     assert r.status_code == 400
-    assert r.json()["detail"].get("error_code") == "TOKEN_NOT_BOUND"
-    assert "GitHub API Token 未配置或已过期" in r.json()["detail"]["message"]  # D85: 文案多平台化后的新口径
+    # Issue #3427：无凭据升级为分层错误码 TOKEN_MISSING（可行动文案指向显式绑定接口）
+    assert r.json()["detail"].get("error_code") == "TOKEN_MISSING"
+    assert "未检测到任何可用凭据" in r.json()["detail"]["message"]
     assert rec["gh"] == 0 and rec["gc"] == 0, "github 无 token 不得回退 gitcode"
 
 def test_HT05_gitcode_404_message(monkeypatch):
@@ -184,3 +185,80 @@ def _mock_user_tokens(mp, gh_tok, gc_tok):
         return gh_tok if provider == "github" else gc_tok
     mp.setattr("src.domains.mgmt.routes.repos.get_user_token_for", _f)
     mp.setattr("src.api.deps.get_user_token_for", _f)
+
+
+def test_add_managed_repo_preserves_existing_org_on_empty_update():
+    """仓库大厅重新托管不能清掉已有组织归属。"""
+    from src.domains.mgmt.user.db import add_managed_repo
+
+    key = "github:Jason7602/testhost-preserve"
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (key,))
+        db.commit()
+    try:
+        add_managed_repo(key, "Jason7602", "testhost-preserve", org_id="org-preserve")
+        add_managed_repo(key, "Jason7602", "testhost-preserve", org_id="")
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT COALESCE(org_id,'') FROM managed_repos WHERE repo_key=?",
+                (key,),
+            ).fetchone()
+        assert row[0] == "org-preserve"
+    finally:
+        with db_lock:
+            db.cursor().execute("DELETE FROM managed_repos WHERE repo_key=?", (key,))
+            db.commit()
+
+
+def test_host_repo_does_not_inherit_current_org_header(monkeypatch):
+    """仓库大厅托管只写未归属；请求头的当前组织不能自动变成仓库归属。"""
+    from src.domains.mgmt.user.org_db import add_org_member, create_org
+
+    rec = _records()
+    _patch_base(monkeypatch, rec)
+    _mock_user_tokens(monkeypatch, "gh_tok", "gc_tok")
+    from src.domains.mgmt.user import repo_manager as _rm
+
+    def _fake_gh_req(method, url, token, *a, **kw):
+        if method == "POST":
+            return {"id": 101}
+        if url.endswith("/user"):
+            return {"login": "Jason7602"}
+        return {
+            "full_name": "Jason7602/testhost",
+            "owner": {"login": "Jason7602"},
+            "permissions": {"admin": True},
+        }
+
+    monkeypatch.setattr(_rm, "_github_req", _fake_gh_req)
+    org = create_org(name="host-scope-org", slug="host-scope-org", owner_id=2)
+    assert org
+    try:
+        add_org_member(org["id"], 2, "owner")
+    except Exception:
+        pass
+    try:
+        r = client.post(
+            "/api/repos/host?provider=github",
+            json={"full_name": "Jason7602/testhost"},
+            headers={**_HEADERS_GH, "X-Org-ID": org["id"]},
+        )
+        assert r.status_code == 200, r.text
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT COALESCE(org_id,'') FROM managed_repos "
+                "WHERE repo_key='github:Jason7602/testhost'",
+            ).fetchone()
+        assert row and row[0] == "", "仓库大厅托管不得继承 X-Org-ID 组织上下文"
+        body = r.json()
+        assert body.get("org_id") == "" and body.get("org_attached") is False, \
+            "托管响应必须显式暴露未归属语义"
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM org_member WHERE org_id=?", (org["id"],))
+            c.execute("DELETE FROM organization WHERE id=?", (org["id"],))
+            c.execute(
+                "DELETE FROM managed_repos WHERE repo_key='github:Jason7602/testhost'")
+            db.commit()

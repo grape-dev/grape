@@ -17,8 +17,10 @@
 - 模型选择用 env AISHELL_DSH_MODEL 覆盖（原样 option value 字符串）；
   未设置时跳过 trial 默认值自动选第一个非 trial 路由，profile 已配好则不干预
 
-凭据/复用边界（同 hwcloud_acp 模式）：客户端类复制自 hwcloud_acp._ACPSimpleClient
-（仓库惯例：各引擎自持一份，适配各自协议差异），适配 aishell 的 content[] 输出块。
+凭据/复用边界（同 hwcloud_acp 模式）：客户端自 acp_client.py 单源 import
+（P0-1/A5 迁移，2026-11-13；此前经 hwcloud_acp 间接复用，「各引擎自持一份」
+的仓库惯例已废——复制路线在引入 acp_client 单源时终结），适配 aishell 的
+content[] 输出块。
 """
 from __future__ import annotations
 
@@ -33,14 +35,23 @@ from typing import Generator
 
 log = logging.getLogger(__name__)
 
-# 复用 hwcloud_acp 的通用件（请求客户端 / 超时 / 辅助函数）
+# 复用件分两层（P0-1/A5 单源化后）：
+# - 客户端基类直连单源 acp_client（机制层）；
+# - quirk 辅助函数（超时/_done_result/sessionId）仍复用 hwcloud_acp（语义同构）。
+from src.domains.runtime.agents.acp_client import _ACPSimpleClient  # noqa: E402
 from src.domains.runtime.agents.hwcloud_acp import (  # noqa: E402
-    _ACPSimpleClient,
     _done_result,
     _extract_session_id,
     _global_timeout_for,
     _normalize_update_type,
+)
+# Issue #4346：session/new 失败文案统一带稳定分类标记（服务端据此分流）。
+from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
+# Issue #3819 审查 Nit：直连 acp_tool_names，不再经 hwcloud_acp 转手 re-export。
+from src.domains.runtime.agents.acp_tool_names import (  # noqa: E402
+    UNKNOWN_TOOL,
     _tool_name_from_title,
+    resolve_tool_name,
 )
 
 # aishell 默认 trial 路由（无凭据必失败，见模块 docstring ①）
@@ -53,6 +64,11 @@ class AishellDshACPBackend:
     name = "aishell-dsh"
     binary = "aishell"
     prompt_via_stdin = False  # ACP 模式不用 stdin 传 prompt，用 JSON-RPC
+
+    # [P0a A3] 本机路径 ACP 能力钩子：executor.stream_agent 按 callable(acp_backend)
+    # 分派统一 _stream_acp（不再按引擎名）。本 backend 自身就是 ACP 后端 → 返回 self。
+    def acp_backend(self):
+        return self
 
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
         # ACP 模式不用 CLI 参数传 prompt；保留接口以兼容 AgentRuntime 契约
@@ -393,7 +409,7 @@ class AishellDshACPBackend:
                     "mcpServers": [],
                 }, timeout=100)
                 if err:
-                    error_events.append(f"session/new failed: {err}")
+                    error_events.append(_format_session_error("session/new", err))
                     yield ("done", _done_result(-1, "", session_id, error_events, ""))
                     return
                 new_session_id = _extract_session_id(result) or ""
@@ -764,18 +780,34 @@ class _AishellACPClient(_ACPSimpleClient):
             if text:
                 self.on_message("thinking", text)
         elif update_type_norm == "tool_call":
+            tool_call_id = update.get("toolCallId", "")
             title = update.get("title", "")
             name = update.get("name", "")
             raw_input = update.get("rawInput") or update.get("input") or {}
             tool_name = _tool_name_from_title(title) or name
             if tool_name:
-                self.on_message("tool_use", {"tool": tool_name, "input": raw_input})
+                # issue #3819：记住 toolCallId → 工具名，供后续 tool_call_update
+                #（失败/超时场景常只带 toolCallId + status）按 id 取名归因；
+                # 补齐此前缺失的 toolCallId 采集，tool_use 事件带 tool_call_id。
+                self._tool_name_cache.remember(tool_call_id, tool_name)
+                self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
+                                             "tool_call_id": tool_call_id})
         elif update_type_norm == "tool_call_update":
+            tool_call_id = update.get("toolCallId", "")
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
-            tool_name = _tool_name_from_title(title) or title
+            # issue #3819：取名优先级 缓存 → title 解析 → title 原文 → unknown，
+            # 空名恒回落 unknown（与 #976 口径一致），杜绝 "Tool  failed" 双空格。
+            tool_name = resolve_tool_name(self._tool_name_cache.lookup(tool_call_id), title)
             if status in ("completed", "failed"):
-                self.on_message("tool_finish", f"Tool {tool_name} {status}")
+                # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
+                if tool_name != UNKNOWN_TOOL:
+                    self._tool_name_cache.remember(tool_call_id, tool_name)
+                self.on_message("tool_finish", {
+                    "text": f"Tool {tool_name} {status}",
+                    "tool": tool_name,
+                    "tool_call_id": tool_call_id,
+                })
                 output_text = _extract_tool_output(update)
                 if output_text:
                     self.on_message("tool_result", output_text)

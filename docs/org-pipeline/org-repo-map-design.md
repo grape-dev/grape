@@ -1,6 +1,8 @@
 # 组织仓库地图 + 功能自动路由 设计方案
 
 > 状态：**全自动 MVP 已实现**（2026-11-18）：仓库地图分析、组织仓库镜像、`targets=[]` 时服务端按地图自动召回并下派；低置信度不再转人工。
+> 展示层修订（2026-11-24）：人类可读摘要固定按「核心功能 → 核心职责 → 其他能力」组织；
+> 接口、依赖、文件路径只保留为机器召回/审计字段，不再出现在摘要正文与 UI 能力卡中。
 > 代码基线：`arch-weekly-11-chenyan`（本地 HEAD `47bdc55ed`）
 > 目标：回答「能不能做、怎么做、改动多大、风险在哪」，可直接用于评审和排期。
 > 关联代码：`src/domains/mgmt/org_dispatch.py`、`src/domains/mgmt/org_context_repo.py`、
@@ -403,7 +405,7 @@ order-service
 | 组织与成员 | `organization` / `org_member`，`src/domains/mgmt/user/org_db.py` | 组织归属、角色鉴权 |
 | 组织关联仓库 | `managed_repos.org_id`、`is_org_repo`；`list_org_repos()` / `bind_managed_repo_to_org()` | 关联仓库清单、绑定/解绑事件 |
 | 组织仓库与组织场景 | `organization.org_repo_key/org_scene_id`；`org_provision.py`；`pipeline_config.create_org_scene()` | 组织中枢仓库、组织流水线 |
-| 组织流水线 | `configs/pipelines.json` 的 `org` 场景：`org_intake → org_dispatch → org_aggregate` | 下派入口 |
+| 组织流水线 | `configs/pipelines.json` 的 `org` 场景：`org_vod → org_intake → org_dispatch → org_aggregate` | 下派入口 |
 | 组织需求 | 组织仓库里的真实 Issue；`issues_center` / `event_pipeline` | 评论、状态、任务中心、审计 |
 | 跨仓下派 | `org_dispatch.create_dispatch()`；`org_dispatch_target`；`_create_child_issue()` | 建子 Issue、绑场景、触发目标流水线 |
 | 目标场景解析 | `org_dispatch._resolve_target_scene()` | 显式场景 → 仓库默认场景 → 唯一可用场景 |
@@ -1210,7 +1212,7 @@ description = item.get("task_brief") or dispatch_description
 现有组织流水线：
 
 ```text
-org_intake → org_dispatch → (等待子任务终态) → org_aggregate
+org_vod → org_intake → org_dispatch → (等待子任务终态) → org_aggregate
 ```
 
 新增分支：

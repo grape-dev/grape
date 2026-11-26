@@ -26,11 +26,15 @@ def _schema_name(path: Path, name: str) -> dict:
 @pytest.mark.parametrize("copy_path", CONTRACT_COPIES, ids=lambda p: p.name)
 @pytest.mark.parametrize(
     "model_name",
-    ["ChangeEmailBody", "ChangeEmailSendCodeBody"],
+    ["ChangeEmailBody", "ChangeEmailSendCodeBody",
+     "BindRepoBody", "BindReposBatchBody", "RepoBranchBody"],
 )
 def test_request_schema_matches_implementation(copy_path, model_name):
-    from src.domains.mgmt.routes import grape_auth as routes
+    from src.domains.mgmt.routes import grape_auth as auth_routes
+    from src.domains.mgmt.routes import org_repos
 
+    routes = org_repos if model_name in (
+        "BindRepoBody", "BindReposBatchBody", "RepoBranchBody") else auth_routes
     model = getattr(routes, model_name)
     impl = model.model_json_schema()
     contract = _schema_name(copy_path, model_name)

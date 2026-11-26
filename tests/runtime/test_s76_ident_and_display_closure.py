@@ -55,6 +55,7 @@ _IDENT_FILES = [
     "src/domains/runtime/routes/webhook.py",
     "src/domains/mgmt/routes/autopilot.py",
     "src/domains/runtime/routes/tasks.py",
+    "src/domains/runtime/engine/pipeline_reconcile.py",  # Issue #4328 推进循环崩溃点
     "src/domains/runtime/routes/issues.py",
     "src/domains/runtime/routes/chat.py",  # _iss 类
 ]

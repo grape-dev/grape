@@ -121,22 +121,30 @@ def set_dispatch_inflight(count: int) -> None:
 
 
 def observe_pipeline_advance(stats: dict | None = None) -> None:
-    """记录一轮流水线确定性推进（advanced/scanned/skipped 与轮次结果）。"""
+    """记录一轮流水线确定性推进（advanced/scanned/skipped/errored 与轮次结果）。"""
     if _PIPELINE_ITEMS is None or _PIPELINE_RUNS is None:
         return
     stats = stats or {}
-    for key in ("advanced", "scanned", "skipped"):
+
+    def _num(key: str) -> int:
         try:
-            value = int(stats.get(key) or 0)
+            return int(stats.get(key) or 0)
         except (TypeError, ValueError):
-            value = 0
+            return 0
+
+    # Issue #4328（PR #2149 复审 Optional）：errored 与被隔离的异常同口径进指标，
+    # 否则按任务隔离的失败只存在于日志面，告警无法量化。
+    for key in ("advanced", "scanned", "skipped", "errored"):
+        value = _num(key)
         if value:
             _PIPELINE_ITEMS.labels(result=key).inc(value)
     if stats.get("busy"):
         result = "busy"
-    elif int(stats.get("advanced") or 0) > 0:
+    elif _num("advanced") > 0:
         result = "advanced"
-    elif int(stats.get("scanned") or 0) > 0:
+    elif _num("errored") > 0:
+        result = "errored"
+    elif _num("scanned") > 0:
         result = "idle"
     else:
         result = "empty"

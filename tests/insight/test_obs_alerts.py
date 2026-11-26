@@ -121,23 +121,34 @@ def test_seed_rules_idempotent_and_levels():
     rules = _rules_by_name()
     assert set(rules) >= {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "all_runtimes_offline", "db_pool_usage", "db_aborted_connects",
-                          "http_error_rate_5xx",
+                          # Issue #3847：5xx 拆分为 warning 0.5% / critical 2%
+                          "http_error_rate_5xx_warning", "http_error_rate_5xx_critical",
                           # P1-3：数据缺失 + 突变
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
                           # Issue #463 P3：表体积
                           "agent_tasks_rows_high", "agent_tasks_size_high",
                           # Issue #516 M3：超时失败聚合告警
                           "task_timeout",
-                          # Issue #1938：事件回报丢失补偿（用户面可见，仓库维度计数）
-                          "cascade_compensation"}
-    assert len(al.list_rules()) == 14, "种子规则应为 14 条（9 指标 + 2 缺失 + 1 突变 + 2 表体积）"
+                          # Issue #3822：模型配置故障（用户面 24h 升级）
+                          "task_model_config_alert",
+                          # Issue #3750：webhook 验签拒绝速率（用户面可见，仓库维度计数）
+                          "webhook_token_mismatch_rate",
+                          # Issue #4374：节点根分区水位（平台面，90%/95% 两级）
+                          "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"}
+    assert len(al.list_rules()) == 19, \
+        "种子规则应为 19 条（16 条既有 + 2 条节点磁盘水位 + 1 条凭据拒绝速率）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
-                          "task_timeout", "cascade_compensation"}
-    for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx",
-                 "all_runtimes_offline"):
+                          "task_timeout", "task_model_config_alert",
+                          "webhook_token_mismatch_rate"}
+    for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
+                 "http_error_rate_5xx_critical", "all_runtimes_offline",
+                 "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):
         assert rules[name]["level"] == "platform"
+    assert float(rules["http_error_rate_5xx_warning"]["threshold"]) == 0.005
+    assert float(rules["http_error_rate_5xx_critical"]["threshold"]) == 0.02
+    assert rules["http_error_rate_5xx_critical"]["severity"] == "critical"
     # 来源可追溯到 deploy/alerts.yml
     assert rules["task_stuck"]["seed_source"] == "GrapeTaskStuck"
     # P1-3：kind 与默认开关

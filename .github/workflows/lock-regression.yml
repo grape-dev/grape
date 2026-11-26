@@ -1,0 +1,38 @@
+name: lock-regression
+
+# Issue #3927 门禁：任务级锁/事件终态保护锁/终态拆写/慢锁观测的并发回归用例。
+# 背景：锁改造属高危并发变更，PR 审查（工作流-受控执行 Required）指出回归只靠
+# 人工执行、后续改动可绕过门禁直接回归线上——本 job 把并发回归用例拉进 CI，
+# 任何 PR 都必须通过后才能合入。
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  lock-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GITCODE_API_TOKEN: test_token
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+      - name: Lock & concurrency regression (issue #3927, #3963, #4023)
+        # Issue #3963（复审 Required）：本单新增的租约排队/瞬态分类并发用例
+        # （test_issue_3963_repo_dispatch_lease.py，含同仓 5 并发 0 busy、busy
+        # 不消耗 attempt、direct 派发共用租约预算等 AC）此前未接任何 CI job——
+        # 锁原语回归只跑 #3927 两文件，而本单改的正是锁原语与同仓并发，必须进同一门禁。
+        # Issue #4023（复审 Required）：基线失败可见性用例
+        # （test_issue_4023_baseline_failure_visibility.py，含 Task failed 日志
+        # 七要素、截断标记、结构化落库、3 次触发/2 次不触发打点、key 归一）
+        # 同口径接入本 job，避免失败可见性回归静默复发。
+        # Issue #3773（复审 Required）：state.db 清理锁回退/保护集/forced 轮、v2 心跳
+        # 落库与 /metrics 采样链路此前只靠人工执行，现纳入同一运行时可靠性门禁。
+        run: python -m pytest tests/runtime/test_3927_lock_scope.py tests/kernel/test_owner_db.py tests/runtime/test_issue_3963_repo_dispatch_lease.py tests/runtime/test_issue_4023_baseline_failure_visibility.py tests/runtime/test_issue_3773_state_db_maintenance.py tests/runtime/test_issue_3773_acp_metrics.py -v

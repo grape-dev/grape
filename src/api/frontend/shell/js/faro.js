@@ -6,9 +6,17 @@
  */
 (function () {
   'use strict';
+  // 服务端未配 GRAPE_FARO_UPSTREAM 时页面注入 __FARO_ENABLED__=false（脚本通常整块不发，
+  // 但浏览器缓存了旧 HTML 时仍需此闸）→ 不上报，避免 /faro/collect 恒定 503 噪音
+  if (window.__FARO_ENABLED__ === false) { return; }
   var SDK = window.GrafanaFaroWebSdk;
   if (!SDK) { console.warn('[faro] SDK not loaded, telemetry disabled'); return; }
   var TRACING = window.GrafanaFaroWebTracing;
+
+  // Issue #3743：上报端点单一常量收口（唯一事实来源，禁止散落字面量）。
+  // 取值 = 后端无前缀路由 /faro/collect；线上旧产物按 /api/faro/collect 上报的
+  // 由后端同一 handler 双前缀兼容（src/api/spa.py faro_collect_proxy）。
+  var FARO_COLLECT_URL = '/faro/collect';
 
   var ver = (window.GRAPE_VERSION || (document.documentElement.getAttribute('data-version')) || 'dev');
   // 环境标识：优先读服务端注入的 <meta name="grape-env">，否则仅按回环地址判 local，
@@ -31,7 +39,7 @@
   }
 
   SDK.initializeFaro({
-    url: '/faro/collect',
+    url: FARO_COLLECT_URL,
     app: {
       name: 'grape-web',
       version: ver,

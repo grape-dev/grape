@@ -30,6 +30,14 @@ os.environ["DEVOPS_WORKSPACE_DIR"] = os.path.join(ROOT, "data", "test_workspaces
 # UAF → SIGSEGV。测试直接同步调 lg.ingest() 的用例（test_obs_logs 全部）不依赖
 # 该线程——OBS_LOG_DB=0 后 install_master_logging no-op，线程不启动，断言零影响。
 os.environ["OBS_LOG_DB"] = "0"
+# Issue #3750 同族：webhook 拒绝台账（grape_t_obs_webhook_rejects）的后台 writer 线程与上面的
+# obs-log-writer 是同一失效形态——daemon 线程在测试进程里跨「换库 fixture close/重绑连接」
+# 落库会在 sqlite C 层撞 UAF。测试统一走 sync 模式（同一 `_write_rows` SQL 出口同步落库，
+# 断言零影响、行为等价），生产默认仍是有界队列 + 后台线程。
+os.environ["OBS_WEBHOOK_REJECTS"] = "sync"
+# Issue #3751 同族：runtime 凭据拒绝台账（grape_t_obs_runtime_credential_rejects）共用同一种写线程，
+# 同一失效形态 → 测试同样走 sync 模式（同一 `write_rows` SQL 出口同步落库，行为等价）。
+os.environ["OBS_RUNTIME_CRED_REJECTS"] = "sync"
 
 # S106（孤儿 inode 根因修复）：删除残留测试库必须发生在"任何模块建立 db 连接之前"。
 # 旧实现把删除放在 session fixture（_ensure_test_db）里——pytest 先收集/导入测试
@@ -289,3 +297,101 @@ def redispatch_mem_db(monkeypatch):
     monkeypatch.setattr(svc, "db_lock", _lock, raising=False)
     yield test_db
     test_db.close()
+
+
+# ===== 插件市场测试 fixtures（#1079/#1084 移植自 weekly conftest）=====
+from src.domains.mgmt.plugin_market.schema import PLATFORM_ENGINES as _PLUGIN_SIX_ENGINES  # noqa: E402
+from src.domains.mgmt.plugin_market.validator import ProbeResult  # noqa: E402
+
+
+def build_cli_manifest():
+    """最小合法 plugin.json 清单工厂（cli 适配器 + exec 白名单）；每次调用返回新 dict。"""
+    return {
+        "name": "demo-weather-cli",
+        "version": "1.0.0",
+        "adapters": [
+            {
+                "id": "default",
+                "transport": "cli",
+                "command": "demo-weather",
+                "compat": {"engines": list(_PLUGIN_SIX_ENGINES)},
+            }
+        ],
+        "commands": [
+            {
+                "name": "weather.query",
+                "adapters": ["default"],
+                "params": [{"name": "city", "type": "string", "required": True}],
+            }
+        ],
+        "permissions": {"exec": ["demo-weather"]},
+    }
+
+
+@pytest.fixture
+def cli_manifest_factory():
+    """最小合法清单工厂 fixture（可重复调用，每次生成独立 dict 供用例改写）。"""
+    return build_cli_manifest
+
+
+def _probe_stub(status, evidence="stub"):
+    def _prober(command, adapter):
+        return ProbeResult(status=status, evidence=evidence)
+    return _prober
+
+
+@pytest.fixture
+def probe_ok():
+    """探测成功桩（check_commands prober seam）。"""
+    return _probe_stub("ok")
+
+
+@pytest.fixture
+def probe_auth_required():
+    """401 分层桩：命令存在仅缺凭据。"""
+    return _probe_stub("auth_required", evidence="HTTP 401")
+
+
+@pytest.fixture
+def probe_invalid():
+    """探测失败桩（404/连接失败）。"""
+    return _probe_stub("invalid")
+
+
+@pytest.fixture(autouse=False)
+def plugin_market_stubs(request, cli_manifest_factory, probe_ok, probe_auth_required, probe_invalid):
+    """把共享工厂/桩绑定为用例实例属性，供插件市场测试文件以 self._* 引用。"""
+    inst = request.instance
+    if inst is not None:
+        inst._manifest_factory = cli_manifest_factory
+        inst._probe_ok = probe_ok
+        inst._probe_auth_required = probe_auth_required
+        inst._probe_invalid = probe_invalid
+
+
+@pytest.fixture(autouse=True)
+def _reset_repo_bot_token_cache():
+    """RepoBotToken 的进程级解析缓存/日志限频状态在用例之间必须清空。
+
+    Issue #3740：`token_resolver` 为消除同一请求内的重复解析引入了
+    `(repo_key, field)` 短 TTL 缓存（默认 60s）；legacy 回落日志的
+    「每 `(repo, field)` 每小时 1 条 WARNING」限频状态（Issue #3897）同为进程级。
+    测试用例大量使用固定 repo_key + 逐用例清库的写法，缓存/限频不让位就会读到
+    「上一个用例已删除的行」或吞掉本用例的 WARNING——表现为假绿/假红随机漂移。
+    与 `_reset_gsb_lb_state` 同口径：进程级 memo 由用例边界统一复位。
+    """
+    try:
+        from src.kernel.token_resolver import _fallback_warn_at, invalidate_repo_bot_token_cache
+
+        invalidate_repo_bot_token_cache()
+        _fallback_warn_at.clear()
+    except Exception:  # noqa: BLE001 - 实现未就位/指标未初始化时不阻塞用例
+        pass
+    yield
+    try:
+        from src.kernel.token_resolver import _fallback_warn_at, invalidate_repo_bot_token_cache
+
+        invalidate_repo_bot_token_cache()
+        _fallback_warn_at.clear()
+    except Exception:  # noqa: BLE001
+        pass

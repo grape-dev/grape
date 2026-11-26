@@ -29,11 +29,17 @@ from src.api.contract_versioning import CONTRACT_VERSION
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from src.kernel.config import log
+    # Issue #4458 A 组：启动记录（boot_id 与 kernel ports bound 行配对）；
+    # 信号钩子由入口 main() 安装，这里只兜底 lifespan / atexit 路径。
+    from src.kernel.service_lifecycle import emit_exit, mark_service
+    mark_service("event")
 
     # 启动自检：连错库就拒绝启动 —— 带着错库对外返回 200 时，症状是
     # 「凭据全 401、引擎全失联」，现场只能翻 /proc 才看得出来。
-    from src.kernel.db_registry import assert_role_database
+    from src.kernel.db_registry import assert_role_database, warn_domain_table_residency
     assert_role_database("event")
+    # Issue #3732：域表 ↔ DSN 归属抽样自检（错配只告警不阻断，单库 no-op）
+    warn_domain_table_residency("event")
 
     # kernel 端口绑定：GSB 注册/心跳经 pipeline 端口调契约域原语，未绑定会抛
     # PortNotBound（现象：GSB register failed: service=xxx err=PortNotBound）。
@@ -57,6 +63,8 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    # Issue #4458 A 组：先登记退出记录，再停后台任务（记录里带最后请求/最后持锁）。
+    emit_exit("lifespan_shutdown")
     if _gsb is not None:
         await _gsb.shutdown()
     await server_tasks.stop_event_tasks(app, _event_h)

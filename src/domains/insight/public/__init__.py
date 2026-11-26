@@ -195,6 +195,21 @@ def exec_any(name: str, params: tuple = ()) -> int:
 
 # ---------- 仓库凭据（grape_t_repo_credentials 归 insight：唯一权威读写口）----------
 
+def _invalidate_token_resolve_cache(repo_key: str) -> None:
+    """Issue #3740：rc 写路径失效 kernel 的 RepoBotToken 解析缓存。
+
+    `token_resolver` 为消除同请求重复解析引入了 `(repo_key, field)` 短 TTL 缓存
+    （≤60s）。没有这一步，轮换/回填写入后同进程解析仍要等一个 TTL 窗口才可见；
+    失效范围仅本进程（跨进程受 TTL 约束，spec 已接受）。缓存失效失败绝不影响写入。
+    """
+    try:
+        from src.kernel.token_resolver import invalidate_repo_bot_token_cache
+
+        invalidate_repo_bot_token_cache(repo_key)
+    except Exception as e:  # noqa: BLE001 - kernel 未就位/缓存空时不阻断写路径
+        log.debug(f"insight: repo bot token cache invalidate skipped {repo_key}: {e}")
+
+
 def repo_credential_value(repo_key: str, cred_type: str) -> str:
     """读单条凭据值（未解密，调用方自行 decrypt）；无行返回空串。"""
     row = read_one_any("repo_cred_value", (repo_key, cred_type))
@@ -228,16 +243,21 @@ def upsert_repo_credential_value(repo_key: str, cred_type: str, value: str,
     with _any_tx() as c:
         cur = c.execute(_any_sql("repo_cred_update"), (value, updated_at, repo_key, cred_type))
         if int(getattr(cur, "rowcount", 0) or 0) > 0:
-            return {"action": "updated", "id": 0}
-        try:
-            new_id = uuid7_str()
-            c.execute(_any_sql("repo_cred_insert"),
-                      (new_id, repo_key, cred_type, value, updated_at))
-            return {"action": "inserted", "id": new_id}
-        except Exception:
-            # 并发插入撞唯一约束 → retry UPDATE（与原实现同语义）
-            c.execute(_any_sql("repo_cred_update"), (value, updated_at, repo_key, cred_type))
-            return {"action": "updated_after_conflict", "id": 0}
+            result = {"action": "updated", "id": 0}
+        else:
+            try:
+                new_id = uuid7_str()
+                c.execute(_any_sql("repo_cred_insert"),
+                          (new_id, repo_key, cred_type, value, updated_at))
+                result = {"action": "inserted", "id": new_id}
+            except Exception:
+                # 并发插入撞唯一约束 → retry UPDATE（与原实现同语义）
+                c.execute(_any_sql("repo_cred_update"), (value, updated_at, repo_key, cred_type))
+                result = {"action": "updated_after_conflict", "id": 0}
+    # Issue #3740：写入生效后失效解析缓存（轮换/回填同进程即时可见）。
+    # 放在事务提交之后，避免回滚时把缓存清成已回滚值。
+    _invalidate_token_resolve_cache(repo_key)
+    return result
 
 
 def delete_repo_credential_value(repo_key: str, cred_type: str) -> int:
@@ -280,6 +300,8 @@ def upsert_repo_credentials(repo_key: str, items: list[tuple[str, str]],
                 c.execute(_any_sql("repo_cred_update"),
                           (value, updated_at, repo_key, cred_type))
                 out.append({"action": "updated_after_conflict", "id": 0})
+    # Issue #3740：多行写入生效后失效解析缓存（bot + webhook 同事务换发一次清）。
+    _invalidate_token_resolve_cache(repo_key)
     return out
 
 
@@ -292,7 +314,10 @@ def list_repo_credential_rows(repo_key: str = "") -> list[tuple]:
 
 def clear_repo_credential_value(repo_key: str, updated_at: str, cred_type: str = "bot") -> int:
     """把指定类型凭据置空（默认 bot；返回影响行数）。"""
-    return exec_any("repo_cred_clear", (updated_at, repo_key, cred_type))
+    affected = exec_any("repo_cred_clear", (updated_at, repo_key, cred_type))
+    # Issue #3740：清空即「无凭据」，解析缓存必须跟着失效（否则仍返回已被清除的值）。
+    _invalidate_token_resolve_cache(repo_key)
+    return affected
 
 
 def any_repo_credential(repo_keys: list[str]) -> bool:
@@ -574,6 +599,24 @@ def record_task_failed(task_id: str, source: str, runtime_id: int,
     return _impl(task_id, source, runtime_id, failure_reason)
 
 
+def record_repo_dispatch_lease_wait(repo_key: str, seconds: float) -> None:
+    """Issue #3963：repo-dispatch 租约等待耗时直方图埋点（repo 维度）。"""
+    from src.domains.insight.observability import record_repo_dispatch_lease_wait as _impl
+    return _impl(repo_key, seconds)
+
+
+def record_repo_dispatch_busy(repo_key: str) -> None:
+    """Issue #3963：repo-dispatch 租约等待预算耗尽（busy）计数埋点。"""
+    from src.domains.insight.observability import record_repo_dispatch_busy as _impl
+    return _impl(repo_key)
+
+
+def record_no_progress_scan_failure() -> None:
+    """no_progress 扫描失败计数（runtime scheduler → insight Prometheus 指标）。"""
+    from src.domains.insight.observability import record_no_progress_scan_failure as _impl
+    return _impl()
+
+
 def record_llm_usage(provider: str, model: str, input_tokens: int, output_tokens: int,
                      cache_tokens: int = 0) -> None:
     """Prometheus 侧 LLM token 埋点（与用量台账同源）。"""
@@ -622,7 +665,9 @@ def new_run_id(prefix: str) -> str:
 
 __all__ += ["redact_issue_text", "normalize_tokens", "pipeline_trace_id",
             "record_task_enqueued", "record_task_dispatched", "record_task_terminal",
-            "record_task_failed", "record_llm_usage", "record_usage",
+            "record_task_failed", "record_no_progress_scan_failure",
+            "record_llm_usage", "record_usage",
+            "record_repo_dispatch_lease_wait", "record_repo_dispatch_busy",
             "task_model_summary", "master_usage_for_task", "master_run", "new_run_id"]
 
 
@@ -693,6 +738,12 @@ def metric_series(metrics, dim_keys, start, end, resolution: str = "minute") -> 
     """业务指标时间序列（按桶聚合）。"""
     from src.domains.insight.observability import metric_rollup as _impl
     return _impl.series(list(metrics or []), list(dim_keys or []), start, end, resolution)
+
+
+def metric_rollup_status() -> dict:
+    """rollup 读侧状态（available + 末端桶滞后分钟），供路由显式下发（Issue #4336）。"""
+    from src.domains.insight.observability import metric_rollup as _impl
+    return _impl.rollup_status()
 
 
 def metric_resolutions() -> list:
@@ -776,9 +827,67 @@ def resolve_error_messages(errors: list, lang: str = "zh") -> list:
     return _impl(errors, lang)
 
 
+def token_fingerprint(value: Any) -> str:
+    """webhook 验签 token 指纹（`sha256:<12>`；空值 → `absent`）——#3897/#3750 唯一实现。"""
+    from src.domains.insight.observability.webhook_rejects import token_fingerprint as _impl
+    return _impl(value)
+
+
+def reject_reason(token: Any) -> str:
+    """webhook 验签拒绝原因（`absent`=没带 token / `mismatch`=带了但不匹配）——日志与落库共用。"""
+    from src.domains.insight.observability.webhook_rejects import reject_reason as _impl
+    return _impl(token)
+
+
+def record_webhook_reject(repo_key: str, provider: str = "", event: str = "", ip: str = "",
+                          token: str = "", expected: str = "") -> bool:
+    """记录一次 webhook 验签拒绝（#3750）：有界队列落 `grape_t_obs_webhook_rejects` + 计数器自增。
+
+    幂等键由调用方流量天然保证（每次 403 一条事实）；任何异常都不上抛，绝不改变 403 返回。
+    """
+    from src.domains.insight.observability.webhook_rejects import record_reject as _impl
+    return _impl(repo_key=repo_key, provider=provider, event=event, ip=ip,
+                 token=token, expected=expected)
+
+
+def record_runtime_credential_reject(token: str = "", ip: str = "", method: str = "",
+                                     path: str = "", reason: str = "not_found",
+                                     credential_id: int = 0, credential_status: str = "") -> bool:
+    """记录一次 runtime 凭据拒绝（#3751）：有界队列落 `grape_t_obs_runtime_credential_rejects` + 计数器。
+
+    指纹由 insight 侧统一计算（`sha256:<12>`），调用方只传原始 token——避免日志口径与
+    落库口径各算一套。任何异常都不上抛，绝不改变 401 返回。
+    """
+    from src.domains.insight.observability.runtime_credential_rejects import record_reject as _impl
+    return _impl(token=token, ip=ip, method=method, path=path, reason=reason,
+                 credential_id=credential_id, credential_status=credential_status)
+
+
+def accept_runtime_credential_log_sample(token_fp: str, ip: str = "") -> bool:
+    """#3751：同一 (指纹, IP) 维度的 WARNING 是否需要输出（每窗口最多 1 条，防日志放大）。"""
+    from src.domains.insight.observability.runtime_credential_rejects import accept_log_sample as _impl
+    return _impl(token_fp=token_fp, ip=ip)
+
+
+def clean_runtime_credential_ip(ip: str = "") -> str:
+    """#3751：来源 IP 归一（截断到 `MAX_IP_LEN`）——日志、采样键、台账三处共用同一口径。"""
+    from src.domains.insight.observability.runtime_credential_rejects import clean_ip as _impl
+    return _impl(ip)
+
+
+def clean_runtime_credential_path(path: str = "") -> str:
+    """#3751：被拒路径归一（剥 query/片段并截断），日志与台账共用。"""
+    from src.domains.insight.observability.runtime_credential_rejects import clean_path as _impl
+    return _impl(path)
+
+
 __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "alert_aggregate_modes", "obs_loop_snapshot", "obs_silent_targets",
             "unified_events", "metric_series", "metric_resolutions", "all_metrics",
+            "metric_rollup_status",
             "metric_global_dim", "list_slo_summaries", "slo_detail", "create_slo",
             "update_slo", "get_slo", "ingest_logs", "prometheus_registry", "emit_event",
-            "resolve_error_messages"]
+            "resolve_error_messages", "token_fingerprint", "reject_reason",
+            "record_webhook_reject", "record_runtime_credential_reject",
+            "accept_runtime_credential_log_sample", "clean_runtime_credential_ip",
+            "clean_runtime_credential_path"]

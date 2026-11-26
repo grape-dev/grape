@@ -25,12 +25,45 @@ from collections import OrderedDict
 
 from src.api.pipeline_constants import PAUSED_ISSUE_STATUSES
 from src.kernel.config import log
+from src.domains.runtime.engine.takeover_window import (
+    HOLD_RUNNING_GUIDANCE,
+    HOLD_RUNNING_REASON,
+    WINDOW_PASSED_REASON,
+)
 
 TERMINAL_ISSUE_LABELS = ("needs-human",)
 TERMINAL_PR_MARKER = "needs-human-terminal"
 CONFLICT_SCOPE_INTERSECT = "intersect"
 MANUAL_ISSUE_STATUS = PAUSED_ISSUE_STATUSES[0]
 TERMINAL_SKIP_REASON = "needs_human_terminal"
+
+
+def window_passed_response(agent_name: str, *, event_status: str = "",
+                           window_seconds: int = 0, detail: str = "") -> dict:
+    """Issue #4360：节点已终态时的「窗口已过」终态响应（客户端不再重试）。"""
+    return {
+        "status": "skipped",
+        "skipped": WINDOW_PASSED_REASON,
+        "reason": f"{WINDOW_PASSED_REASON}:{detail or event_status or 'node terminal'}",
+        "agent": agent_name,
+        "window_seconds": int(window_seconds or 0),
+        "event_status": str(event_status or ""),
+        "retriable": False,
+    }
+
+
+def hold_running_response(agent_name: str, *, placeholder_task_id: str = "",
+                          window_seconds: int = 0) -> dict:
+    """Issue #4360：节点已有接管任务运行中时的 hold 引导响应。"""
+    return {
+        "status": "held",
+        "reason": HOLD_RUNNING_REASON,
+        "agent": agent_name,
+        "placeholder_task_id": str(placeholder_task_id or ""),
+        "window_seconds": int(window_seconds or 0),
+        "guidance": HOLD_RUNNING_GUIDANCE,
+        "retriable": False,
+    }
 
 _CACHE_TTL_SECONDS = int(os.environ.get("A2A_TERMINAL_GUARD_TTL", "60"))
 # 单次 VCS 请求超时（秒）：由上面总预算推导 —— 一次 miss 最多 4 次请求
@@ -141,6 +174,8 @@ def extract_carrier_pr_numbers(*texts) -> list[int]:
             try:
                 num = int(m.group(1))
             except (TypeError, ValueError):
+                # 坏条目跳过不炸列表（同 issue_vcs_index 解析族），留 debug 痕迹可定位脏数据。
+                log.debug(f"a2a-terminal-guard: carrier PR number parse skipped: {m.group(0)!r}")
                 continue
             if num > 0 and num not in out:
                 out.append(num)
@@ -277,6 +312,40 @@ def _effective_carrier_pr(repo_key: str, issue_number, explicit_pr: int = 0) -> 
     return 0
 
 
+def _open_issue(repo_key: str, issue_number, timeout: float):
+    """token→create_client→get_issue 单一实现（终态门禁 / watchdog 标签读取共用）。
+
+    跨域取 token 统一走 ``src.domains.mgmt.public``。返回 ``(client, issue, num)``；
+    token 缺失或读取失败返回 ``(None, None, 0)``。
+    """
+    try:
+        from src.domains.mgmt.public import get_repo_token_with_refresh
+        token = get_repo_token_with_refresh(repo_key) or ""
+    except Exception as e:
+        log.debug(f"A2A terminal guard: repo token resolve failed ({e})")
+        return None, None, 0
+    if not token:
+        return None, None, 0
+    try:
+        from src.domains.runtime.vcs.api_client import create_client, _native_issue_number
+        client = create_client(repo_key, token)
+        num = _native_issue_number(str(issue_number).lstrip("#"))
+        issue = client.get_issue(num, timeout=timeout)
+    except Exception as e:
+        log.warning(f"A2A terminal guard: VCS read failed repo={repo_key} "
+                    f"issue={issue_number}: {e}")
+        return None, None, 0
+    if not isinstance(issue, dict) or issue.get("error"):
+        return None, None, 0
+    return client, issue, num
+
+
+def fetch_issue_for_guard(repo_key: str, issue_number, timeout: float = 10.0) -> dict | None:
+    """best-effort 读取 Issue 原生对象（供 watchdog 标签校验复用，避免重复实现）。"""
+    _client, issue, _num = _open_issue(repo_key, issue_number, timeout)
+    return issue
+
+
 def _fetch_vcs_state(repo_key: str, issue_number, explicit_pr: int = 0) -> dict:
     """读取 Issue 标签 / 载体 PR 评论（best-effort；失败返回 available=False）。
 
@@ -284,24 +353,10 @@ def _fetch_vcs_state(repo_key: str, issue_number, explicit_pr: int = 0) -> dict:
     入参 explicit，meta 载体评论被读取却不参与判定（复审硬违规：假阴性）。
     标签读取与评论读取解耦：评论读取失败不得丢弃已命中的权威 ``needs-human`` 标签。
     """
-    try:
-        from src.domains.mgmt.user.db import get_repo_token_with_refresh
-        token = get_repo_token_with_refresh(repo_key) or ""
-    except Exception as e:
-        log.debug(f"A2A terminal guard: repo token resolve failed ({e})")
-        token = ""
-    if not token:
-        return {"available": False}
     deadline = time.monotonic() + _FETCH_BUDGET_SECONDS
-    try:
-        from src.domains.runtime.vcs.api_client import create_client, _native_issue_number
-        client = create_client(repo_key, token)
-        num = _native_issue_number(str(issue_number).lstrip("#"))
-        issue = client.get_issue(num, timeout=_remaining_timeout(deadline))
-    except Exception as e:
-        log.warning(f"A2A terminal guard: VCS read failed repo={repo_key} issue={issue_number}: {e}")
-        return {"available": False}
-    if not isinstance(issue, dict) or issue.get("error"):
+    client, issue, num = _open_issue(
+        repo_key, issue_number, _remaining_timeout(deadline))
+    if issue is None:
         return {"available": False}
     labels = issue.get("labels")
     texts = [issue.get("title") or "", issue.get("body") or ""]
@@ -405,7 +460,8 @@ def _record_skip(repo_key: str, issue_number, target_agent: str, state: dict) ->
 
 
 def guard_terminal_dispatch(repo_key: str, issue_number, target_agent: str,
-                            evt_payload: dict | None = None) -> dict:
+                            evt_payload: dict | None = None,
+                            exclude_seq: int = 0) -> dict:
     """派发 coding 前的终态短路。
 
     返回 ``{}`` = 放行；否则返回终态判定结果（含 ``reason``/``detail``），调用方
@@ -424,6 +480,28 @@ def guard_terminal_dispatch(repo_key: str, issue_number, target_agent: str,
             break
     state = resolve_terminal_state(repo_key, issue_number, explicit_pr)
     if not state or not state.get("terminal"):
+        # Issue #4334：needs-human 之外，再回读目标 Issue 的流水线终态
+        # （completed / qa-passed）与 external-block 标记；并对 watchdog
+        # 自动重派做频次上限与 context 非空保护。判定异常一律放行。
+        try:
+            from src.api.watchdog_redispatch_guard import guard_watchdog_redispatch
+            redo = guard_watchdog_redispatch(
+                repo_key, issue_number, target_agent, payload,
+                labels=(state or {}).get("labels") or (), exclude_seq=exclude_seq)
+        except Exception as exc:
+            log.warning(f"A2A #4334: watchdog redispatch guard failed: {exc}")
+            redo = {}
+        if redo:
+            out = dict(state or {})
+            out.update(redo)
+            out.setdefault("triggers", [redo.get("reason") or ""])
+            out.setdefault("carrier_pr", 0)
+            out.setdefault("folded", False)
+            out.setdefault("conflict_scope", "")
+            out.setdefault("manual_status", "")
+            out.setdefault("manual_applied", False)
+            out.setdefault("manual_required", False)
+            return out
         return {}
     reason = TERMINAL_SKIP_REASON
     if state.get("intersect"):

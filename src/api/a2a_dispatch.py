@@ -199,12 +199,125 @@ async def _on_handoff_dispatch(event):
         )
 
 
+def _takeover_binding(repo_key: str, issue_number, agent_name: str) -> tuple[list, list]:
+    """解析场景节点绑定与命中本机的 direct 引擎列表（无绑定返回空列表对）。"""
+    from src.api.session_store import get_issue_scene
+    from src.api.pipeline_config import get_node_by_tag
+    _scene_id, _scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
+    _node = get_node_by_tag(_scene_id or "default", agent_name,
+                            repo_key=repo_key, user_id=_scene_uid)
+    _node_engine_ids = (_node or {}).get("engine_runtime_ids") or []
+    if not _node_engine_ids:
+        return [], []
+    from src.domains.runtime.engine.local_claimer import _local_direct_engine_ids
+    return _node_engine_ids, _local_direct_engine_ids()
+
+
+def _maybe_pre_dispatch_hold(repo_key: str, seq: int, agent_name: str, evt: dict,
+                             issue_number, skill_name: str, skill_id: int,
+                             skill_path: str, backend: str, allow_queue,
+                             force: bool = False, reissue: bool = False) -> dict | None:
+    """Issue #4360：本地定向节点的派发前 hold 窗口。
+
+    仅显式 allow_queue（请求体或环境开关）时生效；默认返回 None，走原派发路径。
+    ``force``/``reissue`` 属人工处置，直接跳过 hold（与终态/重放守卫的放行口径一致）。
+    命中时返回 held / hold_running / window_passed 结构化响应；需要新建占位
+    task 时由本函数调用 `_enqueue_pipeline_task(takeover_placeholder=True)`。
+    """
+    try:
+        from src.domains.runtime.engine.takeover_window import (
+            HOLD_RUNNING_REASON, WINDOW_PASSED_REASON,
+            allow_queue_enabled, hold_response, pre_dispatch_plan,
+        )
+        if force or reissue:
+            return None
+        if not allow_queue_enabled(allow_queue):
+            return None
+        if not repo_key or not seq or not issue_number:
+            return None
+        _node_engine_ids, _local_ids = _takeover_binding(repo_key, issue_number, agent_name)
+        if not _node_engine_ids:
+            return None
+        plan = pre_dispatch_plan(
+            repo_key, seq, f"#{issue_number}", agent_name,
+            _node_engine_ids, _local_ids, allow_queue=True)
+        action = str((plan or {}).get("action") or "")
+        if action == "already_held":
+            _record_takeover(repo_key, issue_number, agent_name,
+                             "already_held", plan)
+            return dict(plan, status="held", seq=int(seq or 0),
+                        allow_queue=True)
+        if action == HOLD_RUNNING_REASON:
+            from src.api.a2a_terminal_guard import hold_running_response
+            _record_takeover(repo_key, issue_number, agent_name,
+                             HOLD_RUNNING_REASON, plan)
+            _resp = hold_running_response(
+                agent_name,
+                placeholder_task_id=plan.get("placeholder_task_id") or "",
+                window_seconds=plan.get("window_seconds") or 0)
+            _resp["seq"] = int(seq or 0)
+            return _resp
+        if action == WINDOW_PASSED_REASON:
+            from src.api.a2a_terminal_guard import window_passed_response
+            _record_takeover(repo_key, issue_number, agent_name,
+                             WINDOW_PASSED_REASON, plan)
+            _resp = window_passed_response(
+                agent_name, event_status=plan.get("event_status") or "",
+                window_seconds=plan.get("window_seconds") or 0,
+                detail=plan.get("reason") or "")
+            _resp["seq"] = int(seq or 0)
+            return _resp
+        if action == "needs_hold":
+            from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
+            import json as _json
+            _rid = int(plan.get("runtime_id") or 0)
+            if not _rid:
+                return None
+            _tid = _enqueue_pipeline_task(
+                repo_key, seq, agent_name, backend or "", skill_name, evt,
+                skill_id, skill_path or "", _rid,
+                f"#{issue_number}" if issue_number else "",
+                takeover_placeholder=True,
+                placeholder_engine_ids=_json.dumps([_rid]),
+            )
+            if not _tid:
+                log.warning(f"A2A #4360: hold placeholder creation failed seq={seq} "
+                            f"agent={agent_name}, fallback to normal dispatch")
+                return None
+            result = hold_response(
+                repo_key, seq, f"#{issue_number}", agent_name, _tid, _rid,
+                window_seconds=plan.get("window_seconds") or 0,
+                notice="pre-dispatch hold created for local bound engine takeover")
+            _record_takeover(repo_key, issue_number, agent_name, "held", result)
+            log.info(f"A2A #4360: pre-dispatch hold seq={seq} agent={agent_name} "
+                     f"task={_tid} runtime={_rid} window={result.get('window_seconds')}s")
+            return result
+        return None
+    except Exception as _he:
+        log.warning(f"A2A #4360: pre-dispatch hold check failed seq={seq}: {_he}")
+        return None
+
+
+def _record_takeover(repo_key: str, issue_number, agent_name: str,
+                     reason: str, plan: dict) -> None:
+    try:
+        from src.api.a2a_dispatch_guard import record_takeover_window
+        _detail = (f"target={agent_name} seq={plan.get('event_seq') or ''} "
+                   f"active_key={plan.get('active_key') or ''} "
+                   f"placeholder={plan.get('placeholder_task_id') or ''} "
+                   f"window={plan.get('window_seconds') or 0}s")
+        record_takeover_window(repo_key, issue_number, agent_name, reason, detail=_detail)
+    except Exception as _ae:
+        log.warning(f"A2A #4360: record takeover window failed: {_ae}")
+
+
 def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                      skill_name: str = "", skill_id: int = 0, skill_path: str = "",
                      runtime_id: int = 0, backend: str = "", issue_number="",
                      repository: str = "", ref_seq: int = 0,
                      reissue: bool = False, force: bool = False,
-                     guard_state: dict | None = None) -> dict:
+                     guard_state: dict | None = None,
+                     allow_queue=None) -> dict:
     """派发已创建的 A2A 事件（plugin 事件总线优先，legacy 派发兜底）。
 
     Issue #1667：从 webhook.a2a_endpoint 抽出，供正常 A2A 与排队 drain 复用。
@@ -250,7 +363,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             try:
                 from src.api.a2a_terminal_guard import guard_terminal_dispatch
                 _terminal = guard_terminal_dispatch(
-                    repo_key, issue_number, agent_name, _evt_payload)
+                    repo_key, issue_number, agent_name, _evt_payload,
+                    exclude_seq=seq)
             except Exception as _te:
                 # 判定数据源/依赖异常一律放行（与 guard 内部保守放行同口径）。
                 log.warning(f"A2A #2816: terminal guard failed seq={seq}: {_te}")
@@ -306,6 +420,18 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "skipped": TERMINAL_EVENT_REPLAY_REASON,
                     "reason": f"{TERMINAL_EVENT_REPLAY_REASON}:{_replay.get('seq', seq)}",
                     "original_event": _replay}
+    if allow_queue is None:
+        # 请求级三态：显式 false 优先于 env=1；未传保持 None 交给 env（claimer 闸门）。
+        from src.domains.runtime.engine.takeover_window import request_allow_queue
+        allow_queue = request_allow_queue(None, evt)
+        if allow_queue is None:
+            allow_queue = request_allow_queue(None, _evt_payload)
+    _hold = _maybe_pre_dispatch_hold(
+        repo_key, seq, agent_name, evt, issue_number, skill_name,
+        skill_id, skill_path, backend, allow_queue,
+        force=bool(force), reissue=bool(_manual_replay))
+    if _hold is not None:
+        return _hold
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT, EXEC_MODE_REMOTE
@@ -400,6 +526,38 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     except Exception as _dir_e:
         log.warning(f"A2A: resolve engine_config directive failed: {_dir_e}")
         _directive = None
+    # Issue #3790 复审 R1'：场景池门禁在 pick_engine 之前单点解析一次——direct / remote /
+    # None 早退三条分支同样需要 `pool_engine_source`（scene_missing），否则未登记场景
+    # 在这些链路上仍无法区分「场景未注册」与「引擎离线」。定向派发不读场景池，跳过门禁。
+    _a2a_pool_sel = ""
+    _a2a_pool_eids = ""
+    _a2a_pool_src = ""
+    _a2a_gate_mode = None
+    _a2a_gate_fail = ""
+    if not (_directive and _directive.get("hit")):
+        try:
+            from src.domains.runtime.pipeline.event_pipeline import _scene_pool_gate
+            _gm_a2a, _gp_a2a, _gf_a2a = _scene_pool_gate(
+                _a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
+            _a2a_gate_mode = _gm_a2a
+            if _gm_a2a == "selector":
+                _a2a_pool_sel = _gp_a2a["pool_selector"]
+            elif _gm_a2a == "pool":
+                _a2a_pool_eids = _gp_a2a["pool_engine_ids"]
+                _a2a_pool_src = _gp_a2a.get("pool_engine_source", "") or ""
+            elif _gf_a2a:
+                _a2a_gate_fail = _gf_a2a
+        except Exception as _gate_e:
+            log.warning(f"A2A: scene pool gate failed (fail-open): {_gate_e}")
+        # Issue #3790 复审 Optional：A2A evt 无 scene_id 键，事件 payload 回填必须显式
+        # 用已解析的 Issue 场景，避免事件中心缺 scene_id 维度。
+        try:
+            from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
+            if _a2a_pool_src == POOL_SOURCE_SCENE_MISSING:
+                from src.domains.runtime.pipeline.event_pipeline import _land_scene_missing_payload
+                _land_scene_missing_payload(seq, repo_key, _a2a_scene, agent_name)
+        except Exception as _land_e:
+            log.warning(f"A2A: land scene_missing payload failed seq={seq}: {_land_e}")
     if _directive and _directive.get("hit"):
         engine_id = _directive["runtime_id"]
         log.info(f"A2A (directed): engine_config.runtime_id={engine_id} "
@@ -412,9 +570,19 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         log.info(f"A2A: no available engine for repo={repo_key} agent={agent_name}, seq={seq}, skip")
         # Issue #418：早退统一走 _fail_event，回写 result/exit_code/completed_at
         # （原裸 update_event_status 落库无诊断字段，排障需倒查日志）
+        _fail_reason = (f"A2A 派发失败：无可用引擎（pick_engine=None，agent={agent_name}，"
+                        f"repo={repository}）")
+        # Issue #3790 复审 R1'：None 早退也要带原因码（场景未注册 vs 引擎离线）
+        try:
+            from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
+            if _a2a_pool_src == POOL_SOURCE_SCENE_MISSING:
+                from src.domains.runtime.pipeline.event_pipeline import _scene_missing_failure_reason
+                _fail_reason = _scene_missing_failure_reason(_a2a_scene, agent_name, repo_key)
+        except Exception:
+            pass
         try:
             from src.domains.runtime.pipeline.event_pipeline import _fail_event
-            _fail_event(seq, f"A2A 派发失败：无可用引擎（pick_engine=None，agent={agent_name}，repo={repository}）")
+            _fail_event(seq, _fail_reason)
         except Exception:
             pass
         # a2a-input-validation-fix：派发失败必须如实告知调用方（原先返回 status=ok seq=0，
@@ -426,7 +594,27 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     if engine_id == 0 and _is_plugin() and get_execution_mode() != EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
         _be = backend or "opencode"
-        _pool_eids = get_scene_pool_engine_ids(_a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
+        # [#1208 A2A selector 修复 2026-11-12] 兜底广播分支三分叉 gate（同 run_pipeline 口径）
+        # Issue #3790：门禁在 pick_engine 之前已单点解析（复用其结果），避免「先单独取池、
+        # 再 gate 二次解析」导致来源被丢弃 + 告警重复计数一次。
+        _pool_sel_a2a = _a2a_pool_sel
+        _pool_src_a2a = _a2a_pool_src
+        _pool_eids = _a2a_pool_eids
+        if _a2a_gate_mode not in ("selector", "pool"):
+            if _a2a_gate_fail:
+                log.warning(f"A2A: scene={_a2a_scene} agent={agent_name} selector zero-hit, "
+                            f"skip enqueue (Issue #1208): {_a2a_gate_fail}")
+                try:
+                    from src.api.event_pipeline import _fail_event
+                    _fail_event(seq, _a2a_gate_fail)
+                except Exception:
+                    from src.api.event_store import update_event_status
+                    update_event_status(seq, "failed")
+                return {"status": "failed", "seq": seq, "agent": agent_name, "error": _a2a_gate_fail}
+        if _a2a_gate_mode not in ("selector", "pool"):
+            # 门禁异常 fail-open：回落既有池解析（无来源标记），广播语义不变
+            _pool_eids = get_scene_pool_engine_ids(
+                _a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
         if _pool_eids is None:
             # Issue #259 方案A：场景派发失败 → 不入队，事件置 failed 并明确提示
             # Issue #541：报错区分「场景仓内不存在 / 未绑定引擎 / 引擎全部离线」
@@ -451,27 +639,6 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             except Exception:
                 pass
             return {"status": "failed", "seq": seq, "agent": agent_name, "error": _err541}
-        # [#1208 A2A selector 修复 2026-11-12] 兜底广播分支补三分叉 gate（同 run_pipeline 口径）
-        _pool_sel_a2a = ""
-        try:
-            from src.domains.runtime.pipeline.event_pipeline import _scene_pool_gate
-            _gm_a2a, _gp_a2a, _gf_a2a = _scene_pool_gate(
-                _a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
-            if _gm_a2a == "selector":
-                _pool_sel_a2a = _gp_a2a["pool_selector"]
-                _pool_eids = ""
-            elif _gf_a2a:
-                log.warning(f"A2A: scene={_a2a_scene} agent={agent_name} selector zero-hit, "
-                            f"skip enqueue (Issue #1208): {_gf_a2a}")
-                try:
-                    from src.api.event_pipeline import _fail_event
-                    _fail_event(seq, _gf_a2a)
-                except Exception:
-                    from src.api.event_store import update_event_status
-                    update_event_status(seq, "failed")
-                return {"status": "failed", "seq": seq, "agent": agent_name, "error": _gf_a2a}
-        except Exception as _gate_e:
-            log.warning(f"A2A: selector gate failed (fail-open): {_gate_e}")
         _enq_args = (
             repo_key, seq, agent_name, _be, skill_name or agent_name, evt,
             skill_id, skill_path or "", engine_id,
@@ -481,7 +648,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             _bcast_task_id = _enqueue_pipeline_task(
                 *_enq_args,
                 pool_engine_ids=_pool_eids, user_id=_a2a_scene_uid,
-                pool_selector=_pool_sel_a2a,
+                pool_selector=_pool_sel_a2a, pool_engine_source=_pool_src_a2a,
+                scene_id=_a2a_scene,
             )
         except TypeError as _te:
             # 混合版本滚动升级：a2a_dispatch 已带 pool_selector，但进程内 event_pipeline
@@ -534,12 +702,20 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             return {"status": "ok", "seq": 0, "agent": agent_name}
     kind = runtime_execution_kind(engine_id)
     if kind == EXEC_MODE_DIRECT:
-        from src.domains.runtime.pipeline.event_pipeline import start_direct_agent, _create_direct_task, _execute_agent
+        from src.domains.runtime.pipeline.event_pipeline import _create_direct_task
+        from src.domains.runtime.engine.direct_executor import start_direct_agent, _execute_agent
         _issue_id = f"#{issue_number}" if issue_number else ""
         evt["_skill_id"] = skill_id
+        # Issue #3790 复审 R1'：direct 分支不走 _enqueue_pipeline_task，来源需显式落任务行
+        # （定向派发以 directed 收口，定向不读场景池）。
+        from src.domains.runtime.engine.engine_select import POOL_SOURCE_DIRECTED
+        _direct_src = (POOL_SOURCE_DIRECTED
+                       if (_directive and _directive.get("hit"))
+                       else _a2a_pool_src)
         _a2a_task_id = _create_direct_task(repo_key, seq, agent_name, _be,
                             skill_name or agent_name, skill_path or "",
-                            engine_id, evt, _issue_id, skill_id=skill_id)
+                            engine_id, evt, _issue_id, skill_id=skill_id,
+                            pool_engine_source=_direct_src)
         # Issue #3201：守门命中时 _create_direct_task 返回空串——不得继续 start_direct_agent
         # （task_id="" 会让 _execute_agent_inner 无 task 行照常 build prompt / 跑 agent，
         # 与本地接管双写 worktree），按 skipped 如实返回，交给 drain 视作「已跳过」而非失败。
@@ -558,7 +734,9 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                                skill_name or agent_name, evt,
                                skill_id, skill_path, engine_id,
                                f"#{issue_number}" if issue_number else "",
-                               user_id=_a2a_scene_uid)
+                               user_id=_a2a_scene_uid,
+                               pool_engine_source=_a2a_pool_src,
+                               scene_id=_a2a_scene)
         # Issue #3201：接管守门命中时入队返回空串 → 按 skipped 返回；drain 视 skipped 为
         # 已跳过（seq 非空、非 failed），不会误走 _fail_event 把事件改成 failed。
         if not _remote_task_id:
@@ -568,6 +746,203 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "reason": "already_taken_over"}
         log.info(f"A2A: enqueued task for {agent_name}, seq={seq}, engine={engine_id}, mode={kind}")
     return {"status": "ok", "seq": seq, "agent": agent_name}
+
+
+# ===== Issue #4345：A2A 派发基址候选解析 / 派发结果分类（单一来源）=====
+#
+# 人工「重派」与 takeover finish 共用同一套候选解析语义：
+#   显式 task_a2a_api_url > 网关 /a2a 前缀 > RUNTIME_SERVER_URL 回退。
+# 前两者可信任、不探测；回退命中时先 ``/api/health`` + ``POST /api/a2a`` 双重
+# 校验，失败则在同机候选集内重选，仍无可用候选返回 ``verified=False`` —— 调用方
+# 必须短路，不得再把请求 POST 到未验证基址（Issue #3910/#4345 共同根因）。
+#
+# 底层探测原语仍留在 ``takeover``（唯一实现，已被既有回归用例覆盖）；本模块只做
+# 「编排 + 结果分类」，通过模块属性动态取用，避免第二份探活实现再次漂移。
+
+class A2ADispatchError(Exception):
+    """A2A 派发失败：携带可映射到本端 HTTP 回执的结构化字段。"""
+
+    kind = "dispatch_error"
+
+    def __init__(self, message: str = "", *, base_url: str = "", source: str = "",
+                 upstream_status: int = 0, reason: str = "", detail: str = "",
+                 hint: str = "", candidates: list | None = None):
+        super().__init__(message or reason or "A2A dispatch failed")
+        self.base_url = (base_url or "").rstrip("/")
+        self.source = source or ""
+        self.upstream_status = int(upstream_status or 0)
+        self.reason = reason or message or ""
+        self.detail = detail or ""
+        self.hint = hint or ""
+        self.candidates = list(candidates or [])
+
+    def as_detail(self, code: int = 0) -> dict:
+        """HTTP 回执 detail：candidate_base_url/source/upstream_status/reason 必带。"""
+        out = {
+            "code": int(code or 0) or None,
+            "message": str(self)[:300],
+            "candidate_base_url": self.base_url,
+            "source": self.source,
+            "upstream_status": self.upstream_status,
+            "reason": self.reason,
+            "kind": self.kind,
+        }
+        if self.detail:
+            out["upstream_body"] = self.detail[:500]
+        if self.hint:
+            out["hint"] = self.hint
+        if self.candidates:
+            out["candidates"] = self.candidates
+        return out
+
+
+class A2AUpstreamError(A2ADispatchError):
+    """上游有响应但状态码非 2xx（4xx/5xx/3xx）。"""
+
+    kind = "upstream"
+
+
+class A2ATransportError(A2ADispatchError):
+    """连接/超时/DNS 等传输层异常（无上游状态码）。"""
+
+    kind = "transport"
+
+
+class A2AUnavailable(A2ADispatchError):
+    """候选基址不可用或无法解析（未发出派发请求）。"""
+
+    kind = "unavailable"
+
+
+def _takeover():
+    """动态取 takeover 模块，保证既有 monkeypatch（tests 直接改模块属性）生效。"""
+    from src.domains.runtime.engine import takeover
+    return takeover
+
+
+def _norm(base: str) -> str:
+    return (base or "").strip().rstrip("/")
+
+
+def resolve_a2a_dispatch_target(runtime_id: int = 0,
+                                exclude: set[str] | None = None) -> dict:
+    """解析 A2A 派发目标（候选探测 + 可达性校验）。
+
+    返回 ``{"base", "source", "verified", "candidates", "candidate_base_url", "reason"}``：
+    - ``verified=True``：基址来自可信任来源，或 health + ``POST /api/a2a`` 双重校验通过；
+    - ``verified=False``：回退基址探测失败且无其它可用候选 —— 调用方必须短路，
+      禁止把业务请求 POST 到该基址（否则上游 4xx 会被误包装成本端 5xx）。
+    """
+    from src.kernel.prompt_builder import (A2A_TRUSTED_BASE_SOURCES,
+                                           resolve_a2a_base_with_source)
+    tk = _takeover()
+    excluded = {_norm(b) for b in (exclude or set()) if _norm(b)}
+    base, source = "", ""
+    candidates: list[dict] = []
+    reason = ""
+    try:
+        base, source = resolve_a2a_base_with_source(int(runtime_id or 0))
+        base = _norm(base)
+        if base:
+            candidates.append({"base_url": base, "source": source or "",
+                               "ok": None, "detail": "resolved"})
+        if base and base not in excluded and source in A2A_TRUSTED_BASE_SOURCES:
+            return {"base": base, "source": source, "verified": True,
+                    "candidates": [{"base_url": base, "source": source,
+                                    "ok": True, "detail": "trusted source"}],
+                    "candidate_base_url": base, "reason": "trusted source"}
+        if int(runtime_id or 0) > 0:
+            rt_base = tk._a2a_internal_base(int(runtime_id or 0), exclude=set(excluded))
+            cached = _norm(getattr(tk, "_A2A_DISPATCH_BASE_CACHE", ""))
+            verified = bool(rt_base) and _norm(rt_base) == cached and bool(cached)
+            return {"base": rt_base, "source": source or "", "verified": verified,
+                    "candidates": candidates,
+                    "candidate_base_url": base or rt_base,
+                    "reason": "remote base verified" if verified
+                    else "remote base unverified (best-effort)"}
+        cached = _norm(getattr(tk, "_A2A_DISPATCH_BASE_CACHE", ""))
+        if cached and cached not in excluded:
+            return {"base": cached, "source": source or "", "verified": True,
+                    "candidates": candidates, "candidate_base_url": base or cached,
+                    "reason": "cached verified base"}
+        if base and base not in excluded:
+            ok, detail = tk._probe_dispatchable(base)
+            reason = detail
+            if ok:
+                setattr(tk, "_A2A_DISPATCH_BASE_CACHE", base)
+                return {"base": base, "source": source or "", "verified": True,
+                        "candidates": [{"base_url": base, "source": source or "",
+                                        "ok": True, "detail": detail}],
+                        "candidate_base_url": base, "reason": detail}
+            log.warning(f"takeover: skip a2a dispatch candidate {base} "
+                        f"(source={source}; {detail})")
+            candidates = [{"base_url": base, "source": source or "",
+                           "ok": False, "detail": detail}]
+            excluded.add(base)
+        local = tk._a2a_internal_base(0, exclude=set(excluded))
+        cached_after = _norm(getattr(tk, "_A2A_DISPATCH_BASE_CACHE", ""))
+        verified = bool(local) and _norm(local) == cached_after and bool(cached_after)
+        known = {c.get("base_url") for c in candidates}
+        if local and local not in known:
+            candidates.append({"base_url": local, "source": "local_candidate",
+                               "ok": verified,
+                               "detail": "probed" if verified else reason})
+        return {"base": local, "source": source or "", "verified": verified,
+                "candidates": candidates, "candidate_base_url": base or local,
+                "reason": reason or ("no dispatchable a2a candidate"
+                                     if not verified else "probed")}
+    except Exception as e:  # noqa: BLE001 — 解析失败不得阻断调用方兜底
+        log.debug(f"a2a_dispatch: resolve dispatch target skipped: {e}")
+        reason = f"resolve failed: {e}"
+    fallback = tk._a2a_internal_base(int(runtime_id or 0), exclude=set(excluded))
+    return {"base": fallback, "source": source or "", "verified": False,
+            "candidates": candidates, "candidate_base_url": base or fallback,
+            "reason": reason or "resolve failed"}
+
+
+def dispatch_a2a(base_url: str, body: dict, headers: dict | None = None,
+                 timeout: float = 30.0) -> dict:
+    """向 A2A 端点 POST 一个派发请求，并把失败分类为上游/传输两类异常。
+
+    上游有状态码时抛 ``A2AUpstreamError``（``upstream_status`` 可逐档透传）；
+    连接/超时等无状态码异常抛 ``A2ATransportError``。成功返回解析后的 JSON dict。
+    """
+    import httpx
+    base = _norm(base_url)
+    if not base:
+        raise A2AUnavailable("A2A base_url unresolved",
+                             reason="A2A base_url unresolved", base_url="")
+    url = f"{base}/api/a2a"
+    try:
+        r = httpx.post(url, json=body, headers=headers or {}, timeout=timeout)
+    except (httpx.HTTPError, OSError) as e:
+        raise A2ATransportError(f"A2A 传输异常（{base}）：{e}", base_url=base,
+                                reason=f"传输层异常：{type(e).__name__}: {e}") from e
+    status = int(getattr(r, "status_code", 0) or 0)
+    text = str(getattr(r, "text", "") or "")[:500]
+    if status >= 300:
+        raise A2AUpstreamError(f"A2A 上游返回 HTTP {status}", base_url=base,
+                               upstream_status=status,
+                               reason=f"上游返回 HTTP {status}", detail=text)
+    try:
+        data = r.json()
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {"raw": data}
+
+
+def classify_dispatch_http_status(exc: A2ADispatchError) -> int:
+    """派发异常 → 本端 HTTP 状态码。
+
+    上游 4xx（含基址不可用）→ 422（重派通道不可用，前端可提示指定 --base-url）；
+    上游 5xx / 传输异常 → 502（本端 5xx，原因标注传输层）。
+    入口幂等/接管/自循环闸的 409 不在本函数处理（由路由自身维护）。
+    """
+    if isinstance(exc, A2AUpstreamError) and 400 <= exc.upstream_status < 500:
+        return 422
+    if isinstance(exc, A2AUnavailable):
+        return 422
+    return 502
 
 
 # ===== Issue #2251: 组织下派终态 → 幂等触发 org_aggregate =====

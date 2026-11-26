@@ -1,0 +1,509 @@
+name: lint
+
+# Issue #4158 门禁接入 CI（PR #2077 复审 Optional）：
+# 去重门禁此前只挂在本地 `make lint` / `scripts/check-all.sh` 上，现有 workflow
+# （inbox-mysql / windows-smoke / lock-regression）都不执行 lint——「验收项：接入 CI」
+# 因此名不副实：合入后任何人重新引入顶层同名 def（后者覆盖前者、通知静默退回旧实现）
+# 或新增 F811 重定义都不会变红。
+# 本 job 执行 `make lint`（import 自检 + F821 棘轮 + 顶层同名定义门禁 + F811 棘轮 +
+# 异步阻塞棘轮），并跑本单的回归套件，保证 PR 描述的计数在 CI 里可复算。
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+      - name: make lint (import / F821 / duplicate-defs / F811 / async-blocking)
+        run: make lint
+      - name: Organization frontend source-level regression (tests/js)
+        # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
+        # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
+        run: |
+          node tests/js/test_org_dispatch_ui_guards.js
+          node tests/js/test_org_repo_branch_picker.js
+          node tests/js/test_org_scope_repo_dropdown.js
+      - name: Notify fan-out regression (issue #4158, #3510, #2419)
+        # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
+        # 必须实际跑通，避免只靠 AST 复核声称「不回归」。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4158_notify_shadowing.py \
+                            tests/runtime/im/test_im_notify_fanout.py \
+                            tests/runtime/test_issue_3510_im_uuid_notify.py \
+                            tests/api/test_runtime_public_lib.py
+      - name: Repo identity single-source regression (issue #4087)
+        # PR #2186 复审 Optional：新回归文件未挂 CI，合入后「身份单点解析 + 出站硬校验 +
+        # 404 熔断归因」只靠人工 pytest。本步把 #4087 用例与 #1660 派生口径一起纳入门禁。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4087_repo_identity.py \
+                            tests/runtime/test_issue_1660_repo_env_derivation.py
+      - name: Worker OOM / outbox / launcher regression (issue #4203)
+        # PR #2092 复审 Required：34 例新增测试此前只在本地跑过，未接入任何 CI 白名单，
+        # 合入后指标/告警/outbox/预 bind 回归无门禁（改动静默破坏不可见）。
+        # 进程内存指标（v2/v1/混合层级回退）、部署配置（两条 worker 启动路径）、
+        # launcher 预 bind、消息 outbox 落盘失败语义四族。
+        run: |
+          python -m pytest -q tests/insight/test_process_memory_metrics.py \
+                            tests/deploy/test_issue_4203_deploy_config.py \
+                            tests/scripts/test_issue_4203_start_worker.py \
+                            tests/runtime/test_issue_4203_msg_outbox.py
+      - name: Faro disconnect + global handler regression (issue #4248)
+        # Issue #4248：客户端中断 → 499、全局兜底日志带异常类名、handler 单一来源。
+        # 纳入 CI 才能让 PR 描述的用例计数可复算（新用例不能只跑在本地）。
+        run: |
+          python -m pytest -q tests/insight/test_issue_4248_faro_client_disconnect.py \
+                            tests/api/test_issue_4248_api_error_classname.py
+      - name: Faro dual-prefix route + observability regression (issue #3743)
+        # PR #2201 复审 Required：双前缀契约测试此前只在本地跑，CI 无入口；
+        # 且观测面（访问日志分级 / 2xx 透传）必须与路由同口径。纳入本 job 后
+        # 「POST /api/faro/collect 不 405」与双前缀等价性可在 PR 上直接复算。
+        run: |
+          python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
+                            tests/insight/test_pr1077_observability_endpoints.py \
+                            tests/api/test_frontend_cache_version_ratchet.py
+      - name: Autopilot no-progress stall regression (issue #3741)
+        # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
+        # 合入后「指纹判据 / 重派耗尽收口 / poll 超时终止 / 反向残留 sweep」四族静默回归不可见。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3741_no_progress_stall.py \
+                            tests/runtime/test_issue_2793_no_progress.py \
+                            tests/runtime/test_issue_3772_no_progress_scan.py
+      - name: Worktree build failure regression (issue #3923)
+        # Issue #3923 复审：建树失败必须阻断（凭据归因不可用时透传 git 原文），
+        # 这条不变量此前只在本机跑，CI 里无覆盖。纳入本 job 后 PR 上可直接复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3923_worktree_head_and_attribution.py \
+                            tests/runtime/test_repogit.py
+      - name: Issue ident grouping (provider + full ident) regression (issue #4341)
+        # Issue #4341 QA 审查（Required）：新增 tests/runtime/test_issue_4341_ident_grouping.py
+        # 与受影套件此前未接入任何 CI workflow，PR 的「新用例全绿 / 零新增失败」无法在 CI
+        # 复算；本步骤把新套件（含 tasks/current、build_issue_context 随迁用例）与可复算的
+        # 受影套件纳入门禁。
+        # 受影响但未纳入的套件（本基线既有红，与 #4341 归组键无关，单独跟踪）：
+        #   - test_issue_859_event_output_logs / test_issue_events_api：/events `output`
+        #     未内联（_attach_event_payloads 无调用点，#859 回归）；
+        #   - test_issue_1938_cascade_compensation：同 #859 输出内联面；
+        #   - test_issue_2050_structured_handoff_stall：patrol FakeDb 与现查询列不匹配（基线项）；
+        #   - test_perf_mys_payload_index_cache：旧库伪行缺 result/completed_at/repo_key 列；
+        #   - test_3055_issue_ident_hardening：service.py:4355/4362 int()/isdigit 基线红。
+        # 上述套件变绿后再补入本步骤，避免门禁常红掩盖真实回退。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4341_ident_grouping.py \
+                            tests/runtime/test_issue_252_entity_type.py \
+                            tests/runtime/test_issue_3891_pipeline_shared_resolution.py \
+                            tests/runtime/test_issue_539_pipeline_review_status.py \
+                            tests/runtime/test_issue_667_detail_fallback.py \
+                            tests/runtime/test_event_structured.py \
+                            tests/runtime/test_3865_runtime_domain_reads.py
+      - name: Trace relay client disconnect regression (issue #4000)
+        # PR #2206 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
+        # 合入后「入口 ClientDisconnect→204 / 断连打点且不转发 / 正常上报零回归」三条
+        # 不变量静默回归不可见（与 #4203/#4248/#3741 同一复审判据）。
+        # 与相邻 relay（#3699/#3749）及 #4248 全局处理器用例同组，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4000_trace_relay_client_disconnect.py \
+                            tests/runtime/test_issue_3699_trace_relay_noise.py \
+                            tests/runtime/test_issue_3749_trace_relay_observability.py \
+                            tests/runtime/test_issue_3749_trace_relay_deploy_config.py \
+                            tests/insight/test_issue_4248_faro_client_disconnect.py \
+                            tests/api/test_issue_4248_api_error_classname.py
+      - name: A2A target resolution fail-fast regression (issue #4091)
+        # PR #2184 复审 Required W1：本单新增套件与同步的 5 个既有套件此前只在本地跑过，
+        # CI 无任何白名单入口，PR 声明的用例计数不可复算。三条不变量必须有门禁：
+        # 未注册仓库 fail-fast（不再回退 bot 账号属主）/ 平台卡枚举退化不误拒已注册仓 /
+        # 失败留痕不占用 events 幂等键（同键可重试）。
+        # 3055 的 ident 守卫 test_guard_no_issue_int_or_isdigit_left 在基线即失败
+        # （rebase 到 arch-weekly-11-ljt 800d9d250 后实测三处回潮点：
+        # src/domains/runtime/engine/service.py:5259 的 issue_number.isdigit() /
+        # :5266 的 int(issue_number)，src/kernel/prompt_builder.py:1275 的
+        # _linked_issue.isdigit()；行号随基线提交位移，本 PR 未触碰这两个文件），
+        # 属 #3055 域遗留缺陷，用 --deselect 排除以免把无关基线红灯带进全员 CI；
+        # 基线修复后删掉该 deselect 即可。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4091_a2a_target_resolution.py \
+                            tests/runtime/test_3055_issue_ident_hardening.py \
+                            tests/runtime/test_issue_671_a2a_repo_fallback.py \
+                            tests/runtime/test_issue_1691_a2a_dispatch_status.py \
+                            tests/runtime/test_issue_2555_a2a_skip_reason.py \
+                            tests/runtime/test_agent_internal_auth.py \
+                            --deselect tests/runtime/test_3055_issue_ident_hardening.py::test_guard_no_issue_int_or_isdigit_left
+      - name: Hermes overlay profiles policy regression (issue #3904)
+        # PR #2208 复审 Required：本单新增用例此前只在本地跑过，未接入任何 CI job，
+        # 合入后「构建跳过清单与自检必需清单同源 / profiles 不再 100% 回退共享 home /
+        # usage_collect 回退感知与先 start 后回退的基线结算」四族回归无门禁。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3904_overlay_profiles_policy.py \
+                            tests/runtime/test_hermes_overlay_home_439.py \
+                            tests/runtime/test_issue_3822_hermes_fallback.py
+      - name: Feishu session lifecycle regression (issue #3735 / #3897)
+        # PR #2158 复审 Required：本单 8 例新增回归此前只在本地跑，未接入任何 CI
+        # 白名单——「装配层丢弃 (ctx, api) 对必须 close session」这条不变量在 CI 里
+        # 无覆盖，退回只 pop/clear 也不会变红（与 #4203/#4248/#3923 同一复审判据）。
+        run: |
+          python -m pytest -q tests/runtime/im/test_issue_3735_feishu_session_lifecycle.py \
+                            tests/runtime/im/test_issue_3897_feishu_endpoint_session.py
+      - name: Scenes branch ref / upstream 4xx mapping regression (issue #3922 / #4169)
+        # PR #2190 复审 Optional：本单新增的「明细 JSON 抽可读原因 / 凭据脱敏（含 JSON
+        # 形态）/ refs 前置校验」用例此前只在本地跑，CI 无入口，防泄露与 4xx 口径
+        # 静默回退不可见。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_3922_branch_ref_validation.py \
+                            tests/mgmt/test_issue_4169_scenes_branches_error_map.py
+      - name: Cascade terminal arity / backoff regression (issue #4350)
+        # PR #2218 复审 Required：本单新增 17 例 + 退避可见性/同轮重试用例此前只在
+        # 本地跑，未接入 CI 白名单；终态写入点的占位符/实参护栏与退避语义
+        # （skipped 可区分 / ignore_backoff）退回都不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4350_cascade_terminal_arity.py \
+                            tests/runtime/test_cascade_selfreport_2524.py \
+                            tests/runtime/test_issue_3877_cascade_events_columns.py
+      - name: Runtime credential reject ledger regression (issue #3751 / #3750)
+        # Issue #3751 QA 复审 Required：本单 34 例新增回归此前只在本地跑过，CI 里没有任何
+        # pytest 入口，合入后「拒绝台账采样 / ip 截断 / 每维告警 / 存在期收口 / Prometheus
+        # 阈值」这些不变量静默回归不可见（与 #4203/#4248/#3741 同一复审判据）。
+        # 连同 #3750 的拒绝台账用例一起补齐，PR 描述的用例数在 CI 上可复算。
+        run: |
+          python -m pytest -q tests/insight/test_issue_3751_runtime_credential_rejects.py \
+                            tests/insight/test_issue_3751_credential_reject_alert.py \
+                            tests/runtime/test_issue_3751_credential_reject_logging.py \
+                            tests/deploy/test_issue_3751_alerts_yml.py \
+                            tests/insight/test_issue_3750_webhook_rejects.py \
+                            tests/insight/test_issue_3750_webhook_mismatch_alert.py \
+                            tests/runtime/test_issue_3750_webhook_reject_ledger.py \
+                            tests/deploy/test_issue_3750_alerts_yml.py
+      - name: Migration version / track guard regression (issue #3751 / #2157 / #4262)
+        # PR #2198 复审 Required：本单注册式迁移原取 202611250012/202611250013，与基线
+        # webhook-rejects-uuid-pk / payload-guard-uuid-pk 撞号（已改为 202611260008/
+        # 202611260009；002 归 refresh-official-org-scene-template、004 归
+        # issue3819-task-messages-tool-call-id、005 归 #4446 跨单放行审计表、
+        # 006 归 #4354 合成阶段回填、007 归 #4219 探活列），
+        # 而两条迁移守护套件此前不在任何 CI step 内——撞号只能靠人工
+        # 复核发现，同号会被版本台账判「已执行」而永久跳过（#2157/#4262 同形态）。
+        # 纳入后 R2 已发布版本稳定 / R3 新号只往后 / 老轨冻结三条不变量在 PR 上可直接复算。
+        #
+        # 第八轮复审 Required：基线 tip 3a8d9d23 自身仍有三组历史撞号——
+        #   202611170031 / 202611170032 / 202611220005（历史并行线遗留）
+        # 导致 R1 版本号唯一的三条断言在基线 HEAD 上确定性失败（已用干净 worktree
+        # 复跑对照，失败清单与本 PR 工作树逐条一致），与本单
+        # 202611260008/202611260009 无关。为不让新门禁长期红着合入，这里暂时只
+        # deselect 该三条唯一性断言（其余断言仍全量执行）；基线把上述历史撞号改号后
+        # 请删掉下面三个 --deselect，恢复 R1 全量覆盖。
+        run: |
+          python -m pytest -q tests/api/test_migration_track_guard.py \
+                            tests/arch/test_migration_version_integrity.py \
+                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
+                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
+                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
+      - name: Bounded db_lock wait / hold watchdog / external-io gate regression (issue #4295)
+        # PR #2205 第 2 轮复审 Required：本单 46 例新增回归此前只在本地跑过——`make lint`
+        # 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是「等锁封顶 →
+        # 503」「持有看门狗 + fork 复位」「派生通知任务不继承前台预算」「锁内无外部 IO」
+        # 四条不变量被改坏都不会变红（与 #4203/#4248/#3923/#2158 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/kernel/test_issue_4295_*.py \
+                            tests/api/test_issue_4295_*.py
+      - name: "Profile idempotent save / avatar keep regression (issue #4342)"
+        # PR #2209 复审 Required：本单 8 例新增回归此前只在本地跑过，未接入任何 CI
+        # 白名单——`make lint` 只跑 AST 门禁、不跑用例，于是「同值 UPDATE rowcount==0
+        # 判成功（不再 500）」「未携带 avatar_url 不得覆盖库中头像」「显式空串才清空」三条
+        # 不变量被改回都会静默通过（与 #4203/#4248/#3923/#2158/#2205 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_4342_profile_idempotent_save.py
+
+      - name: "Usage collector tmpdir lifecycle regression (issue #4151)"
+        # PR #2175 复审 Required：`_cleanup()` 未复位 `_tmpdir` → 二次 finish() 少计用量。
+        # 三条回归用例（二次 finish 仍采集 / 外部删除目录后重建 / finish 幂等无 errno2）
+        # 此前只跑在本地，合入后缺陷可静默复活；纳入本 job 让 PR 描述的计数可复算。
+        run: |
+          python -m pytest -q tests/insight/test_obs_llm_usage.py \
+                            -k "issue4151 or workdir_rebuilds or idempotent_no_errno2"
+      - name: "Runtime auth failure budget regression (issue #4347)"
+        # step 名整串加引号：`(issue #4347)` 里裸 `#` 前有空格，YAML 会把它后续内容当注释，
+        # CI 面板显示名被截断成「…regression (issue」而丢失单号（同 #3878 step 的判据）。
+        # PR #2233 第三轮复审 Required：本单 19 例新增回归此前只在本地跑过，8 个 pytest
+        # step 均未登记——「IP 失败预算 → 429 / 小时封禁 / Retry-After 对齐滑动窗口 /
+        # XFF 伪造不可改键 / 空 IP 留痕」五条不变量被改坏都不会变红（与 #3741/#4203 同一复审判据）。
+        # 同目录 conftest.py 的 autouse reset 随本 step 生效；与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_4347_auth_failure_budget.py
+      - name: F811 gate fail-loud regression (issue #4158 / #2077 / #2202)
+        # PR #2202 复审 Required：本单 17 例新增回归此前只在本地跑过；上面的
+        # `make lint` 装了 ruff，只走「ruff 在位」分支，缺 ruff（rc=1 + 空 stdout）
+        # 与输出非 JSON 的假绿路径在 CI 里零覆盖——把 `collect()` 改回
+        # `json.loads(proc.stdout or "[]")` 也不会让 CI 变红。
+        # 与 PR 描述「测试」段同一组命令；缺 ruff 的失败语义由本 step 的用例锁住，
+        # 不依赖 CI 环境是否安装 ruff（两个分支都有断言）。
+        run: |
+          python -m pytest -q tests/scripts/test_check_f811_gate.py
+
+      - name: GitHub workflow capability regression (issue #4301)
+        # PR #2249 复审 Required：本单新增/改动的 4 个能力用例此前只在本地跑过，CI 里没有入口。
+        # 合入后 scope 解析（三态）、绑定期预检与落键、spec 阶段阻断、模板未知态保留四族回归
+        # 都不会变红（删任一条断言 CI 仍绿）。与 PR 描述「测试」段同一组命令，可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue4301_push_capability_chain.py \
+                            tests/mgmt/test_issue4301_workflows_scope_precheck.py \
+                            tests/mgmt/test_d105m_workflows_capability.py \
+                            tests/mgmt/test_github_oauth_scope.py
+      - name: Node disk waterline / retention / claim guard regression (issue #4374)
+        # PR #2259 第四轮复审 Required：本单 35 例新增回归（5 个文件）此前只在本地跑过，
+        # lint.yml 逐族白名单与 worktree-archive-regression.yml 都按文件显式登记、全仓无
+        # 目录级 pytest 入口——合入后「磁盘采样 / claim 守卫 / 保留上限与 cleanup_failed
+        # 摘流 / 节点水位指标与两级告警 / 容量列迁移」五族被改坏都不会变红。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue4374_disk_sampling.py \
+                            tests/runtime/test_issue4374_disk_claim_guard.py \
+                            tests/runtime/test_issue4374_disk_retention.py \
+                            tests/api/test_issue4374_node_disk_columns_migration.py \
+                            tests/insight/test_issue4374_node_disk_observability.py \
+                            tests/insight/test_obs_alerts.py::test_seed_rules_idempotent_and_levels
+
+      - name: "Env_extra periodic re-encrypt sweep regression (issue #4444)"
+        # PR #2302 QA 复审 Required：本单 12 例新增回归此前只在本地跑过——`make lint` 只
+        # 执行 AST 门禁、本 job 逐文件列举且无全量 pytest 兜底，于是「批处理回写原值 CAS
+        # （并发 token 轮换不被旧快照覆盖）/ 失败行 id 进 [4444-sweep] 日志 / Gauge 反映
+        # 全局存量 / 小时间隔到期判定 / 行级告警节流有界」五条不变量被改坏都不会变红
+        # （与 #3770/#4347 同一复审判据）。#3770 套件一并跑：CAS 幂等不变量是本单改动面。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4444_env_extra_cycle.py \
+                            tests/runtime/test_issue_3770_env_extra_plaintext.py
+
+      - name: Auto-advance rollback / runtime domain routing regression (issue #4375)
+        # PR #2251 第 2 轮复审 Required：本单 20 例新增回归 + 3 条源码棘轮此前只在本机跑过，
+        # CI 里没有对应 pytest step，PR head 也没有 check run——「20 passed」无法在 PR 上复算，
+        # 合入后「回滚只走 runtime 域只读口」「_any_cursor 只认内核 route_of」两条不变量被改坏
+        # 都不会变红（与 #4203/#4248/#3923/#2158/#4295 同一复审判据）。
+        # 同时纳入 4 个拓扑模拟 fixture 补钉 route_of 的既有用例，让「只 patch uses_own_dsn 会
+        # 落回单库分支」这条复审判据在 CI 可复现。两个文件里与本单无关的基线红用例按 node id
+        # 精确排除（#3763 迁移版本号已漂移、ensure_agent_session 增加 PRAGMA 前置查询），
+        # 避免把既有红混进本 gate 而无法区分新增回归。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4375_auto_advance_rollback.py \
+                            tests/runtime/test_3738_meta_upsert_idempotent.py \
+                            tests/kernel/test_s126_credential_usage_log.py \
+                            tests/api/test_issue_3763_autopilot_exec_domain.py::test_mgmt_cross_domain_write_routes_to_runtime_connection \
+                            tests/api/test_runtime_write_primitive.py::test_credential_usage_log_insert_many_empty_is_noop \
+                            tests/api/test_runtime_write_primitive.py::test_credential_usage_log_insert_many_keeps_column_order \
+                            tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_two_step_per_page \
+                            tests/api/test_runtime_write_primitive.py::test_credential_usage_log_prune_no_rows_is_noop
+
+      - name: Redispatch plugin event emit regression (issue #4442)
+        # Issue #4442：重派（sync 路由 / AnyIO 线程池线程）里 get_event_loop() 抛 RuntimeError
+        # 被整体吞掉 → plugin 模式 pipeline/node/requeued 零 emit 且无指标（生产 24h 4 次）。
+        # 本条把「无 loop 线程恰好 emit 一次 / 有 loop 与主 loop 投递同样一次 / emit 异常
+        # 五字段 WARNING + 指标 / 源级无 get_event_loop」四族不变量纳入门禁——
+        # 退回 ensure_future / get_event_loop 会直接在 CI 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_4442_plugin_event_emit.py
+
+      - name: Pipeline advance reconcile regression (issue #4328)
+        # PR #2149 复审 Required：新增回归用例此前只在本地跑过，未接入 CI 白名单，
+        # 合入后 ident 再强转 / 单任务异常再打断整轮都不可见（同 PR #2092 口径）。
+        # s76 守卫（tests/runtime/test_s76_ident_and_display_closure.py）在基线即红
+        # （routes/issues.py 的 isdigit 前置 int、agent.py token 派生），待该阻塞点
+        # 处理后一并纳入本白名单。
+        run: |
+          python -m pytest -q tests/runtime/test_pipeline_reconcile.py
+
+      - name: Workspace diverged self-heal / baseline escalation regression (issue #4410)
+        # PR #2271 复审 Required：本单新增/改写的两条套件此前只在本地跑过，CI 未登记
+        # 任何 pytest step——「分叉自愈 preserve+rebase / 预检锁内且豁免 inspector /
+        # 冲突仍 fail-closed / 连续同因失败升级 needs-human」五条不变量被改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4410_baseline_escalation.py \
+                            tests/runtime/test_worktree_reuse_ahead_guard.py
+
+      - name: Obs rollup read path / lag regression (issue #4336)
+        # PR #2152 复审 Required：本单 5 个新用例（滞后量化、空桶重算、stale 回退
+        # live、跨域不可用显式化、/metrics 滞后指标）与既有断言修改此前只在本地
+        # 跑过，未接入任何 CI 白名单（lock-regression 只覆盖 tests/kernel/test_owner_db.py）。
+        # 接入后 rollup 读侧回归才有门禁，PR 描述的用例计数在 CI 可复算。
+        run: |
+          python -m pytest -q tests/insight/test_obs_metric_rollup.py
+
+      - name: Registered migration version ledger regression (issue #4459)
+        # PR #2332 QA 复审 Critical：arch-weekly-11-ljt → weekly-13 第 30 次同步带入
+        # 3 处迁移版本号与 base 已盖章号撞车（agent_logs 014 / 跨单审计 001 /
+        # tool_call_id 002），旧号会被版本表判「已执行」永久跳过、DDL 永不执行。
+        # 本步把撞号守卫（静态 AST + 运行时注册表）与实际跑登记式迁移的用例纳入 CI，
+        # 任何分支同步再撞 base 号直接在 PR 上变红，无需等到合入后线上 Unknown column。
+        # 第九轮复审 I4：与 #3751 step 口径对齐——基线自身仍有三组历史撞号
+        # （202611170031 / 202611170032 / 202611220005），R1 唯一性三条断言在基线 HEAD
+        # 上确定性失败，与本单无关；本步同样 deselect 这三条（其余断言全量执行），
+        # 基线改号后两处一起删。
+        run: |
+          python -m pytest -q tests/api/test_migration_track_guard.py \
+                            tests/arch/test_migration_version_integrity.py \
+                            tests/api/test_issue_4445_tmp_metrics_columns.py \
+                            tests/api/test_issue4374_node_disk_columns_migration.py \
+                            tests/runtime/test_issue_4366_agent_logs_append.py \
+                            tests/runtime/test_issue_4446_release_guard_cross_issue.py \
+                            tests/runtime/test_issue_3819_tool_finish_attribution.py \
+                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
+                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
+                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
+
+      - name: Cross-line merge result health regression (issue #4459)
+        # PR #2332 QA 复审 Required：合并结果里 #4356 issue.stage 回填与 #4326 契约完整性
+        # 门禁的新增回归此前只在本地跑过，CI 无入口；两次分支同步引起的版本号/契约漂移
+        # 都不会在 PR 上暴露。纳入后 PR 描述的用例计数在 CI 可直接复算。
+        run: |
+          python -m pytest -q tests/contracts/test_issue_4326_merged_contract_gate.py \
+                            tests/runtime/test_issue_4356_issue_stage_backfill.py \
+                            tests/runtime/test_issue_4356_issue_card_stage.py \
+                            tests/runtime/test_issue_4356_mine_stage_warn_dedup.py \
+                            tests/runtime/test_issue_4356_stage_empty_exit.py
+
+      - name: "Revoked credential stop + reject observability regression (issue 3878)"
+        # Issue #3878 第四轮复审 Minor：step 名里的 `issue #3878` 中裸 `#` 前有空格，
+        # YAML 把其后内容判为注释 → CI 面板显示名被截断成「…regression (issue」、单号
+        # 丢失。整串加引号（而非仅删 `#`）才能既保留单号又让 YAML 当普通字符串。
+        # Issue #3878 复审 Required：新增测试此前只在本地跑，未接入 CI 白名单，
+        # 合入后 401/403 止损、终态幂等、拒绝聚合与指标基数约束的回归无门禁。
+        # 第三轮复审 Required：`tests/deploy/test_issue_3878_alerts_credential_rejected.py`
+        # （告警表达式分组标签 ≡ 指标注册标签的同源守卫，9 例）同样漏在 CI 之外——
+        # `make lint` 只做 AST 门禁、不跑 pytest，标签再漂移不会变红（与 #3741/#3904/
+        # #3735/#4295 同一复审判据）。
+        # 第四轮复审 Required：回收组合未同步移除 Prometheus child（`/metrics` 时序
+        # 无界）——新增的 `test_registry_children_stay_bounded_across_window_rotation`
+        # 与本步同文件同命令，命中即变红；observability 文件因此由 20 例增至 25 例。
+        # 与 PR 描述「测试」段同一组命令：三文件 13+25+9=47 例，PR 上可直接复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3878_credential_reregister_stop.py \
+                            tests/runtime/test_issue_3878_credential_reject_observability.py \
+                            tests/deploy/test_issue_3878_alerts_credential_rejected.py
+
+      - name: Service lifecycle pairing / webhook failure diagnostics regression (issue #4458)
+        # PR #2336 QA 复审 Optional：本单 5 个 4458 用例此前只在本地跑过，lint.yml 无
+        # 对应 pytest step，CI check run=0 → PR 声明的「47 passed」无法在 PR 上复算。
+        # 纳入后「容器 PID 1 同 pid 不同 boot_id 判上一 boot 结束 / 多副本不互判孤儿 /
+        # 5xx 占位行 upsert 与升级 / 告警表达式」四族回归才会在 CI 变红。
+        run: |
+          python -m pytest -q tests/kernel/test_issue_4458_service_lifecycle.py \
+                            tests/runtime/test_issue_4458_webhook_diagnostics.py \
+                            tests/deploy/test_issue_4458_lifecycle_alerts.py \
+                            tests/runtime/test_webhook_inbox_lifecycle.py \
+                            tests/kernel/test_issue_4458_db_lock_bg.py
+
+      - name: Webhook reject observability regression (issue #3906)
+        # PR #2168 复审 Required：14 例新增测试此前只在本地跑过，未接入任何 CI 白名单，
+        # 合入后 hook id 优先级 / 指纹脱敏（#860/#3897 红线）/ reason 枚举（卡 webhook_verify
+        # 分派）/ 告警规则口径四类断言无门禁——后续批量改 deploy/alerts.yml 时不复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3906_webhook_reject_observability.py
+
+      - name: Synthetic card stage write / mine warning throttle regression (issue #4354)
+        # PR #2255 复审 Required：本单 11 例新增回归此前只在本地跑过——`make lint`
+        # 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是「三处建档
+        # 显式写 stage」「真实卡缺省 vod / 合成卡 synthetic」等不变量被改坏都不会变红
+        #（与 #4203/#4248/#3741/#4347 同一复审判据）。与 PR 描述「测试」段同一命令，
+        # PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4354_synthetic_stage.py
+
+      - name: Local probe trip + claim gate regression (issue #4219)
+        # PR #2195 复审 Required：30 例新增测试此前未接入任何 CI 白名单，且 head 无
+        # check-run。纳入本 job 后探活分级/连续阈值/认领闸门/拒绝限流/指标可复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4219_probe_trip.py
+      - name: Unhosted repo read parity regression (issue #4246)
+        # PR #2258 两轮复审 Required：本单新增回归此前只在本地跑过——`make lint` 只执行
+        # AST 门禁、不跑用例，CI 里没有 pytest step 登记，于是「未托管四接口 403
+        # code=unhosted / 已托管 200 / 作用域不匹配仍 scope_mismatch / 非默认平台前缀
+        # 不误判 / 混合大小写登记不误判 / 等锁超预算 503 不降级 403 / 查询异常不静默
+        # 判未托管」七条不变量被改坏都不会变红（与 #4295/#4347 同一复审判据）。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_4246_unhosted_repo_parity.py
+
+      - name: "OAuth auto-create whitelist + guard regression (issue #4468)"
+        # 复审 Required：本单 15 例新增回归（helper 12 + route 守卫 3）此前只在本地跑过
+        # ——`make lint` 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是
+        # 「白名单命中即放行首次自动建号 / 未命中、开关关闭、空登录名、查询异常仍走注册
+        # 策略」这组不变量被改坏都不会变红（与 #4354/#4246 同一复审判据）。route 那条尤其
+        # 必须跑：把接线退回 check_oauth_signup_allowed 时 helper 单测仍然全绿，只有它会红。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue4468_oauth_auto_create_whitelist.py \
+                            tests/mgmt/test_issue4468_oauth_auto_create_route.py
+
+
+  # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
+  # ?. / ?? / ??= / ||= / &&=」只是配置层的自说自话（本 job 是本单验收项「门禁接入
+  # CI」的唯一可复算入口）。
+  frontend-browser-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # 本 job 的 pytest 不只是纯文本断言：TestClient 用例 import fastapi/starlette
+      # （httpx 传递依赖），tests/conftest.py 在模块级 import src.domains.mgmt.plugin_market.*。
+      # 只装 pytest 会在干净 runner 上 ModuleNotFoundError，job 变红且「门禁接入 CI」
+      # 的验收项不可复算 → 与 lint job 同口径装全量依赖。
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+      - name: Install frontend deps
+        working-directory: src/api/frontend/app
+        run: npm ci --no-audit --no-fund
+      - name: Build (vue chunks + legacy shell translation)
+        working-directory: src/api/frontend/app
+        run: npm run build
+      - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
+        run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
+      - name: "Baseline regression tests (issue #4338)"
+        # 名称里的裸 `#` 前有空格，YAML 会把其后当注释 → CI 面板显示名截断成
+        # 「…(issue」、单号丢失；整串加引号（与 base 的 #3878 step 同口径）。
+        run: |
+          python -m pytest -q tests/api/test_issue_4338_browser_baseline.py
+          node tests/js/test_issue_4338_browser_check.js
+      - name: Patrol completed-window keyset + batch evidence regression (issue #4355)
+        # PR #2232 复审 Required：本单新增回归此前只在作者本地跑过，5 个 workflow
+        # （lint / inbox-mysql / lock-regression / windows-smoke / worktree-archive）
+        # 均无 #4355 入口——合入后「复合游标不漏不重」「轮内批量证据与逐候选单查
+        # 判定等价」「段级失败按键回退单查」「零候选轮 5 条常量探针」「分查询计时齐备」
+        # 五族静默回归不可见（与 #4158/#4203/#4248/#3741 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_4355_patrol_keyset_cursor.py \
+                            tests/mgmt/test_issue_4355_patrol_scan_batch.py \
+                            tests/mgmt/test_issue_3813_patrol_scan_cost.py
+      - name: QA delivery env contract + import gate regression (issue #4423)
+        # Issue #4423：`_build_qa_delivery_env` 此前全仓不存在，direct 路径在函数体 try 里
+        # import 它 → 100% ImportError 被 `except Exception` 吞成一条 WARNING，四键从未注入、
+        # 交付基线门禁只剩 no_delivery_sha 的 degraded 分支。`make lint` 只跑 AST 门禁、
+        # 不跑用例，因此「四键齐全 / 两路径同源 / 读写对称 / 任务级降级留痕」与「try 包裹的
+        # src.* 导入同样校验符号」两条不变量必须在这里显式登记，否则改坏也不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_qa_delivery_env_contract.py \
+                            tests/test_import_symbol_integrity.py
+      - name: "Login signup_closed prompt regression (issue #4468)"
+        # 同一复审判据：新 JS 用例此前未登记，本 job 的 node 只跑过 #4338 的 browser_check。
+        # 该用例守「signup_closed 走说明弹窗而不是 6s toast」「不给内测申请入口（白名单未
+        # 启用时批准不生效）」「zh/en 文案不再把成因说成域名白名单」「其它错误码仍走 toast」，
+        # 删掉 _handleOAuthErrorParam 里的路由分支即红（源码切片跑真实分支，不靠字符串比对）。
+        run: node tests/js/test_issue4468_signup_closed_prompt.js

@@ -343,9 +343,25 @@ CREATE TABLE IF NOT EXISTS autopilot_tasks (
     enabled         INTEGER NOT NULL DEFAULT 1,          -- 1=启用 0=禁用
     last_run_at     TEXT DEFAULT '',                     -- 最近触发时间
     next_run_at     TEXT DEFAULT '',                     -- 下次预计触发时间
+    -- Issue #3733：不可派发状态（''=正常；blocked_empty_instruction=已启用但指令为空）。
+    -- 状态/原因/时间三列以库内为准（跨进程、跨重启权威）；原因直接进任务页展示。
+    -- VARCHAR(255) 而非 TEXT（PR #2157 门禁复审）：MySQL 不接受 TEXT 的字面量 DEFAULT，
+    -- mysql_compat 会把 `TEXT NOT NULL DEFAULT ''` 包成表达式默认值，落地后 strict 模式下
+    -- 不显式给值的 INSERT 直接 1364 —— 建单接口就是被这个打成 500 的。三列都是短码/时间戳。
+    dispatch_state        VARCHAR(255) NOT NULL DEFAULT '',
+    dispatch_state_reason VARCHAR(255) NOT NULL DEFAULT '',
+    dispatch_state_at     VARCHAR(255) NOT NULL DEFAULT '',
     created_at      TEXT DEFAULT (datetime('now')),
     updated_at      TEXT DEFAULT (datetime('now')),
-    created_by      INTEGER DEFAULT 0                    -- 创建者 user_id
+    created_by      INTEGER DEFAULT 0,                   -- 创建者 user_id
+    -- Issue #3800：环境性失败（绑定引擎离线/悬空）退避与熔断状态。
+    -- 落库而非内存态：进程重启后退避仍生效；`circuit_paused` 与 `enabled` 分离，
+    -- 保证「系统自动暂停」可自动解除，而不会抹掉用户主动停用的意图。
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,     -- 连续同因失败次数
+    last_error_code  TEXT DEFAULT '',                    -- 最近一次失败错误码（同因判据）
+    offline_since    TEXT DEFAULT '',                    -- 本次离线/悬空起始时间
+    backoff_until    TEXT DEFAULT '',                    -- 退避截止时间（调度闸门）
+    circuit_paused   INTEGER NOT NULL DEFAULT 0          -- 1=熔断自动暂停（引擎恢复后自愈）
 )
 """
 
@@ -665,7 +681,9 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_outbound_card (
     sender_staff_id  TEXT NOT NULL DEFAULT '',
     card_template_id VARCHAR(191) NOT NULL DEFAULT '',
     created_at       TEXT NOT NULL DEFAULT (datetime('now')),
-    payload          TEXT NOT NULL DEFAULT '{}',
+    -- Issue #4339：卡片体随模板增长，TEXT(65,535) 不足以容纳超长 IM 卡片；
+    -- 与 events.payload 同批升 MEDIUMTEXT（外发重试的事实源，截断不可恢复）。
+    payload          MEDIUMTEXT NOT NULL DEFAULT '{}',
     status           VARCHAR(32) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','failed','expired')),
     attempt_count    INTEGER NOT NULL DEFAULT 0,
     next_retry_at    VARCHAR(32) NOT NULL DEFAULT '',

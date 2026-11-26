@@ -57,6 +57,17 @@ def test_empty_scene_id_still_short_circuits(monkeypatch):
     assert org_context.validate_org_scene_entry(RK, "", ORG_ID) == {"is_org": False}
 
 
+def test_personal_org_scene_is_not_org_scene(monkeypatch):
+    """Personal pipeline scenes carry the personal org id; they must not block issue creation."""
+    _patch_lookups(
+        monkeypatch,
+        _plain_repo(),
+        {"scene_type": "standard", "org_id": "99"},
+        org_row={"org_id": "99", "is_personal": 1},
+    )
+    assert org_context.validate_org_scene_entry(RK, "default", "99") == {"is_org": False}
+
+
 def test_real_org_scene_still_rejected_on_plain_repo(monkeypatch):
     """A scene that really belongs to an org must still be refused (no relaxation)."""
     _patch_lookups(

@@ -387,6 +387,7 @@ def test_run_patrol_once_delivers_stall_finding():
     captured = []
     with patch.object(patrol_mod, "patrol_runtime_config",
                       lambda: {"lookback_mode": "runtime", "confirm_minutes": 10}), \
+         patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
          patch.object(patrol_mod, "_known_task_ids", lambda: set()), \
          patch.object(patrol_mod, "detect_broken_chains", lambda *a, **k: [finding]), \
          patch.object(patrol_mod, "detect_zombies", lambda *a, **k: []), \
@@ -479,7 +480,7 @@ def test_issue_detail_events_carry_completed_at():
     with patch.object(sm, "db", db, create=True), \
          patch.object(sm, "db_lock", threading.Lock(), create=True):
         grouped = issues_mod._group_events_by_issue(["gitcode:o/r"], numbers=["2050"])
-    ev = grouped["2050"][0]
+    ev = issues_mod._issue_group_events(grouped, ["gitcode:o/r"], "2050")[0]
     assert ev["completed_at"] == "2026-11-12 10:30:00"
     # 值必须能被停滞判定解析（不解析 = 白取一列）
     state = ps.compute_stall_state([ev], "coding", "processing", confirm_minutes=10)

@@ -1,0 +1,40 @@
+# Issue #4181：网关自动封禁模板（fail2ban jail）
+#
+# 安装位置：/etc/fail2ban/jail.d/grape-gateway.local（配套 filter 见
+# deploy/fail2ban/filter.d/nginx-grape-gateway.conf）。完整安装/验证步骤见
+# deploy/fail2ban/README.md —— 本文件只是模板，**不会**被仓库里的任何脚本自动下发，
+# 线上生效必须由运维执行（Issue #4181 的验收把 fail2ban 列为模板交付项，不阻塞网关侧
+# 的 444/429 拦截）。
+#
+# 两个 jail 分开的理由：
+#   grape-gateway-scan     读 scanner.log（444 = 扫描特征直拦），可低阈值 + 长封禁；
+#   grape-gateway-ratelimit 读 access.log（429 = 限流超限），含正常用户突发，高阈值 + 短封禁。
+
+[DEFAULT]
+# 回环与内网段必须放行：worker/主控经内网访问网关（/api/runtime/*、/api/tasks/*），
+# 误封会直接断掉整条任务派发链路，比被扫描严重得多。
+ignoreip = 127.0.0.1/8 ::1 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12
+backend  = auto
+
+[grape-gateway-scan]
+enabled  = true
+port     = http,https
+filter   = nginx-grape-gateway
+logpath  = /var/log/nginx/scanner.log
+# 事故 IP 37 秒 1,334 次：20 次/60s 已是「确定是扫描器」的量级，不会误伤。
+maxretry = 20
+findtime = 60
+bantime  = 3600
+action   = iptables-multiport[name=grape-gateway, port="http,https", protocol=tcp]
+
+[grape-gateway-ratelimit]
+enabled  = true
+port     = http,https
+filter   = nginx-grape-gateway
+logpath  = /var/log/nginx/access.log
+# 200 次/60s ≈ 3.3 req/s 持续被限速：正常浏览器 SPA 首屏并发（burst 40）够用，
+# 只有脚本化高频才会持续吃 429。封禁 10 分钟即可，避免把真实用户挡在门外。
+maxretry = 200
+findtime = 60
+bantime  = 600
+action   = iptables-multiport[name=grape-gateway, port="http,https", protocol=tcp]

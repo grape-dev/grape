@@ -105,6 +105,7 @@ def _client(monkeypatch, uid: int = UID, username: str = USERNAME):
     from src.domains.mgmt.routes import org_repos
 
     monkeypatch.setattr(org_repos, "_require_repo_maintainer", lambda user, repo_key: None)
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: ["main", "dev"])
 
     def _fake_user():
         return {"id": uid, "user_id": uid, "username": username, "auth_type": "jwt"}
@@ -168,13 +169,105 @@ def test_batch_bind_links_multiple_and_reports_failures(monkeypatch):
     with db_lock:
         c = db.cursor()
         rows = {
-            r[0]: r[1]
+            r[0]: (r[1], r[2])
             for r in c.execute(
-                "SELECT repo_key, org_id FROM managed_repos WHERE repo_key IN (?, ?)",
+                "SELECT repo_key, org_id, COALESCE(analysis_branch,'') "
+                "FROM managed_repos WHERE repo_key IN (?, ?)",
                 (UNBOUND_KEY, PERSONAL_KEY),
             ).fetchall()
         }
-    assert rows[UNBOUND_KEY] == org_id and rows[PERSONAL_KEY] == org_id
+    assert rows[UNBOUND_KEY] == (org_id, "main")
+    assert rows[PERSONAL_KEY] == (org_id, "main")
+
+
+def test_batch_bind_resolves_branches_concurrently(monkeypatch):
+    """批量关联的分支枚举应并发预取，而不是逐仓串行等上游。"""
+    import threading
+
+    from src.domains.mgmt.routes import org_repos
+
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(UNBOUND_KEY)
+    _seed_repo(PERSONAL_KEY)
+    barrier = threading.Barrier(2)
+    broken = []
+
+    def _slow_branch_names(repo_key):
+        try:
+            barrier.wait(timeout=3)
+        except threading.BrokenBarrierError:
+            broken.append(repo_key)
+        return ["main"]
+
+    monkeypatch.setattr(org_repos, "_repo_branch_names", _slow_branch_names)
+    api = _client(monkeypatch)
+    try:
+        r = api.post(
+            f"/api/orgs/{org_id}/repos/batch",
+            json={"repo_keys": [UNBOUND_KEY, PERSONAL_KEY]},
+        )
+    finally:
+        _close()
+
+    assert r.status_code == 200, r.text
+    assert r.json()["bound"] == 2
+    assert not broken, f"分支枚举未并发：{broken}"
+
+
+def test_batch_bind_checks_maintainer_before_branch_enumeration(monkeypatch):
+    """未授权仓库不得触发上游分支枚举（QA M-4）。"""
+    from src.domains.mgmt.routes import org_repos
+
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(UNBOUND_KEY)
+    branch_calls = []
+
+    def _deny(user, repo_key):
+        raise org_repos._permission_error()
+
+    def _branch_names(repo_key):
+        branch_calls.append(repo_key)
+        return ["main"]
+
+    monkeypatch.setattr(org_repos, "_repo_branch_names", _branch_names)
+    api = _client(monkeypatch)
+    monkeypatch.setattr(org_repos, "_require_repo_maintainer", _deny)
+    try:
+        r = api.post(
+            f"/api/orgs/{org_id}/repos/batch",
+            json={"repo_keys": [UNBOUND_KEY]},
+        )
+    finally:
+        _close()
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["failed"] == 1 and body["bound"] == 0
+    assert body["results"][0]["error_code"] == "PERMISSION_DENIED"
+    assert not branch_calls, "未授权仓库不应触发分支枚举"
+
+
+def test_batch_bind_accepts_branch_map(monkeypatch):
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(UNBOUND_KEY)
+
+    api = _client(monkeypatch)
+    try:
+        r = api.post(
+            f"/api/orgs/{org_id}/repos/batch",
+            json={"repo_keys": [UNBOUND_KEY], "branches": {UNBOUND_KEY: "dev"}},
+        )
+    finally:
+        _close()
+
+    assert r.status_code == 200, r.text
+    assert r.json()["bound"] == 1
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT COALESCE(analysis_branch,'') FROM managed_repos WHERE repo_key=?",
+            (UNBOUND_KEY,),
+        ).fetchone()
+    assert row[0] == "dev"
 
 
 def test_batch_bind_requires_admin(monkeypatch):

@@ -272,6 +272,22 @@ class TestTranslateSql:
         out = mc.translate_sql(sql)
         assert "__derived" not in out
 
+    def test_role_backfill_derived_table_alias_preserved(self):
+        """QA 复审 Required ③（Issue #3396）：ensure/seed 的 INSERT ... SELECT 里
+        `FROM (<UNION ALL 行>)` 派生表必须带别名——translate_sql 不代补，
+        无别名在 MySQL/MariaDB 是 1248/1064；此测试锁住别名不被回退掉。
+        """
+        rows_sql = " UNION ALL ".join(
+            "SELECT ? AS runtime_id, ? AS tag, 1 AS max_concurrent, 50 AS priority,"
+            " 1 AS enabled, ? AS created_at, ? AS updated_at" for _ in range(2))
+        sql = ("INSERT INTO engine_capabilities "
+               "(runtime_id, tag, max_concurrent, priority, enabled, created_at, updated_at) "
+               "SELECT runtime_id, tag, max_concurrent, priority, enabled, created_at, updated_at FROM ("
+               + rows_sql + ") AS _rows WHERE NOT EXISTS ("
+               "  SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND tag IN (?,?))")
+        out = mc.translate_sql(sql)
+        assert ") AS _rows" in out, out
+
 
 class TestTranslateCreateTable:
     def test_text_primary_key_to_varchar(self):
@@ -466,6 +482,81 @@ class TestCompatCursor:
         assert "`name`(191)" in last_sql
 
 
+class TestIssueStatusWriteGeneration:
+    """Issue #4022：issue.status 专用写代在 schema 模式（前缀/限定表名）下仍能推进。
+
+    `Cursor.execute` 先把 SQL 过 `qualify_sql`：MySQL 下 `issue` → `grape_runtime.issue`，
+    SQLite 下 → `rt_issue`。写代判定必须识别这些改写后的表名，否则置位后状态快照
+    永不失效（read-your-writes 退化为 1s TTL）。
+    """
+
+    @staticmethod
+    def _cursor_with_raw():
+        raw = MagicMock()
+        raw.rowcount = 1
+        db = mc.MySQLCompatDB(host="h")
+        db._raw_cursor = MagicMock(return_value=raw)
+        return db, db.cursor(), raw
+
+    def test_mysql_schema_qualified_issue_writes_detected(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+        monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
+        from src.kernel.db import qualify_sql
+        for raw_sql in ("UPDATE issue SET status=? WHERE id=?",
+                        "INSERT INTO issue (status) VALUES (?)",
+                        "DELETE FROM issue WHERE id=?"):
+            qualified = qualify_sql(raw_sql)
+            assert "grape_runtime.issue" in qualified, qualified
+            assert mc._is_issue_status_write(qualified) is True, qualified
+
+    def test_sqlite_prefix_issue_writes_detected(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+        monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
+        from src.kernel.db import qualify_sql
+        for raw_sql in ("UPDATE issue SET status=? WHERE id=?",
+                        "INSERT INTO issue (status) VALUES (?)",
+                        "DELETE FROM issue WHERE id=?"):
+            qualified = qualify_sql(raw_sql)
+            assert "rt_issue" in qualified, qualified
+            assert mc._is_issue_status_write(qualified) is True, qualified
+
+    @pytest.mark.parametrize("sql", [
+        "UPDATE rt_issue SET title=? WHERE id=?",          # 未写 status
+        "UPDATE rt_issue_state SET status=? WHERE id=?",   # 非 issue 表
+        "INSERT INTO rt_issue_state (status) VALUES (?)",
+        "DELETE FROM rt_events WHERE id=?",
+        "SELECT * FROM rt_issue",
+    ])
+    def test_non_issue_or_non_status_writes_ignored(self, sql):
+        assert mc._is_issue_status_write(sql) is False, sql
+
+    @pytest.mark.parametrize("sql", [
+        "UPDATE `grape_runtime`.`issue` SET status=%s WHERE id=%s",
+        "UPDATE `rt_issue` SET status=? WHERE id=?",
+        "REPLACE INTO `grape_runtime`.issue (status) VALUES (%s)",
+    ])
+    def test_quoted_and_schema_qualified_issue_writes_detected(self, sql):
+        assert mc._is_issue_status_write(sql) is True, sql
+
+    def test_cursor_advances_dedicated_generation_only_for_issue_writes(self, monkeypatch):
+        for backend in ("mysql", "sqlite"):
+            monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
+            monkeypatch.setenv("DEVOPS_DB_BACKEND", backend)
+            db, cur, _raw = self._cursor_with_raw()
+            assert db.issue_status_write_generation == 0
+            cur.execute("UPDATE issue SET status=? WHERE id=?", ("pending_review", 1))
+            assert db.issue_status_write_generation == 1, backend
+            cur.execute("INSERT INTO issue (status) VALUES (?)", ("active",))
+            assert db.issue_status_write_generation == 2, backend
+            cur.execute("DELETE FROM issue WHERE id=?", (1,))
+            assert db.issue_status_write_generation == 3, backend
+
+            before = db.issue_status_write_generation
+            cur.execute("INSERT INTO events (repo_key) VALUES (?)", ("x",))
+            cur.execute("UPDATE issue SET title=? WHERE id=?", ("t", 1))
+            assert db.issue_status_write_generation == before, backend
+
+
 class TestCompatDB:
     def test_raw_cursor_connects_on_first_use(self):
         db = mc.MySQLCompatDB(host="10.0.0.1", port=3306, user="u", password="p", database="d")
@@ -517,3 +608,69 @@ class TestCompatDB:
         db.executescript("CREATE TABLE a (id INT);\nCREATE TABLE b (id INT);")
         # 两条语句各执行一次（每次经 translate/execute）
         assert db._raw_cursor.call_count == 2
+
+
+# ====== Issue #3772：Cursor 迭代 / 上下文协议（双后端一致性） ======
+
+
+class TestCompatCursorIteration:
+    """sqlite3.Cursor 可直接迭代；MySQL 兼容层必须同语义（Issue #3772）。"""
+
+    def _cursor(self, raw_rows):
+        raw = MagicMock()
+        # 正常 SELECT 路径走 _pycur：fetchone 逐行返回，末尾 None 结束迭代。
+        raw.fetchone.side_effect = list(raw_rows) + [None]
+        raw.fetchall.return_value = []
+        db = mc.MySQLCompatDB(host="h")
+        db._raw_cursor = MagicMock(return_value=raw)
+        return db, raw
+
+    def test_list_cursor_matches_sqlite_baseline(self):
+        import sqlite3
+
+        sconn = sqlite3.connect(":memory:")
+        try:
+            expected = list(sconn.execute("SELECT 1"))
+        finally:
+            sconn.close()
+        assert expected == [(1,)]
+
+        db, _raw = self._cursor([(1,)])
+        cur = db.cursor()
+        assert list(cur.execute("SELECT 1")) == expected
+
+    def test_for_loop_equals_fetchall_on_both_backends(self):
+        import sqlite3
+
+        sconn = sqlite3.connect(":memory:")
+        try:
+            expected = list(sconn.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3"))
+        finally:
+            sconn.close()
+
+        db, _raw = self._cursor([(1,), (2,), (3,)])
+        cur = db.cursor()
+        cur.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+        assert [row for row in cur] == expected
+
+    def test_iteration_works_on_prefetched_rows_path(self):
+        """PRAGMA 分支走 _rows 预取路径，迭代协议也要一致。"""
+        raw = MagicMock()
+        raw.fetchall.return_value = [
+            (0, "id", "int", 1, None, 1),
+            (1, "name", "text", 1, None, 0),
+        ]
+        db = mc.MySQLCompatDB(host="h")
+        db._raw_cursor = MagicMock(return_value=raw)
+        cur = db.cursor()
+        cur.execute("PRAGMA table_info(users)")
+        assert [row[1] for row in cur] == ["id", "name"]
+
+    def test_context_manager_returns_self_and_closes(self):
+        db, raw = self._cursor([(1,)])
+        cur = db.cursor()
+        with cur as ctx:
+            assert ctx is cur
+            ctx.execute("SELECT 1")
+        raw.close.assert_called_once()
+        assert cur._pycur is None

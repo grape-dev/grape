@@ -53,11 +53,23 @@ def _seed_session(repo=REPO) -> str:
 
 
 def _seed_bot():
+    """写入仓库级 bot token（``managed_repos.bot_gitcode_token``）。
+
+    审查 W1 复查：原实现写的是 ``devops_agent_session.repo_gitcode_token``，而
+    ``get_repo_bot_token_no_global()``（#3713 起走 TokenResolver 策略链，
+    ``rc_bot`` → ``repo_bot`` → 归属者 ``user``）**不读** ``devops_agent_session``，
+    因此断言 bot token 通道的用例此前在一个空 ``expected`` 上通过——``test_a2a_bot_token_ok``
+    靠 Issue #4091 之前的 ``defer to downstream`` 兜底才没变红，通道本身从未被验证。
+    改种 ``managed_repos.bot_gitcode_token`` 后，``expected == "BOT1"`` 真实成立。
+    """
+    from src.kernel.repo_key import split_owner_repo
+    owner, rname = split_owner_repo(REPO)
     with db_lock:
         db.cursor().execute(
-            "INSERT INTO devops_agent_session (id, repo_key, agent_type, repo_gitcode_token) "
-            "VALUES ('sess-bot', ?, 'vod', 'BOT1')",
-            (REPO,),
+            "INSERT OR REPLACE INTO managed_repos "
+            "(repo_key, repo_owner, repo_name, full_name, bot_gitcode_token) "
+            "VALUES (?,?,?,?,?)",
+            (REPO, owner, rname, f"{owner}/{rname}", "BOT1"),
         )
         db.commit()
 
@@ -98,8 +110,17 @@ def test_a2a_reject_no_token_on_managed_repo():
     assert ei.value.status_code == 403
 
 
-def test_a2a_unmanaged_defer_without_token():
-    _authorize_a2a(_stub("anything"), REPO)  # 未托管仓库 → 放行交由下游
+def test_a2a_unmanaged_repo_without_token_is_rejected():
+    """Issue #4091：未托管仓库 + 无任何有效凭据 → 不再 defer 放行，改 fail-fast 403。
+
+    原语义（放行交由下游）等价于未认证调用方可向未注册仓库派发；事件一旦创建、
+    派发必然上游 404，失败又被当成「已交付」吞掉 → 跨仓交办静默丢失。
+    """
+    with pytest.raises(HTTPException) as ei:
+        _authorize_a2a(_stub("anything"), REPO)
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "A2A_TARGET_NOT_MANAGED"
+    assert ei.value.detail["repo_key"] == REPO
 
 
 # ===================== _authorize_a2a 关联仓库信任域 =====================

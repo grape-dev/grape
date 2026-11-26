@@ -1,19 +1,168 @@
 """共享异常处理器（Issue #596 P1：从 main.py 抽出，多入口复用）。
 
 全局异常处理器：异常原文不回显客户端，响应通用文案 + request_id。
+
+Issue #4248：全局兜底处理器的**唯一实现**在本模块。各入口（``build_app`` 以及
+``main.py`` / ``grape_server.py`` 等在其后补的装配）统一经
+``install_exception_handlers`` 注册，**禁止**在调用方再内联一份
+``@app.exception_handler(Exception)``：FastAPI 以异常类为 key 存 handler，后注册会
+静默覆盖先注册，导致改动只落在不生效的那份实现上。重复装配按幂等处理。
+
+Issue #4295：新增 ``LockAcquireTimeout`` 专用处理器——进程级 ``db_lock`` 等锁超预算
+是**本进程繁忙**（可重试），与「上游 VCS 故障」的 502 语义分离，统一返回
+**503 + ``Retry-After``** 并记录带 owner/holder 的 ERROR，前端据此做"稍后自动重试"。
 """
+import traceback
+import uuid
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
+
+from src.domains.mgmt.repo_hosting import UnhostedRepoError
+from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+_INSTALLED_ATTR = "_grape_exception_handlers_installed"
+
+RETRY_AFTER_ENV = "DB_LOCK_RETRY_AFTER_S"
+_RETRY_AFTER_DEFAULT_S = 2
+
+# Issue #4458 C 组：异常日志字段截断（避免超长 repr/SQL 文本把日志撑爆）。
+_EXC_REPR_MAX = 800
+_STACK_FRAMES = 20
+_STACK_LINE_MAX = 240
+
+
+def _request_id(request: Request) -> str:
+    """请求作用域里的 request_id；缺失时生成并回写 scope，保证响应头/日志一致。"""
+    rid = str(request.scope.get("request_id") or "").strip()
+    if not rid:
+        # 无 request-id 中间件的入口（测试/内部子应用）复用调用方头，缺失才生成。
+        rid = str(request.headers.get("X-Request-ID") or "").strip()
+    if not rid:
+        rid = uuid.uuid4().hex[:12]
+    request.scope["request_id"] = rid
+    return rid
+
+
+def _truncate(text, limit: int = _EXC_REPR_MAX) -> str:
+    s = "" if text is None else str(text)
+    return s[:limit] + ("…" if len(s) > limit else "")
+
+
+def exception_log_fields(exc: BaseException) -> dict:
+    """构造可诊断的异常字段：exc_type / exc_repr / 截断堆栈（Issue #4458）。
+
+    保留为独立函数便于回归测试 ``str(exc) == ""`` 的异常形态：即使异常文本为空，
+    ``exc_type`` 与 ``exc_repr`` 仍非空（``repr`` 恒包含类名）。
+    """
+    stack: list[str] = []
+    try:
+        for line in traceback.format_exception(type(exc), exc, exc.__traceback__)[-_STACK_FRAMES:]:
+            for sub in str(line).rstrip("\n").splitlines():
+                stack.append(sub[:_STACK_LINE_MAX] + ("…" if len(sub) > _STACK_LINE_MAX else ""))
+    except Exception:  # pragma: no cover - 栈格式化失败不影响异常处理
+        stack = []
+    return {
+        "exc_type": type(exc).__name__,
+        "exc_repr": _truncate(repr(exc)),
+        "exc_stack": stack[-_STACK_FRAMES:],
+    }
+
+
+def _retry_after_s() -> int:
+    """锁等待超时后的建议重试间隔（秒，``DB_LOCK_RETRY_AFTER_S``，默认 2）。"""
+    try:
+        import os
+        raw = os.environ.get(RETRY_AFTER_ENV, "")
+        val = int(float(raw)) if str(raw).strip() != "" else _RETRY_AFTER_DEFAULT_S
+    except (TypeError, ValueError):
+        val = _RETRY_AFTER_DEFAULT_S
+    return max(1, val)
+
+
+def log_api_error(request: Request, exc: BaseException, *, reason: str = "") -> str:
+    """5xx 四项 ERROR 日志的唯一实现（exc_type / exc_repr / request_id / 截断堆栈）。
+
+    Issue #4458 复审（Required-3）：路由在**自己**返回 500（不进全局处理器）时，
+    也必须落同一形状的日志——否则 enqueue 失败 / 仓删失败两条路径只有 warning，
+    排障时既无异常类型也无 request_id。全局处理器与此处共用本函数，保证
+    ``API error (<path>): exc_type=... exc_repr=... request_id=...`` 日志口径一致
+    （Loki 规则 ``API error (/webhook/gitcode)`` 依赖该前缀）。返回 request_id。
+    """
+    from src.kernel.config import log
+    rid = _request_id(request)
+    fields = exception_log_fields(exc)
+    suffix = f" reason={reason}" if reason else ""
+    log.error(
+        "API error (%s): exc_type=%s exc_repr=%s request_id=%s%s\n%s",
+        request.url.path, fields["exc_type"], fields["exc_repr"], rid, suffix,
+        "\n".join(fields["exc_stack"]),
+        extra={"exc_type": fields["exc_type"], "exc_repr": fields["exc_repr"],
+               "request_id": rid, "exc_stack": fields["exc_stack"],
+               "http_path": request.url.path, "reason": reason},
+    )
+    return rid
 
 
 def install_exception_handlers(app: FastAPI) -> None:
-    """注册全局异常处理器（与 main.py 原实现一致）。"""
+    """注册全局异常处理器（唯一注册点；对同一 app 幂等）。"""
+
+    if getattr(app.state, _INSTALLED_ATTR, False):
+        return
+    setattr(app.state, _INSTALLED_ATTR, True)
+
+    @app.exception_handler(LockAcquireTimeout)
+    async def db_lock_timeout_handler(request: Request, exc: LockAcquireTimeout):
+        """db_lock 有界等锁超时 → 503 + Retry-After（Issue #4295）。
+
+        不再落进 500 兜底：503 让前端/调用方可辨别"稍后重试"而非"服务异常"，
+        ``Retry-After`` 给出可执行的等待秒数；响应体带 reason 与 request_id 便于对账。
+        """
+        from src.kernel.config import log
+        rid = request.scope.get("request_id", "-")
+        retry_after = _retry_after_s()
+        log.error(
+            f"API db_lock acquire timeout ({request.url.path}): "
+            f"waiter={exc.owner} waited={exc.waited:.2f}s budget={exc.timeout:.2f}s "
+            f"holder={exc.holder} request_id={rid}")
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": str(retry_after)},
+            content={
+                "code": 503,
+                "message": "服务繁忙（数据库锁等待超时），请稍后重试",
+                "reason": "db_lock_acquire_timeout",
+                "retry_after_s": retry_after,
+                "request_id": rid,
+            },
+        )
+
+    @app.exception_handler(UnhostedRepoError)
+    async def unhosted_repo_handler(request: Request, exc: UnhostedRepoError):
+        # Issue #4246：未托管仓库在仓库级读接口统一 403 + code=unhosted。
+        # 与 HTTPException 的响应信封保持一致（错误体放在 detail 下）。
+        return JSONResponse(status_code=403, content={"detail": exc.as_body()})
 
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
         from src.kernel.config import log
-        # Issue #380/#395: 异常原文（含 DB/SQL 错误细节）不回显给客户端
-        log.warning(f"API error ({request.url.path}): {exc}")
-        rid = request.scope.get("request_id", "-")
-        return JSONResponse(status_code=500, content={
-            "code": 500, "message": "服务器内部错误，请稍后重试", "request_id": rid})
+        rid = _request_id(request)
+        # Issue #4248：空异常串（``ClientDisconnect`` 的 str 为空）会让排障出现盲区，
+        # 日志至少带上异常类名。
+        exc_name = type(exc).__name__
+        if isinstance(exc, ClientDisconnect):
+            # 客户端主动中止（页面卸载/切换，nginx 记 499）不是服务端故障：
+            # 降级 info 并返回 499，不污染 5xx 错误率与 ERROR 日志。
+            log.info(f"API client disconnected ({request.url.path}): {exc_name} request_id={rid}")
+            return JSONResponse(
+                status_code=499, headers={"X-Request-ID": rid},
+                content={"code": 499, "message": "客户端已断开", "request_id": rid})
+        # Issue #4458 C 组：异常原文不回显客户端（#380/#395），但日志必须可诊断——
+        # exc_type / repr / request_id / 截断堆栈四项齐全，``str(exc)==""`` 也不再盲区。
+        # 与路由自行返回 500 的路径共用同一实现（log_api_error），日志口径唯一。
+        rid = log_api_error(request, exc)
+        return JSONResponse(
+            status_code=500, headers={"X-Request-ID": rid},
+            content={"code": 500, "message": "服务器内部错误，请稍后重试",
+                     "request_id": rid})

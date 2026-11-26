@@ -49,6 +49,8 @@ class StartBody(BaseModel):
 class ProgressBody(BaseModel):
     messages: list = Field(default_factory=list)
     summary: str = ""
+    # Issue #4361：运行代际（start/get 回执里的 session.generation）；未携带时不围栏。
+    generation: int | None = None
 
 
 class RequestFinishBody(BaseModel):
@@ -60,6 +62,8 @@ class RequestFinishBody(BaseModel):
     artifacts: list = Field(default_factory=list)
     next_step: str = ""
     issue_summary: str = ""
+    # Issue #4361：旧代提交完成内容同样被 409 stale_run 拒收。
+    generation: int | None = None
 
 
 class AttachBody(BaseModel):
@@ -78,6 +82,8 @@ class FinishBody(BaseModel):
     actions: list = Field(default_factory=list)
     artifacts: list = Field(default_factory=list)
     issue_summary: str = ""
+    # Issue #4361：运行代际；旧代 finish → 409 stale_run（不覆盖事件）；未携带不围栏。
+    generation: int | None = None
 
 
 class AbortBody(BaseModel):
@@ -188,12 +194,19 @@ def get_takeover(session_id: str, renew: int = 0,
             raise svc.TakeoverError(404, "not_found", "接管会话不存在")
         if not svc.same_user(sess.get("user_id"), user):
             raise svc.TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+        # Issue #4361：status 查询即心跳——active 会话刷新租约（失败不阻断查询）。
+        _lease = svc.renew_takeover_lease(sess) or {}
+        if _lease:
+            sess = {**sess, **_lease}
         _skipped = svc.skipped_dispatch_count(sess)
         _sess_view = {k: v for k, v in sess.items() if k != "bundle_json"}
         _sess_view["skipped_dispatches"] = _skipped
         out = {"ok": True, "session": _sess_view,
                "bundle": json.loads(sess.get("bundle_json") or "{}") if sess.get("bundle_json") else None,
                "token_expires_at": sess.get("token_expires_at") or 0,
+               "lease_expires_at": sess.get("lease_expires_at") or 0,
+               "last_heartbeat_at": sess.get("last_heartbeat_at") or 0,
+               "generation": sess.get("generation") or 0,
                "skipped_dispatches": _skipped,
                "skipped_message": svc.skipped_dispatch_message(_skipped)}
         if renew:
@@ -221,6 +234,8 @@ def takeover_progress(session_id: str, body: ProgressBody,
                 raise svc.TakeoverError(403, "not_owner", "该接管 token 不属于此会话")
         elif not svc.same_user(sess.get("user_id"), user):
             raise svc.TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+        # Issue #4361：代际围栏在状态判定之前——被回收/取代的旧代上报返回 stale_run。
+        svc.assert_run_generation(sess, body.generation)
         if sess.get("status") != svc.takeover_active_status():
             raise svc.TakeoverError(409, "not_active", f"接管会话已结束（{sess.get('status')}）")
         res = svc.append_takeover_messages(task_id=sess.get("task_id") or "",
@@ -234,9 +249,11 @@ def takeover_progress(session_id: str, body: ProgressBody,
             _rt_takeover.takeover_touch_updated_at_any(session_id, svc.now_iso())
         except Exception as _e:
             log.warning(f"takeover progress: touch updated_at failed: {_e}")
+        # Issue #4361：progress 是租约心跳路径之一（失败不阻断进展上报）。
+        _lease = svc.renew_takeover_lease(sess) or {}
         if body.summary:
             log.info(f"takeover {session_id} progress: {body.summary[:160]}")
-        return {"ok": True, **res}
+        return {"ok": True, **res, **({"lease": _lease} if _lease else {})}
     except svc.TakeoverError as e:
         return _err(e)
 
@@ -263,7 +280,8 @@ def takeover_request_finish(session_id: str, body: RequestFinishBody,
         res = svc.request_finish(session_id=session_id, user=user, summary=body.summary,
                                  evidence=body.evidence, files_written=body.files_written,
                                  actions=body.actions, artifacts=body.artifacts,
-                                 next_step=body.next_step, issue_summary=body.issue_summary)
+                                 next_step=body.next_step, issue_summary=body.issue_summary,
+                                 generation=body.generation)
         return {"ok": True, **res}
     except svc.TakeoverError as e:
         return _err(e)
@@ -279,6 +297,7 @@ def takeover_finish(session_id: str, body: FinishBody, request: Request,
             evidence=body.evidence, files_written=body.files_written,
             handoff=body.handoff, next_agent=body.next_agent,
             actions=body.actions, artifacts=body.artifacts, issue_summary=body.issue_summary,
+            generation=body.generation,
             auth_headers=_auth_headers(request),
             base_url=str(request.base_url),
         )

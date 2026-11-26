@@ -11,6 +11,8 @@
 """
 import re
 
+from src.kernel.config import log
+
 # 统一提示文案——建单/评论/关单三处引用同一常量
 BOT_TOKEN_INVALID_MSG = "Bot Token 可能失效，请检查仓库 Bot Token 配置"
 
@@ -20,14 +22,53 @@ BOT_TOKEN_INVALID_MSG = "Bot Token 可能失效，请检查仓库 Bot Token 配�
 GITCODE_USER_TOKEN_INVALID_MSG = "您的 GitCode 登录已失效，请重新绑定/登录 GitCode 后重试"
 
 
-def extract_http_status_from_exc(exc: Exception) -> int | None:
-    """从 RuntimeError 消息提取 HTTP status code。
+def platform_display_name(provider: str) -> str:
+    """平台显示名：优先平台卡 name（配置驱动），卡不可用回落 provider 值。
 
-    异常消息格式: "GitCode API ... failed (401): ..." / "GitCode comment failed (403): ..."
+    文案层唯一入口——调用点禁止写 `provider == "github"` 这类按平台名分文案，
+    否则新增平台还得回头改文案分支（平台字面量棘轮也会拦）。
+    """
+    try:
+        from src.domains.runtime.vcs.platform_card import get_platform_card
+        _card = get_platform_card(provider)
+        if _card is not None and getattr(_card, "name", ""):
+            return str(_card.name)
+    except Exception as e:  # noqa: BLE001 - 文案派生失败只降级为 provider 名
+        log.warning(f"platform_display_name: platform card lookup failed: {e}")
+    return (provider or "").strip()
+
+
+def user_token_invalid_msg(provider: str) -> str:
+    """按平台派生「用户本人凭据失效」文案（建单/澄清/关单 401 用户 token 路径用）。"""
+    _name = platform_display_name(provider) or "平台"
+    return f"您的 {_name} 登录已失效，请重新绑定/登录 {_name} 后重试"
+
+
+def bot_token_missing_msg(provider: str) -> str:
+    """按平台派生「仓库 bot 凭据未配置」文案（TOKEN_NOT_BOUND 400 用）。
+
+    未在平台卡声明显示名的平台回落到基线通用文案「仓库 Bot Token 未配置」，
+    调用点不再写 `if provider == "github"`。
+    """
+    _name = platform_display_name(provider)
+    return f"仓库 {_name} Bot Token 未配置" if _name else "仓库 Bot Token 未配置"
+
+
+def extract_http_status_from_exc(exc: Exception) -> int | None:
+    """从异常消息提取 HTTP status code。
+
+    真实链路有两种形态：
+      1. 前端层拼的 "... failed (401): ..." / "... (403): ..."
+      2. VcsApiClient 字典错误被转成异常：RuntimeError("HTTP 403")
+         （clarify 的 `raise RuntimeError(str(resp.get("error")))` 就是这种）
+    只认第 1 种会让生产上的 401/403 全部落空（非鉴权分支），本函数两种都认。
     """
     msg = str(exc)
     codes = re.findall(r'\((\d{3})\)', msg)
-    return int(codes[0]) if codes else None
+    if codes:
+        return int(codes[0])
+    m = re.search(r'\bHTTP[ _-]?(\d{3})\b', msg)
+    return int(m.group(1)) if m else None
 
 
 def extract_http_status_from_result(result) -> int | None:

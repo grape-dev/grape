@@ -13,6 +13,7 @@
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -579,6 +580,58 @@ def test_hermes_finish_is_idempotent_no_errno2(tmp_path, monkeypatch):
     assert col.finish() == []
     # 二次 finish（worker 侧 1.5s 重试路径）：不得抛 FileNotFoundError/Errno 2
     assert col.finish() == []
+
+
+def test_second_finish_still_collects_usage_issue4151(tmp_path, monkeypatch, caplog):
+    """issue #4151：同一 UsageCollector 连续两次 finish()，第二次仍返回非空用量。
+
+    `_report_llm_usage` 首次采集为空时会在 1.5s 后二次 finish()；首次 finish 的 finally
+    已 rmtree 临时目录。若 `_cleanup()` 只删目录不复位 `_tmpdir`，二次 `_workdir()` 会把
+    已删除路径交回去 → `shutil.copy2` 抛 ENOENT → 采集恒空（obs_llm_usage 少计，
+    24h 38 次 "usage_collect: copy/open sqlite failed"）。
+    """
+    db_path = str(tmp_path / "state.db")
+    _tmp_sqlite([
+        "CREATE TABLE session_model_usage (session_id TEXT, model TEXT, task TEXT,"
+        " input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+        " cache_write_tokens INTEGER, reasoning_tokens INTEGER)",
+        ("INSERT INTO session_model_usage VALUES ('s1','glm-5.3','', 100, 20, 0, 0, 0)"),
+    ], db_path)
+    monkeypatch.setattr(uc, "_hermes_iso_home", lambda cwd: str(tmp_path))
+
+    col = uc.UsageCollector("hermes", cwd="/whatever")
+    col._baseline = {"hermes": {}}          # 无历史 → 两次都应有 100/20 的全量增量
+
+    first = col.finish()
+    assert len(first) == 1 and first[0]["input"] == 100, first
+    # 销毁点必须复位指针，否则二次 finish 复用已删除路径
+    assert col._tmpdir is None, "finish() 后 _tmpdir 未复位，二次 finish 会拷贝到已删目录"
+
+    with caplog.at_level(logging.WARNING, logger="src.domains.runtime.engine.usage_collect"):
+        second = col.finish()
+    assert len(second) == 1 and second[0]["input"] == 100, f"二次 finish 用量为空: {second}"
+    assert second[0]["output"] == 20 and second[0]["model"] == "glm-5.3"
+    assert not any("copy/open sqlite failed" in r.message for r in caplog.records), \
+        "二次 finish 仍在拷贝到已删除目录"
+
+
+def test_workdir_rebuilds_when_directory_removed_externally():
+    """issue #4151：临时目录被外部删除（或旧实例残留指针）时 `_workdir()` 重建。"""
+    col = uc.UsageCollector("codex", cwd="/x")
+    first_dir = col._workdir()
+    assert os.path.isdir(first_dir)
+    shutil.rmtree(first_dir, ignore_errors=True)
+    assert not os.path.isdir(first_dir)
+
+    rebuilt = col._workdir()
+    assert os.path.isdir(rebuilt)
+    assert rebuilt != first_dir, "应重建新目录，而不是交回已删除的旧路径"
+
+    col._cleanup()
+    assert col._tmpdir is None
+    rebuilt2 = col._workdir()
+    assert os.path.isdir(rebuilt2)
+    col._cleanup()
 
 
 def test_hermes_prompt_usage_extraction():

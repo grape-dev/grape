@@ -1,6 +1,14 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
+import { readFileSync } from 'node:fs'
+
+// Issue #4338：浏览器基线单一来源（browser-baseline.json）。package.json 的
+// browserslist 与 scripts/check_frontend_syntax_target.py 的断言都对齐这里，
+// 三处不一致即被门禁判 FAIL。
+const BROWSER_BASELINE = JSON.parse(
+  readFileSync(new URL('./browser-baseline.json', import.meta.url), 'utf8')
+)
 
 // Vue refactor (phase 2): two output kinds
 // 1. SPA at frontend/static-dist (base /static-vue/) — standalone migrated pages
@@ -120,6 +128,10 @@ export default defineConfig({
   build: {
     outDir: '../static-dist',
     emptyOutDir: true,
+    // Issue #4338：语法下限 = browser-baseline.json 的 syntaxTarget（es2019，比
+    // browserslist 基线更严）：?. / ?? / ??= / ||= / &&= 一律下转，产物门禁
+    // scripts/check_frontend_syntax_target.py 对这些算符命中 0 才算通过。
+    target: BROWSER_BASELINE.syntaxTarget,
     rollupOptions: {
       input: {
         index: fileURLToPath(new URL('./index.html', import.meta.url)),

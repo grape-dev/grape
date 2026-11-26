@@ -11,6 +11,10 @@
   "action": {
     "add_skill": "＋ Add Skill",
     "convert_to_repo": "Convert to Repo Skill",
+    "convert_to_user": "Convert to Personal Skill",
+    "edit_skill_md": "Edit SKILL.md",
+    "ai_fill": "AI Fill",
+    "ai_filling": "AI filling...",
     "view": "View",
     "delete": "Delete",
     "cancel": "Cancel",
@@ -23,7 +27,9 @@
     "back_to_huawei": "Back to Huawei Cloud Skills",
     "download_skill_title": "Download skill package zip",
     "update_skill": "Upload Update",
-    "confirm_update": "Confirm Overwrite Update"
+    "confirm_update": "Confirm Overwrite Update",
+    "convert_to_user_desc": "Convert in place to personal skill: skill ID, version history and scene references stay unchanged",
+    "convert_to_repo_desc": "Convert in place to repo skill: skill ID, version history and scene references stay unchanged"
   },
   "update": {
     "title": "Upload Skill Update",
@@ -41,6 +47,11 @@
     "select_repo_first": "Please select a current repo first",
     "convert_success": "Converted successfully",
     "convert_failed": "Convert failed: {{msg}}",
+    "skill_md_saved": "SKILL.md saved (version unchanged)",
+    "skill_md_failed": "Save failed: {{msg}}",
+    "skill_md_empty": "SKILL.md content cannot be empty",
+    "ai_filled": "AI filled the empty fields",
+    "ai_fill_failed": "AI fill failed: {{msg}}",
     "download_failed": "Failed to download skill, please try again later",
     "load_failed": "Failed to load",
     "apply_success": "Scene applied",
@@ -67,6 +78,7 @@
   },
   "confirm": {
     "delete_skill": "Are you sure you want to delete skill {{name}}?",
+    "delete_skill_fallback": "this skill",
     "convert_skill": "Copy personal skill \"{{name}}\" to repo {{repo}}?\n\nThe original personal skill is preserved. After copying, it can be configured in the DevOps/Chat Agent of that repo."
   },
   "upload": {
@@ -123,6 +135,7 @@
   "all_scenes": "All Scenes",
   "all_categories": "All",
   "no_scenes": "No scenes available",
+  "no_description": "No description",
   "skills_unit": "skills",
   "repos_in_use": "repos in use",
   "no_repos_in_use": "No repos using this scene",
@@ -260,10 +273,15 @@
   "upload_tags_ph": "Press Enter or comma to add",
   "upload_summary": "Summary (required, max 50 chars)",
   "upload_summary_ph": "One sentence on what it does; avoid -> flow chains",
+  "upload_display_name": "Name (required, max 20 chars)",
+  "upload_display_name_ph": "Skill name shown on cards and detail page",
+  "display_name_required": "Name is required",
+  "display_name_too_long": "Name can be at most 20 characters",
   "action.edit_meta": "Edit info",
   "action.save": "Save",
   "action.saving": "Saving...",
   "edit_meta": "Edit skill info",
+  "ai_fill_hint": "AI reads SKILL.md and fills only the empty fields",
   "edit_grp_base": "Basics",
   "edit_grp_class": "Category & Tags",
   "field_description": "Overview",
@@ -313,5 +331,7 @@
   "tab_resources": "Resources",
   "tab_related": "Related",
   "tab_versions": "Versions",
-  "login_required": "Please sign in to comment"
+  "login_required": "Please sign in to comment",
+  "convert_title": "Confirm Scope Conversion",
+  "convert_name": "Confirm conversion of \"{name}\""
 }

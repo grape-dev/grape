@@ -62,12 +62,12 @@ def test_s70_gitee_user_token_derived(_no_preauth_user):
                           is_subtask_mode=0)
     seen = {}
 
-    def _fake_find(api_token, owner, repo, title, provider=""):
+    def _fake_find(api_token, owner, repo, title, provider="", **kwargs):  # #3349: accept timeout kwarg
         seen["find_token"] = api_token
         seen["find_provider"] = provider
         return None  # 无同名 → 走建单
 
-    def _fake_create(self, title, body="", assignee=""):
+    def _fake_create(self, title, body="", assignee="", **kwargs):
         seen["create_token"] = self._token if hasattr(self, "_token") else None
         return {"number": 701}
 
@@ -93,7 +93,7 @@ def test_s70_gitee_str_ident_preserved(_no_preauth_user):
                           is_subtask_mode=0)
     captured = {}
 
-    def _fake_create(self, title, body="", assignee=""):
+    def _fake_create(self, title, body="", assignee="", **kwargs):
         return {"number": "IKSZ3I"}  # gitee 实弹观测：字符串 ident
 
     def _fake_ensure(repo_key, issue_num, title, description="", **kw):
@@ -120,11 +120,11 @@ def test_s70_gitcode_parity(_no_preauth_user):
                           is_subtask_mode=0)
     seen = {}
 
-    def _fake_find(api_token, owner, repo, title, provider=""):
+    def _fake_find(api_token, owner, repo, title, provider="", **kwargs):  # #3349: accept timeout kwarg
         seen["find_token"] = api_token
         return None
 
-    def _fake_create(self, title, body="", assignee=""):
+    def _fake_create(self, title, body="", assignee="", **kwargs):
         return {"number": 702}
 
     with patch("src.api.deps._get_oauth_token_from_identity",

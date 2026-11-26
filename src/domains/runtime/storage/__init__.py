@@ -47,7 +47,121 @@ _VALID_SCOPES = ("custom", "repo", "official")
 
 
 class StorageError(RuntimeError):
-    """存储操作错误（业务侧映射 502/503）。"""
+    """存储操作错误（业务侧映射 502/503）。
+
+    Issue #4413：异常携带结构化诊断字段，使「OBS 401/403/404/5xx 被吞成通用 502/500」
+    可定位（op + key + status + errorCode + errorMessage + requestId + kind）。
+    构造签名向后兼容：首参仍是 message 文本，新增字段全部 keyword-only 且有默认值。
+    """
+
+    def __init__(self, message: str = "", *, op: str = "", key: str = "", status: int = 0,
+                 error_code: str = "", error_message: str = "",
+                 request_id: str = "", kind: str = "") -> None:
+        super().__init__(message)
+        self.op = str(op or "")
+        self.key = str(key or "")
+        self.status = _coerce_status(status)
+        self.error_code = str(error_code or "")
+        self.error_message = str(error_message or "")
+        self.request_id = str(request_id or "")
+        self.kind = str(kind or "")
+
+    def diagnostics(self) -> dict:
+        """白名单诊断字段（可直接回客户端 / 写日志的稳定形状）。"""
+        return {
+            "op": self.op,
+            "status": self.status,
+            "kind": self.kind,
+            "errorCode": self.error_code,
+            "message": self.error_message,
+            "requestId": self.request_id,
+        }
+
+
+# ===== OBS 失败分档（Issue #4413 S2：实现与门禁判定的唯一口径）=====
+
+STORAGE_KIND_OK = "ok"
+STORAGE_KIND_MISSING = "missing"    # 404 / NoSuchKey —— 唯一「缺包」来源
+STORAGE_KIND_DENIED = "denied"      # 401 / 403 —— 凭据失效 / 桶策略
+STORAGE_KIND_UPSTREAM = "upstream"  # 5xx / 超时 / 网络异常 —— 上游故障
+STORAGE_KIND_ERROR = "error"        # 其它非预期失败
+
+
+def _coerce_status(status) -> int:
+    """把 SDK 的 status 归一到 int（异常/空值 → 0，0 视为无 HTTP 响应）。"""
+    try:
+        return int(status or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def classify_storage_status(status, error_code: str = "") -> str:
+    """按 HTTP 状态码（+ OBS 错误码）分档，返回 STORAGE_KIND_*。
+
+    401/403 → denied；404/NoSuchKey → missing；5xx 或 status=0（网络/超时）→ upstream。
+    分档是门禁文案与指标标签的唯一来源，禁止调用方各自判 status。
+    """
+    code = str(error_code or "").strip()
+    st = _coerce_status(status)
+    if st in (401, 403):
+        return STORAGE_KIND_DENIED
+    if st == 404 or code in ("NoSuchKey", "NoSuchObject", "NoSuchBucket"):
+        return STORAGE_KIND_MISSING
+    if st >= 500 or st == 0:
+        return STORAGE_KIND_UPSTREAM
+    return STORAGE_KIND_ERROR
+
+
+# 凭据类字段名（k=v / k: v 形态）——502 body 与日志出口一律剔除
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(access[_-]?key(?:[_-]?id)?|secret[_-]?key|secret[_-]?access[_-]?key|"
+    r"signature|security[_-]?token|session[_-]?token|credential|x-amz-[a-z-]+)\b"
+    r"(\s*[=:]\s*)(?!\*\*\*)([^\s,;&\"'<>\]\)}]+)"
+)
+
+#: 502 body / 日志里错误文本的长度上限（防止 SDK 原文回显）
+STORAGE_ERROR_TEXT_LIMIT = 300
+
+
+def sanitize_error_text(text, limit: int = STORAGE_ERROR_TEXT_LIMIT) -> str:
+    """剔除 `AccessKey/SecretKey/Signature/securityToken/x-amz-*` 的 `k=v` 值并截断。
+
+    纯函数：None → ""；非 str 先 str() 兜底；任何失败返回占位，绝不抛异常
+    （响应体拼装路径不能因脱敏失败而中断）。
+    """
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        try:
+            text = str(text)
+        except Exception:
+            return "<error-text-unavailable>"
+    try:
+        out = _SECRET_KV_RE.sub(lambda m: m.group(1) + m.group(2) + "***", text)
+    except Exception:
+        out = "<error-text-unavailable>"
+    limit = max(0, int(limit or 0))
+    if limit and len(out) > limit:
+        out = out[:limit] + "…"
+    return out
+
+
+def storage_error_payload(exc, limit: int = STORAGE_ERROR_TEXT_LIMIT) -> dict | None:
+    """把 StorageError 转成脱敏白名单 dict（非 StorageError / 无字段 → None）。
+
+    返回 {op,status,kind,errorCode,requestId,message}；供 502 detail 使用。
+    """
+    if not isinstance(exc, StorageError):
+        return None
+    try:
+        diag = exc.diagnostics()
+    except Exception:
+        return None
+    if not any((diag.get("op"), diag.get("status"), diag.get("errorCode"),
+                diag.get("requestId"), diag.get("kind"))):
+        return None
+    diag["message"] = sanitize_error_text(diag.get("message"), limit=limit)
+    return diag
 
 
 class StorageBackend(ABC):
@@ -67,7 +181,29 @@ class StorageBackend(ABC):
 
     @abstractmethod
     def read_bytes(self, key: str) -> bytes | None:
-        """读取对象内容；不存在/失败返回 None。"""
+        """读取对象内容；不存在/失败返回 None（Issue #4413 S3：签名保持兼容）。
+
+        需要区分「缺包 / 无权限 / 上游故障」时用 `read_object`，禁止把 None 一律当缺包。
+        """
+
+    def read_object(self, key: str) -> tuple[bytes | None, str, dict | None]:
+        """带分类的读入口（Issue #4413 S3）：返回 (data, kind, detail)。
+
+        kind ∈ {ok, missing, denied, upstream, error}；detail 为脱敏白名单诊断字段
+        （缺失场景通常为 None）。基类默认实现按 `read_bytes` 结果推导——只有
+        后端能提供真实状态码时才应重写（OBS 已重写）。
+        """
+        try:
+            data = self.read_bytes(key)
+        except StorageError as e:
+            return None, (e.kind or STORAGE_KIND_ERROR), e.diagnostics()
+        except Exception as e:
+            return None, STORAGE_KIND_UPSTREAM, {"op": "get", "status": 0,
+                                                 "kind": STORAGE_KIND_UPSTREAM,
+                                                 "message": sanitize_error_text(e)}
+        if data is None:
+            return None, STORAGE_KIND_MISSING, None
+        return data, STORAGE_KIND_OK, None
 
     @abstractmethod
     def read_file(self, key: str, local_path: str) -> bool:

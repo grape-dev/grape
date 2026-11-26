@@ -30,6 +30,9 @@ _local = threading.local()
 _conns: dict[str, Any] = {}          # 仅放域级锁（domain_lock），连接改线程本地
 _forbidden: set[str] = set()         # 永久禁用（配置/鉴权类错误：重试也不会好）
 _retry_after: dict[str, float] = {}  # 临时失败的退避时间点（monotonic 秒）
+#: 跨域回落告警去重：进程级 set + 锁（每进程每域一次），不用 threading.local
+#: ——后者实为「每线程每域一次」，请求工作线程多时会重复刷同一条告警。
+_warned_cross_domains: set[str] = set()
 _RETRY_BACKOFF_S = 5.0
 #: 缓存连接的存活校验节流：空闲超过该秒数才 ping，避免每次取连接都多一次往返。
 _PING_IDLE_SECONDS = float(os.environ.get("DB_PING_IDLE_SECONDS", "30"))
@@ -124,18 +127,27 @@ ROLE_DOMAIN = {
 }
 
 
-def expected_db_name(role: str) -> str:
-    """本角色应当连的库名：取自该域 DSN 的 path。没有 DSN（单库模式）时返回空串。"""
-    domain = ROLE_DOMAIN.get((role or "").strip().lower())
-    if not domain:
-        return ""
-    dsn = dsn_of(domain)
+def database_of(domain: str) -> str:
+    """该域 DSN path 里的库名（脱敏：不含账号/口令/主机）；缺 DSN 或解析失败返回空串。
+
+    日志与启动自检用（`route=domain` 时"实际打到哪个库"）。`expected_db_name` 复用本函数，
+    不再各写一份 `parse_dsn` 解析。
+    """
+    dsn = dsn_of((domain or "").lower())
     if not dsn:
         return ""
     try:
         return (parse_dsn(dsn).get("database") or "").strip()
     except Exception:
         return ""
+
+
+def expected_db_name(role: str) -> str:
+    """本角色应当连的库名：取自该域 DSN 的 path。没有 DSN（单库模式）时返回空串。"""
+    domain = ROLE_DOMAIN.get((role or "").strip().lower())
+    if not domain:
+        return ""
+    return database_of(domain)
 
 
 def describe_connection() -> dict:
@@ -209,18 +221,134 @@ def warn_if_cross_domain_fallback(domain: str) -> None:
     actual = os.environ.get("DEVOPS_DB_NAME", "").strip()
     if not (expected and actual and expected != actual):
         return
-    flag = f"_warned_cross_{domain}"
-    if getattr(_local, flag, False):
-        return
-    setattr(_local, flag, True)
+    with _lock:
+        if domain in _warned_cross_domains:
+            return
+        _warned_cross_domains.add(domain)
     log.error(
         f"[db-guard] 跨域读 {domain} 缺 GRAPE_DSN_{domain.upper()}，回落到进程库 "
         f"{actual}（owner 库应为 {expected}）：同名 VIEW 列漂移会变成 1054/1146 的 500"
     )
 
 
+#: 域表归属抽样自检的关键表（Issue #3732）：每个有 DSN 的域必查的本域代表表，
+#: 优先级高于 owner_map 顺序取样——external_identities 是 1146 事故的实锤表。
+_CRITICAL_SAMPLE_TABLES = ("external_identities",)
+_SAMPLE_TABLES_PER_DOMAIN = 3
+
+
+def warn_domain_table_residency(role: str = "") -> list[str]:
+    """启动自检（Issue #3732）：域表 ↔ DSN 归属抽样校验，错配只告警不阻断。
+
+    两类错配（单库部署无任何 DSN 时整体 no-op，零噪音零回归）：
+    1. 有 DSN 的域：抽样其 table_ownership.json 归属关键表（mgmt 必抽
+       external_identities），经 information_schema 确认表在 DSN 指向的库里——
+       不在即 DSN 配错库（域 engine 建上去必然 1146）；
+    2. 多库拓扑下，非 mgmt 角色（worker/event）缺 GRAPE_DSN_MGMT——
+       mgmt 域表的跨域读会静默回落本进程库（runtime），正是本 Issue 的事故形态。
+
+    与 assert_role_database 的分工：后者 fail-fast 校验「本进程主库」；
+    本函数只 WARNING 校验「跨域 DSN 的表归属」，不阻断启动（应急可先跑）。
+    """
+    problems: list[str] = []
+    if not lib_enabled():
+        return problems
+    try:
+        from src.kernel import table_ownership
+        owners = table_ownership.owner_map()
+    except Exception as e:  # noqa: BLE001 - 自检失败不阻断启动
+        msg = f"[db-guard] 域表归属自检失败：无法加载 table_ownership 清单：{e}"
+        log.warning(msg)
+        problems.append(msg)
+        return problems
+    for dom in _VALID:
+        dsn = dsn_of(dom)
+        if not dsn:
+            continue
+        try:
+            db_name = str(parse_dsn(dsn).get("database") or "")
+        except Exception as e:  # noqa: BLE001
+            msg = f"[db-guard] {dom} 域 DSN 解析失败（GRAPE_DSN_{dom.upper()} 配置错误？）：{e}"
+            log.warning(msg)
+            problems.append(msg)
+            continue
+        tables = sorted(t for t, o in owners.items() if o == dom)
+        # 豁免名单只影响抽样：这些表由本仓之外的写入方维护，在抽样环境里本来就不存在，
+        # 每次启动都报「不在 DSN 库」是误报。归属本身仍留在 tables 段（F1/F2 指认的口径）。
+        excluded = table_ownership.residency_sample_excluded()
+        # 关键表（external_identities 等 1146 实锤表）不可被豁免：豁免名单只压缩普通抽样项，
+        # 否则一张误加的名单就能静默掉 #3732 的强制探针。
+        sample = [t for t in _CRITICAL_SAMPLE_TABLES if t in tables]
+        sample += [t for t in tables if t not in sample and t not in excluded][:_SAMPLE_TABLES_PER_DOMAIN]
+        if not sample:
+            continue
+        try:
+            conn = new_connection(dom)
+            try:
+                cur = conn.cursor()
+                for t in sample:
+                    cur.execute(
+                        "SELECT 1 FROM information_schema.tables "
+                        "WHERE table_schema=%s AND table_name=%s", (db_name, t))
+                    if not cur.fetchone():
+                        msg = (f"[db-guard] 域表归属错配：{dom} 域关键表 {t} 不在 "
+                               f"DSN 库 {db_name}（GRAPE_DSN_{dom.upper()} 指向的库缺表，"
+                               f"按域路由的读写必然 1146）")
+                        log.warning(msg)
+                        problems.append(msg)
+            finally:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as e:  # noqa: BLE001 - 自检失败不阻断启动
+            msg = f"[db-guard] {dom} 域表归属自检连接失败（domain={dom}）：{e}"
+            log.warning(msg)
+            problems.append(msg)
+    role_dom = ROLE_DOMAIN.get((role or "").strip().lower())
+    if role_dom and role_dom != "mgmt" and not dsn_of("mgmt"):
+        msg = (f"[db-guard] role={role} 检测到域 DSN（三库拓扑）但缺少 GRAPE_DSN_MGMT："
+               f"mgmt 域表（external_identities 等）跨域读将回落本进程库并触发 1146"
+               f"——请补 GRAPE_DSN_MGMT（参考 grape-systemd-run.sh 的 GRAPE_3DB_ENV）")
+        log.warning(msg)
+        problems.append(msg)
+    return problems
+
+
 def dsn_of(domain: str) -> str:
     return os.environ.get(f"GRAPE_DSN_{domain.upper()}", "").strip()
+
+
+def domain_route(domain: str) -> str:
+    """目标域的连接路由判定（不建连接，供「必须显式」的调用方使用）。
+
+    返回：
+      - ``owner``：有该域 DSN 且 lib 模式启用 → 走该域自有连接；
+      - ``process``：目标域就是当前进程域，或单库/共库拓扑（同名库）→ 安全复用进程连接；
+      - ``unavailable``：跨域且缺 DSN / DSN 指向不同库 → 只能静默回落进程库，
+        调用方必须显式降级（禁止把空结果当真实数据）。
+
+    背景（Issue #4336）：obs 预聚合写侧在 insight 库，读侧若在非 insight 进程且缺
+    ``GRAPE_DSN_INSIGHT``，``domain_db()`` 返回 None，旧 ``owner_db`` 会静默回落进程库，
+    把空 ``obs_metric_rollup`` 当成真实序列。
+    """
+    domain = (domain or "").strip().lower()
+    if domain not in _VALID:
+        raise ValueError(f"unknown domain: {domain}")
+    has_dsn = bool(dsn_of(domain))
+    if has_dsn and lib_enabled():
+        return "owner"
+    if current_domain() == domain:
+        return "process"
+    expected = os.environ.get(f"GRAPE_{domain.upper()}_DB_NAME", "").strip()
+    actual = os.environ.get("DEVOPS_DB_NAME", "").strip()
+    if expected and actual:
+        return "process" if expected == actual else "unavailable"
+    if not expected:
+        # 没有显式期望库名 → 无法断言是跨库；按单库/未知拓扑处理（零回归）。
+        return "process"
+    # expected 有值但进程库名未配置：无法确认打到同一库。
+    return "unavailable"
 
 
 def parse_dsn(dsn: str) -> dict:
@@ -484,6 +612,44 @@ def route_of(domain: str) -> str:
     if dsn_of(d):                    # 跨域且有 DSN：用该域连接
         return "domain"
     raise DomainUnavailable(d, f"GRAPE_DSN_{d.upper()} missing in a three-database topology")
+
+
+def host_label() -> str:
+    """降级告警用的主机名（PR #2002 R2 Nit：原 service/webhook 各定义一份）。
+
+    取不到留空——纯日志字段，绝不能影响主流程。
+    """
+    try:
+        return os.uname().nodename
+    except Exception:  # noqa: BLE001 - 仅日志字段
+        return ""
+
+
+def conn_facts(domain: str) -> str:
+    """日志用连接事实串：`route` / `target_db` / `pid` / `host`（脱敏，Issue #3909）。
+
+    为什么需要：跨域读失败时驱动异常文本里的 schema 名（如
+    `grape_prod_mgmt.scene_engine_detach_log`）是线上唯一线索，而「旧进程未重启」与
+    「新代码仍打 mgmt 库」两种根因的日志完全同形，验收无法分流。补上路由判定与目标库名后，
+    单行日志即可回答「这台主机、这个进程连的是哪个库」。
+
+    脱敏硬约束：只取路由判定与 DSN 的库名（`database_of`），绝不输出完整 DSN / 账号 / 口令。
+    """
+    route, target_db = "unknown", "-"
+    try:
+        route = route_of(domain)
+    except DomainUnavailable:
+        # 三库拓扑缺 GRAPE_DSN_<DOMAIN>：连目标都没有——这本身就是结论（不是回落主库）
+        route = "unavailable"
+    except Exception as _e:  # noqa: BLE001 - 仅日志字段
+        log.debug(f"route_of({domain!r}) failed while building conn facts: {_e}")
+    else:
+        if route == "domain":
+            target_db = database_of(domain) or "-"
+        else:  # local：进程主库（单库拓扑或本域进程）
+            target_db = os.environ.get("DEVOPS_DB_NAME", "").strip() or "(process main)"
+    return (f"route={route} target_db={target_db} "
+            f"pid={os.getpid()} host={host_label() or '-'}")
 
 
 @contextmanager

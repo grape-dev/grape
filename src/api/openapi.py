@@ -7,10 +7,13 @@
 - 对外 operation 的 `operation_id` 由 routes 侧显式声明（契约友好，CLI 按 tag+动词命名）。
 - 版本号由 FastAPI `app.version` 承载（2.1.0），bump 触发 CLI 自动拉新。
 """
+import copy
 from datetime import datetime, timezone
 import json
+import logging
 import os
 import re
+import weakref
 
 from fastapi.openapi.utils import get_openapi
 
@@ -22,6 +25,8 @@ from fastapi.routing import APIRoute
 from src.api.contract_versioning import build_changelog, load_contract_baseline
 
 _METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
+
+log = logging.getLogger(__name__)
 
 # FastAPI 路由模板 `/contents/{path:path}` → OpenAPI 路径 `/contents/{path}`
 _PATH_PARAM_CONV = re.compile(r"\{(\w+):\w+\}")
@@ -74,7 +79,14 @@ def _iter_routes(route):
 # 视为「对外安全路由」的认证依赖名（契约收录范围）
 _PUBLIC_AUTH_DEPS = frozenset({
     "get_current_user_or_api_key",
+    # Issue #3855：官方技能改名/详情同时服务普通用户与管理台 JWT（admin_accounts）。
+    "get_current_user_or_api_key_or_admin",
     "get_user_or_none",  # a2a 软认证（JWT/session/api key 任一；None 交给内部 bot 鉴权）
+    # Issue #3396：角色标签写权限依赖（平台管理员 JWT / 用户认证二选一，
+    # session_token 体内拒绝）——挂载端点对外（PUT /runtimes/{id}/tags）。
+    # 2026-11-24 裁定：本机直连（cred=0）任意登录用户可改，凭据引擎仍走归属矩阵；
+    # 依赖名与 token_scope 不变。
+    "_resolve_user_or_platform_admin",
 })
 
 # session 强制但依赖链不可见（体内 `_repo_token`/`_repo_platform_token` 判 auth_type）的 operation_id。
@@ -115,10 +127,13 @@ def route_is_public(route) -> bool:
 def token_scope(route) -> str | None:
     """推导对外路由的 token 作用域（`x-token-scope`）：
 
-    - 依赖链命中 `require_no_session_token`                → user_only（156 处 D 类管理端点）
+    - 依赖链命中 `require_no_session_token_or_admin` → user_or_admin
+      （D 类管理端点 + 管理台 JWT；session token 仍拒绝，Issue #3855）
+    - 依赖链命中 `require_no_session_token` → user_only
     - operation_id 在 `_SESSION_ONLY_OPERATIONS` 或路径前缀命中
       `_SESSION_ONLY_PATH_PREFIXES`                          → session_only（git-repo 传输/凭据）
-    - 依赖链命中 `get_current_user_or_api_key` / `get_user_or_none` → dual
+    - 依赖链命中 `get_current_user_or_api_key` / `get_current_user_or_api_key_or_admin`
+      / `get_user_or_none`                                   → dual
     - 其余（依赖链无对外认证）                               → None（不进契约或未知）
     """
     if not isinstance(route, APIRoute):
@@ -128,7 +143,12 @@ def token_scope(route) -> str | None:
     path = getattr(route, "path", "") or ""
     if op_id in _SESSION_ONLY_OPERATIONS or path.startswith(_SESSION_ONLY_PATH_PREFIXES):
         return "session_only"
+    if "require_no_session_token_or_admin" in names:
+        return "user_or_admin"
     if "require_no_session_token" in names:
+        return "user_only"
+    # Issue #3396：写权限收紧依赖同样体内拒绝 session_token（账户/平台管理语义）→ user_only
+    if "_resolve_user_or_platform_admin" in names:
         return "user_only"
     if names & _PUBLIC_AUTH_DEPS:
         return "dual"
@@ -177,7 +197,7 @@ def _event_only_openapi_paths(prefixes=("/api/a2a",)) -> dict:
     return merged
 
 
-def _side_process_openapi_paths(router, prefixes) -> dict:
+def _side_process_openapi_paths(router, prefixes) -> tuple[dict, dict]:
     """把只注册在其它进程（Event / Worker / Insight）的路由并入契约（仅 schema）。
 
     四进程拆分后，a2a 只在 Event、runtime 全量路由只在 Worker、/api/obs 只在 Insight，
@@ -194,7 +214,7 @@ def _side_process_openapi_paths(router, prefixes) -> dict:
     try:
         from fastapi import FastAPI
     except Exception:  # pragma: no cover
-        return {}
+        return {}, {}
 
     scopes: dict = {}
     for r in getattr(router, "routes", []) or []:
@@ -235,6 +255,62 @@ def _side_process_openapi_paths(router, prefixes) -> dict:
     # 子 app 的 components.schemas 必须一起并入，否则 $ref 悬空（CLI/agent 解析不到 body 结构）
     sub_schemas = dict((sub_schema.get("components", {}) or {}).get("schemas") or {})
     return merged, sub_schemas
+
+
+# Issue #4326：只在 legacy 单进程入口（src/api/main.py）注册的路由族。
+# 四进程 mgmt 不挂这些 router，但 `contracts/openapi_baseline.json` 的组集合包含
+# plugin / plugins / sandbox 三组（基线由 legacy 全量渲染生成）——契约 owner 合并时
+# 必须一并补齐，否则合并结果永远缺这三组、门禁恒红。
+_LEGACY_ONLY_ROUTERS = (
+    ("src.domains.mgmt.routes.plugin_exec", "/api/plugins"),
+    ("src.domains.mgmt.routes.plugins", "/api/plugins"),
+    ("src.domains.mgmt.routes.plugins_agent", "/api/plugins"),
+    ("src.domains.mgmt.routes.plugin_market", "/api/plugin-market"),
+    ("src.domains.mgmt.routes.sandbox_admin", "/admin/sandbox"),
+)
+
+
+_LEGACY_SPEC_CACHE: dict | None = None
+
+
+def legacy_only_contract_spec() -> dict:
+    """legacy 单进程入口专属端点的契约片段（Issue #4326：plugin/plugins/sandbox 三组）。
+
+    与 `_side_process_openapi_paths` 同口径：临时 app 渲染 router schema，按前缀挑出
+    对外（`token_scope` 非 None）条目并注入 security / `x-token-scope`；
+    **只并 schema，不注册真实路由**（mgmt 进程不因此新增端点）。
+
+    返回 `{"paths": {...}, "components": {"schemas": {...}}}`；单个 router 缺失只 WARNING
+    跳过（契约聚合失败不应阻断启动，缺失组由合并后门禁标注），且**不缓存残缺结果**
+    （后台重试时仍可补齐）。
+    """
+    global _LEGACY_SPEC_CACHE
+    if _LEGACY_SPEC_CACHE is not None:
+        return json.loads(json.dumps(_LEGACY_SPEC_CACHE))
+
+    from importlib import import_module
+
+    paths: dict = {}
+    schemas: dict = {}
+    complete = True
+    for module, prefix in _LEGACY_ONLY_ROUTERS:
+        try:
+            router = getattr(import_module(module), "router")
+        except Exception as e:  # pragma: no cover - 半套代码/可选依赖
+            log.warning("openapi legacy-only merge skipped %s: %s", module, e)
+            complete = False
+            continue
+        _paths, _schemas = _side_process_openapi_paths(router, (prefix,))
+        for _p, _ops in _paths.items():
+            bucket = paths.setdefault(_p, {})
+            for _m, _op in _ops.items():
+                bucket.setdefault(_m, _op)
+        for _name, _sch in _schemas.items():
+            schemas.setdefault(_name, _sch)
+    spec = {"paths": paths, "components": {"schemas": schemas}}
+    if complete:
+        _LEGACY_SPEC_CACHE = spec
+    return json.loads(json.dumps(spec))
 
 
 import pathlib as _pl
@@ -467,6 +543,112 @@ def operations_of(paths: dict) -> dict[str, tuple[str, str]]:
     return ops
 
 
+# ===== 能力位（Issue #4081：调用侧「先查后调」，确定性降级）=====
+
+# 插件代理两端点的登记 operationId（单一事实源 = contracts/required_operations.json，
+# 这里只列需要对外announce 的子集；清单里没有对应条目时按「未实现」处理）。
+PLUGIN_AGENT_OPERATIONS = ("plugins_agent_installed", "plugins_agent_report_missing")
+
+_CAPABILITY_CACHE_TTL = 30.0
+# id(app) -> (expires_at, weakref(app), payload)。带 weakref 是为了防 id() 复用：
+# 旧 app 被回收后 id 可能落到新 app 上，若不核对对象身份就会把旧能力位当成新 app 的。
+_capability_cache: dict = {}
+
+# 命名空间兜底路由（Issue #4081）的 endpoint 名与展开后路径，用于定位它在路由表中的
+# 位置；两者任一命中即视为兜底（改名/改前缀时守卫仍生效，不会静默退化为「只看存在性」）。
+_PLUGIN_AGENT_FALLBACK_ENDPOINT = "unimplemented_plugin_agent_operation"
+_PLUGIN_AGENT_FALLBACK_PATH = "/api/plugins/agent/{rest:path}"
+
+
+def _route_index(app) -> tuple[dict, int | None]:
+    """app.routes → ({（path, METHOD）: 首个注册下标}, 兜底路由下标)。
+
+    fastapi>=0.140 的 `include_router` 是惰性 `_IncludedRouter` 包装，必须经
+    `_iter_routes` 展开才能看到 APIRoute（与契约渲染同一套取路由逻辑）。
+    """
+    index: dict = {}
+    fallback = None
+    i = 0
+    for route in getattr(app, "routes", None) or []:
+        for r in _iter_routes(route):
+            path = getattr(r, "path", "") or ""
+            endpoint = getattr(r, "endpoint", None)
+            if fallback is None and (
+                    getattr(endpoint, "__name__", "") == _PLUGIN_AGENT_FALLBACK_ENDPOINT
+                    or path == _PLUGIN_AGENT_FALLBACK_PATH):
+                fallback = i
+            for method in (getattr(r, "methods", None) or set()):
+                index.setdefault((path, str(method).upper()), i)
+            i += 1
+    return index, fallback
+
+
+def _registered_pairs(app) -> set:
+    """app.routes → {(path, "METHOD")}：方法级注册面（含 include_in_schema=False 的路由）。"""
+    return set(_route_index(app)[0])
+
+
+def plugin_agent_capabilities(app) -> dict:
+    """插件代理能力位：两端点在本实例是否可被真实命中（operationId + method 匹配）。
+
+    数据源 = `load_required_operations()`（#2081 单一事实源）+ app.routes 实际注册面。
+    与 `contract_integrity()` 的差异：后者用渲染后的 schema（`custom_openapi` 按
+    `_PUBLIC_AUTH_DEPS` 过滤），这里用全量路由表——探针不能依赖渲染（降级态会抛
+    `ContractDegradedError`）。两端点依赖都在白名单内，当前结论一致。对外经
+    `GET /api/plugins/agent/capabilities` 暴露（`/api/ping` 由 worker 进程承载、
+    没有本 router，见 deploy/nginx-grape-cluster.conf）：调用侧先查后调，缺端点时
+    确定性降级，而不是靠试错拿 404/405。
+
+    30s TTL 缓存：路由表在进程生命周期内不变，避免每次探针都遍历 routes。
+    """
+    import time as _t
+
+    now = _t.time()
+    cached = _capability_cache.get(id(app))
+    if cached and now < cached[0]:
+        ref = cached[1]
+        if ref is None or ref() is app:
+            return copy.deepcopy(cached[2])
+    result = _build_plugin_agent_capabilities(app)
+    try:
+        ref = weakref.ref(app)
+    except TypeError:  # 不支持弱引用的对象（测试替身）：退化为不做身份核对
+        ref = None
+    _capability_cache[id(app)] = (now + _CAPABILITY_CACHE_TTL, ref, result)
+    return copy.deepcopy(result)
+
+
+def _build_plugin_agent_capabilities(app) -> dict:
+    try:
+        required = load_required_operations()
+    except Exception as exc:  # 清单缺失/损坏：fail-closed 报告为不可用，不抛给探针
+        return {"available": False, "installed": False, "report_missing": False,
+                "missing_operations": [],
+                "error": f"required_operations_unavailable: {exc}"}
+    index, fallback = _route_index(app)
+    missing, flags = [], {}
+    for oid in PLUGIN_AGENT_OPERATIONS:
+        pair = required.get(oid)
+        if pair is None:
+            missing.append({"operationId": oid, "method": "", "path": ""})
+            flags[oid] = False
+            continue
+        path, method = pair
+        idx = index.get((path, str(method).upper()))
+        # 首个命中必须早于命名空间兜底：兜底若排在前面会先匹配并返 501，此时报
+        # available=true 就是「能力位说谎 + 端点被吞」（跨文件 include 顺序漂移）。
+        ok = idx is not None and (fallback is None or idx < fallback)
+        if not ok:
+            missing.append({"operationId": oid, "method": method, "path": path})
+        flags[oid] = ok
+    return {
+        "available": not missing,
+        "installed": flags.get("plugins_agent_installed", False),
+        "report_missing": flags.get("plugins_agent_report_missing", False),
+        "missing_operations": missing,
+    }
+
+
 def fmt_operation(oid: str, path: str, method: str) -> str:
     """操作三元组可定位格式（门禁失败信息 / 降级错误信息共用）："oid (METHOD path)"。
 
@@ -556,11 +738,52 @@ def contract_integrity(schema: dict) -> dict:
 _BASELINE_FLOOR_RATIO = 0.9
 
 
+def enforce_contract_integrity(schema: dict) -> dict:
+    """合并后契约完整性门禁（Issue #4326：作用域从「逐进程、合并前」上移到「合并后」）。
+
+    - 严格口径：`contract_integrity` 的 `complete`（组集合双向钉死 + 端点数精确相等 +
+      登记清单全量在场）任一不满足 → `ContractDegradedError(report)`；
+    - 门禁错误透传 `ContractDegradedError`，基线缺失/损坏等基础设施错误转
+      `RuntimeError`（与 `custom_openapi` 既有口径一致，不静默吞掉）；
+    - 返回完整性报告，供 fail-open 落盘路径标注 `x-contract-missing-groups`。
+    """
+    try:
+        report = contract_integrity(schema)
+    except ContractDegradedError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"contract integrity check error: {e}")
+    if not report.get("complete"):
+        raise ContractDegradedError(report)
+    return report
+
+
+def own_process_contract_gate(schema: dict) -> None:
+    """逐进程/legacy 渲染门禁（Issue #4326：宽松口径，仅拒缺失组与缺失操作）。
+
+    严格口径（额外组 / 端点数精确相等）只适用于合并后的对外契约，由
+    `enforce_contract_integrity` 在 `openapi_merge.build_contract` / `dump_contract`
+    执行。legacy 单进程 `src/api/main.py` 的 `/openapi.json` 直接渲染本进程 spec，
+    基线含 tasks 等其它进程组、且可能有额外组（如 engines），按合并口径校验会 500。
+    """
+    try:
+        report = contract_integrity(schema)
+        if report.get("missing_groups") or report.get("missing_operations"):
+            raise ContractDegradedError(report)
+    except ContractDegradedError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"contract integrity check error: {e}")
 
 
 def custom_openapi(app, check_baseline: bool = True):
     """定制 /openapi.json 渲染：注入 securitySchemes + 只保留对外安全路由 + 逐操作 security。"""
     if app.openapi_schema:
+        # Issue #4326：缓存 schema 可能来自 `check_baseline=False` 的局部渲染——此时再以
+        # True 调用不能被缓存静默放行，须按本进程口径补过门禁后打标记。
+        if check_baseline and not getattr(app, "_contract_baseline_ok", False):
+            own_process_contract_gate(app.openapi_schema)
+            app._contract_baseline_ok = True
         return app.openapi_schema
     schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
     schema.setdefault("components", {})["securitySchemes"] = _SECURITY_SCHEMES
@@ -645,22 +868,28 @@ def custom_openapi(app, check_baseline: bool = True):
     # Issue #2837（等价 #2783）：挂牌登记表 → deprecated / x-deprecated-since /
     # x-deprecated-replacement（挂牌态随契约发布，可从冻结发布快照机器读取；
     # 登记漂移在契约域 fail-fast）。空登记表时本调用是 no-op。
-    from src.domains.contracts.deprecation import apply_deprecation_markup
-    apply_deprecation_markup(schema)
+    # Issue #3756：登记表**缺失/不可读**时，读接口不应整体 500——本步单独降级，
+    # 根级打 x-degraded 并 WARNING。只捕获 RegistryUnavailable：登记表损坏、
+    # 条目非法、挂牌位置漂移仍是数据面错误，继续 fail-fast（#2837 挂牌承诺）。
+    # import 也放在 try 之外：半套代码（模块缺失）不得被误吞成 200。
+    from src.domains.contracts.deprecation import (
+        RegistryUnavailable,
+        apply_deprecation_markup,
+    )
+    try:
+        apply_deprecation_markup(schema)
+    except RegistryUnavailable as _de:
+        schema.setdefault("x-degraded", "deprecation-registry-missing")
+        log.warning(
+            "openapi deprecation markup degraded (registry missing/unreadable): %s", _de)
     attach_contract_meta(schema)  # Issue #1863 ③：元信息透出（x-endpoint-count/x-groups/x-source-commit/x-generated-at）
-    # Issue #1863/#2080/#2081：契约完整性 fail-fast——必需操作缺失/端点数偏离基线即拒出契约。
+    # Issue #1863/#2080/#2081：契约完整性 fail-fast——必需操作缺失即拒出契约。
+    # 合并后契约的额外组/端点数严格口径由 enforce_contract_integrity 在聚合器执行。
     # check_baseline=False 供测试/局部渲染上下文跳过（weekly 口径）；生产默认 True。
     if not check_baseline:
         app.openapi_schema = schema
         return schema
-    try:
-        _report = contract_integrity(schema)
-        _bad = _report.get("missing_groups") or _report.get("missing_operations") or _report.get("degraded")
-        if _bad:
-            raise ContractDegradedError(_report)
-    except ContractDegradedError:
-        raise
-    except Exception as _e:
-        raise RuntimeError(f"contract integrity check error: {_e}")
+    own_process_contract_gate(schema)
+    app._contract_baseline_ok = True
     app.openapi_schema = schema
     return schema

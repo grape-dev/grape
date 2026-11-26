@@ -12,6 +12,14 @@
           <span>{{ titleText }}</span>
         </h3>
 
+        <!-- Issue #4254：自注册非白名单用户内测提示（非阻断） -->
+        <div v-if="betaHint" class="bd__beta">
+          <span class="bd__betatext">{{ t('beta_hint_text') }}</span>
+          <button type="button" class="bt bt-s bt-o bd__betabtn" @click="openBetaApply">
+            {{ t('beta_hint_apply') }}
+          </button>
+        </div>
+
         <!-- 非引导页上下文 + 未开通 OAuth → 指路凭据管理（不在账号绑定域给 PAT 表单） -->
         <template v-if="!oauthConfigured && !allowPat">
           <p class="bd__hint">{{ t('bind_unavailable_hint') }}</p>
@@ -53,12 +61,22 @@
               />
             </div>
             <div v-if="patError" class="bd__err">{{ patError }}</div>
+            <div v-if="patWarning" class="bd__warn">
+              {{ patWarning }}
+              <a v-if="patUrl" :href="patUrl" target="_blank" rel="noopener noreferrer">{{
+                t('open_token_page')
+              }}</a>
+            </div>
             <details class="bd__help">
               <summary>{{ t('how_to_get_token') }}</summary>
               <div>{{ helpSteps }}</div>
             </details>
-            <button class="bt bt-p bd__wide" :disabled="busy" @click="savePat()">
+            <button v-if="!patWarning" class="bt bt-p bd__wide" :disabled="busy" @click="savePat()">
               {{ busy ? t('verifying') : t('confirm_bind') }}
+            </button>
+            <!-- 缺 workflow：保留弹窗展示预警与重新创建令牌入口，确认后再关闭/emit（Spec） -->
+            <button v-else class="bt bt-o bd__wide" @click="ackPatWarning()">
+              {{ t('close') }}
             </button>
           </div>
         </template>
@@ -93,6 +111,7 @@ const props = defineProps({
   // chrome：历史上下文标记（引导页传 'shell'）；外框两种上下文同为 440px 玻璃卡片，
   // 且样式由本组件自带，不依赖宿主页面 scoped CSS。
   chrome: { type: String, default: 'account' },
+  betaHint: { type: Boolean, default: false },
 })
 const emit = defineEmits(['close', 'bound'])
 
@@ -107,6 +126,17 @@ function t(key, vars) {
     if (got && got !== full) return got
   }
   return key
+}
+// popup 回传的错误码一律走 i18n（键在 app.login.oauth_error_<code>）。此前直接
+// toast 原始码，用户看到的是 "bind_conflict" 这种英文枚举——2026-11-24 修。
+// WHITELIST:* 里夹带的是一次性票据，绝不能回显，单独归一到白名单文案。
+function bindErrorText(code) {
+  const raw = String(code || '')
+  if (!raw) return t('bind_failed_retry')
+  if (raw.indexOf('WHITELIST') === 0) return t('whitelist_title') || t('bind_failed_retry')
+  const key = 'oauth_error_' + raw
+  const got = t(key)
+  return got && got !== key ? got : raw // 未知码保留原值，便于排障
 }
 try {
   G.window.addEventListener('grape:langchange', () => { langVer.value += 1 })
@@ -134,13 +164,23 @@ const visible = ref(false)
 const tab = ref('oauth')
 const token = ref('')
 const patError = ref('')
+const patWarning = ref('')
 const busy = ref(false)
 const transferTicket = ref('')
 const transferError = ref('')
 
+// Issue #4254：内测申请入口（优先复用壳内既有申请弹窗，降级跳转申请页）
+function openBetaApply() {
+  if (G.app && typeof G.app.openBetaApply === 'function') {
+    G.app.openBetaApply()
+    return
+  }
+  G.window.location.href = '/static-vue/beta-apply'
+}
+
 // 官方实测过的预选参数链接优先；其余平台取平台卡 pat_create_url；都没有就不渲染按钮
 const PAT_CREATE_URLS = {
-  github: 'https://github.com/settings/tokens/new?scopes=repo&description=Grape%20DevOps',
+  github: 'https://github.com/settings/tokens/new?scopes=repo,workflow,admin:repo_hook&description=Grape%20DevOps',
   gitcode: 'https://gitcode.com/setting/token-classic/create',
 }
 const patUrl = computed(function () {
@@ -170,6 +210,7 @@ watch(
       tab.value = oauthConfigured.value ? 'oauth' : 'pat'
       token.value = ''
       patError.value = ''
+      patWarning.value = ''
       transferTicket.value = ''
       transferError.value = ''
       busy.value = false
@@ -280,7 +321,7 @@ function startOauth() {
             .catch(function () {
               finish(false, t('transfer_context_expired'))
             })
-        } else finish(false, d2.error)
+        } else finish(false, bindErrorText(d2.error))
       }
       G.window.addEventListener('message', onMsg)
       pollId = setInterval(function () {
@@ -327,13 +368,25 @@ function savePat() {
   patError.value = ''
   const body = { platform_tokens: {} }
   body.platform_tokens[props.provider] = val
-  G.API.put('/settings/credentials', body, 15000)
-    .then(function () {
+  // Issue #4301: backend verify budget is 30s; a 15s client timeout reports
+  // failure while the server has already stored the credential.
+  G.API.put('/settings/credentials', body, 35000)
+    .then(function (resp) {
       busy.value = false
-      return refreshRelations()
-    })
-    .then(function () {
-      bindOk()
+      const warnings = (resp && resp.scope_warnings) || []
+      warnings.forEach(function (w) {
+        if (G.app && G.app.showToast) G.app.showToast(w, 'warning')
+      })
+      const missing = (resp && resp.missing_scopes && resp.missing_scopes[props.provider]) || []
+      if (missing.indexOf('workflow') >= 0) {
+        // Spec：缺 workflow 不立即 emit('bound')（父组件会立刻关弹窗/跳转，预警
+        // 与重新创建令牌入口不可达）。仿 PatDialog：保留弹窗，用户确认后再关闭。
+        patWarning.value = t('github_workflow_scope_missing')
+        return refreshRelations()
+      }
+      return refreshRelations().then(function () {
+        bindOk()
+      })
     })
     .catch(function (e) {
       busy.value = false
@@ -344,6 +397,13 @@ function savePat() {
       }
       patError.value = translateError(e)
     })
+}
+
+function ackPatWarning() {
+  patWarning.value = ''
+  refreshRelations().then(function () {
+    bindOk()
+  })
 }
 
 function confirmTransfer() {
@@ -409,6 +469,25 @@ function confirmTransfer() {
 .bd__tabs {
   margin-bottom: 16px;
 }
+/* Issue #4254：自注册非白名单用户内测提示（非阻断） */
+.bd__beta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 159, 10, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(255, 159, 10, 0.28);
+}
+.bd__betatext {
+  font-size: 12px;
+  color: var(--t2);
+  line-height: 1.6;
+}
+.bd__betabtn {
+  align-self: flex-start;
+}
 .bd__hint {
   margin-bottom: 16px;
   line-height: 1.6;
@@ -438,6 +517,20 @@ function confirmTransfer() {
   padding: 4px 0;
   color: var(--r);
   font-size: 12px;
+}
+.bd__warn {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--c-warning);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--c-warning) 8%, transparent);
+  color: var(--c-warning);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.bd__warn a {
+  margin-left: 6px;
+  text-decoration: underline;
 }
 .bd__help {
   margin: 8px 0;
