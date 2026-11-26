@@ -21,3 +21,8 @@
       派发 /tmp 见底独立错误码 `TMP_HEADROOM_EXHAUSTED`（带水位/阈值，不再报 ENGINE_OFFLINE）、
       节点指标采样按 `last_seen_at` 时效窗跳过失联 host、`SWEEPER_TMP_PATTERNS` env 覆盖拒收过宽模式、
       5 个文件补尾换行
+- [x] T15 PR #2308 复审（第三轮）Required：失联 host 的已导出 gauge 序列必须 `remove()`（跟踪
+      `_exported_node_hosts`，先摘后 set），补「新鲜导出 → 转失联/行被删 → 序列从 /metrics 消失」
+      与「复活后重新导出」用例
+- [x] T16 PR #2308 复审（第三轮）Optional：`TMP_HEADROOM_EXHAUSTED` 仅在全部成员被 /tmp 拦下时
+      归类；混合失败沿用 `ENGINE_OFFLINE` 并在报文并列容量原因（不写 TMP 指纹）+ 补测

@@ -49,7 +49,14 @@
    `prometheus_client` 且配置了 `METRICS_ADDR` 的进程上导出。
 
 节点侧采样按 `last_seen_at` 时效窗（`GRAPE_NODE_TMP_STALE_SECONDS`，默认 3600s）跳过失联 host：
-否则失联 worker 的最后读数会把 `GrapeWorkerTmpUsageCritical`（`for: 5m`）永久钉住。
+否则失联 worker 的最后读数会把 `GrapeWorkerTmpUsageCritical`（`for: 5m`）永久钉住。**跳过之外还要
+摘序列**：`prometheus_client` 的 labeled child 一旦导出就常驻进程，只 `continue` 会让 92% 的读数继续
+被抓取。故模块级 `_exported_node_hosts` 记录上轮导出过的 host，本轮消失（转失联 / 行被删）的 host
+对 3 条 node gauge 调 `remove(host)`（先摘后 set，避免误伤本轮复活的 host；no-op 桩无 `remove` 时静默）。
+
+派发侧分类：只有**全部绑定成员**都被 /tmp 拦下才记 `TMP_HEADROOM_EXHAUSTED`；「部分真离线 + 部分
+/tmp 见底」的混合失败沿用 `ENGINE_OFFLINE`（保住指纹与存量库回推口径），报文并列报出被容量拦下的
+成员数与最差水位，值守可区分「谁挂了 / 谁满了」。
 
 上线验收：在控制面 `/metrics` 抓 `grape_node_tmp_used_ratio` 有值（覆盖所有在线 worker）；
 在缺 `agent_tasks` 的 worker 节点日志上确认出现 `tmp janitor: removed N items, freed X bytes`,
