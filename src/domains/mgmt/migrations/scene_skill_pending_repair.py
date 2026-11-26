@@ -34,11 +34,13 @@ def _skill_scope(skill_id: int) -> str:
         return ""
 
 
-def _resolve_allowed(skill_name: str, repo_key: str) -> int:
+def _resolve_allowed(skill_name: str, repo_key: str, user_id: int = 0,
+                     allow_user: bool = False) -> int:
     from src.domains.mgmt.user.db import resolve_skill_id
 
     return int(resolve_skill_id(skill_name, repo_key=repo_key or "",
-                                allow_user=False) or 0)
+                                user_id=user_id if allow_user else 0,
+                                allow_user=allow_user) or 0)
 
 
 def _user_only(skill_name: str, repo_key: str) -> bool:
@@ -53,8 +55,10 @@ def _user_only(skill_name: str, repo_key: str) -> bool:
         return False
 
 
-def _rewrite_nodes(nodes: list, *, repo_key: str, allow_user: bool) -> tuple[bool, dict]:
-    stats = {"rewritten": 0, "cleared": 0, "filled": 0, "pending_marked": 0}
+def _rewrite_nodes(nodes: list, *, repo_key: str, allow_user: bool,
+                   user_id: int = 0) -> tuple[bool, dict]:
+    stats = {"rewritten": 0, "cleared": 0, "filled": 0, "pending_marked": 0,
+             "dangling_cleared": 0}
     changed = False
     for node in nodes or []:
         if not isinstance(node, dict) or node.get("enabled") is False:
@@ -66,16 +70,23 @@ def _rewrite_nodes(nodes: list, *, repo_key: str, allow_user: bool) -> tuple[boo
             cur = int(node.get("skill_id") or 0)
         except (TypeError, ValueError):
             cur = 0
-        if cur and _skill_scope(cur) == "user":
+        cur_scope = _skill_scope(cur)
+        # 悬空 id（技能已删/停用）→ 清 0 后按名重解析，与旧迁移 202611240002 同口径。
+        if cur and not cur_scope:
+            cur = 0
+            node.pop("skill_id", None)
+            stats["dangling_cleared"] += 1
+            changed = True
+        if cur and cur_scope == "user":
             if allow_user:
                 continue
-            sid = _resolve_allowed(name, repo_key)
+            sid = _resolve_allowed(name, repo_key, user_id=user_id,
+                                   allow_user=allow_user)
             if sid:
                 if int(node.get("skill_id") or 0) != sid:
                     node["skill_id"] = sid
                     stats["rewritten"] += 1
-                if node.pop("skill_pending", None) is not None:
-                    pass
+                node.pop("skill_pending", None)
             else:
                 node.pop("skill_id", None)
                 if node.get("skill_pending") != name:
@@ -84,7 +95,8 @@ def _rewrite_nodes(nodes: list, *, repo_key: str, allow_user: bool) -> tuple[boo
             changed = True
             continue
         if not cur:
-            sid = _resolve_allowed(name, repo_key)
+            sid = _resolve_allowed(name, repo_key, user_id=user_id,
+                                   allow_user=allow_user)
             if sid:
                 node["skill_id"] = sid
                 node.pop("skill_pending", None)
@@ -114,7 +126,10 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
     if conn is None:
         conn = db
     report = {"scanned_rows": 0, "updated_rows": 0, "rewritten": 0,
-              "cleared": 0, "filled": 0, "pending_marked": 0}
+              "cleared": 0, "filled": 0, "pending_marked": 0,
+              "dangling_cleared": 0}
+    # Issue #4040 QA：读全表 + 计算 + 逐行 UPDATE 必须在同一锁窗口内完成，
+    # 否则锁外计算期间其它进程写入会被旧的 nodes_json 覆盖（丢失更新）。
     with db_lock:
         c = conn.cursor()
         rows = c.execute(
@@ -122,76 +137,90 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
         ).fetchall() or []
         try:
             market_rows = c.execute(
-                "SELECT id, repo_key, nodes_json FROM scene_market"
+                "SELECT id, repo_key, source_user_id, nodes_json FROM scene_market"
             ).fetchall() or []
         except Exception as e:  # noqa: BLE001 - 表缺失时跳过市场模板
             log.warning(f"202611260015: scene_market read failed: {e}")
             market_rows = []
 
-    for row_id, repo_key, nodes_json in rows:
-        report["scanned_rows"] += 1
-        try:
-            nodes = json.loads(nodes_json or "[]")
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"202611260015: bad nodes_json (scene row={row_id}): {e}")
-            continue
-        if not isinstance(nodes, list) or not nodes:
-            continue
-        changed, part = _rewrite_nodes(nodes, repo_key=repo_key or "", allow_user=False)
-        _merge(report, part)
-        if changed:
-            with db_lock:
+        for row_id, repo_key, nodes_json in rows:
+            report["scanned_rows"] += 1
+            try:
+                nodes = json.loads(nodes_json or "[]")
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"202611260015: bad nodes_json (scene row={row_id}): {e}")
+                continue
+            if not isinstance(nodes, list) or not nodes:
+                continue
+            changed, part = _rewrite_nodes(nodes, repo_key=repo_key or "",
+                                           allow_user=False)
+            _merge(report, part)
+            if changed:
                 conn.cursor().execute(
                     "UPDATE devops_pipeline_scene SET nodes_json=? WHERE id=?",
                     (json.dumps(nodes, ensure_ascii=False), row_id))
                 conn.commit()
-            report["updated_rows"] += 1
+                report["updated_rows"] += 1
 
-    for row_id, repo_key, nodes_json in market_rows:
-        report["scanned_rows"] += 1
-        try:
-            nodes = json.loads(nodes_json or "[]")
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"202611260015: bad nodes_json (market row={row_id}): {e}")
-            continue
-        if not isinstance(nodes, list) or not nodes:
-            continue
-        # user 市场行（repo_key 为空）允许引用本人技能；repo 行按场景口径收敛。
-        allow_user = not (repo_key or "")
-        changed, part = _rewrite_nodes(nodes, repo_key=repo_key or "",
-                                       allow_user=allow_user)
-        _merge(report, part)
-        if changed:
-            with db_lock:
+        for row_id, repo_key, source_user_id, nodes_json in market_rows:
+            report["scanned_rows"] += 1
+            try:
+                nodes = json.loads(nodes_json or "[]")
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"202611260015: bad nodes_json (market row={row_id}): {e}")
+                continue
+            if not isinstance(nodes, list) or not nodes:
+                continue
+            # user 市场行（repo_key 为空）允许引用本人技能（沿用旧迁移 source_user_id）。
+            allow_user = not (repo_key or "")
+            changed, part = _rewrite_nodes(
+                nodes, repo_key=repo_key or "", allow_user=allow_user,
+                user_id=int(source_user_id or 0))
+            _merge(report, part)
+            if changed:
                 conn.cursor().execute(
                     "UPDATE scene_market SET nodes_json=? WHERE id=?",
                     (json.dumps(nodes, ensure_ascii=False), row_id))
                 conn.commit()
-            report["updated_rows"] += 1
+                report["updated_rows"] += 1
 
     log.info(
         "202611260015 scene skill user-reference repair report: "
         f"scanned_rows={report['scanned_rows']} updated_rows={report['updated_rows']} "
         f"rewritten={report['rewritten']} cleared={report['cleared']} "
-        f"filled={report['filled']} pending_marked={report['pending_marked']}")
+        f"filled={report['filled']} pending_marked={report['pending_marked']} "
+        f"dangling_cleared={report['dangling_cleared']}")
     return report
 
 
 def verify_scene_skill_pending(conn=None) -> None:
-    """post_check：活跃 repo 场景节点不得再引用 user 档技能。"""
+    """post_check：活跃 repo 场景 / repo 型市场模板节点不得再引用 user 档技能。
+
+    user 市场行（repo_key 为空）允许引用本人技能，沿用 source_user_id 口径，不校验。
+    """
     from src.kernel.session_manager import db
 
     if conn is None:
         conn = db
+    c = conn.cursor()
+    rows = [("devops_pipeline_scene",) + tuple(r) for r in (
+        c.execute(
+            "SELECT id, repo_key, nodes_json FROM devops_pipeline_scene WHERE is_active=1"
+        ).fetchall() or [])]
+    try:
+        rows += [("scene_market",) + tuple(r) for r in (
+            c.execute(
+                "SELECT id, repo_key, nodes_json FROM scene_market WHERE repo_key IS NOT NULL "
+                "AND repo_key<>''"
+            ).fetchall() or [])]
+    except Exception as e:  # noqa: BLE001 - 表缺失时市场模板不参与判定
+        log.debug(f"202611260015: scene_market post_check skipped: {e}")
     bad = []
-    rows = conn.cursor().execute(
-        "SELECT id, repo_key, nodes_json FROM devops_pipeline_scene WHERE is_active=1"
-    ).fetchall() or []
-    for row_id, repo_key, nodes_json in rows:
+    for table, row_id, repo_key, nodes_json in rows:
         try:
             nodes = json.loads(nodes_json or "[]")
         except Exception as e:  # noqa: BLE001 - 坏 JSON 已在修复阶段记日志
-            log.debug(f"202611260015: bad nodes_json skipped (scene row={row_id}): {e}")
+            log.debug(f"202611260015: bad nodes_json skipped ({table} row={row_id}): {e}")
             continue
         for node in nodes if isinstance(nodes, list) else []:
             if not isinstance(node, dict) or node.get("enabled") is False:
@@ -201,14 +230,14 @@ def verify_scene_skill_pending(conn=None) -> None:
             except (TypeError, ValueError):
                 sid = 0
             if sid and _skill_scope(sid) == "user":
-                bad.append((row_id, repo_key or "",
+                bad.append((table, row_id, repo_key or "",
                             node.get("id") or node.get("tag") or "",
                             node.get("skill") or "", sid))
     if bad:
         raise RuntimeError(
-            "202611260015 post_check 未收敛：repo 级场景仍引用 user 档技能 "
+            "202611260015 post_check 未收敛：repo 级场景/市场模板仍引用 user 档技能 "
             f"{len(bad)} 处，示例={bad[:5]}")
-    log.info("202611260015 post_check 通过：repo 级场景节点无 user 档技能")
+    log.info("202611260015 post_check 通过：repo 级场景/市场模板节点无 user 档技能")
 
 
 MIGRATION = {

@@ -12619,9 +12619,17 @@ register_migration(**_M_SCENE_NODES_SKILL_ID_REPO_SCOPE)
 # 改写为 repo/official（同名存在）或清 id + skill_pending（仅 user 档 / 已清历史行）。
 # 版本号 202611260015：原 202611260001 与基线 org 场景 vod 节点补建撞号，刷新基线后顺延改号。
 from src.domains.mgmt.migrations.scene_skill_pending_repair import (
-    MIGRATION as _M_SCENE_SKILL_PENDING_REPAIR,
+    repair_scene_user_skill_ids as _fn_scene_skill_pending_repair,
+    verify_scene_skill_pending as _post_scene_skill_pending_repair,
 )
-register_migration(**_M_SCENE_SKILL_PENDING_REPAIR)
+register_migration(
+    version="202611260015",
+    name="scene-skill-user-reference-pending-repair",
+    kind="backfill",
+    fn=_fn_scene_skill_pending_repair,
+    domains=("mgmt",),
+    post_check=_post_scene_skill_pending_repair,
+)
 # ===== external_identities 关系补齐（Issue #3897 B 组）=====
 from src.domains.mgmt.migrations.external_identities_relation import (
     ensure_identity_relation as _fn_external_identities_relation,

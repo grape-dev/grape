@@ -1974,7 +1974,8 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                  project_info_files=None, project_info_meta=None, knowledge_files=None,
                  project_info_file_urls=None, knowledge_file_urls=None,
                  pool_agent_type="", affinity_runtime_id=0, pool_tag="", pool_engine_ids="",
-                 pool_engine_source="", pool_selector="", engine_priorities=""):
+                 pool_engine_source="", pool_selector="", engine_priorities="",
+                 allow_user=True):
     """业务层入队：确定路由（D3）+ 快照 + 技能打包 + 凭据注入。返回 task_id。
 
     引擎池（agent-cluster-design.md §4.1/§4.2）：runtime_id=0 + pool_agent_type 非空
@@ -1986,6 +1987,8 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
 
     skill_id：skill 表主键，优先于 skill_name 解析（避免 user/repo scope 的 owner_id 不匹配）。
     skill_id=0 时回退 resolve_skill_id 按名字解析（向后兼容）。
+    allow_user（Issue #4040）：按名解析是否允许命中 user 档。场景/自动化入队传 False
+    （只认 repo→official），避免同名个人技能被自动绑定；默认 True 保持 #367 行为。
 
     pool_engine_source（local-claimer 设计）：pool_engine_ids 的来源标记——
     'scene' = 用户在场景里显式绑定（白名单全灭时保持 failed，Issue #253 硬约束）；
@@ -2057,12 +2060,16 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                     _okey = _sk.get("file_path") or ""
                 else:
                     # ② skill_id 失效（skill 被删除/停用）→ 回退按名字解析
-                    _sid = resolve_skill_id(skill, repo_key=repo_key, user_id=user_id) or resolve_skill_id(skill)
+                    _sid = (resolve_skill_id(skill, repo_key=repo_key, user_id=user_id,
+                                             allow_user=allow_user)
+                            or resolve_skill_id(skill, allow_user=allow_user))
                     _path = get_skill_path(_sid) if _sid else (skill_path or "")
                     _okey = get_skill_object_key(_sid) if _sid else ""
             else:
                 # ③ 无 skill_id → 走老逻辑（向后兼容）
-                _sid = resolve_skill_id(skill, repo_key=repo_key, user_id=user_id) or resolve_skill_id(skill)
+                _sid = (resolve_skill_id(skill, repo_key=repo_key, user_id=user_id,
+                                         allow_user=allow_user)
+                        or resolve_skill_id(skill, allow_user=allow_user))
                 _path = get_skill_path(_sid) if _sid else (skill_path or "")
                 _okey = get_skill_object_key(_sid) if _sid else ""
             # Issue #3914 B：id 直查 / 名字降级的解析结果统一回写（0 保持既有降级语义）。

@@ -1168,7 +1168,7 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
                            repo_key: str = "", user_id: str | int = "",
                            scene_id: str = "", node_tag: str = "",
                            agent_type: str = "",
-                           allow_user: bool = True) -> dict:
+                           allow_user: bool = False) -> dict:
     """派发技能解析（Issue #979 / #3789）：skill_id 权威直查 → 名字降级 + warning。
 
     - skill_id 非零且 skill 表命中（is_active=1）→ 直接返回该档（显式绑定，
@@ -1180,10 +1180,9 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
     - 两者都解析不到 → skill_id=0（调用方按 #657 scope 门禁/内置包兜底），
       ``skill_source="unresolved"``。
 
-    ``user_id`` 参数仅为兼容既有调用方保留，不参与降级顺序（scene scope 一律
-    禁止 user 档技能）。``allow_user``（Issue #4040）为调用方显式开关：场景派发
-    通道一律传 ``False``（只认 repo→official）；缺省 True 仅为签名对称，名字降级
-    仍不解析 user 档（#3789 语义不变）。
+    ``allow_user``（Issue #4040）缺省 ``False``：场景派发名字降级只认
+    repo→official（#3789 语义）。仅当调用方显式传 True 才让 ``user_id`` 参与
+    名字解析（当前场景通道全部传 False，该开关不再空转）。
 
     agent_type 非空时做职责校验：解析到的技能 agent_type 与该节点角色不一致时，
     记 warning 并标 ``role_mismatch=True``——存量错绑（过滤上线前绑的）只告警不阻断，
@@ -1221,11 +1220,11 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
             f"(scene={scene_id or '-'} node={node_tag or '-'} "
             f"skill_name='{skill_name}'), degrade to name resolution "
             f"(repo→official, skill_source=name_degraded)")
-    # Issue #3789：场景派发降级只允许 repo → official（不允许 user 档，
-    # 同名 user 技能不得被误绑到 repo 级场景）。user_id 不参与降级顺序。
-    # Issue #4040：allow_user 透传，场景通道显式传 False（当前未传 user_id，
-    # 行为不变；开关用于杜绝未来误传 user 后回退个人档）。
+    # Issue #3789/#4040：场景派发降级默认只允许 repo → official（不允许 user 档，
+    # 同名 user 技能不得被误绑到 repo 级场景）。仅 allow_user=True 时 user_id
+    # 才参与名字解析，避免开关空转。
     sid = resolve_skill_id(skill_name, repo_key=repo_key,
+                           user_id=user_id if allow_user else "",
                            allow_user=allow_user)
     if sid:
         out["skill_id"] = int(sid)

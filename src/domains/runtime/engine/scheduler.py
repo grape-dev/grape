@@ -1027,6 +1027,9 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
             skill=skill_name,
             skill_path="",
             skill_id=_skill_id,
+            # Issue #4040：预解析已禁个人档，入队按名回退必须同口径（allow_user=False），
+            # 否则 service 默认 allow_user=True 会重新绑定同名 user 技能并写回任务行。
+            allow_user=False,
             server_url=_resolve_server_url(engine_id),
             issue_session_id=_autopilot_issue_session_id,
             pool_agent_type=_pool_tag,

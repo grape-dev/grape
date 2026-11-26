@@ -6692,7 +6692,7 @@ def github_token_scopes(token: str):
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",
                            user_id: "str | int" = "", scene_id: str = "",
                            node_tag: str = "", agent_type: str = "",
-                           allow_user: bool = True) -> dict:
+                           allow_user: bool = False) -> dict:
     """派发技能解析：skill_id 权威直查 → 名字降级（repo→official，Issue #3789）。"""
     from src.domains.mgmt.user.db import resolve_skill_dispatch as _impl
 
