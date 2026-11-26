@@ -191,7 +191,11 @@ def client(inbox, monkeypatch):
     app = FastAPI()
     install_exception_handlers(app)
     app.include_router(wh.router)
-    monkeypatch.setattr(wh, "_expected_webhook_token", lambda repo, provider: "tok-4458")
+    # Issue #3906 起 token 读链由 `_expected_webhook_token` 收敛为 `_webhook_config`
+    # （一次 GSB 读同时取 token 与平台 hook id），mock 目标随读链更新，
+    # 避免基线用例在 #3906 合入后确定性 AttributeError。
+    monkeypatch.setattr(wh, "_webhook_config",
+                        lambda repo, provider: {"webhook_token": "tok-4458"})
     return TestClient(app, raise_server_exceptions=False), wi, db, wh
 
 
