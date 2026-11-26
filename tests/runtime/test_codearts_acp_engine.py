@@ -124,6 +124,27 @@ class TestGetEnvGates:
         env = CodeArtsACPBackend().get_env()
         assert env["CUSTOM_PROVIDER_KEYS"] == "opengw"
 
+    def test_get_env_sets_network_interceptor_bypass(self, monkeypatch):
+        """network-interceptor 禁装契约：PLUGIN_ENV=hc + OPENCODE_MODE=tui。
+
+        缺失时内部版 runtime 2.02 的 fetch hook 默认拒绝一切外部域名，自定义
+        provider baseURL 被拦（2026-11-26 event 33 线上实况），且拦截文案会被
+        当模型回复吐回。对齐 legacy engine/codearts.py get_env 的同款 setdefault。
+        """
+        monkeypatch.delenv("PLUGIN_ENV", raising=False)
+        monkeypatch.delenv("OPENCODE_MODE", raising=False)
+        env = CodeArtsACPBackend().get_env()
+        assert env["PLUGIN_ENV"] == "hc"
+        assert env["OPENCODE_MODE"] == "tui"
+
+    def test_get_env_existing_interceptor_env_not_overwritten(self, monkeypatch):
+        """既有 env 不被覆盖（setdefault 语义，与 legacy 引擎一致）。"""
+        monkeypatch.setenv("PLUGIN_ENV", "custom")
+        monkeypatch.setenv("OPENCODE_MODE", "cli")
+        env = CodeArtsACPBackend().get_env()
+        assert env["PLUGIN_ENV"] == "custom"
+        assert env["OPENCODE_MODE"] == "cli"
+
 
 # ────────────────────────────────────────────────────────────────
 # ③ stream_execute 全链路（fake stdio ACP 引擎）

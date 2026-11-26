@@ -245,6 +245,16 @@ class CodeArtsACPBackend:
         keys = _custom_provider_keys()
         if keys:
             env["CUSTOM_PROVIDER_KEYS"] = keys
+        # quirk 3：network-interceptor 禁装契约（对齐 legacy engine/codearts.py get_env）。
+        # 内部版 runtime 2.02 的 fetch hook 默认拒绝一切外部域名（仅放行内网 IP 与
+        # .huawei.com/.myhuaweicloud.com 后缀）；PLUGIN_ENV=hc 时 runtime 明确跳过
+        # interceptor 安装（"hc do not need to setup network interceptor"），
+        # OPENCODE_MODE=tui 同为其策略开关。缺这两个变量 → 自定义 provider baseURL
+        # 被 NetworkInterceptedError 拦截，拦截文案还会被当模型回复吐回（2026-11-26
+        # event 33 实测：无 env 回复即 "Network request blocked: …"，
+        # 补齐后同 prompt 真实返回 "ok"）。
+        env.setdefault("PLUGIN_ENV", "hc")
+        env.setdefault("OPENCODE_MODE", "tui")
         return env
 
     def stream_execute(
