@@ -659,3 +659,115 @@ def _host_for_provider(provider: str) -> str:
     except Exception:
         pass
     return "gitcode.com"
+
+
+# ====== Issue #4091：A2A 目标仓解析失败错误码（单点定义）======
+#
+# 事故：A2A 跨仓派发在候选键全部不在 managed_repos 时仍 `defaulting to
+# '<provider>:<account>/<repo>'`，把 bot 账号当仓库属主继续打上游 → 404 被
+# `defer to downstream` 吞掉，交办静默丢失。错误码在此单点定义，路由、
+# 事件终态与技能回执共用同一套字符串，禁止在调用点写字面量。
+A2A_TARGET_NOT_MANAGED = "A2A_TARGET_NOT_MANAGED"
+"""目标仓不在 managed_repos（或无可达性正向证据）→ 解析失败，禁止出站。"""
+
+A2A_TARGET_ACCOUNT_OWNER = "A2A_TARGET_ACCOUNT_OWNER"
+"""owner 段是 bot/账号名形态（如 grape_dev_bot）→ 不是仓库属主维度，禁止出站。"""
+
+A2A_TARGET_INVALID_KEY = "A2A_TARGET_INVALID_KEY"
+"""repo_key 形态非法（空键 / 缺 owner 或 repo / 含空白或 @）。"""
+
+A2A_TARGET_INVALID_PROVIDER = "A2A_TARGET_INVALID_PROVIDER"
+"""provider 前缀不在平台注册表内（含自建平台卡）。"""
+
+A2A_TARGET_LOOKUP_FAILED = "A2A_MANAGED_LOOKUP_FAILED"
+"""managed_repos 读口异常 → 视为未注册（fail-closed），需正向证据才放行。"""
+
+A2A_UPSTREAM_NOT_FOUND = "A2A_UPSTREAM_NOT_FOUND"
+"""上游平台明确 404（仓库/Issue 不存在）→ 硬失败并落事件终态。"""
+
+A2A_UPSTREAM_FORBIDDEN = "A2A_UPSTREAM_FORBIDDEN"
+"""上游平台明确 403（仓库存在但无权限）→ 硬失败并落事件终态。"""
+
+A2A_UPSTREAM_UNREACHABLE = "A2A_UPSTREAM_UNREACHABLE"
+"""上游网络/异常，无法判定可达性 → 硬失败并落事件终态。"""
+
+A2A_ALREADY_TAKEN_OVER = "A2A_ALREADY_TAKEN_OVER"
+"""Issue 正被人工接管 → 409 拒绝派发（保留原始幂等键，不建议改键重试）。"""
+
+A2A_AGENT_NOT_IN_SCENE = "A2A_AGENT_NOT_IN_SCENE"
+"""目标 Agent 不在当前场景流水线节点内 → 409 拒绝派发（勿改仓库键重试）。"""
+
+A2A_GATE_DOWNSTREAM_RUNNING = "A2A_GATE_DOWNSTREAM_RUNNING"
+"""下游同 Issue 事件仍在运行 → 派发门禁跳过（可 queue=true 排队）。"""
+
+A2A_GATE_ACTIVE_DISPATCH = "A2A_GATE_ACTIVE_DISPATCH"
+"""同 Issue+场景+Agent 已有活跃派发 → 派发门禁跳过。"""
+
+A2A_GATE_DUPLICATE_KEY = "A2A_GATE_DUPLICATE_KEY"
+"""幂等时间窗内重复键 → 派发门禁跳过。"""
+
+A2A_GATE_ERROR_CODES = {
+    "downstream_running": A2A_GATE_DOWNSTREAM_RUNNING,
+    "active_dispatch": A2A_GATE_ACTIVE_DISPATCH,
+    "duplicate_key": A2A_GATE_DUPLICATE_KEY,
+}
+"""派发门禁 kind → 结构化错误码（禁止在调用点拼 ``A2A_GATE_{kind}``）。"""
+
+
+def a2a_gate_error_code(kind: str) -> str:
+    """派发门禁 kind → 结构化错误码；未知 kind 按同名派生，行为不回退。"""
+    _kind = str(kind or "").strip().lower()
+    return A2A_GATE_ERROR_CODES.get(_kind, f"A2A_GATE_{_kind.upper()}")
+
+
+A2A_ERROR_CODES = (
+    A2A_TARGET_NOT_MANAGED,
+    A2A_TARGET_ACCOUNT_OWNER,
+    A2A_TARGET_INVALID_KEY,
+    A2A_TARGET_INVALID_PROVIDER,
+    A2A_TARGET_LOOKUP_FAILED,
+    A2A_UPSTREAM_NOT_FOUND,
+    A2A_UPSTREAM_FORBIDDEN,
+    A2A_UPSTREAM_UNREACHABLE,
+    A2A_ALREADY_TAKEN_OVER,
+    A2A_AGENT_NOT_IN_SCENE,
+    A2A_GATE_DOWNSTREAM_RUNNING,
+    A2A_GATE_ACTIVE_DISPATCH,
+    A2A_GATE_DUPLICATE_KEY,
+)
+"""全部 A2A 目标仓/门禁错误码（事件终态 / 响应 detail 的唯一枚举）。"""
+
+
+def outbound_repo_key_error(repo_key: str, account_names=(), *,
+                            skip_provider_check: bool = False) -> str:
+    """Issue #4091：出站前 owner/repo 硬校验（返回空串=通过，否则错误码）。
+
+    校验项（Spec「出站前 owner/repo 硬校验」）：
+    ① 非空且能拆出 owner + repo 两段；
+    ② provider 前缀在平台注册表内（`provider_prefixes()`，数据驱动）；
+    ③ 不含空白 / owner 不含 `@`（Git 账号形态的明显残留）；
+    ④ owner **不得**是账号名（`account_names`：managed_repos.bot_username +
+       全局 bot 名单）——账号名不是仓库属主维度，回退即事故路径。
+
+    `account_names` 由调用方注入（kernel 不读 managed_repos，保持无 DB 依赖）。
+    ``skip_provider_check`` 由调用方在「键已由 managed_repos / 可达性补录背书」时
+    置 True（Issue #4091 审查 Required）：provider 白名单依赖运行时平台卡枚举，
+    枚举退化（老 worker 无 ``configs/platforms``）不得把已注册的 gitee/github 仓
+    判成非法前缀——注册表命中本身就是比运行时枚举更强的证据。
+    """
+    key = str(repo_key or "").strip()
+    if not key:
+        return A2A_TARGET_INVALID_KEY
+    if any(ch.isspace() for ch in key):
+        return A2A_TARGET_INVALID_KEY
+    provider, owner, repo = parse_repo_key(key)
+    if not owner or not repo:
+        return A2A_TARGET_INVALID_KEY
+    if "@" in owner:
+        return A2A_TARGET_INVALID_KEY
+    if not skip_provider_check and provider not in provider_prefixes():
+        return A2A_TARGET_INVALID_PROVIDER
+    names = {str(n).strip().lower() for n in (account_names or ()) if str(n).strip()}
+    if owner.strip().lower() in names:
+        return A2A_TARGET_ACCOUNT_OWNER
+    return ""

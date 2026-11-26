@@ -214,22 +214,34 @@ def test_event_store_fallback_issue_id_keeps_ident():
 # ------------------------------------------------------------------ C 项
 
 def test_bare_repo_key_resolves_to_gitee():
-    from src.domains.runtime.routes.webhook import _resolve_a2a_repo_key
+    from src.domains.runtime.a2a_repo_scope import (  # Issue #4091：路由 wrapper 已合并进单点
+        RepoKeyResolution,
+    )
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
                   "VALUES ('gitee:acme/ident3055', 'acme', 'ident3055', 'acme/ident3055')")
         db.commit()
-    assert _resolve_a2a_repo_key("acme/ident3055") == REPO_KEY
-    assert _resolve_a2a_repo_key(f"gitcode:acme/ident3055") == "gitcode:acme/ident3055"
+    assert RepoKeyResolution.resolve("acme/ident3055").repo_key == REPO_KEY
+    assert RepoKeyResolution.resolve("gitcode:acme/ident3055").repo_key == \
+        "gitcode:acme/ident3055"
 
 
-def test_repo_fallback_warning():
+def test_repo_resolution_failure_is_structured():
+    """Issue #4091：未注册仓库不再 default 属主——失败必须结构化（错误码 + 尝试键）。"""
     from src.domains.runtime.a2a_repo_scope import RepoKeyResolution
     res = RepoKeyResolution.resolve("nowhere/unmanaged3055")
     assert res.resolved is False
-    assert res.repo_key == "gitcode:nowhere/unmanaged3055"
-    assert "fallback" in res.fallback_warning()
+    # 派发键不得给出猜键（事故根因就是该键被复用为属主）；猜键只经 probe_key 暴露
+    assert res.repo_key == ""
+    assert res.probe_key == "gitcode:nowhere/unmanaged3055"
+    err = res.error()
+    assert err is not None
+    assert err.repo_key == ""
+    assert err.code == "A2A_TARGET_NOT_MANAGED"
+    assert "nowhere/unmanaged3055" in err.attempted_keys
+    warning = res.failure_warning()
+    assert "defaulting to" not in warning and err.code in warning
 
 
 def test_mismatch_scoped_by_provider():

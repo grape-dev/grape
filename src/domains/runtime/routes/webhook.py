@@ -8,6 +8,18 @@ from src.kernel.config import log
 from src.kernel.issue_ident import (
     is_native_issue_ident, is_actionable_issue_number, native_issue_number,
 )  # Issue #3055
+# Issue #4091：A2A 目标仓错误码单点定义（解析失败/上游 404 的事件终态与响应共用）
+from src.kernel.repo_key import (  # noqa: E402
+    A2A_AGENT_NOT_IN_SCENE,
+    A2A_ALREADY_TAKEN_OVER,
+    A2A_TARGET_INVALID_PROVIDER,
+    A2A_TARGET_LOOKUP_FAILED,
+    A2A_TARGET_NOT_MANAGED,
+    A2A_UPSTREAM_FORBIDDEN,
+    A2A_UPSTREAM_NOT_FOUND,
+    A2A_UPSTREAM_UNREACHABLE,
+    a2a_gate_error_code,
+)
 from src.api.deps import get_user_or_none
 from src.domains.runtime.pipeline.event_pipeline import run_pipeline, resolve_actor_account
 from src.api.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
@@ -563,7 +575,12 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
              f"reason={_reason}")
     return _a2a_skip_response(
         kind, agent=agent_name, reason=_reason, status=_status,
-        detail=_resp_detail, extra=_extra)
+        detail=_resp_detail, extra=_extra,
+        # Issue #4091：门禁跳过同样回结构化错误码 + 目标仓键，调用方无需靠 reason
+        # 文案猜「是不是丢单了」；略过原因（duplicate_key / downstream_running /
+        # active_dispatch）即 retry 语义，不需要改仓库键。
+        error_code=a2a_gate_error_code(kind),
+        repo_key=repo_key)
 
 
 _A2A_SKIP_REASON_STATIC = {
@@ -611,6 +628,8 @@ def _a2a_skip_reason(skipped: str, *, issue_number=None, agent: str = "",
 _A2A_SKIP_RESERVED_KEYS = (
     "status", "seq", "agent", "ok", "skipped", "reason", "detail",
     "handoff_result", "source_seq",
+    # Issue #4091：结构化上下文不得被调用方的同名 extra 静默覆盖。
+    "error_code", "repo_key", "resolution_source", "idempotency_key",
 )
 
 
@@ -618,7 +637,10 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
                        agent: str = "", source_seq: int = 0,
                        status: str = "ok", status_code: int = 200,
                        original_event: dict | None = None,
-                       extra: dict | None = None) -> JSONResponse:
+                       extra: dict | None = None,
+                       error_code: str = "", repo_key: str = "",
+                       resolution_source: str = "",
+                       idempotency_key: str = "") -> JSONResponse:
     """Issue #2555：A2A 跳过响应单点收口（只增不删，既有键保持原值）。
 
     统一补齐 ok=false + skipped + reason + detail；status/seq/agent/
@@ -626,6 +648,11 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     不得覆盖契约字段（见 `_A2A_SKIP_RESERVED_KEYS`）。
     `status` 显式声明（默认 ok，not_in_scene 等历史分支显式传 skipped），
     避免调用方靠 extra 覆盖契约字段。
+
+    Issue #4091：409（not_in_scene / 已在接管）与门禁跳过响应补
+    `error_code` / `repo_key` / `resolution_source` / `idempotency_key`——
+    调用方据此区分「重复/在途，无需改键重试」与「真的丢单」，也让 409 重试
+    耗尽后**保留原始幂等键与理由**（不改写仓库键重派）。
     """
     _detail = dict(detail or {})
     if not reason:
@@ -644,6 +671,14 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     }
     if original_event:
         content["original_event"] = original_event
+    if error_code:
+        content["error_code"] = error_code
+    if repo_key:
+        content["repo_key"] = repo_key
+    if resolution_source:
+        content["resolution_source"] = resolution_source
+    if idempotency_key:
+        content["idempotency_key"] = idempotency_key
     if extra:
         content.update(
             {k: v for k, v in extra.items() if k not in _A2A_SKIP_RESERVED_KEYS})
@@ -1341,22 +1376,122 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
             "event_type": event_header, "message": "event persisted"}
 
 
-def _resolve_a2a_repo_key(repository: str) -> str:
-    """A2A 端点 repo_key 统一解析（Issue #544 / #3055 C 项）。
+def _resolve_a2a_repo_scope(repository: str):
+    """A2A 目标仓解析单点（Issue #544 / #3055 C 项 / #4091 收敛）。
 
-    实现收敛在 `src.domains.runtime.a2a_repo_scope.resolve_a2a_repo_key`：
-    裸 owner/repo 按平台卡驱动的全 provider 候选反查 managed_repos，未命中才回落
-    默认前缀并 warning。POST /api/a2a 与 GET /api/a2a/status 共用同一口径。
+    返回 `RepoKeyResolution`：`resolved=True` 才是可派发的键（explicit /
+    managed_repos）；未注册时只有 `probe_key`（可达性探测，禁止派发）+ 结构化
+    `error()`。POST /api/a2a 与 GET /api/a2a/status 共用本口径。
     """
-    from src.domains.runtime.a2a_repo_scope import resolve_a2a_repo_key
-    return resolve_a2a_repo_key(repository)
+    from src.domains.runtime.a2a_repo_scope import resolve_a2a_repo_scope
+    return resolve_a2a_repo_scope(repository)
+
+
+# Issue #4091：可达性探测结论 → 结构化错误码（单一映射表，禁止分支里散落字面量）。
+# 码值来自 `src.kernel.repo_key`（A2A 目标仓错误码单点定义）。
+_A2A_REPO_VERDICT_CODES = {
+    "not_found": A2A_UPSTREAM_NOT_FOUND,
+    "no_permission": A2A_UPSTREAM_FORBIDDEN,
+    "unreachable": A2A_UPSTREAM_UNREACHABLE,
+    "no_token": A2A_TARGET_NOT_MANAGED,
+    # 审查 Optional D：探测结论「平台不支持该 provider」与「仓库未注册」必须可区分——
+    # 运维据错误码决定是「换平台/校正前缀」还是「补登记仓库」。
+    "unsupported": A2A_TARGET_INVALID_PROVIDER,
+}
+
+
+def _a2a_target_failure(*, repo_key: str, repository: str, issue_number="",
+                        agent_name: str = "", account: str = "", error_code: str,
+                        resolution_source: str = "", attempted_keys=(),
+                        context: str = "", idempotency_key: str = "",
+                        fingerprint: str = "", message: str = "") -> HTTPException:
+    """Issue #4091：A2A 目标仓解析/探测失败统一收口（落终态 + 结构化 400）。
+
+    事故路径是「解析失败被 defer 吞成已交付」——调用方拿不到 404、事件表没有终态。
+    这里把失败同时写进 `events`（status=failed，payload 带 error_code/repo_key/
+    resolution_source/attempted_keys）并回给调用方同一批字段（含 `seq` 可回查）。
+    落库失败不阻断拒绝（结构化错误仍然返回），只多打一条 WARNING。
+    """
+    from src.domains.runtime.event_store import record_a2a_resolution_failure
+
+    _attempted = [str(k) for k in (attempted_keys or ()) if str(k)]
+    _error = {
+        "error_code": error_code,
+        "repo_key": repo_key,
+        "attempted_keys": _attempted,
+        "resolution_source": resolution_source,
+    }
+    _seq = 0
+    try:
+        _seq = record_a2a_resolution_failure(
+            repo_key, error=_error, repository=repository,
+            issue_number=str(issue_number or ""), agent_type=agent_name, actor=account,
+            context=context, idempotency_key=idempotency_key, fingerprint=fingerprint)
+    except Exception as _fe:  # noqa: BLE001 - 留痕失败不得变成 500 掩盖真实原因
+        log.warning(f"A2A #4091: failure trace write failed: {_fe}")
+    # 审查 Nit F：不再保留 ``_seq < 0``（幂等撞键负值）分支——失败留痕恒以空幂等键
+    # 落库（event_store.record_a2a_resolution_failure），负值路径不可达；写失败即 0。
+    _traced = _seq > 0
+    log.info(f"A2A #4091: target resolution failed — error_code={error_code} "
+             f"repo_key={repo_key} resolution_source={resolution_source or 'none'} "
+             f"attempted_keys={_attempted} issue=#{issue_number} agent={agent_name} "
+             f"seq={_seq} traced={_traced}")
+    return HTTPException(status_code=400, detail={
+        "code": 400,
+        "error_code": error_code,
+        "repo_key": repo_key,
+        "attempted_keys": _attempted,
+        "resolution_source": resolution_source,
+        "seq": _seq,
+        "handoff_result": HANDOFF_RESULT_FAILED,
+        # 审查建议①：留痕写入失败时 _seq=0，不得再声称「已落事件终态」。
+        "message": message or (
+            f"A2A 目标仓库解析/可达性校验失败（{error_code}）：repository='{repository}' "
+            f"未取得可派发的仓库键，本次交办未派发"
+            + (f"、已落事件终态（seq={_seq}）" if _traced
+               else "；失败留痕写入失败（未落事件终态），请检查事件库可用性")
+        ),
+        "hint": ("请先在平台上托管该仓库（或校正 owner/repo 拼写）后重试；"
+                 "不要改用账号名作为仓库属主重试"),
+    })
+
+
+def _a2a_repo_known(repo_key: str) -> bool:
+    """Issue #4091：仓库是否在本平台托管（``managed_repos`` 有行）。
+
+    判据用途：`_authorize_a2a` 的 defer 放行只对**已托管**仓库开放（「已托管但无
+    bot token」的用户 token 托管形态，具体 token 由下游策略链解析）；未托管仓库
+    一律 fail-fast。读口异常按**未托管**处理（fail-closed）——不得凭异常放行，
+    那正是原实现把失败吞成「已交给下游」的入口。
+
+    判据只取 `managed_repos`：`devops_agent_session` 行可能残留（仓库已下线但会话
+    未清），不足以证明仓库存在。
+    """
+    if not repo_key:
+        return False
+    try:
+        from src.domains.mgmt.public import repo_registered_any
+        return bool(repo_registered_any(repo_key))
+    except Exception as _re:
+        log.warning(f"A2A: managed_repos lookup failed during auth (treated as unknown): "
+                    f"{repo_key}: {_re}")
+        return False
+
 
 def _authorize_a2a(request: Request, repo_key: str) -> dict | None:
     """A2A 端点仓库级鉴权：bot token 或会话级临时 token（repo 作用域）二选一通过。
 
     - bot token：仓库级（managed_repos / devops_agent_session），支持远端 worker；
     - 会话 token（GRAPE_SESSION_TOKEN，M2）：校验 repo_key 匹配——该仓库执行期 agent 凭据。
-    仅当仓库已托管（有 bot token）才严格校验 bot；未托管仓库允许会话 token 或交由后续校验。
+    仅当仓库**已托管**（managed_repos 有行）但没有可解析的 bot token 时，才把「无 token」
+    交给下游策略链（用户 token 托管形态）；未托管仓库只认「该仓库自己的有效会话
+    token」或信任域放行。
+
+    Issue #4091：原「仓库未托管且调用方无任何有效凭据 → defer to downstream 放行」分支
+    已收回——该分支等价于未认证调用方可向**未注册**仓库派发，而事件一旦创建、派发必然
+    上游 404，失败又被当成「已交付下游」吞掉（grape-skills#4797 交办丢失）。defer 的语义
+    是「已交付」，未经下游确认不得使用 → 未托管仓库现在 fail-fast 403 + `error_code`；
+    已托管仓库保持原有策略链语义，行为不变。
 
     返回 session token info（含 session_key），供调用方反查调用方身份；
     bot token 通道返回 None（无身份信息）。
@@ -1428,8 +1563,24 @@ def _authorize_a2a(request: Request, repo_key: str) -> dict | None:
             except Exception as _le:
                 log.warning(f"A2A: linked repo trust check failed: {_le}")
     if not _expected:
-        log.warning(f"A2A: repo not managed (no bot token) & no matching session token, defer to downstream: {repo_key}")
-        return None
+        # Issue #4091：`defer to downstream` 的放行只允许「**本平台已知**但没有可解析
+        # bot token」的仓库（用户 token 托管形态，具体 token 由下游策略链解析）；
+        # **未知**仓库一律 fail-fast。原实现不区分这两者，未注册仓库也被放行，等于
+        # 未认证调用方可向不存在的仓库派发；事件一旦创建、派发必然上游 404，失败又被
+        # 当成「已交给下游」吞掉 → 跨仓交办静默丢失（grape-skills#4797）。
+        if _a2a_repo_known(repo_key):
+            log.info(f"A2A: repo known without resolvable bot token, downstream token "
+                     f"resolution applies: {repo_key}")
+            return None
+        log.warning(f"A2A: rejected — repository not managed and no matching session token "
+                    f"(error_code={A2A_TARGET_NOT_MANAGED}) repo={repo_key}")
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "error_code": A2A_TARGET_NOT_MANAGED,
+            "repo_key": repo_key,
+            "message": ("目标仓库未托管且调用方无该仓库凭据：本次 A2A 未派发、也不会"
+                        "以 'defer to downstream' 放行；请先在平台上托管该仓库后重试"),
+        })
     log.warning(f"A2A: unauthorized (token mismatch) for repo={repo_key}")
     raise HTTPException(status_code=403, detail={"code": 403, "message": "invalid token"})
 
@@ -2116,7 +2267,23 @@ def a2a_status_endpoint(request: Request,
 
     # repo_key 解析：与 POST /api/a2a 同口径（Issue #544 审查修正②：
     # 无前缀时经 managed_repos 反查 provider，github 托管仓不再假阴性）
-    repo_key = _resolve_a2a_repo_key(repository)
+    # Issue #4091：未注册不再回落默认前缀 → 空串，按 fail-fast 回结构化错误码
+    # （没有可回读的事件归属键，查也无意义；且此处不发起任何上游请求）。
+    _a2a_resolution = _resolve_a2a_repo_scope(repository)
+    repo_key = _a2a_resolution.repo_key if _a2a_resolution.resolved else ""
+    if not repo_key:
+        _res_err = _a2a_resolution.error()
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": (_res_err.code if _res_err else A2A_TARGET_NOT_MANAGED),
+            "repo_key": _a2a_resolution.probe_key,
+            "attempted_keys": list(_a2a_resolution.attempted_keys),
+            "resolution_source": _a2a_resolution.resolution_source,
+            "found": False,
+            "message": ((_res_err.message() if _res_err else "")
+                        or "目标仓库不在本平台已注册仓库内，无法查询其 A2A 交接记录；"
+                           "请先在平台上托管该仓库或校正 owner/repo 拼写"),
+        })
 
     # 鉴权：与 POST /api/a2a 同口径（用户级身份校验托管仓库 / 内部 bot、会话 token）
     if user and user.get("auth_type") in ("jwt", "api_key"):
@@ -2512,9 +2679,16 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     pr_number = _a2a_pr_number(payload)
 
     # repo_key 解析：带前缀按前缀；无前缀查 managed_repos 反查实际 provider
-    # （Issue #544 审查修正②：与 GET /api/a2a/status 统一走 _resolve_a2a_repo_key）
-    repo_key = _resolve_a2a_repo_key(repository)
-    log.info(f"A2A: agent={agent_name}, repo={repository}")
+    # （Issue #544 审查修正② / #4091：与 GET /api/a2a/status 统一走 _resolve_a2a_repo_scope）
+    # Issue #4091：解析单点同时给出 resolution_source / attempted_keys；未注册时
+    # repo_key 为空——下方 _repo_unregistered 分支必须拿正向证据才能继续，
+    # 在此之前对外的键只作可达性探测（probe_key），禁止用于派发。
+    _a2a_resolution = _resolve_a2a_repo_scope(repository)
+    _a2a_resolution_source = _a2a_resolution.resolution_source
+    repo_key = (_a2a_resolution.repo_key if _a2a_resolution.resolved
+                else _a2a_resolution.probe_key)
+    log.info(f"A2A: agent={agent_name}, repo={repository}, repo_key={repo_key}, "
+             f"resolution_source={_a2a_resolution_source or 'none'}")
 
     # ── Issue #755 方案A入口：跨仓单号回填 ──
     # 源仓单号在目标仓 issue 表不存在时，按 carried_context.target_issue_number /
@@ -2550,20 +2724,26 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     payload["account"] = account
 
     # ── 仓库真实性校验（a2a-input-validation-fix 第4条，防假仓库）：
-    # Issue #671 方案 B：注册表优先 + GitCode 可达性回退。
-    # repo_key 在 managed_repos（本平台真实托管）→ 快路径放行；未命中 → 不再直接
-    # 400，标记 _repo_unregistered，待鉴权通过后走 _a2a_repo_fallback_check
-    # （GitCode/GitHub 可达性校验 + 幂等补录），保证同一 repo_key 与 git-repo
-    # 命令两链路判定一致。查表异常时跳过（依赖下游场景节点检查兜底），
-    # 避免表结构问题阻断正常 A2A。
+    # Issue #671 方案 B：注册表优先 + 平台可达性回退。
+    # repo_key 在 managed_repos（本平台真实托管）→ 快路径放行；未命中 → 标记
+    # _repo_unregistered，待鉴权通过后走 _a2a_repo_fallback_check
+    # （可达性校验 + 幂等补录），保证同一 repo_key 与 git-repo 命令两链路判定一致。
+    # Issue #4091：查表异常**不再 fail-open**（原 `except` 后保持 False 等价于
+    # 「查不到也当已注册」——未注册键就此进入派发，必然上游 404 且被 defer 吞掉）。
+    # 现在异常 → 按未注册处理并要求正向证据（探测 ok 才补录），错误码
+    # A2A_MANAGED_LOOKUP_FAILED 落进事件终态供运维区分「读口故障」与「真的没注册」。
     _repo_unregistered = False
+    _repo_registry_error = ""
     try:
         from src.domains.mgmt import public as _mg_pub_mr
         if not _mg_pub_mr.repo_registered_any(repo_key):
             _repo_unregistered = True
-            log.info(f"A2A: repo not in managed_repos, defer to GitCode reachability fallback: {repo_key}")
+            log.info(f"A2A: repo not in managed_repos, require reachability evidence before dispatch: {repo_key}")
     except Exception as _mr_e:
-        log.warning(f"A2A: managed_repos existence check failed, skip: {_mr_e}")
+        _repo_unregistered = True
+        _repo_registry_error = A2A_TARGET_LOOKUP_FAILED
+        log.warning(f"A2A #4091: managed_repos existence check failed (fail-closed, "
+                    f"reachability evidence required): {repo_key}: {_mr_e}")
 
     # ── Issue #544 L2：幂等键（来源 task_id + 目标角色派生）──
     # 同仓同键的重复 A2A 请求直接返回已有事件（不创建新事件、不重复派发），
@@ -2640,11 +2820,17 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 return _a2a_stamp_degraded(JSONResponse(status_code=409, content={
                     "status": "error", "code": 409,
                     "error": "already_taken_over", "skipped": "already_taken_over",
+                    # Issue #4091：409 保留原始幂等键与结构化理由（不改写仓库键重派）
+                    "error_code": A2A_ALREADY_TAKEN_OVER,
+                    "repo_key": repo_key,
+                    "resolution_source": _a2a_resolution_source,
+                    "idempotency_key": _idem_key,
                     "takeover_id": _tko_sess.get("id") or "",
                     "agent": _tko_sess.get("agent_type") or "",
                     "message": (f"Issue #{issue_number} 正被 "
                                 f"{_tko_sess.get('username') or '用户'} 接管中（"
-                                f"takeover={_tko_sess.get('id')}），禁止自动派发"),
+                                f"takeover={_tko_sess.get('id')}），禁止自动派发；"
+                                f"请勿改用其它仓库键重试"),
                     "handoff_result": HANDOFF_RESULT_REJECTED,
                     "source_seq": _source_seq,
                 }), _a2a_degraded)
@@ -2766,10 +2952,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
 
         import asyncio as _aio  # Issue #3349：本端点内同步 VCS 调用统一经它卸载到线程
 
-        # Issue #671：注册表未命中 → GitCode 可达性回退（鉴权之后执行，
-        # 未认证调用方不触发外呼，维持原 400 not hosted 拒绝语义）。
-        # 仅以下认证形态触发回退：JWT/API Key 用户、或会话 token 有效
-        # （_authorize_a2a 返回 session info）。bot token / 未认证 defer 形态不回退。
+        # Issue #671：注册表未命中 → 平台可达性回退（鉴权之后执行，
+        # 未认证调用方不触发外呼）。
+        # Issue #4091：本分支是「未注册仓库」的唯一出路，且必须拿到**正向证据**
+        # （探测 ok）才继续；任何否定结论（404 / 403 / 无 token / 网络异常 / 平台不支持）
+        # 都落事件终态 failed + 结构化 400——原实现只回一句 message、事件表不留终态，
+        # 调用方拿不到 404 与错误码，交办就此静默丢失。
         if _repo_unregistered:
             _fb_hint = None
             if user and user.get("auth_type") in ("jwt", "api_key"):
@@ -2777,22 +2965,53 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             elif _a2a_session_info:
                 _fb_hint = {"user_id": _a2a_session_info.get("user_id") or 0,
                             "username": _a2a_session_info.get("username") or ""}
+            _verdict = ""
             if _fb_hint is not None:
                 # Issue #3349：可达性回退是同步 VCS 调用（get_repo_info），卸载到线程，
                 # 避免 async 端点在上游变慢时独占事件循环。
                 _verdict = await _aio.to_thread(_a2a_repo_fallback_check, repo_key, _fb_hint)
-                if _verdict == "ok":
-                    # 放行 + 幂等补录（自愈注册缺口，重复调用不产生重复行）
-                    _a2a_register_repo(repo_key)
-                elif _verdict == "not_found":
-                    raise HTTPException(status_code=400, detail={"code": 400, "message": f"repository '{repository}' not found on the Git platform (repo_key={repo_key}): 仓库不存在或 owner/repo 拼写错误，请校正后重试"})
-                elif _verdict == "no_permission":
-                    raise HTTPException(status_code=400, detail={"code": 400, "message": f"repository '{repository}' exists but the server has no access to it (repo_key={repo_key}): 请检查仓库权限或先在平台上托管该仓库"})
-                else:
-                    # no_token / unreachable / unsupported：无法判定可达性 → 维持「未托管」安全默认
-                    raise HTTPException(status_code=400, detail={"code": 400, "message": f"repository '{repository}' is not hosted on this Grape server (repo_key={repo_key}): 请检查 owner/repo 拼写，或先在平台上托管该仓库"})
+            if _verdict == "ok":
+                # 放行 + 幂等补录（自愈注册缺口，重复调用不产生重复行）
+                _a2a_register_repo(repo_key)
+                # 补录成功 = 已注册，后续出站硬校验按注册表证据处理
+                _repo_unregistered = False
             else:
-                raise HTTPException(status_code=400, detail={"code": 400, "message": f"repository '{repository}' is not hosted on this Grape server (repo_key={repo_key}): 请检查 owner/repo 拼写，或先在平台上托管该仓库"})
+                # 无凭据（_verdict 为空）→ 不外呼，直接判不可达（A2A_TARGET_NOT_MANAGED）；
+                # 有凭据的探测结论按 _A2A_REPO_VERDICT_CODES 映射。读口故障优先回显自己的码。
+                _err_code = (_repo_registry_error
+                             or _A2A_REPO_VERDICT_CODES.get(_verdict)
+                             or A2A_TARGET_NOT_MANAGED)
+                raise _a2a_target_failure(
+                    repo_key=repo_key, repository=repository,
+                    issue_number=issue_number, agent_name=agent_name, account=account,
+                    error_code=_err_code,
+                    resolution_source=_a2a_resolution_source,
+                    attempted_keys=_a2a_resolution.attempted_keys,
+                    context=context if isinstance(context, str) else "",
+                    idempotency_key=_idem_key, fingerprint=_fingerprint)
+
+        # ── Issue #4091：出站前 owner/repo 硬校验（单点，派发链路之前）──
+        # 校验项：非空可拆两段 / 无空白 / owner 不含 @ / owner 不是 bot 或账号名形态。
+        # 命中即终止并落事件终态：账号名不是仓库属主维度，一旦出站就是
+        # grape_dev_bot/grape-skills 那条 404 事故路径（Spec「出站前 owner/repo 硬校验」）。
+        from src.domains.runtime.a2a_repo_scope import outbound_target_error as _outbound_err
+        # 审查 R2：provider 白名单在此**显式跳过**（原先的 ``not _repo_unregistered``
+        # 恒为 True，是一条判据失效的死分支，注释还与行为不符）。本端点到达此处时，
+        # 仓库必已由注册表背书：上方 ``_repo_unregistered`` 分支要么落终态拒绝，要么拿到
+        # 可达性 ok 并 ``_a2a_register_repo()`` 补录。注册表/探测证据强于运行时平台卡
+        # 枚举（缺 ``configs/platforms`` 的老 worker 枚举出空集，会误拒已注册的
+        # gitee/github 仓）。「平台不支持该 provider」由探测结论
+        # ``unsupported`` → ``A2A_TARGET_INVALID_PROVIDER``（_A2A_REPO_VERDICT_CODES）给出。
+        _target_err = _outbound_err(repo_key, skip_provider_check=True)
+        if _target_err:
+            raise _a2a_target_failure(
+                repo_key=repo_key, repository=repository,
+                issue_number=issue_number, agent_name=agent_name, account=account,
+                error_code=_target_err,
+                resolution_source=_a2a_resolution_source,
+                attempted_keys=_a2a_resolution.attempted_keys,
+                context=context if isinstance(context, str) else "",
+                idempotency_key=_idem_key, fingerprint=_fingerprint)
 
         # ── Issue #755 方案B：issue_number 目标仓存在性校验（鉴权后，未认证不外呼）──
         # 跨仓 A2A 沿用源仓单号（目标仓 VCS 404）会污染异步链路：入口同步 400 拒绝
@@ -2894,6 +3113,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     status="skipped", status_code=409,
                     reason=_nis_reason,
                     detail={"agent": agent_name, "conflict_reason": _reason},
+                    # Issue #4091：409 带结构化错误码 + 原幂等键 + 解析来源，
+                    # 调用方据此判定「场景不匹配」而非「仓库键错了」，不改键重派。
+                    error_code=A2A_AGENT_NOT_IN_SCENE,
+                    repo_key=repo_key,
+                    resolution_source=_a2a_resolution_source,
+                    idempotency_key=_idem_key,
                     extra={
                         "scene": _scene_ck.get("scene_id"),
                         "conflict_reason": _reason,

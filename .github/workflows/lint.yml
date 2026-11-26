@@ -112,6 +112,26 @@ jobs:
                             tests/runtime/test_issue_3749_trace_relay_deploy_config.py \
                             tests/insight/test_issue_4248_faro_client_disconnect.py \
                             tests/api/test_issue_4248_api_error_classname.py
+      - name: A2A target resolution fail-fast regression (issue #4091)
+        # PR #2184 复审 Required W1：本单新增套件与同步的 5 个既有套件此前只在本地跑过，
+        # CI 无任何白名单入口，PR 声明的用例计数不可复算。三条不变量必须有门禁：
+        # 未注册仓库 fail-fast（不再回退 bot 账号属主）/ 平台卡枚举退化不误拒已注册仓 /
+        # 失败留痕不占用 events 幂等键（同键可重试）。
+        # 3055 的 ident 守卫 test_guard_no_issue_int_or_isdigit_left 在基线即失败
+        # （rebase 到 arch-weekly-11-ljt 800d9d250 后实测三处回潮点：
+        # src/domains/runtime/engine/service.py:5259 的 issue_number.isdigit() /
+        # :5266 的 int(issue_number)，src/kernel/prompt_builder.py:1275 的
+        # _linked_issue.isdigit()；行号随基线提交位移，本 PR 未触碰这两个文件），
+        # 属 #3055 域遗留缺陷，用 --deselect 排除以免把无关基线红灯带进全员 CI；
+        # 基线修复后删掉该 deselect 即可。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4091_a2a_target_resolution.py \
+                            tests/runtime/test_3055_issue_ident_hardening.py \
+                            tests/runtime/test_issue_671_a2a_repo_fallback.py \
+                            tests/runtime/test_issue_1691_a2a_dispatch_status.py \
+                            tests/runtime/test_issue_2555_a2a_skip_reason.py \
+                            tests/runtime/test_agent_internal_auth.py \
+                            --deselect tests/runtime/test_3055_issue_ident_hardening.py::test_guard_no_issue_int_or_isdigit_left
       - name: Hermes overlay profiles policy regression (issue #3904)
         # PR #2208 复审 Required：本单新增用例此前只在本地跑过，未接入任何 CI job，
         # 合入后「构建跳过清单与自检必需清单同源 / profiles 不再 100% 回退共享 home /

@@ -134,15 +134,20 @@ class TestA2ARepoFallback:
         self._clean()
 
     def test_unregistered_unauth_keeps_400_not_hosted(self, monkeypatch):
-        """未注册 + 未认证：维持原 400 not hosted，不触发回退外呼。"""
+        """未注册 + 未认证：fail-fast 拒绝且不触发回退外呼（Issue #4091 结构化错误码）。
+
+        原断言是 400 + "not hosted" 文案；Issue #4091 起未注册仓库的拒绝统一走
+        `A2A_TARGET_NOT_MANAGED` 结构化错误码（defer to downstream 放行分支删除），
+        故改为断言错误码 + 不发起探测，语义（不派发、不外呼）不变。
+        """
         self._clean()
 
         def _no_call(*a, **kw):
             raise AssertionError("unauthenticated caller must not trigger fallback probe")
         monkeypatch.setattr("src.domains.runtime.routes.webhook._a2a_repo_fallback_check", _no_call)
         r = self._client().post("/api/a2a", json=self._body())
-        assert r.status_code == 400, (r.status_code, r.text)
-        assert "not hosted" in r.text
+        assert r.status_code == 403, (r.status_code, r.text)
+        assert r.json()["detail"]["error_code"] == "A2A_TARGET_NOT_MANAGED"
         self._clean()
 
     def test_unregistered_session_fallback_ok_registers(self, monkeypatch):
@@ -175,7 +180,9 @@ class TestA2ARepoFallback:
         r = self._client().post("/api/a2a", json=self._body(),
                                 headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 400, (r.status_code, r.text)
-        assert "not found" in r.text
+        # Issue #4091：上游 404 落结构化错误码（并从事件终态可回读）
+        assert r.json()["detail"]["error_code"] == "A2A_UPSTREAM_NOT_FOUND"
+        assert r.json()["detail"]["seq"] > 0
         assert self._managed_rows() == 0
 
     def test_unregistered_session_fallback_no_permission_400(self, monkeypatch):
@@ -188,7 +195,7 @@ class TestA2ARepoFallback:
         r = self._client().post("/api/a2a", json=self._body(),
                                 headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 400, (r.status_code, r.text)
-        assert "no access" in r.text
+        assert r.json()["detail"]["error_code"] == "A2A_UPSTREAM_FORBIDDEN"
         assert self._managed_rows() == 0
 
     def test_unregistered_session_no_token_keeps_not_hosted(self, monkeypatch):
@@ -200,7 +207,7 @@ class TestA2ARepoFallback:
         r = self._client().post("/api/a2a", json=self._body(),
                                 headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 400, (r.status_code, r.text)
-        assert "not hosted" in r.text
+        assert r.json()["detail"]["error_code"] == "A2A_TARGET_NOT_MANAGED"
         self._clean()
 
 class TestCreateRepoFallbackRegistration:

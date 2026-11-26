@@ -933,6 +933,66 @@ def append_comment_dedup_event(repo_key: str, *, event_type: str, title: str, is
     return _seq
 
 
+def record_a2a_resolution_failure(repo_key: str, *, error: dict, repository: str = "",
+                                  issue_id: str = "", issue_number: str = "",
+                                  agent_type: str = "", actor: str = "",
+                                  context: str = "", idempotency_key: str = "",
+                                  fingerprint: str = "") -> int:
+    """Issue #4091：A2A 目标仓解析/上游探测失败 → 事件终态 ``failed``（可回读）。
+
+    事故背景：解析失败与上游 404 被 ``defer to downstream`` 吞成「已交给下游」，
+    调用方拿不到 404、拿不到错误码，下游从未收到事件 → 跨仓交办静默丢失
+    （grape-skills#4797）。本函数是「解析失败 / 上游 404」两条失败的**唯一落点**：
+
+    - ``status=failed``（终态，`completed_at` 由 append_event 同事务写入）；
+    - payload 携带 ``error_code`` / ``repo_key`` / ``attempted_keys`` /
+      ``resolution_source``，调用方与运维都能从事件表直接回读原因；
+    - ``idempotency_key`` **只进 payload 诊断，不占用 events 幂等列**（审查 Required）：
+      瞬时失败（上游不可达 / managed_repos 读口故障）同键重试不得被自己刚写的
+      ``failed`` 行拦住——否则运维补登记后原始交办永久无法重派。同键重放的终态
+      语义仍由调用方幂等命中查询决定，失败留痕不参与唯一索引。
+
+    返回事件 seq（0 = 落库失败，调用方仍须返回结构化错误，不得吞掉）。
+    """
+    err = dict(error or {})
+    code = str(err.get("error_code") or "")
+    attempted = [str(k) for k in (err.get("attempted_keys") or []) if str(k)]
+    resolved_key = str(err.get("repo_key") or "")
+    # 事件归属键：优先解析出的键，其次尝试键，最后退回仓库名（不得写空 repo_key 行）
+    row_repo_key = str(repo_key or resolved_key or repository or "").strip()
+    _issue_number = str(issue_number or "").lstrip("#")
+    if not issue_id and _issue_number:
+        issue_id = f"#{_issue_number}"
+    payload = {
+        "a2a_trace": True,
+        "a2a_failure": "target_resolution",
+        "error_code": code,
+        "repo_key": resolved_key or row_repo_key,
+        "attempted_keys": attempted,
+        "resolution_source": str(err.get("resolution_source") or ""),
+        "repository": str(repository or ""),
+        "issue_number": _issue_number,
+        "fingerprint": fingerprint,
+        "idempotency_key": idempotency_key,
+        "context": context[:500],
+    }
+    result = f"{code or 'A2A_TARGET_RESOLUTION_FAILED'}: A2A 目标仓库解析/探测失败，本次交办未派发"
+    if attempted:
+        result += f"（attempted_keys={attempted}）"
+    return append_event(
+        repo_key=row_repo_key, event_type="a2a_event",
+        title=f"A2A 目标仓解析失败: {code or 'unknown'}",
+        issue_id=issue_id, source="a2a", agent_type=agent_type or "",
+        actor=actor or "",
+        summary=(f"A2A target resolution failed: code={code} "
+                 f"repo_key={resolved_key or row_repo_key} "
+                 f"resolution_source={payload['resolution_source'] or 'none'}")[:200],
+        payload=payload, status="failed", result=result,
+        # 失败留痕不占幂等键（审查 Required）：同键重试不被自己的 failed 行拦死。
+        # 原始调用方键只保留在 payload.idempotency_key 供诊断/回读。
+        idempotency_key="")
+
+
 # ====== Issue #2508：终态 a2a 事件投递去重 ======
 def _non_replayable_task_statuses() -> tuple:
     """不可重放的任务终态：以 ``service.TASK_TERMINAL_STATUSES`` 为单源，
