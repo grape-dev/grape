@@ -2653,17 +2653,6 @@ NO_SESSION_REDISPATCH_CODE = "NO_SESSION_REDISPATCH"
 NO_SESSION_REDISPATCH_MAX = 1
 
 
-def _parse_errors_list(raw) -> list:
-    """agent_tasks.errors → list（坏 JSON/非列表回退为单元素/空列表）。"""
-    if not raw:
-        return []
-    try:
-        v = json.loads(raw)
-    except Exception:
-        return [str(raw)]
-    return v if isinstance(v, list) else [str(v)]
-
-
 def _has_no_session_redispatch(errs: list) -> bool:
     """是否已经历过「无会话自动重派」（同 task 只允许一次）。"""
     for e in errs:
@@ -2683,6 +2672,7 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
     ``redispatch_attempt=1`` + 原判死原因 + 重派目标。归还 busy slot、事件回 pending。
     返回 True = 本次成功重派；False = 并发下已被其它路径处理（不覆盖终态）。
     """
+    from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS
     _now = datetime.now(timezone.utc).isoformat()
     _tag = (pool_tag or agent_type or "").strip()
     _ptype = (pool_type or agent_type or "").strip()
@@ -2702,7 +2692,7 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
             "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?, "
             "errors=? WHERE id=? AND status='pending_self_report'",
             (_tag, _ptype, _now,
-             json.dumps((list(errs) + [_entry])[-5:], ensure_ascii=False),
+             json.dumps((list(errs) + [_entry])[-TASK_ERROR_SLOTS:], ensure_ascii=False),
              tid))
         if not (getattr(cur, "rowcount", 0) or 0):
             return False
@@ -2786,7 +2776,8 @@ def _sweep_pending_self_report_timeouts() -> int:
             c = db.cursor()
             c.execute(
                 "SELECT id, event_seq, runtime_id, pending_since, runtime_session_id, "
-                "self_reported, issue_session_id, errors, pool_tag, pool_agent_type, agent_type "
+                "self_reported, issue_session_id, errors, pool_tag, pool_agent_type, agent_type, "
+                "attempts "
                 "FROM agent_tasks "
                 "WHERE status='pending_self_report' AND pending_since IS NOT NULL "
                 "AND pending_since != ''"
@@ -2795,6 +2786,7 @@ def _sweep_pending_self_report_timeouts() -> int:
             # ISO8601（测试/新写入）混合格式——字符串比较会因 ' '(0x20) < 'T'(0x54)
             # 把停机写入的 pending 误判为已过期（超时窗口形同虚设）。
             from src.domains.runtime.engine.health import parse_dt
+            from src.domains.runtime.engine.transient_retry import parse_task_errors
             for _r in c.fetchall():
                 try:
                     _ts = _parse_pending_since(_r[3])
@@ -2829,14 +2821,21 @@ def _sweep_pending_self_report_timeouts() -> int:
                 _limit = _cutoff_ts if _has_session else max(_cutoff_ts, _cutoff_short)
                 if float(_ts) > _limit:
                     continue
-                _errs = _parse_errors_list(_r[7])
+                _errs = parse_task_errors(_r[7])
                 _already_redispatched = _has_no_session_redispatch(_errs)
+                try:
+                    _attempts = int(_r[11] or 0)
+                except (TypeError, ValueError):
+                    _attempts = 0
                 # Issue #3635：600s 无会话先自动重派一次；重派仍无会话才终态。
                 # 仅当尚在完整自报窗口（< PENDING_SELF_REPORT_TIMEOUT）内才重派——
                 # 已挂满 90 分钟的任务重派也无意义，直接按原逻辑判死。
                 # 只对带 issue_session_id 的流水线任务重派：无会话标识的历史/直连任务
                 # 无法按会话语义重建执行，保持既有判死语义。
+                # 双保险：errors 仅保留最近 TASK_ERROR_SLOTS 条，重派审计条目可能被后续
+                # 错误挤出窗口（→ 二次重派）；attempts 已 +1 亦视为已重派过。
                 if (not _has_session and not _already_redispatched
+                        and _attempts < NO_SESSION_REDISPATCH_MAX
                         and float(_ts) > _cutoff_ts
                         and str(_r[6] or "").strip()):
                     if _redispatch_no_session_task(
@@ -2846,7 +2845,8 @@ def _sweep_pending_self_report_timeouts() -> int:
                         continue
                 if float(_ts) <= _cutoff_ts:
                     _full_window_expired.add(_r[0])
-                if not _has_session and _already_redispatched:
+                if not _has_session and (_already_redispatched
+                                         or _attempts >= NO_SESSION_REDISPATCH_MAX):
                     _second_strike.add(_r[0])
                 # 下游按 4 元组解包；把「无会话」标记塞进第 4 位之外的 map
                 _pending_rows.append((_r[0], _r[1], _r[2], _r[3], _has_session))

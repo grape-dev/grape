@@ -173,6 +173,83 @@ def test_claim_and_judgement_share_one_session_source():
     assert "a2.agent_session_id = t.agent_session_id" in cond
 
 
+def test_claim_uses_session_serial_helper():
+    """claim() 的串行槽判定必须与判死侧同源，不得再手工复制 NOT EXISTS SQL。"""
+    from src.domains.runtime.engine import service as svc
+
+    claim_src = inspect.getsource(svc.claim)
+    assert "_session_serial_guard_sql" in claim_src, "claim 必须复用串行槽公共 helper"
+    assert "NOT EXISTS (SELECT 1 FROM agent_tasks a2" not in claim_src, (
+        "claim 不得保留手工复制的 NOT EXISTS 串行槽 SQL")
+
+
+def test_claim_blocked_by_running_sibling_then_allowed(monkeypatch):
+    """真实 claim 行为：兄弟 running → 认领不到；兄弟终态 → 可认领。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36357, tag="coding")
+    _mk_task("t_i3635_c_hold", "running", ago=5, isid=SID + "-realclaim")
+    _mk_task("t_i3635_c_next", "queued", ago=5, pool=[36357], tag="coding",
+             isid=SID + "-realclaim", runtime_id=36357, seq=EVT_BASE + 7)
+
+    assert svc.claim(36357) is None, "同会话兄弟 running 时不得认领排队兄弟"
+
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET status='completed' WHERE id='t_i3635_c_hold'")
+        db.commit()
+
+    got = svc.claim(36357)
+    assert got and got["id"] == "t_i3635_c_next", (
+        f"兄弟终态后应可认领，实际 {got!r}")
+
+
+def test_sibling_terminal_resets_hard_window(monkeypatch):
+    """占槽命中会重置计时基线：兄弟终态后仍给满 900s，不得用原始 created_at 立即判死。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36356)
+    _mk_task("t_i3635_hold3", "running", ago=5, isid=SID + "-reset")
+    _mk_task("t_i3635_sib3", "queued",
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 3600,
+             pool=[36356], isid=SID + "-reset", seq=EVT_BASE + 6)
+
+    # 第一轮：兄弟占槽 → 跳过并重置计时基线 created_at（原值已超硬窗口 3600s）
+    svc._check_stale_queued_tasks()
+    assert _row("t_i3635_sib3")[0] == "queued"
+    with db_lock:
+        _ca = db.cursor().execute(
+            "SELECT created_at FROM agent_tasks WHERE id='t_i3635_sib3'"
+        ).fetchone()[0]
+    from src.domains.runtime.engine.health import parse_dt as _pdt
+    assert _pdt(_ca) and abs(_pdt(_ca) - datetime.now(timezone.utc).timestamp()) < 60, (
+        f"占槽命中必须把计时基线 created_at 重置为当前时刻，实际 {_ca!r}")
+
+    # 兄弟终态；模拟重置基线后已过 500s（低于 900s 硬窗口）→ 不得判死
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_tasks SET status='completed' WHERE id='t_i3635_hold3'")
+        c.execute("UPDATE agent_tasks SET created_at=? WHERE id='t_i3635_sib3'",
+                  (_iso(500),))
+        db.commit()
+    svc._check_stale_queued_tasks()
+    assert _row("t_i3635_sib3")[0] == "queued", (
+        "兄弟终态后应重新给满 900s 硬窗口，不得立即判死")
+
+    # 从重置基线起超过 900s 仍无人认领 → 才判死
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET created_at=? WHERE id='t_i3635_sib3'",
+            (_iso(svc._STALE_QUEUED_HARD_THRESHOLD + 60),))
+        db.commit()
+    svc._check_stale_queued_tasks()
+    assert _row("t_i3635_sib3")[0] == "failed", "重置基线后超过 900s 仍无人认领应判死"
+
+
 def test_session_holder_query_matches_claim_semantics(monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
@@ -199,7 +276,8 @@ def test_session_holder_query_matches_claim_semantics(monkeypatch):
 # ===== 4. 600s 无会话自动重派一次（限 1 次，审计留痕） =====
 
 def _seed_no_session(tid, seq, *, ago=700, errors="", attempts=0, isid=SID + "-ns"):
-    _mk_engine(36355, tag="coding")
+    # busy=1：模拟该引擎已认领任务（占 1 槽），重派归还后应归零——否则「归还槽位」是空断言
+    _mk_engine(36355, tag="coding", busy=1)
     _mk_task(tid, "pending_self_report", seq=seq, ago=ago, pool=None, tag="coding",
              isid=isid, runtime_id=36355, pending_since=_iso(ago), errors=errors,
              attempts=attempts)
@@ -259,3 +337,17 @@ def test_no_session_redispatch_limited_to_one():
     _sweep_pending_self_report_timeouts()
     status, _rt, errors, *_ = _row("t_i3635_ns2")
     assert status == "timeout_failed", f"已重派过的任务不得再重派，实际 {status}"
+
+
+def test_no_session_redispatch_attempts_double_lock():
+    """审计条目被挤出 errors 5 槽窗口时，attempts>=MAX 双保险仍阻止二次重派。"""
+    from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
+
+    # errors 里没有 NO_SESSION_REDISPATCH 标记（模拟已被后续错误挤出窗口），但 attempts 已 +1
+    _seed_no_session("t_i3635_ns3", EVT_BASE + 12, errors="[]", attempts=1)
+
+    _sweep_pending_self_report_timeouts()
+    status, _rt, _errors, attempts, *_ = _row("t_i3635_ns3")
+    assert status == "timeout_failed", (
+        f"errors 无标记但 attempts>=1 时不得二次重派，实际 {status}")
+    assert int(attempts) == 1, "双保险路径不得再次 attempts+1"
