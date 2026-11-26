@@ -1214,101 +1214,93 @@ def _close_vcs_issues(repo_key: str, issue_number, user: dict) -> dict:
     # 无绑定 → github 键保持 skipped
 
     # Issue #345: bot_token_failed 时设置用户可见提示
-    if "bot_token_failed" in [v for v in result.values() if isinstance(v, str)]:
+    _vals = [v for v in result.values() if isinstance(v, str)]
+    if "bot_token_failed" in _vals:
         from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
         result["message"] = f"Issue 关闭失败：{BOT_TOKEN_INVALID_MSG}"
+    elif "failed" in _vals and not result.get("message"):
+        # 评审 I-4：failed（含双缺凭据）对调用方也要可见，否则「该关却没关成」
+        # 只剩一个 failed 值、无任何提示。
+        result["message"] = "Issue 关闭失败：仓库未配置可用凭据或上游拒绝，请检查仓库凭据与成员权限"
 
     return result
 
-def _try_close_issue_for_repo(repo_key: str, issue_number: int, user: dict) -> str:
-    """对单个 repo_key 执行幂等关闭 Issue，返回 success/failed/skipped。"""
+def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict) -> str:
+    """对单个 repo_key 执行幂等关闭 Issue，返回 success/failed/skipped/bot_token_failed。
+
+    D107 后续（2026-11-26）：confirm-done 是「人点完成」触发的写操作，先以调用者
+    本人凭据关闭；本人凭据缺失、401 刷新一次仍失效、或 403/404 无权限时，回落
+    仓库/平台 bot（agent 自动完成、路径 A 无个人凭据的仓库仍可关）。Issue #343 原
+    口径为 bot 优先，使关单动作挂在托管者/bot 名下，与建单/澄清口径不一致。
+    """
     from src.kernel.repo_key import parse_repo_key
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    from src.domains.runtime.vcs.human_token import write_tokens, refresh_user_token
+    from src.domains.runtime.vcs.token_error import is_auth_error_exc, is_auth_error_result
     provider, owner, repo = parse_repo_key(repo_key)
     if not owner or not repo:
         return "skipped"
 
-    # 获取 token — Issue #343: 写操作走 bot token 优先，与建单路径对称
-    # Issue #343 修复: bot token 失败时 fallback 到用户 token，用户 token 路径走 with_oauth_token
-    token = ""
-    _use_user_token_fallback = False
-    try:
-        # Issue #343: 写操作走仓库 bot token 优先（跳过 agent session token）。
-        # 2026-11-13 if/else 收口：单一读链 get_repo_token_for——provider 基类
-        # resolve_repo_token 派生（TokenResolver 策略链 + 卡能力位
-        # owner_identity_token_fallback 的 owner-identity 回落，原 github 专属
-        # get_github_token 尾段语义），所有平台含新平台同链零分支。
-        from src.domains.mgmt.public import get_repo_token_for as _get_rt
-        token = _get_rt(repo_key=repo_key) or ""
-        if not token:
-            # bot token 未配置，fallback 用户 token（走 with_oauth_token 保护）
-            _use_user_token_fallback = True
-    except Exception as e:
-        log.warning(f"confirm-done close_issue: get token for {repo_key} failed: {e}")
-
-    if not token and not _use_user_token_fallback:
-        log.info(f"confirm-done close_issue: no token for {repo_key}, skipping")
-        return "skipped"
-
-    # Issue #343 修复: 用户 token fallback 路径走 with_oauth_token 保护（预刷新 + 401 重试）
-    if _use_user_token_fallback and not token:
-        # bot token 未配置，通过 with_oauth_token 获取用户 token 并执行关闭
+    def _close_with(token: str) -> str:
+        client = VcsApiClient(provider, token, owner, repo)
+        # 幂等检查：已 closed 则跳过
         try:
-            from src.api.oauth_token import with_oauth_token
-            from src.domains.runtime.vcs.api_client import VcsApiClient
-            _provider_name = provider
-            def _do_close(token, _provider=provider, _owner=owner, _repo=repo, _num=issue_number):
-                c = VcsApiClient(_provider, token, _owner, _repo)
-                # 幂等检查
-                state = c.get_issue_state(_num)
-                if state == "closed":
-                    return "skipped"
-                resp = c.close_issue(_num)
-                if isinstance(resp, dict) and "error" not in resp:
-                    return "success"
-                return "failed"
-            result = with_oauth_token(user, _provider_name, _do_close)
-            if result == "success":
-                log.info(f"confirm-done: closed {repo_key}#{issue_number} (user token)")
-            return result
+            state = client.get_issue_state(issue_number)
+            if state == "closed":
+                log.info(f"confirm-done: {repo_key}#{issue_number} already closed, skipping")
+                return "skipped"
         except Exception as e:
-            log.warning(f"confirm-done: close_issue {repo_key}#{issue_number} user token failed: {e}")
+            log.warning(f"confirm-done: get_issue_state {repo_key}#{issue_number} failed: {e}")
+            # 查询失败不阻断关闭尝试
+        try:
+            resp = client.close_issue(issue_number)
+            if isinstance(resp, dict) and "error" not in resp:
+                return "success"
+            if is_auth_error_result(resp):
+                return "auth_error"
+            log.warning(f"confirm-done: close_issue {repo_key}#{issue_number} → {resp}")
+            return "failed"
+        except Exception as e:
+            if is_auth_error_exc(e):
+                return "auth_error"
+            log.warning(f"confirm-done: close_issue {repo_key}#{issue_number} exception: {e}")
             return "failed"
 
-    # bot token 路径：直接调用
-    from src.domains.runtime.vcs.api_client import VcsApiClient
-    client = VcsApiClient(provider, token, owner, repo)
+    _cands = write_tokens(repo_key, user)
+    if not _cands:
+        # 双缺凭据 → failed（基线语义，test_issue_209_close_vcs 明确编码：不抛 500、
+        # 但汇总里是 failed 而非 skipped——「该关却没关成」要让调用方看见）。
+        log.info(f"confirm-done close_issue: no token for {repo_key}")
+        return "failed"
 
-    # 幂等检查：已 closed 则跳过
-    try:
-        state = client.get_issue_state(issue_number)
-        if state == "closed":
-            log.info(f"confirm-done: {repo_key}#{issue_number} already closed, skipping")
-            return "skipped"
-    except Exception as e:
-        log.warning(f"confirm-done: get_issue_state {repo_key}#{issue_number} failed: {e}")
-        # 查询失败不阻断关闭尝试
-
-    # 执行关闭
-    try:
-        resp = client.close_issue(issue_number)
-        if isinstance(resp, dict) and "error" not in resp:
-            log.info(f"confirm-done: closed {repo_key}#{issue_number}")
-            return "success"
-        # Issue #345: 识别 401 返回 Bot Token 失效标记
-        from src.domains.runtime.vcs.token_error import is_auth_error_result
-        if is_auth_error_result(resp):
+    _last = "failed"
+    for _tok, _src in _cands:
+        if _src == "user":
+            _out = _close_with(_tok)
+            if _out in ("success", "skipped"):
+                log.info(f"confirm-done: closed {repo_key}#{issue_number} (user token)")
+                return _out
+            if _out == "auth_error":
+                _renewed = refresh_user_token(user, provider)
+                if _renewed:
+                    _out2 = _close_with(_renewed)
+                    if _out2 in ("success", "skipped"):
+                        log.info(f"confirm-done: closed {repo_key}#{issue_number} (user token refreshed)")
+                        return _out2
+                    _out = _out2
+            # 用户凭据不可用（失效/无权限）→ 交 bot 候选兜底
+            _last = "failed"
+            continue
+        # bot 候选：成功/跳过直接返回；401 归 bot_token_failed（#345 降级提示）
+        _out = _close_with(_tok)
+        if _out in ("success", "skipped"):
+            log.info(f"confirm-done: closed {repo_key}#{issue_number} (bot token)")
+            return _out
+        if _out == "auth_error":
             log.warning(f"confirm-done: close_issue {repo_key}#{issue_number} → Bot Token 可能失效")
             return "bot_token_failed"
-        log.warning(f"confirm-done: close_issue {repo_key}#{issue_number} → {resp}")
-        return "failed"
-    except Exception as e:
-        # Issue #345: 异常路径也检查 401
-        from src.domains.runtime.vcs.token_error import is_auth_error_exc
-        if is_auth_error_exc(e):
-            log.warning(f"confirm-done: close_issue {repo_key}#{issue_number} → Bot Token 可能失效 (exc)")
-            return "bot_token_failed"
-        log.warning(f"confirm-done: close_issue {repo_key}#{issue_number} exception: {e}")
-        return "failed"
+        return _out
+    return _last
 
 def _find_github_mirror_repo_key(repo_key: str) -> str:
     """查找 GitCode 仓库绑定的 GitHub 镜像 repo_key。
@@ -1363,6 +1355,9 @@ def confirm_issue_done(issue_id: int, body: _IssueConfirmBody, user: dict = Depe
             set_issue_stage(_repo_key, f"#{_issue_num}", "done", "user")
         _rt_db.commit()
     log.info(f"Issue #{issue_id} confirmed done by {body.confirmation}")
+    # 关单链是同步 VCS 出站 + DB 读，但本路由是 sync def（FastAPI 在线程池执行），
+    # 不会占用事件循环——无需再包 to_thread（评审 I-1 对关单链的判定不成立，
+    # 需要在回复里说明；clarify 是 async def，那里已改为 to_thread）。
     _issue_closed = _close_vcs_issues(_repo_key, _issue_num, user)
     return {"ok": True, "issue_id": issue_id, "status": "completed", "stage": "done",
             "issue_closed": _issue_closed}
@@ -1489,6 +1484,7 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
              f"(repo={_repo_key}, synced_tasks={_synced_tasks})")
 
     # 7) VCS Issue 同步关闭（降级不阻断，与 confirm-done 同策略）
+    #    sync def 路由 → FastAPI 线程池执行，不阻塞事件循环。
     _issue_closed = _close_vcs_issues(_repo_key, _issue_num, user)
     return {"ok": True, "issue_id": issue_id, "status": "completed", "stage": "done",
             "confirmed_by": "admin", "synced_tasks": _synced_tasks,
@@ -2423,67 +2419,111 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
     if not info:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     repo_key, issue_number, conv_id = info
-    _is_github = repo_key.startswith("github:")
-    if _is_github:
-        # Issue #343: GitHub 写操作走仓库 bot token
-        from src.domains.mgmt.public import get_github_token  # 跨域走 owner public
-        from src.kernel.repo_key import to_repo_key
-        api_token = get_github_token(repo_key=to_repo_key(repo_key, provider="github"))
-        if not api_token:
-            raise HTTPException(status_code=400, detail={"code": 400, "error_code": "TOKEN_NOT_BOUND", "message": "仓库 GitHub Bot Token 未配置"})
-    else:
-        # Issue #343: GitCode 写操作走仓库 bot token（跳过 agent session token）
-        from src.domains.mgmt.public import get_repo_bot_token
-        from src.kernel.repo_key import to_repo_key
-        api_token = get_repo_bot_token(repo_key=to_repo_key(repo_key))
-        if not api_token:
-            raise HTTPException(status_code=400, detail={"code": 400, "error_code": "TOKEN_NOT_BOUND", "message": "仓库 Bot Token 未配置"})
-    from src.kernel.repo_key import split_owner_repo
+    # D107 后续（2026-11-26）：澄清是「人」写的评论 → 调用者本人凭据优先、仓库/
+    # 平台 bot 兜底（Issue #343 原为 bot 优先，导致评论挂在托管者/bot 名下）。
+    # 同批完成 S98 收口：全平台统一走卡客户端 VcsApiClient（零平台二元分叉、
+    # 零 GitHub 裸调）；#453 台账由 post_issue_comment 内统一入账。
+    from src.kernel.repo_key import split_owner_repo, parse_repo_key
+    from src.domains.runtime.vcs.human_token import (write_tokens, refresh_user_token,
+                                                     bot_identity_label)
+    from src.domains.runtime.vcs.api_client import VcsApiClient, _native_issue_number
+    from src.domains.runtime.vcs.token_error import (is_auth_error_exc, BOT_TOKEN_INVALID_MSG,
+                                                     user_token_invalid_msg,
+                                                     bot_token_missing_msg,
+                                                     extract_http_status_from_exc)
     owner, rname = split_owner_repo(repo_key)
+    _provider = parse_repo_key(repo_key)[0]
+    # 凭据读取含 DB 读 + 临近过期预刷新（可能出站），挪出事件循环；
+    # 与同函数下方「同步 urllib 出站不得跑在事件循环上」口径一致（评审 I-1）。
+    _cands = await asyncio.to_thread(write_tokens, repo_key, user)
+    if not _cands:
+        # TOKEN_NOT_BOUND（#372 T2-16 审计锚）保持；文案由平台卡派生（零平台名分支）
+        _msg = bot_token_missing_msg(_provider)
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "TOKEN_NOT_BOUND",
+                                                     "message": _msg})
     comment_body = f"💬 **开发者澄清**\n\n{msg}"
-    if _is_github:
-        from src.domains.mgmt.public import _github_req
+    _num = _native_issue_number(issue_number)
+    _resp = None
+    _last_exc = None
+    _last_src = ""
+    _maybe_posted = False
+    for _tok, _src in _cands:
+        _last_src = _src
         try:
-            _gh_resp = await asyncio.to_thread(
-                _github_req, "POST", f"https://api.github.com/repos/{owner}/{rname}/issues/{issue_number}/comments",
-                api_token, {"body": comment_body})
-            # Issue #453 台账（S19-4）：GitHub 澄清评论入账——响应 dict 带 comment id
-            try:
-                from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-                from src.kernel.repo_key import to_repo_key
-                record_outbound("github", to_repo_key(f"{owner}/{rname}", "github"), "issue_comment",
-                                extract_content_id(_gh_resp, "issue_comment") if isinstance(_gh_resp, dict) else "",
-                                issue_number=str(issue_number), content_hash=content_hash_md5(comment_body))
-            except Exception as _le:
-                log.warning(f"outbound_ledger record (github clarify) failed: {_le}")
-            log.info(f"Issue clarify: posted comment to {repo_key}/issues/{issue_number} by {user['username']}")
-        except Exception as e:
-            raise HTTPException(status_code=502, detail={"code": 502,
-                                                         "message": f"GitHub 评论失败: {str(e)[:200]}"})
-    else:
-        # S75：else 分支改走 VcsApiClient 卡客户端（原硬编码 gitcode.com URL，
-        # gitee 仓澄清评论必 404）；台账已由 post_issue_comment 内统一入账
-        from src.kernel.repo_key import parse_repo_key
-        from src.domains.runtime.vcs.api_client import VcsApiClient, _native_issue_number
-        _provider = parse_repo_key(repo_key)[0]
-        try:
-            _client = VcsApiClient(_provider, api_token, owner, rname)
             # 同步 urllib 出站不得跑在事件循环上（GitCode 慢响应会冻住整个进程）
-            _resp = await asyncio.to_thread(
-                _client.post_issue_comment, _native_issue_number(issue_number), comment_body)
-            if isinstance(_resp, dict) and _resp.get("error"):
-                raise RuntimeError(str(_resp.get("error"))[:300])
-            log.info(f"Issue clarify: posted comment to {repo_key}/issues/{issue_number} by {user['username']}")
-        except HTTPException:
-            raise
+            _client = VcsApiClient(_provider, _tok, owner, rname)
+            _r = await asyncio.to_thread(_client.post_issue_comment, _num, comment_body)
+            if isinstance(_r, dict) and _r.get("error"):
+                raise RuntimeError(str(_r.get("error"))[:300])
+            _resp, _last_exc = _r, None
+            break
         except Exception as e:
-            # Issue #345: 识别 401 返回 Bot Token 失效提示
-            from src.domains.runtime.vcs.token_error import is_auth_error_exc, BOT_TOKEN_INVALID_MSG
-            if is_auth_error_exc(e):
+            _last_exc = e
+            if _src != "user":
+                # 评审 I-3：bot 候选超时/5xx 同样可能已落评论 → 502 需带提示
+                if not is_auth_error_exc(e) and extract_http_status_from_exc(e) != 403:
+                    _maybe_posted = True
+                continue
+            _http_status = extract_http_status_from_exc(e)
+            if _http_status == 403:
+                # 403 = 权限类，刷新不可能自救（评审 I-2）：直接落 bot 候选，
+                # 不做无意义的 refresh + 二次写尝试。
+                log.info(f"Issue clarify: user token got 403, fall back to bot candidate")
+                continue
+            if not is_auth_error_exc(e):
+                # 超时/5xx/连接中断：上游可能已落评论，换身份重发会产生重复评论
+                # → 不回落，直接按失败返回（调用方重试会重新用调用者凭据走一遍）。
+                log.warning(f"Issue clarify: user token write failed (non-auth), "
+                            f"no bot retry to avoid duplicate: {e}")
+                _maybe_posted = True
+                break
+            # 用户凭据 401 → 刷新一次重试；仍失败交给 bot 兜底候选
+            _renewed = await asyncio.to_thread(refresh_user_token, user, _provider)
+            if _renewed:
+                try:
+                    _client = VcsApiClient(_provider, _renewed, owner, rname)
+                    _r = await asyncio.to_thread(_client.post_issue_comment, _num, comment_body)
+                    if isinstance(_r, dict) and _r.get("error"):
+                        raise RuntimeError(str(_r.get("error"))[:300])
+                    _resp, _last_exc = _r, None
+                    break
+                except Exception as _e2:
+                    _last_exc = _e2
+                    if extract_http_status_from_exc(_e2) == 403:
+                        # 刷新后的 403 同样不再刷第二次，直接落 bot
+                        continue
+                    if not is_auth_error_exc(_e2):
+                        # 评审 I-3：刷新后超时/5xx 同样可能已发出，必须带提示
+                        log.warning(f"Issue clarify: refreshed user token write failed "
+                                    f"(non-auth), no bot retry: {_e2}")
+                        _maybe_posted = True
+                        break
+            continue
+    if _resp is None:
+        log.warning(f"Issue clarify: post comment failed {repo_key}#{issue_number}: {_last_exc}")
+        if _last_exc is not None and extract_http_status_from_exc(_last_exc) == 403:
+            # 评审 M-1：403 = 凭据无该仓写权限（非网关故障）。若折成 502，
+            # 用户会按可重试的网关问题处理，与建单链 #4450 的 403 语义分叉。
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": "评论失败：当前账号无该仓库写权限（403），请确认仓库成员资格，"
+                           "或改用仓库 Bot Token 后重试",
+            })
+        if _last_exc is not None and is_auth_error_exc(_last_exc):
+            if _last_src == "bot":
                 raise HTTPException(status_code=502, detail={"code": 502,
                                                              "message": f"评论失败：{BOT_TOKEN_INVALID_MSG}"})
-            raise HTTPException(status_code=502, detail={"code": 502,
-                                                         "message": f"评论失败: {str(e)[:200]}"})
+            # 评审 B-1：401 重授权必须带 provider（协议见 src/api/oauth_token.py），
+            # 否则前端把未知平台归一为 gitcode，GitHub 用户被导向 GitCode 授权页。
+            from src.api.oauth_token import reauth_required_detail
+            _detail = reauth_required_detail(_provider)
+            _detail["message"] = f"评论失败：{user_token_invalid_msg(_provider)}"
+            raise HTTPException(status_code=401, detail=_detail)
+        _hint = ("（上游可能已接收该评论，请先刷新确认是否已发出，再决定是否重试）"
+                 if _maybe_posted else "")
+        raise HTTPException(status_code=502, detail={"code": 502,
+                                                     "message": f"评论失败: {str(_last_exc)[:200]}{_hint}"})
+    log.info(f"Issue clarify: posted comment to {repo_key}/issues/{issue_number} by {user['username']}")
     if conv_id:
         try:
             from src.kernel.session_manager import add_message
@@ -2496,7 +2536,14 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
             log.info(f"Issue clarify: awaiting_input → processing for {repo_key}/#{issue_number}")
     except Exception as e:
         log.warning(f"Issue clarify: restore processing failed: {e}")
-    return {"ok": True, "message": "澄清已发送到 Issue 并同步到任务会话"}
+    return {"ok": True, "message": "澄清已发送到 Issue 并同步到任务会话",
+            # 归属按真实来源（评审 C-1）：bot 候选可能是 rc/global，也可能是
+            # 托管仓 owner-identity 回落（host_user），不得一律报 repo_bot。
+            # 二次凭据解析（DB 读 + 解密）同样离开事件循环（评审 I-4）；
+            # 标签按解析器来源派生，极端情况下与写实 token 的来源层可能差一层
+            # （resolver 跳过 marked_expired 的 rc 层），降级报 bot_chain。
+            "credential_identity": ("caller" if _last_src == "user"
+                                    else await asyncio.to_thread(bot_identity_label, repo_key))}
 
 @router.post("/{issue_id}/attachments", operation_id="issues_upload_attachment", summary="Upload issue attachment", description="Uploads an attachment into the issue attachment directory.")
 async def upload_issue_attachment(issue_id: int, file: UploadFile = File(...),

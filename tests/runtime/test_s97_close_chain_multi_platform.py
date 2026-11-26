@@ -93,26 +93,22 @@ def test_s97_mirror_finder_generalized():
 
 
 def test_s97_bot_token_dispatch_per_provider():
-    """token 分派：github 走 get_github_token（D32 兜底保持），gitee 走 get_repo_bot_token。"""
+    """token 分派：统一读链 get_repo_token_for（provider resolve_repo_token）。
+
+    口径更新（D107 后续）：原断言依赖 github=get_github_token / 其余=
+    get_repo_bot_token 两条按平台名分叉的 getter，那套分叉会触发平台字面量棘轮
+    且与 close 链基线已改用的统一读链冲突；此处改为断言统一读链 + provider 透传，
+    resolve_repo_token 内部仍覆盖 rc 权威（#343）与 owner-identity 回落（D32）。
+    """
     from src.domains.runtime.routes.issues import _try_close_issue_for_repo
-    with patch("src.domains.mgmt.user.db.get_github_token", return_value="GH_TOK") as gh, \
-         patch("src.domains.mgmt.user.db.get_repo_bot_token", return_value="") as rbt:
-        # github：命中 get_github_token，VcsApiClient 成功关闭
-        with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as VC:
-            inst = VC.return_value
-            inst.get_issue_state.return_value = "open"
-            inst.close_issue.return_value = {"number": 5}
-            r = _try_close_issue_for_repo("github:o/r", 5, {"id": 1})
-        assert r == "success"
-        gh.assert_called_once()
-        rbt.assert_not_called()
-    with patch("src.domains.mgmt.user.db.get_github_token", return_value="") as gh, \
-         patch("src.domains.mgmt.user.db.get_repo_bot_token", return_value="GT_TOK") as rbt:
-        with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as VC:
-            inst = VC.return_value
-            inst.get_issue_state.return_value = "open"
-            inst.close_issue.return_value = {"number": 5}
-            r = _try_close_issue_for_repo("gitee:o/r", 5, {"id": 1})
-        assert r == "success"
-        rbt.assert_called_once()
-        gh.assert_not_called()
+    for repo_key, provider, token in (("github:o/r", "github", "GH_TOK"),
+                                      ("gitee:o/r", "gitee", "GT_TOK")):
+        with patch("src.domains.mgmt.public.get_repo_token_for", return_value=token) as uni:
+            with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as VC:
+                inst = VC.return_value
+                inst.get_issue_state.return_value = "open"
+                inst.close_issue.return_value = {"number": 5}
+                r = _try_close_issue_for_repo(repo_key, 5, {"id": 1})
+            assert r == "success"
+            uni.assert_called_once()
+            assert VC.call_args[0][0] == provider and VC.call_args[0][1] == token

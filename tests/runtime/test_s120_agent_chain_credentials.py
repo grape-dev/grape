@@ -137,7 +137,7 @@ def test_uc24_issue_creation_chain():
     assert "get_github_token" in body, "建单链丢失 github bot 分支"
     assert "get_user_token_for_repo" in body, "建单链丢失触发者用户 token 分支"
     # 401 反应式刷新（D90 缺口 A 在建单链已存在的证据锚点）
-    assert "_http_code == 401" in body and "_refresh_user_gitcode_token" in body, (
+    assert "_http_code == 401" in body and "refresh_user_token" in body, (
         "建单链丢失 401 反应式刷新（用户 token 失效→强制刷新→单次重试）"
     )
     # 统一入口：建单走 _create_issue_unified（卡驱动方言），不得直连平台 API

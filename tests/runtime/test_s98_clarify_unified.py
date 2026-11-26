@@ -2,9 +2,11 @@
 
 原状：clarify_issue 内 is_github 二元分叉——github 走 _github_req 裸调
 + 手工台账，其余平台走 VcsApiClient（S75 已统一）。本批收口为全平台
-统一卡客户端路径。行为约束：token 入口按 provider（github=get_github_token
-含 D32 兜底；其余=get_repo_bot_token rc 权威）；#453 台账、#345 401 提示、
-TOKEN_NOT_BOUND error_code、会话写入/awaiting_input 恢复不动。
+统一卡客户端路径。行为约束：token 入口统一走 get_repo_token_for（provider
+resolve_repo_token 策略链 + 卡能力位 owner_identity_token_fallback，覆盖原
+github=get_github_token / 其余=get_repo_bot_token 两条旧分叉语义，#343 rc 权威
+与 D32 兜底不变）；#453 台账、#345 401 提示、TOKEN_NOT_BOUND error_code、
+会话写入/awaiting_input 恢复不动。
 """
 import os
 import sys
@@ -46,8 +48,7 @@ def test_s98_clarify_posts_via_card_client():
     async def _run(repo_key):
         with patch("src.api.issues_center._get_task_issue_info",
                    return_value=(repo_key, 5, "conv1")), \
-             patch("src.domains.mgmt.user.db.get_github_token", return_value="GH_TOK"), \
-             patch("src.domains.mgmt.user.db.get_repo_bot_token", return_value="RBT_TOK"), \
+             patch("src.domains.mgmt.public.get_repo_token_for", return_value="BOT_TOK"), \
              patch("src.domains.runtime.vcs.api_client.VcsApiClient") as VC, \
              patch("src.kernel.session_manager.add_message"), \
              patch("src.api.issues_center._resume_issue_waiting", return_value=False):
@@ -58,12 +59,12 @@ def test_s98_clarify_posts_via_card_client():
 
     r, VC = asyncio.run(_run("gitee:o/r"))
     assert r["ok"]
-    VC.assert_called_once_with("gitee", "RBT_TOK", "o", "r")
+    VC.assert_called_once_with("gitee", "BOT_TOK", "o", "r")
     VC.return_value.post_issue_comment.assert_called_once()
 
     r, VC = asyncio.run(_run("github:o/r"))
     assert r["ok"]
-    VC.assert_called_once_with("github", "GH_TOK", "o", "r")
+    VC.assert_called_once_with("github", "BOT_TOK", "o", "r")
     VC.return_value.post_issue_comment.assert_called_once()
 
 
@@ -77,8 +78,7 @@ def test_s98_clarify_no_token_bound_error():
     async def _run(repo_key):
         with patch("src.api.issues_center._get_task_issue_info",
                    return_value=(repo_key, 5, "")), \
-             patch("src.domains.mgmt.user.db.get_github_token", return_value=""), \
-             patch("src.domains.mgmt.user.db.get_repo_bot_token", return_value=""):
+             patch("src.domains.mgmt.public.get_repo_token_for", return_value=""):
             return await clarify_issue(9, type("B", (), {"message": "hi"})(),
                                        user={"id": 1, "username": "u"})
 

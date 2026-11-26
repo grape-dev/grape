@@ -945,7 +945,7 @@ def test_github_create_task_triggers_pipeline():
          patch.object(ic, "ensure_issue_task", return_value=99), \
          patch.object(ic, "_ensure_task_conversation", return_value=""), \
          patch.object(ic, "_attach_list", return_value=[]), \
-         patch.object(ic, "_refresh_user_gitcode_token", return_value=None):
+         patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value=None):
         from src.api.issues_center import TaskCreateBody
         _b = TaskCreateBody(repo_key="github:test/i453gh", title="测试需求", description="测试描述")
         import asyncio

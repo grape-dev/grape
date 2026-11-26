@@ -3664,7 +3664,8 @@ def _dedup_skip_reason_for(upstream_code: int) -> str:
 # Issue #4450：查重失败的确定性错误（非降级类）→ 语义化 HTTPException 的单点构造，
 # 主分流分支与退避重试失败共用同一口径（防两处 detail 漂移）。
 def _dedup_hard_error_for(upstream_code: int, *, using_user_token: bool,
-                          trace_id: str, idempotency_key: str) -> HTTPException:
+                          trace_id: str, idempotency_key: str,
+                          provider: str = "") -> HTTPException:
     """401/403/429/404/其它 4xx → 对应语义错误；调用方 `raise` 即可。
 
     用户 token 401 在此不走刷新链（本 helper 只服务「退避重试后仍失败」的兜底——
@@ -3674,13 +3675,15 @@ def _dedup_hard_error_for(upstream_code: int, *, using_user_token: bool,
                                                      GITCODE_USER_TOKEN_INVALID_MSG)
     if upstream_code == 401:
         if using_user_token:
-            return HTTPException(status_code=401, detail={
-                "code": 401,
-                "message": f"查重失败，{GITCODE_USER_TOKEN_INVALID_MSG}",
-                "action": "reauth_required",
-                "trace_id": trace_id,
-                "idempotency_key": idempotency_key,
-            })
+            # 评审 B-1：401 重授权出口必须带 provider 并按平台给文案，
+            # 否则前端把未知平台归一为 gitcode（GitHub 用户被导向 GitCode 授权页）。
+            from src.api.oauth_token import reauth_required_detail
+            from src.domains.runtime.vcs.token_error import user_token_invalid_msg
+            _detail = reauth_required_detail(provider)
+            _detail["message"] = f"查重失败，{user_token_invalid_msg(provider)}"
+            _detail["trace_id"] = trace_id
+            _detail["idempotency_key"] = idempotency_key
+            return HTTPException(status_code=401, detail=_detail)
         return HTTPException(status_code=401, detail={
             "code": 401,
             "error_code": "TOKEN_REJECTED_UPSTREAM",
@@ -4104,19 +4107,6 @@ def create_standard_task(repo_key: str, title: str, description: str,
         _out["message"] += "（查重降级：上游查重暂不可用，已建单并安排后台补查重；如确认重复将自动关单并回链原单）"
     return _out
 
-def _refresh_user_gitcode_token(user: dict) -> str:
-    """用户自己的 GitCode token 401 时主动刷新一次（带锁，防并发）。
-
-    返回刷新后的新 token；无 refresh_token / 刷新失败返回空串（不抛异常，
-    由调用方决定最后提示「重新绑定/登录 GitCode」）。
-    """
-    try:
-        from src.api.deps import try_refresh_gitcode_token
-        return try_refresh_gitcode_token(str(user.get("id") or "")) or ""
-    except Exception as _e:
-        log.warning(f"create_task: refresh user gitcode token failed: {_e}")
-        return ""
-
 def _knowledge_warm_budget() -> float:
     """Issue #2132 B1 建单预热时延预算（秒），env KNOWLEDGE_WARM_BUDGET_SEC 可调。
 
@@ -4421,6 +4411,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     # _token_from_user_fallback: legacy 用户 token 兜底是否真正提供了本次 token。
     _resolver_source = ""
     _token_from_user_fallback = False
+    _fell_back = False  # 403 回落后写身份已切到解析器凭据（评审 C-1：独立标记，勿混用来源）
     if user.get("auth_type") in ("api_key", "internal") and user.get("token"):
         _token_val = user["token"]
         if not _token_val.startswith("grape_"):
@@ -4428,43 +4419,62 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     if _preauth_token:
         api_token = _preauth_token
     else:
-        # Issue #3427（复审 Spec-1）：建单入口与 host 同口径——单点解析器首选
-        # （固定顺序 rc → global → user，probe=True 对命中 token 探活，过期但
-        # 非空的 bot token 也能暴露为 TOKEN_REJECTED_UPSTREAM → 401）。
-        # 用户 token 仅在解析器全链未命中（TOKEN_MISSING / TOKEN_DECRYPT_FAILED）
-        # 时兜底；解析器已判 401 时禁止兜底（继续用同一失效 token 只会再失败）。
-        # github / gitcode / gitee 等所有 provider 分支同口径（含分层 error_code）。
-        from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
-        from src.kernel.credential_errors import (CredentialErrorCode,
-                                                  credential_error_code_for,
-                                                  credential_error_detail_for)
-        _p_name = _provider
-        try:
-            from src.domains.runtime.vcs.platform_card import get_platform_card
-            _c = get_platform_card(_provider)
-            _p_name = (_c.name if _c else _provider) or _provider
-        except Exception as _e:
-            log.debug(f"platform card lookup failed: {_e}")
-        api_token = ""
-        _cred = resolve_credential_detailed(repo_key, probe=True)
-        if _cred and _cred.ok and _cred.token:
-            log.info(f"create_task: credential resolver hit "
-                     f"source={_cred.source} repo={repo_key}")
-            api_token = _cred.token
-            _resolver_source = _cred.source or ""
-        elif (credential_error_code_for(_cred)
-                in (CredentialErrorCode.TOKEN_MISSING.value,
-                    CredentialErrorCode.TOKEN_DECRYPT_FAILED.value)):
-            # 兜底：用户 token（get_user_token_for_repo 按 repo_key 前缀派生
-            # provider——S70/D37 口径：gitee 仓不折叠为 gitcode 链）。
-            from src.api.deps import get_user_token_for_repo
-            api_token = get_user_token_for_repo(repo_key, user["username"],
-                                                user_id=str(user.get("id") or ""))
-            _token_from_user_fallback = bool(api_token)
-        if not api_token:
-            # Spec：按错误码分层返回 400/401（status 取 detail["code"]）
-            _detail = credential_error_detail_for(_cred, _p_name)
-            raise HTTPException(status_code=_detail["code"], detail=_detail)
+        # D107 后续（2026-11-26）：提单是「人」的动作，创建者必须落在提单人自己的
+        # 平台身份上。Issue #3427 解析器顺序 rc(bot) -> global -> user，其中 user 层
+        # 取的是 managed_repos.host_user_id（凭据归属者，不是调用者），路径 A 则是
+        # bot——协作者/组织成员提单会挂在托管者或 bot 名下（与 gitcode 链不对称）。
+        # 现口径：先取当前登录用户的平台凭据；缺席才走 #3427 单点解析器（保留
+        # probe 探活与分层 error_code，路径 A 无个人凭据的仓库仍可提单）。
+        # 调用者凭据取法走 human_token 单一入口（与澄清/关单链同源，避免两处漂移）
+        from src.domains.runtime.vcs.human_token import user_token as _caller_token_for_repo
+        # 凭据读取含 DB 读 + 临近过期预刷新（可能出站），不得在事件循环上同步执行。
+        _caller_token = await asyncio.to_thread(_caller_token_for_repo, repo_key, user) or ""
+        if _caller_token:
+            api_token = _caller_token
+            _token_from_user_fallback = True
+            _resolver_source = "caller"
+            log.info(f"create_task: caller credential hit repo={repo_key}")
+        else:
+            # Issue #3427（复审 Spec-1）：建单入口与 host 同口径——单点解析器首选
+            # （固定顺序 rc → global → user，probe=True 对命中 token 探活，过期但
+            # 非空的 bot token 也能暴露为 TOKEN_REJECTED_UPSTREAM → 401）。
+            # 用户 token 仅在解析器全链未命中（TOKEN_MISSING / TOKEN_DECRYPT_FAILED）
+            # 时兜底；解析器已判 401 时禁止兜底（继续用同一失效 token 只会再失败）。
+            # github / gitcode / gitee 等所有 provider 分支同口径（含分层 error_code）。
+            from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
+            from src.kernel.credential_errors import (CredentialErrorCode,
+                                                      credential_error_code_for,
+                                                      credential_error_detail_for)
+            _p_name = _provider
+            try:
+                from src.domains.runtime.vcs.platform_card import get_platform_card
+                _c = get_platform_card(_provider)
+                _p_name = (_c.name if _c else _provider) or _provider
+            except Exception as _e:
+                log.debug(f"platform card lookup failed: {_e}")
+            api_token = ""
+            _cred = resolve_credential_detailed(repo_key, probe=True)
+            if _cred and _cred.ok and _cred.token:
+                log.info(f"create_task: credential resolver hit "
+                         f"source={_cred.source} repo={repo_key}")
+                api_token = _cred.token
+                _resolver_source = _cred.source or ""
+            elif (credential_error_code_for(_cred)
+                    in (CredentialErrorCode.TOKEN_MISSING.value,
+                        CredentialErrorCode.TOKEN_DECRYPT_FAILED.value)):
+                # 兜底：用户 token（get_user_token_for_repo 按 repo_key 前缀派生
+                # provider——S70/D37 口径：gitee 仓不折叠为 gitcode 链）。
+                from src.api.deps import get_user_token_for_repo
+                api_token = get_user_token_for_repo(repo_key, user["username"],
+                                                    user_id=str(user.get("id") or ""))
+                _token_from_user_fallback = bool(api_token)
+                if api_token:
+                    _resolver_source = "caller"
+            if not api_token:
+                # Spec：按错误码分层返回 400/401（status 取 detail["code"]）
+                _detail = credential_error_detail_for(_cred, _p_name)
+                raise HTTPException(status_code=_detail["code"], detail=_detail)
+
     # 是否使用「用户自己的 GitCode token」：用于 401 时区分「用户登录失效」（引导重新绑定）
     # 与「仓库 bot token 失效」（提示检查仓库 Bot Token 配置）两套文案。
     # Issue #3427 复审 Spec-1：按 token 实际来源判定——仅 legacy 用户 token 兜底命中
@@ -4475,7 +4485,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     # 不返回 action=reauth_required（复审 Spec-2）。
     _using_user_token = ((not _preauth_token)
                          and (_token_from_user_fallback
-                              or _resolver_source == "user"))
+                              or _resolver_source in ("caller", "user")))
     # Issue #649: assignee 不再默认填创建者——非成员默认指派会触发上游 403，
     # 误导排查方向。不传 assignee 时留空，由仓库方后续分派；显式传入时走下方成员资格预校验。
     assignee = (body.assignee or "").strip()
@@ -4523,20 +4533,51 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         # 防泄露（#383/#395/#4169）：上游原文只落服务端日志，响应体只留短提示 + trace_id
         log.warning(f"create_task: dedup probe failed (repo={repo_key}, "
                     f"upstream_status={_dedup_code or 'nocode'}): {_dedup_err}")
-        if is_auth_error_exc(_dedup_err) and _using_user_token:
-            if _is_github:
-                # GitHub 用户凭据 401：按分层码返回 401（非 bot 502），
-                # 且不得跳 GitCode OAuth（GitHub 无该刷新链路）。
-                raise HTTPException(status_code=401, detail={
-                    "code": 401,
-                    "error_code": "TOKEN_REJECTED_UPSTREAM",
-                    "message": "查重失败，GitHub 用户凭据已被上游拒绝（401，已失效或被吊销），"
-                               "请重新绑定 GitHub 账号或改用仓库 Bot Token 后重试",
-                })
-            # 用户自己的 GitCode token 401 → 主动刷新一次并重试；仍失败给「重新登录」引导
-            _renewed = _refresh_user_gitcode_token(user)
+        # D107 后续：调用者凭据在查重阶段被上游 403（非成员/无读权限）时，
+        # 先用 #3427 单点解析器（仓库/平台 bot）凭据重查一次——否则「用户有
+        # OAuth 但不是仓库成员」的路径 A 场景会停在查重这一步（#4450 会判
+        # 硬错误）。只有重查仍失败才交下方 #4450 的状态码分流。
+        # 显式 assignee 时不回落（403 往往是成员资格问题，换身份会掩盖真实原因）。
+        if (_dedup_code == 403 and (not _preauth_token) and _token_from_user_fallback
+                and not (body.assignee or "").strip()):
+            _fb_token = ""
+            try:
+                from src.domains.mgmt.auth.credential_resolver import (
+                    resolve_credential_detailed as _resolve_fb_dedup)
+                _fb = await asyncio.to_thread(_resolve_fb_dedup, repo_key, probe=False)
+                _fb_token = (_fb.token if (_fb and _fb.ok and _fb.token) else "")
+            except Exception as _fb_err:
+                log.warning(f"create_task: 查重 403 回落取凭据失败: {_fb_err}")
+            if _fb_token and _fb_token != api_token:
+                try:
+                    issue_num = await asyncio.to_thread(
+                        _find_open_issue_by_title, _fb_token, owner, rname,
+                        body.title.strip(), provider=_provider, timeout=DEDUP_UPSTREAM_TIMEOUT)
+                except RuntimeError as _dedup_err_fb:
+                    _dedup_err = _dedup_err_fb
+                    _dedup_code = _dedup_upstream_status(_dedup_err_fb)
+                    # 指标只记一次（评审 I-1）：同一请求首查已计过，回落重查失败
+                    # 不再重复 +1，否则 403 率看板翻倍。
+                else:
+                    # 只降级「读」（查重探针用解析器凭据），不切换写身份：
+                    # 读权限抖动不应改写提单归属（评审 I-3）。写仍用调用者凭据；
+                    # 若写也被上游 403，下方建单链有自己的回落与 identity_fallback 标注。
+                    _dedup_err = None
+                    _dedup_code = 0
+                    log.info(f"create_task: dedup 403 retried with resolver credential "
+                             f"(read-only degradation, write identity stays caller) repo={repo_key}")
+        if _dedup_err is None:
+            pass  # 403 回落成功：跳过 #4450 状态码分流，继续建单
+        elif is_auth_error_exc(_dedup_err) and _using_user_token:
+            # 评审 I-2/I-3：查重腿与建单腿同一口径——所有平台统一走注册表刷新
+            # （gitcode/github 均已在 deps 注册），刷新出站离开事件循环。
+            from src.domains.runtime.vcs.human_token import refresh_user_token as _refresh_any
+            _renewed = await asyncio.to_thread(_refresh_any, user, _provider)
             if _renewed:
                 api_token = _renewed
+                # 评审 I-1：刷新得到的是调用者新凭据 → 归属标记同步切回 caller
+                _token_from_user_fallback = True
+                _resolver_source = "caller"
                 try:
                     issue_num = await asyncio.to_thread(
                         _find_open_issue_by_title, api_token, owner, rname, body.title.strip(),
@@ -4546,14 +4587,15 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 else:
                     _dedup_err = None
             if _dedup_err is not None:
-                # 用户自己的 GitCode token 确认失效（刷新失败或重试仍 401）
-                # → 401 + reauth_required：前端 handleResp 收到后自动跳 GitCode OAuth 授权页，强制重新授权
-                raise HTTPException(status_code=401, detail={
-                    "code": 401,
-                    "message": f"查重失败，{GITCODE_USER_TOKEN_INVALID_MSG}",
-                    "action": "reauth_required",
-                    "idempotency_key": _idempotency_key,
-                })
+                # 评审 B-1：用户凭据确认失效（刷新失败或重试仍 401）→ 401 重授权。
+                # 必须按协议带 provider 并按平台给文案：缺 provider 时前端把未知平台
+                # 归一为 gitcode，GitHub 用户会被导向 GitCode 授权页（Issue #3563）。
+                from src.api.oauth_token import reauth_required_detail
+                from src.domains.runtime.vcs.token_error import user_token_invalid_msg
+                _detail = reauth_required_detail(_provider)
+                _detail["message"] = f"查重失败，{user_token_invalid_msg(_provider)}"
+                _detail["idempotency_key"] = _idempotency_key
+                raise HTTPException(status_code=401, detail=_detail)
         elif is_auth_error_exc(_dedup_err):
             # bot 来源 401（rc/global bot token 失效）→ bot-token 文案 + 分层码，
             # 不触发用户 token 刷新与 OAuth 跳转（Issue #3427 复审 Spec-1）。
@@ -4568,12 +4610,12 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         elif _dedup_code == 403:
             # Issue #4450 Spec-1: 上游 403 = Token 权限不足/非成员（GitCode
             # `Unauthorized access` 的凭据语义），不再折叠 502 误导调用方盲重试。
-            raise _dedup_hard_error_for(_dedup_code, using_user_token=_using_user_token,
+            raise _dedup_hard_error_for(_dedup_code, provider=_provider, using_user_token=_using_user_token,
                                         trace_id=_trace_id, idempotency_key=_idempotency_key)
         elif _dedup_code == 429:
             # Issue #4450 Spec-1: 上游限流 → 429 + Retry-After（重试有解，
             # 与 502「网关故障」语义区分，避免调用方立即盲重试放大限流）。
-            raise _dedup_hard_error_for(_dedup_code, using_user_token=_using_user_token,
+            raise _dedup_hard_error_for(_dedup_code, provider=_provider, using_user_token=_using_user_token,
                                         trace_id=_trace_id, idempotency_key=_idempotency_key)
         elif _dedup_is_degradable(_dedup_code):
             # Issue #4450 Spec-3: 无码（超时/网络）或上游 5xx → 一次退避重试；
@@ -4594,7 +4636,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     if not _dedup_is_degradable(_dedup_code2):
                         # 重试命中确定性错误（401/403/429/404/其它 4xx）→ 按语义
                         # 码拦截（凭据/权限问题不会自愈，不得降级放行继续建单）
-                        raise _dedup_hard_error_for(_dedup_code2,
+                        raise _dedup_hard_error_for(_dedup_code2, provider=_provider,
                                                     using_user_token=_using_user_token,
                                                     trace_id=_trace_id,
                                                     idempotency_key=_idempotency_key)
@@ -4613,11 +4655,11 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         elif _dedup_code == 404:
             # Issue #4450: 上游 404 = 仓库不存在或无权访问（#4169 读路径口径），
             # 语义化返回而非 502（网关故障会误导排查方向）。
-            raise _dedup_hard_error_for(_dedup_code, using_user_token=_using_user_token,
+            raise _dedup_hard_error_for(_dedup_code, provider=_provider, using_user_token=_using_user_token,
                                         trace_id=_trace_id, idempotency_key=_idempotency_key)
         else:
             # 其它 4xx：不猜归因，保留 502 网关语义，但不回吐上游原文（#4450 防泄露）
-            raise _dedup_hard_error_for(_dedup_code, using_user_token=_using_user_token,
+            raise _dedup_hard_error_for(_dedup_code, provider=_provider, using_user_token=_using_user_token,
                                         trace_id=_trace_id, idempotency_key=_idempotency_key)
     created = False
     if issue_num is not None:
@@ -4718,23 +4760,24 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 resp = await _reconcile_or_504()
                 _create_err = None
             _err_msg = str(_create_err)
-            # 从 RuntimeError 消息提取 HTTP code（格式: "failed (403): ..."）
+            # 从异常消息提取 HTTP code——统一走 token_error 双形态识别：
+            # 既认 "failed (403): ..." 也认生产真实形态
+            # "create issue failed: {'error': 'HTTP 403', 'status_code': 403, ...}"
+            # （_create_issue_unified 把 VcsApiClient 的 dict 错误拼进异常文本）。
+            # 此前只认括号形态，生产 401/403 全部落 _http_code=0 → 502（评审 B-1）。
             import re as _re
-            _codes = _re.findall(r'\((\d{3})\)', _err_msg)
-            _http_code = int(_codes[0]) if _codes else 0
+            from src.domains.runtime.vcs.token_error import extract_http_status_from_exc as _status_of
+            _http_code = (_status_of(_create_err) if _create_err is not None else 0) or 0
             if _http_code == 401 and _using_user_token:
-                if _is_github:
-                    # GitHub 用户凭据 401：直接分层 401，不刷新 GitCode OAuth。
-                    raise HTTPException(status_code=401, detail={
-                        "code": 401,
-                        "error_code": "TOKEN_REJECTED_UPSTREAM",
-                        "message": "创建 Issue 失败：GitHub 用户凭据已被上游拒绝（401，已失效或被吊销），"
-                                   "请重新绑定 GitHub 账号或改用仓库 Bot Token 后重试",
-                    })
-                # 用户自己的 GitCode token 401 → 刷新一次再重试；仍失败走下方 401 分支给「重新登录」引导
-                _renewed = _refresh_user_gitcode_token(user)
+                # 评审 I-4：三条链统一走注册表刷新（deps 已注册 gitcode/github），
+                # 不再「GitHub 直接 401、GitCode 才刷新」的两套口径。
+                from src.domains.runtime.vcs.human_token import refresh_user_token as _refresh_any
+                _renewed = await asyncio.to_thread(_refresh_any, user, _provider)
                 if _renewed:
                     api_token = _renewed
+                    # 评审 I-1：刷新拿到的是调用者新凭据 → 归属标记同步切回 caller
+                    _token_from_user_fallback = True
+                    _resolver_source = "caller"
                     try:
                         resp = await _run_upstream(
                             _create_issue_unified, api_token, _provider, owner, rname,
@@ -4751,55 +4794,127 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                         else:
                             _create_err = _create_err2
                         _err_msg = str(_create_err2)
-                        _codes = _re.findall(r'\((\d{3})\)', _err_msg)
-                        _http_code = int(_codes[0]) if _codes else 0
+                        _http_code = _status_of(_create_err2) or 0
                     else:
                         # 刷新重试成功：交由下方统一「响应无 issue number」校验提取 number
                         _create_err = None
             if _create_err is None:
                 pass  # 刷新重试成功，跳过异常分支
             elif _http_code == 403:
-                # Issue #523: 403 不再仅凭状态码断言 assignee 无效——提取上游响应正文（脱敏+截断）按语义分流
-                _up_403_parts = _re.split(r'\(403\):\s*', _err_msg, maxsplit=1)
-                _up_403 = _up_403_parts[1].strip() if len(_up_403_parts) > 1 else ''
-                # 基础脱敏：token/凭据类键值不回显
-                _up_403 = _re.sub(
-                    r'(?i)(access_token|refresh_token|token|password|authorization|api[_-]?key|secret[_-]?key|ak|sk)[=:]\s*\S+',
-                    r'\1=***', _up_403)[:200]
-                _up_403_low = _up_403.lower()
-                if 'prohibited for model repository and dataset repository' in _up_403_low:
-                    # GitCode Space/模型仓/数据集仓能力限制 → 仓库类型不支持建单
-                    raise HTTPException(status_code=403, detail={
-                        "code": 403,
-                        "message": "创建 Issue 失败：当前仓库类型（如 GitCode Space/模型仓/数据集仓）"
-                                   "不支持创建 Issue，请改用普通代码仓发起协作"
-                                   + (f"（上游响应: {_up_403}）" if _up_403 else "")
-                    })
-                if _up_403 and any(kw in _up_403_low for kw in (
-                        'user not found', 'user is not found', 'permission', 'forbidden',
-                        'member', 'privilege', 'unauthorized', 'not authorized')):
-                    # Issue #649: 上游 403 权限/成员类 → 归类为「非成员/无权指派」语义错误，
-                    # 主文案指向真实原因（成员资格），不再误报「assignee 用户名无效」误导排查；
-                    # trace_id + 上游脱敏原文作为辅助字段（detail，非主文案）保留可追溯。
-                    if assignee:
+                # D107 后续（2026-11-26）：调用者本人凭据存在但无提单权限（403）时，
+                # 用 #3427 单点解析器（仓库/平台 bot）重试一次——避免「原先 bot 能提、
+                # 现在人提不了」的可用性回归。assignee 显式传入时不回落（403 往往是
+                # 成员资格问题，换身份会掩盖真实原因，沿用下方 #523 分流文案）。
+                _fb_retried = False
+                if _token_from_user_fallback and not _preauth_token and not assignee:
+                    _fb_token = ""
+                    _fb = None
+                    try:
+                        from src.domains.mgmt.auth.credential_resolver import (
+                            resolve_credential_detailed as _resolve_fb)
+                        _fb = await asyncio.to_thread(_resolve_fb, repo_key, probe=False)
+                        _fb_token = (_fb.token if (_fb and _fb.ok and _fb.token) else "")
+                    except Exception as _fb_err:
+                        log.warning(f"create_task: 403 fallback credential resolve failed: {_fb_err}")
+                    if _fb_token and _fb_token != api_token:
+                        api_token = _fb_token
+                        _token_from_user_fallback = False
+                        _using_user_token = False
+                        # 归属按回落凭据的真实来源标注（rc/global/user），
+                        # 不再硬编码为 repo_bot（评审 C-1）
+                        _resolver_source = (getattr(_fb, "source", "") or "") if _fb else ""
+                        _fell_back = True
+                        # 评审 I-5：写身份从调用者改判到解析器凭据是审计事件，
+                        # 除响应字段外必须留服务端日志（含 from/to 便于统计再归属规模）。
+                        log.warning(f"create_task: write identity fallback caller -> "
+                                    f"{(getattr(_fb, 'source', '') or 'unknown')} repo={repo_key} "
+                                    f"title={body.title.strip()[:60]}")
+                        try:
+                            # 与首建/刷新腿同语义：请求级放弃阈值 + 超时对账（评审 I-2）。
+                            resp = await _run_upstream(
+                                _create_issue_unified, api_token, _provider, owner, rname,
+                                body.title.strip(), _desc_with_attach, assignee=assignee,
+                                abandon_after=CREATE_UPSTREAM_TIMEOUT)
+                        except Exception as _err_fb:
+                            if _is_upstream_timeout(_err_fb):
+                                resp = await _reconcile_or_504()
+                                _create_err = None
+                                _fb_retried = True
+                            else:
+                                _create_err = _err_fb
+                                _err_msg = str(_err_fb)
+                                _http_code = _status_of(_err_fb) or 0
+                        else:
+                            _create_err = None
+                            _fb_retried = True
+                if not _fb_retried:
+                    from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
+                    # 回落重试若以 401/422/其他状态失败，按重试的真实状态码分流；
+                    # 否则会把 401 报成 403、把 5xx 报成 403（原文与码不一致）。
+                    if _http_code == 401:
+                        raise HTTPException(status_code=401, detail={
+                            "code": 401,
+                            "error_code": "TOKEN_REJECTED_UPSTREAM",
+                            "message": f"创建 Issue 失败：{BOT_TOKEN_INVALID_MSG}",
+                        })
+                    if _http_code == 422:
+                        raise HTTPException(status_code=422, detail={
+                            "code": 422,
+                            "message": f"创建 Issue 失败：参数错误: {_err_msg[:200]}",
+                        })
+                    if _http_code != 403:
+                        # 评审 I-1：0（无状态码/连接类异常）必须走 502，
+                        # 不能被下面的 403 分支吞成 403（原文与码不一致）。
+                        raise HTTPException(status_code=502, detail={
+                            "code": 502,
+                            "message": f"创建 Issue 失败: {_err_msg[:200]}",
+                        })
+                    # Issue #523: 403 不再仅凭状态码断言 assignee 无效——提取上游响应正文（脱敏+截断）按语义分流
+                    _up_403_parts = _re.split(r'\(403\):\s*', _err_msg, maxsplit=1)
+                    _up_403 = _up_403_parts[1].strip() if len(_up_403_parts) > 1 else ''
+                    # 基础脱敏：token/凭据类键值不回显
+                    _up_403 = _re.sub(
+                        r'(?i)(access_token|refresh_token|token|password|authorization|api[_-]?key|secret[_-]?key|ak|sk)[=:]\s*\S+',
+                        r'\1=***', _up_403)[:200]
+                    _up_403_low = _up_403.lower()
+                    if 'prohibited for model repository and dataset repository' in _up_403_low:
+                        # GitCode Space/模型仓/数据集仓能力限制 → 仓库类型不支持建单
                         raise HTTPException(status_code=403, detail={
                             "code": 403,
-                            "message": f"创建 Issue 失败：无权指派 assignee（assignee={assignee}，"
-                                       f"非仓库 {owner}/{rname} 成员或无指派权限）。"
-                                       f"可不传 assignee（留空由仓库方分派）后重试。",
-                            "trace_id": _trace_id,
-                            "upstream_detail": _up_403,
+                            "message": "创建 Issue 失败：当前仓库类型（如 GitCode Space/模型仓/数据集仓）"
+                                       "不支持创建 Issue，请改用普通代码仓发起协作"
+                                       + (f"（上游响应: {_up_403}）" if _up_403 else "")
                         })
-                    # assignee 为空的权限类 403（创建者自身无权限等）→ 通用提示附上游脱敏正文
+                    if _up_403 and any(kw in _up_403_low for kw in (
+                            'user not found', 'user is not found', 'permission', 'forbidden',
+                            'member', 'privilege', 'unauthorized', 'not authorized')):
+                        # Issue #649: 上游 403 权限/成员类 → 归类为「非成员/无权指派」语义错误，
+                        # 主文案指向真实原因（成员资格），不再误报「assignee 用户名无效」误导排查；
+                        # trace_id + 上游脱敏原文作为辅助字段（detail，非主文案）保留可追溯。
+                        if assignee:
+                            raise HTTPException(status_code=403, detail={
+                                "code": 403,
+                                "message": f"创建 Issue 失败：无权指派 assignee（assignee={assignee}，"
+                                           f"非仓库 {owner}/{rname} 成员或无指派权限）。"
+                                           f"可不传 assignee（留空由仓库方分派）后重试。",
+                                "trace_id": _trace_id,
+                                "upstream_detail": _up_403,
+                            })
+                        # assignee 为空的权限类 403（创建者自身无权限等）→ 通用提示附上游脱敏正文
+                        raise HTTPException(status_code=403, detail={
+                            "code": 403,
+                            "message": f"创建 Issue 失败（上游 403）: {_up_403}"
+                        })
+                    # 无法识别的 403 → 通用提示附上游脱敏正文，不猜测归因
+                    # 评审 I-2：生产 dict 形态没有 "(403):" 标记 → _up_403 为空，
+                    # 兜底文本必须过脱敏（剥离内部端点/凭据键值）再回吐。
+                    from src.api.oauth_token import sanitize_upstream_error as _sanitize
+                    _detail_403 = _up_403 or _sanitize(_err_msg)[:200]
                     raise HTTPException(status_code=403, detail={
                         "code": 403,
-                        "message": f"创建 Issue 失败（上游 403）: {_up_403}"
+                        "message": f"创建 Issue 失败（上游 403）: {_detail_403}"
                     })
-                # 无法识别的 403 → 通用提示附上游脱敏正文，不猜测归因
-                raise HTTPException(status_code=403, detail={
-                    "code": 403,
-                    "message": f"创建 Issue 失败（上游 403）: {_up_403 or _err_msg[:200]}"
-                })
+
             elif _http_code == 422:
                 raise HTTPException(status_code=422, detail={
                     "code": 422,
@@ -4808,14 +4923,22 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             elif _http_code == 401:
                 # Issue #345: 区分用户 token / bot token 两套 401 提示
                 if _using_user_token:
-                    # 用户自己的 GitCode token 401 且刷新失败 → 401 + reauth_required，
-                    # 前端自动跳 GitCode OAuth 授权页强制重新授权（用户登录凭据已失效）
                     from src.domains.runtime.vcs.token_error import GITCODE_USER_TOKEN_INVALID_MSG
-                    raise HTTPException(status_code=401, detail={
-                        "code": 401,
-                        "message": f"创建 Issue 失败：{GITCODE_USER_TOKEN_INVALID_MSG}",
-                        "action": "reauth_required",
-                    })
+                    if _is_github:
+                        # GitHub 无 GitCode OAuth 授权页：给重新绑定文案，不带 action
+                        raise HTTPException(status_code=401, detail={
+                            "code": 401,
+                            "error_code": "TOKEN_REJECTED_UPSTREAM",
+                            "message": "创建 Issue 失败：GitHub 用户凭据已被上游拒绝（401，已失效或被吊销），"
+                                       "请重新绑定 GitHub 账号或改用仓库 Bot Token 后重试",
+                        })
+                    # 用户凭据 401 且刷新失败（非 GitHub）→ 401 重授权。
+                    # 评审 B-1：带 provider 并按平台给文案（gitee/gitlab 不得被当 gitcode）。
+                    from src.api.oauth_token import reauth_required_detail
+                    from src.domains.runtime.vcs.token_error import user_token_invalid_msg
+                    _d = reauth_required_detail(_provider)
+                    _d["message"] = f"创建 Issue 失败：{user_token_invalid_msg(_provider)}"
+                    raise HTTPException(status_code=401, detail=_d)
                 from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
                 # 状态码与 credential_errors 映射对齐：TOKEN_REJECTED_UPSTREAM → 401
                 # （bot 401 与用户 401 同码不同文案，不再套 502）。
@@ -5060,9 +5183,25 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             log.info(f"create_task: triggered pipeline for #{issue_num}, seq={_pipe_result.get('seq', 0)}")
         except Exception as _e:
             log.warning(f"create_task: sync pipeline trigger failed: {_e}")
+    # 归属可见化（D107 后续）：403 回落成功时实际写身份已从调用者切到
+    # 仓库/平台 bot，响应显式标注，前端/审计不必再从日志反推。
+    # 归属按真实凭据来源派生（评审 C-1）：
+    #   caller = 调用者本人；rc→repo_bot；global→global_bot；
+    #   user→host_user（托管仓路径 B 的宿主/托管者凭据，不是调用者）；
+    #   bot_chain = 未能确认真实来源；service = 内部 preauth 调用。
+    from src.domains.runtime.vcs.human_token import identity_label as _identity_of
+    if _preauth_token:
+        _cred_identity = "service"
+    elif _token_from_user_fallback:
+        _cred_identity = "caller"
+    else:
+        _cred_identity = _identity_of(_resolver_source)
+    _identity_fallback = bool(_fell_back)
     _resp = {"ok": True, "issue_id": task_id, "task_id": task_id,
              "issue_number": issue_num, "created": created,
              "assignee": assignee, "is_subtask_mode": _auto_subtask_mode,
+             "credential_identity": _cred_identity,
+             "identity_fallback": _identity_fallback,
              "trigger_pipeline": bool(_trigger_pipeline),
              "message": ("任务已创建（挂单，未触发流水线）" if (created and not _trigger_pipeline)
                          else ("任务已创建，Issue 已同步" if created else "任务已创建（复用已有 Issue）"))}

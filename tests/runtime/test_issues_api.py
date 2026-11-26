@@ -278,7 +278,7 @@ class TestCreateIssue:
             raise RuntimeError("GitCode API GET https://gitcode.com/api/v5/repos/o/r/issues?state=open failed (401): UNAUTHORIZED")
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", side_effect=_raise_401), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value=""):
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value=""):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
                                json={"title": "t_401", "description": "d", "repo_key": REPO_KEY},
                                headers=_headers)
@@ -300,7 +300,7 @@ class TestCreateIssue:
             return None  # 刷新后重试成功：无同名 open issue
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", side_effect=_dedup), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value="new_tok"), \
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value="new_tok"), \
              patch("src.api.issues_center._create_issue_unified", return_value={"number": 23}), \
              patch("src.api.issues_center.ensure_issue_task", return_value=23):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
@@ -317,7 +317,7 @@ class TestCreateIssue:
             raise RuntimeError("GitCode API GET ... failed (401): UNAUTHORIZED")
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", side_effect=_raise_401), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value="new_tok"):
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value="new_tok"):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
                                json={"title": "t_401c", "description": "d", "repo_key": REPO_KEY},
                                headers=_headers)
@@ -334,7 +334,7 @@ class TestCreateIssue:
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
              patch("src.api.issues_center._create_issue_unified", side_effect=_raise_401), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value=""):
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value=""):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
                                json={"title": "t_post401", "description": "d", "repo_key": REPO_KEY},
                                headers=_headers)
@@ -356,7 +356,7 @@ class TestCreateIssue:
         with patch("src.api.deps.get_user_token_for_repo", return_value="dead_tok"), \
              patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
              patch("src.api.issues_center._create_issue_unified", side_effect=_post), \
-             patch("src.api.issues_center._refresh_user_gitcode_token", return_value="new_tok"), \
+             patch("src.domains.runtime.vcs.human_token.refresh_user_token", return_value="new_tok"), \
              patch("src.api.issues_center.ensure_issue_task", return_value=24):
             resp = client.post(f"/api/issues/{OWNER}/{REPO}",
                                json={"title": "t_post401b", "description": "d", "repo_key": REPO_KEY},

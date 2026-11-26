@@ -269,7 +269,7 @@ async def test_refresh_retry_timeout_keeps_504_semantics(monkeypatch):
     monkeypatch.setattr(ics, "_find_open_issue_by_title", lambda *a, **k: None)
     monkeypatch.setattr(ics, "CREATE_UPSTREAM_TIMEOUT", 0.2)
     monkeypatch.setattr(ics, "CREATE_HTTP_TIMEOUT", 0.1)
-    monkeypatch.setattr(ics, "_refresh_user_gitcode_token", lambda *a, **k: "tok-refreshed")
+    monkeypatch.setattr("src.domains.runtime.vcs.human_token.refresh_user_token", lambda *a, **k: "tok-refreshed")
 
     async def _no_reconcile(*a, **k):
         return None
@@ -300,7 +300,7 @@ async def test_refresh_retry_timeout_reconciled_counts_as_created(monkeypatch):
     _patch_create_path(monkeypatch, _post)
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo", lambda *a, **k: "tok-user")
     monkeypatch.setattr(ics, "_find_open_issue_by_title", lambda *a, **k: None)
-    monkeypatch.setattr(ics, "_refresh_user_gitcode_token", lambda *a, **k: "tok-refreshed")
+    monkeypatch.setattr("src.domains.runtime.vcs.human_token.refresh_user_token", lambda *a, **k: "tok-refreshed")
 
     async def _reconcile(*a, **k):
         return 99
