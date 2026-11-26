@@ -481,7 +481,8 @@ def _verify_bot_token_401(provider: str, token: str) -> bool:
     其他原因）或网络/5xx 失败均返回 False，不得写失效记忆。
     """
     try:
-        from src.domains.mgmt import repo_bot_status as _rbs
+        from src.domains.mgmt.public import bot_token_status as _bts_proxy
+        _rbs = _bts_proxy()
         _rbs._verify_token_live(provider, token)
         return False
     except Exception as e:
@@ -1460,7 +1461,8 @@ class VcsApiClient:
             return
         try:
             from src.kernel.repo_key import to_repo_key
-            from src.domains.mgmt import repo_bot_status as _rbs
+            from src.domains.mgmt.public import bot_token_status as _bts_proxy
+            _rbs = _bts_proxy()
             _rk = to_repo_key(f"{self.owner}/{self.repo}", provider=self.provider)
             # 「哪个凭据失败」：只有真正的仓库 bot token 才进入失效记忆。
             if not _rbs.is_repo_bot_token(_rk, self.token):

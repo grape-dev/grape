@@ -2954,8 +2954,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # 用 force 越过了哪道门禁（detail 只放标识，不放 payload 正文）。
     if _force:
         try:
-            from src.domains.mgmt.auth import audit as _audit
-            _audit.log_audit(
+            from src.domains.mgmt.public import log_audit as _audit_fn
+            _audit_fn(
                 "a2a_force_handoff",
                 user_id=(user or {}).get("id", 0),
                 operator_id=(user or {}).get("id", 0),

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.0a1",
+    "version": "2.4.0",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -37429,7 +37429,7 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.0a1",
+    "version": "2.4.0",
     "added": [
       "/api/repos/{owner}/{repo}/default-scene",
       "/api/runs/{run_id}",
@@ -37478,6 +37478,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "c285a814f",
-  "x-generated-at": "2026-11-26T14:52:39.547715+00:00"
+  "x-source-commit": "aa6ddb951",
+  "x-generated-at": "2026-11-26T15:21:22.944381+00:00"
 }

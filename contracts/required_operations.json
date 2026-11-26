@@ -792,7 +792,56 @@
       "sources": [
         "coding-cli@3.1.0"
       ]
+    },
+    {
+      "operationId": "repos_default_scene_set",
+      "method": "put",
+      "path": "/api/repos/{owner}/{repo}/default-scene",
+      "command": "grape repos default-scene set",
+      "sources": [
+        "PR #2372（#2114 场景写路径守卫族——仓库默认场景端点）"
+      ]
+    },
+    {
+      "operationId": "scenes_node_skill_set",
+      "method": "patch",
+      "path": "/api/scenes/{scene_id}/nodes/{node_id}/skill",
+      "command": "grape scenes node skill set",
+      "sources": [
+        "PR #2372（#2364 节点级换技能端点）"
+      ]
     }
   ],
-  "arch_note": "ported from weekly #2081; ops not in arch11 native rendering removed: orgs_ov_credential_delete, orgs_ov_credential_put, orgs_ov_credentials_list"
+  "arch_note": "ported from weekly #2081; ops not in arch11 native rendering removed: orgs_ov_credential_delete, orgs_ov_credential_put, orgs_ov_credentials_list",
+  "breaking_changes": {
+    "version": "2.4.0",
+    "date": "2026-11-26",
+    "pr": "#2372",
+    "changes": [
+      {
+        "operationId": "gitrepo_issues_update",
+        "field": "labels",
+        "was": "str | list[str]（字符串逗号串透传）",
+        "now": "list[str] only（非数组 422）",
+        "reason": "#4323 字符串形态静默错挂（用户反馈 14059）——错挂不可逆，宁可显式失败",
+        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]"
+      },
+      {
+        "operationId": "gitrepo_issues_comments_list",
+        "response": "顶层结构",
+        "was": "顶层数组（上游单页 20 条静默截断）",
+        "now": "信封 {comments,total,page,per_page,has_more,truncated}（shape=array 保留兼容期）",
+        "reason": "#4092 静默截断与不可定位",
+        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡"
+      },
+      {
+        "operationId": "gitrepo_contents_root",
+        "status": "错误 ref 行为",
+        "was": "200 + []（与空目录不可区分）",
+        "now": "404 + error_code=ref_not_found（回带 ref/path）",
+        "reason": "#3317/#3518/#4455 静默成功语义修复——证据链错标",
+        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref"
+      }
+    ]
+  }
 }

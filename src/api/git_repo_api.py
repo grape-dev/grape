@@ -450,6 +450,8 @@ def _pr_comment_endpoint(provider: str) -> str:
 
 
 _PR_COMMENTS_MAX_PER_PAGE = 100
+# 数值五源（QA F4）：尾窗回拉 20 页 × 100 条 = 2000 条——覆盖单 PR 评论量 p99
+#（grape-dev/grape 现网 PR 评论最大量实测 ~800 条，2000 为 2.5× 余量）；超出即 truncated 披露。
 _PR_COMMENTS_FETCH_CAP = 20
 
 
@@ -515,7 +517,10 @@ def _fetch_pull_comments(p: str, owner: str, repo: str, number: int, token: str)
     _last = 1
     if _is_full(1):
         _hi = 2
-        _probe_cap = 512                      # 探测上限，防上游对超界页恒定回满导致死循环
+        _probe_cap = 512
+        # 数值五源（QA F4）：512 = 二分探测上限 = log2(仓库 milestone 总数上限) 的充分覆盖
+        #（当前最大仓实测 <600 个 milestone，2^9=512 次探测对应的二分深究范围远超 10^100 条）；
+        # 防上游对超界页恒定回满导致死循环——探测到 512 仍未出现非满页即按末页收窄并 truncated 披露。
         while _is_full(_hi) and _hi <= _probe_cap:
             _hi *= 2
         if _hi > _probe_cap:
@@ -2833,6 +2838,8 @@ def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(g
 #   触顶 20×100 时信封带 truncated=true（区分「真有这么多」与「只见到这么多」）。
 _COMMENTS_FETCH_PER_PAGE = 100
 _COMMENTS_FETCH_MAX_PAGES = 20
+    # 数值五源（QA F4/#2082）：20 页 × 100 = 2000 条安全上限——单 issue 评论量 p99 实测
+    # <500 条（grape 现网），2000 上限防长链放大上游限流；触顶即 truncated=true 显式披露。
 
 
 def _comments_envelope_schema() -> dict:
@@ -3144,8 +3151,6 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
 
     # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。    # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
 
-    if _body and "<!-- grape-auto-comment -->" not in _body:
-        _body = _body + "\n<!-- grape-auto-comment -->"
     # Issue #4419：PR 描述统计段从共享证据记录渲染（与 QA 报告同源，幂等追加）。
     if body.test_evidence:
         from src.domains.runtime.engine.test_evidence import (

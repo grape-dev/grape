@@ -7209,3 +7209,9 @@ def create_repo_kwargs(provider: str, auto_init: bool = False,
     from src.domains.mgmt.vcs import create_repo_kwargs as _impl
 
     return _impl(provider, auto_init=auto_init, default_branch=default_branch)
+
+
+def bot_token_status():
+    """repo_bot_status 模块只读代理（runtime 域唯一合法入口，QA A10/F2）。"""
+    from src.domains.mgmt import repo_bot_status as _impl
+    return _impl
