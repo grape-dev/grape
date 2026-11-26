@@ -6563,6 +6563,32 @@ def runtime_capability_match(runtime_id, tag: str) -> bool:
         return c.fetchone() is not None
 
 
+def pool_capability_snapshot(tag: str) -> tuple[int, int, bool]:
+    """场景保存期池能力快照：(引擎总数, enabled 能力行数, 是否有该 tag 引擎)。
+
+    归属 runtime 域（`agent_runtimes` / `engine_capabilities`），三库拓扑下必须走本域
+    连接；mgmt 路由直查主库会拿到空表/1146，被 `except` 吞成静默跳过（QA 复审 Required 3）。
+
+    - `tag` 精确匹配或 `all` 通配均算命中（与 `runtime_capability_match` 同口径）；
+    - 返回 enabled 能力行数供调用方做「能力数据面未回填」瞬态保护（Required 4）。
+    """
+    _tag = str(tag or "").strip()
+    with _any_cursor() as c:
+        row = c.execute("SELECT COUNT(*) FROM agent_runtimes").fetchone()
+        total = int((row[0] if row else 0) or 0)
+        if total <= 0 or not _tag:
+            return total, 0, False
+        row = c.execute(
+            "SELECT COUNT(*) FROM engine_capabilities WHERE enabled=1").fetchone()
+        caps = int((row[0] if row else 0) or 0)
+        if caps <= 0:
+            return total, 0, False
+        hit = c.execute(
+            "SELECT 1 FROM engine_capabilities WHERE enabled=1 "
+            "AND (tag=? OR tag='all') LIMIT 1", (_tag,)).fetchone()
+    return total, caps, hit is not None
+
+
 def runtime_status_healthy(runtime_id) -> tuple | None:
     """引擎的 (status, healthy) 位；无行返回 None。"""
     with _any_cursor() as c:

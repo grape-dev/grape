@@ -10,6 +10,7 @@
 | T6 | 单测：结构性空 / 瞬态不误杀 / 软硬阈值 / warn-once / 场景分级 | `tests/runtime/`、`tests/mgmt/` | `pytest` 全绿 |
 | T7 | 自审查 + 开源前置增量检查（黑名单 / 敏感扫描 / commit 文案全英文） | 审查记录 | 两条均通过才建 PR |
 | T8 | 建 PR + Issue 评论 + A2A 通知 QA | PR | base=`arch-weekly-11-ljt` |
+| T9 | QA 复审 Required 修复：提交归属 / 事件终态映射 / runtime 域校验 / 能力空表瞬态 / 测试隔离 | 代码 + 单测 | 见 `plan.md` §5 |
 
 依赖顺序：T1 → T2/T3 → T4 → T5 → T6 → T7 → T8。
 

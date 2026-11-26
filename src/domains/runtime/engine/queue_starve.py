@@ -285,11 +285,15 @@ def should_gate(*, runtime_id: int, pool_tag: str = "", pool_agent_type: str = "
 
 
 def apply_structural_gate(cursor, *, task_id: str, probe: CandidateProbe,
-                          waited_seconds: float = 0.0) -> bool:
+                          waited_seconds: float = 0.0, commit=None) -> bool:
     """结构性空候选 → 任务立即 `failed`（幂等，仅动 `status='queued'`）。
 
     Lock contract：调用方必须已持有 `db_lock` 并传入该临界区的 cursor
     （与 `_fail_task_pool_unreachable` 同约定），本函数不重复取锁。
+
+    ``commit``：提交回调，由调用方注入其**游标所属连接**的提交方式
+    （enqueue 传 `_rt_db.commit`，own-DSN sweeper 传 `cleanup._commit`）。
+    缺省时按游标自身连接提交，绝不无条件提交 mgmt/主库连接（QA 复审 Required 1）。
     """
     if not probe.structural or not task_id:
         return False
@@ -298,7 +302,12 @@ def apply_structural_gate(cursor, *, task_id: str, probe: CandidateProbe,
         text=reason_text(probe, waited_seconds=waited_seconds),
         log_scope="queue_starved_gate",
         diag=f"queue_starved_{probe.reason_code}={_now_iso()}",
+        commit=commit,
     )
+
+
+_MAX_ERRORS_TEXT = 8000
+_MAX_DIAG_NOTE = 2000
 
 
 def _append_diag(errors_text: str, diag: str) -> str:
@@ -307,26 +316,44 @@ def _append_diag(errors_text: str, diag: str) -> str:
     `errors` 既是诊断通道也是失败原因来源（`strip_task_diagnostics` / `summarize_task_errors`
     按 JSON 列表解析）。入队时该列通常是 `[{"diagnostic": true, ...}]`（#2790 token 诊断），
     因此这里：JSON list → 追加 `{"diagnostic": true, "note": ...}` 保持可解析；历史纯文本 →
-    追加一行。文本有界（8000 上限），且标记只写一次。
+    追加一行。空值也写成 JSON list，避免告警标记被 `summarize_task_errors` 当失败原因展示。
+
+    文本有界（8000 上限）：**先按条目/note 截断再序列化**，绝不从序列化结果中间截断
+    （QA 复审 Optional：截断会破坏 JSON 结构，UI 归因摘要无法解析）。
     """
     if not diag:
         return errors_text or ""
     _raw = errors_text or ""
     if not _raw.strip():
-        return diag[:8000]
+        return json.dumps([{"diagnostic": True, "note": str(diag)[:_MAX_DIAG_NOTE]}],
+                          ensure_ascii=False)[:_MAX_ERRORS_TEXT]
     try:
         _parsed = json.loads(_raw)
     except Exception:  # noqa: BLE001
         _parsed = None
     if isinstance(_parsed, list):
-        _parsed.append({"diagnostic": True, "note": diag})
-        return json.dumps(_parsed, ensure_ascii=False)[:8000]
-    return f"{_raw}\n{diag}"[:8000]
+        _parsed.append({"diagnostic": True, "note": str(diag)[:_MAX_DIAG_NOTE]})
+        # 超限时丢弃最早条目，保证仍是合法 JSON list。
+        while _parsed:
+            _out = json.dumps(_parsed, ensure_ascii=False)
+            if len(_out) <= _MAX_ERRORS_TEXT:
+                return _out
+            _parsed.pop(0)
+        return json.dumps([{"diagnostic": True, "note": str(diag)[:_MAX_DIAG_NOTE]}],
+                          ensure_ascii=False)[:_MAX_ERRORS_TEXT]
+    return f"{_raw}\n{diag}"[:_MAX_ERRORS_TEXT]
 
 
 def converge_queued_task(cursor, *, task_id: str, final_status: str, text: str,
-                         log_scope: str, diag: str = "") -> bool:
-    """把 `queued` 任务收敛到终态 + 回写关联事件（幂等：仅 `status='queued'` 命中）。"""
+                         log_scope: str, diag: str = "", commit=None) -> bool:
+    """把 `queued` 任务收敛到终态 + 回写关联事件（幂等：仅 `status='queued'` 命中）。
+
+    事件终态按 ``final_status`` 走 `_cascade_event_terminal`（cancelled → 事件 cancelled），
+    不再固定写 failed（QA 复审 Required 2）。
+
+    ``commit``：提交回调，由调用方注入其游标所属连接的提交方式；缺省按游标连接提交
+    （QA 复审 Required 1：不得无条件提交 mgmt/主库连接）。
+    """
     _now = _now_iso()
     try:
         _row = cursor.execute("SELECT errors, event_seq FROM agent_tasks WHERE id=?",
@@ -336,27 +363,37 @@ def converge_queued_task(cursor, *, task_id: str, final_status: str, text: str,
     _errors = (_row[0] or "") if _row else ""
     _event_seq = _row[1] if _row else 0
     _new_errors = _append_diag(_errors, diag)
+    _exit_code = -1 if final_status == "cancelled" else 1
     try:
         cursor.execute(
-            "UPDATE agent_tasks SET status=?, result_text=?, errors=?, exit_code=1, "
+            "UPDATE agent_tasks SET status=?, result_text=?, errors=?, exit_code=?, "
             "completed_at=?, stream_ended=1 WHERE id=? AND status='queued'",
-            (final_status, text, _new_errors, _now, task_id))
+            (final_status, text, _new_errors, _exit_code, _now, task_id))
         if cursor.rowcount <= 0:
             return False
         log.warning(f"{log_scope}: task {task_id} -> {final_status}: {text}")
-        # 同事务回写关联事件终态，避免事件长挂 running（与 sweeper 回收语义一致）
+        # 同事务回写关联事件终态，避免事件长挂 running；状态映射与任务终态一致。
         if _event_seq:
-            from src.domains.runtime.engine.service import _sync_event_failed
-            _sync_event_failed(_event_seq, text, completed_at=_now)
-        _commit_caller_scope()
+            try:
+                from src.domains.runtime.engine.service import _cascade_event_terminal
+                _cascade_event_terminal(
+                    cursor, _event_seq, final_status, exit_code=_exit_code,
+                    task_status=final_status, task_result_text=text, task_id=task_id)
+            except Exception as _ce:  # noqa: BLE001 - 事件收敛失败不得回滚任务终态
+                log.warning(f"{log_scope}: cascade event {_event_seq} for task "
+                            f"{task_id} failed: {_ce}")
+        _commit_cursor_scope(cursor, commit)
         return True
     except Exception as e:  # noqa: BLE001
         log.warning(f"{log_scope}: converge task {task_id} failed: {e}")
         return False
 
 
-def mark_warned(cursor, *, task_id: str) -> bool:
-    """落「已告警」持久化标记（只改 `errors`，不动状态/结果），返回是否首次写入。"""
+def mark_warned(cursor, *, task_id: str, commit=None) -> bool:
+    """落「已告警」持久化标记（只改 `errors`，不动状态/结果），返回是否首次写入。
+
+    ``commit`` 语义同 :func:`converge_queued_task`：提交游标所属连接，不误提交主库。
+    """
     try:
         _row = cursor.execute("SELECT errors FROM agent_tasks WHERE id=? AND status='queued'",
                               (task_id,)).fetchone()
@@ -372,21 +409,35 @@ def mark_warned(cursor, *, task_id: str) -> bool:
     _new = _append_diag(_errors, _marker)
     try:
         cursor.execute("UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued'",
-                       (_new[:8000], task_id))
+                       (_new[:_MAX_ERRORS_TEXT], task_id))
         if cursor.rowcount <= 0:
             return False
-        _commit_caller_scope()
+        _commit_cursor_scope(cursor, commit)
         return True
     except Exception as e:  # noqa: BLE001
         log.warning(f"queue_starve: warn marker write failed for {task_id}: {e}")
         return False
 
 
-def _commit_caller_scope() -> None:
-    """提交当前连接（调用方已持锁，这里只 commit 不再取锁——测试会 monkeypatch 裸 Lock）。"""
+def _commit_cursor_scope(cursor, commit=None) -> None:
+    """提交**游标所属连接**，绝不无条件提交 mgmt/主库连接（QA 复审 Required 1）。
+
+    优先级：
+    1. 调用方注入的 ``commit`` 回调（enqueue → `_rt_db.commit`；own sweeper → 无操作）；
+    2. 游标自身的 ``connection.commit()``（own-DSN 的 `_CompatCursor` / sqlite 均可）；
+    3. 兜底才回落到进程主库 ``with db_lock: db.commit()``（legacy 无 connection 属性的游标）。
+    """
     try:
-        from src.kernel.session_manager import db
-        db.commit()
+        if commit is not None:
+            commit()
+            return
+        _conn = getattr(cursor, "connection", None)
+        if _conn is not None:
+            _conn.commit()
+            return
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            db.commit()
     except Exception as e:  # noqa: BLE001
         log.debug(f"queue_starve commit failed: {e}")
 
@@ -426,9 +477,11 @@ def _age_seconds(created_at, now: float) -> float | None:
     return max(0.0, now - dt.timestamp())
 
 
-def sweep_queue_starved_once(*, cursor_factory=None, warn_seconds: int | None = None,
+def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
+                             warn_seconds: int | None = None,
                              cancel_seconds: int | None = None,
                              min_age_seconds: int | None = None,
+                             task_ids: list[str] | None = None,
                              now: float | None = None) -> int:
     """`queued ∧ runtime_id=0` 龄期收敛（Issue #4443）。返回本轮回写终态的任务数。
 
@@ -436,6 +489,11 @@ def sweep_queue_starved_once(*, cursor_factory=None, warn_seconds: int | None = 
     - 结构性空候选（再探测）→ `failed` + 结构化原因（不等阈值，避免无谓滞留）；
     - 年龄 ≥ 硬阈值 → `cancelled` + 结构化原因 + 事件终态；
     - 年龄 ≥ 软阈值且未告警 → 一条 WARN + 指标 +1 + `errors` 落持久化标记（**只告警一次**）。
+
+    - ``commit``：提交回调（cleanup 传 `_commit`；own 模式无操作 / legacy 主库提交）。
+      缺省时由 `_commit_cursor_scope` 按游标所属连接提交。
+    - ``task_ids``：测试作用域（只扫这些 task id），生产缺省扫描全库；避免共享测试库
+      其它滞留 queued 行让断言抖动（QA 复审 Required 5）。
 
     不触碰 `dispatched` / `running` / `pending_self_report`（已认领任务归既有回收口径）。
     """
@@ -449,28 +507,35 @@ def sweep_queue_starved_once(*, cursor_factory=None, warn_seconds: int | None = 
         _cancel = _warn
     _now = time.time() if now is None else float(now)
     factory = cursor_factory or _default_cursor_factory
+    _ids = [str(i) for i in (task_ids or []) if str(i or "").strip()]
     converged = 0
     try:
         with factory() as c:
+            _sql = ("SELECT id, pool_tag, pool_agent_type, repo_key, user_id, created_at, errors "
+                    "FROM agent_tasks WHERE status='queued' AND runtime_id=0")
+            _params: tuple = ()
+            if _ids:
+                _sql += f" AND id IN ({','.join('?' * len(_ids))})"
+                _params = tuple(_ids)
             try:
-                rows = c.execute(
-                    "SELECT id, pool_tag, repo_key, user_id, created_at, errors "
-                    "FROM agent_tasks WHERE status='queued' AND runtime_id=0").fetchall()
+                rows = c.execute(_sql, _params).fetchall()
             except Exception as e:  # noqa: BLE001
                 log.warning(f"queue_starve: queued task scan failed: {e}")
                 return 0
-            for tid, pool_tag, repo_key, uid, created_at, errors in (rows or []):
+            for tid, pool_tag, pool_agent_type, repo_key, uid, created_at, errors in (rows or []):
                 age = _age_seconds(created_at, _now)
                 if age is None or age < _min_age:
                     continue
-                _tag = (pool_tag or "").strip()
+                # 与入队闸门同一路由标签来源（pool_tag 优先，退 pool_agent_type），
+                # 否则仅 pool_agent_type 的任务入队通过后永远不会被龄期扫描。
+                _tag = (pool_tag or pool_agent_type or "").strip()
                 if not _tag:
                     continue
                 probe = probe_claim_candidates(
                     c, pool_tag=_tag, repo_key=repo_key or "", user_id=int(uid or 0))
                 if probe.structural:
                     if apply_structural_gate(c, task_id=tid, probe=probe,
-                                             waited_seconds=age):
+                                             waited_seconds=age, commit=commit):
                         converged += 1
                         _record_starved_metric(probe.pool_tag, probe.repo_key)
                     continue
@@ -479,12 +544,13 @@ def sweep_queue_starved_once(*, cursor_factory=None, warn_seconds: int | None = 
                             c, task_id=tid, final_status="cancelled",
                             text=timeout_text(probe, age, _cancel),
                             log_scope="queue_starved_sweep",
-                            diag=f"queue_starved_{REASON_WAIT_TIMEOUT}={_now_iso()}"):
+                            diag=f"queue_starved_{REASON_WAIT_TIMEOUT}={_now_iso()}",
+                            commit=commit):
                         converged += 1
                         _record_starved_metric(_tag, repo_key or "")
                     continue
                 if age >= _warn and not already_warned(errors or ""):
-                    if mark_warned(c, task_id=tid):
+                    if mark_warned(c, task_id=tid, commit=commit):
                         log.warning(
                             f"queue_starved: repo_key={repo_key or '-'} pool_tag={_tag} "
                             f"waited_seconds={int(age)} threshold_seconds={_warn} "

@@ -43,7 +43,8 @@ def _clean():
                 except Exception:
                     pass
         c.execute("DELETE FROM agent_tasks WHERE id LIKE 't_4443%'")
-        c.execute("DELETE FROM events WHERE seq IN (944301, 944302, 944303, 944304, 944305)")
+        c.execute("DELETE FROM events WHERE seq IN (944301, 944302, 944303, 944304, 944305, "
+                  "944306, 944307)")
         db.commit()
 
 
@@ -77,8 +78,11 @@ def _mk_cap(rid: int, tag: str):
 
 
 def _mk_task(tid: str, *, status: str = "queued", runtime_id: int = 0,
-             pool_tag: str = "sre", repo_key: str = REPO,
-             seconds_ago: float = 0, errors: str = "", event_seq: int = 0):
+             pool_tag: str = "sre", pool_agent_type: str | None = None,
+             repo_key: str = REPO, seconds_ago: float = 0, errors: str = "",
+             event_seq: int = 0):
+    if pool_agent_type is None:
+        pool_agent_type = pool_tag
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -87,8 +91,25 @@ def _mk_task(tid: str, *, status: str = "queued", runtime_id: int = 0,
             "skill_files, env_extra, issue_id, created_at, errors) "
             "VALUES (?,?,?,?,?,?,?,?,'pull_request_merged',?,'x','','{}','{}','',?,?)",
             (tid, f"sess-{tid}", runtime_id, event_seq, repo_key, "sre", pool_tag,
-             pool_tag, status, _iso(seconds_ago), errors))
+             pool_agent_type, status, _iso(seconds_ago), errors))
         db.commit()
+
+
+def _mk_event(seq: int, *, status: str = "running"):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO events (seq, repo_key, issue_id, event_type, agent_type, "
+            "status, created_at) VALUES (?,?,?,?,?,?,?)",
+            (seq, REPO, "#4443", "pull_request_merged", "sre", status, _iso(4200)))
+        db.commit()
+
+
+def _event_row(seq: int):
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT status, exit_code FROM events WHERE seq=?", (seq,))
+        return c.fetchone()
 
 
 def _task_row(tid: str):
@@ -103,6 +124,14 @@ def _probe(**kw):
     with db_lock:
         c = db.cursor()
         return qs.probe_claim_candidates(c, **kw)
+
+
+def _sweep(tids, **kw):
+    """只扫本用例创建的 task id：共享测试库其它滞留 queued 行不参与断言。"""
+    kw.setdefault("warn_seconds", 1800)
+    kw.setdefault("cancel_seconds", 3600)
+    kw.setdefault("min_age_seconds", 120)
+    return qs.sweep_queue_starved_once(task_ids=list(tids), **kw)
 
 
 @pytest.fixture(autouse=True)
@@ -264,14 +293,13 @@ def test_soft_threshold_warns_once(monkeypatch):
     _mk_task("t_4443warn", seconds_ago=2000)
     before = _starved_total("sre", REPO)
 
-    assert qs.sweep_queue_starved_once(warn_seconds=1800, cancel_seconds=3600,
-                                       min_age_seconds=120) == 0, "软阈值不改变任务状态"
+    assert _sweep(["t_4443warn"]) == 0, "软阈值不改变任务状态"
     row = _task_row("t_4443warn")
     assert row[0] == "queued", "软阈值只告警，不取消"
     assert qs.already_warned(row[2] or ""), "必须落持久化告警标记"
     assert _starved_total("sre", REPO) == before + 1
 
-    qs.sweep_queue_starved_once(warn_seconds=1800, cancel_seconds=3600, min_age_seconds=120)
+    _sweep(["t_4443warn"])
     assert _starved_total("sre", REPO) == before + 1, "同一任务只告警一次（重启后也不重复）"
 
 
@@ -281,7 +309,7 @@ def test_hard_threshold_cancels_task():
     _mk_engine(RT_SRE_COVER, credential_id=CRED_COVER, status="offline", healthy=0)
     _mk_cap(RT_SRE_COVER, "sre")
     _mk_task("t_4443cancel", seconds_ago=4200, errors=f"x\n{qs._WARN_MARKER}2026-01-01T00:00:00+00:00")
-    n = qs.sweep_queue_starved_once(warn_seconds=1800, cancel_seconds=3600, min_age_seconds=120)
+    n = _sweep(["t_4443cancel"])
     assert n == 1
     row = _task_row("t_4443cancel")
     assert row[0] == "cancelled"
@@ -295,7 +323,7 @@ def test_sweep_fails_structural_empty_immediately():
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
     _mk_cap(RT_SRE_WRONG_REPO, "sre")
     _mk_task("t_4443struct", seconds_ago=300)
-    n = qs.sweep_queue_starved_once(warn_seconds=1800, cancel_seconds=3600, min_age_seconds=120)
+    n = _sweep(["t_4443struct"])
     assert n == 1
     row = _task_row("t_4443struct")
     assert row[0] == "failed"
@@ -309,8 +337,7 @@ def test_sweep_skips_just_enqueued_and_running():
     _mk_cap(RT_SRE_WRONG_REPO, "sre")
     _mk_task("t_4443fresh", seconds_ago=5)
     _mk_task("t_4443run2", status="running", runtime_id=RT_SRE_WRONG_REPO, seconds_ago=5400)
-    assert qs.sweep_queue_starved_once(warn_seconds=1800, cancel_seconds=3600,
-                                       min_age_seconds=120) == 0
+    assert _sweep(["t_4443fresh", "t_4443run2"]) == 0
     assert _task_row("t_4443fresh")[0] == "queued"
     assert _task_row("t_4443run2")[0] == "running"
 
@@ -321,7 +348,7 @@ def test_sweep_disabled_by_env(monkeypatch):
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
     _mk_cap(RT_SRE_WRONG_REPO, "sre")
     _mk_task("t_4443off", seconds_ago=5400)
-    assert qs.sweep_queue_starved_once() == 0
+    assert _sweep(["t_4443off"]) == 0
     assert _task_row("t_4443off")[0] == "queued"
 
 
@@ -342,7 +369,7 @@ def test_diag_append_keeps_json_list_parseable():
     _mk_cap(RT_SRE_COVER, "sre")
     _seed_errors = json.dumps([{"diagnostic": True, "note": "token diag"}], ensure_ascii=False)
     _mk_task("t_4443json", seconds_ago=2000, errors=_seed_errors)
-    qs.sweep_queue_starved_once(warn_seconds=1800, cancel_seconds=3600, min_age_seconds=120)
+    _sweep(["t_4443json"])
     errs = _task_row("t_4443json")[2] or ""
     parsed = json.loads(errs)
     assert isinstance(parsed, list)
@@ -368,3 +395,52 @@ def test_enqueue_gate_fails_pool_task_end_to_end():
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
         db.commit()
+
+
+def test_gate_uses_injected_commit_callback():
+    """提交回调由调用方注入（游标所属连接），不依赖无条件提交主库。"""
+    _mk_cred(CRED_WRONG_REPO, name="c-4443-o", scope="repo", owner_id="hwScilab/sci-space")
+    _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
+    _mk_cap(RT_SRE_WRONG_REPO, "sre")
+    _mk_task("t_4443commit", seconds_ago=1)
+    probe = _probe(pool_tag="sre", repo_key=REPO)
+    calls = []
+
+    def _commit():
+        calls.append(1)
+        db.commit()
+
+    with db_lock:
+        c = db.cursor()
+        assert qs.apply_structural_gate(
+            c, task_id="t_4443commit", probe=probe, commit=_commit) is True
+    assert calls == [1], "必须使用调用方注入的提交回调"
+    assert _task_row("t_4443commit")[0] == "failed"
+
+
+def test_hard_threshold_cancels_linked_event_as_cancelled():
+    """任务 cancelled → 关联事件按 final_status 收敛为 cancelled（不再固定 failed）。"""
+    _mk_cred(CRED_COVER, name="c-4443-p", scope="global")
+    _mk_engine(RT_SRE_COVER, credential_id=CRED_COVER, status="offline", healthy=0)
+    _mk_cap(RT_SRE_COVER, "sre")
+    _mk_event(944306, status="running")
+    _mk_task("t_4443casevt", seconds_ago=4200, event_seq=944306,
+             errors=f"x\n{qs._WARN_MARKER}2026-01-01T00:00:00+00:00")
+    assert _sweep(["t_4443casevt"]) == 1
+    assert _task_row("t_4443casevt")[0] == "cancelled"
+    ev = _event_row(944306)
+    assert ev and ev[0] == "cancelled", f"事件终态应随任务 cancelled，实际 {ev}"
+    assert ev[1] == -1
+
+
+def test_sweep_uses_pool_agent_type_when_pool_tag_empty():
+    """仅 pool_agent_type 的池任务也进入龄期扫描（与入队闸门标签来源一致）。"""
+    _mk_cred(CRED_WRONG_REPO, name="c-4443-q", scope="repo", owner_id="hwScilab/sci-space")
+    _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
+    _mk_cap(RT_SRE_WRONG_REPO, "sre")
+    _mk_task("t_4443agtype", pool_tag="", pool_agent_type="sre", seconds_ago=300)
+    n = _sweep(["t_4443agtype"])
+    assert n == 1
+    row = _task_row("t_4443agtype")
+    assert row[0] == "failed"
+    assert qs.REASON_NO_SCOPE_COVERAGE in (row[1] or "")

@@ -1885,8 +1885,8 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                     _probe = _qs.probe_claim_candidates(
                         c, pool_tag=pool_tag or pool_agent_type,
                         repo_key=repo_key or "", user_id=user_id or 0)
-                    if _qs.apply_structural_gate(c, task_id=task_id, probe=_probe):
-                        _rt_db.commit()
+                    _qs.apply_structural_gate(
+                        c, task_id=task_id, probe=_probe, commit=_rt_db.commit)
             except Exception as _qs_e:
                 log.warning(f"enqueue: queue-starved gate skipped for {task_id}: {_qs_e}")
     finally:

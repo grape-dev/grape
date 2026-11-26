@@ -2778,8 +2778,11 @@ def _validate_scene_pool_capability(nodes: list, *, is_new: bool):
     只检查「广播模式」节点（无 `engine_runtime_ids`/`engine_runtime_uids`/`engine_selector`）——
     显式绑定/选择器模式的节点由 `_validate_scene_engine_ids` 的存在性/scope/能力校验负责。
     引擎注册表为空（冷启动 / 测试环境）→ 直接跳过，避免空环境阻断场景配置。
+
+    数据面经 `_rt_scenes.pool_capability_snapshot()` 走 **runtime 域**连接（agent_runtimes /
+    engine_capabilities 都归 runtime）：禁止用 mgmt 主库直查——三库拓扑下会 1146/空表并被
+    except 吞成静默失效（QA 复审 Required 3）。
     """
-    from src.kernel.session_manager import db, db_lock
     from src.domains.runtime.public import node_agent_role
     _checked = set()
     for node in nodes or []:
@@ -2797,20 +2800,20 @@ def _validate_scene_pool_capability(nodes: list, *, is_new: bool):
             continue  # 显式绑定 / selector 模式：由 _validate_scene_engine_ids 校验
         _checked.add(role)
         try:
-            with db_lock:
-                c = db.cursor()
-                _cnt = c.execute("SELECT COUNT(*) FROM agent_runtimes").fetchone()
-                total = int((_cnt[0] if _cnt else 0) or 0)
-                if total <= 0:
-                    return  # 注册表冷启动：无可判定对象，不阻断保存
-                _cap = c.execute(
-                    "SELECT 1 FROM engine_capabilities WHERE enabled=1 "
-                    "AND (tag=? OR tag='all') LIMIT 1", (role,)).fetchone()
+            total, caps_enabled, _cap_hit = _rt_scenes.pool_capability_snapshot(role)
         except Exception as e:  # noqa: BLE001
             log.warning(f"_validate_scene_pool_capability: capability probe failed "
                         f"for role={role}: {e}")
             continue
-        if _cap:
+        if total <= 0:
+            return  # 注册表冷启动：无可判定对象，不阻断保存
+        if caps_enabled <= 0:
+            # 能力数据面未回填（滚动升级/首次注册）：缺行不代表结构性无能力，按瞬态跳过
+            # （与 queue_starve.probe_claim_candidates 同口径，QA 复审 Required 4）。
+            log.debug(f"_validate_scene_pool_capability: capability table empty, "
+                      f"treat as transient (role={role})")
+            continue
+        if _cap_hit:
             continue
         _msg = (f"场景声明了 {role} 节点，但当前没有任何启用中的引擎具备 {role} 能力"
                 f"（引擎能力表既无 {role} 也无 'all' 通配）——该节点任务入队后将无引擎可认领，"

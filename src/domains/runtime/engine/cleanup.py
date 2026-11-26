@@ -1937,7 +1937,8 @@ async def sweep_tasks_loop() -> None:
             try:
                 from src.domains.runtime.engine.queue_starve import sweep_queue_starved_once
                 _starved = await _aio.to_thread(sweep_queue_starved_once,
-                                               cursor_factory=_sweep_cursor)
+                                               cursor_factory=_sweep_cursor,
+                                               commit=_commit)
                 if _starved:
                     log.info(f"Task sweeper: converged {_starved} starved queued task(s)")
                 cleaned += _starved
@@ -2237,7 +2238,7 @@ def sweep_tasks_once() -> int:
     # Issue #4443：排队饿死收敛（与 sweep_tasks_loop 同口径，供单次调用方复用）
     try:
         from src.domains.runtime.engine.queue_starve import sweep_queue_starved_once
-        cleaned += sweep_queue_starved_once(cursor_factory=_sweep_cursor)
+        cleaned += sweep_queue_starved_once(cursor_factory=_sweep_cursor, commit=_commit)
     except Exception as e:
         log.warning(f"sweeper starved-task sweep failed: {e}")
     return cleaned

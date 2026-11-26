@@ -12,49 +12,16 @@ from fastapi import HTTPException
 from src.domains.mgmt.routes import scenes as scenes_mod
 
 
-class _FakeCursor:
-    """最小 fake cursor：按 SQL 分支返回脚本化能力/引擎数据。"""
-
-    def __init__(self, *, runtimes: int = 1, caps=("sre",)):
-        self.runtimes = runtimes
-        self.caps = set(caps)
-        self._one = None
-
-    def execute(self, sql, params=None):
-        s = " ".join(str(sql).split())
-        if "COUNT(*) FROM agent_runtimes" in s:
-            self._one = (self.runtimes,)
-        elif "SELECT 1 FROM engine_capabilities" in s:
-            role = (params or [""])[0]
-            self._one = (1,) if (role in self.caps or "all" in self.caps) else None
-        else:
-            self._one = None
-        return self
-
-    def fetchone(self):
-        return self._one
-
-    def fetchall(self):
-        return []
-
-
-class _FakeDb:
-    def __init__(self, cursor):
-        self._cursor = cursor
-
-    def cursor(self, *a, **kw):
-        return self._cursor
-
-    def commit(self):
-        pass
-
-
 @pytest.fixture
 def fake_db(monkeypatch):
-    def _install(*, runtimes: int = 1, caps=("sre",)):
-        cursor = _FakeCursor(runtimes=runtimes, caps=caps)
-        monkeypatch.setattr("src.kernel.session_manager.db", _FakeDb(cursor))
-        return cursor
+    """注入 runtime 域池能力快照（校验本身必须走 runtime lib，不直查 mgmt 主库）。"""
+    def _install(*, runtimes: int = 1, caps=("sre",), caps_enabled: int | None = None):
+        _caps = set(caps)
+        _enabled = caps_enabled if caps_enabled is not None else (len(_caps) if _caps else 0)
+        def _snapshot(tag: str):
+            hit = bool(_caps) and (tag in _caps or "all" in _caps)
+            return runtimes, _enabled, hit
+        monkeypatch.setattr(scenes_mod._rt_scenes, "pool_capability_snapshot", _snapshot)
     return _install
 
 
@@ -94,6 +61,12 @@ def test_all_wildcard_engine_passes(fake_db):
 def test_cold_registry_skips_check(fake_db):
     """引擎注册表为空（冷启动/测试环境）→ 不阻断场景保存。"""
     fake_db(runtimes=0, caps=())
+    scenes_mod._validate_scene_pool_capability([_node("qa")], is_new=True)
+
+
+def test_empty_capability_table_is_transient(fake_db):
+    """引擎已注册但能力表全空（数据面回填/滚动升级）→ 瞬态跳过，不误 400。"""
+    fake_db(runtimes=3, caps=(), caps_enabled=0)
     scenes_mod._validate_scene_pool_capability([_node("qa")], is_new=True)
 
 

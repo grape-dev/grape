@@ -29,7 +29,8 @@
 - 触发条件：`runtime_id==0`（广播/池任务）且 `pool_tag`（或 `pool_agent_type`）非空；
 - 动作：`UPDATE agent_tasks SET status='failed', exit_code=1, completed_at=?, result_text=?, errors=?, stream_ended=1 WHERE id=? AND status='queued'`；
 - `result_text` 结构可检索：`repo_key=… pool_tag=… candidate_count=… waited_seconds=… reason_code=…` + 人话；
-- 同事务回写关联事件终态（`service._sync_event_failed`），避免事件长挂 running。
+- 同事务回写关联事件终态（`service._cascade_event_terminal`，按任务终态映射：failed → failed，
+  cancelled → cancelled），避免事件长挂 running。
 
 ## 3. 龄期扫描（`sweep_queue_starved_once`）
 
@@ -57,6 +58,19 @@
 - `agent_runtimes` 为空（冷启动/测试）→ 跳过，避免空环境误阻断。
 
 显式绑定模式的节点由既有 `_validate_scene_engine_ids`（存在性/scope/能力）负责，这里不重复。
+
+## 5. QA 复审修订（PR #2304）
+
+| Required | 修订 |
+|---|---|
+| 提交错连 | `converge_queued_task` / `mark_warned` / `apply_structural_gate` 增加 `commit` 回调；enqueue 传 `_rt_db.commit`，sweeper 传 `cleanup._commit`（own 模式无操作），缺省提交游标自身连接。 |
+| 事件状态 | 按 `final_status` 调 `_cascade_event_terminal`（cancelled → 事件 cancelled），不再固定 `_sync_event_failed`。 |
+| 三库拓扑 | 场景校验经 `runtime.public.pool_capability_snapshot()` 走 runtime 域连接，禁止 mgmt 主库直查。 |
+| 能力空表瞬态 | 快照返回 enabled 能力行数；为 0 时跳过校验（与探测口径一致），不误 400。 |
+| 测试隔离 | `sweep_queue_starved_once(task_ids=...)` 只扫用例自建任务；共享库滞留行不参与断言。 |
+
+附带的低风险项：`errors` 诊断先按条/note 截断再序列化（保持 JSON 可解析）；龄期扫描路由标签
+与入队闸门一致（`pool_tag` 优先、退 `pool_agent_type`）。
 
 ## 影响面
 
