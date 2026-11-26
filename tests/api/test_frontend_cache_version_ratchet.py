@@ -43,7 +43,7 @@ FROZEN = {
         'my-feedback-detail.js': '50',
         'my-feedback.js': '50',
         'oauth-buttons.js': '2',
-        'observability-view.js': '61',
+        'observability-view.js': '62',
         'onboarding-view.js': '14',
         'organizations.js': '88',
         'pipeline.js': '58',
