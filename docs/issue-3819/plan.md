@@ -30,9 +30,9 @@
 
 4b. **持久化回源（审查 Required 1，方案①）**
    - `task_messages` 增 `tool_call_id` 列：新装库走 `runtime/schema_ddl._TASK_MESSAGES_DDL`，存量库走登记式迁移
-     `runtime/migrations/task_messages_tool_call_id.py`（version `202611260004`——arch 线已占用 `202611250001..016`（014 归 #4445、015 归 #4374、
-     016 归 #4366），base(weekly-13) 另占 `202611260001`（org 场景 vod 节点补建）与
-     `202611260002`（官方 org 场景模板刷新），按日期+序号顺延取 004）。
+     `runtime/migrations/task_messages_tool_call_id.py`（version `202611260004`——arch 线已占用 `202611250001..015`（015 归 #4374），base(weekly-13)
+     另占 `202611260001`（org 场景 vod 节点补建）与 `202611260002`（官方 org 场景模板刷新），
+     #4445 改号占 `202611260003`，本迁移按日期+序号顺延取 004）。
    - `_normalize_message` / `report_messages` 落库 / `list_task_messages` / `list_task_messages_recent` 全链路透传，
      SSE 存量补发、跨 master DB 尾随与 `GET /messages` 回源与实时 fanout 同字段（旧行空串，前端按可选字段处理）。
 

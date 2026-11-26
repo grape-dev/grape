@@ -9565,8 +9565,8 @@ from src.domains.runtime.migrations.ensure_cloud_sandboxes_table import MIGRATIO
 register_migration(**_M_CLOUD_SB)
 # Issue #4366：events.agent_logs 拆条进 append-only 子表 + 存量 >100KB 大行清理（可回滚）。
 # 版本号 202611250016：基线前进后 202611250001..015 全部被占用（012=webhook_rejects_uuid_pk、
-# 013=payload_guard_uuid_pk、014=#4445 tmp-janitor 指标列、015=#4374 节点磁盘容量列），
-# 撞号会被版本表判「已执行」永久跳过，启动期还会 ERROR 报撞号。
+# 013=payload_guard_uuid_pk、015=#4374 节点磁盘容量列；#4445 tmp-janitor 指标列原先占 014，
+# 现改号 202611260003），撞号会被版本表判「已执行」永久跳过，启动期还会 ERROR 报撞号。
 from src.domains.runtime.migrations.event_agent_logs import MIGRATION as _M_EVENT_AGENT_LOGS
 register_migration(**_M_EVENT_AGENT_LOGS)
 # 2026-11-18 Issue #113/seq 9946：agent_runtimes 缺 runtime_type / runtime_info 两列，
@@ -13179,15 +13179,16 @@ register_migration(
 # ===== Issue #4446：跨单放行审计表（发布前一致性断言的显式开关）=====
 # `allow_cross_issue` 打通后，跨单写入必须可追溯；审计表归 runtime（读写同在
 # src/domains/runtime/vcs/release_guard.py），SQL 住属主域 migrations。
-# 版本号 202611260003：base(weekly-13) 已占用 202611260001（#4446 org 场景 vod 节点补建）
-# 与 202611260002（官方 org 场景模板刷新），顺延续取 003；同号会被台账判「已执行」永久跳过。
+# 版本号 202611260005：base(weekly-13) 已占 202611260001（org 场景 vod 节点补建）与
+# 202611260002（官方 org 场景模板刷新），arch 线另占 003（#4445 tmp-janitor 改号）与
+# 004（#3819 tool_call_id），顺延续取 005；同号会被台账判「已执行」永久跳过。
 from src.domains.runtime.migrations.release_guard_audit_table import (  # noqa: E402
     ensure_release_guard_audit_table as _fn_release_guard_audit_table,
     _postcheck_release_guard_audit as _postcheck_release_guard_audit_table,
 )
 
 register_migration(
-    version="202611260003",
+    version="202611260005",
     name="ensure-release-guard-cross-issue-audit",
     kind="safe",
     domains=("runtime",),
@@ -13201,11 +13202,11 @@ register_migration(
 # 无该列 → 页面刷新/断线重连的 SSE 存量补发、跨 master DB 尾随与 GET /messages 回源
 # 都拿不到 id。新装库由 runtime/schema_ddl._TASK_MESSAGES_DDL 直接带列；存量库靠本条
 # 登记式迁移补列（legacy 轨道已盖 stamp，不会执行）。
-# 版本号 202611260004：arch 线已占用 202611250001..016（含 #4262 的 autopilot 状态列
+# 版本号 202611260004：arch 线已占用 202611250001..015（含 #4262 的 autopilot 状态列
 # 默认值 007、技能分类补种 008、session 熔断列 009、两张新台账 webhook_rejects /
-# payload_guard 的 UUID 主键顺延到 012/013、#4445 tmp-janitor 指标列 014、#4374 节点
-# 磁盘容量列 015、#4366 agent_logs 拆条 016），base(weekly-13) 另占 202611260001
-# （org 场景 vod 节点补建）与 202611260002（官方 org 场景模板刷新），本迁移顺延取 004。
+# payload_guard 的 UUID 主键顺延到 012/013、#4374 节点磁盘容量列 015），base(weekly-13)
+# 另占 202611260001（org 场景 vod 节点补建）与 202611260002（官方 org 场景模板刷新），
+# arch 线再占 003（#4445 tmp-janitor 改号）与 005（#4446 跨单放行审计表），本迁移取 004。
 # 同号异名会让台账按 version 判「已执行」永久跳过（PR #2157 复审 C1；
 # tests/api/test_migration_track_guard.py 撞号门禁红）。
 from src.domains.runtime.migrations.task_messages_tool_call_id import (  # noqa: E402
