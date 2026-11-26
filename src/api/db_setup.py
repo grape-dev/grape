@@ -13159,9 +13159,10 @@ register_migration(
 # 174+ 条/小时），并被归一成 vod 让历史单在看板上显示错阶段。回填 SQL 住属主域
 # `src/domains/runtime/migrations/issue_stage_backfill.py`（issue/events 归 runtime，
 # P0-2 跨域棘轮：写在 db_setup 会新增 api→runtime 直查），这里只做登记接线。
-# 版本号 202611250010：基线已占用到 202611250013（含 202611250007
-# autopilot-state-column-defaults、202611250012/013），010 仍在未占用区间，避免撞号
-# 被判「已执行」。
+# 版本号 202611250010：合入基线 arch-weekly-11-ljt 后该日号段已用到 202611250015
+# （007 autopilot-state-column-defaults、012/013 UUID-PK、014/015 列补建），010/011
+# 仍未占用；取 010 与原 PR 号一致，避免撞号被判「已执行」。
+# 注：基线自身存在 014 撞号（#4366 vs #4445），属基线缺陷，与本条无关。
 # 幂等：WHERE stage IS NULL OR TRIM(stage)='' + 分批；post_check 断言脏行计数=0
 # 才盖章（不收敛则不盖章、下次启动重试）。
 from src.domains.runtime.migrations.issue_stage_backfill import (  # noqa: E402

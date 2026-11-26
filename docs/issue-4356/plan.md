@@ -35,7 +35,7 @@
    `stage` → 一并补齐（**修类不修点**；不加则新脏行仍会再生）。
 4. 测试（按改动分层，便于逐个 commit 对账）：
    - `tests/runtime/test_issue_4356_issue_stage_backfill.py`：登记契约 / 回填 scope / events
-     推断 / 幂等 / 分批 / post_check（11 例）；
+     推断 / 幂等 / 分批 / post_check（10 例）；
    - `tests/runtime/test_issue_4356_issue_card_stage.py`：三条建档 INSERT + `ensure_issue_card`
      兄弟路径落库值断言（4 例）；
    - `tests/runtime/test_issue_4356_stage_empty_exit.py`：去重函数（首见 WARN / 复现 DEBUG /
@@ -87,20 +87,39 @@ issue_number | before | after  | 期望
 
 ```
 python3 -m pytest tests/api/test_migration_track_guard.py tests/mgmt/test_org_backfill_migrations.py \
-  tests/arch/test_foreign_table_refs.py tests/runtime/test_issue_4356_*.py  → 40 passed
+  tests/arch/test_foreign_table_refs.py tests/runtime/test_issue_4356_*.py  → 37 passed / 3 failed
 python3 -m pytest tests/test_issue_2111_mine_stage_unified.py tests/runtime/test_issue_805_creator.py \
   tests/runtime/test_task_center_ensure.py tests/api/test_issue_2072_issue_number_int.py
-  → 25 passed / 11 failed，与基线 origin/arch-weekly-11-ljt **完全同集**（预存在失败，非本 PR 引入）
+  → 20 passed / 11 failed，与基线 origin/arch-weekly-11-ljt（1720b728b）**完全同集**
 make lint         → OK（duplicate-defs 0 / F811 未新增 / async-blocking 未新增）
 python3 scripts/check-arch.py                     → RESULT: PASS
-python3 scripts/foreign_table_refs.py --check     → OK: 外域引用未上升（1451 引用 / 64 跨域 / 23 对）
+python3 scripts/foreign_table_refs.py --owner-json configs/table_ownership.json --check
+  → FAIL：新增跨域引用 meta←mgmt 1 处（1677 引用 / 67 跨域 / 26 对，与基线逐字相同）
 ```
 
-## 6. 风险与回滚
+3 项失败均在**裸基线 worktree（origin/arch-weekly-11-ljt @ 1720b728b）逐条复现**，非本 PR 引入：
+
+- `test_registered_versions_unique` / `..._at_runtime`：基线自身 `202611250014` 撞号
+  （`issue4366-event-agent-logs-append-only` vs `issue4445-tmp-janitor-metrics-columns`），
+  启动期日志同报「迁移版本号撞号」；与本条 `202611250010` 无关。
+- `tests/arch/test_foreign_table_refs.py`：基线新增 `meta←mgmt` 1 处未入 allowlist。
+
+## 6. 变基记录（2026-11-26）
+
+基于基线 `923c1393` → `1720b728b`（`origin/arch-weekly-11-ljt` 尖端，含 #4328 对
+`src/domains/runtime/routes/tasks.py` 的 ident 修复）逐字变基，5 个提交无冲突重放：
+
+- `routes/tasks.py:84` / `:373` 恢复基线 `issue_number: str | int` 口径，`:385` 基线注释
+  「Issue #4328：ident 已是平台原生 str|int，禁止再 int() 强转」保留；本 PR 只改
+  `:194` 建档 INSERT 的 `stage` 列，两处改动互不覆盖。
+- `src/api/db_setup.py` 登记块仍在文件尾，版本号 `202611250010` 与基线已用号
+  （001–009、012–015）无交集。
+
+## 7. 风险与回滚
 
 | 风险 | 处置 |
 |---|---|
-| 迁移版本号撞号 → 被判「已执行」永久跳过 | 取未占用的 `202611250010`（合入基线后已占用到 `202611250013`，原 `202611250007` 被基线 autopilot 迁移占用故改号）；`test_registered_versions_unique_at_runtime` 运行时唯一性守卫覆盖 |
+| 迁移版本号撞号 → 被判「已执行」永久跳过 | 取未占用的 `202611250010`（合入基线 `1720b728b` 后该日号段已用到 `202611250015`，010/011 仍空；原 `202611250007` 被基线 autopilot 迁移占用故改号）；基线自身 `202611250014` 已被 #4366/#4445 双占（与本条无关，已在裸基线复现）；`test_registered_versions_unique_at_runtime` 运行时唯一性守卫覆盖 |
 | 回填覆盖并发写入的真实阶段 | UPDATE 自带 `stage IS NULL OR TRIM(stage)=''` 条件（双保险） |
 | events 推断出错误阶段 | 白名单 `{vod,issue,coding,qa,sre,done}` 之外一律 `vod`；推断只看同 `repo_key` 同单号最新 seq（有跨仓隔离用例） |
 | 回填失败却盖章 | 异常不吞 + `post_check` 脏行=0 才盖章；不收敛 → 不盖章、下次启动重试 |
