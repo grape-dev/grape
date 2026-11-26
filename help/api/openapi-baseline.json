@@ -2164,6 +2164,78 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo}/default-scene": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Set repo default scene",
+        "description": "Binds the repository default pipeline scene (managed_repos.dev_scene): new issues without an explicit scene_id use it. scene_id must be a scene under this repo (market apply creates one) or '' to clear. Read back after write; returns dev_scene.",
+        "operationId": "repos_default_scene_set",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDefaultSceneBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/{owner}/{repo}/git-credential": {
       "get": {
         "tags": [
@@ -2602,7 +2674,7 @@
           "git-repo"
         ],
         "summary": "Repository contents: root directory listing",
-        "description": "Repository root directory listing (empty path returns the GitCode root array).",
+        "description": "Repository root directory listing (empty path returns the GitCode root array). On upstream 404 the response keeps HTTP 404 and detail.code=404 but adds detail.error_code distinguishing ref_not_found / path_not_in_ref / type_mismatch, echoing the effective ref and requested path; indeterminate causes pass the upstream 404 through unchanged (Issue #3317). An empty upstream array is re-resolved via the single-level tree so entries are never silently dropped (Issue #9768).",
         "operationId": "gitrepo_contents_root",
         "parameters": [
           {
@@ -2676,7 +2748,7 @@
           "git-repo"
         ],
         "summary": "Repository contents: dir listing or file content (base64)",
-        "description": "Repository contents via the Git provider: empty/root or directory returns an entry list; a file returns base64 content.",
+        "description": "Repository contents via the Git provider: empty/root or directory returns an entry list; a file returns base64 content. On upstream 404 the response keeps HTTP 404 and detail.code=404 but adds detail.error_code distinguishing ref_not_found / path_not_in_ref / type_mismatch, echoing the effective ref and requested path; indeterminate causes pass the upstream 404 through unchanged (Issue #3317). Directory listing behaves the same with or without a trailing slash, and an empty upstream array is re-resolved via the single-level tree so entries are never silently dropped (Issue #9768).",
         "operationId": "gitrepo_contents",
         "parameters": [
           {
@@ -2712,11 +2784,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "分支/引用",
+              "description": "分支/tag/commit SHA；空=默认分支",
               "default": "",
               "title": "Ref"
             },
-            "description": "分支/引用"
+            "description": "分支/tag/commit SHA；空=默认分支"
           }
         ],
         "responses": {
@@ -3088,7 +3160,7 @@
           "git-repo"
         ],
         "summary": "Create milestone",
-        "description": "Creates a repository milestone (title required; due_on is REQUIRED on GitCode/Gitee — those upstreams reject an empty due_on with 400, intercepted locally with a readable 400 — and optional on GitHub, ISO datetime). Provider passthrough, returns the created milestone with id; returned `state` is normalized to open/closed (active→open).",
+        "description": "Creates a repository milestone (title required; due_on is REQUIRED on GitCode/Gitee and optional on GitHub; due_on accepts YYYY-MM-DD or ISO8601 datetime — non-ISO input rejected locally with a readable 400). Provider passthrough, returns the created milestone with id; returned `state` is normalized to open/closed (active→open).",
         "operationId": "gitrepo_milestones_create",
         "parameters": [
           {
@@ -3206,7 +3278,7 @@
           "git-repo"
         ],
         "summary": "Update milestone",
-        "description": "Updates a repository milestone by number (title/description/due_on/state; empty fields are not passed through). Provider passthrough; returned `state` is normalized to open/closed (active→open). GitCode caveat (live-fire evidence): its PATCH requires non-empty title AND due_on on every update (partial updates get upstream 400 'title must not be empty' / 'due_on must not be empty') — pass the full field set when updating GitCode milestones.",
+        "description": "Updates a repository milestone by number (title/description/due_on/state; empty fields are not passed through). Partial updates are supported: on upstreams whose PATCH requires non-empty title AND due_on (GitCode only — live-fire evidence; Gitee/GitHub do not declare that constraint), missing fields are automatically backfilled from a read-back of the current milestone, so passing only due_on (or any subset of fields) no longer triggers upstream 400 'title must not be empty' / 'due_on must not be empty'. due_on accepts 'YYYY-MM-DD' or an ISO8601 datetime (GitCode normalizes to the date part as supplied, no timezone conversion; GitHub keeps the datetime); non-ISO input and invalid calendar dates are rejected locally with a readable 400. After writing, on providers with read-back verification declared from live evidence (GitCode/GitHub) the milestone is read back to confirm due_on was persisted (upstream silent-ignore → 422; read-back upstream failure → 502, the write may have succeeded) and the response returns the persisted due_on; `state` is normalized to open/closed (active→open).",
         "operationId": "gitrepo_milestones_update",
         "parameters": [
           {
@@ -3620,7 +3692,7 @@
           "git-repo"
         ],
         "summary": "Update an issue",
-        "description": "Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Upstream real failures still return 5xx.",
+        "description": "Updates an issue (labels/assignee/milestone/state/body). GitCode: milestone_id prefers the milestone `id` and also accepts `number` (Issue #1005); the resolved milestone is sent upstream as `milestone`, PATCH auto-fills required repo/title. GitHub: milestone_id maps to the upstream `milestone` field (milestone number). The milestone is pre-validated before write and the existing value is preserved/rolled back on failure; success is read-back verified and echoed. Failure semantics are distinguishable instead of a generic 502: 400 when the milestone does not exist / is not visible, 403 when the caller lacks permission, 422 when upstream accepted the PATCH but ignored the milestone. Read-back verification is response-shape independent: a 200 with an empty body, an array body or an error envelope is verified against the read-back issue as well, so a silently-ignored milestone can never come back as 200 (Issue #3613). Upstream real failures still return 5xx.",
         "operationId": "gitrepo_issues_update",
         "parameters": [
           {
@@ -3878,7 +3950,7 @@
           "git-repo"
         ],
         "summary": "List issue comments",
-        "description": "Lists comments on an issue.",
+        "description": "Lists comments on an issue. Issue #4092 paging (semantics unified with issues_list/issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20, is clamped to a max of 100 and 0 means explicit full list. The server fetches all upstream pages (per_page=100 each) and slices locally, so `total`/`has_more` reflect the full set — long comment chains are no longer silently truncated. When upstream paging hits the safety cap (20 pages × 100) the envelope carries `truncated=true` (total/has_more then describe only the fetched subset). Default response is the envelope {comments, total, page, per_page, has_more, truncated}; `shape=array` keeps the legacy top-level array (full list) for one compatibility version. Item order is the upstream default (GitCode/GitHub: creation ascending), so the newest comment is the last item of the last page — stable for 'latest' determination. A non-array upstream shape is reported as 502 (never silently degraded to an empty comment list).",
         "operationId": "gitrepo_issues_comments_list",
         "parameters": [
           {
@@ -3914,6 +3986,45 @@
               ],
               "title": "Number"
             }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "页码（1-based）",
+              "default": 1,
+              "title": "Page"
+            },
+            "description": "页码（1-based）"
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "每页条数；默认 20；0=显式全量；上限 100，超限夹取",
+              "default": 20,
+              "title": "Per Page"
+            },
+            "description": "每页条数；默认 20；0=显式全量；上限 100，超限夹取"
+          },
+          {
+            "name": "shape",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(array|envelope)$",
+              "description": "出参形态：envelope={comments,total,page,per_page,has_more,truncated}（默认）；array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）",
+              "default": "envelope",
+              "title": "Shape"
+            },
+            "description": "出参形态：envelope={comments,total,page,per_page,has_more,truncated}（默认）；array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）"
           }
         ],
         "responses": {
@@ -3921,7 +4032,39 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "comments": {
+                          "type": "array",
+                          "items": {}
+                        },
+                        "total": {
+                          "type": "integer"
+                        },
+                        "page": {
+                          "type": "integer"
+                        },
+                        "per_page": {
+                          "type": "integer"
+                        },
+                        "has_more": {
+                          "type": "boolean"
+                        },
+                        "truncated": {
+                          "type": "boolean",
+                          "description": "true = 上游翻页触顶 20 页×100 条，集合可能不完整"
+                        }
+                      }
+                    },
+                    {
+                      "type": "array",
+                      "items": {}
+                    }
+                  ]
+                }
               }
             }
           },
@@ -4083,6 +4226,91 @@
       }
     },
     "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}": {
+      "get": {
+        "tags": [
+          "git-repo"
+        ],
+        "summary": "Get single issue comment by id",
+        "description": "Reads one issue comment by comment id (Issue #4092). Preferred path is the upstream flat endpoint /issues/comments/{id}; that endpoint is repository-scoped, so the result is accepted only when its issue attribution (issue_url tail / issue_number / issue.number) matches {number}. Otherwise (mismatch, or the provider returns no attribution field) the proxy walks this issue's comment pages until the id matches — so an id can be located on any provider without string-matching bodies, and an id belonging to another issue of the same repo is never returned as this issue's comment. 404 when the id is not on this issue (message names the id and the issue; if it belongs to another issue, that number is named); permission errors (401/403) are passed through unchanged. A non-array upstream comment page is reported as 502.",
+        "operationId": "gitrepo_issues_comments_get",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "title": "Number"
+            }
+          },
+          {
+            "name": "comment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comment Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      },
       "patch": {
         "tags": [
           "git-repo"
@@ -4852,7 +5080,7 @@
           "git-repo"
         ],
         "summary": "List PR comments",
-        "description": "Lists PR inline comments.",
+        "description": "Lists PR comments (paged). Issue #3608: page/per_page (per_page clamped to 100, never 422) plus order=asc|desc. Default order=desc returns the newest page first, so a comment just created on a long (>20) PR can be read back; order=asc keeps the legacy oldest-first paging passthrough (only explicitly supplied page/per_page are sent upstream, so a bare order=asc keeps the provider's own default window).",
         "operationId": "gitrepo_pulls_comments_list",
         "parameters": [
           {
@@ -4881,6 +5109,48 @@
               "type": "integer",
               "title": "Number"
             }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "页码（1-based）；order=desc 时为「最新页」起点",
+              "default": 1,
+              "title": "Page"
+            },
+            "description": "页码（1-based）；order=desc 时为「最新页」起点"
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "每页条数；默认 20；上限 100，超限夹取",
+              "default": 20,
+              "title": "Per Page"
+            },
+            "description": "每页条数；默认 20；上限 100，超限夹取"
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "type": "string",
+              "description": "asc=旧行为（升序分页透传）；desc=按时间倒序（默认，回读最新评论）",
+              "default": "desc",
+              "title": "Order"
+            },
+            "description": "asc=旧行为（升序分页透传）；desc=按时间倒序（默认，回读最新评论）"
           }
         ],
         "responses": {
@@ -4921,7 +5191,7 @@
           "git-repo"
         ],
         "summary": "Create PR comment",
-        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) automatically falls back to POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics).",
+        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) automatically falls back to POST /issues/{number}/comments (equivalent trace channel, PR-is-issue semantics). Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
         "operationId": "gitrepo_pulls_comments_create",
         "parameters": [
           {
@@ -7268,7 +7538,7 @@
           "events"
         ],
         "summary": "List repository events",
-        "description": "Paged event list for a repository with optional filters.",
+        "description": "Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).",
         "operationId": "events_list",
         "parameters": [
           {
@@ -7322,6 +7592,43 @@
               "default": "",
               "title": "Status"
             }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result",
+              "title": "Issue"
+            },
+            "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result"
+          },
+          {
+            "name": "seq",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored",
+              "title": "Seq"
+            },
+            "description": "Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored"
           }
         ],
         "responses": {
@@ -13119,8 +13426,8 @@
         "tags": [
           "skills"
         ],
-        "summary": "List skills",
-        "description": "Lists skills: official visible to all, user visible to owner, repo visible to members. Supports scope/agent_type/sub_scene filtering, sort and paging. Issue #1790: repo param format = owner/repo (optional gitcode:/github: provider prefix); bare repo names and other malformed values return 400 with a format hint instead of silently falling back to the official list.",
+        "summary": "List skills (repo scoping: --repo owner/repo = $REPO_FULL_NAME; no separate --owner, owner is part of repo)",
+        "description": "Lists skills: official visible to all, user visible to owner, repo visible to members. Supports scope/agent_type/sub_scene filtering, sort and paging. Issue #1790: repo param format = owner/repo (optional gitcode:/github: provider prefix); bare repo names and other malformed values return 400 with a format hint instead of silently falling back to the official list. Issue #3994: repository scoping uses --repo owner/repo; $REPO_FULL_NAME is that same owner/repo form with no provider prefix, while an optional gitcode:/github: provider prefix is also accepted. There is no separate --owner option: owner is already part of the repo full name, and this list endpoint filters by that repo value and checks member access from the caller identity (it does not derive an owner).",
         "operationId": "skills_list",
         "parameters": [
           {
@@ -13129,11 +13436,11 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "仓库过滤，格式 owner/repo（可带 gitcode:/github: 前缀）；裸仓库名等不合规值返回 400（Issue #1790）",
+              "description": "仓库过滤，取值 owner/repo（$REPO_FULL_NAME 为无 provider 前缀形式；另接受可选 gitcode:/github: 前缀）；无独立 `--owner`——owner 已含在 repo 全名中，列表按 repo 过滤、按调用方身份鉴权，不做 owner 派生；裸仓库名等不合规值返回 400（Issue #1790）",
               "default": "",
               "title": "Repo"
             },
-            "description": "仓库过滤，格式 owner/repo（可带 gitcode:/github: 前缀）；裸仓库名等不合规值返回 400（Issue #1790）"
+            "description": "仓库过滤，取值 owner/repo（$REPO_FULL_NAME 为无 provider 前缀形式；另接受可选 gitcode:/github: 前缀）；无独立 `--owner`——owner 已含在 repo 全名中，列表按 repo 过滤、按调用方身份鉴权，不做 owner 派生；裸仓库名等不合规值返回 400（Issue #1790）"
           },
           {
             "name": "scope",
@@ -13141,9 +13448,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "按技能归属维度过滤：official=官方技能 / repo=仓库技能 / user=个人技能 / all=全部维度（官方+个人+所有仓库）；缺省不传 = 返回全部（兼容旧逻辑）",
               "default": "",
               "title": "Scope"
-            }
+            },
+            "description": "按技能归属维度过滤：official=官方技能 / repo=仓库技能 / user=个人技能 / all=全部维度（官方+个人+所有仓库）；缺省不传 = 返回全部（兼容旧逻辑）"
           },
           {
             "name": "agent_type",
@@ -13151,9 +13460,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "按 agent_type 过滤：vod / issue / coding / qa / sre / chat",
               "default": "",
               "title": "Agent Type"
-            }
+            },
+            "description": "按 agent_type 过滤：vod / issue / coding / qa / sre / chat"
           },
           {
             "name": "category_id",
@@ -13161,9 +13472,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "按分类 ID 过滤（Issue #179 一级分类），0 = 不过滤",
               "default": 0,
               "title": "Category Id"
-            }
+            },
+            "description": "按分类 ID 过滤（Issue #179 一级分类），0 = 不过滤"
           },
           {
             "name": "cat_l1_id",
@@ -13171,9 +13484,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "按一级分类 ID 过滤（统一分类树），0 = 不过滤",
               "default": 0,
               "title": "Cat L1 Id"
-            }
+            },
+            "description": "按一级分类 ID 过滤（统一分类树），0 = 不过滤"
           },
           {
             "name": "cat_l2_id",
@@ -13181,9 +13496,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "按二级分类 ID 过滤（统一分类树，须与一级配套），0 = 不过滤",
               "default": 0,
               "title": "Cat L2 Id"
-            }
+            },
+            "description": "按二级分类 ID 过滤（统一分类树，须与一级配套），0 = 不过滤"
           },
           {
             "name": "q",
@@ -13191,9 +13508,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "搜索词，按 skill_name / display_name / description 模糊匹配；空 = 不过滤",
               "default": "",
               "title": "Q"
-            }
+            },
+            "description": "搜索词，按 skill_name / display_name / description 模糊匹配；空 = 不过滤"
           },
           {
             "name": "sort",
@@ -13201,9 +13520,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "排序：latest=按 updated_at 降序 / hot=按 like_count 降序；缺省 = agent_type, skill_name 字典序",
               "default": "",
               "title": "Sort"
-            }
+            },
+            "description": "排序：latest=按 updated_at 降序 / hot=按 like_count 降序；缺省 = agent_type, skill_name 字典序"
           },
           {
             "name": "page",
@@ -13211,9 +13532,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "页码（从 1 起）；page_size>0 时生效",
               "default": 1,
               "title": "Page"
-            }
+            },
+            "description": "页码（从 1 起）；page_size>0 时生效"
           },
           {
             "name": "page_size",
@@ -13221,9 +13544,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "每页条数；0 = 不分页返回全部（兼容旧逻辑）",
               "default": 0,
               "title": "Page Size"
-            }
+            },
+            "description": "每页条数；0 = 不分页返回全部（兼容旧逻辑）"
           }
         ],
         "responses": {
@@ -13628,8 +13953,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字，按 id 精确查询，同名多 scope 记录无歧义）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字，按 id 精确查询，同名多 scope 记录无歧义）"
           },
           {
             "name": "repo",
@@ -13637,9 +13964,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能仅按「声明的 repo_key 与技能归属仓库相等」匹配（只做归属相等校验，不校验调用方成员/上传者身份；成员/上传者授权口径见 skills_detail，Issue #3924）；缺省时 repo 级技能对全部可见集返回",
               "default": "",
               "title": "Repo"
-            }
+            },
+            "description": "可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能仅按「声明的 repo_key 与技能归属仓库相等」匹配（只做归属相等校验，不校验调用方成员/上传者身份；成员/上传者授权口径见 skills_detail，Issue #3924）；缺省时 repo 级技能对全部可见集返回"
           }
         ],
         "responses": {
@@ -13682,7 +14011,7 @@
           "skills"
         ],
         "summary": "Skill detail (incl. SKILL.md)",
-        "description": "Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller.",
+        "description": "Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller. Issue #4018: skills_list items carry access/readable flags computed by this same predicate — a list item readable=true reads 200 here, readable=false reads 403 with guidance.",
         "operationId": "skills_detail",
         "parameters": [
           {
@@ -13691,8 +14020,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "技能 id 或技能名（Issue #630）：纯数字按 id 精确查询；非数字按 skill_name 解析（本人 user 技能 > 可见 repo 技能 > official），未知名称返回 404 而非 422",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id 或技能名（Issue #630）：纯数字按 id 精确查询；非数字按 skill_name 解析（本人 user 技能 > 可见 repo 技能 > official），未知名称返回 404 而非 422"
           },
           {
             "name": "repo",
@@ -13700,9 +14031,11 @@
             "required": false,
             "schema": {
               "type": "string",
+              "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式；另接受可选 gitcode:/github: 前缀）——repo 级技能读授权判定用（Issue #3924）；缺省不改变既有判定",
               "default": "",
               "title": "Repo"
-            }
+            },
+            "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式；另接受可选 gitcode:/github: 前缀）——repo 级技能读授权判定用（Issue #3924）；缺省不改变既有判定"
           }
         ],
         "responses": {
@@ -13816,7 +14149,7 @@
           "skills"
         ],
         "summary": "Skill version history",
-        "description": "Returns the skill version history (latest first) for the detail page.",
+        "description": "Returns the skill version history (latest first) for the detail page. Access matches skills_detail (Issue #3924/#4018 shared predicate).",
         "operationId": "skills_versions",
         "parameters": [
           {
@@ -13825,8 +14158,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           }
         ],
         "responses": {
@@ -13869,7 +14204,7 @@
           "skills"
         ],
         "summary": "Skill package file tree",
-        "description": "Returns the skill package file list with sizes for the detail page resources tab.",
+        "description": "Returns the skill package file list with sizes for the detail page resources tab. Issue #3924: optional repo param (owner/repo) supplies the repo context for read authorization, aligned with skills_detail; omitted keeps the existing behavior.",
         "operationId": "skills_files",
         "parameters": [
           {
@@ -13878,8 +14213,22 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式）——repo 级技能读授权判定用（Issue #3924），与 skills_detail 口径一致；缺省保持既有判定",
+              "default": "",
+              "title": "Repo"
+            },
+            "description": "可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式）——repo 级技能读授权判定用（Issue #3924），与 skills_detail 口径一致；缺省保持既有判定"
           }
         ],
         "responses": {
@@ -13931,8 +14280,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           }
         ],
         "responses": {
@@ -13984,8 +14335,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           },
           {
             "name": "page",
@@ -13993,9 +14346,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "页码（默认 1）",
               "default": 1,
               "title": "Page"
-            }
+            },
+            "description": "页码（默认 1）"
           },
           {
             "name": "page_size",
@@ -14003,9 +14358,11 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "description": "每页条数（默认 20，上限 50）",
               "default": 20,
               "title": "Page Size"
-            }
+            },
+            "description": "每页条数（默认 20，上限 50）"
           }
         ],
         "responses": {
@@ -14522,7 +14879,7 @@
           "skills"
         ],
         "summary": "List sub-skills of a skill package",
-        "description": "Lists a skill package's sub-skills from the references/ directory.",
+        "description": "Lists a skill package's sub-skills from the references/ directory. Access matches skills_detail: official public, user=owner, repo=readable by caller (Issue #4018: sub list shares the detail-family read predicate).",
         "operationId": "skills_sub_list",
         "parameters": [
           {
@@ -14531,8 +14888,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           }
         ],
         "responses": {
@@ -14575,7 +14934,7 @@
           "skills"
         ],
         "summary": "Read sub-skill SKILL.md",
-        "description": "Reads a sub-skill's SKILL.md content.",
+        "description": "Reads a sub-skill's SKILL.md content. Access matches skills_detail: official public, user=owner, repo=readable by caller (Issue #4018: shares the detail-family read predicate).",
         "operationId": "skills_sub_get",
         "parameters": [
           {
@@ -14584,8 +14943,10 @@
             "required": true,
             "schema": {
               "type": "integer",
+              "description": "技能 id（数字）",
               "title": "Skill Id"
-            }
+            },
+            "description": "技能 id（数字）"
           },
           {
             "name": "sub_name",
@@ -14593,8 +14954,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "子技能名（references/ 下的目录名）",
               "title": "Sub Name"
-            }
+            },
+            "description": "子技能名（references/ 下的目录名）"
           }
         ],
         "responses": {
@@ -17168,6 +17531,88 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/scenes/{scene_id}/nodes/{node_id}/skill": {
+      "patch": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Set one scene node's skill",
+        "description": "Replaces the skill bound to a single node and leaves every other node untouched. Validates the skill exists/is active, that a repo-scoped scene does not reference a user-scoped skill, then reads the scene back and returns the node. Use this instead of re-submitting the whole scene for a one-skill change.",
+        "operationId": "scenes_node_skill_set",
+        "parameters": [
+          {
+            "name": "scene_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scene Id"
+            }
+          },
+          {
+            "name": "node_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Node Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneNodeSkillBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/scenes/{scene_id}/advanced-options": {
       "get": {
         "tags": [
@@ -17999,7 +18444,7 @@
           "issues"
         ],
         "summary": "Update issue status",
-        "description": "Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.",
+        "description": "Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled/failed flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.",
         "operationId": "issues_status",
         "parameters": [
           {
@@ -18230,8 +18675,8 @@
         "tags": [
           "issues"
         ],
-        "summary": "Resume cancelled issue",
-        "description": "Resumes a cancelled requirement from its pre-cancel stage.",
+        "summary": "Resume cancelled or failed issue",
+        "description": "Resumes a cancelled or failed requirement from its last completed stage.",
         "operationId": "issues_resume",
         "parameters": [
           {
@@ -19175,7 +19620,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|)?$",
+              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)?$",
               "default": "",
               "title": "Status"
             }
@@ -19379,7 +19824,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|)$",
+              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)$",
               "default": "",
               "title": "Status"
             }
@@ -21321,6 +21766,59 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/runs/{run_id}": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Run status by run_id (read-only)",
+        "description": "Read-only reverse lookup: run_id -> task / takeover session / events / commits / pull requests / artifacts. Repo-scoped: session token must match the run's repo; JWT/API key must manage the repo (403 otherwise; unknown run_id -> 404 run_not_found).",
+        "operationId": "runs_status",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/api/takeover/sessions": {
@@ -30348,6 +30846,18 @@
             "title": "Source Event Seq",
             "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。",
             "default": 0
+          },
+          "allow_queue": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Queue",
+            "description": "Issue #4360：允许本地绑定引擎接管当前 stage 的 queued 节点。开启后，场景节点 engine_runtime_ids 命中本机时派发前 hold 形成接管窗口；默认关闭，未显式请求行为与现状一致。也可放 payload.allow_queue。三态：未传→环境变量；显式 false→禁用（覆盖 env=1）；显式 true→启用。"
           }
         },
         "type": "object",
@@ -32081,6 +32591,11 @@
             "type": "array",
             "title": "Linked Repos",
             "default": []
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "default": ""
           }
         },
         "type": "object",
@@ -32786,6 +33301,17 @@
             "type": "string",
             "title": "Issue Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -33377,20 +33903,18 @@
           "labels": {
             "anyOf": [
               {
-                "type": "string"
-              },
-              {
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
+              },
+              {
+                "type": "null"
               }
             ],
             "title": "Issue labels",
-            "description": "Comma-separated label string or label array. GitHub channel forwards an array; GitCode channel forwards a comma-separated string.",
-            "default": "",
+            "description": "Label array of strings (e.g. [\"bug\",\"P1\"]); the only accepted update form. Non-array input (including a comma-separated string like \"bug,P1\") is rejected with 422 before any upstream write (Issue #4323). No update: the field omitted, or null/\"\" (both normalized to null), or an empty array []; labels cannot be cleared through this field — [] is a no-op, not a wipe. GitHub channel forwards the array; GitCode channel joins it into a comma-separated string.",
             "examples": [
-              "bug,P1",
               [
                 "bug",
                 "P1"
@@ -34107,9 +34631,12 @@
           },
           "allow_cross_issue": {
             "type": "boolean",
-            "default": false,
             "title": "Allow cross-issue write",
-            "description": "Allow dispatch writes across issues (guard)."
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           },
           "test_evidence": {
             "anyOf": [
@@ -34577,6 +35104,17 @@
             "type": "string",
             "title": "Issue Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -34646,6 +35184,11 @@
             "type": "integer",
             "title": "Expected Event Seq",
             "default": 0
+          },
+          "allow_queue": {
+            "type": "boolean",
+            "title": "Allow Queue",
+            "default": false
           }
         },
         "type": "object",
@@ -34673,6 +35216,11 @@
             "type": "integer",
             "title": "Expected Event Seq",
             "default": 0
+          },
+          "allow_queue": {
+            "type": "boolean",
+            "title": "Allow Queue",
+            "default": false
           },
           "runtime_id": {
             "type": "integer",
@@ -35104,6 +35652,12 @@
             "type": "object",
             "title": "Engine Priorities",
             "default": {}
+          },
+          "artifacts": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Artifacts",
+            "default": {}
           }
         },
         "type": "object",
@@ -35111,6 +35665,30 @@
           "id"
         ],
         "title": "SceneNodeInput"
+      },
+      "SceneNodeSkillBody": {
+        "properties": {
+          "skill_id": {
+            "type": "integer",
+            "title": "Skill Id"
+          },
+          "skill": {
+            "type": "string",
+            "title": "Skill",
+            "default": ""
+          },
+          "strict": {
+            "type": "boolean",
+            "title": "Strict",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "skill_id"
+        ],
+        "title": "SceneNodeSkillBody",
+        "description": "节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"
       },
       "SceneRecommendConfigBody": {
         "properties": {
@@ -35144,6 +35722,18 @@
         },
         "type": "object",
         "title": "SceneTagsBody"
+      },
+      "SetDefaultSceneBody": {
+        "properties": {
+          "scene_id": {
+            "type": "string",
+            "title": "Scene Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SetDefaultSceneBody",
+        "description": "scene_id 为空串 = 清空默认场景（回到智能推荐）。"
       },
       "SetPasswordBody": {
         "properties": {
@@ -35403,6 +35993,11 @@
           "session_id": {
             "type": "string",
             "title": "Session Id",
+            "default": ""
+          },
+          "client_version": {
+            "type": "string",
+            "title": "Client Version",
             "default": ""
           }
         },
@@ -36647,6 +37242,17 @@
             "type": "string",
             "title": "Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -36824,14 +37430,18 @@
   },
   "x-changelog": {
     "version": "2.3.0a1",
-    "added": [],
+    "added": [
+      "/api/repos/{owner}/{repo}/default-scene",
+      "/api/runs/{run_id}",
+      "/api/scenes/{scene_id}/nodes/{node_id}/skill"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 408,
+  "x-endpoint-count": 411,
   "x-groups": [
     "a2a",
     "agents",
@@ -36857,6 +37467,7 @@
     "plugins",
     "project",
     "repos",
+    "runs",
     "runtime",
     "sandbox",
     "scenes",
@@ -36867,8 +37478,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "1cf54729d",
-  "x-generated-at": "2026-11-26T10:39:18.902419+00:00",
-  "change_reason": "add organization repository analysis branch selection fields and branch update endpoint",
-  "updated_at": "2026-11-26T10:39:18.905615+00:00"
+  "x-source-commit": "5c37788da",
+  "x-generated-at": "2026-11-26T16:09:34.881276+00:00",
+  "change_reason": "PR2372 13-fix payload: add issues comments get + repos default-scene + scenes node-skill-set endpoints; weekly-13 c4a75008a added runs_status (baseline drift fix)",
+  "updated_at": "2026-11-26T16:09:34.886256+00:00"
 }

@@ -19246,7 +19246,7 @@
           "issues"
         ],
         "summary": "Agent decides review passed",
-        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律拒绝（需求完成只能由人工 confirm-done；tk_ 400、接管 token 403）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。凭证：tk_（devops agent）或 tko_（接管会话，Issue #4359：仅自己那条仍 active 的会话、仅本仓库+本 issue、仅 pass/reject），仓库作用域匹配。",
+        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
         "operationId": "issues_review-pass",
         "parameters": [
           {
@@ -19309,7 +19309,7 @@
           "issues"
         ],
         "summary": "Agent decides review rejected",
-        "description": "Agent 判定用户未通过审核：仅 pending_review → processing（打回）或 awaiting_input（转澄清）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review）。noop 排查：`grape issues detail --json-out` 查看 issue_task_status。凭证：tk_（devops agent）或 tko_（接管会话，Issue #4359：仅自己那条仍 active 的会话、仅本仓库+本 issue、仅 pass/reject），仓库作用域匹配。",
+        "description": "Agent 判定用户未通过审核：仅 pending_review → processing（打回）或 awaiting_input（转澄清）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review）。noop 排查：`grape issues detail --json-out` 查看 issue_task_status。Session-only (tk_)，repo 匹配，devops agent。",
         "operationId": "issues_review-reject",
         "parameters": [
           {
@@ -20082,7 +20082,7 @@
           "issues"
         ],
         "summary": "Issue detail (stage+events+pipeline)",
-        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments. Issue #4092: top-level `state`/`labels` come from the same git-repo source as `git-repo issues get` (upstream values, no re-normalization) so one call is enough to check status/labels; they degrade to `state=\"\"`/`labels=[]` when the VCS channel is unavailable (keys always present). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).",
+        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).",
         "operationId": "issues_detail",
         "parameters": [
           {
@@ -37430,11 +37430,7 @@
   },
   "x-changelog": {
     "version": "2.3.0a1",
-    "added": [
-      "/api/repos/{owner}/{repo}/default-scene",
-      "/api/runs/{run_id}",
-      "/api/scenes/{scene_id}/nodes/{node_id}/skill"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -37478,6 +37474,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "8b2d4fdd3",
-  "x-generated-at": "2026-11-26T15:34:13.469890+00:00"
+  "x-source-commit": "5c37788da",
+  "x-generated-at": "2026-11-26T16:10:03.392732+00:00"
 }

@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.0a1",
-  "endpoint_count": 408,
-  "min_endpoint_count": 367,
+  "endpoint_count": 411,
+  "min_endpoint_count": 369,
   "groups": [
     "a2a",
     "agents",
@@ -27,6 +27,7 @@
     "plugins",
     "project",
     "repos",
+    "runs",
     "runtime",
     "sandbox",
     "scenes",
@@ -37,6 +38,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "add organization repository analysis branch selection fields and branch update endpoint",
-  "source_commit": "1cf54729d"
+  "change_reason": "PR2372 13-fix payload: add issues comments get + repos default-scene + scenes node-skill-set endpoints; weekly-13 c4a75008a added runs_status (baseline drift fix)",
+  "source_commit": "5c37788da"
 }
