@@ -1210,6 +1210,28 @@ def _check_whitelist(provider: str, external_login: str) -> bool:
     return is_user_allowed(provider, external_login)
 
 
+def _oauth_auto_create_allowed(provider: str, external_login: str,
+                               oauth_email: str, email_verified: bool) -> bool:
+    """OAuth 首次自动建号是否放行（#4468）。
+
+    白名单即审批：login_whitelist 启用且 `(provider, external_login)` 命中，说明运营
+    已明确批准此人进门，直接放行——否则审批通过但还没建号的人会卡在注册策略上报
+    `signup_closed`（白名单管"谁能进"，注册策略管"能不能自助注册"，语义不同）。
+    未命中才回落原注册策略 `check_oauth_signup_allowed`；白名单查询异常不改变原语义
+    （继续走注册策略，由它 fail-closed）。
+    """
+    if external_login:
+        try:
+            from src.kernel.config import is_user_allowed, _is_login_whitelist_enabled
+            if _is_login_whitelist_enabled() and is_user_allowed(provider, external_login):
+                log.info(f"OAuth auto-create allowed by login whitelist: provider={provider}")
+                return True
+        except Exception as e:
+            log.warning(f"OAuth auto-create whitelist check failed: provider={provider}: {e}")
+    from src.domains.mgmt.auth import signup_policy as _signup_policy
+    return _signup_policy.check_oauth_signup_allowed(oauth_email, bool(email_verified))
+
+
 def _bind_whitelist_allows(provider: str, external_id: str, external_login: str,
                            binding_user_id) -> bool:
     """绑定侧白名单闸的放行判定（Issue #4254 收口）。
@@ -1978,9 +2000,11 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
     # P3-6（Issue #3054 QA）：自动建号是注册行为，必须与 /register 同受注册策略约束。
     # 原实现只对「邮箱已注册 → 二选一页」两分支做了 check_signup_allowed，
     # 自动建号这条主路径直接 create_grape_account_oauth → 关注册/域白名单形同虚设。
-    from src.domains.mgmt.auth import signup_policy as _signup_policy
 
-    if not _signup_policy.check_oauth_signup_allowed(oauth_email, bool(oauth_email_verified)):
+    # 白名单即审批（#4468）：命中 login_whitelist 直接放行建号，未命中才走注册策略。
+    if not _oauth_auto_create_allowed(
+        provider, external_login, oauth_email, bool(oauth_email_verified)
+    ):
         log.warning(f"OAuth auto-create blocked by signup policy: provider={provider}")
         return _oauth_error_redirect(request, "signup_closed", popup=popup)
     account = create_grape_account_oauth(
