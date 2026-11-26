@@ -34128,14 +34128,20 @@
             "title": "Prune Source Branch",
             "default": false
           },
-          "allow_cross_issue": {
-            "type": "boolean",
-            "title": "Allow cross-issue write",
-            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
-            "default": false,
-            "examples": [
-              true
-            ]
+          "test_evidence": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test Evidence"
           }
         },
         "type": "object",
@@ -36910,6 +36916,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "5c5364494",
-  "x-generated-at": "2026-11-26T11:54:58.166273+00:00"
+  "x-source-commit": "3ea889617",
+  "x-generated-at": "2026-11-26T11:04:27.561294+00:00"
 }
