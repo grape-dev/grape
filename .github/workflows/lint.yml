@@ -386,7 +386,9 @@ jobs:
         run: npm run build
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
         run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
-      - name: Baseline regression tests (issue #4338)
+      - name: "Baseline regression tests (issue #4338)"
+        # 名称里的裸 `#` 前有空格，YAML 会把其后当注释 → CI 面板显示名截断成
+        # 「…(issue」、单号丢失；整串加引号（与 base 的 #3878 step 同口径）。
         run: |
           python -m pytest -q tests/api/test_issue_4338_browser_baseline.py
           node tests/js/test_issue_4338_browser_check.js
