@@ -36,6 +36,30 @@ LEASE_SWEEP_INTERVAL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_INTERVAL",
 # 单轮处理上限：积压时避免一次性扫全表占住 Event 进程。
 LEASE_SWEEP_BATCH = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_BATCH", "50"))
 
+
+# A13 观测接入（Issue #4361 架构守护）：sweeper 回收结果计数。注册失败降级 None，
+# 不阻断扫描路径；模式对齐 stale_uid.py（同层唯一注册点，tests 直接 import 本模块）。
+_takeover_lease_sweep_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    from prometheus_client import Counter as _PC
+    from src.domains.insight import public as _obs_public
+    _takeover_lease_sweep_total = _PC(
+        "grape_runtime_takeover_lease_sweep_total",
+        "takeover lease sweeper outcomes (claimed / empty / failed)",
+        ["outcome"], registry=_obs_public.prometheus_registry())
+except Exception as _e:  # noqa: BLE001
+    _takeover_lease_sweep_total = None
+    log.warning(f"takeover lease sweep counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def _metrics_inc(outcome: str) -> None:
+    """结果计数（labels: claimed / empty / scan_failed）；计数器不可用时静默。"""
+    try:
+        if _takeover_lease_sweep_total is not None:
+            _takeover_lease_sweep_total.labels(outcome=outcome).inc()
+    except Exception:  # noqa: BLE001 - 观测失败不影响回收主路径
+        pass
+
 _REASON = "takeover lease expired (no heartbeat within lease window)"
 
 # 系统身份：内部通道用它绕过「用户级」归属校验（api_key 作用域已限定；审计 actor 可读）。
@@ -102,7 +126,9 @@ def _claim_expired(now: int) -> list[dict]:
             _commit()
     except Exception as e:  # noqa: BLE001 - 扫描失败下轮重试
         log.warning(f"takeover-lease sweeper: scan failed: {e}")
+        _metrics_inc("scan_failed")
         return []
+    _metrics_inc("claimed" if claimed else "empty")
     return claimed
 
 
