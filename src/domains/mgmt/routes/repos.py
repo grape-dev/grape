@@ -14,7 +14,6 @@ from src.domains.mgmt.user.repo_manager import (
 )
 from src.api.deps import get_current_user_or_api_key, get_bot_token, get_user_token, get_user_token_with_refresh, get_user_token_for, get_user_github_token_with_refresh, require_no_session_token, require_org_member
 from src.api.oauth_token import with_oauth_token
-from src.api.org_context import resolve_org_context
 from src.domains.mgmt.auth.audit import log_audit
 from src.domains.mgmt.user.org_db import transfer_managed_repo_to_org
 from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username, repo_has_bot_credential, resolve_managed_repo_key
@@ -1936,13 +1935,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     不传时自动选择（向后兼容）。
     """
     from src.kernel.repo_key import to_repo_key
-    # 解析当前组织上下文：优先从 user dict（require_org_member 注入），其次从 request header
+    # 只认显式传入的 user.org_id（组织 provisioning 使用）；
+    # 仓库大厅请求头里的 X-Org-ID 只是浏览上下文，不能把新托管仓库自动归到当前组织。
     _org_id = user.get("org_id", "") if isinstance(user, dict) else ""
-    if not _org_id and request:
-        try:
-            _org_id = resolve_org_context(request, user["id"])
-        except Exception:
-            _org_id = ""
     # ===== provider 判定：仓库来源优先于登录平台（host-repo-provider-routing-fix-design.md）=====
     if not provider:
         provider = _provider_from_hint(body.full_name)

@@ -1612,7 +1612,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
             # R14.12: 同时查出 webhook_secret / bot_gitcode_token / bot_github_token，
             # 调用方传空串时保留已有值（防止 B→A 升级后二次调用覆盖 bot token / webhook 密钥）。
             c.execute(
-                "SELECT host_user_id, webhook_secret, bot_gitcode_token, bot_github_token "
+                "SELECT host_user_id, webhook_secret, bot_gitcode_token, bot_github_token, "
+                "COALESCE(org_id, '') "
                 "FROM managed_repos WHERE repo_key=?", (repo_key,))
             existing = c.fetchone()
             if existing:
@@ -1631,6 +1632,8 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                     _final_host = _existing_host
                 # R14.12: webhook_secret 空串时保留已有值（防覆盖路径 B 密钥）
                 _final_secret = webhook_secret if webhook_secret else (existing[1] or "")
+                # 仓库大厅重新托管不能清掉已有组织归属；只有显式传 org_id 才变更。
+                _final_org = org_id if org_id else str(existing[4] or "")
                 # S82：凭据列冻结——UPDATE 不再写 managed_repos 凭据列
                 # （凭据唯一权威=grape_t_repo_credentials，存量值已 backfill 迁入）
                 # D44/S64：动态列——未传的 extra 列保留已有值（与基线列保留语义一致）
@@ -1654,14 +1657,15 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                         "bot_username=?, org_id=?, host_user_id=?, webhook_secret=?"
                         f"{', ' + ', '.join(_extra_cols_sql) if _extra_cols_sql else ''} WHERE repo_key=?",
                         (repo_owner, repo_name, full_name, webhook_id, dev_scene or "",
-                         bot_username, org_id, _final_host, _final_secret, *_extra_vals, repo_key))
+                         bot_username, _final_org, _final_host, _final_secret,
+                         *_extra_vals, repo_key))
                 except Exception:
                     # 列不存在时降级（兼容未迁移的库）
                     c.execute(
                         "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
                         "bot_username=?, org_id=? WHERE repo_key=?",
                         (repo_owner, repo_name, full_name, webhook_id, dev_scene or "",
-                         bot_username, org_id, repo_key))
+                         bot_username, _final_org, repo_key))
             else:
                 # 无记录——INSERT（S82：凭据列冻结，写 ''，凭据唯一权威=grape_t_repo_credentials）
                 try:
