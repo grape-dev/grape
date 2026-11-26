@@ -735,7 +735,8 @@ class VcsApiClient:
     # === Issue 查重（D36/S56 端口方法）===
 
     def find_open_issue_by_title(self, title: str, max_pages: int = 1000,
-                                timeout: int = 30) -> "int | None":
+                                 timeout: int = 30,
+                                 exclude_number=None) -> "int | None":
         """按标题查找同名 open Issue，返回其 number（无则 None）。
 
         D36/S56：策略归适配器内部——github 走 Search API 精确匹配
@@ -743,19 +744,28 @@ class VcsApiClient:
         分页遍历（while 靠末页不足 50 条终止，#344 取消页上限语义）。
         传输 error（含 token 失效 401）抛 RuntimeError——不静默放行
         重复建单（#343 契约）。调用方零平台分支（端口-适配器形态）。
+
+        Issue #4450：`exclude_number` 为建单降级后的后台补查重钩子——
+        查找「同名 open Issue 中 number != exclude_number 的那一单」。
+        该模式下跳过标题缓存读、命中过滤 exclude 号且不回写缓存
+        （新建单已污染缓存/台账，正常查重路径会先命中新建单）。
         """
         try:
-            return self._find_open_issue_impl(title, max_pages, timeout)
+            return self._find_open_issue_impl(title, max_pages, timeout,
+                                               exclude_number=exclude_number)
         except RuntimeError:
             raise
         except Exception as e:
             raise RuntimeError(f"幂等查重失败（token 可能失效）: {e}")
 
-    def _find_open_issue_impl(self, title: str, max_pages: int, timeout: int = 30) -> "int | None":
+    def _find_open_issue_impl(self, title: str, max_pages: int, timeout: int = 30,
+                              exclude_number=None) -> "int | None":
         import urllib.parse as _up
         # D36/S56：策略按卡能力位分派（issue_search），不比平台名——
         # 有搜索端点的平台走精确匹配，无则分页遍历（第 5 平台配卡即得）
         _card = self._platform_card()
+        # Issue #4450：补查重模式跳过标题缓存（缓存已被新建单写入遮蔽）
+        _use_cache = exclude_number is None
         if _card is not None and _card.issue_search:
             # 搜索端点策略：Search API 精确匹配（in:title + repo scope，#344 语义）
             _q = _up.quote(f'{title} in:title repo:{self.owner}/{self.repo} is:issue is:open')
@@ -770,13 +780,17 @@ class VcsApiClient:
             for it in (data.get("items") or []):
                 if isinstance(it, dict) and str(it.get("title") or "").strip() == title.strip():
                     n = it.get("number")
-                    if n:
-                        return _native_issue_number(n)
+                    if not n:
+                        continue
+                    # Issue #4450：补查重模式过滤掉本次新建的单
+                    if exclude_number is not None and str(_native_issue_number(n)) == str(exclude_number):
+                        continue
+                    return _native_issue_number(n)
             return None
         # 非 github：分页遍历（形态兼容 {data:[]}/items/records 与 list）
         # Issue #3250：先查短 TTL 的仓库标题索引；命中/完整索引判无 → 不再翻页。
         _title = title.strip()
-        _cached = _open_title_get(self.provider, self.owner, self.repo)
+        _cached = _open_title_get(self.provider, self.owner, self.repo) if _use_cache else None
         if _cached is not None:
             if _title in _cached["titles"]:
                 return _cached["titles"][_title]
@@ -819,6 +833,10 @@ class VcsApiClient:
                     continue
                 _seen.setdefault(_t, _native_issue_number(n))
                 if _t == _title and _found is None:
+                    # Issue #4450：补查重模式过滤掉本次新建的单
+                    if (exclude_number is not None
+                            and str(_native_issue_number(n)) == str(exclude_number)):
+                        continue
                     _found = _native_issue_number(n)
                     break
             if _found is not None:
@@ -827,7 +845,10 @@ class VcsApiClient:
                 _complete = True
                 break
             page += 1
-        _open_title_put(self.provider, self.owner, self.repo, _seen, _complete)
+        # Issue #4450：补查重模式不回写缓存（_seen 已被 exclude 过滤，回写会
+        # 让正常查重路径漏记被过滤的那一单）
+        if _use_cache:
+            _open_title_put(self.provider, self.owner, self.repo, _seen, _complete)
         return _found  # type: ignore[return-value]
 
     def get_issue_state(self, issue_number: int) -> str:

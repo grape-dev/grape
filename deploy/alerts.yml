@@ -555,3 +555,20 @@ groups:
         annotations:
           summary: "OBS denied volume high op={{ $labels.op }} status={{ $labels.status }}"
           description: "More than 20 OBS {{ $labels.op }} calls failed with HTTP {{ $labels.status }} in 30 minutes — the slow-burn shape of the 2026-11-25 incident (50 skill write failures over 32 minutes). Verify AK/SK rotation, bucket policy and host NTP skew, then confirm with `obs_op_failed op=... status=... errorCode=... requestId=...` ERROR logs (requestId = OBS-side `x-obs-request-id`). See Issue #4413."
+
+      # Issue #4450：建单前置查重探针失败（code 枚举：401/403/429/4xx/5xx/nocode）。
+      # 语义：查重失败此前被折叠成 502 硬阻断建单且无告警（24h 4 次建单 502、
+      # 上游 GitCode 403 66 次）。#4450 后 401/403/429 已按语义码返回、
+      # nocode/5xx 降级建单（dedup_skipped），但**探针失败事实**仍全量计数：
+      # 403 高频 = 仓库凭据无权/非成员集中爆发；nocode/5xx 高频 = 上游不可用，
+      # 降级建单越多说明查重保障越弱（dedup_skipped 响应可对账）。
+      # 排查：日志 grep "dedup probe failed"（服务端保留上游原文），
+      # 按 code 分流——401/403 查仓库凭据，429 查上游限流，5xx/nocode 查上游健康。
+      - alert: GrapeIssueCreateDedupFailed
+        expr: sum by (code) (increase(grape_issue_create_dedup_failed_total[1h])) > 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Issue-create dedup probe failures (code={{ $labels.code }}) above 3/hour"
+          description: "More than 3 issue-create dedup probe failures per hour for code={{ $labels.code }} sustained for 5 minutes. code=401/403 means repo credentials are rejected or lack permission (check the repo Bot Token); code=429 means upstream rate limiting; code=5xx/nocode means upstream unavailability — creation is degraded with dedup_skipped=true and a background recheck runs. Check the app log for 'dedup probe failed' lines (upstream raw text is server-side only). See Issue #4450."

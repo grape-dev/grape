@@ -366,22 +366,32 @@ class TestCreateIssue:
         assert resp.json()["issue_number"] == 24
 
     def test_create_dedup_401_github_bot_token_message(self):
-        """GitHub 建单走仓库 bot token → 401 仍返回 502 提示检查「仓库 Bot Token 配置」，不带 reauth_required
-        （bot token 失效不需要用户重新授权 GitCode）。"""
+        """GitHub 建单走仓库 bot token → 查重 401 返回 401 + TOKEN_REJECTED_UPSTREAM，
+        提示检查「仓库 Bot Token 配置」、不带 reauth_required（bot token 失效不需要用户重新授权）。
+        Issue #4450：消息不再回吐上游原文（防泄露 #383/#395/#4169），并携带 trace_id。"""
         from unittest.mock import patch
         def _raise_401(*a, **k):
             raise RuntimeError("GitHub API GET ... failed (401): unauthorized")
-        with patch("src.domains.mgmt.user.db.get_github_token", return_value="gh_bot_tok"), \
-             patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request",
-                   return_value={"error": "HTTP 401"}):
+        # #3427 后建单凭据走单点解析器（resolve_credential_detailed），旧桩
+        # get_github_token 不再命中——按解析器 docstring 的「单一打桩目标」直接桩
+        # CredentialResolution(ok=True, source="rc") 模拟仓库 bot token 命中。
+        from src.domains.mgmt.auth.credential_resolver import CredentialResolution
+        with patch("src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
+                   return_value=CredentialResolution(ok=True, token="gh_bot_tok",
+                                                     source="rc", level="repo_bot")), \
+             patch("src.api.issues_center._find_open_issue_by_title", side_effect=_raise_401):
             resp = client.post("/api/issues/gh_owner/gh_repo",
                                json={"title": "t_gh", "description": "d",
                                      "repo_key": "github:gh_owner/gh_repo"},
                                headers=_headers)
-        assert resp.status_code == 502, resp.text
+        assert resp.status_code == 401, resp.text
         detail = resp.json()["detail"]
+        assert detail.get("error_code") == "TOKEN_REJECTED_UPSTREAM", detail
         assert "Bot Token" in detail["message"], detail
         assert "action" not in detail, detail
+        # Issue #4450：上游原文只落服务端日志，不进响应体；错误响应带 trace_id
+        assert "unauthorized" not in detail["message"].lower(), detail
+        assert detail.get("trace_id", "").startswith("tr_"), detail
 
 class TestListIssuesPaging:
     """Issue #542：/api/issues/{o}/{r} 真分页（page/per_page）与默认终态截断（recent_terminal）。

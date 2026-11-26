@@ -3369,15 +3369,19 @@ def _find_open_issue_by_title_ledger(owner: str, repo: str, title: str,
 
 
 def _find_open_issue_by_title_vcs(api_token: str, owner: str, repo: str, title: str,
-                                  provider: str = "gitcode",
-                                  max_pages: int = DEDUP_FALLBACK_MAX_PAGES,
-                                  timeout: int = DEDUP_UPSTREAM_TIMEOUT) -> int | None:
+                                   provider: str = "gitcode",
+                                   max_pages: int = DEDUP_FALLBACK_MAX_PAGES,
+                                   timeout: int = DEDUP_UPSTREAM_TIMEOUT,
+                                   exclude_number=None) -> int | None:
     """VCS 有界查重探针（平台库不可用时的降级路径，Issue #3349）。
 
     与存量全量翻页的差别：**不再翻到末页**——页数上限固定，单页显式超时，成本与
     open issue 总数解耦。策略本体仍在 VcsApiClient.find_open_issue_by_title
     （D36/S56 端口-适配器，GitHub 走 Search API 单请求精确匹配，其余平台按卡
     方言分页/状态取值），这里只承载 #3349 的有界参数。
+
+    Issue #4450：`exclude_number` 透传给适配器（降级建单后的后台补查重钩子），
+    用于查找「同名 open Issue 中 number != exclude_number 的另一单」。
 
     Raises:
         RuntimeError: 查重失败（凭据失效/网络不可达/上游异常）——保持 Issue #343
@@ -3387,7 +3391,8 @@ def _find_open_issue_by_title_vcs(api_token: str, owner: str, repo: str, title: 
     _rk = f"{provider}:{owner}/{repo}"   # 恒带前缀：client 按 provider 选卡/策略
     _client = create_client(_rk, api_token)
     return _client.find_open_issue_by_title(title, max_pages=max(1, int(max_pages)),
-                                            timeout=timeout)
+                                            timeout=timeout,
+                                            exclude_number=exclude_number)
 
 
 def _find_open_issue_by_title(api_token: str, owner: str, repo: str, title: str,
@@ -3417,6 +3422,268 @@ def _find_open_issue_by_title(api_token: str, owner: str, repo: str, title: str,
     return _find_open_issue_by_title_vcs(api_token, owner, repo, title,
                                           provider=provider, max_pages=max_pages,
                                           timeout=timeout)
+
+
+# ===== Issue #4450：建单前置查重失败的语义分流 / 降级 / 后台补查重 =====
+# 背景：查重异常只判 401，其余（403/429/超时/上游 5xx）一律折叠 502 并把上游
+# 原文回吐给调用方——GitCode 的「凭据无权/非成员」恰好用 403 表达，最常见的
+# 凭据失效永远进不了 401 分支；查重是读、建单是写，读失败即禁止写也无降级。
+# 以下 helpers 与 create_task_via_issue / create_standard_task 两处共用同一口径。
+
+# 429 响应头的重试提示（秒）：上游未给 Retry-After 时的兜底建议值
+DEDUP_RATE_LIMIT_RETRY_AFTER = 30
+
+
+def _dedup_upstream_status(exc: Exception) -> int:
+    """查重异常 → 上游 HTTP 状态码（无码返回 0）。
+
+    复用 token_error.extract_http_status_from_exc（`(NNN)` 括号形态，#343 契约，
+    api_client._dedup_error_text 保证错误文本携带该形态），再按 `HTTP NNN` 形态
+    兜底——对齐 `_vcs_error_map.upstream_status_code` 的双正则口径，但不直接
+    import mgmt 路由模块（runtime 域跨域走 mgmt.public 公共面，避免分层违规）。
+    """
+    from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+    _code = extract_http_status_from_exc(exc)
+    if _code:
+        return int(_code)
+    import re as _re
+    _m = _re.search(r"HTTP (\d{3})", str(exc))
+    return int(_m.group(1)) if _m else 0
+
+
+def _dedup_is_degradable(upstream_code: int) -> bool:
+    """无码（超时/网络）或上游 5xx → 可降级建单（Issue #4450 Spec-3）。
+
+    这些失败不指向「凭据/权限/参数」等确定性错误，重试也无解；查重是读、
+    建单是写，读路径抖动不应硬阻断写入口——降级建单（dedup_skipped=true）
+    + 后台补查重兜底重复风险。
+    """
+    return upstream_code == 0 or 500 <= upstream_code < 600
+
+
+def _dedup_skip_reason_for(upstream_code: int) -> str:
+    """降级原因（响应 dedup_skip_reason 字段 + 日志）：upstream_unavailable / upstream_5xx。"""
+    return "upstream_5xx" if 500 <= int(upstream_code or 0) < 600 else "upstream_unavailable"
+
+
+# Issue #4450：查重失败的确定性错误（非降级类）→ 语义化 HTTPException 的单点构造，
+# 主分流分支与退避重试失败共用同一口径（防两处 detail 漂移）。
+def _dedup_hard_error_for(upstream_code: int, *, using_user_token: bool,
+                          trace_id: str, idempotency_key: str) -> HTTPException:
+    """401/403/429/404/其它 4xx → 对应语义错误；调用方 `raise` 即可。
+
+    用户 token 401 在此不走刷新链（本 helper 只服务「退避重试后仍失败」的兜底——
+    已失败两次，直接给重新登录引导），首次用户 401 的刷新重试在主分支内联维护。
+    """
+    from src.domains.runtime.vcs.token_error import (BOT_TOKEN_INVALID_MSG,
+                                                     GITCODE_USER_TOKEN_INVALID_MSG)
+    if upstream_code == 401:
+        if using_user_token:
+            return HTTPException(status_code=401, detail={
+                "code": 401,
+                "message": f"查重失败，{GITCODE_USER_TOKEN_INVALID_MSG}",
+                "action": "reauth_required",
+                "idempotency_key": idempotency_key,
+            })
+        return HTTPException(status_code=401, detail={
+            "code": 401,
+            "error_code": "TOKEN_REJECTED_UPSTREAM",
+            "message": f"查重失败，{BOT_TOKEN_INVALID_MSG}",
+            "trace_id": trace_id,
+            "idempotency_key": idempotency_key})
+    if upstream_code == 403:
+        return HTTPException(status_code=403, detail={
+            "code": 403,
+            "error_code": "TOKEN_PERMISSION_INSUFFICIENT",
+            "message": "查重失败：Token 权限不足或非成员（上游 403），"
+                       "请检查仓库凭据权限或改用有权限的 Token 后重试",
+            "trace_id": trace_id,
+            "idempotency_key": idempotency_key})
+    if upstream_code == 429:
+        return HTTPException(
+            status_code=429,
+            detail={"code": 429,
+                    "error_code": "UPSTREAM_RATE_LIMITED",
+                    "message": "查重失败：上游限流（429），请稍后重试",
+                    "retryable": True,
+                    "trace_id": trace_id,
+                    "idempotency_key": idempotency_key},
+            headers={"Retry-After": str(DEDUP_RATE_LIMIT_RETRY_AFTER)})
+    if upstream_code == 404:
+        return HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": "查重失败：仓库不存在或无权访问（上游 404）",
+            "trace_id": trace_id,
+            "idempotency_key": idempotency_key})
+    # 其它 4xx：不猜归因，保留 502 网关语义，但不回吐上游原文（#4450 防泄露）
+    return HTTPException(status_code=502, detail={
+        "code": 502,
+        "message": f"查重失败：上游返回异常（HTTP {upstream_code}），请稍后重试",
+        "trace_id": trace_id,
+        "idempotency_key": idempotency_key})
+
+
+def _dedup_retry_backoff_sec() -> float:
+    """降级前的退避重试间隔（秒）；env DEDUP_RETRY_BACKOFF_SEC，非法/负数回退 1.0。
+
+    ≤0 表示关闭重试、探针失败即降级（上游已确认瘫了时省一次无谓等待）。
+    """
+    try:
+        _v = float(os.environ.get("DEDUP_RETRY_BACKOFF_SEC", "1.0"))
+    except (TypeError, ValueError):
+        return 1.0
+    return _v if _v > 0 else 0.0
+
+
+def _dedup_recheck_delay_sec() -> float:
+    """降级建单后的后台补查重延迟（秒）；env DEDUP_RECHECK_DELAY_SEC，缺省 30。
+
+    给上游恢复 + webhook 回流留窗口，避免补查重撞上同一波抖动。
+    """
+    try:
+        _v = float(os.environ.get("DEDUP_RECHECK_DELAY_SEC", "30"))
+    except (TypeError, ValueError):
+        return 30.0
+    return _v if _v >= 0 else 30.0
+
+
+def _observe_dedup_fail(upstream_code: int) -> str:
+    """建单查重失败计数（grape_issue_create_dedup_failed_total{code}，Issue #4450 Spec-4）。
+
+    收集器未安装（worker 包无 prometheus_client）/导入失败时 no-op，
+    不影响建单主流程；返回归一后的 code 标签供测试断言。
+    """
+    try:
+        from src.kernel.issue_create_metrics import observe_dedup_failed
+        return observe_dedup_failed(upstream_code)
+    except Exception:  # pragma: no cover - 指标是旁路，绝不阻断建单
+        return ""
+
+
+def _close_duplicate_issue_and_linkback(api_token: str, provider: str, owner: str,
+                                         repo: str, dup_num, orig_num,
+                                         title: str, trace_id: str = "") -> dict:
+    """补查重确认重复 → 自动关闭新建单并在其上回链原单（同步核心，线程卸载执行）。
+
+    关单与回链各自独立容错：关单失败时仍尝试回链（至少留痕指路），
+    两者结果都带回给调用方记日志。响应/评论文案不含上游原文与内部 URL。
+    """
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    _client = VcsApiClient(provider, api_token, owner, repo)
+    out = {"closed": False, "commented": False}
+    try:
+        _close = _client.close_issue(dup_num)
+        out["closed"] = bool(isinstance(_close, dict) and "error" not in _close)
+    except Exception as _e:
+        log.warning(f"dedup recheck: close duplicate issue #{dup_num} failed: {_e}")
+    try:
+        _body = (f"重复建单自动关闭：查重降级建单后的后台补查重确认，本单与已存在的 "
+                 f"Issue #{orig_num}（{title.strip()[:80]}）标题重复。"
+                 f"请前往原单 #{orig_num} 继续跟进，本单将被关闭。"
+                 + (f"（trace_id: {trace_id}）" if trace_id else ""))
+        _cm = _client.post_issue_comment(dup_num, _body)
+        out["commented"] = bool(isinstance(_cm, dict) and "error" not in _cm)
+    except Exception as _e:
+        log.warning(f"dedup recheck: linkback comment on #{dup_num} failed: {_e}")
+    return out
+
+
+def _post_create_dedup_recheck_once(api_token: str, provider: str, owner: str,
+                                     repo: str, title: str, created_num,
+                                     trace_id: str = "") -> dict:
+    """降级建单后的补查重（同步核心，调用方须卸载到工作线程执行，Issue #4450 Spec-3）。
+
+    探测「同名 open Issue 中 number != 本次新建号」的另一单（台账与标题缓存
+    都已被新建单污染/遮蔽，必须走 exclude VCS 探针）：
+    - 探测失败：status=recheck_failed（不重试，后续 webhook/人工建单重试兜底）；
+    - 未命中：status=no_duplicate（降级未引入重复，无动作）；
+    - 命中：status=duplicate_closed → 自动关单 + 回链原单。
+    """
+    try:
+        _other = _find_open_issue_by_title_vcs(api_token, owner, repo, title,
+                                               provider=provider,
+                                               exclude_number=created_num)
+    except RuntimeError as _e:
+        _code = _dedup_upstream_status(_e)
+        _observe_dedup_fail(_code)
+        log.warning(f"create_task: dedup recheck failed (repo={owner}/{repo}, "
+                    f"upstream_status={_code or 'nocode'}): {_e}")
+        return {"status": "recheck_failed", "created_number": created_num}
+    if _other is None:
+        log.info(f"create_task: dedup recheck found no duplicate (repo={owner}/{repo} "
+                 f"issue=#{created_num}) — degraded create stands")
+        return {"status": "no_duplicate", "created_number": created_num}
+    _act = _close_duplicate_issue_and_linkback(api_token, provider, owner, repo,
+                                               created_num, _other, title,
+                                               trace_id=trace_id)
+    log.warning(f"create_task: dedup recheck confirmed duplicate — auto-closed #{created_num} "
+                f"(linkback to #{_other}, closed={_act['closed']}, commented={_act['commented']}) "
+                f"repo={owner}/{repo}")
+    return {"status": "duplicate_closed", "created_number": created_num,
+            "original_number": _other, **_act}
+
+
+async def _post_create_dedup_recheck(api_token: str, provider: str, owner: str,
+                                      rname: str, title: str, created_num,
+                                      trace_id: str = "", delay: float | None = None) -> dict:
+    """async 路径补查重包装：延迟 → 线程卸载执行同步核心（#3349 卸载纪律）。"""
+    _delay = _dedup_recheck_delay_sec() if delay is None else float(delay)
+    if _delay > 0:
+        await asyncio.sleep(_delay)
+    return await asyncio.to_thread(
+        _post_create_dedup_recheck_once, api_token, provider, owner, rname,
+        title, created_num, trace_id)
+
+
+# 与 _knowledge_warm_tasks 同款任务集合：持有引用防 GC，完成即摘除
+_dedup_recheck_tasks: set = set()
+
+
+def _schedule_post_create_dedup_recheck(api_token: str, provider: str, owner: str,
+                                        rname: str, title: str, created_num,
+                                        trace_id: str = "") -> None:
+    """调度后台补查重（async 上下文，create_task_via_issue 降级建单后调用）。
+
+    调度失败（无事件循环等）只告警不抛——补查重是兜底保障，
+    不能反过来阻断已成功的建单响应。
+    """
+    try:
+        _t = asyncio.ensure_future(_post_create_dedup_recheck(
+            api_token, provider, owner, rname, title, created_num, trace_id=trace_id))
+        _dedup_recheck_tasks.add(_t)
+        _t.add_done_callback(_dedup_recheck_tasks.discard)
+    except Exception as _e:  # pragma: no cover - 调度兜底
+        log.warning(f"create_task: schedule dedup recheck failed (repo={owner}/{rname}): {_e}")
+
+
+def _post_create_dedup_recheck_sync(api_token: str, provider: str, owner: str,
+                                    rname: str, title: str, created_num,
+                                    trace_id: str = "", delay: float | None = None) -> dict:
+    """同步路径补查重包装（onboarding create_standard_task 等无事件循环上下文）。"""
+    import time as _time
+    _delay = _dedup_recheck_delay_sec() if delay is None else float(delay)
+    if _delay > 0:
+        _time.sleep(_delay)
+    return _post_create_dedup_recheck_once(api_token, provider, owner, rname,
+                                           title, created_num, trace_id)
+
+
+def _schedule_post_create_dedup_recheck_thread(api_token: str, provider: str, owner: str,
+                                               rname: str, title: str, created_num,
+                                               trace_id: str = "") -> None:
+    """调度后台补查重（同步上下文，守护线程；与 async 版同一核心/同一延迟口径）。"""
+    try:
+        import threading as _threading
+        _t = _threading.Thread(
+            target=_post_create_dedup_recheck_sync,
+            args=(api_token, provider, owner, rname, title, created_num),
+            kwargs={"trace_id": trace_id},
+            daemon=True,
+            name=f"dedup-recheck-{owner}-{rname}-{created_num}")
+        _t.start()
+    except Exception as _e:  # pragma: no cover - 调度兜底
+        log.warning(f"create_standard_task: schedule dedup recheck failed "
+                    f"(repo={owner}/{rname}): {_e}")
 
 
 def _gitcode_assignee_member_check(api_token: str, owner: str, repo: str, username: str) -> str:
@@ -3553,11 +3820,41 @@ def create_standard_task(repo_key: str, title: str, description: str,
     if not assignee:
         assignee = owner or ""
     # Issue #344: 查重失败时返回明确错误，不抛异常中断 onboarding 流程
+    # Issue #4450: 与 create_task_via_issue 同口径分流——401 才是 Bot Token 失效；
+    # 403 = Token 权限不足/非成员（不再误报「Bot Token 可能失效」）；429 = 上游限流；
+    # 无码/5xx = 上游不可用 → 降级建单（dedup_skipped）+ 后台补查重，不硬阻断。
+    _dedup_skipped = False
+    _dedup_skip_reason = ""
     try:
         issue_num = _find_open_issue_by_title(bot_token, owner, rname, title.strip(),
                                               provider=_provider)
     except RuntimeError as e:
-        return {"ok": False, "code": 502, "message": f"查重失败，Bot Token 可能失效: {str(e)[:200]}"}
+        _dedup_code = _dedup_upstream_status(e)
+        _observe_dedup_fail(_dedup_code)
+        # 防泄露（#383/#395/#4169）：上游原文只落服务端日志
+        log.warning(f"create_standard_task: dedup probe failed (repo={repo_key}, "
+                    f"upstream_status={_dedup_code or 'nocode'}): {e}")
+        from src.domains.runtime.vcs.token_error import is_auth_error_exc, BOT_TOKEN_INVALID_MSG
+        if is_auth_error_exc(e):
+            return {"ok": False, "code": 401, "message": f"查重失败，{BOT_TOKEN_INVALID_MSG}"}
+        if _dedup_code == 403:
+            return {"ok": False, "code": 403,
+                    "message": "查重失败：Token 权限不足或非成员（上游 403），"
+                               "请检查仓库 Bot Token 权限"}
+        if _dedup_code == 429:
+            return {"ok": False, "code": 429, "retryable": True,
+                    "message": "查重失败：上游限流（429），请稍后重试"}
+        if not _dedup_is_degradable(_dedup_code):
+            # 其它 4xx：不猜归因，保留 502 网关语义但不回吐上游原文
+            return {"ok": False, "code": 502,
+                    "message": f"查重失败：上游返回异常（HTTP {_dedup_code}），请稍后重试"}
+        # 无码/5xx → 降级建单：查重是读、建单是写，上游抖动不硬阻断 onboarding
+        _dedup_skipped = True
+        _dedup_skip_reason = _dedup_skip_reason_for(_dedup_code)
+        issue_num = None
+        log.warning(f"create_standard_task: dedup degraded (dedup_skipped=true, "
+                    f"reason={_dedup_skip_reason}) repo={repo_key} — proceed to create, "
+                    f"background recheck scheduled")
     created = False
     if issue_num is not None:
         # 已有同标题 open Issue → 直接建档（幂等：不再重复创建 Issue）
@@ -3592,14 +3889,24 @@ def create_standard_task(repo_key: str, title: str, description: str,
             remember_open_issue_title(_provider, owner, rname, title.strip(), issue_num)
         except Exception:
             pass
+    # Issue #4450：查重降级建单 → 后台补查重（确认重复 → 自动关单 + 回链原单）
+    if _dedup_skipped and created:
+        _schedule_post_create_dedup_recheck_thread(bot_token, _provider, owner, rname,
+                                                   title.strip(), issue_num)
     task_id = ensure_issue_task(repo_key, issue_num, title.strip(), description or "",
                                 assignee=assignee, event_type="onboarding")
     if not task_id:
         return {"ok": False, "code": 500, "message": "任务建档失败"}
     # task_id 语义 = 需求卡片 issue.id（issues_center P2：主字段 issue_id，兼容保留 task_id）
-    return {"ok": True, "issue_id": task_id, "task_id": task_id,
+    _out = {"ok": True, "issue_id": task_id, "task_id": task_id,
             "issue_number": issue_num, "created": created,
             "message": "任务已创建（Issue 已同步）" if created else "任务已创建（复用已有 Issue）"}
+    # Issue #4450：降级建单的返回标记（调用方/看板可对账「这单没查重」）
+    if _dedup_skipped:
+        _out["dedup_skipped"] = True
+        _out["dedup_skip_reason"] = _dedup_skip_reason
+        _out["message"] += "（查重降级：上游查重暂不可用，已建单并安排后台补查重；如确认重复将自动关单并回链原单）"
+    return _out
 
 def _refresh_user_gitcode_token(user: dict) -> str:
     """用户自己的 GitCode token 401 时主动刷新一次（带锁，防并发）。
@@ -3991,6 +4298,13 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     # Issue #3349: 建单幂等键（沿用查重键 owner/repo/title）——随 409/502/504 响应返回，
     # 调用方重试时可直接对账「上一发到底有没有建成」。
     _idempotency_key = f"{owner}/{rname}/{body.title.strip()}"
+    # Issue #649: 本次建单请求级 trace_id（错误响应附带，便于排查定位）
+    # Issue #4450: 生成点上移到查重之前——查重失败（401/403/429/502）的响应也要携带。
+    import uuid as _uuid
+    _trace_id = f"tr_{_uuid.uuid4().hex[:16]}"
+    # Issue #4450：查重降级标记（无码/5xx → 退避重试仍失败 → 降级建单 + 后台补查重）
+    _dedup_skipped = False
+    _dedup_skip_reason = ""
     # 1) 幂等：同 title open issue 已存在 → 提示用户任务已存在
     # Issue #343: 查重失败（token 失效）时给明确提示，不静默放行导致重复建单
     # Issue #3349: 查重（台账查询 + 可能的有界 VCS 探针）是同步 IO，必须离开事件循环，
@@ -4003,6 +4317,15 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             provider=_provider, timeout=DEDUP_UPSTREAM_TIMEOUT)
     except RuntimeError as _dedup_err:
         from src.domains.runtime.vcs.token_error import is_auth_error_exc, BOT_TOKEN_INVALID_MSG, GITCODE_USER_TOKEN_INVALID_MSG
+        # Issue #4450: 查重异常按上游状态码分流，不再折叠 502——GitCode 的
+        # 「凭据无权/非成员」用 403 表达（24h 66 次），此前永远进不了 401 分支；
+        # 429 = 上游限流；无码/5xx = 上游不可用 → 退避重试一次 → 仍失败降级建单。
+        _dedup_code = _dedup_upstream_status(_dedup_err)
+        # Spec-4：指标 issue_create_dedup_failed{code}（未安装收集器时 no-op）
+        _observe_dedup_fail(_dedup_code)
+        # 防泄露（#383/#395/#4169）：上游原文只落服务端日志，响应体只留短提示 + trace_id
+        log.warning(f"create_task: dedup probe failed (repo={repo_key}, "
+                    f"upstream_status={_dedup_code or 'nocode'}): {_dedup_err}")
         if is_auth_error_exc(_dedup_err) and _using_user_token:
             if _is_github:
                 # GitHub 用户凭据 401：按分层码返回 401（非 bot 502），
@@ -4038,14 +4361,67 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             # bot 来源 401（rc/global bot token 失效）→ bot-token 文案 + 分层码，
             # 不触发用户 token 刷新与 OAuth 跳转（Issue #3427 复审 Spec-1）。
             # 状态码与 credential_errors 映射对齐：TOKEN_REJECTED_UPSTREAM → 401。
+            # Issue #4450: 不再回吐上游原文（`: {str(_dedup_err)[:200]}` 删除），
+            # 原文已落上方 log.warning；补 trace_id 供排查。
             raise HTTPException(status_code=401, detail={"code": 401,
-                                                         "error_code": "TOKEN_REJECTED_UPSTREAM",
-                                                         "message": f"查重失败，{BOT_TOKEN_INVALID_MSG}: {str(_dedup_err)[:200]}",
-                                                         "idempotency_key": _idempotency_key})
+                                                          "error_code": "TOKEN_REJECTED_UPSTREAM",
+                                                          "message": f"查重失败，{BOT_TOKEN_INVALID_MSG}",
+                                                          "trace_id": _trace_id,
+                                                          "idempotency_key": _idempotency_key})
+        elif _dedup_code == 403:
+            # Issue #4450 Spec-1: 上游 403 = Token 权限不足/非成员（GitCode
+            # `Unauthorized access` 的凭据语义），不再折叠 502 误导调用方盲重试。
+            raise _dedup_hard_error_for(_dedup_code, using_user_token=_using_user_token,
+                                        trace_id=_trace_id, idempotency_key=_idempotency_key)
+        elif _dedup_code == 429:
+            # Issue #4450 Spec-1: 上游限流 → 429 + Retry-After（重试有解，
+            # 与 502「网关故障」语义区分，避免调用方立即盲重试放大限流）。
+            raise _dedup_hard_error_for(_dedup_code, using_user_token=_using_user_token,
+                                        trace_id=_trace_id, idempotency_key=_idempotency_key)
+        elif _dedup_is_degradable(_dedup_code):
+            # Issue #4450 Spec-3: 无码（超时/网络）或上游 5xx → 一次退避重试；
+            # 仍失败 → 降级建单（dedup_skipped=true）+ 后台补查重兜底——
+            # 查重是读、建单是写，上游抖动不得硬阻断写入口（此前 30s 后重试仍 502）。
+            _backoff = _dedup_retry_backoff_sec()
+            if _backoff > 0:
+                await asyncio.sleep(_backoff)
+                try:
+                    issue_num = await asyncio.to_thread(
+                        _find_open_issue_by_title, api_token, owner, rname, body.title.strip(),
+                        provider=_provider, timeout=DEDUP_UPSTREAM_TIMEOUT)
+                except RuntimeError as _dedup_err2:
+                    _dedup_code2 = _dedup_upstream_status(_dedup_err2)
+                    _observe_dedup_fail(_dedup_code2)
+                    log.warning(f"create_task: dedup retry failed (repo={repo_key}, "
+                                f"upstream_status={_dedup_code2 or 'nocode'}): {_dedup_err2}")
+                    if not _dedup_is_degradable(_dedup_code2):
+                        # 重试命中确定性错误（401/403/429/404/其它 4xx）→ 按语义
+                        # 码拦截（凭据/权限问题不会自愈，不得降级放行继续建单）
+                        raise _dedup_hard_error_for(_dedup_code2,
+                                                    using_user_token=_using_user_token,
+                                                    trace_id=_trace_id,
+                                                    idempotency_key=_idempotency_key)
+                    _dedup_skipped = True
+                    _dedup_skip_reason = _dedup_skip_reason_for(_dedup_code2)
+                # 重试成功：命中同名 → 下方 409 分支；无同名 → 正常建单（不降级）
+            else:
+                _dedup_skipped = True
+                _dedup_skip_reason = _dedup_skip_reason_for(_dedup_code)
+            if _dedup_skipped:
+                issue_num = None
+                log.warning(f"create_task: dedup degraded (dedup_skipped=true, "
+                            f"reason={_dedup_skip_reason}) repo={repo_key} "
+                            f"title={body.title.strip()[:80]} — proceed to create, "
+                            f"background recheck scheduled (auto-close+linkback if duplicate)")
+        elif _dedup_code == 404:
+            # Issue #4450: 上游 404 = 仓库不存在或无权访问（#4169 读路径口径），
+            # 语义化返回而非 502（网关故障会误导排查方向）。
+            raise _dedup_hard_error_for(_dedup_code, using_user_token=_using_user_token,
+                                        trace_id=_trace_id, idempotency_key=_idempotency_key)
         else:
-            raise HTTPException(status_code=502, detail={"code": 502,
-                                                         "message": f"查重失败: {str(_dedup_err)[:200]}",
-                                                         "idempotency_key": _idempotency_key})
+            # 其它 4xx：不猜归因，保留 502 网关语义，但不回吐上游原文（#4450 防泄露）
+            raise _dedup_hard_error_for(_dedup_code, using_user_token=_using_user_token,
+                                        trace_id=_trace_id, idempotency_key=_idempotency_key)
     created = False
     if issue_num is not None:
         raise HTTPException(status_code=409, detail={"code": 409,
@@ -4053,11 +4429,9 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                                                      "issue_number": issue_num,
                                                      "idempotency_key": _idempotency_key})
     if issue_num is None:
-        # Issue #649: 本次建单请求级 trace_id（错误响应附带，便于排查定位）
-        import uuid as _uuid
-        _trace_id = f"tr_{_uuid.uuid4().hex[:16]}"
         # Issue #649: 显式 assignee + GitCode → 上游创建前预校验成员资格；
         # 非成员直接给出「非成员」语义错误（含 trace_id），不再无谓打上游 403 再误报。
+        # （_trace_id 已上移到查重之前生成——查重错误响应也要携带，Issue #4450）
         if (not _is_github) and assignee:
             # Issue #3349：该预校验是一次同步 VCS 调用，卸载到线程，不占事件循环。
             _member_state = await asyncio.to_thread(
@@ -4304,10 +4678,16 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     _old_path = os.path.join(_attach_base_dir(owner, rname, "pending"), _fname)
                     _new_dir = _attach_base_dir(owner, rname, str(issue_num))
                     os.makedirs(_new_dir, exist_ok=True)
-                    try:
-                        os.rename(_old_path, os.path.join(_new_dir, _fname))
-                    except Exception as _e:
-                        log.warning(f"attachment file rename failed: {_e}")
+                try:
+                    os.rename(_old_path, os.path.join(_new_dir, _fname))
+                except Exception as _e:
+                    log.warning(f"attachment file rename failed: {_e}")
+    # Issue #4450：查重降级建单 → 后台补查重（延迟后跑一次 exclude VCS 探针；
+    # 确认与既有单重复 → 自动关单 + 回链原单，未命中则降级建单就此成立）
+    if _dedup_skipped and created:
+        _schedule_post_create_dedup_recheck(api_token, _provider, owner, rname,
+                                            body.title.strip(), issue_num,
+                                            trace_id=_trace_id)
     # 2) 场景选择：用户选了具体场景 → 写入 scene_id（issue_opened 读到有值则跳过推荐）
     #    选智能推荐（vod-auto）或留空 → 仓库无默认场景时不写 scene_id → issue_opened 走智能推荐
     #    Issue #415: 无显式场景且仓库配置默认场景（managed_repos.dev_scene）→ 回退写入，
@@ -4483,12 +4863,19 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             log.info(f"create_task: triggered pipeline for #{issue_num}, seq={_pipe_result.get('seq', 0)}")
         except Exception as _e:
             log.warning(f"create_task: sync pipeline trigger failed: {_e}")
-    return {"ok": True, "issue_id": task_id, "task_id": task_id,
-            "issue_number": issue_num, "created": created,
-            "assignee": assignee, "is_subtask_mode": _auto_subtask_mode,
-            "trigger_pipeline": bool(_trigger_pipeline),
-            "message": ("任务已创建（挂单，未触发流水线）" if (created and not _trigger_pipeline)
-                        else ("任务已创建，Issue 已同步" if created else "任务已创建（复用已有 Issue）"))}
+    _resp = {"ok": True, "issue_id": task_id, "task_id": task_id,
+             "issue_number": issue_num, "created": created,
+             "assignee": assignee, "is_subtask_mode": _auto_subtask_mode,
+             "trigger_pipeline": bool(_trigger_pipeline),
+             "message": ("任务已创建（挂单，未触发流水线）" if (created and not _trigger_pipeline)
+                         else ("任务已创建，Issue 已同步" if created else "任务已创建（复用已有 Issue）"))}
+    # Issue #4450 Spec-3：降级建单的响应标记（dedup_skipped=true，验收 A2）
+    if _dedup_skipped:
+        _resp["dedup_skipped"] = True
+        _resp["dedup_skip_reason"] = _dedup_skip_reason
+        _resp["trace_id"] = _trace_id
+        _resp["message"] += "（查重降级：上游查重暂不可用，已建单并安排后台补查重；如确认重复将自动关单并回链原单）"
+    return _resp
 
 _ATTACH_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}
 
