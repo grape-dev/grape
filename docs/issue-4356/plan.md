@@ -90,14 +90,14 @@ python3 -m pytest tests/api/test_migration_track_guard.py tests/mgmt/test_org_ba
   tests/arch/test_foreign_table_refs.py tests/runtime/test_issue_4356_*.py  → 37 passed / 3 failed
 python3 -m pytest tests/test_issue_2111_mine_stage_unified.py tests/runtime/test_issue_805_creator.py \
   tests/runtime/test_task_center_ensure.py tests/api/test_issue_2072_issue_number_int.py
-  → 20 passed / 11 failed，与基线 origin/arch-weekly-11-ljt（378cf033）**完全同集**
+  → 20 passed / 11 failed，与基线 origin/arch-weekly-11-ljt（800d9d25）**完全同集**
 make lint         → OK（duplicate-defs 0 / F811 未新增 / async-blocking 未新增）
 python3 scripts/check-arch.py                     → RESULT: PASS
 python3 scripts/foreign_table_refs.py --owner-json configs/table_ownership.json --check
   → FAIL：新增跨域引用 meta←mgmt 1 处（1677 引用 / 67 跨域 / 26 对，与基线逐字相同）
 ```
 
-3 项失败均在**裸基线 worktree（origin/arch-weekly-11-ljt @ 378cf033）逐条复现**，非本 PR 引入：
+3 项失败均在**裸基线 worktree（origin/arch-weekly-11-ljt @ 800d9d25）逐条复现**，非本 PR 引入：
 
 - `test_registered_versions_unique` / `..._at_runtime`：基线自身 `202611250014` 撞号
   （`issue4366-event-agent-logs-append-only` vs `issue4445-tmp-janitor-metrics-columns`），
@@ -106,8 +106,8 @@ python3 scripts/foreign_table_refs.py --owner-json configs/table_ownership.json 
 
 ## 6. 变基记录（2026-11-26）
 
-基于基线 `923c1393` → `378cf033`（`origin/arch-weekly-11-ljt` 尖端，含 #4328 对
-`src/domains/runtime/routes/tasks.py` 的 ident 修复）逐字变基，6 个提交（5 个功能/文档 + 1 个复审同步）无冲突重放：
+基于基线 `923c1393` → `800d9d25`（`origin/arch-weekly-11-ljt` 尖端，含 #4328 对
+`src/domains/runtime/routes/tasks.py` 的 ident 修复）变基，7 个提交逐字重放（末次基线在同一文件尾新增 #3819 `202611260002` 登记块，按「基线块 + 本条块」双保留解决，两条 `register_migration` 各自独立）：
 
 - `routes/tasks.py:84` / `:373` 恢复基线 `issue_number: str | int` 口径，`:385` 基线注释
   「Issue #4328：ident 已是平台原生 str|int，禁止再 int() 强转」保留；本 PR 只改
@@ -119,7 +119,7 @@ python3 scripts/foreign_table_refs.py --owner-json configs/table_ownership.json 
 
 | 风险 | 处置 |
 |---|---|
-| 迁移版本号撞号 → 被判「已执行」永久跳过 | 取未占用的 `202611250010`（合入基线 `378cf033` 后该日号段已用到 `202611250015`，010/011 仍空；原 `202611250007` 被基线 autopilot 迁移占用故改号）；基线自身 `202611250014` 已被 #4366/#4445 双占（与本条无关，已在裸基线复现）；`test_registered_versions_unique_at_runtime` 运行时唯一性守卫覆盖 |
+| 迁移版本号撞号 → 被判「已执行」永久跳过 | 取未占用的 `202611250010`（合入基线 `800d9d25` 后该日号段已用到 `202611250015`，010/011 仍空；原 `202611250007` 被基线 autopilot 迁移占用故改号）；基线自身 `202611250014` 已被 #4366/#4445 双占（与本条无关，已在裸基线复现）；`test_registered_versions_unique_at_runtime` 运行时唯一性守卫覆盖 |
 | 回填覆盖并发写入的真实阶段 | UPDATE 自带 `stage IS NULL OR TRIM(stage)=''` 条件（双保险） |
 | events 推断出错误阶段 | 白名单 `{vod,issue,coding,qa,sre,done}` 之外一律 `vod`；推断只看同 `repo_key` 同单号最新 seq（有跨仓隔离用例） |
 | 回填失败却盖章 | 异常不吞 + `post_check` 脏行=0 才盖章；不收敛 → 不盖章、下次启动重试 |
