@@ -1958,6 +1958,7 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
     # Issue #955：市场场景写侧同样校验节点 id 角色枚举（market apply 会拷贝
     # 节点进 repo 场景，不能留脏数据入库通道）
     _validate_scene_node_roles(body.nodes)
+    _validate_scene_node_artifacts(body.nodes)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
 
     # Issue #1564 R1：市场模板为全仓共享配置，保存即强制拒绝 user scope（含创建者本人）
     _validate_scene_skill_scope(body.nodes, repo_key)
@@ -2049,6 +2050,7 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
     # Issue #955：市场场景更新同样校验节点 id 角色枚举（与 create 口径一致）
     if body.nodes:
         _validate_scene_node_roles(body.nodes)
+        _validate_scene_node_artifacts(body.nodes)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
 
     # Issue #1564 R1：市场模板保存强制拒绝 user scope（含创建者本人）；
     # update 无 repo 入参，repo_key 取市场行自身归属。
@@ -2494,6 +2496,9 @@ class SceneNodeInput(BaseModel):
     engine_selector: dict = {}
     # Issue #3564：实例绑定优先级（{str(engine_id): 1..9}，1 最高；空=未配置旧行为）
     engine_priorities: dict = {}
+    # Issue #4362：节点 artifacts 声明（分组 schema {enforce, required[], optional[]}）；
+    # 空=未声明（不校验）。保存端只做同组重复 key 严格校验，未知键忽略（向前兼容）。
+    artifacts: dict = {}
 
 class CreateSceneRequest(BaseModel):
     scene_id: str = ""
@@ -2541,6 +2546,18 @@ def _validate_scene_node_roles(nodes: list):
                 "code": 400,
                 "message": f"节点角色非法：'{_id}'（节点 id 必须为角色名），"
                            f"合法角色：{', '.join(sorted(_roles))}"})
+
+def _validate_scene_node_artifacts(nodes: list):
+    """Issue #4362：artifacts 声明保存端校验——同 required/optional 组内重复 key → 400。
+
+    未知键/未知 source 不拦（运行侧向前兼容，运行时只记 warning）；
+    重复 key 会让闸门 missing 判定口径漂移（保留首个），必须在写入口拦下。
+    """
+    from src.domains.runtime.engine.node_artifacts import strict_check_nodes
+    try:
+        strict_check_nodes(nodes)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
 
 def _selector_scene_values() -> list:
     """Issue #1208：scene: 维度值域（动态查 scene_market 活跃行，空回退 default）。
@@ -2882,6 +2899,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
 
     # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
     _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
+    _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
     _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "")
     # Issue #4443：新建场景若声明了池内无引擎具备的角色 → 400（落库即注定永久 queued）
     _validate_scene_pool_capability(nodes_json, is_new=True)
@@ -3330,6 +3348,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     nodes_json = [n.model_dump() for n in body.nodes]
     # Issue #955：节点 id 角色枚举校验（非法角色 400）
     _validate_scene_node_roles(nodes_json)
+    _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
     if repo_key:
         _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "")
         # Issue #4443：存量场景只 WARN 不阻断（灰度分级，避免卡住既有配置的日常修订）

@@ -1279,7 +1279,9 @@ def is_event_reissue(seq: int) -> bool:
 def parse_agent_output_json(final_text: str) -> dict | None:
     """从 final_text 提取结构化 JSON 产出块（鲁棒解析，兼容 ACP chunk 损坏）。
 
-    返回含 actions/conclusion/artifacts/next_step/issue_summary 任一字段的 dict，否则 None。
+    返回含 actions/conclusion/artifacts/next_step/issue_summary/test_evidence 任一字段的 dict，否则 None。
+    （test_evidence：#4419 结构化测试证据——仅带该字段的产出此前被 gate 静默丢弃，
+    QA/PR 回帖不渲染且无提示，验收真缺陷修复。）
     """
     if not final_text:
         return None
@@ -1337,7 +1339,7 @@ def parse_agent_output_json(final_text: str) -> dict | None:
     return None
 
 
-_KNOWN_OUTPUT_FIELDS = ("actions", "conclusion", "artifacts", "next_step", "issue_summary")
+_KNOWN_OUTPUT_FIELDS = ("actions", "conclusion", "artifacts", "next_step", "issue_summary", "test_evidence")
 
 
 def _is_valid_output(obj) -> bool:
@@ -2729,6 +2731,166 @@ def purge_stale_comment_dispatch_guards() -> int:
         return _n
     except Exception as e:
         log.warning(f"purge_stale_comment_dispatch_guards failed: {e}")
+        return 0
+
+
+from src.kernel.runs_dedupe_metrics import dedupe_inc  # noqa: E402 - 模块级计数（架构闸 B-4）
+
+# ====== Issue #4385：PR 审查 fan-out 去重原子抢占守卫 ======
+# 判重扫描（events payload）与事件落库不在同一事务，且 a2a_event 豁免
+# event_active_guard 唯一约束 → 并发相同 webhook 可同时判空并重复派发。
+# 本守卫以 (repo_key, dedupe_hash) 唯一约束做 INSERT OR IGNORE 原子抢占：
+# 并发同键只有一方 claimed；同一事件两通道复用同一 claim_token 视为自身登记，
+# 不重复留痕。事件账本仍是窗口去重/报告复用的状态来源，本守卫只补 in-flight 互斥。
+
+
+def _pr_review_dedupe_hash(dedupe_key: str) -> str:
+    import hashlib
+    return hashlib.sha256(str(dedupe_key or "").encode("utf-8")).hexdigest()
+
+
+def find_pr_review_dedupe_guard(repo_key: str, dedupe_key: str) -> dict:
+    """读取键的当前守卫行（窗口外视为不存在），返回 {claim_token, created_at, dedupe_key}。"""
+    if not (repo_key and dedupe_key):
+        return {}
+    try:
+        _hash = _pr_review_dedupe_hash(dedupe_key)
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT dedupe_key, claim_token, created_at FROM grape_t_pr_review_dedupe_guard "
+                "WHERE repo_key=? AND dedupe_hash=?", (repo_key, _hash))
+            row = c.fetchone()
+        if not row:
+            return {}
+        return {"dedupe_key": row[0] or "", "claim_token": row[1] or "",
+                "created_at": row[2] or ""}
+    except Exception as e:
+        log.warning(f"find_pr_review_dedupe_guard failed ({repo_key}): {e}")
+        return {}
+
+
+def claim_pr_review_dedupe_guard(repo_key: str, dedupe_key: str, window_seconds: int,
+                                 claim_token: str, expected_claim_token: str = "",
+                                 expected_created_at: str = "") -> dict:
+    """原子抢占 PR 审查去重键；返回 claimed/own/hit_* 判定字典。
+
+    - claimed=True：本次抢占成功（首次或同一 claim_token 的两通道重入），可派发；
+    - claimed=False：窗口内已有其他事件的抢占（in-flight 或活跃），按去重命中处理，
+      hit_* 回显守卫行信息（事件 seq 由调用方的事件账本扫描补足）。
+
+    expected_claim_token：仅当调用方已确认该键的既有事件均为可重派终态
+    （failed/cancelled/timeout）时传入，用于「条件窃取」过期/失败守卫——UPDATE
+    以旧 token 为条件，避免误抢并发新事件的合法抢占。期望值必须取自账本里登记
+    事件记录的旧 claim_token（payload `_pr_review_dedupe_claim_token`），禁止读
+    当前守卫行：SELECT 与 UPDATE 同锁恒相等会让条件窃取退化为无条件窃取
+    （Issue #4385 QA 第三轮 Required）。expected_created_at 留空（token 已精确）。
+    窗口外守卫先删后插。
+    fail-open：键不全/窗口关闭/异常均放行，去重是优化项不得阻断派发。
+    """
+    _allow = {"claimed": True, "own": True, "hit_seq": 0, "hit_created_at": "",
+              "hit_claim_token": "", "hit_key": dedupe_key}
+    if not (repo_key and dedupe_key and claim_token) or int(window_seconds or 0) <= 0:
+        return _allow
+    _hash = _pr_review_dedupe_hash(dedupe_key)
+    _now = _utc_now_str()
+    _cutoff = _utc_now_str(-int(window_seconds))
+    try:
+        with db_lock:
+            c = db.cursor()
+            # 窗口外旧守卫先清理（自然失效），再原子抢占
+            c.execute(
+                "DELETE FROM grape_t_pr_review_dedupe_guard "
+                "WHERE repo_key=? AND dedupe_hash=? AND created_at < ?",
+                (repo_key, _hash, _cutoff))
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_pr_review_dedupe_guard "
+                "(repo_key, dedupe_hash, dedupe_key, claim_token, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (repo_key, _hash, dedupe_key, claim_token, _now))
+            if c.rowcount == 1:
+                dedupe_inc("claimed")
+                db.commit()
+                return {"claimed": True, "own": True, "hit_seq": 0, "hit_created_at": "",
+                        "hit_claim_token": claim_token, "hit_key": dedupe_key}
+            c.execute(
+                "SELECT dedupe_key, claim_token, created_at FROM grape_t_pr_review_dedupe_guard "
+                "WHERE repo_key=? AND dedupe_hash=?", (repo_key, _hash))
+            row = c.fetchone()
+            if row:
+                _key, _token, _created = row[0] or "", row[1] or "", row[2] or ""
+                # 同一事件的两通道（1.5 预派发 + 主路由）复用 claim_token → 自身登记
+                if _token and _token == claim_token:
+                    dedupe_inc("claimed")
+                    db.commit()
+                    return {"claimed": True, "own": True, "hit_seq": 0,
+                            "hit_created_at": _created, "hit_claim_token": _token,
+                            "hit_key": _key or dedupe_key}
+                # 仅按调用方已观测到的旧行做条件窃取（失败终态允许立即重派）
+                if (expected_claim_token and _token == expected_claim_token
+                        and (not expected_created_at or _created == expected_created_at)):
+                    c.execute(
+                        "UPDATE grape_t_pr_review_dedupe_guard SET claim_token=?, created_at=? "
+                        "WHERE repo_key=? AND dedupe_hash=? AND claim_token=? AND created_at=?",
+                        (claim_token, _now, repo_key, _hash, _token, _created))
+                    if c.rowcount == 1:
+                        db.commit()
+                        dedupe_inc("claimed")
+                        return {"claimed": True, "own": True, "hit_seq": 0,
+                                "hit_created_at": _now, "hit_claim_token": claim_token,
+                                "hit_key": _key or dedupe_key}
+                    # 窃取失败（被新事件抢占）→ 重读命中行
+                    c.execute(
+                        "SELECT dedupe_key, claim_token, created_at FROM "
+                        "grape_t_pr_review_dedupe_guard WHERE repo_key=? AND dedupe_hash=?",
+                        (repo_key, _hash))
+                    row = c.fetchone()
+                    if row:
+                        _key, _token, _created = row[0] or "", row[1] or "", row[2] or ""
+                db.commit()
+                dedupe_inc("duplicate_hit")
+                return {"claimed": False, "own": False, "hit_seq": 0,
+                        "hit_created_at": _created, "hit_claim_token": _token,
+                        "hit_key": _key or dedupe_key}
+            db.commit()
+            # 守卫行在 INSERT IGNORE 后被并发删除（窗口清理/释放）→ fail-open 放行
+            return _allow
+    except Exception as e:
+        log.warning(f"claim_pr_review_dedupe_guard failed ({repo_key}/{dedupe_key}): {e}")
+        dedupe_inc("error")
+        return _allow
+
+
+def purge_stale_pr_review_dedupe_guards(window_seconds: int = 0) -> int:
+    """TTL 兜底清理 PR 审查去重守卫过期行（窗口外允许重新派发）。
+
+    窗口外守卫不阻断新派发（claim 前先删过期行），这里只回收历史键，
+    避免 head_sha 轮转导致行无限增长；事件账本仍是窗口内去重的权威来源。
+    window_seconds<=0 时按 PR_REVIEW_DEDUPE_WINDOW_SECONDS 口径读取（默认 600，
+    300–600 clamp）；调用方也可显式传窗口（与闸门同源，避免双处解析漂移）。
+    """
+    window = int(window_seconds or 0)
+    if window <= 0:
+        raw = (os.environ.get("PR_REVIEW_DEDUPE_WINDOW_SECONDS") or "").strip()
+        try:
+            window = int(raw) if raw else 600
+        except ValueError:
+            window = 600
+        window = max(300, min(600, window))
+    if window <= 0:
+        return 0
+    try:
+        _cutoff = _utc_now_str(-int(window))
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "DELETE FROM grape_t_pr_review_dedupe_guard WHERE created_at < ?",
+                (_cutoff,))
+            _n = c.rowcount
+            db.commit()
+        return _n
+    except Exception as e:
+        log.warning(f"purge_stale_pr_review_dedupe_guards failed: {e}")
         return 0
 
 

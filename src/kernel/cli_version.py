@@ -27,6 +27,12 @@ GRAPE_CLI_MIN_VERSION = (0, 3, 3)
 # 部署机也可用同名环境变量 `GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION` 覆盖本值（见 intercept_floor）。
 GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION = (0, 3, 4)
 
+# 功能门（Issue #4362）：含 commit trailer / PR body `<!-- grape:run -->` 写入的
+# 首个客户端版本线。低于该版本 finish 闸门缺项只降级为 artifacts_warnings（老客户端
+# 零回归）。与 intercept_floor 同一机制：环境变量 `GRAPE_ARTIFACT_GATE_VERSION`
+# 可覆盖或关闭（none/off/0），常量与版本比较仍收敛在本模块（单源，勿在调用方二次实现）。
+GRAPE_CLI_ARTIFACT_GATE_VERSION = (0, 3, 5)
+
 _VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
 
 
@@ -69,3 +75,17 @@ def intercept_floor():
         parsed = parse_version(raw)
         return parsed or None
     return GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION
+
+
+def artifact_gate_floor():
+    """生效的 #4362 finish 闸门功能门：环境变量 > 模块常量（与 intercept_floor 同机制）。
+
+    - 环境变量 `GRAPE_ARTIFACT_GATE_VERSION`：可覆盖门槛或关闭闸门（none/off/0 → None）；
+    - 未设置 → 模块常量 `GRAPE_CLI_ARTIFACT_GATE_VERSION`。
+    """
+    raw = (os.environ.get("GRAPE_ARTIFACT_GATE_VERSION") or "").strip()
+    if raw.lower() in ("none", "off", "0"):
+        return None
+    if raw:
+        return parse_version(raw) or None
+    return GRAPE_CLI_ARTIFACT_GATE_VERSION

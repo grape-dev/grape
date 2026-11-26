@@ -222,6 +222,9 @@ class PRCreateBody(BaseModel):
         description=_ALLOW_CROSS_ISSUE_DESC,
         examples=[True],
     )
+    # Issue #4419：可选测试证据记录（dict 或 JSON 文本）。提供时 PR 描述统计段由
+    # 同一证据记录渲染，与 QA 报告共用；未提供保持原有手写描述行为。
+    test_evidence: dict | str | None = None
 
 
 class PRUpdateBody(BaseModel):
@@ -3138,7 +3141,19 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
                          body=_body, related_issue_nums=related,
                           allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
+
     # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。    # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
+
+    if _body and "<!-- grape-auto-comment -->" not in _body:
+        _body = _body + "\n<!-- grape-auto-comment -->"
+    # Issue #4419：PR 描述统计段从共享证据记录渲染（与 QA 报告同源，幂等追加）。
+    if body.test_evidence:
+        from src.domains.runtime.engine.test_evidence import (
+            merge_report_section, render_report_section,
+        )
+        _body = merge_report_section(
+            _body, render_report_section(body.test_evidence, audience="pr"))
+    # Issue #728：自动关联走上下文过滤层——调用方未显式传 related_issue_nums 且
     # body 非空时，剥离代码块/行内反引号/引用块后提取 Issue 号（非语义语境的 #N
     # 不再被自动关联捕获；显式 related_issue_nums 优先，不受过滤影响）。
     if not related and _body:

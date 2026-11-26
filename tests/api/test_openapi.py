@@ -385,6 +385,8 @@ EXPECTED_PUBLIC = {
     "tasks_complete": ("post", "/api/tasks/complete"),
     "tasks_current": ("get", "/api/tasks/current"),
     "tasks_notify": ("post", "/api/tasks/notify"),
+    # Issue #4362：run_id 只读反查（takeover/commit/PR → run 全链路）
+    "runs_status": ("get", "/api/runs/{run_id}"),
     "transfer_bind_api_auth_transfer_bind_post": ("post", "/api/auth/transfer-bind"),
     "unbind_provider_api_auth_bind__provider__delete": ("delete", "/api/auth/bind/{provider}"),
 

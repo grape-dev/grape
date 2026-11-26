@@ -21756,6 +21756,59 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/runs/{run_id}": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Run status by run_id (read-only)",
+        "description": "Read-only reverse lookup: run_id -> task / takeover session / events / commits / pull requests / artifacts. Repo-scoped: session token must match the run's repo; JWT/API key must manage the repo (403 otherwise; unknown run_id -> 404 run_not_found).",
+        "operationId": "runs_status",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/takeover/sessions": {
       "post": {
         "tags": [
@@ -34572,6 +34625,21 @@
             "examples": [
               true
             ]
+          },
+          "test_evidence": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test Evidence"
           }
         },
         "type": "object",
@@ -35572,6 +35640,12 @@
             "type": "object",
             "title": "Engine Priorities",
             "default": {}
+          },
+          "artifacts": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Artifacts",
+            "default": {}
           }
         },
         "type": "object",
@@ -35907,6 +35981,11 @@
           "session_id": {
             "type": "string",
             "title": "Session Id",
+            "default": ""
+          },
+          "client_version": {
+            "type": "string",
+            "title": "Client Version",
             "default": ""
           }
         },
@@ -37341,6 +37420,7 @@
     "version": "2.3.0a1",
     "added": [
       "/api/repos/{owner}/{repo}/default-scene",
+      "/api/runs/{run_id}",
       "/api/scenes/{scene_id}/nodes/{node_id}/skill"
     ],
     "removed": [],
@@ -37349,7 +37429,7 @@
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 410,
+  "x-endpoint-count": 411,
   "x-groups": [
     "a2a",
     "agents",
@@ -37375,6 +37455,7 @@
     "plugins",
     "project",
     "repos",
+    "runs",
     "runtime",
     "sandbox",
     "scenes",
@@ -37385,6 +37466,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "3ac76d7dc",
-  "x-generated-at": "2026-11-26T13:46:28.720078+00:00"
+  "x-source-commit": "5986a79fc",
+  "x-generated-at": "2026-11-26T14:18:48.724153+00:00"
 }

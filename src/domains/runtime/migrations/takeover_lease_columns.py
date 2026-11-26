@@ -1,4 +1,4 @@
-"""takeover_sessions 租约 + 运行代际三列（迁移 202611260011）。
+"""takeover_sessions 租约 + 运行代际三列（迁移 202611260013）。
 
 Issue #4361：接管（takeover）会话引入租约与代际围栏：
 - ``lease_expires_at``：租约到期（epoch 秒），progress/status/renew/attach 滚动续租，
@@ -88,12 +88,12 @@ def verify_takeover_lease_columns(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in cols]
     if missing:
         raise RuntimeError(
-            f"202611260011 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
-    log.info(f"202611260011 post_check 通过：{TABLE} 租约/代际三列在位")
+            f"202611260013 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
+    log.info(f"202611260013 post_check 通过：{TABLE} 租约/代际三列在位")
 
 
 MIGRATION = {
-    "version": "202611260011",
+    "version": "202611260013",
     "name": "takeover-lease-generation-columns",
     "kind": "safe",
     "fn": add_takeover_lease_columns,

@@ -494,6 +494,21 @@ CREATE TABLE IF NOT EXISTS grape_t_comment_dispatch_guard (
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (repo_key, agent_type, comment_id)
 )"""),
+    # ===== PR 审查 fan-out 去重原子抢占守卫（Issue #4385）=====
+    # 判重 SELECT 与事件落库之间不是同一事务，且 a2a_event 豁免 event_active_guard，
+    # 并发相同 webhook 可同时判空并重复派发。这里用 (repo_key, dedupe_hash) 唯一约束
+    # INSERT OR IGNORE 原子抢占；dedupe_hash 为四元组键 sha256（定长，避开 MySQL
+    # TEXT 索引长度限制），dedupe_key 保留可读文本用于排障。事件 payload 账本仍是
+    # 窗口去重/报告复用的状态来源，本表只负责 in-flight 互斥。
+    ("grape_t_pr_review_dedupe_guard", """
+CREATE TABLE IF NOT EXISTS grape_t_pr_review_dedupe_guard (
+    repo_key    TEXT NOT NULL,
+    dedupe_hash VARCHAR(64) NOT NULL,
+    dedupe_key  TEXT NOT NULL DEFAULT '',
+    claim_token VARCHAR(64) NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (repo_key, dedupe_hash)
+)"""),
     ("api_tokens", """
 CREATE TABLE IF NOT EXISTS api_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -9591,6 +9606,19 @@ register_migration(**_M_EVENT_AGENT_LOGS)
 # claim 查询 1054 → 引擎不 spawn。迁移只在 runtime 域执行（列在该域的表上）。
 from src.domains.runtime.migrations.ensure_runtime_type_info_columns import MIGRATION as _M_RT_COLS
 register_migration(**_M_RT_COLS)
+# Issue #4362：agent_tasks.run_id/generation + takeover_sessions.run_id（run_id 贯穿）。
+# 列在 runtime 域基表上，迁移只在 runtime 域执行。版本号 202611260012：原取
+# 202611250001 撞号、顺延 202611250013 又与基线 payload_guard_uuid_pk 撞号
+# （同号会被判「已执行」永久跳过）；2026-11-26 搬运 weekly-13 时按两侧并集顺延。
+from src.domains.runtime.migrations.agent_run_columns import MIGRATION as _M_AGENT_RUN_COLS
+register_migration(**_M_AGENT_RUN_COLS)
+# Issue #4385：PR 审查 fan-out 去重守卫表。注册式建表（架构闸 BLOCKED 判例 #4088/#785/#995：
+# 只进冻结老轨 _NEW_TABLES 对存量库无效——已盖 legacy-stamp 的库启动不跑 _create_tables，
+# 表永不创建而 claim 侧 fail-open → 去重守卫静默失效）。DDL 幂等 IF NOT EXISTS。
+from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
+    MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
+)
+register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),
@@ -12424,7 +12452,7 @@ from src.domains.runtime.migrations.takeover_lease_columns import (
     verify_takeover_lease_columns as _post_takeover_lease_columns,
 )
 register_migration(
-    version="202611260011",
+    version="202611260013",
     name="takeover-lease-generation-columns",
     kind="safe",
     fn=_fn_takeover_lease_columns,

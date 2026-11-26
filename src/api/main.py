@@ -19,6 +19,7 @@ from src.api import drain_state, server_common
 from src.domains.mgmt.routes import auth, grape_auth, repos, agents, settings, skills, scenes, templates, feishu_onboard, feishu_card, devstage, feedback, autopilot, orgs, org_repos, org_dispatches, community, org_context_store, org_knowledge, org_audit, org_analysis, engines
 from src.domains.mgmt.routes import categories as categories_routes
 from src.domains.runtime.routes import events, chat, pipeline, webhook, tasks, runtime, task_logs, issues
+from src.domains.runtime.routes import runs as runs_routes
 
 from src.domains.insight.routes import dashboard, search, health, latency, observability
 
@@ -772,6 +773,9 @@ app.include_router(tasks.router)
 app.include_router(issues.router)
 
 app.include_router(runtime.router)
+
+# Issue #4362：run_id 只读反查端点（GET /api/runs/{run_id}）
+app.include_router(runs_routes.router)
 
 # 接管会话：任务接管是一等资源，路由在管理域
 from src.domains.mgmt.routes import takeover as takeover_api

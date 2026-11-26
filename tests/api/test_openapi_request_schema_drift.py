@@ -6,6 +6,7 @@
 两份契约副本仍只有 `new_email`/`code`，消费方按契约生成客户端必然吃 400
 `NEED_SECOND_FACTOR` 且无从发现补参方式。
 """
+import importlib
 import json
 from pathlib import Path
 
@@ -16,6 +17,17 @@ CONTRACT_COPIES = (
     ROOT / "help" / "api" / "openapi-baseline.json",
     ROOT / "src" / "api" / "frontend" / "shell" / "openapi.json",
 )
+# (module path, model name)：实现模型所在的模块不一定在 grape_auth（#4419 的
+# PRCreateBody 在 src/api/git_repo_api.py），按模型显式指定模块，避免盲 getattr。
+REQUEST_MODELS = (
+    ("src.domains.mgmt.routes.grape_auth", "ChangeEmailBody"),
+    ("src.domains.mgmt.routes.grape_auth", "ChangeEmailSendCodeBody"),
+    ("src.api.git_repo_api", "PRCreateBody"),
+    # 基线原有三模型（org_repos），按模块显式解析后保留，防契约漂移断言被收窄
+    ("src.domains.mgmt.routes.org_repos", "BindRepoBody"),
+    ("src.domains.mgmt.routes.org_repos", "BindReposBatchBody"),
+    ("src.domains.mgmt.routes.org_repos", "RepoBranchBody"),
+)
 
 
 def _schema_name(path: Path, name: str) -> dict:
@@ -25,16 +37,13 @@ def _schema_name(path: Path, name: str) -> dict:
 
 @pytest.mark.parametrize("copy_path", CONTRACT_COPIES, ids=lambda p: p.name)
 @pytest.mark.parametrize(
-    "model_name",
-    ["ChangeEmailBody", "ChangeEmailSendCodeBody",
-     "BindRepoBody", "BindReposBatchBody", "RepoBranchBody"],
+    "module_path,model_name",
+    REQUEST_MODELS,
+    ids=[name for _, name in REQUEST_MODELS],
 )
-def test_request_schema_matches_implementation(copy_path, model_name):
-    from src.domains.mgmt.routes import grape_auth as auth_routes
-    from src.domains.mgmt.routes import org_repos
+def test_request_schema_matches_implementation(copy_path, module_path, model_name):
+    routes = importlib.import_module(module_path)
 
-    routes = org_repos if model_name in (
-        "BindRepoBody", "BindReposBatchBody", "RepoBranchBody") else auth_routes
     model = getattr(routes, model_name)
     impl = model.model_json_schema()
     contract = _schema_name(copy_path, model_name)
