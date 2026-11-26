@@ -495,13 +495,16 @@ class TestIssueSceneOverrideIntegration:
             with db_lock:
                 failed = db.cursor().execute(
                     "SELECT COUNT(*) FROM events WHERE repo_key=? "
-                    "AND event_type='skill_resolve_failed'", (_TEST_REPO,)).fetchone()[0]
+                    "AND event_type='skill_resolve_failed' AND issue_id IN ('700','#700')",
+                    (_TEST_REPO,)).fetchone()[0]
                 # 新基线（#3582）在派发前按「enabled + 可解析」过滤有效目标：
                 # user 档节点不再解析为合法目标，先落 event_skipped(not_in_scene)；
-                # 旧路径在派发门禁落 skill_resolve_failed。两条路径都必须拦截并留痕。
+                # 旧路径在派发门禁落 skill_resolve_failed。两条路径都必须拦截并留痕，
+                # 且绑定本用例种子 issue(700)/vod 节点，避免被其它存量事件满足。
                 skipped = db.cursor().execute(
                     "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? "
-                    "AND reason='not_in_scene' AND detail='vod'", (_TEST_REPO,)).fetchone()[0]
+                    "AND reason='not_in_scene' AND detail='vod' AND issue_id IN ('700','#700')",
+                    (_TEST_REPO,)).fetchone()[0]
             assert failed >= 1 or skipped >= 1, (
                 "user 档 skill_id 必须被拦截并留痕（skill_resolve_failed / not_in_scene）")
         finally:

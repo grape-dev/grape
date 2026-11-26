@@ -78,10 +78,43 @@ class TestAutopilotSkillPreResolve:
             captured, statuses = self._run_remote(task, sname)
             assert captured.get("skill_id") == 0, (
                 f"user 档不应被预解析，got {captured.get('skill_id')}")
+            assert captured.get("allow_user") is False, (
+                "Autopilot 入队必须透传 allow_user=False，避免 service 按名回退绑定个人档")
             assert captured.get("user_id") == u["id"], "user_id 写任务创建者（Issue #432）"
             assert captured.get("skill") == sname
             assert "dispatched" in [s[1] for s in statuses], statuses
         finally:
+            _cleanup(uname)
+
+    def test_enqueue_persists_zero_for_user_only_skill(self):
+        """端到端：入队按名回退同口径 allow_user=False → agent_tasks.skill_id 落 0。
+
+        QA R2-③ 回归：仅校验 scheduler 入参不够——service.enqueue_task 在
+        skill_id=0 时默认 allow_user=True 会按名重新解析并写回个人档 id。
+        """
+        u, uname = _mk_user()
+        sname = f"usk_e2e_{uuid.uuid4().hex[:6]}"
+        task_id = None
+        try:
+            _mk_user_skill(u["id"], sname)
+            from src.domains.runtime.engine import service as svc
+            task_id = svc.enqueue_task(
+                agent_session_id="sess-287-e2e", runtime_id=1, prompt="p",
+                event_type="autopilot_event", account="org/test287",
+                user_id=u["id"], repo_key="gitcode:org/test287",
+                agent_type="issue", skill=sname, skill_id=0, allow_user=False)
+            assert task_id, "入队应成功（降级不阻断）"
+            with db_lock:
+                row = db.cursor().execute(
+                    "SELECT skill_id FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            assert row is not None
+            assert int(row[0] or 0) == 0, (
+                f"同名 user 技能不得写回任务行，got skill_id={row[0]!r}")
+        finally:
+            if task_id:
+                with db_lock:
+                    db.cursor().execute("DELETE FROM agent_tasks WHERE id=?", (task_id,))
+                    db.commit()
             _cleanup(uname)
 
     def test_repo_scope_wins_over_same_name_user(self):

@@ -10,8 +10,10 @@
      skill_pending；连跑两次结果一致；
   R4 #979 backfill 改为 allow_user=False，不再自动回填个人档。
 """
+import ast
 import json
 import os
+import sqlite3
 import sys
 import uuid
 
@@ -21,6 +23,71 @@ import pytest  # noqa: E402
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.mgmt.user import db as udb  # noqa: E402
+
+
+def _call_kwargs(rel_path, func_name):
+    """按 AST 读取模块内对 func_name 的调用关键字（直接断言调用 kwargs）。
+
+    不用 ``inspect.getsource().count(...)``：注释/字符串中的同名文本会误命中，
+    且与具体调用点弱绑定。
+    """
+    path = os.path.join(os.path.dirname(__file__), "..", "..", rel_path)
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=path)
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Attribute):
+            name = fn.attr
+        elif isinstance(fn, ast.Name):
+            name = fn.id
+        else:
+            continue
+        if name != func_name:
+            continue
+        kwargs = {}
+        for kw in node.keywords:
+            if not kw.arg:
+                continue
+            try:
+                kwargs[kw.arg] = ast.literal_eval(kw.value)
+            except Exception:  # noqa: BLE001 - 非字面量参数只记录存在性
+                kwargs[kw.arg] = object()
+        found.append(kwargs)
+    return found
+
+
+def _mem_conn(scene_rows=(), market_rows=()):
+    """隔离迁移用例用的内存库（只放种子行，report 计数确定）。技能仍在主库。"""
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.executescript("""
+    CREATE TABLE devops_pipeline_scene (
+        id INTEGER PRIMARY KEY, scene_id TEXT, repo_key TEXT,
+        nodes_json TEXT, is_active INTEGER DEFAULT 1);
+    CREATE TABLE scene_market (
+        id INTEGER PRIMARY KEY, repo_key TEXT, source_user_id INTEGER DEFAULT 0,
+        nodes_json TEXT);
+    """)
+    for scene_id, repo_key, nodes in scene_rows:
+        conn.execute(
+            "INSERT INTO devops_pipeline_scene (scene_id, repo_key, nodes_json) "
+            "VALUES (?,?,?)", (scene_id, repo_key, json.dumps(nodes)))
+    for market_id, repo_key, source_user_id, nodes in market_rows:
+        conn.execute(
+            "INSERT INTO scene_market (id, repo_key, source_user_id, nodes_json) "
+            "VALUES (?,?,?,?)",
+            (market_id, repo_key, source_user_id, json.dumps(nodes)))
+    conn.commit()
+    return conn
+
+
+def _mem_nodes(conn, scene_id):
+    row = conn.execute(
+        "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
+        (scene_id,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def _unique():
@@ -142,6 +209,58 @@ class TestAllowUserSwitch:
         finally:
             _rm_skills(sname)
 
+    def test_dispatch_allow_user_true_wires_user_id(self):
+        """allow_user 不再是空转参数：显式 True 时 user_id 参与名字解析。"""
+        repo_key = _repo_key()
+        sname = f"au4040ut_{_unique()}"
+        try:
+            sid_u = _mk_skill("user", "424242", sname)
+            res = udb.resolve_skill_dispatch(sname, 0, repo_key=repo_key,
+                                             user_id="424242", allow_user=True)
+            assert res["skill_id"] == sid_u
+            assert res["skill_source"] == "name_degraded"
+        finally:
+            _rm_skills(sname)
+
+    def test_detail_actual_scope_matches_dispatch(self):
+        """detail.scope_check.actual_scope 与实际派发口径对拍（R6）。"""
+        from src.domains.mgmt.routes.scenes import get_scene_detail
+        from src.api.pipeline_config import invalidate_scene_cache
+        repo_key = _repo_key()
+        owner, name = repo_key.split(":", 1)[1].split("/")
+        scene_id = f"sc4040cmp_{_unique()}"
+        s_repo = f"cmp4040r_{_unique()}"
+        s_user = f"cmp4040u_{_unique()}"
+        try:
+            sid_repo = _mk_skill("repo", repo_key, s_repo)
+            _mk_skill("user", "424242", s_user)
+            _insert_scene(scene_id, repo_key, [
+                {"id": "issue", "tag": "issue", "skill": s_repo, "enabled": True},
+                {"id": "qa", "tag": "qa", "skill": s_user, "enabled": True},
+            ])
+            invalidate_scene_cache(scene_id, repo_key)
+            detail = get_scene_detail(
+                scene_id, repo=f"{owner}/{name}", user={"username": "me", "id": 1})
+            by_tag = {n["tag"]: n for n in detail["nodes"]}
+
+            repo_check = by_tag["issue"]["scope_check"]
+            res_repo = udb.resolve_skill_dispatch(
+                s_repo, 0, repo_key=repo_key, user_id="424242", allow_user=False)
+            assert repo_check["ok"] is True
+            assert repo_check["actual_scope"] == "repo"
+            assert res_repo["skill_id"] == sid_repo
+
+            user_check = by_tag["qa"]["scope_check"]
+            res_user = udb.resolve_skill_dispatch(
+                s_user, 0, repo_key=repo_key, user_id="424242", allow_user=False)
+            assert user_check["ok"] is False
+            assert user_check["actual_scope"] == "user"
+            assert res_user["skill_id"] == 0
+            assert res_user["skill_source"] == "unresolved"
+        finally:
+            _rm_skills(s_repo, s_user)
+            _cleanup_scene(repo_key, scene_id)
+
 
 class TestNameChannelsPassAllowUserFalse:
     """R2：4 条场景名字通道都必须显式禁个人档。"""
@@ -207,25 +326,44 @@ class TestNameChannelsPassAllowUserFalse:
             _rm_skills(sname)
 
     def test_autopilot_and_dispatch_channels_source_guard(self):
-        import inspect
-        import src.domains.runtime.engine.scheduler as sched
-        import src.domains.runtime.pipeline.event_pipeline as ep
-        import src.domains.runtime.routes.webhook as wh
-        assert "allow_user=False" in inspect.getsource(
-            sched._execute_autopilot_remote), "Autopilot 入队预解析须禁个人档"
-        assert inspect.getsource(ep).count("allow_user=False") >= 3, (
-            "event_pipeline 派发/重派名字通道须禁个人档")
-        assert "allow_user=False" in inspect.getsource(wh), (
+        """AST 断言调用 kwargs（不用 getsource 文本计数）。"""
+        sched_resolve = _call_kwargs(
+            "src/domains/runtime/engine/scheduler.py", "resolve_skill_id")
+        assert sched_resolve and all(
+            kw.get("allow_user") is False for kw in sched_resolve), (
+            "Autopilot 预解析须禁个人档")
+        sched_enqueue = _call_kwargs(
+            "src/domains/runtime/engine/scheduler.py", "enqueue_task")
+        assert sched_enqueue and all(
+            kw.get("allow_user") is False for kw in sched_enqueue), (
+            "Autopilot 入队须透传 allow_user=False，避免 service 按名回退")
+
+        ep_dispatch = _call_kwargs(
+            "src/domains/runtime/pipeline/event_pipeline.py",
+            "resolve_skill_dispatch")
+        assert ep_dispatch and all(
+            kw.get("allow_user") is False for kw in ep_dispatch), (
+            "event_pipeline 派发名字通道须禁个人档")
+        ep_redispatch = _call_kwargs(
+            "src/domains/runtime/pipeline/event_pipeline.py", "resolve_skill_id")
+        assert ep_redispatch and all(
+            kw.get("allow_user") is False for kw in ep_redispatch), (
+            "event_pipeline VOD 重派名字通道须禁个人档")
+
+        wh_dispatch = _call_kwargs(
+            "src/domains/runtime/routes/webhook.py", "resolve_skill_dispatch")
+        assert wh_dispatch and all(
+            kw.get("allow_user") is False for kw in wh_dispatch), (
             "webhook a2a 派发名字通道须禁个人档")
 
 
 class TestMigration:
     """R3：存量 user 档 skill_id 幂等修复。"""
 
-    def _run(self):
+    def _run(self, conn=None):
         from src.domains.mgmt.migrations.scene_skill_pending_repair import (
             repair_scene_user_skill_ids)
-        return repair_scene_user_skill_ids()
+        return repair_scene_user_skill_ids(conn)
 
     def test_rewrite_and_clear_with_pending(self):
         repo_key = _repo_key()
@@ -236,15 +374,16 @@ class TestMigration:
             sid_repo = _mk_skill("repo", repo_key, s1)
             sid_u1 = _mk_skill("user", "424242", s1)
             sid_u2 = _mk_skill("user", "424242", s2)
-            _insert_scene(scene_id, repo_key, [
+            # 隔离内存库：report 计数只被种子行影响（不随共享库存量行漂移）
+            conn = _mem_conn(scene_rows=[(scene_id, repo_key, [
                 {"id": "issue", "tag": "issue", "skill": s1,
                  "skill_id": sid_u1, "enabled": True},
                 {"id": "qa", "tag": "qa", "skill": s2,
                  "skill_id": sid_u2, "enabled": True},
-            ])
-            report = self._run()
-            assert report["rewritten"] >= 1 and report["cleared"] >= 1
-            nodes = _scene_nodes(scene_id)
+            ])])
+            report = self._run(conn)
+            assert report["rewritten"] == 1 and report["cleared"] == 1
+            nodes = _mem_nodes(conn, scene_id)
             issue = next(n for n in nodes if n["id"] == "issue")
             qa = next(n for n in nodes if n["id"] == "qa")
             assert issue.get("skill_id") == sid_repo
@@ -252,13 +391,12 @@ class TestMigration:
             assert not qa.get("skill_id")
             assert qa.get("skill_pending") == s2
             # 幂等：第二次不变
-            report2 = self._run()
+            report2 = self._run(conn)
             assert report2["rewritten"] == 0 and report2["cleared"] == 0
             assert report2["filled"] == 0 and report2["pending_marked"] == 0
-            assert _scene_nodes(scene_id) == nodes
+            assert _mem_nodes(conn, scene_id) == nodes
         finally:
             _rm_skills(s1, s2)
-            _cleanup_scene(repo_key, scene_id)
 
     def test_already_cleared_history_row_gets_pending(self):
         """202611240002 已清 id 的历史行：仅 user 同名 → 补 skill_pending。"""
@@ -288,21 +426,72 @@ class TestMigration:
                 c.execute(
                     "INSERT INTO scene_market (name, scope, source, source_user_id, "
                     "nodes_json, is_active, repo_key) VALUES (?, 'user', 'user', 424242, ?, 1, '')",
-                    (name, json.dumps([{"id": "issue", "tag": "issue",
-                                        "skill": sname, "skill_id": sid_u,
-                                        "enabled": True}])))
+                    (name, json.dumps([
+                        {"id": "issue", "tag": "issue", "skill": sname,
+                         "skill_id": sid_u, "enabled": True},
+                        # 仅名字节点：user 市场行沿用 source_user_id 解析本人技能
+                        {"id": "qa", "tag": "qa", "skill": sname, "enabled": True}])))
                 market_id = c.lastrowid
                 db.commit()
             self._run()
             with db_lock:
                 row = db.cursor().execute(
                     "SELECT nodes_json FROM scene_market WHERE id=?", (market_id,)).fetchone()
-            assert json.loads(row[0])[0].get("skill_id") == sid_u
+            nodes = json.loads(row[0])
+            assert nodes[0].get("skill_id") == sid_u
+            assert nodes[1].get("skill_id") == sid_u, (
+                "user 市场行仅名字节点应沿用 source_user_id 回填本人技能")
         finally:
             if market_id:
                 with db_lock:
                     db.cursor().execute("DELETE FROM scene_market WHERE id=?", (market_id,))
                     db.commit()
+            _rm_skills(sname)
+
+    def test_legacy_migration_sets_and_clears_pending(self):
+        """202611240002（旧迁移）行为：user 档清 id + 置 pending；已收敛清 pending。"""
+        from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
+            backfill_scene_nodes_skill_id)
+        repo_key = _repo_key()
+        scene_id = f"mig4040old_{_unique()}"
+        s_repo = f"mig4040or_{_unique()}"
+        s_user = f"mig4040ou_{_unique()}"
+        try:
+            sid_repo = _mk_skill("repo", repo_key, s_repo)
+            sid_u = _mk_skill("user", "424242", s_user)
+            conn = _mem_conn(scene_rows=[(scene_id, repo_key, [
+                {"id": "issue", "tag": "issue", "skill": s_repo,
+                 "skill_id": sid_repo, "skill_pending": s_repo, "enabled": True},
+                {"id": "qa", "tag": "qa", "skill": s_user,
+                 "skill_id": sid_u, "enabled": True},
+            ])])
+            backfill_scene_nodes_skill_id(conn)
+            nodes = _mem_nodes(conn, scene_id)
+            issue = next(n for n in nodes if n["id"] == "issue")
+            qa = next(n for n in nodes if n["id"] == "qa")
+            assert issue.get("skill_id") == sid_repo
+            assert not issue.get("skill_pending"), "已收敛节点应清掉过期 pending"
+            assert not qa.get("skill_id")
+            assert qa.get("skill_pending") == s_user, "仅 user 档清 id 后须置 pending"
+        finally:
+            _rm_skills(s_repo, s_user)
+
+    def test_persist_scene_skill_ids_clears_pending(self):
+        """保存/应用链路 `_persist_scene_skill_ids` 收敛后清 pending。"""
+        from src.domains.mgmt.routes.scenes import _persist_scene_skill_ids
+        repo_key = _repo_key()
+        sname = f"mig4040p_{_unique()}"
+        try:
+            sid_repo = _mk_skill("repo", repo_key, sname)
+            nodes = [{"id": "issue", "tag": "issue", "skill": sname,
+                      "skill_id": sid_repo, "skill_pending": sname, "enabled": True}]
+            changed = _persist_scene_skill_ids(
+                nodes, repo_key, scene_id=f"sc4040p_{_unique()}")
+            assert nodes[0].get("skill_id") == sid_repo
+            assert "skill_pending" not in nodes[0], (
+                "已收敛到 repo 档后必须清掉待重选标记")
+            assert changed >= 1
+        finally:
             _rm_skills(sname)
 
     def test_979_backfill_no_user(self):
