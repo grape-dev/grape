@@ -220,7 +220,8 @@
       "branch_switching": "Switching...",
       "branch_change_success": "Analysis branch changed; re-analysis started",
       "branch_change_pending": "Branch changed; an analysis is still running ({reason})",
-      "branch_change_failed": "Failed to change branch: {msg}"
+      "branch_change_failed": "Failed to change branch: {msg}",
+      "picker_branch_truncated": "Branch list exceeded the upstream page limit; only the first 2000 entries are shown and may be incomplete"
     },
     "demands": {
       "title": "Organization Demands",

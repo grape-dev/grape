@@ -16,8 +16,12 @@
       :disabled="disabled"
       :aria-expanded="open ? 'true' : 'false'"
       :aria-controls="pid"
+      :aria-activedescendant="open && activeIndex >= 0 ? pid + '-opt-' + activeIndex : undefined"
       :title="error || ''"
       @click.stop="toggle"
+      @keydown.down.prevent="moveActive(1)"
+      @keydown.up.prevent="moveActive(-1)"
+      @keydown.enter.prevent="onEnter"
       @keydown.esc="close"
     >
       <span class="ag-lazy-select__value" :class="{ 'is-placeholder': !modelValue }">{{
@@ -38,13 +42,15 @@
         <div v-if="loading" class="ag-lazy-select__hint">{{ loadingText }}</div>
         <template v-else>
           <button
-            v-for="opt in options"
+            v-for="(opt, idx) in options"
+            :id="pid + '-opt-' + idx"
             :key="opt"
             type="button"
             class="ag-lazy-select__option"
-            :class="{ 'is-active': opt === modelValue }"
+            :class="{ 'is-active': idx === activeIndex }"
             role="option"
             :aria-selected="opt === modelValue"
+            @mouseenter="activeIndex = idx"
             @click.stop="choose(opt)"
           >
             {{ opt }}
@@ -76,12 +82,15 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'open'])
 
 const open = ref(false)
+const activeIndex = ref(-1)
 const btn = ref(null)
 const menu = ref(null)
 const menuStyle = ref({ top: '0px', left: '0px' })
 const pid = `aglazy-${Math.random().toString(36).slice(2, 9)}`
+// 与 .ag-lazy-select__menu 的 max-width / max-height（CSS 240px）保持一致，
+// 仅用于首帧定位；选项加载完成后菜单高度由内容决定。
 const MENU_W = 220
-const MENU_H_GUESS = 220
+const MENU_H_GUESS = 240
 
 function place() {
   const el = btn.value
@@ -110,19 +119,42 @@ function onViewport() {
 function onPeerOpen(event) {
   if (event && event.detail !== pid && open.value) close()
 }
+function openMenu() {
+  if (props.disabled) return
+  window.dispatchEvent(new window.CustomEvent('ag-lazy-select:open', { detail: pid }))
+  open.value = true
+  const selected = props.options.indexOf(props.modelValue)
+  activeIndex.value = selected >= 0 ? selected : 0
+  place()
+  emit('open')
+  document.addEventListener('click', onDoc)
+  window.addEventListener('scroll', onViewport, true)
+  window.addEventListener('resize', onViewport)
+}
 function toggle() {
   if (props.disabled) return
   if (open.value) {
     close()
     return
   }
-  window.dispatchEvent(new window.CustomEvent('ag-lazy-select:open', { detail: pid }))
-  open.value = true
-  place()
-  emit('open')
-  document.addEventListener('click', onDoc)
-  window.addEventListener('scroll', onViewport, true)
-  window.addEventListener('resize', onViewport)
+  openMenu()
+}
+function moveActive(delta) {
+  if (!open.value) {
+    openMenu()
+    return
+  }
+  const total = props.options.length
+  if (!total) return
+  activeIndex.value = (activeIndex.value + delta + total) % total
+}
+function onEnter() {
+  if (!open.value) {
+    openMenu()
+    return
+  }
+  const opt = props.options[activeIndex.value]
+  if (opt) choose(opt)
 }
 function close() {
   open.value = false

@@ -214,6 +214,39 @@ def test_batch_bind_resolves_branches_concurrently(monkeypatch):
     assert not broken, f"分支枚举未并发：{broken}"
 
 
+def test_batch_bind_checks_maintainer_before_branch_enumeration(monkeypatch):
+    """未授权仓库不得触发上游分支枚举（QA M-4）。"""
+    from src.domains.mgmt.routes import org_repos
+
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(UNBOUND_KEY)
+    branch_calls = []
+
+    def _deny(user, repo_key):
+        raise org_repos._permission_error()
+
+    def _branch_names(repo_key):
+        branch_calls.append(repo_key)
+        return ["main"]
+
+    monkeypatch.setattr(org_repos, "_repo_branch_names", _branch_names)
+    api = _client(monkeypatch)
+    monkeypatch.setattr(org_repos, "_require_repo_maintainer", _deny)
+    try:
+        r = api.post(
+            f"/api/orgs/{org_id}/repos/batch",
+            json={"repo_keys": [UNBOUND_KEY]},
+        )
+    finally:
+        _close()
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["failed"] == 1 and body["bound"] == 0
+    assert body["results"][0]["error_code"] == "PERMISSION_DENIED"
+    assert not branch_calls, "未授权仓库不应触发分支枚举"
+
+
 def test_batch_bind_accepts_branch_map(monkeypatch):
     org_id = _seed_org(UID, SLUG)
     _seed_repo(UNBOUND_KEY)

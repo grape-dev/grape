@@ -48,6 +48,10 @@ def _host_error_message(exc) -> str:
 # TTL 取分析文档建议区间 60~120s 的中值 90s；refresh=1 绕过，建分支主动失效）
 _BRANCHES_CACHE_TTL = 90.0
 
+# 与 VcsApiClient.paginate_pages 的默认 max_pages=20 对齐；校验侧
+# org_repos._BRANCH_LIST_MAX_PAGES 也用同一窗口，避免 UI 与校验口径不一致。
+_BRANCHES_MAX_PAGES = 20
+
 _branches_cache: dict = {}
 
 _branches_cache_lock = threading.Lock()
@@ -1764,9 +1768,10 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
     branches = []
     _err = None
     _log_prefix = f"List branches failed for {_pname} {owner}/{repo}"
+    truncated = False
     try:
         page = 1
-        while page <= 5:
+        while page <= _BRANCHES_MAX_PAGES:
             data = _client._card_or_legacy_get(f"{_path}?per_page=100&page={page}")
             if isinstance(data, dict) and data.get("error"):
                 # Issue #4169：上游错误 dict（{"error":"HTTP 404","status_code":404,...}）
@@ -1783,6 +1788,7 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
             if len(data) < 100:
                 break
             page += 1
+        truncated = page > _BRANCHES_MAX_PAGES
     except HTTPException:
         raise
     except Exception as e:
@@ -1793,7 +1799,7 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
             log_prefix=_log_prefix,
             retry_hint="可稍后重试；若持续失败请确认仓库地址与 Token 权限")
 
-    payload = {"branches": branches}
+    payload = {"branches": branches, "truncated": bool(truncated)}
     _branches_cache_put(_cache_key, payload)
     return {**payload, "cached": False}
 

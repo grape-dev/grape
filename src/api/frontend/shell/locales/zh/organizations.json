@@ -220,7 +220,8 @@
       "branch_switching": "切换中...",
       "branch_change_success": "分析分支已切换，已自动重新分析",
       "branch_change_pending": "分支已切换；当前分析任务仍在运行（{reason}）",
-      "branch_change_failed": "切换分支失败：{msg}"
+      "branch_change_failed": "切换分支失败：{msg}",
+      "picker_branch_truncated": "分支列表超过上游分页上限，仅展示前 2000 条，可能不完整"
     },
     "demands": {
       "title": "组织需求",

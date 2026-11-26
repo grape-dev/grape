@@ -672,6 +672,23 @@ def test_update_repo_branch_same_value_is_noop(client, monkeypatch):
     assert response.json()["analysis_triggered"] is False
 
 
+def test_update_repo_branch_requires_repo_maintainer(client, monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY, org_id=org_id)
+    monkeypatch.setattr(
+        org_repos, "_require_repo_maintainer",
+        lambda user, repo_key: (_ for _ in ()).throw(
+            org_repos._permission_error()))
+
+    response = api.put(
+        f"/api/orgs/{org_id}/repos/{REPO_KEY}/branch", json={"branch": "dev"})
+    assert response.status_code == 403, response.text
+    assert _bound_branch(REPO_KEY) == ""
+
+
 def test_update_repo_branch_rejects_unknown_branch(client):
     api, _current = client
     org_id = _seed_org(UID, SLUG)

@@ -9582,7 +9582,7 @@ register_migration(**_M_CLOUD_SB)
 # Issue #4366：events.agent_logs 拆条进 append-only 子表 + 存量 >100KB 大行清理（可回滚）。
 # 版本号 202611250016：基线前进后 202611250001..015 全部被占用（012=webhook_rejects_uuid_pk、
 # 013=payload_guard_uuid_pk、015=#4374 节点磁盘容量列；#4445 tmp-janitor 指标列原先占 014，
-# 现改号 202611260003），撞号会被版本表判「已执行」永久跳过，启动期还会 ERROR 报撞号。
+# 现改号 202611260010），撞号会被版本表判「已执行」永久跳过，启动期还会 ERROR 报撞号。
 from src.domains.runtime.migrations.event_agent_logs import MIGRATION as _M_EVENT_AGENT_LOGS
 register_migration(**_M_EVENT_AGENT_LOGS)
 # 2026-11-18 Issue #113/seq 9946：agent_runtimes 缺 runtime_type / runtime_info 两列，
@@ -11261,7 +11261,7 @@ def _post_add_managed_repo_analysis_branch() -> None:
 
 
 register_migration(
-    version="202611260003",
+    version="202611260010",
     name="add-managed-repo-analysis-branch",
     kind="safe",
     fn=_fn_add_managed_repo_analysis_branch,

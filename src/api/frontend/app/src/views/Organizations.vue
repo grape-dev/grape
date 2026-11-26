@@ -186,6 +186,11 @@
                           @update:model-value="changeLinkedRepoBranch(repo, $event)"
                         />
                         <span
+                          v-if="linkedBranchTruncated[repo.repo_key] && !linkedBranchLoading[repo.repo_key]"
+                          class="org-repo-map__branch-hint"
+                          >{{ ct('organizations.workbench.repos.picker_branch_truncated') }}</span
+                        >
+                        <span
                           v-if="linkedBranchUpdating[repo.repo_key]"
                           class="org-repo-map__branch-hint"
                           >{{ ct('organizations.workbench.repos.branch_switching') }}</span
@@ -922,6 +927,7 @@ const linkedBranchOptions = ref({})
 const linkedBranchLoading = ref({})
 const linkedBranchUpdating = ref({})
 const linkedBranchError = ref({})
+const linkedBranchTruncated = ref({})
 const mapBusy = ref(false)
 // 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
 // （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
@@ -957,6 +963,7 @@ const bindRepoBranches = ref({})
 const bindRepoBranchOptions = ref({})
 const bindRepoBranchLoading = ref({})
 const bindRepoBranchError = ref({})
+const bindRepoBranchTruncated = ref({})
 const showMapSummary = ref(false)
 const mapSummaryTitle = ref('')
 const mapSummary = ref({})
@@ -1604,6 +1611,10 @@ function loadLinkedBranchOptions(repo) {
         .map((x) => (typeof x === 'string' ? x : String((x && x.name) || '')))
         .filter(Boolean)
       linkedBranchOptions.value = { ...linkedBranchOptions.value, [key]: names }
+      linkedBranchTruncated.value = {
+        ...linkedBranchTruncated.value,
+        [key]: !!(d && d.truncated),
+      }
       linkedBranchError.value = {
         ...linkedBranchError.value,
         [key]: names.length
@@ -1642,6 +1653,7 @@ function changeLinkedRepoBranch(repo, value) {
     { branch: branch }
   )
     .then(function (d) {
+      if (!d || d.changed === false) return
       repo.analysis_branch = branch
       const mapRow = (repoMap.value || []).find((x) => x.repo_key === key)
       if (mapRow) mapRow.analysis_branch = branch
@@ -1677,6 +1689,7 @@ function openBindRepo() {
   bindRepoBranchOptions.value = {}
   bindRepoBranchLoading.value = {}
   bindRepoBranchError.value = {}
+  bindRepoBranchTruncated.value = {}
   bindRepoLoading.value = true
   G.API.get('/orgs/' + detailId.value + '/repos/available')
     .then(function (d) {
@@ -1745,6 +1758,10 @@ function loadBindRepoBranches(key) {
         .map((x) => (typeof x === 'string' ? x : String((x && x.name) || '')))
         .filter(Boolean)
       bindRepoBranchOptions.value = { ...bindRepoBranchOptions.value, [key]: names }
+      bindRepoBranchTruncated.value = {
+        ...bindRepoBranchTruncated.value,
+        [key]: !!(d && d.truncated),
+      }
       let pick = String(bindRepoBranches.value[key] || '')
       // 只有已勾选的仓库才自动兜底 main/dev；未勾选时保留空值，
       // 让用户点开下拉真正做出选择（选择后自动勾选该仓库）。

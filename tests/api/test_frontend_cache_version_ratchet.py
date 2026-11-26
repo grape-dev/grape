@@ -21,18 +21,18 @@ FROZEN = {
     'index.html': {
         'account-view.js': '71',
         'agent-view.js': '54',
-        'all-views.css': '96',
+        'all-views.css': '97',
         'api.js': '39',
         'app.css': '11',
         'app.js': '313',
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '79',
+        'autopilot-view.js': '80',
         'browser-check.js': '1',
         'chat-view.js': '65',
-        'dashboard-view.js': '98',
+        'dashboard-view.js': '99',
         'deeplink.js': '1',
-        'event-view.js': '69',
+        'event-view.js': '70',
         'faro.js': '9',
         'feedback-dialog.js': '50',
         'host-status.js': '1',
@@ -45,14 +45,14 @@ FROZEN = {
         'oauth-buttons.js': '2',
         'observability-view.js': '62',
         'onboarding-view.js': '14',
-        'organizations.js': '89',
+        'organizations.js': '90',
         'pipeline.js': '58',
         'platform-icons.js': '2',
         'plugins.js': '58',
         'pwd-blocklist.js': '3',
         'repos-view.js': '71',
-        'runtimes-view.js': '98',
-        'sandbox-view.js': '16',
+        'runtimes-view.js': '99',
+        'sandbox-view.js': '17',
         'scene-market.js': '63',
         'skills-view.js': '67',
         'tokens.css': '2',
@@ -166,7 +166,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('96', '5b1cc5f5cdcac009')
+ALL_VIEWS = ('97', 'e5a0b702117d0fb0')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

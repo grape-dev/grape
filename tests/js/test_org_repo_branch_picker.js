@@ -80,9 +80,23 @@ check('已关联仓库列表可切换分支并自动重分析', function () {
 check('懒加载下拉：默认显示触发器，打开后才请求选项', function () {
   assert.ok(/emit\('open'\)/.test(LAZY), '下拉打开时必须通知父组件加载');
   assert.ok(/<Teleport to="body">/.test(LAZY), '菜单需 Teleport 避免被滚动容器裁切');
-  assert.ok(/v-if="open"/.test(LAZY) && /v-for="opt in options"/.test(LAZY),
+  assert.ok(/v-if="open"/.test(LAZY) && /v-for="\(opt, idx\) in options"/.test(LAZY),
     '选项加载完成后菜单应原位刷新');
   assert.ok(/v-if="loading"/.test(LAZY), '加载中应有占位提示');
+});
+
+check('分支列表截断会在 UI 明示，且懒加载下拉支持键盘', function () {
+  const bindLoad = funcBody('loadBindRepoBranches');
+  const linkedLoad = funcBody('loadLinkedBranchOptions');
+  assert.ok(/d && d\.truncated/.test(bindLoad), '关联弹窗应消费 truncated');
+  assert.ok(/d && d\.truncated/.test(linkedLoad), '已关联列表应消费 truncated');
+  assert.ok(ORGS.includes('organizations.workbench.repos.picker_branch_truncated'),
+    '缺少截断提示 i18n key');
+  assert.ok(/@keydown\.down\.prevent="moveActive\(1\)"/.test(LAZY),
+    '下拉应支持上下键');
+  assert.ok(/@keydown\.enter\.prevent="onEnter"/.test(LAZY),
+    '下拉应支持 Enter 选择');
+  assert.ok(/aria-activedescendant/.test(LAZY), '缺少 aria-activedescendant');
 });
 
 check('已关联仓库下拉受权限/加载/切换态保护', function () {

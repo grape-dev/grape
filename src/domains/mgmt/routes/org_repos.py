@@ -227,7 +227,11 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     return {"repos": out, "org_repo_key": org_repo_key}
 
 
+# 与 VcsApiClient.paginate_pages 的默认窗口一致：单页 100 × 20 页 = 2000 分支，
+# 覆盖当前最大仓库（VOD-Project 实测 69 分支）且有充足余量；UI 侧同窗口。
 _BRANCH_LIST_MAX_PAGES = 20
+# 与 knowledge worker pool 的 4 路并发对齐；批量落库仍串行，4 路只用于上游
+# 鉴权/分支枚举，避免 DB 锁串行时把 VCS 连接池打满。
 _BATCH_BIND_WORKERS = 4
 
 
@@ -316,12 +320,14 @@ def _resolve_analysis_branch(repo_key: str, requested: str = "") -> str:
 
 
 def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
-              branch: str = "", pre_resolved_branch: "str | None" = None) -> dict:
+              branch: str = "", pre_resolved_branch: "str | None" = None,
+              pre_authorized: bool = False) -> dict:
     """单个仓库关联核心（单条/批量路由共用；鉴权由调用方完成）。
 
     pre_resolved_branch：批量路由已并发解析好的分支，避免每仓再打一次上游。
     """
-    _require_repo_maintainer(user, repo_key)
+    if not pre_authorized:
+        _require_repo_maintainer(user, repo_key)
 
     row = get_managed_repo_binding(repo_key)
     if not row:
@@ -449,10 +455,14 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
     if pending:
         with ThreadPoolExecutor(
                 max_workers=min(_BATCH_BIND_WORKERS, len(pending))) as pool:
+            def _prepare(slot):
+                # 先在并发 worker 内完成 maintainer 授权，再做分支枚举；
+                # 未授权仓库不会触发额外的上游分支调用（QA M-4）。
+                _require_repo_maintainer(user, slot["repo_key"])
+                return _resolve_analysis_branch(slot["repo_key"], slot["branch"])
+
             futures = {
-                pool.submit(_resolve_analysis_branch, s["repo_key"], s["branch"]):
-                    s["repo_key"]
-                for s in pending
+                pool.submit(_prepare, s): s["repo_key"] for s in pending
             }
             for fut, repo_key in list(futures.items()):
                 try:
@@ -490,6 +500,7 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
                 org, org_id, user, slot["repo_key"],
                 branch=slot["branch"],
                 pre_resolved_branch=resolved.get(slot["repo_key"]),
+                pre_authorized=True,
             )
             results.append({
                 "repo_key": slot["repo_key"], "ok": True, "repo": payload})
@@ -518,12 +529,15 @@ def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
     if bool(row.get("is_org_repo")):
         raise _error(400, "ORG_REPO_NOT_ANALYZED", "组织自动仓库不参与仓库地图分析")
     repo_key = str(row.get("repo_key") or repo_key)
+    # 与 bind/transfer/unbind 同口径：改分支也是仓库级写操作，要求 maintainer。
+    _require_repo_maintainer(user, repo_key)
     resolved = _resolve_analysis_branch(repo_key, body.branch)
     old_branch = str(row.get("analysis_branch") or "")
     if resolved == old_branch:
         return {
             "ok": True, "repo_key": repo_key, "analysis_branch": resolved,
             "changed": False, "analysis_triggered": False,
+            "analysis": {"scheduled": False, "reason": "unchanged"},
         }
     set_managed_repo_analysis_branch(repo_key, org_id, resolved)
     _audit_branch_set(org_id, repo_key, user, old_branch, resolved,
