@@ -34,3 +34,31 @@
 - 信号注册不接管退出：handler 只记录并链式调用前一个 handler。
 - 分段 purge 保留原有幂等语义（select→delete 按 id），失败可下轮重跑。
 - last_error 写失败只 debug，不改变响应码与 `consumed` 终态。
+
+## PR #2328 审查返工（Required）
+
+- **R1 启动计数（A 组）**：`record_start` / `emit_exit` 按 `boot_id` 只计一次
+  （`_START_BOOT` / `_EXIT_BOOT` 守卫），同一 boot 重复触达不再写第二条日志、
+  不再自增；`install_metrics` 新建 Counter 时用 `_TOTALS` 累计值重放一次，
+  解决「入口 install_lifecycle 早于 observability 注册」的补计需求而不重复计数。
+  验收：`mark_service` + `record_start` 重复调用后 start=1、exit=1。
+- **R2 配对告警（A 组）**：`increase(start[1h]) > increase(exit[1h])` 对「仍在运行」
+  的进程天然成立 → 长期误报。改 boot 维度判定：启动时读跨 boot 标记
+  （`GRAPE_LIFECYCLE_STATE_DIR`，默认 `data/.lifecycle`，原子写、写失败静默降级），
+  只对「同一 service、pid 已消失、clean_exit=false」的上一个 boot 计一次
+  `grape_service_lifecycle_unpaired_boots_total{service}` 并落
+  `service_lifecycle: unpaired_previous_boot previous_boot_id=... boot_id=...`；
+  运行中 / 已干净退出 / 并发同类实例都不计入。`deploy/alerts.yml` 与
+  `deploy/loki-rules.yml` 改为该正向信号，不再比较 start/exit 增量或行数。
+- **R3 webhook 500（C 组）**：`record_webhook_failure` 由 UPDATE 改 upsert——
+  插入 `status=orphan_5xx` 占位行（不可被 claim）并 `ON CONFLICT(repo_key,
+  delivery_id)` 更新 `last_error`/`attempts+1`，让 enqueue 失败（已 rollback）
+  与仓删失败（不入队）两条路径一定落得下现场；`enqueue_webhook` 命中占位行时
+  升级为 pending（不把上游重投吞成 duplicate）；占位行按 dead 同口径 7 天归档。
+  两条 500 分支复用 `exception_handlers.log_api_error` 落四项 ERROR
+  （`API error (/webhook/gitcode): exc_type=... exc_repr=... request_id=...` + 截断栈），
+  响应带 `X-Request-ID`，外层未处理异常仍只由全局处理器打一条 ERROR（不重复）。
+- **R4 测试**：补计数平衡、运行中/已死 boot 判定、占位行 upsert 与升级、
+  两条 500 的日志与落库用例；修复 B 组分段 purge 引入的
+  `test_purge_only_touches_consumed_and_dead` 回归（假 DB 无 `fetchall` → 改真实
+  sqlite，断言 consumed/dead/超期 pending/占位行四类清扫与归档）。

@@ -23,10 +23,12 @@
 |------|------|
 | 退出注册面 | SIGTERM/SIGINT + atexit + lifespan + 未捕获异常，reason 优先级去重 |
 | 启动-退出配对键 | 启动序列行追加 `boot_id`（只追加不改格式） |
+| 计数口径 | 每 `boot_id` 的 start/exit 各计一次（注册/入口/lifespan 重复触达不去重会误报） |
+| 配对判定 | 启动时判定「上一个 boot 有 start、进程已消失、无配对 exit」，运行中进程不参与比较 |
 | 锁超限处理 | 只告警 + 计数 + 栈采样 + 分段，不 kill |
 | bg 任务改造 | 机制先行；本次实证超限链路（inbox purge / 消费 to_thread）命名 + 分段 |
-| last_error 写入 | 全局 db_lock 外独立短事务，失败吞掉不改响应码 |
-| request_id | 复用请求头/作用域，缺失才生成并回写响应头 |
+| last_error 写入 | 全局 db_lock 外独立短事务 upsert（占位行保证命中），失败吞掉不改响应码 |
+| request_id | 复用请求头/作用域，缺失才生成并回写响应头（含路由自返 500 的分支） |
 
 ## 验收
 
