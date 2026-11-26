@@ -27,6 +27,7 @@ ensure_local() {  # $1=port  $2=datadir  $3=socket
     --bind-address=0.0.0.0 --socket="$3" --mysqlx=0 --pid-file="$2/mysqld.pid" \
     --log-error="$2/error.log" --secure-file-priv="$2/files" \
     --innodb-buffer-pool-size=256M --skip-name-resolve \
+    --binlog-expire-logs-seconds="${RDS_BINLOG_EXPIRE_SECONDS:-86400}" \
     --max-connections="${RDS_MAX_CONNECTIONS:-500}" </dev/null >/dev/null 2>&1 &
   for _ in $(seq 1 20); do sleep 1; ss -ltn 2>/dev/null | grep -q ":$1 " && return 0; done
   echo "[ensure] :$1 未起来（看 $2/error.log）" >&2; return 1
@@ -47,7 +48,9 @@ cmd = (f"setsid {rds_home}/bin/mysqld8 --no-defaults --user=root --datadir={rds_
        f"--port={port} --bind-address=0.0.0.0 --socket=/tmp/mysql-runtime.sock --mysqlx=0 "
        f"--pid-file={rds_home}/runtime/mysqld.pid --log-error={rds_home}/runtime/error.log "
        f"--secure-file-priv={rds_home}/runtime/files --innodb-buffer-pool-size=512M "
-       f"--skip-name-resolve --max-connections={os.environ.get('RDS_MAX_CONNECTIONS', '500')} "
+       f"--skip-name-resolve --binlog-expire-logs-seconds="
+       f"{os.environ.get('RDS_BINLOG_EXPIRE_SECONDS', '86400')} "
+       f"--max-connections={os.environ.get('RDS_MAX_CONNECTIONS', '500')} "
        f"</dev/null >/dev/null 2>&1 & sleep 8; ss -ltn | grep {port} || true")
 c.exec_command(cmd, timeout=60)
 c.close()
