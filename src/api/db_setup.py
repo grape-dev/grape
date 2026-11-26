@@ -5522,7 +5522,7 @@ def _mig_issue3349_issue_repo_title_index() -> None:
 
 
 register_migration(
-    "202611240003", "issue3349_issue_repo_title_index", "safe",  # Issue #3349: renumbered from 202611190001 (below baseline max 202611240002)
+    "202611260015", "issue3349_issue_repo_title_index", "safe",  # Issue #3349: 3rd renumber — 202611240003 was stamped in prod by add-agent-tasks-event-seq-status-index (11-24 line), taken from 202611190001
     _mig_issue3349_issue_repo_title_index,
     # `issue` 台账归 runtime 域（configs/table_ownership.json），必须登记到 owner 域执行：
     # 按默认 mgmt 域跑时连接里没有 issue 表，CREATE INDEX 抛错被兜底吞掉，迁移照样盖章，
