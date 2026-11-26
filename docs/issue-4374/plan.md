@@ -120,7 +120,7 @@ sweeper 每轮末尾调 `sweep_disk_retention_once()`：
 1. **摘流（立即生效）**：在 runtime 库把目标节点凭据置 `cleanup_failed`：
    ```sql
    UPDATE runtime_credentials SET disk_pressure_state='cleanup_failed'
-    WHERE device_name='ecs-grape-worker-sre-001-0002';
+    WHERE device_name='<worker-node-sre-a>';
    ```
    claim 守卫读到即拒绝该节点（`grape_claim_skip_disk_total{reason="cleanup_failed"}`）。
    ⚠️ 该列**不是持久开关**：节点自身 sweeper 清理成功会把该列写回空串，因此长期摘流
@@ -138,7 +138,7 @@ sweeper 每轮末尾调 `sweep_disk_retention_once()`：
    ```
    ```sql
    SELECT device_name, disk_avail_bytes, disk_inode_avail, disk_reported_at, disk_pressure_state
-     FROM runtime_credentials WHERE device_name='ecs-grape-worker-sre-001-0002';
+     FROM runtime_credentials WHERE device_name='<worker-node-sre-a>';
    ```
 5. **恢复**：扩容或清理到 `disk_avail_bytes >= RUNTIME_CLAIM_MIN_DISK_AVAIL_BYTES`
    （默认 2 GiB）且 inode 足够后，下一轮 sweeper 成功即自动清除 `cleanup_failed`；

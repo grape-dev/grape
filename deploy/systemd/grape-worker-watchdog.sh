@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # grape-worker-watchdog.sh — Grape worker 看门狗（Issue #4438 仓库受控版）
 #
-# 背景（Issue #4438，ecs-grape-master-004 生产事故）：旧版 /usr/local/bin 脚本在
+# 背景（Issue #4438，example-worker-001 生产事故）：旧版 /usr/local/bin 脚本在
 # worker 启动窗口（实测 14–16s，内存压力下更久）把「启动中」误判为 wedged，
 # 47 分钟自激重启 37 次、nginx 502 共 18,267 次。四处叠加缺陷与本版修复：
 #   ① 无启动宽限：tcp 探活必然把启动期计为失败

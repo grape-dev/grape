@@ -24,7 +24,7 @@ from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:issue4410/test"
 NUM = "4410"
-PATH = "/root/grape-workspaces/gitcode/grape-dev/grape/issues/4410/coding"
+PATH = "/tmp/grape-workspaces/issue-4410/coding"
 BASELINE_TEXT = (
     "workspace baseline mismatch: issue=#4410 "
     f"path={PATH} expected_baseline=arch-weekly-11-ljt "

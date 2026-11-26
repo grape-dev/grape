@@ -16,9 +16,9 @@
 
 | 节点 | 根分区可用 | 事实 |
 |---|---|---|
-| `ecs-grape-worker-sre-001-0002` | **0 字节** | 24h 曲线每采样点均为 0，且 5 个引擎（opencode/codearts/hermes/codex/aishell）仍在接单 |
-| `ecs-grape-worker-issue-001-0002` | **0 字节** | 24h 内反复见底后恒 0 |
-| `ecs-grape-worker-coding-001-0003` | 0.48 GB | 14:41 曾为 0 |
+| `<worker-node-sre-a>` | **0 字节** | 24h 曲线每采样点均为 0，且 5 个引擎（opencode/codearts/hermes/codex/aishell）仍在接单 |
+| `<worker-node-issue-a>` | **0 字节** | 24h 内反复见底后恒 0 |
+| `<worker-node-coding-a>` | 0.48 GB | 14:41 曾为 0 |
 
 - QA 任务 `t_a6f4772749cf`（seq=109297）在 reasoning 里留下 `No space left on device`
   → 依赖安装与全量套件验证中断，任务无法给出有效审查结论；

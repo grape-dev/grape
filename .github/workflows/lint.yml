@@ -255,3 +255,28 @@ jobs:
         # 接入后 rollup 读侧回归才有门禁，PR 描述的用例计数在 CI 可复算。
         run: |
           python -m pytest -q tests/insight/test_obs_metric_rollup.py
+
+      - name: Registered migration version ledger regression (issue #4459)
+        # PR #2332 QA 复审 Critical：arch-weekly-11-ljt → weekly-13 第 30 次同步带入
+        # 3 处迁移版本号与 base 已盖章号撞车（agent_logs 014 / 跨单审计 001 /
+        # tool_call_id 002），旧号会被版本表判「已执行」永久跳过、DDL 永不执行。
+        # 本步把撞号守卫（静态 AST + 运行时注册表）与实际跑登记式迁移的用例纳入 CI，
+        # 任何分支同步再撞 base 号直接在 PR 上变红，无需等到合入后线上 Unknown column。
+        run: |
+          python -m pytest -q tests/api/test_migration_track_guard.py \
+                            tests/api/test_issue_4445_tmp_metrics_columns.py \
+                            tests/api/test_issue4374_node_disk_columns_migration.py \
+                            tests/runtime/test_issue_4366_agent_logs_append.py \
+                            tests/runtime/test_issue_4446_release_guard_cross_issue.py \
+                            tests/runtime/test_issue_3819_tool_finish_attribution.py
+
+      - name: Cross-line merge result health regression (issue #4459)
+        # PR #2332 QA 复审 Required：合并结果里 #4356 issue.stage 回填与 #4326 契约完整性
+        # 门禁的新增回归此前只在本地跑过，CI 无入口；两次分支同步引起的版本号/契约漂移
+        # 都不会在 PR 上暴露。纳入后 PR 描述的用例计数在 CI 可直接复算。
+        run: |
+          python -m pytest -q tests/contracts/test_issue_4326_merged_contract_gate.py \
+                            tests/runtime/test_issue_4356_issue_stage_backfill.py \
+                            tests/runtime/test_issue_4356_issue_card_stage.py \
+                            tests/runtime/test_issue_4356_mine_stage_warn_dedup.py \
+                            tests/runtime/test_issue_4356_stage_empty_exit.py

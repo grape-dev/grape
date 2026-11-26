@@ -81,7 +81,7 @@ def obs_storage(monkeypatch):
         fake = FakeClient(resp=resp, exc=exc)
         monkeypatch.setattr(obs_mod, "ObsClient", lambda **kw: fake)
         return obs_mod.ObsStorage(endpoint="https://obs.cn-north-4.myhuaweicloud.com",
-                                  bucket="obs-grape-dev-file", access_key="AK",
+                                  bucket="example-bucket", access_key="AK",
                                   secret_key="SK", prefix="grape/test")
 
     return _make

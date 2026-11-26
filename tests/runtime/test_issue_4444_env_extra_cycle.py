@@ -281,7 +281,7 @@ def test_reenencrypt_due_respects_hourly_interval():
 def test_alert_deduped_per_row_and_carries_agent(monkeypatch):
     logs = _Capture()
     monkeypatch.setattr(sec, "log", logs)
-    monkeypatch.setenv("GRAPE_HOSTNAME", "ecs-grape-master-001")
+    monkeypatch.setenv("GRAPE_HOSTNAME", "example-worker-001")
     plain = json.dumps({"MY_API_KEY": "sek-4444-leak"})
 
     decrypt_env_extra(plain, task_id="t_row_a", agent_type="qa", plaintext_policy="report")

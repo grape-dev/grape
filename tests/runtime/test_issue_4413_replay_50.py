@@ -118,7 +118,7 @@ def _obs_storage(monkeypatch, request_id):
     monkeypatch.setattr(_cfg, "OBS_PREFIX", "grape/test")
     monkeypatch.setattr(obs_mod, "ObsClient", lambda **kw: DeniedClient(request_id))
     return obs_mod.ObsStorage(endpoint="https://obs.cn-north-4.myhuaweicloud.com",
-                              bucket="obs-grape-dev-file", access_key="AK",
+                              bucket="example-bucket", access_key="AK",
                               secret_key="SK", prefix="grape/test")
 
 

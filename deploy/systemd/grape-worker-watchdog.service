@@ -13,7 +13,7 @@
 #
 # 端口口径：默认探活 127.0.0.1:38083（与 scripts/grape-systemd-run.sh、
 # scripts/install-grape-systemd.sh 的 worker=38083 事实源一致）；
-# 旧单机 8083 部署（如 ecs-grape-master-004）在 /etc/grape/grape.env 覆写：
+# 旧单机 8083 部署（如 example-worker-001）在 /etc/grape/grape.env 覆写：
 #   GRAPE_WATCHDOG_PORT=8083
 # 其余可调参数（GRAPE_WATCHDOG_INTERVAL/GRACE/THRESHOLD/READY_TIMEOUT/GIVEUP_ROUNDS/
 # BACKOFF/UNIT/STATE_DIR/LOG_FILE）见脚本头部注释。
