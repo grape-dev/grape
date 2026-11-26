@@ -11247,11 +11247,22 @@ def _fn_add_managed_repo_analysis_branch() -> None:
         db.commit()
 
 
+def _post_add_managed_repo_analysis_branch() -> None:
+    if _owned_skip("managed_repos", "check analysis_branch"):
+        return
+    with db_lock:
+        c = db.cursor()
+        cols = _managed_repos_columns(c)
+    if "analysis_branch" not in cols:
+        raise RuntimeError("managed_repos.analysis_branch missing after migration")
+
+
 register_migration(
     version="202611260003",
     name="add-managed-repo-analysis-branch",
     kind="safe",
     fn=_fn_add_managed_repo_analysis_branch,
+    post_check=_post_add_managed_repo_analysis_branch,
 )
 
 
