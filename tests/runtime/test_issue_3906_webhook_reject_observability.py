@@ -13,7 +13,9 @@
 4. `deploy/alerts.yml` 的 `GrapeWebhookRejected` 与 `GrapeWebhookRejectRatioHigh` 两条规则存在，
    比率规则**必须是计数口径**（`increase`）+ 最小投递量闸门（PR #2168 复审 Required）；
 5. 拒绝路径只读一次 mgmt 配置（token 与 hook id 同源）、`webhook_id` 脏值不炸验签
-   （PR #2168 复审 Optional）。
+   （PR #2168 复审 Optional）；
+6. 变基后复审收口：空 token 归 `missing_credentials`（枚举自洽）、未装 prometheus_client
+   时 `install()` 降级 no-op（PR #2168 复审 Optional）。
 """
 import json
 import os
@@ -301,3 +303,28 @@ def test_webhook_id_dirty_column_does_not_break_auth_read(monkeypatch):
     assert cfg["webhook_token"] == _EXPECTED
     assert W._hook_id_label(cfg) == "absent"
     assert W._hook_id_label({"webhook_id": 77}) == "77"
+
+
+# =====================================================================
+# 6. 复审第二轮（PR #2168 变基后）：枚举自洽 + 依赖缺失不炸启动
+# =====================================================================
+
+def test_gitcode_missing_token_counts_missing_credentials(monkeypatch, registry):
+    """完全没带 token 必须记 `missing_credentials`，而不是 `token_mismatch`（复审 Optional）。
+
+    两者处置相反：token_mismatch = 平台 Secret 与 Grape 配置不一致（删陈旧 hook / 统一
+    Secret）；missing_credentials = 平台侧根本没配 Secret（去平台补一条）。混记会把值班
+    派到错误方向；日志侧 `reason=absent` 与指标枚举必须同口径。
+    """
+    monkeypatch.setattr(W, "_webhook_config",
+                        lambda repo, provider: {"webhook_token": _EXPECTED})
+
+    body = json.dumps({"project": {"path_with_namespace": _REPO}}).encode()
+    r = TestClient(app).post("/webhook/gitcode", content=body)   # 无 X-Gitcode-Token
+
+    assert r.status_code == 403
+    assert _sample(registry, "grape_webhook_rejected_total",
+                   {"provider": "gitcode", "reason": "missing_credentials"}) >= 1.0
+    assert registry.get_sample_value(
+        "grape_webhook_rejected_total",
+        {"provider": "gitcode", "reason": "token_mismatch"}) is None

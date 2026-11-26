@@ -1377,7 +1377,11 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
                     f"managed_hook={_hook_id_label(_wh_cfg)} "
                     f"ip={client_host} xff={xff or 'none'}")
         _record_webhook_reject(repo, "gitcode", event_header, client_host, token, expected)
-        _webhook_metrics.record_reject("gitcode", "token_mismatch")
+        # Issue #3906 复审 Optional：完全没带 token（`_reason=absent`）与「Secret 不一致」
+        # 是两件事，分派到不同枚举——否则 `missing_credentials` 永不命中，值班按 reason
+        # 会被派去查 Secret，而现场其实是平台侧没配 Secret。
+        _webhook_metrics.record_reject(
+            "gitcode", "missing_credentials" if _reason == "absent" else "token_mismatch")
         return JSONResponse(status_code=403, content={"code": 403, "message": "invalid webhook token"})
 
     log.info(f"Webhook: token OK, repo={repo}, event={event_header}")
