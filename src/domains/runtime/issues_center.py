@@ -3483,6 +3483,7 @@ def _dedup_hard_error_for(upstream_code: int, *, using_user_token: bool,
                 "code": 401,
                 "message": f"查重失败，{GITCODE_USER_TOKEN_INVALID_MSG}",
                 "action": "reauth_required",
+                "trace_id": trace_id,
                 "idempotency_key": idempotency_key,
             })
         return HTTPException(status_code=401, detail={
@@ -4678,10 +4679,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     _old_path = os.path.join(_attach_base_dir(owner, rname, "pending"), _fname)
                     _new_dir = _attach_base_dir(owner, rname, str(issue_num))
                     os.makedirs(_new_dir, exist_ok=True)
-                try:
-                    os.rename(_old_path, os.path.join(_new_dir, _fname))
-                except Exception as _e:
-                    log.warning(f"attachment file rename failed: {_e}")
+                    try:
+                        os.rename(_old_path, os.path.join(_new_dir, _fname))
+                    except Exception as _e:
+                        log.warning(f"attachment file rename failed: {_e}")
     # Issue #4450：查重降级建单 → 后台补查重（延迟后跑一次 exclude VCS 探针；
     # 确认与既有单重复 → 自动关单 + 回链原单，未命中则降级建单就此成立）
     if _dedup_skipped and created:

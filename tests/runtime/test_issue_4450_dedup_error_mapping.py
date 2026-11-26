@@ -545,3 +545,57 @@ def test_standard_task_429_maps_to_429(monkeypatch):
     monkeypatch.setattr(ics, "_find_open_issue_by_title", _raise_429)
     r = ics.create_standard_task(f"{OWNER}/{REPO}", "引导任务", "desc", "bot-tok")
     assert r["ok"] is False and r["code"] == 429 and r.get("retryable") is True
+
+
+# ===== 回归（PR review Required）：OBS 模式附件迁移不得走本地 rename =====
+
+async def test_obs_attachment_migration_copies_deletes_without_rename(monkeypatch, caplog):
+    """OBS 存储模式：待办附件 copy 到新单号 + 删旧对象，绝不执行本地 os.rename。
+
+    缩进回归会让 try/rename 落到 for 循环层级，OBS 分支下 _old_path/_new_dir
+    未定义即 NameError，被 except 吞成逐附件「attachment file rename failed」告警。
+    """
+    class _FakeObs:
+        def __init__(self):
+            self.saved = {}
+            self.deleted = []
+
+        def read_bytes(self, key):
+            return b"payload" if key.endswith("/pending/pic.png") else None
+
+        def save_bytes(self, key, data):
+            self.saved[key] = data
+            return key
+
+        def delete_object(self, key):
+            self.deleted.append(key)
+            return True
+
+    _patch_create_path(monkeypatch, lambda *a, **k: {"number": 612})
+    monkeypatch.setattr(ics, "_find_open_issue_by_title", lambda *a, **k: None)
+    monkeypatch.setattr(ics, "_schedule_post_create_dedup_recheck", lambda *a, **k: None)
+    _atts = [{"filename": "pic.png", "url": "/static/x/pic.png",
+              "size": 7, "is_image": True}]
+    monkeypatch.setattr(ics, "_attach_list", lambda *a, **k: list(_atts))
+    fake = _FakeObs()
+    monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: fake)
+
+    result = await ics.create_task_via_issue(_body("t-obs-att"), USER)
+
+    assert result["created"] is True
+    old_key = ics._attach_obs_key(OWNER, REPO, "pending", "pic.png")
+    new_key = ics._attach_obs_key(OWNER, REPO, "612", "pic.png")
+    assert fake.saved.get(new_key) == b"payload", "OBS 模式必须 copy 到新单号"
+    assert old_key in fake.deleted, "OBS 模式迁移后必须删除 pending 旧对象"
+    assert "attachment file rename failed" not in caplog.text, (
+        "OBS 模式不得执行本地 os.rename（缩进回归会把未定义的 _old_path 抛成 NameError）")
+
+
+# ===== Nit：401 user_token 分支 detail 补 trace_id（与 403/429/404/502 口径一致）=====
+
+def test_dedup_hard_error_user_401_carries_trace_id():
+    exc = ics._dedup_hard_error_for(401, using_user_token=True,
+                                    trace_id="tr_abc123", idempotency_key="k")
+    assert exc.status_code == 401
+    assert exc.detail["action"] == "reauth_required"
+    assert exc.detail["trace_id"] == "tr_abc123"
