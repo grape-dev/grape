@@ -12,6 +12,8 @@ const path = require('path');
 
 const ORGS = fs.readFileSync(
   path.resolve(__dirname, '../../src/api/frontend/app/src/views/Organizations.vue'), 'utf8');
+const LAZY = fs.readFileSync(
+  path.resolve(__dirname, '../../src/api/frontend/app/src/components/ui/AGLazySelect.vue'), 'utf8');
 
 function funcBody(name) {
   const start = ORGS.indexOf('function ' + name + '(');
@@ -49,16 +51,22 @@ check('未选分支不能提交，批量请求携带 branches', function () {
     '批量提交必须同时携带 repo_keys 与 branches');
 });
 
-check('每个已选仓库渲染分支下拉', function () {
-  assert.ok(/v-if="bindRepoSelected\.includes\(r\.repo_key\)"/.test(ORGS),
-    '分支选择应只对已勾选仓库展示');
-  assert.ok(/v-model="bindRepoBranches\[r\.repo_key\]"/.test(ORGS),
-    '分支下拉必须绑定该仓库的选中分支');
-  assert.ok(/picker_branch_placeholder/.test(ORGS), '缺少分支占位提示');
+check('每个仓库默认展示分支下拉，点击后才查询分支', function () {
+  assert.ok(!/v-if="bindRepoSelected\.includes\(r\.repo_key\)"\s+class="org-bind__branch"/.test(ORGS),
+    '分支下拉不应在勾选后才出现');
+  const body = funcBody('setBindRepoBranch');
+  assert.ok(/bindRepoSelected\.value\.concat\(key\)/.test(body),
+    '选择分支后应自动勾选该仓库');
+  assert.ok(/@open="loadBindRepoBranches\(r\.repo_key\)"/.test(ORGS),
+    '分支列表应在用户点开下拉时才查询');
 });
 
 check('已关联仓库列表可切换分支并自动重分析', function () {
   assert.ok(/const linkedBranchOptions = ref\(\{\}\)/.test(ORGS), '缺少已关联分支选项状态');
+  assert.ok(!/forEach\(loadLinkedBranchOptions\)/.test(ORGS),
+    '打开详情时不应预取所有仓库分支');
+  assert.ok(/@open="loadLinkedBranchOptions\(repo\)"/.test(ORGS),
+    '分支列表应在用户点开下拉时才查询');
   const loadBody = funcBody('loadLinkedBranchOptions');
   assert.ok(/\/scenes\/branches\//.test(loadBody), '已关联仓库需加载分支列表');
   const body = funcBody('changeLinkedRepoBranch');
@@ -67,6 +75,14 @@ check('已关联仓库列表可切换分支并自动重分析', function () {
   assert.ok(/branch === old/.test(body), '分支未变化时不应重复触发分析');
   assert.ok(/analysis_triggered/.test(body), '需按后端结果提示是否已触发分析');
   assert.ok(/setTimeout\(loadRepoMap/.test(body), '切换分支后应刷新仓库地图');
+});
+
+check('懒加载下拉：默认显示触发器，打开后才请求选项', function () {
+  assert.ok(/emit\('open'\)/.test(LAZY), '下拉打开时必须通知父组件加载');
+  assert.ok(/<Teleport to="body">/.test(LAZY), '菜单需 Teleport 避免被滚动容器裁切');
+  assert.ok(/v-if="open"/.test(LAZY) && /v-for="opt in options"/.test(LAZY),
+    '选项加载完成后菜单应原位刷新');
+  assert.ok(/v-if="loading"/.test(LAZY), '加载中应有占位提示');
 });
 
 check('已关联仓库下拉受权限/加载/切换态保护', function () {

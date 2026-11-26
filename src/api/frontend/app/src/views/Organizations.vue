@@ -169,45 +169,27 @@
                     <span class="org-repo__meta">{{ repo.full_name || repo.repo_key }}</span>
                     <span class="org-repo-map__branch" @click.stop>
                       <template v-if="canManageRepos">
+                        <AGLazySelect
+                          :model-value="repo.analysis_branch || ''"
+                          :options="bindableBranchList(repo)"
+                          :disabled="
+                            mapRunning || linkedBranchUpdating[repo.repo_key]
+                          "
+                          :placeholder="
+                            ct('organizations.workbench.repos.picker_branch_placeholder')
+                          "
+                          :loading="linkedBranchLoading[repo.repo_key]"
+                          :loading-text="ct('organizations.workbench.repos.branch_loading')"
+                          :empty-text="ct('organizations.workbench.repos.picker_branch_none')"
+                          :error="linkedBranchError[repo.repo_key] || ''"
+                          @open="loadLinkedBranchOptions(repo)"
+                          @update:model-value="changeLinkedRepoBranch(repo, $event)"
+                        />
                         <span
-                          v-if="linkedBranchLoading[repo.repo_key]"
+                          v-if="linkedBranchUpdating[repo.repo_key]"
                           class="org-repo-map__branch-hint"
-                          >{{ ct('organizations.workbench.repos.branch_loading') }}</span
+                          >{{ ct('organizations.workbench.repos.branch_switching') }}</span
                         >
-                        <template v-else>
-                          <select
-                            class="org-repo__branch-select"
-                            :value="repo.analysis_branch || ''"
-                            :disabled="
-                              mapRunning ||
-                              linkedBranchUpdating[repo.repo_key] ||
-                              !(linkedBranchOptions[repo.repo_key] || []).length
-                            "
-                            :title="linkedBranchError[repo.repo_key] || ''"
-                            @change="changeLinkedRepoBranch(repo, $event)"
-                          >
-                            <option value="" disabled>{{
-                              ct('organizations.workbench.repos.picker_branch_placeholder')
-                            }}</option>
-                            <option
-                              v-for="b in bindableBranchList(repo)"
-                              :key="b"
-                              :value="b"
-                            >
-                              {{ b }}
-                            </option>
-                          </select>
-                          <span
-                            v-if="linkedBranchUpdating[repo.repo_key]"
-                            class="org-repo-map__branch-hint"
-                            >{{ ct('organizations.workbench.repos.branch_switching') }}</span
-                          >
-                          <span
-                            v-else-if="linkedBranchError[repo.repo_key]"
-                            class="org-repo-map__branch-error"
-                            >{{ linkedBranchError[repo.repo_key] }}</span
-                          >
-                        </template>
                       </template>
                       <template v-else>
                         <span v-if="repo.analysis_branch">{{
@@ -659,40 +641,21 @@
                 ct('organizations.workbench.repos.picker_from_personal')
               }}</span>
             </label>
-            <span
-              v-if="bindRepoSelected.includes(r.repo_key)"
-              class="org-bind__branch"
-            >
-              <span
-                v-if="bindRepoBranchLoading[r.repo_key]"
-                class="org-bind__branch-hint"
-                >{{ ct('organizations.workbench.repos.picker_branch_loading') }}</span
-              >
-              <template v-else-if="(bindRepoBranchOptions[r.repo_key] || []).length">
-                <span class="org-bind__branch-label">{{
-                  ct('organizations.workbench.repos.picker_branch')
-                }}</span>
-                <select
-                  v-model="bindRepoBranches[r.repo_key]"
-                  class="org-bind__branch-select"
-                >
-                  <option value="" disabled>{{
-                    ct('organizations.workbench.repos.picker_branch_placeholder')
-                  }}</option>
-                  <option
-                    v-for="b in bindRepoBranchOptions[r.repo_key]"
-                    :key="b"
-                    :value="b"
-                  >
-                    {{ b }}
-                  </option>
-                </select>
-              </template>
-              <span
-                v-else-if="bindRepoBranchError[r.repo_key]"
-                class="org-bind__branch-error"
-                >{{ bindRepoBranchError[r.repo_key] }}</span
-              >
+            <span class="org-bind__branch">
+              <span class="org-bind__branch-label">{{
+                ct('organizations.workbench.repos.picker_branch')
+              }}</span>
+              <AGLazySelect
+                :model-value="bindRepoBranches[r.repo_key] || ''"
+                :options="bindRepoBranchList(r)"
+                :placeholder="ct('organizations.workbench.repos.picker_branch_placeholder')"
+                :loading="bindRepoBranchLoading[r.repo_key]"
+                :loading-text="ct('organizations.workbench.repos.picker_branch_loading')"
+                :empty-text="ct('organizations.workbench.repos.picker_branch_none')"
+                :error="bindRepoBranchError[r.repo_key] || ''"
+                @open="loadBindRepoBranches(r.repo_key)"
+                @update:model-value="setBindRepoBranch(r, $event)"
+              />
             </span>
           </div>
         </div>
@@ -920,6 +883,7 @@ import AGButton from '@/components/ui/AGButton.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
+import AGLazySelect from '@/components/ui/AGLazySelect.vue'
 import BindDialog from '@/components/BindDialog.vue'
 
 const G = globalThis
@@ -1542,9 +1506,6 @@ function loadDetail(id) {
         )
       })
       repos.value = list
-      if (canManageRepos.value) {
-        list.filter((r) => !r.is_org_repo).forEach(loadLinkedBranchOptions)
-      }
       detailLoading.value = false
       var _st = String((results[0] && results[0].provision_status) || '')
       if (_st && _st !== 'ready' && _st !== 'none' && _st !== 'failed') {
@@ -1649,9 +1610,9 @@ function bindableBranchList(repo) {
   if (current && !options.includes(current)) options.unshift(current)
   return options
 }
-function changeLinkedRepoBranch(repo, event) {
+function changeLinkedRepoBranch(repo, value) {
   const key = String((repo && repo.repo_key) || '')
-  const branch = String((event && event.target && event.target.value) || '').trim()
+  const branch = String(value || '').trim()
   const old = String((repo && repo.analysis_branch) || '')
   if (!key || !branch || branch === old || linkedBranchUpdating.value[key]) return
   linkedBranchUpdating.value = { ...linkedBranchUpdating.value, [key]: true }
@@ -1677,7 +1638,6 @@ function changeLinkedRepoBranch(repo, event) {
     })
     .catch(function (e) {
       repo.analysis_branch = old
-      if (event && event.target) event.target.value = old
       G.app.showToast(
         ct('organizations.workbench.repos.branch_change_failed', {
           msg: (e && e.message) || e,
@@ -1712,6 +1672,22 @@ function openBindRepo() {
       bindRepoOptions.value = []
       G.app.showToast((e && e.message) || String(e))
     })
+}
+function bindRepoBranchList(row) {
+  const key = String((row && row.repo_key) || '')
+  const options = (bindRepoBranchOptions.value[key] || []).slice()
+  const current = String((bindRepoBranches.value || {})[key] || '')
+  if (current && !options.includes(current)) options.unshift(current)
+  return options
+}
+function setBindRepoBranch(row, value) {
+  const key = String((row && row.repo_key) || '')
+  const branch = String(value || '').trim()
+  if (!key || !branch) return
+  bindRepoBranches.value = { ...bindRepoBranches.value, [key]: branch }
+  if (!bindRepoSelected.value.includes(key)) {
+    bindRepoSelected.value = bindRepoSelected.value.concat(key)
+  }
 }
 function toggleBindRepo(key) {
   const list = bindRepoSelected.value.slice()
@@ -1750,7 +1726,11 @@ function loadBindRepoBranches(key) {
         .filter(Boolean)
       bindRepoBranchOptions.value = { ...bindRepoBranchOptions.value, [key]: names }
       let pick = String(bindRepoBranches.value[key] || '')
-      if (!pick) pick = names.includes('main') ? 'main' : names.includes('dev') ? 'dev' : ''
+      // 只有已勾选的仓库才自动兜底 main/dev；未勾选时保留空值，
+      // 让用户点开下拉真正做出选择（选择后自动勾选该仓库）。
+      if (!pick && bindRepoSelected.value.includes(key)) {
+        pick = names.includes('main') ? 'main' : names.includes('dev') ? 'dev' : ''
+      }
       bindRepoBranches.value = { ...bindRepoBranches.value, [key]: pick }
       bindRepoBranchError.value = {
         ...bindRepoBranchError.value,
