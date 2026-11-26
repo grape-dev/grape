@@ -1,0 +1,261 @@
+"""Issue #3635：排队/认领判死治本——900s 硬超时与 600s 无会话超时都先核查占槽与可认领性。
+
+覆盖 Spec 验收：
+1. 同 issue_session 存在 running 兄弟、排队兄弟已等 3600s → 不判死，result_text 含
+   waiting_serialized_session=<holder>。
+2. 同会话无兄弟、池内可达但无人认领 → 900s 判死，文案为「未被认领」而非笼统排队超时。
+3. 同会话查询条件与 claim SQL 单一来源（`_session_serial_conds` / `_session_serial_guard_sql`），
+   且有行为/源级断言。
+4. 600s「认领后无会话」自动重派一次（限 1 次、审计留痕），重派仍无会话才终态。
+"""
+import inspect
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+sys.path.insert(0, ROOT)
+os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
+
+from src.kernel.session_manager import db, db_lock  # noqa: E402
+
+SID = "is3635"
+EVT_BASE = 36350
+
+
+def _iso(seconds_ago: float = 0) -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).isoformat()
+
+
+def _clean():
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute("DELETE FROM agent_tasks WHERE id LIKE 't_i3635%'")
+            c.execute("DELETE FROM events WHERE seq >= ? AND seq < ?", (EVT_BASE, EVT_BASE + 100))
+            c.execute("DELETE FROM agent_runtimes WHERE id >= 36350 AND id < 36400")
+            c.execute("DELETE FROM engine_capabilities WHERE runtime_id >= 36350 AND runtime_id < 36400")
+            c.execute("DELETE FROM runtime_credentials WHERE id >= 36350 AND id < 36400")
+            c.execute("DELETE FROM task_messages WHERE task_id LIKE 't_i3635%'")
+        except Exception:
+            pass
+        db.commit()
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    _clean()
+    yield
+    _clean()
+
+
+def _mk_engine(rid: int, *, tag="all", name=None, cred=0, status="online",
+               healthy=1, installed=1, seen=None, max_concurrent=4, busy=0):
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT OR REPLACE INTO agent_runtimes "
+                  "(id, name, status, healthy, installed, credential_id, last_seen_at, "
+                  "busy_slots, max_concurrent, probe_status) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                  (rid, name or f"eng-{rid}", status, healthy, installed, cred,
+                   seen or _iso(0), busy, max_concurrent, "ok"))
+        c.execute("INSERT INTO engine_capabilities (runtime_id, tag, max_concurrent, enabled) "
+                  "VALUES (?,?,4,1)", (rid, tag))
+        db.commit()
+
+
+def _mk_task(tid: str, status: str, *, seq=None, ago=0, pool=None, tag="coding",
+             source="scene", isid=SID, asid=None, runtime_id=0, pending_since=None,
+             errors="", attempts=0):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO agent_tasks (id, status, runtime_id, pool_tag, "
+            "pool_engine_ids, pool_engine_source, agent_session_id, issue_session_id, "
+            "created_at, agent_type, pool_agent_type, repo_key, event_seq, pending_since, "
+            "started_at, errors, attempts, runtime_session_id, prompt, skill_files) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (tid, status, runtime_id, tag, json.dumps(pool) if pool else "",
+             source, asid if asid is not None else (tid + "-sess"), isid,
+             _iso(ago), "coding", tag, "gitcode:x/3635", seq, pending_since,
+             _iso(0) if status in ("running", "dispatched") else None,
+             errors, attempts, "", "test prompt", "{}"))
+        if seq:
+            c.execute("INSERT OR REPLACE INTO events (seq, repo_key, event_type, status) "
+                      "VALUES (?, 'gitcode:x/3635', 'a2a_event', 'running')", (seq,))
+        db.commit()
+
+
+def _row(tid: str):
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT status, result_text, errors, attempts, started_at, pending_since, "
+            "runtime_id FROM agent_tasks WHERE id=?", (tid,)).fetchone()
+
+
+def _event(seq: int):
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+
+
+# ===== 1. 同会话兄弟占槽 → 不判死，记 waiting_serialized_session =====
+
+def test_sibling_running_skips_judgement_at_3600s(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36351)
+    _mk_task("t_i3635_holder", "running", ago=5, isid=SID)
+    _mk_task("t_i3635_sib", "queued", ago=3600, pool=[36351], isid=SID, seq=EVT_BASE + 1)
+
+    svc._check_stale_queued_tasks()
+
+    status, result_text, errors, *_ = _row("t_i3635_sib")
+    assert status == "queued", f"同会话兄弟仍在跑，排队兄弟不得判死，实际 {status}"
+    assert "waiting_serialized_session=t_i3635_holder" in (result_text or ""), (
+        f"必须留下占槽审计，实际 result_text={result_text!r}")
+
+
+# ===== 2. 无兄弟、池内可达但无人认领 → 900s 判死，文案为「未被认领」 =====
+
+def test_reachable_pool_unclaimed_at_hard_window(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36352)
+    _mk_task("t_i3635_idle", "queued", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
+             pool=[36352], isid=SID + "-idle", seq=EVT_BASE + 2)
+
+    svc._check_stale_queued_tasks()
+
+    status, result_text, errors, *_ = _row("t_i3635_idle")
+    msg = (result_text or "") + (errors or "")
+    assert status == "failed", f"超过 900s 硬窗口且无人认领应判死，实际 {status}"
+    assert "未被认领" in msg, f"文案必须为『未被认领』，实际: {msg}"
+    assert "全部不可达" not in msg, f"可达引擎不得被误报为不可达，实际: {msg}"
+
+
+def test_hard_window_waits_before_expiry(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36353)
+    _mk_task("t_i3635_wait", "queued", ago=svc._STALE_QUEUED_THRESHOLD + 30,
+             pool=[36353], isid=SID + "-wait", seq=EVT_BASE + 3)
+
+    svc._check_stale_queued_tasks()
+    assert _row("t_i3635_wait")[0] == "queued", "硬窗口内应继续等待"
+
+
+# ===== 3. 同会话查询与 claim SQL 单一来源 =====
+
+def test_claim_and_judgement_share_one_session_source():
+    from src.domains.runtime.engine import service as svc
+
+    guard_src = inspect.getsource(svc._session_serial_guard_sql)
+    assert "_session_serial_conds" in guard_src, "claim SQL 必须复用单一来源条件"
+    holder_src = inspect.getsource(svc._session_serial_holder)
+    assert "_session_serial_conds" in holder_src, "判死前核查必须复用同一条件"
+    claim_src = inspect.getsource(svc.claim_by_tag)
+    assert "_session_serial_guard_sql" in claim_src, "claim_by_tag 必须走公共 helper"
+    assert "NOT EXISTS (SELECT 1 FROM agent_tasks a2" not in claim_src, (
+        "claim_by_tag 不得再保留手工复制的 NOT EXISTS 串行槽 SQL")
+
+    cond = svc._session_serial_conds("t", "a2")
+    assert "t.issue_session_id != ''" in cond
+    assert "a2.issue_session_id = t.issue_session_id" in cond
+    assert "a2.agent_session_id = t.agent_session_id" in cond
+
+
+def test_session_holder_query_matches_claim_semantics(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36354, tag="coding")
+    _mk_task("t_i3635_mate", "running", ago=5, isid=SID + "-claim")
+    _mk_task("t_i3635_next", "queued", ago=5, pool=[36354], tag="coding",
+             isid=SID + "-claim", seq=EVT_BASE + 4)
+
+    with db_lock:
+        c = db.cursor()
+        assert svc._session_serial_holder(c, "t_i3635_next") == "t_i3635_mate"
+
+    # 兄弟终态后不再占槽，任务可（由 claim 路径）认领
+    with db_lock:
+        db.cursor().execute("UPDATE agent_tasks SET status='completed' WHERE id='t_i3635_mate'")
+        db.commit()
+    with db_lock:
+        c = db.cursor()
+        assert svc._session_serial_holder(c, "t_i3635_next") == ""
+
+
+# ===== 4. 600s 无会话自动重派一次（限 1 次，审计留痕） =====
+
+def _seed_no_session(tid, seq, *, ago=700, errors="", attempts=0, isid=SID + "-ns"):
+    _mk_engine(36355, tag="coding")
+    _mk_task(tid, "pending_self_report", seq=seq, ago=ago, pool=None, tag="coding",
+             isid=isid, runtime_id=36355, pending_since=_iso(ago), errors=errors,
+             attempts=attempts)
+
+
+def test_no_session_redispatched_once_then_terminal():
+    from src.domains.runtime.engine.scheduler import (
+        NO_SESSION_REDISPATCH_CODE, _sweep_pending_self_report_timeouts,
+    )
+
+    _seed_no_session("t_i3635_ns1", EVT_BASE + 10)
+    n = _sweep_pending_self_report_timeouts()
+
+    status, _rt, errors, attempts, started_at, pending_since, runtime_id = _row("t_i3635_ns1")
+    assert n == 0, "首次无会话是重派而非判死"
+    assert status == "queued", f"600s 无会话应自动重派一次，实际 {status}"
+    assert int(attempts) == 1
+    assert started_at is None and pending_since is None
+    assert runtime_id == 0, "重派必须归零定向引擎以便其它引擎认领"
+    entries = json.loads(errors or "[]")
+    assert any(isinstance(e, dict) and e.get("error_code") == NO_SESSION_REDISPATCH_CODE
+               and e.get("redispatch_attempt") == 1 for e in entries), (
+        f"必须留重派审计（redispatch_attempt=1），实际 errors={errors}")
+    assert _event(EVT_BASE + 10)[0] == "pending", "重派后事件应回到 pending"
+    with db_lock:
+        busy = db.cursor().execute(
+            "SELECT busy_slots FROM agent_runtimes WHERE id=36355").fetchone()[0]
+    assert busy == 0, "重派必须归还 busy slot"
+
+    # 模拟再次被认领后仍无会话：已带重派标记 → 第二次直接终态
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_tasks SET status='pending_self_report', pending_since=?, "
+                  "started_at=?, runtime_id=36355 WHERE id='t_i3635_ns1'",
+                  (_iso(700), _iso(0)))
+        c.execute("UPDATE events SET status='running' WHERE seq=?", (EVT_BASE + 10,))
+        db.commit()
+
+    n2 = _sweep_pending_self_report_timeouts()
+    status2, _rt2, errors2, *_ = _row("t_i3635_ns1")
+    assert n2 >= 1
+    assert status2 == "timeout_failed", f"重派一次仍无会话应终态，实际 {status2}"
+    assert "自动重派" in (errors2 or ""), f"终态文案应交代已重派过，实际: {errors2}"
+    assert _event(EVT_BASE + 10)[0] == "failed"
+
+
+def test_no_session_redispatch_limited_to_one():
+    """已带重派标记的任务不会再次重派（限 1 次），直接终态。"""
+    from src.domains.runtime.engine.scheduler import (
+        NO_SESSION_REDISPATCH_CODE, _sweep_pending_self_report_timeouts,
+    )
+
+    marker = json.dumps([{"error_code": NO_SESSION_REDISPATCH_CODE,
+                          "redispatch_attempt": 1, "reason": "PENDING_NO_SESSION_TIMEOUT"}])
+    _seed_no_session("t_i3635_ns2", EVT_BASE + 11, errors=marker)
+
+    _sweep_pending_self_report_timeouts()
+    status, _rt, errors, *_ = _row("t_i3635_ns2")
+    assert status == "timeout_failed", f"已重派过的任务不得再重派，实际 {status}"
