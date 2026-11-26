@@ -33,7 +33,7 @@
 
 1. **容量上报**：worker 心跳上报根分区绝对可用字节、总量、inode 余量/总量
    （百分比不足以区分「41 GB 盘 95%」与「2 GB 可用」），落 `runtime_credentials`
-   六个可空列（迁移 202611250014）；`disk_reported_at` 由**服务端**写 now
+   六个可空列（迁移 202611250015）；`disk_reported_at` 由**服务端**写 now
    （worker 时钟不可信）。心跳只更新非 NULL 列，旧 worker/最小在线态心跳不得把已有
    真实值刷成 0。
 2. **水位指标**（拉取时采样，无新链路）：`grape_runtime_disk_avail_bytes` /
@@ -79,7 +79,7 @@
 
 ## Acceptance Criteria
 
-- [x] 心跳上报 6 个容量列；迁移 202611250014 注册式补齐（可空列 + post_check 缺列不盖章），
+- [x] 心跳上报 6 个容量列；迁移 202611250015 注册式补齐（可空列 + post_check 缺列不盖章），
       旧 worker 不改写真实值；显式 0 字节可用能落库；
 - [x] 4 个水位 gauge 暴露，陈旧/消失序列归零，`max_used_percent` 无数据返回 `None`；
 - [x] 90%/95% 两级规则在 `deploy/alerts.yml` 与 SEED_RULES 同名 seed_source 对齐；

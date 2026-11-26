@@ -3,7 +3,7 @@
 | # | 任务 | 状态 |
 |---|------|------|
 | 1 | 心跳容量上报：`metrics_collect.disk_capacity_snapshot`（根分区可用/总量/inode），`HeartbeatBody`/`HeartbeatBodyV2` 字段，服务端落 `disk_reported_at`，只更新非 NULL 列 | 完成 |
-| 2 | 迁移 `202611250014`（6 个可空列 + post_check 缺列不盖章，注册式不入冻结老轨） | 完成 |
+| 2 | 迁移 `202611250015`（6 个可空列 + post_check 缺列不盖章，注册式不入冻结老轨；`202611250014` 已被 #4445 占用，两条迁移并存） | 完成 |
 | 3 | 水位指标 `insight/observability/node_disk.py`（4 gauge，stale 归零、消失归零、`max_used_percent` 无数据 None） | 完成 |
 | 4 | 告警 `deploy/alerts.yml` 90%/95% 两级 + `alerts.py` SEED_RULES 同名 seed_source 对齐 | 完成 |
 | 5 | claim 第 ⑦ 级磁盘守卫（`claim` / `claim_by_tag`）：低字节/低 inode/cleanup_failed 拒绝，缺数据/陈旧 fail-open + `grape_claim_skip_disk_total{host,reason}`，日志 60s 节流 | 完成 |

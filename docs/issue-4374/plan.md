@@ -12,12 +12,17 @@
   非 NULL 列`；`disk_reported_at` 由服务端写（worker 时钟不可信）。最小在线态心跳
   （不含容量字段）不会覆盖已有真实值。
 
-### 2. 迁移 202611250014（`src/domains/runtime/migrations/node_disk_capacity_columns.py`）
+### 2. 迁移 202611250015（`src/domains/runtime/migrations/node_disk_capacity_columns.py`）
+
+> 改号说明：本单迁移最初为 `202611250014`，与基线 #4445（tmp janitor 指标列，
+> `tmp_janitor_metrics_columns.py`）重号；基线先合入后本单改为 `202611250015`。
+> 两条注册式迁移并存、互不覆盖：`202611250014` 归 #4445，`202611250015` 归本单，
+> 各自 `post_check` 只校验自己的列。
 
 - `runtime_credentials` 补 6 列：`disk_avail_bytes` / `disk_total_bytes` /
   `disk_inode_avail` / `disk_inode_total`（BIGINT，可空）、`disk_reported_at`
   （VARCHAR(40)）、`disk_pressure_state`（VARCHAR(32) DEFAULT ''）。
-- 走 `register_migration(version="202611250014", kind="safe", post_check=...)`，
+- 走 `register_migration(version="202611250015", kind="safe", post_check=...)`，
   **不写冻结 legacy 轨道**：存量库已盖 legacy-stamp，老轨整段不执行 → 心跳 UPDATE
   每条 1054 Unknown column（#3731/#3773 同形事故）。
 - `verify_node_disk_capacity_columns()`：6 列齐全才盖章，缺一列抛错不盖章（下次启动
@@ -126,7 +131,7 @@ sweeper 每轮末尾调 `sweep_disk_retention_once()`：
 
 ## 迁移与回滚
 
-- 前滚：启动时 `202611250014` 幂等补 6 列，`post_check` 齐全才在
+- 前滚：启动时 `202611250015` 幂等补 6 列，`post_check` 齐全才在
   `grape_t_schema_migrations` 盖章。
 - 回滚代码（保留列）：新列可空且旧代码不引用 → 直接回退部署即可，无数据副作用。
 - 回滚列（彻底回退）：先回退代码（否则心跳 UPDATE 会 1054），再
@@ -135,7 +140,7 @@ sweeper 每轮末尾调 `sweep_disk_retention_once()`：
     DROP COLUMN disk_avail_bytes, DROP COLUMN disk_total_bytes,
     DROP COLUMN disk_inode_avail, DROP COLUMN disk_inode_total,
     DROP COLUMN disk_reported_at,   DROP COLUMN disk_pressure_state;
-  DELETE FROM grape_t_schema_migrations WHERE version='202611250014';
+  DELETE FROM grape_t_schema_migrations WHERE version='202611250015';
   ```
   必须同时删台账行：只删列不删版本 → 迁移被判定「已执行」永久跳过，心跳回到 1054。
 
