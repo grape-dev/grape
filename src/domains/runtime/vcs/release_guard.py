@@ -11,7 +11,9 @@
 - update 侧（issues create/update）与评论侧（comments create/update）共用
   `first_issue_anchor` 同一「主语提取器 + 样例白名单」实现，不复制两份逻辑。
 - 校验不一致时由调用方抛 409（CLI 非零退出），不产生任何线上写入。
-- `allow_cross_issue=True` 为显式覆盖语义，供确实需要跨 Issue 写入的场景使用。
+- `allow_cross_issue=True` 为显式覆盖语义（Issue #4446 起真正可达）：请求体字段透传，
+  跨单写入时收敛为「本仓会话 scope + 目标 Issue 在本仓存在，探测失败即 fail-closed」，
+  放行落审计表 `grape_release_guard_cross_issue_audit` + INFO 日志。
 """
 from __future__ import annotations
 
@@ -19,6 +21,8 @@ import os
 import re
 import sqlite3
 import threading
+import uuid
+from datetime import datetime, timezone
 
 from src.kernel.config import log
 
@@ -63,6 +67,32 @@ def _record_fail_open(session_key: str, exc: Exception, mysql_backend: bool) -> 
         f"count={count} backend={backend} "
         f"session_key={session_key}: {exc}"
     )
+
+
+# 校验因由（Issue #4446）：与 `src/kernel/release_guard_metrics.py` 的 branch 标签一一对应，
+# 409 detail 里回给调用方，agent 据此自行决定是否显式放行。
+REASON_TARGET = "target"
+REASON_ANCHOR = "anchor"
+REASON_TITLE = "title"
+REASON_RELATED = "related"
+
+# 409 detail 的 hint：按因由给出「下一步怎么做」，避免 agent 把正常跨单协同当成并发串稿。
+REASON_HINTS = {
+    REASON_TARGET: "目标 Issue 与当前任务不一致。如确需给父子/姊妹/关联单做协同写入，"
+                   "请在同一请求体显式传 allow_cross_issue=true（要求目标单在本仓存在，"
+                   "且 token 属本仓会话）；不改用开关时请只写当前任务的单。",
+    REASON_ANCHOR: "正文首个锚点 Issue 与当前任务不一致。如为引用他单原文/回填元数据，"
+                   "请改写正文主语或在确认内容归属后显式传 allow_cross_issue=true。",
+    REASON_TITLE: "标题首个 #N 与当前任务不一致。请核对标题归属后重发，"
+                  "或在确认后显式传 allow_cross_issue=true。",
+    REASON_RELATED: "关联 Issue 列表未包含当前任务。请核对关联口径，"
+                    "或在确认后显式传 allow_cross_issue=true。",
+}
+
+
+def reason_hint(reason: str) -> str:
+    """409 detail 用 hint（未知因由返回空串，不编造指引）。"""
+    return REASON_HINTS.get(str(reason or "").strip().lower(), "")
 
 
 def _as_int(value):
@@ -222,47 +252,172 @@ def resolve_session_task_issue(user: dict) -> int | None:
     return issue_id if issue_id > 0 else None
 
 
+_AUDIT_TABLE = "grape_release_guard_cross_issue_audit"
+
+
+def _audit_db_target():
+    """跨单放行审计的写入目标：(db, lock, table)。
+
+    Issue #3811 口径：审计表属 runtime 域表，三库拓扑下进程主库是 mgmt，裸表名恒
+    1146。有自有 runtime DSN 时按域路由，否则退回进程库并限定表名（t_runtime）。
+    """
+    from src.kernel import db_registry
+    from src.kernel import session_manager as sm
+    from src.kernel.db import t_runtime
+
+    domain_conn = None
+    own_dsn = False
+    try:
+        domain_conn = db_registry.domain_db("runtime")
+        own_dsn = db_registry.uses_own_dsn("runtime")
+    except Exception as e:  # noqa: BLE001 - 路由不可用即回落进程库
+        log.warning(f"release guard audit: runtime domain route probe failed: {e}")
+    if own_dsn and domain_conn is not None:
+        return domain_conn, db_registry.domain_lock("runtime"), _AUDIT_TABLE
+    if own_dsn:
+        log.warning("release guard audit: runtime domain dsn configured but "
+                    "domain_db() unavailable, fall back to process db")
+    return sm.db, sm.db_lock, t_runtime(_AUDIT_TABLE)
+
+
+def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
+                       operation: str, repo_key: str) -> bool:
+    """跨单放行审计：一行 DB 行 + 一条 INFO 日志双写。
+
+    审计是「谁在何时跨单写入」的追溯依据，但它不是写入的前置条件——落库失败只降级
+    为 WARNING（INFO 允许行已先行打出），绝不因审计表不可用而阻断已获准的写入。
+    """
+    log.info(
+        f"release guard cross-issue allow session_key={session_key or '-'} "
+        f"task=#{task_issue} target=#{target_issue} "
+        f"operation={operation} repo_key={repo_key or '-'}")
+    try:
+        db, lock, table = _audit_db_target()
+        row = (uuid.uuid4().hex, str(session_key or ""), str(task_issue),
+               str(target_issue), str(operation or ""), str(repo_key or ""),
+               datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        with lock:
+            db.cursor().execute(
+                f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
+                f"operation, repo_key, created_at) VALUES (?,?,?,?,?,?,?)", row)
+            db.commit()
+        return True
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断写入
+        log.warning(
+            f"release guard cross-issue audit write failed "
+            f"(task=#{task_issue} target=#{target_issue} operation={operation}): {e}")
+        return False
+
+
+def authorize_cross_issue(*, task_issue, target_issue, scope_ok=None, issue_exists=None,
+                          session_key: str = "", repo_key: str = "",
+                          operation: str = "write") -> tuple[bool, str, str]:
+    """跨 Issue 显式放行的授权闸（Issue #4446）：返回 (allow, message, reason)。
+
+    `check_issue_consistency(allow_cross_issue=True)` 是库级「显式覆盖」原语，只要调用方
+    声明就放行；本闸是它上面的一层——HTTP 写路径（`_release_guard_reject`）先过这里，
+    才允许把 `allow_cross_issue=True` 交给断言。只有三条同时成立才放行：
+
+    1. token 属本仓会话（`scope_ok=True`）——「同仓」的判据是会话 token 的 repo_key，
+       不是请求里的 owner/repo 字面量；
+    2. 目标 Issue 在本仓存在（`issue_exists(target)` 为真）；
+    3. 上述探测本身成功——探测抛异常一律 fail-closed（无法核验就不放行）。
+
+    目标即当前任务（`target == task_issue`）时不是跨单写入，直接放行（如「回填本单正文，
+    正文里引用了别的单」）；任务 Issue 不可确定（None/0）时维持 #2225 的 fail-open。
+    放行后落审计（DB 行 + INFO 日志），审计写失败只降级 WARNING，不阻断写入。
+    """
+    expected = _as_int(task_issue)
+    if expected is None or expected <= 0:
+        return True, "", ""
+    target = _as_int(target_issue)
+    if target is None or target == expected:
+        return True, "", ""
+
+    if scope_ok is False:
+        return False, (
+            f"发布前一致性断言失败：{operation} 目标 Issue #{target} 与当前任务 "
+            f"Issue #{expected} 不一致，且当前 token 的会话作用域不属于本仓库，"
+            f"已拒绝跨单写入（allow_cross_issue 只对本仓会话生效）"), REASON_TARGET
+    if issue_exists is None:
+        return False, (
+            f"发布前一致性断言失败：{operation} 目标 Issue #{target} 与当前任务 "
+            f"Issue #{expected} 不一致；跨单放行需要核验目标 Issue 存在性，"
+            f"但当前请求未提供探测通道，已按 fail-closed 中止（未写入线上）"), REASON_TARGET
+    try:
+        exists = bool(issue_exists(target))
+    except Exception as e:  # noqa: BLE001 - 探测异常即 fail-closed（不放行）
+        log.warning(f"release guard cross-issue probe failed "
+                    f"(operation={operation} target=#{target} task=#{expected}): {e}")
+        return False, (
+            f"发布前一致性断言失败：{operation} 目标 Issue #{target} 与当前任务 "
+            f"Issue #{expected} 不一致，且探测目标 Issue 是否存在时失败"
+            f"（{str(e)[:120]}），已按 fail-closed 中止（未写入线上）"), REASON_TARGET
+    if not exists:
+        return False, (
+            f"发布前一致性断言失败：{operation} 目标 Issue #{target} 在本仓不存在，"
+            f"跨单放行被拒绝（allow_cross_issue 只允许写入本仓已存在的 Issue）"), REASON_TARGET
+
+    _audit_cross_issue(session_key=session_key, task_issue=expected, target_issue=target,
+                       operation=operation, repo_key=repo_key)
+    return True, "", ""
+
+
 def check_issue_consistency(*, task_issue, target_issue=None, title: str = "", body: str = "",
                             related_issue_nums=None, allow_cross_issue: bool = False,
-                            operation: str = "write") -> tuple[bool, str]:
-    """返回 (ok, message)。仅在任务 Issue 可确定（正整数）且未显式放行时执行校验。"""
-    if allow_cross_issue:
-        return True, ""
+                            operation: str = "write", with_reason: bool = False) -> tuple:
+    """发布前一致性断言：返回 (ok, message) 或 (ok, message, reason)。
+
+    - `with_reason=False`（缺省）保持 #2225 的两元组返回，既有调用方零改动；
+      传 True 时第三元给出因由（target/anchor/title/related），供 409 detail 与
+      指标 `grape_release_guard_blocked_total{branch}` 共用。
+    - `allow_cross_issue=True` 是「本请求不校验」的显式覆盖（#2225 原语语义）。跨单写入的
+      授权（本仓 scope + 目标单存在 + 审计）由 `authorize_cross_issue` 把关，
+      HTTP 写路径必须先过闸再把开关传进来。
+    - 仅在任务 Issue 可确定（正整数）时校验；非会话 token / `#0` 占位一律 fail-open。
+    """
+    def _out(ok: bool, message: str = "", reason: str = ""):
+        return (ok, message, reason) if with_reason else (ok, message)
+
     expected = _as_int(task_issue)
     # QA 复审 R2：缺省占位 0（`#0`/`0`）与无法解析同义——无 Issue 上下文，直接放行。
     if expected is None or expected <= 0:
-        return True, ""
+        return _out(True)
+    if allow_cross_issue:
+        # 显式覆盖：放行（跨界授权由 authorize_cross_issue 负责，见 docstring）。
+        return _out(True)
+
+    target = _as_int(target_issue)
 
     # 写正文到其他 Issue（元数据类更新不拦截，正文写入才拦截）
-    target = _as_int(target_issue)
     if target is not None and (body or "").strip() and target != expected:
-        return False, (
+        return _out(False, (
             f"发布前一致性断言失败：{operation} 目标 Issue #{target} 与当前任务 "
-            f"Issue #{expected} 不一致，已中止且未写入线上（疑似暂存内容来自其他会话，"
-            f"请核对当前任务的暂存正文后再发布）")
+            f"Issue #{expected} 不一致，已中止且未写入线上（目标 Issue 与当前任务不是同一个；"
+            f"如为跨单协同请显式传 allow_cross_issue=true）"), REASON_TARGET)
 
     if (title or "").strip():
         ref = first_issue_ref(title)
         if ref is not None and ref != expected:
-            return False, (
+            return _out(False, (
                 f"发布前一致性断言失败：{operation} 标题引用 #{ref} 与当前任务 "
                 f"Issue #{expected} 不一致，已中止且未写入线上（疑似暂存内容来自其他会话，"
-                f"请核对当前任务的暂存标题后再发布）")
+                f"请核对当前任务的暂存标题后再发布）"), REASON_TITLE)
 
     if (body or "").strip():
         anchor = first_issue_anchor(body)
         if anchor is not None and anchor != expected:
-            return False, (
+            return _out(False, (
                 f"发布前一致性断言失败：{operation} 正文主语为 Issue #{anchor}，与当前任务 "
-                f"Issue #{expected} 不一致（疑似暂存文件被其他会话覆写），已中止且未写入线上"
-                f"")
+                f"Issue #{expected} 不一致（疑似暂存文件被其他会话覆写），已中止且未写入线上"),
+                REASON_ANCHOR)
 
     if related_issue_nums:
         nums = [n for n in (_as_int(x) for x in related_issue_nums) if n is not None]
         if nums and expected not in nums:
-            return False, (
+            return _out(False, (
                 f"发布前一致性断言失败：{operation} 关联 Issue {nums} 未包含当前任务 "
                 f"Issue #{expected}，已中止且未写入线上（疑似关联列表来自其他会话，"
-                f"请核对当前任务的关联后再发布）")
+                f"如为跨单协同请显式传 allow_cross_issue=true）"), REASON_RELATED)
 
-    return True, ""
+    return _out(True)
