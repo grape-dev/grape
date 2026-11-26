@@ -5446,7 +5446,7 @@ def get_handoff_targets(repo_key: str, issue_number: int, current_scene_id: str 
 # Issue #4356 / #4354：出口空 stage 归一告警去重（进程内，按 (repo_key, issue_number)）。
 # 15 行存量脏行 × 每小时列表请求数 = 174~244 条/小时同文案 WARN（4 台主控合计），
 # 把真实告警淹没。首见保留一条 WARN（可观测性不丢），同 key 复现降 debug。
-# 脏行由 backfill 迁移 202611250007 收敛后，本集合自然不再增长。
+# 脏行由 backfill 迁移 202611250010 收敛后，本集合自然不再增长。
 _STAGE_EMPTY_WARNED_MAX = 2048
 _stage_empty_warned: set = set()
 

@@ -15,7 +15,7 @@
 
 ## 2. 改动
 
-1. **回填迁移 202611250007**（`kind="backfill"`, `domains=("runtime",)`, 带 `post_check`）
+1. **回填迁移 202611250010**（`kind="backfill"`, `domains=("runtime",)`, 带 `post_check`）
    - SQL 住属主域 `src/domains/runtime/migrations/issue_stage_backfill.py`；
      `src/api/db_setup.py` 只做 `register_migration` 接线（P0-2：写在 db_setup 会新增
      api→runtime 跨域直查，`scripts/foreign_table_refs.py --check` 棘轮必红）。
@@ -55,12 +55,12 @@
 
 ## 4. 证据（本地隔离库全链路，非生产数据）
 
-隔离 sqlite 库上模拟「其它迁移全盖章、仅 202611250007 pending」的升级瞬间，插入 15 行
+隔离 sqlite 库上模拟「其它迁移全盖章、仅 202611250010 pending」的升级瞬间，插入 15 行
 stage 空值 + 5 行非空 stage 对照，然后走**真实迁移执行器** `db_setup._run_migrations_with_conn(db)`：
 
 ```
 [before] dirty_rows=15 stamp=None
-[after ] dirty_rows=0  stamp=('202611250007', 'issue-stage-empty-backfill', 'backfill')
+[after ] dirty_rows=0  stamp=('202611250010', 'issue-stage-empty-backfill', 'backfill')
 
 issue_number | before | after  | 期望
            0 | None   |  vod   | vod      (assignee/PR 订阅合成卡)
@@ -76,7 +76,7 @@ issue_number | before | after  | 期望
         5005 |  issue | issue  | issue    ←
 
 [rerun ] dirty_rows=0（版本已盖章 → 0 pending，无二次写入）
-[post_check 反例] 抛错（预期）: 202611250007 post_check 未收敛：issue.stage 空值仍有 1 行
+[post_check 反例] 抛错（预期）: 202611250010 post_check 未收敛：issue.stage 空值仍有 1 行
 ```
 
 > 真实生产库的 15 行 before/after 抽样需在目标环境执行
@@ -100,11 +100,11 @@ python3 scripts/foreign_table_refs.py --check     → OK: 外域引用未上升�
 
 | 风险 | 处置 |
 |---|---|
-| 迁移版本号撞号 → 被判「已执行」永久跳过 | 取未占用的 `202611250007`（源码最大 `202611250006`）；`test_registered_versions_unique_at_runtime` 运行时唯一性守卫覆盖 |
+| 迁移版本号撞号 → 被判「已执行」永久跳过 | 取未占用的 `202611250010`（合入基线后已占用到 `202611250013`，原 `202611250007` 被基线 autopilot 迁移占用故改号）；`test_registered_versions_unique_at_runtime` 运行时唯一性守卫覆盖 |
 | 回填覆盖并发写入的真实阶段 | UPDATE 自带 `stage IS NULL OR TRIM(stage)=''` 条件（双保险） |
 | events 推断出错误阶段 | 白名单 `{vod,issue,coding,qa,sre,done}` 之外一律 `vod`；推断只看同 `repo_key` 同单号最新 seq（有跨仓隔离用例） |
 | 回填失败却盖章 | 异常不吞 + `post_check` 脏行=0 才盖章；不收敛 → 不盖章、下次启动重试 |
 | 告警被彻底静音、真实异常看不见 | 复现降 `debug` 而非丢弃；新 key 首见仍 WARN；容量上限只清历史 key |
 
-回滚：删除 `db_setup.py` 的 202611250007 登记块即可（迁移已盖章的库不会回滚数据，
+回滚：删除 `db_setup.py` 的 202611250010 登记块即可（迁移已盖章的库不会回滚数据，
 回填值均为合法阶段），代码侧 revert 三次建档 INSERT 的 `stage` 列即可。

@@ -1,4 +1,4 @@
-"""issue.stage 空值存量回填（登记式迁移 202611250007，kind=backfill）。
+"""issue.stage 空值存量回填（登记式迁移 202611250010，kind=backfill）。
 
 Issue #4356（与 #4354 同源）：生产 runtime 库 ``issue`` 表有 15 行 ``stage`` 为
 NULL / 空白串（assignee/PR 订阅合成卡 + 早期建档窗口遗留）。这些行每次列表请求都在
@@ -165,9 +165,9 @@ def verify_issue_stage_backfilled(conn=None) -> None:
     _left = count_empty_issue_stage(conn)
     if _left:
         raise RuntimeError(
-            f"202611250007 post_check 未收敛：issue.stage 空值仍有 {_left} 行"
+            f"202611250010 post_check 未收敛：issue.stage 空值仍有 {_left} 行"
             f"（不盖章，下次启动重试）")
-    log.info("202611250007 post_check 通过：issue.stage 空值计数 = 0")
+    log.info("202611250010 post_check 通过：issue.stage 空值计数 = 0")
 
 
 def migrate_issue_stage_backfill() -> None:
@@ -176,7 +176,7 @@ def migrate_issue_stage_backfill() -> None:
 
 
 MIGRATION = {
-    "version": "202611250007",
+    "version": "202611250010",
     "name": "issue-stage-empty-backfill",
     "kind": "backfill",
     "fn": migrate_issue_stage_backfill,

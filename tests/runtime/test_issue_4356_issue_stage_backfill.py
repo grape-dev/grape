@@ -1,4 +1,4 @@
-"""Issue #4356：issue.stage 空值存量回填迁移（202611250007，kind=backfill）。
+"""Issue #4356：issue.stage 空值存量回填迁移（202611250010，kind=backfill）。
 
 生产形态：15 行 ``stage`` 为 NULL/空白串的 issue 卡片（assignee/PR 订阅合成卡 + 早期建档
 窗口遗留），每次列表请求都在出口被归一成 vod 并逐行 WARN（174~244 条/小时）。
@@ -30,7 +30,7 @@ def _registered(name: str):
 def test_migration_registered_as_backfill_with_post_check():
     """版本/类型/域/后置校验：缺 post_check 会让「没回填却盖章」永久跳过。"""
     m = _registered("issue-stage-empty-backfill")
-    assert m.version == "202611250007", "版本号须避开已占用的 202611250001..006"
+    assert m.version == "202611250010", "版本号须避开基线已占用的 202611250001..009、012..015"
     assert m.kind == "backfill"
     assert tuple(m.domains) == ("runtime",), "issue/events 归 runtime，须由 runtime 进程执行"
     assert callable(m.fn)
@@ -39,7 +39,7 @@ def test_migration_registered_as_backfill_with_post_check():
 
 def test_migration_version_does_not_collide_with_neighbour():
     _versions = [m.version for m in ds._MIGRATIONS]
-    assert _versions.count("202611250007") == 1
+    assert _versions.count("202611250010") == 1
     assert "202611250006" in _versions, "同批前置迁移（obs webhook 索引）应仍在册"
 
 
@@ -179,7 +179,7 @@ def test_post_check_raises_until_dirty_rows_reach_zero():
     _late = _add_issue(c, "gitcode:acme/demo", 702, "")  # 新脏行（并发建档窗口）
     with pytest.raises(RuntimeError) as ei:
         mig.verify_issue_stage_backfilled(conn=c)
-    assert "202611250007" in str(ei.value) and "1" in str(ei.value)
+    assert "202611250010" in str(ei.value) and "1" in str(ei.value)
 
     c.execute("DELETE FROM issue WHERE id=?", (_late,))
     mig.verify_issue_stage_backfilled(conn=c)
