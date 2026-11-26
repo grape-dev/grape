@@ -1419,6 +1419,26 @@ def sweep_disk_retention_once() -> dict:
     return {"cleaned": cleaned, "failed": failed, "state": state}
 
 
+def _sweep_local_disk_once() -> dict:
+    """节点本地 bundle/构建缓存回收 + 摘流标记（不依赖集群级 sweeper 锁）。
+
+    与 ``_sweep_local_tmp_once`` 同一根因（Issue #4445 QA Optional）：``SWEEPER_LOCK_MODE=own``
+    时 ``grape:sweeper:merged`` 每轮只有一台节点能拿到锁，其余节点若只在 ``sweep_once``
+    里跑 retention，本机回收频率就降为 15min×N、``cleanup_failed`` 摘流也只在轮到它
+    持锁时才置位——盘满节点在别人那一轮里仍被 claim，正好落回本 Issue 要消除的静默
+    降级。本机磁盘治理属于本节点资源管理，必须与锁归属无关地每轮照跑；``sweep_loop``
+    未持锁分支与 ``sweep_once`` 持锁分支都走这里（同一实现，不分叉）。
+
+    返回 ``{"cleaned": int, "failed": int, "state": str}``；异常不外抛（未持锁分支不能
+    因本机回收失败打断睡眠节奏）。
+    """
+    try:
+        return sweep_disk_retention_once()
+    except Exception as e:  # noqa: BLE001 - 本机回收失败不得打断 sweeper 循环
+        log.warning(f"sweeper local disk retention skipped: {e}")
+        return {"cleaned": 0, "failed": 0, "state": ""}
+
+
 def sweep_once() -> int:
     cleaned = 0
     try:
@@ -1565,12 +1585,9 @@ def sweep_once() -> int:
         if ws_cleaned:
             log.info(f"sweeper cleaned {ws_cleaned} stale workspace repo dir(s)")
             cleaned += ws_cleaned
-        # Issue #4374：bundle / 构建缓存保留上限 + 清理失败摘流（本节点）
-        try:
-            _ret = sweep_disk_retention_once()
-            cleaned += int(_ret.get("cleaned") or 0)
-        except Exception as e:
-            log.warning(f"sweeper disk retention skipped: {e}")
+        # Issue #4374：bundle / 构建缓存保留上限 + 清理失败摘流（本节点）。
+        # 持锁分支与未持锁分支共用 _sweep_local_disk_once（见 sweep_loop）。
+        cleaned += int((_sweep_local_disk_once() or {}).get("cleaned") or 0)
         if cleaned:
             log.info(f"sweeper cleaned {cleaned} issue workdir(s)")
         return cleaned
@@ -2065,10 +2082,11 @@ async def sweep_loop():
     while True:
         _lock = _ReplicaLock("grape:sweeper:merged")
         if not await _aio.to_thread(_lock.acquire):
-            # Issue #4445 QA Optional：节点本地 /tmp 治理不依赖集群锁。
+            # Issue #4445 QA Optional + Issue #4374 第四轮 R1：节点本地资源治理
+            # （/tmp janitor、bundle/构建缓存保留与 cleanup_failed 摘流）不依赖集群锁。
             # SWEEPER_LOCK_MODE=own 时每轮只有一台节点拿到 `grape:sweeper:merged`，
-            # 其余节点的 janitor 会被饿死（轮转下每节点频率降为 15min×N）；
-            # 本机资源清理与「谁扫 DB/worktree」无关，未持锁也照跑。
+            # 其余节点若只在本函数内跑，频率就降为 15min×N、摘流信号也只在轮到它持锁
+            # 时才置位；本机治理与「谁扫 DB/worktree」无关，未持锁也照跑。
             try:
                 _local = await _aio.to_thread(_sweep_local_tmp_once)
                 if _local:
@@ -2076,6 +2094,14 @@ async def sweep_loop():
                              f"while another replica holds the merge lock")
             except Exception as e:
                 log.warning(f"sweeper(local) tmp sweep failed: {e}")
+            try:
+                _disk = await _aio.to_thread(_sweep_local_disk_once)
+                if _disk.get("cleaned"):
+                    log.info(f"sweeper(local): reclaimed "
+                             f"{_disk.get('cleaned')} local disk entries while "
+                             f"another replica holds the merge lock")
+            except Exception as e:
+                log.warning(f"sweeper(local) disk retention failed: {e}")
             log.debug("sweeper(merged): 另一副本正在清扫，本轮跳过")
             await _aio.sleep(_SWEEP_INTERVAL)
             continue

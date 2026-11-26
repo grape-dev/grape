@@ -194,3 +194,64 @@ def test_retention_success_clears_state(monkeypatch):
     res = cleanup.sweep_disk_retention_once()
     assert res == {"cleaned": 3, "failed": 0, "state": ""}
     assert marked == [""]
+
+
+def test_sweep_loop_runs_local_disk_retention_without_merge_lock(monkeypatch):
+    """QA #2259 第四轮 R1 验收：未抢到集群锁也必须跑本机 retention + 摘流标记。
+
+    ``SWEEPER_LOCK_MODE=own`` 下 ``grape:sweeper:merged`` 每轮只有一台节点持锁，
+    非持锁节点若只在 ``sweep_once`` 里回收 bundle/构建缓存，本机频率降为 15min×N，
+    ``cleanup_failed`` 摘流也只在轮到它持锁时才置位（同一教训见
+    ``_sweep_local_tmp_once`` / Issue #4445）。
+    """
+    import asyncio
+
+    from src.domains.runtime.engine import cleanup
+
+    class _NoLock:
+        def __init__(self, name):
+            self.name = name
+
+        def acquire(self):
+            return False
+
+        def release(self):  # pragma: no cover - 未持锁分支不得 release
+            raise AssertionError("must not release a lock that was never acquired")
+
+    pruned, marked = [], []
+
+    class _Stop(Exception):
+        pass
+
+    async def _stop(_delay):
+        raise _Stop()
+
+    monkeypatch.setattr(cleanup, "_ReplicaLock", _NoLock)
+    monkeypatch.setattr(cleanup, "_sweep_local_tmp_once", lambda *a, **k: 0)
+    monkeypatch.setattr(cleanup, "_prune_bundle_retention",
+                        lambda *a, **k: (pruned.append("bundle"), (1, 0))[1])
+    monkeypatch.setattr(cleanup, "_prune_build_cache_retention",
+                        lambda *a, **k: (pruned.append("build_cache"), (0, 1))[1])
+    monkeypatch.setattr(cleanup, "_mark_local_disk_pressure",
+                        lambda state: marked.append(state) or 1)
+    monkeypatch.setattr(cleanup, "sweep_once",
+                        lambda *a, **k: pytest.fail("未持锁分支不得跑集群级 sweep_once"))
+    monkeypatch.setattr(cleanup, "_SWEEP_INTERVAL", 0)
+    monkeypatch.setattr(asyncio, "sleep", _stop, raising=False)
+
+    with pytest.raises(_Stop):
+        asyncio.run(cleanup.sweep_loop())
+
+    assert pruned == ["bundle", "build_cache"], "未持锁分支必须回收本机 bundle/构建缓存"
+    assert marked == ["cleanup_failed"], "清理失败必须在本机摘流，与持锁与否无关"
+
+
+def test_sweep_local_disk_once_swallows_errors(monkeypatch):
+    """未持锁分支不能因本机回收异常打断 sweeper 循环。"""
+    from src.domains.runtime.engine import cleanup
+
+    def _boom():
+        raise RuntimeError("disk read-only")
+
+    monkeypatch.setattr(cleanup, "sweep_disk_retention_once", _boom)
+    assert cleanup._sweep_local_disk_once() == {"cleaned": 0, "failed": 0, "state": ""}
