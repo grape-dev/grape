@@ -1259,11 +1259,14 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         _need = [n.get("skill", "") for n in (nodes or [])
                  if n.get("skill") and not _node_skill_id(n)]
         if _need:
-            _name_to_id = _rt_scenes.skill_ids_by_names(_need)
+            # Issue #4040：市场模板应用是场景名字通道，按名补全只认 repo→official
+            # （allow_user=False），同名个人档不得被静默绑进仓库级模板。
+            from src.domains.mgmt.user.db import resolve_skill_id as _resolve_scene_skill
             _filled = 0
             for _n in (nodes or []):
                 if _n.get("skill") and not _node_skill_id(_n):
-                    _sid = _name_to_id.get(_n.get("skill"))
+                    _sid = _resolve_scene_skill(
+                        _n.get("skill"), repo_key=repo_key, allow_user=False)
                     if _sid:
                         _n["skill_id"] = _sid
                         _filled += 1
@@ -3539,6 +3542,9 @@ def _persist_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> 
             node["skill_id"] = _sid
             node["skill"] = _canonical
             changed += 1
+        # Issue #4040：已显式收敛到 repo/official，清掉历史 skill_pending 待重选标记
+        if node.pop("skill_pending", None) is not None:
+            changed += 1
     return changed
 
 
@@ -3724,7 +3730,7 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
                 _res = resolve_skill_dispatch(
                     skill, node_skill_id, repo_key=repo_key,
                     scene_id=body.scene_id, node_tag=agent_type,
-                    agent_type=agent_type)
+                    agent_type=agent_type, allow_user=False)
                 skill_id = int(_res.get("skill_id") or 0)
                 _skill_name = _res.get("skill_name") or skill
                 upsert_agent_session(

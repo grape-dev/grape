@@ -23,10 +23,12 @@ import json
 from src.kernel.config import log
 
 
-def _resolve_scope(*, skill_name: str, repo_key: str, user_id: int = 0) -> int:
+def _resolve_scope(*, skill_name: str, repo_key: str, user_id: int = 0,
+                   allow_user: bool = True) -> int:
     from src.domains.mgmt.user.db import resolve_skill_id
 
-    return int(resolve_skill_id(skill_name, repo_key=repo_key or "", user_id=user_id or 0) or 0)
+    return int(resolve_skill_id(skill_name, repo_key=repo_key or "",
+                                user_id=user_id or 0, allow_user=allow_user) or 0)
 
 
 def _skill_scope(skill_id: int) -> str:
@@ -70,23 +72,36 @@ def _rewrite_nodes(nodes: list, *, repo_key: str, user_id: int = 0,
             stats["dangling_cleared"] += 1
             changed = True
         # repo 级场景不得保留 user 档技能（含 #979 回填写入的同名 user 档）
+        _cleared_user = False
         if not allow_user and cur and cur_scope == "user":
             cur = 0
             node.pop("skill_id", None)
             stats["user_corrected"] += 1
+            _cleared_user = True
             changed = True
         if cur and (allow_user or cur_scope != "user"):
+            # Issue #4040：已收敛到 repo/official 的节点不保留历史 skill_pending
+            if node.pop("skill_pending", None) is not None:
+                changed = True
             continue
         sid = _resolve_scope(skill_name=name, repo_key=repo_key,
-                             user_id=user_id if allow_user else 0)
+                             user_id=user_id if allow_user else 0,
+                             allow_user=allow_user)
         if not sid:
             stats["unresolved"] += 1
+            # Issue #4040：个人档 id 被清掉且同名无 repo/official 可改绑 →
+            # 保留原名到 skill_pending，供前端提示重选（不静默丢失用户选择）。
+            if _cleared_user and node.get("skill_pending") != name:
+                node["skill_pending"] = name
+                changed = True
             if node.get("skill_id") not in (None, 0):
                 changed = True
             continue
         if int(node.get("skill_id") or 0) != int(sid):
             node["skill_id"] = int(sid)
             stats["filled"] += 1
+            changed = True
+        if node.pop("skill_pending", None) is not None:
             changed = True
     return changed, stats
 

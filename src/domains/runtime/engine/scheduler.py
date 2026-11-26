@@ -983,14 +983,16 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
 
     log.info(f"Autopilot exec {exec_id}: enqueuing remote agent={agent_type} engine={inst_name} pool_tag={_pool_tag}")
 
-    # Issue #287：入队前按任务创建者预解析 skill_id（user scope skill 的 owner_id 匹配 created_by）。
-    # user_id 保持 0（_collect_server_env 凭据注入行为零变化）；解析不中时降级 skill_id=0 + warning，不阻断入队。
+    # Issue #287/#4040：入队前预解析 skill_id。场景/自动化是仓库级共享配置，
+    # 名字解析禁个人档（allow_user=False，只认 repo→official）；同名 user 技能
+    # 不得被自动绑到 autopilot 任务。解析不中时降级 skill_id=0 + warning，不阻断入队。
     _skill_id = 0
     if skill_name:
         try:
             from src.domains.mgmt.public import resolve_skill_id  # 跨域走 owner public
             _skill_id = resolve_skill_id(skill_name, repo_key=repo_key,
-                                         user_id=task.get("created_by") or 0)
+                                         user_id=task.get("created_by") or 0,
+                                         allow_user=False)
             if not _skill_id:
                 log.warning(f"Autopilot exec {exec_id}: skill '{skill_name}' not resolved for "
                             f"creator={task.get('created_by')}, enqueue without skill files")

@@ -6437,11 +6437,11 @@ def repo_scene(repo_key: str) -> str:
 
 
 def resolve_skill_id(skill_name: str, owner_id: str = "", repo_key: str = "",
-                     user_id: str | int = "") -> int:
-    """按名称/归属解析 skill 的数值 id。"""
+                     user_id: str | int = "", allow_user: bool = True) -> int:
+    """按名称/归属解析 skill 的数值 id（allow_user=False 只认 repo→official）。"""
     from src.domains.mgmt.user.db import resolve_skill_id as _impl
 
-    return _impl(skill_name, owner_id, repo_key, user_id)
+    return _impl(skill_name, owner_id, repo_key, user_id, allow_user)
 
 
 def all_bot_usernames() -> list[str]:
@@ -6691,11 +6691,13 @@ def github_token_scopes(token: str):
 
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",
                            user_id: "str | int" = "", scene_id: str = "",
-                           node_tag: str = "", agent_type: str = "") -> dict:
+                           node_tag: str = "", agent_type: str = "",
+                           allow_user: bool = True) -> dict:
     """派发技能解析：skill_id 权威直查 → 名字降级（repo→official，Issue #3789）。"""
     from src.domains.mgmt.user.db import resolve_skill_dispatch as _impl
 
-    return _impl(skill_name, skill_id, repo_key, user_id, scene_id, node_tag, agent_type)
+    return _impl(skill_name, skill_id, repo_key, user_id, scene_id, node_tag,
+                 agent_type, allow_user)
 
 
 def get_browser_callback_url() -> str:

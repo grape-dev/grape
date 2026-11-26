@@ -3677,8 +3677,10 @@ def _backfill_scene_rows_skill_id(rows: list, update_sql: str) -> int:
     """Issue #979 backfill 公共循环（devops_pipeline_scene / scene_market 共用）。
 
     rows 元素为 (row_id, repo_key, uid, nodes_json)：对仅含 skill_name 的节点按
-    现有规则（user→repo→official，resolve_skill_id）解析一次并写回 skill_id
+    场景口径（repo→official，allow_user=False）解析一次并写回 skill_id
     （update_sql 形如 "UPDATE <table> SET nodes_json=? WHERE id=?"）。
+    Issue #4040：场景/市场是仓库级共享配置，不再按 user→repo→official 自动
+    回填个人档（同名个人技能不得被静默绑入 repo 级场景）。
     幂等：节点已有 skill_id 跳过；解析不到保持原样（派发时按名字降级 + warning）。
     返回发生写回的行数。
     """
@@ -3699,7 +3701,8 @@ def _backfill_scene_rows_skill_id(rows: list, update_sql: str) -> int:
             _name = n.get("skill") or ""
             if not _name or n.get("skill_id"):
                 continue
-            sid = resolve_skill_id(_name, repo_key=repo_key or "", user_id=uid or 0)
+            sid = resolve_skill_id(_name, repo_key=repo_key or "", user_id=uid or 0,
+                                   allow_user=False)
             if sid:
                 n["skill_id"] = int(sid)
                 changed = True
@@ -3719,8 +3722,8 @@ def _fn_scene_nodes_skill_id_backfill() -> None:
     """Issue #979：存量场景节点写回 skill_id（backfill，幂等续跑）。
 
     三档（official/repo/user）同名技能并存时，节点仅存 skill_name 无法锁定
-    档位。本迁移对仅含 skill_name 的节点按现有规则（user→repo→official，
-    resolve_skill_id）解析一次并写回 skill_id：
+    档位。本迁移对仅含 skill_name 的节点按场景口径（repo→official，
+    allow_user=False）解析一次并写回 skill_id（Issue #4040 起不再回填个人档）：
     - devops_pipeline_scene：user 上下文取 created_by（gitcode 用户名 →
       unified_user_mapping.user_id），repo 上下文取行内 repo_key；
     - scene_market：user 上下文取 source_user_id，repo 上下文取行内 repo_key
@@ -12610,6 +12613,14 @@ from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
     MIGRATION as _M_SCENE_NODES_SKILL_ID_REPO_SCOPE,
 )
 register_migration(**_M_SCENE_NODES_SKILL_ID_REPO_SCOPE)
+
+# ===== Issue #4040：场景 user 档 skill_id 幂等修复（清 id + skill_pending）=====
+# 在 202611240002 之后收口：旧迁移清掉 user 档 id 但未留「待重选」信号；本迁移
+# 改写为 repo/official（同名存在）或清 id + skill_pending（仅 user 档 / 已清历史行）。
+from src.domains.mgmt.migrations.scene_skill_pending_repair import (
+    MIGRATION as _M_SCENE_SKILL_PENDING_REPAIR,
+)
+register_migration(**_M_SCENE_SKILL_PENDING_REPAIR)
 # ===== external_identities 关系补齐（Issue #3897 B 组）=====
 from src.domains.mgmt.migrations.external_identities_relation import (
     ensure_identity_relation as _fn_external_identities_relation,

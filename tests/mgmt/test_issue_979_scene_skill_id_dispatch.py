@@ -199,19 +199,21 @@ class TestLegacySceneCompat:
             _cleanup_user(ua["username"])
 
     def test_migration_backfills_skill_id(self):
-        """migration：仅名字的存量节点按 user→repo→official 写回 skill_id。"""
+        """migration：仅名字的存量节点按场景口径（repo→official，Issue #4040）写回。"""
         ua = _mk_user()
         sname = f"mig979_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test979"
         scene_id = f"sc979_{uuid.uuid4().hex[:8]}"
+        # unified_user_mapping.user_id 为 INTEGER，账号 id 现为 UUID 字符串 → 用稳定整数模拟
+        num_uid = uuid.uuid4().int % 2000000000 + 1000000
         try:
-            sid_u = _insert_scope_skill(sname, "user", str(ua["id"]))
+            sid_u = _insert_scope_skill(sname, "user", str(num_uid))
             sid_o = _insert_scope_skill(sname, "official", "")
-            # 造存量行：created_by 映射到 ua（unified_user_mapping）
+            # 造存量行：created_by 映射到 num_uid（unified_user_mapping）
             with db_lock:
                 db.cursor().execute(
                     "INSERT INTO unified_user_mapping (user_id, gitcode_user) VALUES (?,?)",
-                    (ua["id"], ua["username"]))
+                    (num_uid, ua["username"]))
                 db.commit()
             nodes = [{"id": "n1", "tag": "qa", "skill": sname, "enabled": True},
                      {"id": "n2", "tag": "sre", "skill": "", "enabled": True}]
@@ -228,21 +230,21 @@ class TestLegacySceneCompat:
                     "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
                     (scene_id,)).fetchone()
             mig_nodes = json.loads(row[0])
-            # user 上下文（created_by 映射）→ 命中 user 档
-            assert mig_nodes[0].get("skill_id") == sid_u
-            assert mig_nodes[0].get("skill_id") != sid_o
+            # Issue #4040：场景语境按名禁个人档 → 同名 user+official 命中 official
+            assert mig_nodes[0].get("skill_id") == sid_o
+            assert mig_nodes[0].get("skill_id") != sid_u
             # 幂等：再跑不变
             _fn_scene_nodes_skill_id_backfill()
             with db_lock:
                 row2 = db.cursor().execute(
                     "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
                     (scene_id,)).fetchone()
-            assert json.loads(row2[0])[0].get("skill_id") == sid_u
+            assert json.loads(row2[0])[0].get("skill_id") == sid_o
         finally:
             _delete_skills(sname)
             with db_lock:
                 db.cursor().execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
-                db.cursor().execute("DELETE FROM unified_user_mapping WHERE user_id=?", (ua["id"],))
+                db.cursor().execute("DELETE FROM unified_user_mapping WHERE user_id=?", (num_uid,))
                 db.commit()
             _cleanup_user(ua["username"])
 

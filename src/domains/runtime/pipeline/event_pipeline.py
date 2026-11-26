@@ -3634,7 +3634,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _res = resolve_skill_dispatch(skill_name, _sub_sid, repo_key=repo_key,
                                           user_id=_issue_scene_uid,
                                           scene_id=_issue_scene, node_tag="qa",
-                                          agent_type="qa")
+                                          agent_type="qa", allow_user=False)
             skill_id = _res["skill_id"]
             if _res.get("skill_name"):
                 skill_name = _res["skill_name"]
@@ -3669,7 +3669,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _res = resolve_skill_dispatch(_pipe_skill, _node_sid, repo_key=repo_key,
                                           user_id=_issue_scene_uid,
                                           scene_id=_issue_scene, node_tag=agent_type,
-                                          agent_type=agent_type)
+                                          agent_type=agent_type, allow_user=False)
             if isinstance(evt.get("payload"), dict):
                 # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
                 evt["payload"]["skill_source"] = _res.get("skill_source") or ""
@@ -7359,10 +7359,11 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         from src.domains.runtime.engine.engine_select import _repo_user_id
         _scene_uid = _repo_user_id(repo_key, issue_creator=evt.get("actor", ""))
 
-    # skill 解析
+    # skill 解析（Issue #4040：场景语境按名禁个人档，只认 repo→official）
     from src.domains.mgmt.public import resolve_skill_id, get_skill_by_id, get_skill_path  # 跨域走 owner public
     skill_name = vod_skill
-    skill_id = resolve_skill_id(vod_skill, repo_key=repo_key, user_id=_scene_uid) or 0
+    skill_id = resolve_skill_id(vod_skill, repo_key=repo_key, user_id=_scene_uid,
+                                allow_user=False) or 0
     skill_path = vod_skill
     if skill_id:
         _sk = get_skill_by_id(skill_id)
