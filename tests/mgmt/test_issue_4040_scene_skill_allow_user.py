@@ -349,6 +349,17 @@ class TestNameChannelsPassAllowUserFalse:
         assert ep_redispatch and all(
             kw.get("allow_user") is False for kw in ep_redispatch), (
             "event_pipeline VOD 重派名字通道须禁个人档")
+        ep_enqueue = _call_kwargs(
+            "src/domains/runtime/pipeline/event_pipeline.py", "enqueue_task")
+        assert ep_enqueue and all(
+            kw.get("allow_user") is False for kw in ep_enqueue), (
+            "event_pipeline 入队须透传 allow_user=False 并落任务行口径")
+        ep_gate = _call_kwargs(
+            "src/domains/runtime/pipeline/event_pipeline.py",
+            "verify_skill_materializable")
+        assert ep_gate and all(
+            kw.get("allow_user") is False for kw in ep_gate), (
+            "event_pipeline 物化门禁须与派发同口径禁个人档")
 
         wh_dispatch = _call_kwargs(
             "src/domains/runtime/routes/webhook.py", "resolve_skill_dispatch")
@@ -448,10 +459,12 @@ class TestMigration:
                     db.commit()
             _rm_skills(sname)
 
-    def test_legacy_migration_sets_and_clears_pending(self):
-        """202611240002（旧迁移）行为：user 档清 id + 置 pending；已收敛清 pending。"""
+    def test_legacy_migration_only_clears_id(self):
+        """202611240002（旧迁移）只清 id，pending 语义统一由 202611260015 负责。"""
         from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
             backfill_scene_nodes_skill_id)
+        from src.domains.mgmt.migrations.scene_skill_pending_repair import (
+            repair_scene_user_skill_ids)
         repo_key = _repo_key()
         scene_id = f"mig4040old_{_unique()}"
         s_repo = f"mig4040or_{_unique()}"
@@ -470,9 +483,18 @@ class TestMigration:
             issue = next(n for n in nodes if n["id"] == "issue")
             qa = next(n for n in nodes if n["id"] == "qa")
             assert issue.get("skill_id") == sid_repo
-            assert not issue.get("skill_pending"), "已收敛节点应清掉过期 pending"
+            # 旧迁移不再维护 pending：已收敛节点保留历史 pending，交给新迁移清
+            assert issue.get("skill_pending") == s_repo
             assert not qa.get("skill_id")
-            assert qa.get("skill_pending") == s_user, "仅 user 档清 id 后须置 pending"
+            assert not qa.get("skill_pending"), (
+                "旧迁移只清 id；待重选标记必须由新迁移 202611260015 负责")
+            # 新迁移补 pending，验证职责分离后仍收敛
+            repair_scene_user_skill_ids(conn)
+            nodes = _mem_nodes(conn, scene_id)
+            issue = next(n for n in nodes if n["id"] == "issue")
+            qa = next(n for n in nodes if n["id"] == "qa")
+            assert "skill_pending" not in issue, "新迁移清掉已收敛节点的过期 pending"
+            assert qa.get("skill_pending") == s_user
         finally:
             _rm_skills(s_repo, s_user)
 

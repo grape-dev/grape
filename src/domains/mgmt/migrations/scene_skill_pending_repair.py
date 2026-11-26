@@ -20,103 +20,18 @@ import json
 
 from src.kernel.config import log
 
-
-def _skill_scope(skill_id: int) -> str:
-    if not skill_id:
-        return ""
-    try:
-        from src.domains.mgmt.user.db import get_skill_by_id
-
-        row = get_skill_by_id(int(skill_id))
-        return str((row or {}).get("scope") or "")
-    except Exception as e:  # noqa: BLE001 - 读失败按未知档处理，不阻断修复
-        log.warning(f"202611260015: read skill scope failed (id={skill_id}): {e}")
-        return ""
-
-
-def _resolve_allowed(skill_name: str, repo_key: str, user_id: int = 0,
-                     allow_user: bool = False) -> int:
-    from src.domains.mgmt.user.db import resolve_skill_id
-
-    return int(resolve_skill_id(skill_name, repo_key=repo_key or "",
-                                user_id=user_id if allow_user else 0,
-                                allow_user=allow_user) or 0)
-
-
-def _user_only(skill_name: str, repo_key: str) -> bool:
-    """名字是否仅命中 user 档（repo/official 均不存在）。"""
-    try:
-        from src.domains.mgmt.user.db import get_skill_scope_info
-
-        info = get_skill_scope_info(skill_name, repo_key or "")
-        return bool(info.get("found")) and not bool(info.get("matched"))
-    except Exception as e:  # noqa: BLE001 - 查询失败按「不处理」保守跳过
-        log.warning(f"202611260015: scope lookup failed (name={skill_name}): {e}")
-        return False
+from src.domains.mgmt.migrations.scene_skill_repair_common import (
+    merge_stats as _merge,
+    rewrite_nodes as _rewrite_nodes_common,
+    skill_scope as _skill_scope,
+)
 
 
 def _rewrite_nodes(nodes: list, *, repo_key: str, allow_user: bool,
                    user_id: int = 0) -> tuple[bool, dict]:
-    stats = {"rewritten": 0, "cleared": 0, "filled": 0, "pending_marked": 0,
-             "dangling_cleared": 0}
-    changed = False
-    for node in nodes or []:
-        if not isinstance(node, dict) or node.get("enabled") is False:
-            continue
-        name = str(node.get("skill") or "").strip()
-        if not name:
-            continue
-        try:
-            cur = int(node.get("skill_id") or 0)
-        except (TypeError, ValueError):
-            cur = 0
-        cur_scope = _skill_scope(cur)
-        # 悬空 id（技能已删/停用）→ 清 0 后按名重解析，与旧迁移 202611240002 同口径。
-        if cur and not cur_scope:
-            cur = 0
-            node.pop("skill_id", None)
-            stats["dangling_cleared"] += 1
-            changed = True
-        if cur and cur_scope == "user":
-            if allow_user:
-                continue
-            sid = _resolve_allowed(name, repo_key, user_id=user_id,
-                                   allow_user=allow_user)
-            if sid:
-                if int(node.get("skill_id") or 0) != sid:
-                    node["skill_id"] = sid
-                    stats["rewritten"] += 1
-                node.pop("skill_pending", None)
-            else:
-                node.pop("skill_id", None)
-                if node.get("skill_pending") != name:
-                    node["skill_pending"] = name
-                stats["cleared"] += 1
-            changed = True
-            continue
-        if not cur:
-            sid = _resolve_allowed(name, repo_key, user_id=user_id,
-                                   allow_user=allow_user)
-            if sid:
-                node["skill_id"] = sid
-                node.pop("skill_pending", None)
-                stats["filled"] += 1
-                changed = True
-            elif not allow_user and _user_only(name, repo_key):
-                if node.get("skill_pending") != name:
-                    node["skill_pending"] = name
-                    stats["pending_marked"] += 1
-                    changed = True
-            continue
-        # 已收敛到 repo/official：清掉过期 pending（若存在）
-        if node.pop("skill_pending", None) is not None:
-            changed = True
-    return changed, stats
-
-
-def _merge(stats: dict, part: dict) -> None:
-    for k, v in part.items():
-        stats[k] = stats.get(k, 0) + int(v or 0)
+    """新迁移口径：清/改 id 并负责 ``skill_pending`` 语义。"""
+    return _rewrite_nodes_common(nodes, repo_key=repo_key, user_id=user_id,
+                                 allow_user=allow_user, mark_pending=True)
 
 
 def repair_scene_user_skill_ids(conn=None) -> dict:
@@ -127,7 +42,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
         conn = db
     report = {"scanned_rows": 0, "updated_rows": 0, "rewritten": 0,
               "cleared": 0, "filled": 0, "pending_marked": 0,
-              "dangling_cleared": 0}
+              "dangling_cleared": 0, "user_corrected": 0, "unresolved": 0}
     # Issue #4040 QA：读全表 + 计算 + 逐行 UPDATE 必须在同一锁窗口内完成，
     # 否则锁外计算期间其它进程写入会被旧的 nodes_json 覆盖（丢失更新）。
     with db_lock:
@@ -238,13 +153,3 @@ def verify_scene_skill_pending(conn=None) -> None:
             "202611260015 post_check 未收敛：repo 级场景/市场模板仍引用 user 档技能 "
             f"{len(bad)} 处，示例={bad[:5]}")
     log.info("202611260015 post_check 通过：repo 级场景/市场模板节点无 user 档技能")
-
-
-MIGRATION = {
-    "version": "202611260015",
-    "name": "scene-skill-user-reference-pending-repair",
-    "kind": "backfill",
-    "fn": repair_scene_user_skill_ids,
-    "domains": ("mgmt",),
-    "post_check": verify_scene_skill_pending,
-}
