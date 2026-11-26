@@ -62,3 +62,21 @@
   两条 500 的日志与落库用例；修复 B 组分段 purge 引入的
   `test_purge_only_touches_consumed_and_dead` 回归（假 DB 无 `fetchall` → 改真实
   sqlite，断言 consumed/dead/超期 pending/占位行四类清扫与归档）。
+## PR #2336 QA 复审（第三轮 Required：容器 PID 1 配对告警）
+
+- **R5（A 组）**：`deploy/docker-compose.yml` 与 `deploy/hosted/entrypoint.sh`
+  直接 `exec` 起 uvicorn，容器内应用即 PID 1，重启后 pid 不变。旧口径
+  `key=service@pid` + `_pid_alive(pid==os.getpid())` 直返存活，使上一 boot 标记
+  永被判「自己仍在跑」，既不计数又被覆盖，`GrapeServiceExitPairingMissing`
+  在 SIGKILL/OOM/容器重建下失效。
+  修法：
+  1. key 纳入实例身份 `service@instance@pid`（`GRAPE_INSTANCE_ID` >
+     `HOSTNAME`/`gethostname`），多副本各自 PID 1 时 key 唯一；
+  2. 同 key 不同 `boot_id` → 上一 boot 已结束（boot_id 每进程唯一），不再
+     `os.kill` 判自己；
+  3. 同实例才用 `os.kill` 判活；跨实例（跨 pid 命名空间）只用 staleness
+     有界回收，不越权互判为孤儿；
+  4. 状态 read-modify-write 用 `fcntl.flock` 串行化，写失败首条 warning；
+  5. 存活条目不按 7 天 aging 淘汰。
+  验收：预置 `{pid: os.getpid(), boot_id:"prev", clean_exit:false}` 计数=1；
+  同容器 kill -9 后重启落 `unpaired_previous_boot`；多副本互不计数。

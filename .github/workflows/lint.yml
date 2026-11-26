@@ -336,3 +336,15 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_3878_credential_reregister_stop.py \
                             tests/runtime/test_issue_3878_credential_reject_observability.py \
                             tests/deploy/test_issue_3878_alerts_credential_rejected.py
+
+      - name: Service lifecycle pairing / webhook failure diagnostics regression (issue #4458)
+        # PR #2336 QA 复审 Optional：本单 5 个 4458 用例此前只在本地跑过，lint.yml 无
+        # 对应 pytest step，CI check run=0 → PR 声明的「47 passed」无法在 PR 上复算。
+        # 纳入后「容器 PID 1 同 pid 不同 boot_id 判上一 boot 结束 / 多副本不互判孤儿 /
+        # 5xx 占位行 upsert 与升级 / 告警表达式」四族回归才会在 CI 变红。
+        run: |
+          python -m pytest -q tests/kernel/test_issue_4458_service_lifecycle.py \
+                            tests/runtime/test_issue_4458_webhook_diagnostics.py \
+                            tests/deploy/test_issue_4458_lifecycle_alerts.py \
+                            tests/runtime/test_webhook_inbox_lifecycle.py \
+                            tests/kernel/test_issue_4458_db_lock_bg.py

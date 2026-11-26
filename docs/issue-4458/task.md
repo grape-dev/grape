@@ -29,3 +29,18 @@
       落库 + 四项 ERROR」「上游重投升级占位行」用例；修复 B 组分段 purge 导致的
       `tests/runtime/test_webhook_inbox_lifecycle.py::test_purge_only_touches_consumed_and_dead`
       回归（改真实 sqlite 断言清扫口径）
+## PR #2336 QA 复审（第三轮 Required + Optional）
+
+- [x] R5（A 组，Required）容器 PID 1 配对告警修复：状态 key 改为
+      `service@instance@pid`（`GRAPE_INSTANCE_ID` > `HOSTNAME`/`gethostname`）；
+      同 key 但 `boot_id` 不同 → 上一 boot 已结束，不再用 `os.kill(pid==self)`
+      判存活；跨实例（跨 pid 命名空间）不用 `os.kill`，只按 staleness 有界回收且
+      不越权计数。验收：预置 `{pid: os.getpid(), boot_id: "prev", clean_exit: false}`
+      → `unpaired_boot_count==1`；kill -9 重启出现 `unpaired_previous_boot`。
+- [x] O1（测试，Optional）标记 read-modify-write 用 `fcntl.flock` 跨进程串行化；
+      写失败首条提 warning（能力停用可见），后续降 debug。
+- [x] O2（测试，Optional）存活条目不再按 7 天 aging 淘汰（长跑进程不丢标记）。
+- [x] O3（CI，Optional）`.github/workflows/lint.yml` 新增 #4458 五个用例文件 step，
+      PR 声明的用例计数可在 CI 复算。
+- [x] O4（MySQL，Optional）`tests/runtime/test_issue_3580_inbox_mysql.py` 补
+      `record_webhook_failure` upsert/attempts+1/占位行升级用例，覆盖 MySQL 方言路径。
