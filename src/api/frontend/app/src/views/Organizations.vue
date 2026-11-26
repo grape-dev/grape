@@ -1499,6 +1499,7 @@ function loadDetail(id) {
   linkedBranchLoading.value = {}
   linkedBranchUpdating.value = {}
   linkedBranchError.value = {}
+  linkedBranchTruncated.value = {}
   Promise.all([
     G.API.get('/orgs/' + id),
     G.API.get('/orgs/' + id + '/members'),
