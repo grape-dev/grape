@@ -41,7 +41,11 @@ def _load_manifest() -> dict:
             data = json.loads(_MANIFEST.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001 - 清单损坏不能阻断启动
             data = {"tables": {}, "views": {}}
-        _cache = {"tables": data.get("tables") or {}, "views": data.get("views") or {}}
+        _cache = {"tables": data.get("tables") or {}, "views": data.get("views") or {},
+                  "residency_sample_exclude": {
+                      str(n).strip().lower()
+                      for n in ((data.get("_residency_sample_exclude") or {}).get("tables") or [])
+                      if str(n).strip()}}
         _cache_mtime = mtime
         return _cache
 
@@ -118,6 +122,17 @@ def foreign_owner(table: str, domain: str | None = None) -> str | None:
 
 def should_skip(table: str, domain: str | None = None) -> bool:
     return foreign_owner(table, domain) is not None
+
+
+def residency_sample_excluded() -> set[str]:
+    """启动期域表归属抽样的豁免名单（清单 `_residency_sample_exclude.tables`）。
+
+    与 `_not_in_current_schema` 的区别：这里列的名字**保留 `tables` 段归属**，`owner_of` /
+    `foreign_owner` / `audit_foreign_copies` 仍然对它们生效，只是不参与
+    `db_registry.warn_domain_table_residency` 的「表是否在该域 DSN 库里」抽样。
+    适用对象：写入方在本仓之外、且在抽样环境里本来就不存在的表 —— 抽样只会产出误报。
+    """
+    return set(_load_manifest().get("residency_sample_exclude") or set())
 
 
 def reload_manifest() -> None:
