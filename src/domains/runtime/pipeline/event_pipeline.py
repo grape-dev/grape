@@ -636,8 +636,9 @@ def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch:
         return []
 
 
-# ===== Issue #4385：PR 订阅 fan-out 按 (repo, pr, head_sha, skill) 短窗去重 =====
-# 多 scene 并行订阅同一 PR 时，同一 head_sha 的同 skill 审查在去重窗口内只派发一次；
+# ===== Issue #4385：PR 订阅 fan-out 按 (repo, pr, head_sha, target_branch, skill) 短窗去重 =====
+# 多 scene 并行订阅同一 PR 时，同一 head_sha + 目标分支的同 skill 审查在去重窗口内只派发一次；
+# 目标分支纳入键位（R6-2）：同 head_sha 的 retarget（#4185）改目标分支 → 新键重新审查。
 # 命中写 event_skipped（reason + 命中任务 seq/报告 id）+ 日志，禁止静默丢派发。
 # 账本 = 事件 payload 内嵌键（`_pr_review_dedupe_keys`，skill→key），随事件落 events 表
 # 即完成登记；另配 `grape_t_pr_review_dedupe_guard` 唯一键做派发前 in-flight 原子抢占
@@ -718,9 +719,14 @@ def resolve_pr_head_sha(evt: dict) -> str:
     return sha
 
 
-def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str) -> str:
-    """四元组去重键（可读前缀便于排查）：repo + pr + head_sha + skill。"""
-    return f"prrev:{repo_key}|{pr_number}|{head_sha}|{qa_skill}"
+def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str,
+                          target_branch: str = "") -> str:
+    """去重键（可读前缀便于排查）：repo + pr + head_sha + target_branch + skill。
+
+    target_branch 纳入键位（Issue #4385 R6-2）：同一 head_sha 改目标分支（#4185 retarget）
+    产生新键，不会被旧目标分支的窗口登记按 duplicate_pr_head 永久吞掉。
+    """
+    return f"prrev:{repo_key}|{pr_number}|{head_sha}|{target_branch}|{qa_skill}"
 
 
 def _pr_review_like_escape(value: str) -> str:
@@ -861,6 +867,7 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
         pr_number = pr_obj.get("number", pr_obj.get("iid", "")) or obj_attrs.get("iid", "")
         if not pr_number:
             return matches
+        target_branch = resolve_pr_target_branch(evt)
         window = _pr_review_dedupe_window_seconds()
         if window <= 0:
             return matches
@@ -881,7 +888,7 @@ def _gate_pr_review_matches(repo_key: str, evt: dict, event_type: str, matches: 
             if not qa_skill:
                 allowed.append(m)
                 continue
-            key = _pr_review_dedupe_key(repo_key, pr_number, head_sha, qa_skill)
+            key = _pr_review_dedupe_key(repo_key, pr_number, head_sha, qa_skill, target_branch)
             rows = _query_pr_review_dedupe_rows(repo_key, key, window)
             hit = next((r for r in rows if r["status"] in _PR_REVIEW_DEDUPE_HIT_STATUS), None)
             if hit:

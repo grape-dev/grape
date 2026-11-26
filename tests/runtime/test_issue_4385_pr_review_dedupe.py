@@ -460,3 +460,37 @@ class TestPRReviewDedupeUnit:
         out2 = ep._gate_pr_review_matches(_REPO, self._evt("sha-orphan"), "pull_request_opened",
                                           [("scene-A", "qa-cli", [], "", [])])
         assert len(out2) == 1, "窗口过后孤儿守卫应自愈放行"
+
+    def _evt_branch(self, head_sha="sha-aaa", target_branch="branch-4385"):
+        """带目标分支的 PR 事件（#4185 retarget 场景）。"""
+        return {"payload": {"object_attributes": {
+            "iid": 88, "last_commit": {"id": head_sha},
+            "target_branch": target_branch}}}
+
+    def test_retarget_same_head_new_target_branch_dispatches(self):
+        """R6-2：同 head_sha 改目标分支（#4185 retarget）→ 键含目标分支 → 不得被
+        旧目标分支的窗口登记按 duplicate_pr_head 永久吞掉，必须重新派发。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        old_key = ep._pr_review_dedupe_key(
+            _REPO, 88, "sha-aaa", "qa-cli", "branch-4385")
+        self._seed_registered_event(old_key)
+        evt = self._evt_branch("sha-aaa", "branch-4185")
+        out = ep._gate_pr_review_matches(_REPO, evt, "pull_request_updated",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert len(out) == 1, "retarget 必须按新目标分支重新派发，不得被旧键去重吞掉"
+        assert not [s for s in _skips() if s[0] == "duplicate_pr_head"], \
+            "新目标分支不应命中旧分支的 duplicate 留痕"
+
+    def test_retarget_duplicate_same_new_branch_still_skipped(self):
+        """R6-2：retarget 后同新目标分支的重复 webhook 仍按新键去重（不回归）。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
+        new_key = ep._pr_review_dedupe_key(
+            _REPO, 88, "sha-aaa", "qa-cli", "branch-4185")
+        seq = self._seed_registered_event(new_key)
+        evt = self._evt_branch("sha-aaa", "branch-4185")
+        out = ep._gate_pr_review_matches(_REPO, evt, "pull_request_updated",
+                                         [("scene-A", "qa-cli", [], "", [])])
+        assert out == [], "同一新目标分支的重复 webhook 仍须拦截"
+        skips = _skips()
+        assert skips and skips[-1][0] == "duplicate_pr_head"
+        assert f"existing_task_seq={seq}" in skips[-1][1]

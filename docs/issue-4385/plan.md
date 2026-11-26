@@ -63,3 +63,14 @@ skip detail 字段齐全；无 head_sha 行为不变（回归）；既有 multis
   并留痕，窗口过后 claim 前先删过期守卫行自愈放行。
 - 测试新增：failed 登记+守卫被另一 token 抢占 → 第二闸门必 skip；无 token
   旧登记 fail-closed；孤儿守卫拦截+窗口自愈。
+
+### 审查修复轮（Round 4，QA 第六轮复审 Required）
+- R6-1 前端棘轮半同步：dashboard-view 源清单/指纹已变但页面 `?v=` 仍停 95、注入 CSS
+  `?v=` 停 75、i18n cacheVer 与登记值脱节 → 用 `scripts/recompute_frontend_bundle_ratchet.py`
+  按真实树抬页面版本到 96、同步 FROZEN/SHIPPED；注入 CSS `?v=` 抬到 76；四页 cacheVer
+  抬到登记值（index 98 / admin 20261125-6 / register+forgot 77）。
+- R6-2 retarget×dedupe 交叠：去重键从四元组扩为 `(repo, pr, head_sha, target_branch, skill)`。
+  新增 `resolve_pr_target_branch(evt)` 兼容 `pull_request.base.ref` / GitLab target_branch /
+  `object_attributes.target_branch`；target_branch 缺失时为空串保持旧键语义。同 head_sha
+  改目标分支（#4185 retarget）产生新键，窗口内旧分支登记不再吞掉新分支审查。
+- 测试新增：retarget 同 head 新目标分支正常派发、retarget 后同新分支重复 webhook 仍去重。

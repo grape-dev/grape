@@ -14,3 +14,5 @@
 - [x] R3-1 条件窃取期望值改取账本登记的 claim_token（payload 落库），修复终态重试并发双派发（QA 第二轮复审 Required）
 - [x] R3-2 fail-closed：守卫 token 与登记不一致 / 旧登记无 token 均不窃取，skip 留痕 status=in_flight
 - [x] R3-3 补测：并发 in-flight 窃取拦截、无 token 旧登记 fail-closed、孤儿守卫窗口内拦截+过期自愈
+- [x] R6-1 修复前端 ratchet 半同步（页面 ?v= / 注入 ?v= / i18n cacheVer 抬档 + 指纹按真实树重算），3 守卫归零
+- [x] R6-2 去重键纳入目标分支（retarget 同 head_sha 改分支 → 新键重新审查）+ retarget×dedupe 交叠用例
