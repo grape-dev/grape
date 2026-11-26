@@ -534,7 +534,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     try:
         from src.domains.runtime.engine import repogit
         _gnum = repogit.issue_num_from(issue_id)
-        _wt_wanted = bool(repogit.is_git_agent(agent_type) and _gnum and issue_session_id)
+        # Issue #3752：建树门禁只按「git agent + Issue 号」，去掉 `issue_session_id` 依赖。
+        # 旧门禁在会话 id 缺失的派发上直接跳过建树 → 目标仓永远没有 feat/issue-<N>
+        # worktree；与 worker 侧同源（两入口口径必须一致）。
+        _wt_wanted = bool(repogit.is_git_agent(agent_type) and _gnum)
         if _wt_wanted:
             _wb = env_extra.get("GRAPE_WORK_BRANCH", "")
             _is_inspector = repogit.is_inspector_agent(agent_type)
@@ -599,6 +602,33 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         if _wu_code:
             _diag["error_code"] = _wu_code
         _fail_event(seq, _wu_msg, diag=_diag)
+        return
+
+    # Issue #3752：建树成功后会话 cwd 收敛到该 worktree（物化/启动/GRAPE_GIT_DIR 同源）；
+    # 随后做 CWD ↔ 目标仓归属守卫，不一致时 fail-closed（不在 foreign repo 上跑 git）。
+    if _wt and os.path.abspath(_wt) != os.path.abspath(ws):
+        log.warning(f"Exec agent: rebind session cwd to issue worktree "
+                    f"{ws} -> {_wt} (repo={repo_key or '-'})")
+        ws = _wt
+    try:
+        from src.domains.runtime.engine import repogit as _rg_bind
+        _bind_block = _rg_bind.repo_session_mismatch_block(ws, repo_key, agent_type, _gnum)
+    except Exception as _bind_e:
+        _bind_block = None
+        log.warning(f"Exec agent: repo session binding guard failed: {_bind_e}")
+    if _bind_block:
+        _bind_msg = _bind_block.get("_error") or "repo_session_mismatch"
+        log.error(f"Exec agent: {_bind_msg}")
+        if task_id:
+            try:
+                from src.domains.runtime.engine.service import fail_task as _fail_task2
+                _fail_task2(task_id, _bind_msg, exit_code=1)
+            except Exception as _fte2:
+                log.warning(f"Exec agent: fail_task for repo mismatch failed: {_fte2}")
+        _fail_event(seq, _bind_msg, diag={
+            "code": "repo_session_mismatch",
+            "agent_type": agent_type, "repo_key": repo_key,
+            "issue_number": str(_gnum), "reason": _bind_msg[:300]})
         return
 
     # Issue #3482（A）：物化整体下移到建树之后——`.skills` / `.project-info` /

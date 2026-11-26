@@ -2849,7 +2849,11 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
             _pr = pr_number_from_env_extra(task.get("env_extra"))
         # Issue #3375：关联 Issue 的 PR 任务即使缺 issue_session_id 也须按
         # issues/<n>/pr-<p> 清理（否则落入 elif _pr 只清 prs/<pr>，路径不匹配残留）。
-        if _num and (task.get("issue_session_id") or _pr):
+        # Issue #3752（QA Required）：门禁与建树侧同口径——建树只按「git agent +
+        # Issue 号」判定，回收就不能再以 issue_session_id 缺失放行，否则无会话 id 的
+        # 派发建了 worktree 却只能等巡检 TTL 回收（direct 侧同为 `if _num:`）。
+        # 非 git agent / 目录不存在时 remove_issue_worktree_if_pushed 内部早退，无副作用。
+        if _num:
             # Issue #2514：终态清理传 task_id（证据存档文件名 workspace-<task_id>*.patch）
             repogit.remove_issue_worktree_if_pushed(
                 task.get("repo_key") or "", task.get("agent_type") or "",
@@ -3888,7 +3892,16 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     """
     import os as _os
     tid = task.get("id", "")
-    cwd = _remap_cwd(task.get("cwd") or _os.getcwd())
+    # Issue #3752：cwd 一律由任务目标仓派生，**不得**回退到 worker 自身进程 cwd
+    # （旧实现 `task.get("cwd") or os.getcwd()` 在任务行 cwd 缺失时落到 worker 检出目录
+    #  → coding 会话在 foreign repo 上跑 git，凭据注入 403 repo scope mismatch）。
+    from src.domains.runtime.engine import repogit as _repogit_cwd
+    cwd, _cwd_src = _repogit_cwd.resolve_task_cwd(
+        task.get("repo_key") or "", task.get("agent_type") or "",
+        task.get("issue_id") or "", task.get("cwd") or "", remap=_remap_cwd)
+    if _cwd_src != "task":
+        log.warning(f"task {tid}: cwd derived from {_cwd_src} "
+                    f"(repo={(task.get('repo_key') or '') or '-'}) -> {cwd}")
     task["cwd"] = cwd
     _engine_tag = f"|engine:{engine_name}" if engine_name else ""
 
@@ -4057,8 +4070,10 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     _delivery_info: dict = {}
     try:
         _num = repogit.issue_num_from(task.get("issue_id") or "")
-        _wt_wanted = bool(repogit.is_git_agent(task.get("agent_type") or "") and _num
-                          and task.get("issue_session_id"))
+        # Issue #3752：建树只按「git agent + Issue 号」判定，**不再**依赖
+        # `issue_session_id`。旧门禁下，会话 id 缺失的派发（跨仓/历史任务行）直接跳过
+        # 建树 → 目标仓永远没有 feat/issue-<N> worktree，coding 只能在外仓/只读形态下游走。
+        _wt_wanted = bool(repogit.is_git_agent(task.get("agent_type") or "") and _num)
         if _wt_wanted:
             _wb = env.get("GRAPE_WORK_BRANCH", "")
             _is_inspector = repogit.is_inspector_agent(_wt_agent)
@@ -4070,6 +4085,19 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 strict_override=env.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_num}" if _is_inspector else "",
                 delivery_info=_delivery_info if _is_inspector else None)
+            # Issue #3752：建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
+            # .project-info 物化、git 操作与 GRAPE_GIT_DIR 必须同源，否则「工作区建好了、
+            # 会话却还在别的目录」会再次复现本单现场。
+            if _wt and os.path.abspath(_wt) != os.path.abspath(cwd):
+                log.warning(f"task {tid}: rebind session cwd to issue worktree "
+                            f"{cwd} -> {_wt} (repo={_wt_repo_key or '-'})")
+                cwd = _wt
+                task["cwd"] = cwd
+                for _obj in (_res, _usage_col):
+                    try:
+                        _obj.cwd = cwd
+                    except Exception:
+                        pass
             # Issue #3713：建树没成且凭据侧不可用 → 把 stage 带进 task errors 并阻断，
             # 不再放任 agent 以「git 元数据只读」自述降级、零交付仍 completed。
             if not _wt:
@@ -4127,7 +4155,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         # Issue #3923 复审 Required：建树异常不得只 WARNING 一条就放行——旧行为让
         # agent 在无工作区状态下继续执行、自述降级交付，正是本 Issue 要消灭的形态。
         log.error(f"git worktree ensure failed: {e}")
-        if repogit.is_git_agent(_wt_agent) and task.get("issue_session_id"):
+        # Issue #3752：与建树门禁同口径——不再以 issue_session_id 缺失为由放行 git agent
+        if repogit.is_git_agent(_wt_agent):
             _blocked = worktree_block_result(tid, _wt_repo_key, issue_num=_num,
                                              agent_type=_wt_agent)
             if not _blocked:
@@ -4144,6 +4173,20 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             _res.dispose()
             return {"_error": _wt_msg, "_started": False}
         log.warning(f"git worktree ensure failed: {e}")
+    # Issue #3752：开工前 CWD ↔ 目标仓归属守卫。工作目录不属于任务目标仓时 fail-closed，
+    # 不在 foreign repo 上继续执行（否则 git 凭据注入 403 repo scope mismatch 会被
+    # 误读成「仓库没配凭据」，正是本单现场）。
+    try:
+        _bind_block = repogit.repo_session_mismatch_block(
+            cwd, _wt_repo_key, _wt_agent, _num)
+        if _bind_block:
+            log.error(f"task {tid} blocked by repo session mismatch: "
+                      f"{_bind_block.get('_error') or ''}")
+            _res.dispose()
+            return _bind_block
+    except Exception as _bind_e:
+        # 守卫自身异常不得静默放行外仓执行：保守按无法判定处理并告警
+        log.warning(f"task {tid} repo session binding guard failed: {_bind_e}")
     # Issue #242: 关联仓库 worktree 初始化（coding/sre agent 多仓库并行操作）
     # Issue #466: 传 env（含 GRAPE_LINKED_REPO_TOKENS，服务端派发时随 env_extra 下发），
     # token 解析 env 优先 → 本地 Repo.bot_token 回退

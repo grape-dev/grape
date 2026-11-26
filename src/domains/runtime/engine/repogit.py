@@ -696,6 +696,270 @@ def issue_dir_for(repo_key: str, agent_type: str, issue_num, pr_number="") -> st
         _dir = os.path.join(_dir, _pr_key)
     return os.path.join(_dir, agent_type)
 
+
+# ---------------------------------------------------------------------------
+# Issue #3752：会话 CWD/worktree ↔ 任务目标仓归属一致性
+#
+# 现场（反馈 ID 387）：任务目标仓 github:yangaiwu/hello_kimi，会话 CWD 却是 worker 自身的
+# 检出目录 grape-arch4。目标仓无 worktree、GRAPE_GIT_WRITABLE=false，`grape git status`
+# 在外仓上照常执行，`grape git credential` 因作用域校验返回 403（repo scope mismatch）——
+# 「CWD 错挂」被呈现成「凭据不可用」，归因被彻底带偏。
+#
+# 本组函数提供唯一判定口径：目标仓根（workspace_repo_dir）优先、工作区布局其次、
+# git origin URL 兜底；无证据一律放行（不误伤 cwd=临时目录等既有路径）。
+# ---------------------------------------------------------------------------
+
+# 机器可读信号（env）：CWD 与目标仓不一致时注入，避免被读成只读/缺凭据
+REPO_MISMATCH_ENV = "GRAPE_GIT_REPO_MISMATCH"
+REPO_MISMATCH_REASON_ENV = "GRAPE_GIT_REPO_MISMATCH_REASON"
+REPO_MISMATCH_EXPECTED_ENV = "GRAPE_GIT_REPO_MISMATCH_EXPECTED"
+REPO_MISMATCH_ACTUAL_ENV = "GRAPE_GIT_REPO_MISMATCH_ACTUAL"
+_REPO_MISMATCH_ENVS = (REPO_MISMATCH_ENV, REPO_MISMATCH_REASON_ENV,
+                       REPO_MISMATCH_EXPECTED_ENV, REPO_MISMATCH_ACTUAL_ENV)
+
+REPO_BINDING_REASON_OUTSIDE = "cwd_outside_target_repo"
+REPO_BINDING_REASON_MISSING = "cwd_missing"
+
+
+def normalize_repo_identity(value: str) -> str:
+    """`owner/repo` / `github:owner/repo` → `provider:owner/repo`（provider 小写）。
+
+    无法归一时返回 ""（调用方据此判「无证据」）。
+    """
+    from src.kernel.repo_key import parse_repo_key
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    provider, owner, repo = parse_repo_key(raw)
+    if not owner or not repo:
+        return ""
+    return f"{(provider or 'gitcode').lower()}:{owner}/{repo}"
+
+
+def workspace_path_identity(path: str) -> str:
+    """按工作区布局反推目录归属仓：`{WORKSPACE_DIR}/{provider}/{owner}/{repo}[/...]`。
+
+    不在本机工作区内 / 段数不足 → ""。
+    """
+    try:
+        ws = os.path.realpath(os.path.abspath(str(config.WORKSPACE_DIR or "")))
+        real = os.path.realpath(os.path.abspath(path or ""))
+        if not ws or not real or real == ws or not real.startswith(ws + os.sep):
+            return ""
+        rel = os.path.relpath(real, ws).split(os.sep)
+        if len(rel) < 3 or not all(rel[:3]):
+            return ""
+        return normalize_repo_identity(f"{rel[0]}:{rel[1]}/{rel[2]}")
+    except Exception as e:  # noqa: BLE001 - 取证失败按「无证据」处理，不阻断调用方
+        log.warning(f"repogit: workspace_path_identity failed {path}: {e}")
+        return ""
+
+
+def identity_from_clone_url(url: str) -> str:
+    """clone URL → `owner/repo`（不带 provider；provider 由调用方按需比对）。
+
+    支持 `https://host/owner/repo(.git)`、`ssh://git@host:port/owner/repo.git`、
+    `git@host:owner/repo.git`（scp 形态）。无法解析 → ""。
+
+    本地路径形态 remote（`file://`、POSIX 绝对/相对路径、Windows 盘符/UNC）→ ""：
+    路径段是文件系统组件而非 host/owner/repo，按旧逻辑会切出垃圾 `owner/repo`
+    直接喂给 #3752 fail-closed 归属守卫（repo_binding_status），误判即整任务
+    failed（QA M2，2026-11-26）。返回 "" 走守卫既定的「无证据 → 仅告警不阻断」
+    降级路径，不制造假阻断。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    raw = raw.split("?", 1)[0].split("#", 1)[0]
+    if "://" in raw:
+        scheme = raw.split("://", 1)[0].lower()
+        if scheme == "file":
+            return ""
+        rest = raw.split("://", 1)[1]
+    elif re.match(r"^[A-Za-z]:[\\/]", raw) or raw.startswith(("\\\\", "/", "./", "../", "~")):
+        # 本地路径 remote：无 host 段，不能按 owner/repo 解析（QA M2）
+        return ""
+    elif "@" in raw and ":" in raw.split("/", 1)[0]:
+        # scp 形态：git@host:owner/repo → host/owner/repo
+        host, _, tail = raw.partition(":")
+        rest = f"{host.split('@')[-1]}/{tail}"
+    else:
+        rest = raw
+    segs = [s for s in rest.split("/") if s]
+    if len(segs) < 3:
+        return ""
+    owner_repo = segs[1:]
+    if owner_repo and owner_repo[-1].endswith(".git"):
+        owner_repo[-1] = owner_repo[-1][:-4]
+    if len(owner_repo) < 2 or not all(owner_repo):
+        return ""
+    return "/".join(owner_repo)
+
+
+# Issue #3752 origin 取证参数（PR #2282 B2 整改：具名常量，禁裸数字回填）。
+# 来源/rationale：本项目工作区布局实测——issue worktree 挂在
+# <repo_base>/codebase/worktrees/<agent>/ 下（路径段 ~4），叠加临时目录与
+# 挂载前缀，8 层回溯足以覆盖任何真实布局；更深仍未命中 .git 说明 path
+# 与仓库无关，继续上溯只会白烧 stat 调用。
+_ANCESTOR_SCAN_MAX_DEPTH = 8
+# 来源/rationale：本地 `git config --get` 只读内存中的 config 文件，不触网；
+# 15s 上限仅兜底 NFS/只读卷上偶发的 stat 卡顿，取值低于写探测
+# _GIT_WRITE_PROBE_TIMEOUT=60 与镜像拉取 _BRANCH_MIRROR_FETCH_TIMEOUT=30，
+# 与「只读取证必须快速失败」的 #3752 fail-closed 语义一致。
+_ORIGIN_PROBE_TIMEOUT = 15
+
+
+def git_origin_identity(path: str) -> str:
+    """读 path（或其最近含 `.git` 的祖先目录）的 origin URL，反推 `owner/repo`。"""
+    cur = os.path.realpath(os.path.abspath(path or ""))
+    for _ in range(_ANCESTOR_SCAN_MAX_DEPTH):
+        if not cur or cur == os.path.dirname(cur):
+            break
+        if not os.path.exists(os.path.join(cur, ".git")):
+            cur = os.path.dirname(cur)
+            continue
+        try:
+            r = _run_git(["-C", cur, "config", "--get", "remote.origin.url"], timeout=_ORIGIN_PROBE_TIMEOUT)
+        except Exception as e:  # noqa: BLE001 - 取证失败按无证据处理
+            log.warning(f"repogit: origin url probe failed {cur}: {e}")
+            return ""
+        if r is None or r.returncode != 0:
+            return ""
+        return identity_from_clone_url((r.stdout or "").strip())
+    return ""
+
+
+def repo_binding_status(repo_key: str, workdir: str) -> dict:
+    """Issue #3752：会话 CWD 是否绑定在任务目标仓上。
+
+    Returns:
+        {ok, expected, actual, workdir, reason, source}
+        - expected: `provider:owner/repo`（任务目标仓归一值）
+        - actual: 取证到的归属（`provider:owner/repo`，provider 取不到时退化为 `owner/repo`）
+        - source: path（目标根 / 工作区布局）| origin（origin URL）| none
+        - reason: "" | cwd_missing | cwd_outside_target_repo
+    """
+    expected = normalize_repo_identity(repo_key)
+    real = os.path.realpath(os.path.abspath(workdir or "")) if workdir else ""
+    out = {"ok": False, "expected": expected, "actual": "", "workdir": real,
+           "reason": REPO_BINDING_REASON_MISSING, "source": "none"}
+    if not real:
+        return out
+    if not expected:
+        # 目标仓不可知 → 无判定依据，放行（不制造假阻断）
+        out.update(ok=True, reason="", source="none")
+        return out
+    try:
+        from src.kernel.repo_key import workspace_repo_dir
+        root = os.path.realpath(os.path.abspath(workspace_repo_dir(repo_key)))
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"repogit: repo_binding_status root resolve failed {repo_key}: {e}")
+        out.update(ok=True, reason="", source="none")
+        return out
+    if root and (real == root or real.startswith(root + os.sep)):
+        # 目标仓根之下：路径本身即归属证据（目录尚未建出来也算「绑对了」，由建树环节负责建）
+        out.update(ok=True, actual=expected, reason="", source="path")
+        return out
+    if not os.path.isdir(real):
+        return out
+    # 目标根之外：先按工作区布局取证，再退回 origin URL
+    actual = workspace_path_identity(real)
+    source = "path" if actual else ""
+    if not actual:
+        actual = git_origin_identity(real)
+        source = "origin" if actual else "none"
+    out.update(actual=actual, source=source, reason=REPO_BINDING_REASON_OUTSIDE)
+    if actual and actual == expected:
+        # 重定位/符号链接等：路径不在目标根下，但归属就是目标仓
+        out.update(ok=True, reason="")
+        return out
+    if actual and ":" not in actual:
+        # origin 取证只拿到 owner/repo：provider 未知时按 owner/repo 比对
+        if actual == expected.split(":", 1)[-1]:
+            out.update(ok=True, reason="")
+            return out
+    if not actual:
+        # 无证据 → 不阻断（`source=none`，调用方可只告警）
+        out.update(ok=True, reason="")
+    return out
+
+
+def repo_binding_message(status: dict) -> str:
+    """Issue #3752：CWD ↔ 目标仓不一致时的可诊断阻断文案。"""
+    st = status or {}
+    return (
+        "[repo_session_mismatch] 会话工作目录不属于任务目标仓库："
+        f"expected={st.get('expected') or '(unknown)'} "
+        f"actual={st.get('actual') or '(unknown)'} "
+        f"cwd={st.get('workdir') or '(empty)'} "
+        f"source={st.get('source') or 'none'} "
+        f"reason={st.get('reason') or REPO_BINDING_REASON_OUTSIDE}；"
+        "任务置 failed，不在 foreign repo 上执行 git（该目录下的 git 凭据注入会因作用域"
+        "不符返回 403 repo scope mismatch，根因是 CWD 错挂而非缺少凭据）"
+    )
+
+
+def repo_session_mismatch_block(workdir: str, repo_key: str, agent_type: str = "",
+                                issue_num=0, record: bool = True):
+    """Issue #3752：开工前 CWD ↔ 目标仓一致性守卫。
+
+    仅对 git agent（coding/qa/sre）生效；一致 / 非 git agent → None。
+    不一致（含 cwd 不存在）返回 `{_error, _started: False}`（fail-closed，延续 #3482 C 语义），
+    并按建树失败现场口径留档，供 `worktree_block_result` 归因。
+
+    Args:
+        record: 是否把本次不一致记为建树失败现场（单元测试可关）。
+    """
+    if not is_git_agent(agent_type or "") or not (repo_key or "").strip():
+        return None
+    status = repo_binding_status(repo_key, workdir)
+    if status.get("ok"):
+        return None
+    # 取证不到归属（source=none 且无 actual）= 无证据，只有「cwd 根本不存在」会落到这里
+    # （外仓场景在 repo_binding_status 里已有布局/origin 取证）；后者同样 fail-closed。
+    if status.get("reason") == REPO_BINDING_REASON_MISSING:
+        log.warning(f"repogit workspace.repo_binding_cwd_missing repo={repo_key} "
+                    f"agent={agent_type} issue={issue_num} cwd={status.get('workdir')}")
+    msg = repo_binding_message(status)
+    log.error(f"repogit workspace.repo_binding_mismatch repo={repo_key} agent={agent_type} "
+              f"issue={issue_num} expected={status.get('expected') or ''} "
+              f"actual={status.get('actual') or ''} cwd={status.get('workdir') or ''} "
+              f"source={status.get('source') or 'none'}")
+    if record:
+        try:
+            _record_worktree_failure(
+                repo_key, WORKTREE_STAGE_REPO_MISMATCH, msg,
+                issue_num=issue_num, agent_type=agent_type)
+        except Exception as e:  # noqa: BLE001 - 留档失败不得阻断阻断本身
+            log.warning(f"repogit: record repo mismatch failure failed {repo_key}: {e}")
+    return {"_error": msg, "_started": False}
+
+
+def resolve_task_cwd(repo_key: str, agent_type: str = "", issue_id: str = "",
+                     raw_cwd: str = "", remap=None) -> tuple:
+    """Issue #3752：任务会话 cwd 派生（**禁止**回退到 worker 自身进程 cwd）。
+
+    优先级：任务行 cwd → 目标仓 Issue 工作区 → 目标仓根 → 进程 cwd。
+
+    Returns:
+        (cwd, source)；source ∈ task | issue_worktree | repo_root | process
+    """
+    _apply = remap or (lambda p: p)
+    raw = (raw_cwd or "").strip()
+    if raw:
+        return _apply(raw), "task"
+    num = issue_num_from(issue_id or "")
+    if (repo_key or "").strip() and is_git_agent(agent_type or ""):
+        try:
+            if num:
+                return _apply(issue_dir_for(repo_key, agent_type, num)), "issue_worktree"
+            from src.kernel.repo_key import workspace_repo_dir
+            return _apply(workspace_repo_dir(repo_key)), "repo_root"
+        except Exception as e:  # noqa: BLE001 - 派生失败退回进程 cwd，由归属守卫兜底
+            log.warning(f"repogit: resolve_task_cwd derive failed {repo_key}: {e}")
+    return _apply(os.getcwd()), "process"
+
+
 def ensure_feature_branch(wt_dir: str, target_branch: str, base_branch: str,
                           logger=None) -> bool:
     """分支护栏：确保 worktree 在 target_branch 上，禁止直推基线分支（Issue #15）。
@@ -2357,11 +2621,18 @@ def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
       `GRAPE_GIT_READONLY=true` / `GRAPE_GIT_READONLY_REASON`，为下游 runbook 提供分支判据。
     - 只读时向 prompt 追加可操作提示块（不重试 git 写、输出只读结论等）。
     - 非 git agent / worktree 不存在 → 原样返回（零副作用）。
+
+    Issue #3752：**先判 CWD 归属再判写权限**——工作目录挂在其它仓库时，写权限探测没有
+    意义（外仓可能完全可写），且这里若不拦住，agent 会在 foreign repo 上跑 git，凭据注入
+    返回 403 repo scope mismatch，被误读成「仓库没配凭据」。此时只注入
+    `GRAPE_GIT_REPO_MISMATCH*`，不置 `GRAPE_GIT_READONLY*`。
     """
     try:
         rk = (task or {}).get("repo_key") or ""
         ag = (task or {}).get("agent_type") or ""
         if not rk or not is_git_agent(ag):
+            for _k in _REPO_MISMATCH_ENVS:
+                env.pop(_k, None)
             return prompt, {}
         num = issue_num_from((task or {}).get("issue_id") or "")
         # Issue #4353：拒绝降级（真冲突）与只读标记**互斥**——同一轮里已经判过
@@ -2398,6 +2669,39 @@ def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
             wt = issue_dir_for(rk, ag, num, pr_number=(task or {}).get("pr_number") or "")
         if not wt or not os.path.isdir(wt):
             return prompt, {}
+        binding = repo_binding_status(rk, wt)
+        if not binding.get("ok"):
+            for _k in _REPO_MISMATCH_ENVS:
+                env.pop(_k, None)
+            env["GRAPE_GIT_WRITABLE"] = "false"
+            env["GRAPE_GIT_DIR"] = ""
+            env[REPO_MISMATCH_ENV] = "true"
+            env[REPO_MISMATCH_REASON_ENV] = binding.get("reason") or ""
+            env[REPO_MISMATCH_EXPECTED_ENV] = binding.get("expected") or ""
+            env[REPO_MISMATCH_ACTUAL_ENV] = binding.get("actual") or ""
+            # CWD 错挂 ≠ 只读 ≠ 工作区缺失：这两个标记在错挂场景会误导 agent 与运维
+            env.pop("GRAPE_GIT_READONLY", None)
+            env.pop("GRAPE_GIT_READONLY_REASON", None)
+            env.pop("GRAPE_GIT_WORKSPACE_MISSING", None)
+            env.pop("GRAPE_GIT_WORKSPACE_MISSING_REASON", None)
+            binding.update(writable=False, mode="repo_mismatch",
+                           gitdir="", hint=repo_binding_message(binding))
+            block = (
+                "\n\n[grape runtime] ERROR: session working directory is NOT the task "
+                f"repository: expected={binding.get('expected') or '?'} "
+                f"actual={binding.get('actual') or 'unknown'} "
+                f"cwd={binding.get('workdir') or '?'}. "
+                "This is NOT a read-only session and NOT a missing credential: do NOT run "
+                "git analysis/commit/push here. Git credential injection is scoped to the "
+                "task repository, so running git inside this foreign working directory "
+                "surfaces a misleading 403 `repo scope mismatch`. "
+                "Report this mismatch instead of a read-only conclusion "
+                "(machine-readable: GRAPE_GIT_WRITABLE=false, "
+                "GRAPE_GIT_REPO_MISMATCH=true).\n"
+            )
+            return prompt + block, binding
+        for _k in _REPO_MISMATCH_ENVS:
+            env.pop(_k, None)
         status = ensure_worktree_git_writable(rk, wt)
         env["GRAPE_GIT_WRITABLE"] = "true" if status.get("writable") else "false"
         env["GRAPE_GIT_DIR"] = status.get("gitdir") or ""
@@ -3003,6 +3307,9 @@ WORKTREE_STAGE_BASE = "repo_base"
 # 建树函数自身抛异常/目录建不出来（os.makedirs、_write_askpass 等）的出口：
 # 这类失败没有 git stderr 可透传，但同样**必须**留下现场，否则任务不阻断。
 WORKTREE_STAGE_BUILD_EXCEPTION = "worktree_build_exception"
+# Issue #3752：会话 CWD 挂在其它仓库（foreign repo）——目标仓 worktree 从未可用。
+# 这不是「凭据不可用」也不是「gitdir 只读」，必须能单独区分。
+WORKTREE_STAGE_REPO_MISMATCH = "repo_session_mismatch"
 
 # 阶段 → 事实措辞（Issue #3923 审查 Required）：阶段名不能一律渲染成
 # 「git worktree add 失败」，否则 repo_base（clone/fetch 失败）会被误述。
@@ -3011,6 +3318,7 @@ _WORKTREE_STAGE_FAILURE_TEXT = {
     WORKTREE_STAGE_ADD: "git worktree add 失败",
     WORKTREE_STAGE_HEAD_REPAIR: "HEAD 自愈后重试仍失败",
     WORKTREE_STAGE_BUILD_EXCEPTION: "建树过程异常（目录/文件系统）",
+    WORKTREE_STAGE_REPO_MISMATCH: "会话 CWD 不属于任务目标仓库",
 }
 
 # 阶段优先级（Issue #3923 复审 Required）：同一任务键**不全量覆盖**。
@@ -3022,6 +3330,8 @@ WORKTREE_STAGE_PRIORITY = {
     WORKTREE_STAGE_HEAD_REPAIR: 2,
     WORKTREE_STAGE_ADD: 1,
     WORKTREE_STAGE_BUILD_EXCEPTION: 1,
+    # CWD 错挂是「工作区根本没绑到目标仓」的根因层，优先于 add 类现场
+    WORKTREE_STAGE_REPO_MISMATCH: 4,
 }
 
 # 最近一次建树失败的现场（供失败后的错误面透传 git 原文与失败阶段）

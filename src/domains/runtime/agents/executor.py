@@ -2063,21 +2063,71 @@ class _PtyExecHandleAdapter:
         return self._exit_code
 
 
+# Issue #4427：上下文变量改为谓词式放行——REPO_*/GRAPE_* 前缀即透传，
+# 不再手写键名枚举（此前漏 REPO_OWNER/REPO_KEY，沙箱任务里按技能约定
+# 直接使用 $REPO_OWNER 的 runbook 全部失败）。新增注入变量零改动本文件。
+_ACP_CONTEXT_ENV_PREFIXES = ("REPO_", "GRAPE_")
+
+# 敏感后缀拒绝表：前缀只是上下文约定，凭据形状的键不得被前缀带进沙箱。
+# 2026-11-25 QA 复审（PR #2289 S1）：初版只列 `_TOKEN/_SECRET/_PASSWORD/_CREDENTIAL`，
+# 实测 `GRAPE_LINKED_REPO_TOKENS`（关联仓 bot token 的明文 JSON，event_pipeline.py:5505）、
+# `GRAPE_API_KEY`、`GRAPE_DB_ENCRYPTION_KEY`、`GRAPE_CREDENTIAL_KEYS` 都被前缀放行。
+# 补复数 `_TOKENS/_KEYS` 与 `_KEY` 家族（`_KEY` 同时覆盖 `_API_KEY`/`_ENCRYPTION_KEY`）。
+# 2026-11-26 架构守护复审 M1：此前口径与仓内权威判定 scene_custom_env.is_secret_name
+# （_SECRET_SUFFIXES：_KEY/_SK/_SECRET/_TOKEN/_PASSWORD/_PWD/_CREDENTIALS）不同源——
+# 缺 _SK/_PWD/_CREDENTIALS，且各自漂移互不可见。收敛为同源：后缀表直接引用
+# is_secret_name 判定，本文件不再维护平行清单。
+def _is_sensitive_env_name(name: str) -> bool:
+    # 权威口径单源：src/kernel/scene_custom_env.is_secret_name（大小写不敏感、
+    # 后缀匹配）。复数 _TOKENS/_KEYS 不在权威表内，但实测有明文 JSON 撞名
+    # （GRAPE_LINKED_REPO_TOKENS），作为 ACP 侧增量显式补在权威判定之后。
+    from src.kernel.scene_custom_env import is_secret_name
+    if is_secret_name(name):
+        return True
+    # ACP 侧增量（权威表之外，历史拒绝表已有/实测撞名，收敛不缩小拒绝面）：
+    # _CREDENTIAL 单数（旧表口径）、_TOKENS/_KEYS 复数（明文 JSON 撞名实测）。
+    return str(name or "").upper().endswith(("_CREDENTIAL", "_TOKENS", "_KEYS"))
+
+
+# 显式豁免：`REPO_KEY` 是仓库标识（`gitcode:owner/repo`）而非密钥，只是名字以
+# `_KEY` 结尾撞上拒绝表；Issue #4427 验收 1 要求沙箱内 `echo "$REPO_KEY"` 有值，
+# 故按精确键名放行，不靠谓词「意外」通过。
+_ACP_CONTEXT_ENV_EXEMPT_KEYS = (
+    "REPO_KEY",
+)
+
+
+def is_acp_context_env(name: str) -> bool:
+    """是否 ACP 上下文环境变量（REPO_*/GRAPE_* 前缀且不带敏感后缀）。
+
+    与 vcs.clone_endpoint.is_vcs_token_env 同风格：键名是平台契约，
+    按谓词判定而非枚举，新增平台/变量不再改白名单。
+    """
+    _n = str(name or "")
+    if not _n.startswith(_ACP_CONTEXT_ENV_PREFIXES):
+        return False
+    if _n in _ACP_CONTEXT_ENV_EXEMPT_KEYS:
+        return True
+    return not _is_sensitive_env_name(_n)
+
+
+# 非前缀键沿用枚举放行；带敏感后缀的契约键（GRAPE_SESSION_TOKEN）
+# 无法被前缀谓词覆盖，也必须显式枚举。
 _ACP_CONTEXT_ENV_KEYS = (
-    "GRAPE_SERVER_URL", "GRAPE_SESSION_TOKEN", "GRAPE_CLI_MODE",
-    "REPO_FULL_NAME", "REPO_NAME", "ACCOUNT", "ISSUE_NUMBER",
-    "PR_NUMBER", "DEVOPS_EVENT_TYPE", "AGENT_NAME", "GRAPE_SCENE_ID",
-    "GIT_ASKPASS", "GRAPE_WORK_BRANCH",
+    "GRAPE_SESSION_TOKEN", "ACCOUNT", "ISSUE_NUMBER", "ORG_ISSUE_NUMBER",
+    "PR_NUMBER", "DEVOPS_EVENT_TYPE", "AGENT_NAME", "GIT_ASKPASS",
     # Issue #3905：hermes ACP 子进程白名单此前独缺 GRAPE_ISSUE_ID——即使契约函数
     # 解析成功，backend=hermes 的 issue 任务在子进程里也读不到内部卡片 id
-    # （pending-review / issues detail 依赖它）。与其余三变量同口径透传。
+    # （pending-review / issues detail 依赖它）。前缀谓词已覆盖，保留枚举项
+    # 供 #3905 源级守卫（tests/runtime/test_issue_3905_env_contract_completion.py）
+    # 锁定该键不回退。
     "GRAPE_ISSUE_ID",
 )
 
 _ACP_PLAIN_ENV_KEYS = ("NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED")
 
 
-def _build_acp_envs(sandbox_envs: dict, proc_env: dict) -> dict:
+def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict:
     """hermes ACP 进程环境：沙箱基础 env + 上下文变量 + **任意平台** VCS 凭据。
 
     历史坑（2026-11-22）：这里曾把 VCS 凭据枚举成 BOT_GITCODE_TOKEN /
@@ -2092,12 +2142,26 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict) -> dict:
     for _k in _ACP_PLAIN_ENV_KEYS:
         if _k in proc_env:
             env[_k] = proc_env[_k]
+    # Issue #4427：上下文变量按前缀谓词放行（REPO_*/GRAPE_*，敏感后缀拒绝）
+    for _k, _v in (proc_env or {}).items():
+        if is_acp_context_env(_k):
+            env[_k] = _v
     for _k in _ACP_CONTEXT_ENV_KEYS:
         if _k in proc_env:
             env[_k] = proc_env[_k]
     for _k, _v in (proc_env or {}).items():
         if is_vcs_token_env(_k):
             env[_k] = _v
+    # 裁剪可观测（Issue #4427）：服务端已注入但未被放行的 REPO_*/GRAPE_*
+    # 上下文键，每任务 WARNING 一次（仅键名 + 任务标签，不打印值）。
+    _dropped = sorted(
+        _k for _k in (proc_env or {})
+        if _k.startswith(_ACP_CONTEXT_ENV_PREFIXES) and _k not in env
+    )
+    if _dropped:
+        log.warning(
+            f"{label}ACP env whitelist dropped injected context keys: {_dropped}"
+        )
     return env
 
 
@@ -2262,7 +2326,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             return _redact_engine.redact(str(text)).text
 
         # 构建 hermes acp 进程环境变量：沙箱基础 env + 上下文变量 + 任意平台 VCS 凭据
-        _acp_envs = _build_acp_envs(_sandbox_envs, proc_env)
+        _acp_envs = _build_acp_envs(_sandbox_envs, proc_env, label)
 
         # [USP] Transport 分派收编——adapter.build_transport 注册表分派，
         # supports_pty() if-else 分叉消失（平台自决 PTY vs 文件轮询）

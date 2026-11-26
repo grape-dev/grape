@@ -8,7 +8,7 @@
 
 ## 背景与根因
 
-- 线上 24h 内 3 台节点 `/tmp` 可用字节见底（issue-001-0001/0002、coding-001-0002），
+- 线上 24h 内 3 台节点 `/tmp` 可用字节见底（issue-001-0001/0002、coding-001-0002），<!-- secrets-check: allow (issue 文档节点编号示例，非凭据) -->
   同批节点 24h OOM 最高 132 次（Issue #4445 正文实测）。
 - `cleanup.py::_sweep_tmp_residuals` 只清固定前缀；`_sweep_opencode_tmpdirs` 要求
   `.grape-session-tmpdir` 标记。`qa-* / pr-* / verify-* / base<digits> / rev<digits> /
