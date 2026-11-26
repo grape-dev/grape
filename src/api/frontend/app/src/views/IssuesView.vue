@@ -1022,6 +1022,8 @@ const TASK_DEFAULTS = {
   task_cancelled_toast: '任务已取消',
   task_resumed_toast: '任务已恢复',
   operation_failed: '操作失败：{msg}',
+  // Issue #4237（架构 I-1）：t() 的兜底只查本表，键必须落在 TASK_DEFAULTS 才生效
+  'dispatch.personal_hint': '个人空间无组织派发',
 }
 const ISSUE_DEFAULTS = {
   detail_title: '需求详情',
@@ -1059,7 +1061,6 @@ const ISSUE_DEFAULTS = {
   'dispatch.issue': 'Issue',
   'dispatch.status': '状态',
   'dispatch.empty': '尚未派发',
-  'dispatch.personal_hint': '个人空间无组织派发',
 }
 function t(key, params) {
   const full = 'tasks.' + key
@@ -2237,6 +2238,10 @@ function fetchPersonalOrgMap() {
       return buildPersonalOrgMap(orgs)
     })
     .catch(function () {
+      // Issue #4237（架构 I-2）：失败结果不缓存——清掉缓存让下次调用重试，
+      // 避免 30s 窗口内个人组织短路失效、退回必现 400
+      personalOrgMapPromise = null
+      personalOrgMapAt = 0
       return {}
     })
   return personalOrgMapPromise
