@@ -101,15 +101,28 @@ def test_startup_sample_still_flags_a_real_missing_table(insight_only, monkeypat
     assert any("grape_t_merge_gate_log" in p for p in problems), problems
 
 
-def test_critical_sample_table_cannot_be_exempted_by_mistake(monkeypatch):
-    """关键表（external_identities）即使被误加进豁免名单，也照旧强制抽样。"""
-    blocked = {"external_identities"}
-    monkeypatch.setattr(db_registry, "new_connection",
-                        lambda dom, autocommit=True: _fake_conn(set()))
-    # 直接验证抽样构造规则：豁免集合里塞关键表时，关键表仍进 sample
-    tables = sorted((t for t, o in table_ownership.owner_map().items() if o == "mgmt"))
-    excluded = set(blocked) | table_ownership.residency_sample_excluded()
-    sample = [t for t in db_registry._CRITICAL_SAMPLE_TABLES
-              if t in tables and t not in table_ownership.residency_sample_excluded()]
-    assert "external_identities" in sample, "关键表不受豁免名单影响"
-    assert tables and excluded is not None
+def test_critical_sample_table_cannot_be_exempted_by_mistake(monkeypatch, tmp_path):
+    """谁把关键表写进豁免名单，关键表照旧强制抽样并照旧告警（真驱动被测函数，不是空断言）。"""
+    import json as _json
+    import shutil
+
+    manifest = _json.loads(_MANIFEST.read_text(encoding="utf-8"))
+    manifest["_residency_sample_exclude"]["tables"] = (list(manifest["_residency_sample_exclude"]["tables"])
+                                                      + ["external_identities"])
+    target = tmp_path / "table_ownership.json"
+    target.write_text(_json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    monkeypatch.setattr(table_ownership, "_MANIFEST", target)
+    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")
+    monkeypatch.setenv("GRAPE_PROCESS_ROLE", "mgmt")
+    table_ownership.reload_manifest()
+    try:
+        assert "external_identities" in table_ownership.residency_sample_excluded()
+        monkeypatch.setattr(db_registry, "new_connection",
+                            lambda dom, autocommit=True: _fake_conn({"external_identities"}))
+        problems = db_registry.warn_domain_table_residency("mgmt")
+        assert any("external_identities" in p for p in problems), (
+            "关键表被写进豁免名单后仍必须被抽样并告警，否则 1146 实锤探针会静默失效")
+    finally:
+        table_ownership.reload_manifest()
+        shutil.copyfile(_MANIFEST, target) if False else None

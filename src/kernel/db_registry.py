@@ -276,7 +276,9 @@ def warn_domain_table_residency(role: str = "") -> list[str]:
         # 豁免名单只影响抽样：这些表由本仓之外的写入方维护，在抽样环境里本来就不存在，
         # 每次启动都报「不在 DSN 库」是误报。归属本身仍留在 tables 段（F1/F2 指认的口径）。
         excluded = table_ownership.residency_sample_excluded()
-        sample = [t for t in _CRITICAL_SAMPLE_TABLES if t in tables and t not in excluded]
+        # 关键表（external_identities 等 1146 实锤表）不可被豁免：豁免名单只压缩普通抽样项，
+        # 否则一张误加的名单就能静默掉 #3732 的强制探针。
+        sample = [t for t in _CRITICAL_SAMPLE_TABLES if t in tables]
         sample += [t for t in tables if t not in sample and t not in excluded][:_SAMPLE_TABLES_PER_DOMAIN]
         if not sample:
             continue
