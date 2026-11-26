@@ -2221,6 +2221,11 @@ function dispatchTaskOrgId(tk) {
 let personalOrgMapPromise = null
 let personalOrgMapAt = 0
 const PERSONAL_ORG_TTL_MS = 30000
+// Policy bound (arch gate B2, Issue #4237): cache window for the profile/orgs
+// is_personal map. Not a measured value — bounds the staleness of org personal
+// flags after an org switch. <undecided: needs A/B measurement of org-switch
+// latency vs /orgs request rate to tighten; override via env not applicable,
+// keep in-memory only. Tracked in MR "Pending decisions".
 function fetchPersonalOrgMap() {
   const now = Date.now()
   if (personalOrgMapPromise && now - personalOrgMapAt < PERSONAL_ORG_TTL_MS) {
