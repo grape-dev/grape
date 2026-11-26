@@ -30276,6 +30276,18 @@
             "title": "Source Event Seq",
             "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。",
             "default": 0
+          },
+          "allow_queue": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Queue",
+            "description": "Issue #4360：允许本地绑定引擎接管当前 stage 的 queued 节点。开启后，场景节点 engine_runtime_ids 命中本机时派发前 hold 形成接管窗口；默认关闭，未显式请求行为与现状一致。也可放 payload.allow_queue。三态：未传→环境变量；显式 false→禁用（覆盖 env=1）；显式 true→启用。"
           }
         },
         "type": "object",
@@ -32691,6 +32703,17 @@
             "type": "string",
             "title": "Issue Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -34335,6 +34358,17 @@
             "type": "string",
             "title": "Issue Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -34404,6 +34438,11 @@
             "type": "integer",
             "title": "Expected Event Seq",
             "default": 0
+          },
+          "allow_queue": {
+            "type": "boolean",
+            "title": "Allow Queue",
+            "default": false
           }
         },
         "type": "object",
@@ -34431,6 +34470,11 @@
             "type": "integer",
             "title": "Expected Event Seq",
             "default": 0
+          },
+          "allow_queue": {
+            "type": "boolean",
+            "title": "Allow Queue",
+            "default": false
           },
           "runtime_id": {
             "type": "integer",
@@ -36393,6 +36437,17 @@
             "type": "string",
             "title": "Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -36618,6 +36673,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "b00bfda0e",
-  "x-generated-at": "2026-11-25T17:03:26.596697+00:00"
+  "x-source-commit": "169d5ac43",
+  "x-generated-at": "2026-11-26T08:56:18.096239+00:00"
 }
