@@ -490,6 +490,22 @@ def discover_backends() -> list[dict]:
                 import importlib
                 _mod = importlib.import_module(_checker[0])
                 installed = bool(cli_path) and getattr(_mod, _checker[1])(cli_path)
+        # 反能力闸门（PR #2272 过渡）：同一 CLI 双 descriptor（codearts/codearts-acp）
+        # 期间，强形态（acp）可用的二进制不得同时注册弱形态（ndjson）引擎行——
+        # 实证内部 2.02 同时放行 `acp` 与 `run`，双行注册 = 同一 CLI 出两个引擎，
+        # 选择面歧义 + 探活双份 + 并发治理翻倍（modes spec §2.1 反模式）。
+        # 判据复用 codearts_acp_capable（共享缓存，探测成本零增量）：
+        #   内部 2.02（acp 放行）→ codearts 不识别，只出 codearts-acp；
+        #   公网 26.x（acp 封禁）→ 仅识别 codearts。
+        # modes 落地后 codearts-acp descriptor 并入 modes、本闸门随之废除。
+        _reject = info.get("reject_capability")
+        if installed and _reject:
+            _checker = _CAPABILITY_CHECKERS.get(_reject)
+            if _checker:
+                import importlib
+                _mod = importlib.import_module(_checker[0])
+                if getattr(_mod, _checker[1])(cli_path):
+                    installed = False
         results.append({
             "name": name,
             "installed": installed,
