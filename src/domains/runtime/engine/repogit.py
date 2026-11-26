@@ -2542,10 +2542,44 @@ def _preserve_diverged_branch(base: str, branch: str, issue_num, token: str = ""
     return ref
 
 
+def _branch_checked_out_worktree(base: str, branch: str, token: str = "") -> str:
+    """返回检出 `refs/heads/<branch>` 的 worktree 路径；无人检出 → ""。"""
+    r = _run_git(["-C", base, "worktree", "list", "--porcelain"], token=token,
+                 timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        return ""
+    path = ""
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):].strip()
+        elif line.strip() == f"branch refs/heads/{branch}":
+            return path
+    return ""
+
+
 def _reset_branch_to_baseline(base: str, branch: str, base_branch: str,
-                              issue_num, token: str = "") -> bool:
-    """把本地分支重置到 origin/<base>（调用前须已 _preserve_diverged_branch）。"""
-    r = _run_git(["-C", base, "branch", "-f", branch, f"origin/{base_branch}"], token=token)
+                              issue_num, token: str = "", agent_type: str = "") -> bool:
+    """把本地分支重置到 origin/<base>（调用前须已 _preserve_diverged_branch）。
+
+    分支可能仍被其它 agent 的 worktree 检出（`git branch -f` 报
+    「cannot force update the branch ... checked out at <path>」）：此时旧 tip 已落
+    preserved ref，先把该 worktree detach 到它自己的 HEAD（不动其工作树内容、不改写
+    分支），再重试一次重置——否则检测/发布类建树会复用带作者类未合并提交的分叉分支。
+    """
+    def _force_reset():
+        return _run_git(["-C", base, "branch", "-f", branch, f"origin/{base_branch}"],
+                        token=token)
+
+    r = _force_reset()
+    if r is None or r.returncode != 0:
+        holder = _branch_checked_out_worktree(base, branch, token=token)
+        if holder:
+            det = _run_git(["-C", holder, "checkout", "--detach"], token=token)
+            if det is not None and det.returncode == 0:
+                log.warning(f"workspace.branch_holder_detached issue={issue_num} "
+                            f"agent={agent_type or '-'} branch={branch} path={holder} "
+                            f"(kept its tree, branch ref freed for baseline reset)")
+                r = _force_reset()
     if r is None or r.returncode != 0:
         log.warning(f"workspace.branch_reset_failed issue={issue_num} branch={branch}: "
                     f"{((r.stderr if r is not None else '') or '')[:200]}")
@@ -2797,7 +2831,8 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
                            token=token)
             _ok = _ff is not None and _ff.returncode == 0
         else:
-            _ok = _reset_branch_to_baseline(base, branch, base_branch, issue_num, token=token)
+            _ok = _reset_branch_to_baseline(base, branch, base_branch, issue_num,
+                                            token=token, agent_type=agent_type)
         if _ok:
             _after = _branch_vs_baseline(base, branch, base_branch, token=token,
                                          repo_key=repo_key)
@@ -3500,7 +3535,8 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                             _pres_ref = _preserve_diverged_branch(
                                 base, branch, issue_num, token=token)
                             if _pres_ref and _reset_branch_to_baseline(
-                                    base, branch, base_branch, issue_num, token=token):
+                                    base, branch, base_branch, issue_num,
+                                    token=token, agent_type=agent_type):
                                 _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
                             if _st["behind"] == 0:
                                 _metric_bump("reuse_branch_aligned")
