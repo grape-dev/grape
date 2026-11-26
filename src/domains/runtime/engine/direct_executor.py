@@ -963,20 +963,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _fake_completion = False
     if exit_code == 0 or (has_output and exit_code < 0):
         new_status = "completed"
-        # R21.7.1: agent 完成后立即更新 devops_agent_session status='idle'
-        # 缩小 session 兜底误拦窗口（R21.7.4: status=idle → 兜底查询不命中 → 无误拦）
-        try:
-            from src.kernel.session_manager import db, db_lock
-            with db_lock:
-                c = db.cursor()
-                c.execute(
-                    "UPDATE devops_agent_session SET status='idle' "
-                    "WHERE repo_key=? AND status='active'",
-                    (repo_key,)
-                )
-                db.commit()
-        except Exception:
-            pass
         if exit_code < 0:
             log.info(f"Exec agent: seq={seq} exit_code={exit_code} but has_output=True, mark completed (signal death after work done)")
         # ── 假完成硬门槛（issue-P5，关卡B）──
@@ -1035,20 +1021,69 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                         log.warning(f"Exec agent: token expired during direct exec (error_code={_pipeline_error_code}), repo={repo_key}")
                 except Exception as _pe:
                     log.warning(f"Exec agent: post-exec 401 detect failed: {_pe}")
+    # Issue #4440：Coding 交付核实（direct 收尾路径）——成功终态写入前按原需求
+    # 核实托管平台关联 PR，与远程 Worker 收尾（service.complete_task）共用同一
+    # 入口 verify_coding_delivery（禁止两套逻辑分叉）。无 PR / 查询失败 →
+    # new_status 改判 failed、result_text 前缀「Coding 未交付」+ 原因，成功路径
+    # 钩子（auto-advance/回帖/pending_review）因 status!=completed 全部不触发。
+    # skill 未命中核实清单的工作流 applies=False 直接放行，行为零改动。
+    # 无 issue_id 不再作为跳过条件（复审高：#4440 模块契约「无需求编号 → 未交付」）。
+    _dv_failed = False
+    if (new_status == "completed" and agent_type == "coding"
+            and not evt.get("_pr_sub_pr_number")):
+        from src.domains.runtime.engine.delivery_verify import (
+            delivery_unverified_error_entry, is_delivery_unverified,
+            not_delivered_message, verify_coding_delivery_safe)
+        # safe 入口：未命中清单直接放行；命中清单异常才 fail-closed（不误杀其他工作流）
+        _dv = verify_coding_delivery_safe(repo_key, issue_id, "coding", skill_name)
+        if is_delivery_unverified(_dv):
+            _dv_failed = True
+            new_status = "failed"
+            exit_code = 1
+            _dv_msg = not_delivered_message(_dv)
+            result_text = (f"{_dv_msg}\n{result_text}" if (result_text or "").strip()
+                           else _dv_msg)
+            log.warning(f"Exec agent: seq={seq} coding delivery unverified "
+                        f"(code={_dv['code']}), demoting to failed")
+            try:
+                from src.domains.runtime.engine.transient_retry import _append_task_error
+                if task_id:
+                    _append_task_error(task_id, delivery_unverified_error_entry(_dv, skill_name))
+            except Exception as _dve:
+                log.warning(f"Exec agent: delivery error record failed for seq={seq}: {_dve}")
+    # R21.7.1: 成功副作用（session status='idle'）必须在交付核实通过后执行——
+    # 未交付仍重置会话成功态会误导 session 兜底判定（#4440 Spec）。
+    if new_status == "completed":
+        _mark_session_idle(repo_key)
     # Issue #403：瞬时上游抖动自动重试（判定层收口，direct 执行路径）。
     # new_status 判定完成后、终态写入（任务+事件）之前拦截：可重试（瞬时分类
     # ∧ 无写操作证据 ∧ attempts 未耗尽）则退避 requeue 并跳过终态写入。
+    # 交付核实未通过（#4440）不是上游抖动，不进瞬时重试，直接判死留痕。
     _retry_info = {}
-    if new_status == "failed" and task_id:
+    _dv_transient = {}
+    if new_status == "failed" and task_id and not _dv_failed:
         try:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
             _err_txt = " ".join(str(e) for e in (_exec_done_errors or [])) + " " + str(_exec_done_stderr or "")
             if retry_transient_task(task_id, exit_code, _err_txt, has_output=has_output,
-                                    tool_uses=tool_uses, result_text=result_text or ""):
+                                    tool_uses=tool_uses, result_text=result_text or "",
+                                    delivery_out=_dv_transient):
                 log.info(f"Exec agent: seq={seq} transient retry scheduled, skip terminal write")
                 return
         except Exception as _e:
             log.warning(f"Exec agent: transient retry check failed for seq={seq}: {_e}")
+        # 瞬时降级被交付核实拒绝：与 worker 同口径落 exit_code=1 + 「Coding 未交付」前缀
+        # （否则沿用原 exit_code 且 result 无原因——#4440 复审 Spec 3）。
+        from src.domains.runtime.engine.delivery_verify import (
+            is_delivery_unverified, not_delivered_message)
+        if is_delivery_unverified(_dv_transient):
+            _dv_failed = True
+            exit_code = 1
+            _dv_msg = not_delivered_message(_dv_transient)
+            result_text = (f"{_dv_msg}\n{result_text}" if (result_text or "").strip()
+                           else _dv_msg)
+            log.warning(f"Exec agent: seq={seq} transient degrade blocked by delivery "
+                        f"verify (code={_dv_transient.get('code')}), exit_code=1")
     # Issue #403：耗尽/不可重试判死 → 分类失败摘要写 result_text（区分上游抖动
     # vs 配置错误 + 重试次数 + 原始错误摘要）。非重试场景（无 #403 记录）零变化。
     if new_status == "failed" and task_id and not (result_text or "").strip():
@@ -1312,3 +1347,22 @@ import os, threading, traceback
 
 设计文档：docs/weekly-09/grape-three-process-split-design.md §3
 """
+
+
+def _mark_session_idle(repo_key: str) -> None:
+    """R21.7.1：agent 完成后把会话置 idle（成功副作用，须在交付核实通过后调用）。
+
+    抽出为独立函数便于回归用例断言「未交付不得重置会话成功态」（#4440）。
+    """
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "UPDATE devops_agent_session SET status='idle' "
+                "WHERE repo_key=? AND status='active'",
+                (repo_key,)
+            )
+            db.commit()
+    except Exception:
+        pass

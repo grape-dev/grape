@@ -5463,7 +5463,39 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         else:
             log.info(f"Task {task_id} already {task.get('status')}, skip complete_task (result={result_text[:60]})")
             return
-    # Issue #3928：任务成功 = 后端实际可执行 → 释放熔断/半开（早于 exit 判定）。
+    # Issue #4440：Coding 交付核实（远程 Worker 收尾路径）——成功记录前按原需求
+    # 核实托管平台关联 PR；无 PR / 查询失败改记「Coding 未交付」（exit_code=1，
+    # 状态非成功 → 下游自动推进/回帖等成功钩子全部不触发）。direct 收尾路径在
+    # direct_executor 同位置调用同一入口，禁止两套逻辑分叉。其他 Coding 工作流
+    # （skill 未命中核实清单）applies=False 直接放行，行为零改动。
+    # 两条成功通道都必须核实：#1 入口 exit_code==0；#2 exit_code!=0 但带完整
+    # 结构化产出将复活为 completed（如 -15）——自述不是 PR 交付证据。
+    # 无 issue_id 不再作为跳过条件（复审高：#4440 模块契约「无需求编号 → 未交付」）：
+    # 命中核实清单但无需求编号同样走核实并记未交付，与瞬时通道 fail-closed 同口径。
+    _dv_result = None
+    try:
+        from src.api.event_store import parse_agent_output_json as _parse_out
+        _pre_output = _parse_out(result_text or "")
+    except Exception:
+        _pre_output = None
+    _revive_to_success = bool(
+        exit_code != 0 and _pre_output and _pre_output.get("actions")
+        and _pre_output.get("conclusion"))
+    if (task and (task.get("agent_type") or "") == "coding"
+            and (exit_code == 0 or _revive_to_success)):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery_safe
+        # safe 入口：未命中清单直接放行；命中清单异常才 fail-closed（不误杀其他工作流）
+        _dv_result = verify_coding_delivery_safe(
+            task.get("repo_key") or "", task.get("issue_id") or "",
+            "coding", task.get("skill") or "")
+    from src.domains.runtime.engine.delivery_verify import is_delivery_unverified
+    _dv_failed = is_delivery_unverified(_dv_result)
+    if _dv_failed:
+        exit_code = 1
+        log.warning(f"Task {task_id}: coding delivery unverified "
+                    f"(code={_dv_result['code']}), overriding exit_code to 1")
+    # Issue #3928：任务成功 = 后端实际可执行 → 释放熔断/半开；须在交付核实通过后
+    # 执行（#4440 Spec：成功副作用不得先于核实）。
     if task and exit_code == 0:
         try:
             from src.domains.runtime.engine import backend_health as _bh_done
@@ -5475,16 +5507,28 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # attempts 未耗尽）则退避 requeue 并跳过本函数全部终态写入。放在 event_seq
     # 分支之外：无关联事件的任务同样适用；「exit!=0 但结构化产出」由闸门放行
     # （不重试，走既有 override-to-completed 路径）。
-    if exit_code != 0:
+    # 交付核实未通过（#4440）不是上游抖动，不进瞬时重试，直接判死留痕。
+    # 瞬时降级被交付核实拒绝时，retry_transient_task 通过 delivery_out 回传核实结果，
+    # 调用方据此统一落 exit_code=1 + 「Coding 未交付」前缀（否则沿用原 exit_code=-1
+    # 且事件 result 无前缀，与 AC 的双路径同口径不符——#4440 复审 Spec 3）。
+    _dv_transient = {}
+    if exit_code != 0 and not _dv_failed:
         try:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
             if retry_transient_task(task_id, exit_code, "",
-                                    result_text=result_text or ""):
+                                    result_text=result_text or "",
+                                    delivery_out=_dv_transient):
                 log.info(f"Task {task_id}: transient failure scheduled for retry, "
                          f"skip terminal write (exit={exit_code})")
                 return
         except Exception as _e:
             log.warning(f"complete_task: transient retry check failed for {task_id}: {_e}")
+        if is_delivery_unverified(_dv_transient):
+            _dv_result = _dv_transient
+            _dv_failed = True
+            exit_code = 1
+            log.warning(f"Task {task_id}: transient degrade blocked by delivery verify "
+                        f"(code={_dv_result.get('code')}), overriding exit_code to 1")
     if task and task.get("event_seq"):
         try:
             from src.api.event_store import parse_agent_output_json, update_event_complete
@@ -5492,7 +5536,9 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             output = parse_agent_output_json(result_text or "")
             # 结构化产出修复：exit_code 非 0 但有完整结构化输出（actions+conclusion）
             # → hermes ACP 进程被 SIGTERM 清理后 proc.returncode=-15，任务实际已完成
-            if exit_code != 0 and output and output.get("actions") and output.get("conclusion"):
+            # Issue #4440：交付核实未通过的覆盖不适用——结构化自述不是 PR 交付证据。
+            if (exit_code != 0 and output and output.get("actions")
+                    and output.get("conclusion") and not _dv_failed):
                 log.info(f"Task {task_id}: exit_code {exit_code} but has structured output, overriding to 0")
                 exit_code = 0
             # 业务失败检测：进程退出码=0 但业务实际失败 → 覆盖 exit_code
@@ -5525,6 +5571,11 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             if _premature:
                 # 事件列表/详情直接看到「没走到收尾」，不必翻完整 result_text
                 _result_show = f"⚠️ {_pm} 疑似提前结束（未走到收尾）：{_result_show}"
+            # Issue #4440：交付核实未通过 → 事件 result 前缀「Coding 未交付」+ 原因，
+            # 用户在事件列表/详情直接看到未交付结论（不翻完整 result_text）。
+            if _dv_failed:
+                from src.domains.runtime.engine.delivery_verify import not_delivered_message
+                _result_show = f"{not_delivered_message(_dv_result)}｜{_result_show}"
             _failure_info = None
             if status == "failed":
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
@@ -5552,9 +5603,15 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             log.warning(f"complete_task finalize failed: {e}")
     # 疑似提前结束：标记落到 agent_tasks.errors（任务详情可见）；状态仍是 completed。
     # 非疑似场景不传 errors，避免覆盖 fail 路径写下的真实错误信息。
-    _err_kw = ({"errors": json.dumps(
-        [f"{_pm} 未检测到收尾记录（actions/conclusion），疑似提前结束；工作可能未完成"],
-        ensure_ascii=False)} if _premature else {})
+    _err_list = ([f"{_pm} 未检测到收尾记录（actions/conclusion），疑似提前结束；工作可能未完成"]
+                 if _premature else [])
+    # Issue #4440：交付核实未通过 → 结构化错误码 + 原因落 agent_tasks.errors，
+    # 任务详情可见且机器可判（不与瞬时重试码混淆）。
+    if _dv_failed:
+        from src.domains.runtime.engine.delivery_verify import delivery_unverified_error_entry
+        _err_list.append(delivery_unverified_error_entry(
+            _dv_result, (task or {}).get("skill") or ""))
+    _err_kw = ({"errors": json.dumps(_err_list, ensure_ascii=False)} if _err_list else {})
     update_task_status(task_id, "completed" if exit_code == 0 else "failed",
                        exit_code=exit_code, result_text=result_text or "",
                        usage_json=json.dumps(usage or {}), **_err_kw)
@@ -5873,6 +5930,9 @@ def enrich_task_on_late_report(task_id: str, result_text: str = "") -> str:
     守卫：仅本任务、仅结构化结论、仅未落库的缺位；failed 提升仅限「no-output 占位失败」
     （exit_code in (0, NULL)），真实 crash（exit_code!=0）不提升。
     只改结果存储（task/event 的 structured_output/result），不重放任何副作用（评论/回帖）。
+
+    Issue #4440 复审 Spec 2：failed 占位提升 completed 也是成功通道，须经统一交付核实；
+    无关联 PR / 查询失败 → 不提升（保持 failed）并落 CODING_DELIVERY_UNVERIFIED。
     """
     task = get_task(task_id)
     if not task:
@@ -5911,6 +5971,24 @@ def enrich_task_on_late_report(task_id: str, result_text: str = "") -> str:
     # failed：仅占位失败可提升
     if task.get("exit_code") not in (0, None):
         return "already"
+    # Issue #4440：提升为 completed 前必须核实交付（无 PR / 查询失败不得记成功）。
+    from src.domains.runtime.engine.delivery_verify import (
+        delivery_unverified_error_entry, is_delivery_unverified,
+        verify_coding_delivery_safe)
+    _dv = verify_coding_delivery_safe(
+        task.get("repo_key") or "", task.get("issue_id") or "",
+        task.get("agent_type") or "", task.get("skill") or "")
+    if is_delivery_unverified(_dv):
+        try:
+            from src.domains.runtime.engine.transient_retry import _append_task_error
+            _append_task_error(
+                task_id, delivery_unverified_error_entry(_dv, task.get("skill") or ""))
+        except Exception as e:
+            log.warning(f"enrich late report: record delivery unverified failed for "
+                        f"{task_id}: {e}")
+        log.warning(f"enrich late report: task {task_id} promotion blocked by delivery "
+                    f"verify (code={_dv.get('code')}), keep failed")
+        return "blocked"
     _set_task_late_result(task_id, task, structured, status="completed")
     return "promoted"
 

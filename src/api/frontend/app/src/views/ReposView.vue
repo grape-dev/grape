@@ -220,10 +220,12 @@
                     </button>
                     <button
                       v-else
-                      class="project-card-btn project-card-btn-outline"
-                      @click.stop="hostNoPermission"
+                      class="project-card-btn project-card-btn-outline project-card-btn-disabled"
+                      :title="t('repos.card.no_permission_host_title')"
+                      disabled
+                      @click.stop
                     >
-                      {{ t('repos.card.join_and_host') }}→
+                      {{ t('repos.card.no_permission_host') }}
                     </button>
                   </div>
                 </div>
@@ -887,10 +889,6 @@ function hostAndSelect(r, event) {
   }
 }
 
-function hostNoPermission() {
-  G.app.showToast(t('repos.card.no_permission_host'))
-}
-
 // ── Issue #4241：托管三态徽标 + webhook 地址漂移一键修复 ──
 // 后端 /repos/member 每行带 webhook_state，值域固定为 ok/stale/absent/unknown
 // （webhook_state_for_row 生成，纯本地比对）。注意与 host_status 的 'webhook_stale'
@@ -1292,5 +1290,14 @@ defineExpose({
   display: flex;
   align-items: center;
   gap: 4px;
+}
+/* 无托管权限（can_host=false）：禁用态与可点击态明确区分，hover 不出现实心高亮 */
+.project-card-btn-disabled,
+.project-card-btn-disabled:hover {
+  border-color: var(--hairline);
+  background: transparent;
+  color: var(--t3);
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 </style>
