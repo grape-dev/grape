@@ -156,6 +156,8 @@ def test_preserve_failure_fails_closed_without_reset(git_src, monkeypatch, caplo
     wt = _wt()
     csha = _commit(wt, "coding-work.txt", "wip")
     _advance_base(git_src, "v2")
+    monkeypatch.setattr(repogit, "_preserve_tip_ref",
+                        lambda *a, **kw: {"ref": "", "sha": ""})
     monkeypatch.setattr(repogit, "_preserve_diverged_branch", lambda *a, **kw: "")
 
     reset_calls = []
@@ -170,7 +172,7 @@ def test_preserve_failure_fails_closed_without_reset(git_src, monkeypatch, caplo
     caplog.set_level("WARNING")
     with pytest.raises(WorkspaceBaselineError) as ei:
         _wt()
-    assert ei.value.reason == "diverged"
+    assert ei.value.reason == "diverged_unaligned"
     assert not reset_calls, "preserve 失败时禁止 reset（提交可能只余 reflog）"
     assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == csha, "原 tip 必须保持不变"
     assert any("stage=preserve" in r.getMessage() for r in caplog.records)
