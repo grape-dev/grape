@@ -7,13 +7,21 @@
 3. 活跃任务探测失败 → 本轮整体跳过（fail-closed）；
 4. dry-run 只统计不删除，且**不累加**累计指标；
 5. 累计清理计数可从 tmp_janitor_metrics_snapshot() 读取；
-6. env 误配（空串/非数字/未知模式）不崩、保守回退。
+6. env 误配（空串/非数字/未知模式）不崩、保守回退；
+7. 本地库缺 ``agent_tasks``（worker 默认形态）视为「本机无活跃任务概念」→ 继续按 TTL
+   清理（第二轮 Required）；其它异常仍 fail-closed；
+8. opencode 会话目录与 janitor 共用同一次探测（第二轮 Optional）。
 """
 import os
+import sqlite3
 
 import pytest
 
 from src.domains.runtime.engine import cleanup
+
+# 模块导入期抓一份真实实现：下面的 autouse fixture 会把它打桩成 (True, {...})，
+# 而「缺表分支」用例必须走真实实现（真实 reader → 真实异常分类）。
+_REAL_QUERY_ACTIVE = cleanup._query_active_task_ids
 
 _ACTIVE_ID = "1839"
 _PATTERNS = (
@@ -195,3 +203,86 @@ def test_empty_active_set_degrades_ttl_to_six_hours(tmp_path, monkeypatch):
     assert recent.is_dir(), "3h 的目录在降级 TTL(6h) 内，不得删除"
     assert not old.exists(), "7h 的目录已超降级 TTL，应被清除"
     assert removed == 1, f"只应删掉超 6h 的那一个，实际 {removed}"
+
+
+def test_query_active_task_ids_missing_table_is_not_failure(monkeypatch):
+    """第二轮 Required：worker 本地库无 agent_tasks → (True, set())，不是故障。"""
+    from src.kernel import bulk_read
+
+    def _no_table(_domain=""):
+        raise sqlite3.OperationalError("no such table: agent_tasks")
+
+    monkeypatch.setattr(bulk_read, "reader", _no_table)
+    monkeypatch.setattr(cleanup, "_query_active_task_ids", _REAL_QUERY_ACTIVE)
+    assert cleanup._query_active_task_ids() == (True, set())
+
+
+def test_query_active_task_ids_real_failure_is_fail_closed(monkeypatch):
+    """真故障（连接/权限/锁）仍必须 (False, set())，不能被缺表口径吞掉。"""
+    from src.kernel import bulk_read
+
+    def _boom(_domain=""):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(bulk_read, "reader", _boom)
+    monkeypatch.setattr(cleanup, "_query_active_task_ids", _REAL_QUERY_ACTIVE)
+    assert cleanup._query_active_task_ids() == (False, set())
+
+
+def test_janitor_cleans_when_local_db_has_no_agent_tasks(tmp_path, monkeypatch):
+    """部署验收：缺表 worker 上 janitor 仍按 TTL 删除，计数增长（非 0）。"""
+    from src.kernel import bulk_read
+
+    def _no_table(_domain=""):
+        raise sqlite3.OperationalError("no such table: agent_tasks")
+
+    monkeypatch.setattr(bulk_read, "reader", _no_table)
+    monkeypatch.setattr(cleanup, "_query_active_task_ids", _REAL_QUERY_ACTIVE)
+    p = _mk(tmp_path / "qa-9999")
+    removed = cleanup._sweep_tmp_task_residuals(now=1_700_000_000, roots=[str(tmp_path)])
+    assert removed == 1, "缺表 worker 上 janitor 必须继续按 TTL 清理（否则恒 0 删除）"
+    assert not os.path.exists(p)
+    assert cleanup.tmp_janitor_metrics_snapshot()["tmp_janitor_removed_items_total"] == 1
+
+
+def test_opencode_session_dirs_kept_when_probe_fails(tmp_path, monkeypatch):
+    """第二轮 Optional：探测真失败时 opencode 会话目录同轮也跳过（口径统一）。"""
+    roots = tmp_path / "opencode"
+    session = roots / "1839"
+    os.makedirs(session)
+    (session / cleanup._SESSION_DIR_MARKER).write_text("x", encoding="utf-8")
+    flat = roots / "body.md"
+    flat.write_text("x", encoding="utf-8")
+    _age(session)
+    _age(flat)
+    # probe 失败：会话子目录（含标记）保留，平铺约定残留仍清理
+    cleaned = cleanup._sweep_opencode_tmpdirs(
+        1_700_000_000, roots=[str(roots)], probe=(False, set()))
+    assert cleaned == 1
+    assert os.path.isdir(session), "探测失败时会话暂存目录被误删"
+    assert not os.path.exists(flat), "平铺约定残留不依赖活跃任务，应照常清理"
+
+
+def test_local_tmp_sweep_shares_one_probe(tmp_path, monkeypatch):
+    """第二轮 Optional：janitor 与 opencode 共用同一次探测（只查一次库）。"""
+    calls = []
+
+    def _probe():
+        calls.append(1)
+        return (True, set())
+
+    monkeypatch.setattr(cleanup, "_query_active_task_ids", _probe)
+    monkeypatch.setattr(cleanup, "_opencode_staging_roots", lambda: set())
+    _mk(tmp_path / "qa-once")
+    cleanup._sweep_local_tmp_once(now=1_700_000_000, roots=[str(tmp_path)])
+    assert len(calls) == 1, f"同一轮重复探测 {len(calls)} 次"
+
+
+def test_oversized_pattern_override_rejected():
+    """第二轮 Optional：env 把白名单覆盖成 `*` 等过宽模式时拒收并回落默认。"""
+    assert cleanup._sanitize_tmp_patterns(["*"]) == tuple(
+        p.strip() for p in cleanup._TMP_JANITOR_DEFAULT_PATTERNS.split(",") if p.strip())
+    assert cleanup._sanitize_tmp_patterns(["?*", "[0-9]*", "a*"]) == tuple(
+        p.strip() for p in cleanup._TMP_JANITOR_DEFAULT_PATTERNS.split(",") if p.strip())
+    # 正常覆盖保留
+    assert cleanup._sanitize_tmp_patterns(["qa-*", "*"]) == ("qa-*",)

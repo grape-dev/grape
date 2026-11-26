@@ -3422,9 +3422,13 @@ _ANY_QUERIES: dict[str, str] = {
     # worker 最小依赖不含 prometheus_client，远端 agent 进程也没有 /metrics 端点 —— 心跳
     # 落库是唯一通路；控制面 scrape 时按 host 采样并转成 grape_node_tmp_* 序列（同 #3773）。
     # `tmp_percent` 是百分数（0~100），比率换算在 insight 侧做，本域只给原始列。
+    # QA 第二轮 Optional：多带 `last_seen_at` 供 insight 侧做时效判定——worker 下线/
+    # 失联后该行仍是 `status='active'`，若只按 host 暴露最后值，一台曾经 92% 的节点会
+    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 5 列
+    # 不变（调用方按下标解包），新列追加在末尾。
     "runtime_credentials_tmp_rows": (
         "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
-        " tmp_janitor_removed_bytes_total"
+        " tmp_janitor_removed_bytes_total, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"

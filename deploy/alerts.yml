@@ -466,7 +466,7 @@ groups:
           severity: warning
         annotations:
           summary: "Worker node /tmp (tmpfs) usage above 80% on {{ $labels.host }}"
-          description: "Worker node {{ $labels.host }} reported /tmp usage above 80% for 10 minutes (heartbeat tmp_percent). /tmp is tmpfs, so its occupancy pins physical memory and amplifies OOM risk. Run `df -h /tmp` and `du -sh /tmp/* | sort -h | tail -20` on that node, check grape_node_tmp_janitor_removed_items_total / _bytes_total are advancing, and review long-lived agent temp dirs. See Issue #4445."
+          description: "Worker node {{ $labels.host }} reported /tmp usage above 80% for 10 minutes (heartbeat tmp_percent). /tmp is tmpfs, so its occupancy pins physical memory and amplifies OOM risk. Run `df -h /tmp` and `du -sh /tmp/* | sort -h | tail -20` on that node, check grape_node_tmp_janitor_removed_items_total / _bytes_total are advancing, and review long-lived agent temp dirs. Hosts whose heartbeat `last_seen_at` is older than `GRAPE_NODE_TMP_STALE_SECONDS` (default 3600s) are no longer exported, so a lost worker's last reading cannot pin this alert forever. See Issue #4445."
 
       - alert: GrapeWorkerTmpUsageCritical
         expr: grape_node_tmp_used_ratio > 0.9
@@ -475,7 +475,7 @@ groups:
           severity: critical
         annotations:
           summary: "Worker node /tmp (tmpfs) usage above 90% on {{ $labels.host }}"
-          description: "Worker node {{ $labels.host }} reported /tmp usage above 90% for 5 minutes — available space is below 10%, task temp writes will fail and tmpfs pinning can trigger OOM. Dispatch to this node is refused by the tmp headroom guard. Free space now: `du -sh /tmp/* | sort -h | tail -20`, inspect /tmp/opencode and task-derived qa*/pr*/verify*/venv* dirs, and confirm `SWEEPER_TMP_JANITOR` is not off on that node. See Issue #4445."
+          description: "Worker node {{ $labels.host }} reported /tmp usage above 90% for 5 minutes — available space is below 10%, task temp writes will fail and tmpfs pinning can trigger OOM. Dispatch to this node is refused by the tmp headroom guard. Free space now: `du -sh /tmp/* | sort -h | tail -20`, inspect /tmp/opencode and task-derived qa*/pr*/verify*/venv* dirs, and confirm `SWEEPER_TMP_JANITOR` is not off on that node. Stale hosts (heartbeat `last_seen_at` older than `GRAPE_NODE_TMP_STALE_SECONDS`, default 3600s) stop being exported, so this alert resolves once the node's heartbeat stops. See Issue #4445."
 
       - alert: GrapeHostTmpUsageWarning
         expr: grape_tmpfs_used_ratio{mount="/tmp"} > 0.8

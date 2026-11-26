@@ -974,13 +974,18 @@ def _tmp_used_ratios_by_credential(credential_ids: list[int]) -> dict | None:
         return None
 
 
-def _filter_by_tmp_headroom(members: list[dict], ratios: dict | None = None) -> list[dict]:
+def _filter_by_tmp_headroom(members: list[dict], ratios: dict | None = None,
+                            blocked: list | None = None) -> list[dict]:
     """Issue #4445：过滤 /tmp 水位 ≥ 阈值（默认 90%）的目标节点。
 
     - 本机直连（credential_id=0）不参与远端心跳水位，始终放行；
     - 无该凭据水位行 → 放行（从未上报过 tmp_percent 的旧 worker 不因缺数据被挡）；
     - 查询失败 → 返回原成员（fail-open，绝不因水位查询异常挡住派发）；
     - 全部被挡 → 返回空列表，调用方按既有「全档位不可用」路径报错/降级。
+
+    ``blocked`` 传入 list 时，被挡下的成员以 ``(runtime_id, ratio, threshold)`` 追加
+    进去（QA 第二轮 Optional）：派发侧据此把「容量不足」与「引擎真的离线」分成两个
+    错误码，而不是把 /tmp 92% 的节点记成 `ENGINE_OFFLINE` 让排查指向「节点挂了」。
     """
     if not _tmp_headroom_guard_on() or not members:
         return members
@@ -997,8 +1002,11 @@ def _filter_by_tmp_headroom(members: list[dict], ratios: dict | None = None) -> 
         if ratio is not None and ratio >= threshold:
             log.warning(
                 f"engine_select: skip runtime {m.get('runtime_id')} "
-                f"(tmp usage {ratio:.1%} >= {threshold:.0%}, available <10%) "
+                f"(tmp usage {ratio:.1%} >= {threshold:.0%}, "
+                f"available <{max(1 - threshold, 0.0):.0%}) "
                 f"for dispatch (Issue #4445)")
+            if blocked is not None:
+                blocked.append((m.get("runtime_id"), float(ratio), float(threshold)))
             continue
         kept.append(m)
     return kept

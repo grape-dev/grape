@@ -14,3 +14,10 @@
       告警改挂节点通路；`METRICS_ADDR` 已设但缺 `prometheus_client` 时显式 warning
 - [x] T12 PR #2303 复审 Optional：前缀收敛（`base[0-9]*` 等）、env 安全解析与模式白名单、
       派发水位 ratios 一次预取复用、未持集群锁节点照跑本机 janitor
+- [x] T13 PR #2303 复审（第二轮）F1：`_query_active_task_ids()` 把 `missing_schema`（worker 本地库
+      无 `agent_tasks`）与真故障分开——缺表按「本机无活跃任务概念」继续按 TTL 清理，仅其它异常
+      fail-closed；补「本地库无 agent_tasks」用例（走真实 reader 的 `no such table` 分支）
+- [x] T14 PR #2303 复审（第二轮）Optional：opencode 会话目录与 janitor 共用同一次探测（口径统一）、
+      派发 /tmp 见底独立错误码 `TMP_HEADROOM_EXHAUSTED`（带水位/阈值，不再报 ENGINE_OFFLINE）、
+      节点指标采样按 `last_seen_at` 时效窗跳过失联 host、`SWEEPER_TMP_PATTERNS` env 覆盖拒收过宽模式、
+      5 个文件补尾换行

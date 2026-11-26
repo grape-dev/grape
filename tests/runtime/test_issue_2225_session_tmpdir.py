@@ -109,7 +109,7 @@ def test_sweeper_cleans_legacy_flat_files_and_stale_session_dirs(tmp_path, monke
     with open(flat, "w", encoding="utf-8") as f:
         f.write("stale")
     monkeypatch.setattr(sweeper, "_TASK_TMPDIR_TTL_SECONDS", 0)
-    monkeypatch.setattr(sweeper, "_active_session_task_ids", lambda: set())
+    monkeypatch.setattr(sweeper, "_query_active_task_ids", lambda: (True, set()))
     # QA 复审 R3：扫描根必须收敛到 tmp_path——共享 worker 上真实 /tmp/opencode 里
     # 是其他会话的活跃暂存目录，直接调生产默认根会把它们删掉。
     import time
@@ -130,7 +130,7 @@ def test_sweeper_roots_override_confines_scan(tmp_path, monkeypatch):
         with open(os.path.join(d, ".grape-session-tmpdir"), "w") as f:
             f.write("")
     monkeypatch.setattr(sweeper, "_TASK_TMPDIR_TTL_SECONDS", 0)
-    monkeypatch.setattr(sweeper, "_active_session_task_ids", lambda: set())
+    monkeypatch.setattr(sweeper, "_query_active_task_ids", lambda: (True, set()))
     monkeypatch.setattr(sweeper, "_opencode_staging_roots",
                         lambda: {os.path.join(str(tmp_path), "never-scan")})
 
@@ -153,7 +153,7 @@ def test_sweeper_skips_session_dir_of_running_task(tmp_path, monkeypatch):
         with open(os.path.join(d, ".grape-session-tmpdir"), "w") as f:
             f.write("")
     monkeypatch.setattr(sweeper, "_TASK_TMPDIR_TTL_SECONDS", 0)
-    monkeypatch.setattr(sweeper, "_active_session_task_ids", lambda: {"t_running"})
+    monkeypatch.setattr(sweeper, "_query_active_task_ids", lambda: (True, {"t_running"}))
 
     cleaned = sweeper._sweep_opencode_tmpdirs(time.time(), roots=[base])
 
@@ -170,7 +170,7 @@ def test_sweeper_empty_roots_scans_nothing(tmp_path, monkeypatch):
     with open(os.path.join(real, "stale_x", ".grape-session-tmpdir"), "w") as f:
         f.write("")
     monkeypatch.setattr(sweeper, "_TASK_TMPDIR_TTL_SECONDS", 0)
-    monkeypatch.setattr(sweeper, "_active_session_task_ids", lambda: set())
+    monkeypatch.setattr(sweeper, "_query_active_task_ids", lambda: (True, set()))
     monkeypatch.setattr(sweeper, "_opencode_staging_roots", lambda: {real})
 
     cleaned = sweeper._sweep_opencode_tmpdirs(time.time(), roots=[])
@@ -191,7 +191,7 @@ def test_sweeper_spares_foreign_names_and_unmarked_dirs(tmp_path, monkeypatch):
     foreign_dir = os.path.join(base, "other-tool-workdir")
     os.makedirs(foreign_dir, exist_ok=True)
     monkeypatch.setattr(sweeper, "_TASK_TMPDIR_TTL_SECONDS", 0)
-    monkeypatch.setattr(sweeper, "_active_session_task_ids", lambda: set())
+    monkeypatch.setattr(sweeper, "_query_active_task_ids", lambda: (True, set()))
     sweeper._sweep_opencode_tmpdirs(time.time(), roots=[base])
     assert os.path.exists(foreign_file), "non-whitelisted flat file must be spared"
     assert os.path.isdir(foreign_dir), "unmarked directory must be spared"
