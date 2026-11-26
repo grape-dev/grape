@@ -51,12 +51,12 @@ def _fake_conn(missing: set[str]):
 
 @pytest.fixture()
 def insight_only(monkeypatch):
-    monkeypatch.setenv("GRAPE_DSN_INSIGHT", "mysql://u:***@db-host:3307/grape_test_insight")
+    monkeypatch.setenv("GRAPE_DSN_INSIGHT", "mysql://u:***@db-host:3307/grape_test_insight")  # secrets-check: allow (dummy DSN, placeholder password)
     for k in ("GRAPE_DSN_MGMT", "GRAPE_DSN_RUNTIME"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("GRAPE_PROCESS_ROLE", "insight")
-    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")
-    monkeypatch.setenv("GRAPE_DSN_RUNTIME", "mysql://u:***@db-host:3307/grape_test_runtime")
+    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")  # secrets-check: allow (dummy DSN, placeholder password)
+    monkeypatch.setenv("GRAPE_DSN_RUNTIME", "mysql://u:***@db-host:3307/grape_test_runtime")  # secrets-check: allow (dummy DSN, placeholder password)
     # 清单是 mtime 缓存的：测试里强制重载，避免读到别的用例改过的缓存
     table_ownership.reload_manifest()
     yield
@@ -113,7 +113,7 @@ def test_critical_sample_table_cannot_be_exempted_by_mistake(monkeypatch, tmp_pa
     target.write_text(_json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
     monkeypatch.setattr(table_ownership, "_MANIFEST", target)
-    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")
+    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")  # secrets-check: allow (dummy DSN, placeholder password)
     monkeypatch.setenv("GRAPE_PROCESS_ROLE", "mgmt")
     table_ownership.reload_manifest()
     try:

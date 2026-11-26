@@ -221,7 +221,7 @@ class TestResolveTaskCwd:
 
     def test_derives_issue_worktree_when_cwd_missing(self, ws, monkeypatch):
         """任务行 cwd 缺失：落目标仓 issues/<N>/<agent>，不是 worker 进程 cwd。"""
-        monkeypatch.setattr(repogit.os, "getcwd", lambda: "/home/grape/grape-arch4")
+        monkeypatch.setattr(repogit.os, "getcwd", lambda: "/home/grape/grape-arch4")  # secrets-check: allow (fake path fixture)
         cwd, src = repogit.resolve_task_cwd(
             "github:yangaiwu/hello_kimi", "coding", "#15", "")
         assert src == "issue_worktree"
