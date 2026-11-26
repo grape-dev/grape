@@ -893,6 +893,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         runtimes_online = 0
         runtimes_total = 0
         runtime_by_mode = {"local": 0, "remote": 0, "unknown": 0}
+        # 上面三个计数是「runtimes 段整体失败」时的兜底默认值；正常路径在 runtimes
+        # 段末尾按已交付的 list 重新派生（Issue #4228：汇总计数与明细同判据）。
         runtime_list = []
         # 查每个 runtime 当前 running 任务数（实时负载）
         _running_counts = {}
@@ -913,7 +915,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _note("runtimes", _e)
         try:
             for r in _rt_dash.dashboard_runtime_rows(_filter_org_id):
-                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id = r
+                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled = r
                 # 跳过已注销（revoked）凭据绑定的远端引擎（与 Workers 视图一致）。
                 # Issue #417：吊销=物理删除凭据行，LEFT JOIN 得 NULL（cred_pk 为 None）
                 # 的孤儿 agent_runtimes 行同样跳过——否则已吊销设备在 runtime 表残留显示
@@ -947,39 +949,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                         pass
                     if _cred_scope == 'user' and _cred_owner != _uname:
                         continue
-                runtimes_total += 1
                 base_health = derive_runtime_health(rstatus or "offline", rlast_seen, now_ts)
                 mode = "remote" if (cid or 0) > 0 else "local"
-                # 本机直连引擎始终算在线
-                is_online = (cid or 0) == 0 or base_health == "online"
-                if is_online:
-                    runtimes_online += 1
-                    runtime_by_mode[mode] = runtime_by_mode.get(mode, 0) + 1
-                # running 任务数（实时负载）
-                running = _running_counts.get(rid, 0)
-                max_conc = rmax or 0
-                # 本机直连引擎（credential_id=0）始终可用，不看心跳
-                if (cid or 0) == 0:
-                    if running == 0:
-                        health = "idle"
-                    elif running < max_conc:
-                        health = "normal"
-                    elif running < max_conc * 2:
-                        health = "busy"
-                    else:
-                        health = "overload"
-                # 远端引擎：先看心跳，online 时再看负载
-                elif base_health == "online":
-                    if running == 0:
-                        health = "idle"
-                    elif running < max_conc:
-                        health = "normal"
-                    elif running < max_conc * 2:
-                        health = "busy"
-                    else:
-                        health = "overload"
-                else:
-                    health = base_health
                 # 引擎探测结果：本机用内存（engine_probe），远端用 DB（心跳上报）
                 if (cid or 0) == 0:
                     _probe = _probe_results.get(rname or "", {})
@@ -990,6 +961,35 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                         "last_probe": rprobe_last or "",
                         "error": rprobe_error or "",
                     }
+                # 探活失败 = 引擎跑不了活（#3928 四态 degraded/unavailable），判据单一
+                # 来源在 runtime 域；探针自身异常 / 从未探过不判死（不把「没探过」画成离线）。
+                try:
+                    _probe_blocked = bool(_rt_dash.probe_blocks_backend(
+                        rname, _probe.get("status"), _probe.get("error", "")))
+                except Exception as _e:
+                    _probe_blocked = False
+                    log.warning(f"ops/overview probe gate failed for {rname}: {_e}")
+                # Issue #4228：本机直连引擎不再无条件在线。汇总计数与明细 status 由
+                # 同一判据派生——installed && healthy（engine_health_ok 唯一真源）且探活
+                # 未失败；远端另需 status 在线 + 心跳新鲜（已在 engine_health_ok 内判定）。
+                _installed = True if rinstalled is None else bool(rinstalled)
+                available = (not _probe_blocked) and bool(_rt_dash.engine_health_ok(
+                    cid or 0, rstatus, rhealthy, _installed, rlast_seen))
+                # running 任务数（实时负载）
+                running = _running_counts.get(rid, 0)
+                max_conc = rmax or 0
+                # 负载态只对可用引擎有意义；不可用引擎的 health 与 status 同口径，否则
+                # 明细列会再制造一次「status=offline 但 health=idle/online」的矛盾。
+                if not available:
+                    health = "offline" if (mode == "local" or base_health == "online") else base_health
+                elif running == 0:
+                    health = "idle"
+                elif running < max_conc:
+                    health = "normal"
+                elif running < max_conc * 2:
+                    health = "busy"
+                else:
+                    health = "overload"
                 # 本机直连引擎的 device_name 用 host_name（区分多台主控机）
                 # 远端引擎 device_name = 凭据自定义名 rc.name 唯一来源（Issue #701 收口）：
                 # 为空下发空值，前端统一占位「未命名设备」，不回退边端自报 device_name
@@ -999,7 +999,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     _dev_name = (rc_name or "").strip()
                 from src.domains.runtime.public import to_display as _td
                 runtime_list.append({
-                    "id": rid, "name": _td(rname or ""), "status": rstatus or "offline",
+                    "id": rid, "name": _td(rname or ""), "status": "online" if available else "offline",
                     "health": health, "mode": mode,
                     "provider": rprovider or "", "last_seen_at": normalize_event_time(rlast_seen),
                     "healthy": bool(rhealthy), "busy_slots": rbusy or 0, "max_concurrent": max_conc,
@@ -1021,6 +1021,16 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     runtime_list[-1]["health_score"] = None
         except Exception as _e:
             _note("runtimes", _e)
+
+        # Issue #4228：汇总计数一律由已交付的明细派生（同判据、同数据源），
+        # 因此同响应内 online/offline 与 list[].status 不可能再自相矛盾，
+        # 且 online + offline == total == len(list) 恒成立。
+        runtimes_total = len(runtime_list)
+        runtimes_online = sum(1 for _rt in runtime_list if _rt.get("status") == "online")
+        for _rt in runtime_list:
+            if _rt.get("status") == "online":
+                _m = _rt.get("mode") or "unknown"
+                runtime_by_mode[_m] = runtime_by_mode.get(_m, 0) + 1
 
         # --- 今日任务统计（UTC 日期前缀匹配 created_at ISO 时间戳）---
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")

@@ -5646,11 +5646,17 @@ def dashboard_avg_durations(org_id=None) -> list[tuple]:
 
 
 def dashboard_runtime_rows(org_id=None) -> list[tuple]:
-    """引擎行 + 绑定凭据（LEFT JOIN runtime_credentials，含探测字段与 org_id）。"""
+    """引擎行 + 绑定凭据（LEFT JOIN runtime_credentials，含探测字段与 org_id）。
+
+    末列 `installed`（Issue #4228）：本机直连引擎的可用性判据以
+    ``installed && healthy`` 表达（见 ``engine_health_ok``），面板汇总与明细
+    同源派生需要该列；远端行该列无意义，取值不参与远端判定。
+    """
     sql = ("SELECT ar.id, ar.name, ar.credential_id, ar.status, ar.last_seen_at, ar.provider, "
            "ar.healthy, ar.busy_slots, ar.max_concurrent, ar.version, rc.name AS rc_name, "
            "rc.device_name, rc.status AS cred_status, rc.id AS cred_pk, ar.host_name, "
-           "ar.probe_status, ar.probe_latency, ar.probe_last, ar.probe_error, ar.org_id "
+           "ar.probe_status, ar.probe_latency, ar.probe_last, ar.probe_error, ar.org_id, "
+           "ar.installed "
            "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON ar.credential_id = rc.id")
     params: list = []
     if org_id:
@@ -7598,6 +7604,23 @@ def derive_runtime_health(status: str, last_seen_at: str | None,
     from src.domains.runtime.engine.health import derive_runtime_health as _impl
 
     return _impl(status, last_seen_at, now)
+
+
+def probe_blocks_backend(engine_name: str, probe_status: str, error: str = "") -> bool:
+    """探活结果是否表明引擎后端不可用（Issue #4228，复用 #3928 四态判定）。
+
+    唯一判据在 ``backend_capability.status_from_probe``：``degraded``（spawn/模型
+    不可达）与 ``unavailable``（命令缺失/自述未安装）属 :data:`BLOCKING_STATUSES`，
+    即「引擎跑不了活」；``ok``/``pending``/``unknown``（未纳管引擎、探针自身异常）
+    不阻断——不把「没探过」画成「离线」。dashboard 汇总改用本判据，禁止在
+    insight 侧另抄一份 probe 状态黑名单（#1487 各拿一把尺子的根因）。
+    """
+    from src.domains.runtime.engine.backend_capability import (
+        BLOCKING_STATUSES,
+        status_from_probe,
+    )
+
+    return status_from_probe(engine_name, probe_status, error) in BLOCKING_STATUSES
 
 
 # 原名别名：调用点只改模块路径，函数名保持不变（改动面最小）
