@@ -198,3 +198,12 @@ jobs:
         # 退回 ensure_future / get_event_loop 会直接在 CI 变红。
         run: |
           python -m pytest -q tests/runtime/test_4442_plugin_event_emit.py
+
+      - name: Pipeline advance reconcile regression (issue #4328)
+        # PR #2149 复审 Required：新增回归用例此前只在本地跑过，未接入 CI 白名单，
+        # 合入后 ident 再强转 / 单任务异常再打断整轮都不可见（同 PR #2092 口径）。
+        # s76 守卫（tests/runtime/test_s76_ident_and_display_closure.py）在基线即红
+        # （routes/issues.py 的 isdigit 前置 int、agent.py token 派生），待该阻塞点
+        # 处理后一并纳入本白名单。
+        run: |
+          python -m pytest -q tests/runtime/test_pipeline_reconcile.py
