@@ -25398,7 +25398,7 @@
           "orgs"
         ],
         "summary": "Batch link managed repositories",
-        "description": "批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。",
+        "description": "批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。\n\n分支枚举是上游网络调用，先按小并发池预取（最多 4 路），再按输入顺序\n串行落库；避免 N 个仓库 × 上游超时 的串行放大（QA M-2）。",
         "operationId": "org_repos_bind_batch",
         "parameters": [
           {
@@ -25417,6 +25417,78 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BindReposBatchBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/repos/{repo_key}/branch": {
+      "put": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Update linked repository analysis branch",
+        "description": "切换已关联仓库的分析分支；分支变化时触发该仓库的 AI 重新分析。",
+        "operationId": "org_repos_branch_update",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          },
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoBranchBody"
               }
             }
           }
@@ -30766,6 +30838,11 @@
             "type": "string",
             "title": "Full Name",
             "default": ""
+          },
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "default": ""
           }
         },
         "type": "object",
@@ -30780,6 +30857,14 @@
             "type": "array",
             "title": "Repo Keys",
             "default": []
+          },
+          "branches": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Branches",
+            "default": {}
           }
         },
         "type": "object",
@@ -34361,6 +34446,17 @@
         ],
         "title": "RepoAction"
       },
+      "RepoBranchBody": {
+        "properties": {
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "RepoBranchBody"
+      },
       "RepoConnectionBody": {
         "properties": {
           "token": {
@@ -36771,19 +36867,14 @@
   },
   "x-changelog": {
     "version": "2.3.0a1",
-    "added": [
-      "/api/engines/meta",
-      "/api/skills/by-id/{skill_id}/ai-fill",
-      "/api/skills/by-id/{skill_id}/content",
-      "/api/skills/by-id/{skill_id}/convert"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 407,
+  "x-endpoint-count": 408,
   "x-groups": [
     "a2a",
     "agents",
@@ -36819,6 +36910,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "71e4a95c8",
-  "x-generated-at": "2026-11-26T11:17:22.190355+00:00"
+  "x-source-commit": "7dbcbfe2b",
+  "x-generated-at": "2026-11-26T11:40:02.121840+00:00"
 }
