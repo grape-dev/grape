@@ -132,6 +132,11 @@ from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
 _install_db_lock_metrics(registry)
+# Issue #4458：进程生命周期事件（start/exit）——启动行与退出记录按 boot_id 配对，
+# 告警以「同窗口 start/exit 增量不等」识别「有启动无退出」样本。
+from src.kernel.service_lifecycle import install_metrics as _install_service_lifecycle_metrics
+
+_install_service_lifecycle_metrics(registry)
 from src.kernel.obs_metrics import install as _install_obs_metrics
 
 _install_obs_metrics(registry)

@@ -205,7 +205,13 @@ def bind_all(*, replace: bool = True) -> list[str]:
         agg = _Aggregate([(t, _lazy(t)) for t in targets])
         port.bind(agg, replace=replace)
         bound.append(name)
-    log.info("kernel ports bound: %s", ", ".join(bound))
+    # Issue #4458 A 组：启动序列行追加 boot_id，与 service_exit 记录一一配对。
+    try:
+        from src.kernel.service_lifecycle import boot_id
+        _boot = boot_id()
+    except Exception:  # pragma: no cover - 埋点不可用不影响端口绑定
+        _boot = "-"
+    log.info("kernel ports bound: %s boot_id=%s", ", ".join(bound), _boot)
     return bound
 
 

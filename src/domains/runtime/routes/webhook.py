@@ -1075,11 +1075,47 @@ async def gitcode_webhook_method_reject():
     )
 
 
-@router.post("/webhook/gitcode")
-async def gitcode_webhook(request: Request):
-    """接收 GitCode Webhook 事件（也兼容误入的 GitHub webhook）。"""
-    body = await request.body()
+def _webhook_repo_hint(body: bytes) -> str:
+    """从载荷里尽力提取 repo 全名（5xx 落 last_error 用；失败返回空串）。"""
+    try:
+        payload = json.loads(body or b"")
+    except Exception:  # noqa: BLE001 - 非法体不阻断失败落库
+        return ""
+    if isinstance(payload, dict):
+        repo = payload.get("repository") if isinstance(payload.get("repository"), dict) else None
+        if repo and repo.get("full_name"):
+            return str(repo.get("full_name"))
+        project = payload.get("project") if isinstance(payload.get("project"), dict) else None
+        if project and project.get("path_with_namespace"):
+            return str(project.get("path_with_namespace"))
+    return ""
 
+
+def _record_webhook_5xx(request: Request, body: bytes, exc: BaseException,
+                        provider: str = "gitcode") -> None:
+    """5xx 前把异常写进 inbox 行（Issue #4458 C 组；全局锁外短事务，失败吞掉）。"""
+    if request.scope.get("webhook_failure_recorded"):
+        return
+    try:
+        from src.domains.runtime.webhook_inbox import record_webhook_failure
+        repo = _webhook_repo_hint(body)
+        if not repo:
+            return
+        from src.kernel.repo_key import canonicalize_repo_full_name
+        try:
+            repo = canonicalize_repo_full_name(repo, provider) or repo
+        except Exception:  # noqa: BLE001
+            pass
+        record_webhook_failure(
+            repo_key=f"{provider}:{repo}", provider=provider,
+            headers=dict(request.headers), body=body,
+            error=f"{type(exc).__name__}: {exc!r}")
+        request.scope["webhook_failure_recorded"] = True
+    except Exception:  # noqa: BLE001 - 埋点绝不影响响应码
+        pass
+
+
+async def _gitcode_webhook_impl(request: Request, body: bytes):
     # GitHub webhook 误入 /webhook/gitcode 时直接处理（不转发，body 已消费）
     gh_event = request.headers.get("X-GitHub-Event", "")
     if gh_event:
@@ -1161,6 +1197,9 @@ async def gitcode_webhook(request: Request):
     if _is_repo_delete_event(event_header, payload):
         result = _handle_repo_deleted(repo, "gitcode", f"event={event_header}")
         status_code = 200 if result.get("status") == "repo_deleted" else 500
+        if status_code == 500:
+            _record_webhook_5xx(request, body,
+                                RuntimeError(f"repo delete failed: {result}"))
         return JSONResponse(status_code=status_code, content=result)
 
     # 5. 处理事件 — 异步执行，立即返回 200 避免 GitCode webhook 超时 (503)
@@ -1172,6 +1211,7 @@ async def gitcode_webhook(request: Request):
                                      body, dict(request.headers))
     except Exception as _e:
         log.warning(f"Webhook: enqueue failed repo={repo}: {_e}")
+        _record_webhook_5xx(request, body, _e)
         return JSONResponse(status_code=500, content={
             "code": 500, "message": "event store failed, retry webhook"})
     log.info(f"Webhook: pipeline queued for repo={repo}, event={event_header}, "
@@ -1179,6 +1219,21 @@ async def gitcode_webhook(request: Request):
     return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),
             "duplicate": bool(_enq.get("duplicate")),
             "event_type": event_header, "message": "event persisted"}
+
+
+@router.post("/webhook/gitcode")
+async def gitcode_webhook(request: Request):
+    """接收 GitCode Webhook 事件（也兼容误入的 GitHub webhook）。
+
+    Issue #4458 C 组：任何未处理异常在这里先落 inbox ``last_error``/``attempts``
+    （全局锁外短事务），再抛给全局处理器返回 500——失败可回溯且日志可诊断。
+    """
+    body = await request.body()
+    try:
+        return await _gitcode_webhook_impl(request, body)
+    except Exception as exc:
+        _record_webhook_5xx(request, body, exc, provider="gitcode")
+        raise
 
 
 @router.post("/webhook/github")

@@ -609,3 +609,36 @@ groups:
         annotations:
           summary: "Issue-create dedup probe failures (code={{ $labels.code }}) above 3/hour"
           description: "More than 3 issue-create dedup probe failures per hour for code={{ $labels.code }} sustained for 5 minutes. code=401/403 means repo credentials are rejected or lack permission (check the repo Bot Token); code=429 means upstream rate limiting; code=5xx/nocode means upstream unavailability — creation is degraded with dedup_skipped=true and a background recheck runs. Check the app log for 'dedup probe failed' lines (upstream raw text is server-side only). See Issue #4450."
+
+      # Issue #4458 B 组：后台任务 db_lock 超预算持有（owner 已命名 bg:<job>#<slot>）。
+      # 2026-11-26 现场：bg:asyncio_9 held=102.83s 堵死 /webhook/gitcode 102.4s。
+      - alert: GrapeDbLockBackgroundHoldExceeded
+        expr: sum by (owner) (increase(grape_db_lock_hold_max_exceeded_total{owner=~"bg:.*"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Background db_lock hold exceeded budget (owner={{ $labels.owner }})"
+          description: "A background task has exceeded DB_LOCK_HOLD_MAX_S in the last 10 minutes. The owner label is now bg:<job>#<slot> (Issue #4458); correlate the `db_lock hold max exceeded` / `db_lock watchdog` ERROR logs for owner_kind/holder_stack, and check whether the task should use segmented locking (segmented_hold). See Issue #4458."
+
+      # Issue #4458 C 组：/webhook/gitcode 5xx 率（重启窗口 20 次 500 的入口）。
+      # 5xx 现在必带 exc_type/repr/request_id/截断堆栈，并写 inbox last_error/attempts。
+      - alert: GrapeWebhookGitcode5xx
+        expr: sum(rate(grape_http_requests_total{route="/webhook/gitcode",status=~"5.."}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "POST /webhook/gitcode is returning 5xx"
+          description: "The webhook ingress is returning 5xx. Check `API error (/webhook/gitcode): exc_type=... exc_repr=... request_id=...` ERROR logs and the grape_t_webhook_inbox row's last_error/attempts for the failed delivery; upstream retries keep the event (final consumed guarantee unchanged). See Issue #4458."
+
+      # Issue #4458 A 组：启动/退出配对缺失（同一窗口 start 增量 > exit 增量）。
+      # 启动序列行 `kernel ports bound ... boot_id=` 与 `service_exit boot_id=` 一一配对。
+      - alert: GrapeServiceExitPairingMissing
+        expr: increase(grape_service_lifecycle_events_total{event="start"}[1h]) > increase(grape_service_lifecycle_events_total{event="exit"}[1h])
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More process starts than recorded exits (missing service_exit)"
+          description: "Within the last hour more processes reported start than exit, i.e. an exit path produced no structured service_exit record. Pair `kernel ports bound ... boot_id=` with `service_exit boot_id=...` in logs and confirm SIGTERM/SIGINT/atexit/lifespan hooks are installed for the affected process. See Issue #4458."

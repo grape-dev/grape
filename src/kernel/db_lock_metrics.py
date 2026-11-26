@@ -82,6 +82,35 @@ def hold_max_s() -> float:
     return _env_float(HOLD_MAX_ENV, 5.0)
 
 
+# ===== 后台任务命名（Issue #4458 B 组）=====
+#
+# 过去后台线程的 owner 标签是 ``bg:<thread name>``：``asyncio.to_thread`` 派生的
+# ThreadPoolExecutor 线程名是 ``asyncio_9`` 这类不透明编号，慢持有日志只能看到
+# ``bg:asyncio_9#-``，运维无法判断是哪条后台任务。``background_owner`` 在派生
+# 调用外声明任务名，``_owner_key`` 优先取它，产出 ``bg:<job>#<slot>``。
+_BG_OWNER: contextvars.ContextVar = contextvars.ContextVar("db_lock_bg_owner", default=None)
+
+
+@contextlib.contextmanager
+def background_owner(job: str, slot: Any = 0):
+    """标注这段后台调用的 db_lock 持有者名（Issue #4458）。
+
+    ``asyncio.to_thread`` / ``run_in_executor`` 会复制当前 ContextVar，因此把本
+    上下文包在 ``await`` 外侧即可让工作线程里的 ``_owner_key`` 拿到任务名。
+    """
+    name = f"bg:{(str(job) or 'job').strip()[:40]}#{slot}"
+    tok = _BG_OWNER.set(name)
+    try:
+        yield name
+    finally:
+        _BG_OWNER.reset(tok)
+
+
+def owner_kind(owner: str) -> str:
+    """owner 归类：``bg`` 后台任务 / ``fg`` 前台请求（Issue #4458 告警维度）。"""
+    return "bg" if str(owner or "").startswith("bg:") else "fg"
+
+
 ACQUIRE_TIMEOUT_ENV = "DB_LOCK_ACQUIRE_TIMEOUT_S"
 _ACQUIRE_TIMEOUT_DEFAULT_S = 5.0
 # 超时 ERROR 日志按 owner 去重（默认 60s）：拥塞窗口里同一 owner 反复超时不再刷屏，
@@ -176,6 +205,18 @@ _STATE_GUARD = threading.Lock()
 # owner -> (holder_child, holds_child)：避免每次 acquire 都走 prometheus 的 label 查找
 _CHILD_CACHE: dict[str, tuple] = {}
 
+# 最近一次释放的持锁快照（Issue #4458 A 组）：进程退出记录要能写出
+# 「最后持有的是谁的锁、持了多久」。只保留一条，内存 O(1)。
+_LAST_HOLD: dict | None = None
+# 超预算栈采样按 owner 去重（Issue #4458 B 组）：持有超限的 ERROR 逐次保留，
+# 但耗时的栈 dump 在去重窗口内只做一次，避免拥塞窗口里日志/IO 被放大。
+HOLD_MAX_LOG_DEDUP_ENV = "DB_LOCK_HOLD_MAX_LOG_DEDUP_S"
+_HOLD_MAX_REPORTED: dict[str, float] = {}
+_HOLD_MAX_REPORTED_LOCK = threading.Lock()
+# 栈采样截断：单帧行宽 + 帧数，避免 ERROR 日志被超长栈淹没。
+_STACK_LINE_MAX = 200
+_STACK_FRAMES = 12
+
 
 def _report_fork_under_lock() -> None:
     """fork 发生在他人持锁期间：清状态**之前**先留一条证据（Issue #4295 复审 Optional）。
@@ -231,6 +272,10 @@ def reset_after_fork() -> None:
     _WATCHDOG_STOP.clear()
     _WATCHDOG_THREAD = None
     _WATCHDOG_START_LOCK = threading.Lock()
+    global _LAST_HOLD, _HOLD_MAX_REPORTED, _HOLD_MAX_REPORTED_LOCK
+    _LAST_HOLD = None
+    _HOLD_MAX_REPORTED = {}
+    _HOLD_MAX_REPORTED_LOCK = threading.Lock()
 
 
 def _children(owner: str):
@@ -331,7 +376,7 @@ def install(registry: Any) -> None:
 
 
 def _owner_key() -> str:
-    """当前线程的 owner 标签：请求路径归一化 > 后台线程名。基数有界。"""
+    """当前线程的 owner 标签：请求路径归一化 > 显式后台任务名 > 后台线程名。基数有界。"""
     try:
         from src.kernel.config import path_var
         p = path_var.get() or ""
@@ -339,6 +384,9 @@ def _owner_key() -> str:
         p = ""
     if p:
         return _normalize_path(p)[:80]
+    explicit = _BG_OWNER.get()
+    if explicit:
+        return str(explicit)[:80]
     try:
         name = threading.current_thread().name or "thread"
     except Exception:
@@ -549,7 +597,14 @@ class TrackedRLock:
             return (time.perf_counter() - st["since"], st)
 
     def _on_release_post(self, held_payload) -> None:
+        global _LAST_HOLD
         held, st = held_payload
+        # Issue #4458 A 组：留一份「最后持锁」快照给退出记录（O(1)，不含栈）。
+        with _STATE_GUARD:
+            _LAST_HOLD = {"owner": st.get("owner") or "-", "rid": st.get("rid") or "-",
+                          "held_s": round(held, 3),
+                          "owner_kind": owner_kind(st.get("owner") or ""),
+                          "current": False}
         if _HOLD is not None:
             _HOLD.observe(held)
         if _HOLDER is not None:
@@ -578,15 +633,34 @@ class TrackedRLock:
                     _HOLD_MAX_HITS.labels(owner=st["owner"]).inc()
                 except Exception as _me:  # pragma: no cover
                     _dbg.debug("db_lock hold-max metric failed: %s", _me)
+            # Issue #4458 B 组：超预算 ERROR 逐次保留（计数必须真实），持有点栈采样
+            # 按 owner 在 DB_LOCK_HOLD_MAX_LOG_DEDUP_S（默认 60s）内只 dump 一次。
+            now = time.perf_counter()
+            dedup_s = _env_float(HOLD_MAX_LOG_DEDUP_ENV, 60.0)
+            with _HOLD_MAX_REPORTED_LOCK:
+                last = _HOLD_MAX_REPORTED.get(st["owner"])
+                sample = dedup_s <= 0 or last is None or (now - last) >= dedup_s
+                if sample:
+                    _HOLD_MAX_REPORTED[st["owner"]] = now
+                stale = [k for k, ts in _HOLD_MAX_REPORTED.items()
+                         if (now - ts) >= max(dedup_s, 60.0)]
+                for key in stale:
+                    _HOLD_MAX_REPORTED.pop(key, None)
+            stack = _sampled_holder_stack(st.get("tid")) if sample else []
             try:
                 _log().error(
                     "db_lock hold max exceeded: held=%.2fs limit=%.2fs owner=%s "
-                    "(degraded, not killed; idempotent appends may bypass lock)",
-                    held, limit, f"{st['owner']}#{st['rid']}",
+                    "owner_kind=%s (degraded, not killed; idempotent appends may bypass lock)"
+                    "%s",
+                    held, limit, f"{st['owner']}#{st['rid']}", owner_kind(st["owner"]),
+                    ("\nholder_stack=\n" + "\n".join(stack)) if stack else "",
                     extra={"db_lock_held_s": round(held, 3),
                            "db_lock_hold_max_s": round(limit, 3),
                            "db_lock_owner": st["owner"],
-                           "db_lock_degraded": True},
+                           "db_lock_owner_kind": owner_kind(st["owner"]),
+                           "db_lock_degraded": True,
+                           "db_lock_stack_sampled": bool(stack),
+                           "db_lock_holder_stack": stack},
                 )
             except Exception as _le:
                 _dbg.debug("db_lock hold-max log failed: %s", _le)
@@ -596,6 +670,50 @@ def snapshot() -> list[dict]:
     """当前持锁线程快照（调试/测试用）。"""
     with _STATE_GUARD:
         return [dict(v) for v in _STATE.values() if v.get("depth", 0) > 0]
+
+
+# ===== 分段持锁（Issue #4458 B 组）=====
+#
+# 长后台任务（批量 DELETE / 整列重写）过去在一个 ``with db_lock:`` 里从头跑到尾，
+# 一次持锁 100s 级（2026-11-26 ``bg:asyncio_9`` held=102.83s）。本上下文只包一个
+# 分段：段间**释放**锁，前台请求得以插空；配合调用方的游标/分批，语义可续跑且幂等。
+@contextlib.contextmanager
+def segmented_hold(lock, *, job: str, segment: int, budget_s: float | None = None):
+    """持锁执行一个分段，退出上下文即释放（Issue #4458 B 组）。
+
+    ``budget_s`` 仅为声明性记录（>0 时若本段超预算由 ``hold_max`` 护栏照常告警）；
+    分段本身保证**跨段不连续持锁**，长任务不会把前台堵满一个持有周期。
+    """
+    with background_owner(job, segment):
+        with lock:
+            yield segment
+
+
+def run_in_segments(lock, items, handler, *, job: str,
+                    segment_size: int = 200) -> int:
+    """按 ``segment_size`` 分批持锁处理 ``items``（可迭代），返回处理条数。
+
+    每批单独 acquire/release：批间让出锁，长任务对前台的阻塞上界从「全量时长」
+    降为「单批时长」。``handler`` 收到一个批次的列表，需自身幂等（可重跑）。
+    """
+    size = max(1, int(segment_size))
+    batches = 0
+    count = 0
+    batch: list = []
+    for item in items:
+        batch.append(item)
+        if len(batch) >= size:
+            batches += 1
+            with segmented_hold(lock, job=job, segment=batches):
+                handler(batch)
+            count += len(batch)
+            batch = []
+    if batch:
+        batches += 1
+        with segmented_hold(lock, job=job, segment=batches):
+            handler(batch)
+        count += len(batch)
+    return count
 
 # ===== 持有中看门狗（Issue #4295）=====
 #
@@ -630,6 +748,41 @@ def watchdog_period_s() -> float:
 
 def watchdog_dedup_s() -> float:
     return _env_float(WATCHDOG_DEDUP_ENV, 60.0)
+
+
+def _truncate_stack(stack: list[str], *, frames: int = _STACK_FRAMES,
+                    line_max: int = _STACK_LINE_MAX) -> list[str]:
+    """截断栈采样（帧数 + 单帧行宽），防止超长栈把 ERROR 日志撑爆。"""
+    out = []
+    for line in (stack or [])[-frames:]:
+        text = str(line).rstrip("\n")
+        out.append(text[:line_max] + ("…" if len(text) > line_max else ""))
+    return out
+
+
+def _sampled_holder_stack(tid: Any) -> list[str]:
+    """当前线程栈（截断后），供超预算 ERROR 附带持有点栈线索。"""
+    return _truncate_stack(_holder_stack(tid, limit=_STACK_FRAMES))
+
+
+def last_hold_snapshot() -> dict | None:
+    """最近一次（或当前正在进行）的持锁快照（Issue #4458 A 组退出记录用）。
+
+    - 有线程正持有：返回持有最久的那条（``current=True``），退出时若被信号打断，
+      能记录「退出时仍持着谁的锁」；
+    - 否则返回最近一次已释放的持有（``current=False``），含 owner/held_s/rid。
+    """
+    now = time.perf_counter()
+    with _STATE_GUARD:
+        held = [dict(v) for v in _STATE.values() if v.get("depth", 0) > 0]
+        if held:
+            st = max(held, key=lambda v: now - float(v.get("since") or now))
+            return {"owner": st.get("owner") or "-", "rid": st.get("rid") or "-",
+                    "held_s": round(now - float(st.get("since") or now), 3),
+                    "owner_kind": owner_kind(st.get("owner") or ""), "current": True}
+        if _LAST_HOLD:
+            return dict(_LAST_HOLD)
+    return None
 
 
 def _holder_stack(tid: Any, limit: int = _WATCHDOG_STACK_FRAMES) -> list[str]:

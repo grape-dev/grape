@@ -12,6 +12,9 @@ Issue #4295：新增 ``LockAcquireTimeout`` 专用处理器——进程级 ``db_
 是**本进程繁忙**（可重试），与「上游 VCS 故障」的 502 语义分离，统一返回
 **503 + ``Retry-After``** 并记录带 owner/holder 的 ERROR，前端据此做"稍后自动重试"。
 """
+import traceback
+import uuid
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
@@ -22,6 +25,48 @@ _INSTALLED_ATTR = "_grape_exception_handlers_installed"
 
 RETRY_AFTER_ENV = "DB_LOCK_RETRY_AFTER_S"
 _RETRY_AFTER_DEFAULT_S = 2
+
+# Issue #4458 C 组：异常日志字段截断（避免超长 repr/SQL 文本把日志撑爆）。
+_EXC_REPR_MAX = 800
+_STACK_FRAMES = 20
+_STACK_LINE_MAX = 240
+
+
+def _request_id(request: Request) -> str:
+    """请求作用域里的 request_id；缺失时生成并回写 scope，保证响应头/日志一致。"""
+    rid = str(request.scope.get("request_id") or "").strip()
+    if not rid:
+        # 无 request-id 中间件的入口（测试/内部子应用）复用调用方头，缺失才生成。
+        rid = str(request.headers.get("X-Request-ID") or "").strip()
+    if not rid:
+        rid = uuid.uuid4().hex[:12]
+    request.scope["request_id"] = rid
+    return rid
+
+
+def _truncate(text, limit: int = _EXC_REPR_MAX) -> str:
+    s = "" if text is None else str(text)
+    return s[:limit] + ("…" if len(s) > limit else "")
+
+
+def exception_log_fields(exc: BaseException) -> dict:
+    """构造可诊断的异常字段：exc_type / exc_repr / 截断堆栈（Issue #4458）。
+
+    保留为独立函数便于回归测试 ``str(exc) == ""`` 的异常形态：即使异常文本为空，
+    ``exc_type`` 与 ``exc_repr`` 仍非空（``repr`` 恒包含类名）。
+    """
+    stack: list[str] = []
+    try:
+        for line in traceback.format_exception(type(exc), exc, exc.__traceback__)[-_STACK_FRAMES:]:
+            for sub in str(line).rstrip("\n").splitlines():
+                stack.append(sub[:_STACK_LINE_MAX] + ("…" if len(sub) > _STACK_LINE_MAX else ""))
+    except Exception:  # pragma: no cover - 栈格式化失败不影响异常处理
+        stack = []
+    return {
+        "exc_type": type(exc).__name__,
+        "exc_repr": _truncate(repr(exc)),
+        "exc_stack": stack[-_STACK_FRAMES:],
+    }
 
 
 def _retry_after_s() -> int:
@@ -71,17 +116,29 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
         from src.kernel.config import log
-        rid = request.scope.get("request_id", "-")
+        rid = _request_id(request)
         # Issue #4248：空异常串（``ClientDisconnect`` 的 str 为空）会让排障出现盲区，
         # 日志至少带上异常类名。
         exc_name = type(exc).__name__
         if isinstance(exc, ClientDisconnect):
             # 客户端主动中止（页面卸载/切换，nginx 记 499）不是服务端故障：
             # 降级 info 并返回 499，不污染 5xx 错误率与 ERROR 日志。
-            log.info(f"API client disconnected ({request.url.path}): {exc_name}")
-            return JSONResponse(status_code=499, content={
-                "code": 499, "message": "客户端已断开", "request_id": rid})
-        # Issue #380/#395: 异常原文（含 DB/SQL 错误细节）不回显给客户端
-        log.warning(f"API error ({request.url.path}): {exc_name}: {exc}")
-        return JSONResponse(status_code=500, content={
-            "code": 500, "message": "服务器内部错误，请稍后重试", "request_id": rid})
+            log.info(f"API client disconnected ({request.url.path}): {exc_name} request_id={rid}")
+            return JSONResponse(
+                status_code=499, headers={"X-Request-ID": rid},
+                content={"code": 499, "message": "客户端已断开", "request_id": rid})
+        # Issue #4458 C 组：异常原文不回显客户端（#380/#395），但日志必须可诊断——
+        # exc_type / repr / request_id / 截断堆栈四项齐全，``str(exc)==""`` 也不再盲区。
+        fields = exception_log_fields(exc)
+        log.error(
+            "API error (%s): exc_type=%s exc_repr=%s request_id=%s\n%s",
+            request.url.path, fields["exc_type"], fields["exc_repr"], rid,
+            "\n".join(fields["exc_stack"]),
+            extra={"exc_type": fields["exc_type"], "exc_repr": fields["exc_repr"],
+                   "request_id": rid, "exc_stack": fields["exc_stack"],
+                   "http_path": request.url.path},
+        )
+        return JSONResponse(
+            status_code=500, headers={"X-Request-ID": rid},
+            content={"code": 500, "message": "服务器内部错误，请稍后重试",
+                     "request_id": rid})

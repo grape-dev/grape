@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -146,6 +147,77 @@ def enqueue_webhook(*, repo_key: str, provider: str, event_header: str,
                 return {"id": row[0], "status": row[1], "duplicate": True}
             log.warning(f"webhook_inbox enqueue failed {repo_key}/{did}: {e}")
             raise
+
+
+_FAILURE_LOCK = threading.Lock()
+
+
+def _open_failure_conn():
+    """为 5xx 落库开一条**独立**短连接（Issue #4458：全局 db_lock 之外）。
+
+    返回 ``(conn, owned)``；``owned=True`` 表示用完即关。拿不到独立连接时退回
+    进程共享 ``db``（``owned=False``），并用本模块私有小锁串行化，绝不取全局 db_lock。
+    """
+    try:
+        from src.kernel.mysql_compat import get_db_backend
+        if get_db_backend() == "mysql":
+            from src.kernel.db_registry import dsn_of, lib_enabled, new_connection
+            if lib_enabled() and dsn_of("runtime"):
+                return new_connection("runtime", autocommit=False), True
+        else:
+            from src.kernel.session_manager import new_sqlite_connection
+            return new_sqlite_connection(), True
+    except Exception as _e:  # noqa: BLE001 - 独立连接失败降级共享连接
+        log.debug(f"webhook inbox failure conn unavailable, fallback to shared db: {_e}")
+    return db, False
+
+
+def record_webhook_failure(*, repo_key: str, provider: str, headers: dict,
+                           body: bytes, error: str,
+                           delivery_id: str = "") -> dict:
+    """把投递失败写进 inbox 行（Issue #4458 C 组）。
+
+    语义：``last_error`` 非空（截断 2000）、``attempts+1``；**不改变** ``status``，
+    也不修改 ``consumed`` 的终态——调用方重试后仍走原有 claim/finish 流程。
+    写入在全局 ``db_lock`` 之外（独立短事务），任何失败只吞掉，绝不放大 webhook 故障。
+    """
+    if not repo_key:
+        return {"updated": False, "reason": "missing repo_key"}
+    try:
+        did = (delivery_id or delivery_id_from(headers or {}, body or b""))[:128]
+    except Exception:  # noqa: BLE001
+        did = ""
+    if not did:
+        return {"updated": False, "reason": "missing delivery_id"}
+    text = (error or "")[:2000]
+    now = _now()
+    conn = None
+    owned = False
+    try:
+        conn, owned = _open_failure_conn()
+        with _FAILURE_LOCK:
+            c = conn.cursor()
+            c.execute(
+                "UPDATE grape_t_webhook_inbox SET last_error=?, attempts=attempts+1, "
+                "updated_at=? WHERE repo_key=? AND delivery_id=?",
+                (text, now, repo_key, did))
+            updated = int(c.rowcount or 0)
+            conn.commit()
+        return {"updated": updated > 0, "rows": updated, "delivery_id": did}
+    except Exception as e:  # noqa: BLE001 - 埋点失败不得改变 webhook 响应
+        log.debug(f"webhook inbox failure record skipped {repo_key}/{did}: {e}")
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return {"updated": False, "reason": type(e).__name__}
+    finally:
+        if owned and conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def claim_next(owner: str, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> "dict | None":
@@ -545,6 +617,52 @@ _ARCHIVE_COLUMNS = ("repo_key, provider, delivery_id, event_header, payload, hea
                     "next_attempt_at, last_error, created_at, updated_at, finished_at")
 
 
+# Issue #4458 B 组：purge 分段大小。实测事故形态是「一次 DELETE 扫全表」在
+# db_lock 里跑 100s 级；按批 select→delete 把单次持锁上界压到一批的代价。
+PURGE_BATCH_SIZE = 500
+
+
+def _purge_segment(table: str, where: str, params: tuple, *,
+                   archive: bool = False) -> int:
+    """按批清理 ``table`` 中满足 ``where`` 的行，每批单独持锁（段间释放）。
+
+    ``archive=True`` 时先把该批行搬进归档表再删（A7：dead/超期 pending 保留现场）。
+    返回删除行数。
+    """
+    from src.kernel.db_lock_metrics import segmented_hold
+
+    if table != "grape_t_webhook_inbox":
+        raise ValueError(f"unexpected purge table: {table}")
+    deleted = 0
+    segment = 0
+    while True:
+        segment += 1
+        with segmented_hold(db_lock, job=f"webhook_inbox_purge:{table}", segment=segment):
+            c = db.cursor()
+            c.execute(f"SELECT id FROM {table} WHERE {where} LIMIT {int(PURGE_BATCH_SIZE)}",
+                      params)
+            ids = [r[0] for r in c.fetchall()]
+            if not ids:
+                db.commit()
+                break
+            marks = ",".join(["?"] * len(ids))
+            if archive:
+                try:
+                    c.execute(
+                        f"INSERT INTO grape_t_webhook_inbox_archive ({_ARCHIVE_COLUMNS}) "
+                        f"SELECT {_ARCHIVE_COLUMNS} FROM grape_t_webhook_inbox "
+                        f"WHERE id IN ({marks})", tuple(ids))
+                except Exception as e:  # noqa: BLE001 - 归档表缺失时退回原删除行为
+                    log.warning(f"webhook inbox archive unavailable, falling back to delete: {e}")
+            c.execute(f"DELETE FROM {table} WHERE id IN ({marks})", tuple(ids))
+            n = int(c.rowcount or 0)
+            deleted += n
+            db.commit()
+            if n == 0 and len(ids) < int(PURGE_BATCH_SIZE):
+                break
+    return deleted
+
+
 def purge_finished(retention_hours: int = CONSUMED_RETENTION_HOURS,
                    dead_days: int = DEAD_RETENTION_DAYS) -> dict:
     """清理已完成/已判死的行；dead 与超期滞留的 pending 先归档再删（A7）。
@@ -552,51 +670,40 @@ def purge_finished(retention_hours: int = CONSUMED_RETENTION_HOURS,
     pending/failed 在保留期内**不清**（长故障期间投递要保活）；超过
     PENDING_ARCHIVE_DAYS 仍没消费成功的，说明上游已长期不可用或事件已失去
     时效，搬进归档表而不是删除——排障时要能回看原始投递。
+
+    Issue #4458：全部改为**分段持锁**（每批 500 行，段间释放 db_lock），
+    避免一次 purge 独占锁 100s 级堵死前台 /webhook。
     """
     consumed_before = (datetime.now(timezone.utc)
                        - timedelta(hours=retention_hours)).isoformat()
     dead_before = (datetime.now(timezone.utc) - timedelta(days=dead_days)).isoformat()
-    with db_lock:
-        c = db.cursor()
-        c.execute("DELETE FROM grape_t_webhook_inbox "
-                  "WHERE status='consumed' AND finished_at!='' AND finished_at<?",
-                  (consumed_before,))
-        consumed = c.rowcount if c.rowcount and c.rowcount > 0 else 0
-        dead = 0
-        try:
-            c.execute(f"INSERT INTO grape_t_webhook_inbox_archive ({_ARCHIVE_COLUMNS}) "
-                      "SELECT " + _ARCHIVE_COLUMNS + " FROM grape_t_webhook_inbox "
-                      "WHERE status='dead' AND updated_at<?", (dead_before,))
-            c.execute("DELETE FROM grape_t_webhook_inbox "
-                      "WHERE status='dead' AND updated_at<?", (dead_before,))
-            dead = c.rowcount if c.rowcount and c.rowcount > 0 else 0
-        except Exception as e:  # noqa: BLE001 - 归档表缺失时退回原删除行为
-            log.warning(f"webhook inbox archive unavailable, falling back to delete: {e}")
-            c.execute("DELETE FROM grape_t_webhook_inbox "
-                      "WHERE status='dead' AND updated_at<?", (dead_before,))
-            dead = c.rowcount if c.rowcount and c.rowcount > 0 else 0
-        stale_before = (datetime.now(timezone.utc)
-                        - timedelta(days=PENDING_ARCHIVE_DAYS)).isoformat()
-        stale = 0
-        try:
-            c.execute(f"INSERT INTO grape_t_webhook_inbox_archive ({_ARCHIVE_COLUMNS}) "
-                      "SELECT " + _ARCHIVE_COLUMNS + " FROM grape_t_webhook_inbox "
-                      "WHERE status IN ('pending','failed') AND created_at<?", (stale_before,))
-            c.execute("DELETE FROM grape_t_webhook_inbox "
-                      "WHERE status IN ('pending','failed') AND created_at<?", (stale_before,))
-            stale = c.rowcount if c.rowcount and c.rowcount > 0 else 0
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"webhook inbox stale-pending archive failed: {e}")
-        archive_deleted = 0
-        try:
-            archived_before = (datetime.now(timezone.utc)
-                               - timedelta(days=ARCHIVE_RETENTION_DAYS)).isoformat()
+    stale_before = (datetime.now(timezone.utc)
+                    - timedelta(days=PENDING_ARCHIVE_DAYS)).isoformat()
+    archived_before = (datetime.now(timezone.utc)
+                       - timedelta(days=ARCHIVE_RETENTION_DAYS)).isoformat()
+
+    consumed = _purge_segment(
+        "grape_t_webhook_inbox",
+        "status='consumed' AND finished_at!='' AND finished_at<?", (consumed_before,))
+    dead = _purge_segment(
+        "grape_t_webhook_inbox",
+        "status='dead' AND updated_at<?", (dead_before,), archive=True)
+    stale = _purge_segment(
+        "grape_t_webhook_inbox",
+        "status IN ('pending','failed') AND created_at<?", (stale_before,), archive=True)
+    archive_deleted = 0
+    # 归档表无主键 id（唯一键是 repo_key/delivery_id/archived_at），保留单批删除；
+    # 它只承接 dead/超期 pending，量级远小于主表，不是事故中的 100s 持有路径。
+    try:
+        with db_lock:
+            c = db.cursor()
             c.execute("DELETE FROM grape_t_webhook_inbox_archive WHERE archived_at<?",
                       (archived_before,))
             archive_deleted = c.rowcount if c.rowcount and c.rowcount > 0 else 0
-        except Exception as e:  # noqa: BLE001 - 归档表缺失时跳过
-            log.debug(f"webhook inbox archive retention skipped: {e}")
-        db.commit()
+            db.commit()
+    except Exception as e:  # noqa: BLE001 - 归档表缺失时跳过
+        log.debug(f"webhook inbox archive retention skipped: {e}")
+
     if consumed or dead or stale or archive_deleted:
         log.info(f"webhook inbox purged consumed={consumed} dead={dead} "
                  f"stale_pending={stale} archive_deleted={archive_deleted}")
@@ -617,16 +724,22 @@ async def webhook_inbox_loop(poll_interval: float = 1.0) -> None:
             if time.time() - last_metrics >= METRICS_INTERVAL_SECONDS:
                 last_metrics = time.time()
                 try:
-                    await asyncio.to_thread(emit_inbox_metrics)
+                    from src.kernel.db_lock_metrics import background_owner
+                    with background_owner("webhook_inbox_metrics"):
+                        await asyncio.to_thread(emit_inbox_metrics)
                 except Exception as e:  # noqa: BLE001 - 指标导出失败不影响消费
                     log.warning(f"webhook inbox metrics emit failed: {e}")
             if time.time() - last_purge >= PURGE_INTERVAL_SECONDS:
                 last_purge = time.time()
                 try:
-                    await asyncio.to_thread(purge_finished)
+                    from src.kernel.db_lock_metrics import background_owner
+                    with background_owner("webhook_inbox_purge"):
+                        await asyncio.to_thread(purge_finished)
                 except Exception as e:  # noqa: BLE001 - 清理失败不影响消费
                     log.warning(f"webhook inbox purge failed: {e}")
-            item = await asyncio.to_thread(claim_next, owner)
+            from src.kernel.db_lock_metrics import background_owner
+            with background_owner("webhook_inbox_claim"):
+                item = await asyncio.to_thread(claim_next, owner)
             if item is None:
                 await asyncio.sleep(poll_interval)
                 continue
@@ -634,7 +747,9 @@ async def webhook_inbox_loop(poll_interval: float = 1.0) -> None:
             with feature_span("webhook_inbox.consume", {
                     "inbox.id": item.get("id") if isinstance(item, dict) else 0,
                     "repo_key": (item or {}).get("repo_key", "") if isinstance(item, dict) else ""}):
-                await _run_with_lease(item, owner)
+                from src.kernel.db_lock_metrics import background_owner
+                with background_owner("webhook_inbox_consume"):
+                    await _run_with_lease(item, owner)
         except asyncio.CancelledError:
             raise
         except Exception as e:

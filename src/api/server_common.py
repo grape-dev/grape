@@ -373,6 +373,12 @@ def _attach_request_log(app: FastAPI) -> None:
         except Exception:
             raise
         finally:
+            # Issue #4458 A 组：最后处理的请求写进进程退出记录（skip_log 的健康探针也记）。
+            try:
+                from src.kernel.service_lifecycle import record_request
+                record_request(request.method, _redact_path(path), status)
+            except Exception:
+                pass
             if not skip_log:
                 duration = (_time.time() - start) * 1000
                 redacted_path = _redact_path(path)

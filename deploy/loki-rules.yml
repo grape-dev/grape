@@ -47,3 +47,38 @@ groups:
         annotations:
           summary: "Gateway 502 rate > 2% (nginx access log)"
           description: "More than 2% of nginx access-log requests are 502 in the last 5m; roll back the release and check upstream drain/keepalive."
+
+  # Issue #4458：进程退出归因 / webhook 5xx / bg 慢持有的日志口径（可与 #3847 网关规则并存）。
+  - name: grape-lifecycle
+    rules:
+      - alert: GrapeServiceExitPairingMissingLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |~ "kernel ports bound.*boot_id=" [1h]))
+          >
+          sum(count_over_time({job=~"grape-.*"} |= "service_exit" [1h]))
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More kernel ports bound startup lines than service_exit records (1h)"
+          description: "A process start sequence (`kernel ports bound ... boot_id=...`) has no paired `service_exit boot_id=...` within the hour. Check SIGTERM/SIGINT/atexit/lifespan hooks for the affected process; the exit record also carries last_request and last_lock owner/held_s. See Issue #4458."
+
+      - alert: GrapeWebhookGitcode5xxLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |= "API error (/webhook/gitcode)" [5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "/webhook/gitcode API error log lines in the last 5m"
+          description: "The webhook ingress logged at least one API error. Each line now carries exc_type, exc_repr, request_id and a truncated stack; the corresponding inbox row's last_error/attempts records the failed delivery. See Issue #4458."
+
+      - alert: GrapeDbLockBackgroundSlowHoldLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |~ "db_lock (hold max exceeded|watchdog):.*owner=bg:" [10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Background db_lock slow/hold-max hold observed"
+          description: "A bg:<job>#<slot> holder exceeded the hold budget or was reported by the watchdog. Inspect owner_kind/holder_stack fields; long batch tasks should switch to segmented locking (segmented_hold). See Issue #4458."
