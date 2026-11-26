@@ -167,14 +167,59 @@
                       >{{ (repoMapItem(repo) || {}).purpose }}</span
                     >
                     <span class="org-repo__meta">{{ repo.full_name || repo.repo_key }}</span>
-                    <span
-                      v-if="repo.analysis_branch"
-                      class="org-repo-map__branch"
-                      >{{ ct('organizations.workbench.repos.branch_label', { branch: repo.analysis_branch }) }}</span
-                    >
-                    <span v-else class="org-repo-map__branch org-repo-map__branch--unset">{{
-                      ct('organizations.workbench.repos.branch_unset')
-                    }}</span>
+                    <span class="org-repo-map__branch" @click.stop>
+                      <template v-if="canManageRepos">
+                        <span
+                          v-if="linkedBranchLoading[repo.repo_key]"
+                          class="org-repo-map__branch-hint"
+                          >{{ ct('organizations.workbench.repos.branch_loading') }}</span
+                        >
+                        <template v-else>
+                          <select
+                            class="org-repo__branch-select"
+                            :value="repo.analysis_branch || ''"
+                            :disabled="
+                              mapRunning ||
+                              linkedBranchUpdating[repo.repo_key] ||
+                              !(linkedBranchOptions[repo.repo_key] || []).length
+                            "
+                            :title="linkedBranchError[repo.repo_key] || ''"
+                            @change="changeLinkedRepoBranch(repo, $event)"
+                          >
+                            <option value="" disabled>{{
+                              ct('organizations.workbench.repos.picker_branch_placeholder')
+                            }}</option>
+                            <option
+                              v-for="b in bindableBranchList(repo)"
+                              :key="b"
+                              :value="b"
+                            >
+                              {{ b }}
+                            </option>
+                          </select>
+                          <span
+                            v-if="linkedBranchUpdating[repo.repo_key]"
+                            class="org-repo-map__branch-hint"
+                            >{{ ct('organizations.workbench.repos.branch_switching') }}</span
+                          >
+                          <span
+                            v-else-if="linkedBranchError[repo.repo_key]"
+                            class="org-repo-map__branch-error"
+                            >{{ linkedBranchError[repo.repo_key] }}</span
+                          >
+                        </template>
+                      </template>
+                      <template v-else>
+                        <span v-if="repo.analysis_branch">{{
+                          ct('organizations.workbench.repos.branch_label', {
+                            branch: repo.analysis_branch,
+                          })
+                        }}</span>
+                        <span v-else class="org-repo-map__branch--unset">{{
+                          ct('organizations.workbench.repos.branch_unset')
+                        }}</span>
+                      </template>
+                    </span>
                     <span
                       v-if="((repoMapItem(repo) || {}).domains || []).length"
                       class="org-repo-map__tags"
@@ -909,6 +954,10 @@ const members = ref([])
 const repos = ref([])
 const repoMap = ref([])
 const repoMapSummary = ref({ total: 0, ready: 0, coverage: 0 })
+const linkedBranchOptions = ref({})
+const linkedBranchLoading = ref({})
+const linkedBranchUpdating = ref({})
+const linkedBranchError = ref({})
 const mapBusy = ref(false)
 // 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
 // （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
@@ -1455,6 +1504,10 @@ function loadDetail(id) {
   repos.value = []
   repoMap.value = []
   repoMapSummary.value = { total: 0, ready: 0, coverage: 0 }
+  linkedBranchOptions.value = {}
+  linkedBranchLoading.value = {}
+  linkedBranchUpdating.value = {}
+  linkedBranchError.value = {}
   Promise.all([
     G.API.get('/orgs/' + id),
     G.API.get('/orgs/' + id + '/members'),
@@ -1489,6 +1542,9 @@ function loadDetail(id) {
         )
       })
       repos.value = list
+      if (canManageRepos.value) {
+        list.filter((r) => !r.is_org_repo).forEach(loadLinkedBranchOptions)
+      }
       detailLoading.value = false
       var _st = String((results[0] && results[0].provision_status) || '')
       if (_st && _st !== 'ready' && _st !== 'none' && _st !== 'failed') {
@@ -1545,6 +1601,91 @@ function loadRepoMap() {
     })
     .catch(function () {
       /* ignore */
+    })
+}
+function loadLinkedBranchOptions(repo) {
+  const key = String((repo && repo.repo_key) || '')
+  if (!key || linkedBranchOptions.value[key] || linkedBranchLoading.value[key]) return
+  const fullName = String((repo && repo.full_name) || '').trim()
+  const parts = fullName.split('/')
+  if (parts.length < 2) return
+  linkedBranchLoading.value = { ...linkedBranchLoading.value, [key]: true }
+  G.API.get(
+    '/scenes/branches/' +
+      encodeURIComponent(parts[0]) +
+      '/' +
+      encodeURIComponent(parts[1]) +
+      '?repo_key=' +
+      encodeURIComponent(key)
+  )
+    .then(function (d) {
+      const names = ((d && d.branches) || [])
+        .map((x) => (typeof x === 'string' ? x : String((x && x.name) || '')))
+        .filter(Boolean)
+      linkedBranchOptions.value = { ...linkedBranchOptions.value, [key]: names }
+      linkedBranchError.value = {
+        ...linkedBranchError.value,
+        [key]: names.length
+          ? ''
+          : ct('organizations.workbench.repos.picker_branch_none'),
+      }
+    })
+    .catch(function (e) {
+      linkedBranchError.value = {
+        ...linkedBranchError.value,
+        [key]: ct('organizations.workbench.repos.picker_branch_load_failed', {
+          msg: (e && e.message) || e,
+        }),
+      }
+    })
+    .then(function () {
+      linkedBranchLoading.value = { ...linkedBranchLoading.value, [key]: false }
+    })
+}
+function bindableBranchList(repo) {
+  const key = String((repo && repo.repo_key) || '')
+  const options = (linkedBranchOptions.value[key] || []).slice()
+  const current = String((repo && repo.analysis_branch) || '')
+  if (current && !options.includes(current)) options.unshift(current)
+  return options
+}
+function changeLinkedRepoBranch(repo, event) {
+  const key = String((repo && repo.repo_key) || '')
+  const branch = String((event && event.target && event.target.value) || '').trim()
+  const old = String((repo && repo.analysis_branch) || '')
+  if (!key || !branch || branch === old || linkedBranchUpdating.value[key]) return
+  linkedBranchUpdating.value = { ...linkedBranchUpdating.value, [key]: true }
+  linkedBranchError.value = { ...linkedBranchError.value, [key]: '' }
+  G.API.put(
+    '/orgs/' + detailId.value + '/repos/' + encodeURIComponent(key) + '/branch',
+    { branch: branch }
+  )
+    .then(function (d) {
+      repo.analysis_branch = branch
+      const mapRow = (repoMap.value || []).find((x) => x.repo_key === key)
+      if (mapRow) mapRow.analysis_branch = branch
+      if (d && d.analysis_triggered) {
+        G.app.showToast(ct('organizations.workbench.repos.branch_change_success'))
+      } else {
+        const reason = String((d && d.analysis && d.analysis.reason) || '')
+        G.app.showToast(
+          ct('organizations.workbench.repos.branch_change_pending', { reason: reason })
+        )
+      }
+      setTimeout(loadRepoMap, 400)
+      _startMapPoll()
+    })
+    .catch(function (e) {
+      repo.analysis_branch = old
+      if (event && event.target) event.target.value = old
+      G.app.showToast(
+        ct('organizations.workbench.repos.branch_change_failed', {
+          msg: (e && e.message) || e,
+        })
+      )
+    })
+    .then(function () {
+      linkedBranchUpdating.value = { ...linkedBranchUpdating.value, [key]: false }
     })
 }
 function openBindRepo() {
@@ -2700,8 +2841,29 @@ if (props.initialCreate && !props.initialDetailId) {
   color: var(--c-text-3);
 }
 .org-repo-map__branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   color: var(--c-text-3);
+}
+.org-repo__branch-select {
+  max-width: 160px;
+  padding: 2px 6px;
+  border: 1px solid var(--glass-border);
+  border-radius: 6px;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-size: 11px;
+}
+.org-repo-map__branch-hint {
+  font-size: 11px;
+  color: var(--c-text-3);
+}
+.org-repo-map__branch-error {
+  max-width: 180px;
+  font-size: 11px;
+  color: var(--r);
 }
 .org-repo-map__branch--unset {
   opacity: 0.7;

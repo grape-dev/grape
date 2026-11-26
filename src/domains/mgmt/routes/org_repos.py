@@ -326,6 +326,10 @@ class BindReposBatchBody(BaseModel):
     branches: dict[str, str] = {}
 
 
+class RepoBranchBody(BaseModel):
+    branch: str = ""
+
+
 @router.post("/{org_id}/repos/batch", operation_id="org_repos_bind_batch",
              summary="Batch link managed repositories")
 def bind_repos_batch(org_id: str, body: BindReposBatchBody,
@@ -357,6 +361,47 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
     bound = sum(1 for r in results if r["ok"])
     return {"ok": bound == len(results), "results": results,
             "bound": bound, "failed": len(results) - bound}
+
+
+@router.put("/{org_id}/repos/{repo_key:path}/branch",
+            operation_id="org_repos_branch_update",
+            summary="Update linked repository analysis branch")
+def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
+                       user: dict = Depends(require_no_session_token)):
+    """切换已关联仓库的分析分支；分支变化时触发该仓库的 AI 重新分析。"""
+    _require_team_org(org_id)
+    _require_admin(user["id"], org_id)
+    row = _binding_or_404(_normalize_repo_key(BindRepoBody(repo_key=repo_key)), org_id)
+    if bool(row.get("is_org_repo")):
+        raise _error(400, "ORG_REPO_NOT_ANALYZED", "组织自动仓库不参与仓库地图分析")
+    repo_key = str(row.get("repo_key") or repo_key)
+    resolved = _resolve_analysis_branch(repo_key, body.branch)
+    old_branch = str(row.get("analysis_branch") or "")
+    if resolved == old_branch:
+        return {
+            "ok": True, "repo_key": repo_key, "analysis_branch": resolved,
+            "changed": False, "analysis_triggered": False,
+        }
+    set_managed_repo_analysis_branch(repo_key, org_id, resolved)
+    from src.domains.mgmt import org_analysis
+
+    result = org_analysis.request_repo_analysis(
+        org_id, repo_key, trigger="branch_change", actor_id=user["id"])
+    log_audit(
+        "org_repo_branch_update",
+        user_id=user["id"], operator_id=user["id"],
+        detail={
+            "org_id": org_id, "repo_key": repo_key,
+            "old_branch": old_branch, "new_branch": resolved,
+            "analysis_ok": bool(result.get("ok")),
+            "analysis_reason": str(result.get("reason") or ""),
+        },
+    )
+    return {
+        "ok": True, "repo_key": repo_key, "analysis_branch": resolved,
+        "changed": True, "analysis_triggered": bool(result.get("ok")),
+        "analysis": result,
+    }
 
 
 @router.post("/{org_id}/repos/{repo_key:path}/transfer",

@@ -215,7 +215,12 @@
       "picker_branch_required": "Select an analysis branch for every selected repository",
       "picker_branch_hint": "Defaults to main, then dev; select manually when neither exists",
       "branch_label": "Branch: {branch}",
-      "branch_unset": "Branch: not set (defaults to main / dev)"
+      "branch_unset": "Branch: not set (defaults to main / dev)",
+      "branch_loading": "Loading branches...",
+      "branch_switching": "Switching...",
+      "branch_change_success": "Analysis branch changed; re-analysis started",
+      "branch_change_pending": "Branch changed; an analysis is still running ({reason})",
+      "branch_change_failed": "Failed to change branch: {msg}"
     },
     "demands": {
       "title": "Organization Demands",

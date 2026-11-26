@@ -541,3 +541,69 @@ def test_personal_org_binding_400(client):
     response = api.post(f"/api/orgs/{org_id}/repos", json={"repo_key": REPO_KEY})
     assert response.status_code == 400, response.text
     assert response.json()["detail"]["error_code"] == "INVALID_ORG_CONTEXT"
+
+
+def test_update_repo_branch_triggers_analysis(client, monkeypatch):
+    """已关联仓库切换分支：写库 + 触发该仓库重新分析。"""
+    from src.domains.mgmt import org_analysis
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY, org_id=org_id)
+    calls = []
+
+    def _fake_request(org, repo_key, *, trigger="link", actor_id=0):
+        calls.append((org, repo_key, trigger, actor_id))
+        return {"ok": True, "reason": ""}
+
+    monkeypatch.setattr(org_analysis, "request_repo_analysis", _fake_request)
+
+    response = api.put(
+        f"/api/orgs/{org_id}/repos/{REPO_KEY}/branch", json={"branch": "dev"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["changed"] is True
+    assert body["analysis_triggered"] is True
+    assert body["analysis_branch"] == "dev"
+    assert _bound_branch(REPO_KEY) == "dev"
+    assert calls == [(org_id, REPO_KEY, "branch_change", UID)]
+
+
+def test_update_repo_branch_same_value_is_noop(client, monkeypatch):
+    from src.domains.mgmt import org_analysis
+
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY, org_id=org_id)
+    monkeypatch.setattr(org_analysis, "request_repo_analysis",
+                        lambda *a, **kw: pytest.fail("same branch must not re-analyze"))
+    api.post(f"/api/orgs/{org_id}/repos", json={"repo_key": REPO_KEY, "branch": "main"})
+
+    response = api.put(
+        f"/api/orgs/{org_id}/repos/{REPO_KEY}/branch", json={"branch": "main"})
+    assert response.status_code == 200, response.text
+    assert response.json()["changed"] is False
+    assert response.json()["analysis_triggered"] is False
+
+
+def test_update_repo_branch_rejects_unknown_branch(client):
+    api, _current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY, org_id=org_id)
+
+    response = api.put(
+        f"/api/orgs/{org_id}/repos/{REPO_KEY}/branch", json={"branch": "release"})
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["error_code"] == "INVALID_BRANCH"
+
+
+def test_update_repo_branch_requires_admin(client):
+    api, current = client
+    org_id = _seed_org(UID, SLUG)
+    _seed_repo(REPO_KEY, org_id=org_id)
+    _add_org_member(org_id, OTHER_UID, "member")
+
+    current["id"] = OTHER_UID
+    response = api.put(
+        f"/api/orgs/{org_id}/repos/{REPO_KEY}/branch", json={"branch": "dev"})
+    assert response.status_code == 403, response.text

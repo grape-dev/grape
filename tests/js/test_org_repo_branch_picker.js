@@ -57,4 +57,27 @@ check('每个已选仓库渲染分支下拉', function () {
   assert.ok(/picker_branch_placeholder/.test(ORGS), '缺少分支占位提示');
 });
 
+check('已关联仓库列表可切换分支并自动重分析', function () {
+  assert.ok(/const linkedBranchOptions = ref\(\{\}\)/.test(ORGS), '缺少已关联分支选项状态');
+  const loadBody = funcBody('loadLinkedBranchOptions');
+  assert.ok(/\/scenes\/branches\//.test(loadBody), '已关联仓库需加载分支列表');
+  const body = funcBody('changeLinkedRepoBranch');
+  assert.ok(/G\.API\.put\(/.test(body), '切换分支必须调用 PUT 接口');
+  assert.ok(/\/branch'/.test(body), 'PUT 目标必须是 branch 接口');
+  assert.ok(/branch === old/.test(body), '分支未变化时不应重复触发分析');
+  assert.ok(/analysis_triggered/.test(body), '需按后端结果提示是否已触发分析');
+  assert.ok(/setTimeout\(loadRepoMap/.test(body), '切换分支后应刷新仓库地图');
+});
+
+check('已关联仓库下拉受权限/加载/切换态保护', function () {
+  assert.ok(/v-if="canManageRepos"/.test(ORGS), '仅管理员可见分支下拉');
+  assert.ok(/linkedBranchUpdating\[repo\.repo_key\]/.test(ORGS), '切换中应禁用下拉');
+  assert.ok(/linkedBranchError\[repo\.repo_key\]/.test(ORGS), '分支加载失败需提示');
+  for (const key of ['branch_loading', 'branch_switching', 'branch_change_success',
+                     'branch_change_pending', 'branch_change_failed']) {
+    assert.ok(ORGS.includes('organizations.workbench.repos.' + key),
+      '缺少 i18n key ' + key);
+  }
+});
+
 console.log('\n' + passed + ' checks passed');
