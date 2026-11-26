@@ -9612,6 +9612,13 @@ register_migration(**_M_RT_COLS)
 # （同号会被判「已执行」永久跳过）；2026-11-26 搬运 weekly-13 时按两侧并集顺延。
 from src.domains.runtime.migrations.agent_run_columns import MIGRATION as _M_AGENT_RUN_COLS
 register_migration(**_M_AGENT_RUN_COLS)
+# Issue #4385：PR 审查 fan-out 去重守卫表。注册式建表（架构闸 BLOCKED 判例 #4088/#785/#995：
+# 只进冻结老轨 _NEW_TABLES 对存量库无效——已盖 legacy-stamp 的库启动不跑 _create_tables，
+# 表永不创建而 claim 侧 fail-open → 去重守卫静默失效）。DDL 幂等 IF NOT EXISTS。
+from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
+    MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
+)
+register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),
