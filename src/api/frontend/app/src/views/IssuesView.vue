@@ -2186,11 +2186,10 @@ function loadDispatchDetails(tk) {
   const seq = ++dispatchReqSeq
   dispatchDetails.value = []
   const orgId = dispatchTaskOrgId(tk)
-  // 子 Issue 看父组织需求；组织需求看自己。
-  // 组织需求本身是「单需求」，parent_issue_number 会是 0/"0"/"#0"；
-  // 不能让这个哨兵遮蔽自己的 issue_number，否则下派查询编号=0 直接跳过。
+  // 只有「组织需求本身」（组织仓库里的父需求）才展示下派详情。
+  // 关联仓库里的子 Issue 带 parent_issue_id / parent_issue_number，不展示父需求的下派卡片。
   let _parentRaw = ''
-  for (const _cand of [tk && tk.parent_issue_number, tk && tk.parent_issue_id]) {
+  for (const _cand of [tk && tk.parent_issue_id, tk && tk.parent_issue_number]) {
     const _v = String(_cand || '').replace(/^#/, '')
     if (_v && _v !== '0') {
       _parentRaw = _v
@@ -2198,9 +2197,8 @@ function loadDispatchDetails(tk) {
     }
   }
   const _ownRaw = String((tk && tk.issue_number) || '').replace(/^#/, '')
-  const _targetRaw = _parentRaw || _ownRaw
-  const issueNumber = Number(_targetRaw) || 0
-  if (!tk || tk.is_pr_event || !orgId || !issueNumber) {
+  const issueNumber = Number(_ownRaw) || 0
+  if (!tk || tk.is_pr_event || !orgId || !issueNumber || _parentRaw) {
     dispatchLoading.value = false
     return
   }
@@ -2239,8 +2237,15 @@ function openDispatchRepo(t) {
   const parts = fullName.split('/')
   if (parts.length < 2) return
   const tk = currentDetailTask() || {}
+  const orgId = String(
+    (tk && tk.org_id) ||
+      (t && t.org_id) ||
+      localStorage.getItem('current_org_id') ||
+      ''
+  ).trim()
   try {
-    if (tk.org_id) localStorage.setItem('current_org_id', String(tk.org_id))
+    // 关联仓库跳转必须保留当前组织上下文，不能落回个人空间。
+    if (orgId) localStorage.setItem('current_org_id', orgId)
   } catch (e) {
     /* ignore */
   }
@@ -2254,13 +2259,18 @@ function openDispatchRepo(t) {
       owner: parts[0],
       name: parts[1],
       repoKey: repoKey,
-      orgId: tk.org_id || '',
+      orgId: orgId,
     })
+    // 同步侧边栏仓库/顶栏组织上下文，避免目标仓页面显示成个人空间。
+    if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
     if (typeof G.app.nav === 'function') G.app.nav('tasks', issueNumber)
+    if (typeof G.app._updateTbOrgName === 'function') G.app._updateTbOrgName()
     return
   }
   if (typeof G.selectRepo === 'function') {
     G.selectRepo(fullName, parts[0], parts[1], repoKey)
+    if (G.app && typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
+    if (G.app && typeof G.app._updateTbOrgName === 'function') G.app._updateTbOrgName()
   } else if (G.app && typeof G.app.switchRepo === 'function') {
     G.app.switchRepo(repoKey)
   }
@@ -2269,7 +2279,14 @@ watch(
   function () {
     const tk = currentDetailTask()
     return tk
-      ? [tk.id, tk.org_id, tk.issue_number, tk.parent_issue_number, tk.is_pr_event].join('|')
+      ? [
+          tk.id,
+          tk.org_id,
+          tk.issue_number,
+          tk.parent_issue_number,
+          tk.parent_issue_id,
+          tk.is_pr_event,
+        ].join('|')
       : ''
   },
   function () {

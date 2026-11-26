@@ -1125,13 +1125,24 @@ function openRepoWorkspace(repo) {
     G.app.showToast(t('detail.open_workspace_failed'))
     return
   }
-  // 进入仓库工作台前先把当前组织切到该仓库所属组织，避免请求带着旧 X-Org-ID。
+  // 进入关联仓库工作台必须保留组织上下文，不能落回个人空间。
+  const orgId = String(detailId.value || localStorage.getItem('current_org_id') || '').trim()
   try {
-    localStorage.setItem('current_org_id', String(detailId.value || ''))
+    if (orgId) localStorage.setItem('current_org_id', orgId)
   } catch (e) {
     /* ignore */
   }
-  if (typeof G.selectRepo === 'function') {
+  if (G.app && typeof G.app.setRepoContext === 'function') {
+    G.app.setRepoContext({
+      fullName: fullName,
+      owner: parts[0],
+      name: parts[1],
+      repoKey: repoKey,
+      orgId: orgId,
+    })
+    if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
+    if (typeof G.app.nav === 'function') G.app.nav('dash')
+  } else if (typeof G.selectRepo === 'function') {
     G.selectRepo(fullName, parts[0], parts[1], repoKey)
   } else if (G.app && typeof G.app.switchRepo === 'function') {
     G.app.switchRepo(repoKey)
