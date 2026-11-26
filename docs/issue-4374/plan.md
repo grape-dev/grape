@@ -75,8 +75,13 @@ sweeper 每轮末尾调 `sweep_disk_retention_once()`：
   不再取父目录 `~/.cache/grape`（会误删其它缓存且把整个 bun-compile 一次删掉）。
 - 任一轮失败 → `_mark_local_disk_pressure("cleanup_failed")`（只匹配本机
   `device_name`）→ 守卫摘流；成功 → 写回 `''` 恢复可调度。
+- **锁无关执行**（PR #2259 第四轮 R1）：回收与摘流封装为
+  `_sweep_local_disk_once()`，`sweep_loop` 的「未抢到 `grape:sweeper:merged`」分支与
+  `sweep_once` 持锁分支都调用（与 `_sweep_local_tmp_once` 同位置同语义）。`SWEEPER_LOCK_MODE=own`
+  下每轮只有一台节点持锁，非持锁节点也必须照跑本机回收并置 `cleanup_failed`，否则
+  盘满节点在自己那一轮之外仍被 claim——正是本 Issue 要消除的静默降级。
 
-## PR #2259 复审修复（本轮）
+## PR #2259 复审修复（第一至三轮）
 
 | QA 项 | 修复 |
 |---|---|
@@ -87,17 +92,27 @@ sweeper 每轮末尾调 `sweep_disk_retention_once()`：
 | Optional 无深度限制递归 | `_iter_reset_archives` 改三层 `listdir` |
 | Nit `float(total or 0)` | 类型归一移入 try，单行脏数据降级 stale 不影响整批；补用例 |
 
+## PR #2259 第四轮复审修复（本轮）
+
+| QA 项 | 修复 |
+|---|---|
+| Required-1 `cleanup.py:1565-1570` 节点本地回收/摘流只在集群锁内执行 | 抽 `_sweep_local_disk_once()`（retention + `cleanup_failed` 摘流标记），`sweep_loop` 未持锁分支与 `sweep_once` 持锁分支共用同一实现；新增用例 monkeypatch `_ReplicaLock.acquire`=False，断言未持锁仍回收 bundle/构建缓存并置 `cleanup_failed`（同源教训见 `_sweep_local_tmp_once` / Issue #4445，已写入函数 docstring） |
+| Required-2 新增 35 例未接入任何 CI job | `.github/workflows/lint.yml` 新增 step「Node disk waterline / retention / claim guard regression (issue #4374)」，显式登记 5 个特性文件 + `test_obs_alerts.py::test_seed_rules_idempotent_and_levels`，PR 描述计数在 CI 可复算 |
+| Optional `node_disk._known_keys` 只增不减 | 本轮消失的 `(host, runtime_id)` 先按既有语义写一次 stale=1 归零，随后移出集合；重新上报时由 `update(current)` 重新纳入（新增用例覆盖归零、移除、恢复） |
+
 ## 测试方案
 
 - `tests/runtime/test_issue4374_disk_sampling.py`：采样字段、NULL 不上报、心跳只更新
   非 NULL 列、服务端写 `disk_reported_at`、0 字节可落库。
 - `tests/runtime/test_issue4374_disk_claim_guard.py`：低字节/低 inode/cleanup_failed
   拒绝、缺数据与陈旧 fail-open + 计数、FIFO 跳过与 bound fail-closed、节流日志、reason 枚举。
-- `tests/runtime/test_issue4374_disk_retention.py`（本轮扩到 10 例）：canonical 份数保留、
+- `tests/runtime/test_issue4374_disk_retention.py`（本轮扩到 12 例）：canonical 份数保留、
   非快照目录不删、字节上限最旧优先、每 issue 最新一份下限、构建缓存根与父目录隔离、
-  失败摘流 / 成功恢复。
-- `tests/insight/test_issue4374_node_disk_observability.py`：used% 派生、stale 归零、
-  消失归零、`max_used_percent` 无数据 None、脏类型降级、SEED_RULES 与 yml 对齐。
+  失败摘流 / 成功恢复、未持锁分支仍回收并摘流（`_ReplicaLock.acquire=False`）、
+  `_sweep_local_disk_once` 异常不外抛。
+- `tests/insight/test_issue4374_node_disk_observability.py`（本轮扩到 7 例）：used% 派生、
+  stale 归零、消失归零、消失 key 归零后移出 `_known_keys` 且恢复上报仍可写回、
+  `max_used_percent` 无数据 None、脏类型降级、SEED_RULES 与 yml 对齐。
 - 迁移用例在 `tests/runtime` 既有迁移套件内覆盖「列不全不盖章」。
 
 ## 摘流与恢复（运维步骤）
