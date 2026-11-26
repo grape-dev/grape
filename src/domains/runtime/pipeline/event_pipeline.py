@@ -667,6 +667,11 @@ def _pr_review_dedupe_window_seconds() -> int:
 
     越界值收敛到边界并告警（非法/缺省回退 600），保证配置错误不会把窗口清零
     （清零等于去重闸门整段失效，与未配置不可区分）。
+
+    数值口径（架构闸 C-2 / 五源闸）：默认 600 与 300 下限均为 **policy bound**
+    而非实测值——`<undecided: 需要同 (repo,pr,head_sha,target_branch,skill) 键
+    重复 webhook 到达间隔分布的实测 + 300 下限的业务依据>`；env override 保留，
+    收敛后应把实测补进 docs/issue-4385/spec.md 并回填本注释。
     """
     raw = (os.environ.get("PR_REVIEW_DEDUPE_WINDOW_SECONDS") or "").strip()
     val = 600

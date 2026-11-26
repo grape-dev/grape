@@ -421,6 +421,10 @@ def _vcs_readback_texts(repo_key: str, artifacts) -> dict:
                 if rows and isinstance(rows[0], dict):
                     commit = rows[0].get("commit") or {}
                     out["commit_message"] = str(commit.get("message") or "")
+                # 接口日志（架构闸 C-3）：外部 VCS 成功调用此前零记录，限流时只剩
+                # 失败 WARNING；成功路径记 debug（repo、资源、结果规模），不影响热路径。
+                log.debug(f"finish gate: commit readback ok repo={repo_key} "
+                          f"sha={refs[0][:9] if refs[0] else ''} rows={len(rows)}")
             except Exception as e:
                 log.warning(f"finish gate: commit readback failed repo={repo_key}: {e}")
         if prs:
@@ -430,6 +434,7 @@ def _vcs_readback_texts(repo_key: str, artifacts) -> dict:
                                          None, provider), token)
                 if isinstance(data, dict):
                     out["pr_body"] = str(data.get("body") or "")
+                log.debug(f"finish gate: PR readback ok repo={repo_key} pr={prs[0]}")
             except Exception as e:
                 log.warning(f"finish gate: PR readback failed repo={repo_key}: {e}")
     except Exception as e:

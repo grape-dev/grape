@@ -23,6 +23,10 @@ REQUEST_MODELS = (
     ("src.domains.mgmt.routes.grape_auth", "ChangeEmailBody"),
     ("src.domains.mgmt.routes.grape_auth", "ChangeEmailSendCodeBody"),
     ("src.api.git_repo_api", "PRCreateBody"),
+    # 基线原有三模型（org_repos），按模块显式解析后保留，防契约漂移断言被收窄
+    ("src.domains.mgmt.routes.org_repos", "BindRepoBody"),
+    ("src.domains.mgmt.routes.org_repos", "BindReposBatchBody"),
+    ("src.domains.mgmt.routes.org_repos", "RepoBranchBody"),
 )
 
 

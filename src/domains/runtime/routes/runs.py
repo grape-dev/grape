@@ -18,6 +18,7 @@ from src.kernel.owner_db import db_pair
 
 from src.api.deps import get_current_user_or_api_key
 from src.domains.runtime.routes.repo_access import require_repo_access
+from src.kernel.runs_dedupe_metrics import runs_inc
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
 
@@ -134,6 +135,12 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
     run_id = str(run_id or "").strip()
     if not run_id:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 run_id"})
+    # run_id 生成侧恒为 32 位 hex（run_identity.new_run_id），形态不符直接 404：
+    # 防 LIKE 通配符（%/_) 放宽 events 匹配并触发宽扫描（架构闸 M-2）。
+    import re as _re
+    if not _re.fullmatch(r"[0-9a-f]{32}", run_id, _re.IGNORECASE):
+        runs_inc("run_not_found")
+        raise _run_not_found(run_id, "invalid run_id form")
     db, lock = _rt_pair()
     try:
         with lock:
@@ -158,13 +165,18 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
         sessions = []
 
     if not tasks and not sessions:
+        runs_inc("run_not_found")
         raise _run_not_found(run_id)
 
     task = tasks[-1] if tasks else {}  # takeover 重派同 run 复用 → 取最新执行实例
     repo_key = task.get("repo_key") or (sessions[0].get("repo_key") if sessions else "")
     if not repo_key:
         raise _run_not_found(run_id)
-    require_repo_access(user, repo_key)
+    try:
+        require_repo_access(user, repo_key)
+    except HTTPException:
+        runs_inc("repo_forbidden")
+        raise
 
     issue_id = task.get("issue_id") or (sessions[0].get("issue_id") if sessions else "")
     events: list[dict] = []
@@ -175,6 +187,7 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
     except Exception as e:  # noqa: BLE001 - events 为反查增强项，不阻断主体读取
         log.warning(f"runs status: events lookup failed run={run_id}: {e}")
 
+    runs_inc("ok")
     artifacts, refs, prs = _collect_artifacts(tasks)
     scene_id = _issue_scene_id(repo_key, issue_id)
     node = task.get("agent_type") or (sessions[0].get("agent_type") if sessions else "")
