@@ -28,8 +28,8 @@ LOCALE_FINGERPRINT = '54c181c8f78ea8b4'
 CACHE_VER = {
     'index.html': ('107', '53'),
     'admin.html': ('20261126-3', '20261114-23'),
-    'register.html': ('78', '45'),
-    'forgot.html': ('78', '45'),
+    'register.html': ('79', '45'),
+    'forgot.html': ('79', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
