@@ -2894,10 +2894,6 @@ def purge_stale_pr_review_dedupe_guards(window_seconds: int = 0) -> int:
         return 0
 
 
-        log.warning(f"purge_stale_comment_dispatch_guards failed: {e}")
-        return 0
-
-
 
 
 # ===== Issue #4366：events.agent_logs append-only 子表（写侧）=====

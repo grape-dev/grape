@@ -366,7 +366,15 @@ def validate(decl: dict | None, artifacts, task: dict | None = None,
     result = {"missing": [], "warnings": [], "required": []}
     if not decl:
         return result
-    rb = readback or {}
+    # readback 可传 dict 或零参可调用（惰性）：仅当声明 required 含 commit/pr
+    # 且产物在场时才解析/发起外部 VCS 回读（架构闸 Critical-1——未声明/未命中
+    # 的节点不再为闸门付两次同步上游 HTTP 的代价）。
+    if callable(readback):
+        need_rb = any((e.get("key") in ("commit", "pr", "pull_request"))
+                      for e in (decl.get("required") or []))
+        rb = readback() if need_rb else {}
+    else:
+        rb = readback or {}
     present = _artifact_keys_present(artifacts)
     for entry in decl.get("required") or []:
         key = entry["key"]

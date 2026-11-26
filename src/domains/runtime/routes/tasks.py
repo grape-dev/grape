@@ -466,12 +466,16 @@ def _evaluate_finish_artifacts(task: dict, body: TaskSelfCompleteBody) -> dict:
     from src.domains.runtime.engine.node_artifacts import evaluate_finish_gate
     scene_cfg = _issue_scene_cfg_for_task(task.get("repo_key") or "",
                                            task.get("issue_id") or "")
-    readback = _run_gate_readback(str(task.get("id") or ""),
+    # 回读惰性化（架构闸 Critical-1）：仅当节点声明 required 含 commit/pr 时，
+    # validate 才会通过本可调用发起外部 VCS 回读——未声明 artifacts 的存量
+    # 节点在 /tasks/complete 上不再付 1-2 次同步上游 HTTP（最坏 ~50s）的代价。
+    def _lazy_readback():
+        return _run_gate_readback(str(task.get("id") or ""),
                                   task.get("repo_key") or "", body.artifacts)
     return evaluate_finish_gate(task=task, scene_cfg=scene_cfg,
                                 artifacts=body.artifacts,
                                 client_version=body.client_version,
-                                readback=readback)
+                                readback=_lazy_readback)
 
 
 def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str:

@@ -420,3 +420,21 @@ class TestRunsResponseShape:
         assert arts == ["PR #12", "commit abcdef1234"]
         assert prs == [12]
         assert "abcdef1234" in refs
+
+
+def test_undeclared_node_no_vcs_readback_call():
+    """架构闸 Critical-1 回归：节点未声明 artifacts（存量场景绝大多数）时，
+    finish 闸门不得发起任何外部 VCS 回读——readback 惰性化后 validate
+    对无 commit/pr required 的声明根本不解析可调用。"""
+    from src.domains.runtime.engine import node_artifacts as na
+    calls = []
+    scene_cfg = {"nodes": [{"id": "vod", "next": []}]}
+    task = {"agent_type": "vod", "repo_key": "gitcode:o/r", "issue_id": "#1"}
+    outcome = na.evaluate_finish_gate(
+        task=task, scene_cfg=scene_cfg,
+        artifacts=["PR #12", "commit abcdef1234"],
+        client_version="1.0.0",
+        readback=lambda: (calls.append(1) or {"run_id": "x" * 32, "generation": 1,
+                                              "commit_message": "", "pr_body": ""}))
+    assert outcome["active"] is False
+    assert calls == [], "undeclared node must not trigger the VCS readback"

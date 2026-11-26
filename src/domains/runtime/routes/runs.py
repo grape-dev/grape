@@ -5,7 +5,7 @@ takeover session / event seq / commit / PR / artifacts 全链路可读。
 
 - 只读；鉴权复用 `require_repo_access`（会话 token 同仓、JWT/API key 需托管仓库）；
   跨仓 403；run_id 未命中统一 404 字符串 code `run_not_found`；
-- 数据源：agent_tasks.run_id（迁移 202611250012）+ takeover_sessions.run_id +
+- 数据源：agent_tasks.run_id（迁移 202611260012）+ takeover_sessions.run_id +
   events.payload.run_id（claim 时 merge，写读同一 JSON 序列化口径）；
 - 返回体严格对齐 Spec D2：``takeover_session_id``（单值）/
   ``events[{seq,type,agent}]`` / ``commits[{sha,branch}]`` / ``artifacts``；
