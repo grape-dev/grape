@@ -20,10 +20,25 @@
 启动序列行追加同一 ``boot_id``（见 ``contracts_wiring.bind_all``），运维可用一条
 查询把「启动 ↔ 退出」配对。**不接管退出**：信号 handler 只记录并转交前一个
 handler（通常是 uvicorn 的 should_exit），不主动 ``sys.exit``。
+
+Issue #4458 复审（Required-1/2）两处口径修正：
+
+- **计数去重**：``install_metrics`` 注册、``mark_service``（lifespan）、
+  ``install_lifecycle``（入口）三处都可能触达启动记录，此前每 boot 至少
+  记 2~3 条 ``start`` 而 ``exit`` 只有 1 条。现在 ``record_start`` / ``emit_exit``
+  按 ``boot_id`` 各只计一次（同一 boot 重复调用不再写日志、不再自增）。
+- **配对判定改 boot 维度**：``increase(start[1h]) > increase(exit[1h])`` 对「仍在
+  运行、尚未退出」的进程天然成立，会长期误报。改为**启动时判定上一个 boot**：
+  上一个 boot 登记过 start 却没有配对 exit（进程已死/不可达），才计一次
+  ``grape_service_lifecycle_unpaired_boots_total{service}`` 并落一条
+  ``service_lifecycle: unpaired_previous_boot`` 日志。运行中的进程不参与比较，
+  因此不再有「正常运行也告警」的误报；判定依据是跨 boot 的状态标记
+  （``GRAPE_LIFECYCLE_STATE_DIR``，默认 ``data/.lifecycle``，写失败静默降级）。
 """
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import signal
 import sys
@@ -57,9 +72,21 @@ _PREV_EXCEPTHOOK: Any = None
 _RECORD_MAX = 400
 _STACK_FRAMES = 20
 _STACK_LINE_MAX = 240
+_STATE_FILENAME = "service_lifecycle_state.json"
+_STATE_DIR_ENV = "GRAPE_LIFECYCLE_STATE_DIR"
+_STATE_ENTRY_MAX_AGE_S = 7 * 24 * 3600
 
 _METRIC = None  # 可选 prometheus Counter（install_metrics 注入）
 _METRIC_REGISTRY = None
+_UNPAIRED_METRIC = None
+
+# Issue #4458 复审（Required-1）：每 boot 只计一次的守卫 + 重放累计值。
+# install_metrics 常晚于首次 record_start（入口先 install_lifecycle 再 import app），
+# 因此 Counter 新建时用累计值补齐，避免「注册前的那次记录丢失」或「重复补计」。
+_START_BOOT = ""
+_EXIT_BOOT = ""
+_TOTALS = {"start": 0, "exit": 0}
+_UNPAIRED_TOTALS: dict[str, int] = {}
 
 
 def boot_id() -> str:
@@ -86,36 +113,220 @@ def mark_service(service: str) -> None:
     record_start("start")
 
 
-def record_start(event: str = "start", extra: dict | None = None) -> dict:
-    """记录一次进程启动（与退出记录共用 boot_id）。"""
-    from src.kernel.config import log
+def _state_dir() -> str:
+    """跨 boot 标记目录（``GRAPE_LIFECYCLE_STATE_DIR`` > ``<data>/.lifecycle``）。"""
+    explicit = os.environ.get(_STATE_DIR_ENV, "").strip()
+    if explicit:
+        return explicit
+    try:
+        from src.kernel.config import LOG_DIR as _log_dir
+        return os.path.join(os.path.dirname(_log_dir), ".lifecycle")
+    except Exception:  # pragma: no cover - config 不可用时关闭标记
+        return ""
 
+
+def _state_path() -> str:
+    base = _state_dir()
+    return os.path.join(base, _STATE_FILENAME) if base else ""
+
+
+def _read_state() -> dict:
+    """读跨 boot 标记（损坏/不存在都当空，绝不阻断启动）。"""
+    path = _state_path()
+    if not path:
+        return {}
+    try:
+        from src.kernel.localfs import read_text
+        raw = read_text(path)
+        if not raw:
+            return {}
+        data = json.loads(raw)
+    except Exception:  # pragma: no cover - 标记文件损坏按无标记处理
+        return {}
+    boots = data.get("boots") if isinstance(data, dict) else None
+    return boots if isinstance(boots, dict) else {}
+
+
+def _write_state(boots: dict) -> None:
+    path = _state_path()
+    if not path:
+        return
+    try:
+        from src.kernel.localfs import write_text
+        write_text(path, json.dumps({"boots": boots}, ensure_ascii=False, sort_keys=True))
+    except Exception as e:  # noqa: BLE001 - 只读挂载/无写权限时降级，不影响启动与退出
+        try:
+            from src.kernel.config import log
+            log.debug(f"service_lifecycle state write skipped ({path}): {e}")
+        except Exception:  # pragma: no cover
+            pass
+
+
+def _pid_alive(pid) -> bool:
+    """进程是否仍存活（判不了按存活处理：宁可漏报，不制造误报）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:  # pragma: no cover - 无 /proc 或信号不可用时保守判存活
+        return True
+    return True
+
+
+def _boot_key() -> str:
+    return f"{_SERVICE}@{os.getpid()}"
+
+
+def _begin_boot_marker() -> list[dict]:
+    """登记本次 boot，并返回「上一批已被判定无配对退出」的 boot 记录（Issue #4458）。
+
+    判定口径（复审 Required-2）：只对**同一 service 且进程已不在**的上一 boot 判定
+    「缺 exit」；并发在跑的同类实例（pid 仍存活）与已干净退出的条目都不计入——这正是
+    运行中进程不再被误判为「配对缺失」的原因。
+    """
+    boots = _read_state()
+    now = time.time()
+    unpaired: list[dict] = []
+    keep: dict[str, dict] = {}
+    for key, entry in list(boots.items()):
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        alive = _pid_alive(pid)
+        started_at = entry.get("started_at")
+        age = now - float(entry.get("updated_at") or started_at or 0)
+        if alive:
+            # 进程仍在（含并发同类实例）：保留，绝不判定为配对缺失
+            if age < _STATE_ENTRY_MAX_AGE_S:
+                keep[key] = entry
+            continue
+        if str(entry.get("service") or "") == _SERVICE:
+            if not bool(entry.get("clean_exit")):
+                unpaired.append(entry)  # 已判定 → 移除，重启多次只计一次
+            continue  # 干净退出 / 已判定：回收
+        # 其它 service 的「已死」条目：留给它自己的下一次启动判定（不能在这里删，
+        # 否则 A 先重启会把 B 的缺 exit 现场抹掉 → 漏报）。有界：超 7 天自然淘汰。
+        if age < _STATE_ENTRY_MAX_AGE_S:
+            keep[key] = entry
+    keep[_boot_key()] = {
+        "boot_id": _BOOT_ID, "service": _SERVICE, "pid": os.getpid(),
+        "started_at": now, "updated_at": now, "clean_exit": False,
+    }
+    _write_state(keep)
+    return unpaired
+
+
+def _mark_clean_exit() -> None:
+    """在跨 boot 标记里把本 boot 标成「已记录退出」（下一 boot 不再判它缺失）。"""
+    boots = _read_state()
+    key = _boot_key()
+    entry = boots.get(key) if isinstance(boots, dict) else None
+    if not isinstance(entry, dict):
+        entry = {"boot_id": _BOOT_ID, "service": _SERVICE, "pid": os.getpid(),
+                 "started_at": _STARTED_AT}
+    entry["clean_exit"] = True
+    entry["updated_at"] = time.time()
+    entry["boot_id"] = _BOOT_ID
+    if isinstance(boots, dict):
+        boots[key] = entry
+        _write_state(boots)
+
+
+def _note_unpaired(prev: dict) -> None:
+    """登记一次「上一个 boot 无配对退出」：计数 + 带两个 boot_id 的告警日志。"""
+    service = str(prev.get("service") or _SERVICE)
+    with _LOCK:
+        _UNPAIRED_TOTALS[service] = int(_UNPAIRED_TOTALS.get(service, 0)) + 1
+    try:
+        from src.kernel.config import log
+        log.warning(
+            "service_lifecycle: unpaired_previous_boot previous_boot_id=%s boot_id=%s "
+            "previous_pid=%s service=%s previous_started_at=%s exit_record=missing",
+            prev.get("boot_id", "-"), _BOOT_ID, prev.get("pid", "-"), service,
+            prev.get("started_at", "-"))
+    except Exception:  # pragma: no cover - 告警日志失败不得阻断启动
+        pass
+    _inc_unpaired(service)
+
+
+def unpaired_boot_count(service: str | None = None) -> int:
+    """已判定「上一个 boot 缺 exit」的次数（service 为空时合计；测试/面板用）。"""
+    with _LOCK:
+        if service is None:
+            return sum(int(v) for v in _UNPAIRED_TOTALS.values())
+        return int(_UNPAIRED_TOTALS.get(str(service), 0))
+
+
+def record_start(event: str = "start", extra: dict | None = None) -> dict:
+    """记录一次进程启动（与退出记录共用 boot_id）。
+
+    Issue #4458 复审（Required-1）：**同一 boot 只记一次**——重复调用（注册时、
+    ``mark_service``、``install_lifecycle``）不再写第二条 start 行、不再自增计数，
+    保证 start/exit 在同一个 boot 上 1:1。
+    """
+    global _START_BOOT
     rec = {"event": event, "boot_id": _BOOT_ID, "pid": os.getpid(),
            "service": _SERVICE, "started_at": _STARTED_AT}
     if extra:
         rec.update(extra)
+    with _LOCK:
+        first = _START_BOOT != _BOOT_ID
+        if first:
+            _START_BOOT = _BOOT_ID
+            _TOTALS["start"] = int(_TOTALS.get("start", 0)) + 1
+    if not first:
+        return rec
+    unpaired = _begin_boot_marker()
     try:
+        from src.kernel.config import log
         log.info("service_lifecycle: event=%s boot_id=%s pid=%s service=%s",
                  event, _BOOT_ID, rec["pid"], _SERVICE,
                  extra={**rec, "service_event": event})
     except Exception:  # pragma: no cover - 启动日志失败不得阻断启动
         pass
     _inc_metric(event)
+    for prev in unpaired:
+        _note_unpaired(prev)
     return rec
 
 
-def _inc_metric(event: str) -> None:
-    if _METRIC is None:
+def _inc_metric(event: str, amount: int = 1) -> None:
+    if _METRIC is None or amount <= 0:
         return
     try:
-        _METRIC.labels(event=event).inc()
+        _METRIC.labels(event=event).inc(amount)
+    except Exception:  # pragma: no cover - 指标绝不阻断主流程
+        pass
+
+
+def _inc_unpaired(service: str, amount: int = 1) -> None:
+    if _UNPAIRED_METRIC is None or amount <= 0:
+        return
+    try:
+        _UNPAIRED_METRIC.labels(service=str(service or _SERVICE)).inc(amount)
     except Exception:  # pragma: no cover - 指标绝不阻断主流程
         pass
 
 
 def install_metrics(registry) -> None:
-    """把 ``grape_service_lifecycle_events_total{event}`` 注册到 registry（幂等）。"""
-    global _METRIC, _METRIC_REGISTRY
+    """把生命周期指标注册到 registry（幂等，并按累计值重放一次）。
+
+    ``grape_service_lifecycle_events_total{event}``：每 boot start/exit 各 1 次；
+    ``grape_service_lifecycle_unpaired_boots_total{service}``：上一次 boot 缺 exit 的次数。
+    新建 Counter 时用模块累计值补齐（入口 install_lifecycle 早于本函数的情况），
+    补一次即止——重复补计会重新制造「start 计数偏多」的老问题。
+    """
+    global _METRIC, _METRIC_REGISTRY, _UNPAIRED_METRIC
     if registry is _METRIC_REGISTRY and _METRIC is not None:
         return
     try:
@@ -126,14 +337,22 @@ def install_metrics(registry) -> None:
             ["event"],
             registry=registry,
         )
+        _UNPAIRED_METRIC = Counter(
+            "grape_service_lifecycle_unpaired_boots_total",
+            "Boots whose previous process stopped without a paired service_exit record "
+            "(Issue #4458); running processes are never counted.",
+            ["service"],
+            registry=registry,
+        )
         _METRIC_REGISTRY = registry
     except ValueError:  # pragma: no cover - 同一 registry 重复注册
         return
     except Exception:  # pragma: no cover
         return
-    _METRIC.labels(event="start").inc()
-    if _CURRENT_EXIT is not None:
-        _METRIC.labels(event="exit").inc()
+    _inc_metric("start", int(_TOTALS.get("start", 0)))
+    _inc_metric("exit", int(_TOTALS.get("exit", 0)))
+    for svc, n in list(_UNPAIRED_TOTALS.items()):
+        _inc_unpaired(svc, int(n))
 
 
 def record_request(method: str, path: str, status: int) -> None:
@@ -196,7 +415,7 @@ def emit_exit(reason: str, exc: BaseException | None = None,
 
     返回本次落地的记录；重复 reason 或更低优先级返回 ``None``。
     """
-    global _CURRENT_EXIT
+    global _CURRENT_EXIT, _EXIT_BOOT
     reason = str(reason or "unknown")
     with _LOCK:
         prior = _CURRENT_EXIT
@@ -205,6 +424,10 @@ def emit_exit(reason: str, exc: BaseException | None = None,
         if reason in _EMITTED_REASONS:
             return None
         _EMITTED_REASONS.add(reason)
+        first_exit = _EXIT_BOOT != _BOOT_ID
+        if first_exit:
+            _EXIT_BOOT = _BOOT_ID
+            _TOTALS["exit"] = int(_TOTALS.get("exit", 0)) + 1
         rec = {
             "service_exit": True,
             "service": _SERVICE,
@@ -226,7 +449,11 @@ def emit_exit(reason: str, exc: BaseException | None = None,
             rec.update(extra)
         _CURRENT_EXIT = rec
     _log_exit(rec, update=prior is not None)
-    _inc_metric("exit")
+    if first_exit:
+        # Issue #4458 复审（Required-1）：同一 boot 的 exit 只计一次——后续
+        # 更高优先级的 service_exit_update 只更新记录/日志，不再自增计数。
+        _inc_metric("exit")
+        _mark_clean_exit()
     return rec
 
 
@@ -322,9 +549,18 @@ def install_lifecycle(service: str = "grape") -> bool:
 
 def _reset_for_tests() -> None:  # pragma: no cover - 仅测试使用
     global _EMITTED_REASONS, _CURRENT_EXIT, _LAST_REQUEST, _HOOKS_INSTALLED, _PREV_EXCEPTHOOK
+    global _START_BOOT, _EXIT_BOOT, _TOTALS, _UNPAIRED_TOTALS, _METRIC, _METRIC_REGISTRY
+    global _UNPAIRED_METRIC
     with _LOCK:
         _EMITTED_REASONS = set()
         _CURRENT_EXIT = None
         _LAST_REQUEST = None
         _HOOKS_INSTALLED = False
         _PREV_EXCEPTHOOK = None
+        _START_BOOT = ""
+        _EXIT_BOOT = ""
+        _TOTALS = {"start": 0, "exit": 0}
+        _UNPAIRED_TOTALS = {}
+        _METRIC = None
+        _METRIC_REGISTRY = None
+        _UNPAIRED_METRIC = None

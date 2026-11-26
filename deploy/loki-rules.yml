@@ -51,17 +51,19 @@ groups:
   # Issue #4458：进程退出归因 / webhook 5xx / bg 慢持有的日志口径（可与 #3847 网关规则并存）。
   - name: grape-lifecycle
     rules:
+      # 口径修正（#2328 审查 Required-2）：旧口径比较「启动行数量 > 服务退出行数量」，
+      # 对仍在运行的进程天然成立（1 条启动行、0 条退出行），长期误报。
+      # 现口径只看正向信号：上一个 boot 有 start 但无配对 exit 时，
+      # service_lifecycle 会落一条 `unpaired_previous_boot`（带两个 boot_id）。
       - alert: GrapeServiceExitPairingMissingLogs
         expr: |
-          sum(count_over_time({job=~"grape-.*"} |~ "kernel ports bound.*boot_id=" [1h]))
-          >
-          sum(count_over_time({job=~"grape-.*"} |= "service_exit" [1h]))
-        for: 10m
+          sum(count_over_time({job=~"grape-.*"} |= "unpaired_previous_boot" [1h])) > 0
+        for: 1m
         labels:
           severity: warning
         annotations:
-          summary: "More kernel ports bound startup lines than service_exit records (1h)"
-          description: "A process start sequence (`kernel ports bound ... boot_id=...`) has no paired `service_exit boot_id=...` within the hour. Check SIGTERM/SIGINT/atexit/lifespan hooks for the affected process; the exit record also carries last_request and last_lock owner/held_s. See Issue #4458."
+          summary: "Process boot without paired service_exit (previous_boot_id in log)"
+          description: "service_lifecycle reported a boot whose process stopped without a paired `service_exit boot_id=...` record; still-running processes are never reported. grep `service_lifecycle: unpaired_previous_boot` for previous_boot_id + boot_id and pair them with `kernel ports bound ... boot_id=`. Check SIGTERM/SIGINT/atexit/lifespan hooks for the affected process; the exit record also carries last_request and last_lock owner/held_s. See Issue #4458."
 
       - alert: GrapeWebhookGitcode5xxLogs
         expr: |

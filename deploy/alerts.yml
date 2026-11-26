@@ -661,16 +661,23 @@ groups:
           summary: "POST /webhook/gitcode is returning 5xx"
           description: "The webhook ingress is returning 5xx. Check `API error (/webhook/gitcode): exc_type=... exc_repr=... request_id=...` ERROR logs and the grape_t_webhook_inbox row's last_error/attempts for the failed delivery; upstream retries keep the event (final consumed guarantee unchanged). See Issue #4458."
 
-      # Issue #4458 A 组：启动/退出配对缺失（同一窗口 start 增量 > exit 增量）。
-      # 启动序列行 `kernel ports bound ... boot_id=` 与 `service_exit boot_id=` 一一配对。
+      # Issue #4458 A 组：启动/退出配对缺失（boot 维度；运行中的进程不参与比较）。
+      # 口径修正（#2328 审查 Required-2）：旧口径 `increase(start[1h]) > increase(exit[1h])`
+      # 对「仍在运行、尚未退出」的进程天然成立（start=1 / exit=0），长期误报。
+      # 现口径：只统计「上一次 boot 登记过 start，但进程已消失且没有配对 exit」的次数
+      # （由服务启动时判定上一个 boot，见 src/kernel/service_lifecycle.py），
+      # 运行中的进程不产生该增量，因此只有孤儿 boot 才会 > 0。
+      # 排查：日志 `service_lifecycle: unpaired_previous_boot previous_boot_id=... boot_id=...`，
+      # 用两个 boot_id 与 `kernel ports bound ... boot_id=` / `service_exit boot_id=` 配对，
+      # 确认该进程的 SIGTERM/SIGINT/atexit/lifespan 钩子是否安装、是否被 SIGKILL/OOM 带走。
       - alert: GrapeServiceExitPairingMissing
-        expr: increase(grape_service_lifecycle_events_total{event="start"}[1h]) > increase(grape_service_lifecycle_events_total{event="exit"}[1h])
-        for: 10m
+        expr: sum by (service) (increase(grape_service_lifecycle_unpaired_boots_total[1h])) > 0
+        for: 1m
         labels:
           severity: warning
         annotations:
-          summary: "More process starts than recorded exits (missing service_exit)"
-          description: "Within the last hour more processes reported start than exit, i.e. an exit path produced no structured service_exit record. Pair `kernel ports bound ... boot_id=` with `service_exit boot_id=...` in logs and confirm SIGTERM/SIGINT/atexit/lifespan hooks are installed for the affected process. See Issue #4458."
+          summary: "Process boot without paired service_exit (service={{ $labels.service }})"
+          description: "A previous process boot (service={{ $labels.service }}) stopped without emitting a structured service_exit record; detected at the next boot, while a still-running process is never counted. grep `service_lifecycle: unpaired_previous_boot` for both boot_ids, pair them with `kernel ports bound ... boot_id=` / `service_exit boot_id=...`, and confirm SIGTERM/SIGINT/atexit/lifespan hooks are installed (SIGKILL/OOM bypass them — check dmesg and the container exit status). See Issue #4458."
 
       # Issue #4336：obs 预聚合读侧滞后。写侧每分钟落桶，读侧末端桶若持续落后
       # >10 分钟，总览趋势会出现「整段全 0 而 KPI 正常」的自相矛盾（实测 15:44Z
