@@ -505,3 +505,57 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 | 429 | Too Many Requests（平台限流 400/min，4000/hour） | 透传 |
 
 > 技能迁移后：`gitcode-api-reference.md` 中 `api.gitcode.com/api/v5` → `{{SERVER_URL}}/api/git-repo/...`；认证 `$BOT_GITCODE_TOKEN` → `$GRAPE_API_TOKEN`。
+
+
+## 6. 里程碑
+
+### GET /api/git-repo/{owner}/{repo}/milestones?state=all
+
+**Query**：`state`（open/closed/all，技能用 all；其他值上游 400）
+
+**返回（200）**：里程碑数组 `[{"id":3,"number":850012,"title":"v1.0","state":"open","description":"","due_on":null,"open_issues":3,"closed_issues":1,"created_at":"..."}]`
+（Issue #684：`state` 字段归一化为 `open`/`closed`，上游 `active`/`opened` 映射为 `open`——与过滤合法值口径一致）
+（Issue #1005：上游不返回 `id` 时，从 `url` 尾部补出真实 `id`（`…/milestones/3` → `id=3`）；
+`number` 保留用于兼容。`issues update --milestone_id` 优先取 `id`、兼容 `number`。）
+
+**错误**：401 / 403 / 404。
+
+### POST /api/git-repo/{owner}/{repo}/milestones
+
+**入参 Body（JSON）**：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `title` | string | ✅ | 里程碑标题 |
+| `description` | string | 否 | 描述（空值不透传） |
+| `due_on` | string | GitCode/Gitee ✅ / GitHub 否 | 截止日期：`YYYY-MM-DD` 或 ISO8601 日期时间（GitCode 取输入串日期部分归一，不做时区换算；GitHub 保留日期时间原样）；非法格式本地 400 |
+
+> **due_on 格式与必填（Issue #2996）**：GitCode/Gitee 上游强制 due_on（空值 400 `due_on must not be empty`），代理层入口以可读 400 拦截；
+> 非空值先做 ISO8601 + 日历日期校验（`2026/11/30`、`2026-02-30`、`2026-11-30T99:99:99Z` 等本地 400），
+> GitCode 侧归一为 `YYYY-MM-DD`（ISO 时间戳上游 400），GitHub 纯日期补 `T00:00:00Z`。
+
+**返回（200/201）**：创建后的里程碑对象（含 `number`，可挂接 `issues update --milestone_id`）；写后读回确认 `due_on` 已落库并回显落库值
+（读回校验仅 GitCode/GitHub 实证启用；Gitee 未实证不声明，保留写入响应）。
+**错误**：400（缺 title / due_on 格式非法等本地校验）/ 422（title 缺失的契约校验；写后回读 due_on 未落库——上游静默忽略）/ 502（回读上游不可用，写可能已成功，结果未知）/ 401 / 403 / 409（标题重复）。
+provider 差异（Issue #2996 修订 #632「GitHub/GitCode 字段一致」的表述）：`due_on` 的必填约束与格式归一按 provider 能力开关执行——GitCode 取输入串日期部分归一（不做时区换算），GitHub 保留日期时间原样且可省略，Gitee 未实证不声明；其余字段三平台一致透传。
+
+### PATCH /api/git-repo/{owner}/{repo}/milestones/{number}
+
+**入参 Body（JSON）**：全字段可选，**可只传变动字段**（空值不透传，不影响其他字段）：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `title` | string | 里程碑标题（GitCode 缺失时服务端先读回自动回填；Gitee 未实证不补齐） |
+| `description` | string | 描述 |
+| `due_on` | string | 截止日期：`YYYY-MM-DD` 或 ISO8601 日期时间（取输入串日期部分归一，不做时区换算；GitCode 缺失时读回自动回填） |
+| `state` | string | `open`/`closed` |
+
+> **部分更新（Issue #2996）**：GitCode 上游 PATCH 必填 `title` + `due_on`（实弹证据：仅传 due_on 返回 400 `title must not be empty`），
+> 代理层在缺失字段时先读回当前里程碑自动回填，仅传 `due_on`（或任意字段子集）不再触发上述 400；
+> 当前里程碑本身无 due_on 时无法回填，返回可读 400 要求显式提供。
+> Gitee 侧同款约束未实证，provider 不声明 → 缺失字段保持原样透传（不回填、不读回校验）。
+
+**返回（200）**：更新后的里程碑对象（`state` 归一化为 `open`/`closed`，上游 `active` 映射为 `open`；写后读回确认并回显 `due_on`——GitCode/GitHub 实证启用）。
+**错误**：400（due_on 格式非法 / 无法回填必填字段）/ 422（写后回读 due_on 未落库——上游静默忽略）/ 502（回读上游不可用，写可能已成功，结果未知）/ 401 / 403 / 404。
+
+---

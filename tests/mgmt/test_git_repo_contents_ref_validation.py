@@ -66,7 +66,9 @@ def test_contents_invalid_ref_404(monkeypatch, _client, path):
     calls = _install(monkeypatch, refs_ok=("main",))
     r = _client.get(f"/api/git-repo/{OWNER}/{REPO}{path}?ref=1822")
     assert r.status_code == 404
-    assert r.json()["detail"] == {"code": 404, "message": "ref not found: 1822"}
+    _d = r.json()["detail"]
+    assert _d["code"] == 404 and "ref not found: 1822" in _d["message"]
+    assert _d.get("ref") == "1822"  # #2253 包络回带入参
     assert any("/commits" in u and "sha=1822" in u for u in calls), "必须先校验 ref 存在性"
     assert not any("/contents" in u for u in calls), "非法 ref 不应继续取内容"
 

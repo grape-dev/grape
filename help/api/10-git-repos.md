@@ -554,3 +554,42 @@ approval_reviewers_required_passed`；仅当
   # {"unlinked": true, "pr_number": 7, "issue_number": 5, "remaining_issue_nums": [...]}
   ```
   关联不存在时返回 `unlinked=false`（幂等 no-op）；GitHub 通道无原生 PR↔Issue 关联存储，恒为 no-op。
+
+
+## 6. 里程碑
+
+### GET /api/git-repo/{owner}/{repo}/milestones?state=all
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo milestones --owner {owner} --repo {repo} --state all`（operation_id=`gitrepo_milestones`）。
+
+**Query**：`state`（open/closed/all，技能用 all）
+
+**返回（200）**：里程碑数组 `[{"id":3,"number":850012,"title":"v1.0","state":"open","description":"","due_on":null,"open_issues":3,"closed_issues":1,"created_at":"..."}]`
+
+> Issue #1005：上游里程碑对象通常只有 `number`（如 `850012`），真实 `id` 体现在 `url` 尾部
+> （`…/milestones/3` → `id=3`）。本端点（以及 milestones create/update）统一补出非空 `id`；
+> `issues update --milestone_id` **优先取 `id`，同时兼容 `number`**。
+
+**错误**：401 / 403 / 404。
+
+### POST /api/git-repo/{owner}/{repo}/milestones
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo milestones create --owner {owner} --repo {repo} --json '{"title":"v1.0","due_on":"2026-11-30"}'`。
+
+**入参**：`title`（必填）、`description`（可选）、`due_on`（GitCode/Gitee 必填；GitHub 可选）。
+`due_on` 仅支持 `YYYY-MM-DD` 或 ISO8601 日期时间（GitCode 取输入串的日期部分归一，不做时区换算；GitHub 保留日期时间原样）；`2026/11/30` 等非 ISO 格式本地 400。
+
+**返回（200/201）**：创建后的里程碑对象；写后读回确认 `due_on` 已落库并回显（读回校验仅 GitCode/GitHub 实证启用；Gitee 未实证不声明）。
+**错误**：400（缺 title / due_on 缺失或格式非法）/ 422（写后回读 due_on 未落库，上游静默忽略）/ 502（回读上游不可用，写可能已成功）/ 401 / 403 / 409。
+
+### PATCH /api/git-repo/{owner}/{repo}/milestones/{number}
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo milestones update --owner {owner} --repo {repo} --number {n} --json '{"due_on":"2026-11-30"}'`。
+
+**入参**：`title`/`description`/`due_on`/`state` 均可选，**可只传变动字段**。GitCode 上游 PATCH 必填 `title`+`due_on`（实弹证据），
+缺失时服务端先读回当前里程碑自动回填（当前无 due_on 则 400 要求显式提供）；Gitee 未实证同款约束，缺失字段保持原样透传（不回填）。
+
+**返回（200）**：更新后的里程碑对象（写后读回确认并回显 `due_on`；读回校验 GitCode/GitHub 实证启用）。
+**错误**：400（due_on 格式非法 / 无法回填必填字段）/ 422（回读 due_on 未落库）/ 502（回读上游不可用，写可能已成功）/ 401 / 403 / 404。
+
+---
