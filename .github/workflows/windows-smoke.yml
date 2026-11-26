@@ -502,20 +502,26 @@ jobs:
             tests/mgmt/test_issue3740_bot_cred_backfill.py \
             tests/kernel/test_issue_3897_repobot_fallback_log.py -v
 
-      - name: Gateway release-window 502 hardening tests (issue #3847)
+      - name: Gateway release-window 502 hardening tests (issues #3847, #4181)
         # Issue #3847 QA 审查修复（Required）：本用例此前未接入 linux-backend 门禁
         # （先例 #1613/#2133/#2245/#3167/#3490/#3699/#3758/#3771）。
         # 用例覆盖 compose include 挂载、upstream peer 数量、每个反代 location 的
         # Connection 重设、deploy-drain.sh 的 fail-closed 与失败率门禁失败语义；
         # 其中 keepalive 复用 / Upgrade 映射 / 502 重试是**真实 nginx 行为断言**，
         # 缺 nginx 时这些用例会 skip（门禁等于失效），故此处显式安装 nginx。
+        # Issue #4181 QA 复审（工作流审查·可靠交付 Required）：网关防护契约
+        # （map 规则、444 直拦、per-IP 限流、fail2ban 模板、alloy 计数与告警）
+        # 此前未接入任何 CI job，四份模板一致性只能靠人工 pytest；与本 step
+        # 同装 nginx，live 用例（444 只落 scanner.log、429 触发、业务路径透传）
+        # 在此可真实执行，文本契约用例跨平台恒绿。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends nginx
           nginx -v
-          python -m pytest tests/contracts/test_issue_3847_gateway_graceful.py -v
+          python -m pytest tests/contracts/test_issue_3847_gateway_graceful.py \
+            tests/contracts/test_issue_4181_gateway_protection.py -v
 
       - name: Branch guard runtime resolution tests (issue #3579)
         # Issue #3579 QA 复审（工作流审查·变更验证 Required）：pre-push 守卫钩子的
