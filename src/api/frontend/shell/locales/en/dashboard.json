@@ -303,7 +303,11 @@
     "stage_done": "done",
     "load_recommend_failed": "Failed to load recommendation config: ",
     "recommend_saved": "Recommendation rules saved",
-    "pick_repo_first": "Select a repository first"
+    "pick_repo_first": "Select a repository first",
+    "skill_user_risk": "Personal skills are individual assets: the scene is shared across the whole repo, so other members trigger this skill too; if the skill is disabled or deleted, scene dispatch will fail. For long-term sharing, use a repo-level skill.",
+    "skill_user_badge": "Personal · {owner}",
+    "skill_user_confirm_title": "Bind personal skill",
+    "skill_user_confirm_hint": "\"{name}\" is a personal skill owned by {owner}. Once saved, the whole repo shares this scene and other members will trigger it too; if the skill is disabled or deleted, dispatch will fail. Bind it anyway?"
   },
   "retry": "Retry",
   "engine_health_error": "Engine health query failed, please retry later",
