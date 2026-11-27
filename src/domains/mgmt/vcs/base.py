@@ -609,6 +609,10 @@ def _require_card(provider: str):
 
     try:
         card = _vcs_cards.get_platform_card(provider)
+    except PortNotBound:
+        # 端口本身未绑定：语义已是「本进程没有装配层」，直接透传，不再包一层
+        # 并写成「端口可能已绑定」，避免主场景文案误导。
+        raise
     except Exception as exc:  # noqa: BLE001 - 归因后仍以 PortNotBound 语义上抛
         try:
             from src.kernel.assembly_selfcheck import attribution_for_exception
