@@ -520,3 +520,11 @@ jobs:
         # 该指令与建单类技能（如用户反馈分流）冲突，会让 agent 只读收尾。
         run: |
           python -m pytest -q tests/runtime/test_autopilot_prompt_no_vcs_write_ban.py
+      - name: Agent status card scene derivation regression (issue #4707)
+        # Issue #4707：卡片节点集合必须按本 Issue 实际场景 nodes 派生（4 节点场景不得多画 SRE），
+        # 且 pipeline.data 刷新不得清空（视图/入口闪断）。后端派生口径（含 id/tag 双匹配、
+        # 去重留痕排除、takeover 别名、done 阶段 skipped）与前端卡片接线/兜底缺一不可——
+        # 两条套件此前只跑在本地，不登记则「4 节点多画 SRE」可静默回归。
+        run: |
+          node tests/js/test_issue_4707_agent_status_card.js
+          python -m pytest -q tests/runtime/test_issue_4707_agent_statuses_scene.py
