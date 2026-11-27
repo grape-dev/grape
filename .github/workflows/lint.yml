@@ -416,6 +416,13 @@ jobs:
                             tests/runtime/test_webhook_inbox_lifecycle.py \
                             tests/kernel/test_issue_4458_db_lock_bg.py
 
+      - name: Read cursor off-lock regression (PR #2472)
+        # 读路径回落/复用语义只在「配置分支 + 并发/断连」上有差异，基线失败集合比对
+        # 发现不了；七个用例覆盖单库回落、库名不一致回落、跨域直连、连接复用、
+        # 探活失败重建与 db_lock_held 判据。
+        run: |
+          python -m pytest -q tests/kernel/test_read_cursor_off_lock.py
+
       - name: Webhook reject observability regression (issue #3906)
         # PR #2168 复审 Required：14 例新增测试此前只在本地跑过，未接入任何 CI 白名单，
         # 合入后 hook id 优先级 / 指纹脱敏（#860/#3897 红线）/ reason 枚举（卡 webhook_verify
