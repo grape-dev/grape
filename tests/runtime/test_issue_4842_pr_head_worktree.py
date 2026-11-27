@@ -157,7 +157,9 @@ def test_readonly_gitdir_degrades_with_alternative(src_repo, monkeypatch):
     assert res["aligned"] is False
     assert res["reason"] == "readonly_unrefreshable"
     assert res["head_check"] == "degraded_readonly"
-    assert "git show" in res["alternative"]
+    # R2：对象不在本地（fetch 被只读阻断），git show 必然失败 → 必须给 VCS API 替代
+    assert res["alternative_kind"] == "object_missing_api_ref"
+    assert "VCS API" in res["alternative"] and "ref=" in res["alternative"]
     assert _head(wt) == init_sha
 
 
@@ -214,3 +216,104 @@ def test_materialized_platform_files_do_not_block_head_alignment(src_repo):
     new_sha = _commit(src_repo, "d.txt", "v4\n")
     repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=new_sha, delivery_ref="main")
     assert _head(wt) == new_sha
+
+
+# ---------------------------------------------------------------- 复审 R1/R2/R3
+
+
+def test_ensure_delivery_commit_forwards_repo_key_to_fetch(monkeypatch, tmp_path):
+    """R1：head sha fetch 必须透传 repo_key（gitlab/gitee/自建 CA 的 scheme/CA 同源）。"""
+    calls = []
+
+    def _fake_retry(args, **kwargs):
+        calls.append((args, kwargs))
+        class _R:
+            returncode = 1
+            stderr = "network down"
+            stdout = ""
+        return _R()
+
+    monkeypatch.setattr(repogit, "_run_git_retry", _fake_retry)
+    monkeypatch.setattr(repogit, "_delivery_commit_present", lambda *a, **k: False)
+    monkeypatch.setattr(repogit, "readonly_errno_reason", lambda *a, **k: "")
+    res = repogit.ensure_delivery_commit(
+        str(tmp_path), "a" * 40, ref="feat/x", pr_number="9", token="t",
+        repo_key="gitlab:owner/repo")
+    assert res["ok"] is False
+    assert calls and all(c[1].get("repo_key") == "gitlab:owner/repo" for c in calls)
+
+
+def test_readonly_degrade_picks_alternative_by_object_presence(src_repo):
+    """R2：对象已在本地 → git show；对象缺失 → VCS API ref=sha。"""
+    init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
+    base = str(src_repo)
+    present = repogit._readonly_degrade(base, init_sha)
+    assert present["alternative_kind"] == "object_present_checkout_blocked"
+    assert "git show" in present["alternative"]
+    missing = repogit._readonly_degrade(base, "9" * 40)
+    assert missing["alternative_kind"] == "object_missing_api_ref"
+    assert "VCS API" in missing["alternative"]
+
+
+def test_read_file_at_ref_via_api_uses_get_file_ref(monkeypatch):
+    """R2：对象缺失时的替代读取走 contents API（get_file ref=<sha>）。"""
+    from src.domains.runtime.vcs import api_client
+
+    seen = {}
+
+    class _Client:
+        def get_file(self, path, ref=""):
+            seen["path"], seen["ref"] = path, ref
+            return {"content": "hello\n", "endpoint": "contents"}
+
+    monkeypatch.setattr(api_client, "create_client", lambda repo_key, token="": _Client())
+    out = repogit.read_file_at_ref_via_api(RK, "b" * 40, "a.txt")
+    assert out == "hello\n"
+    assert seen == {"path": "a.txt", "ref": "b" * 40}
+
+
+def test_linked_repo_strict_delivery_disabled_skips_pr_api(src_repo, monkeypatch):
+    """R3：关联仓（strict_delivery=False）不得继承主仓 pr_number 去 pulls get。"""
+    init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
+    wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
+    base = repogit.repo_base_dir(RK)
+    calls = []
+    monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
+                        lambda *a, **k: calls.append((a, k)) or {"sha": "", "ref": "",
+                                                                 "reason": "404"})
+    res = repogit._align_inspector_delivery(
+        wt, base, ISSUE, "", delivery_info={}, token="", pr_number="11769",
+        repo_key=RK, strict_delivery=False)
+    assert calls == []
+    assert res.get("reason") in ("no_delivery_sha", "")
+
+
+def test_pr_head_query_jitter_degrades_not_fails(src_repo, monkeypatch):
+    """J7：get_pr 网络抖动（pr_query_failed）不等同 head 不一致，降级不硬失败。"""
+    init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
+    wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
+    base = repogit.repo_base_dir(RK)
+    monkeypatch.setattr(repogit, "resolve_pr_head_from_api", lambda *a, **k: {
+        "sha": "", "ref": "", "reason": "pr_query_failed: timeout"})
+    res = repogit._align_inspector_delivery(
+        wt, base, ISSUE, "", delivery_info={}, token="", pr_number="11769",
+        repo_key=RK)
+    assert res.get("reason") in ("no_delivery_sha", "")
+
+
+def test_linked_repo_worktrees_disable_strict_delivery(monkeypatch):
+    """R3：关联仓 worktree 不得继承主仓 pr_number 做 strict 锚定。"""
+    seen = {}
+
+    def _fake_ensure(rk, ag, num, **kwargs):
+        seen.update(kwargs)
+        return f"wt-{rk}"
+
+    monkeypatch.setattr(repogit, "ensure_issue_worktree", _fake_ensure)
+    monkeypatch.setattr(repogit, "_linked_repo_token", lambda rk, env: "tok")
+    wts = repogit.ensure_linked_repo_worktrees(
+        [{"repo_key": "gitcode:owner/linked", "branch": "main"}],
+        "qa", ISSUE, token="", pr_number="2459")
+    assert wts and wts[0]["worktree_dir"] == "wt-gitcode:owner/linked"
+    assert seen.get("strict_delivery") is False
+    assert seen.get("pr_number") == "2459"
