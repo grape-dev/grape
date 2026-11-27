@@ -2011,6 +2011,9 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 '{body.name}' 已存在"})
         raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
 
+    # 架构守护 C3（第2轮）：市场模板是全仓共享配置，显式个人技能绑定同样必须留审计痕。
+    _audit_scene_user_skill_bindings(body.nodes, repo_key, f"market:{market_id}", user)
+
     # 图标文件落定：临时 key → 正式 key
     if body.file_id:
         final_icon, final_obs_key = _finalize_scene_icon(body.file_id, market_id, body.obs_icon_key, user)
@@ -2078,6 +2081,9 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
         # Issue #3789：保存时解析并固化节点 skill_id（场景标识用 market:{id}，便于排障定位）
         _persist_scene_skill_ids(body.nodes, scene.get("repo_key", ""),
                                  f"market:{market_id}")
+        # 架构守护 C3（第2轮）：市场模板保存写入个人技能绑定同样落审计（与仓库级两入口同口径）。
+        _audit_scene_user_skill_bindings(body.nodes, scene.get("repo_key", ""),
+                                         f"market:{market_id}", user)
 
     # Issue #3914 E：存名必存 id（沿用市场行自身 repo_key / scope；update 无 repo 入参）
     from src.api.pipeline_config import fill_scene_nodes_skill_id as _fill_scene_skill_ids_u
@@ -2885,7 +2891,8 @@ def _upgrade_scene_nodes_uid(nodes: list):
 
 
 @router.post("", operation_id="scenes_create", summary="Create scene", description="Creates a custom scene (associated only with the repo, no user-level).")
-def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_session_token), repo: str = ""):
+def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_session_token), repo: str = "",
+                 request: Request = None):
     """创建自定义场景（方案 B：场景只与仓库关联，无 user 级）"""
     from src.api.pipeline_config import create_custom_scene
     from src.kernel.repo_key import to_repo_key
@@ -2925,7 +2932,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
     scene_id = body.scene_id or str(uuid.uuid4())
     # Issue #3789：解析并固化节点 skill_id（派发以 id 为权威，消除名字降级告警）
     _persist_scene_skill_ids(nodes_json, repo_key, scene_id)
-    _audit_scene_user_skill_bindings(nodes_json, repo_key, scene_id, user)
+    _audit_scene_user_skill_bindings(nodes_json, repo_key, scene_id, user, request)
 
     # PR 订阅开启时校验：QA 节点必须启用且有 skill
     if body.pr_subscription_enabled:
@@ -3323,7 +3330,8 @@ def _sanitize_scene_engine_ids(nodes: list) -> list:
 
 
 @router.put("/{scene_id}", operation_id="scenes_update", summary="Update scene", description="Updates a scene (repo/user scope directly; official immutable).")
-def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(require_no_session_token), repo: str = ""):
+def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(require_no_session_token),
+                 repo: str = "", request: Request = None):
     """更新场景（repo/user scope 直接更新，official 不可修改）"""
     from src.api.pipeline_config import update_custom_scene, _query_scene_by_id
     from src.kernel.repo_key import to_repo_key
@@ -3402,7 +3410,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         _validate_scene_skill_scope(_update_nodes, repo_key)
         # Issue #3789：保存时解析并固化 skill_id（派发以 id 为权威）
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id)
-        _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user)
+        _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user, request)
     update_custom_scene(
         scene_id=scene_id, repo_key=repo_key, nodes=_update_nodes,
         name=body.name, description=body.description, icon=body.icon,

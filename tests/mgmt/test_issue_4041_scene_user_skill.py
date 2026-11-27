@@ -284,6 +284,113 @@ class TestSceneSkillUserBindingAudit:
                 db.commit()
             _rm_skill(s)
 
+    def _audit_rows(self, scene_id):
+        with db_lock:
+            return db.cursor().execute(
+                "SELECT ip, detail FROM audit_logs "
+                "WHERE event_type='scene_skill_user_binding' AND detail LIKE ?",
+                (f"%{scene_id}%",)).fetchall()
+
+    def _clear_audit(self):
+        with db_lock:
+            db.cursor().execute(
+                "DELETE FROM audit_logs WHERE event_type='scene_skill_user_binding'")
+            db.commit()
+
+    def test_audit_ip_populated_when_request_given(self):
+        """架构守护 C3（第2轮）：带 request 的仓库级写入审计 ip 非空。"""
+        from src.domains.mgmt.routes.scenes import _audit_scene_user_skill_bindings
+        repo = _repo_key()
+        s = f"uskaip_{_unique()}"
+        scene_id = f"scaip_{_unique()}"
+
+        class _Client:
+            host = "10.1.2.3"
+
+        class _Req:
+            client = _Client()
+
+        try:
+            sid = _mk_skill("user", "42", s)
+            nodes = [{"id": "issue", "tag": "issue", "skill": s,
+                      "skill_id": sid, "enabled": True}]
+            _audit_scene_user_skill_bindings(
+                nodes, repo, scene_id, {"id": 7, "username": "tester7"}, _Req())
+            rows = self._audit_rows(scene_id)
+            assert len(rows) == 1, "显式 user 绑定必须写审计行"
+            assert (rows[0][0] or "").strip(), (
+                "带 request 的仓库级写入审计 ip 必须非空（QA C3 第二轮）")
+        finally:
+            self._clear_audit()
+            _rm_skill(s)
+
+    def test_market_create_user_binding_writes_audit(self):
+        """架构守护 C3（第2轮）：市场模板保存显式 user 绑定必须留审计痕。"""
+        from src.domains.mgmt.routes.scenes import (create_market_scene,
+                                                    CreateMarketSceneRequest)
+        owner, repo = f"o4041a{_unique()}", f"r4041a{_unique()}"
+        s = f"uskamkt_{_unique()}"
+        market_id = None
+        try:
+            sid = _mk_skill("user", "42", s)
+            body = CreateMarketSceneRequest(
+                name=f"m-audit-{_unique()}",
+                nodes=[{"id": "issue", "tag": "issue", "skill": s,
+                        "skill_id": sid, "enabled": True}])
+            resp = create_market_scene(
+                body, user={"username": "me", "id": 7}, repo=f"{owner}/{repo}")
+            market_id = resp["id"]
+            rows = self._audit_rows(f"market:{market_id}")
+            assert len(rows) == 1, (
+                "市场模板显式 user 绑定必须写 scene_skill_user_binding 审计行（QA C3 第二轮）")
+            detail = json.loads(rows[0][1])
+            assert detail.get("skill_id") == sid
+            assert "owner" in detail and "node_tag" in detail
+            assert detail.get("operator") == "me"
+        finally:
+            self._clear_audit()
+            if market_id:
+                with db_lock:
+                    db.cursor().execute(
+                        "DELETE FROM scene_market WHERE id=?", (market_id,))
+                    db.commit()
+            _rm_skill(s)
+
+    def test_market_update_user_binding_writes_audit(self):
+        """架构守护 C3（第2轮）：市场模板更新显式 user 绑定同样必须留审计痕。"""
+        from src.domains.mgmt.routes.scenes import (update_market_scene,
+                                                     UpdateMarketSceneRequest)
+        from src.domains.mgmt.user.db import create_scene_market
+        repo = _repo_key()
+        s = f"uskamktu_{_unique()}"
+        market_id = None
+        try:
+            market_id = create_scene_market(
+                name=f"m-audit-u-{_unique()}", display_name="t", description="d",
+                scope="repo", repo_key=repo, source_user_id=7,
+                nodes_json=json.dumps(
+                    [{"id": "issue", "tag": "issue", "skill": "issue-cli",
+                      "enabled": True}], ensure_ascii=False))
+            sid = _mk_skill("user", "42", s)
+            body = UpdateMarketSceneRequest(
+                nodes=[{"id": "issue", "tag": "issue", "skill": s,
+                        "skill_id": sid, "enabled": True}])
+            update_market_scene(
+                market_id, body, user={"username": "me", "id": 7})
+            rows = self._audit_rows(f"market:{market_id}")
+            assert len(rows) == 1, (
+                "市场模板更新显式 user 绑定必须写 scene_skill_user_binding 审计行")
+            detail = json.loads(rows[0][1])
+            assert detail.get("skill_id") == sid
+        finally:
+            self._clear_audit()
+            if market_id:
+                with db_lock:
+                    db.cursor().execute(
+                        "DELETE FROM scene_market WHERE id=?", (market_id,))
+                    db.commit()
+            _rm_skill(s)
+
 
 class TestExplicitBindingSurvivesMigrationReplay:
     """C4 复核：#4041 显式绑定 + 迁移 202611260018 重放共存（未盖章库/恢复库场景）。"""

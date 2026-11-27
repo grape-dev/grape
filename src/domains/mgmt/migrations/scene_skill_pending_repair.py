@@ -4,11 +4,16 @@
 ``skill_id``；#3789 的 202611240002 把这类 id 清掉但未留下「待重选」信号。
 本迁移在 202611240002 之后收口（幂等，可重复执行）：
 
-1. 节点 ``skill_id`` 指向 user 档：同名存在 repo/official → 改写为该档并清
-   ``skill_pending``；否则清 ``skill_id`` 并置 ``skill_pending=原名``；
+1. 节点 ``skill_id`` 指向 user 档（按名遗留）：同名存在 repo/official → 改写为
+   该档并清 ``skill_pending``；否则清 ``skill_id`` 并置 ``skill_pending=原名``。
+   **#4041 口径例外**：显式有效绑定（``allow_user=True`` 判定，scene 行保留
+   ``user_kept`` 标记）不改写、不清除——合法显式个人绑定必须原样存活；
 2. 节点无 ``skill_id`` 且仅同名 user 档存在（202611240002 已清 id 的历史行）→
    补置 ``skill_pending=原名``；
 3. 已收敛到 repo/official 的节点清掉过期 ``skill_pending``。
+
+post_check（``verify_scene_skill_pending``）只做 user 档引用计数**告警**，
+不阻断启动（#4041：恢复库/导入 dump 场景合法显式绑定在位是正常状态）。
 
 只改 ``nodes_json``，不删行；连续跑两次结果一致。
 ``degraded`` 说明：``scene_market`` 的 user 行（repo_key 为空）允许引用本人技能，
