@@ -150,6 +150,19 @@ class _FolderTrustLock:
         return False
 
 
+def _prewrite_folder_trust(data_dir: str, cwd: str) -> None:
+    """把 cwd 幂等并入指定数据目录的 trustedFolders（prepare_env / 探活共用）。
+
+    _FolderTrustLock 串行化读改写（F4 跨平台锁）；write_trust_settings 保留
+    enabled 标志（精确放行，而非全局关信任）。
+    """
+    from src.domains.runtime.engine.codearts import write_trust_settings
+    os.makedirs(data_dir, exist_ok=True)
+    lock_path = os.path.join(data_dir, ".folder-trust.lock")
+    with _FolderTrustLock(lock_path):
+        write_trust_settings(data_dir, [cwd])
+
+
 def _custom_provider_keys() -> str:
     """从 codearts_cli.json 的 provider 键派生 CUSTOM_PROVIDER_KEYS（§2 闸门）。
 
@@ -210,6 +223,15 @@ def _probe_codearts_acp(cli_path: str) -> dict:
     到 session/new 为止 = ACP 通道活 + AK/SK 存在性门已过（dummy 可过）。
     不发 session/prompt——模型调用会打真实网关（dummy AK 下 503 IAM unavailable
     是华为侧正常回包，不是本引擎不健康，§10.2 实测），探活只判通道不判模型。
+
+    folder-trust 预写（hellob_11271431 事故根因）：探活曾用 worker cwd
+    （如 /opt/grape）裸起进程——folderTrust.enabled 且 cwd 不在
+    trustedFolders 时 CLI 读完 AK/SK 即 fatal exit 1，request() 死等满
+    30s 把真因掩盖成超时。探活与执行（prepare_env）不同：不该动宿主真实
+    数据目录，也不依赖「探活 cwd 恰好被信任」——用专用探针数据目录
+    （KERNEL_DATA_DIR 重定向到 <data_dir>-probe，同 ndjson probe_env 的
+    cli-data-probe 思路）并在其中把探活 cwd 写进 trustedFolders。预写失败
+    降级继续（探活会走到 folder-trust 闸门，由 EOF 快速失败带出真因）。
     """
     import time as _time
 
@@ -218,6 +240,12 @@ def _probe_codearts_acp(cli_path: str) -> dict:
     env = dict(os.environ)
     env.setdefault("CODEARTS_CLI_AK", "dummy")
     env.setdefault("CODEARTS_CLI_SK", "dummy")
+    try:
+        _probe_dir = _acp_data_dir(env) + "-probe"
+        _prewrite_folder_trust(_probe_dir, os.getcwd())
+        env["KERNEL_DATA_DIR"] = _probe_dir
+    except Exception as e:  # noqa: BLE001 - 信任预写失败不阻断探活，留痕即可
+        log.warning(f"codearts-acp probe folder-trust prewrite failed: {e}")
     _kw: dict = {}
     if hasattr(os, "getpgid"):
         _kw["start_new_session"] = True
@@ -243,11 +271,19 @@ def _probe_codearts_acp(cli_path: str) -> dict:
 
         def _reader():
             assert proc.stdout is not None
-            for raw in proc.stdout:
-                try:
-                    client.handle_line(raw.decode("utf-8", "replace").strip())
-                except Exception:
-                    pass
+            try:
+                for raw in proc.stdout:
+                    try:
+                        client.handle_line(raw.decode("utf-8", "replace").strip())
+                    except Exception:
+                        pass
+            finally:
+                # 子进程秒退（管道 EOF）不再让 request() 死等满 30s：
+                # 立即 fail 所有 pending，错误带出退出码（顺带修）。
+                _exit = proc.poll()
+                client.notify_eof(
+                    f"agent exited early (exit={_exit})"
+                    if _exit is not None else "agent stdout closed (EOF)")
 
         threading.Thread(target=_reader, daemon=True).start()
 
@@ -262,8 +298,9 @@ def _probe_codearts_acp(cli_path: str) -> dict:
             if "CODEARTS_CLI_AK" in "\n".join(err_out) or "认证失败" in "\n".join(err_out):
                 return {"status": "fail", "latency": round(_time.time() - start, 1),
                         "error": "ACP auth gate: CODEARTS_CLI_AK/SK not set"}
+            _why = " | ".join(x for x in (err, _tail) if x)
             return {"status": "fail", "latency": round(_time.time() - start, 1),
-                    "error": f"initialize no response ({_tail or err})"}
+                    "error": f"initialize no response ({_why})"}
 
         sess, err = client.request("session/new",
                                   {"cwd": os.getcwd(), "mcpServers": []},
@@ -414,12 +451,7 @@ class CodeArtsACPBackend:
         「文件夹未被信任: <cwd>」exit 1 → worker 熔断循环）。
         """
         try:
-            from src.domains.runtime.engine.codearts import write_trust_settings
-            data_dir = _acp_data_dir(env)
-            os.makedirs(data_dir, exist_ok=True)
-            lock_path = os.path.join(data_dir, ".folder-trust.lock")
-            with _FolderTrustLock(lock_path):
-                write_trust_settings(data_dir, [cwd or os.getcwd()])
+            _prewrite_folder_trust(_acp_data_dir(env), cwd or os.getcwd())
         except Exception as e:  # noqa: BLE001 - 信任预写失败不阻断任务，留痕即可
             log.warning(f"codearts-acp prepare_env folder-trust failed: {e}")
         return None

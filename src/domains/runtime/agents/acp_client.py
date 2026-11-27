@@ -154,6 +154,10 @@ class _ACPSimpleClient:
         self._pending_errors: dict[int, str] = {}
         self._prompt_req_id: int = 0  # session/prompt 的 req_id（只有它才触发 prompt_done）
         self._lock = threading.Lock()
+        # stdin/stdout 模式的 EOF 快速失败（探活侧可观测性）：子进程秒退时
+        # reader 线程调 notify_eof，pending request 立刻带真实原因返回，
+        # 不再死等满超时把「秒退」掩盖成 timeout（hellob_11271431 事故）。
+        self._eof_error: str | None = None
         # issue #3819：任务实例作用域 toolCallId → 工具名缓存（tool_call 记忆、
         # tool_call_update 缺 title 时按 id 取名）；client 每次执行新建，实例
         # 销毁即清理，不跨任务串名。
@@ -252,6 +256,25 @@ class _ACPSimpleClient:
         with self._lock:
             self._pending[req_id] = event
 
+    def notify_eof(self, reason: str = "agent process exited (stdout EOF)") -> None:
+        """[stdin/stdout 模式] reader 线程遇 EOF/子进程退出时调用（机制单源）。
+
+        幂等：首个原因生效。立即 fail 所有 pending request（错误=reason），
+        并让后续 request() 在写出前后短路——子进程已死时不再死等超时。
+        transport 模式的断开由 start_reader 的 TransportClosed 分支自理，
+        不走本钩子。
+        """
+        with self._lock:
+            if self._eof_error is None:
+                self._eof_error = reason
+            for req_id, evt in list(self._pending.items()):
+                if req_id not in self._pending_errors:
+                    self._pending_errors[req_id] = reason
+                evt.set()
+
+    def is_eof(self) -> bool:
+        return self._eof_error is not None
+
     def close(self):
         """transport 模式：关闭 transport（PTY/fifo 清理由 transport.close() 负责）。"""
         try:
@@ -303,6 +326,13 @@ class _ACPSimpleClient:
             with self._lock:
                 del self._pending[req_id]
             return None, f"write {method}: {e}"
+
+        # EOF 快速失败：子进程已死（reader 线程已 notify_eof）→ 不死等超时，
+        # 立刻带真实原因返回（write 到死管道可能不抛错，靠这里兜住）。
+        if self._eof_error is not None:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            return None, self._eof_error
 
         if evt.wait(timeout=timeout):
             with self._lock:

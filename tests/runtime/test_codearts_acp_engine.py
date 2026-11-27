@@ -819,3 +819,138 @@ class TestGetEnvSchemaDriftGuard:
         monkeypatch.setenv("KERNEL_DATA_DIR", "/explicit")
         env = CodeArtsACPBackend().get_env()
         assert env["KERNEL_DATA_DIR"] == "/explicit"
+
+
+# ────────────────────────────────────────────────────────────────
+# ⑥ 探活 folder-trust 预写 + EOF 快速失败（hellob_11271431 事故整改）
+# ────────────────────────────────────────────────────────────────
+
+class TestProbeFolderTrustAndEofFastFail:
+    """worker cwd 未被信任导致探活秒退被掩盖成 30s 超时——治本+可观测性双守卫。"""
+
+    @staticmethod
+    def _fake_proc(stderr_lines=(), exit_code=1, already_dead=False):
+        """按 stdin 收到的 JSON-RPC 请求仿真回行的假 CLI。
+
+        already_dead=True 模拟秒退（stdout 直接 EOF、poll 即得退出码、不回行，
+        stderr 给遗言）；False 模拟长驻 CLI：initialize/session/new 各回一行，
+        之后阻塞到 kill。
+        """
+        import queue as _q
+        import threading as _th
+
+        _RESPONSES = {
+            "initialize": '{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}',
+            "session/new": '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_probe"}}',
+        }
+
+        class _Stdin:
+            def __init__(self, reqs):
+                self._reqs = reqs
+
+            def write(self, data):
+                for method in _RESPONSES:
+                    if f'"{method}"'.encode() in data:
+                        self._reqs.put(method)
+
+            def flush(self):
+                pass
+
+        class _P:
+            def __init__(self):
+                self._done = _th.Event()
+                self._reqs = _q.Queue()
+                if already_dead:
+                    self._done.set()
+                self.stdin = _Stdin(self._reqs)
+                self.stdout = self._stdout_iter()
+                self.stderr = [l.encode() for l in stderr_lines]
+                self._exit = exit_code
+
+            def _stdout_iter(self):
+                while not self._done.is_set():
+                    try:
+                        method = self._reqs.get(timeout=0.05)
+                    except _q.Empty:
+                        continue
+                    yield _RESPONSES[method].encode()
+
+            def poll(self):
+                return self._exit if self._done.is_set() else None
+
+            def kill(self):
+                self._done.set()
+
+            def wait(self, timeout=None):
+                return self._exit
+
+        return _P()
+
+    def test_probe_prewrites_trust_into_dedicated_probe_dir(self, monkeypatch, tmp_path):
+        """治本：探活重定向 KERNEL_DATA_DIR 到 <data_dir>-probe 并预写探活 cwd
+        信任；宿主真实数据目录不被写入。"""
+        import src.domains.runtime.agents.codearts_acp as mod
+        monkeypatch.delenv("KERNEL_DATA_DIR", raising=False)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+
+        captured = {}
+
+        def _popen(cmd, **kw):
+            captured["env"] = dict(kw["env"])
+            return self._fake_proc(exit_code=0)
+
+        monkeypatch.setattr(mod.subprocess, "Popen", _popen)
+        result = mod._probe_codearts_acp("/fake/codearts")
+        assert result["status"] == "ok"
+        probe_dir = captured["env"]["KERNEL_DATA_DIR"]
+        assert probe_dir == str(tmp_path / "opencode-probe")
+        import json as _json
+        cfg = _json.loads(open(os.path.join(probe_dir, "settings.json")).read())
+        assert os.getcwd() in cfg["security"]["trustedFolders"]
+        # 宿主真实数据目录不得被探活动到
+        assert not os.path.exists(str(tmp_path / "opencode"))
+
+    def test_probe_crash_fails_fast_with_exit_and_last_words(self, monkeypatch, tmp_path):
+        """可观测性：子进程秒退（EOF）不再死等 30s——latency 秒级、错误带
+        exit 码与 stderr 遗言（事故现场：文件夹未被信任 fatal）。"""
+        import time as _time
+        import src.domains.runtime.agents.codearts_acp as mod
+        monkeypatch.delenv("KERNEL_DATA_DIR", raising=False)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+
+        def _popen(cmd, **kw):
+            return self._fake_proc(
+                stderr_lines=["fatal Error 文件夹未被信任: /opt/grape\n"],
+                exit_code=1, already_dead=True)
+
+        monkeypatch.setattr(mod.subprocess, "Popen", _popen)
+        _t0 = _time.time()
+        result = mod._probe_codearts_acp("/fake/codearts")
+        assert result["status"] == "fail"
+        assert _time.time() - _t0 < 10          # 不再死等 _ACP_REQUEST_TIMEOUT
+        assert result["latency"] < 10
+        assert "exited early (exit=1)" in result["error"]
+        assert "文件夹未被信任" in result["error"]
+
+    def test_acp_client_notify_eof_fails_pending_and_short_circuits(self):
+        """_ACPSimpleClient.notify_eof：pending 立即 fail；EOF 后新 request
+        短路返回真实原因，不再吃满超时。"""
+        import time as _time
+        from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+        import io as _io
+
+        client = _ACPSimpleClient(stdin=_io.BytesIO(), stdout=None,
+                                   label="test-eof ")
+        evt = client.register_pending(99)
+        client.notify_eof("agent exited early (exit=1)")
+        assert evt.is_set()
+        assert client.is_eof()
+        t0 = _time.time()
+        result, err = client.request("initialize", {}, timeout=30)
+        assert result is None
+        assert err == "agent exited early (exit=1)"
+        assert _time.time() - t0 < 5            # 短路，不等 30s
+        # 幂等：首个原因生效
+        client.notify_eof("second reason")
+        _, err2 = client.request("initialize", {}, timeout=5)
+        assert err2 == "agent exited early (exit=1)"
