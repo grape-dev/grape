@@ -38,15 +38,34 @@ ISSUE = "5"
 
 
 def _clean():
+    from src.api.pipeline_config import invalidate_scene_cache
+    invalidate_scene_cache()
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
         c.execute("DELETE FROM event_skipped WHERE repo_key=?", (REPO_KEY,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (REPO_KEY,))
+        c.execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
+        c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (REPO_KEY,))
         c.execute(
             "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
             "VALUES (?,?,?,?)", (REPO_KEY, "owner", "repo", REPO))
         db.commit()
+
+
+def _bind_issue_scene(scene_id: str, nodes: list):
+    """Issue #4811 复审：落库真实场景节点，让端点走真实 _scene_node_check 分支。"""
+    from src.api.pipeline_config import invalidate_scene_cache
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, scene_id) "
+            "VALUES (0,'',?,?,?)", (REPO_KEY, ISSUE, scene_id))
+        c.execute(
+            "INSERT INTO devops_pipeline_scene (scene_id, name, repo_key, nodes_json, is_active) "
+            "VALUES (?,?,?,?,1)", (scene_id, scene_id, REPO_KEY, json.dumps(nodes)))
+        db.commit()
+    invalidate_scene_cache()
 
 
 @pytest.fixture()
@@ -173,6 +192,25 @@ class TestFailureEnvelope:
         assert data["details"]["fingerprint"]
         assert data["handoff_result"] == "failed"
         _assert_no_summary({k: v for k, v in data.items() if k != "message"})
+
+    def test_real_scene_node_check_returns_409(self, client):
+        """真实端点分支：Issue 绑定场景未配置目标节点 → 场景校验拦截 409。"""
+        _bind_issue_scene("scene-4811-empty", [])
+        r = client.post("/api/a2a", json=_body(agent="coding"))
+        assert r.status_code == 409, r.text
+        data = r.json()
+        assert data["code"] == 409
+        assert data["skipped"] == "not_in_scene"
+        assert data["reason_code"] == "agent_not_in_scene"
+        assert data["conflict_reason"] == "not_in_scene"
+        assert data["retryable"] is False
+        assert data["queue"] is False
+        assert data["details"]["agent"] == "coding"
+        assert data["details"]["conflict_reason"] == "not_in_scene"
+        assert data["details"]["valid_targets"] == []
+        assert data["handoff_result"] == "rejected"
+        assert data["message"]
+        _assert_no_summary(data)
 
 
 class TestStatusMultiDimension:

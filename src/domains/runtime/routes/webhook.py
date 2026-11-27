@@ -789,8 +789,10 @@ _A2A_CONFLICT_SKIPS = {
     "downstream_running", "active_dispatch", "duplicate_key",
     "duplicate_a2a", "duplicate_handoff",
     "target_scene_not_found", "target_scene_missing_node",
+    # 场景节点类子原因：即使调用点漏传 status_code 也默认 409，避免新分支回退 200。
+    "not_in_scene", "node_disabled", "skill_unresolvable",
 }
-"""Issue #4811：四类冲突/未解析子原因统一 HTTP 409（not_in_scene 分支单独显式 409）。"""
+"""Issue #4811：冲突/未解析子原因统一 HTTP 409（场景节点类即使调用点漏传也兜底 409）。"""
 
 
 def _repo_key_to_repository(repo_key: str) -> str:
@@ -4265,9 +4267,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     if not _dq_qseq:
                         log.error(f"A2A: downstream queue event store failed agent={agent_name} issue=#{issue_number}")
                         return _a2a_stamp_degraded(_a2a_event_store_failed_response(
-                _source_seq, agent=agent_name,
-                detail=({"issue_number": native_issue_number(issue_number)}
-                        if issue_number else {})), _a2a_degraded)
+                            _source_seq, agent=agent_name,
+                            detail=({"issue_number": native_issue_number(issue_number)}
+                                    if issue_number else {})), _a2a_degraded)
                     _advance_a2a_issue_stage(repo_key, issue_number, agent_name,
                                                  context=(context or "") if 'context' in dir() else "")
                     try:
@@ -4403,9 +4405,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 if not _qseq:
                     log.error(f"A2A: queue event store failed for agent={agent_name}, issue=#{issue_number}")
                     return _a2a_stamp_degraded(_a2a_event_store_failed_response(
-                _source_seq, agent=agent_name,
-                detail=({"issue_number": native_issue_number(issue_number)}
-                        if issue_number else {})), _a2a_degraded)
+                        _source_seq, agent=agent_name,
+                        detail=({"issue_number": native_issue_number(issue_number)}
+                                if issue_number else {})), _a2a_degraded)
                 # 审查修复①：覆盖「活跃判定 → 排队落库」竞态窗口——若前序在间隙内已终态，
                 # 终态钩子已在本次写入前执行完，排队行将无人派发；此处立即对账兜底。
                 try:
