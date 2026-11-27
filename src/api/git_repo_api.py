@@ -38,7 +38,50 @@ from src.domains.mgmt.idempotency import (MSG_IDEMPOTENCY_IN_FLIGHT,
                                            MSG_IDEMPOTENCY_KEY_CONFLICT,
                                            IdempotentAPIRoute)
 
-router = APIRouter(prefix="/api/git-repo", tags=["git-repo"], route_class=IdempotentAPIRoute)
+_TAKEOVER_ALLOWED_MUTATIONS = (
+    # 干活动作：建 PR / 评论。其余 mutating 一律默认拒绝。
+    ("POST", re.compile(r"/pulls$")),
+    ("POST", re.compile(r"/pulls/[^/]+/comments$")),
+    ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$")),
+    ("POST", re.compile(r"/issues/[^/]+/comments$")),
+    ("PATCH", re.compile(r"/issues/[^/]+/comments/[^/]+$")),
+)
+
+
+def _takeover_mutation_allowed(method: str, path: str) -> bool:
+    """tko_ 是否允许该 mutating 请求（纯函数，测试可直接锁策略）。"""
+    _m = str(method or "").upper()
+    if _m in ("GET", "HEAD", "OPTIONS"):
+        return True
+    _p = str(path or "")
+    return any(_m == m and pat.search(_p) for m, pat in _TAKEOVER_ALLOWED_MUTATIONS)
+
+
+def _deny_takeover_mutations(request: Request,
+                             user: dict = Depends(get_current_user_or_api_key)) -> None:
+    """tko_ 默认拒绝一切治理/管理写动作，只放行 allowlist。
+
+    架构评审 P0-2：`_repo_token` 只有同仓 + active 两道闸，tko_ 仍可 merge/close/
+    patch/delete/clean。这里在 router 级做「默认拒绝」，新增 mutating 路由自动被拒，
+    不依赖逐端点补丁。tk_/grape_/JWT 不受影响。
+    """
+    if str(user.get("auth_type") or "") != "takeover":
+        return
+    if _takeover_mutation_allowed(request.method, request.url.path):
+        return
+    log.warning(
+        "takeover_governance_denied method=%s path=%s session_key=%s",
+        request.method, request.url.path, user.get("session_key") or "")
+    raise HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": "takeover_governance_denied",
+        "message": ("接管 token 只能建 PR/建 issue/评论；"
+                    "merge、close、patch state、删评论、清 artifacts 需用户级凭据"),
+    })
+
+
+router = APIRouter(prefix="/api/git-repo", tags=["git-repo"], route_class=IdempotentAPIRoute,
+                   dependencies=[Depends(_deny_takeover_mutations)])
 
 
 def _write_idempotency_contract() -> dict:

@@ -1,0 +1,86 @@
+"""P0-2：tko_ 治理动作默认拒绝（架构评审 deny 表）。
+
+策略是「所有 mutating 默认 403，只 allowlist 建 PR/建 issue/评论」；本文件同时锁：
+1. 纯策略矩阵（防止后续新增 mutating 路由被漏放行）；
+2. 端点级 403（确认 router 依赖真的挂上了，而不是只测函数）。
+"""
+import os
+import sys
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+os.environ["DEVOPS_DB_PATH"] = os.path.join(ROOT, "data", "test_tko_governance_deny.db")
+os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
+
+import pytest
+from fastapi.testclient import TestClient
+
+import src.api.git_repo_api as gra
+from src.api.main import app
+from src.api.db_setup import init_database
+
+init_database()
+_client = TestClient(app)
+
+_TAKEOVER_USER = {
+    "id": "u-demo",
+    "username": "demo",
+    "auth_type": "takeover",
+    "session_key": "takeover:t-demo",
+    "repo_key": "gitcode:example-user/demo",
+    "agent_type": "coding",
+}
+
+
+@pytest.mark.parametrize("method,path", [
+    ("PUT", "/api/git-repo/example-user/demo/pulls/1/merge"),
+    ("PATCH", "/api/git-repo/example-user/demo/pulls/1"),
+    ("POST", "/api/git-repo/example-user/demo/issues/1/close"),
+    ("PATCH", "/api/git-repo/example-user/demo/issues/1"),
+    ("DELETE", "/api/git-repo/example-user/demo/issues/1/comments/1"),
+    ("DELETE", "/api/git-repo/example-user/demo/pulls/1/comments/1"),
+    ("POST", "/api/git-repo/example-user/demo/issues"),
+    ("POST", "/api/git-repo/example-user/demo/issues/1/artifacts/clean"),
+    ("DELETE", "/api/git-repo/example-user/demo/pulls/1/issues/1"),
+    ("POST", "/api/git-repo/example-user/demo/labels"),
+    ("PATCH", "/api/git-repo/example-user/demo/milestones/1"),
+])
+def test_takeover_governance_mutations_denied(method, path):
+    assert gra._takeover_mutation_allowed(method, path) is False
+
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/api/git-repo/example-user/demo/issues/1"),
+    ("GET", "/api/git-repo/example-user/demo/pulls/1/files"),
+    ("POST", "/api/git-repo/example-user/demo/pulls"),
+    ("POST", "/api/git-repo/example-user/demo/pulls/1/comments"),
+    ("PATCH", "/api/git-repo/example-user/demo/pulls/1/comments/1"),
+    ("POST", "/api/git-repo/example-user/demo/issues/1/comments"),
+    ("PATCH", "/api/git-repo/example-user/demo/issues/1/comments/1"),
+])
+def test_takeover_work_mutations_allowed(method, path):
+    assert gra._takeover_mutation_allowed(method, path) is True
+
+
+def test_takeover_merge_endpoint_returns_403():
+    app.dependency_overrides[gra.get_current_user_or_api_key] = lambda: dict(_TAKEOVER_USER)
+    app.dependency_overrides[gra._provider] = lambda: "gitcode"
+    try:
+        r = _client.put("/api/git-repo/example-user/demo/pulls/1/merge", json={"merge_method": "merge"})
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 403, r.text
+    detail = r.json().get("detail") or {}
+    assert detail.get("error_code") == "takeover_governance_denied"
+
+
+def test_non_takeover_is_not_blocked_by_governance_guard():
+    app.dependency_overrides[gra.get_current_user_or_api_key] = lambda: {
+        "id": "u-jwt", "auth_type": "jwt", "username": "demo"}
+    app.dependency_overrides[gra._provider] = lambda: "gitcode"
+    # 只验证 guard 不因 auth_type=jwt 拒绝；端点本身的凭据/上游错误不在本用例范围。
+    from starlette.requests import Request
+    req = Request({"type": "http", "method": "PUT",
+                   "path": "/api/git-repo/example-user/demo/pulls/1/merge",
+                   "headers": []})
+    gra._deny_takeover_mutations(req, {"auth_type": "jwt"})
+    app.dependency_overrides.clear()
