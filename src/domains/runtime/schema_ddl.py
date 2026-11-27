@@ -357,7 +357,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     completed_at      TEXT DEFAULT NULL,
     pending_since     TEXT DEFAULT NULL,     -- 进入 pending_self_report 的时刻（Issue #537：主控停机等 worker 自报的超时基准）
     created_at        TEXT DEFAULT (datetime('now')),
-    serial_wait_since TEXT DEFAULT NULL,     -- Issue #3635：同会话串行占槽的等待计时基线（专用列，不改写 created_at 的 FIFO/年龄语义）
+    serial_wait_since TEXT DEFAULT NULL,     -- Issue #3635：最近一次进入 queued 的 900s 硬窗口计时基线（占槽/回收/回炉/重派刷新，claim→running 清空；不改写 created_at 的 FIFO/年龄语义）
     no_session_redispatch_count INTEGER DEFAULT 0  -- Issue #3635：无会话自动重派专用计数（与通用 attempts 解耦）
 )
 """

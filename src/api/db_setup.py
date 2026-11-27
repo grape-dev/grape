@@ -13611,8 +13611,9 @@ register_migration(
 )
 
 # ===== Issue #3635：agent_tasks 串行等待 / 无会话重派专用列 =====
-# 串行占槽时不能改写 created_at（它同时驱动 FIFO ORDER BY 与任务年龄/审计），故新增
-# serial_wait_since 作为 900s 硬窗口的专用计时基线；无会话自动重派也不能复用通用
+# 串行占槽/进入 queued 时不能改写 created_at（它同时驱动 FIFO ORDER BY 与任务年龄/
+# 审计），故新增 serial_wait_since 作为 900s 硬窗口的专用计时基线——占槽、回收、回炉、
+# 重派进入 queued 时统一刷新，claim→running 时清空；无会话自动重派也不能复用通用
 # attempts（service.py dispatched/running 回收与 scheduler._do_requeue 都会 +1，会把
 # 重派误抑制），故新增 no_session_redispatch_count 专用计数。
 # 版本号 202611260015：基线已占 202611260001..014（014 = #4385 PR 审查 fan-out 去重

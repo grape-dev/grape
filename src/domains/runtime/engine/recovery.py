@@ -300,10 +300,15 @@ def _reconcile_task_bindings(c, runtime_id: int, now_iso: str) -> dict:
                 if created_ts is None or now_ts is None \
                         or now_ts - created_ts < RECOVERY_RELEASE_GRACE_SECONDS:
                     continue
+            # Issue #3635：回收回 queued 同步刷新 900s 硬窗口计时基线。
+            from src.domains.runtime.engine.service import _queued_baseline_set_fragment
+            _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
             c.execute(
                 "UPDATE agent_tasks SET status='queued', runtime_id=0, "
-                "errors=? WHERE id=? AND status='dispatched'",
-                (_append_error("", f" | released dangling binding by engine re-add at {now_iso}"), tid))
+                "errors=?"
+                f"{_qbs_sql} WHERE id=? AND status='dispatched'",
+                (_append_error("", f" | released dangling binding by engine re-add at {now_iso}"))
+                + _qbs_param + (tid,))
             if c.rowcount:
                 result["released"].append(tid)
     except Exception as e:

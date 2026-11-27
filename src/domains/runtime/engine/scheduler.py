@@ -2666,6 +2666,19 @@ def _scheduler_agent_task_columns() -> set:
             return set()
 
 
+def _queued_baseline_set_fragment() -> tuple[str, tuple]:
+    """Issue #3635：任务进入 queued 时刷新 900s 硬窗口计时基线（专用列）。
+
+    返回 ``(SQL 片段, 参数)``，片段插在 UPDATE 的 SET 末尾（WHERE 之前）。缺列时
+    （旧库/精简测试 schema）返回空片段，基线回落 created_at。回收/回炉/重派都必须
+    刷新，否则旧基线存活会让任务在下一轮 sweep 被立即误判死。
+    """
+    _cols = _scheduler_agent_task_columns()
+    if _cols and "serial_wait_since" not in _cols:
+        return "", ()
+    return ", serial_wait_since=?", (datetime.now(timezone.utc).isoformat(),)
+
+
 def _has_no_session_redispatch(errs: list) -> bool:
     """是否已经历过「无会话自动重派」（同 task 只允许一次）。"""
     for e in errs:
@@ -2718,16 +2731,19 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
     if not _cols or "pool_engine_source" in _cols:
         _pool_reset.append("pool_engine_source='degraded'")
     _pool_reset_sql = (", " + ", ".join(_pool_reset)) if _pool_reset else ""
+    # Issue #3635：重派回 queued 同步刷新 900s 硬窗口计时基线。
+    _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
     try:
         cur = c.execute(
             "UPDATE agent_tasks SET status='queued', started_at=NULL, pending_since=NULL, "
             f"runtime_id=0, {_rc_assign}, stream_ended=0, self_reported=0, "
             "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?"
             f"{_pool_reset_sql}, "
-            "errors=? WHERE id=? AND status='pending_self_report'",
+            "errors=?"
+            f"{_qbs_sql} WHERE id=? AND status='pending_self_report'",
             (_tag, _ptype, _now,
-             json.dumps((list(errs) + [_entry])[-TASK_ERROR_SLOTS:], ensure_ascii=False),
-             tid))
+             json.dumps((list(errs) + [_entry])[-TASK_ERROR_SLOTS:], ensure_ascii=False))
+            + _qbs_param + (tid,))
         if not (getattr(cur, "rowcount", 0) or 0):
             return False
         if rid and int(rid) > 0:
@@ -2917,12 +2933,14 @@ def _sweep_pending_self_report_timeouts() -> int:
                 log.warning(f"sweeper: converge self-reported task {_rtid} failed: {_re}")
         rows = [r for r in rows
                 if r[0] not in set(_ended) and r[0] not in set(_self_reported_only)]
-        # Issue #3635 第四轮复审（Low）：已自动重派过、仍无会话的任务即便挂满完整自报
-        # 窗口，归因也应输出 NO_SESSION/已自动重派（可操作），而非笼统自报超时。
         _reasons = {
-            _r[0]: (_reason_no_session_after_redispatch if _r[0] in _second_strike
-                    else (_reason if (_r[4] or _r[0] in _full_window_expired)
-                          else _reason_no_session))
+            # Issue #3635：无会话任务优先 no_session/重派文案——即使已挂满完整自报
+            # 窗口（_full_window_expired），排障也应指向「无会话」而非「worker 未自报」。
+            _r[0]: (
+                _reason if _r[4] else (
+                    _reason_no_session_after_redispatch if _r[0] in _second_strike
+                    else _reason_no_session)
+            )
             for _r in rows
         }
         for tid, evt_seq, _rt_id, _ps, _hs in rows:
@@ -2997,15 +3015,19 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
             errs.append(diagnostic)
             _tag = _pool_tag or (_agent_type or "")
             _pool_type = _pool_agent_type or (_agent_type or "")
+            # Issue #3635：回炉到 queued 同步刷新 900s 硬窗口计时基线。
+            _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
             c.execute(
                 "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, "
                 "attempts=COALESCE(attempts,0)+1, stream_ended=0, self_reported=0, "
                 "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, "
-                "created_at=?, errors=? "
+                "created_at=?, errors=?"
+                f"{_qbs_sql} "
                 "WHERE id=? AND status='running' AND started_at=?",
                 (_tag, _pool_type, datetime.now(timezone.utc).isoformat(),
-                 json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
-                 task_id, started_at))
+                 json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False))
+                + _qbs_param
+                + (task_id, started_at))
             if c.rowcount <= 0:
                 db.commit()
                 return False

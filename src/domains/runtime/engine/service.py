@@ -3012,11 +3012,12 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 if len(_tried_ids) >= _max_tries:
                     _rt_db.commit()
                     return None
+            # Issue #3635：claim→running 清空 900s 硬窗口计时基线，避免旧值存活。
+            _qbc_sql, _qbc_param = _queued_baseline_clear_fragment()
             c.execute(
                 "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=?"
-                + (", serial_wait_since=NULL" if "serial_wait_since" in _table_columns("agent_tasks") else "")
-                + " WHERE id=? AND status='queued'",
-                (runtime_id, datetime.now(timezone.utc).isoformat(), task_id))
+                + _qbc_sql + " WHERE id=? AND status='queued'",
+                (runtime_id, datetime.now(timezone.utc).isoformat()) + _qbc_param + (task_id,))
             claimed = c.rowcount > 0
             if claimed:
                 # Issue #3928：半开试探占位（冷却结束后的首次认领）
@@ -3888,11 +3889,12 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             # 标记 running（原 dispatched：worker 认领即开始执行，UI 长时间显示 dispatched
             # 是因为 worker 侧 task_start 回调丢失/批量消息延迟，靠 auto-fix 兜底才转 running。
             # 认领即 running 语义更准确，防 UI 卡 dispatched 窗口）
+            # Issue #3635：claim→running 清空 900s 硬窗口计时基线，避免旧值存活。
+            _qbc_sql, _qbc_param = _queued_baseline_clear_fragment()
             c.execute(
                 "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=?"
-                + (", serial_wait_since=NULL" if "serial_wait_since" in _table_columns("agent_tasks") else "")
-                + " WHERE id=? AND status='queued'",
-                (runtime_id, datetime.now(timezone.utc).isoformat(), task_id)
+                + _qbc_sql + " WHERE id=? AND status='queued'",
+                (runtime_id, datetime.now(timezone.utc).isoformat()) + _qbc_param + (task_id,)
             )
             claimed = c.rowcount > 0
             if claimed:
@@ -5194,13 +5196,12 @@ def requeue_task(task_id):
             log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
                      f"(guard={TASK_ACTIVITY_GUARD_SECONDS}s)")
             return False
-        # Issue #3635 第四轮复审：回炉即刷新 900s 硬窗口计时基线（进入 queued 的专用基线，
-        # 不改写 created_at 的 FIFO/年龄语义）；旧库缺列时跳过，回退旧 created_at 口径。
-        _sws_refresh = (", serial_wait_since=?"
-                        if "serial_wait_since" in _table_columns("agent_tasks") else "")
-        c.execute("UPDATE agent_tasks SET status='queued', started_at=NULL" + _sws_refresh +
-                  " WHERE id=? AND status IN ('dispatched','running')",
-                  ((datetime.now(timezone.utc).isoformat(),) if _sws_refresh else ()) + (task_id,))
+        # Issue #3635：回炉到 queued 必须刷新 900s 硬窗口计时基线，否则旧任务下一轮
+        # sweep 会因陈旧 created_at 被立即误判死。
+        _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
+        c.execute("UPDATE agent_tasks SET status='queued', started_at=NULL"
+                  + _qbs_sql + " WHERE id=? AND status IN ('dispatched','running')",
+                  _qbs_param + (task_id,))
         ret = c.rowcount > 0
         if ret and row and row[0]:
             release_busy_slot(row[0], cursor=c)
@@ -8021,13 +8022,12 @@ def batch_recover_stale_tasks(timeout_seconds: int = 300) -> dict:
             for row in stale:
                 task_id, rid, seq = row[0], row[1], row[2]
                 # Requeue: set back to queued, clear runtime assignment
-                # Issue #3635 第四轮复审：回收回炉同样刷新 queued 计时基线（缺列旧库跳过）
-                _sws_refresh = (", serial_wait_since=?"
-                                if "serial_wait_since" in _table_columns("agent_tasks") else "")
+                # Issue #3635：回收回 queued 同步刷新 900s 硬窗口计时基线。
+                _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
                 c.execute(
-                    "UPDATE agent_tasks SET status='queued', started_at=NULL" + _sws_refresh +
-                    " WHERE id=? AND status='dispatched'",
-                    ((datetime.now(timezone.utc).isoformat(),) if _sws_refresh else ()) + (task_id,)
+                    "UPDATE agent_tasks SET status='queued', started_at=NULL"
+                    + _qbs_sql + " WHERE id=? AND status='dispatched'",
+                    _qbs_param + (task_id,)
                 )
                 if c.rowcount > 0:
                     # Decrement busy_slots（统一收口 release_busy_slot）
@@ -8112,11 +8112,12 @@ def reap_stale_runtimes() -> dict:
                 )
                 # 回收该 runtime 上的 dispatched 任务 → queued（从未开始，零双跑风险，100s）
                 # runtime_id 置 0（NOT NULL 列不能置 NULL；0 = 无主池任务，可被任意引擎 claim）
+                # Issue #3635：回收回 queued 同步刷新 900s 硬窗口计时基线。
+                _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
                 c.execute(
                     "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, attempts=attempts+1"
-                    + (", serial_wait_since=?" if "serial_wait_since" in _table_columns("agent_tasks") else "")
-                    + " WHERE runtime_id=? AND status='dispatched'",
-                    ((datetime.now(timezone.utc).isoformat(),) if "serial_wait_since" in _table_columns("agent_tasks") else ()) + (rid,)
+                    + _qbs_sql + " WHERE runtime_id=? AND status='dispatched'",
+                    _qbs_param + (rid,)
                 )
                 recovered = c.rowcount
                 # 回收 running 任务 → queued（可能还在假死 worker 本地执行，阈值对齐 worker
@@ -8160,13 +8161,13 @@ def reap_stale_runtimes() -> dict:
                     except Exception as _ae:
                         log.warning(f"reap_stale_runtimes: activity guard failed for "
                                     f"task {_task_id}: {_ae}")
-                    # Issue #3635 第四轮复审：回收回炉刷新 queued 计时基线（缺列旧库跳过）
+                    # Issue #3635：回收回 queued 同步刷新 900s 硬窗口计时基线。
+                    _qbs_sql2, _qbs_param2 = _queued_baseline_set_fragment()
                     c.execute(
                         "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0,"
                         " attempts=attempts+1"
-                        + (", serial_wait_since=?" if "serial_wait_since" in _table_columns("agent_tasks") else "")
-                        + " WHERE id=? AND status='running'",
-                        ((datetime.now(timezone.utc).isoformat(),) if "serial_wait_since" in _table_columns("agent_tasks") else ()) + (_task_id,)
+                        + _qbs_sql2 + " WHERE id=? AND status='running'",
+                        _qbs_param2 + (_task_id,)
                     )
                     # PR #722 审查：rowcount 必须在每次 UPDATE 后立即累计（放循环外只会
                     # 计入最后一条，且循环零次时残留 SELECT 的 -1，导致 recovered 为负）
@@ -8213,6 +8214,34 @@ _STALE_QUEUED_HARD_THRESHOLD = int(
     os.environ.get("HEALTH_STALE_QUEUED_HARD_THRESHOLD", "900"))
 
 
+def _has_queued_baseline_column() -> bool:
+    """Issue #3635：agent_tasks 是否有 ``serial_wait_since`` 专用计时列。
+
+    旧库/精简测试 schema 可能尚无该列（生产库由注册式迁移 202611260015 补齐）；
+    缺列时各路径回落以 ``created_at`` 为基线（仅新建即入队的任务，语义正确）。
+    """
+    return "serial_wait_since" in _table_columns("agent_tasks")
+
+
+def _queued_baseline_set_fragment() -> tuple[str, tuple]:
+    """Issue #3635：任务进入 queued 时刷新 900s 硬窗口计时基线（专用列）。
+
+    返回 ``(SQL 片段, 参数)``：片段须插在 UPDATE 的 SET 末尾（WHERE 之前），参数紧跟
+    其它 SET 参数。缺列（旧库/精简测试 schema）返回空片段，基线回落 created_at。
+    每次回收/回炉/重派都必须调用本 helper，否则旧基线存活会立即误判死。
+    """
+    if not _has_queued_baseline_column():
+        return "", ()
+    return ", serial_wait_since=?", (datetime.now(timezone.utc).isoformat(),)
+
+
+def _queued_baseline_clear_fragment() -> tuple[str, tuple]:
+    """Issue #3635：claim 转 running 时清空 900s 硬窗口计时基线（避免旧值存活）。"""
+    if not _has_queued_baseline_column():
+        return "", ()
+    return ", serial_wait_since=NULL", ()
+
+
 def _mark_waiting_serialized_session(c, tid: str, holder: str):
     """Issue #3635：同会话兄弟仍占槽 → 跳过判死并重置 900s 硬窗口计时基线。
 
@@ -8225,9 +8254,9 @@ def _mark_waiting_serialized_session(c, tid: str, holder: str):
     _now = datetime.now(timezone.utc).isoformat()
     _mark_text = (f"waiting_serialized_session={holder}（同 issue_session 已有 dispatched/running "
                   f"兄弟占槽，排队合法，兄弟终态后重新计时）")
-    # 旧库/精简测试 schema 可能尚无 serial_wait_since：回退旧行为（改写 created_at）保证
-    # 兼容，生产库由注册式迁移 202611260015 补列后走专用列。
-    _baseline_col = ("serial_wait_since" if "serial_wait_since" in _table_columns("agent_tasks")
+    # 旧库/精简测试 schema 可能尚无 serial_wait_since：回退改写 created_at 保证兼容，
+    # 生产库由注册式迁移 202611260015 补列后走专用列。
+    _baseline_col = ("serial_wait_since" if _has_queued_baseline_column()
                      else "created_at")
     try:
         c.execute(
@@ -8286,10 +8315,12 @@ def _check_stale_queued_tasks():
             def _hard_baseline_epoch(created_at, serial_wait_since):
                 """硬窗口起点 = max(created_at, serial_wait_since) 的 epoch。
 
-                占槽命中写 serial_wait_since（不改 created_at 的 FIFO/年龄语义）；任务被
-                重派/回炉后 created_at 会刷新为 now，取两者较大值即可保证「最近一次计时
-                基线」，无需在 claim/requeue 各路径清列。用 epoch 数值比较（parse_dt）而非
-                ISO 字符串，兼容 ' ' 与 'T' 混排/后端口径差异（Issue #9495 同款教训）。
+                ``serial_wait_since`` 是「最近一次进入 queued」的专用计时基线：回收/
+                回炉/重派各路径均由 ``_queued_baseline_set_fragment`` 刷新，claim→running
+                时清空；因此取两者较大值即「最近一次计时基线」，旧值不会存活。``created_at``
+                仅作新建即入队（尚无专用列/未写过）的回落，不再依赖重新派发去刷新它。
+                用 epoch 数值比较（parse_dt）而非 ISO 字符串，兼容 ' ' 与 'T' 混排/后端
+                口径差异（Issue #9495 同款教训）。
                 """
                 _epochs = []
                 for _v in (created_at, serial_wait_since):

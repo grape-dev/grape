@@ -346,6 +346,80 @@ def test_session_holder_query_matches_claim_semantics(monkeypatch):
         assert svc._session_serial_holder(c, "t_i3635_next") == ""
 
 
+def test_requeue_old_task_gets_full_hard_window(monkeypatch):
+    """旧任务经 requeue_task 回 queued 后仍获完整 900s，不得用陈旧 created_at 立即判死。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36370, tag="coding")
+    _mk_task("t_i3635_req", "dispatched", ago=7200, pool=[36370], tag="coding",
+             isid=SID + "-requeue", runtime_id=36370, seq=EVT_BASE + 20)
+
+    assert svc.requeue_task("t_i3635_req") is True
+    _r = _row("t_i3635_req")
+    assert _r[0] == "queued"
+    from src.domains.runtime.engine.health import parse_dt as _pdt
+    assert _pdt(_r[8]) and abs(_pdt(_r[8]) - datetime.now(timezone.utc).timestamp()) < 60, (
+        f"回炉必须刷新专用计时基线 serial_wait_since，实际 {_r[8]!r}")
+
+    # 回炉后下一轮 sweep：created_at 已是 7200s 前，但基线刚刷新 → 不得判死
+    svc._check_stale_queued_tasks()
+    assert _row("t_i3635_req")[0] == "queued", (
+        "旧任务回炉后应重新获得完整 900s，不得被陈旧 created_at 立即误判死")
+
+    # 从刷新后的基线起超过 900s 仍无人认领 → 才判死
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET serial_wait_since=? WHERE id='t_i3635_req'",
+            (_iso(svc._STALE_QUEUED_HARD_THRESHOLD + 60),))
+        db.commit()
+    svc._check_stale_queued_tasks()
+    assert _row("t_i3635_req")[0] == "failed", "刷新基线后超过 900s 仍无人认领应判死"
+
+
+def test_reap_stale_runtime_old_task_gets_full_hard_window(monkeypatch):
+    """旧任务经 reap_stale_runtimes 回 queued 后仍获完整 900s，不得立即判死。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    # 36371 心跳过期将被 reap（credential_id>0 才纳入 reap 扫描）；36372 健康，作为回炉后可认领的池
+    _mk_engine(36371, tag="coding", seen=_iso(7200), cred=36371)
+    _mk_engine(36372, tag="coding")
+    _mk_task("t_i3635_reap", "dispatched", ago=7200, pool=[36372], tag="coding",
+             isid=SID + "-reap", runtime_id=36371, seq=EVT_BASE + 21)
+
+    svc.reap_stale_runtimes()
+    _r = _row("t_i3635_reap")
+    assert _r[0] == "queued", f"reap 应把旧 dispatched 任务回 queued，实际 {_r[0]}"
+    from src.domains.runtime.engine.health import parse_dt as _pdt
+    assert _pdt(_r[8]) and abs(_pdt(_r[8]) - datetime.now(timezone.utc).timestamp()) < 60, (
+        f"reap 回炉必须刷新专用计时基线 serial_wait_since，实际 {_r[8]!r}")
+
+    svc._check_stale_queued_tasks()
+    assert _row("t_i3635_reap")[0] == "queued", (
+        "reap 回炉后旧任务应重新获得完整 900s，不得被陈旧 created_at 立即误判死")
+
+
+def test_claim_running_clears_queued_baseline(monkeypatch):
+    """claim→running 必须清空 serial_wait_since，避免旧基线下轮复活。"""
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.health_scorer as hs
+    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
+
+    _mk_engine(36373, tag="coding")
+    _mk_task("t_i3635_clr", "queued", ago=5000, pool=[36373], tag="coding",
+             isid=SID + "-clear", runtime_id=36373, seq=EVT_BASE + 22,
+             serial_wait_since=_iso(5000))
+
+    got = svc.claim(36373)
+    assert got and got["id"] == "t_i3635_clr", f"应能认领，实际 {got!r}"
+    _r = _row("t_i3635_clr")
+    assert _r[0] == "running"
+    assert _r[8] is None, f"claim→running 必须清空 serial_wait_since，实际 {_r[8]!r}"
+
+
 def test_selector_track_has_hard_window_safety_net(monkeypatch):
     """selector 轨可达但无人认领，超过 900s 也必须判死（不能永久 continue）。"""
     from src.domains.runtime.engine import service as svc
@@ -491,43 +565,24 @@ def test_redispatch_clears_pool_and_other_engine_claims(monkeypatch):
     got = svc.claim_by_tag("coding", 36356)
     assert got and got["id"] == "t_i3635_pool", (
         f"重派后另一健康引擎必须能认领，实际 {got!r}")
+    # AC3 链路：认领即进入执行通道（running + 绑定新引擎 + started_at）。
+    # 会话建立/执行发生在 worker 侧（ACP session/new），非服务端单测边界。
+    _after = _row("t_i3635_pool")
+    assert _after[0] == "running", f"认领后应转 running 进入执行通道，实际 {_after[0]}"
+    assert _after[6] == 36356, f"认领后 runtime_id 应绑定新引擎，实际 {_after[6]}"
+    assert _after[4], "认领后必须写 started_at（执行通道已开始）"
 
 
-# ===== 5. 回炉/回收路径刷新 queued 计时基线（第四轮复审：回炉任务获得完整 900s）=====
-
-def test_requeue_task_refreshes_hard_window_baseline(monkeypatch):
-    """旧 dispatched 任务经 requeue_task 回炉 → serial_wait_since 刷新 → 900s 重新起算。"""
+def test_batch_recover_stale_task_gets_full_hard_window(monkeypatch):
+    """batch_recover_stale_tasks 回收 dispatched → 同样刷新基线并重算 900s（补齐路径覆盖）。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
 
-    _mk_engine(36361)
-    tid = "t_i3635_requeue_old"
-    # created_at 7200s 前——若无基线刷新，下一轮 sweep 会立即硬判死
-    _mk_task(tid, "dispatched", ago=7200, pool=[36361], isid=SID + "-rq",
-             seq=EVT_BASE + 6)
-
-    assert svc.requeue_task(tid) is True
-    _r9 = _row(tid)[:9]
-    status, _rt, _err, _att, _sa, _ps, _rid, _rc, sws = _r9
-    assert status == "queued"
-    assert sws, "回炉必须刷新 serial_wait_since 基线（进入 queued 的专用计时基线）"
-
-    svc._check_stale_queued_tasks()
-    assert _row(tid)[0] == "queued", (
-        "回炉任务应从回炉时刻重新获得完整 900s 硬窗口，不得立即『未被认领』判死")
-
-
-def test_batch_recover_stale_tasks_refreshes_baseline(monkeypatch):
-    """batch_recover_stale_tasks 回收 dispatched → 同样刷新基线并重算 900s。"""
-    from src.domains.runtime.engine import service as svc
-    import src.domains.runtime.engine.health_scorer as hs
-    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
-
-    _mk_engine(36362)
+    _mk_engine(36362, tag="coding")
     tid = "t_i3635_batch_old"
-    _mk_task(tid, "dispatched", ago=7200, pool=[36362], isid=SID + "-bt",
-             seq=EVT_BASE + 7)
+    _mk_task(tid, "dispatched", ago=7200, pool=[36362], tag="coding",
+             isid=SID + "-bt", seq=EVT_BASE + 7)
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET started_at=? WHERE id=?", (_iso(400), tid))
@@ -535,65 +590,11 @@ def test_batch_recover_stale_tasks_refreshes_baseline(monkeypatch):
 
     res = svc.batch_recover_stale_tasks(timeout_seconds=300)
     assert res["recovered"] == 1, f"应回收 1 条 stale dispatched，实际 {res}"
-    _r9 = _row(tid)[:9]
-    status, _rt, _err, _att, _sa, _ps, _rid, _rc, sws = _r9
-    assert status == "queued"
-    assert sws, "批量回收也必须刷新 serial_wait_since 基线"
+    _r = _row(tid)
+    assert _r[0] == "queued"
+    from src.domains.runtime.engine.health import parse_dt as _pdt
+    assert _pdt(_r[8]) and abs(_pdt(_r[8]) - datetime.now(timezone.utc).timestamp()) < 60, (
+        f"批量回收也必须刷新专用计时基线 serial_wait_since，实际 {_r[8]!r}")
 
     svc._check_stale_queued_tasks()
     assert _row(tid)[0] == "queued", "回收回炉的任务同样获得完整 900s 硬窗口"
-
-
-def test_reap_stale_runtimes_refreshes_baseline(monkeypatch):
-    """reap_stale_runtimes 回收离线 runtime 上的 dispatched → 刷新基线并重算 900s。"""
-    from src.domains.runtime.engine import service as svc
-    import src.domains.runtime.engine.health_scorer as hs
-    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
-
-    rid = 36365
-    _mk_engine(rid, cred=1, seen=_iso(400))  # online 但心跳过期 → 被 reap 标 offline
-    tid = "t_i3635_reap_old"
-    # 池先留空：reap 回收只按 runtime_id 匹配 dispatched；reap 尾部的 opportunistic
-    # sweep 只审池非空的任务，避免同轮被「离线引擎不可达」立即判死（与本用例无关路径）。
-    _mk_task(tid, "dispatched", ago=7200, pool=None, isid=SID + "-reap",
-             seq=EVT_BASE + 8, runtime_id=rid)
-    with db_lock:
-        c = db.cursor()
-        c.execute("UPDATE agent_tasks SET started_at=? WHERE id=?", (_iso(300), tid))
-        db.commit()
-
-    svc.reap_stale_runtimes()
-    _r9 = _row(tid)[:9]
-    status, _rt, _err, _att, _sa, _ps, rtid, _rc, sws = _r9
-    assert status == "queued", f"离线 runtime 上的 dispatched 应被回收为 queued，实际 {status}"
-    assert sws, "reap 回收也必须刷新 serial_wait_since 基线"
-
-    # 原 runtime 已被 reap 标 offline；把池指向一台新的健康引擎再跑 sweep——
-    # 若基线未刷新（仍取 7200s 前的 created_at），任务会立即硬判死。
-    _mk_engine(36367)
-    with db_lock:
-        c = db.cursor()
-        c.execute("UPDATE agent_tasks SET pool_engine_ids=? WHERE id=?",
-                  (json.dumps([36367]), tid))
-        db.commit()
-    svc._check_stale_queued_tasks()
-    assert _row(tid)[0] == "queued", "reap 回炉的任务同样获得完整 900s 硬窗口"
-
-
-def test_claim_clears_serial_wait_baseline(monkeypatch):
-    """claim→running 时清空 serial_wait_since，避免下一次排队残留旧基线。"""
-    from src.domains.runtime.engine import service as svc
-    import src.domains.runtime.engine.health_scorer as hs
-    monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
-
-    rid = 36366
-    _mk_engine(rid, tag="coding", cred=1)
-    tid = "t_i3635_claim_clr"
-    _mk_task(tid, "queued", ago=30, pool=[rid], isid=SID + "-clm",
-             seq=EVT_BASE + 9, serial_wait_since=_iso(50))
-
-    res = svc.claim_by_tag("coding", rid)
-    assert res, "应能认领（同会话无兄弟占槽）"
-    _r11 = _row(tid)
-    assert _r11[0] == "running", f"认领后应为 running，实际 {_r11[0]}"
-    assert not _r11[8], f"claim→running 必须清空 serial_wait_since，实际 {_r11[8]!r}"
