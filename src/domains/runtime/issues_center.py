@@ -5069,9 +5069,17 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         if _scene_to_write:
             # Issue #343 问题十一修复: issue_creator 必须是 GitCode/GitHub 登录名（external_login），
             # 不能用平台名 user["username"]——_repo_user_id 查的是 unified_user_mapping.gitcode_user
-            scene_uid = _repo_user_id(repo_key, issue_creator=_creator_login) or 0
+            # Issue #4486: never persist 0 as the owner. Resolve by creator, then fall
+            # back to the target scene owner; when nothing resolves pass None so the
+            # stored value is preserved (empty for a new row) instead of becoming 0.
+            # A 0 owner makes every dispatched task user_id=0 and a scope=user engine
+            # can never claim it.
+            from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
+            scene_uid = resolve_scene_owner_uid(
+                repo_key, _scene_to_write, candidates=(_creator_login,),
+                preferred_uid=_repo_user_id(repo_key, issue_creator=_creator_login)) or None
             set_issue_scene(repo_key, f"#{issue_num}", _scene_to_write, scene_user_id=scene_uid)
-            log.info(f"create_task: scene={_scene_to_write} set for #{issue_num}"
+            log.info(f"create_task: scene={_scene_to_write} set for #{issue_num} uid={scene_uid or 'preserve'}"
                      + ("" if (body.scene_id and body.scene_id != "vod-auto") else " (repo default fallback)"))
     except Exception as _e:
         # log 为模块顶部导入（L17）。勿在此加局部 import log——except 内先引用

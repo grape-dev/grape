@@ -6644,6 +6644,7 @@ def _handle_vod_recommend_complete(repo_key: str, issue_id: str, result_text: st
 
     from src.api.session_store import set_issue_scene
     from src.domains.runtime.engine.engine_select import _repo_user_id
+    from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
     _vod_issue_creator = ""
     try:
         from src.kernel.session_manager import db as _evdb, db_lock as _evdb_lock
@@ -6658,9 +6659,13 @@ def _handle_vod_recommend_complete(repo_key: str, issue_id: str, result_text: st
                 _vod_issue_creator = _erow[0] or ""
     except Exception:
         pass
-    _vod_uid = _repo_user_id(repo_key, issue_creator=_vod_issue_creator)
+    # Issue #4486: resolve through the shared resolver and never write 0;
+    # None keeps the previously stored owner (empty when the issue is new).
+    _vod_uid = resolve_scene_owner_uid(
+        repo_key, _rec_scene, candidates=(_vod_issue_creator,),
+        preferred_uid=_repo_user_id(repo_key, issue_creator=_vod_issue_creator)) or None
     set_issue_scene(repo_key, issue_id, _rec_scene, scene_user_id=_vod_uid)
-    log.info(f"VOD recommend: scene_id={_rec_scene} set for {issue_id}")
+    log.info(f"VOD recommend: scene_id={_rec_scene} set for {issue_id} uid={_vod_uid or 'preserve'}")
 
     from src.api.pipeline_config import get_first_node, get_pipeline_config
     _vod_node = get_first_node(_rec_scene, repo_key=repo_key)

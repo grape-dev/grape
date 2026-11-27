@@ -898,9 +898,13 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                             if _rec_scene:
                                 from src.api.session_store import set_issue_scene
                                 from src.domains.runtime.engine.engine_select import _repo_user_id
-                                _vod_uid = _repo_user_id(repo_key, issue_creator=evt.get("actor", ""))
+                                from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
+                                # Issue #4486: never write 0 as the owner; None preserves it.
+                                _vod_uid = resolve_scene_owner_uid(
+                                    repo_key, _rec_scene, candidates=(evt.get("actor", ""),),
+                                    preferred_uid=_repo_user_id(repo_key, issue_creator=evt.get("actor", ""))) or None
                                 set_issue_scene(repo_key, issue_id, _rec_scene, scene_user_id=_vod_uid)
-                                log.info(f"智能推荐完成: scene_id={_rec_scene} set for {issue_id}")
+                                log.info(f"智能推荐完成: scene_id={_rec_scene} set for {issue_id} uid={_vod_uid or 'preserve'}")
                                 # 重派 VOD（用匹配场景的 vod 技能）
                                 from src.api.pipeline_config import get_first_node, get_pipeline_config
                                 _vod_node = get_first_node(_rec_scene, repo_key=repo_key)

@@ -67,14 +67,28 @@ def _release_seq(seq: int) -> None:
 
 def _normalize_params(repo_key, seq, agent_type, backend, skill_name, skill_id,
                       skill_path, evt, issue_id="", runtime_id=0,
-                      scene_id="", scene_uid=0) -> dict:
+                      scene_id="", scene_uid: "int | str" = "") -> dict:
+    # Issue #4486: user_id (formerly scene_uid) is a UUID string since D105 —
+    # int() raises on it and drops the whole retry chain. When it cannot be
+    # resolved, fall back to the scene owner so the retried task is never
+    # created with user_id=0 (a scope=user engine can never claim that).
+    _scene_uid = str(scene_uid or "").strip()
+    try:
+        from src.kernel.user_ids import has_user_id
+        if not has_user_id(_scene_uid):
+            from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
+            _scene_uid = resolve_scene_owner_uid(
+                repo_key, scene_id, candidates=((evt or {}).get("actor", ""),),
+                preferred_uid=_scene_uid)
+    except Exception:
+        pass
     return {
         "repo_key": repo_key or "", "seq": int(seq or 0),
         "agent_type": agent_type or "", "backend": backend or "",
         "skill_name": skill_name or "", "skill_id": int(skill_id or 0),
         "skill_path": skill_path or "", "evt": dict(evt or {}),
         "issue_id": issue_id or "", "runtime_id": int(runtime_id or 0),
-        "scene_id": scene_id or "", "scene_uid": int(scene_uid or 0),
+        "scene_id": scene_id or "", "scene_uid": _scene_uid,
     }
 
 def schedule_pr_merged_sre_retry(repo_key, seq, agent_type, backend, skill_name,
