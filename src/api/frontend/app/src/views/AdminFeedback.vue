@@ -133,6 +133,9 @@ const GROUPS = [
   { key: 'byPluginVersion', title: 'feedback.group_plugin_version', filterKey: 'plugin_version' },
 ]
 const UNKNOWN = 'unknown'
+// 后端 byPluginVersion 按 Top-N 截断（自由文本版本号基数无界），其余归并到这个聚合桶；
+// 它不是可筛选的真实版本号，点它不产生筛选。
+const OTHER = 'other'
 
 const langVer = ref(0)
 try {
@@ -166,6 +169,7 @@ const filters = reactive({ channel: '', os: '', plugin_version: '', status: '', 
 
 function labelOf(name) {
   if (!name || name === UNKNOWN) return t('feedback.bucket_unknown')
+  if (name === OTHER) return t('feedback.bucket_other')
   return name
 }
 
@@ -189,13 +193,15 @@ function statusLabel(st) {
 }
 
 function pick(key, name) {
-  // 点分组桶 = 切换该过滤（再点一次取消）
+  // 点分组桶 = 切换该过滤（再点一次取消）；聚合桶 other 不是真实取值 → 不下钻
+  if (name === OTHER) return
   filters[key] = filters[key] === name ? '' : name
   reload()
 }
 
 function query() {
-  const qs = [`page=0`, `size=${size}`]
+  // 页号必须取真实值：写死 page=0 会让「下一页」只翻指示器、列表永远第一页（#4588 复审）
+  const qs = [`page=${page.value}`, `size=${size}`]
   for (const k of ['channel', 'os', 'plugin_version', 'status', 'source']) {
     const v = (filters[k] || '').trim()
     if (v) qs.push(`${k}=${encodeURIComponent(v)}`)
