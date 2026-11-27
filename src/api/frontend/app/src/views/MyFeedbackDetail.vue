@@ -46,6 +46,21 @@
             <span class="mfd__label">{{ t('field_updated_at') }}</span>
             {{ fmtTime(item.updated_at, 19) }}
           </div>
+          <!-- Issue #4588：客户端上下文（渠道 / 系统 / 插件版本）；旧反馈三者为空不渲染 -->
+          <template v-if="item.client_channel || item.client_os || item.plugin_version">
+            <div>
+              <span class="mfd__label">{{ t('field_channel') }}</span>
+              {{ item.client_channel || t('value_unknown') }}
+            </div>
+            <div>
+              <span class="mfd__label">{{ t('field_os') }}</span>
+              {{ item.client_os || t('value_unknown') }}
+            </div>
+            <div>
+              <span class="mfd__label">{{ t('field_plugin_version') }}</span>
+              {{ item.plugin_version || t('value_unknown') }}
+            </div>
+          </template>
         </div>
       </AGCard>
 

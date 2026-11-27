@@ -12,7 +12,9 @@
     "auth_channels": "OAuth Login Channels",
     "vcs_platforms": "Code Hosting Platforms",
     "channels": "OAuth Channels",
-    "platforms": "Code Hosting Platforms"
+    "platforms": "Code Hosting Platforms",
+    "feedback_mgmt": "Operations",
+    "feedback": "Feedback"
   },
   "login": {
     "subtitle": "System Admin · Config Center",
@@ -634,5 +636,40 @@
     "gitcode": "GitCode",
     "github": "GitHub",
     "gitee": "Gitee"
+  },
+  "feedback": {
+    "group_channel": "By channel",
+    "group_os": "By OS",
+    "group_plugin_version": "By plugin version",
+    "filter_channel": "Channel",
+    "filter_os": "OS",
+    "filter_plugin_version": "Plugin version",
+    "filter_plugin_version_ph": "Exact match, e.g. 1.2.3",
+    "filter_status": "Status",
+    "filter_source": "Source",
+    "filter_all": "All",
+    "filter_reset": "Reset",
+    "search": "Refresh",
+    "bucket_unknown": "Unknown",
+    "total": "{total} items",
+    "loading": "Loading…",
+    "empty": "No data",
+    "no_results": "No feedback matches the filters",
+    "load_failed": "Load failed",
+    "col_title": "Title",
+    "col_status": "Status",
+    "col_channel": "Channel",
+    "col_os": "OS",
+    "col_plugin_version": "Plugin version",
+    "col_source": "Source",
+    "col_created": "Created",
+    "source_user": "User",
+    "source_agent": "Agent",
+    "prev": "Prev",
+    "next": "Next",
+    "status_open": "Open",
+    "status_in_progress": "In progress",
+    "status_resolved": "Resolved",
+    "status_closed": "Closed"
   }
 }

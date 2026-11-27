@@ -461,7 +461,11 @@
     "context_collapse": "Collapse",
     "field_issue": "Related Issue",
     "issue_none": "None",
-    "issue_progress": "Progress: {status}"
+    "issue_progress": "Progress: {status}",
+    "field_channel": "Channel",
+    "field_os": "OS",
+    "field_plugin_version": "Plugin version",
+    "value_unknown": "Unknown"
   },
   "back_home": "← Repo Hub",
   "pipeline": {
