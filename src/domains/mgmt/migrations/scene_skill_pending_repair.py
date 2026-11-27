@@ -1,4 +1,4 @@
-"""场景技能按名禁个人档：存量 user 档 skill_id 幂等修复（Issue #4040，迁移 202611260015）。
+"""场景技能按名禁个人档：存量 user 档 skill_id 幂等修复（Issue #4040，迁移 202611260018）。
 
 背景：#979 的 backfill 曾按 ``user→repo→official`` 把同名个人档写进场景节点
 ``skill_id``；#3789 的 202611240002 把这类 id 清掉但未留下「待重选」信号。
@@ -55,7 +55,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
                 "SELECT id, repo_key, source_user_id, nodes_json FROM scene_market"
             ).fetchall() or []
         except Exception as e:  # noqa: BLE001 - 表缺失时跳过市场模板
-            log.warning(f"202611260015: scene_market read failed: {e}")
+            log.warning(f"202611260018: scene_market read failed: {e}")
             market_rows = []
 
         for row_id, repo_key, nodes_json in rows:
@@ -63,7 +63,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
             try:
                 nodes = json.loads(nodes_json or "[]")
             except Exception as e:  # noqa: BLE001
-                log.warning(f"202611260015: bad nodes_json (scene row={row_id}): {e}")
+                log.warning(f"202611260018: bad nodes_json (scene row={row_id}): {e}")
                 continue
             if not isinstance(nodes, list) or not nodes:
                 continue
@@ -82,7 +82,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
             try:
                 nodes = json.loads(nodes_json or "[]")
             except Exception as e:  # noqa: BLE001
-                log.warning(f"202611260015: bad nodes_json (market row={row_id}): {e}")
+                log.warning(f"202611260018: bad nodes_json (market row={row_id}): {e}")
                 continue
             if not isinstance(nodes, list) or not nodes:
                 continue
@@ -100,7 +100,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
                 report["updated_rows"] += 1
 
     log.info(
-        "202611260015 scene skill user-reference repair report: "
+        "202611260018 scene skill user-reference repair report: "
         f"scanned_rows={report['scanned_rows']} updated_rows={report['updated_rows']} "
         f"rewritten={report['rewritten']} cleared={report['cleared']} "
         f"filled={report['filled']} pending_marked={report['pending_marked']} "
@@ -129,13 +129,13 @@ def verify_scene_skill_pending(conn=None) -> None:
                 "AND repo_key<>''"
             ).fetchall() or [])]
     except Exception as e:  # noqa: BLE001 - 表缺失时市场模板不参与判定
-        log.debug(f"202611260015: scene_market post_check skipped: {e}")
+        log.debug(f"202611260018: scene_market post_check skipped: {e}")
     bad = []
     for table, row_id, repo_key, nodes_json in rows:
         try:
             nodes = json.loads(nodes_json or "[]")
         except Exception as e:  # noqa: BLE001 - 坏 JSON 已在修复阶段记日志
-            log.debug(f"202611260015: bad nodes_json skipped ({table} row={row_id}): {e}")
+            log.debug(f"202611260018: bad nodes_json skipped ({table} row={row_id}): {e}")
             continue
         for node in nodes if isinstance(nodes, list) else []:
             if not isinstance(node, dict) or node.get("enabled") is False:
@@ -150,6 +150,6 @@ def verify_scene_skill_pending(conn=None) -> None:
                             node.get("skill") or "", sid))
     if bad:
         raise RuntimeError(
-            "202611260015 post_check 未收敛：repo 级场景/市场模板仍引用 user 档技能 "
+            "202611260018 post_check 未收敛：repo 级场景/市场模板仍引用 user 档技能 "
             f"{len(bad)} 处，示例={bad[:5]}")
-    log.info("202611260015 post_check 通过：repo 级场景/市场模板节点无 user 档技能")
+    log.info("202611260018 post_check 通过：repo 级场景/市场模板节点无 user 档技能")

@@ -1,6 +1,6 @@
 """场景技能收敛共用口径（Issue #4040）。
 
-202611240002（旧迁移）与 202611260015（新迁移）都要把 repo 级场景/市场模板
+202611240002（旧迁移）与 202611260018（新迁移）都要把 repo 级场景/市场模板
 节点的 user 档 ``skill_id`` 收敛到 repo/official。此前两份各自维护
 ``_skill_scope`` / ``_resolve_scope`` / ``_rewrite_nodes`` 副本，口径演进时容易
 只改一处（QA 复审判断项）。这里抽出单一实现，两个迁移只保留各自的数据遍历与
@@ -56,7 +56,7 @@ def rewrite_nodes(nodes: list, *, repo_key: str, allow_user: bool,
                   user_id: int = 0, mark_pending: bool = True) -> tuple[bool, dict]:
     """收敛单行 nodes_json 的技能 id。
 
-    ``mark_pending``：True（新迁移 202611260015）在无法改绑 repo/official 时写
+    ``mark_pending``：True（新迁移 202611260018）在无法改绑 repo/official 时写
     ``skill_pending=原名``；False（已发布迁移 202611240002）只清 id，pending 语义
     全部交给新迁移，避免已盖章库与全新库行为分叉。
     """

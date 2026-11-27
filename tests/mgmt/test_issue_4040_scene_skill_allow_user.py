@@ -460,7 +460,7 @@ class TestMigration:
             _rm_skills(sname)
 
     def test_legacy_migration_only_clears_id(self):
-        """202611240002（旧迁移）只清 id，pending 语义统一由 202611260015 负责。"""
+        """202611240002（旧迁移）只清 id，pending 语义统一由 202611260018 负责。"""
         from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
             backfill_scene_nodes_skill_id)
         from src.domains.mgmt.migrations.scene_skill_pending_repair import (
@@ -487,7 +487,7 @@ class TestMigration:
             assert issue.get("skill_pending") == s_repo
             assert not qa.get("skill_id")
             assert not qa.get("skill_pending"), (
-                "旧迁移只清 id；待重选标记必须由新迁移 202611260015 负责")
+                "旧迁移只清 id；待重选标记必须由新迁移 202611260018 负责")
             # 新迁移补 pending，验证职责分离后仍收敛
             repair_scene_user_skill_ids(conn)
             nodes = _mem_nodes(conn, scene_id)

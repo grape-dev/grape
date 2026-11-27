@@ -12,7 +12,7 @@
 2. ``scene_market``：repo 行同样 repo→official；user 行（scope=user）保留
    user 档解析（user 场景允许引用本人技能）。
 
-Issue #4040：``skill_pending`` 待重选语义统一由新迁移 202611260015 负责，本迁移
+Issue #4040：``skill_pending`` 待重选语义统一由新迁移 202611260018 负责，本迁移
 只清 id（``mark_pending=False``）——已盖章库不会重跑旧迁移，避免新旧库行为分叉。
 
 输出迁移报告（扫描行数 / 回填节点 / 纠正 user 档 / 未解析节点 / 写回行数），
@@ -34,7 +34,7 @@ from src.domains.mgmt.migrations.scene_skill_repair_common import (
 
 def _rewrite_nodes(nodes: list, *, repo_key: str, user_id: int = 0,
                    allow_user: bool) -> tuple[bool, dict]:
-    """旧迁移口径：只清/改 id，不写 ``skill_pending``（由 202611260015 负责）。"""
+    """旧迁移口径：只清/改 id，不写 ``skill_pending``（由 202611260018 负责）。"""
     return _rewrite_nodes_common(nodes, repo_key=repo_key, user_id=user_id,
                                  allow_user=allow_user, mark_pending=False)
 
