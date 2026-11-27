@@ -313,9 +313,12 @@ def _yield_claimed_backstop(claimed: dict) -> tuple:
     with db_lock:
         c = db.cursor()
         # 回滚任务为无主池任务（claim 已置 running + 占用本机 runtime_id）
+        # Issue #3635：回滚回 queued 同步刷新 900s 硬窗口计时基线。
+        from src.domains.runtime.engine.service import _queued_baseline_set_fragment
+        _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
         c.execute(
-            "UPDATE agent_tasks SET status='queued', runtime_id=0, started_at=NULL "
-            "WHERE id=? AND status='running'", (_yid,))
+            "UPDATE agent_tasks SET status='queued', runtime_id=0, started_at=NULL"
+            + _qbs_sql + " WHERE id=? AND status='running'", _qbs_param + (_yid,))
         # 还原 claim 的副作用：事件回 pending、runtime 清空（留给真正认领方回写）
         if _yseq:
             c.execute(

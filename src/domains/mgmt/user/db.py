@@ -1123,13 +1123,19 @@ def update_skill_content_hash(skill_id: int, content_hash: str, file_path: str =
         return False
 
 def resolve_skill_id(skill_name: str, owner_id: str = "",
-                     repo_key: str = "", user_id: str | int = "") -> int:
+                     repo_key: str = "", user_id: str | int = "",
+                     allow_user: bool = True) -> int:
     """按 skill_name 匹配 skill 表拿主键 id。
 
     查询顺序（Issue #367 个人优先）：user scope（按 user_id，owner_id 强匹配）
     → repo scope（按 repo_key）→ official。
     user_id 缺失时按 repo → official 降级（等同旧无用户上下文行为）。
     owner_id 参数兼容旧调用（非空时等价于 repo_key=owner_id）。
+
+    Issue #4040：``allow_user=False`` 时跳过 user 档，只走 repo → official。
+    场景（仓库级共享配置）的按名解析通道一律传 False——同名个人档不得被
+    静默绑定到 repo 级场景。默认 True 严格保持 #367 的 user→repo→official
+    顺序，chat/agent 会话行为零变化。
     """
     if not skill_name:
         return 0
@@ -1141,7 +1147,7 @@ def resolve_skill_id(skill_name: str, owner_id: str = "",
     try:
         from src.domains.runtime import public as _rt  # noqa: PLC0415
         with db_lock:
-            if user_id:
+            if user_id and allow_user:
                 row = _rt.read_one_any("skill_id_user_owner", (skill_name, user_id))
                 if row:
                     log.info(f"resolve_skill_id: '{skill_name}' hit user scope (owner={user_id})")
@@ -1161,7 +1167,8 @@ def resolve_skill_id(skill_name: str, owner_id: str = "",
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
                            repo_key: str = "", user_id: str | int = "",
                            scene_id: str = "", node_tag: str = "",
-                           agent_type: str = "") -> dict:
+                           agent_type: str = "",
+                           allow_user: bool = False) -> dict:
     """派发技能解析（Issue #979 / #3789）：skill_id 权威直查 → 名字降级 + warning。
 
     - skill_id 非零且 skill 表命中（is_active=1）→ 直接返回该档（显式绑定，
@@ -1173,8 +1180,9 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
     - 两者都解析不到 → skill_id=0（调用方按 #657 scope 门禁/内置包兜底），
       ``skill_source="unresolved"``。
 
-    ``user_id`` 参数仅为兼容既有调用方保留，不参与降级顺序（scene scope 一律
-    禁止 user 档技能）。
+    ``allow_user``（Issue #4040）缺省 ``False``：场景派发名字降级只认
+    repo→official（#3789 语义）。仅当调用方显式传 True 才让 ``user_id`` 参与
+    名字解析（当前场景通道全部传 False，该开关不再空转）。
 
     agent_type 非空时做职责校验：解析到的技能 agent_type 与该节点角色不一致时，
     记 warning 并标 ``role_mismatch=True``——存量错绑（过滤上线前绑的）只告警不阻断，
@@ -1185,7 +1193,8 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
     """
     out = {"skill_id": 0, "skill_name": skill_name or "",
            "skill_path": skill_name or "", "degraded": False, "skill": None,
-           "role_mismatch": False, "skill_source": ""}
+           "role_mismatch": False, "skill_source": "",
+           "scope": "", "owner_id": ""}
     if not skill_name and not skill_id:
         return out
     if skill_id:
@@ -1194,7 +1203,9 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
             _name = row.get("skill_name") or skill_name or ""
             out.update(skill_id=int(skill_id), skill_name=_name,
                        skill_path=row.get("skill_path") or _name, skill=row,
-                       skill_source="skill_id")
+                       skill_source="skill_id",
+                       scope=row.get("scope") or "",
+                       owner_id=row.get("owner_id") or "")
             _role = (row.get("agent_type") or "").strip().lower()
             if agent_type and _role and _role != agent_type.strip().lower():
                 out["role_mismatch"] = True
@@ -1212,9 +1223,12 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
             f"(scene={scene_id or '-'} node={node_tag or '-'} "
             f"skill_name='{skill_name}'), degrade to name resolution "
             f"(repo→official, skill_source=name_degraded)")
-    # Issue #3789：场景派发降级只允许 repo → official（不允许 user 档，
-    # 同名 user 技能不得被误绑到 repo 级场景）。user_id 不参与降级顺序。
-    sid = resolve_skill_id(skill_name, repo_key=repo_key)
+    # Issue #3789/#4040：场景派发降级默认只允许 repo → official（不允许 user 档，
+    # 同名 user 技能不得被误绑到 repo 级场景）。仅 allow_user=True 时 user_id
+    # 才参与名字解析，避免开关空转。
+    sid = resolve_skill_id(skill_name, repo_key=repo_key,
+                           user_id=user_id if allow_user else "",
+                           allow_user=allow_user)
     if sid:
         out["skill_id"] = int(sid)
         out["degraded"] = True
@@ -1224,6 +1238,8 @@ def resolve_skill_dispatch(skill_name: str, skill_id: int = 0,
         if row:
             out["skill_name"] = row.get("skill_name") or skill_name
             out["skill_path"] = row.get("skill_path") or out["skill_name"]
+            out["scope"] = row.get("scope") or ""
+            out["owner_id"] = row.get("owner_id") or ""
             _role = (row.get("agent_type") or "").strip().lower()
             if agent_type and _role and _role != agent_type.strip().lower():
                 out["role_mismatch"] = True

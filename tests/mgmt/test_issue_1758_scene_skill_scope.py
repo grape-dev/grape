@@ -88,7 +88,8 @@ class TestEvaluate:
         finally:
             _rm_skill(s)
 
-    def test_explicit_user_skill_id_still_rejected(self):
+    def test_explicit_user_skill_id_is_allowed(self):
+        """Issue #4041：显式有效 skill_id 的 user 档技能放行（按名仍拒绝）。"""
         from src.api.scene_skill_scope import evaluate
         repo = _repo_key()
         s = f"usk1758_{_unique()}"
@@ -96,8 +97,11 @@ class TestEvaluate:
             sid = _mk_skill("user", "42", s)
             ev = evaluate({"id": "issue", "tag": "issue", "skill": s,
                            "skill_id": sid}, repo, "repo")
-            assert ev["ok"] is False
+            assert ev["ok"] is True
             assert ev["actual_scope"] == "user"
+            assert ev["skill_scope"] == "user"
+            assert ev["is_user_skill"] is True
+            assert ev["owner"] == "42"
             assert ev["source"] == "skill_id"
         finally:
             _rm_skill(s)

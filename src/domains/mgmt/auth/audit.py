@@ -58,6 +58,7 @@ EVENT_TYPES = frozenset({
     "credential_decrypt_failed",    # 渠道表凭据密文解密失败（Issue #3054 P1-3：密钥事故显式化，detail 只记 provider/field/column/kid/error，不落密文与明文）
     "scene_secret_reveal",          # 场景自定义变量密钥明文按需取回（Issue #885：二次确认后当次返回，detail 含 scene_id/repo_key/name，不落明文）
     "scene_pin",                    # 场景置顶/取消置顶（Issue #1735：仓库共享状态变更留痕，detail 含 scene_id/repo_key/pinned）
+    "scene_skill_user_binding",     # 场景节点显式绑定 user 档技能（QA C3/#4041：全仓共享场景写入个人技能留痕，detail 含 scene_id/repo_key/node_tag/skill/skill_id/owner/operator，不落明文口令）
     "im_installation_change",       # IM 渠道安装变更（凭证保存/解绑/引擎启停/卡片配置；detail 只记动作与标识，不含 secret）
     "org_repo_bind",                # 组织关联托管仓库
     "org_repo_branch_set",          # 组织关联仓库分析分支变更（含首次关联/重绑/独立切换端点）

@@ -1928,6 +1928,40 @@ def _require_runtime_owned(runtime_id: int, credential_id: int) -> None:
                 "code": 403, "message": "runtime not owned by this credential"})
 
 
+def _task_skill_allow_user(task: dict) -> bool:
+    """任务持久化的按名解析口径（Issue #4040）；缺列/历史任务 → True。"""
+    from src.domains.runtime.engine.service import task_skill_allow_user
+    return task_skill_allow_user(task)
+
+
+def _resolve_task_skill_object_key(task: dict) -> str:
+    """按任务口径解析技能 OBS 对象键（skill_id 权威 → 名字降级）。
+
+    Issue #4040：名字降级必须沿用入队时落库的 ``skill_allow_user``——场景/自动化
+    任务为 False（只认 repo→official），避免 claim 物化重新命中同名个人技能并
+    生成其 skill_key。显式 ``skill_id`` 仍是权威绑定，不受该口径影响。
+    """
+    skill = (task.get("skill") or "").strip()
+    if not skill:
+        return ""
+    from src.domains.mgmt.public import resolve_skill_id, get_skill_object_key, get_skill_by_id
+    _allow_user = _task_skill_allow_user(task)
+    _skill_id = task.get("skill_id") or 0
+    _task_repo = task.get("repo_key") or ""
+    _task_uid = task.get("user_id") or ""
+    if _skill_id:
+        _sk = get_skill_by_id(_skill_id)
+        if _sk:
+            return _sk.get("file_path") or ""
+        # stale skill_id → 回退按名字解析（沿用任务口径）
+        _sid = resolve_skill_id(skill, repo_key=_task_repo, user_id=_task_uid,
+                                allow_user=_allow_user)
+        return get_skill_object_key(_sid) if _sid else ""
+    _sid = resolve_skill_id(skill, repo_key=_task_repo, user_id=_task_uid,
+                            allow_user=_allow_user)
+    return get_skill_object_key(_sid) if _sid else ""
+
+
 def _attach_skill_obs(task: dict) -> None:
     """v3.0：任务附 OBS 直连信息（claim 现签 URL——file_path 权威、永远最新）。
 
@@ -1943,21 +1977,7 @@ def _attach_skill_obs(task: dict) -> None:
         skill = (task.get("skill") or "").strip()
         if not skill:
             return
-        from src.domains.mgmt.public import resolve_skill_id, get_skill_object_key, get_skill_by_id
-        _skill_id = task.get("skill_id") or 0
-        _task_repo = task.get("repo_key") or ""
-        _task_uid = task.get("user_id") or ""
-        if _skill_id:
-            _sk = get_skill_by_id(_skill_id)
-            if _sk:
-                _okey = _sk.get("file_path") or ""
-            else:
-                # stale skill_id → 回退按名字解析
-                _sid = resolve_skill_id(skill, repo_key=_task_repo, user_id=_task_uid)
-                _okey = get_skill_object_key(_sid) if _sid else ""
-        else:
-            _sid = resolve_skill_id(skill, repo_key=_task_repo, user_id=_task_uid)
-            _okey = get_skill_object_key(_sid) if _sid else ""
+        _okey = _resolve_task_skill_object_key(task)
         if not _okey:
             # [rebase 并入 2026-11-12] 基线 #617：skill 按名未命中 → 按 agent_type 回退
             # 官方检查器（worker 无库，服务端解析后以 skill_fallback 下发：名字 + id，
@@ -2709,21 +2729,8 @@ def runtime_task_skill_zip(task_id: str, credential_id: int = Depends(_require_c
     if not skill:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "task has no skill"})
     try:
-        from src.domains.mgmt.public import resolve_skill_id, get_skill_object_key, get_skill_by_id
         from src.domains.runtime.storage import get_skill_zip_bytes
-        _skill_id = task.get("skill_id") or 0
-        _task_repo = task.get("repo_key") or ""
-        _task_uid = task.get("user_id") or ""
-        if _skill_id:
-            _sk = get_skill_by_id(_skill_id)
-            if _sk:
-                _okey = _sk.get("file_path") or ""
-            else:
-                _sid = resolve_skill_id(skill, repo_key=_task_repo, user_id=_task_uid)
-                _okey = get_skill_object_key(_sid) if _sid else ""
-        else:
-            _sid = resolve_skill_id(skill, repo_key=_task_repo, user_id=_task_uid)
-            _okey = get_skill_object_key(_sid) if _sid else ""
+        _okey = _resolve_task_skill_object_key(task)
         if not _okey:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "skill not on OBS"})
         _zip = get_skill_zip_bytes(_okey)

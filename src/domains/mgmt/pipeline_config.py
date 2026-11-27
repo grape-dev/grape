@@ -944,8 +944,9 @@ def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
             out.append(n)
             continue
         try:
+            # Issue #4040：仓库级场景按名回填只认 repo→official，禁个人档
             _sid = int(_resolve(_name, repo_key=repo_key or "",
-                                user_id=user_id or 0) or 0)
+                                user_id=user_id or 0, allow_user=False) or 0)
         except Exception as e:
             log.warning(f"scene node skill resolve failed (skill={_name}): {e}")
             _sid = 0
