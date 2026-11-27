@@ -125,9 +125,14 @@ def attribution_for_exception(exc: BaseException) -> dict:
     message = str(exc or "")
     fields = extract_from_message(message)
     port = fields.get("port")
-    # PortNotBound 自带 .name（端口名），比文案解析更可靠。
+    # 仅 PortNotBound 自带 .name（端口名，比文案解析更可靠）。ModuleNotFoundError/
+    # ImportError/NameError 也带 .name（是模块/变量名），不能当 port 兜底，否则
+    # 模块缺失被同时写成 port，违背「端口与模块可区分、未知不填」。
     if not port:
-        port = str(getattr(exc, "name", "") or "") or ""
+        from src.kernel.ports._base import PortNotBound
+
+        if isinstance(exc, PortNotBound):
+            port = str(getattr(exc, "name", "") or "") or ""
     frame = first_project_frame(exc)
     module = fields.get("module") or ""
     if not module and frame:
