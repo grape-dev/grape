@@ -468,12 +468,17 @@ def discover_backends() -> list[dict]:
     [P0b B3] 引擎清单单源=engine/descriptors/*.json（discover_map 派生），
     drift 守卫 scripts/engine_descriptor_drift.py 对账——新增引擎只落 descriptor。
     """
-    from src.domains.runtime.engine.os_adapter import find_cli
+    from src.domains.runtime.engine.os_adapter import find_cli_candidates
     from src.domains.runtime.engine.descriptor import get_registry
     known = get_registry().discover_map()
     results = []
     for name, info in known.items():
-        cli_path = find_cli(info["cli"])
+        # PR #2272 F1：候选序扫描（与执行侧 _capable_cli_path 同源）。
+        # find_cli 只取第一个命中（PATH 优先），双版本宿主上会拿外部版做单点
+        # 能力判定——内部版明明放行 acp，discover 却报 installed=False，引擎行
+        # 永不上报（任务无处派发）。改为逐候选跑能力探测，取第一个 capable 命中。
+        candidates = find_cli_candidates(info["cli"])
+        cli_path = candidates[0] if candidates else ""
         installed = bool(cli_path)
         # CLI 同名防误识别（2026-11-10 实证）：`aishell` 不是 dsh 发行版的独占名——
         # 其它 aishell 工具（如 DevSpace 镜像内同名 CLI）同样命中 find_cli。能力判别走
@@ -483,13 +488,23 @@ def discover_backends() -> list[dict]:
         #   "codearts_acp" → codearts_acp_capable：内部版 codearts 放行 `acp` 子命令
         #     （公网 26.x BLOCKED_COMMANDS2 封禁 → installed=False，防假引擎行注册——
         #      服务端 register 会把上报的引擎行点亮 online，假行 = 派单黑洞）
+        # 候选级语义：任一候选 capable 即 installed，cli_path 取该 capable 候选
+        # （探测按 cli_path 缓存，多候选只各付一次 --help 成本）。
         _cap = info.get("capability")
-        if installed and _cap:
+        if candidates and _cap:
             _checker = _CAPABILITY_CHECKERS.get(_cap)
             if _checker:
                 import importlib
                 _mod = importlib.import_module(_checker[0])
-                installed = bool(cli_path) and getattr(_mod, _checker[1])(cli_path)
+                _capable = ""
+                for _path in candidates:
+                    if getattr(_mod, _checker[1])(_path):
+                        _capable = _path
+                        break
+                if _capable:
+                    cli_path = _capable
+                else:
+                    installed = False
         # 反能力闸门（PR #2272 过渡）：同一 CLI 双 descriptor（codearts/codearts-acp）
         # 期间，强形态（acp）可用的二进制不得同时注册弱形态（ndjson）引擎行——
         # 实证内部 2.02 同时放行 `acp` 与 `run`，双行注册 = 同一 CLI 出两个引擎，
@@ -497,6 +512,8 @@ def discover_backends() -> list[dict]:
         # 判据复用 codearts_acp_capable（共享缓存，探测成本零增量）：
         #   内部 2.02（acp 放行）→ codearts 不识别，只出 codearts-acp；
         #   公网 26.x（acp 封禁）→ 仅识别 codearts。
+        # PR #2272 F1：闸门同样吃候选序——任一候选放行 acp 即拒绝弱形态行
+        # （双版本宿主上不能因 PATH 命中恰是公网版就保留弱形态）。
         # modes 落地后 codearts-acp descriptor 并入 modes、本闸门随之废除。
         _reject = info.get("reject_capability")
         if installed and _reject:
@@ -504,8 +521,10 @@ def discover_backends() -> list[dict]:
             if _checker:
                 import importlib
                 _mod = importlib.import_module(_checker[0])
-                if getattr(_mod, _checker[1])(cli_path):
-                    installed = False
+                for _path in candidates:
+                    if getattr(_mod, _checker[1])(_path):
+                        installed = False
+                        break
         results.append({
             "name": name,
             "installed": installed,

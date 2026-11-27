@@ -63,6 +63,91 @@ _PROC_KILL_WAIT = 5.0
 #    （aishell_acp.py:502 / hermes_acp.py:739,2181 / hwcloud_acp.py:588，
 #    QA 第 4 轮 C1' 裁定对齐，不再独立占位）。
 _EVENT_PUMP_INTERVAL = 0.05
+# ④ 子进程遗言落袋余量：EOF 收口后等 stderr 末行写完的短暂 sleep。
+#    0.1s = 2× _EVENT_PUMP_INTERVAL 口径（同模块既有节拍），非实测约束。
+_CRASH_TAIL_GRACE = 0.1
+# PR #2272 F3：ACP 模式默认数据目录（folder-trust 必须写到 CLI 实际读取的位置）。
+# 实测口径（2026-11-27，本机内部 2.02）：无 KERNEL_DATA_DIR 时 kernel 日志与
+# opencode.db 均落 ~/.local/share/opencode（XDG_DATA_HOME 可覆盖，与
+# usage_collect.py:95 同一约定）——settings.json 同源。~/.codeartsdoer/cli-data
+# 是 ndjson/run 模式显式 setdefault 的口径（engine/codearts.py:177），不是 ACP
+# 默认读取位置；此前把信任预写落到那里 = 纯净机静默 no-op（架构守护 F3）。
+# 显式 KERNEL_DATA_DIR（get_env quirk 6 注入或运维覆盖）优先级最高。
+_OPENCODE_DATA_DIRNAME = "opencode"
+
+
+def _acp_data_dir(env: dict | None) -> str:
+    """folder-trust 写入目录 = CLI 实际读取的数据目录（PR #2272 F3 单源）。
+
+    优先级：env KERNEL_DATA_DIR（quirk 6 隔离注入 / 运维显式覆盖）→
+    XDG_DATA_HOME/<opencode> → ~/.local/share/<opencode>（CLI 默认同源）。
+    """
+    env = env or {}
+    if env.get("KERNEL_DATA_DIR"):
+        return env["KERNEL_DATA_DIR"]
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share")
+    return os.path.join(data_home, _OPENCODE_DATA_DIRNAME)
+
+
+class _FolderTrustLock:
+    """folder-trust 读改写的跨平台文件锁（PR #2272 F4）。
+
+    POSIX 用 fcntl.flock；Windows 用 msvcrt.locking（本仓 os_adapter 明确
+    登记了 codearts 的 Windows 安装位，prepare_env 不能在该平台静默 no-op）。
+    两者皆不可用（非预期平台）时退化为无锁执行并留痕——信任写入失败本就
+    不阻断任务（prepare_env 宽 except 语义），锁缺失同理降级而非吞掉整步。
+    """
+
+    def __init__(self, lock_path: str):
+        self._path = lock_path
+        self._fh = None
+
+    def __enter__(self):
+        self._fh = open(self._path, "w")
+        try:
+            import fcntl
+            fcntl.flock(self._fh, fcntl.LOCK_EX)
+        except ImportError:
+            # Windows: msvcrt.locking（Linux stubs 无该属性，用 getattr 兜住
+            # 静态检查；运行时本分支只在 fcntl 不可用的平台上触达）
+            try:
+                import msvcrt
+                _lock = getattr(msvcrt, "LK_LOCK", None)
+                _fn = getattr(msvcrt, "locking", None)
+                if _lock is None or _fn is None:
+                    raise ImportError("msvcrt.locking unavailable")
+                self._fh.seek(0)
+                _fn(self._fh.fileno(), _lock, 1)
+            except (ImportError, OSError) as e:
+                log.warning(f"folder-trust lock unavailable, "
+                            f"proceeding unlocked: {e}")
+        except OSError as e:
+            log.warning(f"folder-trust flock failed, proceeding unlocked: {e}")
+        return self
+
+    def __exit__(self, *exc):
+        if self._fh is None:
+            return False
+        try:
+            import fcntl
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+        except (ImportError, OSError):
+            try:
+                import msvcrt
+                _unlock = getattr(msvcrt, "LK_UNLCK", None)
+                _fn = getattr(msvcrt, "locking", None)
+                if _unlock is not None and _fn is not None:
+                    self._fh.seek(0)
+                    _fn(self._fh.fileno(), _unlock, 1)
+            except (ImportError, OSError):
+                pass
+        try:
+            self._fh.close()
+        except OSError:
+            pass
+        self._fh = None
+        return False
 
 
 def _custom_provider_keys() -> str:
@@ -236,27 +321,22 @@ class CodeArtsACPBackend:
         find_cli 返回 PATH/兜底的第一个命中，不区分外部版 26.x 与内部版 2.x
         （8090 实测：PATH 上有 26.11.11、runtime 包里有 2.02 时，find_cli 命中
         外版，`codearts acp` 直接 not supported exit 1）。本引擎的执行器必须
-        是内部版——按 find_cli 全部候选序逐个跑 codearts_acp_capable 行为探测
+        是内部版——按候选序逐个跑 codearts_acp_capable 行为探测
         （缓存生效，单候选成本一次 --help），返回第一个放行 acp 的路径；
         全部落空回退 find_cli 原值（discover 闸门会以同一判据拒绝注册，
         行为一致不漂移）。
+        PR #2272 F1：候选枚举下沉到 os_adapter.find_cli_candidates，
+        discover 侧（executor.discover_backends）与执行侧同一候选序，
+        双版本选型口径单源。
         """
         try:
-            from src.domains.runtime.engine.os_adapter import engine_search_paths
+            from src.domains.runtime.engine.os_adapter import find_cli_candidates
         except Exception:
             return find_cli_fn("codearts")
-        candidates: list[str] = []
-        _hit = find_cli_fn("codearts")
-        if _hit:
-            candidates.append(_hit)
-        candidates.extend(engine_search_paths("codearts"))
-        seen: set = set()
-        for path in candidates:
-            if not path or path in seen:
-                continue
-            seen.add(path)
+        for path in find_cli_candidates("codearts"):
             if codearts_acp_capable(path):
                 return path
+        _hit = find_cli_fn("codearts")
         return _hit or ""
 
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
@@ -320,10 +400,12 @@ class CodeArtsACPBackend:
         """Issue #471-C2(ACP)：per-task 预写 codearts folder-trust，根治无 TTY exit 1。
 
         与 codearts run 运行时（agent.py _prepare_codearts_data_dir）不同：ACP
-        依赖宿主 cli-data 的 opencode.db / provider 配置，故**不重定向
-        KERNEL_DATA_DIR**（重定向会触发空库 migration 等已知问题），只把任务
-        cwd 幂等并入（宿主）cli-data 的 trustedFolders，保留 enabled 标志
-        （精确放行，而非全局关信任）。并发多任务用 flock 串行化读改写。
+        依赖宿主数据目录的 opencode.db / provider 配置，故不重定向 per-task
+        KERNEL_DATA_DIR（重定向会触发空库 migration 等已知问题），只把任务
+        cwd 幂等并入 CLI 实际读取的数据目录（_acp_data_dir，PR #2272 F3 单源）
+        的 trustedFolders，保留 enabled 标志（精确放行，而非全局关信任）。
+        并发多任务用 _FolderTrustLock 串行化读改写（PR #2272 F4：POSIX
+        fcntl / Windows msvcrt，不再顶层 import fcntl 让 Windows 静默 no-op）。
 
         调用点：executor._stream_acp 已有 prepare_env 钩子（token 文件用途
         dsh 在用），本方法返回 None 即可（返回值仅 dsh 用于 token 清理）。
@@ -331,20 +413,13 @@ class CodeArtsACPBackend:
         无 trust 时 codearts acp 在 initialize/session/new 阶段
         「文件夹未被信任: <cwd>」exit 1 → worker 熔断循环）。
         """
-        import fcntl
         try:
             from src.domains.runtime.engine.codearts import write_trust_settings
-            from src.domains.runtime.engine.os_adapter import home_dir
-            data_dir = env.get("KERNEL_DATA_DIR") or os.path.join(
-                home_dir(), ".codeartsdoer", "cli-data")
+            data_dir = _acp_data_dir(env)
             os.makedirs(data_dir, exist_ok=True)
             lock_path = os.path.join(data_dir, ".folder-trust.lock")
-            with open(lock_path, "w") as _lf:
-                fcntl.flock(_lf, fcntl.LOCK_EX)
-                try:
-                    write_trust_settings(data_dir, [cwd or os.getcwd()])
-                finally:
-                    fcntl.flock(_lf, fcntl.LOCK_UN)
+            with _FolderTrustLock(lock_path):
+                write_trust_settings(data_dir, [cwd or os.getcwd()])
         except Exception as e:  # noqa: BLE001 - 信任预写失败不阻断任务，留痕即可
             log.warning(f"codearts-acp prepare_env folder-trust failed: {e}")
         return None
@@ -492,11 +567,12 @@ class CodeArtsACPBackend:
                            "prompt": [{"type": "text", "text": prompt}]},
             }) + "\n").encode("utf-8"))
 
-            # 事件泵：prompt 结束或超时前持续吐流
+            # 事件泵：prompt 结束、子进程 EOF 或超时前持续吐流
             deadline = None  # 由 max_exec_seconds 控制等待，不额外实现
             import time as _t
             deadline = _t.monotonic() + max_exec_seconds
             timed_out = False
+            crashed = False
             while True:
                 with queue_lock:
                     batch = list(event_queue)
@@ -504,6 +580,13 @@ class CodeArtsACPBackend:
                 for evt in batch:
                     yield evt
                 if prompt_done.is_set():
+                    break
+                # PR #2272 F2：子进程 EOF 提前收口——stdout 关闭 + 进程已退出
+                # 且 prompt 未答完 = 子进程崩溃/异常退出。此前会按满
+                # max_exec_seconds 空等并把原因误写成 prompt timeout，真实
+                # 病因（stderr 遗言）被丢弃；现在立即收口并带出末 20 行遗言。
+                if reader_done.is_set() and proc.poll() is not None:
+                    crashed = True
                     break
                 if _t.monotonic() > deadline:
                     timed_out = True
@@ -523,6 +606,20 @@ class CodeArtsACPBackend:
                     "oc_session_id": new_session_id, "text": "",
                     "stderr": f"prompt timeout ({max_exec_seconds}s)",
                     "errors": ["prompt timeout"],
+                })
+                return
+
+            if crashed:
+                # 等 stderr 末行落袋（_CRASH_TAIL_GRACE），把子进程遗言带出来
+                _t.sleep(_CRASH_TAIL_GRACE)
+                _tail = ("".join(stderr_tail)).strip()[:300]
+                _exit = proc.poll()
+                _why = f"agent process exited early (exit={_exit})"
+                yield ("done", {
+                    "rc": -1, "exit_code": -1, "session_id": new_session_id,
+                    "oc_session_id": new_session_id, "text": "",
+                    "stderr": f"{_why}\n{_tail}" if _tail else _why,
+                    "errors": [_why],
                 })
                 return
 

@@ -287,19 +287,35 @@ def engine_search_paths(engine_name: str) -> list[str]:
     return candidates
 
 
+def find_cli_candidates(cli_name: str) -> list[str]:
+    """枚举 CLI 全部候选路径（PR #2272 F1：discover/执行侧候选序单源）。
+
+    顺序与 find_cli 完全一致：PATH (which) 命中在前，engine_search_paths
+    安装位兜底在后；只返回实际存在的可执行文件，去重保序。
+    双版本宿主（PATH 上外部版 26.x + 安装位内部版 2.x）下，find_cli 只返回
+    第一个命中，「哪个版本具备哪种能力」的判定就被逼成单点猜测——discover
+    侧曾据此把内部版误判为不可用。候选枚举让能力探测
+    （descriptor capability / reject_capability）逐个扫描，与执行侧
+    CodeArtsACPBackend._capable_cli_path 同源，杜绝两侧选型漂移。
+    """
+    candidates: list[str] = []
+    hit = which(cli_name)
+    if hit:
+        candidates.append(hit)
+    for path in engine_search_paths(cli_name):
+        if path and os.path.isfile(path) and path not in candidates:
+            candidates.append(path)
+    return candidates
+
+
 def find_cli(cli_name: str) -> str:
     """查找 CLI 路径（跨平台）。
 
     优先级：PATH (which) → Windows 常见安装路径。
-    返回空字符串表示未找到。
+    返回空字符串表示未找到。语义 = find_cli_candidates 的第一个候选。
     """
-    path = which(cli_name)
-    if path:
-        return path
-    for p in engine_search_paths(cli_name):
-        if p and os.path.isfile(p):
-            return p
-    return ""
+    candidates = find_cli_candidates(cli_name)
+    return candidates[0] if candidates else ""
 
 
 def engine_skill_dirs(engine_name: str) -> list[str]:

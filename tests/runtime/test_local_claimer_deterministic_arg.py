@@ -1,6 +1,6 @@
 """Regression guard: local_claimer deterministic claim must pass keyword arg.
 
-2026-11-25 实证（aw11f-3db 本机 codearts-acp id=39 派单实证发现）：service.claim
+2026-11-25 实证（a local verification host 本机 codearts-acp id=39 派单实证发现）：service.claim
 签名在 Issue #520 插入 expected_task_id / expected_event_seq 位置参数后，
 local_claimer._claim_deterministic_locally 里的 `claim(rid, True)` 的 True
 错位传给 expected_task_id → claim 走 bound 分支 `WHERE id=True AND event_seq=NULL`

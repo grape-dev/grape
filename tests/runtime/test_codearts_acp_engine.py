@@ -307,6 +307,41 @@ class TestStreamExecuteFakeEngine:
         assert done["rc"] == -1
         assert "timeout" in done["stderr"]
 
+    def test_prompt_phase_crash_closes_early_with_last_words(
+            self, fake_cli, tmp_path):
+        """PR #2272 F2：prompt 期间子进程崩溃 → EOF 提前收口 + 遗言带出。
+
+        修复前：崩溃后按满 max_exec_seconds 空等、原因误写 prompt timeout，
+        stderr 遗言丢弃。修复后：立即收口，errors=exited early、stderr 含遗言。
+        """
+        import time as _time
+        script = fake_cli
+        with open(script, encoding="utf-8") as f:
+            body = f.read()
+        # 假引擎答完 initialize/session/new 后在 prompt 阶段崩溃退出
+        body = body.replace(
+            'elif method == "session/prompt":',
+            'elif method == "session/prompt":\n'
+            '        sys.stderr.write("boom: agent crashed\\n")\n'
+            '        sys.stderr.flush()\n'
+            '        sys.exit(3)')
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(body)
+        t0 = _time.monotonic()
+        events = self._collect(
+            CodeArtsACPBackend().stream_execute(
+                prompt="hi", cwd=str(tmp_path), max_exec_seconds=30))
+        elapsed = _time.monotonic() - t0
+        done = [d for t, d in events if t == "done"][0]
+        # 不等满超时窗口（修复前实测 elapsed ≈ max_exec_seconds）
+        assert elapsed < 10
+        assert done["exit_code"] == -1
+        assert done["rc"] == -1
+        assert "exited early" in done["errors"][0]
+        assert "exit=3" in done["errors"][0]
+        # 子进程遗言必须进入 stderr（修复前被丢弃）
+        assert "boom: agent crashed" in done["stderr"]
+
 
 # ────────────────────────────────────────────────────────────────
 # ④ 接入面完整性（descriptor/注册表对账的引擎侧补充断言）
@@ -388,28 +423,59 @@ class TestDiscoverRejectGate:
     acp 放行（内部 2.02）→ 仅 codearts-acp；acp 封禁（公网 26.x）→ 仅 codearts。
     """
 
-    def _discover(self, monkeypatch, cli_path, acp_capable):
+    def _discover(self, monkeypatch, candidates, capable):
+        """candidates: codearts 候选路径序；capable: 其中放行 acp 的路径集合。"""
         from src.domains.runtime.agents import codearts_acp as ca
-        ca.codearts_acp_capable._cache.clear()
-        monkeypatch.setattr("src.domains.runtime.engine.os_adapter.find_cli",
-                            lambda name: cli_path if name == "codearts" else "")
+        monkeypatch.setattr(
+            "src.domains.runtime.engine.os_adapter.find_cli_candidates",
+            lambda name: list(candidates) if name == "codearts" else [])
         monkeypatch.setattr(ca, "codearts_acp_capable",
-                            lambda p: acp_capable)
+                            lambda p: p in set(capable))
         from src.domains.runtime.agents.executor import discover_backends
         rows = {r["name"]: r for r in discover_backends()}
         return rows["codearts"], rows["codearts-acp"]
 
     def test_internal_2x_only_registers_acp_row(self, monkeypatch, tmp_path):
         """内部 2.02（acp 放行）：codearts 不识别、codearts-acp 出行。"""
+        inner = str(tmp_path / "internal-codearts")
         codearts, codearts_acp = self._discover(
-            monkeypatch, str(tmp_path / "codearts"), acp_capable=True)
+            monkeypatch, [inner], capable=[inner])
         assert codearts["installed"] is False
         assert codearts_acp["installed"] is True
+        assert codearts_acp["cli_path"] == inner
 
     def test_public_26x_only_registers_ndjson_row(self, monkeypatch, tmp_path):
         """公网 26.x（acp 封禁）：仅 codearts（ndjson）出行。"""
+        pub = str(tmp_path / "public-codearts")
         codearts, codearts_acp = self._discover(
-            monkeypatch, str(tmp_path / "codearts"), acp_capable=False)
+            monkeypatch, [pub], capable=[])
+        assert codearts["installed"] is True
+        assert codearts_acp["installed"] is False
+
+    def test_dual_version_acp_row_wins_internal_path(
+            self, monkeypatch, tmp_path):
+        """PR #2272 F1：PATH 公网 26.x + 安装位内部 2.02（discover 级）。
+
+        修复前：discover 用 find_cli 单点命中（PATH 公网版）做能力判定 →
+        codearts-acp installed=False、弱形态 ndjson 行反被保留——内部版
+        明明放行 acp，引擎行却永不上报。修复后：候选序扫描选出 capable
+        的内版注册 acp 行（cli_path=内版），任一候选放行 acp 即拒绝弱形态。
+        """
+        pub = str(tmp_path / "public-codearts")
+        inner = str(tmp_path / "internal-codearts")
+        codearts, codearts_acp = self._discover(
+            monkeypatch, [pub, inner], capable=[inner])
+        assert codearts_acp["installed"] is True
+        assert codearts_acp["cli_path"] == inner
+        assert codearts["installed"] is False
+
+    def test_dual_version_public_only_capable_keeps_ndjson(
+            self, monkeypatch, tmp_path):
+        """反向对照：候选全不放行 acp → ndjson 行保留（不误杀纯净公网宿主）。"""
+        pub = str(tmp_path / "public-codearts")
+        inner = str(tmp_path / "another-public-codearts")
+        codearts, codearts_acp = self._discover(
+            monkeypatch, [pub, inner], capable=[])
         assert codearts["installed"] is True
         assert codearts_acp["installed"] is False
 
@@ -526,6 +592,12 @@ class TestPrepareEnvFolderTrust:
     prepare_env 幂等并入任务 cwd，保留 enabled 标志，不重定向 KERNEL_DATA_DIR。
     """
 
+    @pytest.fixture(autouse=True)
+    def _isolate_xdg(self, monkeypatch):
+        """F3：默认数据目录口径受 XDG_DATA_HOME 影响，逐用例隔离。"""
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+
+
     def _make_settings(self, data_dir, enabled=True, folders=None):
         import json as _json
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -536,7 +608,7 @@ class TestPrepareEnvFolderTrust:
     def test_trusts_task_cwd_keeps_enabled(self, tmp_path, monkeypatch):
         import json as _json
         monkeypatch.setenv("HOME", str(tmp_path))
-        data_dir = tmp_path / ".codeartsdoer" / "cli-data"
+        data_dir = tmp_path / ".local" / "share" / "opencode"
         self._make_settings(data_dir, enabled=True)
         CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
         cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
@@ -546,7 +618,7 @@ class TestPrepareEnvFolderTrust:
     def test_idempotent_no_duplicates(self, tmp_path, monkeypatch):
         import json as _json
         monkeypatch.setenv("HOME", str(tmp_path))
-        data_dir = tmp_path / ".codeartsdoer" / "cli-data"
+        data_dir = tmp_path / ".local" / "share" / "opencode"
         self._make_settings(data_dir)
         backend = CodeArtsACPBackend()
         backend.prepare_env({}, cwd="/opt/grape")
@@ -571,7 +643,7 @@ class TestPrepareEnvFolderTrust:
         import json as _json
         import threading
         monkeypatch.setenv("HOME", str(tmp_path))
-        data_dir = tmp_path / ".codeartsdoer" / "cli-data"
+        data_dir = tmp_path / ".local" / "share" / "opencode"
         self._make_settings(data_dir)
         backend = CodeArtsACPBackend()
         cwds = [f"/opt/grape-{i}" for i in range(8)]
@@ -586,11 +658,72 @@ class TestPrepareEnvFolderTrust:
     def test_corrupt_settings_does_not_raise(self, tmp_path, monkeypatch):
         """settings.json 损坏/不可写：不抛异常，仅告警（不阻断任务）。"""
         monkeypatch.setenv("HOME", str(tmp_path))
-        data_dir = tmp_path / ".codeartsdoer" / "cli-data"
+        data_dir = tmp_path / ".local" / "share" / "opencode"
         data_dir.mkdir(parents=True)
         (data_dir / "settings.json").write_text("not-json{", encoding="utf-8")
         # 不抛即过（损坏文件场景 write_trust_settings 会重建/告警）
         CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+
+    def test_default_data_dir_is_cli_default_opencode_dir(
+            self, tmp_path, monkeypatch):
+        """PR #2272 F3：无 KERNEL_DATA_DIR 时预写必须落 CLI 默认数据目录。
+
+        实测口径：内部 2.02 无 KERNEL_DATA_DIR 时读 ~/.local/share/opencode
+        （2026-11-27 kernel 日志与 opencode.db 均落此）。修复前误写
+        ~/.codeartsdoer/cli-data（ndjson/run 模式口径）= 纯净机静默 no-op。
+        """
+        import json as _json
+        monkeypatch.setenv("HOME", str(tmp_path))
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+        cfg = _json.loads((tmp_path / ".local" / "share" / "opencode"
+                           / "settings.json").read_text(encoding="utf-8"))
+        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+        # 误口径位置不得出现新写入
+        assert not (tmp_path / ".codeartsdoer" / "cli-data"
+                    / "settings.json").exists()
+
+    def test_xdg_data_home_overrides_default_dir(self, tmp_path, monkeypatch):
+        """XDG_DATA_HOME 覆盖默认数据目录（与 usage_collect 同一约定）。"""
+        import json as _json
+        xdg = tmp_path / "xdgdata"
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+        cfg = _json.loads((xdg / "opencode" / "settings.json")
+                          .read_text(encoding="utf-8"))
+        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+
+    def test_kernel_data_dir_env_wins_over_default(self, tmp_path, monkeypatch):
+        """显式 KERNEL_DATA_DIR（quirk 6 / 运维覆盖）优先于默认口径。"""
+        import json as _json
+        monkeypatch.setenv("HOME", str(tmp_path))
+        data_dir = tmp_path / "explicit-data"
+        env = {"KERNEL_DATA_DIR": str(data_dir)}
+        CodeArtsACPBackend().prepare_env(env, cwd="/opt/grape")
+        cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
+        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+
+    def test_lock_degrades_to_unlocked_when_fcntl_unavailable(
+            self, tmp_path, monkeypatch):
+        """PR #2272 F4：fcntl 不可用（Windows/异常平台）时锁降级不吞步。
+
+        修复前 prepare_env 顶层 `import fcntl` 在 Windows 直接 ImportError
+        被宽 except 吞掉 → 信任预写整步静默 no-op；修复后降级为无锁执行
+        并留痕，信任照常落盘。
+        """
+        import json as _json
+        import fcntl as _fcntl_mod
+        monkeypatch.setenv("HOME", str(tmp_path))
+        data_dir = tmp_path / ".local" / "share" / "opencode"
+        self._make_settings(data_dir)
+
+        def _no_fcntl(*_a, **_k):
+            raise ImportError("no fcntl on this platform")
+        monkeypatch.setattr(_fcntl_mod, "flock", _no_fcntl)
+        # Linux 上 msvcrt 也不可用 → 两条锁路径全落空，走无锁降级
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")  # 不抛
+        cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
+        assert "/opt/grape" in cfg["security"]["trustedFolders"]
 
 
 class TestCapableCliPathSelection:

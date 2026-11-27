@@ -77,3 +77,43 @@ def test_find_cli_fallback_hits_codearts_runtime_package(monkeypatch, tmp_path):
     monkeypatch.setattr("src.domains.runtime.engine.os_adapter.which",
                         lambda n: "")
     assert find_cli("codearts") == str(cli)
+
+
+def test_find_cli_candidates_scan_all_versions(monkeypatch, tmp_path):
+    """PR #2272 F1：候选枚举 = PATH 命中在前 + 存在的安装位兜底在后。
+
+    缺失候选剔除、顺序与 find_cli 一致；find_cli 语义 = 首候选。
+    """
+    if sys.platform == "win32":
+        return
+    pub = tmp_path / "public" / "codearts"
+    pub.parent.mkdir()
+    pub.write_text("#!/bin/sh\n", encoding="utf-8"); pub.chmod(0o755)
+    inner = tmp_path / "runtime" / "codearts" / "installers" / "bin" / "codearts"
+    inner.parent.mkdir(parents=True)
+    inner.write_text("#!/bin/sh\n", encoding="utf-8"); inner.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("src.domains.runtime.engine.os_adapter.which",
+                        lambda n: str(pub) if n == "codearts" else "")
+    from src.domains.runtime.engine.os_adapter import find_cli_candidates
+    cands = find_cli_candidates("codearts")
+    assert cands[0] == str(pub)
+    assert str(inner) in cands
+    # ~/.local/bin/codearts 不存在 → 不进候选
+    assert os.path.join(str(tmp_path), ".local", "bin", "codearts") not in cands
+    # find_cli = 首候选（语义不变）
+    assert find_cli("codearts") == cands[0]
+
+
+def test_find_cli_candidates_dedupe(monkeypatch, tmp_path):
+    """同一文件被 which 与安装位同时命中时去重保序。"""
+    if sys.platform == "win32":
+        return
+    inner = tmp_path / "runtime" / "codearts" / "installers" / "bin" / "codearts"
+    inner.parent.mkdir(parents=True)
+    inner.write_text("#!/bin/sh\n", encoding="utf-8"); inner.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("src.domains.runtime.engine.os_adapter.which",
+                        lambda n: str(inner))
+    from src.domains.runtime.engine.os_adapter import find_cli_candidates
+    assert find_cli_candidates("codearts") == [str(inner)]
