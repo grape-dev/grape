@@ -1829,7 +1829,13 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     _task_repo = _ptag_row[3] or ""
                     _task_uid = _ptag_row[4] or 0
                 # Requeue
-                c2.execute("UPDATE agent_tasks SET status='queued', started_at=NULL WHERE id=? AND status IN ('dispatched','running')", (task_id,))
+                # Issue #3635：手工重派回队同样刷新 900s 硬窗口计时基线（与回收/回炉
+                # 各路径一致，防旧 created_at 在下一轮 sweep 立即误判死）。
+                from src.domains.runtime.engine.service import _queued_baseline_set_fragment
+                _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
+                c2.execute("UPDATE agent_tasks SET status='queued', started_at=NULL"
+                           + _qbs_sql + " WHERE id=? AND status IN ('dispatched','running')",
+                           _qbs_param + (task_id,))
                 _requeued = c2.rowcount > 0
                 if _requeued:
                     # Release busy slot on old runtime（统一收口 release_busy_slot）

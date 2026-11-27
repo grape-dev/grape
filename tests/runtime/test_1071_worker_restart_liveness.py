@@ -116,7 +116,9 @@ def test_sweep_kills_task_without_activity():
     _sweep_pending_self_report_timeouts()
     row = _status(tid)
     assert row[0] == "timeout_failed", f"真死任务没被判死: {row}"
-    assert "PENDING_SELF_REPORT_TIMEOUT" in (row[2] or ""), f"缺来源标记: {row[2]}"
+    # Issue #3635：无执行痕迹的任务优先 no_session 文案（排障指向「认领方未建会话」，
+    # 而非误导成「worker 未自报」）；已挂满完整自报窗口也同样。
+    assert "PENDING_NO_SESSION_TIMEOUT" in (row[2] or ""), f"缺来源标记: {row[2]}"
 
 
 def test_sweep_handles_legacy_naive_timestamp_with_activity():
