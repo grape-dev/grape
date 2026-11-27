@@ -1468,7 +1468,11 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                 # P2-7: 路径 A 用 bot token，路径 B 用用户 token。方言强制 B（如 gitlab_v4）时
                 # 即便配了全局 bot token 也不能拿它当 webhook 密钥——PAT 会随
                 # X-Gitlab-Token 外泄给项目维护者，且 DB 侧密钥为空会让投递全 404。
-                _wh_token = api_token if _owner_webhook else (_create_global_bot_token or api_token)
+                _path_token = api_token if _use_path_b else (_create_global_bot_token or api_token)
+                # github_web（_owner_webhook）：查/建 hook 需要仓库 admin，GitHub 上的
+                # 平台机器人通常只有 push（POST /hooks 被伪造成 404），因此无论路径 A/B
+                # 都用提交者（仓库所有者）令牌；其它方言沿用 _path_token 的选择。
+                _wh_token = api_token if _owner_webhook else _path_token
                 existing_id = _hcfg["find_webhook"](_wh_token, owner, repo_name, webhook_url)
                 wh_col = _hcfg["db_token_field"]
                 _bot_token_col = _hcfg["db_bot_token_field"]
@@ -2210,7 +2214,13 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         # Issue #372: GitHub 路径 B——无可用 GitHub bot token 时跳过 bot 协作者
         _gh_use_path_b = not _gh_bot_token
         import secrets as _secrets
-        _gh_webhook_secret = _secrets.token_urlsafe(32) if _gh_use_path_b else ""
+        from src.domains.mgmt.user.db import (
+            clear_managed_repo_webhook_token as _clear_gh_webhook_token,
+            get_webhook_secret as _gh_stored_secret_of)
+        # Issue #4787(A8)：GitHub 方言恒为「所有者令牌 + 随机密钥」模式，与是否配了全局
+        # bot 无关；_owner_webhook_mode 是该判定的单一来源，三个托管入口共用。
+        _gh_owner_webhook = _owner_webhook_mode(_hcfg, _gh_use_path_b)
+        _gh_webhook_secret = _secrets.token_urlsafe(32) if _gh_owner_webhook else ""
 
         try:
             # Issue #455: 托管前归属/权限前置校验（GitHub）——非所有者/无管理员权限
@@ -2232,10 +2242,14 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 return {"info": _info, "login": _login, "perms": _perms}
 
             try:
-                # 仓库级显式绑定（source=rc）时用绑定的 bot PAT 预检；其余沿用
-                # 用户 OAuth（全局 bot 路径 A 尚未成为协作者，用户身份才可读权限）。
+                # 预检必须用「真正会去建 hook 的那个身份」：github_web 的 hook 一律由
+                # 仓库所有者令牌创建（见下方 _path_b_owner_token()），这里若用绑定 bot
+                # PAT 判 admin，bot 只有 push 时会在建 hook 之前 403，把本 Issue 修好的
+                # 路径整段挡掉。rc 无显式 owner 令牌时 resolve_owner_token 本就回落到
+                # rc 令牌，行为不变；非 rc 来源仍走用户 OAuth（未成为协作者时只有它
+                # 能读权限）。
                 if _gh_source == "rc":
-                    _gh_pre = _gh_precheck(api_token)
+                    _gh_pre = _gh_precheck(_owner_token or api_token)
                 else:
                     _gh_pre = with_oauth_token(user, provider, _gh_precheck)
             except RuntimeError as _gh_pre_err:
@@ -2278,8 +2292,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     user, provider,
                     lambda t: _find_hook(t, owner, repo_name, webhook_url))
             if existing_id:
-                # Issue #372 R6.2: 路径 B 复用已有 webhook 时密钥不匹配 → 删旧重建
-                if _gh_use_path_b:
+                # Issue #372 R6.2 / Issue #4787(A8)：复用已有 webhook 必须确认「库里的
+                # 密钥就是这个 hook 的密钥」。所有者模式下库里没有密钥 = 该 hook 是按
+                # 「令牌即密钥」建的旧形态 → 删旧重建；有密钥则原样复用，绝不另生成新
+                # 密钥（换密钥会与上游 hook 不一致，投递全 401/403）。
+                _gh_known_secret = _gh_stored_secret_of(repo_key) if _gh_owner_webhook else ""
+                if _gh_use_path_b or (_gh_owner_webhook and not _gh_known_secret):
                     try:
                         _hcfg["remove_webhook"](_path_b_owner_token(), owner, repo_name, existing_id)
                         existing_id = None
@@ -2287,6 +2305,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                         log.warning(f"host_repo GitHub: remove old webhook failed (will reuse): {_re}")
                         _gh_webhook_secret = ""  # P1-1: 删失败时不写新密钥
                         api_token = ""  # §31: 也不写用户 token（刷新后 stale），让验证 loud fail
+                elif _gh_known_secret:
+                    _gh_webhook_secret = _gh_known_secret
             if existing_id:
                 # Issue #372 §16.3a: 先检查 bot 协作者状态，error 时降级到路径 B（再写 DB）
                 _bot_result = {"bot_collaborator_needed": False}
@@ -2315,8 +2335,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                 _gh_use_path_b = False
                                 _gh_webhook_secret = ""
                 if existing_id:
-                    # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
-                    _gh_db_wh_token = "" if _gh_use_path_b else api_token
+                    # P1-2 / Issue #4787(A8)：owner 模式（含路径 B）一律写空串。鉴权读侧
+                    # get_repo_webhook_config 优先级是「rc 凭据 → 平台 webhook 列 →
+                    # webhook_secret」，列里残留令牌会盖掉随机密钥 → 验签失败（投递 403）。
+                    _gh_db_wh_token = "" if (_gh_use_path_b or _gh_owner_webhook) else api_token
                     user_db.add_managed_repo(repo_key, owner, repo_name, webhook_id=existing_id,
                                              **{_hcfg["db_token_field"]: _gh_db_wh_token,
                                                 _hcfg["db_bot_token_field"]: ("" if _gh_use_path_b else _gh_bot_token)},
@@ -2324,6 +2346,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                              host_user_id=(user["id"] if _gh_use_path_b else 0), webhook_secret=_gh_webhook_secret,
                                              # Issue #4241：落盘本次实际注册地址
                                              webhook_url=webhook_url)
+                    if _gh_owner_webhook:
+                        # add_managed_repo 对空值是「保留已存值」，清平台令牌列必须显式做
+                        _clear_gh_webhook_token(repo_key, provider)
                     _gh_mark("")
                     return _finalize_host_write(
                         repo_key, {"message": "仓库已托管（复用已有 webhook）", "webhook_id": existing_id, **_bot_result})
@@ -2360,6 +2385,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                                      host_user_id=(user["id"] if _gh_use_path_b else 0), webhook_secret=_gh_webhook_secret,
                                      # Issue #4241：落盘本次实际注册地址
                                      webhook_url=webhook_url)
+            if _gh_owner_webhook:
+                # 同上：清掉平台 webhook 令牌列，验签只走 webhook_secret
+                _clear_gh_webhook_token(repo_key, provider)
             _gh_mark("")
             return _finalize_host_write(
                 repo_key, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result})

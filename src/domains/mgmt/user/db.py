@@ -2692,6 +2692,37 @@ def get_host_user_id(repo_key: str) -> "str | int":
         log.warning(f"get_host_user_id: query managed_repos failed: {e}")
     return 0
 
+def clear_managed_repo_webhook_token(repo_key: str, provider: str = "") -> bool:
+    """Issue #4787(A8)：清空平台 webhook 令牌列（保留 webhook_secret）。
+
+    鉴权读侧 ``get_repo_webhook_config`` 的优先级是「rc 凭据 → 平台 webhook 列 →
+    webhook_secret」；列里残留令牌会盖掉随机密钥，``X-Hub-Signature-256`` 校验必然
+    失败（该仓投递全 403）。``add_managed_repo`` 对空值是「保留已存值」，所以 owner
+    模式下清列必须显式执行。无物理列的平台（gitee/gitlab 终态）直接返回 False。
+    """
+    from src.kernel.repo_key import to_repo_key, parse_repo_key as _prk
+    repo_key = to_repo_key(repo_key)
+    _prov = provider or _prk(repo_key)[0]
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        _wt_col = create_provider(_prov).webhook_token_field()
+    except Exception as e:
+        log.warning(f"clear_managed_repo_webhook_token: resolve column failed ({_prov}): {e}")
+        return False
+    import re as _re
+    if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _wt_col or ""):
+        return False
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(f"UPDATE managed_repos SET {_wt_col}='' WHERE repo_key=?", (repo_key,))
+            _mg_db.commit()
+        return True
+    except Exception as e:
+        log.warning(f"clear_managed_repo_webhook_token: clear {_wt_col} failed: {e}")
+        return False
+
+
 def get_webhook_secret(repo_key: str) -> str:
     """Issue #372: 查 managed_repos.webhook_secret（webhook 验证密钥，与 token 解耦）。
 

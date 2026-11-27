@@ -9,14 +9,18 @@
 
 1. `_owner_webhook_mode`：github_web 方言恒走所有者令牌 + 随机密钥，
    gitcode/gitee 等 v5 方言维持原有路径 A/B 选择；
-2. `_is_webhook_permission_error`：`/hooks` 被 401/403/404 拒绝要单独归类，
-   不能混成“仓库不存在”；
+2. `_classify_host_failure`：`github_web` 的 `/hooks` 403/404 → 权限拒绝、401 →
+   凭据失效；`gitee_v5` 保持原分类（404 仍 repo_not_found，继续退避重试）；
 3. 三个托管入口（host_repo / create_new_repo 内联托管 / repair_host）的接线：
    建、查、删 webhook 都用所有者令牌，落库 webhook token 列写空串；
-4. 失败文案可行动（明确提示管理员权限）。
+4. 失败文案可行动（明确提示管理员权限 / 重新授权）。
+5. 行为级用例：`create_new_repo` 在 github_web 方言下即便配了全局 bot token，
+   也把提交者令牌交给 find/setup hook，并把随机密钥写进 webhook_secret。
 """
 import os
 import re
+
+import pytest
 
 from src.domains.mgmt.routes import repos
 
@@ -216,3 +220,591 @@ class TestProviderConfig:
             src = f.read()
         body = _func_body(src, "get_hosting_provider_config")
         assert '"webhook_dialect": _wd' in body
+
+# ===========================================================================
+# 4. 行为级：create_new_repo 内联托管在 github_web 方言下的令牌/密钥选择
+# ===========================================================================
+
+class TestCreateEntryBehavior:
+    """A14-2：配了全局 bot token（路径 A）时，github_web 仍必须用提交者令牌建 hook。
+
+    纯源码断言只能证明「字面量在函数体里」，这里直接驱动 create_new_repo，
+    断言 find/setup 实际收到的令牌、setup 的 secret 形态，以及 managed_repos 落库值。
+    """
+
+    REPO_KEY = "github:owner/ghrepo4787"
+
+    def _clean(self):
+        from src.kernel.session_manager import db, db_lock
+
+        with db_lock:
+            c = db.cursor()
+            for sql in ("DELETE FROM managed_repos WHERE repo_key=?",
+                        "DELETE FROM user_repos WHERE repo_key=?"):
+                try:
+                    c.execute(sql, (self.REPO_KEY,))
+                except Exception:  # noqa: BLE001 - 表可能不存在
+                    pass
+            db.commit()
+
+    def _row(self):
+        from src.kernel.session_manager import db, db_lock
+
+        with db_lock:
+            return db.cursor().execute(
+                "SELECT webhook_id, github_webhook_token, webhook_secret, host_status "
+                "FROM managed_repos WHERE repo_key=?", (self.REPO_KEY,)).fetchone()
+
+    def _patches(self, monkeypatch, seen):
+        from src.domains.mgmt.routes import repos as repos_mod
+
+        monkeypatch.setattr(repos_mod, "get_user_token_for",
+                            lambda username, user_id=0, provider="": "tok-submitter")
+        monkeypatch.setattr(repos_mod, "_fetch_and_cache", lambda *a, **kw: [])
+        monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
+                            lambda *a, **kw: None)
+        monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
+                            lambda: "http://localhost:8080/webhook/github")
+
+        class _StubProv:
+            def create_repo(self, api_token="", name="", description="", private=False, **kw):
+                return {"full_name": "owner/ghrepo4787", "owner": "owner", "name": name}
+
+        monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda provider="": _StubProv())
+
+        def _find(token, owner, repo, url):
+            seen["find"].append(token)
+            return None
+
+        def _setup(token, owner, repo, url, **kw):
+            seen["setup"].append((token, kw))
+            return 4787
+
+        cfg = {
+            "bot_token": "tok-global-bot",        # 有全局 bot → 旧行为会拿它建 hook
+            "bot_username": "grape_bot",
+            "webhook_path_b": False,
+            "webhook_dialect": "github_web",
+            "find_webhook": _find,
+            "setup_webhook": _setup,
+            "remove_webhook": lambda *a, **kw: seen["remove"].append(a[0]),
+            "db_token_field": "github_webhook_token",
+            "db_bot_token_field": "bot_github_token",
+            # github 方言的真实实现：路径 B/owner 模式才带 webhook_secret
+            "setup_webhook_kwargs": lambda secret, wh_token, path_b: (
+                {"webhook_secret": secret} if path_b else {}),
+        }
+        monkeypatch.setattr(
+            "src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
+            lambda provider: cfg)
+        monkeypatch.setattr(repos_mod, "_host_after_create_sleep", lambda s: None)
+
+    def _call(self):
+        from src.domains.mgmt.routes.repos import create_new_repo, CreateRepoBody
+
+        user = {"id": 7, "username": "u4787", "auth_type": "jwt"}
+        body = CreateRepoBody(name="ghrepo4787", provider="github", host_after_create=True)
+        return create_new_repo(body, user)
+
+    def test_github_hook_uses_submitter_token_not_global_bot(self, monkeypatch):
+        self._clean()
+        seen = {"find": [], "setup": [], "remove": []}
+        self._patches(monkeypatch, seen)
+
+        out = self._call()
+
+        assert out.get("hosted") is True, out
+        assert seen["find"] == ["tok-submitter"], seen["find"]
+        assert seen["setup"], seen
+        token, kwargs = seen["setup"][0]
+        assert token == "tok-submitter", f"建 hook 必须用提交者令牌，实际 {token}"
+        assert token != "tok-global-bot"
+
+        secret = kwargs.get("webhook_secret") or ""
+        assert secret, "github_web 建 hook 必须带随机 webhook_secret"
+        assert secret not in ("tok-submitter", "tok-global-bot"), "secret 绝不能复用令牌本身"
+
+        row = self._row()
+        assert row is not None, "托管成功必须落 managed_repos"
+        assert row[0] == 4787
+        assert row[1] == "", f"github_webhook_token 列应写空串（验签走 secret），实际 {row[1]!r}"
+        assert row[2] == secret, "落库 webhook_secret 必须与写到 hook 上的一致"
+
+        self._clean()
+
+# ===========================================================================
+# 4b. 行为级：驱动 host_repo 的 GitHub 分支（Issue #4787 的现场入口）
+# ===========================================================================
+
+
+class TestHostRepoGithubBehavior:
+    """配了全局 bot token（source=global → 路径 A）时，host_repo 的 GitHub 分支
+    仍必须用仓库所有者令牌建 hook，且落库形态是「token 列空串 + 随机 secret」。
+
+    源码字面量断言无法证明这一点：令牌在函数里被多次重绑定
+    （api_token → _owner_token → _path_b_owner_token()），只有驱动真实入口才看得见。
+    """
+
+    REPO_KEY = "github:owner/ghhost4787"
+
+    def _clean(self):
+        from src.kernel.session_manager import db, db_lock
+
+        with db_lock:
+            c = db.cursor()
+            for sql in ("DELETE FROM managed_repos WHERE repo_key=?",
+                        "DELETE FROM user_repos WHERE repo_key=?"):
+                try:
+                    c.execute(sql, (self.REPO_KEY,))
+                except Exception:  # noqa: BLE001 - 表可能不存在
+                    pass
+            db.commit()
+
+    def _drive(self, monkeypatch, seen):
+        import types
+
+        import src.domains.mgmt.routes.repos as repos_mod
+
+        monkeypatch.setattr(
+            "src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
+            lambda *a, **kw: types.SimpleNamespace(
+                ok=True, token="tok-global-bot", source="global", degraded=[]))
+        monkeypatch.setattr(repos_mod, "get_user_token_for",
+                            lambda *a, **kw: "tok-user-oauth")
+        monkeypatch.setattr(repos_mod, "with_oauth_token",
+                            lambda u, p, fn, *a, **kw: fn("tok-user-oauth"))
+        monkeypatch.setattr(repos_mod, "_repo_listable_providers",
+                            lambda: ["github", "gitcode", "gitee", "gitlab"])
+        monkeypatch.setattr(repos_mod, "_hosting_implemented_providers",
+                            lambda: ["github", "gitcode", "gitee", "gitlab"])
+        monkeypatch.setattr(repos_mod, "_host_status_marker",
+                            lambda *a, **kw: (lambda *a, **kw: None))
+        monkeypatch.setattr(
+            repos_mod, "_try_github_bot_collaborator",
+            lambda *a, **kw: {"bot_collaborator_needed": True, "bot_status": "ok"})
+        monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
+                            lambda *a, **kw: None)
+        monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data",
+                            lambda *a, **kw: None)
+        monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
+                            lambda: "https://grape.example.com")
+        monkeypatch.setattr("src.domains.mgmt.user.db._rebuild_webhook_url_for_provider",
+                            lambda url, provider: url + "/webhook/" + provider)
+
+        def _gh_req(method, url, token, *a, **kw):
+            if url.endswith("/user"):
+                return {"login": "owner"}
+            return {"owner": {"login": "owner"}, "permissions": {"admin": True}}
+
+        monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _gh_req)
+
+        def _find(token, owner, repo, url):
+            seen["find"].append(token)
+            return None
+
+        def _setup(token, owner, repo, url, **kw):
+            seen["setup"].append((token, kw))
+            return 4787
+
+        cfg = {
+            "bot_token": "tok-global-bot",
+            "bot_username": "grape_bot",
+            "webhook_path_b": False,
+            "webhook_dialect": "github_web",
+            "find_webhook": _find,
+            "setup_webhook": _setup,
+            "remove_webhook": lambda *a, **kw: None,
+            "db_token_field": "github_webhook_token",
+            "db_bot_token_field": "bot_github_token",
+            "setup_webhook_kwargs": lambda secret, wh_token, path_b: (
+                {"webhook_secret": secret} if path_b else {}),
+        }
+        monkeypatch.setattr(
+            "src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
+            lambda provider: cfg)
+        monkeypatch.setattr(
+            "src.domains.mgmt.user.repo_manager._dialect_of",
+            lambda provider: "github_web")
+
+        class _FakeUserDb:
+            def __init__(self):
+                self.added = []
+
+            def add_managed_repo(self, *a, **kw):
+                self.added.append(kw)
+
+            def mark_user_repo_join(self, *a, **kw):
+                return None
+
+            def invalidate_user_repos(self, *a, **kw):
+                return None
+
+            def invalidate_org_cache(self, *a, **kw):
+                return None
+
+        fake_db = _FakeUserDb()
+        monkeypatch.setattr(repos_mod, "user_db", fake_db)
+        return repos_mod, fake_db
+
+    def test_github_host_creates_hook_with_owner_token(self, monkeypatch):
+        self._clean()
+        seen = {"find": [], "setup": []}
+        repos_mod, fake_db = self._drive(monkeypatch, seen)
+
+        class _Body:
+            full_name = "owner/ghhost4787"
+
+        user = {"id": 7, "username": "u4787", "auth_type": "jwt"}
+        out = repos_mod.host_repo(_Body(), user, provider="github")
+
+        assert "托管" in out.get("message", ""), out
+        assert seen["find"] == ["tok-user-oauth"], (
+            f"查 hook 必须用所有者令牌，实际 {seen['find']}")
+        assert seen["setup"], seen
+        token, kwargs = seen["setup"][0]
+        assert token == "tok-user-oauth", f"建 hook 必须用所有者令牌，实际 {token}"
+        assert token != "tok-global-bot", "不得回落到全局机器人令牌"
+
+        secret = kwargs.get("webhook_secret") or ""
+        assert secret, "github_web 建 hook 必须带随机 webhook_secret"
+        assert secret not in ("tok-user-oauth", "tok-global-bot")
+
+        assert fake_db.added, "托管成功必须落 managed_repos"
+        row = fake_db.added[-1]
+        assert row.get("github_webhook_token", None) == "", (
+            f"github_webhook_token 列应写空串（验签走 secret），实际 {row!r}")
+        assert row.get("webhook_secret") == secret, "落库 secret 必须与建 hook 用的一致"
+        assert row.get("webhook_id") == 4787
+
+        self._clean()
+
+# ===========================================================================
+# 4d. 行为级：重托管命中「复用已有 webhook」分支（评审 A8 条件整改）
+# ===========================================================================
+
+
+class TestHostRepoReuseBehavior:
+    """复用已注册 hook 时不得写平台令牌列、不得换掉已注册的密钥。
+
+    鉴权读侧 get_repo_webhook_config 的优先级是「rc 凭据 → 平台 webhook 列 →
+    webhook_secret」，复用分支若把令牌写进列，随机密钥会被盖掉，GitHub 投递全 403。
+    """
+
+    REPO_KEY = "github:owner/ghreuse4787"
+
+    def _clean(self):
+        from src.kernel.session_manager import db, db_lock
+
+        with db_lock:
+            c = db.cursor()
+            for sql in ("DELETE FROM managed_repos WHERE repo_key=?",
+                        "DELETE FROM user_repos WHERE repo_key=?"):
+                try:
+                    c.execute(sql, (self.REPO_KEY,))
+                except Exception:  # noqa: BLE001
+                    pass
+            db.commit()
+
+    def _drive(self, monkeypatch, seen, *, stored_secret):
+        import types
+
+        import src.domains.mgmt.routes.repos as repos_mod
+
+        monkeypatch.setattr(
+            "src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
+            lambda *a, **kw: types.SimpleNamespace(
+                ok=True, token="tok-global-bot", source="global", degraded=[]))
+        monkeypatch.setattr(repos_mod, "get_user_token_for",
+                            lambda *a, **kw: "tok-user-oauth")
+        monkeypatch.setattr(repos_mod, "with_oauth_token",
+                            lambda u, p, fn, *a, **kw: fn("tok-user-oauth"))
+        monkeypatch.setattr(repos_mod, "_repo_listable_providers",
+                            lambda: ["github", "gitcode", "gitee", "gitlab"])
+        monkeypatch.setattr(repos_mod, "_hosting_implemented_providers",
+                            lambda: ["github", "gitcode", "gitee", "gitlab"])
+        monkeypatch.setattr(repos_mod, "_host_status_marker",
+                            lambda *a, **kw: (lambda *a, **kw: None))
+        monkeypatch.setattr(
+            repos_mod, "_try_github_bot_collaborator",
+            lambda *a, **kw: {"bot_collaborator_needed": True, "bot_status": "ok"})
+        monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
+                            lambda *a, **kw: None)
+        monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data",
+                            lambda *a, **kw: None)
+        monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
+                            lambda: "https://grape.example.com")
+        monkeypatch.setattr("src.domains.mgmt.user.db._rebuild_webhook_url_for_provider",
+                            lambda url, provider: url + "/webhook/" + provider)
+        # 库里已存密钥（新语义建过的仓） / 空（旧形态「令牌即密钥」建的 hook）
+        monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_secret",
+                            lambda *a, **kw: stored_secret)
+        monkeypatch.setattr("src.domains.mgmt.user.db.clear_managed_repo_webhook_token",
+                            lambda *a, **kw: seen["cleared"].append(a[0]) or True,
+                            raising=False)
+
+        def _gh_req(method, url, token, *a, **kw):
+            if url.endswith("/user"):
+                return {"login": "owner"}
+            return {"owner": {"login": "owner"}, "permissions": {"admin": True}}
+
+        monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _gh_req)
+
+        def _find(token, owner, repo, url):
+            seen["find"].append(token)
+            return 4787  # 已有 hook → 命中复用分支
+
+        def _setup(token, owner, repo, url, **kw):
+            seen["setup"].append((token, kw))
+            return 4788
+
+        cfg = {
+            "bot_token": "tok-global-bot",
+            "bot_username": "grape_bot",
+            "webhook_path_b": False,
+            "webhook_dialect": "github_web",
+            "find_webhook": _find,
+            "setup_webhook": _setup,
+            "remove_webhook": lambda *a, **kw: seen["removed"].append(a[3]),
+            "db_token_field": "github_webhook_token",
+            "db_bot_token_field": "bot_github_token",
+            "setup_webhook_kwargs": lambda secret, wh_token, path_b: (
+                {"webhook_secret": secret} if path_b else {}),
+        }
+        monkeypatch.setattr(
+            "src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
+            lambda provider: cfg)
+        monkeypatch.setattr(
+            "src.domains.mgmt.user.repo_manager._dialect_of",
+            lambda provider: "github_web")
+
+        class _FakeUserDb:
+            def __init__(self):
+                self.added = []
+
+            def add_managed_repo(self, *a, **kw):
+                self.added.append(kw)
+
+            def mark_user_repo_join(self, *a, **kw):
+                return None
+
+            def invalidate_user_repos(self, *a, **kw):
+                return None
+
+            def invalidate_org_cache(self, *a, **kw):
+                return None
+
+        fake_db = _FakeUserDb()
+        monkeypatch.setattr(repos_mod, "user_db", fake_db)
+        return repos_mod, fake_db
+
+    def _host(self, repos_mod):
+        class _Body:
+            full_name = "owner/ghreuse4787"
+
+        return repos_mod.host_repo(
+            _Body(), {"id": 7, "username": "u4787", "auth_type": "jwt"}, provider="github")
+
+    def test_reuse_keeps_registered_secret_and_never_writes_token_column(self, monkeypatch):
+        self._clean()
+        seen = {"find": [], "setup": [], "removed": [], "cleared": []}
+        repos_mod, fake_db = self._drive(
+            monkeypatch, seen, stored_secret="S-registered-secret")
+
+        out = self._host(repos_mod)
+
+        assert "复用" in out.get("message", ""), out
+        assert seen["removed"] == [], "库里已有密钥不该删旧 hook"
+        assert seen["setup"] == [], "库里已有密钥不该重新建 hook"
+        row = fake_db.added[-1]
+        assert row.get("github_webhook_token") == "", (
+            f"复用不得写平台令牌列，实际 {row!r}")
+        assert row.get("webhook_secret") == "S-registered-secret", (
+            "复用必须沿用已注册密钥，不得另生成")
+        assert seen["cleared"] == [self.REPO_KEY], "必须显式清平台令牌列"
+
+        self._clean()
+
+    def test_reuse_without_registered_secret_rebuilds_with_random_secret(self, monkeypatch):
+        """旧形态 hook（令牌即密钥、库里无 secret）→ 删旧重建并落随机密钥。"""
+        self._clean()
+        seen = {"find": [], "setup": [], "removed": [], "cleared": []}
+        repos_mod, fake_db = self._drive(monkeypatch, seen, stored_secret="")
+
+        out = self._host(repos_mod)
+
+        assert "托管成功" in out.get("message", ""), out
+        assert seen["removed"] == [4787], f"应删旧 hook 重建，实际 {seen['removed']}"
+        assert seen["setup"], "删旧后必须重新建 hook"
+        token, kwargs = seen["setup"][0]
+        assert token == "tok-user-oauth"
+        secret = kwargs.get("webhook_secret") or ""
+        assert secret, "重建必须带随机密钥"
+        row = fake_db.added[-1]
+        assert row.get("github_webhook_token") == ""
+        assert row.get("webhook_secret") == secret
+        assert seen["cleared"] == [self.REPO_KEY]
+
+        self._clean()
+
+# ===========================================================================
+# 4c. 行为级：rc（仓库级显式绑定 bot）场景的权限预检令牌
+# ===========================================================================
+
+
+class TestRcBoundBotPrecheck:
+    """rc 绑定的 bot 只有 push 时，预检不能用它来判 admin。
+
+    hook 的建/查/删一律走仓库所有者令牌，预检若仍用绑定 bot PAT，会在建 hook
+    之前就 403，把 Issue #4787 修好的路径整段挡掉。反之 rc 无显式 owner 令牌时
+    resolve_owner_token 回落 rc 令牌，预检与实际动作同源，行为必须保持不变。
+    """
+
+    REPO_KEY = "github:owner/ghrc4787"
+
+    def _clean(self):
+        from src.kernel.session_manager import db, db_lock
+
+        with db_lock:
+            c = db.cursor()
+            for sql in ("DELETE FROM managed_repos WHERE repo_key=?",
+                        "DELETE FROM user_repos WHERE repo_key=?"):
+                try:
+                    c.execute(sql, (self.REPO_KEY,))
+                except Exception:  # noqa: BLE001 - 表可能不存在
+                    pass
+            db.commit()
+
+    def _drive(self, monkeypatch, seen, *, user_token, bot_admin):
+        import types
+
+        import src.domains.mgmt.routes.repos as repos_mod
+
+        monkeypatch.setattr(
+            "src.domains.mgmt.auth.credential_resolver.resolve_credential_detailed",
+            lambda *a, **kw: types.SimpleNamespace(
+                ok=True, token="tok-rc-bot", source="rc", degraded=[], login="rc_bot"))
+        monkeypatch.setattr(repos_mod, "get_user_token_for",
+                            lambda *a, **kw: user_token)
+        monkeypatch.setattr(repos_mod, "with_oauth_token",
+                            lambda u, p, fn, *a, **kw: fn(user_token or "tok-rc-bot"))
+        monkeypatch.setattr(repos_mod, "_repo_listable_providers",
+                            lambda: ["github", "gitcode", "gitee", "gitlab"])
+        monkeypatch.setattr(repos_mod, "_hosting_implemented_providers",
+                            lambda: ["github", "gitcode", "gitee", "gitlab"])
+        monkeypatch.setattr(repos_mod, "_host_status_marker",
+                            lambda *a, **kw: (lambda *a, **kw: None))
+        monkeypatch.setattr(repos_mod, "_bound_repo_bot_username",
+                            lambda *a, **kw: "rc_bot")
+        monkeypatch.setattr(
+            repos_mod, "_try_github_bot_collaborator",
+            lambda *a, **kw: {"bot_collaborator_needed": True, "bot_status": "ok"})
+        monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions",
+                            lambda *a, **kw: None)
+        monkeypatch.setattr("src.api.onboarding.cleanup_stale_repo_data",
+                            lambda *a, **kw: None)
+        monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
+                            lambda: "https://grape.example.com")
+        monkeypatch.setattr("src.domains.mgmt.user.db._rebuild_webhook_url_for_provider",
+                            lambda url, provider: url + "/webhook/" + provider)
+
+        seen["pre"] = []
+
+        def _gh_req(method, url, token, *a, **kw):
+            seen["pre"].append(token)
+            _is_bot = token == "tok-rc-bot"
+            _login = "rc_bot" if _is_bot else "owner"
+            if url.endswith("/user"):
+                return {"login": _login}
+            _perms = {"admin": True} if (bot_admin and _is_bot) else (
+                {"admin": True} if not _is_bot else {"push": True, "admin": False})
+            return {"owner": {"login": "owner"}, "permissions": _perms}
+
+        monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _gh_req)
+
+        def _find(token, owner, repo, url):
+            seen["find"].append(token)
+            return None
+
+        def _setup(token, owner, repo, url, **kw):
+            seen["setup"].append((token, kw))
+            return 4790
+
+        cfg = {
+            "bot_token": "tok-rc-bot",
+            "bot_username": "rc_bot",
+            "webhook_path_b": False,
+            "webhook_dialect": "github_web",
+            "find_webhook": _find,
+            "setup_webhook": _setup,
+            "remove_webhook": lambda *a, **kw: None,
+            "db_token_field": "github_webhook_token",
+            "db_bot_token_field": "bot_github_token",
+            "setup_webhook_kwargs": lambda secret, wh_token, path_b: (
+                {"webhook_secret": secret} if path_b else {}),
+        }
+        monkeypatch.setattr(
+            "src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
+            lambda provider: cfg)
+        monkeypatch.setattr(
+            "src.domains.mgmt.user.repo_manager._dialect_of",
+            lambda provider: "github_web")
+
+        class _FakeUserDb:
+            def __init__(self):
+                self.added = []
+
+            def add_managed_repo(self, *a, **kw):
+                self.added.append(kw)
+
+            def mark_user_repo_join(self, *a, **kw):
+                return None
+
+            def invalidate_user_repos(self, *a, **kw):
+                return None
+
+            def invalidate_org_cache(self, *a, **kw):
+                return None
+
+        fake_db = _FakeUserDb()
+        monkeypatch.setattr(repos_mod, "user_db", fake_db)
+        return repos_mod, fake_db
+
+    def _host(self, repos_mod):
+        class _Body:
+            full_name = "owner/ghrc4787"
+
+        return repos_mod.host_repo(
+            _Body(), {"id": 7, "username": "u4787", "auth_type": "jwt"}, provider="github")
+
+    def test_rc_bot_without_admin_hosts_with_user_owner_token(self, monkeypatch):
+        """绑定 bot 只有 push，但用户本人有显式令牌 → 应托管成功，预检与建 hook 同源。"""
+        self._clean()
+        seen = {"find": [], "setup": []}
+        repos_mod, fake_db = self._drive(
+            monkeypatch, seen, user_token="tok-user-owner", bot_admin=False)
+
+        out = self._host(repos_mod)
+
+        assert "托管" in out.get("message", ""), out
+        assert seen["pre"] and set(seen["pre"]) == {"tok-user-owner"}, (
+            f"预检必须用所有者令牌，实际 {seen['pre']}")
+        assert seen["setup"][0][0] == "tok-user-owner", seen["setup"]
+        assert fake_db.added and fake_db.added[-1].get("github_webhook_token") == ""
+
+        self._clean()
+
+    def test_rc_without_user_token_keeps_bot_token_for_precheck(self, monkeypatch):
+        """rc 无显式用户令牌 → 回落 rc 令牌，预检与建 hook 仍同源（行为不变）。"""
+        self._clean()
+        seen = {"find": [], "setup": []}
+        repos_mod, fake_db = self._drive(
+            monkeypatch, seen, user_token="", bot_admin=True)
+
+        out = self._host(repos_mod)
+
+        assert "托管" in out.get("message", ""), out
+        assert seen["pre"] and set(seen["pre"]) == {"tok-rc-bot"}, (
+            f"无显式令牌时应回落 rc 令牌，实际 {seen['pre']}")
+        assert seen["setup"][0][0] == "tok-rc-bot", seen["setup"]
+
+        self._clean()
