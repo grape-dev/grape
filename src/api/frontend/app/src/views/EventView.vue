@@ -179,7 +179,7 @@
             </button>
           </div>
         </div>
-        <div id="convMessages" ref="convMessages" class="ev__convmsgs">
+        <div id="convMessages" class="ev__convmsgs">
           <div
             v-for="(m, i) in convMessages"
             :key="i"
