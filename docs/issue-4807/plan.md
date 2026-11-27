@@ -1,0 +1,28 @@
+# Issue #4807 方案设计
+
+## 根因
+
+- 本机探测刷新链路只把 `installed=True` 的引擎写入 `agent_runtimes`（手动刷新过滤、周期循环 `if probed`）。
+- 引擎被卸载后，其 runtime 行不会被更新为 `installed=0`；当本机一台引擎都没有时，
+  快照为空导致 prune 分支不执行，残留 runtime 行永久保留。
+- `_build_runtime_devices` 无条件用 credential_id=0 的 runtime 行合成「本机直连」设备，
+  于是残留行变成一张离线设备卡片。
+
+## 改动点
+
+| 文件 | 改动 |
+|------|------|
+| `src/domains/mgmt/routes/settings.py` | `_build_runtime_devices` 仅用 `installed` 的本机引擎合成设备；`refresh_agent_runtimes` 持久化完整探测快照，响应仍只回已安装引擎 |
+| `src/api/server_tasks.py` | 10 分钟本机探测循环持久化完整快照（含未安装引擎），日志/返回值仍按已安装计数 |
+| `src/api/frontend/app/src/views/RuntimesView.vue` | 无改动，直接消费后端过滤结果 |
+
+## 恢复路径
+
+- 新增引擎被探测 → 既有幂等 upsert 命中同一 runtime 行（name + scope + owner + host）→ `installed=1`、健康回正
+  → 设备卡片重新出现，无重复设备记录。
+
+## 风险与缓解
+
+- 过滤口径使用 `installed`（非在线态），有引擎但暂时离线的设备仍展示。
+- 完整快照只在探测返回非空时落库；未安装条目不 insert，避免凭空生成设备。
+- 凭据设备分支（credential_id>0）未改动。

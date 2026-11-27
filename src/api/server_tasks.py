@@ -659,14 +659,17 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
                     from src.domains.mgmt.user import db as user_db
                     import socket as _sock
                     _hostname = engine_host()
-                    probed = [r for r in probe_local_engines(discover_runtimes()) if r.get("installed")]
+                    probed = probe_local_engines(discover_runtimes())
+                    installed = [r for r in probed if r.get("installed")]
+                    for r in installed:
+                        _name = (r.get("name") or "").strip().lower()
+                        r["local_skills_detail"] = _scan_local_skills_with_detail(_name)
+                        r["local_skills"] = [s["name"] for s in r["local_skills_detail"]]
+                    # Issue #4807：完整快照落库（含未安装引擎）→ 已卸载引擎 installed
+                    # 回落 0，设备列表隐藏本机直连卡片；未安装条目不会新增行。
                     if probed:
-                        for r in probed:
-                            _name = (r.get("name") or "").strip().lower()
-                            r["local_skills_detail"] = _scan_local_skills_with_detail(_name)
-                            r["local_skills"] = [s["name"] for s in r["local_skills_detail"]]
                         user_db.save_agent_runtimes(probed, host_name=_hostname)
-                    return len(probed)
+                    return len(installed)
                 try:
                     n = await asyncio.to_thread(_run)
                     log.info(f"Local probe loop: refreshed {n} local engine(s)")

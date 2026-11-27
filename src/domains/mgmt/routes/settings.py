@@ -1840,6 +1840,11 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
     for rt in local_runtimes:
         if (rt.get("credential_id") or 0) != 0:
             continue
+        # Issue #4807：本机直连设备仅在存在「已安装引擎」时展示。已卸载/未安装的
+        # 残留 runtime 行不合成设备卡片（记录保留，不做物理删除；PATH 新增引擎被
+        # 探测后 installed 回正，同一 hostname 的设备卡片自动恢复）。
+        if not rt.get("installed"):
+            continue
         # 已删除用户的本地引擎不展示
         rt_owner = (rt.get("owner_id") or "").strip()
         if rt_owner and rt_owner not in valid_users:
@@ -2198,19 +2203,21 @@ def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
     _hostname = engine_host()
     try:
         discovered = discover_runtimes()
-        results = probe_local_engines(discovered)
+        probed = probe_local_engines(discovered)
+        installed = [r for r in probed if r.get("installed")]
 
-        # 扫描本机 local_skills 详情并注入
+        # 扫描本机 local_skills 详情并注入（仅已安装引擎）
         from src.domains.runtime.public import _scan_local_skills_with_detail
-        for r in results:
+        for r in installed:
             _name = (r.get("name") or "").strip().lower()
             r["local_skills_detail"] = _scan_local_skills_with_detail(_name)
             r["local_skills"] = [s["name"] for s in r["local_skills_detail"]]
 
-        # Only persist runtimes that are actually installed
-        results = [r for r in results if r["installed"]]
-        user_db.save_agent_runtimes(results, host_name=_hostname)
-        return {"runtimes": results}
+        # Issue #4807：持久化完整探测快照（含未安装引擎）——已卸载引擎的 installed
+        # 标记回落 0，设备列表据此隐藏本机直连卡片；未安装条目不会新增 runtime 行。
+        # 响应仍只回已安装引擎，保持既有刷新口径。
+        user_db.save_agent_runtimes(probed, host_name=_hostname)
+        return {"runtimes": installed}
     except Exception as e:
         log.warning(f"refresh_agent_runtimes failed: {e}")
         from fastapi import HTTPException
