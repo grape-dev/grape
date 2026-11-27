@@ -480,8 +480,14 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
       if (!list || !list.length) return;
       html += '<optgroup label="' + _escOpt(platformLabelOf(p)) + '">';
       list.forEach(function(r) {
-        var selected = current && current.fullName === r.full_name ? ' selected' : '';
-        html += '<option value="' + _escOpt(r.full_name) + '"' + selected + '>'
+        // 同名仓可能同时托管在多个平台：value（full_name）相同，
+        // 平台由 data-rk（带前缀 repo_key）区分，否则选中项无法还原平台。
+        var _rkOpt = r.repo_key || '';
+        var selected = current &&
+          (String(current.repoKey || '') ? String(current.repoKey) === _rkOpt
+                                         : current.fullName === r.full_name) ? ' selected' : '';
+        html += '<option value="' + _escOpt(r.full_name) + '"'
+          + (_rkOpt ? ' data-rk="' + _escOpt(_rkOpt) + '"' : '') + selected + '>'
           + _escOpt(r.full_name) + '</option>';
       });
       html += '</optgroup>';
@@ -548,10 +554,23 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     if (cur && window.GrapeDeepLink.sameRepo(cur.fullName, ctx.full)) return Promise.resolve(true);
 
     function pick(list) {
-      for (let i = 0; i < (list || []).length; i++) {
-        const r = list[i] || {};
+      // 同名仓可能多平台并存：先收齐命中项，再按「已存在的平台 > gitcode > 列表首个」
+      // 稳定选一，避免按接口返回顺序随机挑到另一个平台的同名仓。
+      const matches = (list || []).filter(function (r0) {
+        const f0 = (r0 && (r0.full_name || ((r0.owner || '') + '/' + (r0.name || '')))) || '';
+        return window.GrapeDeepLink.sameRepo(f0, ctx.full);
+      });
+      const keptRk = String((currentRepo() || {}).repoKey || '');
+      matches.sort(function (a, b) {
+        const ra = String(a.repo_key || ''), rb = String(b.repo_key || '');
+        const ma = keptRk && ra === keptRk ? 0 : (ra.indexOf('gitcode:') === 0 ? 1 : 2);
+        const mb = keptRk && rb === keptRk ? 0 : (rb.indexOf('gitcode:') === 0 ? 1 : 2);
+        return ma - mb;
+      });
+      for (let i = 0; i < matches.length; i++) {
+        const r = matches[i] || {};
         const full = r.full_name || ((r.owner || '') + '/' + (r.name || ''));
-        if (window.GrapeDeepLink.sameRepo(full, ctx.full)) {
+        {
           _setCurrentRepoFromDeeplink({
             full_name: full, owner: r.owner, name: r.name, repo_key: r.repo_key,
             org_id: r.org_id, orgId: r.orgId, is_org_repo: r.is_org_repo, isOrgRepo: r.isOrgRepo,
@@ -1883,7 +1902,8 @@ function loadEngineMeta() {
         window._managedRepoFlags = {};
         window._managedRepoOrgMap = {};
         repos.forEach(r => {
-          window._managedRepoMap[r.full_name] = r.repo_key || '';
+          window._managedRepoMap[r.repo_key || r.full_name] = r.repo_key || '';
+          window._managedRepoMap[r.full_name] = r.repo_key || window._managedRepoMap[r.full_name] || '';
           window._managedRepoFlags[r.full_name] = !!r.is_org_repo;
           window._managedRepoOrgMap[r.full_name] = r.org_id || '';
         });
@@ -1919,6 +1939,7 @@ function loadEngineMeta() {
     window._managedRepoFlags = window._managedRepoFlags || {};
     window._managedRepoOrgMap = window._managedRepoOrgMap || {};
     (repos || []).forEach(function(r) {
+      window._managedRepoMap[r.repo_key || r.full_name] = r.repo_key || '';
       window._managedRepoMap[r.full_name] = r.repo_key || window._managedRepoMap[r.full_name] || '';
       window._managedRepoFlags[r.full_name] = !!(r.is_org_repo || window._managedRepoFlags[r.full_name]);
       window._managedRepoOrgMap[r.full_name] = r.org_id || window._managedRepoOrgMap[r.full_name] || '';
@@ -1939,7 +1960,12 @@ function loadEngineMeta() {
     }
     const _val = stripRepoPrefix(val);
     const parts = _val.split('/');
-    const _rk = (window._managedRepoMap && window._managedRepoMap[_val]) || '';
+    // 平台解析优先级：选中项的 data-rk（唯一可靠）→ 带前缀的值 → full_name 单值 map（兼容旧入口）
+    const _selEl = $('repoSelect');
+    const _selOpt = _selEl && _selEl.selectedIndex >= 0 ? _selEl.options[_selEl.selectedIndex] : null;
+    const _rk = (_selOpt && _selOpt.getAttribute && _selOpt.getAttribute('data-rk'))
+      || (String(val).indexOf(':') > 0 ? String(val) : '')
+      || (window._managedRepoMap && window._managedRepoMap[_val]) || '';
     const _isOrg = !!(window._managedRepoFlags && window._managedRepoFlags[_val]);
     const _repoOrgId = (window._managedRepoOrgMap && window._managedRepoOrgMap[_val]) || '';
     sessionStorage.setItem('currentRepo', JSON.stringify({
@@ -2776,7 +2802,11 @@ function loadEngineMeta() {
     } else if (view === 'pipe') {
       title.textContent = I18N.t('app.current_project');
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
-      API.get('/pipeline/' + repo.owner + '/' + repo.name).then(d => { if (window._currentView !== 'pipe') return; renderPipeline(d, param); }).catch(e => {
+      // 同名仓跨平台隔离：带上当前仓库的平台前缀（github:/gitcode:），
+      // 否则后端按 repo_key_candidates 合并各平台事件，GitHub 仓会看到 GitCode 的流水线。
+      var _rkQs = (repo.repoKey && String(repo.repoKey).indexOf(':') > 0)
+        ? ('?repo_key=' + encodeURIComponent(repo.repoKey)) : '';
+      API.get('/pipeline/' + repo.owner + '/' + repo.name + _rkQs).then(d => { if (window._currentView !== 'pipe') return; renderPipeline(d, param); }).catch(e => {
         if (e.name === 'AbortError' && e.silent) return;
         if (window._currentView !== 'pipe') return;
         // 403/404 = 仓库不属于当前用户 / 已解绑 / 已改名：清上下文回大厅，
