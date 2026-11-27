@@ -13,6 +13,10 @@
 | `src/domains/mgmt/org_context_store.py` | `_PUBLISH_LOCK_TIMEOUT` | 10s | 上下文发布串行化锁 |
 | `src/kernel/context_digest.py` | `_MAX_CONCLUSION` / `_MAX_SUMMARY` / `_MAX_ITEM` / `_MAX_ITEMS` / `_MAX_TOTAL_ITEMS` | 1200 / 600 / 360 / 8 / 16 | 下派结论摘要预算 |
 | `src/domains/mgmt/org_context_snapshot.py` | `_SECTION_CAPS` / `_TOTAL_CAP` / `_FILE_CAP` | 8/32/64/32KB；256KB；64KB | L0~L3 快照预算 |
+| `src/domains/runtime/engine/service.py` | `_AGG_RECHECK_DEFAULT_DELAY` / `_AGG_RECHECK_MAX_ROUNDS` | 60s / 120 轮（2h） | 组织聚合 recheck 长尾窗口 |
+| `src/domains/mgmt/org_dispatch.py` | `_COMMENT_RECENT_HOURS` | 24h | 终态评论补发窗口 |
+| `src/domains/mgmt/org_dispatch_outbox.py` | `COMMENT_OUTBOX_INTERVAL_SECONDS` / `_MAX_ATTEMPTS` / `_BACKOFF_BASE_SECONDS` / `_BACKOFF_MAX_SECONDS` / `_STUCK_MINUTES` / `_BATCH_LIMIT` | 5s / 6 / 30s / 600s / 15min / 20 | 评论 outbox 轮询、重试、退避、回收与批大小 |
+| `src/domains/mgmt/org_dispatch.py` | closure claim stale | 5min | 收口临界区进程崩溃回收窗口 |
 
 ## §2 取值依据
 
@@ -32,6 +36,16 @@
   挤占执行侧规则正文。
 - **快照预算 8/32/64/32KB（总 256KB，单文件 64KB）**：按子任务注入侧可读体积上限
   设计，正文落盘、DB 只存 manifest；超限部分按 section 优先级截断并记录。
+- **组织聚合 recheck 60s × 120 轮 = 2h**：明确业务要求。组织下派的子 Issue
+  可能跨仓经历 VOD/issue/coding/QA 长尾；2h 覆盖当前真实下派的长尾完成窗口，
+  超过则人工判断，避免父需求无限悬空。两值环境变量可覆盖。
+- **终态评论 24h**：明确业务要求。只补发最近 24h 内终态，既覆盖跨日收口，又避免
+  升级/重启时把历史批次刷成过期通知。
+- **outbox 5s / 6 次 / 30s→600s / 15min / 20 条**：明确业务要求。5s 让正常平台
+  一个周期可见；6 次覆盖短期 429/网络抖动；退避封顶 10min 避免持续故障打满评论
+  接口；15min 回收崩溃遗留 sending；单轮 20 条限制突发流量与 Mgmt 线程占用。
+- **收口抢占 stale 5min**：明确业务要求。sweep 周期 60s，5min 覆盖一次进程重启；
+  小于该窗口可能误抢仍在正常发送的批次。
 
 `env` 可调项：`ORG_DISPATCH_TARGET_TIMEOUT`、`ORG_DISPATCH_SWEEP_INTERVAL`、
 `ORG_DECISION_MAX_BYTES`、`ORG_DISPATCH_MAX_TARGETS`、`ORG_CONTEXT_REPO_MAX_FILES`、
@@ -43,6 +57,10 @@
 |---|---|---|---|
 | `_ORG_LEASE_TTL` | 600s 是否覆盖目标环境 P99 供给时长 | 建仓 + 建场景 + 绑定三段 P95/P99 实测 | 接指标后跑 2 周，按 P99 × 1.5 调整 |
 | `_PUBLISH_LOCK_TIMEOUT` | 10s 是否覆盖最大正文写库 | 发布正文大小分布 + 写库时延 | 用 `grape_org_context_publish_duration_seconds` 观测窗口确定 |
+| `_AGG_RECHECK_MAX_ROUNDS` | 120 轮（2h）是否覆盖跨仓长尾 P95/P99 | 子 Issue 完成时间分布 | 用组织聚合指标采样后按 P99 × 1.5 调整 |
+| outbox 重试/退避/批量 | 6 次 / 30s→600s / 20 条是否匹配平台 429 与吞吐 | 评论接口 429 率、恢复时间、backlog | 用 outbox 指标与外部 span 采样后调整 |
+| `_COMMENT_RECENT_HOURS` | 24h 对陈旧通知补发的容忍度 | 终态到重放的时间分布 | 按运维补发需求确认 |
+| closure claim stale | 5min 是否覆盖收口临界区 P99 | 收口事务耗时 | 按交易 P99 × 1.5 调整 |
 | 摘要预算 | 1200/600/360 字符对结论信息密度的影响 | prompt token 计量与人工抽检 | 用真实下派样本统计截断率后调整 |
 
 > 说明：待决策项不影响门禁结论（已登记出处与缺口）；实测完成后回填 §2 并关闭本节。
@@ -65,7 +83,7 @@
 
 | 维度 | 接入点 |
 |---|---|
-| Metrics | `src/kernel/org_metrics.py`（可安装收集器，由 insight metrics server `install(registry)`）：`grape_org_dispatch_total` / `grape_org_dispatch_duration_seconds` / `grape_org_dispatch_inflight` / `grape_org_provision_total` / `grape_org_provision_duration_seconds` |
+| Metrics | `src/kernel/org_metrics.py`（可安装收集器，由 insight metrics server `install(registry)`）：`grape_org_dispatch_total` / `grape_org_dispatch_duration_seconds` / `grape_org_dispatch_inflight` / `grape_org_provision_total` / `grape_org_provision_duration_seconds`；收口 outbox：`grape_org_dispatch_comment_outbox_total` / `_attempts` / `_backlog`；SRE 跳过：`grape_org_dispatch_sre_skip_total` |
 | Logs | `org_dispatch` / `org_provision` / `org_retention` 全链路 `log.*`，经既有 Loki 链路 |
 | Traces | `src/kernel/otel.feature_span`：`org.provision`、`org.dispatch.create_child`（Tempo） |
 | Profile | 进程级 Pyroscope 由 Grafana Alloy 采集（无按特性埋点；与仓库其他后台任务一致） |
