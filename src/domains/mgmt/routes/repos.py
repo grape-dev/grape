@@ -1454,7 +1454,9 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         _repo_key = to_repo_key(full_name, provider=provider)
         _create_global_bot_token = _hcfg["bot_token"]
         _use_path_b = resolve_use_path_b(_hcfg, _create_global_bot_token)
-        _webhook_secret = _secrets.token_urlsafe(32) if _use_path_b else ""
+        # GitHub 建 hook 用所有者令牌（该方言只允许仓库 admin 建 webhook）
+        _owner_webhook = _owner_webhook_mode(_hcfg, _use_path_b)
+        _webhook_secret = _secrets.token_urlsafe(32) if _owner_webhook else ""
         _retry_delays = _HOST_AFTER_CREATE_RETRY_DELAYS
         _max_attempts = len(_retry_delays) + 1
         _attempts = 0
@@ -1466,13 +1468,13 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                 # P2-7: 路径 A 用 bot token，路径 B 用用户 token。方言强制 B（如 gitlab_v4）时
                 # 即便配了全局 bot token 也不能拿它当 webhook 密钥——PAT 会随
                 # X-Gitlab-Token 外泄给项目维护者，且 DB 侧密钥为空会让投递全 404。
-                _wh_token = api_token if _use_path_b else (_create_global_bot_token or api_token)
+                _wh_token = api_token if _owner_webhook else (_create_global_bot_token or api_token)
                 existing_id = _hcfg["find_webhook"](_wh_token, owner, repo_name, webhook_url)
                 wh_col = _hcfg["db_token_field"]
                 _bot_token_col = _hcfg["db_bot_token_field"]
                 if existing_id:
                     # Issue #372 R6.2: 路径 B 复用已有 webhook 时密钥不匹配 → 删旧重建
-                    if _use_path_b:
+                    if _owner_webhook:
                         try:
                             _hcfg["remove_webhook"](_wh_token, owner, repo_name, existing_id)
                             existing_id = None
@@ -1482,7 +1484,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                             _wh_token = ""  # §31: 也不写用户 token（刷新后 stale），让验证 loud fail
                 if existing_id:
                     # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
-                    _db_wh_token = "" if _use_path_b else _wh_token
+                    _db_wh_token = "" if _owner_webhook else _wh_token
                     user_db.add_managed_repo(_repo_key, owner, repo_name, webhook_id=existing_id,
                         **{wh_col: _db_wh_token, _bot_token_col: (_create_global_bot_token if not _use_path_b else "")},
                         host_user_id=(user["id"] if _use_path_b else 0), webhook_secret=_webhook_secret,
@@ -1492,9 +1494,9 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                 else:
                     hook_id = _hcfg["setup_webhook"](
                         _wh_token, owner, repo_name, webhook_url,
-                        **_hcfg["setup_webhook_kwargs"](_webhook_secret, _wh_token, _use_path_b))
+                        **_hcfg["setup_webhook_kwargs"](_webhook_secret, _wh_token, _owner_webhook))
                     # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
-                    _db_wh_token = "" if _use_path_b else _wh_token
+                    _db_wh_token = "" if _owner_webhook else _wh_token
                     user_db.add_managed_repo(_repo_key, owner, repo_name, webhook_id=hook_id,
                         **{wh_col: _db_wh_token, _bot_token_col: (_create_global_bot_token if not _use_path_b else "")},
                         host_user_id=(user["id"] if _use_path_b else 0), webhook_secret=_webhook_secret,
@@ -1504,7 +1506,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                 user_db.mark_user_repo_join(user["id"], _repo_key, is_join=True, is_admin=True)
                 break
             except Exception as e:
-                _last_code = _classify_host_error(e)
+                _last_code = _classify_host_failure(e, _hcfg.get("webhook_dialect", ""))
                 if _idx < len(_retry_delays) and _last_code in _HOST_AFTER_CREATE_RETRYABLE:
                     log.warning(
                         f"create_new_repo: host attempt {_attempts}/{_max_attempts} failed "
@@ -1865,6 +1867,11 @@ _HOST_ERROR_TEXT = {
     "token_rejected_upstream": "凭据已被上游平台拒绝（401，已失效或被吊销），请重新生成 PAT 并绑定",
     "webhook_url_missing": "webhook_url 未配置，请先配置服务公网地址",
     "webhook_failed": "webhook 创建失败，请检查权限后重试",
+    # 建 webhook 是仓库管理员动作：GitHub 只允许仓库 admin 创建 hook，
+    # 机器人只有 push 时上游返回 404（伪装成“仓库不存在”）。
+    "webhook_permission_denied": "webhook 创建失败：机器人/凭据对仓库没有管理员权限（GitHub 仅允许仓库管理员创建 webhook），请将机器人提升为 Admin 或使用仓库所有者令牌后重试",
+    # GitHub 方言：/hooks 401 = 凭据失效/授权范围不足，重新授权即可，不是“提权”
+    "webhook_credential_expired": "托管凭据已被上游拒绝（401，已失效或缺少 webhook 管理授权），请重新登录/重新授权该平台账号后重试",
     "webhook_lost": "webhook 已被删除或丢失，请使用一键修复重建",
     "bot_failed": "bot 加入项目失败，请检查邀请权限",
     "host_failed": "托管流程未完成，请稍后重试或使用一键修复",
@@ -1898,6 +1905,48 @@ def _classify_host_error(err: Exception) -> str:
     if code >= 500 or code == 0:
         return "upstream_unavailable"
     return "host_failed"
+
+
+def _owner_webhook_mode(hcfg: dict | None, use_path_b: bool) -> bool:
+    """webhook 鉴权是否必须用仓库所有者令牌（路径 B / GitHub 方言）。
+
+    GitHub 只允许仓库 admin 管理 webhook；平台机器人通常只有 push，用它
+    建 hook 会被上游伪造成 404「仓库不存在」。该方言因此恒走「所有者令牌 +
+    随机密钥」，与是否配置了全局 bot token 无关（bot 仍负责回帖/推分支）。
+    """
+    return bool(use_path_b) or ((hcfg or {}).get("webhook_dialect") == "github_web")
+
+
+_HOOK_PERMISSION_RE = re.compile(r"/hooks(?:/\d+)? failed \((?:403|404)\)")
+_HOOK_UNAUTHORIZED_RE = re.compile(r"/hooks(?:/\d+)? failed \(401\)")
+
+
+def _is_webhook_permission_error(err: Exception, dialect: str = "") -> bool:
+    """建 webhook 被上游按权限拒绝（GitHub 伪装成 404）的识别。
+
+    **只对 `github_web` 方言成立**：GitHub 只允许仓库 admin 管理 webhook，机器人
+    只有 push 时 `POST /hooks` 返回 404 Not Found。
+
+    `gitee_v5`（gitcode/gitee）的 `/hooks` 404 语义完全不同——那是「仓库/钩子尚不
+    存在」，建仓后 VCS 未就绪时正是靠这个 404 命中退避重试。把 v5 的 404 也判成
+    权限拒绝，既会跳过重试，又会给出 GitHub 专属的提权文案。
+    """
+    return dialect == "github_web" and bool(_HOOK_PERMISSION_RE.search(str(err)))
+
+
+def _classify_host_failure(err: Exception, dialect: str = "") -> str:
+    """托管失败分类（按方言细化）。
+
+    GitHub 方言：`/hooks` 401 是凭据失效（重新授权），403/404 是缺少管理员权限。
+    其它方言维持原口径（`_classify_host_error`），404 仍归 `repo_not_found`，
+    以便建仓后的退避重试继续生效。
+    """
+    if dialect == "github_web":
+        if _HOOK_UNAUTHORIZED_RE.search(str(err)):
+            return "webhook_credential_expired"
+        if _HOOK_PERMISSION_RE.search(str(err)):
+            return "webhook_permission_denied"
+    return _classify_host_error(err)
 
 
 def _host_http_error_code(detail) -> str:
@@ -2220,7 +2269,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
 
             _find_hook = _hcfg["find_webhook"]
             if _gh_source == "rc":
-                existing_id = _find_hook(api_token, owner, repo_name, webhook_url)
+                # rc 场景：_owner_token 优先用户显式令牌，只有它缺失时才回落到
+                # 仓库级绑定令牌（见 resolve_owner_token 的优先级）。查 hook 需要
+                # admin 权限，两种令牌都必须是该仓库的管理员。
+                existing_id = _find_hook(_owner_token, owner, repo_name, webhook_url)
             else:
                 existing_id = with_oauth_token(
                     user, provider,
@@ -2229,7 +2281,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 # Issue #372 R6.2: 路径 B 复用已有 webhook 时密钥不匹配 → 删旧重建
                 if _gh_use_path_b:
                     try:
-                        _hcfg["remove_webhook"](api_token, owner, repo_name, existing_id)
+                        _hcfg["remove_webhook"](_path_b_owner_token(), owner, repo_name, existing_id)
                         existing_id = None
                     except Exception as _re:
                         log.warning(f"host_repo GitHub: remove old webhook failed (will reuse): {_re}")
@@ -2254,7 +2306,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                         # 不新建（避免双 webhook 收重复事件）。
                         if existing_id:
                             try:
-                                _hcfg["remove_webhook"](api_token, owner, repo_name, existing_id)
+                                _hcfg["remove_webhook"](_path_b_owner_token(), owner, repo_name, existing_id)
                                 existing_id = None
                                 log.info("host_repo GitHub A→B: removed old webhook for rebuild")
                             except Exception as _re:
@@ -2288,13 +2340,19 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     _gh_use_path_b = True
                     _gh_webhook_secret = _secrets.token_urlsafe(32)
                     _gh_mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
+            # 建 webhook 是仓库管理员动作，必须用仓库所有者令牌：GitHub 只允许仓库
+            # admin 管理 webhook，而平台机器人通常只有 push（POST /hooks 返回 404）。
+            # 密钥固定用随机值，绝不复用令牌本身——令牌刷新/重新登录后验签不能失效。
+            _gh_hook_token = _path_b_owner_token()
+            if not _gh_webhook_secret:
+                _gh_webhook_secret = _secrets.token_urlsafe(32)
             hook_id = _hcfg["setup_webhook"](
-                api_token, owner, repo_name, webhook_url,
-                **_hcfg["setup_webhook_kwargs"](_gh_webhook_secret, api_token, _gh_use_path_b))
+                _gh_hook_token, owner, repo_name, webhook_url,
+                **_hcfg["setup_webhook_kwargs"](_gh_webhook_secret, _gh_hook_token, True))
             from src.api.onboarding import cleanup_stale_repo_data
             cleanup_stale_repo_data(repo_key)
-            # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
-            _gh_db_wh_token = "" if _gh_use_path_b else api_token
+            # 验签统一走 webhook_secret：token 列写空串，不落任何用户令牌
+            _gh_db_wh_token = ""
             user_db.add_managed_repo(repo_key, owner, repo_name, webhook_id=hook_id,
                                      **{_hcfg["db_token_field"]: _gh_db_wh_token,
                                         _hcfg["db_bot_token_field"]: ("" if _gh_use_path_b else _gh_bot_token)},
@@ -2310,10 +2368,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             raise
         except Exception as e:
             # Issue #455: 502 带上下文（stage/上游状态/retryable），原文仅落日志防泄露
-            _gh_mark("partial", "github_host", _host_error_text(_classify_host_error(e)))
+            # 建 webhook 被权限拒绝要单独归类，不能混成“仓库不存在”的上游 404。
+            _gh_code = _classify_host_failure(e, "github_web")
+            _gh_mark("partial", "github_host", _host_error_text(_gh_code))
             log.warning(f"host_repo GitHub failed: {e}")
             raise HTTPException(status_code=502, detail=_host_502_detail(
-                "github_host", e, message=_host_error_text(_classify_host_error(e))))
+                "github_host", e, message=_host_error_text(_gh_code)))
 
     # ===== GitCode 仓库托管 =====
     # Issue #345: 改用统一入口读取全局 bot 配置
@@ -2624,8 +2684,11 @@ def repair_host(owner: str, repo: str, user: dict = Depends(require_no_session_t
     # webhook 路径：方言强制（gitlab_v4 的随机密钥）或没配 bot token 时走 B；
     # bot_token 本身继续用于邀请协作者与回帖身份（与 webhook 路径无关）
     _use_path_b = resolve_use_path_b(_cfg, bot_token)
+    # GitHub 建/查 webhook 必须用仓库所有者令牌（GitHub 只允许仓库 admin 管理
+    # webhook，机器人通常只有 push），该方言恒按“用户令牌 + 随机密钥”处理。
+    _owner_webhook = _owner_webhook_mode(_cfg, _use_path_b)
     import secrets as _secrets
-    _webhook_secret = _secrets.token_urlsafe(32) if _use_path_b else ""
+    _webhook_secret = _secrets.token_urlsafe(32) if _owner_webhook else ""
 
     # webhook_url 按 provider 替换路由后缀
     webhook_url = get_webhook_url()
@@ -2699,10 +2762,10 @@ def repair_host(owner: str, repo: str, user: dict = Depends(require_no_session_t
 
     # 2) webhook 是否存在，缺失则补建
     # 路径 A: bot token 查/建；路径 B: 用户 token 查/建 + 随机密钥
-    _wh_token = api_token if _use_path_b else bot_token
+    _wh_token = api_token if _owner_webhook else bot_token
     # B 批（2026-11-13）：建 hook 的鉴权参数由 setup_webhook_kwargs 按方言派生；
-    # 这里只维护 secret 值（路径 B=随机/DB 密钥，路径 A=gitee 系 bot token 由 kw 取）
-    _wh_password = _webhook_secret if _use_path_b else bot_token
+    # 这里只维护 secret 值（owner 模式=随机/DB 密钥，路径 A=gitee 系 bot token 由 kw 取）
+    _wh_password = _webhook_secret if _owner_webhook else bot_token
 
     _find_fn = _cfg["find_webhook"]
     _setup_fn = _cfg["setup_webhook"]
@@ -2724,8 +2787,9 @@ def repair_host(owner: str, repo: str, user: dict = Depends(require_no_session_t
         # Issue #2126: 幂等修复——webhook 已存在时优先复用，仅检测到密钥不一致才删旧重建。
         from src.domains.mgmt.user.db import get_webhook_secret
         _stored_secret = get_webhook_secret(repo_key)
-        if _use_path_b:
-            # 路径 B：DB 已存密钥即可复用；密钥缺失无法验证一致性 → 重建
+        if _owner_webhook:
+            # owner 模式（路径 B / github_web）：DB 已存密钥即可复用；
+            # 密钥缺失无法验证一致性 → 重建（旧 hook 用令牌当密钥，不能沿用）
             _force_rebuild = not bool(_stored_secret)
             if not _force_rebuild:
                 _webhook_secret = _stored_secret
@@ -2751,14 +2815,14 @@ def repair_host(owner: str, repo: str, user: dict = Depends(require_no_session_t
     if not hid:
         try:
             hid = _setup_fn(_wh_token, owner, repo, webhook_url,
-                            **_cfg["setup_webhook_kwargs"](_wh_password, bot_token, _use_path_b))
+                            **_cfg["setup_webhook_kwargs"](_wh_password, bot_token, _owner_webhook))
         except Exception as _we:
             log.warning(f"repair_host: create webhook failed: {_we}")
-            _mark("webhook_missing", "create_webhook",
-                  _host_error_text(_classify_host_error(_we)))
+            _we_code = _classify_host_failure(_we, _cfg.get("webhook_dialect", ""))
+            _mark("webhook_missing", "create_webhook", _host_error_text(_we_code))
             return {"status": "error", "host_status": "webhook_missing",
                     "missing": ["webhook"], "step": "create_webhook",
-                    "message": _host_error_text(_classify_host_error(_we))}
+                    "message": _host_error_text(_we_code)}
     if not hid:
         _mark("webhook_missing", "create_webhook", _host_error_text("webhook_failed"))
         return {"status": "error", "host_status": "webhook_missing",
@@ -2768,8 +2832,8 @@ def repair_host(owner: str, repo: str, user: dict = Depends(require_no_session_t
     # 3) 完成 → 回写 webhook_id → 清状态
     try:
         from src.domains.mgmt.user.db import add_managed_repo
-        # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
-        _db_wh_token = "" if _use_path_b else _wh_token
+        # owner 模式（路径 B / github_web）写空串（不写 stale 用户 token），验签依赖 webhook_secret
+        _db_wh_token = "" if _owner_webhook else _wh_token
         _db_kwargs = {
             "webhook_id": hid,
             "bot_username": (bot_username if not _use_path_b else ""),
