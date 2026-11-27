@@ -107,3 +107,36 @@ def test_requeued_task_not_touched_again():
     status, attempts, _started = _task_row()
     assert status == "queued"
     assert int(attempts) == 1, "已回队的任务不能被重复计数"
+
+
+def test_requeue_refreshes_serial_wait_baseline():
+    """Issue #3635：回队 running→queued 必须刷新 serial_wait_since 硬窗口基线。
+
+    claim 时该列已清空，若回队不刷新，陈旧 created_at 会让下一轮
+    _check_stale_queued_tasks 立即把刚回队的任务误判死。
+    """
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine.health import parse_dt
+
+    _seed(attempts=0)
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_tasks SET created_at=? WHERE id='t_3353a'", (_iso(600),))
+        db.commit()
+
+    sns.sweep_claim_without_session_once()
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT status, serial_wait_since FROM agent_tasks WHERE id='t_3353a'")
+        status, baseline = c.fetchone()
+    assert status == "queued"
+    assert baseline, "回队必须写入 serial_wait_since，实际为空"
+    assert abs(parse_dt(baseline) - datetime.now(timezone.utc).timestamp()) < 60, (
+        f"回队必须刷新计时基线为当前时刻，实际 {baseline!r}")
+
+    svc._check_stale_queued_tasks()
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT status FROM agent_tasks WHERE id='t_3353a'")
+        assert c.fetchone()[0] == "queued", "回队后陈旧 created_at 不得让任务被立即误判死"

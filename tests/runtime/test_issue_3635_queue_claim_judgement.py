@@ -598,3 +598,16 @@ def test_batch_recover_stale_task_gets_full_hard_window(monkeypatch):
 
     svc._check_stale_queued_tasks()
     assert _row(tid)[0] == "queued", "回收回炉的任务同样获得完整 900s 硬窗口"
+
+
+def test_manual_redispatch_refreshes_queued_baseline_source_guard():
+    """Issue #3635：events.py 手工重派回队必须刷新 serial_wait_since 基线。
+
+    该路径仅在 plugin mode 下执行且依赖大量路由上下文，行为级覆盖成本高；
+    用源级守卫锁定 helper 调用，避免回队路径漏刷新后被陈旧 created_at 立即误判死。
+    """
+    from src.domains.runtime.routes import events as routes_events
+
+    src = inspect.getsource(routes_events._redispatch_event)
+    assert "_queued_baseline_set_fragment()" in src, (
+        "events._redispatch_event 回队必须调用 _queued_baseline_set_fragment() 刷新基线")
