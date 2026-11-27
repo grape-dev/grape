@@ -1664,6 +1664,10 @@ function summaryResponsibilityText(item) {
   return parts.join('；')
 }
 let _mapPollTimer = null
+// 关联仓库后的自动分析有 10s 去抖；轮询必须覆盖去抖窗口，不能 4s 没看到
+// queued/analyzing 就停止。AI 分析可能持续数分钟，也不能在 60s 硬停。
+const MAP_POLL_GRACE_MS = 15000
+const MAP_POLL_MAX_MS = 30 * 60 * 1000
 function _stopMapPoll() {
   if (_mapPollTimer) {
     clearInterval(_mapPollTimer)
@@ -2008,13 +2012,15 @@ function _startMapPoll() {
         return st === 'analyzing' || st === 'queued'
       })
       var elapsed = Date.now() - started
-      if (!pending && elapsed > 4000) {
+      if (!pending && elapsed > MAP_POLL_GRACE_MS) {
         _stopMapPoll()
         mapBusy.value = false
       }
-      if (elapsed > 60000) {
+      if (elapsed > MAP_POLL_MAX_MS) {
+        // 超长尾只停止轮询，不在仍有 pending 时错误地解除按钮禁用；
+        // 用户刷新后仍会按后端真实状态继续置灰/轮询。
         _stopMapPoll()
-        mapBusy.value = false
+        if (!pending) mapBusy.value = false
       }
     })
   }, 2000)

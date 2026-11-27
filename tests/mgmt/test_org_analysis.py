@@ -406,3 +406,23 @@ def test_ensure_task_uses_scene_work_branch():
             "SELECT work_branch FROM autopilot_tasks WHERE id=?", (task_id,)
         ).fetchone()
     assert row and row[0] == "grape-org"
+
+
+def test_link_schedule_marks_ai_queued_immediately(monkeypatch):
+    """关联仓库触发自动分析时，去抖窗口内也必须先写 queued，避免前端误停轮询。"""
+    from src.domains.mgmt import org_analysis, org_repo_map
+    from src.domains.mgmt.routes import org_repos
+
+    marks = []
+    monkeypatch.setattr(org_repo_map, "mark_ai_status",
+                        lambda org_id, repo_key, status, **kw: marks.append(
+                            (str(org_id), str(repo_key), str(status), kw)))
+    monkeypatch.setattr(org_analysis, "ensure_analysis_automation",
+                        lambda *a, **kw: 0)
+    monkeypatch.setattr(org_analysis, "schedule_all_analysis",
+                        lambda *a, **kw: None)
+
+    org_repos._schedule_repo_map_analysis("org-123", REPO_KEY, UID)
+
+    assert marks[0][0:3] == ("org-123", REPO_KEY, "queued")
+    assert marks[0][3].get("triggered_by") == "link"

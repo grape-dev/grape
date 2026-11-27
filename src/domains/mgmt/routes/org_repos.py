@@ -61,6 +61,15 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
         log.warning(f"org repo map capability check failed org={org_id}: {exc}")
         return
 
+    # 立即把 AI 台账写成 queued，再进入 10s 去抖。自动分析不是同步完成，
+    # 前端若在去抖窗口内只看到旧的 ready，会误以为“没在分析”而停止轮询。
+    try:
+        from src.domains.mgmt.org_repo_map import mark_ai_status
+
+        mark_ai_status(org_id, repo_key, "queued", triggered_by="link")
+    except Exception as exc:  # noqa: BLE001 - 状态写入失败不阻断绑定
+        log.warning(f"org repo map mark queued failed org={org_id} repo={repo_key}: {exc}")
+
     def _run():
         try:
             from src.domains.mgmt import org_analysis
@@ -73,6 +82,15 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
             from src.kernel.config import log
 
             log.warning(f"org repo map auto-analyze failed org={org_id} repo={repo_key}: {exc}")
+            try:
+                from src.domains.mgmt.org_repo_map import mark_ai_status
+
+                mark_ai_status(
+                    org_id, repo_key, "failed",
+                    error=f"auto analyze schedule failed: {exc}"[:500],
+                    triggered_by="link")
+            except Exception:
+                pass
 
     threading.Thread(
         target=_run, name=f"org-repo-map-{org_id}-{repo_key}", daemon=True,
