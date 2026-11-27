@@ -2909,13 +2909,20 @@ def describe_git_write_mode(status: dict) -> tuple:
 # `_readonly_degrade` / `_align_inspector_delivery` / `_build_qa_delivery_env` 与日志里。
 DELIVERY_HEAD_CHECK_VERIFIED = "verified"
 DELIVERY_HEAD_CHECK_DEGRADED_READONLY = "degraded_readonly"
+# Issue #4842 J7：pulls get 抖动导致无法核验被审 head 时的显式「未核验」结论。
+# 严禁把分支 tip 自洽当成 verified（否则 API 抖动 + origin 分支落后会静默检旧树）。
+DELIVERY_HEAD_CHECK_DEGRADED_UNVERIFIED = "degraded_unverified"
 DELIVERY_ALT_OBJECT_PRESENT = "object_present_checkout_blocked"
 DELIVERY_ALT_OBJECT_MISSING = "object_missing_api_ref"
 DELIVERY_REASON_READONLY_UNREFRESHABLE = "readonly_unrefreshable"
+DELIVERY_REASON_PR_QUERY_FAILED = "pr_query_failed"
 
 # 只读降级替代读取方式接入任务上下文的 env 键（Issue #4842 R2）。
 DELIVERY_ALTERNATIVE_KIND_ENV = "GRAPE_DELIVERY_ALTERNATIVE_KIND"
 DELIVERY_HEAD_CHECK_ENV = "GRAPE_DELIVERY_HEAD_CHECK"
+# 降级原因（Issue #4842 J7）：degraded_unverified 时带出 pr_query_failed，
+# 供 prompt/消费侧判断「head 未核验」并先重取 pulls get。
+DELIVERY_DEGRADED_REASON_ENV = "GRAPE_DELIVERY_DEGRADED_REASON"
 
 
 def _readonly_degrade(base: str, sha: str, *, ref: str = "", old_sha: str = "",
@@ -2961,6 +2968,8 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
        失败（``WorkspaceBaselineError``），禁止在旧树上静默产出 finding。
     4. 只读 gitdir（#4307/#4800）无法 fetch/checkout 时显式降级告知，并给出按 head
        sha 取文件/取树的替代方式（``read_file_at_sha``），保留只读语义。
+    5. `pulls get` 抖动（有界重试后仍失败）显式标记 ``degraded_unverified`` 并写回
+       ``pr_query_failed``，不以分支 tip 自洽冒充 verified（Issue #4842 J7）。
 
     非 PR 的检测方工位（无 delivery_sha / pr_number）保持既有分支解析行为，仅在
     能解析出 sha 时对齐，不引入新的阻断。
@@ -2975,11 +2984,13 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     # 主仓 pr_number 去 pulls get（否则 404 硬失败 / 同号 PR 误检出无关 head）。
     strict = bool(strict_delivery and (expected or pr_number))
     api_reason = ""
+    pr_query_failed = False
     if not expected and pr_number and strict_delivery:
         _pr_head = resolve_pr_head_from_api(repo_key, pr_number, token=token)
         expected = (_pr_head.get("sha") or "").strip()
         _ref = _ref or (_pr_head.get("ref") or "").strip()
         api_reason = _pr_head.get("reason") or ""
+        pr_query_failed = str(api_reason).startswith(DELIVERY_REASON_PR_QUERY_FAILED)
         log.info(f"repogit delivery pr head resolved issue={issue_num} "
                  f"pr=#{pr_number} sha={expected[:12] or '-'} ref={_ref or '-'} "
                  f"reason={api_reason or 'ok'}")
@@ -3003,20 +3014,31 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                 None, None, reason="delivery_head_unrefreshable")
         sha = expected
     else:
-        if strict:
-            # Issue #4842 J7：区分「查询抖动（可降级）」与「PR 解析到了但无 sha /
-            # 号码非法（必须失败）」。API 异常（pr_query_failed）不等于 head 不一致，
-            # 降级回分支解析并留痕，避免网络/权限抖动把整个 QA 任务硬失败。
-            if str(api_reason).startswith("pr_query_failed"):
-                log.warning(f"repogit delivery pr head query transient issue={issue_num} "
-                            f"pr=#{pr_number} reason={api_reason[:120]} "
-                            f"(degrade to branch resolution)")
-                strict = False
-            else:
-                raise WorkspaceBaselineError(
-                    issue_num, issue_dir, "", worktree_head_sha(issue_dir, token=token) or "",
-                    None, None, reason="delivery_head_unresolved")
+        if strict and not pr_query_failed:
+            raise WorkspaceBaselineError(
+                issue_num, issue_dir, "", worktree_head_sha(issue_dir, token=token) or "",
+                None, None, reason="delivery_head_unresolved")
         sha, _src = resolve_delivery_sha(base, delivery_branch, token=token)
+        if pr_query_failed:
+            # Issue #4842 J7：pulls get 有界重试后仍失败 = 被审 head **未核验**。分支
+            # tip 只能作为参考，绝不能自洽校验后报 verified（API 抖动 + origin 分支
+            # 落后 PR head 时会静默在旧树产出 finding）。显式写回 degraded_unverified，
+            # 由 env/prompt 要求消费侧先重取 pulls get 再判定。
+            _head_now = worktree_head_sha(issue_dir, token=token)
+            _deg = _delivery_info(sha=sha, aligned=False, old_sha=_head_now,
+                                  new_sha=_head_now, reason=api_reason,
+                                  ref=(_ref or delivery_branch or ""))
+            _deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_UNVERIFIED
+            _deg["alternative"] = (
+                "先重取 `grape git-repo pulls get` 的 head.sha 再对齐/判定；"
+                "不得把分支 tip 当作已核验 head")
+            _record_delivery_info(delivery_info, _deg)
+            log.warning(
+                f"repogit delivery head unverified issue={issue_num} "
+                f"pr=#{pr_number or '-'} branch={delivery_branch or '-'} "
+                f"branch_sha={sha[:12] or '-'} worktree_head={_head_now[:12] or '-'} "
+                f"reason={api_reason[:160]} (pulls get failed; NOT verified)")
+            return dict(delivery_info or _deg)
         if not sha:
             log.warning(f"repogit delivery sha unresolved {issue_dir} "
                         f"delivery_branch={delivery_branch} (reuse as-is)")
@@ -4953,12 +4975,16 @@ def resolve_delivery_sha(base: str, branch: str, token: str = "",
     return "", ""
 
 
-def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "") -> dict:
+def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
+                             attempts: int = 3) -> dict:
     """从 `pulls get` 取被审 PR 的 head sha / head ref（Issue #4842）。
 
     事件 payload 不一定带 head sha（例如 A2A 只看 pr_number），物化层必须能按 PR
-    号补取。失败返回 {"sha": "", "ref": "", "reason": "..."}，由调用方按
-    非只读 → 显式失败 / 只读 → 显式降级处理。
+    号补取。抖动类失败（network_error / upstream_error / >=500）在当前函数内做
+    **有界重试**（Issue #4842 J7）；仍失败返回
+    ``{"sha": "", "ref": "", "reason": "pr_query_failed: ..."}``，由调用方显式标记
+    ``degraded_unverified``（不得回落分支自洽后报 verified）。号码非法 / 404 /
+    鉴权失败返回 ``pr_query_rejected`` / ``invalid_pr_number``，由调用方 fail-closed。
     """
     out = {"sha": "", "ref": "", "reason": ""}
     try:
@@ -4969,39 +4995,46 @@ def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "") -> dict:
     if n <= 0:
         out["reason"] = "invalid_pr_number"
         return out
-    try:
-        from src.domains.runtime.vcs.api_client import create_client
-        client = create_client(repo_key, token)
-        pr = client.get_pr(n)
-        if not isinstance(pr, dict):
-            out["reason"] = "pr_query_failed: unexpected response"
-            return out
-        if pr.get("error"):
-            # Issue #4842 J7：`get_pr` 对 5xx/网络异常**不抛异常**，而是返回
-            # {"error": "HTTP 503"/"timed out", "status_code":..., "error_code":...}。
-            # 只有抖动类（network_error / upstream_error / >=500）才归为可重试降级；
-            # 404/鉴权失败等属于真实语义结果，保留显式失败（不误降级成旧树复跑）。
-            err = str(pr.get("error"))[:200]
-            _code = str(pr.get("error_code") or "")
-            try:
-                _status = int(pr.get("status_code") or 0)
-            except (TypeError, ValueError):
-                _status = 0
-            if _code in ("network_error", "upstream_error") or _status >= 500:
-                out["reason"] = f"pr_query_failed: {err}"
+    _attempts = max(1, int(attempts or 1))
+    _last_transient = ""
+    for _i in range(_attempts):
+        try:
+            from src.domains.runtime.vcs.api_client import create_client
+            client = create_client(repo_key, token)
+            pr = client.get_pr(n)
+            if not isinstance(pr, dict):
+                _last_transient = "pr_query_failed: unexpected response"
+            elif pr.get("error"):
+                # Issue #4842 J7：`get_pr` 对 5xx/网络异常**不抛异常**，而是返回
+                # {"error": "HTTP 503"/"timed out", "status_code":..., "error_code":...}。
+                # 只有抖动类（network_error / upstream_error / >=500）才归为可重试降级；
+                # 404/鉴权失败等属于真实语义结果，保留显式失败（不误降级成旧树复跑）。
+                err = str(pr.get("error"))[:200]
+                _code = str(pr.get("error_code") or "")
+                try:
+                    _status = int(pr.get("status_code") or 0)
+                except (TypeError, ValueError):
+                    _status = 0
+                if _code in ("network_error", "upstream_error") or _status >= 500:
+                    _last_transient = f"pr_query_failed: {err}"
+                else:
+                    out["reason"] = (
+                        f"pr_query_rejected: {err} "
+                        f"(error_code={_code or '-'}, status={_status or '-'})")
+                    return out
             else:
-                out["reason"] = (
-                    f"pr_query_rejected: {err} "
-                    f"(error_code={_code or '-'}, status={_status or '-'})")
-            return out
-        head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
-        sha = str(head.get("sha") or pr.get("sha") or "").strip()
-        ref = str(head.get("ref") or pr.get("source_branch") or "").strip()
-        out["sha"], out["ref"] = sha, ref
-        if not sha:
-            out["reason"] = "no_head_sha"
-    except Exception as e:  # noqa: BLE001 - 查询失败由调用方决定 fail-closed/降级
-        out["reason"] = f"pr_query_failed: {e}"
+                head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+                sha = str(head.get("sha") or pr.get("sha") or "").strip()
+                ref = str(head.get("ref") or pr.get("source_branch") or "").strip()
+                out["sha"], out["ref"] = sha, ref
+                if not sha:
+                    out["reason"] = "no_head_sha"
+                return out
+        except Exception as e:  # noqa: BLE001 - 抖动重试，最终由调用方决定降级/失败
+            _last_transient = f"pr_query_failed: {e}"
+        if _i + 1 < _attempts:
+            time.sleep(0.1)
+    out["reason"] = _last_transient or "pr_query_failed: unknown"
     return out
 
 
@@ -5122,7 +5155,8 @@ def _delivery_info(sha: str = "", aligned: bool = False, old_sha: str = "",
 
     ``ref``（Issue #4842）：被审 PR head 的 ref（分支名/伪 ref），写入
     ``GRAPE_DELIVERY_REF`` 供任务上下文核对；head 一致性校验结论通过
-    ``head_check`` 键回传（成功 ``verified`` / 只读降级 ``degraded_readonly``）。
+    ``head_check`` 键回传（成功 ``verified`` / 只读降级 ``degraded_readonly`` /
+    pulls get 抖动未核验 ``degraded_unverified``）。
     """
     return {"sha": sha, "aligned": aligned, "old_sha": old_sha,
             "new_sha": new_sha, "reason": reason, "ref": ref}
@@ -5368,12 +5402,13 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
       ``check_delivery_alignment`` 兜底（QA PR #2283 Required）；
     - ``GRAPE_DELIVERY_WORKSPACE``：产出方（coding）工作区路径。
 
-    Issue #4842 R2/J5：只读降级时**额外**带出
-    ``GRAPE_DELIVERY_ALTERNATIVE_KIND``（``object_present_checkout_blocked`` /
-    ``object_missing_api_ref``）与 ``GRAPE_DELIVERY_HEAD_CHECK``
-    （``degraded_readonly``），让任务上下文/消费侧能按形态选择替代读取方式
-    （对象缺失时 `git show` 必然失败，必须走 VCS contents API ``ref=<sha>``）。
-    这两个键只在降级信息里出现，正常对齐仍严格是四键，不改变既有四键契约。
+    Issue #4842 R2/J5/J7：降级时**额外**带出
+    ``GRAPE_DELIVERY_ALTERNATIVE_KIND``（只读：``object_present_checkout_blocked`` /
+    ``object_missing_api_ref``）、``GRAPE_DELIVERY_HEAD_CHECK``
+    （``degraded_readonly`` / ``degraded_unverified``）与
+    ``GRAPE_DELIVERY_DEGRADED_REASON``（如 ``readonly_unrefreshable`` /
+    ``pr_query_failed: ...``），让任务上下文/消费侧能按形态选择替代读取方式或先重取
+    `pulls get`。这些键只在降级信息里出现，正常对齐仍严格是四键，不改变既有四键契约。
 
     幂等：以自身产出（同源 ``delivery_info``）再装配一次，键值不变。
     降级留痕按 ``no_delivery_sha``（sha 未解析）/ ``delivery_unaligned``（解析到但未对齐）
@@ -5390,7 +5425,9 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
         task_id: 任务 id；有值且 SHA 为空时写 ``agent_tasks.errors`` 诊断槽。
 
     Returns:
-        恰好四键的 env 增量 dict。
+        正常对齐时恰好四键；降级时在四键基础上追加
+        ``GRAPE_DELIVERY_ALTERNATIVE_KIND`` / ``GRAPE_DELIVERY_HEAD_CHECK`` /
+        ``GRAPE_DELIVERY_DEGRADED_REASON``。
 
     Raises:
         装配异常不在本函数吞掉：由调用方定级 ERROR 并打
@@ -5413,14 +5450,21 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
         "GRAPE_DELIVERY_WORKSPACE": ((base.get("GRAPE_DELIVERY_WORKSPACE") or "").strip()
                                      or qa_delivery_producer_workspace(wt_dir)),
     }
-    # Issue #4842 R2：只读降级替代形态必须进任务上下文，否则 prompt 只能给必然失败的
-    # `git show`。只在降级（alternative_kind 存在）时附带，正常对齐仍保持四键。
+    # Issue #4842 R2/J5/J7：降级结论必须进任务上下文：
+    # - 只读降级带 `alternative_kind`（按形态选择替代读取）；
+    # - degraded_unverified（pulls get 抖动）带 `GRAPE_DELIVERY_HEAD_CHECK` 与
+    #   `GRAPE_DELIVERY_DEGRADED_REASON=pr_query_failed`，让 prompt/消费侧先重取
+    #   `pulls get` 的 head.sha，不得把分支 tip 当作已核验 head。
+    # 正常对齐仍保持四键，不改变既有契约。
     _alt_kind = (info.get("alternative_kind") or "").strip()
     if _alt_kind:
         out[DELIVERY_ALTERNATIVE_KIND_ENV] = _alt_kind
-        _head_check = (info.get("head_check") or "").strip()
-        if _head_check:
-            out[DELIVERY_HEAD_CHECK_ENV] = _head_check
+    _head_check = (info.get("head_check") or "").strip()
+    if _head_check and _head_check != DELIVERY_HEAD_CHECK_VERIFIED:
+        out[DELIVERY_HEAD_CHECK_ENV] = _head_check
+        _deg_reason = (info.get("reason") or "").strip()
+        if _deg_reason:
+            out[DELIVERY_DEGRADED_REASON_ENV] = _deg_reason
     if not _sha:
         _code = DELIVERY_DEGRADED_UNALIGNED if _resolved_sha else DELIVERY_DEGRADED_NO_SHA
         record_qa_delivery_degraded(

@@ -1174,10 +1174,11 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             parts.append(f"A2A target PR: #{pr_num}\n")
         parts.append("Continue processing based on the context above.\n")
 
-    # Issue #4842：复核被审 PR 的 agent（qa/sre）注入 head sha 一致性锚点，避免把
-    # 「分支名相同」误判成「工作区已在 PR head」。head sha 缺失时给出 pulls get 口径。
+    # Issue #4842：复核被审 PR 的 qa 注入 head sha 一致性锚点（与
+    # repogit._INSPECTOR_AGENTS=("qa",) 对齐），避免把「分支名相同」误判成
+    # 「工作区已在 PR head」。head sha 缺失时给出 pulls get 口径。
     _review_pr = _pr_number_from_event(evt)
-    if _review_pr and agent_type in ("qa", "sre"):
+    if _review_pr and agent_type == "qa":
         _payload_r = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
         _head_sha_r = _review_head_sha_from_payload(_payload_r)
         parts.append("\n## 被审 PR head（一致性锚点）\n")
@@ -1188,6 +1189,13 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref；"
                      "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
                      "不得静默沿用旧树；\n")
+        # Issue #4842 J7：pulls get 抖动导致无法核验被审 head 时，必须显式标记未核验，
+        # 不得把分支 tip 当成 PR head 产出 finding。
+        parts.append("- 若 env `GRAPE_DELIVERY_HEAD_CHECK=degraded_unverified`"
+                     "（`GRAPE_DELIVERY_DEGRADED_REASON=pr_query_failed`）：被审 head "
+                     "未核验，工作区可能停在旧分支 tip。不得声称 verified，也不得直接"
+                     "在该树上产出 finding；先重取 `grape git-repo pulls get` 的 head.sha，"
+                     "HEAD 与之不一致时按显式失败上报；\n")
         # Issue #4842 R2：只读降级时替代读取方式必须按形态分支——对象缺失时
         # `git show` 必然取不到，必须走 VCS contents API ref=<sha>。
         parts.append("- 只读 gitdir 无法刷新检出时，先读 env `GRAPE_DELIVERY_ALTERNATIVE_KIND`"
