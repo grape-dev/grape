@@ -2653,30 +2653,17 @@ NO_SESSION_REDISPATCH_CODE = "NO_SESSION_REDISPATCH"
 NO_SESSION_REDISPATCH_MAX = 1
 
 
-def _scheduler_agent_task_columns() -> set:
-    """agent_tasks 实际列（旧库/精简测试 schema 兼容探测；MySQL PRAGMA 失败则回退）。"""
-    try:
-        return {str(r[1]) for r in
-                db.cursor().execute("PRAGMA table_info('agent_tasks')").fetchall()}
-    except Exception:
-        try:
-            from src.domains.runtime.engine.service import _table_columns
-            return _table_columns("agent_tasks")
-        except Exception:
-            return set()
+# Issue #3635 / PR #2440（A8）：900s 硬窗口计时基线片段收敛为单一来源。
+from src.domains.runtime.engine.queued_baseline import (  # noqa: E402
+    agent_task_columns as _scheduler_agent_task_columns,
+    queued_baseline_set_fragment as _qbs_set_fragment,
+    queued_baseline_clear_fragment as _qbs_clear_fragment,
+)
 
 
-def _queued_baseline_set_fragment() -> tuple[str, tuple]:
-    """Issue #3635：任务进入 queued 时刷新 900s 硬窗口计时基线（专用列）。
-
-    返回 ``(SQL 片段, 参数)``，片段插在 UPDATE 的 SET 末尾（WHERE 之前）。缺列时
-    （旧库/精简测试 schema）返回空片段，基线回落 created_at。回收/回炉/重派都必须
-    刷新，否则旧基线存活会让任务在下一轮 sweep 被立即误判死。
-    """
-    _cols = _scheduler_agent_task_columns()
-    if _cols and "serial_wait_since" not in _cols:
-        return "", ()
-    return ", serial_wait_since=?", (datetime.now(timezone.utc).isoformat(),)
+def _queued_baseline_set_fragment() -> tuple[str, tuple]:  # noqa: F811
+    """Issue #3635：900s 硬窗口计时基线 SET 片段（A8 单一来源，见 queued_baseline.py）。"""
+    return _qbs_set_fragment()
 
 
 def _has_no_session_redispatch(errs: list) -> bool:

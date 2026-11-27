@@ -8223,23 +8223,21 @@ def _has_queued_baseline_column() -> bool:
     return "serial_wait_since" in _table_columns("agent_tasks")
 
 
-def _queued_baseline_set_fragment() -> tuple[str, tuple]:
-    """Issue #3635：任务进入 queued 时刷新 900s 硬窗口计时基线（专用列）。
-
-    返回 ``(SQL 片段, 参数)``：片段须插在 UPDATE 的 SET 末尾（WHERE 之前），参数紧跟
-    其它 SET 参数。缺列（旧库/精简测试 schema）返回空片段，基线回落 created_at。
-    每次回收/回炉/重派都必须调用本 helper，否则旧基线存活会立即误判死。
-    """
-    if not _has_queued_baseline_column():
-        return "", ()
-    return ", serial_wait_since=?", (datetime.now(timezone.utc).isoformat(),)
+# Issue #3635 / PR #2440（A8）：900s 硬窗口计时基线片段收敛为单一来源。
+from src.domains.runtime.engine.queued_baseline import (  # noqa: E402
+    queued_baseline_set_fragment as _qbs_set_fragment,
+    queued_baseline_clear_fragment as _qbs_clear_fragment,
+)
 
 
-def _queued_baseline_clear_fragment() -> tuple[str, tuple]:
-    """Issue #3635：claim 转 running 时清空 900s 硬窗口计时基线（避免旧值存活）。"""
-    if not _has_queued_baseline_column():
-        return "", ()
-    return ", serial_wait_since=NULL", ()
+def _queued_baseline_set_fragment() -> tuple[str, tuple]:  # noqa: F811
+    """Issue #3635：900s 硬窗口计时基线 SET 片段（A8 单一来源，见 queued_baseline.py）。"""
+    return _qbs_set_fragment()
+
+
+def _queued_baseline_clear_fragment() -> tuple[str, tuple]:  # noqa: F811
+    """Issue #3635：claim 转 running 时清空计时基线（A8 单一来源，见 queued_baseline.py）。"""
+    return _qbs_clear_fragment()
 
 
 def _mark_waiting_serialized_session(c, tid: str, holder: str):
