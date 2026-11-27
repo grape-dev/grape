@@ -2902,24 +2902,131 @@ def describe_git_write_mode(status: dict) -> tuple:
 
 
 def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_branch: str,
-                              delivery_info=None, token: str = "") -> None:
-    """#1954/#2514：检测方（qa）工作区按被检交付 sha 对齐（失败只告警，不阻断建树）。"""
-    if not (delivery_branch or delivery_info is not None):
-        return
-    try:
+                              delivery_info=None, token: str = "",
+                              delivery_sha: str = "", delivery_ref: str = "",
+                              pr_number="", repo_key: str = "") -> dict:
+    """检测方（qa）工作区按被审 PR head sha 对齐 + 一致性校验（Issue #4842）。
+
+    检出锚点从「分支名」改为「PR head sha」：
+    1. 优先用派发侧注入的 ``delivery_sha``；缺失且带 PR 号时从 `pulls get` 取
+       head.sha / head.ref（A2A payload 可能只有 pr_number）。
+    2. 目标 sha 不在本地时先 fetch（sha → head ref → `refs/pull/<n>/head`），
+       再 checkout --detach 对齐。
+    3. `worktree_guard.verify_inspector_head` 校验 HEAD == head.sha；不一致即显式
+       失败（``WorkspaceBaselineError``），禁止在旧树上静默产出 finding。
+    4. 只读 gitdir（#4307/#4800）无法 fetch/checkout 时显式降级告知，并给出按 head
+       sha 取文件/取树的替代方式（``read_file_at_sha``），保留只读语义。
+
+    非 PR 的检测方工位（无 delivery_sha / pr_number）保持既有分支解析行为，仅在
+    能解析出 sha 时对齐，不引入新的阻断。
+    """
+    info = _delivery_info(ref=(delivery_ref or delivery_branch or ""))
+    if not (delivery_branch or delivery_info is not None or delivery_sha or pr_number):
+        return info
+    expected = (delivery_sha or "").strip()
+    _ref = (delivery_ref or "").strip()
+    strict = bool(expected or pr_number)
+    api_reason = ""
+    if not expected and pr_number:
+        _pr_head = resolve_pr_head_from_api(repo_key, pr_number, token=token)
+        expected = (_pr_head.get("sha") or "").strip()
+        _ref = _ref or (_pr_head.get("ref") or "").strip()
+        api_reason = _pr_head.get("reason") or ""
+        log.info(f"repogit delivery pr head resolved issue={issue_num} "
+                 f"pr=#{pr_number} sha={expected[:12] or '-'} ref={_ref or '-'} "
+                 f"reason={api_reason or 'ok'}")
+    if expected:
+        avail = ensure_delivery_commit(base, expected, ref=_ref, pr_number=pr_number,
+                                       token=token, target_dir=issue_dir)
+        if not avail.get("ok"):
+            if avail.get("readonly"):
+                _alt = f"git show {expected}:<path>（repogit.read_file_at_sha）"
+                _deg = _delivery_info(sha=expected, aligned=False,
+                                      reason="readonly_unrefreshable", ref=_ref)
+                _deg["head_check"] = "degraded_readonly"
+                _deg["alternative"] = _alt
+                _record_delivery_info(delivery_info, _deg)
+                log.warning(
+                    f"repogit delivery readonly degrade issue={issue_num} "
+                    f"pr=#{pr_number or '-'} expected_head={expected[:12]} "
+                    f"worktree_head={worktree_head_sha(issue_dir, token=token)[:12] or '-'} "
+                    f"reason={avail.get('reason')} alternative={_alt}")
+                return dict(delivery_info or _deg)
+            raise WorkspaceBaselineError(
+                issue_num, issue_dir, expected,
+                worktree_head_sha(issue_dir, token=token) or "",
+                None, None, reason="delivery_head_unrefreshable")
+        sha = expected
+    else:
+        if strict:
+            raise WorkspaceBaselineError(
+                issue_num, issue_dir, "", worktree_head_sha(issue_dir, token=token) or "",
+                None, None, reason="delivery_head_unresolved")
         sha, _src = resolve_delivery_sha(base, delivery_branch, token=token)
         if not sha:
             log.warning(f"repogit delivery sha unresolved {issue_dir} "
                         f"delivery_branch={delivery_branch} (reuse as-is)")
             _record_delivery_info(delivery_info, _delivery_info(reason="no_delivery_sha"))
-            return
-        align = align_worktree_to_delivery(issue_dir, sha, token=token)
-        _record_delivery_info(delivery_info, _delivery_info(
-            sha=sha, aligned=bool(align.get("aligned")),
-            old_sha=align.get("old_sha") or "", new_sha=align.get("new_sha") or "",
-            reason=align.get("reason") or ""))
-    except Exception as e:
-        log.warning(f"repogit delivery align failed {issue_dir}: {e}")
+            return dict(delivery_info or info)
+        strict = False
+    align = align_worktree_to_delivery(issue_dir, sha, token=token)
+    new_sha = align.get("new_sha") or worktree_head_sha(issue_dir, token=token)
+    try:
+        from src.domains.runtime.engine.worktree_guard import verify_inspector_head
+        head_check = verify_inspector_head(issue_dir, sha, token=token)
+    except Exception as e:  # noqa: BLE001 - 校验自身异常按不一致处理
+        head_check = {"ok": False, "reason": "head_check_error", "message": str(e),
+                      "head_sha": new_sha}
+    if not head_check.get("ok"):
+        _ro = readonly_errno_reason(issue_dir, base)
+        if _ro:
+            _alt = f"git show {sha}:<path>（repogit.read_file_at_sha）"
+            _deg = _delivery_info(
+                sha=sha, aligned=False, old_sha=align.get("old_sha") or "",
+                new_sha=new_sha, reason="readonly_unrefreshable", ref=_ref)
+            _deg["head_check"] = "degraded_readonly"
+            _deg["alternative"] = _alt
+            _record_delivery_info(delivery_info, _deg)
+            log.warning(
+                f"repogit delivery readonly degrade issue={issue_num} "
+                f"expected_head={sha[:12]} worktree_head={new_sha[:12] or '-'} "
+                f"reason={head_check.get('reason')} alternative={_alt}")
+            return dict(delivery_info or _deg)
+        if strict:
+            raise WorkspaceBaselineError(
+                issue_num, issue_dir, sha, new_sha or "",
+                None, None, reason=head_check.get("reason") or "delivery_head_mismatch")
+        log.warning(f"repogit delivery head check degraded {issue_dir}: "
+                    f"{head_check.get('message')}")
+    aligned = bool(align.get("aligned")) and bool(head_check.get("ok"))
+    if not aligned and strict:
+        _reason = align.get("reason") or head_check.get("reason") or "delivery_align_failed"
+        _ro = readonly_errno_reason(issue_dir, base)
+        if _ro:
+            _alt = f"git show {sha}:<path>（repogit.read_file_at_sha）"
+            _deg = _delivery_info(
+                sha=sha, aligned=False, old_sha=align.get("old_sha") or "",
+                new_sha=new_sha, reason="readonly_unrefreshable", ref=_ref)
+            _deg["head_check"] = "degraded_readonly"
+            _deg["alternative"] = _alt
+            _record_delivery_info(delivery_info, _deg)
+            log.warning(f"repogit delivery readonly degrade issue={issue_num} "
+                        f"reason={_reason} alternative={_alt}")
+            return dict(delivery_info or _deg)
+        raise WorkspaceBaselineError(
+            issue_num, issue_dir, sha, new_sha or "", None, None,
+            reason=f"delivery_align_{_reason}")
+    _info = _delivery_info(
+        sha=sha, aligned=aligned,
+        old_sha=align.get("old_sha") or "", new_sha=new_sha,
+        reason=(align.get("reason") or head_check.get("reason") or ""), ref=_ref)
+    if aligned:
+        _info["head_check"] = "verified"
+    _record_delivery_info(delivery_info, _info)
+    log.info(f"repogit delivery head check issue={issue_num} pr=#{pr_number or '-'} "
+             f"expected={sha[:12]} head={new_sha[:12] or '-'} "
+             f"aligned={aligned} reason={_info['reason'] or '-'}")
+    return dict(delivery_info or _info)
 
 
 def _branch_vs_baseline(base: str, branch: str, base_branch: str,
@@ -3783,7 +3890,8 @@ def worktree_failure_error(repo_key: str, issue_num=None, agent_type: str = "",
 def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str = "",
                           work_branch: str = "", task_id: str = "",
                           strict_override=None, delivery_branch: str = "",
-                          delivery_info=None, pr_number="") -> str | None:
+                          delivery_info=None, pr_number="",
+                          delivery_sha: str = "", delivery_ref: str = "") -> str | None:
     """确保共享基线 + Issue 级 worktree（任务 cwd）。已存在则**过闸门后**复用。
 
     work_branch 由调用方从 env_extra["GRAPE_WORK_BRANCH"] 传入（API 服务器从 MySQL 读取后注入）。
@@ -3804,6 +3912,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
     未推送 commit（仅在新建的基线 worktree 上执行，无归档/失败仅告警）。
     Issue #3375：pr_number 有值时 worktree 落 issues/<n>/pr-<pr>/<agent_type>，
     与 get_agent_workdir 的 PR 维度隔离键保持同构（同 Issue 多 PR 不共用工位）。
+    Issue #4842：inspector（qa）工位以被审 PR head sha 为检出锚点（delivery_sha /
+    pulls get），物化后校验 HEAD == head.sha，非只读不一致显式抛
+    WorkspaceBaselineError，只读 gitdir 显式降级并给按 sha 取文件的替代。
     """
     if not is_git_agent(agent_type):
         return None
@@ -4196,9 +4307,15 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                 _write_workspace_marker(issue_dir, issue_num, agent_type,
                                         baseline=base_branch, task_id=task_id)
                 _exclude_marker_in_git(issue_dir, token=token)
-            # #1954：inspector 工作区按交付提交对齐（detached），对齐后不走分支基线闸门
+            # #1954/#4842：inspector 工作区按被审 PR head sha 对齐（detached）并做
+            # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
             _align_inspector_delivery(issue_dir, base, issue_num, delivery_branch,
-                                      delivery_info=delivery_info, token=token)
+                                      delivery_info=delivery_info, token=token,
+                                      delivery_sha=delivery_sha,
+                                      delivery_ref=delivery_ref,
+                                      pr_number=(pr_number
+                                                 if is_inspector_agent(agent_type) else ""),
+                                      repo_key=repo_key)
             # #2514 闸门三：HEAD 与 resolved 基线显式校验（分叉抛错阻断）
             _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,
                                      token=token, requested=requested_branch,
@@ -4786,11 +4903,131 @@ def resolve_delivery_sha(base: str, branch: str, token: str = "",
     return "", ""
 
 
+def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "") -> dict:
+    """从 `pulls get` 取被审 PR 的 head sha / head ref（Issue #4842）。
+
+    事件 payload 不一定带 head sha（例如 A2A 只看 pr_number），物化层必须能按 PR
+    号补取。失败返回 {"sha": "", "ref": "", "reason": "..."}，由调用方按
+    非只读 → 显式失败 / 只读 → 显式降级处理。
+    """
+    out = {"sha": "", "ref": "", "reason": ""}
+    try:
+        n = int(str(pr_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        out["reason"] = "invalid_pr_number"
+        return out
+    if n <= 0:
+        out["reason"] = "invalid_pr_number"
+        return out
+    try:
+        from src.domains.runtime.vcs.api_client import create_client
+        client = create_client(repo_key, token)
+        pr = client.get_pr(n)
+        if not isinstance(pr, dict) or pr.get("error"):
+            out["reason"] = (
+                str(pr.get("error"))[:200] if isinstance(pr, dict) else "pr_query_failed")
+            return out
+        head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+        sha = str(head.get("sha") or pr.get("sha") or "").strip()
+        ref = str(head.get("ref") or pr.get("source_branch") or "").strip()
+        out["sha"], out["ref"] = sha, ref
+        if not sha:
+            out["reason"] = "no_head_sha"
+    except Exception as e:  # noqa: BLE001 - 查询失败由调用方决定 fail-closed/降级
+        out["reason"] = f"pr_query_failed: {e}"
+    return out
+
+
+def _delivery_commit_present(base: str, sha: str, token: str = "") -> bool:
+    """目标提交是否已在本地对象库可达（不假设分支 ref 的存在）。"""
+    if not base or not sha:
+        return False
+    r = _run_git(["-C", base, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+                 token=token)
+    return r is not None and r.returncode == 0
+
+
+def ensure_delivery_commit(base: str, sha: str, ref: str = "", pr_number="",
+                           token: str = "", target_dir: str = "") -> dict:
+    """确保被审 PR head sha 的提交对象在本地可用（Issue #4842）。
+
+    先查本地可达；不可达时按优先级 fetch：head sha → head 分支 → PR head 伪 ref
+    （`refs/pull/<n>/head` / `refs/merge-requests/<n>/head` / `refs/pull/<n>/merge`）。
+    只读 gitdir 无法 fetch 时返回 ``readonly=True``，由调用方显式降级告知，而不是
+    静默沿用旧树。
+    """
+    out = {"ok": False, "readonly": False, "reason": "", "fetched": "",
+           "attempts": []}
+    sha = (sha or "").strip()
+    if not sha:
+        out["reason"] = "no_delivery_sha"
+        return out
+    if _delivery_commit_present(base, sha, token=token):
+        out.update(ok=True, reason="already_present")
+        return out
+    targets: list = [sha]
+    _ref = (ref or "").strip()
+    if _ref:
+        targets.extend([_ref, f"refs/heads/{_ref}"])
+    try:
+        _n = int(str(pr_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        _n = 0
+    if _n > 0:
+        targets.extend([
+            f"refs/pull/{_n}/head",
+            f"refs/merge-requests/{_n}/head",
+            f"refs/pull/{_n}/merge",
+        ])
+    last_err = ""
+    for target in targets:
+        r = _run_git_retry(["-C", base, "fetch", "--no-tags", "origin", target],
+                           token=token, timeout=120, retries=2, base_delay=0.5)
+        out["attempts"].append(target)
+        if r is not None and r.returncode == 0:
+            if _delivery_commit_present(base, sha, token=token):
+                out.update(ok=True, reason="fetched", fetched=target)
+                log.info(f"repogit delivery head sha fetched {base}: "
+                         f"sha={sha[:12]} via={target}")
+                return out
+            last_err = f"fetch {target} succeeded but sha {sha[:12]} still unreachable"
+            continue
+        last_err = ((r.stderr if r is not None else "git exec failed") or "")[:300]
+        log.warning(f"repogit delivery head fetch failed {base}: "
+                    f"sha={sha[:12]} via={target} err={last_err}")
+    out["reason"] = last_err or "delivery_sha_unreachable"
+    _probe = target_dir or base
+    _ro = readonly_errno_reason(_probe, base)
+    if _ro:
+        out["readonly"] = True
+        out["reason"] = f"readonly_gitdir: {_ro}; {out['reason']}"
+    return out
+
+
+def read_file_at_sha(wt_dir: str, sha: str, rel_path: str, token: str = "") -> str | None:
+    """只读降级的替代读取：不解工作区、直接按 head sha 从对象库取文件内容。
+
+    ``git show <sha>:<path>`` 只读对象库，不写 index/HEAD，适用于只读 gitdir
+    （#4307/#4800）无法刷新检出时的取证（Issue #4842）。
+    """
+    if not wt_dir or not sha or not rel_path:
+        return None
+    r = _run_git(["-C", wt_dir, "show", f"{sha}:{rel_path}"], token=token)
+    if r is None or r.returncode != 0:
+        return None
+    return r.stdout
+
+
 def _delivery_info(sha: str = "", aligned: bool = False, old_sha: str = "",
-                   new_sha: str = "", reason: str = "") -> dict:
-    """单点装配交付对齐结果（保证 delivery_info 写回协议一致）。"""
+                   new_sha: str = "", reason: str = "", ref: str = "") -> dict:
+    """单点装配交付对齐结果（保证 delivery_info 写回协议一致）。
+
+    ``ref``（Issue #4842）：被审 PR head 的 ref（分支名/伪 ref），写入
+    ``GRAPE_DELIVERY_REF`` 供任务上下文核对；head 一致性校验结论通过
+    ``head_check`` 键回传（成功 ``verified`` / 只读降级 ``degraded_readonly``）。
+    """
     return {"sha": sha, "aligned": aligned, "old_sha": old_sha,
-            "new_sha": new_sha, "reason": reason}
+            "new_sha": new_sha, "reason": reason, "ref": ref}
 
 
 def _record_delivery_info(target: dict | None, info: dict) -> None:
@@ -4817,17 +5054,19 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "") 
         out["new_sha"] = old_sha
         out["reason"] = "already_aligned"
         return out
-    st = _run_git(["-C", wt_dir, "status", "--porcelain", "--untracked-files=normal", "--",
-                   ".", ":(exclude).git-askpass.sh",
-                   ":(exclude).git-askpass-wrapper.sh"], token=token)
-    if st is None or st.returncode != 0:
+    # Issue #4842：脏检测与复用闸门同口径——平台物化产物（.skills/.project-info/
+    # .knowledge 等）与 askpass 不算「检测方内容」，不因它们跳过 head sha 对齐。
+    entries = _porcelain_entries(wt_dir, token=token)
+    if entries is None:
         out["reason"] = "status_failed"
         return out
-    if (st.stdout or "").strip():
+    dirty_paths = [path for _flag, path in entries if not _is_ignored_dirt(path)]
+    if dirty_paths:
         out["reason"] = "dirty_skip"
         log.warning(
             f"repogit: worktree {wt_dir} dirty (tracked/untracked), skip delivery alignment "
-            f"old={old_sha[:12] if old_sha else '?'} target={delivery_sha[:12]}")
+            f"old={old_sha[:12] if old_sha else '?'} target={delivery_sha[:12]} "
+            f"files={dirty_paths[:5]}")
         return out
     r = _run_git(["-C", wt_dir, "checkout", "--detach", delivery_sha], token=token)
     if r is None or r.returncode != 0:

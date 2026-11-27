@@ -1143,6 +1143,24 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             parts.append(f"A2A target PR: #{pr_num}\n")
         parts.append("Continue processing based on the context above.\n")
 
+    # Issue #4842：复核被审 PR 的 agent（qa/sre）注入 head sha 一致性锚点，避免把
+    # 「分支名相同」误判成「工作区已在 PR head」。head sha 缺失时给出 pulls get 口径。
+    _review_pr = _pr_number_from_event(evt)
+    if _review_pr and agent_type in ("qa", "sre"):
+        _payload_r = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
+        _pr_obj_r = _payload_r.get("pull_request") or _payload_r.get("merge_request") or {}
+        _head_r = _pr_obj_r.get("head") if isinstance(_pr_obj_r, dict) else {}
+        _head_sha_r = str((_head_r or {}).get("sha") or _pr_obj_r.get("sha") or "").strip()
+        parts.append("\n## 被审 PR head（一致性锚点）\n")
+        parts.append(f"本任务复核 PR #{_review_pr}：被审 head sha="
+                     f"{_head_sha_r or '以 `grape git-repo pulls get` 返回的 head.sha 为准'}。\n")
+        parts.append("- 会话 worktree 必须检出到该 head sha（HEAD sha == pulls head.sha），"
+                     "门禁 `scripts/run-checks.sh` 在该 head 上复跑；\n")
+        parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref；"
+                     "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
+                     "不得静默沿用旧树；\n")
+        parts.append("- 只读 gitdir 无法刷新检出时，用 `git show <head sha>:<path>`"
+                     "（repogit.read_file_at_sha）按 head sha 取文件，并在结论中注明降级。\n")
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署）
     _linked_repos_env = evt.get("_env_extra", {}).get("GRAPE_LINKED_REPOS", "") or os.environ.get("GRAPE_LINKED_REPOS", "")
     if _linked_repos_env and agent_type in ("qa", "sre"):

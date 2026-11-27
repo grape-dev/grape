@@ -365,6 +365,46 @@ def check_delivery_alignment(wt_dir: str, delivery_sha: str, token: str = "") ->
     return out
 
 
+def verify_inspector_head(wt_dir: str, expected_sha: str, token: str = "") -> dict:
+    """被审 PR head 一致性校验（Issue #4842，严格模式）。
+
+    与 ``check_delivery_alignment`` 的「缺失即降级放行」不同：本函数供**已解析出
+    被审 PR head sha** 的物化路径使用——HEAD 不可读或与期望 sha 不一致都是失败，
+    必须先刷新再检出，刷新后仍不一致则显式失败（禁止静默产出旧树）。
+
+    Returns:
+        {"ok", "head_sha", "expected_sha", "reason", "message"}
+    """
+    expected = (expected_sha or "").strip()
+    out = {"ok": True, "head_sha": "", "expected_sha": expected,
+           "reason": "", "message": ""}
+    if not expected:
+        out["reason"] = "expected_sha_missing"
+        out["message"] = "未提供被审 PR head sha，跳过 head 一致性校验"
+        return out
+    try:
+        from src.domains.runtime.engine.repogit import worktree_head_sha
+        head = worktree_head_sha(wt_dir, token=token)
+    except Exception as e:  # noqa: BLE001 - 读取失败按不一致 fail-closed
+        out.update(ok=False, reason="head_unreadable",
+                   message=f"无法读取工作区 HEAD sha：{e}")
+        return out
+    out["head_sha"] = head
+    if not head:
+        out.update(ok=False, reason="head_unreadable",
+                   message="无法读取工作区 HEAD sha，无法确认被审 PR head")
+        return out
+    if head != expected:
+        out.update(ok=False, reason="head_mismatch",
+                   message=(f"worktree HEAD sha={head[:12]} 与被审 PR head sha="
+                            f"{expected[:12]} 不一致，阻断执行以避免在旧树上产出伪结论"))
+        log.warning(f"worktree guard inspector head mismatch {wt_dir}: "
+                    f"head={head} expected={expected}")
+        return out
+    out["reason"] = "verified"
+    return out
+
+
 def verify_fidelity(wt_dir: str, token: str = "") -> dict:
     """保真校验（AC2）：当前功能文件指纹 vs 基线。
 

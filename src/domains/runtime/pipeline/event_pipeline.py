@@ -747,6 +747,24 @@ def resolve_pr_head_sha(evt: dict) -> str:
     return sha
 
 
+def resolve_pr_head_ref(evt: dict) -> str:
+    """PR 事件 head 分支 ref 解析（Issue #4842）。
+
+    供 worktree 物化按 PR head sha 检出时使用 head 分支做 fetch 兜底。兼容
+    ``pull_request.head.ref`` / ``merge_request.source_branch`` /
+    ``object_attributes.source_branch``；取不到返回空串。
+    """
+    payload = evt.get("payload", {}) or {}
+    if not isinstance(payload, dict):
+        return ""
+    pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
+    obj = payload.get("object_attributes", {}) or {}
+    head = pr_obj.get("head", {}) or {}
+    ref = (head.get("ref") or pr_obj.get("source_branch")
+           or obj.get("source_branch") or "")
+    return str(ref or "").strip()
+
+
 def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str,
                           target_branch: str = "") -> str:
     """去重键（可读前缀便于排查）：repo + pr + head_sha + target_branch + skill。
@@ -2013,6 +2031,15 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
         env_extra["PR_NUMBER"] = _pr_num
         if _pr_source == "url":
             log.info(f"Pipeline env: PR #{_pr_num} resolved from event URL (Issue #1579)")
+        # Issue #4842：把被审 PR 的 head ref / head sha 注入任务 env。QA（及所有复核
+        # 被审 PR 的 agent）物化会话 worktree 必须以该 sha 为检出锚点，不能只凭分支名
+        # 复用落后本地 ref（旧树跑门禁会把未触碰文件报成 new finding）。
+        _head_sha = resolve_pr_head_sha(evt)
+        _head_ref = resolve_pr_head_ref(evt)
+        if _head_sha:
+            env_extra["GRAPE_REVIEW_HEAD_SHA"] = _head_sha
+        if _head_ref:
+            env_extra["GRAPE_REVIEW_HEAD_REF"] = _head_ref
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
