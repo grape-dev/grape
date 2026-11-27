@@ -997,9 +997,15 @@ def record_a2a_resolution_failure(repo_key: str, *, error: dict, repository: str
 # ====== Issue #2508：终态 a2a 事件投递去重 ======
 def _non_replayable_task_statuses() -> tuple:
     """不可重放的任务终态：以 ``service.TASK_TERMINAL_STATUSES`` 为单源，
-    显式排除 failed/timeout_failed（保持既有失败重试语义）。"""
+    显式排除 failed/timeout_failed/blocked（保持既有失败重试语义）。
+
+    Issue #4412（QA 复评 Required）：blocked 与 failed/timeout_failed 同属
+    「需人工修复后重试」的失败终态，不能列为不可重放终态——否则 A2A 投递侧
+    会把 blocked 任务的重投静默 skipped，阻断 Spec「可一键重试」。
+    """
     from src.domains.runtime.engine.service import TASK_TERMINAL_STATUSES
-    return tuple(s for s in TASK_TERMINAL_STATUSES if s not in ("failed", "timeout_failed"))
+    return tuple(s for s in TASK_TERMINAL_STATUSES
+                 if s not in ("failed", "timeout_failed", "blocked"))
 
 
 # Issue #2508 review: named bounds for the content fingerprint, each with a
@@ -1064,7 +1070,8 @@ def find_terminal_event_replay(repo_key: str, event_seq: int = 0,
 
     failed/timeout 的重试语义约束：本函数仅把 completed/cancelled 视为「不可
     重放终态」（任务口径由 ``service.TASK_TERMINAL_STATUSES`` 显式排除
-    failed/timeout_failed）；failed/timeout 返回空 dict，保持现有失败重试链路不变。
+    failed/timeout_failed/blocked）；failed/timeout/blocked 返回空 dict，保持
+    失败/阻塞任务修复后的重试链路不变（Issue #4412）。
     ``fingerprint`` 默认仅用于审计明细，不作为唯一命中键（它是 repo+issue+agent 维度
     的请求指纹，跨轮次稳定，单靠它会误杀合法的下一轮交办）。
 

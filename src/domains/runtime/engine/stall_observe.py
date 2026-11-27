@@ -877,11 +877,13 @@ def _observe_blocked_error_stream(task: Dict[str, Any], tid: str,
     if not reason:
         return
     issue_number = issue_id.lstrip("#") if issue_id else 0
-    err_at = reason.get("detected_at") or ""
     text = build_blocked_notification_text(
         reason, repo_key=repo_key, issue_number=issue_number)
     text = ("⚠️ 任务仍在运行但错误流已出现疑似阻塞原因（等待失败上报确认终态）：\n"
             + text)
+    # QA 复评判断项：幂等键锚定 task+code+episode（本轮运行）而非错误消息时间戳，
+    # 401/403 循环刷日志时同一轮只告警一次，避免通知风暴与旧错误反复回放。
+    episode = f"{tid}:{reason.get('error_code')}:{task.get('started_at') or ''}"
     wrote = record_observability_timeline(
         repo_key=repo_key, issue_id=issue_id,
         agent_type=str(task.get("agent_type") or ""),
@@ -890,12 +892,12 @@ def _observe_blocked_error_stream(task: Dict[str, Any], tid: str,
                  f"{reason.get('message')}"),
         result=text,
         payload={"blocked_reason": reason, "task_id": tid, "task_status": "running"},
-        idempotency_key=f"blocked-hint:{tid}:{reason.get('error_code')}:{err_at}",
+        idempotency_key=f"blocked-hint:{episode}",
         status="running")
     if wrote and wrote > 0:
         dispatch_observability_notification(
             repo_key=repo_key, issue_number=issue_number,
             kind="runtime_blocked", text=text,
-            discriminator=f"{tid}:{reason.get('error_code')}:{err_at}")
+            discriminator=episode)
         log.warning(f"stall_observe: task {tid} blocking error in stream "
                     f"code={reason.get('error_code')} (still running, observe-only)")

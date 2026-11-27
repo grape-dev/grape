@@ -349,6 +349,12 @@ class TestStallSweep:
         so.sweep_stall_observability(now_epoch=time.time())
         assert len(notified) == 1
         assert len(_timeline_events(so.EVENT_TYPE_BLOCKED)) == 1
+        # QA 复评判断项：同一轮内新增不同时间戳的同类错误不重复告警（无通知风暴）
+        _seed_message(tid, 2, 5, mtype="error",
+                      content="git push retry: HTTP 401 Unauthorized")
+        so.sweep_stall_observability(now_epoch=time.time())
+        assert len(notified) == 1
+        assert len(_timeline_events(so.EVENT_TYPE_BLOCKED)) == 1
 
     def test_recent_progress_not_stalled(self, monkeypatch):
         tid, seq = "t_i4412_active", SEQ_BASE + 11

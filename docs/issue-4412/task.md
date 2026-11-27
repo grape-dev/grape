@@ -57,3 +57,17 @@
       最新无关错误遮蔽。
 - [x] 测试：`tests/mgmt/test_org_dispatch.py` 新增 blocked 子任务终态化用例
       （`task_terminal` 与 `issue_done` 两条收口路径）。
+
+## QA 复评修复（PR #2276，head 93dfcb8d5 复审）
+
+- [x] Standards/Spec Required（同一根因）：`event_store._non_replayable_task_statuses`
+      显式排除 `blocked`（与 failed/timeout_failed 同组），blocked 任务不再被判
+      「不可重放终态」而被 A2A 投递静默 skipped，恢复 Spec「修复后一键重试」；
+      `tests/runtime/test_issue_2508_terminal_replay_and_auth.py` 补
+      `test_blocked_task_keeps_retry_semantics` 回归用例。
+- [x] Spec 部分：明确「≤5 分钟进入 blocked 终态」口径——终态由 `fail_task` 收口，
+      sweep 对**仍在运行但错误流已出现阻塞类错误**的任务只在 ≤1 巡检周期内留痕/
+      通知（可观测提示，不自动终态化），避免误判可能自愈的运行中任务；spec.md 已同步。
+- [x] Standards 判断项：`_observe_blocked_error_stream` 幂等键改为
+      task+error_code+本轮运行（started_at），同类错误循环刷日志时同一轮只告警一次；
+      单测补「不同时间戳同类错误不重复通知」断言。
