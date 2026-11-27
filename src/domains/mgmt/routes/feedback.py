@@ -119,6 +119,53 @@ def _filter_version(raw: str) -> str:
     return "" if v.lower() == UNKNOWN_BUCKET else v
 
 
+# ===== Issue #4588 复审：三列缺位时的运行期降级 =====
+# 迁移 202611270005 失败/未执行时（ALTER 权限、MDL 超时等），新代码的 INSERT/SELECT
+# 若照旧硬写三列，反馈提交与列表会直接 1054 —— 整条反馈链路不可用。
+# 这里进程内探测一次：缺列则先就地补列（迁移 fn 幂等，自愈）；仍缺则降级为
+# 不含三列的老 SQL（反馈主流程可用，渠道/版本/系统暂时为空），并打一次 WARN。
+# 修复迁移后重启进程即恢复完整字段（探针结果缓存，不逐请求查 information_schema）。
+_CLIENT_CTX_READY = None
+_CLIENT_CTX_COLUMNS = ("client_channel", "plugin_version", "client_os")
+
+
+def _client_ctx_columns_ready() -> bool:
+    """user_feedback 客户端上下文三列是否可读写（进程内缓存一次）。"""
+    global _CLIENT_CTX_READY
+    if _CLIENT_CTX_READY is not None:
+        return _CLIENT_CTX_READY
+
+    ready = False
+    try:
+        from src.kernel.ddl_safety import table_columns
+        from src.kernel.session_manager import db as _db, db_lock
+
+        with db_lock:
+            cols = set(table_columns(_db.cursor(), "user_feedback"))
+        ready = set(_CLIENT_CTX_COLUMNS) <= cols
+        if not ready:
+            # 自愈：迁移执行器对失败只报错不阻断启动，这里在首个反馈请求上再补一次
+            try:
+                from src.domains.mgmt.migrations.feedback_client_context_columns import (
+                    add_feedback_client_context_columns,
+                )
+                add_feedback_client_context_columns()
+                with db_lock:
+                    cols = set(table_columns(_db.cursor(), "user_feedback"))
+                ready = set(_CLIENT_CTX_COLUMNS) <= cols
+            except Exception as _he:  # noqa: BLE001 - 自愈失败走降级
+                log.warning(f"feedback: 客户端上下文三列补列失败，降级老字段读写: {_he}")
+    except Exception as _e:  # noqa: BLE001 - 探测失败按缺列处理，保证反馈可用
+        log.warning(f"feedback: 探测客户端上下文三列失败，降级老字段读写: {_e}")
+
+    _CLIENT_CTX_READY = ready
+    if not ready:
+        log.warning(
+            "feedback: user_feedback 缺客户端上下文三列（迁移 202611270005 未生效？）；"
+            "本进程降级为不含三列的老 SQL，渠道/版本/系统暂为空。修复迁移后重启即恢复。")
+    return ready
+
+
 def _check_context_access(user: dict, repo_key: str) -> None:
     """反馈上下文仓库归属校验。
 
@@ -395,24 +442,31 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
             engine_info = _json.dumps(ctx["engine"], ensure_ascii=False)
         except Exception:
             engine_info = ''
+    has_ctx = _client_ctx_columns_ready()
+    _base_cols = (
+        "user_id, username, category, title, description, page_url, repo_key, "
+        "attachment_url, attachment_name, status, event_seq, task_id, issue_id, "
+        "issue_number, agent_type, engine_info, fail_summary, source, "
+        "skill_id, skill_name, skill_scope, feedback_kind")
+    _base_vals = "VALUES (?,?,?,?,?,?,?,?,?, 'open', ?,?,?,?,?,?,?,?,?,?,?,?"
+    _cols = _base_cols + (", client_channel, plugin_version, client_os" if has_ctx else "")
+    if has_ctx:
+        _vals = _base_vals + ",?,?,?)"
+    else:
+        _vals = _base_vals + ")"
+    _params = (user.get('id') or 0, user.get('username') or '',
+               body.category, body.title, body.description,
+               body.page_url or '', repo_key,
+               body.attachment_url or '', body.attachment_name or '',
+               event_seq, task_id, issue_id, issue_number, agent_type, engine_info,
+               fail_summary, source, skill_id, skill_name, skill_scope,
+               body.feedback_kind or '')
+    if has_ctx:
+        _params = _params + (client_channel, plugin_version, client_os)
     try:
         with db_lock:
             c = db.cursor()
-            c.execute(
-                "INSERT INTO user_feedback "
-                "(user_id, username, category, title, description, page_url, repo_key, "
-                "attachment_url, attachment_name, status, event_seq, task_id, issue_id, "
-                "issue_number, agent_type, engine_info, fail_summary, source, "
-                "skill_id, skill_name, skill_scope, feedback_kind, "
-                "client_channel, plugin_version, client_os) "
-                "VALUES (?,?,?,?,?,?,?,?,?, 'open', ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (user.get('id') or 0, user.get('username') or '',
-                 body.category, body.title, body.description,
-                 body.page_url or '', repo_key,
-                 body.attachment_url or '', body.attachment_name or '',
-                 event_seq, task_id, issue_id, issue_number, agent_type, engine_info,
-                 fail_summary, source, skill_id, skill_name, skill_scope, body.feedback_kind or '',
-                 client_channel, plugin_version, client_os))
+            c.execute(f"INSERT INTO user_feedback ({_cols}) {_vals}", _params)
             db.commit()
             fid = c.lastrowid
         log.info(f"feedback: submitted id={fid} by={user.get('username') or auth_type} "
@@ -450,6 +504,7 @@ def list_feedback(
     Issue #4588：新增 channel/os/plugin_version 三过滤（可与 status/source 组合），
     并回传三字段，管理端据此筛选与分组。筛选取值 `unknown` 表示「未知桶」（空串）。
     """
+    has_ctx = _client_ctx_columns_ready()
     try:
         with db_lock:
             c = db.cursor()
@@ -470,13 +525,13 @@ def list_feedback(
             f_channel = _filter_channel(channel)
             f_os = _filter_os(os_filter)
             f_version = _filter_version(plugin_version)
-            if channel:
+            if channel and has_ctx:
                 conditions.append("client_channel=?")
                 params.append(f_channel)
-            if os_filter:
+            if os_filter and has_ctx:
                 conditions.append("client_os=?")
                 params.append(f_os)
-            if plugin_version:
+            if plugin_version and has_ctx:
                 conditions.append("plugin_version=?")
                 params.append(f_version)
             where = " WHERE " + " AND ".join(conditions)
@@ -488,9 +543,9 @@ def list_feedback(
                 f"SELECT id, user_id, username, category, title, description, "
                 f"page_url, repo_key, attachment_url, attachment_name, status, priority, "
                 f"handler_name, handler_remark, handled_at, created_at, updated_at, "
-                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number, "
-                f"client_channel, plugin_version, client_os "
-                f"FROM user_feedback{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number"
+                + (", client_channel, plugin_version, client_os" if has_ctx else "") +
+                f" FROM user_feedback{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 tuple(params + [size, page * size]))
             rows = c.fetchall()
 
@@ -507,8 +562,9 @@ def list_feedback(
                 "updated_at": r[16] or '',
                 "source": r[17] or 'user', "skill_id": r[18], "skill_name": r[19] or '',
                 "skill_scope": r[20] or '', "issue_url": r[21] or '', "issue_number": r[22] or '',
-                "client_channel": r[23] or '', "plugin_version": r[24] or '',
-                "client_os": r[25] or '',
+                "client_channel": (r[23] if has_ctx else '') or '',
+                "plugin_version": (r[24] if has_ctx else '') or '',
+                "client_os": (r[25] if has_ctx else '') or '',
             })
 
         # 统计
@@ -612,6 +668,7 @@ def my_feedback(
 ):
     """查看当前用户提交的反馈列表（分页）。"""
     uid = user.get('id') or 0
+    has_ctx = _client_ctx_columns_ready()
     try:
         with db_lock:
             c = db.cursor()
@@ -620,9 +677,9 @@ def my_feedback(
             c.execute(
                 "SELECT id, category, title, description, attachment_url, attachment_name, "
                 "status, priority, handler_name, handler_remark, created_at, updated_at, "
-                "source, skill_name, issue_url, issue_number, "
-                "client_channel, plugin_version, client_os "
-                "FROM user_feedback WHERE user_id=? AND is_deleted=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "source, skill_name, issue_url, issue_number"
+                + (", client_channel, plugin_version, client_os" if has_ctx else "")
+                + " FROM user_feedback WHERE user_id=? AND is_deleted=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 (uid, size, page * size))
             rows = c.fetchall()
         items = []
@@ -636,8 +693,9 @@ def my_feedback(
                 "source": r[12] or 'user', "skill_name": r[13] or '',
                 "issue_url": r[14] or '', "issue_number": r[15] or '',
                 # Issue #4588：客户端上下文三字段（旧行为空串）
-                "client_channel": r[16] or '', "plugin_version": r[17] or '',
-                "client_os": r[18] or '',
+                "client_channel": (r[16] if has_ctx else '') or '',
+                "plugin_version": (r[17] if has_ctx else '') or '',
+                "client_os": (r[18] if has_ctx else '') or '',
             })
         return {"items": items, "total": total, "page": page,
                 "total_pages": max(1, (total + size - 1) // size)}

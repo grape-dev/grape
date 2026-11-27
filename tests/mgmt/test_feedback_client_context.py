@@ -314,3 +314,38 @@ class TestAdminListAndStatsClientContext:
                 "SELECT COUNT(*) FROM user_feedback WHERE is_deleted=0").fetchone()[0]
         assert sum(buckets.values()) == total, \
             f"各桶计数之和({sum(buckets.values())})应等于未删除反馈总数({total})"
+
+
+def test_missing_columns_degrades_instead_of_500(monkeypatch):
+    """复审整改 1/2：迁移未生效（三列缺失）时反馈主流程仍可用。
+
+    submit / mine / list / stats 都不得因缺列 1054 中断；三字段回空串。
+    """
+    from src.domains.mgmt.routes import feedback as fb
+
+    monkeypatch.setattr(fb, "_client_ctx_columns_ready", lambda: False)
+    u = _user()
+    hdr = {"Authorization": f"Bearer {_jwt(u)}"}
+    admin_tok, _aid = _admin_jwt()
+    hdr_admin = {"Authorization": f"Bearer {admin_tok}"}
+    fid = None
+    try:
+        r = client.post("/api/feedback", json={
+            "category": "bug", "title": f"t-degrade-{uuid.uuid4().hex[:6]}",
+            "description": "d", "client_channel": "dsh",
+            "plugin_version": "0.5.17", "client_os": "linux"}, headers=hdr)
+        assert r.status_code == 200 and "id" in r.json(), r.text
+        fid = r.json()["id"]
+
+        mine = client.get("/api/feedback/mine", headers=hdr)
+        assert mine.status_code == 200
+        item = [x for x in mine.json()["items"] if x["id"] == fid][0]
+        assert (item["client_channel"], item["plugin_version"], item["client_os"]) \
+            == ("", "", ""), "降级路径三字段必须为空串，不能 1054 或残留旧值"
+
+        lst = client.get("/api/feedback/list?channel=dsh", headers=hdr_admin)
+        assert lst.status_code == 200, lst.text
+        assert client.get("/api/feedback/stats", headers=hdr_admin).status_code == 200
+    finally:
+        if fid:
+            _cleanup(fid)

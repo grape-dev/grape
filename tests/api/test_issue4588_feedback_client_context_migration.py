@@ -137,3 +137,42 @@ def test_non_owner_skips_without_stamping(monkeypatch):
         "SELECT COUNT(*) FROM grape_t_schema_migrations WHERE version=?",
         (MIG_VERSION,)).fetchone()[0] == 0
     conn.close()
+
+
+# ===== 复审整改 2/2：三列查询索引（202611270006）=====
+MIG2_VERSION = "202611270006"
+MIG2_NAME = "issue4588-user-feedback-client-context-indexes"
+INDEXES = ("idx_user_feedback_client_channel", "idx_user_feedback_client_os",
+           "idx_user_feedback_plugin_version")
+
+
+def _mig2():
+    return {m.version: m for m in ds._MIGRATIONS}[MIG2_VERSION]
+
+
+def _indexes(conn):
+    return {r[1] for r in conn.execute(f"PRAGMA index_list({TABLE})").fetchall()}
+
+
+def test_indexes_migration_registered():
+    mig = _mig2()
+    assert mig.name == MIG2_NAME
+    assert mig.kind == "safe"
+    assert callable(mig.fn) and callable(mig.post_check)
+    assert tuple(mig.domains) == ("mgmt",)
+
+
+def test_indexes_built_idempotent_and_stamped(stamped_db):
+    """存量库先补列（005）再建索引（006）：索引在位、只盖一次章、重跑幂等。"""
+    ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
+    ds._run_migrations_with_conn(stamped_db, registry=[_mig(), _mig2()])
+    missing = [i for i in INDEXES if i not in _indexes(stamped_db)]
+    assert not missing, f"索引未建成 {missing} → list/stats 仍全表扫描"
+    assert stamped_db.execute(
+        "SELECT COUNT(*) FROM grape_t_schema_migrations WHERE version=?",
+        (MIG2_VERSION,)).fetchone()[0] == 1
+
+    ds._run_migrations_with_conn(stamped_db, registry=[_mig(), _mig2()])
+    assert stamped_db.execute(
+        "SELECT COUNT(*) FROM grape_t_schema_migrations WHERE version=?",
+        (MIG2_VERSION,)).fetchone()[0] == 1

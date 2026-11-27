@@ -12667,6 +12667,21 @@ register_migration(
     post_check=_post_feedback_client_context_columns,
 )
 
+# Issue #4588 复审：三列的查询索引（list 的 channel/os/plugin_version 过滤 + stats 分组）。
+# 拆成独立迁移：列已上线、存量库 202611270005 已盖章，索引补丁必须自己一次执行机会。
+from src.domains.mgmt.migrations.feedback_client_context_indexes import (
+    ensure_feedback_client_context_indexes as _fn_feedback_client_context_indexes,
+    verify_feedback_client_context_indexes as _post_feedback_client_context_indexes,
+)
+register_migration(
+    version="202611270006",
+    name="issue4588-user-feedback-client-context-indexes",
+    kind="safe",
+    fn=_fn_feedback_client_context_indexes,
+    domains=("mgmt",),
+    post_check=_post_feedback_client_context_indexes,
+)
+
 from src.domains.runtime.migrations.acp_state_db_metrics_columns import (
     add_acp_state_db_metrics_columns as _fn_acp_state_db_metrics_columns,
     verify_acp_state_db_metrics_columns as _post_acp_state_db_metrics_columns,
