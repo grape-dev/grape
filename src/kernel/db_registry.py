@@ -678,6 +678,76 @@ def cursor_for(domain: str, write: bool = False):
                 log.debug(f"close local cursor failed: {_e}")
 
 
+#: 只读专用连接（线程本地、autocommit=True、与进程主库池隔离）。
+#: 高频读路径要同时满足两件事：不拿 db_lock（纯读不参与进程级写序列的串行），
+#: 又不每次新建连接——跨网段建连含 TCP + TLS + SSLContext 构造，在每秒几十次
+#: 上报的 worker 路径上，建连开销反而比原来等锁更贵。
+_local_read = threading.local()
+
+
+def _sqlite_backend() -> bool:
+    """SQLite 后端 = 单库/测试拓扑（不存在域独立连接）。"""
+    return (os.environ.get("DEVOPS_DB_BACKEND") or "").strip().lower() == "sqlite"
+
+
+def _read_conn(domain: str):
+    """该线程的只读域连接：复用 + 空闲节流探活，断了丢弃重建。"""
+    conns = getattr(_local_read, "conns", None)
+    if conns is None:
+        conns = {}
+        _local_read.conns = conns
+    conn = conns.get(domain)
+    if conn is not None and _needs_liveness_check(domain):
+        try:
+            _bounded_ping(conn, _PING_TIMEOUT_SECONDS)
+        except Exception as _e:  # noqa: BLE001 - 探活失败即丢弃重建，读路径必须 fail-open
+            log.debug(f"read conn {domain} ping failed, reconnecting: {_e}")
+            try:
+                conn.close()
+            except Exception as _ce:  # noqa: BLE001 - 关闭失败不影响重建
+                log.debug(f"close dead read conn {domain} failed: {_ce}")
+            conns.pop(domain, None)
+            conn = None
+        else:
+            _mark_alive(domain)
+    if conn is None:
+        conn = _new_conn(domain, autocommit=True)
+        conns[domain] = conn
+    return conn
+
+
+@contextmanager
+def read_cursor_for(domain: str):
+    """只读游标：锁外 + 连接复用。写路径一律继续用 cursor_for / transaction_for。
+
+    分工口径：
+      - 单库/测试拓扑、或该域没有自有 DSN → 回落 `cursor_for`（原行为，零回归）；
+      - 多库拓扑、有 DSN → 线程本地只读连接：autocommit=True 不产生悬挂事务，
+        不进进程主库池，也不需要 db_lock。
+    为什么安全：pymysql 连接绑定创建它的线程，线程本地连接天然按线程隔离；
+    纯读不参与「同一连接上的写序列」，把它挂在全局锁上只会一起排队。
+    调用方若本身已在 db_lock 临界区内（需要看到未提交写），不得改用本函数。
+    """
+    d = (domain or "").lower()
+    if d not in _VALID:
+        raise ValueError(f"unknown domain: {d}")
+    # SQLite 后端就是单库拓扑：没有域独立连接这回事，必须回落原路径，
+    # 否则测试/单库环境会连到一个与当前 db 对象无关的 DSN。
+    if _sqlite_backend() or not (lib_enabled() and dsn_of(d)):
+        with cursor_for(d) as c:
+            yield c
+        return
+    conn = _read_conn(d)
+    c = conn.cursor()
+    try:
+        yield c
+    finally:
+        try:
+            c.close()
+        except Exception as _e:  # noqa: BLE001 - 关闭失败不影响后续复用
+            log.debug(f"close read cursor of {d} failed: {_e}")
+
+
 @contextmanager
 def transaction_for(domain: str):
     """按 route_of 取事务：域连接 → 独立非 autocommit 事务；主库 → 进程锁 + 显式提交。"""
