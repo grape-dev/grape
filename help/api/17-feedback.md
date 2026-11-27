@@ -34,6 +34,15 @@
 | `attachment_url` / `attachment_name` | string | 否：附件（配合 `/upload`） |
 | `event_seq` | int | 否：失败事件 seq（服务端现查任务上下文落库） |
 | `feedback_kind` | string | 否：Agent 元类别（cli_ux / skill_quality / token_waste / other） |
+| `client_channel` | string | 否：反馈渠道（`dsh` / `aishell`）；非法值置空不报错 |
+| `plugin_version` | string | 否：插件版本（≤64 字符，超长截断）；空时回退 `client_version` |
+| `client_os` | string | 否：系统（`windows` / `macos` / `linux`；兼容 `win32`→`windows`、`darwin`→`macos`） |
+| `client_version` | string | 否：旧字段别名，仅在 `plugin_version` 为空时生效 |
+
+客户端上下文（`client_channel` / `plugin_version` / `client_os`）归一规则：
+- 仅 `source='user'` 写入；Agent（`tk_`）提交三列恒空串；
+- 枚举白名单外的值**置空并记 warn**，请求仍返回 **200**（老包/灰度包不因枚举漂移提交失败）；
+- 存量反馈不回溯，三列为空串（管理端归入「未知」桶，可筛 `unknown`）。
 
 Agent（`tk_`）提交说明：
 - 服务端从 token **权威解析**仓库/任务/agent/技能，忽略 body 的 `repo_key`/`event_seq`；
@@ -55,7 +64,7 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 > CLI：`grape feedback mine [--page 0] [--size 10]`
 
 | Query | `page`（默认 0）`size`（默认 10，≤100） |
-| 出参 | `{items:[{id,category,title,description,attachment_url,attachment_name,status,priority,handler_name,handler_remark,created_at,updated_at,source,skill_name,issue_url,issue_number}], total, page, total_pages}` |
+| 出参 | `{items:[{id,category,title,description,attachment_url,attachment_name,status,priority,handler_name,handler_remark,created_at,updated_at,source,skill_name,issue_url,issue_number,client_channel,plugin_version,client_os}], total, page, total_pages}` |
 | 返回 | 200；401 未认证 |
 
 ## GET /api/feedback/context/{event_seq} — 反馈上下文
