@@ -179,6 +179,7 @@
     "scene": "Scene",
     "issue": "Issue",
     "status": "Status",
-    "empty": "Not dispatched yet"
+    "empty": "Not dispatched yet",
+    "personal_hint": "Personal workspace has no organization dispatches"
   }
 }

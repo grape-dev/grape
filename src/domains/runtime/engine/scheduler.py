@@ -524,8 +524,6 @@ def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
         parts.append(_FINDINGS_FORMAT_TEMPLATE)
     parts.append("\n## 项目知识\n")
     parts.append("项目知识文档位于工作目录中，存在则用 read tool 读取。")
-    if not _is_org_analysis:
-        parts.append("\n执行以上指令，不要操作 GitCode Issue（不需要回帖/打标签/关 Issue），结果直接输出。")
     return "\n".join(parts)
 
 # Autopilot 任务来源标记（Issue #3744）：agent_tasks.issue_id 合成键前缀。

@@ -515,3 +515,8 @@ jobs:
           python -m pytest -q tests/runtime/test_issue_3752_session_repo_binding.py \
                             tests/runtime/test_issue_2245_git_writable.py \
                             tests/runtime/test_issue_2514_workspace_binding.py
+      - name: Autopilot prompt VCS write ban regression
+        # 自动化任务的 wrapper 提示词不再统一下发「不要操作 GitCode Issue」：
+        # 该指令与建单类技能（如用户反馈分流）冲突，会让 agent 只读收尾。
+        run: |
+          python -m pytest -q tests/runtime/test_autopilot_prompt_no_vcs_write_ban.py
