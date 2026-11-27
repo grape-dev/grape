@@ -1780,6 +1780,25 @@ def _contents_passthrough(upstream: HTTPException, owner: str, repo: str, ref: s
 
 
 def _contents_fetch(p: str, owner: str, repo: str, path: str, ref: str, user: dict):
+    # QA round-7 F2（A14）：GitLab 方言族没有 /contents 端点（PATH_MAP 只映射 /pulls、
+    # rewrite_path 只覆盖评论/MR files）——钩子族必须走 base 同款分支：
+    # 先按文件取（/repository/files），404 回落目录列表（/repository/tree）。
+    # v5 系（gitcode/gitee/github）无钩子，走原 /contents 通道不变。
+    _hooks, _api_base = _repo_path_hooks(p)
+    if _hooks is not None:
+        if not (ref or "").strip():
+            ref = _default_ref(p, owner, repo, user)  # GitLab 不接受 ref=HEAD
+        _token = _repo_token(owner, repo, user, p)
+        try:
+            data = _vcs_req(p, "GET", getattr(_hooks, "file_url")(_api_base, owner, repo, path or "", ref), _token)
+        except HTTPException as e:
+            if e.status_code != 404:
+                raise
+            return _hooks_paged(_hooks, getattr(_hooks, "dir_url"), p, _token,
+                                _api_base, owner, repo, path or "", ref)
+        # 文件取到但可能是目录句柄：normalize_file 归一（base 同口径）
+        _norm = getattr(_hooks, "normalize_file", None)
+        return _norm(data, path or "") if callable(_norm) else data
     return _vcs_req(p, "GET", _vcs_url(owner, repo, "/contents/" + (path or ""), {"ref": ref}, p),
                     _repo_token(owner, repo, user, p))
 

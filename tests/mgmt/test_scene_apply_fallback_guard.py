@@ -21,6 +21,14 @@ from src.domains.mgmt.routes.scenes import ApplySceneRequest
 
 # ── apply_scene：拒绝静默回退 ────────────────────────────────────────────────
 
+
+@pytest.fixture(autouse=True)
+def _repo_access_allowed(monkeypatch):
+    """QA round-7 F1：新写端点已挂 check_repo_access 仓库鉴权——测试用户非仓库托管人，
+    真实实现会抛 unhosted 403。mock 为「鉴权通过」，各用例专注场景语义本身。"""
+    monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, repo_key: None)
+
+
 def test_apply_scene_rejects_silent_default_fallback(monkeypatch):
     """未命中的 scene_id 必须 404，且把仓内可用 scene_id 一并返回。"""
     monkeypatch.setattr(

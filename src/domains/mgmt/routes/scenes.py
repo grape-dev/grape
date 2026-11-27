@@ -3903,6 +3903,10 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
     if not repo_arg:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库（repo=owner/name）"})
     repo_key = _resolve_repo_key(repo_arg)
+    # QA round-7 F1（A9）：仓库级写端点必须做仓库访问鉴权——节点技能绑定可改变
+    # 后续执行的能力面，任意登录用户不得改他人仓库的场景副本。
+    from src.api.deps import check_repo_access
+    check_repo_access(user, repo_key)
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
         raise HTTPException(status_code=404, detail={

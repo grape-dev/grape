@@ -3958,6 +3958,11 @@ def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
     """
     from src.domains.mgmt.user.db import set_repo_scene, get_repo_scene
     from src.api.pipeline_config import scene_exists_in_repo, get_scenes
+    # QA round-7 F1（A9）：仓库级写端点必须做仓库访问鉴权（水平越权防护）——
+    # 任意已登录用户不得改他人托管仓的默认场景。复用 deps.check_repo_access。
+    from src.api.deps import check_repo_access
+    from src.kernel.repo_key import to_repo_key as _rk_for_access
+    check_repo_access(user, _rk_for_access(f"{owner}/{repo}"))
 
     repo_key = _resolve_scene_recommend_repo_key(owner, repo)
     sid = (body.scene_id or "").strip()
