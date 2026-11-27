@@ -478,6 +478,14 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
 
+    _org_dispatch_comment_task = h.get("org_dispatch_comment_task")
+    if _org_dispatch_comment_task:
+        _org_dispatch_comment_task.cancel()
+        try:
+            await asyncio.wait_for(_org_dispatch_comment_task, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
     _active_tracker_task = h.get("active_tracker_task")
     if _active_tracker_task:
         _active_tracker_task.cancel()
