@@ -678,3 +678,62 @@ def test_finish_wait_blocks_progress_and_is_not_reclaimed(client):
 
     # 幂等：第二轮不再重复写提醒
     assert sweep_mod.sweep_finish_wait_once(now=now) == 0
+
+
+# ===========================================================================
+# QA round-9 F2/F3（A13/C3 回归）：finish-wait 子路径观测计数 + 外部取消回收审计
+# ===========================================================================
+
+def test_finish_wait_sweeper_counts_outcomes(client, monkeypatch):
+    """F2（A13）：finish-wait sweeper 的每个结果都必须进 Metrics——超窗与空轮两个
+    outcome label 都可观测，扫描异常路径计 finish_wait_scan_failed。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    r = client.post(f"/api/takeover/sessions/{sid}/request-finish", json={
+        "summary": "done", "evidence": "tests pass", "files_written": [],
+    })
+    assert r.status_code == 200, r.text
+
+    calls = []
+    monkeypatch.setattr(sweep_mod, "_metrics_inc",
+                        lambda outcome: calls.append(outcome))
+    now = int(time.time())
+    _exec("UPDATE takeover_sessions SET finish_requested_at=? WHERE id=?", (now - 2000, sid))
+    assert sweep_mod.sweep_finish_wait_once(now=now) == 1
+    # 幂等轮：不再触碰 → clear
+    assert sweep_mod.sweep_finish_wait_once(now=now) == 0
+    assert calls == ["finish_wait_overdue", "finish_wait_clear"], calls
+
+
+def test_external_cancel_reclaims_active_session_and_audits(client, monkeypatch):
+    """F3（C3）：任务被外部取消时回收 active 接管会话，必须与租约过期回收同口径
+    落 admin_action 审计（action=takeover_external_cancel）——回收类状态迁移可查。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    gen_before = int(_get("SELECT generation FROM takeover_sessions WHERE id=?", (sid,))[0])
+
+    monkeypatch.setattr("src.kernel.auth_sdk.auth_token.revoke_takeover_token",
+                        lambda task_id: True)
+    assert svc.abort_active_takeover_for_task(TASK, reason="task_cancelled") is True
+
+    row = _get("SELECT status, active_key, generation FROM takeover_sessions WHERE id=?", (sid,))
+    assert row[0] == "aborted", "外部取消必须收口 session，不能等 12h TTL 懒过期"
+    assert row[1] is None
+    assert int(row[2]) == gen_before + 1, "回收需代际 +1（旧代迟到写入立即 stale_run）"
+
+    audit = _get(
+        "SELECT seq, payload FROM events WHERE repo_key=? AND event_type='admin_action' "
+        "ORDER BY seq DESC LIMIT 1", (REPO,))
+    assert audit, "外部取消回收必须留审计事件"
+    payload = json.loads(audit[1] or "{}")
+    assert payload.get("action") == "takeover_external_cancel"
+    assert payload.get("session_id") == sid
+    assert payload.get("task_id") == TASK
+    assert payload.get("target_event_seq") == SEQ
+
+    # 幂等：无 active 会话时是正常路径，返回 False 且不重复写审计
+    n_audit = _get("SELECT COUNT(*) FROM events WHERE repo_key=? AND "
+                   "event_type='admin_action'", (REPO,))[0]
+    assert svc.abort_active_takeover_for_task(TASK, reason="task_cancelled") is False
+    assert _get("SELECT COUNT(*) FROM events WHERE repo_key=? AND "
+                "event_type='admin_action'", (REPO,))[0] == n_audit

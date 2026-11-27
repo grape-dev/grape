@@ -48,6 +48,9 @@ _TAKEOVER_SESSION_ID_PREFIX = "tkos_"   # 资源 id（与 token 明文区分，�
 TAKEOVER_LEASE_TTL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_TTL", "900"))  # 15min
 # request-finish 后的确认等待窗口（秒）：超过该窗口仍未由用户 finish，
 # finish-wait sweeper 写 overdue 提醒；等待期间租约 sweeper 不回收该会话。
+# Issue #4361：request-finish 等待用户确认的窗口（超窗仅提醒，不吊销不重派）。
+# 1800 为内部设计默认值，人工确认响应时长未实测 →
+# <undecided: request-finish 人工确认响应时长实测>（已登记 .env.example 接管收尾段）。
 TAKEOVER_FINISH_WAIT = int(os.environ.get("GRAPE_TAKEOVER_FINISH_WAIT", "1800"))  # 30min
 ERR_STALE_RUN = "stale_run"
 
@@ -2774,11 +2777,16 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
         with db_lock:
             c = db.cursor()
             c.execute(
-                "SELECT id FROM takeover_sessions WHERE task_id=? AND status=? LIMIT 1",
+                "SELECT id, repo_key, issue_id, event_seq, agent_type "
+                "FROM takeover_sessions WHERE task_id=? AND status=? LIMIT 1",
                 (str(task_id or ""), ST_ACTIVE),
             )
             row = c.fetchone()
             sid = str((row[0] if row else "") or "")
+            sess_ctx = dict(zip(
+                ("id", "repo_key", "issue_id", "event_seq", "agent_type"),
+                row if row else ("", "", "", 0, ""),
+            ))
     except Exception as e:  # noqa: BLE001 - 回收失败不阻断取消主路径
         log.warning(f"takeover: external cancel lookup failed task={task_id}: {e}")
         return False
@@ -2803,6 +2811,32 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
             db.commit()
         if getattr(cur, "rowcount", 0):
             log.info(f"takeover: external cancel aborted session={sid} task={task_id} reason={reason}")
+            # QA round-9 F3（C3）：外部取消回收与租约过期回收（sweep_takeover_lease
+            # 的 _audit_reclaim）同口径补 admin_action 审计——回收类状态迁移必须可查。
+            try:
+                from src.domains.runtime.event_store import append_event
+                _issue_id = str(sess_ctx.get("issue_id") or "")
+                append_event(
+                    repo_key=str(sess_ctx.get("repo_key") or ""),
+                    event_type="admin_action",
+                    title=f"Admin takeover_external_cancel: task #{task_id}",
+                    issue_id=_issue_id if _issue_id.startswith("#") else "",
+                    agent_type="",
+                    source="system",
+                    actor="system/task_cancel",
+                    summary=(f"任务取消回收 active 接管会话 {sid}"
+                             f"（reason={reason}, generation+1, tko_ 已吊销）"),
+                    payload={
+                        "action": "takeover_external_cancel",
+                        "actor": "system/task_cancel",
+                        "session_id": sid,
+                        "task_id": str(task_id),
+                        "cancelled_reason": str(reason or "task_cancelled")[:200],
+                        "target_event_seq": sess_ctx.get("event_seq"),
+                    },
+                )
+            except Exception as e:  # noqa: BLE001 - 审计失败不阻断回收主路径
+                log.warning(f"takeover: external cancel audit failed session={sid}: {e}")
             return True
     except Exception as e:  # noqa: BLE001
         log.warning(f"takeover: external cancel persist failed session={sid}: {e}")

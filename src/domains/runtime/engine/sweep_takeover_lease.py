@@ -308,6 +308,7 @@ def sweep_finish_wait_once(now: int | None = None) -> int:
             _commit()
     except Exception as e:  # noqa: BLE001 - 提醒失败下轮重试，不影响 token/会话
         log.warning(f"takeover finish-wait sweeper: scan failed: {e}")
+        _metrics_inc("finish_wait_scan_failed")
         return 0
     for sid, task_id in touched:
         try:
@@ -323,6 +324,9 @@ def sweep_finish_wait_once(now: int | None = None) -> int:
             log.warning(f"takeover finish-wait sweeper: notify task={task_id} failed: {e}")
     if touched:
         log.info(f"takeover finish-wait sweeper: marked {len(touched)} overdue session(s)")
+    # QA round-9 F2（A13）：finish-wait 子路径与租约回收子路径（claimed/empty/scan_failed）
+    # 同口径计数——每个 sweeper 结果都必须可观测，缺一个 label 就是盲区。
+    _metrics_inc("finish_wait_overdue" if touched else "finish_wait_clear")
     return len(touched)
 
 

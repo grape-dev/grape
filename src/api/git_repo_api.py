@@ -1555,6 +1555,7 @@ def _validate_contents_ref(p: str, owner: str, repo: str, ref: str, user: dict) 
     return ref, _sha  # path 由调用方在包络外补（见 _contents_resolve_or_404 的 raise 处）
 
 
+_CONTENTS_REF_NOT_FOUND = "ref_not_found"
 _CONTENTS_PATH_NOT_IN_REF = "path_not_in_ref"
 _CONTENTS_TYPE_MISMATCH = "type_mismatch"
 
@@ -1587,17 +1588,26 @@ def _default_ref(p: str, owner: str, repo: str, user: dict) -> str:
 
     ⚠️ contents 归因（Issue #3317）不要用本函数：兜底 "main" 会在**另一个分支**上做归因，
     归因必须能区分「默认分支已解析」与「解析失败」→ 用 `_default_ref_lookup`。
+
+    实现恢复 weekly-13 基线语义（qa-round-9 pyflakes 预跑抓出残体引用未定义名）：
+    github_api/hooks 族读仓库详情 default_branch；v5 系用 branches[0]；
+    hooks 族详情缺失兜 "main"（GitLab tree/files 不接受 ref=HEAD，Issue #3580）。
     """
     try:
-        if _tree_family(p) == "github_api" or _hooks_mod_of(p) is not None:
+        _hooks_mod, _ = _repo_path_hooks(p)
+        if _tree_family(p) == "github_api" or _hooks_mod is not None:
             data = _vcs_req(p, "GET", _vcs_url(owner, repo, "", None, p), _repo_token(owner, repo, user, p))
             if isinstance(data, dict) and data.get("default_branch"):
                 return data["default_branch"]
-        if _hooks_mod_of(p) is not None:
+        if _hooks_mod is not None:
             return "main"
-        return _tree_sha_of(p, owner, repo, "main", user) and "main" or "main"
-    except Exception:
-        return "main"
+        data = _vcs_req(p, "GET", _vcs_url(owner, repo, "/branches", {"per_page": 1}, p),
+                        _repo_token(owner, repo, user, p))
+        if isinstance(data, list) and data and data[0].get("name"):
+            return data[0]["name"]
+    except Exception as e:
+        log.warning(f"gitrepo_tree: resolve default ref failed: {e}")
+    return "main"
 
 
 def _contents_404(error_code: str, message: str, owner: str, repo: str, ref: str,
