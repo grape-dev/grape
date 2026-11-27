@@ -2814,10 +2814,10 @@ _ANY_QUERIES: dict[str, str] = {
         "ORDER BY id DESC LIMIT 1"),
     'messages_page_before': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? AND id<? "
-        "ORDER BY id DESC LIMIT ?"),
+        "AND deleted=0 ORDER BY id DESC LIMIT ?"),
     'messages_page': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? "
-        "ORDER BY id DESC LIMIT ?"),
+        "AND deleted=0 ORDER BY id DESC LIMIT ?"),
     'messages_delete_by_conversation': 'DELETE FROM chat_messages WHERE conversation_id=?',
     # repo_im_group_binding
     'repo_im_delete_by_app': 'DELETE FROM repo_im_group_binding WHERE im_app_id=?',

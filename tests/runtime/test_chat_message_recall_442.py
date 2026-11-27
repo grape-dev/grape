@@ -4,7 +4,7 @@
 - 撤回端点：本人 user 消息软删除 / 他人消息 404 / agent 消息 400 / 不存在 404 / 幂等
 - 终止联动（direct 模式）：ChatTaskManager.cancel → 状态 cancelled、后续事件丢弃、
   agent_fn finally 撤回感知跳过落库
-- 同轮 agent 回复一并软删除；get_messages 返回 deleted 字段（存量兼容默认 0）
+- 同轮 agent 回复一并软删除；get_messages 不再下发已撤回行（deleted=1 仅按 id 可取，供重新编辑）
 - remote 模式映射：_CHAT_ENQUEUE_MAP → service.cancel_task（#136 复用）
 - chat_submit 响应包含 message_id（前端 live 气泡绑定撤回入口）
 """
@@ -107,9 +107,28 @@ class TestRecallEndpoint:
         # 软删除：deleted=1 且原文保留（供重新编辑）
         m = get_message(mid)
         assert m["deleted"] == 1 and m["content"] == "发错的消息"
-        # 列表接口带 deleted 字段
+        # 列表接口不再下发已撤回消息（删除的数据不出现在前端历史里）
         msgs = get_messages(cid)
-        assert msgs[-1]["id"] == mid and msgs[-1]["deleted"] == 1
+        assert all(x["id"] != mid for x in msgs), \
+            "已撤回消息仍出现在历史列表 → 刷新后前端会重新显示原文"
+
+    def test_recalled_rows_hidden_from_history_endpoints(self, _client):
+        """撤回后：get_messages / 分页 / HTTP 历史接口都不再返回该行；正常行保留。"""
+        cid = _new_conv()
+        keep = add_message(cid, "user", "保留的消息", task_id="chat_keep")
+        dropped = add_message(cid, "user", "要撤回的消息", task_id="chat_drop")
+        assert _client.post(f"/api/chat/messages/{dropped}/recall").status_code == 200
+
+        ids = [x["id"] for x in get_messages(cid)]
+        assert keep in ids and dropped not in ids
+        # 分页路径（before_id>0）同样过滤
+        ids_before = [x["id"] for x in get_messages(cid, before_id=dropped + 1)]
+        assert keep in ids_before and dropped not in ids_before
+        # HTTP 层（前端刷新走这里）
+        r = _client.get(f"/api/chat/messages/{cid}")
+        assert r.status_code == 200, r.text
+        http_ids = [x["id"] for x in r.json()["messages"]]
+        assert keep in http_ids and dropped not in http_ids
 
     def test_recall_other_users_message_404(self, _client):
         cid = _new_conv()
