@@ -2718,7 +2718,7 @@ def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
         "at": _now,
     }
     # 旧库/精简测试 schema 可能尚无新列：逐列探测，缺列时回退旧列（生产库由迁移
-    # 202611260015 补齐后走专用列/清池广播）。
+    # 202611260017 补齐后走专用列/清池广播）。
     _cols = _scheduler_agent_task_columns()
     _rc_assign = ("no_session_redispatch_count=COALESCE(no_session_redispatch_count,0)+1"
                   if (not _cols or "no_session_redispatch_count" in _cols)

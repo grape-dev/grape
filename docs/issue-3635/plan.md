@@ -10,7 +10,7 @@
 | 重派范围 | 仅带 `issue_session_id` 的流水线任务 | 无会话标识的历史/直连任务无法按会话语义重建 |
 
 ## 兼容性
-- schema：新增两列（同一注册式迁移 `202611260015`，owner=runtime）：
+- schema：新增两列（同一注册式迁移 `202611260017`，owner=runtime）：
   - `serial_wait_since`：同会话串行占槽的 900s 计时基线，**不改写** `created_at`
     （后者同时驱动 FIFO `ORDER BY created_at` 与任务年龄/审计）；
   - `no_session_redispatch_count`：无会话自动重派专用计数，**不复用** 通用 `attempts`

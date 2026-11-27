@@ -8217,7 +8217,7 @@ _STALE_QUEUED_HARD_THRESHOLD = int(
 def _has_queued_baseline_column() -> bool:
     """Issue #3635：agent_tasks 是否有 ``serial_wait_since`` 专用计时列。
 
-    旧库/精简测试 schema 可能尚无该列（生产库由注册式迁移 202611260015 补齐）；
+    旧库/精简测试 schema 可能尚无该列（生产库由注册式迁移 202611260017 补齐）；
     缺列时各路径回落以 ``created_at`` 为基线（仅新建即入队的任务，语义正确）。
     """
     return "serial_wait_since" in _table_columns("agent_tasks")
@@ -8255,7 +8255,7 @@ def _mark_waiting_serialized_session(c, tid: str, holder: str):
     _mark_text = (f"waiting_serialized_session={holder}（同 issue_session 已有 dispatched/running "
                   f"兄弟占槽，排队合法，兄弟终态后重新计时）")
     # 旧库/精简测试 schema 可能尚无 serial_wait_since：回退改写 created_at 保证兼容，
-    # 生产库由注册式迁移 202611260015 补列后走专用列。
+    # 生产库由注册式迁移 202611260017 补列后走专用列。
     _baseline_col = ("serial_wait_since" if _has_queued_baseline_column()
                      else "created_at")
     try:
@@ -8298,7 +8298,7 @@ def _check_stale_queued_tasks():
         with db_lock:
             c = _rt_db.cursor()
             # 旧库/精简测试 schema 可能尚无 serial_wait_since：缺列时按空串取，基线回退
-            # created_at（生产库由迁移 202611260015 补列后走专用列）。
+            # created_at（生产库由迁移 202611260017 补列后走专用列）。
             _serial_sel = ("serial_wait_since"
                            if "serial_wait_since" in _table_columns("agent_tasks") else "''")
             # 查询超时的 queued 任务（带 pool_engine_ids 限定）

@@ -13616,7 +13616,7 @@ register_migration(
 # 重派进入 queued 时统一刷新，claim→running 时清空；无会话自动重派也不能复用通用
 # attempts（service.py dispatched/running 回收与 scheduler._do_requeue 都会 +1，会把
 # 重派误抑制），故新增 no_session_redispatch_count 专用计数。
-# 版本号 202611260015：基线已占 202611260001..014（014 = #4385 PR 审查 fan-out 去重
+# 版本号 202611260017：基线已占 202611260001..016（015 = #4040 user 档修复、016 = 顺延）
 # 守卫表，202611260013 = takeover 租约列），按 #3759 取号口径尾号 +1 顺延；同号异名
 # 会被台账判「已执行」永久跳过、DDL 永不执行。
 def _fn_add_agent_tasks_issue3635_columns() -> None:
@@ -13643,14 +13643,14 @@ def _postcheck_agent_tasks_issue3635_columns() -> None:
         for _col in ("serial_wait_since", "no_session_redispatch_count"):
             if not _uc_has_column(c, "agent_tasks", _col):
                 raise RuntimeError(
-                    f"202611260015 post_check 未收敛：agent_tasks 缺列 {_col}"
+                    f"202611260017 post_check 未收敛：agent_tasks 缺列 {_col}"
                     "（不盖章，下次启动重试）")
-    log.info("202611260015 post_check 通过：agent_tasks.serial_wait_since / "
+    log.info("202611260017 post_check 通过：agent_tasks.serial_wait_since / "
              "no_session_redispatch_count 在位")
 
 
 register_migration(
-    version="202611260015",
+    version="202611260017",
     name="issue3635-agent-tasks-serial-wait-redispatch",
     kind="safe",
     domains=("runtime",),
