@@ -1312,7 +1312,7 @@ def _org_issue_status(issue_number: int = ORG_ISSUE) -> str:
 def test_failed_target_keeps_running_until_long_tail_completes(client, monkeypatch):
     """一个目标失败 + 另一个仍在跑：批次必须保持 running，完成后一次收口。
 
-    旧实现会在这里提前 partial_failed 并占用收口幂等键，30 分钟 recheck 窗口
+    旧实现会在这里提前 partial_failed 并占用收口幂等键，2h recheck 窗口
     耗尽后长尾目标完成也不会再收口。
     """
     api, _state, _calls, _triggers = client
@@ -1330,7 +1330,7 @@ def test_failed_target_keeps_running_until_long_tail_completes(client, monkeypat
     assert created["status"] == "running"
     assert not _closure_rows(created["dispatch_id"])
 
-    # 长尾目标（模拟 30 分钟后才完成）完成后，下一轮 sweep 才收口。
+    # 长尾目标（模拟长尾 2h 窗口内完成）完成后，下一轮 sweep 才收口。
     with db_lock:
         c = db.cursor()
         c.execute(
