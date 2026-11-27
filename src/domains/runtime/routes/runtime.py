@@ -503,8 +503,10 @@ def _credential_row_by_hash(h: str):
     伪造 `rta_` token 的洪泛把一次认证失败放大成 3× 读并在同一把锁上串行。查一次，两个
     用途共用结果（status 是否 active 由调用方判）。
     """
-    with db_lock:
-        c = db.cursor()
+    # 凭据校验是每个上报请求的必经读（心跳/上报每秒几十次），挂在全局 db_lock 上
+    # 等于把鉴权整体串行化；凭据读与写路径无先后依赖，走锁外线程本地只读连接，
+    # 既不拿 db_lock 也不每次新建连接。
+    with _dbreg.read_cursor_for("runtime") as c:
         c.execute("SELECT id, name, device_name, status FROM runtime_credentials "
                   "WHERE token_hash=?", (h,))
         return c.fetchone()

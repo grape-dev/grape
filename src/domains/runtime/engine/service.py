@@ -2913,9 +2913,42 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
         return task
 
 
-def get_task(task_id) -> dict | None:
+def _db_lock_held() -> bool:
+    """本线程是否已持有进程级 db_lock（决定读路径是否需要看未提交写）。"""
+    _raw = getattr(db_lock, "_lock", db_lock)
+    _chk = getattr(_raw, "_is_owned", None)
+    try:
+        return bool(_chk()) if _chk is not None else False
+    except Exception as _e:  # noqa: BLE001 - 私有 API 探测失败按未持锁处理（读路径 fail-open）
+        log.debug(f"db_lock ownership probe failed: {_e}")
+        return False
+
+
+@contextlib.contextmanager
+def _locked_rt_cursor():
+    """原路径：进程级 db_lock + 主库连接（需要看到同线程未提交写的调用方用它）。"""
     with db_lock:
-        c = _rt_db.cursor()
+        yield _rt_db.cursor()
+
+
+def _rt_read_ctx():
+    """只读游标选择：多库拓扑且本线程未持锁 → 锁外复用连接；否则 → 原 db_lock 路径。"""
+    try:
+        from src.kernel import db_registry as _dbreg_gs
+        if (_rt_db is _DEFAULT_RT_DB and _dbreg_gs.uses_own_dsn("runtime")
+                and not _db_lock_held()):
+            from src.kernel.db_registry import read_cursor_for as _rt_read_cursor
+            return _rt_read_cursor("runtime")
+    except Exception as _e:  # noqa: BLE001 - 拓扑判定失败按原路径处理
+        log.debug(f"read cursor path probe failed: {_e}")
+    return _locked_rt_cursor()
+
+
+def get_task(task_id) -> dict | None:
+    # 单行读不占进程级 db_lock：多库拓扑下读走自己的连接，挂在全局锁上只会与写路径
+    # 一起排队；调用方本就在 db_lock 临界区内时（如 claim / report_messages 的写事务）
+    # 必须沿用原路径，否则读不到未提交的写。
+    with _rt_read_ctx() as c:
         _cols = [x for x in _TASK_COLUMNS_LIST if x in _table_columns("agent_tasks")]
         # [沙箱迁移 i7] JOIN agent_runtimes 返回通用 task dict（带 runtime 属性）——
         # sandbox_provider/runtime_info 是 cloud_worker build_context 的云沙箱路由字段
@@ -4994,8 +5027,8 @@ def requeue_task(task_id):
 
 def peek_next_seq(task_id) -> int:
     """预读 task 下一个可用 seq（MAX+1）。Issue #975：路由层预留下列 seq 范围作回执。"""
-    with db_lock:
-        c = _rt_db.cursor()
+    # 同 get_task：多库拓扑下锁外只读，已持锁的调用方沿用原路径。
+    with _rt_read_ctx() as c:
         c.execute("SELECT COALESCE(MAX(seq),0) FROM task_messages WHERE task_id=?", (task_id,))
         return (c.fetchone()[0] or 0) + 1
 

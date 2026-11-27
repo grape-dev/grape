@@ -3634,7 +3634,13 @@ def _any_cursor(write: bool = False):
 
     `write=True` 时在回落路径提交（自有 DSN 连接本身是 autocommit，无需提交）。
     """
-    with db_registry.cursor_for("runtime", write=write) as c:
+    if write:
+        with db_registry.cursor_for("runtime", write=True) as c:
+            yield c
+        return
+    # 读分支走锁外线程本地只读连接：卡片/列表这类高频读不再与写路径一起排队，
+    # 连接复用不做每次建连（写分支保持原路径）。
+    with db_registry.read_cursor_for("runtime") as c:
         yield c
 
 
