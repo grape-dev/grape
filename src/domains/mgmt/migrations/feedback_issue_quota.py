@@ -1,44 +1,41 @@
-"""反馈→Issue 去重限流表 + user_feedback 两列（迁移 202611270005）。
+"""反馈→Issue 配额台账 + user_feedback 两列（迁移 202611270005）。
 
-背景（2026-11-27 事故）
-------------------------
-`feedback_issue_converter` 从 11-06 起因 parse_repo_key 三元组解包 bug 全量失败，
-20 天反馈积压 8,600+ 行；11-26 23:46 发版修好后一次性补建，15 小时往
-`grape-dev/grape-skills` 灌了 6,000+ 条 Issue（同一缺陷换措辞各建一条，例如
-pre-push/distributed_locks 672 条、GRAPE_SESSION_TOKEN 524 条、jq 370 条）。
-现有幂等只比“标题归一化全等”，5514/5606 条标题各不相同 → 去重形同虚设。
+要解决的问题
+------------
+转换器原来的幂等只比「标题归一化全等」，同一缺陷换一种措辞就会被当成新问题
+再建一条单；一旦出口故障导致反馈积压，恢复时会一次性补建出大量近似重复单。
 
-本迁移提供两样东西（配套 `src/api/feedback_defect_fp.py` 的确定性指纹）：
+本迁移提供配套台账（指纹算法在 `src/api/feedback_defect_fp.py`）：
 
-1. `feedback_issue_quota` 表：`(quota_key, window_start) → cnt`，实现
-   「同缺陷 24h 内只建 1 条」+「同目标仓 24h 熔断上限」；窗口按自然日（CST）切，
-   行保留 7 天后由转换器清理。
-2. `user_feedback.defect_fp`：命中的缺陷指纹，供排障/统计（也用于跨窗口复用判断）；
-   `user_feedback.conversion_state`：`throttled` = 同缺陷重复（24h 内已有单）被
-   跳过，不再参与待转换队列（否则每轮都被重新扫到、日志刷屏）。仓级熔断不写这一列，
-   行保持待转换、次日窗口滚过继续建。
+1. `grape_t_feedback_issue_quota`：`(window_start, quota_key) → cnt`，承载
+   「同缺陷每 24h 窗口只建 1 条」与「同目标仓每 24h 熔断上限」。窗口按自然日
+   （UTC+8）切；早于保留期的行由转换器清理，保留期见 `FEEDBACK_ISSUE_QUOTA_KEEP_DAYS`。
+2. `user_feedback.defect_fp`：命中的缺陷指纹，供排障/统计。
+   `user_feedback.conversion_state`：`throttled` = 同缺陷重复被跳过，不再进待转换
+   队列（否则每轮重扫、日志刷屏）。仓级熔断不写这一列，行保持待转换、次日继续。
 
-归属：`user_feedback` 与 `feedback_issue_quota` 都归 mgmt
-（configs/table_ownership.json）。非 owner 域只经 mgmt 公共接口（feedback_issue_quota_*）
-访问，不经跨库视图，因此不登记 view 清单。
+归属：`user_feedback` 与 `grape_t_feedback_issue_quota` 都归 mgmt
+（configs/table_ownership.json）。非 owner 域只经 mgmt 公共接口访问，不建跨库视图。
 
-失败语义：补列/建表失败一律抛出（执行器约定「抛错=不盖章，下次启动重试」）；
+失败语义：DDL 失败一律抛出（执行器约定「抛错=不盖章，下次启动重试」）；
 post_check 断言表与两列都在位才盖章。幂等：CREATE TABLE IF NOT EXISTS +
 `_ensure_column`，存量库重跑安全。
 """
 from __future__ import annotations
 
 TABLE = "user_feedback"
-QUOTA_TABLE = "feedback_issue_quota"
+QUOTA_TABLE = "grape_t_feedback_issue_quota"
 
-#: 配额表：两端 SQLite/MySQL 都接受 VARCHAR 主键（TEXT 主键在 MySQL 非法）。
+#: 台账 DDL。主键顺序 (window_start, quota_key) 是有意的：清理只按最左列过滤，
+#: 走前缀范围扫描而不是全表扫描（QA I3）；两个查询都等值匹配两列，顺序不影响。
+#: VARCHAR 而非 TEXT：MySQL 主键不接受 TEXT 列。
 QUOTA_DDL = f"""
 CREATE TABLE IF NOT EXISTS {QUOTA_TABLE} (
-    quota_key    VARCHAR(191) NOT NULL,
     window_start VARCHAR(16)  NOT NULL DEFAULT '',
+    quota_key    VARCHAR(191) NOT NULL,
     cnt          INTEGER      NOT NULL DEFAULT 0,
     updated_at   VARCHAR(64)  NOT NULL DEFAULT '',
-    PRIMARY KEY (quota_key, window_start)
+    PRIMARY KEY (window_start, quota_key)
 )
 """
 
@@ -50,7 +47,7 @@ COLUMNS = (
 
 
 def ensure_feedback_issue_quota(conn=None) -> None:
-    """幂等补建配额表 + user_feedback 两列（仅 owner 库；重跑安全）。"""
+    """幂等补建台账表 + user_feedback 两列（仅 owner 库；重跑安全）。"""
     from src.api import db_setup as ds
     from src.kernel.session_manager import db, db_lock
 
@@ -68,7 +65,7 @@ def ensure_feedback_issue_quota(conn=None) -> None:
 
 
 def verify_feedback_issue_quota(conn=None) -> None:
-    """后置校验：配额表 + user_feedback 两列都在位才盖章。"""
+    """后置校验：台账表 + user_feedback 两列都在位才盖章。"""
     from src.domains.runtime.schema_probe import column_exists, relation_kind
     from src.kernel.config import log
     from src.kernel.session_manager import db

@@ -1,10 +1,9 @@
-"""缺陷指纹去重 + 24h 配额测试（2026-11-27 灌单事故回归）。
+"""缺陷指纹去重 + 24h 配额测试（灌单事故回归）。
 
 事故背景
 --------
 `feedback_issue_converter` 原有的幂等只比「标题归一化全等」：agent 每次换措辞写
-标题（实测 5,606 条里 5,514 条标题不同），同一缺陷就各建一条 Issue —— 修复积压
-后 15 小时往 grape-dev/grape-skills 灌了 6,000+ 条单。
+标题，同一缺陷就各建一条 Issue；出口故障恢复时一次性补建会放大成灌单。
 
 本文件锁住新行为：
 - 同缺陷（锚点集一致）不同措辞的反馈 → 只建 1 条，其余标 `conversion_state='throttled'`
@@ -61,7 +60,8 @@ def _cleanup(*fids):
     with db_lock:
         for f in fids:
             db.execute("DELETE FROM user_feedback WHERE id=?", (f,))
-        db.execute("DELETE FROM feedback_issue_quota WHERE quota_key LIKE 'gitcode:o/r%'")
+        db.execute("DELETE FROM grape_t_feedback_issue_quota "
+                   "WHERE quota_key LIKE 'gitcode:o/r%'")
         db.commit()
 
 
@@ -224,3 +224,66 @@ class TestConverterDedupeQuota:
             assert len(_titles_created(m, "窗口一", "窗口二")) == 2
         finally:
             _cleanup(f1, *([f2] if f2 else []))
+
+    def test_noise_words_are_not_anchors(self):
+        anchors = anchors_of("actual=TimeoutError: lock wait timeout from branch_guard")
+        assert "branch_guard" in anchors
+        for noise in ("from", "lock", "wait", "timeout"):
+            assert noise not in anchors
+
+    def test_create_failure_releases_reserved_quota(self):
+        """建单失败必须回滚占位：否则这一格配额被失败吃掉，缺陷要等明天才能再建。"""
+        f1 = _insert("失败回滚", _SAME_A)
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   side_effect=RuntimeError("net")):
+                conv.convert_pending_feedback(limit=200)
+            assert _row(f1)[0] == ""
+            # 下一轮仍能建单（占位已回滚）
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 7, "url": "u7"}):
+                conv.convert_pending_feedback(limit=200)
+            assert _row(f1)[0] == "u7"
+        finally:
+            _cleanup(f1)
+
+    def test_throttle_marks_rows_when_claim_disabled(self, monkeypatch):
+        """FEEDBACK_CLAIM=0 时不写占位，限流标记仍然要能落到行上（QA I2）。"""
+        f1 = _insert("无占位一", _SAME_A)
+        f2 = _insert("无占位二", _SAME_B)
+        try:
+            monkeypatch.setattr(conv, "_CLAIM_ON", False)
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 8, "url": "u8"}):
+                conv.convert_pending_feedback(limit=200)
+            assert _row(f1)[0] == "u8"
+            assert _row(f2)[1] == "throttled"
+        finally:
+            _cleanup(f1, f2)
+
+    def test_schema_not_ready_pauses_loudly(self, monkeypatch):
+        """迁移未收敛时转换器必须停摆（ERROR + 0 建单），不能静默空转（QA C3）。"""
+        f1 = _insert("台账未就绪", _SAME_A)
+        try:
+            monkeypatch.setattr(conv._mgmt_public, "feedback_issue_quota_ready",
+                                lambda: False)
+            with mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 9, "url": "u9"}) as m:
+                result = conv.convert_pending_feedback(limit=200)
+            assert m.call_count == 0
+            assert result.get("schema_not_ready") == 1
+            assert _row(f1)[0] == ""
+        finally:
+            _cleanup(f1)

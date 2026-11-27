@@ -2813,26 +2813,42 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE id=?"),
     "feedback_convert_fail_count": (
         "SELECT convert_fail_count FROM user_feedback WHERE id=?"),
-    # ── 反馈→Issue 去重限流（2026-11-27 事故：同一缺陷换措辞被各建一条 Issue）──
+    # ── 反馈→Issue 去重限流台账（grape_t_feedback_issue_quota，mgmt 归属）──
     # 指纹判定住在 api/feedback_defect_fp.py；本域只做配额台账与行状态回写。
     # 窗口按自然日切（调用方算好 window_start='YYYYMMDD' 传入，避免方言日期函数）。
     "feedback_issue_quota_get": (
-        "SELECT cnt FROM feedback_issue_quota WHERE quota_key=? AND window_start=?"),
+        "SELECT cnt FROM grape_t_feedback_issue_quota "
+        "WHERE quota_key=? AND window_start=?"),
     # 原子自增（只有未达上限才 +1）：rowcount=1 表示本次占到位，0 表示已达上限。
     "feedback_issue_quota_bump": (
-        "UPDATE feedback_issue_quota SET cnt=cnt+1, updated_at=? "
+        "UPDATE grape_t_feedback_issue_quota SET cnt=cnt+1, updated_at=? "
         "WHERE quota_key=? AND window_start=? AND cnt<?"),
+    # 只在行不存在时插 0 行（并发首建撞键也只是「行已在」，不需要吞异常）；
+    # SELECT ... WHERE NOT EXISTS 在 SQLite / MySQL 8 都合法。
     "feedback_issue_quota_insert": (
-        "INSERT INTO feedback_issue_quota (quota_key, window_start, cnt, updated_at) "
-        "VALUES (?, ?, 0, ?)"),
+        "INSERT INTO grape_t_feedback_issue_quota "
+        "(quota_key, window_start, cnt, updated_at) "
+        "SELECT ?, ?, 0, ? WHERE NOT EXISTS ("
+        "SELECT 1 FROM grape_t_feedback_issue_quota "
+        "WHERE quota_key=? AND window_start=?)"),
+    # 建单失败回滚占位（先占位后建单：失败不能吃掉这一格的配额）。
+    "feedback_issue_quota_release": (
+        "UPDATE grape_t_feedback_issue_quota SET cnt=cnt-1, updated_at=? "
+        "WHERE quota_key=? AND window_start=? AND cnt>0"),
     "feedback_issue_quota_purge": (
-        "DELETE FROM feedback_issue_quota WHERE window_start<?"),
+        "DELETE FROM grape_t_feedback_issue_quota WHERE window_start<?"),
+    # 迁移未收敛时的探针：表或列缺失 → 转换器要 ERROR 告警并停摆，不能静默空转。
+    "feedback_quota_probe_table": (
+        "SELECT cnt FROM grape_t_feedback_issue_quota LIMIT 1"),
+    "feedback_quota_probe_column": (
+        "SELECT conversion_state FROM user_feedback LIMIT 1"),
     # 限流跳过：清掉占位、标记 conversion_state='throttled'，行留在库里可查，
     # 且不再进入待转换队列（feedback_pending_rows 已加 conversion_state 过滤）。
+    # `issue_url=''` 也放行：FEEDBACK_CLAIM=0 时不写占位，否则同组行永远标不上（QA I2）。
     "feedback_mark_throttled": (
         "UPDATE user_feedback SET issue_url='', conversion_state='throttled', "
         "handler_name=?, handler_remark=?, handled_at=? "
-        "WHERE id=? AND issue_url LIKE ?"),
+        "WHERE id=? AND (issue_url='' OR issue_url LIKE ?)"),
     # 指纹落库（排障/统计用；不影响入选口径）。
     "feedback_set_defect_fp": (
         "UPDATE user_feedback SET defect_fp=? WHERE id=?"),
@@ -6265,7 +6281,7 @@ def feedback_apply_statuses(pairs: list[tuple]) -> int:
 
 
 def feedback_pending_conversions(limit: int) -> list[tuple]:
-    """待转换反馈行，15 列元组，列序与原 `_fetch_pending` 逐字一致。
+    """待转换反馈行，16 列元组，列序与原 `_fetch_pending` 逐字一致。
 
     列序 `(id, repo_key, task_id, agent_type, skill_name, skill_scope, title,
     description, fail_summary, event_seq, issue_id, issue_number, feedback_kind,
@@ -6361,8 +6377,9 @@ def feedback_issue_quota_acquire(quota_key: str, window_start: str, limit: int) 
     """原子占一个配额位：True=占到（可建单），False=该窗口已达上限（应限流）。
 
     `UPDATE ... WHERE cnt<?` 单语句自增是跨进程的原子闸：同一配额键并发时只有
-    未达上限的那些能 rowcount=1，其余为 0；行不存在时先 INSERT 0 再走同一条 UPDATE，
-    INSERT 撞主键（另一实例已插）按「行已存在」处理，不改变判定口径。
+    未达上限的那些能 rowcount=1，其余为 0。行不存在时先用
+    `INSERT ... SELECT ... WHERE NOT EXISTS` 补 0 行（并发首建也不会抛键冲突），
+    再走同一条 UPDATE。
     """
     limit = int(limit or 0)
     if limit <= 0:
@@ -6370,16 +6387,34 @@ def feedback_issue_quota_acquire(quota_key: str, window_start: str, limit: int) 
     key = str(quota_key or "")
     window = str(window_start or "")
     now = _now_utc_text()
-    try:
-        exec_any("feedback_issue_quota_insert", (key, window, now))
-    except Exception:
-        # 主键冲突 = 行已在（并发首建），不记为失败；下面 UPDATE 会给出真实判定。
-        log.debug("feedback_issue_quota: insert skipped (row exists)")
+    exec_any("feedback_issue_quota_insert", (key, window, now, key, window))
     return exec_any("feedback_issue_quota_bump", (now, key, window, limit)) > 0
 
 
+def feedback_issue_quota_release(quota_key: str, window_start: str) -> int:
+    """回滚一次占位（建单失败时调用）：cnt>0 才减，避免把计数打成负数。"""
+    return int(exec_any("feedback_issue_quota_release",
+                       (_now_utc_text(), str(quota_key or ""),
+                        str(window_start or ""))) or 0)
+
+
+def feedback_issue_quota_ready() -> bool:
+    """台账是否可用（迁移已收敛）：表在、`user_feedback.conversion_state` 在。
+
+    供转换器做启动期 fail-closed 自检：迁移未执行时它必须 ERROR 告警并停摆，
+    而不是每轮抛 1054 被吞成「0 产出」的静默空转（QA C3）。
+    """
+    try:
+        read_one_any("feedback_quota_probe_table", ())
+        read_one_any("feedback_quota_probe_column", ())
+        return True
+    except Exception as e:  # noqa: BLE001 - 探针必须吞掉驱动层异常并回报「不可用」
+        log.debug(f"feedback_issue_quota_ready: probe failed: {e}")
+        return False
+
+
 def feedback_issue_quota_purge(window_before: str) -> int:
-    """清掉早于给定窗口的配额行（默认保留 7 天，防表无限增长）。"""
+    """清掉早于给定窗口的配额行（保留期由调用方按配置算出，防表无限增长）。"""
     return int(exec_any("feedback_issue_quota_purge", (str(window_before or ""),)) or 0)
 
 

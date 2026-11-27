@@ -1,11 +1,10 @@
 """缺陷指纹：把「同一个问题的不同措辞」归一到同一个确定性 key。
 
-背景（2026-11-27 事故）
-------------------------
-`feedback_issue_converter` 的现有幂等只比「标题归一化全等」，而 agent 每次都
-按自己的话写标题（实测 5,606 条里 5,514 条标题不同），同一缺陷换措辞就各建一
-条 Issue：`pre-push/distributed_locks` 672 条、`GRAPE_SESSION_TOKEN` 524 条、
-`jq` 370 条、`issues list --state` 254 条。
+背景
+----
+`feedback_issue_converter` 原来的幂等只比「标题归一化全等」，而 agent 每次按
+自己的话写标题（实测同一批反馈里绝大多数标题互不相同），同一缺陷换一种措辞就
+会被再建一条 Issue。指纹把「同一个缺陷」变成确定性 key，供建单前去重与限额使用。
 
 做法（确定性，无 LLM）
 ----------------------
@@ -21,7 +20,7 @@
 锚点不足（<2 个）或没有「硬标识」时**不产出指纹**，调用方退回原「标题全等」
 行为 —— 宁可漏合并，也不把两个不同问题并成一条。
 
-指纹 = sha1(目标仓 | 技能 | 排序去重后的锚点集)，取前 16 位。
+指纹 = sha1(目标仓 | 技能 | 排序去重后的锚点集)，取前 _FP_HEX_LEN 个 hex 字符。
 同一缺陷无论多少次、换多少种写法，锚点集合一致 → 同一指纹。
 
 限制与取舍
@@ -52,7 +51,15 @@ _GENERIC = {
     "repo", "worker", "error", "errors", "failed", "failure", "http", "https", "url",
     "localhost", "server", "token", "auth", "file", "files", "path", "command", "cmd",
     "output", "result", "test", "tests", "true", "false", "none", "null", "http500",
+    # 语言/运行时噪声（QA I1）：traceback 的 from/import/line、锁等待的 lock/wait/
+    # timeout 几乎随处可见，留着会让「≥2 锚点」门槛形同虚设，也会把不同缺陷拉近。
+    "from", "import", "name", "cannot", "line", "lock", "wait", "timeout", "while",
 }
+
+#: 指纹截断长度（hex 字符）。64 位来自生日界估算：同仓一年新增缺陷基数量级 1e5 时，
+#: 碰撞概率 ≈ n²/2^65 ≈ 2.7e-10，远低于任何实际误并容忍度；而 16 位仍短到可以
+#: 直接进日志与排障查询（32 位只会让日志更难读，安全性收益可忽略）。
+_FP_HEX_LEN = 16
 
 
 def parse_fields(description: str) -> dict:
@@ -102,4 +109,4 @@ def defect_fingerprint(target_repo: str, skill_name: str, description: str) -> s
     if len(anchors) < 2 or not has_hard_anchor(anchors):
         return ""
     sig = f"{target_repo or ''}|{skill_name or ''}|{','.join(anchors)}"
-    return hashlib.sha1(sig.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(sig.encode("utf-8")).hexdigest()[:_FP_HEX_LEN]

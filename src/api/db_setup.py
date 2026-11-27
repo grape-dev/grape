@@ -13572,12 +13572,11 @@ register_migration(
 )
 
 
-# ===== 反馈 → Issue 去重限流（2026-11-27 灌单事故）=====
-# 事故：转换器 11-06 起因 parse_repo_key 三元组 bug 全量失败，20 天积压 8,600+ 行反馈；
-# 11-26 23:46 修复后一次性补建，15 小时往 grape-dev/grape-skills 灌了 6,000+ 条 Issue。
-# 本迁移只补「配额表 + 两列」；指纹判定与闸门在 src/api/feedback_defect_fp.py +
-# src/api/feedback_issue_converter.py。user_feedback / feedback_issue_quota 归 mgmt（domains=("mgmt",)）。
-# 版本号 202611270005：基线 c9499bb7 已占 202611270001/003/004（AGENTS.md §7 取号口径）。
+# ===== 反馈 → Issue 去重限流台账 =====
+# 转换器此前只有「标题全等」幂等，出口故障恢复时会一次性补建大量近似重复单。
+# 本迁移只补「配额台账 + 两列」；指纹判定与闸门在 src/api/feedback_defect_fp.py +
+# src/api/feedback_issue_converter.py。user_feedback / grape_t_feedback_issue_quota 都归 mgmt。
+# 版本号按 AGENTS.md 取号口径顺延（基线已占 202611270001/003/004）。
 from src.domains.mgmt.migrations.feedback_issue_quota import (  # noqa: E402
     ensure_feedback_issue_quota as _fn_feedback_issue_quota,
     verify_feedback_issue_quota as _post_feedback_issue_quota,
