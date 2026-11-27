@@ -2780,6 +2780,7 @@ _ANY_QUERIES: dict[str, str] = {
         "title, description, fail_summary, event_seq, issue_id, issue_number, feedback_kind, "
         "source, username, convert_fail_count "
         "FROM user_feedback WHERE issue_url='' AND is_deleted=0 "
+        "AND COALESCE(conversion_state,'')='' "
         "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='')) "
         "ORDER BY id LIMIT ?"),
     # 回写守卫 `issue_url=''` 逐字保留：已转换行不被二次覆盖（重放 / 并发安全）。
@@ -2812,6 +2813,29 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE id=?"),
     "feedback_convert_fail_count": (
         "SELECT convert_fail_count FROM user_feedback WHERE id=?"),
+    # ── 反馈→Issue 去重限流（2026-11-27 事故：同一缺陷换措辞被各建一条 Issue）──
+    # 指纹判定住在 api/feedback_defect_fp.py；本域只做配额台账与行状态回写。
+    # 窗口按自然日切（调用方算好 window_start='YYYYMMDD' 传入，避免方言日期函数）。
+    "feedback_issue_quota_get": (
+        "SELECT cnt FROM feedback_issue_quota WHERE quota_key=? AND window_start=?"),
+    # 原子自增（只有未达上限才 +1）：rowcount=1 表示本次占到位，0 表示已达上限。
+    "feedback_issue_quota_bump": (
+        "UPDATE feedback_issue_quota SET cnt=cnt+1, updated_at=? "
+        "WHERE quota_key=? AND window_start=? AND cnt<?"),
+    "feedback_issue_quota_insert": (
+        "INSERT INTO feedback_issue_quota (quota_key, window_start, cnt, updated_at) "
+        "VALUES (?, ?, 0, ?)"),
+    "feedback_issue_quota_purge": (
+        "DELETE FROM feedback_issue_quota WHERE window_start<?"),
+    # 限流跳过：清掉占位、标记 conversion_state='throttled'，行留在库里可查，
+    # 且不再进入待转换队列（feedback_pending_rows 已加 conversion_state 过滤）。
+    "feedback_mark_throttled": (
+        "UPDATE user_feedback SET issue_url='', conversion_state='throttled', "
+        "handler_name=?, handler_remark=?, handled_at=? "
+        "WHERE id=? AND issue_url LIKE ?"),
+    # 指纹落库（排障/统计用；不影响入选口径）。
+    "feedback_set_defect_fp": (
+        "UPDATE user_feedback SET defect_fp=? WHERE id=?"),
     # ── 登录白名单（kernel/config.py 的登录判定；login_whitelist 归 mgmt）────────
     # 原实现在 kernel 里用进程主库游标直发：三库拓扑下进程库没有 login_whitelist
     # （无视图 → 1146），被 `_is_login_whitelist_enabled` / `is_user_allowed` 的
@@ -6317,6 +6341,78 @@ def feedback_mark_converted_from_claim(items: list[tuple], prefix: str) -> int:
         for url, number, converted_at, fid in todo:
             c.execute(_any_sql("feedback_mark_converted_from_claim"),
                       (url, number, converted_at, fid, f"{prefix}%"))
+            done += int(getattr(c, "rowcount", 0) or 0)
+    return done
+
+
+def _now_utc_text() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def feedback_issue_quota_count(quota_key: str, window_start: str) -> int:
+    """读当前窗口已用配额（0=该窗口还没建过同类单）。"""
+    row = read_one_any("feedback_issue_quota_get",
+                       (str(quota_key or ""), str(window_start or "")))
+    return int(row[0] or 0) if row else 0
+
+
+def feedback_issue_quota_acquire(quota_key: str, window_start: str, limit: int) -> bool:
+    """原子占一个配额位：True=占到（可建单），False=该窗口已达上限（应限流）。
+
+    `UPDATE ... WHERE cnt<?` 单语句自增是跨进程的原子闸：同一配额键并发时只有
+    未达上限的那些能 rowcount=1，其余为 0；行不存在时先 INSERT 0 再走同一条 UPDATE，
+    INSERT 撞主键（另一实例已插）按「行已存在」处理，不改变判定口径。
+    """
+    limit = int(limit or 0)
+    if limit <= 0:
+        return True
+    key = str(quota_key or "")
+    window = str(window_start or "")
+    now = _now_utc_text()
+    try:
+        exec_any("feedback_issue_quota_insert", (key, window, now))
+    except Exception:
+        # 主键冲突 = 行已在（并发首建），不记为失败；下面 UPDATE 会给出真实判定。
+        log.debug("feedback_issue_quota: insert skipped (row exists)")
+    return exec_any("feedback_issue_quota_bump", (now, key, window, limit)) > 0
+
+
+def feedback_issue_quota_purge(window_before: str) -> int:
+    """清掉早于给定窗口的配额行（默认保留 7 天，防表无限增长）。"""
+    return int(exec_any("feedback_issue_quota_purge", (str(window_before or ""),)) or 0)
+
+
+def feedback_mark_throttled(row_ids, claim_prefix: str, handler: str = "feedback-dedupe",
+                            remark: str = "") -> int:
+    """把被限流跳过的反馈行标记 `conversion_state='throttled'`（同时清占位）。
+
+    行留在库里（可查、可统计），但不再进入待转换队列；占位被清掉而不是留成
+    `pending:`，避免 10 分钟后被 stale-claim 回收又扫一遍。
+    """
+    todo = [rid for rid in (row_ids or [])]
+    if not todo:
+        return 0
+    now = _now_utc_text()
+    done = 0
+    with _any_tx() as c:
+        for rid in todo:
+            c.execute(_any_sql("feedback_mark_throttled"),
+                      (str(handler or ""), str(remark or ""), now, rid,
+                       f"{claim_prefix}%"))
+            done += int(getattr(c, "rowcount", 0) or 0)
+    return done
+
+
+def feedback_set_defect_fingerprint(row_ids, fingerprint: str) -> int:
+    """把缺陷指纹落到反馈行（排障/统计；不改变入选口径）。"""
+    fp = str(fingerprint or "")
+    if not fp:
+        return 0
+    done = 0
+    with _any_tx() as c:
+        for rid in (row_ids or []):
+            c.execute(_any_sql("feedback_set_defect_fp"), (fp, rid))
             done += int(getattr(c, "rowcount", 0) or 0)
     return done
 

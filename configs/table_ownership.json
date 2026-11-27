@@ -56,6 +56,7 @@
     "exchange_codes": "mgmt",
     "external_identities": "mgmt",
     "featured_templates": "mgmt",
+    "feedback_issue_quota": "mgmt",
     "feishu_onboard_task": "mgmt",
     "global_im_bot_config": "runtime",
     "grape_accounts": "mgmt",
