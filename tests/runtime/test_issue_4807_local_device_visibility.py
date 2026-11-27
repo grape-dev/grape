@@ -6,6 +6,7 @@
    （不新增行、不产生重复设备）。
 3. 凭据类 worker 设备（active、无引擎）行为不受影响。
 4. 手动刷新持久化完整探测快照（含未安装引擎），使已卸载引擎 installed 回落 0。
+5. 本机发现引擎但引擎离线（installed=1、healthy=0）→ 引擎卡片与 Worker 设备卡片都不隐藏。
 """
 import hashlib
 import os
@@ -107,6 +108,26 @@ def test_local_device_visible_when_installed_but_offline():
     assert len(local) == 1, local
     runtime = next(r for r in local[0]["runtimes"] if r["name"] == _ENGINE)
     assert runtime["health"] == "offline", runtime
+
+
+def test_offline_engine_keeps_engine_card_and_device_card():
+    """用户补充口径：本机发现引擎但引擎离线（installed=1、healthy=0）时，
+    引擎卡片与 Worker 设备卡片都必须保留——隐藏判据只看 installed，不看在线态。"""
+    _clean()
+    _mk_local_engine(installed=1, healthy=0)
+    from src.domains.mgmt.routes.settings import get_agent_runtimes, get_runtime_devices
+
+    engines_payload = get_agent_runtimes(user=_user(), page=1, page_size=100)
+    engines = engines_payload["runtimes"] if isinstance(engines_payload, dict) else engines_payload
+    row = next((r for r in engines if (r.get("name") or "").lower() == _ENGINE), None)
+    assert row is not None, engines
+    assert row["health"] == "offline", row
+    assert row["installed"] is True, row
+
+    local = _devices_with_engine(get_runtime_devices(user=_user(), page=1, page_size=100))
+    assert len(local) == 1, local
+    runtime = next(r for r in local[0]["runtimes"] if r["name"] == _ENGINE)
+    assert runtime["installed"] is True and runtime["health"] == "offline", runtime
 
 
 def test_credential_device_unaffected_without_engines():
