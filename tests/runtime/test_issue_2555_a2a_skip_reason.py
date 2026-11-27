@@ -132,7 +132,9 @@ class TestSkipResponseHelper:
         assert data["detail"] == {}
         assert data["source_seq"] == 0
         assert data["scene"] == "s1"
-        assert data["message"] == "m"
+        # Issue #4811：message 已进保留键，extra 不得覆盖；由构造器统一取 reason
+        assert data["message"] == data["reason"]
+        assert data["message"] != "m"
         assert data["handoff_result"] == "rejected"
 
     def test_reasons_are_chinese_and_do_not_leak_internal_ids(self):
@@ -271,7 +273,7 @@ class TestCrossPipelineEndpoint:
         from unittest.mock import patch
         with patch("src.api.pipeline_config.get_pipeline_config", return_value=None):
             resp = _client().post("/api/a2a", json=self._scene_body())
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 409, resp.text
         data = resp.json()
         assert data["ok"] is False
         assert data["skipped"] == "target_scene_not_found"
@@ -287,7 +289,7 @@ class TestCrossPipelineEndpoint:
                    return_value=True), \
                 patch("src.api.pipeline_config.get_pipeline_config", return_value=_cfg):
             resp = _client().post("/api/a2a", json=self._scene_body(target_node="vod"))
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 409, resp.text
         data = resp.json()
         assert data["ok"] is False
         assert data["skipped"] == "target_scene_missing_node"

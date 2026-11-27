@@ -17,6 +17,7 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from src.domains.mgmt.repo_hosting import UnhostedRepoError
@@ -143,6 +144,26 @@ def install_exception_handlers(app: FastAPI) -> None:
         # Issue #4246：未托管仓库在仓库级读接口统一 403 + code=unhosted。
         # 与 HTTPException 的响应信封保持一致（错误体放在 detail 下）。
         return JSONResponse(status_code=403, content={"detail": exc.as_body()})
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+        """Issue #4811：A2A 失败信封顶层化，同时保留 ``detail`` 副本。
+
+        默认 FastAPI 会把路由 ``detail`` 包进 ``{"detail": ...}``；A2A 路由给
+        异常打 ``_grape_flat_envelope`` 标记后，这里把同一批字段提升到顶层
+        （含 code/reason_code/retryable/queue/details），并**保留 detail 副本**
+        兼容既有 ``resp.json()["detail"]["error_code"]`` 消费方。未打标记的
+        异常走原默认形态，行为不变。
+        """
+        detail = exc.detail
+        headers = getattr(exc, "headers", None)
+        if getattr(exc, "_grape_flat_envelope", False) and isinstance(detail, dict):
+            content = dict(detail)
+            content.setdefault("detail", detail)
+            return JSONResponse(status_code=exc.status_code, content=content,
+                                headers=headers)
+        return JSONResponse(status_code=exc.status_code,
+                            content={"detail": detail}, headers=headers)
 
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):

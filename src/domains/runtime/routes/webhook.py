@@ -623,12 +623,12 @@ def _duplicate_a2a_skip_response(agent_name: str, repo_key: str, existing_seq: i
     """
     return _a2a_skip_response(
         "duplicate_a2a", agent=agent_name, source_seq=source_seq,
-        reason=reason,
+        reason=reason, status_code=409,
+        message=("same issue+agent already has an active a2a event (existing_seq); "
+                 "retry with queue=true to queue it. " + _a2a_force_resend_hint()),
         detail={"existing_seq": int(existing_seq or 0)},
         extra={
             "queued": False, "existing_seq": existing_seq,
-            "message": "same issue+agent already has an active a2a event (existing_seq); "
-                       "retry with queue=true to queue it. " + _a2a_force_resend_hint(),
             "original_event": _duplicate_a2a_original_refs(repo_key, existing_seq),
         })
 
@@ -707,7 +707,12 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
              f"reason={_reason}")
     return _a2a_skip_response(
         kind, agent=agent_name, reason=_reason, status=_status,
+        message=str(_extra.get("message", "") or ""),
         detail=_resp_detail, extra=_extra,
+        # Issue #4811 复审：四类冲突子原因（downstream_running / active_dispatch /
+        # duplicate_key / duplicate_handoff）统一 HTTP 409，调用方不再把「被门禁
+        # 拦下」误判为 2xx 成功。
+        status_code=409 if kind in _A2A_CONFLICT_SKIPS else 200,
         # Issue #4091：门禁跳过同样回结构化错误码 + 目标仓键，调用方无需靠 reason
         # 文案猜「是不是丢单了」；略过原因（duplicate_key / downstream_running /
         # active_dispatch）即 retry 语义，不需要改仓库键。
@@ -752,9 +757,20 @@ _A2A_SKIP_REASON_CODES = {
     "downstream_running": "downstream_running",
     "active_dispatch": "active_dispatch",
     "duplicate_key": "duplicate_dispatch",
-    "duplicate_a2a": "duplicate_handoff",
+    # Issue #4811 复审：同 issue+agent 的活跃去重（可 queue=true 排队）与跨场景
+    # duplicate_handoff（只能等前序/force）语义不同，不再共用 duplicate_handoff。
+    "duplicate_a2a": "duplicate_dispatch",
     "duplicate_handoff": "duplicate_handoff",
     "already_taken_over": "already_taken_over",
+    "agent_disabled": "agent_disabled",
+    "forward_skip_rejected": "forward_skip_rejected",
+    "processing_failed": "processing_failed",
+    "event_store_failed": "event_store_failed",
+    "repo_mismatch": "repo_mismatch",
+    "task_cancelled": "task_cancelled",
+    "pr_subscription_a2a_disabled": "pr_subscription_a2a_disabled",
+    "sre_subscribed": "sre_subscribed",
+    "dispatch_failed": "dispatch_failed",
 }
 """跳过码 → 稳定 reason 枚举；未登记的码按原字面量透传（新增码不回退）。"""
 
@@ -766,8 +782,15 @@ _A2A_NON_RETRYABLE_SKIPS = {
 }
 """这些跳过原因需修正目标/单号/权限后才能重试，直接重试无意义。"""
 
-_A2A_QUEUEABLE_SKIPS = {"downstream_running", "active_dispatch"}
+_A2A_QUEUEABLE_SKIPS = {"downstream_running", "active_dispatch", "duplicate_a2a"}
 """可排队场景：响应 `queue=true` 仅作提示，绝不隐式调度（显式 queue=true 才入队）。"""
+
+_A2A_CONFLICT_SKIPS = {
+    "downstream_running", "active_dispatch", "duplicate_key",
+    "duplicate_a2a", "duplicate_handoff",
+    "target_scene_not_found", "target_scene_missing_node",
+}
+"""Issue #4811：四类冲突/未解析子原因统一 HTTP 409（not_in_scene 分支单独显式 409）。"""
 
 
 def _repo_key_to_repository(repo_key: str) -> str:
@@ -797,7 +820,7 @@ def _a2a_skip_reason(skipped: str, *, issue_number=None, agent: str = "",
 
 
 _A2A_SKIP_RESERVED_KEYS = (
-    "status", "seq", "agent", "ok", "skipped", "reason", "detail",
+    "status", "seq", "agent", "ok", "skipped", "reason", "detail", "message",
     "handoff_result", "source_seq",
     # Issue #4091：结构化上下文不得被调用方的同名 extra 静默覆盖。
     "error_code", "repo_key", "resolution_source", "idempotency_key",
@@ -846,7 +869,8 @@ def _cross_pipeline_missing_fields_detail(missing: list[str]) -> dict:
 
 def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = None,
                        agent: str = "", source_seq: int = 0,
-                       status: str = "ok", status_code: int = 200,
+                       status: str = "ok", status_code: int | None = None,
+                       message: str = "",
                        original_event: dict | None = None,
                        extra: dict | None = None,
                        error_code: str = "", repo_key: str = "",
@@ -859,7 +883,8 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
                        reason_code: str = "",
                        retryable: bool | None = None,
                        queue: bool | None = None,
-                       details: dict | None = None) -> JSONResponse:
+                       details: dict | None = None,
+                       handoff_result: str = HANDOFF_RESULT_REJECTED) -> JSONResponse:
     """Issue #2555：A2A 跳过响应单点收口（只增不删，既有键保持原值）。
 
     统一补齐 ok=false + skipped + reason + detail；status/seq/agent/
@@ -882,6 +907,10 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
             expected_repository=_detail.get("expected_repository", ""),
             actual_repository=_detail.get("actual_repository", ""))
     _reason_code = reason_code or _A2A_SKIP_REASON_CODES.get(skipped, skipped)
+    if status_code is None:
+        # Issue #4811：冲突类跳过（四类 409 子原因）默认 409，避免调用点漏传
+        # 又退化成 2xx；非冲突跳过保持历史 200。
+        status_code = 409 if skipped in _A2A_CONFLICT_SKIPS else 200
     if retryable is None:
         retryable = skipped not in _A2A_NON_RETRYABLE_SKIPS
     if queue is None:
@@ -900,8 +929,8 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
         "retryable": bool(retryable),
         "queue": bool(queue),
         "details": _details,
-        "message": reason,
-        "handoff_result": HANDOFF_RESULT_REJECTED,
+        "message": message or reason,
+        "handoff_result": handoff_result,
         "source_seq": int(source_seq or 0),
     }
     if original_event:
@@ -929,14 +958,54 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     return JSONResponse(status_code=status_code, content=content)
 
 
-def _a2a_event_store_failed_response(source_seq: int = 0) -> JSONResponse:
-    """Issue #4811：事件落库失败 500 统一走失败信封（可重试、不可排队）。"""
-    return JSONResponse(status_code=500, content={
-        "code": 500, "message": "event store failed, retry A2A",
-        "reason": "event_store_failed", "reason_code": "event_store_failed",
-        "retryable": True, "queue": False, "details": {},
-        "handoff_result": HANDOFF_RESULT_FAILED,
-        "source_seq": int(source_seq or 0)})
+def _a2a_event_store_failed_response(source_seq: int = 0, *, agent: str = "",
+                                     detail: dict | None = None) -> JSONResponse:
+    """Issue #4811：事件落库失败 500 统一走同一失败信封（可重试、不可排队）。
+
+    与 skip/409/400 共用 ``_a2a_skip_response``，补齐 skipped/detail/agent，
+    避免调用方需要按「裸 500」与「信封 409」两套形态解析。
+    """
+    return _a2a_skip_response(
+        "event_store_failed", agent=agent, source_seq=source_seq,
+        status="failed", status_code=500,
+        reason="event store failed, retry A2A",
+        detail=detail or {},
+        retryable=True, queue=False,
+        handoff_result=HANDOFF_RESULT_FAILED,
+        extra={"hint": "retry with the same idempotency_key, or verify via "
+                       "GET /api/a2a/status"})
+
+
+def _a2a_http_error(status_code: int, *, reason_code: str, message: str,
+                    detail: dict | None = None, retryable: bool = False,
+                    queue: bool = False, agent: str = "", source_seq: int = 0,
+                    handoff_result: str = HANDOFF_RESULT_FAILED,
+                    error_code: str = "") -> HTTPException:
+    """Issue #4811：A2A 4xx/5xx 统一失败信封（HTTPException 形态）。
+
+    FastAPI 默认把 ``detail`` 包在 ``{"detail": ...}`` 下；这里给异常打
+    ``_grape_flat_envelope`` 标记，由 ``install_exception_handlers`` 的
+    Starlette HTTPException handler **把同一批字段提升到顶层，同时保留
+    ``detail`` 副本**——新调用方读顶层 ``code/reason_code``，老调用方仍可读
+    ``detail.error_code``。
+    """
+    _detail = dict(detail or {})
+    _detail.setdefault("code", int(status_code))
+    _detail.setdefault("reason", reason_code)
+    _detail.setdefault("reason_code", reason_code)
+    _detail.setdefault("message", message)
+    _detail.setdefault("retryable", bool(retryable))
+    _detail.setdefault("queue", bool(queue))
+    _detail.setdefault("details", dict(detail or {}))
+    _detail.setdefault("handoff_result", handoff_result)
+    _detail.setdefault("source_seq", int(source_seq or 0))
+    if agent:
+        _detail.setdefault("agent", agent)
+    if error_code:
+        _detail.setdefault("error_code", error_code)
+    _exc = HTTPException(status_code=int(status_code), detail=_detail)
+    setattr(_exc, "_grape_flat_envelope", True)
+    return _exc
 
 
 from src.kernel.db_registry import host_label as _host_label  # PR #2002 R2 Nit：收敛 kernel 单点
@@ -1755,32 +1824,27 @@ def _a2a_target_failure(*, repo_key: str, repository: str, issue_number="",
              f"repo_key={repo_key} resolution_source={resolution_source or 'none'} "
              f"attempted_keys={_attempted} issue=#{issue_number} agent={agent_name} "
              f"seq={_seq} traced={_traced}")
-    return HTTPException(status_code=400, detail={
-        "code": 400,
-        "error_code": error_code,
-        "repo_key": repo_key,
-        "attempted_keys": _attempted,
-        "resolution_source": resolution_source,
-        "seq": _seq,
-        "handoff_result": HANDOFF_RESULT_FAILED,
-        # Issue #4811：目标仓解析失败同样走统一失败信封（子原因 = error_code），
-        # 须先校正仓库/托管关系，不能原样重试或排队。
-        "reason": error_code,
-        "reason_code": error_code,
-        "retryable": False,
-        "queue": False,
-        "details": {"repo_key": repo_key, "attempted_keys": _attempted,
-                    "resolution_source": resolution_source},
-        # 审查建议①：留痕写入失败时 _seq=0，不得再声称「已落事件终态」。
-        "message": message or (
-            f"A2A 目标仓库解析/可达性校验失败（{error_code}）：repository='{repository}' "
-            f"未取得可派发的仓库键，本次交办未派发"
-            + (f"、已落事件终态（seq={_seq}）" if _traced
-               else "；失败留痕写入失败（未落事件终态），请检查事件库可用性")
-        ),
-        "hint": ("请先在平台上托管该仓库（或校正 owner/repo 拼写）后重试；"
-                 "不要改用账号名作为仓库属主重试"),
-    })
+    _message = message or (
+        f"A2A 目标仓库解析/可达性校验失败（{error_code}）：repository='{repository}' "
+        f"未取得可派发的仓库键，本次交办未派发"
+        + (f"、已落事件终态（seq={_seq}）" if _traced
+           else "；失败留痕写入失败（未落事件终态），请检查事件库可用性")
+    )
+    # Issue #4811：目标仓解析失败同样走统一失败信封（子原因 = error_code），
+    # 须先校正仓库/托管关系，不能原样重试或排队；顶层由全局 handler 提升。
+    _exc = _a2a_http_error(
+        400, reason_code=error_code, message=_message,
+        error_code=error_code,
+        detail={
+            "error_code": error_code,
+            "repo_key": repo_key,
+            "attempted_keys": _attempted,
+            "resolution_source": resolution_source,
+            "seq": _seq,
+            "hint": ("请先在平台上托管该仓库（或校正 owner/repo 拼写）后重试；"
+                     "不要改用账号名作为仓库属主重试"),
+        })
+    return _exc
 
 
 def _a2a_repo_known(repo_key: str) -> bool:
@@ -1833,7 +1897,8 @@ def _authorize_a2a(request: Request, repo_key: str) -> dict | None:
         _auth = request.headers.get("X-Bot-Token", "") or ""
     if not repo_key:
         log.warning("A2A: missing repository, reject")
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "missing repository in payload"})
+        raise _a2a_http_error(400, reason_code="missing_repository", retryable=True,
+                                 message="missing repository in payload")
     from src.domains.mgmt.public import get_repo_bot_token_no_global
     from src.kernel.auth_sdk.auth_token import verify_session_token, verify_session_token_for_repo
     _expected = get_repo_bot_token_no_global(repo_key) or ""
@@ -1901,15 +1966,14 @@ def _authorize_a2a(request: Request, repo_key: str) -> dict | None:
             return None
         log.warning(f"A2A: rejected — repository not managed and no matching session token "
                     f"(error_code={A2A_TARGET_NOT_MANAGED}) repo={repo_key}")
-        raise HTTPException(status_code=403, detail={
-            "code": 403,
-            "error_code": A2A_TARGET_NOT_MANAGED,
-            "repo_key": repo_key,
-            "message": ("目标仓库未托管且调用方无该仓库凭据：本次 A2A 未派发、也不会"
-                        "以 'defer to downstream' 放行；请先在平台上托管该仓库后重试"),
-        })
+        raise _a2a_http_error(
+            403, reason_code=A2A_TARGET_NOT_MANAGED, error_code=A2A_TARGET_NOT_MANAGED,
+            retryable=False, detail={"repo_key": repo_key},
+            message=("目标仓库未托管且调用方无该仓库凭据：本次 A2A 未派发、也不会"
+                     "以 'defer to downstream' 放行；请先在平台上托管该仓库后重试"))
     log.warning(f"A2A: unauthorized (token mismatch) for repo={repo_key}")
-    raise HTTPException(status_code=403, detail={"code": 403, "message": "invalid token"})
+    raise _a2a_http_error(403, reason_code="invalid_token", retryable=False,
+                          message="invalid token")
 
 
 class A2AHandoffBody(BaseModel):
@@ -2672,25 +2736,29 @@ def a2a_status_endpoint(request: Request,
         try:
             _event_seq = int(str(event).strip().lstrip("#"))
         except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "reason_code": "invalid_event",
-                "message": "event must be a positive integer event seq (e.g. '2048')"})
+            raise _a2a_http_error(
+                400, reason_code="invalid_event", retryable=True,
+                message="event must be a positive integer event seq (e.g. '2048')")
         if _event_seq <= 0:
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "reason_code": "invalid_event",
-                "message": "event must be a positive integer event seq (e.g. '2048')"})
+            raise _a2a_http_error(
+                400, reason_code="invalid_event", retryable=True,
+                message="event must be a positive integer event seq (e.g. '2048')")
     if not repository or repository.count("/") != 1:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "repository is required in 'owner/repo' format"})
+        raise _a2a_http_error(
+            400, reason_code="invalid_repository", retryable=True,
+            message="repository is required in 'owner/repo' format")
     if not (_event_seq or idempotency_key or _issue_query):
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "reason_code": "missing_query",
-            "message": "provide at least one query dimension: event, idempotency_key, "
-                       "or issue_number/issue"})
-    if _issue_query and not (_event_seq or idempotency_key) and not _is_valid_issue_number(_issue_query):
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "message": "issue_number must be a plain number (e.g. '1') or a platform issue "
-                       "ident (alnum, no '#', no spaces, <= 32 chars)"})
+        raise _a2a_http_error(
+            400, reason_code="missing_query", retryable=True,
+            message="provide at least one query dimension: event, idempotency_key, "
+                    "or issue_number/issue")
+    # Issue #4811 复审：issue 维度与 event/idempotency_key 同时给出时，非法 issue
+    # 也要显式 400，不得因为其它维度存在就被静默忽略。
+    if _issue_query and not _is_valid_issue_number(_issue_query):
+        raise _a2a_http_error(
+            400, reason_code="invalid_issue", retryable=True,
+            message="issue_number must be a plain number (e.g. '1') or a platform issue "
+                    "ident (alnum, no '#', no spaces, <= 32 chars)")
 
     # repo_key 解析：与 POST /api/a2a 同口径（Issue #544 审查修正②：
     # 无前缀时经 managed_repos 反查 provider，github 托管仓不再假阴性）
@@ -2700,30 +2768,36 @@ def a2a_status_endpoint(request: Request,
     repo_key = _a2a_resolution.repo_key if _a2a_resolution.resolved else ""
     if not repo_key:
         _res_err = _a2a_resolution.error()
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "error_code": (_res_err.code if _res_err else A2A_TARGET_NOT_MANAGED),
-            "repo_key": _a2a_resolution.probe_key,
-            "attempted_keys": list(_a2a_resolution.attempted_keys),
-            "resolution_source": _a2a_resolution.resolution_source,
-            "found": False,
-            "message": ((_res_err.message() if _res_err else "")
-                        or "目标仓库不在本平台已注册仓库内，无法查询其 A2A 交接记录；"
-                           "请先在平台上托管该仓库或校正 owner/repo 拼写"),
-        })
+        _res_code = _res_err.code if _res_err else A2A_TARGET_NOT_MANAGED
+        raise _a2a_http_error(
+            400, reason_code=_res_code, error_code=_res_code, retryable=False,
+            message=((_res_err.message() if _res_err else "")
+                     or "目标仓库不在本平台已注册仓库内，无法查询其 A2A 交接记录；"
+                        "请先在平台上托管该仓库或校正 owner/repo 拼写"),
+            detail={
+                "repo_key": _a2a_resolution.probe_key,
+                "attempted_keys": list(_a2a_resolution.attempted_keys),
+                "resolution_source": _a2a_resolution.resolution_source,
+                "found": False,
+            })
 
     # 鉴权：与 POST /api/a2a 同口径（用户级身份校验托管仓库 / 内部 bot、会话 token）
     if user and user.get("auth_type") in ("jwt", "api_key"):
         from src.domains.mgmt.public import get_managed_repos
         managed = {r.get("repo_key") for r in get_managed_repos(user.get("id") or 0)}
         if repo_key not in managed:
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "无权查询该仓库的 A2A 交接"})
+            raise _a2a_http_error(
+                403, reason_code="repo_forbidden", retryable=False,
+                message="无权查询该仓库的 A2A 交接")
     else:
         _authorize_a2a(request, repo_key)
 
     import hashlib as _hashlib
     import json as _json
     from src.kernel.session_manager import db_lock
+    # Issue #4811 复审：列清单/排序收敛为单点，避免四份 SELECT 漂移。
+    _cols = "seq, issue_id, agent_type, status, title, created_at, payload"
+    _issue_key = f"#{_issue_query}"
     events: list = []
     try:
         with db_lock:
@@ -2731,42 +2805,41 @@ def a2a_status_endpoint(request: Request,
             if _event_seq:
                 # Issue #4811：按事件 seq 精确查（最强维度，可直接定位单条）。
                 c.execute(
-                    "SELECT seq, issue_id, agent_type, status, title, created_at, payload"
-                    " FROM events WHERE repo_key=? AND seq=? AND event_type='a2a_event'"
-                    " ORDER BY seq DESC LIMIT 20",
+                    f"SELECT {_cols} FROM events WHERE repo_key=? AND seq=?"
+                    " AND event_type='a2a_event' ORDER BY seq DESC LIMIT 20",
                     (repo_key, _event_seq))
                 _rows = c.fetchall()
             elif idempotency_key:
                 c.execute(
-                    "SELECT seq, issue_id, agent_type, status, title, created_at, payload"
-                    " FROM events WHERE repo_key=? AND idempotency_key=? ORDER BY seq DESC LIMIT 20",
+                    f"SELECT {_cols} FROM events WHERE repo_key=? AND idempotency_key=?"
+                    " ORDER BY seq DESC LIMIT 20",
                     (repo_key, idempotency_key))
                 _rows = c.fetchall()
             elif agent:
                 # Issue #4811：Issue+Agent 维度（不再要求 fingerprint 命中）。
                 # 先按 issue_id+agent_type 查，再按 fingerprint 兜底（兼容旧留痕）。
                 c.execute(
-                    "SELECT seq, issue_id, agent_type, status, title, created_at, payload"
-                    " FROM events WHERE repo_key=? AND issue_id=? AND agent_type=?"
-                    " AND event_type='a2a_event' ORDER BY seq DESC LIMIT 20",
-                    (repo_key, f"#{_issue_query}", agent))
+                    f"SELECT {_cols} FROM events WHERE repo_key=? AND issue_id=?"
+                    " AND agent_type=? AND event_type='a2a_event'"
+                    " ORDER BY seq DESC LIMIT 20",
+                    (repo_key, _issue_key, agent))
                 _rows = c.fetchall()
                 if not _rows:
                     _fp = _hashlib.sha256(
                         f"{repo_key}|{_issue_query}|{agent}".encode()).hexdigest()[:16]
                     c.execute(
-                        "SELECT seq, issue_id, agent_type, status, title, created_at, payload"
-                        " FROM events WHERE repo_key=? AND issue_id=? AND event_type='a2a_event'"
-                        " AND payload LIKE ? ORDER BY seq DESC LIMIT 20",
-                        (repo_key, f"#{_issue_query}", f'%"fingerprint": "{_fp}"%'))
+                        f"SELECT {_cols} FROM events WHERE repo_key=? AND issue_id=?"
+                        " AND event_type='a2a_event' AND payload LIKE ?"
+                        " ORDER BY seq DESC LIMIT 20",
+                        (repo_key, _issue_key, f'%"fingerprint": "{_fp}"%'))
                     _rows = c.fetchall()
             else:
-                # Issue #4811：Issue 维度全量（`--agent` 可省略）。
+                # Issue #4811：Issue 维度全量（`--agent` 可省略），不设 LIMIT，
+                # 满足「列出该 Issue 全部 a2a 事件」的验收口径。
                 c.execute(
-                    "SELECT seq, issue_id, agent_type, status, title, created_at, payload"
-                    " FROM events WHERE repo_key=? AND issue_id=? AND event_type='a2a_event'"
-                    " ORDER BY seq DESC LIMIT 200",
-                    (repo_key, f"#{_issue_query}"))
+                    f"SELECT {_cols} FROM events WHERE repo_key=? AND issue_id=?"
+                    " AND event_type='a2a_event' ORDER BY seq DESC",
+                    (repo_key, _issue_key))
                 _rows = c.fetchall()
             for row in _rows:
                 try:
@@ -2784,13 +2857,15 @@ def a2a_status_endpoint(request: Request,
                                "queue_seq": row[0] if (_qinfo and row[3] == "queued") else 0})
     except Exception as e:
         log.warning(f"A2A status lookup failed: {e}")
-        raise HTTPException(status_code=500, detail={"code": 500, "message": "a2a status lookup failed"})
+        raise _a2a_http_error(
+            500, reason_code="status_lookup_failed", retryable=True,
+            message="a2a status lookup failed")
 
     _queued = [e for e in events if e.get("queued")]
     return {"found": bool(events), "repository": repository,
             "issue_number": _issue_query, "issue": _issue_query,
             "agent": agent or "",
-            "event": _event_seq or "",
+            "event": int(_event_seq or 0),
             "idempotency_key": idempotency_key or "", "events": events,
             "queued": _queued, "queued_count": len(_queued)}
 
@@ -3112,11 +3187,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         _source_seq = 0
 
     if not agent_name:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "missing agent field"})
+        raise _a2a_http_error(400, reason_code="missing_agent", retryable=True,
+                                 message="missing agent field")
     if not payload.get("repository"):
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "missing repository in payload"})
+        raise _a2a_http_error(400, reason_code="missing_repository", retryable=True,
+                                 message="missing repository in payload")
     if not payload.get("issue_number"):
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "missing issue_number in payload: 所有 A2A 事件必须关联一个 Issue"})
+        raise _a2a_http_error(400, reason_code="missing_issue", retryable=True,
+                                 message="missing issue_number in payload: 所有 A2A 事件必须关联一个 Issue")
 
     # ── A2A 入口有效性校验（a2a-input-validation-fix）：内容错误必须同步 400 拒绝，
     # 不做"存在性检查"式的放通——否则 agent 拿到 ok 后直接结束任务，错误在异步派发
@@ -3124,24 +3202,27 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # Issue #382/#395: repository 必须是字符串——str() 字符串化会让 dict 绕过格式校验，
     # 下游 repository.startswith 对 dict 抛 AttributeError → 500。
     if not isinstance(payload.get("repository"), str):
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "invalid repository: must be a string in 'owner/repo' format"})
+        raise _a2a_http_error(400, reason_code="invalid_repository", retryable=True,
+                                 message="invalid repository: must be a string in 'owner/repo' format")
     repository_early = payload.get("repository") or ""
     issue_number_early = str(payload.get("issue_number") or "")
     # 1. agent 名必须在平台白名单内（agent 写错目标名时立刻暴露）
     if agent_name not in DISPATCHABLE_AGENTS:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": f"invalid agent '{agent_name}': must be one of {', '.join(DISPATCHABLE_AGENTS)}"})
+        raise _a2a_http_error(400, reason_code="invalid_agent", retryable=True,
+                                 message=f"invalid agent '{agent_name}': must be one of {', '.join(DISPATCHABLE_AGENTS)}")
     # 2. issue_number 形态校验（Issue #3055）：判据唯一来源 = kernel.issue_ident；
     #    纯数字（GitCode/GitHub）与平台字符串 ident（gitee IK*）同为合法形态，
     #    "纯数字"文案退役（原 isdigit 把自家 DB 的合法 ident 拦成 400）。
     if not _is_valid_issue_number(issue_number_early):
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "message": f"invalid issue_number '{issue_number_early[:50]}': expected a plain "
-                       f"number (e.g. '1') or a platform issue ident (alnum, no '#', "
-                       f"no spaces, <= 32 chars)"})
+        raise _a2a_http_error(
+            400, reason_code="invalid_issue", retryable=True,
+            message=(f"invalid issue_number '{issue_number_early[:50]}': expected a plain "
+                     f"number (e.g. '1') or a platform issue ident (alnum, no '#', "
+                     f"no spaces, <= 32 chars)"))
     # 3. repository 必须是 owner/repo 二段格式
     if repository_early.count("/") != 1 or not all(p.strip() for p in repository_early.split("/")):
-        raise HTTPException(status_code=400, detail={"code": 400, "message": f"invalid repository '{repository_early[:100]}': must be full 'owner/repo' format, bare repo name is not accepted"})
+        raise _a2a_http_error(400, reason_code="invalid_repository", retryable=True,
+                                 message=f"invalid repository '{repository_early[:100]}': must be full 'owner/repo' format, bare repo name is not accepted")
 
     repository = repository_early  # Issue #382/#395: 已校验为 str，直接复用，不再取原始对象
     # Issue #1668：不再用 repository（仓库属主）兜底 account；解析放到 repo_key/单号回填后。
@@ -3284,10 +3365,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     import re as _re_idem
     _idem_key = str(body.idempotency_key or payload.get("idempotency_key", "") or "").strip()
     if _idem_key and not _re_idem.fullmatch(r"[A-Za-z0-9_:.\-]{1,128}", _idem_key):
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "message": "invalid idempotency_key: 1-128 chars of [A-Za-z0-9_:.-] expected"
-                       " (derive it from source task_id + target agent, e.g. 'task-42:qa')"})
+        raise _a2a_http_error(
+            400, reason_code="invalid_idempotency_key", retryable=False,
+            message=("invalid idempotency_key: 1-128 chars of [A-Za-z0-9_:.-] expected"
+                     " (derive it from source task_id + target agent, e.g. 'task-42:qa')"))
 
     # Issue #2248：force/queue 解析前移到幂等键命中判定之前——否则终态旧事件会
     # 永久短路，force=true 无法让修复轮重派。ctx_key 仍按调用方原始键推导，
@@ -3361,10 +3442,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             if repo_key not in managed:
                 # Issue #3427：a2a 403 与 token 类错误解耦——此处失败与凭据无关，
                 # 是 user_repos 未关联（未同步/未加入该仓库），文案指向关联动作。
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "error_code": "REPO_NOT_BOUND_TO_USER",
-                    "message": "当前用户未关联该仓库（user_repos 无关联记录，与凭据无关）："
-                                "请先在仓库列表同步/加入该仓库，或由托管人在仓库成员中添加后再发起 A2A"})
+                raise _a2a_http_error(
+                    403, reason_code="repo_not_bound", error_code="REPO_NOT_BOUND_TO_USER",
+                    retryable=False,
+                    message=("当前用户未关联该仓库（user_repos 无关联记录，与凭据无关）："
+                             "请先在仓库列表同步/加入该仓库，或由托管人在仓库成员中添加后再发起 A2A"))
         else:
             # 会话 token（repo 作用域）或 仓库 bot token（兼容存量 worker）
             _a2a_session_info = _authorize_a2a(request, repo_key)
@@ -3385,29 +3467,26 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         issue_id=f"#{issue_number}")
                 except Exception as _tko_audit_e:
                     log.warning(f"A2A: takeover skip audit failed: {_tko_audit_e}")
-                return _a2a_stamp_degraded(JSONResponse(status_code=409, content={
-                    "status": "error", "code": 409,
-                    "error": "already_taken_over", "skipped": "already_taken_over",
-                    # Issue #4091：409 保留原始幂等键与结构化理由（不改写仓库键重派）
-                    "error_code": A2A_ALREADY_TAKEN_OVER,
-                    "repo_key": repo_key,
-                    "resolution_source": _a2a_resolution_source,
-                    "idempotency_key": _idem_key,
-                    "takeover_id": _tko_sess.get("id") or "",
-                    "agent": _tko_sess.get("agent_type") or "",
-                    "reason": "already_taken_over",
-                    "reason_code": "already_taken_over",
-                    "retryable": False,
-                    "queue": False,
-                    "details": {"takeover_id": _tko_sess.get("id") or "",
-                                "agent": _tko_sess.get("agent_type") or ""},
-                    "message": (f"Issue #{issue_number} 正被 "
+                _tko_message = (f"Issue #{issue_number} 正被 "
                                 f"{_tko_sess.get('username') or '用户'} 接管中（"
                                 f"takeover={_tko_sess.get('id')}），禁止自动派发；"
-                                f"请勿改用其它仓库键重试"),
-                    "handoff_result": HANDOFF_RESULT_REJECTED,
-                    "source_seq": _source_seq,
-                }), _a2a_degraded)
+                                f"请勿改用其它仓库键重试")
+                return _a2a_stamp_degraded(_a2a_skip_response(
+                    "already_taken_over", agent=_tko_sess.get("agent_type") or "",
+                    source_seq=_source_seq, status="error", status_code=409,
+                    reason=_tko_message,
+                    # Issue #4091：409 保留原始幂等键与结构化理由（不改写仓库键重派）
+                    error_code=A2A_ALREADY_TAKEN_OVER,
+                    repo_key=repo_key,
+                    resolution_source=_a2a_resolution_source,
+                    idempotency_key=_idem_key,
+                    reason_code="already_taken_over",
+                    retryable=False, queue=False,
+                    details={"takeover_id": _tko_sess.get("id") or "",
+                             "agent": _tko_sess.get("agent_type") or ""},
+                    extra={"error": "already_taken_over",
+                           "takeover_id": _tko_sess.get("id") or ""}),
+                    _a2a_degraded)
 
         # Issue #1948 / #1973：解析调用方自身事件 seq，供派发门禁精确排除自身
         # running 事件（下游 qa 打回上游 coding 时不能把自己判成「下游 running」自锁）。
@@ -3517,6 +3596,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     status="error" if _skip_code == "target_scene_not_in_repo" else "ok",
                     status_code=409 if _skip_code == "target_scene_not_in_repo" else 200,
                     detail=_skip_detail,
+                    status_code=409 if _skip_code in _A2A_CONFLICT_SKIPS else 200,
                     original_event=_redirect.get("original_event"),
                     # Issue #4922：跨流水线跳过同样透出结构化错误码/缺失字段/样例，
                     # 调用方可直接修正 target_scene_id / target_node 后重试。
@@ -3666,10 +3746,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _a2a_issue_vcs_check, repo_key, issue_number)
             if _issue_verdict == "not_found":
                 log.info(f"A2A #755: rejected — issue #{issue_number} not found in target repo {repo_key}")
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "message": f"issue_number '{issue_number}' not found in repository '{repository}' (repo_key={repo_key}): "
-                               f"跨仓转交请先在目标仓完成建单，再用真实落地单号发起 A2A"})
+                raise _a2a_http_error(
+                    400, reason_code="issue_not_found", retryable=False,
+                    detail={"issue_number": str(issue_number), "repo_key": repo_key},
+                    message=(f"issue_number '{issue_number}' not found in repository "
+                             f"'{repository}' (repo_key={repo_key}): "
+                             f"跨仓转交请先在目标仓完成建单，再用真实落地单号发起 A2A"))
 
         # Issue #4909：同 payload fingerprint 幂等预检（鉴权后，避免未认证探测）。
         # 与 #1770 时间窗/活跃门禁互补：时间窗只看 issue+scene+agent，本检把
@@ -3740,12 +3822,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         from src.api.session_store import is_agent_enabled
         if not is_agent_enabled(repo_key, agent_name):
             log.warning(f"A2A: agent '{agent_name}' disabled for repo={repo_key}, rejected")
-            return _a2a_stamp_degraded(JSONResponse(
-                status_code=403,
-                content={"code": 403, "message": f"agent {agent_name} disabled",
-                         "reason": "agent_disabled", "reason_code": "agent_disabled",
-                         "retryable": False, "queue": False, "details": {"agent": agent_name},
-                         "handoff_result": HANDOFF_RESULT_REJECTED, "source_seq": _source_seq}),
+            return _a2a_stamp_degraded(_a2a_skip_response(
+                "agent_disabled", agent=agent_name, source_seq=_source_seq,
+                status="skipped", status_code=403,
+                reason=f"agent {agent_name} disabled",
+                reason_code="agent_disabled", retryable=False, queue=False,
+                details={"agent": agent_name}),
                 _a2a_degraded)
 
         # 场景节点校验：目标 agent 不在当前场景的 pipeline nodes 里 → 拦截（不创建事件）
@@ -3765,11 +3847,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _valid = list(_scene_ck.get("valid_targets") or [])
                 _scene_node_ids = [_node_id(n) for n in (_scene_ck.get("nodes") or [])]
                 _nis_reason = _a2a_skip_reason("not_in_scene", agent=agent_name)
+                _nis_message = (f"agent '{agent_name}' is not accepted by the current "
+                                f"scene pipeline (scene={_scene_ck.get('scene_id')}, "
+                                f"nodes={_scene_node_ids}, conflict_reason={_reason}, "
+                                f"valid_targets={_valid})")
                 log.info(f"A2A: agent '{agent_name}' not in scene '{_scene_ck.get('scene_id')}' for issue=#{issue_number}, skipped code=not_in_scene reason={_nis_reason} conflict_reason={_reason} valid_targets={_valid} (nodes={_scene_node_ids})")
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     "not_in_scene", agent=agent_name, source_seq=_source_seq,
                     status="skipped", status_code=409,
-                    reason=_nis_reason,
+                    reason=_nis_reason, message=_nis_message,
                     detail={"agent": agent_name, "conflict_reason": _reason},
                     # Issue #4091：409 带结构化错误码 + 原幂等键 + 解析来源，
                     # 调用方据此判定「场景不匹配」而非「仓库键错了」，不改键重派。
@@ -3788,7 +3874,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     example=_CROSS_PIPELINE_HANDOFF_EXAMPLE,
                     # Issue #4811：409 子原因枚举（未挂 scene / 节点禁用 / 技能不可解析）
                     # + 不可直接重试（须先修正目标）+ 不可排队（queue=false）。
-                    reason_code=_reason,
+                    # 走同一映射表，保证 409 分支与文档/契约一致（不产出裸
+                    # not_in_scene，而是稳定的 agent_not_in_scene）。
+                    reason_code=_A2A_SKIP_REASON_CODES.get(_reason, _reason),
                     retryable=False,
                     queue=False,
                     details={"conflict_reason": _reason,
@@ -3798,7 +3886,6 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "scene": _scene_ck.get("scene_id"),
                         "conflict_reason": _reason,
                         "valid_targets": _valid,
-                        "message": f"agent '{agent_name}' is not accepted by the current scene pipeline (scene={_scene_ck.get('scene_id')}, nodes={_scene_node_ids}, conflict_reason={_reason}, valid_targets={_valid})",
                     }), _a2a_degraded)
 
         # Issue #2792（#2747 子单4，Spec 案 2）：前向跳步披露——零语义变更。
@@ -3816,20 +3903,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         if _skipped_nodes and _REJECT_FORWARD_SKIP:
             log.info(f"A2A #2792: forward skip rejected (issue=#{issue_number} "
                      f"agent={agent_name} skipped={_skipped_nodes})")
-            return _a2a_stamp_degraded(JSONResponse(status_code=422, content={
-                "status": "skipped", "seq": 0, "agent": agent_name,
-                "skipped": "forward_skip_rejected",
-                "skipped_nodes": _skipped_nodes,
-                "reason": "forward_skip_rejected",
-                "reason_code": "forward_skip_rejected",
-                "retryable": False,
-                "queue": False,
-                "details": {"skipped_nodes": _skipped_nodes},
-                "message": f"forward skip rejected (skipped_nodes={_skipped_nodes}): "
-                           "A2A 前向越站被拒绝（案 1 已启用），请按场景节点顺序交办；"
-                           "回滚/重派方向不受限制",
-                "handoff_result": HANDOFF_RESULT_REJECTED,
-                "source_seq": _source_seq}), _a2a_degraded)
+            return _a2a_stamp_degraded(_a2a_skip_response(
+                "forward_skip_rejected", agent=agent_name, source_seq=_source_seq,
+                status="skipped", status_code=422,
+                reason=(f"forward skip rejected (skipped_nodes={_skipped_nodes}): "
+                        "A2A 前向越站被拒绝（案 1 已启用），请按场景节点顺序交办；"
+                        "回滚/重派方向不受限制"),
+                reason_code="forward_skip_rejected", retryable=False, queue=False,
+                details={"skipped_nodes": _skipped_nodes},
+                extra={"skipped_nodes": _skipped_nodes}), _a2a_degraded)
 
         # 启动后台执行目标 Agent（由 _execute_agent 判定产出后存储事件）
     except HTTPException:
@@ -3861,19 +3943,20 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 result=f"A2A 请求处理异常（未派发）：{str(_a2a_e)[:200]}")
         except Exception as _te:
             log.warning(f"A2A: trace write failed: {_te}")
-        return _a2a_stamp_degraded(JSONResponse(status_code=500, content={
-            "code": 500, "message": f"a2a processing failed: {str(_a2a_e)[:150]}",
+        return _a2a_stamp_degraded(_a2a_skip_response(
+            "processing_failed", agent=agent_name, source_seq=_source_seq,
+            status="failed", status_code=500,
+            reason=f"a2a processing failed: {str(_a2a_e)[:150]}",
             # Issue #4811：500 也走统一失败信封，不再只给请求体摘要；保留
             # fingerprint 供按事件表留痕回查（不是请求体替换）。
-            "reason": "processing_failed",
-            "reason_code": "processing_failed",
-            "retryable": True,
-            "queue": False,
-            "details": {"fingerprint": _fingerprint},
-            "fingerprint": _fingerprint, "handoff_result": HANDOFF_RESULT_FAILED, "source_seq": _source_seq,
-            "failure_info": _a2a_fi,
-            "hint": "retry with the same idempotency_key, or verify via GET /api/a2a/status",
-        }), _a2a_degraded)
+            reason_code="processing_failed", retryable=True, queue=False,
+            details={"fingerprint": _fingerprint},
+            handoff_result=HANDOFF_RESULT_FAILED,
+            # Issue #4887：保留 failure_info 供事件表回查定位模块/端口/首帧。
+            extra={"fingerprint": _fingerprint,
+                   "failure_info": _a2a_fi,
+                   "hint": "retry with the same idempotency_key, or verify via "
+                           "GET /api/a2a/status"}), _a2a_degraded)
     try:
         from src.domains.runtime.engine.direct_executor import _execute_agent
         from src.kernel.session_manager import db, db_lock
@@ -4181,7 +4264,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             _a2a_degraded)
                     if not _dq_qseq:
                         log.error(f"A2A: downstream queue event store failed agent={agent_name} issue=#{issue_number}")
-                        return _a2a_stamp_degraded(_a2a_event_store_failed_response(_source_seq), _a2a_degraded)
+                        return _a2a_stamp_degraded(_a2a_event_store_failed_response(
+                _source_seq, agent=agent_name,
+                detail=({"issue_number": native_issue_number(issue_number)}
+                        if issue_number else {})), _a2a_degraded)
                     _advance_a2a_issue_stage(repo_key, issue_number, agent_name,
                                                  context=(context or "") if 'context' in dir() else "")
                     try:
@@ -4316,7 +4402,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         _a2a_degraded)
                 if not _qseq:
                     log.error(f"A2A: queue event store failed for agent={agent_name}, issue=#{issue_number}")
-                    return _a2a_stamp_degraded(_a2a_event_store_failed_response(_source_seq), _a2a_degraded)
+                    return _a2a_stamp_degraded(_a2a_event_store_failed_response(
+                _source_seq, agent=agent_name,
+                detail=({"issue_number": native_issue_number(issue_number)}
+                        if issue_number else {})), _a2a_degraded)
                 # 审查修复①：覆盖「活跃判定 → 排队落库」竞态窗口——若前序在间隙内已终态，
                 # 终态钩子已在本次写入前执行完，排队行将无人派发；此处立即对账兜底。
                 try:
@@ -4423,7 +4512,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _dup, agent_name=agent_name, source_seq=_source_seq), _a2a_degraded)
         if not seq:
             log.error(f"A2A: append_event returned 0, cannot create event for agent={agent_name}, issue=#{issue_number}")
-            return _a2a_stamp_degraded(_a2a_event_store_failed_response(_source_seq), _a2a_degraded)
+            return _a2a_stamp_degraded(_a2a_event_store_failed_response(
+                _source_seq, agent=agent_name,
+                detail=({"issue_number": native_issue_number(issue_number)}
+                        if issue_number else {})), _a2a_degraded)
         log.info(f"A2A: event created, seq={seq}")
 
         # Issue #2792：跳步事件已落库 → 在 Issue 上向用户显式提醒（失败不阻断交办）。
@@ -4501,13 +4593,14 @@ async def pipeline_handoff_endpoint(request: Request, body: A2AHandoffBody,
                                     user: dict | None = Depends(get_user_or_none)):
     """跨流水线移交：target_scene_id 必填；target_node 缺省 vod（A14 兼容口径），其余语义委托 a2a_endpoint。"""
     payload = body.payload or {}
-    _missing = []
-    if not str(payload.get("target_scene_id") or "").strip():
-        _missing.append("target_scene_id")
-    if _missing:
-        raise HTTPException(
-            status_code=400,
-            detail=_cross_pipeline_missing_fields_detail(_missing))
+    target_scene_id = str(payload.get("target_scene_id") or "").strip()
+    if not target_scene_id:
+        # Issue #4811：统一失败信封；Issue #4922：保留 error_code/missing_fields/hint/example。
+        raise _a2a_http_error(
+            400, reason_code="missing_target_scene", retryable=False,
+            message=("missing payload.target_scene_id: pipeline handoff must name the target scene"
+                     " (use POST /api/a2a for in-scene dispatch)"),
+            detail=_cross_pipeline_missing_fields_detail(["target_scene_id"]))
     return await a2a_endpoint(request, body, user)
 
 

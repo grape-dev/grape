@@ -87,22 +87,28 @@ class TestFailureEnvelope:
     def test_not_in_scene_409_envelope(self):
         resp = _a2a_skip_response(
             "not_in_scene", agent="coding", status="skipped", status_code=409,
-            reason_code="node_disabled",
-            detail={"agent": "coding", "conflict_reason": "node_disabled"},
-            details={"conflict_reason": "node_disabled", "valid_targets": ["issue"],
+            detail={"agent": "coding", "conflict_reason": "not_in_scene"},
+            details={"conflict_reason": "not_in_scene", "valid_targets": ["issue"],
                      "agent": "coding"},
             retryable=False, queue=False,
             extra={"message": "agent 'coding' is not accepted by the current scene"})
         data = _envelope_of(resp)
         assert resp.status_code == 409
         assert data["code"] == 409
-        assert data["reason_code"] == "node_disabled"
+        # 映射与文档一致：skipped=not_in_scene → agent_not_in_scene
+        assert data["reason_code"] == "agent_not_in_scene"
         assert data["retryable"] is False
         assert data["queue"] is False
-        assert data["details"]["conflict_reason"] == "node_disabled"
+        assert data["details"]["conflict_reason"] == "not_in_scene"
         assert data["details"]["valid_targets"] == ["issue"]
         assert data["message"]
         _assert_no_summary(data)
+        # 节点维度（endpoint 显式覆盖 reason_code）：node_disabled 保持自身枚举
+        node = _envelope_of(_a2a_skip_response(
+            "not_in_scene", agent="coding", status="skipped", status_code=409,
+            reason_code="node_disabled",
+            detail={"agent": "coding", "conflict_reason": "node_disabled"}))
+        assert node["reason_code"] == "node_disabled"
 
     def test_downstream_running_is_queueable_hint(self):
         resp = _a2a_guard_skip_response(
@@ -133,6 +139,7 @@ class TestFailureEnvelope:
             REPO_KEY, ISSUE, "coding", "default", "duplicate_key",
             {"seq": 9, "status": "completed", "created_at": "2026-01-01 00:00:00"})
         data = _envelope_of(resp)
+        assert resp.status_code == 409
         assert data["reason_code"] == "duplicate_dispatch"
         assert data["retryable"] is True
         assert data["queue"] is False
@@ -143,6 +150,7 @@ class TestFailureEnvelope:
         resp = _a2a_skip_response("duplicate_handoff", agent="vod",
                                   detail={"target_node": "vod"})
         data = _envelope_of(resp)
+        assert resp.status_code == 409, data
         assert data["reason_code"] == "duplicate_handoff"
         assert data["retryable"] is True
         assert data["queue"] is False
@@ -189,6 +197,7 @@ class TestStatusMultiDimension:
         assert s.status_code == 200, s.text
         data = s.json()
         assert data["found"] is True, data
+        assert data["event"] == seq
         assert [e["seq"] for e in data["events"]] == [seq]
         assert data["events"][0]["agent"] == "coding"
 
@@ -214,4 +223,16 @@ class TestStatusMultiDimension:
     def test_missing_query_dimension_is_400(self, client):
         s = client.get("/api/a2a/status", params={"repository": REPO})
         assert s.status_code == 400, s.text
-        assert s.json()["detail"]["reason_code"] == "missing_query"
+        data = s.json()
+        # Issue #4811：顶层信封 + detail 副本双写，新老调用方都可读
+        assert data["reason_code"] == "missing_query"
+        assert data["code"] == 400
+        assert data["retryable"] is True
+        assert data["queue"] is False
+        assert data["detail"]["reason_code"] == "missing_query"
+
+    def test_invalid_issue_not_ignored_when_event_given(self, client):
+        s = client.get("/api/a2a/status", params={
+            "repository": REPO, "event": "1", "issue": "bad issue!"})
+        assert s.status_code == 400, s.text
+        assert s.json()["reason_code"] == "invalid_issue"

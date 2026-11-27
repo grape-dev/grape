@@ -54,7 +54,7 @@ class TestA2ASelfDispatchAndQueue1973(A2AGuardTestBase):
         resp = client.post(
             "/api/a2a", json=self._body(agent="coding"),
             headers={"Authorization": f"Bearer {token}"})
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 409, resp.text
         data = resp.json()
         assert data["skipped"] == "downstream_running", data
         assert data["downstream_event"]["seq"] == qa_seq
@@ -66,7 +66,7 @@ class TestA2ASelfDispatchAndQueue1973(A2AGuardTestBase):
         qa_seq = self._seed_event(agent="qa", status="running")
 
         resp = client.post("/api/a2a", json=self._body(agent="coding", queue=False))
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 409, resp.text
         data = resp.json()
         assert data["skipped"] == "downstream_running", data
         assert data["status"] == "not_queued", data
