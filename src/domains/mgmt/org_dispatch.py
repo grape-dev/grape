@@ -2305,7 +2305,21 @@ async def retry_target(org_id: str, dispatch_id: str, repo_key: str, *, user: di
         try:
             from src.api.session_store import set_issue_scene
 
-            set_issue_scene(repo_key, f"#{issue_number}", scene_id)
+            # Issue #4486: backfill the owner when an org redistribution switches
+            # the scene, so the dispatched task is never user_id=0 (unclaimable by
+            # a scope=user engine). None keeps the stored value; never write 0.
+            _owner_uid = None
+            try:
+                from src.domains.mgmt import public as _mg_pub
+
+                _creator = _mg_pub.scene_created_by_any(scene_id, repo_key) or ""
+                if _creator:
+                    _owner_uid = _mg_pub.account_id_by_username_ci_any(_creator) or None
+                if not _owner_uid:
+                    _owner_uid = _mg_pub.scene_owner_uid_any(scene_id, repo_key) or None
+            except Exception:
+                _owner_uid = None
+            set_issue_scene(repo_key, f"#{issue_number}", scene_id, scene_user_id=_owner_uid)
         except Exception as exc:
             log.warning(f"org-dispatch: retry set scene failed {repo_key}#{issue_number}: {exc}")
         try:

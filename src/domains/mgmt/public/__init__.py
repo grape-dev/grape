@@ -2392,6 +2392,15 @@ _ANY_QUERIES: dict[str, str] = {
     "scene_created_by_generic": (
         "SELECT created_by FROM devops_pipeline_scene "
         "WHERE scene_id=? AND is_active=1 LIMIT 1"),
+    # Issue #4486: owning account of a user-scoped scene row
+    # (devops_pipeline_scene.user_id). Last fallback when the scene creator has
+    # no platform account, so the issue owner is never written as 0.
+    "scene_owner_uid_by_repo": (
+        "SELECT user_id FROM devops_pipeline_scene "
+        "WHERE scene_id=? AND repo_key=? AND is_active=1 LIMIT 1"),
+    "scene_owner_uid_generic": (
+        "SELECT user_id FROM devops_pipeline_scene "
+        "WHERE scene_id=? AND is_active=1 LIMIT 1"),
     "scene_deploy_url_set": (
         "UPDATE devops_pipeline_scene SET deploy_url=? "
         "WHERE scene_id=? AND repo_key=? AND is_active=1"),
@@ -4299,6 +4308,29 @@ def scene_created_by_any(scene_id: str, repo_key: str = "") -> str:
             row = None
         if row and row[0]:
             return str(row[0])
+    return ""
+
+
+def scene_owner_uid_any(scene_id: str, repo_key: str = "") -> str:
+    """Owning account id stored on the scene row (devops_pipeline_scene.user_id).
+
+    Issue #4486: last-resort fallback for backfilling an issue owner when the
+    scene creator has no platform account (template scenes are often created by
+    a bot or an external account). Non user-scoped values (''/'0'/'none'/'null')
+    return an empty string; callers must not write 0.
+    """
+    if not scene_id:
+        return ""
+    for _key, _params in (("scene_owner_uid_by_repo", (scene_id, repo_key or "")),
+                          ("scene_owner_uid_generic", (scene_id,))):
+        try:
+            row = read_one_any(_key, _params)
+        except Exception:
+            row = None
+        if row and row[0]:
+            from src.kernel.user_ids import has_user_id
+            if has_user_id(row[0]):
+                return str(row[0]).strip()
     return ""
 
 

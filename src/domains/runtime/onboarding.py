@@ -308,12 +308,21 @@ def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = ""):
     except Exception:
         pass
     # 解析 scene_user_id（owner → user_id）
-    _scene_uid = 0
+    # Issue #4486：解析不出时不要写 0 —— 先回退目标场景归属人，仍无则传 None
+    # 保留旧值（新建为空），避免后续任务 user_id=0 在个人引擎池里永久认领不到。
+    _scene_uid = ""
     try:
         from src.domains.runtime.routes.tasks import _get_user_id_by_gitcode
-        _scene_uid = _get_user_id_by_gitcode(owner, repo_key) or 0
+        _scene_uid = _get_user_id_by_gitcode(owner, repo_key) or ""
     except Exception:
         pass
+    try:
+        from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
+        _scene_uid = resolve_scene_owner_uid(
+            repo_key, _repo_scene, candidates=(owner,),
+            preferred_uid=_scene_uid) or None
+    except Exception:
+        _scene_uid = _scene_uid or None
     ok_count = 0
     for t in pending:
         _type, _title, _desc, _labels = t["type"], t["title"], t["description"], t["labels"]

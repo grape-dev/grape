@@ -34,6 +34,11 @@ jobs:
           node tests/js/test_org_dispatch_ui_guards.js
           node tests/js/test_org_repo_branch_picker.js
           node tests/js/test_org_scope_repo_dropdown.js
+      - name: Vue view ref shadow guard (tests/js)
+        # A template `ref="x"` sharing a name with `const x = ref(<non-null>)`
+        # makes Vue overwrite the reactive state with the DOM node: lists render
+        # empty and array calls throw (event detail chat panel regression).
+        run: node tests/js/test_view_ref_shadow.js
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。
@@ -42,6 +47,14 @@ jobs:
                             tests/runtime/im/test_im_notify_fanout.py \
                             tests/runtime/test_issue_3510_im_uuid_notify.py \
                             tests/api/test_runtime_public_lib.py
+      - name: Issue owner resolution regression (issue #4486)
+        # Issue #4486: an unresolved issue owner must never be stored as 0 —
+        # that makes every dispatched task user_id=0, which a scope=user engine
+        # can never claim. Covers the shared resolver, the UUID passthrough of
+        # the scene write path, the sre retry normalizer and the dispatch-time
+        # fallback for legacy rows.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4486_scene_owner_uid.py
       - name: Repo identity single-source regression (issue #4087)
         # PR #2186 复审 Optional：新回归文件未挂 CI，合入后「身份单点解析 + 出站硬校验 +
         # 404 熔断归因」只靠人工 pytest。本步把 #4087 用例与 #1660 派生口径一起纳入门禁。
@@ -153,7 +166,8 @@ jobs:
         # 无覆盖，退回只 pop/clear 也不会变红（与 #4203/#4248/#3923 同一复审判据）。
         run: |
           python -m pytest -q tests/runtime/im/test_issue_3735_feishu_session_lifecycle.py \
-                            tests/runtime/im/test_issue_3897_feishu_endpoint_session.py
+                            tests/runtime/im/test_issue_3897_feishu_endpoint_session.py \
+                            tests/runtime/im/test_feishu_group_mention_gate.py
       - name: Scenes branch ref / upstream 4xx mapping regression (issue #3922 / #4169)
         # PR #2190 复审 Optional：本单新增的「明细 JSON 抽可读原因 / 凭据脱敏（含 JSON
         # 形态）/ refs 前置校验」用例此前只在本地跑，CI 无入口，防泄露与 4xx 口径

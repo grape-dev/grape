@@ -1108,6 +1108,9 @@ def get_hosting_provider_config(provider: str) -> dict:
         # 要求，不该连带关掉「邀 bot / bot 回帖」这两件与 webhook 无关的事。
         "bot_token": get_global_bot_token_for(provider),
         "webhook_path_b": _wd == "gitlab_v4",
+        # 方言标识：host/repair 的 webhook 鉴权需按方言判定（github_web 恒用
+        # 仓库所有者令牌建 hook——GitHub 只允许仓库 admin 管理 webhook）。
+        "webhook_dialect": _wd,
         "bot_username": resolve_bot_username(provider),
         "find_webhook": _find_w,
         "setup_webhook": _setup_w,

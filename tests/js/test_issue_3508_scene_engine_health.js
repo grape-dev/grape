@@ -9,7 +9,8 @@
  *      接口失败展示可读错误 + 重试（retrySceneWarn），不白屏。
  *   2. DashboardView（场景流程配置引擎区域）：engine-status 结构化字段
  *      {health_score, reachability, reason} 双指标渲染（engineHealthChipHtml）；
- *      接口失败可重试（retrySceneEngineHealth）；引擎选择弹窗展示健康标签。
+ *      场景详情页按产品要求只保留引擎徽章与「选择引擎」入口，不再渲染健康芯片，
+ *      也不再渲染健康查询失败提示；创建场景弹窗与引擎选择弹窗仍保留健康标签。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -94,9 +95,18 @@ check('DashboardView 双指标文案：物理不可达 / 健康分不足分列',
   );
 });
 
-check('DashboardView 接口失败兜底：可重试，不白屏', () => {
-  assert.ok(DASH.includes('retrySceneEngineHealth'), '应有重试入口');
-  assert.ok(DASH.includes('dbv-enghealth-err'), '应有错误兜底样式块');
+check('DashboardView 场景详情页只渲染引擎徽章与选择引擎入口，不渲染健康芯片', () => {
+  const start = DASH.indexOf('v-for="(node, i) in flowEditing ? editNodes : viewNodes"');
+  const end = DASH.indexOf('nodePlugins(node)', start);
+  assert.ok(start > 0 && end > start, '应定位到场景详情页的 Agent 节点渲染段');
+  const detail = DASH.slice(start, end);
+  assert.ok(detail.includes('engineBadgeHtml(node)'), '应保留已选引擎徽章');
+  assert.ok(detail.includes('openEngineModal(node.id)'), '编辑态应保留「选择引擎」入口');
+  assert.ok(
+    !detail.includes('engineHealthChipHtml(node)'),
+    '详情页不应再渲染健康芯片（健康去引擎页看）'
+  );
+  assert.ok(!detail.includes('dbv-enghealth-err'), '详情页错误兜底块应已移除');
 });
 
 check('DashboardView 引擎选择弹窗展示健康标签（含低分/不可达双态）', () => {

@@ -187,21 +187,44 @@ def _get_issue_owner_id(repo_key: str, issue_number: str) -> str:
         return ""
 
 
-def _scene_user_id(repo_key: str, issue_id: str, actor: str = ""):
+def _scene_user_id(repo_key: str, issue_id: str, actor: str = "", scene_id: str = ""):
     """Issue 场景归属用户：优先 Issue 归属人的 Grape user_id（UUID）。
 
     没有 Grape 归属（外部/机器人建单）时回退原有 VCS 登录名反查，保持兼容。
     返回值可能是 UUID 字符串（D105 起 user_id 全局字符串化），调用方按原样透传。
+
+    Issue #4486：登录名反查也落空时，最后按「目标场景归属」解析（场景 created_by
+    → 用户级场景 user_id）。这条兜底让存量 scene_user_id=0 的 Issue 在派发时也能
+    拿到真实归属，而不是把任务丢给 0（个人引擎池里永远认领不到）。
     """
     _owner_uid = _get_issue_owner_id(repo_key, issue_id)
     if _owner_uid:
         return _owner_uid
+    _uid = 0
     try:
         from src.domains.runtime.engine.engine_select import _repo_user_id
 
-        return _repo_user_id(repo_key, issue_creator=actor) or 0
+        _uid = _repo_user_id(repo_key, issue_creator=actor) or 0
     except Exception:
-        return 0
+        _uid = 0
+    try:
+        from src.kernel.user_ids import has_user_id
+        if has_user_id(_uid):
+            return _uid
+    except Exception:
+        if _uid:
+            return _uid
+    try:
+        from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
+
+        _scene_uid = resolve_scene_owner_uid(repo_key, scene_id, candidates=(actor,))
+        if _scene_uid:
+            log.info(f"Pipeline: scene owner fallback hit -> uid={_scene_uid} "
+                     f"scene={scene_id or '-'} issue={issue_id or '-'} (Issue #4486)")
+            return _scene_uid
+    except Exception:
+        pass
+    return 0
 
 
 def _resolve_account_chain(candidates: list, repo_key: str, issue_number: str,
@@ -3592,7 +3615,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # scene_user_id=0 时兜底反查（旧数据 is_join=0 导致 scene_user_id 未写入）
     # 优先 Issue 创建人的 Grape user_id；没有再按创建者登录名反查（兼容老数据）。
     if not _issue_scene_uid:
-        _issue_scene_uid = _scene_user_id(repo_key, _early_issue_id, actor)
+        _issue_scene_uid = _scene_user_id(repo_key, _early_issue_id, actor,
+                                          scene_id=_issue_scene)
     log.info(f"Pipeline: scene resolved -> scene_id={_issue_scene} uid={_issue_scene_uid} issue={_early_issue_id or '(none)'}")
     # PR 订阅场景：直接从场景 nodes 取 skill，不走 agent_session / issue_scene
     _is_pr_sub = bool(evt.get("_pr_sub_scene_id"))

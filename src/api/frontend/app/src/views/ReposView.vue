@@ -439,9 +439,9 @@ const projectsHint = ref('')
 const projectsBroken = ref([])
 const searchQuery = ref('')
 const repoPage = ref(0)
-// 项目大厅默认只列「已托管」：VCS 能看到的仓库动辄上百（组织仓库全在里面），
-// 混在一起看不出哪些真在本平台托管。切到「全部仓库」才会显示可托管的候选。
-const onlyHosted = ref(true)
+// 项目大厅默认不勾选「只看已托管」：默认展示全部（含可托管候选），
+// 需要收敛时再勾选只看已托管。
+const onlyHosted = ref(false)
 const platformFilter = ref('')
 const refreshing = ref(false)
 const repairingRepo = ref('')
