@@ -719,8 +719,10 @@ def extract_event_number(payload):
 def _pr_number_from_event(evt):
     """note_hook_pr 的 PR 号（Issue #3375）。
 
-    优先使用事件构建期已解析值 evt._pr_number；其次结构化 payload
-    （pull_request / merge_request），再退 object_attributes.noteable_iid
+    优先使用事件构建期已解析值 evt._pr_number；其次 A2A payload 顶层
+    ``pr_number`` / evt._pr_sub_pr_number（与 event_pipeline._extract_pr_number
+    同源——A2A 事件只带 payload.pr_number，不读会丢失被审 PR 锚点）；再次结构化
+    payload（pull_request / merge_request），再退 object_attributes.noteable_iid
     （noteable_type=Issue 时该字段是 Issue 号，不作 PR 号）。
     不复用 extract_event_number 的 object_attributes.iid/id——Note Hook 中
     它们可能是评论自身 id，误当 PR 号会写出错误作用域声明。非法/为 0 返回空串。
@@ -730,6 +732,10 @@ def _pr_number_from_event(evt):
     if _n:
         return _n
     payload = evt.get("payload") or {}
+    for value in (payload.get("pr_number"), evt.get("_pr_sub_pr_number")):
+        v = normalize_pr_number(value)
+        if v:
+            return v
     for key in ("pull_request", "merge_request"):
         obj = payload.get(key)
         if isinstance(obj, dict):
@@ -1192,7 +1198,8 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         # Issue #4842 J7：pulls get 抖动导致无法核验被审 head 时，必须显式标记未核验，
         # 不得把分支 tip 当成 PR head 产出 finding。
         parts.append("- 若 env `GRAPE_DELIVERY_HEAD_CHECK=degraded_unverified`"
-                     "（`GRAPE_DELIVERY_DEGRADED_REASON=pr_query_failed`）：被审 head "
+                     "（`GRAPE_DELIVERY_DEGRADED_REASON` 以 `pr_query_failed` 为前缀，"
+                     "实际值形如 `pr_query_failed: <detail>`）：被审 head "
                      "未核验，工作区可能停在旧分支 tip。不得声称 verified，也不得直接"
                      "在该树上产出 finding；先重取 `grape git-repo pulls get` 的 head.sha，"
                      "HEAD 与之不一致时按显式失败上报；\n")

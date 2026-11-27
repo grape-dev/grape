@@ -398,6 +398,8 @@ def test_pr_head_query_jitter_with_origin_branch_never_reports_verified(
     assert res["head_check"] != repogit.DELIVERY_HEAD_CHECK_VERIFIED
     assert res["aligned"] is False
     assert res["reason"].startswith("pr_query_failed")
+    # 分支 tip 必须确实被解析到 new_sha（否则 resolve_delivery_sha 返回空串时用例仍绿）
+    assert res["sha"] == new_sha
     # 不静默检出到未核验的分支 tip：worktree 保持原状，由 env/prompt 显式告警
     assert _head(wt) == init_sha
     assert _head(wt) != new_sha
@@ -549,7 +551,28 @@ def test_prompt_marks_degraded_unverified_requires_pulls_get_retry():
     }
     prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
     assert "degraded_unverified" in prompt
-    assert "GRAPE_DELIVERY_DEGRADED_REASON=pr_query_failed" in prompt
+    assert "`GRAPE_DELIVERY_DEGRADED_REASON` 以 `pr_query_failed` 为前缀" in prompt
+    assert "grape git-repo pulls get" in prompt
+
+
+def test_prompt_a2a_pr_number_only_carries_degraded_guidance():
+    """J7（A2A 生产路径）：事件仅带 payload.pr_number（无 pull_request 对象）时，
+    被审 PR head 锚点与 degraded_unverified 指引仍必须输出。"""
+    from src.kernel.prompt_builder import build_devops_agent_prompt
+
+    evt = {
+        "type": "a2a_event",
+        "repository": "owner/repo",
+        "source": "gitcode",
+        "repo_key": RK,
+        "issue_id": f"#{ISSUE}",
+        "payload": {"pr_number": 11769, "context": "请复审 PR"},
+    }
+    prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
+    assert "被审 PR head（一致性锚点）" in prompt
+    assert "本任务复核 PR #11769" in prompt
+    assert "degraded_unverified" in prompt
+    assert "`GRAPE_DELIVERY_DEGRADED_REASON` 以 `pr_query_failed` 为前缀" in prompt
     assert "grape git-repo pulls get" in prompt
 
 
