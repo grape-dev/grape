@@ -348,15 +348,6 @@
             </div>
           </div>
           <div class="ap-grid">
-            <!-- Issue #3508：健康查询失败兜底——可读错误 + 重试，不白屏 -->
-            <div
-              v-if="sceneEngineHealth.error"
-              class="dbv-enghealth-err"
-              style="grid-column: 1 / -1"
-            >
-              ⚠️ {{ sceneEngineHealth.error }}
-              <a @click="retrySceneEngineHealth">{{ t('retry') }}</a>
-            </div>
             <template
               v-for="(node, i) in flowEditing ? editNodes : viewNodes"
               :key="node.id + '-' + i"
@@ -428,9 +419,9 @@
                 <div class="ap-nd-engbox">
                   <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
                   <template v-if="node.enabled !== false">
+                    <!-- 已选引擎数量/命中徽章（基础功能，保留） -->
                     <div v-html="engineBadgeHtml(node)"></div>
-                    <!-- Issue #3508：引擎健康双指标（健康分 / 物理可达性 + 可读原因） -->
-                    <div v-html="engineHealthChipHtml(node)"></div>
+                    <!-- 健康分/可达性芯片已按用户要求移除（太丑），健康去「引擎」页看 -->
                     <button
                       v-if="flowEditing"
                       class="ap-nd-engbtn"
