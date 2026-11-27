@@ -12649,6 +12649,24 @@ register_migration(
     post_check=_post_feedback_convert_fail_count,
 )
 
+# ===== Issue #4588：user_feedback 客户端上下文三列（反馈渠道 / 插件版本 / 系统）=====
+# 同 #3731/#3773 口径：新列只登记注册式迁移，**不**追加到冻结老轨
+# `mgmt/migrations_ddl.py::ALTERS_USER_FEEDBACK_COLUMNS`（只被 _migrate_tables() 消费，
+# 已盖 legacy-stamp 的存量库整段不执行 → 读写侧 1054 Unknown column）。
+# 版本号取 202611270005：rebase 到基线尖端后核对已占号（当日号段至 202611270004）。
+from src.domains.mgmt.migrations.feedback_client_context_columns import (
+    add_feedback_client_context_columns as _fn_feedback_client_context_columns,
+    verify_feedback_client_context_columns as _post_feedback_client_context_columns,
+)
+register_migration(
+    version="202611270005",
+    name="issue4588-user-feedback-client-context-columns",
+    kind="safe",
+    fn=_fn_feedback_client_context_columns,
+    domains=("mgmt",),
+    post_check=_post_feedback_client_context_columns,
+)
+
 from src.domains.runtime.migrations.acp_state_db_metrics_columns import (
     add_acp_state_db_metrics_columns as _fn_acp_state_db_metrics_columns,
     verify_acp_state_db_metrics_columns as _post_acp_state_db_metrics_columns,
