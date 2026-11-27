@@ -473,7 +473,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 ### GET/POST /api/git-repo/{owner}/{repo}/pulls/{number}/comments
 
-- **GET**：返回 PR 行内评论数组 `[{"id":1,"body":"LGTM","path":"a.py","line":5,"user":{"username":"x"},"created_at":"..."}]`
+- **GET**：返回 PR 行内评论数组 `[{"id":1,"body":"LGTM","path":"a.py","line":5,"user":{"username":"x"},"created_at":"..."}]`。Issue #3608：默认 `order=desc`（按时间倒序回读最新一页，`page=1` 即最新窗口）；显式 `order=asc` 保留旧升序透传行为（仅透传显式给定的分页参数）；环境变量 `GRAPE_PR_COMMENTS_ORDER_DEFAULT=asc` 可整体回切默认值（消费方过渡期通道，破坏性变更已登记 breaking_changes 第 4 条）
 - **POST**：Body `{body}`（必填）→ 返回（201）评论对象。
 - **PUT /pulls/{number}/comments/{discussion_id}**：标记 resolved → 更新后的评论对象。
 

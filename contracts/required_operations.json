@@ -814,7 +814,7 @@
   ],
   "arch_note": "ported from weekly #2081; ops not in arch11 native rendering removed: orgs_ov_credential_delete, orgs_ov_credential_put, orgs_ov_credentials_list",
   "breaking_changes": {
-    "version": "2.3.0a1",
+    "version": "2.3.0",
     "date": "2026-11-26",
     "pr": "#2372",
     "changes": [

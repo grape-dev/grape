@@ -56,6 +56,11 @@ def test_contract_version_is_legal_prerelease_of_production_snapshot(contract):
     # arch-weekly-11 上红了 4 天，期间 #4254 直接合入）。删侧观察期门禁早已改用发布快照
     # （src/domains/contracts/deprecation.py），这里与之对齐，保证"现网是什么"只有一个答案。
     production = _latest_released_snapshot()["version"]
+    # 2026-11-27 promote 2.3.0a1 -> 2.3.0（发布负责人拍板转正）：契约号等于最新发布
+    # 冻结快照 = 转正在途/已发布形态，合法（check_successor 的同号判不适用）；否则必须
+    # 是从快照合法递进的预发布（测试线语义）。
+    if contract["info"]["version"] == production:
+        return
     errors = cv.check_successor(production, contract["info"]["version"])
     assert errors == [], "测试线契约版本必须是从现网版本合法递进的预发布版：" + "; ".join(errors)
     assert cv.is_prerelease(contract["info"]["version"]), (

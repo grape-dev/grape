@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.0a1",
+    "version": "2.3.0",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -37429,7 +37429,7 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.0a1",
+    "version": "2.3.0",
     "added": [],
     "removed": [],
     "deprecated": [
@@ -37478,7 +37478,7 @@
         "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
       }
     ],
-    "breaking_version": "2.3.0a1"
+    "breaking_version": "2.3.0"
   },
   "x-endpoint-count": 411,
   "x-groups": [
@@ -37517,6 +37517,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "f0de535bb",
-  "x-generated-at": "2026-11-27T10:07:46.533726+00:00"
+  "x-source-commit": "a1e9bc7fc",
+  "x-generated-at": "2026-11-27T10:35:34.049233+00:00"
 }

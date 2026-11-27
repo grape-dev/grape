@@ -117,8 +117,10 @@ def test_baseline_reports_no_unimplemented_capability(health_payload):
     能力实装后此断言会变红——那是**契约变更**，须连同本测试一起更新（禁止
     为凑绿把谓词写死 true）。
     """
-    assert hc.resolve_capabilities() == []
-    assert health_payload["capabilities"] == []
+    # 2026-11-27（#4359 tko_ review_decide 恢复实装）：review.decide 成为真实装能力，
+    # 基线即返回它（其余能力仍无实现落点）；这正是「能力实装后连同测试一起更新」。
+    assert hc.resolve_capabilities() == ["review.decide"]
+    assert health_payload["capabilities"] == ["review.decide"]
 
 
 # --------------------------------------------------------------------------
@@ -128,15 +130,20 @@ def test_baseline_reports_no_unimplemented_capability(health_payload):
 @pytest.mark.parametrize("capability", REQUIRED_CAPABILITIES)
 def test_capability_appears_when_predicate_is_true(monkeypatch, client, capability):
     monkeypatch.setitem(hc.CAPABILITIES, capability, lambda: True)
-    assert hc.resolve_capabilities() == [capability]
-    assert client.get("/api/health").json()["capabilities"] == [capability]
+    # review.decide 为真实装能力（#4359 恢复 tko_ review_decide），不受本用例 monkeypatch
+    # 影响、恒在返回中；expected 按注册表顺序构造。
+    expected = [capability] if capability == "review.decide" else [capability, "review.decide"]
+    assert hc.resolve_capabilities() == expected
+    assert client.get("/api/health").json()["capabilities"] == expected
 
 
 @pytest.mark.parametrize("capability", REQUIRED_CAPABILITIES)
 def test_capability_absent_when_predicate_is_false(monkeypatch, client, capability):
     monkeypatch.setitem(hc.CAPABILITIES, capability, lambda: False)
-    assert hc.resolve_capabilities() == []
-    assert client.get("/api/health").json()["capabilities"] == []
+    # review.decide 为真实装能力（#4359），monkeypatch 关不掉它——只在关其它能力时验证它仍在
+    expected = [] if capability == "review.decide" else ["review.decide"]
+    assert hc.resolve_capabilities() == expected
+    assert client.get("/api/health").json()["capabilities"] == expected
 
 
 def _raise(_name):
@@ -183,9 +190,25 @@ def test_review_decide_flips_on_takeover_review_authorization(monkeypatch):
     """review 决策端点对 takeover 会话开放后（同批 #4359 落点），能力自动成立。"""
     from src.domains.runtime.routes import issues as issues_routes
 
+    # 2026-11-27（#4359 恢复后的真实形态）：探测走两条授权链落点——
+    # _takeover_review_context 或 _session_devops_issue(allow_takeover_review=...)。
+    # 拆掉 helper 签名参数（并移除 context helper）才 False；恢复任一即 True。
+    import inspect as _inspect
+    _orig_helper = issues_routes._session_devops_issue
+
+    def _no_takeover_helper(issue_id, user, allow_takeover_review=False):
+        raise AssertionError("helper must not be called in probe")
+
     monkeypatch.delattr(issues_routes, "_takeover_review_context", raising=False)
+    monkeypatch.setattr(issues_routes, "_session_devops_issue",
+                        lambda issue_id, user: None, raising=False)
     assert hc._review_decide() is False
 
+    monkeypatch.setattr(issues_routes, "_session_devops_issue",
+                        lambda issue_id, user, allow_takeover_review=False: None, raising=False)
+    assert hc._review_decide() is True
+
+    monkeypatch.undo()
     monkeypatch.setattr(issues_routes, "_takeover_review_context", lambda user: {}, raising=False)
     assert hc._review_decide() is True
 
