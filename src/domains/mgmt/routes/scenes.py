@@ -347,6 +347,7 @@ def list_scenes_with_pipeline(user: dict = Depends(require_no_session_token), re
     _uid_ctx = user.get("id", "")
     skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx)
 
+    from src.api.scene_targets import _attach_node_scope_checks
     result = []
     for s in scene_list:
         # get_scenes 已返回 nodes，直接用；DB 查不到的（official 模板）回退 get_pipeline_config
@@ -365,6 +366,10 @@ def list_scenes_with_pipeline(user: dict = Depends(require_no_session_token), re
             _sid = n.get("skill_id") or 0
             n["skill_display_name"] = resolve_node_skill_display(
                 _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx)
+        # Issue #4041：场景列表卡「个人技能·所有者」徽标需要节点级投影，
+        # 判定复用 scene_targets 的单一投影（evaluate 结果），不在此重复推导。
+        cfg["nodes"] = _attach_node_scope_checks(
+            cfg.get("nodes") or [], repo_key, s["id"])
         # Issue #501: 引擎在线探测已从本接口移出——N 场景 × M 节点的探测改为
         # 按需接口 GET /scenes/{scene_id}/engine-status（需求中心弹窗选中场景时才探测）。
         # 本接口不再返回 offline_nodes/sre_unbound/all_offline。
@@ -1188,8 +1193,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     _stripped_personal = _strip_personal_skills(
         nodes, repo_key, f"market:{market_id}")
 
-    # Issue #1758：应用市场模板前复核技能 scope——repo 级场景引用 user 技能
-    # 一律拒绝（含创建者本人）。
+    # Issue #1758：应用市场模板前复核技能 scope——repo 级场景**按名**引用 user
+    # 技能一律拒绝（含创建者本人），显式有效 skill_id 已在上一步剥离。
     _validate_scene_skill_scope(nodes, repo_key)
 
     # 检查场景引用的 skill 是否都存在（基于 scene_skill_ref 的 skill_id 查 skill 表）
@@ -1565,8 +1570,9 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     # Issue #3789：模板带的显式 skill_id 可能属模板属仓/已失效，先清掉再由下方按目标
     # repo_key 重新解析固化，避免跨仓体验时按 id 判 owner 不一致 400。
     _rebase_scene_skill_ids(nodes, experience_repo_key, f"market:{market_id}")
-    # Issue #4041：体验市场模板同样不携带他人个人技能。
-    _strip_personal_skills(nodes, experience_repo_key, f"market:{market_id}")
+    # Issue #4041：体验市场模板同样不携带他人个人技能，剥离回执随响应返回。
+    _stripped_personal = _strip_personal_skills(
+        nodes, experience_repo_key, f"market:{market_id}")
     nodes_json_str = json.dumps(nodes, ensure_ascii=False)
 
     # display_name 查重：仓库内不能有同名场景（排除自己）
@@ -1635,7 +1641,8 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
         log.warning(f"experience_market_scene: host not completed for {full_name}: {_reason}")
     return {"full_name": full_name, "scene_id": scene_id,
             "already_exists": already_exists, "hosted": hosted,
-            "host_error": host_error, "message": msg}
+            "host_error": host_error, "message": msg,
+            "cleared_skills": _stripped_personal}
 
 @router.post("/market/{market_id}/like", operation_id="scenes_market_like_toggle", summary="Toggle scene like", description="Toggles a scene like.")
 def toggle_scene_like(market_id: int, user: dict = Depends(require_no_session_token)):
@@ -2911,7 +2918,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
     # Issue #1208 D11：保存端透明升格（绑定值一律写 uids 清 ids，前端回读 uid 形态）
     _upgrade_scene_nodes_uid(nodes_json)
 
-    # Issue #1758: 保存即拦截——repo 级场景引用 user 技能一律拒绝（含创建者本人）→ 400
+    # Issue #1758: 保存即拦截——repo 级场景**按名**引用 user 技能一律拒绝（含创建者本人）→ 400
     _validate_scene_skill_scope(nodes_json, repo_key)
 
     scene_id = body.scene_id or str(uuid.uuid4())
@@ -3130,14 +3137,14 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             else:
                 node.pop("engine_priorities", None)
 
-    # Issue #4041：跨仓复制时个人技能一律剥离为 skill_pending（显式 id 也不带走）。
+    # Issue #4041：复制即剥离个人技能为 skill_pending（显式 id 也不带走；同仓复制同口径）。
     cleared_skills = _strip_personal_skills(nodes, repo_key, f"copy:{scene_id}")
 
     # 技能：复用 arch 侧既有 scope 判官（_collect_scene_skill_scope_violations，repo 场景口径），
     # 冲突节点保留原名到 skill_pending，复制不中断（不再自建第二份判定）
     _skill_violations = _collect_scene_skill_scope_violations(
         nodes, repo_key, username=username, user_id=user.get("id") or "",
-        allow_own_user=True, expected_scope="repo")
+        expected_scope="repo")
     for _v in _skill_violations:
         _tag = (_v.get("node_tag") or "").strip()
         _target = next((n for n in nodes if isinstance(n, dict)
@@ -3150,7 +3157,8 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         _target["skill_id"] = 0
         if "skill_display_name" in _target:
             _target["skill_display_name"] = ""
-        cleared_skills.append({"node_id": _tag, "skill": _orig_skill})
+        cleared_skills.append({"node_id": _tag, "skill": _orig_skill,
+                               "owner": _v.get("owner_id") or ""})
 
     work_branch = source_opts.get("work_branch") or "main"
     redacted_fields, custom_fields = [], []
@@ -3387,7 +3395,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
 
     # body.nodes 为空时不覆盖已有 nodes（只更新 pr_subscription_enabled 等字段）
     _update_nodes = nodes_json if body.nodes else existing.get("nodes", [])
-    # Issue #1758: 保存即拦截——repo 级场景引用 user 技能一律拒绝（含创建者本人）→ 400
+    # Issue #1758: 保存即拦截——repo 级场景**按名**引用 user 技能一律拒绝（含创建者本人）→ 400
     if repo_key and body.nodes:
         _validate_scene_skill_scope(_update_nodes, repo_key)
         # Issue #3789：保存时解析并固化 skill_id（派发以 id 为权威）
@@ -3431,7 +3439,6 @@ def _collect_scene_skill_scope_violations(nodes: list, repo_key: str,
                                           expected_scope: str = "repo",
                                           username: str | None = None,
                                           user_id: str | int = "",
-                                          allow_own_user: bool = False,
                                           cache: dict | None = None) -> list:
     """收集场景节点技能 scope 冲突（Issue #657 / #1564 / #1758），不抛异常、一次返回全部冲突。
 
@@ -3474,12 +3481,15 @@ def _project_scene_scope_violation(v: dict) -> dict:
 
 def _strip_personal_skills(nodes: list, repo_key: str,
                            scene_id: str = "") -> list:
-    """Issue #4041：跨仓复制/市场应用前剥离 user 档个人技能节点。
+    """Issue #4041：复制/市场应用/体验前剥离 user 档个人技能节点。
 
-    显式同仓保存允许 user 档（个人资产由全仓共享），但跨仓复制/应用会把
-    他人个人技能带入目标仓库——这里统一清 ``skill_id``/``skill``，原名写入
+    显式同仓保存允许 user 档（个人资产由全仓共享），但复制/应用/体验会把
+    个人技能带进目标场景——这里统一清 ``skill_id``/``skill``，原名写入
     ``skill_pending``，由目标仓库重新选择。判定仍走单一判官 ``evaluate``：
     读取其 ``actual_scope``（对 enabled=False 的节点强制探测，仍要剥离）。
+
+    fail-closed：判定或 DB 查询异常时无法证明节点不是 user 档，按个人技能处理
+    （同样剥离并告警），确保 DB 故障期间不会把他人 ``skill_id`` 带进目标仓。
     返回被剥离节点清单 ``[{node_id, skill, owner}]``（供回执展示）。
     """
     if not nodes:
@@ -3492,16 +3502,21 @@ def _strip_personal_skills(nodes: list, repo_key: str,
             continue
         _probe = dict(node)
         _probe["enabled"] = True
+        _label = node.get("id") or node.get("tag") or "-"
+        result = None
         try:
             result = evaluate(_probe, repo_key, "repo",
-                              scene_id=scene_id, cache=cache, on_error="allow")
-        except Exception as e:  # noqa: BLE001 - 判定失败不阻断复制，交由后续人工处理
-            log.warning(f"_strip_personal_skills: evaluate failed "
-                        f"(scene={scene_id or '-'} node={node.get('id') or node.get('tag') or '-'}): {e}")
+                              scene_id=scene_id, cache=cache, on_error="deny")
+        except Exception as e:  # noqa: BLE001 - 判定失败按 user 档 fail-closed 剥离
+            log.warning(f"_strip_personal_skills: evaluate failed, fail-closed as user "
+                        f"(scene={scene_id or '-'} node={_label}): {e}")
+        _db_error = result is None or result.get("source") == "db_error"
+        if not _db_error and (result.get("actual_scope") or "") != "user":
             continue
-        if (result.get("actual_scope") or "") != "user":
-            continue
-        _orig = node.get("skill") or result.get("skill") or ""
+        if _db_error:
+            log.warning(f"_strip_personal_skills: scope probe failed, strip node as "
+                        f"personal fail-closed (scene={scene_id or '-'} node={_label})")
+        _orig = node.get("skill") or (result or {}).get("skill") or ""
         _tag = (node.get("id") or node.get("tag") or "").strip()
         node["skill_pending"] = _orig
         node["skill"] = ""
@@ -3509,7 +3524,7 @@ def _strip_personal_skills(nodes: list, repo_key: str,
         if "skill_display_name" in node:
             node["skill_display_name"] = ""
         stripped.append({"node_id": _tag, "skill": _orig,
-                         "owner": result.get("owner_id") or ""})
+                         "owner": (result or {}).get("owner_id") or ""})
     return stripped
 
 

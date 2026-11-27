@@ -31,7 +31,7 @@
 请求体（CreateSceneRequest）：`{scene_id, name, description, scope: "repo"|"user", nodes: [SceneNodeInput], icon}`
 
 > Issue #4041：场景节点可为**显式** `skill_id` 绑定 `user` 档个人技能（`skill` 名按名引用仍拒绝）。
-> 个人技能随场景全仓共享，前端须提示风险；跨仓复制/市场应用会剥离为 `skill_pending`。
+> 个人技能随场景全仓共享，前端须提示风险；复制/市场应用/体验一律剥离为 `skill_pending`（同仓复制同口径）。
 
 | Query | `repo`（可选） |
 | 出参 | `{"ok": true, ...}` |
@@ -222,7 +222,7 @@
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 
 | Path | `{market_id}` |
-| 出参 | `{"ok": true, ...}` |
+| 出参 | `{"ok": true, ..., "cleared_skills": [{node_id, skill, owner}]}`（Issue #4041：模板中的 user 档个人技能被剥离为节点 `skill_pending`，列表回执被剥离节点） |
 | 返回 | 200 |
 
 ---
@@ -257,7 +257,7 @@
 > - **显式 `skill_id` 有效 + `scope=user`** → 放行（`resolvable=true`、`is_user_skill=true`、`skill_owner` 可见）。
 >   场景为全仓共享：其他成员触发也会执行该个人技能，技能停用/删除后派发会失败；长期共享请改用仓库级技能。
 > - **仅技能名** → 永不隐式回退 user 档；冲突仍 400 并返回 `rebind_candidates`（保存/`apply_scene`/派发门禁一致）。
-> - 跨仓复制与市场应用：user 档节点一律剥离为 `skill_pending`（保留原名），目标仓不携带他人 `skill_id`。
+> - 复制/市场应用/体验：user 档节点一律剥离为 `skill_pending`（保留原名），目标场景不携带他人 `skill_id`；同仓复制同样剥离（复制即剥离，非仅跨仓）。
 
 > Issue #568 两级解析：`tk_` 会话 token 未显式传 `repo` 且仓库作用域未命中该 scene_id 的场景行时，
 > 回落**会话绑定**二级解析（session token → `agent_tasks` → issue 绑定场景，与 a2a handoff
@@ -408,7 +408,7 @@
 | `tag` | string | 标签 |
 | `skill` | string | 技能名 |
 | `skill_id` | int | 权威技能标识（三档同名锁定档位）；0=仅名字（按名解析，永不回退 user 档） |
-| `skill_pending` | string | 跨仓复制/市场应用被剥离的个人技能原名（待目标仓重选） |
+| `skill_pending` | string | 复制/市场应用/体验被剥离的个人技能原名（待目标仓重选） |
 | `mode` | string | emit 等 |
 | `next` | string | 下游节点（done 表示结束） |
 | `handoff` | string | a2a/complete |

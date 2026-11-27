@@ -208,8 +208,11 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
              cache: dict | None = None) -> dict:
     """Judge whether a scene node may reference its skill under scene scope.
 
-    Returns ``{ok, skill, skill_id, actual_scope, expected_scope, reason,
-    source, owner_id, node_id, node_tag, rebind_candidates}``.
+    Returns ``{ok, skill, skill_id, actual_scope, skill_scope, owner,
+    is_user_skill, expected_scope, reason, source, owner_id, node_id,
+    node_tag, rebind_candidates}``.  ``skill_scope``/``owner``/
+    ``is_user_skill`` are the projection consumed by detail and scene
+    targets (Issue #4041).
 
     ``source`` records the decision provenance: ``empty`` / ``disabled`` /
     ``skill_id`` / ``name`` / ``unresolved`` / ``db_error`` /

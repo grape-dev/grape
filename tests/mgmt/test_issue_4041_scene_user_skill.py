@@ -169,6 +169,25 @@ class TestStripPersonalSkills:
             _rm_skill(s_repo)
             _rm_skill(s_off)
 
+    def test_db_error_strips_fail_closed(self, monkeypatch):
+        """DB 查询异常无法证明不是 user 档 → fail-closed 仍剥离，避免跨仓泄漏。"""
+        from src.domains.mgmt.routes import scenes as scenes_mod
+        s = f"usk4041_{_unique()}"
+        nodes = [{"id": "issue", "tag": "issue", "skill": s,
+                  "skill_id": 987654, "enabled": True}]
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("db down")
+
+        import src.domains.mgmt.user.db as user_db
+        monkeypatch.setattr(user_db, "get_skill_by_id", _boom)
+        monkeypatch.setattr(user_db, "get_skill_scope_info", _boom)
+        stripped = scenes_mod._strip_personal_skills(nodes, _repo_key(), "copy:test")
+        assert stripped == [{"node_id": "issue", "skill": s, "owner": ""}]
+        assert nodes[0]["skill_pending"] == s
+        assert nodes[0]["skill"] == ""
+        assert int(nodes[0]["skill_id"]) == 0
+
 
 class TestCopySceneStripsPersonalSkill:
     def test_copy_personal_skill_becomes_pending(self, monkeypatch):
@@ -205,3 +224,11 @@ class TestCopySceneStripsPersonalSkill:
         finally:
             _cleanup(repo, scene_id)
             _rm_skill(s)
+
+class TestExperienceReceipt:
+    def test_experience_returns_cleared_skills(self):
+        import inspect
+        from src.domains.mgmt.routes import scenes as scenes_mod
+        src = inspect.getsource(scenes_mod.experience_market_scene)
+        assert "_strip_personal_skills(" in src
+        assert '"cleared_skills": _stripped_personal' in src

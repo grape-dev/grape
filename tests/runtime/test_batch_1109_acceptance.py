@@ -49,7 +49,7 @@ def _rm_skill(sname):
 # ============================== #1564 ==============================
 @pytest.mark.skip(reason="被测对象随 Vue 迁移下线（本 PR 删除 src/api/static/js/pages/* 与 admin.js）：断言改写到 Vue 源为后续专项，不得以跳过冒充已覆盖")
 def test_1564_own_user_skill_allowed_in_repo_scope_only():
-    """repo 场景：本人 user 技能放行、他人 user 技能拦；市场口径 allow_own_user=False 全拦。"""
+    """repo 场景：#4041 起按名引用 user 技能一律拦（含本人），显式 skill_id 才放行。"""
     from src.api.routes.scenes import _collect_scene_skill_scope_violations
     repo = f"gitcode:t{_sfx()}/r-{_sfx()}"
     mine, other, shared = f"usk_{_sfx()}", f"usk_{_sfx()}", f"rsk_{_sfx()}"
@@ -64,10 +64,10 @@ def test_1564_own_user_skill_allowed_in_repo_scope_only():
     ]
     try:
         repo_v = _collect_scene_skill_scope_violations(
-            nodes, repo, username="alice", user_id="1", allow_own_user=True)
+            nodes, repo, username="alice", user_id="1")
         assert [v["node_id"] for v in repo_v] == ["n2"], repo_v
         market_v = _collect_scene_skill_scope_violations(
-            nodes, repo, username="alice", user_id="1", allow_own_user=False)
+            nodes, repo, username="alice", user_id="1")
         assert sorted(v["node_id"] for v in market_v) == ["n1", "n2"], market_v
         assert market_v[0]["expected_scope"] == "repo"
         assert market_v[0]["actual_scope"] == "user"

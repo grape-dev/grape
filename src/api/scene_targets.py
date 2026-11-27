@@ -71,21 +71,29 @@ def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
     from src.api.scene_skill_scope import evaluate
     result = evaluate(node, repo_key, "repo", scene_id=scene_id,
                       cache=cache)
-    _scope = result.get("actual_scope") or ""
-    _owner = result.get("owner_id") or ""
+    # Issue #4041：直接消费判官新增投影，避免在此重复由 actual_scope 推导。
+    _scope = result.get("skill_scope")
+    if _scope is None:
+        _scope = result.get("actual_scope") or ""
+    _owner = result.get("owner")
+    if _owner is None:
+        _owner = result.get("owner_id") or ""
+    _is_user = result.get("is_user_skill")
+    if _is_user is None:
+        _is_user = _scope == "user"
     return {
         "resolvable": bool(result["ok"]),
         # Issue #4041：节点级投影（detail 顶层），供前端「个人技能·所有者」徽标直接消费。
         "skill_scope": _scope,
         "skill_owner": _owner,
-        "is_user_skill": _scope == "user",
+        "is_user_skill": _is_user,
         "scope_check": {
             "ok": bool(result["ok"]),
             "skill": result.get("skill") or "",
             "actual_scope": _scope,
             "skill_scope": _scope,
             "owner": _owner,
-            "is_user_skill": _scope == "user",
+            "is_user_skill": _is_user,
             "expected_scope": result.get("expected_scope") or "repo",
             "reason": result.get("reason") or "",
         },

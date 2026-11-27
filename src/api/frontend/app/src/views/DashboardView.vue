@@ -838,6 +838,9 @@
                 <div style="display: flex; align-items: center; gap: 8px">
                   <span class="scn-row-name">{{ s.display_name || s.name }}</span>
                   <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
+                  <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
+                    sceneUserSkillBadge(s)
+                  }}</span>
                 </div>
                 <div class="dbv-scene-descrow">
                   <span class="scn-row-desc" :title="s.description">{{
@@ -2599,6 +2602,19 @@ function engineModalHealthChip(e) {
 function sceneChain(s) {
   const pipeline = scenePipelines.value[s.id] || {}
   return pipeline.nodes || []
+}
+// Issue #4041：场景中心列表卡「个人技能·所有者」徽标（与节点/详情卡同口径）
+function sceneUserSkillBadge(s) {
+  const nodes = sceneChain(s)
+  const owners = []
+  nodes.forEach(function (n) {
+    if (n && n.is_user_skill) {
+      const o = n.skill_owner || '-'
+      if (owners.indexOf(o) < 0) owners.push(o)
+    }
+  })
+  if (!owners.length) return ''
+  return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 }
 function chainTagLabel(n) {
   const tag = n.tag || n.id || ''
