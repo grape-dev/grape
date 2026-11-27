@@ -35,7 +35,7 @@
 | `event_seq` | int | 否：失败事件 seq（服务端现查任务上下文落库） |
 | `feedback_kind` | string | 否：Agent 元类别（cli_ux / skill_quality / token_waste / other） |
 | `client_channel` | string | 否：反馈渠道（`dsh` / `aishell`）；非法值置空不报错 |
-| `plugin_version` | string | 否：插件版本（≤64 字符，超长截断）；空时回退 `client_version`；字面量 `unknown` 归一为空串（避让哨兵桶） |
+| `plugin_version` | string | 否：插件版本（≤64 字符，超长截断）；空时回退 `client_version`；字面量 `unknown`/`other` 归一为空串（避让哨兵/聚合桶），`\r`/`\n` 替换为空格 |
 | `client_os` | string | 否：系统（`windows` / `macos` / `linux`；兼容 `win32`→`windows`、`darwin`→`macos`） |
 | `client_version` | string | 否：旧字段别名，仅在 `plugin_version` 为空时生效 |
 
@@ -43,8 +43,9 @@
 - 仅 `source='user'` 写入；Agent（`tk_`）提交三列恒空串；
 - 枚举白名单外的值**置空并记 warn**，请求仍返回 **200**（老包/灰度包不因枚举漂移提交失败）；
 - 存量反馈不回溯，三列为空串（管理端归入「未知」桶，可筛 `unknown`）；
-- `plugin_version` 的字面量 `unknown` 也归一为空串：`unknown` 是管理端的未知桶哨兵，
-  两者同值会撞桶（后写覆盖先写、`plugin_version=unknown` 筛不到字面量那条）。
+- `plugin_version` 的字面量 `unknown`/`other` 也归一为空串：前者是管理端未知桶哨兵、
+  后者是 Top-N 余量聚合桶，同值会撞桶（后写覆盖先写、筛选筛不到字面量那条）。
+- `plugin_version` 的 `\r`/`\n` 等控制字符替换为空格，避免客户端伪造服务端日志行。
 
 Agent（`tk_`）提交说明：
 - 服务端从 token **权威解析**仓库/任务/agent/技能，忽略 body 的 `repo_key`/`event_seq`；
@@ -104,8 +105,8 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 客户端上下文三过滤口径（Issue #4588）：
 - `channel`：`dsh` / `aishell`，另支持 `unknown` 哨兵（= 空串桶）；白名单外的筛选值按字面匹配（无命中即空列表）。
 - `os`：`windows` / `macos` / `linux`，兼容别名 `win32`→`windows`、`darwin`→`macos`，另支持 `unknown` 哨兵。
-- `plugin_version`：精确匹配；`unknown` 哨兵 = 空串桶。写入侧把字面量 `unknown` 也归一为空串，
-  避免与哨兵桶撞桶（`plugin_version=unknown` 永远只指向「未知」桶）。
+- `plugin_version`：精确匹配；`unknown` 哨兵 = 空串桶。写入侧把字面量 `unknown`/`other` 也归一为空串，
+  避免与哨兵桶/聚合桶撞桶（`plugin_version=unknown` 永远只指向「未知」桶）。
 - 三过滤可任意组合（含与 `status`/`source` 组合），全部参数化，无拼接注入面。
 
 `stats` 的客户端上下文三分组口径（Issue #4588）：
