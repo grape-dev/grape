@@ -2905,6 +2905,19 @@ def describe_git_write_mode(status: dict) -> tuple:
     return "warning", f"git worktree is read-only ({reason or '-'}), read-only mode marked"
 
 
+# 交付对齐结论/只读降级形态的收口常量（Issue #4842 J4）：原先这些字符串散落在
+# `_readonly_degrade` / `_align_inspector_delivery` / `_build_qa_delivery_env` 与日志里。
+DELIVERY_HEAD_CHECK_VERIFIED = "verified"
+DELIVERY_HEAD_CHECK_DEGRADED_READONLY = "degraded_readonly"
+DELIVERY_ALT_OBJECT_PRESENT = "object_present_checkout_blocked"
+DELIVERY_ALT_OBJECT_MISSING = "object_missing_api_ref"
+DELIVERY_REASON_READONLY_UNREFRESHABLE = "readonly_unrefreshable"
+
+# 只读降级替代读取方式接入任务上下文的 env 键（Issue #4842 R2）。
+DELIVERY_ALTERNATIVE_KIND_ENV = "GRAPE_DELIVERY_ALTERNATIVE_KIND"
+DELIVERY_HEAD_CHECK_ENV = "GRAPE_DELIVERY_HEAD_CHECK"
+
+
 def _readonly_degrade(base: str, sha: str, *, ref: str = "", old_sha: str = "",
                       new_sha: str = "", token: str = "") -> dict:
     """只读 gitdir 无法刷新检出时的显式降级记录（Issue #4842 R2/J1）。
@@ -2919,13 +2932,14 @@ def _readonly_degrade(base: str, sha: str, *, ref: str = "", old_sha: str = "",
     """
     if _delivery_commit_present(base, sha, token=token):
         alternative = f"git show {sha}:<path>（repogit.read_file_at_sha）"
-        alt_kind = "object_present_checkout_blocked"
+        alt_kind = DELIVERY_ALT_OBJECT_PRESENT
     else:
         alternative = f"VCS API ref={sha} 读取文件（repogit.read_file_at_ref_via_api）"
-        alt_kind = "object_missing_api_ref"
+        alt_kind = DELIVERY_ALT_OBJECT_MISSING
     deg = _delivery_info(sha=sha, aligned=False, old_sha=old_sha,
-                         new_sha=new_sha, reason="readonly_unrefreshable", ref=ref)
-    deg["head_check"] = "degraded_readonly"
+                         new_sha=new_sha, reason=DELIVERY_REASON_READONLY_UNREFRESHABLE,
+                         ref=ref)
+    deg["head_check"] = DELIVERY_HEAD_CHECK_DEGRADED_READONLY
     deg["alternative"] = alternative
     deg["alternative_kind"] = alt_kind
     return deg
@@ -3055,7 +3069,7 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
         old_sha=align.get("old_sha") or "", new_sha=new_sha,
         reason=(align.get("reason") or head_check.get("reason") or ""), ref=_ref)
     if aligned:
-        _info["head_check"] = "verified"
+        _info["head_check"] = DELIVERY_HEAD_CHECK_VERIFIED
     _record_delivery_info(delivery_info, _info)
     log.info(f"repogit delivery head check issue={issue_num} pr=#{pr_number or '-'} "
              f"expected={sha[:12]} head={new_sha[:12] or '-'} "
@@ -4959,9 +4973,26 @@ def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "") -> dict:
         from src.domains.runtime.vcs.api_client import create_client
         client = create_client(repo_key, token)
         pr = client.get_pr(n)
-        if not isinstance(pr, dict) or pr.get("error"):
-            out["reason"] = (
-                str(pr.get("error"))[:200] if isinstance(pr, dict) else "pr_query_failed")
+        if not isinstance(pr, dict):
+            out["reason"] = "pr_query_failed: unexpected response"
+            return out
+        if pr.get("error"):
+            # Issue #4842 J7：`get_pr` 对 5xx/网络异常**不抛异常**，而是返回
+            # {"error": "HTTP 503"/"timed out", "status_code":..., "error_code":...}。
+            # 只有抖动类（network_error / upstream_error / >=500）才归为可重试降级；
+            # 404/鉴权失败等属于真实语义结果，保留显式失败（不误降级成旧树复跑）。
+            err = str(pr.get("error"))[:200]
+            _code = str(pr.get("error_code") or "")
+            try:
+                _status = int(pr.get("status_code") or 0)
+            except (TypeError, ValueError):
+                _status = 0
+            if _code in ("network_error", "upstream_error") or _status >= 500:
+                out["reason"] = f"pr_query_failed: {err}"
+            else:
+                out["reason"] = (
+                    f"pr_query_rejected: {err} "
+                    f"(error_code={_code or '-'}, status={_status or '-'})")
             return out
         head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
         sha = str(head.get("sha") or pr.get("sha") or "").strip()
@@ -5337,7 +5368,14 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
       ``check_delivery_alignment`` 兜底（QA PR #2283 Required）；
     - ``GRAPE_DELIVERY_WORKSPACE``：产出方（coding）工作区路径。
 
-    幂等：以自身产出（同源 ``delivery_info``）再装配一次，四键不变。
+    Issue #4842 R2/J5：只读降级时**额外**带出
+    ``GRAPE_DELIVERY_ALTERNATIVE_KIND``（``object_present_checkout_blocked`` /
+    ``object_missing_api_ref``）与 ``GRAPE_DELIVERY_HEAD_CHECK``
+    （``degraded_readonly``），让任务上下文/消费侧能按形态选择替代读取方式
+    （对象缺失时 `git show` 必然失败，必须走 VCS contents API ``ref=<sha>``）。
+    这两个键只在降级信息里出现，正常对齐仍严格是四键，不改变既有四键契约。
+
+    幂等：以自身产出（同源 ``delivery_info``）再装配一次，键值不变。
     降级留痕按 ``no_delivery_sha``（sha 未解析）/ ``delivery_unaligned``（解析到但未对齐）
     分 code 记录，事后可区分「无交付」与「有交付但没对上」。
 
@@ -5375,6 +5413,14 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
         "GRAPE_DELIVERY_WORKSPACE": ((base.get("GRAPE_DELIVERY_WORKSPACE") or "").strip()
                                      or qa_delivery_producer_workspace(wt_dir)),
     }
+    # Issue #4842 R2：只读降级替代形态必须进任务上下文，否则 prompt 只能给必然失败的
+    # `git show`。只在降级（alternative_kind 存在）时附带，正常对齐仍保持四键。
+    _alt_kind = (info.get("alternative_kind") or "").strip()
+    if _alt_kind:
+        out[DELIVERY_ALTERNATIVE_KIND_ENV] = _alt_kind
+        _head_check = (info.get("head_check") or "").strip()
+        if _head_check:
+            out[DELIVERY_HEAD_CHECK_ENV] = _head_check
     if not _sha:
         _code = DELIVERY_DEGRADED_UNALIGNED if _resolved_sha else DELIVERY_DEGRADED_NO_SHA
         record_qa_delivery_degraded(

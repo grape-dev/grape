@@ -743,6 +743,37 @@ def _pr_number_from_event(evt):
         if v:
             return v
 
+def _review_head_sha_from_payload(payload) -> str:
+    """被审 PR head sha 解析（Issue #4842 J2；kernel 禁止 import domains，故与
+    ``event_pipeline.resolve_pr_head_sha`` 同口径在此实现纯函数）。
+
+    兼容 ``pull_request.head.sha`` / ``pull_request.sha`` /
+    ``merge_request.sha`` / ``object_attributes.last_commit.id|.sha`` /
+    ``object_attributes.sha`` / ``commits[-1].id|.sha``（GitLab update 事件）。
+    取不到返回空串。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    pr_obj = payload.get("pull_request") or payload.get("merge_request") or {}
+    if not isinstance(pr_obj, dict):
+        pr_obj = {}
+    obj = payload.get("object_attributes") or {}
+    if not isinstance(obj, dict):
+        obj = {}
+    head = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
+    last_commit = obj.get("last_commit") if isinstance(obj.get("last_commit"), dict) else {}
+    sha = (head.get("sha") or pr_obj.get("sha")
+           or last_commit.get("id") or last_commit.get("sha")
+           or obj.get("sha") or "")
+    if not sha:
+        commits = payload.get("commits") or []
+        if isinstance(commits, list) and commits:
+            _last = commits[-1]
+            if isinstance(_last, dict):
+                sha = _last.get("id") or _last.get("sha") or ""
+    return str(sha or "").strip()
+
+
 def _build_output_contract(repo_key: str = "") -> str:
     """处理记录输出要求 + 行为约束（所有 DevOps agent 共用，见 agent-runtime-event-full-design.md §8）。
 
@@ -1148,9 +1179,7 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
     _review_pr = _pr_number_from_event(evt)
     if _review_pr and agent_type in ("qa", "sre"):
         _payload_r = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
-        _pr_obj_r = _payload_r.get("pull_request") or _payload_r.get("merge_request") or {}
-        _head_r = _pr_obj_r.get("head") if isinstance(_pr_obj_r, dict) else {}
-        _head_sha_r = str((_head_r or {}).get("sha") or _pr_obj_r.get("sha") or "").strip()
+        _head_sha_r = _review_head_sha_from_payload(_payload_r)
         parts.append("\n## 被审 PR head（一致性锚点）\n")
         parts.append(f"本任务复核 PR #{_review_pr}：被审 head sha="
                      f"{_head_sha_r or '以 `grape git-repo pulls get` 返回的 head.sha 为准'}。\n")
@@ -1159,8 +1188,17 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref；"
                      "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
                      "不得静默沿用旧树；\n")
-        parts.append("- 只读 gitdir 无法刷新检出时，用 `git show <head sha>:<path>`"
-                     "（repogit.read_file_at_sha）按 head sha 取文件，并在结论中注明降级。\n")
+        # Issue #4842 R2：只读降级时替代读取方式必须按形态分支——对象缺失时
+        # `git show` 必然取不到，必须走 VCS contents API ref=<sha>。
+        parts.append("- 只读 gitdir 无法刷新检出时，先读 env `GRAPE_DELIVERY_ALTERNATIVE_KIND`"
+                     "（降级结论另见 `GRAPE_DELIVERY_HEAD_CHECK`）并按形态选择替代读取：\n")
+        parts.append("  - `object_present_checkout_blocked`（对象已在本地、仅检出被阻断）→ "
+                     "`git show <head sha>:<path>`（repogit.read_file_at_sha）；\n")
+        parts.append("  - `object_missing_api_ref`（对象不在本地）→ "
+                     "`grape git-repo contents --ref <head sha> --path <path>` 或 "
+                     "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
+                     "不要用必然失败的 `git show`；\n")
+        parts.append("  - 任一形态都应在结论中注明只读降级。\n")
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署）
     _linked_repos_env = evt.get("_env_extra", {}).get("GRAPE_LINKED_REPOS", "") or os.environ.get("GRAPE_LINKED_REPOS", "")
     if _linked_repos_env and agent_type in ("qa", "sre"):

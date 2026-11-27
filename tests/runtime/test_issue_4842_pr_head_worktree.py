@@ -317,3 +317,142 @@ def test_linked_repo_worktrees_disable_strict_delivery(monkeypatch):
     assert wts and wts[0]["worktree_dir"] == "wt-gitcode:owner/linked"
     assert seen.get("strict_delivery") is False
     assert seen.get("pr_number") == "2459"
+
+
+# ---------------------------------------------------------------- 复审 R2/J7/J2
+
+
+def test_resolve_pr_head_from_api_classifies_error_dict_by_kind(monkeypatch):
+    """J7：get_pr 不抛异常而是返回 error dict，按 error_code/status_code 判抖动。"""
+    from src.domains.runtime.vcs import api_client
+
+    class _Client:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def get_pr(self, n):
+            return self._payload
+
+    for payload in (
+        {"error": "HTTP 503", "status_code": 503, "error_code": "upstream_error"},
+        {"error": "timed out", "error_code": "network_error"},
+    ):
+        monkeypatch.setattr(api_client, "create_client",
+                            lambda repo_key, token="", _p=payload: _Client(_p))
+        r = repogit.resolve_pr_head_from_api(RK, "11769", token="t")
+        assert r["sha"] == ""
+        assert r["reason"].startswith("pr_query_failed"), r
+
+    # 404 / 鉴权失败是真实语义结果，不作抖动降级
+    monkeypatch.setattr(api_client, "create_client", lambda repo_key, token="": _Client(
+        {"error": "HTTP 404", "status_code": 404, "error_code": "not_found"}))
+    r = repogit.resolve_pr_head_from_api(RK, "11769", token="t")
+    assert r["reason"].startswith("pr_query_rejected"), r
+
+
+def test_real_error_dict_jitter_degrades_not_hard_fails(src_repo, monkeypatch):
+    """J7：真实 error dict（HTTP 503）不得把 QA 任务硬失败（对照 monkeypatch reason 的用例）。"""
+    from src.domains.runtime.vcs import api_client
+
+    init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
+    wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
+    base = repogit.repo_base_dir(RK)
+
+    class _Client:
+        def get_pr(self, n):
+            return {"error": "HTTP 503", "status_code": 503, "error_code": "upstream_error"}
+
+    monkeypatch.setattr(api_client, "create_client", lambda repo_key, token="": _Client())
+    res = repogit._align_inspector_delivery(
+        wt, base, ISSUE, "", delivery_info={}, token="", pr_number="11769",
+        repo_key=RK)
+    assert res.get("reason") in ("no_delivery_sha", "")
+    assert _head(wt) == init_sha
+
+
+def test_breakdown_error_dict_still_fails_closed(src_repo, monkeypatch):
+    """J7：404（非抖动）仍按 delivery_head_unresolved 显式失败。"""
+    from src.domains.runtime.vcs import api_client
+
+    init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
+    wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
+    base = repogit.repo_base_dir(RK)
+
+    class _Client:
+        def get_pr(self, n):
+            return {"error": "HTTP 404", "status_code": 404, "error_code": "not_found"}
+
+    monkeypatch.setattr(api_client, "create_client", lambda repo_key, token="": _Client())
+    with pytest.raises(repogit.WorkspaceBaselineError) as ei:
+        repogit._align_inspector_delivery(
+            wt, base, ISSUE, "", delivery_info={}, token="", pr_number="11769",
+            repo_key=RK)
+    assert ei.value.reason == "delivery_head_unresolved"
+
+
+def test_degraded_alternative_kind_reaches_delivery_env(monkeypatch):
+    """R2：只读降级形态必须进任务 env（否则 prompt 只能永给 git show）。"""
+    monkeypatch.setattr(repogit, "_persist_delivery_degraded_diag",
+                        lambda *a, **k: None, raising=True)
+    info = {
+        "sha": "a" * 40, "aligned": False,
+        "reason": repogit.DELIVERY_REASON_READONLY_UNREFRESHABLE,
+        "alternative_kind": repogit.DELIVERY_ALT_OBJECT_MISSING,
+        "head_check": repogit.DELIVERY_HEAD_CHECK_DEGRADED_READONLY,
+    }
+    out = repogit._build_qa_delivery_env({}, RK, ISSUE, "/tmp/grape-ws/qa", delivery_info=info)
+    assert out["GRAPE_DELIVERY_SHA"] == ""
+    assert out["GRAPE_DELIVERY_ALTERNATIVE_KIND"] == "object_missing_api_ref"
+    assert out["GRAPE_DELIVERY_HEAD_CHECK"] == "degraded_readonly"
+    assert set(repogit.QA_DELIVERY_ENV_KEYS).issubset(out)
+
+    # 正常对齐仍是严格四键，不因携带可选键破坏既有契约
+    aligned = repogit._build_qa_delivery_env(
+        {}, RK, ISSUE, "/tmp/grape-ws/qa",
+        delivery_info={"sha": "b" * 40, "aligned": True, "reason": "aligned",
+                       "head_check": repogit.DELIVERY_HEAD_CHECK_VERIFIED})
+    assert set(aligned) == set(repogit.QA_DELIVERY_ENV_KEYS)
+
+
+def test_prompt_readonly_guidance_branches_on_alternative_kind():
+    """R2：prompt 只读指引按形态分支，对象缺失时指向 contents --ref 而非 git show。"""
+    from src.kernel.prompt_builder import build_devops_agent_prompt
+
+    evt = {
+        "type": "pull_request_opened",
+        "repository": "owner/repo",
+        "source": "gitcode",
+        "repo_key": RK,
+        "issue_id": f"#{ISSUE}",
+        "payload": {"pull_request": {"number": 11769, "title": "t", "body": "b",
+                                     "head": {"sha": "a" * 40, "ref": "feat/x"}}},
+    }
+    prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
+    assert "object_missing_api_ref" in prompt
+    assert "object_present_checkout_blocked" in prompt
+    assert "grape git-repo contents --ref" in prompt
+    assert "read_file_at_ref_via_api" in prompt
+    assert "GRAPE_DELIVERY_ALTERNATIVE_KIND" in prompt
+
+
+def test_prompt_review_head_falls_back_to_gitlab_last_commit():
+    """J2：prompt 解析对齐 event_pipeline——GitLab last_commit / commits[-1] 兜底。"""
+    from src.kernel.prompt_builder import build_devops_agent_prompt
+
+    sha = "c" * 40
+    for payload in (
+        {"object_attributes": {"last_commit": {"id": sha}}},
+        {"commits": [{"id": "d" * 40}, {"id": sha}]},
+    ):
+        evt = {
+            "type": "merge_request_update",
+            "repository": "owner/repo",
+            "source": "gitlab",
+            "repo_key": "gitlab:owner/repo",
+            "issue_id": f"#{ISSUE}",
+            "payload": dict(payload, merge_request={"iid": 11769},
+                            object_attributes=dict(
+                                payload.get("object_attributes") or {}, iid=11769)),
+        }
+        prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
+        assert sha in prompt
