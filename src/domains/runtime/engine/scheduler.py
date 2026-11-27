@@ -2917,10 +2917,12 @@ def _sweep_pending_self_report_timeouts() -> int:
                 log.warning(f"sweeper: converge self-reported task {_rtid} failed: {_re}")
         rows = [r for r in rows
                 if r[0] not in set(_ended) and r[0] not in set(_self_reported_only)]
+        # Issue #3635 第四轮复审（Low）：已自动重派过、仍无会话的任务即便挂满完整自报
+        # 窗口，归因也应输出 NO_SESSION/已自动重派（可操作），而非笼统自报超时。
         _reasons = {
-            _r[0]: (_reason if (_r[4] or _r[0] in _full_window_expired) else (
-                _reason_no_session_after_redispatch if _r[0] in _second_strike
-                else _reason_no_session))
+            _r[0]: (_reason_no_session_after_redispatch if _r[0] in _second_strike
+                    else (_reason if (_r[4] or _r[0] in _full_window_expired)
+                          else _reason_no_session))
             for _r in rows
         }
         for tid, evt_seq, _rt_id, _ps, _hs in rows:

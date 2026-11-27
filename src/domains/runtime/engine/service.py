@@ -3013,7 +3013,9 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     _rt_db.commit()
                     return None
             c.execute(
-                "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=? WHERE id=? AND status='queued'",
+                "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=?"
+                + (", serial_wait_since=NULL" if "serial_wait_since" in _table_columns("agent_tasks") else "")
+                + " WHERE id=? AND status='queued'",
                 (runtime_id, datetime.now(timezone.utc).isoformat(), task_id))
             claimed = c.rowcount > 0
             if claimed:
@@ -3887,7 +3889,9 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             # 是因为 worker 侧 task_start 回调丢失/批量消息延迟，靠 auto-fix 兜底才转 running。
             # 认领即 running 语义更准确，防 UI 卡 dispatched 窗口）
             c.execute(
-                "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=? WHERE id=? AND status='queued'",
+                "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=?"
+                + (", serial_wait_since=NULL" if "serial_wait_since" in _table_columns("agent_tasks") else "")
+                + " WHERE id=? AND status='queued'",
                 (runtime_id, datetime.now(timezone.utc).isoformat(), task_id)
             )
             claimed = c.rowcount > 0
@@ -5190,8 +5194,13 @@ def requeue_task(task_id):
             log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
                      f"(guard={TASK_ACTIVITY_GUARD_SECONDS}s)")
             return False
-        c.execute("UPDATE agent_tasks SET status='queued', started_at=NULL WHERE id=? AND status IN ('dispatched','running')",
-                  (task_id,))
+        # Issue #3635 第四轮复审：回炉即刷新 900s 硬窗口计时基线（进入 queued 的专用基线，
+        # 不改写 created_at 的 FIFO/年龄语义）；旧库缺列时跳过，回退旧 created_at 口径。
+        _sws_refresh = (", serial_wait_since=?"
+                        if "serial_wait_since" in _table_columns("agent_tasks") else "")
+        c.execute("UPDATE agent_tasks SET status='queued', started_at=NULL" + _sws_refresh +
+                  " WHERE id=? AND status IN ('dispatched','running')",
+                  ((datetime.now(timezone.utc).isoformat(),) if _sws_refresh else ()) + (task_id,))
         ret = c.rowcount > 0
         if ret and row and row[0]:
             release_busy_slot(row[0], cursor=c)
@@ -8012,9 +8021,13 @@ def batch_recover_stale_tasks(timeout_seconds: int = 300) -> dict:
             for row in stale:
                 task_id, rid, seq = row[0], row[1], row[2]
                 # Requeue: set back to queued, clear runtime assignment
+                # Issue #3635 第四轮复审：回收回炉同样刷新 queued 计时基线（缺列旧库跳过）
+                _sws_refresh = (", serial_wait_since=?"
+                                if "serial_wait_since" in _table_columns("agent_tasks") else "")
                 c.execute(
-                    "UPDATE agent_tasks SET status='queued', started_at=NULL WHERE id=? AND status='dispatched'",
-                    (task_id,)
+                    "UPDATE agent_tasks SET status='queued', started_at=NULL" + _sws_refresh +
+                    " WHERE id=? AND status='dispatched'",
+                    ((datetime.now(timezone.utc).isoformat(),) if _sws_refresh else ()) + (task_id,)
                 )
                 if c.rowcount > 0:
                     # Decrement busy_slots（统一收口 release_busy_slot）
@@ -8100,9 +8113,10 @@ def reap_stale_runtimes() -> dict:
                 # 回收该 runtime 上的 dispatched 任务 → queued（从未开始，零双跑风险，100s）
                 # runtime_id 置 0（NOT NULL 列不能置 NULL；0 = 无主池任务，可被任意引擎 claim）
                 c.execute(
-                    "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, attempts=attempts+1 "
-                    "WHERE runtime_id=? AND status='dispatched'",
-                    (rid,)
+                    "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, attempts=attempts+1"
+                    + (", serial_wait_since=?" if "serial_wait_since" in _table_columns("agent_tasks") else "")
+                    + " WHERE runtime_id=? AND status='dispatched'",
+                    ((datetime.now(timezone.utc).isoformat(),) if "serial_wait_since" in _table_columns("agent_tasks") else ()) + (rid,)
                 )
                 recovered = c.rowcount
                 # 回收 running 任务 → queued（可能还在假死 worker 本地执行，阈值对齐 worker
@@ -8146,10 +8160,13 @@ def reap_stale_runtimes() -> dict:
                     except Exception as _ae:
                         log.warning(f"reap_stale_runtimes: activity guard failed for "
                                     f"task {_task_id}: {_ae}")
+                    # Issue #3635 第四轮复审：回收回炉刷新 queued 计时基线（缺列旧库跳过）
                     c.execute(
                         "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0,"
-                        " attempts=attempts+1 WHERE id=? AND status='running'",
-                        (_task_id,)
+                        " attempts=attempts+1"
+                        + (", serial_wait_since=?" if "serial_wait_since" in _table_columns("agent_tasks") else "")
+                        + " WHERE id=? AND status='running'",
+                        ((datetime.now(timezone.utc).isoformat(),) if "serial_wait_since" in _table_columns("agent_tasks") else ()) + (_task_id,)
                     )
                     # PR #722 审查：rowcount 必须在每次 UPDATE 后立即累计（放循环外只会
                     # 计入最后一条，且循环零次时残留 SELECT 的 -1，导致 recovered 为负）
