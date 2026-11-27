@@ -1366,10 +1366,10 @@ const pageNums = computed(() => {
 const statusOpts = computed(() => [
   { k: 'pending', lbl: STATUS_LABELS.value.pending },
   { k: 'in_progress', lbl: STATUS_LABELS.value.in_progress },
+  { k: 'failed', lbl: STATUS_LABELS.value.failed },
   { k: 'pending_review', lbl: STATUS_LABELS.value.pending_review },
   { k: 'done', lbl: STATUS_LABELS.value.done },
   { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled },
-  { k: 'failed', lbl: STATUS_LABELS.value.failed },
 ])
 const assignees = computed(() =>
   [...new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))].sort()
@@ -1445,6 +1445,7 @@ function switchViewMode(mode) {
 const boardCols = computed(() => [
   { k: 'pending', lbl: STATUS_LABELS.value.pending, color: STATUS_COLORS.pending },
   { k: 'in_progress', lbl: STATUS_LABELS.value.in_progress, color: STATUS_COLORS.in_progress },
+  { k: 'failed', lbl: STATUS_LABELS.value.failed, color: STATUS_COLORS.failed },
   {
     k: 'awaiting_input',
     lbl: STATUS_LABELS.value.awaiting_input,
@@ -1455,7 +1456,6 @@ const boardCols = computed(() => [
     lbl: STATUS_LABELS.value.pending_review,
     color: STATUS_COLORS.pending_review,
   },
-  { k: 'failed', lbl: STATUS_LABELS.value.failed, color: STATUS_COLORS.failed },
   { k: 'done', lbl: STATUS_LABELS.value.done, color: STATUS_COLORS.done },
   { k: 'cancelled', lbl: STATUS_LABELS.value.cancelled, color: STATUS_COLORS.cancelled },
 ])
