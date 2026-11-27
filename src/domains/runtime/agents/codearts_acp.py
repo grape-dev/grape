@@ -294,6 +294,21 @@ class CodeArtsACPBackend:
         env.setdefault("OPENCODE_CONFIG", _MODEL_CONFIG_PATH)
         env.setdefault("KERNEL_CONFIG_DIR",
                        os.path.dirname(_MODEL_CONFIG_PATH))
+        # quirk 6：防公网 opencode 库 schema-drift 撞库（2026-11-27 wrapper 退役实测）。
+        # 内部版 CLI 默认把 opencode.db 开在 ~/.local/share/opencode/——若该目录
+        # 已被公网 26.x 版本建过库（两版本表结构互不认），启动即
+        # 'CREATE TABLE workspace ... already exists' 秒炸。公网版卸载不会清它的
+        # 数据目录，所以"曾经装过公网版"的机器永远踩。判据 = 默认库文件存在且
+        # 本机隔离目录（华为 runtime 包布局 cli-data/）也有库 → 注入隔离
+        # KERNEL_DATA_DIR；其余机器（纯净/沙箱）走默认宿主路径零变化。
+        # 显式 env 优先（setdefault 语义），运维可强制覆盖。
+        if "KERNEL_DATA_DIR" not in env:
+            _default_db = os.path.expanduser(
+                "~/.local/share/opencode/opencode.db")
+            _pkg_cli_data = os.path.expanduser(
+                "~/runtime/codearts/cli-data")
+            if os.path.exists(_default_db) and os.path.isdir(_pkg_cli_data):
+                env["KERNEL_DATA_DIR"] = _pkg_cli_data
         # quirk 4：CLI 定位不依赖 PATH——内部版 runtime 包的标准安装位
         # （~/runtime/codearts/installers/bin/，沙箱外华为包默认解包形态）
         # 与华为包通用安装位（~/.codeartsdoer/installers/）作为 find_cli 的

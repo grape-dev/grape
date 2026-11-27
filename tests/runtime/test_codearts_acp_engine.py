@@ -647,3 +647,42 @@ class TestGetEnvProviderChain:
         env = CodeArtsACPBackend().get_env()
         assert env["OPENCODE_CONFIG"] == "/custom/config.json"
         assert env["KERNEL_CONFIG_DIR"] == "/custom"
+
+
+class TestGetEnvSchemaDriftGuard:
+    """Issue #471-C2(ACP) quirk 6：公网 opencode 库存在时注入隔离 KERNEL_DATA_DIR。
+
+    2026-11-27 实测：内部版默认开 ~/.local/share/opencode/opencode.db，若公网
+    26.x 建过库即 'CREATE TABLE workspace already exists' 秒炸；公网版卸载不清
+    数据目录，判据=两库并存才隔离，纯净机器零变化。
+    """
+
+    def test_drift_db_present_redirects(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("KERNEL_DATA_DIR", raising=False)
+        import src.domains.runtime.agents.codearts_acp as mod
+        _paths = {
+            "default_db": str(tmp_path / "opencode/opencode.db"),
+            "pkg_cli_data": str(tmp_path / "runtime/codearts/cli-data"),
+        }
+        monkeypatch.setattr(mod.os.path, "expanduser",
+                            lambda p: _paths["default_db"]
+                            if p.startswith("~/.local")
+                            else _paths["pkg_cli_data"] if p.startswith("~/")
+                            else p)
+        monkeypatch.setattr(mod.os.path, "exists",
+                            lambda p: p == _paths["default_db"])
+        monkeypatch.setattr(mod.os.path, "isdir",
+                            lambda p: p == _paths["pkg_cli_data"])
+        env = CodeArtsACPBackend().get_env()
+        assert env["KERNEL_DATA_DIR"] == _paths["pkg_cli_data"]
+
+    def test_clean_machine_no_redirect(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("KERNEL_DATA_DIR", raising=False)
+        monkeypatch.setattr(os.path, "exists", lambda p: False)
+        env = CodeArtsACPBackend().get_env()
+        assert "KERNEL_DATA_DIR" not in env
+
+    def test_explicit_env_wins(self, monkeypatch):
+        monkeypatch.setenv("KERNEL_DATA_DIR", "/explicit")
+        env = CodeArtsACPBackend().get_env()
+        assert env["KERNEL_DATA_DIR"] == "/explicit"
