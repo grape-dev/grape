@@ -136,6 +136,10 @@ MANIFEST = [
     "scripts/install-codegraph.sh",
 ]
 
+#: 默认清单快照（Issue #4887）：``build_package`` 只在仍是这份默认清单时校验
+#: 运行期导入覆盖；调用方/测试临时替换 ``MANIFEST`` 为最小清单时不误伤。
+_DEFAULT_MANIFEST = MANIFEST
+
 _build_lock = threading.Lock()
 
 
@@ -1047,11 +1051,17 @@ def assert_worker_import_coverage(manifest=None) -> None:
             + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
 
 
-def build_package() -> str:
-    """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。"""
+def build_package(*, validate_manifest: bool = True) -> str:
+    """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。
+
+    ``validate_manifest``：Issue #4887 打包期导入冒烟是否启用。仅对默认
+    ``MANIFEST`` 生效——调用方/测试临时替换为最小清单（如仅 ``pyproject.toml``）
+    时不按默认清单校验，避免误伤既有最小包构建用例；需要显式关闭时传 False。
+    """
     with _build_lock, _crossproc_lock():
         # Issue #4887：打包期导入冒烟（漏列模块 → No module named，运行期才暴露）。
-        assert_worker_import_coverage()
+        if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
+            assert_worker_import_coverage()
         os.makedirs(CACHE_DIR, exist_ok=True)
         ver = package_version()
         cur = ""
