@@ -37,6 +37,8 @@ MAX_PHASE = _env_int("GRAPE_FAILURE_INFO_MAX_PHASE", 40)
 MAX_MESSAGE = _env_int("GRAPE_FAILURE_INFO_MAX_MESSAGE", 800)
 MAX_ACTOR = _env_int("GRAPE_FAILURE_INFO_MAX_ACTOR", 200)
 MAX_FIRST_FRAME = _env_int("GRAPE_FAILURE_INFO_MAX_FIRST_FRAME", 300)
+# 模块名（dotted path）独立上限，不回用 MAX_FIRST_FRAME 的语义。
+MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
 
 # Issue #4887：可归因字段（模块名 / 端口名 / 堆栈首帧），复用 failure_info 载体，
 # 不新增对外 schema。未知时缺省不写，保持既有结构兼容。
@@ -151,7 +153,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _phase = _clip(phase, MAX_PHASE) or "unknown"
     _message = _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE
     _auto = _message_attribution(_message)
-    _module = _clip(module or _auto.get("module", ""), MAX_FIRST_FRAME)
+    _module = _clip(module or _auto.get("module", ""), MAX_MODULE)
     _port = _clip(port or _auto.get("port", ""), MAX_ACTOR)
     _frame = _clip(first_frame, MAX_FIRST_FRAME)
     info = {
@@ -190,10 +192,12 @@ def parse_failure_info(raw) -> dict:
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(val, MAX_MESSAGE if key == "message" else MAX_ACTOR)
+    _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
+                  "first_frame": MAX_FIRST_FRAME}
     for key in _ATTRIBUTION_KEYS:
         val = data.get(key)
         if val is not None and str(val).strip():
-            out[key] = _clip(val, MAX_FIRST_FRAME)
+            out[key] = _clip(val, _attr_caps.get(key, MAX_FIRST_FRAME))
     if "exit_code" in data and data.get("exit_code") is not None:
         out["exit_code"] = data.get("exit_code")
     # Issue #4902：终态三元组（finish_reason/terminal/stalled）随失败归因落库，
