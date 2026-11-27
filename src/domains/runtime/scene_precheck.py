@@ -520,6 +520,11 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
                     p for p in problems
                     if str(p.get("node_tag") or "") not in _sre_keys
                 ]
+                try:
+                    from src.kernel import org_metrics
+                    org_metrics.observe_sre_skip("precheck", "allowed")
+                except Exception:
+                    pass
         if problems and not explicit:
             # 非用户显式选择的场景：问题降级为告警放行（用户没有可操作的修复入口）
             out["warnings"].extend(
