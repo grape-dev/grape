@@ -56,22 +56,22 @@ class TestWebhookPermissionError:
         err = RuntimeError(
             'GitHub API POST https://api.github.com/repos/o/r/hooks failed (404): '
             '{"message":"Not Found"}')
-        assert repos._is_webhook_permission_error(err) is True
+        assert repos._is_webhook_permission_error(err, "github_web") is True
 
     def test_delete_hook_403_is_permission_error(self):
         err = RuntimeError(
             'GitHub API DELETE https://api.github.com/repos/o/r/hooks/123 failed (403): {}')
-        assert repos._is_webhook_permission_error(err) is True
+        assert repos._is_webhook_permission_error(err, "github_web") is True
 
     def test_repo_lookup_404_is_not_hook_error(self):
         """仓不存在仍是 repo_not_found，不能被误归类成 webhook 权限问题。"""
         err = RuntimeError(
             'GitHub API GET https://api.github.com/repos/o/r failed (404): '
             '{"message":"Not Found"}')
-        assert repos._is_webhook_permission_error(err) is False
+        assert repos._is_webhook_permission_error(err, "github_web") is False
 
     def test_unrelated_exception_is_not_hook_error(self):
-        assert repos._is_webhook_permission_error(RuntimeError("boom")) is False
+        assert repos._is_webhook_permission_error(RuntimeError("boom"), "github_web") is False
 
     def test_error_text_is_actionable(self):
         text = repos._host_error_text("webhook_permission_denied")
@@ -127,8 +127,8 @@ class TestHostRepoWiring:
         assert '_hcfg["remove_webhook"](_path_b_owner_token()' in self.body
         assert '_hcfg["remove_webhook"](api_token' not in self.body
 
-    def test_failure_classified_as_webhook_permission(self):
-        assert "webhook_permission_denied" in self.body
+    def test_failure_classified_with_github_dialect(self):
+        assert '_classify_host_failure(e, "github_web")' in self.body
 
 
 class TestCreateAfterHostWiring:
@@ -137,6 +137,9 @@ class TestCreateAfterHostWiring:
 
     def test_owner_mode_derived_from_dialect(self):
         assert "_owner_webhook = _owner_webhook_mode(_hcfg, _use_path_b)" in self.body
+
+    def test_failure_classification_passes_dialect(self):
+        assert 'classify_host_failure(e, _hcfg.get("webhook_dialect", ""))' in self.body
 
 
 class TestRepairHostWiring:
@@ -151,6 +154,56 @@ class TestRepairHostWiring:
 
     def test_setup_kwargs_follow_owner_mode(self):
         assert '_cfg["setup_webhook_kwargs"](_wh_password, bot_token, _owner_webhook)' in self.body
+
+    def test_failure_classification_passes_dialect(self):
+        assert 'classify_host_failure(_we, _cfg.get("webhook_dialect", ""))' in self.body
+
+
+class TestDialectScopedClassification:
+    """A14-1 回归：/hooks 的 404 归类必须按方言区分。
+
+    github_web：GitHub 只允许仓库 admin 管理 webhook，机器人 push 会拿到伪 404，
+    这是权限问题（webhook_permission_denied），不该按“仓库不存在”做退避重试。
+    gitee_v5：gitcode/gitee 的 /hooks 404 是“仓库/钩子尚不存在”（建仓后 VCS 未就绪），
+    必须保持 repo_not_found 并命中既有退避重试。
+    """
+
+    HOOK_404 = ('GitHub API POST https://api.github.com/repos/o/r/hooks failed (404): '
+                '{"message":"Not Found"}')
+    V5_HOOK_404 = 'GitCode API POST https://gitcode.com/api/v5/repos/o/r/hooks failed (404): {"message":"Not Found"}'
+    HOOK_401 = 'GitHub API POST https://api.github.com/repos/o/r/hooks failed (401): {"message":"Bad credentials"}'
+
+    def test_github_hook_404_is_permission_error(self):
+        assert repos._classify_host_failure(RuntimeError(self.HOOK_404), "github_web") == "webhook_permission_denied"
+
+    def test_v5_hook_404_stays_repo_not_found(self):
+        assert repos._classify_host_failure(RuntimeError(self.V5_HOOK_404), "gitee_v5") == "repo_not_found"
+
+    def test_no_dialect_keeps_legacy_classification(self):
+        assert repos._classify_host_failure(RuntimeError(self.HOOK_404)) == "repo_not_found"
+
+    def test_github_hook_401_is_credential_expired(self):
+        assert repos._classify_host_failure(RuntimeError(self.HOOK_401), "github_web") == "webhook_credential_expired"
+
+    def test_v5_hook_401_keeps_permission_denied(self):
+        err = RuntimeError(self.V5_HOOK_404.replace("(404)", "(401)"))
+        assert repos._classify_host_failure(err, "gitee_v5") == "permission_denied"
+
+    def test_permission_error_marker_is_github_only(self):
+        assert repos._is_webhook_permission_error(RuntimeError(self.HOOK_404), "github_web") is True
+        assert repos._is_webhook_permission_error(RuntimeError(self.V5_HOOK_404), "gitee_v5") is False
+        assert repos._is_webhook_permission_error(RuntimeError(self.V5_HOOK_404)) is False
+
+    def test_retry_whitelist_covers_v5_404_only(self):
+        """v5 的 404 必须仍在重试白名单内；github 权限拒绝不在白名单（不再白等 65s）。"""
+        assert "repo_not_found" in repos._HOST_AFTER_CREATE_RETRYABLE
+        assert "webhook_permission_denied" not in repos._HOST_AFTER_CREATE_RETRYABLE
+        assert "webhook_credential_expired" not in repos._HOST_AFTER_CREATE_RETRYABLE
+
+    def test_credential_expired_text_is_reauth_actionable(self):
+        text = repos._host_error_text("webhook_credential_expired")
+        assert "401" in text
+        assert "重新" in text
 
 
 class TestProviderConfig:
