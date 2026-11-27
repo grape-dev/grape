@@ -229,6 +229,36 @@ class CodeArtsACPBackend:
     def acp_backend(self):
         return self
 
+    @staticmethod
+    def _capable_cli_path(find_cli_fn) -> str:
+        """Issue #471-C2(ACP)：双版本共存机器上选第一个 capable 的 CLI。
+
+        find_cli 返回 PATH/兜底的第一个命中，不区分外部版 26.x 与内部版 2.x
+        （8090 实测：PATH 上有 26.11.11、runtime 包里有 2.02 时，find_cli 命中
+        外版，`codearts acp` 直接 not supported exit 1）。本引擎的执行器必须
+        是内部版——按 find_cli 全部候选序逐个跑 codearts_acp_capable 行为探测
+        （缓存生效，单候选成本一次 --help），返回第一个放行 acp 的路径；
+        全部落空回退 find_cli 原值（discover 闸门会以同一判据拒绝注册，
+        行为一致不漂移）。
+        """
+        try:
+            from src.domains.runtime.engine.os_adapter import engine_search_paths
+        except Exception:
+            return find_cli_fn("codearts")
+        candidates: list[str] = []
+        _hit = find_cli_fn("codearts")
+        if _hit:
+            candidates.append(_hit)
+        candidates.extend(engine_search_paths("codearts"))
+        seen: set = set()
+        for path in candidates:
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            if codearts_acp_capable(path):
+                return path
+        return _hit or ""
+
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
         # ACP 模式不用 CLI 参数传 prompt；保留接口以兼容 AgentRuntime 契约
         return ["acp"]
@@ -255,7 +285,54 @@ class CodeArtsACPBackend:
         # 补齐后同 prompt 真实返回 "ok"）。
         env.setdefault("PLUGIN_ENV", "hc")
         env.setdefault("OPENCODE_MODE", "tui")
+        # quirk 5：模型 provider 注册链（对齐 legacy engine/codearts.py get_env）。
+        # OPENCODE_CONFIG 指向含 provider.opengw 的配置文件 + CUSTOM_PROVIDER_KEYS
+        # 放行合并——缺一即 Model not found / 回落华为 maas 打 503（2026-11-27
+        # wrapper 退役实测：无这组 env 时 custom-model-loader count=0，会话
+        # 回复华为 snap-access 503；11-26 wrapper 时代同 CLI 日志 provider=opengw
+        # 200）。KERNEL_CONFIG_DIR 同为 CLI 定位配置目录的锚（缺省回落不稳）。
+        env.setdefault("OPENCODE_CONFIG", _MODEL_CONFIG_PATH)
+        env.setdefault("KERNEL_CONFIG_DIR",
+                       os.path.dirname(_MODEL_CONFIG_PATH))
+        # quirk 4：CLI 定位不依赖 PATH——内部版 runtime 包的标准安装位
+        # （~/runtime/codearts/installers/bin/，沙箱外华为包默认解包形态）
+        # 与华为包通用安装位（~/.codeartsdoer/installers/）作为 find_cli 的
+        # 兜底候选（engine_search_paths）；无 wrapper/PATH 注入的普通机也能
+        # 发现引擎（2026-11-27：8090 手写 wrapper 退役的前提）。
         return env
+
+    def prepare_env(self, env: dict, cwd: str = "") -> None:
+        """Issue #471-C2(ACP)：per-task 预写 codearts folder-trust，根治无 TTY exit 1。
+
+        与 codearts run 运行时（agent.py _prepare_codearts_data_dir）不同：ACP
+        依赖宿主 cli-data 的 opencode.db / provider 配置，故**不重定向
+        KERNEL_DATA_DIR**（重定向会触发空库 migration 等已知问题），只把任务
+        cwd 幂等并入（宿主）cli-data 的 trustedFolders，保留 enabled 标志
+        （精确放行，而非全局关信任）。并发多任务用 flock 串行化读改写。
+
+        调用点：executor._stream_acp 已有 prepare_env 钩子（token 文件用途
+        dsh 在用），本方法返回 None 即可（返回值仅 dsh 用于 token 清理）。
+        详见 docs/todo/2026-11-27-codearts信任目录问题.md §5.1（本机实测：
+        无 trust 时 codearts acp 在 initialize/session/new 阶段
+        「文件夹未被信任: <cwd>」exit 1 → worker 熔断循环）。
+        """
+        import fcntl
+        try:
+            from src.domains.runtime.engine.codearts import write_trust_settings
+            from src.domains.runtime.engine.os_adapter import home_dir
+            data_dir = env.get("KERNEL_DATA_DIR") or os.path.join(
+                home_dir(), ".codeartsdoer", "cli-data")
+            os.makedirs(data_dir, exist_ok=True)
+            lock_path = os.path.join(data_dir, ".folder-trust.lock")
+            with open(lock_path, "w") as _lf:
+                fcntl.flock(_lf, fcntl.LOCK_EX)
+                try:
+                    write_trust_settings(data_dir, [cwd or os.getcwd()])
+                finally:
+                    fcntl.flock(_lf, fcntl.LOCK_UN)
+        except Exception as e:  # noqa: BLE001 - 信任预写失败不阻断任务，留痕即可
+            log.warning(f"codearts-acp prepare_env folder-trust failed: {e}")
+        return None
 
     def stream_execute(
         self,
@@ -277,7 +354,7 @@ class CodeArtsACPBackend:
         label = f"{agent_label} " if agent_label else ""
         from src.domains.runtime.engine.os_adapter import find_cli as _find_cli
 
-        agent_cmd = _find_cli(self.binary) or shutil.which(self.binary + ".cmd")
+        agent_cmd = self._capable_cli_path(_find_cli) or shutil.which(self.binary + ".cmd")
         if not agent_cmd:
             log.error(f"{label}codearts-acp ACP CLI not found in PATH")
             yield ("done", {

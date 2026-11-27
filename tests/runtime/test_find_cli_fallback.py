@@ -44,3 +44,36 @@ def test_find_cli_untouched_name_still_empty(monkeypatch):
         return
     monkeypatch.setenv("HOME", "/tmp/definitely-no-such-home-findcli")
     assert find_cli("no-such-engine-xyz") == ""
+
+
+def test_codearts_runtime_package_candidate(monkeypatch):
+    """Issue #471-C2(ACP)：codearts 双版本安装位进兜底候选（顺序在通用候选后）。
+
+    内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/ 与华为包
+    通用安装位 ~/.codeartsdoer/installers/。PATH 查不到时 find_cli 依序命中。
+    """
+    if sys.platform == "win32":
+        return
+    monkeypatch.setenv("HOME", "/tmp/fakehome-codearts")
+    paths = engine_search_paths("codearts")
+    assert paths[0] == "/tmp/fakehome-codearts/.local/bin/codearts"
+    assert "/tmp/fakehome-codearts/runtime/codearts/installers/bin/codearts" in paths
+    assert "/tmp/fakehome-codearts/.codeartsdoer/installers/codearts" in paths
+    # 其它引擎名不受影响
+    assert engine_search_paths("aishell-dsh") == [
+        "/tmp/fakehome-codearts/.local/bin/aishell-dsh"]
+
+
+def test_find_cli_fallback_hits_codearts_runtime_package(monkeypatch, tmp_path):
+    """PATH 无 codearts 时，find_cli 兜底命中 runtime 包安装位的二进制。"""
+    if sys.platform == "win32":
+        return
+    cli = tmp_path / "runtime" / "codearts" / "installers" / "bin" / "codearts"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    cli.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    # PATH 上无 codearts（真实环境多半也没有）→ 兜底命中解包位
+    monkeypatch.setattr("src.domains.runtime.engine.os_adapter.which",
+                        lambda n: "")
+    assert find_cli("codearts") == str(cli)

@@ -271,7 +271,20 @@ def engine_search_paths(engine_name: str) -> list[str]:
     cli = name
     if not cli:
         return []
-    return [os.path.join(os.path.expanduser("~"), ".local", "bin", cli)]
+    candidates = [os.path.join(os.path.expanduser("~"), ".local", "bin", cli)]
+    # Issue #471-C2(ACP)：codearts 双版本安装位兜底——外部版 26.x 与内部版 2.x
+    # 都不走系统包管理器，PATH 未必含其安装目录（普通 worker systemd 环境实证）。
+    # 内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/（8090 形态）
+    # 与华为包通用安装位 ~/.codeartsdoer/installers/（沙箱同路径）。两版本
+    # 的防伪由 discover 层 codearts_acp_capable 行为探测负责（acp --help 是否
+    # not supported），本函数只管"找到可执行文件"，不做版本判定。
+    if cli == "codearts":
+        home = os.path.expanduser("~")
+        candidates.append(os.path.join(home, "runtime", "codearts",
+                                      "installers", "bin", "codearts"))
+        candidates.append(os.path.join(home, ".codeartsdoer", "installers",
+                                       "codearts"))
+    return candidates
 
 
 def find_cli(cli_name: str) -> str:

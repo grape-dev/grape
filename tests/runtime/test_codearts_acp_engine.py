@@ -252,6 +252,9 @@ class TestStreamExecuteFakeEngine:
         assert done["stop_reason"] == "error"
 
     def test_missing_cli_fails_with_named_error(self, tmp_path, monkeypatch):
+        # Issue #471-C2：find_cli 现有 codearts 安装位兜底——本机恰好装有
+        # 内部版 runtime 包时真身会被命中。隔离 HOME 才构造得出"CLI 不存在"。
+        monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("PATH", str(tmp_path))
         events = self._collect(
             CodeArtsACPBackend().stream_execute(
@@ -513,3 +516,134 @@ class TestQaRound2Fixes:
         # 超时按短 TTL（RUNTIME_PROBE_INTERVAL）缓存而非负 TTL，冷启动可重试
         hit = codearts_acp.codearts_acp_capable._cache[cli]
         assert hit[2] <= 600.0
+
+
+class TestPrepareEnvFolderTrust:
+    """Issue #471-C2(ACP)：per-task folder-trust 预写（docs 2026-11-27 §6 五例）。
+
+    无 TTY 下 codearts folder-trust-middleware 对未信任 cwd 直接 exit 1
+    （initialize/session/new 阶段「文件夹未被信任」→ worker 熔断循环）。
+    prepare_env 幂等并入任务 cwd，保留 enabled 标志，不重定向 KERNEL_DATA_DIR。
+    """
+
+    def _make_settings(self, data_dir, enabled=True, folders=None):
+        import json as _json
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "settings.json").write_text(_json.dumps({
+            "security": {"folderTrust": {"enabled": enabled},
+                         "trustedFolders": list(folders or [])}}), encoding="utf-8")
+
+    def test_trusts_task_cwd_keeps_enabled(self, tmp_path, monkeypatch):
+        import json as _json
+        monkeypatch.setenv("HOME", str(tmp_path))
+        data_dir = tmp_path / ".codeartsdoer" / "cli-data"
+        self._make_settings(data_dir, enabled=True)
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+        cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
+        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+        assert cfg["security"]["folderTrust"]["enabled"] is True
+
+    def test_idempotent_no_duplicates(self, tmp_path, monkeypatch):
+        import json as _json
+        monkeypatch.setenv("HOME", str(tmp_path))
+        data_dir = tmp_path / ".codeartsdoer" / "cli-data"
+        self._make_settings(data_dir)
+        backend = CodeArtsACPBackend()
+        backend.prepare_env({}, cwd="/opt/grape")
+        backend.prepare_env({}, cwd="/opt/grape")
+        cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
+        assert cfg["security"]["trustedFolders"].count("/opt/grape") == 1
+
+    def test_no_kernel_data_dir_redirect(self, tmp_path, monkeypatch):
+        """不重定向：宿主 opencode.db/provider 配置依赖 KERNEL_DATA_DIR 原值。"""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        env = {"KERNEL_DATA_DIR": str(tmp_path / "explicit-data")}
+        self._make_settings(tmp_path / "explicit-data")
+        CodeArtsACPBackend().prepare_env(env, cwd="/opt/grape")
+        assert env["KERNEL_DATA_DIR"] == str(tmp_path / "explicit-data")
+        import json as _json
+        cfg = _json.loads((tmp_path / "explicit-data" / "settings.json")
+                          .read_text(encoding="utf-8"))
+        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+
+    def test_concurrent_cwd_all_landed(self, tmp_path, monkeypatch):
+        """flock 串行化：并发多任务各写各的 cwd，全部落盘不丢。"""
+        import json as _json
+        import threading
+        monkeypatch.setenv("HOME", str(tmp_path))
+        data_dir = tmp_path / ".codeartsdoer" / "cli-data"
+        self._make_settings(data_dir)
+        backend = CodeArtsACPBackend()
+        cwds = [f"/opt/grape-{i}" for i in range(8)]
+        threads = [threading.Thread(target=backend.prepare_env, args=({}, c))
+                   for c in cwds]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
+        for c in cwds:
+            assert c in cfg["security"]["trustedFolders"]
+
+    def test_corrupt_settings_does_not_raise(self, tmp_path, monkeypatch):
+        """settings.json 损坏/不可写：不抛异常，仅告警（不阻断任务）。"""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        data_dir = tmp_path / ".codeartsdoer" / "cli-data"
+        data_dir.mkdir(parents=True)
+        (data_dir / "settings.json").write_text("not-json{", encoding="utf-8")
+        # 不抛即过（损坏文件场景 write_trust_settings 会重建/告警）
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+
+
+class TestCapableCliPathSelection:
+    """Issue #471-C2(ACP)：双版本共存机器上选第一个 capable 的 CLI。
+
+    8090 实测形态：PATH 上有外部版 26.11.11（acp 封禁）、runtime 包里有
+    内部版 2.02（acp 放行）。find_cli 只返回第一个命中（外版），执行前
+    必须按候选序跑 codearts_acp_capable 挑出内部版。
+    """
+
+    def test_picks_capable_candidate_over_path_hit(self, monkeypatch, tmp_path):
+        from src.domains.runtime.agents import codearts_acp as mod
+        ext = tmp_path / "external-codearts"
+        inner = tmp_path / "internal-codearts"
+        ext.write_text("#!/bin/sh\n", encoding="utf-8"); ext.chmod(0o755)
+        inner.write_text("#!/bin/sh\n", encoding="utf-8"); inner.chmod(0o755)
+        # find_cli 命中外版；兜底候选含内版
+        monkeypatch.setattr(mod, "codearts_acp_capable",
+                            lambda p: str(p) == str(inner))
+        monkeypatch.setattr(
+            "src.domains.runtime.engine.os_adapter.engine_search_paths",
+            lambda n: [str(inner)])
+        got = mod.CodeArtsACPBackend._capable_cli_path(lambda n: str(ext))
+        assert got == str(inner)
+
+    def test_falls_back_to_find_cli_when_none_capable(self, monkeypatch):
+        from src.domains.runtime.agents import codearts_acp as mod
+        monkeypatch.setattr(mod, "codearts_acp_capable", lambda p: False)
+        monkeypatch.setattr(
+            "src.domains.runtime.engine.os_adapter.engine_search_paths",
+            lambda n: [])
+        got = mod.CodeArtsACPBackend._capable_cli_path(lambda n: "/only/candidate")
+        assert got == "/only/candidate"
+
+
+class TestGetEnvProviderChain:
+    """Issue #471-C2(ACP)：wrapper 退役后 provider 注册链进 get_env。
+
+    2026-11-27 实测：缺 OPENCODE_CONFIG/CUSTOM_PROVIDER_KEYS 时
+    custom-model-loader count=0，会话回落华为 maas 503；补齐后 opengw 200。
+    KERNEL_CONFIG_DIR 为 CLI 配置目录锚。
+    """
+
+    def test_get_env_sets_opencode_config_chain(self, monkeypatch):
+        monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+        monkeypatch.delenv("KERNEL_CONFIG_DIR", raising=False)
+        env = CodeArtsACPBackend().get_env()
+        assert env["OPENCODE_CONFIG"].endswith("codearts_cli.json")
+        assert env["KERNEL_CONFIG_DIR"]
+
+    def test_get_env_existing_config_env_wins(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("OPENCODE_CONFIG", "/custom/config.json")
+        monkeypatch.setenv("KERNEL_CONFIG_DIR", "/custom")
+        env = CodeArtsACPBackend().get_env()
+        assert env["OPENCODE_CONFIG"] == "/custom/config.json"
+        assert env["KERNEL_CONFIG_DIR"] == "/custom"
