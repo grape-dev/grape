@@ -308,6 +308,20 @@ def get_issue_bound_scene(repo_key: str, issue_id: str) -> tuple:
     return "", 0
 
 
+def set_issue_skip_terminal_sre(repo_key: str, issue_id: str, skip: bool) -> None:
+    """写入组织下派子单的末尾 SRE 跳过标记（委托 runtime 域写口）。"""
+    rt.set_issue_skip_terminal_sre(repo_key, issue_id, bool(skip))
+
+
+def get_issue_skip_terminal_sre(repo_key: str, issue_id: str) -> bool:
+    """读取组织下派子单的末尾 SRE 跳过标记（委托 runtime 域读口）。"""
+    try:
+        return bool(rt.get_issue_skip_terminal_sre(repo_key, issue_id))
+    except Exception as e:
+        log.warning(f"get_issue_skip_terminal_sre failed repo={repo_key} issue={issue_id}: {e}")
+        return False
+
+
 def set_issue_scene(repo_key: str, issue_id: str, scene_id: str, scene_user_id: int | None = None):
     """写入 Issue 级开发场景（VOD 判定后调用，幂等）。Phase C3：仅写 issue 单表。
 

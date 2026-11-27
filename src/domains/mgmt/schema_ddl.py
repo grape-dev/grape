@@ -845,6 +845,7 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch (
     context_json      TEXT DEFAULT '{}',
     context_hash      TEXT DEFAULT '',
     idempotency_key   TEXT DEFAULT NULL,
+    revision          INTEGER NOT NULL DEFAULT 1,
     created_by        TEXT NOT NULL DEFAULT '',
     created_at        TEXT DEFAULT (datetime('now')),
     updated_at        TEXT DEFAULT (datetime('now'))
@@ -864,6 +865,9 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_target (
     done_when         TEXT NOT NULL DEFAULT 'issue_done',  -- issue_done / pr_merged / task_terminal
     pr_number         INTEGER DEFAULT 0,
     error             TEXT DEFAULT '',
+    -- 组织下派默认跳过末尾 SRE/部署节点：1=该 target 命中组织级 no-deploy 策略
+    sre_skipped       INTEGER NOT NULL DEFAULT 0,
+    revision          INTEGER NOT NULL DEFAULT 1,
     started_at        TEXT DEFAULT NULL,
     finished_at       TEXT DEFAULT NULL,
     created_at        TEXT DEFAULT (datetime('now')),
@@ -888,6 +892,51 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_aggregate (
     created_at        TEXT DEFAULT (datetime('now')),
     updated_at        TEXT DEFAULT (datetime('now')),
     UNIQUE (dispatch_id, terminal_status)
+)
+"""
+
+# 收口台账：按 (dispatch_id, revision) 幂等；target 结果/重试变化会 bump revision，
+# 同一终态再次出现也能重新收口，不再被 (dispatch_id, terminal_status) 永久锁死。
+_ORG_DISPATCH_CLOSURE_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_closure (
+    id                TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
+    dispatch_id       TEXT NOT NULL,
+    revision          INTEGER NOT NULL DEFAULT 1,
+    terminal_status   TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'pending',  -- pending / finalized
+    seq               INTEGER DEFAULT 0,                -- 聚合重排事件 seq
+    comment_posted    INTEGER NOT NULL DEFAULT 0,
+    issue_status      TEXT DEFAULT '',                  -- 本次收口后组织 Issue 状态
+    error             TEXT DEFAULT '',
+    created_at        TEXT DEFAULT (datetime('now')),
+    updated_at        TEXT DEFAULT (datetime('now')),
+    UNIQUE (dispatch_id, revision)
+)
+"""
+
+# 子任务终态评论 outbox：与收口状态解耦，失败不阻断收口；worker 幂等补发。
+_ORG_DISPATCH_COMMENT_OUTBOX_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_comment_outbox (
+    id                TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
+    dispatch_id       TEXT NOT NULL,
+    target_id         TEXT NOT NULL DEFAULT '',
+    kind              TEXT NOT NULL DEFAULT 'target_terminal',
+    revision          INTEGER NOT NULL DEFAULT 1,
+    target_status     TEXT DEFAULT '',
+    org_repo_key      TEXT DEFAULT '',
+    org_issue_number  TEXT DEFAULT '',
+    repo_key          TEXT DEFAULT '',
+    child_issue_number TEXT DEFAULT '',
+    pr_number         INTEGER DEFAULT 0,
+    error             TEXT DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'pending',  -- pending/sending/sent/failed/dead
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    next_at           TEXT DEFAULT NULL,
+    external_comment_id TEXT DEFAULT '',
+    last_error        TEXT DEFAULT '',
+    created_at        TEXT DEFAULT (datetime('now')),
+    updated_at        TEXT DEFAULT (datetime('now')),
+    UNIQUE (kind, dispatch_id, target_id, revision)
 )
 """
 

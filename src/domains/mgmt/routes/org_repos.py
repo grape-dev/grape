@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from src.api.deps import require_no_session_token, require_org_api_user
 from src.domains.mgmt.auth.audit import log_audit
+from src.kernel.config import log
 from src.domains.mgmt.user.org_db import (
     bind_managed_repo_to_org,
     get_managed_repo_binding,

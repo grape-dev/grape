@@ -336,6 +336,72 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     同步调用方无需再次做阻塞 VCS 读。``guard_state`` 为「已预判结果」透传：
     ``None`` = 未预判（drain 等线程内自行判定），``{}`` = 已预判放行，非空 = 命中。
     """
+    # 组织下派默认跳过末尾 SRE/部署节点：不复制场景，只在派发入口短路。
+    # 子 Issue 仍使用源场景（可见/可审计），到 SRE 时直接完成，部署由组织级负责。
+    if str(agent_name or "") == "sre" and issue_number:
+        _skip_sre = False
+        try:
+            from src.api.session_store import get_issue_skip_terminal_sre
+            _skip_sre = get_issue_skip_terminal_sre(repo_key, issue_number)
+        except Exception as _read_e:
+            # 读标记失败时保持原有 SRE 派发语义，避免一次 DB 抖动把 SRE 静默吞掉。
+            log.warning(f"org_sre_skip: read flag failed repo={repo_key} "
+                        f"issue=#{issue_number}: {_read_e}")
+        if _skip_sre:
+            try:
+                from src.kernel.issue_ident import native_issue_number
+                from src.domains.runtime.issues_center import confirm_issue_done
+                _num = native_issue_number(issue_number)
+                confirm_issue_done(
+                    repo_key, _num, confirmed_by="org_sre_skipped",
+                    extra_statuses=("pending_review", "awaiting_input"),
+                    skip_stage_if_no_change=True,
+                )
+                if int(seq or 0) > 0:
+                    try:
+                        from src.api.event_store import update_event_status
+                        update_event_status(
+                            int(seq), "skipped",
+                            result="terminal SRE skipped by org dispatch deploy_policy=none",
+                            exit_code=0,
+                        )
+                    except Exception as _ue:
+                        log.warning(f"org_sre_skip: mark event skipped failed seq={seq}: {_ue}")
+                log.info(f"org_sre_skip: terminal SRE skipped repo={repo_key} "
+                         f"issue=#{issue_number} seq={seq}")
+                from src.api.pipeline_constants import HANDOFF_RESULT_OK
+                return {
+                    "status": "skipped", "seq": int(seq or 0), "agent": "sre",
+                    "skipped": "terminal_sre_skipped", "queued": False,
+                    "reason": "terminal_sre_skipped:org_deploy_policy_none",
+                    "issue_number": _num,
+                    "handoff_result": HANDOFF_RESULT_OK,
+                    "event": {"seq": int(seq or 0), "status": "skipped",
+                              "agent": "sre", "issue_id": _num},
+                    "message": "组织下派默认跳过末尾 SRE/部署节点；部署由组织级负责",
+                }
+            except Exception as _sre_skip_e:
+                # 标记读取为真但收口失败：不能继续派发 SRE（会绕开组织级部署策略），
+                # 把事件置 failed，让 parent 进入待人工处理而不是伪成功。
+                log.warning(f"org_sre_skip: finalize failed repo={repo_key} "
+                            f"issue=#{issue_number}: {_sre_skip_e}")
+                if int(seq or 0) > 0:
+                    try:
+                        from src.api.event_store import update_event_status
+                        update_event_status(
+                            int(seq), "failed",
+                            result=f"terminal SRE skip finalize failed: {_sre_skip_e}"[:500],
+                        )
+                    except Exception as _fe:
+                        log.warning(f"org_sre_skip: mark event failed failed seq={seq}: {_fe}")
+                return {
+                    "status": "failed", "seq": int(seq or 0), "agent": "sre",
+                    "skipped": "terminal_sre_skip_finalize_failed", "queued": False,
+                    "reason": "terminal_sre_skip_finalize_failed",
+                    "issue_number": native_issue_number(issue_number),
+                    "message": "组织下派 SRE 跳过收口失败，需人工处理",
+                }
+
     from src.api.event_store import find_terminal_event_replay, is_event_reissue
     from src.api.pipeline_constants import TERMINAL_EVENT_REPLAY_REASON
     _manual_replay = bool(reissue or is_event_reissue(seq))

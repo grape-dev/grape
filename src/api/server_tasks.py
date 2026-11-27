@@ -328,6 +328,16 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"Org dispatch sweeper start failed: {e}")
     h["org_dispatch_sweep_task"] = _org_dispatch_sweep_task
 
+    # 组织下派子任务终态评论 outbox：与收口状态解耦，低延迟重试。
+    _org_dispatch_comment_task = None
+    try:
+        from src.domains.mgmt.org_dispatch import org_dispatch_comment_loop
+        _org_dispatch_comment_task = asyncio.create_task(org_dispatch_comment_loop())
+        log.info("Org dispatch comment outbox started (Mgmt)")
+    except Exception as e:
+        log.warning(f"Org dispatch comment outbox start failed: {e}")
+    h["org_dispatch_comment_task"] = _org_dispatch_comment_task
+
     # 反馈→Issue reconcile：Agent 自动反馈定时转官方技能仓库/所属仓库 Issue（weekly-08）
     try:
         from src.api.feedback_issue_converter import start_feedback_reconcile_scheduler

@@ -5437,7 +5437,7 @@ def _backfill_release_subissue_on_complete(task: dict | None, exit_code: int,
 
 
 _AGG_RECHECK_DEFAULT_DELAY = 60
-_AGG_RECHECK_MAX_ROUNDS = 30
+_AGG_RECHECK_MAX_ROUNDS = 120
 _AGG_NEXT_STEP_RE = re.compile(r"^a2a[-_:]?\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
 
 
@@ -5514,24 +5514,28 @@ def _aggregate_round(task: dict) -> int:
         return 0
 
 
-def _aggregate_dispatch_ref(task: dict) -> int:
-    """读取聚合任务事件 payload 中的 dispatch_id（无则 0）。"""
+def _aggregate_dispatch_ref(task: dict) -> str:
+    """读取聚合任务事件 payload 中的 dispatch_id（UUID 字符串；无则空串）。
+
+    D105/A12 后 grape_t_org_dispatch.id 是 TEXT uuid，历史 ``int()`` 强转会
+    ValueError → 兜底收口永远拿到 0，聚合节点完成后无法定位批次。
+    """
     seq = (task or {}).get("event_seq") or 0
     if not seq:
-        return 0
+        return ""
     try:
         with db_lock:
             row = _rt_db.cursor().execute(
                 "SELECT payload FROM events WHERE seq=?", (int(seq),)).fetchone()
         if not row:
-            return 0
+            return ""
         payload = json.loads(row[0] or "{}")
-        return int(payload.get("dispatch_id") or 0)
+        return str(payload.get("dispatch_id") or "")
     except Exception:
-        return 0
+        return ""
 
 
-def _finalize_org_aggregate_on_complete(task: dict) -> None:
+def _finalize_org_aggregate_on_complete(task: dict) -> dict:
     """Issue #2251：org_aggregate 末节点完成时兜底做组织 Issue 收口。
 
     仅在批次已进入终态（completed/needs_review/partial_failed/failed/cancelled）
@@ -5541,20 +5545,20 @@ def _finalize_org_aggregate_on_complete(task: dict) -> None:
     """
     dispatch_id = _aggregate_dispatch_ref(task)
     if not dispatch_id:
-        return
+        return {"action": "skipped", "reason": "no_dispatch_ref"}
     from src.domains.mgmt import public as _mgmt_dispatch
 
     snap = _mgmt_dispatch.get_org_dispatch_snapshot(dispatch_id)
     if not snap:
-        return
+        return {"action": "skipped", "reason": "dispatch_snapshot_missing"}
     status = str(snap.get("status") or "")
     if status not in _mgmt_dispatch.org_dispatch_terminal_statuses():
         log.info(f"auto-advance: org aggregate dispatch={dispatch_id} status={status} "
                  f"not terminal, skip finalize")
-        return
+        return {"action": "skipped", "reason": "dispatch_not_terminal"}
     from src.api.issues_center import finalize_org_issue_aggregation
 
-    finalize_org_issue_aggregation(snap, snap.get("targets") or [], status)
+    return finalize_org_issue_aggregation(snap, snap.get("targets") or [], status) or {}
 
 
 def _schedule_aggregate_recheck(task: dict, transition: dict, scene_id: str,
@@ -5584,7 +5588,9 @@ def _schedule_aggregate_recheck(task: dict, transition: dict, scene_id: str,
                            "aggregate_recheck": True,
                            # Issue #2251 复审：重排事件透传 dispatch_id，引擎末节点
                            # 兜底收口才能定位批次；缺失时 _aggregate_dispatch_ref=0。
-                           "dispatch_id": _aggregate_dispatch_ref(task)},
+                           "dispatch_id": _aggregate_dispatch_ref(task),
+                           "dispatch_revision": int(
+                               (task or {}).get("dispatch_revision") or 1)},
             defer=delay)
     except Exception as e:
         log.warning(f"auto-advance: persist aggregate recheck failed "
@@ -5698,25 +5704,60 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
             log.info(f"auto-advance: node '{agent_type}' not found in scene '{_scene_id}'")
             return {"action": "none", "reason": "node_not_found", "scene_id": _scene_id}
         if _transition.get("terminal"):
+            _round = _aggregate_round(task) + 1
+            _max_rounds = _agg_recheck_max_rounds()
             if _aggregate_recheck_signal(_transition, output, result_text):
-                _round = _aggregate_round(task) + 1
-                _max_rounds = _agg_recheck_max_rounds()
                 if _round <= _max_rounds and _schedule_aggregate_recheck(
                         task, _transition, _scene_id, _round):
                     return {"action": "recheck", "round": _round,
                             "scene_id": _scene_id}
                 log.warning(f"auto-advance: aggregate recheck exhausted/failed "
                             f"issue={issue_id} round={_round} max={_max_rounds}")
-            else:
-                # Issue #2251：末轮聚合完成 → 服务端幂等收口组织 Issue（评论 + 状态）
-                try:
-                    _finalize_org_aggregate_on_complete(task)
-                except Exception as e:
-                    log.warning(f"auto-advance: finalize org aggregate failed "
-                                f"issue={issue_id}: {e}")
-            set_issue_stage(repo_key, issue_id, "pending_review", agent_type)
-            log.info(f"Last node {agent_type} completed → pending_review issue={issue_id}")
-            return {"action": "pending_review", "scene_id": _scene_id}
+            # 服务端 finalize 是收口唯一判据：pending 表示仍未全终态，绝不能
+            # 在这里无条件 set stage pending_review（旧实现会制造
+            # 「stage=待审核、status=active、无聚合评论」的中间态）。
+            _final = {}
+            try:
+                _final = _finalize_org_aggregate_on_complete(task) or {}
+            except Exception as e:
+                log.warning(f"auto-advance: finalize org aggregate failed "
+                            f"issue={issue_id}: {e}")
+            _action = str(_final.get("action") or "")
+            if _action == "pending":
+                # 服务端确认仍未全终态：继续 recheck，而不是提前 pending_review。
+                _next_round = _aggregate_round(task) + 1
+                if _next_round <= _max_rounds and _schedule_aggregate_recheck(
+                        task, _transition, _scene_id, _next_round):
+                    return {"action": "recheck", "round": _next_round,
+                            "scene_id": _scene_id}
+                log.warning(f"auto-advance: aggregate finalize pending and recheck "
+                            f"exhausted issue={issue_id} round={_next_round} "
+                            f"max={_max_rounds}")
+            elif _action == "finalized":
+                if str(_final.get("issue_status") or "") == "pending_review":
+                    set_issue_stage(repo_key, issue_id, "pending_review", agent_type)
+                log.info(f"Last node {agent_type} finalized issue={issue_id} "
+                         f"status={_final.get('issue_status') or ''}")
+                return {"action": "finalized", "scene_id": _scene_id,
+                        "issue_status": str(_final.get("issue_status") or "")}
+            elif _action == "skipped":
+                _reason = str(_final.get("reason") or "")
+                log.warning(f"auto-advance: org aggregate finalize skipped "
+                            f"issue={issue_id} reason={_reason}")
+                if _reason == "dispatch_not_terminal":
+                    # 已知批次仍未终态：保持等待/recheck，不提前 pending_review。
+                    if _round <= _max_rounds and _schedule_aggregate_recheck(
+                            task, _transition, _scene_id, _round):
+                        return {"action": "recheck", "round": _round,
+                                "scene_id": _scene_id}
+                    return {"action": "pending_finalize", "scene_id": _scene_id,
+                            "reason": _reason}
+                # 普通末节点（无组织批次引用）：沿用既有 pending_review 语义。
+                set_issue_stage(repo_key, issue_id, "pending_review", agent_type)
+                return {"action": "pending_review", "scene_id": _scene_id}
+            # finalize 异常/未知：保留当前 stage，不再无条件推 pending_review；
+            # 下一轮聚合由持久化事件/sweeper 兜底。
+            return {"action": "pending_finalize", "scene_id": _scene_id}
         # Issue #2270：组织下派节点必须停在这里。批次创建成功 ≠ 节点完成：
         # 子任务还在关联仓库里跑，聚合节点必须等 dispatch 进入终态后由
         # _maybe_trigger_terminal_aggregate 触发，不能任务一完成就自动 A2A，

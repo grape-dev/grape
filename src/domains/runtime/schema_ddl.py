@@ -305,6 +305,7 @@ CREATE TABLE IF NOT EXISTS issue (
     vcs_exists       INTEGER NOT NULL DEFAULT 1,
     vcs_checked_at   TEXT DEFAULT NULL,
     org_context_snapshot_id TEXT NOT NULL DEFAULT '',  -- 组织快照 uuid（32 hex）
+    skip_terminal_sre INTEGER NOT NULL DEFAULT 0,       -- 组织下派默认跳过末尾 SRE
     created_at       TEXT DEFAULT (datetime('now')),
     completed_at     TEXT DEFAULT NULL
 )

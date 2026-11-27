@@ -73,7 +73,7 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
             ).fetchall()
         ]
         snapshots = []
-        aggregates = targets = snap_rows = dispatch_rows = 0
+        aggregates = targets = snap_rows = dispatch_rows = closures = outbox = 0
         if dispatch_ids:
             marks = ",".join("?" * len(dispatch_ids))
             snapshots = c.execute(
@@ -81,6 +81,13 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
                 f"WHERE dispatch_id IN ({marks})", tuple(dispatch_ids)).fetchall()
             aggregates = c.execute(
                 f"DELETE FROM grape_t_org_dispatch_aggregate WHERE dispatch_id IN ({marks})",
+                tuple(dispatch_ids)).rowcount
+            closures = c.execute(
+                f"DELETE FROM grape_t_org_dispatch_closure WHERE dispatch_id IN ({marks})",
+                tuple(dispatch_ids)).rowcount
+            outbox = c.execute(
+                f"DELETE FROM grape_t_org_dispatch_comment_outbox "
+                f"WHERE dispatch_id IN ({marks})",
                 tuple(dispatch_ids)).rowcount
             targets = c.execute(
                 f"DELETE FROM grape_t_org_dispatch_target WHERE dispatch_id IN ({marks})",
@@ -118,6 +125,14 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
             "DELETE FROM grape_t_org_dispatch_aggregate "
             "WHERE COALESCE(created_at, '') < ? AND dispatch_id NOT IN "
             "(SELECT id FROM grape_t_org_dispatch)", (cutoff,)).rowcount
+        orphan_closures = c.execute(
+            "DELETE FROM grape_t_org_dispatch_closure "
+            "WHERE COALESCE(created_at, '') < ? AND dispatch_id NOT IN "
+            "(SELECT id FROM grape_t_org_dispatch)", (cutoff,)).rowcount
+        orphan_outbox = c.execute(
+            "DELETE FROM grape_t_org_dispatch_comment_outbox "
+            "WHERE COALESCE(created_at, '') < ? AND dispatch_id NOT IN "
+            "(SELECT id FROM grape_t_org_dispatch)", (cutoff,)).rowcount
         db.commit()
     dirs = _remove_snapshot_dirs(
         [r[0] for r in snapshots] + [r[0] for r in orphan_rows])
@@ -125,6 +140,8 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
         "dispatch_ids": dispatch_rows,
         "targets": int(targets or 0) + int(orphan_targets or 0),
         "aggregates": int(aggregates or 0) + int(orphan_aggregates or 0),
+        "closures": int(closures or 0) + int(orphan_closures or 0),
+        "comment_outbox": int(outbox or 0) + int(orphan_outbox or 0),
         "snapshots": int(snap_rows or 0) + int(orphan_deleted or 0),
         "snapshot_dirs": dirs,
         "cutoff": cutoff,

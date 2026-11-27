@@ -81,6 +81,16 @@ _TABLES: dict[str, set[str]] = {
         "name", "display_name", "nodes_json",
     },
     "grape_t_org_dispatch_aggregate": {"dispatch_id", "terminal_status", "status", "comment_posted"},
+    "grape_t_org_dispatch_closure": {
+        "dispatch_id", "revision", "terminal_status", "status", "seq",
+        "comment_posted", "issue_status", "error", "created_at", "updated_at",
+    },
+    "grape_t_org_dispatch_comment_outbox": {
+        "dispatch_id", "target_id", "kind", "revision", "target_status",
+        "org_repo_key", "org_issue_number", "repo_key", "child_issue_number",
+        "pr_number", "error", "status", "attempts", "next_at",
+        "external_comment_id", "last_error", "created_at", "updated_at",
+    },
     "agent_shared_knowledge": {
         "id", "scope", "repo_key", "agent_type", "issue_num", "file_path", "status",
         "source_seq", "created_by", "created_at", "obs_key", "content_hash", "updated_at",
@@ -602,30 +612,51 @@ def seed_official_scene_market(pipelines_path: str) -> int:
     return imported
 
 
-def get_dispatch_aggregate_comment(dispatch_id: str, terminal_status: str) -> int:
-    """组织下派聚合评论是否已写（跨域只读口）。"""
+def repo_pr_url(repo_key: str, pr_number) -> str:
+    """平台卡驱动的 PR/MR 浏览器地址（runtime 收口评论跨域只读口）。"""
+    from src.domains.mgmt.repo_web_urls import pr_url as _impl
+
+    return _impl(repo_key, pr_number)
+
+
+def repo_issue_url(repo_key: str, issue_number) -> str:
+    """平台卡驱动的 Issue 浏览器地址（runtime 收口评论跨域只读口）。"""
+    from src.domains.mgmt.repo_web_urls import issue_url as _impl
+
+    return _impl(repo_key, issue_number)
+
+
+def get_dispatch_aggregate_comment(dispatch_id: str, terminal_status: str,
+                                   revision: int = 0) -> int:
+    """组织下派聚合评论是否已写（按 revision；0=取最新 revision）。"""
+    where = "dispatch_id=%s"
+    params: tuple = (str(dispatch_id),)
+    if revision:
+        where += " AND revision=%s"
+        params += (int(revision),)
     row = fetch_one(
-        "grape_t_org_dispatch_aggregate", ["comment_posted"],
-        "dispatch_id=%s AND terminal_status=%s",
-        (str(dispatch_id), str(terminal_status)),
+        "grape_t_org_dispatch_closure", ["comment_posted"],
+        where, params, order_by="revision DESC",
     )
     return int(row[0] or 0) if row else 0
 
 
-def mark_dispatch_aggregate_comment(dispatch_id: str, terminal_status: str) -> None:
-    """记录组织下派聚合评论已写（跨域写口，幂等）。"""
+def mark_dispatch_aggregate_comment(dispatch_id: str, terminal_status: str,
+                                    revision: int = 0) -> None:
+    """记录组织下派聚合评论已写（closure 台账；按 revision 幂等）。"""
     with _mgmt_cursor(write=True) as c:
-        c.execute(
-            "INSERT OR IGNORE INTO grape_t_org_dispatch_aggregate "
-            "(id, dispatch_id, terminal_status, status, comment_posted) "
-            "VALUES (?,?,?,'pending',1)",
-            (uuid.uuid4().hex, str(dispatch_id), str(terminal_status)),
-        )
-        c.execute(
-            "UPDATE grape_t_org_dispatch_aggregate SET comment_posted=1, "
-            "updated_at=datetime('now') WHERE dispatch_id=? AND terminal_status=?",
-            (str(dispatch_id), str(terminal_status)),
-        )
+        if revision:
+            c.execute(
+                "UPDATE grape_t_org_dispatch_closure SET comment_posted=1, "
+                "updated_at=datetime('now') WHERE dispatch_id=? AND revision=?",
+                (str(dispatch_id), int(revision)),
+            )
+        else:
+            c.execute(
+                "UPDATE grape_t_org_dispatch_closure SET comment_posted=1, "
+                "updated_at=datetime('now') WHERE dispatch_id=?",
+                (str(dispatch_id),),
+            )
 
 
 def list_user_ids_by_open_id(open_id: str) -> list[str]:

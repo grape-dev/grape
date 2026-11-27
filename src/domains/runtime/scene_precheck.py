@@ -444,7 +444,8 @@ def _load_user_scene_nodes(scene_id: str, uids: set[str]):
             return nodes
     return None
 
-def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = True) -> dict:
+def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = True,
+                   skip_terminal_sre: bool = False) -> dict:
     """建单前场景可用性预校验。
 
     返回 {"ok", "problems", "warnings", "trace_id"}；problems 非空即 ok=False。
@@ -455,6 +456,9 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
     dev_scene 或内置 default 兜底）：这种场景的节点问题用户无从修复，
     转为 warnings 放行，不拦建单（否则 default 模板自带的 sre 节点会把
     所有走智能推荐的仓库全部拦死）。
+
+    skip_terminal_sre=True 仅用于组织下派：末尾 SRE/部署节点默认由组织级
+    部署流程负责，此时该节点的引擎/技能问题不阻断建单；其它节点问题照旧。
     """
     trace_id = "pc_" + uuid.uuid4().hex[:16]
     out = {"ok": True, "problems": [], "warnings": [], "trace_id": trace_id}
@@ -504,6 +508,18 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
         problems = out["problems"]
         _check_structure(nodes, cfg, problems)
         _check_nodes(nodes, scene_id, repo_key, user, cfg, problems)
+        if skip_terminal_sre and nodes:
+            last = nodes[-1] if isinstance(nodes[-1], dict) else {}
+            _tokens = " ".join(str(last.get(k) or "").lower()
+                               for k in ("id", "tag", "skill", "name"))
+            if "sre" in _tokens or "deploy" in _tokens:
+                _sre_keys = {str(last.get("id") or "").strip(),
+                             str(last.get("tag") or "").strip(), "sre"}
+                _sre_keys.discard("")
+                problems[:] = [
+                    p for p in problems
+                    if str(p.get("node_tag") or "") not in _sre_keys
+                ]
         if problems and not explicit:
             # 非用户显式选择的场景：问题降级为告警放行（用户没有可操作的修复入口）
             out["warnings"].extend(
