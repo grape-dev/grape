@@ -305,7 +305,7 @@ class TestSceneSkillUserBindingAudit:
         scene_id = f"scaip_{_unique()}"
 
         class _Client:
-            host = "10.1.2.3"
+            host = "203.0.113.7"  # TEST-NET-3 文档保留段（合规 §1.1-1-5：不可用私网段示例 IP）
 
         class _Req:
             client = _Client()
