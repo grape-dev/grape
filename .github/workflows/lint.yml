@@ -534,3 +534,10 @@ jobs:
         # 该指令与建单类技能（如用户反馈分流）冲突，会让 agent 只读收尾。
         run: |
           python -m pytest -q tests/runtime/test_autopilot_prompt_no_vcs_write_ban.py
+      - name: Feedback issue dedupe and quota regression
+        # 反馈→Issue 转换器的两个闸门（同缺陷指纹 24h 只建 1 条 / 目标仓 24h 熔断）
+        # 此前没有任何自动回归：只靠标题全等去重，同一缺陷换措辞就各建一条单。
+        # 这里显式登记，避免「本机跑绿、合入后回退」。
+        run: |
+          python -m pytest -q tests/runtime/test_feedback_defect_fp.py \
+                            tests/runtime/test_feedback_issue_converter.py

@@ -1,0 +1,226 @@
+"""缺陷指纹去重 + 24h 配额测试（2026-11-27 灌单事故回归）。
+
+事故背景
+--------
+`feedback_issue_converter` 原有的幂等只比「标题归一化全等」：agent 每次换措辞写
+标题（实测 5,606 条里 5,514 条标题不同），同一缺陷就各建一条 Issue —— 修复积压
+后 15 小时往 grape-dev/grape-skills 灌了 6,000+ 条单。
+
+本文件锁住新行为：
+- 同缺陷（锚点集一致）不同措辞的反馈 → 只建 1 条，其余标 `conversion_state='throttled'`
+- 不同缺陷 → 照常各建一条（不能误并）
+- 锚点不足（无 actual/evidence/repro 或无硬标识）→ 退回原行为，不误拦
+- 每目标仓 24h 熔断上限（FEEDBACK_ISSUE_TARGET_DAILY）生效
+- `source='user'` 真人反馈不受指纹/配额限制（稀缺信号不能被静默吞掉）
+- 跨窗口（次日）同缺陷允许再建一条
+"""
+import os
+import uuid
+from unittest import mock
+
+os.environ["DEVOPS_DB_PATH"] = os.path.join(
+    os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
+os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
+
+import src.api.feedback_issue_converter as conv
+from src.api.feedback_defect_fp import anchors_of, defect_fingerprint, parse_fields
+from src.kernel.session_manager import db, db_lock
+
+_SAME_A = ("source_agent=coding; skill=repo-x; "
+           "evidence=pre-push hook failed: distributed_locks table missing; "
+           "actual=ImportError: cannot import name branch_guard from "
+           "skills.repo.distributed_locks (skills/repo/pre_push.py:12)")
+_SAME_B = ("source_agent=coding; skill=repo-x; "
+           "evidence=distributed_locks again missing, branch_guard import broken; "
+           "actual=ImportError: cannot import name branch_guard from "
+           "skills.repo.distributed_locks (dist/pre_push.py:87) sha=e9c1f2a3b4d5")
+_DIFF = ("source_agent=coding; skill=repo-x; "
+         "evidence=env dump shows nothing; "
+         "actual=missing env grape_session_token blocks worker startup")
+
+
+def _insert(title, description, source="agent", task_id=None,
+            repo_key="gitcode:o/r", skill_name="sk-x", skill_scope="repo",
+            is_deleted=0, issue_url=""):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO user_feedback "
+            "(user_id, username, category, title, description, repo_key, status, source, "
+            "task_id, skill_id, skill_name, skill_scope, issue_url, issue_number, "
+            "converted_at, is_deleted, agent_type, fail_summary, event_seq) "
+            "VALUES (?,?,?,?,?,?,'open',?,?,?,?,?,?,?,NULL,?,?,?,?)",
+            (0, "", "bug", title, description, repo_key, source,
+             task_id or f"t-{uuid.uuid4().hex[:8]}", 0, skill_name, skill_scope,
+             issue_url, "", is_deleted, "coding", "sum", None))
+        db.commit()
+        return c.lastrowid
+
+
+def _cleanup(*fids):
+    with db_lock:
+        for f in fids:
+            db.execute("DELETE FROM user_feedback WHERE id=?", (f,))
+        db.execute("DELETE FROM feedback_issue_quota WHERE quota_key LIKE 'gitcode:o/r%'")
+        db.commit()
+
+
+def _row(fid):
+    with db_lock:
+        return db.execute(
+            "SELECT issue_url, conversion_state, defect_fp, handler_remark "
+            "FROM user_feedback WHERE id=?", (fid,)).fetchone()
+
+
+def _titles_created(m, *titles):
+    """只数「属于本用例标题」的建单调用，隔离其他测试模块残留的待转换行。"""
+    return [c for c in m.call_args_list if c.args[4] in titles]
+
+
+class TestDefectFingerprint:
+    def test_parse_fields_takes_first_occurrence(self):
+        f = parse_fields("skill=a; actual=boom; actual=later")
+        assert f["skill"] == "a" and f["actual"] == "boom"
+
+    def test_same_defect_different_noise_same_fp(self):
+        assert defect_fingerprint("gitcode:o/r", "repo-x", _SAME_A) == \
+            defect_fingerprint("gitcode:o/r", "repo-x", _SAME_B)
+
+    def test_no_anchors_no_fingerprint(self):
+        assert defect_fingerprint("gitcode:o/r", "repo-x", "actual=something went wrong") == ""
+
+    def test_soft_anchors_only_no_fingerprint(self):
+        # 全部是通用词 → 不产出指纹（否则所有反馈会被并成一条）
+        assert defect_fingerprint("gitcode:o/r", "repo-x", "actual=skill error failed") == ""
+
+    def test_anchors_drop_sha_and_numbers(self):
+        a = anchors_of("ImportError x 12 at /tmp/a.py sha=deadbeefcafe")
+        b = anchors_of("ImportError x 13 at /opt/b.py")
+        assert a == b
+
+
+class TestConverterDedupeQuota:
+    def test_same_defect_creates_one_and_throttles_rest(self):
+        f1 = _insert("pre-push 失败 distributed_locks", _SAME_A)
+        f2 = _insert("branch_guard 导入报错", _SAME_B)
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 1, "url": "u1"}) as m:
+                conv.convert_pending_feedback(limit=200)
+            assert len(_titles_created(m, "pre-push 失败 distributed_locks",
+                                       "branch_guard 导入报错")) == 1
+            r1, r2 = _row(f1), _row(f2)
+            assert r1[0] == "u1" and r2[0] == ""
+            assert r2[1] == "throttled" and "同缺陷" in (r2[3] or "")
+            assert r1[2] and r1[2] == r2[2], "指纹应落到建单行，被限流行同指纹"
+        finally:
+            _cleanup(f1, f2)
+
+    def test_throttled_row_not_rescanned(self):
+        f1 = _insert("dup A", _SAME_A)
+        f2 = _insert("dup B", _SAME_B)
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 1, "url": "u1"}) as m:
+                conv.convert_pending_feedback(limit=200)
+                conv.convert_pending_feedback(limit=200)
+            # 二轮不得再对 throttled 行建单（conversion_state 已把它移出待转换队列）
+            assert len(_titles_created(m, "dup A", "dup B")) == 1
+            assert _row(f2)[1] == "throttled"
+        finally:
+            _cleanup(f1, f2)
+
+    def test_different_defects_both_created(self):
+        f1 = _insert("缺陷一", _SAME_A)
+        f2 = _insert("缺陷二", _DIFF)
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 2, "url": "u2"}) as m:
+                conv.convert_pending_feedback(limit=200)
+            assert len(_titles_created(m, "缺陷一", "缺陷二")) == 2
+        finally:
+            _cleanup(f1, f2)
+
+    def test_unanchored_feedback_falls_back(self):
+        f1 = _insert("无锚点一", "actual=something went wrong")
+        f2 = _insert("无锚点二", "actual=something went wrong")
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 3, "url": "u3"}) as m:
+                conv.convert_pending_feedback(limit=200)
+            # 锚点不足 → 不做指纹去重，两条都建（宁可漏合并，不误并）
+            assert len(_titles_created(m, "无锚点一", "无锚点二")) == 2
+        finally:
+            _cleanup(f1, f2)
+
+    def test_target_daily_cap(self, monkeypatch):
+        monkeypatch.setenv("FEEDBACK_ISSUE_TARGET_DAILY", "1")
+        f1 = _insert("熔断一", _SAME_A)
+        f2 = _insert("熔断二", _DIFF)
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 4, "url": "u4"}) as m:
+                conv.convert_pending_feedback(limit=200)
+            assert len(_titles_created(m, "熔断一", "熔断二")) == 1
+            # 仓级熔断是「暂停」：未建的那条必须还留在待转换队列里（次日继续），
+            # 不能被标成 throttled 永久丢掉——积压期间那会吞掉真缺陷。
+            pending = [r for r in (_row(f1), _row(f2))
+                       if r[0] == "" and r[1] == ""]
+            assert len(pending) == 1
+        finally:
+            _cleanup(f1, f2)
+
+    def test_user_feedback_never_throttled(self, monkeypatch):
+        monkeypatch.setenv("FEEDBACK_ISSUE_DEFECT_DAILY", "1")
+        f1 = _insert("agent 同缺陷", _SAME_A)
+        f2 = _insert("用户反馈同缺陷", _SAME_A, source="user")
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 5, "url": "u5"}) as m:
+                conv.convert_pending_feedback(limit=200)
+            assert len(_titles_created(m, "agent 同缺陷", "用户反馈同缺陷")) == 2
+            assert _row(f2)[0] == "u5"
+        finally:
+            _cleanup(f1, f2)
+
+    def test_next_window_allows_same_defect_again(self, monkeypatch):
+        f1 = _insert("窗口一", _SAME_A)
+        f2 = None
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 6, "url": "u6"}) as m:
+                conv.convert_pending_feedback(limit=200)
+                f2 = _insert("窗口二", _SAME_B)
+                monkeypatch.setattr(conv, "_quota_window", lambda now=None: "29990102")
+                conv.convert_pending_feedback(limit=200)
+            assert len(_titles_created(m, "窗口一", "窗口二")) == 2
+        finally:
+            _cleanup(f1, *([f2] if f2 else []))
