@@ -3671,6 +3671,10 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
                        user: dict = Depends(get_current_user_or_api_key),
                        p: str = Depends(_provider)):
     _per_page = min(per_page, _PR_COMMENTS_MAX_PER_PAGE)
+    # QA round-10 F2（A14）：默认 order 可经 GRAPE_PR_COMMENTS_ORDER_DEFAULT=asc
+    # 回切旧行为（破坏性变更已登记 breaking_changes，本开关为消费方过渡期通道）。
+    if order == "desc" and os.environ.get("GRAPE_PR_COMMENTS_ORDER_DEFAULT", "desc").strip().lower() == "asc":
+        order = "asc"
     _token = _repo_token(owner, repo, user, p)
     if order == "asc":
         # Issue #3608：order=asc 保留旧行为——只透传调用方显式给的分页参数。

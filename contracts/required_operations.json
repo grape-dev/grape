@@ -841,6 +841,22 @@
         "now": "404 + error_code=ref_not_found（回带 ref/path）",
         "reason": "#3317/#3518/#4455 静默成功语义修复——证据链错标",
         "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref"
+      },
+      {
+        "operationId": "gitrepo_pulls_comments_list",
+        "field": "order 默认值",
+        "was": "上游升序首页（最新评论在末页，列表最后一条=最新）",
+        "now": "默认按时间倒序回读最新一页（order=asc 显式保留旧行为）",
+        "reason": "#3608 create 假成功回验——默认读回最新评论，旧调用方显式 order=asc 完全兼容",
+        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）"
+      },
+      {
+        "operationId": "skills_detail",
+        "field": "鉴权依赖",
+        "was": "get_current_user_or_api_key_or_admin（管理台 JWT 可读官方技能 200）",
+        "now": "get_current_user_or_api_key（管理台 JWT 401）",
+        "reason": "管理台账号仅可访问官方技能的守卫随权限归一移除，管理台读 skills 不再放行",
+        "migration": "管理台改用个人身份（用户级 grape_ Key / API Key）访问 skills_detail"
       }
     ]
   }

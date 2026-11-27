@@ -645,6 +645,13 @@ def _skill_read_access(scope: str, owner_id: str, skill_id: int, user: dict,
     注意：本谓词只做「读授权」判定；list 的可见性过滤（哪些技能出现在列表中）
     仍由 `_skill_scope_conditions` 负责——可见但不可读时由 readable=False 显式标注。
     """
+    # Issue #3855（QA round-10 F2 恢复）：管理台 JWT（token_type='admin'）读能力
+    # 仅限官方技能——admin_accounts.id 与 grape_accounts.id 两套独立序列，放行到
+    # user/repo 分支会按撞号 id 读到他人私有技能（confused deputy）。
+    if str(user.get("token_type") or "") == "admin":
+        if scope == "official":
+            return True, "official"
+        return False, "admin_official_only"
     if scope == "official":
         return True, "official"
     if scope == "user":
@@ -1259,7 +1266,7 @@ def download_skill_zip_by_id(skill_id: Annotated[int, Path(description="技能 i
 
 @router.get("/by-id/{skill_id}", operation_id="skills_detail", summary="Skill detail (incl. SKILL.md)", description="Skill detail including SKILL.md. Access: official public, user=owner, repo=managed by caller. Issue #4018: skills_list items carry access/readable flags computed by this same predicate — a list item readable=true reads 200 here, readable=false reads 403 with guidance.")
 def get_skill_detail_by_id(skill_id: Annotated[str, Path(description="技能 id 或技能名（Issue #630）：纯数字按 id 精确查询；非数字按 skill_name 解析（本人 user 技能 > 可见 repo 技能 > official），未知名称返回 404 而非 422")],
-                           user: dict = Depends(get_current_user_or_api_key),
+                           user: dict = Depends(get_current_user_or_api_key_or_admin),
                            repo: Annotated[str, Query(description="可选仓库上下文，取值 owner/repo（$REPO_FULL_NAME 形式；另接受可选 gitcode:/github: 前缀）——repo 级技能读授权判定用（Issue #3924）；缺省不改变既有判定")] = ""):
     """返回技能详情（含 SKILL.md 内容）——支持技能 id 或技能名（Issue #630）。
 
