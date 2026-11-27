@@ -19,6 +19,8 @@
    （不看请求里的 owner/repo 字面量，否则等于客户端自称）。
 2. **受控入口**：`cross_link=true`（服务端派生来源仓+任务 Issue 号）或显式
    `source_repo`+`source_issue`（必须与会话一致，否则 403）。同仓请求不受影响。
+   来源单号只能由服务端解析：任务号不可确定（chat / 无任务上下文）时显式声明的
+   `source_issue` 不可采信（`reason=source_issue_unknown`，403），**不注入来源块**。
 3. **探测**：跨仓放行同样要求目标仓 Issue 存在（探测在目标仓），探测异常/未提供通道 → fail-closed；
    **同号不同仓不算同单**（跳过 `target==task` 早退）。
 4. **拒绝语义**：授权拒绝 → 403 `CROSS_REPO_DENIED`（`reason=cross_repo`）；一致性冲突 → 409

@@ -23,6 +23,9 @@
 ### In Scope
 - 会话作用域三态（同仓 / 跨仓 / 不适用）+ 受控跨仓入口（`cross_link` / `source_repo`+`source_issue`）。
 - 跨仓授权由服务端判定：来源仓身份 = 会话 token 的 `repo_key`，客户端声明只作校验。
+- 来源单号**只**取服务端从会话解析出的任务 Issue：服务端无任务号时（chat / 无任务上下文 /
+  伪 Issue id）客户端声明的 `source_issue` 一律不可采信 → 403（`reason=source_issue_unknown`），
+  不回填来源、不写上游。
 - 目标仓 Issue 存在性探测（fail-closed），放行落审计（source/target repo_key）。
 - 归并/转交建单时服务端回填来源链接。
 - 拒绝语义细分：403 `CROSS_REPO_DENIED`（`reason=cross_repo`）与 409 `ISSUE_ASSERT_MISMATCH` 并存。

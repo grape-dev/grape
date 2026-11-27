@@ -1167,7 +1167,8 @@ def _release_guard_cross_repo(user: dict, *, owner: str, repo: str, provider: st
     - `state`：`same_repo` / `cross_repo` / `not_applicable`；
     - `granted`：跨仓授权是否成立（服务端核验通过）；
     - `source_repo_key` / `target_repo_key`：审计与来源回填用的两侧仓库标识；
-    - `source_issue`：来源任务 Issue 号（服务端解析，客户端声明仅作校验）；
+    - `source_issue`：来源任务 Issue 号——**只**取服务端从会话解析出的任务号（None 表示
+      不可确定，此时 `granted` 恒 False、不回传客户端声明值）；客户端声明仅作一致性校验；
     - `reason`：未授权因由（`source_not_declared` / `source_repo_mismatch` /
       `source_issue_mismatch` / `source_issue_unknown`）。
 
@@ -1201,14 +1202,16 @@ def _release_guard_cross_repo(user: dict, *, owner: str, repo: str, provider: st
     if declared_repo and not same_repo_key(to_repo_key(declared_repo, provider), session_repo):
         ctx["reason"] = "source_repo_mismatch"
         return ctx
-    if declared_issue is not None and task_issue_num is not None and declared_issue != task_issue_num:
-        ctx["reason"] = "source_issue_mismatch"
-        return ctx
-    ctx["source_issue"] = declared_issue if declared_issue is not None else task_issue_num
-    if ctx["source_issue"] is None:
-        # 来源单号不可确定 → 无法产出可追溯的来源链接，fail-closed。
+    if task_issue_num is None:
+        # 来源单号**只能**由服务端从会话任务上下文解析得出；服务端无任务号时，
+        # 客户端声明的 source_issue 不可作为「已核验来源」（否则任何会话都能自称
+        # 跨仓归并留痕）。fail-closed，且不回传声明值供下游回填。
         ctx["reason"] = "source_issue_unknown"
         return ctx
+    if declared_issue is not None and declared_issue != task_issue_num:
+        ctx["reason"] = "source_issue_mismatch"
+        return ctx
+    ctx["source_issue"] = task_issue_num
     ctx["granted"] = True
     return ctx
 
@@ -1297,28 +1300,30 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
         _cross = ctx.get("state") == _SCOPE_CROSS_REPO
         _granted = bool(ctx.get("granted"))
 
-        # 任务 Issue 不可确定时维持 #2225 fail-open（不因跨仓判定阻断无上下文会话）。
-        if _cross and task_issue:
-            if ctx.get("requested") and not _granted:
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "error_code": "CROSS_REPO_DENIED", "reason": REASON_CROSS_REPO,
-                    "message": (
-                        f"跨仓写入被拒绝：{operation} 目标 Issue #{target_issue} 属于另一个仓库"
-                        f"（{_target_rk}），当前会话 token 的仓库作用域为 "
-                        f"{ctx.get('source_repo_key') or '-'}；请求声明的来源身份未通过核验"
-                        f"（{ctx.get('reason')}）。来源仓由服务端按会话 token 判定，"
-                        f"不接受客户端自称，确实来自本任务仓时请传 cross_link=true 或"
-                        f" source_repo=<本任务仓> 与 source_issue=<本任务 Issue>。"),
-                    "hint": reason_hint(REASON_CROSS_REPO)})
-            if target_issue is not None and not _granted:
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "error_code": "CROSS_REPO_DENIED", "reason": REASON_CROSS_REPO,
-                    "message": (
-                        f"跨仓写入被拒绝：{operation} 目标 Issue #{target_issue} 位于另一个仓库"
-                        f"（{_target_rk}），当前会话 token 的仓库作用域为 "
-                        f"{ctx.get('source_repo_key') or '-'}。allow_cross_issue 只对本仓会话"
-                        f"生效；跨仓归并/转交留痕请走受控入口（同一请求体传 cross_link=true）。"),
-                    "hint": reason_hint(REASON_CROSS_REPO)})
+        # 任务 Issue 不可确定时维持 #2225 fail-open（不因跨仓判定阻断无上下文会话）；
+        # 但**显式声明了来源身份却无法核验**（requested 且未 granted，如
+        # source_issue_unknown）仍 fail-closed——否则客户端可自报来源单号伪造留痕。
+        if _cross and ctx.get("requested") and not _granted:
+            _target_desc = f"Issue #{target_issue}" if target_issue is not None else "新建 Issue"
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "CROSS_REPO_DENIED", "reason": REASON_CROSS_REPO,
+                "message": (
+                    f"跨仓写入被拒绝：{operation}（{_target_desc}）属于另一个仓库"
+                    f"（{_target_rk}），当前会话 token 的仓库作用域为 "
+                    f"{ctx.get('source_repo_key') or '-'}；请求声明的来源身份未通过核验"
+                    f"（{ctx.get('reason')}）。来源仓由服务端按会话 token 判定，"
+                    f"不接受客户端自称，确实来自本任务仓时请传 cross_link=true 或"
+                    f" source_repo=<本任务仓> 与 source_issue=<本任务 Issue>。"),
+                "hint": reason_hint(REASON_CROSS_REPO)})
+        if _cross and task_issue and target_issue is not None and not _granted:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "CROSS_REPO_DENIED", "reason": REASON_CROSS_REPO,
+                "message": (
+                    f"跨仓写入被拒绝：{operation} 目标 Issue #{target_issue} 位于另一个仓库"
+                    f"（{_target_rk}），当前会话 token 的仓库作用域为 "
+                    f"{ctx.get('source_repo_key') or '-'}。allow_cross_issue 只对本仓会话"
+                    f"生效；跨仓归并/转交留痕请走受控入口（同一请求体传 cross_link=true）。"),
+                "hint": reason_hint(REASON_CROSS_REPO)})
 
         _use_gate = bool(allow_cross_issue or (_cross and _granted))
         # issues create 无「目标 Issue 号」维度：跨仓授权只用于来源回填与放开锚点断言，

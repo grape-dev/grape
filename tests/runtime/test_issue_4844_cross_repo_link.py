@@ -254,6 +254,89 @@ def test_source_issue_mismatch_is_403(monkeypatch):
         app.dependency_overrides.clear()
 
 
+# ---------- 服务端无任务 Issue：客户端声明不能充当已核验来源 ----------
+
+def _no_task_issue(monkeypatch):
+    """会话存在但服务端解析不到任务 Issue（chat / 无任务上下文 / 伪 Issue id）。"""
+    calls = _wire(monkeypatch)
+    monkeypatch.setattr(release_guard, "resolve_session_task_issue", lambda user: None)
+    return calls
+
+
+def test_declared_source_without_server_task_issue_is_403_and_no_write(monkeypatch):
+    """服务端解析不到任务号时，客户端自称 source_issue 不得被当作已核验来源。"""
+    calls = _no_task_issue(monkeypatch)
+    client = _client()
+    try:
+        resp = client.post(f"/api/git-repo/o/dst/issues/{DST_CHILD}/comments",
+                           json={"body": "伪造归并留痕", "source_repo": "o/src",
+                                 "source_issue": "99999"})
+        assert resp.status_code == 403, resp.text
+        detail = resp.json()["detail"]
+        assert detail["error_code"] == "CROSS_REPO_DENIED"
+        assert "source_issue_unknown" in detail["message"]
+        assert calls == [], "未核验来源不得触达上游写入（探测/写入）"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_chat_session_declared_source_without_task_issue_is_403(monkeypatch):
+    """chat 会话 resolve 恒为 None：声明的跨仓来源同样不可采信。"""
+    calls = _no_task_issue(monkeypatch)
+    client = _client(_user(agent_type="chat"))
+    try:
+        resp = client.post(f"/api/git-repo/o/dst/issues/{DST_CHILD}/comments",
+                           json={"body": "x", "source_repo": "o/src", "source_issue": "99999"})
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"]["error_code"] == "CROSS_REPO_DENIED"
+        assert calls == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_cross_link_without_server_task_issue_is_403(monkeypatch):
+    """cross_link 需服务端派生任务号；无任务号时无法产出可追溯来源 → fail-closed。"""
+    calls = _no_task_issue(monkeypatch)
+    client = _client()
+    try:
+        resp = client.post(f"/api/git-repo/o/dst/issues/{DST_CHILD}/comments",
+                           json={"body": "x", "cross_link": True})
+        assert resp.status_code == 403, resp.text
+        assert "source_issue_unknown" in resp.json()["detail"]["message"]
+        assert calls == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_declared_source_without_task_issue_does_not_inject_on_create(monkeypatch):
+    """建单无目标号：服务端无任务号时不回填来源块（不给伪造留痕的落点）。"""
+    calls = _no_task_issue(monkeypatch)
+    client = _client()
+    try:
+        resp = client.post("/api/git-repo/o/dst/issues",
+                           json={"title": "归并目标单", "body": "正文",
+                                 "source_repo": "o/src", "source_issue": "99999"})
+        assert resp.status_code == 403, resp.text
+        assert calls == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_cross_repo_ctx_without_task_issue_is_not_granted():
+    """单元语义：task_issue=None 时 grant 必为 False，且不回传客户端声明号。"""
+    ctx = git_repo_api._release_guard_cross_repo(
+        _user(), owner="o", repo="dst", provider="gitcode",
+        source_repo="o/src", source_issue="99999", cross_link=False, task_issue=None)
+    assert ctx["state"] == "cross_repo"
+    assert ctx["granted"] is False
+    assert ctx["reason"] == "source_issue_unknown"
+    assert ctx["source_issue"] is None
+    # 无声明 + 无任务号：同一 fail-closed 结论（不回显任何来源号）
+    ctx = git_repo_api._release_guard_cross_repo(
+        _user(), owner="o", repo="dst", provider="gitcode", task_issue=None)
+    assert ctx["granted"] is False and ctx["source_issue"] is None
+
+
 def test_target_missing_in_target_repo_is_fail_closed_409(monkeypatch):
     _wire(monkeypatch)
 
