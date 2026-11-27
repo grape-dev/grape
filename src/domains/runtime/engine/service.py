@@ -2914,13 +2914,16 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
 
 
 def _db_lock_held() -> bool:
-    """本线程是否已持有进程级 db_lock（决定读路径是否需要看未提交写）。"""
-    _raw = getattr(db_lock, "_lock", db_lock)
-    _chk = getattr(_raw, "_is_owned", None)
+    """本线程是否已持有进程级 db_lock（读路径判断是否需要看到未提交写）。
+
+    判据实现在 kernel（服务/路由三处读路径共用一份），这里只做薄封装；
+    探测不可用时按未持锁处理（读路径 fail-open）。
+    """
     try:
-        return bool(_chk()) if _chk is not None else False
-    except Exception as _e:  # noqa: BLE001 - 私有 API 探测失败按未持锁处理（读路径 fail-open）
-        log.debug(f"db_lock ownership probe failed: {_e}")
+        from src.kernel.db_registry import db_lock_held as _kernel_held
+        return _kernel_held()
+    except Exception as _e:  # noqa: BLE001 - 判据不可用按未持锁处理（fail-open）
+        log.debug(f"db_lock ownership probe unavailable: {_e}")
         return False
 
 

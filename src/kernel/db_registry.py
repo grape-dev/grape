@@ -684,20 +684,103 @@ def cursor_for(domain: str, write: bool = False):
 #: 上报的 worker 路径上，建连开销反而比原来等锁更贵。
 _local_read = threading.local()
 
+#: 回落告警只在首次见到某域时打一条（读路径是高频入口，不能每次打日志）。
+_READ_FALLBACK_WARNED: set[str] = set()
 
-def _sqlite_backend() -> bool:
-    """SQLite 后端 = 单库/测试拓扑（不存在域独立连接）。"""
-    return (os.environ.get("DEVOPS_DB_BACKEND") or "").strip().lower() == "sqlite"
+
+def db_lock_held() -> bool:
+    """本线程是否已持有进程级 db_lock（读路径判断是否必须看到未提交写）。
+
+    生产 db_lock 是 TrackedRLock（组合包装），可判定的 `_is_owned` 在底层
+    threading.RLock 上；探测不到按「未持锁」处理（读路径 fail-open）。
+    """
+    try:
+        from src.kernel.session_manager import db_lock as _plock
+    except Exception as _e:  # noqa: BLE001 - 导入失败按未持锁处理
+        log.debug(f"db_lock import for ownership probe failed: {_e}")
+        return False
+    _raw = getattr(_plock, "_lock", _plock)
+    _chk = getattr(_raw, "_is_owned", None)
+    try:
+        return bool(_chk()) if _chk is not None else False
+    except Exception as _e:  # noqa: BLE001 - 私有 API 探测失败按未持锁处理
+        log.debug(f"db_lock ownership probe failed: {_e}")
+        return False
+
+
+def _single_db_topology() -> bool:
+    """单库/测试拓扑判定（口径与 mysql_compat.get_db_backend 一致）。
+
+    只有 MySQL 后端才存在「域独立连接」这回事。后端解析失败时按单库处理：
+    宁可回落拿锁，也不连到一个与当前 db 对象无关的 DSN。
+    """
+    try:
+        from src.kernel.mysql_compat import get_db_backend
+        return get_db_backend() != "mysql"
+    except Exception as _e:  # noqa: BLE001 - 解析失败按单库处理（回落更安全）
+        log.debug(f"db backend probe failed: {_e}")
+        return True
+
+
+def _warn_read_fallback(domain: str, reason: str, *details) -> None:
+    if domain in _READ_FALLBACK_WARNED:
+        return
+    _READ_FALLBACK_WARNED.add(domain)
+    log.warning(f"read path falls back to locked cursor: domain={domain} reason={reason} "
+                + " ".join(str(x) for x in details))
+
+
+def _own_read_matches_primary(domain: str) -> bool:
+    """本域进程锁外读是否安全：DSN 库名必须等于进程主库名。
+
+    本域进程（route=local）的写走进程主库；若 GRAPE_DSN_<DOMAIN> 与
+    DEVOPS_DB_NAME 不一致（换库/灰度/配置漂移），锁外读会落到另一个库的同名表，
+    正是 route_of 收敛要消灭的「读错库」形态。此时宁可回落原路径（拿锁读主库）。
+    跨域读取（route=domain）本来就按该域自己的 DSN 建连，不受此约束。
+    """
+    try:
+        route = route_of(domain)
+    except Exception as _e:  # noqa: BLE001 - 跨域缺 DSN：按不安全处理
+        _warn_read_fallback(domain, "route_unavailable", _e)
+        return False
+    if route == "domain":
+        return True
+    _primary = (os.environ.get("DEVOPS_DB_NAME") or "").strip()
+    _dsn_db = database_of(domain)
+    if _primary and _dsn_db and _primary == _dsn_db:
+        return True
+    _warn_read_fallback(domain, "dsn_primary_mismatch",
+                        f"dsn_db={_dsn_db or '-'}", f"primary_db={_primary or '-'}")
+    return False
+
+
+def _read_needs_ping(domain: str) -> bool:
+    seen = getattr(_local_read, "alive_at", None)
+    if not seen:
+        return True
+    return (time.time() - float(seen.get(domain, 0.0) or 0.0)) >= _PING_IDLE_SECONDS
+
+
+def _read_mark_alive(domain: str) -> None:
+    seen = getattr(_local_read, "alive_at", None)
+    if seen is None:
+        seen = {}
+        _local_read.alive_at = seen
+    seen[domain] = time.time()
 
 
 def _read_conn(domain: str):
-    """该线程的只读域连接：复用 + 空闲节流探活，断了丢弃重建。"""
+    """该线程的只读域连接：复用 + 空闲节流探活，断了丢弃重建。
+
+    探活时间戳独立于 domain_db 的 `_local.alive_at`——共用会让一条刚探活的连接
+    替另一条已死连接免掉 ping，随后 execute 直接抛 InterfaceError。
+    """
     conns = getattr(_local_read, "conns", None)
     if conns is None:
         conns = {}
         _local_read.conns = conns
     conn = conns.get(domain)
-    if conn is not None and _needs_liveness_check(domain):
+    if conn is not None and _read_needs_ping(domain):
         try:
             _bounded_ping(conn, _PING_TIMEOUT_SECONDS)
         except Exception as _e:  # noqa: BLE001 - 探活失败即丢弃重建，读路径必须 fail-open
@@ -709,10 +792,11 @@ def _read_conn(domain: str):
             conns.pop(domain, None)
             conn = None
         else:
-            _mark_alive(domain)
+            _read_mark_alive(domain)
     if conn is None:
         conn = _new_conn(domain, autocommit=True)
         conns[domain] = conn
+        _read_mark_alive(domain)
     return conn
 
 
@@ -720,20 +804,21 @@ def _read_conn(domain: str):
 def read_cursor_for(domain: str):
     """只读游标：锁外 + 连接复用。写路径一律继续用 cursor_for / transaction_for。
 
-    分工口径：
-      - 单库/测试拓扑、或该域没有自有 DSN → 回落 `cursor_for`（原行为，零回归）；
-      - 多库拓扑、有 DSN → 线程本地只读连接：autocommit=True 不产生悬挂事务，
-        不进进程主库池，也不需要 db_lock。
-    为什么安全：pymysql 连接绑定创建它的线程，线程本地连接天然按线程隔离；
-    纯读不参与「同一连接上的写序列」，把它挂在全局锁上只会一起排队。
-    调用方若本身已在 db_lock 临界区内（需要看到未提交写），不得改用本函数。
+    回落口径（任一命中就走原路径，行为与改动前完全一致）：
+      - 单库/测试拓扑（后端不是 MySQL，与 get_db_backend 同口径）；
+      - 未启用跨域能力（GRAPE_DOMAIN_LIB=0）或该域没有自有 DSN；
+      - 本域进程的 DSN 库名与进程主库名不一致（读错库比拿锁更危险）。
+    其余情况用线程本地只读连接：autocommit=True 不产生悬挂事务、不进进程主库池、
+    也不需要 db_lock。pymysql 连接绑定创建线程，线程本地天然按线程隔离。
+
+    调用方本身已在 db_lock 临界区内（需要看到未提交写）时不得用本函数——
+    用 `db_lock_held()` 判定后回落 cursor_for。
     """
     d = (domain or "").lower()
     if d not in _VALID:
         raise ValueError(f"unknown domain: {d}")
-    # SQLite 后端就是单库拓扑：没有域独立连接这回事，必须回落原路径，
-    # 否则测试/单库环境会连到一个与当前 db 对象无关的 DSN。
-    if _sqlite_backend() or not (lib_enabled() and dsn_of(d)):
+    if (not lib_enabled()) or _single_db_topology() or not dsn_of(d) \
+            or not _own_read_matches_primary(d):
         with cursor_for(d) as c:
             yield c
         return

@@ -3639,7 +3639,12 @@ def _any_cursor(write: bool = False):
             yield c
         return
     # 读分支走锁外线程本地只读连接：卡片/列表这类高频读不再与写路径一起排队，
-    # 连接复用不做每次建连（写分支保持原路径）。
+    # 连接复用不做每次建连。但调用方本就在 db_lock 临界区内时必须走原路径，
+    # 否则读不到同线程未提交的写（read-your-write 静默丢失）。
+    if db_registry.db_lock_held():
+        with db_registry.cursor_for("runtime") as c:
+            yield c
+        return
     with db_registry.read_cursor_for("runtime") as c:
         yield c
 
