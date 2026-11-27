@@ -614,6 +614,22 @@ async def stop_event_tasks(app, h: dict) -> None:
 # Worker 进程（grape_worker_server :38082）
 # ===========================================================================
 
+def probe_local_runtimes_once() -> int:
+    """本机引擎探测一轮（10 分钟循环的执行体，供单测直接调用）。
+
+    Issue #4807：「发现 → 探测 → 扫描技能 → 完整快照落库」与手动刷新端点
+    （``mgmt/routes/settings.py::refresh_agent_runtimes``）共用
+    ``mgmt.user.local_runtimes.probe_and_persist_local_runtimes``，两处不再各写一份
+    口径（此前分叉导致已卸载引擎的 installed 不回落 0、本机直连卡片该隐藏却不隐藏）。
+
+    Returns:
+        本轮探测到的**已安装**引擎数（日志口径；落库的是完整快照）。
+    """
+    from src.domains.mgmt.user.local_runtimes import probe_and_persist_local_runtimes
+
+    return len(probe_and_persist_local_runtimes()["installed"])
+
+
 async def start_worker_tasks(app, include_sweep_tasks: bool = True,
                              include_table_maintenance: bool = True) -> dict:
     """Worker 进程定时任务（设计 §5.3）。返回关闭句柄字典。
@@ -650,28 +666,9 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
     # 本机直连引擎周期重探（方案 C，local-direct-health-probe-design.md）：每 10 分钟探测
     try:
         async def _local_probe_loop():
-            import time as _t
-            from src.domains.runtime.engine.registry import discover_runtimes
             while True:
-                def _run():
-                    from src.domains.runtime.engine.local_probe import probe_local_engines
-                    from src.domains.runtime.engine.agent import _scan_local_skills_with_detail
-                    from src.domains.mgmt.user import db as user_db
-                    import socket as _sock
-                    _hostname = engine_host()
-                    probed = probe_local_engines(discover_runtimes())
-                    installed = [r for r in probed if r.get("installed")]
-                    for r in installed:
-                        _name = (r.get("name") or "").strip().lower()
-                        r["local_skills_detail"] = _scan_local_skills_with_detail(_name)
-                        r["local_skills"] = [s["name"] for s in r["local_skills_detail"]]
-                    # Issue #4807：完整快照落库（含未安装引擎）→ 已卸载引擎 installed
-                    # 回落 0，设备列表隐藏本机直连卡片；未安装条目不会新增行。
-                    if probed:
-                        user_db.save_agent_runtimes(probed, host_name=_hostname)
-                    return len(installed)
                 try:
-                    n = await asyncio.to_thread(_run)
+                    n = await asyncio.to_thread(probe_local_runtimes_once)
                     log.info(f"Local probe loop: refreshed {n} local engine(s)")
                 except Exception as e:
                     log.warning(f"Local probe failed: {e}")

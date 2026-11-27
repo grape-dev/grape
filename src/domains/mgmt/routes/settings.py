@@ -2195,29 +2195,14 @@ def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
     P0 修复：save_agent_runtimes 可能因 MySQL Lock wait timeout (1205) 抛异常，
     这里接住返回 500 JSON 而非让异常冒泡导致 uvicorn 进程崩溃（→ 502）。
     """
-    from src.domains.runtime.public import discover_runtimes
-    from src.domains.runtime.public import probe_local_engines
-    from src.domains.runtime.public import _scan_local_skills
-    from src.domains.mgmt.user import db as user_db
+    from src.domains.mgmt.user.local_runtimes import probe_and_persist_local_runtimes
     from src.kernel.config import log
-    _hostname = engine_host()
     try:
-        discovered = discover_runtimes()
-        probed = probe_local_engines(discovered)
-        installed = [r for r in probed if r.get("installed")]
-
-        # 扫描本机 local_skills 详情并注入（仅已安装引擎）
-        from src.domains.runtime.public import _scan_local_skills_with_detail
-        for r in installed:
-            _name = (r.get("name") or "").strip().lower()
-            r["local_skills_detail"] = _scan_local_skills_with_detail(_name)
-            r["local_skills"] = [s["name"] for s in r["local_skills_detail"]]
-
-        # Issue #4807：持久化完整探测快照（含未安装引擎）——已卸载引擎的 installed
-        # 标记回落 0，设备列表据此隐藏本机直连卡片；未安装条目不会新增 runtime 行。
+        # Issue #4807：探测 → 扫描技能 → 完整快照落库收口到共享 helper，与
+        # api/server_tasks.py 的 10 分钟周期循环同口径（此前两处各写一份，口径分叉：
+        # 已卸载引擎的 installed 不会回落 0，本机直连设备卡片该隐藏却不隐藏）。
         # 响应仍只回已安装引擎，保持既有刷新口径。
-        user_db.save_agent_runtimes(probed, host_name=_hostname)
-        return {"runtimes": installed}
+        return {"runtimes": probe_and_persist_local_runtimes()["installed"]}
     except Exception as e:
         log.warning(f"refresh_agent_runtimes failed: {e}")
         from fastapi import HTTPException

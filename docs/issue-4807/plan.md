@@ -12,8 +12,11 @@
 
 | 文件 | 改动 |
 |------|------|
-| `src/domains/mgmt/routes/settings.py` | `_build_runtime_devices` 仅用 `installed` 的本机引擎合成设备；`refresh_agent_runtimes` 持久化完整探测快照，响应仍只回已安装引擎 |
-| `src/api/server_tasks.py` | 10 分钟本机探测循环持久化完整快照（含未安装引擎），日志/返回值仍按已安装计数 |
+| `src/domains/mgmt/user/local_runtimes.py`（新增） | 共享编排 `probe_and_persist_local_runtimes`：发现 → 探测 → 扫描已安装引擎技能 → 完整快照落库（含未安装引擎），返回 `{"probed", "installed"}`。手动刷新与周期循环共用，消除本单根因级的口径重复 |
+| `src/domains/mgmt/routes/settings.py` | `_build_runtime_devices` 仅用 `installed` 的本机引擎合成设备；`refresh_agent_runtimes` 改调共享 helper（响应仍只回已安装引擎） |
+| `src/api/server_tasks.py` | 10 分钟本机探测循环执行体提为模块级 `probe_local_runtimes_once()` 并改调共享 helper（完整快照落库、返回值只计已安装） |
+| `tests/runtime/test_issue_4807_local_device_visibility.py` | 7 例：隐藏、恢复无重复、已安装但离线仍展示、凭据设备不受影响、手动刷新完整快照、周期循环共用落库口径 |
+| `.github/workflows/lint.yml` | 登记本单 7 例 pytest step（逐文件列举、无全量兜底，不登记则合入后不可复算） |
 | `src/api/frontend/app/src/views/RuntimesView.vue` | 无改动，直接消费后端过滤结果 |
 
 ## 恢复路径

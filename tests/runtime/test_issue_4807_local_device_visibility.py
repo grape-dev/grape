@@ -7,6 +7,8 @@
 3. 凭据类 worker 设备（active、无引擎）行为不受影响。
 4. 手动刷新持久化完整探测快照（含未安装引擎），使已卸载引擎 installed 回落 0。
 5. 本机发现引擎但引擎离线（installed=1、healthy=0）→ 引擎卡片与 Worker 设备卡片都不隐藏。
+6. 10 分钟本机探测循环（`api/server_tasks.probe_local_runtimes_once`）与手动刷新同口径：
+   完整快照（含未安装引擎）落库，返回值只计已安装引擎。
 """
 import hashlib
 import os
@@ -152,7 +154,7 @@ def test_refresh_persists_full_snapshot_including_uninstalled(monkeypatch):
     monkeypatch.setattr(runtime_public, "probe_local_engines",
                         lambda discovered: [{"name": _ENGINE, "installed": False,
                                              "healthy": False, "probe_status": "failed"}])
-    monkeypatch.setattr(runtime_public, "_scan_local_skills_with_detail", lambda name: [])
+    monkeypatch.setattr(runtime_public, "scan_local_skills_with_detail", lambda name: [])
     captured = {}
     monkeypatch.setattr(user_db, "save_agent_runtimes",
                         lambda agents, host_name="": captured.update(agents=agents, host=host_name))
@@ -161,3 +163,39 @@ def test_refresh_persists_full_snapshot_including_uninstalled(monkeypatch):
     assert out == {"runtimes": []}, out
     assert captured["agents"] == [{"name": _ENGINE, "installed": False,
                                    "healthy": False, "probe_status": "failed"}], captured
+
+
+def test_probe_loop_shares_refresh_persist_path(monkeypatch):
+    """10 分钟周期探测循环与手动刷新共用落库口径（Issue #4807 复审 Optional）。
+
+    循环此前用另一份「探测 → 扫描 → 落库」代码，两处口径已分叉一次；本用例把循环
+    执行体 ``probe_local_runtimes_once`` 直接固化在同一组断言上：完整快照（含未安装
+    引擎）落库，返回值只计已安装引擎。
+    """
+    _clean()
+    import src.domains.runtime.public as runtime_public
+    from src.domains.mgmt.user import db as user_db
+    from src.api.server_tasks import probe_local_runtimes_once
+
+    monkeypatch.setattr(runtime_public, "discover_runtimes",
+                        lambda: [{"name": _ENGINE, "installed": True},
+                                 {"name": _ENGINE + "-gone", "installed": False}])
+    monkeypatch.setattr(runtime_public, "probe_local_engines",
+                        lambda discovered: [{"name": _ENGINE, "installed": True,
+                                             "healthy": True, "probe_status": "ok"},
+                                            {"name": _ENGINE + "-gone", "installed": False,
+                                             "healthy": False, "probe_status": "missing"}])
+    monkeypatch.setattr(runtime_public, "scan_local_skills_with_detail",
+                        lambda name: [{"name": "t4807-skill"}])
+    captured = {}
+    monkeypatch.setattr(user_db, "save_agent_runtimes",
+                        lambda agents, host_name="": captured.update(agents=agents, host=host_name))
+
+    assert probe_local_runtimes_once() == 1
+    assert [a["name"] for a in captured["agents"]] == [_ENGINE, _ENGINE + "-gone"], captured
+    # 未安装引擎同样进快照（installed 才能回落 0），但不扫描技能、不新增 runtime 行
+    uninstalled = captured["agents"][1]
+    assert uninstalled["installed"] is False, uninstalled
+    assert "local_skills_detail" not in uninstalled, uninstalled
+    assert captured["agents"][0]["local_skills_detail"] == [{"name": "t4807-skill"}], captured
+    assert captured["host"], captured
