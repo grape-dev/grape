@@ -213,7 +213,7 @@ const STATUSES_5 = [
     assert.ok(/tk\.is_pr_event/.test(VIEW.match(/const agentStatusCardHtml = computed[\s\S]*?\n\}\)/)[0]))
   })
 
-  console.log('\n#4707 全部通过 (' + passed + '/13)')
+  console.log('\n#4707 全部通过 (' + passed + '/15)')
 })().catch(function (e) {
   console.error(e && e.stack ? e.stack : e)
   process.exit(1)
