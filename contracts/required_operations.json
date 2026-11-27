@@ -853,10 +853,10 @@
       {
         "operationId": "skills_detail",
         "field": "鉴权依赖",
-        "was": "get_current_user_or_api_key_or_admin（管理台 JWT 可读官方技能 200）",
-        "now": "get_current_user_or_api_key（管理台 JWT 401）",
-        "reason": "管理台账号仅可访问官方技能的守卫随权限归一移除，管理台读 skills 不再放行",
-        "migration": "管理台改用个人身份（用户级 grape_ Key / API Key）访问 skills_detail"
+        "was": "get_current_user_or_api_key_or_admin + 管理台限官方技能守卫在 detail 局部（Issue #3855）",
+        "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
+        "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
+        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
       }
     ]
   }
