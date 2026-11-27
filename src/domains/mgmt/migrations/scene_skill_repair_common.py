@@ -83,23 +83,11 @@ def rewrite_nodes(nodes: list, *, repo_key: str, allow_user: bool,
         if cur and cur_scope == "user":
             if allow_user:
                 continue
-            stats["user_corrected"] += 1
-            sid = resolve_scene_skill_id(name, repo_key, user_id=user_id,
-                                         allow_user=False)
-            if sid:
-                if int(node.get("skill_id") or 0) != sid:
-                    node["skill_id"] = sid
-                    stats["filled"] += 1
-                    stats["rewritten"] += 1
-                node.pop("skill_pending", None)
-            else:
-                node.pop("skill_id", None)
-                stats["unresolved"] += 1
-                if mark_pending:
-                    if node.get("skill_pending") != name:
-                        node["skill_pending"] = name
-                    stats["cleared"] += 1
-            changed = True
+            # Issue #4041（主人拍板：显式绑定放行口径获胜）：有效 user 档 skill_id
+            # 是合法的显式绑定，不再改绑/剥离——迁移只负责清悬空 id（上面已处理）。
+            # 旧库的隐式漂移在已盖章环境由 202611240002/202611260015 完成，本迁移
+            # 在未盖章环境上遇到的都是 #4041 语义下的显式绑定，保留即正确口径。
+            stats["user_kept"] = stats.get("user_kept", 0) + 1
             continue
         if not cur:
             sid = resolve_scene_skill_id(name, repo_key, user_id=user_id,

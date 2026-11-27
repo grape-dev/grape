@@ -393,14 +393,16 @@ class TestMigration:
                  "skill_id": sid_u2, "enabled": True},
             ])])
             report = self._run(conn)
-            assert report["rewritten"] == 1 and report["cleared"] == 1
+            # oracle 更新依据 #4041 主人拍板（放行口径获胜）：有效 user 档 skill_id
+            # 是显式绑定，迁移不再改绑/剥离，只清悬空 id。
+            assert report["rewritten"] == 0 and report["cleared"] == 0
+            assert report.get("user_kept", 0) == 2
             nodes = _mem_nodes(conn, scene_id)
             issue = next(n for n in nodes if n["id"] == "issue")
             qa = next(n for n in nodes if n["id"] == "qa")
-            assert issue.get("skill_id") == sid_repo
-            assert not issue.get("skill_pending")
-            assert not qa.get("skill_id")
-            assert qa.get("skill_pending") == s2
+            assert issue.get("skill_id") == sid_u1
+            assert qa.get("skill_id") == sid_u2
+            assert not issue.get("skill_pending") and not qa.get("skill_pending")
             # 幂等：第二次不变
             report2 = self._run(conn)
             assert report2["rewritten"] == 0 and report2["cleared"] == 0
@@ -485,16 +487,17 @@ class TestMigration:
             assert issue.get("skill_id") == sid_repo
             # 旧迁移不再维护 pending：已收敛节点保留历史 pending，交给新迁移清
             assert issue.get("skill_pending") == s_repo
-            assert not qa.get("skill_id")
-            assert not qa.get("skill_pending"), (
-                "旧迁移只清 id；待重选标记必须由新迁移 202611260018 负责")
-            # 新迁移补 pending，验证职责分离后仍收敛
+            # oracle 更新依据 #4041 主人拍板：有效 user 档显式绑定不再被剥离
+            assert qa.get("skill_id") == sid_u
+            assert not qa.get("skill_pending")
+            # 新迁移清已收敛节点的过期 pending，user 显式绑定保留
             repair_scene_user_skill_ids(conn)
             nodes = _mem_nodes(conn, scene_id)
             issue = next(n for n in nodes if n["id"] == "issue")
             qa = next(n for n in nodes if n["id"] == "qa")
             assert "skill_pending" not in issue, "新迁移清掉已收敛节点的过期 pending"
-            assert qa.get("skill_pending") == s_user
+            assert qa.get("skill_id") == sid_u
+            assert not qa.get("skill_pending")
         finally:
             _rm_skills(s_repo, s_user)
 

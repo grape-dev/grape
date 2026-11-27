@@ -35,7 +35,7 @@ def _rewrite_nodes(nodes: list, *, repo_key: str, allow_user: bool,
 
 
 def repair_scene_user_skill_ids(conn=None) -> dict:
-    """存量场景 user 档 skill_id 收敛（repo→official 优先 / 清 id + skill_pending）。"""
+    """存量场景技能 id 收敛：清悬空 id；有效 user 档显式绑定按 #4041 口径保留。"""
     from src.kernel.session_manager import db, db_lock
 
     if conn is None:
@@ -109,7 +109,7 @@ def repair_scene_user_skill_ids(conn=None) -> dict:
 
 
 def verify_scene_skill_pending(conn=None) -> None:
-    """post_check：活跃 repo 场景 / repo 型市场模板节点不得再引用 user 档技能。
+    """post_check：user 档显式绑定按 #4041 口径放行，只做计数告警不阻断启动。
 
     user 市场行（repo_key 为空）允许引用本人技能，沿用 source_user_id 口径，不校验。
     """
@@ -148,8 +148,10 @@ def verify_scene_skill_pending(conn=None) -> None:
                 bad.append((table, row_id, repo_key or "",
                             node.get("id") or node.get("tag") or "",
                             node.get("skill") or "", sid))
+    # Issue #4041（主人拍板：显式绑定放行口径获胜）：有效 user 档引用是合法显式
+    # 绑定，post_check 只计数告警、不再让启动失败；悬空 id 已在修复阶段清零。
     if bad:
-        raise RuntimeError(
-            "202611260018 post_check 未收敛：repo 级场景/市场模板仍引用 user 档技能 "
-            f"{len(bad)} 处，示例={bad[:5]}")
-    log.info("202611260018 post_check 通过：repo 级场景/市场模板节点无 user 档技能")
+        log.warning(
+            "202611260018 post_check note：repo 级场景/市场模板存在 user 档显式绑定 "
+            f"{len(bad)} 处（#4041 语义合法，仅记录），示例={bad[:5]}")
+    log.info("202611260018 post_check 通过：user 档显式绑定按 #4041 口径放行")

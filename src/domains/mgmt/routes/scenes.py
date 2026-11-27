@@ -2332,7 +2332,8 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
 
     遍历该仓库 is_active=1 的 devops_pipeline_scene，逐节点校验技能 scope，
     输出冲突清单与汇总计数。只读，不改写任何数据；维护者可按清单逐个修正。
-    审计口径取严格模式（user scope 一律计冲突），因为场景为全仓共享配置，
+    审计口径（#4041 后）：user 档**按名**引用计冲突（隐式漂移）；节点显式携带有效
+    user skill_id 属合法显式绑定（保存/派发放行），仅在审计中列出供人工复核。
     他人应用/派发时必然无法解析。
 
     Issue #1721：允许会话级 token（tk_）只读体检——限定其绑定 repo_key，
@@ -2399,7 +2400,7 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
         "total_conflicts": len(violations),
         "violations": violations,
         "note": (
-            "只读体检：下列场景节点引用了 user 级技能，应用/派发时可能无法解析。"
+            "只读体检：下列场景节点引用了 user 级技能（按名引用属隐式漂移需处理；显式 skill_id 绑定为 #4041 合法口径，仅提示）。"
             "请改用 repo/official 级技能后重新保存场景；本接口不会改写任何数据。"
             "suggested_skills 仅为改绑指引，需仓库管理员显式改绑。"
         ) if violations else "只读体检：未发现技能 scope 冲突。",
@@ -2924,6 +2925,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
     scene_id = body.scene_id or str(uuid.uuid4())
     # Issue #3789：解析并固化节点 skill_id（派发以 id 为权威，消除名字降级告警）
     _persist_scene_skill_ids(nodes_json, repo_key, scene_id)
+    _audit_scene_user_skill_bindings(nodes_json, repo_key, scene_id, user)
 
     # PR 订阅开启时校验：QA 节点必须启用且有 skill
     if body.pr_subscription_enabled:
@@ -3400,6 +3402,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         _validate_scene_skill_scope(_update_nodes, repo_key)
         # Issue #3789：保存时解析并固化 skill_id（派发以 id 为权威）
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id)
+        _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user)
     update_custom_scene(
         scene_id=scene_id, repo_key=repo_key, nodes=_update_nodes,
         name=body.name, description=body.description, icon=body.icon,
@@ -3567,6 +3570,43 @@ def _rebase_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> i
                      f"(scope={_scope or '-'} owner={_owner or '-'} target={repo_key} "
                      f"scene={scene_id or '-'} node={node.get('id') or node.get('tag') or '-'})")
     return cleared
+
+
+
+def _audit_scene_user_skill_bindings(nodes, repo_key, scene_id, user, request=None):
+    """QA C3 / Issue #4041：repo 场景写入 user 档显式绑定必须落审计留痕。
+
+    与 ``_persist_scene_skill_ids`` 同一判定口径（skill 行 scope==user 即显式
+    绑定）；两入口（create/update）共用本函数，detail 不落明文口令。
+    """
+    from src.domains.mgmt.user.db import get_skill_by_id
+    from src.domains.mgmt.auth import audit as auth_audit
+    for node in nodes or []:
+        if not isinstance(node, dict) or node.get("enabled") is False:
+            continue
+        try:
+            sid = int(node.get("skill_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not sid:
+            continue
+        try:
+            row = get_skill_by_id(sid)
+        except Exception as e:  # noqa: BLE001 - 审计失败不阻断保存（留运行日志）
+            log.warning(f"scene-skill-user-binding audit: read skill failed (id={sid}): {e}")
+            continue
+        if not row or str(row.get("scope") or "") != "user":
+            continue
+        auth_audit.log_audit(
+            "scene_skill_user_binding", operator_id=user.get("id") or 0,
+            ip=(request.client.host if request and request.client else ""),
+            detail={"scene_id": scene_id, "repo_key": repo_key,
+                    "node_id": node.get("id") or node.get("tag") or "",
+                    "node_tag": node.get("tag") or "",
+                    "skill": str(node.get("skill") or ""),
+                    "skill_id": sid,
+                    "owner": row.get("created_by") or 0,
+                    "operator": user.get("username") or ""})
 
 
 def _persist_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> int:

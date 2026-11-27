@@ -13616,7 +13616,7 @@ register_migration(
 # 重派进入 queued 时统一刷新，claim→running 时清空；无会话自动重派也不能复用通用
 # attempts（service.py dispatched/running 回收与 scheduler._do_requeue 都会 +1，会把
 # 重派误抑制），故新增 no_session_redispatch_count 专用计数。
-# 版本号 202611260017：基线已占 202611260001..016（015 = #4040 user 档修复、016 = 顺延）
+# 版本号 202611260017：基线已占 202611260001..015（015 = #3349 repo-title index）；016 为本批 skill_allow_user 补列
 # 守卫表，202611260013 = takeover 租约列），按 #3759 取号口径尾号 +1 顺延；同号异名
 # 会被台账判「已执行」永久跳过、DDL 永不执行。
 def _fn_add_agent_tasks_issue3635_columns() -> None:

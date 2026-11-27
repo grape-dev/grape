@@ -224,14 +224,17 @@ class TestBackfillMigration:
             ])
             report = backfill_scene_nodes_skill_id()
             assert report["filled"] >= 1
-            assert report["user_corrected"] >= 1
+            # oracle 更新依据 #4041 主人拍板（显式绑定放行口径获胜）：有效 user 档
+            # skill_id 不再被纠正/清空，backfill 与修复迁移同口径保留显式绑定。
+            assert report["user_corrected"] == 0
+            assert report.get("user_kept", 0) >= 1
             nodes = _scene_nodes(scene_id)
             first = next(n for n in nodes if n["id"] == "issue")
             second = next(n for n in nodes if n["id"] == "qa")
             assert first.get("skill_id") == sid_repo
             assert first.get("skill_id") != sid_o
-            # 无 repo/official 同名技能 → user 档被清空，不在 repo 场景保留
-            assert not second.get("skill_id")
+            # 有效 user 档显式绑定按 #4041 口径保留
+            assert second.get("skill_id") == sid_user
             # 幂等：再跑不改变
             report2 = backfill_scene_nodes_skill_id()
             nodes2 = _scene_nodes(scene_id)

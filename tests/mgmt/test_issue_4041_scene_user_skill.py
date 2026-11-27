@@ -232,3 +232,54 @@ class TestExperienceReceipt:
         src = inspect.getsource(scenes_mod.experience_market_scene)
         assert "_strip_personal_skills(" in src
         assert '"cleared_skills": _stripped_personal' in src
+
+
+class TestSceneSkillUserBindingAudit:
+    """QA C3（#4040/#4041 复审）：保存写入 user 档显式绑定必须落审计留痕。"""
+
+    def _count_audit(self, scene_id):
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT COUNT(*) FROM audit_logs WHERE event_type='scene_skill_user_binding' "
+                "AND detail LIKE ?", (f"%{scene_id}%",)).fetchone()
+        return int(row[0] or 0)
+
+    def test_create_scene_with_user_binding_writes_audit(self):
+        from src.domains.mgmt.routes.scenes import _audit_scene_user_skill_bindings
+        repo = _repo_key()
+        s = f"uskaudit_{_unique()}"
+        scene_id = f"scaudit_{_unique()}"
+        try:
+            sid = _mk_skill("user", "42", s)
+            nodes = [{"id": "issue", "tag": "issue", "skill": s,
+                      "skill_id": sid, "enabled": True}]
+            _audit_scene_user_skill_bindings(
+                nodes, repo, scene_id, {"id": 7, "username": "tester7"})
+            assert self._count_audit(scene_id) == 1, (
+                "显式绑定 user 档技能必须写 scene_skill_user_binding 审计行（QA C3）")
+        finally:
+            with db_lock:
+                db.cursor().execute(
+                    "DELETE FROM audit_logs WHERE event_type='scene_skill_user_binding'")
+                db.commit()
+            _rm_skill(s)
+
+    def test_create_scene_repo_scope_skill_no_audit(self):
+        from src.domains.mgmt.routes.scenes import _audit_scene_user_skill_bindings
+        repo = _repo_key()
+        s = f"uskauditr_{_unique()}"
+        scene_id = f"scauditr_{_unique()}"
+        try:
+            sid = _mk_skill("repo", "42", s)
+            nodes = [{"id": "issue", "tag": "issue", "skill": s,
+                      "skill_id": sid, "enabled": True}]
+            _audit_scene_user_skill_bindings(
+                nodes, repo, scene_id, {"id": 7, "username": "tester7"})
+            assert self._count_audit(scene_id) == 0, (
+                "repo/official 档绑定不产生 user 绑定审计行")
+        finally:
+            with db_lock:
+                db.cursor().execute(
+                    "DELETE FROM audit_logs WHERE event_type='scene_skill_user_binding'")
+                db.commit()
+            _rm_skill(s)
