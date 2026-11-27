@@ -549,10 +549,11 @@ jobs:
           python -m pytest -q tests/runtime/test_feedback_defect_fp.py \
                             tests/runtime/test_feedback_issue_converter.py
       - name: codearts-acp engine + drift guard regression (PR #2272)
-        # QA PR #2272 第 2 轮 F4：新引擎套件与 drift 冻结基线守卫此前只在本机跑，
-        # CI 无入口——F1（done 契约偏离）与 F3（drift 基线漏配）正是借「套件不在
-        # 门禁里」漏到评审阶段。本步接线：引擎契约套件 + local_claimer 守卫 +
-        # L0 metadata（内含 test_s1_drift_guard_green 漂移拦截）。
+        # PR #2272: the codearts-acp engine suite and the frozen drift baseline
+        # guard previously ran only on dev machines with no CI entry — contract
+        # and drift regressions escaped review through exactly that gap. This
+        # step wires the engine suite + the local claimer guard + L0 metadata
+        # (which includes test_s1_drift_guard_green) into the gate.
         run: |
           python -m pytest -q tests/runtime/test_codearts_acp_engine.py \
                             tests/runtime/test_local_claimer_deterministic_arg.py \

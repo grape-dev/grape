@@ -68,7 +68,7 @@ def _acp_cli_path(descriptor):
 
 
 def _acp_env_extra(descriptor, *trust_cwds):
-    """codearts-acp 启动前置：folder-trust 预写（hellob_11271431 事故同根）。
+    """codearts-acp 启动前置：folder-trust 预写（真机 folder-trust 事故同根）。
 
     CLI 的 folder-trust 闸门对未信任 cwd 无 TTY 直接 fatal（框线 banner 打到
     stdout 炸掉 JSON 解析），生产探活/执行都有预写，L2 harness 作为消费方

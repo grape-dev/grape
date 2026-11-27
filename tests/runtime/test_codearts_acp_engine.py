@@ -610,9 +610,9 @@ class TestPrepareEnvFolderTrust:
         monkeypatch.setenv("HOME", str(tmp_path))
         data_dir = tmp_path / ".local" / "share" / "opencode"
         self._make_settings(data_dir, enabled=True)
-        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/app")
         cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
-        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+        assert "/opt/app" in cfg["security"]["trustedFolders"]
         assert cfg["security"]["folderTrust"]["enabled"] is True
 
     def test_idempotent_no_duplicates(self, tmp_path, monkeypatch):
@@ -621,22 +621,22 @@ class TestPrepareEnvFolderTrust:
         data_dir = tmp_path / ".local" / "share" / "opencode"
         self._make_settings(data_dir)
         backend = CodeArtsACPBackend()
-        backend.prepare_env({}, cwd="/opt/grape")
-        backend.prepare_env({}, cwd="/opt/grape")
+        backend.prepare_env({}, cwd="/opt/app")
+        backend.prepare_env({}, cwd="/opt/app")
         cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
-        assert cfg["security"]["trustedFolders"].count("/opt/grape") == 1
+        assert cfg["security"]["trustedFolders"].count("/opt/app") == 1
 
     def test_no_kernel_data_dir_redirect(self, tmp_path, monkeypatch):
         """不重定向：宿主 opencode.db/provider 配置依赖 KERNEL_DATA_DIR 原值。"""
         monkeypatch.setenv("HOME", str(tmp_path))
         env = {"KERNEL_DATA_DIR": str(tmp_path / "explicit-data")}
         self._make_settings(tmp_path / "explicit-data")
-        CodeArtsACPBackend().prepare_env(env, cwd="/opt/grape")
+        CodeArtsACPBackend().prepare_env(env, cwd="/opt/app")
         assert env["KERNEL_DATA_DIR"] == str(tmp_path / "explicit-data")
         import json as _json
         cfg = _json.loads((tmp_path / "explicit-data" / "settings.json")
                           .read_text(encoding="utf-8"))
-        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+        assert "/opt/app" in cfg["security"]["trustedFolders"]
 
     def test_concurrent_cwd_all_landed(self, tmp_path, monkeypatch):
         """flock 串行化：并发多任务各写各的 cwd，全部落盘不丢。"""
@@ -646,7 +646,7 @@ class TestPrepareEnvFolderTrust:
         data_dir = tmp_path / ".local" / "share" / "opencode"
         self._make_settings(data_dir)
         backend = CodeArtsACPBackend()
-        cwds = [f"/opt/grape-{i}" for i in range(8)]
+        cwds = [f"/opt/app-{i}" for i in range(8)]
         threads = [threading.Thread(target=backend.prepare_env, args=({}, c))
                    for c in cwds]
         [t.start() for t in threads]
@@ -662,7 +662,7 @@ class TestPrepareEnvFolderTrust:
         data_dir.mkdir(parents=True)
         (data_dir / "settings.json").write_text("not-json{", encoding="utf-8")
         # 不抛即过（损坏文件场景 write_trust_settings 会重建/告警）
-        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/app")
 
     def test_default_data_dir_is_cli_default_opencode_dir(
             self, tmp_path, monkeypatch):
@@ -674,10 +674,10 @@ class TestPrepareEnvFolderTrust:
         """
         import json as _json
         monkeypatch.setenv("HOME", str(tmp_path))
-        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/app")
         cfg = _json.loads((tmp_path / ".local" / "share" / "opencode"
                            / "settings.json").read_text(encoding="utf-8"))
-        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+        assert "/opt/app" in cfg["security"]["trustedFolders"]
         # 误口径位置不得出现新写入
         assert not (tmp_path / ".codeartsdoer" / "cli-data"
                     / "settings.json").exists()
@@ -688,10 +688,10 @@ class TestPrepareEnvFolderTrust:
         xdg = tmp_path / "xdgdata"
         monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
         monkeypatch.setenv("HOME", str(tmp_path))
-        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/app")
         cfg = _json.loads((xdg / "opencode" / "settings.json")
                           .read_text(encoding="utf-8"))
-        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+        assert "/opt/app" in cfg["security"]["trustedFolders"]
 
     def test_kernel_data_dir_env_wins_over_default(self, tmp_path, monkeypatch):
         """显式 KERNEL_DATA_DIR（quirk 6 / 运维覆盖）优先于默认口径。"""
@@ -699,9 +699,9 @@ class TestPrepareEnvFolderTrust:
         monkeypatch.setenv("HOME", str(tmp_path))
         data_dir = tmp_path / "explicit-data"
         env = {"KERNEL_DATA_DIR": str(data_dir)}
-        CodeArtsACPBackend().prepare_env(env, cwd="/opt/grape")
+        CodeArtsACPBackend().prepare_env(env, cwd="/opt/app")
         cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
-        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+        assert "/opt/app" in cfg["security"]["trustedFolders"]
 
     def test_lock_degrades_to_unlocked_when_fcntl_unavailable(
             self, tmp_path, monkeypatch):
@@ -721,15 +721,15 @@ class TestPrepareEnvFolderTrust:
             raise ImportError("no fcntl on this platform")
         monkeypatch.setattr(_fcntl_mod, "flock", _no_fcntl)
         # Linux 上 msvcrt 也不可用 → 两条锁路径全落空，走无锁降级
-        CodeArtsACPBackend().prepare_env({}, cwd="/opt/grape")  # 不抛
+        CodeArtsACPBackend().prepare_env({}, cwd="/opt/app")  # 不抛
         cfg = _json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
-        assert "/opt/grape" in cfg["security"]["trustedFolders"]
+        assert "/opt/app" in cfg["security"]["trustedFolders"]
 
 
 class TestCapableCliPathSelection:
     """Issue #471-C2(ACP)：双版本共存机器上选第一个 capable 的 CLI。
 
-    8090 实测形态：PATH 上有外部版 26.11.11（acp 封禁）、runtime 包里有
+    双版本验证机实测形态：PATH 上有外部版 26.11.11（acp 封禁）、runtime 包里有
     内部版 2.02（acp 放行）。find_cli 只返回第一个命中（外版），执行前
     必须按候选序跑 codearts_acp_capable 挑出内部版。
     """
@@ -822,7 +822,7 @@ class TestGetEnvSchemaDriftGuard:
 
 
 # ────────────────────────────────────────────────────────────────
-# ⑥ 探活 folder-trust 预写 + EOF 快速失败（hellob_11271431 事故整改）
+# ⑥ 探活 folder-trust 预写 + EOF 快速失败（folder-trust 探活事故整改）
 # ────────────────────────────────────────────────────────────────
 
 class TestProbeFolderTrustAndEofFastFail:
@@ -920,7 +920,7 @@ class TestProbeFolderTrustAndEofFastFail:
 
         def _popen(cmd, **kw):
             return self._fake_proc(
-                stderr_lines=["fatal Error 文件夹未被信任: /opt/grape\n"],
+                stderr_lines=["fatal Error 文件夹未被信任: /opt/app\n"],
                 exit_code=1, already_dead=True)
 
         monkeypatch.setattr(mod.subprocess, "Popen", _popen)

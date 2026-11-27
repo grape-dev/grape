@@ -224,8 +224,8 @@ def _probe_codearts_acp(cli_path: str) -> dict:
     不发 session/prompt——模型调用会打真实网关（dummy AK 下 503 IAM unavailable
     是华为侧正常回包，不是本引擎不健康，§10.2 实测），探活只判通道不判模型。
 
-    folder-trust 预写（hellob_11271431 事故根因）：探活曾用 worker cwd
-    （如 /opt/grape）裸起进程——folderTrust.enabled 且 cwd 不在
+    folder-trust 预写（真机事故根因）：探活曾用 worker cwd
+    （如 worker 部署根目录）裸起进程——folderTrust.enabled 且 cwd 不在
     trustedFolders 时 CLI 读完 AK/SK 即 fatal exit 1，request() 死等满
     30s 把真因掩盖成超时。探活与执行（prepare_env）不同：不该动宿主真实
     数据目录，也不依赖「探活 cwd 恰好被信任」——用专用探针数据目录
@@ -356,7 +356,7 @@ class CodeArtsACPBackend:
         """Issue #471-C2(ACP)：双版本共存机器上选第一个 capable 的 CLI。
 
         find_cli 返回 PATH/兜底的第一个命中，不区分外部版 26.x 与内部版 2.x
-        （8090 实测：PATH 上有 26.11.11、runtime 包里有 2.02 时，find_cli 命中
+        （双版本验证机实测：PATH 上有 26.11.11、runtime 包里有 2.02 时，find_cli 命中
         外版，`codearts acp` 直接 not supported exit 1）。本引擎的执行器必须
         是内部版——按候选序逐个跑 codearts_acp_capable 行为探测
         （缓存生效，单候选成本一次 --help），返回第一个放行 acp 的路径；
@@ -430,7 +430,7 @@ class CodeArtsACPBackend:
         # （~/runtime/codearts/installers/bin/，沙箱外华为包默认解包形态）
         # 与华为包通用安装位（~/.codeartsdoer/installers/）作为 find_cli 的
         # 兜底候选（engine_search_paths）；无 wrapper/PATH 注入的普通机也能
-        # 发现引擎（2026-11-27：8090 手写 wrapper 退役的前提）。
+        # 发现引擎（2026-11-27：本地验证机手写 wrapper 退役的前提）。
         return env
 
     def prepare_env(self, env: dict, cwd: str = "") -> None:
