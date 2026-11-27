@@ -15,6 +15,8 @@
 """
 import os
 import uuid
+
+import pytest
 from unittest import mock
 
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -100,6 +102,20 @@ class TestDefectFingerprint:
 
 
 class TestConverterDedupeQuota:
+    @pytest.fixture(autouse=True)
+    def _isolate_repo_rows(self):
+        """隔离本仓待转换行与配额台账：整目录跑时别的模块会留下 gitcode:o/r 的行/计数，
+        它们在 limit=200 的同一轮里被处理，会让「建单次数」「熔断计数」断言失真。"""
+        def _wipe():
+            with db_lock:
+                db.execute("DELETE FROM user_feedback WHERE repo_key LIKE 'gitcode:o/r%'")
+                db.execute("DELETE FROM grape_t_feedback_issue_quota "
+                           "WHERE quota_key LIKE 'gitcode:o/r%'")
+                db.commit()
+        _wipe()
+        yield
+        _wipe()
+
     def test_same_defect_creates_one_and_throttles_rest(self):
         f1 = _insert("pre-push 失败 distributed_locks", _SAME_A)
         f2 = _insert("branch_guard 导入报错", _SAME_B)
@@ -287,3 +303,81 @@ class TestConverterDedupeQuota:
             assert _row(f1)[0] == ""
         finally:
             _cleanup(f1)
+
+    def test_quota_insert_is_duplicate_safe(self):
+        """补 0 行必须幂等：并发首建同一 (window, key) 只留一行、不抛键冲突（B1）。
+
+        `INSERT OR IGNORE` 在 SQLite 原生、在 MySQL 由 mysql_compat 翻成
+        `INSERT IGNORE`；这里锁住「重复执行不报错且只一行」的语义。
+        """
+        from src.domains.mgmt import public as mp
+        key = "gitcode:o/r|fp:dupsafe"
+        window = "19990101"
+        with db_lock:
+            db.execute("DELETE FROM grape_t_feedback_issue_quota WHERE quota_key=?", (key,))
+            db.commit()
+        try:
+            for _ in range(3):
+                mp.exec_any("feedback_issue_quota_insert", (key, window, "2026-01-01 00:00:00"))
+            # 3 次补行不抛错、只留一行（计数仍为 0）；再按上限 1 占位：
+            # 第一次占到，第二次限流——证明占位与判定落在同一条关键行上。
+            assert mp.feedback_issue_quota_count(key, window) == 0
+            assert mp.feedback_issue_quota_acquire(key, window, 1) == "ok"
+            assert mp.feedback_issue_quota_count(key, window) == 1
+            assert mp.feedback_issue_quota_acquire(key, window, 1) == "throttled"
+        finally:
+            with db_lock:
+                db.execute("DELETE FROM grape_t_feedback_issue_quota WHERE quota_key=?", (key,))
+                db.commit()
+
+    def test_quota_error_is_not_raised(self, monkeypatch):
+        """台账写失败不能抛穿：acquire 降级成 'error' 返回（B1）。"""
+        from src.domains.mgmt import public as mp
+
+        def _boom(*a, **k):
+            raise RuntimeError("lock wait timeout")
+
+        monkeypatch.setattr(mp, "exec_any", _boom)
+        monkeypatch.setattr(mp, "_QUOTA_ERR_WARN_AT", [0.0])
+        assert mp.feedback_issue_quota_acquire("k", "19990101", 1) == "error"
+
+    def test_quota_error_defers_row_and_keeps_converting(self, monkeypatch):
+        """配额台账瞬时故障 → 本行放回待转换、不标 throttled，其它组照常建单（B1）。"""
+        f1 = _insert("台账抖一", _SAME_A)
+        # 另一条刻意只用软词（无硬标识 → 不产指纹），走仓级闸门而非指纹闸门
+        f2 = _insert("台账抖二", "source_agent=coding; skill=repo-x; "
+                                "actual=worker startup blocked by missing configuration")
+        orig = conv._mgmt_public.feedback_issue_quota_acquire
+        bad_fp = defect_fingerprint("gitcode:o/r", "sk-x", _SAME_A)
+        assert bad_fp, "样例必须产出指纹，否则本用例覆盖不到指纹闸门"
+
+        def _flaky(key, window, limit):
+            # 只让「同缺陷指纹」这条键失败，仓级键仍正常
+            return "error" if key.endswith(f"|fp:{bad_fp}") else orig(key, window, limit)
+
+        monkeypatch.setattr(conv._mgmt_public, "feedback_issue_quota_acquire", _flaky)
+        try:
+            with mock.patch.object(conv, "_find_existing_open_issue", return_value=None), \
+                 mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+                 mock.patch.object(conv, "_repo_target",
+                                   return_value=("gitcode", "o", "r")), \
+                 mock.patch.object(conv, "_create_provider_issue",
+                                   return_value={"number": 11, "url": "u11"}) as m:
+                result = conv.convert_pending_feedback(limit=200)
+            assert result["deferred"] >= 1
+            # 失败的那条既不建单也不被消费：仍留在待转换队列
+            assert _row(f1)[0] == ""
+            assert _row(f1)[1] in ("", None)
+            # 另一条不同缺陷照常建单（整轮没有中止）
+            assert _row(f2)[0] == "u11"
+            assert m.call_count >= 1
+        finally:
+            _cleanup(f1, f2)
+
+    def test_quota_insert_sql_translates_for_mysql(self):
+        """MySQL 方言下补行语句必须翻成 `INSERT IGNORE`（B1 的跨后端等价性）。"""
+        from src.domains.mgmt import public as mp
+        from src.kernel.mysql_compat import translate_sql
+        sql = mp._ANY_QUERIES["feedback_issue_quota_insert"]
+        assert "INSERT OR IGNORE INTO" in sql
+        assert translate_sql(sql).startswith("INSERT IGNORE INTO")

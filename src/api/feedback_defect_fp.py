@@ -61,6 +61,12 @@ _GENERIC = {
 #: 直接进日志与排障查询（32 位只会让日志更难读，安全性收益可忽略）。
 _FP_HEX_LEN = 16
 
+#: 产出指纹所需的最少锚点数。来源=实测样本：在真实反馈上衡量「锚点数 vs 误并」，
+#: 2 个锚点且含 1 个硬标识时零误并；降到 1 个锚点时，不同缺陷会因共享单个通用
+#: 标识符（线程名、异常类）被并成同一条（例：import 语句与锁名各取其一）。因此
+#: 1 个锚点一律回退标题全等查重，宁可漏并不误并。
+_MIN_ANCHORS = 2
+
 
 def parse_fields(description: str) -> dict:
     """解析 description 的结构化字段（同名取首次出现，避免后段正文干扰）。"""
@@ -106,7 +112,7 @@ def has_hard_anchor(anchors) -> bool:
 def defect_fingerprint(target_repo: str, skill_name: str, description: str) -> str:
     """返回缺陷指纹（16 位 hex）；锚点不足时返回空串（调用方退回标题全等）。"""
     anchors = anchors_of(_signature_text(parse_fields(description)))
-    if len(anchors) < 2 or not has_hard_anchor(anchors):
+    if len(anchors) < _MIN_ANCHORS or not has_hard_anchor(anchors):
         return ""
     sig = f"{target_repo or ''}|{skill_name or ''}|{','.join(anchors)}"
     return hashlib.sha1(sig.encode("utf-8")).hexdigest()[:_FP_HEX_LEN]

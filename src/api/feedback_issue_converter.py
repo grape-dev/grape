@@ -192,6 +192,13 @@ def _quota_window(now=None) -> str:
 
 
 _BEST_EFFORT_WARNED: dict = {}
+# 簿记失败告警限流间隔（秒）。来源=实测轮次：转换器每轮默认 300s
+# （FEEDBACK_RECONCILE_INTERVAL），3600s = 12 轮 —— 故障持续时每小时恰好一条，
+# 既不会每轮刷屏，也不会把「限流簿记整体失效」藏到无人发现。
+_BEST_EFFORT_WARN_INTERVAL_S = 3600
+# 迁移未收敛告警限流间隔（秒）。来源=同上一参数：600s = 2 轮，跨过一次瞬时
+# 抖动（连接重建通常 <1 轮），同时保证真缺表/缺列在 10 分钟内必有一条 ERROR。
+_SCHEMA_ALERT_INTERVAL_S = 600
 
 
 def _best_effort(action, fn, *args, **kwargs):
@@ -206,7 +213,7 @@ def _best_effort(action, fn, *args, **kwargs):
     except Exception:  # noqa: BLE001 - 簿记失败必须放行，不能阻断 Issue 创建
         now = time.time()
         last = _BEST_EFFORT_WARNED.get(action, 0.0)
-        if now - last >= 3600:
+        if now - last >= _BEST_EFFORT_WARN_INTERVAL_S:
             _BEST_EFFORT_WARNED[action] = now
             log.warning(f"feedback→issue: {action} failed (bookkeeping degraded)")
         else:
@@ -224,7 +231,7 @@ def _schema_alert(action: str) -> None:
     （缺列 → 每轮 1054 被吞 → 0 产出 → 积压 → 恢复时一次性回灌）。
     """
     now = time.time()
-    if now - _SCHEMA_ALERT_AT[0] >= 600:
+    if now - _SCHEMA_ALERT_AT[0] >= _SCHEMA_ALERT_INTERVAL_S:
         _SCHEMA_ALERT_AT[0] = now
         log.error(f"feedback→issue: {action}; conversion paused until migration "
                   f"202611270005 is applied")
@@ -445,7 +452,8 @@ def convert_pending_feedback(limit: int = 20) -> dict:
     返回统计 {converted, skipped, failed, throttled}；throttled 是「命中指纹/仓库配额
     被跳过」的组数，行已标 conversion_state='throttled'，不参与后续轮次。
     """
-    result = {"converted": 0, "skipped": 0, "failed": 0, "throttled": 0}
+    result = {"converted": 0, "skipped": 0, "failed": 0, "throttled": 0,
+              "deferred": 0}
     if not _mgmt_public.feedback_issue_quota_ready():
         # fail-closed：台账表/列不在就本轮不转换，并 ERROR 告警（不是静默 0 产出）
         _schema_alert("quota ledger / user_feedback.conversion_state not ready")
@@ -531,8 +539,18 @@ def convert_pending_feedback(limit: int = 20) -> dict:
         reserved = []  # 已占到的配额键；建单失败要原样回滚
         if is_agent and fp and _defect_daily_limit() > 0:
             defect_key = f"{target_key}|fp:{fp}"
-            if not _mgmt_public.feedback_issue_quota_acquire(
-                    defect_key, window, _defect_daily_limit()):
+            _defect_gate = _mgmt_public.feedback_issue_quota_acquire(
+                defect_key, window, _defect_daily_limit())
+            if _defect_gate == "error":
+                # 台账瞬时故障（锁/连接）→ fail-closed：本行放回待转换队列，绝不标
+                # throttled（标了这条反馈就永久消失），本轮继续处理后面的组。
+                for key_ in reserved:
+                    _best_effort("quota release",
+                                 _mgmt_public.feedback_issue_quota_release, key_, window)
+                _release(fid)
+                result["deferred"] += 1
+                continue
+            if _defect_gate == "throttled":
                 _mgmt_public.feedback_mark_throttled(
                     group_ids, _CLAIM_PREFIX, "feedback-dedupe",
                     f"同缺陷 24h 内已建单，跳过（指纹 {fp}）")
@@ -544,17 +562,19 @@ def convert_pending_feedback(limit: int = 20) -> dict:
         limit_t = _target_daily_limit() if is_agent else 0
         if limit_t > 0:
             target_quota_key = f"{target_key}|target"
-            if not _mgmt_public.feedback_issue_quota_acquire(
-                    target_quota_key, window, limit_t):
+            _target_gate = _mgmt_public.feedback_issue_quota_acquire(
+                target_quota_key, window, limit_t)
+            if _target_gate in ("throttled", "error"):
                 # 仓级熔断是「暂停」不是「丢弃」：回滚刚占的缺陷位、行保持待转换
                 # （issue_url=''、conversion_state=''），次日窗口滚过继续建。
+                # error 同走此分支：台账写不进去时按暂停处理，不把行标成已消费。
                 for key_ in reserved:
                     _best_effort("quota release",
                                  _mgmt_public.feedback_issue_quota_release, key_, window)
                 _release(fid)
-                result["skipped"] += 1
+                result["skipped" if _target_gate == "throttled" else "deferred"] += 1
                 log.info(f"feedback→issue: target capped fid={fid} target={target_key} "
-                         f"(daily cap {limit_t})")
+                         f"(daily cap {limit_t}, gate={_target_gate})")
                 continue
             reserved.append(target_quota_key)
 

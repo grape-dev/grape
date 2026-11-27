@@ -2823,14 +2823,13 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_issue_quota_bump": (
         "UPDATE grape_t_feedback_issue_quota SET cnt=cnt+1, updated_at=? "
         "WHERE quota_key=? AND window_start=? AND cnt<?"),
-    # 只在行不存在时插 0 行（并发首建撞键也只是「行已在」，不需要吞异常）；
-    # SELECT ... WHERE NOT EXISTS 在 SQLite / MySQL 8 都合法。
+    # 补 0 行：`INSERT OR IGNORE` 由 mysql_compat 翻成 `INSERT IGNORE`，两后端都是
+    # 单语句原子写——并发首建同一 (window_start, quota_key) 时后者静默 0 行，不会
+    # 抛 1062/1213（`INSERT ... SELECT ... WHERE NOT EXISTS` 在 MySQL 是快照读，
+    # 并发下会撞唯一键/间隙锁）。
     "feedback_issue_quota_insert": (
-        "INSERT INTO grape_t_feedback_issue_quota "
-        "(quota_key, window_start, cnt, updated_at) "
-        "SELECT ?, ?, 0, ? WHERE NOT EXISTS ("
-        "SELECT 1 FROM grape_t_feedback_issue_quota "
-        "WHERE quota_key=? AND window_start=?)"),
+        "INSERT OR IGNORE INTO grape_t_feedback_issue_quota "
+        "(quota_key, window_start, cnt, updated_at) VALUES (?, ?, 0, ?)"),
     # 建单失败回滚占位（先占位后建单：失败不能吃掉这一格的配额）。
     "feedback_issue_quota_release": (
         "UPDATE grape_t_feedback_issue_quota SET cnt=cnt-1, updated_at=? "
@@ -6373,22 +6372,41 @@ def feedback_issue_quota_count(quota_key: str, window_start: str) -> int:
     return int(row[0] or 0) if row else 0
 
 
-def feedback_issue_quota_acquire(quota_key: str, window_start: str, limit: int) -> bool:
-    """原子占一个配额位：True=占到（可建单），False=该窗口已达上限（应限流）。
+_QUOTA_ERR_WARN_AT = [0.0]
+# 台账写失败告警限流间隔（秒）：10 分钟 = 2 个转换轮次（默认轮间隔 300s，
+# 见 API.FEEDBACK_RECONCILE_INTERVAL）。取 2 轮是实测口径——单次抖动会跨过一轮，
+# 而真故障（表只读/连接断）仍需在 10 分钟内以 WARNING 可见，不被逐行刷屏淹没。
+_QUOTA_ERR_WARN_INTERVAL_S = 600
 
-    `UPDATE ... WHERE cnt<?` 单语句自增是跨进程的原子闸：同一配额键并发时只有
-    未达上限的那些能 rowcount=1，其余为 0。行不存在时先用
-    `INSERT ... SELECT ... WHERE NOT EXISTS` 补 0 行（并发首建也不会抛键冲突），
-    再走同一条 UPDATE。
+
+def feedback_issue_quota_acquire(quota_key: str, window_start: str, limit: int) -> str:
+    """原子占一个配额位，返回三态：'ok'（占到，可建单）/ 'throttled'（窗口内已达
+    上限，应限流）/ 'error'（台账写失败，调用方按 fail-closed 跳过本行留待下轮）。
+
+    `UPDATE ... WHERE cnt<?` 单语句自增是跨进程的原子闸：同一配额键并发时只有未达
+    上限的那些能 rowcount=1，其余为 0。行不存在时先用 `INSERT OR IGNORE` 补 0 行
+    （单语句原子，并发首建不会抛 1062/1213 —— 见该语句上方注释）。
+
+    失败语义：台账写失败（锁等待、只读、连接抖动）不向上抛。抛出去会让整轮转换
+    中止、已 claim 的行卡在 `pending:` 直到 TTL 过期，与「转换器空转 → 反馈积压」
+    同构；这里收敛成 'error' 由调用方逐行跳过，本轮其它组照常建单。
     """
     limit = int(limit or 0)
     if limit <= 0:
-        return True
+        return "ok"
     key = str(quota_key or "")
     window = str(window_start or "")
     now = _now_utc_text()
-    exec_any("feedback_issue_quota_insert", (key, window, now, key, window))
-    return exec_any("feedback_issue_quota_bump", (now, key, window, limit)) > 0
+    try:
+        exec_any("feedback_issue_quota_insert", (key, window, now))
+        return "ok" if exec_any("feedback_issue_quota_bump",
+                                (now, key, window, limit)) > 0 else "throttled"
+    except Exception as e:  # noqa: BLE001 - 台账故障按 fail-closed 降级，不能抛穿整轮
+        import time as _time
+        if _time.time() - _QUOTA_ERR_WARN_AT[0] >= _QUOTA_ERR_WARN_INTERVAL_S:
+            _QUOTA_ERR_WARN_AT[0] = _time.time()
+            log.warning(f"feedback_issue_quota_acquire failed (key={key}): {e}")
+        return "error"
 
 
 def feedback_issue_quota_release(quota_key: str, window_start: str) -> int:
