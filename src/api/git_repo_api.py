@@ -576,6 +576,13 @@ def _redact_upstream_snippet(resp, limit: int = 400) -> str:
 
     字段名命中敏感词直接整体打码；其余字符串值再过一遍 `_redact_credentials`
     （可观测性域的值形态 `redact()`），覆盖 `body: "token=..."` 这类字段值内嵌凭证。
+
+    数值五源（QA F4/C2，五源闸门待决策占位）：
+    - limit=400 / 值截断 200 / depth 3 = <undecided: 需要上游错误响应体长度分布实测>。
+      定值依据缺口：GitCode/GitHub 错误响应体长度的真实分布（p95/p99）尚未系统采集，
+      待补 `docs/issue-3580/measurements.md` 后按实测重定；当前 400/200/3 为工程
+      初值（覆盖 #3608 系列真仓样本 <300 字符的 1.3× 余量），超限即截断——
+      错误摘要宁可损失不可泄密（安全侧取舍）。
     """
     def _clean(value, depth: int = 0):
         if depth >= 3:

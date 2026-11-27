@@ -49,7 +49,8 @@ _LABEL_RANK = {"a": 0, "b": 1, "rc": 2, None: 3}
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_BASELINE_PATH = os.path.join(_REPO_ROOT, "help", "api", "openapi-baseline.json")
 
-#: 契约根 x-changelog 的必备键（CLI refresh --diff 按这些键打印摘要）
+#: 契约根 x-changelog 的必备键（breaking 为 Issue #2372 新增；CLI 侧 breaking 呈现为
+#: 规划中能力——已装 CLI 0.3.4 无 --diff，后续 CLI 版本以此为呈现源）
 CHANGELOG_KEYS = ("version", "added", "removed", "deprecated", "breaking")
 
 
@@ -225,10 +226,10 @@ def build_changelog(current_paths, baseline_paths=None, version=None, meta=None)
         "deprecated": sorted(p for p, ops in (current_paths or {}).items() if _is_deprecated(ops)),
         "baseline_available": baseline_paths is not None,
     }
-    # Issue #2372（QA A14/F1）：破坏性语义变更进 x-changelog——CLI refresh --diff 的
-    # 消费方通道。breaking 段从 required_operations.json 的 breaking_changes 读入
-    # （单一事实源），labels/comments/contents 三处变更的 was/now/migration 对
-    # CLI 升级提示可见，不再只写在无人读取的服务端 JSON 里。
+    # Issue #2372（QA A14/F1）：破坏性语义变更进 x-changelog——CLI 呈现为规划中能力
+    # （已装 CLI 0.3.4 无 --diff；后续 CLI 版本以本 breaking 段为呈现源）。
+    # breaking 段从 required_operations.json 的 breaking_changes 读入（单一事实源），
+    # labels/comments/contents 三处变更的 was/now/migration 不再只写在无人读取的服务端 JSON 里。
     try:
         import json as _json, pathlib as _pl
         _ro = _pl.Path(__file__).resolve().parent.parent.parent / "contracts" / "required_operations.json"
