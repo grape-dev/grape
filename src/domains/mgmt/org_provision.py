@@ -92,6 +92,57 @@ def _error(status: int, error_code: str, message: str) -> HTTPException:
     )
 
 
+def org_hub_capabilities(org: dict | None) -> dict:
+    """组织中枢能力视图（legacy / full / personal）。
+
+    不能用 ``provision_status=ready`` 单独判定可用：历史上存在「状态 ready
+    但没有组织仓库/场景」的组织，它们需要显式升级，而不是继续假装完整组织。
+    """
+    org = org or {}
+    personal = bool(org.get("is_personal"))
+    org_id = str(org.get("id") or "")
+    repo_key = str(org.get("org_repo_key") or "")
+    scene_id = str(org.get("org_scene_id") or "")
+    binding = None
+    if repo_key:
+        try:
+            binding = get_managed_repo_binding(repo_key)
+        except Exception as exc:  # noqa: BLE001 - 能力探测失败按未就绪
+            log.debug(f"org_hub_capabilities binding read failed org={org_id}: {exc}")
+    repo_ready = bool(
+        binding
+        and str(binding.get("org_id") or "") == org_id
+        and int(binding.get("is_org_repo") or 0) == 1
+    )
+    scene_ready = False
+    if repo_key and scene_id:
+        try:
+            from src.domains.mgmt.pipeline_config import get_pipeline_config
+
+            cfg = get_pipeline_config(scene_id, repo_key=repo_key, use_cache=False) or {}
+            scene_ready = str(cfg.get("scene_id") or "") == scene_id
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"org_hub_capabilities scene read failed org={org_id}: {exc}")
+    status_ready = str(org.get("provision_status") or "") == "ready"
+    full = bool(not personal and status_ready and repo_ready and scene_ready)
+    if personal:
+        mode = "personal"
+    elif full:
+        mode = "full"
+    else:
+        mode = "legacy"
+    return {
+        "org_mode": mode,
+        "capabilities": {
+            "org_repo": repo_ready,
+            "org_scene": scene_ready,
+            "org_pipeline": full,
+            "repo_map_analysis": full,
+        },
+        "upgrade_required": bool(not personal and not full),
+    }
+
+
 def _serialize_org(org: dict | None, *, skipped: bool = False) -> dict:
     org = org or {}
     status = org.get("provision_status") or "none"
@@ -105,6 +156,7 @@ def _serialize_org(org: dict | None, *, skipped: bool = False) -> dict:
         "error": error,
         "provisioned_at": org.get("provisioned_at") or "",
         "skipped": skipped,
+        **org_hub_capabilities(org),
     }
 
 
@@ -732,7 +784,8 @@ def _provision_org_impl(org_id: str) -> dict:
             }
         if is_org_personal(org_id):
             return _serialize_org(org, skipped=True)
-        if (org.get("provision_status") or "none") == "ready":
+        if ((org.get("provision_status") or "none") == "ready"
+                and not org_hub_capabilities(org).get("upgrade_required")):
             return _serialize_org(org)
 
         lease_key = _org_lease_key(org_id)
@@ -743,7 +796,8 @@ def _provision_org_impl(org_id: str) -> dict:
             org = get_org(org_id) or org
             if is_org_personal(org_id):
                 return _serialize_org(org, skipped=True)
-            if (org.get("provision_status") or "none") == "ready":
+            if ((org.get("provision_status") or "none") == "ready"
+                    and not org_hub_capabilities(org).get("upgrade_required")):
                 return _serialize_org(org)
 
             _renew_org_lease(org_id)

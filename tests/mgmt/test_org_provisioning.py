@@ -575,6 +575,9 @@ def test_retry_ready_does_not_reset_status(monkeypatch):
     org_id = _seed_team_org()
     update_org_provision_fields(org_id, provision_status="ready")
     scheduled = []
+    # 只有「ready 且中枢能力完整」才允许直接返回；本用例只验证不重置状态。
+    monkeypatch.setattr(orgs_route, "org_hub_capabilities",
+                        lambda org: {"upgrade_required": False})
     monkeypatch.setattr(orgs_route, "start_provision", lambda oid: scheduled.append(oid))
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {
         "id": UID, "username": USERNAME, "auth_type": "jwt"
@@ -621,3 +624,142 @@ def test_provision_creates_branches_before_ready(monkeypatch):
     assert calls == [(str(org_id), REPO_KEY, True)]
     assert ORG_REPO_DEFAULT_BRANCH == "main"
     assert ORG_REPO_COMBINED_BRANCH == "grape-org"
+
+
+def test_legacy_org_capabilities_requires_upgrade():
+    from src.domains.mgmt.org_provision import org_hub_capabilities
+
+    org_id = _seed_team_org()
+    from src.domains.mgmt.user.org_db import get_org
+
+    caps = org_hub_capabilities(get_org(org_id))
+    assert caps["org_mode"] == "legacy"
+    assert caps["upgrade_required"] is True
+    assert caps["capabilities"]["org_pipeline"] is False
+    assert caps["capabilities"]["repo_map_analysis"] is False
+
+
+def test_retry_ready_without_hub_repairs(monkeypatch):
+    """ready 只说明当时流程跑完，不代表已有组织中枢；缺仓库必须转 pending。"""
+    from fastapi.testclient import TestClient
+
+    from src.api.deps import get_current_user_or_api_key
+    from src.api.main import app
+    from src.domains.mgmt.routes import orgs as orgs_route
+    from src.domains.mgmt.user.org_db import get_org, update_org_provision_fields
+
+    org_id = _seed_team_org()
+    update_org_provision_fields(org_id, provision_status="ready")
+    scheduled = []
+    monkeypatch.setattr(orgs_route, "start_provision", lambda oid: scheduled.append(oid))
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+        "id": UID, "username": USERNAME, "auth_type": "jwt"
+    }
+    client = TestClient(app)
+    try:
+        response = client.post(f"/api/orgs/{org_id}/provision/retry")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200, response.text
+    assert response.json()["provision_status"] == "pending"
+    assert response.json()["upgrade_required"] is True
+    assert scheduled == [org_id]
+    assert (get_org(org_id) or {}).get("provision_status") == "pending"
+
+
+def test_upgrade_endpoint_starts_provision_for_legacy_ready(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from src.api.deps import get_current_user_or_api_key
+    from src.api.main import app
+    from src.domains.mgmt.routes import orgs as orgs_route
+    from src.domains.mgmt.user.org_db import get_org, update_org_provision_fields
+
+    org_id = _seed_team_org()
+    update_org_provision_fields(org_id, provision_status="ready")
+    scheduled = []
+    monkeypatch.setattr(orgs_route, "start_provision", lambda oid: scheduled.append(oid))
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+        "id": UID, "username": USERNAME, "auth_type": "jwt"
+    }
+    client = TestClient(app)
+    try:
+        response = client.post(f"/api/orgs/{org_id}/provision/upgrade")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["upgrade_started"] is True
+    assert body["provision_status"] == "pending"
+    assert scheduled == [org_id]
+    assert (get_org(org_id) or {}).get("provision_status") == "pending"
+
+
+def test_upgrade_personal_org_rejected(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from src.api.deps import get_current_user_or_api_key
+    from src.api.main import app
+
+    org_id = _seed_team_org(is_personal=1)
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+        "id": UID, "username": USERNAME, "auth_type": "jwt"
+    }
+    client = TestClient(app)
+    try:
+        response = client.post(f"/api/orgs/{org_id}/provision/upgrade")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error_code"] == "INVALID_ORG_CONTEXT"
+
+
+def test_legacy_org_analysis_is_gated(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from src.api.deps import get_current_user_or_api_key
+    from src.api.main import app
+
+    org_id = _seed_team_org()
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+        "id": UID, "username": USERNAME, "auth_type": "jwt"
+    }
+    client = TestClient(app)
+    try:
+        response = client.post(f"/api/orgs/{org_id}/repo-analysis/run",
+                               json={"mode": "all"})
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["error_code"] == "ORG_HUB_MISSING"
+
+
+def test_full_org_capabilities_enabled(monkeypatch):
+    from src.domains.mgmt import org_provision
+    from src.domains.mgmt.user.org_db import get_org, update_org_provision_fields
+
+    org_id = _seed_team_org()
+    update_org_provision_fields(
+        org_id,
+        org_repo_key=REPO_KEY,
+        org_scene_id="scene-org",
+        provision_status="ready",
+    )
+    monkeypatch.setattr(org_provision, "get_managed_repo_binding", lambda key: {
+        "repo_key": key, "org_id": org_id, "is_org_repo": 1,
+    })
+    monkeypatch.setattr(
+        "src.domains.mgmt.pipeline_config.get_pipeline_config",
+        lambda scene_id, repo_key="", use_cache=True: {
+            "scene_id": scene_id, "scene_type": "org", "nodes": [],
+        },
+    )
+    caps = org_provision.org_hub_capabilities(get_org(org_id))
+    assert caps["org_mode"] == "full"
+    assert caps["upgrade_required"] is False
+    assert caps["capabilities"]["org_pipeline"] is True
+    assert caps["capabilities"]["repo_map_analysis"] is True

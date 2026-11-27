@@ -664,8 +664,13 @@ def list_org_repo_map(org_id: str, user: dict = Depends(require_org_api_user)):
 @router.post("/{org_id}/repo-map/analyze", operation_id="org_repo_map_analyze_all",
              summary="Analyze all organization repositories")
 def analyze_org_repo_map(org_id: str, user: dict = Depends(require_no_session_token)):
-    _require_team_org(org_id)
+    org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
+    from src.domains.mgmt.org_provision import org_hub_capabilities
+
+    if org_hub_capabilities(org).get("upgrade_required"):
+        raise _error(409, "ORG_HUB_MISSING",
+                     "Organization has not been upgraded; provision its organization repository first")
     from src.domains.mgmt.org_repo_map import analyze_all
 
     result = analyze_all(org_id, actor_id=str(user["id"]))
@@ -735,8 +740,13 @@ def get_org_repo_map(org_id: str, repo_key: str, user: dict = Depends(require_or
              summary="Analyze one organization repository")
 def analyze_one_org_repo_map(org_id: str, repo_key: str,
                              user: dict = Depends(require_no_session_token)):
-    _require_team_org(org_id)
+    org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
+    from src.domains.mgmt.org_provision import org_hub_capabilities
+
+    if org_hub_capabilities(org).get("upgrade_required"):
+        raise _error(409, "ORG_HUB_MISSING",
+                     "Organization has not been upgraded; provision its organization repository first")
     from src.domains.mgmt.org_repo_map import analyze_repo
 
     try:

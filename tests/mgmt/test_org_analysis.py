@@ -253,6 +253,7 @@ def test_analysis_routes_write_audit_logs(monkeypatch):
     import json as _json
 
     from src.domains.mgmt import org_analysis as service
+    from src.domains.mgmt import org_provision
     from src.domains.mgmt.routes import org_analysis as routes
 
     org = _seed_org()
@@ -265,6 +266,9 @@ def test_analysis_routes_write_audit_logs(monkeypatch):
                         lambda *a, **k: {"ok": True, "task_id": 1})
     monkeypatch.setattr(service, "ensure_analysis_automation",
                         lambda *a, **k: {"ok": True, "task_id": 1})
+    # 本用例只验证审计落点；组织中枢能力由 provisioning 用例覆盖。
+    monkeypatch.setattr(org_provision, "org_hub_capabilities",
+                        lambda org: {"upgrade_required": False})
 
     result = {
         "schema_version": 1, "repo_key": REPO_KEY, "full_name": "ai-org/order-service",

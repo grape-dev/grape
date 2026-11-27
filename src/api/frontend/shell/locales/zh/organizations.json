@@ -106,7 +106,16 @@
     "repo_map_status_failed": "失败",
     "repo_map_started": "已启动 {n} 个仓库的分析任务",
     "repo_map_one_done": "仓库地图已更新",
-    "repo_map_failed": "仓库地图操作失败: {msg}"
+    "repo_map_failed": "仓库地图操作失败: {msg}",
+    "upgrade_title": "升级为完整组织",
+    "upgrade_hint": "该组织创建于组织仓库能力上线前，尚未绑定组织仓库。升级后将自动补齐组织仓库、组织场景、分支和仓库地图分析；不会删除成员、关联仓库或历史数据。",
+    "upgrade_button": "一键升级",
+    "upgrade_running": "升级中…",
+    "upgrade_started": "已开始升级，正在补齐组织仓库与场景…",
+    "upgrade_success": "组织已升级，正在刷新…",
+    "upgrade_failed": "升级失败: {msg}",
+    "upgrade_admin_hint": "仅组织 owner/admin 可执行一键升级",
+    "upgrade_map_hint": "该组织尚未升级，仓库地图分析暂不可用；点击一键升级补齐组织仓库与场景后再分析。"
   },
   "add_member": {
     "title": "添加成员",
@@ -454,5 +463,6 @@
     "open": "组织流水线",
     "back_detail": "← 返回组织详情",
     "hint": "在这里创建组织需求并下派到关联仓库，查看下发看板与聚合结果；组织场景与仓库可在上方卡片查看。"
-  }
+  },
+  "badge_legacy": "历史协作组"
 }
