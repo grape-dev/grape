@@ -95,8 +95,8 @@ COMMENT_OUTBOX_MAX_ATTEMPTS = _env_int("ORG_DISPATCH_COMMENT_MAX_ATTEMPTS", 6)
 COMMENT_OUTBOX_INTERVAL_SECONDS = _env_int("ORG_DISPATCH_COMMENT_INTERVAL", 5)
 COMMENT_OUTBOX_BACKOFF_BASE_SECONDS = _env_int("ORG_DISPATCH_COMMENT_BACKOFF_BASE", 30)
 COMMENT_OUTBOX_BACKOFF_MAX_SECONDS = _env_int("ORG_DISPATCH_COMMENT_BACKOFF_MAX", 600)
-# B2：sending 超过 15min 视为进程中断；覆盖平台评论接口 P99 且大于 5min
-# 收口重抢窗口，避免与仍在发送的批次互相抢行。
+# B2：sending 超过 15min 视为进程中断；大于 5min 收口重抢窗口，避免与仍在
+# 发送的批次互相抢行。15min 是明确业务要求，具体 P99 待 A13 指标实测后校准。
 COMMENT_OUTBOX_STUCK_MINUTES = _env_int("ORG_DISPATCH_COMMENT_STUCK_MINUTES", 15)
 # B2 数值依据（明确业务要求）：单轮 20 条限制突发流量；积压由后续轮次自然
 # 消化，避免一次 drain 长时间占用 Mgmt 线程/平台限流。
@@ -155,11 +155,16 @@ def drain_comment_outbox(limit: int | None = None) -> int:
         _cols = [d[0] for d in (c.description or [])]
         for r in (c.fetchall() or []):
             row = dict(zip(_cols, r))
+            # CAS 旧状态：只允许「pending / 失败到点 / sending 已超时」抢占。
+            # 不能只写 status IN (...)，否则两个进程同时 SELECT 到同一 pending 后
+            # 先后 UPDATE 都会 rowcount=1，造成重复发评论。
             c.execute(
                 "UPDATE grape_t_org_dispatch_comment_outbox "
                 "SET status='sending', attempts=attempts+1, updated_at=datetime('now') "
-                "WHERE id=? AND status IN ('pending','failed','sending')",
-                (str(row["id"]),),
+                "WHERE id=? AND (status='pending' "
+                "OR (status='failed' AND (next_at IS NULL OR next_at<=?)) "
+                "OR (status='sending' AND updated_at<=?))",
+                (str(row["id"]), now, stuck_before),
             )
             if int(c.rowcount or 0) == 1:
                 row["attempts"] = int(row.get("attempts") or 0) + 1
