@@ -115,6 +115,10 @@ def _parse_card_action(event_data: dict) -> dict | None:
         # 延迟更新令牌（interactive/v1/card/update 用，30 分钟有效、每次交互刷新）：
         # 供"卡片原地状态流转"方案（选问题→选场景→确认 同一张卡）使用
         "_action_token": str(event.get("token") or "")[:200],
+        # 卡片回调没有 mentions（按钮不是 @），置空让上层判定口径一致
+        "mentions": [],
+        "mentioned_all": False,
+        "create_time": str(event.get("create_time") or ""),
     }
 
 
@@ -203,6 +207,25 @@ def _parse_event(event_data: dict) -> dict | None:
         sender_id = sender_id_obj.get("user_id", "") or ""
         sender_open_id = sender_id_obj.get("open_id", "") or ""
 
+    # 被提及用户：@ 判定必须靠 mentions，不能靠"抹掉 @ 后还剩不剩字"。
+    # 只收 @_all 也算"被提及"，is_all 单独标出来由上层按策略决定（默认不响应）。
+    mentions: list[dict] = []
+    for _m in (message.get("mentions") or []):
+        if not isinstance(_m, dict):
+            continue
+        _mid = _m.get("id") if isinstance(_m.get("id"), dict) else {}
+        _key = str(_m.get("key") or "")
+        _open_id = str(_mid.get("open_id") or "")
+        mentions.append({
+            "key": _key,
+            "open_id": _open_id,
+            "user_id": str(_mid.get("user_id") or ""),
+            "union_id": str(_mid.get("union_id") or ""),
+            "name": str(_m.get("name") or ""),
+            "mentioned_type": str(_m.get("mentioned_type") or ""),
+            "is_all": _key == "@_all" or _open_id == "all",
+        })
+
     return {
         "type": "message",
         "text": text,
@@ -210,8 +233,13 @@ def _parse_event(event_data: dict) -> dict | None:
         "chat_type": message.get("chat_type", ""),  # p2p=私聊 / group=群聊
         "sender_id": sender_id,
         "sender_open_id": sender_open_id,
+        "sender_type": str(sender.get("sender_type") or ""),
         "message_id": message.get("message_id", ""),
         "message_type": msg_type,
         "image_key": image_key if msg_type == "image" else "",
         "file_key": file_key if msg_type in ("media", "file") else "",
+        "mentions": mentions,
+        "mentioned_all": any(m["is_all"] for m in mentions),
+        # 原始发送时间（ms 字符串）：入站延迟归因用（飞书断连期间会把事件压到重连后补推）
+        "create_time": message.get("create_time", ""),
     }

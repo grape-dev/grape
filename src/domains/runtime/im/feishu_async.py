@@ -919,6 +919,31 @@ class FeishuAsync:
             log.warning(f"[{ctx.name}] get_user_name failed: {e}")
         return ""
 
+    async def get_bot_open_id(self, ctx: BotContext) -> tuple[str, str]:
+        """GET /open-apis/bot/v3/info → (bot_open_id, bot_user_id)。
+
+        群消息「是否 @ 了本机器人」的唯一权威依据：事件里 mentions[].id.open_id
+        是 app 级 open_id，必须拿本 app 自己的 open_id 去比。失败返回 ("", "")，
+        调用方按"身份未知"降级处理（不拦消息）。
+        """
+        token = await self._ensure_token(ctx)
+        if not token:
+            return "", ""
+        session = await self._get_session()
+        url = f"{FEISHU_BASE}/bot/v3/info"
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            async with session.get(url, headers=headers) as resp:
+                data = await resp.json()
+                bot = data.get("bot") or {}
+                if data.get("code") not in (0, None):
+                    log.warning(f"[{ctx.name}] bot/v3/info code={data.get('code')} msg={data.get('msg')}")
+                return str(bot.get("open_id") or ""), str(bot.get("user_id") or "")
+        except Exception as e:   # noqa: BLE001 - 身份查询失败即降级为"未知"，不抛给调用方
+            log.warning(f"[{ctx.name}] get_bot_open_id failed: {e}")
+        return "", ""
+
+
 def parse_ws_message(raw: str) -> dict | None:
     """解析飞书 WS 原始 JSON 消息，返回标准化的消息 dict 或 None"""
     try:
