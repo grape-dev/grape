@@ -2193,7 +2193,10 @@ function agentDesc(tag) {
   return t('desc_' + tag)
 }
 function canToggle(tag) {
-  return tag !== 'vod' && tag !== 'issue'
+  // 2026-11-27：全放开——场景编辑/新建场景里所有角色（含 VOD、Issue）都可取消。
+  // 原实现把这两个角色钉死为必选，用户无法按需去掉；后端无必选校验，放开即可。
+  void tag
+  return true
 }
 function sceneIcon(s) {
   return SCENE_ICONS[s.id] || SCENE_ICONS[s.name] || s.icon || (s.scope === 'official' ? '⚙' : '📦')
@@ -3126,6 +3129,11 @@ function toggleAgent(agentType) {
     node.engine_selector = {}
     // Issue #3564：禁用时同清孤儿优先级，防启用后未重开引擎弹窗带旧键保存触发 strict 400
     node.engine_priorities = {}
+    // 停掉 VOD 时解除它给 SRE 打的「技能已内置」锁，避免 SRE 被永久留在关闭态
+    if ((node.tag || node.id) === 'vod') {
+      const sreNode = editNodes.value.find((n) => (n.tag || n.id) === 'sre')
+      if (sreNode) sreNode.lockedByVodSkill = false
+    }
   }
   if (mode.value === 'create') saveCreateDraft()
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
