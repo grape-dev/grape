@@ -42,7 +42,9 @@ _FIELD_RE = re.compile(
 #: 锚点候选：英文标识符（>=3 字符）与长 flag。
 _IDENT_RE = re.compile(r"[a-z_][a-z0-9_\-]{2,}")
 _FLAG_RE = re.compile(r"--[a-z][a-z0-9\-]{2,}")
-_HTTP_RE = re.compile(r"\b(?:http|status|code)?\s*([45]\d\d)\b")
+# HTTP 状态码锚点必须带上下文（http/status/code 前缀）：裸三位数（行号 :500、
+# 耗时 502ms）不是缺陷特征，按它取指纹会把同一缺陷按行号拆成两条（QA F1）。
+_HTTP_RE = re.compile(r"\b(?:http|status(?:\s*code)?|code)\s*[:=]?\s*([45]\d\d)\b")
 
 #: 通用词（几乎每条反馈都出现，不能作为锚点，否则全被并到一起）。
 _GENERIC = {

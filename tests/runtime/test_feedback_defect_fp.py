@@ -381,3 +381,10 @@ class TestConverterDedupeQuota:
         sql = mp._ANY_QUERIES["feedback_issue_quota_insert"]
         assert "INSERT OR IGNORE INTO" in sql
         assert translate_sql(sql).startswith("INSERT IGNORE INTO")
+
+    def test_http_code_anchor_needs_context(self):
+        """裸三位数（行号/耗时）不算 HTTP 锚点，带 http/status 前缀才算（QA F1）。"""
+        bare = anchors_of("actual=Traceback at pre_push.py:500 while retrying 502ms")
+        assert not any(a.startswith("http") for a in bare)
+        ctx = anchors_of("actual=push rejected, status code 403 from remote")
+        assert "http403" in ctx
