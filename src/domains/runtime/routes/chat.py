@@ -1036,6 +1036,22 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
+        # Issue #4742：与 /send 的 _enqueue_chat 同一可认领判据（chat_target_claimable_reason，
+        # claim 侧同尺）——不可认领不入队，SSE 返回可读错误（可重试），不 queued 黑洞。
+        from src.domains.runtime.engine.service import chat_target_claimable_reason
+        _unclaim_4742 = chat_target_claimable_reason(rid)
+        if _unclaim_4742:
+            _reply = ("⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态"
+                      f"（reason={_unclaim_4742}）")
+            log.warning(f"Chat stream enqueue rejected: runtime={rid} unclaimable "
+                        f"reason={_unclaim_4742} (Issue #4742)")
+            add_message(conv_id, "agent", _reply)
+            await _push_reply_to_feishu(conv, user, _reply)
+            return StreamingResponse(
+                iter([f"data: {json.dumps({'type': 'done', 'text': _reply, 'conversation_id': conv_id, 'error_code': 'ENGINE_UNCLAIMABLE', 'retryable': True})}\n\n"]),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
         # M2 D5 入队 + 轮询：任务由远端 RuntimeAgent claim 执行，SSE 以终态结果返回
         import json as _json
         from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
@@ -1061,6 +1077,8 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                     event_type="chat",
                     account=user.get("username") or "", user_id=user["id"],
                     user_gitcode_token="",  # Issue #344: no plaintext token in task payload
+                    # Issue #4742：pool 绑定与 /send 同款（source=auto）→ 纳入 #253 收敛
+                    pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
                     env_extra={**chat_session_env_extra(
                                   user["id"], conv_id, repo_key, runtime_id=runtime_id,
                                   issue_number=(conv or {}).get("issue_number") or ""),
@@ -1333,6 +1351,17 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
             runtime_id = _rid2
     if (runtime_credential_id(runtime_id) or 0) == 0:
         return {"reply": "⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎", "conversation_id": conv_id}
+    # Issue #4742：入队判据与 claim 侧同源（chat_target_claimable_reason，#3635 共用）——
+    # 不可认领不入队：返回可读错误/可重试状态，而不是 queued:true 后静默等待
+    #（send 旧判据 _remote_runtime_ready 看不到 probe/熔断/凭据吊销层）。
+    from src.domains.runtime.engine.service import chat_target_claimable_reason
+    _unclaim_4742 = chat_target_claimable_reason(runtime_id)
+    if _unclaim_4742:
+        _log.warning(f"Chat enqueue rejected: runtime={runtime_id} unclaimable "
+                     f"reason={_unclaim_4742} (Issue #4742)")
+        return {"reply": "⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态",
+                "conversation_id": conv_id,
+                "error_code": "ENGINE_UNCLAIMABLE", "reason": _unclaim_4742, "retryable": True}
 
     cwd = _get_chat_cwd(user["id"], repo_key, conv_id)
     _os.makedirs(cwd, exist_ok=True)
@@ -1367,6 +1396,9 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
         runtime_session_id=session.get("runtime_session_id") or "",
         event_type="chat", account=user.get("username") or "", user_id=user["id"],
         repo_gitcode_token="",  # Issue #344: no plaintext token in task payload
+        # Issue #4742：入队补 pool 绑定（source=auto，系统解析选择）→ 纳入
+        # _check_stale_queued_tasks（#253）既有收敛，queued 有上界；不另设阈值。
+        pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
         env_extra={**chat_session_env_extra(
                       user["id"], conv_id, repo_key, runtime_id=runtime_id,
                       issue_number=(conv or {}).get("issue_number") or ""),

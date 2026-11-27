@@ -133,6 +133,10 @@ from src.kernel.obs_metrics import install as _install_obs_metrics
 # grape_claim_degraded_total{runtime_id,reason}）。「在线但不可认领」此前只能 grep
 # 日志（10 分钟 2,353 条），这里把它变成可巡检的计数器。
 from src.kernel.claim_metrics import install as _install_claim_metrics
+# Issue #4742：chat 队列未认领指标（grape_chat_queue_unclaimed_total{outcome}）——
+# 「排队超阈值无人认领」此前只能靠用户侧无回复倒推；stale_wait/stale_failed 双出口
+# 与 env 准备失败（凭据注入）口径可区分。
+from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
 
 _install_gsb_metrics(registry)
@@ -146,6 +150,7 @@ _install_service_lifecycle_metrics(registry)
 
 _install_obs_metrics(registry)
 _install_claim_metrics(registry)
+_install_chat_queue_metrics(registry)
 # Issue #4362/#4385：runs 反查端点 + PR 审查去重守卫（架构闸 B-4）。
 _install_runs_dedupe_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的

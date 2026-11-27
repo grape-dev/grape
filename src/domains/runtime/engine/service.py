@@ -468,6 +468,44 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
             pass
 
 
+def _fail_task_chat_unclaimed(c, task_id: str, runtime_id: int, reason: str,
+                              waited_seconds: int):
+    """Issue #4742：空绑定 chat 任务超时未认领且目标引擎不可认领 → 诚实失败（人话原因）。
+
+    与「环境准备失败（凭据注入）」可区分：errors 前缀固定 `[chat_unclaimed]`，
+    并计入 grape_chat_queue_unclaimed_total{outcome=stale_failed}（独立计数器，
+    env/凭据注入失败不在此计数）。
+
+    Lock contract：同 _fail_task_pool_unreachable，调用方已持有 db_lock。
+    """
+    from datetime import datetime, timezone
+    _now = datetime.now(timezone.utc).isoformat()
+    _reason = (f"[chat_unclaimed] chat 任务排队超过 {waited_seconds}s 未被认领，"
+               f"目标引擎（id={runtime_id}）当前不可认领（reason={reason}），"
+               f"任务停止排队（Issue #4742）")
+    try:
+        c.execute(
+            "UPDATE agent_tasks SET status='failed', result_text='', errors=?, "
+            "completed_at=?, stream_ended=1, exit_code=COALESCE(exit_code, 1) "
+            "WHERE id=? AND status='queued'",
+            (_reason, _now, task_id))
+        if c.rowcount:
+            _rt_db.commit()
+            log.warning(f"_check_stale_queued_tasks: chat task {task_id} unclaimed "
+                        f"past {waited_seconds}s, engine {runtime_id} unclaimable "
+                        f"(reason={reason}) -> failed (Issue #4742)")
+            c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
+            _es = c.fetchone()
+            if _es and _es[0]:
+                _sync_event_failed(_es[0], _reason, completed_at=_now)
+    except Exception as _e:
+        log.warning(f"_fail_task_chat_unclaimed failed for task {task_id}: {_e}")
+        try:
+            _rt_db.rollback()
+        except Exception:
+            pass
+
+
 def _fail_task_pool_unhealthy(c, task_id: str, engine_ids: list, waited_seconds: int):
     """Issue #253 改动3（方案 A）：绑定引擎物理可达但健康分不足 → 限时等待超时后诚实失败。
 
@@ -664,6 +702,67 @@ def _remote_runtime_ready(runtime_id: int) -> bool:
     except Exception as e:
         log.warning(f"runtime_execution_kind: health check failed: {e}")
         return False
+
+
+def _runtime_claimable_reason_locked(c, runtime_id: int) -> str:
+    """Issue #4742：定向任务（chat 类）目标引擎「当前可认领」判定（与 claim 侧同一把尺子）。
+
+    尺子 = claim()/claim_by_tag() 对引擎的闸门序列（#1487/#3928 收敛后口径）：
+    engine_health_ok（唯一真源）→ probe_status ∈ {ok,pending,''} → backend_health.claim_allowed
+    （熔断/半开/session 闸门）→ 远端凭据 active。与 _check_pool_engines_reachable 的
+    引擎级闸门一致，但不判 tag 能力/scope——定向 claim（WHERE runtime_id=?）本就不判
+    这两项，多判会把「实际可认领」误拒成不可入队（send 侧复刻 #1487 病根）。
+
+    reason 词表与 _claim_reject_reason 同源（指标标签基数有界），另含
+    engine_not_found / credential_inactive / backend_blocked。
+
+    Lock contract：调用方必须已持有 db_lock（同 _check_pool_engines_reachable）。
+    返回 '' = 可认领；否则返回固定 reason 枚举。
+    """
+    try:
+        c.execute("SELECT status, healthy, probe_status, last_seen_at, credential_id, installed "
+                  "FROM agent_runtimes WHERE id=?", (int(runtime_id or 0),))
+        r = c.fetchone()
+    except Exception:
+        return "engine_not_found"
+    if not r:
+        return "engine_not_found"
+    from src.domains.runtime.engine.health import engine_health_ok as _health_ok_fn
+    if not _health_ok_fn(r[4] or 0, r[0], r[1], r[5], r[3],
+                         stale_seconds=_RUNTIME_STALE_SECONDS):
+        return _claim_reject_reason(r[2] or "", r[4] or 0, r[5], r[1])
+    _probe = (r[2] or "").strip().lower()
+    if (r[4] or 0) and _probe not in ("ok", "pending", ""):
+        # 认领侧对远端的附加关（同 _check_pool_engines_reachable 既有口径）：
+        # probe 失败 = 引擎跑不了活（send 侧旧判据 _remote_runtime_ready 看不到这层）
+        return _claim_reject_reason(_probe, r[4] or 0, r[5], r[1])
+    try:
+        from src.domains.runtime.engine import backend_health as _bh4742
+        if not _bh4742.claim_allowed(int(runtime_id or 0), cursor=c):
+            return "backend_blocked"
+    except Exception:
+        pass
+    if r[4]:
+        try:
+            c.execute("SELECT status FROM runtime_credentials WHERE id=?", (r[4],))
+            cred = c.fetchone()
+            if cred and (cred[0] or "") != "active":
+                return "credential_inactive"
+        except Exception:
+            pass
+    return ""
+
+
+def chat_target_claimable_reason(runtime_id: int) -> str:
+    """Issue #4742：chat 入队前可认领判据（send/send/stream 共用；#3635 同源复用）。
+
+    返回 '' = 可入队；否则返回 reason（不入队，send 返回可读错误/可重试状态，
+    而不是 queued:true 后静默等待）。本函数是「入队侧可认领」唯一判据真源：
+    _check_stale_queued_tasks 的空绑定 chat 收敛段与 #3635 的 sweep/claim 改造
+    均复用同一把尺子（_runtime_claimable_reason_locked），不另立第二套逻辑。
+    """
+    with db_lock:
+        return _runtime_claimable_reason_locked(_rt_db.cursor(), runtime_id)
 
 
 def runtime_execution_kind(runtime_id: int) -> str:
@@ -8032,6 +8131,37 @@ def _check_stale_queued_tasks():
                     _fail_task_selector(c, tid, _reason)
             except Exception as _se1208:
                 log.warning(f"_check_stale_queued_tasks: selector sweep failed: {_se1208}")
+            # Issue #4742：空绑定 chat 任务收敛段——chat 历史版本入队不带 pool 绑定，
+            # queued 无上界（worker 迟到认领前无限排队，#4742 现场 172s+）。
+            # 阈值沿用 _STALE_QUEUED_THRESHOLD（HEALTH_STALE_QUEUED_THRESHOLD，不另设
+            # 魔法值）；判据与入队侧/claim 侧同尺（_runtime_claimable_reason_locked）：
+            # 目标引擎仍可认领（可能满槽/慢消费）→ 继续等 + stale_wait 计数（告警信号）；
+            # 不可认领 → 诚实失败（[chat_unclaimed] 人话原因，与 env 准备失败可区分）
+            # + stale_failed 计数。新入队 chat 任务已带 pool_engine_ids 绑定，走上方
+            # #253 段收敛；本段覆盖存量空绑定行。
+            try:
+                c.execute(
+                    "SELECT id, runtime_id, user_id FROM agent_tasks "
+                    "WHERE status='queued' AND (pool_engine_ids='' OR pool_engine_ids IS NULL) "
+                    "AND (pool_selector IS NULL OR pool_selector='') "
+                    "AND event_type='chat' AND created_at <= ?",
+                    (cutoff,))
+                from src.kernel import chat_queue_metrics as _cq_metrics_4742
+                for tid, rid, tuid in c.fetchall():
+                    _reason_4742 = ""
+                    try:
+                        _reason_4742 = _runtime_claimable_reason_locked(c, rid)
+                    except Exception as _re4742:
+                        log.warning(f"_check_stale_queued_tasks: chat claimable check "
+                                    f"failed for {tid}: {_re4742}")
+                    if not _reason_4742:
+                        _cq_metrics_4742.record_unclaimed("stale_wait")
+                        continue
+                    _fail_task_chat_unclaimed(c, tid, rid, _reason_4742,
+                                             _STALE_QUEUED_THRESHOLD)
+                    _cq_metrics_4742.record_unclaimed("stale_failed")
+            except Exception as _se4742:
+                log.warning(f"_check_stale_queued_tasks: chat empty-binding sweep failed: {_se4742}")
             if not stale_tasks:
                 return
             import json as _json

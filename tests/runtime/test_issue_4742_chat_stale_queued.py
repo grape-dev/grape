@@ -94,7 +94,7 @@ def _mk_engine(c, rid, name, status="online", healthy=1, cred=63, seen="now",
     import datetime as _dt
     _now = seen if seen != "now" else _dt.datetime.now(_dt.timezone.utc).isoformat()
     c.execute("INSERT INTO agent_runtimes (id, name, status, healthy, installed, credential_id, "
-              "last_seen_at, busy_slots, max_concurrent, probe_status) VALUES (?,?,?,1,1,?,?,0,4,?)",
+              "last_seen_at, busy_slots, max_concurrent, probe_status) VALUES (?,?,?,?,1,?,?,0,4,?)",
               (rid, name, status, healthy, cred, _now, probe))
     if tag is not None:
         c.execute("INSERT INTO engine_capabilities (runtime_id, tag, max_concurrent, enabled) "
@@ -244,8 +244,8 @@ def _remote_engine(client, probe="ok", status="online", cred_status="active"):
         c = db.cursor()
         _name = f"chat_cred_4742_{uuid.uuid4().hex[:6]}"
         c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_name, status) "
-                  "VALUES ('h%s', ?, 'chat-dev', 'global', ?, ?)",
-                  (uuid.uuid4().hex, _name, USERNAME, cred_status))
+                  "VALUES (?, ?, 'chat-dev', 'global', ?, ?)",
+                  ("h" + uuid.uuid4().hex, _name, USERNAME, cred_status))
         cid = c.lastrowid
         c.execute("INSERT INTO agent_runtimes (name, display_name, credential_id, status, last_seen_at, "
                   "scope, owner_id, installed, healthy, probe_status) "

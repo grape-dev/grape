@@ -1,0 +1,63 @@
+"""Issue #4742：chat 队列未认领指标（grape_chat_queue_unclaimed_total{outcome}）。
+
+背景（2026-11-27 现场，Issue #4742）：chat 任务入队后空绑定排队无上界，worker
+迟到 172s 才认领——「已排队但无人认领」只能靠用户侧无回复倒推，无任何计数器。
+收敛段（engine/service._check_stale_queued_tasks 的空绑定 chat 段）在这里计数：
+
+    grape_chat_queue_unclaimed_total{outcome}   Counter
+        outcome=stale_wait    超阈值仍无人认领但目标引擎可认领（满槽/慢消费，告警信号）
+        outcome=stale_failed  超阈值且目标引擎不可认领 → 任务收敛失败（可读原因落 errors）
+
+与「环境准备失败（凭据注入）」口径可区分：本计数器只表达**排队未认领**，凭据/
+env 注入失败不在此计数（worker 侧另有日志与任务 errors），且失败原因在
+agent_tasks.errors 带 `[chat_unclaimed]` 前缀，检索/告警两路都不混用。
+
+收集器定义在 kernel（kernel 不依赖 domains），由 insight 域 registry 调
+``install(registry)`` 注入，口径与 ``claim_metrics`` / ``db_lock_metrics`` 一致。
+install 前全部 no-op（worker 包不带 prometheus_client 也能 import）。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+# ===== 收集器（install 前为 None，调用点全部 no-op）=====
+
+_UNCLAIMED: Any = None
+_INSTALL_REGISTRY: Any = None
+
+
+def install(registry: Any) -> None:
+    """把 chat 队列未认领指标注册到 prometheus_client CollectorRegistry（按 registry 幂等）。
+
+    同一 registry 二次调用捕获 ``ValueError`` 直接返回（保留已绑定的收集器）；
+    换 registry（测试常见）则重新绑定，避免旧 registry 的计数继续被读到
+    （与 claim_metrics.install 同口径）。
+    """
+    global _UNCLAIMED, _INSTALL_REGISTRY
+    from prometheus_client import Counter
+
+    if _INSTALL_REGISTRY is registry and _UNCLAIMED is not None:
+        return
+    try:
+        _new = Counter(
+            "grape_chat_queue_unclaimed_total",
+            "Chat queue tasks unclaimed past HEALTH_STALE_QUEUED_THRESHOLD, "
+            "by outcome (stale_wait=engine claimable / stale_failed=converged) "
+            "(Issue #4742).",
+            ["outcome"],
+            registry=registry,
+        )
+    except ValueError:  # pragma: no cover - 同一 registry 重复注册（幂等）
+        return
+    _UNCLAIMED = _new
+    _INSTALL_REGISTRY = registry
+
+
+def record_unclaimed(outcome: str) -> None:
+    """记一次「chat 任务超阈值未认领」（outcome ∈ {stale_wait, stale_failed}）。"""
+    if _UNCLAIMED is None:
+        return
+    try:
+        _UNCLAIMED.labels(outcome=str(outcome or "unknown")).inc()
+    except Exception:
+        pass
