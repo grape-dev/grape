@@ -651,6 +651,7 @@
     "filter_reset": "重置",
     "search": "刷新",
     "bucket_unknown": "未知",
+    "bucket_other": "其他版本（已截断）",
     "total": "共 {total} 条",
     "loading": "加载中…",
     "empty": "暂无数据",

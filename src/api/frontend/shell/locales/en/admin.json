@@ -651,6 +651,7 @@
     "filter_reset": "Reset",
     "search": "Refresh",
     "bucket_unknown": "Unknown",
+    "bucket_other": "Other versions (truncated)",
     "total": "{total} items",
     "loading": "Loading…",
     "empty": "No data",

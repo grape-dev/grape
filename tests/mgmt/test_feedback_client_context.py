@@ -256,3 +256,43 @@ class TestAdminListAndStatsClientContext:
                 == before["byChannel"].get("unknown", 0) + 1)
         assert (after["byPluginVersion"].get("unknown", 0)
                 == before["byPluginVersion"].get("unknown", 0) + 1)
+
+    def test_plugin_version_literal_unknown_blanked(self):
+        """字面量 plugin_version=unknown 归一为空串，不与「未知桶」哨兵撞桶。"""
+        before = client.get("/api/feedback/stats", headers=self.hdr_admin).json()
+        fid = self._mk(plugin_version="unknown", title=f"t-{uuid.uuid4().hex[:6]}")
+        assert _row(fid)[2] == "", "字面量 unknown 应归一为空串（避让哨兵桶）"
+        after = client.get("/api/feedback/stats", headers=self.hdr_admin).json()
+        assert (after["byPluginVersion"].get("unknown", 0)
+                == before["byPluginVersion"].get("unknown", 0) + 1), \
+            "字面量 unknown 应并入未知桶，而不是新开同名桶"
+        ids = {it["id"] for it in client.get(
+            "/api/feedback/list?plugin_version=unknown",
+            headers=self.hdr_admin).json()["items"]}
+        assert fid in ids, "plugin_version=unknown 哨兵筛选应覆盖该条（空串桶）"
+
+    def test_stats_by_plugin_version_top_n_bounded(self):
+        """byPluginVersion 按 Top-N 截断，余量进 other 桶，各桶计数仍可对总账。"""
+        from src.domains.mgmt.routes.feedback import (
+            STATS_OTHER_BUCKET, STATS_VERSION_TOP_N)
+
+        hot = f"zz-hot-{uuid.uuid4().hex[:6]}"
+        for _ in range(3):
+            self._mk(plugin_version=hot, title=f"t-{uuid.uuid4().hex[:6]}")
+        # 制造 > TOP_N 个不同版本串（各 1 条），迫使低保真桶被截断
+        for i in range(STATS_VERSION_TOP_N + 5):
+            self._mk(plugin_version=f"trunc-{uuid.uuid4().hex[:6]}-{i}",
+                     title=f"t-{uuid.uuid4().hex[:6]}")
+
+        buckets = client.get("/api/feedback/stats",
+                             headers=self.hdr_admin).json()["byPluginVersion"]
+        assert hot in buckets and buckets[hot] >= 3, \
+            f"Top-N 应保留计数最高的版本桶，实际 {hot}={buckets.get(hot)}"
+        assert len(buckets) <= STATS_VERSION_TOP_N + 1, \
+            f"byPluginVersion 桶数应被截断（实际 {len(buckets)}）"
+        assert STATS_OTHER_BUCKET in buckets, "被截断的余量应归入 other 桶"
+        with db_lock:
+            total = db.execute(
+                "SELECT COUNT(*) FROM user_feedback WHERE is_deleted=0").fetchone()[0]
+        assert sum(buckets.values()) == total, \
+            f"各桶计数之和({sum(buckets.values())})应等于未删除反馈总数({total})"

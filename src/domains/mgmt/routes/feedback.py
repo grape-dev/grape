@@ -56,6 +56,9 @@ CLIENT_OS_ALIASES = {"win32": "windows", "darwin": "macos", "linux": "linux"}
 PLUGIN_VERSION_MAX_LEN = 64
 #: 管理端筛选「未知桶」的哨兵值（stats 里空串也归并成 unknown）
 UNKNOWN_BUCKET = "unknown"
+#: stats `byPluginVersion` 的 Top-N 截断与余量聚合桶（版本号是自由文本，基数无界）
+STATS_VERSION_TOP_N = 20
+STATS_OTHER_BUCKET = "other"
 
 
 def _norm_client_channel(raw: str) -> str:
@@ -82,8 +85,15 @@ def _norm_client_os(raw: str) -> str:
 
 
 def _norm_plugin_version(plugin_version: str, client_version: str) -> str:
-    """插件版本：`plugin_version` 优先，空则回退 `client_version`，strip 且截断 64。"""
+    """插件版本：`plugin_version` 优先，空则回退 `client_version`，strip 且截断 64。
+
+    字面量 `unknown` 一并置空：`unknown` 是管理端的「未知桶」哨兵，客户端真把
+    `unknown` 当版本号提交会与空串桶撞桶（stats 里后写覆盖先写、`plugin_version=unknown`
+    永远筛不到字面量那条），因此写入侧把哨兵值与空串统一（Issue #4588 复审建议）。
+    """
     v = str(plugin_version or "").strip() or str(client_version or "").strip()
+    if v.lower() == UNKNOWN_BUCKET:
+        return ""
     return v[:PLUGIN_VERSION_MAX_LEN]
 
 
@@ -425,7 +435,9 @@ def list_feedback(
     search: str = Query('', description='搜索标题/描述'),
     source: str = Query('', description='筛选来源 user/agent'),
     channel: str = Query('', description='筛选反馈渠道 dsh/aishell/unknown'),
-    os: str = Query('', description='筛选系统 windows/macos/linux/unknown（兼容 win32/darwin）'),
+    # 对外参数名保持 `os`（alias），形参改名避免遮蔽本模块的 `import os`（upload 端点用 os.path）
+    os_filter: str = Query('', alias='os',
+                           description='筛选系统 windows/macos/linux/unknown（兼容 win32/darwin）'),
     plugin_version: str = Query('', description='筛选插件版本（精确匹配，unknown=空串桶）'),
     page: int = Query(0, ge=0),
     size: int = Query(20, ge=1, le=100),
@@ -454,12 +466,12 @@ def list_feedback(
                 conditions.append("source=?")
                 params.append(source)
             f_channel = _filter_channel(channel)
-            f_os = _filter_os(os)
+            f_os = _filter_os(os_filter)
             f_version = _filter_version(plugin_version)
             if channel:
                 conditions.append("client_channel=?")
                 params.append(f_channel)
-            if os:
+            if os_filter:
                 conditions.append("client_os=?")
                 params.append(f_os)
             if plugin_version:
@@ -632,12 +644,36 @@ def my_feedback(
         return {"items": [], "total": 0, "error": str(e)}
 
 
+def _group_plugin_version(c) -> dict:
+    """`byPluginVersion`：Top-N 聚合 + `other` 余量桶（有界资产）。
+
+    `plugin_version` 是客户端自由文本（任意登录用户可提交任意版本串），GROUP BY 去重
+    基数无界 —— 不截断会让 stats 随版本串数量线性膨胀。这里只取计数最高的
+    `STATS_VERSION_TOP_N` 个桶，其余归并到 `other`；余量 = 总行数 − Top-N 计数之和
+    （每行只属于一个桶，故差值就是被截掉的行数），保证各桶计数仍可对总账。
+    """
+    c.execute("SELECT plugin_version, COUNT(*) FROM user_feedback WHERE is_deleted=0 "
+              "GROUP BY plugin_version ORDER BY COUNT(*) DESC, plugin_version ASC LIMIT ?",
+              (STATS_VERSION_TOP_N,))
+    out = {}
+    for name, cnt in c.fetchall():
+        key = name or UNKNOWN_BUCKET
+        out[key] = out.get(key, 0) + cnt
+    c.execute("SELECT COUNT(*) FROM user_feedback WHERE is_deleted=0")
+    total = c.fetchone()[0] or 0
+    rest = total - sum(out.values())
+    if rest > 0:
+        out[STATS_OTHER_BUCKET] = out.get(STATS_OTHER_BUCKET, 0) + rest
+    return out
+
+
 def _get_stats():
     """查询反馈统计数据。
 
-    Issue #4588：额外按客户端上下三分组（byChannel / byOs / byPluginVersion），
+    Issue #4588：额外按客户端上下文三分组（byChannel / byOs / byPluginVersion），
     每项独立 try/except —— 缺列（老库未迁移）时该项降级为空对象，不炸整页
-    （与既有 bySource 同口径）。空串归并为 `unknown` 桶，便于管理端筛选。
+    （与既有 bySource 同口径）。空串归并为 `unknown` 桶，便于管理端筛选；
+    `byPluginVersion` 另按 Top-N 截断，余量归 `other`（自由文本版本基数无界）。
     """
     try:
         with db_lock:
@@ -659,16 +695,21 @@ def _get_stats():
                 result["bySource"]["user"] = c.fetchone()[0]
             except Exception:
                 result["bySource"] = {}
-            # 客户端上下三分组（Issue #4588）：列名是代码内常量，不来自请求
+            # 客户端上下文三分组（Issue #4588）：列名是代码内常量，不来自请求。
+            # channel/os 有写入白名单（基数天然 ≤4），直接全量分组；
+            # 版本号是自由文本 → 走 Top-N + other（见 _group_plugin_version）。
             for key, col in (("byChannel", "client_channel"),
-                             ("byOs", "client_os"),
-                             ("byPluginVersion", "plugin_version")):
+                             ("byOs", "client_os")):
                 try:
                     c.execute(f"SELECT {col}, COUNT(*) FROM user_feedback "
                               f"WHERE is_deleted=0 GROUP BY {col}")
                     result[key] = {(r[0] or UNKNOWN_BUCKET): r[1] for r in c.fetchall()}
                 except Exception:
                     result[key] = {}
+            try:
+                result["byPluginVersion"] = _group_plugin_version(c)
+            except Exception:
+                result["byPluginVersion"] = {}
             return result
     except Exception as e:
         log.warning(f"feedback stats failed: {e}")
