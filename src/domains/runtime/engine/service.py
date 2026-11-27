@@ -5436,6 +5436,10 @@ def _backfill_release_subissue_on_complete(task: dict | None, exit_code: int,
         log.warning(f"_backfill_release_subissue_on_complete failed: {_e}")
 
 
+# B2 数值依据（明确业务要求）：组织聚合在子任务长尾未完成时需要继续
+# recheck；60s 间隔 + 120 轮 = 2h 窗口，覆盖真实 org 下派跨仓 QA 的长尾，
+# 超过窗口仍未完成则应进入人工判断而不是继续无限重排。运维可通过
+# GRAPE_ORG_AGGREGATE_RECHECK_DELAY / _MAX_ROUNDS 覆盖。
 _AGG_RECHECK_DEFAULT_DELAY = 60
 _AGG_RECHECK_MAX_ROUNDS = 120
 _AGG_NEXT_STEP_RE = re.compile(r"^a2a[-_:]?\s*([A-Za-z0-9_-]+)", re.IGNORECASE)

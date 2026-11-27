@@ -331,7 +331,7 @@ async def start_mgmt_tasks(app) -> dict:
     # 组织下派子任务终态评论 outbox：与收口状态解耦，低延迟重试。
     _org_dispatch_comment_task = None
     try:
-        from src.domains.mgmt.org_dispatch import org_dispatch_comment_loop
+        from src.domains.mgmt.org_dispatch_outbox import org_dispatch_comment_loop
         _org_dispatch_comment_task = asyncio.create_task(org_dispatch_comment_loop())
         log.info("Org dispatch comment outbox started (Mgmt)")
     except Exception as e:

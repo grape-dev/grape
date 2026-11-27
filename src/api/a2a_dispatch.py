@@ -4,10 +4,8 @@ Issue #1667：排队（queue）语义需要在前序事件终态后重新派发�
 把原 webhook.py 内联的派发逻辑抽到本模块，避免 webhook ↔ event_pipeline
 循环依赖，并保证正常路径与排队路径使用同一套派发实现。
 """
-import json
-
 from src.kernel.config import log
-from src.kernel.issue_ident import is_actionable_issue_number, native_issue_number
+from src.kernel.issue_ident import native_issue_number
 
 
 def _resolve_event_payload(event, evt) -> dict:
@@ -125,9 +123,7 @@ async def _on_handoff_dispatch(event):
     Listens on 'agent/handoff' events emitted by the A2A endpoint.
     Uses pipeline_executor.dispatch_node to route through the configured event mode.
     """
-    import asyncio
     from src.api.pipeline_executor import dispatch_node
-    from src.kernel.config import log
 
     payload = event.payload or {}
     target_agent = payload.get("target_agent", event.agent_type)
@@ -349,7 +345,6 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                         f"issue=#{issue_number}: {_read_e}")
         if _skip_sre:
             try:
-                from src.kernel.issue_ident import native_issue_number
                 from src.domains.runtime.issues_center import confirm_issue_done
                 _num = native_issue_number(issue_number)
                 confirm_issue_done(
@@ -369,6 +364,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                         log.warning(f"org_sre_skip: mark event skipped failed seq={seq}: {_ue}")
                 log.info(f"org_sre_skip: terminal SRE skipped repo={repo_key} "
                          f"issue=#{issue_number} seq={seq}")
+                from src.kernel import org_metrics
+                org_metrics.observe_sre_skip("dispatch", "skipped")
                 from src.api.pipeline_constants import HANDOFF_RESULT_OK
                 return {
                     "status": "skipped", "seq": int(seq or 0), "agent": "sre",
@@ -385,6 +382,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 # 把事件置 failed，让 parent 进入待人工处理而不是伪成功。
                 log.warning(f"org_sre_skip: finalize failed repo={repo_key} "
                             f"issue=#{issue_number}: {_sre_skip_e}")
+                from src.kernel import org_metrics
+                org_metrics.observe_sre_skip("dispatch", "failed")
                 if int(seq or 0) > 0:
                     try:
                         from src.api.event_store import update_event_status
@@ -500,11 +499,11 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         return _hold
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
-        from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT, EXEC_MODE_REMOTE
+        from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
         if is_plugin_mode() and get_execution_mode() != EXEC_MODE_DIRECT:
             import asyncio as _aio
             from src.api.event_bus import get_event_bus, GrapeEvent, EventDomain
-            from src.api.pipeline_config import get_pipeline_config, get_node_by_tag
+            from src.api.pipeline_config import get_node_by_tag
 
             # Determine scene and node config — 用 Issue 级场景，不是仓库级
             scene_id = "default"
@@ -656,7 +655,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         return {"status": "failed", "seq": 0, "agent": agent_name, "error": f"no available engine for agent '{agent_name}' (repo={repository}): 目标引擎不可用，任务未派发，请按失败降级流程处理"}
     # Plugin 模式 + engine_id=0：非 direct 模式均走广播（queue_remote + auto）；仅 direct 走本机 direct
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _is_plugin
-    from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT, EXEC_MODE_REMOTE
+    from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
     if engine_id == 0 and _is_plugin() and get_execution_mode() != EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
         _be = backend or "opencode"

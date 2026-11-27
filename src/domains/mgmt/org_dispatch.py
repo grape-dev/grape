@@ -15,7 +15,7 @@ import json
 import os
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from fastapi import HTTPException
 
@@ -24,7 +24,6 @@ from src.kernel.issue_ident import native_issue_number, is_actionable_issue_numb
 from src.kernel.repo_key import from_repo_key, parse_repo_key, to_repo_key
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime import public as runtime_public
-from src.domains.mgmt import public as mgmt_public
 from src.domains.mgmt.org_repo_map_present import ROLE_MAX_CHARS
 
 # <undecided: 下派提示词裁剪容量，沿用历史实现；待下派提示词回归基线后确认>
@@ -319,16 +318,6 @@ def _audit(event_type: str, actor_id: str, detail: dict) -> None:
 # 收口 revision / 子任务终态评论 outbox
 # ---------------------------------------------------------------------------
 
-TARGET_TERMINAL_LABELS = {
-    "completed": "已完成",
-    "needs_review": "待人工审核",
-    "failed": "失败",
-    "cancelled": "已取消",
-}
-_COMMENT_KIND_TARGET = "target_terminal"
-_COMMENT_RECENT_HOURS = 24
-
-
 def _bump_revision(c, dispatch_id: str, target_id: str = "") -> None:
     """同一次 DB 事务内推进 target/dispatch revision（收口幂等与评论去重的键）。
 
@@ -345,6 +334,12 @@ def _bump_revision(c, dispatch_id: str, target_id: str = "") -> None:
         "updated_at=datetime('now') WHERE id=?",
         (str(dispatch_id),),
     )
+
+
+_COMMENT_KIND_TARGET = "target_terminal"
+# B2 数值依据（明确业务要求）：只补发最近 24h 内进入终态的 target，避免升级/
+# 重启时把历史批次一次性刷成过期通知；24h 覆盖跨日组织的正常收口窗口。
+_COMMENT_RECENT_HOURS = 24
 
 
 def _enqueue_terminal_comments(dispatch_id: str, *, recent_hours: int = _COMMENT_RECENT_HOURS) -> int:
@@ -395,45 +390,6 @@ def _enqueue_terminal_comments(dispatch_id: str, *, recent_hours: int = _COMMENT
                             f"target={t.get('id')}: {exc}")
         db.commit()
     return inserted
-
-
-def _target_comment_body(row: dict) -> str:
-    """组织 Issue 上的单目标终态评论正文（短、带链接、可幂等识别）。"""
-    repo_key = str(row.get("repo_key") or "")
-    status = str(row.get("target_status") or "")
-    label = TARGET_TERMINAL_LABELS.get(status, status or "-")
-    child = native_issue_number(row.get("child_issue_number") or "")
-    issue_url = ""
-    pr_url = ""
-    try:
-        from src.domains.mgmt import repo_web_urls
-
-        if child:
-            issue_url = repo_web_urls.issue_url(repo_key, child)
-        if int(row.get("pr_number") or 0):
-            pr_url = repo_web_urls.pr_url(repo_key, int(row.get("pr_number") or 0))
-    except Exception:
-        pass
-    lines = [
-        f"<!-- grape:org-dispatch:target:{row.get('target_id') or ''}:"
-        f"{int(row.get('revision') or 1)} -->",
-        f"**组织下派目标更新** · 批次 #{row.get('dispatch_id') or ''}",
-        "",
-        f"- 目标仓库：`{repo_key}`",
-        f"- 状态：**{label}**",
-    ]
-    if child:
-        link = f"[#{child}]({issue_url})" if issue_url else f"#{child}"
-        lines.append(f"- 子 Issue：{link}")
-    if pr_url:
-        lines.append(f"- PR：{pr_url}")
-    elif int(row.get("pr_number") or 0):
-        lines.append(f"- PR：#{int(row.get('pr_number') or 0)}")
-    err = str(row.get("error") or "").strip()
-    if err:
-        lines.append(f"- 备注：{err[:300]}")
-    lines += ["", "> 系统自动通知；完整结果见该批次详情。"]
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -952,6 +908,12 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
         )
         db.commit()
         row = _get_target_row(c, str(dispatch["id"] or ""), repo_key)
+        if sre_skipped:
+            try:
+                from src.kernel import org_metrics
+                org_metrics.observe_sre_skip("target", "skipped")
+            except Exception:
+                pass
 
     if row and row.get("status") == "cancelled":
         # 并发取消已胜出：刚建出的子单不在下派范围内，best-effort 回滚避免孤儿在途
@@ -1591,6 +1553,8 @@ def _claim_terminal_closure(dispatch_id: str, revision: int, terminal_status: st
             if not claimed:
                 # 只允许续做「进程中断留下的 pending」和「评论失败可补发」；
                 # finalized/skipped 的同一 revision 不再重复收口。
+                # B2：5min 是进程崩溃后重抢收口的明确业务窗口；sweep 间隔 60s，
+                # 5min 足够覆盖单次重启，又避免把仍在正常发送的批次误抢。
                 stale_before = _shift_db_time(_db_now(c), minutes=5)
                 c.execute(
                     "UPDATE grape_t_org_dispatch_closure SET status='claimed', "
@@ -2049,130 +2013,6 @@ async def org_dispatch_sweep_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 子任务终态评论 worker（outbox）
-# ---------------------------------------------------------------------------
-
-COMMENT_OUTBOX_MAX_ATTEMPTS = _env_int("ORG_DISPATCH_COMMENT_MAX_ATTEMPTS", 6)
-COMMENT_OUTBOX_INTERVAL_SECONDS = _env_int("ORG_DISPATCH_COMMENT_INTERVAL", 5)
-
-
-def _comment_retry_at(attempts: int) -> str:
-    delay = min(600, 30 * (2 ** max(0, int(attempts) - 1)))
-    return (datetime.now(timezone.utc) + timedelta(seconds=delay)).strftime(
-        "%Y-%m-%d %H:%M:%S")
-
-
-def _mark_outbox(row: dict, status: str, *, error: str = "",
-                 external_comment_id: str = "") -> None:
-    attempts = int(row.get("attempts") or 0)
-    next_at = _comment_retry_at(attempts) if status == "failed" else None
-    with db_lock:
-        c = db.cursor()
-        c.execute(
-            "UPDATE grape_t_org_dispatch_comment_outbox SET status=?, attempts=?, "
-            "next_at=?, external_comment_id=COALESCE(NULLIF(?, ''), external_comment_id), "
-            "last_error=?, updated_at=datetime('now') WHERE id=?",
-            (status, attempts, next_at, external_comment_id, str(error or "")[:1000],
-             str(row.get("id") or "")),
-        )
-        db.commit()
-
-
-def drain_comment_outbox(limit: int = 20) -> int:
-    """发送 pending/失败到点的目标终态评论；返回本轮发送成功数。
-
-    评论是组织 Issue 上的通知投影，不是收口判据：没有 token / 平台失败只重试
-    或进 dead-letter，绝不影响 dispatch/target/组织 Issue 状态。
-    """
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    # next_at 是应用写入的 UTC，用 now(UTC) 比较；updated_at 由 DB 的
-    # datetime('now') 写入（MySQL 为服务器本地时区），stuck 判断必须用 DB 时间。
-    stuck_before = ""
-    claimed: list[dict] = []
-    with db_lock:
-        c = db.cursor()
-        stuck_before = _shift_db_time(_db_now(c), minutes=15)
-        c.execute(
-            "SELECT id, dispatch_id, target_id, kind, revision, target_status, "
-            "org_repo_key, org_issue_number, repo_key, child_issue_number, pr_number, "
-            "error, status, attempts, next_at, external_comment_id, last_error "
-            "FROM grape_t_org_dispatch_comment_outbox "
-            "WHERE status='pending' "
-            "OR (status='failed' AND (next_at IS NULL OR next_at<=?)) "
-            "OR (status='sending' AND updated_at<=?) "
-            "ORDER BY created_at, id LIMIT ?",
-            (now, stuck_before, max(1, int(limit))),
-        )
-        _cols = [d[0] for d in (c.description or [])]
-        for r in (c.fetchall() or []):
-            row = dict(zip(_cols, r))
-            c.execute(
-                "UPDATE grape_t_org_dispatch_comment_outbox "
-                "SET status='sending', attempts=attempts+1, updated_at=datetime('now') "
-                "WHERE id=? AND status IN ('pending','failed','sending')",
-                (str(row["id"]),),
-            )
-            if int(c.rowcount or 0) == 1:
-                row["attempts"] = int(row.get("attempts") or 0) + 1
-                claimed.append(row)
-        db.commit()
-    sent = 0
-    for row in claimed:
-        org_repo_key = str(row.get("org_repo_key") or "")
-        org_issue = native_issue_number(row.get("org_issue_number") or "")
-        if not org_repo_key or not org_issue:
-            _mark_outbox(row, "dead", error="invalid org repo/issue")
-            continue
-        try:
-            from src.domains.mgmt.user.db import get_repo_bot_token
-
-            token = get_repo_bot_token(org_repo_key) or ""
-        except Exception as exc:
-            token = ""
-            log.warning(f"org-dispatch comment: load token failed repo={org_repo_key}: {exc}")
-        if not token:
-            _mark_outbox(row, "failed", error="NO_BOT_TOKEN")
-            continue
-        try:
-            from src.domains.runtime.public import VcsApiClient
-
-            provider, owner, name = parse_repo_key(org_repo_key)
-            body = _target_comment_body(row)
-            resp = VcsApiClient(provider, token, owner, name).post_issue_comment(
-                org_issue, body)
-            if isinstance(resp, dict) and resp.get("error"):
-                raise RuntimeError(str(resp.get("error")))
-            ext_id = ""
-            if isinstance(resp, dict):
-                ext_id = str(resp.get("id") or resp.get("note_id") or "")
-            _mark_outbox(row, "sent", external_comment_id=ext_id)
-            sent += 1
-        except Exception as exc:
-            log.warning(f"org-dispatch comment send failed dispatch={row.get('dispatch_id')} "
-                        f"target={row.get('target_id')}: {exc}")
-            attempts = int(row.get("attempts") or 0)
-            _mark_outbox(
-                row,
-                "dead" if attempts >= COMMENT_OUTBOX_MAX_ATTEMPTS else "failed",
-                error=str(exc),
-            )
-    return sent
-
-
-async def org_dispatch_comment_loop() -> None:
-    """Mgmt 进程内评论 outbox 循环（与 sweeper 解耦，低延迟重试）。"""
-    import asyncio
-
-    log.info(f"Org dispatch comment outbox started (interval={COMMENT_OUTBOX_INTERVAL_SECONDS}s)")
-    while True:
-        await asyncio.sleep(COMMENT_OUTBOX_INTERVAL_SECONDS)
-        try:
-            await asyncio.to_thread(drain_comment_outbox)
-        except Exception as exc:
-            log.warning(f"org-dispatch comment outbox error: {exc}")
-
-
-# ---------------------------------------------------------------------------
 # 取消 / 重试
 # ---------------------------------------------------------------------------
 
@@ -2510,3 +2350,10 @@ async def retry_target(org_id: str, dispatch_id: str, repo_key: str, *, user: di
     from src.kernel import org_metrics
     org_metrics.observe_dispatch("retried", str(detail.get("status") or ""))
     return {"ok": True, "target": refreshed, "dispatch_status": detail["status"]}
+
+
+# 兼容旧入口：server_tasks/外部调用仍从 org_dispatch 导入 outbox worker。
+from src.domains.mgmt.org_dispatch_outbox import (  # noqa: E402,F401
+    drain_comment_outbox,
+    org_dispatch_comment_loop,
+)
