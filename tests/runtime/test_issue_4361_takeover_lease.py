@@ -585,3 +585,96 @@ def test_idempotent_finish_keeps_existing_terminal_event(client):
     ev = _get("SELECT status, COALESCE(result,'') FROM events WHERE seq=?", (SEQ,))
     assert ev[0] == "completed"
     assert ev[1] == "首次结论", "已终态事件不得被幂等 finish 覆盖"
+
+
+# ===========================================================================
+# P0/P1 lifecycle 补充：重连 TTL / 外部取消 / 确认等待
+# ===========================================================================
+
+def test_reconnect_ttl_is_capped_by_token_issued_at(client):
+    """P0：重连不能按 now+12h 重签；只能签到首次签发 + 24h 为止。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    now = int(time.time())
+    issued = now - 24 * 3600 + 300  # 只剩约 5 分钟
+    _exec("UPDATE takeover_sessions SET token_issued_at=?, token_expires_at=?, "
+          "lease_expires_at=? WHERE id=?", (issued, now + 300, now + 300, sid))
+
+    r = client.post("/api/takeover/sessions", json={
+        "repo_key": REPO, "issue_number": str(ISSUE), "platform": "dsh", "host": "t",
+    })
+    assert r.status_code == 200, r.text
+    exp = int(_get("SELECT token_expires_at FROM takeover_sessions WHERE id=?", (sid,))[0])
+    assert exp <= issued + 24 * 3600 + 2, (exp, issued)
+    assert exp - now <= 305, "重连只能拿到剩余窗口，不能重新拿满 12h"
+
+
+def test_reconnect_rejects_after_twenty_four_hours(client):
+    """P0：总时长已超 24h 时，重连必须拒绝，而不是再签一把新 token。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    now = int(time.time())
+    issued = now - 24 * 3600 - 10
+    _exec("UPDATE takeover_sessions SET token_issued_at=?, token_expires_at=?, "
+          "lease_expires_at=? WHERE id=?", (issued, now + 3600, now + 3600, sid))
+
+    r = client.post("/api/takeover/sessions", json={
+        "repo_key": REPO, "issue_number": str(ISSUE), "platform": "dsh", "host": "t",
+    })
+    assert r.status_code == 409, r.text
+    body = r.json()
+    assert body.get("error_code") == "max_ttl_reached" or body.get("code") == "max_ttl_reached", body
+
+
+def test_cancel_task_aborts_active_takeover_and_revokes_token(client):
+    """P1：外部 cancel_task 必须 abort active 接管并吊销 tko_。"""
+    from src.domains.runtime.engine import service
+    from src.kernel.auth_sdk.auth_token import takeover_session_key
+
+    _seed()
+    sid = _start(client)["takeover_id"]
+    row = _session_row()
+    assert row, "start 必须落一条 takeover session"
+    task_id = row["task_id"]
+    assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "active"
+
+    service.cancel_task(task_id)
+
+    row = _get("SELECT status, active_key FROM takeover_sessions WHERE id=?", (sid,))
+    assert row[0] == "aborted", row
+    assert row[1] in (None, "")
+    key = takeover_session_key(task_id)
+    assert _get("SELECT COUNT(*) FROM session_api_tokens WHERE session_key=? AND kind='takeover'",
+                (key,))[0] == 0
+
+
+def test_finish_wait_blocks_progress_and_is_not_reclaimed(client):
+    """P1：request-finish 后进入确认等待；租约 sweeper 不重派，progress 被冻结，超时只提醒。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    r = client.post(f"/api/takeover/sessions/{sid}/request-finish", json={
+        "summary": "done", "evidence": "tests pass", "files_written": [],
+    })
+    assert r.status_code == 200, r.text
+
+    now = int(time.time())
+    # 模拟确认等待已经超时 + 租约已过期：租约 sweeper 也必须跳过 finish_requested_at>0
+    _exec("UPDATE takeover_sessions SET finish_requested_at=?, lease_expires_at=? WHERE id=?",
+          (now - 2000, now - 100, sid))
+    assert sweep_mod.sweep_expired_takeover_leases_once(now=now) == 0
+    assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "active"
+
+    r = client.post(f"/api/takeover/sessions/{sid}/progress",
+                    json={"messages": [{"type": "text", "content": "late"}]})
+    assert r.status_code == 409, r.text
+    assert "finish_pending" in r.text
+
+    assert sweep_mod.sweep_finish_wait_once(now=now) == 1
+    warnings = _get("SELECT warnings_json FROM takeover_sessions WHERE id=?", (sid,))[0]
+    assert "finish_wait_overdue" in str(warnings)
+    msg = _get("SELECT content FROM task_messages WHERE task_id=? ORDER BY seq DESC LIMIT 1",
+               (TASK,))[0]
+    assert "等待用户确认" in str(msg)
+
+    # 幂等：第二轮不再重复写提醒
+    assert sweep_mod.sweep_finish_wait_once(now=now) == 0

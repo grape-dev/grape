@@ -6,6 +6,7 @@
 """
 from src.kernel.user_ids import has_user_id
 import os, json, re, threading, time, uuid, contextlib
+from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
 from src.kernel.config import log
@@ -4949,8 +4950,22 @@ def update_task_status(task_id, status, **kw):
             pass
 
 
+_SKIP_TAKEOVER_ABORT_ON_CANCEL = ContextVar("skip_takeover_abort_on_cancel", default=False)
+
+
 def cancel_task(task_id):
     update_task_status(task_id, "cancelled")
+    # Issue #4361/P1：外部取消必须同时收口 active 接管。否则 tko_ 仍有效，
+    # takeover session 要到 12h TTL 才懒过期，期间事件会一直挂在“接管中”。
+    # start_takeover 自己调用时通过 ContextVar 跳过（此时会话刚插入，正是本次
+    # 要接管的那个），不改变 cancel_task 的既有调用签名。
+    if _SKIP_TAKEOVER_ABORT_ON_CANCEL.get():
+        return
+    try:
+        from src.domains.runtime.engine.takeover import abort_active_takeover_for_task
+        abort_active_takeover_for_task(task_id, reason="task_cancelled")
+    except Exception as e:  # noqa: BLE001 - 回收失败不阻断任务取消主路径
+        log.warning(f"cancel_task: abort active takeover failed task={task_id}: {e}")
 
 
 def requeue_task(task_id):

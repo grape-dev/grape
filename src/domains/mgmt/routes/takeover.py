@@ -238,6 +238,11 @@ def takeover_progress(session_id: str, body: ProgressBody,
         svc.assert_run_generation(sess, body.generation)
         if sess.get("status") != svc.takeover_active_status():
             raise svc.TakeoverError(409, "not_active", f"接管会话已结束（{sess.get('status')}）")
+        # Issue #4361/P1：request-finish 之后进入确认等待，禁止继续上报进展；
+        # 否则 agent 可以在等用户确认期间继续改工作区/写结论，确认页面看到的内容会漂移。
+        if int(sess.get("finish_requested_at") or 0) > 0:
+            raise svc.TakeoverError(409, "finish_pending",
+                                    "已完成申请，等待用户确认；确认前不能再写进展")
         res = svc.append_takeover_messages(task_id=sess.get("task_id") or "",
                                            entries=body.messages,
                                            actor=user.get("username") or str(user.get("id") or "user"))

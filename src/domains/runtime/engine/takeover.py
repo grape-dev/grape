@@ -46,6 +46,9 @@ _TAKEOVER_SESSION_ID_PREFIX = "tkos_"   # 资源 id（与 token 明文区分，�
 #     把被回收会话 +1，旧 LocalRun 带旧代写回即 409 stale_run。
 # 环境变量仅用于运维调参；默认值即验收口径。
 TAKEOVER_LEASE_TTL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_TTL", "900"))  # 15min
+# request-finish 后的确认等待窗口（秒）：超过该窗口仍未由用户 finish，
+# finish-wait sweeper 写 overdue 提醒；等待期间租约 sweeper 不回收该会话。
+TAKEOVER_FINISH_WAIT = int(os.environ.get("GRAPE_TAKEOVER_FINISH_WAIT", "1800"))  # 30min
 ERR_STALE_RUN = "stale_run"
 
 
@@ -1838,7 +1841,11 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         # ④ 取消原任务（内部：槽位释放 / 事件级联 cancelled / 撤销 worker tk_）
         cancel_ok, cancel_err = True, ""
         try:
-            rt.cancel_task(task_id)
+            _skip = rt._SKIP_TAKEOVER_ABORT_ON_CANCEL.set(True)
+            try:
+                rt.cancel_task(task_id)
+            finally:
+                rt._SKIP_TAKEOVER_ABORT_ON_CANCEL.reset(_skip)
         except Exception as e:
             cancel_ok, cancel_err = False, str(e)
             log.warning(f"takeover: cancel task {task_id} failed: {e}")
@@ -1893,17 +1900,42 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
                 log.warning(f"takeover: release_lock({lock_key}) failed (ignored): {exc}")
 
 
+def takeover_reconnect_ttl(sess: dict, *, now: int | None = None) -> int:
+    """重连可签发的 token 剩余 TTL（秒）。
+
+    Issue #4361/P0：start 的 reused 分支会 revoke 旧 token 后重签。如果每次都按
+    now + TAKEOVER_TOKEN_TTL 签发，反复重连可以无限延长，绕过 24h 硬上限。
+    这里以会话首次签发时间 ``token_issued_at`` 为锚，重连 TTL 必须同时受
+    12h 默认窗口和 24h 总上限约束；返回 0 表示已经达到总上限，调用方必须拒绝重连。
+    """
+    from src.kernel.auth_sdk.auth_token import TAKEOVER_TOKEN_MAX_TTL, TAKEOVER_TOKEN_TTL
+
+    _now_i = int(now if now is not None else _now())
+    issued = int(sess.get("token_issued_at") or 0)
+    if issued <= 0:
+        # 兼容历史/异常会话：没有首次签发时间时按新会话处理，不能凭空截断。
+        return int(TAKEOVER_TOKEN_TTL)
+    remaining = issued + int(TAKEOVER_TOKEN_MAX_TTL) - _now_i
+    return max(0, min(int(TAKEOVER_TOKEN_TTL), remaining))
+
+
 def _rebuild_for_session(sess: dict, user: dict) -> dict:
     """重连：重新组装 bundle（fresh env、重签 URL；secrets 只在此刻下发）。"""
     from src.kernel.auth_sdk.auth_token import issue_takeover_token, revoke_takeover_token
     task = get_task(sess.get("task_id") or "")
     if not task:
         raise TakeoverError(404, "task_missing", "原任务已不存在")
+    # Issue #4361/P0：重连不是无上限续期。先按首次签发时间算剩余窗口；
+    # 已到 24h 上限则拒绝，未到则只签发剩余 TTL（而不是固定 12h）。
+    _ttl = takeover_reconnect_ttl(sess)
+    if _ttl <= 0:
+        raise TakeoverError(409, "max_ttl_reached",
+                            "接管 token 已达 24h 总上限，请重新发起接管")
     # 旧 token 撤销后重签（同 session_key 会覆盖语义，简单起见直接换一把新的）
     revoke_takeover_token(task["id"])
     tok = issue_takeover_token(task_id=task["id"], repo_key=task.get("repo_key") or "",
                                agent_type=task.get("agent_type") or "",
-                               user_id=_user_key(user.get("id")))
+                               user_id=_user_key(user.get("id")), ttl=_ttl)
     if not tok:
         raise TakeoverError(503, "token_issue_failed", "接管 token 续签失败")
     bundle, warnings, persist = build_bundle(
@@ -2418,11 +2450,20 @@ def request_finish(*, session_id: str, user: dict, summary: str = "", evidence: 
     try:
         with db_lock:
             c = db.cursor()
+            # Issue #4361/P1：request-finish 之后进入“等用户确认”窗口。
+            # 把租约至少延长到 FINISH_WAIT（封顶 token 到期），避免 15min
+            # 租约 sweeper 把还在等用户确认的会话当成失联重派。
+            _now_i = _now()
+            _tok_exp = int(sess.get("token_expires_at") or 0)
+            _finish_lease = _now_i + max(0, TAKEOVER_FINISH_WAIT)
+            if _tok_exp > 0:
+                _finish_lease = min(_finish_lease, _tok_exp)
             c.execute("UPDATE takeover_sessions SET summary=?, evidence=?, finish_files=?, "
-                      "result_json=?, finish_requested_at=?, updated_at=? WHERE id=?",
+                      "result_json=?, finish_requested_at=?, lease_expires_at=?, "
+                      "last_heartbeat_at=?, updated_at=? WHERE id=?",
                       ((summary or "")[:8000], (evidence or "")[:4000],
                        _json.dumps(files, ensure_ascii=False), result_json,
-                       _now(), _now_iso(), session_id))
+                       _now_i, _finish_lease, _now_i, _now_iso(), session_id))
             db.commit()
     except Exception as e:
         raise TakeoverError(500, "request_finish_failed", f"记录完成申请失败：{e}")
@@ -2715,6 +2756,56 @@ def _retry_handoff(sess: dict, user: dict, *, next_agent: str = "", summary: str
                 db.commit()
         return True
     log.warning(f"takeover: retry handoff to {target} failed: {res.get('error')}")
+    return False
+
+
+def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelled") -> bool:
+    """任务被外部取消/终止时，主动回收它的 active 接管会话。
+
+    Issue #4361/P1：``cancel_task`` 只改 ``agent_tasks``；如果本地 agent 已经接管，
+    session 仍是 active、tko_ 仍有效，直到 12h TTL 才懒过期。这里由取消入口统一收口：
+    吊销 token → session aborted → 代际 +1（迟到写入 409 stale_run），不再交给 TTL。
+    返回是否真的收口了一条 active 会话；没有 active 会话是正常路径。
+    """
+    from src.kernel.auth_sdk.auth_token import revoke_takeover_token
+
+    sid = ""
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT id FROM takeover_sessions WHERE task_id=? AND status=? LIMIT 1",
+                (str(task_id or ""), ST_ACTIVE),
+            )
+            row = c.fetchone()
+            sid = str((row[0] if row else "") or "")
+    except Exception as e:  # noqa: BLE001 - 回收失败不阻断取消主路径
+        log.warning(f"takeover: external cancel lookup failed task={task_id}: {e}")
+        return False
+    if not sid:
+        return False
+    # 先吊销 token：即使后面的 session UPDATE 失败，token 也不能继续用。
+    try:
+        revoke_takeover_token(task_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"takeover: external cancel revoke failed task={task_id}: {e}")
+    try:
+        payload = json.dumps({"cancelled_reason": str(reason or "task_cancelled")[:200],
+                              "cancelled_by": "system/task_cancel"}, ensure_ascii=False)
+        with db_lock:
+            c = db.cursor()
+            cur = c.execute(
+                "UPDATE takeover_sessions SET status=?, active_key=NULL, "
+                "generation=COALESCE(generation,0)+1, result_json=?, finished_at=?, updated_at=? "
+                "WHERE id=? AND status=?",
+                (ST_ABORTED, payload, _now_iso(), _now_iso(), sid, ST_ACTIVE),
+            )
+            db.commit()
+        if getattr(cur, "rowcount", 0):
+            log.info(f"takeover: external cancel aborted session={sid} task={task_id} reason={reason}")
+            return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"takeover: external cancel persist failed session={sid}: {e}")
     return False
 
 
