@@ -197,6 +197,39 @@ _ALLOW_CROSS_ISSUE_DESC = (
     "other issues beyond opting out for this request."
 )
 
+# Issue #4844：受控跨仓入口（源仓任务会话写目标仓既有 Issue）。来源仓由服务端按会话
+# token 的 repo_key 判定，客户端声明的 source_repo/source_issue 只作校验用途——声明值
+# 与会话不一致即 403 CROSS_REPO_DENIED，不接受「自称别的仓」。
+_CROSS_REPO_LINK_DESC = (
+    "Controlled cross-repository write (Issue #4844). Needed when this request targets an "
+    "Issue that lives in a DIFFERENT repository than the session token's repository "
+    "(allow_cross_issue only covers same-repo, different-issue writes). Set cross_link=true "
+    "to let the server derive the source link (source repo from the session token's "
+    "repo_key plus the current task Issue number) and embed it into the written body; "
+    "source_repo/source_issue are optional explicit declarations that must MATCH the "
+    "session (mismatch is rejected with 403 CROSS_REPO_DENIED). The target Issue existence "
+    "is probed in the target repository (fail-closed), and every allowed cross-repo write "
+    "is recorded in grape_t_release_guard_cross_issue_audit with source/target repo_key."
+)
+
+_CROSS_LINK_FIELD_DESC = (
+    "Enable the controlled cross-repository entry for this request and auto-embed the "
+    "source link (`owner/repo#N`, derived from the session token's repo_key + current task "
+    "Issue) into the written body. Default false."
+)
+
+_SOURCE_REPO_FIELD_DESC = (
+    "Optional explicit declaration of the source repository (owner/repo or "
+    "provider:owner/repo). Must equal the session token's repo_key, otherwise the request "
+    "is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the "
+    "controlled cross-repository entry."
+)
+
+_SOURCE_ISSUE_FIELD_DESC = (
+    "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must "
+    "equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED."
+)
+
 
 class PRCreateBody(BaseModel):
     title: str = ""
@@ -269,6 +302,14 @@ class IssueCreateBody(BaseModel):
         description=_ALLOW_CROSS_ISSUE_DESC,
         examples=[True],
     )
+    # Issue #4844：归并/转交建单时由服务端自动回填来源链接（`owner/repo#N`）。
+    cross_link: bool = Field(False, title="Controlled cross-repo link",
+                             description=_CROSS_LINK_FIELD_DESC, examples=[True])
+    source_repo: str = Field("", title="Source repository",
+                             description=_SOURCE_REPO_FIELD_DESC,
+                             examples=["grape-dev/grape-skills"])
+    source_issue: str = Field("", title="Source Issue number",
+                              description=_SOURCE_ISSUE_FIELD_DESC, examples=["12042"])
 
 
 class IssueUpdateBody(BaseModel):
@@ -375,6 +416,14 @@ class CommentBody(BaseModel):
         description=_ALLOW_CROSS_ISSUE_DESC,
         examples=[True],
     )
+    # Issue #4844：受控跨仓入口（源仓任务会话向目标仓既有 Issue 追加留痕）。
+    cross_link: bool = Field(False, title="Controlled cross-repo link",
+                             description=_CROSS_LINK_FIELD_DESC, examples=[True])
+    source_repo: str = Field("", title="Source repository",
+                             description=_SOURCE_REPO_FIELD_DESC,
+                             examples=["grape-dev/grape-skills"])
+    source_issue: str = Field("", title="Source Issue number",
+                              description=_SOURCE_ISSUE_FIELD_DESC, examples=["12042"])
 
 
 def _normalize_labels(value: str | list[str] | None) -> list[str] | str:
@@ -1057,26 +1106,145 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"{provider} API 调用失败: {str(e)[:120]}"})
 
 
-def _release_guard_scope_ok(user: dict, owner: str, repo: str, provider: str):
-    """跨单放行的会话作用域核验：会话 token 的 repo_key 必须就是本仓库。
+_SCOPE_SAME_REPO = "same_repo"
+_SCOPE_CROSS_REPO = "cross_repo"
+_SCOPE_NOT_APPLICABLE = "not_applicable"
 
-    返回 True/False（判定完成），None 表示「不适用」（非会话 token 由 resolve 侧
-    fail-open，缺仓库上下文时不做 scope 断言）。
+
+def _release_guard_scope_state(user: dict, owner: str, repo: str, provider: str) -> tuple[str, str]:
+    """会话作用域三态判定（Issue #4844）：返回 (state, session_repo_key)。
+
+    - `same_repo`：会话 token 的 repo_key 就是目标仓库（既有 `allow_cross_issue` 语义）；
+    - `cross_repo`：会话 token 属**另一个**仓库——跨仓写入，必须走受控入口
+      （`cross_link` / `source_repo`+`source_issue`）并由服务端核验来源仓身份；
+    - `not_applicable`：非会话 token（resolve 侧 fail-open）或缺仓库/作用域上下文，
+      不做 scope 断言（与 #4446 一致）。
+
+    判定只用会话 token 的 repo_key，不看请求里的 owner/repo 字面量——否则客户端可自称
+    任意来源仓。
     """
     if not owner or not repo:
-        return None
+        return _SCOPE_NOT_APPLICABLE, ""
     if (user or {}).get("auth_type") != "session_token":
-        return None
+        return _SCOPE_NOT_APPLICABLE, ""
     scope = str((user or {}).get("repo_key") or "").strip()
     if not scope:
-        return None
-    from src.kernel.repo_key import to_repo_key
+        return _SCOPE_NOT_APPLICABLE, ""
+    from src.kernel.repo_key import same_repo_key, to_repo_key
 
-    return scope == to_repo_key(f"{owner}/{repo}", provider)
+    if same_repo_key(scope, to_repo_key(f"{owner}/{repo}", provider)):
+        return _SCOPE_SAME_REPO, scope
+    return _SCOPE_CROSS_REPO, scope
+
+
+def _release_guard_scope_ok(user: dict, owner: str, repo: str, provider: str):
+    """跨单放行的会话作用域核验（兼容入口，Issue #4446/#4844）。
+
+    返回 True（同仓）/ False（跨仓）/ None（不适用）。三态细节见
+    `_release_guard_scope_state`；本函数保持旧布尔契约，供既有调用方与源级守卫使用。
+    """
+    state, _ = _release_guard_scope_state(user, owner, repo, provider)
+    if state == _SCOPE_NOT_APPLICABLE:
+        return None
+    return state == _SCOPE_SAME_REPO
+
+
+def _issue_int(value):
+    """`#N` / `N` / int → int；不可解析返回 None（不编造编号）。"""
+    try:
+        return int(str(value).strip().lstrip("#"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _release_guard_cross_repo(user: dict, *, owner: str, repo: str, provider: str,
+                              source_repo: str = "", source_issue: str = "",
+                              cross_link: bool = False, task_issue=None) -> dict:
+    """跨仓受控入口的服务端判定（Issue #4844）。
+
+    返回上下文字典：
+    - `requested`：本次请求是否显式要求跨仓通道（`cross_link` 或 source_repo/source_issue）；
+    - `state`：`same_repo` / `cross_repo` / `not_applicable`；
+    - `granted`：跨仓授权是否成立（服务端核验通过）；
+    - `source_repo_key` / `target_repo_key`：审计与来源回填用的两侧仓库标识；
+    - `source_issue`：来源任务 Issue 号（服务端解析，客户端声明仅作校验）；
+    - `reason`：未授权因由（`source_not_declared` / `source_repo_mismatch` /
+      `source_issue_mismatch` / `source_issue_unknown`）。
+
+    来源仓身份**只**取会话 token 的 repo_key：客户端声明的 `source_repo` 必须与之一致，
+    `source_issue` 必须等于服务端解析出的任务 Issue（可解析时），否则拒绝——「自称别的仓」
+    等于无条件旁路。
+    """
+    from src.kernel.repo_key import same_repo_key, to_repo_key
+
+    state, session_repo = _release_guard_scope_state(user, owner, repo, provider)
+    target_key = to_repo_key(f"{owner}/{repo}", provider) if owner and repo else ""
+    declared_repo = str(source_repo or "").strip()
+    declared_issue = _issue_int(source_issue)
+    task_issue_num = _issue_int(task_issue)
+    ctx = {
+        "requested": bool(cross_link or declared_repo or str(source_issue or "").strip()),
+        "state": state,
+        "granted": False,
+        "source_repo_key": session_repo,
+        "target_repo_key": target_key,
+        "source_issue": None,
+        "reason": "",
+    }
+    if state != _SCOPE_CROSS_REPO:
+        # 同仓（或非会话 token）：受控入口不参与授权，退化为既有显式覆盖语义。
+        ctx["source_issue"] = declared_issue if declared_issue is not None else task_issue_num
+        return ctx
+    if not ctx["requested"]:
+        ctx["reason"] = "source_not_declared"
+        return ctx
+    if declared_repo and not same_repo_key(to_repo_key(declared_repo, provider), session_repo):
+        ctx["reason"] = "source_repo_mismatch"
+        return ctx
+    if declared_issue is not None and task_issue_num is not None and declared_issue != task_issue_num:
+        ctx["reason"] = "source_issue_mismatch"
+        return ctx
+    ctx["source_issue"] = declared_issue if declared_issue is not None else task_issue_num
+    if ctx["source_issue"] is None:
+        # 来源单号不可确定 → 无法产出可追溯的来源链接，fail-closed。
+        ctx["reason"] = "source_issue_unknown"
+        return ctx
+    ctx["granted"] = True
+    return ctx
+
+
+def _cross_repo_source_marker(source_repo_key: str, source_issue) -> str:
+    """来源链接内联标记（`owner/repo#N`，Issue #4844 回填用）。"""
+    from src.kernel.repo_key import from_repo_key
+
+    _orepo = from_repo_key(str(source_repo_key or ""))
+    _num = _issue_int(source_issue)
+    if not _orepo or _num is None:
+        return ""
+    return f"`{_orepo}#{_num}`"
+
+
+def _with_cross_repo_source(text: str, ctx: dict | None) -> str:
+    """把服务端核验过的来源链接追加到正文（幂等：已含同标记则不重复追加）。
+
+    只在**跨仓授权成立**时回填；同仓跨单写入不注入，保持既有行为零变化。
+    """
+    _body = text or ""
+    if not ctx or not ctx.get("granted") or ctx.get("state") != _SCOPE_CROSS_REPO:
+        return _body
+    marker = _cross_repo_source_marker(ctx.get("source_repo_key") or "",
+                                       ctx.get("source_issue"))
+    if not marker:
+        return _body
+    if marker in _body:
+        return _body
+    return (_body + f"\n\n---\n> Source: {marker} — 跨仓归并/转交留痕"
+            f"（服务端自动回填来源链接）\n") if _body else (
+        f"> Source: {marker} — 跨仓归并/转交留痕（服务端自动回填来源链接）\n")
 
 
 def _release_guard_issue_exists(owner: str, repo: str, number, user: dict, provider: str) -> bool:
-    """目标 Issue 是否在本仓存在（跨单放行的存在性核验，一次 GET，不读正文）。
+    """目标 Issue 是否在目标仓存在（跨单/跨仓放行的存在性核验，一次 GET，不读正文）。
 
     404 → False（目标单不存在，不放行）；401/403/5xx/网络失败 → 原样抛出，由
     `check_issue_consistency` 按 fail-closed 转成 409「无法核验」。
@@ -1094,24 +1262,70 @@ def _release_guard_issue_exists(owner: str, repo: str, number, user: dict, provi
 def _release_guard_reject(user: dict, *, operation: str, target_issue=None, title: str = "",
                           body: str = "", related_issue_nums=None,
                           allow_cross_issue: bool = False,
-                          owner: str = "", repo: str = "", provider: str = ""):
-    """Issue #2225：写操作落上游前校验 Issue 号一致性，不一致 409 中止（无线上写入）。
+                          owner: str = "", repo: str = "", provider: str = "",
+                          source_repo: str = "", source_issue: str = "",
+                          cross_link: bool = False):
+    """Issue #2225：写操作落上游前校验 Issue 号一致性，不一致中止（无线上写入）。
 
-    Issue #4446：`allow_cross_issue=True` 不再是无条件旁路——跨单写入需同时满足
+    Issue #4446：`allow_cross_issue=True` 不再是无条件旁路——同仓跨单写入需同时满足
     「本仓会话 scope + 目标 Issue 在本仓存在（探测失败 fail-closed）」，满足才放行并
     落审计；409 detail 带 `reason`/`hint`，并按因由记
     `grape_release_guard_blocked_total{branch}`（15min 突增打 RELEASE_GUARD_ALERT）。
+
+    Issue #4844：会话 token 属**另一个仓库**时（跨仓），`allow_cross_issue` 不再适用——
+    必须走受控入口（`cross_link` / `source_repo`+`source_issue`），服务端以会话 token 的
+    repo_key 核验来源仓、在目标仓探测目标 Issue 存在性；未授权跨仓返回
+    403 `CROSS_REPO_DENIED`（独立错误码），与跨单一致性冲突的 409 `ISSUE_ASSERT_MISMATCH`
+    区分。放行后审计落 source/target repo_key。
+
+    返回值：跨仓授权成立时返回上下文（供调用方回填来源链接），否则 None。
     """
     reason = ""
+    ctx = None
     try:
         from src.domains.runtime.vcs.release_guard import (
-            authorize_cross_issue, check_issue_consistency, reason_hint,
+            REASON_CROSS_REPO, authorize_cross_issue, check_issue_consistency, reason_hint,
             resolve_session_task_issue)
 
         task_issue = resolve_session_task_issue(user)
-        if allow_cross_issue:
-            from src.kernel.repo_key import to_repo_key
-            _scope_ok = _release_guard_scope_ok(user, owner, repo, provider)
+        from src.kernel.repo_key import to_repo_key
+        _target_rk = to_repo_key(f"{owner}/{repo}", provider) if owner and repo else ""
+        ctx = _release_guard_cross_repo(
+            user or {}, owner=owner, repo=repo, provider=provider,
+            source_repo=source_repo, source_issue=source_issue, cross_link=cross_link,
+            task_issue=task_issue)
+        _cross = ctx.get("state") == _SCOPE_CROSS_REPO
+        _granted = bool(ctx.get("granted"))
+
+        # 任务 Issue 不可确定时维持 #2225 fail-open（不因跨仓判定阻断无上下文会话）。
+        if _cross and task_issue:
+            if ctx.get("requested") and not _granted:
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "CROSS_REPO_DENIED", "reason": REASON_CROSS_REPO,
+                    "message": (
+                        f"跨仓写入被拒绝：{operation} 目标 Issue #{target_issue} 属于另一个仓库"
+                        f"（{_target_rk}），当前会话 token 的仓库作用域为 "
+                        f"{ctx.get('source_repo_key') or '-'}；请求声明的来源身份未通过核验"
+                        f"（{ctx.get('reason')}）。来源仓由服务端按会话 token 判定，"
+                        f"不接受客户端自称，确实来自本任务仓时请传 cross_link=true 或"
+                        f" source_repo=<本任务仓> 与 source_issue=<本任务 Issue>。"),
+                    "hint": reason_hint(REASON_CROSS_REPO)})
+            if target_issue is not None and not _granted:
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "CROSS_REPO_DENIED", "reason": REASON_CROSS_REPO,
+                    "message": (
+                        f"跨仓写入被拒绝：{operation} 目标 Issue #{target_issue} 位于另一个仓库"
+                        f"（{_target_rk}），当前会话 token 的仓库作用域为 "
+                        f"{ctx.get('source_repo_key') or '-'}。allow_cross_issue 只对本仓会话"
+                        f"生效；跨仓归并/转交留痕请走受控入口（同一请求体传 cross_link=true）。"),
+                    "hint": reason_hint(REASON_CROSS_REPO)})
+
+        _use_gate = bool(allow_cross_issue or (_cross and _granted))
+        # issues create 无「目标 Issue 号」维度：跨仓授权只用于来源回填与放开锚点断言，
+        # 不走存在性探测闸（否则 target=None 会被判成「缺少目标号」拒绝）。
+        if _use_gate and target_issue is not None:
+            _scope_ok = None if ctx.get("state") == _SCOPE_NOT_APPLICABLE else (
+                ctx.get("state") == _SCOPE_SAME_REPO)
             _probe = None
             if owner and repo:
                 _probe = lambda n: _release_guard_issue_exists(  # noqa: E731
@@ -1120,7 +1334,10 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                 task_issue=task_issue, target_issue=target_issue, scope_ok=_scope_ok,
                 issue_exists=_probe, operation=operation,
                 session_key=(user or {}).get("session_key") or "",
-                repo_key=to_repo_key(f"{owner}/{repo}", provider) if owner and repo else "")
+                repo_key=_target_rk,
+                cross_repo=ctx if _cross else None,
+                source_repo_key=ctx.get("source_repo_key") or "",
+                target_repo_key=_target_rk)
             if not _allow:
                 ok, message, reason = False, _msg, _reason
             else:
@@ -1133,12 +1350,14 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
             _verdict = check_issue_consistency(
                 task_issue=task_issue, target_issue=target_issue, title=title,
                 body=body, related_issue_nums=related_issue_nums,
-                allow_cross_issue=False, operation=operation, with_reason=True)
+                allow_cross_issue=_use_gate, operation=operation, with_reason=True)
             ok, message, reason = _verdict[0], _verdict[1], _verdict[2]
+    except HTTPException:
+        raise
     except Exception as _e:
         # 断言自身异常 fail-open（不阻断正常交付），但留告警可定位。
         log.warning(f"release guard skipped ({operation}): {_e}")
-        return
+        return None
     if not ok:
         log.warning(f"release guard blocked {operation}: {message}")
         try:
@@ -1146,9 +1365,15 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
             _obs(reason, operation=operation)
         except Exception as _me:  # noqa: BLE001 - 指标不可用不得改变 409 契约
             log.debug(f"release guard metrics observe skipped: {_me}")
+        if reason == "cross_repo":
+            # Issue #4844：授权拒绝与跨单一致性冲突必须可区分（403 独立错误码）。
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "CROSS_REPO_DENIED", "message": message,
+                "reason": reason, "hint": reason_hint(reason)})
         raise HTTPException(status_code=409, detail={
             "code": 409, "error_code": "ISSUE_ASSERT_MISMATCH", "message": message,
             "reason": reason, "hint": reason_hint(reason)})
+    return ctx if (_cross and _granted) else None
 
 
 # ===================== 仓库信息 / 传输支撑 ==============
@@ -1681,9 +1906,15 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     # Issue #2225 P2（QA 裁定 11-16）：新建 Issue 无目标号可比，但正文主语锚点仍可比对
     # ——首个 `Issue #N` 与当前会话任务不一致（暂存被覆写）→ 409 且无线上写入；
     # 无锚点放行，不阻断正常发布。
-    _release_guard_reject(user, operation="issues create", body=_body,
-                          allow_cross_issue=body.allow_cross_issue,
-                          owner=owner, repo=repo, provider=p)
+    # Issue #4844：归并/转交建单（cross_link / source_repo+source_issue）时由服务端回填
+    # 来源链接 `owner/repo#N`——来源仓身份取会话 token 的 repo_key，不采信客户端自称。
+    _guard_ctx = _release_guard_reject(user, operation="issues create", body=_body,
+                                       allow_cross_issue=body.allow_cross_issue,
+                                       owner=owner, repo=repo, provider=p,
+                                       source_repo=body.source_repo,
+                                       source_issue=body.source_issue,
+                                       cross_link=body.cross_link)
+    _body = _with_cross_repo_source(_body, _guard_ctx)
     if _body and "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
     neutral = {"title": body.title, "body": _body, "assignee": body.assignee}
@@ -1954,11 +2185,17 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     # Issue #2225 P1（QA 裁定 11-16）：评论正文落上游前过一致性断言——目标 Issue 或正文
     # 主语锚点与当前会话任务不一致（暂存被覆写）→ 409 且无线上写入。讨论区 chat 会话
     # 代发的用户真实回复不经断言（resolve 对 chat fail-open）。
-    _release_guard_reject(user, operation=f"issues comment #{number}", target_issue=number,
-                          body=body.body or "", allow_cross_issue=body.allow_cross_issue,
-                          owner=owner, repo=repo, provider=p)
+    _guard_ctx = _release_guard_reject(user, operation=f"issues comment #{number}",
+                                       target_issue=number,
+                                       body=body.body or "",
+                                       allow_cross_issue=body.allow_cross_issue,
+                                       owner=owner, repo=repo, provider=p,
+                                       source_repo=body.source_repo,
+                                       source_issue=body.source_issue,
+                                       cross_link=body.cross_link)
+    _comment_body = _with_cross_repo_source(body.body or "", _guard_ctx)
     resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
-                    _repo_token(owner, repo, user, p), {"body": body.body})
+                    _repo_token(owner, repo, user, p), {"body": _comment_body})
     # Issue #453 代发台账（S12 写入点1）：评论入账，webhook 回流按评论 ID 对账。
     # 写侧语义净化（issue-comment-resume-outbound-ledger-fix-design.md §2.2）：台账本质是「系统自回帖
     # 回声抑制」。讨论区经 chat agent 会话（agent_type=chat，_repo_token 解析为**用户 token**）代发的评论
@@ -1971,7 +2208,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
             from src.kernel.repo_key import to_repo_key
             _rk = to_repo_key(f"{owner}/{repo}", p)
             record_outbound(p, _rk, "issue_comment", extract_content_id(resp, "issue_comment"),
-                            issue_number=str(number), content_hash=content_hash_md5(body.body),
+                            issue_number=str(number), content_hash=content_hash_md5(_comment_body),
                             actor_identity=user.get("username") or "")
         except Exception as _e:
             log.warning(f"outbound_ledger record (create_issue_comment) failed: {_e}")
@@ -1984,14 +2221,20 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                           "comment_id accepts the numeric note_id (recommended) or the hex id returned by the create/list response (compat form, resolved to note_id server-side); other forms return a readable 422.")
 def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: str, body: CommentBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
-    _release_guard_reject(user, operation=f"issues comment #{number}", target_issue=number,
-                          body=body.body or "", allow_cross_issue=body.allow_cross_issue,
-                          owner=owner, repo=repo, provider=p)
+    _guard_ctx = _release_guard_reject(user, operation=f"issues comment #{number}",
+                                       target_issue=number,
+                                       body=body.body or "",
+                                       allow_cross_issue=body.allow_cross_issue,
+                                       owner=owner, repo=repo, provider=p,
+                                       source_repo=body.source_repo,
+                                       source_issue=body.source_issue,
+                                       cross_link=body.cross_link)
+    _comment_body = _with_cross_repo_source(body.body or "", _guard_ctx)
     _token = _repo_token(owner, repo, user, p)
     note_id = _resolve_comment_note_id(p, owner, repo, number, comment_id, _token, scope="issues")
     return _vcs_req(p, "PATCH",
                     _vcs_url(owner, repo, _comment_write_subpath(p, "issues", note_id, number), None, p),
-                    _token, {"body": body.body})
+                    _token, {"body": _comment_body})
 
 
 @router.delete("/{owner}/{repo}/issues/{number}/comments/{comment_id}", operation_id="gitrepo_issues_comments_delete",

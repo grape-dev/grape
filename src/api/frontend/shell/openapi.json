@@ -31402,6 +31402,33 @@
             "examples": [
               true
             ]
+          },
+          "cross_link": {
+            "type": "boolean",
+            "title": "Controlled cross-repo link",
+            "description": "Enable the controlled cross-repository entry for this request and auto-embed the source link (`owner/repo#N`, derived from the session token's repo_key + current task Issue) into the written body. Default false.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "source_repo": {
+            "type": "string",
+            "title": "Source repository",
+            "description": "Optional explicit declaration of the source repository (owner/repo or provider:owner/repo). Must equal the session token's repo_key, otherwise the request is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the controlled cross-repository entry.",
+            "default": "",
+            "examples": [
+              "grape-dev/grape-skills"
+            ]
+          },
+          "source_issue": {
+            "type": "string",
+            "title": "Source Issue number",
+            "description": "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED.",
+            "default": "",
+            "examples": [
+              "12042"
+            ]
           }
         },
         "type": "object",
@@ -33349,6 +33376,33 @@
             "default": false,
             "examples": [
               true
+            ]
+          },
+          "cross_link": {
+            "type": "boolean",
+            "title": "Controlled cross-repo link",
+            "description": "Enable the controlled cross-repository entry for this request and auto-embed the source link (`owner/repo#N`, derived from the session token's repo_key + current task Issue) into the written body. Default false.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "source_repo": {
+            "type": "string",
+            "title": "Source repository",
+            "description": "Optional explicit declaration of the source repository (owner/repo or provider:owner/repo). Must equal the session token's repo_key, otherwise the request is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the controlled cross-repository entry.",
+            "default": "",
+            "examples": [
+              "grape-dev/grape-skills"
+            ]
+          },
+          "source_issue": {
+            "type": "string",
+            "title": "Source Issue number",
+            "description": "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED.",
+            "default": "",
+            "examples": [
+              "12042"
             ]
           }
         },
@@ -36910,6 +36964,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "5c5364494",
-  "x-generated-at": "2026-11-26T11:54:58.166273+00:00"
+  "x-source-commit": "07430da98",
+  "x-generated-at": "2026-11-27T12:14:35.286120+00:00"
 }
