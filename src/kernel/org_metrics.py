@@ -18,6 +18,10 @@ _PROVISION_DURATION: Any = None
 _INFLIGHT: Any = None
 _PIPELINE_ITEMS: Any = None
 _PIPELINE_RUNS: Any = None
+_OUTBOX_TOTAL: Any = None
+_OUTBOX_ATTEMPTS: Any = None
+_OUTBOX_BACKLOG: Any = None
+_SRE_SKIP_TOTAL: Any = None
 
 _BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 600)
 
@@ -27,6 +31,7 @@ def install(registry: Any) -> None:
     global _DISPATCH_TOTAL, _DISPATCH_DURATION, _PROVISION_TOTAL
     global _PROVISION_DURATION, _INFLIGHT, _PIPELINE_ITEMS, _PIPELINE_RUNS
     global _DB_RECONNECTS, _DB_WAL_VALID
+    global _OUTBOX_TOTAL, _OUTBOX_ATTEMPTS, _OUTBOX_BACKLOG, _SRE_SKIP_TOTAL
     if _DISPATCH_TOTAL is not None:
         return
     from prometheus_client import Counter, Gauge, Histogram
@@ -73,6 +78,31 @@ def install(registry: Any) -> None:
             "grape_pipeline_advance_runs_total",
             "Pipeline advance rounds by outcome.",
             ["result"],
+            registry=registry,
+        )
+        # A13：组织下派终态评论 outbox 与 SRE 跳过链路必须可观测。
+        _OUTBOX_TOTAL = Counter(
+            "grape_org_dispatch_comment_outbox_total",
+            "Organization dispatch terminal comment outbox outcomes.",
+            ["result"],
+            registry=registry,
+        )
+        _OUTBOX_ATTEMPTS = Histogram(
+            "grape_org_dispatch_comment_outbox_attempts",
+            "Attempts consumed by terminal comment outbox deliveries.",
+            ["result"],
+            registry=registry,
+            buckets=(1, 2, 3, 4, 5, 6, 8, 10, 20),
+        )
+        _OUTBOX_BACKLOG = Gauge(
+            "grape_org_dispatch_comment_outbox_backlog",
+            "Terminal comment outbox rows pending/failed/sending.",
+            registry=registry,
+        )
+        _SRE_SKIP_TOTAL = Counter(
+            "grape_org_dispatch_sre_skip_total",
+            "Terminal SRE skip decisions by stage/result.",
+            ["stage", "result"],
             registry=registry,
         )
     except ValueError:  # pragma: no cover - 同一 registry 重复注册
@@ -149,6 +179,34 @@ def observe_pipeline_advance(stats: dict | None = None) -> None:
     else:
         result = "empty"
     _PIPELINE_RUNS.labels(result=result).inc()
+
+
+def observe_comment_outbox(result: str, attempts: int = 0) -> None:
+    """记录一次 outbox 投递结果（sent/failed/dead/invalid）。"""
+    if _OUTBOX_TOTAL is None:
+        return
+    label = str(result or "unknown")
+    _OUTBOX_TOTAL.labels(result=label).inc()
+    if _OUTBOX_ATTEMPTS is not None:
+        try:
+            _OUTBOX_ATTEMPTS.labels(result=label).observe(max(0, int(attempts or 0)))
+        except (TypeError, ValueError):
+            pass
+
+
+def set_comment_outbox_backlog(count: int) -> None:
+    """刷新 outbox 积压 gauge（pending/failed/sending）。"""
+    if _OUTBOX_BACKLOG is None:
+        return
+    _OUTBOX_BACKLOG.set(max(0, int(count or 0)))
+
+
+def observe_sre_skip(stage: str, result: str = "skipped") -> None:
+    """记录一次组织下派末尾 SRE 跳过决策（precheck/dispatch/finalize）。"""
+    if _SRE_SKIP_TOTAL is None:
+        return
+    _SRE_SKIP_TOTAL.labels(stage=str(stage or "unknown"),
+                           result=str(result or "unknown")).inc()
 
 
 def observe_db_reconnect(db_label: str) -> None:
