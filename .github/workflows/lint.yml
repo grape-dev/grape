@@ -444,6 +444,19 @@ jobs:
           python -m pytest -q tests/mgmt/test_issue4468_oauth_auto_create_whitelist.py \
                             tests/mgmt/test_issue4468_oauth_auto_create_route.py
 
+      - name: Feedback client context / paging / migration regression (issue #4588)
+        # PR #2417 二轮复审 Required：本单三个新增回归套件此前只在作者本地跑过
+        # ——`make lint` 只执行 AST 门禁、不跑用例，CI 里没有 step 登记，于是
+        # 「管理端翻页取真实页号（第 2 页 items 与第 1 页不同）」「三字段写入归一
+        # （白名单/别名/unknown·other 哨兵避让/控制字符清洗）」「三过滤与三分组
+        # （版本 Top-N + other 余量、各桶和 = 总数）」「迁移幂等/失败不盖章」这组
+        # 不变量被改坏都不会变红（与 #4355/#4468 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_feedback_client_context.py \
+                            tests/api/test_issue4588_feedback_client_context_migration.py
+          node tests/js/test_issue_4588_admin_feedback_paging.js
+
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
   # ?. / ?? / ??= / ||= / &&=」只是配置层的自说自话（本 job 是本单验收项「门禁接入
