@@ -305,6 +305,11 @@ def _attach_request_log(app: FastAPI) -> None:
                 _repo = _qp if ":" in _qp else to_repo_key(_qp)
         token_repo = repo_var.set(_repo)
 
+        # 同名仓跨平台隔离：与 src/api/middleware.py 同语义，前端用 X-Repo-Key
+        # 指明当前打开仓库的平台，裸 owner/repo 的默认平台按它解析。
+        from src.kernel.repo_key import set_request_repo_key, reset_request_repo_key
+        token_req_rk = set_request_repo_key(request.headers.get("X-Repo-Key") or "")
+
         _uid = ""
         _auth = request.headers.get("Authorization", "")
         if _auth.startswith("Bearer "):
@@ -425,6 +430,7 @@ def _attach_request_log(app: FastAPI) -> None:
             request_id_var.reset(token_rid)
             path_var.reset(token_path)
             repo_var.reset(token_repo)
+            reset_request_repo_key(token_req_rk)
             user_var.reset(token_uid)
             issue_var.reset(token_issue)
             seq_var.reset(token_seq)

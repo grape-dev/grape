@@ -4140,6 +4140,8 @@ function loadScenePipePage(sceneId, page) {
   if (!sceneId) return
   const repo = (dashData.value && dashData.value.repo) || ''
   const bare = stripRepoPrefix(repo)
+  // 同名仓跨平台隔离：把带前缀的 repo_key 一并传给后端（缺省=历史合并行为）
+  const rkQs = String(repo).indexOf(':') > 0 ? '&repo_key=' + encodeURIComponent(repo) : ''
   if (bare.indexOf('/') < 0) return
   const p = Math.max(0, parseInt(page, 10) || 0)
   pipePage.value = p
@@ -4155,7 +4157,8 @@ function loadScenePipePage(sceneId, page) {
         '&history_limit=' +
         PIPE_SIZE +
         '&history_offset=' +
-        p * PIPE_SIZE
+        p * PIPE_SIZE +
+        rkQs
     )
     .then(function (d) {
       if (seq !== scenePipeSeq.value) return // 场景已切换

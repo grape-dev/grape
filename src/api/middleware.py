@@ -163,6 +163,12 @@ def install_request_middleware(app: FastAPI) -> None:
                 _repo = _qp if ":" in _qp else to_repo_key(_qp)
         token_repo = repo_var.set(_repo)
 
+        # 同名仓跨平台隔离：前端打开某仓时在 X-Repo-Key 带「平台:owner/repo」，
+        # 本请求内裸 owner/repo 的默认平台按它解析（to_repo_key / repo_key_candidates），
+        # 避免在 GitHub 仓页面操作实际落到同名 GitCode 仓。缺省不影响任何旧行为。
+        from src.kernel.repo_key import set_request_repo_key, reset_request_repo_key
+        token_req_rk = set_request_repo_key(request.headers.get("X-Repo-Key") or "")
+
         # 从 Authorization header 提取 user_id
         _uid = ""
         _auth = request.headers.get("Authorization", "")
@@ -280,4 +286,5 @@ def install_request_middleware(app: FastAPI) -> None:
                     _log.debug(f"api_latency_log insert skipped: {_exc}")
             request_id_var.reset(token_rid)
             repo_var.reset(token_repo)
+            reset_request_repo_key(token_req_rk)
             user_var.reset(token_uid)

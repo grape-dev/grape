@@ -614,6 +614,18 @@ const API = (() => {
       }
     }
     opts = Object.assign({}, opts, { signal: controller.signal });
+    // 同名仓跨平台隔离：把当前打开仓库的带前缀 repo_key 传给后端（X-Repo-Key）。
+    // 后端只对「同一个仓」套用该平台（裸 owner/repo 不再默认 gitcode），
+    // 因此在 GitHub 仓页面的读/写都落到 GitHub 仓，不会串到同名 GitCode 仓。
+    try {
+      var _cr = JSON.parse(sessionStorage.getItem('currentRepo') || 'null');
+      var _rk = (_cr && (_cr.repoKey || _cr.repo_key)) || '';
+      if (_rk && String(_rk).indexOf(':') > 0) {
+        var _hdrs = Object.assign({}, opts.headers || {});
+        if (!_hdrs['X-Repo-Key']) _hdrs['X-Repo-Key'] = String(_rk);
+        opts.headers = _hdrs;
+      }
+    } catch (e) {}
     return fetch(url, opts).finally(() => clearTimeout(timer)).then(r => {
       _reportLatency(url, opts.method || 'GET', r.status, Math.round(performance.now() - _t0));
       return r;
