@@ -1447,32 +1447,6 @@ def get_repo_tree(owner: str, repo: str, ref: str = Query("", description="分�
     _tree_sha = _github_tree_sha(owner, repo, ref, user)
     return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/git/trees/{_tree_sha}", {"recursive": "1"}, p),
                     _repo_token(owner, repo, user, p))
-
-
-def _default_ref(p: str, owner: str, repo: str, user: dict) -> str:
-    """解析默认分支（ref 空时）：S89/D65 树家族卡派生——github_api 族读仓库详情
-    default_branch，v5 系用 branches[0]。无平台枚举。"""
-    try:
-        # Issue #3580 实测：GitLab 方言族的 tree/files 接口**不接受 ref=HEAD**
-        # （上游 404 Tree/Commit Not Found）→ 必须先取项目 default_branch。
-        # hooks 族（dialect=gitlab 有 tree_url）优先读项目详情；github_api 族同款；
-        # v5 系（gitcode/gitee）沿用 branches[0]。
-        _hooks_mod, _ = _repo_path_hooks(p)
-        if _tree_family(p) == "github_api" or _hooks_mod is not None:
-            data = _vcs_req(p, "GET", _vcs_url(owner, repo, "", None, p), _repo_token(owner, repo, user, p))
-            if isinstance(data, dict) and data.get("default_branch"):
-                return data["default_branch"]
-        if _hooks_mod is not None:
-            return "main"
-        else:
-            data = _vcs_req(p, "GET", _vcs_url(owner, repo, "/branches", {"per_page": 1}, p),
-                            _repo_token(owner, repo, user, p))
-            if isinstance(data, list) and data and data[0].get("name"):
-                return data[0]["name"]
-    except Exception as e:
-        log.warning(f"gitrepo_tree: resolve default ref failed: {e}")
-    return "main"
-
 def _ref_to_tree_sha(p: str, owner: str, repo: str, ref: str, user: dict) -> str | None:
     """ref 解析为无斜杠的 tree/commit sha（git-repo-tree-slash-ref-design §3.1）。
 
