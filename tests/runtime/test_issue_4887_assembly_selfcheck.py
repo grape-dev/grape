@@ -69,6 +69,11 @@ class TestAssemblySelfcheck:
         info2 = sc.attribution_for_exception(mod_exc)
         assert info2["module"] == "src.api.pipeline_status"
         assert info2["error_type"] == "ModuleNotFoundError"
+        # ModuleNotFoundError 自带 .name（模块名），不得被兜底成 port。
+        assert "port" not in info2
+
+        name_exc = NameError("name 'x' is not defined")
+        assert "port" not in sc.attribution_for_exception(name_exc)
 
     def test_extract_from_message(self):
         from src.kernel import assembly_selfcheck as sc
@@ -146,6 +151,22 @@ class TestRequireCardAttribution:
         assert "provider='gitcode'" in msg
         assert "ModuleNotFoundError" in msg
         assert "src.domains.runtime.vcs.missing_4887" in msg
+
+    def test_port_not_bound_reraised_without_rewrap(self, monkeypatch):
+        from src.domains.mgmt.vcs import base
+        from src.kernel.ports._base import PortNotBound
+
+        original = PortNotBound("vcs_cards", hint="端口未绑定（本进程未装配）")
+
+        def _boom(provider):
+            raise original
+
+        monkeypatch.setattr(base._vcs_cards, "get_platform_card", _boom)
+        with pytest.raises(PortNotBound) as ei:
+            base._require_card("gitcode")
+        # 直接透传原异常，不再包一层并写「端口可能已绑定」。
+        assert ei.value is original
+        assert "端口可能已绑定" not in str(ei.value)
 
 
 class TestA2AAssemblyPreflight:
