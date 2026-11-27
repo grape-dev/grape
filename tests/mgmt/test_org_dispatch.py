@@ -1063,7 +1063,7 @@ def test_invalid_target_scene_falls_back_to_repo_default(client):
     target = resp.json()["targets"][0]
     # 源默认场景末尾若带 SRE，按组织下派策略派生 no-SRE 场景；否则原样回退。
     assert target["scene_id"] == calls[0]["scene_id"]
-    assert target["scene_id"] == SCENE_A or target["scene_id"].startswith("custom-org-nosre-")
+    assert target["scene_id"] == SCENE_A
     assert target["scene_requested"] == "scene-missing"
 
 
