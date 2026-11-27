@@ -22,7 +22,13 @@
     "error_code": {"type": "string", "description": "Issue #4091: structured failure/gate code from src.kernel.repo_key.A2A_ERROR_CODES (e.g. A2A_TARGET_NOT_MANAGED, A2A_UPSTREAM_NOT_FOUND, A2A_GATE_DUPLICATE_KEY). Present on failed/rejected responses so callers never infer the failure from reason text."},
     "repo_key": {"type": "string", "description": "Issue #4091: effective target repo_key. A dispatchable key only appears when resolution_source is explicit or managed_repos; on resolution failure the HTTP 400 detail carries a diagnostic probe attempt key in this field (never dispatchable - the candidate set is in detail.attempted_keys), and skipped responses omit the field entirely when unset."},
     "resolution_source": {"type": "string", "description": "Issue #4091: how the target repo_key was resolved: explicit = caller-supplied provider prefix; managed_repos = bare owner/repo hit the registry; empty/absent = resolution failed and nothing was dispatched."},
-    "idempotency_key": {"type": "string", "description": "Issue #4091: original caller idempotency key preserved on skipped/rejected responses (including 409 already_taken_over / not_in_scene) so retries keep the same key and never rewrite the repo key."}
+    "idempotency_key": {"type": "string", "description": "Issue #4091: original caller idempotency key preserved on skipped/rejected responses (including 409 already_taken_over / not_in_scene) so retries keep the same key and never rewrite the repo key."},
+    "code": {"type": "integer", "description": "Issue #4811: HTTP status code mirrored into the failure envelope (409 for scene/dedup conflicts, 500 for processing failures, 400 for target resolution/validation)."},
+    "message": {"type": "string", "description": "Issue #4811: human-readable, actionable failure message; never a request-body len/sha256 summary."},
+    "reason_code": {"type": "string", "description": "Issue #4811: stable machine-readable sub-reason enum: agent_not_in_scene | node_disabled | skill_unresolvable | downstream_running | active_dispatch | duplicate_dispatch | duplicate_handoff | already_taken_over."},
+    "retryable": {"type": "boolean", "description": "Issue #4811: true when retrying with the same/corrected input may succeed; false when the caller must first change target/repo/issue."},
+    "queue": {"type": "boolean", "description": "Issue #4811: hint that the handoff may be queued (downstream_running / active_dispatch). Hint only - the server never queues implicitly; the caller must send queue=true explicitly."},
+    "details": {"type": "object", "additionalProperties": true, "description": "Issue #4811: structured locator fields (conflict_reason/valid_targets/agent/existing_seq/fingerprint/etc), kept alongside the legacy detail field for backward compatibility."}
   },
   "required": ["handoff_result", "source_seq"],
   "additionalProperties": true
