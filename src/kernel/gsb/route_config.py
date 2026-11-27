@@ -222,6 +222,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "count_unresolved_scene_skill_ref",
         "repo_bot_token", "repo_bot_token_from_legacy_column_any",
         "repo_bot_token_no_global", "repo_bot_token_status_any",
+        "repo_issue_url", "repo_pr_url",
         "repo_bot_username_any", "repo_bound_scene_rows_any", "repo_credential_value",
         "repo_dev_scene", "repo_key_exists_any", "repo_key_in_candidates",
         "repo_keys_existing_any", "repo_llm_credential_row", "repo_member_user_ids",

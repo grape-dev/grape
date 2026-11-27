@@ -20,6 +20,14 @@ SCENE_TARGET_A = "scene-2251-svc-a"
 SCENE_TARGET_B = "scene-2251-svc-b"
 
 
+@pytest.fixture(autouse=True)
+def _branch_enumeration_stub(monkeypatch):
+    """收口闭环用例只需绑定，不验证 VCS 分支枚举；避免真实凭据/网络依赖。"""
+    from src.domains.mgmt.routes import org_repos
+
+    monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: ["main"])
+
+
 @pytest.fixture
 def posted_comments(monkeypatch):
     """捕获组织 Issue 聚合评论（VCS adapter seam，不触网）。"""
@@ -177,10 +185,17 @@ def test_pending_review_becomes_needs_review_not_infinite_running(org_e2e, poste
     detail = e2e.dispatch_detail(dispatch_id)
     targets = _targets_by_repo(detail)
     assert targets[TARGET_A_KEY]["status"] == "completed"
-    assert targets[TARGET_B_KEY]["status"] == "needs_review", targets[TARGET_B_KEY]
-    assert detail["status"] == "needs_review", detail
+    # 若 target scene 末尾是 SRE，组织下派策略会派生成 no-SRE 场景，QA 人工点即 completed；
+    # 没有 SRE 的场景仍应保持 needs_review。两种语义都必须在真实状态机上成立。
+    if targets[TARGET_B_KEY].get("sre_skipped"):
+        assert targets[TARGET_B_KEY]["status"] == "completed", targets[TARGET_B_KEY]
+        assert detail["status"] == "completed", detail
+        _assert_aggregate_comment(posted_comments, 22511, "completed", TARGET_B_KEY)
+    else:
+        assert targets[TARGET_B_KEY]["status"] == "needs_review", targets[TARGET_B_KEY]
+        assert detail["status"] == "needs_review", detail
+        _assert_aggregate_comment(posted_comments, 22511, "needs_review", TARGET_B_KEY)
     assert _read_org_issue_status(e2e, 22511) == "pending_review"
-    _assert_aggregate_comment(posted_comments, 22511, "needs_review", TARGET_B_KEY)
 
 
 def test_awaiting_input_also_terminal_as_needs_review(org_e2e, posted_comments):
@@ -382,5 +397,36 @@ def test_duplicate_sweep_triggers_single_aggregate_per_terminal_status(org_e2e, 
     events = _aggregate_events(dispatch_id)
     assert len(events) == 1, events
     keys = {e[2] for e in events}
-    assert keys == {f"org_agg:{dispatch_id}:needs_review"}, keys
+    # revision 进入幂等键：同一 terminal_status 的晚到/重试结果可重新收口。
+    assert len(keys) == 1 and next(iter(keys)).startswith(
+        f"org_agg:{dispatch_id}:"), keys
+    detail = e2e.dispatch_detail(dispatch_id)
+    expected = ("completed" if _targets_by_repo(detail)[TARGET_B_KEY].get("sre_skipped")
+                else "needs_review")
+    assert next(iter(keys)).endswith(":" + expected), keys
     assert len([1 for n, _ in posted_comments if int(n) == 22517]) == 1
+
+def test_terminal_sre_skip_short_circuits_dispatch(org_e2e):
+    """组织下派子单标记 skip_terminal_sre 时，SRE 派发入口直接完成 child，不建 SRE 任务。"""
+    from src.api.a2a_dispatch import run_a2a_dispatch
+    from src.domains.runtime.public import set_issue_skip_terminal_sre
+
+    e2e = org_e2e
+    body = _bootstrap(e2e, "issue2251-sre-skip", 22530)
+    dispatch_id = body["dispatch_id"]
+    by_repo = _targets_by_repo(body)
+    child = by_repo[TARGET_B_KEY]["child_issue_number"]
+    e2e.complete_child_issue(TARGET_A_KEY, by_repo[TARGET_A_KEY]["child_issue_number"])
+    _set_pending_review(TARGET_B_KEY, child)
+    set_issue_skip_terminal_sre(TARGET_B_KEY, child, True)
+
+    result = run_a2a_dispatch(
+        TARGET_B_KEY, 0, "sre", {}, issue_number=child, force=True)
+    assert result["status"] == "skipped", result
+    assert result["skipped"] == "terminal_sre_skipped", result
+    assert result["handoff_result"] == "ok", result
+    e2e.sweep()
+
+    detail = e2e.dispatch_detail(dispatch_id)
+    assert _targets_by_repo(detail)[TARGET_B_KEY]["status"] == "completed", detail
+    assert detail["status"] == "completed", detail

@@ -70,7 +70,23 @@ def _cleanup():
             c.execute("DELETE FROM events WHERE repo_key=?", (repo_key,))
         c.execute("DELETE FROM grape_t_org_dispatch_target WHERE repo_key IN (?, ?, ?)", repo_keys[:3])
         c.execute(
+            "DELETE FROM grape_t_org_dispatch_closure WHERE dispatch_id NOT IN "
+            "(SELECT id FROM grape_t_org_dispatch)"
+        )
+        c.execute(
+            "DELETE FROM grape_t_org_dispatch_comment_outbox WHERE dispatch_id NOT IN "
+            "(SELECT id FROM grape_t_org_dispatch)"
+        )
+        c.execute(
             "DELETE FROM grape_t_org_dispatch WHERE org_id NOT IN (SELECT id FROM organization)"
+        )
+        c.execute(
+            "DELETE FROM grape_t_org_dispatch_closure WHERE dispatch_id NOT IN "
+            "(SELECT id FROM grape_t_org_dispatch)"
+        )
+        c.execute(
+            "DELETE FROM grape_t_org_dispatch_comment_outbox WHERE dispatch_id NOT IN "
+            "(SELECT id FROM grape_t_org_dispatch)"
         )
         c.execute("DELETE FROM audit_logs WHERE detail LIKE '%issue2112%'")
         db.commit()
@@ -345,7 +361,8 @@ def test_bot_token_missing_isolated(client, monkeypatch):
     assert by_repo[TARGET_A]["status"] == "running"
     assert by_repo[TARGET_B]["status"] == "failed"
     assert "BOT_TOKEN_MISSING" in by_repo[TARGET_B]["error"]
-    assert body["status"] == "partial_failed"
+    # 仍有 TARGET_A 在途：批次必须保持 running，不能提前终态收口（否则长尾会漏收口）
+    assert body["status"] == "running"
 
 
 def test_scene_resolution_failure_isolated(client):
@@ -365,7 +382,7 @@ def test_scene_resolution_failure_isolated(client):
     assert by_repo[TARGET_B]["status"] == "failed"
     assert "NO_TARGET_SCENE" in by_repo[TARGET_B]["error"]
     assert len(calls) == 1
-    assert body["status"] == "partial_failed"
+    assert body["status"] == "running"
 
 
 def test_sweep_aggregates_completion_and_timeout(client):
@@ -993,7 +1010,8 @@ def test_scene_catalog_marks_unexecutable_scene(client, monkeypatch):
     _seed_repo(TARGET_A, org_id, dev_scene=SCENE_A, scene_id=SCENE_A)
     _seed_scene(TARGET_A, SCENE_A_ALT)
 
-    def _fake_precheck(scene_id, repo_key="", user=None, explicit=True):
+    def _fake_precheck(scene_id, repo_key="", user=None, explicit=True,
+                       skip_terminal_sre=False):
         if scene_id == SCENE_A_ALT:
             return {"ok": False, "problems": [
                 {"reason_code": "engine_missing", "message": "SRE 节点 sre 未绑定机器"},
@@ -1042,9 +1060,10 @@ def test_invalid_target_scene_falls_back_to_repo_default(client):
         target_scenes={TARGET_A: "scene-missing"},
     )
     assert resp.status_code == 201, resp.text
-    assert calls[0]["scene_id"] == SCENE_A
     target = resp.json()["targets"][0]
-    assert target["scene_id"] == SCENE_A
+    # 源默认场景末尾若带 SRE，按组织下派策略派生 no-SRE 场景；否则原样回退。
+    assert target["scene_id"] == calls[0]["scene_id"]
+    assert target["scene_id"] == SCENE_A or target["scene_id"].startswith("custom-org-nosre-")
     assert target["scene_requested"] == "scene-missing"
 
 
@@ -1056,7 +1075,8 @@ def test_unexecutable_target_scene_falls_back_to_repo_default(client, monkeypatc
     _seed_standard(org_id)
     _seed_scene(TARGET_A, SCENE_A_ALT)
 
-    def _fake_precheck(scene_id, repo_key="", user=None, explicit=True):
+    def _fake_precheck(scene_id, repo_key="", user=None, explicit=True,
+                       skip_terminal_sre=False):
         if scene_id == SCENE_A_ALT:
             return {"ok": False, "problems": [
                 {"reason_code": "engine_missing", "message": "SRE 节点 sre 未绑定机器"},
@@ -1256,3 +1276,281 @@ def test_context_route_not_found_for_missing_dispatch(client):
     resp = api.get(f"/api/orgs/{org_id}/dispatches/999999999/context")
     assert resp.status_code == 404, resp.text
     assert resp.json()["detail"]["error_code"] == "ORG_DISPATCH_NOT_FOUND"
+
+
+def _patch_comment_post(monkeypatch):
+    posted: list[tuple[int, str]] = []
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+
+    def _fake(self, issue_number, body):
+        posted.append((int(issue_number), body or ""))
+        return {"id": 9001}
+
+    monkeypatch.setattr(VcsApiClient, "post_issue_comment", _fake)
+    return posted
+
+
+def _closure_rows(dispatch_id: str) -> list[tuple]:
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT revision, terminal_status, status, comment_posted FROM "
+            "grape_t_org_dispatch_closure WHERE dispatch_id=? ORDER BY revision",
+            (dispatch_id,),
+        ).fetchall()
+
+
+def _org_issue_status(issue_number: int = ORG_ISSUE) -> str:
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT status FROM issue WHERE repo_key=? AND issue_number=? "
+            "ORDER BY id DESC LIMIT 1",
+            (ORG_REPO_KEY, issue_number),
+        ).fetchone()
+    return (row[0] if row else "") or ""
+
+
+def test_failed_target_keeps_running_until_long_tail_completes(client, monkeypatch):
+    """一个目标失败 + 另一个仍在跑：批次必须保持 running，完成后一次收口。
+
+    旧实现会在这里提前 partial_failed 并占用收口幂等键，30 分钟 recheck 窗口
+    耗尽后长尾目标完成也不会再收口。
+    """
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_repo(ORG_REPO_KEY, org_id)
+    _seed_repo(TARGET_A, org_id, dev_scene=SCENE_A, scene_id=SCENE_A)
+    _seed_repo(TARGET_B, org_id)  # 无场景 → 建单时立即失败
+    _seed_org_issue(org_id)
+    posted = _patch_comment_post(monkeypatch)
+
+    created = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    by_repo = {t["repo_key"]: t for t in created["targets"]}
+    assert by_repo[TARGET_A]["status"] == "running"
+    assert by_repo[TARGET_B]["status"] == "failed"
+    assert created["status"] == "running"
+    assert not _closure_rows(created["dispatch_id"])
+
+    # 长尾目标（模拟 30 分钟后才完成）完成后，下一轮 sweep 才收口。
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE issue SET status='completed', stage='done' "
+            "WHERE repo_key=? AND issue_number=?",
+            (TARGET_A, by_repo[TARGET_A]["child_issue_number"]),
+        )
+        db.commit()
+    from src.domains.mgmt import org_dispatch
+
+    org_dispatch.sweep_once()
+
+    detail = api.get(
+        f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}").json()
+    assert detail["status"] == "partial_failed", detail
+    assert _org_issue_status() == "pending_review"
+    rows = _closure_rows(created["dispatch_id"])
+    assert rows and rows[-1][1] == "partial_failed" and rows[-1][2] == "finalized"
+    assert posted, "长尾收口后必须写聚合评论"
+
+
+def test_cancel_allowed_after_one_target_failed_while_other_running(client, monkeypatch):
+    """旧实现 partial_failed 后 cancel 直接 400；新实现允许取消仍在途的目标。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_repo(ORG_REPO_KEY, org_id)
+    _seed_repo(TARGET_A, org_id)  # 无场景 → 立即失败
+    _seed_repo(TARGET_B, org_id, dev_scene=SCENE_B, scene_id=SCENE_B)
+    _seed_org_issue(org_id)
+    _patch_comment_post(monkeypatch)
+
+    created = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    by_repo = {t["repo_key"]: t for t in created["targets"]}
+    assert created["status"] == "running"
+    assert by_repo[TARGET_A]["status"] == "failed"
+
+    resp = api.post(
+        f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}/cancel")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True, body
+    assert body["status"] == "partial_failed", body
+    detail = api.get(
+        f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}").json()
+    by_repo = {t["repo_key"]: t for t in detail["targets"]}
+    assert by_repo[TARGET_B]["status"] == "cancelled"
+
+
+def test_target_terminal_comment_outbox_is_sent_once(client, monkeypatch):
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_repo(ORG_REPO_KEY, org_id)
+    _seed_repo(TARGET_A, org_id, dev_scene=SCENE_A, scene_id=SCENE_A)
+    _seed_repo(TARGET_B, org_id)  # 失败目标
+    _seed_org_issue(org_id)
+    posted = _patch_comment_post(monkeypatch)
+
+    created = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    with db_lock:
+        outbox = db.cursor().execute(
+            "SELECT status FROM grape_t_org_dispatch_comment_outbox "
+            "WHERE dispatch_id=? AND target_status='failed'",
+            (created["dispatch_id"],),
+        ).fetchall()
+    assert outbox, "目标失败必须落终态评论 outbox"
+
+    from src.domains.mgmt import org_dispatch
+
+    org_dispatch.drain_comment_outbox()
+    assert len(posted) == 1, posted
+    assert TARGET_B in posted[0][1], posted[0][1]
+    assert "失败" in posted[0][1]
+    org_dispatch.drain_comment_outbox()
+    assert len(posted) == 1, "sent 后不得重复发送"
+
+
+def test_retry_after_partial_failed_creates_new_closure_revision(client, monkeypatch):
+    """重试后回到同一 terminal_status 也要重新收口，不能被旧幂等键锁死。"""
+    api, _state, _calls, _triggers = client
+    from src.domains.mgmt.user import db as user_db
+    from src.domains.mgmt import org_dispatch
+
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    posted = _patch_comment_post(monkeypatch)
+    # A 建单失败、B 正常 running
+    monkeypatch.setattr(
+        user_db, "get_repo_bot_token",
+        lambda repo_key="": "" if repo_key == TARGET_A else "bot-token-ok",
+    )
+    created = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    by_repo = {t["repo_key"]: t for t in created["targets"]}
+    assert by_repo[TARGET_A]["status"] == "failed"
+
+    # 完成 B → 第一次收口（A failed + B completed = partial_failed）
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE issue SET status='completed', stage='done' "
+            "WHERE repo_key=? AND issue_number=?",
+            (TARGET_B, by_repo[TARGET_B]["child_issue_number"]),
+        )
+        db.commit()
+    org_dispatch.sweep_once()
+    first_rows = _closure_rows(created["dispatch_id"])
+    assert first_rows and first_rows[-1][2] == "finalized"
+
+    # 重试 A，且再次失败：dispatch 仍 partial_failed，但 revision 必须前进并重新收口
+    monkeypatch.setattr(
+        org_dispatch, "_trigger_child_issue",
+        lambda repo_key, issue_number, scene_id: {"ok": False, "seq": 0},
+    )
+    resp = api.post(
+        f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}"
+        f"/targets/{TARGET_A}/retry")
+    assert resp.status_code == 200, resp.text
+    org_dispatch.sweep_once()
+    rows = _closure_rows(created["dispatch_id"])
+    assert len(rows) >= 2, rows
+    assert len({r[0] for r in rows}) == len(rows), "closure revision 必须唯一"
+
+
+def test_second_different_target_batch_rejected_while_active(client):
+    """同一 org issue 只允许一个 active batch，避免跨批次互相改写父状态。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+
+    first = _create(api, org_id, [TARGET_A])
+    assert first.status_code == 201, first.text
+    second = _create(api, org_id, [TARGET_A, TARGET_B])
+    assert second.status_code == 409, second.text
+    assert second.json()["detail"]["error_code"] == "ORG_DISPATCH_IN_PROGRESS"
+
+
+def test_comment_outbox_handles_multiple_rows(client, monkeypatch):
+    """一次 drain 多行时，UPDATE 会把 cursor.description 清空，不能复用列描述。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_repo(ORG_REPO_KEY, org_id)
+    _seed_repo(TARGET_A, org_id)  # 两个都无场景 → 两条失败 outbox
+    _seed_repo(TARGET_B, org_id)
+    _seed_org_issue(org_id)
+    posted = _patch_comment_post(monkeypatch)
+
+    created = _create(api, org_id, [TARGET_A, TARGET_B]).json()
+    assert created["status"] == "failed"
+    from src.domains.mgmt import org_dispatch
+
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT kind,status FROM grape_t_org_dispatch_comment_outbox "
+            "WHERE dispatch_id=?", (created["dispatch_id"],)).fetchall()
+    assert len(rows) == 2, rows
+
+    org_dispatch.drain_comment_outbox()
+    assert len(posted) == 2, posted
+    org_dispatch.drain_comment_outbox()
+    assert len(posted) == 2, "sent 多行后不得重复发送"
+
+
+def test_needs_review_target_advances_to_completed_after_human_confirm(client, monkeypatch):
+    """人审通过（child completed）必须把 needs_review target 推进到 completed。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_repo(ORG_REPO_KEY, org_id)
+    _seed_repo(TARGET_A, org_id, dev_scene=SCENE_A, scene_id=SCENE_A)
+    _seed_org_issue(org_id)
+    _patch_comment_post(monkeypatch)
+    from src.domains.mgmt import org_dispatch
+
+    created = _create(api, org_id, [TARGET_A]).json()
+    child = created["targets"][0]["child_issue_number"]
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE issue SET status='pending_review', stage='pending_review' "
+                  "WHERE repo_key=? AND issue_number=?", (TARGET_A, child))
+        db.commit()
+    org_dispatch.sweep_once()
+    d = api.get(f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}").json()
+    assert d["status"] == "needs_review", d
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE issue SET status='completed', stage='done' "
+                  "WHERE repo_key=? AND issue_number=?", (TARGET_A, child))
+        db.commit()
+    org_dispatch.sweep_once()
+    d = api.get(f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}").json()
+    assert d["targets"][0]["status"] == "completed", d
+    assert d["status"] == "completed", d
+    assert _org_issue_status() == "pending_review"
+
+
+
+def test_org_dispatch_skips_terminal_sre_without_copying_scene():
+    """不复制场景：源场景末尾 SRE 通过 skip 预检查放行，target 只打跳过标记。"""
+    from src.domains.mgmt import org_dispatch
+    from src.domains.mgmt.pipeline_config import create_custom_scene, get_pipeline_config
+
+    nodes = [
+        {"id": "vod", "tag": "vod", "skill": "vod-cli", "mode": "emit",
+         "next": "issue", "handoff": "a2a"},
+        {"id": "issue", "tag": "issue", "skill": "issue-cli", "mode": "emit",
+         "next": "coding", "handoff": "a2a"},
+        {"id": "coding", "tag": "coding", "skill": "coding-cli", "mode": "emit",
+         "next": "qa", "handoff": "a2a"},
+        {"id": "qa", "tag": "qa", "skill": "qa-cli", "mode": "emit",
+         "next": "sre", "handoff": "a2a"},
+        {"id": "sre", "tag": "sre", "skill": "deploy-cli", "mode": "emit",
+         "next": "done", "handoff": "complete"},
+    ]
+    create_custom_scene(scene_id=SCENE_A, name="sre-scene", description="",
+                        repo_key=TARGET_A, nodes=nodes)
+    assert org_dispatch._scene_ends_with_sre(TARGET_A, SCENE_A) is True
+    detail = org_dispatch._resolve_target_scene_detail(
+        TARGET_A, SCENE_A, skip_terminal_sre=True)
+    assert detail["scene_id"] == SCENE_A, detail
+    cfg = get_pipeline_config(SCENE_A, repo_key=TARGET_A, use_cache=False) or {}
+    assert [n.get("id") for n in cfg.get("nodes") or []] == ["vod", "issue", "coding", "qa", "sre"]
+    status, _ = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="qa",
+        task_status="completed", merged=False, sre_skipped=True)
+    assert status == "completed"

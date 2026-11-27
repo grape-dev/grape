@@ -1,7 +1,7 @@
 """数据库初始化:新增 events,agent_sessions,配置表 + JSON 种子数据导入"""
 import hashlib
 import inspect
-import json, os, threading
+import json, os, threading, uuid
 import time as _time_mod
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -65,6 +65,8 @@ from src.domains.mgmt.schema_ddl import (
     _ORG_DISPATCH_DDL,
     _ORG_DISPATCH_TARGET_DDL,
     _ORG_DISPATCH_AGGREGATE_DDL,
+    _ORG_DISPATCH_CLOSURE_DDL,
+    _ORG_DISPATCH_COMMENT_OUTBOX_DDL,
     _ORG_CONTEXT_SNAPSHOT_DDL,
     _ORG_CONTEXT_DDL,
 )
@@ -11094,6 +11096,8 @@ def _migrate_org_dispatch_tables() -> None:
         c.execute(_ORG_DISPATCH_DDL)
         c.execute(_ORG_DISPATCH_TARGET_DDL)
         c.execute(_ORG_DISPATCH_AGGREGATE_DDL)
+        c.execute(_ORG_DISPATCH_CLOSURE_DDL)
+        c.execute(_ORG_DISPATCH_COMMENT_OUTBOX_DDL)
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_org_dispatch_org "
             "ON grape_t_org_dispatch(org_id, created_at)"
@@ -11105,6 +11109,14 @@ def _migrate_org_dispatch_tables() -> None:
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_grape_t_org_dispatch_aggregate_dispatch "
             "ON grape_t_org_dispatch_aggregate(dispatch_id, terminal_status)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_grape_t_org_dispatch_closure_dispatch "
+            "ON grape_t_org_dispatch_closure(dispatch_id, revision)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_org_dispatch_outbox_status "
+            "ON grape_t_org_dispatch_comment_outbox(status, next_at, created_at)"
         )
         # 批次级幂等键唯一索引：NULL 不参与唯一约束（SQLite/MySQL 一致），
         # 存量 NULL 行互不冲突，新建批次各有唯一 key → 跨进程并发只有一条落库。
@@ -11285,6 +11297,110 @@ register_migration(
     kind="safe",
     fn=_fn_normalize_org_scene_node_names,
 )
+
+
+# ===== Issue #2251 复审：组织下派收口 revision + 子任务终态评论 outbox =====
+# 旧台账只按 (dispatch_id, terminal_status) 幂等：同一终态在重试/晚到结果后再次
+# 出现时不会刷新评论/结论。这里改为 (dispatch_id, revision) 收口；target 终态
+# 变化 bump revision，重试/补结果能重新收口。子任务终态评论走 outbox，发送失败
+# 不影响收口本身。
+def _fn_org_dispatch_closure_revision() -> None:
+    if _owned_skip("grape_t_org_dispatch", "closure revision / outbox"):
+        return
+    with db_lock:
+        c = db.cursor()
+        _ensure_column(
+            c, "grape_t_org_dispatch", "revision", "INTEGER NOT NULL DEFAULT 1",
+            strict=True,
+        )
+        _ensure_column(
+            c, "grape_t_org_dispatch_target", "revision", "INTEGER NOT NULL DEFAULT 1",
+            strict=True,
+        )
+        c.execute(_ORG_DISPATCH_CLOSURE_DDL)
+        c.execute(_ORG_DISPATCH_COMMENT_OUTBOX_DDL)
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_grape_t_org_dispatch_closure_dispatch "
+            "ON grape_t_org_dispatch_closure(dispatch_id, revision)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_org_dispatch_outbox_status "
+            "ON grape_t_org_dispatch_comment_outbox(status, next_at, created_at)"
+        )
+        # 存量：旧 aggregate 台账已有收口记录的，按当前 dispatch.revision 迁移到新
+        # closure 表，避免升级后把历史终态批次重新触发一次评论/聚合事件。
+        try:
+            rows = c.execute(
+                "SELECT a.dispatch_id, a.terminal_status, a.status, a.seq, "
+                "a.comment_posted, a.issue_status, a.error, "
+                "COALESCE(d.revision, 1) "
+                "FROM grape_t_org_dispatch_aggregate a "
+                "JOIN grape_t_org_dispatch d ON d.id=a.dispatch_id "
+                "WHERE a.id = (SELECT a2.id FROM grape_t_org_dispatch_aggregate a2 "
+                "              WHERE a2.dispatch_id=a.dispatch_id "
+                "              ORDER BY a2.created_at DESC, a2.id DESC LIMIT 1)"
+            ).fetchall()
+        except Exception:
+            rows = []
+        for r in rows:
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_org_dispatch_closure "
+                "(id, dispatch_id, revision, terminal_status, status, seq, "
+                "comment_posted, issue_status, error) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    uuid.uuid4().hex, str(r[0] or ""), int(r[7] or 1),
+                    str(r[1] or ""), str(r[2] or "pending"),
+                    int(r[3] or 0), int(r[4] or 0),
+                    str(r[5] or ""), str(r[6] or ""),
+                ),
+            )
+        db.commit()
+
+
+def _post_org_dispatch_closure_revision() -> None:
+    if _owned_skip("grape_t_org_dispatch", "check closure revision"):
+        return
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute("SELECT revision FROM grape_t_org_dispatch LIMIT 1").fetchone()
+            c.execute("SELECT revision FROM grape_t_org_dispatch_target LIMIT 1").fetchone()
+            c.execute("SELECT revision FROM grape_t_org_dispatch_closure LIMIT 1").fetchone()
+            c.execute("SELECT status FROM grape_t_org_dispatch_comment_outbox LIMIT 1").fetchone()
+        except Exception as exc:
+            raise RuntimeError(
+                f"org dispatch closure/outbox schema missing after migration: {exc}") from exc
+
+
+register_migration(
+    version="202611270004",
+    name="org-dispatch-closure-revision-and-comment-outbox",
+    kind="safe",
+    fn=_fn_org_dispatch_closure_revision,
+    post_check=_post_org_dispatch_closure_revision,
+)
+
+
+def _fn_org_dispatch_target_sre_skipped() -> None:
+    if _owned_skip("grape_t_org_dispatch_target", "add sre_skipped"):
+        return
+    with db_lock:
+        c = db.cursor()
+        _ensure_column(
+            c, "grape_t_org_dispatch_target", "sre_skipped",
+            "INTEGER NOT NULL DEFAULT 0", allow_copy=True, strict=True,
+        )
+        db.commit()
+
+
+register_migration(
+    version="202611270001",
+    name="org-dispatch-skip-terminal-sre",
+    kind="safe",
+    fn=_fn_org_dispatch_target_sre_skipped,
+)
+
+
 
 
 def _fn_add_managed_repo_analysis_branch() -> None:
@@ -12605,6 +12721,19 @@ register_migration(
     fn=_fn_events_cascade_columns,
     domains=("runtime",),
     post_check=_post_events_cascade_columns,
+)
+
+from src.domains.runtime.migrations.issue_skip_terminal_sre import (
+    add_issue_skip_terminal_sre as _fn_issue_skip_terminal_sre,
+    verify_issue_skip_terminal_sre as _post_issue_skip_terminal_sre,
+)
+register_migration(
+    version="202611270003",
+    name="org-dispatch-issue-skip-terminal-sre",
+    kind="safe",
+    fn=_fn_issue_skip_terminal_sre,
+    domains=("runtime",),
+    post_check=_post_issue_skip_terminal_sre,
 )
 
 from src.domains.runtime.migrations.agent_runtimes_probe_columns import (

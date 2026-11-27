@@ -195,9 +195,9 @@ def _org_aggregate_map(org_id: str) -> dict[str, dict]:
         c = db.cursor()
         rows = c.execute(
             "SELECT a.dispatch_id, a.terminal_status, a.status, a.comment_posted, "
-            "a.issue_status, a.error FROM grape_t_org_dispatch_aggregate a "
+            "a.issue_status, a.error, a.revision FROM grape_t_org_dispatch_closure a "
             "JOIN grape_t_org_dispatch d ON d.id=a.dispatch_id WHERE d.org_id=? "
-            "ORDER BY a.created_at DESC, a.id DESC",
+            "ORDER BY a.revision ASC",
             (org_id,),
         ).fetchall()
     out = {}
@@ -205,7 +205,7 @@ def _org_aggregate_map(org_id: str) -> dict[str, dict]:
         out[str(r[0] or "")] = {
             "terminal_status": r[1] or "", "status": r[2] or "",
             "comment_posted": int(r[3] or 0), "issue_status": r[4] or "",
-            "error": r[5] or "",
+            "error": r[5] or "", "revision": int(r[6] or 1),
         }
     return out
 
@@ -352,7 +352,7 @@ def _demand_acceptance_md(demand: dict, dispatches: list[dict],
                   状态=demand.get("status") or "",
                   版本="1",
                   更新时间=time.strftime("%Y-%m-%d %H:%M:%S"),
-                  来源="org_dispatch_aggregate"),
+                  来源="org_dispatch_closure"),
         "",
     ]
     if not dispatches:
@@ -360,7 +360,7 @@ def _demand_acceptance_md(demand: dict, dispatches: list[dict],
     for d in dispatches:
         agg = aggregates.get(d["id"]) or {}
         lines += [f"## 批次 #{d['id']}", ""]
-        lines.append(f"- 批次状态：{d.get('status') or '-'}")
+        lines.append(f"- 批次状态：{d.get('status') or '-'} / revision：v{agg.get('revision') or 1}")
         lines.append(f"- 聚合：{agg.get('status') or '-'} / 组织 Issue：{agg.get('issue_status') or '-'}")
         lines.append(f"- 聚合评论：{'已写入' if agg.get('comment_posted') else '未写入'}")
         if agg.get("error"):

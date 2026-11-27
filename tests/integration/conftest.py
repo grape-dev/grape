@@ -156,6 +156,10 @@ class OrgE2E:
                 "(scene_id, name, repo_key, nodes_json, is_active) VALUES (?,?,?,'[]',1)",
                 (scene_id, scene_id, repo_key),
             )
+            # 显式固定默认场景，避免 add_managed_repo 自动生成的“通用开发”场景
+            # 带末尾 SRE 而改变 needs_review 语义（组织下派默认跳过末尾 SRE）。
+            c.execute("UPDATE managed_repos SET dev_scene=? WHERE repo_key=?",
+                      (scene_id, repo_key))
             self.db.commit()
 
         resp = self.client.post(
@@ -311,6 +315,17 @@ def org_e2e(isolated_db, monkeypatch):
         return {"number": number, "title": title}
 
     monkeypatch.setattr(VcsApiClient, "create_issue", _fake_vcs_create_issue)
+
+    # create_task_via_issue 的 D35/S55 统一建单入口（模块级 patch，防止类方法补丁
+    # 在用例侧模块重载后失效——2026-11 集成套件 25s 后真打 GitCode 401 即此因）。
+    def _fake_create_issue_unified(api_token, provider, owner, repo, title,
+                                   body="", assignee="", **kwargs):
+        number = next(child_seq)
+        created_child_issues.append((f"{provider}:{owner}/{repo}", number))
+        return {"number": number, "title": title}
+
+    monkeypatch.setattr(issues_center, "_create_issue_unified",
+                        _fake_create_issue_unified)
 
     # worker 派发入口（不启真实 worker / 不触网）
     def _fake_run_pipeline(*args, **kwargs):

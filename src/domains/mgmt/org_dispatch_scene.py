@@ -58,18 +58,20 @@ def _problem_payload(problems: list) -> list[dict]:
 
 
 def _precheck(scene_id: str, repo_key: str, user: dict | None,
-              cache: dict[tuple, dict] | None = None) -> dict:
+              cache: dict[tuple, dict] | None = None,
+              skip_terminal_sre: bool = False) -> dict:
     """可执行性预校验；异常按 fail-open（与建单侧 precheck 同一语义）。
 
     缓存键必须含 repo_key：预校验结果依赖仓库级引擎/技能绑定，同一个 scene_id
     在不同仓库的结论可能不同（场景副本 / 关联仓共用模板时）。
     """
-    _key = (str(repo_key or ""), str(scene_id or ""))
+    _key = (str(repo_key or ""), str(scene_id or ""), bool(skip_terminal_sre))
     if cache is not None and _key in cache:
         return cache[_key]
     try:
         result = runtime_public.precheck_scene(
-            scene_id, repo_key, user=user, explicit=True)
+            scene_id, repo_key, user=user, explicit=True,
+            skip_terminal_sre=skip_terminal_sre)
     except Exception as exc:  # noqa: BLE001 - 预校验异常不阻断目录/解析
         log.warning(
             f"org_dispatch_scene: precheck failed scene={scene_id} repo={repo_key}: {exc}")
@@ -120,7 +122,8 @@ def _scene_payload(scene: dict, *, repo_key: str, dev_scene: str,
         "is_default": bool(dev_scene and scene_id == dev_scene),
     }
     if include_executable:
-        pre = _precheck(scene_id, repo_key, user, precheck_cache)
+        pre = _precheck(scene_id, repo_key, user, precheck_cache,
+                        skip_terminal_sre=False)
         item["executable"] = bool(pre.get("ok"))
         item["problems"] = _problem_payload(pre.get("problems") or [])
         warnings = pre.get("warnings") or []
@@ -177,7 +180,8 @@ def scene_catalog(org_id: str, *, repo_key: str = "",
 
 
 def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
-                                *, user: dict | None = None) -> dict:
+                                *, user: dict | None = None,
+                                skip_terminal_sre: bool = False) -> dict:
     """解析目标仓库场景。
 
     顺序：显式推荐（须在仓内且可执行）→ 仓库 dev_scene（须可执行）→ 唯一场景
@@ -194,7 +198,8 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
         if not scene_exists_in_repo(scene_id, repo_key):
             warnings.append(f"scene not found in repo: {scene_id}")
             return False
-        pre = _precheck(scene_id, repo_key, user, precheck_cache)
+        pre = _precheck(scene_id, repo_key, user, precheck_cache,
+                        skip_terminal_sre=skip_terminal_sre)
         if pre.get("ok"):
             return True
         problems = _problem_payload(pre.get("problems") or [])

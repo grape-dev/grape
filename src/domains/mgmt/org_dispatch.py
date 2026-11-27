@@ -68,11 +68,12 @@ MAX_DISPATCH_TARGETS = _env_int("ORG_DISPATCH_MAX_TARGETS", 20)
 
 _DISPATCH_COLUMNS = (
     "id, org_id, org_issue_number, org_repo_key, scene_id, status, plan_json, "
-    "context_json, context_hash, created_by, created_at, updated_at"
+    "context_json, context_hash, revision, created_by, created_at, updated_at"
 )
 _TARGET_COLUMNS = (
     "id, dispatch_id, repo_key, scene_id, child_issue_number, child_task_id, status, "
-    "done_when, pr_number, error, started_at, finished_at, created_at, updated_at"
+    "done_when, pr_number, error, sre_skipped, revision, started_at, finished_at, "
+    "created_at, updated_at"
 )
 
 
@@ -89,6 +90,27 @@ def _error(status: int, error_code: str, message: str) -> HTTPException:
 
 def _row_dict(c, row) -> dict:
     return dict(zip([d[0] for d in c.description], row))
+
+
+def _db_now(c) -> str:
+    """取数据库当前时间字符串。
+
+    必须用 DB 时间做时间窗比较：MySQL 的 datetime('now') 是服务器本地时区，
+    SQLite 是 UTC；应用层 datetime.now()/now(UTC) 会与存量列错位 8 小时。
+    """
+    try:
+        row = c.execute("SELECT datetime('now')").fetchone()
+        return str((row or [""])[0] or "")
+    except Exception:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _shift_db_time(value: str, **kw) -> str:
+    try:
+        base = datetime.strptime(str(value or ""), "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        base = datetime.now()
+    return (base - timedelta(**kw)).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _normalize_targets(targets: list[str]) -> list[str]:
@@ -151,7 +173,8 @@ def _target_done_when(t: dict) -> str:
 
 
 def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
-                         task_status: str, merged: bool) -> tuple[str, str]:
+                         task_status: str, merged: bool,
+                         sre_skipped: bool = False) -> tuple[str, str]:
     """按 done_when 把子任务状态归一到 target 终态。
 
     返回 ``(status, error)``；status 为空串表示仍在途。纯函数，便于单测与回归。
@@ -165,7 +188,6 @@ def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
     # 等用户输入：子任务已停住，按待审终态收口（不再 2h 后误判 timeout）
     if issue_status == "awaiting_input":
         return "needs_review", ""
-
     if done_when == DONE_WHEN_PR_MERGED:
         if merged:
             return "completed", ""
@@ -189,6 +211,12 @@ def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
 
     # issue_done（默认）
     if issue_status == "completed" or stage == "done":
+        return "completed", ""
+    if (sre_skipped and issue_status == "pending_review"
+            and task_status not in ("failed", "timeout_failed", "cancelled")):
+        # 组织下派默认跳过末尾 SRE/部署节点：QA 等末节点到达人工审核点即视为
+        # 本批次成功；部署由组织级流程负责，不能因为子仓未部署而让父需求失败。
+        # 但 QA 任务本身失败时仍应进入人工审核，不能把失败伪装成成功。
         return "completed", ""
     if issue_status == "pending_review":
         return "needs_review", ""
@@ -288,6 +316,127 @@ def _audit(event_type: str, actor_id: str, detail: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 收口 revision / 子任务终态评论 outbox
+# ---------------------------------------------------------------------------
+
+TARGET_TERMINAL_LABELS = {
+    "completed": "已完成",
+    "needs_review": "待人工审核",
+    "failed": "失败",
+    "cancelled": "已取消",
+}
+_COMMENT_KIND_TARGET = "target_terminal"
+_COMMENT_RECENT_HOURS = 24
+
+
+def _bump_revision(c, dispatch_id: str, target_id: str = "") -> None:
+    """同一次 DB 事务内推进 target/dispatch revision（收口幂等与评论去重的键）。
+
+    只有会改变收口结果或需要新通知的事件才 bump：target 终态变化、重试、取消。
+    """
+    if target_id:
+        c.execute(
+            "UPDATE grape_t_org_dispatch_target SET revision=revision+1, "
+            "updated_at=datetime('now') WHERE id=?",
+            (str(target_id),),
+        )
+    c.execute(
+        "UPDATE grape_t_org_dispatch SET revision=revision+1, "
+        "updated_at=datetime('now') WHERE id=?",
+        (str(dispatch_id),),
+    )
+
+
+def _enqueue_terminal_comments(dispatch_id: str, *, recent_hours: int = _COMMENT_RECENT_HOURS) -> int:
+    """为最近进入终态的 target 落一条评论 outbox（幂等，失败不影响收口）。
+
+    - 只通知最近 ``recent_hours`` 内 finished_at 的 target，避免升级/重启时给
+      历史终态批次补发一批过期通知；
+    - 唯一键 ``(kind, dispatch_id, target_id, revision)`` 保证同一 target 同一
+      revision 只发一次；retry/late result 会 bump revision，允许新的终态通知；
+    - 发送由独立 worker 完成，评论失败不会回滚 target/dispatch 状态。
+    """
+    inserted = 0
+    with db_lock:
+        c = db.cursor()
+        cutoff = _shift_db_time(_db_now(c), hours=max(1, int(recent_hours)))
+        dispatch = _get_dispatch_row(c, dispatch_id)
+        if not dispatch:
+            return 0
+        targets = _get_target_rows(c, dispatch_id)
+        org_repo_key = str(dispatch.get("org_repo_key") or "")
+        org_issue = native_issue_number(dispatch.get("org_issue_number") or "")
+        for t in targets:
+            if str(t.get("status") or "") not in TARGET_TERMINAL:
+                continue
+            finished = str(t.get("finished_at") or "")
+            if finished and finished < cutoff:
+                continue
+            rev = int(t.get("revision") or 1)
+            try:
+                c.execute(
+                    "INSERT OR IGNORE INTO grape_t_org_dispatch_comment_outbox "
+                    "(id, dispatch_id, target_id, kind, revision, target_status, "
+                    "org_repo_key, org_issue_number, repo_key, child_issue_number, "
+                    "pr_number, error, status) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
+                    (
+                        uuid.uuid4().hex, str(dispatch_id), str(t.get("id") or ""),
+                        _COMMENT_KIND_TARGET, rev, str(t.get("status") or ""),
+                        org_repo_key, str(org_issue),
+                        str(t.get("repo_key") or ""),
+                        str(native_issue_number(t.get("child_issue_number") or "")),
+                        int(t.get("pr_number") or 0), str(t.get("error") or "")[:500],
+                    ),
+                )
+                inserted += max(0, int(c.rowcount or 0))
+            except Exception as exc:  # noqa: BLE001 - 通知失败不阻断状态机
+                log.warning(f"org-dispatch: enqueue comment failed dispatch={dispatch_id} "
+                            f"target={t.get('id')}: {exc}")
+        db.commit()
+    return inserted
+
+
+def _target_comment_body(row: dict) -> str:
+    """组织 Issue 上的单目标终态评论正文（短、带链接、可幂等识别）。"""
+    repo_key = str(row.get("repo_key") or "")
+    status = str(row.get("target_status") or "")
+    label = TARGET_TERMINAL_LABELS.get(status, status or "-")
+    child = native_issue_number(row.get("child_issue_number") or "")
+    issue_url = ""
+    pr_url = ""
+    try:
+        from src.domains.mgmt import repo_web_urls
+
+        if child:
+            issue_url = repo_web_urls.issue_url(repo_key, child)
+        if int(row.get("pr_number") or 0):
+            pr_url = repo_web_urls.pr_url(repo_key, int(row.get("pr_number") or 0))
+    except Exception:
+        pass
+    lines = [
+        f"<!-- grape:org-dispatch:target:{row.get('target_id') or ''}:"
+        f"{int(row.get('revision') or 1)} -->",
+        f"**组织下派目标更新** · 批次 #{row.get('dispatch_id') or ''}",
+        "",
+        f"- 目标仓库：`{repo_key}`",
+        f"- 状态：**{label}**",
+    ]
+    if child:
+        link = f"[#{child}]({issue_url})" if issue_url else f"#{child}"
+        lines.append(f"- 子 Issue：{link}")
+    if pr_url:
+        lines.append(f"- PR：{pr_url}")
+    elif int(row.get("pr_number") or 0):
+        lines.append(f"- PR：#{int(row.get('pr_number') or 0)}")
+    err = str(row.get("error") or "").strip()
+    if err:
+        lines.append(f"- 备注：{err[:300]}")
+    lines += ["", "> 系统自动通知；完整结果见该批次详情。"]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # 查询
 # ---------------------------------------------------------------------------
 
@@ -341,6 +490,7 @@ def _dispatch_payload(d: dict) -> dict:
         "title": plan.get("title") or "",
         "context": context,
         "context_hash": d["context_hash"] or "",
+        "revision": int(d.get("revision") or 1),
         "created_by": str(d["created_by"] or ""),
         "created_at": d["created_at"],
         "updated_at": d["updated_at"],
@@ -368,6 +518,8 @@ def _target_payload(t: dict, dispatch_payload: dict | None = None) -> dict:
         "done_when": t.get("done_when") or DONE_WHEN_ISSUE_DONE,
         "pr_number": int(t["pr_number"] or 0),
         "error": t["error"] or "",
+        "sre_skipped": bool(int(t.get("sre_skipped") or 0)),
+        "revision": int(t.get("revision") or 1),
         "started_at": t["started_at"],
         "finished_at": t["finished_at"],
     }
@@ -469,11 +621,14 @@ def _requested_target_scene(dispatch: dict, repo_key: str) -> str:
 
 
 def _resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
-                                 *, user: dict | None = None) -> dict:
+                                 *, user: dict | None = None,
+                                 skip_terminal_sre: bool = False) -> dict:
     """解析目标仓库场景；显式推荐不可执行时回退默认/唯一场景。"""
     from src.domains.mgmt.org_dispatch_scene import resolve_target_scene_detail
 
-    return resolve_target_scene_detail(repo_key, requested_scene_id, user=user)
+    return resolve_target_scene_detail(
+        repo_key, requested_scene_id, user=user,
+        skip_terminal_sre=skip_terminal_sre)
 
 
 def _resolve_target_scene(repo_key: str, requested_scene_id: str = "",
@@ -483,9 +638,30 @@ def _resolve_target_scene(repo_key: str, requested_scene_id: str = "",
     return str(resolved.get("scene_id") or "")
 
 
-# ---------------------------------------------------------------------------
-# 建单（复用 create_task_via_issue）
-# ---------------------------------------------------------------------------
+def _is_sre_node(node: dict) -> bool:
+    if not isinstance(node, dict):
+        return False
+    tokens = " ".join(str(node.get(k) or "").lower()
+                      for k in ("id", "tag", "skill", "name"))
+    return "sre" in tokens or "deploy" in tokens
+
+
+def _scene_ends_with_sre(repo_key: str, scene_id: str) -> bool:
+    """判断场景最后一个节点是否为 SRE/部署节点（不复制场景）。"""
+    if not scene_id:
+        return False
+    try:
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
+
+        cfg = get_pipeline_config(scene_id, repo_key=repo_key, use_cache=False) or {}
+        nodes = [n for n in (cfg.get("nodes") or []) if isinstance(n, dict)]
+    except Exception as exc:
+        log.warning(f"org-dispatch: inspect scene sre failed repo={repo_key} "
+                    f"scene={scene_id}: {exc}")
+        return False
+    return bool(nodes and _is_sre_node(nodes[-1]))
+
+
 
 def _child_issue_org_id(repo_key: str, dispatch_org_id: str = "") -> str:
     """子 Issue 所属组织：目标仓库当前托管组织，缺失时回退 dispatch 归属组织。
@@ -502,6 +678,40 @@ def _child_issue_org_id(repo_key: str, dispatch_org_id: str = "") -> str:
     except Exception as exc:  # noqa: BLE001 - 解析失败回退 dispatch 组织，不阻断建单
         log.warning(f"org-dispatch: resolve child org failed repo={repo_key}: {exc}")
     return org_id or str(dispatch_org_id or "")
+
+
+def _target_scope_md(org_id: str, repo_key: str) -> str:
+    """从仓库地图生成目标仓专属职责段，避免每个子单拿到完全相同的泛化描述。"""
+    try:
+        from src.domains.mgmt.org_repo_map import get_map
+
+        m = get_map(org_id, repo_key) or {}
+    except Exception:
+        return ""
+    if not m or m.get("status") != "ready":
+        return ""
+    lines = [
+        "",
+        "## 本仓职责（仓库地图）",
+        f"- 定位：{m.get('purpose') or '（未填写）'}",
+    ]
+    core = [str(x.get("name") or "").strip() for x in (m.get("core_functions") or [])
+            if isinstance(x, dict) and str(x.get("name") or "").strip()]
+    if core:
+        lines.append("- 核心功能：" + "、".join(core[:DISPATCH_CORE_MAX]))
+    responsibilities = m.get("core_responsibilities") or {}
+    owns = [str(x) for x in (responsibilities.get("owns") or []) if str(x).strip()]
+    not_owns = [str(x) for x in (responsibilities.get("not_owns")
+                                 or m.get("not_owns") or []) if str(x).strip()]
+    role = str(responsibilities.get("role") or "").strip()
+    if owns:
+        lines.append("- 负责：" + "、".join(owns[:DISPATCH_OWNS_MAX]))
+    if not_owns:
+        lines.append("- 不负责：" + "、".join(not_owns[:DISPATCH_NOT_OWNS_MAX]))
+    if role:
+        lines.append("- 组织角色：" + role[:ROLE_MAX_CHARS])
+    lines.append("- 只改本仓职责内的部分；跨仓依赖通过组织上下文协调，不要越界修改其他仓库。")
+    return "\n".join(lines)
 
 
 def _child_description(org_repo_key: str, org_issue_number, org_title: str,
@@ -541,38 +751,81 @@ def _child_description(org_repo_key: str, org_issue_number, org_title: str,
     return "\n".join(lines)
 
 
-def _target_scope_md(org_id: str, repo_key: str) -> str:
-    """从仓库地图生成目标仓专属职责段，避免每个子单拿到完全相同的泛化描述。"""
-    try:
-        from src.domains.mgmt.org_repo_map import get_map
+def _terminal_dispatches_pending_aggregate(c, limit: int = 200) -> list[int]:
+    """终态批次中尚未完成聚合触发的 dispatch id（幂等键 dispatch_id+terminal_status）。
 
-        m = get_map(org_id, repo_key) or {}
-    except Exception:
-        return ""
-    if not m or m.get("status") != "ready":
-        return ""
-    lines = [
-        "",
-        "## 本仓职责（仓库地图）",
-        f"- 定位：{m.get('purpose') or '（未填写）'}",
-    ]
-    core = [str(x.get("name") or "").strip() for x in (m.get("core_functions") or [])
-            if isinstance(x, dict) and str(x.get("name") or "").strip()]
-    if core:
-        lines.append("- 核心功能：" + "、".join(core[:DISPATCH_CORE_MAX]))
-    responsibilities = m.get("core_responsibilities") or {}
-    owns = [str(x) for x in (responsibilities.get("owns") or []) if str(x).strip()]
-    not_owns = [str(x) for x in (responsibilities.get("not_owns")
-                                 or m.get("not_owns") or []) if str(x).strip()]
-    role = str(responsibilities.get("role") or "").strip()
-    if owns:
-        lines.append("- 负责：" + "、".join(owns[:DISPATCH_OWNS_MAX]))
-    if not_owns:
-        lines.append("- 不负责：" + "、".join(not_owns[:DISPATCH_NOT_OWNS_MAX]))
-    if role:
-        lines.append("- 组织角色：" + role[:ROLE_MAX_CHARS])
-    lines.append("- 只改本仓职责内的部分；跨仓依赖通过组织上下文协调，不要越界修改其他仓库。")
-    return "\n".join(lines)
+    除「从未抢占」外，也纳入「已抢占但事件 seq 仍为 0」的台账行：进程若在
+    收口/触发之间中断，下一次 sweep 可续做；重复执行仍由事件幂等键与评论
+    flag 去重。聚合评论实际发送失败（``comment:`` 前缀 error）的行也纳入补发，
+    避免组织 Issue 状态已归一但永久缺聚合评论。
+    """
+    placeholders = ",".join("?" * len(DISPATCH_TERMINAL))
+    c.execute(
+        "SELECT d.id FROM grape_t_org_dispatch d "
+        "LEFT JOIN grape_t_org_dispatch_aggregate a "
+        "  ON a.dispatch_id=d.id AND a.terminal_status=d.status "
+        f"WHERE d.status IN ({placeholders}) "
+        "AND (a.id IS NULL OR a.seq=0 "
+        "     OR (a.comment_posted=0 AND a.error LIKE 'comment:%')) "
+        "LIMIT ?",
+        (*DISPATCH_TERMINAL, max(1, int(limit))),
+    )
+    return [str(r[0] or "") for r in c.fetchall()]
+
+
+def _claim_terminal_aggregate(dispatch_id: str, terminal_status: str) -> bool:
+    """抢占 (dispatch_id, terminal_status) 幂等键；唯一索引保证只成功一次。
+
+    已存在但 ``seq=0``（抢占后进程中断，事件尚未落库）时允许续做：事件本身
+    仍受 ``org_agg:<dispatch_id>:<status>`` 幂等键保护，评论受 comment_posted
+    flag 保护，因此重复进入不会产生第二条事件/评论。聚合评论发送失败
+    （``comment:`` 前缀 error）时同样允许续做，只补评论、事件撞幂等键去重。
+    """
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_org_dispatch_aggregate "
+                "(id, dispatch_id, terminal_status, status) VALUES (?,?,?,'pending')",
+                (uuid.uuid4().hex, str(dispatch_id), str(terminal_status)),
+            )
+            claimed = c.rowcount == 1
+            if not claimed:
+                row = c.execute(
+                    "SELECT seq, comment_posted, error FROM grape_t_org_dispatch_aggregate "
+                    "WHERE dispatch_id=? AND terminal_status=?",
+                    (str(dispatch_id), str(terminal_status)),
+                ).fetchone()
+                claimed = bool(row) and (
+                    int(row[0] or 0) <= 0
+                    or (int(row[1] or 0) == 0
+                        and str(row[2] or "").startswith("comment:"))
+                )
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            log.warning(f"org-dispatch: claim aggregate failed dispatch={dispatch_id} "
+                        f"status={terminal_status}: {exc}")
+            return False
+    return claimed
+
+
+def _update_aggregate_record(dispatch_id: str, terminal_status: str, **fields) -> None:
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    values = list(fields.values()) + [str(dispatch_id), str(terminal_status)]
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                f"UPDATE grape_t_org_dispatch_aggregate SET {cols}, updated_at=datetime('now') "
+                "WHERE dispatch_id=? AND terminal_status=?",
+                tuple(values),
+            )
+            db.commit()
+    except Exception as exc:
+        log.warning(f"org-dispatch: update aggregate record failed dispatch={dispatch_id}: {exc}")
 
 
 async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
@@ -586,8 +839,10 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
     requested_scene = _requested_target_scene(dispatch, repo_key)
     import asyncio
     resolved = await asyncio.to_thread(
-        _resolve_target_scene_detail, repo_key, requested_scene, user=actor_user)
+        _resolve_target_scene_detail, repo_key, requested_scene,
+        user=actor_user, skip_terminal_sre=True)
     scene_id = str(resolved.get("scene_id") or "")
+    sre_skipped = _scene_ends_with_sre(repo_key, scene_id)
     if not scene_id:
         _warnings = [str(w) for w in (resolved.get("warnings") or []) if str(w).strip()]
         _detail = "；".join(_warnings[:3])
@@ -599,7 +854,6 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
         f"org-dispatch: target scene resolved dispatch={dispatch.get('id')} "
         f"repo={repo_key} requested={requested_scene or '-'} scene={scene_id} "
         f"source={resolved.get('source') or '-'}")
-
     token = _repo_bot_token(repo_key)
     if not token:
         return _mark_target_failed(target["id"], "BOT_TOKEN_MISSING: 目标仓库 Bot Token 未配置")
@@ -611,18 +865,24 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
     child_description = (description or "")
     if scope_md:
         child_description = child_description.rstrip() + "\n" + scope_md
+    _child_desc = _child_description(
+        dispatch["org_repo_key"], native_issue_number(dispatch["org_issue_number"]),
+        org_title or title, child_description, context,
+        org_id=context_org_id,
+        dispatch_id=str(dispatch.get("id") or ""))
+    if sre_skipped:
+        _child_desc = _child_desc.rstrip() + (
+            "\n\n> 组织下派策略：本子任务的末尾 SRE/部署节点已默认跳过；"
+            "部署由组织级后续流程负责，目标仓库不需要也不应自行部署。")
     body = {
         "repo_key": repo_key,
         "title": child_title,
-        "description": _child_description(
-            dispatch["org_repo_key"], native_issue_number(dispatch["org_issue_number"]),
-            org_title or title, child_description, context,
-            org_id=context_org_id,
-            dispatch_id=str(dispatch.get("id") or "")),
+        "description": _child_desc,
         "assignee": "",
         "scene_id": scene_id,
         "is_subtask_mode": 0,
         "org_context_snapshot_id": str(snapshot_id or ""),
+        "skip_terminal_sre": bool(sre_skipped),
     }
     _, owner, _ = parse_repo_key(repo_key)
     internal_user = {
@@ -664,14 +924,31 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
     if not is_actionable_issue_number(issue_number):
         return _mark_target_failed(target["id"], "CREATE_FAILED: 建单结果缺少 issue_number")
 
+    if sre_skipped:
+        try:
+            runtime_public.set_issue_skip_terminal_sre(repo_key, issue_number, True)
+        except Exception as exc:
+            # 标记写不进去时不能继续把 target 记为 sre_skipped，否则父侧会误判
+            # 成功而子单仍可能派发 SRE。降级为普通待审，等待人工处理。
+            log.warning(f"org-dispatch: set child skip_terminal_sre failed repo={repo_key} "
+                        f"issue=#{issue_number}: {exc}")
+            try:
+                if task_id:
+                    runtime_public.cancel_issue_core(task_id, user_id=None)
+            except Exception as cancel_exc:
+                log.warning(f"org-dispatch: cancel child after skip flag failure failed "
+                            f"repo={repo_key} issue=#{issue_number}: {cancel_exc}")
+            return _mark_target_failed(
+                target["id"], f"SKIP_SRE_MARK_FAILED: {exc}"[:500])
+
     with db_lock:
         c = db.cursor()
         c.execute(
             "UPDATE grape_t_org_dispatch_target SET scene_id=?, child_issue_number=?, child_task_id=?, "
-            "status='running', error='', started_at=datetime('now'), finished_at=NULL, "
-            "updated_at=datetime('now') "
+            "status='running', error='', sre_skipped=?, "
+            "started_at=datetime('now'), finished_at=NULL, updated_at=datetime('now') "
             "WHERE id=? AND status IN ('pending','creating','running')",
-            (scene_id, issue_number, task_id, target["id"]),
+            (scene_id, issue_number, task_id, 1 if sre_skipped else 0, target["id"]),
         )
         db.commit()
         row = _get_target_row(c, str(dispatch["id"] or ""), repo_key)
@@ -707,17 +984,35 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
 
 
 def _mark_target_failed(target_id: str, error: str) -> dict:
+    """把在途 target 置 failed；绝不覆盖已 cancelled/completed 的终态。
+
+    条件 UPDATE + revision bump：创建/取消并发时不会把用户刚取消的 target
+    又写回 failed；同时推进 revision 让该次失败产生一条新的终态评论。
+    """
+    dispatch_id = ""
+    changed = False
     with db_lock:
         c = db.cursor()
         c.execute(
             "UPDATE grape_t_org_dispatch_target SET status='failed', error=?, "
-            "finished_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
+            "revision=revision+1, finished_at=datetime('now'), "
+            "updated_at=datetime('now') "
+            "WHERE id=? AND status IN ('pending','creating','running')",
             (error, target_id),
         )
+        changed = int(c.rowcount or 0) > 0
+        row = c.execute(
+            f"SELECT {_TARGET_COLUMNS} FROM grape_t_org_dispatch_target WHERE id=?",
+            (target_id,),
+        ).fetchone()
+        data = _row_dict(c, row) if row else {}
+        dispatch_id = str(data.get("dispatch_id") or "")
+        if changed and dispatch_id:
+            _bump_revision(c, dispatch_id)
         db.commit()
-        c.execute(f"SELECT {_TARGET_COLUMNS} FROM grape_t_org_dispatch_target WHERE id=?", (target_id,))
-        row = c.fetchone()
-        return _row_dict(c, row)
+    if changed and dispatch_id:
+        _enqueue_terminal_comments(dispatch_id)
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -854,6 +1149,29 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
     target_scenes = _normalize_target_scenes(target_scenes, targets)
     scene_reasons = _normalize_scene_reasons(scene_reasons, targets)
 
+    # 一个组织需求同一时刻只允许一个 active 批次：否则第一个批次完成/取消就会
+    # 改写父 Issue 状态，而另一个批次还在跑（跨批次收口没有全局 reducer）。
+    # 同目标集合的重复请求仍走下面的幂等复用/409 口径。
+    with db_lock:
+        c = db.cursor()
+        _active_rows = c.execute(
+            "SELECT plan_json FROM grape_t_org_dispatch "
+            "WHERE org_id=? AND org_issue_number=? "
+            "AND status IN ('dispatching','running')",
+            (str(org_id), native_issue_number(org_issue_number)),
+        ).fetchall()
+    for (_plan_json,) in _active_rows:
+        try:
+            _active_targets = set(json.loads(_plan_json or "{}").get("targets") or [])
+        except Exception:
+            _active_targets = set()
+        if _active_targets != set(targets):
+            raise _error(
+                409, "ORG_DISPATCH_IN_PROGRESS",
+                "Another dispatch for this organization issue is still running; "
+                "finish or cancel it before creating a different target set",
+            )
+
     actor_id = str((user or {}).get("id") or "")
     operator_name = str((user or {}).get("username") or "")
     org_title = (org_issue.get("title") or "").strip()
@@ -976,6 +1294,7 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
                 pass
 
     _aggregate_dispatch(dispatch_id, actor_id=actor_id)
+    _enqueue_terminal_comments(dispatch_id)
     from src.kernel import org_metrics
     org_metrics.observe_dispatch("created", "dispatching")
     return get_dispatch_detail(org_id, dispatch_id), 201
@@ -986,7 +1305,17 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
 # ---------------------------------------------------------------------------
 
 def _aggregate_dispatch(dispatch_id: str, *, actor_id: str = "") -> str:
-    """按 target 状态汇总 dispatch；已 cancelled 不再覆盖。"""
+    """按 target 状态汇总 dispatch。
+
+    关键收口语义（Issue #2251 复审）：
+    - **仍有 target 在途时，dispatch 不得进入终态**。早先「有 failed 即
+      partial_failed」会把批次提前钉死：终态触发一次聚合后，recheck 窗口耗尽/
+      target 晚到完成都不会再有新的聚合键，父 Issue 永远不收敛。
+    - 因此汇总顺序固定为「in-flight → running」，只有全部 target 终态才计算
+      completed / needs_review / partial_failed / failed / cancelled。
+    - 状态更新带 ``WHERE status=旧值`` 的条件，避免跨进程 sweeper 与人工
+      cancel/retry 互相覆盖。
+    """
     with db_lock:
         c = db.cursor()
         dispatch = _get_dispatch_row(c, dispatch_id)
@@ -999,37 +1328,54 @@ def _aggregate_dispatch(dispatch_id: str, *, actor_id: str = "") -> str:
         statuses = [t["status"] for t in targets]
         if not statuses:
             new_status = current
+        elif any(s in TARGET_IN_FLIGHT for s in statuses):
+            # 只要还有在途目标，批次就不是终态；failed_count 由 target 行展示。
+            new_status = "running"
         elif all(s == "failed" for s in statuses):
             new_status = "failed"
         elif any(s == "failed" for s in statuses):
-            # 有失败即 partial_failed（不因其他目标仍在 running 而回退为 running）
             new_status = "partial_failed"
-        elif any(s in TARGET_IN_FLIGHT for s in statuses):
-            new_status = "running"
         elif all(s == "cancelled" for s in statuses):
             new_status = "cancelled"
         elif any(s == "cancelled" for s in statuses):
-            # 部分取消（其余为 completed 等终态）：不宣称整批已取消，否则与仍在
-            # 运行/已完成的目标漂移，且 sweeper 不再收敛
+            # 部分取消（其余为 completed 等终态）：不宣称整批已取消。
             new_status = "partial_failed"
         elif all(s == "completed" for s in statuses):
             new_status = "completed"
         elif any(s == "needs_review" for s in statuses):
-            # Issue #2251：待人工审核是终态，不再等超时；有 failed 已在前序分支兜住
             new_status = "needs_review"
         else:
             # 未知 target 状态不得静默判完成（否则会提前触发终态聚合收口）：
-            # 归 needs_review 交人工确认并告警，等状态机收敛后再汇总。
+            # 归 needs_review 交人工确认并告警，同时把 target 行也归一成终态，
+            # 避免 dispatch 已 needs_review、target 却永远停在未知值导致 sweep 不再扫到。
             log.warning(f"org-dispatch: unknown target statuses dispatch={dispatch_id} "
                         f"statuses={statuses} → needs_review")
+            _norm = [t for t in targets if t["status"] not in TARGET_TERMINAL
+                     and t["status"] not in TARGET_IN_FLIGHT]
+            for _t in _norm:
+                c.execute(
+                    "UPDATE grape_t_org_dispatch_target SET status='needs_review', "
+                    "error=?, revision=revision+1, "
+                    "finished_at=COALESCE(finished_at, datetime('now')), "
+                    "updated_at=datetime('now') WHERE id=? AND status=?",
+                    (f"unknown target status: {_t['status']}"[:500],
+                     str(_t["id"]), str(_t["status"])),
+                )
+            if _norm:
+                _bump_revision(c, dispatch_id)
             new_status = "needs_review"
 
         if new_status != current:
             c.execute(
-                "UPDATE grape_t_org_dispatch SET status=?, updated_at=datetime('now') WHERE id=?",
-                (new_status, dispatch_id),
+                "UPDATE grape_t_org_dispatch SET status=?, updated_at=datetime('now') "
+                "WHERE id=? AND status=?",
+                (new_status, dispatch_id, current),
             )
+            changed = c.rowcount > 0
             db.commit()
+            if not changed:
+                fresh = _get_dispatch_row(c, dispatch_id)
+                return str((fresh or {}).get("status") or current)
 
     if new_status != current and new_status in ("completed", "partial_failed", "failed"):
         event = "dispatch_completed" if new_status == "completed" else "dispatch_partial_failed"
@@ -1095,11 +1441,15 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
     - ``task_terminal``：最新 agent_tasks 终态 → completed/failed/cancelled，
       未达任务终态但子 Issue pending_review → needs_review。
     """
+    changed_terminal = False
     with db_lock:
         c = db.cursor()
         targets = _get_target_rows(c, dispatch_id)
         for t in targets:
-            if t["status"] not in TARGET_IN_FLIGHT:
+            # needs_review 是终态，但人工确认完成后子 Issue 会转 completed；
+            # 必须允许这个受控的 terminal→terminal 前进，否则父需求永远停在
+            # pending_review/needs_review（真实流水线人审后的常见路径）。
+            if t["status"] not in TARGET_IN_FLIGHT and t["status"] != "needs_review":
                 continue
             if not native_issue_number(t["child_issue_number"]):
                 continue
@@ -1118,7 +1468,8 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
 
             terminal, error = _terminal_status_for(
                 done_when, issue_status=issue_status, stage=stage,
-                task_status=task_status, merged=merged)
+                task_status=task_status, merged=merged,
+                sre_skipped=bool(int(t.get("sre_skipped") or 0)))
             if not terminal:
                 # A2A 失败会把子 Issue 卡在 processing/issue（没有下游 task），
                 # 只靠 issue 状态永远等不到终态。最新事件失败且没有在途重试时，
@@ -1141,22 +1492,37 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
                         (pr_number, t["id"]),
                     )
                 continue
+            if terminal == str(t["status"] or ""):
+                continue
+            # needs_review 只能由「人审通过」或「子 Issue 被取消」向前推进；
+            # 任务被冻结/自然 cancelled/failed 不能替代人审结论，否则人工闸门会被
+            # 后台任务状态静默改写。
+            if str(t["status"] or "") == "needs_review":
+                if terminal == "cancelled" and issue_status != "cancelled":
+                    continue
+                if terminal not in ("completed", "cancelled"):
+                    continue
             c.execute(
                 "UPDATE grape_t_org_dispatch_target SET status=?, error=?, pr_number=?, "
+                "revision=revision+1, "
                 "finished_at=COALESCE(finished_at, datetime('now')), "
                 "updated_at=datetime('now') "
-                "WHERE id=? AND status IN ('pending','creating','running')",
-                (terminal, error, pr_number, t["id"]),
+                "WHERE id=? AND status=?",
+                (terminal, error, pr_number, t["id"], str(t["status"] or "")),
             )
+            if int(c.rowcount or 0) > 0:
+                changed_terminal = True
+        if changed_terminal:
+            _bump_revision(c, dispatch_id)
         db.commit()
+    if changed_terminal:
+        _enqueue_terminal_comments(dispatch_id)
 
 
 def _timeout_targets(dispatch_id: str) -> None:
-    cutoff = (
-        datetime.now(timezone.utc) - timedelta(seconds=TARGET_TIMEOUT_SECONDS)
-    ).strftime("%Y-%m-%d %H:%M:%S")
     with db_lock:
         c = db.cursor()
+        cutoff = _shift_db_time(_db_now(c), seconds=TARGET_TIMEOUT_SECONDS)
         # pending 目标无 started_at（建单中途进程重启会永久停留），以其 created_at 起算
         # 超时；creating/running 仍以 started_at 起算。COALESCE 统一两类基准。
         #
@@ -1166,142 +1532,172 @@ def _timeout_targets(dispatch_id: str) -> None:
         c.execute(
             "UPDATE grape_t_org_dispatch_target SET status='needs_review', "
             "error='timeout: 等待合入超时，待人工确认', finished_at=datetime('now'), "
-            "updated_at=datetime('now') "
+            "revision=revision+1, updated_at=datetime('now') "
             "WHERE dispatch_id=? AND status IN ('pending','creating','running') "
             "AND COALESCE(NULLIF(done_when,''),'issue_done')='pr_merged' "
             "AND COALESCE(started_at, created_at) <= ?",
             (dispatch_id, cutoff),
         )
+        timed_out = int(c.rowcount or 0)
         c.execute(
             "UPDATE grape_t_org_dispatch_target SET status='failed', "
             "error='timeout: 超过单目标最长执行时间', finished_at=datetime('now'), "
-            "updated_at=datetime('now') "
+            "revision=revision+1, updated_at=datetime('now') "
             "WHERE dispatch_id=? AND status IN ('pending','creating','running') "
             "AND COALESCE(NULLIF(done_when,''),'issue_done')<>'pr_merged' "
             "AND COALESCE(started_at, created_at) <= ?",
             (dispatch_id, cutoff),
         )
+        timed_out += int(c.rowcount or 0)
+        if timed_out:
+            _bump_revision(c, dispatch_id)
         db.commit()
+    if timed_out:
+        _enqueue_terminal_comments(dispatch_id)
 
 
-def _terminal_dispatches_pending_aggregate(c, limit: int = 200) -> list[int]:
-    """终态批次中尚未完成聚合触发的 dispatch id（幂等键 dispatch_id+terminal_status）。
+def _terminal_dispatches_pending_closure(c, limit: int = 200) -> list[tuple[str, int]]:
+    """终态批次中尚未完成当前 revision 收口的 (dispatch_id, revision)。
 
-    除「从未抢占」外，也纳入「已抢占但事件 seq 仍为 0」的台账行：进程若在
-    收口/触发之间中断，下一次 sweep 可续做；重复执行仍由事件幂等键与评论
-    flag 去重。聚合评论实际发送失败（``comment:`` 前缀 error）的行也纳入补发，
-    避免组织 Issue 状态已归一但永久缺聚合评论。
+    幂等键是 ``(dispatch_id, revision)``，不是 terminal_status：retry / 晚到结果
+    会 bump revision，允许重新收口并刷新评论。
     """
     placeholders = ",".join("?" * len(DISPATCH_TERMINAL))
     c.execute(
-        "SELECT d.id FROM grape_t_org_dispatch d "
-        "LEFT JOIN grape_t_org_dispatch_aggregate a "
-        "  ON a.dispatch_id=d.id AND a.terminal_status=d.status "
+        "SELECT d.id, COALESCE(d.revision,1) FROM grape_t_org_dispatch d "
+        "LEFT JOIN grape_t_org_dispatch_closure cl "
+        "  ON cl.dispatch_id=d.id AND cl.revision=COALESCE(d.revision,1) "
         f"WHERE d.status IN ({placeholders}) "
-        "AND (a.id IS NULL OR a.seq=0 "
-        "     OR (a.comment_posted=0 AND a.error LIKE 'comment:%')) "
-        "LIMIT ?",
+        "AND (cl.id IS NULL OR cl.status IN ('pending','claimed') "
+        "     OR (cl.comment_posted=0 AND cl.error LIKE 'comment:%')) "
+        "ORDER BY d.updated_at, d.id LIMIT ?",
         (*DISPATCH_TERMINAL, max(1, int(limit))),
     )
-    return [str(r[0] or "") for r in c.fetchall()]
+    return [(str(r[0] or ""), int(r[1] or 1)) for r in c.fetchall()]
 
 
-def _claim_terminal_aggregate(dispatch_id: str, terminal_status: str) -> bool:
-    """抢占 (dispatch_id, terminal_status) 幂等键；唯一索引保证只成功一次。
-
-    已存在但 ``seq=0``（抢占后进程中断，事件尚未落库）时允许续做：事件本身
-    仍受 ``org_agg:<dispatch_id>:<status>`` 幂等键保护，评论受 comment_posted
-    flag 保护，因此重复进入不会产生第二条事件/评论。聚合评论发送失败
-    （``comment:`` 前缀 error）时同样允许续做，只补评论、事件撞幂等键去重。
-    """
+def _claim_terminal_closure(dispatch_id: str, revision: int, terminal_status: str) -> bool:
+    """原子抢占 ``(dispatch_id, revision)`` 收口权；跨进程/重复 sweep 只成功一次。"""
     with db_lock:
         c = db.cursor()
         try:
             c.execute(
-                "INSERT OR IGNORE INTO grape_t_org_dispatch_aggregate "
-                "(id, dispatch_id, terminal_status, status) VALUES (?,?,?,'pending')",
-                (uuid.uuid4().hex, str(dispatch_id), str(terminal_status)),
+                "INSERT OR IGNORE INTO grape_t_org_dispatch_closure "
+                "(id, dispatch_id, revision, terminal_status, status) "
+                "VALUES (?,?,?,?,'pending')",
+                (uuid.uuid4().hex, str(dispatch_id), int(revision), str(terminal_status)),
             )
-            claimed = c.rowcount == 1
+            claimed = int(c.rowcount or 0) == 1
             if not claimed:
-                row = c.execute(
-                    "SELECT seq, comment_posted, error FROM grape_t_org_dispatch_aggregate "
-                    "WHERE dispatch_id=? AND terminal_status=?",
-                    (str(dispatch_id), str(terminal_status)),
-                ).fetchone()
-                claimed = bool(row) and (
-                    int(row[0] or 0) <= 0
-                    or (int(row[1] or 0) == 0
-                        and str(row[2] or "").startswith("comment:"))
+                # 只允许续做「进程中断留下的 pending」和「评论失败可补发」；
+                # finalized/skipped 的同一 revision 不再重复收口。
+                stale_before = _shift_db_time(_db_now(c), minutes=5)
+                c.execute(
+                    "UPDATE grape_t_org_dispatch_closure SET status='claimed', "
+                    "updated_at=datetime('now') "
+                    "WHERE dispatch_id=? AND revision=? AND "
+                    "(status='pending' "
+                    " OR (status='claimed' AND updated_at<=?) "
+                    " OR (comment_posted=0 AND error LIKE 'comment:%'))",
+                    (str(dispatch_id), int(revision), stale_before),
                 )
+                claimed = int(c.rowcount or 0) == 1
             db.commit()
         except Exception as exc:
             db.rollback()
-            log.warning(f"org-dispatch: claim aggregate failed dispatch={dispatch_id} "
-                        f"status={terminal_status}: {exc}")
+            log.warning(f"org-dispatch: claim closure failed dispatch={dispatch_id} "
+                        f"revision={revision}: {exc}")
             return False
     return claimed
 
 
-def _update_aggregate_record(dispatch_id: str, terminal_status: str, **fields) -> None:
+def _update_closure_record(dispatch_id: str, revision: int, **fields) -> None:
     if not fields:
         return
     cols = ", ".join(f"{k}=?" for k in fields)
-    values = list(fields.values()) + [str(dispatch_id), str(terminal_status)]
+    values = list(fields.values()) + [str(dispatch_id), int(revision)]
     try:
         with db_lock:
             c = db.cursor()
             c.execute(
-                f"UPDATE grape_t_org_dispatch_aggregate SET {cols}, updated_at=datetime('now') "
-                "WHERE dispatch_id=? AND terminal_status=?",
+                f"UPDATE grape_t_org_dispatch_closure SET {cols}, "
+                "updated_at=datetime('now') WHERE dispatch_id=? AND revision=?",
                 tuple(values),
             )
             db.commit()
     except Exception as exc:
-        log.warning(f"org-dispatch: update aggregate record failed dispatch={dispatch_id}: {exc}")
+        log.warning(f"org-dispatch: update closure failed dispatch={dispatch_id} "
+                    f"revision={revision}: {exc}")
 
 
 def _maybe_trigger_terminal_aggregate(dispatch_id: str, status: str) -> None:
-    """Issue #2251：批次进入终态时幂等触发一次组织聚合收口。
+    """批次进入终态时按 ``(dispatch_id, revision)`` 幂等收口。
 
-    1. 抢占幂等键 ``(dispatch_id, terminal_status)``，重复 sweep/多实例只成功一次；
-    2. 服务端确定性收口（组织 Issue 评论 + 状态归一，未全终态时 no-op）；
-    3. 持久化一条 ``aggregate_recheck`` 的 queued a2a_event，由巡检 reconcile 派发
-       org_aggregate 复核（进程重启不丢，失败走既有退避重排）。
+    三道保护：
+    1. **必须全部 target 终态**才允许收口/触发；有在途 target 时直接返回；
+    2. 先写 closure 台账（原子抢占），再服务端确定性收口，最后持久化 org_aggregate
+       重排事件；进程中断后下一轮 sweep 可续做；
+    3. 评论/事件失败不回滚状态；同一 revision 的 finalized 记录不会重复触发。
     """
     if status not in DISPATCH_TERMINAL:
-        return
-    from src.kernel import org_metrics
-    org_metrics.observe_dispatch("terminal", status)
-    if not _claim_terminal_aggregate(dispatch_id, status):
         return
     with db_lock:
         c = db.cursor()
         dispatch = _get_dispatch_row(c, dispatch_id)
-        targets = _get_target_rows(c, dispatch_id)
+        targets = _get_target_rows(c, dispatch_id) if dispatch else []
     if not dispatch:
         return
-    record = {"status": "finalized", "error": ""}
+    if any(str(t.get("status") or "") not in TARGET_TERMINAL for t in targets):
+        # 终态保护：即使调用方拿着一个旧 status 进来，也不得提前收口。
+        return
+    revision = int(dispatch.get("revision") or 1)
+    from src.kernel import org_metrics
+    org_metrics.observe_dispatch("terminal", status)
+    if not _claim_terminal_closure(dispatch_id, revision, status):
+        return
+    record = {"status": "pending", "error": ""}
     try:
-        finalized = runtime_public.finalize_org_issue_aggregation(
-            dispatch, targets, status)
+        finalized = runtime_public.finalize_org_issue_aggregation(dispatch, targets, status)
         record["comment_posted"] = 1 if finalized.get("comment_posted") else 0
         record["issue_status"] = str(finalized.get("issue_status") or "")
-        record["status"] = str(finalized.get("action") or "finalized")
+        action = str(finalized.get("action") or "finalized")
+        record["status"] = action
         # 评论发送失败时记录可重试标记（下一轮 sweep 补发），避免永久缺聚合评论。
         record["error"] = str(finalized.get("comment_error") or "")[:500]
+        if action == "pending":
+            # target 在收口临界区里又回到在途（极端 race）：保留 pending 让下一轮
+            # 重新收口，不触发聚合事件。
+            _update_closure_record(dispatch_id, revision, **record)
+            return
+        if action == "skipped":
+            record["status"] = "skipped"
+            _update_closure_record(dispatch_id, revision, **record)
+            return
     except Exception as exc:
         log.warning(f"org-dispatch: finalize org issue failed dispatch={dispatch_id}: {exc}")
+        record["status"] = "pending"
         record["error"] = str(exc)[:500]
+        _update_closure_record(dispatch_id, revision, **record)
+        return
     try:
         triggered = runtime_public.trigger_org_aggregate(dispatch, targets, status)
-        if triggered.get("seq"):
-            record["seq"] = int(triggered["seq"])
+        seq = int(triggered.get("seq") or 0)
+        if seq:
+            record["seq"] = seq
+        elif str(triggered.get("status") or "") == "skipped":
+            # 没有可派发的聚合节点/组织 Issue：不再每 60s 重试一个永远不会成功的触发。
+            record["status"] = "skipped"
+        else:
+            # 事件未落库（seq=0）→ 保留 pending，下一轮 sweep 续做。
+            record["status"] = "pending"
+            record["error"] = record.get("error") or "aggregate_event_not_persisted"
     except Exception as exc:
         log.warning(f"org-dispatch: trigger aggregate failed dispatch={dispatch_id}: {exc}")
+        record["status"] = "pending"
         record["error"] = (record.get("error") or "") or str(exc)[:500]
-    _update_aggregate_record(dispatch_id, status, **record)
-    _record_dispatch_decision(dispatch, targets, status, record)
+    _update_closure_record(dispatch_id, revision, **record)
+    if record["status"] == "finalized":
+        _record_dispatch_decision(dispatch, targets, status, record)
 
 
 def _target_task_digests(target: dict) -> list[tuple[dict, dict]]:
@@ -1590,18 +1986,19 @@ def sweep_once() -> int:
     """推进所有非终态下派批次；返回处理的 dispatch 数（供测试/运维手动触发）。"""
     with db_lock:
         c = db.cursor()
-        # 非终态批次 + 仍有在途目标的批次（partial_failed 后其他目标仍需继续汇总）
+        # 非终态批次 + 仍有在途目标的批次。现在 partial_failed 只在全部 target
+        # 终态后才出现，因此这里不会再出现「已终态但仍在跑」的批次。
         c.execute(
             "SELECT id FROM grape_t_org_dispatch WHERE status IN ('dispatching','running','aggregating') "
             "UNION "
             "SELECT DISTINCT dispatch_id FROM grape_t_org_dispatch_target "
-            "WHERE status IN ('pending','creating','running') "
+            "WHERE status IN ('pending','creating','running','needs_review') "
             "LIMIT ?",
             (SWEEP_BATCH_LIMIT,),
         )
         dispatch_ids = [str(r[0] or "") for r in c.fetchall()]
-        # Issue #2251：已进入终态但尚未触发聚合收口的批次
-        pending_aggregate = _terminal_dispatches_pending_aggregate(c, SWEEP_BATCH_LIMIT)
+        # 已进入终态但当前 revision 尚未收口 / 收口中断的批次
+        pending_closure = _terminal_dispatches_pending_closure(c, SWEEP_BATCH_LIMIT)
     from src.kernel import org_metrics
     org_metrics.set_dispatch_inflight(len(dispatch_ids))
     for dispatch_id in dispatch_ids:
@@ -1609,10 +2006,11 @@ def sweep_once() -> int:
             _refresh_targets_from_issues(dispatch_id)
             _timeout_targets(dispatch_id)
             status = _aggregate_dispatch(dispatch_id)
+            _enqueue_terminal_comments(dispatch_id)
             _maybe_trigger_terminal_aggregate(dispatch_id, status)
         except Exception as exc:
             log.warning(f"org-dispatch sweep failed dispatch={dispatch_id}: {exc}")
-    for dispatch_id in pending_aggregate:
+    for dispatch_id, _revision in pending_closure:
         try:
             with db_lock:
                 c = db.cursor()
@@ -1622,7 +2020,7 @@ def sweep_once() -> int:
             _maybe_trigger_terminal_aggregate(dispatch_id, row["status"])
         except Exception as exc:
             log.warning(f"org-dispatch aggregate trigger failed dispatch={dispatch_id}: {exc}")
-    return len(set(dispatch_ids) | set(pending_aggregate))
+    return len(set(dispatch_ids) | {str(x[0]) for x in pending_closure})
 
 
 async def org_dispatch_sweep_loop() -> None:
@@ -1651,10 +2049,143 @@ async def org_dispatch_sweep_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 子任务终态评论 worker（outbox）
+# ---------------------------------------------------------------------------
+
+COMMENT_OUTBOX_MAX_ATTEMPTS = _env_int("ORG_DISPATCH_COMMENT_MAX_ATTEMPTS", 6)
+COMMENT_OUTBOX_INTERVAL_SECONDS = _env_int("ORG_DISPATCH_COMMENT_INTERVAL", 5)
+
+
+def _comment_retry_at(attempts: int) -> str:
+    delay = min(600, 30 * (2 ** max(0, int(attempts) - 1)))
+    return (datetime.now(timezone.utc) + timedelta(seconds=delay)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+
+
+def _mark_outbox(row: dict, status: str, *, error: str = "",
+                 external_comment_id: str = "") -> None:
+    attempts = int(row.get("attempts") or 0)
+    next_at = _comment_retry_at(attempts) if status == "failed" else None
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE grape_t_org_dispatch_comment_outbox SET status=?, attempts=?, "
+            "next_at=?, external_comment_id=COALESCE(NULLIF(?, ''), external_comment_id), "
+            "last_error=?, updated_at=datetime('now') WHERE id=?",
+            (status, attempts, next_at, external_comment_id, str(error or "")[:1000],
+             str(row.get("id") or "")),
+        )
+        db.commit()
+
+
+def drain_comment_outbox(limit: int = 20) -> int:
+    """发送 pending/失败到点的目标终态评论；返回本轮发送成功数。
+
+    评论是组织 Issue 上的通知投影，不是收口判据：没有 token / 平台失败只重试
+    或进 dead-letter，绝不影响 dispatch/target/组织 Issue 状态。
+    """
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    # next_at 是应用写入的 UTC，用 now(UTC) 比较；updated_at 由 DB 的
+    # datetime('now') 写入（MySQL 为服务器本地时区），stuck 判断必须用 DB 时间。
+    stuck_before = ""
+    claimed: list[dict] = []
+    with db_lock:
+        c = db.cursor()
+        stuck_before = _shift_db_time(_db_now(c), minutes=15)
+        c.execute(
+            "SELECT id, dispatch_id, target_id, kind, revision, target_status, "
+            "org_repo_key, org_issue_number, repo_key, child_issue_number, pr_number, "
+            "error, status, attempts, next_at, external_comment_id, last_error "
+            "FROM grape_t_org_dispatch_comment_outbox "
+            "WHERE status='pending' "
+            "OR (status='failed' AND (next_at IS NULL OR next_at<=?)) "
+            "OR (status='sending' AND updated_at<=?) "
+            "ORDER BY created_at, id LIMIT ?",
+            (now, stuck_before, max(1, int(limit))),
+        )
+        _cols = [d[0] for d in (c.description or [])]
+        for r in (c.fetchall() or []):
+            row = dict(zip(_cols, r))
+            c.execute(
+                "UPDATE grape_t_org_dispatch_comment_outbox "
+                "SET status='sending', attempts=attempts+1, updated_at=datetime('now') "
+                "WHERE id=? AND status IN ('pending','failed','sending')",
+                (str(row["id"]),),
+            )
+            if int(c.rowcount or 0) == 1:
+                row["attempts"] = int(row.get("attempts") or 0) + 1
+                claimed.append(row)
+        db.commit()
+    sent = 0
+    for row in claimed:
+        org_repo_key = str(row.get("org_repo_key") or "")
+        org_issue = native_issue_number(row.get("org_issue_number") or "")
+        if not org_repo_key or not org_issue:
+            _mark_outbox(row, "dead", error="invalid org repo/issue")
+            continue
+        try:
+            from src.domains.mgmt.user.db import get_repo_bot_token
+
+            token = get_repo_bot_token(org_repo_key) or ""
+        except Exception as exc:
+            token = ""
+            log.warning(f"org-dispatch comment: load token failed repo={org_repo_key}: {exc}")
+        if not token:
+            _mark_outbox(row, "failed", error="NO_BOT_TOKEN")
+            continue
+        try:
+            from src.domains.runtime.public import VcsApiClient
+
+            provider, owner, name = parse_repo_key(org_repo_key)
+            body = _target_comment_body(row)
+            resp = VcsApiClient(provider, token, owner, name).post_issue_comment(
+                org_issue, body)
+            if isinstance(resp, dict) and resp.get("error"):
+                raise RuntimeError(str(resp.get("error")))
+            ext_id = ""
+            if isinstance(resp, dict):
+                ext_id = str(resp.get("id") or resp.get("note_id") or "")
+            _mark_outbox(row, "sent", external_comment_id=ext_id)
+            sent += 1
+        except Exception as exc:
+            log.warning(f"org-dispatch comment send failed dispatch={row.get('dispatch_id')} "
+                        f"target={row.get('target_id')}: {exc}")
+            attempts = int(row.get("attempts") or 0)
+            _mark_outbox(
+                row,
+                "dead" if attempts >= COMMENT_OUTBOX_MAX_ATTEMPTS else "failed",
+                error=str(exc),
+            )
+    return sent
+
+
+async def org_dispatch_comment_loop() -> None:
+    """Mgmt 进程内评论 outbox 循环（与 sweeper 解耦，低延迟重试）。"""
+    import asyncio
+
+    log.info(f"Org dispatch comment outbox started (interval={COMMENT_OUTBOX_INTERVAL_SECONDS}s)")
+    while True:
+        await asyncio.sleep(COMMENT_OUTBOX_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(drain_comment_outbox)
+        except Exception as exc:
+            log.warning(f"org-dispatch comment outbox error: {exc}")
+
+
+# ---------------------------------------------------------------------------
 # 取消 / 重试
 # ---------------------------------------------------------------------------
 
 def cancel_dispatch(org_id: str, dispatch_id: str, *, user: dict) -> dict:
+    """取消批次：可取消在途目标；已完成/待审目标视为 unresolved，绝不谎报整批取消。
+
+    与旧实现的关键差异：
+    - 不再用 dispatch.status 拦取消，而是看「是否仍有在途 target」——早先
+      partial_failed 终态 + 其他 target 仍在跑时无法取消；
+    - completed / needs_review 不计入可取消集合，直接 unresolved（防止把已交付
+      的子单从父需求里抹掉）；结果取决于真实 target 状态而不是 sweep 时序；
+    - 取消成功后立即按真实终态汇总/触发收口，并落 target 终态评论。
+    """
     with db_lock:
         c = db.cursor()
         dispatch = _get_dispatch_row(c, dispatch_id)
@@ -1663,14 +2194,22 @@ def cancel_dispatch(org_id: str, dispatch_id: str, *, user: dict) -> dict:
         if dispatch["status"] == "cancelled":
             return {"ok": True, "already_cancelled": True,
                     "dispatch_id": dispatch_id, "status": "cancelled"}
-        if dispatch["status"] not in DISPATCH_IN_FLIGHT:
-            raise _error(400, "INVALID_TARGET", "Dispatch cannot be cancelled in its current state")
         targets = _get_target_rows(c, dispatch_id)
+    in_flight = [t for t in targets if t["status"] in TARGET_IN_FLIGHT]
+    if not in_flight:
+        raise _error(400, "INVALID_TARGET", "Dispatch cannot be cancelled in its current state")
 
     cancelled = 0
     unresolved: list[str] = []
     for t in targets:
-        if t["status"] not in ("pending", "creating", "running"):
+        status = str(t.get("status") or "")
+        if status in ("completed", "needs_review"):
+            # 已有交付/待审结果：取消不能把它们变成 cancelled，也不谎报整批取消。
+            unresolved.append(t["repo_key"])
+            continue
+        if status == "cancelled":
+            continue
+        if status not in ("pending", "creating", "running"):
             continue
         has_child = bool(native_issue_number(t["child_issue_number"]))
         task_id = int(t["child_task_id"] or 0)
@@ -1691,8 +2230,7 @@ def cancel_dispatch(org_id: str, dispatch_id: str, *, user: dict) -> dict:
                 log.warning(f"org-dispatch: cancel child failed {t['repo_key']}: {exc}")
                 unresolved.append(t["repo_key"])
                 continue
-        elif t["status"] in ("creating", "running") and has_child:
-            # 在途子单却定位不到任务：无法确认已停止，按未取消处理，交 sweeper 收敛
+        elif status in ("creating", "running") and has_child:
             log.warning(f"org-dispatch: no task resolvable for in-flight target "
                         f"{t['repo_key']}#{t['child_issue_number']}")
             unresolved.append(t["repo_key"])
@@ -1701,19 +2239,26 @@ def cancel_dispatch(org_id: str, dispatch_id: str, *, user: dict) -> dict:
             c = db.cursor()
             c.execute(
                 "UPDATE grape_t_org_dispatch_target SET status='cancelled', "
-                "finished_at=datetime('now'), updated_at=datetime('now') "
+                "finished_at=datetime('now'), revision=revision+1, "
+                "updated_at=datetime('now') "
                 "WHERE id=? AND status IN ('pending','creating','running')",
                 (t["id"],),
             )
+            if int(c.rowcount or 0) > 0:
+                _bump_revision(c, dispatch_id)
             db.commit()
-
     actor_id = str((user or {}).get("id") or "")
+    _enqueue_terminal_comments(dispatch_id)
+    status = _aggregate_dispatch(dispatch_id, actor_id=actor_id)
 
     if unresolved:
-        # 仍有目标未能取消（子单已完成 / 取消失败 / 任务不可定位）：绝不置 cancelled，
-        # 否则接口谎报已取消、target 与 dispatch 长期漂移且 sweeper 不再收敛。
+        # 仍有目标未能取消（子单已完成/待审 / 取消失败 / 任务不可定位）：绝不置
+        # cancelled，否则接口谎报已取消、target 与 dispatch 长期漂移。
         _refresh_targets_from_issues(dispatch_id)
         status = _aggregate_dispatch(dispatch_id, actor_id=actor_id)
+        _enqueue_terminal_comments(dispatch_id)
+        if status in DISPATCH_TERMINAL:
+            _maybe_trigger_terminal_aggregate(dispatch_id, status)
         log.warning(f"org-dispatch: cancel #{dispatch_id} held, unresolved={unresolved}")
         return {
             "ok": False,
@@ -1723,22 +2268,17 @@ def cancel_dispatch(org_id: str, dispatch_id: str, *, user: dict) -> dict:
             "unresolved_targets": unresolved,
         }
 
-    with db_lock:
-        c = db.cursor()
-        c.execute(
-            "UPDATE grape_t_org_dispatch SET status='cancelled', updated_at=datetime('now') WHERE id=?",
-            (dispatch_id,),
-        )
-        db.commit()
     _audit("dispatch_cancelled", actor_id, {
         "org_id": str(org_id),
         "dispatch_id": str(dispatch_id),
         "cancelled_children": cancelled,
         "targets": [t["repo_key"] for t in targets],
     })
+    if status in DISPATCH_TERMINAL:
+        _maybe_trigger_terminal_aggregate(dispatch_id, status)
     from src.kernel import org_metrics
-    org_metrics.observe_dispatch("cancelled", "cancelled")
-    return {"ok": True, "dispatch_id": dispatch_id, "status": "cancelled",
+    org_metrics.observe_dispatch("cancelled", status or "cancelled")
+    return {"ok": True, "dispatch_id": dispatch_id, "status": status or "cancelled",
             "cancelled_children": cancelled}
 
 
@@ -1848,13 +2388,21 @@ def _claim_failed_target_for_retry(target_id: str, next_status: str) -> bool:
         raise ValueError(f"unsupported retry status: {next_status}")
     with db_lock:
         c = db.cursor()
+        row = c.execute(
+            "SELECT dispatch_id FROM grape_t_org_dispatch_target WHERE id=?",
+            (str(target_id),),
+        ).fetchone()
+        dispatch_id = str(row[0] or "") if row else ""
         c.execute(
             "UPDATE grape_t_org_dispatch_target SET status=?, error='', "
-            "started_at=datetime('now'), finished_at=NULL, updated_at=datetime('now') "
+            "revision=revision+1, started_at=datetime('now'), finished_at=NULL, "
+            "updated_at=datetime('now') "
             "WHERE id=? AND status='failed'",
             (next_status, str(target_id)),
         )
-        claimed = c.rowcount == 1
+        claimed = int(c.rowcount or 0) == 1
+        if claimed and dispatch_id:
+            _bump_revision(c, dispatch_id)
         db.commit()
         return claimed
 
@@ -1948,7 +2496,10 @@ async def retry_target(org_id: str, dispatch_id: str, repo_key: str, *, user: di
         )
 
     _aggregate_dispatch(dispatch_id, actor_id=actor_id)
+    _enqueue_terminal_comments(dispatch_id)
     detail = get_dispatch_detail(org_id, dispatch_id)
+    if detail.get("status") in DISPATCH_TERMINAL:
+        _maybe_trigger_terminal_aggregate(dispatch_id, str(detail.get("status") or ""))
     refreshed = next((t for t in detail["targets"] if t["repo_key"] == repo_key), None)
     _audit("target_retried", actor_id, {
         "org_id": str(org_id),

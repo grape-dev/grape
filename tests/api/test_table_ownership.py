@@ -126,6 +126,8 @@ def test_org_feature_tables_are_registered():
         "grape_t_org_dispatch",
         "grape_t_org_dispatch_target",
         "grape_t_org_dispatch_aggregate",
+        "grape_t_org_dispatch_closure",
+        "grape_t_org_dispatch_comment_outbox",
         "grape_t_org_context",
         "grape_t_org_context_snapshot",
         "grape_t_org_repo_map",

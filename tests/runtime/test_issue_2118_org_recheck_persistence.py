@@ -488,3 +488,18 @@ def test_patrol_ignores_failed_handoff_event():
                  status="failed", idempotency_key="l1-ignore-failed-2118")
 
     assert l1_event_exists(REPO, ISSUE_ID, "2000-01-01 00:00:00", "coding") is False
+
+
+def test_aggregate_dispatch_ref_keeps_uuid_string():
+    """D105/A12 后 dispatch.id 是 UUID：兜底收口引用不能 int() 成 0。"""
+    from src.domains.runtime.engine.service import _aggregate_dispatch_ref
+
+    dispatch_id = "9f1c0d2e4b5a46c7a8d90e1f2a3b4c5d"
+    seq = append_event(
+        repo_key=REPO, event_type="a2a_event", title="org aggregate recheck",
+        issue_id=ISSUE_ID, agent_type="qa",
+        payload={"dispatch_id": dispatch_id, "dispatch_revision": 3,
+                 "aggregate_recheck": True},
+        status="queued", idempotency_key="uuid-ref-2118",
+    )
+    assert _aggregate_dispatch_ref({"event_seq": seq}) == dispatch_id

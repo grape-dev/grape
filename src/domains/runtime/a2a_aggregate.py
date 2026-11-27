@@ -33,11 +33,12 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
     repo_key = str((dispatch or {}).get("org_repo_key") or "")
     issue_number = native_issue_number((dispatch or {}).get("org_issue_number") or "")
     dispatch_id = str((dispatch or {}).get("id") or "")
+    revision = int((dispatch or {}).get("revision") or 1)
     scene_id = str((dispatch or {}).get("scene_id") or "") or "default"
     if not repo_key or not is_actionable_issue_number(issue_number) or not dispatch_id:
         return {"status": "skipped", "seq": 0}
 
-    idem = f"org_agg:{dispatch_id}:{str(terminal_status or '')}"[:128]
+    idem = f"org_agg:{dispatch_id}:{revision}:{str(terminal_status or '')}"[:128]
     existing = find_event_by_idempotency_key(repo_key, idem)
     if existing:
         return {"status": "dedup", "seq": int(existing.get("seq") or 0)}
@@ -68,6 +69,7 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
         "aggregate_round": 1,
         "org_id": str((dispatch or {}).get("org_id") or ""),
         "dispatch_id": dispatch_id,
+        "dispatch_revision": revision,
         "terminal_status": str(terminal_status or ""),
         "ref_seq": 0,
         # 到点即可由巡检派发（sweeper 已确认批次终态）
@@ -93,7 +95,7 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
     try:
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
-            title=f"组织聚合重排：dispatch #{dispatch_id} 终态 {terminal_status}",
+            title=f"组织聚合重排：dispatch #{dispatch_id} v{revision} 终态 {terminal_status}",
             issue_id=f"#{issue_number}", source="a2a", agent_type=role,
             summary=f"A2A: → {role} (org aggregate recheck)",
             payload=payload, status="queued", scene_id=scene_id,

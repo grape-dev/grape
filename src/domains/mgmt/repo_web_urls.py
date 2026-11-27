@@ -43,6 +43,23 @@ def issue_url(repo_key: str, issue_number) -> str:
     return f"https://{host}/{owner}/{name}/{segment}/{ident}"
 
 
+def pr_url(repo_key: str, pr_number) -> str:
+    """PR/MR 浏览器地址（平台差异集中在此，不写死在收口/评论里）。"""
+    provider, owner, name = parse_repo_key(str(repo_key or ""))
+    host = _host(provider)
+    try:
+        num = int(pr_number or 0)
+    except (TypeError, ValueError):
+        num = 0
+    if not (host and owner and name) or num <= 0:
+        return ""
+    if _is_gitlab(provider):
+        return f"https://{host}/{owner}/{name}/-/merge_requests/{num}"
+    if str(provider or "").lower() == "gitee":
+        return f"https://{host}/{owner}/{name}/pulls/{num}"
+    return f"https://{host}/{owner}/{name}/pull/{num}"
+
+
 def file_url(repo_key: str, path: str, ref: str = "") -> str:
     """仓库文件浏览器地址；无平台卡/参数不完整返回空串。"""
     provider, owner, name = parse_repo_key(str(repo_key or ""))

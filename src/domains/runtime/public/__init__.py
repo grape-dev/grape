@@ -7830,11 +7830,13 @@ def node_matches_agent_role(node, role) -> bool:
 
 
 def precheck_scene(scene_id: str, repo_key: str = "", user: dict | None = None,
-                   explicit: bool = True) -> dict:
+                   explicit: bool = True,
+                   skip_terminal_sre: bool = False) -> dict:
     """场景可执行性预校验（只读；供 mgmt 下派场景目录复用同一把尺子）。"""
     from src.domains.runtime.scene_precheck import precheck_scene as _impl
 
-    return _impl(scene_id, repo_key, user=user, explicit=explicit)
+    return _impl(scene_id, repo_key, user=user, explicit=explicit,
+                 skip_terminal_sre=skip_terminal_sre)
 
 
 def selector_candidate_engines(selector: dict, agent_type: str, repo_key: str = "",
@@ -8869,6 +8871,20 @@ def reconcile_pipeline_progress(limit: int = 200,
     # 契约口自带上限：手动入口可传大值，但单轮扫描不应无界占用 runtime 域。
     bounded = max(1, min(int(limit or 200), 500))
     return _impl(limit=bounded, lookback_hours=lookback_hours)
+
+
+def get_issue_skip_terminal_sre(repo_key: str, issue_number) -> bool:
+    """runtime 域读口：组织下派子单是否跳过末尾 SRE。"""
+    from src.domains.runtime.issues_center import get_issue_skip_terminal_sre as _impl
+
+    return bool(_impl(repo_key, issue_number))
+
+
+def set_issue_skip_terminal_sre(repo_key: str, issue_number, skip: bool = True) -> None:
+    """组织下派：写入子 Issue 的末尾 SRE 跳过标记（runtime 域写口）。"""
+    from src.domains.runtime.issues_center import set_issue_skip_terminal_sre as _impl
+
+    _impl(repo_key, issue_number, bool(skip))
 
 
 async def create_task_via_issue(body: dict, user: dict | None = None) -> dict:

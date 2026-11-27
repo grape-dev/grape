@@ -1095,14 +1095,10 @@ _ORG_AGG_TARGET_LABEL = {
 
 
 def _org_repo_bot_token(repo_key: str) -> str:
-    """按 provider 取组织仓库 bot token（best-effort，未配置返回空串）。"""
+    """按仓库取组织仓库 bot token（平台卡/通用凭据链，不写 GitHub/GitCode 二元分支）。"""
     try:
-        from src.kernel.repo_key import parse_repo_key
-        provider, _, _ = parse_repo_key(repo_key)
         from src.domains.mgmt import public as _mgmt_token
-        if provider == "github":
-            return _mgmt_token.get_github_token(repo_key=repo_key) or ""
-        return _mgmt_token.get_gitcode_token(repo_key=repo_key) or ""
+        return _mgmt_token.repo_bot_token(repo_key=repo_key) or ""
     except Exception as _e:
         log.warning(f"org-aggregate: load bot token failed repo={repo_key}: {_e}")
         return ""
@@ -1112,10 +1108,9 @@ def _org_pr_link(repo_key: str, pr_number: int) -> str:
     if not pr_number:
         return ""
     try:
-        from src.kernel.repo_key import parse_repo_key
-        provider, owner, name = parse_repo_key(repo_key)
-        host = "github.com" if provider == "github" else "gitcode.com"
-        return f"[#{int(pr_number)}](https://{host}/{owner}/{name}/pull/{int(pr_number)})"
+        from src.domains.mgmt import public as _mgmt_public
+        url = _mgmt_public.repo_pr_url(repo_key, int(pr_number))
+        return f"[#{int(pr_number)}]({url})" if url else f"#{int(pr_number)}"
     except Exception:
         return f"#{int(pr_number)}"
 
@@ -1134,6 +1129,7 @@ def build_org_issue_aggregate_comment(dispatch: dict, targets: list[dict],
         f"## 组织需求聚合结论：{label}",
         "",
         f"- 批次：dispatch #{dispatch.get('id') or ''}",
+        f"- 收口版本：v{int(dispatch.get('revision') or 1)}",
         f"- 批次状态：**{terminal_status}**",
         f"- 目标统计：{stats}",
         "",
@@ -1165,6 +1161,12 @@ def build_org_issue_aggregate_comment(dispatch: dict, targets: list[dict],
     if not targets:
         lines.append("")
         lines.append("无目标。")
+    if any(bool(t.get("sre_skipped")) for t in targets if isinstance(t, dict)):
+        lines.extend([
+            "",
+            "_部署说明：组织下派默认跳过目标仓库末尾的 SRE/部署节点；"
+            "部署由组织级后续流程负责，目标仓库无需自行部署。_",
+        ])
     lines.extend([
         "",
         "聚合由服务端组织流水线自动生成；仅当全部目标进入终态时才会收口。",
@@ -1190,6 +1192,7 @@ def finalize_org_issue_aggregation(dispatch: dict, targets: list[dict],
     # ValueError，整条下派收口链路 500）。
     issue_number = native_issue_number(dispatch.get("org_issue_number") or "")
     dispatch_id = str(dispatch.get("id") or "")
+    revision = int(dispatch.get("revision") or 1)
     if not org_repo_key or not is_actionable_issue_number(issue_number):
         return {"action": "skipped", "reason": "no_org_issue"}
 
@@ -1213,7 +1216,7 @@ def finalize_org_issue_aggregation(dispatch: dict, targets: list[dict],
 
             _already_posted = bool(
                 _mgmt_public.get_dispatch_aggregate_comment(
-                    dispatch_id, terminal_status))
+                    dispatch_id, terminal_status, revision))
         except Exception as _e:
             log.warning(f"org-aggregate: read comment flag failed dispatch={dispatch_id}: {_e}")
     token = _org_repo_bot_token(org_repo_key)
@@ -1245,7 +1248,7 @@ def finalize_org_issue_aggregation(dispatch: dict, targets: list[dict],
             from src.domains.mgmt import public as _mgmt_public
 
             _mgmt_public.mark_dispatch_aggregate_comment(
-                dispatch_id, terminal_status)
+                dispatch_id, terminal_status, revision)
         except Exception as _e:
             log.warning(f"org-aggregate: persist comment flag failed dispatch={dispatch_id}: {_e}")
 
@@ -1297,6 +1300,7 @@ def finalize_org_issue_aggregation(dispatch: dict, targets: list[dict],
     return {
         "action": "finalized",
         "dispatch_id": dispatch_id,
+        "revision": revision,
         "terminal_status": terminal_status,
         "issue_status": actual_status,
         "changed": bool(_changed),
@@ -2836,6 +2840,8 @@ class TaskCreateBody(BaseModel):
     is_subtask_mode: int = 0
     # 内部字段：组织下派子任务的组织上下文快照引用（不参与普通建单）
     org_context_snapshot_id: str = ""
+    # 组织下派策略：末尾 SRE/部署节点默认跳过（部署统一由组织级负责）
+    skip_terminal_sre: bool = False
 
     # Issue #3621：可选开关（默认 true 零破坏）。false = 只建单 + 同步平台 Issue，
     # 跳过流水线启动（stage=created 挂单，后续经 trigger_pending_issue_pipeline 首次触发入链）
@@ -2859,6 +2865,37 @@ _TASK_STATUS_FLOWS = {
 
 class TaskConfirmBody(BaseModel):
     confirmation: str = "user_confirmed"
+
+def get_issue_skip_terminal_sre(repo_key: str, issue_number) -> bool:
+    """读取组织下派子单的末尾 SRE 跳过标记（runtime 库权威）。"""
+    from src.kernel.issue_ident import native_issue_number
+    _num = native_issue_number(issue_number)
+    if not _num:
+        return False
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(
+            "SELECT skip_terminal_sre FROM issue WHERE repo_key=? AND issue_number=?",
+            (repo_key, _num),
+        )
+        row = c.fetchone()
+    return bool(int(row[0] or 0)) if row else False
+
+
+def set_issue_skip_terminal_sre(repo_key: str, issue_number, skip: bool = True) -> None:
+    """写入组织下派子单的末尾 SRE 跳过标记（runtime 库权威）。"""
+    from src.kernel.issue_ident import native_issue_number
+    _num = native_issue_number(issue_number)
+    if not _num:
+        return
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(
+            "UPDATE issue SET skip_terminal_sre=? WHERE repo_key=? AND issue_number=?",
+            (1 if skip else 0, repo_key, _num),
+        )
+        _rt_db.commit()
+
 
 def _cleanup_issue_attachments(repo_key: str, issue_number):
     """删除指定 issue 的所有附件（含用户手工上传）。**破坏性**：整目录清理，
@@ -4700,12 +4737,15 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             except Exception as _rs_err:
                 log.warning(f"create_task: get_repo_scene for precheck failed: {_rs_err}")
                 _scene_for_precheck = ""
+        # 内部字段只允许组织下派内部身份使用；外部用户即使传了也不能绕过 SRE 预检查。
+        _skip_terminal_sre = bool(body.skip_terminal_sre) and             str((user or {}).get("auth_type") or "") == "internal"
         if _scene_for_precheck:
             from src.domains.runtime.scene_precheck import precheck_scene, summarize_problems
             # 显式选择的场景严格拦单；以下回落的只告警不拦——用户没有修复入口
             # （3576aaa 语义；此段曾在 to_thread 改造时被误删，QA A14 判 BLOCKED）
             _precheck = precheck_scene(_scene_for_precheck, repo_key, user,
-                                       explicit=_scene_is_explicit)
+                                       explicit=_scene_is_explicit,
+                                       skip_terminal_sre=_skip_terminal_sre)
             if not _precheck.get("ok"):
                 _pc_problems = _precheck.get("problems") or []
                 _pc_summary = summarize_problems(_pc_problems)
