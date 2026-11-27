@@ -42,6 +42,14 @@ jobs:
                             tests/runtime/im/test_im_notify_fanout.py \
                             tests/runtime/test_issue_3510_im_uuid_notify.py \
                             tests/api/test_runtime_public_lib.py
+      - name: Issue owner resolution regression (issue #4486)
+        # Issue #4486: an unresolved issue owner must never be stored as 0 —
+        # that makes every dispatched task user_id=0, which a scope=user engine
+        # can never claim. Covers the shared resolver, the UUID passthrough of
+        # the scene write path, the sre retry normalizer and the dispatch-time
+        # fallback for legacy rows.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4486_scene_owner_uid.py
       - name: Repo identity single-source regression (issue #4087)
         # PR #2186 复审 Optional：新回归文件未挂 CI，合入后「身份单点解析 + 出站硬校验 +
         # 404 熔断归因」只靠人工 pytest。本步把 #4087 用例与 #1660 派生口径一起纳入门禁。
