@@ -1573,6 +1573,9 @@ _A2A_REPO_VERDICT_CODES = {
     # 审查 Optional D：探测结论「平台不支持该 provider」与「仓库未注册」必须可区分——
     # 运维据错误码决定是「换平台/校正前缀」还是「补登记仓库」。
     "unsupported": A2A_TARGET_INVALID_PROVIDER,
+    # Issue #4887：provider 构造抛 PortNotBound（装配缺失/平台卡解析失败）单独成码，
+    # 不再被并进 no_token（误导为「没有凭据」）。
+    "assembly_unavailable": "A2A_ASSEMBLY_UNAVAILABLE",
 }
 
 
@@ -2580,6 +2583,10 @@ def _a2a_repo_fallback_check(repo_key: str, user_hint: dict | None = None) -> st
         from src.domains.mgmt.public import create_provider_from_repo_key
         token = TokenResolver(create_provider_from_repo_key(repo_key)).get_token(repo_key) or ""
     except Exception as _te:
+        from src.kernel.ports._base import PortNotBound
+        if isinstance(_te, PortNotBound):
+            log.error(f"A2A fallback: assembly unavailable for {repo_key}: {_te}")
+            return "assembly_unavailable"
         log.warning(f"A2A fallback: token resolver failed for {repo_key}: {_te}")
 
     if not token and user_hint:
@@ -2748,6 +2755,10 @@ def _a2a_issue_vcs_check(repo_key: str, issue_number) -> str:
         from src.domains.mgmt.public import create_provider_from_repo_key
         token = TokenResolver(create_provider_from_repo_key(repo_key)).get_token(repo_key) or ""
     except Exception as _te:
+        from src.kernel.ports._base import PortNotBound
+        if isinstance(_te, PortNotBound):
+            log.error(f"A2A #755: assembly unavailable for {repo_key}: {_te}")
+            return "assembly_unavailable"
         log.warning(f"A2A #755: token resolver failed for {repo_key}: {_te}")
     if not token:
         return "unknown"
@@ -2935,6 +2946,64 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         repo_key,
     )
     payload["account"] = account
+
+    # ── Issue #4887：装配能力派发前预检 ──
+    # 没有装配层（端口未绑定）或运行进程缺关键模块时，旧实现走到 provider 构造才抛
+    # PortNotBound / ModuleNotFoundError，被压成无归因的 500/「Unexpected server error」。
+    # 这里在派发边界按同一自检口径拒绝，返回含端口名/模块名/修复提示的结构化失败，
+    # 并落事件 failed 终态（failure_info 可直接归因）。
+    try:
+        from src.kernel.assembly_selfcheck import check_assembly, format_report
+        _assembly_report = check_assembly(
+            role=(os.environ.get("GRAPE_PROCESS_ROLE") or "event"),
+            required_ports=("vcs_cards", "vcs_provider"),
+            required_modules=("src.api.pipeline_status",
+                              "src.domains.runtime.vcs.platform_card"))
+    except Exception as _asm_e:  # noqa: BLE001 - 自检自身异常不阻断正常请求
+        log.warning(f"A2A #4887: assembly preflight skipped: {_asm_e}")
+        _assembly_report = {"ok": True}
+    if not _assembly_report.get("ok"):
+        from src.domains.runtime.agents.failure_info import build_failure_info
+        _missing_ports = list(_assembly_report.get("missing_ports") or [])
+        _missing_modules = list(_assembly_report.get("missing_modules") or [])
+        _asm_msg = format_report(_assembly_report) + "；" + (_assembly_report.get("hint") or "")
+        _asm_fi = build_failure_info(
+            error_type="AssemblyUnavailable", phase="dispatch",
+            message=_asm_msg,
+            port=_missing_ports[0] if _missing_ports else "",
+            module=(_missing_modules[0].get("module") if _missing_modules else ""))
+        log.error(f"A2A #4887: assembly unavailable before dispatch: {_asm_msg}")
+        try:
+            import hashlib as _asm_hashlib
+            _asm_fp = _asm_hashlib.sha256(
+                f"{repo_key}|{issue_number_early}|{agent_name}".encode()).hexdigest()[:16]
+            from src.api.event_store import append_event as _asm_append
+            _asm_append(
+                repo_key=repo_key, event_type="a2a_event",
+                title=f"A2A 交接失败留痕: {agent_name}",
+                issue_id=f"#{issue_number}" if issue_number else "#0",
+                source="a2a", agent_type=agent_name, actor=account,
+                summary=f"A2A assembly unavailable: {_asm_msg[:150]}",
+                payload={"a2a_trace": True, "fingerprint": _asm_fp,
+                         "repository": repository, "account": account,
+                         "issue_number": issue_number, "error_code": "A2A_ASSEMBLY_UNAVAILABLE",
+                         "failure_info": _asm_fi},
+                status="failed",
+                result=f"A2A 请求处理异常（未派发）：{_asm_msg[:200]}")
+        except Exception as _asm_te:  # noqa: BLE001 - 留痕失败不改写结构化拒绝
+            log.warning(f"A2A #4887: assembly failure trace write failed: {_asm_te}")
+        return JSONResponse(status_code=503, content={
+            "code": 503,
+            "error_code": "A2A_ASSEMBLY_UNAVAILABLE",
+            "message": "A2A 未派发：本进程装配能力不可用（端口未绑定或关键模块缺失）",
+            "missing_ports": _missing_ports,
+            "missing_modules": _missing_modules,
+            "failure_info": _asm_fi,
+            "hint": (_assembly_report.get("hint") or "")
+                    + "；修复后重启对应进程，或改走已装配的进程入口重试",
+            "handoff_result": HANDOFF_RESULT_FAILED,
+            "source_seq": _source_seq,
+        })
 
     # ── 仓库真实性校验（a2a-input-validation-fix 第4条，防假仓库）：
     # Issue #671 方案 B：注册表优先 + 平台可达性回退。
@@ -3389,7 +3458,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     except Exception as _a2a_e:
         # Issue #544 L3：应用层处理失败 → 事件表留可查的失败记录（含请求指纹），
         # 供核对接口/技能超时后自动核对使用；响应 500 带指纹。
-        log.error(f"A2A: processing failed before event creation: {_a2a_e}")
+        # Issue #4887：未捕获异常统一包装为可归因 failure_info（模块名/端口名/堆栈首帧），
+        # 不再只留一句「a2a processing failed」。
+        from src.domains.runtime.agents.failure_info import failure_info_from_exception
+        _a2a_fi = failure_info_from_exception(_a2a_e, phase="dispatch")
+        log.error(f"A2A: processing failed before event creation: {_a2a_e} "
+                  f"module={_a2a_fi.get('module', '-')} port={_a2a_fi.get('port', '-')} "
+                  f"at={_a2a_fi.get('first_frame', '-')}")
         try:
             from src.api.event_store import append_event as _append_trace
             _append_trace(
@@ -3402,7 +3477,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                          "idempotency_key": _idem_key, "repository": repository,
                          "account": account, "issue_number": issue_number,
                          "pr_number": pr_number, "context": context[:500],
-                         "error": str(_a2a_e)[:300]},
+                         "error": str(_a2a_e)[:300], "failure_info": _a2a_fi},
                 status="failed",
                 result=f"A2A 请求处理异常（未派发）：{str(_a2a_e)[:200]}")
         except Exception as _te:
@@ -3410,6 +3485,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         return _a2a_stamp_degraded(JSONResponse(status_code=500, content={
             "code": 500, "message": f"a2a processing failed: {str(_a2a_e)[:150]}",
             "fingerprint": _fingerprint, "handoff_result": HANDOFF_RESULT_FAILED, "source_seq": _source_seq,
+            "failure_info": _a2a_fi,
             "hint": "retry with the same idempotency_key, or verify via GET /api/a2a/status",
         }), _a2a_degraded)
     try:

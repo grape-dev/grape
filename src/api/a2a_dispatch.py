@@ -66,7 +66,7 @@ def _advance_auto_advance_stage(event, evt) -> None:
 
 def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
                                    node_id: str, reason: str, code: str,
-                                   phase: str) -> None:
+                                   phase: str, attribution: dict | None = None) -> None:
     """listener 未确认成功派发（failed/blocked/异常）的统一收口。
 
     Issue #2118 复审（Critical）：plugin/queue_remote 路径下 `run_a2a_dispatch`
@@ -94,6 +94,7 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
         except Exception as exc:
             log.warning(f"agent/handoff listener: aggregate recheck requeue failed "
                         f"seq={seq}: {exc}")
+    attribution = attribution or {}
     try:
         from src.domains.runtime.pipeline.event_pipeline import _fail_event
         _ref_seq = ((payload or {}).get("evt") or {}).get("ref_seq") \
@@ -106,6 +107,10 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
                 "target_node": node_id,
                 "phase": phase,
                 "ref_seq": _ref_seq,
+                # Issue #4887：异常归因（模块名/端口名/堆栈首帧）随终态落库。
+                "module": attribution.get("module", ""),
+                "port": attribution.get("port", ""),
+                "first_frame": attribution.get("first_frame", ""),
             },
         )
     except Exception as exc:
@@ -115,6 +120,24 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
             update_event_status(seq, "failed")
         except Exception:
             pass
+
+
+def _attribution_from_message(message: str) -> dict:
+    """Issue #4887：从错误文案提取端口名/模块名（不伪造未知字段）。"""
+    try:
+        from src.kernel.assembly_selfcheck import extract_from_message
+        return extract_from_message(message)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _attribution_from_exception(exc: BaseException) -> dict:
+    """Issue #4887：异常对象归一为模块名/端口名/堆栈首帧。"""
+    try:
+        from src.kernel.assembly_selfcheck import attribution_for_exception
+        return attribution_for_exception(exc)
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 async def _on_handoff_dispatch(event):
@@ -164,6 +187,7 @@ async def _on_handoff_dispatch(event):
                 event, payload, evt, target_agent, node_id,
                 f"A2A 交办派发失败（target={target_agent}, node={node_id}）：{str(_err)[:200]}",
                 "a2a_dispatch_failed", "dispatch",
+                _attribution_from_message(str(_err)),
             )
         elif status == "dispatched":
             # Issue #2118 复审：自动推进事件在 plugin 事件驱动路径下，run_a2a_dispatch
@@ -180,6 +204,7 @@ async def _on_handoff_dispatch(event):
                 f"A2A 交办未确认派发（target={target_agent}, node={node_id}, "
                 f"status={status or 'unknown'}）：{str(result)[:150]}",
                 "a2a_dispatch_blocked", "dispatch",
+                _attribution_from_message(str(result)[:300]),
             )
     except Exception as e:
         log.warning(f"agent/handoff listener failed: {e}")
@@ -192,6 +217,7 @@ async def _on_handoff_dispatch(event):
             event, payload, evt, target_agent, node_id,
             f"A2A 交办派发异常（target={target_agent}, node={node_id}）：{str(e)[:200]}",
             "a2a_dispatch_exception", "exception",
+            _attribution_from_exception(e),
         )
 
 

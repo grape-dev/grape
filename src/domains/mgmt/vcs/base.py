@@ -599,12 +599,34 @@ def _platform_card(provider: str):
 
 
 def _require_card(provider: str):
-    """取卡；取不到时抛 PortNotBound（语义：本进程没有装配层）。"""
+    """取卡；取不到时抛 PortNotBound（语义：本进程没有装配层）。
+
+    Issue #4887：``_platform_card`` 会把「端口未绑定」与「端口已绑但候选模块
+    导入失败」都吞成 None，统一文案会误导为“没有装配层”。这里直接取卡并保留
+    底层异常归因（端口名/模块名/堆栈首帧），失败详情可直接定位。
+    """
     from src.kernel.ports._base import PortNotBound
 
-    card = _platform_card(provider)
+    try:
+        card = _vcs_cards.get_platform_card(provider)
+    except Exception as exc:  # noqa: BLE001 - 归因后仍以 PortNotBound 语义上抛
+        try:
+            from src.kernel.assembly_selfcheck import attribution_for_exception
+            _attr = attribution_for_exception(exc)
+        except Exception:  # noqa: BLE001
+            _attr = {}
+        _detail = _attr.get("first_frame") or type(exc).__name__
+        _module = _attr.get("module") or ""
+        _port = _attr.get("port") or "vcs_cards"
+        raise PortNotBound(
+            _port,
+            hint=(f"provider={provider!r} 平台卡解析失败（端口可能已绑定，但候选模块"
+                  f"导入/配置异常）：module={_module or '-'} at={_detail} "
+                  f"cause={type(exc).__name__}: {str(exc)[:300]}")) from exc
     if card is None:
         raise PortNotBound(
-            f"kernel port 'vcs_cards' is not bound for provider {provider!r} "
-            "(no assembly layer in this process)")
+            "vcs_cards",
+            hint=(f"provider={provider!r} 无平台卡（本进程可能未装配 "
+                  f"src/api/contracts_wiring.py，或平台卡配置缺失）。"
+                  "请在进程入口启动期绑定 kernel 端口并核对 configs/platforms。"))
     return card

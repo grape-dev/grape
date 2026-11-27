@@ -4825,8 +4825,12 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             "dispatch": "DispatchError",
             "exception": "DispatchException",
         }.get(_phase, "DispatchError")
+        # Issue #4887：diag 可携带归因字段（模块名/端口名/堆栈首帧），失败详情直接可查。
         _fi = build_failure_info(
-            error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code)
+            error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code,
+            module=str((diag or {}).get("module") or ""),
+            port=str((diag or {}).get("port") or ""),
+            first_frame=str((diag or {}).get("first_frame") or ""))
         _now = datetime.now(timezone.utc).isoformat()
         update_event_complete(seq, "failed", exit_code=exit_code,
                               completed_at=_now, result=_result,

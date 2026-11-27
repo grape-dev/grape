@@ -107,6 +107,10 @@ MANIFEST = [
     "src/api/event_store.py",
     # Issue #2050：流水线常量单源；随包下发的 domains/runtime/routes/webhook.py 顶层导入。
     "src/api/pipeline_constants.py",
+    # Issue #4887：webhook._duplicate_a2a_original_refs 运行期 import
+    # src.api.pipeline_status（A2A 去重回查 original refs）；漏列时 worker/事件进程
+    # 报 No module named 'src.api.pipeline_status'，A2A 直接失败且无归因。
+    "src/api/pipeline_status.py",
     # event_archive 已于 weekly-05 停写 event.json（数据由 events 表承载）；worker 端无需该模块。
     # 服务端 read 兼容（历史存档回退）保留在服务端代码库，不进 worker 包。
     "src/api/session_store.py",
@@ -1013,9 +1017,41 @@ def _cached_pkg_code_version() -> str:
         return ""
 
 
+#: Issue #4887：worker 运行期会 import、但 MANIFEST 容易漏列的模块。
+#: 「仓库有文件」不等于「包里有文件」；缺一项即 worker/事件进程运行期
+#: ModuleNotFoundError（A2A 去重回查 pipeline_status 是实锤路径）。
+WORKER_REQUIRED_IMPORTS = (
+    "src.api.pipeline_status",
+)
+
+
+def _manifest_covers(path: str, manifest=None) -> bool:
+    for item in (manifest if manifest is not None else MANIFEST):
+        if item == path:
+            return True
+        if item.endswith("/") and path.startswith(item):
+            return True
+    return False
+
+
+def assert_worker_import_coverage(manifest=None) -> None:
+    """打包前 fail-fast：运行期必需模块必须被 manifest 覆盖。"""
+    missing = []
+    for dotted in WORKER_REQUIRED_IMPORTS:
+        rel = dotted.replace(".", "/") + ".py"
+        if not _manifest_covers(rel, manifest):
+            missing.append(f"{dotted} -> {rel}")
+    if missing:
+        raise RuntimeError(
+            "worker_package: MANIFEST 未覆盖运行期必需模块：" + ", ".join(missing)
+            + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
+
+
 def build_package() -> str:
     """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。"""
     with _build_lock, _crossproc_lock():
+        # Issue #4887：打包期导入冒烟（漏列模块 → No module named，运行期才暴露）。
+        assert_worker_import_coverage()
         os.makedirs(CACHE_DIR, exist_ok=True)
         ver = package_version()
         cur = ""
