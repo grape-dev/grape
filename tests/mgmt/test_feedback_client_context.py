@@ -157,6 +157,24 @@ class TestSubmitClientContext:
         self.fids.append(fid)
         assert _row(fid)[2] == "9" * 64
 
+    def test_plugin_version_literal_other_blanked(self):
+        """字面量 plugin_version=other 归一为空串，不与 Top-N 余量聚合桶撞桶。"""
+        r = _submit(self.hdr, plugin_version="other")
+        assert r.status_code == 200, r.text
+        fid = r.json()["id"]
+        self.fids.append(fid)
+        assert _row(fid)[2] == "", "字面量 other 应归一为空串（避让聚合桶）"
+
+    def test_plugin_version_control_chars_sanitized(self):
+        """版本串中的 \\r/\\n 替换为空格，避免伪造服务端日志行。"""
+        r = _submit(self.hdr, plugin_version="1.0.0\nFAKE LOG LINE\rTAIL")
+        assert r.status_code == 200, r.text
+        fid = r.json()["id"]
+        self.fids.append(fid)
+        v = _row(fid)[2]
+        assert "\n" not in v and "\r" not in v, f"控制字符应被清洗，实际 {v!r}"
+        assert v == "1.0.0 FAKE LOG LINE TAIL"
+
     def test_agent_feedback_never_writes_client_context(self):
         """agent（tk_）即使 body 带三字段也不落库（token 口径权威，不信任 body）。"""
         tk = _session_token()

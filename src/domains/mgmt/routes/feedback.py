@@ -87,13 +87,15 @@ def _norm_client_os(raw: str) -> str:
 def _norm_plugin_version(plugin_version: str, client_version: str) -> str:
     """插件版本：`plugin_version` 优先，空则回退 `client_version`，strip 且截断 64。
 
-    字面量 `unknown` 一并置空：`unknown` 是管理端的「未知桶」哨兵，客户端真把
-    `unknown` 当版本号提交会与空串桶撞桶（stats 里后写覆盖先写、`plugin_version=unknown`
-    永远筛不到字面量那条），因此写入侧把哨兵值与空串统一（Issue #4588 复审建议）。
+    哨兵值 `unknown` 与聚合桶 `other` 一并置空：二者分别是管理端的「未知桶」与
+    Top-N 截断余量桶的保留键，客户端真把它们当版本号提交会与聚合桶撞桶（stats 里
+    后写覆盖先写、筛选永远筛不到字面量那条）；控制字符（`\\r`/`\\n`）替换为空格，
+    避免伪造服务端日志行（Issue #4588 复审建议）。
     """
     v = str(plugin_version or "").strip() or str(client_version or "").strip()
-    if v.lower() == UNKNOWN_BUCKET:
+    if v.lower() in (UNKNOWN_BUCKET, STATS_OTHER_BUCKET):
         return ""
+    v = v.replace("\r", " ").replace("\n", " ")
     return v[:PLUGIN_VERSION_MAX_LEN]
 
 
