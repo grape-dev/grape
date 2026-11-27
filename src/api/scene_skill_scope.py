@@ -166,7 +166,7 @@ def _scope_mismatch_reason(skill: str, actual_scope: str,
                            scene_id: str = "") -> str:
     return (f"技能 '{skill}' scope 不匹配（技能 scope={actual_scope or '-'}，"
             f"场景 scope={expected_scope or SCENE_SCOPE_REPO}）："
-            f"repo 级场景不可引用 user 级技能（含创建者本人），"
+            f"repo 级场景不可按名引用 user 级技能（含创建者本人），"
             f"保存/派发均会阻断（scene={scene_id or '-'}，node={node_tag or '-'}）")
 
 
@@ -214,7 +214,9 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
     ``source`` records the decision provenance: ``empty`` / ``disabled`` /
     ``skill_id`` / ``name`` / ``unresolved`` / ``db_error`` /
     ``invalid_skill_id`` / ``no_scene``.  The caller is deliberately not part of
-    the rule: no owner/caller exception exists for user-scope skills.
+    the rule: name resolution rejects user-scope skills for everyone (including
+    the creator); only an explicit, valid ``skill_id`` with ``scope=user`` is
+    allowed (Issue #4041).
 
     Issue #3788「无场景」语义载体：**仅** ``scene_scope is None``（派发侧显式入参）
     表示「Issue 未绑定任何场景」→ 不做 repo→user 拦截，返回 ``ok=True``、

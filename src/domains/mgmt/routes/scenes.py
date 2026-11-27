@@ -1970,7 +1970,8 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
     _validate_scene_node_roles(body.nodes)
     _validate_scene_node_artifacts(body.nodes)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
 
-    # Issue #1564 R1：市场模板为全仓共享配置，保存即强制拒绝 user scope（含创建者本人）
+    # Issue #1564 R1：市场模板为全仓共享配置，**按名**引用 user scope 一律拒绝（含创建者本人）；
+    # Issue #4041：显式有效 skill_id 的 user 技能放行，应用/复制时由 _strip_personal_skills 剥离。
     _validate_scene_skill_scope(body.nodes, repo_key)
     # Issue #3789：保存时解析并固化节点 skill_id（此时市场行尚未插入，场景标识留空）
     _persist_scene_skill_ids(body.nodes, repo_key, "")
@@ -2062,7 +2063,8 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
         _validate_scene_node_roles(body.nodes)
         _validate_scene_node_artifacts(body.nodes)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
 
-    # Issue #1564 R1：市场模板保存强制拒绝 user scope（含创建者本人）；
+    # Issue #1564 R1：市场模板保存**按名**引用 user scope 一律拒绝（含创建者本人）；
+    # Issue #4041：显式有效 skill_id 的 user 技能放行，应用/复制时剥离。
     # update 无 repo 入参，repo_key 取市场行自身归属。
     if body.nodes:
         _validate_scene_skill_scope(body.nodes, scene.get("repo_key", ""))
@@ -3435,7 +3437,8 @@ def _collect_scene_skill_scope_violations(nodes: list, repo_key: str,
 
     Issue #1758：判定收敛为单一判官 ``scene_skill_scope.evaluate``，四个入口
     （保存/apply、audit、派发门禁、scene_precheck）共用同一结论。固定口径：
-    repo 级场景引用 user 技能一律冲突（含创建者本人）。
+    repo 级场景**按名**引用 user 技能一律冲突（含创建者本人）；显式有效
+    ``skill_id`` 的 user 技能放行（Issue #4041）。
     技能不在 skill 表（官方内置包形态）不计冲突（存量兼容）。
     """
     from src.api.scene_skill_scope import evaluate
@@ -3605,7 +3608,8 @@ def _validate_scene_skill_scope(nodes: list, repo_key: str, expected_scope: str 
     Issue #1564：收集式校验，400 detail 一次性返回全部冲突节点
     violations[{node_id,node_tag,skill,actual_scope,expected_scope}]（供前端整表单标红），
     同时保留顶层 skill/actual_scope/expected_scope（兼容既有调用方）。
-    Issue #1758：判定统一走单一判官，user scope 一律拒绝（含创建者本人）；
+    Issue #1758：判定统一走单一判官，**按名**解析的 user scope 一律拒绝（含创建者本人）；
+    显式有效 ``skill_id`` 的 user 技能放行（Issue #4041）。
     400 额外返回 skill_scope / scene_scope / rebind_candidates / rebinds，
     rebinds 为逐节点改绑建议。
     """
@@ -3620,7 +3624,7 @@ def _validate_scene_skill_scope(nodes: list, repo_key: str, expected_scope: str 
         _cand = list(v.get("rebind_candidates") or [])
         _m = (f"节点 {v['node_tag']} 引用技能 '{v['skill']}' scope 不匹配："
               f"技能 scope={v['actual_scope'] or '-'}，场景 scope={v['expected_scope'] or 'repo'}，"
-              f"repo 级场景不可引用 user 级技能（含创建者本人）")
+              f"repo 级场景不可按名引用 user 级技能（含创建者本人）")
         _m += f"；{format_rebind_hint(_cand)}"
         _msgs.append(_m)
         _rebind.append({
@@ -3664,8 +3668,8 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     if not nodes:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "场景无 Agent 节点配置"})
 
-    # Issue #657: 节点技能 scope 校验（repo 级场景不可引用 user 级技能），
-    # Pass 1 只读阶段拦截，落库前直接拒绝
+    # Issue #657: 节点技能 scope 校验（repo 级场景不可按名引用 user 级技能；
+    # 显式有效 skill_id 的 user 技能放行，见 Issue #4041），Pass 1 只读阶段拦截
     _validate_scene_skill_scope(nodes, repo_key)
     # Issue #3789：应用时同样解析并固化 skill_id；有变更则回写场景配置
     if _persist_scene_skill_ids(nodes, repo_key, body.scene_id):

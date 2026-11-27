@@ -61,6 +61,12 @@ check('场景卡「个人技能·所有者」徽标', function () {
   assert.ok(/n\.is_user_skill/.test(VIEW), '应按节点 is_user_skill 汇聚所有者');
 });
 
+check('场景卡徽标不打断名称 v-if/v-else 链', function () {
+  const badge = VIEW.indexOf('<span v-if="detailUserSkillBadge"');
+  const name = VIEW.indexOf('<div v-if="!inlineEdit"');
+  assert.ok(badge >= 0 && name > badge, '徽标应位于名称展示 v-if 之前，不得插在 v-if/v-else 之间');
+});
+
 check('选中个人技能二次确认', function () {
   const b = fnBody('confirmSkillPick');
   assert.ok(/scope === 'user'/.test(b), '应按 user scope 触发确认');
@@ -95,4 +101,4 @@ check('个人技能徽标字段在编辑/草稿中透传', function () {
   });
 });
 
-console.log('\n#4041 全部通过 (' + passed + '/' + (6 + 2) + ')');
+console.log('\n#4041 全部通过 (' + passed + '/' + (7 + 2) + ')');

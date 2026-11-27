@@ -262,12 +262,12 @@
           <div class="dbv-headrow">
             <div class="dbv-scene-icon">{{ detailIcon }}</div>
             <div class="dbv-headfields">
-              <div v-if="!inlineEdit" class="dbv-name-display" @click="enterInlineEdit('name')">
-                {{ detail.display_name || detail.name }}
-              </div>
               <span v-if="detailUserSkillBadge" class="dbv-skill-badge">{{
                 detailUserSkillBadge
               }}</span>
+              <div v-if="!inlineEdit" class="dbv-name-display" @click="enterInlineEdit('name')">
+                {{ detail.display_name || detail.name }}
+              </div>
               <input
                 v-else
                 v-model="inlineName"
