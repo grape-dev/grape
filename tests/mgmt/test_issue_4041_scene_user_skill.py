@@ -283,3 +283,70 @@ class TestSceneSkillUserBindingAudit:
                     "DELETE FROM audit_logs WHERE event_type='scene_skill_user_binding'")
                 db.commit()
             _rm_skill(s)
+
+
+class TestExplicitBindingSurvivesMigrationReplay:
+    """C4 复核：#4041 显式绑定 + 迁移 202611260018 重放共存（未盖章库/恢复库场景）。"""
+
+    def test_valid_explicit_binding_kept_through_repair_and_postcheck(self):
+        from src.domains.mgmt.migrations.scene_skill_pending_repair import (
+            repair_scene_user_skill_ids, verify_scene_skill_pending)
+        repo = _repo_key()
+        s = f"uskmig_{_unique()}"
+        scene_id = f"scmig_{_unique()}"
+        try:
+            sid = _mk_skill("user", "42", s)
+            with db_lock:
+                db.cursor().execute(
+                    "INSERT INTO devops_pipeline_scene "
+                    "(scene_id, name, repo_key, nodes_json, is_active, created_at, updated_at) "
+                    "VALUES (?,?,?,?,1,'now','now')",
+                    (scene_id, scene_id, repo, json.dumps([
+                        {"id": "issue", "tag": "issue", "skill": s,
+                         "skill_id": sid, "enabled": True}])))
+                db.commit()
+            report = repair_scene_user_skill_ids()
+            with db_lock:
+                row = db.cursor().execute(
+                    "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
+                    (scene_id,)).fetchone()
+            node = json.loads(row[0])[0]
+            assert node.get("skill_id") == sid, (
+                "修复迁移重放必须保留有效 user 档显式绑定（#4041 主人拍板口径）")
+            assert not node.get("skill_pending")
+            # post_check 已降为告警：显式绑定在场不再 raise
+            verify_scene_skill_pending()
+        finally:
+            with db_lock:
+                db.cursor().execute(
+                    "DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
+                db.commit()
+            _rm_skill(s)
+
+    def test_dangling_user_id_cleared_through_replay(self):
+        from src.domains.mgmt.migrations.scene_skill_pending_repair import (
+            repair_scene_user_skill_ids)
+        repo = _repo_key()
+        scene_id = f"scmigd_{_unique()}"
+        try:
+            with db_lock:
+                db.cursor().execute(
+                    "INSERT INTO devops_pipeline_scene "
+                    "(scene_id, name, repo_key, nodes_json, is_active, created_at, updated_at) "
+                    "VALUES (?,?,?,?,1,'now','now')",
+                    (scene_id, scene_id, repo, json.dumps([
+                        {"id": "issue", "tag": "issue", "skill": f"gone_{_unique()}",
+                         "skill_id": 999999999, "enabled": True}])))
+                db.commit()
+            repair_scene_user_skill_ids()
+            with db_lock:
+                row = db.cursor().execute(
+                    "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
+                    (scene_id,)).fetchone()
+            node = json.loads(row[0])[0]
+            assert not node.get("skill_id"), "悬空 id 仍须被清（修复迁移职责不变）"
+        finally:
+            with db_lock:
+                db.cursor().execute(
+                    "DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
+                db.commit()
