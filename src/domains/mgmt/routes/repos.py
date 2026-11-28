@@ -568,7 +568,8 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "") -> list[dic
             "webhook_state": (user_db.webhook_state_for_row(
                 managed.get(repo_key) or 0,
                 managed_webhook_url.get(repo_key, "") or "",
-                _wh_authority) if in_managed else ""),
+                _wh_authority,
+                provider=user_db.webhook_authority_provider(repo_key)) if in_managed else ""),
             "created_at": r.get("created_at", "") or "",
             "org_id": (managed_org.get(repo_key, "") if in_managed else ""),
             "org_name": (managed_org_name.get(repo_key, "") if in_managed else ""),
@@ -2927,7 +2928,8 @@ def list_managed_repos(user: dict = Depends(require_org_member)):
     _wh_authority = user_db.get_webhook_url()
     _wh_states = {
         r["repo_key"]: user_db.webhook_state_for_row(
-            r.get("webhook_id") or 0, r.get("webhook_url") or "", _wh_authority)
+            r.get("webhook_id") or 0, r.get("webhook_url") or "", _wh_authority,
+            provider=user_db.webhook_authority_provider(r.get("repo_key") or ""))
         for r in repos
     }
     return {"repos": [{

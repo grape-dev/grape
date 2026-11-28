@@ -154,6 +154,12 @@ jobs:
                             --deselect tests/runtime/test_issue887_skill_consistency.py::test_enqueue_task_overrides_spoofed_bound_skill_env
         # 上述三条 #887 入队环境变量用例在 origin/weekly-13 基线即失败（本改动未触及
         # enqueue 路径），deselect 以免把基线红灯带进全员 CI；基线修复后删掉即可。
+      - name: Prod hotfix backport 2 (webhook authority provider)
+        # 生产热修上收第二批（2026-11-28）第 1 条：webhook 权威地址按仓库自身平台重建，
+        # GitHub/Gitee 仓不再被拿 gitcode 路径比对误判 stale。
+        run: |
+          python -m pytest -q tests/mgmt/test_webhook_state_provider_authority.py \
+                            tests/mgmt/test_issue_4241_webhook_state.py
       - name: Trace relay client disconnect regression (issue #4000)
         # PR #2206 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「入口 ClientDisconnect→204 / 断连打点且不转发 / 正常上报零回归」三条
