@@ -126,8 +126,11 @@ def test_owned_managed_repo_fallback(monkeypatch):
                         lambda names: [REPO] if "alert-scope-user" in (names or []) else [])
     monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: True)
 
-    keys = ov.visible_repo_keys(_user())
-    assert REPO in keys
+    assert REPO in ov.visible_repo_keys(_user())
+    # 会话落在 org_id='0'（没有真实组织行,is_org_personal 会返回 False）也必须按个人口径兜底
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
+    u = dict(_user(), org_id="0")
+    assert REPO in ov.visible_repo_keys(u), "org_id='0' 会话走了团队隔离,兜底失效"
 
 
 def test_stale_sweep_resolves_orphan_and_stale(monkeypatch):

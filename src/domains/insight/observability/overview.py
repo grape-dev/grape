@@ -79,9 +79,9 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
         return []
     org_id = str(user.get("org_id") or "")
     try:
-        # 没有组织上下文（org_id 为空）就是个人空间口径；不能当"非个人"处理，
-        # 否则兜底归属这一段对无组织会话永远不生效。
-        _is_personal = is_org_personal(org_id) if org_id else True
+        # `org_id` 为空或 '0'（会话没落在任何真实组织上）一律按个人空间口径；
+        # 不能当"非个人"处理，否则兜底归属这一段对无组织会话永远不生效。
+        _is_personal = True if (not org_id or org_id == "0") else is_org_personal(org_id)
     except Exception:
         _is_personal = True
     _filt_org = 0 if _is_personal else org_id
