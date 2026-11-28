@@ -617,6 +617,19 @@ CREATE TABLE IF NOT EXISTS user_repos (
 )
 """
 
+# ====== 用户项目关注表（user_repo_favorites，Issue #4962）======
+# 关注是**用户级持久状态**，不能寄存在 user_repos 缓存（save_user_repos 会按平台
+# 先删后写，关注标记会被同步冲掉）。按 (user_id, repo_key) 单独存时间戳：
+# 关注组内按 favorite_at 倒序（最近关注在前），未关注组沿用列表默认顺序。
+_USER_REPO_FAVORITES_DDL = """
+CREATE TABLE IF NOT EXISTS user_repo_favorites (
+    user_id INTEGER NOT NULL,
+    repo_key TEXT NOT NULL,               -- 与 user_repos 同口径（含平台前缀）
+    favorite_at TEXT NOT NULL DEFAULT '', -- UTC 'YYYY-MM-DD HH:MM:SS'
+    PRIMARY KEY (user_id, repo_key)
+)
+"""
+
 def _migrate_repo_key_tables():
     """repo_key 统一整改迁移（幂等）。
 
@@ -4236,6 +4249,16 @@ def init_user_repos_table():
         db.execute(_USER_REPOS_DDL)
         _mg_db.commit()
 
+def init_user_repo_favorites_table():
+    """建用户项目关注表（Issue #4962）：归 mgmt，非 owner 进程跳过。"""
+    from src.kernel import table_ownership as _own_tbl
+    if _own_tbl.should_skip("user_repo_favorites"):
+        log.info("[DDL_SKIP] `user_repo_favorites`: owner=mgmt，非本域进程不建表")
+        return
+    with db_lock:
+        db.execute(_USER_REPO_FAVORITES_DDL)
+        _mg_db.commit()
+
 def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None = None):
     """批量写入用户仓库缓存（repos 元素含 full_name/owner/name/...，full_name 无前缀）
 
@@ -4291,6 +4314,51 @@ def get_user_repos(user_id: int, org_id: str = "") -> list[dict]:
              "created_at": r[7] or ""}
             for r in c.fetchall()
         ]
+
+def get_user_repo_favorites(user_id: "int | str") -> dict:
+    """读取用户已关注项目：{repo_key: favorite_at}（Issue #4962）。
+
+    一次查询供列表批量标注 is_favorite/favorite_at，避免逐行 N+1。
+    """
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT repo_key, favorite_at FROM user_repo_favorites WHERE user_id=?",
+                  (user_id,))
+        return {r[0]: (r[1] or "") for r in c.fetchall()}
+
+def set_user_repo_favorite(user_id: "int | str", repo_key: str, favorite: bool = True) -> dict:
+    """关注/取消关注项目（幂等 set，Issue #4962）。
+
+    - 关注：已存在则**保留原 favorite_at**（重复关注不改变排序位次），返回当前状态；
+    - 取消：删除关注行，行不存在也视为成功（重复取消幂等）。
+    """
+    rk = str(repo_key or "").strip()
+    if favorite:
+        now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "INSERT OR IGNORE INTO user_repo_favorites (user_id, repo_key, favorite_at) "
+                "VALUES (?,?,?)", (user_id, rk, now))
+            _mg_db.commit()
+            c.execute(
+                "SELECT favorite_at FROM user_repo_favorites WHERE user_id=? AND repo_key=?",
+                (user_id, rk))
+            row = c.fetchone()
+        return {"repo_key": rk, "is_favorite": True, "favorite_at": (row[0] if row else now)}
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("DELETE FROM user_repo_favorites WHERE user_id=? AND repo_key=?",
+                  (user_id, rk))
+        _mg_db.commit()
+    return {"repo_key": rk, "is_favorite": False, "favorite_at": ""}
+
+def clear_user_repo_favorites(user_id: "int | str") -> None:
+    """清除用户关注记录（账号注销等收尾路径使用；日常取消关注走 set_user_repo_favorite）。"""
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("DELETE FROM user_repo_favorites WHERE user_id=?", (user_id,))
+        _mg_db.commit()
 
 def mark_user_repo_join(user_id: int, repo_key: str, is_join: bool = True, is_admin: bool = False):
     """标记用户已加入某仓库（user_repos.is_join），无对应缓存行则插入最小记录。"""
@@ -4352,6 +4420,7 @@ def has_user_repos(user_id: int) -> bool:
         return c.fetchone()[0] > 0
 
 init_user_repos_table()
+init_user_repo_favorites_table()
 
 def save_backend_agents(agents: list[dict], scope: str = "global", owner_id: str = "", host_name: str = ""):
     """[兼容别名] 见 save_agent_runtimes"""

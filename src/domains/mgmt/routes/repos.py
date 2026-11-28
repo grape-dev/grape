@@ -495,15 +495,19 @@ def _schedule_member_refresh(user: dict, providers: list[str]) -> bool:
     return True
 
 
-def _filter_repos(user_id: int, repos: list[dict], org_id: str = "") -> list[dict]:
+def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = "") -> list[dict]:
     """过滤仓库列表：返回用户身份可见的全部仓库（管理员 + 非管理员成员）。
 
     org_id 非空时组织隔离：
     - 已托管到当前组织的仓库 → 显示，is_hosted=true
     - 已托管到其他组织的仓库 → 隐藏（隔离）
     - 未托管的仓库 → 显示，用户可托管到当前组织
+
+    Issue #4962：附带关注字段（is_favorite/favorite_at），支持 q 名称子串过滤，
+    并始终按「关注优先」排序（关注组内 favorite_at 倒序，未关注组保持默认顺序）。
     """
     from src.kernel.repo_key import to_repo_key
+    favorites = user_db.get_user_repo_favorites(user_id) if user_id else {}
     # 获取所有托管仓库及其 org_id
     from src.kernel.session_manager import db as _db, db_lock as _dbl
     managed = {}
@@ -572,8 +576,29 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "") -> list[dic
             "created_at": r.get("created_at", "") or "",
             "org_id": (managed_org.get(repo_key, "") if in_managed else ""),
             "org_name": (managed_org_name.get(repo_key, "") if in_managed else ""),
+            # Issue #4962：关注状态（服务端持久化，两处视图共用同一 repo_key）
+            "is_favorite": repo_key in favorites,
+            "favorite_at": favorites.get(repo_key, ""),
         })
-    return result
+    return _apply_favorite_order(_filter_by_query(result, q))
+
+
+def _filter_by_query(repos: list[dict], q: str) -> list[dict]:
+    """按项目名称子串过滤（大小写不敏感、trim 首尾空白，Issue #4962）。"""
+    needle = (q or "").strip().lower()
+    if not needle:
+        return repos
+    return [r for r in repos
+            if needle in (r.get("name") or "").lower()
+            or needle in (r.get("full_name") or "").lower()]
+
+
+def _apply_favorite_order(repos: list[dict]) -> list[dict]:
+    """关注优先排序：关注组按 favorite_at 倒序，未关注组保持默认顺序（稳定）。"""
+    favorites = [r for r in repos if r.get("is_favorite")]
+    others = [r for r in repos if not r.get("is_favorite")]
+    favorites.sort(key=lambda r: r.get("favorite_at") or "", reverse=True)
+    return favorites + others
 
 
 def _platform_api_root(provider: str, owner: str, repo: str) -> str:
@@ -885,7 +910,7 @@ def _reauth_hint(provider: str, user: dict) -> "tuple[str, str]":
 
 
 @router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true).")
-def list_member_repos(user: dict = Depends(require_org_member), provider: str = "", refresh: int = 0):
+def list_member_repos(user: dict = Depends(require_org_member), provider: str = "", refresh: int = 0, q: str = ""):
     """获取用户可操作仓库列表：优先从 user_repos 缓存读取（stale-while-revalidate）。
 
     - 缓存未过期：直接返回（~10ms，不回源）。
@@ -1034,7 +1059,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
     if cached:
         expired = _is_expired()
         if not refresh and not expired:
-            return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id),
+            return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id, q=q),
                     "_cached": True, **_notice}
         # stale-while-revalidate：缓存过期时立即返回旧缓存，后台异步刷新
         # （singleflight 保证并发请求只回源一次），用户侧不等 VCS。
@@ -1056,7 +1081,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
                     f"returning cached rows")
             cached = user_db.get_user_repos(user["id"]) or cached
             expired = _is_expired()
-        result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id),
+        result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(cached), _broken_providers), org_id=_filter_org_id, q=q),
                   "_cached": not _waited, **_notice}
         if expired:
             result["_stale"] = True
@@ -1081,7 +1106,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         _deduped = _merge_member_repos([], all_repos, failed_providers)
         # 部分成功也落库（只替换取到数据的平台，失败平台旧缓存保留）
         _save_member_repos(user, _providers, _deduped, failed_providers)
-        return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers), org_id=_filter_org_id),
+        return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers), org_id=_filter_org_id, q=q),
                 **_notice, "_partial": True, "_reauth_provider": _reauth_provider}
     # 有平台需要重新授权且无任何结果：
     # - 显式 ?provider=<p>（定向请求）→ 仍抛 401，调用方明确要该平台数据；
@@ -1122,7 +1147,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         log.warning(f"member: stale probe start failed (non-fatal): {e}")
 
     # 部分平台失败时附加提示
-    result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(repos), _broken_providers), org_id=_filter_org_id), "_cached": False}
+    result = {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(repos), _broken_providers), org_id=_filter_org_id, q=q), "_cached": False}
     if failed_providers:
         result["_partial"] = True
         result["_failed_providers"] = failed_providers
@@ -2910,7 +2935,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
 
 
 @router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user.")
-def list_managed_repos(user: dict = Depends(require_org_member)):
+def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     org_id = user.get("org_id", "")
     # 个人组织放宽 org 过滤（方案A）：与 /repos/member 大堂口径一致，
     # 侧边栏下拉框显示 user_repos.is_join=1 的仓库（不论托管在哪个组织）
@@ -2930,7 +2955,8 @@ def list_managed_repos(user: dict = Depends(require_org_member)):
             r.get("webhook_id") or 0, r.get("webhook_url") or "", _wh_authority)
         for r in repos
     }
-    return {"repos": [{
+    _favorites = user_db.get_user_repo_favorites(user["id"])
+    _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
         "role": "Admin" if r["is_admin"] else "Member",
@@ -2957,7 +2983,39 @@ def list_managed_repos(user: dict = Depends(require_org_member)):
         "vcs_missing_since": r.get("vcs_missing_since", "") or "",
         "vcs_last_error_code": r.get("vcs_last_error_code", "") or "",
         "vcs_next_probe_at": r.get("vcs_next_probe_at", "") or "",
-    } for r in repos]}
+        # Issue #4962：关注状态（与「我的项目」同一 repo_key，两处一致）
+        "is_favorite": r["repo_key"] in _favorites,
+        "favorite_at": _favorites.get(r["repo_key"], ""),
+    } for r in repos]
+    return {"repos": _apply_favorite_order(_filter_by_query(_rows, q))}
+
+
+def _favorite_repo_key_or_400(repo_key: str) -> str:
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key((repo_key or "").strip())
+    if not rk or ":" not in rk or "/" not in rk.split(":", 1)[1]:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "INVALID_REPO_KEY",
+            "message": "repo_key 必须形如 <provider>:<owner>/<repo>"})
+    return rk
+
+
+@router.put("/favorite", operation_id="repos_favorite_add",
+            summary="Favorite a project",
+            description="Issue #4962: idempotently marks the repository as a favorite for the current user. Repeated favorite keeps the original favorite_at, so ordering is stable.")
+def add_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
+                      user: dict = Depends(require_org_member)):
+    rk = _favorite_repo_key_or_400(repo_key)
+    return user_db.set_user_repo_favorite(user["id"], rk, True)
+
+
+@router.delete("/favorite", operation_id="repos_favorite_remove",
+               summary="Unfavorite a project",
+               description="Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success.")
+def remove_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
+                         user: dict = Depends(require_org_member)):
+    rk = _favorite_repo_key_or_400(repo_key)
+    return user_db.set_user_repo_favorite(user["id"], rk, False)
 
 
 @router.post("/{owner}/{repo}/vcs-health/reset", operation_id="repos_vcs_health_reset",

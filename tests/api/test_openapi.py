@@ -334,6 +334,9 @@ EXPECTED_PUBLIC = {
     "repos_create": ("post", "/api/repos/create"),
     "repos_deploy_url": ("get", "/api/repos/deploy-url/{owner}/{repo_name}"),
     "repos_deploy_url_set": ("put", "/api/repos/deploy-url"),
+    # Issue #4962：项目关注（PUT 关注 / DELETE 取消，幂等 set）
+    "repos_favorite_add": ("put", "/api/repos/favorite"),
+    "repos_favorite_remove": ("delete", "/api/repos/favorite"),
     "repos_git_credential": ("get", "/api/repos/{owner}/{repo}/git-credential"),
     "repos_host": ("post", "/api/repos/host"),
     "repos_managed": ("get", "/api/repos/managed"),
