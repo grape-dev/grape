@@ -132,6 +132,28 @@ def record_outbound(provider: str, repo_key: str, content_type: str, content_id:
         return False
 
 
+def forget_outbound(provider: str, repo_key: str, content_type: str,
+                    content_id: str) -> int:
+    """Issue #4965：清除一条代发记录的内存 TTL 标记 + 持久台账行。
+
+    仅供「事件所属仓库 owner/维护者受控清除自循环标记」调用；返回删除的台账行数。
+    先清 TTL（否则删除持久行后 TTL 仍会在 300s 内命中原记录），再删持久行。
+    """
+    _cid = str(content_id or "")
+    if not provider or not repo_key or not content_type or not _cid:
+        return 0
+    with _TTL_LOCK:
+        _TTL_SET.pop(_ttl_key(provider, repo_key, content_type, _cid), None)
+    try:
+        _ensure_table()
+        return int(_pipeline.delete_outbound_ledger_by_cid(
+            provider, repo_key, content_type, _cid) or 0)
+    except Exception as e:  # noqa: BLE001 - 台账清理失败记日志，不阻断重派
+        log.warning(f"outbound_ledger forget failed (provider={provider}, "
+                    f"repo={repo_key}, type={content_type}, id={_cid}): {e}")
+        return 0
+
+
 def is_our_outbound(provider: str, repo_key: str, content_type: str, content_id: str,
                     content_hash: str = "", require_hash_for_edit: bool = True) -> bool:
     """读侧对账（S13）：命中 = 我们发的。查询异常一律返回 False（放行，零误杀）。
