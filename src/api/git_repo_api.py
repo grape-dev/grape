@@ -1498,6 +1498,49 @@ def _log_upstream_failure(method: str, provider: str, url: str, status_code: Any
                 f"| permanent={permanent} dedupe_key={key} folded_in_window=0 hint={hint}")
 
 
+# Issue #4992：labels 写（`POST /labels` / `PATCH /issues/{n}` 带非空 labels）的 403 归因。
+# 上游 APIG 网关对无 labels 写权限的会话直接吐裸 `CH.00000403 apig token has not permission`，
+# 与「凭据类型不支持该端点」与「身份无仓库写权限」两类原因混在一句里，agent 无法归因只能盲试。
+# 只在 labels 写路径二分原因码；非 labels 403 语义保持 `TOKEN_PERMISSION_INSUFFICIENT`（#4351 契约）。
+_LABELS_WRITE_CREDENTIAL_HINTS = ("apig", "token has not permission", "invalid token",
+                                  "token expired", "token is invalid", "token not exist",
+                                  "no permission to use token")  # 凭据/通道类（APIG 网关文案）
+_LABELS_WRITE_PERMISSION_HINTS = ("permission", "forbidden", "denied", "not allowed",
+                                  "not authorized", "insufficient scope", "权限", "无权")  # 上游权限拒绝类
+_LABELS_WRITE_ACTION_HINT = (
+    "labels 写（创建标签 / 给 Issue 打标签）需要仓库维护者级权限：请仓库维护者在仓库设置中"
+    "创建并授权标签后重试；当前身份一次失败即应转人工，重试或更换 token 均无效"
+)
+
+
+def _is_labels_write(method: str, url: str, body: Any) -> bool:
+    """是否 labels 写路径（单点判据：method + path + body，供 `_vcs_req` 归因）。
+
+    - `POST .../labels`（GitHub/GitCode/GitLab 同形态）→ labels 创建；
+    - `PATCH .../issues/{n}` 且 payload 的 `labels` 非空 → Issue 打标签。
+      空 labels 被翻译层丢弃（`apply_rules` 跳过空值），故「body 有非空 labels」等价于
+      「本次确实在写 labels」；纯 body/assignee/milestone_id 的 PATCH 不会被误分类。
+    """
+    path = str(url or "").split("?", 1)[0].rstrip("/")
+    _method = str(method or "").upper()
+    if _method == "POST" and path.endswith("/labels"):
+        return True
+    if _method in ("PATCH", "PUT") and re.search(r"/issues/[^/]+$", path):
+        if isinstance(body, dict):
+            return bool(body.get("labels"))
+    return False
+
+
+def _labels_write_403_error_code(message: str) -> str:
+    """labels 写 403 的原因码二分（未命中任何一类 → 回落既有 `TOKEN_PERMISSION_INSUFFICIENT`）。"""
+    text = str(message or "").lower()
+    if any(hint in text for hint in _LABELS_WRITE_CREDENTIAL_HINTS):
+        return "CREDENTIAL_TYPE_UNSUPPORTED"
+    if any(hint in text for hint in _LABELS_WRITE_PERMISSION_HINTS):
+        return "REPO_WRITE_PERMISSION_REQUIRED"
+    return "TOKEN_PERMISSION_INSUFFICIENT"
+
+
 def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None = None):
     """按 provider 注册表分发原生 API 调用（新增 provider=加模块）。
 
@@ -1584,6 +1627,16 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 })
         except Exception as _ase:  # noqa: BLE001 - 分类失败保持原 4xx 语义
             log.debug(f"_vcs_req: account security classify skipped: {_ase}")
+        # Issue #4992：仅 labels 写路径的 403 再二分原因码（凭据/通道类 vs 身份无写权限），
+        # 后者追加可行动提示；非 labels 写 403 与 401 语义保持原样（#4351 契约不回归）。
+        # 账号安全策略已归因时不覆盖其 error_code（#6026 优先）。
+        if _detail.get("error_code") == "TOKEN_PERMISSION_INSUFFICIENT":
+            _error_code = "TOKEN_PERMISSION_INSUFFICIENT"
+            if e.status_code == 403 and _is_labels_write(method, url, body):
+                _error_code = _labels_write_403_error_code(e.message or "")
+                if _error_code == "REPO_WRITE_PERMISSION_REQUIRED":
+                    _detail["message"] = f"{msg}；{_LABELS_WRITE_ACTION_HINT}"
+            _detail["error_code"] = _error_code
         raise HTTPException(status_code=e.status_code, detail=_detail)
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")
