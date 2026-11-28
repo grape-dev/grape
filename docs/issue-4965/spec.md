@@ -20,3 +20,16 @@
 4. 每次清除写入审计，含 actor/repo_key/seq/时间/原因；
 5. 重派失败错误响应携带指向自助入口的动作标识；
 6. 未被拦截事件的重派流程与拦截判定结果不变，现有测试通过。
+
+## 影响面与原子性（QA 复审判定对齐）
+- **清除与重派原子性**：校验（仓库 owner/维护者 + 原因必填）在重派前完成；标记清除与审计
+  放在**重派真正成功之后**执行。重派失败（含 #4088 评论幂等 409、入队失败）不清除任何标记，
+  因此不会产生「已清除未重派」半完成态。
+- **event_skipped 删除影响面**：该表无事件 seq 列，清除口径与既有拦截判定同源、为
+  「repo_key + issue_id + event_type + reason」**事件类型级**——会一并清除同 issue 同类型的
+  自循环留痕。清除结果中的 `clear_scope=issue_type_level` 会写入审计，显式标注影响面；
+  代发台账仍按精确 `(provider, repo_key, content_type, content_id)` 删除。
+- **跨进程 TTL 失效**：部署默认多 worker（`scripts/start-worker.py` `_DEFAULT_WORKERS=2`）。
+  `forget_outbound` 除弹本进程 TTL 外，还写持久清除墓碑（meta），`is_our_outbound` 在 TTL
+  命中时核对墓碑，晚于该 TTL 写入的清除视为已失效，避免其它 worker 300s 内仍判命中。
+
