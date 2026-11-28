@@ -2518,7 +2518,10 @@ def _pr_info_from(pr: dict, provider: str, owner: str, repo: str) -> dict:
             "head": _pr_ref_of(pr.get("head")), "base": _pr_ref_of(pr.get("base"))}
 
 
-_PR_TITLE_LOOKUP_MAX = 2      # 待澄清/待审核卡片最多补几条 PR 标题（防远端调用放大）
+# 一次通知最多补 2 条 PR 标题：待澄清/待审核正文通常只引用 0~2 个 PR，
+# 每条要多打一次远端 PR 详情（客户端超时 15s），上限 2 把最坏耗时钉在两次调用内。
+_PR_TITLE_LOOKUP_MAX = 2
+_PR_TITLE_LINE_MAX = 120      # 「#号 + 标题」整行上限，超出截断（卡片再按字段宽度二次裁剪）
 
 
 def _pr_nums_from_notify_text(*texts) -> list:
@@ -2557,7 +2560,7 @@ def _resolve_pr_titles(repo_key: str, *texts) -> list:
             if not isinstance(detail, dict) or detail.get("error"):
                 continue
             _t = str(detail.get("title") or "").strip()
-            out.append((f"#{n} {_t}".strip())[:120])
+            out.append((f"#{n} {_t}".strip())[:_PR_TITLE_LINE_MAX])
         return out
     except Exception as e:  # noqa: BLE001 - never block a notification on title lookup
         log.warning(f"[im-notify] resolve pr titles repo={repo_key} failed: {e}")

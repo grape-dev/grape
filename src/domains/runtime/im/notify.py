@@ -111,7 +111,11 @@ def issue_url(repo_key: str, issue_number: int) -> str:
         return ""
 
 
-def _clip(v: Any, n: int = 60) -> str:
+# 卡片字段截断长度：飞书 fields 区一行约 30 个汉字，60 字符可容两行且不至于把卡片撑高
+_CARD_FIELD_CLIP = 60
+
+
+def _clip(v: Any, n: int = _CARD_FIELD_CLIP) -> str:
     """卡片字段值截断（标题类文本可能很长，字段块不换行）。"""
     s = str(v or "").strip()
     return s if len(s) <= n else s[: n - 1] + "…"
