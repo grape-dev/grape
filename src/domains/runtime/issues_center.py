@@ -2151,19 +2151,23 @@ async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
         log.warning(f"Task notify _run_notify error: {e}")
 
 async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
-                               questions: str, repo_key: str, issue_number: int, cfg: dict):
+                               questions: str, repo_key: str, issue_number: int, cfg: dict,
+                               issue_title: str = ""):
     """待澄清通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_notify 同规约）。
 
     进入 awaiting_input 的语义就是「等用户输入」，必须主动触达用户；fd：本人 chat bot（open_id 为 app 级）。
+    issue_title / PR 标题（正文里带 PR 号时 best-effort 取）让卡片说清问的是哪份需求。
     """
     try:
         from src.kernel.repo_key import from_repo_key
         if conv_id:
             try:
-                _tpl = (f"❓ 需要你补充信息 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"{questions}")
-                add_message(conv_id, "agent", _tpl)
+                _lines = [f"❓ 需要你补充信息 · Issue #{issue_number}", "",
+                          f"仓库: {from_repo_key(repo_key)}"]
+                if (issue_title or "").strip():
+                    _lines.append(f"标题: {issue_title}")
+                _lines += ["", questions]
+                add_message(conv_id, "agent", "\n".join(_lines))
                 log.info(f"Task awaiting: questions written to conv={conv_id} (no chat-agent)")
             except Exception as e:
                 log.warning(f"Task awaiting: template write failed: {e}")
@@ -2173,10 +2177,12 @@ async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: st
         # 否则 D105 后所有 UUID 用户都会退化成 skipped_no_ctx（#4158 事故形态）。
         # A4：全渠道扇出（微信/企微/Slack/企微等没有卡片就降级文本+回数字）
         from src.domains.runtime.im.notify import notify_user
+        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key, questions)
         notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
                        if (questions or "").strip() else "Agent 需要你补充信息。")
         _res = await notify_user(user_id, "awaiting", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id)
+                                 issue_number=issue_number, conv_id=conv_id,
+                                 issue_title=issue_title, pr_titles=_pr_titles)
         if _res.get("sent"):
             _im_notify_counter("sent_ok")
         else:
@@ -2192,20 +2198,24 @@ async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: st
 
 async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
                                      review_points: str, references: str,
-                                     repo_key: str, issue_number: int, cfg: dict):
+                                     repo_key: str, issue_number: int, cfg: dict,
+                                     issue_title: str = ""):
     """待审核通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_awaiting_notify 同规约）。
 
     进入 pending_review 的语义就是「交付审核点请用户拍板」，必须主动触达用户；本机本人 chat bot（open_id 为 app 级）。
+    带 issue 标题；references/review_points 里出现 PR 号时再补 PR 标题（best-effort，取不到就只留编号）。
     """
     try:
         from src.kernel.repo_key import from_repo_key
         _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
         if conv_id:
             try:
-                _tpl = (f"🔎 需要你审核确认 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"{review_points}{_refs_suffix}")
-                add_message(conv_id, "agent", _tpl)
+                _lines = [f"🔎 需要你审核确认 · Issue #{issue_number}", "",
+                          f"仓库: {from_repo_key(repo_key)}"]
+                if (issue_title or "").strip():
+                    _lines.append(f"标题: {issue_title}")
+                _lines += ["", f"{review_points}{_refs_suffix}"]
+                add_message(conv_id, "agent", "\n".join(_lines))
                 log.info(f"Issue pending-review: review points written to conv={conv_id} (no chat-agent)")
             except Exception as e:
                 log.warning(f"Issue pending-review: template write failed: {e}")
@@ -2215,10 +2225,13 @@ async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_
         # 否则 D105 后待审核通知对 UUID 用户永远 reason=skipped_no_ctx（#4158 事故形态）。
         # A4：全渠道扇出（待审核 = 必须主动触达，用户可能只开着某一个渠）
         from src.domains.runtime.im.notify import notify_user
+        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key,
+                                             references, review_points)
         notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
                        if (review_points or "").strip() else "请审核确认交付结果。")
         _res = await notify_user(user_id, "pending_review", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id)
+                                 issue_number=issue_number, conv_id=conv_id,
+                                 issue_title=issue_title, pr_titles=_pr_titles)
         if _res.get("sent"):
             _im_notify_counter("sent_ok")
         else:
@@ -2340,7 +2353,8 @@ def _schedule_pending_review_notify(repo_key: str, issue_number: int,
         _fire_notify_coro(_run_pending_review_notify(
             targets["ctx"], targets["api"], targets["user_id"], targets["conv_id"],
             targets["open_id"], review_points or "请审核确认交付结果", references or "",
-            repo_key, _num, targets["cfg"]))
+            repo_key, _num, targets["cfg"],
+            targets.get("title") or ""))
     except Exception as e:
         log.warning(f"[im-notify] schedule pending-review notify {repo_key}#{issue_number} failed: {e}")
 
@@ -2360,7 +2374,8 @@ def _schedule_awaiting_notify(repo_key: str, issue_number: int, questions: str):
         _fire_notify_coro(_run_awaiting_notify(
             targets["ctx"], targets["api"], targets["user_id"], targets["conv_id"],
             targets["open_id"], questions or "Agent 需要你补充信息。",
-            repo_key, _num, targets["cfg"]))
+            repo_key, _num, targets["cfg"],
+            targets.get("title") or ""))
     except Exception as e:
         log.warning(f"[im-notify] schedule awaiting notify {repo_key}#{issue_number} failed: {e}")
 
@@ -2501,6 +2516,52 @@ def _pr_info_from(pr: dict, provider: str, owner: str, repo: str) -> dict:
         _url = _pr_web_url_fallback(provider, owner, repo, _n)
     return {"number": _n, "title": str(pr.get("title") or ""), "url": _url,
             "head": _pr_ref_of(pr.get("head")), "base": _pr_ref_of(pr.get("base"))}
+
+
+_PR_TITLE_LOOKUP_MAX = 2      # 待澄清/待审核卡片最多补几条 PR 标题（防远端调用放大）
+
+
+def _pr_nums_from_notify_text(*texts) -> list:
+    """通知正文里的 PR 号（「PR #123」/ pulls/123 / merge_requests/123 / !123），保序去重有界。"""
+    import re as _re
+    nums: list = []
+    for t in texts:
+        for m in _re.finditer(r"(?:pulls?/|merge_requests/|PR\s*#?|!)(\d{1,6})",
+                              str(t or ""), _re.I):
+            n = int(m.group(1))
+            if n and n not in nums:
+                nums.append(n)
+    return nums[:_PR_TITLE_LOOKUP_MAX]
+
+
+def _resolve_pr_titles(repo_key: str, *texts) -> list:
+    """从通知正文解析 PR 号 → 取 PR 标题（best-effort：无号/无 token/远端失败都返回空）。
+
+    仅用于「待澄清 / 待审核」通知卡片补一行 PR 标题，绝不阻塞主流程：
+    正文里没有 PR 号时连 VCS 客户端都不建。
+    """
+    try:
+        nums = _pr_nums_from_notify_text(*texts)
+        if not nums:
+            return []
+        client = _pr_vcs_client(repo_key)
+        if client is None:
+            return []
+        out: list = []
+        for n in nums:
+            try:
+                detail = client.get_pr(int(n))
+            except Exception as e:
+                log.warning(f"[im-notify] pr title lookup #{n} error: {e}")
+                continue
+            if not isinstance(detail, dict) or detail.get("error"):
+                continue
+            _t = str(detail.get("title") or "").strip()
+            out.append((f"#{n} {_t}".strip())[:120])
+        return out
+    except Exception as e:
+        log.warning(f"[im-notify] resolve pr titles repo={repo_key} failed: {e}")
+        return []
 
 
 def _pr_related_issue_nums(pr: dict) -> set:

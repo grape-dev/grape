@@ -51,7 +51,8 @@ _DEDUPE_TTL = 90.0        # 同一事件去重窗口（秒）
 _PENDING_TTL = 1800.0     # 回数字选择的有效期（30 分钟）
 
 # outbox payload 的统一键集（入队与消费重建卡片共用一份口径——QA #1314 S5 data clump）
-_PAYLOAD_KEYS = ("kind", "text", "repo_key", "issue_number", "conv_id", "user_id", "note")
+_PAYLOAD_KEYS = ("kind", "text", "repo_key", "issue_number", "conv_id", "user_id", "note",
+                 "issue_title", "pr_titles")
 
 _DEDUPE: dict[str, float] = {}
 _STATS: dict[str, int] = {
@@ -110,8 +111,15 @@ def issue_url(repo_key: str, issue_number: int) -> str:
         return ""
 
 
+def _clip(v: Any, n: int = 60) -> str:
+    """卡片字段值截断（标题类文本可能很长，字段块不换行）。"""
+    s = str(v or "").strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
 def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 0,
-               conv_id: str = "", note: str = "", numbered: bool = False) -> Any:
+               conv_id: str = "", note: str = "", numbered: bool = False,
+               issue_title: str = "", pr_titles: Optional[Iterable[str]] = None) -> Any:
     """通知内容 → Card IR（同一份内容各渠道自行渲染，业务层不出现平台格式）。"""
     from src.domains.runtime.im.channel.card import (
         Action, ButtonStyle, Card, Tone, fields_block, row_block, select_block,
@@ -135,6 +143,13 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
             pairs.append(("📦 仓库", repo_key))
     if issue_number:
         pairs.append(("🎯 Issue", f"#{issue_number}"))
+    # 待澄清 / 待审核这类「用户要拍板」的通知：带上 Issue 标题（以及关联 PR 标题），
+    # 否则卡片只有 #1234 一个编号，用户得回平台才知道要审什么。
+    if _clip(issue_title):
+        pairs.append(("📝 标题", _clip(issue_title)))
+    for _pt in list(pr_titles or [])[:2]:
+        if _clip(_pt):
+            pairs.append(("🔀 PR", _clip(_pt)))
     if pairs:
         blocks.append(fields_block(*pairs))
 
@@ -173,10 +188,14 @@ def build_cards_from_payload(payload: dict) -> tuple:
     conv_id = str(payload.get("conv_id", ""))
     note = str(payload.get("note", ""))
     kind = str(payload.get("kind", "task"))
+    issue_title = str(payload.get("issue_title", "") or "")
+    pr_titles = [str(x) for x in (payload.get("pr_titles") or []) if str(x or "").strip()]
     card = build_card(kind, text=text, repo_key=repo_key, issue_number=issue_number,
-                      conv_id=conv_id, note=note)
+                      conv_id=conv_id, note=note, issue_title=issue_title,
+                      pr_titles=pr_titles)
     text_card = build_card(kind, text=text, repo_key=repo_key, issue_number=issue_number,
-                           conv_id=conv_id, note=note, numbered=True)
+                           conv_id=conv_id, note=note, numbered=True,
+                           issue_title=issue_title, pr_titles=pr_titles)
     return card, text_card
 
 
@@ -414,15 +433,21 @@ async def _deliver(engine, target: dict, chat_id: str, card,
 
 
 def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
-                  conv_id: str, uid: int | str, note: str) -> dict:
+                  conv_id: str, uid: int | str, note: str,
+                  issue_title: str = "", pr_titles: Optional[Iterable[str]] = None) -> dict:
     """入队 payload（键集 = _PAYLOAD_KEYS，消费侧 build_cards_from_payload 同口径）。
 
     ``user_id`` 统一走 ``norm_uid``：数字仍是 int（兼容既有消费侧），UUID 保留字符串
     （Issue #3510）。不要再在消费侧对它做裸 ``int()``。
+
+    ``issue_title`` / ``pr_titles``：待澄清、待审核卡片要能说清「审的是哪份需求/哪个 PR」，
+    没有就留空（消费侧渲染时跳过对应字段）。
     """
     return {"kind": kind, "text": text, "repo_key": repo_key or "",
             "issue_number": native_issue_number(issue_number or 0), "conv_id": conv_id or "",
-            "user_id": norm_uid(uid), "note": note}
+            "user_id": norm_uid(uid), "note": note,
+            "issue_title": str(issue_title or "").strip(),
+            "pr_titles": [str(x).strip() for x in (pr_titles or []) if str(x or "").strip()]}
 
 
 def _event_bucket() -> str:
@@ -459,7 +484,9 @@ async def _backfill_existing_row(track: str, ctype: str,
 
 async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                          repo_key: str, issue_number: int, conv_id: str,
-                         note: str, eng, dedupe: bool, OB) -> None:
+                         note: str, eng, dedupe: bool, OB,
+                         issue_title: str = "",
+                         pr_titles: Optional[Iterable[str]] = None) -> None:
     """单渠道：入队 → 认领 → 投递 → 落终态（notify_user 的循环体，QA #1314 S2 抽取）。"""
     sent: list = target.setdefault("_sent", [])
     failed: list = target.setdefault("_failed", [])
@@ -468,7 +495,8 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
     ctype = str(target.get("channel_type") or "")
     cid = str(target.get("chat_id") or "") or await asyncio.to_thread(p2p_chat_id, inst)
 
-    payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, note)
+    payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, note,
+                            issue_title=issue_title, pr_titles=pr_titles)
     track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst) if OB else ""
     inserted = False
     if OB is not None and track:
@@ -598,7 +626,9 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
 async def notify_user(user_id: int | str, kind: str, text: str, *,
                       repo_key: str = "", issue_number: int = 0, conv_id: str = "",
                       targets: Optional[Iterable[dict]] = None,
-                      engine: Any = None, dedupe: bool = True) -> dict:
+                      engine: Any = None, dedupe: bool = True,
+                      issue_title: str = "",
+                      pr_titles: Optional[Iterable[str]] = None) -> dict:
     """主动通知该用户的全部已连接渠道（每渠独立成败）。
 
     targets：测试/特殊场景显式指定（[{installation_id, channel_type, chat_id?}]）；
@@ -640,7 +670,8 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
         _handle_target(target, uid=uid, kind=kind, text=text,
                        repo_key=repo_key, issue_number=issue_number,
                        conv_id=conv_id, note=note, eng=eng,
-                       dedupe=dedupe, OB=OB)
+                       dedupe=dedupe, OB=OB,
+                       issue_title=issue_title, pr_titles=pr_titles)
         for target in pick
     ])
 
