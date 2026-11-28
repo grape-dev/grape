@@ -39,6 +39,11 @@ jobs:
         # makes Vue overwrite the reactive state with the DOM node: lists render
         # empty and array calls throw (event detail chat panel regression).
         run: node tests/js/test_view_ref_shadow.js
+      - name: Scene inline edit save-on-blur guard (tests/js)
+        # The scene detail header name/description editors must commit on blur
+        # (clicking outside), not only on Enter — and must not double-submit the
+        # edit when Enter already closed the editor.
+        run: node tests/js/test_scene_inline_edit_blur.js
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。
