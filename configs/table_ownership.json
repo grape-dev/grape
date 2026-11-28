@@ -134,7 +134,6 @@
     "skill_category": "mgmt",
     "skill_likes": "mgmt",
     "takeover_sessions": "runtime",
-    "issue_review_approvals": "runtime",
     "task_messages": "runtime",
     "grape_t_task_proxy_tokens": "mgmt",
     "unified_user_mapping": "mgmt",

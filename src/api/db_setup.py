@@ -9624,11 +9624,6 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
-# B′：接管 review 二次批准台账（coding 不能自审；用户级凭据批准后才执行 review-pass）。
-from src.domains.runtime.migrations.ensure_issue_review_approvals_table import (
-    MIGRATION as _M_REVIEW_APPROVALS,
-)
-register_migration(**_M_REVIEW_APPROVALS)
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),

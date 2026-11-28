@@ -169,6 +169,19 @@ def test_takeover_review_pass_changes_status_and_audits():
     assert created_at  # 何时
 
 
+def test_coding_takeover_review_pass_is_not_gated_by_agent_name():
+    """场景可无 QA：coding 接管是当前节点 owner 时，review-pass 按原语义执行。"""
+    cid = _seed_issue()
+    _seed_takeover(agent="coding")
+    _set_user(_takeover_user(agent_type="coding"))
+    r = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["changed"] is True, body
+    assert body["status"] == "processing"
+    assert _status(cid) == "processing"
+
+
 def test_takeover_review_reject_changes_status_and_audits():
     cid = _seed_issue()
     _seed_takeover()
