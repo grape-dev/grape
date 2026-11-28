@@ -170,7 +170,8 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
 
     # S-4：finish 申请后只能读；push 必须等用户确认完成。
-    if str(user.get("auth_type") or "") == "takeover" and request.method == "POST":
+    # 只冻结 push；info/refs 与 upload-pack（clone/fetch）仍可读。
+    if str(user.get("auth_type") or "") == "takeover" and suffix == "git-receive-pack":
         try:
             from src.domains.runtime import public as _rt_public
             _task_id = str(user.get("session_key") or "").split(":", 1)[-1]

@@ -143,6 +143,26 @@ def test_finish_pending_blocks_proxy_push(monkeypatch):
     assert called == []
 
 
+def test_finish_pending_allows_proxy_fetch(monkeypatch):
+    called = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request.url.path)
+        return httpx.Response(200, stream=httpx.ByteStream(b"pack"))
+
+    monkeypatch.setattr(gp, "_user_from_token", lambda token: dict(_USER))
+    monkeypatch.setattr(gp, "_repo_token", lambda *a, **k: "BOT")
+    monkeypatch.setattr(gp, "clone_url", lambda repo_key: "https://up.example/o/r.git")
+    monkeypatch.setattr(gp, "clone_auth_header", lambda *a: "Basic BOT")
+    monkeypatch.setattr(gp, "_UPSTREAM_TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setattr("src.domains.runtime.public.takeover_finish_requested_any",
+                        lambda _task: True)
+    r = _client.post("/api/git-proxy/example-user/demo.git/git-upload-pack",
+                     headers=_basic("tko_x"), content=b"want")
+    assert r.status_code == 200, r.text
+    assert called == ["/o/r.git/git-upload-pack"]
+
+
 def test_proxy_clone_url_uses_proxy_path():
     from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url
     assert proxy_clone_url("gitcode:example-user/demo", "https://grape.example.com/") == \
