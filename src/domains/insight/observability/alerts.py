@@ -1478,13 +1478,15 @@ def visible_runtime_dim_keys(user: Dict[str, Any], repo_keys: List[str]) -> List
     try:
         # 可见性口径与 _cred_visibility 一致：非个人组织按 org_id，指定仓库按 global+本人+该仓，否则 global+本人
         _org_id = str(user.get("org_id") or "") if isinstance(user, dict) else ""
+        # `org_id` 为空或 '0'（会话没落在真实组织上）按个人空间口径；否则组织隔离会把这些
+        # 设备（owner_name 命中但 org 为空）全滤掉，用户永远看不到设备级静默告警。
         _is_personal = True
-        if _org_id:
+        if _org_id and _org_id != "0":
             try:
                 from src.domains.mgmt.public import is_org_personal
                 _is_personal = is_org_personal(_org_id)
             except Exception:
-                _is_personal = False
+                _is_personal = True
         ids = _rt_alerts.credential_ids_visible(
             org_id=_org_id, personal_org=_is_personal,
             uname=(user.get("username") or "") if isinstance(user, dict) else "",
