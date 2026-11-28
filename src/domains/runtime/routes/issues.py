@@ -676,10 +676,16 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "
             # 16 failure_info（Issue #4902：事件级终态语义输入）。
             # 本视图不取 structured_output/agent_logs（Issue 列表一次加载全仓库事件，
             # 不加载整份执行日志）。
+            # Issue #4902 复审：failure_info 为后加列，存量库可能缺失——与事件写入
+            # 路径同口径做列存在性探测，缺失时以 NULL 占位保持列序稳定。
+            from src.domains.runtime.event_store import _events_column_exists
+            _fi_select = ("failure_info"
+                          if _events_column_exists(c, "failure_info")
+                          else "NULL AS failure_info")
             c.execute(
                 f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, "
                 f"created_at, entity_type, runtime, skill, result, completed_at, repo_key, "
-                f"exit_code, failure_info "
+                f"exit_code, {_fi_select} "
                 f"FROM events WHERE repo_key IN ({placeholders}) AND issue_id!=''{_num_clause} ORDER BY seq ASC",
                 repo_keys + _num_params)
             rows = c.fetchall()
