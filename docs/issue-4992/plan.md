@@ -5,8 +5,10 @@
 `src/api/git_repo_api.py::_vcs_req`（上游 `UpstreamAPIError` 的 401/403 分支，`#4351` 已在该处附加
 `error_code`）。labels 写信号取自 method + path + body，不改任何端点调用签名：
 
-- `_is_labels_write(method, url, body)`：`POST .../labels`；或 `PATCH .../issues/{n}` 且
-  `body["labels"]` 非空（翻译层 `apply_rules` 会丢弃空值，故「非空」即「本次确实在写 labels」）。
+- `_is_labels_write(method, url, body)`：`POST .../labels`；`PATCH .../issues/{n}` 或
+  `PATCH .../pulls/{n}` 且 `body["labels"]` 非空（翻译层 `apply_rules` 会丢弃空值，故「非空」即
+  「本次确实在写 labels」）。PR 标签通道按平台二分：GitHub 走 `PATCH /issues/{n}`
+  （`pr_labels_via_issues`），GitCode/Gitee/GitLab 直接进 `PATCH /pulls/{n}` body（复审 Optional 补齐）。
 - `_labels_write_403_error_code(message)`：文案命中 apig/token 通道类 → `CREDENTIAL_TYPE_UNSUPPORTED`；
   命中权限拒绝类 → `REPO_WRITE_PERMISSION_REQUIRED`（并追加可行动提示）；否则回落
   `TOKEN_PERMISSION_INSUFFICIENT`。
@@ -26,9 +28,11 @@
 
 ## 测试
 
-`tests/api/test_issue_4992_labels_write_403_reasons.py`：labels 写判据参数化、两类原因码
-（`create_label` / `update_issue` 双入口）、未命中回落、非 labels 403 回归、401 不参与二分、
-去掉 labels 后 body/assignee/milestone_id 成功回归、带 labels 成功路径 payload 对照。
+`tests/api/test_issue_4992_labels_write_403_reasons.py`：labels 写判据参数化（含 `PATCH /pulls/{n}`
+PR 标签通道）、两类原因码（`create_label` / `update_issue` / `update_pull` 三入口）、未命中回落、
+非 labels 403 回归、401 不参与二分、去掉 labels 后 body/assignee/milestone_id 成功回归、带 labels
+成功路径 payload 对照。本套件与 `test_issue_4351_comment_credential_receipt.py` 已登记
+`.github/workflows/lint.yml` 的 lint job（复审 Required CI 门禁）。
 
 ## 文档
 

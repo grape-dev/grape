@@ -1517,15 +1517,19 @@ def _is_labels_write(method: str, url: str, body: Any) -> bool:
     """是否 labels 写路径（单点判据：method + path + body，供 `_vcs_req` 归因）。
 
     - `POST .../labels`（GitHub/GitCode/GitLab 同形态）→ labels 创建；
-    - `PATCH .../issues/{n}` 且 payload 的 `labels` 非空 → Issue 打标签。
+    - `PATCH .../issues/{n}` 且 payload 的 `labels` 非空 → Issue 打标签；
+    - `PATCH/PUT .../pulls/{n}` 且 payload 的 `labels` 非空 → PR 打标签。
+      PR 标签通道按平台二分：GitHub 走 `PATCH /issues/{n}`（`pr_labels_via_issues`），
+      GitCode/Gitee/GitLab 直接进 `PATCH /pulls/{n}` body（见 `update_pull`）——两条
+      通道都要覆盖，否则这些平台的 PR 标签写 403 仍回落 `TOKEN_PERMISSION_INSUFFICIENT`。
       空 labels 被翻译层丢弃（`apply_rules` 跳过空值），故「body 有非空 labels」等价于
-      「本次确实在写 labels」；纯 body/assignee/milestone_id 的 PATCH 不会被误分类。
+      「本次确实在写 labels」；纯 body/title/state/assignee/milestone_id 的 PATCH 不会被误分类。
     """
     path = str(url or "").split("?", 1)[0].rstrip("/")
     _method = str(method or "").upper()
     if _method == "POST" and path.endswith("/labels"):
         return True
-    if _method in ("PATCH", "PUT") and re.search(r"/issues/[^/]+$", path):
+    if _method in ("PATCH", "PUT") and re.search(r"/(issues|pulls)/[^/]+$", path):
         if isinstance(body, dict):
             return bool(body.get("labels"))
     return False

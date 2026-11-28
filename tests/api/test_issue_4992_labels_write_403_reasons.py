@@ -77,6 +77,13 @@ def _patches(calls):
     ("PATCH", "https://api.gitcode.com/api/v5/repos/a/issues/640", {"labels": ""}, False),
     ("PATCH", "https://api.gitcode.com/api/v5/repos/a/issues/640", {"labels": []}, False),
     ("PATCH", "https://api.gitcode.com/api/v5/repos/a/issues/640", {"body": "x"}, False),
+    # Issue #4992 复审 Optional：GitCode/Gitee/GitLab 的 PR 标签写在 PATCH /pulls/{n} body
+    ("PATCH", "https://api.gitcode.com/api/v5/repos/a/b/pulls/77", {"labels": "bug"}, True),
+    ("PATCH", "https://api.gitcode.com/api/v5/repos/a/b/pulls/77/", {"labels": ["bug"]}, True),
+    ("PATCH", "https://api.gitcode.com/api/v5/repos/a/b/pulls/77", {"labels": ""}, False),
+    ("PATCH", "https://api.gitcode.com/api/v5/repos/a/b/pulls/77", {"labels": []}, False),
+    ("PATCH", "https://api.gitcode.com/api/v5/repos/a/b/pulls/77", {"state": "closed"}, False),
+    ("PATCH", "https://api.gitcode.com/api/v5/repos/a/b/pulls/77", {"title": "x", "body": "y"}, False),
     ("POST", "https://api.gitcode.com/api/v5/repos/a/b/issues/640/comments",
      {"body": "hi"}, False),
 ])
@@ -203,3 +210,42 @@ def test_update_issue_with_labels_success_keeps_labels_payload(monkeypatch):
                      user=_USER, p=_P)
     payload = _patches(calls)[0]["body"]
     assert payload.get("labels") == "bug,P1", f"gitcode labels 通道为逗号字符串：{payload}"
+
+
+# ---------- ⑤ PR 标签写（GitCode/Gitee/GitLab 的 PATCH /pulls/{n} body）----------
+
+def test_update_pull_with_labels_403_gitcode_channel_requires_repo_write_permission(monkeypatch):
+    """PR 标签写走 PATCH /pulls/{n} body（pr_labels_via_issues=False）→ 与 Issue 标签同口径归因。"""
+    calls = _wire_failure(monkeypatch, _DENIED_TEXT)
+    monkeypatch.setattr(gra, "_pr_labels_via_issues", lambda p: False)
+    with pytest.raises(HTTPException) as ei:
+        gra.update_pull("grape-dev", "grape", 77, gra.PRUpdateBody(labels="bug"),
+                        user=_USER, p=_P)
+    exc = ei.value
+    assert exc.status_code == 403
+    assert exc.detail["error_code"] == "REPO_WRITE_PERMISSION_REQUIRED"
+    assert _DENIED_TEXT in exc.detail["message"], "上游 message 仍是主体（不替换）"
+    assert "维护者" in exc.detail["message"], "需附可行动提示"
+    pulls = [c for c in _patches(calls) if c["url"].split("?")[0].rstrip("/").endswith("/pulls/77")]
+    assert pulls and pulls[0]["body"].get("labels") == "bug", "GitCode 通道 labels 进 PATCH /pulls"
+
+
+def test_update_pull_with_labels_403_apig_is_credential_type_unsupported(monkeypatch):
+    calls = _wire_failure(monkeypatch, _APIG_TEXT)
+    monkeypatch.setattr(gra, "_pr_labels_via_issues", lambda p: False)
+    with pytest.raises(HTTPException) as ei:
+        gra.update_pull("grape-dev", "grape", 77, gra.PRUpdateBody(labels="bug"),
+                        user=_USER, p=_P)
+    assert ei.value.detail["error_code"] == "CREDENTIAL_TYPE_UNSUPPORTED"
+
+
+def test_update_pull_state_only_403_keeps_token_permission_insufficient(monkeypatch):
+    """非 labels 的 PR PATCH（state/title/body）403 不参与二分（#4351 契约）。"""
+    _wire_failure(monkeypatch, _DENIED_TEXT)
+    monkeypatch.setattr(gra, "_pr_labels_via_issues", lambda p: False)
+    with pytest.raises(HTTPException) as ei:
+        gra.update_pull("grape-dev", "grape", 77, gra.PRUpdateBody(state="closed"),
+                        user=_USER, p=_P)
+    exc = ei.value
+    assert exc.detail["error_code"] == "TOKEN_PERMISSION_INSUFFICIENT"
+    assert "维护者" not in exc.detail["message"], "非 labels 路径不追加 labels 提示"
