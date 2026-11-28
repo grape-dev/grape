@@ -168,6 +168,14 @@ jobs:
           python -m pytest -q tests/runtime/im/test_issue_3735_feishu_session_lifecycle.py \
                             tests/runtime/im/test_issue_3897_feishu_endpoint_session.py \
                             tests/runtime/im/test_feishu_group_mention_gate.py
+      - name: IM bind validation / group help delivery / notify titles regression
+        # 本单新增三组用例此前只在本地跑，未接入 CI 白名单：绑定入口校验（拼错仓库不落库、
+        # 旧绑定不变）、群内点帮助的投递位置、待澄清/待审核卡片携带 Issue 与 PR 标题。
+        # 这三条不变量在 CI 里无覆盖时，退回旧写法不会变红。
+        run: |
+          python -m pytest -q tests/runtime/im/test_im_bind_repo_validation.py \
+                            tests/runtime/im/test_im_help_group_delivery.py \
+                            tests/runtime/im/test_im_notify_titles.py
       - name: Scenes branch ref / upstream 4xx mapping regression (issue #3922 / #4169)
         # PR #2190 复审 Optional：本单新增的「明细 JSON 抽可读原因 / 凭据脱敏（含 JSON
         # 形态）/ refs 前置校验」用例此前只在本地跑，CI 无入口，防泄露与 4xx 口径

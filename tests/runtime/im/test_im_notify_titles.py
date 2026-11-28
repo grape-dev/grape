@@ -9,10 +9,10 @@ import os
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.runtime.im import notify as N  # noqa: E402
-from src.domains.runtime import issues_center as IC  # noqa: E402
+from src.domains.runtime import issues_center as IC
+from src.domains.runtime.im import notify as N
 
 
 def _fields(card):
@@ -124,7 +124,7 @@ def test_awaiting_notify_passes_issue_title(monkeypatch):
     asyncio.run(IC._run_awaiting_notify(None, None, 1, "", "", "需要补充复现步骤",
                                         "gitcode:o/r", 7, {},
                                         issue_title="需求标题"))
-    kind, text, kw = captured[-1]
+    kind, _text, kw = captured[-1]
     assert kind == "awaiting"
     assert kw.get("issue_title") == "需求标题"
     assert kw.get("pr_titles") == ["#9 PR 标题"]
@@ -146,7 +146,7 @@ def test_pending_review_notify_passes_issue_title(monkeypatch):
     asyncio.run(IC._run_pending_review_notify(None, None, 1, "", "", "QA 通过，请确认合并",
                                               "PR #2432", "gitcode:o/r", 1234, {},
                                               issue_title="需求标题"))
-    kind, text, kw = captured[-1]
+    kind, _text, kw = captured[-1]
     assert kind == "pending_review"
     assert kw.get("issue_title") == "需求标题"
     assert kw.get("pr_titles") == ["#2432 PR 标题"]

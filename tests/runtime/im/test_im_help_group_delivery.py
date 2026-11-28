@@ -5,15 +5,17 @@ receive_id_type=open_id 发私聊；群里那张卡毫无变化，用户观感�
 """
 import asyncio
 import os
-import sys
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-import pytest  # noqa: E402
 
-from tests.mgmt.test_feishu_navigation_commands import (  # noqa: E402
-    _clean, _ctx, _make_api_mock, _run_msg, _seed,
+from tests.mgmt.test_feishu_navigation_commands import (
+    _clean,
+    _ctx,
+    _make_api_mock,
+    _run_msg,
+    _seed,
 )
 
 

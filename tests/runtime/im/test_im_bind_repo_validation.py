@@ -8,13 +8,15 @@ import os
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-import pytest  # noqa: E402
 
-from tests.mgmt.test_feishu_navigation_commands import (  # noqa: E402
-    _card_text, _clean, _run_msg, _seed,
+from src.domains.runtime.im import handler_async as H
+from src.kernel.session_manager import db, db_lock
+from tests.mgmt.test_feishu_navigation_commands import (
+    _card_text,
+    _clean,
+    _run_msg,
+    _seed,
 )
-from src.domains.runtime.im import handler_async as H  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
 
 
 def _bound(chat_id="nav_chat"):
