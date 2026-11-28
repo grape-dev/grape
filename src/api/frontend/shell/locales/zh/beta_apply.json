@@ -89,5 +89,21 @@
   "other_uc_content": "内容创作",
   "other_uc_data": "数据分析",
   "other_uc_automation": "自动化",
-  "lbl_other_use_case": "您目前主要使用 AI 产品解决什么问题？"
+  "lbl_other_use_case": "您目前主要使用 AI 产品解决什么问题？",
+  "lbl_email_code": "邮箱验证码",
+  "ph_email_code": "请输入验证码",
+  "send_code": "发送验证码",
+  "resend_in": "{n}s 后重发",
+  "code_sent": "验证码已发送，请查收邮箱",
+  "err_email_code": "请填写邮箱验证码",
+  "err_send_code": "验证码发送失败，请稍后重试",
+  "email_verify_hint": "提交前需验证申请邮箱，验证通过后该邮箱会同步为账号安全邮箱，可用于邮箱登录与找回密码。",
+  "email_verify_skipped": "当前未开启邮箱验证，可直接提交申请；后续账号安全邮箱可在个人中心设置。",
+  "success_email_synced": "申请邮箱验证通过，建号后将自动同步为账号安全邮箱。",
+  "success_email_skipped": "已提交申请。当前未开启邮箱验证，暂未校验申请邮箱。",
+  "err_code_email_invalid": "邮箱格式不正确",
+  "err_code_rate_limited": "发送太频繁，请稍后再试",
+  "err_code_send_failed": "验证码发送失败，请稍后重试",
+  "err_code_store_failed": "验证码保存失败，请重新发送",
+  "err_crypto_unavailable": "申请服务暂不可用，请联系管理员"
 }

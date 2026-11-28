@@ -135,6 +135,7 @@ EVENT_TYPES = frozenset({
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）
     "email_change_no_secondary_factor",  # 无次要因子改邮箱（auth/email_change.py）
+    "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落明文 PII）
     "issue_reopened_from_completed",     # 已完成需求被重新打开（runtime/routes/issues.py）
     "placeholder_merge",            # 占位账号合并（grape_auth.py）
     "rebind",                       # 第三方重新绑定（grape_auth.py）

@@ -31389,6 +31389,11 @@
             "type": "object",
             "title": "Surveydata",
             "default": {}
+          },
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "default": ""
           }
         },
         "type": "object",
@@ -31397,6 +31402,19 @@
           "accountName"
         ],
         "title": "BetaApplyBody"
+      },
+      "BetaApplySendCodeBody": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "title": "Email"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "title": "BetaApplySendCodeBody"
       },
       "BindRepoBody": {
         "properties": {
@@ -37600,6 +37618,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "9700e8d77",
-  "x-generated-at": "2026-11-28T06:27:51.126568+00:00"
+  "x-source-commit": "16ce2a861",
+  "x-generated-at": "2026-11-28T06:42:54.161648+00:00"
 }

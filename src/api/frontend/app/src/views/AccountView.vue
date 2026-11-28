@@ -72,6 +72,13 @@
               <h2>{{ t('email_label') }}</h2>
             </div>
             <p class="tx t2 ac__mb">{{ profile.email || t('email_not_set') }}</p>
+            <!-- Issue #4481：内测申请邮箱在建号/登录后已同步（或冲突保留）的提示 -->
+            <p v-if="betaEmailSynced" class="tx t2 ac__mb ac__betasync">
+              {{ t('beta_email_synced', { email: betaApplyEmailStatus.email_masked }) }}
+            </p>
+            <p v-else-if="betaEmailConflict" class="tx t2 ac__mb ac__betasync">
+              {{ t('beta_email_conflict', { email: betaApplyEmailStatus.email_masked }) }}
+            </p>
             <button class="bt bt-o" @click="showChangeEmail">
               {{ profile.email ? t('change_email_btn') : t('set_email') }}
             </button>
@@ -569,6 +576,10 @@ const DEFAULTS = {
   // Issue #4254：自注册非白名单用户的内测提示（非阻断）
   beta_hint_text: '该能力处于内测阶段，需申请内测白名单后使用。',
   beta_hint_apply: '申请内测白名单',
+  // Issue #4481：申请邮箱同步到账号安全邮箱后的状态提示
+  beta_email_synced: '内测申请邮箱 {email} 已同步为账号安全邮箱，可用于邮箱登录与找回密码。',
+  beta_email_conflict:
+    '内测申请邮箱 {email} 未自动覆盖当前安全邮箱（已有其他可用邮箱或该邮箱已被占用）；如需使用请手动更换邮箱。',
 }
 function modeLabel(m) {
   return t(m === 'light' ? 'light_mode' : m === 'dark' ? 'dark_mode' : 'auto_mode')
@@ -663,6 +674,17 @@ function saveProfile() {
 const providers = ref([])
 const emailConfigured = ref(null) // null=未知
 const expiredMap = ref({})
+// Issue #4481：/auth/me 回传的申请邮箱同步状态（null=无申请记录/读失败）
+const betaApplyEmailStatus = computed(function () {
+  const s = profile.value && profile.value.beta_apply_email_status
+  return s && typeof s === 'object' ? s : null
+})
+const betaEmailSynced = computed(function () {
+  return !!betaApplyEmailStatus.value && betaApplyEmailStatus.value.status === 'synced'
+})
+const betaEmailConflict = computed(function () {
+  return !!betaApplyEmailStatus.value && betaApplyEmailStatus.value.status === 'conflict'
+})
 function isBound(provider) {
   return (profile.value.bindings || []).indexOf(provider) >= 0
 }
@@ -2107,6 +2129,10 @@ onMounted(function () {
   border-radius: 12px;
   background: rgba(255, 159, 10, 0.1);
   box-shadow: inset 0 0 0 1px rgba(255, 159, 10, 0.28);
+}
+.ac__betasync {
+  font-size: 12px;
+  line-height: 1.6;
 }
 .ac__betatext {
   font-size: 12px;

@@ -3338,6 +3338,15 @@ function openBetaApply() {
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_email')}</label>
             <input id="betaEmail" type="email" placeholder="user@example.com" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
           </div>
+          <div id="betaCodeWrap" style="display:none">
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_email_code')}</label>
+            <div style="display:flex;gap:8px">
+              <input id="betaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="${I18N.t('app.login.beta_form_email_code_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+              <button id="betaSendCodeBtn" type="button" onclick="app.sendBetaApplyCode()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--c,#fff);color:#3168e0;font-size:12px;font-weight:600;cursor:pointer">${I18N.t('app.login.beta_form_send_code')}</button>
+            </div>
+            <div style="font-size:11px;color:var(--t3,#86868b);margin-top:4px">${I18N.t('app.login.beta_form_email_code_hint')}</div>
+          </div>
+          <div id="betaCodeSkipped" style="display:none;font-size:11px;color:var(--t3,#86868b)">${I18N.t('app.login.beta_form_email_code_skipped')}</div>
           <div>
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_phone')} <span style="font-size:10px;color:var(--t3,#a0a0a0)">(${I18N.t('app.login.beta_form_optional_lower')})</span></label>
             <input id="betaPhone" type="text" placeholder="${I18N.t('app.login.beta_form_optional')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
@@ -3476,14 +3485,84 @@ function openBetaApply() {
     }
     // Issue #205: 移除遮罩点击关闭逻辑，仅通过 × 按钮关闭；表单数据 sessionStorage 持久化
     _baRestoreForm();
+    // Issue #4481：系统邮件配置状态决定是否要求申请邮箱验证码（后端仍二次把关）
+    _betaInitEmailCode();
     overlay.addEventListener('input', _baSaveForm);
     overlay.addEventListener('change', _baSaveForm);
   }  var _baIdentity = '';
   var _BA_FORM_KEY = 'beta_apply_form';
+  // Issue #4481：null=未知（不阻塞提交，交给后端判定）、true=已配置、false=未配置
+  var _baEmailConfigured = null;
+  var _baCodeCooldown = null;
+
+  function _baShowCodeWrap(show) {
+    var wrap = document.getElementById('betaCodeWrap');
+    var skipped = document.getElementById('betaCodeSkipped');
+    if (wrap) wrap.style.display = show ? '' : 'none';
+    if (skipped) skipped.style.display = show ? 'none' : '';
+  }
+
+  function _betaInitEmailCode() {
+    _baEmailConfigured = null;
+    // 状态未取到前按「可能已配置」展示验证码输入（只是可见性，不阻塞提交）——
+    // 若默认隐藏而目录请求失败，用户就再也拿不到发码入口。
+    _baShowCodeWrap(true);
+    API.get('/auth/providers').then(function(d) {
+      if (!d || typeof d.email_configured !== 'boolean') return;
+      _baEmailConfigured = d.email_configured;
+      _baShowCodeWrap(d.email_configured);
+    }).catch(function() { /* 取不到状态：不要求验证码，后端会按实际配置判定 */ });
+  }
+
+  function _baStartCodeCooldown(btn) {
+    var left = 60;
+    if (_baCodeCooldown) clearInterval(_baCodeCooldown);
+    btn.disabled = true;
+    btn.textContent = I18N.t('app.login.beta_form_resend_code').replace('{n}', left);
+    _baCodeCooldown = setInterval(function() {
+      left--;
+      if (left <= 0) {
+        clearInterval(_baCodeCooldown);
+        _baCodeCooldown = null;
+        btn.disabled = false;
+        btn.textContent = I18N.t('app.login.beta_form_send_code');
+        return;
+      }
+      btn.textContent = I18N.t('app.login.beta_form_resend_code').replace('{n}', left);
+    }, 1000);
+  }
+
+  // 申请邮箱发码：未配置系统邮件时收起验证码要求并提示可直接提交
+  function sendBetaApplyCode() {
+    var emailEl = document.getElementById('betaEmail');
+    var btn = document.getElementById('betaSendCodeBtn');
+    var email = emailEl ? emailEl.value.trim() : '';
+    if (!email) { showToast(I18N.t('app.login.beta_email_required')); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(I18N.t('app.login.beta_email_invalid')); return; }
+    if (btn) btn.disabled = true;
+    API.post('/settings/beta-apply/send-code', { email: email }).then(function(d) {
+      if (d && d.email_configured === false) {
+        _baEmailConfigured = false;
+        _baShowCodeWrap(false);
+        showToast(d.message || I18N.t('app.login.beta_form_email_code_skipped'));
+        return;
+      }
+      _baEmailConfigured = true;
+      _baShowCodeWrap(true);
+      showToast((d && d.message) || I18N.t('app.login.beta_form_code_sent'));
+      if (btn) _baStartCodeCooldown(btn);
+    }).catch(function(e) {
+      if (btn) btn.disabled = false;
+      showToast(I18N.t('app.login.beta_form_send_code_failed') + (errMsg(e) || e));
+    });
+  }
+
   function _baCollectFormData() {
     var modal = document.getElementById('betaApplyModal');
     if (!modal) return null;
     var data = {};
+    // 一次性验证码不进 sessionStorage：它 10 分钟有效且可换取验证通过，
+    // 持久化只扩大取用面，恢复表单本来也不需要重放它。
     ['betaPlatform','betaAccountName','betaEmail','betaPhone','betaReason'].forEach(function(id){
       var el = document.getElementById(id);
       if (el) data[id] = el.value;
@@ -3630,6 +3709,11 @@ function openBetaApply() {
     if (!accountName) { showToast(I18N.t('app.login.beta_username_required')); return; }
     if (!email) { showToast(I18N.t('app.login.beta_email_required')); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(I18N.t('app.login.beta_email_invalid')); return; }
+    // Issue #4481：确认「系统邮件已配置」时才在前端拦；状态未知交给后端判定
+    // （后端未拿到验证码会回 400 CODE_INVALID，同样是显式失败而不是静默跳过）
+    var codeEl = document.getElementById('betaCode');
+    var emailCode = codeEl ? codeEl.value.trim() : '';
+    if (_baEmailConfigured === true && !emailCode) { showToast(I18N.t('app.login.beta_email_code_required')); return; }
     if (!_baIdentity) { showToast(I18N.t('app.login.beta_select_identity')); return; }
     var survey = null;
     if (_baIdentity === 'student') {
@@ -3658,6 +3742,7 @@ function openBetaApply() {
     btn.disabled = true; btn.textContent = I18N.t('app.login.beta_submitting');
     API.post('/settings/beta-apply/submit', {
       accountType: accountType, accountName: accountName, email: email,
+      code: _baEmailConfigured === false ? '' : emailCode,
       identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey
     }).then(function(d) {
       if (d.success) {
@@ -4762,7 +4847,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
+  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, sendBetaApplyCode, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

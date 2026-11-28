@@ -725,13 +725,17 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "
     out.read_failed = _read_failed
     return out
 
-def _issue_title_map(repo_keys: list[str]) -> dict:
+def _issue_title_map(repo_keys: list[str], numbers: list[str] | None = None) -> dict:
     """仓库内 issue_number → 标题（从 events 首条带 title 的事件取）。
 
     Issue #4341：桶键为 `<provider>:<ident>`，此处剥回完整 ident——标题兜底只要
     编号维度，同号跨平台取首个命中即可。
+    20261127：可选 `numbers` 透传给 `_group_events_by_issue`，详情页只取目标编号，
+    不再为了一条标题把整仓事件重扫一遍（原实现是详情路径第二次全量扫描）。
     """
-    g = _group_events_by_issue(repo_keys)
+    # 合并两侧语义（r21）：base 的 numbers 收窄（详情页不全仓重扫）+
+    # 本 PR 的读失败留痕（#4162：不得静默成空标题表）。
+    g = _group_events_by_issue(repo_keys, numbers)
     if _group_read_failed(g):
         # Issue #4162（QA round-14 N2②）：读失败必须留痕，不得静默成空标题表
         # （空标题表会让消费方误判「全仓库事件被清空」）。
@@ -3579,11 +3583,19 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # D105 字符串 ident（gitee IK*）：路径参数改 str——纯数字归一去前导零语义不变，
     # 非数字（IK*/#IK*）原样透传给 ledger 查找（number: int 会 422 拒掉 gitee ident）。
     num = _normalize_issue_number(number)
-    stage_map = _issue_stage_map(repo_keys)
+    # 20261127 性能修复：详情只服务**一个** issue，四个聚合 map 必须按编号收窄。
+    # 原实现 `_issue_stage_map(repo_keys)` / `_group_events_by_issue(repo_keys)` /
+    # `_issue_title_map(repo_keys)`（后者内部又全量扫一遍 events）把整仓数据读进内存：
+    # 单次详情请求要建 2 遍事件全量 + 2 遍 issue 全量（上万条卡、上万条事件），
+    # 分摊在有限线程池槽里 → db_lock convoy、p95 10s+，极端时单请求数百 MB 峰值
+    # 被 OOM kill。收窄后同一 SQL 从整仓 0.13s → 2 行 0.01s。
+    # 传 None（编号为空/非法）时保持旧的全量语义，不改变异常路径行为。
+    _nums = [num] if num else None
+    stage_map = _issue_stage_map(repo_keys, _nums)
     # Issue #4022：详情只取目标 Issue 的 status（收窄 + 同号行按 repo_keys 顺序首个命中）。
-    status_map = _task_status_map(repo_keys, [num])
-    group_map = _group_events_by_issue(repo_keys)
-    title_map = _issue_title_map(repo_keys)
+    status_map = _task_status_map(repo_keys, _nums)
+    group_map = _group_events_by_issue(repo_keys, _nums)
+    title_map = _issue_title_map(repo_keys, _nums)
     # Issue #3891：存在性解析抽成共用助手——`/pipeline` 与本端点对同一编号同口径裁决，
     # 消除「主资源 200 / 子资源 404」的自相矛盾（外部托管仓 issue_id=null 场景）。
     _resolved = _resolve_issue_presence(
@@ -3656,10 +3668,11 @@ def get_issue_detail(owner: str, repo: str, number: str,
         # 语义区分 404（不存在 vs 内部缺行且无法核实）
         raise _detail_404("issue_not_found" if _resolved["state"] == "missing" else "internal_sync_missing", number)
     if _resolved["synced"]:
-        stage_map = _issue_stage_map(repo_keys)
-        status_map = _task_status_map(repo_keys, [num])
-        group_map = _group_events_by_issue(repo_keys)
-        title_map = _issue_title_map(repo_keys)
+        # 20261127：与首段同口径收窄（补建后只需重取目标编号的聚合）。
+        stage_map = _issue_stage_map(repo_keys, _nums)
+        status_map = _task_status_map(repo_keys, _nums)
+        group_map = _group_events_by_issue(repo_keys, _nums)
+        title_map = _issue_title_map(repo_keys, _nums)
     base = _assemble_issue(repo_keys, num, stage_map, status_map, group_map, title_map)
     if _resolved["synced"]:
         # Issue #667 契约（test_issue_667_detail_fallback 断言）：仅「本次经 VCS 核实并补建」的
@@ -3758,7 +3771,8 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     repo_keys = _repo_keys_of(owner, repo)
     # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
     num = _normalize_issue_number(number)
-    group_map = _group_events_by_issue(repo_keys)
+    # 20261127：只取目标编号的事件（原实现整仓全量扫描，单请求 1~4 秒）。
+    group_map = _group_events_by_issue(repo_keys, [num] if num else None)
     # Issue #4341：单一取值助手（候选键 = 平台前缀 + 完整编号）
     events = _issue_group_events(group_map, repo_keys, num)
     # weekly-05：优先 events 表（含结构化 output）；无事件时回退 event.json 档案
