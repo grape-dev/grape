@@ -705,8 +705,26 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权完成该任务（非本人托管仓库）"})
 
     if _status == "cancelled":
-        # 取消不提升（单信号下唯不可补挂的终态）
-        return {"ok": True, "task_id": task_id, "status": _status, "already": True}
+        # Issue #4933：系统补偿级联取消的任务带 resume-from-cascade 标记时，允许
+        # retry 进程自报——先纠正为可执行态并换发新 session token 再走正常收尾，
+        # 避免「cancelled 一律不提升」把已交付的链条钉死等用户手工 resume。
+        _resumed = {}
+        try:
+            from src.domains.runtime.engine import cascade_resume as _cr
+            with db_lock:
+                _err_row = db.cursor().execute(
+                    "SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            if _err_row and _cr.task_has_resume_marker(_err_row[0] or ""):
+                _resumed = _cr.revive_and_reissue(
+                    task_id, reason="tasks complete self-report after cascade cancel",
+                    trigger="tasks_complete")
+        except Exception as _cre:  # noqa: BLE001 - 恢复探测失败保持原幂等语义
+            log.warning(f"tasks complete: cascade resume failed task={task_id}: {_cre}")
+        if not _resumed.get("ok"):
+            # 取消不提升（单信号下唯不可补挂的终态）；仅回显可恢复线索。
+            return {"ok": True, "task_id": task_id, "status": _status, "already": True,
+                    "recoverable_from_cascade": False}
+        _status = _resumed.get("status") or "queued"
 
     # Issue #4362：finish artifacts 闸门（服务端权威校验）——在 _compose_structured_result
     # 之前评估；active（enforce != false 且客户端版本 ≥ 门槛）且缺 required 项 →

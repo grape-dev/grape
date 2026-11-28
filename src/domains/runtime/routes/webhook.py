@@ -3761,21 +3761,36 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 失败打 cancel_check_unavailable，不再静默 fail-open）。
         if issue_number and repo_key:
             if _a2a_issue_cancelled(repo_key, issue_number, degraded=_a2a_degraded):
-                _cancel_reason = _a2a_skip_reason(
-                    "task_cancelled", issue_number=issue_number)
-                log.info(
-                    f"A2A: rejected — task cancelled, code=task_cancelled "
-                    f"issue=#{issue_number} repository={repository} "
-                    f"agent={agent_name} status=cancelled "
-                    f"reason={_cancel_reason}")
-                return _a2a_stamp_degraded(_a2a_skip_response(
-                    "task_cancelled", agent=agent_name, source_seq=_source_seq,
-                    reason=_cancel_reason,
-                    detail={
-                        "issue_number": native_issue_number(issue_number),
-                        "repository": repository,
-                        "status": "cancelled",
-                    }), _a2a_degraded)
+                # Issue #4933：Issue 虽被级联取消，但上游真实交付已落盘（report_missing
+                # 已回填 / 结构化完成事件）时，允许下游 a2a 继续（自动恢复），不再一刀切
+                # 返回 task_cancelled；用户主动取消且无交付证据则维持原拒绝语义。
+                _recoverable = False
+                try:
+                    from src.domains.runtime.engine import cascade_resume as _cr
+                    _recoverable = _cr.issue_cancelled_recoverable(repo_key, issue_number)
+                except Exception as _cre:  # noqa: BLE001 - 探测失败按不可恢复处理
+                    log.warning(f"A2A: cascade resume probe failed issue=#{issue_number}: {_cre}")
+                if _recoverable:
+                    log.info(
+                        f"A2A: cancelled issue #{issue_number} has delivered upstream "
+                        f"conclusion → auto-recover handoff to {agent_name} (Issue #4933)")
+                else:
+                    _cancel_reason = _a2a_skip_reason(
+                        "task_cancelled", issue_number=issue_number)
+                    log.info(
+                        f"A2A: rejected — task cancelled, code=task_cancelled "
+                        f"issue=#{issue_number} repository={repository} "
+                        f"agent={agent_name} status=cancelled "
+                        f"reason={_cancel_reason}")
+                    return _a2a_stamp_degraded(_a2a_skip_response(
+                        "task_cancelled", agent=agent_name, source_seq=_source_seq,
+                        reason=_cancel_reason,
+                        detail={
+                            "issue_number": native_issue_number(issue_number),
+                            "repository": repository,
+                            "status": "cancelled",
+                            "recoverable": False,
+                        }), _a2a_degraded)
         seq = 0
 
         # 鉴权：用户级身份（JWT/API Key，校验托管仓库）或内部 bot/会话 token（_authorize_a2a）

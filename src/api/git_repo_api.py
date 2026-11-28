@@ -1533,6 +1533,35 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                 body=body, related_issue_nums=related_issue_nums,
                 allow_cross_issue=False, operation=operation, with_reason=True)
             ok, message, reason = _verdict[0], _verdict[1], _verdict[2]
+            # Issue #4933：同 worker 关联链（同一 issue_session_id）隐式授权——正常续链
+            # 不再被跨单断言误拦，无需逐次手传 allow_cross_issue。仅同仓链内命中才放行，
+            # 其余维持 409；不放宽用户跨单写入的安全边界。
+            if not ok:
+                try:
+                    from src.domains.runtime.vcs.release_guard import chain_authorized as _chain_auth
+                    from src.kernel.repo_key import to_repo_key as _to_rk
+                    _chain_ok = _chain_auth(
+                        session_key=(user or {}).get("session_key") or "",
+                        task_issue=task_issue, target_issue=target_issue,
+                        repo_key=_to_rk(f"{owner}/{repo}", provider) if owner and repo else "")
+                except Exception as _ca_e:  # noqa: BLE001 - 探测失败保持 409
+                    log.warning(f"release guard chain authorization skipped ({operation}): {_ca_e}")
+                    _chain_ok = False
+                if _chain_ok:
+                    try:
+                        from src.domains.runtime.vcs.release_guard import (
+                            _audit_cross_issue as _audit_chain,
+                        )
+                        _audit_chain(
+                            session_key=(user or {}).get("session_key") or "",
+                            task_issue=task_issue, target_issue=target_issue,
+                            operation=operation,
+                            repo_key=_to_rk(f"{owner}/{repo}", provider) if owner and repo else "")
+                    except Exception as _ac_e:  # noqa: BLE001 - 审计失败不阻断放行
+                        log.warning(f"release guard chain audit skipped: {_ac_e}")
+                    log.info(f"release guard: same-chain write allowed {operation} "
+                             f"task=#{task_issue} target=#{target_issue} (Issue #4933)")
+                    return
     except Exception as _e:
         # 断言自身异常 fail-open（不阻断正常交付），但留告警可定位。
         log.warning(f"release guard skipped ({operation}): {_e}")

@@ -2966,6 +2966,18 @@ def _sweep_pending_self_report_timeouts() -> int:
             except Exception as e:
                 log.warning(f"pending timeout: mark timeout_failed failed for task {tid}: {e}")
         if _redispatched:
+            # Issue #4933：自动重派后强制轮换任务级 tk_——重派进程不得继承旧/已失效
+            # 的 session token（否则 a2a/自报持续 Invalid or expired）。
+            for _rtid_task in _redispatched:
+                try:
+                    from src.domains.runtime.engine.service import sync_task_session_token
+                    _new_tk = sync_task_session_token(_rtid_task, force=True)
+                    if not _new_tk:
+                        log.warning(f"sweeper: no-session redispatch token reissue "
+                                    f"returned empty for task {_rtid_task}")
+                except Exception as _tke:  # noqa: BLE001 - 换发失败不阻断判死主流程
+                    log.warning(f"sweeper: no-session redispatch token reissue failed "
+                                f"for task {_rtid_task}: {_tke}")
             log.info(f"sweeper: redispatched {len(_redispatched)} no-session task(s) once "
                      f"(Issue #3635): {', '.join(_redispatched)}")
         return marked

@@ -2371,6 +2371,17 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 # Issue #4412（QA 第二轮）：旧任务快照交给回执，retry_preview 基于
                 # 旧任务生成（historical_attempts / 幂等键不随新任务归零）。
                 _prior_task = old
+                # Issue #4933：被系统补偿级联取消的任务重派后，给新任务补写
+                # resume-from-cascade 溯源标记（新任务已是 queued，不改变其可执行态）。
+                if (task_status or "") == "cancelled":
+                    try:
+                        from src.domains.runtime.engine import cascade_resume as _cr
+                        _cr.mark_resume_from_cascade(
+                            _new_task_id,
+                            reason=f"redispatch of cascade-cancelled task {task_id}",
+                            trigger="events_redispatch", only_cancelled=False)
+                    except Exception as _cme:  # noqa: BLE001 - 标记失败不阻断重派
+                        log.warning(f"[redispatch] seq={seq} mark resume-from-cascade failed: {_cme}")
                 # If local direct engine, trigger direct execution (no worker will claim)
                 # Issue #253 改动1 守卫：_rid=0 时禁止触发直跑。runtime_credential_id(0) 返回 None，
                 # None or 0 → _cid=0 → _is_local_direct 误判 True → 空 engine_id=0 直跑。

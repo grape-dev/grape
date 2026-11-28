@@ -5622,12 +5622,30 @@ def update_task_status(task_id, status, **kw):
     #   判死是兜底猜测，不是任务真的结束；worker 之后 push/调平台接口全 401
     #   （生产 16:33–16:49 有 22 次 401）会让它连交付都做不到，活就白跑了。
     #   这类 token 靠 6 小时 TTL 自然过期，purge 会清；多活 6 小时只属于一个已判死的任务。
-    if status in TASK_TERMINAL_STATUSES and status != TASK_TIMEOUT_FAILED:
+    # Issue #4933：系统补偿级联取消（report_missing）不是用户主动收敛——任务需要能被
+    # 重派/自报继续。此时写 resume-from-cascade 标记，并**保留**当前 tk_（重派时由
+    # cascade_resume.revive_and_reissue 强制轮换），避免 retry 进程继承已失效 token。
+    _cascade_resume = False
+    if status == "cancelled":
+        try:
+            from src.domains.runtime.engine import cascade_resume as _cr
+            _system_trigger = _cascade_trigger in (
+                _cascade.TRIGGER_SWEEPER, _cascade.TRIGGER_CONVERGE_EVENT)
+            if _system_trigger or bool(kw.get("resume_from_cascade")):
+                _cascade_resume = _cr.mark_resume_from_cascade(
+                    task_id, reason=str(kw.get("result_text") or "")[:200],
+                    trigger=str(_cascade_trigger or ""))
+        except Exception as _cre:  # noqa: BLE001 - 标记失败不得阻断终态收口
+            log.warning(f"update_task_status: mark resume-from-cascade failed "
+                        f"for {task_id}: {_cre}")
+    if (status in TASK_TERMINAL_STATUSES and status != TASK_TIMEOUT_FAILED
+            and not _cascade_resume):
         try:
             from src.kernel.auth_sdk.auth_token import revoke_session_token
             revoke_session_token(task_id)
         except Exception as e:
             log.warning(f"update_task_status: revoke session token failed for {task_id}: {e}")
+    if status in TASK_TERMINAL_STATUSES:
         # Issue #134：任务终态后刷新健康度缓存（增强层，不改派发/广播语义）
         try:
             from src.domains.runtime.engine.health_scorer import record_task_completion
