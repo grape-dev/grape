@@ -2056,6 +2056,29 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
         } for r in rows]
 
 
+def list_owned_managed_repos(owner_names: list[str]) -> list[str]:
+    """已托管且 `repo_owner` 命中给定账号名的仓库 key（`user_repos` 缓存缺失时的兜底归属）。
+
+    `user_repos` 是 VCS 同步产物，漏同步时本人名下仓库会在可见性口径里消失；
+    托管关系（`managed_repos`）是硬事实，按 owner 名兜底补齐。
+    """
+    names = sorted({str(n or "").strip().lower() for n in (owner_names or []) if str(n or "").strip()})
+    if not names:
+        return []
+    ph = ",".join("?" * len(names))
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_owner) IN ({ph})",
+                      tuple(names))
+            rows = c.fetchall()
+            _mg_db.commit()
+        return sorted({str(r[0]) for r in rows if r and r[0]})
+    except Exception as e:
+        log.warning(f"list_owned_managed_repos failed: {e}")
+        return []
+
+
 def update_managed_repo_admin(user_id: int, repo_key: str, is_admin: bool) -> bool:
     """更新该用户在 user_repos 的管理员状态（用户级）"""
     from src.kernel.repo_key import to_repo_key

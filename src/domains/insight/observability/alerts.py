@@ -211,6 +211,9 @@ _pending: Dict[str, float] = {}
 _baseline: Dict[str, Any] = {}
 
 EVENT_RETENTION_DAYS = 90   # obs_alert_events 留存（只清已恢复的，见 cleanup_events）
+# firing 事件的"陈旧"判定：求值循环 30s 一轮，仍在触发的事件每轮刷新 last_seen；
+# 超过该时长没更新只可能是维度消失/规则停用（见 resolve_stale_events）。
+STALE_FIRING_SECONDS = 6 * 3600
 
 STUCK_MINUTES = 22          # 与 dashboard.ops_overview / grape_task_stuck 一致
 FAILURE_WINDOW_SEC = 300
@@ -758,6 +761,87 @@ def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
     except Exception as e:
         log.warning(f"obs alert events cleanup failed: {e}")
         return 0
+
+
+def resolve_stale_events(max_stale_sec: Optional[int] = None,
+                         now: Optional[datetime] = None) -> Dict[str, int]:
+    """收敛"不可能仍在触发"的 firing 事件，返回 {orphan, stale, total}。
+
+    两条判定（都只动 status='firing' 的行）：
+
+    - **orphan**：设备维度 `runtime:<id>` 指向的 runtime 已不存在（设备被删/吊销后没人再评估它，
+      事件就永久卡在 firing，还会占着"当前有告警"的口径）。
+    - **stale**：`last_seen_at` 早于 `max_stale_sec`（默认 6h）没有更新。求值循环 30s 一轮，
+      仍在触发的事件每轮都会刷新 last_seen；6h = 720 轮无更新，只可能是规则被停用、维度消失
+      或仓库脱离托管后再没人碰它。
+
+    只收敛事件、不重发通知（resolved 走正常面板展示）。
+    """
+    from src.kernel import db_registry
+    from src.kernel.owner_db import db_pair
+    if max_stale_sec is None:
+        max_stale_sec = STALE_FIRING_SECONDS
+    now = now or _now()
+    now_iso = _iso(now)
+    cutoff = _iso(now - timedelta(seconds=int(max_stale_sec)))
+    orphan = stale = 0
+    hit: List[int] = []
+    try:
+        # 读走 db_registry.cursor（线程级游标，不与写锁混用）；写才进 db_lock。
+        with db_registry.cursor("insight") as c:
+            c.execute("SELECT id, dim_key, last_seen_at FROM obs_alert_events"
+                      " WHERE status='firing' ORDER BY id ASC")
+            rows = [dict(zip(("id", "dim_key", "last_seen_at"), r)) for r in c.fetchall()]
+        if not rows:
+            return {"orphan": 0, "stale": 0, "total": 0}
+
+        from src.domains.runtime import public as _rt
+        _alive_cache: Dict[str, bool] = {}
+
+        def _alive(dim: str) -> bool:
+            if dim in _alive_cache:
+                return _alive_cache[dim]
+            ok = True
+            if dim.startswith("runtime:"):
+                try:
+                    _rid = int(dim.split(":", 1)[1])
+                except (TypeError, ValueError):
+                    _rid = 0
+                if _rid <= 0:
+                    ok = False
+                else:
+                    try:
+                        ok = bool(_rt.get_runtime(_rid))
+                    except Exception:
+                        ok = True          # 查不到不等于不存在：不因读故障批量收口
+            _alive_cache[dim] = ok
+            return ok
+
+        for r in rows:
+            dim = str(r.get("dim_key") or "")
+            if not _alive(dim):
+                orphan += 1
+                hit.append(int(r["id"]))
+                continue
+            if str(r.get("last_seen_at") or "") < cutoff:
+                stale += 1
+                hit.append(int(r["id"]))
+        if hit:
+            db, db_lock = db_pair("insight")
+            ph = ",".join("?" * len(hit))
+            with db_lock:
+                c2 = db.cursor()
+                c2.execute(f"UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
+                           f" last_seen_at=?, updated_at=? WHERE id IN ({ph})",
+                           tuple([now_iso, now_iso, now_iso] + hit))
+                db.commit()
+        if hit:
+            log.info(f"obs alert stale sweep: resolved {len(hit)} firing events "
+                     f"(orphan={orphan}, stale={stale})")
+    except Exception as e:
+        log.warning(f"obs alert stale sweep failed: {e}")
+        return {"orphan": orphan, "stale": stale, "total": 0}
+    return {"orphan": orphan, "stale": stale, "total": len(hit)}
 
 
 def _open_events_cache(rule_ids: Optional[List[int]] = None) -> Dict[Tuple[int, str], Dict[str, Any]]:
@@ -1429,7 +1513,7 @@ def list_events(user: Dict[str, Any], status: str = "", limit: int = 50,
     if not visible:
         return []
 
-    dim_keys = [] if repo else visible_runtime_dim_keys(user, sorted(visible))
+    dim_keys = visible_runtime_dim_keys(user, sorted(visible))
     ph = ",".join("?" * len(visible))
     where = f"level='user' AND (repo_key IN ({ph})"
     params: List[Any] = list(sorted(visible))
@@ -1465,6 +1549,12 @@ def list_events(user: Dict[str, Any], status: str = "", limit: int = 50,
             out = [dict(zip(cols, r)) for r in c.fetchall()]
     except Exception as e:
         log.warning(f"obs list_events failed: {e}")
+    # scope_kind：面板要给设备级事件加标注（设备维度 ≠ 某个项目的仓库维度）；
+    # repo 视图下两类事件一起返回，否则"项目里有设备告警"永远看不见（见 #e2 口径说明）。
+    for ev in out:
+        _dim = str(ev.get("dim_key") or "")
+        _rk = str(ev.get("repo_key") or "")
+        ev["scope_kind"] = "device" if (_dim.startswith("runtime:") and not _rk) else "repo"
     return out
 
 

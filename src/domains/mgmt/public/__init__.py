@@ -6760,6 +6760,18 @@ def get_managed_repos(user_id: int, org_id: int = 0, personal_org: bool = False)
     return _impl(user_id, org_id, personal_org)
 
 
+def list_owned_managed_repos(owner_names: list[str]) -> list[str]:
+    """已托管且 `repo_owner` 命中给定账号名的仓库 key（`user_repos` 缓存缺失时的兜底归属）。
+
+    背景：`user_repos` 是 VCS 同步出来的缓存，同步失败/仓库从没进过用户列表时，
+    本人名下的托管仓库会**在可见性口径里凭空消失**（告警、可观测性全跟着看不见）。
+    托管关系本身（`managed_repos`）才是硬事实，这里只按 owner 归属补这一层。
+    """
+    from src.domains.mgmt.user.db import list_owned_managed_repos as _impl
+
+    return _impl(owner_names)
+
+
 def webhook_state(repo_key: str) -> str:
     """仓库 webhook 三态（Issue #4241）：ok / stale / absent / unknown。
 

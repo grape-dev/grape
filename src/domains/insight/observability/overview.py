@@ -79,18 +79,31 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
         return []
     org_id = str(user.get("org_id") or "")
     try:
-        _is_personal = is_org_personal(org_id) if org_id else False
+        # 没有组织上下文（org_id 为空）就是个人空间口径；不能当"非个人"处理，
+        # 否则兜底归属这一段对无组织会话永远不生效。
+        _is_personal = is_org_personal(org_id) if org_id else True
     except Exception:
-        _is_personal = False
+        _is_personal = True
     _filt_org = 0 if _is_personal else org_id
     try:
         cached = get_user_repos(uid)
         if not cached:
-            return []
-        rows = _filter_repos(uid, cached, org_id=_filt_org)
+            rows = []
+        else:
+            rows = _filter_repos(uid, cached, org_id=_filt_org)
     except Exception:
-        return []
-    return sorted({(r or {}).get("repo_key") or "" for r in rows if (r or {}).get("repo_key")})
+        rows = []
+    keys = {(r or {}).get("repo_key") or "" for r in rows}
+    # user_repos 是同步缓存：本人名下已托管但没进缓存的仓库，用托管关系兜底，
+    # 否则这些仓库上的告警/可观测数据对本人永远不可见（repo 视图直接 404）。
+    if _is_personal:
+        try:
+            from src.domains.mgmt.public import list_owned_managed_repos
+            _names = [user.get("username") or "", user.get("gitcode_id") or ""]
+            keys |= set(list_owned_managed_repos([n for n in _names if n]))
+        except Exception as e:  # noqa: BLE001
+            _ = e
+    return sorted({k for k in keys if k})
 
 def _scope_keys(user: Dict[str, Any], repo: str) -> List[str]:
     """解析本次查询的仓库范围；越权抛 RepoNotVisible。"""

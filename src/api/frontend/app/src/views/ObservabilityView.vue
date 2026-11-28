@@ -63,6 +63,10 @@
             <div v-html="sloCardHtml"></div>
             <!-- 告警横幅 -->
             <div v-html="bannerHtml"></div>
+            <!-- 告警中心常驻入口：横幅只在"有 firing"时出现，没有告警时也必须能进规则/静默/历史 -->
+            <div class="obv-alerts-entry">
+              <a class="bt bt-o bt-s" @click="openAlertPanel()">🔔 {{ t('alert_panel') }}</a>
+            </div>
             <!-- KPI -->
             <div class="obv-kpigrid">
               <div class="cd obv-kpi">
@@ -1665,7 +1669,8 @@
                     </td>
                     <td class="ts t2">{{ severityText(e) }}</td>
                     <td class="ts t3">{{ sourceLabel(e) }}</td>
-                    <td class="ts t2">{{ shortRepo(e.repo_key) || eventDimTarget(e) }}</td>
+                    <td class="ts t2">{{ shortRepo(e.repo_key) || eventDimTarget(e)
+                      }}<span v-if="e.scope_kind === 'device'" class="obv-devbadge">{{ t('section.devices') }}</span></td>
                     <td>
                       {{ metricVal(e)
                       }}<span v-if="!String(e.metric || '').startsWith('gap_')" class="ts t3">
@@ -2576,8 +2581,7 @@ const bannerHtml = computed(() => {
 })
 let alertsCache = null
 G.window.__obvOpenAlerts = function () {
-  alertPanel.value_open = true
-  openAlertPanel()
+  openAlertPanel()      // 只走一个入口：原来这里还写过 `alertPanel.value_open = true`（无效属性，纯噪音）
 }
 
 // ═══ 设备分区数据 ═══
@@ -5737,6 +5741,9 @@ onBeforeUnmount(function () {
 .obv-banner-warn { display: flex; align-items: center; gap: 10px; }
 .obv-banner-detail { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .obv-banner-btn { margin-left: auto; white-space: nowrap; padding: 4px 12px; }
+.obv-alerts-entry { display: flex; justify-content: flex-end; margin: 6px 0 2px; }
+.obv-devbadge { margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px;
+  border: 1px solid var(--line); color: var(--t3); }
 .obv-tokhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .obv-outcome { border-radius: 999px; padding: 1px 8px; font-size: 11px; }
 </style>
