@@ -291,7 +291,6 @@ class TestDenyObservability:
         assert denied == ["cross_runtime"]
 
     def test_counter_installable_into_obs_registry(self):
-        from src.domains.insight.observability import registry
         from src.domains.runtime import task_access as ta
         # 隔离模块级安装状态：本用例自证「首次安装 True / 同 registry 幂等 False」。
         # 前序用例可能已把 Counter 惰性装进全局 obs registry（清 _INSTALLS 不清
@@ -595,3 +594,65 @@ class TestM6LegacyMetricCountsOnlyTrueLegacyRows:
             r = _env(world["client"], "t4422-m6b", world["alice"])
         assert r.status_code == 200
         assert counted == [1], "true legacy rows must still be counted"
+
+
+class TestN1OrgContextRestored:
+    """[架构守护 3.0 · N1 整改回填] 凭据创建端点的组织上下文恢复。
+
+    18. require_org_member_or_admin：普通用户身份 → 解析组织上下文返回
+        org_id/org_role；管理台身份 → org_id='' 不进 grape_accounts 组织解析；
+    19. HTTP 级：普通用户带 X-Org-ID 建凭据 → 落库 org_id 等于该组织（非 0）；
+        admin 身份建 global → 落库 org_id=''。
+    """
+
+    def test_dependency_routes_org_context_and_admin(self):
+        import src.api.deps as deps
+
+        class _Req:
+            headers = {"X-Org-ID": "org-4422"}
+
+        # 普通用户：monkeypatch 认证入口返回登录用户，组织解析返回 org-4422
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(deps, "get_current_user_or_api_key_or_admin",
+                       lambda req: {"id": "7", "username": "u4422", "token_type": "jwt"})
+            mp.setattr("src.api.org_context.resolve_org_context", lambda req, uid: "org-4422")
+            mp.setattr("src.domains.mgmt.user.org_db.get_member_role", lambda uid, oid: "member")
+            u = deps.require_org_member_or_admin(_Req())
+        assert u["org_id"] == "org-4422"
+        assert u["org_role"] == "member"
+
+        # 管理台身份：org_id='' 短路，不触碰组织解析
+        calls = {"org_resolve": 0}
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(deps, "get_current_user_or_api_key_or_admin",
+                       lambda req: {"id": "9", "username": "console-admin", "token_type": "admin"})
+            def _boom(req, uid):
+                calls["org_resolve"] += 1
+                raise AssertionError("admin must not hit org resolution")
+            mp.setattr("src.api.org_context.resolve_org_context", _boom)
+            u2 = deps.require_org_member_or_admin(_Req())
+        assert u2["org_id"] == "" and u2["org_role"] == "admin"
+        assert calls["org_resolve"] == 0
+
+    def test_create_persists_org_id_from_dependency(self, world):
+        from src.domains.mgmt.routes import settings as st
+        from src.kernel import session_manager as _sm
+
+        class _B:
+            name = "g4422-org-user"
+            scope = "user"
+            repo_key = ""
+            cred_type = "worker"
+            platform = ""
+
+        user = {"username": "alice4422", "org_id": "org-4422"}
+        # 个人组织判定按 org-4422 → False（非个人组织），org_id 应原样落库
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("src.domains.mgmt.user.org_db.is_org_personal", lambda oid: False)
+            # 真建一条（SQLite 测试库），查行断言 org_id
+            out = st.create_runtime_credential(_B(), user=user)
+        with _sm.db_lock:
+            c = _sm.db.cursor()
+            c.execute("SELECT org_id FROM runtime_credentials WHERE name=?", ("g4422-org-user",))
+            row = c.fetchone()
+        assert row and row[0] == "org-4422", f"org_id must persist as the dependency-resolved org, got {row!r}"

@@ -17,6 +17,9 @@ env 键；同口径 worker 端点（按 task_id 取数）做同口径清点与�
 In：env 归属校验；runtime 域 task-access 共享校验函数；同口径端点清点+修复；
 拒绝分支日志 + `grape_runtime_task_access_denied_total{reason}` 指标；四分支单测
 （跨账号/跨 runtime/任务不存在/凭据失效）+ 正常路径回归。
+[第5轮追加] 全局级凭据新发通道收口：普通用户 scope=global → 403（管理台专属，
+token_type='admin' 身份发放，能力限定 global-only）；存量 global 凭据可用性不变；
+拒绝路径惰性计数 `grape_settings_global_cred_denied_total`。
 
 Out（另立单）：B 任务级短时令牌；C 敏感值执行期兑换；存量已泄露凭据轮换；
 前端改动；env 内容变更；recover-orphans 等 runtime_id 维度写型端点的归属校验

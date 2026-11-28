@@ -104,10 +104,20 @@ def webhook_secret(admin_token):
 
 
 def test_01_create_credentials_and_bind_platform(admin_token):
-    """S1 全局+仓库级沙箱凭据各一；Provider 行自动登记（带 provider_uid）；
+    """S1 仓库级沙箱凭据 + 全局发放收口断言；Provider 行自动登记（带 provider_uid）；
     随后绑定沙箱平台 endpoint（模拟用户在 UI 填写；worker 端重试循环会
-    自动接手——endpoint 晚于 worker 启动配置是受支持场景）。"""
-    for scope, extra in (("global", {}), ("repo", {"repo_key": REPO_KEY})):
+    自动接手——endpoint 晚于 worker 启动配置是受支持场景）。
+
+    [Issue #4422 global 收口] scope=global 已收口为管理台专属（普通登录
+    token → 403 admin console only）；本链路改为断言该闸生效，并以 repo
+    级凭据走通后续全链（repo 引擎同样可挂场景跑任务）。
+    """
+    r = _http("POST", "/api/settings/runtime-credentials", token=admin_token,
+              body={"name": f"e2e-sb-global-{uuid.uuid4().hex[:6]}",
+                    "cred_type": "sandbox", "platform": "cubesandbox",
+                    "scope": "global"})
+    assert r.status_code == 403, (r.status_code, r.text[:200])
+    for scope, extra in (("repo", {"repo_key": REPO_KEY}),):
         r = _http("POST", "/api/settings/runtime-credentials", token=admin_token,
                   body={"name": f"e2e-sb-{scope}-{uuid.uuid4().hex[:6]}",
                         "cred_type": "sandbox", "platform": "cubesandbox",
@@ -182,7 +192,7 @@ def test_04_engines_online_with_uid(admin_token):
 
 def test_05_scene_bind_trigger_vod_on_sandbox(admin_token, webhook_secret):
     """S5 场景绑定沙箱引擎 + 直发任务型 issue → 沙箱引擎认领 → completed。"""
-    engine_uid = CRED["global"].get("engine_uid") or ""
+    engine_uid = CRED["repo"].get("engine_uid") or ""
     assert engine_uid, "no sandbox engine uid from S4"
     _bind_active_scene_nodes(admin_token, engine_uid)
 

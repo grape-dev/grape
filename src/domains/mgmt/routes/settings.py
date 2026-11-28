@@ -17,11 +17,13 @@ from pydantic import BaseModel
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import (get_current_user_or_api_key_or_admin,
-                          require_no_session_token, require_org_member,
+from src.api.deps import (require_no_session_token, require_org_member,
+                          require_org_member_or_admin,
                           require_settings_runtime_owner_or_admin)
 
 from src.kernel.config import log
+
+_GLOBAL_CRED_DENIED = None  # I11: 惰性计数器（首次拒绝时安装）
 
 from src.api.time_utils import normalize_event_time
 
@@ -2240,7 +2242,7 @@ def _normalize_scope(scope: str) -> str:
 
 @router.post("/runtime-credentials", operation_id="settings_runtime_credential_create", summary="Create runtime credential", description="Creates an rta_ credential; plaintext shown once, DB stores sha256. owner = current user (not selectable); scope defaults to personal.")
 def create_runtime_credential(body: RuntimeCredBody,
-                               user: dict = Depends(get_current_user_or_api_key_or_admin)):
+                               user: dict = Depends(require_org_member_or_admin)):
     """生成 rta_ token：仅展示一次明文，DB 存 sha256。owner=当前登录用户（不可选），scope 默认个人。
 
     组织隔离：凭据创建时绑定当前组织 org_id。
@@ -2261,6 +2263,24 @@ def create_runtime_credential(body: RuntimeCredBody,
     # 只是不能由普通用户新发）。
     _is_admin_ctx = str(user.get("token_type") or "") == "admin"
     if scope == "global" and not _is_admin_ctx:
+        # I11：拒绝可观测（与 task_access 拒绝路径同构口径）——结构化 WARNING +
+        # 惰性 Counter，运营可观察「普通用户尝试发放 global」的频率（install 失败
+        # 或 prometheus 缺席时静默 no-op，不阻断拒绝语义）。
+        try:
+            from src.domains.insight.observability import registry as _obs_reg
+            from prometheus_client import Counter as _PCounter
+            global _GLOBAL_CRED_DENIED
+            if _GLOBAL_CRED_DENIED is None:
+                _GLOBAL_CRED_DENIED = _PCounter(
+                    "grape_settings_global_cred_denied_total",
+                    "Settings runtime-credential creations rejected because scope=global "
+                    "was requested by a non-admin caller (global issuance is admin-console only).",
+                    registry=_obs_reg)
+            _GLOBAL_CRED_DENIED.inc()
+        except Exception:  # noqa: BLE001 - 指观测不阻断拒绝
+            pass
+        log.warning("global credential issuance denied (non-admin caller): name=%s owner=%s",
+                    name, user.get("username") or "")
         raise HTTPException(status_code=403, detail={"code": 403,
                           "message": "global scope credentials can only be issued from the admin console"})
     if _is_admin_ctx and scope != "global":
@@ -2282,6 +2302,11 @@ def create_runtime_credential(body: RuntimeCredBody,
     else:
         platform = ""
     owner = user.get("username") or ""
+    # I14（架构守护 3.0）：admin_accounts 用户名与 grape_accounts 登录名同字段
+    # 不同命名空间——管理台发放的 global 凭据写带前缀 owner，避免与规则 4 的
+    # legacy owner 锚（grape_accounts 登录名）同名碰撞时被跨命名空间匹配。
+    if _is_admin_ctx:
+        owner = f"admin:{owner}" if owner else "admin:console"
     repo_key = ""
     if scope in ("repo", "user"):
         raw_key = (body.repo_key or "").strip()
@@ -2292,14 +2317,12 @@ def create_runtime_credential(body: RuntimeCredBody,
     # 解析当前组织 org_id
     _org_id = user.get("org_id", "")
     _is_personal = is_org_personal(_org_id) if _org_id else True
-    # org_id 在 runtime_credentials 里是 int 列：MySQL STRICT_TRANS_TABLES 下把 '' 写进去
-    # 直接 1366 Incorrect integer value，表现为「添加设备」整条请求 500。
-    # 个人组织（绝大多数场景）无组织归属 → 归 0（与 agent_runtimes 的既有归一一致），
-    # 不写空串、也不写 None（该列 NOT NULL DEFAULT 0）。
-    try:
-        _cred_org_id = 0 if _is_personal else int(_org_id)
-    except (TypeError, ValueError):
-        _cred_org_id = 0
+    # [架构守护 3.0 · N1 整改] org_id 列实为 varchar(36)（D105 后新建 uuid7 组织
+    # 可直存），原 int() 强转对 uuid 组织恒 ValueError→0 是过时口径。个人组织归
+    # ''（D105 ''哨兵口径），非个人组织直存字符串 org_id——多组织用户在组织 A
+    # 工作区建凭据不再丢组织上下文。存量回填（migrations_ddl org_id='' 回填轨）
+    # 覆盖 '' 行，口径自洽。
+    _cred_org_id = "" if _is_personal else str(_org_id or "")
     token = "rta_" + secrets.token_urlsafe(32)
     # P3-5f-3：runtime_credentials 在 runtime 域；重名判定由原语以返回值上报
     # （若让唯一约束异常冒泡，意图会被判为可重试失败而无限重放）
