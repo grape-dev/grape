@@ -2780,6 +2780,7 @@ _ANY_QUERIES: dict[str, str] = {
         "title, description, fail_summary, event_seq, issue_id, issue_number, feedback_kind, "
         "source, username, convert_fail_count "
         "FROM user_feedback WHERE issue_url='' AND is_deleted=0 "
+        "AND COALESCE(conversion_state,'')='' "
         "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='')) "
         "ORDER BY id LIMIT ?"),
     # 回写守卫 `issue_url=''` 逐字保留：已转换行不被二次覆盖（重放 / 并发安全）。
@@ -2812,6 +2813,44 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE id=?"),
     "feedback_convert_fail_count": (
         "SELECT convert_fail_count FROM user_feedback WHERE id=?"),
+    # ── 反馈→Issue 去重限流台账（grape_t_feedback_issue_quota，mgmt 归属）──
+    # 指纹判定住在 api/feedback_defect_fp.py；本域只做配额台账与行状态回写。
+    # 窗口按自然日切（调用方算好 window_start='YYYYMMDD' 传入，避免方言日期函数）。
+    "feedback_issue_quota_get": (
+        "SELECT cnt FROM grape_t_feedback_issue_quota "
+        "WHERE quota_key=? AND window_start=?"),
+    # 原子自增（只有未达上限才 +1）：rowcount=1 表示本次占到位，0 表示已达上限。
+    "feedback_issue_quota_bump": (
+        "UPDATE grape_t_feedback_issue_quota SET cnt=cnt+1, updated_at=? "
+        "WHERE quota_key=? AND window_start=? AND cnt<?"),
+    # 补 0 行：`INSERT OR IGNORE` 由 mysql_compat 翻成 `INSERT IGNORE`，两后端都是
+    # 单语句原子写——并发首建同一 (window_start, quota_key) 时后者静默 0 行，不会
+    # 抛 1062/1213（`INSERT ... SELECT ... WHERE NOT EXISTS` 在 MySQL 是快照读，
+    # 并发下会撞唯一键/间隙锁）。
+    "feedback_issue_quota_insert": (
+        "INSERT OR IGNORE INTO grape_t_feedback_issue_quota "
+        "(quota_key, window_start, cnt, updated_at) VALUES (?, ?, 0, ?)"),
+    # 建单失败回滚占位（先占位后建单：失败不能吃掉这一格的配额）。
+    "feedback_issue_quota_release": (
+        "UPDATE grape_t_feedback_issue_quota SET cnt=cnt-1, updated_at=? "
+        "WHERE quota_key=? AND window_start=? AND cnt>0"),
+    "feedback_issue_quota_purge": (
+        "DELETE FROM grape_t_feedback_issue_quota WHERE window_start<?"),
+    # 迁移未收敛时的探针：表或列缺失 → 转换器要 ERROR 告警并停摆，不能静默空转。
+    "feedback_quota_probe_table": (
+        "SELECT cnt FROM grape_t_feedback_issue_quota LIMIT 1"),
+    "feedback_quota_probe_column": (
+        "SELECT conversion_state FROM user_feedback LIMIT 1"),
+    # 限流跳过：清掉占位、标记 conversion_state='throttled'，行留在库里可查，
+    # 且不再进入待转换队列（feedback_pending_rows 已加 conversion_state 过滤）。
+    # `issue_url=''` 也放行：FEEDBACK_CLAIM=0 时不写占位，否则同组行永远标不上（QA I2）。
+    "feedback_mark_throttled": (
+        "UPDATE user_feedback SET issue_url='', conversion_state='throttled', "
+        "handler_name=?, handler_remark=?, handled_at=? "
+        "WHERE id=? AND (issue_url='' OR issue_url LIKE ?)"),
+    # 指纹落库（排障/统计用；不影响入选口径）。
+    "feedback_set_defect_fp": (
+        "UPDATE user_feedback SET defect_fp=? WHERE id=?"),
     # ── 登录白名单（kernel/config.py 的登录判定；login_whitelist 归 mgmt）────────
     # 原实现在 kernel 里用进程主库游标直发：三库拓扑下进程库没有 login_whitelist
     # （无视图 → 1146），被 `_is_login_whitelist_enabled` / `is_user_allowed` 的
@@ -6241,7 +6280,7 @@ def feedback_apply_statuses(pairs: list[tuple]) -> int:
 
 
 def feedback_pending_conversions(limit: int) -> list[tuple]:
-    """待转换反馈行，15 列元组，列序与原 `_fetch_pending` 逐字一致。
+    """待转换反馈行，16 列元组，列序与原 `_fetch_pending` 逐字一致。
 
     列序 `(id, repo_key, task_id, agent_type, skill_name, skill_scope, title,
     description, fail_summary, event_seq, issue_id, issue_number, feedback_kind,
@@ -6317,6 +6356,116 @@ def feedback_mark_converted_from_claim(items: list[tuple], prefix: str) -> int:
         for url, number, converted_at, fid in todo:
             c.execute(_any_sql("feedback_mark_converted_from_claim"),
                       (url, number, converted_at, fid, f"{prefix}%"))
+            done += int(getattr(c, "rowcount", 0) or 0)
+    return done
+
+
+def _now_utc_text() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def feedback_issue_quota_count(quota_key: str, window_start: str) -> int:
+    """读当前窗口已用配额（0=该窗口还没建过同类单）。"""
+    row = read_one_any("feedback_issue_quota_get",
+                       (str(quota_key or ""), str(window_start or "")))
+    return int(row[0] or 0) if row else 0
+
+
+_QUOTA_ERR_WARN_AT = [0.0]
+# 台账写失败告警限流间隔（秒）：10 分钟 = 2 个转换轮次（默认轮间隔 300s，
+# 见 API.FEEDBACK_RECONCILE_INTERVAL）。取 2 轮是实测口径——单次抖动会跨过一轮，
+# 而真故障（表只读/连接断）仍需在 10 分钟内以 WARNING 可见，不被逐行刷屏淹没。
+_QUOTA_ERR_WARN_INTERVAL_S = 600
+
+
+def feedback_issue_quota_acquire(quota_key: str, window_start: str, limit: int) -> str:
+    """原子占一个配额位，返回三态：'ok'（占到，可建单）/ 'throttled'（窗口内已达
+    上限，应限流）/ 'error'（台账写失败，调用方按 fail-closed 跳过本行留待下轮）。
+
+    `UPDATE ... WHERE cnt<?` 单语句自增是跨进程的原子闸：同一配额键并发时只有未达
+    上限的那些能 rowcount=1，其余为 0。行不存在时先用 `INSERT OR IGNORE` 补 0 行
+    （单语句原子，并发首建不会抛 1062/1213 —— 见该语句上方注释）。
+
+    失败语义：台账写失败（锁等待、只读、连接抖动）不向上抛。抛出去会让整轮转换
+    中止、已 claim 的行卡在 `pending:` 直到 TTL 过期，与「转换器空转 → 反馈积压」
+    同构；这里收敛成 'error' 由调用方逐行跳过，本轮其它组照常建单。
+    """
+    limit = int(limit or 0)
+    if limit <= 0:
+        return "ok"
+    key = str(quota_key or "")
+    window = str(window_start or "")
+    now = _now_utc_text()
+    try:
+        exec_any("feedback_issue_quota_insert", (key, window, now))
+        return "ok" if exec_any("feedback_issue_quota_bump",
+                                (now, key, window, limit)) > 0 else "throttled"
+    except Exception as e:  # noqa: BLE001 - 台账故障按 fail-closed 降级，不能抛穿整轮
+        import time as _time
+        if _time.time() - _QUOTA_ERR_WARN_AT[0] >= _QUOTA_ERR_WARN_INTERVAL_S:
+            _QUOTA_ERR_WARN_AT[0] = _time.time()
+            log.warning(f"feedback_issue_quota_acquire failed (key={key}): {e}")
+        return "error"
+
+
+def feedback_issue_quota_release(quota_key: str, window_start: str) -> int:
+    """回滚一次占位（建单失败时调用）：cnt>0 才减，避免把计数打成负数。"""
+    return int(exec_any("feedback_issue_quota_release",
+                       (_now_utc_text(), str(quota_key or ""),
+                        str(window_start or ""))) or 0)
+
+
+def feedback_issue_quota_ready() -> bool:
+    """台账是否可用（迁移已收敛）：表在、`user_feedback.conversion_state` 在。
+
+    供转换器做启动期 fail-closed 自检：迁移未执行时它必须 ERROR 告警并停摆，
+    而不是每轮抛 1054 被吞成「0 产出」的静默空转（QA C3）。
+    """
+    try:
+        read_one_any("feedback_quota_probe_table", ())
+        read_one_any("feedback_quota_probe_column", ())
+        return True
+    except Exception as e:  # noqa: BLE001 - 探针必须吞掉驱动层异常并回报「不可用」
+        log.debug(f"feedback_issue_quota_ready: probe failed: {e}")
+        return False
+
+
+def feedback_issue_quota_purge(window_before: str) -> int:
+    """清掉早于给定窗口的配额行（保留期由调用方按配置算出，防表无限增长）。"""
+    return int(exec_any("feedback_issue_quota_purge", (str(window_before or ""),)) or 0)
+
+
+def feedback_mark_throttled(row_ids, claim_prefix: str, handler: str = "feedback-dedupe",
+                            remark: str = "") -> int:
+    """把被限流跳过的反馈行标记 `conversion_state='throttled'`（同时清占位）。
+
+    行留在库里（可查、可统计），但不再进入待转换队列；占位被清掉而不是留成
+    `pending:`，避免 10 分钟后被 stale-claim 回收又扫一遍。
+    """
+    todo = [rid for rid in (row_ids or [])]
+    if not todo:
+        return 0
+    now = _now_utc_text()
+    done = 0
+    with _any_tx() as c:
+        for rid in todo:
+            c.execute(_any_sql("feedback_mark_throttled"),
+                      (str(handler or ""), str(remark or ""), now, rid,
+                       f"{claim_prefix}%"))
+            done += int(getattr(c, "rowcount", 0) or 0)
+    return done
+
+
+def feedback_set_defect_fingerprint(row_ids, fingerprint: str) -> int:
+    """把缺陷指纹落到反馈行（排障/统计；不改变入选口径）。"""
+    fp = str(fingerprint or "")
+    if not fp:
+        return 0
+    done = 0
+    with _any_tx() as c:
+        for rid in (row_ids or []):
+            c.execute(_any_sql("feedback_set_defect_fp"), (fp, rid))
             done += int(getattr(c, "rowcount", 0) or 0)
     return done
 
@@ -6437,11 +6586,11 @@ def repo_scene(repo_key: str) -> str:
 
 
 def resolve_skill_id(skill_name: str, owner_id: str = "", repo_key: str = "",
-                     user_id: str | int = "") -> int:
-    """按名称/归属解析 skill 的数值 id。"""
+                     user_id: str | int = "", allow_user: bool = True) -> int:
+    """按名称/归属解析 skill 的数值 id（allow_user=False 只认 repo→official）。"""
     from src.domains.mgmt.user.db import resolve_skill_id as _impl
 
-    return _impl(skill_name, owner_id, repo_key, user_id)
+    return _impl(skill_name, owner_id, repo_key, user_id, allow_user)
 
 
 def all_bot_usernames() -> list[str]:
@@ -6691,11 +6840,13 @@ def github_token_scopes(token: str):
 
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",
                            user_id: "str | int" = "", scene_id: str = "",
-                           node_tag: str = "", agent_type: str = "") -> dict:
+                           node_tag: str = "", agent_type: str = "",
+                           allow_user: bool = False) -> dict:
     """派发技能解析：skill_id 权威直查 → 名字降级（repo→official，Issue #3789）。"""
     from src.domains.mgmt.user.db import resolve_skill_dispatch as _impl
 
-    return _impl(skill_name, skill_id, repo_key, user_id, scene_id, node_tag, agent_type)
+    return _impl(skill_name, skill_id, repo_key, user_id, scene_id, node_tag,
+                 agent_type, allow_user)
 
 
 def get_browser_callback_url() -> str:

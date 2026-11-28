@@ -3677,8 +3677,10 @@ def _backfill_scene_rows_skill_id(rows: list, update_sql: str) -> int:
     """Issue #979 backfill 公共循环（devops_pipeline_scene / scene_market 共用）。
 
     rows 元素为 (row_id, repo_key, uid, nodes_json)：对仅含 skill_name 的节点按
-    现有规则（user→repo→official，resolve_skill_id）解析一次并写回 skill_id
+    场景口径（repo→official，allow_user=False）解析一次并写回 skill_id
     （update_sql 形如 "UPDATE <table> SET nodes_json=? WHERE id=?"）。
+    Issue #4040：场景/市场是仓库级共享配置，不再按 user→repo→official 自动
+    回填个人档（同名个人技能不得被静默绑入 repo 级场景）。
     幂等：节点已有 skill_id 跳过；解析不到保持原样（派发时按名字降级 + warning）。
     返回发生写回的行数。
     """
@@ -3699,7 +3701,8 @@ def _backfill_scene_rows_skill_id(rows: list, update_sql: str) -> int:
             _name = n.get("skill") or ""
             if not _name or n.get("skill_id"):
                 continue
-            sid = resolve_skill_id(_name, repo_key=repo_key or "", user_id=uid or 0)
+            sid = resolve_skill_id(_name, repo_key=repo_key or "", user_id=uid or 0,
+                                   allow_user=False)
             if sid:
                 n["skill_id"] = int(sid)
                 changed = True
@@ -3719,8 +3722,8 @@ def _fn_scene_nodes_skill_id_backfill() -> None:
     """Issue #979：存量场景节点写回 skill_id（backfill，幂等续跑）。
 
     三档（official/repo/user）同名技能并存时，节点仅存 skill_name 无法锁定
-    档位。本迁移对仅含 skill_name 的节点按现有规则（user→repo→official，
-    resolve_skill_id）解析一次并写回 skill_id：
+    档位。本迁移对仅含 skill_name 的节点按场景口径（repo→official，
+    allow_user=False）解析一次并写回 skill_id（Issue #4040 起不再回填个人档）：
     - devops_pipeline_scene：user 上下文取 created_by（gitcode 用户名 →
       unified_user_mapping.user_id），repo 上下文取行内 repo_key；
     - scene_market：user 上下文取 source_user_id，repo 上下文取行内 repo_key
@@ -12610,6 +12613,43 @@ from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
     MIGRATION as _M_SCENE_NODES_SKILL_ID_REPO_SCOPE,
 )
 register_migration(**_M_SCENE_NODES_SKILL_ID_REPO_SCOPE)
+
+# ===== Issue #4040：场景 user 档 skill_id 幂等修复（清 id + skill_pending）=====
+# 在 202611240002 之后收口：旧迁移清掉 user 档 id 但未留「待重选」信号；本迁移
+# 按名遗留改写为 repo/official（同名存在）或清 id + skill_pending（仅 user 档 /
+# 已清历史行）；#4041 显式有效绑定（user_kept）原样保留，post_check 仅告警不阻断。
+# 版本号 202611260018：原 202611260001 与基线 org 场景 vod 节点补建撞号，刷新基线后顺延改号。
+from src.domains.mgmt.migrations.scene_skill_pending_repair import (
+    repair_scene_user_skill_ids as _fn_scene_skill_pending_repair,
+    verify_scene_skill_pending as _post_scene_skill_pending_repair,
+)
+register_migration(
+    version="202611260018",
+    name="scene-skill-user-reference-pending-repair",
+    kind="backfill",
+    fn=_fn_scene_skill_pending_repair,
+    domains=("mgmt",),
+    post_check=_post_scene_skill_pending_repair,
+)
+
+# ===== Issue #4040：agent_tasks.skill_allow_user 补列 =====
+# 入队时的 allow_user 口径必须随任务落库：claim 物化（_attach_skill_obs /
+# runtime_task_skill_zip）与物化门禁只能从任务行判断是否允许 user 档；缺列时
+# 默认按 True 重新解析会命中同名个人技能，抵消场景禁个人档主目标。
+# 归属 agent_tasks owner=runtime，故 domains=("runtime",)；新库由
+# runtime/schema_ddl 直接带列，存量库靠本条幂等补列（kind=safe + post_check）。
+from src.domains.runtime.migrations.skill_allow_user_column import (
+    add_skill_allow_user_column as _fn_add_skill_allow_user_column,
+    verify_skill_allow_user_column as _post_skill_allow_user_column,
+)
+register_migration(
+    version="202611260016",
+    name="issue4040-agent-tasks-skill-allow-user",
+    kind="safe",
+    fn=_fn_add_skill_allow_user_column,
+    domains=("runtime",),
+    post_check=_post_skill_allow_user_column,
+)
 # ===== external_identities 关系补齐（Issue #3897 B 组）=====
 from src.domains.mgmt.migrations.external_identities_relation import (
     ensure_identity_relation as _fn_external_identities_relation,
@@ -13569,4 +13609,71 @@ register_migration(
     domains=("runtime",),
     fn=_fn_issue_synthetic_stage_backfill,
     post_check=_post_issue_synthetic_stage_backfill,
+)
+
+
+# ===== 反馈 → Issue 去重限流台账 =====
+# 转换器此前只有「标题全等」幂等，出口故障恢复时会一次性补建大量近似重复单。
+# 本迁移只补「配额台账 + 两列」；指纹判定与闸门在 src/api/feedback_defect_fp.py +
+# src/api/feedback_issue_converter.py。user_feedback / grape_t_feedback_issue_quota 都归 mgmt。
+# 版本号按 AGENTS.md 取号口径顺延（基线已占 202611270001/003/004）。
+from src.domains.mgmt.migrations.feedback_issue_quota import (  # noqa: E402
+    ensure_feedback_issue_quota as _fn_feedback_issue_quota,
+    verify_feedback_issue_quota as _post_feedback_issue_quota,
+)
+register_migration(
+    version="202611270005",
+    name="feedback-issue-dedupe-quota",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_feedback_issue_quota,
+    post_check=_post_feedback_issue_quota,
+)
+
+# ===== Issue #3635：agent_tasks 串行等待 / 无会话重派专用列 =====
+# 串行占槽/进入 queued 时不能改写 created_at（它同时驱动 FIFO ORDER BY 与任务年龄/
+# 审计），故新增 serial_wait_since 作为 900s 硬窗口的专用计时基线——占槽、回收、回炉、
+# 重派进入 queued 时统一刷新，claim→running 时清空；无会话自动重派也不能复用通用
+# attempts（service.py dispatched/running 回收与 scheduler._do_requeue 都会 +1，会把
+# 重派误抑制），故新增 no_session_redispatch_count 专用计数。
+# 版本号 202611260017：基线已占 202611260001..015（015 = #3349 repo-title index）；016 为本批 skill_allow_user 补列
+# 守卫表，202611260013 = takeover 租约列），按 #3759 取号口径尾号 +1 顺延；同号异名
+# 会被台账判「已执行」永久跳过、DDL 永不执行。
+def _fn_add_agent_tasks_issue3635_columns() -> None:
+    with db_lock:
+        c = db.cursor()
+        # 非 owner 库的 agent_tasks 是跨库视图：ALTER 必然 1346/1347，列只能加在
+        # owner 基表（grape_runtime_db）。视图场景跳过，等待 owner 库迁移。
+        if not _table_present(c, "agent_tasks") or not _is_base_table(c, "agent_tasks"):
+            log.info("agent_tasks 在本库非基表（视图/缺表），Issue #3635 列归属 owner 基表，跳过 ALTER")
+            return
+        _ensure_column(c, "agent_tasks", "serial_wait_since", "TEXT DEFAULT NULL",
+                       allow_copy=True, strict=True)
+        _ensure_column(c, "agent_tasks", "no_session_redispatch_count", "INTEGER DEFAULT 0",
+                       allow_copy=True, strict=True)
+        db.commit()
+
+
+def _postcheck_agent_tasks_issue3635_columns() -> None:
+    """后置校验：owner 基表含两列才盖章；非 owner 库/跨库视图直接放行。"""
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "agent_tasks") or not _is_base_table(c, "agent_tasks"):
+            return
+        for _col in ("serial_wait_since", "no_session_redispatch_count"):
+            if not _uc_has_column(c, "agent_tasks", _col):
+                raise RuntimeError(
+                    f"202611260017 post_check 未收敛：agent_tasks 缺列 {_col}"
+                    "（不盖章，下次启动重试）")
+    log.info("202611260017 post_check 通过：agent_tasks.serial_wait_since / "
+             "no_session_redispatch_count 在位")
+
+
+register_migration(
+    version="202611260017",
+    name="issue3635-agent-tasks-serial-wait-redispatch",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_add_agent_tasks_issue3635_columns,
+    post_check=_postcheck_agent_tasks_issue3635_columns,
 )

@@ -321,6 +321,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     repo_key          TEXT DEFAULT '',
     agent_type        TEXT DEFAULT '',
     skill             TEXT DEFAULT '',
+    skill_allow_user  INTEGER NOT NULL DEFAULT 1,  -- Issue #4040：按名解析是否允许 user 档（0=场景/自动化只认 repo→official）
     prompt            MEDIUMTEXT NOT NULL,
     cwd               TEXT DEFAULT '',
     runtime_session_id TEXT DEFAULT '',
@@ -355,7 +356,9 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     started_at        TEXT DEFAULT NULL,
     completed_at      TEXT DEFAULT NULL,
     pending_since     TEXT DEFAULT NULL,     -- 进入 pending_self_report 的时刻（Issue #537：主控停机等 worker 自报的超时基准）
-    created_at        TEXT DEFAULT (datetime('now'))
+    created_at        TEXT DEFAULT (datetime('now')),
+    serial_wait_since TEXT DEFAULT NULL,     -- Issue #3635：最近一次进入 queued 的 900s 硬窗口计时基线（占槽/回收/回炉/重派刷新，claim→running 清空；不改写 created_at 的 FIFO/年龄语义）
+    no_session_redispatch_count INTEGER DEFAULT 0  -- Issue #3635：无会话自动重派专用计数（与通用 attempts 解耦）
 )
 """
 

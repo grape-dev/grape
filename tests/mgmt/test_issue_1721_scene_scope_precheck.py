@@ -150,8 +150,8 @@ class TestSceneDetailScopeCheck:
             _cleanup_repo(repo_key, scene_id)
             _delete_skill(s_repo)
 
-    def test_detail_explicit_user_skill_id_still_conflicts(self):
-        """#1758：显式 skill_id 仍需 scope 校验，user scope 不再视为授权。"""
+    def test_detail_explicit_user_skill_id_now_allowed(self):
+        """Issue #4041：显式有效 skill_id 的 user 档放行，detail 暴露个人技能投影。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
         owner, repo = f"o1721-{_unique()}", _unique()
         repo_key = _repo_key(owner, repo)
@@ -166,12 +166,15 @@ class TestSceneDetailScopeCheck:
             detail = get_scene_detail(
                 scene_id, repo=f"{owner}/{repo}", user={"username": "me", "id": 1})
             node = detail["nodes"][0]
-            assert node["resolvable"] is False
+            assert node["resolvable"] is True
+            assert node["is_user_skill"] is True
+            assert node["skill_owner"] == "42"
             check = node["scope_check"]
-            assert check["ok"] is False
+            assert check["ok"] is True
             assert check["skill"] == s_user
             assert check["actual_scope"] == "user"
-            assert "scope 不匹配" in check["reason"]
+            assert check["skill_scope"] == "user"
+            assert check["is_user_skill"] is True
         finally:
             _cleanup_repo(repo_key, scene_id)
             _delete_skill(s_user)

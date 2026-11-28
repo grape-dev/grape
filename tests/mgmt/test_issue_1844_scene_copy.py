@@ -288,7 +288,8 @@ class TestSkillClearing:
         r = _copy("src-a3")
         assert r.status_code == 200, r.text
         data = r.json()
-        assert data["cleared_skills"] == [{"node_id": "coding", "skill": sname}]
+        assert data["cleared_skills"] == [
+            {"node_id": "coding", "skill": sname, "owner": "42"}]
         nodes = json.loads(_scene_row(data["scene_id"])[3])
         node = nodes[0]
         assert node["skill"] == ""

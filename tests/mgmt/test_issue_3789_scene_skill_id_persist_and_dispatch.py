@@ -69,8 +69,19 @@ def _scene_nodes(scene_id):
     return json.loads(row[0]) if row else None
 
 
+def _stub_pool_capability(monkeypatch):
+    """Issue #4443 保存期能力校验依赖 runtime 域引擎能力表；本组用例只验 #3789
+    的 skill_id 固化/派发，注入「角色能力命中」快照避免共享库引擎行串扰。"""
+    from src.domains.mgmt.routes import scenes as _scenes_mod
+
+    monkeypatch.setattr(
+        _scenes_mod._rt_scenes, "pool_capability_snapshot",
+        lambda role: (1, 1, True))
+
+
 class TestSavePersistsSkillId:
-    def test_create_scene_persists_repo_skill_id(self):
+    def test_create_scene_persists_repo_skill_id(self, monkeypatch):
+        _stub_pool_capability(monkeypatch)
         from src.domains.mgmt.routes.scenes import (
             create_scene, CreateSceneRequest, SceneNodeInput)
         repo_key = _repo_key()
@@ -120,8 +131,9 @@ class TestSavePersistsSkillId:
                     db.commit()
             _rm_skill(sname)
 
-    def test_saved_node_dispatch_has_no_missing_id_warning(self, caplog):
+    def test_saved_node_dispatch_has_no_missing_id_warning(self, caplog, monkeypatch):
         """保存固化 skill_id 后派发不再出现 "node without skill_id" 告警。"""
+        _stub_pool_capability(monkeypatch)
         from src.domains.mgmt.routes.scenes import (
             create_scene, CreateSceneRequest, SceneNodeInput)
         from src.domains.mgmt.user.db import resolve_skill_dispatch
@@ -212,14 +224,17 @@ class TestBackfillMigration:
             ])
             report = backfill_scene_nodes_skill_id()
             assert report["filled"] >= 1
-            assert report["user_corrected"] >= 1
+            # oracle 更新依据 #4041 主人拍板（显式绑定放行口径获胜）：有效 user 档
+            # skill_id 不再被纠正/清空，backfill 与修复迁移同口径保留显式绑定。
+            assert report["user_corrected"] == 0
+            assert report.get("user_kept", 0) >= 1
             nodes = _scene_nodes(scene_id)
             first = next(n for n in nodes if n["id"] == "issue")
             second = next(n for n in nodes if n["id"] == "qa")
             assert first.get("skill_id") == sid_repo
             assert first.get("skill_id") != sid_o
-            # 无 repo/official 同名技能 → user 档被清空，不在 repo 场景保留
-            assert not second.get("skill_id")
+            # 有效 user 档显式绑定按 #4041 口径保留
+            assert second.get("skill_id") == sid_user
             # 幂等：再跑不改变
             report2 = backfill_scene_nodes_skill_id()
             nodes2 = _scene_nodes(scene_id)

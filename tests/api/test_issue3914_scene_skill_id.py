@@ -16,7 +16,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
 
-def _resolve_fake(skill_name, repo_key="", user_id=0):
+def _resolve_fake(skill_name, repo_key="", user_id=0, allow_user=True):
     return {"repo-qa": 2756, "coding-cli": 2754}.get(skill_name, 0)
 
 

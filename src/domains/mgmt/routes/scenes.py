@@ -347,6 +347,7 @@ def list_scenes_with_pipeline(user: dict = Depends(require_no_session_token), re
     _uid_ctx = user.get("id", "")
     skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx)
 
+    from src.api.scene_targets import _attach_node_scope_checks
     result = []
     for s in scene_list:
         # get_scenes 已返回 nodes，直接用；DB 查不到的（official 模板）回退 get_pipeline_config
@@ -365,6 +366,10 @@ def list_scenes_with_pipeline(user: dict = Depends(require_no_session_token), re
             _sid = n.get("skill_id") or 0
             n["skill_display_name"] = resolve_node_skill_display(
                 _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx)
+        # Issue #4041：场景列表卡「个人技能·所有者」徽标需要节点级投影，
+        # 判定复用 scene_targets 的单一投影（evaluate 结果），不在此重复推导。
+        cfg["nodes"] = _attach_node_scope_checks(
+            cfg.get("nodes") or [], repo_key, s["id"])
         # Issue #501: 引擎在线探测已从本接口移出——N 场景 × M 节点的探测改为
         # 按需接口 GET /scenes/{scene_id}/engine-status（需求中心弹窗选中场景时才探测）。
         # 本接口不再返回 offline_nodes/sre_unbound/all_offline。
@@ -1184,8 +1189,12 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     # 先清掉再校验，否则跨仓应用会按 id 判 owner 不一致直接 400。
     _rebase_scene_skill_ids(nodes, repo_key, f"market:{market_id}")
 
-    # Issue #1758：应用市场模板前复核技能 scope——repo 级场景引用 user 技能
-    # 一律拒绝（含创建者本人）。
+    # Issue #4041：市场模板里的个人技能不跨仓携带——剥离为 skill_pending 并在回执列出。
+    _stripped_personal = _strip_personal_skills(
+        nodes, repo_key, f"market:{market_id}")
+
+    # Issue #1758：应用市场模板前复核技能 scope——repo 级场景**按名**引用 user
+    # 技能一律拒绝（含创建者本人），显式有效 skill_id 已在上一步剥离。
     _validate_scene_skill_scope(nodes, repo_key)
 
     # 检查场景引用的 skill 是否都存在（基于 scene_skill_ref 的 skill_id 查 skill 表）
@@ -1259,11 +1268,14 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         _need = [n.get("skill", "") for n in (nodes or [])
                  if n.get("skill") and not _node_skill_id(n)]
         if _need:
-            _name_to_id = _rt_scenes.skill_ids_by_names(_need)
+            # Issue #4040：市场模板应用是场景名字通道，按名补全只认 repo→official
+            # （allow_user=False），同名个人档不得被静默绑进仓库级模板。
+            from src.domains.mgmt.user.db import resolve_skill_id as _resolve_scene_skill
             _filled = 0
             for _n in (nodes or []):
                 if _n.get("skill") and not _node_skill_id(_n):
-                    _sid = _name_to_id.get(_n.get("skill"))
+                    _sid = _resolve_scene_skill(
+                        _n.get("skill"), repo_key=repo_key, allow_user=False)
                     if _sid:
                         _n["skill_id"] = _sid
                         _filled += 1
@@ -1305,7 +1317,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         log.warning(f"apply_market_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
     return {"message": f"场景 '{scene['display_name']}' 已创建", "scene_id": scene_id,
-            "credential_required": credential_required}
+            "credential_required": credential_required,
+            "cleared_skills": _stripped_personal}
 
 @router.get("/market/{market_id}/experience-check", operation_id="scenes_market_experience_check", summary="Market scene experience pre-check", description="Pre-check before experiencing: {repo_exists, scene_applied, full_name, scene_name}.")
 def check_market_scene_experience(market_id: int, user: dict = Depends(require_no_session_token)):
@@ -1557,6 +1570,9 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     # Issue #3789：模板带的显式 skill_id 可能属模板属仓/已失效，先清掉再由下方按目标
     # repo_key 重新解析固化，避免跨仓体验时按 id 判 owner 不一致 400。
     _rebase_scene_skill_ids(nodes, experience_repo_key, f"market:{market_id}")
+    # Issue #4041：体验市场模板同样不携带他人个人技能，剥离回执随响应返回。
+    _stripped_personal = _strip_personal_skills(
+        nodes, experience_repo_key, f"market:{market_id}")
     nodes_json_str = json.dumps(nodes, ensure_ascii=False)
 
     # display_name 查重：仓库内不能有同名场景（排除自己）
@@ -1625,7 +1641,8 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
         log.warning(f"experience_market_scene: host not completed for {full_name}: {_reason}")
     return {"full_name": full_name, "scene_id": scene_id,
             "already_exists": already_exists, "hosted": hosted,
-            "host_error": host_error, "message": msg}
+            "host_error": host_error, "message": msg,
+            "cleared_skills": _stripped_personal}
 
 @router.post("/market/{market_id}/like", operation_id="scenes_market_like_toggle", summary="Toggle scene like", description="Toggles a scene like.")
 def toggle_scene_like(market_id: int, user: dict = Depends(require_no_session_token)):
@@ -1960,7 +1977,8 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
     _validate_scene_node_roles(body.nodes)
     _validate_scene_node_artifacts(body.nodes)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
 
-    # Issue #1564 R1：市场模板为全仓共享配置，保存即强制拒绝 user scope（含创建者本人）
+    # Issue #1564 R1：市场模板为全仓共享配置，**按名**引用 user scope 一律拒绝（含创建者本人）；
+    # Issue #4041：显式有效 skill_id 的 user 技能放行，应用/复制时由 _strip_personal_skills 剥离。
     _validate_scene_skill_scope(body.nodes, repo_key)
     # Issue #3789：保存时解析并固化节点 skill_id（此时市场行尚未插入，场景标识留空）
     _persist_scene_skill_ids(body.nodes, repo_key, "")
@@ -1992,6 +2010,9 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 '{body.name}' 已存在"})
         raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
+
+    # 架构守护 C3（第2轮）：市场模板是全仓共享配置，显式个人技能绑定同样必须留审计痕。
+    _audit_scene_user_skill_bindings(body.nodes, repo_key, f"market:{market_id}", user)
 
     # 图标文件落定：临时 key → 正式 key
     if body.file_id:
@@ -2052,13 +2073,17 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
         _validate_scene_node_roles(body.nodes)
         _validate_scene_node_artifacts(body.nodes)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
 
-    # Issue #1564 R1：市场模板保存强制拒绝 user scope（含创建者本人）；
+    # Issue #1564 R1：市场模板保存**按名**引用 user scope 一律拒绝（含创建者本人）；
+    # Issue #4041：显式有效 skill_id 的 user 技能放行，应用/复制时剥离。
     # update 无 repo 入参，repo_key 取市场行自身归属。
     if body.nodes:
         _validate_scene_skill_scope(body.nodes, scene.get("repo_key", ""))
         # Issue #3789：保存时解析并固化节点 skill_id（场景标识用 market:{id}，便于排障定位）
         _persist_scene_skill_ids(body.nodes, scene.get("repo_key", ""),
                                  f"market:{market_id}")
+        # 架构守护 C3（第2轮）：市场模板保存写入个人技能绑定同样落审计（与仓库级两入口同口径）。
+        _audit_scene_user_skill_bindings(body.nodes, scene.get("repo_key", ""),
+                                         f"market:{market_id}", user)
 
     # Issue #3914 E：存名必存 id（沿用市场行自身 repo_key / scope；update 无 repo 入参）
     from src.api.pipeline_config import fill_scene_nodes_skill_id as _fill_scene_skill_ids_u
@@ -2313,7 +2338,8 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
 
     遍历该仓库 is_active=1 的 devops_pipeline_scene，逐节点校验技能 scope，
     输出冲突清单与汇总计数。只读，不改写任何数据；维护者可按清单逐个修正。
-    审计口径取严格模式（user scope 一律计冲突），因为场景为全仓共享配置，
+    审计口径（#4041 后）：user 档**按名**引用计冲突（隐式漂移）；节点显式携带有效
+    user skill_id 属合法显式绑定（保存/派发放行），仅在审计中列出供人工复核。
     他人应用/派发时必然无法解析。
 
     Issue #1721：允许会话级 token（tk_）只读体检——限定其绑定 repo_key，
@@ -2380,14 +2406,14 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
         "total_conflicts": len(violations),
         "violations": violations,
         "note": (
-            "只读体检：下列场景节点引用了 user 级技能，应用/派发时可能无法解析。"
+            "只读体检：下列场景节点引用了 user 级技能（按名引用属隐式漂移需处理；显式 skill_id 绑定为 #4041 合法口径，仅提示）。"
             "请改用 repo/official 级技能后重新保存场景；本接口不会改写任何数据。"
             "suggested_skills 仅为改绑指引，需仓库管理员显式改绑。"
         ) if violations else "只读体检：未发现技能 scope 冲突。",
     }
 
 
-@router.get("/{scene_id}", operation_id="scenes_detail", summary="Get scene detail", description="Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758: each node additionally exposes resolvable (bool) and scope_check{ok,skill,actual_scope,expected_scope,reason}; resolvable=false means the node skill conflicts with the repo scene scope under the single judge (scene_skill_scope.evaluate): a user-scope skill is rejected even when explicitly bound by an active skill_id or owned by the caller, and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.")
+@router.get("/{scene_id}", operation_id="scenes_detail", summary="Get scene detail", description="Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758/#4041: each node additionally exposes resolvable (bool), skill_scope, skill_owner, is_user_skill and scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason} under the single judge (scene_skill_scope.evaluate). Issue #4041: a user-scope skill with a valid explicit skill_id is allowed (resolvable=true, is_user_skill=true) because the whole repo shares that personal asset; name-only user-scope skills are still rejected and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.")
 def get_scene_detail(scene_id: str, repo: str = "", user: dict = Depends(get_current_user_or_api_key)):
     """返回场景详情（nodes + engine 信息）。
 
@@ -2868,7 +2894,8 @@ def _upgrade_scene_nodes_uid(nodes: list):
 
 
 @router.post("", operation_id="scenes_create", summary="Create scene", description="Creates a custom scene (associated only with the repo, no user-level).")
-def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_session_token), repo: str = ""):
+def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_session_token), repo: str = "",
+                 request: Request = None):
     """创建自定义场景（方案 B：场景只与仓库关联，无 user 级）"""
     from src.api.pipeline_config import create_custom_scene
     from src.kernel.repo_key import to_repo_key
@@ -2906,12 +2933,13 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
     # Issue #1208 D11：保存端透明升格（绑定值一律写 uids 清 ids，前端回读 uid 形态）
     _upgrade_scene_nodes_uid(nodes_json)
 
-    # Issue #1758: 保存即拦截——repo 级场景引用 user 技能一律拒绝（含创建者本人）→ 400
+    # Issue #1758: 保存即拦截——repo 级场景**按名**引用 user 技能一律拒绝（含创建者本人）→ 400
     _validate_scene_skill_scope(nodes_json, repo_key)
 
     scene_id = body.scene_id or str(uuid.uuid4())
     # Issue #3789：解析并固化节点 skill_id（派发以 id 为权威，消除名字降级告警）
     _persist_scene_skill_ids(nodes_json, repo_key, scene_id)
+    _audit_scene_user_skill_bindings(nodes_json, repo_key, scene_id, user, request)
 
     # PR 订阅开启时校验：QA 节点必须启用且有 skill
     if body.pr_subscription_enabled:
@@ -3125,11 +3153,14 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             else:
                 node.pop("engine_priorities", None)
 
+    # Issue #4041：复制即剥离个人技能为 skill_pending（显式 id 也不带走；同仓复制同口径）。
+    cleared_skills = _strip_personal_skills(nodes, repo_key, f"copy:{scene_id}")
+
     # 技能：复用 arch 侧既有 scope 判官（_collect_scene_skill_scope_violations，repo 场景口径），
     # 冲突节点保留原名到 skill_pending，复制不中断（不再自建第二份判定）
     _skill_violations = _collect_scene_skill_scope_violations(
         nodes, repo_key, username=username, user_id=user.get("id") or "",
-        allow_own_user=True, expected_scope="repo")
+        expected_scope="repo")
     for _v in _skill_violations:
         _tag = (_v.get("node_tag") or "").strip()
         _target = next((n for n in nodes if isinstance(n, dict)
@@ -3142,7 +3173,8 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         _target["skill_id"] = 0
         if "skill_display_name" in _target:
             _target["skill_display_name"] = ""
-        cleared_skills.append({"node_id": _tag, "skill": _orig_skill})
+        cleared_skills.append({"node_id": _tag, "skill": _orig_skill,
+                               "owner": _v.get("owner_id") or ""})
 
     work_branch = source_opts.get("work_branch") or "main"
     redacted_fields, custom_fields = [], []
@@ -3325,7 +3357,8 @@ def _sanitize_scene_engine_ids(nodes: list) -> list:
 
 
 @router.put("/{scene_id}", operation_id="scenes_update", summary="Update scene", description="Updates a scene (repo/user scope directly; official immutable).")
-def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(require_no_session_token), repo: str = ""):
+def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(require_no_session_token),
+                 repo: str = "", request: Request = None):
     """更新场景（repo/user scope 直接更新，official 不可修改）"""
     from src.api.pipeline_config import update_custom_scene, _query_scene_by_id
     from src.kernel.repo_key import to_repo_key
@@ -3399,11 +3432,12 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
 
     # body.nodes 为空时不覆盖已有 nodes（只更新 pr_subscription_enabled 等字段）
     _update_nodes = nodes_json if body.nodes else existing.get("nodes", [])
-    # Issue #1758: 保存即拦截——repo 级场景引用 user 技能一律拒绝（含创建者本人）→ 400
+    # Issue #1758: 保存即拦截——repo 级场景**按名**引用 user 技能一律拒绝（含创建者本人）→ 400
     if repo_key and body.nodes:
         _validate_scene_skill_scope(_update_nodes, repo_key)
         # Issue #3789：保存时解析并固化 skill_id（派发以 id 为权威）
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id)
+        _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user, request)
     update_custom_scene(
         scene_id=scene_id, repo_key=repo_key, nodes=_update_nodes,
         name=body.name, description=body.description, icon=body.icon,
@@ -3443,13 +3477,13 @@ def _collect_scene_skill_scope_violations(nodes: list, repo_key: str,
                                           expected_scope: str = "repo",
                                           username: str | None = None,
                                           user_id: str | int = "",
-                                          allow_own_user: bool = False,
                                           cache: dict | None = None) -> list:
     """收集场景节点技能 scope 冲突（Issue #657 / #1564 / #1758），不抛异常、一次返回全部冲突。
 
     Issue #1758：判定收敛为单一判官 ``scene_skill_scope.evaluate``，四个入口
     （保存/apply、audit、派发门禁、scene_precheck）共用同一结论。固定口径：
-    repo 级场景引用 user 技能一律冲突（含创建者本人）。
+    repo 级场景**按名**引用 user 技能一律冲突（含创建者本人）；显式有效
+    ``skill_id`` 的 user 技能放行（Issue #4041）。
     技能不在 skill 表（官方内置包形态）不计冲突（存量兼容）。
     """
     from src.api.scene_skill_scope import evaluate
@@ -3482,6 +3516,55 @@ _SCENE_SCOPE_VIOLATION_FIELDS = ("node_id", "node_tag", "skill",
 def _project_scene_scope_violation(v: dict) -> dict:
     """对外 violations[] 的唯一裁剪点（Issue #1564）：去掉内部 owner_id 等字段。"""
     return {k: v[k] for k in _SCENE_SCOPE_VIOLATION_FIELDS}
+
+def _strip_personal_skills(nodes: list, repo_key: str,
+                           scene_id: str = "") -> list:
+    """Issue #4041：复制/市场应用/体验前剥离 user 档个人技能节点。
+
+    显式同仓保存允许 user 档（个人资产由全仓共享），但复制/应用/体验会把
+    个人技能带进目标场景——这里统一清 ``skill_id``/``skill``，原名写入
+    ``skill_pending``，由目标仓库重新选择。判定仍走单一判官 ``evaluate``：
+    读取其 ``actual_scope``（对 enabled=False 的节点强制探测，仍要剥离）。
+
+    fail-closed：判定或 DB 查询异常时无法证明节点不是 user 档，按个人技能处理
+    （同样剥离并告警），确保 DB 故障期间不会把他人 ``skill_id`` 带进目标仓。
+    返回被剥离节点清单 ``[{node_id, skill, owner}]``（供回执展示）。
+    """
+    if not nodes:
+        return []
+    from src.api.scene_skill_scope import evaluate
+    stripped = []
+    cache: dict = {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        _probe = dict(node)
+        _probe["enabled"] = True
+        _label = node.get("id") or node.get("tag") or "-"
+        result = None
+        try:
+            result = evaluate(_probe, repo_key, "repo",
+                              scene_id=scene_id, cache=cache, on_error="deny")
+        except Exception as e:  # noqa: BLE001 - 判定失败按 user 档 fail-closed 剥离
+            log.warning(f"_strip_personal_skills: evaluate failed, fail-closed as user "
+                        f"(scene={scene_id or '-'} node={_label}): {e}")
+        _db_error = result is None or result.get("source") == "db_error"
+        if not _db_error and (result.get("actual_scope") or "") != "user":
+            continue
+        if _db_error:
+            log.warning(f"_strip_personal_skills: scope probe failed, strip node as "
+                        f"personal fail-closed (scene={scene_id or '-'} node={_label})")
+        _orig = node.get("skill") or (result or {}).get("skill") or ""
+        _tag = (node.get("id") or node.get("tag") or "").strip()
+        node["skill_pending"] = _orig
+        node["skill"] = ""
+        node["skill_id"] = 0
+        if "skill_display_name" in node:
+            node["skill_display_name"] = ""
+        stripped.append({"node_id": _tag, "skill": _orig,
+                         "owner": (result or {}).get("owner_id") or ""})
+    return stripped
+
 
 def _rebase_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> int:
     """Issue #3789：应用/复制场景模板前，清掉「当前仓库不可用」的显式 skill_id。
@@ -3522,6 +3605,43 @@ def _rebase_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> i
                      f"(scope={_scope or '-'} owner={_owner or '-'} target={repo_key} "
                      f"scene={scene_id or '-'} node={node.get('id') or node.get('tag') or '-'})")
     return cleared
+
+
+
+def _audit_scene_user_skill_bindings(nodes, repo_key, scene_id, user, request=None):
+    """QA C3 / Issue #4041：repo 场景写入 user 档显式绑定必须落审计留痕。
+
+    与 ``_persist_scene_skill_ids`` 同一判定口径（skill 行 scope==user 即显式
+    绑定）；两入口（create/update）共用本函数，detail 不落明文口令。
+    """
+    from src.domains.mgmt.user.db import get_skill_by_id
+    from src.domains.mgmt.auth import audit as auth_audit
+    for node in nodes or []:
+        if not isinstance(node, dict) or node.get("enabled") is False:
+            continue
+        try:
+            sid = int(node.get("skill_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not sid:
+            continue
+        try:
+            row = get_skill_by_id(sid)
+        except Exception as e:  # noqa: BLE001 - 审计失败不阻断保存（留运行日志）
+            log.warning(f"scene-skill-user-binding audit: read skill failed (id={sid}): {e}")
+            continue
+        if not row or str(row.get("scope") or "") != "user":
+            continue
+        auth_audit.log_audit(
+            "scene_skill_user_binding", operator_id=user.get("id") or 0,
+            ip=(request.client.host if request and request.client else ""),
+            detail={"scene_id": scene_id, "repo_key": repo_key,
+                    "node_id": node.get("id") or node.get("tag") or "",
+                    "node_tag": node.get("tag") or "",
+                    "skill": str(node.get("skill") or ""),
+                    "skill_id": sid,
+                    "owner": row.get("created_by") or 0,
+                    "operator": user.get("username") or ""})
 
 
 def _persist_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> int:
@@ -3566,6 +3686,9 @@ def _persist_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> 
             node["skill_id"] = _sid
             node["skill"] = _canonical
             changed += 1
+        # Issue #4040：已显式收敛到 repo/official，清掉历史 skill_pending 待重选标记
+        if node.pop("skill_pending", None) is not None:
+            changed += 1
     return changed
 
 
@@ -3575,7 +3698,8 @@ def _validate_scene_skill_scope(nodes: list, repo_key: str, expected_scope: str 
     Issue #1564：收集式校验，400 detail 一次性返回全部冲突节点
     violations[{node_id,node_tag,skill,actual_scope,expected_scope}]（供前端整表单标红），
     同时保留顶层 skill/actual_scope/expected_scope（兼容既有调用方）。
-    Issue #1758：判定统一走单一判官，user scope 一律拒绝（含创建者本人）；
+    Issue #1758：判定统一走单一判官，**按名**解析的 user scope 一律拒绝（含创建者本人）；
+    显式有效 ``skill_id`` 的 user 技能放行（Issue #4041）。
     400 额外返回 skill_scope / scene_scope / rebind_candidates / rebinds，
     rebinds 为逐节点改绑建议。
     """
@@ -3590,7 +3714,7 @@ def _validate_scene_skill_scope(nodes: list, repo_key: str, expected_scope: str 
         _cand = list(v.get("rebind_candidates") or [])
         _m = (f"节点 {v['node_tag']} 引用技能 '{v['skill']}' scope 不匹配："
               f"技能 scope={v['actual_scope'] or '-'}，场景 scope={v['expected_scope'] or 'repo'}，"
-              f"repo 级场景不可引用 user 级技能（含创建者本人）")
+              f"repo 级场景不可按名引用 user 级技能（含创建者本人）")
         _m += f"；{format_rebind_hint(_cand)}"
         _msgs.append(_m)
         _rebind.append({
@@ -3656,8 +3780,8 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     if not nodes:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "场景无 Agent 节点配置"})
 
-    # Issue #657: 节点技能 scope 校验（repo 级场景不可引用 user 级技能），
-    # Pass 1 只读阶段拦截，落库前直接拒绝
+    # Issue #657: 节点技能 scope 校验（repo 级场景不可按名引用 user 级技能；
+    # 显式有效 skill_id 的 user 技能放行，见 Issue #4041），Pass 1 只读阶段拦截
     _validate_scene_skill_scope(nodes, repo_key)
     # Issue #3789：应用时同样解析并固化 skill_id；有变更则回写场景配置
     if _persist_scene_skill_ids(nodes, repo_key, body.scene_id):
@@ -3773,7 +3897,7 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
                 _res = resolve_skill_dispatch(
                     skill, node_skill_id, repo_key=repo_key,
                     scene_id=body.scene_id, node_tag=agent_type,
-                    agent_type=agent_type)
+                    agent_type=agent_type, allow_user=False)
                 skill_id = int(_res.get("skill_id") or 0)
                 _skill_name = _res.get("skill_name") or skill
                 upsert_agent_session(

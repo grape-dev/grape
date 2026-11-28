@@ -3496,7 +3496,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         _res = resolve_skill_dispatch(
                             _pipe_skill, _node_sid, repo_key=repo_key,
                             user_id=_a2a_issue_uid, scene_id=_a2a_issue_scene,
-                            node_tag=agent_name, agent_type=agent_name)
+                            node_tag=agent_name, agent_type=agent_name,
+                            allow_user=False)
                         skill_id = _res["skill_id"]
                         skill_name = _res.get("skill_name") or _pipe_skill
                         skill_path = _res.get("skill_path") or _pipe_skill

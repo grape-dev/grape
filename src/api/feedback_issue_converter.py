@@ -28,6 +28,9 @@ from src.domains.mgmt import public as _mgmt_public
 
 from src.kernel.config import log
 
+# 缺陷指纹（确定性锚点集；见该模块 docstring 的去重口径说明）
+from src.api.feedback_defect_fp import defect_fingerprint
+
 # Issue #4064：去重探测日志的脱敏出口（与 VcsApiClient 共用同一 helper）
 from src.domains.runtime.vcs.redact import redact_text
 
@@ -131,6 +134,116 @@ _CLAIM_PREFIX = "pending:"
 _CLAIM_TTL = 600
 _CLAIM_ON = os.environ.get("FEEDBACK_CLAIM", "1") != "0"
 _DEDUP_ON = os.environ.get("FEEDBACK_TITLE_DEDUP", "1") != "0"
+
+# 缺陷指纹去重 + 24h 配额。开关与阈值都按调用时读环境变量，便于灰度/回滚与测试注入：
+# - FEEDBACK_FINGERPRINT_DEDUP=0      关闭指纹去重（退回“标题全等”单一幂等）
+# - FEEDBACK_ISSUE_DEFECT_DAILY       同缺陷每 24h 建单上限（默认 1，0=不限制）
+# - FEEDBACK_ISSUE_TARGET_DAILY       同目标仓每 24h 建单上限（默认 300，0=不限制）
+# - FEEDBACK_ISSUE_QUOTA_KEEP_DAYS    配额台账保留天数（默认 30）
+_FINGERPRINT_DEDUP_DEFAULT = 1
+_DEFECT_DAILY_DEFAULT = 1
+# 300 的来源：明确业务要求 + 本项目实测。该目标仓日常建单量中位数约 300 条/日、峰值约
+# 720 条/日；阈值取正常中位，正常放量不受影响，一次性回灌（单日数千）被压到零头。
+_TARGET_DAILY_DEFAULT = 300
+# 30 天的来源：明确业务要求（排障回溯窗口）。配额台账用于回答「这条为什么没建单」，
+# 回看范围必须覆盖一次完整故障周期；本项目最近一次该链路故障从开始到恢复跨越 21 天，
+# 保留 30 天留出余量。行数量级 = 每键每日 1 行，洪峰期实测约 500 个不同指纹/日，
+# 30 天约 1.5 万行；清理语句按主键最左列（window_start）前缀扫描，成本可忽略。
+_QUOTA_KEEP_DAYS_DEFAULT = 30
+
+
+def _fingerprint_dedup_on() -> bool:
+    raw = os.environ.get("FEEDBACK_FINGERPRINT_DEDUP", "")
+    if not raw.strip():
+        return bool(_FINGERPRINT_DEDUP_DEFAULT)
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(str(os.environ.get(name, "") or "").strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _defect_daily_limit() -> int:
+    return max(_int_env("FEEDBACK_ISSUE_DEFECT_DAILY", _DEFECT_DAILY_DEFAULT), 0)
+
+
+def _quota_keep_days() -> int:
+    return max(_int_env("FEEDBACK_ISSUE_QUOTA_KEEP_DAYS", _QUOTA_KEEP_DAYS_DEFAULT), 1)
+
+
+def _target_daily_limit() -> int:
+    return max(_int_env("FEEDBACK_ISSUE_TARGET_DAILY", _TARGET_DAILY_DEFAULT), 0)
+
+
+def _quota_window(now=None) -> str:
+    """配额窗口 = 自然日（CST），返回 'YYYYMMDD'。
+
+    用固定日窗口而不是滑动窗口：实现简单、行数可控（每键每天一行），跨零点自动滚过，
+    运维口径（“今天这个缺陷只建了 1 条”）也直观。四台时区不同，统一按 UTC+8 算。
+    """
+    from datetime import datetime, timedelta, timezone
+    t = now or datetime.now(timezone(timedelta(hours=8)))
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone(timedelta(hours=8)))
+    return t.astimezone(timezone(timedelta(hours=8))).strftime("%Y%m%d")
+
+
+_BEST_EFFORT_WARNED: dict = {}
+# 簿记失败告警限流间隔（秒）。来源=实测轮次：转换器每轮默认 300s
+# （FEEDBACK_RECONCILE_INTERVAL），3600s = 12 轮 —— 故障持续时每小时恰好一条，
+# 既不会每轮刷屏，也不会把「限流簿记整体失效」藏到无人发现。
+_BEST_EFFORT_WARN_INTERVAL_S = 3600
+# 迁移未收敛告警限流间隔（秒）。来源=同上一参数：600s = 2 轮，跨过一次瞬时
+# 抖动（连接重建通常 <1 轮），同时保证真缺表/缺列在 10 分钟内必有一条 ERROR。
+_SCHEMA_ALERT_INTERVAL_S = 600
+
+
+def _best_effort(action, fn, *args, **kwargs):
+    """执行配额/观测类记账动作；失败不打断建单主流程，但要留可见告警。
+
+    配额与指纹落库是「有了更好」的簿记：簿记失败若抛出，会让本来就该建的 Issue
+    被记为转换失败，反而放大问题。但长期静默失败等于限流失效，所以每类动作首次
+    失败升级 WARNING、此后每小时最多一条（QA I4）。
+    """
+    try:
+        return fn(*args, **kwargs)
+    except Exception:  # noqa: BLE001 - 簿记失败必须放行，不能阻断 Issue 创建
+        now = time.time()
+        last = _BEST_EFFORT_WARNED.get(action, 0.0)
+        if now - last >= _BEST_EFFORT_WARN_INTERVAL_S:
+            _BEST_EFFORT_WARNED[action] = now
+            log.warning(f"feedback→issue: {action} failed (bookkeeping degraded)")
+        else:
+            log.debug(f"feedback→issue: {action} failed (ignored)")
+        return None
+
+
+_SCHEMA_ALERT_AT = [0.0]
+
+
+def _schema_alert(action: str) -> None:
+    """迁移未收敛时的显式告警（每 10 分钟最多一条）。
+
+    缺表/缺列时转换器必须停下并喊出来：静默空转正是「反馈只进不出」的成因
+    （缺列 → 每轮 1054 被吞 → 0 产出 → 积压 → 恢复时一次性回灌）。
+    """
+    now = time.time()
+    if now - _SCHEMA_ALERT_AT[0] >= _SCHEMA_ALERT_INTERVAL_S:
+        _SCHEMA_ALERT_AT[0] = now
+        log.error(f"feedback→issue: {action}; conversion paused until migration "
+                  f"202611270005 is applied")
+
+
+def _purge_old_quota_windows() -> None:
+    """清掉保留期之前的配额行（每轮一次，失败不影响转换主流程）。"""
+    from datetime import datetime, timedelta, timezone
+    cutoff = (datetime.now(timezone(timedelta(hours=8)))
+              - timedelta(days=_quota_keep_days()))
+    _best_effort("quota purge", _mgmt_public.feedback_issue_quota_purge,
+                 cutoff.strftime("%Y%m%d"))
 
 # 平台标题上限（取保守上限 200 字符：GitCode 实测 400 `out of max length`；GitHub/GitLab
 # 亦在该量级，未逐一考证——截断只是防 400 兜底，不是精确契约）。
@@ -334,8 +447,19 @@ def _feedback_routeable(row, provider: str, owner: str, repo: str) -> bool:
 
 
 def convert_pending_feedback(limit: int = 20) -> dict:
-    """扫描并转换待处理的反馈（agent + 带上下文的 user），返回统计 {converted, skipped, failed}。"""
-    result = {"converted": 0, "skipped": 0, "failed": 0}
+    """扫描并转换待处理的反馈（agent + 带上下文的 user）。
+
+    返回统计 {converted, skipped, failed, throttled}；throttled 是「命中指纹/仓库配额
+    被跳过」的组数，行已标 conversion_state='throttled'，不参与后续轮次。
+    """
+    result = {"converted": 0, "skipped": 0, "failed": 0, "throttled": 0,
+              "deferred": 0}
+    if not _mgmt_public.feedback_issue_quota_ready():
+        # fail-closed：台账表/列不在就本轮不转换，并 ERROR 告警（不是静默 0 产出）
+        _schema_alert("quota ledger / user_feedback.conversion_state not ready")
+        result["schema_not_ready"] = 1
+        return result
+    _purge_old_quota_windows()
     rows = _fetch_pending(limit)
     if not rows:
         return result
@@ -391,10 +515,76 @@ def convert_pending_feedback(limit: int = 20) -> dict:
             log.info(f"feedback→issue: reused existing #{existing} for fid={fid}")
             continue
 
+        # ②' 缺陷指纹去重 + 24h 配额：同一缺陷换措辞的各条反馈不再各建一条
+        #     （重复行标 throttled 留库可查、退出待转换队列）；仓级配额是熔断暂停
+        #     （行保持待转换，次日继续）。
+        #     占位先于建单（acquire-then-create）：判定与占位是同一条原子 UPDATE，
+        #     飞锁过期后被第二实例重入也只会有一个占到，另一个直接限流；
+        #     建单失败再回滚占位，避免「失败吃掉一格配额」把缺陷压到明天。
+        target_key = f"{provider}:{owner}/{repo}"
+        # 只对 agent 自动反馈限流：真人反馈（source='user'）是稀缺信号，不允许被
+        # 指纹/仓级配额静默吞掉——宁可多一条单，也不要让用户反馈消失。
+        is_agent = (first.get("source") or "agent") == "agent"
+        fp = ""
+        if is_agent and _fingerprint_dedup_on():
+            fp = defect_fingerprint(target_key, first.get("skill_name") or "",
+                                    first.get("description") or "")
+        window = _quota_window()
+        group_ids = [row["id"] for row in group]
+        if fp:
+            # 指纹先落库：不论这条最后是建单还是被限流，排障时都能按指纹把同一缺陷
+            # 的所有反馈行拉出来对账。
+            _best_effort("defect fp write",
+                         _mgmt_public.feedback_set_defect_fingerprint, group_ids, fp)
+        reserved = []  # 已占到的配额键；建单失败要原样回滚
+        if is_agent and fp and _defect_daily_limit() > 0:
+            defect_key = f"{target_key}|fp:{fp}"
+            _defect_gate = _mgmt_public.feedback_issue_quota_acquire(
+                defect_key, window, _defect_daily_limit())
+            if _defect_gate == "error":
+                # 台账瞬时故障（锁/连接）→ fail-closed：本行放回待转换队列，绝不标
+                # throttled（标了这条反馈就永久消失），本轮继续处理后面的组。
+                for key_ in reserved:
+                    _best_effort("quota release",
+                                 _mgmt_public.feedback_issue_quota_release, key_, window)
+                _release(fid)
+                result["deferred"] += 1
+                continue
+            if _defect_gate == "throttled":
+                _mgmt_public.feedback_mark_throttled(
+                    group_ids, _CLAIM_PREFIX, "feedback-dedupe",
+                    f"同缺陷 24h 内已建单，跳过（指纹 {fp}）")
+                result["throttled"] += 1
+                log.info(f"feedback→issue: throttled fid={fid} defect={fp} "
+                         f"(daily limit {_defect_daily_limit()})")
+                continue
+            reserved.append(defect_key)
+        limit_t = _target_daily_limit() if is_agent else 0
+        if limit_t > 0:
+            target_quota_key = f"{target_key}|target"
+            _target_gate = _mgmt_public.feedback_issue_quota_acquire(
+                target_quota_key, window, limit_t)
+            if _target_gate in ("throttled", "error"):
+                # 仓级熔断是「暂停」不是「丢弃」：回滚刚占的缺陷位、行保持待转换
+                # （issue_url=''、conversion_state=''），次日窗口滚过继续建。
+                # error 同走此分支：台账写不进去时按暂停处理，不把行标成已消费。
+                for key_ in reserved:
+                    _best_effort("quota release",
+                                 _mgmt_public.feedback_issue_quota_release, key_, window)
+                _release(fid)
+                result["skipped" if _target_gate == "throttled" else "deferred"] += 1
+                log.info(f"feedback→issue: target capped fid={fid} target={target_key} "
+                         f"(daily cap {limit_t}, gate={_target_gate})")
+                continue
+            reserved.append(target_quota_key)
+
         body = _build_issue_body(first)
         try:
             issue = _create_provider_issue(provider, owner, repo, token, first["title"], body)
         except Exception as e:
+            for key_ in reserved:
+                _best_effort("quota release",
+                             _mgmt_public.feedback_issue_quota_release, key_, window)
             _release(fid)  # ③ 失败必须清占位，否则该反馈永久卡死
             result["failed"] += 1
             _note_failure(fid, f"create failed: {e}", provider, owner, repo,
@@ -411,6 +601,7 @@ def convert_pending_feedback(limit: int = 20) -> dict:
                      f"({written}/{len(group)} rows updated)")
         result["converted"] += 1
         log.info(f"feedback→issue: converted fid={fid} -> {provider}:{owner}/{repo}#{number}")
+        # 配额在 ②' 已「先占后建」，这里不再补账；建单失败的分支会回滚占位。
     return result
 
 def _resolve_target(row):

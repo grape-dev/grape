@@ -12,6 +12,9 @@
 2. ``scene_market``：repo 行同样 repo→official；user 行（scope=user）保留
    user 档解析（user 场景允许引用本人技能）。
 
+Issue #4040：``skill_pending`` 待重选语义统一由新迁移 202611260018 负责，本迁移
+只清 id（``mark_pending=False``）——已盖章库不会重跑旧迁移，避免新旧库行为分叉。
+
 输出迁移报告（扫描行数 / 回填节点 / 纠正 user 档 / 未解析节点 / 写回行数），
 失败 raise 不盖章（下次启动重试）。post_check 判定收敛：活跃 repo 场景节点
 不得再引用 user 档技能。
@@ -22,78 +25,18 @@ import json
 
 from src.kernel.config import log
 
-
-def _resolve_scope(*, skill_name: str, repo_key: str, user_id: int = 0) -> int:
-    from src.domains.mgmt.user.db import resolve_skill_id
-
-    return int(resolve_skill_id(skill_name, repo_key=repo_key or "", user_id=user_id or 0) or 0)
-
-
-def _skill_scope(skill_id: int) -> str:
-    if not skill_id:
-        return ""
-    try:
-        from src.domains.mgmt.user.db import get_skill_by_id
-
-        row = get_skill_by_id(int(skill_id))
-        return str((row or {}).get("scope") or "")
-    except Exception as e:  # noqa: BLE001 - 读失败按未知档处理，不阻断回填
-        log.warning(f"202611240002: read skill scope failed (id={skill_id}): {e}")
-        return ""
+from src.domains.mgmt.migrations.scene_skill_repair_common import (
+    merge_stats as _merge,
+    rewrite_nodes as _rewrite_nodes_common,
+    skill_scope as _skill_scope,
+)
 
 
 def _rewrite_nodes(nodes: list, *, repo_key: str, user_id: int = 0,
                    allow_user: bool) -> tuple[bool, dict]:
-    stats = {"filled": 0, "user_corrected": 0, "dangling_cleared": 0, "unresolved": 0}
-    changed = False
-    for node in nodes or []:
-        if not isinstance(node, dict):
-            continue
-        # 口径与保存/应用链路（_persist_scene_skill_ids）一致：未启用节点不参与固化，
-        # 也不会被派发（Issue #3789 Nit：消除同一口径两套行为）。
-        if node.get("enabled") is False:
-            continue
-        name = str(node.get("skill") or "").strip()
-        if not name:
-            continue
-        cur = 0
-        try:
-            cur = int(node.get("skill_id") or 0)
-        except (TypeError, ValueError):
-            cur = 0
-        cur_scope = _skill_scope(cur)
-        # 悬空 id（技能已删/停用，scope 取空）→ 清 0 后按名重解析；否则派发会持续打
-        # skill_id invalid/inactive 降级告警，与「存量一次性收敛」目标不符。
-        if cur and not cur_scope:
-            cur = 0
-            node.pop("skill_id", None)
-            stats["dangling_cleared"] += 1
-            changed = True
-        # repo 级场景不得保留 user 档技能（含 #979 回填写入的同名 user 档）
-        if not allow_user and cur and cur_scope == "user":
-            cur = 0
-            node.pop("skill_id", None)
-            stats["user_corrected"] += 1
-            changed = True
-        if cur and (allow_user or cur_scope != "user"):
-            continue
-        sid = _resolve_scope(skill_name=name, repo_key=repo_key,
-                             user_id=user_id if allow_user else 0)
-        if not sid:
-            stats["unresolved"] += 1
-            if node.get("skill_id") not in (None, 0):
-                changed = True
-            continue
-        if int(node.get("skill_id") or 0) != int(sid):
-            node["skill_id"] = int(sid)
-            stats["filled"] += 1
-            changed = True
-    return changed, stats
-
-
-def _merge(stats: dict, part: dict) -> None:
-    for k, v in part.items():
-        stats[k] = stats.get(k, 0) + int(v or 0)
+    """旧迁移口径：只清/改 id，不写 ``skill_pending``（由 202611260018 负责）。"""
+    return _rewrite_nodes_common(nodes, repo_key=repo_key, user_id=user_id,
+                                 allow_user=allow_user, mark_pending=False)
 
 
 def backfill_scene_nodes_skill_id(conn=None) -> dict:
@@ -103,7 +46,8 @@ def backfill_scene_nodes_skill_id(conn=None) -> dict:
     if conn is None:
         conn = db
     report = {"scanned_rows": 0, "updated_rows": 0, "filled": 0,
-              "user_corrected": 0, "dangling_cleared": 0, "unresolved": 0}
+              "user_corrected": 0, "dangling_cleared": 0, "unresolved": 0,
+              "rewritten": 0, "cleared": 0, "pending_marked": 0}
     with db_lock:
         c = conn.cursor()
         rows = c.execute(

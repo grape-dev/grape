@@ -455,11 +455,15 @@ def _do_requeue(task_id):
             # 定向也失配 → 永久死任务）。空则取 agent_type，非空保持原值（回填 no-op）。
             _tag = pool_tag or (agent_type or "")
             _pool_agent_type = pool_agent_type or (agent_type or "")
+            # Issue #3635：回炉到 queued 同步刷新 900s 硬窗口计时基线。
+            from src.domains.runtime.engine.service import _queued_baseline_set_fragment
+            _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
             c.execute(
                 "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, "
                 "attempts=attempts+1, stream_ended=0, self_reported=0, "
                 "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?, "
-                "errors=? "
+                "errors=?"
+                f"{_qbs_sql} "
                 "WHERE id=? AND status='running'",
                 (_tag, _pool_agent_type,
                  datetime.now(timezone.utc).isoformat(),
@@ -469,8 +473,8 @@ def _do_requeue(task_id):
                                       "cleared to keep the 5-slot list from filling with "
                                       "retry records and feeding stale transient keywords "
                                       "back into classification; "
-                                      "MODEL_CONFIG_ALERT(counter) is carried over (#3822)"}]),
-                 task_id))
+                                      "MODEL_CONFIG_ALERT(counter) is carried over (#3822)"}]))
+                + _qbs_param + (task_id,))
             ret = c.rowcount > 0
             if ret:
                 if runtime_id:

@@ -199,19 +199,21 @@ class TestLegacySceneCompat:
             _cleanup_user(ua["username"])
 
     def test_migration_backfills_skill_id(self):
-        """migration：仅名字的存量节点按 user→repo→official 写回 skill_id。"""
+        """migration：仅名字的存量节点按场景口径（repo→official，Issue #4040）写回。"""
         ua = _mk_user()
         sname = f"mig979_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test979"
         scene_id = f"sc979_{uuid.uuid4().hex[:8]}"
+        # unified_user_mapping.user_id 为 INTEGER，账号 id 现为 UUID 字符串 → 用稳定整数模拟
+        num_uid = uuid.uuid4().int % 2000000000 + 1000000
         try:
-            sid_u = _insert_scope_skill(sname, "user", str(ua["id"]))
+            sid_u = _insert_scope_skill(sname, "user", str(num_uid))
             sid_o = _insert_scope_skill(sname, "official", "")
-            # 造存量行：created_by 映射到 ua（unified_user_mapping）
+            # 造存量行：created_by 映射到 num_uid（unified_user_mapping）
             with db_lock:
                 db.cursor().execute(
                     "INSERT INTO unified_user_mapping (user_id, gitcode_user) VALUES (?,?)",
-                    (ua["id"], ua["username"]))
+                    (num_uid, ua["username"]))
                 db.commit()
             nodes = [{"id": "n1", "tag": "qa", "skill": sname, "enabled": True},
                      {"id": "n2", "tag": "sre", "skill": "", "enabled": True}]
@@ -228,21 +230,21 @@ class TestLegacySceneCompat:
                     "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
                     (scene_id,)).fetchone()
             mig_nodes = json.loads(row[0])
-            # user 上下文（created_by 映射）→ 命中 user 档
-            assert mig_nodes[0].get("skill_id") == sid_u
-            assert mig_nodes[0].get("skill_id") != sid_o
+            # Issue #4040：场景语境按名禁个人档 → 同名 user+official 命中 official
+            assert mig_nodes[0].get("skill_id") == sid_o
+            assert mig_nodes[0].get("skill_id") != sid_u
             # 幂等：再跑不变
             _fn_scene_nodes_skill_id_backfill()
             with db_lock:
                 row2 = db.cursor().execute(
                     "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
                     (scene_id,)).fetchone()
-            assert json.loads(row2[0])[0].get("skill_id") == sid_u
+            assert json.loads(row2[0])[0].get("skill_id") == sid_o
         finally:
             _delete_skills(sname)
             with db_lock:
                 db.cursor().execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
-                db.cursor().execute("DELETE FROM unified_user_mapping WHERE user_id=?", (ua["id"],))
+                db.cursor().execute("DELETE FROM unified_user_mapping WHERE user_id=?", (num_uid,))
                 db.commit()
             _cleanup_user(ua["username"])
 
@@ -321,11 +323,11 @@ def _make_pr_opened_raw(pr_num=331, target_branch="mys-local"):
         "user": {"username": "human_user"},
     }).encode()
 
-def _make_issue_note_raw(issue_num):
+def _make_issue_note_raw(issue_num, note_id=1):
     return json.dumps({
         "project": {"path_with_namespace": "owner979/repo"},
         "object_attributes": {"noteable_type": "Issue", "noteable_iid": issue_num,
-                              "note": "please review", "id": 1},
+                              "note": "please review", "id": note_id},
         "user": {"username": "tester"},
     }).encode()
 
@@ -428,7 +430,7 @@ class TestPRSubPipelineIntegration:
 
 class TestIssueSceneOverrideIntegration:
     """issue 场景覆盖分支（run_pipeline plugin override）端到端：节点 skill_id
-    权威（repo 档可覆盖同名 official）；显式 user 档仍需 scope 校验（#1758）。"""
+    权威（repo 档可覆盖同名 official）；Issue #4041 起显式有效 user 档 skill_id 放行。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -437,14 +439,14 @@ class TestIssueSceneOverrideIntegration:
         yield
         _integration_clean()
 
-    def _seed_issue_with_scene(self, scene_id, scene_uid):
+    def _seed_issue_with_scene(self, scene_id, scene_uid, issue_number=700):
         with db_lock:
             c = db.cursor()
             c.execute(
                 "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
                 "status, scene_id, scene_user_id) "
-                "VALUES (1, 'tester', ?, 700, 't', 'active', ?, ?)",
-                (_TEST_REPO, scene_id, scene_uid))
+                "VALUES (1, 'tester', ?, ?, 't', 'active', ?, ?)",
+                (_TEST_REPO, issue_number, scene_id, scene_uid))
             db.commit()
 
     def _seed_scene(self, scene_id, nodes):
@@ -478,8 +480,8 @@ class TestIssueSceneOverrideIntegration:
         finally:
             _delete_skills(sname)
 
-    def test_issue_scene_user_skill_id_still_blocked(self):
-        """#1758：显式 user 档 skill_id 不再视为授权，派发门禁 fail-fast 拦截。"""
+    def test_issue_scene_explicit_user_skill_id_dispatched(self):
+        """Issue #4041：显式有效 user 档 skill_id 放行，派发携带该 skill_id（按名仍拒绝）。"""
         sname = f"ovr979g_{uuid.uuid4().hex[:6]}"
         scene_id = f"sc979g_{uuid.uuid4().hex[:8]}"
         try:
@@ -487,14 +489,18 @@ class TestIssueSceneOverrideIntegration:
             self._seed_scene(scene_id, [
                 {"id": "vod", "tag": "vod", "skill": sname, "skill_id": sid_u2,
                  "enabled": True}])
-            self._seed_issue_with_scene(scene_id, 0)
-            captured = _run_hook(_make_issue_note_raw(700), {"X-GitCode-Event": "Note Hook"})
-            assert not captured, "user 档 skill_id 仍需 scope 校验，不应入队"
+            self._seed_issue_with_scene(scene_id, 0, issue_number=701)
+            captured = _run_hook(_make_issue_note_raw(701, note_id=701),
+                                 {"X-GitCode-Event": "Note Hook"})
+            assert captured, "显式 user 档 skill_id 应放行并派发"
+            for kw in captured:
+                assert kw.get("skill_id") == sid_u2, (
+                    f"派发应携带显式 user 档 skill_id {sid_u2}, got {kw.get('skill_id')}")
             with db_lock:
                 failed = db.cursor().execute(
                     "SELECT COUNT(*) FROM events WHERE repo_key=? "
                     "AND event_type='skill_resolve_failed'", (_TEST_REPO,)).fetchone()[0]
-            assert failed >= 1
+            assert failed == 0
         finally:
             _delete_skills(sname)
 

@@ -983,14 +983,16 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
 
     log.info(f"Autopilot exec {exec_id}: enqueuing remote agent={agent_type} engine={inst_name} pool_tag={_pool_tag}")
 
-    # Issue #287：入队前按任务创建者预解析 skill_id（user scope skill 的 owner_id 匹配 created_by）。
-    # user_id 保持 0（_collect_server_env 凭据注入行为零变化）；解析不中时降级 skill_id=0 + warning，不阻断入队。
+    # Issue #287/#4040：入队前预解析 skill_id。场景/自动化是仓库级共享配置，
+    # 名字解析禁个人档（allow_user=False，只认 repo→official）；同名 user 技能
+    # 不得被自动绑到 autopilot 任务。解析不中时降级 skill_id=0 + warning，不阻断入队。
     _skill_id = 0
     if skill_name:
         try:
             from src.domains.mgmt.public import resolve_skill_id  # 跨域走 owner public
             _skill_id = resolve_skill_id(skill_name, repo_key=repo_key,
-                                         user_id=task.get("created_by") or 0)
+                                         user_id=task.get("created_by") or 0,
+                                         allow_user=False)
             if not _skill_id:
                 log.warning(f"Autopilot exec {exec_id}: skill '{skill_name}' not resolved for "
                             f"creator={task.get('created_by')}, enqueue without skill files")
@@ -1025,6 +1027,9 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
             skill=skill_name,
             skill_path="",
             skill_id=_skill_id,
+            # Issue #4040：预解析已禁个人档，入队按名回退必须同口径（allow_user=False），
+            # 否则 service 默认 allow_user=True 会重新绑定同名 user 技能并写回任务行。
+            allow_user=False,
             server_url=_resolve_server_url(engine_id),
             issue_session_id=_autopilot_issue_session_id,
             pool_agent_type=_pool_tag,
@@ -2642,6 +2647,121 @@ def _parse_pending_since(value: str) -> float | None:
             return parse_dt(s)
     return dt.timestamp()
 
+# Issue #3635：600s「认领后无会话」判死前自动重派一次（限 1 次，审计留痕）。
+# 幂等载体是 agent_tasks.errors 的结构化条目（无 schema 变更，沿用 #2793/#3339 惯例）。
+NO_SESSION_REDISPATCH_CODE = "NO_SESSION_REDISPATCH"
+NO_SESSION_REDISPATCH_MAX = 1
+
+
+# Issue #3635 / PR #2440（A8）：900s 硬窗口计时基线片段收敛为单一来源。
+from src.domains.runtime.engine.queued_baseline import (  # noqa: E402
+    agent_task_columns as _scheduler_agent_task_columns,
+    queued_baseline_set_fragment as _qbs_set_fragment,
+    queued_baseline_clear_fragment as _qbs_clear_fragment,
+)
+
+
+def _queued_baseline_set_fragment() -> tuple[str, tuple]:  # noqa: F811
+    """Issue #3635：900s 硬窗口计时基线 SET 片段（A8 单一来源，见 queued_baseline.py）。"""
+    return _qbs_set_fragment()
+
+
+def _has_no_session_redispatch(errs: list) -> bool:
+    """是否已经历过「无会话自动重派」（同 task 只允许一次）。"""
+    for e in errs:
+        if isinstance(e, dict) and e.get("error_code") == NO_SESSION_REDISPATCH_CODE:
+            return True
+    return False
+
+
+def _redispatch_no_session_task(c, tid: str, rid, evt_seq, pool_tag: str,
+                                pool_type: str, agent_type: str, errs: list,
+                                original_reason: str) -> bool:
+    """Issue #3635：600s 无会话原地重派一次（原子、可审计）。
+
+    把 pending_self_report 任务复位回 queued：清 started_at/pending_since、归零 runtime_id、
+    复位 stream/self_report/exit_code/result，回填 pool_tag/pool_agent_type 防永久 queued
+    （对齐 _requeue_no_progress 的重派复位惯例），并把审计条目写入 errors：
+    ``redispatch_attempt=1`` + 原判死原因 + 重派目标。归还 busy slot、事件回 pending。
+
+    关键点（PR #2353 复审）：
+    - 计数只增 ``no_session_redispatch_count`` 专用列，**不碰通用 attempts**——后者会被
+      dispatched/running 回收与 _do_requeue 无关自增，复用会把自动重派误抑制；
+    - 清空 ``pool_engine_ids`` / ``pool_engine_uids``（pool_engine_source 标 degraded），
+      降级为广播——否则池绑定任务重派后仍只能由原（故障）引擎认领。
+    返回 True = 本次成功重派；False = 并发下已被其它路径处理（不覆盖终态）。
+    """
+    from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS
+    _now = datetime.now(timezone.utc).isoformat()
+    _tag = (pool_tag or agent_type or "").strip()
+    _ptype = (pool_type or agent_type or "").strip()
+    _entry = {
+        "error_code": NO_SESSION_REDISPATCH_CODE,
+        "redispatch_attempt": 1,
+        "reason": "PENDING_NO_SESSION_TIMEOUT",
+        "original_reason": (original_reason or "")[:200],
+        "target_pool_tag": _tag,
+        "target_pool_agent_type": _ptype,
+        "at": _now,
+    }
+    # 旧库/精简测试 schema 可能尚无新列：逐列探测，缺列时回退旧列（生产库由迁移
+    # 202611260017 补齐后走专用列/清池广播）。
+    _cols = _scheduler_agent_task_columns()
+    _rc_assign = ("no_session_redispatch_count=COALESCE(no_session_redispatch_count,0)+1"
+                  if (not _cols or "no_session_redispatch_count" in _cols)
+                  else "attempts=COALESCE(attempts,0)+1")
+    _pool_reset = []
+    if not _cols or "pool_engine_ids" in _cols:
+        _pool_reset.append("pool_engine_ids=''")
+    if not _cols or "pool_engine_uids" in _cols:
+        _pool_reset.append("pool_engine_uids=''")
+    if not _cols or "pool_engine_source" in _cols:
+        _pool_reset.append("pool_engine_source='degraded'")
+    _pool_reset_sql = (", " + ", ".join(_pool_reset)) if _pool_reset else ""
+    # Issue #3635：重派回 queued 同步刷新 900s 硬窗口计时基线。
+    _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
+    try:
+        cur = c.execute(
+            "UPDATE agent_tasks SET status='queued', started_at=NULL, pending_since=NULL, "
+            f"runtime_id=0, {_rc_assign}, stream_ended=0, self_reported=0, "
+            "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?"
+            f"{_pool_reset_sql}, "
+            "errors=?"
+            f"{_qbs_sql} WHERE id=? AND status='pending_self_report'",
+            (_tag, _ptype, _now,
+             json.dumps((list(errs) + [_entry])[-TASK_ERROR_SLOTS:], ensure_ascii=False))
+            + _qbs_param + (tid,))
+        if not (getattr(cur, "rowcount", 0) or 0):
+            return False
+        if rid and int(rid) > 0:
+            try:
+                from src.domains.runtime.engine.service import release_busy_slot
+                release_busy_slot(int(rid), cursor=c)
+            except Exception as _re:
+                log.warning(f"sweeper: release busy slot {rid} failed: {_re}")
+        if evt_seq:
+            try:
+                c.execute("UPDATE events SET status='pending' "
+                          "WHERE seq=? AND status IN ('running','pending')", (evt_seq,))
+            except Exception as _ee:
+                log.warning(f"sweeper: reset event {evt_seq} to pending failed: {_ee}")
+        try:
+            db.commit()
+        except Exception:
+            pass
+        log.info(f"sweeper: task {tid} no engine session after "
+                 f"{PENDING_NO_SESSION_TIMEOUT_SECONDS}s -> redispatched once "
+                 f"(pool_tag={_tag or '-'}, pool_type={_ptype or '-'}, Issue #3635)")
+        return True
+    except Exception as _e:
+        log.warning(f"sweeper: redispatch no-session task {tid} failed: {_e}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return False
+
+
 def _sweep_pending_self_report_timeouts() -> int:
     """pending_self_report 超时兜底（Issue #537 P0-1）：worker 未在阈值内自报 → timeout_failed。
 
@@ -2672,6 +2792,11 @@ def _sweep_pending_self_report_timeouts() -> int:
                           f"（runtime_session_id/issue 会话指针为空、task_messages 无记录），"
                           f"{PENDING_NO_SESSION_TIMEOUT_SECONDS}s 内无任何进展，判 timeout_failed"
                           f" —— 通常意味着认领方跑的是旧代码或引擎 spawn 失败")
+    # Issue #3635：已自动重派一次仍无会话 → 终态（不再重派，审计可追溯）。
+    _reason_no_session_after_redispatch = (
+        f"[PENDING_NO_SESSION_TIMEOUT] 任务认领后无执行痕迹，已按 Issue #3635 自动重派 "
+        f"{NO_SESSION_REDISPATCH_MAX} 次仍无任何进展（再次超过 "
+        f"{PENDING_NO_SESSION_TIMEOUT_SECONDS}s），判 timeout_failed")
     _reason_self_reported = (f"[SELF_REPORTED_STREAM_LOST] agent 已自报结构化结论，但引擎流结束"
                              f"信号（stream_end）未送达且执行流已静默超 "
                              f"{_PENDING_STREAM_ACTIVE_WINDOW_SECONDS}s，按自报结论收敛为 completed"
@@ -2681,11 +2806,20 @@ def _sweep_pending_self_report_timeouts() -> int:
     _self_reported_only = []
     try:
         _pending_rows = []
+        _second_strike = set()
+        _redispatched = []
+        _full_window_expired = set()
         with db_lock:
             c = db.cursor()
+            # 旧库/精简测试 schema 缺新列时回退 attempts（仅兼容旧库，生产库有专用列）。
+            _cols = _scheduler_agent_task_columns()
+            _rc_sel = ("no_session_redispatch_count"
+                       if (not _cols or "no_session_redispatch_count" in _cols) else "attempts")
             c.execute(
                 "SELECT id, event_seq, runtime_id, pending_since, runtime_session_id, "
-                "self_reported, issue_session_id FROM agent_tasks "
+                "self_reported, issue_session_id, errors, pool_tag, pool_agent_type, agent_type, "
+                f"{_rc_sel} "
+                "FROM agent_tasks "
                 "WHERE status='pending_self_report' AND pending_since IS NOT NULL "
                 "AND pending_since != ''"
             )
@@ -2693,6 +2827,7 @@ def _sweep_pending_self_report_timeouts() -> int:
             # ISO8601（测试/新写入）混合格式——字符串比较会因 ' '(0x20) < 'T'(0x54)
             # 把停机写入的 pending 误判为已过期（超时窗口形同虚设）。
             from src.domains.runtime.engine.health import parse_dt
+            from src.domains.runtime.engine.transient_retry import parse_task_errors
             for _r in c.fetchall():
                 try:
                     _ts = _parse_pending_since(_r[3])
@@ -2727,6 +2862,38 @@ def _sweep_pending_self_report_timeouts() -> int:
                 _limit = _cutoff_ts if _has_session else max(_cutoff_ts, _cutoff_short)
                 if float(_ts) > _limit:
                     continue
+                _errs = parse_task_errors(_r[7])
+                try:
+                    _redispatch_count = int(_r[11] or 0)
+                except (TypeError, ValueError):
+                    _redispatch_count = 0
+                # 专用计数（只数 no_session_redispatch_count + errors 标记），不复用全局
+                # attempts——attempts 会被 dispatched/running 回收与 _do_requeue 无关自增，
+                # 用它当闸门会让「无会话」任务永远拿不到 AC3 的自动重派机会。
+                _already_redispatched = (
+                    _has_no_session_redispatch(_errs)
+                    or _redispatch_count >= NO_SESSION_REDISPATCH_MAX)
+                # Issue #3635：600s 无会话先自动重派一次；重派仍无会话才终态。
+                # 仅当尚在完整自报窗口（< PENDING_SELF_REPORT_TIMEOUT）内才重派——
+                # 已挂满 90 分钟的任务重派也无意义，直接按原逻辑判死。
+                # 只对带 issue_session_id 的流水线任务重派：无会话标识的历史/直连任务
+                # 无法按会话语义重建执行，保持既有判死语义。
+                if (not _has_session and not _already_redispatched
+                        and _redispatch_count < NO_SESSION_REDISPATCH_MAX
+                        and float(_ts) > _cutoff_ts
+                        and str(_r[6] or "").strip()):
+                    if _redispatch_no_session_task(
+                            c, _r[0], _r[2], _r[1], _r[8] or "", _r[9] or "", _r[10] or "",
+                            _errs, _reason_no_session):
+                        _redispatched.append(_r[0])
+                        continue
+                    # 返回 False = 并发下已被其它路径处理（可能已 requeue）；
+                    # 不能再把本行塞进 _pending_rows，否则会用 timeout_failed 覆盖它。
+                    continue
+                if float(_ts) <= _cutoff_ts:
+                    _full_window_expired.add(_r[0])
+                if not _has_session and _already_redispatched:
+                    _second_strike.add(_r[0])
                 # 下游按 4 元组解包；把「无会话」标记塞进第 4 位之外的 map
                 _pending_rows.append((_r[0], _r[1], _r[2], _r[3], _has_session))
             rows = _pending_rows
@@ -2753,7 +2920,16 @@ def _sweep_pending_self_report_timeouts() -> int:
                 log.warning(f"sweeper: converge self-reported task {_rtid} failed: {_re}")
         rows = [r for r in rows
                 if r[0] not in set(_ended) and r[0] not in set(_self_reported_only)]
-        _reasons = {_r[0]: (_reason if _r[4] else _reason_no_session) for _r in rows}
+        _reasons = {
+            # Issue #3635：无会话任务优先 no_session/重派文案——即使已挂满完整自报
+            # 窗口（_full_window_expired），排障也应指向「无会话」而非「worker 未自报」。
+            _r[0]: (
+                _reason if _r[4] else (
+                    _reason_no_session_after_redispatch if _r[0] in _second_strike
+                    else _reason_no_session)
+            )
+            for _r in rows
+        }
         for tid, evt_seq, _rt_id, _ps, _hs in rows:
             _why = _reasons.get(tid, _reason)
             try:
@@ -2781,6 +2957,9 @@ def _sweep_pending_self_report_timeouts() -> int:
                 marked += 1
             except Exception as e:
                 log.warning(f"pending timeout: mark timeout_failed failed for task {tid}: {e}")
+        if _redispatched:
+            log.info(f"sweeper: redispatched {len(_redispatched)} no-session task(s) once "
+                     f"(Issue #3635): {', '.join(_redispatched)}")
         return marked
     except Exception as e:
         log.warning(f"sweep pending_self_report timeouts failed: {e}")
@@ -2823,15 +3002,19 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
             errs.append(diagnostic)
             _tag = _pool_tag or (_agent_type or "")
             _pool_type = _pool_agent_type or (_agent_type or "")
+            # Issue #3635：回炉到 queued 同步刷新 900s 硬窗口计时基线。
+            _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
             c.execute(
                 "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, "
                 "attempts=COALESCE(attempts,0)+1, stream_ended=0, self_reported=0, "
                 "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, "
-                "created_at=?, errors=? "
+                "created_at=?, errors=?"
+                f"{_qbs_sql} "
                 "WHERE id=? AND status='running' AND started_at=?",
                 (_tag, _pool_type, datetime.now(timezone.utc).isoformat(),
-                 json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
-                 task_id, started_at))
+                 json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False))
+                + _qbs_param
+                + (task_id, started_at))
             if c.rowcount <= 0:
                 db.commit()
                 return False

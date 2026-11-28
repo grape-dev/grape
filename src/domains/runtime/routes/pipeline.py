@@ -594,10 +594,17 @@ def get_pipeline(owner: str, repo: str,
                  history_limit: int = Query(50, ge=1, le=500, description="history 截断条数（最近优先），默认 50"),
                  history_offset: int = Query(0, ge=0, description="history 偏移量（最近优先起点，0=最新；与 history_limit 组合支持前端增量翻页拉取全量历史）"),
                  scene_id: str = Query("", max_length=128, description="Issue #1077-S：只返回该场景的流水线（含 active/history/统计口径）；空=全仓（旧行为）"),
+                 repo_key_q: str = Query("", alias="repo_key", max_length=256,
+                                         description="带平台前缀的仓库键（如 github:owner/repo）。给定时只查该平台仓库的数据（同名跨平台仓隔离）；缺省保持跨平台合并（历史行为）"),
                  user: dict = Depends(require_no_session_token)):
     from src.kernel.repo_key import to_repo_key
     _owner_repo = f"{owner}/{repo}"
-    repo_key = to_repo_key(_owner_repo)
+    # 同名仓跨平台隔离：前端带 repo_key（前缀+bare 与路径一致）时只查该平台，
+    # 否则沿用 repo_key_candidates 跨平台合并（换平台托管的历史行为）。
+    _rk_in = str(repo_key_q or "").strip()
+    _rk_bare = _rk_in.split(":", 1)[1] if ":" in _rk_in else ""
+    _rk_scoped = bool(_rk_bare) and _rk_bare.lower() == _owner_repo.lower()
+    repo_key = _rk_in if _rk_scoped else to_repo_key(_owner_repo)
 
     # 权限校验：用户必须有权访问该仓库
     from src.api.deps import check_repo_access
@@ -608,7 +615,7 @@ def get_pipeline(owner: str, repo: str,
     # gitcode/github 互查，gitee/gitlab 仓的流水线历史因此查不出来；
     # 恢复 weekly-08 的 repo_key_candidates 全平台候选）
     from src.kernel.repo_key import repo_key_candidates
-    _repo_keys = repo_key_candidates(_owner_repo)
+    _repo_keys = [repo_key] if _rk_scoped else repo_key_candidates(_owner_repo)
 
     from src.kernel.session_manager import db_lock
 
