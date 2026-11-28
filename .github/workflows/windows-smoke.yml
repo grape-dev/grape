@@ -321,6 +321,17 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_4323_labels_type_validation.py -v
 
+      - name: Worker package fingerprint reproducibility regression tests (issue #4925)
+        # PR #2503 复审 Required（第 2 项）：新增用例
+        # test_issue_4925_worker_package_fingerprint.py 此前在 .github/workflows/ 下零命中，
+        # 未接入任何 CI step——`make lint` 只跑 AST 门禁、不跑用例，于是「legacy shim 段
+        # 按 packaging/ 取源 → 安装态计 0 条恒报 VERSION 不一致（固定方向可复现、误报
+        # 方向基线/既有用例均拦不住）」与「os.walk dirs 未排序 → 目录物理创建序进入 hash
+        # 输入」两条不变量回退都会静默通过（与 #4203/#4248/#3923/#2158/#2205/#4342 同一
+        # 复审判据）。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/kernel/test_issue_4925_worker_package_fingerprint.py -v
       - name: Skills repo param + auth route regression tests (issues #1790/#1786)
         # Issue #1790/#1786 移植用例（repo 参数三态校验）与 tests/api/test_auth_routes.py
         # 此前未接入 linux-backend 门禁，回退只能靠人工 pytest；本 PR 修复 NameError 后
