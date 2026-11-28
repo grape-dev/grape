@@ -10,7 +10,13 @@ from src.api.deps import require_no_session_token, require_org_member
 
 from src.kernel.config import log, CONFIG_DIR, EXAMPLE_DIR
 
-from src.domains.mgmt.user.repo_manager import create_repo, get_user_gitcode_login, push_template_to_repo
+from src.domains.mgmt.user.repo_manager import (
+    create_repo,
+    get_user_gitcode_login,
+    precheck_template_source,
+    push_template_to_repo,
+    TemplateSourceUnavailable,
+)
 
 # D3/S5：token 取用统一走 get_user_token_for（卡派生 provider），不再导入
 # K1 分叉包装器族（github 专用预刷新包装器等）——本文件 0 调用点，防符号回潮。
@@ -267,6 +273,17 @@ async def create_from_template(body: CreateTemplateRequest,
 
     # 1. 创建空仓库（用户个人名下）。同名已存在时不视为致命错误：
     #    继续走 push + 托管流程（空仓库可复用；非空仓库 push 冲突时再报错）
+    # 2026-11-27 预检：先确认模板源仓可用，再建仓。否则源仓已下线时用户会先得到
+    # 一个空仓库、再收到「模板代码写入失败」的 502，既白建仓又看不懂原因。
+    try:
+        precheck_template_source(tpl, provider=provider)
+    except TemplateSourceUnavailable as _src_unavail:
+        log.warning(
+            f"create_from_template: template source unavailable "
+            f"(template={body.template_id}, provider={provider}): {_src_unavail}")
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "TEMPLATE_SOURCE_UNAVAILABLE",
+            "message": f"{_src_unavail}"})
     from src.api.oauth_token import with_oauth_token, sanitize_upstream_error
     repo_created = False
     owner_login = ""   # 2026-11-22：提前初始化——同名复用分支可能未经过 try 内赋值
@@ -337,6 +354,12 @@ async def create_from_template(body: CreateTemplateRequest,
             functools.partial(push_template_to_repo, tpl, owner_space or owner_login, repo_name,
                               _used_token["v"], bot_token=bot_token, provider=provider,
                               user_id=user.get("id", "") or ""))
+    except TemplateSourceUnavailable as e:
+        # 预检放行但真实下载仍失败（源仓刚下线/凭据失效）：给可读错误而非裸 502
+        log.warning(f"template push: source unavailable: {e}")
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "error_code": "TEMPLATE_SOURCE_UNAVAILABLE",
+            "message": (f"{e}" if not repo_created else f"仓库已创建但模板源仓不可用: {e}。请换用其他模板")})
     except Exception as e:
         log.warning(f"template push failed: {e}")
         if not repo_created:

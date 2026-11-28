@@ -42,6 +42,176 @@ class UpstreamAPIError(RuntimeError):
             f"{provider} API {method} {url} failed ({self.status_code}): {self.message}"
         )
 
+class TemplateSourceUnavailable(RuntimeError):
+    """模板源仓不可用（配置没写源平台 / 源平台无凭据 / 源仓已下线或无权限）。
+
+    单独一类，供路由层把它翻成「换模板」的可读提示，而不是折成
+    「仓库已创建但模板代码写入失败」的 502 裸文案。
+    """
+
+
+def _probe_source_repo(source_platform: str, source_repo: str) -> int:
+    """探源仓可用性，**与真实下载方式一致**，返回语义码：0=可读 / 404=不存在 / 403=无权 / 124=超时。
+
+    教训（2026-11-27）：先前用 api.gitcode.com/api/v5/repos 探测，对 `gh_mirrors/*`、
+    `GitHub_Trending/*` 这类命名空间回 404，但仓其实活着（网页 200、ls-remote 正常）——
+    用 API 当预检会把大量可用模板误判成死模板。GitCode 模板下载器本身就是
+    shallow clone（`_download_gitcode_tarball`），所以预检也必须走 git 传输，
+    只有 github 模板才是 api.github.com tarball，按其下载方式用 API 探。
+    """
+    if source_platform == "github":
+        return _probe_source_repo_api(source_platform, source_repo)
+
+    from src.domains.mgmt.user.db import get_global_bot_token_for
+    token = get_global_bot_token_for(source_platform) or ""
+    url = ""
+    header = ""
+    try:
+        from src.domains.runtime import public as _rp
+        url = _rp.clone_url(source_repo)
+        if token:
+            header = _rp.clone_auth_header(source_repo, token)
+    except Exception:  # noqa: BLE001 运行时契约缺失时退回卡 host
+        url = ""
+    if not url:
+        from src.domains.runtime.public import get_platform_card
+        card = get_platform_card(source_platform)
+        host = (getattr(card, "host", "") or "").strip() if card is not None else ""
+        if not host:
+            raise TemplateSourceUnavailable(
+                f"模板源平台 '{source_platform}' 未配置平台卡 host，无法预检源仓 {source_repo}")
+        url = f"https://{host}/{source_repo}.git"
+
+    import subprocess
+    cmd = ["git"]
+    if header:
+        cmd += ["-c", f"http.extraheader={header}"]
+    cmd += ["ls-remote", url, "HEAD"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=25, check=False,
+                           env={"PATH": "/usr/bin:/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        return 124
+    if p.returncode == 0:
+        return 0
+    text = f"{p.stdout}\n{p.stderr}".lower()
+    if ("could not be found" in text or "not found" in text
+            or "does not exist" in text or "repository not found" in text):
+        return 404
+    if ("could not read username" in text or "authentication failed" in text
+            or "permission denied" in text or "access denied" in text
+            or "403" in text or "401" in text):
+        return 403
+    # 其它（网络/未知）：不阻断，交给真实下载环节
+    return 0
+
+
+def _probe_source_repo_api(source_platform: str, source_repo: str) -> int:
+    """按平台卡 API 探一次（仅 github 模板使用——其下载器就是 api.github.com tarball）。"""
+    from src.domains.runtime.public import get_platform_card
+    card = get_platform_card(source_platform)
+    api_base = (getattr(card, "api_base", "") or "").rstrip("/") if card is not None else ""
+    if not api_base:
+        raise TemplateSourceUnavailable(
+            f"模板源平台 '{source_platform}' 未配置平台卡 api_base，无法预检源仓 {source_repo}")
+    from src.domains.mgmt.user.db import get_global_bot_token_for
+    token = get_global_bot_token_for(source_platform) or ""
+    api_auth = getattr(card, "api_auth", "") or ""
+    url = f"{api_base}/repos/{source_repo}"
+    headers = {"User-Agent": "grape-template-precheck"}
+    if api_auth == "query_token":
+        url += f"?access_token={token}"
+    elif api_auth == "bearer_header" and token:
+        headers["Authorization"] = f"Bearer {token}"
+    elif api_auth == "token_header" and token:
+        headers["token"] = token
+    elif api_auth == "private_token" and token:
+        headers["PRIVATE-TOKEN"] = token
+    try:
+        import urllib.request
+        with urllib.request.urlopen(
+                urllib.request.Request(url, headers=headers), timeout=12) as resp:
+            # 统一语义：0=可读（与 git 传输探针一致），调用方只认 0
+            _code = getattr(resp, "status", 200) or 200
+            return 0 if _code == 200 else _code
+    except Exception as _probe_err:  # noqa: BLE001
+        return getattr(_probe_err, "code", 0) or 0
+
+
+def resolve_template_source_platform(template: dict, provider: str = "") -> str:
+    """确定模板源平台：显式声明优先；缺失时探测源仓落在哪个在册平台。
+
+    探测命中即返回（并 log.warning 建议回填配置）；两平台都查不到 → 判定源仓已下线。
+    拉取与预检共用本函数，避免「预检放行、下载又 fail-closed」的口径分裂。
+    """
+    sp = str(template.get("source_platform") or "").strip()
+    if sp:
+        return sp
+    _tid = template.get("id", "")
+    source_repo = (template.get("source_repo") or template.get("clone_url") or "").strip()
+    if not source_repo:
+        raise TemplateSourceUnavailable(f"模板 '{_tid}' 缺少 source_repo / clone_url 配置")
+    source_repo = source_repo.removesuffix(".git")
+    from src.domains.runtime.public import list_vcs_platforms
+    _known = set(list_vcs_platforms())
+    for _p in ("gitcode", "github"):
+        if _p not in _known:
+            continue
+        if _probe_source_repo(_p, source_repo) == 0:
+            log.warning(
+                f"template '{_tid}' missing source_platform; source repo found on "
+                f"'{_p}' — proceeding, backfill recommended")
+            return _p
+    raise TemplateSourceUnavailable(
+        f"模板源仓已下线或不存在: {source_repo}（模板 '{_tid}' 未声明 source_platform，"
+        "且 GitCode/GitHub 两平台均查不到该源仓）。请换用其他模板或联系管理员更新该模板")
+
+
+def precheck_template_source(template: dict, provider: str = "") -> None:
+    """「从模板创建」前的源仓可用性预检（fail-closed，别先建出空仓再 502）。
+
+    校验：源平台是否声明、该平台是否有可用凭据、源仓是否可读。
+    只在明确不可用（404/410/401/403）时抛 TemplateSourceUnavailable；
+    网络类异常不阻断（记日志后放行，交给真实下载环节）。
+    provider 是目标平台；源平台与目标平台相同时允许复用目标平台凭据。
+    """
+    if not isinstance(template, dict):
+        raise TemplateSourceUnavailable("模板配置缺失")
+    if (template.get("source") or "git") == "local":
+        return
+    _tid = template.get("id", "")
+    source_platform = str(template.get("source_platform") or "").strip()
+    source_repo = (template.get("source_repo") or template.get("clone_url") or "").strip()
+    if not source_repo:
+        raise TemplateSourceUnavailable(f"模板 '{_tid}' 缺少 source_repo / clone_url 配置")
+    source_repo = source_repo.removesuffix(".git")
+
+    if not source_platform:
+        # 缺 source_platform：探测源仓落在哪个平台（命中即放行、建议回填；都查不到=源仓已死）
+        source_platform = resolve_template_source_platform(template, provider)
+
+    from src.domains.mgmt.user.db import get_global_bot_token_for
+    if not (get_global_bot_token_for(source_platform) or "") and source_platform != provider:
+        raise TemplateSourceUnavailable(
+            f"模板源平台 '{source_platform}' 缺少可用凭据（全局 bot token），"
+            f"无法拉取源仓 {source_repo}；请配置该平台 bot token 后重试")
+
+    code = _probe_source_repo(source_platform, source_repo)
+    if code == 0:
+        return
+    if code in (404, 410):
+        raise TemplateSourceUnavailable(
+            f"模板源仓已下线或不存在: {source_repo}（{source_platform}）。"
+            "请换用其他模板，或联系管理员更新该模板源仓")
+    if code in (401, 403):
+        raise TemplateSourceUnavailable(
+            f"模板源仓无权访问: {source_repo}（{source_platform}），凭据缺失或权限不足。"
+            "请联系管理员配置该平台凭据")
+    log.warning(
+        f"precheck_template_source: {source_platform} probe inconclusive "
+        f"(code={code}) for {source_repo}, continuing")
+
+
 def upstream_timeout_seconds(default: float = 25.0) -> float:
     """上游 Git 平台请求超时（秒）——Issue #2084（#2084 移植）超时错开。
 
@@ -778,15 +948,9 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
         else:
             source_repo = template.get("source_repo", "")
             clone_url = template.get("clone_url", "")
-            # D105-17：source_platform 缺省不再持有在代码里——缺失字段按 gitcode
-            # 处理一次并 log.warning 留痕（存量模板数据迁移由回填完成）
-            if "source_platform" in template:
-                source_platform = template.get("source_platform") or "gitcode"
-            else:
-                source_platform = "gitcode"
-                log.warning(
-                    f"template '{template.get('id', '')}' missing source_platform; "
-                    f"treating as gitcode once (backfill pending)")
+            # 2026-11-27：源平台缺失不再默认 gitcode（那会把目标平台凭据拿去拉源平台仓，
+            # 跨平台必 403 → 用户只见 502）。统一走 resolve（显式优先，缺失则探测源仓所在平台）。
+            source_platform = resolve_template_source_platform(template, provider)
             from src.domains.runtime.public import list_vcs_platforms
             if source_platform not in set(list_vcs_platforms()):
                 raise ValueError(
@@ -795,11 +959,32 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
             if not source_repo and not clone_url:
                 raise RuntimeError("git 模板缺少 source_repo / clone_url 配置")
             workdir = os.path.join(tmp, "repo")
+            # 凭据按「源平台」取（2026-11-27 修）：此前用目标平台的 bot token 拉源平台，
+            # 跨平台必 403（GitCode 回「project could not be found」），最终折成 502。
+            from src.domains.mgmt.user.db import get_global_bot_token_for
+            _src_token = get_global_bot_token_for(source_platform) or ""
+            if not _src_token:
+                if source_platform == provider:
+                    # 同平台：目标平台 token 就是源平台 token，可安全复用
+                    _src_token = bot_token or user_token
+                else:
+                    raise TemplateSourceUnavailable(
+                        f"模板源平台 '{source_platform}' 缺少可用凭据（全局 bot token），"
+                        f"无法拉取源仓 {source_repo or clone_url}；请配置该平台 bot token 后重试")
             # S90/D66：源平台分派表（github 源 gh tarball / gitcode shallow-clone）；
             # 表外平台按平台卡 download_base 派生通用归档下载器——卡未声明
             # download_base 时显式报错（不再静默回落 gitcode 下载器拉错平台）。
-            _template_source_downloader(source_platform)(
-                source_repo or clone_url, workdir, tmp, bot_token or user_token)
+            try:
+                _template_source_downloader(source_platform)(
+                    source_repo or clone_url, workdir, tmp, _src_token)
+            except TemplateSourceUnavailable:
+                raise
+            except Exception as _src_err:
+                # 源仓下线/私有/无权访问在这里统一转成可读错误，避免上游 404 原文
+                # 被折成「仓库已创建但模板代码写入失败」的 502。
+                raise TemplateSourceUnavailable(
+                    f"模板源仓不可用（已下线或无权访问）: {source_repo or clone_url} "
+                    f"— {str(_src_err)[:200]}") from _src_err
 
         # D105-17：目标 host 已从平台卡派生（见函数头部 fail-closed 前置校验）
         # D105-18: .github/workflows handling follows the credential capability (three states):
