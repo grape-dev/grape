@@ -4753,33 +4753,43 @@ def list_provider_configs(user: dict = Depends(require_no_session_token)):
     GET 不需要 admin 权限——登录用户即可查看（api_key 已脱敏）。
     """
     from src.kernel.bulk_read import reader
+    from src.kernel.ddl_safety import table_columns
     with reader() as c:
         # [provider 列已删 2026-11-06 修复] 列表 SQL 仍引用已物理删除的 provider 列
         # （500 no such column: provider，E2E 校准实证）——改按 platform 展示 +
         # LEFT JOIN 凭据名做展示名 + runtime_credential_id 供前端深链
+        # [Issue #5011] provider_uid 是后加列——旧库（迁移前启动）缺列时 SQL 直接引用
+        # 会 1146/no such column，故先探列再决定 SELECT 表达式，缺列降级常量 ''。
+        _cols = set(table_columns(c, "grape_t_sandbox_provider_config"))
+        _uid_expr = "p.provider_uid" if "provider_uid" in _cols else "'' AS provider_uid"
         c.execute(
             "SELECT p.id, p.platform, p.endpoint, p.api_key_enc, p.extra_config, "
-            "p.enabled, p.updated_at, p.runtime_credential_id, p.provider_uid "
+            "p.enabled, p.updated_at, p.runtime_credential_id, "
+            f"{_uid_expr} "
             "FROM grape_t_sandbox_provider_config p "
             "ORDER BY p.id"
         )
-        rows = c.fetchall()
+        # [Issue #5011] 按 cursor.description 映射列名取值——原硬编码下标在补列后
+        # 漏改（读 r[9] 越界 IndexError → 500），映射后加列不再漂移。
+        _names = [d[0] for d in c.description]
+        rows = [dict(zip(_names, r)) for r in c.fetchall()]
     # G-02：runtime_credentials 归 runtime——凭据名经 brief map 合并（mgmt 不直连）
     _brief = _sb_cred_brief_map()
     result = []
     for r in rows:
-        extra = json.loads(r[4]) if r[4] else {}
+        extra = json.loads(r["extra_config"]) if r["extra_config"] else {}
+        _cid = r["runtime_credential_id"] or 0
         result.append({
-            "id": r[0],
-            "provider": r[1],
-            "name": (_brief.get(int(r[7]), ("",))[0] if r[7] else "") or "",
-            "endpoint": r[2],
-            "api_key": "***" if r[3] else "",
+            "id": r["id"],
+            "provider": r["platform"],
+            "name": (_brief.get(int(_cid), ("",))[0] if _cid else "") or "",
+            "endpoint": r["endpoint"],
+            "api_key": "***" if r["api_key_enc"] else "",
             "extra_config": extra,
-            "enabled": r[5],
-            "updated_at": str(r[6]) if r[6] else "",
-            "runtime_credential_id": r[7] or 0,
-            "provider_uid": r[9] or "",
+            "enabled": r["enabled"],
+            "updated_at": str(r["updated_at"]) if r["updated_at"] else "",
+            "runtime_credential_id": _cid,
+            "provider_uid": r.get("provider_uid") or "",
         })
     return {"configs": result}
 
