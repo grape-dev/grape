@@ -1620,6 +1620,15 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
         if bind_repo:
             from src.kernel.repo_key import to_repo_key
             repo_key = to_repo_key(bind_repo)
+            # 入口校验：只允许绑定本人可托管清单里的仓库（不存在 / 别人的仓库一律拒绝，
+            # 且不落库、保持原绑定）。列表路径 `/repo` 天然受限于 get_managed_repos，
+            # 自然语言这条是唯一绕过白名单的入口。
+            _bind_uid = get_user_id_by_app_id(account, parsed.get("sender_id", "")) or 0
+            if not _bind_target_allowed(_bind_uid, repo_key):
+                log.info(f"Feishu: bind rejected (not managed) repo={repo_key} "
+                         f"uid={_bind_uid} chat={chat_id[:20]}")
+                await _send_card_reply(ctx, egress, msg_id, _bind_rejected_card(repo_key))
+                return
             try:
                 from src.kernel.session_manager import upsert_repo_im_binding
                 upsert_repo_im_binding(chat_id, repo_key, _im_binding_provider(repo_key), parsed.get("sender_id", ""), account)  # S77：provider 卡派生
@@ -2156,6 +2165,42 @@ def _bind_success_card(repo_key: str) -> Card:
         tone=Tone.SUCCESS,
         blocks=(text_block(f"**✅ 已绑定 `{repo_key}`**\n使用 /chat 选择会话，或直接开始提问。"),),
         actions=(Action(id="chat", label="📋 选择会话"),),
+    )
+
+def _bind_target_allowed(uid, repo_key: str) -> bool:
+    """绑定入口校验：目标仓库必须在该用户名下的可托管清单里。
+
+    修复：自然语言「绑定 owner/repo」原本直接写 repo_im_group_binding，不校验仓库
+    是否存在 / 是否属于本人 —— 拼错一个字符（acme-typo/repo）或填别人的仓库都会回
+    「✅ 绑定成功」，之后这个群的消息就在不存在的仓库上下文里跑。
+    这里用与 `/repo` 列表同一数据源（get_managed_repos）做白名单判定；
+    解析不到用户、或查询异常一律不放行（fail-closed），保持原绑定不变。
+    """
+    if not uid or not repo_key:
+        return False
+    try:
+        from src.domains.mgmt.public import get_managed_repos
+        from src.kernel.repo_key import to_repo_key
+        _want = to_repo_key(repo_key)
+        for r in get_managed_repos(uid) or []:
+            _rk = r.get("repo_key") if isinstance(r, dict) else ""
+            if _rk and to_repo_key(_rk) == _want:
+                return True
+        return False
+    except Exception as e:  # noqa: BLE001 - 校验失败按拒绝处理，不放开任意绑定
+        log.warning(f"Feishu: bind target validation failed repo={repo_key} uid={uid}: {e}")
+        return False
+
+def _bind_rejected_card(repo_key: str) -> Card:
+    """绑定被拒卡片（仓库不存在 / 不在本人可托管清单）。"""
+    return Card(
+        title="⚠️ 仓库不可绑定",
+        tone=Tone.DANGER,
+        blocks=(text_block(
+            f"**⚠️ 无法绑定 `{repo_key}`**\n"
+            "平台里找不到这个仓库，或者它不在你这个账号的可托管清单内。\n"
+            "发送 `/repo` 从已托管仓库里选一个。"),),
+        actions=(Action(id="repo", label="📁 选择仓库"), Action(id="help", label="❓ 帮助")),
     )
 
 # 未绑定仓库提示卡片（含 [选择仓库] + [帮助] 按钮）——Card IR 构造器（#1095）
