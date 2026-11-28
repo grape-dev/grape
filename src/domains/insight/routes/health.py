@@ -4,12 +4,33 @@
 不查数据库、不暴露系统规模。
 """
 import logging
+import os
+import time
 
 from fastapi import APIRouter
 
 log = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# /api/health 被全站高频轮询，而 skill 一致性聚合要扫 agent_tasks 的 result_text
+# 大字段，是 mgmt 最贵的单条查询；该信号本身就是「近 N 天」统计，秒级刷新没有额外
+# 信息量。按进程内 60s 窗口缓存（env GRAPE_SKILL_CONSISTENCY_TTL 可调，0=关闭）。
+_SKILL_CONSISTENCY_CACHE: dict = {}
+_SKILL_CONSISTENCY_TTL = float(os.environ.get("GRAPE_SKILL_CONSISTENCY_TTL", "60") or 60)
+
+
+def _skill_consistency_aggregate_cached(days: int = 7):
+    """近 N 天 [skill_mismatch] 拒绝数（进程内短 TTL 缓存；查询失败不缓存）。"""
+    _ck = int(days)
+    _hit = _SKILL_CONSISTENCY_CACHE.get(_ck)
+    if _SKILL_CONSISTENCY_TTL > 0 and _hit and _hit[0] > time.time():
+        return _hit[1]
+    from src.domains.runtime.public import aggregate_skill_consistency
+    out = aggregate_skill_consistency(days)
+    if _SKILL_CONSISTENCY_TTL > 0 and isinstance(out, dict):
+        _SKILL_CONSISTENCY_CACHE[_ck] = (time.time() + _SKILL_CONSISTENCY_TTL, out)
+    return out
 
 
 @router.get("/api/health")
@@ -71,8 +92,7 @@ def health():
     # 免鉴权端点只暴露计数与状态，不含仓库/技能明细；查询失败显式 unknown。
     skill_consistency = {"status": "unknown", "refused_recent": 0, "detail": ""}
     try:
-        from src.domains.runtime.public import aggregate_skill_consistency
-        _sk = aggregate_skill_consistency()
+        _sk = _skill_consistency_aggregate_cached()
         skill_consistency = {"status": _sk.get("status", "unknown"),
                              "refused_recent": int(_sk.get("refused_recent") or 0),
                              "detail": _sk.get("detail", "")}
