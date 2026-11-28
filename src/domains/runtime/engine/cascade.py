@@ -58,7 +58,14 @@ def cascade_event_terminal_state(task_status: str, exit_code: Optional[int] = No
     _st = (task_status or "").strip()
     _ev, _ec = _TERMINAL_STATE_MAP.get(_st, ("failed", -1))
     if _ev == "completed":
-        return "completed", 0
+        # Issue #4902 复审（规则 6/1）：completed 也必须保留原始 exit_code——
+        # 信号终止但有产出的任务以 completed + 负 exit_code 写入，恒归零会把
+        # 「completed 但未成功」抹成 completed/0，事件级与 task 级口径分裂。
+        try:
+            _completed_exit = int(exit_code) if exit_code is not None else 0
+        except (TypeError, ValueError):
+            _completed_exit = 0
+        return "completed", _completed_exit
     if _ev == "cancelled":
         # 保持 #587 语义：cancel 恒 exit_code=-1（cancel 不作为业务通过）
         return "cancelled", -1

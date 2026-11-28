@@ -116,10 +116,6 @@ def text_of(value) -> str:
     return str(value)
 
 
-#: 兼容旧私有引用（跨模块调用已改用 :func:`text_of`）。
-_text_of = text_of
-
-
 _ASCII_HINT_RES: dict[str, re.Pattern] = {}
 
 

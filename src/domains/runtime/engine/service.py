@@ -4647,11 +4647,15 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
             from src.api.event_store import _events_column_exists
             if _events_column_exists(cursor, "failure_info"):
                 from src.domains.runtime.engine.finish_reason import (
-                    FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED,
+                    FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED, FINISH_FAILED,
                     FINISH_STALLED, FINISH_TIMEOUT, terminal_fields,
                 )
+                # Issue #4902 复审（阻断）：completed + 非零退出由 terminal_fields
+                # 推导为 FINISH_FAILED，必须与其余显式终态同口径落库，否则事件回读
+                # 仍是 completed/success，与同任务 task_ref 的 failed 自相矛盾。
                 _terminal_reasons = (FINISH_TIMEOUT, FINISH_STALLED,
-                                     FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED)
+                                     FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED,
+                                     FINISH_FAILED)
                 # Issue #4902 复审（阻断）：显式终态归因必须与派生口径同源。
                 # update_task_status 已按 errors/result 算出 finish_reason，但级联落库
                 # 只在 failed/stalled 时写 failure_info；completed + EROFS/timeout
@@ -4659,7 +4663,10 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                 # 作为结构化输入交给 terminal_fields，并纳入落库条件。
                 _explicit_reason = (finish_reason
                                     if finish_reason in _terminal_reasons else "")
-                _phase_hint = _explicit_reason or failure_phase
+                # FINISH_FAILED 是终态归因而非执行阶段，不得塞进 failure_info.phase；
+                # 交由 failure_info_for_cascade 按 exit_code/result 推断阶段。
+                _phase_hint = ("" if _explicit_reason == FINISH_FAILED
+                               else _explicit_reason) or failure_phase
                 _pre_fi = None
                 if _explicit_reason or _phase_hint:
                     _pre_fi = {}
@@ -4671,7 +4678,8 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                     status=_task_status, exit_code=_event_exit, result=_result,
                     failure_info=_pre_fi, stalled=stalled)
                 if (_event_status == "failed" or _pre_terms.get("stalled")
-                        or _explicit_reason):
+                        or _explicit_reason
+                        or _pre_terms.get("finish_reason") in _terminal_reasons):
                     _agent = _runtime = ""
                     _has_runtime = _events_column_exists(cursor, "runtime")
                     _meta = cursor.execute(

@@ -63,10 +63,6 @@ def epoch_of(value) -> float | None:
         return None
 
 
-#: 兼容旧私有引用（跨模块调用已改用 :func:`epoch_of`）。
-_epoch_of = epoch_of
-
-
 def has_recent_activity(cursor, task_id, window_seconds: int,
                         now_epoch: float | None = None) -> bool:
     """该任务最近 window_seconds 秒内是否有活跃（可解析）的 task_messages 产出。

@@ -715,3 +715,130 @@ class TestCompletedStalledPersistence:
 
     def test_completed_timeout_cascade_persists(self):
         self._assert_cascade_persists("timeout")
+
+
+# ── 复审阻断：completed + 非零退出（事件级口径闭合）──────────────
+
+class TestCompletedNegativeExitExitCode:
+    """规则 6/1：completed 级联不得把原始非零 exit_code 恒归零。"""
+
+    def test_completed_preserves_negative_exit(self):
+        from src.domains.runtime.engine.cascade import cascade_event_terminal_state
+        assert cascade_event_terminal_state("completed", -15) == ("completed", -15)
+        assert cascade_event_terminal_state("completed", 137) == ("completed", 137)
+
+    def test_completed_zero_or_missing_exit_stays_zero(self):
+        from src.domains.runtime.engine.cascade import cascade_event_terminal_state
+        assert cascade_event_terminal_state("completed", 0) == ("completed", 0)
+        assert cascade_event_terminal_state("completed", None) == ("completed", 0)
+
+
+class TestCompletedNegativeExitCascadePersistence:
+    """复审阻断：completed + 负 exit_code 的事件级落库必须为 failed。"""
+
+    RK = "gitcode:org/issue4902-negexit"
+    SEQ = 49020902
+
+    def _seed_neg_exit(self):
+        import json
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM events WHERE seq=?", (self.SEQ,))
+            c.execute(
+                "INSERT INTO events (seq, repo_key, event_type, source, issue_id, title, "
+                "summary, actor, payload, agent_type, runtime, skill, status, exit_code, "
+                "duration, agent_logs, result, created_at, started_at, completed_at, "
+                "failure_info) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),"
+                "datetime('now'),?,?)",
+                (self.SEQ, self.RK, "a2a_event", "a2a", "#4902", "t", "s", "", "{}",
+                 "coding", "opencode", "coding", "running", None, None, "[]",
+                 "done", "", ""))
+            db.commit()
+        return json, db, db_lock
+
+    def _run_cascade(self, **kwargs):
+        import json
+        from src.kernel.session_manager import db, db_lock
+        json, db, db_lock = self._seed_neg_exit()
+        from src.domains.runtime.engine.service import _cascade_event_terminal
+        with db_lock:
+            c = db.cursor()
+            ok = _cascade_event_terminal(
+                c, self.SEQ, "completed", exit_code=-15, task_status="completed",
+                task_result_text="partial output", **kwargs)
+            db.commit()
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT status, exit_code, failure_info FROM events WHERE seq=?",
+                (self.SEQ,)).fetchone()
+        try:
+            assert ok
+            assert row[0] == "completed"
+            assert row[1] == -15, "级联必须保留原始负 exit_code"
+            info = json.loads(row[2])
+            assert info["finish_reason"] == "failed"
+            assert info["terminal"] is True
+            assert info["stalled"] is False
+            terms = fr.terminal_fields(
+                status=row[0], exit_code=row[1], failure_info=info)
+            assert terms["finish_reason"] == "failed"
+            assert fr.counts_as_success(
+                status=row[0], exit_code=row[1], failure_info=info) is False
+        finally:
+            with db_lock:
+                db.cursor().execute("DELETE FROM events WHERE seq=?", (self.SEQ,))
+                db.commit()
+        return info
+
+    def test_explicit_failed_reason_persists(self):
+        self._run_cascade(finish_reason="failed", stalled=False)
+
+    def test_derived_failed_reason_persists(self):
+        # sweeper/cleanup 路径不传 finish_reason，仍须按负 exit_code 推导落库。
+        self._run_cascade()
+
+
+class TestEventsFailureInfoColumnFallback:
+    """Standards：存量库缺 failure_info 列时的事件读取降级分支。"""
+
+    RK = "gitcode:org/issue4902-fallback"
+    SEQ = 49020950
+
+    def _seed(self):
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM events WHERE seq=?", (self.SEQ,))
+            c.execute(
+                "INSERT INTO events (seq, repo_key, event_type, source, issue_id, title, "
+                "summary, actor, payload, agent_type, runtime, skill, status, exit_code, "
+                "duration, agent_logs, result, created_at, started_at, completed_at, "
+                "failure_info) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),"
+                "datetime('now'),?,?)",
+                (self.SEQ, self.RK, "a2a_event", "a2a", "#4902", "t", "s", "", "{}",
+                 "coding", "opencode", "coding", "completed", -15, None, "[]",
+                 "done", "", '{"finish_reason":"completed","terminal":true,'
+                 '"stalled":false}'))
+            db.commit()
+        return db, db_lock
+
+    def test_missing_column_uses_null_fallback(self, monkeypatch):
+        from src.domains.runtime import event_store
+        from src.domains.runtime.routes import issues as issues_mod
+        db, db_lock = self._seed()
+        monkeypatch.setattr(event_store, "_events_column_exists",
+                            lambda c, col: False)
+        try:
+            grouped = issues_mod._group_events_by_issue([self.RK], numbers=["4902"])
+            ev = issues_mod._issue_group_events(grouped, [self.RK], "4902")[0]
+            # 缺列分支以 NULL 占位：不抛错、列序稳定，failure_info 归零为空 dict。
+            assert ev["failure_info"] == {}
+            assert ev["exit_code"] == -15
+            # 终态仍按其它既有信号（负 exit_code）推导，不因缺列而回落 completed。
+            assert ev["finish_reason"] == "failed"
+            assert ev["terminal"] is True
+        finally:
+            with db_lock:
+                db.cursor().execute("DELETE FROM events WHERE seq=?", (self.SEQ,))
+                db.commit()
