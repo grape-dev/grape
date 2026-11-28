@@ -153,9 +153,11 @@ def _num_from_issue_id(issue_id: str) -> str:
     Issue #3055：ident 判据转发内核唯一实现（禁止在此复制正则）。
     """
     _raw = str(issue_id or "")
-    if _raw.startswith("#pr_"):
-        return ""
-    return normalize_issue_ident(_raw)
+    # QA round-14 N2③：委托内核唯一实现 issue_number_of——此前本函数只做
+    # normalize_issue_ident（"IKW28R" → "IKW28R"），与 kernel（→ "28"，含数字的
+    # 平台 ident 按历史规则取数字段）语义分叉，events 分组键两处口径漂移。
+    from src.kernel.issue_ident import issue_number_of
+    return issue_number_of(_raw)
 
 def _issue_group_key(repo_key: str, ident) -> str:
     """events 归组键：`<provider>:<完整编号>`（Issue #4341 单一构造入口）。
@@ -611,6 +613,13 @@ class IssueEventGroups(dict):
 
     read_failed: bool = False
 
+    def __init__(self, *args, read_failed: bool = False, **kwargs):
+        # QA round-14 N2①：dict 子类直传 kwarg 会落成字典键位而非实例属性
+        # （IssueEventGroups({"42": []}, read_failed=True) 后 .read_failed 仍为 False，
+        # 读失败门 _group_read_failed 恒 False——#4162 的「读失败可区分」承诺失守）。
+        super().__init__(*args, **kwargs)
+        self.read_failed = bool(read_failed)
+
 
 def _group_read_failed(group_map) -> bool:
     """Issue #4162：聚合读失败判定（IssueEventGroups.read_failed / 旧 dict 兼容）。"""
@@ -656,7 +665,14 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "
     _num_clause = ""
     _num_params: list = []
     if numbers:
-        _iids = [f"#{n}" for n in numbers]
+        # Issue #4162（QA round-14 N2②）：收窄查询兼容历史裸 N 行——候选集经内核
+        # issue_id_candidates（#n 与裸 n 双形态；归一化规则只在内核，路由层不内联）。
+        from src.kernel.issue_ident import issue_id_candidates
+        _iids: list = []
+        for _n in numbers:
+            _iids.extend(c for c in issue_id_candidates(_n) if c not in _iids)
+        if not _iids:
+            return IssueEventGroups()
         _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
         _num_params = _iids
     with db_lock:
@@ -680,9 +696,16 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "
             from src.domains.runtime.engine import cascade as _cascade
             _cascade_map = _cascade.fetch_display_meta(
                 c, [r[0] for r in rows], {r[0]: (r[12] or "") for r in rows}) if rows else {}
-        except Exception:
+        except Exception as _db_err:
             rows = []
             _cascade_map = {}
+            # Issue #4162（QA round-14 N2）：DB 读失败显式置 read_failed——
+            # 不再把读失败静默空化（0 条假阴性），消费方经 _group_read_failed 区分。
+            _read_failed = True
+            try:
+                log.warning(f"events aggregate read failed (repo_keys={repo_keys}): {_db_err}")
+            except Exception:
+                pass
     for r in rows:
         iid = r[1]
         _entity_type = r[9] if len(r) > 9 else ""
@@ -720,6 +743,11 @@ def _issue_title_map(repo_keys: list[str]) -> dict:
     编号维度，同号跨平台取首个命中即可。
     """
     g = _group_events_by_issue(repo_keys)
+    if _group_read_failed(g):
+        # Issue #4162（QA round-14 N2②）：读失败必须留痕，不得静默成空标题表
+        # （空标题表会让消费方误判「全仓库事件被清空」）。
+        log.warning(f"issue title map: events aggregate read failed (repo_keys={repo_keys})")
+        return {}
     out = {}
     for _k, evs in g.items():
         n = _k.split(":", 1)[-1]
@@ -966,6 +994,8 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
                         "artifacts": op.get("artifacts", []),
                         "issue_summary": op.get("issue_summary", ""),
                     },
+                    # Issue #4162（QA round-14 N2③）：archive 档案段序列另属一个域
+                    "seq_source": "archive",
                 })
             return {
                 "issue": arch.get("issue", {}),
@@ -1018,6 +1048,9 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
                 seg["output"]["issue_summary"] = _label
         else:
             seg["is_agent_conclusion"] = True
+        # Issue #4162（QA round-14 N2③）：seq 作用域标注——events 表重构的段为 live
+        # （本部署全局单调序号）；archive 档案段另属一个域（seq_source=archive）。
+        seg["seq_source"] = "live"
         segments.append(seg)
     from src.domains.runtime.vcs.api_client import _native_issue_number
     return {"issue": {"number": _native_issue_number(number)},
@@ -3394,6 +3427,9 @@ def list_repo_issues(owner: str, repo: str,
             group_map, [rk for rk in ([it.get("repo_key") or ""] + repo_keys) if rk],
             _num) or []
         it["events_count"] = len(evs)
+        # Issue #4162（QA round-14 N2②）：卡片层读失败可区分（不与「无事件」混淆）。
+        if _group_read_failed(group_map):
+            it["events_read_error"] = True
         # P1-E: Slim latest_event to essential fields (reduce response from ~713KB)
         _ev = evs[-1] if evs else None
         if _ev:
@@ -3573,6 +3609,18 @@ def get_issue_detail(owner: str, repo: str, number: str,
         _vcs_user = _vi.get("user") or {}
         _vcs_creator = (_vcs_user.get("login") or _vcs_user.get("username") or "") if isinstance(_vcs_user, dict) else ""
         _fb_native_num = native_issue_number(number)
+        # Issue #4162（QA round-14 N2②）：VCS 兜底不再硬编码 events:[]/count 0——
+        # 本地 events 聚合真实有事件时回填（三表 miss ≠ 本地无事件，读侧聚合
+        # 与 issue 行是两条链路）；本地确实无事件保持 0（兼容不回归）。
+        # 读失败时收窄重查一次（与 issues events 端点同款），仍失败才保持空回填。
+        _fb_group_map = group_map
+        if _group_read_failed(group_map):
+            _fb_group_map = _group_events_by_issue(repo_keys, numbers=[num])
+        _fb_events = _issue_group_events(_fb_group_map, repo_keys, num) or []
+        _fb_pipeline = (_pipeline_from_events(repo_keys[0], num, _fb_events)
+                        if _fb_events else
+                        {"issue": {"number": _fb_native_num}, "summary": "",
+                         "status": "unknown", "segments": []})
         return {
             "number": _fb_native_num,
             "issue_id": None,
@@ -3590,10 +3638,10 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "creator": _vcs_creator,
             "is_subtask_mode": 0,
             "parent_issue_id": "",
-            "events_count": 0,
-            "latest_event": None,
-            "events": [],
-            "pipeline": {"issue": {"number": _fb_native_num}, "summary": "", "status": "unknown", "segments": []},
+            "events_count": len(_fb_events),
+            "latest_event": _fb_events[-1] if _fb_events else None,
+            "events": _fb_events,
+            "pipeline": _fb_pipeline,
             "source": "vcs",
             "vcs_provider": _resolved["vcs_provider"],
             "vcs_id": _vi.get("id"),
@@ -3660,6 +3708,10 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # VCS 通道不可用时降级空值（state=""/labels=[]），键恒存在。
     _state, _labels = _issue_state_labels(owner, repo, num, user)
     # Issue #4162（QA P2-2）：聚合读失败时 detail 透出 events_read_error 可区分标识
+    # Issue #4162（QA round-14 N2③）：detail 事件条目同标注（与 issues events 端点一致）。
+    for _ev in events:
+        if isinstance(_ev, dict):
+            _ev.setdefault("seq_source", "live")
     _out = {**base, "state": _state, "labels": _labels,
             "events": events, "pipeline": pipeline}
     if _group_read_failed(group_map):
@@ -3685,12 +3737,19 @@ def get_issue_events(owner: str, repo: str, number: str,
     # 与另两入口键不同，导致任一 IKXR3* 都返回同一批其它 issue 的事件（串号）。
     num = _normalize_issue_number(number)
     events = _issue_group_events(group_map, repo_keys, num)
+    # Issue #4162（QA round-14 N2②）：读失败持久时 read_error 标识（不伪装真 0 条）。
+    if _read_error:
+        return {"events": [], "segments": [], "total": 0, "read_error": True}
     if not events:
         stage_map = _issue_stage_map(repo_keys)
         status_map = _task_status_map(repo_keys)
         if num not in stage_map and num not in status_map:
             raise HTTPException(status_code=404, detail={"code": 404, "message": f"Issue #{number} 不存在"})
         return {"events": [], "segments": [], "total": 0}
+    # Issue #4162（QA round-14 N2③）：条目级 seq 作用域标注（live=本部署 events 表）。
+    for _ev in events:
+        if isinstance(_ev, dict):
+            _ev.setdefault("seq_source", "live")
     return {"events": events, "segments": events, "total": len(events)}
 
 @router.get("/{owner}/{repo}/{number}/pipeline", operation_id="issues_pipeline", summary="Issue pipeline roadmap", description="Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'.")
@@ -3714,7 +3773,10 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
         # 外部托管仓既有 issue（内部未登记、issue_id=null）不再 404，
         # 返回 200 + 空 pipeline，并用 `diagnostics` 让「存在但无 pipeline 数据」可判别。
         # Issue #4022：stage_map 收窄到目标 Issue（[num]），与 detail 同口径。
-        if not num or num not in _stage_map:
+        # Issue #4162（QA round-14 N2②）：聚合读失败时跳过 presence 收紧——
+        # 读失败只说明「事件读不出来」，不得伪装成 404（读失败≠issue 不存在）；
+        # 出口以 events_read_error=True 让调用方判别（pipeline 层不猜存在性）。
+        if not _group_read_failed(group_map) and (not num or num not in _stage_map):
             _resolved = _resolve_issue_presence(
                 owner, repo, repo_keys, number, user,
                 stage_map=_stage_map, group_map=group_map, backfill=False)
@@ -3755,6 +3817,10 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
+    # Issue #4162（QA round-14 N2②）：聚合读失败时 pipeline 也透出 events_read_error——
+    # 读失败不能在 pipeline 出口被误读为「segments 恒空」（空 segments ≠ 读失败）。
+    if _group_read_failed(group_map):
+        pipeline["events_read_error"] = True
     return pipeline
 
 # ── Issue #627：已完成需求的生产续接（发布）子单 ──────────────────────────────

@@ -300,10 +300,12 @@ def test_gate_green_on_real_contract_vs_frozen_snapshot():
     """e2e：当前真实契约 vs checked-in 冻结快照 → 无未挂牌删除，门禁绿。"""
     snapshot = dep.latest_released_snapshot()
     assert snapshot is not None, "contracts/released/ 必须随仓携带冻结发布快照"
-    # QA round-13 B3①：不再写死 release_index——跟随最新冻结快照
-    # （2.3.0 转正后为 release_index=2；下个发布快照递增后本断言仍成立）
-    _all = dep.all_released_snapshots() if hasattr(dep, "all_released_snapshots") else None
-    assert snapshot["release_index"] == (max((s["release_index"] for s in _all), default=1) if _all else 2)
+    # QA round-14 N1：跟随最新冻结快照——用真实 API load_released_snapshots() 取最大序号，
+    # 无常量回退（缺快照即 fail-closed）；与 latest_released_snapshot() 同源但取 max 有判别力：
+    # 若排序逻辑把旧快照当最新，本断言会红。
+    _all = dep.load_released_snapshots()
+    assert _all, "contracts/released/ 冻结快照列表为空（fail-closed）"
+    assert snapshot["release_index"] == max(s["release_index"] for s in _all)
     from src.api.openapi import custom_openapi
     from src.api.main import app
     current = custom_openapi(app).get("paths") or {}

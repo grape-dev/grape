@@ -10,7 +10,13 @@ PY=~/tmp/testenv1/bin/python
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
 if [ $# -gt 0 ]; then
-  FILES="$*"
+  FILES=""
+  for _f in "$@"; do
+    case "$_f" in
+      *.py) FILES="$FILES $_f" ;;
+    esac
+  done
+  FILES="${FILES# }"
 else
   FILES=$(git status --porcelain | grep -E '^\s*[AM?]' | awk '{print $2}' | grep -E '^(src|tests)/.*\.py$' | tr '\n' ' ')
 fi
@@ -24,7 +30,7 @@ OUT=$($PY -m pyflakes $FILES 2>&1 | grep -vE "imported but unused|f-string is mi
 if [ -n "$OUT" ]; then echo "$OUT"; FAIL=1; else echo "  ✅ 清"; fi
 
 echo "--- [2/5] AST 顶层重复定义（B1/F3 同款检查）---"
-DUPS=$($PY - "$FILES" <<'EOF'
+DUPS=$($PY - $FILES <<'EOF'
 import ast,sys
 from collections import Counter
 for f in sys.argv[1:]:
@@ -37,7 +43,7 @@ EOF
 if echo "$DUPS" | grep -q "❌"; then echo "$DUPS"; FAIL=1; else echo "  ✅ 清"; fi
 
 echo "--- [3/5] 调用符号存在性（QA B1 死链同款抽查）---"
-$PY - "$FILES" <<'EOF'
+$PY - $FILES <<'EOF'
 import ast,sys,os
 bad=0
 for f in sys.argv[1:]:

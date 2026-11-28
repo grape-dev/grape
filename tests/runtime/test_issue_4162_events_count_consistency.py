@@ -47,7 +47,7 @@ def _jwt_access_token(user_id, username):
 
 
 def setup_module():
-    global _uid, _headers
+    global _uid
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id, username FROM grape_accounts WHERE username=?", (USERNAME,))
@@ -342,13 +342,15 @@ class TestGroupNarrowedNumbersBareForm:
         import src.domains.runtime.routes.issues as issues_mod
         _insert_event("66", "completed")  # 裸形态存储行
         g = issues_mod._group_events_by_issue([REPO_KEY], numbers=["66"])
-        evs = g.get("66") or []
+        # #4341 分组键为 <provider>:<ident> 前缀形态——经单一取值助手断言
+        # （不依赖原始键格式；与 detail/events/pipeline 消费同一路径）。
+        evs = issues_mod._issue_group_events(g, [REPO_KEY], "66") or []
         assert len(evs) == 1
 
     def test_narrowed_numbers_keeps_hash_form(self, _seed):
         import src.domains.runtime.routes.issues as issues_mod
         g = issues_mod._group_events_by_issue([REPO_KEY], numbers=[NUM])
-        assert len(g.get(NUM) or []) == 2
+        assert len(issues_mod._issue_group_events(g, [REPO_KEY], NUM) or []) == 2
 
     def test_narrowed_numbers_excludes_pr_events(self, _seed):
         import src.domains.runtime.routes.issues as issues_mod

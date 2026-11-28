@@ -548,3 +548,15 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_feedback_defect_fp.py \
                             tests/runtime/test_feedback_issue_converter.py
+
+      - name: Issue detail events read-error and seq-scope regression (Issue #4162 / #4092)
+        # QA round-14 N3：本 PR 新增的接口级用例纳入 CI（此前不在 46 条精选命令内，
+        # 红用例不会被 CI 发现，PR 可带着 22 例红长期「CI 绿」）。
+        # 覆盖：events 聚合读失败可区分（不伪装 0 条/404）、seq_source 标注、
+        # VCS 兜底回填、state/labels 读回（B1 修复面）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4162_events_count_consistency.py \
+                            tests/runtime/test_issue_4162_seq_scope_source.py \
+                            tests/runtime/test_issue_4162_read_error_consumers.py \
+                            tests/kernel/test_issue_4162_issue_ref.py \
+                            tests/runtime/test_issue_4092_detail_state_labels.py
