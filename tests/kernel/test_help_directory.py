@@ -39,6 +39,7 @@ EXPECTED_USAGE_FILES = [
     "faq.md",
     "server-environment-variables.md",
     "grape-kit.md",
+    "cli.md",
 ]
 
 EXPECTED_REFERENCE_FILES = [

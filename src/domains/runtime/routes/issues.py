@@ -3510,27 +3510,37 @@ async def create_issue(owner: str, repo: str, body: dict = None,
     return await create_task_via_issue(b, user)
 
 def _state_labels_from_issue(issue: dict) -> tuple[str, list]:
-    """Issue #4092：从 VCS issue 对象归一 state/labels（与 git-repo 适配层同口径）。"""
-    _st = str(issue.get("state") or "").strip().lower()
-    if _st in ("opened", "active"):
-        _st = "open"
-    _lbs = issue.get("labels") or []
-    if isinstance(_lbs, str):
-        _lbs = [s for s in _lbs.split(",") if s.strip()]
-    _lbs = [str(x).strip() for x in _lbs if str(x).strip()]
+    """Issue #4092：从 VCS issue 对象取 state/labels——**原值透传**（QA round-13 B1）。
+
+    docs（help/api/11-issues.md:178-181）承诺「与 git-repo issues get 同数据源、
+    同口径原值（不做二次归一）」：
+    - state：None/空 → ""（唯一归一，如 None）；"opened"/"open" 等保持上游原样；
+    - labels：保持上游结构（GitCode 为 [{"name": ...}] 字典数组；字符串形态
+      逗号串保持字符串），不降维成字符串列表——降维会让 l["name"] 取值崩。
+    """
+    _st = str(issue.get("state") or "").strip()
+    _lbs = issue.get("labels")
+    if _lbs is None:
+        _lbs = []
     return _st, _lbs
 
 
 def _issue_state_labels(owner: str, repo: str, number: str, user: dict) -> tuple[str, list]:
-    """Issue #4092：issues detail 顶层 state/labels 的 VCS 同源取值（降级空值不阻断）。"""
+    """Issue #4092：issues detail 顶层 state/labels 的 VCS 同源取值（降级空值不阻断）。
+
+    QA round-13 B1（Critical）修复：原实现 import git_repo_api 后调 `_gra._vcs_issue_lookup`
+    ——该符号在 git_repo_api 不存在（真实实现是本模块 :4078），AttributeError 被
+    `except Exception` 吞掉导致 state/labels 恒 ('', [])。改调本模块实现，并把异常
+    收窄到 VCS/网络层（降级空值语义保留，但不再掩盖编码错误）。
+    """
     try:
-        import src.api.git_repo_api as _gra
-        _vcs = _gra._vcs_issue_lookup(owner, repo, number, user)
+        _vcs = _vcs_issue_lookup(owner, repo, number, user)
         _vi = (_vcs or {}).get("issue") or {}
         if _vi:
             return _state_labels_from_issue(_vi)
-    except Exception:
-        pass
+    except (HTTPException, ConnectionError, TimeoutError):
+        # VCS/网络层失败 → 降级空值（Issue #4092 语义：读回增强不阻断 detail 主路径）
+        log.warning(f"issues detail state/labels: vcs lookup degraded {owner}/{repo}#{number}")
     return "", []
 
 
@@ -3587,7 +3597,10 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "source": "vcs",
             "vcs_provider": _resolved["vcs_provider"],
             "vcs_id": _vi.get("id"),
-            "state": _vi.get("state", ""),
+            "state": str(_vi.get("state") or "").strip(),
+            # QA round-13 B1：兜底出口同样带 labels（docs 11-issues.md:178-181 承诺
+            # 顶层 state/labels 与 git-repo issues get 同源同口径；缺键即违约）。
+            "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
             "review_point": {"status": "", "references": ""},
         }
     if _resolved["state"] != "exists":
