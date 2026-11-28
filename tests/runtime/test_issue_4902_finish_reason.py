@@ -331,6 +331,26 @@ class TestCompletionMismatch:
                 stage="coding", task_status="processing")
             assert "no_delivery" in p["mismatch_reasons"]
 
+    def test_nested_path_segments_are_not_branch_delivery_evidence(self):
+        # 复审 Spec-1：路径片段里的 fix//feat/ 不能被当成分支证据，否则会
+        # 抑制真实 no_delivery。
+        for artifact in ("docs/issue/fix/part.md", "dev/fix/thing", "abc/fix/x"):
+            p = ps.enrich_pipeline_business_status(
+                _pipeline([_coding_seg(artifacts=[artifact])]),
+                stage="coding", task_status="processing")
+            assert "no_delivery" in p["mismatch_reasons"], artifact
+
+    def test_whole_word_branches_are_delivery_evidence(self):
+        # 反向：整词合法分支名（含 feature/foo）与 branch: 上下文必须仍可识别。
+        for artifact in ("feature/foo", "feat/issue-4902", "branch: fix/thing"):
+            assert ps._pipeline_has_delivery(
+                _pipeline([_coding_seg(artifacts=[artifact])])) is True, artifact
+
+    def test_file_path_with_extension_is_not_branch_delivery_evidence(self):
+        for artifact in ("feature/foo.md", "release/notes.txt"):
+            assert ps._pipeline_has_delivery(
+                _pipeline([_coding_seg(artifacts=[artifact])])) is False, artifact
+
     def test_cancelled_is_suppressed(self):
         p = ps.enrich_pipeline_business_status(
             _pipeline([_coding_seg()]), stage="coding", task_status="cancelled")

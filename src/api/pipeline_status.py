@@ -504,12 +504,34 @@ _DELIVERY_PATTERNS = (
     re.compile(r"\b(?:pull\s*request|merge\s*request|pr|mr)\s*[#:]?\s*\d+\b", re.I),
     re.compile(r"\bcommit(?:_sha)?\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
     re.compile(r"\b(?:sha|revision)\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
-    re.compile(r"\bbranch\s*[:=]\s*[A-Za-z0-9._/-]{2,}", re.I),
-    # 只认带交付语义的分支前缀；docs//dev/ 等常见路径前缀不是交付证据
-    # （artifacts=["docs/issue-4902/spec.md"] 不得抑制真实 no_delivery）。
-    re.compile(r"\b(?:feat|fix|hotfix|release|chore)/[A-Za-z0-9._/-]+", re.I),
-    re.compile(r"分支\s*[:：]?\s*[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+"),
 )
+
+# 分支证据只认 `branch:`/`分支:` 上下文或**整词**分支名（Issue #4902 复审）：
+# `docs/issue/fix/part.md`、`dev/fix/thing`、`abc/fix/x` 里的 `fix/x` 是路径片段，
+# 不是分支；裸的 `feature/foo` 这类合法分支名则必须仍被识别。
+_BRANCH_CONTEXT_RE = re.compile(
+    r"\bbranch\s*[:=]\s*[A-Za-z0-9._/-]{2,}", re.I)
+_BRANCH_CONTEXT_CN_RE = re.compile(
+    r"分支\s*[:：]?\s*[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+")
+_BRANCH_TOKEN_RE = re.compile(
+    # 前向边界排除路径/单词中段：`abc/fix/x` 的 `fix` 前是 `/`，不会从那里起匹配。
+    r"(?<![\w/.@-])(?:feature|feat|fix|hotfix|release|chore)/"
+    r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*(?![\w/.-])",
+    re.I)
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
+
+
+def _has_branch_evidence(text: str) -> bool:
+    """文本中是否存在分支交付证据（`branch:` 上下文或整词分支名）。
+
+    整词分支名排除文件扩展名（如 `feature/foo.md`），避免把文档路径当分支。
+    """
+    if _BRANCH_CONTEXT_RE.search(text) or _BRANCH_CONTEXT_CN_RE.search(text):
+        return True
+    for match in _BRANCH_TOKEN_RE.finditer(text):
+        if not _FILE_EXT_RE.search(match.group(0)):
+            return True
+    return False
 
 
 def _delivery_text_of(value) -> str:
@@ -538,6 +560,8 @@ def _pipeline_has_delivery(pipeline) -> bool:
                  ("artifacts", "actions", "conclusion", "issue_summary", "next_step")]
         text = " ".join(p for p in parts if p)
         if any(pat.search(text) for pat in _DELIVERY_PATTERNS):
+            return True
+        if _has_branch_evidence(text):
             return True
     return False
 
