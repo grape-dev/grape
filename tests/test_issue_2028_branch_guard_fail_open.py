@@ -407,7 +407,8 @@ def test_hook_main_explicit_allow_passes_unverified(monkeypatch, capsys):
 
     assert bg.hook_main([REPO_KEY]) == 0
     err = capsys.readouterr().err
-    assert "fail-open" in err or "受控降级" in err
+    assert bg.REASON_CODE_DEGRADED_ALLOWED in err
+    assert "受控降级" in err
     assert bg.UNVERIFIED_ALLOW_ENV in err
 
 

@@ -119,18 +119,18 @@ def test_degraded_allow_blocked_without_anchor(monkeypatch):
     assert "anchor_missing" in lease["message"]
 
 
-def test_degraded_allow_blocked_when_branch_anchor_mismatch(monkeypatch):
-    """AC3：分支名与锚点不一致（锚点记录的是其它分支）→ 继续阻断。"""
+def test_degraded_allow_blocked_when_anchor_sha_empty(monkeypatch):
+    """AC3：锚点存在但 anchor sha 为空（该分支从未真正校验）→ 继续阻断。"""
     monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
     monkeypatch.setattr(
         bg, "load_lease_state",
-        lambda *a, **k: _anchor_state(branch="feat/other-branch"))
+        lambda *a, **k: _anchor_state(sha=""))
     _arm_unbound(monkeypatch)
 
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
     assert lease["ok"] is False
-    assert "branch_anchor_mismatch" in lease["message"]
+    assert "anchor_sha_missing" in lease["message"]
 
 
 def test_degraded_allow_when_anchor_matches_and_audited(monkeypatch, capsys):
@@ -150,6 +150,51 @@ def test_degraded_allow_when_anchor_matches_and_audited(monkeypatch, capsys):
     assert audited and audited[0][0] == REPO_KEY and audited[0][1] == BRANCH
     err = capsys.readouterr().err
     assert "审计" in err and "受控降级" in err
+
+
+def test_degraded_allow_writes_real_mgmt_audit_event(monkeypatch, capsys):
+    """AC3：受控降级走真实 mgmt_public.log_audit 写入路径（不桩 _audit_degraded_allow）。"""
+    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
+    monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: _anchor_state())
+    _arm_unbound(monkeypatch)
+    from src.domains.mgmt import public as mgmt_public
+    calls = []
+    monkeypatch.setattr(mgmt_public, "log_audit",
+                        lambda *a, **k: calls.append((a, k)))
+
+    lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
+
+    assert lease["ok"] is True and lease.get("degraded") is True
+    assert calls, "expected real mgmt_public.log_audit write"
+    args, kwargs = calls[0]
+    assert args[0] == bg.BRANCH_GUARD_DEGRADED_AUDIT_EVENT
+    detail = kwargs["detail"]
+    assert detail["repo_key"] == REPO_KEY
+    assert detail["head_branch"] == BRANCH
+    assert detail["port"] == "pipeline"
+    assert detail["fault_class"] == bg.FAULT_CLASS_INFRA
+    assert detail["stage"] == "acquire"
+
+
+def test_degraded_audit_failure_falls_back_to_structured_log(monkeypatch, capsys):
+    """AC3：审计写入异常不阻断 push，降级为结构化 WARNING 日志留痕。"""
+    monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
+    monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: _anchor_state())
+    _arm_unbound(monkeypatch)
+    from src.domains.mgmt import public as mgmt_public
+
+    def _boom(*a, **k):
+        raise RuntimeError("audit db down")
+
+    monkeypatch.setattr(mgmt_public, "log_audit", _boom)
+    logged = []
+    monkeypatch.setattr(bg.log, "warning", lambda message: logged.append(message))
+
+    lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
+
+    assert lease["ok"] is True and lease.get("degraded") is True
+    assert any("audit write failed" in m for m in logged)
+    assert any("degraded push allowed (audit)" in m for m in logged)
 
 
 def test_hook_top_level_cannot_verify_blocked_without_anchor(monkeypatch, capsys):

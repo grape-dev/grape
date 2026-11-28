@@ -207,6 +207,9 @@ REASON_CODE_INFRA_PORT_UNBOUND = "guard_port_unbound"
 REASON_CODE_INFRA_DEPENDENCY = "guard_dependency_unavailable"
 REASON_CODE_LEASE_REJECTED = "guard_lease_rejected"
 REASON_CODE_DEGRADED_ALLOWED = "guard_degraded_allowed"
+REASON_CODE_PR_MERGED = "guard_pr_merged"
+REASON_CODE_PR_CLOSED = "guard_pr_closed"
+REASON_CODE_REMOTE_DRIFT = "guard_remote_drift"
 FAULT_CLASS_INFRA = "infra_dependency"
 FAULT_CLASS_VALIDATION = "validation_failure"
 BRANCH_GUARD_DEGRADED_AUDIT_EVENT = "branch_guard_degraded_push"
@@ -217,32 +220,64 @@ def _dependency_reason_code(port_name: str) -> str:
     return REASON_CODE_INFRA_PORT_UNBOUND if port_name else REASON_CODE_INFRA_DEPENDENCY
 
 
-def _degraded_allow_safety(repo_key: str, head_branch: str) -> tuple[bool, str]:
-    """受控降级安全前提：分支名必须与分支守卫锚点一致（Issue #4963 T4）。
+def _degraded_allow_safety(repo_key: str, head_branch: str) -> tuple[bool, str, dict]:
+    """受控降级安全前提：该分支存在守卫锚点（Issue #4963 T4）。
 
-    锚点 = ``branch_guard_state`` 中该 repo 已记录的守卫状态（同名 head_branch +
-    非空 expected/pending sha）。没有锚点说明该分支从未被守卫校验过，宁可继续
-    fail-closed，也不能凭环境变量放过未校验分支。
+    锚点 = ``branch_guard_state`` 中该 repo 已记录的同名 head_branch 状态 + 非空
+    expected/pending sha。``load_lease_state`` 以入参 ``head_branch`` 作 WHERE 查询，
+    返回行的 ``head_branch`` 恒等于入参，因此不存在「锚点分支名不一致」的生产状态；
+    真正的安全门是「该分支曾被守卫记录过非空 anchor sha」。没有锚点说明该分支从未
+    被守卫校验过，宁可继续 fail-closed，也不能凭环境变量放过未校验分支。
 
-    返回 ``(是否满足, 原因)``；原因用于错误/审计字段，便于 Agent 判定为何仍被阻断。
+    返回 ``(是否满足, 原因, 状态行)``；状态行回传给调用方复用，避免重复读库。
     """
     if not repo_key or not head_branch:
-        return False, "missing_target"
+        return False, "missing_target", {}
     state = load_lease_state(repo_key, head_branch)
     if not state:
-        return False, "anchor_missing"
-    anchor_branch = str(state.get("head_branch") or "")
-    if anchor_branch and anchor_branch != head_branch:
-        return False, "branch_anchor_mismatch"
+        return False, "anchor_missing", {}
     anchor_sha = str(state.get("expected_remote_sha")
                      or state.get("pending_expected_sha") or "")
     if not anchor_sha:
-        return False, "anchor_sha_missing"
-    return True, "anchor_match"
+        return False, "anchor_sha_missing", state
+    return True, "anchor_match", state
+
+
+def _degraded_allow_decision(repo_key: str, head_branch: str, port_name: str,
+                             *, stage: str = "acquire") -> dict:
+    """统一裁决 cannot-verify 受控降级：显式开关 + 安全前提 + 审计（Issue #4963）。
+
+    acquire 路径与钩子顶层兜底共用本函数，避免两处各写一份「安全前提判定 + 审计 +
+    文案拼接」；放行时写审计并回带状态行，调用方无需再次读库。
+
+    返回 ``{allowed, safety_reason, message, state, reason_code}``。
+    """
+    reason_code = _dependency_reason_code(port_name)
+    message = _unverified_message(port_name)
+    if not _allow_unverified_push():
+        return {"allowed": False, "safety_reason": "allow_env_unset",
+                "message": message, "state": {}, "reason_code": reason_code}
+    if not head_branch:
+        return {"allowed": False, "safety_reason": "branch_unknown",
+                "message": message, "state": {}, "reason_code": reason_code}
+    safe, safety_reason, state = _degraded_allow_safety(repo_key, head_branch)
+    if not safe:
+        message += (f"（已设置 {UNVERIFIED_ALLOW_ENV}=1，但安全前提未满足："
+                    f"{safety_reason}；该分支无守卫锚点或 anchor sha 为空，继续阻断）")
+        return {"allowed": False, "safety_reason": safety_reason,
+                "message": message, "state": state, "reason_code": reason_code}
+    _audit_degraded_allow(repo_key, head_branch, port_name, reason_code, stage=stage)
+    allowed_msg = (f"[{REASON_CODE_DEGRADED_ALLOWED}] 分支守卫无法完成校验"
+                   f"（kernel port {port_name or '?'} 未绑定），已按 "
+                   f"{UNVERIFIED_ALLOW_ENV}=1 且安全前提（{safety_reason}）"
+                   f"显式放行（受控降级）；分支互斥/漂移校验失效，"
+                   f"放行已写审计（stage={stage}）。{UNVERIFIED_REPAIR_HINT}")
+    return {"allowed": True, "safety_reason": safety_reason,
+            "message": allowed_msg, "state": state, "reason_code": reason_code}
 
 
 def _audit_degraded_allow(repo_key: str, head_branch: str, port_name: str,
-                          reason_code: str) -> None:
+                          reason_code: str, *, stage: str = "acquire") -> None:
     """受控降级放行审计：哈希链审计 + 任务日志双通道，失败不阻断 push。
 
     pre-push 钩子是独立进程，mgmt 审计导入/写入可能不可用；此时至少落一条结构化
@@ -256,6 +291,7 @@ def _audit_degraded_allow(repo_key: str, head_branch: str, port_name: str,
         "reason_code": reason_code,
         "fault_class": FAULT_CLASS_INFRA,
         "safety_precondition": "anchor_match",
+        "stage": stage,
         "allow_env": UNVERIFIED_ALLOW_ENV,
     }
     try:
@@ -484,39 +520,33 @@ def _unverified_lease(repo_key: str, head_branch: str, key: str,
     并通过 ``_audit_degraded_allow`` 留审计；任一不满足都 fail-closed。
     """
     reason_code = _dependency_reason_code(port_name)
-    message = _unverified_message(port_name)
-    if _allow_unverified_push():
-        safe, safety_reason = _degraded_allow_safety(repo_key, head_branch)
-        if safe:
-            state = load_lease_state(repo_key, head_branch)
-            _audit_degraded_allow(repo_key, head_branch, port_name, reason_code)
-            allowed_msg = (f"[{REASON_CODE_DEGRADED_ALLOWED}] 分支守卫无法完成校验"
-                           f"（kernel port {port_name or '?'} 未绑定），已按 "
-                           f"{UNVERIFIED_ALLOW_ENV}=1 且安全前提（{safety_reason}）"
-                           f"显式放行（受控降级）；分支互斥/漂移校验失效，"
-                           f"放行已写审计。{UNVERIFIED_REPAIR_HINT}")
-            sys.stderr.write(f"\n[branch-guard] WARNING {allowed_msg}\n")
-            try:
-                log.warning(f"branch guard unverified push allowed by "
-                            f"{UNVERIFIED_ALLOW_ENV}: port={port_name or '-'} "
-                            f"safety={safety_reason} {repo_key}:{head_branch}")
-            except Exception:
-                _safe_debug("branch guard unverified allow log write failed")
-            return {"ok": True, "degraded": True,
-                    "reason": "guard_unverified_allowed",
-                    "code": ERR_CODE_DEPENDENCY_NOT_ASSEMBLED,
-                    "reason_code": REASON_CODE_DEGRADED_ALLOWED,
-                    "fault_class": FAULT_CLASS_INFRA,
-                    "safety_precondition": safety_reason,
-                    "lock_key": key, "holder": None, "port": port_name,
-                    "message": allowed_msg,
-                    "expected_remote_sha": state.get("expected_remote_sha", "")}
-        message += (f"（已设置 {UNVERIFIED_ALLOW_ENV}=1，但安全前提未满足："
-                    f"{safety_reason}；该分支无守卫锚点或锚点不匹配，继续阻断）")
+    decision = _degraded_allow_decision(repo_key, head_branch, port_name,
+                                        stage="acquire")
+    if decision["allowed"]:
+        safety_reason = decision["safety_reason"]
+        allowed_msg = decision["message"]
+        sys.stderr.write(f"\n[branch-guard] WARNING {allowed_msg}\n")
+        try:
+            log.warning(f"branch guard unverified push allowed by "
+                        f"{UNVERIFIED_ALLOW_ENV}: port={port_name or '-'} "
+                        f"safety={safety_reason} {repo_key}:{head_branch}")
+        except Exception:
+            _safe_debug("branch guard unverified allow log write failed")
+        state = decision["state"]
+        return {"ok": True, "degraded": True,
+                "reason": "guard_unverified_allowed",
+                "code": ERR_CODE_DEPENDENCY_NOT_ASSEMBLED,
+                "reason_code": REASON_CODE_DEGRADED_ALLOWED,
+                "fault_class": FAULT_CLASS_INFRA,
+                "safety_precondition": safety_reason,
+                "lock_key": key, "holder": None, "port": port_name,
+                "message": allowed_msg,
+                "expected_remote_sha": state.get("expected_remote_sha", "")}
     return {"ok": False, "reason": "guard_unverified",
             "code": ERR_CODE_DEPENDENCY_NOT_ASSEMBLED,
             "reason_code": reason_code, "fault_class": FAULT_CLASS_INFRA,
-            "lock_key": key, "holder": None, "port": port_name, "message": message}
+            "lock_key": key, "holder": None, "port": port_name,
+            "message": decision["message"]}
 
 
 def load_lease_state(repo_key: str, head_branch: str) -> dict:
@@ -940,12 +970,16 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
                f"请从 {base_branch or '目标基线'} 新建分支并开新 PR")
         return {"allowed": False, "code": ERR_CODE_VERIFICATION_FAILED,
                 "reason": "pr_merged", "message": msg,
+                "reason_code": REASON_CODE_PR_MERGED,
+                "fault_class": FAULT_CLASS_VALIDATION,
                 "pr_number": pr_number, "base_branch": base_branch}
     if state == "closed":
         msg = (f"PR #{pr_number or '?'} 已关闭，继续向 {head_branch} push 不会进入基线；"
                f"请从 {base_branch or '目标基线'} 新建分支并开新 PR")
         return {"allowed": False, "code": ERR_CODE_VERIFICATION_FAILED,
                 "reason": "pr_closed", "message": msg,
+                "reason_code": REASON_CODE_PR_CLOSED,
+                "fault_class": FAULT_CLASS_VALIDATION,
                 "pr_number": pr_number, "base_branch": base_branch}
     state_row = {}
     expected = expected_remote_sha
@@ -979,6 +1013,8 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
         msg += "（无法确认 fast-forward：本地缺少远端对象或 git 查询失败，按漂移阻断）"
     return {"allowed": False, "code": ERR_CODE_VERIFICATION_FAILED,
             "reason": "remote_drift", "message": msg,
+            "reason_code": REASON_CODE_REMOTE_DRIFT,
+            "fault_class": FAULT_CLASS_VALIDATION,
             "expected_remote_sha": expected, "remote_sha": remote_sha,
             "ancestor_basis": basis, "drift_relation": relation,
             "expected_updated_at": state_row.get("updated_at", ""),
@@ -1912,20 +1948,15 @@ def hook_main(argv: list | None = None) -> int:
             if port_name:
                 # Issue #4963：显式开关 + 安全前提（分支名与守卫锚点一致）→ 受控降级并审计。
                 branch = _current_guard_branch
-                reason_code = _dependency_reason_code(port_name)
-                if _allow_unverified_push() and branch:
-                    safe, safety_reason = _degraded_allow_safety(repo_key, branch)
-                else:
-                    safe, safety_reason = False, ("branch_unknown" if not branch
-                                                   else "allow_env_unset")
-                if safe:
-                    _audit_degraded_allow(repo_key, branch, port_name, reason_code)
+                decision = _degraded_allow_decision(repo_key, branch, port_name,
+                                                    stage="hook_fallback")
+                if decision["allowed"]:
                     _fail_open(
                         f"branch guard cannot verify: kernel port {port_name} not bound",
                         f"[{REASON_CODE_DEGRADED_ALLOWED}] 分支守卫无法校验（kernel port {port_name!r} "
                         f"未绑定），已按 {UNVERIFIED_ALLOW_ENV}=1 且安全前提"
-                        f"（{safety_reason}）显式放行（受控降级）；分支租约/漂移校验失效，"
-                        f"放行已写审计。{UNVERIFIED_REPAIR_HINT}")
+                        f"（{decision['safety_reason']}）显式放行（受控降级）；分支租约/漂移校验失效，"
+                        f"放行已写审计（stage=hook_fallback）。{UNVERIFIED_REPAIR_HINT}")
                     rc = 0
                 else:
                     # Issue #5986/#6075：进程内装配重试 + 只读降级校验兜底。
@@ -1940,13 +1971,16 @@ def hook_main(argv: list | None = None) -> int:
                             _degraded_allowed_message(port_name))
                         rc = 0
                     else:
+                        branch_txt = (f"（当前被推分支 {branch}，安全前提："
+                                      f"{decision['safety_reason']}）" if branch else "")
+                        block_msg = decision["message"] + branch_txt
+                        if why:
+                            block_msg += f"（只读降级校验未通过：{why}）"
                         _block(
                             f"branch guard blocked push (dependency not assembled) "
                             f"{repo_key}: kernel port {port_name} not bound: {why} "
-                            f"safety={safety_reason}",
-                            _unverified_message(port_name, why) + (
-                                f"（当前被推分支 {branch or '未知'}，安全前提：{safety_reason}）"
-                                if branch else ""),
+                            f"safety={decision['safety_reason']}",
+                            block_msg,
                             code=ERR_CODE_DEPENDENCY_NOT_ASSEMBLED)
                         rc = 1
             else:

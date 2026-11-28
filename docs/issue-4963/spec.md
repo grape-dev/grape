@@ -22,20 +22,29 @@
 | 异常类别 | 示例 | 原因码 | 策略 |
 |---------|------|--------|------|
 | 基础设施依赖故障 | kernel port `pipeline` 未绑定 | `guard_port_unbound` / `guard_dependency_unavailable` | 默认 fail-closed；显式开关 + 锚点一致时受控降级并审计 |
-| 真实校验失败 | 租约被其它任务持有、PR merged/closed、远端漂移 | `guard_lease_rejected` 等既有 reason | fail-closed，语义不变 |
+| 真实校验失败 | 租约被其它任务持有、PR merged/closed、远端漂移 | `guard_lease_rejected` / `guard_pr_merged` / `guard_pr_closed` / `guard_remote_drift` | fail-closed，语义不变；返回体带 `fault_class=validation_failure` |
 
-## 安全前提（锚点一致）
+## 安全前提（锚点存在）
 
 锚点 = `branch_guard_state` 中该 repo 已记录的同名 head_branch 状态（含非空 expected/pending sha）。
-无锚点或分支名/锚点不匹配时，即使设置 `BRANCH_GUARD_ALLOW_UNVERIFIED=1` 也继续阻断，
-并在阻断文案中写明未满足的安全前提原因。
+`load_lease_state` 以入参 `head_branch` 作 WHERE 查询，返回行的 `head_branch` 恒等于入参，
+因此生产上不存在「锚点分支名不一致」；真正的安全门是「该分支存在非空 anchor sha」。
+无锚点（无同名状态行）或 anchor sha 为空时，即使设置 `BRANCH_GUARD_ALLOW_UNVERIFIED=1`
+也继续阻断，并在阻断文案中写明未满足的安全前提原因。
+
+## 审计阶段标注
+
+受控降级审计事件 `branch_guard_degraded_push` 的 `detail.stage` 标注放行发生阶段
+（`acquire` = 获取租约时，`hook_fallback` = 钩子顶层兜底）。审计只表示「该阶段已受控降级
+放行」，后续若被真实 PR 状态/远端漂移阻断，以最终阻断结果为准。
 
 ## 验收标准
 
 - [ ] 端口未绑定时返回 `reason_code` 且 `fault_class=infra_dependency`，与 `branch_locked`（`validation_failure`）可区分。
 - [ ] 错误信息含原因码、恢复指引（重装/升级 worker）与安全前提说明。
-- [ ] 受控降级仅在锚点一致时生效，并写审计（哈希链审计 + 结构化日志兜底）。
-- [ ] 新增测试覆盖端口未绑定、真实冲突分类、无锚点/锚点不匹配阻断、锚点一致放行与审计。
+- [ ] 受控降级仅在锚点存在（同名状态行 + 非空 anchor sha）时生效，并写审计（哈希链审计 + 结构化日志兜底），`detail.stage` 标注放行阶段。
+- [ ] PR merged/closed、远端漂移返回体同样带 `reason_code` + `fault_class=validation_failure`。
+- [ ] 新增测试覆盖端口未绑定、真实冲突分类、无锚点/空 anchor sha 阻断、锚点一致放行与真实审计写入/异常兜底。
 - [ ] 既有 branch-guard / repogit / 工作区顺序测试通过。
 
 ## Out of Scope
