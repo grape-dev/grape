@@ -19,6 +19,27 @@ from src.api.contract_versioning import CONTRACT_VERSION
 
 _PROCESS_STARTED_AT = datetime.now(timezone.utc).isoformat()
 
+# Issue #887 聚合项在 readiness 的调用点短 TTL 缓存：这条 COUNT 要扫 agent_tasks.result_text
+# （大文本列），是健康轮询里最贵的一条。readyz 自带 3s 整响应缓存，但探针持续轮询时
+# 仍会周期性重算；这里把「近 N 天」这种粗粒度口径按 60s 窗口复用。
+# 注意：只缓调用点，不动 engine.aggregate_skill_consistency 本身——功能级/门禁调用
+# 必须拿到最新计数（tests/insight/test_health_skill_consistency_cache.py 锁定该口径）。
+_SKILL_CONSISTENCY_CACHE: dict = {}
+_SKILL_CONSISTENCY_TTL = float(os.environ.get("GRAPE_SKILL_CONSISTENCY_TTL", "60") or 60)
+
+
+def _skill_consistency_agg_cached(days: int = 7) -> dict:
+    """近 N 天 skill 一致性拒绝数（进程内 TTL 缓存；查询失败/未决结果不缓存）。"""
+    _ck = int(days)
+    _hit = _SKILL_CONSISTENCY_CACHE.get(_ck)
+    if _SKILL_CONSISTENCY_TTL > 0 and _hit and _hit[0] > time.time():
+        return _hit[1]
+    from src.domains.runtime.engine.health import aggregate_skill_consistency
+    out = aggregate_skill_consistency(days)
+    if _SKILL_CONSISTENCY_TTL > 0 and isinstance(out, dict) and out.get("status") != "unknown":
+        _SKILL_CONSISTENCY_CACHE[_ck] = (time.time() + _SKILL_CONSISTENCY_TTL, out)
+    return out
+
 
 def _is_loopback(request: Request) -> bool:
     """判断请求是否来自内网（127.0.0.1 / ::1）。"""
@@ -130,8 +151,7 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
         # Issue #887：skill 一致性门禁聚合项（近 N 天 [skill_mismatch] 拒绝数，AC4）。
         # 非阻断（warn 不改 readiness 终态，仅标记 degraded 告警）。
         try:
-            from src.domains.runtime.engine.health import aggregate_skill_consistency as _agg_sk
-            _sk_agg = _agg_sk()
+            _sk_agg = _skill_consistency_agg_cached()
             checks["skill_consistency"] = _sk_agg.get("status", "unknown")
             if _sk_agg.get("status") == "warn":
                 checks["skill_consistency"] = f"warn: {_sk_agg.get('detail', '')}"
