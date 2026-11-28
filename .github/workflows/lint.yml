@@ -34,6 +34,7 @@ jobs:
           node tests/js/test_org_dispatch_ui_guards.js
           node tests/js/test_org_repo_branch_picker.js
           node tests/js/test_org_scope_repo_dropdown.js
+          node tests/js/test_issue_4931_default_repo_entry.js
       - name: Vue view ref shadow guard (tests/js)
         # A template `ref="x"` sharing a name with `const x = ref(<non-null>)`
         # makes Vue overwrite the reactive state with the DOM node: lists render

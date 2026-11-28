@@ -1,6 +1,8 @@
 /*
  * Issue #4931 — 非仓库视图入口默认当前仓库
  *
+ * 运行：node tests/js/test_issue_4931_default_repo_entry.js
+ *
  * 现象：新标签页直接打开 /#autopilot（或 #scene-market 等）时，sessionStorage
  * 无 currentRepo，仓库下拉停在占位态；首次点「项目场景/流水线」被 nav() 的仓库
  * 守卫拦下并误报 pick_first，要等 loadRepos() 顺带选中后才正常（往返一次）。
