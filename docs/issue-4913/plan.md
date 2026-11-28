@@ -11,7 +11,8 @@
    集合对任意目标 agent 拒发，写 `issue_closed_terminal` 审计。
 5. `src/domains/runtime/engine/run_identity.py` + 迁移 `202611260018`：run_id
    注册表（`run_id` 主键）原子占位，冲突重试耗尽抛 `RunIdConflictError`。
-6. `src/kernel/time_utils.py`：新增 `utc_now_iso` / `normalize_utc` /
-   `canonical_attachments`；事件写入前规范化附件清单。
+6. `src/kernel/time_utils.py`：新增 `utc_now_iso` / `canonical_attachments`；
+   `utc_now_iso` 接入事件写入；`canonical_attachments` 接入 A2A 指纹语义摘要与
+   事件详情读侧归一化，**不改写 `events.payload` 存量形状**（AC4 降级见 spec）。
 7. 契约 `contracts/a2a_handoff_response.schema.json` 补 `dup_of`/`handoff_seq`/
    `dedup_reason`。

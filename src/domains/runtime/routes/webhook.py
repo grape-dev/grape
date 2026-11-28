@@ -728,7 +728,12 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                     + _a2a_force_resend_hint())
     else:
         _reason = f"duplicate_key:{_seq}"
+        # Issue #4913（SPEC-2）：审计 detail 显式写入 dup_of/dedup_reason/fingerprint，
+        # 让 event_skipped 可按 dup_of 检索并区分「120s 窗口去重」与「稳定指纹合并」。
+        _dedup_reason = str((info or {}).get("dedup_reason") or "window")
         _detail = (f"target={agent_name} scene={scene_id} existing_seq={_seq} "
+                   f"dup_of={_seq} dedup_reason={_dedup_reason} "
+                   f"fingerprint={info.get('fingerprint', '')} "
                    f"existing_status={info.get('status', '')} "
                    f"created_at={info.get('created_at', '')}")
         _resp_detail["status"] = info.get("status", "")

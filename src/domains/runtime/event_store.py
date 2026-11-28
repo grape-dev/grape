@@ -8,7 +8,7 @@ db, db_lock = db_pair("runtime")
 from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
 from src.kernel.config import log
 from src.kernel.issue_ident import is_actionable_issue_number, normalize_issue_ident  # Issue #3055
-from src.kernel.time_utils import normalize_event_time, canonical_attachments, utc_now_iso
+from src.kernel.time_utils import normalize_event_time, utc_now_iso
 from src.kernel.event_payload_view import payload_view_from_json
 from src.kernel.a2a_context import a2a_event_context_key
 from src.kernel.context_digest import build_digest, render_compact
@@ -247,11 +247,6 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     # Issue #1497：终态 INSERT 同事务写 completed_at（已有非空值由调用方显式传入保留）
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
         completed_at = utc_now_iso()
-    # Issue #4913：附件清单口径统一——事件写入前规范化（事件/任务/评论共用
-    # canonical_attachments），保证三处同一事件看到同一份去重排序清单。
-    if isinstance(payload, dict) and "attachments" in payload:
-        payload = dict(payload)
-        payload["attachments"] = canonical_attachments(payload.get("attachments"))
     with db_lock:
         c = db.cursor()
         try:

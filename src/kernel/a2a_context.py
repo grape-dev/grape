@@ -74,7 +74,13 @@ def _normalize_fingerprint_value(value: Any, depth: int = 0) -> Any:
             key_s = str(key)
             if key_s in _NON_SEMANTIC_FINGERPRINT_KEYS:
                 continue
-            norm = _normalize_fingerprint_value(value[key], depth + 1)
+            # Issue #4913：附件清单先走 canonical_attachments（排序+去重+统一键），
+            # 同一组附件因来源顺序不同不应产生不同指纹。
+            if key_s == "attachments" and isinstance(value[key], (list, tuple)):
+                from src.kernel.time_utils import canonical_attachments
+                norm = canonical_attachments(value[key])
+            else:
+                norm = _normalize_fingerprint_value(value[key], depth + 1)
             if norm is None or norm == "" or norm == [] or norm == {}:
                 continue
             out[key_s] = norm

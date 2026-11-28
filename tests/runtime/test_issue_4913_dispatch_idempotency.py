@@ -59,6 +59,12 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
         assert data["handoff_seq"] == first_seq, data
         assert data["dedup_reason"] == "fingerprint", data
         assert len(self._events_for("coding")) == 1, "同一 payload 跨窗也只允许一个事件"
+        # Issue #4913（SPEC-2）：审计 detail 必须可按 dup_of 检索并区分指纹合并。
+        skips = self._skips_for()
+        detail = [d for r, d in skips if r == f"duplicate_key:{first_seq}"][-1]
+        assert f"dup_of={first_seq}" in detail, detail
+        assert "dedup_reason=fingerprint" in detail, detail
+        assert "fingerprint=fp:" in detail, detail
 
     def test_different_payload_is_not_fingerprint_merged(self):
         client = self._setup()
@@ -144,15 +150,9 @@ class TestRunIdAllocation4913:
 
 
 class TestUtcAndAttachmentManifest4913:
-    def test_normalize_utc_outputs_utc_iso(self):
-        from datetime import datetime, timedelta, timezone
-        from src.kernel.time_utils import normalize_utc
-        cst = timezone(timedelta(hours=8))
-        assert normalize_utc(datetime(2026, 1, 1, 8, 0, tzinfo=cst)).startswith(
-            "2026-01-01T00:00:00")
-        assert "Z" not in normalize_utc(datetime(2026, 1, 1, tzinfo=timezone.utc)).replace(
-            "00:00:00", "")
-        assert normalize_utc("2026-01-01T00:00:00+00:00").endswith("+00:00")
+    def test_utc_now_iso_has_utc_offset(self):
+        from src.kernel.time_utils import utc_now_iso
+        assert utc_now_iso().endswith("+00:00")
 
     def test_canonical_attachments_sorted_and_deduped(self):
         from src.kernel.time_utils import canonical_attachments
@@ -161,3 +161,36 @@ class TestUtcAndAttachmentManifest4913:
             {"href": "https://x/b.png", "filename": "b"}])
         assert [x["url"] for x in a] == ["https://x/a.png", "https://x/b.png"]
         assert canonical_attachments(None) == []
+
+    def test_fingerprint_canonicalizes_attachment_order(self):
+        from src.api.a2a_context import a2a_fingerprint
+        base = {"repository": "owner/repo", "issue_number": 5, "agent": "coding"}
+        a = [{"url": "https://x/a.png", "name": "a"},
+             {"url": "https://x/b.png", "name": "b"}]
+        assert a2a_fingerprint(**base, payload={"attachments": a}) == \
+            a2a_fingerprint(**base, payload={"attachments": list(reversed(a))})
+
+    def test_event_payload_attachments_kept_raw_in_storage_and_normalized_on_read(self):
+        import json
+        from unittest.mock import patch
+        from src.api.event_store import append_event
+        from src.kernel.session_manager import db, db_lock
+        from src.domains.runtime.routes.events import get_event_detail
+        raw_attachments = ["https://x/b.png",
+                           {"url": "https://x/a.png", "name": "a"}]
+        seq = append_event(
+            repo_key="gitcode:owner/repo4913", event_type="a2a_event",
+            title="attachments shape", issue_id="#5", source="a2a",
+            agent_type="coding", summary="attachments shape",
+            payload={"attachments": list(raw_attachments)}, status="completed")
+        with db_lock:
+            c = db.cursor()
+            stored = c.execute("SELECT payload FROM events WHERE seq=?",
+                               (seq,)).fetchone()[0]
+        assert json.loads(stored)["attachments"] == raw_attachments, \
+            "存储层必须保持存量形状，不在写入时改写为字典"
+        with patch("src.api.deps.check_repo_access", return_value=None):
+            detail = get_event_detail(seq, user={"id": "test"})
+        atts = detail["payload"]["attachments"]
+        assert [a["url"] for a in atts] == ["https://x/a.png", "https://x/b.png"]
+        assert all(isinstance(a, dict) for a in atts)
