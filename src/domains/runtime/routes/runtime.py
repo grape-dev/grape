@@ -2752,6 +2752,25 @@ def runtime_task_start(task_id: str, credential_id: int = Depends(_require_crede
     t = service.get_task(task_id)
     if not t:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
+    # [ghost-running] Receipt state-machine guard:
+    # 1) a terminal task must never be flipped back to running by a late receipt;
+    # 2) the task must still be bound to an engine owned by this credential
+    #    (a requeued task has runtime_id=0, so a stale receipt is rejected instead
+    #    of leaving a running row with no engine and no started_at);
+    # 3) running with started_at set -> idempotent return for worker retries.
+    _st = str(t.get("status") or "").strip().lower()
+    if _st in ("completed", "failed", "cancelled", "timeout_failed"):
+        raise HTTPException(status_code=409,
+                            detail={"code": 409, "message": f"task already {_st}"})
+    _owned, _why = service.task_owned_by_credential(task_id, credential_id)
+    if not _owned:
+        log.warning(f"task_start rejected: task={task_id} status={_st} "
+                    f"credential_id={credential_id} reason={_why}")
+        raise HTTPException(status_code=409,
+                            detail={"code": 409,
+                                    "message": f"task not claimable by this engine ({_why})"})
+    if _st == "running" and str(t.get("started_at") or "").strip():
+        return {"status": "running"}
     service.update_task_status(task_id, "running")
     return {"status": "running"}
 
@@ -2771,12 +2790,21 @@ def runtime_task_messages(task_id: str, body: MessagesBody, credential_id: int =
         raise HTTPException(status_code=410, detail={"code": 410, "message": f"task already {task.get('status')}"})
     # 自动修复：worker 上报了消息说明已在执行，但 task_start 可能调用失败
     # 导致 status 仍为 queued/dispatched → 自动更新为 running
+    # [ghost-running] 同一处必须带归属校验：重派已复位 runtime_id=0 的任务，
+    # 迟到的 messages 回执不得把 queued 刷成 running（会留下无引擎/无 started_at
+    # 的幽灵行）；拒绝时只记一条 WARNING，消息照常落库。
     if task and task.get("status") in ("queued", "dispatched"):
-        try:
-            service.update_task_status(task_id, "running")
-            log.info(f"auto-fix: task {task_id} status {task.get('status')} -> running (messages reported)")
-        except Exception as e:
-            log.warning(f"auto-fix: failed to update task {task_id} to running: {e}")
+        _msg_owned, _msg_why = service.task_owned_by_credential(task_id, credential_id)
+        if _msg_owned:
+            try:
+                service.update_task_status(task_id, "running")
+                log.info(f"auto-fix: task {task_id} status {task.get('status')} -> running (messages reported)")
+            except Exception as e:
+                log.warning(f"auto-fix: failed to update task {task_id} to running: {e}")
+        else:
+            log.warning(f"auto-fix skipped: task={task_id} status={task.get('status')} "
+                        f"credential_id={credential_id} reason={_msg_why} "
+                        f"(stale worker receipt on reassigned task)")
     # Issue #975（QA 复审 Spec #1）：批次回执带 seq 范围——只对 dict 消息预留/计数
     # （service.report_messages 跳过非 dict，不消耗 seq，计入即假回执）；同步兜底路径
     # 直接采用实际落库回执，异步路径返回预约范围（实际范围以服务端落库日志为准）
@@ -2859,6 +2887,21 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
         if _guard == "stale":
             raise HTTPException(status_code=409, detail={"code": 409,
                                                          "message": "stale report (run_token mismatch), task likely requeued or rerun"})
+    else:
+        # [ghost-running] 不带 run_token 的回执（旧 worker）也可以把「另一台引擎正在执行」
+        # 的任务判死：worker 把 task_start 的 409 当网络失败，3 次重试后调 fail 且不带
+        # run_token，空 token 又跳过上面的 stale 校验 → 迟到回执方打穿新执行。
+        # 这里补一道归属门：仅当任务仍归属调用方凭据下的引擎才接受「空 token 的 fail」。
+        # 旧 worker 收到 409 只会重试几次后放弃，任务行不受影响（对比：误判死不可逆）。
+        if str(task.get("status") or "").strip().lower() == "running":
+            _fail_owned, _fail_why = service.task_owned_by_credential(task_id, credential_id)
+            if not _fail_owned:
+                log.warning(f"fail rejected: task={task_id} running on another engine "
+                            f"credential_id={credential_id} reason={_fail_why}")
+                raise HTTPException(status_code=409,
+                                    detail={"code": "task_superseded",
+                                            "message": f"fail rejected for a task running on "
+                                                       f"another engine ({_fail_why})"})
     # 透传 worker 上报的真实 exit_code（旧硬编码 1 → 死 session 检测的"连续3次负数"
     # 永不触发，坏指针清不掉）；旧 worker 不传则默认 -1，与 fail_task 签名一致。
     service.fail_task(task_id, body.error or body.failure_reason or "unknown error", exit_code=body.exit_code)
