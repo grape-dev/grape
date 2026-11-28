@@ -2941,12 +2941,15 @@ def _sweep_pending_self_report_timeouts() -> int:
                 if evt_seq:
                     try:
                         from src.domains.runtime.agents.failure_info import build_failure_info
+                        from src.domains.runtime.engine.finish_reason import (
+                            FINISH_TIMEOUT,
+                        )
                         _fi = build_failure_info(
                             error_type="TimeoutError", phase="timeout",
                             message=_why, exit_code=-1)
                         # Issue #4902：超时截断必须显式落终态语义，不得靠
                         # exit_code/-1 之外的字段缺失让读取侧误判为 completed。
-                        _fi.update({"finish_reason": "timeout", "terminal": True,
+                        _fi.update({"finish_reason": FINISH_TIMEOUT, "terminal": True,
                                     "stalled": False})
                         update_event_complete(
                             evt_seq, "failed", exit_code=-1,
@@ -3340,6 +3343,54 @@ def _task_no_progress_gate(task_id) -> bool:
     return _no_progress_termination_enabled(task)
 
 
+def _timestamp_epoch(value):
+    """库内时间串 → epoch 秒（health.parse_dt 双后端口径），失败返回 None。"""
+    if not value:
+        return None
+    try:
+        from src.domains.runtime.engine.health import parse_dt
+        _ts = parse_dt(value)
+        if _ts is None:
+            return None
+        if isinstance(_ts, (int, float)):
+            return float(_ts)
+        if getattr(_ts, "tzinfo", None) is None:
+            _ts = _ts.replace(tzinfo=timezone.utc)
+        return _ts.timestamp()
+    except Exception:
+        return None
+
+
+def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, window):
+    """读取任务最近心跳/进展并调用 ``liveness.stall_verdict``（双判据单一来源）。
+
+    Issue #4902 复审：双判据不能只停在定义/单测——生产 no-progress sweeper 每轮
+    用同一份判定，心跳缺失（runtime.last_seen_at 超窗）或无进展（task_messages
+    超窗）任一命中即视为 stalled，驱动回炉/收口。
+    """
+    from src.domains.runtime.engine import liveness
+    from src.domains.runtime.engine.task_activity import last_activity_epoch
+
+    last_progress = last_activity_epoch(cursor, task_id)
+    last_heartbeat = None
+    if runtime_id:
+        try:
+            row = cursor.execute(
+                "SELECT last_seen_at FROM agent_runtimes WHERE id=?",
+                (runtime_id,)).fetchone()
+            if row and row[0]:
+                last_heartbeat = _timestamp_epoch(row[0])
+        except Exception as _e:
+            log.debug(f"no_progress: heartbeat read failed task={task_id}: {_e}")
+    return liveness.stall_verdict(
+        now_epoch=now_epoch,
+        last_heartbeat_epoch=last_heartbeat,
+        last_progress_epoch=last_progress,
+        heartbeat_window=window,
+        progress_window=window,
+    )
+
+
 def _sweep_no_progress_tasks(now_epoch=None) -> int:
     """Issue #2793：running 无新日志/无进展超时自愈巡检。
 
@@ -3428,9 +3479,11 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 if not no_activity and repeat_steps > 0:
                     repeated = repeated_tool_steps(
                         _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
+                # Issue #4902：心跳缺失 OR 无进展双判据（与既有活跃度/指纹判据并列）。
+                _stall = _task_stall_verdict(_cursor, tid, _rt_id, now, threshold)
         except Exception:
             continue
-        if not no_activity and repeated is None:
+        if not no_activity and repeated is None and not _stall.get("stalled"):
             continue
         errs = parse_task_errors(errors)
         if not enabled:
@@ -3480,7 +3533,9 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 "requeues": len(prior),
                 "limit": limit,
                 "started_at_missing": _started_missing,
-                "note": "no-progress requeue limit reached; "
+                "stall_reason": _stall.get("stall_reason", ""),
+                "heartbeat_age": _stall.get("heartbeat_age"),
+                "progress_age": _stall.get("progress_age"),                "note": "no-progress requeue limit reached; "
                         "task finalized as failed(reason=no_progress)",
             }
             if repeated:
@@ -3512,7 +3567,9 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             "attempt": len(prior) + 1,
             "limit": limit,
             "started_at_missing": _started_missing,
-            "superseded_started_at": started_at,
+            "stall_reason": _stall.get("stall_reason", ""),
+            "heartbeat_age": _stall.get("heartbeat_age"),
+            "progress_age": _stall.get("progress_age"),            "superseded_started_at": started_at,
             "note": "running task showed no progress within threshold; old execution "
                     "superseded (started_at reset) and requeued once",
         }

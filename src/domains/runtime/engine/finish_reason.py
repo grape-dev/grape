@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 FINISH_COMPLETED = "completed"
 FINISH_TIMEOUT = "timeout"
@@ -76,7 +77,6 @@ _STALL_HINTS = (
     "repeated_step",
     "repeated step",
     "stalled",
-    "stall",
     "agent 静默",
     "无进展",
     "假死",
@@ -113,9 +113,40 @@ def _text_of(value) -> str:
     return str(value)
 
 
+_ASCII_HINT_RES: dict[str, re.Pattern] = {}
+
+
+def _ascii_hint_re(hint: str) -> re.Pattern:
+    """ASCII 提示词按词边界匹配；缓存避免每次推导重编译。"""
+    pat = _ASCII_HINT_RES.get(hint)
+    if pat is None:
+        # 用「非字母数字」而非 \b 作边界：错误码形如 NO_PROGRESS_FAILED /
+        # TIMEOUT_FAILED，下划线属于 \w 会让 \b 失配。
+        pat = re.compile(r"(?<![a-z0-9])" + re.escape(hint) + r"(?![a-z0-9])")
+        _ASCII_HINT_RES[hint] = pat
+    return pat
+
+
 def _has_any(text: str, hints) -> bool:
+    """提示词匹配：ASCII 用词边界（避免 install 命中 stall），中文按子串。
+
+    Issue #4902 复审：历史裸子串匹配会把 ``npm install`` / ``timeout config``
+    这类正常文本误判为 stall/timeout，必须按词边界收敛。
+    """
     low = (text or "").lower()
-    return any(h in low for h in hints)
+    for h in hints:
+        if h.isascii():
+            if _ascii_hint_re(h).search(low):
+                return True
+        elif h in low:
+            return True
+    return False
+
+
+def _signal_text(failure_info=None, errors=None, result="") -> str:
+    """把 failure_info/errors/result 摊平成可检索文本（推导与 stalled 共用）。"""
+    return " ".join(p for p in (_text_of(failure_info), _text_of(errors),
+                                str(result or "")) if p)
 
 
 def normalize_finish_reason(value) -> str:
@@ -147,11 +178,22 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
         return explicit
 
     st = _normalize_status(status) or _normalize_status(task_status)
-    text = " ".join(p for p in (_text_of(failure_info), _text_of(errors),
-                                str(result or "")) if p)
 
     if st == FINISH_CANCELLED or info.get("phase") == "cancelled":
         return FINISH_CANCELLED
+    # 已声明 completed 的任务只由退出码决定成败：正常结论文本里出现
+    # timeout/stall/permission 字样（如 "npm install completed"）不得抹黑成功。
+    if st == FINISH_COMPLETED:
+        try:
+            code = int(exit_code) if exit_code is not None else None
+        except (TypeError, ValueError):
+            code = None
+        # completed 但非零退出 → 不是成功完成。
+        if code is not None and code != 0:
+            return FINISH_FAILED
+        return FINISH_COMPLETED
+
+    text = _signal_text(failure_info, errors, result)
     if _has_any(text, _PERMISSION_HINTS):
         return FINISH_BLOCKED_PERMISSION
     if st == "timeout_failed" or info.get("phase") == "timeout":
@@ -162,29 +204,19 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
         return FINISH_STALLED
     if _has_any(text, _STALL_HINTS):
         return FINISH_STALLED
-    if st == FINISH_COMPLETED:
-        try:
-            code = int(exit_code) if exit_code is not None else None
-        except (TypeError, ValueError):
-            code = None
-        # completed 但非零退出 → 不是成功完成。
-        if code is not None and code != 0:
-            return FINISH_FAILED
-        return FINISH_COMPLETED
     if st in ("failed", "timeout_failed"):
         return FINISH_FAILED
     return ""
 
 
-def derive_stalled(*, finish_reason="", status="", errors=None, result="",
+def derive_stalled(*, finish_reason="", errors=None, result="",
                    failure_info=None, stalled=None) -> bool:
     """是否落 stalled 标记（显式值优先，其次 finish_reason/信号文本）。"""
     if stalled is not None:
         return bool(stalled)
     if finish_reason == FINISH_STALLED:
         return True
-    text = " ".join(p for p in (_text_of(failure_info), _text_of(errors),
-                                str(result or "")) if p)
+    text = _signal_text(failure_info, errors, result)
     if _has_any(text, _STALL_FLAG_HINTS):
         return True
     return False
@@ -200,7 +232,7 @@ def terminal_fields(*, status="", exit_code=None, errors=None, result="",
         "finish_reason": reason,
         "terminal": is_terminal_status(status) or is_terminal_status(task_status),
         "stalled": derive_stalled(
-            finish_reason=reason, status=status, errors=errors, result=result,
+            finish_reason=reason, errors=errors, result=result,
             failure_info=failure_info, stalled=stalled),
     }
 

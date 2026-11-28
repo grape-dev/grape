@@ -257,6 +257,8 @@ def _repo_branch_names(repo_key: str) -> list[str]:
         branches = VcsApiClient(provider, token, owner, name).list_branches(
             max_pages=_BRANCH_LIST_MAX_PAGES, with_truncation=True)
     except Exception as exc:  # noqa: BLE001 - 统一转可读 502
+        # 基线该 except 分支引用 log 但模块未导入（潜在 NameError），此处补局部
+        # 导入；与本 PR 的终态语义无关，仅为修复既有隐患。
         from src.kernel.config import log
 
         log.warning(f"org_repos: list branches failed repo={repo_key}: {exc}")

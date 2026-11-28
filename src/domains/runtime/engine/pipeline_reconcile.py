@@ -52,6 +52,21 @@ def _lookback_seconds() -> float:
     return max(0.25, hours) * 3600
 
 
+def _is_missing_column_error(exc) -> bool:
+    """异常是否为「列不存在」（SQLite no such column / MySQL 1054 Unknown column）。
+
+    Issue #4902 复审：降级查询只能吞这类兼容错误，连接/语法等真实故障必须冒泡，
+    否则 exit_code 守卫会被静默关闭。
+    """
+    msg = str(exc).lower()
+    if "no such column" in msg or "unknown column" in msg:
+        return True
+    if "column" in msg and ("does not exist" in msg or "not found" in msg):
+        return True
+    code = getattr(exc, "args", [None])[0] if getattr(exc, "args", None) else None
+    return code == 1054
+
+
 def _age_seconds(ts) -> float | None:
     """completed_at → 距今秒数；无法解析返回 None（不猜测、不推进）。"""
     text = str(ts or "").strip()
@@ -80,25 +95,21 @@ def _candidate_tasks(limit: int) -> list[dict]:
 
     with reader("runtime") as c:
         # Issue #4902：补 exit_code——completed 但非零退出不是成功交付，不得据此推进。
+        _base_sql = (
+            "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at"
+            "{_exit}"
+            " FROM agent_tasks "
+            "WHERE status='completed' AND event_seq>0 AND completed_at IS NOT NULL "
+            "AND issue_id LIKE '#%' "
+            "ORDER BY completed_at DESC LIMIT ?")
         try:
-            c.execute(
-                "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at, exit_code "
-                "FROM agent_tasks "
-                "WHERE status='completed' AND event_seq>0 AND completed_at IS NOT NULL "
-                "AND issue_id LIKE '#%' "
-                "ORDER BY completed_at DESC LIMIT ?",
-                (int(limit),),
-            )
-        except Exception:
-            # 精简/旧库缺 exit_code 列时降级原查询（无法判定退出码，保持历史行为）。
-            c.execute(
-                "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at "
-                "FROM agent_tasks "
-                "WHERE status='completed' AND event_seq>0 AND completed_at IS NOT NULL "
-                "AND issue_id LIKE '#%' "
-                "ORDER BY completed_at DESC LIMIT ?",
-                (int(limit),),
-            )
+            c.execute(_base_sql.format(_exit=", exit_code"), (int(limit),))
+        except Exception as _exc:
+            # 仅「列不存在」才降级：其它故障（连接断开/语法错）必须上抛，避免静默
+            # 关闭 exit_code 守卫（Issue #4902 复审）。
+            if not _is_missing_column_error(_exc):
+                raise
+            c.execute(_base_sql.format(_exit=""), (int(limit),))
         cols = [d[0] for d in c.description]
         rows = [dict(zip(cols, r)) for r in c.fetchall()]
     return rows

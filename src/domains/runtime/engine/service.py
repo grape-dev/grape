@@ -4655,9 +4655,14 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         _runtime = str(_meta[1] or "") if _has_runtime else ""
                     from src.domains.runtime.agents.failure_info import (
                         failure_info_for_cascade, failure_info_json)
+                    from src.domains.runtime.engine.finish_reason import (
+                        FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED,
+                        FINISH_STALLED, FINISH_TIMEOUT,
+                    )
+                    _terminal_reasons = (FINISH_TIMEOUT, FINISH_STALLED,
+                                         FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED)
                     _phase_hint = (finish_reason
-                                   if finish_reason in ("timeout", "stalled",
-                                                        "blocked_permission", "cancelled")
+                                   if finish_reason in _terminal_reasons
                                    else failure_phase)
                     _fi = failure_info_for_cascade(
                         task_status=_task_status, result=_result, exit_code=_event_exit,
@@ -5262,9 +5267,14 @@ def update_task_status(task_id, status, **kw):
                     from src.domains.runtime.engine.finish_reason import (
                         terminal_fields,
                     )
+                    # Issue #4902 复审：failure_phase 必须真正参与推导（scheduler
+                    # _finalize_no_progress 传 phase=stalled），否则只是误导参数。
+                    _phase = str(kw.get("failure_phase") or "").strip()
+                    _phase_info = {"phase": _phase} if _phase else None
                     _terms = terminal_fields(
                         status=status, exit_code=kw.get("exit_code"),
                         errors=kw.get("errors"), result=kw.get("result_text"),
+                        failure_info=_phase_info,
                         task_status=status, stalled=kw.get("stalled"))
                     if _cascade_event_terminal(c, _evt_row[0], status,
                                                exit_code=kw.get("exit_code"),

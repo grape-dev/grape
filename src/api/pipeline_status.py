@@ -489,27 +489,53 @@ def _pipeline_segment_seqs(pipeline):
 
 
 _DELIVERY_AGENTS = ("coding", "sre")
-_DELIVERY_HINTS = ("pull/", "pull request", "pr #", "pr#", "merge request",
-                   "分支", "branch", "commit", "sha")
+# 交付证据必须带「可定位的产物值」，不能凭任意 artifacts/actions 或裸词
+# commit/branch/sha 就判已交付（Issue #4902 复审）。
+_DELIVERY_PATTERNS = (
+    re.compile(r"\b(?:pull|merge_requests?)/\d+\b", re.I),
+    re.compile(r"\b(?:pull\s*request|merge\s*request|pr|mr)\s*[#:]?\s*\d+\b", re.I),
+    re.compile(r"\bcommit(?:_sha)?\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
+    re.compile(r"\b(?:sha|revision)\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
+    re.compile(r"\bbranch\s*[:=]\s*[A-Za-z0-9._/-]{2,}", re.I),
+    re.compile(r"\b(?:feat|fix|hotfix|release|chore|docs|dev)/[A-Za-z0-9._/-]+", re.I),
+    re.compile(r"分支\s*[:：]?\s*[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+"),
+)
+
+
+def _delivery_text_of(value) -> str:
+    """交付证据摊平：dict/list/str 均转为可检索文本。"""
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        try:
+            return _json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return " ".join(_delivery_text_of(v) for v in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return " ".join(_delivery_text_of(v) for v in value)
+    return str(value)
 
 
 def _pipeline_has_delivery(pipeline) -> bool:
-    """从段结论/产物推断是否有 PR/分支/commit 交付证据。
+    """从 coding/sre 段的产物与结论推断是否有 PR/分支/commit 交付证据。
 
     PR 事件本身按设计不进入 issue 段（entity_type='pull_request' 被过滤），
     因此以 agent 结构化产物（artifacts/actions）与结论文本为证据来源。
+    证据必须包含可定位的值（PR 编号/链接、commit sha、分支名），
+    裸词或与交付无关的 artifacts 不算（避免抑制真实 no_delivery）。
     """
     for seg in (pipeline.get("segments") or []) if isinstance(pipeline, dict) else []:
         if not isinstance(seg, dict):
             continue
+        if str(seg.get("agent") or "").lower() not in _DELIVERY_AGENTS:
+            continue
         out = seg.get("output") or {}
         if not isinstance(out, dict):
             continue
-        if out.get("artifacts") or out.get("actions"):
-            return True
-        text = " ".join(str(out.get(k) or "") for k in
-                        ("conclusion", "issue_summary", "next_step")).lower()
-        if any(h in text for h in _DELIVERY_HINTS):
+        parts = [_delivery_text_of(out.get(k)) for k in
+                 ("artifacts", "actions", "conclusion", "issue_summary", "next_step")]
+        text = " ".join(p for p in parts if p)
+        if any(pat.search(text) for pat in _DELIVERY_PATTERNS):
             return True
     return False
 
@@ -532,9 +558,9 @@ def attach_completion_mismatch(pipeline, stage, task_status):
         has_delivery=_pipeline_has_delivery(pipeline),
         delivery_stage_present=_pipeline_has_delivery_stage(pipeline),
         suppressed=review in (REVIEW_STATUS_CANCELLED, REVIEW_STATUS_AWAITING_INPUT),
-        # 阶段未推进先由停滞宽限吸收；已完成停滞（stalled）才作为 mismatch 暴露。
-        stage_check=(pipeline.get("stall_state") == STALL_STATE_STALLED
-                     or bool(pipeline.get("stalled"))),
+        # Issue #4902 Spec：completed 且需求仍在途即暴露 stage_not_advanced，
+        # 不得因停滞宽限（stall_state=grace/running）而静默吞掉。
+        stage_check=True,
     )
     pipeline["mismatch"] = bool(verdict["mismatch"])
     pipeline["mismatch_reasons"] = list(verdict["mismatch_reasons"])

@@ -65,8 +65,7 @@ def progress_stall_window_seconds() -> int:
 
 def stall_verdict(*, now_epoch, last_heartbeat_epoch=None, last_progress_epoch=None,
                   heartbeat_window=None, progress_window=None,
-                  status="", task_status="", permission_blocked=False,
-                  terminal=False) -> dict:
+                  permission_blocked=False, terminal=False) -> dict:
     """双判据 stall 判定（纯函数，供 sweeper / 聚合读侧复用）。
 
     判据：

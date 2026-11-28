@@ -93,6 +93,28 @@ def has_recent_activity(cursor, task_id, window_seconds: int,
     return False
 
 
+def last_activity_epoch(cursor, task_id):
+    """该任务最近一条可解析的 task_messages.created_at → epoch 秒；无记录/解析失败 → None。
+
+    与 `has_recent_activity` 同口径（索引列过滤 + Python 侧宽容解析），供
+    `liveness.stall_verdict` 的无进展判据取「最后一次进展时间」。
+    """
+    try:
+        cursor.execute(
+            "SELECT created_at FROM task_messages WHERE task_id=? "
+            "ORDER BY id DESC LIMIT ?",
+            (task_id, _MAX_ROWS_PER_TASK))
+        rows = cursor.fetchall()
+    except Exception:
+        return None
+    latest = None
+    for (created_at,) in rows or []:
+        _e = _epoch_of(created_at)
+        if _e is not None and (latest is None or _e > latest):
+            latest = _e
+    return latest
+
+
 def has_no_recent_activity(cursor, task_id, window_seconds: int,
                            now_epoch: float | None = None) -> bool:
     """Issue #2793：running 任务在 window_seconds 内是否**无**活跃产出（假死判据）。

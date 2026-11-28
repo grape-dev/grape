@@ -52,6 +52,12 @@ class TestDeriveFinishReason:
         errors = [{"error_code": "NO_PROGRESS_FAILED", "reason": "no_activity"}]
         assert fr.derive_finish_reason(status="failed", exit_code=-1, errors=errors) == "stalled"
 
+    def test_error_code_word_with_underscore_is_stalled(self):
+        # 错误码 NO_PROGRESS_FAILED 的下划线不得让词边界失配。
+        assert fr.derive_finish_reason(
+            status="failed", exit_code=-1,
+            errors=[{"error_code": "NO_PROGRESS_FAILED"}]) == "stalled"
+
     def test_cancelled(self):
         assert fr.derive_finish_reason(status="cancelled") == "cancelled"
 
@@ -81,6 +87,36 @@ class TestDeriveFinishReason:
         assert fr.derive_finish_reason(
             status="failed", failure_info={"finish_reason": "blocked_permission"}) == \
             "blocked_permission"
+
+
+class TestCompletedTextIsNotMisclassified:
+    """复审回归：completed 且 exit0 时，正常结论文本不得被失败词污染。"""
+
+    def test_npm_install_completed_stays_completed(self):
+        terms = fr.terminal_fields(
+            status="completed", exit_code=0, result="npm install completed")
+        assert terms == {"finish_reason": "completed", "terminal": True, "stalled": False}
+
+    def test_timeout_config_handled_stays_completed(self):
+        assert fr.derive_finish_reason(
+            status="completed", exit_code=0,
+            result="timeout config handled") == "completed"
+
+    def test_permission_fallback_text_stays_completed(self):
+        assert fr.derive_finish_reason(
+            status="completed", exit_code=0,
+            result="handled permission denied fallback") == "completed"
+
+    def test_install_word_is_not_stall(self):
+        # "install" 含子串 "stall"，词边界后不得判 stalled。
+        assert fr.derive_finish_reason(
+            status="failed", exit_code=1,
+            result="install failed") == "failed"
+
+    def test_word_boundary_stalled_still_detected(self):
+        assert fr.derive_finish_reason(
+            status="failed", exit_code=-1,
+            result="agent stalled without output") == "stalled"
 
 
 class TestFailureInfoRoundTrip:
@@ -134,6 +170,54 @@ class TestLivenessDualCriteria:
         out = liveness.stall_verdict(now_epoch=1000)
         assert out["stalled"] is False
         assert out["stall_reason"] == "unknown"
+
+
+class TestSchedulerStallWiring:
+    """复审回归：生产 sweeper 必须真正调用 liveness.stall_verdict（非死代码）。"""
+
+    class _Cursor:
+        def __init__(self, last_seen, message_at):
+            self._last_seen = last_seen
+            self._message_at = message_at
+            self._sql = ""
+
+        def execute(self, sql, params=()):
+            self._sql = str(sql)
+            return self
+
+        def fetchone(self):
+            if "agent_runtimes" in self._sql:
+                return (self._last_seen,)
+            return None
+
+        def fetchall(self):
+            if "task_messages" in self._sql:
+                return [(self._message_at,)]
+            return []
+
+    def test_heartbeat_missing_marks_stalled(self):
+        import time
+        from datetime import datetime, timezone
+        from src.domains.runtime.engine import scheduler
+        now = time.time()
+        stale_hb = datetime.fromtimestamp(now - 900, timezone.utc).isoformat()
+        recent_msg = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
+        out = scheduler._task_stall_verdict(
+            self._Cursor(stale_hb, recent_msg), "t1", 7, now, 600)
+        assert out["stalled"] is True
+        assert "heartbeat_missing" in out["stall_reason"]
+        assert out["finish_reason"] == "stalled"
+
+    def test_recent_heartbeat_and_progress_not_stalled(self):
+        import time
+        from datetime import datetime, timezone
+        from src.domains.runtime.engine import scheduler
+        now = time.time()
+        hb = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
+        msg = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
+        out = scheduler._task_stall_verdict(
+            self._Cursor(hb, msg), "t2", 7, now, 600)
+        assert out["stalled"] is False
 
 
 # ── 健康分口径 ────────────────────────────────────────────────
@@ -197,6 +281,32 @@ class TestCompletionMismatch:
             stage="pending_review", task_status="pending_review")
         assert p["mismatch"] is False
         assert p["mismatch_reasons"] == []
+
+    def test_stage_in_flight_with_delivery_exposed_within_grace(self):
+        # 复审：completed + 需求仍在途必须暴露 stage_not_advanced，不得被
+        # stall_state=grace/running 吞掉。
+        p = ps.enrich_pipeline_business_status(
+            _pipeline([_coding_seg(artifacts=["PR #1"],
+                                   completed_at=_OLD_COMPLETED)]),
+            stage="coding", task_status="processing")
+        assert p["stall_state"] == "stalled"
+        assert p["mismatch"] is True
+        assert "stage_not_advanced" in p["mismatch_reasons"]
+
+    def test_non_delivery_artifacts_do_not_suppress_no_delivery(self):
+        seg = _coding_seg(artifacts=["notes"], status="completed")
+        seg["output"]["actions"] = ["investigated logs"]
+        seg["output"]["conclusion"] = "done, no branch yet"
+        p = ps.enrich_pipeline_business_status(
+            _pipeline([seg]), stage="coding", task_status="processing")
+        assert "no_delivery" in p["mismatch_reasons"]
+
+    def test_delivery_requires_locatable_value(self):
+        seg = _coding_seg(artifacts=["commit sha"])
+        seg["output"]["conclusion"] = "commit created"
+        p = ps.enrich_pipeline_business_status(
+            _pipeline([seg]), stage="pending_review", task_status="pending_review")
+        assert "no_delivery" in p["mismatch_reasons"]
 
     def test_cancelled_is_suppressed(self):
         p = ps.enrich_pipeline_business_status(

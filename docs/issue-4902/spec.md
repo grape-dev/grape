@@ -30,12 +30,17 @@
 
 `liveness.stall_verdict`：心跳缺失（`heartbeat_missing`）**或** 无进展（`no_progress`）
 任一超窗即 stalled；两信号均缺失返回 unknown（不猜测）；已终态不判 stall。
+生产接入：`scheduler._sweep_no_progress_tasks` 每轮读取 runtime 心跳
+（`agent_runtimes.last_seen_at`）与最近进展（`task_messages.created_at`）调用该判定，
+与既有活跃度/指纹判据并列驱动回炉/收口，不再是仅定义+单测的死代码。
 
 ## 聚合 mismatch
 
 `pipeline.status=completed` 且（需求仍停在途 `stage_not_advanced`，或存在 coding/sre
 交付段但无 PR/分支/commit 证据 `no_delivery`）→ `mismatch=true` + `mismatch_reasons`，
-并置 `stalled=true`。人工闸门/取消/等待用户等暂停态抑制 mismatch。
+并置 `stalled=true`。`stage_not_advanced` 不受停滞宽限抑制（completed 即暴露）；
+交付证据必须含可定位值（PR 编号/链接、commit sha、分支名），裸词与无关 artifacts 不算。
+人工闸门/取消/等待用户等暂停态抑制 mismatch。
 
 ## 兼容性
 
