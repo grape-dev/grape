@@ -251,6 +251,42 @@ class TestStreamExecuteFakeEngine:
         assert done["rc"] == 1
         assert done["stop_reason"] == "error"
 
+    def test_error_response_carries_prompt_error_details(self, fake_cli, tmp_path):
+        """C-a 回归（PR #2272 第 8 轮 C-a）：prompt 回 JSON-RPC error 时
+        done.errors 必须带出 error.message——旧实现 errors=[]，消费侧只能拼
+        空壳失败消息，排障须登机器复现（seq#559 同型）。"""
+        with open(fake_cli, encoding="utf-8") as f:
+            body = f.read()
+        # 把 prompt 的 result 应答改写成 JSON-RPC error 应答（协议不兼容/
+        # provider 未注册的真实形态）
+        body = body.replace(
+            '"result": {\n            "stopReason": "end_turn",\n            "usage": {"totalTokens": 11198},\n        }})',
+            '"error": {"code": -32000, "message": "provider opengw/glm-5.3 not registered"}})')
+        assert '"stopReason": "end_turn"' not in body  # 确认改写命中
+        with open(fake_cli, "w", encoding="utf-8") as f:
+            f.write(body)
+        events = self._collect(
+            CodeArtsACPBackend().stream_execute(
+                prompt="hi", cwd=str(tmp_path), max_exec_seconds=30))
+        done = [d for t, d in events if t == "done"][0]
+        assert done["exit_code"] == 1
+        assert done["stop_reason"] == "error"
+        assert done["errors"], "stopReason=error 的 done 不能再是空壳 errors"
+        assert "provider opengw/glm-5.3 not registered" in done["errors"][0]
+
+    def test_done_text_aggregates_streamed_chunks(self, fake_cli, tmp_path):
+        """C-b 回归（PR #2272 第 8 轮 C-b）：done.text 必须聚合会话期间
+        流出的 text chunk（与 hermes/hwcloud 同层口径）——旧实现恒空，
+        completed 任务的 result_text 为空、下游拿不到输入。"""
+        events = self._collect(
+            CodeArtsACPBackend().stream_execute(
+                prompt="hi", cwd=str(tmp_path), max_exec_seconds=30))
+        done = [d for t, d in events if t == "done"][0]
+        assert done["exit_code"] == 0
+        # chunk-1 / chunk-2 是同一条输出流的连续片段，按序拼接不插换行
+        assert done["text"] == "chunk-1 chunk-2"
+        assert done["errors"] == []
+
     def test_missing_cli_fails_with_named_error(self, tmp_path, monkeypatch):
         # Issue #471-C2：find_cli 现有 codearts 安装位兜底——本机恰好装有
         # 内部版 runtime 包时真身会被命中。隔离 HOME 才构造得出"CLI 不存在"。

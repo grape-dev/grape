@@ -518,12 +518,21 @@ class CodeArtsACPBackend:
         prompt_result: dict = {}
         stderr_tail: list[str] = []
         new_session_id = session_id
+        collected_text: list[str] = []
 
         def _enqueue(evt_type: str, data) -> None:
             with queue_lock:
                 event_queue.append((evt_type, data))
 
         def _on_message(msg_type: str, content) -> None:
+            # C-b（PR #2272 第 8 轮 C-b）：text chunk 在转发事件流的同时聚合进
+            # collected_text——done.text 是 direct_executor/worker 侧 result_text
+            # 的主键（exit_code=0 + text="" + errors=[] 会被当 completed 空文本
+            # 上报），与 hermes/hwcloud 同层的聚合口径一致。chunk 是同一条输出
+            # 流的连续片段（基类已把 agent_message_chunk 分派成 ("text", chunk)），
+            # 按序拼接 "" 即完整原文，不插换行。
+            if msg_type == "text":
+                collected_text.append(content)
             _enqueue(msg_type, content)
 
         def _on_prompt_done(result: dict) -> None:
@@ -657,14 +666,31 @@ class CodeArtsACPBackend:
 
             stop_reason = prompt_result.get("stopReason", "")
             rc = 0 if stop_reason in ("end_turn", "") else 1
+            # C-a（PR #2272 第 8 轮 C-a，seq#559 同型）：stopReason=error 时
+            # PromptResponse 的 JSON-RPC error 详情此前被丢弃——errors=[]、
+            # stderr=""，消费侧（engine/agent.py）只能拼出空壳失败消息
+            # （"(engine reported no error details...)"），排障须登机器复现。
+            # acp_client 把 {"stopReason": "error", "result": raw} 传给
+            # on_prompt_done，raw["error"]["message"] 即网关/引擎回的真实
+            # 原因，done 前补进 errors（截 300 字，与 hwcloud_acp 同口径）。
+            done_errors: list[str] = []
+            if stop_reason == "error":
+                _pr = prompt_result.get("result") or {}
+                if isinstance(_pr, dict) and isinstance(_pr.get("error"), dict):
+                    _em = _pr["error"].get("message", str(_pr["error"]))[:300]
+                    done_errors.append(f"prompt error: {_em}")
+                else:
+                    done_errors.append("prompt error: engine returned stopReason=error without details")
+            full_text = "".join(collected_text)
+            log.info(f"{label}codearts-acp done: stopReason={stop_reason} text_chars={len(full_text)}")
             # done 契约对齐生产 ACP 形态（aishell/hermes 同层，PR #2272 F1 整改）：
             # exit_code 是 direct_executor/worker 侧的判定主键（worker 缺该键按
             # 「no done event」直接落 failed），oc_session_id 是续聊链路会话号。
             yield ("done", {
                 "rc": rc, "exit_code": rc, "session_id": new_session_id,
-                "oc_session_id": new_session_id, "text": "",
+                "oc_session_id": new_session_id, "text": full_text,
                 "stderr": "",
-                "stop_reason": stop_reason, "errors": [],
+                "stop_reason": stop_reason, "errors": done_errors,
             })
         finally:
             try:
