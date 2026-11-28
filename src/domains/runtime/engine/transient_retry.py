@@ -45,6 +45,11 @@ TRANSIENT_PATTERNS = [
     r"|(upstream|provider|model|engine|api)[\s\S]{0,30}overloaded"
     r"|server\s+overloaded[\s\S]{0,30}(retry|requests|unavailable|please)"
     r"|capacity\s*(exceeded|limit)",
+    # 429 且无配额证据：限流/退避语义仍是瞬态（配额证据由
+    # _QUOTA_CODE_MESSAGE_RE 先行判定，命中则不会走到这里）
+    r"(?:http|https|status[_\s]?code|response\s*(?:code)?|error|exit(?:[_\s]?code)?|engine)"
+    r"[\s\S]{0,30}\b429\b"
+    r"|\b429\b[\s\S]{0,30}(?:slow\s*down|rate\s*limit|too\s*many\s*requests|throttl|retry)",
     r"temporarily\s*unavailable|please\s*retry|retryable",
     r"iam\s*(token|auth|service|error|fail|refresh)|token\s*refresh|认证中心|鉴权中心",
 ]
@@ -69,11 +74,25 @@ MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
 _RETRYABLE = (TRANSIENT, EMPTY_OUTPUT)
 
+#: 失败摘要读取的 errors 记录码（fail_task / direct_executor 共用单一事实源）。
+#: 两处终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
+SUMMARY_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY",
+                       "CONFIG_ERROR", "QUOTA_EXHAUSTED")
+
+#: 需要写入 errors 的非瞬态分类 → error_code（task_failure 是默认分类，记了是噪音）。
+#: error_code 为大写记录键（供失败摘要按 SUMMARY_ERROR_CODES 读取），与分类取值
+#: （小写 error_class）不同；auth_config 沿用 TRANSIENT_RETRY 兼容既有摘要读取键。
+_NON_TRANSIENT_RECORD_CODES = {
+    AUTH_CONFIG: "TRANSIENT_RETRY",
+    CONFIG_ERROR: "CONFIG_ERROR",
+    QUOTA_EXHAUSTED: "QUOTA_EXHAUSTED",
+}
+
 # ── Issue #4966：模型配额耗尽（用户可行动错误，不可重试）──────────────
 # 上游配额耗尽形态（实测）：429: {"message":"您当日免费模型Token额度已用完...","code":"42901"}
 # 判定优先级置于瞬时特征之前——该文案可能同时含 "too many requests"/"retry" 等词，
-# 若先命中 TRANSIENT 会被误判为网络抖动并自动重试。429 若明确是限流
-# （rate limit / too many requests）且无配额信号，则保留原瞬时可重试策略。
+# 若先命中 TRANSIENT 会被误判为网络抖动并自动重试。仅以 42901 / 额度 / quota 作为
+# 配额证据；其余 429（如 "HTTP 429 slow down"）无配额语义，保留瞬态可重试策略。
 _QUOTA_CODE_MESSAGE_RE = re.compile(
     r"\b42901\b"
     r"|insufficient[\s_-]*quota"
@@ -81,24 +100,11 @@ _QUOTA_CODE_MESSAGE_RE = re.compile(
     r"|(?:额度|配额)[\s\S]{0,12}(?:用完|耗尽|不足|超限|已用尽)"
     r"|(?:用完|耗尽|不足|已用尽)[\s\S]{0,12}(?:额度|配额)",
     re.I)
-_STATUS_429_RE = re.compile(
-    r"(?:^|\n)\s*429\b"
-    r"|\b429\s*[:：]"
-    r"|(?:http|https|status(?:[_\s]?code)?|response\s*(?:code)?|error|exit(?:[_\s]?code)?|engine)"
-    r"[\s\S]{0,30}\b429\b"
-    r"|\b429\b[\s\S]{0,30}(?:quota|额度|配额|rate\s*limit|too\s*many\s*requests|throttl)",
-    re.I)
-_RATE_LIMIT_RE = re.compile(r"rate\s*limit|too\s*many\s*requests|throttl|限流", re.I)
 
 
 def is_quota_exhausted_error(text: str) -> bool:
-    """Issue #4966：模型配额耗尽判定（42901 / 额度用完 / 429 无显式限流语义）。"""
-    raw = str(text or "")
-    if not raw.strip():
-        return False
-    if _QUOTA_CODE_MESSAGE_RE.search(raw):
-        return True
-    return bool(_STATUS_429_RE.search(raw) and not _RATE_LIMIT_RE.search(raw))
+    """Issue #4966：模型配额耗尽判定（42901 / 额度用完 / quota）。"""
+    return bool(_QUOTA_CODE_MESSAGE_RE.search(str(text or "")))
 
 
 def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dict:
@@ -281,7 +287,6 @@ _CLASS_LABELS = {
     EMPTY_OUTPUT: "exit 0 空输出（模型流静默中断）",
     AUTH_CONFIG: "配置类错误（鉴权/凭据）",
     CONFIG_ERROR: "模型配置错误（不可重试）",
-    QUOTA_EXHAUSTED: "模型配额已用尽（不可重试）",
     TASK_FAILURE: "任务执行失败",
 }
 
@@ -631,13 +636,8 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         # Issue #3820：config_error 用独立 error_code（不写 TRANSIENT_RETRY），
         # 失败摘要按该键取分类，记录中不出现 upstream_transient。
         # Issue #4966：quota_exhausted 同样独立记录，供 fail_task 生成可行动文案。
-        _NON_TRANSIENT_CODES = {
-            AUTH_CONFIG: "TRANSIENT_RETRY",
-            CONFIG_ERROR: "CONFIG_ERROR",
-            QUOTA_EXHAUSTED: "QUOTA_EXHAUSTED",
-        }
-        if _cls["error_class"] in _NON_TRANSIENT_CODES:
-            _record_code = _NON_TRANSIENT_CODES[_cls["error_class"]]
+        if _cls["error_class"] in _NON_TRANSIENT_RECORD_CODES:
+            _record_code = _NON_TRANSIENT_RECORD_CODES[_cls["error_class"]]
             try:
                 _append_task_error(task_id, {
                     "error_code": _record_code,

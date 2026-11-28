@@ -119,11 +119,23 @@ def test_quota_wins_over_transient_keywords():
     "connection reset by peer",
     "model stream aborted mid-turn",
     "HTTP 503 Service Unavailable",
+    # 边界：429 但无限流固定关键词/无配额证据 → 不判配额，仍瞬态可重试
+    "HTTP 429 slow down",
+    "HTTP 429 Too Many Requests",
 ])
 def test_regression_transient_still_retryable(txt):
     r = tr.classify_stream_failure(-1, txt, has_output=False)
     assert r["transient"] is True
     assert r["error_class"] == tr.TRANSIENT
+
+
+def test_bare_429_without_quota_evidence_is_not_quota():
+    """仅 429 状态码、无 42901/额度/quota 证据 → 不得判配额（Spec 风险项）。"""
+    assert tr.is_quota_exhausted_error("HTTP 429 slow down") is False
+    assert tr.is_quota_exhausted_error("429") is False
+    # 429 + 配额语义 → 仍判配额
+    assert tr.is_quota_exhausted_error("HTTP 429: daily token quota exceeded") is True
+    assert tr.is_quota_exhausted_error(QUOTA_BODY) is True
 
 
 # ── 重试决策：不重试、attempt 不增长、无 TRANSIENT_RETRY 记录 ──

@@ -1155,10 +1155,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     if new_status == "failed" and task_id and not (result_text or "").strip():
         try:
             from src.domains.runtime.engine.service import _task_errors_json
-            from src.domains.runtime.engine.transient_retry import format_stream_failure_result
+            from src.domains.runtime.engine.transient_retry import (
+                SUMMARY_ERROR_CODES, format_stream_failure_result)
             _retries = [e for e in _task_errors_json(task_id)
-                        if isinstance(e, dict) and e.get("error_code") in
-                        ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY", "CONFIG_ERROR", "QUOTA_EXHAUSTED")]
+                        if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
             if _retries:
                 _ex = next((e for e in _retries
                             if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _retries[-1])

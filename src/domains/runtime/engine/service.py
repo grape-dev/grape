@@ -7983,10 +7983,10 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             from src.api.event_archive import finalize_event_archive
             # issue #403：耗尽后判死 → 分类失败摘要写 result（区分上游抖动 vs 配置错误）
             try:
-                from src.domains.runtime.engine.transient_retry import format_stream_failure_result
+                from src.domains.runtime.engine.transient_retry import (
+                    SUMMARY_ERROR_CODES, format_stream_failure_result)
                 _retries = [e for e in _task_errors_json(task_id)
-                            if isinstance(e, dict) and e.get("error_code") in
-                            ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY", "CONFIG_ERROR", "QUOTA_EXHAUSTED")]
+                            if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
                 if _retries:
                     _ex = next((e for e in _retries
                                 if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _retries[-1])
