@@ -586,6 +586,17 @@ def _baseline_fail_or_warn(issue_dir, issue_num, agent_type, expected, head,
 _FEATURE_BRANCH_PREFIX = "feat/issue-"
 
 
+# Baseline-replay git budget (rebase / format-patch / am on the issue worktree):
+# policy bound, not a measured value. It must upper-bound the slowest supported
+# operation: replaying an issue branch (tens of commits) onto a baseline that
+# moved by hundreds of commits against a slow mirror. Local acceptance runs
+# finish in the single-digit seconds (acceptance suite 2026-11-28), so 300s is
+# a headroom cap, not a performance claim.
+# <undecided: replace with a p95-based cap once a production sample of real
+# replays exists; reviewer sign-off pending>
+_BASELINE_REPLAY_GIT_TIMEOUT = 300
+
+
 def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branch_name,
                                head, ahead, behind, token: str = "") -> bool:
     """Issue #4429：本流水线分支（feat/issue-*）真分叉时的自愈。
@@ -617,7 +628,7 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                     f"branch={branch_name} head={head} ahead={ahead} behind={behind} "
                     f"(refs/grape-preserved not written, refuse reset/replay)")
         return False
-    rb = _run_git(["-C", issue_dir, "rebase", f"origin/{expected}"], token=token, timeout=300)
+    rb = _run_git(["-C", issue_dir, "rebase", f"origin/{expected}"], token=token, timeout=_BASELINE_REPLAY_GIT_TIMEOUT)
     if rb is not None and rb.returncode == 0:
         log.info(f"workspace.baseline_self_heal issue={issue_num} agent={agent_type} "
                  f"path={issue_dir} baseline={expected} strategy=rebase "
@@ -628,7 +639,7 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
     tmpdir = tempfile.mkdtemp(prefix="grape-baseline-replay-")
     try:
         fp = _run_git(["-C", issue_dir, "format-patch", "--binary", "-o", tmpdir,
-                       f"origin/{expected}..HEAD"], token=token, timeout=300)
+                       f"origin/{expected}..HEAD"], token=token, timeout=_BASELINE_REPLAY_GIT_TIMEOUT)
         if fp is None or fp.returncode != 0:
             log.warning(f"workspace.baseline_self_heal_failed issue={issue_num} "
                         f"agent={agent_type} path={issue_dir} stage=format_patch "
@@ -646,7 +657,7 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                         f"agent={agent_type} path={issue_dir} stage=reset "
                         f"preserved={preserved or '-'}")
             return False
-        am = _run_git(["-C", issue_dir, "am", "--3way", *patches], token=token, timeout=300)
+        am = _run_git(["-C", issue_dir, "am", "--3way", *patches], token=token, timeout=_BASELINE_REPLAY_GIT_TIMEOUT)
         if am is not None and am.returncode == 0:
             log.info(f"workspace.baseline_self_heal issue={issue_num} agent={agent_type} "
                      f"path={issue_dir} baseline={expected} strategy=reset_replay "
