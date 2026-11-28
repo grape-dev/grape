@@ -2849,9 +2849,13 @@ function loadEngineMeta() {
           // 下拉 value 是带前缀 repo_key（同名仓跨平台隔离），被跳过的仓要按 key 记，不能只记裸名
           window._tried403Repos.push(repo.repoKey || repo.fullName);
           window._tried403Repos.push(repo.fullName);
-          // 从侧边栏仓库列表找下一个未尝试过的有权限仓库
+          // 403 自动换仓上限 1 次：权限闸一旦整体失效（如 user_repos 缓存被清空），
+          // 侧边栏里每个仓库都会 403，逐个切换等于把全部仓库各请求一遍
+          // （实测 6s 内 40+ 个仓库），工作台表现为「项目不停刷新，最后报无权限」。
+          // 只多试一个就收敛到大厅提示，用户仍可手动点其他仓库。
+          var _MAX_403_SWITCH = 1;
           var _sel = $('repoSelect');
-          if (_sel && _sel.options.length > 1) {
+          if (window._tried403Repos.length <= _MAX_403_SWITCH && _sel && _sel.options.length > 1) {
             // 跳过第一个 "__add__" 选项，选第一个未尝试过的真实仓库
             for (var i = 0; i < _sel.options.length; i++) {
               var v = _sel.options[i].value;

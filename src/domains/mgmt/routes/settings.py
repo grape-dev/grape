@@ -681,11 +681,10 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
     if any(k.endswith(("_token", "_pat")) for k in explicit) or explicit.get("platform_tokens"):
 
         try:
-            from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
-            with _sm_dl:
-                _c = _sm_db.cursor()
-                _c.execute("DELETE FROM user_repos WHERE user_id=?", (user["id"],))
-                _sm_db.commit()
+            # 只置过期，不删行：check_repo_access 以 user_repos 行判定成员身份，
+            # 整表删除会让「刚保存 PAT 回工作台」的所有仓库 403（前端随后逐个换仓库重试）
+            from src.domains.mgmt.user import db as _user_db
+            _user_db.invalidate_user_repos(user["id"])
         except Exception as e:
             log.warning(f"update_credentials: clear user_repos failed: {e}")
 
