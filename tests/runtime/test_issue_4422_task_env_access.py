@@ -291,13 +291,19 @@ class TestDenyObservability:
     def test_counter_installable_into_obs_registry(self):
         from src.domains.insight.observability import registry
         from src.domains.runtime import task_access as ta
-        # 隔离模块级安装状态：本用例自证「首次安装 True / 同 registry 幂等 False」，
-        # 不受同文件前序用例已触发惰性安装的影响
+        # 隔离模块级安装状态：本用例自证「首次安装 True / 同 registry 幂等 False」。
+        # 前序用例可能已把 Counter 惰性装进全局 obs registry（清 _INSTALLS 不清
+        # registry 里已注册的 collector，二次注册会 Duplicated → False），所以
+        # install 语义用独立 CollectorRegistry 自证；obs registry 的实际连通由
+        # test_metric_names_carry_grape_prefix 与运行期 _ensure_install 覆盖。
+        from prometheus_client import CollectorRegistry
+
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(ta, "_INSTALLS", [])
-            assert ta._install(registry) is True
+            fresh = CollectorRegistry()
+            assert ta._install(fresh) is True
             # 幂等
-            assert ta._install(registry) is False
+            assert ta._install(fresh) is False
 
     def test_metric_names_carry_grape_prefix(self):
         # [PR #2326 审查修复 · S1] 指标名必须带 grape_ 前缀（全仓 Counter 规范）
