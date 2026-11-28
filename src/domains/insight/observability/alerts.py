@@ -777,7 +777,6 @@ def resolve_stale_events(max_stale_sec: Optional[int] = None,
 
     只收敛事件、不重发通知（resolved 走正常面板展示）。
     """
-    from src.kernel import db_registry
     from src.kernel.owner_db import db_pair
     if max_stale_sec is None:
         max_stale_sec = STALE_FIRING_SECONDS
@@ -787,11 +786,14 @@ def resolve_stale_events(max_stale_sec: Optional[int] = None,
     orphan = stale = 0
     hit: List[int] = []
     try:
-        # 读走 db_registry.cursor（线程级游标，不与写锁混用）；写才进 db_lock。
-        with db_registry.cursor("insight") as c:
+        # 读写都走 db_pair（域库口径）；游标在锁内 execute、锁外 fetch，
+        # 避免"锁内大扫描"（A7 门禁）同时不把慢查询压在锁里。
+        db, db_lock = db_pair("insight")
+        c = db.cursor()
+        with db_lock:
             c.execute("SELECT id, dim_key, last_seen_at FROM obs_alert_events"
                       " WHERE status='firing' ORDER BY id ASC")
-            rows = [dict(zip(("id", "dim_key", "last_seen_at"), r)) for r in c.fetchall()]
+        rows = [dict(zip(("id", "dim_key", "last_seen_at"), r)) for r in c.fetchall()]
         if not rows:
             return {"orphan": 0, "stale": 0, "total": 0}
 
@@ -827,7 +829,6 @@ def resolve_stale_events(max_stale_sec: Optional[int] = None,
                 stale += 1
                 hit.append(int(r["id"]))
         if hit:
-            db, db_lock = db_pair("insight")
             ph = ",".join("?" * len(hit))
             with db_lock:
                 c2 = db.cursor()

@@ -24,6 +24,27 @@ REPO = "gitcode:org/alert-scope-mine"
 DEV_DIM = "runtime:987654"
 
 
+def _insight_uses_external_dsn() -> bool:
+    """insight 域是否指向外部库（真 MySQL DSN 优先于 sqlite 测试后端）。
+
+    这类用例要建/删 `obs_alert_events` 行：一旦 insight 域解析到 dev/生产库，
+    清理动作就会**清空真实告警历史**（踩过一次）。所以在外部库上一律跳过。
+    """
+    try:
+        from src.kernel import db_registry
+        return bool(db_registry.uses_own_dsn("insight"))
+    except Exception:
+        return True
+
+
+pytestmark = pytest.mark.skipif(
+    _insight_uses_external_dsn(),
+    reason="insight 域指向外部库：本用例会写/删 obs_alert_events，绝不在非测试库上跑")
+
+# 只清理本用例自己插入的行（按 id 记账），永不 DELETE 全表。
+_INSERTED: list = []
+
+
 def _pair():
     """告警事件在 insight 域的库里（模块内一律 db_pair("insight")），测试必须落同一个库。"""
     from src.kernel.owner_db import db_pair
@@ -34,11 +55,12 @@ def _clean():
     db, db_lock = _pair()
     with db_lock:
         c = db.cursor()
-        for sql in ("DELETE FROM obs_alert_events",):
+        for _id in list(_INSERTED):
             try:
-                c.execute(sql)
+                c.execute("DELETE FROM obs_alert_events WHERE id=?", (_id,))
             except Exception:
                 pass
+        _INSERTED.clear()
         try:
             c.execute("DELETE FROM user_repos WHERE user_id=?", (UID,))
         except Exception:
@@ -67,6 +89,10 @@ def _event(rule_id, dim_key, repo_key, status, last_seen, severity="warning", le
             (rule_id, f"rule_{rule_id}", level, severity, status, "metric", "cpu", 90.0, 80.0,
              dim_key, repo_key, last_seen, last_seen, last_seen, last_seen),
         )
+        try:
+            _INSERTED.append(int(getattr(c, "lastrowid", 0) or 0))
+        except Exception:
+            pass
         db.commit()
 
 
