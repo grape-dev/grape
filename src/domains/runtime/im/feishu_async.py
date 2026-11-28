@@ -706,17 +706,23 @@ class FeishuAsync:
             log.warning(f"[{ctx.name}] update_card_by_token error: {e}")
         return False
 
-    async def send_quick_cmd_card(self, ctx: BotContext, open_id: str) -> str:
+    async def send_quick_cmd_card(self, ctx: BotContext, open_id: str,
+                                  chat_id: str = "") -> str:
             """发送欢迎卡片，包含快捷命令按钮
 
             用户点击按钮 → 飞书推送 card.action.trigger 事件 →
             _parse_card_action 解析 cmd → 等同于输入命令文本
+
+            chat_id 非空时发到该会话（群里点帮助要在群里看得见回执），
+            否则发到用户私聊。
             """
             token = await self._ensure_token(ctx)
             if not token:
                 return ""
             session = await self._get_session()
-            url = f"{FEISHU_BASE}/im/v1/messages?receive_id_type=open_id"
+            _target = chat_id or open_id
+            _id_type = "chat_id" if chat_id else "open_id"
+            url = f"{FEISHU_BASE}/im/v1/messages?receive_id_type={_id_type}"
             buttons = [
                 {"tag": "button", "text": {"tag": "plain_text", "content": "📖 帮助"}, "value": {"cmd": "/help"}},
                 {"tag": "button", "text": {"tag": "plain_text", "content": "🔄 新建对话"}, "value": {"cmd": "/new"}},
@@ -739,7 +745,7 @@ class FeishuAsync:
                 ],
             }
             payload = {
-                "receive_id": open_id,
+                "receive_id": _target,
                 "msg_type": "interactive",
                 "content": json.dumps(card, ensure_ascii=False),
             }
@@ -749,7 +755,7 @@ class FeishuAsync:
                     data = await resp.json()
                     msg_id = data.get("data", {}).get("message_id", "")
                     ctx.metrics.messages_sent += 1
-                    log.info(f"[{ctx.name}] send_quick_cmd_card sent to {open_id[:20]}: msg_id={msg_id[:20]}")
+                    log.info(f"[{ctx.name}] send_quick_cmd_card sent to {_id_type}:{_target[:20]}: msg_id={msg_id[:20]}")
                     return msg_id
             except Exception as e:
                 ctx.metrics.messages_failed += 1

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -1025,6 +1026,21 @@ def _raw_card_context(msg: InboundMessage) -> tuple:
     return reply_id, value, token[:200]
 
 
+def _accepts_kwarg(fn, name: str) -> bool:
+    """被测/被注入的命令处理函数是否接受某个关键字参数。
+
+    兼容层：`_process_command` 允许注入（测试替身、旧渠道实现）不带新参数，
+    直接透传会 TypeError 把命令整条打断；这里先探签名，不接受就不传。
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _reply_msg_id(msg: InboundMessage) -> str:
     """回复/原地更新要用的消息 ID：卡片回调取 open_message_id，普通消息即 message_id。"""
     return _raw_card_context(msg)[0] or msg.message_id
@@ -2002,13 +2018,18 @@ class ImEngine:
                 legacy_db, _ = db_pair("runtime")
             except Exception:
                 legacy_db = None
-            result = await fn(
-                ctx, eg, text, chat_id, msg.source.sender_id, legacy_db,
+            _chat_type = msg.source.chat_type
+            _kw: dict = dict(
                 account=ctx.app_id, msg_id=msg_id,
                 sender_open_id=msg.source.sender_id,
                 card_value=_card_value_of(msg), action_token=_action_token_of(msg),
                 channel_type=str(getattr(_ctype, "value", _ctype) or ""),
             )
+            if _accepts_kwarg(fn, "chat_type"):
+                # /help 这类命令要知道会话类型：群里必须回到群里，不能只发私聊
+                _kw["chat_type"] = str(getattr(_chat_type, "value", _chat_type) or "")
+            result = await fn(
+                ctx, eg, text, chat_id, msg.source.sender_id, legacy_db, **_kw)
             if result:
                 await eg.reply_text(ctx, msg_id, result)
             return None

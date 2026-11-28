@@ -255,9 +255,13 @@ class HandlerEgress:
         return res.message_id if (res and res.ok) else ""
 
     async def send_quick_cmd_card(self, ctx, open_id: str, chat_id: str = "") -> str:
-        """快捷命令卡（飞书菜单卡）。无 RICH_CARD 渠道 → 降级为文本帮助（内容不丢）。"""
+        """快捷命令卡（飞书菜单卡）。无 RICH_CARD 渠道 → 降级为文本帮助（内容不丢）。
+
+        chat_id 非空 = 发到该会话（群里点「帮助」要能在群里看到回执）；
+        为空 = 发到用户私聊（旧行为）。
+        """
         if self.mode != "replier":
-            return await self._api.send_quick_cmd_card(ctx, open_id)
+            return await self._api.send_quick_cmd_card(ctx, open_id, chat_id=chat_id)
         if not (self.caps() & Capability.RICH_CARD):
             self._record_degraded("quick_cmd_text_fallback", target=open_id[:20])
             return await self.reply_text(ctx, "", _QUICK_CMD_HELP, chat_id=chat_id or open_id)

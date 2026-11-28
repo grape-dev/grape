@@ -726,7 +726,8 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
                                 text: str, chat_id: str, sender_id: str, db,
                                 account: str = "", msg_id: str = "",
                                 sender_open_id: str = "", card_value: dict | None = None,
-                                action_token: str = "", channel_type: str = "") -> str:
+                                action_token: str = "", channel_type: str = "",
+                                chat_type: str = "") -> str:
     """异步命令处理（卡片化导航 feishu-repo-navigation-commands-design.md）。
 
     新命令 /repo /chat /task /new /where /cancel /help 用 reply_card 回复并返回空串（调用方跳过文本回复）；
@@ -888,8 +889,12 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
         return ""
 
     if cmd in ("/help", "/start"):
-        await egress.send_quick_cmd_card(ctx, sender_open_id)
-        log.info(f"Command: /help -> send_quick_cmd_card to open_id={sender_open_id[:20]}")
+        # 群里的卡片按钮必须给出群里看得见的回执：旧实现一律发到点击人私聊，
+        # 群里那张卡毫无变化，用户观感是「按钮点了没反应」。
+        # 群聊 → 帮助卡回收到当前群；私聊 → 仍走私聊。
+        _help_chat = chat_id if str(chat_type or "").strip().lower() == "group" else ""
+        await egress.send_quick_cmd_card(ctx, sender_open_id or sender_id, chat_id=_help_chat)
+        log.info(f"Command: /help -> send_quick_cmd_card target={'chat:' + chat_id[:20] if _help_chat else 'dm:' + (sender_open_id or '')[:20]}")
         return ""
 
     # /task-open — 通知卡快捷按钮：直达任务会话（feishu-notification-card-quick-actions-design.md）
@@ -1553,13 +1558,13 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                 log.warning(f"Chat: auto-bind {channel_type} mapping failed: {e}")
 
         if detect_clean_intent(text):
-            result = await process_command_async(ctx, egress, "/clean", chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type)
+            result = await process_command_async(ctx, egress, "/clean", chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type, chat_type=str(parsed.get("chat_type", "") or ""))
             if result:
                 await egress.reply_text(ctx, msg_id, result)
             return
 
         if text.startswith("/"):
-            result = await process_command_async(ctx, egress, text, chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type)
+            result = await process_command_async(ctx, egress, text, chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type, chat_type=str(parsed.get("chat_type", "") or ""))
             if result:
                 await egress.reply_text(ctx, msg_id, result)
             return
