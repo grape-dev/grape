@@ -273,6 +273,7 @@
                 v-model="inlineName"
                 class="dbv-name-input"
                 @keyup.enter="saveInlineEdit('name')"
+                @blur="onInlineBlur('name')"
               />
               <div v-if="!inlineEditDesc" class="dbv-desc-display" @click="enterInlineEdit('desc')">
                 <template v-if="detail.description">{{ detail.description }}</template>
@@ -283,6 +284,7 @@
                 v-model="inlineDesc"
                 class="dbv-desc-input"
                 @keyup.enter="saveInlineEdit('desc')"
+                @blur="onInlineBlur('desc')"
               />
             </div>
             <div class="dbv-deployglobe">
@@ -3837,6 +3839,22 @@ function saveAdvancedOptions() {
     })
 }
 // 内联编辑（名称/描述）
+// Save on blur: clicking outside the editor commits the value, same as Enter.
+// Enter already clears the editing flag, so the blur handler returns early and
+// never issues a second PUT for the same edit.
+function onInlineBlur(field) {
+  if (field === 'name') {
+    if (!inlineEdit.value) return
+  } else if (!inlineEditDesc.value) return
+  const val = (field === 'name' ? inlineName.value : inlineDesc.value).trim()
+  // A scene name may not be empty: discard the edit silently instead of
+  // submitting an invalid value or nagging the user with a toast on blur.
+  if (field === 'name' && !val) {
+    inlineEdit.value = false
+    return
+  }
+  saveInlineEdit(field)
+}
 function enterInlineEdit(field) {
   if (field === 'name') {
     inlineName.value = detail.value.display_name || detail.value.name || ''
