@@ -130,6 +130,18 @@ def _session_row():
 # 1) 会话创建：租约三字段 + 代际单调
 # ===========================================================================
 
+def test_start_rejects_host_mismatch(client):
+    """S-6：同一会话的 host 绑定不能被另一台 host 继承。"""
+    _seed()
+    body = _start(client)
+    assert body.get("takeover_id")
+    r = client.post("/api/takeover/sessions", json={
+        "repo_key": REPO, "issue_number": str(ISSUE), "platform": "dsh", "host": "other-host",
+    })
+    assert r.status_code == 403, r.text
+    assert "host_mismatch" in r.text or "host" in r.text
+
+
 def test_start_writes_lease_and_generation(client):
     _seed()
     body = _start(client)

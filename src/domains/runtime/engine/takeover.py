@@ -1759,6 +1759,12 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         # 不校验就会让同仓库其它用户接管他人会话并踢掉对方 token。
         if not _same_user(sess.get("user_id"), user):
             raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+        # S-6：接管会话绑定发起主机；换 host 重连不继承旧 tko_/bundle。
+        _old_host = str(sess.get("host") or "").strip()
+        _new_host = str(host or "").strip()
+        if _old_host and _new_host and _old_host != _new_host:
+            raise TakeoverError(403, "host_mismatch",
+                                f"该接管会话绑定在 host={_old_host}，当前 host={_new_host}")
         return {"reused": True, "session": sess, "bundle": _rebuild_for_session(sess, user)}
 
     task = find_running_task(repo_key, issue_number)
