@@ -758,6 +758,16 @@ jobs:
         #（与 #4354/#4468 同一复审判据）。与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4807_local_device_visibility.py
+      - name: "Labels write 403 reason codes regression (issue #4992)"
+        # PR #2544 复审 Required：本单新增 tests/api/test_issue_4992_labels_write_403_reasons.py
+        # 未登记任何 CI 白名单，head sha 的 check-runs 为 0——「labels 写 403 二分原因码 /
+        # 非 labels 写成回归 TOKEN_PERMISSION_INSUFFICIENT / 401 不参与二分 / PR 标签通道
+        # （PATCH /pulls/{n}）同口径」四条不变量被改坏都不会变红。与 #4351 凭据写失败回执
+        # 回归同组登记（#4351 的 TOKEN_PERMISSION_INSUFFICIENT 契约是本单二分的回落基线）。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/api/test_issue_4992_labels_write_403_reasons.py \
+                            tests/api/test_issue_4351_comment_credential_receipt.py
 
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
