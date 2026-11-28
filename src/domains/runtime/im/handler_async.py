@@ -1641,7 +1641,8 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
             if not _bind_target_allowed(_bind_uid, repo_key):
                 log.info(f"Feishu: bind rejected (not managed) repo={repo_key} "
                          f"uid={_bind_uid} chat={chat_id[:20]}")
-                await _send_card_reply(ctx, egress, msg_id, _bind_rejected_card(repo_key))
+                await _send_card_reply(ctx, egress, msg_id,
+                                           _bind_rejected_card(repo_key, unknown_user=not _bind_uid))
                 return
             try:
                 from src.kernel.session_manager import upsert_repo_im_binding
@@ -2205,15 +2206,23 @@ def _bind_target_allowed(uid, repo_key: str) -> bool:
         log.warning(f"Feishu: bind target validation failed repo={repo_key} uid={uid}: {e}")
         return False
 
-def _bind_rejected_card(repo_key: str) -> Card:
-    """绑定被拒卡片（仓库不存在 / 不在本人可托管清单）。"""
+def _bind_rejected_card(repo_key: str, unknown_user: bool = False) -> Card:
+    """绑定被拒卡片（仓库不存在 / 不在本人可托管清单 / 认不出平台身份）。
+
+    unknown_user=True 时多给一句身份提示：/repo 在认不出用户时也只会回「未找到关联平台
+    用户」，光让用户去点 /repo 等于让他白跑一趟（复审 I-4）。
+    """
+    _hint = ("没识别到你的平台身份：先在 Chat Agent 页把这个飞书机器人关联到你的平台账号，"
+             "再回来发 `/repo`。"
+             if unknown_user else
+             "发送 `/repo` 从已托管仓库里选一个。")
     return Card(
         title="⚠️ 仓库不可绑定",
         tone=Tone.DANGER,
         blocks=(text_block(
             f"**⚠️ 无法绑定 `{repo_key}`**\n"
             "平台里找不到这个仓库，或者它不在你这个账号的可托管清单内。\n"
-            "发送 `/repo` 从已托管仓库里选一个。"),),
+            f"{_hint}"),),
         actions=(Action(id="repo", label="📁 选择仓库"), Action(id="help", label="❓ 帮助")),
     )
 

@@ -804,6 +804,11 @@ class FeishuAsync:
             log.warning(f"[{ctx.name}] add_reaction failed: {e}")
         return False
 
+    # 群/私聊类型缓存：会话类型只在「群转私聊」这类极端场景变化，陈旧 10 分钟可接受；
+    # 条目上限按单进程活跃会话规模的保守取值，超出按过期时间清理，不无限增长。
+    _CHAT_KIND_TTL = 600
+    _CHAT_KIND_MAX = 500
+
     async def is_group_chat(self, ctx: BotContext, chat_id: str) -> bool:
         """会话是不是群（卡片回调里只能回查：解析层拿不到 chat_type）。
 
@@ -836,15 +841,26 @@ class FeishuAsync:
             if code == 0:
                 # chat_mode: group / topic / p2p；缺字段时按「能查到就是群」判
                 is_group = mode != "p2p" if mode else True
+                log.debug(f"[{ctx.name}] chat info {chat_id[:12]} mode={mode or '-'} → "
+                          f"{'group' if is_group else 'p2p'}")
             else:
                 log.debug(f"[{ctx.name}] chat info {chat_id[:12]} code={code} → 按私聊处理")
         except Exception as e:  # noqa: BLE001 - 回查失败按私聊处理，不影响命令本身
             log.warning(f"[{ctx.name}] chat info failed: {e}")
             return False
-        if len(self._chat_kind_cache) > 500:
+        if len(self._chat_kind_cache) > self._CHAT_KIND_MAX:
             self._chat_kind_cache = {k: v for k, v in self._chat_kind_cache.items() if v[0] > now}
-        self._chat_kind_cache[chat_id] = (now + 600, is_group)
+        self._chat_kind_cache[chat_id] = (now + self._CHAT_KIND_TTL, is_group)
         return is_group
+
+    async def chat_is_group(self, ctx: BotContext, chat_id: str) -> bool:
+        """`is_group_chat` 的门面别名。
+
+        legacy 出站模式（GRAPE_IM_EGRESS_MODE=legacy）下 handler 收到的 egress 就是
+        本类实例，它只认 `chat_is_group`；缺这个别名会抛 AttributeError，被 handler
+        兜成「按私聊处理」——回滚路径上群内点帮助又退回旧行为。
+        """
+        return await self.is_group_chat(ctx, chat_id)
 
     async def get_chat_members(self, ctx: BotContext, chat_id: str) -> list:
         """获取群聊全部成员（分页），返回规范化的 [{name, open_id}]。

@@ -324,3 +324,28 @@ def test_adapter_card_chat_type_resolution():
     # 无 fetcher（未注入）→ 原样返回，行为与旧版本一致
     asyncio.run(apply_card_chat_type(dm, None))
     assert dm["chat_type"] == "p2p"
+
+
+def test_legacy_egress_exposes_chat_is_group():
+    """legacy 出站模式下 handler 收到的就是 FeishuAsync 本身：必须也有 chat_is_group 门面。"""
+    from src.domains.runtime.im.feishu_async import BotContext
+
+    session = _GetSession({"code": 0, "data": {"chat_mode": "group"}})
+    api = _feishu_api(session)
+    _seed()
+    try:
+        assert hasattr(api, "chat_is_group"), "FeishuAsync 缺 chat_is_group，legacy 路径只能降级私聊"
+        assert asyncio.run(api.chat_is_group(BotContext(app_id="a", app_secret="s"), "oc_grp")) is True
+    finally:
+        _clean()
+
+
+def test_bind_reject_card_mentions_identity_when_unknown():
+    """认不出身份时，拒绝卡要直接带出身份提示（否则 /repo 也只是再报一次未关联）。"""
+    from src.domains.runtime.im.handler_async import _bind_rejected_card
+
+    card = _bind_rejected_card("gitcode:o/r", unknown_user=True)
+    body = str(card)
+    assert "关联" in body, body
+    plain = str(_bind_rejected_card("gitcode:o/r"))
+    assert "关联" not in plain, plain

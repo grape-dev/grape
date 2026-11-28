@@ -111,6 +111,9 @@ def issue_url(repo_key: str, issue_number: int) -> str:
         return ""
 
 
+# 卡片里最多列几条 PR：采集上限与展示上限共用这一个值（多存一条也无处显示）
+PR_TITLE_FIELDS_MAX = 2
+
 # 卡片字段截断长度：飞书 fields 区一行约 30 个汉字，60 字符可容两行且不至于把卡片撑高
 _CARD_FIELD_CLIP = 60
 
@@ -151,7 +154,7 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
     # 否则卡片只有 #1234 一个编号，用户得回平台才知道要审什么。
     if _clip(issue_title):
         pairs.append(("📝 标题", _clip(issue_title)))
-    for _pt in list(pr_titles or [])[:2]:
+    for _pt in list(pr_titles or [])[:PR_TITLE_FIELDS_MAX]:
         if _clip(_pt):
             pairs.append(("🔀 PR", _clip(_pt)))
     if pairs:

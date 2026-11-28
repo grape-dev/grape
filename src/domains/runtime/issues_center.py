@@ -36,6 +36,7 @@ from src.kernel.config import log, WORKSPACE_DIR
 
 from src.kernel import task_conversation_metrics
 from src.api.pipeline_constants import FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES
+from src.domains.runtime.im.notify import PR_TITLE_FIELDS_MAX as _NOTIFY_PR_TITLE_FIELDS_MAX
 
 # Issue #4238：failed 状态在 SQL IN 子句中的单源派生，避免字面量在多处散落漂移。
 # 可被「关闭 / 组织聚合 / 末节点收口」推进的来源状态（常规运行态 + 暂停态 + 待审核 + 失败）。
@@ -2520,7 +2521,7 @@ def _pr_info_from(pr: dict, provider: str, owner: str, repo: str) -> dict:
 
 # 一次通知最多补 2 条 PR 标题：待澄清/待审核正文通常只引用 0~2 个 PR，
 # 每条要多打一次远端 PR 详情（客户端超时 15s），上限 2 把最坏耗时钉在两次调用内。
-_PR_TITLE_LOOKUP_MAX = 2
+_PR_TITLE_LOOKUP_MAX = _NOTIFY_PR_TITLE_FIELDS_MAX
 _PR_TITLE_LINE_MAX = 120      # 「#号 + 标题」整行上限，超出截断（卡片再按字段宽度二次裁剪）
 
 
