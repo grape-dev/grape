@@ -126,3 +126,133 @@ def test_feishu_quick_cmd_card_defaults_to_open_id():
     payload = session.last.kwargs["json"]
     assert "receive_id_type=open_id" in session.last.url
     assert payload["receive_id"] == "ou_clicker"
+
+# ---- 卡片回调路径：群里点按钮（解析层拿不到 chat_type，必须回查会话） ----
+
+
+def _card_parsed(chat_id="nav_chat"):
+    """card.action.trigger 解析出的 parsed：chat_type 恒为 p2p（旧解析写死），带卡片上下文。"""
+    return {"type": "message", "text": "/help", "chat_id": chat_id,
+            "message_id": "msg_card", "sender_id": "sender_1",
+            "sender_open_id": "ou_nav", "chat_type": "p2p",
+            "_card_value": {"cmd": "/help"}, "_action_token": "tok_1"}
+
+
+def test_group_card_callback_help_goes_to_group_chat():
+    """群里点「帮助」按钮：回查确认是群 → 回执发回该群，不能只发点击人私聊。"""
+    from unittest.mock import AsyncMock
+
+    from src.domains.runtime.im.handler_async import process_chat_async
+
+    _seed()
+    try:
+        api = _make_api_mock()
+        api.chat_is_group = AsyncMock(return_value=True)
+        asyncio.run(process_chat_async(_ctx(), api, _card_parsed()))
+        assert api.chat_is_group.await_count == 1, "卡片回调必须回查会话类型"
+        kw = api.send_quick_cmd_card.await_args.kwargs
+        assert kw.get("chat_id") == "nav_chat", f"群里必须回到群里: {kw}"
+    finally:
+        _clean()
+
+
+def test_p2p_card_callback_help_stays_dm():
+    """私聊点「帮助」按钮：回查不是群 → 维持旧行为，发私聊。"""
+    from unittest.mock import AsyncMock
+
+    from src.domains.runtime.im.handler_async import process_chat_async
+
+    _seed()
+    try:
+        api = _make_api_mock()
+        api.chat_is_group = AsyncMock(return_value=False)
+        asyncio.run(process_chat_async(_ctx(), api, _card_parsed()))
+        kw = api.send_quick_cmd_card.await_args.kwargs
+        assert kw.get("chat_id") == "", f"私聊不该指定 chat_id: {kw}"
+    finally:
+        _clean()
+
+
+def test_chat_lookup_failure_falls_back_to_dm():
+    """回查失败/渠道不支持：退回旧行为发私聊，不得把命令整条打断。"""
+    from unittest.mock import AsyncMock
+
+    from src.domains.runtime.im.handler_async import process_chat_async
+
+    _seed()
+    try:
+        api = _make_api_mock()
+        api.chat_is_group = AsyncMock(side_effect=RuntimeError("chat api down"))
+        asyncio.run(process_chat_async(_ctx(), api, _card_parsed()))
+        kw = api.send_quick_cmd_card.await_args.kwargs
+        assert kw.get("chat_id") == "", f"回查失败应退回私聊: {kw}"
+    finally:
+        _clean()
+
+
+# ---- 渠道侧回查：chat_mode 判定 + 缓存 ----
+
+
+class _Get:
+    def __init__(self, payloads):
+        self.payloads = payloads if isinstance(payloads, list) else [payloads]
+        self.calls = 0
+        self.url = ""
+
+    def get(self, url, **kwargs):
+        self.url = url
+        payload = self.payloads[min(self.calls, len(self.payloads) - 1)]
+        self.calls += 1
+        if isinstance(payload, Exception):
+            raise payload
+        resp = _Resp(payload)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return resp
+
+            async def __aexit__(self, *a):
+                return False
+
+        return _Ctx()
+
+
+class _GetSession:
+    def __init__(self, payloads):
+        self.last = _Get(payloads)
+
+    def get(self, url, **kwargs):
+        return self.last.get(url, **kwargs)
+
+
+def test_channel_chat_mode_group_is_group():
+    from src.domains.runtime.im.feishu_async import BotContext
+
+    session = _GetSession({"code": 0, "data": {"chat_mode": "group"}})
+    api = _feishu_api(session)
+    _seed()
+    try:
+        assert asyncio.run(api.is_group_chat(BotContext(app_id="a", app_secret="s"), "oc_grp")) is True
+        assert "/im/v1/chats/oc_grp" in session.last.url
+        # 缓存命中：第二次不再打接口
+        assert asyncio.run(api.is_group_chat(BotContext(app_id="a", app_secret="s"), "oc_grp")) is True
+        assert session.last.calls == 1, "同一会话必须走缓存"
+    finally:
+        _clean()
+
+
+def test_channel_chat_mode_p2p_and_error_are_dm():
+    from src.domains.runtime.im.feishu_async import BotContext
+
+    ctx = BotContext(app_id="a", app_secret="s")
+    api = _feishu_api(_GetSession({"code": 0, "data": {"chat_mode": "p2p"}}))
+    _seed()
+    try:
+        assert asyncio.run(api.is_group_chat(ctx, "oc_dm")) is False
+        api2 = _feishu_api(_GetSession({"code": 230002, "msg": "chat not found"}))
+        assert asyncio.run(api2.is_group_chat(ctx, "oc_unknown")) is False
+        api3 = _feishu_api(_GetSession(RuntimeError("network down")))
+        assert asyncio.run(api3.is_group_chat(ctx, "oc_err")) is False
+        assert asyncio.run(api3.is_group_chat(ctx, "")) is False
+    finally:
+        _clean()
