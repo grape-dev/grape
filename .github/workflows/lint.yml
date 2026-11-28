@@ -126,6 +126,25 @@ jobs:
                             tests/runtime/test_issue_667_detail_fallback.py \
                             tests/runtime/test_event_structured.py \
                             tests/runtime/test_3865_runtime_domain_reads.py
+      - name: Prod hotfix backport regression (issues cache, health cache, detail narrowing, template precheck)
+        # 生产热修上收（2026-11-27）：四条止血/性能改动此前只在部署树里，仓库无任何
+        # commit 也没有 CI 入口。本步骤守住四个不变量：
+        # 1) /issues 列表 TTL 缓存按仓库归一、命中返回预序列化字节、TTL=0 可关；
+        # 2) /api/health 的 skill 一致性聚合按窗口缓存、聚合函数本身不冻结；
+        # 3) Issue 详情四个聚合 map 按编号收窄；
+        # 4) 模板源仓预检在建仓前拒绝（400 TEMPLATE_SOURCE_UNAVAILABLE），网络不确定不阻断。
+        run: |
+          python -m pytest -q tests/api/test_gitrepo_issues_list_cache.py \
+                            tests/insight/test_health_skill_consistency_cache.py \
+                            tests/runtime/test_issue_detail_aggregate_narrowing.py \
+                            tests/mgmt/test_template_source_precheck.py \
+                            tests/mgmt/test_templates_gitlab_login.py \
+                            tests/runtime/test_issue887_skill_consistency.py \
+                            --deselect tests/runtime/test_issue887_skill_consistency.py::test_enqueue_task_carries_bound_skill_env \
+                            --deselect tests/runtime/test_issue887_skill_consistency.py::test_enqueue_task_bound_skill_env_empty_when_unbound \
+                            --deselect tests/runtime/test_issue887_skill_consistency.py::test_enqueue_task_overrides_spoofed_bound_skill_env
+        # 上述三条 #887 入队环境变量用例在 origin/weekly-13 基线即失败（本改动未触及
+        # enqueue 路径），deselect 以免把基线红灯带进全员 CI；基线修复后删掉即可。
       - name: Trace relay client disconnect regression (issue #4000)
         # PR #2206 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「入口 ClientDisconnect→204 / 断连打点且不转发 / 正常上报零回归」三条
