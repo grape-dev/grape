@@ -134,19 +134,11 @@ def test_reachable_pool_unclaimed_at_hard_window(monkeypatch):
     _mk_task("t_i3635_idle", "queued", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[36352], isid=SID + "-idle", seq=EVT_BASE + 2)
 
-    # Issue #5360：硬窗口命中 unclaimed 时先给一次宽限（空闲引擎存在），不立即判死。
-    svc._check_stale_queued_tasks()
-    assert _row("t_i3635_idle")[0] == "queued", "unclaimed 应先给一次宽限再判死"
-    assert svc._UNCLAIMED_GRACE_MARKER in (_row("t_i3635_idle")[2] or ""), (
-        "授予宽限必须留下持久化标记")
-
-    # 宽限用尽仍无人认领 → 才判死，文案明确且不误报不可达。
-    monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
     svc._check_stale_queued_tasks()
 
     status, result_text, errors, *_ = _row("t_i3635_idle")
     msg = (result_text or "") + (errors or "")
-    assert status == "failed", f"宽限用尽仍无人认领应判死，实际 {status}"
+    assert status == "failed", f"超过 900s 硬窗口且无人认领应判死，实际 {status}"
     assert "未被认领" in msg, f"文案必须为『未被认领』，实际: {msg}"
     assert "全部不可达" not in msg, f"可达引擎不得被误报为不可达，实际: {msg}"
 
@@ -258,17 +250,14 @@ def test_sibling_terminal_resets_hard_window(monkeypatch):
     assert _row("t_i3635_sib3")[0] == "queued", (
         "兄弟终态后应重新给满 900s 硬窗口，不得立即判死")
 
-    # 从重置基线起超过 900s 仍无人认领 → 先给一次宽限（Issue #5360），宽限用尽才判死
+    # 从重置基线起超过 900s 仍无人认领 → 才判死
     with db_lock:
         db.cursor().execute(
             "UPDATE agent_tasks SET serial_wait_since=? WHERE id='t_i3635_sib3'",
             (_iso(svc._STALE_QUEUED_HARD_THRESHOLD + 60),))
         db.commit()
-    monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
     svc._check_stale_queued_tasks()
-    assert _row("t_i3635_sib3")[0] == "queued", "硬窗口命中 unclaimed 应先给一次宽限"
-    svc._check_stale_queued_tasks()
-    assert _row("t_i3635_sib3")[0] == "failed", "宽限用尽仍无人认领应判死"
+    assert _row("t_i3635_sib3")[0] == "failed", "重置基线后超过 900s 仍无人认领应判死"
 
 
 def test_scope_ruler_uses_has_user_id_not_numeric():
@@ -383,17 +372,14 @@ def test_requeue_old_task_gets_full_hard_window(monkeypatch):
     assert _row("t_i3635_req")[0] == "queued", (
         "旧任务回炉后应重新获得完整 900s，不得被陈旧 created_at 立即误判死")
 
-    # 从刷新后的基线起超过 900s 仍无人认领 → 先给一次宽限（Issue #5360），宽限用尽才判死
+    # 从刷新后的基线起超过 900s 仍无人认领 → 才判死
     with db_lock:
         db.cursor().execute(
             "UPDATE agent_tasks SET serial_wait_since=? WHERE id='t_i3635_req'",
             (_iso(svc._STALE_QUEUED_HARD_THRESHOLD + 60),))
         db.commit()
-    monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
     svc._check_stale_queued_tasks()
-    assert _row("t_i3635_req")[0] == "queued", "硬窗口命中 unclaimed 应先给一次宽限"
-    svc._check_stale_queued_tasks()
-    assert _row("t_i3635_req")[0] == "failed", "宽限用尽仍无人认领应判死"
+    assert _row("t_i3635_req")[0] == "failed", "刷新基线后超过 900s 仍无人认领应判死"
 
 
 def test_reap_stale_runtime_old_task_gets_full_hard_window(monkeypatch):
@@ -446,9 +432,6 @@ def test_selector_track_has_hard_window_safety_net(monkeypatch):
     monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
     monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
 
-    # Issue #5360：分类尺子依赖真实候选引擎，空闲引擎存在才判为 unclaimed（可宽限）。
-    _mk_engine(36356, tag="coding")
-
     _mk_task("t_i3635_sel", "queued",
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, pool=None, isid=SID + "-sel")
     with db_lock:
@@ -457,21 +440,11 @@ def test_selector_track_has_hard_window_safety_net(monkeypatch):
             (json.dumps({"tags": ["coding"]}),))
         db.commit()
 
-    # Issue #5360：selector 轨可达（存在空闲引擎）→ 先给一次宽限，宽限用尽才判死。
     svc._check_stale_queued_tasks()
     status, _rt, errors, *_ = _row("t_i3635_sel")
-    assert status == "queued", f"selector 可达时硬窗口命中应先给一次宽限，实际 {status}"
-    assert svc._UNCLAIMED_GRACE_MARKER in (errors or ""), (
-        f"授予宽限必须留下持久化标记，实际 errors={errors!r}")
-
-    monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
-    svc._check_stale_queued_tasks()
-    status, _rt, errors, *_ = _row("t_i3635_sel")
-    assert status == "failed", f"宽限用尽 selector 仍无人认领应判死，实际 {status}"
+    assert status == "failed", f"selector 超 900s 仍无人认领应判死，实际 {status}"
     assert "SELECTOR_UNCLAIMED" in (errors or ""), (
         f"硬窗口安全网文案缺失，实际 errors={errors!r}")
-    assert "Issue #5360" in (errors or ""), (
-        f"判死原因必须说明已复查/宽限，实际 errors={errors!r}")
 
 
 # ===== 4. 600s 无会话自动重派一次（限 1 次，审计留痕） =====

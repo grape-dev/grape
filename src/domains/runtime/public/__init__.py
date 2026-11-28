@@ -6248,8 +6248,7 @@ def dashboard_failed_tasks(repo_keys=None, org_id=None) -> list[tuple]:
     with _any_cursor() as c:
         c.execute(
             "SELECT id, agent_type, runtime_id, started_at, completed_at, repo_key, issue_id, "
-            "event_seq, result_text, exit_code, errors, "
-            "(SELECT e.failure_info FROM events e WHERE e.seq = agent_tasks.event_seq) AS failure_info "
+            "event_seq, result_text, exit_code, errors "
             f"FROM agent_tasks {where} ORDER BY completed_at DESC", params)
         return [tuple(r) for r in (c.fetchall() or [])]
 
