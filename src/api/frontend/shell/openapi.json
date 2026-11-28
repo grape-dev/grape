@@ -896,6 +896,16 @@
               "default": 0,
               "title": "Refresh"
             }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
           }
         ],
         "responses": {
@@ -1239,6 +1249,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -1283,12 +1305,142 @@
         "summary": "List managed repositories",
         "description": "Lists repositories hosted by the platform for the current user.",
         "operationId": "repos_managed",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/repos/favorite": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Favorite a project",
+        "description": "Issue #4962: idempotently marks the repository as a favorite for the current user. Repeated favorite keeps the original favorite_at, so ordering is stable.",
+        "operationId": "repos_favorite_add",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "<provider>:<owner>/<repo> key from the project list",
+              "title": "Repo Key"
+            },
+            "description": "<provider>:<owner>/<repo> key from the project list"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Unfavorite a project",
+        "description": "Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success.",
+        "operationId": "repos_favorite_remove",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "<provider>:<owner>/<repo> key from the project list",
+              "title": "Repo Key"
+            },
+            "description": "<provider>:<owner>/<repo> key from the project list"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -2058,6 +2210,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -2118,6 +2282,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "requestBody": {
@@ -8663,6 +8839,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -8723,6 +8911,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "requestBody": {
@@ -14825,6 +15025,19 @@
               "title": "Scene Id"
             },
             "description": "Issue #1077-S：只返回该场景的流水线（含 active/history/统计口径）；空=全仓（旧行为）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "带平台前缀的仓库键（如 github:owner/repo）。给定时只查该平台仓库的数据（同名跨平台仓隔离）；缺省保持跨平台合并（历史行为）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "带平台前缀的仓库键（如 github:owner/repo）。给定时只查该平台仓库的数据（同名跨平台仓隔离）；缺省保持跨平台合并（历史行为）"
           }
         ],
         "responses": {
@@ -34506,6 +34719,16 @@
           "full_name": {
             "type": "string",
             "title": "Full Name"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "default": ""
           }
         },
         "type": "object",
@@ -36946,16 +37169,14 @@
   },
   "x-changelog": {
     "version": "2.3.0a1",
-    "added": [
-      "/api/runs/{run_id}"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 409,
+  "x-endpoint-count": 410,
   "x-groups": [
     "a2a",
     "agents",
@@ -36992,6 +37213,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "5479ff340",
-  "x-generated-at": "2026-11-27T11:43:33.774184+00:00"
+  "x-source-commit": "a0f450f3f",
+  "x-generated-at": "2026-11-28T09:06:41.230555+00:00"
 }

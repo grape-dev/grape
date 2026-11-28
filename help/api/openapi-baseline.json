@@ -896,6 +896,16 @@
               "default": 0,
               "title": "Refresh"
             }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
           }
         ],
         "responses": {
@@ -1239,6 +1249,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -1283,12 +1305,142 @@
         "summary": "List managed repositories",
         "description": "Lists repositories hosted by the platform for the current user.",
         "operationId": "repos_managed",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/repos/favorite": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Favorite a project",
+        "description": "Issue #4962: idempotently marks the repository as a favorite for the current user. Repeated favorite keeps the original favorite_at, so ordering is stable.",
+        "operationId": "repos_favorite_add",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "<provider>:<owner>/<repo> key from the project list",
+              "title": "Repo Key"
+            },
+            "description": "<provider>:<owner>/<repo> key from the project list"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Unfavorite a project",
+        "description": "Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success.",
+        "operationId": "repos_favorite_remove",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "<provider>:<owner>/<repo> key from the project list",
+              "title": "Repo Key"
+            },
+            "description": "<provider>:<owner>/<repo> key from the project list"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -2058,6 +2210,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -2118,6 +2282,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "requestBody": {
@@ -8663,6 +8839,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -8723,6 +8911,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "requestBody": {
@@ -14825,6 +15025,19 @@
               "title": "Scene Id"
             },
             "description": "Issue #1077-S：只返回该场景的流水线（含 active/history/统计口径）；空=全仓（旧行为）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "带平台前缀的仓库键（如 github:owner/repo）。给定时只查该平台仓库的数据（同名跨平台仓隔离）；缺省保持跨平台合并（历史行为）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "带平台前缀的仓库键（如 github:owner/repo）。给定时只查该平台仓库的数据（同名跨平台仓隔离）；缺省保持跨平台合并（历史行为）"
           }
         ],
         "responses": {
@@ -16717,7 +16930,7 @@
           "scenes"
         ],
         "summary": "Get scene detail",
-        "description": "Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758: each node additionally exposes resolvable (bool) and scope_check{ok,skill,actual_scope,expected_scope,reason}; resolvable=false means the node skill conflicts with the repo scene scope under the single judge (scene_skill_scope.evaluate): a user-scope skill is rejected even when explicitly bound by an active skill_id or owned by the caller, and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.",
+        "description": "Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758/#4041: each node additionally exposes resolvable (bool), skill_scope, skill_owner, is_user_skill and scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason} under the single judge (scene_skill_scope.evaluate). Issue #4041: a user-scope skill with a valid explicit skill_id is allowed (resolvable=true, is_user_skill=true) because the whole repo shares that personal asset; name-only user-scope skills are still rejected and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.",
         "operationId": "scenes_detail",
         "parameters": [
           {
@@ -17999,7 +18212,7 @@
           "issues"
         ],
         "summary": "Update issue status",
-        "description": "Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.",
+        "description": "Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled/failed flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.",
         "operationId": "issues_status",
         "parameters": [
           {
@@ -18230,8 +18443,8 @@
         "tags": [
           "issues"
         ],
-        "summary": "Resume cancelled issue",
-        "description": "Resumes a cancelled requirement from its pre-cancel stage.",
+        "summary": "Resume cancelled or failed issue",
+        "description": "Resumes a cancelled or failed requirement from its last completed stage.",
         "operationId": "issues_resume",
         "parameters": [
           {
@@ -19175,7 +19388,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|)?$",
+              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)?$",
               "default": "",
               "title": "Status"
             }
@@ -19379,7 +19592,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|)$",
+              "pattern": "^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)$",
               "default": "",
               "title": "Status"
             }
@@ -21321,6 +21534,59 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/runs/{run_id}": {
+      "get": {
+        "tags": [
+          "runs"
+        ],
+        "summary": "Run status by run_id (read-only)",
+        "description": "Read-only reverse lookup: run_id -> task / takeover session / events / commits / pull requests / artifacts. Repo-scoped: session token must match the run's repo; JWT/API key must manage the repo (403 otherwise; unknown run_id -> 404 run_not_found).",
+        "operationId": "runs_status",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/api/takeover/sessions": {
@@ -30348,6 +30614,18 @@
             "title": "Source Event Seq",
             "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。",
             "default": 0
+          },
+          "allow_queue": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Queue",
+            "description": "Issue #4360：允许本地绑定引擎接管当前 stage 的 queued 节点。开启后，场景节点 engine_runtime_ids 命中本机时派发前 hold 形成接管窗口；默认关闭，未显式请求行为与现状一致。也可放 payload.allow_queue。三态：未传→环境变量；显式 false→禁用（覆盖 env=1）；显式 true→启用。"
           }
         },
         "type": "object",
@@ -32786,6 +33064,17 @@
             "type": "string",
             "title": "Issue Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -34107,9 +34396,12 @@
           },
           "allow_cross_issue": {
             "type": "boolean",
-            "default": false,
             "title": "Allow cross-issue write",
-            "description": "Allow dispatch writes across issues (guard)."
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           },
           "test_evidence": {
             "anyOf": [
@@ -34427,6 +34719,16 @@
           "full_name": {
             "type": "string",
             "title": "Full Name"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "default": ""
           }
         },
         "type": "object",
@@ -34577,6 +34879,17 @@
             "type": "string",
             "title": "Issue Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -34646,6 +34959,11 @@
             "type": "integer",
             "title": "Expected Event Seq",
             "default": 0
+          },
+          "allow_queue": {
+            "type": "boolean",
+            "title": "Allow Queue",
+            "default": false
           }
         },
         "type": "object",
@@ -34673,6 +34991,11 @@
             "type": "integer",
             "title": "Expected Event Seq",
             "default": 0
+          },
+          "allow_queue": {
+            "type": "boolean",
+            "title": "Allow Queue",
+            "default": false
           },
           "runtime_id": {
             "type": "integer",
@@ -35104,6 +35427,12 @@
             "type": "object",
             "title": "Engine Priorities",
             "default": {}
+          },
+          "artifacts": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Artifacts",
+            "default": {}
           }
         },
         "type": "object",
@@ -35403,6 +35732,11 @@
           "session_id": {
             "type": "string",
             "title": "Session Id",
+            "default": ""
+          },
+          "client_version": {
+            "type": "string",
+            "title": "Client Version",
             "default": ""
           }
         },
@@ -36647,6 +36981,17 @@
             "type": "string",
             "title": "Summary",
             "default": ""
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
           }
         },
         "type": "object",
@@ -36824,14 +37169,17 @@
   },
   "x-changelog": {
     "version": "2.3.0a1",
-    "added": [],
+    "added": [
+      "/api/repos/favorite",
+      "/api/runs/{run_id}"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
     "baseline_available": true
   },
-  "x-endpoint-count": 408,
+  "x-endpoint-count": 410,
   "x-groups": [
     "a2a",
     "agents",
@@ -36857,6 +37205,7 @@
     "plugins",
     "project",
     "repos",
+    "runs",
     "runtime",
     "sandbox",
     "scenes",
@@ -36867,8 +37216,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "1cf54729d",
-  "x-generated-at": "2026-11-26T10:39:18.902419+00:00",
-  "change_reason": "add organization repository analysis branch selection fields and branch update endpoint",
-  "updated_at": "2026-11-26T10:39:18.905615+00:00"
+  "x-source-commit": "a0f450f3f",
+  "x-generated-at": "2026-11-28T09:06:25.490468+00:00",
+  "change_reason": "Issue #4962 add repo favorite/unfavorite endpoints (PUT/DELETE /api/repos/favorite)",
+  "updated_at": "2026-11-28T09:06:25.494338+00:00"
 }
