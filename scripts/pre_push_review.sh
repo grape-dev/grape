@@ -15,7 +15,9 @@ FAIL=0
 
 # ── ① 门禁（架构守护同款硬检查）─────────────────────────────
 echo "── [1/4] 提交门禁（production-architecture-guardian 同款）"
-bash scripts/pre_commit_guard.sh $(git diff --name-only HEAD 2>/dev/null | grep '\.py$' | tr '\n' ' ') || FAIL=1
+# 已删除文件过滤出 FILES（parse error 噪音消除）
+_push_files=$(git diff --name-only HEAD 2>/dev/null | grep '\.py$' | while read -r _p; do [ -f "$_p" ] && echo "$_p"; done | tr '\n' ' ')
+bash scripts/pre_commit_guard.sh $_push_files || FAIL=1
 
 # ── ② 合规快查（openspec-pr-reviewer §0/§1 核心项本地等价）──
 echo "── [2/4] 合规快查（openspec §0 凭据 / §3-8 开发机路径）"
