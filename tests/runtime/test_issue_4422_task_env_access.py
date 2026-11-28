@@ -10,7 +10,14 @@
 7. 历史 runtime（credential_id=0）：owner 退化放行并计 legacy 指标；
 8. 同口径端点（state / complete / fail / skill-zip / messages / progress /
    usage / start / requeue）跨归属请求同样 404；
-9. 拒绝分支有 warning 日志（含 reason）与 runtime_task_access_denied_total{reason}。
+9. 拒绝分支有 warning 日志（含 reason）与 grape_runtime_task_access_denied_total{reason}。
+
+[PR #2326 审查修复回填]
+10. v2 端点（complete-v2/fail-v2/progress-v2）归属校验先于 uid 校验：
+    跨归属请求 404（同形），不再暴露 403 TASK_ENGINE_UID_MISMATCH（Spec-1）；
+11. 规则 4 owner 退化不限 scope：global scope 凭据对齐任务 owner 的 legacy
+    runtime 任务放行并计 legacy；跨账号仍 404（Spec-3）；
+12. 指标名带 grape_ 前缀（S1）：注册进 insight registry 的收集器可按名读取。
 """
 import hashlib
 import secrets
@@ -42,6 +49,7 @@ def _clean():
         "DELETE FROM agent_runtimes WHERE credential_id IN "
         "(SELECT id FROM runtime_credentials WHERE name LIKE 'b4422-%')",
         "DELETE FROM agent_runtimes WHERE id IN (SELECT runtime_id FROM agent_tasks WHERE id LIKE 't4422-%')",
+        "DELETE FROM agent_runtimes WHERE name LIKE 'b4422-legacy%'",
         "DELETE FROM runtime_credentials WHERE name LIKE 'b4422-%'",
     )
     def _run():
@@ -78,6 +86,20 @@ def _insert_task(task_id, runtime_id, account, user_id, status="running"):
             (task_id, "s-" + task_id, runtime_id, "p", status, account, user_id,
              "gitcode:b4422/demo"))
         db.commit()
+
+
+def _insert_legacy_runtime(host_name="b4422-legacy-host") -> int:
+    """直插一条 legacy runtime 行（credential_id=0），host_name 独立避免与本机
+    直连探测行撞 UNIQUE(credential_id, name, scope, owner_id, host_name)。"""
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO agent_runtimes (credential_id, name, display_name, installed, "
+            "status, host_name) VALUES (0, 'b4422-legacy-engine', 'b4422-legacy', 1, "
+            "'online', ?)",
+            (host_name,))
+        db.commit()
+        return c.lastrowid
 
 
 def _env(client, task_id, token):
@@ -276,3 +298,114 @@ class TestDenyObservability:
             assert ta._install(registry) is True
             # 幂等
             assert ta._install(registry) is False
+
+    def test_metric_names_carry_grape_prefix(self):
+        # [PR #2326 审查修复 · S1] 指标名必须带 grape_ 前缀（全仓 Counter 规范）
+        from src.domains.runtime import task_access as ta
+        assert ta.DENIED_METRIC == "grape_runtime_task_access_denied_total"
+        assert ta.LEGACY_METRIC == "grape_runtime_task_access_legacy_runtime_total"
+        from src.domains.insight.observability import registry
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ta, "_INSTALLS", [])
+            ta._install(registry)
+        # prometheus_client 会剥掉 Counter 名的 _total 后缀作为 metric name
+        _names = {m.name for m in registry.collect()}  # type: ignore[attr-defined]
+        assert ta.DENIED_METRIC[: -len("_total")] in _names
+        assert ta.LEGACY_METRIC[: -len("_total")] in _names
+
+
+class TestV2EndpointAccessOrder:
+    """[PR #2326 审查修复 · Spec-1] v2 端点归属校验先于 uid 校验。
+
+    跨归属请求必须 404（与任务不存在同形），不得先暴露
+    403 TASK_ENGINE_UID_MISMATCH（泄露任务存在性 + 真实 engine_uid）。
+    """
+
+    def test_v2_cross_credential_404_before_uid_mismatch(self, world):
+        _insert_task("t4422-v2a", world["rt_alice"], "alice4422", "1001")
+        # uid 与任务行快照不一致（若 uid 校验先行会得到 403 泄露）
+        h = {"Authorization": f"Bearer {world['g2']}"}
+        for method, path, payload in (
+            ("post", "/api/runtime/tasks/t4422-v2a/complete-v2",
+             {"result_text": "x", "exit_code": 0, "engine_uid": "someone-else-uid"}),
+            ("post", "/api/runtime/tasks/t4422-v2a/fail-v2",
+             {"error": "x", "engine_uid": "someone-else-uid"}),
+            ("post", "/api/runtime/tasks/t4422-v2a/progress-v2",
+             {"summary": "s", "engine_uid": "someone-else-uid"}),
+        ):
+            r = world["client"].request(method, path, headers=h, json=payload)
+            assert r.status_code == 404, (path, r.status_code, r.text)
+            assert r.json() == {"detail": "not found"}
+            assert "engine_uid" not in r.text and "TASK_ENGINE_UID_MISMATCH" not in r.text
+
+    def test_v2_task_not_found_same_shape(self, world):
+        h = {"Authorization": f"Bearer {world['g2']}"}
+        r = world["client"].post("/api/runtime/tasks/t4422-v2missing/complete-v2",
+                                  headers=h, json={"result_text": "x", "engine_uid": "u"})
+        assert r.status_code == 404
+        assert r.json() == {"detail": "not found"}
+
+    def test_v2_owner_credential_uid_mismatch_still_403(self, world):
+        # 归属通过的调用方（runtime 锚），uid 不一致仍按 #1011 语义 403——
+        # 归属校验先行只消除跨归属泄露面，不吞掉合法调用方的 uid 守卫。
+        # 任务行需先有 engine_uid 快照（空 uid 走 legacy 兼容放行，测不出 403）。
+        _insert_task("t4422-v2b", world["rt_g1"], "alice4422", "1001")
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_tasks SET engine_uid='real-engine-uid' "
+                      "WHERE id='t4422-v2b'")
+            db.commit()
+        r = world["client"].post(
+            "/api/runtime/tasks/t4422-v2b/complete-v2",
+            headers={"Authorization": f"Bearer {world['g1']}"},
+            json={"result_text": "x", "exit_code": 0, "engine_uid": "someone-else-uid"})
+        assert r.status_code == 403
+        assert "TASK_ENGINE_UID_MISMATCH" in r.text
+
+
+class TestLegacyRule4ScopeCaliber:
+    """[PR #2326 审查修复 · Spec-3] 规则 4 owner 退化不限 scope。
+
+    legacy runtime 行（credential_id 空/0）唯一剩余归属锚是 owner：
+    global scope 凭据 owner 对齐任务 owner → 放行并计 legacy；
+    跨账号 → 404。register upsert 键为 (credential_id, name)，legacy 行
+    不会回填自愈，若按 scope 收窄将对其任务全线 404。
+    """
+
+    def test_legacy_runtime_global_scope_owner_allowed_and_counted(self, world):
+        # global scope 凭据（g1）+ 直插 legacy runtime 行（credential_id=0）：
+        # 凭据 owner_name 对齐任务 account → 规则 4 owner 退化放行 + 计数（不限 scope）
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE runtime_credentials SET owner_name='alice4422' "
+                      "WHERE name='b4422-g1'")
+            db.commit()
+        _rid = _insert_legacy_runtime()
+        _insert_task("t4422-l1", _rid, "alice4422", "1001")
+        from src.domains.runtime import task_access as ta
+        with pytest.MonkeyPatch.context() as mp:
+            legacy_calls = []
+            mp.setattr(ta, "_inc_legacy", lambda: legacy_calls.append(1))
+            r = _env(world["client"], "t4422-l1", world["g1"])
+        assert r.status_code == 200, r.text
+        assert legacy_calls, "global scope legacy owner 退化放行应计数"
+
+    def test_legacy_runtime_global_scope_cross_account_denied(self, world):
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE runtime_credentials SET owner_name='alice4422' "
+                      "WHERE name='b4422-g1'")
+            db.commit()
+        _rid = _insert_legacy_runtime("b4422-legacy-host2")
+        _insert_task("t4422-l2", _rid, "bob4422", "2002")
+        r = _env(world["client"], "t4422-l2", world["g1"])
+        assert r.status_code == 404
+        assert r.json() == {"detail": "not found"}
+
+    def test_non_legacy_global_scope_still_cross_runtime_denied(self, world):
+        # 规则 3 仅 user scope：非 legacy 行 + global scope 跨 runtime 依旧拒绝
+        # （规则 4 放宽不等于 global 家族互通行）
+        _insert_task("t4422-l3", world["rt_g1"], "alice4422", "1001")
+        r = _env(world["client"], "t4422-l3", world["g2"])
+        assert r.status_code == 404
+        assert r.json() == {"detail": "not found"}
