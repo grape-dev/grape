@@ -119,7 +119,7 @@ def _clip(v: Any, n: int = 60) -> str:
 
 def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 0,
                conv_id: str = "", note: str = "", numbered: bool = False,
-               issue_title: str = "", pr_titles: Optional[Iterable[str]] = None) -> Any:
+               issue_title: str = "", pr_titles: Iterable[str] | None = None) -> Any:
     """通知内容 → Card IR（同一份内容各渠道自行渲染，业务层不出现平台格式）。"""
     from src.domains.runtime.im.channel.card import (
         Action, ButtonStyle, Card, Tone, fields_block, row_block, select_block,
@@ -434,7 +434,7 @@ async def _deliver(engine, target: dict, chat_id: str, card,
 
 def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
                   conv_id: str, uid: int | str, note: str,
-                  issue_title: str = "", pr_titles: Optional[Iterable[str]] = None) -> dict:
+                  issue_title: str = "", pr_titles: Iterable[str] | None = None) -> dict:
     """入队 payload（键集 = _PAYLOAD_KEYS，消费侧 build_cards_from_payload 同口径）。
 
     ``user_id`` 统一走 ``norm_uid``：数字仍是 int（兼容既有消费侧），UUID 保留字符串
@@ -486,7 +486,7 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                          repo_key: str, issue_number: int, conv_id: str,
                          note: str, eng, dedupe: bool, OB,
                          issue_title: str = "",
-                         pr_titles: Optional[Iterable[str]] = None) -> None:
+                         pr_titles: Iterable[str] | None = None) -> None:
     """单渠道：入队 → 认领 → 投递 → 落终态（notify_user 的循环体，QA #1314 S2 抽取）。"""
     sent: list = target.setdefault("_sent", [])
     failed: list = target.setdefault("_failed", [])
@@ -628,7 +628,7 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
                       targets: Optional[Iterable[dict]] = None,
                       engine: Any = None, dedupe: bool = True,
                       issue_title: str = "",
-                      pr_titles: Optional[Iterable[str]] = None) -> dict:
+                      pr_titles: Iterable[str] | None = None) -> dict:
     """主动通知该用户的全部已连接渠道（每渠独立成败）。
 
     targets：测试/特殊场景显式指定（[{installation_id, channel_type, chat_id?}]）；

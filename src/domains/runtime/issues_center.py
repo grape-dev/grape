@@ -2527,7 +2527,7 @@ def _pr_nums_from_notify_text(*texts) -> list:
     nums: list = []
     for t in texts:
         for m in _re.finditer(r"(?:pulls?/|merge_requests/|PR\s*#?|!)(\d{1,6})",
-                              str(t or ""), _re.I):
+                              str(t or ""), _re.IGNORECASE):
             n = int(m.group(1))
             if n and n not in nums:
                 nums.append(n)
@@ -2551,7 +2551,7 @@ def _resolve_pr_titles(repo_key: str, *texts) -> list:
         for n in nums:
             try:
                 detail = client.get_pr(int(n))
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - best effort, remote errors only drop the title
                 log.warning(f"[im-notify] pr title lookup #{n} error: {e}")
                 continue
             if not isinstance(detail, dict) or detail.get("error"):
@@ -2559,7 +2559,7 @@ def _resolve_pr_titles(repo_key: str, *texts) -> list:
             _t = str(detail.get("title") or "").strip()
             out.append((f"#{n} {_t}".strip())[:120])
         return out
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - never block a notification on title lookup
         log.warning(f"[im-notify] resolve pr titles repo={repo_key} failed: {e}")
         return []
 

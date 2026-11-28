@@ -2019,12 +2019,12 @@ class ImEngine:
             except Exception:
                 legacy_db = None
             _chat_type = msg.source.chat_type
-            _kw: dict = dict(
-                account=ctx.app_id, msg_id=msg_id,
-                sender_open_id=msg.source.sender_id,
-                card_value=_card_value_of(msg), action_token=_action_token_of(msg),
-                channel_type=str(getattr(_ctype, "value", _ctype) or ""),
-            )
+            _kw: dict = {
+                "account": ctx.app_id, "msg_id": msg_id,
+                "sender_open_id": msg.source.sender_id,
+                "card_value": _card_value_of(msg), "action_token": _action_token_of(msg),
+                "channel_type": str(getattr(_ctype, "value", _ctype) or ""),
+            }
             if _accepts_kwarg(fn, "chat_type"):
                 # /help 这类命令要知道会话类型：群里必须回到群里，不能只发私聊
                 _kw["chat_type"] = str(getattr(_chat_type, "value", _chat_type) or "")
