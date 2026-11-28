@@ -9028,3 +9028,79 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
     )
 
     return _impl(dispatch, targets, terminal_status)
+
+
+# ── A8 读侧统一口径（架构守护 Medium#4 整改 2026-11-28）─────────────────
+# API 聚合层（pipeline_status）不得再直连 engine 私有模块；终态语义读侧符号
+# 在此透出，engine 内部重构只改本文件的 import 即可保持 API 稳定。
+
+def terminal_fields(*args, **kwargs):
+    """运行时终态三元组（finish_reason/terminal/stalled）读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import terminal_fields as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def terminal_text_of(value) -> str:
+    """finish_reason 文案（text_of）读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import text_of as _impl
+
+    return _impl(value)
+
+
+def completion_mismatch(*args, **kwargs):
+    """completed 截断/超时失配判定读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import (
+        completion_mismatch as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def blocked_error_codes() -> frozenset:
+    """阻塞类错误码集合（BLOCKED_ERROR_CODES）读侧透出。"""
+    from src.domains.runtime.engine.stall_observe import (
+        BLOCKED_ERROR_CODES as _impl,
+    )
+
+    return _impl
+
+
+# A8 读侧透出（续）：stall 观测判定四件套（pipeline_status 展示用）。
+
+def stall_compute_progress_snapshot(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        compute_progress_snapshot as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_evaluate(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import evaluate_stall as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def stall_effective_threshold(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        effective_threshold as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_threshold_sec(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        stall_threshold_sec as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_observe_enabled() -> bool:
+    from src.domains.runtime.engine.stall_observe import (
+        stall_observe_enabled as _impl,
+    )
+
+    return _impl()

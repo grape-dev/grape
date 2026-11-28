@@ -597,6 +597,30 @@ _FEATURE_BRANCH_PREFIX = "feat/issue-"
 _BASELINE_REPLAY_GIT_TIMEOUT = 300
 
 
+# A13 观测接入（架构守护 BLOCKED#2 整改 2026-11-28）：基线自愈结果计数。
+# 注册失败降级 None 不阻断自愈路径；模式对齐 takeover_window.py / stale_uid.py。
+_baseline_self_heal_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    from prometheus_client import Counter as _PC
+    from src.domains.insight import public as _obs_public
+    _baseline_self_heal_total = _PC(
+        "grape_runtime_baseline_self_heal_total",
+        "baseline self-heal attempts by stage and strategy",
+        ["stage", "strategy"], registry=_obs_public.prometheus_registry())
+except Exception as _e:  # noqa: BLE001
+    _baseline_self_heal_total = None
+    log.warning(f"baseline self-heal counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def _metrics_self_heal_inc(stage: str, strategy: str) -> None:
+    if _baseline_self_heal_total is not None:
+        try:
+            _baseline_self_heal_total.labels(stage=stage, strategy=strategy).inc()
+        except Exception:
+            pass
+
+
+
 def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branch_name,
                                head, ahead, behind, token: str = "") -> bool:
     """Issue #4429：本流水线分支（feat/issue-*）真分叉时的自愈。
@@ -627,12 +651,14 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                     f"agent={agent_type} path={issue_dir} stage=preserve "
                     f"branch={branch_name} head={head} ahead={ahead} behind={behind} "
                     f"(refs/grape-preserved not written, refuse reset/replay)")
+        _metrics_self_heal_inc("refused", "no_preserve_ref")
         return False
     rb = _run_git(["-C", issue_dir, "rebase", f"origin/{expected}"], token=token, timeout=_BASELINE_REPLAY_GIT_TIMEOUT)
     if rb is not None and rb.returncode == 0:
         log.info(f"workspace.baseline_self_heal issue={issue_num} agent={agent_type} "
                  f"path={issue_dir} baseline={expected} strategy=rebase "
                  f"preserved={preserved or '-'} head={head} ahead={ahead} behind={behind}")
+        _metrics_self_heal_inc("healed", "rebase")
         return True
     # rebase 冲突/失败 → 回滚到分叉原点，改用 reset + 重放自有提交
     _run_git(["-C", issue_dir, "rebase", "--abort"], token=token)
@@ -663,6 +689,7 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                      f"path={issue_dir} baseline={expected} strategy=reset_replay "
                      f"commits={len(patches)} preserved={preserved or '-'} "
                      f"head={head} ahead={ahead} behind={behind}")
+            _metrics_self_heal_inc("healed", "reset_replay")
             return True
         # 重放失败：恢复原 tip（preserved ref 是提交不丢的最后保障），保持显式失败
         _run_git(["-C", issue_dir, "am", "--abort"], token=token)
@@ -700,6 +727,9 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                  f"issue={issue_num} (head aligned to delivery)")
         return
     # 显式 fetch 刷新该基线 ref（失败仅告警：只读 gitdir #2245/#1891，用 mirror 已有 refs 判）
+    # B2 数值来源（架构守护整改 2026-11-28）：fetch timeout=120/retries=2/
+    # base_delay=0.5 继承本文件既有镜像拉取口径（_BRANCH_MIRROR_FETCH_TIMEOUT
+    # 同族的慢镜像预算），非本批新策略值；保留原值不改行为。
     _run_git_retry(["-C", issue_dir, "fetch", "origin", expected], token=token, timeout=120,
                    repo_key=repo_key)
     tip_info = _baseline_tip_info(issue_dir, expected, token)

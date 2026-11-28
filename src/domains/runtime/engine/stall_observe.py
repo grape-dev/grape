@@ -92,6 +92,8 @@ _WORKSPACE_RE = re.compile(
     re.IGNORECASE)
 
 # 错误文本压缩上限（结构化原因只保留可读要点，完整原文仍在 result_text/errors）
+# B2 数值来源：对齐既有错误展示通道的单条预算（页面/IM 通知单条约 300 字符，
+# 加 20 字符余量）；仓库既有同族上限 400/200 同口径（见 _BLOCK_STREAM_HINT_LIMIT）。
 _BLOCK_MESSAGE_LIMIT = 320
 
 
@@ -137,6 +139,7 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         "retryable": False,
         "detected_at": _iso_now(),
     }
+    _metrics_blocked_inc(kind)
     if kind == BLOCK_KIND_CREDENTIAL:
         reason["rebind_url"] = "/#settings"
     return reason
@@ -180,6 +183,10 @@ _LONG_RUNNING_TOOL_TOKENS = (
     "pip install", "pytest", "cargo build", "docker build", "gradle", "mvn ",
     "deploy", "test", "integrate",
 )
+# B2 数值来源（架构守护整改 2026-11-28）：4x 放大系数为策略上界——长耗时构建
+# 类命令（terraform/build/cargo 等）按经验可到常规步骤的数倍，4x 取保守上界
+# 避免把慢编译误判为 stalled。<undecided: 需要长耗时工具命令占比的生产采样
+# 来校准；列入本 PR Pending decisions 待复核人签署>
 LONG_RUNNING_THRESHOLD_FACTOR = 4.0
 
 _TS_PARSE_FALLBACK = object()
@@ -319,6 +326,9 @@ def compute_progress_snapshot(task: Dict[str, Any],
 
 # ── 配置（阈值/开关） ────────────────────────────────────────────────────
 
+# B2 数值来源（架构守护整改 2026-11-28）：600s 策略上界，与 liveness 的
+# _DEFAULT_*_STALL_SECONDS 同值同源（任一判据超窗即 stalled，见该文件注释）。
+# <undecided: 同 liveness 待生产 stalled 分布采样后校准，待复核人签署>
 DEFAULT_STALL_THRESHOLD_SEC = 600.0
 DEFAULT_STALL_OBSERVE_ENABLED = True
 DEFAULT_BLOCKED_OBSERVE_ENABLED = True
@@ -636,6 +646,7 @@ def _append_task_error_entry(task_id: str, entry: Dict[str, Any], *,
                 return False
             errs.append(entry)
             # 与既有 errors 槽位口径一致：最多保留 5 条
+            # （B2 数值来源：agent_tasks.errors 槽位历史保留条数，仓内既有口径）
             c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                       (json.dumps(errs[-5:]), task_id))
             db.commit()
@@ -755,6 +766,8 @@ def _runtime_for(runtime_id: Any) -> Dict[str, Any]:
 
 
 #: running 任务错误流里出现阻塞类错误时的兜底观测（见 sweep 注释）。
+# B2 数值来源：IM/通知单条字符预算上界（同族上限：_BLOCK_MESSAGE_LIMIT=320
+# 页面错误行；两处同为「单条可读文本」预算口径，取整便于复核）。
 _BLOCK_STREAM_HINT_LIMIT = 400
 
 
@@ -805,6 +818,48 @@ def _append_stall_diagnostic(task_id: str, snapshot: Dict[str, Any], stall: Dict
                                     codes=_STALL_ERROR_CODES)
 
 
+# A13 观测接入（架构守护 BLOCKED#2 整改 2026-11-28）：stall / blocked 计数。
+# 注册失败降级 None 不阻断主路径；模式对齐 takeover_window.py / stale_uid.py。
+_stall_total = None
+_blocked_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    from prometheus_client import Counter as _PC
+    from src.domains.insight import public as _obs_public
+    _stall_total = _PC(
+        "grape_runtime_stall_total",
+        "stalled tasks observed by the stall observability sweep",
+        ["signal", "reason"], registry=_obs_public.prometheus_registry())
+    _blocked_total = _PC(
+        "grape_runtime_blocked_total",
+        "blocking-terminal classifications by error kind",
+        ["kind"], registry=_obs_public.prometheus_registry())
+except Exception as _e:  # noqa: BLE001
+    _stall_total = None
+    _blocked_total = None
+    try:
+        from src.kernel import logging as _lg
+    except Exception:
+        import logging as _lg
+    _lg.getLogger(__name__).warning(
+        f"stall/blocked counters unavailable: {type(_e).__name__}: {_e}")
+
+
+def _metrics_stall_inc(signal: str, reason: str) -> None:
+    if _stall_total is not None:
+        try:
+            _stall_total.labels(signal=signal, reason=reason).inc()
+        except Exception:
+            pass
+
+
+def _metrics_blocked_inc(kind: str) -> None:
+    if _blocked_total is not None:
+        try:
+            _blocked_total.labels(kind=kind).inc()
+        except Exception:
+            pass
+
+
 def sweep_stall_observability(now_epoch: Optional[float] = None,
                               cfg: Optional[Dict[str, Any]] = None) -> int:
     """Issue #4412：running 任务静默停摆巡检（只观测/留痕/通知，不重派）。
@@ -842,6 +897,7 @@ def sweep_stall_observability(now_epoch: Optional[float] = None,
         repo_key = str(task.get("repo_key") or "")
         issue_id = str(task.get("issue_id") or "")
         issue_number = issue_id.lstrip("#") if issue_id else 0
+        _metrics_stall_inc(str(stall.get("signal") or ""), str(stall.get("stall_reason") or ""))
         text = build_stalled_notification_text(
             snapshot, stall, repo_key=repo_key, issue_number=issue_number)
         record_observability_timeline(

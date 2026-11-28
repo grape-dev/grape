@@ -402,7 +402,7 @@ def build_task_ref(task_id, task_status, exit_code=None, errors=None, result_tex
     Issue #4902：附带终态三元组（finish_reason/terminal/stalled），让调用方
     无需再轮询业务步骤即可判断任务是否真正完成。
     """
-    from src.domains.runtime.engine.finish_reason import terminal_fields
+    from src.domains.runtime.public import terminal_fields
     ref = {
         "task_id": task_id,
         "task_status": task_status or "",
@@ -423,7 +423,7 @@ def build_result_ref(task_status, result_text, exit_code=None, errors=None):
     Issue #4902：result_ref 同时透出 finish_reason/terminal/stalled；
     completed 但非零退出、超时、权限阻断、无进展不再被当作成功结果。
     """
-    from src.domains.runtime.engine.finish_reason import terminal_fields
+    from src.domains.runtime.public import terminal_fields
     terms = terminal_fields(status=task_status, exit_code=exit_code,
                             errors=errors, result=result_text)
     if (task_status or "") in _TASK_RUNNING_STATUSES:
@@ -568,8 +568,8 @@ def _has_branch_evidence(text: str) -> bool:
 
 def _delivery_text_of(value) -> str:
     """交付证据摊平：复用终态模块的文本摊平口径（dict/list/str 统一为可检索文本）。"""
-    from src.domains.runtime.engine.finish_reason import text_of
-    return text_of(value)
+    from src.domains.runtime.public import terminal_text_of
+    return terminal_text_of(value)
 
 
 _NON_DELIVERY_SEGMENT_STATUSES = frozenset({"skipped", "cancelled", "canceled"})
@@ -618,7 +618,7 @@ def attach_completion_mismatch(pipeline, stage, task_status):
     """Issue #4902：completed 但未交付时显式暴露 mismatch（不再静默）。"""
     if not isinstance(pipeline, dict):
         return pipeline
-    from src.domains.runtime.engine.finish_reason import completion_mismatch
+    from src.domains.runtime.public import completion_mismatch
     review = pipeline.get("review_status") or derive_review_status(stage, task_status)
     verdict = completion_mismatch(
         pipeline_status=pipeline.get("status") or "",
@@ -694,7 +694,7 @@ def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None
 
 def extract_blocked_reason(errors) -> dict:
     """从 agent_tasks.errors 提取结构化 blocked_reason（无则返回空 dict）。"""
-    from src.domains.runtime.engine.stall_observe import BLOCKED_ERROR_CODES
+    from src.domains.runtime.public import blocked_error_codes
     try:
         errs = _json.loads(errors) if isinstance(errors, str) else errors
     except Exception:
@@ -707,7 +707,7 @@ def extract_blocked_reason(errors) -> dict:
         reason = entry.get("blocked_reason")
         if isinstance(reason, dict) and reason:
             return reason
-        if str(entry.get("error_code") or "") in BLOCKED_ERROR_CODES:
+        if str(entry.get("error_code") or "") in blocked_error_codes():
             return {"kind": entry.get("error_code"), "message": entry.get("message") or ""}
     return {}
 
@@ -745,8 +745,10 @@ def load_pipeline_observability(repo_keys, events):
         out["blocked"] = True
         out["blocked_reason"] = reason
     try:
-        from src.domains.runtime.engine.stall_observe import (
-            compute_progress_snapshot, evaluate_stall, effective_threshold,
+        from src.domains.runtime.public import (
+            stall_compute_progress_snapshot as compute_progress_snapshot,
+            stall_evaluate as evaluate_stall,
+            stall_effective_threshold as effective_threshold,
             stall_threshold_sec, stall_observe_enabled,
         )
         snapshot = {}

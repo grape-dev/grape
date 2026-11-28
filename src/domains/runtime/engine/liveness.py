@@ -49,7 +49,12 @@ _PENDING_STREAM_ACTIVE_WINDOW_SECONDS = PENDING_STREAM_ACTIVE_WINDOW_SECONDS
 # 或执行流偶发一条消息但核心步骤无推进。终态语义要求把两类信号都算进 stall：
 # 任一判据超窗即 ``stalled``，事件不得再以 completed/exit_code=0 静默收口。
 
+# B2 数值来源（架构守护整改 2026-11-28）：600s 是策略上界而非实测值——须同时
+# 大于心跳周期与最慢合法静默窗口（健康探针默认 60s 级），并小于任务级超时预算。
+# <undecided: 需要 stalled 事件时长的生产分布（p95/p99）来替换为实测档位；
+# 待决策清单见本 PR Pending decisions，复核人签署前保持策略上界>
 _DEFAULT_HEARTBEAT_STALL_SECONDS = 600
+# 同上：与心跳窗口同值以保持「任一信号超窗即 stalled」的对称判定（见上注释）。
 _DEFAULT_PROGRESS_STALL_SECONDS = 600
 
 
