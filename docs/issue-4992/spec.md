@@ -12,7 +12,8 @@ milestone_id）成功。调用方无法判断「凭据类型不支持该端点�
 
 1. labels 写 403 时 `detail.error_code` 可程序化区分两类原因，并附可行动提示；
 2. 非 labels 写 403 语义不变（`TOKEN_PERMISSION_INSUFFICIENT`，#4351 契约）；
-3. 上游状态码、`detail.code`、上游 message 原样透传（#549/#558 契约）；
+3. 上游状态码、`detail.code`、上游 message 原样透传（#549/#558 契约）；唯一例外是
+   `REPO_WRITE_PERMISSION_REQUIRED` 分支在上游原文尾部追加可行动提示（原文仍在 message 内）；
 4. 仓内 API 文档（`docs/openapi/10-git-repos.md`）同步两个新原因码；
 5. 跨仓 issue-cli 技能文档由 `grape-dev/grape-skills#12182` 承接（本仓不改 `skills/`）。
 
@@ -34,5 +35,9 @@ milestone_id）成功。调用方无法判断「凭据类型不支持该端点�
 
 ## 范围外
 
-#4857（标签存在性 422 / `reason` / 无标签降级）、#4927、#4987；`PATCH /pulls/{n}` 的 labels 分支改造；
+#4857（标签存在性 422 / `reason` / 无标签降级）、#4927、#4987；
 权限模型本身（是否给无维护者 tk_ 授予 labels 写权限）。
+
+> 补充（复审 Optional）：`PATCH /pulls/{n}` 的 labels 写分支**已纳入**本单判据（GitCode/Gitee/GitLab
+> 的 PR 标签通道），与 `POST /labels`、`PATCH /issues/{n}` 同口径二分；GitHub 的 PR 标签走
+> `PATCH /issues/{n}`，由 issues 判据天然覆盖。

@@ -330,7 +330,10 @@ grapecli git diff --repo Jason7602/hello
 > | `REPO_WRITE_PERMISSION_REQUIRED` | 身份无仓库写权限（上游权限拒绝类）；`message` 尾部附可行动提示 | 由仓库维护者在仓库设置中创建/授权标签后重试；一次失败即转人工 |
 > | `TOKEN_PERMISSION_INSUFFICIENT` | 上游文案未命中上述两类时的回落值（分类永不比现状更差） | 同 `REPO_WRITE_PERMISSION_REQUIRED` 的人工核实路径 |
 >
-> 上游状态码（403）与 `detail.code`、上游 `message` 均原样透传（#549/#558 契约）。
+> **透传口径**：上游状态码（403）与 `detail.code` 恒原样透传；`detail.message` 以上游原文为主体
+> （不替换、不截断）。唯一例外是 `REPO_WRITE_PERMISSION_REQUIRED` 分支——在其上游原文**尾部追加**
+> 可行动提示（「维护者在仓库设置中创建/授权标签；一次失败即转人工」），原文本身仍在 message 内
+> （#549/#558 契约保持）。`CREDENTIAL_TYPE_UNSUPPORTED` / `TOKEN_PERMISSION_INSUFFICIENT` 不改写 message。
 
 ---
 
@@ -529,6 +532,12 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 **入参 Body（JSON）**：`title` / `body` / `labels`（按需更新字段）。
 
 **返回（200）**：更新后的 PR 对象。
+
+> **labels 写 403 原因码（Issue #4992）**：PR 标签通道按平台二分——GitHub 走 `PATCH /issues/{n}`
+> （`pr_labels_via_issues`，见上方 Issues 节），GitCode/Gitee/GitLab 直接进 `PATCH /pulls/{n}` body。
+> 两条通道的 labels 写 403 与 `POST /labels` 同口径二分（`CREDENTIAL_TYPE_UNSUPPORTED` /
+> `REPO_WRITE_PERMISSION_REQUIRED` + 可行动提示 / 未命中回落 `TOKEN_PERMISSION_INSUFFICIENT`）。
+> 不含 `labels` 的 PR PATCH（title/body/state）403 仍为 `TOKEN_PERMISSION_INSUFFICIENT`（#4351 契约不变）。
 
 ### PUT /api/git-repo/{owner}/{repo}/pulls/{number}/merge
 
