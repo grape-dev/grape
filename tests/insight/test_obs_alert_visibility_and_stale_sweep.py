@@ -164,13 +164,14 @@ def test_stale_sweep_resolves_orphan_and_stale(monkeypatch):
     now = datetime.now(timezone.utc)
     fresh = now.isoformat()
     old = (now - timedelta(hours=10)).isoformat()
-    _event(5, "runtime:424242", "", "firing", fresh)      # 设备已删除 → orphan
+    _event(5, "runtime:424242", "", "firing", fresh)      # 凭据已删除 → orphan
     _event(6, f"repo:{REPO}", REPO, "firing", old)        # 10h 没再评估 → stale
     _event(7, "repo:gitcode:org/alert-alive", "gitcode:org/alert-alive", "firing", fresh)
 
     from src.domains.runtime import public as rt_public
-    monkeypatch.setattr(rt_public, "get_runtime",
-                        lambda rid: {"id": 1} if int(rid) == 1 else None)
+    # list_credential_rows 列序：(id, name, device_name, scope, owner_id, owner_name, status, ...)
+    monkeypatch.setattr(rt_public, "list_credential_rows",
+                        lambda: [(424343, "alive-dev", "", "user", "1", "u", "active", fresh)])
 
     out = al.resolve_stale_events(now=now, max_stale_sec=6 * 3600)
     assert out["orphan"] == 1, out

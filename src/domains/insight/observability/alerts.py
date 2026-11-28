@@ -769,8 +769,9 @@ def resolve_stale_events(max_stale_sec: Optional[int] = None,
 
     两条判定（都只动 status='firing' 的行）：
 
-    - **orphan**：设备维度 `runtime:<id>` 指向的 runtime 已不存在（设备被删/吊销后没人再评估它，
-      事件就永久卡在 firing，还会占着"当前有告警"的口径）。
+    - **orphan**：设备维度 `runtime:<credential_id>` 指向的凭据已删除/吊销（`dim_key` 里的 id 是
+      `runtime_credentials.id`，**不是** `agent_runtimes.id`）。设备离开后没人再评估它，
+      事件就永久卡在 firing，还占着"当前有告警"的口径。
     - **stale**：`last_seen_at` 早于 `max_stale_sec`（默认 6h）没有更新。求值循环 30s 一轮，
       仍在触发的事件每轮都会刷新 last_seen；6h = 720 轮无更新，只可能是规则被停用、维度消失
       或仓库脱离托管后再没人碰它。
@@ -800,22 +801,23 @@ def resolve_stale_events(max_stale_sec: Optional[int] = None,
         from src.domains.runtime import public as _rt
         _alive_cache: Dict[str, bool] = {}
 
+        # `runtime:<id>` 里的 id 是 **runtime_credentials.id**（设备身份），不是 agent_runtimes.id：
+        # 拿 agent_runtimes 判存在会把"还活着但静默"的设备误判成孤儿（踩过：win-test 等
+        # 三台被清掉，下一轮求值又重开，来回抖动）。取一次未吊销凭据集，逐 dim 判存在。
+        try:
+            _live_creds = {str(r[0]) for r in _rt.list_credential_rows()
+                           if str((r[6] if len(r) > 6 else "") or "") != "revoked"}
+        except Exception as e:  # noqa: BLE001
+            _live_creds = None
+            log.warning(f"obs alert sweep: credential list failed, skip orphan check: {e}")
+
         def _alive(dim: str) -> bool:
             if dim in _alive_cache:
                 return _alive_cache[dim]
             ok = True
-            if dim.startswith("runtime:"):
-                try:
-                    _rid = int(dim.split(":", 1)[1])
-                except (TypeError, ValueError):
-                    _rid = 0
-                if _rid <= 0:
-                    ok = False
-                else:
-                    try:
-                        ok = bool(_rt.get_runtime(_rid))
-                    except Exception:
-                        ok = True          # 查不到不等于不存在：不因读故障批量收口
+            if dim.startswith("runtime:") and _live_creds is not None:
+                _cid = dim.split(":", 1)[1].strip()
+                ok = bool(_cid) and _cid in _live_creds
             _alive_cache[dim] = ok
             return ok
 
