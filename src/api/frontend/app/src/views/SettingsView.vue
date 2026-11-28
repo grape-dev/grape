@@ -98,7 +98,7 @@
 // Batch 14 (settings): equivalent of legacy settings.js renderSettings('gitcode') — the only live path.
 // Theme/lang/pipeline/api-keys code in settings.js was dead (UI moved to AccountView in batch 7);
 // i18n lang-switch rerender for 'settings' view calls renderSettings via the entry global.
-import { repoKeyOf } from '../lib/repo-provider.js'
+import { repoKeyOf, providerFromRepoKey } from '../lib/repo-provider.js'
 // initialTab prop: 'gitcode'(默认) | 'llm'（仓库级 LLM 凭据子页签，#settings/llm 深链入口）。
 import { computed, onMounted, ref } from 'vue'
 import LlmCredManager from './LlmCredManager.vue'
@@ -182,13 +182,28 @@ function isCredPlaceholder(v) {
   return /^(AK-demo-|SK-demo-|ghp_devopsbot_)/.test(v)
 }
 
+// 同名仓跨平台隔离小工具：currentRepo 的带前缀 repo_key / 平台，供仓库级接口精确定位
+function _repoKey() {
+  const r = repo.value || {}
+  return r.repoKey || r.repo_key || ''
+}
+function _repoProvider() {
+  return providerFromRepoKey(_repoKey()) || (repo.value && repo.value.provider) || ''
+}
+function _repoProviderQuery(r) {
+  const p = (_repoProvider() || (r && r.provider) || '').toString()
+  return p ? '?provider=' + encodeURIComponent(p) : ''
+}
+
 function save() {
   const r = repo.value
   if (!r) return
   const body = {}
   const val = botToken.value ? botToken.value.trim() : ''
   if (val && !isCredPlaceholder(val)) body.bot_token = val
-  G.API.put('/settings/gitcode-repo/' + r.owner + '/' + r.name, body)
+  // 同名仓跨平台隔离：带上当前仓库的平台，后端不再按候选集猜是哪一行的仓库级配置
+  const _provQ = _repoProviderQuery(r)
+  G.API.put('/settings/gitcode-repo/' + r.owner + '/' + r.name + _provQ, body)
     .then((r2) => {
       G.app.showToast(t('settings.credentials.repo_config_updated'))
       if (r2.warning) G.app.showToast(r2.warning, 'warning')
@@ -205,7 +220,7 @@ function unhost() {
   G.app.showConfirm(
     t('settings.host.confirm_remove', { name: fullName }),
     function () {
-      G.API.post('/repos/remove', { full_name: fullName })
+      G.API.post('/repos/remove', { full_name: fullName, repo_key: _repoKey(), provider: _repoProvider() })
         .then(() => {
           G.app.showToast(t('settings.host.unhost_done'))
           // R4: clear repo caches (same as legacy)
@@ -346,7 +361,7 @@ onMounted(() => {
   const r = repo.value
   if (!r) return // no current repo → select_repo_first hint (legacy behavior)
   loadMigrateOrgs() // Issue #543：目标组织下拉数据
-  G.API.get('/settings/gitcode-repo/' + r.owner + '/' + r.name)
+  G.API.get('/settings/gitcode-repo/' + r.owner + '/' + r.name + _repoProviderQuery(r))
     .then((d) => {
       data.value = d
       loaded.value = true

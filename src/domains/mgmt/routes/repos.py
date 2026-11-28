@@ -75,6 +75,10 @@ _REFRESH_INFLIGHT: dict[tuple, threading.Event] = {}
 
 class RepoAction(BaseModel):
     full_name: str
+    # 同名仓跨平台隔离：前端把当前打开仓库的带前缀 repo_key / 平台一起带上，
+    # 后端据此精确定位要解除托管的是哪一行（缺省时按请求上下文或唯一候选解析）。
+    repo_key: str = ""
+    provider: str = ""
 
 
 class CreateRepoBody(BaseModel):
@@ -147,6 +151,16 @@ def _provider_from_hint(full_name: str) -> str:
         if _p in _listable and _o and _r:
             return _p
     base = f.split(":", 1)[-1]
+    # 请求上下文（X-Repo-Key）已声明平台 → 直接认，别再按候选集取第一行。
+    # 历史实现用 `repo_key IN (全部平台候选) LIMIT 1`：GitHub/GitCode 同名仓并存时
+    # 命中的是库返回的第一行（sorted 候选中 github 在前）→ 托管动作打到另一个平台。
+    try:
+        from src.kernel.repo_key import current_request_provider
+        _ctx = current_request_provider(base)
+        if _ctx and _ctx in _listable:
+            return _ctx
+    except Exception:
+        pass
     try:
         from src.kernel.session_manager import db, db_lock
         _cands = [f"{p}:{base}" for p in sorted(_listable)]
@@ -155,12 +169,15 @@ def _provider_from_hint(full_name: str) -> str:
         _ph = ",".join("?" * len(_cands))
         with db_lock:
             rows = db.cursor().execute(
-                f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({_ph}) LIMIT 1", _cands
+                f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({_ph})", _cands
             ).fetchall()
+        hits = set()
         for r in rows:
             _p, _, _ = parse_repo_key(r[0])
             if _p in _listable:
-                return _p
+                hits.add(_p)
+        # 只认唯一命中；同名仓多平台并存 → 不猜（返回空，由调用方按 token/显式 provider 兜底）
+        return hits.pop() if len(hits) == 1 else ""
     except Exception:
         pass
     return ""
@@ -2650,7 +2667,8 @@ def _bot_db_fields(cfg: dict, usable: "bool | None" = None) -> tuple:
 
 
 @router.post("/{owner}/{repo}/repair-host", operation_id="repos_repair_host", summary="Repair hosting", description="Self-heals an unfinished hosting flow (bot not joined / webhook missing). Idempotent; uses owner-token invite + bot-token webhook, skipping the invite when the bot is already a maintainer.")
-def repair_host(owner: str, repo: str, user: dict = Depends(require_no_session_token)):
+def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                user: dict = Depends(require_no_session_token)):
     """方案 F-4：自愈未完成的托管流程（bot 未加入 / webhook 未创建），幂等。
 
     流程：需要 owner token 邀请 + bot token 建 webhook；判定 bot 已是维护者则跳过邀请；
@@ -2668,7 +2686,18 @@ def repair_host(owner: str, repo: str, user: dict = Depends(require_no_session_t
     # （日志实锤：repair github 仓却 POST gitcode.com/.../hooks → 404 Project not found）。
     # 复用 resolve_managed_repo_key 的候选集探针（读 managed_repos 取真实前缀）。
     from src.domains.mgmt.user.db import resolve_managed_repo_key
-    repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
+    from src.domains.mgmt.repo_key_resolve import resolve_repo_key as _resolve_rk
+    repo_key, _rk_cands = _resolve_rk(f"{owner}/{repo}", provider=provider)
+    if not repo_key:
+        if _rk_cands:
+            # 同名仓多平台并存且调用方没声明平台 —— 拒绝猜（猜错就修另一个平台的仓）
+            raise HTTPException(status_code=409, detail={
+                "code": 409,
+                "error_code": "REPO_PLATFORM_AMBIGUOUS",
+                "message": "同名仓库在多个平台都有托管，请先选择具体平台再修复托管",
+                "candidates": _rk_cands,
+            })
+        repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
     from src.api.deps import check_repo_access
     from src.domains.mgmt.user.db import managed_repo_exists
 
@@ -3782,21 +3811,29 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     # 否则上游 URL 变成 /repos/github:owner/demo/... → 404（实弹 2026-11-13）。
     owner = _strip_provider_prefix(owner)
 
-    # 真实前缀解析：候选集探针查 managed_repos（B 批：零平台字面量，原 gh/gc 双探针硬编码）
-    from src.kernel.repo_key import repo_key_candidates, parse_repo_key
-    _cands = tuple(repo_key_candidates(f"{owner}/{repo_name}"))
-    repo_key = to_repo_key(f"{owner}/{repo_name}")
+    # 真实前缀解析：只认「用户/前端声明的那个平台」，不再从全部平台候选里取第一行。
+    # 旧实现 `repo_key IN (全部平台候选) LIMIT 1` 在 GitHub/GitCode 同名仓并存时会挑中
+    # 库里先返回的那一行 → 点「解除托管」可能把另一个平台的同名仓解掉。多候选且无平台线索时直接 409。
+    from src.kernel.repo_key import parse_repo_key
+    from src.domains.mgmt.repo_key_resolve import resolve_repo_key as _resolve_rk
+    _hint_key = (getattr(body, "repo_key", "") or "").strip()
+    _hint_prov = (getattr(body, "provider", "") or "").strip()
+    repo_key, _cands = _resolve_rk(_hint_key or f"{owner}/{repo_name}", provider=_hint_prov)
+    if not repo_key:
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "error_code": "REPO_PLATFORM_AMBIGUOUS",
+            "message": "同名仓库在多个平台都有托管，请先选择具体平台再解除托管",
+            "candidates": _cands,
+        })
     _repo_exists = False
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             c0 = db.cursor()
-            c0.execute(
-                f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({','.join('?' * len(_cands))}) LIMIT 1",
-                _cands)
+            c0.execute("SELECT repo_key FROM managed_repos WHERE repo_key=?", (repo_key,))
             row0 = c0.fetchone()
         if row0 and row0[0]:
-            repo_key = row0[0]
             _repo_exists = True
     except Exception:
         pass  # 测试环境（mock）走默认前缀
@@ -3947,42 +3984,43 @@ class SceneRecommendConfigBody(BaseModel):
     rules: list = []  # [{"scene_id": "", "condition": ""}]
 
 
-def _resolve_scene_recommend_repo_key(owner: str, repo: str) -> str:
+def _resolve_scene_recommend_repo_key(owner: str, repo: str, provider: str = "") -> str:
     """按 managed_repos 实际前缀解析 repo_key（Issue #487）。
 
     固定 to_repo_key（默认 gitcode: 前缀）在 github: 托管仓上读写错 key，
     导致保存假成功。与 /scenes/with-pipeline 同源：裸名查 DB 解析真实前缀，
     已带前缀幂等返回。
+
+    同名仓跨平台隔离：调用方给了 provider / 请求上下文已声明平台就按那个平台走；
+    多平台并存且无线索时不再"取第一行"，退回默认前缀（读路径不阻断，写路径由
+    save_scene_recommend_config 的落库自检兜底）。
     """
-    from src.kernel.repo_key import to_repo_key, repo_key_candidates
+    from src.kernel.repo_key import to_repo_key
+    from src.domains.mgmt.repo_key_resolve import resolve_repo_key as _resolve_rk
     owner_repo = f"{owner}/{repo}"
     if ":" in owner or ":" in repo:
         return to_repo_key(owner_repo)
-    try:
-        from src.kernel.session_manager import db as _db, db_lock as _dl
-        _cands = repo_key_candidates(owner_repo)
-        _ph = ",".join("?" * len(_cands))
-        with _dl:
-            c = _db.cursor()
-            row = c.execute(f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({_ph}) LIMIT 1",
-                            _cands).fetchone()
-            if row:
-                return row[0]
-    except Exception:
-        pass
+    _rk, _cands = _resolve_rk(owner_repo, provider=provider)
+    if _rk:
+        return _rk
+    if _cands:
+        log.warning(f"scene-recommend-config: 同名仓多平台并存且无平台线索，按默认前缀处理: {_cands}")
     return to_repo_key(owner_repo)
 
 
 @router.get("/{owner}/{repo}/scene-recommend-config", operation_id="repos_scene_recommend_config_get", summary="Get scene recommend config", description="Reads the repository smart scene-recommend config (fallback scene + routing rules).")
-def get_scene_recommend_config(owner: str, repo: str, user: dict = Depends(require_no_session_token)):
+def get_scene_recommend_config(owner: str, repo: str,
+                               provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                               user: dict = Depends(require_no_session_token)):
     """读取仓库智能推荐配置（兜底场景 + 路由规则）。"""
     from src.domains.mgmt.user.db import get_scene_recommend_config
-    repo_key = _resolve_scene_recommend_repo_key(owner, repo)
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
     return get_scene_recommend_config(repo_key)
 
 
 @router.put("/{owner}/{repo}/scene-recommend-config", operation_id="repos_scene_recommend_config_set", summary="Save scene recommend config", description="Saves the repository scene-recommend config. Self-checks on write: filters out rules whose scene_id is not in the current scene list; fallback_scene is required.")
 def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfigBody,
+                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                 user: dict = Depends(require_no_session_token)):
     """保存仓库智能推荐配置（兜底场景 + 路由规则）。
 
@@ -3992,7 +4030,7 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     返回明确 400，不再假成功。
     """
     from src.domains.mgmt.user.db import set_scene_recommend_config
-    repo_key = _resolve_scene_recommend_repo_key(owner, repo)
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
 
     # 校验 fallback_scene 非空
     if not body.fallback_scene or not body.fallback_scene.strip():

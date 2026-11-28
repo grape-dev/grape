@@ -1564,6 +1564,17 @@ function reloadSceneList() {
 const scenePipelines = ref({})
 const dashOwner = ref('')
 const dashName = ref('')
+// 同名仓跨平台隔离：仓库级 GET/PUT 统一带上当前仓库的平台，后端据此精确落到那一行
+function dashProviderQuery() {
+  let _rk = ''
+  try {
+    _rk = (currentRepo() || {}).repoKey || ''
+  } catch (e) {
+    /* ignore */
+  }
+  const _p = providerFromRepoKey(_rk)
+  return _p ? '?provider=' + encodeURIComponent(_p) : ''
+}
 const role = ref('Member')
 const metrics = ref({})
 // 模式：'list' | 'create' | 'detail'
@@ -2711,8 +2722,16 @@ function repairHost() {
     /* ignore */
   }
   if (!owner || !name) return
+  // 同名仓跨平台隔离：带上当前仓库的平台，避免修复到另一个平台的同名仓
+  let _prov = ''
+  try {
+    _prov = providerFromRepoKey((currentRepo() || {}).repoKey || '')
+  } catch (e) {
+    /* ignore */
+  }
+  const _provQ = _prov ? '?provider=' + encodeURIComponent(_prov) : ''
   API()
-    .post('/repos/' + owner + '/' + name + '/repair-host', {})
+    .post('/repos/' + owner + '/' + name + '/repair-host' + _provQ, {})
     .then(function (d) {
       if (d && d.status === 'ok') {
         app().showToast(t('dv2.host_fixed'))
@@ -4354,7 +4373,7 @@ function openSceneRecommendModal() {
       const scenes = (d && d.scenes) || []
       recDlg.scenes = scenes
       return API().get(
-        '/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config'
+        '/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config' + dashProviderQuery()
       )
     })
     .then(function (cfg) {
@@ -4388,7 +4407,7 @@ function saveSceneRecommend() {
     }
   }
   API()
-    .put('/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config', {
+    .put('/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config' + dashProviderQuery(), {
       fallback_scene: recDlg.fallback,
       rules: rules,
     })

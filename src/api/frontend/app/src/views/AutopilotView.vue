@@ -2498,9 +2498,19 @@ function submitForm() {
   }
   const wb = dlg.wbOn ? dlg.workBranch || '' : ''
   const repo = currentRepo()
+  // 同名仓跨平台隔离：平台缺失时宁可拦下也不猜——猜错的代价是任务被建到另一个平台的同名仓
+  //（正是「GitCode 侧建自定义任务却建到 GitHub」这个现象）。
+  const _rk = (repo && (repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider }))) || ''
+  if (!_rk || _rk.indexOf(':') <= 0) {
+    const _msg = tt('form.repo_required')
+    app().showToast(
+      _msg && _msg !== 'form.repo_required' ? _msg : '请先在左上角选择要操作的具体仓库（需区分 GitHub / GitCode）'
+    )
+    return
+  }
   const body = {
     name: name,
-    repo_key: (repo && (repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider }))) || '',
+    repo_key: _rk,
     instruction: instruction,
     skill_name: selectedSkill.value,
     cron: cron.value,
