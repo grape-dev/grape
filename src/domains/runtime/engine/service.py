@@ -4640,11 +4640,20 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
         _now = datetime.now(timezone.utc).isoformat()
         # Issue #3433：级联收敛同属「超时/孤儿判死」来源，failed 终态须写结构化失败原因，
         # 否则前端只能走历史降级提示（详见 tests/runtime/test_issue_3433_failure_info.py）。
+        # Issue #4902 复审（规则 7）：completed 但 stalled（SELF_REPORTED_STREAM_LOST）
+        # 同样必须落库，否则事件/段读侧只看到 completed、stalled=false，与 task_ref 矛盾。
         _failure_info = None
-        if _event_status == "failed":
-            try:
-                from src.api.event_store import _events_column_exists
-                if _events_column_exists(cursor, "failure_info"):
+        try:
+            from src.api.event_store import _events_column_exists
+            if _events_column_exists(cursor, "failure_info"):
+                from src.domains.runtime.engine.finish_reason import (
+                    FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED,
+                    FINISH_STALLED, FINISH_TIMEOUT, terminal_fields,
+                )
+                _pre_terms = terminal_fields(
+                    status=_task_status, exit_code=_event_exit, result=_result,
+                    stalled=stalled)
+                if _event_status == "failed" or _pre_terms.get("stalled"):
                     _agent = _runtime = ""
                     _has_runtime = _events_column_exists(cursor, "runtime")
                     _meta = cursor.execute(
@@ -4655,30 +4664,26 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         _runtime = str(_meta[1] or "") if _has_runtime else ""
                     from src.domains.runtime.agents.failure_info import (
                         failure_info_for_cascade, failure_info_json)
-                    from src.domains.runtime.engine.finish_reason import (
-                        FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED,
-                        FINISH_STALLED, FINISH_TIMEOUT,
-                    )
                     _terminal_reasons = (FINISH_TIMEOUT, FINISH_STALLED,
                                          FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED)
                     _phase_hint = (finish_reason
                                    if finish_reason in _terminal_reasons
                                    else failure_phase)
+                    if not _phase_hint and _event_status == "completed":
+                        # completed 的 stalled 只来自完成流静默，归入收尾阶段而非执行失败。
+                        _phase_hint = "stream"
                     _fi = failure_info_for_cascade(
                         task_status=_task_status, result=_result, exit_code=_event_exit,
                         phase=_phase_hint, agent=_agent, runtime=_runtime)
                     # Issue #4902：终态语义随失败归因落库（读取侧无需再猜测）。
-                    from src.domains.runtime.engine.finish_reason import (
-                        terminal_fields,
-                    )
                     _terms = terminal_fields(
                         status=_task_status, exit_code=_event_exit, result=_result,
                         failure_info=_fi, stalled=stalled)
                     _fi.update(_terms)
                     _failure_info = failure_info_json(_fi)
-            except Exception as _fe:  # noqa: BLE001 - 归因失败不得阻断收敛
-                log.warning(f"_cascade_event_terminal: build failure_info failed "
-                            f"for seq={event_seq}: {_fe}")
+        except Exception as _fe:  # noqa: BLE001 - 归因失败不得阻断收敛
+            log.warning(f"_cascade_event_terminal: build failure_info failed "
+                        f"for seq={event_seq}: {_fe}")
     except Exception as _e:  # noqa: BLE001
         _reason = _cascade_metrics.classify_failure(_e)
         _cascade_metrics.observe_failed(_reason, stage="prepare")

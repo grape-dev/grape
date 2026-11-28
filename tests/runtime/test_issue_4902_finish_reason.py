@@ -131,6 +131,32 @@ class TestDeriveFinishReason:
             failure_info={"phase": "stalled"}) == "stalled"
 
 
+class TestCompletedStructuredErrorsFromDb:
+    """复审规则 7/3：DB 里的 errors 是字符串，completed 也必须采信结构化归因。"""
+
+    def test_json_string_error_code_permission(self):
+        terms = fr.terminal_fields(
+            status="completed", exit_code=0,
+            errors='[{"error_code": "EROFS", "reason": "read-only file system"}]')
+        assert terms["finish_reason"] == "blocked_permission"
+        assert terms["terminal"] is True
+
+    def test_plain_string_stream_lost_keeps_completed_but_stalled(self):
+        terms = fr.terminal_fields(
+            status="completed", exit_code=0,
+            errors="[SELF_REPORTED_STREAM_LOST] stream silent")
+        assert terms["finish_reason"] == "completed"
+        assert terms["stalled"] is True
+
+    def test_persisted_stalled_field_is_honored_on_read(self):
+        terms = fr.terminal_fields(
+            status="completed", exit_code=0,
+            failure_info={"finish_reason": "completed", "terminal": True,
+                          "stalled": True})
+        assert terms == {"finish_reason": "completed", "terminal": True,
+                         "stalled": True}
+
+
 class TestCompletedTextIsNotMisclassified:
     """复审回归：completed 且 exit0 时，正常结论文本不得被失败词污染。"""
 
@@ -387,6 +413,14 @@ class TestCompletionMismatch:
                 stage="coding", task_status="processing")
             assert "no_delivery" in p["mismatch_reasons"]
 
+    def test_github_pulls_api_link_is_delivery(self):
+        pipeline = {"segments": [{
+            "agent": "coding", "status": "completed",
+            "output": {"artifacts": ["https://api.github.com/repos/o/r/pulls/123"],
+                       "conclusion": "done"},
+        }]}
+        assert ps._pipeline_has_delivery(pipeline) is True
+
     def test_nested_path_segments_are_not_branch_delivery_evidence(self):
         # 复审 Spec-1：路径片段里的 fix//feat/ 不能被当成分支证据，否则会
         # 抑制真实 no_delivery。
@@ -486,6 +520,25 @@ class TestSegmentTaskRefs:
         assert result_ref["stalled"] is True
 
 
+class TestSegmentStalledFromTaskRef:
+    """复审规则 7：存量事件段按 task_ref 的 stalled 补齐，detail 与 task_ref 一致。"""
+
+    def test_enrich_propagates_task_ref_stalled(self):
+        pipeline = {"segments": [{
+            "seq": 77, "agent": "coding", "status": "completed",
+            "finish_reason": "completed", "terminal": True, "stalled": False,
+            "output": {"conclusion": "done"},
+        }]}
+        task_ref = ps.build_task_ref(
+            "t77", "completed", exit_code=0,
+            errors='[{"reason": "[SELF_REPORTED_STREAM_LOST] stream silent"}]')
+        ps.enrich_pipeline_business_status(
+            pipeline, "coding", "completed", {77: (task_ref, {"status": "available"})})
+        seg = pipeline["segments"][0]
+        assert seg["stalled"] is True
+        assert seg["output"]["stalled"] is True
+
+
 # ── reconcile：非零退出 completed 不得推进 ────────────────────
 
 class TestReconcileTerminalGuard:
@@ -527,6 +580,27 @@ class TestEventSegments:
         assert seg["finish_reason"] == "stalled"
         assert seg["output"]["stalled"] is True
 
+    def test_segment_uses_result_over_summary(self):
+        # 复审 Spec-2：summary 是展示标题，终态推导应优先用原始 result。
+        events = [{
+            "seq": 1, "agent_type": "coding", "status": "failed",
+            "event_type": "a2a_event", "summary": "任务因超时被截断",
+            "result": "timeout: deadline exceeded",
+        }]
+        seg = _pipeline_from_events("gitcode:test/repo", "1", events)["segments"][0]
+        assert seg["finish_reason"] == "timeout"
+
+    def test_segment_keeps_persisted_stalled_on_completed(self):
+        events = [{
+            "seq": 1, "agent_type": "coding", "status": "completed",
+            "event_type": "a2a_event", "summary": "done",
+            "result": "done", "finish_reason": "completed",
+            "terminal": True, "stalled": True,
+        }]
+        seg = _pipeline_from_events("gitcode:test/repo", "1", events)["segments"][0]
+        assert seg["finish_reason"] == "completed"
+        assert seg["stalled"] is True
+
 
 # ── 归档读路径（detail 优先走 archive）────────────────────────
 
@@ -555,3 +629,54 @@ class TestArchiveSegments:
         seg = _pipeline_from_archive(["gitcode:test/repo"], "1")["segments"][0]
         assert seg["finish_reason"] == "blocked_permission"
         assert seg["terminal"] is True
+
+
+class TestCompletedStalledPersistence:
+    """复审规则 7：completed + SELF_REPORTED_STREAM_LOST 必须落事件 failure_info。"""
+
+    RK = "gitcode:org/issue4902"
+    SEQ = 49020901
+
+    def _seed(self):
+        import json
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM events WHERE seq=?", (self.SEQ,))
+            c.execute(
+                "INSERT INTO events (seq, repo_key, event_type, source, issue_id, title, "
+                "summary, actor, payload, agent_type, runtime, skill, status, exit_code, "
+                "duration, agent_logs, result, created_at, started_at, completed_at, "
+                "failure_info) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),"
+                "datetime('now'),?,?)",
+                (self.SEQ, self.RK, "a2a_event", "a2a", "#4902", "t", "s", "", "{}",
+                 "coding", "opencode", "coding", "running", None, None, "[]",
+                 "done", "", ""))
+            db.commit()
+        return json, db, db_lock
+
+    def test_completed_stream_lost_cascade_persists_stalled(self):
+        import json
+        from src.kernel.session_manager import db, db_lock
+        self._seed()
+        from src.domains.runtime.engine.service import _cascade_event_terminal
+        with db_lock:
+            c = db.cursor()
+            ok = _cascade_event_terminal(
+                c, self.SEQ, "completed", exit_code=0, task_status="completed",
+                task_result_text="done", finish_reason="completed", stalled=True)
+            db.commit()
+        try:
+            with db_lock:
+                row = db.cursor().execute(
+                    "SELECT status, failure_info FROM events WHERE seq=?",
+                    (self.SEQ,)).fetchone()
+            assert ok
+            assert row[0] == "completed"
+            info = json.loads(row[1])
+            assert info["finish_reason"] == "completed"
+            assert info["stalled"] is True
+        finally:
+            with db_lock:
+                db.cursor().execute("DELETE FROM events WHERE seq=?", (self.SEQ,))
+                db.commit()

@@ -157,15 +157,32 @@ def _structured_signal_text(failure_info=None, errors=None) -> str:
 
     completed 任务不得按结果/结论文本嗅探失败语义，但 ``failure_info.phase`` /
     ``error_code`` 这类确定性归因仍须采信（Spec 判定规则 3/4/5）。
+
+    Issue #4902 复审：``errors`` 可能来自 DB 的 JSON 字符串（如
+    ``'[{"error_code":"EROFS"}]'``）或纯字符串（``'[SELF_REPORTED_STREAM_LOST]...'``），
+    不能只认 list[dict]；先按 :func:`_text_of` 口径解析再提取结构化字段。
     """
     parts = []
     info = failure_info if isinstance(failure_info, dict) else {}
-    parts.extend(str(info.get(k) or "") for k in ("phase", "error_code"))
-    entries = errors if isinstance(errors, (list, tuple, set)) else [errors]
+    parts.extend(str(info.get(k) or "") for k in ("phase", "error_code", "reason"))
+    entries = errors
+    if isinstance(entries, str):
+        text = entries.strip()
+        if text[:1] in "[{":
+            try:
+                entries = json.loads(text)
+            except (TypeError, ValueError):
+                pass
+    if isinstance(entries, dict):
+        entries = [entries]
+    elif not isinstance(entries, (list, tuple, set)):
+        entries = [entries] if entries is not None else []
     for entry in entries:
         if isinstance(entry, dict):
             parts.extend(str(entry.get(k) or "")
                          for k in ("phase", "error_code", "reason"))
+        elif isinstance(entry, str) and entry.strip():
+            parts.append(entry.strip())
     return " ".join(p for p in parts if p)
 
 
@@ -281,12 +298,15 @@ def terminal_fields(*, status="", exit_code=None, errors=None, result="",
     reason = derive_finish_reason(
         status=status, exit_code=exit_code, errors=errors, result=result,
         failure_info=failure_info, task_status=task_status)
+    # 已落库的 stalled 是写入侧（scheduler/service）的显式结论，读侧必须原样透出，
+    # 否则 completed + SELF_REPORTED_STREAM_LOST 会在事件/段回读时丢失 stalled（规则 7）。
+    explicit_stalled = info["stalled"] if "stalled" in info else stalled
     return {
         "finish_reason": reason,
         "terminal": terminal,
         "stalled": derive_stalled(
             finish_reason=reason, errors=errors, result=result,
-            failure_info=failure_info, stalled=stalled),
+            failure_info=failure_info, stalled=explicit_stalled),
     }
 
 

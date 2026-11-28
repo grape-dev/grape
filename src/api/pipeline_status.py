@@ -500,7 +500,8 @@ _DELIVERY_AGENTS = ("coding", "sre")
 # 交付证据必须带「可定位的产物值」，不能凭任意 artifacts/actions 或裸词
 # commit/branch/sha 就判已交付（Issue #4902 复审）。
 _DELIVERY_PATTERNS = (
-    re.compile(r"\b(?:pull|merge_requests?)/\d+\b", re.I),
+    # GitCode/GitLab `merge_requests/123`、GitHub API `pulls/123`、页面 `pull/123` 均算交付。
+    re.compile(r"\b(?:pulls?|merge_requests?)/\d+\b", re.I),
     re.compile(r"\b(?:pull\s*request|merge\s*request|pr|mr)\s*[#:]?\s*\d+\b", re.I),
     re.compile(r"\bcommit(?:_sha)?\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
     re.compile(r"\b(?:sha|revision)\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
@@ -669,6 +670,12 @@ def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None
         if pair:
             out["task_ref"] = pair[0]
             out["result_ref"] = pair[1]
+            # Issue #4902 复审（规则 7）：存量事件 completed + 任务侧
+            # SELF_REPORTED_STREAM_LOST 时，事件行未落 failure_info 也能按
+            # task_ref 的显式 stalled 透出，避免 detail 与 task_ref 自相矛盾。
+            if pair[0].get("stalled") and not seg.get("stalled"):
+                seg["stalled"] = True
+                out["stalled"] = True
         else:
             out["task_ref"] = dict(_UNAVAILABLE_TASK_REF)
             out["result_ref"] = dict(_UNAVAILABLE_RESULT_REF)
