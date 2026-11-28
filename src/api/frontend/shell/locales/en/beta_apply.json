@@ -89,5 +89,21 @@
   "other_uc_content": "Content creation",
   "other_uc_data": "Data analysis",
   "other_uc_automation": "Automation",
-  "lbl_other_use_case": "What do you use AI products for?"
+  "lbl_other_use_case": "What do you use AI products for?",
+  "lbl_email_code": "Email verification code",
+  "ph_email_code": "Enter the code",
+  "send_code": "Send code",
+  "resend_in": "Resend in {n}s",
+  "code_sent": "Verification code sent, please check your inbox",
+  "err_email_code": "Email verification code is required",
+  "err_send_code": "Failed to send the code, please try again later",
+  "email_verify_hint": "Verify your email before submitting. Once verified, it becomes your account security email for email login and password recovery.",
+  "email_verify_skipped": "Email verification is currently disabled, so you can submit directly. You can set your account security email later in your profile.",
+  "success_email_synced": "Application email verified. It will be linked to your account security email once the account is created.",
+  "success_email_skipped": "Application submitted. Email verification is currently disabled, so the email was not verified.",
+  "err_code_email_invalid": "Invalid email address",
+  "err_code_rate_limited": "Too many requests, please try again later",
+  "err_code_send_failed": "Failed to send the code, please try again later",
+  "err_code_store_failed": "Could not save the code, please send it again",
+  "err_crypto_unavailable": "Applications are temporarily unavailable, please contact the administrator"
 }

@@ -23,6 +23,32 @@
         <label>{{ t('lbl_email') }} <span class="beta__req">*</span></label>
         <input v-model="form.fEmail" type="email" placeholder="user@example.com" />
       </div>
+      <!-- Issue #4481：系统邮件已配置时，申请邮箱必须先通过验证码；未配置时整块隐藏 -->
+      <div v-if="emailConfigured !== false" class="beta__field">
+        <label>{{ t('lbl_email_code') }} <span class="beta__req">*</span></label>
+        <div class="beta__code-row">
+          <input
+            v-model="form.fEmailCode"
+            type="text"
+            inputmode="numeric"
+            maxlength="6"
+            autocomplete="one-time-code"
+            :placeholder="t('ph_email_code')"
+          />
+          <button
+            type="button"
+            class="beta__code-btn"
+            :disabled="codeSending || codeCooldown > 0"
+            @click="sendEmailCode"
+          >
+            {{ codeCooldown > 0 ? t('resend_in', { n: codeCooldown }) : t('send_code') }}
+          </button>
+        </div>
+        <p class="beta__hint">{{ t('email_verify_hint') }}</p>
+      </div>
+      <p v-else class="beta__hint beta__hint--field">
+        {{ t('email_verify_skipped') }}
+      </p>
       <div class="beta__field">
         <label>{{ t('lbl_phone') }}</label>
         <input v-model="form.fPhone" type="text" :placeholder="t('ph_phone_optional')" />
@@ -270,6 +296,7 @@
         <div class="check">✓</div>
         <h2>{{ t('success_title') }}</h2>
         <p>{{ t('success_body') }}</p>
+        <p v-if="emailVerifyMessage" class="beta__success-note">{{ emailVerifyMessage }}</p>
         <p class="countdown">{{ t('countdown_suffix', { n: countdown }) }}</p>
       </div>
     </div>
@@ -277,7 +304,7 @@
 </template>
 
 <script setup>
-import { reactive, ref, watch, onMounted } from 'vue'
+import { reactive, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 
 const G = globalThis
 import AGCard from '@/components/ui/AGCard.vue'
@@ -337,11 +364,22 @@ const form = reactive({
   fAccountType: '',
   fAccountName: '',
   fEmail: '',
+  fEmailCode: '',
   fPhone: '',
   fReason: '',
   fOtherDesc: '',
 })
 const identity = ref('')
+
+// Issue #4481：邮箱验证码（系统邮件已配置时提交前必须先验；未配置时整块隐藏）。
+// emailConfigured=null 表示尚未取到：验证码框照常展示，但**不在前端拦截**——
+// 是否必需由后端按实际邮件配置判定（缺码回 400 CODE_INVALID），避免状态未取到时
+// 把用户卡在无法提交、也无法发码的死角。
+const emailConfigured = ref(null)
+const codeSending = ref(false)
+const codeCooldown = ref(0)
+const emailVerifyMessage = ref('')
+let codeTimer = null
 
 // 语言包：zh 永远装载（提供提交用规范文本），当前语言用于显示
 const ready = ref(false)
@@ -443,6 +481,8 @@ async function loadPlatformOptions() {
     const r = await fetch('/api/auth/providers')
     if (!r.ok) return
     const d = await r.json()
+    // Issue #4481：与登录渠道同源判定「系统邮件是否可用」，决定是否要求申请邮箱验证码
+    if (d && typeof d.email_configured === 'boolean') emailConfigured.value = d.email_configured
     const list = (d && d.providers) || []
     // 只认有 provider 的条目；保持服务端返回的展示序
     const opts = list.filter((p) => p && p.provider).map((p) => ({ provider: p.provider, name: p.name || p.provider }))
@@ -455,6 +495,10 @@ async function loadPlatformOptions() {
     /* 目录不可用：保留兜底两项，不阻断申请 */
   }
 }
+
+onBeforeUnmount(() => {
+  if (codeTimer) clearInterval(codeTimer)
+})
 
 onMounted(async () => {
   await loadPacks()
@@ -511,6 +555,66 @@ function otherOr(value, otherValue, fallback) {
   return value
 }
 
+function startCooldown(sec) {
+  codeCooldown.value = sec
+  if (codeTimer) clearInterval(codeTimer)
+  codeTimer = setInterval(() => {
+    codeCooldown.value--
+    if (codeCooldown.value <= 0) {
+      clearInterval(codeTimer)
+      codeTimer = null
+    }
+  }, 1000)
+}
+
+// 发码失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
+const _CODE_ERROR_KEYS = {
+  EMAIL_INVALID: 'err_code_email_invalid',
+  RATE_LIMITED: 'err_code_rate_limited',
+  IP_LIMITED: 'err_code_rate_limited',
+  CODE_SEND_FAILED: 'err_code_send_failed',
+  CODE_STORE_FAILED: 'err_code_store_failed',
+  CRYPTO_UNAVAILABLE: 'err_crypto_unavailable',
+}
+
+// Issue #4481：申请邮箱发码。未配置系统邮件时后端回 email_configured=false，
+// 前端就地收起验证码要求并提示「可直接提交」，不再要求用户等一封永远不会来的信。
+function sendEmailCode() {
+  const email = form.fEmail.trim()
+  if (!email) return showToast(t('err_email'))
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return showToast(t('err_email_format'))
+  codeSending.value = true
+  fetch('/api/settings/beta-apply/send-code', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  })
+    .then(async (r) => ({ ok: r.ok, data: await r.json() }))
+    .then(({ ok, data }) => {
+      codeSending.value = false
+      if (data && data.email_configured === false) {
+        emailConfigured.value = false
+        showToast(data.message || t('email_verify_skipped'))
+        return
+      }
+      if (ok && data && (data.success || data.email_configured)) {
+        emailConfigured.value = true
+        startCooldown(60)
+        showToast(data.message || t('code_sent'))
+        return
+      }
+      // 错误文案同样走 i18n：error_code → key，未登记的码才回落后端 message（中文）
+      const code = (data && data.detail && data.detail.error_code) || ''
+      const key = _CODE_ERROR_KEYS[code]
+      const msg = (key && t(key)) || (data && data.detail && data.detail.message) || t('err_send_code')
+      showToast(msg)
+    })
+    .catch((e) => {
+      codeSending.value = false
+      showToast(t('err_network', { msg: e }))
+    })
+}
+
 function buildSurveyData() {
   if (identity.value === 'student') {
     const edu = otherOr(radio.education, other.education, '')
@@ -552,6 +656,10 @@ function submitForm() {
   if (!accountName) return showToast(t('err_username'))
   if (!email) return showToast(t('err_email'))
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return showToast(t('err_email_format'))
+  // 确认「系统邮件已配置」时才在前端拦；状态未知交给后端判定（后端缺码回 400）
+  if (emailConfigured.value === true && !form.fEmailCode.trim()) {
+    return showToast(t('err_email_code'))
+  }
   if (!identity.value) return showToast(t('err_identity'))
   const surveyData = buildSurveyData()
   if (!surveyData) return showToast(t('err_required'))
@@ -561,6 +669,7 @@ function submitForm() {
     accountType: form.fAccountType,
     accountName,
     email,
+    code: form.fEmailCode.trim(),
     identityType: identity.value,
     phone: form.fPhone.trim(),
     reason: form.fReason.trim(),
@@ -574,6 +683,11 @@ function submitForm() {
     .then((r) => r.json())
     .then((d) => {
       if (d.success) {
+        emailVerifyMessage.value = d.email_verified
+          ? t('success_email_synced')
+          : d.email_configured === false
+            ? t('success_email_skipped')
+            : ''
         try {
           sessionStorage.removeItem(_FORM_KEY)
         } catch (e) {
@@ -686,6 +800,45 @@ function submitForm() {
 .beta__field textarea {
   resize: vertical;
   min-height: 60px;
+}
+.beta__code-row {
+  display: flex;
+  gap: var(--s-2);
+  align-items: stretch;
+}
+.beta__code-row input {
+  flex: 1;
+  min-width: 0;
+}
+.beta__code-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 0 var(--s-3);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-control);
+  background: var(--glass-bg-strong);
+  color: var(--c-accent);
+  font-size: var(--f-caption);
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+}
+.beta__code-btn:disabled {
+  color: var(--c-text-3);
+  cursor: not-allowed;
+}
+.beta__hint {
+  margin-top: var(--s-1);
+  font-size: var(--f-caption);
+  color: var(--c-text-2);
+}
+.beta__hint--field {
+  margin: 0 0 var(--s-3) 0;
+}
+.beta__success-note {
+  margin-top: var(--s-2);
+  font-size: var(--f-caption);
+  color: var(--c-text-2);
 }
 .beta__id-grid {
   display: grid;

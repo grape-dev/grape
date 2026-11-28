@@ -58,6 +58,7 @@ from src.domains.mgmt.schema_ddl import (
     _CREDENTIAL_REVEAL_LOG_DDL,
     _EXCHANGE_CODES_DDL,
     _BINDING_TICKETS_DDL,
+    _BETA_APPLY_EMAIL_DDL,
     _COMMUNITY_DDL,
     _COMMUNITY_COMMENTS_DDL,
     _COMMUNITY_LIKES_DDL,
@@ -617,6 +618,11 @@ _NEW_TABLES.extend([
     ("grape_t_credential_reveal_log", _CREDENTIAL_REVEAL_LOG_DDL),
     ("exchange_codes", _EXCHANGE_CODES_DDL),
     ("binding_tickets", _BINDING_TICKETS_DDL),
+])
+# Issue #4481：内测申请邮箱留痕（建号/登录时认领同步到账号安全邮箱）。
+# 存量库建表由注册式迁移 202611280001 完成（_NEW_TABLES 只在新装库首跑）。
+_NEW_TABLES.extend([
+    ("grape_t_beta_apply_email", _BETA_APPLY_EMAIL_DDL),
 ])
 
 # grape_accounts 的「活跃 email 唯一」索引由迁移模块
@@ -13609,6 +13615,26 @@ register_migration(
     domains=("runtime",),
     fn=_fn_issue_synthetic_stage_backfill,
     post_check=_post_issue_synthetic_stage_backfill,
+)
+
+# ===== Issue #4481：内测申请邮箱留痕表（建号/登录时认领同步到账号安全邮箱）=====
+# 表归 mgmt（写路径 src/domains/mgmt/auth/beta_apply_email.py，同域读写）。
+# 新装库由 `schema_ddl._BETA_APPLY_EMAIL_DDL` 直接建出；存量库靠本条注册式迁移补建，
+# post_check 断言表与列在位后才盖章（Issue #3648 口径：建表迁移必须带后置校验）。
+# 版本号 202611280001：该迁移原定 202611260012，同步集成分支时发现已被
+# issue4362-agent-run-columns 占用（同号异名会被台账判「已执行」而永久跳过、
+# DDL 永不执行——#3759 取号口径），故顺延到当日段号。
+from src.domains.mgmt.migrations.beta_apply_email_table import (  # noqa: E402
+    ensure_beta_apply_email_table as _fn_beta_apply_email_table,
+    verify_beta_apply_email_table as _post_beta_apply_email_table,
+)
+register_migration(
+    version="202611280001",
+    name="issue4481-create-beta-apply-email-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_beta_apply_email_table,
+    post_check=_post_beta_apply_email_table,
 )
 
 
