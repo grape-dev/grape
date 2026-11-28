@@ -24259,7 +24259,7 @@
           "feedback"
         ],
         "summary": "My feedback list",
-        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403).",
+        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403). Pagination is 1-based: page starts at 1; valid range 1..total_pages. Page 0 is rejected (422) and page > total_pages returns an empty list.",
         "operationId": "feedback_mine",
         "parameters": [
           {
@@ -24268,10 +24268,12 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0,
-              "default": 0,
+              "minimum": 1,
+              "description": "页码，从 1 开始（1-based），合法范围 1..total_pages",
+              "default": 1,
               "title": "Page"
-            }
+            },
+            "description": "页码，从 1 开始（1-based），合法范围 1..total_pages"
           },
           {
             "name": "size",
