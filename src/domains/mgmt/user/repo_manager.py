@@ -50,8 +50,48 @@ class TemplateSourceUnavailable(RuntimeError):
     """
 
 
-def _probe_source_repo(source_platform: str, source_repo: str) -> int:
-    """探源仓可用性，**与真实下载方式一致**，返回语义码：0=可读 / 404=不存在 / 403=无权 / 124=超时。
+# 探测结论（PR #2502 审查 O1）：把「可读」与「不确定」分开。
+# 旧实现让网络/未知一律返回 0（与「可读」同码），缺 source_platform 的存量模板在探测期
+# 网络抖动时会被判定到错误平台：预检放行 → 建出空仓 → 下载器用错平台 → 502
+# 「仓库已创建但模板源仓不可用」——正是本预检要消除的故障形态。
+PROBE_READABLE = "readable"
+PROBE_NOT_FOUND = "not_found"
+PROBE_DENIED = "denied"
+PROBE_INCONCLUSIVE = "inconclusive"
+
+_NOT_FOUND_MARKERS = ("repository not found", "could not be found",
+                      "does not exist", "not found")
+_DENIED_MARKERS = ("could not read username", "authentication failed",
+                   "permission denied", "access denied", "403", "401")
+
+
+def _git_env() -> dict:
+    """探针与真实下载共用的 git 执行环境（PR #2502 审查 O2）。
+
+    **探针能读 = 真实下载能读**。若预检把 env 清成 `{"PATH": ..., "GIT_TERMINAL_PROMPT": "0"}`，
+    就丢掉 https_proxy/no_proxy、HOME(~/.gitconfig)、SSL_CERT_FILE/GIT_SSL_CAINFO：
+    需要出网代理的部署里探针恒「不确定」（预检形同虚设）；内网代理对未知路径回 404
+    页面时，stderr 命中 not found 子串还会把可用模板判成源仓下线、400 拒掉。
+    """
+    _env = dict(os.environ)
+    # 一律非交互：没有 TTY/credential helper 时让 git 立刻失败并给出明确错误，
+    # 而不是尝试读密码（线上曾出现 "No such device or address"）
+    _env["GIT_TERMINAL_PROMPT"] = "0"
+    _env["GIT_ASKPASS"] = ""
+    return _env
+
+
+def _log_probe(probe_kind: str, source_platform: str, source_repo: str,
+               verdict: str, elapsed_ms: int) -> None:
+    """探测留痕（PR #2502 审查 C2）：判定直接决定「建仓 / 400 拒绝」，
+    事后必须能从日志回答「探了哪个平台、什么方式、耗时多少、结论是什么」。
+    不含 token、不含完整 URL（query_token 类鉴权把凭据放在 URL 上）。"""
+    log.info(f"template source probe kind={probe_kind} platform={source_platform} "
+             f"repo={source_repo} verdict={verdict} elapsed_ms={elapsed_ms}")
+
+
+def _probe_source_repo(source_platform: str, source_repo: str) -> str:
+    """探源仓可用性，**与真实下载方式一致**，返回 PROBE_* 四态。
 
     教训（2026-11-27）：先前用 api.gitcode.com/api/v5/repos 探测，对 `gh_mirrors/*`、
     `GitHub_Trending/*` 这类命名空间回 404，但仓其实活着（网页 200、ls-remote 正常）——
@@ -83,30 +123,39 @@ def _probe_source_repo(source_platform: str, source_repo: str) -> int:
         url = f"https://{host}/{source_repo}.git"
 
     import subprocess
-    cmd = ["git"]
+    import time as _time
+    cmd = ["git", "-c", "credential.helper="]
     if header:
         cmd += ["-c", f"http.extraheader={header}"]
     cmd += ["ls-remote", url, "HEAD"]
+    _t0 = _time.monotonic()
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=25, check=False,
-                           env={"PATH": "/usr/bin:/bin:/usr/local/bin", "GIT_TERMINAL_PROMPT": "0"})
-    except subprocess.TimeoutExpired:
-        return 124
+        p = subprocess.run(cmd, capture_output=True, text=True, check=False,
+                           timeout=upstream_timeout_seconds(), env=_git_env())
+    except (subprocess.TimeoutExpired, FileNotFoundError) as _probe_err:
+        _log_probe("git", source_platform, source_repo, PROBE_INCONCLUSIVE,
+                   int((_time.monotonic() - _t0) * 1000))
+        log.warning(f"precheck probe could not run for {source_repo} "
+                    f"({source_platform}): {_probe_err}")
+        return PROBE_INCONCLUSIVE
+    _ms = int((_time.monotonic() - _t0) * 1000)
     if p.returncode == 0:
-        return 0
+        _log_probe("git", source_platform, source_repo, PROBE_READABLE, _ms)
+        return PROBE_READABLE
     text = f"{p.stdout}\n{p.stderr}".lower()
-    if ("could not be found" in text or "not found" in text
-            or "does not exist" in text or "repository not found" in text):
-        return 404
-    if ("could not read username" in text or "authentication failed" in text
-            or "permission denied" in text or "access denied" in text
-            or "403" in text or "401" in text):
-        return 403
-    # 其它（网络/未知）：不阻断，交给真实下载环节
-    return 0
+    if any(_m in text for _m in _NOT_FOUND_MARKERS):
+        _log_probe("git", source_platform, source_repo, PROBE_NOT_FOUND, _ms)
+        return PROBE_NOT_FOUND
+    if any(_m in text for _m in _DENIED_MARKERS):
+        _log_probe("git", source_platform, source_repo, PROBE_DENIED, _ms)
+        return PROBE_DENIED
+    _log_probe("git", source_platform, source_repo, PROBE_INCONCLUSIVE, _ms)
+    log.warning(f"precheck probe inconclusive for {source_repo} ({source_platform}): "
+                f"{text.strip()[:200]}")
+    return PROBE_INCONCLUSIVE
 
 
-def _probe_source_repo_api(source_platform: str, source_repo: str) -> int:
+def _probe_source_repo_api(source_platform: str, source_repo: str) -> str:
     """按平台卡 API 探一次（仅 github 模板使用——其下载器就是 api.github.com tarball）。"""
     from src.domains.runtime.public import get_platform_card
     card = get_platform_card(source_platform)
@@ -127,26 +176,44 @@ def _probe_source_repo_api(source_platform: str, source_repo: str) -> int:
         headers["token"] = token
     elif api_auth == "private_token" and token:
         headers["PRIVATE-TOKEN"] = token
+    import time as _time
+    import urllib.request
+    _t0 = _time.monotonic()
     try:
-        import urllib.request
         with urllib.request.urlopen(
-                urllib.request.Request(url, headers=headers), timeout=12) as resp:
-            # 统一语义：0=可读（与 git 传输探针一致），调用方只认 0
+                urllib.request.Request(url, headers=headers),
+                timeout=upstream_timeout_seconds()) as resp:
             _code = getattr(resp, "status", 200) or 200
-            return 0 if _code == 200 else _code
+            _verdict = (PROBE_READABLE if _code == 200
+                        else PROBE_NOT_FOUND if _code in (404, 410) else PROBE_DENIED)
+            _log_probe("api", source_platform, source_repo, _verdict,
+                       int((_time.monotonic() - _t0) * 1000))
+            return _verdict
     except Exception as _probe_err:  # noqa: BLE001
-        return getattr(_probe_err, "code", 0) or 0
+        _code = getattr(_probe_err, "code", 0) or 0
+        _verdict = {404: PROBE_NOT_FOUND, 410: PROBE_NOT_FOUND,
+                    401: PROBE_DENIED, 403: PROBE_DENIED}.get(
+                        int(_code or 0), PROBE_INCONCLUSIVE)
+        _log_probe("api", source_platform, source_repo, _verdict,
+                   int((_time.monotonic() - _t0) * 1000))
+        if _verdict == PROBE_INCONCLUSIVE:
+            log.warning(f"precheck api probe inconclusive for {source_repo} "
+                        f"({source_platform}): {type(_probe_err).__name__}: {_probe_err}")
+        return _verdict
 
 
-def resolve_template_source_platform(template: dict, provider: str = "") -> str:
-    """确定模板源平台：显式声明优先；缺失时探测源仓落在哪个在册平台。
+def _resolve_template_source(template: dict, provider: str = "") -> tuple:
+    """确定模板源平台，并带回本次探测结论：返回 (平台, verdict)。
 
-    探测命中即返回（并 log.warning 建议回填配置）；两平台都查不到 → 判定源仓已下线。
-    拉取与预检共用本函数，避免「预检放行、下载又 fail-closed」的口径分裂。
+    - 模板已声明 source_platform → (平台, None)，由调用方自己探一次；
+    - 未声明 → 探测各在册平台，只有**可读**才算命中（(平台, readable)），调用方不必重探；
+    - 探测「不确定」不参与平台判定 → ("", inconclusive)，交由调用方 fail-open 放行，
+      避免按「先探 gitcode」的顺序猜错平台把 GitHub 仓用 gitcode 下载器拉成空仓；
+    - 两平台都明确查不到 → 判定源仓已下线（抛 TemplateSourceUnavailable）。
     """
     sp = str(template.get("source_platform") or "").strip()
     if sp:
-        return sp
+        return sp, None
     _tid = template.get("id", "")
     source_repo = (template.get("source_repo") or template.get("clone_url") or "").strip()
     if not source_repo:
@@ -154,25 +221,42 @@ def resolve_template_source_platform(template: dict, provider: str = "") -> str:
     source_repo = source_repo.removesuffix(".git")
     from src.domains.runtime.public import list_vcs_platforms
     _known = set(list_vcs_platforms())
+    _inconclusive = []
     for _p in ("gitcode", "github"):
         if _p not in _known:
             continue
-        if _probe_source_repo(_p, source_repo) == 0:
+        _verdict = _probe_source_repo(_p, source_repo)
+        if _verdict == PROBE_READABLE:
             log.warning(
                 f"template '{_tid}' missing source_platform; source repo found on "
                 f"'{_p}' — proceeding, backfill recommended")
-            return _p
+            return _p, _verdict
+        if _verdict == PROBE_INCONCLUSIVE:
+            _inconclusive.append(_p)
+    if _inconclusive:
+        log.warning(
+            f"template '{_tid}' missing source_platform; probes inconclusive on "
+            f"{_inconclusive} — skipping precheck, the real download will report the "
+            f"actual error")
+        return "", PROBE_INCONCLUSIVE
     raise TemplateSourceUnavailable(
         f"模板源仓已下线或不存在: {source_repo}（模板 '{_tid}' 未声明 source_platform，"
         "且 GitCode/GitHub 两平台均查不到该源仓）。请换用其他模板或联系管理员更新该模板")
+
+
+def resolve_template_source_platform(template: dict, provider: str = "") -> str:
+    """确定模板源平台（显式声明优先；缺失时探测），见 `_resolve_template_source`。"""
+    _platform, _verdict = _resolve_template_source(template, provider)
+    return _platform
 
 
 def precheck_template_source(template: dict, provider: str = "") -> None:
     """「从模板创建」前的源仓可用性预检（fail-closed，别先建出空仓再 502）。
 
     校验：源平台是否声明、该平台是否有可用凭据、源仓是否可读。
-    只在明确不可用（404/410/401/403）时抛 TemplateSourceUnavailable；
-    网络类异常不阻断（记日志后放行，交给真实下载环节）。
+    只在**明确**不可用（源仓已下线/不存在）时抛 TemplateSourceUnavailable；
+    无权限与网络类不确定一律放行（预检只拿全局 bot token，而私有源仓的真实下载可能
+    走另一条凭据链——拿不准就交给真实下载环节，误拦比漏拦更贵）。
     provider 是目标平台；源平台与目标平台相同时允许复用目标平台凭据。
     """
     if not isinstance(template, dict):
@@ -186,9 +270,13 @@ def precheck_template_source(template: dict, provider: str = "") -> None:
         raise TemplateSourceUnavailable(f"模板 '{_tid}' 缺少 source_repo / clone_url 配置")
     source_repo = source_repo.removesuffix(".git")
 
+    _verdict = None
     if not source_platform:
-        # 缺 source_platform：探测源仓落在哪个平台（命中即放行、建议回填；都查不到=源仓已死）
-        source_platform = resolve_template_source_platform(template, provider)
+        source_platform, _verdict = _resolve_template_source(template, provider)
+        if not source_platform:
+            log.info(f"precheck=inconclusive template={_tid} provider={provider} "
+                     f"reason=source_platform_unknown")
+            return
 
     from src.domains.mgmt.user.db import get_global_bot_token_for
     if not (get_global_bot_token_for(source_platform) or "") and source_platform != provider:
@@ -196,20 +284,24 @@ def precheck_template_source(template: dict, provider: str = "") -> None:
             f"模板源平台 '{source_platform}' 缺少可用凭据（全局 bot token），"
             f"无法拉取源仓 {source_repo}；请配置该平台 bot token 后重试")
 
-    code = _probe_source_repo(source_platform, source_repo)
-    if code == 0:
+    # 缺 source_platform 时平台判定那一步已经探过了（本次只探一次，别把「最坏 3 次探测」
+    # 变成 4 次）
+    _verdict = _verdict or _probe_source_repo(source_platform, source_repo)
+    if _verdict == PROBE_READABLE:
+        log.info(f"precheck=pass template={_tid} provider={provider} "
+                 f"source_platform={source_platform}")
         return
-    if code in (404, 410):
+    if _verdict == PROBE_NOT_FOUND:
+        log.info(f"precheck=block template={_tid} provider={provider} "
+                 f"source_platform={source_platform} verdict={_verdict}")
         raise TemplateSourceUnavailable(
             f"模板源仓已下线或不存在: {source_repo}（{source_platform}）。"
             "请换用其他模板，或联系管理员更新该模板源仓")
-    if code in (401, 403):
-        raise TemplateSourceUnavailable(
-            f"模板源仓无权访问: {source_repo}（{source_platform}），凭据缺失或权限不足。"
-            "请联系管理员配置该平台凭据")
+    log.info(f"precheck=inconclusive template={_tid} provider={provider} "
+             f"source_platform={source_platform} verdict={_verdict}")
     log.warning(
-        f"precheck_template_source: {source_platform} probe inconclusive "
-        f"(code={code}) for {source_repo}, continuing")
+        f"precheck_template_source: {source_platform} probe verdict={_verdict} for "
+        f"{source_repo}, continuing (private source or network — do not block)")
 
 
 def upstream_timeout_seconds(default: float = 25.0) -> float:
@@ -826,12 +918,8 @@ def _run_git(args: list[str], cwd: str, timeout: int = 120) -> str:
     """在指定目录执行 git 命令，返回 stdout。失败抛 RuntimeError。"""
     import subprocess
     try:
-        import os as _os
-        _env = dict(_os.environ)
-        # 一律非交互：没有 TTY/credential helper 时让 git 立刻失败并给出明确
-        # 错误，而不是尝试读密码（线上曾出现 "No such device or address"）
-        _env["GIT_TERMINAL_PROMPT"] = "0"
-        _env["GIT_ASKPASS"] = ""
+        # 与预检探针共用同一份 env 构造（_git_env）：探针能读 = 真实下载能读。
+        _env = _git_env()
         p = subprocess.run(
             ["git", "-c", "credential.helper="] + args,
             cwd=cwd,
@@ -974,8 +1062,13 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
             # S90/D66：源平台分派表（github 源 gh tarball / gitcode shallow-clone）；
             # 表外平台按平台卡 download_base 派生通用归档下载器——卡未声明
             # download_base 时显式报错（不再静默回落 gitcode 下载器拉错平台）。
+            # PR #2502 审查 O3：**解析与执行分两步**。解析失败是配置错误（平台卡缺
+            # download_base / 平台未注册），必须原样抛出，不能折成「模板源仓不可用（已下线
+            # 或无权访问）」——否则排障会把配置问题当成源仓下线（同 #3482 系列教训：
+            # 错误语义折叠比报错更贵）。执行期异常才折成可读的源仓不可用，且保留原始异常类名。
+            _src_downloader = _template_source_downloader(source_platform)
             try:
-                _template_source_downloader(source_platform)(
+                _src_downloader(
                     source_repo or clone_url, workdir, tmp, _src_token)
             except TemplateSourceUnavailable:
                 raise
@@ -984,7 +1077,7 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
                 # 被折成「仓库已创建但模板代码写入失败」的 502。
                 raise TemplateSourceUnavailable(
                     f"模板源仓不可用（已下线或无权访问）: {source_repo or clone_url} "
-                    f"— {str(_src_err)[:200]}") from _src_err
+                    f"— {type(_src_err).__name__}: {str(_src_err)[:200]}") from _src_err
 
         # D105-17：目标 host 已从平台卡派生（见函数头部 fail-closed 前置校验）
         # D105-18: .github/workflows handling follows the credential capability (three states):
