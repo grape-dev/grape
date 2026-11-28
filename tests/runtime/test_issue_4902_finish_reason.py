@@ -83,6 +83,24 @@ class TestDeriveFinishReason:
         assert terms["finish_reason"] == ""
         assert terms["terminal"] is False
 
+    def test_non_terminal_summary_text_is_not_sniffed(self):
+        # 复审 Spec-1：运行中事件以展示用 summary 作 result 时，不得按标题文本
+        # 误判 timeout/stalled。
+        terms = fr.terminal_fields(
+            status="running", result="任务超时截断/agent 静默挂起")
+        assert terms == {"finish_reason": "", "terminal": False, "stalled": False}
+
+    def test_non_terminal_ignores_dispatch_errors_text(self):
+        terms = fr.terminal_fields(
+            status="dispatched", errors=["agent 静默挂起"])
+        assert terms == {"finish_reason": "", "terminal": False, "stalled": False}
+
+    def test_non_terminal_explicit_failure_info_still_wins(self):
+        terms = fr.terminal_fields(
+            status="running",
+            failure_info={"finish_reason": "timeout"})
+        assert terms["finish_reason"] == "timeout"
+
     def test_explicit_finish_reason_wins(self):
         assert fr.derive_finish_reason(
             status="failed", failure_info={"finish_reason": "blocked_permission"}) == \
@@ -117,6 +135,20 @@ class TestCompletedTextIsNotMisclassified:
         assert fr.derive_finish_reason(
             status="failed", exit_code=-1,
             result="agent stalled without output") == "stalled"
+
+    def test_completed_result_text_does_not_pollute_stalled(self):
+        # 复审 Spec-2：completed 结论提到 no_progress/stalled 不得被标挂起。
+        terms = fr.terminal_fields(
+            status="completed", exit_code=0,
+            result="implemented no_progress detection")
+        assert terms == {"finish_reason": "completed", "terminal": True, "stalled": False}
+
+    def test_completed_stalled_word_in_conclusion_not_stalled(self):
+        terms = fr.terminal_fields(
+            status="completed", exit_code=0,
+            result="fixed stalled tasks and timeout config")
+        assert terms["finish_reason"] == "completed"
+        assert terms["stalled"] is False
 
 
 class TestFailureInfoRoundTrip:
@@ -345,6 +377,18 @@ class TestCompletionMismatch:
         for artifact in ("feature/foo", "feat/issue-4902", "branch: fix/thing"):
             assert ps._pipeline_has_delivery(
                 _pipeline([_coding_seg(artifacts=[artifact])])) is True, artifact
+
+    def test_negated_branch_context_is_not_delivery_evidence(self):
+        # 复审 Spec-3 / Standards-2：branch: none / not created 是否定文本，
+        # 不得抑制真实 no_delivery。
+        for artifact in ("branch: none", "branch: not created (push rejected)",
+                         "branch: n/a", "branch: 无"):
+            assert ps._pipeline_has_delivery(
+                _pipeline([_coding_seg(artifacts=[artifact])])) is False, artifact
+            p = ps.enrich_pipeline_business_status(
+                _pipeline([_coding_seg(artifacts=[artifact])]),
+                stage="completed", task_status="completed")
+            assert "no_delivery" in p["mismatch_reasons"], artifact
 
     def test_file_path_with_extension_is_not_branch_delivery_evidence(self):
         for artifact in ("feature/foo.md", "release/notes.txt"):

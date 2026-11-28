@@ -510,9 +510,12 @@ _DELIVERY_PATTERNS = (
 # `docs/issue/fix/part.md`、`dev/fix/thing`、`abc/fix/x` 里的 `fix/x` 是路径片段，
 # 不是分支；裸的 `feature/foo` 这类合法分支名则必须仍被识别。
 _BRANCH_CONTEXT_RE = re.compile(
-    r"\bbranch\s*[:=]\s*[A-Za-z0-9._/-]{2,}", re.I)
+    r"\bbranch\s*[:=]\s*(?P<value>[A-Za-z0-9._/-]{2,})", re.I)
 _BRANCH_CONTEXT_CN_RE = re.compile(
-    r"分支\s*[:：]?\s*[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+")
+    r"分支\s*[:：]?\s*(?P<value>[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)")
+# `branch: none` / `branch: not created (push rejected)` 是否定文本，不是分支。
+_NEGATIVE_BRANCH_HEADS = frozenset(
+    {"none", "null", "nil", "na", "n/a", "no", "not", "tbd", "unknown"})
 _BRANCH_TOKEN_RE = re.compile(
     # 前向边界排除路径/单词中段：`abc/fix/x` 的 `fix` 前是 `/`，不会从那里起匹配。
     r"(?<![\w/.@-])(?:feature|feat|fix|hotfix|release|chore)/"
@@ -521,13 +524,25 @@ _BRANCH_TOKEN_RE = re.compile(
 _FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
 
 
+def _is_negative_branch(value) -> bool:
+    """`branch:` 后是否是否定/占位值（none/not/n-a…），而非真实分支。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return True
+    head = re.split(r"[/\s]", text)[0]
+    return text in _NEGATIVE_BRANCH_HEADS or head in _NEGATIVE_BRANCH_HEADS
+
+
 def _has_branch_evidence(text: str) -> bool:
     """文本中是否存在分支交付证据（`branch:` 上下文或整词分支名）。
 
-    整词分支名排除文件扩展名（如 `feature/foo.md`），避免把文档路径当分支。
+    `branch:` 后必须是否定词之外的值；整词分支名排除文件扩展名
+    （如 `feature/foo.md`），避免把文档路径/否定结论当分支。
     """
-    if _BRANCH_CONTEXT_RE.search(text) or _BRANCH_CONTEXT_CN_RE.search(text):
-        return True
+    for pattern in (_BRANCH_CONTEXT_RE, _BRANCH_CONTEXT_CN_RE):
+        for match in pattern.finditer(text):
+            if not _is_negative_branch(match.group("value")):
+                return True
     for match in _BRANCH_TOKEN_RE.finditer(text):
         if not _FILE_EXT_RE.search(match.group(0)):
             return True

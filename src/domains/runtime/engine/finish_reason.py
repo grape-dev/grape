@@ -84,11 +84,14 @@ _STALL_HINTS = (
     "heartbeat missing",
 )
 
-#: 「完成但执行流曾静默」——终态可以是 completed，但 stalled 标记仍须可见。
-_STALL_FLAG_HINTS = _STALL_HINTS + (
+#: completed 也可落 stalled 的唯一显式线索（Spec 规则 7）。
+_STREAM_LOST_HINTS = (
     "self_reported_stream_lost",
     "stream_lost",
 )
+
+#: 「完成但执行流曾静默」——终态可以是 completed，但 stalled 标记仍须可见。
+_STALL_FLAG_HINTS = _STALL_HINTS + _STREAM_LOST_HINTS
 
 
 def _text_of(value) -> str:
@@ -211,11 +214,21 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
 
 def derive_stalled(*, finish_reason="", errors=None, result="",
                    failure_info=None, stalled=None) -> bool:
-    """是否落 stalled 标记（显式值优先，其次 finish_reason/信号文本）。"""
+    """是否落 stalled 标记（显式值优先，其次 finish_reason/信号文本）。
+
+    Issue #4902 复审：completed 任务的结论文本不得参与 stalled 嗅探——
+    「implemented no_progress detection」这类正常结论不是挂起信号；completed
+    只保留 Spec 规则 7 的 ``SELF_REPORTED_STREAM_LOST`` 显式线索（errors/
+    failure_info），与 ``derive_finish_reason`` 对 completed 的口径一致。
+    """
     if stalled is not None:
         return bool(stalled)
     if finish_reason == FINISH_STALLED:
         return True
+    if finish_reason == FINISH_COMPLETED:
+        explicit_text = " ".join(
+            p for p in (_text_of(failure_info), _text_of(errors)) if p)
+        return _has_any(explicit_text, _STREAM_LOST_HINTS)
     text = _signal_text(failure_info, errors, result)
     if _has_any(text, _STALL_FLAG_HINTS):
         return True
@@ -224,13 +237,23 @@ def derive_stalled(*, finish_reason="", errors=None, result="",
 
 def terminal_fields(*, status="", exit_code=None, errors=None, result="",
                     failure_info=None, task_status="", stalled=None) -> dict:
-    """输出聚合视图/事件段统一使用的终态三元组。"""
+    """输出聚合视图/事件段统一使用的终态三元组。
+
+    Issue #4902 复审：非终态（queued/dispatched/running）不得按展示用
+    summary/result 文本嗅探出 timeout/stalled；只有显式 ``failure_info.
+    finish_reason`` 才允许给非终态事件定终态。正常任务在途时三元组为空。
+    """
+    info = failure_info if isinstance(failure_info, dict) else {}
+    explicit = normalize_finish_reason(info.get("finish_reason"))
+    terminal = is_terminal_status(status) or is_terminal_status(task_status)
+    if not terminal and not explicit:
+        return {"finish_reason": "", "terminal": False, "stalled": False}
     reason = derive_finish_reason(
         status=status, exit_code=exit_code, errors=errors, result=result,
         failure_info=failure_info, task_status=task_status)
     return {
         "finish_reason": reason,
-        "terminal": is_terminal_status(status) or is_terminal_status(task_status),
+        "terminal": terminal,
         "stalled": derive_stalled(
             finish_reason=reason, errors=errors, result=result,
             failure_info=failure_info, stalled=stalled),
