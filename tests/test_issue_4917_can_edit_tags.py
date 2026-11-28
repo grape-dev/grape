@@ -18,8 +18,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.api.deps import (require_org_member, user_can_edit_runtime_tags,
-                          _check_runtime_owner_or_admin)
+from src.api.deps import (require_org_member_or_platform_admin,
+                          user_can_edit_runtime_tags, _check_runtime_owner_or_admin)
 from src.kernel.session_manager import db, db_lock
 
 PREFIX = "ce4917-"
@@ -69,7 +69,7 @@ def _cleanup():
     _clean()
     yield
     _clean()
-    app.dependency_overrides.pop(require_org_member, None)
+    app.dependency_overrides.pop(require_org_member_or_platform_admin, None)
 
 
 def test_pure_matrix_local_and_platform_admin():
@@ -122,7 +122,7 @@ def test_write_dependency_uses_same_pure_judgment(monkeypatch):
 
 
 def _client_as(user):
-    app.dependency_overrides[require_org_member] = lambda: user
+    app.dependency_overrides[require_org_member_or_platform_admin] = lambda: user
     return TestClient(app)
 
 
@@ -212,6 +212,35 @@ def test_frontend_gates_tags_edit_by_can_edit_tags():
         "无权限返回必须早于任何 API 调用（不得发起 PUT /tags）"
 
 
+def _css_rule(src, selector):
+    import re
+    m = re.search(re.escape(selector) + r"\s*\{(.*?)\}", src, re.DOTALL)
+    assert m, f"缺少样式规则 {selector}"
+    return m.group(1)
+
+
+def test_engine_detail_head_stays_visible_on_scroll():
+    """Issue #4917 追加：引擎详情弹窗滚动到底部时，头部关闭按钮必须固定可见。"""
+    src = VUE.read_text(encoding="utf-8")
+    head = _css_rule(src, ".rtv-ed-head")
+    assert "position: sticky" in head, "引擎详情头部需 sticky 固定在弹窗顶部"
+    assert "top: 0" in head
+    assert "background: var(--c)" in head, "sticky 头需不透明背景，避免正文穿透"
+    assert ".rtv-ed-body" in src, "正文需独立滚动容器，头部不随内容滚出"
+    # 关闭按钮仍在头部（不因重构移到滚动内容里）
+    head_start = src.index('class="rtv-ed-head"')
+    head_end = src.index("</div>", src.index('@click="closeEngineDetail()"', head_start))
+    assert head_start < src.index('@click="closeEngineDetail()"') < head_end
+
+
+def test_skill_detail_head_stays_visible_on_scroll():
+    """同类问题一并修复：技能详情弹窗头部同样固定。"""
+    src = VUE.read_text(encoding="utf-8")
+    head = _css_rule(src, ".rtv-sd-head")
+    assert "position: sticky" in head and "top: 0" in head
+    assert ".rtv-sd-body" in src
+
+
 def test_i18n_permission_hint_both_packs():
     import json
     zh = json.loads(ZH_RUNTIMES.read_text(encoding="utf-8"))
@@ -223,7 +252,11 @@ def test_i18n_permission_hint_both_packs():
     assert "权限不足" in zh["label"]["tags_no_permission"]
 
 
-def test_list_can_edit_tags_recognizes_platform_admin():
+def test_list_can_edit_tags_serializes_platform_admin_flag():
+    """已解析身份位（is_platform_admin）经列表/详情正确序列化为 can_edit_tags。
+
+    真实 admin_accounts JWT → 读端点身份解析见下方 end-to-end 用例。
+    """
     admin = {"id": 9917, "username": "ops-admin", "auth_type": "jwt", "is_platform_admin": True}
     other_cid = _mk_cred("someone")
     rid = _mk_runtime("admin-view", cid=other_cid)
@@ -232,3 +265,39 @@ def test_list_can_edit_tags_recognizes_platform_admin():
     assert r.status_code == 200, r.text
     row = {rt["id"]: rt for rt in r.json()["runtimes"]}[rid]
     assert row["can_edit_tags"] is True
+
+
+def test_admin_jwt_can_edit_tags_end_to_end():
+    """真实 admin_accounts JWT 链路（不 override 身份）：读端点不 401 且下发 true。"""
+    import uuid
+
+    from src.domains.mgmt.admin.db import get_admin_token_version
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
+
+    admin_name = PREFIX + "adm-" + uuid.uuid4().hex[:8]
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO admin_accounts (username, password_hash, is_super, token_version) "
+            "VALUES (?, '', 1, 0)", (admin_name,))
+        db.commit()
+        admin_id = c.lastrowid
+    token = create_access_token(admin_id, admin_name,
+                                get_admin_token_version(admin_id), role="admin")
+    cid = _mk_cred("someone-else")
+    rid = _mk_runtime("admin-jwt-view", cid=cid)
+    try:
+        client = TestClient(app)
+        headers = {"Authorization": f"Bearer {token}"}
+        r = client.get("/api/settings/agent-runtimes?page=1&page_size=0", headers=headers)
+        assert r.status_code == 200, r.text
+        row = {rt["id"]: rt for rt in r.json()["runtimes"]}[rid]
+        assert row["can_edit_tags"] is True, "平台管理员读侧应下发 can_edit_tags=true"
+        d = client.get(f"/api/settings/agent-runtimes/{rid}", headers=headers)
+        assert d.status_code == 200, d.text
+        assert d.json()["can_edit_tags"] is True
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM admin_accounts WHERE id=?", (admin_id,))
+            db.commit()

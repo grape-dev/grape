@@ -19,8 +19,9 @@ from src.domains.mgmt.user import db as user_db
 
 from src.api.deps import (require_no_session_token, require_org_member,
                           require_org_member_or_admin,
+                          require_org_member_or_platform_admin,
                           require_settings_runtime_owner_or_admin,
-                          user_can_edit_runtime_tags)
+                          resolve_user_org_role, user_can_edit_runtime_tags)
 
 from src.kernel.config import log
 
@@ -1186,7 +1187,7 @@ def update_github_oauth_config(body: GitHubOAuthConfig, user: dict = Depends(req
 RTRange = Literal["", "all", "repo", "user"]
 
 @router.get("/agent-runtimes", operation_id="settings_agent_runtimes", summary="List agent runtimes", description="Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.")
-def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, page_size: int = 0,
+def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin), page: int = 1, page_size: int = 0,
                        scope: str = "", repo: str = "", range: RTRange = "",
                        q: str = "", type: str = "", scene: str = "", tag: str = ""):
     """从 DB 读取 Agent 执行引擎列表，含健康态派生与唯一引擎名（instance_name）。
@@ -1240,17 +1241,8 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
     _tag_perm_org_role: dict = {}
 
     def _cred_org_role(org_id: str) -> str:
-        org_id = str(org_id or "").strip()
-        if not org_id:
-            return ""
-        if org_id not in _tag_perm_org_role:
-            try:
-                from src.domains.mgmt.user.org_db import get_member_role
-                _tag_perm_org_role[org_id] = get_member_role(str(user.get("id") or ""), org_id) or ""
-            except Exception as _e:  # noqa: BLE001
-                log.warning(f"settings: can_edit_tags org role check failed: {_e}")
-                _tag_perm_org_role[org_id] = ""
-        return _tag_perm_org_role[org_id]
+        # 与 user_can_edit_runtime_tags 共用同一解析/缓存/降级口径
+        return resolve_user_org_role(user, org_id, _tag_perm_org_role)
 
     # 获取全部有效用户名，用于判断已删除用户的本地引擎
     valid_users = set()
@@ -2151,7 +2143,7 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
 
 
 @router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
-def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
+def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
     """单引擎详情（Issue #364）：按 agent_runtimes.id 精确返回。
 
     复用 get_agent_runtimes 的全量可见性过滤与字段派生（page_size=0 全量口径），

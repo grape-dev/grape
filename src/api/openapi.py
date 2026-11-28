@@ -90,6 +90,8 @@ _PUBLIC_AUTH_DEPS = frozenset({
     # 2026-11-24 裁定：本机直连（cred=0）任意登录用户可改，凭据引擎仍走归属矩阵；
     # 依赖名与 token_scope 不变。
     "_resolve_user_or_platform_admin",
+    # Issue #4917：读侧「组织成员 + 平台管理员」身份解析（保留 session token 回退 → dual）。
+    "require_org_member_or_platform_admin",
 })
 
 # session 强制但依赖链不可见（体内 `_repo_token`/`_repo_platform_token` 判 auth_type）的 operation_id。

@@ -478,6 +478,7 @@
             {{ t('action.close') }}
           </button>
         </div>
+        <div class="rtv-ed-body">
         <div class="rtv-ed-grid">
           <div class="rtv-kv">
             <span class="rtv-k" style="min-width: 70px">{{ t('label.engine_type') }}</span>
@@ -755,6 +756,7 @@
             </div>
           </template>
         </div>
+        </div>
       </div>
     </div>
 
@@ -767,6 +769,7 @@
             {{ t('action.close') }}
           </button>
         </div>
+        <div class="rtv-sd-body">
         <div v-if="skillDetail.data" class="rtv-sd-grid">
           <div class="rtv-kv">
             <span class="rtv-k" style="min-width: 80px">{{ t('label.description') }}</span>
@@ -786,6 +789,7 @@
           </div>
         </div>
         <div v-else class="rtv-muted">{{ t('skill.detail_unavailable') }}</div>
+        </div>
       </div>
     </div>
 
@@ -3899,14 +3903,24 @@ onBeforeUnmount(function () {
   width: 90%;
   max-height: 85vh;
   overflow: auto;
-  padding: 24px;
+  padding: 0;
 }
+/* Issue #4917：固定头部 + 正文独立滚动——弹窗内滚动到底部时关闭按钮仍可见 */
 .rtv-ed-head {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 16px;
+  padding: 24px 24px 12px;
+  margin-bottom: 0;
   flex-wrap: wrap;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--c);
+  border-bottom: 1px solid var(--b);
+}
+.rtv-ed-body {
+  padding: 16px 24px 24px;
 }
 .rtv-ed-name {
   font-weight: 700;
@@ -4151,13 +4165,22 @@ onBeforeUnmount(function () {
   width: 90%;
   max-height: 80vh;
   overflow: auto;
-  padding: 24px;
+  padding: 0;
 }
 .rtv-sd-head {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 16px;
+  padding: 24px 24px 12px;
+  margin-bottom: 0;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--c);
+  border-bottom: 1px solid var(--b);
+}
+.rtv-sd-body {
+  padding: 16px 24px 24px;
 }
 .rtv-sd-name {
   font-weight: 700;

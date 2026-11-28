@@ -27,11 +27,16 @@ get_personal_org_id = _mgmt_org.personal_org_id
 is_org_member = _mgmt_org.org_member
 
 
-def resolve_org_context(request: Request, user_id: str) -> str:
+def resolve_org_context(request: Request, user_id: str, *,
+                        is_platform_admin: bool = False) -> str:
     """解析当前请求的组织上下文，返回 org_id（str；未归属为 ''）。
 
     未指定时回退到用户的个人组织（兼容现有 API 行为）。
     指定时校验成员关系，非成员 → 403。
+
+    `is_platform_admin`（Issue #4917）：平台管理员身份在 admin_accounts，与
+    grape_accounts 的 org_member 无关——不校验成员关系，未指定组织时也不回退
+    个人组织（保持 '' = 全局口径），避免管理员请求因组织校验直接 403。
     """
     org_id = ""
 
@@ -58,17 +63,17 @@ def resolve_org_context(request: Request, user_id: str) -> str:
             if org:
                 org_id = str(org["id"])
 
-    # 5. 未指定 → 回退到个人组织
+    # 5. 未指定 → 回退到个人组织（平台管理员无 grape 个人组织，保持 '' = 全局）
     if not org_id:
-        org_id = get_personal_org_id(user_id)
+        org_id = "" if is_platform_admin else get_personal_org_id(user_id)
     elif get_org(org_id) is None:
         # 客户端 localStorage 里可能残留已删除组织的 id（刚删组织 / 别的标签页删掉）：
         # 视作未指定并回落个人组织，否则整站请求都会 403「不是该组织的成员」。
         log.warning(f"org context: org {org_id} 不存在，回落个人组织 user={user_id}")
-        org_id = get_personal_org_id(user_id)
+        org_id = "" if is_platform_admin else get_personal_org_id(user_id)
     else:
-        # 校验成员关系
-        if not is_org_member(user_id, org_id):
+        # 校验成员关系（平台管理员在 admin_accounts，不参与 grape org_member 校验）
+        if not is_platform_admin and not is_org_member(user_id, org_id):
             raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ORG_NOT_MEMBER", "message": "不是该组织的成员"})
 
     return org_id

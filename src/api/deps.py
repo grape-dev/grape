@@ -431,6 +431,30 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
     return {**user, "is_platform_admin": False}
 
 
+def resolve_user_org_role(user: dict, org_id: str, cache: dict | None = None) -> str:
+    """按 org 解析当前用户成员角色（含按 org 缓存与失败降级）。
+
+    读侧列表逐条判定时传入 `cache` 复用同一 org 的一次查询；缺省直接查询。
+    这是「按 org 解析成员角色」的唯一口径：`user_can_edit_runtime_tags` 与
+    settings 列表共用本函数，禁止各自 import `get_member_role` / 各自降级文案。
+    """
+    org_id = str(org_id or "").strip()
+    if not org_id:
+        return ""
+    if cache is not None and org_id in cache:
+        return cache[org_id]
+    role = ""
+    try:
+        from src.domains.mgmt.user.org_db import get_member_role
+        role = get_member_role(str(user.get("id") or ""), org_id) or ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"resolve_user_org_role: org role check failed: {e}")
+        role = ""
+    if cache is not None:
+        cache[org_id] = role
+    return role
+
+
 def user_can_edit_runtime_tags(user: dict, credential_id: int, *,
                                owner_name: str = "", org_id: str = "",
                                org_role: str | None = None) -> bool:
@@ -465,14 +489,7 @@ def user_can_edit_runtime_tags(user: dict, credential_id: int, *,
         return True
     org_id = str(org_id or "").strip()          # uuid；'' = 未归属哨兵
     if org_id:
-        role = org_role
-        if role is None:
-            try:
-                from src.domains.mgmt.user.org_db import get_member_role
-                role = get_member_role(str(user.get("id") or ""), org_id)
-            except Exception as e:
-                log.warning(f"user_can_edit_runtime_tags: org role check failed: {e}")
-                role = ""
+        role = org_role if org_role is not None else resolve_user_org_role(user, org_id)
         if role in ("owner", "admin"):
             return True
     return False
@@ -580,6 +597,26 @@ def require_org_member_or_admin(request: Request) -> dict:
     role = get_member_role(str(user.get("id") or ""), org_id)
     return {**user, "org_id": org_id, "org_role": role}
 
+
+def require_org_member_or_platform_admin(request: Request) -> dict:
+    """组织成员解析 + 平台管理员兜底（Issue #4917 读侧身份解析）。
+
+    普通用户 / API Key / 会话 token：与 `require_org_member` 完全一致——解析组织上下文
+    并回填成员角色。平台管理员（admin_accounts JWT）：不走 grape_accounts 成员校验，
+    org 上下文仅采用显式 header/query 指定值（未指定为 ''，即全局口径）。
+
+    直接调用 `_resolve_user_or_platform_admin`（而非 `Depends`）以保留本端点的
+    dual token scope（session token 仍可读），并避免在契约里暴露额外的
+    `authorization` header 参数。
+    """
+    from src.api.org_context import resolve_org_context
+    from src.domains.mgmt.user.org_db import get_member_role
+    user = _resolve_user_or_platform_admin(request, request.headers.get("authorization"))
+    user_id = str(user.get("id") or "")
+    is_admin = bool(user.get("is_platform_admin"))
+    org_id = resolve_org_context(request, user_id, is_platform_admin=is_admin)
+    role = "" if is_admin else (get_member_role(user_id, org_id) if org_id else "")
+    return {**user, "org_id": org_id, "org_role": role}
 
 def require_path_org_member(user_id: str, org_id: str) -> str:
     """路径型组织接口鉴权（Issue #381 / #395）：鉴权对象必须是路径里的 org_id。
