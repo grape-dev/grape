@@ -33,7 +33,7 @@ _headers = {}
 
 def setup_module():
     global _uid, _headers
-    _uid = grape_account_db.create_grape_account("test_market_5002", email=None, password=_TEST_PW)
+    _uid = grape_account_db.create_grape_account("test_market_5002", None, _TEST_PW)
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username("test_market_5002")
     _token = _jwt_access_token(_uid["id"], _uid["username"])
