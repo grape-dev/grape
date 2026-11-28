@@ -295,8 +295,8 @@ class TestDenyObservability:
         # 隔离模块级安装状态：本用例自证「首次安装 True / 同 registry 幂等 False」。
         # 前序用例可能已把 Counter 惰性装进全局 obs registry（清 _INSTALLS 不清
         # registry 里已注册的 collector，二次注册会 Duplicated → False），所以
-        # install 语义用独立 CollectorRegistry 自证；obs registry 的实际连通由
-        # test_metric_names_carry_grape_prefix 与运行期 _ensure_install 覆盖。
+        # install 语义用独立 CollectorRegistry 自证；与全局 obs registry 的实际
+        # 连通由运行期 _ensure_install（模块惰性安装走 insight registry）覆盖。
         from prometheus_client import CollectorRegistry
 
         with pytest.MonkeyPatch.context() as mp:
@@ -547,12 +547,21 @@ class TestGlobalCredIssuanceClosed:
 
         admin_user = {"username": "admin4422", "token_type": "admin", "org_id": ""}
         raised = None
+        out = None
         try:
-            st.create_runtime_credential(_B(), user=admin_user)
+            out = st.create_runtime_credential(_B(), user=admin_user)
         except HTTPException as e:
             raised = e
         assert not (isinstance(raised, HTTPException) and raised.status_code == 403
                     and "admin console" in str(raised.detail)), "admin must pass the global gate"
+        # I22：强断言——真实发放成功（拿到 id/token），且落库 owner 带 admin: 前缀
+        assert out and out.get("token", "").startswith("rta_") and int(out.get("id") or 0) > 0
+        from src.kernel import session_manager as _sm2
+        with _sm2.db_lock:
+            c = _sm2.db.cursor()
+            c.execute("SELECT owner_name FROM runtime_credentials WHERE id=?", (out["id"],))
+            row = c.fetchone()
+        assert row and str(row[0]).startswith("admin:"), f"admin-issued owner must carry the admin: prefix, got {row!r}"
 
         class _B2:
             name = "g4422-admin-user"

@@ -23,7 +23,8 @@ from src.api.deps import (require_no_session_token, require_org_member,
 
 from src.kernel.config import log
 
-_GLOBAL_CRED_DENIED = None  # I11: 惰性计数器（首次拒绝时安装）
+_GLOBAL_CRED_DENIED = None  # I11: 惰性计数器（首次拒绝时安装；I20: 安装与 inc 持锁原子）
+_GLOBAL_CRED_LOCK = __import__("threading").Lock()
 
 from src.api.time_utils import normalize_event_time
 
@@ -2270,13 +2271,17 @@ def create_runtime_credential(body: RuntimeCredBody,
             from src.domains.insight.observability import registry as _obs_reg
             from prometheus_client import Counter as _PCounter
             global _GLOBAL_CRED_DENIED
-            if _GLOBAL_CRED_DENIED is None:
-                _GLOBAL_CRED_DENIED = _PCounter(
-                    "grape_settings_global_cred_denied_total",
-                    "Settings runtime-credential creations rejected because scope=global "
-                    "was requested by a non-admin caller (global issuance is admin-console only).",
-                    registry=_obs_reg)
-            _GLOBAL_CRED_DENIED.inc()
+            # I20：并发首次拒绝下两线程同时注册，后到者 Duplicated 被吞 → 该次
+            # 拒绝不计。模块级锁保证安装与 inc 的原子性（task_access._LOCK 同款）。
+            import threading as _thr
+            with _GLOBAL_CRED_LOCK:
+                if _GLOBAL_CRED_DENIED is None:
+                    _GLOBAL_CRED_DENIED = _PCounter(
+                        "grape_settings_global_cred_denied_total",
+                        "Settings runtime-credential creations rejected because scope=global "
+                        "was requested by a non-admin caller (global issuance is admin-console only).",
+                        registry=_obs_reg)
+                _GLOBAL_CRED_DENIED.inc()
         except Exception:  # noqa: BLE001 - 指观测不阻断拒绝
             pass
         log.warning("global credential issuance denied (non-admin caller): name=%s owner=%s",
@@ -2422,6 +2427,23 @@ def create_runtime_credential(body: RuntimeCredBody,
         ensure_package_ready()
     except Exception as _e:
         log.warning(f"预构建 worker 安装包失败: {_e}")
+    # [架构守护 3.0 · C3 整改] 凭据发放审计留痕：管理台发放 global（全平台可用，
+    # 最高爆炸半径）必须可归因取证；user/repo 发放同批补齐（同一端点一套留痕口
+    # 径）。detail 只记 id/name/scope/operator，不落 token 明文/哈希；ip 取请求
+    # 来源（X-Forwarded-For 链尾为本机代理时由部署层保证可信）。
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        # create 端点签名无 Request 对象——user dict 里认证依赖已带 ip（api key/jwt
+        # 解析时注入）；缺省时空串（log_audit 参数默认 ip=''）。
+        log_audit("runtime_credential_issued",
+                  user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  ip=str(user.get("ip") or user.get("client_ip") or ""),
+                  detail={"cred_id": str(cred_id), "name": name, "scope": scope,
+                          "owner": owner,
+                          "admin_issued": _is_admin_ctx})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断发放（token 只展示一次，阻断会造出无主凭据）
+        log.warning("runtime credential audit log failed: %s", _ae)
     resp = {"token": token, "id": cred_id, "name": name, "scope": scope, "owner": owner,
             "cred_type": cred_type, "platform": platform, "message": "token 仅展示一次，请立即保存"}
     if _sb_warnings:
