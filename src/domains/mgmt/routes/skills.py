@@ -1326,7 +1326,6 @@ def get_skill_detail_by_id(skill_id: Annotated[str, Path(description="技能 id 
 
     skill_dir = row[4] or row[0]
     current_id = row[7]
-    from src.kernel.config import SKILLS_DIR  # 本地兜底分支按官方技能根解析
     # ===== 存储分支（N5）：两级缓存 + 内存解压提取 + zip_url 临时地址/local 直接读 =====
     from src.domains.runtime.public import get_skill_storage
     storage = get_skill_storage()
