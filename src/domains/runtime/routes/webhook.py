@@ -651,6 +651,13 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
     _wkey = _guard_window_key(issue_number, scene_id, agent_name)
     _extra = {"queued": False, "scene": scene_id, "window_key": _wkey}
     _resp_detail = {"existing_seq": _seq}
+    # Issue #4913：去重命中统一透传 dup_of / handoff_seq / dedup_reason，
+    # 调用方可机器区分「合并重试」与「第二次执行」。
+    _extra.update({
+        "dup_of": int((info or {}).get("dup_of") or _seq or 0),
+        "handoff_seq": int((info or {}).get("handoff_seq") or _seq or 0),
+        "dedup_reason": str((info or {}).get("dedup_reason") or "window"),
+    })
     _status = "ok"
     if kind == "downstream_running":
         _reason = f"downstream_running:{_seq}"
@@ -1428,6 +1435,7 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
     if isinstance(result, dict) and result.get("status") == "ok":
         dispatch_seq = result.get("seq")
         if isinstance(dispatch_seq, int) and dispatch_seq > 0:
+            result.setdefault("handoff_seq", dispatch_seq)
             result.setdefault("event", _a2a_event_payload(
                 dispatch_seq, "running", agent_name,
                 f"#{issue_number}" if issue_number else ""))
@@ -4923,6 +4931,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
 
     return _a2a_stamp_degraded({"status": "ok", "seq": seq, "agent": agent_name,
                                 "source_seq": _source_seq,
+                                "handoff_seq": int(seq or 0),
                                 "handoff_result": _handoff_result_of("ok", seq)},
                                _a2a_degraded)
 

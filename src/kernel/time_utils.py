@@ -78,3 +78,55 @@ def db_now_str(offset_seconds: int = 0) -> str:
     if _db_backend() == "mysql":
         return _dt.fromtimestamp(ts, _CST).strftime("%Y-%m-%d %H:%M:%S")
     return _dt.fromtimestamp(ts, _tz.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def utc_now_iso() -> str:
+    """当前 UTC 时间（带 +00:00），事件/任务/评论统一时间源（Issue #4913）。"""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_utc(value) -> str:
+    """把任意输入时间统一归一为 UTC ISO（对 datetime 也生效）。
+
+    与 ``normalize_event_time`` 同口径；datetime 输入直接 astimezone(UTC)，
+    避免调用方各自写 ``datetime.now(timezone.utc)`` 造成格式/时区漂移。
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    return normalize_event_time(value)
+
+
+def canonical_attachments(attachments) -> list:
+    """附件清单规范化（Issue #4913）：事件/任务/评论三处共用同一口径。
+
+    - 接受字符串（URL 或名称）与 ``{url,name,filename,size}`` 字典；
+    - 统一键为 ``url``/``name``/``size``，去除空白与空项；
+    - 按 ``(url, name, size)`` 排序并去重（同一附件不同来源顺序不产生差异）；
+    - 非列表输入返回空列表（不抛异常，保持链路可用）。
+    """
+    if not isinstance(attachments, (list, tuple)):
+        return []
+    out = []
+    seen = set()
+    for item in attachments:
+        if isinstance(item, str):
+            raw_url, raw_name, raw_size = item.strip(), "", ""
+        elif isinstance(item, dict):
+            raw_url = str(item.get("url") or item.get("href") or "").strip()
+            raw_name = str(item.get("name") or item.get("filename") or "").strip()
+            raw_size = item.get("size")
+            raw_size = "" if raw_size in (None, "") else str(raw_size).strip()
+        else:
+            continue
+        if not raw_url and not raw_name:
+            continue
+        entry = {"url": raw_url, "name": raw_name or raw_url, "size": raw_size}
+        key = (entry["url"], entry["name"], entry["size"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(entry)
+    out.sort(key=lambda a: (a["url"], a["name"], a["size"]))
+    return out

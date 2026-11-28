@@ -16,9 +16,27 @@ import uuid
 
 from src.kernel.config import log
 
-__all__ = ["new_run_id", "new_unique_task_id", "ensure_task_run", "get_task_run",
+__all__ = ["new_run_id", "allocate_run_id", "run_id_exists", "RunIdConflictError",
+           "new_unique_task_id", "ensure_task_run", "get_task_run",
            "inject_run_env", "bind_takeover_session", "merge_event_run_payload",
            "event_run_id_like_patterns", "dumps_event_payload"]
+
+# Issue #4913：run_id 全局唯一分配。uuid4 碰撞概率极低但非零；并发/异常场景
+# 需要显式冲突错误而非静默复用。注册表（UNIQUE run_id）提供跨进程原子占位，
+# 缺表时退化为跨表存在性检查（滚动升级窗口）。
+RUN_ID_REGISTRY_TABLE = "grape_t_run_id_registry"
+_RUN_ID_MAX_ATTEMPTS = 8
+
+
+class RunIdConflictError(RuntimeError):
+    """run_id 分配冲突：候选值已被占用且重试耗尽（显式错误，禁止静默复用）。"""
+
+    code = "RUN_ID_CONFLICT"
+
+    def __init__(self, message: str = "", attempts: int = 0):
+        self.attempts = int(attempts or 0)
+        super().__init__(f"{self.code}: {message or 'run_id allocation exhausted'}"
+                         f" (attempts={self.attempts})")
 
 
 def dumps_event_payload(payload: dict) -> str:
@@ -60,6 +78,104 @@ def _log_degrade(op: str, exc: Exception, **fields) -> None:
 def new_run_id() -> str:
     """生成 run_id（uuid4 十六进制，32 位，URL/日志安全）。"""
     return uuid.uuid4().hex
+
+
+def _missing_table_error(exc: Exception) -> bool:
+    _m = str(exc).lower()
+    return "no such table" in _m or "doesn't exist" in _m or "1146" in _m
+
+
+def _unique_conflict_error(exc: Exception) -> bool:
+    _m = str(exc).lower()
+    return "unique" in _m or "duplicate" in _m or "1062" in _m
+
+
+def run_id_exists(run_id: str) -> bool:
+    """run_id 是否已在注册表 / agent_tasks / takeover_sessions 中被占用。"""
+    _rid = str(run_id or "").strip()
+    if not _rid:
+        return False
+    try:
+        db, lock = _rt_pair()
+        with lock:
+            c = db.cursor()
+            try:
+                c.execute(
+                    f"SELECT 1 FROM {RUN_ID_REGISTRY_TABLE} WHERE run_id=? LIMIT 1", (_rid,))
+                if c.fetchone():
+                    return True
+            except Exception as exc:  # noqa: BLE001 - 缺表退化为跨表检查
+                if not _missing_table_error(exc):
+                    raise
+            c.execute("SELECT 1 FROM agent_tasks WHERE run_id=? LIMIT 1", (_rid,))
+            if c.fetchone():
+                return True
+            c.execute("SELECT 1 FROM takeover_sessions WHERE run_id=? LIMIT 1", (_rid,))
+            return bool(c.fetchone())
+    except Exception as e:
+        _log_degrade("run_id_exists failed", e, run_id=_rid)
+        # 读口失败时不把候选当作「已占用」误报；调用方仍会走注册表占位。
+        return False
+
+
+def _register_run_id(run_id: str, task_id: str = "") -> bool:
+    """注册表原子占位。返回 True=占位成功；False=表缺失（退化为存在性检查）。"""
+    from src.kernel.time_utils import utc_now_iso
+    db, lock = _rt_pair()
+    with lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                f"INSERT INTO {RUN_ID_REGISTRY_TABLE} (run_id, task_id, created_at) "
+                "VALUES (?,?,?)", (run_id, str(task_id or ""), utc_now_iso()))
+            db.commit()
+            return True
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            if _missing_table_error(exc):
+                return False
+            if _unique_conflict_error(exc):
+                raise RunIdConflictError(f"duplicate run_id {run_id}", attempts=1)
+            raise
+
+
+def allocate_run_id(prefix: str = "", task_id: str = "",
+                    max_attempts: int = _RUN_ID_MAX_ATTEMPTS) -> str:
+    """并发安全分配全局唯一 run_id；冲突重试耗尽抛 ``RunIdConflictError``。
+
+    ``prefix`` 只用于可读性（如 ``t``），不参与唯一性；候选恒为 uuid4。
+    """
+    _prefix = str(prefix or "").strip()
+    attempts = max(1, int(max_attempts or _RUN_ID_MAX_ATTEMPTS))
+    last_conflict = ""
+    for _ in range(attempts):
+        candidate = new_run_id()
+        if _prefix:
+            candidate = f"{_prefix}-{candidate}"
+        try:
+            registered = _register_run_id(candidate, task_id)
+        except RunIdConflictError:
+            last_conflict = candidate
+            continue
+        except Exception as e:
+            _log_degrade("allocate_run_id register failed", e, run_id=candidate)
+            registered = False
+        if registered:
+            return candidate
+        # 注册表缺失（迁移未跑）→ 跨表存在性检查兜底；并发极端下由后续
+        # UPDATE ... WHERE run_id='' 条件写 + 冲突错误兜底。
+        try:
+            if not run_id_exists(candidate):
+                return candidate
+        except Exception as e:  # noqa: BLE001
+            _log_degrade("allocate_run_id existence check failed", e, run_id=candidate)
+            return candidate
+        last_conflict = candidate
+    raise RunIdConflictError(
+        f"run_id collision persisted, last={last_conflict}", attempts=attempts)
 
 
 def _rt_pair():
@@ -113,10 +229,12 @@ def get_task_run(task_id: str) -> tuple[str, int]:
         return "", 0
 
 
-def ensure_task_run(task_id: str) -> tuple[str, int]:
-    """幂等确保执行实例有 run_id（无则生成 uuid4、generation 置 1）。
+def ensure_task_run(task_id: str, strict: bool = False) -> tuple[str, int]:
+    """幂等确保执行实例有 run_id（无则全局唯一分配、generation 置 1）。
 
-    返回 (run_id, generation)；异常/无 task_id → ("", 0)（不阻断 claim 主链路）。
+    ``strict=True`` 时 run_id 分配冲突抛 ``RunIdConflictError``（claim/takeover
+    显式报错路径）；默认 False 保持既有「异常不阻断 claim」的降级语义。
+    返回 (run_id, generation)；异常/无 task_id → ("", 0)。
     """
     if not task_id:
         return "", 0
@@ -135,27 +253,32 @@ def ensure_task_run(task_id: str) -> tuple[str, int]:
             run_id = str(row[0] or "")
             generation = int(row[1] or 0)
             if not run_id:
-                _candidate = new_run_id()
+                run_id = allocate_run_id(prefix="t", task_id=str(task_id))
                 generation = generation or 1
                 # Issue #4909：条件 UPDATE 原子分配 run_id——并发多路只允许一路
                 # 写入（另一路的 WHERE 不命中），随后回读胜出值，保证同一 task
                 # 的 run_id 唯一可追溯（不再被后写覆盖成两个 run_id）。
+                # Issue #4913：候选值来自 allocate_run_id 的注册表原子占位，
+                # 冲突重试耗尽显式抛 RunIdConflictError，禁止静默复用。
                 c.execute(
                     "UPDATE agent_tasks SET run_id=?, generation=? "
                     "WHERE id=? AND (run_id IS NULL OR run_id='')",
-                    (_candidate, generation, str(task_id)))
+                    (run_id, generation, str(task_id)))
                 _written = int(getattr(c, "rowcount", 0) or 0) > 0
                 if not _written:
                     c.execute("SELECT run_id, generation FROM agent_tasks WHERE id=?",
                               (str(task_id),))
                     row = c.fetchone()
                     if row:
-                        run_id = str(row[0] or "") or _candidate
+                        run_id = str(row[0] or "") or run_id
                         generation = int(row[1] or generation)
-                else:
-                    run_id = _candidate
             db.commit()
         return run_id, generation
+    except RunIdConflictError:
+        if strict:
+            raise
+        _log_degrade("ensure_task_run run_id conflict (degraded)", RunIdConflictError(), task=task_id)
+        return "", 0
     except Exception as e:
         _log_degrade("ensure_task_run failed", e, task=task_id)
         return "", 0

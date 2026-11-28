@@ -25,6 +25,11 @@ from src.kernel.config import log
 from src.api.a2a_context import a2a_context_key
 
 A2A_IDEMPOTENCY_WINDOW_SECONDS = int(os.getenv("A2A_IDEMPOTENCY_WINDOW_SECONDS", "120"))
+# Issue #4913：稳定 fingerprint 去重窗口。与 120s 时间窗解耦——同一语义 payload
+# 在窗口内只允许一次有效执行，跨 120s 仍按 dup_of 合并为重试；窗口可配，默认
+# 覆盖验收要求的「跨 120s」。窗口外视为合法的新一轮派发（保留恢复能力）。
+A2A_FINGERPRINT_DEDUP_WINDOW_SECONDS = int(
+    os.getenv("A2A_FINGERPRINT_DEDUP_WINDOW_SECONDS", "1800"))
 A2A_DISPATCH_STORM_WINDOW_SECONDS = int(os.getenv("A2A_DISPATCH_STORM_WINDOW_SECONDS", "600"))
 A2A_DISPATCH_STORM_THRESHOLD = int(os.getenv("A2A_DISPATCH_STORM_THRESHOLD", "2"))
 
@@ -248,6 +253,57 @@ def find_window_duplicate(repo_key: str, issue_number, target_agent: str,
     return {}
 
 
+def find_fingerprint_duplicate(repo_key: str, issue_number, target_agent: str,
+                               fingerprint: str, scene_id: str = "",
+                               window_seconds: int | None = None,
+                               exclude_seq: int = 0) -> dict:
+    """Issue #4913：同 Issue + 同目标 agent + 同稳定 fingerprint 的已完成派发。
+
+    与 ``find_window_duplicate`` 的 120s 时间窗不同，本函数以 payload 语义摘要
+    为键，跨 120s 仍命中（默认 1800s），命中即合并为同一执行的重试并返回
+    ``dup_of``/``handoff_seq``。仅 completed/cancelled 属可合并终态；failed/timeout
+    仍允许立即重试。``exclude_seq`` 用于手动补发排除源事件自身。
+    """
+    fingerprint = str(fingerprint or "").strip()
+    if not fingerprint:
+        return {}
+    window = (A2A_FINGERPRINT_DEDUP_WINDOW_SECONDS
+              if window_seconds is None else window_seconds)
+    if window <= 0:
+        return {}
+    cutoff = _utc_now() - timedelta(seconds=window)
+    scene_id = _normalize_scene(scene_id)
+    try:
+        from src.domains.runtime import public as _runtime_public
+        rows = _runtime_public.a2a_fingerprint_dedup_rows(
+            repo_key, f"#{issue_number}", target_agent)
+    except Exception as _e:
+        log.warning(f"A2A guard: fingerprint duplicate query failed: {_e}")
+        return {}
+    for seq, created_at, status, row_scene, payload_raw in rows:
+        if _is_excluded(seq, exclude_seq):
+            continue
+        dt = _parse_ts(created_at)
+        if dt is None or dt < cutoff:
+            continue
+        _row_scene = _normalize_scene(row_scene)
+        if _row_scene and scene_id and _row_scene != scene_id:
+            continue
+        _row_fp = ""
+        try:
+            _p = json.loads(payload_raw or "{}")
+            if isinstance(_p, dict):
+                _row_fp = str(_p.get("fingerprint") or "")
+        except Exception:
+            _row_fp = ""
+        if _row_fp != fingerprint:
+            continue
+        return {"seq": seq, "created_at": created_at, "status": status,
+                "fingerprint": fingerprint, "dedup_reason": "fingerprint",
+                "dup_of": int(seq or 0), "handoff_seq": int(seq or 0)}
+    return {}
+
+
 def find_active_duplicate(repo_key: str, issue_number, target_agent: str,
                           scene_id: str, context_key: str = "",
                           window_seconds: int | None = None,
@@ -366,8 +422,9 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                              scene_id: str, *, title: str, summary: str,
                              payload: dict, actor: str = "", status: str = "running",
                              context_key: str = "", idempotency_key: str = "",
+                             fingerprint: str = "",
                              window_seconds: int | None = None,
-                             exclude_seq: int = 0, fingerprint: str = ""):
+                             exclude_seq: int = 0):
     """原子「门禁复查 + 事件落库」（Issue #1770 审查 P4）。
 
     在同一 ``db_lock``（RLock）内先复查时间窗/活跃重复，再调用 ``append_event``

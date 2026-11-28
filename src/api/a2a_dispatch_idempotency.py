@@ -289,7 +289,9 @@ def _find_fingerprint_duplicate_impl(repo_key: str, issue_number, agent: str,
         if dt is None or dt < cutoff:
             continue
         return {"seq": int(seq or 0), "status": str(status or ""),
-                "created_at": created_at, "fingerprint": fingerprint}
+                "created_at": created_at, "fingerprint": fingerprint,
+                "dup_of": int(seq or 0), "handoff_seq": int(seq or 0),
+                "dedup_reason": "fingerprint"}
     return {}
 
 
@@ -368,7 +370,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
             # 占位尚未绑定事件（seq=0/claimed）→ 视为同窗口在途，返回幂等。
             if _seq <= 0:
                 return "duplicate", {"seq": _seq, "status": _status or "claimed",
-                                     "fingerprint": fingerprint}
+                                     "fingerprint": fingerprint,
+                                     "dup_of": _seq, "handoff_seq": _seq,
+                                     "dedup_reason": "fingerprint"}
             # 台账行可能指向已被清理/删除的事件（窗口过期清理、测试库 reset、
             # 历史 task 清理）→ 回读事件真实状态：
             # 活跃/完成才判重复；failed/cancelled/timeout 或事件不存在 → 重新占位放行。
@@ -394,7 +398,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                         (_event_status, now, repo_key, fingerprint))
                     db.commit()
                 return "duplicate", {"seq": _seq, "status": _event_status,
-                                     "fingerprint": fingerprint}
+                                     "fingerprint": fingerprint,
+                                     "dup_of": _seq, "handoff_seq": _seq,
+                                     "dedup_reason": "fingerprint"}
             # 可重试/已失效 → 原子回收占位（条件 event_seq=旧值，避免与并发抢占打架）。
             db, lock = _rt_pair()
             with lock:
@@ -409,7 +415,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
             if _ok:
                 return "claimed", 0
             return "duplicate", {"seq": _seq, "status": _event_status or _status,
-                                 "fingerprint": fingerprint}
+                                 "fingerprint": fingerprint,
+                                 "dup_of": _seq, "handoff_seq": _seq,
+                                 "dedup_reason": "fingerprint"}
         return "claimed", 0
     except Exception as exc:  # noqa: BLE001 - 台账异常退化到事件扫描/放行
         log.warning(f"a2a fingerprint: claim ledger degraded (allow-through): {exc}")
