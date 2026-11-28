@@ -14,8 +14,16 @@
         "issue_number": {"type": ["integer", "string"], "description": "Numeric issue number (integer or digit string) or a letter-based ident (D102-G)."},
         "context": {"type": "string"},
         "source_event_seq": {"type": "integer", "minimum": 0},
-        "source_seq": {"type": "integer", "minimum": 0}
-      }
+        "source_seq": {"type": "integer", "minimum": 0},
+        "target_scene_id": {"type": "string", "description": "Issue #4922: cross-pipeline handoff target scene. Passing this field opts the request into cross_pipeline mode and requires target_node as well; missing either field returns 400 with error_code=A2A_MISSING_CROSS_PIPELINE_FIELDS plus missing_fields/example."},
+        "target_node": {"type": "string", "description": "Issue #4922: required together with payload.target_scene_id (no longer defaults to vod). Target scene entry node, e.g. coding."}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["target_scene_id"], "properties": {"target_scene_id": {"minLength": 1}}},
+          "then": {"required": ["target_node"], "properties": {"target_node": {"minLength": 1}}}
+        }
+      ]
     },
     "idempotency_key": {"type": "string", "maxLength": 128, "description": "Idempotency key, e.g. handoff:{task_id}:{target_agent}. Same (repo_key, key) returns the existing event. Issue #2248: fix rounds SHOULD use a round/head-sha based key, e.g. issue-<N>-a2a-qa-r<round>-<sha7>."},
     "source_event_seq": {"type": "integer", "minimum": 0, "description": "Source pipeline segment seq (top-level, preferred). Falls back to the caller session's event_seq server-side."},

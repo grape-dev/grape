@@ -12,9 +12,12 @@ from src.kernel.issue_ident import (
 from src.kernel.repo_key import (  # noqa: E402
     A2A_AGENT_NOT_IN_SCENE,
     A2A_ALREADY_TAKEN_OVER,
+    A2A_MISSING_CROSS_PIPELINE_FIELDS,
     A2A_TARGET_INVALID_PROVIDER,
     A2A_TARGET_LOOKUP_FAILED,
     A2A_TARGET_NOT_MANAGED,
+    A2A_TARGET_SCENE_MISSING_NODE,
+    A2A_TARGET_SCENE_NOT_FOUND,
     A2A_UPSTREAM_FORBIDDEN,
     A2A_UPSTREAM_NOT_FOUND,
     A2A_UPSTREAM_UNREACHABLE,
@@ -744,7 +747,44 @@ _A2A_SKIP_RESERVED_KEYS = (
     "handoff_result", "source_seq",
     # Issue #4091：结构化上下文不得被调用方的同名 extra 静默覆盖。
     "error_code", "repo_key", "resolution_source", "idempotency_key",
+    # Issue #4922：409/跳过响应必须透出可读原因、缺失字段与可执行提示。
+    "error_message", "missing_fields", "hint", "example",
 )
+
+
+# Issue #4922：跨流水线交办的可复制样例（错误提示 / 帮助文本共用同一形状）。
+_CROSS_PIPELINE_HANDOFF_EXAMPLE = {
+    "agent": "coding",
+    "payload": {
+        "repository": "owner/repo",
+        "issue_number": "5",
+        "target_scene_id": "custom-696e35a0",
+        "target_node": "coding",
+    },
+}
+
+# Issue #4922：跨流水线跳过码 → 结构化错误码 / 需补齐的字段。
+_CROSS_PIPELINE_SKIP_CONTRACT = {
+    "target_scene_not_found": (A2A_TARGET_SCENE_NOT_FOUND, ["target_scene_id"]),
+    "target_scene_missing_node": (A2A_TARGET_SCENE_MISSING_NODE, ["target_node"]),
+}
+
+
+def _cross_pipeline_missing_fields_detail(missing: list[str]) -> dict:
+    """Issue #4922：跨流水线必填字段缺失 → 400 detail（指明字段 + 可复制样例）。"""
+    _names = "、".join(missing)
+    return {
+        "code": 400,
+        "error_code": A2A_MISSING_CROSS_PIPELINE_FIELDS,
+        "error_message": f"跨流水线交办缺少必填字段：{_names}",
+        "message": (f"missing payload.{_names.replace('、', ', payload.')}: "
+                    "cross-pipeline handoff must name the target scene and node "
+                    "(use POST /api/a2a for in-scene dispatch)"),
+        "missing_fields": list(missing),
+        "hint": ("请在 payload 同时提供 target_scene_id 与 target_node；"
+                 "target_scene_id 为目标流水线 ID，target_node 为目标场景内起始节点"),
+        "example": _CROSS_PIPELINE_HANDOFF_EXAMPLE,
+    }
 
 
 def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = None,
@@ -754,7 +794,11 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
                        extra: dict | None = None,
                        error_code: str = "", repo_key: str = "",
                        resolution_source: str = "",
-                       idempotency_key: str = "") -> JSONResponse:
+                       idempotency_key: str = "",
+                       error_message: str = "",
+                       missing_fields: list | None = None,
+                       hint: str = "",
+                       example: dict | None = None) -> JSONResponse:
     """Issue #2555：A2A 跳过响应单点收口（只增不删，既有键保持原值）。
 
     统一补齐 ok=false + skipped + reason + detail；status/seq/agent/
@@ -793,6 +837,15 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
         content["resolution_source"] = resolution_source
     if idempotency_key:
         content["idempotency_key"] = idempotency_key
+    # Issue #4922：跳过响应同样透出可读原因、缺失字段与可执行提示，调用方无需
+    # 解析 body 长度/哈希，也不必反推历史事件。
+    content["error_message"] = error_message or reason
+    if missing_fields:
+        content["missing_fields"] = list(missing_fields)
+    if hint:
+        content["hint"] = hint
+    if example:
+        content["example"] = example
     if extra:
         content.update(
             {k: v for k, v in extra.items() if k not in _A2A_SKIP_RESERVED_KEYS})
@@ -3086,6 +3139,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         target_assignee = payload.get("target_assignee", "")
         engine_config = payload.get("engine_config")
 
+        # Issue #4922：cross_pipeline 交办（显式指定 target_scene_id）必须在入口
+        # 带齐 target_scene_id + target_node，缺一即 400 并指明字段——不再静默
+        # 退化成 target_node=vod 或让调用方靠反推历史事件补齐。
+        if str(target_scene_id or "").strip():
+            if not str(payload.get("target_node") or "").strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail=_cross_pipeline_missing_fields_detail(["target_node"]))
+
         _a2a_session_info = None
         if user and user.get("auth_type") in ("jwt", "api_key"):
             from src.domains.mgmt.public import get_managed_repos
@@ -3181,12 +3243,26 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 # Issue #2555：统一补 ok=false + reason + detail（目标码只回传 target_node，
                 # 不回传 scene id / 节点清单）。
                 _skip_detail = {}
+                _skip_error_code, _skip_missing = _CROSS_PIPELINE_SKIP_CONTRACT.get(
+                    _skip_code, ("", []))
                 if _skip_code in ("target_scene_not_found", "target_scene_missing_node"):
                     _skip_detail = {"target_node": target_node or "vod"}
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     _skip_code, agent=target_node or "vod", source_seq=_source_seq,
                     detail=_skip_detail,
                     original_event=_redirect.get("original_event"),
+                    # Issue #4922：跨流水线跳过同样透出结构化错误码/缺失字段/样例，
+                    # 调用方可直接修正 target_scene_id / target_node 后重试。
+                    error_code=_skip_error_code,
+                    error_message=_a2a_skip_reason(
+                        _skip_code, agent=target_node or "vod"),
+                    missing_fields=_skip_missing,
+                    hint=("请核对 payload.target_scene_id / payload.target_node 后重试；"
+                          "可同时提供两个字段一次性完成跨流水线交办"),
+                    example=_CROSS_PIPELINE_HANDOFF_EXAMPLE,
+                    repo_key=repo_key,
+                    resolution_source=_a2a_resolution_source,
+                    idempotency_key=_idem_key,
                 ), _a2a_degraded)
 
         # Issue #2555：仓库归属校验（正向证据判定，置于取消判定之前）。
@@ -3420,6 +3496,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     repo_key=repo_key,
                     resolution_source=_a2a_resolution_source,
                     idempotency_key=_idem_key,
+                    # Issue #4922：409 必须能直接读懂「缺什么、下一步怎么改」。
+                    error_message=_nis_reason,
+                    missing_fields=(
+                        ["target_scene_id", "target_node"]
+                        if _reason == REASON_NOT_IN_SCENE else []),
+                    hint=("若目标 Agent 属于其它流水线，请改用 cross-pipeline 交办："
+                          "在 payload 同时提供 target_scene_id 与 target_node，或调用 "
+                          "POST /api/pipeline/handoff"),
+                    example=_CROSS_PIPELINE_HANDOFF_EXAMPLE,
                     extra={
                         "scene": _scene_ck.get("scene_id"),
                         "conflict_reason": _reason,
@@ -4102,23 +4187,27 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     "/api/pipeline/handoff", operation_id="pipeline_handoff", tags=["pipeline"],
     summary="Hand off an issue to another pipeline scene",
     description=(
-        "Cross-pipeline handoff: same contract as POST /api/a2a, but "
-        "payload.target_scene_id is required. Redirects the event to the target "
-        "scene's target_node (default vod) without creating a duplicate issue. "
+        "Cross-pipeline handoff: same contract as POST /api/a2a, but both "
+        "payload.target_scene_id and payload.target_node are required. Redirects "
+        "the event to the target scene's target_node without creating a duplicate "
+        "issue. Missing either field returns 400 with error_code="
+        "A2A_MISSING_CROSS_PIPELINE_FIELDS, missing_fields and a copyable example. "
         "Accepts JWT/session token/API key (public) plus internal bot-token."
     ),
 )
 async def pipeline_handoff_endpoint(request: Request, body: A2AHandoffBody,
                                     user: dict | None = Depends(get_user_or_none)):
-    """跨流水线移交：强制携带 payload.target_scene_id，其余语义全部委托 a2a_endpoint。"""
+    """跨流水线移交：强制携带 target_scene_id + target_node，其余语义委托 a2a_endpoint。"""
     payload = body.payload or {}
-    target_scene_id = str(payload.get("target_scene_id") or "").strip()
-    if not target_scene_id:
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "message": "missing payload.target_scene_id: pipeline handoff must name the target scene"
-                       " (use POST /api/a2a for in-scene dispatch)",
-        })
+    _missing = []
+    if not str(payload.get("target_scene_id") or "").strip():
+        _missing.append("target_scene_id")
+    if not str(payload.get("target_node") or "").strip():
+        _missing.append("target_node")
+    if _missing:
+        raise HTTPException(
+            status_code=400,
+            detail=_cross_pipeline_missing_fields_detail(_missing))
     return await a2a_endpoint(request, body, user)
 
 
