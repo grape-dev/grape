@@ -4650,10 +4650,28 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                     FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED,
                     FINISH_STALLED, FINISH_TIMEOUT, terminal_fields,
                 )
+                _terminal_reasons = (FINISH_TIMEOUT, FINISH_STALLED,
+                                     FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED)
+                # Issue #4902 复审（阻断）：显式终态归因必须与派生口径同源。
+                # update_task_status 已按 errors/result 算出 finish_reason，但级联落库
+                # 只在 failed/stalled 时写 failure_info；completed + EROFS/timeout
+                # 会在写入点被丢弃，事件回读回落 completed。把显式 finish_reason
+                # 作为结构化输入交给 terminal_fields，并纳入落库条件。
+                _explicit_reason = (finish_reason
+                                    if finish_reason in _terminal_reasons else "")
+                _phase_hint = _explicit_reason or failure_phase
+                _pre_fi = None
+                if _explicit_reason or _phase_hint:
+                    _pre_fi = {}
+                    if _explicit_reason:
+                        _pre_fi["finish_reason"] = _explicit_reason
+                    if _phase_hint:
+                        _pre_fi["phase"] = _phase_hint
                 _pre_terms = terminal_fields(
                     status=_task_status, exit_code=_event_exit, result=_result,
-                    stalled=stalled)
-                if _event_status == "failed" or _pre_terms.get("stalled"):
+                    failure_info=_pre_fi, stalled=stalled)
+                if (_event_status == "failed" or _pre_terms.get("stalled")
+                        or _explicit_reason):
                     _agent = _runtime = ""
                     _has_runtime = _events_column_exists(cursor, "runtime")
                     _meta = cursor.execute(
@@ -4664,11 +4682,6 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         _runtime = str(_meta[1] or "") if _has_runtime else ""
                     from src.domains.runtime.agents.failure_info import (
                         failure_info_for_cascade, failure_info_json)
-                    _terminal_reasons = (FINISH_TIMEOUT, FINISH_STALLED,
-                                         FINISH_BLOCKED_PERMISSION, FINISH_CANCELLED)
-                    _phase_hint = (finish_reason
-                                   if finish_reason in _terminal_reasons
-                                   else failure_phase)
                     if not _phase_hint and _event_status == "completed":
                         # completed 的 stalled 只来自完成流静默，归入收尾阶段而非执行失败。
                         _phase_hint = "stream"
@@ -4962,11 +4975,21 @@ def converge_event_to_task(task_id: str) -> dict:
         c.execute("SELECT status FROM events WHERE seq=?", (_seq,))
         row = c.fetchone()
         before = row[0] if row else "(missing)"
+        # Issue #4902 复审：补偿收敛与 update_task_status 同口径——按任务
+        # errors/result 推导终态归因，显式 finish_reason/stalled 传入级联落库，
+        # 避免 completed + EROFS/timeout 在收敛路径再次回落 completed。
+        from src.domains.runtime.engine.finish_reason import terminal_fields
+        _terms = terminal_fields(
+            status=_task_status, exit_code=task.get("exit_code"),
+            errors=task.get("errors"), result=task.get("result_text") or "",
+            task_status=_task_status)
         converged = _cascade_event_terminal(
             c, _seq, _task_status, exit_code=task.get("exit_code"),
             triggered_by=_cascade.TRIGGER_CONVERGE_EVENT,
             task_result_text=task.get("result_text") or "",
-            task_id=task_id)
+            task_id=task_id,
+            finish_reason=_terms["finish_reason"],
+            stalled=_terms["stalled"])
         db.commit()
         # 回读真实事件终态与归因字段（老库缺列时降级为 before，不阻断补偿主流程）
         try:

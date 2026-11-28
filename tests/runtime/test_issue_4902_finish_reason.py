@@ -680,3 +680,38 @@ class TestCompletedStalledPersistence:
             with db_lock:
                 db.cursor().execute("DELETE FROM events WHERE seq=?", (self.SEQ,))
                 db.commit()
+
+    def _assert_cascade_persists(self, finish_reason):
+        import json
+        from src.kernel.session_manager import db, db_lock
+        self._seed()
+        from src.domains.runtime.engine.service import _cascade_event_terminal
+        with db_lock:
+            c = db.cursor()
+            ok = _cascade_event_terminal(
+                c, self.SEQ, "completed", exit_code=0, task_status="completed",
+                task_result_text="done", finish_reason=finish_reason, stalled=False)
+            db.commit()
+        try:
+            with db_lock:
+                row = db.cursor().execute(
+                    "SELECT status, failure_info FROM events WHERE seq=?",
+                    (self.SEQ,)).fetchone()
+            assert ok
+            assert row[0] == "completed"
+            info = json.loads(row[1])
+            assert info["finish_reason"] == finish_reason
+            assert info["terminal"] is True
+            assert info["stalled"] is False
+        finally:
+            with db_lock:
+                db.cursor().execute("DELETE FROM events WHERE seq=?", (self.SEQ,))
+                db.commit()
+
+    def test_completed_blocked_permission_cascade_persists(self):
+        # 复审阻断：completed + EROFS 已在 update_task_status 推出
+        # finish_reason=blocked_permission，级联落库不得丢弃该归因。
+        self._assert_cascade_persists("blocked_permission")
+
+    def test_completed_timeout_cascade_persists(self):
+        self._assert_cascade_persists("timeout")
