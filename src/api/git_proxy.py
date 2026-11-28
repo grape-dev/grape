@@ -110,7 +110,7 @@ def _upstream_headers(request: Request, repo_key: str, token: str) -> dict[str, 
     headers: dict[str, str] = {}
     for k, v in request.headers.items():
         _k = k.lower()
-        if _k in ("host", "authorization", "content-length", "connection"):
+        if _k in ("host", "authorization", "connection"):
             continue
         headers[k] = v
     # 不让上游按协商压缩，避免 aiter_raw 与 Content-Encoding 语义打架。

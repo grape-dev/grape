@@ -128,6 +128,17 @@ def test_proxy_clone_url_uses_proxy_path():
         "https://grape.example.com/api/git-proxy/example-user/demo.git"
 
 
+def test_upstream_headers_preserve_content_length():
+    from starlette.requests import Request
+    req = Request({"type": "http", "headers": [
+        (b"content-type", b"application/x-git-receive-pack-request"),
+        (b"content-length", b"1234"),
+    ]})
+    headers = gp._upstream_headers(req, "gitcode:o/r", "BOT")
+    assert headers["content-length"] == "1234"
+    assert headers["content-type"] == "application/x-git-receive-pack-request"
+
+
 def test_user_from_token_rejects_unknown_prefix(monkeypatch):
     with pytest.raises(Exception) as ei:
         gp._user_from_token("grape_xxx")

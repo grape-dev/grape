@@ -193,6 +193,16 @@ def test_review_pass_rejects_wrong_scene_owner():
     assert _status(cid) == "pending_review"
 
 
+def test_session_token_review_pass_rejects_wrong_scene_owner():
+    """tk_ 同样受场景 owner 约束，避免 coding 会话绕过 QA。"""
+    cid = _seed_issue(owner="qa")
+    _set_user(_session_user(agent_type="coding"))
+    r = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
+    assert r.status_code == 403, r.text
+    assert "owner=qa" in r.json()["detail"]["message"]
+    assert _status(cid) == "pending_review"
+
+
 def test_takeover_review_reject_changes_status_and_audits():
     cid = _seed_issue()
     _seed_takeover()
