@@ -74,25 +74,12 @@ def obs_alerts(
     from src.domains.insight.observability import alerts as alerts_mod
     try:
         _limit = max(1, min(int(limit or 50), 200))
-        # 口径一致：summary 必须与 events 同一份过滤结果，否则"横幅说有 3 条 / 面板一条没有"
-        # （repo 视图下尤其明显：summary 原按全局算、events 按可见范围算）。
-        _events = alerts_mod.list_events(user, status=status, limit=_limit, repo=repo)
-        _firing = [e for e in _events if str(e.get("status") or "") == "firing"]
-        _by_sev: dict = {}
-        for e in _firing:
-            _s = str(e.get("severity") or "warning")
-            _by_sev[_s] = _by_sev.get(_s, 0) + 1
+        # 口径：`events` 按请求参数分页/筛选；`summary` 是**独立的 firing 计数**（固定 status='firing'，
+        # 不受 `?status=` / `?limit=` 影响），两者共用同一份可见范围（`alerts._event_scope`）。
+        # 否则 `?status=resolved` 会把横幅打成"当前无告警"，`?limit=10` 会把 12 条告警报成 10 条。
         return {
-            "summary": {
-                "firing": len(_firing),
-                "critical": sum(1 for e in _firing
-                                if str(e.get("severity") or "").lower() in ("critical", "severe")),
-                "latest": _firing[0] if _firing else None,
-                "escalated": sum(1 for e in _firing if (e.get("escalated_at") or "").strip()),
-                "deferred": sum(1 for e in _firing if int(e.get("notify_deferred") or 0) == 1),
-                "by_severity": _by_sev,
-            },
-            "events": _events,
+            "summary": alerts_mod.firing_summary(user, repo=repo),
+            "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo),
             "rules": alerts_mod.list_rules(level="user"),
         }
     except RepoNotVisible:

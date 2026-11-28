@@ -2283,7 +2283,10 @@ function loadOverview() {
     .then(function (results) {
       if (G.window._currentView !== 'observability' || section.value !== 'overview') return
       const d = results[0] || {}
-      ovData.value = d
+      // 横幅读 `ovData.alerts`：必须把第二份响应（/obs/alerts）接进来，
+      // 否则首屏与定时刷新恒走"当前无告警"分支，只有点开面板后才正确（T1）。
+      alertsCache = results[1] || null
+      ovData.value = Object.assign({}, d, { alerts: alertsCache })
       ovKpis.value = d.kpis || {}
       ovScope.value = d.scope || null
       ovCharts.value = d.charts || {}

@@ -226,6 +226,17 @@ _CRED_COLS = ("id", "name", "device_name", "scope", "owner_id", "owner_name",
               "cred_type", "platform")
 
 
+def credential_ids_any() -> list[tuple]:
+    """凭据 `(id, status)` 窄列读取（任意拓扑）。
+
+    告警收敛等场景只需判"这个设备还存在吗"，不必拉 `list_credential_rows()` 的 14 列
+    （含 `spec` 密文）。列序固定 `(id, status)`。
+    """
+    with _any_cursor() as c:
+        c.execute("SELECT id, status FROM runtime_credentials")
+        return [tuple(r) for r in c.fetchall()]
+
+
 def list_credential_rows() -> list[tuple]:
     """runtime_credentials 全量行（列序与 mgmt._build_cred_map 原查询一致）。
 

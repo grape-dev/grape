@@ -159,6 +159,85 @@ def test_owned_managed_repo_fallback(monkeypatch):
     assert REPO in ov.visible_repo_keys(u), "org_id='0' 会话走了团队隔离,兜底失效"
 
 
+def test_summary_independent_of_status_and_limit(monkeypatch):
+    """summary 是独立 firing 计数：?status=resolved / 小 limit 都不能改变横幅条数（A14）。"""
+    from src.domains.insight.observability import overview as ov
+    from src.domains.insight.routes.observability import obs_alerts
+
+    now = datetime.now(timezone.utc).isoformat()
+    monkeypatch.setattr(ov, "visible_repo_keys", lambda user: [REPO])
+    monkeypatch.setattr(al, "visible_runtime_dim_keys", lambda user, repos: [])
+    for i in range(3):
+        _event(20 + i, f"repo:{REPO}", REPO, "firing", now)
+    _event(30, f"repo:{REPO}", REPO, "resolved", now)
+
+    a = obs_alerts(status="resolved", limit=50, repo=REPO, user=_user())
+    assert a["summary"]["firing"] == 3, a["summary"]
+    assert all(e["status"] == "resolved" for e in a["events"])
+    b = obs_alerts(status="", limit=1, repo=REPO, user=_user())
+    assert b["summary"]["firing"] == 3, b["summary"]
+    assert len(b["events"]) == 1
+    # by_severity 保持 5 档全量（缺口补 0），不退化成"只报出现过的原始串"
+    assert set(a["summary"]["by_severity"]) == set(al._policy.SEVERITIES), a["summary"]["by_severity"]
+
+
+def test_scope_kind_uses_dim_prefix_even_with_repo_key(monkeypatch):
+    """设备事件写库可能带 repo_key（user-scope 设备关联仓库），仍须标 device（T3）。"""
+    from src.domains.insight.observability import overview as ov
+
+    now = datetime.now(timezone.utc).isoformat()
+    _event(40, DEV_DIM, REPO, "firing", now)
+    monkeypatch.setattr(ov, "visible_repo_keys", lambda user: [REPO])
+    monkeypatch.setattr(al, "visible_runtime_dim_keys", lambda user, repos: [DEV_DIM])
+    rows = al.list_events(_user(), status="firing", limit=50, repo=REPO)
+    hit = [r for r in rows if r["dim_key"] == DEV_DIM]
+    assert hit and hit[0]["scope_kind"] == "device", rows
+
+
+def test_sweep_skips_stale_when_evaluator_stalled(monkeypatch):
+    """求值整体停摆（最新 last_seen 也早于窗口）时不做 stale 收敛，只收孤儿（F8）。"""
+    from src.domains.runtime import public as rt_public
+
+    now = datetime.now(timezone.utc)
+    very_old = (now - timedelta(hours=30)).isoformat()
+    _event(50, f"repo:{REPO}", REPO, "firing", very_old)
+    _event(51, f"repo:gitcode:org/alert-other", "gitcode:org/alert-other", "firing", very_old)
+    monkeypatch.setattr(rt_public, "credential_ids_any", lambda: [])
+
+    out = al.resolve_stale_events(now=now, max_stale_sec=6 * 3600)
+    assert out["stale"] == 0 and out["skipped"] == 2, out
+
+    from src.kernel.owner_db import db_pair
+    db, lock = db_pair("insight")
+    with lock:
+        c = db.cursor()
+        c.execute("SELECT COUNT(*) FROM obs_alert_events WHERE status='firing'")
+        assert int(c.fetchone()[0]) == 2
+
+
+def test_sweep_ignores_platform_level(monkeypatch):
+    """平台级 firing 事件不归用户面收敛管（T5）。"""
+    from src.domains.runtime import public as rt_public
+
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=10)).isoformat()
+    _event(60, "platform:db_pool", "", "firing", old, level="platform")
+    _event(61, f"repo:{REPO}", REPO, "firing", old)
+    _event(62, "repo:gitcode:org/alert-fresh", "gitcode:org/alert-fresh", "firing",
+           now.isoformat())   # 新鲜行证明求值循环还活着（否则健康闸门会跳过 stale 收敛）
+    monkeypatch.setattr(rt_public, "credential_ids_any", lambda: [])
+
+    out = al.resolve_stale_events(now=now, max_stale_sec=6 * 3600)
+    assert out["stale"] == 1, out
+
+    from src.kernel.owner_db import db_pair
+    db, lock = db_pair("insight")
+    with lock:
+        c = db.cursor()
+        c.execute("SELECT level, status FROM obs_alert_events WHERE rule_id=60")
+        assert c.fetchone() == ("platform", "firing")
+
+
 def test_stale_sweep_resolves_orphan_and_stale(monkeypatch):
     """孤儿设备(维度已不存在)与长时间没再评估的 firing 都要收口;新鲜的不能动。"""
     now = datetime.now(timezone.utc)
