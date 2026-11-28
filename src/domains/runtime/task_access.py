@@ -1,0 +1,168 @@
+"""Issue #4422（A 档止血）：runtime worker 端点按 task_id 取数的对象级归属校验。
+
+背景：`GET /api/runtime/tasks/{task_id}/env` 等端点此前只校验「是合法 rta_ 凭据」
+（_require_credential），未比对凭据与任务/引擎/owner 的任何归属关系，任意注册账号的
+凭据可枚举读取他人任务的凭据包（云 AK/SK + 会话令牌 + LLM 凭据，IDOR）。
+
+本模块提供共享校验 `ensure_task_access(task_id, credential_id)`，供 env 及同口径
+（按 task_id 取数的 worker）端点复用，判定顺序（fail-closed，见 Issue #4422 Spec）：
+
+1) 任务不存在 → 404（与任务不存在同形，不泄露存在性）；
+2) agent_runtimes.credential_id == 调用凭据 id → 放行（runtime 锚）；
+3) 凭据 scope=user 且任务 owner 与凭据 owner 同账号 → 放行（同账号多设备）；
+4) agent_runtimes.credential_id 为空（历史数据）→ owner 退化校验：
+   同账号放行并计 legacy_runtime（供回填清点），否则拒绝；
+5) 其余 → 404，reason=cross_account|cross_runtime。
+
+拒绝响应固定 404 {"detail":"not found"}，不含 env/owner/credential 任何键；
+拒绝时 warning 日志（task_id/credential_id/reason，不打印凭据值）+
+runtime_task_access_denied_total{reason} 计数。
+"""
+from __future__ import annotations
+
+import threading
+
+from fastapi import HTTPException
+
+from src.kernel.config import log
+
+# 拒绝 reason 枚举（控制标签基数）
+DENY_REASONS = ("cross_account", "cross_runtime", "task_not_found", "credential_not_found")
+
+DENIED_METRIC = "runtime_task_access_denied_total"
+LEGACY_METRIC = "runtime_task_access_legacy_runtime_total"
+
+_LOCK = threading.Lock()
+_INSTALLS: list[dict] = []
+
+
+def _install(registry) -> bool:
+    """把两个收集器注册进 prometheus registry（按 registry 幂等，失败降级 no-op）。"""
+    with _LOCK:
+        if any(inst["registry"] is registry for inst in _INSTALLS):
+            return False
+        try:
+            from prometheus_client import Counter
+
+            _inst = {
+                "registry": registry,
+                "denied": Counter(
+                    DENIED_METRIC,
+                    "Runtime worker task-scoped requests denied by task access check, by enum reason.",
+                    ["reason"],
+                    registry=registry,
+                ),
+                "legacy": Counter(
+                    LEGACY_METRIC,
+                    "Task accesses allowed via owner fallback on legacy runtime rows "
+                    "(agent_runtimes.credential_id empty), drives credential backfill audit.",
+                    registry=registry,
+                ),
+            }
+        except Exception:
+            return False
+        _INSTALLS.append(_inst)
+        return True
+
+
+def _counters() -> list[dict]:
+    """惰性安装：首次调用时注册进 insight 域 registry（prometheus 缺席时为 no-op）。"""
+    if not _INSTALLS:
+        try:
+            from src.domains.insight.observability import registry as _obs_registry
+            _install(_obs_registry)
+        except Exception:
+            pass
+    return _INSTALLS
+
+
+def _inc_denied(reason: str) -> None:
+    r = reason if reason in DENY_REASONS else "cross_runtime"
+    with _LOCK:
+        for inst in _INSTALLS:
+            inst["denied"].labels(reason=r).inc()
+
+
+def _inc_legacy() -> None:
+    with _LOCK:
+        for inst in _INSTALLS:
+            inst["legacy"].inc()
+
+
+def _deny(task_id: str, credential_id: int, reason: str) -> None:
+    _counters()
+    _inc_denied(reason)
+    log.warning(f"runtime task access denied: task={task_id} "
+                f"credential_id={credential_id} reason={reason}")
+    # 与「任务不存在」同形：不泄露任务存在性，且响应体不含 env/owner/credential 任何键
+    raise HTTPException(status_code=404, detail="not found")
+
+
+def _owner_matches(task_user_id: str, task_account: str,
+                   cred_owner_id: str, cred_owner_name: str) -> bool:
+    """user scope 同账号判定：数值 id 对齐（user_accounts.id 口径）或用户名对齐。"""
+    tu = str(task_user_id or "").strip()
+    co = str(cred_owner_id or "").strip()
+    if tu and co:
+        if tu == co:
+            return True
+        if tu.isdigit() and co.isdigit() and int(tu) == int(co):
+            return True
+    ta = str(task_account or "").strip()
+    cn = str(cred_owner_name or "").strip()
+    if ta and cn and ta == cn:
+        return True
+    return False
+
+
+def ensure_task_access(task_id: str, credential_id: int) -> None:
+    """校验调用凭据与目标任务的归属关系；不匹配即 404（fail-closed）。
+
+    单条 join 取 agent_tasks + agent_runtimes（+ 凭据行），在调用方组装任何
+    响应数据（尤其 env 密钥）之前完成判定。通过即返回，拒绝抛 HTTPException。
+    """
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT t.user_id, t.account, t.runtime_id, r.credential_id "
+            "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
+            "WHERE t.id=?",
+            (task_id,),
+        )
+        trow = c.fetchone()
+        crow = None
+        if trow:
+            c.execute("SELECT scope, owner_name, owner_id FROM runtime_credentials WHERE id=?",
+                      (credential_id,))
+            crow = c.fetchone()
+    if not trow:
+        _deny(task_id, credential_id, "task_not_found")
+    assert trow is not None
+    if crow is None:
+        # _require_credential 已保证 active 凭据；此分支为竞态/异常兜底，fail-closed
+        _deny(task_id, credential_id, "credential_not_found")
+    scope = (crow[0] or "").strip().lower() or "global"
+    same_owner = (scope == "user"
+                  and _owner_matches(trow[0] or "", trow[1] or "", crow[2] or "", crow[1] or ""))
+    runtime_cred_id = 0
+    if trow[3] is not None:
+        try:
+            runtime_cred_id = int(trow[3])
+        except (ValueError, TypeError):
+            runtime_cred_id = 0
+    # 2) runtime 锚：任务引擎绑定凭据 == 调用凭据
+    if runtime_cred_id and runtime_cred_id == int(credential_id):
+        return
+    # 4) 历史 runtime 无 credential_id → owner 退化（同账号放行并计数，供回填）
+    if not runtime_cred_id:
+        if same_owner:
+            _counters()
+            _inc_legacy()
+            return
+        _deny(task_id, credential_id, "cross_account" if scope == "user" else "cross_runtime")
+    # 3) 同账号多设备（scope=user）：本账号任一凭据可读本账号任务
+    if same_owner:
+        return
+    # 5) 其余拒绝：user scope 跨账号 / 非 user scope 跨 runtime
+    _deny(task_id, credential_id, "cross_account" if scope == "user" else "cross_runtime")

@@ -1,0 +1,278 @@
+"""Issue #4422（A 档止血）：worker 端点按 task_id 取数的对象级归属校验测试。
+
+覆盖 Spec 四分支 + 正常路径回归：
+1. 跨账号：A 账号任务，B 账号 user 凭据读 env → 404 且响应体不含任何 env 键；
+2. 跨 runtime：同 global 家族不同 runtime 凭据读 env → 404；
+3. 任务不存在 → 404（与拒绝同形）；
+4. 凭据失效（revoked / 非 rta_）→ 401（认证层拒绝）；
+5. 正常路径：归属 runtime 凭据读 env → 200，响应含 env（字段链保持）；
+6. 同账号多设备：user scope 同 owner 另一凭据 → 放行；
+7. 历史 runtime（credential_id=0）：owner 退化放行并计 legacy 指标；
+8. 同口径端点（state / complete / fail / skill-zip / messages / progress /
+   usage / start / requeue）跨归属请求同样 404；
+9. 拒绝分支有 warning 日志（含 reason）与 runtime_task_access_denied_total{reason}。
+"""
+import hashlib
+import secrets
+
+import pytest
+
+from fastapi.testclient import TestClient
+
+from src.kernel.session_manager import db, db_lock
+
+
+def _make_token(name: str, scope: str = "global", owner_name: str = "",
+                owner_id: str = "") -> str:
+    token = "rta_" + secrets.token_urlsafe(32)
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO runtime_credentials (token_hash, name, scope, owner_name, owner_id) "
+            "VALUES (?,?,?,?,?)",
+            (hashlib.sha256(token.encode()).hexdigest(), name, scope, owner_name, owner_id))
+        db.commit()
+    return token
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    _sql = (
+        "DELETE FROM agent_tasks WHERE id LIKE 't4422-%'",
+        "DELETE FROM agent_runtimes WHERE credential_id IN "
+        "(SELECT id FROM runtime_credentials WHERE name LIKE 'b4422-%')",
+        "DELETE FROM agent_runtimes WHERE id IN (SELECT runtime_id FROM agent_tasks WHERE id LIKE 't4422-%')",
+        "DELETE FROM runtime_credentials WHERE name LIKE 'b4422-%'",
+    )
+    def _run():
+        with db_lock:
+            for s in _sql:
+                try:
+                    db.cursor().execute(s)
+                except Exception:
+                    pass
+            db.commit()
+    _run()
+    yield
+    _run()
+
+
+@pytest.fixture
+def client():
+    return TestClient(__import__("src.api.main", fromlist=["app"]).app)
+
+
+def _register(client, token, device="b4422-dev"):
+    r = client.post("/api/runtime/register", headers={"Authorization": f"Bearer {token}"},
+                    json={"device_name": device, "runtimes": [{"name": "opencode"}]})
+    assert r.status_code == 200, r.text
+    return r.json()["runtimes"][0]["id"]
+
+
+def _insert_task(task_id, runtime_id, account, user_id, status="running"):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, status, "
+            "account, user_id, repo_key) VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, "s-" + task_id, runtime_id, "p", status, account, user_id,
+             "gitcode:b4422/demo"))
+        db.commit()
+
+
+def _env(client, task_id, token):
+    return client.get(f"/api/runtime/tasks/{task_id}/env",
+                      headers={"Authorization": f"Bearer {token}"})
+
+
+@pytest.fixture
+def world(client):
+    """四凭据三 runtime 的归属矩阵：
+    - alice_user / alice_user_2：user scope，owner alice（同账号多设备）
+    - bob_user：user scope，owner bob（跨账号）
+    - g1 / g2：global scope，各绑一个 runtime（跨 runtime）
+    """
+    w = {"client": client}
+    w["alice"] = _make_token("b4422-alice", "user", "alice4422", "1001")
+    w["alice2"] = _make_token("b4422-alice-2", "user", "alice4422", "1001")
+    w["bob"] = _make_token("b4422-bob", "user", "bob4422", "2002")
+    w["g1"] = _make_token("b4422-g1", "global")
+    w["g2"] = _make_token("b4422-g2", "global")
+    w["rt_alice"] = _register(client, w["alice"], "b4422-dev-alice")
+    w["rt_bob"] = _register(client, w["bob"], "b4422-dev-bob")
+    w["rt_g1"] = _register(client, w["g1"], "b4422-dev-g1")
+    return w
+
+
+class TestEnvAccessDenyBranches:
+    def test_cross_account_denied_and_no_env_keys(self, world):
+        _insert_task("t4422-1", world["rt_alice"], "alice4422", "1001")
+        r = _env(world["client"], "t4422-1", world["bob"])
+        assert r.status_code == 404
+        body = r.json()
+        # 拒绝响应与「任务不存在」同形，不含 env/owner/credential 任何键
+        assert body == {"detail": "not found"}
+        flat = str(body)
+        for key in ("env", "AK", "SECRET", "TOKEN", "credential", "owner"):
+            assert key.lower() not in flat.lower()
+
+    def test_cross_runtime_denied(self, world):
+        # 任务被 g1 的 runtime 认领，另一 global 凭据 g2 读取 → 404
+        _insert_task("t4422-2", world["rt_g1"], "alice4422", "1001")
+        r = _env(world["client"], "t4422-2", world["g2"])
+        assert r.status_code == 404
+        assert r.json() == {"detail": "not found"}
+
+    def test_task_not_found_404(self, world):
+        r = _env(world["client"], "t4422-missing", world["alice"])
+        assert r.status_code == 404
+        assert r.json() == {"detail": "not found"}
+
+    def test_revoked_credential_401(self, world, client):
+        # 凭据失效（revoked）→ 认证层 401，不进入归属判定
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE runtime_credentials SET status='revoked' WHERE name='b4422-alice'")
+            db.commit()
+        r = _env(world["client"], "t4422-any", world["alice"])
+        assert r.status_code == 401
+
+    def test_invalid_token_401(self, world):
+        r = _env(world["client"], "t4422-1", "rta_not-a-real-credential")
+        assert r.status_code == 401
+
+
+class TestEnvAccessAllowPaths:
+    def test_owner_runtime_credential_200(self, world):
+        _insert_task("t4422-3", world["rt_alice"], "alice4422", "1001")
+        r = _env(world["client"], "t4422-3", world["alice"])
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert "env" in body and isinstance(body["env"], dict)
+
+    def test_same_account_multi_device_allowed(self, world):
+        # 同账号另一凭据（另一台设备）读本账号任务 → 放行（Spec 双锚 3）
+        _insert_task("t4422-4", world["rt_alice"], "alice4422", "1001")
+        r = _env(world["client"], "t4422-4", world["alice2"])
+        assert r.status_code == 200, r.text
+        assert "env" in r.json()
+
+    def test_legacy_runtime_owner_fallback_allowed_and_counted(self, world):
+        # 历史 runtime：credential_id=0 → owner 退化放行 + legacy 计数
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_runtimes SET credential_id=0 WHERE id=?",
+                      (world["rt_alice"],))
+            db.commit()
+        _insert_task("t4422-5", world["rt_alice"], "alice4422", "1001")
+        from src.domains.runtime import task_access as ta
+        with pytest.MonkeyPatch.context() as mp:
+            legacy_calls = []
+            mp.setattr(ta, "_inc_legacy", lambda: legacy_calls.append(1))
+            r = _env(world["client"], "t4422-5", world["alice2"])
+        assert r.status_code == 200, r.text
+        assert legacy_calls, "legacy_runtime 放行路径应计数"
+
+    def test_legacy_runtime_cross_account_still_denied(self, world):
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_runtimes SET credential_id=0 WHERE id=?",
+                      (world["rt_bob"],))
+            db.commit()
+        _insert_task("t4422-6", world["rt_bob"], "bob4422", "2002")
+        r = _env(world["client"], "t4422-6", world["alice"])
+        assert r.status_code == 404
+        assert r.json() == {"detail": "not found"}
+
+
+class TestSameCaliberEndpoints:
+    """同口径端点（按 task_id 取数的 worker 端点）统一走 ensure_task_access。"""
+
+    def test_state_cross_account_404(self, world):
+        _insert_task("t4422-s1", world["rt_alice"], "alice4422", "1001")
+        r = world["client"].get("/api/runtime/tasks/t4422-s1/state",
+                                headers={"Authorization": f"Bearer {world['bob']}"})
+        assert r.status_code == 404
+        assert r.json() == {"detail": "not found"}
+
+    def test_complete_cross_credential_404(self, world):
+        _insert_task("t4422-s2", world["rt_alice"], "alice4422", "1001")
+        r = world["client"].post("/api/runtime/tasks/t4422-s2/complete",
+                                 headers={"Authorization": f"Bearer {world['g2']}"},
+                                 json={"result_text": "hi", "exit_code": 0})
+        assert r.status_code == 404
+
+    def test_fail_cross_credential_404(self, world):
+        _insert_task("t4422-s3", world["rt_alice"], "alice4422", "1001")
+        r = world["client"].post("/api/runtime/tasks/t4422-s3/fail",
+                                 headers={"Authorization": f"Bearer {world['g2']}"},
+                                 json={"error": "x"})
+        assert r.status_code == 404
+
+    def test_messages_cross_credential_404(self, world):
+        _insert_task("t4422-s4", world["rt_alice"], "alice4422", "1001")
+        r = world["client"].post("/api/runtime/tasks/t4422-s4/messages",
+                                 headers={"Authorization": f"Bearer {world['bob']}"},
+                                 json={"messages": [{"x": 1}]})
+        assert r.status_code == 404
+
+    def test_start_requeue_progress_usage_cross_credential_404(self, world):
+        _insert_task("t4422-s5", world["rt_alice"], "alice4422", "1001")
+        h = {"Authorization": f"Bearer {world['g2']}"}
+        for method, path, payload in (
+            ("post", "/api/runtime/tasks/t4422-s5/start", None),
+            ("post", "/api/runtime/tasks/t4422-s5/requeue", None),
+            ("post", "/api/runtime/tasks/t4422-s5/progress", {"summary": "s"}),
+            ("post", "/api/runtime/tasks/t4422-s5/usage", {"provider": "p"}),
+        ):
+            r = world["client"].request(method, path, headers=h, json=payload)
+            assert r.status_code == 404, (path, r.status_code, r.text)
+
+    def test_normal_path_endpoints_still_work(self, world):
+        _insert_task("t4422-s6", world["rt_alice"], "alice4422", "1001")
+        h = {"Authorization": f"Bearer {world['alice']}"}
+        r = world["client"].get("/api/runtime/tasks/t4422-s6/state", headers=h)
+        assert r.status_code == 200 and r.json()["status"] == "running"
+        r = world["client"].post("/api/runtime/tasks/t4422-s6/start", headers=h)
+        assert r.status_code == 200
+        r = world["client"].post("/api/runtime/tasks/t4422-s6/progress", headers=h,
+                                 json={"summary": "s", "step": 1, "total": 2})
+        assert r.status_code == 200
+
+
+class TestDenyObservability:
+    def test_deny_logs_warning_with_reason_and_counts(self, world):
+        from src.domains.runtime import task_access as ta
+        _insert_task("t4422-o1", world["rt_alice"], "alice4422", "1001")
+        warnings = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ta.log, "warning",
+                       lambda msg, *a, **k: warnings.append(str(msg)))
+            denied = []
+            mp.setattr(ta, "_inc_denied", lambda reason: denied.append(reason))
+            r = _env(world["client"], "t4422-o1", world["bob"])
+        assert r.status_code == 404
+        assert denied == ["cross_account"]
+        assert warnings and "cross_account" in warnings[0]
+        assert "t4422-o1" in warnings[0]
+
+    def test_cross_runtime_reason_counts(self, world):
+        from src.domains.runtime import task_access as ta
+        _insert_task("t4422-o2", world["rt_g1"], "alice4422", "1001")
+        denied = []
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ta, "_inc_denied", lambda reason: denied.append(reason))
+            r = _env(world["client"], "t4422-o2", world["g2"])
+        assert r.status_code == 404
+        assert denied == ["cross_runtime"]
+
+    def test_counter_installable_into_obs_registry(self):
+        from src.domains.insight.observability import registry
+        from src.domains.runtime import task_access as ta
+        # 隔离模块级安装状态：本用例自证「首次安装 True / 同 registry 幂等 False」，
+        # 不受同文件前序用例已触发惰性安装的影响
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ta, "_INSTALLS", [])
+            assert ta._install(registry) is True
+            # 幂等
+            assert ta._install(registry) is False
