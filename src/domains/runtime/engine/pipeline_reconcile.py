@@ -79,14 +79,26 @@ def _candidate_tasks(limit: int) -> list[dict]:
     from src.kernel.bulk_read import reader
 
     with reader("runtime") as c:
-        c.execute(
-            "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at "
-            "FROM agent_tasks "
-            "WHERE status='completed' AND event_seq>0 AND completed_at IS NOT NULL "
-            "AND issue_id LIKE '#%' "
-            "ORDER BY completed_at DESC LIMIT ?",
-            (int(limit),),
-        )
+        # Issue #4902：补 exit_code——completed 但非零退出不是成功交付，不得据此推进。
+        try:
+            c.execute(
+                "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at, exit_code "
+                "FROM agent_tasks "
+                "WHERE status='completed' AND event_seq>0 AND completed_at IS NOT NULL "
+                "AND issue_id LIKE '#%' "
+                "ORDER BY completed_at DESC LIMIT ?",
+                (int(limit),),
+            )
+        except Exception:
+            # 精简/旧库缺 exit_code 列时降级原查询（无法判定退出码，保持历史行为）。
+            c.execute(
+                "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at "
+                "FROM agent_tasks "
+                "WHERE status='completed' AND event_seq>0 AND completed_at IS NOT NULL "
+                "AND issue_id LIKE '#%' "
+                "ORDER BY completed_at DESC LIMIT ?",
+                (int(limit),),
+            )
         cols = [d[0] for d in c.description]
         rows = [dict(zip(cols, r)) for r in c.fetchall()]
     return rows
@@ -197,6 +209,15 @@ def _advance_task(task: dict, now: float, cutoff: float, stats: dict) -> None:
     if age is None or age < 0 or age > cutoff:
         stats["skipped"] += 1
         return
+    # Issue #4902：completed 但非零退出 → 不是成功收口，禁止自动推进下游。
+    _exit = task.get("exit_code")
+    if _exit is not None:
+        try:
+            if int(_exit) != 0:
+                stats["skipped"] += 1
+                return
+        except (TypeError, ValueError):
+            pass
     # Issue #4328：native_issue_number() 已产出平台原生 str|int，直接透传即可；
     # 业务层再 int() 会打死 gitee 字符串 ident（#3055 口径）。
     state = _issue_state(repo_key, issue_number)

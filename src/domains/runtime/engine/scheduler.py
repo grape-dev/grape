@@ -2941,12 +2941,17 @@ def _sweep_pending_self_report_timeouts() -> int:
                 if evt_seq:
                     try:
                         from src.domains.runtime.agents.failure_info import build_failure_info
+                        _fi = build_failure_info(
+                            error_type="TimeoutError", phase="timeout",
+                            message=_why, exit_code=-1)
+                        # Issue #4902：超时截断必须显式落终态语义，不得靠
+                        # exit_code/-1 之外的字段缺失让读取侧误判为 completed。
+                        _fi.update({"finish_reason": "timeout", "terminal": True,
+                                    "stalled": False})
                         update_event_complete(
                             evt_seq, "failed", exit_code=-1,
                             completed_at=_now, result=_why[:200],
-                            failure_info=build_failure_info(
-                                error_type="TimeoutError", phase="timeout",
-                                message=_why, exit_code=-1))
+                            failure_info=_fi)
                     except Exception as _ee:
                         log.warning(f"pending timeout: event sync failed seq={evt_seq}: {_ee}")
                     try:
@@ -3219,10 +3224,13 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
         log.warning(f"no_progress: finalize task {task_id} read failed: {e}")
         return False
     try:
+        # Issue #4902：无进展收口落 stalled 终态语义；若 errors 含确定性写权限
+        # 阻断证据，finish_reason 由终端推导归入 blocked_permission。
         update_task_status(
             task_id, "failed", exit_code=-1,
             completed_at=datetime.now(timezone.utc).isoformat(),
             errors=json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
+            failure_phase="stalled",
             cascade_trigger="sweeper",
             # 与扫描条件同源的乐观条件：本轮观察到的执行（started_at）仍是当前执行才收口
             # [ghost-running] started_at 缺失的幽灵态用 IS NULL 语义匹配，传

@@ -41,3 +41,74 @@ PENDING_STREAM_ACTIVE_WINDOW_SECONDS = _env_int(
 
 # 兼容既有引用（模块内旧名 / 用例断言）——值同源，不再各自定义。
 _PENDING_STREAM_ACTIVE_WINDOW_SECONDS = PENDING_STREAM_ACTIVE_WINDOW_SECONDS
+
+
+# ===================== Issue #4902：心跳 + 无进展双判据 =====================
+#
+# 背景：只看心跳（或只看静默时长）都会漏判——进程仍心跳但业务步骤原地打转、
+# 或执行流偶发一条消息但核心步骤无推进。终态语义要求把两类信号都算进 stall：
+# 任一判据超窗即 ``stalled``，事件不得再以 completed/exit_code=0 静默收口。
+
+_DEFAULT_HEARTBEAT_STALL_SECONDS = 600
+_DEFAULT_PROGRESS_STALL_SECONDS = 600
+
+
+def heartbeat_stall_window_seconds() -> int:
+    return _env_int("LIVENESS_HEARTBEAT_STALL_SECONDS",
+                    _DEFAULT_HEARTBEAT_STALL_SECONDS)
+
+
+def progress_stall_window_seconds() -> int:
+    return _env_int("LIVENESS_PROGRESS_STALL_SECONDS",
+                    _DEFAULT_PROGRESS_STALL_SECONDS)
+
+
+def stall_verdict(*, now_epoch, last_heartbeat_epoch=None, last_progress_epoch=None,
+                  heartbeat_window=None, progress_window=None,
+                  status="", task_status="", permission_blocked=False,
+                  terminal=False) -> dict:
+    """双判据 stall 判定（纯函数，供 sweeper / 聚合读侧复用）。
+
+    判据：
+    - 心跳缺失：now - last_heartbeat ≥ heartbeat_window；
+    - 无进展：now - last_progress ≥ progress_window（心跳在但业务无推进）。
+
+    任一命中 → stalled。``permission_blocked`` 优先归 ``blocked_permission``；
+    已终态（terminal）不判 stalled（终态完成后不再需要活性判定）。
+    时间戳缺失（None）按「无法证明活跃」处理：仅另一判据有值时才据此判 stall，
+    两值都缺失返回 unknown（不猜测）。
+    """
+    from src.domains.runtime.engine.finish_reason import (
+        FINISH_STALLED, FINISH_BLOCKED_PERMISSION,
+    )
+    hb_win = float(heartbeat_window if heartbeat_window is not None
+                   else heartbeat_stall_window_seconds())
+    pg_win = float(progress_window if progress_window is not None
+                   else progress_stall_window_seconds())
+    out = {"stalled": False, "finish_reason": "", "terminal": bool(terminal),
+           "stall_reason": "", "heartbeat_age": None, "progress_age": None}
+    if terminal:
+        return out
+
+    now = float(now_epoch)
+    hb_age = None if last_heartbeat_epoch is None else max(0.0, now - float(last_heartbeat_epoch))
+    pg_age = None if last_progress_epoch is None else max(0.0, now - float(last_progress_epoch))
+    out["heartbeat_age"] = hb_age
+    out["progress_age"] = pg_age
+
+    reasons = []
+    if hb_age is None and pg_age is None:
+        out["stall_reason"] = "unknown"
+        return out
+    if hb_age is not None and hb_age >= hb_win:
+        reasons.append("heartbeat_missing")
+    if pg_age is not None and pg_age >= pg_win:
+        reasons.append("no_progress")
+    if not reasons:
+        return out
+
+    out["stalled"] = True
+    out["stall_reason"] = "+".join(reasons)
+    out["finish_reason"] = (FINISH_BLOCKED_PERMISSION if permission_blocked
+                            else FINISH_STALLED)
+    return out

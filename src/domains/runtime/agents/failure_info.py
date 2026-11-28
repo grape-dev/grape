@@ -46,6 +46,8 @@ PHASE_LABELS = {
     "timeout": "执行超时",
     "terminated": "进程被终止",
     "completion_gate": "完成校验阶段",
+    "stalled": "无进展挂起",
+    "blocked_permission": "权限阻断",
     "recover": "孤儿任务回收",
     "cancelled": "人工终止",
     "unknown": "未知阶段",
@@ -149,6 +151,14 @@ def parse_failure_info(raw) -> dict:
             out[key] = _clip(val, MAX_MESSAGE if key == "message" else MAX_ACTOR)
     if "exit_code" in data and data.get("exit_code") is not None:
         out["exit_code"] = data.get("exit_code")
+    # Issue #4902：终态三元组（finish_reason/terminal/stalled）随失败归因落库，
+    # 读取侧必须原样保留，否则会被 parse 丢成「无终态语义」。
+    if data.get("finish_reason"):
+        out["finish_reason"] = _clip(data.get("finish_reason"), MAX_PHASE)
+    if "terminal" in data:
+        out["terminal"] = bool(data.get("terminal"))
+    if "stalled" in data:
+        out["stalled"] = bool(data.get("stalled"))
     return out
 
 

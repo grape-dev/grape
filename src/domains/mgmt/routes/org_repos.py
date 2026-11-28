@@ -257,6 +257,8 @@ def _repo_branch_names(repo_key: str) -> list[str]:
         branches = VcsApiClient(provider, token, owner, name).list_branches(
             max_pages=_BRANCH_LIST_MAX_PAGES, with_truncation=True)
     except Exception as exc:  # noqa: BLE001 - 统一转可读 502
+        from src.kernel.config import log
+
         log.warning(f"org_repos: list branches failed repo={repo_key}: {exc}")
         raise _error(502, "BRANCH_LIST_FAILED", "查询仓库分支失败，请稍后重试") from exc
     truncated = False

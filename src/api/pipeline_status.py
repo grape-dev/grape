@@ -396,28 +396,42 @@ def extract_result_summary(result_text, limit=_RESULT_SUMMARY_LIMIT):
     return picked
 
 
-def build_task_ref(task_id, task_status):
-    """构造可授权查询的任务引用（task_ref）。"""
-    return {
+def build_task_ref(task_id, task_status, exit_code=None, errors=None, result_text=""):
+    """构造可授权查询的任务引用（task_ref）。
+
+    Issue #4902：附带终态三元组（finish_reason/terminal/stalled），让调用方
+    无需再轮询业务步骤即可判断任务是否真正完成。
+    """
+    from src.domains.runtime.engine.finish_reason import terminal_fields
+    ref = {
         "task_id": task_id,
         "task_status": task_status or "",
         "query_path": f"/api/runtime/tasks/{task_id}/status",
     }
+    ref.update(terminal_fields(status=task_status, exit_code=exit_code,
+                               errors=errors, result=result_text))
+    return ref
 
 
-def build_result_ref(task_status, result_text):
+def build_result_ref(task_status, result_text, exit_code=None, errors=None):
     """构造阶段结果引用（result_ref）：显式枚举，不用空值。
 
     - 任务在途 → pending；
     - 有可读结论 → available + 脱敏摘要；
     - 无关联任务 / 无结果或不可读 → unavailable。
+
+    Issue #4902：result_ref 同时透出 finish_reason/terminal/stalled；
+    completed 但非零退出、超时、权限阻断、无进展不再被当作成功结果。
     """
+    from src.domains.runtime.engine.finish_reason import terminal_fields
+    terms = terminal_fields(status=task_status, exit_code=exit_code,
+                            errors=errors, result=result_text)
     if (task_status or "") in _TASK_RUNNING_STATUSES:
-        return {"status": RESULT_REF_PENDING}
+        return {"status": RESULT_REF_PENDING, **terms}
     summary = extract_result_summary(result_text)
     if not summary:
-        return dict(_UNAVAILABLE_RESULT_REF)
-    return {"status": RESULT_REF_AVAILABLE, "summary": summary}
+        return {**dict(_UNAVAILABLE_RESULT_REF), **terms}
+    return {"status": RESULT_REF_AVAILABLE, "summary": summary, **terms}
 
 
 def load_issue_business_status(repo_keys, number):
@@ -474,11 +488,68 @@ def _pipeline_segment_seqs(pipeline):
     return seqs
 
 
+_DELIVERY_AGENTS = ("coding", "sre")
+_DELIVERY_HINTS = ("pull/", "pull request", "pr #", "pr#", "merge request",
+                   "分支", "branch", "commit", "sha")
+
+
+def _pipeline_has_delivery(pipeline) -> bool:
+    """从段结论/产物推断是否有 PR/分支/commit 交付证据。
+
+    PR 事件本身按设计不进入 issue 段（entity_type='pull_request' 被过滤），
+    因此以 agent 结构化产物（artifacts/actions）与结论文本为证据来源。
+    """
+    for seg in (pipeline.get("segments") or []) if isinstance(pipeline, dict) else []:
+        if not isinstance(seg, dict):
+            continue
+        out = seg.get("output") or {}
+        if not isinstance(out, dict):
+            continue
+        if out.get("artifacts") or out.get("actions"):
+            return True
+        text = " ".join(str(out.get(k) or "") for k in
+                        ("conclusion", "issue_summary", "next_step")).lower()
+        if any(h in text for h in _DELIVERY_HINTS):
+            return True
+    return False
+
+
+def _pipeline_has_delivery_stage(pipeline) -> bool:
+    return any(str((seg or {}).get("agent") or "").lower() in _DELIVERY_AGENTS
+               for seg in (pipeline.get("segments") or [])
+               if isinstance(seg, dict))
+
+
+def attach_completion_mismatch(pipeline, stage, task_status):
+    """Issue #4902：completed 但未交付时显式暴露 mismatch（不再静默）。"""
+    if not isinstance(pipeline, dict):
+        return pipeline
+    from src.domains.runtime.engine.finish_reason import completion_mismatch
+    review = pipeline.get("review_status") or derive_review_status(stage, task_status)
+    verdict = completion_mismatch(
+        pipeline_status=pipeline.get("status") or "",
+        review_status=review,
+        has_delivery=_pipeline_has_delivery(pipeline),
+        delivery_stage_present=_pipeline_has_delivery_stage(pipeline),
+        suppressed=review in (REVIEW_STATUS_CANCELLED, REVIEW_STATUS_AWAITING_INPUT),
+        # 阶段未推进先由停滞宽限吸收；已完成停滞（stalled）才作为 mismatch 暴露。
+        stage_check=(pipeline.get("stall_state") == STALL_STATE_STALLED
+                     or bool(pipeline.get("stalled"))),
+    )
+    pipeline["mismatch"] = bool(verdict["mismatch"])
+    pipeline["mismatch_reasons"] = list(verdict["mismatch_reasons"])
+    if verdict["stalled"]:
+        pipeline["stalled"] = True
+        pipeline["stall_state"] = STALL_STATE_STALLED
+    return pipeline
+
+
 def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None):
     """就地叠加需求级业务状态与阶段任务/结果引用（全部新增可选字段）。
 
     旧字段（issue/summary/status/segments[].output.conclusion 等）语义与
     结构不变；无任务关联的段用显式 unavailable 标注。
+    Issue #4902：叠加 finish_reason/terminal/stalled 与 completion mismatch。
     """
     if not isinstance(pipeline, dict):
         return pipeline
@@ -505,6 +576,7 @@ def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None
             out["task_ref"] = dict(_UNAVAILABLE_TASK_REF)
             out["result_ref"] = dict(_UNAVAILABLE_RESULT_REF)
     attach_stall_state(pipeline, pipeline.get("segments") or [], stage, task_status)
+    attach_completion_mismatch(pipeline, stage, task_status)
     return pipeline
 
 

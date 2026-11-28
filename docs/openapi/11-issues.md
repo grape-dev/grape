@@ -172,6 +172,11 @@ Issue 对象字段：
 | `summary` | string | 摘要 |
 | `status` | string | completed / running / failed / skipped |
 | `created_at` | string | 事件时间（已格式化） |
+| `exit_code` | int\|null | 事件终态退出码 |
+| `failure_info` | object | 失败归因（含 `finish_reason`/`terminal`/`stalled`，Issue #4902） |
+| `finish_reason` | string | 终态语义：completed / timeout / stalled / blocked_permission / cancelled / failed（Issue #4902） |
+| `terminal` | bool | 是否已终态（Issue #4902） |
+| `stalled` | bool | 无进展/静默挂起或「completed 但未交付」可见标记（Issue #4902） |
 
 `pipeline` 结构：
 
@@ -180,7 +185,10 @@ Issue 对象字段：
 | `issue` | object | 关联 Issue（number） |
 | `summary` | string | pipeline 汇总 |
 | `status` | string | 终态 |
-| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output） |
+| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output；含 `finish_reason`/`terminal`/`stalled`） |
+| `mismatch` | bool | `status=completed` 但交付未完成（Issue #4902） |
+| `mismatch_reasons` | string[] | `stage_not_advanced`（阶段未推进）/ `no_delivery`（coding/sre 段无 PR/分支证据） |
+| `stall_state` / `stalled` | string / bool | 停滞态；mismatch 时同步置 stalled（Issue #2050 / #4902） |
 
 > 无 event.json 档案时降级由 `events` 表重构（summary/status 降级）。
 
@@ -217,8 +225,11 @@ Issue 对象字段：
 | `actions` | string[] | 动作清单 |
 | `artifacts` | string[] | 产出/标识 |
 | `issue_summary` | string | 一句话摘要 |
+| `finish_reason` / `terminal` / `stalled` | string / bool / bool | 段级终态语义（Issue #4902，取值同 detail 的 events） |
 
 > 优先读 event.json 档案；无档案时降级由 `events` 重构。
+> Issue #4902：顶层新增 `mismatch` / `mismatch_reasons`，`status=completed` 但阶段未推进
+> 或 coding/sre 段无 PR/分支证据时显式暴露，不再静默（详见 detail 的 `pipeline` 结构）。
 
 ---
 

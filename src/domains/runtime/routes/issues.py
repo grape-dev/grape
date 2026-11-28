@@ -677,7 +677,8 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "
             # 不加载整份执行日志）。
             c.execute(
                 f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, "
-                f"created_at, entity_type, runtime, skill, result, completed_at, repo_key "
+                f"created_at, entity_type, runtime, skill, result, completed_at, repo_key, "
+                f"exit_code, failure_info "
                 f"FROM events WHERE repo_key IN ({placeholders}) AND issue_id!=''{_num_clause} ORDER BY seq ASC",
                 repo_keys + _num_params)
             rows = c.fetchall()
@@ -716,6 +717,24 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "
             # 由 compute_stall_state 明确判为 unknown，不回退 created_at）。
             "completed_at": (r[13] or "") if len(r) > 13 else "",
         }
+        # Issue #4902：事件级终态语义（finish_reason/terminal/stalled）——
+        # 读取时按既有信号推导，存量任务无需回填；failed 的 failure_info 由
+        # 收尾入口写入（含 timeout/stalled/blocked_permission 显式归因）。
+        _exit_code = r[15] if len(r) > 15 else None
+        _raw_fi = r[16] if len(r) > 16 else None
+        _fi = {}
+        if _raw_fi:
+            try:
+                from src.domains.runtime.agents.failure_info import parse_failure_info
+                _fi = parse_failure_info(_raw_fi)
+            except Exception:
+                _fi = {}
+        item["exit_code"] = _exit_code
+        item["failure_info"] = _fi
+        from src.domains.runtime.engine.finish_reason import terminal_fields
+        item.update(terminal_fields(
+            status=item.get("status"), exit_code=_exit_code,
+            result=item.get("summary"), failure_info=_fi))
         # Issue #1938：补偿记录标注 + 「Agent 答复结论」口径（合成补偿不计入）
         _cm = _cascade_map.get(r[0]) or {}
         item["cascade"] = _cm
@@ -965,6 +984,7 @@ def _issue_attachments_count(repo_keys: list[str], issue_number) -> int:
 def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
     """读 event.json 组装 pipeline 路线图（跨 provider 双查）。"""
     from src.api.event_archive import load_event_json
+    from src.domains.runtime.engine.finish_reason import terminal_fields
     for rk in repo_keys:
         try:
             arch = load_event_json(rk, number)
@@ -973,6 +993,7 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
             segments = []
             for seg in arch.get("pipeline", []):
                 op = seg.get("output", {}) or {}
+                _terms = terminal_fields(status=seg.get("status", ""))
                 segments.append({
                     "seq": seg.get("seq"),
                     "agent": seg.get("agent", ""),
@@ -980,12 +1001,14 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
                     "status": seg.get("status", ""),
                     "runtime": seg.get("runtime", ""),
                     "skill": seg.get("skill", ""),
+                    **_terms,
                     "output": {
                         "conclusion": op.get("conclusion", ""),
                         "next_step": op.get("next_step", ""),
                         "actions": op.get("actions", []),
                         "artifacts": op.get("artifacts", []),
                         "issue_summary": op.get("issue_summary", ""),
+                        **_terms,
                     },
                     # Issue #4162（QA round-14 N2③）：archive 档案段序列另属一个域
                     "seq_source": "archive",
@@ -1028,6 +1051,18 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
                 "artifacts": _out.get("artifacts", []),
                 "issue_summary": _out.get("issue_summary", ev.get("summary", "")),
             }
+        # Issue #4902：段级终态三元组（事件行已推导；缺失时按 status/result 兜底）。
+        _terms = {
+            "finish_reason": ev.get("finish_reason") or "",
+            "terminal": bool(ev.get("terminal")),
+            "stalled": bool(ev.get("stalled")),
+        }
+        if not _terms["finish_reason"]:
+            from src.domains.runtime.engine.finish_reason import terminal_fields
+            _terms = terminal_fields(status=ev.get("status"), result=ev.get("summary"),
+                                     failure_info=ev.get("failure_info"))
+        seg.update(_terms)
+        seg["output"].update(_terms)
         # Issue #1938：补偿记录不得伪装成 Agent 答复——
         # ① 结构化补偿归因随 segment 下发；② 合成补偿的 conclusion 显式标注「系统补偿，原始回报丢失」
         _cm = ev.get("cascade") or {}

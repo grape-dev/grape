@@ -4234,6 +4234,7 @@ def _cascade_event_terminal(cursor, event_seq: int, status: str, exit_code: int 
                             triggered_by: str = _cascade.TRIGGER_UPDATE_TASK_STATUS,
                             task_status: str = "", task_result_text: str = None,
                             task_id: str = "", failure_phase: str = "",
+                            finish_reason: str = "", stalled=None,
                             ignore_backoff: bool = False):
     """Issue #3927 审查 R1 复审：级联终态写纳入 event_lock(seq)。
 
@@ -4250,7 +4251,8 @@ def _cascade_event_terminal(cursor, event_seq: int, status: str, exit_code: int 
             cursor, event_seq, status, exit_code=exit_code,
             triggered_by=triggered_by, task_status=task_status,
             task_result_text=task_result_text, task_id=task_id,
-            failure_phase=failure_phase, ignore_backoff=ignore_backoff)
+            failure_phase=failure_phase, finish_reason=finish_reason,
+            stalled=stalled, ignore_backoff=ignore_backoff)
 
 
 # ===== Issue #3877：级联终态 UPDATE 的列清单（按 events 实际列集裁剪）=====
@@ -4574,6 +4576,7 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                                  triggered_by: str = _cascade.TRIGGER_UPDATE_TASK_STATUS,
                                  task_status: str = "", task_result_text: str = None,
                                  task_id: str = "", failure_phase: str = "",
+                                 finish_reason: str = "", stalled=None,
                                  ignore_backoff: bool = False):
     """Issue #587/#1938: 任务终态级联事件收敛（事务内，幂等，终态保护）。
 
@@ -4652,9 +4655,21 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                         _runtime = str(_meta[1] or "") if _has_runtime else ""
                     from src.domains.runtime.agents.failure_info import (
                         failure_info_for_cascade, failure_info_json)
+                    _phase_hint = (finish_reason
+                                   if finish_reason in ("timeout", "stalled",
+                                                        "blocked_permission", "cancelled")
+                                   else failure_phase)
                     _fi = failure_info_for_cascade(
                         task_status=_task_status, result=_result, exit_code=_event_exit,
-                        phase=failure_phase, agent=_agent, runtime=_runtime)
+                        phase=_phase_hint, agent=_agent, runtime=_runtime)
+                    # Issue #4902：终态语义随失败归因落库（读取侧无需再猜测）。
+                    from src.domains.runtime.engine.finish_reason import (
+                        terminal_fields,
+                    )
+                    _terms = terminal_fields(
+                        status=_task_status, exit_code=_event_exit, result=_result,
+                        failure_info=_fi, stalled=stalled)
+                    _fi.update(_terms)
                     _failure_info = failure_info_json(_fi)
             except Exception as _fe:  # noqa: BLE001 - 归因失败不得阻断收敛
                 log.warning(f"_cascade_event_terminal: build failure_info failed "
@@ -5242,12 +5257,24 @@ def update_task_status(task_id, status, **kw):
                 _evt_row = c.execute("SELECT event_seq FROM agent_tasks WHERE id=?",
                                      (task_id,)).fetchone()
                 if _evt_row and _evt_row[0]:
+                    # Issue #4902：终态语义单一来源——由本次写入的
+                    # status/exit_code/errors/result 推导，随失败归因落库。
+                    from src.domains.runtime.engine.finish_reason import (
+                        terminal_fields,
+                    )
+                    _terms = terminal_fields(
+                        status=status, exit_code=kw.get("exit_code"),
+                        errors=kw.get("errors"), result=kw.get("result_text"),
+                        task_status=status, stalled=kw.get("stalled"))
                     if _cascade_event_terminal(c, _evt_row[0], status,
                                                exit_code=kw.get("exit_code"),
                                                triggered_by=_cascade_trigger,
                                                task_status=status,
                                                task_result_text=kw.get("result_text"),
-                                               task_id=task_id):
+                                               task_id=task_id,
+                                               failure_phase=kw.get("failure_phase", ""),
+                                               finish_reason=_terms["finish_reason"],
+                                               stalled=_terms["stalled"]):
                         _cascaded_seq = _evt_row[0]
                         log.info(f"update_task_status: cascaded event {_evt_row[0]} -> "
                                  f"{status} for task {task_id} "

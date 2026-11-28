@@ -1,0 +1,43 @@
+# Spec: Issue #4902 任务终态语义
+
+## 目标
+
+运行时任务真正完成、超时截断、无进展挂起、确定性权限阻断、被取消时，分别落可识别的
+`finish_reason` 与 `stalled` 标记；`pipeline.status` 不得在未交付时静默呈现 `completed`。
+
+## 终态模型
+
+| 字段 | 取值 | 说明 |
+|------|------|------|
+| `finish_reason` | completed / timeout / stalled / blocked_permission / cancelled / failed | `failed` 为普通非零退出/未分类失败兜底；其余五项为业务终态分类 |
+| `terminal` | bool | completed/failed/cancelled/timeout_failed/success 为真 |
+| `stalled` | bool | 无进展/静默挂起，或「completed 但未交付」可见标记 |
+
+成功判据 = `finish_reason=completed` 且退出码为 0/缺省。`exit_code=0` 不再是唯一判据。
+
+## 判定规则
+
+1. 显式 `finish_reason`（失败归因落库）优先；
+2. cancelled 优先于其它失败信号；
+3. 确定性权限阻断（EACCES/EROFS/EPERM、Permission denied、只读文件系统、写入被拒）
+   优先于超时/无进展 → `blocked_permission`；
+4. `timeout_failed` / `phase=timeout` / 超时文本 → `timeout`；
+5. `NO_PROGRESS`/`no_activity`/`repeated_step`/`phase=stalled` → `stalled`；
+6. completed + 非零退出 → 不计成功；
+7. 完成流曾静默（SELF_REPORTED_STREAM_LOST）保留 completed 但 `stalled=true`。
+
+## 双判据 Stall
+
+`liveness.stall_verdict`：心跳缺失（`heartbeat_missing`）**或** 无进展（`no_progress`）
+任一超窗即 stalled；两信号均缺失返回 unknown（不猜测）；已终态不判 stall。
+
+## 聚合 mismatch
+
+`pipeline.status=completed` 且（需求仍停在途 `stage_not_advanced`，或存在 coding/sre
+交付段但无 PR/分支/commit 证据 `no_delivery`）→ `mismatch=true` + `mismatch_reasons`，
+并置 `stalled=true`。人工闸门/取消/等待用户等暂停态抑制 mismatch。
+
+## 兼容性
+
+不新增数据库列；存量任务在读取时按既有信号（状态/exit_code/errors/result/failure_info）
+推导终态语义。失败归因新增字段随 `failure_info` JSON 落库，旧读取路径忽略即可。
