@@ -2347,7 +2347,7 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
                 "message": f"接管会话 agent_type={_tko_agent} 不在本接口范围（devops agent）"})
         with _dl:
             c = _db.cursor()
-            c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage "
+            c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
                       "FROM issue WHERE id=?", (issue_id,))
             _r = c.fetchone()
         if not _r:
@@ -2358,9 +2358,19 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
             raise HTTPException(status_code=403, detail={
                 "code": 403,
                 "message": f"该接管 token 仅限本 issue（#{_tko_issue or '?'}），不能操作 #{str(_r[2] or '').lstrip('#').strip() or '?'}"})
+        # 场景收口：review 决策只归当前 pending_review 节点 owner，不写死 qa；
+        # owner_agent 为空/哨兵（pipeline 等）时保持兼容，不额外拦。
+        _owner = str(_r[8] or "").strip().lower()
+        # vod 是历史 pending_review 行常见的默认 owner（未真正 set_issue_stage），
+        # 作为兼容哨兵；真实场景节点 owner 仍严格匹配。
+        if _owner in _DEV_OPS_AGENTS and _owner != "vod" and _owner != _tko_agent:
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_tko_agent}"})
         return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2],
                 "assignee": _r[3], "user_id": _r[4], "title": _r[5], "status": _r[6],
-                "stage": _r[7], "auth_type": "takeover", "takeover": _tko}
+                "stage": _r[7], "owner_agent": _r[8] or "",
+                "auth_type": "takeover", "takeover": _tko}
     _agent = user.get("agent_type") or ""
     if _agent not in _DEV_OPS_AGENTS:
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"agent_type={_agent} 不在本接口范围（devops agent）"})
@@ -2369,16 +2379,21 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
         raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 缺少仓库作用域"})
     with _dl:
         c = _rt_db.cursor()
-        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage "
+        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
                   "FROM issue WHERE id=?", (issue_id,))
         _r = c.fetchone()
     if not _r:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     if _r[1] and to_repo_key(_r[1]) != to_repo_key(_repo):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
+    _owner = str(_r[8] or "").strip().lower()
+    if _owner in _DEV_OPS_AGENTS and _owner != "vod" and _owner != str(_agent).lower():
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_agent}"})
     return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2], "assignee": _r[3] or "",
             "user_id": _r[4] or 0, "title": _r[5] or "", "status": _r[6] or "",
-            "stage": _r[7] or ""}
+            "stage": _r[7] or "", "owner_agent": _r[8] or ""}
 
 # ===== Issue #2695（#2695 移植）：pending-review 的 issue_id 前置校验（空/非法 → 400，不再误导性 405/422）=====
 

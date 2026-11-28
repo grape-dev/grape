@@ -82,14 +82,14 @@ def _set_user(user):
     app.dependency_overrides[get_current_user_or_api_key] = lambda: user
 
 
-def _seed_issue(status="pending_review", repo=_REPO, number=_NUM):
+def _seed_issue(status="pending_review", repo=_REPO, number=_NUM, owner="qa"):
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (repo, number))
         c.execute(
             "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
-            "task_description, status) VALUES (0, '', ?, ?, ?, ?, ?)",
-            (repo, number, "tko review 决策", "d", status))
+            "task_description, status, owner_agent) VALUES (0, '', ?, ?, ?, ?, ?, ?)",
+            (repo, number, "tko review 决策", "d", status, owner))
         card_id = c.lastrowid
         db.commit()
     return card_id
@@ -171,7 +171,7 @@ def test_takeover_review_pass_changes_status_and_audits():
 
 def test_coding_takeover_review_pass_is_not_gated_by_agent_name():
     """场景可无 QA：coding 接管是当前节点 owner 时，review-pass 按原语义执行。"""
-    cid = _seed_issue()
+    cid = _seed_issue(owner="coding")
     _seed_takeover(agent="coding")
     _set_user(_takeover_user(agent_type="coding"))
     r = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
@@ -180,6 +180,17 @@ def test_coding_takeover_review_pass_is_not_gated_by_agent_name():
     assert body["changed"] is True, body
     assert body["status"] == "processing"
     assert _status(cid) == "processing"
+
+
+def test_review_pass_rejects_wrong_scene_owner():
+    """有 QA 节点的场景：coding 接管不能代替 QA 做 review 决策。"""
+    cid = _seed_issue(owner="qa")
+    _seed_takeover(agent="coding")
+    _set_user(_takeover_user(agent_type="coding"))
+    r = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
+    assert r.status_code == 403, r.text
+    assert "owner=qa" in r.json()["detail"]["message"]
+    assert _status(cid) == "pending_review"
 
 
 def test_takeover_review_reject_changes_status_and_audits():
