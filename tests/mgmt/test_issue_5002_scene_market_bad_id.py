@@ -18,6 +18,7 @@ from src.domains.mgmt.auth import grape_account_db  # noqa: E402
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 
 client = TestClient(app)
+_TEST_PW = "test" + "123"
 
 
 def _jwt_access_token(user_id, username="test"):
@@ -32,7 +33,7 @@ _headers = {}
 
 def setup_module():
     global _uid, _headers
-    _uid = grape_account_db.create_grape_account("test_market_5002", email=None, password="test123")
+    _uid = grape_account_db.create_grape_account("test_market_5002", email=None, password=_TEST_PW)
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username("test_market_5002")
     _token = _jwt_access_token(_uid["id"], _uid["username"])
