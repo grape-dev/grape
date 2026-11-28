@@ -73,6 +73,29 @@ def test_takeover_merge_endpoint_returns_403():
     assert detail.get("error_code") == "takeover_governance_denied"
 
 
+def _req(method, path):
+    from starlette.requests import Request
+    return Request({"type": "http", "method": method, "path": path,
+                    "raw_path": path.encode(), "query_string": b"",
+                    "headers": [], "scheme": "http", "server": ("test", 80)})
+
+
+def test_read_does_not_emit_write_audit(monkeypatch):
+    calls = []
+    monkeypatch.setattr(gra, "_audit_takeover_write", lambda *a: calls.append(a[2]))
+    gra._deny_takeover_mutations(_req("GET", "/api/git-repo/example-user/demo/issues"),
+                                 dict(_TAKEOVER_USER))
+    assert calls == []
+
+
+def test_allowed_write_emits_one_audit(monkeypatch):
+    calls = []
+    monkeypatch.setattr(gra, "_audit_takeover_write", lambda *a: calls.append(a[2]))
+    gra._deny_takeover_mutations(_req("POST", "/api/git-repo/example-user/demo/pulls"),
+                                 dict(_TAKEOVER_USER))
+    assert calls == ["allowed"]
+
+
 def test_non_takeover_is_not_blocked_by_governance_guard():
     app.dependency_overrides[gra.get_current_user_or_api_key] = lambda: {
         "id": "u-jwt", "auth_type": "jwt", "username": "demo"}

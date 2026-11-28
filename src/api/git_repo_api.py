@@ -87,6 +87,9 @@ def _deny_takeover_mutations(request: Request,
     """
     if str(user.get("auth_type") or "") != "takeover":
         return
+    # 读请求不走写审计：router 级依赖挂在所有路由上，GET/HEAD 不该刷 git_repo_write。
+    if str(request.method or "").upper() in ("GET", "HEAD", "OPTIONS"):
+        return
     if _takeover_mutation_allowed(request.method, request.url.path):
         _audit_takeover_write(request, user, "allowed")
         return
