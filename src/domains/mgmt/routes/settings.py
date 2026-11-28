@@ -17,8 +17,9 @@ from pydantic import BaseModel
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import (require_no_session_token, require_org_member,
-                           require_settings_runtime_owner_or_admin)
+from src.api.deps import (get_current_user_or_api_key_or_admin,
+                          require_no_session_token, require_org_member,
+                          require_settings_runtime_owner_or_admin)
 
 from src.kernel.config import log
 
@@ -2238,7 +2239,8 @@ def _normalize_scope(scope: str) -> str:
     return s
 
 @router.post("/runtime-credentials", operation_id="settings_runtime_credential_create", summary="Create runtime credential", description="Creates an rta_ credential; plaintext shown once, DB stores sha256. owner = current user (not selectable); scope defaults to personal.")
-def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(require_org_member)):
+def create_runtime_credential(body: RuntimeCredBody,
+                               user: dict = Depends(get_current_user_or_api_key_or_admin)):
     """生成 rta_ token：仅展示一次明文，DB 存 sha256。owner=当前登录用户（不可选），scope 默认个人。
 
     组织隔离：凭据创建时绑定当前组织 org_id。
@@ -2250,6 +2252,23 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "凭据名称不能为空"})
     scope = _normalize_scope(body.scope)
+    # [Issue #4422 补充] 全局级凭据新发通道收口为运营管理台专属：global 凭据可接
+    # 任意仓的任意任务，一旦外泄影响面是全平台——普通用户一律拒绝；平台管理员
+    # （admin_accounts 体系，认证依赖已校验 JWT role=admin + token_version，与
+    # grape_accounts 完全独立）经管理台 JWT 可发放，为运营管理台预留通道（#3855
+    # 同款 token_type='admin' 能力限定模式）。既有 scope-change 端点已禁 global
+    # （升级单向），两端口径一致。存量 global 凭据不受影响（仍可用/可 revoke，
+    # 只是不能由普通用户新发）。
+    _is_admin_ctx = str(user.get("token_type") or "") == "admin"
+    if scope == "global" and not _is_admin_ctx:
+        raise HTTPException(status_code=403, detail={"code": 403,
+                          "message": "global scope credentials can only be issued from the admin console"})
+    if _is_admin_ctx and scope != "global":
+        # 管理台 JWT 不在 grape_accounts 体系，user/repo 凭据的 owner 语义
+        # （=登录用户，创建不可选）在 admin 身份下无意义——管理台能力仅限发放
+        # global 凭据（能力限定同 #3855 skills 端点先例）。
+        raise HTTPException(status_code=403, detail={"code": 403,
+                          "message": "admin console can only issue global scope credentials; user/repo credentials belong to logged-in users"})
     # [沙箱迁移] 凭据类型校验：sandbox 类型必须指定已注册的沙箱平台（后端注册表校验，不硬编码）
     cred_type = (body.cred_type or "worker").strip().lower()
     platform = (body.platform or "").strip().lower()

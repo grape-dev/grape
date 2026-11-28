@@ -504,3 +504,58 @@ class TestA3ReadCursorOffGlobalLock:
                 ta.ensure_task_access("t4422-nope", 1)
         assert calls["cursor"] == 1, "locked caller must fall back to cursor_for"
         assert calls["read"] == 0, "locked caller must not use the lock-free read path"
+
+
+class TestGlobalCredIssuanceClosed:
+    """[Issue #4422 补充] 全局级凭据新发通道收口为运营管理台专属。
+
+    15. 普通用户 scope=global 创建 -> 403（admin console only）；
+    16. 管理台身份（token_type='admin'）scope=global 放行过闸；scope=user/repo ->
+        403（admin 能力限定：user/repo 凭据 owner 语义属登录用户）。
+    """
+
+    def test_global_scope_rejected_for_normal_user(self):
+        from src.domains.mgmt.routes import settings as st
+
+        class _B:
+            name = "g4422"
+            scope = "global"
+            repo_key = ""
+            cred_type = "worker"
+            platform = ""
+
+        with pytest.raises(HTTPException) as ei:
+            st.create_runtime_credential(_B(), user={"username": "u4422", "org_id": ""})
+        assert ei.value.status_code == 403
+        assert "admin console" in str(ei.value.detail)
+
+    def test_admin_identity_gates_global_and_only_global(self):
+        from src.domains.mgmt.routes import settings as st
+
+        class _B:
+            name = "g4422-admin"
+            scope = "global"
+            repo_key = ""
+            cred_type = "worker"
+            platform = ""
+
+        admin_user = {"username": "admin4422", "token_type": "admin", "org_id": ""}
+        raised = None
+        try:
+            st.create_runtime_credential(_B(), user=admin_user)
+        except HTTPException as e:
+            raised = e
+        assert not (isinstance(raised, HTTPException) and raised.status_code == 403
+                    and "admin console" in str(raised.detail)), "admin must pass the global gate"
+
+        class _B2:
+            name = "g4422-admin-user"
+            scope = "user"
+            repo_key = ""
+            cred_type = "worker"
+            platform = ""
+
+        with pytest.raises(HTTPException) as ei2:
+            st.create_runtime_credential(_B2(), user=admin_user)
+        assert ei2.value.status_code == 403
+        assert "only issue global" in str(ei2.value.detail)

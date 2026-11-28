@@ -897,7 +897,6 @@
                     <select v-model="credForm.scope" class="rtv-cred-input">
                       <option value="user">{{ t('scope.user') }}</option>
                       <option value="repo">{{ t('scope.repo') }}</option>
-                      <option value="global">{{ t('scope.global') }}</option>
                     </select>
                   </div>
                   <div v-if="credForm.scope === 'repo'" class="rtv-cred-fld">
@@ -1032,7 +1031,6 @@
                     <select v-model="sbCredForm.scope" class="rtv-cred-input">
                       <option value="user">{{ t('scope.user') }}</option>
                       <option value="repo">{{ t('scope.repo') }}</option>
-                      <option value="global">{{ t('scope.global') }}</option>
                     </select>
                   </div>
                   <div v-if="sbCredForm.scope === 'repo'" class="rtv-cred-fld">
