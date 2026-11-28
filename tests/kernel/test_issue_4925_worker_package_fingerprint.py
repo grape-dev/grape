@@ -68,6 +68,43 @@ def test_install_state_fingerprint_equals_build_state(tmp_path, monkeypatch):
     )
 
 
+def test_build_tree_residual_src_runtime_ignored(tmp_path, monkeypatch):
+    """构建树残留与 packaging 源内容不同的 src/runtime，指纹须等于安装态指纹。
+
+    M-1 回归：判据须以 ``legacy_entry_members()``（packaging/legacy-entry-src）优先，
+    不能因构建机残留旧 src/runtime 就改用它取源——否则构建期注入用的是 packaging
+    源、指纹却哈希残留副本，构建态与安装态指纹分叉。
+    """
+    import src.kernel.worker_package as wp
+
+    manifest = ["src/__init__.py", "src/kernel/"]
+
+    # 安装态：src/runtime/* = packaging 源内容。
+    install_root = tmp_path / "install"
+    _write(install_root, "src/__init__.py", "")
+    _write(install_root, "src/kernel/config.py", "X = 1\n")
+    for name in SHIM_FILES:
+        _write(install_root, os.path.join("src", "runtime", name), SHIM_BODY[name])
+    _patch(monkeypatch, wp, install_root, manifest, install_root / "packaging" / "legacy-entry-src")
+    install_fp = wp._manifest_version()
+
+    # 构建态：packaging 源与上一致，但构建树里残留了内容不同的 src/runtime。
+    build_root = tmp_path / "build_residual"
+    _write(build_root, "src/__init__.py", "")
+    _write(build_root, "src/kernel/config.py", "X = 1\n")
+    legacy_src = build_root / "packaging" / "legacy-entry-src"
+    for name in SHIM_FILES:
+        _write(legacy_src, os.path.join("runtime", name), SHIM_BODY[name])
+        _write(build_root, os.path.join("src", "runtime", name), "# stale leftover\n")
+    _patch(monkeypatch, wp, build_root, manifest, legacy_src)
+    build_fp = wp._manifest_version()
+
+    assert build_fp == install_fp, (
+        f"构建树残留 src/runtime 时指纹 {build_fp} != 安装态指纹 {install_fp}："
+        "指纹源须以 packaging/legacy-entry-src 优先，不得采信残留副本"
+    )
+
+
 def test_fingerprint_independent_of_directory_creation_order(tmp_path, monkeypatch):
     """内容一致、目录创建顺序不同的两棵树指纹相等。"""
     import src.kernel.worker_package as wp

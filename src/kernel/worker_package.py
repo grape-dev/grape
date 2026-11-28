@@ -337,14 +337,19 @@ def _legacy_fingerprint_members() -> list[tuple[str, str]]:
     Issue #4925：构建态 shim 源在 ``packaging/legacy-entry-src``（MANIFEST 不含
     packaging/，包内 src/runtime/* 仅构建期注入），安装态则只有解压出的
     ``src/runtime/*``；两者若各按自己的树取源，会算出不同指纹（安装态计 0 条），
-    导致全新安装恒报 VERSION 不一致。改为优先枚举包内 ``src/runtime/*``：
-      - 安装态：直接哈希解压后的 src/runtime/*；
-      - 构建态（仓库树无 src/runtime）：回退 ``legacy_entry_members()`` 的源文件，
-        但其归档路径同为 ``src/runtime/*``、内容同一，故与安装态同源同值。
+    导致全新安装恒报 VERSION 不一致。判据以「构建态 shim 源是否存在」优先：
+      - 构建态（有 packaging/legacy-entry-src，``legacy_entry_members()`` 非空）：
+        一律取该源文件，其归档路径为 ``src/runtime/*``；即使构建树残留旧
+        ``src/runtime``（内容可能与源不同）也不采信，避免指纹源与构建期注入源分叉。
+      - 安装态（无 packaging/，``legacy_entry_members()`` 为空）：枚举包内解压出的
+        ``src/runtime/*``，与构建态同归档路径、同内容，故同源同值。
     """
+    build_members = legacy_entry_members()
+    if build_members:
+        return sorted(build_members)
     installed = os.path.join(ROOT, "src", "runtime")
+    out: list[tuple[str, str]] = []
     if os.path.isdir(installed):
-        out: list[tuple[str, str]] = []
         for root, dirs, files in os.walk(installed):
             dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIR_NAMES)
             for f in sorted(files):
@@ -353,8 +358,7 @@ def _legacy_fingerprint_members() -> list[tuple[str, str]]:
                 fp = os.path.join(root, f)
                 arc = os.path.relpath(fp, ROOT).replace(os.sep, "/")
                 out.append((arc, fp))
-        return sorted(out)
-    return sorted(legacy_entry_members())
+    return sorted(out)
 
 
 def _manifest_version() -> str:
