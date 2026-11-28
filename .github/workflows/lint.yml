@@ -635,6 +635,13 @@ jobs:
           python -m pytest -q tests/runtime/test_codearts_acp_engine.py \
                             tests/runtime/test_local_claimer_deterministic_arg.py \
                             tests/engine_contract/test_L0_metadata.py
+      - name: ACP resume with stale session id regression
+        # An unknown session id used to be resumed "successfully": Hermes ACP silently
+        # creates a new session and returns no sessionId, the client reused the stale id,
+        # the prompt came back as stopReason=refusal and the turn was stored as a
+        # successful empty reply. This suite pins the three invariants of the fix.
+        run: |
+          python -m pytest -q tests/runtime/test_hermes_acp_resume_missing_session.py
       - name: Event action filter default backfill regression (issue #2095)
         # The seed migration previously skipped the whole table whenever it held
         # any row, so a partial/customized table never received the missing
