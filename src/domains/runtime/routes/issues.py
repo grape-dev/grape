@@ -672,7 +672,8 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "
             # 列序固定：0 seq … 8 created_at、9 entity_type（#252 PR 事件过滤）、
             # 10 runtime、11 skill、12 result、13 completed_at（Issue #2050：
             # 详情 view 的停滞判定要读末段完成时间，缺这列会让 stall_state 恒为 unknown）；
-            # 14 repo_key（Issue #4341：归组键的平台前缀来源）。
+            # 14 repo_key（Issue #4341：归组键的平台前缀来源）、15 exit_code、
+            # 16 failure_info（Issue #4902：事件级终态语义输入）。
             # 本视图不取 structured_output/agent_logs（Issue 列表一次加载全仓库事件，
             # 不加载整份执行日志）。
             c.execute(

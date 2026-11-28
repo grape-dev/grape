@@ -3259,8 +3259,15 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
                      f"repeats={diagnostic.get('repeats')} "
                      f"steps={diagnostic.get('first_seq')}-{diagnostic.get('last_seq')}")
     else:
-        _err_text = (f"NO_PROGRESS(no_activity): silent {diagnostic.get('silent_sec')}s >= "
-                     f"threshold {diagnostic.get('threshold')}s")
+        # 复审：文案必须与真实触发判据一致——仅心跳缺失触发时不能写 no_activity。
+        _reason = str(diagnostic.get("reason") or "no_progress")
+        if _reason == "heartbeat_missing":
+            _err_text = (f"NO_PROGRESS(heartbeat_missing): heartbeat_age="
+                         f"{diagnostic.get('heartbeat_age')}s "
+                         f"stall={diagnostic.get('stall_reason', '')}")
+        else:
+            _err_text = (f"NO_PROGRESS({_reason}): silent {diagnostic.get('silent_sec')}s >= "
+                         f"threshold {diagnostic.get('threshold')}s")
     _fail_exec_for_agent_task(task_id, _err_text, error_code="NO_PROGRESS")
     try:
         from src.domains.insight.public import record_task_failed
@@ -3435,9 +3442,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     返回本轮成功重派次数。
     """
     from src.domains.runtime.engine import task_timeout as tt
-    from src.domains.runtime.engine.task_activity import (
-        has_no_recent_activity, repeated_tool_steps,
-    )
+    from src.domains.runtime.engine.task_activity import repeated_tool_steps
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, _append_task_error, parse_task_errors,
     )
@@ -3497,11 +3502,6 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         try:
             with db_lock:
                 _cursor = db.cursor()
-                no_activity = has_no_recent_activity(
-                    _cursor, tid, threshold, now_epoch=now)
-                if not no_activity and repeat_steps > 0:
-                    repeated = repeated_tool_steps(
-                        _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
                 # Issue #4902：心跳缺失 OR 无进展双判据（与既有活跃度/指纹判据并列）。
                 # 心跳仅远端任务采信，direct/降级按 unknown（见 _heartbeat_trustworthy）。
                 _exec_mode = None
@@ -3511,8 +3511,17 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                         _exec_mode = runtime_execution_kind(_rt_id)
                     except Exception as _ee:
                         log.debug(f"no_progress: execution kind resolve failed for {tid}: {_ee}")
+                # 复审：stall_verdict 已读取 last_activity_epoch，活跃度判据直接复用
+                # 同一次扫描结果，避免每任务重复扫两遍 task_messages。
                 _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
                                              exec_mode=_exec_mode)
+                _progress_age = _stall.get("progress_age")
+                # 与 has_recent_activity 同口径：窗口内（age <= threshold）仍有进展。
+                no_activity = (_progress_age is None
+                               or float(_progress_age) > float(threshold))
+                if not no_activity and repeat_steps > 0:
+                    repeated = repeated_tool_steps(
+                        _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
         except Exception:
             continue
         if not no_activity and repeated is None and not _stall.get("stalled"):

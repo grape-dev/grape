@@ -324,6 +324,26 @@ class TestNoProgressSweep:
         diag = [e for e in errs if e.get("error_code") == "NO_PROGRESS_REQUEUE"]
         assert diag and diag[0]["stall_reason"] == "heartbeat_missing"
 
+    def test_finalize_err_text_uses_diagnostic_reason(self, monkeypatch):
+        """Issue #4902 复审：收口 exec 文案必须与真实触发判据一致。"""
+        tid, seq = "t_i2793_np_hbtext", SEQ_BASE + 19
+        _seed_task(tid, seq, started_secs_ago=900)
+        captured = {}
+
+        def _spy(task_id, error, error_code=""):
+            captured["text"] = error
+            captured["code"] = error_code
+            return 1
+
+        monkeypatch.setattr(scheduler, "_fail_exec_for_agent_task", _spy)
+        diag = {"error_code": "NO_PROGRESS_FAILED", "task_id": tid,
+                "reason": "heartbeat_missing", "silent_sec": 900, "threshold": 600,
+                "stall_reason": "heartbeat_missing", "heartbeat_age": 900.0,
+                "progress_age": 5.0}
+        assert scheduler._finalize_no_progress(tid, _task_row(tid)[1], diag) is True
+        assert "NO_PROGRESS(heartbeat_missing)" in captured["text"]
+        assert captured["code"] == "NO_PROGRESS"
+
     def test_per_skill_override_controls_threshold(self, tmp_path, monkeypatch):
         cfg_path = tmp_path / "task-timeout.json"
         cfg_path.write_text(json.dumps({

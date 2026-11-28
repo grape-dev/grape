@@ -36,6 +36,7 @@ from decimal import Decimal
 
 from src.kernel.config import log
 from src.kernel.lock_instrument import lock_owner
+from src.domains.runtime.engine.finish_reason import counts_as_success
 
 # ===== 配置（可环境变量调优）=====
 
@@ -341,12 +342,10 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "") -> dict:
     def _is_failed(st_row, exit_row):
         if st_row in ("failed", "timeout_failed"):
             return True
-        # Issue #4902：completed 但非零退出不是成功交付，计失败。
+        # Issue #4902：completed 的成败统一复用终态模块的成功判据
+        # （completed + 非零退出不是成功交付），避免健康分与 finish_reason 分叉。
         if st_row == "completed":
-            try:
-                return exit_row is not None and int(exit_row) != 0
-            except (TypeError, ValueError):
-                return False
+            return not counts_as_success(status=st_row, exit_code=exit_row)
         return False
 
     for raw in rows:

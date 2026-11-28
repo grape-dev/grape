@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 from src.kernel.issue_ident import is_actionable_issue_number, native_issue_number
+from src.domains.runtime.engine.finish_reason import counts_as_success
 
 # 只补偿"近期"完成任务，避免首次上线把历史 Issue 全部推进。
 _DEFAULT_LOOKBACK_HOURS = 6
@@ -221,14 +222,10 @@ def _advance_task(task: dict, now: float, cutoff: float, stats: dict) -> None:
         stats["skipped"] += 1
         return
     # Issue #4902：completed 但非零退出 → 不是成功收口，禁止自动推进下游。
-    _exit = task.get("exit_code")
-    if _exit is not None:
-        try:
-            if int(_exit) != 0:
-                stats["skipped"] += 1
-                return
-        except (TypeError, ValueError):
-            pass
+    # 成功判据复用终态单一来源，避免与 health_scorer/finish_reason 规则分叉。
+    if not counts_as_success(status="completed", exit_code=task.get("exit_code")):
+        stats["skipped"] += 1
+        return
     # Issue #4328：native_issue_number() 已产出平台原生 str|int，直接透传即可；
     # 业务层再 int() 会打死 gitee 字符串 ident（#3055 口径）。
     state = _issue_state(repo_key, issue_number)
