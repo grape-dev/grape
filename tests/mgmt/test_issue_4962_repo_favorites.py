@@ -100,3 +100,16 @@ def test_favorite_route_rejects_invalid_repo_key():
     with pytest.raises(HTTPException) as exc:
         repos_mod.add_repo_favorite(repo_key="not-a-repo-key", user=user)
     assert exc.value.status_code == 400
+
+def test_account_purge_clears_favorites():
+    """账号注销 purge 分支必须同步物理清除关注记录（不得残留）。"""
+    from src.domains.mgmt.routes import grape_auth
+
+    _clean()
+    user_db.set_user_repo_favorite(UID, "gitcode:me/a", True)
+    assert "gitcode:me/a" in user_db.get_user_repo_favorites(UID)
+
+    grape_auth._clear_user_repos_cache(UID, purge=True)
+
+    assert user_db.get_user_repo_favorites(UID) == {}
+    _clean()

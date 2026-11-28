@@ -157,6 +157,8 @@ def _clear_user_repos_cache(user_id: str, purge: bool = False):
         from src.domains.mgmt.user import db as _user_db
         if purge:
             _user_db.clear_user_repos(user_id)
+            # Issue #4962：账号注销物理清除关注记录，避免注销后关注数据残留。
+            _user_db.clear_user_repo_favorites(user_id)
         else:
             _user_db.invalidate_user_repos(user_id)
     except Exception as e:

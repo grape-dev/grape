@@ -2959,6 +2959,8 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
+        # Issue #4962：补齐 name 使 /managed 的 q 过滤与 /member 同构（name 为 full_name 子串）
+        "name": r.get("repo_name", "") or r["full_name"].rpartition("/")[2],
         "role": "Admin" if r["is_admin"] else "Member",
         # webhook_ok 保留 bool 兼容语义：仅「地址一致(ok)」与「无判据(unknown)」为 true，
         # 地址漂移(stale) 与未建立(absent) 为 false；新增 stale/state 供前端三态渲染。
