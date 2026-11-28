@@ -203,7 +203,8 @@ class TestSchedulerStallWiring:
         stale_hb = datetime.fromtimestamp(now - 900, timezone.utc).isoformat()
         recent_msg = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
         out = scheduler._task_stall_verdict(
-            self._Cursor(stale_hb, recent_msg), "t1", 7, now, 600)
+            self._Cursor(stale_hb, recent_msg), "t1", 7, now,
+            exec_mode="queue_remote")
         assert out["stalled"] is True
         assert "heartbeat_missing" in out["stall_reason"]
         assert out["finish_reason"] == "stalled"
@@ -216,8 +217,22 @@ class TestSchedulerStallWiring:
         hb = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
         msg = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
         out = scheduler._task_stall_verdict(
-            self._Cursor(hb, msg), "t2", 7, now, 600)
+            self._Cursor(hb, msg), "t2", 7, now, exec_mode="queue_remote")
         assert out["stalled"] is False
+
+    def test_direct_task_ignores_stale_runtime_heartbeat(self):
+        # 远端失联降级 direct 后 runtime_id 仍指向失联 runtime：direct 不得采信
+        # 陈旧 last_seen_at，否则健康长任务会被误判 heartbeat_missing 回炉。
+        import time
+        from datetime import datetime, timezone
+        from src.domains.runtime.engine import scheduler
+        now = time.time()
+        stale_hb = datetime.fromtimestamp(now - 900, timezone.utc).isoformat()
+        recent_msg = datetime.fromtimestamp(now - 5, timezone.utc).isoformat()
+        out = scheduler._task_stall_verdict(
+            self._Cursor(stale_hb, recent_msg), "t3", 7, now, exec_mode="direct")
+        assert out["stalled"] is False
+        assert out["heartbeat_age"] is None
 
 
 # ── 健康分口径 ────────────────────────────────────────────────
@@ -305,20 +320,61 @@ class TestCompletionMismatch:
         seg = _coding_seg(artifacts=["commit sha"])
         seg["output"]["conclusion"] = "commit created"
         p = ps.enrich_pipeline_business_status(
-            _pipeline([seg]), stage="pending_review", task_status="pending_review")
+            _pipeline([seg]), stage="coding", task_status="processing")
         assert "no_delivery" in p["mismatch_reasons"]
+
+    def test_docs_and_dev_paths_are_not_delivery_evidence(self):
+        # 复审 Spec-2：docs//dev/ 是常见路径前缀，不是分支交付证据。
+        for artifact in ("docs/issue-4902/spec.md", "dev/foo"):
+            p = ps.enrich_pipeline_business_status(
+                _pipeline([_coding_seg(artifacts=[artifact])]),
+                stage="coding", task_status="processing")
+            assert "no_delivery" in p["mismatch_reasons"]
 
     def test_cancelled_is_suppressed(self):
         p = ps.enrich_pipeline_business_status(
             _pipeline([_coding_seg()]), stage="coding", task_status="cancelled")
         assert p["mismatch"] is False
 
-    def test_stage_advanced_without_pr_is_still_no_delivery(self):
+    def test_pending_review_suppresses_mismatch(self):
+        # Spec：人工闸门 pending_review 是暂停态，抑制 mismatch（无交付也不报）。
         p = ps.enrich_pipeline_business_status(
             _pipeline([_coding_seg()]), stage="pending_review",
             task_status="pending_review")
-        assert p["mismatch"] is True
-        assert p["mismatch_reasons"] == ["no_delivery"]
+        assert p["mismatch"] is False
+        assert p["mismatch_reasons"] == []
+
+
+# ── 阶段引用透传 exit_code/errors ──────────────────────────────
+
+class TestSegmentTaskRefs:
+    def test_segment_query_selects_exit_code_and_errors(self):
+        from src.domains.runtime import public as rt_public
+        sql = rt_public._PIPELINE_STATUS_QUERIES["pipeline_segment_task_rows"]
+        assert "exit_code" in sql
+        assert "errors" in sql
+
+    def test_completed_nonzero_exit_is_failed_in_refs(self, monkeypatch):
+        from src.domains.runtime import public as rt_public
+        monkeypatch.setattr(
+            rt_public, "segment_task_rows_any",
+            lambda keys, seqs: [("t1", 3, "completed", "done", 1, "")])
+        refs = ps.load_segment_task_refs(["gitcode:test/repo"], [3])
+        task_ref, result_ref = refs[3]
+        assert task_ref["finish_reason"] == "failed"
+        assert result_ref["finish_reason"] == "failed"
+
+    def test_stalled_errors_are_reflected_in_refs(self, monkeypatch):
+        from src.domains.runtime import public as rt_public
+        errors = '[{"error_code": "NO_PROGRESS_FAILED", "reason": "no_activity"}]'
+        monkeypatch.setattr(
+            rt_public, "segment_task_rows_any",
+            lambda keys, seqs: [("t2", 4, "failed", "stopped", -1, errors)])
+        refs = ps.load_segment_task_refs(["gitcode:test/repo"], [4])
+        task_ref, result_ref = refs[4]
+        assert task_ref["finish_reason"] == "stalled"
+        assert task_ref["stalled"] is True
+        assert result_ref["stalled"] is True
 
 
 # ── reconcile：非零退出 completed 不得推进 ────────────────────

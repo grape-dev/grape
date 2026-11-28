@@ -30,9 +30,11 @@
 
 `liveness.stall_verdict`：心跳缺失（`heartbeat_missing`）**或** 无进展（`no_progress`）
 任一超窗即 stalled；两信号均缺失返回 unknown（不猜测）；已终态不判 stall。
-生产接入：`scheduler._sweep_no_progress_tasks` 每轮读取 runtime 心跳
-（`agent_runtimes.last_seen_at`）与最近进展（`task_messages.created_at`）调用该判定，
-与既有活跃度/指纹判据并列驱动回炉/收口，不再是仅定义+单测的死代码。
+生产接入：`scheduler._sweep_no_progress_tasks` 每轮读取最近进展
+（`task_messages.created_at`）调用该判定；**仅远端（`EXEC_MODE_REMOTE`）任务**采信
+`agent_runtimes.last_seen_at` 心跳，direct/远端失联降级路径按 unknown 处理（避免失联
+runtime 的陈旧心跳误杀健康长任务）。窗口取 `liveness.heartbeat/progress_stall_window_seconds()`
+（`LIVENESS_*_STALL_SECONDS` 生产生效），与既有活跃度/指纹判据并列驱动回炉/收口。
 
 ## 聚合 mismatch
 
@@ -40,7 +42,7 @@
 交付段但无 PR/分支/commit 证据 `no_delivery`）→ `mismatch=true` + `mismatch_reasons`，
 并置 `stalled=true`。`stage_not_advanced` 不受停滞宽限抑制（completed 即暴露）；
 交付证据必须含可定位值（PR 编号/链接、commit sha、分支名），裸词与无关 artifacts 不算。
-人工闸门/取消/等待用户等暂停态抑制 mismatch。
+人工闸门 `pending_review` / 取消 / 等待用户等暂停态抑制 mismatch。
 
 ## 兼容性
 

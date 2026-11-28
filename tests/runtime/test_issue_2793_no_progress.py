@@ -310,7 +310,7 @@ class TestNoProgressSweep:
         _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
         _seed_message(tid, 1, 5)
 
-        def _fake_verdict(cursor, task_id, runtime_id, now_epoch, window):
+        def _fake_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
             return {"stalled": True, "finish_reason": "stalled",
                     "stall_reason": "heartbeat_missing", "terminal": False,
                     "heartbeat_age": 900.0, "progress_age": 5.0}

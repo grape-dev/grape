@@ -4096,11 +4096,13 @@ _PIPELINE_STATUS_QUERIES: dict[str, str] = {
     "pipeline_issue_state_stage": (
         "SELECT stage FROM issue_state WHERE repo_key IN ({repo_ph}) AND issue_id=?"),
     "pipeline_segment_task_rows": (
-        "SELECT id, event_seq, status, result_text, created_at FROM agent_tasks "
+        "SELECT id, event_seq, status, result_text, exit_code, errors, created_at "
+        "FROM agent_tasks "
         "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL "
         "ORDER BY created_at ASC, id ASC"),
     "pipeline_segment_task_rows_by_seq": (
-        "SELECT id, event_seq, status, result_text, created_at FROM agent_tasks "
+        "SELECT id, event_seq, status, result_text, exit_code, errors, created_at "
+        "FROM agent_tasks "
         "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL AND event_seq IN ({seq_ph}) "
         "ORDER BY created_at ASC, id ASC"),
     # Issue #4412：流水线视图可观测性（阻塞原因/阶段链/最后有效进展/心跳）。
@@ -4196,12 +4198,16 @@ def issue_state_stage_any(repo_keys, issue_id) -> str:
 
 
 def segment_task_rows_any(repo_keys, seqs=None) -> list[tuple]:
-    """按 repo_key（可限定 event_seq）取 `(id, event_seq, status, result_text)`。
+    """按 repo_key（可限定 event_seq）取
+    `(id, event_seq, status, result_text, exit_code, errors)`。
 
     顺序 = 原语句 `ORDER BY created_at ASC, id ASC`：分块后按同一键重排（单块时即语句
     自身的顺序），保证调用方「同一 seq 保留最后创建的一条」的覆盖语义跨块一致。
     `seqs` 的过滤口径与原实现逐字一致：给空值/全空列表 → 不加该谓词（照旧整仓取）。
     `created_at` 只用于排序，不进入返回列。
+
+    Issue #4902：额外返回 `exit_code`/`errors`，供读取侧 `build_task_ref`/
+    `build_result_ref` 推导终态语义（completed + 非零退出不得再计为成功）。
     """
     keys = list(repo_keys or [])
     if not keys:
@@ -4209,8 +4215,8 @@ def segment_task_rows_any(repo_keys, seqs=None) -> list[tuple]:
     want = [s for s in (seqs or []) if s]
     name = "pipeline_segment_task_rows_by_seq" if want else "pipeline_segment_task_rows"
     rows = _pipeline_status_rows(name, keys, (), want or None)
-    rows.sort(key=lambda r: (_created_at_asc_key(r[4]), _id_asc_key(r[0])))
-    return [(r[0], r[1], r[2], r[3]) for r in rows]
+    rows.sort(key=lambda r: (_created_at_asc_key(r[6]), _id_asc_key(r[0])))
+    return [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in rows]
 
 
 def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:

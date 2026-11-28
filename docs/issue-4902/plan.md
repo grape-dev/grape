@@ -17,8 +17,9 @@ stalled`、成功口径 `counts_as_success`、聚合 `completion_mismatch`。写
 
 - `routes/issues._group_events_by_issue`：补取 exit_code/failure_info，事件行附终态三元组；
 - `_pipeline_from_events` / `_pipeline_from_archive`：段及 `output` 透出三元组；
-- `api/pipeline_status`：task_ref/result_ref 透出三元组；`enrich_pipeline_business_status`
-  叠加 completion mismatch（stage_not_advanced / no_delivery）；
+- `api/pipeline_status`：段查询透传 exit_code/errors，task_ref/result_ref 据此推导三元组；
+  `enrich_pipeline_business_status` 叠加 completion mismatch（stage_not_advanced / no_delivery，
+  人工闸门 pending_review 抑制）；
 - `health_scorer`：窗口纳入 timeout_failed，completed 非零退出计失败；超时/静默挂起
   引擎不再被判健康。
 

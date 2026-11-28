@@ -251,21 +251,21 @@ def counts_as_success(*, status="", exit_code=None, errors=None, result="",
 
 def completion_mismatch(*, pipeline_status: str, review_status: str,
                         has_delivery=None, delivery_stage_present: bool = False,
-                        suppressed: bool = False, stage_check: bool = True) -> dict:
+                        suppressed: bool = False) -> dict:
     """判定「pipeline 已 completed 但交付未完成」的 mismatch 信号。
 
     - ``stage_not_advanced``：执行完成但需求仍停在途（非 pending_review/completed）；
     - ``no_delivery``：存在 coding/sre 交付段、执行完成且无 PR/分支证据。
 
-    ``stage_not_advanced`` 受 ``stage_check`` 控制：正常推进窗口内（reconcile 尚未
-    前移 stage）先由停滞宽限吸收，避免刚完成即误报；``no_delivery`` 是确定性证据，
-    不受宽限影响。``suppressed=True``（已收口/已取消/等待用户）不报 mismatch。
+    ``stage_not_advanced`` 不受停滞宽限抑制：completed 即暴露（Spec #4902）。
+    ``suppressed=True``（人工闸门 pending_review / 已取消 / 等待用户等暂停态）
+    不报 mismatch。
     """
     out = {"mismatch": False, "mismatch_reasons": [], "stalled": False}
     if suppressed or str(pipeline_status or "").strip() != FINISH_COMPLETED:
         return out
     reasons: list[str] = []
-    if stage_check and str(review_status or "").strip() not in ("pending_review", "completed"):
+    if str(review_status or "").strip() not in ("pending_review", "completed"):
         reasons.append("stage_not_advanced")
     if delivery_stage_present and has_delivery is False:
         reasons.append("no_delivery")

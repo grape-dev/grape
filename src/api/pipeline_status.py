@@ -459,6 +459,9 @@ def load_segment_task_refs(repo_keys, seqs=None):
     同一 seq 多任务时保留最后创建的一条（ORDER BY created_at/id ASC 后覆盖）。
     seqs 给定时仅取这些事件的任务（避免整仓拉取 result_text 大字段）。
     查询失败 → 空映射（调用方按 unavailable 显式标注，不阻塞 pipeline）。
+
+    Issue #4902：行数据带 exit_code/errors，构造引用时一并透传，保证
+    completed + 非零退出、stalled 等终态在 task_ref/result_ref 上可见。
     """
     out = {}
     if not repo_keys:
@@ -470,12 +473,17 @@ def load_segment_task_refs(repo_keys, seqs=None):
     except Exception as exc:  # noqa: BLE001 - 任务引用失败按 unavailable 呈现，不阻塞 pipeline
         log.debug(f"load_segment_task_refs: task refs unavailable: {exc}")
         return out
-    for tid, seq, st, rt in rows:
+    for tid, seq, st, rt, exit_code, errors in rows:
         try:
             seq_i = int(seq)
         except (TypeError, ValueError):
             continue
-        out[seq_i] = (build_task_ref(tid, st), build_result_ref(st, rt))
+        # Issue #4902：任务引用必须透传 exit_code/errors，否则 completed + 非零退出
+        # 在 task_ref/result_ref 仍会被当作成功完成。
+        out[seq_i] = (
+            build_task_ref(tid, st, exit_code=exit_code, errors=errors, result_text=rt),
+            build_result_ref(st, rt, exit_code=exit_code, errors=errors),
+        )
     return out
 
 
@@ -497,23 +505,17 @@ _DELIVERY_PATTERNS = (
     re.compile(r"\bcommit(?:_sha)?\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
     re.compile(r"\b(?:sha|revision)\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
     re.compile(r"\bbranch\s*[:=]\s*[A-Za-z0-9._/-]{2,}", re.I),
-    re.compile(r"\b(?:feat|fix|hotfix|release|chore|docs|dev)/[A-Za-z0-9._/-]+", re.I),
+    # 只认带交付语义的分支前缀；docs//dev/ 等常见路径前缀不是交付证据
+    # （artifacts=["docs/issue-4902/spec.md"] 不得抑制真实 no_delivery）。
+    re.compile(r"\b(?:feat|fix|hotfix|release|chore)/[A-Za-z0-9._/-]+", re.I),
     re.compile(r"分支\s*[:：]?\s*[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+"),
 )
 
 
 def _delivery_text_of(value) -> str:
-    """交付证据摊平：dict/list/str 均转为可检索文本。"""
-    if value is None:
-        return ""
-    if isinstance(value, dict):
-        try:
-            return _json.dumps(value, ensure_ascii=False)
-        except (TypeError, ValueError):
-            return " ".join(_delivery_text_of(v) for v in value.values())
-    if isinstance(value, (list, tuple, set)):
-        return " ".join(_delivery_text_of(v) for v in value)
-    return str(value)
+    """交付证据摊平：复用终态模块的文本摊平口径（dict/list/str 统一为可检索文本）。"""
+    from src.domains.runtime.engine.finish_reason import _text_of
+    return _text_of(value)
 
 
 def _pipeline_has_delivery(pipeline) -> bool:
@@ -557,10 +559,14 @@ def attach_completion_mismatch(pipeline, stage, task_status):
         review_status=review,
         has_delivery=_pipeline_has_delivery(pipeline),
         delivery_stage_present=_pipeline_has_delivery_stage(pipeline),
-        suppressed=review in (REVIEW_STATUS_CANCELLED, REVIEW_STATUS_AWAITING_INPUT),
         # Issue #4902 Spec：completed 且需求仍在途即暴露 stage_not_advanced，
-        # 不得因停滞宽限（stall_state=grace/running）而静默吞掉。
-        stage_check=True,
+        # 不得因停滞宽限（stall_state=grace/running）而静默吞掉；人工闸门
+        # pending_review / 取消 / 等待用户等暂停态抑制 mismatch。
+        suppressed=review in (
+            REVIEW_STATUS_PENDING_REVIEW,
+            REVIEW_STATUS_CANCELLED,
+            REVIEW_STATUS_AWAITING_INPUT,
+        ),
     )
     pipeline["mismatch"] = bool(verdict["mismatch"])
     pipeline["mismatch_reasons"] = list(verdict["mismatch_reasons"])

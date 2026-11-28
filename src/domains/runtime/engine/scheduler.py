@@ -3343,52 +3343,75 @@ def _task_no_progress_gate(task_id) -> bool:
     return _no_progress_termination_enabled(task)
 
 
-def _timestamp_epoch(value):
-    """库内时间串 → epoch 秒（health.parse_dt 双后端口径），失败返回 None。"""
-    if not value:
-        return None
+def _heartbeat_trustworthy(runtime_id, exec_mode=None) -> bool:
+    """心跳判据是否可信：仅远端（EXEC_MODE_REMOTE）任务采信 ``last_seen_at``。
+
+    Issue #4902 复审：远端引擎失联会降级本机 direct，但 ``agent_tasks.runtime_id``
+    仍指向失联 runtime；若继续采信心跳，健康的本机长任务会被误判 heartbeat_missing
+    回炉/收口。direct/降级路径一律返回 False（心跳按 unknown 处理），只保留
+    task_messages 进展判据。
+    """
+    if not runtime_id:
+        return False
     try:
-        from src.domains.runtime.engine.health import parse_dt
-        _ts = parse_dt(value)
-        if _ts is None:
-            return None
-        if isinstance(_ts, (int, float)):
-            return float(_ts)
-        if getattr(_ts, "tzinfo", None) is None:
-            _ts = _ts.replace(tzinfo=timezone.utc)
-        return _ts.timestamp()
-    except Exception:
-        return None
+        from src.domains.runtime.engine.service import (
+            runtime_execution_kind, EXEC_MODE_REMOTE,
+        )
+    except Exception as _e:
+        log.debug(f"no_progress: import execution kind failed: {_e}")
+        return False
+    if exec_mode is not None:
+        return exec_mode == EXEC_MODE_REMOTE
+    try:
+        return runtime_execution_kind(runtime_id) == EXEC_MODE_REMOTE
+    except Exception as _e:
+        log.debug(f"no_progress: resolve execution kind failed runtime={runtime_id}: {_e}")
+        return False
 
 
-def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, window):
+def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
     """读取任务最近心跳/进展并调用 ``liveness.stall_verdict``（双判据单一来源）。
 
     Issue #4902 复审：双判据不能只停在定义/单测——生产 no-progress sweeper 每轮
-    用同一份判定，心跳缺失（runtime.last_seen_at 超窗）或无进展（task_messages
-    超窗）任一命中即视为 stalled，驱动回炉/收口。
+    用同一份判定。远端任务心跳缺失（runtime.last_seen_at 超窗）或无进展
+    （task_messages 超窗）任一命中即 stalled；direct/降级任务不采信心跳，
+    避免失联 runtime 的陈旧 last_seen_at 误杀健康长任务。
+    窗口取 ``liveness.heartbeat/progress_stall_window_seconds()`` 的同源配置，
+    不再把 no-progress 阈值同时当两个窗口（LIVENESS_* 配置必须在生产生效）。
     """
     from src.domains.runtime.engine import liveness
-    from src.domains.runtime.engine.task_activity import last_activity_epoch
+    from src.domains.runtime.engine.task_activity import _epoch_of, last_activity_epoch
 
     last_progress = last_activity_epoch(cursor, task_id)
     last_heartbeat = None
-    if runtime_id:
+    if _heartbeat_trustworthy(runtime_id, exec_mode):
         try:
             row = cursor.execute(
                 "SELECT last_seen_at FROM agent_runtimes WHERE id=?",
                 (runtime_id,)).fetchone()
             if row and row[0]:
-                last_heartbeat = _timestamp_epoch(row[0])
+                last_heartbeat = _epoch_of(row[0])
         except Exception as _e:
             log.debug(f"no_progress: heartbeat read failed task={task_id}: {_e}")
     return liveness.stall_verdict(
         now_epoch=now_epoch,
         last_heartbeat_epoch=last_heartbeat,
         last_progress_epoch=last_progress,
-        heartbeat_window=window,
-        progress_window=window,
     )
+
+
+def _no_progress_reason(repeated, no_activity, stall) -> str:
+    """诊断 reason 与实际触发判据一致（Issue #4902 复审）。
+
+    仅心跳缺失触发时不得误标 no_activity；指纹命中优先 repeated_step，
+    其余取 ``stall_reason`` 的首个判据（heartbeat_missing / no_progress）。
+    """
+    if repeated:
+        return "repeated_step"
+    if no_activity:
+        return "no_activity"
+    stall_reason = str((stall or {}).get("stall_reason") or "")
+    return stall_reason.split("+", 1)[0] if stall_reason else "no_activity"
 
 
 def _sweep_no_progress_tasks(now_epoch=None) -> int:
@@ -3480,7 +3503,16 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                     repeated = repeated_tool_steps(
                         _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
                 # Issue #4902：心跳缺失 OR 无进展双判据（与既有活跃度/指纹判据并列）。
-                _stall = _task_stall_verdict(_cursor, tid, _rt_id, now, threshold)
+                # 心跳仅远端任务采信，direct/降级按 unknown（见 _heartbeat_trustworthy）。
+                _exec_mode = None
+                if _rt_id:
+                    try:
+                        from src.domains.runtime.engine.service import runtime_execution_kind
+                        _exec_mode = runtime_execution_kind(_rt_id)
+                    except Exception as _ee:
+                        log.debug(f"no_progress: execution kind resolve failed for {tid}: {_ee}")
+                _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
+                                             exec_mode=_exec_mode)
         except Exception:
             continue
         if not no_activity and repeated is None and not _stall.get("stalled"):
@@ -3527,7 +3559,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             _final_diag = {
                 "error_code": "NO_PROGRESS_FAILED",
                 "task_id": tid,
-                "reason": "repeated_step" if repeated else "no_activity",
+                "reason": _no_progress_reason(repeated, no_activity, _stall),
                 "silent_sec": round(silent_sec),
                 "threshold": threshold,
                 "requeues": len(prior),
@@ -3556,12 +3588,12 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 log.warning(
                     f"no_progress: task {tid} finalized as failed(reason=no_progress) "
                     f"after {len(prior)} requeue(s); "
-                    f"reason={'repeated_step' if repeated else 'no_activity'} {_detail}")
+                    f"reason={_no_progress_reason(repeated, no_activity, _stall)} {_detail}")
             continue
         diagnostic = {
             "error_code": "NO_PROGRESS_REQUEUE",
             "task_id": tid,
-            "reason": "repeated_step" if repeated else "no_activity",
+            "reason": _no_progress_reason(repeated, no_activity, _stall),
             "silent_sec": round(silent_sec),
             "threshold": threshold,
             "attempt": len(prior) + 1,
