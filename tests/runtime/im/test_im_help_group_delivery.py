@@ -367,3 +367,46 @@ def test_card_callback_counts_as_addressed_in_group():
             "sender_open_id": "ou_x", "message_id": "evt_chat",
             "mentioned_bot": False, "msg_type": "text"}
     assert parsed_to_inbound(chat).addressed_to_bot is False
+
+
+# ---- 覆盖缺口（原子回归报告「未验证」#1/#2）：KW 兼容层与 fetcher 接线 ----
+
+
+def test_accepts_kwarg_probe_three_shapes():
+    """注入兼容层：带该 kwarg / 不带 / **kwargs 三种签名都要判对。"""
+    from src.domains.runtime.im.engine_wiring import _accepts_kwarg
+
+    async def with_kw(_ctx, _eg, text, chat_type=""):
+        return text
+
+    async def without_kw(_ctx, _eg, text):
+        return text
+
+    async def var_kw(_ctx, _eg, text, **kw):
+        return text
+
+    assert _accepts_kwarg(with_kw, "chat_type") is True
+    assert _accepts_kwarg(without_kw, "chat_type") is False
+    assert _accepts_kwarg(var_kw, "chat_type") is True
+    # 拿不到签名（内建方法）时保守不传：宁可不传，也不能把命令打成 TypeError
+    assert _accepts_kwarg(dict.update, "chat_type") is False
+
+
+def test_feishu_wiring_injects_chat_kind_fetcher():
+    """接线守卫：装配层必须把 chat_kind_fetcher 注入渠道，渠道必须在分发前调用它。
+
+    原子回归报告把「chat_kind_fetcher 注入」列为未验证面（无既有断言）：这里按本仓
+    既有的源码级接线守卫写法固定住，回退注入或回退调用都会变红。
+    """
+    import inspect
+
+    from src.domains.runtime.im import engine_wiring as ew_mod
+    from src.domains.runtime.im.adapters.feishu import channel as chan_mod
+
+    wiring_src = inspect.getsource(ew_mod)
+    assert "chat_kind_fetcher=_chat_kind" in wiring_src, "装配层丢了 chat_kind_fetcher 注入"
+    assert "is_group_chat(pair[0], chat_id)" in wiring_src, "回查没有走 FeishuAsync"
+
+    chan_src = inspect.getsource(chan_mod)
+    assert "apply_card_chat_type(parsed, self._chat_kind_fetcher)" in chan_src, \
+        "渠道分发前没调用 apply_card_chat_type"
