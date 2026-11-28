@@ -8,7 +8,8 @@ set -u
 # 可用 GRAPE_GUARD_SKILL_DIR 环境变量覆盖为本地技能目录。
 SKILL="${GRAPE_GUARD_SKILL_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.grape/skills/qa/production-architecture-guardian}"
 # Python 解释器：默认 python3（PATH），可用 GRAPE_GUARD_PY 覆盖（如虚拟环境）。
-PY="${GRAPE_GUARD_PY:-python3}"
+PY="${GRAPE_GUARD_PY:-$HOME/tmp/testenv1/bin/python}"
+[ -x "$PY" ] || PY=python3
 
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 

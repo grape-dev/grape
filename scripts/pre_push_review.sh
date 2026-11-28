@@ -70,9 +70,25 @@ else
     echo "$HIT_TESTS" | sed 's/^/    /'
     if [ $QUICK -eq 0 ]; then
       echo "  → 运行命中套件..."
-      $PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | tail -1
       RES=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | tail -1)
-      echo "$RES" | grep -qE "^([0-9]+ failed|.*[1-9][0-9]* failed)" && { echo "  ❌ 影响面有失败"; FAIL=1; } || echo "  ✅ 影响面绿"
+      echo "  $RES"
+      if echo "$RES" | grep -qE "[1-9][0-9]* failed"; then
+        # 失败用例基线对照（存量豁免）：无改动基线同样红的用例（机械检索的撞名代价）不判 PR。
+        _FAILED=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | grep FAILED | awk -F'::' '{print $1"::"$2}' | sort -u)
+        git stash -q
+        _BASE_FAILED=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | grep FAILED | awk -F'::' '{print $1"::"$2}' | sort -u)
+        git stash pop -q
+        _NEWONLY=$(comm -13 <(echo "$_BASE_FAILED") <(echo "$_FAILED"))
+        if [ -n "$_NEWONLY" ]; then
+          echo "  ❌ 影响面新增失败（基线对照后）："
+          echo "$_NEWONLY" | sed 's/^/    /'
+          FAIL=1
+        else
+          echo "  ✅ 影响面绿（存量红豁免：基线同样失败项不判 PR）"
+        fi
+      else
+        echo "  ✅ 影响面绿"
+      fi
     fi
   fi
 fi

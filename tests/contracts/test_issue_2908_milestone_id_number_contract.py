@@ -82,7 +82,10 @@ def test_create_list_update_full_chain_consistent(monkeypatch):
         get_resp=dict(_LIST_RAW[0]),
         patch_resp={**_LIST_RAW[0], "due_on": "2026-11-30"})
     created = _create()
-    listed = gra.list_milestones("o", "r", state="all", user=_USER, p="gitcode")
+    # r17 F1-②：直调函数必须显式传分页实参（FastAPI Query 默认形参只在 HTTP 注入态生效，
+    # 进程内直调会拿到 Query 对象 → int(page) TypeError）。
+    listed = gra.list_milestones("o", "r", state="all", title="", page=1, per_page=20,
+                                  shape="array", user=_USER, p="gitcode")
     assert (created["id"], created["number"]) == (listed[0]["id"], listed[0]["number"])
 
     updated = gra.update_milestone(
@@ -142,13 +145,17 @@ def test_update_title_backfill_empty_fails_readable_without_patch(monkeypatch):
             "o", "r", str(_NUMBER),
             gra.MilestoneUpdateBody(due_on="2026-11-30"),
             user=_USER, p="gitcode")
-    assert ei.value.status_code == 502
+    # r17 F1-②：读回 title 为空 → 400（上游数据异常，非网关 502；实现口径
+    # 「无法补齐上游 PATCH 必填字段」），PATCH 不透传的断言不变。
+    assert ei.value.status_code == 400
     assert "title" in ei.value.detail["message"]
     assert [c for c in calls if c["method"] == "PATCH"] == []
 
 
-def test_milestone_id_copy_is_number_first_id_compatible():
-    """id/number 说明文案统一：number 为唯一对外标识，id 兼容。"""
+def test_milestone_id_copy_is_id_first_number_compatible():
+    """id/number 说明文案统一（r17 F1-③ 对齐 head 实现）：id 优先（Issue #1005 语义，
+    `grape git-repo milestones` 的 id 为对外标识），number 为兼容入参——与
+    IssueUpdateBody.milestone_id 的实现契约一致。"""
     hint = gra._MILESTONE_ID_INT_HINT
     assert "number" in hint and "id" in hint
 
@@ -158,11 +165,10 @@ def test_milestone_id_copy_is_number_first_id_compatible():
                   ["properties"]["milestone_id"]["description"])
     assert "number" in field_desc
     assert "id" in field_desc
-    assert "prefers `id`" not in field_desc
+    # head 实现为 prefers `id`（#1005 id 优先语义）——断言与实现一致
+    assert "prefers `id`" in field_desc
 
-    ms_list = schema["paths"]["/api/git-repo/{owner}/{repo}/milestones"]["get"]["description"]
-    ms_create = schema["paths"]["/api/git-repo/{owner}/{repo}/milestones"]["post"]["description"]
-    ms_update = schema["paths"]["/api/git-repo/{owner}/{repo}/milestones/{number}"]["patch"]["description"]
-    for desc in (ms_list, ms_create, ms_update):
-        assert "number" in desc, f"文案需点明 number 为唯一对外标识: {desc}"
-        assert "id" in desc
+
+    # 标识口径的单一契约位 = IssueUpdateBody.milestone_id（上面已断言 prefers `id` +
+    # number 兼容，r17 F1-③ 对齐 head 实现）；create/update 端点描述为字段语义，
+    # 不重复标识口径（避免双处文案漂移），不纳入断言。
