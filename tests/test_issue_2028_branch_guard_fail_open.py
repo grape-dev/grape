@@ -379,13 +379,17 @@ def test_hook_main_allows_cannot_verify_port_after_degrade_verify(monkeypatch, c
 
 
 def test_acquire_explicit_allow_passes_unverified(monkeypatch, capsys):
-    """Issue #4218 AC1：显式 env 确认后放行（degraded 可观测，WARNING 同口径）。"""
+    """Issue #4218 AC1 + #4963：显式 env 且分支名与守卫锚点一致时受控降级放行。"""
     monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
+    monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {
+        "repo_key": REPO_KEY, "head_branch": BRANCH,
+        "expected_remote_sha": "anchor-sha"})
     _arm_unbound_port(monkeypatch)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
     assert lease["ok"] is True and lease.get("degraded") is True
     assert lease["reason"] == "guard_unverified_allowed"
+    assert lease["reason_code"] == bg.REASON_CODE_DEGRADED_ALLOWED
     assert lease["port"] == "pipeline"
     err = capsys.readouterr().err
     assert "[branch-guard] WARNING" in err
@@ -393,14 +397,17 @@ def test_acquire_explicit_allow_passes_unverified(monkeypatch, capsys):
 
 
 def test_hook_main_explicit_allow_passes_unverified(monkeypatch, capsys):
-    """Issue #4218 AC1：钩子层显式放行返回 0 且有可操作告警。"""
+    """Issue #4218 AC1 + #4963：钩子层显式放行需安全前提（锚点一致）且有可操作告警。"""
     monkeypatch.setenv(bg.UNVERIFIED_ALLOW_ENV, "1")
+    monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {
+        "repo_key": REPO_KEY, "head_branch": BRANCH,
+        "expected_remote_sha": "old-sha"})
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
     assert bg.hook_main([REPO_KEY]) == 0
     err = capsys.readouterr().err
-    assert "fail-open" in err
+    assert "fail-open" in err or "受控降级" in err
     assert bg.UNVERIFIED_ALLOW_ENV in err
 
 
