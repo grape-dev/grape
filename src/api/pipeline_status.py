@@ -568,8 +568,8 @@ def _has_branch_evidence(text: str) -> bool:
 
 def _delivery_text_of(value) -> str:
     """交付证据摊平：复用终态模块的文本摊平口径（dict/list/str 统一为可检索文本）。"""
-    from src.domains.runtime.engine.finish_reason import _text_of
-    return _text_of(value)
+    from src.domains.runtime.engine.finish_reason import text_of
+    return text_of(value)
 
 
 _NON_DELIVERY_SEGMENT_STATUSES = frozenset({"skipped", "cancelled", "canceled"})

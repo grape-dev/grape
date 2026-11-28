@@ -3387,7 +3387,7 @@ def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
     不再把 no-progress 阈值同时当两个窗口（LIVENESS_* 配置必须在生产生效）。
     """
     from src.domains.runtime.engine import liveness
-    from src.domains.runtime.engine.task_activity import _epoch_of, last_activity_epoch
+    from src.domains.runtime.engine.task_activity import epoch_of, last_activity_epoch
 
     last_progress = last_activity_epoch(cursor, task_id)
     last_heartbeat = None
@@ -3397,7 +3397,7 @@ def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
                 "SELECT last_seen_at FROM agent_runtimes WHERE id=?",
                 (runtime_id,)).fetchone()
             if row and row[0]:
-                last_heartbeat = _epoch_of(row[0])
+                last_heartbeat = epoch_of(row[0])
         except Exception as _e:
             log.debug(f"no_progress: heartbeat read failed task={task_id}: {_e}")
     return liveness.stall_verdict(
@@ -3425,7 +3425,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     """Issue #2793：running 无新日志/无进展超时自愈巡检。
 
     判据：status='running' ∧ started_at 距今 ≥ no_progress_timeout_sec ∧ 窗口内
-    无 task_messages 产出（task_activity.has_no_recent_activity，与
+    无 task_messages 产出（``liveness.stall_verdict`` 无进展判据，与
     has_recent_activity 共用活跃度口径，SQL 内不对时间列做函数运算）。命中后：
       1. 未达 `no_progress_retries` 上限 → 写 NO_PROGRESS_REQUEUE 诊断并原子回炉一次
          （按 _do_requeue 惯例复位 runtime_id/attempts/信号字段并回填 pool_tag，

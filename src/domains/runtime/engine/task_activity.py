@@ -46,7 +46,7 @@ _MIN_REPEAT_STEPS = 2
 _MAX_REPEAT_STEPS = 200
 
 
-def _epoch_of(value) -> float | None:
+def epoch_of(value) -> float | None:
     """库中时间串 → epoch 秒；不可解析返回 None。
 
     复用 health.parse_dt 的双后端口径（mysql=naive 视为 CST(+08:00)、
@@ -61,6 +61,10 @@ def _epoch_of(value) -> float | None:
         return float(_v) if _v is not None else None
     except Exception:
         return None
+
+
+#: 兼容旧私有引用（跨模块调用已改用 :func:`epoch_of`）。
+_epoch_of = epoch_of
 
 
 def has_recent_activity(cursor, task_id, window_seconds: int,
@@ -87,7 +91,7 @@ def has_recent_activity(cursor, task_id, window_seconds: int,
         return False  # 查询失败保守跳过检查（保持旧行为：回收）
     _cutoff = (now_epoch if now_epoch is not None else time.time()) - float(window_seconds)
     for (created_at,) in rows or []:
-        _e = _epoch_of(created_at)
+        _e = epoch_of(created_at)
         if _e is not None and _e >= _cutoff:
             return True
     return False
@@ -109,7 +113,7 @@ def last_activity_epoch(cursor, task_id):
         return None
     latest = None
     for (created_at,) in rows or []:
-        _e = _epoch_of(created_at)
+        _e = epoch_of(created_at)
         if _e is not None and (latest is None or _e > latest):
             latest = _e
     return latest
@@ -195,7 +199,7 @@ def repeated_tool_steps(cursor, task_id, window_seconds: int, min_repeats: int,
     if not rows:
         return None
     _cutoff = (now_epoch if now_epoch is not None else time.time()) - float(window_seconds)
-    _latest_epoch = _epoch_of(rows[0][3])
+    _latest_epoch = epoch_of(rows[0][3])
     if _latest_epoch is None or _latest_epoch < _cutoff:
         return None
 
@@ -208,7 +212,7 @@ def repeated_tool_steps(cursor, task_id, window_seconds: int, min_repeats: int,
         _fp = _tool_input_fingerprint(_tool, _input_json)
         if not _fp:
             break
-        _epoch = _epoch_of(_created)
+        _epoch = epoch_of(_created)
         if _epoch is not None and _epoch < _cutoff:
             break
         if not _base_fp:

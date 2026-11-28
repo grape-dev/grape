@@ -94,14 +94,14 @@ _STREAM_LOST_HINTS = (
 _STALL_FLAG_HINTS = _STALL_HINTS + _STREAM_LOST_HINTS
 
 
-def _text_of(value) -> str:
+def text_of(value) -> str:
     """把 errors/result/failure_info 等异形输入摊平成可检索文本。"""
     if value is None:
         return ""
     if isinstance(value, dict):
-        return " ".join(_text_of(v) for v in value.values())
+        return " ".join(text_of(v) for v in value.values())
     if isinstance(value, (list, tuple, set)):
-        return " ".join(_text_of(v) for v in value)
+        return " ".join(text_of(v) for v in value)
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -109,11 +109,15 @@ def _text_of(value) -> str:
         # errors 列历史写入是 JSON 字符串（list[dict]/list[str]/dict）。
         if text[:1] in "[{":
             try:
-                return _text_of(json.loads(text))
+                return text_of(json.loads(text))
             except (TypeError, ValueError):
                 return text
         return text
     return str(value)
+
+
+#: 兼容旧私有引用（跨模块调用已改用 :func:`text_of`）。
+_text_of = text_of
 
 
 _ASCII_HINT_RES: dict[str, re.Pattern] = {}
@@ -148,7 +152,7 @@ def _has_any(text: str, hints) -> bool:
 
 def _signal_text(failure_info=None, errors=None, result="") -> str:
     """把 failure_info/errors/result 摊平成可检索文本（推导与 stalled 共用）。"""
-    return " ".join(p for p in (_text_of(failure_info), _text_of(errors),
+    return " ".join(p for p in (text_of(failure_info), text_of(errors),
                                 str(result or "")) if p)
 
 
@@ -160,7 +164,7 @@ def _structured_signal_text(failure_info=None, errors=None) -> str:
 
     Issue #4902 复审：``errors`` 可能来自 DB 的 JSON 字符串（如
     ``'[{"error_code":"EROFS"}]'``）或纯字符串（``'[SELF_REPORTED_STREAM_LOST]...'``），
-    不能只认 list[dict]；先按 :func:`_text_of` 口径解析再提取结构化字段。
+    不能只认 list[dict]；先按 :func:`text_of` 口径解析再提取结构化字段。
     """
     parts = []
     info = failure_info if isinstance(failure_info, dict) else {}
@@ -271,7 +275,7 @@ def derive_stalled(*, finish_reason="", errors=None, result="",
         return True
     if finish_reason == FINISH_COMPLETED:
         explicit_text = " ".join(
-            p for p in (_text_of(failure_info), _text_of(errors)) if p)
+            p for p in (text_of(failure_info), text_of(errors)) if p)
         return _has_any(explicit_text, _STREAM_LOST_HINTS)
     text = _signal_text(failure_info, errors, result)
     if _has_any(text, _STALL_FLAG_HINTS):
@@ -359,6 +363,7 @@ __all__ = [
     "FINISH_FAILED",
     "FINISH_REASONS",
     "TERMINAL_STATUSES",
+    "text_of",
     "normalize_finish_reason",
     "is_terminal_status",
     "derive_finish_reason",
