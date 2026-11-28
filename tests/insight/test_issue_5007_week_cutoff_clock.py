@@ -32,8 +32,11 @@ def _capture_week_cutoff(monkeypatch, backend: str):
     from src.domains.insight.routes import dashboard
     from src.domains.runtime import public as rt_public
     from src.api import time_utils
+    from src.api import deps
 
     monkeypatch.setattr(time_utils, "_db_backend", lambda: backend)
+    # 测试库无托管记录：跳过托管校验（本测试只关心 cutoff 时间口径）
+    monkeypatch.setattr(deps, "check_repo_access", lambda *_a, **_k: None)
 
     captured = {}
 

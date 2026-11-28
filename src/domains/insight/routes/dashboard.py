@@ -7,7 +7,9 @@ from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备�
 
 from src.api.deps import require_no_session_token, require_org_member
 
-from src.api.time_utils import normalize_event_time
+# db_now_str：按存储层口径生成 cutoff（MySQL=CST 墙钟 / SQLite=UTC），
+# 与 events.created_at 表默认值同源（#5007/#1018）
+from src.api.time_utils import normalize_event_time, db_now_str
 from src.domains.insight.observability.engine_probe import get_probe_results
 from src.kernel.config import log
 from src.domains.runtime.agents.failure_info import parse_failure_info
@@ -1892,8 +1894,10 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         # Events/Week: 最近 7 天事件数
         # N1c 修复：原 datetime('now', '-7 days') 是 SQLite 私有函数变体（MySQL
         # 1064），改应用层预计算 cutoff + 标准参数化 SQL，双方言一致。
-        import time as _time
-        _week_cutoff = _time.strftime("%Y-%m-%d %H:%M:%S", _time.gmtime(_time.time() - 7 * 86400))
+        # #5007/#1018：cutoff 必须用 db_now_str 按存储层口径生成（MySQL=CST
+        # 墙钟 / SQLite=UTC），与 events.created_at 表默认值同源；gmtime UTC
+        # 字面量在 MySQL 下会把 7 天窗放大到 7d+8h。
+        _week_cutoff = db_now_str(-7 * 86400)
         # 5 条标量 SQL 收敛成 runtime 域一个聚合原语（events 归 runtime）
         _ev = runtime_public.event_dashboard_metrics(_repo_keys, _week_cutoff)
         # total_issues: 统计不同 issue_id 的数量（去重）
