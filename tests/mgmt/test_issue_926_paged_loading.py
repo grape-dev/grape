@@ -115,6 +115,30 @@ class TestIssue926PagedLoading:
         d4 = self._get("?mode=time&per_page=50&statuses=evil,evil2")
         assert d4.status_code == 400
 
+    def test_single_terminal_status_exact_with_pr_cards(self):
+        """Issue #4923：单终态 status 精确过滤，与 statuses 同值返回集合一致。
+
+        回归场景：PR 伪卡片此前只受 statuses 过滤，`--status cancelled` 会把
+        status=completed/failed 的 PR 卡静默混入，导致调用方误统计。
+        """
+        self._mk_many(6700, 3, "cancelled")
+        self._mk_many(6710, 2, "completed")
+        self._mk_many(6720, 2, "failed")
+        self._mk_pr_events([41], status="completed")
+        self._mk_pr_events([42], status="failed")
+        for status in ("cancelled", "completed", "failed"):
+            d = self._get(f"?mode=time&per_page=50&status={status}").json()
+            assert all(it["status"] == status for it in d["issues"]), (
+                f"--status {status} 混入了其他终态: "
+                f"{sorted({it['status'] for it in d['issues']})}")
+            assert d["total"] == len(d["issues"]), (
+                f"--status {status} total 含被过滤的 PR 卡: total={d['total']} "
+                f"issues={len(d['issues'])}")
+            d_sts = self._get(f"?mode=time&per_page=50&statuses={status}").json()
+            assert ({it["issue_number"] for it in d["issues"]}
+                    == {it["issue_number"] for it in d_sts["issues"]}), (
+                f"--status {status} 与 --statuses {status} 返回集合不一致")
+
     def test_paged_attachments_slimmed(self):
         self._mk_many(6300, 3, "processing")
         d = self._get("?mode=time&per_page=2&page=1").json()
@@ -123,7 +147,7 @@ class TestIssue926PagedLoading:
             assert "attachments" not in it          # 分页模式不内联清单字段（前端按 count 异步填充）
             assert isinstance(it.get("attachments_count"), int)  # 只回 count
         # per_page=0 全量兼容：attachments 仍为完整清单
-        d0 = self._get("?mode=time&recent_terminal=0").json()
+        d0 = self._get("?mode=time&per_page=0&recent_terminal=0").json()
         assert all(isinstance(it.get("attachments"), list) for it in d0["issues"])
 
     def test_scroll_pages_no_dup_no_loss(self):
