@@ -113,10 +113,14 @@ class TestRoutesDelegateToKernel:
     """两个历史调用点必须共用同一实现（语义分叉即红）。"""
 
     def test_issues_num_from_issue_id_delegates(self):
+        # QA round-16：归组键保持完整 ident（#4341 门禁语义——IKXR3A/B/C 独立
+        # 分桶）；delegation 断言改为「normalize 逻辑只在内核」，不再与
+        # issue_number_of（含数字 ident 取数字段的编号语义）强等——两者语义
+        # 有意不同：归组≠编号。
         import src.domains.runtime.routes.issues as issues_mod
-        from src.kernel.issue_ident import issue_number_of
-        for raw in ("#252", "252", "#pr_7", "pr_7", "IKW28R", "", None):
-            assert issues_mod._num_from_issue_id(raw) == issue_number_of(raw)
+        from src.kernel.issue_ident import normalize_issue_ident
+        for raw in ("#252", "252", "#pr_7", "pr_7", "IKW28R", "IKXR3A", "", None):
+            assert issues_mod._num_from_issue_id(raw) == normalize_issue_ident(raw)
 
     def test_events_list_does_not_inline_normalization(self):
         import src.domains.runtime.routes.events as events_mod

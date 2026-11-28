@@ -153,11 +153,13 @@ def _num_from_issue_id(issue_id: str) -> str:
     Issue #3055：ident 判据转发内核唯一实现（禁止在此复制正则）。
     """
     _raw = str(issue_id or "")
-    # QA round-14 N2③：委托内核唯一实现 issue_number_of——此前本函数只做
-    # normalize_issue_ident（"IKW28R" → "IKW28R"），与 kernel（→ "28"，含数字的
-    # 平台 ident 按历史规则取数字段）语义分叉，events 分组键两处口径漂移。
-    from src.kernel.issue_ident import issue_number_of
-    return issue_number_of(_raw)
+    # QA round-16 Critical-1 回滚：归组键必须保持完整 ident（normalize_issue_ident，
+    # #4341 门禁语义——"IKXR3A"/"IKXR3B"/"IKXR3C" 独立分桶，禁止数字提取撞桶
+    # "3"）。kernel issue_number_of（含数字 ident 取数字段）只服务非归组的编号
+    # 语义（如 events 视图过滤），不得用于 _issue_group_key 分组链路。
+    if _raw.startswith("#pr_"):
+        return ""
+    return normalize_issue_ident(_raw)
 
 def _issue_group_key(repo_key: str, ident) -> str:
     """events 归组键：`<provider>:<完整编号>`（Issue #4341 单一构造入口）。
@@ -273,11 +275,11 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
             _cascade_map = _cascade.fetch_display_meta(
                 c, [r[0] for r in rows], {r[0]: (r[9] or "") for r in rows}) if rows else {}
         except Exception:
-            # Issue #4162（QA P2-2）：聚合读失败显式标记，不再伪装成「空结果」假阴性
-            # （消费方经 _group_read_failed 识别；DB 抖动 ≠ Issue 没有事件）。
+            # PR 订阅伪卡片为独立查询：读失败静默空列表（不并入主聚合的
+            # read_failed 契约——QA round-16 Nit-1：此前 _read_failed 赋值无
+            # 消费点，删除避免「看似在防护实则无效」）。
             rows = []
             _cascade_map = {}
-            _read_failed = True
     if not rows:
         return items
     # 按 PR 号聚合（取最新一条作为卡片状态，同时保留全量审查历史）
@@ -627,19 +629,6 @@ def _group_read_failed(group_map) -> bool:
         return bool(group_map.read_failed)
     # 兼容旧形态（外部传入的普通 dict）：仅当显式带 __read_error__ 键时为真
     return isinstance(group_map, dict) and "__read_error__" in group_map
-
-
-def _issue_group_events_all(group_map, repo_keys, ident) -> list:
-    """Issue #4162：读失败时收窄重查后的兜底取值——读失败不放空组（假阴性），
-    正常时委托 base 既有 _issue_group_events。"""
-    try:
-        from src.domains.runtime.routes.issues import _issue_group_events as _base
-        evs = _base(group_map, repo_keys, ident)
-        if evs is not None:
-            return evs
-    except Exception:
-        pass
-    return []
 
 
 def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "IssueEventGroups":
@@ -3614,14 +3603,18 @@ def get_issue_detail(owner: str, repo: str, number: str,
         # 与 issue 行是两条链路）；本地确实无事件保持 0（兼容不回归）。
         # 读失败时收窄重查一次（与 issues events 端点同款），仍失败才保持空回填。
         _fb_group_map = group_map
+        _fb_read_error = False
         if _group_read_failed(group_map):
             _fb_group_map = _group_events_by_issue(repo_keys, numbers=[num])
+            if _group_read_failed(_fb_group_map):
+                _fb_group_map = IssueEventGroups()
+                _fb_read_error = True
         _fb_events = _issue_group_events(_fb_group_map, repo_keys, num) or []
         _fb_pipeline = (_pipeline_from_events(repo_keys[0], num, _fb_events)
                         if _fb_events else
                         {"issue": {"number": _fb_native_num}, "summary": "",
                          "status": "unknown", "segments": []})
-        return {
+        _fb_out = {
             "number": _fb_native_num,
             "issue_id": None,
             # Issue #4063：与 `issues status get` 口径对齐（id 为内部卡片主键，
@@ -3651,6 +3644,11 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
             "review_point": {"status": "", "references": ""},
         }
+        # QA round-16 Optional-1：VCS 兜底出口在聚合读失败持续时带 events_read_error
+        # ——0 条事件与「读失败」可区分（docs 11-issues.md 契约同源）。
+        if _fb_read_error:
+            _fb_out["events_read_error"] = True
+        return _fb_out
     if _resolved["state"] != "exists":
         # Issue #667：三表未命中 → VCS 兜底核实并自动补建内部行（存在）/
         # 语义区分 404（不存在 vs 内部缺行且无法核实）
