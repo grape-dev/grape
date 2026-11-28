@@ -1671,24 +1671,61 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
 # 以 state=all&per_page=100 从第 1 页翻到尾页循环，单页上游 1~3s，几十个并发同时压在
 # 上游 Git 平台上，占满 mgmt 线程池并让进程级 db_lock 排队（连 /api/health 都要排队数十秒）。
 # 这里做**进程内短 TTL 缓存**：同一仓库同一页在 TTL 内只打一次上游。
-# - **按仓库维度**（不含调用方 token）：同一页会被同一台 worker 的不同任务各请求一次，
-#   按 token 分桶等于零命中；平台对仓库读的授权在缓存之前完成（`_repo_token` 先解析，
-#   取不到凭据直接 424/502 抛出，根本走不到缓存），所以按仓库缓存与平台自身的授权边界一致；
+# - **按仓库 + 调用方身份分桶**：worker 的枚举热路径全部落在 bot 桶（同一页会被同一台
+#   机器上的不同任务各请求一次，按 token 分桶等于零命中，所以 bot 桶全站共用）；chat 会话
+#   用的是**该用户自己的**平台 token，仓库读权限由上游判定，而缓存命中会把上游判定整个
+#   跳过——不分桶就等于「没该仓权限的用户读到别人刚缓存下来的私有仓数据」（PR #2502
+#   审查 A9，BLOCKED）。故 chat 一用户一桶，与 `_repo_token` 的取凭据口径一一对应；
 # - 只缓存成功返回（list/dict），异常照旧抛出，错误不被缓存；
-# - **不挂写路径失效**：写请求频次比读低两个数量级，挂上会把大缓存频繁清空（命中率跌到
-#   个位数，等于没缓存）；新鲜度改用 TTL 兜底，写后核对走单条 GET（不走缓存）；
-# - TTL 默认 300s（与既有 VCS 索引 TTL 同量级；env GRAPE_GITREPO_ISSUES_CACHE_TTL=0 可整体关闭）；
-# - 条目上限 512（env GRAPE_GITREPO_ISSUES_CACHE_MAX），超限按写入顺序淘汰 1/4。
-_ISSUES_LIST_CACHE_TTL = float(os.environ.get("GRAPE_GITREPO_ISSUES_CACHE_TTL", "300") or 0)
-_ISSUES_LIST_CACHE_MAX = int(os.environ.get("GRAPE_GITREPO_ISSUES_CACHE_MAX", "512") or 512)
+# - **不挂写路径失效**：写请求频次比读低两个数量级（实测 0.36 次/秒），挂上会把大缓存
+#   频繁清空（命中率跌到个位数，等于没缓存）；新鲜度改用 TTL 兜底，写后核对走单条 GET。
+#   按仓失效入口此前是个 0 调用点的死函数（PR #2502 审查 O4.1），已删除：不做「看起来
+#   能失效」的假入口，权限/托管变更靠 TTL 收敛；
+# - TTL 默认 300s：与 `src/api/issue_vcs_index.py` 的 `VCS_INDEX_TTL_SECONDS = 300`
+#   同一陈旧容忍度口径（上游 issue 列表数据同类）。env GRAPE_GITREPO_ISSUES_CACHE_TTL=0
+#   可整体关闭；
+# - 条目上限 512（env GRAPE_GITREPO_ISSUES_CACHE_MAX）：热集是「13 台 worker × 12 个常用
+#   (state, page, per_page) 组合」≈ 156 条，512 留 3 倍余量给不同仓/翻页长尾；超限按写入
+#   顺序淘汰 1/4。
+def _env_number(name: str, default, cast):
+    """读数值型 env：拼错不该在 import 期把整个模块打死（PR #2502 审查 O4.2）。
+
+    取值非法/非正值一律回落默认并记一条 warning——缓存是加速手段，配置错误最坏
+    只能是「没缓存」，不能是「mgmt 起不来」。
+    """
+    _raw = (os.environ.get(name) or "").strip()
+    if not _raw:
+        return default
+    try:
+        _v = cast(_raw)
+    except (TypeError, ValueError):
+        log.warning(f"ignoring invalid {name}={_raw!r}, fallback to {default}")
+        return default
+    return _v if _v > 0 else default
+
+
+_ISSUES_LIST_CACHE_TTL = _env_number("GRAPE_GITREPO_ISSUES_CACHE_TTL", 300.0, float)
+_ISSUES_LIST_CACHE_MAX = _env_number("GRAPE_GITREPO_ISSUES_CACHE_MAX", 512, int)
 _issues_list_cache: dict[tuple, tuple[float, Any]] = {}
 _issues_list_cache_lock = threading.Lock()
 
 
+def _issues_cache_scope(user: dict) -> str:
+    """缓存分桶口径，必须与 `_repo_token` 的取凭据分支一一对应。
+
+    `_repo_token`: agent_type == "chat" → 该用户自己的平台 token；其它（worker/agent）
+    → 机器人 token。机器人 token 全站同一身份，权限面相同，故共用一个桶；chat 用用户
+    自己的 token，读权限因人而异，必须一用户一桶（跨桶复用的缓存命中会跳过上游鉴权）。
+    """
+    if str(user.get("agent_type") or "") == "chat":
+        return f"chat:{user.get('id') or 0}:{user.get('username') or ''}"
+    return "bot"
+
+
 def _issues_cache_key(provider: str, owner: str, repo: str, state: str,
-                      page: int, per_page: int) -> tuple:
+                      page: int, per_page: int, scope: str) -> tuple:
     return (provider, (owner or "").lower(), (repo or "").lower(),
-            state, page, per_page)
+            state, page, per_page, scope)
 
 
 def _issues_cache_get(key: tuple):
@@ -1727,20 +1764,6 @@ def _issues_cache_put(key: tuple, value):
     return _raw
 
 
-def _issues_cache_invalidate(provider: str, owner: str, repo: str) -> int:
-    """按仓库作废所有分页条目（运维/测试手动失效用）。
-
-    注意：**不挂在写路径上**。实测 PATCH/close 合计 0.36 次/秒，挂上等于每 2.8 秒
-    清空整仓 80 页缓存，命中率被压到 6%，等于没有缓存。列表新鲜度改由 TTL 兜底，
-    写后核对请走单条 `GET /issues/{number}`（不走缓存）。"""
-    _head = (provider, (owner or "").lower(), (repo or "").lower())
-    with _issues_list_cache_lock:
-        _hit = [_k for _k in _issues_list_cache if _k[:3] == _head]
-        for _k in _hit:
-            _issues_list_cache.pop(_k, None)
-    return len(_hit)
-
-
 def clear_git_repo_issues_cache() -> int:
     """清空 issues 列表缓存（运维/测试手动失效用），返回被清条目数。"""
     with _issues_list_cache_lock:
@@ -1755,7 +1778,7 @@ def list_issues(owner: str, repo: str, state: str = Query("open"),
                 user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     state = translate_query_state(p, state)
     _token = _repo_token(owner, repo, user, p)
-    _key = _issues_cache_key(p, owner, repo, state, page, per_page)
+    _key = _issues_cache_key(p, owner, repo, state, page, per_page, _issues_cache_scope(user))
     _hit = _issues_cache_get(_key)
     if _hit is not None:
         return Response(content=_hit, media_type="application/json")
