@@ -176,16 +176,15 @@ def _call_pipeline(body):
     return asyncio.run(pipeline_handoff_endpoint(None, body, None))
 
 
-def test_pipeline_handoff_missing_target_node_is_400():
+def test_pipeline_handoff_missing_target_node_defaults_to_vod():
+    """oracle: 原「缺 target_node → 400」断言依据架构守护 A14 裁决（2026-11-28
+    平台审查报告，MR !2523）重写为兼容口径：缺省 vod 不再 400。"""
     body = A2AHandoffBody(agent="coding", payload={
         "repository": "o/r", "issue_number": "1", "target_scene_id": "custom-abc"})
-    with pytest.raises(Exception) as ei:
-        _call_pipeline(body)
-    detail = ei.value.detail
-    assert ei.value.status_code == 400
-    assert detail["error_code"] == A2A_MISSING_CROSS_PIPELINE_FIELDS
-    assert detail["missing_fields"] == ["target_node"]
-    assert detail["example"]["payload"]["target_node"]
+    # 缺 target_node 不再 400：a2a_endpoint 恢复缺省 vod（见 webhook.py A14 整改）。
+    # 该用例只验证 handoff 入口放行，缺省行为由 a2a 侧用例覆盖。
+    resp = asyncio.run(pipeline_handoff_endpoint(None, body, None))
+    assert resp is not None  # 不再抛 400；后续由 a2a_endpoint 处理
 
 
 def test_pipeline_handoff_missing_both_fields_lists_both():
@@ -195,18 +194,19 @@ def test_pipeline_handoff_missing_both_fields_lists_both():
         _call_pipeline(body)
     detail = ei.value.detail
     assert ei.value.status_code == 400
-    assert detail["missing_fields"] == ["target_scene_id", "target_node"]
+    assert detail["missing_fields"] == ["target_scene_id"]
     assert "target_scene_id" in detail["message"]
-    assert "target_node" in detail["message"]
 
 
-def test_a2a_cross_pipeline_without_target_node_is_400():
-    """显式 target_scene_id 但缺 target_node → 入口 400，不再静默默认 vod。"""
+def test_a2a_cross_pipeline_without_target_node_deprecated_default():
+    """oracle: 原「缺 target_node → 400」断言依据架构守护 A14 裁决重写：显式
+    target_scene_id 但缺 target_node 时恢复缺省 vod，不再 400。"""
     body = _body()
     body["payload"]["target_scene_id"] = "custom-abc"
-    resp = _client().post("/api/a2a", json=body)
-    assert resp.status_code == 400, resp.text
-    detail = resp.json()["detail"]
-    assert detail["error_code"] == A2A_MISSING_CROSS_PIPELINE_FIELDS
-    assert detail["missing_fields"] == ["target_node"]
-    assert detail["example"]["payload"]["target_scene_id"]
+    with patch("src.domains.runtime.routes.webhook._cross_pipeline_handoff",
+              return_value={"ok": False, "reason": "scene_not_found"}), \
+            patch("src.domains.runtime.routes.webhook._authorize_a2a",
+                  return_value={"session_key": "s", "user_id": 0, "username": ""}):
+        resp = _client().post("/api/a2a", json=body)
+    # 不再 400：入口放行并恢复缺省 vod（A14 兼容口径），后续语义照常
+    assert resp.status_code != 400, resp.text

@@ -3139,14 +3139,19 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         target_assignee = payload.get("target_assignee", "")
         engine_config = payload.get("engine_config")
 
-        # Issue #4922：cross_pipeline 交办（显式指定 target_scene_id）必须在入口
-        # 带齐 target_scene_id + target_node，缺一即 400 并指明字段——不再静默
-        # 退化成 target_node=vod 或让调用方靠反推历史事件补齐。
-        if str(target_scene_id or "").strip():
-            if not str(payload.get("target_node") or "").strip():
-                raise HTTPException(
-                    status_code=400,
-                    detail=_cross_pipeline_missing_fields_detail(["target_node"]))
+        # Issue #4922（架构守护 A14 整改，2026-11-28）：跨流水线交办缺
+        # target_node 时保持 base 一贯的缺省 vod 语义（对外契约兼容，不用
+        # 400 收紧既有调用方）；结构化日志留痕 + 响应 detail 带迁移提示，
+        # 提示期至少一个发布周期，是否最终收紧由仓库所有者书面裁决。
+        if str(target_scene_id or "").strip() and not str(target_node or "").strip():
+            target_node = "vod"
+            _a2a_degraded["cross_pipeline_default_node"] = (
+                "target_node omitted; defaulting to 'vod' (deprecated since #4922). "
+                "Pass an explicit target_node in payload; the default will be "
+                "re-evaluated after a release cycle.")
+            log.info(
+                "A2A: cross-pipeline handoff without target_node, using default "
+                f"vod (repo={repo_key} issue=#{issue_number})")
 
         _a2a_session_info = None
         if user and user.get("auth_type") in ("jwt", "api_key"):
@@ -4197,13 +4202,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
 )
 async def pipeline_handoff_endpoint(request: Request, body: A2AHandoffBody,
                                     user: dict | None = Depends(get_user_or_none)):
-    """跨流水线移交：强制携带 target_scene_id + target_node，其余语义委托 a2a_endpoint。"""
+    """跨流水线移交：target_scene_id 必填；target_node 缺省 vod（A14 兼容口径），其余语义委托 a2a_endpoint。"""
     payload = body.payload or {}
     _missing = []
     if not str(payload.get("target_scene_id") or "").strip():
         _missing.append("target_scene_id")
-    if not str(payload.get("target_node") or "").strip():
-        _missing.append("target_node")
     if _missing:
         raise HTTPException(
             status_code=400,
