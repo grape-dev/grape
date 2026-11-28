@@ -98,7 +98,8 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3741_no_progress_stall.py \
                             tests/runtime/test_issue_2793_no_progress.py \
-                            tests/runtime/test_issue_3772_no_progress_scan.py
+                            tests/runtime/test_issue_3772_no_progress_scan.py \
+                            tests/runtime/test_ghost_running_started_at.py
       - name: Worktree build failure regression (issue #3923)
         # Issue #3923 复审：建树失败必须阻断（凭据归因不可用时透传 git 原文），
         # 这条不变量此前只在本机跑，CI 里无覆盖。纳入本 job 后 PR 上可直接复算。
