@@ -612,3 +612,12 @@ jobs:
           python -m pytest -q tests/runtime/test_codearts_acp_engine.py \
                             tests/runtime/test_local_claimer_deterministic_arg.py \
                             tests/engine_contract/test_L0_metadata.py
+      - name: Event action filter default backfill regression (issue #2095)
+        # The seed migration previously skipped the whole table whenever it held
+        # any row, so a partial/customized table never received the missing
+        # defaults (missing rule -> no_rule -> treated as allow, silent drift).
+        # This suite was local-only; register it so the backfill contract
+        # (missing keys added, existing rows untouched, failure raises) stays
+        # guarded after merge.
+        run: |
+          python -m pytest -q tests/api/test_issue_2095_event_action_filter_seed.py
