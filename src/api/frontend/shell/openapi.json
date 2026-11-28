@@ -19253,6 +19253,213 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/issues/{issue_id}/review-request": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Create a pending review approval (B′: coding cannot self-approve)",
+        "description": "Agent asks for review: creates a pending approval and does NOT change issue status. A user-level JWT/API key must approve it within 30 minutes; coding tko_ cannot self-approve. target=done is forbidden.",
+        "operationId": "issues_review-request",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_ReviewPassBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/issues/{issue_id}/review-approvals/{approval_id}/approve": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Approve a pending review request (user only)",
+        "description": "User-level approval executes the real review-pass. Expired/decided approvals return 409/410; agents (tko_/tk_) are rejected by auth dependency.",
+        "operationId": "issues_review-approval-approve",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          },
+          {
+            "name": "approval_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Approval Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_ReviewApproveBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/issues/{issue_id}/review-approvals/{approval_id}/reject": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Reject a pending review request (user only)",
+        "description": "User-level rejection executes the real review-reject; expired/decided approvals return 409/410.",
+        "operationId": "issues_review-approval-reject",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          },
+          {
+            "name": "approval_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Approval Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_ReviewApprovalRejectBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/issues/{issue_id}/review-pass": {
       "post": {
         "tags": [
@@ -36776,6 +36983,28 @@
         "type": "object",
         "title": "_ProductionReleaseBody"
       },
+      "_ReviewApprovalRejectBody": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_ReviewApprovalRejectBody"
+      },
+      "_ReviewApproveBody": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_ReviewApproveBody"
+      },
       "_ReviewPassBody": {
         "properties": {
           "target": {
@@ -37443,7 +37672,11 @@
   },
   "x-changelog": {
     "version": "2.3.0",
-    "added": [],
+    "added": [
+      "/api/issues/{issue_id}/review-approvals/{approval_id}/approve",
+      "/api/issues/{issue_id}/review-approvals/{approval_id}/reject",
+      "/api/issues/{issue_id}/review-request"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -37493,7 +37726,7 @@
     ],
     "breaking_version": "2.3.0"
   },
-  "x-endpoint-count": 411,
+  "x-endpoint-count": 414,
   "x-groups": [
     "a2a",
     "agents",
@@ -37530,6 +37763,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "30db49239",
-  "x-generated-at": "2026-11-28T02:48:11.291988+00:00"
+  "x-source-commit": "9085d911f",
+  "x-generated-at": "2026-11-28T03:20:52.461993+00:00"
 }

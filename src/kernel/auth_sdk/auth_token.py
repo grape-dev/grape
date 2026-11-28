@@ -21,9 +21,9 @@ API_KEY_PREFIX = "grape_"
 TAKEOVER_TOKEN_PREFIX = "tko_"
 TAKEOVER_SESSION_KEY_PREFIX = "takeover:"
 SESSION_TOKEN_TTL = 6 * 3600       # 会话级临时 token 默认 TTL（秒）——执行超时兜底
-TAKEOVER_TOKEN_TTL = 12 * 3600      # 接管 token 默认 TTL（12h）
-TAKEOVER_TOKEN_MAX_TTL = 24 * 3600  # 续期上限（从首次签发起算）
-TAKEOVER_RENEW_WINDOW = 2 * 3600    # 剩余不足该值时允许续期
+TAKEOVER_TOKEN_TTL = 3600           # 接管 token 默认 TTL（1h）
+TAKEOVER_TOKEN_MAX_TTL = 4 * 3600   # 续期上限（从首次签发起算，4h）
+TAKEOVER_RENEW_WINDOW = 15 * 60     # 剩余不足该值时允许续期（5min 心跳下滚动续满 1h）
 
 # 预留 scopes（方式 B，未来 RBAC 扩展）
 _API_KEY_SCOPES = '["public"]'

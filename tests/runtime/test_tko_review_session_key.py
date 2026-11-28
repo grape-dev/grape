@@ -8,6 +8,9 @@ import os
 import sqlite3
 import sys
 
+import pytest
+from fastapi import HTTPException
+
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_tko_review.db"))
 
@@ -44,7 +47,8 @@ def test_token_a_gets_its_own_session_not_latest_b():
     conn = _db()
     got = _takeover_review_context(
         {"id": "u-demo", "session_key": "takeover:tA"}, conn.cursor())
-    assert got == {"repo_key": "gitcode:grape-dev/grape", "issue_id": "#1",
+    assert got == {"session_id": "tkos_A", "task_id": "tA",
+                   "repo_key": "gitcode:grape-dev/grape", "issue_id": "#1",
                    "agent_type": "qa"}
 
 
@@ -57,26 +61,30 @@ def test_token_b_gets_b():
 
 def test_unknown_task_fails_closed():
     conn = _db()
-    assert _takeover_review_context(
-        {"id": "u-demo", "session_key": "takeover:tX"}, conn.cursor()) == {}
+    with pytest.raises(HTTPException) as ei:
+        _takeover_review_context({"id": "u-demo", "session_key": "takeover:tX"}, conn.cursor())
+    assert ei.value.status_code == 403
 
 
 def test_other_user_cannot_reuse_task_id():
     conn = _db()
-    assert _takeover_review_context(
-        {"id": "u-other", "session_key": "takeover:tA"}, conn.cursor()) == {}
+    with pytest.raises(HTTPException) as ei:
+        _takeover_review_context({"id": "u-other", "session_key": "takeover:tA"}, conn.cursor())
+    assert ei.value.status_code == 403
 
 
 def test_missing_or_malformed_session_key_fails_closed():
     conn = _db()
-    assert _takeover_review_context({"id": "u-demo"}, conn.cursor()) == {}
-    assert _takeover_review_context(
-        {"id": "u-demo", "session_key": "worker:tA"}, conn.cursor()) == {}
+    for _u in ({"id": "u-demo"}, {"id": "u-demo", "session_key": "worker:tA"}):
+        with pytest.raises(HTTPException) as ei:
+            _takeover_review_context(_u, conn.cursor())
+        assert ei.value.status_code == 403
 
 
 def test_inactive_session_fails_closed():
     conn = _db()
     conn.execute("UPDATE takeover_sessions SET status='finished' WHERE task_id='tA'")
     conn.commit()
-    assert _takeover_review_context(
-        {"id": "u-demo", "session_key": "takeover:tA"}, conn.cursor()) == {}
+    with pytest.raises(HTTPException) as ei:
+        _takeover_review_context({"id": "u-demo", "session_key": "takeover:tA"}, conn.cursor())
+    assert ei.value.status_code == 403

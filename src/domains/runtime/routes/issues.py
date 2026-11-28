@@ -2289,10 +2289,14 @@ def _takeover_review_context(user: dict, cursor) -> dict:
         raise HTTPException(status_code=403, detail={
             "code": 403, "message": "接管 token 缺少接管会话标识，不能做 review 决策"})
     _task_id = _sk[len(_prefix):]
+    _uid = str(user.get("id") or "").strip()
+    if not _task_id or not _uid or _uid == "0":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管 token 缺少用户/任务标识，review 决策被拒绝"})
     try:
         cursor.execute(
             "SELECT id, task_id, repo_key, issue_id, agent_type, status FROM takeover_sessions "
-            "WHERE task_id=? ORDER BY created_at DESC LIMIT 1", (_task_id,))
+            "WHERE task_id=? AND user_id=? ORDER BY created_at DESC LIMIT 1", (_task_id, _uid))
         _r = cursor.fetchone()
     except Exception:
         raise HTTPException(status_code=403, detail={
@@ -2356,7 +2360,7 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
                 "message": f"该接管 token 仅限本 issue（#{_tko_issue or '?'}），不能操作 #{str(_r[2] or '').lstrip('#').strip() or '?'}"})
         return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2],
                 "assignee": _r[3], "user_id": _r[4], "title": _r[5], "status": _r[6],
-                "auth_type": "takeover", "takeover": _tko}
+                "stage": _r[7], "auth_type": "takeover", "takeover": _tko}
     _agent = user.get("agent_type") or ""
     if _agent not in _DEV_OPS_AGENTS:
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"agent_type={_agent} 不在本接口范围（devops agent）"})
@@ -2418,6 +2422,10 @@ async def issue_pending_review(issue_id: int, body: TaskPendingReviewBody,
                                _issue_id_check: None = Depends(_require_numeric_issue_id),
                                user: dict = Depends(get_current_user_or_api_key)):
     """Agent 显式提交阶段审核点 → status=pending_review（不改 stage）。"""
+    # tko_ 只承接 review 决策；不能反向把 issue 置为 pending_review（Issue #4359 边界）。
+    if str(user.get("auth_type") or "") == "takeover":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管 token 不能调用 pending-review（仅 review-pass/reject）"})
     from src.api.issues_center import _ensure_task_conversation
     from src.kernel.session_manager import db as _db, db_lock as _dl, add_message as _add
 
@@ -2492,6 +2500,14 @@ class _ReviewRejectBody(BaseModel):
     target: str = "processing"   # processing | awaiting_input
     reason: str = ""
 
+
+class _ReviewApproveBody(BaseModel):
+    reason: str = ""
+
+
+class _ReviewApprovalRejectBody(BaseModel):
+    reason: str = ""
+
 def _review_outcome(_out: str) -> tuple:
     """拆分内部审核结果码为 (result, reason)。
 
@@ -2531,6 +2547,156 @@ def _audit_review_decision(it: dict, user: dict, decision: str, target: str,
         log.warning(f"[review-decide] audit failed #{it.get('issue_number')}: {e}")
 
 
+
+
+def _make_review_approval(it: dict, user: dict, *, target: str, evidence: str,
+                          pr_number: int) -> dict:
+    """创建 B′ 待批准条目；只由 tko_/tk_ 调用，不改变 issue 状态。"""
+    from src.domains.runtime import review_approvals as _ra
+    _sk = str(user.get("session_key") or "")
+    _task_id = _sk.split(":", 1)[1] if ":" in _sk else ""
+    return _ra.create(
+        repo_key=str(it.get("repo_key") or ""),
+        issue_id=str(it.get("id") or ""),
+        issue_number=str(it.get("issue_number") or "").lstrip("#"),
+        task_id=_task_id,
+        session_key=_sk,
+        agent_type=str(user.get("agent_type") or ""),
+        requested_by=str(user.get("id") or "0"),
+        target=str(target or "processing"),
+        evidence=str(evidence or ""),
+        pr_number=int(pr_number or 0),
+    )
+
+
+def _audit_review(event_type: str, it: dict, user: dict, detail: dict) -> None:
+    try:
+        # 走 mgmt 域 public 出口（跨域契约），单测可替换 public.log_audit 模拟审计故障。
+        from src.domains.mgmt import public as _mgmt_public
+        _mgmt_public.log_audit(event_type, user_id=it.get("user_id") or 0,
+                               operator_id=user.get("id") or 0,
+                               detail={"repo_key": it.get("repo_key") or "",
+                                       "issue_id": it.get("id") or "",
+                                       "issue_number": it.get("issue_number") or "",
+                                       "auth_type": user.get("auth_type") or "",
+                                       "agent_type": user.get("agent_type") or "",
+                                       **detail})
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断审批主流程
+        log.warning(f"review-decide audit failed: {e}")
+
+
+@router.post("/{issue_id}/review-request", operation_id="issues_review-request",
+             summary="Create a pending review approval (B′: coding cannot self-approve)",
+             description="Agent asks for review: creates a pending approval and does NOT change issue status. A user-level JWT/API key must approve it within 30 minutes; coding tko_ cannot self-approve. target=done is forbidden.")
+async def issue_review_request(issue_id: int, body: _ReviewPassBody,
+                               user: dict = Depends(get_current_user_or_api_key)):
+    it = _session_devops_issue(issue_id, user, allow_takeover_review=True)
+    if str(body.target or "").strip().lower() == "done":
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "reason": "agent_finalize_forbidden",
+            "message": "agent 不能直接完成需求；review 申请只接受 target=processing"})
+    if str(it.get("status") or "") != "pending_review":
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "reason": "not_pending_review",
+            "message": f"当前 issue 状态为 {it.get('status')}，只有 pending_review 可申请审核"})
+    ap = _make_review_approval(it, user, target=body.target or "processing",
+                               evidence=body.evidence or "", pr_number=body.pr_number or 0)
+    _audit_review("issue_review_requested", it, user, {
+        "approval_id": ap.get("id") or "", "target": ap.get("target") or "",
+        "expires_at": ap.get("expires_at") or 0, "reused": bool(ap.get("reused"))})
+    return {"ok": True, "pending_approval": True, "issue_id": it["id"],
+            "approval_id": ap.get("id") or "", "status": "pending",
+            "expires_at": ap.get("expires_at") or 0, "reused": bool(ap.get("reused"))}
+
+
+def _approval_for_issue(issue_id: int, approval_id: str) -> dict:
+    from src.domains.runtime import review_approvals as _ra
+    ap = _ra.get(approval_id)
+    if not ap or str(ap.get("issue_id") or "") != str(issue_id):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "审批条目不存在"})
+    return ap
+
+
+@router.post("/{issue_id}/review-approvals/{approval_id}/approve",
+             operation_id="issues_review-approval-approve",
+             summary="Approve a pending review request (user only)",
+             description="User-level approval executes the real review-pass. Expired/decided approvals return 409/410; agents (tko_/tk_) are rejected by auth dependency.")
+async def issue_review_approval_approve(issue_id: int, approval_id: str,
+                                        body: _ReviewApproveBody,
+                                        user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime import review_approvals as _ra
+    ap = _approval_for_issue(issue_id, approval_id)
+    ap = _ra.mark_deciding(approval_id)
+    if not ap:
+        fresh = _ra.get(approval_id)
+        if fresh and fresh.get("status") == "expired":
+            raise HTTPException(status_code=410, detail={"code": 410, "message": "审批已过期，请重新申请"})
+        raise HTTPException(status_code=409, detail={"code": 409, "message": "审批已处理或正在处理"})
+    try:
+        _out = _review_pass(str(ap.get("repo_key") or ""),
+                            int(str(ap.get("issue_number") or "0").lstrip("#") or 0),
+                            target=str(ap.get("target") or "processing"),
+                            evidence=str(ap.get("evidence") or ""),
+                            pr_number=int(ap.get("pr_number") or 0))
+    except Exception as e:
+        _ra.finalize(approval_id, status="failed", decided_by=str(user.get("id") or "0"),
+                     reason=f"{type(e).__name__}: {e}")
+        raise
+    _result, _reason = _review_outcome(_out)
+    _st = _read_issue_status(str(ap.get("repo_key") or ""),
+                             str(ap.get("issue_number") or "")) or ""
+    _ra.finalize(approval_id, status="approved", decided_by=str(user.get("id") or "0"),
+                 reason=body.reason or "")
+    _audit_review("issue_review_decided", {"repo_key": ap.get("repo_key"),
+                  "issue_id": ap.get("issue_id"), "issue_number": ap.get("issue_number"),
+                  "user_id": ap.get("requested_by")}, user, {
+        "approval_id": approval_id, "decision": "approved",
+        "target": ap.get("target") or "", "result": _result,
+        "changed": _result != "noop"})
+    return {"ok": True, "issue_id": int(issue_id), "approval_id": approval_id,
+            "status": _st, "changed": _result != "noop", "result": _result,
+            "reason": _reason}
+
+
+@router.post("/{issue_id}/review-approvals/{approval_id}/reject",
+             operation_id="issues_review-approval-reject",
+             summary="Reject a pending review request (user only)",
+             description="User-level rejection executes the real review-reject; expired/decided approvals return 409/410.")
+async def issue_review_approval_reject(issue_id: int, approval_id: str,
+                                       body: _ReviewApprovalRejectBody,
+                                       user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime import review_approvals as _ra
+    ap = _approval_for_issue(issue_id, approval_id)
+    ap = _ra.mark_deciding(approval_id)
+    if not ap:
+        fresh = _ra.get(approval_id)
+        if fresh and fresh.get("status") == "expired":
+            raise HTTPException(status_code=410, detail={"code": 410, "message": "审批已过期，请重新申请"})
+        raise HTTPException(status_code=409, detail={"code": 409, "message": "审批已处理或正在处理"})
+    try:
+        _out = _review_reject(str(ap.get("repo_key") or ""),
+                              int(str(ap.get("issue_number") or "0").lstrip("#") or 0),
+                              target="processing", reason=body.reason or "")
+    except Exception as e:
+        _ra.finalize(approval_id, status="failed", decided_by=str(user.get("id") or "0"),
+                     reason=f"{type(e).__name__}: {e}")
+        raise
+    _result, _reason = _review_outcome(_out)
+    _st = _read_issue_status(str(ap.get("repo_key") or ""),
+                             str(ap.get("issue_number") or "")) or ""
+    _ra.finalize(approval_id, status="rejected", decided_by=str(user.get("id") or "0"),
+                 reason=body.reason or "")
+    _audit_review("issue_review_decided", {"repo_key": ap.get("repo_key"),
+                  "issue_id": ap.get("issue_id"), "issue_number": ap.get("issue_number"),
+                  "user_id": ap.get("requested_by")}, user, {
+        "approval_id": approval_id, "decision": "rejected",
+        "target": "processing", "result": _result, "changed": _result != "noop"})
+    return {"ok": True, "issue_id": int(issue_id), "approval_id": approval_id,
+            "status": _st, "changed": _result != "noop", "result": _result,
+            "reason": _reason}
+
+
+
 @router.post("/{issue_id}/review-pass", operation_id="issues_review-pass",
              summary="Agent decides review passed",
              description="Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。")
@@ -2549,6 +2715,22 @@ async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
             "code": 400,
             "message": "agent 不能直接完成需求（target=done 已禁用）；请调用 review-pass target=processing 让需求进入 pending_review，由人工确认完成",
             "reason": "agent_finalize_forbidden"})
+    # B′：coding 接管不能自己审自己；只创建 pending approval，状态不动。
+    if str(user.get("auth_type") or "") == "takeover" and str(user.get("agent_type") or "") != "qa":
+        if str(it.get("status") or "") != "pending_review":
+            raise HTTPException(status_code=409, detail={
+                "code": 409, "reason": "not_pending_review",
+                "message": f"当前 issue 状态为 {it.get('status')}，只有 pending_review 可申请审核"})
+        ap = _make_review_approval(it, user, target=body.target or "processing",
+                                   evidence=body.evidence or "", pr_number=body.pr_number or 0)
+        _audit_review("issue_review_requested", it, user, {
+            "approval_id": ap.get("id") or "", "target": ap.get("target") or "",
+            "expires_at": ap.get("expires_at") or 0, "via": "review-pass",
+            "reused": bool(ap.get("reused"))})
+        return {"ok": True, "pending_approval": True, "issue_id": it["id"],
+                "approval_id": ap.get("id") or "", "status": "pending",
+                "expires_at": ap.get("expires_at") or 0,
+                "message": "coding 接管不能自审；等待用户批准后才会推进"}
     _out = _review_pass(it["repo_key"], it["issue_number"],
                         target=body.target or "processing", evidence=body.evidence or "",
                         pr_number=body.pr_number or 0)

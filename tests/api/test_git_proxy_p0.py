@@ -122,6 +122,12 @@ def test_upstream_headers_strip_client_credentials():
     assert "host" not in {k.lower() for k in headers}
 
 
+def test_proxy_clone_url_uses_proxy_path():
+    from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url
+    assert proxy_clone_url("gitcode:example-user/demo", "https://grape.example.com/") == \
+        "https://grape.example.com/api/git-proxy/example-user/demo.git"
+
+
 def test_user_from_token_rejects_unknown_prefix(monkeypatch):
     with pytest.raises(Exception) as ei:
         gp._user_from_token("grape_xxx")

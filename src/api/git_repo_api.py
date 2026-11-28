@@ -57,6 +57,26 @@ def _takeover_mutation_allowed(method: str, path: str) -> bool:
     return any(_m == m and pat.search(_p) for m, pat in _TAKEOVER_ALLOWED_MUTATIONS)
 
 
+def _audit_takeover_write(request: Request, user: dict, result: str) -> None:
+    """P0-2 审计：tko_ 的每个 mutating 尝试（放行/拒绝）都留痕，不含 token。"""
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        _sk = str(user.get("session_key") or "")
+        _mgmt_public.log_audit(
+            "git_repo_write",
+            user_id=user.get("id") or 0,
+            operator_id=user.get("id") or 0,
+            detail={"repo_key": user.get("repo_key") or "",
+                    "session_key": _sk,
+                    "task_id": _sk.split(":", 1)[-1],
+                    "method": request.method,
+                    "path": request.url.path,
+                    "result": result,
+                    "request_id": request.headers.get("x-request-id", "")})
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断写路径
+        log.warning("takeover write audit failed: %s", e)
+
+
 def _deny_takeover_mutations(request: Request,
                              user: dict = Depends(get_current_user_or_api_key)) -> None:
     """tko_ 默认拒绝一切治理/管理写动作，只放行 allowlist。
@@ -68,14 +88,16 @@ def _deny_takeover_mutations(request: Request,
     if str(user.get("auth_type") or "") != "takeover":
         return
     if _takeover_mutation_allowed(request.method, request.url.path):
+        _audit_takeover_write(request, user, "allowed")
         return
+    _audit_takeover_write(request, user, "denied")
     log.warning(
         "takeover_governance_denied method=%s path=%s session_key=%s",
         request.method, request.url.path, user.get("session_key") or "")
     raise HTTPException(status_code=403, detail={
         "code": 403,
         "error_code": "takeover_governance_denied",
-        "message": ("接管 token 只能建 PR/建 issue/评论；"
+        "message": ("接管 token 只能建 PR/评论；"
                     "merge、close、patch state、删评论、清 artifacts 需用户级凭据"),
     })
 
