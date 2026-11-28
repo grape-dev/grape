@@ -765,6 +765,15 @@ def test_external_cancel_reclaims_active_session_and_audits(client, monkeypatch)
     assert payload.get("task_id") == TASK
     assert payload.get("target_event_seq") == SEQ
 
+    _audit_row = _get(
+        "SELECT detail FROM audit_logs WHERE event_type='takeover_aborted' "
+        "ORDER BY seq DESC LIMIT 1")
+    assert _audit_row, "外部取消还要落 audit_logs 哈希链"
+    _audit_detail = json.loads(_audit_row[0] or "{}")
+    assert _audit_detail.get("session_id") == sid
+    assert _audit_detail.get("task_id") == TASK
+    assert _audit_detail.get("actor") == "system/task_cancel"
+
     # 幂等：无 active 会话时是正常路径，返回 False 且不重复写审计
     n_audit = _get("SELECT COUNT(*) FROM events WHERE repo_key=? AND "
                    "event_type='admin_action'", (REPO,))[0]

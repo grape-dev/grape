@@ -2848,6 +2848,15 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
                         "target_event_seq": sess_ctx.get("event_seq"),
                     },
                 )
+                # S-3：除事件流外，再落 mgmt audit_logs（哈希链、180 天），便于安全审计按 session/task 检索。
+                from src.domains.mgmt.public import log_audit as _log_audit
+                _log_audit(
+                    "takeover_aborted", user_id=0, operator_id=0,
+                    detail={"repo_key": str(sess_ctx.get("repo_key") or ""),
+                            "session_id": sid, "task_id": str(task_id),
+                            "event_seq": sess_ctx.get("event_seq"),
+                            "reason": str(reason or "task_cancelled")[:200],
+                            "actor": "system/task_cancel"})
             except Exception as e:  # noqa: BLE001 - 审计失败不阻断回收主路径
                 log.warning(f"takeover: external cancel audit failed session={sid}: {e}")
             return True
