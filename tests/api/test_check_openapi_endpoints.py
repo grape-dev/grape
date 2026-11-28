@@ -217,3 +217,41 @@ def test_update_baseline_writes_current_contract(tmp_path, monkeypatch):
         data = json.load(f)
     assert data["info"]["version"] == "2.2.1"
     assert set(data["paths"]) == set(CORE_WORKFLOW_ENDPOINTS)
+
+
+# ---- G6 副本 schema 层完整性（PR #2512 第 4 轮 QA：路径集合没变但 schema 已损坏） ----
+
+
+def _spec(paths, schemas, title="Agentic DevOps API"):
+    return {"openapi": "3.1.0",
+            "info": {"title": title, "version": "2.2.2"},
+            "paths": {p: {"get": {"summary": p}} for p in paths},
+            "components": {"schemas": {k: {"type": "object"} for k in schemas}}}
+
+
+def test_copy_integrity_flags_schema_loss_dangling_ref_and_title(tmp_path):
+    """误提交的损坏副本：schema 缩水 + 悬空 $ref + title 退回 FastAPI 三项都要报。"""
+    rendered = _spec(["/a", "/b"], ["Alpha", "Beta", "Gamma"])
+    damaged = {"openapi": "3.1.0", "info": {"title": "FastAPI", "version": "0.1.0"},
+               "paths": {"/a": {"get": {"summary": "/a"}},
+                         "/b": {"post": {"requestBody": {
+                             "$ref": "#/components/schemas/Missing"}}}},
+               "components": {"schemas": {"Alpha": {"type": "object"}}}}
+    copy = tmp_path / "copy.json"
+    copy.write_text(json.dumps(damaged), encoding="utf-8")
+
+    errors = coe.check_checked_in_copy(rendered["paths"], str(copy), rendered)
+    joined = " | ".join(errors)
+    assert "lost schemas" in joined, joined
+    assert "dangling $ref" in joined and "Missing" in joined, joined
+    assert "title drifted" in joined and "FastAPI" in joined, joined
+
+
+def test_copy_integrity_passes_for_healthy_copy(tmp_path):
+    """正常副本（路径与 schema 都与渲染一致）不报错。"""
+    rendered = _spec(["/a"], ["Alpha"])
+    copy = tmp_path / "copy.json"
+    copy.write_text(json.dumps(rendered), encoding="utf-8")
+    assert coe.check_checked_in_copy(rendered["paths"], str(copy), rendered) == []
+    # 不传 current_spec 时退回旧口径（只比路径集合），保持向后兼容
+    assert coe.check_checked_in_copy(rendered["paths"], str(copy)) == []
