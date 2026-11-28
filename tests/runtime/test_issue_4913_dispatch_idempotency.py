@@ -194,3 +194,40 @@ class TestUtcAndAttachmentManifest4913:
         atts = detail["payload"]["attachments"]
         assert [a["url"] for a in atts] == ["https://x/a.png", "https://x/b.png"]
         assert all(isinstance(a, dict) for a in atts)
+
+
+class TestSkipResponseSemantics4913(A2AGuardTestBase):
+    """Issue #4913 S3：仅重复合并分支透传 dup_of；活跃分支标 dedup_reason=active。"""
+
+    def _skip(self, kind, info):
+        import json
+        from src.domains.runtime.routes.webhook import _a2a_guard_skip_response
+        self._setup()
+        resp = _a2a_guard_skip_response(
+            REPO_KEY, "5", "coding", "default", kind, dict(info))
+        return json.loads(bytes(resp.body).decode())
+
+    def test_active_dispatch_marks_dedup_reason_active_without_dup_of(self):
+        data = self._skip("active_dispatch",
+                          {"seq": 77, "status": "running", "agent": "qa"})
+        assert data["skipped"] == "active_dispatch", data
+        assert data["dedup_reason"] == "active", data
+        assert "dup_of" not in data, data
+        assert "handoff_seq" not in data, data
+
+    def test_downstream_running_marks_dedup_reason_active_without_dup_of(self):
+        data = self._skip("downstream_running",
+                          {"seq": 88, "status": "running", "agent": "qa"})
+        assert data["skipped"] == "downstream_running", data
+        assert data["dedup_reason"] == "active", data
+        assert "dup_of" not in data, data
+        assert "handoff_seq" not in data, data
+
+    def test_duplicate_merge_still_transmits_dup_of(self):
+        data = self._skip("duplicate_key",
+                          {"seq": 99, "status": "running", "agent": "qa",
+                           "dedup_reason": "fingerprint",
+                           "fingerprint": "fp:abc"})
+        assert data["dup_of"] == 99, data
+        assert data["handoff_seq"] == 99, data
+        assert data["dedup_reason"] == "fingerprint", data

@@ -651,13 +651,6 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
     _wkey = _guard_window_key(issue_number, scene_id, agent_name)
     _extra = {"queued": False, "scene": scene_id, "window_key": _wkey}
     _resp_detail = {"existing_seq": _seq}
-    # Issue #4913：去重命中统一透传 dup_of / handoff_seq / dedup_reason，
-    # 调用方可机器区分「合并重试」与「第二次执行」。
-    _extra.update({
-        "dup_of": int((info or {}).get("dup_of") or _seq or 0),
-        "handoff_seq": int((info or {}).get("handoff_seq") or _seq or 0),
-        "dedup_reason": str((info or {}).get("dedup_reason") or "window"),
-    })
     _status = "ok"
     if kind == "downstream_running":
         _reason = f"downstream_running:{_seq}"
@@ -669,8 +662,11 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         # 必须显式返回「未入队」语义，不能以 status=ok + skipped + queued=false
         # 让调用方误以为已排队。queueable=true 提示唯一恢复路径 queue=true。
         _status = "not_queued"
+        # Issue #4913（S3）：非合并重试分支不透传 dup_of/handoff_seq；
+        # dedup_reason 标 active，区分「已有活跃执行」与「重复合并」。
         _extra.update(
             downstream_event=info, queueable=True, retry_with_queue=True,
+            dedup_reason="active",
             action="retry_with_queue_true",
             message=f"same issue already has a running downstream event "
                     f"('{info.get('agent', '')}' seq={_seq}); this handoff was "
@@ -695,7 +691,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                    f"status={info.get('status', '')}")
         _resp_detail["status"] = info.get("status", "")
         _extra.update(
-            existing_seq=_seq, active_event=info,
+            existing_seq=_seq, active_event=info, dedup_reason="active",
             message="same issue+scene+agent already has an active a2a event "
                     "(existing_seq); dispatch skipped to avoid a duplicate idle run. "
                     + _a2a_force_resend_hint())
@@ -731,6 +727,12 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         # Issue #4913（SPEC-2）：审计 detail 显式写入 dup_of/dedup_reason/fingerprint，
         # 让 event_skipped 可按 dup_of 检索并区分「120s 窗口去重」与「稳定指纹合并」。
         _dedup_reason = str((info or {}).get("dedup_reason") or "window")
+        # Issue #4913（S3）：仅「重复合并重试」分支透传 dup_of/handoff_seq。
+        _extra.update({
+            "dup_of": int((info or {}).get("dup_of") or _seq or 0),
+            "handoff_seq": int((info or {}).get("handoff_seq") or _seq or 0),
+            "dedup_reason": _dedup_reason,
+        })
         _detail = (f"target={agent_name} scene={scene_id} existing_seq={_seq} "
                    f"dup_of={_seq} dedup_reason={_dedup_reason} "
                    f"fingerprint={info.get('fingerprint', '')} "
@@ -3009,7 +3011,6 @@ def a2a_status_endpoint(request: Request,
     else:
         _authorize_a2a(request, repo_key)
 
-    import hashlib as _hashlib
     import json as _json
     from src.kernel.session_manager import db_lock
     # Issue #4811 复审：列清单/排序收敛为单点，避免四份 SELECT 漂移。
