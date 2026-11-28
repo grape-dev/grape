@@ -4,6 +4,7 @@
 空 q 返回空、命中数排序。
 """
 import os
+from src.kernel.id_gen import uuid7_str
 import sys
 import uuid
 
@@ -38,7 +39,7 @@ def setup_module():
 
 def teardown_module():
     with db_lock:
-        db.execute("DELETE FROM plugin WHERE name LIKE 'psearch-%'")
+        db.execute("DELETE FROM grape_t_plugin WHERE name LIKE 'psearch-%'")
         db.commit()
 
 
@@ -46,7 +47,7 @@ def _insert_plugin(name, version="1.0.0", display_name="", description="", autho
     with db_lock:
         c = db.cursor()
         c.execute(
-            "INSERT OR IGNORE INTO plugin (name, version, display_name, description, manifest, "
+            "INSERT OR IGNORE INTO grape_t_plugin (name, version, display_name, description, manifest, "
             "author, object_key, scope, owner_id, created_by, status) "
             "VALUES (?,?,?,?, '{}', ?, ?, 'user', ?, ?, 'active')",
             (name, version, display_name, description, author,

@@ -23,6 +23,19 @@ TEST_REPO = "gitcode:test-org1090/test-repo"
 
 
 @pytest.fixture(autouse=True)
+def _bind_plugins_port():
+    """prompt_builder 经 kernel.ports.plugins 取插件能力（R1 端口化）——测试需绑定端口。
+
+    Aggregate 转发到 src.domains.runtime.engine.plugin_state 的模块属性，
+    monkeypatch.setattr(plugin_state, ...) 与生产同面可见。
+    """
+    from src.kernel.ports import plugins as plugins_port
+    from src.domains.runtime.engine import plugin_state
+    plugins_port.bind(plugin_state, replace=True)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _clean_plugin_state():
     """每个用例前后清理插件契约表 + 清空模块级缓存（防用例间污染）。"""
     from src.domains.runtime.engine import plugin_state
@@ -348,7 +361,7 @@ def _ensure_runtime_contract_schema():
         if "installed_plugins" not in cols:
             c.execute("ALTER TABLE agent_runtimes ADD COLUMN installed_plugins TEXT DEFAULT '[]'")
         c.execute(
-            "CREATE TABLE IF NOT EXISTS plugin ("
+            "CREATE TABLE IF NOT EXISTS grape_t_plugin ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT,"
             " name TEXT NOT NULL,"
             " display_name TEXT DEFAULT '',"
@@ -372,7 +385,7 @@ def _mk_registry_plugin(name, status="installed", display="", desc=""):
     with db_lock:
         c = db.cursor()
         c.execute(
-            "INSERT OR REPLACE INTO plugin (name, display_name, version, description, status)"
+            "INSERT OR REPLACE INTO grape_t_plugin (name, display_name, version, description, status)"
             " VALUES (?,?,?,?,?)",
             (name, display or name, "1.0.0", desc or f"{name} 能力说明", status))
         db.commit()
@@ -401,7 +414,7 @@ def _cleanup_contract_rows():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE name='plug-1090-engine'")
-        c.execute("DELETE FROM plugin WHERE name LIKE 'plug-1090-%'")
+        c.execute("DELETE FROM grape_t_plugin WHERE name LIKE 'plug-1090-%'")
         db.commit()
 
 
@@ -476,7 +489,7 @@ class TestRealContractSourceChain:
         item = next(i for i in items if i["name"] == "plug-1090-broadcast")
         assert item["status"] == "installed"
         assert item["capabilities"] == "注册表能力"
-        assert item["source"] == "plugin_registry"
+        assert item["source"] == "grape_t_plugin_registry"
 
     def test_registry_ignores_uninstalled(self):
         """注册表回退只取 status='installed'，未安装条目不进清单。"""
