@@ -62,12 +62,14 @@ def _wire(monkeypatch, *, host_user_id: str = "owner-1", host_login: str = "owne
             return ""
 
     monkeypatch.setattr(tr, "TokenResolver", _EmptyResolver)
-    monkeypatch.setattr(tr, "create_provider", lambda provider: object())
+    monkeypatch.setattr("src.domains.mgmt.public.create_provider", lambda provider: object(),
+                        raising=False)
 
 
 def _session(repo_key: str = "", agent_type: str = "coding", uid="0", username=""):
     return {"auth_type": "session_token", "id": uid, "username": username,
-            "agent_type": agent_type, "repo_key": repo_key}
+            "agent_type": agent_type, "repo_key": repo_key,
+            "session_key": "task-1"}
 
 
 def test_s1_cross_repo_token_is_rejected(monkeypatch):
@@ -76,7 +78,20 @@ def test_s1_cross_repo_token_is_rejected(monkeypatch):
     with pytest.raises(HTTPException) as ei:
         _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
     assert ei.value.status_code == 403
-    assert "作用域" in str(ei.value.detail)
+    assert "授权范围" in str(ei.value.detail)
+
+
+def test_cross_repo_token_403_has_issue_4996_diagnostics(monkeypatch):
+    _wire(monkeypatch)
+    with pytest.raises(HTTPException) as ei:
+        _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
+    assert ei.value.status_code == 403
+    detail = ei.value.detail
+    assert detail["error_code"] == "CROSS_REPO_NOT_LINKED"
+    assert detail["target_repo_key"] == "gitcode:b/r"
+    assert detail["session_repo_key"] == "gitcode:a/r"
+    assert detail["authorized_scope"] == "repo_bound"
+    assert isinstance(detail["missing"], list)
 
 
 def test_s2_same_repo_passes_scope_gate(monkeypatch):
@@ -151,3 +166,35 @@ def test_s10_chat_pseudo_scope_cannot_take_credentials(monkeypatch):
                                                 uid="42", username="alice"), "gitcode")
     assert ei.value.status_code == 403
     assert "SESSION_NOT_REPO_BOUND" in str(ei.value.detail)
+
+
+def test_issue_implementation_repo_can_take_git_credential(monkeypatch):
+    _wire(monkeypatch)
+    import src.domains.mgmt.routes.repos as repos_mod
+    monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys", lambda user: frozenset())
+    monkeypatch.setattr(repos_mod, "_issue_implementation_repo_key",
+                        lambda user: "gitcode:b/r")
+    tok = _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
+    assert tok == OWNER_PAT
+
+
+def test_scene_linked_repo_can_take_git_credential(monkeypatch):
+    _wire(monkeypatch)
+    import src.domains.mgmt.routes.repos as repos_mod
+    monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys",
+                        lambda user: frozenset({"gitcode:b/r"}))
+    monkeypatch.setattr(repos_mod, "_issue_implementation_repo_key", lambda user: "")
+    tok = _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
+    assert tok == OWNER_PAT
+
+
+def test_issue_implementation_repo_without_credential_returns_424(monkeypatch):
+    _wire(monkeypatch, owner_token="")
+    import src.domains.mgmt.routes.repos as repos_mod
+    monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys", lambda user: frozenset())
+    monkeypatch.setattr(repos_mod, "_issue_implementation_repo_key",
+                        lambda user: "gitcode:b/r")
+    with pytest.raises(HTTPException) as ei:
+        _repo_platform_token("b", "r", _session("gitcode:a/r"), "gitcode")
+    assert ei.value.status_code == 424
+    assert "授权仓库未托管 git 凭据" in ei.value.detail["message"]
