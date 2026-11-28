@@ -515,7 +515,8 @@ _BRANCH_CONTEXT_CN_RE = re.compile(
     r"分支\s*[:：]?\s*(?P<value>[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)")
 # `branch: none` / `branch: not created (push rejected)` 是否定文本，不是分支。
 _NEGATIVE_BRANCH_HEADS = frozenset(
-    {"none", "null", "nil", "na", "n/a", "no", "not", "tbd", "unknown"})
+    {"none", "null", "nil", "na", "n/a", "no", "not", "tbd", "unknown",
+     "rejected", "aborted", "failed", "missing", "absent", "unset", "deleted"})
 _BRANCH_TOKEN_RE = re.compile(
     # 前向边界排除路径/单词中段：`abc/fix/x` 的 `fix` 前是 `/`，不会从那里起匹配。
     r"(?<![\w/.@-])(?:feature|feat|fix|hotfix|release|chore)/"
@@ -525,11 +526,20 @@ _FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
 
 
 def _is_negative_branch(value) -> bool:
-    """`branch:` 后是否是否定/占位值（none/not/n-a…），而非真实分支。"""
+    """`branch:` 后是否是否定/占位值（none/not-created/no_branch…），而非真实分支。
+
+    Issue #4902 复审：否定词可能以 `-`/`_` 连接（`not-created`、`not_created`、
+    `no_branch`），必须先归一为空白再按 token 比对；`rejected`/`aborted`/`failed`
+    等失败占位值同样不是分支交付证据。
+    """
     text = str(value or "").strip().lower()
     if not text:
         return True
-    head = re.split(r"[/\s]", text)[0]
+    tokens = re.split(r"[-_/\s]+", text)
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return True
+    head = tokens[0]
     return text in _NEGATIVE_BRANCH_HEADS or head in _NEGATIVE_BRANCH_HEADS
 
 
@@ -538,11 +548,17 @@ def _has_branch_evidence(text: str) -> bool:
 
     `branch:` 后必须是否定词之外的值；整词分支名排除文件扩展名
     （如 `feature/foo.md`），避免把文档路径/否定结论当分支。
+    若文本出现显式 `branch:` 上下文且其值全部为否定（`branch: none;
+    feature/foo not pushed`），则否定声明优先，不再回退整词 token 兜底。
     """
+    context_negative = False
     for pattern in (_BRANCH_CONTEXT_RE, _BRANCH_CONTEXT_CN_RE):
         for match in pattern.finditer(text):
             if not _is_negative_branch(match.group("value")):
                 return True
+            context_negative = True
+    if context_negative:
+        return False
     for match in _BRANCH_TOKEN_RE.finditer(text):
         if not _FILE_EXT_RE.search(match.group(0)):
             return True
@@ -555,6 +571,9 @@ def _delivery_text_of(value) -> str:
     return _text_of(value)
 
 
+_NON_DELIVERY_SEGMENT_STATUSES = frozenset({"skipped", "cancelled", "canceled"})
+
+
 def _pipeline_has_delivery(pipeline) -> bool:
     """从 coding/sre 段的产物与结论推断是否有 PR/分支/commit 交付证据。
 
@@ -562,11 +581,14 @@ def _pipeline_has_delivery(pipeline) -> bool:
     因此以 agent 结构化产物（artifacts/actions）与结论文本为证据来源。
     证据必须包含可定位的值（PR 编号/链接、commit sha、分支名），
     裸词或与交付无关的 artifacts 不算（避免抑制真实 no_delivery）。
+    skipped/cancelled 段没有实际交付，不参与交付证据（Issue #4902 复审）。
     """
     for seg in (pipeline.get("segments") or []) if isinstance(pipeline, dict) else []:
         if not isinstance(seg, dict):
             continue
         if str(seg.get("agent") or "").lower() not in _DELIVERY_AGENTS:
+            continue
+        if str(seg.get("status") or "").strip().lower() in _NON_DELIVERY_SEGMENT_STATUSES:
             continue
         out = seg.get("output") or {}
         if not isinstance(out, dict):
@@ -582,9 +604,13 @@ def _pipeline_has_delivery(pipeline) -> bool:
 
 
 def _pipeline_has_delivery_stage(pipeline) -> bool:
-    return any(str((seg or {}).get("agent") or "").lower() in _DELIVERY_AGENTS
-               for seg in (pipeline.get("segments") or [])
-               if isinstance(seg, dict))
+    """是否存在实际执行的 coding/sre 交付段（skipped/cancelled 不算）。"""
+    return any(
+        str(seg.get("agent") or "").lower() in _DELIVERY_AGENTS
+        and str(seg.get("status") or "").strip().lower()
+        not in _NON_DELIVERY_SEGMENT_STATUSES
+        for seg in (pipeline.get("segments") or [])
+        if isinstance(seg, dict))
 
 
 def attach_completion_mismatch(pipeline, stage, task_status):

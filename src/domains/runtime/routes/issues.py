@@ -986,6 +986,7 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
     """读 event.json 组装 pipeline 路线图（跨 provider 双查）。"""
     from src.api.event_archive import load_event_json
     from src.domains.runtime.engine.finish_reason import terminal_fields
+    from src.domains.runtime.agents.failure_info import parse_failure_info
     for rk in repo_keys:
         try:
             arch = load_event_json(rk, number)
@@ -994,7 +995,22 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
             segments = []
             for seg in arch.get("pipeline", []):
                 op = seg.get("output", {}) or {}
-                _terms = terminal_fields(status=seg.get("status", ""))
+                # Issue #4902 复审：归档读路径必须与 events 读路径同口径透传
+                # 结论/退出码/失败归因，否则 archived 段把 timeout 降级成 failed。
+                _fi = seg.get("failure_info")
+                if _fi is None:
+                    _fi = op.get("failure_info")
+                if isinstance(_fi, str):
+                    _fi = parse_failure_info(_fi)
+                _exit_code = seg.get("exit_code")
+                if _exit_code is None:
+                    _exit_code = op.get("exit_code")
+                _terms = terminal_fields(
+                    status=seg.get("status", ""),
+                    exit_code=_exit_code,
+                    result=op.get("conclusion", ""),
+                    failure_info=_fi,
+                )
                 segments.append({
                     "seq": seg.get("seq"),
                     "agent": seg.get("agent", ""),

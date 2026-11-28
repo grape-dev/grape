@@ -10,8 +10,6 @@
 import os
 import sys
 
-import pytest
-
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
@@ -100,11 +98,37 @@ class TestDeriveFinishReason:
             status="running",
             failure_info={"finish_reason": "timeout"})
         assert terms["finish_reason"] == "timeout"
+        # 复审建议：显式 finish_reason 已给出终态归因，terminal 必须同步为真。
+        assert terms["terminal"] is True
 
     def test_explicit_finish_reason_wins(self):
         assert fr.derive_finish_reason(
             status="failed", failure_info={"finish_reason": "blocked_permission"}) == \
             "blocked_permission"
+
+    def test_completed_timeout_phase_is_timeout(self):
+        # 复审 Spec-2：completed 不嗅探 result 自由文本，但结构化归因仍须采信。
+        terms = fr.terminal_fields(
+            status="completed", exit_code=0,
+            result="npm install completed",
+            failure_info={"phase": "timeout"})
+        assert terms["finish_reason"] == "timeout"
+        assert terms["terminal"] is True
+        assert fr.counts_as_success(
+            status="completed", exit_code=0,
+            failure_info={"phase": "timeout"}) is False
+
+    def test_completed_permission_phase_is_blocked(self):
+        assert fr.derive_finish_reason(
+            status="completed", exit_code=0,
+            result="npm install completed",
+            failure_info={"phase": "blocked_permission"}) == "blocked_permission"
+
+    def test_completed_stall_phase_is_stalled(self):
+        assert fr.derive_finish_reason(
+            status="completed", exit_code=0,
+            result="npm install completed",
+            failure_info={"phase": "stalled"}) == "stalled"
 
 
 class TestCompletedTextIsNotMisclassified:
@@ -382,13 +406,22 @@ class TestCompletionMismatch:
         # 复审 Spec-3 / Standards-2：branch: none / not created 是否定文本，
         # 不得抑制真实 no_delivery。
         for artifact in ("branch: none", "branch: not created (push rejected)",
-                         "branch: n/a", "branch: 无"):
+                         "branch: n/a", "branch: 无",
+                         "branch: not-created", "branch: not_created",
+                         "branch: no_branch", "branch: rejected",
+                         "branch: aborted", "branch: failed"):
             assert ps._pipeline_has_delivery(
                 _pipeline([_coding_seg(artifacts=[artifact])])) is False, artifact
             p = ps.enrich_pipeline_business_status(
                 _pipeline([_coding_seg(artifacts=[artifact])]),
                 stage="completed", task_status="completed")
             assert "no_delivery" in p["mismatch_reasons"], artifact
+
+    def test_explicit_negative_branch_context_beats_token_fallback(self):
+        # 复审 Spec-3：显式否定 branch 上下文优先于同文本的整词 token 兜底。
+        seg = _coding_seg(
+            artifacts=["branch: none; feature/foo not pushed"])
+        assert ps._pipeline_has_delivery(_pipeline([seg])) is False
 
     def test_file_path_with_extension_is_not_branch_delivery_evidence(self):
         for artifact in ("feature/foo.md", "release/notes.txt"):
@@ -399,6 +432,18 @@ class TestCompletionMismatch:
         p = ps.enrich_pipeline_business_status(
             _pipeline([_coding_seg()]), stage="coding", task_status="cancelled")
         assert p["mismatch"] is False
+
+    def test_skipped_and_cancelled_segments_are_not_delivery(self):
+        # 复审建议：skipped/cancelled 段没有实际交付，不触发 no_delivery。
+        for status in ("skipped", "cancelled"):
+            seg = _coding_seg(status=status)
+            assert ps._pipeline_has_delivery_stage(_pipeline([seg])) is False
+            assert ps._pipeline_has_delivery(
+                _pipeline([_coding_seg(artifacts=["PR #1"], status=status)])) is False
+            p = ps.enrich_pipeline_business_status(
+                _pipeline([seg]), stage="completed", task_status="completed")
+            assert p["mismatch"] is False
+            assert p["mismatch_reasons"] == []
 
     def test_pending_review_suppresses_mismatch(self):
         # Spec：人工闸门 pending_review 是暂停态，抑制 mismatch（无交付也不报）。
@@ -481,3 +526,32 @@ class TestEventSegments:
         seg = _pipeline_from_events("gitcode:test/repo", "1", events)["segments"][0]
         assert seg["finish_reason"] == "stalled"
         assert seg["output"]["stalled"] is True
+
+
+# ── 归档读路径（detail 优先走 archive）────────────────────────
+
+class TestArchiveSegments:
+    def test_archive_timeout_conclusion_derives_timeout(self, monkeypatch):
+        from src.api import event_archive
+        from src.domains.runtime.routes.issues import _pipeline_from_archive
+        arch = {"pipeline": [{
+            "seq": 1, "agent": "coding", "status": "failed",
+            "output": {"conclusion": "timeout 截断"},
+        }]}
+        monkeypatch.setattr(event_archive, "load_event_json", lambda rk, n: arch)
+        seg = _pipeline_from_archive(["gitcode:test/repo"], "1")["segments"][0]
+        assert seg["finish_reason"] == "timeout"
+        assert seg["output"]["finish_reason"] == "timeout"
+
+    def test_archive_failure_info_phase_is_honored(self, monkeypatch):
+        from src.api import event_archive
+        from src.domains.runtime.routes.issues import _pipeline_from_archive
+        arch = {"pipeline": [{
+            "seq": 1, "agent": "coding", "status": "completed",
+            "failure_info": {"phase": "blocked_permission"},
+            "output": {"conclusion": "done"},
+        }]}
+        monkeypatch.setattr(event_archive, "load_event_json", lambda rk, n: arch)
+        seg = _pipeline_from_archive(["gitcode:test/repo"], "1")["segments"][0]
+        assert seg["finish_reason"] == "blocked_permission"
+        assert seg["terminal"] is True

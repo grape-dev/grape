@@ -152,6 +152,23 @@ def _signal_text(failure_info=None, errors=None, result="") -> str:
                                 str(result or "")) if p)
 
 
+def _structured_signal_text(failure_info=None, errors=None) -> str:
+    """只提取结构化归因字段（phase/error_code/reason），排除自由文本。
+
+    completed 任务不得按结果/结论文本嗅探失败语义，但 ``failure_info.phase`` /
+    ``error_code`` 这类确定性归因仍须采信（Spec 判定规则 3/4/5）。
+    """
+    parts = []
+    info = failure_info if isinstance(failure_info, dict) else {}
+    parts.extend(str(info.get(k) or "") for k in ("phase", "error_code"))
+    entries = errors if isinstance(errors, (list, tuple, set)) else [errors]
+    for entry in entries:
+        if isinstance(entry, dict):
+            parts.extend(str(entry.get(k) or "")
+                         for k in ("phase", "error_code", "reason"))
+    return " ".join(p for p in parts if p)
+
+
 def normalize_finish_reason(value) -> str:
     """归一外部传入的 finish_reason；未知值返回空串（交由推导兜底）。"""
     text = str(value or "").strip().lower()
@@ -184,13 +201,23 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
 
     if st == FINISH_CANCELLED or info.get("phase") == "cancelled":
         return FINISH_CANCELLED
-    # 已声明 completed 的任务只由退出码决定成败：正常结论文本里出现
-    # timeout/stall/permission 字样（如 "npm install completed"）不得抹黑成功。
+    # 已声明 completed 的任务不再嗅探 free-text result（正常结论里出现
+    # timeout/stall/permission 字样，如 "npm install completed"，不得抹黑成功）；
+    # 但结构化归因（failure_info.phase/error_code、errors 里的错误码）仍须采信，
+    # 否则 "completed + phase=timeout/blocked_permission" 会被误判成功。
     if st == FINISH_COMPLETED:
         try:
             code = int(exit_code) if exit_code is not None else None
         except (TypeError, ValueError):
             code = None
+        structured = _structured_signal_text(failure_info, errors)
+        if _has_any(structured, _PERMISSION_HINTS):
+            return FINISH_BLOCKED_PERMISSION
+        if info.get("phase") == "timeout" or _has_any(structured, _TIMEOUT_HINTS):
+            return FINISH_TIMEOUT
+        if info.get("phase") in ("stalled", "no_progress") or \
+                _has_any(structured, _STALL_HINTS):
+            return FINISH_STALLED
         # completed 但非零退出 → 不是成功完成。
         if code is not None and code != 0:
             return FINISH_FAILED
@@ -245,8 +272,11 @@ def terminal_fields(*, status="", exit_code=None, errors=None, result="",
     """
     info = failure_info if isinstance(failure_info, dict) else {}
     explicit = normalize_finish_reason(info.get("finish_reason"))
-    terminal = is_terminal_status(status) or is_terminal_status(task_status)
-    if not terminal and not explicit:
+    # 显式 finish_reason 即已给出终态归因，terminal 必须同步为真，
+    # 否则 running/failed 事件会出现 finish_reason=timeout 但 terminal=False 的矛盾。
+    terminal = (is_terminal_status(status) or is_terminal_status(task_status)
+                or bool(explicit))
+    if not terminal:
         return {"finish_reason": "", "terminal": False, "stalled": False}
     reason = derive_finish_reason(
         status=status, exit_code=exit_code, errors=errors, result=result,
