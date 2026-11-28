@@ -78,9 +78,14 @@ def parsed_to_inbound(parsed: dict, raw_event: Optional[dict] = None) -> Inbound
             media_refs.append(MediaRef(type=msg_type, storage_key=key))
 
     # 群消息：只有真 @ 了本机器人（或在策略允许时 @所有人）才算点名。
+    # 例外：卡片按钮回调是用户对机器人自己发出的卡片做的直接交互（其它四渠道同样按
+    # addressed=True 处理），若按「没 @ 就不算点名」判，Router 的群过滤会把整条命令丢掉——
+    # 群里点「帮助」将毫无反应。
     addressed = True
     if chat_type == ChatType.GROUP:
-        if parsed.get("mentioned_bot") is not None:
+        if parsed.get("_action_token") or parsed.get("_card_value"):
+            addressed = True
+        elif parsed.get("mentioned_bot") is not None:
             addressed = bool(parsed.get("mentioned_bot"))
         else:
             addressed = bool(parsed.get("mention_all_stripped", text).strip())

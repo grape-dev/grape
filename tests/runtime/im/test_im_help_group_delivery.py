@@ -349,3 +349,21 @@ def test_bind_reject_card_mentions_identity_when_unknown():
     assert "关联" in body, body
     plain = str(_bind_rejected_card("gitcode:o/r"))
     assert "关联" not in plain, plain
+
+
+def test_card_callback_counts_as_addressed_in_group():
+    """群内卡片回调必须算「已点名」，否则 Router 的群过滤会把整条命令丢掉。"""
+    from src.domains.runtime.im.adapters.feishu.inbound import parsed_to_inbound
+
+    card = {"text": "/help", "chat_id": "oc_grp", "chat_type": "group",
+            "sender_open_id": "ou_nav", "message_id": "evt_card",
+            "_reply_id": "om_card", "_card_value": {"cmd": "/help"},
+            "_action_token": "tok", "mentioned_bot": False, "msg_type": "text"}
+    msg = parsed_to_inbound(card)
+    assert msg.addressed_to_bot is True, "卡片回调是直接交互，不该按闲聊过滤"
+
+    # 反向守卫：群内纯闲聊（未 @、无卡片上下文）仍按未点名处理
+    chat = {"text": "闲聊", "chat_id": "oc_grp", "chat_type": "group",
+            "sender_open_id": "ou_x", "message_id": "evt_chat",
+            "mentioned_bot": False, "msg_type": "text"}
+    assert parsed_to_inbound(chat).addressed_to_bot is False
