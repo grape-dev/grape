@@ -1480,7 +1480,17 @@ class ImEngine:
 
         def _build_channel(cfg_, sender):
             from src.domains.runtime.im.adapters.feishu.channel import FeishuChannel
-            return FeishuChannel(cfg_, sender)
+
+            app_id = str((getattr(cfg_, "raw", {}) or {}).get("app_id", "") or "")
+
+            def _chat_kind(chat_id: str):
+                """chat_id → 是否群：复用该 app 的 FeishuAsync（自带 token 与 10 分钟缓存）。"""
+                pair = self._ctx_cache.get(app_id)
+                if not pair or len(pair) < 2 or pair[1] is None:
+                    return False
+                return pair[1].is_group_chat(pair[0], chat_id)
+
+            return FeishuChannel(cfg_, sender, chat_kind_fetcher=_chat_kind)
 
         return self._channel_factory(cfg, "feishu", FeishuSender, _build_channel)
 

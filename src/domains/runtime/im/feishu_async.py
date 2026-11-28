@@ -1167,6 +1167,31 @@ def _parse_card_action(event_data: dict) -> dict | None:
         "_action_token": str(event.get("token") or "")[:200],
     }
 
+async def _resolve_card_chat_type(ctx, api, parsed: dict) -> dict:
+    """卡片回调事件里没有 chat_type（解析层只能写死 p2p），按会话回查后写回 group。
+
+    飞书的 card.action.trigger 只给 operator / context.open_chat_id，没有群/私聊标志，
+    旧解析两处都填 "p2p"，于是「群里点帮助按钮」被当成私聊。这里在分发前回查一次会话
+    （api.is_group_chat 自带 10 分钟缓存），查不到就保持 p2p —— 与旧行为一致。
+    """
+    if not parsed or not parsed.get("_action_token"):
+        return parsed
+    if str(parsed.get("chat_type") or "") != "p2p":
+        return parsed
+    chat_id = str(parsed.get("chat_id") or "")
+    if not chat_id:
+        return parsed
+    fn = getattr(api, "is_group_chat", None)
+    if not callable(fn):
+        return parsed
+    try:
+        if await fn(ctx, chat_id):
+            parsed["chat_type"] = "group"
+    except Exception as e:  # noqa: BLE001 - 回查失败保持旧口径（按私聊），不影响命令
+        log.warning(f"[{getattr(ctx, 'name', '')}] resolve card chat_type failed: {e}")
+    return parsed
+
+
 def _parse_event(event_data: dict) -> dict | None:
     """从飞书事件 JSON 提取标准化消息 dict"""
     header = event_data.get("header", {})
@@ -1500,6 +1525,9 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                                     log.info(f"[WS] card action parsed: cmd={parsed['text'][:30]}")
                             if not parsed or not parsed.get("text"):
                                 continue
+                        # 卡片回调没有 chat_type：群里点按钮必须按群处理（群里要看到回执）
+                        if parsed.get("_action_token"):
+                            await _resolve_card_chat_type(ctx, api, parsed)
 
                         msg_id = parsed.get("message_id", "")
                         if msg_id:

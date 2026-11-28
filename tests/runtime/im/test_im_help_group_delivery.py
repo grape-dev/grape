@@ -256,3 +256,71 @@ def test_channel_chat_mode_p2p_and_error_are_dm():
         assert asyncio.run(api3.is_group_chat(ctx, "")) is False
     finally:
         _clean()
+
+
+# ---- 分发前补 chat_type（两种引擎各自的入口） ----
+
+
+def test_card_chat_type_resolved_to_group_by_fetcher():
+    """legacy 渠道（feishu_async）分发前：回查是群 → chat_type 改写为 group。"""
+    from src.domains.runtime.im.feishu_async import _resolve_card_chat_type
+
+    class _Api:
+        async def is_group_chat(self, _ctx, _chat):
+            return True
+
+    parsed = {"chat_type": "p2p", "chat_id": "oc_grp", "_action_token": "tok"}
+    asyncio.run(_resolve_card_chat_type(object(), _Api(), parsed))
+    assert parsed["chat_type"] == "group"
+
+
+def test_card_chat_type_lookup_failure_keeps_p2p():
+    """回查失败：保持旧口径 p2p，命令照常执行。"""
+    from src.domains.runtime.im.feishu_async import _resolve_card_chat_type
+
+    class _Api:
+        async def is_group_chat(self, _ctx, _chat):
+            raise RuntimeError("chat api down")
+
+    parsed = {"chat_type": "p2p", "chat_id": "oc_x", "_action_token": "tok"}
+    asyncio.run(_resolve_card_chat_type(object(), _Api(), parsed))
+    assert parsed["chat_type"] == "p2p"
+
+    # 没有卡片上下文（手打消息）根本不回查
+    called = []
+
+    class _Api2:
+        async def is_group_chat(self, _ctx, _chat):
+            called.append(_chat)
+            return True
+
+    plain = {"chat_type": "p2p", "chat_id": "oc_x"}
+    asyncio.run(_resolve_card_chat_type(object(), _Api2(), plain))
+    assert plain["chat_type"] == "p2p" and called == []
+
+
+def test_adapter_card_chat_type_resolution():
+    """新引擎适配器：apply_card_chat_type 支持 sync/async fetcher，失败不抛。"""
+    from src.domains.runtime.im.adapters.feishu.wire import apply_card_chat_type
+
+    async def _async_true(_chat):
+        return True
+
+    parsed = {"chat_type": "p2p", "chat_id": "oc_grp", "_action_token": "tok"}
+    asyncio.run(apply_card_chat_type(parsed, _async_true))
+    assert parsed["chat_type"] == "group"
+
+    sync_parsed = {"chat_type": "p2p", "chat_id": "oc_grp", "_action_token": "tok"}
+    asyncio.run(apply_card_chat_type(sync_parsed, lambda _c: True))
+    assert sync_parsed["chat_type"] == "group"
+
+    dm = {"chat_type": "p2p", "chat_id": "oc_x", "_action_token": "tok"}
+
+    def _boom(_c):
+        raise RuntimeError("boom")
+
+    asyncio.run(apply_card_chat_type(dm, _boom))
+    assert dm["chat_type"] == "p2p"
+    # 无 fetcher（未注入）→ 原样返回，行为与旧版本一致
+    asyncio.run(apply_card_chat_type(dm, None))
+    assert dm["chat_type"] == "p2p"
