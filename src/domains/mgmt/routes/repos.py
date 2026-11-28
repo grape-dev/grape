@@ -1904,6 +1904,15 @@ def _host_error_text(code: str) -> str:
     return _HOST_ERROR_TEXT.get(code or "", _HOST_ERROR_TEXT["host_failed"])
 
 
+def _host_fail_step(detail, default: str = "precheck_permission") -> str:
+    """托管失败的阶段名：优先沿用 detail.step（如 owner_token / token_missing）。
+
+    HTTP 类失败若一律标 precheck_permission，真实卡点（缺令牌、hook 建不起来）就被
+    掩盖成「预检没过」，前端修复入口按 stage 给出的指引也会跑偏。
+    """
+    return str(detail.get("step")) if isinstance(detail, dict) and detail.get("step") else default
+
+
 # Issue #3354: 建仓后自动托管重试退避（秒）——刚建仓 VCS 侧未就绪时消化时序竞态
 _HOST_AFTER_CREATE_RETRY_DELAYS = (5, 15, 45)
 # 仅「仓库不存在或无权访问」属刚建仓时序性错误；权限/限流/参数类快速失败
@@ -2410,7 +2419,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             return _finalize_host_write(
                 repo_key, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result})
         except HTTPException as _he:
-            _gh_mark("partial", "precheck_permission", _host_error_text(_host_http_error_code(getattr(_he, "detail", None))))
+            # 失败阶段沿用 detail.step（如 owner_token / token_missing），避免所有 HTTP 类
+            # 失败都被误标成 precheck_permission，掩盖真实卡点（前端「修复」入口据 stage 引导）。
+            _he_detail = getattr(_he, "detail", None)
+            _gh_mark("partial", _host_fail_step(_he_detail), _host_error_text(_host_http_error_code(_he_detail)))
             raise
         except Exception as e:
             # Issue #455: 502 带上下文（stage/上游状态/retryable），原文仅落日志防泄露
@@ -2462,7 +2474,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _v5_host_precheck(provider, owner, repo_name, _owner_token, user, _fail_record)
     except HTTPException as _he:
         if _dialect == "gitlab_v4":
-            _fail_record("precheck_permission", _host_http_error_code(getattr(_he, "detail", None)), "partial")
+            # 同 GitHub 分支：预检/建 hook 的真实卡点阶段优先，不一律记成 precheck_permission
+            _he_detail = getattr(_he, "detail", None)
+            _fail_record(_host_fail_step(_he_detail), _host_http_error_code(_he_detail), "partial")
         raise
 
     try:
