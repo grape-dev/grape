@@ -219,20 +219,38 @@
           </button>
         </div>
         <div class="dbv-advsec dbv-advsep">
-          <div class="dbv-advsec-t">关联仓库</div>
-          <div class="dbv-advsec-d">
-            配置关联仓库后，一次需求开发可同时操作多个仓库，开发完成后向每个有改动的仓库分别提交 PR
+          <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
+          <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
+          <div class="dbv-lrsearchwrap">
+            <input
+              v-model="linkedRepoSearch"
+              type="search"
+              class="dbv-lrsearch"
+              :aria-label="t('linked_repo_search_placeholder')"
+              :placeholder="t('linked_repo_search_placeholder')"
+            />
+            <button
+              v-if="linkedRepoSearch"
+              class="dbv-branch-search-clear"
+              :aria-label="t('scene_search_clear')"
+              @click="linkedRepoSearch = ''"
+            >
+              ✕
+            </button>
           </div>
           <div class="dbv-cflist">
             <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
               <select v-model="lr.repoKey" class="dbv-lrrepo" @change="loadLinkedBranches(i)">
-                <option value="">选择仓库</option>
+                <option value="">{{ t('linked_repo_select') }}</option>
+                <option v-if="!linkedRepoFilteredOptions.length" disabled value="">
+                  {{ t('linked_repo_no_match') }}
+                </option>
                 <option
-                  v-for="r in linkedRepoOptions"
+                  v-for="r in linkedRepoFilteredOptions"
                   :key="r.repo_key || r.full_name"
                   :value="r.repo_key || r.full_name"
                 >
-                  {{ r.full_name }}
+                  {{ r.is_favorite ? '★ ' : '' }}{{ r.full_name }}
                 </option>
               </select>
               <select v-model="lr.branch" class="dbv-lrbranch">
@@ -244,7 +262,7 @@
               <button class="dbv-cfdel" @click="linkedRepos.splice(i, 1)">×</button>
             </div>
           </div>
-          <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ 添加关联仓库</button>
+          <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ {{ t('linked_repo_add') }}</button>
         </div>
       </div>
     </template>
@@ -603,21 +621,38 @@
             </button>
           </div>
           <div class="dbv-advsec dbv-advsep">
-            <div class="dbv-advsec-t">关联仓库</div>
-            <div class="dbv-advsec-d">
-              配置关联仓库后，一次需求开发可同时操作多个仓库，开发完成后向每个有改动的仓库分别提交
-              PR
+            <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
+            <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
+            <div class="dbv-lrsearchwrap">
+              <input
+                v-model="linkedRepoSearch"
+                type="search"
+                class="dbv-lrsearch"
+                :aria-label="t('linked_repo_search_placeholder')"
+                :placeholder="t('linked_repo_search_placeholder')"
+              />
+              <button
+                v-if="linkedRepoSearch"
+                class="dbv-branch-search-clear"
+                :aria-label="t('scene_search_clear')"
+                @click="linkedRepoSearch = ''"
+              >
+                ✕
+              </button>
             </div>
             <div class="dbv-cflist">
               <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
                 <select v-model="lr.repoKey" class="dbv-lrrepo" @change="loadLinkedBranches(i)">
-                  <option value="">选择仓库</option>
+                  <option value="">{{ t('linked_repo_select') }}</option>
+                  <option v-if="!linkedRepoFilteredOptions.length" disabled value="">
+                    {{ t('linked_repo_no_match') }}
+                  </option>
                   <option
-                    v-for="r in linkedRepoOptions"
+                    v-for="r in linkedRepoFilteredOptions"
                     :key="r.repo_key || r.full_name"
                     :value="r.repo_key || r.full_name"
                   >
-                    {{ r.full_name }}
+                    {{ r.is_favorite ? '★ ' : '' }}{{ r.full_name }}
                   </option>
                 </select>
                 <select v-model="lr.branch" class="dbv-lrbranch">
@@ -629,7 +664,7 @@
                 <button class="dbv-cfdel" @click="linkedRepos.splice(i, 1)">×</button>
               </div>
             </div>
-            <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ 添加关联仓库</button>
+            <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ {{ t('linked_repo_add') }}</button>
           </div>
         </div>
         <!-- 相关流水线 -->
@@ -1650,6 +1685,28 @@ function clearBranchSearch(which) {
 const advFields = ref([])
 const linkedRepos = ref([])
 const linkedRepoOptions = ref([])
+// Issue #4962：关联仓库下拉支持按名称搜索 + 关注优先
+const linkedRepoSearch = ref('')
+const linkedRepoFilteredOptions = computed(() => {
+  const q = linkedRepoSearch.value.toLowerCase().trim()
+  let list = linkedRepoOptions.value.slice()
+  if (q) {
+    list = list.filter(
+      (r) =>
+        (r.full_name || '').toLowerCase().includes(q) || (r.name || '').toLowerCase().includes(q)
+    )
+  }
+  return list.sort((a, b) => {
+    if (!!a.is_favorite !== !!b.is_favorite) return a.is_favorite ? -1 : 1
+    if (a.is_favorite && b.is_favorite) {
+      const fa = a.favorite_at || ''
+      const fb = b.favorite_at || ''
+      if (fa !== fb) return fa < fb ? 1 : -1
+    }
+    if (!!a.is_org_repo !== !!b.is_org_repo) return a.is_org_repo ? -1 : 1
+    return 0
+  })
+})
 // 技能选择弹窗
 const skillPanel = reactive({
   open: false,
@@ -5542,6 +5599,25 @@ onBeforeUnmount(function () {
   font-size: 11px;
 }
 /* 关联仓库 */
+/* Issue #4962：项目名称搜索框 + 关注优先选项 */
+.dbv-lrsearchwrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.dbv-lrsearch {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 32px 8px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  font-size: 12px;
+  outline: none;
+  background: var(--bg);
+  font-family: inherit;
+  color: var(--t);
+}
 .dbv-lrrow {
   display: flex;
   gap: 8px;

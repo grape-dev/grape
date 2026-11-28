@@ -189,6 +189,15 @@
                       {{ r.owner }} · {{ r.role }}</span
                     >
                   </div>
+                  <button
+                    class="project-card-fav"
+                    :class="{ on: r.is_favorite }"
+                    :title="r.is_favorite ? t('repos.card.unfavorite') : t('repos.card.favorite')"
+                    :aria-label="r.is_favorite ? t('repos.card.unfavorite') : t('repos.card.favorite')"
+                    @click.stop="toggleFavorite(r, $event)"
+                  >
+                    {{ r.is_favorite ? '★' : '☆' }}
+                  </button>
                   <span
                     class="project-card-status"
                     :class="repoStatusClass(r)"
@@ -562,6 +571,13 @@ const allRepos = computed(() => {
     })
   }
   return list.sort((a, b) => {
+    // Issue #4962：关注优先；关注组内按关注时间倒序（最近关注在前）
+    if (!!a.is_favorite !== !!b.is_favorite) return a.is_favorite ? -1 : 1
+    if (a.is_favorite && b.is_favorite) {
+      const fa = a.favorite_at || ''
+      const fb = b.favorite_at || ''
+      if (fa !== fb) return fa < fb ? 1 : -1
+    }
     const pa = a.is_hosted ? 2 : a.is_joined ? 1 : 0
     const pb = b.is_hosted ? 2 : b.is_joined ? 1 : 0
     if (pa !== pb) return pb - pa
@@ -766,6 +782,24 @@ function repoIdentity(r) {
   const _p = r.provider || ''
   const _fn = r.full_name || ((r.owner || '') + '/' + (r.name || ''))
   return (_p ? _p + ':' : '') + _fn
+}
+function toggleFavorite(r, event) {
+  if (event) event.stopPropagation()
+  const rk = repoIdentity(r)
+  if (!rk) return
+  const next = !r.is_favorite
+  const url = '/repos/favorite?repo_key=' + encodeURIComponent(rk)
+  const req = next ? G.API.put(url) : G.API.del(url)
+  req
+    .then((d) => {
+      r.is_favorite = !!(d && d.is_favorite)
+      r.favorite_at = (d && d.favorite_at) || ''
+    })
+    .catch((e) => {
+      G.app.showToast(
+        t('repos.card.favorite_failed') + ': ' + ((e && e.message) || e || '')
+      )
+    })
 }
 function selectRepo(r) {
   // 这里必须走 window 全局（app.js 定义）；裸调用会命中自己 → 无限递归，点了没反应
