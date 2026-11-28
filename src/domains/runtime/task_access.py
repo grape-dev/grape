@@ -132,12 +132,20 @@ def _owner_matches(task_user_id: str, task_account: str,
 def ensure_task_access(task_id: str, credential_id: int) -> None:
     """校验调用凭据与目标任务的归属关系；不匹配即 404（fail-closed）。
 
-    单条 join 取 agent_tasks + agent_runtimes（+ 凭据行），在调用方组装任何
+    锁内 2 条点查取 agent_tasks join agent_runtimes（+ 凭据行），在调用方组装任何
     响应数据（尤其 env 密钥）之前完成判定。通过即返回，拒绝抛 HTTPException。
+
+    [架构守护 3.0 · A3 整改] 本校验挂在每次 worker 上报的必经读路径上，不得占用
+    进程级 db_lock（与 #2472 把 get_task/凭据鉴权移出全局锁同口径）：锁外走
+    ``read_cursor_for("runtime")``（线程本地 autocommit 只读连接）；调用方本就
+    持锁时（需看到同线程未提交写）回退 ``cursor_for`` 原路径。
     """
-    from src.kernel import session_manager as _sm
-    with _sm.db_lock:
-        c = _sm.db.cursor()
+    from src.kernel import db_registry as _dbreg
+    if _dbreg.db_lock_held():
+        _ctx = _dbreg.cursor_for("runtime")
+    else:
+        _ctx = _dbreg.read_cursor_for("runtime")
+    with _ctx as c:
         c.execute(
             "SELECT t.user_id, t.account, t.runtime_id, r.credential_id "
             "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "

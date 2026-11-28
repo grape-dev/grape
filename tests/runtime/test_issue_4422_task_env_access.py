@@ -19,11 +19,13 @@
     runtime 任务放行并计 legacy；跨账号仍 404（Spec-3）；
 12. 指标名带 grape_ 前缀（S1）：注册进 insight registry 的收集器可按名读取。
 """
+import contextlib
 import hashlib
 import secrets
 
 import pytest
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from src.kernel.session_manager import db, db_lock
@@ -415,3 +417,90 @@ class TestLegacyRule4ScopeCaliber:
         r = _env(world["client"], "t4422-l3", world["g2"])
         assert r.status_code == 404
         assert r.json() == {"detail": "not found"}
+
+
+class TestA3ReadCursorOffGlobalLock:
+    """[架构守护 3.0 · A3 整改回填] ensure_task_access 不得占用进程级 db_lock。
+
+    13. 锁外调用（worker 上报路径的常态）：必须走 db_registry.read_cursor_for
+        （锁外线程本地只读连接 / 单库拓扑回落同义路径），且全程不获取 db_lock；
+    14. 调用方已持锁（read-your-write 场景）：回退 cursor_for 原路径，不得死锁。
+    """
+
+    def test_uses_read_cursor_when_lock_free(self):
+        from unittest import mock
+
+        import src.kernel.db_registry as dbreg
+        from src.domains.runtime import task_access as ta
+
+        calls = {"read": 0, "cursor": 0, "lock_entered": 0}
+        real_lock = dbreg.db_lock_held
+
+        @contextlib.contextmanager
+        def fake_read(domain):
+            calls["read"] += 1
+            yield _FakeCursor()
+
+        @contextlib.contextmanager
+        def fake_cursor(domain, write=False):
+            calls["cursor"] += 1
+            yield _FakeCursor()
+
+        def fake_held():
+            return False
+
+        class _FakeCursor:
+            def execute(self, sql, params=()):
+                self._last = (sql, params)
+
+            def fetchone(self):
+                return None  # task_not_found → _deny 抛 404，足够走到读分支
+
+        with mock.patch.object(dbreg, "read_cursor_for", fake_read), \
+             mock.patch.object(dbreg, "cursor_for", fake_cursor), \
+             mock.patch.object(dbreg, "db_lock_held", fake_held), \
+             mock.patch.object(ta, "_deny", side_effect=HTTPException(status_code=404)):
+            # 走到 _deny 前的两次读必须发生在 fake read cursor 里
+            with pytest.raises(HTTPException) as ei:
+                ta.ensure_task_access("t4422-nope", 1)
+        assert ei.value.status_code == 404
+        assert calls["read"] == 1, "lock-free path must route through read_cursor_for"
+        assert calls["cursor"] == 0, "lock-free path must not fall back to cursor_for"
+        assert calls["lock_entered"] == 0
+
+    def test_falls_back_to_cursor_for_when_lock_held(self):
+        from unittest import mock
+
+        import src.kernel.db_registry as dbreg
+        from src.domains.runtime import task_access as ta
+
+        calls = {"read": 0, "cursor": 0}
+
+        @contextlib.contextmanager
+        def fake_read(domain):
+            calls["read"] += 1
+            yield _FakeCursor()
+
+        @contextlib.contextmanager
+        def fake_cursor(domain, write=False):
+            calls["cursor"] += 1
+            yield _FakeCursor()
+
+        class _FakeCursor:
+            def execute(self, sql, params=()):
+                pass
+
+            def fetchone(self):
+                return None
+
+        def fake_held():
+            return True
+
+        with mock.patch.object(dbreg, "read_cursor_for", fake_read), \
+             mock.patch.object(dbreg, "cursor_for", fake_cursor), \
+             mock.patch.object(dbreg, "db_lock_held", fake_held), \
+             mock.patch.object(ta, "_deny", side_effect=HTTPException(status_code=404)):
+            with pytest.raises(HTTPException):
+                ta.ensure_task_access("t4422-nope", 1)
+        assert calls["cursor"] == 1, "locked caller must fall back to cursor_for"
+        assert calls["read"] == 0, "locked caller must not use the lock-free read path"
