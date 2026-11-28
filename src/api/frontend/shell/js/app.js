@@ -182,6 +182,12 @@ const app = (() => {
   // 依赖仓库上下文，横幅/守卫跳过它们语义正确）。
 const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'plugins', 'sandbox'];
 
+// Issue #4931：仅这些入口需要「无 currentRepo 时补一个默认仓库」。
+// NO_REPO_VIEWS 是「不依赖仓库即可渲染」的全集（含 #repos 大厅、settings/tasks 等），
+// 直接拿它触发自动选中会越界改变大厅/设置页的初始状态；这里收敛到报告症状入口
+// （#autopilot/#scene-market）以及 nav() 仓库守卫会拦截的仓库维度场景视图。
+const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 'scene-detail-local'];
+
   // ── 浏览器前进/后退支持 ──
   // nav()/goToRepos() 把视图写入 history（#view/param），popstate 回放渲染。
   // _replaying: popstate 回放时禁止再次入栈；_histReady: 首个视图用 replaceState，
@@ -942,11 +948,16 @@ function loadEngineMeta() {
       if (!_hasVcsBinding() && !noRepoViews.includes(view) && _profileLoadedOk) {
         goToRepos();
       } else if (noRepoViews.includes(view) || currentRepo()) {
-        // Issue #4931：以非仓库视图（#autopilot/#scene-market 等）为入口且会话内
+        // Issue #4931：以报告症状入口（#autopilot/#scene-market）为入口且会话内
         // 无 currentRepo 时，先确定默认当前仓库再进入，避免仓库下拉停在占位态、
         // 「项目场景/流水线」首次点击被声明的仓库守卫误报 pick_first 的往返。
-        if (_hasVcsBinding() && noRepoViews.includes(view) && !currentRepo()) {
-          ensureCurrentRepo().then(function () { nav(view, param); });
+        // 仅收敛到 AUTO_DEFAULT_REPO_VIEWS，不再对 #repos 大厅/settings/tasks 等
+        // NO_REPO_VIEWS 全集触发一次 /repos/managed 往返并改写其初始状态。
+        // ensureCurrentRepo 内部已吞掉拉取失败；此处仍兜底 catch，避免 _applyDefaultRepo
+        // 抛错（如 sessionStorage 不可用）时 nav 永不执行、页面卡在 loading 占位。
+        if (_hasVcsBinding() && AUTO_DEFAULT_REPO_VIEWS.indexOf(view) >= 0 && !currentRepo()) {
+          ensureCurrentRepo().then(function () { nav(view, param); })
+            .catch(function () { nav(view, param); });
         } else {
           nav(view, param);
         }
@@ -1924,9 +1935,10 @@ function loadEngineMeta() {
     // Issue #82: 仅在完全无选中仓库时才默认选第一个；
     // current 存在但不在缓存列表中时保留用户选择不覆写（避免刷新后跳变为列表首位）
     if (!current) {
-      // Issue #4931：统一走 ensureCurrentRepo()/_applyDefaultRepo()（组织归属一并落快照，
-      // 顶栏/仓库下拉知道仓库属于哪个组织）。
-      if (!_applyDefaultRepo(managedRepos[0])) sessionStorage.removeItem('currentRepo');
+      // Issue #4931：与 ensureCurrentRepo() 共用同一排序/选择器（按 full_name 升序：
+      // 与 /repos/managed 后端 ORDER BY m.full_name 对齐），避免 #autopilot 入口
+      // 走托管列表、无 hash 入口走成员列表时因排序口径不同选中不同首个仓库。
+      if (!_applyDefaultRepo(_pickDefaultRepo(managedRepos))) sessionStorage.removeItem('currentRepo');
     }
     // Issue #278: 刷新后保持当前 URL 路由——若 hash 已指向有效子页面则导航到该页，
     // 仅当无有效 hash 时才回退默认 Dashboard，避免刷新被无条件重定向到 dash。
@@ -1971,28 +1983,50 @@ function loadEngineMeta() {
     };
   }
 
+  // Issue #4931（QA Spec-1）：统一默认仓库排序口径。后端 /repos/managed 按
+  // full_name 升序；/repos/member 按 repo_key 升序。两条入口都先按 full_name
+  // 规范排序再取首个，跨平台前缀（gitcode:/gitee:）场景也不会选到不同仓库。
+  function _pickDefaultRepo(list) {
+    if (!Array.isArray(list) || !list.length) return null;
+    var _keys = list.map(function(r) {
+      return stripRepoPrefix(String((r && (r.full_name || r.fullName)) || ''));
+    });
+    var _order = list.map(function(_, i) { return i; });
+    _order.sort(function(a, b) {
+      var ka = _keys[a], kb = _keys[b];
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    for (var i = 0; i < _order.length; i++) {
+      var candidate = list[_order[i]];
+      if (_defaultRepoState(candidate)) return candidate;
+    }
+    return null;
+  }
+
   function _applyDefaultRepo(r) {
     var state = _defaultRepoState(r);
     if (!state) return null;
-    sessionStorage.setItem('currentRepo', JSON.stringify(state));
-    var sel = $('repoSelect');
-    if (sel) sel.value = state.fullName;
-    _updateTbOrgName();
-    return state;
+    // Issue #4931（QA Standards-1）：复用唯一上下文入口 _applyRepoState，
+    // 统一补齐 _syncAppPath / current_org_id 回落 / _updateRepoOrgBadge /
+    // 下拉选中 / 顶栏文案，避免默认仓库写入路径与 setRepoContext 分叉漂移。
+    return _applyRepoState(state, { keepOrgContext: true });
   }
 
-  // repos 可选：传入已过滤的托管仓库列表（renderReposFromData 复用）；
+  // repos 可选：传入已过滤的托管仓库候选列表（renderReposFromData 复用）；
   // 缺省时按当前组织拉 /repos/managed，失败不设默认值、保留原引导路径。
   function ensureCurrentRepo(repos) {
     var cur = currentRepo();
     if (cur && cur.fullName) return Promise.resolve(cur);
     if (Array.isArray(repos)) {
-      return Promise.resolve(repos.length ? _applyDefaultRepo(repos[0]) : null);
+      return Promise.resolve(_applyDefaultRepo(_pickDefaultRepo(repos)));
     }
     return API.get('/repos/managed').then(function(d) {
       var list = (d && d.repos) || [];
-      return list.length ? _applyDefaultRepo(list[0]) : null;
-    }).catch(function() { return null; });
+      return _applyDefaultRepo(_pickDefaultRepo(list));
+    }).catch(function(e) {
+      console.warn('[ensureCurrentRepo] /repos/managed failed:', e);
+      return null;
+    });
   }
 
   function initSidebarRepos() {
@@ -4893,7 +4927,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
+  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

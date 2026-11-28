@@ -7,9 +7,13 @@
  *
  * 修复约束：
  *   1. ensureCurrentRepo() 是「无 currentRepo 时选中首个托管仓库」的唯一实现；
- *   2. _restoreNavAfterLogin() 命中非仓库视图且无 currentRepo 时，先 ensure 再 nav；
+ *   2. _restoreNavAfterLogin() 命中报告症状入口且无 currentRepo 时，先 ensure 再 nav；
  *   3. 无托管仓库/接口失败时保持占位与原引导，不伪造默认仓库；
- *   4. 已有 currentRepo 不被覆写（Issue #82 语义）。
+ *   4. 已有 currentRepo 不被覆写（Issue #82 语义）；
+ *   5. QA Spec-1：两条入口统一按 full_name 排序选首个，避免数据源/排序不同选到不同仓；
+ *   6. QA Standards-1：默认仓库写入复用唯一上下文入口 _applyRepoState，不再分叉；
+ *   7. QA Spec-3：自动选中收敛到症状入口，不改变 #repos 大厅/settings/tasks 初始状态；
+ *   8. QA Standards-3：端到端覆盖 _restoreNavAfterLogin 的 ensure→nav 与下拉实际选中。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -23,7 +27,7 @@ const APP = fs.readFileSync(
 function makeDom() {
   const store = {};
   const elements = {};
-  const ids = ['repoSelect', 'tbOrgName', 'pageContent', 'mainView', 'sidebar', 'tb', 'pageTitle'];
+  const ids = ['repoSelect', 'tbOrgName', 'pageContent', 'mainView', 'sidebar', 'tb', 'pageTitle', 'repoTitle'];
   for (const id of ids) {
     elements[id] = {
       _id: id,
@@ -39,6 +43,7 @@ function makeDom() {
       textContent: '',
       value: '',
       options: [],
+      children: [],
       querySelector: () => null,
       querySelectorAll: () => [],
       addEventListener: () => {},
@@ -97,6 +102,9 @@ function loadApp(dom, localStorage, opts, sessionStore) {
     addEventListener: () => {},
     dispatchEvent: () => true,
     CustomEvent: function () {},
+    __repoPlatformLinks: opts.links === undefined
+      ? { source: 'table', has_any: true }
+      : opts.links,
   };
   const API = {
     get(p) {
@@ -142,6 +150,8 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
 async function main() {
   console.log('Issue #4931: 非仓库视图入口默认当前仓库 — 回归测试\n');
 
@@ -151,20 +161,47 @@ async function main() {
     const renderIdx = APP.indexOf('function renderReposFromData(repos)');
     assert.ok(renderIdx > 0, '应存在 renderReposFromData');
     const body = APP.slice(renderIdx, renderIdx + 5000);
-    assert.ok(/_applyDefaultRepo\(managedRepos\[0\]\)/.test(body),
-      'renderReposFromData 应复用统一实现，而不是保留第二份 sessionStorage 写入');
+    assert.ok(/_applyDefaultRepo\(_pickDefaultRepo\(managedRepos\)\)/.test(body),
+      'renderReposFromData 应复用统一排序选择器，而不是保留第二份 sessionStorage 写入');
   });
 
-  check('_restoreNavAfterLogin 非仓库视图入口先 ensureCurrentRepo 再 nav', function () {
+  check('_restoreNavAfterLogin 症状入口先 ensureCurrentRepo 再 nav，且带失败兜底', function () {
     const start = APP.indexOf('function _restoreNavAfterLogin()');
     assert.ok(start > 0, '应存在 _restoreNavAfterLogin');
     const body = APP.slice(start, start + 5000);
-    const guard = body.indexOf("noRepoViews.includes(view) && !currentRepo()");
-    assert.ok(guard > 0, '非仓库视图且无 currentRepo 应有 ensure 分支');
+    const guard = body.indexOf('AUTO_DEFAULT_REPO_VIEWS.indexOf(view) >= 0 && !currentRepo()');
+    assert.ok(guard > 0, '症状入口且无 currentRepo 应有 ensure 分支');
     const ensure = body.indexOf('ensureCurrentRepo()', guard);
     assert.ok(ensure > guard, '分支内应调用 ensureCurrentRepo()');
     const nav = body.indexOf('nav(view, param)', ensure);
     assert.ok(nav > ensure, 'ensureCurrentRepo 必须先于 nav(view, param)');
+    const catchIdx = body.indexOf('.catch(function () { nav(view, param); });', nav);
+    assert.ok(catchIdx > nav, 'ensure 失败时仍应 nav，避免卡在 loading 占位');
+  });
+
+  check('自动选中收敛到症状入口，不覆盖 #repos 大厅/settings/tasks（Spec-3）', function () {
+    const m = APP.match(/const AUTO_DEFAULT_REPO_VIEWS = \[([^\]]*)\]/);
+    assert.ok(m, '应存在 AUTO_DEFAULT_REPO_VIEWS 收敛常量');
+    const views = m[1].split(',').map((s) => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+    assert.ok(views.indexOf('autopilot') >= 0, '应覆盖报告入口 #autopilot');
+    assert.ok(views.indexOf('scene-market') >= 0, '应覆盖报告入口 #scene-market');
+    ['repos', 'settings', 'tasks', 'runtimes', 'account'].forEach(function (v) {
+      assert.strictEqual(views.indexOf(v), -1, '不应把 ' + v + ' 纳入自动选中');
+    });
+  });
+
+  check('_applyDefaultRepo 复用唯一上下文入口 _applyRepoState（Standards-1）', function () {
+    const i = APP.indexOf('function _applyDefaultRepo(');
+    assert.ok(i > 0, '应存在 _applyDefaultRepo');
+    const body = APP.slice(i, i + 600);
+    assert.ok(/_applyRepoState\(/.test(body), '默认仓库写入应复用 _applyRepoState');
+    assert.ok(!/sessionStorage\.setItem\('currentRepo'/.test(body), '不应再维护第二份 currentRepo 写入');
+  });
+
+  check('ensureCurrentRepo 失败时 console.warn（Standards-2）', function () {
+    const i = APP.indexOf('function ensureCurrentRepo(');
+    const body = APP.slice(i, i + 800);
+    assert.ok(/console\.warn\('\[ensureCurrentRepo\]/.test(body), '拉取失败应留下日志线索');
   });
 
   // ── 行为级：ensureCurrentRepo ──
@@ -187,6 +224,22 @@ async function main() {
     assert.strictEqual(saved.orgId, 'org-1');
     assert.strictEqual(saved.isOrgRepo, true, '组织仓库标识应落快照');
     check('无 currentRepo + 有托管仓库 → 选中首个并写 sessionStorage', function () {});
+  }
+
+  {
+    const { dom, localStorage } = makeDom();
+    const ss = makeSessionStore();
+    // 后端 /repos/managed 按 full_name 排序；此处故意乱序验证选择器自身排序口径。
+    const { app } = loadApp(dom, localStorage, {
+      managed: { repos: [
+        { full_name: 'z/bbb', repo_key: 'gitee:z/bbb' },
+        { full_name: 'a/aaa', repo_key: 'gitcode:a/aaa' },
+        { full_name: 'm/mmm', repo_key: 'github:m/mmm' },
+      ] },
+    }, ss);
+    const cur = await app.ensureCurrentRepo();
+    assert.strictEqual(cur.fullName, 'a/aaa', '跨平台前缀应按 full_name 升序取首个（Spec-1）');
+    check('默认仓库选择不依赖数据源原始顺序（Spec-1 full_name 排序）', function () {});
   }
 
   {
@@ -226,10 +279,45 @@ async function main() {
     const { dom, localStorage } = makeDom();
     const ss = makeSessionStore();
     const { app, calls } = loadApp(dom, localStorage, {}, ss);
-    const cur = await app.ensureCurrentRepo([{ full_name: 'o/r', owner: 'o', name: 'r' }]);
-    assert.strictEqual(cur.fullName, 'o/r');
+    const cur = await app.ensureCurrentRepo([
+      { full_name: 'o/z', owner: 'o', name: 'z' },
+      { full_name: 'o/a', owner: 'o', name: 'a' },
+    ]);
+    assert.strictEqual(cur.fullName, 'o/a', '传入列表也应统一排序取首个');
     assert.strictEqual(calls.indexOf('/repos/managed'), -1, '传入列表时不应重复请求');
     check('传入托管列表 → 直接复用（renderReposFromData 路径）', function () {});
+  }
+
+  // ── 端到端：_restoreNavAfterLogin → ensure → nav（Standards-3）──
+  {
+    const { dom, elements, localStorage } = makeDom();
+    const ss = makeSessionStore();
+    const { app, window } = loadApp(dom, localStorage, {
+      hash: '#autopilot',
+      managed: { repos: [{ full_name: 'acme/alpha', repo_key: 'gitcode:acme/alpha', org_id: 'org-1' }] },
+    }, ss);
+    app._restoreNavAfterLogin();
+    await tick(); await tick();
+    const saved = JSON.parse(ss.getItem('currentRepo') || 'null');
+    assert.ok(saved && saved.fullName === 'acme/alpha', '#autopilot 入口应自动确定默认仓库');
+    assert.strictEqual(elements.repoSelect.value, 'acme/alpha', '仓库下拉应实际选中默认仓库');
+    assert.strictEqual(window._currentView, 'autopilot', 'ensure 后应继续 nav 到入口视图而非卡在 loading');
+    check('#autopilot 入口：ensure → nav 且下拉实际选中（端到端）', function () {});
+  }
+
+  {
+    const { dom, elements, localStorage } = makeDom();
+    const ss = makeSessionStore();
+    const { app, window } = loadApp(dom, localStorage, {
+      hash: '#repos',
+      managed: { repos: [{ full_name: 'acme/alpha', repo_key: 'gitcode:acme/alpha' }] },
+    }, ss);
+    app._restoreNavAfterLogin();
+    await tick(); await tick();
+    assert.strictEqual(ss.getItem('currentRepo'), null, '#repos 大厅不应被自动写入默认仓库（Spec-3）');
+    assert.notStrictEqual(elements.repoSelect.value, 'acme/alpha', '#repos 大厅下拉不应被自动选中');
+    assert.strictEqual(window._currentView, 'repos', '#repos 大厅应正常进入');
+    check('#repos 大厅入口：跳过自动选中，保持原初始状态（Spec-3 端到端）', function () {});
   }
 
   console.log('\n#4931 全部通过 (' + passed + ')');
