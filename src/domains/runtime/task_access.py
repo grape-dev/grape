@@ -10,17 +10,25 @@
 1) 任务不存在 → 404（与任务不存在同形，不泄露存在性）；
 2) agent_runtimes.credential_id == 调用凭据 id → 放行（runtime 锚）；
 3) 凭据 scope=user 且任务 owner 与凭据 owner 同账号 → 放行（同账号多设备）；
-4) agent_runtimes.credential_id 为空（历史数据）→ owner 退化校验：
-   同账号放行并计 legacy_runtime（供回填清点），否则拒绝；
+4) agent_runtimes.credential_id 为空（历史数据：本机直连引擎 credential_id=0
+   或历史空值行）→ owner 退化校验（不限 scope）：同账号放行并计 legacy_runtime
+   （供回填清点），否则拒绝；[PR #2326 审查修复 · Spec-3] 规则 4 不按 scope 收窄，
+   legacy 行唯一剩余归属锚是 owner；register upsert 键为 (credential_id, name)，
+   legacy 行不会回填自愈，收窄即对其任务全线 404；
 5) 其余 → 404，reason=cross_account|cross_runtime。
 
 拒绝响应固定 404 {"detail":"not found"}，不含 env/owner/credential 任何键；
 拒绝时 warning 日志（task_id/credential_id/reason，不打印凭据值）+
-runtime_task_access_denied_total{reason} 计数。
+grape_runtime_task_access_denied_total{reason} 计数。
+
+[PR #2326 审查修复 · S1] 指标名补 `grape_` 前缀（全仓 Counter 命名规范：
+insight/observability 的 grape_*_total），旧裸名仅在未发布分支上存在过、
+无线上消费方，直接更名无迁移负担。
 """
 from __future__ import annotations
 
 import threading
+from typing import NoReturn
 
 from fastapi import HTTPException
 
@@ -29,8 +37,8 @@ from src.kernel.config import log
 # 拒绝 reason 枚举（控制标签基数）
 DENY_REASONS = ("cross_account", "cross_runtime", "task_not_found", "credential_not_found")
 
-DENIED_METRIC = "runtime_task_access_denied_total"
-LEGACY_METRIC = "runtime_task_access_legacy_runtime_total"
+DENIED_METRIC = "grape_runtime_task_access_denied_total"
+LEGACY_METRIC = "grape_runtime_task_access_legacy_runtime_total"
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
@@ -65,22 +73,28 @@ def _install(registry) -> bool:
         return True
 
 
-def _counters() -> list[dict]:
-    """惰性安装：首次调用时注册进 insight 域 registry（prometheus 缺席时为 no-op）。"""
+def _ensure_install() -> None:
+    """惰性安装：首次调用时注册进 insight 域 registry（prometheus 缺席时为 no-op）。
+
+    [PR #2326 审查修复 · S6] 不再返回安装列表（全仓无消费方），调用方只关心
+    “已安装”这一副作用。
+    """
     if not _INSTALLS:
         try:
             from src.domains.insight.observability import registry as _obs_registry
             _install(_obs_registry)
         except Exception:
             pass
-    return _INSTALLS
 
 
 def _inc_denied(reason: str) -> None:
-    r = reason if reason in DENY_REASONS else "cross_runtime"
+    # [PR #2326 审查修复 · S5] 未知 reason 不静默改记 cross_runtime（fail-loud）：
+    # reason 只由本模块内部产生，出现枚举外值即为代码缺陷，让它在测试期暴露。
+    if reason not in DENY_REASONS:
+        raise ValueError(f"unknown task access deny reason: {reason!r}")
     with _LOCK:
         for inst in _INSTALLS:
-            inst["denied"].labels(reason=r).inc()
+            inst["denied"].labels(reason=reason).inc()
 
 
 def _inc_legacy() -> None:
@@ -89,8 +103,8 @@ def _inc_legacy() -> None:
             inst["legacy"].inc()
 
 
-def _deny(task_id: str, credential_id: int, reason: str) -> None:
-    _counters()
+def _deny(task_id: str, credential_id: int, reason: str) -> NoReturn:
+    _ensure_install()
     _inc_denied(reason)
     log.warning(f"runtime task access denied: task={task_id} "
                 f"credential_id={credential_id} reason={reason}")
@@ -121,9 +135,9 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
     单条 join 取 agent_tasks + agent_runtimes（+ 凭据行），在调用方组装任何
     响应数据（尤其 env 密钥）之前完成判定。通过即返回，拒绝抛 HTTPException。
     """
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = db.cursor()
+    from src.kernel import session_manager as _sm
+    with _sm.db_lock:
+        c = _sm.db.cursor()
         c.execute(
             "SELECT t.user_id, t.account, t.runtime_id, r.credential_id "
             "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
@@ -138,13 +152,19 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
             crow = c.fetchone()
     if not trow:
         _deny(task_id, credential_id, "task_not_found")
-    assert trow is not None
     if crow is None:
         # _require_credential 已保证 active 凭据；此分支为竞态/异常兜底，fail-closed
         _deny(task_id, credential_id, "credential_not_found")
     scope = (crow[0] or "").strip().lower() or "global"
-    same_owner = (scope == "user"
-                  and _owner_matches(trow[0] or "", trow[1] or "", crow[2] or "", crow[1] or ""))
+    # owner 对齐判定（与 scope 解耦计算，两条规则按需取用）：
+    # - 规则 4（legacy runtime owner 退化）：所有 scope 都可作归属锚；
+    # - 规则 3（同账号多设备）：Spec 明确仅 scope=user 才走 owner 锚。
+    # [PR #2326 审查修复 · Spec-3] 此前 same_owner 被收窄为 scope==user 才计算，
+    # 导致 global/repo scope 的 legacy 行无法走 owner 退化（按 cross_runtime 整体拒绝，
+    # 且 register upsert 键为 (credential_id,name)、legacy 行不会回填自愈）。
+    # 凭据 owner_name 由服务端派生自创建者登录名（create 不可选），不可伪造。
+    owner_match = _owner_matches(trow[0] or "", trow[1] or "", crow[2] or "", crow[1] or "")
+    same_owner = (scope == "user" and owner_match)
     runtime_cred_id = 0
     if trow[3] is not None:
         try:
@@ -154,13 +174,14 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
     # 2) runtime 锚：任务引擎绑定凭据 == 调用凭据
     if runtime_cred_id and runtime_cred_id == int(credential_id):
         return
-    # 4) 历史 runtime 无 credential_id → owner 退化（同账号放行并计数，供回填）
+    # 4) 历史 runtime 无 credential_id（本机直连引擎 credential_id=0 / 历史空值行）
+    #    → owner 退化（同账号放行并计数，供回填；跨账号拒绝）。Spec 规则 4 不限定 scope。
     if not runtime_cred_id:
-        if same_owner:
-            _counters()
+        if owner_match:
+            _ensure_install()
             _inc_legacy()
             return
-        _deny(task_id, credential_id, "cross_account" if scope == "user" else "cross_runtime")
+        _deny(task_id, credential_id, "cross_account")
     # 3) 同账号多设备（scope=user）：本账号任一凭据可读本账号任务
     if same_owner:
         return

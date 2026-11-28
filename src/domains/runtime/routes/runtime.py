@@ -2700,7 +2700,13 @@ def _validate_task_engine_uid(task_id: str, engine_uid: str) -> None:
 @router.post("/tasks/{task_id}/complete-v2")
 def runtime_task_complete_v2(task_id: str, body: CompleteBodyV2,
                              credential_id: int = Depends(_require_credential)):
-    """Issue #1011 v2 完成（幂等）：按 uid 校验任务归属后委托 v1 逻辑。"""
+    """Issue #1011 v2 完成（幂等）：按 uid 校验任务归属后委托 v1 逻辑。
+
+    [PR #2326 审查修复 · Spec-1] 先 ensure_task_access 再 _validate_task_engine_uid：
+    uid 校验的 403 TASK_ENGINE_UID_MISMATCH 会泄露任务存在性与真实 engine_uid，
+    归属校验（404 与任务不存在同形）必须先行，消除同形性破口。
+    """
+    ensure_task_access(task_id, credential_id)
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = CompleteBody(result_text=body.result_text, exit_code=body.exit_code,
                            session_id=body.session_id, work_dir=body.work_dir,
@@ -2711,7 +2717,12 @@ def runtime_task_complete_v2(task_id: str, body: CompleteBodyV2,
 @router.post("/tasks/{task_id}/fail-v2")
 def runtime_task_fail_v2(task_id: str, body: FailBodyV2,
                          credential_id: int = Depends(_require_credential)):
-    """Issue #1011 v2 失败：按 uid 校验任务归属后委托 v1 逻辑。"""
+    """Issue #1011 v2 失败：按 uid 校验任务归属后委托 v1 逻辑。
+
+    [PR #2326 审查修复 · Spec-1] 先 ensure_task_access 再 _validate_task_engine_uid
+    （同 complete-v2：404 同形先行，403 uid 泄露面后置）。
+    """
+    ensure_task_access(task_id, credential_id)
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = FailBody(error=body.error, failure_reason=body.failure_reason,
                        exit_code=body.exit_code, run_token=body.run_token)
@@ -2721,7 +2732,12 @@ def runtime_task_fail_v2(task_id: str, body: FailBodyV2,
 @router.post("/tasks/{task_id}/progress-v2")
 def runtime_task_progress_v2(task_id: str, body: ProgressBodyV2,
                              credential_id: int = Depends(_require_credential)):
-    """Issue #1011 v2 进度：按 uid 校验任务归属后委托 v1 逻辑。"""
+    """Issue #1011 v2 进度：按 uid 校验任务归属后委托 v1 逻辑。
+
+    [PR #2326 审查修复 · Spec-1] 先 ensure_task_access 再 _validate_task_engine_uid
+    （同 complete-v2：404 同形先行，403 uid 泄露面后置）。
+    """
+    ensure_task_access(task_id, credential_id)
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = ProgressBody(summary=body.summary, step=body.step, total=body.total)
     return runtime_task_progress(task_id, v1_body, credential_id)
