@@ -4329,10 +4329,19 @@ def invalidate_user_repos(user_id: "str | int"):
         _mg_db.commit()
 
 
-def clear_user_repos(user_id: int):
-    """清除用户仓库缓存"""
+def clear_user_repos(user_id: "str | int"):
+    """清除用户仓库缓存（物理删除；仅账号注销等收尾路径使用，日常改 invalidate_user_repos）。
+
+    写路径与同表其它原语一致走 `_mg_db.cursor()` + `_mg_db.commit()`：
+    - 三库拓扑（route_of("mgmt")=="domain"）下 main `db` 连的是本进程库，对 mgmt 表执行
+      DELETE 会「no such table」（或删错库），物理清除静默失效、行残留；
+    - 单库/本域路由下 `_mg_db.cursor()` 委托进程主库（sqlite deferred 事务），
+      域连接自 autocommit 但主库不是 —— 两种情况都要在 execute 后显式 commit，
+      否则清除留在未提交事务里，只能靠后续同连接的 commit 偶然兜底。
+    """
     with db_lock:
-        db.execute("DELETE FROM user_repos WHERE user_id=?", (user_id,))
+        c = _mg_db.cursor()
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (user_id,))
         _mg_db.commit()
 
 def has_user_repos(user_id: int) -> bool:

@@ -177,7 +177,7 @@
               <div class="project-list">
                 <div
                   v-for="r in pageRepos"
-                  :key="r.full_name"
+                  :key="repoIdentity(r)"
                   class="project-card"
                   @click="openRepoUrl(r)"
                 >
@@ -199,10 +199,10 @@
                     <button
                       v-if="r.is_hosted && r.webhook_state === 'stale'"
                       class="project-card-btn project-card-btn-warn"
-                      :disabled="repairingRepo === r.full_name"
+                      :disabled="repairingRepo === repoIdentity(r)"
                       @click.stop="repairHostFor(r, $event)"
                     >
-                      {{ repairingRepo === r.full_name ? t('repos.card.repair_host_running') : t('repos.card.repair_host') }}
+                      {{ repairingRepo === repoIdentity(r) ? t('repos.card.repair_host_running') : t('repos.card.repair_host') }}
                     </button>
                     <button
                       v-if="r.is_hosted"
@@ -615,7 +615,9 @@ function switchTab(tab) {
           } catch (e) {
             saved = null
           }
-          const matched = saved && hosted.find((r) => r.full_name === saved.fullName)
+          const _savedRk = (saved && saved.repoKey) || ''
+          const matched = saved && (hosted.find((r) => _savedRk && r.repo_key === _savedRk) ||
+            hosted.find((r) => r.full_name === saved.fullName))
           const target = matched || hosted[0]
           selectRepo(target.full_name, target.owner, target.name, target.repo_key)
         } else {
@@ -756,6 +758,15 @@ function refresh() {
 }
 
 // ── repo actions ──
+// 同名仓跨平台隔离：卡片 key / 按钮 loading 指纹必须带平台。
+// 两个同名卡片共用同一个 key（full_name）时 Vue 复用错节点，点 A 卡片会进 B 仓。
+function repoIdentity(r) {
+  if (!r) return ''
+  if (r.repo_key) return r.repo_key
+  const _p = r.provider || ''
+  const _fn = r.full_name || ((r.owner || '') + '/' + (r.name || ''))
+  return (_p ? _p + ':' : '') + _fn
+}
 function selectRepo(r) {
   // 这里必须走 window 全局（app.js 定义）；裸调用会命中自己 → 无限递归，点了没反应
   G.selectRepo(r.full_name, r.owner, r.name, r.repo_key)
@@ -906,8 +917,11 @@ function repoStatusText(r) {
 }
 function repairHostFor(r) {
   if (!r || !r.owner || !r.name || repairingRepo.value) return
-  repairingRepo.value = r.full_name
-  G.API.post('/repos/' + r.owner + '/' + r.name + '/repair-host', {})
+  repairingRepo.value = repoIdentity(r)
+  // 同名仓跨平台隔离：带上平台，后端不再按候选集猜是哪一行的托管要修
+  const _prov = providerFromRepoKey(r.repo_key || '')
+  const _q = _prov ? '?provider=' + encodeURIComponent(_prov) : ''
+  G.API.post('/repos/' + r.owner + '/' + r.name + '/repair-host' + _q, {})
     .then((d) => {
       repairingRepo.value = ''
       if (d && d.status === 'ok') {
@@ -924,9 +938,19 @@ function repairHostFor(r) {
     })
 }
 
-function unhostRepo(fullName, event) {
+function unhostRepo(repoOrName, event) {
+  // 兼容两种入口：仓库行对象（带 repo_key，能区分同名仓）或裸 full_name（老调用）
+  const _r = typeof repoOrName === 'string' ? { full_name: repoOrName } : (repoOrName || {})
+  const fullName = _r.full_name || ''
+  const _rk = _r.repo_key || ''
   const doUnhost = function () {
-    G.API.post('/repos/remove', { full_name: fullName })
+    // 同名仓跨平台隔离：一定把带前缀 repo_key 带上，否则后端只能按默认平台/候选集猜，
+    // 可能把另一个平台的同名仓解绑
+    G.API.post('/repos/remove', {
+      full_name: fullName,
+      repo_key: _rk,
+      provider: providerFromRepoKey(_rk),
+    })
       .then(() => {
         G.app.showToast(t('repos.unhost.done'))
         try {
@@ -936,7 +960,7 @@ function unhostRepo(fullName, event) {
         }
         G.app.loadProfile().then(() => {
           const cur = G.app.currentRepo()
-          const wasCurrent = cur && cur.fullName === fullName
+          const wasCurrent = cur && ((_rk && cur.repoKey === _rk) || (!_rk && cur.fullName === fullName))
           if (wasCurrent) sessionStorage.removeItem('currentRepo')
           G.app.initSidebarRepos()
           G.API.get('/repos/managed').then((md) => {

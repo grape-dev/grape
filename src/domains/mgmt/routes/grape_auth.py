@@ -139,16 +139,26 @@ def _get_state_access_token(state_data: dict):
         return "", False
     return token, True
 
-def _clear_user_repos_cache(user_id: str):
-    """D43: 清理 user_repos 缓存——绑定/解绑新平台后旧缓存不完整，必须清除。
-    统一入口，所有绑定/解绑路径调用此函数。
+def _clear_user_repos_cache(user_id: str, purge: bool = False):
+    """D43: user_repos 缓存失效——绑定/解绑新平台后旧缓存不完整，必须重新拉取。
+
+    统一入口，所有绑定/解绑路径调用此函数（失效语义复用
+    `user_db.invalidate_user_repos`，与托管/模板建仓/关系变更钩子同一实现）。
+
+    **不得整表 DELETE**：工作台/事件/流水线/Agent 各端点的权限闸 check_repo_access()
+    以「user_repos 行存在」为成员事实。整表删掉后到 /repos/member 重建前的窗口里，
+    该用户所有仓库一律 403；前端 dashboard 的 403 分支又会逐个切换下一仓库重试，
+    表现为「绑定/重新登录回到工作台后项目不停刷新，最后报无权限」。
+    正确语义是「缓存过期」（synced_at 置 NULL）：/repos/member 判过期即重拉，
+    而权限判定仍能看到旧行，不会把合法成员误判成无权限。
+    purge=True 仅用于账号注销等确需物理清除的收尾路径。
     """
     try:
-        from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
-        with _sm_dl:
-            _c = _sm_db.cursor()
-            _c.execute("DELETE FROM user_repos WHERE user_id=?", (user_id,))
-            _sm_db.commit()
+        from src.domains.mgmt.user import db as _user_db
+        if purge:
+            _user_db.clear_user_repos(user_id)
+        else:
+            _user_db.invalidate_user_repos(user_id)
     except Exception as e:
         log.warning(f"_clear_user_repos_cache failed for user={user_id}: {e}")
 
@@ -862,8 +872,8 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
     invalidate_user_cache(user["id"])
 
     # D43: 清理关联数据——注销后这些缓存/映射不应残留
-    # 1. user_repos 缓存
-    _clear_user_repos_cache(user["id"])
+    # 1. user_repos 缓存（注销=物理清除，purge=True；其余绑定路径只置过期）
+    _clear_user_repos_cache(user["id"], purge=True)
     # 2. unified_user_mapping（飞书用户映射）——清列保行不 DELETE
     # 铁律 1：DELETE 整行后下次重启 backfill 按 user_id 重灌伪身份；
     # 清列保行后 INSERT OR IGNORE 命中已有行不重灌

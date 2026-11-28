@@ -1239,6 +1239,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -2058,6 +2070,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -2118,6 +2142,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "requestBody": {
@@ -8970,6 +9006,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -9030,6 +9078,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "requestBody": {
@@ -34967,6 +35027,16 @@
           "full_name": {
             "type": "string",
             "title": "Full Name"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "default": ""
           }
         },
         "type": "object",
@@ -37530,6 +37600,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "30db49239",
-  "x-generated-at": "2026-11-28T02:48:11.291988+00:00"
+  "x-source-commit": "9700e8d77",
+  "x-generated-at": "2026-11-28T06:27:51.126568+00:00"
 }

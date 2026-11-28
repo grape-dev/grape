@@ -220,7 +220,7 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     }
     _syncAppPath(state.owner, state.name);
     const sel = $('repoSelect');
-    if (sel) sel.value = state.fullName;
+    if (sel) _selectRepoOption(sel, state.repoKey, state.fullName);
     _updateRepoOrgBadge();
     _updateTbOrgName();
     return state;
@@ -313,6 +313,8 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
   function _isOrgRepo(repo) {
     if (!repo) return false;
     if (repo.isOrgRepo === true) return true;
+    var _rk = repo.repoKey || repo.repo_key || '';
+    if (_rk && window._managedRepoFlags && window._managedRepoFlags[_rk]) return true;
     var fn = repo.fullName || '';
     return !!(fn && window._managedRepoFlags && window._managedRepoFlags[fn]);
   }
@@ -414,7 +416,7 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
       }));
       _syncAppPath(owner, name);
       var sel = $('repoSelect');
-      if (sel) sel.value = orgRepo.full_name;
+      if (sel) _selectRepoOption(sel, orgRepo.repo_key, orgRepo.full_name);
       initSidebarRepos();
       _updateRepoOrgBadge();
       nav('tasks');
@@ -427,6 +429,58 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     return String(v == null ? '' : v)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  // 仓库下拉的选中项定位（同名仓跨平台隔离必需）。
+  // 下拉每项 value 可能是带前缀的 repo_key（同名仓在多个平台并存时才唯一）；
+  // 老代码到处 `sel.value = fullName`，在双平台同名仓时会命中「第一个同名项」，
+  // 于是刚切到 GitHub 仓又被打回 GitCode、上层读到的平台也就错了。
+  function _selectRepoOption(sel, repoKey, fullName) {
+    if (!sel) return;
+    var _rk = String(repoKey || '');
+    var _fn = stripRepoPrefix(String(fullName || ''));
+    var opts = sel.options || [];
+    var i;
+    // ① 平台键精确命中（唯一可靠）
+    if (_rk) {
+      for (i = 0; i < opts.length; i++) {
+        if (String(opts[i].value) === _rk ||
+            (opts[i].getAttribute && opts[i].getAttribute('data-rk') === _rk)) {
+          sel.selectedIndex = i;
+          return;
+        }
+      }
+      // ② 键不在列表里（已被解绑/未托管）：退回按裸名匹配，优先 data-rk 同平台的那一项
+      for (i = 0; i < opts.length; i++) {
+        var _or2 = opts[i].getAttribute && opts[i].getAttribute('data-rk');
+        if (_or2 && stripRepoPrefix(_or2) === _fn && _or2 === _rk) { sel.selectedIndex = i; return; }
+      }
+    }
+    // ③ 无平台线索：只按裸名找第一项（不改变任何状态，仅同步显示）
+    for (i = 0; i < opts.length; i++) {
+      if (stripRepoPrefix(String(opts[i].value || '')) === _fn && _fn) {
+        sel.selectedIndex = i;
+        return;
+      }
+    }
+  }
+
+  // 选中项 → 回写 currentRepo.repoKey（自愈：老会话的 currentRepo 没有 repoKey，
+  // 不补的话 api.js 不发 X-Repo-Key，后端只能按默认平台猜 —— 页面显示 A 平台、请求打 B 平台）。
+  function _syncCurrentRepoKeyFromSelect() {
+    try {
+      var sel = $('repoSelect');
+      if (!sel || sel.selectedIndex < 0) return;
+      var opt = sel.options[sel.selectedIndex];
+      var rk = (opt && opt.getAttribute && opt.getAttribute('data-rk')) || '';
+      if (!rk || rk.indexOf(':') <= 0) return;
+      var cur = currentRepo();
+      if (!cur || !cur.fullName) return;
+      if (String(cur.repoKey || '') === rk) return;
+      if (cur.repoKey && stripRepoPrefix(cur.repoKey) !== stripRepoPrefix(rk)) return; // 不同仓，不动
+      cur.repoKey = rk;
+      sessionStorage.setItem('currentRepo', JSON.stringify(cur));
+    } catch (e) {}
   }
 
   // 仓库下拉统一渲染：组织仓库置顶且只显示「组织仓库」，普通仓库按平台分组。
@@ -460,7 +514,8 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
         var _orgLabel = _prefix
           ? _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
           : (I18N.t('app.repo.org_project') || '组织项目');
-        html += '<option value="' + _escOpt(r.full_name) + '"' + selected + '>'
+        html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
+          + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
       });
       html += '</optgroup>';
@@ -480,13 +535,15 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
       if (!list || !list.length) return;
       html += '<optgroup label="' + _escOpt(platformLabelOf(p)) + '">';
       list.forEach(function(r) {
-        // 同名仓可能同时托管在多个平台：value（full_name）相同，
-        // 平台由 data-rk（带前缀 repo_key）区分，否则选中项无法还原平台。
+        // 同名仓可能同时托管在多个平台：下拉的 value 必须唯一，否则两个同名项的 value 相同，
+        // 浏览器把 sel.value = 'o/r' 解析成「第一个同名项」，选中另一个平台后立刻被打回，
+        // 「点了没跳转」并让上层拿到错误平台。value 用带前缀 repo_key（无前缀的仓回落 full_name）。
         var _rkOpt = r.repo_key || '';
+        var _valOpt = _rkOpt || r.full_name;
         var selected = current &&
           (String(current.repoKey || '') ? String(current.repoKey) === _rkOpt
                                          : current.fullName === r.full_name) ? ' selected' : '';
-        html += '<option value="' + _escOpt(r.full_name) + '"'
+        html += '<option value="' + _escOpt(_valOpt) + '"'
           + (_rkOpt ? ' data-rk="' + _escOpt(_rkOpt) + '"' : '') + selected + '>'
           + _escOpt(r.full_name) + '</option>';
       });
@@ -495,6 +552,7 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     html += '<option value="__add__">＋ ' + _escOpt(I18N.t('app.repo.add_new') || '新增仓库托管') + '</option>';
     sel.innerHTML = html;
     sel.onclick = null;
+    _syncCurrentRepoKeyFromSelect();
     _updateRepoOrgBadge();
     // 刷新后 currentRepo 的 isOrgRepo 可能缺失，等 /repos/managed 返回后补一次顶栏文案。
     var _repoViews = ['dash', 'pipe', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'knowledge', 'skills'];
@@ -1904,16 +1962,24 @@ function loadEngineMeta() {
         repos.forEach(r => {
           window._managedRepoMap[r.repo_key || r.full_name] = r.repo_key || '';
           window._managedRepoMap[r.full_name] = r.repo_key || window._managedRepoMap[r.full_name] || '';
+          // 同名仓跨平台：full_name 是两行共用的键，只按它索引会互相覆盖
+          // （GitHub 仓继承 GitCode 仓的组织徽标/归属）。带前缀 repo_key 再索引一份，读侧优先用它。
           window._managedRepoFlags[r.full_name] = !!r.is_org_repo;
           window._managedRepoOrgMap[r.full_name] = r.org_id || '';
+          if (r.repo_key) {
+            window._managedRepoFlags[r.repo_key] = !!r.is_org_repo;
+            window._managedRepoOrgMap[r.repo_key] = r.org_id || '';
+          }
         });
         // 回填当前仓库的组织归属，让顶栏组织名与仓库下拉作用域跟当前仓库一致
         var _cur = currentRepo();
         if (_cur && _cur.fullName && !_cur.orgId) {
-          var _curOrg = window._managedRepoOrgMap[_cur.fullName] || '';
+          var _curOrg = (_cur.repoKey && window._managedRepoOrgMap[_cur.repoKey]) ||
+            window._managedRepoOrgMap[_cur.fullName] || '';
           if (_curOrg) {
             _cur.orgId = _curOrg;
-            _cur.isOrgRepo = !!(window._managedRepoFlags[_cur.fullName] || _cur.isOrgRepo);
+            _cur.isOrgRepo = !!((_cur.repoKey && window._managedRepoFlags[_cur.repoKey]) ||
+              window._managedRepoFlags[_cur.fullName] || _cur.isOrgRepo);
             sessionStorage.setItem('currentRepo', JSON.stringify(_cur));
           }
         }
@@ -1943,6 +2009,10 @@ function loadEngineMeta() {
       window._managedRepoMap[r.full_name] = r.repo_key || window._managedRepoMap[r.full_name] || '';
       window._managedRepoFlags[r.full_name] = !!(r.is_org_repo || window._managedRepoFlags[r.full_name]);
       window._managedRepoOrgMap[r.full_name] = r.org_id || window._managedRepoOrgMap[r.full_name] || '';
+      if (r.repo_key) {
+        window._managedRepoFlags[r.repo_key] = !!r.is_org_repo;
+        window._managedRepoOrgMap[r.repo_key] = r.org_id || '';
+      }
     });
     _renderSidebarRepoOptions(repos || []);
   }
@@ -1953,7 +2023,7 @@ function loadEngineMeta() {
       // Reset dropdown to current repo
       const cur = currentRepo();
       const sel = $('repoSelect');
-      if (cur) sel.value = cur.fullName;
+      if (cur) _selectRepoOption(sel, cur.repoKey, cur.fullName);
       // 与点击 Grape Logo「返回仓库选择大堂」一致：进入全屏仓库选择大堂（隐藏侧边栏）
       goToRepos();
       return;
@@ -1966,8 +2036,10 @@ function loadEngineMeta() {
     const _rk = (_selOpt && _selOpt.getAttribute && _selOpt.getAttribute('data-rk'))
       || (String(val).indexOf(':') > 0 ? String(val) : '')
       || (window._managedRepoMap && window._managedRepoMap[_val]) || '';
-    const _isOrg = !!(window._managedRepoFlags && window._managedRepoFlags[_val]);
-    const _repoOrgId = (window._managedRepoOrgMap && window._managedRepoOrgMap[_val]) || '';
+    const _isOrg = !!((_rk && window._managedRepoFlags && window._managedRepoFlags[_rk]) ||
+      (window._managedRepoFlags && window._managedRepoFlags[_val]));
+    const _repoOrgId = ((_rk && window._managedRepoOrgMap && window._managedRepoOrgMap[_rk]) ||
+      (window._managedRepoOrgMap && window._managedRepoOrgMap[_val]) || '');
     sessionStorage.setItem('currentRepo', JSON.stringify({
       fullName: _val, owner: parts[0], name: parts[1], repoKey: _rk,
       isOrgRepo: _isOrg, orgId: _repoOrgId
@@ -1978,9 +2050,9 @@ function loadEngineMeta() {
       localStorage.setItem('current_org_id', _repoOrgId);
     }
     _syncAppPath(parts[0], parts[1]);   // 路径跟随仓库，深链分享不会指错仓
-    // 同步侧边栏下拉选中项
+    // 同步侧边栏下拉选中项（同名仓必须按带前缀的 repo_key 定位，裸名会命中另一个平台）
     const sel = $('repoSelect');
-    if (sel) sel.value = _val;
+    if (sel) _selectRepoOption(sel, _rk, _val);
     _updateRepoOrgBadge();
     _updateTbOrgName();
     nav('dash');
@@ -2774,14 +2846,21 @@ function loadEngineMeta() {
           sessionStorage.removeItem('currentRepo');
           // P0-3: 已尝试仓库去重，避免遍历多个 403 仓库
           if (!window._tried403Repos) window._tried403Repos = [];
+          // 下拉 value 是带前缀 repo_key（同名仓跨平台隔离），被跳过的仓要按 key 记，不能只记裸名
+          window._tried403Repos.push(repo.repoKey || repo.fullName);
           window._tried403Repos.push(repo.fullName);
-          // 从侧边栏仓库列表找下一个未尝试过的有权限仓库
+          // 403 自动换仓上限 1 次：权限闸一旦整体失效（如 user_repos 缓存被清空），
+          // 侧边栏里每个仓库都会 403，逐个切换等于把全部仓库各请求一遍
+          // （实测 6s 内 40+ 个仓库），工作台表现为「项目不停刷新，最后报无权限」。
+          // 只多试一个就收敛到大厅提示，用户仍可手动点其他仓库。
+          var _MAX_403_SWITCH = 1;
           var _sel = $('repoSelect');
-          if (_sel && _sel.options.length > 1) {
+          if (window._tried403Repos.length <= _MAX_403_SWITCH && _sel && _sel.options.length > 1) {
             // 跳过第一个 "__add__" 选项，选第一个未尝试过的真实仓库
             for (var i = 0; i < _sel.options.length; i++) {
               var v = _sel.options[i].value;
-              if (v && v !== '__add__' && v !== repo.fullName && window._tried403Repos.indexOf(v) < 0) {
+              if (v && v !== '__add__' && v !== repo.fullName && v !== repo.repoKey &&
+                  window._tried403Repos.indexOf(v) < 0) {
                 _sel.value = v;
                 switchRepo(v);
                 return;

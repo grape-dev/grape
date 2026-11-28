@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from typing import Any, Optional, Protocol
@@ -254,10 +255,36 @@ class HandlerEgress:
                                             if k in ("title", "template")}))
         return res.message_id if (res and res.ok) else ""
 
+    async def chat_is_group(self, ctx, chat_id: str) -> bool:
+        """会话是不是群：卡片回调解析层拿不到 chat_type（旧实现两处都写死 p2p），只能回查渠道。
+
+        渠道没实现 / 回查失败 / 返回值不是 bool 一律 False（按私聊处理）——与旧行为一致：
+        宁可回执发到私聊，也不会把卡片发进别的会话。
+        """
+        if not chat_id:
+            return False
+        for src in (self._api, getattr(self._replier, "channel", None), self._replier):
+            fn = getattr(src, "is_group_chat", None)
+            if not callable(fn):
+                continue
+            try:
+                params = inspect.signature(fn).parameters
+                res = fn(ctx, chat_id) if len(params) != 1 else fn(chat_id)
+                val = await res if inspect.isawaitable(res) else res
+                return val if isinstance(val, bool) else False
+            except Exception as e:  # noqa: BLE001 - 渠道未实现/回查失败一律按私聊处理
+                log.warning(f"[egress] chat_is_group({chat_id[:12]}) failed: {e}")
+                return False
+        return False
+
     async def send_quick_cmd_card(self, ctx, open_id: str, chat_id: str = "") -> str:
-        """快捷命令卡（飞书菜单卡）。无 RICH_CARD 渠道 → 降级为文本帮助（内容不丢）。"""
+        """快捷命令卡（飞书菜单卡）。无 RICH_CARD 渠道 → 降级为文本帮助（内容不丢）。
+
+        chat_id 非空 = 发到该会话（群里点「帮助」要能在群里看到回执）；
+        为空 = 发到用户私聊（旧行为）。
+        """
         if self.mode != "replier":
-            return await self._api.send_quick_cmd_card(ctx, open_id)
+            return await self._api.send_quick_cmd_card(ctx, open_id, chat_id=chat_id)
         if not (self.caps() & Capability.RICH_CARD):
             self._record_degraded("quick_cmd_text_fallback", target=open_id[:20])
             return await self.reply_text(ctx, "", _QUICK_CMD_HELP, chat_id=chat_id or open_id)

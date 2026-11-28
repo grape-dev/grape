@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -120,6 +121,30 @@ def _parse_card_action(event_data: dict) -> dict | None:
         "mentioned_all": False,
         "create_time": str(event.get("create_time") or ""),
     }
+
+
+async def apply_card_chat_type(parsed: dict, fetcher) -> dict:
+    """卡片回调补上 chat_type：事件本身没有群/私聊标志，解析层只能写死 p2p。
+
+    群里点「帮助」按钮必须按群处理，否则回执发到点击人私聊、群里毫无变化。
+    fetcher(chat_id) 由装配层注入（走 FeishuAsync.is_group_chat，自带 10 分钟缓存）；
+    缺失/异常/非 True 一律保持 p2p —— 与旧行为一致，绝不把卡片发进别的会话。
+    """
+    if not parsed or not parsed.get("_action_token") or not callable(fetcher):
+        return parsed
+    if str(parsed.get("chat_type") or "") != "p2p":
+        return parsed
+    chat_id = str(parsed.get("chat_id") or "")
+    if not chat_id:
+        return parsed
+    try:
+        res = fetcher(chat_id)
+        val = await res if inspect.isawaitable(res) else res
+        if val is True:
+            parsed["chat_type"] = "group"
+    except Exception as e:  # noqa: BLE001 - 回查失败保持旧口径（按私聊）
+        log.warning("[feishu] card chat_type lookup failed chat=%s err=%r", chat_id[:12], e)
+    return parsed
 
 
 def _parse_event(event_data: dict) -> dict | None:

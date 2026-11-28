@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Depends, Request, Response
+from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query
 
 from pydantic import BaseModel
 
@@ -30,22 +30,22 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 # 具体异常原文只进服务端日志，避免内部信息直出与中文字面量硬编码）
 SANDBOX_PROVIDER_REGISTRATION_FAILED = "sandbox_provider_registration_failed"
 
-def _resolve_repo_key(owner_repo: str) -> str:
-    """查 DB 确定实际 repo_key 前缀（gitcode: 或 github:）。"""
+def _resolve_repo_key(owner_repo: str, provider: str = "") -> str:
+    """查 DB 确定实际 repo_key 前缀（平台卡派生，不再写死 gitcode/github）。
+
+    同名仓跨平台隔离：调用方显式给 provider / 请求上下文已声明平台时按那个平台走；
+    多平台并存且无线索时不再"取候选集第一行"（那会把仓库级 bot token 写到另一个平台的同名仓），
+    退回默认前缀由后续托管校验/权限校验兜底。
+    """
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key(owner_repo)
     if ":" in owner_repo:
         return rk
     try:
-        from src.kernel.session_manager import db as _db, db_lock as _dl
-        with _dl:
-            c = _db.cursor()
-            from src.kernel.repo_key import repo_key_candidates
-            _rks = tuple(repo_key_candidates(owner_repo))
-            row = c.execute(f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({','.join('?' * len(_rks))}) LIMIT 1",
-                            _rks).fetchone()
-            if row:
-                return row[0]
+        from src.domains.mgmt.repo_key_resolve import resolve_repo_key as _resolve_rk
+        _rk, _cands = _resolve_rk(owner_repo, provider=provider)
+        if _rk:
+            return _rk
     except Exception:
         pass
     return rk
@@ -681,11 +681,10 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
     if any(k.endswith(("_token", "_pat")) for k in explicit) or explicit.get("platform_tokens"):
 
         try:
-            from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
-            with _sm_dl:
-                _c = _sm_db.cursor()
-                _c.execute("DELETE FROM user_repos WHERE user_id=?", (user["id"],))
-                _sm_db.commit()
+            # 只置过期，不删行：check_repo_access 以 user_repos 行判定成员身份，
+            # 整表删除会让「刚保存 PAT 回工作台」的所有仓库 403（前端随后逐个换仓库重试）
+            from src.domains.mgmt.user import db as _user_db
+            _user_db.invalidate_user_repos(user["id"])
         except Exception as e:
             log.warning(f"update_credentials: clear user_repos failed: {e}")
 
@@ -881,7 +880,9 @@ def update_notifications(body: NotificationPrefs, user: dict = Depends(require_n
     return {"message": "通知偏好已更新", "prefs": body.model_dump()}
 
 @router.get("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_get", summary="Get repo GitCode config", description="Returns GitCode config for a specific repo.")
-def get_gitcode_repo_config(owner: str, repo: str, user: dict = Depends(require_no_session_token)):
+def get_gitcode_repo_config(owner: str, repo: str,
+                            provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                            user: dict = Depends(require_no_session_token)):
     # Issue #4246：仓库级读接口统一先做托管校验——未托管一律 403 code=unhosted。
     from src.domains.mgmt.repo_hosting import ensure_repo_hosted
     ensure_repo_hosted(owner, repo)
@@ -889,7 +890,7 @@ def get_gitcode_repo_config(owner: str, repo: str, user: dict = Depends(require_
     from src.kernel.token_resolver import TokenResolver
     from src.domains.mgmt.vcs import create_provider_from_repo_key
     from src.kernel.repo_key import to_repo_key
-    _rk = to_repo_key(f"{owner}/{repo}")
+    _rk = _resolve_repo_key(f"{owner}/{repo}", provider=provider)
     _provider = create_provider_from_repo_key(_rk)
     _resolve_result = TokenResolver(_provider).resolve(_rk)
     bot_token = _resolve_result.token
@@ -951,11 +952,12 @@ class GitCodeRepoConfig(BaseModel):
 
 @router.put("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_update", summary="Update repo GitCode config", description="Updates GitCode config for a specific repo.")
 def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
+                                     provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                      user: dict = Depends(require_no_session_token)):
     # 将 Bot Token / Bot Username 存储到 managed_repos（webhook_token 由托管流程自动维护）
     from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username
     from src.kernel.config import log as _log
-    repo_key = _resolve_repo_key(f"{owner}/{repo}")
+    repo_key = _resolve_repo_key(f"{owner}/{repo}", provider=provider)
     # FR-20.5: 托管人/admin 权限校验——托管人(host_user_id)或 user_repos.is_admin 或 grape_accounts.role=admin
     from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
     _is_authorized = False

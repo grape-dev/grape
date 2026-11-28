@@ -2274,7 +2274,8 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
         api = _feishu_api_for_ctx(ctx)
         cfg = get_chat_config(user_id) if user_id else {"backend": "opencode"}
         asyncio.create_task(_run_awaiting_notify(ctx, api, user_id, conv_id, open_id,
-                                                 questions, repo_key, issue_number, cfg))
+                                                 questions, repo_key, issue_number, cfg,
+                                                 title or ""))
 
     return {"ok": True, "issue_id": issue_card_id, "status": "awaiting_input", "changed": changed}
 
@@ -2467,7 +2468,8 @@ async def issue_pending_review(issue_id: int, body: TaskPendingReviewBody,
             _cfg = get_chat_config(it["user_id"]) if it["user_id"] else {"backend": "opencode"}
             asyncio.create_task(_run_pending_review_notify(
                 _ctx, _api, it["user_id"], conv_id, _open_id, review_points,
-                body.references or "", it["repo_key"], it["issue_number"], _cfg))
+                body.references or "", it["repo_key"], it["issue_number"], _cfg,
+                it.get("title") or ""))
         except Exception as e:
             log.warning(f"Issue pending-review: notify schedule failed: {e}")
     # Issue #4024：置位响应按内部主键（issue.id）回读落库真值，与 status get /

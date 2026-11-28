@@ -85,6 +85,12 @@ jobs:
           python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
                             tests/insight/test_pr1077_observability_endpoints.py \
                             tests/api/test_frontend_cache_version_ratchet.py
+      - name: OpenAPI contract copy integrity regression
+        # 库内契约副本（/static/openapi.json 下载源）此前只比路径集合，一次误提交的
+        # 重生成副本「409 个 path 不变、schema 从 207 掉到 46、116 处 $ref 悬空」照样全绿。
+        # 本步骤守住 schema 不得缩水 / 无悬空引用 / title 不漂移这三条。
+        run: |
+          python -m pytest -q tests/api/test_check_openapi_endpoints.py
       - name: Autopilot no-progress stall regression (issue #3741)
         # PR #2160 复审 Required：本单新增用例此前只在本地跑过，CI 里没有任何白名单入口，
         # 合入后「指纹判据 / 重派耗尽收口 / poll 超时终止 / 反向残留 sweep」四族静默回归不可见。
@@ -168,6 +174,14 @@ jobs:
           python -m pytest -q tests/runtime/im/test_issue_3735_feishu_session_lifecycle.py \
                             tests/runtime/im/test_issue_3897_feishu_endpoint_session.py \
                             tests/runtime/im/test_feishu_group_mention_gate.py
+      - name: IM bind validation / group help delivery / notify titles regression
+        # 本单新增三组用例此前只在本地跑，未接入 CI 白名单：绑定入口校验（拼错仓库不落库、
+        # 旧绑定不变）、群内点帮助的投递位置、待澄清/待审核卡片携带 Issue 与 PR 标题。
+        # 这三条不变量在 CI 里无覆盖时，退回旧写法不会变红。
+        run: |
+          python -m pytest -q tests/runtime/im/test_im_bind_repo_validation.py \
+                            tests/runtime/im/test_im_help_group_delivery.py \
+                            tests/runtime/im/test_im_notify_titles.py
       - name: Scenes branch ref / upstream 4xx mapping regression (issue #3922 / #4169)
         # PR #2190 复审 Optional：本单新增的「明细 JSON 抽可读原因 / 凭据脱敏（含 JSON
         # 形态）/ refs 前置校验」用例此前只在本地跑，CI 无入口，防泄露与 4xx 口径
@@ -453,6 +467,14 @@ jobs:
         # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/mgmt/test_issue_4246_unhosted_repo_parity.py
+
+      - name: "Bind/rebind cache invalidation must not blank repo access"
+        # 绑定/重新登录路径的 user_repos 缓存失效若退回整表 DELETE，工作台权限闸
+        # （check_repo_access 以行存在为成员事实）会在缓存重建前把该用户所有仓库判 403，
+        # 前端 dashboard 的 403 分支再逐个换仓重试 → 页面不停刷新后报无权限。
+        # 三条断言分别守：失效保留行且仍放行 / 注销仍物理清除 / 失效入口不再出现整表 DELETE。
+        run: |
+          python -m pytest -q tests/mgmt/test_bind_cache_invalidation_no_403.py
 
       - name: "OAuth auto-create whitelist + guard regression (issue #4468)"
         # 复审 Required：本单 15 例新增回归（helper 12 + route 守卫 3）此前只在本地跑过
