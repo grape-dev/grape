@@ -4475,7 +4475,8 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
 @router.get("/{owner}/{repo}/git-credential", operation_id="repos_git_credential",
             summary="One-shot git platform credential (CLI internal, TTL)",
             description="One-shot short-lived platform credential for local git via CLI (in-process, never persisted). "
-                        "gitcode uses Basic auth with username x-access-token and the configured gitcode token as password. "
+                        "tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); "
+                        "tk_ worker keeps the existing platform credential path. "
                         "Repo-session-only (tk_ worker / tko_ takeover).")
 def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key),
                             p: str = Depends(_repo_provider)):
@@ -4488,6 +4489,31 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     安全取舍：未预期异常同样只记录异常类名（不打 traceback），避免异常原文中的
     token/凭据 URL 落日志；现场由 request_id 关联全局 handler 的 500 记录。
     """
+    # P0-1：tko_ 不再换上游 bot PAT；直接返回代理地址 + tko_ 本身。
+    # 代理在服务端换 bot PAT 并转发；未配置代理地址则 fail-closed，绝不回落旧 PAT。
+    if str(user.get("auth_type") or "") == "takeover":
+        from src.kernel.repo_key import to_repo_key as _rk_tko
+        _rk_t = _rk_tko(f"{p}:{_strip_provider_prefix(owner)}/{repo}")
+        _ensure_takeover_repo_scope(user, _rk_t)
+        _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
+        if not _proxy_base:
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "GIT_PROXY_NOT_CONFIGURED",
+                "message": "接管 token 只能走 Git 代理；未配置 GRAPE_GIT_PROXY_BASE，"
+                           "已拒绝下发 bot PAT"})
+        from src.domains.runtime import public as _rt_proxy
+        return {
+            "provider": p,
+            "username": "tko",
+            "username_source": "git_proxy",
+            "password": str(user.get("token") or ""),
+            "clone_url": _rt_proxy.proxy_clone_url(_rk_t, _proxy_base),
+            "expires_in": _CREDENTIAL_TTL,
+            "has_bot_token": False,
+            "bot_token_status": "not_used",
+            "auth_mode": "git_proxy",
+        }
+
     from src.domains.mgmt import repo_bot_status as _rbs
     # Issue #3589：失效记忆命中时直接拒绝——不返回死凭据，也避免 TokenResolver 误报 502
     from src.domains.mgmt.user.db import repo_has_bot_credential

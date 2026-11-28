@@ -5499,6 +5499,13 @@ def invalidate_clone_identity(provider: str, token: str = "") -> None:
     _impl(provider, token)
 
 
+def proxy_clone_url(repo_key: str, base_url: str) -> str:
+    """Git smart-HTTP 代理地址（P0-1 契约出口，供 mgmt 换券端点渲染）。"""
+    from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _impl
+
+    return _impl(repo_key, base_url)
+
+
 def clone_auth_header(repo_key: str, token: str) -> str:
     """git 传输用的 Authorization 头值（Basic base64(user:token)，按卡的 clone_auth 取用户名）。
 
