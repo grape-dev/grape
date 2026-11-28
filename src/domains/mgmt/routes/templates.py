@@ -275,8 +275,12 @@ async def create_from_template(body: CreateTemplateRequest,
     #    继续走 push + 托管流程（空仓库可复用；非空仓库 push 冲突时再报错）
     # 2026-11-27 预检：先确认模板源仓可用，再建仓。否则源仓已下线时用户会先得到
     # 一个空仓库、再收到「模板代码写入失败」的 502，既白建仓又看不懂原因。
+    # PR #2502 审查 A4：预检里是同步上游调用（git ls-remote / urllib 探针，缺
+    # source_platform 时还要顺序探两个平台，最坏叠 3 次超时），必须出线程池——
+    # 同文件 host_repo 已按同一约定走 asyncio.to_thread。内联在 async 路由里会让
+    # 整个 worker 的端点（含本次要救的 /api/health、/issues）一起排队等它。
     try:
-        precheck_template_source(tpl, provider=provider)
+        await asyncio.to_thread(precheck_template_source, tpl, provider)
     except TemplateSourceUnavailable as _src_unavail:
         log.warning(
             f"create_from_template: template source unavailable "
@@ -348,7 +352,10 @@ async def create_from_template(body: CreateTemplateRequest,
     # Issue #3563：用 with_oauth_token 实际生效的 token（刷新成功后外层 api_token 已过期）
     try:
         bot_token, _ = _load_global_bot_config(provider=provider)
-        import asyncio, functools
+        # 注意：asyncio 必须用模块级 import——在函数体内 `import asyncio` 会把该名字
+        # 变成整个函数体的局部绑定，前面 `await asyncio.to_thread(...)`（预检）就抛
+        # UnboundLocalError。functools 只在本地用，单独 import。
+        import functools
         loop = asyncio.get_running_loop()
         _push_result = await loop.run_in_executor(None,
             functools.partial(push_template_to_repo, tpl, owner_space or owner_login, repo_name,
