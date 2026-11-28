@@ -1845,6 +1845,17 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
                 raise TakeoverError(409, "taken_by_other", "该任务已被他人接管")
             raise TakeoverError(500, "start_failed", f"接管会话写入失败：{e}")
 
+        # S-3：接管建会话落审计（哈希链），便于按 session/task/host 追溯。
+        try:
+            from src.domains.mgmt.public import log_audit as _log_audit
+            _log_audit("takeover_started", user_id=_user_key(user.get("id")), operator_id=_user_key(user.get("id")),
+                       detail={"repo_key": repo_key, "session_id": session_id,
+                               "task_id": task_id, "issue_id": issue_id,
+                               "agent_type": task.get("agent_type") or "",
+                               "host": host or "", "generation": _gen})
+        except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断接管
+            log.warning(f"takeover start audit failed session={session_id}: {_ae}")
+
         # Issue #4362：run_id 落 takeover session（列缺失/异常静默降级，不阻断 claim）
         if _run_id:
             try:

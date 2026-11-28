@@ -122,6 +122,7 @@ EVENT_TYPES = frozenset({
     "git_proxy_access",             # Git smart-HTTP 代理访问（P0-1：detail 含 repo_key/session_key/task_id/method/path/status，不含 token/PAT）
     "git_repo_write",               # Git 仓库写动作（P0-2 审计：detail 含 repo_key/session_key/method/path/result，不含 secret）
     "takeover_aborted",             # 接管会话被外部取消/abort（S-3/S-4：detail 含 repo_key/session_id/task_id/reason/actor，不含 secret）
+    "takeover_started",             # 接管会话创建（S-3：detail 含 repo_key/session_id/task_id/issue_id/agent_type/host，不含 secret）
     "skill_comment_posted",          # 技能详情页发表评论（Issue #3168 D11：detail 含 skill_id/comment_id/字数，不落评论原文）
     "skill_meta_patched",            # 技能元信息免传包更新（Issue #3202：detail 含 skill_id/更新字段名列表，不记值）
     "skill_version_created",         # 技能版本行写入（Issue #3168：detail 含 skill_id/version，上传/更新/重传共用）
