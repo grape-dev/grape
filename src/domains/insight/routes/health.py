@@ -13,11 +13,26 @@ log = logging.getLogger(__name__)
 
 router = APIRouter()
 
+def _env_number(name: str, default, cast):
+    """读数值型 env：拼错回落默认并告警，不让缓存配置错误打死模块 import。"""
+    _raw = (os.environ.get(name) or "").strip()
+    if not _raw:
+        return default
+    try:
+        _v = cast(_raw)
+    except (TypeError, ValueError):
+        log.warning(f"ignoring invalid {name}={_raw!r}, fallback to {default}")
+        return default
+    return _v if _v > 0 else default
+
 # /api/health 被全站高频轮询，而 skill 一致性聚合要扫 agent_tasks 的 result_text
 # 大字段，是 mgmt 最贵的单条查询；该信号本身就是「近 N 天」统计，秒级刷新没有额外
 # 信息量。按进程内 60s 窗口缓存（env GRAPE_SKILL_CONSISTENCY_TTL 可调，0=关闭）。
+# 60s 的出处（PR #2502 审查 B2）：采集侧（运维看板 / 探针）的轮询间隔就是 60s 量级，
+# 聚合值又是「近 7 天」统计，窗口取到一次轮询间隔即够；2026-11-27 事故实测该聚合
+# 单次 ~1.4s 且与 /issues 抢同一进程锁，窗口再短只会把锁排队重新拉回来。
 _SKILL_CONSISTENCY_CACHE: dict = {}
-_SKILL_CONSISTENCY_TTL = float(os.environ.get("GRAPE_SKILL_CONSISTENCY_TTL", "60") or 60)
+_SKILL_CONSISTENCY_TTL = _env_number("GRAPE_SKILL_CONSISTENCY_TTL", 60.0, float)
 
 
 def _skill_consistency_aggregate_cached(days: int = 7):
