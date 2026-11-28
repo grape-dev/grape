@@ -1180,15 +1180,27 @@ def suggest_scene_tags(name: str = "", description: str = "",
 
 
 @router.get("/market/{market_id}", operation_id="scenes_market_detail", summary="Get market scene detail", description="Scene market detail: full intro + skill chain + recommended template + used repo list.")
-def get_scene_market_detail(market_id: int, user: dict = Depends(get_current_user_or_api_key)):
-    """场景详情：完整介绍 + 技能链路详解 + 推荐模板 + 在用仓库列表"""
+def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_user_or_api_key)):
+    """场景详情：完整介绍 + 技能链路详解 + 推荐模板 + 在用仓库列表
+
+    Issue #5002：market_id 改由字符串自行解析——非法标识返回 400「场景标识无效」，
+    合法但不存在返回 404，不再向用户暴露 Pydantic 422 校验明细。
+    """
     from src.domains.mgmt.user.db import (get_scene_market_by_id, is_scene_liked,
                              get_scene_repos, get_scene_category)
     from src.kernel.session_manager import db, db_lock
 
+    try:
+        market_id_int = int(market_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "SCENE_ID_INVALID", "message": "场景标识无效"})
+    market_id = market_id_int
+
     scene = get_scene_market_by_id(market_id)
     if not scene:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在"})
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "SCENE_NOT_FOUND", "message": "场景不存在"})
 
     # 解析 nodes_json，批量查 scene_skill_ref + skill 表（避免 N+1）
     skills_detail = []

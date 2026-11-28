@@ -35,7 +35,7 @@
               v-for="s in featured"
               :key="'f' + s.id"
               :s="s"
-              @open="openDetail(s.id)"
+              @open="onCardOpen(s)"
               @apply="onApply(s)"
               @experience="onExperience(s)"
               @like="onLike(s)"
@@ -98,7 +98,7 @@
                 v-for="s in scenes"
                 :key="s.id"
                 :s="s"
-                @open="openDetail(s.id)"
+                @open="onCardOpen(s)"
                 @apply="onApply(s)"
                 @experience="onExperience(s)"
                 @like="onLike(s)"
@@ -133,7 +133,17 @@
     <!-- ═══ 场景详情页 ═══ -->
     <template v-else>
       <div v-if="detailLoading" class="loading">{{ tc('loading') }}</div>
-      <div v-else-if="detailError" class="error">{{ tc('load_failed') }}: {{ detailError }}</div>
+      <div v-else-if="detailError" class="error sm__derror">
+        <div class="sm__derror-msg">{{ detailErrorText }}</div>
+        <div class="sm__derror-actions">
+          <AGButton size="sm" variant="plain" @click="backToMarket"
+            >← {{ tt('back_to_scene_market') }}</AGButton
+          >
+          <AGButton size="sm" variant="primary" @click="retryDetail">{{
+            tt('retry')
+          }}</AGButton>
+        </div>
+      </div>
       <template v-else-if="detail">
         <AGButton class="sm__back" size="sm" variant="plain" @click="backToMarket"
           >← {{ tt('back_to_scene_market') }}</AGButton
@@ -541,6 +551,9 @@ const keyDefaults = {
   apply_scene: '应用',
   experience: '体验',
   back_to_scene_market: '返回场景市场',
+  retry: '重试',
+  error_param_missing: '场景参数缺失，已返回场景列表',
+  error_scene_not_found: '场景不存在',
   execution_flow: '执行流程',
   skill_suite: '技能套件',
   scene_params: '场景参数',
@@ -774,11 +787,26 @@ function setPageSize(v) {
 
 const props = defineProps({ initialDetailId: { type: String, default: '' } })
 
+// Issue #5002：过滤空值/字面量 undefined|null，避免把坏 id 当合法详情路由。
+function normalizeDetailId(v) {
+  if (v === undefined || v === null) return null
+  const s = String(v)
+  if (!s || s === 'undefined' || s === 'null') return null
+  return s
+}
+
 // ── 详情页状态 ──
-const detailId = ref(props.initialDetailId || null)
+const detailId = ref(normalizeDetailId(props.initialDetailId))
 const detail = ref(null)
 const detailLoading = ref(false)
 const detailError = ref('')
+const detailErrorStatus = ref(0)
+const detailErrorText = computed(function () {
+  const status = detailErrorStatus.value
+  if (status === 400 || status === 422) return tt('error_param_missing')
+  if (status === 404) return tt('error_scene_not_found')
+  return tc('load_failed') + ': ' + (detailError.value || tc('load_failed'))
+})
 const isOfficial = computed(
   () => (detail.value && detail.value.scope) === 'official' || !detail.value
 )
@@ -818,11 +846,19 @@ function openTpl() {
 }
 
 function openDetail(id) {
+  const normalized = normalizeDetailId(id)
+  if (!normalized) return
   G.window._currentView = 'scene-detail'
-  detailId.value = String(id)
+  detailId.value = normalized
   detailLoading.value = true
   detailError.value = ''
+  detailErrorStatus.value = 0
   loadDetailData(detailId.value)
+}
+// Issue #5002：卡片点击先校验场景对象，对齐 SkillsView.openScene 的 !s || !s.id 守卫。
+function onCardOpen(s) {
+  if (!s || !s.id) return
+  openDetail(s.id)
 }
 function loadDetailData(id) {
   detail.value = null
@@ -834,9 +870,23 @@ function loadDetailData(id) {
     })
     .catch(function (e) {
       if (G.window._currentView !== 'scene-detail') return
-      detailError.value = e.message || ''
+      const status = Number((e && e.status) || 0)
+      detailError.value = (e && e.message) || ''
+      detailErrorStatus.value = status
       detailLoading.value = false
+      // 400/422 属入口参数缺失，自动回退场景列表；404/其他保留文案与重试入口。
+      if (status === 400 || status === 422) {
+        G.app.showToast(detailErrorText.value)
+        backToMarket()
+      }
     })
+}
+function retryDetail() {
+  if (!detailId.value) return
+  detailLoading.value = true
+  detailError.value = ''
+  detailErrorStatus.value = 0
+  loadDetailData(detailId.value)
 }
 function backToMarket() {
   G.app.nav('scene-market')
@@ -1253,8 +1303,10 @@ onMounted(function () {
   // popstate 回放 scene-detail（#scene-detail/xx）时重进详情
   var onPop = function (e) {
     if (e.state && e.state.view === 'scene-detail' && e.state.param != null) {
+      const normalized = normalizeDetailId(e.state.param)
+      if (!normalized) return
       G.window._currentView = 'scene-detail'
-      detailId.value = String(e.state.param)
+      detailId.value = normalized
       detailLoading.value = true
       loadDetailData(detailId.value)
     }
@@ -2010,5 +2062,11 @@ onMounted(function () {
   font-size: 11px;
   color: var(--r);
   line-height: 1.5;
+}
+/* Issue #5002：详情加载失败时提供返回/重试入口 */
+.sm__derror-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
 }
 </style>

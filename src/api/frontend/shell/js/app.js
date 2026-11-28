@@ -239,6 +239,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       param === 'undefined' || param === 'null';
   }
 
+  // Issue #5002：场景详情必需 param。缺参（空/undefined/null/字面量）时回退场景市场，
+  // 避免拼出 /api/scenes/market/undefined → 422 并被误报为「加载失败」。
+  function _isMissingSceneParam(param) {
+    return param === undefined || param === null || param === '' ||
+      param === 'undefined' || param === 'null';
+  }
+
   function _pushHistory(view, param) {
     if (_replaying) return;
     // Issue #4260：skill 视图缺参不生成半截 #skill（刷新/复制链接会复现 undefined 请求），
@@ -2904,6 +2911,25 @@ function loadEngineMeta() {
     if (view === 'skill' && _isMissingSkillParam(param)) {
       showToast(I18N.t('common.invalid_param') || '缺少或无效的技能 ID，已返回技能列表');
       nav('skills');
+      return;
+    }
+
+    // Issue #5002：场景详情缺 id → 自愈回退场景市场列表，并先把坏 hash 改写为
+    // #scene-market（replaceState，不新增历史栈），同时保留观测日志便于排查来源。
+    if (view === 'scene-detail' && _isMissingSceneParam(param)) {
+      try {
+        if (window.history && window.history.replaceState) {
+          window.history.replaceState(
+            { view: 'scene-market', param: null, repo: currentRepo() }, '', '#scene-market');
+        }
+      } catch (e) {
+        if (window.console && console.warn) console.warn('[scene-detail] hash self-heal failed', e);
+      }
+      if (window.console && console.warn) {
+        console.warn('[scene-detail] missing scene id, fallback to scene market', param);
+      }
+      showToast('场景参数缺失，已返回场景列表');
+      nav('scene-market');
       return;
     }
 
