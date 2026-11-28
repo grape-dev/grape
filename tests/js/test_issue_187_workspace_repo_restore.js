@@ -50,7 +50,10 @@ check('有选中仓库不覆写（保持用户选择）', function () {
   const i = REGION.indexOf('if (!current) {');
   assert.ok(i > 0, '应有守卫');
   const guard = REGION.slice(i, i + 420);
-  assert.ok(/sessionStorage\.setItem\('currentRepo'/.test(guard), '仅在守卫内写 currentRepo');
+  assert.ok(/_applyDefaultRepo\(managedRepos\[0\]\)/.test(guard), '仅在守卫内选中默认仓库');
+  const ai = APP.indexOf('function _applyDefaultRepo(');
+  assert.ok(ai > 0, '应存在统一的 _applyDefaultRepo');
+  assert.ok(/sessionStorage\.setItem\('currentRepo'/.test(APP.slice(ai, ai + 400)), '统一实现写 currentRepo');
   assert.ok(/Issue #82/.test(REGION), '应保留 Issue #82 决策注释（不覆写用户选择）');
 });
 
