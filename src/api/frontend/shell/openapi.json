@@ -7097,23 +7097,6 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/RedispatchBody"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -35436,23 +35419,6 @@
         "type": "object",
         "title": "RecoverOrphansBody",
         "description": "Issue #1750：worker 自报活跃任务白名单（可选）。\n\n调用方（worker）在请求体里显式携带内存 active_tasks 的 task id；命中白名单的\n任务视为「worker 自认仍在执行」，直接 skipped_active，优先于年龄闸门与活跃窗口。\n旧版 worker 发空 body → 默认空列表，行为等同现状（字段可选、平滑兼容）。"
-      },
-      "RedispatchBody": {
-        "properties": {
-          "clear_self_loop": {
-            "type": "boolean",
-            "title": "Clear Self Loop",
-            "default": false
-          },
-          "reason": {
-            "type": "string",
-            "title": "Reason",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "title": "RedispatchBody",
-        "description": "Issue #4965：重派可选请求体。\n\nclear_self_loop=True 表示调用方要求执行「owner 受控清除自循环标记并重派」；\nreason 为该动作的必填原因（写审计）。不传 body 时保持既有重派语义。"
       },
       "RegisterSendCodeBody": {
         "properties": {
