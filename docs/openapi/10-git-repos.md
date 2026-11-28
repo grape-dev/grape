@@ -322,6 +322,16 @@ grapecli git diff --repo Jason7602/hello
 
 **返回（201）**：创建后的标签对象。**错误**：400（缺 name）/ 409（已存在）/ 403。
 
+> **403 原因码（Issue #4992）**：labels 写需仓库维护者级权限，失败时 `detail.error_code` 二分，不再只给裸上游文案：
+>
+> | `error_code` | 含义 | 处置 |
+> |--------------|------|------|
+> | `CREDENTIAL_TYPE_UNSUPPORTED` | 上游凭据/通道类拒绝（如 GitCode APIG 网关 `CH.00000403 apig token has not permission`）——当前凭据类型不支持该端点 | 换用仓库维护者级凭据，不要重试或换用同类 token |
+> | `REPO_WRITE_PERMISSION_REQUIRED` | 身份无仓库写权限（上游权限拒绝类）；`message` 尾部附可行动提示 | 由仓库维护者在仓库设置中创建/授权标签后重试；一次失败即转人工 |
+> | `TOKEN_PERMISSION_INSUFFICIENT` | 上游文案未命中上述两类时的回落值（分类永不比现状更差） | 同 `REPO_WRITE_PERMISSION_REQUIRED` 的人工核实路径 |
+>
+> 上游状态码（403）与 `detail.code`、上游 `message` 均原样透传（#549/#558 契约）。
+
 ---
 
 ## 6. 里程碑
@@ -424,6 +434,13 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 > 写入前预校验，回读不一致 → 422 并回滚为请求前 milestone、回读确认（回滚被上游静默忽略时文案标注
 > 「原值未恢复」）；成功时响应与 `issues get` 均回显 `milestone`（补 `id`）；只有上游真实故障
 > （网关/连接/不可用）才返回 5xx。
+>
+> **labels 写 403 原因码（Issue #4992）**：PATCH 的 payload 含**非空** `labels` 时，403 与
+> `POST /labels` 同口径二分——`CREDENTIAL_TYPE_UNSUPPORTED`（上游凭据/通道类拒绝，如
+> `CH.00000403 apig token has not permission`）/ `REPO_WRITE_PERMISSION_REQUIRED`
+> （身份无仓库写权限，`message` 附「需维护者在仓库设置中创建/授权标签、一次失败即转人工」提示），
+> 文案未命中时回落 `TOKEN_PERMISSION_INSUFFICIENT`。不含 `labels` 的 PATCH（body/assignee/
+> milestone_id/state）403 仍为 `TOKEN_PERMISSION_INSUFFICIENT`（#4351 契约不变）。
 
 ### POST /api/git-repo/{owner}/{repo}/issues/{number}/close
 
