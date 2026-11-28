@@ -893,6 +893,15 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
         # 群里那张卡毫无变化，用户观感是「按钮点了没反应」。
         # 群聊 → 帮助卡回收到当前群；私聊 → 仍走私聊。
         _help_chat = chat_id if str(chat_type or "").strip().lower() == "group" else ""
+        if not _help_chat and chat_id and (card_value or action_token):
+            # 卡片回调走 card.action.trigger：解析层没有 chat_type（两处旧实现都写死 p2p），
+            # 群里点按钮会被当成私聊。这里回查会话是不是群，是群就把回执发回该会话。
+            # 回查异常只降级为私聊，绝不让「帮助」这个入口整条失败。
+            try:
+                if await egress.chat_is_group(ctx, chat_id):
+                    _help_chat = chat_id
+            except Exception as e:  # noqa: BLE001 - 降级为旧行为（发私聊），不阻断命令
+                log.warning(f"chat_is_group failed: {e}")
         await egress.send_quick_cmd_card(ctx, sender_open_id or sender_id, chat_id=_help_chat)
         log.info(f"Command: /help -> send_quick_cmd_card target={'chat:' + chat_id[:20] if _help_chat else 'dm:' + (sender_open_id or '')[:20]}")
         return ""

@@ -254,6 +254,8 @@ class FeishuAsync:
     def __init__(self, session: aiohttp.ClientSession = None):
         self._session = session
         self._own_session = session is None
+        # chat_id → (过期时间, 是否群)：卡片回调解析层拿不到 chat_type，只能回查会话
+        self._chat_kind_cache: dict = {}
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -801,6 +803,48 @@ class FeishuAsync:
         except Exception as e:
             log.warning(f"[{ctx.name}] add_reaction failed: {e}")
         return False
+
+    async def is_group_chat(self, ctx: BotContext, chat_id: str) -> bool:
+        """会话是不是群（卡片回调里只能回查：解析层拿不到 chat_type）。
+
+        卡片回调事件（card.action.trigger）只有 context.open_chat_id，没有 chat_type，
+        旧的解析两处都写死 "p2p"，于是群里点「帮助」按钮被当成私聊、卡片发到点击人私聊。
+        这里用 GET /open-apis/im/v1/chats/{chat_id} 回查会话：群返回 chat_mode=group/topic，
+        p2p 会话不是群。查不到（无 token / 网络失败 / 错误码）一律按私聊处理——与旧行为一致，
+        最多是回执不到位，不会把卡片发进别人的会话。
+
+        结果按 (chat_id) 缓存 10 分钟（含否定结果），一次点击最多一次调用。
+        """
+        if not chat_id:
+            return False
+        now = time.time()
+        hit = self._chat_kind_cache.get(chat_id)
+        if hit and hit[0] > now:
+            return hit[1]
+        token = await self._ensure_token(ctx)
+        if not token:
+            return False
+        session = await self._get_session()
+        url = f"{FEISHU_BASE}/im/v1/chats/{chat_id}"
+        headers = {"Authorization": f"Bearer {token}"}
+        is_group = False
+        try:
+            async with session.get(url, headers=headers) as resp:
+                data = await resp.json()
+            code = int(data.get("code") or 0)
+            mode = str((data.get("data") or {}).get("chat_mode") or "")
+            if code == 0:
+                # chat_mode: group / topic / p2p；缺字段时按「能查到就是群」判
+                is_group = mode != "p2p" if mode else True
+            else:
+                log.debug(f"[{ctx.name}] chat info {chat_id[:12]} code={code} → 按私聊处理")
+        except Exception as e:  # noqa: BLE001 - 回查失败按私聊处理，不影响命令本身
+            log.warning(f"[{ctx.name}] chat info failed: {e}")
+            return False
+        if len(self._chat_kind_cache) > 500:
+            self._chat_kind_cache = {k: v for k, v in self._chat_kind_cache.items() if v[0] > now}
+        self._chat_kind_cache[chat_id] = (now + 600, is_group)
+        return is_group
 
     async def get_chat_members(self, ctx: BotContext, chat_id: str) -> list:
         """获取群聊全部成员（分页），返回规范化的 [{name, open_id}]。
