@@ -321,6 +321,8 @@
     "beta_form_case_startup": "Startup",
     "beta_form_case_data_short": "Data",
     "beta_form_reason": "Reason",
+    "beta_form_reason_placeholder": "Tell us why you want to join (required)",
+    "beta_form_reason_required": "Please enter your application reason",
     "beta_form_submit": "Submit",
     "whitelist_title": "Beta Access Required",
     "whitelist_desc": "Your {{platform}} account{{username}} does not have beta access yet.",

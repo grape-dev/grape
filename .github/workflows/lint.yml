@@ -30,11 +30,13 @@ jobs:
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
+        # Issue #4961 追加：内测申请弹窗（/static 第二入口）也走必填闸，本套件守它。
         run: |
           node tests/js/test_org_dispatch_ui_guards.js
           node tests/js/test_org_repo_branch_picker.js
           node tests/js/test_org_scope_repo_dropdown.js
           node tests/js/test_issue_4931_default_repo_entry.js
+          node tests/js/test_issue_205_beta_apply_persist.js
       - name: Vue view ref shadow guard (tests/js)
         # A template `ref="x"` sharing a name with `const x = ref(<non-null>)`
         # makes Vue overwrite the reactive state with the DOM node: lists render
@@ -501,6 +503,21 @@ jobs:
         # 三条断言分别守：失效保留行且仍放行 / 注销仍物理清除 / 失效入口不再出现整表 DELETE。
         run: |
           python -m pytest -q tests/mgmt/test_bind_cache_invalidation_no_403.py
+
+      - name: "Beta apply reason is mandatory on page and API (issue #4961)"
+        # 内测申请「申请理由」由选填改必填：本 step 守住三条不变量——空/纯空格/缺字段
+        # 一律 400 `REASON_REQUIRED` 且不转发上游；正常理由转发 trim 后的值；页面在发请求
+        # 之前就地拦截并提示（判定必须早于 fetch），词条 zh/en 双侧对称。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_4961_beta_apply_reason_required.py
+
+      - name: "Beta apply email chain regression (issue #4481)"
+        # Issue #4961 把 reason 变成必填后，本文件 9 个用例的 body 缺 reason 被入口闸短路
+        # （验码/转发/配额/指标/伪造账号名 全部 400，看着像链路坏了）。此前该文件 55 例
+        # 从未登记进 CI：改坏提交链路在任何 job 都不会变红，只能靠人工 pytest。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_4481_beta_apply_email.py
 
       - name: "OAuth auto-create whitelist + guard regression (issue #4468)"
         # 复审 Required：本单 15 例新增回归（helper 12 + route 守卫 3）此前只在本地跑过

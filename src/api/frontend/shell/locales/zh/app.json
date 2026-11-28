@@ -321,6 +321,8 @@
     "beta_form_case_startup": "创业",
     "beta_form_case_data_short": "数据分析",
     "beta_form_reason": "申请理由",
+    "beta_form_reason_placeholder": "请说明您为什么想加入内测（必填）",
+    "beta_form_reason_required": "请填写申请理由",
     "beta_form_submit": "提交申请",
     "whitelist_title": "账号尚未开通内测权限",
     "whitelist_desc": "您的{{platform}}账号{{username}}尚未获得内测权限。",

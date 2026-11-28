@@ -3327,6 +3327,9 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
     正式消费；转发失败不烧码，用户可原地重试。未配置时跳过校验并在响应里
     回 `email_configured=False` / `email_verified=False` 供前端提示。
 
+    Issue #4961：`reason`（申请理由）必填——trim 后为空直接 400 `REASON_REQUIRED`，
+    防止绕过前端直连接口提交无理由申请；转发上游用的是 trim 后的值。
+
     仅在「邮箱已验证」且转发成功时本地留痕（`grape_t_beta_apply_email`），
     供 OAuth 建号/登录后同步到账号安全邮箱。
 
@@ -3351,6 +3354,17 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
     if not ADMIN_BETA_APPLY_API_KEY:
         ba_metrics.record_submit("not_configured")
         raise HTTPException(status_code=503, detail={"code": 503, "message": "内测申请服务未配置"})
+
+    reason = (body.reason or "").strip()
+    if not reason:
+        # Issue #4961：申请理由必填。入口先 trim 再判空（纯空格同为空）；闸门置于
+        # 频率闸/验码预校验之前——非法输入不转发上游、不烧验证码、不占用户提交配额。
+        ba_metrics.record_submit("reason_required")
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "REASON_REQUIRED",
+            "message": "请填写申请理由",
+        })
 
     account_type = (body.accountType or "").strip().lower()
     account_name_key = (body.accountName or "").strip().lower()
@@ -3390,7 +3404,7 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
                 "email": body.email,
                 "identityType": body.identityType,
                 "phone": body.phone,
-                "reason": body.reason,
+                "reason": reason,
                 "surveyData": body.surveyData,
             },
             timeout=10.0

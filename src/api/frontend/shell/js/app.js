@@ -3546,8 +3546,8 @@ function openBetaApply() {
             </div>
           </div>
         </div>
-        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${I18N.t('app.login.beta_form_reason')} <span style="font-size:10px;color:var(--t3,#a0a0a0)">(${I18N.t('app.login.beta_form_optional_lower')})</span></div>
-        <textarea id="betaReason" rows="2" placeholder="${I18N.t('app.login.beta_form_optional')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none;resize:vertical;font-family:inherit"></textarea>
+        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${I18N.t('app.login.beta_form_reason')} <span style="color:var(--r,#dc2828)">*</span></div>
+        <textarea id="betaReason" rows="2" placeholder="${I18N.t('app.login.beta_form_reason_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none;resize:vertical;font-family:inherit"></textarea>
         <button id="betaSubmitBtn" onclick="app.submitBetaApply()" style="width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px">${I18N.t('app.login.beta_form_submit')}</button>
       </div>`;
     document.body.appendChild(overlay);
@@ -3818,6 +3818,9 @@ function openBetaApply() {
       if (!desc || cases3.length === 0) { showToast(I18N.t('app.login.beta_complete_desc')); return; }
       survey = { identity: 'other', description: desc, useCases: cases3 };
     }
+    // Issue #4961：申请理由必填——空/纯空格在发请求前拦截（与 /static-vue/beta-apply 页同口径；
+    // 草稿恢复路径同样走这里，不豁免）。判定必须早于下方 API.post。
+    if (!reason) { showToast(I18N.t('app.login.beta_form_reason_required')); return; }
     var btn = document.getElementById('betaSubmitBtn');
     btn.disabled = true; btn.textContent = I18N.t('app.login.beta_submitting');
     API.post('/settings/beta-apply/submit', {
@@ -3838,7 +3841,13 @@ function openBetaApply() {
         document.getElementById('betaApplyModal').remove();
       }
     }).catch(function(e) {
-      showToast(I18N.t('app.login.beta_submit_failed_prefix') + (errMsg(e) || e));
+      // Issue #4961：稳定 error_code 优先映射文案（handleResp 抛出的 Error 带 error_code；
+      // 否则英文界面会直接吃后端中文 message）
+      if (e && e.error_code === 'REASON_REQUIRED') {
+        showToast(I18N.t('app.login.beta_form_reason_required'));
+      } else {
+        showToast(I18N.t('app.login.beta_submit_failed_prefix') + (errMsg(e) || e));
+      }
       btn.disabled = false; btn.textContent = I18N.t('app.login.beta_submit');
     });
   }

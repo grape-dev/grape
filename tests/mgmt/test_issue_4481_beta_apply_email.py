@@ -321,6 +321,10 @@ def test_send_code_maps_rate_limit_to_429_with_error_code():
 # 5. 路由：提交
 # ===========================================================================
 
+# Issue #4961：申请理由成为必填项——本文件的提交 body 统一携带理由，保持「提交链路」
+# 断言（验码/转发/配额/指标/安全）仍然走到各自被测分支。
+_REASON = "agent pipeline trial"
+
 _ADMIN_CONSOLE = patch("src.kernel.config.ADMIN_CONSOLE_URL", "http://admin.test")
 _ADMIN_KEY = patch("src.kernel.config.ADMIN_BETA_APPLY_API_KEY", "k-4481")
 
@@ -332,7 +336,7 @@ def test_submit_skips_code_when_email_not_configured_but_records_unverified():
          patch("httpx.post", return_value=_fake_response(200, {"success": True})):
         r = client.post("/api/settings/beta-apply/submit", json={
             "accountType": "gitcode", "accountName": "kate", "email": email,
-            "identityType": "student", "surveyData": {"identity": "student"}})
+            "identityType": "student", "reason": _REASON, "surveyData": {"identity": "student"}})
     assert r.status_code == 200
     body = r.json()
     assert body["email_configured"] is False and body["email_verified"] is False
@@ -350,7 +354,7 @@ def test_submit_requires_code_when_email_configured():
          patch("httpx.post") as post:
         r = client.post("/api/settings/beta-apply/submit", json={
             "accountType": "gitcode", "accountName": "leo", "email": _email(),
-            "identityType": "student", "code": ""})
+            "identityType": "student", "reason": _REASON, "code": ""})
     assert r.status_code == 400
     assert r.json()["detail"]["error_code"] == "CODE_INVALID"
     post.assert_not_called()
@@ -370,7 +374,7 @@ def test_submit_does_not_consume_code_when_forwarding_fails():
          patch("httpx.post", return_value=_fake_response(502, {"success": False})):
         r = client.post("/api/settings/beta-apply/submit", json={
             "accountType": "gitcode", "accountName": "mia", "email": email,
-            "identityType": "student", "code": "123456"})
+            "identityType": "student", "reason": _REASON, "code": "123456"})
     assert r.status_code == 200
     assert r.json()["success"] is False
     assert calls == [False], "转发失败不得消费验证码（用户可原地重试）"
@@ -391,7 +395,7 @@ def test_submit_consumes_code_and_records_verified_email_on_success():
          patch("httpx.post", return_value=_fake_response(200, {"success": True})):
         r = client.post("/api/settings/beta-apply/submit", json={
             "accountType": "gitcode", "accountName": "Nina", "email": email,
-            "identityType": "student", "code": "123456"})
+            "identityType": "student", "reason": _REASON, "code": "123456"})
     assert r.status_code == 200
     body = r.json()
     assert body["success"] and body["email_verified"] is True
@@ -416,7 +420,7 @@ def test_submit_treats_upstream_business_error_as_failure():
          patch("httpx.post", return_value=_fake_response(200, {"error": "该账号已在申请中"})):
         r = client.post("/api/settings/beta-apply/submit", json={
             "accountType": "gitcode", "accountName": "quinn", "email": email,
-            "identityType": "student", "code": "123456"})
+            "identityType": "student", "reason": _REASON, "code": "123456"})
     assert r.status_code == 200
     assert r.json()["error"] == "该账号已在申请中"
     assert calls == [False], "上游业务拒绝不得消费验证码"
@@ -741,7 +745,7 @@ def test_forged_account_name_cannot_take_over_victim_account():
          patch("httpx.post", return_value=_fake_response(200, {"success": True})):
         r = client.post("/api/settings/beta-apply/submit", json={
             "accountType": "gitcode", "accountName": victim_login,
-            "email": attacker_email, "identityType": "student", "code": "123456"})
+            "email": attacker_email, "identityType": "student", "reason": _REASON, "code": "123456"})
     assert r.status_code == 200 and r.json()["email_verified"] is True, (
         "公开入口确实能写入一条候选留痕（验证码只证明攻击者能收自己的信）")
 
@@ -765,7 +769,7 @@ def test_submit_is_rate_limited_per_account(monkeypatch):
     monkeypatch.setattr(settings_mod, "_submit_now", lambda: clock[0])
     monkeypatch.setattr(settings_mod, "_submit_hits", {})
     body = {"accountType": "gitcode", "accountName": "flood_" + uuid.uuid4().hex[:6],
-            "email": _email("flood"), "identityType": "student"}
+            "email": _email("flood"), "identityType": "student", "reason": _REASON}
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=False), \
          _ADMIN_CONSOLE, _ADMIN_KEY, \
          patch("httpx.post", return_value=_fake_response(200, {"success": True})):
@@ -955,7 +959,7 @@ def test_metrics_record_submit_and_sync_results():
          patch("httpx.post") as post:
         r = client.post("/api/settings/beta-apply/submit", json={
             "accountType": "gitcode", "accountName": account_name, "email": app_email,
-            "identityType": "student", "code": ""})
+            "identityType": "student", "reason": _REASON, "code": ""})
     assert r.status_code == 400
     post.assert_not_called()
     assert reg.get_sample_value("grape_beta_apply_submit_total", {"result": "code_invalid"}) == 1.0
@@ -1036,7 +1040,7 @@ def test_send_code_and_submit_fail_closed_without_encryption_key():
          patch("httpx.post") as post:
         r = client.post("/api/settings/beta-apply/submit", json={
             "accountType": "gitcode", "accountName": "nokey", "email": _email("nokey"),
-            "identityType": "student", "code": "123456"})
+            "identityType": "student", "reason": _REASON, "code": "123456"})
     assert r.status_code == 503 and r.json()["detail"]["error_code"] == "CRYPTO_UNAVAILABLE"
     post.assert_not_called(), "密钥缺失时不得把明文邮箱转发出去"
 

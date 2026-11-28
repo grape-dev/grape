@@ -275,7 +275,7 @@
         </div>
       </div>
 
-      <div class="beta__step-title">{{ t('step_reason') }}</div>
+      <div class="beta__step-title">{{ t('step_reason') }} <span class="beta__req">*</span></div>
       <div class="beta__field">
         <textarea
           v-model="form.fReason"
@@ -567,6 +567,11 @@ function startCooldown(sec) {
   }, 1000)
 }
 
+// 提交失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
+const _SUBMIT_ERROR_KEYS = {
+  REASON_REQUIRED: 'err_reason',
+}
+
 // 发码失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
 const _CODE_ERROR_KEYS = {
   EMAIL_INVALID: 'err_code_email_invalid',
@@ -663,6 +668,8 @@ function submitForm() {
   if (!identity.value) return showToast(t('err_identity'))
   const surveyData = buildSurveyData()
   if (!surveyData) return showToast(t('err_required'))
+  // Issue #4961：申请理由必填——空/纯空格在发请求前拦截；草稿恢复路径同样走这里，不豁免
+  if (!form.fReason.trim()) return showToast(t('err_reason'))
 
   submitting.value = true
   const payload = {
@@ -704,8 +711,10 @@ function submitForm() {
       } else if (d.error) {
         showToast(d.error)
         submitting.value = false
-      } else if (d.detail && d.detail.message) {
-        showToast(d.detail.message)
+      } else if (d.detail) {
+        // Issue #4961：稳定 error_code 优先映射 i18n key（英文界面不吃后端中文 message）
+        const _key = _SUBMIT_ERROR_KEYS[d.detail.error_code]
+        showToast((_key && t(_key)) || d.detail.message || t('err_submit'))
         submitting.value = false
       } else {
         showToast(t('err_submit'))
