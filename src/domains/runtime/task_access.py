@@ -63,7 +63,8 @@ def _install(registry) -> bool:
                 "legacy": Counter(
                     LEGACY_METRIC,
                     "Task accesses allowed via owner fallback on legacy runtime rows "
-                    "(agent_runtimes.credential_id empty), drives credential backfill audit.",
+                    "(agent_runtimes row exists with credential_id empty/0), drives credential backfill audit. "
+                    "Tasks with no runtime row at all (unclaimed pool tasks, stale reclaims, dangling refs) are NOT counted.",
                     registry=registry,
                 ),
             }
@@ -147,12 +148,19 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
         _ctx = _dbreg.read_cursor_for("runtime")
     with _ctx as c:
         c.execute(
-            "SELECT t.user_id, t.account, t.runtime_id, r.credential_id "
+            "SELECT t.user_id, t.account, t.runtime_id, r.credential_id, r.id IS NULL "
             "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
             "WHERE t.id=?",
             (task_id,),
         )
         trow = c.fetchone()
+        # [架构守护 3.0 · M6 整改] trow[4]（r.id IS NULL）区分「任务无 runtime 绑定」
+        # （无主池任务 runtime_id=0 / stale 回收 / runtime 行被删的悬空引用）与「真
+        # legacy 行（runtime 行在但 credential_id 空/0）」。owner 退化放行两态同口径
+        # （同账号均放行，跨账号均拒绝），但 legacy 指标只对后者计数——前者是状态
+        # 变迁噪声（任务多半是 queued 待领，正常上报不会走到这），计入会污染
+        # 「credential_id 空行回填清点」信号。
+        _no_runtime_row = bool(trow[4]) if trow else False
         crow = None
         if trow:
             c.execute("SELECT scope, owner_name, owner_id FROM runtime_credentials WHERE id=?",
@@ -187,7 +195,10 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
     if not runtime_cred_id:
         if owner_match:
             _ensure_install()
-            _inc_legacy()
+            # M6：真 legacy 行（credential_id 空且 runtime 行存在）才计数；
+            # 无 runtime 绑定行（r.id IS NULL）不计——那是状态变迁噪声不是回填信号。
+            if not _no_runtime_row:
+                _inc_legacy()
             return
         _deny(task_id, credential_id, "cross_account")
     # 3) 同账号多设备（scope=user）：本账号任一凭据可读本账号任务

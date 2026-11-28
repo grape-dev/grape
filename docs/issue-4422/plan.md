@@ -2,7 +2,7 @@
 
 ## 核心：ensure_task_access(task_id, credential_id)
 
-新增 `src/domains/runtime/task_access.py`，单条 join 取
+新增 `src/domains/runtime/task_access.py`，锁内 2 条点查（任务 join 引擎 + 凭据行）取
 `agent_tasks LEFT JOIN agent_runtimes`（+ 凭据行），在 env 组装之前完成
 fail-closed 判定（顺序见 spec.md）。通过后才执行 `_collect_server_env`、
 #990 会话令牌追加、#1745 场景校正、LLM 凭据注入；拒绝路径不组装任何 env。

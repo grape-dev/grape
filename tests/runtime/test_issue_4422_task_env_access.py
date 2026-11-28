@@ -309,15 +309,22 @@ class TestDenyObservability:
 
     def test_metric_names_carry_grape_prefix(self):
         # [PR #2326 审查修复 · S1] 指标名必须带 grape_ 前缀（全仓 Counter 规范）
+        # [架构守护 3.0 · M4 整改] 原实现向全局 obs registry 注册后只清 _INSTALLS：
+        # collector 残留在 registry 上，同进程后续 _ensure_install 全部 Duplicated
+        # 静默失效（恰好是 install 语义用例声称修掉的污染面的另一半）。改为独立
+        # CollectorRegistry 自证（名称断言不变，用例私有 registry 随用例结束回收），
+        # 不再触碰全局 registry。
+        from prometheus_client import CollectorRegistry
+
         from src.domains.runtime import task_access as ta
         assert ta.DENIED_METRIC == "grape_runtime_task_access_denied_total"
         assert ta.LEGACY_METRIC == "grape_runtime_task_access_legacy_runtime_total"
-        from src.domains.insight.observability import registry
+        fresh = CollectorRegistry()
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(ta, "_INSTALLS", [])
-            ta._install(registry)
+            ta._install(fresh)
         # prometheus_client 会剥掉 Counter 名的 _total 后缀作为 metric name
-        _names = {m.name for m in registry.collect()}  # type: ignore[attr-defined]
+        _names = {m.name for m in fresh.collect()}
         assert ta.DENIED_METRIC[: -len("_total")] in _names
         assert ta.LEGACY_METRIC[: -len("_total")] in _names
 
@@ -559,3 +566,32 @@ class TestGlobalCredIssuanceClosed:
             st.create_runtime_credential(_B2(), user=admin_user)
         assert ei2.value.status_code == 403
         assert "only issue global" in str(ei2.value.detail)
+
+
+class TestM6LegacyMetricCountsOnlyTrueLegacyRows:
+    """[架构守护 3.0 · M6 整改回填] legacy 指标只计「runtime 行存在且 credential_id 空」。
+
+    17. 任务无 runtime 绑定行（runtime_id 指向不存在的 runtime，如 stale 回收后的
+        悬空引用 / 无主池任务）：同账号 owner 退化放行（与 legacy 同口径），但 legacy
+        计数不增加——那是状态变迁噪声，不是 credential_id 回填清点信号。
+    """
+
+    def test_dangling_runtime_ref_allows_owner_but_not_counted(self, world):
+        from src.domains.runtime import task_access as ta
+        _insert_task("t4422-m6", 987654321, "alice4422", "1001")  # 不存在的 runtime id
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ta, "_inc_legacy", lambda: pytest.fail("legacy must NOT increment for dangling runtime refs"))
+            r = _env(world["client"], "t4422-m6", world["alice"])
+        # alice 是任务归属人（owner 对齐）→ owner 退化放行 200；若误计数则直接 fail
+        assert r.status_code == 200, (r.status_code, r.text)
+
+    def test_true_legacy_row_still_counted(self, world):
+        counted = []
+        from src.domains.runtime import task_access as ta
+        _rid = _insert_legacy_runtime("b4422-legacy-m6")  # runtime 行存在, credential_id=0
+        _insert_task("t4422-m6b", _rid, "alice4422", "1001")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ta, "_inc_legacy", lambda: counted.append(1))
+            r = _env(world["client"], "t4422-m6b", world["alice"])
+        assert r.status_code == 200
+        assert counted == [1], "true legacy rows must still be counted"
