@@ -15,7 +15,7 @@ import threading
 import time
 
 from src.kernel.user_ids import has_user_id
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any
 
@@ -1666,14 +1666,106 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
 
 
 # ===================== Issues ==============
+
+# `/issues` 全量翻页会被 Agent 当成「每次任务都重爬一遍」的枚举接口：多台 worker
+# 以 state=all&per_page=100 从第 1 页翻到尾页循环，单页上游 1~3s，几十个并发同时压在
+# 上游 Git 平台上，占满 mgmt 线程池并让进程级 db_lock 排队（连 /api/health 都要排队数十秒）。
+# 这里做**进程内短 TTL 缓存**：同一仓库同一页在 TTL 内只打一次上游。
+# - **按仓库维度**（不含调用方 token）：同一页会被同一台 worker 的不同任务各请求一次，
+#   按 token 分桶等于零命中；平台对仓库读的授权在缓存之前完成（`_repo_token` 先解析，
+#   取不到凭据直接 424/502 抛出，根本走不到缓存），所以按仓库缓存与平台自身的授权边界一致；
+# - 只缓存成功返回（list/dict），异常照旧抛出，错误不被缓存；
+# - **不挂写路径失效**：写请求频次比读低两个数量级，挂上会把大缓存频繁清空（命中率跌到
+#   个位数，等于没缓存）；新鲜度改用 TTL 兜底，写后核对走单条 GET（不走缓存）；
+# - TTL 默认 300s（与既有 VCS 索引 TTL 同量级；env GRAPE_GITREPO_ISSUES_CACHE_TTL=0 可整体关闭）；
+# - 条目上限 512（env GRAPE_GITREPO_ISSUES_CACHE_MAX），超限按写入顺序淘汰 1/4。
+_ISSUES_LIST_CACHE_TTL = float(os.environ.get("GRAPE_GITREPO_ISSUES_CACHE_TTL", "300") or 0)
+_ISSUES_LIST_CACHE_MAX = int(os.environ.get("GRAPE_GITREPO_ISSUES_CACHE_MAX", "512") or 512)
+_issues_list_cache: dict[tuple, tuple[float, Any]] = {}
+_issues_list_cache_lock = threading.Lock()
+
+
+def _issues_cache_key(provider: str, owner: str, repo: str, state: str,
+                      page: int, per_page: int) -> tuple:
+    return (provider, (owner or "").lower(), (repo or "").lower(),
+            state, page, per_page)
+
+
+def _issues_cache_get(key: tuple):
+    if _ISSUES_LIST_CACHE_TTL <= 0:
+        return None
+    with _issues_list_cache_lock:
+        entry = _issues_list_cache.get(key)
+        if not entry:
+            return None
+        if entry[0] <= time.monotonic():
+            _issues_list_cache.pop(key, None)
+            return None
+        return entry[1]
+
+
+def _issues_cache_put(key: tuple, value):
+    """写入缓存并返回已序列化的字节（None = 未缓存）。
+
+    2026-11-27 实测：mgmt 主线程 100% 时间花在 FastAPI 的 `jsonable_encoder`——
+    100 条 issue 的大 JSON 每次请求都重新编码一遍，命中缓存也照样编码，事件循环
+    被序列化吃满（py-spy: MainThread → jsonable_encoder → serialize_response），
+    这才是"全站慢"的主因（GitCode 1.8s 只是次要）。所以缓存存**序列化后的字节**，
+    命中直接 `Response(bytes)` 返回，跳过一次完整编码。
+    """
+    if _ISSUES_LIST_CACHE_TTL <= 0 or not isinstance(value, (list, dict)):
+        return None
+    try:
+        _raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    with _issues_list_cache_lock:
+        if len(_issues_list_cache) >= max(16, _ISSUES_LIST_CACHE_MAX):
+            for _k in list(_issues_list_cache)[: max(4, _ISSUES_LIST_CACHE_MAX // 4)]:
+                _issues_list_cache.pop(_k, None)
+        _issues_list_cache[key] = (time.monotonic() + _ISSUES_LIST_CACHE_TTL, _raw)
+    return _raw
+
+
+def _issues_cache_invalidate(provider: str, owner: str, repo: str) -> int:
+    """按仓库作废所有分页条目（运维/测试手动失效用）。
+
+    注意：**不挂在写路径上**。实测 PATCH/close 合计 0.36 次/秒，挂上等于每 2.8 秒
+    清空整仓 80 页缓存，命中率被压到 6%，等于没有缓存。列表新鲜度改由 TTL 兜底，
+    写后核对请走单条 `GET /issues/{number}`（不走缓存）。"""
+    _head = (provider, (owner or "").lower(), (repo or "").lower())
+    with _issues_list_cache_lock:
+        _hit = [_k for _k in _issues_list_cache if _k[:3] == _head]
+        for _k in _hit:
+            _issues_list_cache.pop(_k, None)
+    return len(_hit)
+
+
+def clear_git_repo_issues_cache() -> int:
+    """清空 issues 列表缓存（运维/测试手动失效用），返回被清条目数。"""
+    with _issues_list_cache_lock:
+        _n = len(_issues_list_cache)
+        _issues_list_cache.clear()
+    return _n
+
+
 @router.get("/{owner}/{repo}/issues", operation_id="gitrepo_issues_list", summary="List issues", description="Lists repository issues (state open/closed/all filter, paged).")
 def list_issues(owner: str, repo: str, state: str = Query("open"),
                 page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=100),
                 user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     state = translate_query_state(p, state)
-    return _vcs_req(p, "GET", _vcs_url(owner, repo, "/issues",
+    _token = _repo_token(owner, repo, user, p)
+    _key = _issues_cache_key(p, owner, repo, state, page, per_page)
+    _hit = _issues_cache_get(_key)
+    if _hit is not None:
+        return Response(content=_hit, media_type="application/json")
+    _data = _vcs_req(p, "GET", _vcs_url(owner, repo, "/issues",
                                         {"state": state, "page": page, "per_page": per_page}, p),
-                    _repo_token(owner, repo, user, p))
+                     _token)
+    _raw = _issues_cache_put(_key, _data)
+    if _raw is not None:
+        return Response(content=_raw, media_type="application/json")
+    return _data
 
 
 @router.post("/{owner}/{repo}/issues", operation_id="gitrepo_issues_create", summary="Create issue", description="Creates an issue (title/body/assignee).", openapi_extra=_write_idempotency_contract())
