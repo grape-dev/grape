@@ -2992,8 +2992,9 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
             c = db.cursor()
             row = c.execute(
                 "SELECT event_seq, errors, runtime_id, pool_tag, pool_agent_type, agent_type "
-                "FROM agent_tasks WHERE id=? AND status='running' AND started_at=?",
-                (task_id, started_at)).fetchone()
+                "FROM agent_tasks WHERE id=? AND status='running' "
+                "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
+                (task_id, started_at, started_at)).fetchone()
             if not row:
                 db.commit()
                 return False
@@ -3010,11 +3011,12 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
                 "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, "
                 "created_at=?, errors=?"
                 f"{_qbs_sql} "
-                "WHERE id=? AND status='running' AND started_at=?",
+                "WHERE id=? AND status='running' "
+                "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
                 (_tag, _pool_type, datetime.now(timezone.utc).isoformat(),
                  json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False))
                 + _qbs_param
-                + (task_id, started_at))
+                + (task_id, started_at, started_at))
             if c.rowcount <= 0:
                 db.commit()
                 return False
@@ -3205,8 +3207,9 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
         with db_lock:
             row = db.cursor().execute(
                 "SELECT errors, runtime_id FROM agent_tasks "
-                "WHERE id=? AND status='running' AND started_at=?",
-                (task_id, started_at)).fetchone()
+                "WHERE id=? AND status='running' "
+                "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
+                (task_id, started_at, started_at)).fetchone()
             if not row:
                 return False
             _raw_errors, _runtime_id = row
@@ -3222,7 +3225,10 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
             errors=json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
             cascade_trigger="sweeper",
             # 与扫描条件同源的乐观条件：本轮观察到的执行（started_at）仍是当前执行才收口
-            expect_started_at=started_at)
+            # [ghost-running] started_at 缺失的幽灵态用 IS NULL 语义匹配，传
+            # `started_at=?`（None）在 SQL 里恒假，收口会静默失败、行永远留着。
+            expect_started_at=(None if not str(started_at or "").strip() else started_at),
+            expect_started_at_is_null=(not str(started_at or "").strip()))
     except Exception as e:
         log.warning(f"no_progress: finalize task {task_id} failed: {e}")
         return False
@@ -3365,7 +3371,8 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             # 显式 fetchall（不依赖 cursor 隐式迭代协议）：MySQLCompatCursor 曾缺
             # __iter__ → list(cursor) 在 MySQL 后端必抛 TypeError，扫描整体失效（Issue #3772）。
             c.execute(
-                "SELECT id, event_seq, runtime_id, started_at, skill, repo_key, env_extra, errors "
+                "SELECT id, event_seq, runtime_id, started_at, created_at, "
+                "skill, repo_key, env_extra, errors "
                 "FROM agent_tasks WHERE status='running'")
             rows = c.fetchall()
     except Exception as e:
@@ -3375,7 +3382,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     _reset_no_progress_scan_failure_streak()
     requeued = 0
     for row in rows or []:
-        tid, evt_seq, _rt_id, started_at, skill, repo_key, env_extra, errors = row
+        tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key, env_extra, errors = row
         task = {"skill": skill or "", "repo_key": repo_key or "",
                 "env_extra": env_extra or "{}"}
         try:
@@ -3387,8 +3394,16 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         except Exception:
             continue
         _started = _parse_iso_aware(started_at)
+        # [ghost-running] started_at 缺失的 running 行不得再被跳过：它既可能无引擎
+        # （重派复位 runtime_id=0）也无计时起点，跳过就等于永久放弃回收，而 claim 的
+        # 串行子查询仍把它当「同 Issue 正在执行」，该 Issue 后续任务永远排不上。
+        # 兜底口径：用 created_at（重派时会被刷新为回炉时刻）计时，并在诊断里标注。
+        _started_missing = False
         if _started is None:
-            continue  # 信息不足不判死（started_at 缺失/解析失败）
+            _started = _parse_iso_aware(created_at)
+            if _started is None:
+                continue  # started_at 与 created_at 都不可解析，信息不足不判死
+            _started_missing = True
         silent_sec = now - _started.timestamp()
         if silent_sec < threshold:
             continue
@@ -3456,6 +3471,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 "threshold": threshold,
                 "requeues": len(prior),
                 "limit": limit,
+                "started_at_missing": _started_missing,
                 "note": "no-progress requeue limit reached; "
                         "task finalized as failed(reason=no_progress)",
             }
@@ -3487,6 +3503,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             "threshold": threshold,
             "attempt": len(prior) + 1,
             "limit": limit,
+            "started_at_missing": _started_missing,
             "superseded_started_at": started_at,
             "note": "running task showed no progress within threshold; old execution "
                     "superseded (started_at reset) and requeued once",

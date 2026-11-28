@@ -5043,6 +5043,50 @@ def _write_task_big_fields(task_id: str, cols: dict, only_nonterminal: bool = Tr
         return False
 
 
+def task_owned_by_credential(task_id, credential_id) -> tuple:
+    """[ghost-running] Worker receipt ownership guard: is the task still bound to
+    an engine owned by the calling credential?
+
+    A task gets its runtime_id written atomically at claim time
+    (`UPDATE ... status='running', runtime_id=?, started_at=?`). Receipts such as
+    task_start / messages must only apply to tasks that are still bound to an
+    engine under the calling credential. Tasks already reset by a requeue
+    (runtime_id=0, started_at=NULL) must be rejected, otherwise a late receipt
+    flips a queued task back to running with no engine and no start timestamp,
+    producing a task row that no sweeper can ever reclaim and that blocks the
+    per-issue serial slot forever.
+
+    Returns (allowed, reason). Guard failures are fail-open: a broken guard must
+    not block worker reporting platform-wide, and update_task_status still fills
+    in started_at as a second line of defense.
+    """
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            row = c.execute(
+                "SELECT runtime_id FROM agent_tasks WHERE id=?",
+                (task_id,)).fetchone()
+            if not row:
+                return False, "task_not_found"
+            _rid = int(row[0] or 0)
+            if _rid <= 0:
+                return False, "no_engine_bound"
+            _cr = c.execute(
+                "SELECT credential_id FROM agent_runtimes WHERE id=?",
+                (_rid,)).fetchone()
+            if not _cr:
+                return False, "runtime_not_found"
+            _cid = int(_cr[0] or 0)
+            _caller = int(credential_id or 0)
+            if _cid and _caller and _cid != _caller:
+                return False, "credential_mismatch"
+            return True, ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"task_owned_by_credential({task_id},{credential_id}) failed, "
+                    f"fail-open: {e}")
+        return True, ""
+
+
 def update_task_status(task_id, status, **kw):
     """终态幂等(重放安全): 已终态则不再更新(见 tech-impl 2.2).
 
@@ -5063,6 +5107,9 @@ def update_task_status(task_id, status, **kw):
     # started_at，条件不满足即说明「本次观察到的旧执行已被新一轮取代」→ rowcount=0 放弃，
     # 不覆盖新执行。不传该关键字 = 原行为（无乐观条件）。
     _expect_started_at = kw.get("expect_started_at")
+    # [ghost-running] 幽灵态（running 且 started_at 为空）的乐观条件：`started_at=?`
+    # 传 None 在 SQL 里恒假，收口/重派必须能用 IS NULL 命中它，否则这些行无人回收。
+    _expect_started_at_is_null = bool(kw.get("expect_started_at_is_null"))
     from src.kernel.lock_instrument import lock_owner
     _big_cols = {col: kw[col] for col in _TASK_STATUS_BIG_COLS if col in kw}
     # ① 终态判定（短临界区）：已终态 → 仅在 pending 且本次带 payload 时补写大字段。
@@ -5078,6 +5125,10 @@ def update_task_status(task_id, status, **kw):
         if _expect_started_at is not None and str(row[2] or "") != str(_expect_started_at):
             log.info(f"update_task_status: optimistic started_at guard missed for task "
                      f"{task_id} (execution superseded), skip")
+            return
+        if _expect_started_at_is_null and str(row[2] or "").strip():
+            log.info(f"update_task_status: optimistic started_at(is null) guard missed for "
+                     f"task {task_id} (execution superseded), skip")
             return
         if row[0] in TASK_TERMINAL_STATUSES:
             if _big_cols and _task_big_is_pending(task_id):
@@ -5097,7 +5148,7 @@ def update_task_status(task_id, status, **kw):
     # ③ 终态/小字段 + 级联（短临界区；重新判定，并发终态赢家先行则短路）。
     with lock_owner(f"update_task_status:{task_id}"), db_lock:
         c = _rt_db.cursor()
-        c.execute("SELECT status, runtime_id FROM agent_tasks WHERE id=?", (task_id,))
+        c.execute("SELECT status, runtime_id, started_at FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
         if not row:
             return
@@ -5105,6 +5156,16 @@ def update_task_status(task_id, status, **kw):
             return
         sets = ["status=?"]
         params = [status]
+        # [ghost-running] running 是「已开始执行」的唯一语义载体：任何写 running 的路径
+        # 都必须在同一事务里落下 started_at，否则该行可能既无引擎归属（重派已把
+        # runtime_id 复位为 0）又没有计时起点 → 无进展巡检（_sweep_no_progress_tasks）
+        # 按 started_at 判据会直接跳过，任务永久停在 running 且占死同 Issue 串行位。
+        # 兜底口径：调用方没显式给 started_at 且现值也为空时，由服务端补写当前时刻。
+        _status_norm = str(status or "").strip().lower()
+        if _status_norm == "running" and not str(kw.get("started_at") or "").strip():
+            if not str(row[2] or "").strip():
+                sets.append("started_at=?")
+                params.append(datetime.now(timezone.utc).isoformat())
         if status in TASK_TERMINAL_STATUSES:
             # 终态才写 completed_at；非终态（running 等）不动它，
             # 否则运行中任务带 completed_at 脏值（2026-08-19 修复：task_start 曾把
@@ -5120,9 +5181,20 @@ def update_task_status(task_id, status, **kw):
         if _expect_started_at is not None:
             _where += " AND started_at=?"
             _where_params.append(_expect_started_at)
+        elif _expect_started_at_is_null:
+            # [ghost-running] 乐观条件支持「当前仍无开始时间」语义：幽灵态任务的
+            # started_at 为空，`started_at=?` 传 None 在 SQL 里恒假（= NULL），
+            # 无法命中，必须显式走 IS NULL 分支。
+            _where += " AND (started_at IS NULL OR started_at='')"
         c.execute(f"UPDATE agent_tasks SET {', '.join(sets)} WHERE {_where}",
                   params + _where_params)
-        if _expect_started_at is not None and (getattr(c, "rowcount", -1) or 0) == 0:
+        # [ghost-running] IS NULL 分支必须配同样的 rowcount 门：stage① 读到的「无开始
+        # 时间」在 ② 段锁外写大字段期间可能已被 recover_orphans / reap_stale_runtimes /
+        # requeue_task 复位并重新 claim（新 started_at）。此时 stage③ 命中 0 行，若继续
+        # 往下走就会扣新执行的 busy_slot、结算 session、把事件级联成 failed、吊销新执行
+        # 的 session token——与 #3741 用 rowcount 门防住的「旧执行收口打穿新执行」同类。
+        if ((_expect_started_at is not None or _expect_started_at_is_null)
+                and (getattr(c, "rowcount", -1) or 0) == 0):
             log.info(f"update_task_status: optimistic started_at guard missed for task "
                      f"{task_id} (execution superseded), skip terminal write")
             return
