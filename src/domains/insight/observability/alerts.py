@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -218,7 +219,27 @@ EVENT_RETENTION_DAYS = 90   # obs_alert_events 留存（只清已恢复的，见
 #      维度消失/规则停用/仓库脱离托管；
 #   4) 另有健康闸门：本批最新 last_seen 也早于窗口时（求值整体停摆）不做 stale 收敛。
 # 可用环境变量覆盖（上限仍受闸门约束），便于不同部署按自身停摆容忍度调整。
-STALE_FIRING_SECONDS = int(__import__("os").getenv("GRAPE_OBS_ALERT_STALE_SECONDS") or 6 * 3600)
+# 解析失败/非法值一律回落默认并打日志——绝不因为一次配置写错让模块 import 期炸掉。
+def _stale_window_default() -> int:
+    raw = str(os.environ.get("GRAPE_OBS_ALERT_STALE_SECONDS") or "").strip()
+    if not raw:
+        return 6 * 3600
+    try:
+        v = int(float(raw))
+    except (TypeError, ValueError):
+        log.warning(f"GRAPE_OBS_ALERT_STALE_SECONDS={raw!r} 非法，回落默认 6h")
+        return 6 * 3600
+    if v < 600:
+        # 下限取规则最长 for_sec(600s)：比"一轮 for_sec"还短会把正常触发中的告警收掉
+        log.warning(f"GRAPE_OBS_ALERT_STALE_SECONDS={v} 过小，按下限 600s 处理")
+        return 600
+    return v
+
+
+STALE_FIRING_SECONDS = _stale_window_default()
+# 收敛 UPDATE 按 id 分块（沿用仓内口径 `_ISSUE_VCS_ID_CHUNK=500`）：未分块的大 IN
+# 会撞后端变量上限（SQLite 999/32766），整轮一条都不收敛且被 except 吞掉。
+_SWEEP_UPDATE_CHUNK = 500
 
 STUCK_MINUTES = 22          # 与 dashboard.ops_overview / grape_task_stuck 一致
 FAILURE_WINDOW_SEC = 300
@@ -768,6 +789,10 @@ def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
         return 0
 
 
+def _source_of(row: Dict[str, Any]) -> str:
+    return str((row or {}).get("source") or "").strip().lower()
+
+
 def resolve_stale_events(max_stale_sec: Optional[int] = None,
                          now: Optional[datetime] = None) -> Dict[str, int]:
     """收敛"不可能仍在触发"的用户面 firing 事件，返回 {orphan, stale, total, skipped}。
@@ -799,9 +824,9 @@ def resolve_stale_events(max_stale_sec: Optional[int] = None,
         db, db_lock = db_pair("insight")
         c = db.cursor()
         with db_lock:
-            c.execute("SELECT id, dim_key, last_seen_at FROM obs_alert_events"
+            c.execute("SELECT id, dim_key, last_seen_at, source FROM obs_alert_events"
                       " WHERE status='firing' AND level='user' ORDER BY id ASC")
-        rows = [dict(zip(("id", "dim_key", "last_seen_at"), r)) for r in c.fetchall()]
+        rows = [dict(zip(("id", "dim_key", "last_seen_at", "source"), r)) for r in c.fetchall()]
         if not rows:
             return out
 
@@ -844,27 +869,39 @@ def resolve_stale_events(max_stale_sec: Optional[int] = None,
                 orphan += 1
                 hit.append(int(r["id"]))
                 continue
+            # `source='slo'` 的 last_seen 只在 SLO 求值轮次刷新，而 SLO 周期可配（下限 60s、无上限），
+            # 用 6h 闸门会在"周期>6h"时把仍在违约的事件判陈旧、下一轮又重开（新 id、first_fired 重置）。
+            # 这类 source 不做 stale 收敛（孤儿判定仍然适用：维度没了就该收）。
+            if _source_of(r) == "slo":
+                continue
             if evaluator_alive and seen_at is not None and seen_at < cutoff_dt:
                 stale += 1
                 hit.append(int(r["id"]))
+        updated = 0
         if hit:
-            ph = ",".join("?" * len(hit))
             with db_lock:
                 c2 = db.cursor()
-                # 带 status 乐观校验：快照与更新之间求值线程可能已刷新/重开该行
-                c2.execute(f"UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
-                           f" last_seen_at=?, updated_at=? WHERE id IN ({ph}) AND status='firing'",
-                           tuple([now_iso, now_iso, now_iso] + hit))
+                for i in range(0, len(hit), _SWEEP_UPDATE_CHUNK):
+                    _chunk = hit[i:i + _SWEEP_UPDATE_CHUNK]
+                    ph = ",".join("?" * len(_chunk))
+                    # 带 status 乐观校验：快照与更新之间求值线程可能已刷新/重开该行
+                    c2.execute(f"UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
+                               f" last_seen_at=?, updated_at=? WHERE id IN ({ph})"
+                               f" AND status='firing'",
+                               tuple([now_iso, now_iso, now_iso] + _chunk))
+                    updated += int(getattr(c2, "rowcount", 0) or 0)
                 db.commit()
-        if hit:
-            log.info(f"obs alert stale sweep: resolved {len(hit)} firing events "
-                     f"(orphan={orphan}, stale={stale})")
-    except Exception as e:
-        log.warning(f"obs alert stale sweep failed: {e}")
-        out.update({"orphan": orphan, "stale": stale, "total": 0})
+        out["total"] = updated
+        if updated:
+            log.info(f"obs alert stale sweep: resolved {updated} firing events "
+                     f"(orphan={orphan}, stale={stale}, candidates={len(hit)})")
+        out.update({"orphan": orphan, "stale": stale})
         return out
-    out.update({"orphan": orphan, "stale": stale, "total": len(hit)})
-    return out
+    except Exception as e:
+        # 分块后可能已有部分生效：回报已更新条数 + 抛出计数给调用方日志，不吞成 0
+        log.warning(f"obs alert stale sweep failed (updated={out.get('total', 0)}): {e}")
+        out.update({"orphan": orphan, "stale": stale})
+        return out
 
 
 def _open_events_cache(rule_ids: Optional[List[int]] = None) -> Dict[Tuple[int, str], Dict[str, Any]]:

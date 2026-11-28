@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.0",
-  "endpoint_count": 411,
-  "min_endpoint_count": 369,
+  "endpoint_count": 412,
+  "min_endpoint_count": 370,
   "groups": [
     "a2a",
     "agents",
@@ -38,6 +38,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "promote 2.3.0a1 -> 2.3.0 (release owner approved): 5 breaking changes finalized - labels array-only, comments envelope, contents 404 attribution, pulls-comments order default desc, skills_detail guard relocation; 4 new open operations",
-  "source_commit": "a1e9bc7fc"
+  "change_reason": "PR #2546: re-baseline after upstream endpoint drift (412 paths; no endpoint added by this PR)",
+  "source_commit": "8594336310"
 }

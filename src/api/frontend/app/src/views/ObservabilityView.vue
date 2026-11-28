@@ -5746,7 +5746,7 @@ onBeforeUnmount(function () {
 .obv-banner-btn { margin-left: auto; white-space: nowrap; padding: 4px 12px; }
 .obv-alerts-entry { display: flex; justify-content: flex-end; margin: 6px 0 2px; }
 .obv-devbadge { margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px;
-  border: 1px solid var(--line); color: var(--t3); }
+  border: 1px solid var(--b); color: var(--t3); }
 .obv-tokhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .obv-outcome { border-radius: 999px; padding: 1px 8px; font-size: 11px; }
 </style>

@@ -68,16 +68,6 @@ def _clean():
         db.commit()
 
 
-def _grant(repo_key):
-    db, db_lock = _pair()
-    owner, _, name = repo_key.split(":", 1)[1].partition("/")
-    with db_lock:
-        c = db.cursor()
-        c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join)"
-                  " VALUES (?,?,?,?,1,1)", (UID, repo_key, owner, name))
-        db.commit()
-
-
 def _event(rule_id, dim_key, repo_key, status, last_seen, severity="warning", level="user"):
     db, db_lock = _pair()
     with db_lock:
@@ -248,9 +238,9 @@ def test_stale_sweep_resolves_orphan_and_stale(monkeypatch):
     _event(7, "repo:gitcode:org/alert-alive", "gitcode:org/alert-alive", "firing", fresh)
 
     from src.domains.runtime import public as rt_public
-    # list_credential_rows 列序：(id, name, device_name, scope, owner_id, owner_name, status, ...)
-    monkeypatch.setattr(rt_public, "list_credential_rows",
-                        lambda: [(424343, "alive-dev", "", "user", "1", "u", "active", fresh)])
+    # 代码路径优先用窄原语 credential_ids_any()（(id, status) 两列）；打这条才在链路上
+    monkeypatch.setattr(rt_public, "credential_ids_any",
+                        lambda: [(424343, "active")])
 
     out = al.resolve_stale_events(now=now, max_stale_sec=6 * 3600)
     assert out["orphan"] == 1, out
@@ -264,3 +254,48 @@ def test_stale_sweep_resolves_orphan_and_stale(monkeypatch):
     assert rows["runtime:424242"] == "resolved"
     assert rows[f"repo:{REPO}"] == "resolved"
     assert rows["repo:gitcode:org/alert-alive"] == "firing"
+
+def test_sweep_skips_slo_source(monkeypatch):
+    """SLO 事件由 SLO 求值周期刷新（可配、无上限），不参与 stale 收敛（F6）。"""
+    from src.domains.runtime import public as rt_public
+
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=10)).isoformat()
+    _event(70, "slo:3", REPO, "firing", old)
+    _event(71, f"repo:{REPO}", REPO, "firing", old)
+    _event(72, "repo:gitcode:org/alert-fresh2", "gitcode:org/alert-fresh2", "firing", now.isoformat())
+    from src.kernel.owner_db import db_pair
+    db, lock = db_pair("insight")
+    with lock:                      # slo 行的 source 由 SLO 求值方写入
+        c = db.cursor()
+        c.execute("UPDATE obs_alert_events SET source='slo' WHERE rule_id=70")
+        db.commit()
+    monkeypatch.setattr(rt_public, "credential_ids_any", lambda: [])
+
+    out = al.resolve_stale_events(now=now, max_stale_sec=6 * 3600)
+    assert out["stale"] == 1 and out["total"] == 1, out
+    with lock:
+        c = db.cursor()
+        c.execute("SELECT status FROM obs_alert_events WHERE rule_id=70")
+        assert c.fetchone()[0] == "firing"
+
+
+def test_sweep_update_is_chunked(monkeypatch):
+    """分块 UPDATE：候选数超过单条语句变量上限也能全部收完（B1/F5）。"""
+    from src.domains.runtime import public as rt_public
+
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=10)).isoformat()
+    for i in range(60):
+        _event(100 + i, f"runtime:{500000 + i}", "", "firing", old)
+    monkeypatch.setattr(rt_public, "credential_ids_any", lambda: [])   # 全部凭据都不存在 → orphan
+    monkeypatch.setattr(al, "_SWEEP_UPDATE_CHUNK", 25)
+
+    out = al.resolve_stale_events(now=now, max_stale_sec=6 * 3600)
+    assert out["total"] == 60, out
+    from src.kernel.owner_db import db_pair
+    db, lock = db_pair("insight")
+    with lock:
+        c = db.cursor()
+        c.execute("SELECT COUNT(*) FROM obs_alert_events WHERE status='firing'")
+        assert int(c.fetchone()[0]) == 0

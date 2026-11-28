@@ -662,3 +662,11 @@ jobs:
         # guarded after merge.
         run: |
           python -m pytest -q tests/api/test_issue_2095_event_action_filter_seed.py
+      - name: Observability alerts visibility / stale sweep regression (PR #2546)
+        # The alert banner claimed "no alerts" for every project while alerts were firing:
+        # device-dimension events were dropped under ?repo=, the summary was derived from the
+        # paginated event list, repos missing from the user_repos sync cache were invisible, and
+        # orphan/stale firing rows never resolved. This suite pins all four scopes plus the
+        # sweep's level/source/chunking boundaries; it was local-only until now.
+        run: |
+          python -m pytest -q tests/insight/test_obs_alert_visibility_and_stale_sweep.py
