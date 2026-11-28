@@ -6,8 +6,11 @@
 #       bash scripts/pre_push_review.sh --quick   # 只跑门禁+影响面（跳过长测试）
 set -u
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-PY="${GRAPE_GUARD_PY:-python3}"
-[ -x "$HOME/tmp/testenv1/bin/python" ] && PY="$HOME/tmp/testenv1/bin/python"
+# PY 优先级（12:29 报告 M1 修复）：显式 GRAPE_GUARD_PY > 开发环境回退 > python3。
+# 此前机器特定回退会无条件覆盖显式指定（优先级反转），与 pre_commit_guard 行为不一致。
+PY="${GRAPE_GUARD_PY:-}"
+[ -z "$PY" ] && [ -x "$HOME/tmp/testenv1/bin/python" ] && PY="$HOME/tmp/testenv1/bin/python"
+[ -z "$PY" ] && PY=python3
 QUICK=0; [ "${1:-}" = "--quick" ] && QUICK=1
 
 echo "════ 预推统一扫描（三线 skill 本地等价）════"
@@ -97,11 +100,11 @@ fi
 echo "── [4/4] 基线对比（双跑差值本地等价：失败集 vs weekly-13 基线）"
 if [ $QUICK -eq 1 ]; then echo "  （quick 模式跳过）"; else
   $PY -m pytest -q --tb=no -p no:cacheprovider tests/mgmt/test_git_repo_api.py 2>/dev/null | grep FAILED | sort > /tmp/.push_failset.txt
-  if diff -q ~/tmp/wk13_base.txt /tmp/.push_failset.txt >/dev/null 2>&1; then
+  if diff -q "${GRAPE_GUARD_BASELINE:-$HOME/tmp/wk13_base.txt}" /tmp/.push_failset.txt >/dev/null 2>&1; then
     echo "  ✅ git_repo_api 失败集与 weekly-13 基线零差异"
   else
     echo "  ⚠️ 失败集相对基线有漂移（人工判别新增项是否 PR 引入）："
-    diff ~/tmp/wk13_base.txt /tmp/.push_failset.txt | head -8
+    diff "${GRAPE_GUARD_BASELINE:-$HOME/tmp/wk13_base.txt}" /tmp/.push_failset.txt | head -8
   fi
 fi
 
