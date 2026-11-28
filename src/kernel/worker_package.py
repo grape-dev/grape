@@ -331,6 +331,32 @@ def _is_runtime_state_file(path: str, name: str) -> bool:
     return False
 
 
+def _legacy_fingerprint_members() -> list[tuple[str, str]]:
+    """指纹侧 legacy 入口 shim 清单，取「包内实际落盘」的文件。
+
+    Issue #4925：构建态 shim 源在 ``packaging/legacy-entry-src``（MANIFEST 不含
+    packaging/，包内 src/runtime/* 仅构建期注入），安装态则只有解压出的
+    ``src/runtime/*``；两者若各按自己的树取源，会算出不同指纹（安装态计 0 条），
+    导致全新安装恒报 VERSION 不一致。改为优先枚举包内 ``src/runtime/*``：
+      - 安装态：直接哈希解压后的 src/runtime/*；
+      - 构建态（仓库树无 src/runtime）：回退 ``legacy_entry_members()`` 的源文件，
+        但其归档路径同为 ``src/runtime/*``、内容同一，故与安装态同源同值。
+    """
+    installed = os.path.join(ROOT, "src", "runtime")
+    if os.path.isdir(installed):
+        out: list[tuple[str, str]] = []
+        for root, dirs, files in os.walk(installed):
+            dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIR_NAMES)
+            for f in sorted(files):
+                if _is_runtime_state_file(root, f):
+                    continue
+                fp = os.path.join(root, f)
+                arc = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+                out.append((arc, fp))
+        return sorted(out)
+    return sorted(legacy_entry_members())
+
+
 def _manifest_version() -> str:
     """按 manifest 各文件内容 sha256 计算指纹（代码变更即变化，git 无关，多 master 一致）。
 
@@ -343,7 +369,9 @@ def _manifest_version() -> str:
         path = os.path.join(ROOT, item)
         if os.path.isdir(path):
             for root, dirs, files in os.walk(path):
-                dirs[:] = [d for d in dirs if d not in _EXCLUDE_DIR_NAMES]
+                # Issue #4925：固定遍历序，否则目录物理创建序进入 hash 输入，
+                # 同内容跨机/重建 checkout 指纹不可复现。
+                dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIR_NAMES)
                 for f in sorted(files):
                     if _is_runtime_state_file(root, f):
                         continue
@@ -367,8 +395,9 @@ def _manifest_version() -> str:
                     h.update(hashlib.sha256(fh.read()).hexdigest().encode("utf-8"))
             except Exception:
                 h.update(b"unreadable")
-    # legacy 入口 shim 也在包内，改了它必须让版本号变（否则设备不会重新拉包）
-    for arc, fp in legacy_entry_members():
+    # legacy 入口 shim 也在包内，改了它必须让版本号变（否则设备不会重新拉包）。
+    # Issue #4925：哈希源取包内实际落盘的 src/runtime/*（构建态回退源目录，同归档路径）。
+    for arc, fp in _legacy_fingerprint_members():
         h.update(arc.encode("utf-8"))
         try:
             with open(fp, "rb") as fh:
