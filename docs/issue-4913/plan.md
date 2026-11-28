@@ -9,7 +9,7 @@
    `dup_of`/`handoff_seq`/`dedup_reason`。
 4. `src/api/a2a_terminal_guard.py`：终态判定并入 Issue 原生 `state`，closed/终态
    集合对任意目标 agent 拒发，写 `issue_closed_terminal` 审计。
-5. `src/domains/runtime/engine/run_identity.py` + 迁移 `202611260018`：run_id
+5. `src/domains/runtime/engine/run_identity.py` + 迁移 `202611270006`：run_id
    注册表（`run_id` 主键）原子占位，冲突重试耗尽抛 `RunIdConflictError`。
 6. `src/kernel/time_utils.py`：新增 `utc_now_iso` / `canonical_attachments`；
    `utc_now_iso` 接入事件写入；`canonical_attachments` 接入 A2A 指纹语义摘要与
