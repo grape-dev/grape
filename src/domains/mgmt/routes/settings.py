@@ -19,7 +19,8 @@ from src.domains.mgmt.user import db as user_db
 
 from src.api.deps import (require_no_session_token, require_org_member,
                           require_org_member_or_admin,
-                          require_settings_runtime_owner_or_admin)
+                          require_settings_runtime_owner_or_admin,
+                          user_can_edit_runtime_tags)
 
 from src.kernel.config import log
 
@@ -1234,6 +1235,23 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
     uname = user.get("username") or ""
     user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else [])}
 
+    # Issue #4917：角色标签修改权限（读能力位）与写鉴权共用同一纯判定。
+    # 同一凭据 org 的成员角色在本次列表内只查一次，避免逐引擎重复访问 org_db。
+    _tag_perm_org_role: dict = {}
+
+    def _cred_org_role(org_id: str) -> str:
+        org_id = str(org_id or "").strip()
+        if not org_id:
+            return ""
+        if org_id not in _tag_perm_org_role:
+            try:
+                from src.domains.mgmt.user.org_db import get_member_role
+                _tag_perm_org_role[org_id] = get_member_role(str(user.get("id") or ""), org_id) or ""
+            except Exception as _e:  # noqa: BLE001
+                log.warning(f"settings: can_edit_tags org role check failed: {_e}")
+                _tag_perm_org_role[org_id] = ""
+        return _tag_perm_org_role[org_id]
+
     # 获取全部有效用户名，用于判断已删除用户的本地引擎
     valid_users = set()
     with db_lock:
@@ -1313,6 +1331,12 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
                                      "owner_name": "", "owner_id": "", "last_ip": ""}
         if not _visible_credential(cid, cred["scope"], cred["owner_name"], cred["owner_id"], from_repo_key(cred.get("repo_key", ""))):
             continue
+        # Issue #4917：逐条下发角色标签修改能力位（缺省 false 由前端保守处理）。
+        # 判定与写接口共用 user_can_edit_runtime_tags，禁止第二套口径。
+        _cred_org = str(cred.get("org_id") or "")
+        rt["can_edit_tags"] = user_can_edit_runtime_tags(
+            user, cid, owner_name=str(cred.get("owner_name") or ""),
+            org_id=_cred_org, org_role=_cred_org_role(_cred_org))
         if cid == 0:
             # Issue #4807：本机直连行只有「已安装」才是真实引擎。未安装/已卸载的残留行
             # 与建库默认种子锚行同样落库（installed=0），此处不得进引擎列表——隐藏判据

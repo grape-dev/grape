@@ -77,6 +77,7 @@
     "yes": "Yes",
     "no": "No",
     "role_tags": "Role Tags",
+    "tags_no_permission": "Insufficient permission to edit role tags. Contact the engine owner or an administrator.",
     "scene_tags": "Scene Tags",
     "scene": "Scene",
     "scene_tags_empty": "Select at least one scene",
@@ -225,7 +226,8 @@
     "scanning": "Scanning...",
     "tags_need_one": "Keep at least one role (All or any role); clearing them all is not allowed",
     "tags_scene_drop_confirm": "The current scene does not support these roles: {{roles}}. Saving will remove them. Continue?",
-    "tags_scene_none": "No role can be saved in the current scene ({{roles}} is not part of it); switch the scene or tick a role"
+    "tags_scene_none": "No role can be saved in the current scene ({{roles}} is not part of it); switch the scene or tick a role",
+    "tags_no_permission": "Insufficient permission to edit role tags. Contact the engine owner or an administrator."
   },
   "skill": {
     "no_desc": "No description",

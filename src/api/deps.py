@@ -431,6 +431,53 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
     return {**user, "is_platform_admin": False}
 
 
+def user_can_edit_runtime_tags(user: dict, credential_id: int, *,
+                               owner_name: str = "", org_id: str = "",
+                               org_role: str | None = None) -> bool:
+    """Issue #4917：角色标签修改权限纯判定（读能力位与写依赖共用唯一口径）。
+
+    判定矩阵（与写接口一致）：
+    - 本机直连引擎（`credential_id=0`）→ 任意登录用户 true；
+    - 平台管理员 → true；
+    - 凭据 `owner_name` 与当前 `username` 相等（忽略大小写）→ true；
+    - 凭据所属 org 的成员角色为 `owner`/`admin` → true；
+    - 其余 → false。
+
+    读侧（列表/详情 `can_edit_tags`）与写侧（`_check_runtime_owner_or_admin`）都只调用
+    本函数，禁止复制判定逻辑，避免「显示可编辑但保存 403」或反向误禁用。
+    `org_role` 可由调用方预先解析（列表逐条判定时按 org 缓存），缺省时本函数自行查询。
+    """
+    if not isinstance(user, dict):
+        return False
+    try:
+        cid = int(credential_id if credential_id is not None else 0)
+    except (TypeError, ValueError):
+        # 未知/非法凭据 id 不能按本机直连（0）放开
+        return False
+    if cid == 0:
+        # 本机直连：主控机资产，与个人凭据无归属关系（11-24 裁定）
+        return True
+    if user.get("is_platform_admin"):
+        return True
+    username = (user.get("username") or "").strip()
+    owner_name = (owner_name or "").strip()
+    if owner_name and username and owner_name.lower() == username.lower():
+        return True
+    org_id = str(org_id or "").strip()          # uuid；'' = 未归属哨兵
+    if org_id:
+        role = org_role
+        if role is None:
+            try:
+                from src.domains.mgmt.user.org_db import get_member_role
+                role = get_member_role(str(user.get("id") or ""), org_id)
+            except Exception as e:
+                log.warning(f"user_can_edit_runtime_tags: org role check failed: {e}")
+                role = ""
+        if role in ("owner", "admin"):
+            return True
+    return False
+
+
 def _check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
     """角色标签写权限（两个路由命名空间的依赖共用同一判定）。
 
@@ -461,19 +508,9 @@ def _check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
     if not cred:
         raise HTTPException(status_code=403, detail={"code": 403,
                                                      "message": "引擎凭据不存在或已注销，禁止修改角色标签"})
-    owner_name = (cred[0] or "").strip()
-    org_id = str(cred[1] or "").strip()      # uuid；'' = 未归属哨兵
-    uid = user.get("id") or 0
-    username = (user.get("username") or "").strip()
-    if owner_name and username and owner_name.lower() == username.lower():
+    if user_can_edit_runtime_tags(user, credential_id,
+                                  owner_name=str(cred[0] or ""), org_id=str(cred[1] or "")):
         return user
-    if org_id:
-        try:
-            from src.domains.mgmt.user.org_db import get_member_role
-            if get_member_role(str(uid), org_id) in ("owner", "admin"):
-                return user
-        except Exception as e:
-            log.warning(f"require_runtime_owner_or_admin: org role check failed: {e}")
     raise HTTPException(status_code=403, detail={"code": 403,
                                                   "message": "仅引擎凭据所有者（本人/组织管理员）或平台管理员可修改角色标签"})
 
