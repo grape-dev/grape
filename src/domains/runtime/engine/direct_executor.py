@@ -560,7 +560,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 delivery_sha=(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
                 if _is_inspector else "",
                 delivery_ref=(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "")
+                if _is_inspector else "",
+                no_progress_task={"repo_key": repo_key, "skill": skill_name or "",
+                                  "env_extra": env_extra},
+                event_seq=seq)
             if _is_inspector and _wt:
                 # Issue #1954 / #4423：direct 与 worker 共用 repogit 交付段的唯一装配实现
                 # （GRAPE_CASE_DIR / 交付 ref / 交付 sha / 产出方工作区 四键同源同口径）。
@@ -586,27 +589,22 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # 不是「只读会话」。任务置 failed 并在 completed_reason（result_text/errors）写明
     # workspace 不可用及原因，杜绝「工作区没建起来 → 标只读 → 任务 completed 缺交付物」。
     if _wt_wanted and not _wt:
-        _wu_reason = _wt_err
-        # Issue #4353：真冲突（拒绝降级）必须带稳定 error_code 上报，供调度侧聚合/告警；
-        # 同时**不**标只读——拒绝降级与只读标记互斥。
-        _conflict = {}
+        # Issue #4353/#5006：真冲突 → WORKSPACE_WORKTREE_CONFLICT；repo_base 网络/
+        # 超时失败 → GIT_FETCH_TIMEOUT/GIT_FETCH_NETWORK，二者必须可区分。
+        # 未抛异常而是返回 None 时，从失败现场补出 git 原文，避免错误面只剩泛化文案
+        # （Issue #5056 复审：与 worktree_failure_error() 同口径，不得只剩泛化占位文案）。
+        _wu_code = ""
+        _wu_detail = ""
         try:
-            from src.domains.runtime.engine import repogit as _rg4353
-            _conflict = _rg4353.degrade_refused(repo_key, issue_num=_gnum,
-                                               agent_type=agent_type)
-        except Exception as _crf:
-            log.warning(f"Exec agent: degrade refusal lookup failed: {_crf}")
-        if not _wu_reason:
-            # Issue #5056 复审：ensure_issue_worktree 返回 None（而非抛异常）时，
-            # 从失败现场还原阶段事实，让「无可校验基线」等原文进入 fail_task 文案，
-            # 与 worktree_failure_error() 同口径（不得只剩泛化占位文案）。
-            try:
-                _wu_reason = _rg4353.worktree_failure_error(
+            from src.domains.runtime.engine import repogit as _rg_code
+            _wu_code = _rg_code.worktree_failure_code(
+                repo_key, issue_num=_gnum, agent_type=agent_type)
+            if not _wt_err:
+                _wu_detail = _rg_code.worktree_failure_error(
                     repo_key, issue_num=_gnum, agent_type=agent_type)
-            except Exception as _wfe:
-                log.warning(f"Exec agent: worktree failure reason lookup failed: {_wfe}")
-        _wu_reason = _wu_reason or "ensure_issue_worktree returned no workspace"
-        _wu_code = (_conflict or {}).get("code") or ""
+        except Exception as _crf:
+            log.warning(f"Exec agent: worktree failure detail lookup failed: {_crf}")
+        _wu_reason = _wt_err or _wu_detail or "ensure_issue_worktree returned no workspace"
         _wu_msg = (f"[workspace_unavailable] Issue #{_gnum} {agent_type} 工作区不可用："
                    f"git worktree 创建失败（{_wu_reason[:300]}）；任务置 failed，"
                    f"不以只读 completed 收尾"

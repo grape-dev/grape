@@ -3007,6 +3007,24 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
         from src.domains.runtime.engine.service import release_busy_slot
     except Exception:
         release_busy_slot = None
+    # Issue #5006：重派前对 repo_base 做完整性检查，**仅损坏时**清理，避免下一轮
+    # clone 命中半成品目录；有效缓存保持不动（远端 worker 本地无该目录时自然 no-op）。
+    try:
+        with db_lock:
+            _rk_row = db.cursor().execute(
+                "SELECT repo_key FROM agent_tasks "
+                "WHERE id=? AND status='running' AND started_at=?",
+                (task_id, started_at)).fetchone()
+        _repo_key = (_rk_row[0] if _rk_row else "") or ""
+        if _repo_key:
+            from src.domains.runtime.engine import repogit as _repogit_heal
+            _heal = _repogit_heal.heal_repo_base_for_requeue(_repo_key)
+            if _heal.get("action") in ("cleaned", "cleanup_failed"):
+                log.warning(f"no_progress: repo_base check task={task_id} "
+                            f"repo={_repo_key} action={_heal.get('action')} "
+                            f"reason={((_heal.get('info') or {}).get('reason') or '-')}")
+    except Exception as _he:
+        log.warning(f"no_progress: repo_base check before requeue failed task={task_id}: {_he}")
     try:
         with db_lock:
             c = db.cursor()

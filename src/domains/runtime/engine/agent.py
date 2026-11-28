@@ -4174,7 +4174,11 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
                 if _is_inspector else "",
                 delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "")
+                if _is_inspector else "",
+                no_progress_task={"repo_key": task.get("repo_key") or "",
+                                  "skill": task.get("skill") or "",
+                                  "env_extra": env},
+                event_seq=task.get("event_seq"))
             # Issue #3752：建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
             # .project-info 物化、git 操作与 GRAPE_GIT_DIR 必须同源，否则「工作区建好了、
             # 会话却还在别的目录」会再次复现本单现场。
@@ -4202,15 +4206,16 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 # Issue #3482（C）：关闭 fail-open——需要工作区却没建起来 = 错误，
                 # 不得让任务以「只读会话」跑完再 completed（缺交付物却无报错）。
                 # （合并注：#3713 凭据侧不可用已在上面临断，此处为非凭据失败的兜底阻断。）
-                # Issue #4353：真冲突（拒绝降级）带稳定 error_code，供上游聚合/告警。
-                _refused = repogit.degrade_refused(
+                # Issue #4353/#5006：真冲突 → WORKSPACE_WORKTREE_CONFLICT；repo_base
+                # 网络/超时失败 → GIT_FETCH_TIMEOUT/GIT_FETCH_NETWORK，二者可区分。
+                _wt_code = repogit.worktree_failure_code(
                     task.get("repo_key") or "", issue_num=_num,
                     agent_type=task.get("agent_type") or "")
                 _wt_msg = (f"[workspace_unavailable] Issue #{_num} "
                            f"{task.get('agent_type') or ''} 工作区不可用：git worktree 创建失败；"
                            f"任务置 failed，不以只读 completed 收尾")
-                if _refused:
-                    _wt_msg += f"；error_code={_refused.get('code')}"
+                if _wt_code:
+                    _wt_msg += f"；error_code={_wt_code}"
                 log.error(f"task {tid} {_wt_msg}")
                 _res.dispose()
                 return {"_error": _wt_msg, "_started": False}

@@ -9,7 +9,8 @@
   辅助脚本读已注入的 `$BOT_GITCODE_TOKEN`（不落盘、随目录清理）。
 """
 
-import base64, errno, glob, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import base64, errno, glob, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+from datetime import datetime, timezone
 
 from src.kernel import config
 
@@ -461,7 +462,7 @@ def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
         parts.append(f"# grape workspace archive\n# path={issue_dir}\n"
                      f"# branch={branch} head={head} dirty_files={max(dirty, 0)}\n\n")
         r = _run_git(["-C", issue_dir, "diff", "HEAD", "--binary"], token=token)
-        if r is None:
+        if r is None or _is_git_timeout_result(r):
             raise RuntimeError("git diff HEAD failed")
         if (r.stdout or "").strip():
             parts.append("# --- git diff HEAD (tracked/staged) ---\n" + r.stdout + "\n")
@@ -1296,6 +1297,11 @@ def _transport_config_for(repo_key: str) -> "tuple[str, str]":
     return (card.clone_auth or "x_access_token"), (getattr(card, "ca_bundle", "") or "")
 
 
+#: 子进程自身超时的合成退出码（与 common `timeout(1)` 的 124 对齐），
+#: 与「进程起不来/其它异常」返回 None 区分开。
+_GIT_TIMEOUT_RETURN_CODE = 124
+
+
 def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
              provider: str = "", username: str = "", repo_key: str = "",
              ca_bundle: str = ""):
@@ -1347,9 +1353,79 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
     env["GIT_CONFIG_COUNT"] = str(_offset + len(_pairs))
     try:
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # Issue #5006：超时与「进程起不来/其它异常」必须可区分。返回带 124 的
+        # 合成结果而非 None，调用方据此落 GIT_FETCH_TIMEOUT，并保留可读原文。
+        log.warning(f"repogit git subprocess timed out after {timeout}s {args[:3]}")
+        return subprocess.CompletedProcess(
+            cmd, _GIT_TIMEOUT_RETURN_CODE, "",
+            f"git subprocess timed out after {timeout}s")
     except Exception as e:
         log.warning(f"repogit git exec failed {args[:3]}: {e}")
         return None
+
+
+# Issue #5006：基线 clone/fetch 的独立短超时。默认 120s，必须短于无进展看门狗
+# 阈值（默认 600s），否则卡住时看门狗先把任务判死并反复重派。
+GRAPE_GIT_CLONE_TIMEOUT_ENV = "GRAPE_GIT_CLONE_TIMEOUT"
+DEFAULT_GIT_CLONE_TIMEOUT = 120.0
+#: 与看门狗阈值之间保留的安全余量（秒）：前置步骤必须**先于**看门狗超时失败。
+GIT_CLONE_WATCHDOG_MARGIN = 30.0
+
+#: 基线阶段（repo_base）的稳定错误码（Issue #5006）。`WORKSPACE_WORKTREE_CONFLICT`
+#: 只保留给 `worktree add` 真冲突；网络/超时失败不得再复用它。
+GIT_FETCH_TIMEOUT = "GIT_FETCH_TIMEOUT"
+GIT_FETCH_NETWORK = "GIT_FETCH_NETWORK"
+
+
+def _positive_seconds(raw) -> "float | None":
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def git_clone_timeout(task: dict | None = None) -> float:
+    """基线 clone/fetch 的生效超时（秒）。
+
+    优先级：env `GRAPE_GIT_CLONE_TIMEOUT` > 默认 120s；再按任务的**生效**
+    no_progress 阈值（per-env/per-skill/per-repo/全局）收敛，保证前置步骤
+    总短于看门狗，避免「clone 卡住 → 看门狗重派 → 再卡」的连环。
+    """
+    configured = (_positive_seconds(os.environ.get(GRAPE_GIT_CLONE_TIMEOUT_ENV))
+                  or DEFAULT_GIT_CLONE_TIMEOUT)
+    try:
+        from src.domains.runtime.engine import task_timeout as _tt
+        threshold, _src = _tt.no_progress_timeout_sec(
+            task or {}, _tt.load_timeout_config())
+        configured = min(configured, max(1.0, float(threshold) - GIT_CLONE_WATCHDOG_MARGIN))
+    except Exception as e:  # noqa: BLE001 - 配置读取失败回落独立默认值
+        log.warning(f"repogit clone timeout resolve from watchdog failed: {e}")
+    return float(configured)
+
+
+def _is_git_timeout_result(result) -> bool:
+    """git 结果是否为本进程超时（合成 rc=124 / 专属 stderr）。"""
+    if result is None:
+        return False
+    try:
+        if int(getattr(result, "returncode", -1)) == _GIT_TIMEOUT_RETURN_CODE:
+            return True
+    except (TypeError, ValueError):
+        pass
+    err = ((getattr(result, "stderr", "") or "") + "\n"
+           + (getattr(result, "stdout", "") or "")).lower()
+    return "git subprocess timed out after" in err
+
+
+def classify_repo_base_error(result) -> str:
+    """基线阶段失败 → 稳定错误码：超时 `GIT_FETCH_TIMEOUT`，其余按网络类
+    `GIT_FETCH_NETWORK`（传输层/进程异常；鉴权仍由 credential 归因优先呈现）。"""
+    if _is_git_timeout_result(result):
+        return GIT_FETCH_TIMEOUT
+    return GIT_FETCH_NETWORK
+
 
 # Issue #455: 拉取网络抖动重试——偶发 HTTP/2 帧层错误 / 连接超时 / RPC failed，
 # 有限次退避重试可显著提升 0→1 安装/拉取成功率；4xx 权限/资源类快速失败不放大上游压力。
@@ -1374,11 +1450,13 @@ def _is_git_network_error(result) -> bool:
 def _run_git_retry(args: list, token: str = "", timeout: int = 900,
                        retries: int = 3, base_delay: float = 1.0, scheme: str = "",
                        provider: str = "", username: str = "", repo_key: str = "",
-                       ca_bundle: str = ""):
+                       ca_bundle: str = "", abort_on_timeout: bool = False):
     """执行 git；网络类错误有限次退避重试（默认 3 次：1s/2s/4s）。
 
     - 成功（returncode==0）立即返回；
     - 仅网络类错误重试；4xx（401/403/404）与非网络类立即返回；
+    - `abort_on_timeout=True` 时，子进程超时不再重试（Issue #5006：避免把
+      120s 超时放大成 3×120s，抢在看门狗之前失败）；
     - 全部重试失败返回最后一次结果（调用方按原有 None/非 0 逻辑降级）。
     Issue #3580：repo_key 透传，保证每次重试都用同一实例的 CA/鉴权方式。
     """
@@ -1390,6 +1468,10 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
                             ca_bundle=ca_bundle)
         if last is not None and last.returncode == 0:
             return last
+        if abort_on_timeout and _is_git_timeout_result(last):
+            log.warning(f"repogit git timed out (attempt {attempt + 1}/{retries}), "
+                        f"no retry to fail before no_progress watchdog: {args[:3]}")
+            return last
         if not _is_git_network_error(last):
             return last
         if attempt < retries - 1:
@@ -1400,9 +1482,133 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
             delay *= 2
     return last
 
+
+def _repo_base_event_log(event_seq, phase: str, repo_key: str, **fields) -> None:
+    """把 repo_base 起止/失败写入事件 agent_logs（Issue #5006 可见性）。
+
+    写失败只降级为 debug，不阻断基线准备——可见性不得反过来成为新的失败点。
+    """
+    if not event_seq:
+        return
+    try:
+        from src.domains.runtime.event_store import append_event_agent_logs
+        data = {"phase": phase, "repo_key": repo_key}
+        data.update({k: v for k, v in fields.items() if v is not None})
+        append_event_agent_logs(int(event_seq), [{
+            "type": "repo_base",
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "data": data,
+        }])
+    except Exception as e:  # noqa: BLE001
+        log.debug(f"repogit repo_base event log failed seq={event_seq}: {e}")
+
+
+def _cleanup_repo_base_dir(base: str, repo_key: str, reason: str = "") -> bool:
+    """删除损坏/半成品的 repo_base 目录（只允许在 workspace 仓根之下）。"""
+    if not base:
+        return False
+    try:
+        from src.kernel.repo_key import workspace_repo_dir
+        root = os.path.realpath(workspace_repo_dir(repo_key))
+        real = os.path.realpath(base)
+        if real == root or not real.startswith(root + os.sep):
+            log.warning(f"repogit repo_base cleanup refused (outside workspace): "
+                        f"repo={repo_key} base={real} root={root}")
+            return False
+        if os.path.isdir(real):
+            shutil.rmtree(real, ignore_errors=True)
+        elif os.path.exists(real):
+            os.remove(real)
+        ok = not os.path.exists(real)
+        log.warning(f"repogit repo_base cleanup repo={repo_key} base={real} "
+                    f"reason={reason or '-'} removed={ok}")
+        return ok
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"repogit repo_base cleanup failed repo={repo_key} base={base}: {e}")
+        return False
+
+
+def repo_base_integrity(repo_key: str) -> dict:
+    """只读检查本地 bare 基线是否完整可用（Issue #5006）。
+
+    返回 ``{repo_key, base, exists, healthy, reason}``：
+      - ``healthy=None`` 表示基线不存在（无缓存可清理）；
+      - ``healthy=False`` 表示存在但不可用（非目录 / 非 git / 非 bare / 无 remote），
+        调用方可安全清理重建；
+      - 只做廉价结构检查，不 fetch、不扫对象库全量。
+    """
+    out = {"repo_key": repo_key, "base": "", "exists": False,
+           "healthy": None, "reason": ""}
+    try:
+        base = repo_base_dir(repo_key)
+    except Exception as e:  # noqa: BLE001
+        out["reason"] = f"repo_base_dir failed: {e}"
+        return out
+    out["base"] = base
+    if not os.path.exists(base):
+        out["reason"] = "missing"
+        return out
+    out["exists"] = True
+    if not os.path.isdir(base):
+        out["healthy"] = False
+        out["reason"] = "not_a_directory"
+        return out
+    if not _is_git_dir(base):
+        out["healthy"] = False
+        out["reason"] = "not_a_git_dir"
+        return out
+    try:
+        bare = _run_git(["-C", base, "rev-parse", "--is-bare-repository"], timeout=30)
+        if bare is None or bare.returncode != 0:
+            out["healthy"] = False
+            out["reason"] = "rev_parse_failed"
+            return out
+        if (bare.stdout or "").strip().lower() != "true":
+            out["healthy"] = False
+            out["reason"] = "not_bare"
+            return out
+        remote = _run_git(["-C", base, "config", "--get", "remote.origin.url"], timeout=30)
+        if remote is None or remote.returncode != 0 or not (remote.stdout or "").strip():
+            out["healthy"] = False
+            out["reason"] = "remote_missing"
+            return out
+    except Exception as e:  # noqa: BLE001
+        out["healthy"] = False
+        out["reason"] = f"probe_failed: {e}"
+        return out
+    out["healthy"] = True
+    return out
+
+
+def heal_repo_base_for_requeue(repo_key: str) -> dict:
+    """重排前对 repo_base 做完整性检查，**仅在损坏时**清理重建用目录（Issue #5006）。
+
+    - 有效缓存（healthy=True）原样保留，避免误删；
+    - 不存在时返回 absent，不预建（由下一轮 ensure_repo_base 建）；
+    - 清理在仓级锁内完成，防止与并发建树互相踩。
+    """
+    info = repo_base_integrity(repo_key)
+    if not info.get("exists"):
+        return {"action": "absent", "info": info}
+    if info.get("healthy"):
+        return {"action": "kept", "info": info}
+    with _repo_lock(info.get("base") or repo_base_dir(repo_key)):
+        # 锁内复核：并发任务可能已重建出有效基线
+        info2 = repo_base_integrity(repo_key)
+        if not info2.get("exists"):
+            return {"action": "absent", "info": info2}
+        if info2.get("healthy"):
+            return {"action": "kept", "info": info2}
+        removed = _cleanup_repo_base_dir(info2.get("base") or "",
+                                        repo_key, info2.get("reason") or "")
+        return {"action": "cleaned" if removed else "cleanup_failed", "info": info2}
+
+
 def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                      agent_type: str = "", work_branch: str = "",
-                     _resolution_out: list | None = None) -> str | None:
+                     _resolution_out: list | None = None,
+                     no_progress_task: dict | None = None,
+                     event_seq=None) -> str | None:
     """确保本机 bare 基线存在并刷新（每机懒建立）。
 
     用 `git init --bare` + refspec 拉取到 `refs/remotes/origin/*`，而非 `--mirror`：
@@ -1411,17 +1617,29 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     Issue #3923：``issue_num``/``agent_type`` 下传后，init/remote add/fetch/异常各失败
     路径直接把现场写到 (repo, issue, agent) 三元组键——并发任务各自持有自己的 git
     原文，互不覆盖；不传时回落仓级键（历史行为）。
-    Issue #5056：``work_branch`` 下传后，裸仓 HEAD 用的基线与 ``ensure_issue_worktree``
+Issue #5056：``work_branch`` 下传后，裸仓 HEAD 用的基线与 ``ensure_issue_worktree``
     的 ``_resolve_base_branch`` 共用同一解析入口（resolved/requested/reason），
     禁止此处再自行传未校验的 ``main``。
 
     ``_resolution_out``：建树入口传入 list 时回填本次解析结果（resolved/requested/
     reason），调用方（``ensure_issue_worktree``）直接复用，避免同一次建树对
     ``_resolve_base_branch`` 重复解析两次（重复落盘/告警，Issue #5056 复审）。
+
+    Issue #5006：clone/fetch 使用独立短超时（默认 120s，env `GRAPE_GIT_CLONE_TIMEOUT`
+    可覆盖，并按任务生效的 no_progress 阈值收敛）；超时/网络失败分别落
+    `GIT_FETCH_TIMEOUT` / `GIT_FETCH_NETWORK`，不再写 `WORKSPACE_WORKTREE_CONFLICT`；
+    起止与失败写入事件 agent_logs（repo_key/耗时/git 退出码）。
     """
     base = repo_base_dir(repo_key)
     url = clone_url_for(repo_key)
     _scheme = _clone_auth_scheme_for(repo_key)
+    _timeout = git_clone_timeout(no_progress_task or {"repo_key": repo_key})
+    _t0 = time.time()
+    _repo_base_event_log(event_seq, "start", repo_key,
+                         base=base, timeout=_timeout, issue=str(issue_num or ""),
+                         agent=agent_type or "")
+    log.info(f"repo_base start repo_key={repo_key} issue={issue_num or '-'} "
+             f"agent={agent_type or '-'} timeout={_timeout:.0f}s")
     # 用户名按平台卡 clone_auth 派生（gitee=真实账号名），与地址同一个派生点
     from src.kernel.repo_key import parse_repo_key as _parse_rk
 
@@ -1448,37 +1666,59 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     except Exception as e:  # noqa: BLE001
         log.warning(f"repogit clone username resolve failed ({repo_key}): {e}")
         _clone_user = ""
+
+    def _fail(op: str, r, stderr: str):
+        code = classify_repo_base_error(r)
+        elapsed = round(time.time() - _t0, 3)
+        rc = getattr(r, "returncode", None) if r is not None else None
+        log.warning(f"repo_base fail repo_key={repo_key} op={op} elapsed={elapsed}s "
+                    f"git_exit={rc if rc is not None else '-'} error_code={code} "
+                    f"stderr={(stderr or '')[:300]}")
+        _repo_base_event_log(event_seq, "fail", repo_key, op=op, elapsed_sec=elapsed,
+                             git_exit=rc, error_code=code,
+                             stderr=(stderr or "")[:300])
+        _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, stderr,
+                                 issue_num=issue_num, agent_type=agent_type,
+                                 error_code=code)
+
     with _repo_lock(base):
         try:
+            _integ = repo_base_integrity(repo_key)
+            if _integ.get("exists") and not _integ.get("healthy"):
+                log.warning(f"repo_base corrupt repo_key={repo_key} base={base} "
+                            f"reason={_integ.get('reason') or '-'} -> cleanup and rebuild")
+                _repo_base_event_log(event_seq, "cleanup", repo_key,
+                                     reason=_integ.get("reason") or "")
+                _cleanup_repo_base_dir(base, repo_key, _integ.get("reason") or "")
             if not os.path.isdir(base):
                 os.makedirs(os.path.dirname(base), exist_ok=True)
                 r = _run_git_retry(["init", "--bare", base], token=token, scheme=_scheme,
-                              provider=_provider, username=_clone_user)
+                              provider=_provider, username=_clone_user,
+                              timeout=_timeout, abort_on_timeout=True)
                 if r is None or r.returncode != 0:
                     _stderr = (r.stderr if r is not None else "git exec failed") or ""
                     log.warning(f"repogit init failed {repo_key}: {_stderr[:300]}")
                     # Issue #3923：init 失败同样写失败现场——不写会导致
                     # worktree_failure_error 为空、任务不阻断而在无工作区状态继续执行
-                    _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, _stderr,
-                                             issue_num=issue_num, agent_type=agent_type)
+                    _fail("init", r, _stderr)
                     return None
                 r = _run_git_retry(["-C", base, "remote", "add", "origin", url], token=token, scheme=_scheme,
-                                provider=_provider, username=_clone_user)
+                                provider=_provider, username=_clone_user,
+                                timeout=_timeout, abort_on_timeout=True)
                 if r is None or r.returncode != 0:
                     _stderr = (r.stderr if r is not None else "git exec failed") or ""
                     log.warning(f"repogit remote add failed {repo_key}: {_stderr[:300]}")
-                    _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, _stderr,
-                                             issue_num=issue_num, agent_type=agent_type)
+                    _fail("remote_add", r, _stderr)
                     return None
             r = _run_git_retry(["-C", base, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*",
                                 "+refs/tags/*:refs/tags/*"], token=token, scheme=_scheme,
-                               provider=_provider, username=_clone_user)
+                               provider=_provider, username=_clone_user,
+                               timeout=_timeout, abort_on_timeout=True)
             if r is None or r.returncode != 0:
                 _stderr = (r.stderr if r is not None else "git exec failed") or ""
                 log.warning(f"repogit fetch failed {repo_key}: {_stderr[:300]}")
                 # Issue #3923：建树失败要能透传 git 原文与失败阶段（不落 not_configured）
-                _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, _stderr,
-                                         issue_num=issue_num, agent_type=agent_type)
+                _fail("fetch", r, _stderr)
                 return None
             # Issue #3923：裸仓 HEAD 必须在 refs/heads/* 下。历史现场里 HEAD 被写成
             # `ref: refs/remotes/origin/<baseline>`（远程跟踪引用），此后每次
@@ -1500,12 +1740,22 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                 repo_key=repo_key, stage="ensure_repo_base")
             if not _head.get("ok"):
                 log.warning(f"repogit bare HEAD unusable {repo_key}: {_head.get('detail', '')}")
+            elapsed = round(time.time() - _t0, 3)
+            log.info(f"repo_base done repo_key={repo_key} elapsed={elapsed}s git_exit=0")
+            _repo_base_event_log(event_seq, "done", repo_key, elapsed_sec=elapsed, git_exit=0)
             return base
         except Exception as e:
+            elapsed = round(time.time() - _t0, 3)
             log.warning(f"repogit ensure_repo_base failed {repo_key}: {e}")
+            log.warning(f"repo_base fail repo_key={repo_key} op=exception elapsed={elapsed}s "
+                        f"error_code={GIT_FETCH_NETWORK} stderr={str(e)[:300]}")
+            _repo_base_event_log(event_seq, "fail", repo_key, op="exception",
+                                 elapsed_sec=elapsed, error_code=GIT_FETCH_NETWORK,
+                                 stderr=str(e)[:300])
             # Issue #3923：异常兜底同样写失败现场，不得静默返回 None
             _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, f"ensure_repo_base exception: {e}",
-                                     issue_num=issue_num, agent_type=agent_type)
+                                     issue_num=issue_num, agent_type=agent_type,
+                                     error_code=GIT_FETCH_NETWORK)
             return None
 
 def ensure_repo_base_multi(linked_repos: list, token: str = "", env: dict = None) -> dict:
@@ -3970,7 +4220,7 @@ _LAST_WORKTREE_FAILURE_REPO_TTL = 900
 
 def _record_worktree_failure(repo_key: str, stage: str, stderr: str,
                              head_repair: dict = None, issue_num=None,
-                             agent_type: str = "") -> None:
+                             agent_type: str = "", error_code: str = "") -> None:
     key = _failure_key(repo_key, issue_num, agent_type)
     prev = _LAST_WORKTREE_FAILURE.get(key) or {}
     prev_stage = prev.get("stage") or ""
@@ -3987,6 +4237,7 @@ def _record_worktree_failure(repo_key: str, stage: str, stderr: str,
     _LAST_WORKTREE_FAILURE[key] = {
         "stage": stage,
         "stderr": (stderr or "").strip()[:600],
+        "error_code": (error_code or "").strip(),
         "head_repair": dict(head_repair or {}),
         "issue_num": str(issue_num or ""),
         "agent_type": agent_type or "",
@@ -4261,7 +4512,45 @@ def worktree_failure_error(repo_key: str, issue_num=None, agent_type: str = "",
     _refused = degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type)
     if _refused:
         parts.append(f"error_code={_refused.get('code') or WORKSPACE_WORKTREE_CONFLICT}")
+    elif fail.get("error_code"):
+        # Issue #5006：repo_base 网络/超时失败带 GIT_FETCH_*，不再冒充 worktree 冲突
+        parts.append(f"error_code={fail.get('error_code')}")
     return "；".join(parts)
+
+
+def worktree_failure_code(repo_key: str, issue_num=None, agent_type: str = "") -> str:
+    """建树失败的结构化 error_code（Issue #5006 统一入口）。
+
+    优先级与错误面一致：本轮「拒绝降级」的 code（真冲突）> 失败现场记录的具体
+    code（repo_base 的 GIT_FETCH_TIMEOUT/NETWORK）> 空串（沿用既有告警路径）。
+    """
+    refused = degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type)
+    if refused:
+        return refused.get("code") or WORKSPACE_WORKTREE_CONFLICT
+    fail = worktree_last_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
+    return str((fail or {}).get("error_code") or "")
+
+
+def _ensure_repo_base_with_context(repo_key: str, token: str, issue_num, agent_type: str,
+                                   no_progress_task: dict | None = None,
+                                   event_seq=None, work_branch: str = "",
+                                   resolution_out: list | None = None) -> str | None:
+    """调用 ensure_repo_base 并传递 #5006/#5056 上下文；兼容仅接受旧签名的注入/测试替身。"""
+    kwargs = {}
+    try:
+        params = inspect.signature(ensure_repo_base).parameters
+        if "no_progress_task" in params:
+            kwargs["no_progress_task"] = no_progress_task
+        if "event_seq" in params:
+            kwargs["event_seq"] = event_seq
+        if "work_branch" in params:
+            kwargs["work_branch"] = work_branch
+        if "_resolution_out" in params:
+            kwargs["_resolution_out"] = resolution_out
+    except (TypeError, ValueError):
+        pass
+    return ensure_repo_base(repo_key, token, issue_num=issue_num,
+                            agent_type=agent_type, **kwargs)
 
 
 def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str = "",
@@ -4269,7 +4558,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                           strict_override=None, delivery_branch: str = "",
                           delivery_info=None, pr_number="",
                           delivery_sha: str = "", delivery_ref: str = "",
-                          strict_delivery: bool = True) -> str | None:
+                          strict_delivery: bool = True,
+                          no_progress_task: dict | None = None,
+                          event_seq=None) -> str | None:
     """确保共享基线 + Issue 级 worktree（任务 cwd）。已存在则**过闸门后**复用。
 
     work_branch 由调用方从 env_extra["GRAPE_WORK_BRANCH"] 传入（API 服务器从 MySQL 读取后注入）。
@@ -4311,10 +4602,12 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
         # Issue #3923：issue/agent 下传 ensure_repo_base，init/remote add/fetch/异常
         # 失败直接写 (repo, issue, agent) 三元组键——并发任务各自持有自己的 git 原文，
         # 不再经过「仓级 → 三元组」复制（后写覆盖先写的竞态随之消失）。
-        base = ensure_repo_base(repo_key, token, issue_num=issue_num,
-                                agent_type=agent_type,
+        base = _ensure_repo_base_with_context(
+                                repo_key, token, issue_num, agent_type,
+                                no_progress_task=no_progress_task,
+                                event_seq=event_seq,
                                 work_branch=work_branch,
-                                _resolution_out=_base_resolution) or (_base_dir if _is_git_dir(_base_dir) else None)
+                                resolution_out=_base_resolution) or (_base_dir if _is_git_dir(_base_dir) else None)
     if not base:
         return None
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
