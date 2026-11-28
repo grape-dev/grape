@@ -1,0 +1,483 @@
+# -*- coding: utf-8 -*-
+"""A2A 派发幂等：fingerprint 去重 + closed Issue 门禁（Issue #4909）。
+
+背景（反馈 id 18252）：同一 Issue 相邻 1s 内两次相同 payload 的 a2a_event
+会生成两个 task（``t_8b3603497f3f`` / ``t_9d457baffe1a``），第二个在下游已
+推进后才启动，造成重复交办。
+
+本模块提供两个单点能力：
+
+1. **fingerprint 幂等**：哨兵键 = ``repository + issue_number + agent +
+   payload 规范化摘要``。键写入 events.payload（``dispatch_fingerprint``）并
+   同步登记 ``grape_t_a2a_dispatch_fingerprint`` 台账；台账
+   ``UNIQUE(repo_key, fingerprint)`` 保证并发多路派发只落一个任务，窗口过期
+   后可重派（失败/取消同样允许重派）。
+2. **closed Issue 门禁**：派发前读取 Issue 实时状态，closed 即拒绝并落
+   ``event_skipped(reason=issue_closed)``，禁止静默建任务。
+
+⚠️ 本模块的去重键命名空间为 ``a2afp:`` / ``dispatch_fingerprint``——与
+#4385 PR 评审去重（``prrev:`` / ``_pr_review_dedupe_keys``）完全隔离，禁止
+互相复用或改写对方的 key。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from datetime import datetime, timezone
+
+from src.kernel.config import log
+
+__all__ = [
+    "A2A_FINGERPRINT_WINDOW_SECONDS",
+    "A2A_FINGERPRINT_DUPLICATE_REASON",
+    "A2A_ISSUE_CLOSED_REASON",
+    "canonical_payload",
+    "compute_dispatch_fingerprint",
+    "fingerprint_window_seconds",
+    "find_fingerprint_duplicate",
+    "claim_dispatch_fingerprint",
+    "bind_dispatch_fingerprint",
+    "release_dispatch_fingerprint",
+    "record_fingerprint_skip",
+    "record_issue_closed_skip",
+    "is_issue_closed_state",
+    "check_issue_closed",
+]
+
+# 窗口默认 120s，与 a2a_dispatch_guard 的幂等窗口同口径；允许 1–3600 覆盖。
+A2A_FINGERPRINT_WINDOW_SECONDS = 120
+A2A_FINGERPRINT_DUPLICATE_REASON = "duplicate_fingerprint"
+A2A_ISSUE_CLOSED_REASON = "issue_closed"
+
+# 参与 fingerprint 的 payload 摘要必须剔除易变字段：同一 payload 1s 内两次
+# 派发只因 source_seq/时间戳不同不应被判为不同请求。idempotency_key /
+# fingerprint 本身是幂等元数据，不参与摘要（避免「换 key 绕过去重」）。
+_VOLATILE_KEYS = frozenset({
+    "source_seq", "source_event_seq", "ref_seq", "event_seq", "seq",
+    "exclude_event_seq", "timestamp", "created_at", "updated_at", "started_at",
+    "completed_at", "idempotency_key", "fingerprint", "dispatch_fingerprint",
+    "force", "queue", "allow_queue", "run_id", "generation", "nonce",
+    "_a2a_queue", "_not_before", "_reissue", "_reissue_from",
+})
+
+# 命中即跳过的任务状态；failed/cancelled/timeout 允许立即重派（与 #1770 口径一致）。
+_HIT_STATUSES = ("pending", "queued", "dispatched", "running", "completed")
+
+A2A_FINGERPRINT_TABLE = "grape_t_a2a_dispatch_fingerprint"
+
+_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_a2a_dispatch_fingerprint (
+    id VARCHAR(64) NOT NULL PRIMARY KEY,
+    repo_key VARCHAR(255) NOT NULL,
+    fingerprint VARCHAR(80) NOT NULL,
+    issue_id VARCHAR(64) NOT NULL DEFAULT '',
+    agent_type VARCHAR(32) NOT NULL DEFAULT '',
+    event_seq BIGINT NOT NULL DEFAULT 0,
+    status VARCHAR(32) NOT NULL DEFAULT 'claimed',
+    window_seconds INTEGER NOT NULL DEFAULT 120,
+    first_seen_at VARCHAR(40) NOT NULL DEFAULT '',
+    last_seen_at VARCHAR(40) NOT NULL DEFAULT '',
+    UNIQUE (repo_key, fingerprint)
+)
+"""
+
+_table_ready = False
+
+
+def _rt_pair():
+    from src.kernel.owner_db import db_pair
+    return db_pair("runtime")
+
+
+def _ensure_table() -> None:
+    """台账表惰性建表（迁移未跑/测试库首用兜底），幂等。"""
+    global _table_ready
+    if _table_ready:
+        return
+    try:
+        db, lock = _rt_pair()
+        with lock:
+            c = db.cursor()
+            c.execute(_TABLE_DDL)
+            db.commit()
+        _table_ready = True
+    except Exception as exc:  # noqa: BLE001 - 建表失败不阻断去重（退化为事件扫描）
+        log.warning(f"a2a fingerprint: ensure ledger table failed (degrade to event scan): {exc}")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_ts(value):
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(
+            tzinfo=timezone.utc)
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    from src.kernel.time_utils import normalize_event_time
+    try:
+        dt = datetime.fromisoformat(str(normalize_event_time(raw)).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def fingerprint_window_seconds() -> int:
+    raw = str(os.environ.get("A2A_FINGERPRINT_WINDOW_SECONDS") or "").strip()
+    if not raw:
+        return A2A_FINGERPRINT_WINDOW_SECONDS
+    try:
+        val = int(raw)
+    except ValueError:
+        log.warning(f"invalid A2A_FINGERPRINT_WINDOW_SECONDS {raw!r}, fallback to "
+                    f"{A2A_FINGERPRINT_WINDOW_SECONDS}")
+        return A2A_FINGERPRINT_WINDOW_SECONDS
+    if val < 1:
+        log.warning("A2A_FINGERPRINT_WINDOW_SECONDS below 1, clamped to 1")
+        return 1
+    if val > 3600:
+        log.warning("A2A_FINGERPRINT_WINDOW_SECONDS above 3600, clamped to 3600")
+        return 3600
+    return val
+
+
+def _canon(value):
+    """递归规范化：dict 按 key 排序并剔除易变键；list 保持顺序。"""
+    if isinstance(value, dict):
+        return {str(k): _canon(v) for k, v in sorted(value.items())
+                if str(k) not in _VOLATILE_KEYS}
+    if isinstance(value, (list, tuple)):
+        return [_canon(v) for v in value]
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex()
+    return value
+
+
+def canonical_payload(payload) -> str:
+    """payload 规范化 JSON 摘要（排序键 + 紧凑分隔符 + 剔除易变字段）。"""
+    if not isinstance(payload, dict):
+        payload = {}
+    return json.dumps(_canon(payload), ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
+def compute_dispatch_fingerprint(repository, issue_number, agent, payload) -> str:
+    """派发 fingerprint：``a2afp:<sha256(repository|issue|agent|canonical payload)>``。
+
+    返回 32 位十六进制摘要（``a2afp:`` 前缀 40 位，落在台账 80 位上界内）。
+    """
+    import re
+    repo = str(repository or "").strip().lower()
+    num = str(issue_number or "").strip().lstrip("#")
+    role = str(agent or "").strip().lower()
+    raw = f"{repo}|{num}|{role}|{canonical_payload(payload)}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return "a2afp:" + digest
+
+
+def _issue_num(issue_number) -> str:
+    return str(issue_number or "").strip().lstrip("#")
+
+
+# ---------------------------------------------------------------------------
+# 事件账本扫描（预检 / 台账缺失时兜底）
+# ---------------------------------------------------------------------------
+
+def find_fingerprint_duplicate(repo_key: str, issue_number, agent: str,
+                               fingerprint: str, window_seconds: int | None = None,
+                               exclude_seq: int = 0, statuses=None) -> dict:
+    """窗口内同 fingerprint 的已派发事件（``{seq,status,created_at,fingerprint}``）。
+
+    扫描 events 近期行（seq DESC 有界），payload 兼容紧凑/带空格两种序列化形态；
+    created_at 经 ``normalize_event_time`` 归一后比对窗口。查询异常返回 {}（放行，
+    由原子台账兜底）。
+    """
+    if not (repo_key and fingerprint):
+        return {}
+    window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
+    if window <= 0:
+        return {}
+    cutoff = datetime.now(timezone.utc).replace(microsecond=0)
+    from datetime import timedelta
+    cutoff = cutoff - timedelta(seconds=window)
+    num = _issue_num(issue_number)
+    compact = f'%"dispatch_fingerprint":"{fingerprint}"%'
+    spaced = f'%"dispatch_fingerprint": "{fingerprint}"%'
+    try:
+        from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
+        with _es_lock:
+            c = _es_db.cursor()
+            c.execute(
+                "SELECT seq, status, created_at, payload FROM events "
+                "WHERE repo_key=? AND issue_id IN (?, ?) AND event_type='a2a_event' "
+                "AND (payload LIKE ? OR payload LIKE ?) ORDER BY seq DESC LIMIT 200",
+                (repo_key, f"#{num}", num, compact, spaced))
+            rows = c.fetchall() or []
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a fingerprint: event scan failed (allow-through): {exc}")
+        return {}
+    _allowed = tuple(statuses) if statuses else _HIT_STATUSES
+    for seq, status, created_at, payload_raw in rows:
+        if exclude_seq and int(seq or 0) == int(exclude_seq):
+            continue
+        if str(status or "").strip() not in _allowed:
+            continue
+        try:
+            _p = json.loads(payload_raw or "{}")
+        except Exception:
+            _p = {}
+        if not isinstance(_p, dict):
+            continue
+        if str(_p.get("dispatch_fingerprint") or "") != fingerprint:
+            continue
+        # agent 维度已在 fingerprint 内，无需重复比对。窗口按事件创建时间判定。
+        dt = _parse_ts(created_at)
+        if dt is None or dt < cutoff:
+            continue
+        return {"seq": int(seq or 0), "status": str(status or ""),
+                "created_at": created_at, "fingerprint": fingerprint}
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# 台账：UNIQUE(repo_key, fingerprint) 原子占位（并发唯一 + 窗口过期重派）
+# ---------------------------------------------------------------------------
+
+def _row_id(repo_key: str, fingerprint: str) -> str:
+    return hashlib.sha256(f"{repo_key}|{fingerprint}".encode("utf-8")).hexdigest()[:32]
+
+
+def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
+                               fingerprint: str, window_seconds: int | None = None) -> tuple:
+    """尝试占位 fingerprint。
+
+    返回 ``("claimed", 0)`` 表示本路派发获得执行权；
+    ``("duplicate", {"seq": N, "status": "...", "fingerprint": ...})`` 表示窗口内
+    已有派发（同键并发只有一路成功）；``("degraded", 0)`` 表台账不可用时放行。
+    """
+    if not (repo_key and fingerprint):
+        return "claimed", 0
+    window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
+    _ensure_table()
+    now = _now_iso()
+    cutoff = datetime.now(timezone.utc).replace(microsecond=0)
+    from datetime import timedelta
+    cutoff_s = (cutoff - timedelta(seconds=max(window, 1))).isoformat()
+    num = _issue_num(issue_number)
+    _row = _row_id(repo_key, fingerprint)
+    try:
+        db, lock = _rt_pair()
+        with lock:
+            c = db.cursor()
+            # 1) 首次插入（唯一键兜底并发）：INSERT 失败即已有行。
+            try:
+                c.execute(
+                    "INSERT INTO grape_t_a2a_dispatch_fingerprint "
+                    "(id, repo_key, fingerprint, issue_id, agent_type, event_seq, status, "
+                    "window_seconds, first_seen_at, last_seen_at) "
+                    "VALUES (?,?,?,?,?,0,'claimed',?,?,?)",
+                    (_row, repo_key, fingerprint, f"#{num}", str(agent or ""),
+                     window, now, now))
+                db.commit()
+                return "claimed", 0
+            except Exception:  # noqa: BLE001 - 唯一键冲突/方言差异统一走复查
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            # 2) 已有行：窗口过期则条件 UPDATE 抢占（原子，只有一路 rowcount=1）。
+            c.execute(
+                "UPDATE grape_t_a2a_dispatch_fingerprint "
+                "SET last_seen_at=?, event_seq=0, status='claimed', window_seconds=?, "
+                "first_seen_at=? WHERE repo_key=? AND fingerprint=? AND first_seen_at < ?",
+                (now, window, now, repo_key, fingerprint, cutoff_s))
+            if int(getattr(c, "rowcount", 0) or 0) > 0:
+                db.commit()
+                return "claimed", 0
+            db.commit()
+            c.execute(
+                "SELECT event_seq, status, first_seen_at FROM "
+                "grape_t_a2a_dispatch_fingerprint WHERE repo_key=? AND fingerprint=? LIMIT 1",
+                (repo_key, fingerprint))
+            row = c.fetchone()
+        if row:
+            _seq = int(row[0] or 0)
+            _status = str(row[1] or "")
+            # 占位尚未绑定事件（seq=0/claimed）→ 视为同窗口在途，返回幂等。
+            if _seq <= 0:
+                return "duplicate", {"seq": _seq, "status": _status or "claimed",
+                                     "fingerprint": fingerprint}
+            # 台账行可能指向已被清理/删除的事件（窗口过期清理、测试库 reset、
+            # 历史 task 清理）→ 回读事件真实状态：
+            # 活跃/完成才判重复；failed/cancelled/timeout 或事件不存在 → 重新占位放行。
+            _event_status = ""
+            try:
+                from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
+                with _es_lock:
+                    _ec = _es_db.cursor()
+                    _ec.execute("SELECT status FROM events WHERE seq=? AND repo_key=? LIMIT 1",
+                                (_seq, repo_key))
+                    _er = _ec.fetchone()
+                if _er:
+                    _event_status = str(_er[0] or "")
+            except Exception as _ee:  # noqa: BLE001
+                log.warning(f"a2a fingerprint: read bound event state failed seq={_seq}: {_ee}")
+            if _event_status in _HIT_STATUSES:
+                db, lock = _rt_pair()
+                with lock:
+                    _c = db.cursor()
+                    _c.execute(
+                        "UPDATE grape_t_a2a_dispatch_fingerprint SET status=?, last_seen_at=? "
+                        "WHERE repo_key=? AND fingerprint=?",
+                        (_event_status, now, repo_key, fingerprint))
+                    db.commit()
+                return "duplicate", {"seq": _seq, "status": _event_status,
+                                     "fingerprint": fingerprint}
+            # 可重试/已失效 → 原子回收占位（条件 event_seq=旧值，避免与并发抢占打架）。
+            db, lock = _rt_pair()
+            with lock:
+                _c = db.cursor()
+                _c.execute(
+                    "UPDATE grape_t_a2a_dispatch_fingerprint "
+                    "SET event_seq=0, status='claimed', last_seen_at=?, first_seen_at=? "
+                    "WHERE repo_key=? AND fingerprint=? AND event_seq=?",
+                    (now, now, repo_key, fingerprint, _seq))
+                _ok = int(getattr(_c, "rowcount", 0) or 0) > 0
+                db.commit()
+            if _ok:
+                return "claimed", 0
+            return "duplicate", {"seq": _seq, "status": _event_status or _status,
+                                 "fingerprint": fingerprint}
+        return "claimed", 0
+    except Exception as exc:  # noqa: BLE001 - 台账异常退化到事件扫描/放行
+        log.warning(f"a2a fingerprint: claim ledger degraded (allow-through): {exc}")
+        return "degraded", 0
+
+
+def bind_dispatch_fingerprint(repo_key: str, fingerprint: str, event_seq: int,
+                              status: str = "running") -> bool:
+    """把台账占位绑定到真实事件 seq（派发台账唯一映射）。"""
+    if not (repo_key and fingerprint and event_seq):
+        return False
+    _ensure_table()
+    try:
+        db, lock = _rt_pair()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "UPDATE grape_t_a2a_dispatch_fingerprint SET event_seq=?, status=?, "
+                "last_seen_at=? WHERE repo_key=? AND fingerprint=?",
+                (int(event_seq), str(status or "running"), _now_iso(),
+                 repo_key, fingerprint))
+            db.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a fingerprint: bind event failed seq={event_seq}: {exc}")
+        return False
+
+
+def release_dispatch_fingerprint(repo_key: str, fingerprint: str) -> None:
+    """事件落库失败时释放占位，避免窗口内后续派发被空占位长期阻塞。"""
+    if not (repo_key and fingerprint):
+        return
+    try:
+        db, lock = _rt_pair()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "DELETE FROM grape_t_a2a_dispatch_fingerprint "
+                "WHERE repo_key=? AND fingerprint=? AND event_seq=0",
+                (repo_key, fingerprint))
+            db.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a fingerprint: release placeholder failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# 留痕
+# ---------------------------------------------------------------------------
+
+def record_fingerprint_skip(repo_key: str, issue_number, agent: str,
+                            fingerprint: str, info: dict) -> str:
+    """重复 fingerprint 跳过留痕（event_skipped + 日志），字段固定可读。"""
+    _seq = int((info or {}).get("seq") or 0)
+    detail = (f"target={agent} fingerprint={fingerprint} existing_seq={_seq} "
+              f"status={(info or {}).get('status', '')}")
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, "a2a_event", A2A_FINGERPRINT_DUPLICATE_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a fingerprint: record skip failed: {exc}")
+    return detail
+
+
+def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
+                             state: str = "closed", source: str = "") -> str:
+    """closed Issue 拒绝派发留痕（event_skipped + 日志）。"""
+    detail = f"target={agent} issue_state={state} source={source}"
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, "a2a_event", A2A_ISSUE_CLOSED_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a fingerprint: record closed skip failed: {exc}")
+    return detail
+
+
+# ---------------------------------------------------------------------------
+# closed Issue 门禁
+# ---------------------------------------------------------------------------
+
+def is_issue_closed_state(state) -> bool:
+    """Issue 状态是否 closed（大小写/空白归一；兼容 dict 形态）。"""
+    if isinstance(state, dict):
+        state = state.get("state") or state.get("status") or ""
+    return str(state or "").strip().lower() == "closed"
+
+
+def check_issue_closed(repo_key: str, issue_number, state_reader=None) -> tuple:
+    """返回 ``(closed: bool, state: str, source: str)``。
+
+    判据优先级：
+    1. 调用方注入的 ``state_reader``（测试/离线场景）；
+    2. 运行库 ``issue.status == 'closed'``（平台内部已标注关闭）；
+    3. VCS 实时状态（权威，经 ``issues_center._issue_repo_state_closed``）。
+
+    读失败一律 fail-open（``closed=False``），与既有 cancel/终态门禁同口径，
+    避免 DB/VCS 抖动误杀在途派发。
+    """
+    if not (repo_key and issue_number):
+        return False, "", ""
+    if state_reader is not None:
+        try:
+            _state = state_reader(repo_key, issue_number)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"a2a closed gate: injected reader failed: {exc}")
+            return False, "", "reader_error"
+        return is_issue_closed_state(_state), str(_state or ""), "reader"
+    num = _issue_num(issue_number)
+    try:
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
+            c.execute("SELECT status FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
+                      (repo_key, num))
+            row = c.fetchone()
+        if row and is_issue_closed_state(row[0]):
+            return True, str(row[0] or ""), "issue.status"
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a closed gate: local status read failed: {exc}")
+    try:
+        from src.domains.runtime.issues_center import _issue_repo_state_closed
+        if _issue_repo_state_closed(repo_key, issue_number):
+            return True, "closed", "vcs"
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a closed gate: vcs state read failed: {exc}")
+    return False, "", ""

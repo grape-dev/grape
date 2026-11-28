@@ -665,6 +665,18 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                     f"NOT queued and NOT dispatched. Retry with queue=true to "
                     f"queue it behind the blocking event. "
                     + _a2a_force_resend_hint())
+    elif kind == "duplicate_fingerprint":
+        _reason = f"duplicate_fingerprint:{_seq}"
+        _detail = (f"target={agent_name} fingerprint={info.get('fingerprint', '')} "
+                   f"existing_seq={_seq} status={info.get('status', '')}")
+        _resp_detail["status"] = info.get("status", "")
+        _extra.update(
+            existing_seq=_seq, fingerprint=info.get("fingerprint", ""),
+            message="same issue+agent+payload fingerprint already dispatched within "
+                    "the idempotency window; duplicate dispatch dropped (no second "
+                    "task created). Use force=true to dispatch a new round. "
+                    + _a2a_force_resend_hint(),
+            original_event=_duplicate_a2a_original_refs(repo_key, _seq))
     elif kind == "active_dispatch":
         _reason = f"active_dispatch:{_seq}"
         _detail = (f"target={agent_name} scene={scene_id} active_seq={_seq} "
@@ -681,6 +693,8 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                    f"existing_status={info.get('status', '')} "
                    f"created_at={info.get('created_at', '')}")
         _resp_detail["status"] = info.get("status", "")
+        if info.get("fingerprint"):
+            _resp_detail["fingerprint"] = info.get("fingerprint")
         _extra.update(
             existing_seq=_seq,
             message="same issue+scene+agent already dispatched within the "
@@ -703,6 +717,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
 
 _A2A_SKIP_REASON_STATIC = {
     "task_cancelled": "Issue #{issue_number} 处于 cancelled 状态，A2A 已拒绝；如需继续请先恢复该 Issue。",
+    "issue_closed": "Issue #{issue_number} 已关闭（closed），A2A 已拒绝且未创建任务；如需继续请先重新打开该 Issue。",
     "repo_mismatch": ("payload.repository 与 Issue 归属不一致："
                       "该 Issue 属于 {expected_repository}，本次收到 {actual_repository}；"
                       "请改用实际归属仓库重试。"),
@@ -3174,6 +3189,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     import hashlib as _hashlib
     _fingerprint = _hashlib.sha256(
         f"{repo_key}|{issue_number_early}|{agent_name}".encode()).hexdigest()[:16]
+    # Issue #4909：派发幂等 fingerprint（repository + issue_number + agent +
+    # payload 规范化摘要）。与 #4385 的 prrev 去重键完全隔离，不复用其 key。
+    from src.api.a2a_dispatch_idempotency import (
+        compute_dispatch_fingerprint, find_fingerprint_duplicate)
+    _dispatch_fp = compute_dispatch_fingerprint(
+        repository, issue_number_early, agent_name, payload)
     # Issue #3865：A2A 门禁（去重/取消）的降级标记袋。门禁读取失败不再等价于
     # 「无重复 / 未取消」，标记统一并入响应 detail，调用方与运维都能看到。
     _a2a_degraded: dict = {}
@@ -3260,6 +3281,34 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # A2A 都落结构化 source_seq（供巡检直接判定「已交棒」，文本仅降级）。
         if not _source_seq and _a2a_ref_seq:
             _source_seq = int(_a2a_ref_seq)
+
+        # Issue #4909：closed Issue 派发门禁——派发前实时读取状态，closed 即拒绝
+        # 并落 event_skipped(reason=issue_closed)，禁止静默建任务（含跨流水线）。
+        if issue_number:
+            from src.api.a2a_dispatch_idempotency import (
+                check_issue_closed, record_issue_closed_skip)
+            import asyncio as _aio_closed
+            _closed, _closed_state, _closed_source = await _aio_closed.to_thread(
+                check_issue_closed, repo_key, issue_number)
+            if _closed:
+                _closed_detail = record_issue_closed_skip(
+                    repo_key, issue_number, agent_name,
+                    state=_closed_state or "closed", source=_closed_source)
+                log.info(
+                    f"A2A #4909: rejected — issue closed, code=issue_closed "
+                    f"issue=#{issue_number} repository={repository} "
+                    f"agent={agent_name} state={_closed_state} "
+                    f"source={_closed_source}")
+                return _a2a_stamp_degraded(_a2a_skip_response(
+                    "issue_closed", agent=agent_name, source_seq=_source_seq,
+                    status="skipped",
+                    detail={
+                        "issue_number": native_issue_number(issue_number),
+                        "repository": repository,
+                        "issue_user_state": _closed_state or "closed",
+                        "state_source": _closed_source or "",
+                        "audit": _closed_detail,
+                    }), _a2a_degraded)
 
         if target_scene_id and issue_number:
             # Issue #2816 复审（判断项）：跨流水线派发的终态 guard 在 async 端点内
@@ -3485,6 +3534,20 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     "code": 400,
                     "message": f"issue_number '{issue_number}' not found in repository '{repository}' (repo_key={repo_key}): "
                                f"跨仓转交请先在目标仓完成建单，再用真实落地单号发起 A2A"})
+
+        # Issue #4909：同 payload fingerprint 幂等预检（鉴权后，避免未认证探测）。
+        # 与 #1770 时间窗/活跃门禁互补：时间窗只看 issue+scene+agent，本检把
+        # payload 纳入键，同一 payload 重复事件直接幂等返回已有事件，不建第二个 task。
+        if issue_number and not _force:
+            # 仅对「已完成」命中提前幂等返回；活跃态仍交给 #1667/#1770 既有
+            # duplicate_a2a / active_dispatch / 排队三态处理（保持对外 reason 契约）。
+            _fp_dup = find_fingerprint_duplicate(
+                repo_key, issue_number, agent_name, _dispatch_fp,
+                exclude_seq=_a2a_ref_seq, statuses=("completed",))
+            if _fp_dup and not _queue:
+                return _a2a_stamp_degraded(_a2a_guard_skip_response(
+                    repo_key, issue_number, agent_name, "",
+                    "duplicate_key", _fp_dup), _a2a_degraded)
 
         # Issue #544 审查修正①：幂等命中查询在鉴权之后——未认证调用方不得
         # 凭已有幂等键探测/获取事件信息（seq/status/issue_id）。
@@ -4154,7 +4217,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _a2a_title = f"A2A: {agent_name}"
         # Issue #476：源事件 seq（触发本次交办的调用方事件；无 session 时为 0）。
 # Issue #1948 / #1973：已在派发门禁前解析，复用同一值，保证门禁排除与落库引用一致。
-        _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "idempotency_key": _idem_key, "fingerprint": _fingerprint}, payload), _skipped_nodes)
+        _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "idempotency_key": _idem_key, "fingerprint": _fingerprint, "dispatch_fingerprint": _dispatch_fp}, payload), _skipped_nodes)
         # Issue #4429：请求级 STRICT 覆盖落库（重派/接管读快照时仍可还原）。
         if _ws_strict is not None:
             _a2a_payload["workspace_strict"] = _ws_strict
@@ -4167,8 +4230,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 title=_a2a_title, summary=f"A2A: → {agent_name}",
                 payload=_a2a_payload, actor=account, status="running",
                 context_key=_a2a_ctx_key, idempotency_key=_idem_key,
-                exclude_seq=_exclude_seq)
-            if _guard_kind in ("duplicate_key", "active_dispatch"):
+                exclude_seq=_exclude_seq, fingerprint=_dispatch_fp)
+            if _guard_kind in ("duplicate_key", "active_dispatch",
+                               "duplicate_fingerprint"):
                 return _a2a_stamp_degraded(_a2a_guard_skip_response(
                     repo_key, issue_number, agent_name, _event_scene,
                     _guard_kind, _guard_result), _a2a_degraded)

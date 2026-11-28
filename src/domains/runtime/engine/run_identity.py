@@ -16,8 +16,8 @@ import uuid
 
 from src.kernel.config import log
 
-__all__ = ["new_run_id", "ensure_task_run", "get_task_run", "inject_run_env",
-           "bind_takeover_session", "merge_event_run_payload",
+__all__ = ["new_run_id", "new_unique_task_id", "ensure_task_run", "get_task_run",
+           "inject_run_env", "bind_takeover_session", "merge_event_run_payload",
            "event_run_id_like_patterns", "dumps_event_payload"]
 
 
@@ -67,6 +67,29 @@ def _rt_pair():
     return db_pair("runtime")
 
 
+def new_unique_task_id(attempts: int = 5) -> str:
+    """生成平台内唯一 task_id（``t_`` + uuid4 前 12 位），撞号时重试。
+
+    Issue #4909：uuid 为随机源，但并发/极端碰撞下仍可能重复。建 task 前查
+    ``agent_tasks.id``，命中即换新值；全部尝试失败时退回完整 uuid4 hex（32 位，
+    碰撞概率可忽略）。异常（表未就绪/读失败）直接返回首个候选，不阻断建任务。
+    """
+    import uuid as _uuid
+    for _ in range(max(int(attempts or 1), 1)):
+        _tid = "t_" + _uuid.uuid4().hex[:12]
+        try:
+            db, lock = _rt_pair()
+            with lock:
+                c = db.cursor()
+                c.execute("SELECT 1 FROM agent_tasks WHERE id=? LIMIT 1", (_tid,))
+                if not c.fetchone():
+                    return _tid
+        except Exception as e:
+            _log_degrade("new_unique_task_id check failed", e, task=_tid)
+            return _tid
+    return "t_" + _uuid.uuid4().hex
+
+
 def get_task_run(task_id: str) -> tuple[str, int]:
     """读取执行实例的 (run_id, generation)；无/异常 → ("", 0)。"""
     if not task_id:
@@ -107,10 +130,25 @@ def ensure_task_run(task_id: str) -> tuple[str, int]:
             run_id = str(row[0] or "")
             generation = int(row[1] or 0)
             if not run_id:
-                run_id = new_run_id()
+                _candidate = new_run_id()
                 generation = generation or 1
-                c.execute("UPDATE agent_tasks SET run_id=?, generation=? WHERE id=?",
-                          (run_id, generation, str(task_id)))
+                # Issue #4909：条件 UPDATE 原子分配 run_id——并发多路只允许一路
+                # 写入（另一路的 WHERE 不命中），随后回读胜出值，保证同一 task
+                # 的 run_id 唯一可追溯（不再被后写覆盖成两个 run_id）。
+                c.execute(
+                    "UPDATE agent_tasks SET run_id=?, generation=? "
+                    "WHERE id=? AND (run_id IS NULL OR run_id='')",
+                    (_candidate, generation, str(task_id)))
+                _written = int(getattr(c, "rowcount", 0) or 0) > 0
+                if not _written:
+                    c.execute("SELECT run_id, generation FROM agent_tasks WHERE id=?",
+                              (str(task_id),))
+                    row = c.fetchone()
+                    if row:
+                        run_id = str(row[0] or "") or _candidate
+                        generation = int(row[1] or generation)
+                else:
+                    run_id = _candidate
             db.commit()
         return run_id, generation
     except Exception as e:

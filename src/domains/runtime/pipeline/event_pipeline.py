@@ -1177,7 +1177,8 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         except Exception:
             pass
 
-    task_id = "t_" + uuid.uuid4().hex[:12]
+    from src.domains.runtime.engine.run_identity import new_unique_task_id
+    task_id = new_unique_task_id()
     from src.kernel.repo_key import from_repo_key
 
     # 获取 bot token（按 provider 分流：GitHub 仓库用 get_github_token）
@@ -1351,7 +1352,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         log.warning(f"create_failed_task: no agent_session_id for {repo_key}/{agent_type}")
         return
 
-    task_id = "t_" + uuid.uuid4().hex[:12]
+    from src.domains.runtime.engine.run_identity import new_unique_task_id
+    task_id = new_unique_task_id()
     if not issue_id:
         issue_id = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "") or ""
 
