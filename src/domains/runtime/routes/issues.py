@@ -2336,6 +2336,17 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
         # ① 自己名下 active 接管会话；② 会话仓库与目标 issue 同仓；③ 会话绑定的就是该 issue。
         # target=done 仍 400（调用点闸）——接管也不给终态通道。
         _tko = _takeover_review_context(user, _db.cursor())
+        # S-4：finish 申请后等待用户确认，review 决策也冻结（不能借 review-pass 改状态）。
+        try:
+            from src.domains.runtime import public as _rt_finish
+            if _rt_finish.takeover_finish_requested_any(str(_tko.get("task_id") or "")):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "takeover_finish_pending_read_only",
+                    "message": "接管已申请 finish，等待用户确认；确认前不能再做 review 决策"})
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断正常 review
+            log.warning("takeover review finish check failed: %s", e)
         _tko_repo = str(_tko.get("repo_key") or "")
         _tko_issue = str(_tko.get("issue_id") or "").lstrip("#").strip()
         # Issue #4359（QA round-10 恢复）：接管会话的 agent_type 必须也在 devops

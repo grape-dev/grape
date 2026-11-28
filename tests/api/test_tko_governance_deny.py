@@ -12,6 +12,7 @@ os.environ["DEVOPS_DB_PATH"] = os.path.join(ROOT, "data", "test_tko_governance_d
 os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import src.api.git_repo_api as gra
@@ -94,6 +95,19 @@ def test_allowed_write_emits_one_audit(monkeypatch):
     gra._deny_takeover_mutations(_req("POST", "/api/git-repo/example-user/demo/pulls"),
                                  dict(_TAKEOVER_USER))
     assert calls == ["allowed"]
+
+
+def test_finish_pending_blocks_allowed_write(monkeypatch):
+    calls = []
+    monkeypatch.setattr(gra, "_audit_takeover_write", lambda *a: calls.append(a[2]))
+    monkeypatch.setattr("src.domains.runtime.public.takeover_finish_requested_any",
+                        lambda _task: True)
+    with pytest.raises(HTTPException) as ei:
+        gra._deny_takeover_mutations(_req("POST", "/api/git-repo/example-user/demo/pulls"),
+                                     dict(_TAKEOVER_USER))
+    assert ei.value.status_code == 403
+    assert ei.value.detail["error_code"] == "takeover_finish_pending_read_only"
+    assert calls == ["denied_finish_pending"]
 
 
 def test_non_takeover_is_not_blocked_by_governance_guard():

@@ -169,6 +169,20 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     provider, _owner, _repo = _repo_from_path(owner, repo, user)
     repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
 
+    # S-4：finish 申请后只能读；push 必须等用户确认完成。
+    if str(user.get("auth_type") or "") == "takeover" and request.method == "POST":
+        try:
+            from src.domains.runtime import public as _rt_public
+            _task_id = str(user.get("session_key") or "").split(":", 1)[-1]
+            if _rt_public.takeover_finish_requested_any(_task_id):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "takeover_finish_pending_read_only",
+                    "message": "接管已申请 finish，等待用户确认；确认前不能 push"})
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断读路径
+            log.warning("git_proxy finish check failed: %s", e)
+
     # 复用现有同仓 + active 校验；返回的 token 只用于服务端出站。
     upstream_token = str(_repo_token(_owner, _repo, user, provider))
     base = clone_url(repo_key)

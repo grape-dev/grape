@@ -80,6 +80,15 @@ def test_takeover_without_proxy_fails_closed(env, monkeypatch):
     assert r.json()["detail"]["error_code"] == "GIT_PROXY_NOT_CONFIGURED"
 
 
+def test_takeover_finish_pending_blocks_credential(env, monkeypatch):
+    client, _ = env
+    monkeypatch.setattr("src.domains.runtime.public.takeover_finish_requested_any",
+                        lambda _task: True)
+    r = _get(client)
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "takeover_finish_pending_read_only"
+
+
 def test_takeover_token_cross_repo_forbidden(env):
     """tko_ 越权：repo_key 指向别的仓库 → 403。"""
     client, set_user = env

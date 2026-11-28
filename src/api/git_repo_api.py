@@ -91,6 +91,19 @@ def _deny_takeover_mutations(request: Request,
     if str(request.method or "").upper() in ("GET", "HEAD", "OPTIONS"):
         return
     if _takeover_mutation_allowed(request.method, request.url.path):
+        # S-4：finish 申请后进入等待用户确认，tko_ 只能读；不得再建 PR/评论。
+        try:
+            from src.domains.runtime import public as _rt_public
+            _task_id = str(user.get("session_key") or "").split(":", 1)[-1]
+            if _rt_public.takeover_finish_requested_any(_task_id):
+                _audit_takeover_write(request, user, "denied_finish_pending")
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "takeover_finish_pending_read_only",
+                    "message": "接管已申请 finish，等待用户确认；确认前不能再写 PR/评论"})
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断正常写路径
+            log.warning("takeover finish check failed: %s", e)
         _audit_takeover_write(request, user, "allowed")
         return
     _audit_takeover_write(request, user, "denied")

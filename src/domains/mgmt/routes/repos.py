@@ -4495,6 +4495,18 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
         from src.kernel.repo_key import to_repo_key as _rk_tko
         _rk_t = _rk_tko(f"{p}:{_strip_provider_prefix(owner)}/{repo}")
         _ensure_takeover_repo_scope(user, _rk_t)
+        # S-4：finish 申请后只读，连代理凭据也不再换发。
+        try:
+            from src.domains.runtime import public as _rt_finish
+            _task_id = str(user.get("session_key") or "").replace("takeover:", "")
+            if _rt_finish.takeover_finish_requested_any(_task_id):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "takeover_finish_pending_read_only",
+                    "message": "接管已申请 finish，等待用户确认；确认前不再下发 git 凭据"})
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断正常换券
+            log.warning("git_credential finish check failed: %s", e)
         _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
         if not _proxy_base:
             raise HTTPException(status_code=503, detail={

@@ -122,6 +122,27 @@ def test_upstream_headers_strip_client_credentials():
     assert "host" not in {k.lower() for k in headers}
 
 
+def test_finish_pending_blocks_proxy_push(monkeypatch):
+    called = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request.url)
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(gp, "_user_from_token", lambda token: dict(_USER))
+    monkeypatch.setattr(gp, "_repo_token", lambda *a, **k: "BOT")
+    monkeypatch.setattr(gp, "clone_url", lambda repo_key: "https://up.example/o/r.git")
+    monkeypatch.setattr(gp, "clone_auth_header", lambda *a: "Basic BOT")
+    monkeypatch.setattr(gp, "_UPSTREAM_TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setattr("src.domains.runtime.public.takeover_finish_requested_any",
+                        lambda _task: True)
+    r = _client.post("/api/git-proxy/example-user/demo.git/git-receive-pack",
+                     headers=_basic("tko_x"), content=b"pack")
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["error_code"] == "takeover_finish_pending_read_only"
+    assert called == []
+
+
 def test_proxy_clone_url_uses_proxy_path():
     from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url
     assert proxy_clone_url("gitcode:example-user/demo", "https://grape.example.com/") == \

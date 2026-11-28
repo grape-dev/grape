@@ -182,6 +182,23 @@ def test_coding_takeover_review_pass_is_not_gated_by_agent_name():
     assert _status(cid) == "processing"
 
 
+def test_review_pass_rejects_after_finish_requested():
+    """S-4：finish 申请后 tko_ 只读，review 决策也冻结。"""
+    cid = _seed_issue(owner="qa")
+    _seed_takeover(agent="qa")
+    _set_user(_takeover_user(agent_type="qa"))
+    import time as _t
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE takeover_sessions SET finish_requested_at=? WHERE task_id=?",
+                  (int(_t.time()), "t_4359_a"))
+        db.commit()
+    r = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["error_code"] == "takeover_finish_pending_read_only"
+    assert _status(cid) == "pending_review"
+
+
 def test_review_pass_rejects_wrong_scene_owner():
     """有 QA 节点的场景：coding 接管不能代替 QA 做 review 决策。"""
     cid = _seed_issue(owner="qa")
