@@ -20,7 +20,7 @@ import src.domains.runtime.engine.registry  # noqa: E402,F401
 pytestmark = pytest.mark.engine_real
 
 
-def _spawn_acp(cli_path, probe_cmd, tmp_path=None):
+def _spawn_acp(cli_path, probe_cmd, tmp_path=None, env_extra=None):
     """按 descriptor probe.command 启动真 ACP 子进程（NDJSON pipe）。
 
     环境隔离（L2 真机段 fixture 纪律）：hermes 等 ACP 引擎有 live-system guard
@@ -28,6 +28,8 @@ def _spawn_acp(cli_path, probe_cmd, tmp_path=None):
     （临时目录）——不绕过 guard，而是让引擎在隔离家目录下运行；
     引擎自建的凭据/配置在临时家目录不可用时，握手级用例仍成立
     （initialize/session 结构层验证；带凭据的深度用例属各引擎 e2e）。
+    env_extra：引擎专属环境（codearts-acp 的 folder-trust 预写，见
+    _acp_env_extra）。
     """
     import tempfile
     cmd = [cli_path] + probe_cmd[1:]
@@ -35,8 +37,57 @@ def _spawn_acp(cli_path, probe_cmd, tmp_path=None):
     if tmp_path is not None:
         iso_home = tempfile.mkdtemp(prefix="engine-contract-", dir=str(tmp_path))
         env["HERMES_HOME"] = iso_home
+    if env_extra:
+        env.update(env_extra)
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env)
+
+
+def _acp_cli_path(descriptor):
+    """按 executor discover 同源口径选 CLI（PR #2272 F1）。
+
+    双版本宿主上 find_cli 首个命中可能是 acp 被封的公网 26.x（stdout 打
+    框线 banner、非 JSON-RPC），必须按候选序跑 descriptor discover.capability
+    命名的能力闸门，取首个放行 acp 的候选。
+    """
+    from src.domains.runtime.engine.os_adapter import find_cli, find_cli_candidates
+    cli = descriptor["discover"]["cli"]
+    cap = descriptor["discover"].get("capability")
+    if not cap:
+        return find_cli(cli)
+    import importlib
+    from src.domains.runtime.agents.executor import _CAPABILITY_CHECKERS
+    entry = _CAPABILITY_CHECKERS.get(cap)
+    if not entry:
+        return find_cli(cli)
+    checker = getattr(importlib.import_module(entry[0]), entry[1])
+    for cand in find_cli_candidates(cli):
+        if checker(cand):
+            return cand
+    return find_cli(cli)
+
+
+def _acp_env_extra(descriptor, *trust_cwds):
+    """codearts-acp 启动前置：folder-trust 预写（真机 folder-trust 事故同根）。
+
+    CLI 的 folder-trust 闸门对未信任 cwd 无 TTY 直接 fatal（框线 banner 打到
+    stdout 炸掉 JSON 解析），生产探活/执行都有预写，L2 harness 作为消费方
+    必须同口径：重定向 KERNEL_DATA_DIR 到隔离探针目录（不动宿主真实数据
+    目录），并把启动 cwd 与 session cwd 并入 trustedFolders。
+    其它 ACP 引擎无需额外 env，返回空。
+    """
+    if descriptor.get("canonical") != "codearts-acp":
+        return {}
+    from src.domains.runtime.agents.codearts_acp import _acp_data_dir, _prewrite_folder_trust
+    probe_dir = _acp_data_dir(dict(os.environ)) + "-contract-test"
+    for cwd in trust_cwds:
+        if cwd:
+            _prewrite_folder_trust(probe_dir, cwd)
+    # AK/SK 存在性门（§5）：同生产探活 setdefault dummy——握手/会话结构级
+    # 验证可过，真实模型调用属各引擎 e2e（本文件 docstring 划线）。
+    return {"KERNEL_DATA_DIR": probe_dir,
+            "CODEARTS_CLI_AK": os.environ.get("CODEARTS_CLI_AK", "dummy"),
+            "CODEARTS_CLI_SK": os.environ.get("CODEARTS_CLI_SK", "dummy")}
 
 
 def _jsonrpc(proc, method, params, req_id, timeout=15):
@@ -63,9 +114,9 @@ class TestL2RealEngine:
         """段②：真 ACP initialize 握手（probe.acp_handshake 语义，acp-plan L4）。"""
         if skip_engine_uninstalled["probe"]["mode"] != "acp_handshake":
             pytest.skip(f"engine probes via {skip_engine_uninstalled['probe']['mode']}, not acp_handshake")
-        from src.domains.runtime.engine.os_adapter import find_cli
-        cli_path = find_cli(skip_engine_uninstalled["discover"]["cli"])
-        proc = _spawn_acp(cli_path, skip_engine_uninstalled["probe"]["command"], tmp_path=tmp_path)
+        cli_path = _acp_cli_path(skip_engine_uninstalled)
+        proc = _spawn_acp(cli_path, skip_engine_uninstalled["probe"]["command"], tmp_path=tmp_path,
+                          env_extra=_acp_env_extra(skip_engine_uninstalled, os.getcwd()))
         try:
             resp = _jsonrpc(proc, "initialize", {
                 "protocolVersion": 1,
@@ -82,16 +133,17 @@ class TestL2RealEngine:
         """段③（真机）：initialize → session/new → prompt turn（流式）→ stop。"""
         if skip_engine_uninstalled["probe"]["mode"] != "acp_handshake":
             pytest.skip(f"engine probes via {skip_engine_uninstalled['probe']['mode']}")
-        from src.domains.runtime.engine.os_adapter import find_cli
-        cli_path = find_cli(skip_engine_uninstalled["discover"]["cli"])
-        proc = _spawn_acp(cli_path, skip_engine_uninstalled["probe"]["command"], tmp_path=tmp_path)
+        cli_path = _acp_cli_path(skip_engine_uninstalled)
+        # session/new 的 cwd 用已预写信任的 tmp_path（folder-trust 闸门同口径）
+        proc = _spawn_acp(cli_path, skip_engine_uninstalled["probe"]["command"], tmp_path=tmp_path,
+                          env_extra=_acp_env_extra(skip_engine_uninstalled, os.getcwd(), str(tmp_path)))
         try:
             _jsonrpc(proc, "initialize", {
                 "protocolVersion": 1,
                 "clientCapabilities": {},
                 "agentCapabilities": True,
             }, req_id=1)
-            new = _jsonrpc(proc, "session/new", {"cwd": "/tmp", "mcpServers": []}, req_id=2)
+            new = _jsonrpc(proc, "session/new", {"cwd": str(tmp_path), "mcpServers": []}, req_id=2)
             # 宿主网关单例冲突（本机常驻 hermes serve 时）→ 显式 skip 交专用验证副本
             # 跑（B7 规则：L2 全绿以专用验证实例为准，不在共享宿主上硬跑）
             _err = (new.get("error") or {})
@@ -115,10 +167,10 @@ class TestL2RealEngine:
         """段④：杀进程链——kill ACP 进程后无残留同名 CLI 子进程。"""
         if skip_engine_uninstalled["probe"]["mode"] != "acp_handshake":
             pytest.skip(f"engine probes via {skip_engine_uninstalled['probe']['mode']}")
-        from src.domains.runtime.engine.os_adapter import find_cli
         cli = skip_engine_uninstalled["discover"]["cli"]
-        cli_path = find_cli(cli)
-        proc = _spawn_acp(cli_path, skip_engine_uninstalled["probe"]["command"], tmp_path=tmp_path)
+        cli_path = _acp_cli_path(skip_engine_uninstalled)
+        proc = _spawn_acp(cli_path, skip_engine_uninstalled["probe"]["command"], tmp_path=tmp_path,
+                          env_extra=_acp_env_extra(skip_engine_uninstalled, os.getcwd()))
         time.sleep(1.0)  # 给引擎 spawn 内部子进程的时间
         proc.kill()
         proc.wait(timeout=10)

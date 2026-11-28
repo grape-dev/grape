@@ -560,3 +560,13 @@ jobs:
                             tests/runtime/test_issue_4162_read_error_consumers.py \
                             tests/kernel/test_issue_4162_issue_ref.py \
                             tests/runtime/test_issue_4092_detail_state_labels.py
+      - name: codearts-acp engine + drift guard regression (PR #2272)
+        # PR #2272: the codearts-acp engine suite and the frozen drift baseline
+        # guard previously ran only on dev machines with no CI entry — contract
+        # and drift regressions escaped review through exactly that gap. This
+        # step wires the engine suite + the local claimer guard + L0 metadata
+        # (which includes test_s1_drift_guard_green) into the gate.
+        run: |
+          python -m pytest -q tests/runtime/test_codearts_acp_engine.py \
+                            tests/runtime/test_local_claimer_deterministic_arg.py \
+                            tests/engine_contract/test_L0_metadata.py

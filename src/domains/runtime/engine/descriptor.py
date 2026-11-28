@@ -150,12 +150,17 @@ class EngineDescriptorRegistry:
 
         discover.capability 透传（aishell-dsh="acp"）：executor 借此做 CLI 同名
         防误识别（issue #865 假 aishell CLI 判 installed=False），漏传=守卫失效。
+        discover.reject_capability 透传（codearts="codearts_acp"）：反能力闸门
+        ——更强接入形态可用时本引擎不识别（PR #2272 过渡，modes 落地后随
+        descriptor 合并废除）。
         """
         out: dict[str, dict] = {}
         for c, d in self._by_canonical.items():
             m = {"cli": d["discover"]["cli"], "pip": d["discover"].get("pip", "")}
             if d["discover"].get("capability"):
                 m["capability"] = d["discover"]["capability"]
+            if d["discover"].get("reject_capability"):
+                m["reject_capability"] = d["discover"]["reject_capability"]
             out[c] = m
         return out
 

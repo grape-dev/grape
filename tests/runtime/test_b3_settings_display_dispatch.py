@@ -23,7 +23,13 @@ class TestDescriptorPageType:
         from src.domains.runtime.engine.descriptor import get_registry
         reg = get_registry()
         for c in reg.all():
-            expected = "aishell" if c == "hwcloud" else c
+            # 特例表（display.page_type 显式覆写；缺省 = canonical）：
+            #   hwcloud      → "aishell"：历史展示名（原前端 _availTypes 冻结口径）
+            #   codearts-acp → "codearts"：同产品家族的 ACP 版本线引擎，与 CLI 版
+            #                 codearts 归并同一页签（同一台设备上互斥的版本线，
+            #                 筛选列表不出第二项 codearts 系标签）
+            _override = {"hwcloud": "aishell", "codearts-acp": "codearts"}
+            expected = _override.get(c, c)
             assert reg.page_type(c) == expected, f"{c} page_type 漂移"
 
     def test_device_types_flag_matches_legacy_tuple(self):

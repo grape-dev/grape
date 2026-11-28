@@ -4,7 +4,8 @@
   "protocol": "ndjson",
   "discover": {
     "cli": "codearts",
-    "pip": "codearts-cli"
+    "pip": "codearts-cli",
+    "reject_capability": "codearts_acp"
   },
   "display": {
     "name": "CodeArts",

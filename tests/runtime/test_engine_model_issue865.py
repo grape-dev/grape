@@ -324,7 +324,9 @@ class TestAishellDshCapabilityGuard:
         """同名假 CLI：find_cli 命中但无 ACP 能力 → installed=False 且不携带 cli_path。"""
         import src.domains.runtime.engine.os_adapter as osa
         import src.domains.runtime.agents.executor as ex
-        monkeypatch.setattr(osa, "find_cli", lambda cli: "/fake/aishell" if cli == "aishell" else "")
+        # PR #2272 F1：discover 走候选序（find_cli_candidates），monkeypatch seam 随迁
+        monkeypatch.setattr(osa, "find_cli_candidates",
+                            lambda cli: ["/fake/aishell"] if cli == "aishell" else [])
         from src.domains.runtime.agents import aishell_acp
         monkeypatch.setattr(aishell_acp, "aishell_dsh_capable", lambda p: False)
         found = {e["name"]: e for e in ex.discover_backends()}
@@ -334,7 +336,9 @@ class TestAishellDshCapabilityGuard:
     def test_discover_keeps_real_cli(self, monkeypatch):
         import src.domains.runtime.engine.os_adapter as osa
         import src.domains.runtime.agents.executor as ex
-        monkeypatch.setattr(osa, "find_cli", lambda cli: "/real/aishell" if cli == "aishell" else "")
+        # PR #2272 F1：同上，seam 随 find_cli_candidates 迁移
+        monkeypatch.setattr(osa, "find_cli_candidates",
+                            lambda cli: ["/real/aishell"] if cli == "aishell" else [])
         from src.domains.runtime.agents import aishell_acp
         monkeypatch.setattr(aishell_acp, "aishell_dsh_capable", lambda p: True)
         found = {e["name"]: e for e in ex.discover_backends()}
