@@ -3508,7 +3508,7 @@ def _cached_repo_list(ttl: float = 5.0):
     return deco
 
 
-@router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`.")
+@router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`. Issue #4923: `status` is an exact match on issue.status with no terminal bucket (completed/failed/cancelled are not merged), and the same single-status filter applies to PR pseudo-cards; `statuses` takes precedence when both `status` and `statuses` are given, so `status=<x>` and `statuses=<x>` return the same set.")
 @_cached_repo_list(5.0)
 def list_repo_issues(owner: str, repo: str,
                      status: str = Query("", pattern="^(active|processing|awaiting_input|pending_review|completed|cancelled|failed|)$"),
@@ -3541,6 +3541,8 @@ def list_repo_issues(owner: str, repo: str,
       * recent_terminal=0 或显式 status 过滤：legacy 全量返回
     - Issue #926：q（标题/编号 LIKE）与 statuses（逗号分隔多状态）为服务端过滤，
       PR 伪卡片同口径过滤（statuses 匹配映射后的 task_status）。
+    - Issue #4923：单 status 亦为精确过滤（不并入终态桶），且同样压到 PR 伪卡片；
+      statuses 优先于 status，故 status=<x> 与 statuses=<x> 返回集合一致。
     """
     from src.api.issues_center import _query_tasks, _build_assignee_filter, _build_creator_filter, resolve_issues_page_params
     from src.domains.mgmt.public import is_org_personal
@@ -3622,8 +3624,13 @@ def list_repo_issues(owner: str, repo: str,
     _total = None
     _page_row_count = None
     # Issue #926：PR 伪卡片先取（全量聚合，含 q/statuses 同口径过滤），
-    # 分页模式下并入统一 LIMIT/OFFSET 窗口
-    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys), q, statuses_set)
+    # 分页模式下并入统一 LIMIT/OFFSET 窗口。
+    # Issue #4923：单 status 也要压到 PR 伪卡片上（与 statuses 精确语义一致）。
+    # 此前 PR 卡只受 statuses 过滤，`--status cancelled` 会静默混入 status=completed/
+    # failed 的 PR 卡，total 随之虚高；单值/多值同口径后返回集合才与 statuses 一致。
+    # statuses 优先于 status（与 issue 行 where 子句的互斥判定保持同一优先级）。
+    _pr_status_filter = statuses_set or ({status} if status else set())
+    pr_items = _filter_pr_items(_query_pr_subscription_events(repo_keys), q, _pr_status_filter)
     for _pit in pr_items:
         _pit.setdefault("attachments", [])
         # Issue #805: PR 伪卡片无创建人概念（触发者语义保留 assignee），creator 置空防前端 undefined
