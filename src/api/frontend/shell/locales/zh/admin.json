@@ -12,7 +12,8 @@
     "auth_channels": "OAuth 登录渠道",
     "vcs_platforms": "代码托管平台",
     "channels": "登录渠道",
-    "platforms": "代码托管平台"
+    "platforms": "代码托管平台",
+    "gcred": "全局设备凭据"
   },
   "login": {
     "subtitle": "系统管理 · 配置中心",
@@ -634,5 +635,17 @@
     "gitcode": "GitCode",
     "github": "GitHub",
     "gitee": "Gitee"
+  },
+  "gcred": {
+    "title": "全局设备凭据",
+    "tip": "全局级（global）worker 凭据可接入任意仓库的任意任务，影响面为全平台。普通用户已无法创建（Issue #4422 收口）；此通道仅供管理台发放，发放行为计入审计日志。",
+    "name_ph": "凭据名称（worker 名，全局唯一）",
+    "issue": "发放凭据",
+    "issue_ok": "全局凭据已发放",
+    "token_lbl": "凭据 Token（rta_）",
+    "copy": "复制",
+    "copied": "已复制到剪贴板",
+    "copy_fail": "复制失败，请手动选择复制",
+    "once": "token 仅展示这一次，关闭页面后无法再次查看，请立即保存到设备侧。"
   }
 }

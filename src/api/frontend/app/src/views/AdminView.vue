@@ -58,6 +58,9 @@
           <a :class="{ act: view === 'platforms' }" @click="view = 'platforms'"
             ><span class="ic">🧩</span><span>{{ t('nav.platforms') }}</span></a
           >
+          <a :class="{ act: view === 'gcred' }" @click="showGcred"
+            ><span class="ic">🛡</span><span>{{ t('nav.gcred') }}</span></a
+          >
           <div class="grp">{{ t('nav.user_management') }}</div>
           <a :class="{ act: view === 'users' }" @click="showUsers(1)"
             ><span class="ic">👥</span><span>{{ t('nav.user_list') }}</span></a
@@ -103,6 +106,7 @@
             <b v-else-if="view === 'lwl'">{{ t('login_whitelist.title') }}</b>
             <b v-else-if="view === 'channels'">{{ t('nav.channels') }}</b>
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
+            <b v-else-if="view === 'gcred'">{{ t('gcred.title') }}</b>
           </div>
           <div v-if="view === 'users'" class="tb-tools">
             <div class="search-wrap">
@@ -120,6 +124,30 @@
           </div>
         </div>
 
+        <div v-if="view === 'gcred'" class="ct admv-gcred">
+          <p class="admv-gcred-tip">{{ t('gcred.tip') }}</p>
+          <div class="admv-gcred-form">
+            <input
+              v-model="gcredName"
+              class="ipt"
+              maxlength="64"
+              :placeholder="t('gcred.name_ph')"
+              @keydown.enter="issueGcred"
+            />
+            <button class="btn" :disabled="gcredBusy || !gcredName.trim()" @click="issueGcred">
+              {{ t('gcred.issue') }}
+            </button>
+          </div>
+          <p v-if="gcredErr" class="admv-gcred-err">{{ gcredErr }}</p>
+          <div v-if="gcredToken" class="admv-gcred-result">
+            <p class="lbl">{{ t('gcred.token_lbl') }}</p>
+            <div class="admv-gcred-token-row">
+              <code class="admv-gcred-token">{{ gcredToken }}</code>
+              <button class="btn btn-o btn-sm" @click="copyGcredToken">{{ t('gcred.copy') }}</button>
+            </div>
+            <p class="admv-gcred-once">{{ t('gcred.once') }}</p>
+          </div>
+        </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
         <div v-if="view === 'cfg'" class="ct">
@@ -791,6 +819,48 @@ function searchUsersDebounced() {
   searchTimer = setTimeout(() => {
     showUsers(1)
   }, 300)
+}
+
+// ---------- global credential (admin console) ----------
+const gcredName = ref('')
+const gcredToken = ref('')
+const gcredErr = ref('')
+const gcredBusy = ref(false)
+
+function showGcred() {
+  view.value = 'gcred'
+  gcredToken.value = ''
+  gcredErr.value = ''
+}
+
+function issueGcred() {
+  const name = gcredName.value.trim()
+  if (!name || gcredBusy.value) return
+  gcredBusy.value = true
+  gcredErr.value = ''
+  gcredToken.value = ''
+  api('/runtime-credentials/global', { method: 'POST', body: { name } })
+    .then((d) => {
+      gcredToken.value = d.token || ''
+      gcredName.value = ''
+      toast(t('gcred.issue_ok'), true)
+    })
+    .catch((e) => {
+      gcredErr.value = errMsg(e)
+    })
+    .finally(() => { gcredBusy.value = false })
+}
+
+function copyGcredToken() {
+  if (!gcredToken.value) return
+  try {
+    G.navigator.clipboard.writeText(gcredToken.value).then(
+      () => toast(t('gcred.copied'), true),
+      () => toast(t('gcred.copy_fail'), false)
+    )
+  } catch (e) {
+    toast(t('gcred.copy_fail'), false)
+  }
 }
 
 function showUsers(page) {
@@ -1927,4 +1997,14 @@ if (getToken()) {
   background: var(--ah, #0077ed);
   filter: brightness(1.06);
 }
+.admv-gcred { max-width: 640px; }
+.admv-gcred-tip { font-size: 13px; color: var(--t2, #86868b); margin: 0 0 14px; line-height: 1.6; }
+.admv-gcred-form { display: flex; gap: 10px; }
+.admv-gcred-form .ipt { flex: 1; }
+.admv-gcred-err { color: var(--r, #dc2828); font-size: 13px; margin: 10px 0 0; }
+.admv-gcred-result { margin-top: 18px; padding: 14px; border: 1px solid var(--auth-border, rgba(0,0,0,.1)); border-radius: 10px; background: var(--auth-bg-surface, rgba(0,0,0,.02)); }
+.admv-gcred-result .lbl { font-size: 12px; color: var(--t2, #86868b); margin: 0 0 8px; }
+.admv-gcred-token-row { display: flex; gap: 10px; align-items: center; }
+.admv-gcred-token { flex: 1; word-break: break-all; font-size: 12px; padding: 8px 10px; background: var(--bg, #f5f6f8); border-radius: 6px; white-space: nowrap; overflow-x: auto; }
+.admv-gcred-once { font-size: 12px; color: var(--r, #dc2828); margin: 10px 0 0; }
 </style>

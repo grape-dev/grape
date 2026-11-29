@@ -1044,3 +1044,43 @@ for _obj_router in (
     _views_routes,
 ):
     router.include_router(_obj_router.router)
+
+
+class GlobalCredBody(BaseModel):
+    """小管理台发放全局级 worker 设备凭据（Issue #4422 global 收口的管理台 UI 通道）。"""
+    name: str = ""
+    cred_type: str = "worker"   # worker / sandbox（sandbox 需另传平台参数走完整端点）
+
+
+@router.post("/runtime-credentials/global", operation_id="admin_global_credential_issue",
+              summary="Issue a global-scope runtime credential (admin console only)",
+              description="Issues an rta_ credential with scope=global from the admin console. "
+                          "This is the ONLY issuance path for global credentials after the "
+                          "Issue #4422 lockdown (normal users get 403 on scope=global). "
+                          "The plaintext token is shown once in the response; the DB stores only the sha256 hash. "
+                          "Audit event: runtime_credential_issued (admin_issued=true).")
+def admin_issue_global_credential(body: GlobalCredBody, admin: dict = Depends(require_admin)):
+    """管理台发放全局级凭据：薄转发到 settings.create_runtime_credential。
+
+    管理台身份（token_type='admin'）构造后直调，完整复用既有链路：
+    global 闸（admin 放行）→ admin: 前缀 owner → org_id='' 落库 → 发放审计
+    runtime_credential_issued → 惰性计数。用户则必须走
+    /api/settings/runtime-credentials（普通 scope）。
+    """
+    from src.domains.mgmt.routes.settings import RuntimeCredBody, create_runtime_credential
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "NAME_REQUIRED",
+                          "message": "credential name is required"})
+    if len(name) > 64:
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "NAME_TOO_LONG",
+                          "message": "credential name must be <= 64 chars"})
+    cred_type = (body.cred_type or "worker").strip().lower()
+    if cred_type not in ("worker",):
+        # sandbox 类型需要平台/endpoint 等参数面，走完整 settings 端点（同样 admin 可达）
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "WORKER_ONLY",
+                          "message": "admin console issues worker credentials only; use the settings endpoint for sandbox credentials"})
+    inner = RuntimeCredBody(name=name, scope="global", cred_type=cred_type)
+    admin_user = {"id": admin.get("id"), "username": admin.get("username") or "",
+                  "token_type": "admin", "org_id": "", "org_role": "admin"}
+    return create_runtime_credential(inner, user=admin_user)

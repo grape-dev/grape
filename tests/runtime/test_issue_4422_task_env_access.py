@@ -665,3 +665,44 @@ class TestN1OrgContextRestored:
             c.execute("SELECT org_id FROM runtime_credentials WHERE name=?", ("g4422-org-user",))
             row = c.fetchone()
         assert row and row[0] == "org-4422", f"org_id must persist as the dependency-resolved org, got {row!r}"
+
+
+class TestAdminConsoleGlobalCredEndpoint:
+    """[第5轮追加需求 · 管理台 UI 通道] POST /api/admin/runtime-credentials/global。
+
+    20. 函数级：admin 身份直调 → 复用 settings 发放链路（token 返回 + admin: owner
+        落库 + runtime_credential_issued 审计行，admin_issued=true）；
+    21. 名称为空 / 非 worker 类型 → 400；
+    22. 管理台端点漏走 global 闸外的口子：直调 settings 侧 user 语义（scope=user）
+        不可达——本端点只接受 global（内层构造锁定 scope=global）。
+    """
+
+    def test_admin_issue_returns_token_and_audits(self):
+        from src.domains.mgmt.admin.routes import GlobalCredBody, admin_issue_global_credential
+        from src.domains.mgmt.auth import audit as _aud
+
+        body = GlobalCredBody(name="g4422-console")
+        admin = {"id": 9, "username": "console-admin"}
+        events = []
+        orig = _aud.log_audit
+        def _cap(*a, **kw):
+            events.append((a, kw))
+            return orig(*a, **kw)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(_aud, "log_audit", _cap)
+            out = admin_issue_global_credential(body, admin=admin)
+        assert out and str(out.get("token") or "").startswith("rta_")
+        assert out.get("scope") == "global"
+        assert str(out.get("owner") or "").startswith("admin:")
+        assert any(a[0] == "runtime_credential_issued" and (a[1] if len(a) > 1 else kw.get("user_id")) for a, kw in events), \
+            "issuance must be audited as runtime_credential_issued"
+
+    def test_admin_issue_validates_input(self):
+        from src.domains.mgmt.admin.routes import GlobalCredBody, admin_issue_global_credential
+        admin = {"id": 9, "username": "console-admin"}
+        with pytest.raises(HTTPException) as ei:
+            admin_issue_global_credential(GlobalCredBody(name="   "), admin=admin)
+        assert ei.value.status_code == 400
+        with pytest.raises(HTTPException) as ei2:
+            admin_issue_global_credential(GlobalCredBody(name="x", cred_type="sandbox"), admin=admin)
+        assert ei2.value.status_code == 400

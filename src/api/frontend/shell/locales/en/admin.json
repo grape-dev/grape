@@ -12,7 +12,8 @@
     "auth_channels": "OAuth Login Channels",
     "vcs_platforms": "Code Hosting Platforms",
     "channels": "OAuth Channels",
-    "platforms": "Code Hosting Platforms"
+    "platforms": "Code Hosting Platforms",
+    "gcred": "Global device credentials"
   },
   "login": {
     "subtitle": "System Admin · Config Center",
@@ -634,5 +635,17 @@
     "gitcode": "GitCode",
     "github": "GitHub",
     "gitee": "Gitee"
+  },
+  "gcred": {
+    "title": "Global device credentials",
+    "tip": "Global-scope worker credentials can claim tasks from any repository — the blast radius is platform-wide. Normal users can no longer create them (Issue #4422 lockdown); this console-only path is audited.",
+    "name_ph": "Credential name (worker name, globally unique)",
+    "issue": "Issue credential",
+    "issue_ok": "Global credential issued",
+    "token_lbl": "Credential token (rta_)",
+    "copy": "Copy",
+    "copied": "Copied to clipboard",
+    "copy_fail": "Copy failed, please select and copy manually",
+    "once": "This token is shown only once. It cannot be viewed again after leaving this page — save it to the device now."
   }
 }
