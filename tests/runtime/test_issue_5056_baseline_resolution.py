@@ -122,3 +122,53 @@ def test_origin_main_behavior_unchanged(tmp_path, monkeypatch):
     wt = repogit.ensure_issue_worktree(REPO, AGENT, ISSUE)
     assert wt and os.path.isdir(wt), "有 origin/main 的仓库行为不得回归"
     assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == _src_head(src)
+
+
+def test_project_info_falls_back_to_existing_mirror_on_baseline_unavailable(
+        tmp_path, monkeypatch):
+    """复审 [Spec]：develop-only 仓库里 project-info 仍应能建分析副本。
+
+    ensure_repo_base 对「有分支但无 main/master」返回 None（为建树保护），但
+    project-info 只需要可用 bare mirror，应按 API default_branch(origin/develop)
+    建成分析副本，不得因 None 静默失效。
+    """
+    from src.domains.runtime.project_info import builder
+
+    src = _init_src(tmp_path, "develop_only_builder", "develop")
+    monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(src))
+
+    wt = builder._ensure_analysis_worktree(REPO, default_branch="develop")
+    assert wt and os.path.isdir(wt), "project-info 分析副本不得因基线语义返回 None 而失效"
+    assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == _src_head(src)
+
+
+def test_ensure_repo_base_multi_falls_back_to_existing_mirror(tmp_path, monkeypatch):
+    """复审 [Spec]：关联仓预热在基线不可用时回落到既有 bare mirror，而非 None。"""
+    import json
+
+    src = _init_src(tmp_path, "develop_only_multi", "develop")
+    monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(src))
+    env = {"GRAPE_LINKED_REPO_TOKENS": json.dumps({REPO: "linked-token"})}
+
+    result = repogit.ensure_repo_base_multi([{"repo_key": REPO}], env=env)
+    assert result[REPO] == repogit.repo_base_dir(REPO), result
+    assert repogit._is_git_dir(result[REPO]), result
+
+
+def test_base_branch_resolved_once_per_worktree_build(tmp_path, monkeypatch):
+    """复审 [轻微]：建树流程只解析一次基线，不因 ensure_repo_base 重复落盘/告警。"""
+    src = _init_src(tmp_path, "main_once", "main")
+    monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(src))
+
+    calls = []
+    real_resolve = repogit._resolve_base_branch
+
+    def _counted(*args, **kwargs):
+        calls.append(args)
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(repogit, "_resolve_base_branch", _counted)
+
+    wt = repogit.ensure_issue_worktree(REPO, AGENT, ISSUE)
+    assert wt
+    assert len(calls) == 1, f"单次建树只应解析一次基线，实际 {len(calls)} 次"

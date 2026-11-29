@@ -1401,7 +1401,8 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
     return last
 
 def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
-                     agent_type: str = "", work_branch: str = "") -> str | None:
+                     agent_type: str = "", work_branch: str = "",
+                     _resolution_out: list | None = None) -> str | None:
     """确保本机 bare 基线存在并刷新（每机懒建立）。
 
     用 `git init --bare` + refspec 拉取到 `refs/remotes/origin/*`，而非 `--mirror`：
@@ -1413,6 +1414,10 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     Issue #5056：``work_branch`` 下传后，裸仓 HEAD 用的基线与 ``ensure_issue_worktree``
     的 ``_resolve_base_branch`` 共用同一解析入口（resolved/requested/reason），
     禁止此处再自行传未校验的 ``main``。
+
+    ``_resolution_out``：建树入口传入 list 时回填本次解析结果（resolved/requested/
+    reason），调用方（``ensure_issue_worktree``）直接复用，避免同一次建树对
+    ``_resolve_base_branch`` 重复解析两次（重复落盘/告警，Issue #5056 复审）。
     """
     base = repo_base_dir(repo_key)
     url = clone_url_for(repo_key)
@@ -1487,6 +1492,9 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                 _mark_baseline_unavailable(repo_key, issue_num=issue_num,
                                            agent_type=agent_type, err=_bu)
                 return None
+            if _resolution_out is not None:
+                # #5056 复审：把已解析结果回填给 ensure_issue_worktree，避免二次解析。
+                _resolution_out.append((_resolved, _req, _reason))
             _head = ensure_bare_head(
                 base, _resolved, token=token,
                 repo_key=repo_key, stage="ensure_repo_base")
@@ -1532,6 +1540,12 @@ def ensure_repo_base_multi(linked_repos: list, token: str = "", env: dict = None
             result[rk] = None
             continue
         base = ensure_repo_base(rk, token=_repo_token)
+        if not base:
+            # Issue #5056 复审：关联仓预热同样只需 bare mirror。ensure_repo_base 在
+            # 「仓库有分支但 origin/main、origin/master 均缺失」时返回 None，此时既有的
+            # bare mirror 仍可用于后续解析/建树，回落到它，避免关联仓静默失效。
+            _existing = repo_base_dir(rk)
+            base = _existing if _is_git_dir(_existing) else None
         result[rk] = base
     return result
 
@@ -1929,15 +1943,29 @@ def resolve_work_branch(repo_key: str, configured: str, token: str = "") -> tupl
     return fallback, note
 
 
+def _probe_origin_refs(base: str, token: str = "") -> "bool | None":
+    """bare 基线 origin 远端分支探测：True/False；None = 目录缺失或探测失败。
+
+    唯一定义处（#5056 收敛）：`_has_any_origin_ref` 与 `repo_base_has_refs` 共用同一
+    `for-each-ref --count=1 refs/remotes/origin` 判据，避免两处重复实现各自漂移。
+    """
+    if not base or not os.path.isdir(base):
+        return None
+    r = _run_git(["-C", base, "for-each-ref", "--count=1", "--format=%(refname)",
+                  "refs/remotes/origin"], token=token)
+    if r is None or r.returncode != 0:
+        return None
+    return bool((r.stdout or "").strip())
+
+
 def _has_any_origin_ref(base: str, token: str = "") -> bool:
     """bare 基线是否已有任意 `refs/remotes/origin/*`（#5056 区分空仓与无可校验基线）。
 
     真实空仓（远端 0 分支）沿用既有 empty_repo 归因：凭据再好也建不出树。只有
     「仓库有分支、但 main/master 都不存在」才按无可校验基线显式失败。
+    探测失败按「无 refs」处理（与旧实现一致）。
     """
-    r = _run_git(["-C", base, "for-each-ref", "--count=1", "--format=%(refname)",
-                  "refs/remotes/origin"], token=token)
-    return bool(r is not None and r.returncode == 0 and (r.stdout or "").strip())
+    return bool(_probe_origin_refs(base, token=token))
 
 
 def _default_base_branch(base: str, token: str = "", repo_key: str = "",
@@ -4111,13 +4139,7 @@ def repo_base_has_refs(repo_key: str) -> "bool | None":
         base = repo_base_dir(repo_key)
     except Exception:  # noqa: BLE001
         return None
-    if not base or not os.path.isdir(base):
-        return None
-    r = _run_git(["-C", base, "for-each-ref", "--count=1", "--format=%(refname)",
-                  "refs/remotes/origin"], token="")
-    if r is None or r.returncode != 0:
-        return None
-    return bool((r.stdout or "").strip())
+    return _probe_origin_refs(base, token="")
 
 
 def worktree_credential_error(repo_key: str, token_result=None,
@@ -4279,6 +4301,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
     # 精确清理，并发任务互不覆盖。
     clear_worktree_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
     _base_dir = repo_base_dir(repo_key)
+    # #5056 复审：复用 ensure_repo_base 内的同一次基线解析，避免本函数再次解析
+    # （重复读 DB / 重复告警）。
+    _base_resolution = []
     if _is_git_dir(_base_dir) and not probe_path_writable(_base_dir)[0]:
         base = _base_dir
         log.warning(f"repogit: shared base is read-only, reuse as-is: {_base_dir}")
@@ -4288,7 +4313,8 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
         # 不再经过「仓级 → 三元组」复制（后写覆盖先写的竞态随之消失）。
         base = ensure_repo_base(repo_key, token, issue_num=issue_num,
                                 agent_type=agent_type,
-                                work_branch=work_branch) or (_base_dir if _is_git_dir(_base_dir) else None)
+                                work_branch=work_branch,
+                                _resolution_out=_base_resolution) or (_base_dir if _is_git_dir(_base_dir) else None)
     if not base:
         return None
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
@@ -4307,13 +4333,18 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
     branch = _issue_branch(issue_num, pr_number)
     # #2514：基线只解析一次并贯穿全函数（标记 baseline / 新建起点 / 闸门同一口径）
     # #5056：main/master 均不可校验 → 显式失败，error_code 与冲突码区分。
-    try:
-        base_branch, requested_branch, _fb_reason = _resolve_base_branch(
-            base, token, repo_key, env_work_branch=work_branch)
-    except WorkspaceBaselineUnavailableError as _bu:
-        _mark_baseline_unavailable(repo_key, issue_num=issue_num,
-                                   agent_type=agent_type, err=_bu)
-        return None
+    # #5056 复审：ensure_repo_base 已解析过时直接复用（_base_resolution），否则再解析；
+    # 只读基线复用路径跳过 ensure_repo_base，必须在此解析。
+    if _base_resolution:
+        base_branch, requested_branch, _fb_reason = _base_resolution[0]
+    else:
+        try:
+            base_branch, requested_branch, _fb_reason = _resolve_base_branch(
+                base, token, repo_key, env_work_branch=work_branch)
+        except WorkspaceBaselineUnavailableError as _bu:
+            _mark_baseline_unavailable(repo_key, issue_num=issue_num,
+                                       agent_type=agent_type, err=_bu)
+            return None
     with _repo_lock(base):
         try:
             # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
