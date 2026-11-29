@@ -724,6 +724,65 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         queue=kind in _A2A_QUEUEABLE_SKIPS)
 
 
+def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
+                                  scene_id: str, gate: dict, pr_number) -> JSONResponse:
+    """Issue #5034：最新 QA verdict/head 对齐门禁命中响应（先留痕，再返回）。
+
+    命中语义：
+    - ``qa_verdict_head_aligned``：最新 verdict 通过且 head 与 PR 当前 head 一致，
+      本轮 coding 复核已无必要；
+    - ``qa_verdict_duplicate``：同一轮 verdict（fail）已派发过 coding，幂等键
+      (repo, pr, head_sha, verdict) 命中。
+    """
+    from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
+
+    kind = str((gate or {}).get("action") or "")
+    verdict_seq = int((gate or {}).get("verdict_seq") or 0)
+    if kind == "dedupe":
+        reason = f"qa_verdict_duplicate:{verdict_seq}"
+        skipped = "qa_verdict_duplicate"
+        error_code = "A2A_QA_VERDICT_DUPLICATE"
+        _existing = int((gate or {}).get("existing_seq") or 0)
+        detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
+                  f"verdict={gate.get('verdict') or ''} "
+                  f"head={str(gate.get('verdict_head_sha') or '')[:12]} "
+                  f"existing_seq={_existing}")
+        extra = {"existing_seq": _existing,
+                 "pr_number": str(pr_number or ""),
+                 "verdict_seq": verdict_seq,
+                 "verdict": gate.get("verdict") or "",
+                 "head_sha": gate.get("verdict_head_sha") or "",
+                 "message": ("same QA verdict already dispatched a coding fix "
+                             "(idempotency key repo+pr+head_sha+verdict hit); "
+                             "duplicate dispatch dropped.")}
+    else:
+        reason = f"qa_verdict_head_aligned:{verdict_seq}"
+        skipped = "qa_verdict_head_aligned"
+        error_code = "A2A_QA_VERDICT_ALIGNED"
+        detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
+                  f"verdict={gate.get('verdict') or ''} "
+                  f"head={str(gate.get('verdict_head_sha') or '')[:12]} "
+                  f"live_head={str(gate.get('live_head_sha') or '')[:12]}")
+        extra = {"existing_seq": 0,
+                 "pr_number": str(pr_number or ""),
+                 "verdict_seq": verdict_seq,
+                 "verdict": gate.get("verdict") or "",
+                 "head_sha": gate.get("verdict_head_sha") or "",
+                 "live_head_sha": gate.get("live_head_sha") or "",
+                 "message": ("latest QA verdict already passed on the current PR head; "
+                             "no coding fix is needed and this handoff was NOT dispatched.")}
+    record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
+    try:
+        detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
+    except Exception as _se:
+        log.warning(f"A2A #5034: storm detection failed: {_se}")
+    log.info(f"A2A #5034: coding dispatch gated — issue=#{issue_number} "
+             f"agent={agent_name} pr=#{pr_number} reason={reason}")
+    return _a2a_skip_response(
+        skipped, agent=agent_name, reason=reason, extra=extra,
+        error_code=error_code, repo_key=repo_key)
+
+
 _A2A_SKIP_REASON_STATIC = {
     "task_cancelled": "Issue #{issue_number} 处于 cancelled 状态，A2A 已拒绝；如需继续请先恢复该 Issue。",
     "issue_closed": "Issue #{issue_number} 已关闭（closed），A2A 已拒绝且未创建任务；如需继续请先重新打开该 Issue。",
@@ -3411,6 +3470,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # Issue #3865：A2A 门禁（去重/取消）的降级标记袋。门禁读取失败不再等价于
     # 「无重复 / 未取消」，标记统一并入响应 detail，调用方与运维都能看到。
     _a2a_degraded: dict = {}
+    # Issue #5034：coding 派发前「最新 QA verdict 与 PR head 对齐」门禁判定袋。
+    _qa_dispatch_gate: dict = {}
     try:
         # Issue #329: cross-pipeline handoff — extract carried context fields.
         # When target_scene_id is specified, redirect the A2A to the target scene's
@@ -3768,6 +3829,26 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 return _a2a_stamp_degraded(_a2a_guard_skip_response(
                     repo_key, issue_number, agent_name, "",
                     "duplicate_key", _fp_dup), _a2a_degraded)
+
+        # Issue #5034：QA verdict/PR head 对齐门禁（鉴权与目标仓校验之后、
+        # 幂等命中之前）。qa 派发落被审 head sha 供后续比对；coding 派发读取最新
+        # 一轮 verdict + 实时 PR head，命中「pass 且 head 一致」阻断，fail 同轮幂等。
+        if pr_number and agent_name in ("qa", "coding"):
+            from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+                evaluate_coding_dispatch, persist_review_head,
+            )
+            if agent_name == "qa":
+                payload = await _aio.to_thread(
+                    persist_review_head, repo_key, pr_number, payload)
+            else:
+                _qa_dispatch_gate = await _aio.to_thread(
+                    evaluate_coding_dispatch, repo_key, pr_number)
+                _fresh_ctx = str(_qa_dispatch_gate.get("fresh_context") or "").strip()
+                if _fresh_ctx and _fresh_ctx != str(context or "").strip():
+                    context = _fresh_ctx
+                    if isinstance(payload, dict):
+                        payload["context"] = context
+                    _a2a_ctx_key = _a2a_context_key(_idem_key, context)
 
         # Issue #544 审查修正①：幂等命中查询在鉴权之后——未认证调用方不得
         # 凭已有幂等键探测/获取事件信息（seq/status/issue_id）。
@@ -4212,6 +4293,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     content={**_terminal_content,
                              "handoff_result": HANDOFF_RESULT_REJECTED,
                              "source_seq": int(_source_seq or 0)}), _a2a_degraded)
+            # Issue #5034：最新 QA verdict 已通过且 head 未变 / 同轮 verdict 已派发
+            # → 阻断本次 coding 派发，event_skipped 留痕（禁止静默丢弃）。
+            if agent_name == "coding" and _qa_dispatch_gate.get("action") in ("block", "dedupe"):
+                return _a2a_stamp_degraded(_a2a_qa_verdict_skip_response(
+                    repo_key, issue_number, agent_name, _guard_scene,
+                    _qa_dispatch_gate, pr_number), _a2a_degraded)
             _down = find_running_downstream(
                 repo_key, issue_number, agent_name, _guard_scene, _guard_nodes,
                 exclude_seq=_a2a_ref_seq)
@@ -4470,6 +4557,23 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #4429：请求级 STRICT 覆盖落库（重派/接管读快照时仍可还原）。
         if _ws_strict is not None:
             _a2a_payload["workspace_strict"] = _ws_strict
+        # Issue #5034：qa 派发落被审 head sha（门禁侧据此与 PR 当前 head 对齐；
+        # 只写显式字段，`_copy_redispatch_markers` 不会透传任意 payload 键）。
+        if agent_name == "qa":
+            _rhead = str(payload.get("_review_head_sha") or "").strip()
+            if _rhead:
+                _a2a_payload["_review_head_sha"] = _rhead
+        # Issue #5034：coding 派发落本轮 verdict 维度，供幂等键
+        # (repo, pr, head_sha, verdict) 在后续重复触发时精确命中。
+        if (agent_name == "coding"
+                and _qa_dispatch_gate.get("verdict") in ("pass", "fail")
+                and int(_qa_dispatch_gate.get("verdict_seq") or 0) > 0):
+            _a2a_payload["_qa_verdict_seq"] = int(_qa_dispatch_gate.get("verdict_seq") or 0)
+            _a2a_payload["_qa_verdict"] = str(_qa_dispatch_gate.get("verdict") or "")
+            _a2a_payload["_qa_verdict_head_sha"] = str(
+                _qa_dispatch_gate.get("verdict_head_sha") or "")
+            _a2a_payload["_qa_verdict_live_head_sha"] = str(
+                _qa_dispatch_gate.get("live_head_sha") or "")
         if issue_number and not _force:
             # Issue #1770（审查 P4）：门禁复查 + 事件落库在同一 db_lock 内原子完成，
             # 消除并发同键「查询都未命中 → 双落库」的 TOCTOU。
