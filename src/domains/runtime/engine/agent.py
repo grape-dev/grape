@@ -4427,6 +4427,13 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 log.warning(f"task {tid}: {_gw_msg}")
     except Exception as _gwe:
         log.warning(f"task {tid}: git write context inject failed: {_gwe}")
+    # Issue #5044：任务进入执行态 → 在工作区写租约（含 .skills 物化期）。巡检/僵尸
+    # 回收读取租约，执行期一律跳过；任务终态清理（_cleanup_task_workdir）时释放。
+    if _wt:
+        try:
+            repogit.begin_workspace_lease(_wt, task_id=tid, owner=_wt_agent)
+        except Exception as _lease_e:
+            log.warning(f"task {tid}: workspace lease write failed {_wt}: {_lease_e}")
     # Issue #607：技能物化块提取为 _materialize_worker_skill（可单测）；物化失败分支
     # 向 .skills/<skill>/ 写入 FALLBACK.md 降级指引 + log.warning 结构化留痕。
     prompt = _materialize_worker_skill(task, env, prompt, skill_dir)

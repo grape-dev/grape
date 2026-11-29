@@ -653,6 +653,14 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             "issue_number": str(_gnum), "reason": _bind_msg[:300]})
         return
 
+    # Issue #5044：任务进入执行态 → 在工作区写租约（含 .skills 物化期）。巡检/僵尸
+    # 回收读取租约，执行期一律跳过；任务终态清理时释放。
+    if _wt:
+        try:
+            repogit.begin_workspace_lease(_wt, task_id=task_id, owner=agent_type)
+        except Exception as _lease_e:
+            log.warning(f"Exec agent: workspace lease write failed {_wt}: {_lease_e}")
+
     # Issue #3482（A）：物化整体下移到建树之后——`.skills` / `.project-info` /
     # `.knowledge` 与 `_skill_consistency` 校验一并搬（不能只移一半），否则目标目录
     # 先被物化占住 → worktree add 报 already exists。

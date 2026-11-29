@@ -40,10 +40,14 @@ _REUSE_CLEAN_AGENTS = ("qa", "sre")
 
 # 归属标记文件（issue_dir 内）：缺失/不匹配 = 历史 Issue 残留，不参与复用
 WORKSPACE_MARKER = ".grape-workspace.json"
+# Issue #5044：任务执行态租约文件（issue_dir 内）。存在且未过期 = 有任务正在使用该
+# 工作区，巡检/僵尸回收必须跳过；任务终态清理时释放。与归属标记一样不进脏判定。
+WORKSPACE_LEASE = ".grape-workspace-lease.json"
 
 # 脏检测白名单：平台物化的轻文件与凭据辅助脚本不是「他人改动」，不计入脏判定
 #（口径与 worktree_guard._ARTIFACT_DIR_PREFIXES 一致；.git-askpass* 由 _write_askpass 写入）
-_DIRT_IGNORE_NAMES = (WORKSPACE_MARKER, ".git-askpass.sh", ".git-askpass-wrapper.sh")
+_DIRT_IGNORE_NAMES = (WORKSPACE_MARKER, WORKSPACE_LEASE,
+                      ".git-askpass.sh", ".git-askpass-wrapper.sh")
 _DIRT_IGNORE_PREFIXES = (".skills/", ".project-info/", ".knowledge/")
 
 # Issue #3482（B）：worktree 目标目录「已存在且无 .git」时的平台白名单产物——
@@ -407,15 +411,122 @@ def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 raw = f.read()
-        if WORKSPACE_MARKER in raw.splitlines():
+        lines = raw.splitlines()
+        missing = [name for name in (WORKSPACE_MARKER, WORKSPACE_LEASE)
+                   if name not in lines]
+        if not missing:
             return
         os.makedirs(os.path.dirname(path), exist_ok=True)
         prefix = "\n" if (raw and not raw.endswith("\n")) else ""
         with open(path, "a", encoding="utf-8") as f:
-            f.write(f"{prefix}{WORKSPACE_MARKER}\n")
+            f.write(prefix + "\n".join(missing) + "\n")
     except Exception as e:
         # 只读 gitdir（#2245/#1891）→ 只记 warning，脏检测另有白名单兜底
         log.warning(f"workspace marker exclude failed {issue_dir}: {e}")
+
+
+def _workspace_lease_hours() -> float:
+    """执行态租约 TTL（小时）：GRAPE_WORKSPACE_LEASE_HOURS，缺省/非法 → 24。"""
+    try:
+        return float(os.environ.get("GRAPE_WORKSPACE_LEASE_HOURS", "") or 24)
+    except (TypeError, ValueError):
+        return 24.0
+
+
+def _workspace_lease_path(issue_dir: str) -> str:
+    return os.path.join(issue_dir, WORKSPACE_LEASE)
+
+
+def _read_workspace_lease(issue_dir: str) -> dict:
+    """读执行态租约；缺失/损坏 → {}（视为无租约）。"""
+    try:
+        with open(_workspace_lease_path(issue_dir), "r", encoding="utf-8") as f:
+            lease = json.load(f)
+        return lease if isinstance(lease, dict) else {}
+    except Exception:
+        return {}
+
+
+def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
+                          ttl_hours: float | None = None) -> bool:
+    """Issue #5044：任务执行态写/刷新工作区租约（心跳可重复调用）。
+
+    `expires_at` = 现在 + TTL（默认 GRAPE_WORKSPACE_LEASE_HOURS=24h）；巡检与僵尸
+    回收读取该值，未过期即拒绝删除。返回 True=已写入。
+    """
+    from datetime import datetime, timezone
+    try:
+        if not os.path.isdir(issue_dir):
+            return False
+        now = time.time()
+        ttl = _workspace_lease_hours() if ttl_hours is None else float(ttl_hours)
+        prior = _read_workspace_lease(issue_dir)
+        lease = {
+            "task_id": str(task_id or prior.get("task_id") or ""),
+            "owner": str(owner or prior.get("owner") or ""),
+            "heartbeat_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            "expires_at": now + ttl * 3600.0,
+            "ttl_hours": ttl,
+        }
+        with open(_workspace_lease_path(issue_dir), "w", encoding="utf-8") as f:
+            json.dump(lease, f, ensure_ascii=False, indent=1)
+        return True
+    except Exception as e:
+        log.warning(f"workspace lease write failed {issue_dir}: {e}")
+        return False
+
+
+def workspace_lease_live(issue_dir: str, now: float | None = None) -> bool:
+    """执行态租约是否仍有效（expires_at > now）。无租约/损坏 → False。"""
+    lease = _read_workspace_lease(issue_dir)
+    if not lease:
+        return False
+    try:
+        expires = float(lease.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    return expires > (time.time() if now is None else float(now))
+
+
+def release_workspace_lease(issue_dir: str, task_id: str = "") -> bool:
+    """任务终态释放租约；task_id 非空时只释放同一任务的租约（防误放他人）。"""
+    try:
+        lease = _read_workspace_lease(issue_dir)
+        if task_id and lease.get("task_id") and lease.get("task_id") != str(task_id):
+            return False
+        path = _workspace_lease_path(issue_dir)
+        if os.path.isfile(path):
+            os.remove(path)
+        return True
+    except Exception as e:
+        log.warning(f"workspace lease release failed {issue_dir}: {e}")
+        return False
+
+
+def _active_workspace_sessions() -> set:
+    """有 dispatched/running 任务的 (repo_key, agent_type, issue_num) 集合。
+
+    Issue #5044：巡检回收闸门的第二道判据（第一道=执行态租约）。repogit 侧惰性
+    复用 cleanup._active_issue_sessions，避免模块级循环依赖；DB 不可用 → 空集
+    （租约仍生效，巡检不因探测失败误删）。
+    """
+    try:
+        from src.domains.runtime.engine.cleanup import _active_issue_sessions
+        return _active_issue_sessions()
+    except Exception as e:
+        log.debug(f"workspace patrol active-session probe skipped: {e}")
+        return set()
+
+
+def _workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: str,
+                         active: set | None = None, now: float | None = None) -> bool:
+    """是否处于任务执行态（租约有效 或 DB 有 dispatched/running 任务）。"""
+    if workspace_lease_live(agent_dir, now=now):
+        return True
+    if active is None:
+        active = _active_workspace_sessions()
+    return (str(repo_key or ""), str(agent_type or ""),
+            str(issue_num or "").lstrip("#")) in active
 
 
 def _untracked_files(issue_dir: str, token: str = "", expand_dirs: bool = False) -> list:
@@ -498,6 +609,93 @@ def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
     except Exception as e:
         log.warning(f"workspace archive failed {issue_dir}: {e}")
         return ""
+
+
+_PLATFORM_MATERIALIZED_DIRS = (".skills", ".project-info", ".knowledge", ".org-context")
+
+
+def _platform_assets_present(issue_dir: str) -> list:
+    """工作区内存在的平台物化目录（.skills/.project-info/.knowledge/.org-context）。"""
+    return [d for d in _PLATFORM_MATERIALIZED_DIRS
+            if os.path.isdir(os.path.join(issue_dir, d))]
+
+
+def archive_workspace_platform_assets(issue_dir: str, repo_key: str,
+                                      task_id: str = "", suffix: str = "") -> str | None:
+    """Issue #5044：快照平台物化目录（含 `.skills`）到 artifacts 侧车目录。
+
+    `.skills/` 等被 .gitignore 忽略，`git status`/diff 证据链天然看不到它们——正是
+    #5044 中「目录被删 + .skills 同时消失」的丢失对象。这里做文件系统级复制：
+    - 无可物化目录 → 返回 ""（无需快照，不阻断删除）；
+    - 任一目录复制失败 → 删除残档并返回 None（调用方必须拒绝删除，归档不完整不可删）；
+    - 成功 → 返回快照目录（含 manifest.json，供 restore_workspace_platform_assets 恢复）。
+    """
+    from src.kernel.repo_key import workspace_repo_dir
+    dirs = _platform_assets_present(issue_dir)
+    if not dirs:
+        return ""
+    snap_dir = ""
+    try:
+        art_dir = os.path.join(workspace_repo_dir(repo_key), "artifacts")
+        os.makedirs(art_dir, exist_ok=True)
+        label = _archive_workspace_label("", "", task_id)
+        snap_dir = os.path.join(art_dir, f"workspace-{label}{suffix}.snapshot")
+        if os.path.isdir(snap_dir):
+            shutil.rmtree(snap_dir, ignore_errors=True)
+        os.makedirs(snap_dir, exist_ok=True)
+        manifest = {"source": issue_dir, "task_id": str(task_id or ""),
+                    "dirs": [], "files": 0}
+        for d in dirs:
+            src = os.path.join(issue_dir, d)
+            dst = os.path.join(snap_dir, d)
+            shutil.copytree(src, dst, symlinks=True)
+            count = sum(len(files) for _root, _dirs, files in os.walk(dst))
+            manifest["dirs"].append({"name": d, "files": count})
+            manifest["files"] += count
+        with open(os.path.join(snap_dir, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=1)
+        log.warning(f"workspace platform snapshot written: {snap_dir} "
+                    f"(dirs={', '.join(dirs)}, files={manifest['files']})")
+        return snap_dir
+    except Exception as e:
+        if snap_dir:
+            shutil.rmtree(snap_dir, ignore_errors=True)
+        log.warning(f"workspace platform snapshot failed {issue_dir}: {e}")
+        return None
+
+
+def restore_workspace_platform_assets(snapshot_dir: str, issue_dir: str) -> dict:
+    """Issue #5044：从 archive_workspace_platform_assets 快照恢复 .skills 等物化目录。
+
+    返回 {"ok": bool, "restored": [...], "error": str}；源快照缺失/复制失败 → ok=False。
+    """
+    out = {"ok": False, "restored": [], "error": ""}
+    try:
+        if not snapshot_dir or not os.path.isdir(snapshot_dir) or not os.path.isdir(issue_dir):
+            out["error"] = "snapshot or target dir missing"
+            return out
+        with open(os.path.join(snapshot_dir, "manifest.json"), "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        names = [d.get("name") for d in (manifest.get("dirs") or []) if d.get("name")]
+        if not names:
+            out["error"] = "snapshot manifest has no dirs"
+            return out
+        for name in names:
+            src = os.path.join(snapshot_dir, name)
+            if not os.path.isdir(src):
+                out["error"] = f"snapshot entry missing: {name}"
+                return out
+            shutil.copytree(src, os.path.join(issue_dir, name),
+                            symlinks=True, dirs_exist_ok=True)
+            out["restored"].append(name)
+        out["ok"] = True
+        log.info(f"workspace platform snapshot restored {snapshot_dir} -> {issue_dir} "
+                 f"(dirs={', '.join(out['restored'])})")
+        return out
+    except Exception as e:
+        out["error"] = str(e)
+        log.warning(f"workspace platform snapshot restore failed {snapshot_dir}: {e}")
+        return out
 
 
 def _drop_fidelity_baseline(agent_dir: str) -> None:
@@ -5482,6 +5680,8 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
     返回 True=已删除；False=保留（守卫拒绝/未删除）。
     """
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
+    # Issue #5044：终态清理释放执行态租约（任务已结束，不应继续保护该目录）。
+    release_workspace_lease(issue_dir)
     _git_marker = os.path.join(issue_dir, ".git")
     _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
     if os.path.isdir(issue_dir) and not _has_git and is_git_agent(agent_type):
@@ -5639,6 +5839,15 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
     if not ws or not os.path.isdir(ws):
         return stats
 
+    # Issue #5044：DB 活跃任务集合只探测一次（租约之外的第二道闸），不可用 → 空集。
+    _inflight_cache: dict = {"loaded": False, "set": set()}
+
+    def _inflight() -> set:
+        if not _inflight_cache["loaded"]:
+            _inflight_cache["set"] = _active_workspace_sessions()
+            _inflight_cache["loaded"] = True
+        return _inflight_cache["set"]
+
     def _scan_repo(repo_dir: str, base: str | None, repo_key: str = "") -> None:
         issues_root = os.path.join(repo_dir, "issues")
         # Issue #2514：与 ensure/cleanup 同一把仓库锁（键 = bare mirror 物理路径），
@@ -5662,6 +5871,12 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 if os.path.realpath(agent_dir) in _active_real:
                     stats["kept"] += 1
                     continue
+                # Issue #5044：执行态保护——租约有效或有 dispatched/running 任务 → 跳过。
+                # 执行期工作区绝不能因 mtime 超 TTL 被巡检删除。
+                if _workspace_in_flight(agent_dir, repo_key, num, agent,
+                                        active=_inflight(), now=now):
+                    stats["kept"] += 1
+                    continue
                 try:
                     age = now - os.path.getmtime(agent_dir)
                 except Exception:
@@ -5673,21 +5888,28 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                 has_git = os.path.exists(os.path.join(agent_dir, ".git"))
                 if marker:
                     # 带归属标记 → 超期且无活跃任务 → 回收（脏树先存档再删，证据不丢）
+                    # 存档标签优先 marker.task_id，缺省用 issue+agent：同一轮巡检多份
+                    # 超期脏目录不得都落到 workspace-unknown-patrol.patch 互相覆盖
+                    label = _archive_workspace_label(num, agent, marker.get("task_id"))
                     dirty, _b, _h = _worktree_state(agent_dir)
                     if dirty < 0:
                         # 状态不可读 → 无法确认可安全删除，保留（宁可残留）
                         stats["kept"] += 1
                         continue
                     if dirty > 0:
-                        # 存档标签优先 marker.task_id，缺省用 issue+agent：同一轮巡检多份
-                        # 超期脏目录不得都落到 workspace-unknown-patrol.patch 互相覆盖
-                        label = _archive_workspace_label(num, agent, marker.get("task_id"))
                         if not _archive_workspace_patch(
                                 agent_dir, repo_key, task_id=label, token="",
                                 suffix="-patrol"):
                             # 证据存档失败 → 不删（保留 worktree 待人工处理）
                             stats["kept"] += 1
                             continue
+                    # Issue #5044：.skills 等物化目录被 .gitignore 忽略，git diff 证据链
+                    # 看不到；删除前做文件系统级快照，归档不完整即拒绝删除。
+                    _snap = archive_workspace_platform_assets(
+                        agent_dir, repo_key, task_id=label, suffix="-patrol")
+                    if _snap is None:
+                        stats["kept"] += 1
+                        continue
                     if base and has_git:
                         with _repo_lock(_lock_base):
                             _run_git(["-C", base, "worktree", "remove", "--force", agent_dir])
