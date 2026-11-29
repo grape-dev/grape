@@ -874,7 +874,7 @@
           "repos"
         ],
         "summary": "List repos I can operate",
-        "description": "Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name (case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).",
+        "description": "Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).",
         "operationId": "repos_member",
         "parameters": [
           {
@@ -1303,7 +1303,7 @@
           "repos"
         ],
         "summary": "List managed repositories",
-        "description": "Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name (case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).",
+        "description": "Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).",
         "operationId": "repos_managed",
         "parameters": [
           {
@@ -35289,6 +35289,11 @@
             "type": "string",
             "title": "Provider",
             "default": ""
+          },
+          "org_id": {
+            "type": "string",
+            "title": "Org Id",
+            "default": ""
           }
         },
         "type": "object",
@@ -37870,8 +37875,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "b974b04f2",
-  "x-generated-at": "2026-11-29T22:47:51.171288+00:00",
-  "change_reason": "Issue #4962 review fix: /api/repos/favorite PUT+DELETE move from dual to user_only (session tokens rejected); /repos/member and /repos/managed descriptions document q + is_favorite/favorite_at",
-  "updated_at": "2026-11-29T22:47:51.174241+00:00"
+  "x-source-commit": "efed17530",
+  "x-generated-at": "2026-11-29T23:27:39.213485+00:00",
+  "change_reason": "Issue #4962: unify repo name search - ?q= on repos/member+managed now matches name/full_name/repo_key like the single frontend matcher",
+  "updated_at": "2026-11-29T23:27:39.216545+00:00"
 }

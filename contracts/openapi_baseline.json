@@ -38,6 +38,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "Issue #4962 review fix: /api/repos/favorite PUT+DELETE move from dual to user_only (session tokens rejected); /repos/member and /repos/managed descriptions document q + is_favorite/favorite_at",
-  "source_commit": "b974b04f2"
+  "change_reason": "Issue #4962: unify repo name search - ?q= on repos/member+managed now matches name/full_name/repo_key like the single frontend matcher",
+  "source_commit": "efed17530"
 }

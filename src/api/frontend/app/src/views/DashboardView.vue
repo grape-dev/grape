@@ -1690,13 +1690,14 @@ const linkedRepoOptions = ref([])
 // Issue #4962：关联仓库下拉支持按名称搜索 + 关注优先
 const linkedRepoSearch = ref('')
 const linkedRepoFilteredOptions = computed(() => {
-  const q = linkedRepoSearch.value.toLowerCase().trim()
+  // Issue #4962：匹配规则收口到 shell 的 window.grapeRepoMatchesQuery（js/repo-search.js），
+  // 与侧边栏「仓库」下拉、服务端 ?q= 同口径（name / full_name / repo_key，大小写不敏感、trim）。
+  // helper 未加载时不过滤——宁可多显示，也不把仓库藏起来。
+  const q = linkedRepoSearch.value
+  const matchFn = typeof window.grapeRepoMatchesQuery === 'function' ? window.grapeRepoMatchesQuery : null
   let list = linkedRepoOptions.value.slice()
   if (q) {
-    list = list.filter(
-      (r) =>
-        (r.full_name || '').toLowerCase().includes(q) || (r.name || '').toLowerCase().includes(q)
-    )
+    list = matchFn ? list.filter((r) => matchFn(r, q)) : list
   }
   return list.sort((a, b) => {
     if (!!a.is_favorite !== !!b.is_favorite) return a.is_favorite ? -1 : 1

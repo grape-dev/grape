@@ -525,11 +525,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   var SIDEBAR_FILL_INTERVAL_MS = 1200;
   var SIDEBAR_FILL_MAX_TRIES = 4;
 
+  // Issue #4962：匹配规则收口到 js/repo-search.js（window.grapeRepoMatchesQuery）——
+  // 侧边栏、工作台「关联仓库」与服务端 ?q= 共用同一份实现，避免同一关键词两处结果不同。
   function _sidebarRepoMatch(r, q) {
-    if (!q) return true;
-    var fn = String((r && r.full_name) || '').toLowerCase();
-    var rk = String((r && r.repo_key) || '').toLowerCase();
-    return fn.indexOf(q) >= 0 || rk.indexOf(q) >= 0;
+    var fn = (typeof window !== 'undefined') && window.grapeRepoMatchesQuery;
+    // helper 没加载（旧 html 配新 js）时不过滤：宁可多显示，也不把仓库藏起来
+    if (typeof fn !== 'function') return true;
+    return !!fn(r, q);
   }
 
   function filterSidebarRepos(q) {
