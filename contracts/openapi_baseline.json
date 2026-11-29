@@ -38,6 +38,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "#4962 add repo favorite endpoints and q search params to repos member/managed lists",
-  "source_commit": "0ee2564ec1"
+  "change_reason": "Issue #4962 review fix: /api/repos/favorite PUT+DELETE move from dual to user_only (session tokens rejected); /repos/member and /repos/managed descriptions document q + is_favorite/favorite_at",
+  "source_commit": "b974b04f2"
 }

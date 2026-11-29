@@ -82,6 +82,8 @@ def test_filter_by_query_name_substring_case_insensitive_trim():
 
 def test_favorite_routes_normalize_key_and_are_idempotent():
     _clean()
+    # 关注写入现在要求仓库在该用户的列表里（user_repos 行）：先种一行，断言保持不变。
+    user_db.mark_user_repo_join(UID, "gitcode:me/a", is_join=False, is_admin=True)
     user = {"id": UID, "username": "u4962", "auth_type": "jwt", "org_id": 0}
     added = repos_mod.add_repo_favorite(repo_key="me/a", user=user)
     assert added["repo_key"] == "gitcode:me/a" and added["is_favorite"] is True
@@ -132,6 +134,8 @@ def test_favorite_routes_write_audit_without_secrets(monkeypatch):
         assert action in audit_mod.EVENT_TYPES, f"{action} 未登记进审计白名单 → 写了等于没写"
 
     _clean()
+    # 同上：先种 user_repos 行，满足关注写入的存在性判据（断言不变）。
+    user_db.mark_user_repo_join(UID, "gitcode:me/a", is_join=False, is_admin=True)
     audits: list = []
     monkeypatch.setattr(repos_mod, "log_audit", lambda ev, **kw: audits.append((ev, kw)), raising=True)
 

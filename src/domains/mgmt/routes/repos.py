@@ -946,7 +946,7 @@ def _reauth_hint(provider: str, user: dict) -> "tuple[str, str]":
             "credential_invalid")
 
 
-@router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true).")
+@router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name (case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
 def list_member_repos(user: dict = Depends(require_org_member), provider: str = "", refresh: int = 0, q: str = ""):
     """获取用户可操作仓库列表：优先从 user_repos 缓存读取（stale-while-revalidate）。
 
@@ -2985,7 +2985,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             "message": "托管已修复（webhook 已就绪）" if _use_path_b else "托管已修复（bot 已加入成员，webhook 已就绪）"}
 
 
-@router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user.")
+@router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name (case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
 def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     org_id = user.get("org_id", "")
     # 个人组织放宽 org 过滤（方案A）：与 /repos/member 大堂口径一致，
@@ -3046,10 +3046,11 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     } for r in repos]
     # 诊断：列表异常变小（现场「明明有仓库却只显示 1 个」）时把上下文打出来，
     # 便于按 request_id 定位是组织上下文、q 过滤还是平台过滤导致的（Issue #4962）。
+    # 级别为 DEBUG（架构守护 O1）：单仓账号占多数，INFO 会在每次列表请求上刷日志。
     if len(_rows) < 2:
         try:
             import logging as _lg
-            _lg.getLogger("repos_managed").info(
+            _lg.getLogger("repos_managed").debug(
                 "small list: user=%s org=%s personal=%s q=%r n=%s",
                 user.get("id"), org_id, _personal_org, q, len(_rows))
         except Exception:
@@ -3057,22 +3058,31 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     return {"repos": _apply_favorite_order(_filter_by_query(_rows, q))}
 
 
-def _favorite_repo_key_or_400(repo_key: str) -> str:
+def _favorite_repo_key_or_400(repo_key: str, user_id) -> str:
+    """形状校验 + 存在性校验（A9/O2：不允许只凭形状写入任意仓库键、制造无界关注行）。
+
+    存在性判据 = 该用户的 user_repos 缓存行。`/repos/member` 直接读它，`/repos/managed`
+    也 JOIN 它，所以「缓存里有」== 「用户在下拉/卡片里点得到」；不可见一律 404 fail-closed。
+    """
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key((repo_key or "").strip())
     if not rk or ":" not in rk or "/" not in rk.split(":", 1)[1]:
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "INVALID_REPO_KEY",
             "message": "repo_key 必须形如 <provider>:<owner>/<repo>"})
+    if not user_db.has_user_repo_row(user_id, rk):
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "REPO_NOT_VISIBLE",
+            "message": "该仓库不在当前用户的仓库列表里，无法关注/取消关注"})
     return rk
 
 
 @router.put("/favorite", operation_id="repos_favorite_add",
             summary="Favorite a project",
-            description="Issue #4962: idempotently marks the repository as a favorite for the current user. Repeated favorite keeps the original favorite_at, so ordering is stable.")
+            description="Issue #4962: idempotently marks the repository as a favorite for the current user. Repeated favorite keeps the original favorite_at, so ordering is stable. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see (404 REPO_NOT_VISIBLE otherwise).")
 def add_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
-                      user: dict = Depends(require_org_member)):
-    rk = _favorite_repo_key_or_400(repo_key)
+                      user: dict = Depends(require_no_session_token)):
+    rk = _favorite_repo_key_or_400(repo_key, user["id"])
     before = user_db.get_user_repo_favorites(user["id"])
     result = user_db.set_user_repo_favorite(user["id"], rk, True)
     # C3（架构守护）：非查询写操作必须留痕操作者与 before/after；detail 不含凭据。
@@ -3087,10 +3097,10 @@ def add_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>
 
 @router.delete("/favorite", operation_id="repos_favorite_remove",
                summary="Unfavorite a project",
-               description="Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success.")
+               description="Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see (404 REPO_NOT_VISIBLE otherwise).")
 def remove_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
-                         user: dict = Depends(require_org_member)):
-    rk = _favorite_repo_key_or_400(repo_key)
+                         user: dict = Depends(require_no_session_token)):
+    rk = _favorite_repo_key_or_400(repo_key, user["id"])
     before = user_db.get_user_repo_favorites(user["id"])
     result = user_db.set_user_repo_favorite(user["id"], rk, False)
     try:

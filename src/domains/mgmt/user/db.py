@@ -4389,6 +4389,22 @@ def get_user_repos(user_id: int, org_id: str = "") -> list[dict]:
             for r in c.fetchall()
         ]
 
+def has_user_repo_row(user_id: "int | str", repo_key: str) -> bool:
+    """该用户的仓库列表里是否有这条仓库（Issue #4962：关注写入的存在性判据）。
+
+    `user_repos` 是 /repos/member 的直接来源、/repos/managed 的 JOIN 来源，所以
+    「缓存里有这一行」== 「用户在列表/下拉里点得到」。判不出（空 key）按不可见处理，
+    避免只凭 <provider>:<owner>/<repo> 形状就能给任意仓库写关注行。
+    """
+    rk = str(repo_key or "").strip()
+    if not rk:
+        return False
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT 1 FROM user_repos WHERE user_id=? AND repo_key=? LIMIT 1", (user_id, rk))
+        return bool(c.fetchone())
+
+
 def get_user_repo_favorites(user_id: "int | str") -> dict:
     """读取用户已关注项目：{repo_key: favorite_at}（Issue #4962）。
 

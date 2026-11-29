@@ -514,6 +514,17 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   var _paintSelfHealDone = false;   // 下拉自检自愈只做一次
   var _sidebarEmptyConfirmed = false; // 账号确实 0 托管仓库（看门狗据此停止重试）
 
+  // ── Issue #4962 侧边栏兜底填充节奏（架构守护 B2：数值必须有来源，不得留裸数值）──
+  // 首轮延迟：给首屏 token 刷新 + /repos/managed 一次往返的余量。
+  //   来源 <undecided: 需要首屏 token 就绪时间分布（P50/P95）与 /repos/managed P95 实测>，
+  //   测量落地后按 P95 校准；当前 900ms 是量级估算，不是实测值。
+  var SIDEBAR_FILL_FIRST_DELAY_MS = 900;
+  // 重试间隔与最大重试次数（同上，暂无测量来源）：
+  //   上界 = 4 次 × 1.2s ≈ 4.8s 覆盖首屏；_sidebarEmptyConfirmed 为真时立即停止，
+  //   所以 0 托管仓库的账号不会每 1.2s 反复打 /orgs + /repos/managed。
+  var SIDEBAR_FILL_INTERVAL_MS = 1200;
+  var SIDEBAR_FILL_MAX_TRIES = 4;
+
   function _sidebarRepoMatch(r, q) {
     if (!q) return true;
     var fn = String((r && r.full_name) || '').toLowerCase();
@@ -2207,7 +2218,7 @@ function loadEngineMeta() {
             }).catch(function () {});
           }
         } catch (_) {}
-      }, 900);
+      }, SIDEBAR_FILL_FIRST_DELAY_MS);
     });
   }
 
@@ -2837,7 +2848,6 @@ function loadEngineMeta() {
       // 否则"回到大厅"和"点了没生效"在视觉上无法区分。
       // Issue #4962：进入仓库维度视图时自动选一个仓库（关注优先、名称次之），
       // 不再让用户先被一句话拦住再自己找下拉框；确实一个仓库都没有时才提示。
-      var _self = arguments;
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
           if (picked && picked.fullName) { nav(view); return; }
@@ -4848,7 +4858,8 @@ function openBetaApply() {
 
   // Issue #4962 现场：某些启动路由（如直接打开 /#dash）走不到「仓库清单 → 侧边栏」的
   // 正常路径，下拉会一直是空的。这里做一个兜底看门狗：启动后若下拉仍只有占位项，
-  // 就再跑一次 initSidebarRepos（最多 4 次、间隔 1.2s），不改任何组织口径。
+  // 就再跑一次 initSidebarRepos（最多 SIDEBAR_FILL_MAX_TRIES 次、间隔 SIDEBAR_FILL_INTERVAL_MS），
+  // 不改任何组织口径。
   function _watchSidebarFill() {
     var _tries = 0;
     function _step() {
@@ -4856,12 +4867,12 @@ function openBetaApply() {
       var _n = 0;
       try { _n = document.querySelectorAll('#repoSelect option').length; } catch (_) {}
       if (_n > 1) return;
-      // 评审：0 托管仓库的账号不必每 1.2s 重试一轮 /orgs + /repos/managed
+      // 评审：0 托管仓库的账号不必每轮重试一次 /orgs + /repos/managed
       if (_sidebarEmptyConfirmed) return;
       try { initSidebarRepos(); } catch (_) {}
-      if (_tries < 4) setTimeout(_step, 1200);
+      if (_tries < SIDEBAR_FILL_MAX_TRIES) setTimeout(_step, SIDEBAR_FILL_INTERVAL_MS);
     }
-    setTimeout(_step, 900);
+    setTimeout(_step, SIDEBAR_FILL_FIRST_DELAY_MS);
   }
 
   function init() {
