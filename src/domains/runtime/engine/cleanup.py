@@ -506,23 +506,17 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
         _active = _active_issue_sessions()
     except Exception as _ae:
         log.debug(f"sweeper zombie active-session probe skipped: {_ae}")
-        _active = set()
+        _active = None  # 探测失败 → 未知，repogit.workspace_in_flight fail-closed
     from src.domains.runtime.engine import repogit as _rg
 
     def _in_flight(p: str) -> bool:
-        try:
-            if _rg.workspace_lease_live(p):
-                return True
-        except Exception:
-            return True  # 租约探测异常 → 保守保留
+        # 与 patrol 共用同一谓词（租约 + DB 活跃集合），异常统一 fail-closed。
         try:
             from src.domains.runtime.engine.worktree_guard import parse_issue_workdir
             rk, num, ag = parse_issue_workdir(p)
-            if rk and (rk, ag, str(num).lstrip("#")) in _active:
-                return True
+            return _rg.workspace_in_flight(p, rk, num, ag, active=_active)
         except Exception:
-            return True  # 解析异常 → 保守保留
-        return False
+            return True  # 解析/判定异常 → 保守保留
 
     def _check(p: str):
         if not os.path.isdir(p):

@@ -86,7 +86,12 @@ def test_clean_worktree_no_risk(repo):
 
 
 def test_platform_light_files_whitelisted(repo):
-    """平台物化轻文件（askpass/.skills/.project-info/.knowledge/marker）不触发归档。"""
+    """平台轻文件不触发 git 脏风险，但物化目录（.skills 等）回收前必须快照。
+
+    Issue #5044：.skills/.project-info/.knowledge 被产物白名单排除在 git 风险之外，
+    若仅凭 risk=False 早退，僵尸 TTL/终态清理会无快照 rmtree 掉 .skills。这里锁定
+    「git 风险仍为 False」+「归档仍发生且含平台快照」两件事。
+    """
     wt = _wt(repo, "11")
     for rel in (".git-askpass.sh", ".git-askpass-wrapper.sh", ".grape-workspace.json",
                 ".skills/coding/SKILL.md", ".project-info/p.md", ".knowledge/k.md"):
@@ -96,7 +101,12 @@ def test_platform_light_files_whitelisted(repo):
             f.write("x\n")
     assert wg.collect_reset_risk(wt)["risk"] is False
     assert repogit.cleanup_issue_worktree(repo, "coding", "11") is True
-    assert wg.load_reset_record(repo, "11", "coding") is None, "无风险不应产记录"
+    rec = wg.load_reset_record(repo, "11", "coding")
+    assert rec and rec.get("platform_snapshot") == wg.PLATFORM_SNAPSHOT_DIR, \
+        "存在平台物化目录时必须产平台快照记录"
+    names = {e.get("name") for e in rec.get("platform_assets") or []}
+    assert {".skills", ".project-info", ".knowledge"} <= names
+    assert rec.get("unpushed_count") == 0 and rec.get("dirty") == []
 
 
 def test_untracked_file_is_risk(repo):

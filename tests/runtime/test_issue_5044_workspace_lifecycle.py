@@ -11,7 +11,9 @@
 """
 import json
 import os
+import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -48,6 +50,7 @@ def _patch(git_src, tmp_path, monkeypatch):
     monkeypatch.delenv("GRAPE_WORKSPACE_TTL_HOURS", raising=False)
     monkeypatch.delenv("GRAPE_WORKSPACE_PATROL_INTERVAL", raising=False)
     monkeypatch.delenv("GRAPE_WORKSPACE_LEASE_HOURS", raising=False)
+    monkeypatch.delenv("GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS", raising=False)
     monkeypatch.setenv("GIT_AUTHOR_NAME", "Test User")
     monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.com")
     monkeypatch.setenv("GIT_COMMITTER_NAME", "Test User")
@@ -88,6 +91,17 @@ class TestWorkspaceLease:
         wt = _wt()
         assert repogit.begin_workspace_lease(wt, task_id="t-b", ttl_hours=-1)
         assert not repogit.workspace_lease_live(wt)
+
+    def test_lease_heartbeat_renews_expiry(self, monkeypatch):
+        monkeypatch.setenv("GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS", "0.05")
+        wt = _wt(num="5056", task_id="t-hb")
+        assert repogit.begin_workspace_lease(wt, task_id="t-hb", ttl_hours=0.001)
+        first = repogit._read_workspace_lease(wt)
+        time.sleep(0.25)
+        second = repogit._read_workspace_lease(wt)
+        assert second["heartbeat_at"] != first["heartbeat_at"], "心跳必须周期续期"
+        assert float(second["expires_at"]) > float(first["expires_at"]), "续期必须延长过期时间"
+        assert repogit.release_workspace_lease(wt, task_id="t-hb") is True
 
     def test_lease_is_not_counted_as_dirty(self):
         wt = _wt()
@@ -159,6 +173,15 @@ class TestZombieGate:
                             lambda: {(REPO, "coding", "5049")})
         assert wt not in cleanup._zombie_issue_dirs(ttl=1)
 
+    def test_zombie_failclosed_when_active_probe_errors(self, monkeypatch):
+        wt = _wt(num="5059")
+        os.utime(wt, (0, 0))
+        def _boom():
+            raise RuntimeError("db down")
+        monkeypatch.setattr(cleanup, "_active_issue_sessions", _boom)
+        assert wt not in cleanup._zombie_issue_dirs(ttl=1), \
+            "活跃集合探测失败必须 fail-closed 保留工作区"
+
     def test_zombie_lists_idle_stale_dir(self):
         wt = _wt(num="5050")
         os.utime(wt, (0, 0))
@@ -188,6 +211,31 @@ class TestResetArchivePlatformAssets:
         assert out["ok"] and os.path.isfile(os.path.join(
             wt, ".skills", "coding-cli-1", "SKILL.md"))
 
+    def test_archive_platform_only_without_untracked_note(self):
+        wt = _wt(num="5055")
+        _write_skills(wt)
+        res = wg.archive_worktree_before_reset(wt, REPO, "5055", "coding",
+                                               reason="test")
+        assert res["risk"], "仅含 .skills 的干净工作区必须纳入风险"
+        assert res["ok"], f"归档应成功: {res.get('error')}"
+        snap = os.path.join(res["archive_dir"], wg.PLATFORM_SNAPSHOT_DIR,
+                            ".skills", "coding-cli-1", "SKILL.md")
+        assert os.path.isfile(snap), "tracked 干净且无 note.txt 时也必须快照 .skills"
+
+    def test_ensure_worktree_restores_skills_after_dir_loss(self):
+        wt = _wt(num="5057", task_id="t-restore")
+        _write_skills(wt)
+        res = wg.archive_worktree_before_reset(wt, REPO, "5057", "coding",
+                                               reason="test")
+        assert res["ok"]
+        shutil.rmtree(wt)
+        rebuilt = repogit.ensure_issue_worktree(REPO, "coding", "5057",
+                                                task_id="t-restore-2")
+        assert rebuilt and os.path.isdir(rebuilt)
+        assert os.path.isfile(os.path.join(
+            rebuilt, ".skills", "coding-cli-1", "SKILL.md")), \
+            "工作区重建后必须从最近快照恢复 .skills"
+
     def test_platform_snapshot_failure_refuses_reset(self, monkeypatch):
         wt = _wt(num="5052")
         _write_skills(wt)
@@ -210,6 +258,17 @@ class TestTerminalRelease:
         assert repogit.workspace_lease_live(wt)
         assert repogit.cleanup_issue_worktree(REPO, "coding", "5053") is True
         assert not os.path.isdir(wt)
+
+    def test_cleanup_keeps_lease_when_guard_refuses(self, monkeypatch):
+        wt = _wt(num="5058", task_id="t-guard")
+        repogit.begin_workspace_lease(wt, task_id="t-guard")
+        monkeypatch.setattr(wg, "archive_worktree_before_reset",
+                            lambda *a, **k: {"risk": True, "ok": False,
+                                             "error": "snapshot incomplete"})
+        assert repogit.cleanup_issue_worktree(REPO, "coding", "5058") is False
+        assert os.path.isdir(wt)
+        assert repogit.workspace_lease_live(wt), \
+            "守卫拒绝保留现场时租约不得提前释放"
 
     def test_terminal_cleanup_keeps_lease_released_on_failure(self, monkeypatch):
         wt = _wt(num="5054", task_id="t-term2")

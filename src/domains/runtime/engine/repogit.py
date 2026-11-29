@@ -447,29 +447,104 @@ def _read_workspace_lease(issue_dir: str) -> dict:
         return {}
 
 
+_LEASE_HEARTBEATS: dict = {}
+_LEASE_HEARTBEAT_LOCK = threading.Lock()
+
+
+def _write_workspace_lease(issue_dir: str, task_id: str, owner: str,
+                           ttl: float) -> bool:
+    """写租约文件；心跳与首次写入共用同一实现。"""
+    from datetime import datetime, timezone
+    now = time.time()
+    prior = _read_workspace_lease(issue_dir)
+    lease = {
+        "task_id": str(task_id or prior.get("task_id") or ""),
+        "owner": str(owner or prior.get("owner") or ""),
+        "heartbeat_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        "expires_at": now + ttl * 3600.0,
+        "ttl_hours": ttl,
+    }
+    with open(_workspace_lease_path(issue_dir), "w", encoding="utf-8") as f:
+        json.dump(lease, f, ensure_ascii=False, indent=1)
+    return True
+
+
+def _workspace_lease_heartbeat_seconds(ttl_hours: float) -> float:
+    """心跳周期：env 覆盖优先，否则 TTL/3（下限 30s，避免无意义高频写）。"""
+    try:
+        raw = os.environ.get("GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS", "")
+        if raw:
+            val = float(raw)
+            if val > 0:
+                return val
+    except (TypeError, ValueError):
+        pass
+    return max(30.0, ttl_hours * 3600.0 / 3.0)
+
+
+def _stop_workspace_lease_heartbeat(issue_dir: str) -> None:
+    key = os.path.abspath(issue_dir or "")
+    with _LEASE_HEARTBEAT_LOCK:
+        entry = _LEASE_HEARTBEATS.pop(key, None)
+    if entry:
+        entry["stop"].set()
+
+
 def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
                           ttl_hours: float | None = None) -> bool:
-    """Issue #5044：任务执行态写/刷新工作区租约（心跳可重复调用）。
+    """Issue #5044：任务执行态写/刷新工作区租约，并启动周期心跳续期。
 
     `expires_at` = 现在 + TTL（默认 GRAPE_WORKSPACE_LEASE_HOURS=24h）；巡检与僵尸
-    回收读取该值，未过期即拒绝删除。返回 True=已写入。
+    回收读取该值，未过期即拒绝删除。长任务（>TTL）由后台心跳按 TTL/3 续期
+    （GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS 可覆盖周期）；release 时停止心跳。
+    返回 True=已写入。
     """
-    from datetime import datetime, timezone
     try:
         if not os.path.isdir(issue_dir):
             return False
-        now = time.time()
         ttl = _workspace_lease_hours() if ttl_hours is None else float(ttl_hours)
-        prior = _read_workspace_lease(issue_dir)
-        lease = {
-            "task_id": str(task_id or prior.get("task_id") or ""),
-            "owner": str(owner or prior.get("owner") or ""),
-            "heartbeat_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
-            "expires_at": now + ttl * 3600.0,
-            "ttl_hours": ttl,
-        }
-        with open(_workspace_lease_path(issue_dir), "w", encoding="utf-8") as f:
-            json.dump(lease, f, ensure_ascii=False, indent=1)
+        if not _write_workspace_lease(issue_dir, task_id, owner, ttl):
+            return False
+        if ttl <= 0:
+            return True
+
+        key = os.path.abspath(issue_dir)
+        with _LEASE_HEARTBEAT_LOCK:
+            existing = _LEASE_HEARTBEATS.get(key)
+            if existing and existing["thread"].is_alive():
+                if existing["task_id"] == str(task_id or "") and existing["ttl"] == ttl:
+                    return True
+                existing["stop"].set()
+            stop = threading.Event()
+            def _loop(stop_ev=stop, _dir=issue_dir, _tid=str(task_id or ""),
+                      _owner=str(owner or ""), _ttl=ttl):
+                interval = _workspace_lease_heartbeat_seconds(_ttl)
+                while not stop_ev.wait(interval):
+                    if not os.path.isdir(_dir):
+                        return
+                    lease = _read_workspace_lease(_dir)
+                    if not lease:
+                        return
+                    if _tid and lease.get("task_id") and lease.get("task_id") != _tid:
+                        return
+                    try:
+                        _write_workspace_lease(_dir, _tid, _owner, _ttl)
+                    except Exception as e:
+                        log.warning(f"workspace lease heartbeat failed {_dir}: {e}")
+                        return
+                    if stop_ev.is_set():
+                        # release 与心跳写入竞态：停止信号在写入途中到达时，
+                        # 清掉本轮刚写的租约，避免释放后又复活。
+                        try:
+                            os.remove(_workspace_lease_path(_dir))
+                        except Exception:
+                            pass
+                        return
+            th = threading.Thread(target=_loop, name=f"workspace-lease-{key}",
+                                  daemon=True)
+            _LEASE_HEARTBEATS[key] = {"thread": th, "stop": stop,
+                                      "task_id": str(task_id or ""), "ttl": ttl}
+            th.start()
         return True
     except Exception as e:
         log.warning(f"workspace lease write failed {issue_dir}: {e}")
@@ -494,6 +569,7 @@ def release_workspace_lease(issue_dir: str, task_id: str = "") -> bool:
         lease = _read_workspace_lease(issue_dir)
         if task_id and lease.get("task_id") and lease.get("task_id") != str(task_id):
             return False
+        _stop_workspace_lease_heartbeat(issue_dir)
         path = _workspace_lease_path(issue_dir)
         if os.path.isfile(path):
             os.remove(path)
@@ -503,28 +579,40 @@ def release_workspace_lease(issue_dir: str, task_id: str = "") -> bool:
         return False
 
 
-def _active_workspace_sessions() -> set:
+_ACTIVE_UNSET = object()
+
+
+def _active_workspace_sessions():
     """有 dispatched/running 任务的 (repo_key, agent_type, issue_num) 集合。
 
     Issue #5044：巡检回收闸门的第二道判据（第一道=执行态租约）。repogit 侧惰性
-    复用 cleanup._active_issue_sessions，避免模块级循环依赖；DB 不可用 → 空集
-    （租约仍生效，巡检不因探测失败误删）。
+    复用 cleanup._active_issue_sessions，避免模块级循环依赖。DB 不可用 → None
+    （未知，调用方 fail-closed 保留工作区），不再以空集放行删除。
     """
     try:
         from src.domains.runtime.engine.cleanup import _active_issue_sessions
         return _active_issue_sessions()
     except Exception as e:
         log.debug(f"workspace patrol active-session probe skipped: {e}")
-        return set()
+        return None
 
 
-def _workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: str,
-                         active: set | None = None, now: float | None = None) -> bool:
-    """是否处于任务执行态（租约有效 或 DB 有 dispatched/running 任务）。"""
-    if workspace_lease_live(agent_dir, now=now):
+def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: str,
+                        active=_ACTIVE_UNSET, now: float | None = None) -> bool:
+    """统一 in-flight 谓词（cleanup/patrol 共用）：租约有效 或 DB 有活跃任务。
+
+    fail-closed 口径：租约探测异常 / DB 探测失败（active=None）→ 返回 True，
+    保留工作区；只有「租约明确过期 + 活跃集合明确为空」才允许回收。
+    """
+    try:
+        if workspace_lease_live(agent_dir, now=now):
+            return True
+    except Exception:
         return True
-    if active is None:
+    if active is _ACTIVE_UNSET:
         active = _active_workspace_sessions()
+    if active is None:
+        return True
     return (str(repo_key or ""), str(agent_type or ""),
             str(issue_num or "").lstrip("#")) in active
 
@@ -611,12 +699,14 @@ def _archive_workspace_patch(issue_dir: str, repo_key: str, task_id: str = "",
         return ""
 
 
-_PLATFORM_MATERIALIZED_DIRS = (".skills", ".project-info", ".knowledge", ".org-context")
-
-
 def _platform_assets_present(issue_dir: str) -> list:
-    """工作区内存在的平台物化目录（.skills/.project-info/.knowledge/.org-context）。"""
-    return [d for d in _PLATFORM_MATERIALIZED_DIRS
+    """工作区内存在的平台物化目录（.skills/.project-info/.knowledge/.org-context）。
+
+    目录集合的唯一来源是 worktree_guard.PLATFORM_MATERIALIZED_DIRS（惰性 import，
+    避免模块级循环依赖与两份常量漂移）。
+    """
+    from src.domains.runtime.engine.worktree_guard import PLATFORM_MATERIALIZED_DIRS
+    return [d for d in PLATFORM_MATERIALIZED_DIRS
             if os.path.isdir(os.path.join(issue_dir, d))]
 
 
@@ -5371,6 +5461,22 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                 else:
                     log.info(f"repogit: no archived bundle to recover "
                              f"{repo_key} issue={issue_num} agent={agent_type}")
+            # Issue #5044：工作区可能因目录消失/重置被重建（ensure 入口已识别并
+            # 重建 worktree）；此处检测 .skills 等平台物化目录缺失并从最近快照
+            # 恢复，恢复结果写日志与重置记录（下一轮可区分已找回/未找回）。
+            if not foreign_kept:
+                try:
+                    _plat = restore_latest_platform_assets(
+                        issue_dir, repo_key, issue_num, agent_type)
+                    if not _plat.get("ok") and _plat.get("source"):
+                        log.warning(
+                            f"repogit: platform asset restore failed after rebuild "
+                            f"{repo_key} issue={issue_num} agent={agent_type} "
+                            f"reason={_plat.get('error', '')} "
+                            f"source={_plat.get('source', '')}")
+                except Exception as _plat_e:
+                    log.warning(f"repogit: platform asset restore error "
+                                f"{repo_key} issue={issue_num}: {_plat_e}")
             # Issue #4410：分叉自愈对齐——工作区就绪、保真基线之前执行。
             # 复用与建树两条路径都汇到这里：分支既 ahead 又 behind 且属于作者类
             # （coding）时，先落 refs/grape-preserved/ 再 rebase 到最新基线；冲突/脏树
@@ -5593,6 +5699,109 @@ def restore_worktree_from_bundle(wt_dir: str, repo_key: str, issue_num,
     return res
 
 
+def latest_archived_platform_snapshot(repo_key: str, issue_num,
+                                      agent_type: str = "") -> tuple:
+    """最近一次包含平台物化目录（.skills 等）的快照来源。
+
+    返回 (kind, path)：
+    - ("archive", archive_dir)：worktree_guard 重置归档目录，内含 platform/；
+    - ("sidecar", snapshot_dir)：巡检 artefacts/workspace-*.snapshot 侧车快照；
+    - ("", "")：无快照。按 mtime 取最新，archive 与 sidecar 同池比较。
+    """
+    cands = []
+    try:
+        from src.domains.runtime.engine.worktree_guard import (
+            PLATFORM_MATERIALIZED_DIRS, PLATFORM_SNAPSHOT_DIR, reset_archive_root)
+        if agent_type:
+            root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+            if os.path.isdir(root):
+                for name in os.listdir(root):
+                    archive_dir = os.path.join(root, name)
+                    plat_root = os.path.join(archive_dir, PLATFORM_SNAPSHOT_DIR)
+                    if any(os.path.isdir(os.path.join(plat_root, d))
+                           for d in PLATFORM_MATERIALIZED_DIRS):
+                        cands.append((os.path.getmtime(archive_dir), "archive",
+                                      archive_dir))
+        from src.kernel.repo_key import workspace_repo_dir
+        art_dir = os.path.join(workspace_repo_dir(repo_key), "artifacts")
+        if os.path.isdir(art_dir):
+            for name in os.listdir(art_dir):
+                if not (name.startswith("workspace-")
+                        and name.endswith(".snapshot")):
+                    continue
+                snap = os.path.join(art_dir, name)
+                manifest_path = os.path.join(snap, "manifest.json")
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as f:
+                        manifest = json.load(f)
+                except Exception:
+                    continue
+                if not manifest.get("dirs"):
+                    continue
+                source = str(manifest.get("source") or "").replace("\\", "/")
+                if f"/issues/{issue_num}/" not in source:
+                    continue
+                if agent_type and not source.rstrip("/").endswith("/" + agent_type):
+                    continue
+                cands.append((os.path.getmtime(snap), "sidecar", snap))
+    except Exception as e:
+        log.warning(f"repogit: latest platform snapshot lookup failed "
+                    f"{repo_key} issue={issue_num} agent={agent_type}: {e}")
+        return "", ""
+    if not cands:
+        return "", ""
+    _mtime, kind, path = max(cands, key=lambda c: c[0])
+    return kind, path
+
+
+def restore_latest_platform_assets(wt_dir: str, repo_key: str, issue_num,
+                                   agent_type: str = "") -> dict:
+    """Issue #5044 生产接线：工作区重建后从最近快照恢复 .skills 等物化目录。
+
+    仅当目标工作区缺少平台物化目录时执行（已有目录不覆盖当轮物化结果）。
+    返回 {"ok", "restored", "error", "source"}；无快照/恢复失败不阻断建树，
+    由调用方记录日志并把结果写回重置记录。
+    """
+    out = {"ok": False, "restored": [], "error": "", "source": ""}
+    try:
+        if not wt_dir or not os.path.isdir(wt_dir):
+            out["error"] = "worktree dir missing"
+            return out
+        if _platform_assets_present(wt_dir):
+            out["error"] = "platform assets already present"
+            return out
+        kind, path = latest_archived_platform_snapshot(repo_key, issue_num, agent_type)
+        if not path:
+            out["error"] = "no platform snapshot"
+            return out
+        out["source"] = f"{kind}:{path}"
+        if kind == "archive":
+            from src.domains.runtime.engine.worktree_guard import restore_platform_assets
+            res = restore_platform_assets(path, wt_dir)
+        else:
+            res = restore_workspace_platform_assets(path, wt_dir)
+        out["ok"] = bool(res.get("ok"))
+        out["restored"] = list(res.get("restored") or [])
+        out["error"] = res.get("error") or ""
+        if out["ok"]:
+            log.warning(f"repogit: platform assets restored after worktree rebuild "
+                        f"{repo_key} issue={issue_num} agent={agent_type} "
+                        f"dirs={', '.join(out['restored'])} source={out['source']}")
+            try:
+                from src.domains.runtime.engine.worktree_guard import (
+                    mark_platform_assets_restored)
+                mark_platform_assets_restored(repo_key, issue_num, agent_type,
+                                              out["restored"], out["source"])
+            except Exception as e:
+                log.warning(f"repogit: mark platform restore failed "
+                            f"{repo_key} issue={issue_num}: {e}")
+        return out
+    except Exception as e:
+        out["error"] = str(e)
+        log.warning(f"repogit: platform asset restore failed {wt_dir}: {e}")
+        return out
+
+
 def pr_workdir_dir(repo_key: str, agent_type: str, pr_number="") -> str:
     """issue-less PR 的工位目录：`{repo}/prs/<pr>/<agent>`（Issue #3375）。"""
     from src.kernel.pr_scope import normalize_pr_number
@@ -5680,8 +5889,6 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
     返回 True=已删除；False=保留（守卫拒绝/未删除）。
     """
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
-    # Issue #5044：终态清理释放执行态租约（任务已结束，不应继续保护该目录）。
-    release_workspace_lease(issue_dir)
     _git_marker = os.path.join(issue_dir, ".git")
     _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
     if os.path.isdir(issue_dir) and not _has_git and is_git_agent(agent_type):
@@ -5706,6 +5913,9 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
             log.warning(f"repogit: reset guard failed, refuse cleanup "
                         f"{repo_key} issue={issue_num}: {_ge}")
             return False
+    # Issue #5044（Low）：守卫通过后才释放租约——守卫拒绝保留现场时，租约仍在，
+    # 后续巡检/僵尸不会在无快照情况下再次删除该目录。
+    release_workspace_lease(issue_dir)
     base = repo_base_dir(repo_key)
     log.info(f"workspace.cleanup issue={issue_num} agent={agent_type} path={issue_dir} "
              f"reason={reason or 'unspecified'} task_id={task_id or '-'}")
@@ -5840,9 +6050,9 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
         return stats
 
     # Issue #5044：DB 活跃任务集合只探测一次（租约之外的第二道闸），不可用 → 空集。
-    _inflight_cache: dict = {"loaded": False, "set": set()}
+    _inflight_cache: dict = {"loaded": False, "set": None}
 
-    def _inflight() -> set:
+    def _inflight():
         if not _inflight_cache["loaded"]:
             _inflight_cache["set"] = _active_workspace_sessions()
             _inflight_cache["loaded"] = True
@@ -5873,8 +6083,8 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
                     continue
                 # Issue #5044：执行态保护——租约有效或有 dispatched/running 任务 → 跳过。
                 # 执行期工作区绝不能因 mtime 超 TTL 被巡检删除。
-                if _workspace_in_flight(agent_dir, repo_key, num, agent,
-                                        active=_inflight(), now=now):
+                if workspace_in_flight(agent_dir, repo_key, num, agent,
+                                       active=_inflight(), now=now):
                     stats["kept"] += 1
                     continue
                 try:
