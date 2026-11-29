@@ -374,6 +374,8 @@
     "forbidden": "没有该仓库的访问权限，已切回仓库大厅",
     "org_repo": "组织仓库",
     "org_group": "组织",
+    "search_placeholder": "搜索仓库名称",
+    "no_match": "无匹配仓库",
     "org_project": "组织项目"
   },
   "toast": {

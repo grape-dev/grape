@@ -1522,7 +1522,7 @@ def _oauth_associate_redirect(request: Request, provider: str, external_id: str,
     return RedirectResponse(url=url, status_code=302)
 
 @router.get("/login/{provider}")
-def oauth_login(provider: str, popup: bool = False, request: Request = None, lang: str = ""):
+def oauth_login(provider: str, popup: bool = False, request: Request = None, lang: str = "", mode: str = ""):
     """统一 OAuth 登录入口——跳转到第三方平台授权页。
 
     P0-2: 已登录态保护——如果请求携带有效 JWT，自动转为绑定流程，
@@ -1570,9 +1570,11 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     redirect_uri = get_redirect_uri(request, provider)
 
     # P0-2: 可选 JWT 认证——已登录则转绑定流程
+    # Issue #4962：显式 mode=login（登录页入口）优先于该自动化——登录页带旧 token 时
+    # 必须走登录，否则会被静默当成绑定，用户表现为「点了登录进不去」。
     extra_state = {"login_flow": True}
     is_login_flow = True
-    if request:
+    if request and (mode or "").strip().lower() != "login":
         auth_header = request.headers.get("authorization", "")
         if auth_header.startswith("Bearer "):
             token = auth_header[7:].strip()

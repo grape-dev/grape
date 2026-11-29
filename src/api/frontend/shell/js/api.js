@@ -476,7 +476,7 @@ const API = (() => {
     return r.json().catch(() => null);
   }
 
-  function handleResp(r, retryFn) {
+  function handleResp(r, retryFn, orgSent) {
     if (!r.ok) {
       if (r.status === 401 && retryFn) {
         // 尝试 refresh（refresh_token 在 HttpOnly cookie 里自动带）
@@ -538,6 +538,35 @@ const API = (() => {
           throw new Error(err?.detail?.message || I18N.t('common.session_expired'));
         });
       }
+      // 组织上下文自愈（Issue #4962 联调）：客户端残留/继承了「当前用户不是成员」的
+      // 组织 id（典型来源：某仓库被别的账号托管进他的组织，或组织被移除后旧值未清），
+      // 会让整站请求都带 X-Org-ID 而 403，页面表现为「仓库列表正常，但工作台/项目报错」。
+      // 判据：后端结构化 error_code=ORG_NOT_MEMBER（中文文案只作兜底，避免文案改动后静默失效）。
+      // 只在「本次请求确实发过 X-Org-ID」时清掉它并重试一次：重试用的是重新构造的请求头
+      // （此时已无 org 头），若再 403 则 orgSent 为空、不会再重试，天然无死循环，也不需要
+      // 全局闸——并发请求各自重试一次即可，不会出现「先报错后自己好了」。
+      if (r.status === 403 && retryFn && orgSent) {
+        return _safeErrJson(r).then(err => {
+          var _d = (err && err.detail) || {};
+          var _code = String(_d.error_code || '').toUpperCase();
+          var _msg = String(_d.message || '');
+          var _isOrgNotMember = _code === 'ORG_NOT_MEMBER'
+            || _msg.indexOf('不是该组织的成员') >= 0 || _msg.indexOf('not a member') >= 0;
+          if (!_isOrgNotMember) {
+            var _e403 = new Error(_msg || I18N.t('common.request_failed', {status: 403}));
+            _e403.status = 403;
+            _e403.detail = _d;
+            _e403.error_code = _code;
+            throw _e403;
+          }
+          localStorage.removeItem('current_org_id');
+          if (typeof app !== 'undefined' && app._updateTbOrgName) {
+            try { app._updateTbOrgName(); } catch (_) {}
+          }
+          return retryFn();
+        });
+      }
+
       // Issue #297: HTML 错误页（413/502 等）降级为 request_failed({status})，
       // 不再让 "Unexpected token '<'" 裸异常进入用户提示
       return _safeErrJson(r).then(err => {
@@ -651,30 +680,32 @@ const API = (() => {
   }
 
   // Issue #86: headers 改为 async——请求前先确保 token 有效（B 模式兜底）
-  async function _makeHeaders() {
+  async function _makeHeaders(noOrg) {
     const token = await ensureTokenValid();
     const h = {'Content-Type': 'application/json'};
     if (token) h['Authorization'] = 'Bearer ' + token;
-    // 组织上下文：从 localStorage 读取当前组织 ID
-    const orgId = localStorage.getItem('current_org_id');
+    // 组织上下文：从 localStorage 读取当前组织 ID。
+    // noOrg=true 时不带组织头（仓库清单/大厅这类「账号级」请求用：仓库下拉是全局
+    // 切换器，不能因为当前组织没有仓库就只显示一两个，Issue #4962 现场）。
+    const orgId = noOrg ? null : localStorage.getItem('current_org_id');
     if (orgId) h['X-Org-ID'] = orgId;
     return h;
   }
 
   function _get(path, timeout) {
-    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {headers: h}, timeout, false, false).then(r => handleResp(r, () => _get(path, timeout))));
+    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {headers: h}, timeout, false, false).then(r => handleResp(r, () => _get(path, timeout), (h && h['X-Org-ID']) || '')));
   }
   function _post(path, body, timeout) {
-    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {method: 'POST', headers: h, body: JSON.stringify(body)}, timeout, false, true).then(r => handleResp(r, () => _post(path, body, timeout))));
+    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {method: 'POST', headers: h, body: JSON.stringify(body)}, timeout, false, true).then(r => handleResp(r, () => _post(path, body, timeout), ((h && h['X-Org-ID']) || ''))));
   }
   function _put(path, body, timeout) {
-    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {method: 'PUT', headers: h, body: JSON.stringify(body)}, timeout, false, true).then(r => handleResp(r, () => _put(path, body, timeout))));
+    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {method: 'PUT', headers: h, body: JSON.stringify(body)}, timeout, false, true).then(r => handleResp(r, () => _put(path, body, timeout), ((h && h['X-Org-ID']) || ''))));
   }
   function _patch(path, body, timeout) {
-    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {method: 'PATCH', headers: h, body: JSON.stringify(body)}, timeout, false, true).then(r => handleResp(r, () => _patch(path, body, timeout))));
+    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {method: 'PATCH', headers: h, body: JSON.stringify(body)}, timeout, false, true).then(r => handleResp(r, () => _patch(path, body, timeout), ((h && h['X-Org-ID']) || ''))));
   }
   function _del(path, timeout) {
-    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {method: 'DELETE', headers: h}, timeout, false, true).then(r => handleResp(r, () => _del(path, timeout))));
+    return _makeHeaders().then(h => _fetchWithTimeout(BASE + path, {method: 'DELETE', headers: h}, timeout, false, true).then(r => handleResp(r, () => _del(path, timeout), ((h && h['X-Org-ID']) || ''))));
   }
 
   // 组织工作台统一错误映射：后端保留结构化 error_code，前端负责展示可读、可本地化的提示。

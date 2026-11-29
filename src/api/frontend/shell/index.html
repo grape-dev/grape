@@ -11,7 +11,6 @@
 <link rel="stylesheet" href="/static-vue/assets/css/app.css?v=12">
 <!-- view 级样式合并产物：阻塞加载，避免首帧无样式（见 vite closeBundle）-->
 <link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=114">
-
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
 <script>
@@ -23,8 +22,7 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!=='zh')document.documentElement.classList.add('i18n-loading');window.window.__I18N_CACHE_VER__='117';})();
-
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!=='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='120';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
@@ -50,6 +48,18 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 #browserUpgrade p:last-child{margin-bottom:0}
 </style>
 <script src="/static/js/i18n.js?v=20261120-4" defer></script>
+<style>
+/* Issue #4962：侧边栏仓库搜索框。只走 tokens.css 的主题令牌（default/apple/dark 自动适配），
+   不写死 rgba、不用 !important，避免与既有 select 样式互相覆盖（架构 D2 双风格整改）。 */
+.sb-sel .sb-reposearch{width:100%;box-sizing:border-box;margin-bottom:6px;padding:6px 10px;
+  border:1px solid var(--hairline);border-radius:10px;background:var(--c);color:var(--t);
+  font:inherit;font-size:12px;line-height:1.4;outline:none;
+  -webkit-appearance:none;appearance:none;
+  transition:border-color .15s ease,box-shadow .15s ease}
+.sb-sel .sb-reposearch::placeholder{color:var(--t3);font-size:12px}
+.sb-sel .sb-reposearch:focus{border-color:var(--a);box-shadow:0 0 0 3px var(--hover-accent)}
+.sb-sel .sb-reposearch::-webkit-search-cancel-button{-webkit-appearance:none}
+</style>
 </head>
 <body>
 <!-- Issue #4338：浏览器基线能力检测的静态提示页（browser-check.js 只在检测失败时揭示）。
@@ -80,7 +90,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   <span style="font-size:10px;color:var(--t3);text-transform:uppercase;letter-spacing:0.5px" data-i18n="app.nav.repos">仓库</span>
   <span id="repoOrgBadge" data-i18n="app.repo.org_project" style="display:none;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;background:linear-gradient(135deg,#3168e0,#7b3cf2);color:#fff;font-size:9px;font-weight:700;letter-spacing:.2px;line-height:1.5;box-shadow:0 2px 8px rgba(49,104,224,.35);white-space:nowrap">组织项目</span>
 </div>
-<div class="sb-sel"><select id="repoSelect" onchange="app.switchRepo(this.value)"><option value="" data-i18n="app.repo.select">选择仓库...</option></select></div>
+<div class="sb-sel"><input id="repoSearch" class="sb-reposearch" type="search" autocomplete="off" data-i18n-placeholder="app.repo.search_placeholder" placeholder="搜索仓库名称" oninput="app.filterSidebarRepos(this.value)"><select id="repoSelect" onchange="app.switchRepo(this.value)"><option value="" data-i18n="app.repo.select">选择仓库...</option></select></div>
 </div>
 <div class="sb-nav">
 <div class="grp" data-i18n="app.sidebar.workspace">工作区</div>
@@ -296,23 +306,22 @@ function _toggleAppLang(){
 <script src="/static/js/vendor/faro-web-sdk.iife.js?v=1" defer></script><!-- Faro RUM（vendored，上报走 /faro/collect 反代，端点常量见 faro.js；线上旧产物 /api/faro/collect 由后端双前缀兼容；服务端未配 GRAPE_FARO_UPSTREAM 时整块移除，见 frontend_flags.apply_faro_toggle） -->
 <script src="/static/js/vendor/faro-web-tracing.iife.js?v=1" defer></script><!-- Faro 追踪（fetch 注入 traceparent，前后端 trace 关联） -->
 <script src="/static/js/faro.js?v=9" defer></script><!-- Faro 初始化（在 app.js 之前，尽早捕获异常/日志） -->
-<script src="/static/js/api.js?v=39" defer></script>
+<script src="/static/js/api.js?v=46" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=111"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=112"></script>
 <script type="module" src="/static-vue/viewjs/pipeline.js?v=60"></script>
-
 <script type="module" src="/static-vue/viewjs/agent-view.js?v=54"></script>
 <script type="module" src="/static-vue/viewjs/event-view.js?v=73"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=65"></script>
 <script type="module" src="/static-vue/viewjs/im-channel.js?v=57"></script>
-<script type="module" src="/static-vue/viewjs/repos-view.js?v=75"></script>
+<script type="module" src="/static-vue/viewjs/repos-view.js?v=76"></script>
 <script type="module" src="/static-vue/viewjs/issues-view.js?v=86"></script>
 <script type="module" src="/static-vue/viewjs/account-view.js?v=72"></script>
 <script type="module" src="/static-vue/viewjs/scene-market.js?v=63"></script>
 <script type="module" src="/static-vue/viewjs/skills-view.js?v=67"></script>
 <script type="module" src="/static-vue/viewjs/plugins.js?v=58"></script>
 <script type="module" src="/static-vue/viewjs/knowledge-view.js?v=49"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=99"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=100"></script>
 <script type="module" src="/static-vue/viewjs/observability-view.js?v=65"></script>
 <script type="module" src="/static-vue/viewjs/organizations.js?v=91"></script>
 <script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=50"></script>
@@ -322,8 +331,7 @@ function _toggleAppLang(){
 <script type="module" src="/static-vue/viewjs/sandbox-view.js?v=17"></script>
 <script src="/static/js/deeplink.js?v=1" defer></script><!-- 深链解析 /app/<owner>/<repo>/#tasks/N -->
 <script src="/static/js/platform-icons.js?v=2" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
-<script src="/static/js/app.js?v=319" defer></script>
-
+<script src="/static/js/app.js?v=340" defer></script>
 <script type="module" src="/static-vue/viewjs/login-view.js?v=2"></script>
 <script type="module" src="/static-vue/viewjs/onboarding-view.js?v=14"></script>
 <script src="/static/js/auto-recovery.js?v=2" defer></script>

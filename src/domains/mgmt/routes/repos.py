@@ -529,6 +529,23 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
                 managed_status[_r[0]] = _r[3] or ""
                 managed_org_name[_r[0]] = _r[4] or ""
                 managed_webhook_url[_r[0]] = _r[5] or ""
+            # Issue #4962 联调：仓库可能被「别的账号/别的组织」托管并带上对方 org_id，
+            # 当前用户不是该组织成员。此时若把该 org_id 透给前端，前端会把它当作当前
+            # 组织上下文（X-Org-ID）→ 整站 403「不是该组织的成员」，表现为「明明有仓库
+            # 却打不开工作台」。这里只对本人是成员的组织透出 org 归属，其余置空（前端
+            # 回落到个人组织）。
+            # 隔离用原始 org，展示用「成员校验后」的 org（非成员组织不下发，
+            # 但绝不能因此让组织隔离失效——隔离仍按原始 org_id 判定）。
+            _my_orgs = _member_org_ids(user_id)
+            managed_org_display = {}
+            managed_org_name_display = {}
+            for _rk0, _oid0 in list(managed_org.items()):
+                if _oid0 and str(_oid0) in _my_orgs:
+                    managed_org_display[_rk0] = _oid0
+                    managed_org_name_display[_rk0] = managed_org_name.get(_rk0, "")
+                else:
+                    managed_org_display[_rk0] = ""
+                    managed_org_name_display[_rk0] = ""
         except Exception:
             # 降级：不带 org_id
             for r in user_db.get_all_managed_repos():
@@ -537,6 +554,8 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
                 managed_org_name[r["repo_key"]] = ""
                 managed_status[r["repo_key"]] = r.get("host_status", "") or ""
                 managed_webhook_url[r["repo_key"]] = r.get("webhook_url", "") or ""
+            managed_org_display = {}
+            managed_org_name_display = {}
     # Issue #4241：权威地址取一次，逐仓只做前缀比对（零远程调用）
     _wh_authority = user_db.get_webhook_url()
     result = []
@@ -575,13 +594,30 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
                 _wh_authority,
                 provider=user_db.webhook_authority_provider(repo_key)) if in_managed else ""),
             "created_at": r.get("created_at", "") or "",
-            "org_id": (managed_org.get(repo_key, "") if in_managed else ""),
-            "org_name": (managed_org_name.get(repo_key, "") if in_managed else ""),
+            "org_id": (managed_org_display.get(repo_key, "") if in_managed else ""),
+            "org_name": (managed_org_name_display.get(repo_key, "") if in_managed else ""),
             # Issue #4962：关注状态（服务端持久化，两处视图共用同一 repo_key）
             "is_favorite": repo_key in favorites,
             "favorite_at": favorites.get(repo_key, ""),
         })
     return _apply_favorite_order(_filter_by_query(result, q))
+
+
+def _member_org_ids(user_id) -> set:
+    """当前用户实际是成员的组织 id 集合（Issue #4962 联调）。
+
+    托管关系可能由别的账号写入（managed_repos.linked_by/org_id 指向对方组织）。
+    只有本人是成员的组织才允许作为「仓库所属组织」透给前端，否则前端会把它当成
+    当前组织上下文（X-Org-ID）→ 整站 403，表现为「仓库列表正常但工作台报错」。
+    """
+    from src.kernel.session_manager import db as _db2, db_lock as _dbl2
+    try:
+        with _dbl2:
+            _c2 = _db2.cursor()
+            _c2.execute("SELECT org_id FROM org_member WHERE user_id=?", (str(user_id),))
+            return {str(_row[0]) for _row in _c2.fetchall()}
+    except Exception:
+        return set()
 
 
 def _filter_by_query(repos: list[dict], q: str) -> list[dict]:
@@ -2972,6 +3008,8 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         for r in repos
     }
     _favorites = user_db.get_user_repo_favorites(user["id"])
+    # Issue #4962 联调：只透出本人是成员的组织归属（详见 _member_org_ids）。
+    _my_orgs = _member_org_ids(user["id"])
     _rows = [{
         "repo_key": r["repo_key"],
         "full_name": r["full_name"],
@@ -2990,10 +3028,11 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         "has_bot_token": user_db.repo_has_bot_credential(r["repo_key"]),
         "host_status": r.get("host_status", "") or "",
         # Issue #2264：个人空间下拉也要能标出仓库所属组织
-        "org_id": r.get("org_id", "") or "",
-        "org_name": r.get("org_name", "") or "",
+        # Issue #4962：非成员组织不透出（否则前端当组织上下文 → 403）
+        "org_id": (r.get("org_id", "") or "") if str(r.get("org_id", "") or "") in _my_orgs else "",
+        "org_name": (r.get("org_name", "") or "") if str(r.get("org_id", "") or "") in _my_orgs else "",
         # 组织自动仓库标识：前端仓库下拉需要把它单独置顶显示为「组织仓库」
-        "is_org_repo": bool(r.get("is_org_repo")),
+        "is_org_repo": bool(r.get("is_org_repo")) and str(r.get("org_id", "") or "") in _my_orgs,
         # Issue #3759：孤儿仓库卡（上游 VCS 已不存在）在列表侧可见并标红；
         # 恢复入口见 POST /api/repos/{owner}/{repo}/vcs-health/reset。
         "vcs_status": r.get("vcs_status", "") or "",
@@ -3005,6 +3044,16 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         "is_favorite": r["repo_key"] in _favorites,
         "favorite_at": _favorites.get(r["repo_key"], ""),
     } for r in repos]
+    # 诊断：列表异常变小（现场「明明有仓库却只显示 1 个」）时把上下文打出来，
+    # 便于按 request_id 定位是组织上下文、q 过滤还是平台过滤导致的（Issue #4962）。
+    if len(_rows) < 2:
+        try:
+            import logging as _lg
+            _lg.getLogger("repos_managed").info(
+                "small list: user=%s org=%s personal=%s q=%r n=%s",
+                user.get("id"), org_id, _personal_org, q, len(_rows))
+        except Exception:
+            pass
     return {"repos": _apply_favorite_order(_filter_by_query(_rows, q))}
 
 
@@ -3024,7 +3073,16 @@ def _favorite_repo_key_or_400(repo_key: str) -> str:
 def add_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
                       user: dict = Depends(require_org_member)):
     rk = _favorite_repo_key_or_400(repo_key)
-    return user_db.set_user_repo_favorite(user["id"], rk, True)
+    before = user_db.get_user_repo_favorites(user["id"])
+    result = user_db.set_user_repo_favorite(user["id"], rk, True)
+    # C3（架构守护）：非查询写操作必须留痕操作者与 before/after；detail 不含凭据。
+    try:
+        log_audit("repos_favorite_add", user_id=user["id"], operator_id=user["id"],
+                  detail=(f"repo={rk} before_is_favorite={str(rk in before).lower()} "
+                          f"after_is_favorite=true after_favorite_at={result.get('favorite_at') or '-'}"))
+    except Exception as exc:  # noqa: BLE001 - 审计失败不改变写结果，但必须留痕
+        log.warning(f"repos favorite add: audit write failed ({rk}): {exc}")
+    return result
 
 
 @router.delete("/favorite", operation_id="repos_favorite_remove",
@@ -3033,7 +3091,15 @@ def add_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>
 def remove_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
                          user: dict = Depends(require_org_member)):
     rk = _favorite_repo_key_or_400(repo_key)
-    return user_db.set_user_repo_favorite(user["id"], rk, False)
+    before = user_db.get_user_repo_favorites(user["id"])
+    result = user_db.set_user_repo_favorite(user["id"], rk, False)
+    try:
+        log_audit("repos_favorite_remove", user_id=user["id"], operator_id=user["id"],
+                  detail=(f"repo={rk} before_is_favorite={str(rk in before).lower()} "
+                          f"after_is_favorite=false"))
+    except Exception as exc:  # noqa: BLE001 - 审计失败不改变写结果，但必须留痕
+        log.warning(f"repos favorite remove: audit write failed ({rk}): {exc}")
+    return result
 
 
 @router.post("/{owner}/{repo}/vcs-health/reset", operation_id="repos_vcs_health_reset",

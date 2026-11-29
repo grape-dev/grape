@@ -374,6 +374,8 @@
     "forbidden": "No access to this repository; back to the repository lobby",
     "org_repo": "Organization repo",
     "org_group": "Organization",
+    "search_placeholder": "Search repositories",
+    "no_match": "No matching repositories",
     "org_project": "Organization project"
   },
   "toast": {

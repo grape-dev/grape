@@ -558,7 +558,7 @@ def require_path_org_member(user_id: str, org_id: str) -> str:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "组织不存在"})
     role = get_member_role(user_id, org_id)
     if not role:
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "不是该组织的成员"})
+        raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ORG_NOT_MEMBER", "message": "不是该组织的成员"})
     return role
 
 def require_path_org_admin(user_id: str, org_id: str) -> str:

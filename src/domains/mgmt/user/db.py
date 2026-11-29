@@ -617,13 +617,15 @@ CREATE TABLE IF NOT EXISTS user_repos (
 )
 """
 
-# ====== 用户项目关注表（user_repo_favorites，Issue #4962）======
+# ====== 用户项目关注表（grape_t_user_repo_favorites，Issue #4962）======
 # 关注是**用户级持久状态**，不能寄存在 user_repos 缓存（save_user_repos 会按平台
 # 先删后写，关注标记会被同步冲掉）。按 (user_id, repo_key) 单独存时间戳：
 # 关注组内按 favorite_at 倒序（最近关注在前），未关注组沿用列表默认顺序。
 _USER_REPO_FAVORITES_DDL = """
-CREATE TABLE IF NOT EXISTS user_repo_favorites (
-    user_id INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS grape_t_user_repo_favorites (
+    -- 关联以全局唯一标识为锚：主键 user_id 可能是 uuid7（TEXT），不能声明成 INTEGER——
+    -- MySQL 会把 '2ec8bad0-…' 强转成 2，把 A 用户的关注写到 id=2 的 B 用户名下。
+    user_id TEXT NOT NULL,
     repo_key TEXT NOT NULL,               -- 与 user_repos 同口径（含平台前缀）
     favorite_at TEXT NOT NULL DEFAULT '', -- UTC 'YYYY-MM-DD HH:MM:SS'
     PRIMARY KEY (user_id, repo_key)
@@ -4294,15 +4296,42 @@ def init_user_repos_table():
         db.execute(_USER_REPOS_DDL)
         _mg_db.commit()
 
+def _ensure_favorites_user_id_text():
+    """把历史建成的 INTEGER user_id 改成文本列（幂等；SQLite 动态类型跳过）。
+
+    Issue #4962：uuid 主键写入 int 列会被 MySQL 静默转成数字前缀（'2ec8bad0-…' → 2），
+    造成关注记录串到别的用户名下。只在 MySQL 方言下执行，列已是文本则 no-op。
+    """
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SHOW COLUMNS FROM grape_t_user_repo_favorites LIKE 'user_id'")
+            row = c.fetchone()
+            if not row:
+                return
+            _type = str(row[1] or "").lower()
+            if "char" in _type or "text" in _type:
+                return
+            # 放宽到 VARCHAR(191)（与 mysql_compat 对 TEXT 主键的映射同口径）
+            c.execute("ALTER TABLE grape_t_user_repo_favorites "
+                      "MODIFY COLUMN user_id VARCHAR(191) NOT NULL")
+            _mg_db.commit()
+            log.info("[DDL] grape_t_user_repo_favorites.user_id widened to VARCHAR(191) "
+                     "(was %s) — Issue #4962 uuid anchor", _type)
+    except Exception as e:  # noqa: BLE001 - 非 MySQL/sqlite、权限不足等都只记日志
+        log.debug(f"favorites user_id widen skipped: {e}")
+
+
 def init_user_repo_favorites_table():
     """建用户项目关注表（Issue #4962）：归 mgmt，非 owner 进程跳过。"""
     from src.kernel import table_ownership as _own_tbl
-    if _own_tbl.should_skip("user_repo_favorites"):
-        log.info("[DDL_SKIP] `user_repo_favorites`: owner=mgmt，非本域进程不建表")
+    if _own_tbl.should_skip("grape_t_user_repo_favorites"):
+        log.info("[DDL_SKIP] `grape_t_user_repo_favorites`: owner=mgmt，非本域进程不建表")
         return
     with db_lock:
         db.execute(_USER_REPO_FAVORITES_DDL)
         _mg_db.commit()
+    _ensure_favorites_user_id_text()
 
 def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None = None):
     """批量写入用户仓库缓存（repos 元素含 full_name/owner/name/...，full_name 无前缀）
@@ -4367,7 +4396,7 @@ def get_user_repo_favorites(user_id: "int | str") -> dict:
     """
     with db_lock:
         c = _mg_db.cursor()
-        c.execute("SELECT repo_key, favorite_at FROM user_repo_favorites WHERE user_id=?",
+        c.execute("SELECT repo_key, favorite_at FROM grape_t_user_repo_favorites WHERE user_id=?",
                   (user_id,))
         return {r[0]: (r[1] or "") for r in c.fetchall()}
 
@@ -4383,17 +4412,17 @@ def set_user_repo_favorite(user_id: "int | str", repo_key: str, favorite: bool =
         with db_lock:
             c = _mg_db.cursor()
             c.execute(
-                "INSERT OR IGNORE INTO user_repo_favorites (user_id, repo_key, favorite_at) "
+                "INSERT OR IGNORE INTO grape_t_user_repo_favorites (user_id, repo_key, favorite_at) "
                 "VALUES (?,?,?)", (user_id, rk, now))
             _mg_db.commit()
             c.execute(
-                "SELECT favorite_at FROM user_repo_favorites WHERE user_id=? AND repo_key=?",
+                "SELECT favorite_at FROM grape_t_user_repo_favorites WHERE user_id=? AND repo_key=?",
                 (user_id, rk))
             row = c.fetchone()
         return {"repo_key": rk, "is_favorite": True, "favorite_at": (row[0] if row else now)}
     with db_lock:
         c = _mg_db.cursor()
-        c.execute("DELETE FROM user_repo_favorites WHERE user_id=? AND repo_key=?",
+        c.execute("DELETE FROM grape_t_user_repo_favorites WHERE user_id=? AND repo_key=?",
                   (user_id, rk))
         _mg_db.commit()
     return {"repo_key": rk, "is_favorite": False, "favorite_at": ""}
@@ -4402,7 +4431,7 @@ def clear_user_repo_favorites(user_id: "int | str") -> None:
     """清除用户关注记录（账号注销等收尾路径使用；日常取消关注走 set_user_repo_favorite）。"""
     with db_lock:
         c = _mg_db.cursor()
-        c.execute("DELETE FROM user_repo_favorites WHERE user_id=?", (user_id,))
+        c.execute("DELETE FROM grape_t_user_repo_favorites WHERE user_id=?", (user_id,))
         _mg_db.commit()
 
 def mark_user_repo_join(user_id: int, repo_key: str, is_join: bool = True, is_admin: bool = False):

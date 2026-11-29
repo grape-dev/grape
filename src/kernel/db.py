@@ -47,7 +47,7 @@ _MGMT_TABLES = (
     "login_whitelist", "login_failures", "exchange_codes", "binding_tickets",
     "audit_logs", "admin_accounts", "api_tokens", "session_api_tokens",
     "organization", "org_member", "org_invitation", "managed_repos", "user_repos",
-    "user_repo_favorites",
+    "grape_t_user_repo_favorites",
     "runtime_credentials", "devops_agent_session", "devops_pipeline_scene", "scene_market",
     "scene_category", "scene_likes", "scene_skill_ref", "scene_engine_detach_log", "skill",
     "skill_category", "skill_likes", "featured_templates", "vod_conversations", "community_posts",

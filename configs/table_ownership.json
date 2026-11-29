@@ -143,7 +143,7 @@
     "user_feedback": "mgmt",
     "grape_t_user_llm_credentials": "mgmt",
     "user_repos": "mgmt",
-    "user_repo_favorites": "mgmt",
+    "grape_t_user_repo_favorites": "mgmt",
     "user_vm_repos": "mgmt",
     "user_vms": "mgmt",
     "verification_codes": "mgmt",
