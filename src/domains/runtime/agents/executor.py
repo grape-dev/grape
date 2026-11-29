@@ -813,6 +813,10 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 if isinstance(data, dict):
                     data["text"] = _redact_text(data.get("text", ""))
                     data["tool"] = _redact_text(data.get("tool", ""))
+                    # Issue #5054：长命令尾部回显字段同源脱敏（stdout/stderr 可能含 token）。
+                    for _k in ("stdout_tail", "stderr_tail"):
+                        if _k in data:
+                            data[_k] = _redact_text(data.get(_k, ""))
                 else:
                     data = _redact_text(data)
                 yield ("tool_finish", data)
@@ -820,6 +824,11 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 if isinstance(data, dict):
                     data["text"] = _redact_text(data.get("text", ""))
                     data["stderr"] = _redact_text(data.get("stderr", ""))
+                    # Issue #5054：done.process_results 里的尾部输出逐项脱敏。
+                    for _pr in (data.get("process_results") or []):
+                        if isinstance(_pr, dict):
+                            _pr["stdout_tail"] = _redact_text(_pr.get("stdout_tail", ""))
+                            _pr["stderr_tail"] = _redact_text(_pr.get("stderr_tail", ""))
                 yield ("done", data)
             else:
                 yield (evt_type, _redact_text(data) if isinstance(data, str) else data)

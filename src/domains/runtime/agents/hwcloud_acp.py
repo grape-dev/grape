@@ -48,6 +48,8 @@ import subprocess
 
 import shutil
 
+import re
+
 from typing import Generator
 
 from src.kernel.config import log
@@ -69,6 +71,110 @@ def _note_bwrap_fail_once(message: str) -> None:
         return
     _bwrap_fail_notified = True
     log.warning(message)
+
+# ═══════════════ Issue #5054：长命令输出尾部回显 ═══════════════════════════
+# hwcloud CLI = openagent-go，其 shell 工具命令超过等待阈值（默认 30s）会被后台化，
+# 返回 `[process: <id>] PID ...` 快照 + `── output files ──` 三条落盘路径
+# （stdout.log/stderr.log/exit.code，见 openagent-go tool/shell.go formatProcessRunning）。
+# 旧行为：调用方只拿到快照，需自行翻 /tmp 日志确认结果。本层在工具结果上追加
+# stdout/stderr 尾部 N 行、退出码与日志路径，并回写结构化字段，不改落盘格式。
+_PROCESS_BANNER_RE = re.compile(
+    r"^\[process:\s*(?P<id>[^\]]+)\]\s*PID:\s*(?P<pid>\d+)\s*[—\-]\s*(?P<status>.*)$")
+_OUTPUT_FILES_MARK = "── output files ──"
+DEFAULT_OUTPUT_TAIL_LINES = 20
+
+
+def _output_tail_lines(env: dict | None = None) -> int:
+    """尾部回显行数（任务 env 优先，回退 os.environ，默认 20，下限 1）。"""
+    _src = (env or {}).get("HWCLOUD_OUTPUT_TAIL_LINES") or \
+        os.environ.get("HWCLOUD_OUTPUT_TAIL_LINES")
+    try:
+        n = int(_src) if _src not in (None, "") else DEFAULT_OUTPUT_TAIL_LINES
+    except Exception:
+        n = DEFAULT_OUTPUT_TAIL_LINES
+    return max(1, n)
+
+
+def _env_truthy(value) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _no_wrap_enabled(env: dict | None = None) -> bool:
+    """全局原样透传开关（HWCLOUD_SESSION_NO_WRAP=1 → 不做尾部回显，输出原样透传）。"""
+    if env and "HWCLOUD_SESSION_NO_WRAP" in env:
+        return _env_truthy(env.get("HWCLOUD_SESSION_NO_WRAP"))
+    return _env_truthy(os.environ.get("HWCLOUD_SESSION_NO_WRAP"))
+
+
+def _tool_command_of(update: dict) -> str:
+    """从 tool_call_update 里取原始命令（rawInput/input/parameters 的 command）。"""
+    if not isinstance(update, dict):
+        return ""
+    raw = (update.get("rawInput") or update.get("input")
+           or update.get("parameters") or {})
+    if isinstance(raw, dict):
+        return str(raw.get("command") or raw.get("cmd") or "")
+    if isinstance(raw, str):
+        return raw
+    return ""
+
+
+def _has_no_wrap_flag(command: str) -> bool:
+    """命令中显式带 `--no-wrap` 时视为原样透传（不做尾部回显装饰）。"""
+    return bool(re.search(r"(^|\s)--no-wrap(\s|$)", command or ""))
+
+
+def _parse_process_snapshot(output_text: str) -> dict:
+    """解析 openagent-go shell 的长命令快照，提取 pid/状态与三条落盘路径。
+
+    仅当同时命中 `[process: ...]` 横幅与 `── output files ──` 段才认定为快照；
+    非快照（普通命令完整输出）返回 {}，不影响既有行为。
+    """
+    if not output_text or "[process:" not in output_text or \
+            _OUTPUT_FILES_MARK not in output_text:
+        return {}
+    head, _, tail = output_text.partition(_OUTPUT_FILES_MARK)
+    info: dict = {}
+    for line in head.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = _PROCESS_BANNER_RE.match(line)
+        if m:
+            info["process_id"] = m.group("id").strip()
+            info["pid"] = m.group("pid")
+            info["status"] = m.group("status").strip()
+            break
+    if not info:
+        return {}
+    paths = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    if not paths:
+        return {}
+    info["stdout_path"] = paths[0]
+    info["stderr_path"] = paths[1] if len(paths) > 1 else ""
+    info["exit_code_path"] = paths[2] if len(paths) > 2 else ""
+    return info
+
+
+def _format_tail_section(snapshot: dict, result: dict, lines: int) -> str:
+    """把尾部回显段落拼到快照文本末尾（无尾部内容时至少回显日志路径）。"""
+    chunks = []
+    stdout_tail = (result.get("stdout_tail") or "").rstrip("\n")
+    stderr_tail = (result.get("stderr_tail") or "").rstrip("\n")
+    if stdout_tail:
+        chunks.append(f"── stdout tail (last {lines} lines) ──\n{stdout_tail}")
+    if stderr_tail:
+        chunks.append(f"── stderr tail (last {lines} lines) ──\n{stderr_tail}")
+    exit_code = result.get("exit_code")
+    if exit_code is not None:
+        chunks.append(f"[exit code: {exit_code}]")
+    log_path = result.get("log_path") or snapshot.get("stdout_path") or ""
+    if log_path:
+        chunks.append(f"[log: {log_path}]")
+    if not chunks:
+        return ""
+    return "\n" + "\n".join(chunks) + "\n"
+
 
 def _global_timeout_for(max_exec_seconds: float, env: dict | None = None) -> float:
     """hwcloud ACP 内循环全局墙钟上限（#282 对齐，与 hermes_acp 同一配置源）。
@@ -303,6 +409,12 @@ class HwcloudACPBackend:
             label=label,
             on_message=lambda msg_type, content: None,  # 占位，下面重新设
         )
+        # Issue #5054：长命令尾部回显配置（N 可配，默认 20）+ TaskResourceStack 回读器。
+        client.output_tail_lines = _output_tail_lines(env)
+        client.no_wrap_all = _no_wrap_enabled(env)
+        client.process_output_reader = _res.read_process_output
+        client.track_process_output = _res.track_process_output
+        client.process_results = []
 
         # 事件队列：reader 线程 → 主循环
         event_queue: list[tuple[str, object]] = []
@@ -664,23 +776,32 @@ class HwcloudACPBackend:
 
             full_text = "\n".join(collected_text)
 
-            yield ("done", {
+            _done = {
                 "exit_code": exit_code,
                 "text": full_text,
                 "oc_session_id": new_session_id,
                 "errors": error_events,
                 "stderr": stderr_output[:500],
                 "backend": "hwcloud",
-            })
+            }
+            # Issue #5054：长命令进程结果结构化归档（{exit_code, stdout_tail, log_path}）。
+            _proc = getattr(client, "process_results", None)
+            if _proc:
+                _done["process_results"] = list(_proc)
+            yield ("done", _done)
 
         except Exception as e:
             log.error(f"{label}hwcloud ACP exception: {e}", exc_info=True)
             error_events.append(str(e))
-            yield ("done", {
+            _exc_done = {
                 "exit_code": -1, "text": "\n".join(collected_text),
                 "oc_session_id": new_session_id,
                 "errors": error_events, "stderr": "",
-            })
+            }
+            _proc = getattr(client, "process_results", None)
+            if _proc:
+                _exc_done["process_results"] = list(_proc)
+            yield ("done", _exc_done)
         finally:
             # Unified cleanup via TaskResourceStack
             try:
@@ -752,6 +873,55 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
             resp = {"jsonrpc": "2.0", "id": req_id,
                     "error": {"code": -32000, "message": f"write {path}: {e}"}}
         self._write_response(resp)
+
+    def _decorate_tool_output(self, output_text: str, update: dict) -> tuple[str, dict]:
+        """Issue #5054：长命令进程快照 → 追加 stdout/stderr 尾部 + 结构化字段。
+
+        - `--no-wrap`（命令参数）或 `HWCLOUD_SESSION_NO_WRAP=1`（全局）→ 原样透传；
+        - 非进程快照（普通命令完整输出）→ 不改动；
+        - 快照 → 经 TaskResourceStack 回读 stdout/stderr 尾部 N 行、exit.code，
+          返回 `{exit_code, stdout_tail, stderr_tail, log_path}` 供 tool_finish/done 归档。
+        """
+        if getattr(self, "no_wrap_all", False):
+            return output_text, {}
+        if _has_no_wrap_flag(_tool_command_of(update)):
+            return output_text, {}
+        snapshot = _parse_process_snapshot(output_text)
+        if not snapshot:
+            return output_text, {}
+
+        lines = int(getattr(self, "output_tail_lines", DEFAULT_OUTPUT_TAIL_LINES))
+        reader = getattr(self, "process_output_reader", None)
+        if callable(reader):
+            result = reader(
+                stdout_path=snapshot.get("stdout_path", ""),
+                stderr_path=snapshot.get("stderr_path", ""),
+                exit_code_path=snapshot.get("exit_code_path", ""),
+                lines=lines,
+            )
+        else:
+            result = {"exit_code": None, "stdout_tail": "", "stderr_tail": "",
+                      "log_path": snapshot.get("stdout_path", "")}
+        tracker = getattr(self, "track_process_output", None)
+        if callable(tracker):
+            try:
+                tracker(snapshot.get("stdout_path", ""),
+                        snapshot.get("stderr_path", ""),
+                        snapshot.get("exit_code_path", ""))
+            except Exception:
+                pass
+
+        structured = {
+            "exit_code": result.get("exit_code"),
+            "stdout_tail": result.get("stdout_tail", ""),
+            "stderr_tail": result.get("stderr_tail", ""),
+            "log_path": result.get("log_path", "") or snapshot.get("stdout_path", ""),
+        }
+        try:
+            self.process_results.append(structured)
+        except Exception:
+            pass
+        return output_text + _format_tail_section(snapshot, structured, lines), structured
 
     def _process_extra_update(self, update_type_norm: str, update: dict):
         # hwcloud 新增：计划条目更新，映射 text 透传（一期不单独建事件类型）

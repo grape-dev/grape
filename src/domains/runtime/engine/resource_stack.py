@@ -13,6 +13,85 @@ import signal
 
 log = logging.getLogger("devops-bot")
 
+# Issue #5054：长命令尾部回显默认行数（可经 HWCLOUD_OUTPUT_TAIL_LINES 覆盖）。
+DEFAULT_OUTPUT_TAIL_LINES = 20
+_TAIL_CHUNK = 8192
+_TAIL_MAX_BYTES = 1024 * 1024
+
+
+def tail_lines(path: str, lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> str:
+    """读取文件尾部 N 行（从文件末尾分块回读，不整文件载入）。
+
+    长命令（pip/pytest/git push）日志可达数十 MB；整文件 readlines 会放大内存，
+    这里从末尾按 8KB 块回读，最多回溯 1MB，取到足够行数即停。
+    文件不存在/不可读/空文件返回空串（降级，不抛异常）。
+    """
+    try:
+        n = int(lines)
+    except Exception:
+        n = DEFAULT_OUTPUT_TAIL_LINES
+    if n <= 0 or not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size <= 0:
+                return ""
+            pos = size
+            buf = b""
+            while pos > 0 and buf.count(b"\n") <= n and (size - pos) < _TAIL_MAX_BYTES:
+                step = min(_TAIL_CHUNK, pos)
+                pos -= step
+                f.seek(pos)
+                buf = f.read(step) + buf
+            text = buf.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    rows = text.splitlines()
+    if pos > 0 and rows:
+        # 首行可能被块边界截断，丢弃
+        rows = rows[1:]
+    if len(rows) > n:
+        rows = rows[-n:]
+    return "\n".join(rows)
+
+
+def _read_exit_code(path: str):
+    """读取 exit.code 文件为 int；缺失/非数字返回 None（进程可能仍在运行）。"""
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read().strip()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except Exception:
+        return raw
+
+
+def read_process_output(stdout_path: str = "", stderr_path: str = "",
+                        exit_code_path: str = "",
+                        lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> dict:
+    """Issue #5054：长命令落盘结果的结构化回读。
+
+    返回 `{exit_code, stdout_tail, stderr_tail, log_path}`：
+    - `exit_code`：exit.code 文件解析值（int），进程仍在运行/不可读时为 None；
+    - `stdout_tail`/`stderr_tail`：尾部 N 行（默认 20）；
+    - `log_path`：stdout.log 路径（无 stdout 路径时回退 stderr.log）。
+    任何字段读取失败都降级为空值，不阻断命令结果。
+    """
+    return {
+        "exit_code": _read_exit_code(exit_code_path),
+        "stdout_tail": tail_lines(stdout_path, lines),
+        "stderr_tail": tail_lines(stderr_path, lines),
+        "log_path": stdout_path or stderr_path,
+    }
+
 
 class TaskResourceStack:
     """Per-task resource container. Registers overlays, procs, tmp patterns.
@@ -36,6 +115,8 @@ class TaskResourceStack:
         # Issue #516 M2：进度快照（checkpoint）——终态 dispose 时清理快照文件；
         # 超时取消路径不走 dispose（CancelledError 非法路径），快照保留供自动重试续跑。
         self._checkpoints: list = []
+        # Issue #5054：长命令进程输出（stdout/stderr/exit.code 路径），供尾部回显。
+        self._process_outputs: list[dict] = []
         self._disposed = False
 
     def track_overlay(self, path: str):
@@ -68,6 +149,23 @@ class TaskResourceStack:
     def track_checkpoint(self, ckpt):
         """Issue #516 M2：注册进度快照对象（dispose 时清理其落盘文件）。"""
         self._checkpoints.append(ckpt)
+
+    def track_process_output(self, stdout_path: str = "", stderr_path: str = "",
+                             exit_code_path: str = "") -> dict:
+        """Issue #5054：登记长命令落盘输出路径（不改变落盘格式，仅登记待回读）。"""
+        paths = {
+            "stdout_path": stdout_path,
+            "stderr_path": stderr_path,
+            "exit_code_path": exit_code_path,
+        }
+        self._process_outputs.append(paths)
+        return paths
+
+    def read_process_output(self, stdout_path: str = "", stderr_path: str = "",
+                            exit_code_path: str = "",
+                            lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> dict:
+        """Issue #5054：回读长命令输出尾部与退出码（进程执行结果结构化字段）。"""
+        return read_process_output(stdout_path, stderr_path, exit_code_path, lines)
 
     def dispose(self, kill_procs: bool = True, keep_overlays: bool = False):
         """Release all tracked resources. Idempotent.

@@ -518,15 +518,23 @@ class _ACPSimpleClient:
                 # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
                 if tool_name != UNKNOWN_TOOL:
                     self._tool_name_cache.remember(tool_call_id, tool_name)
-                self.on_message("tool_finish", {
+                # 提取 output；Issue #5054：先过引擎 hook 做尾部回显/结构化补充，
+                # 再一次性发 tool_finish（附带结构化字段）与 tool_result。
+                output = update.get("rawOutput") or update.get("output")
+                output_text = ""
+                extra = {}
+                if output:
+                    output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
+                    output_text, extra = self._decorate_tool_output(output_text, update)
+                finish = {
                     "text": f"Tool {tool_name} {status}",
                     "tool": tool_name,
                     "tool_call_id": tool_call_id,
-                })
-                # 提取 output
-                output = update.get("rawOutput") or update.get("output")
-                if output:
-                    output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
+                }
+                if extra:
+                    finish.update(extra)
+                self.on_message("tool_finish", finish)
+                if output_text:
                     self.on_message("tool_result", output_text)
         elif update_type_norm == "turn_end":
             # 提取 stopReason
@@ -554,6 +562,14 @@ class _ACPSimpleClient:
             # issue #3819：tool_use 透传 tool_call_id，供前端/日志按 id 关联 tool_finish。
             self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
                                          "tool_call_id": tool_call_id})
+
+    def _decorate_tool_output(self, output_text: str, update: dict) -> tuple[str, dict]:
+        """工具输出 hook（Issue #5054）：返回 (回显文本, 结构化字段)。
+
+        默认原样返回（hermes/aishell 不改变行为）；hwcloud 子类对长命令进程快照
+        追加 stdout/stderr 尾部 N 行、日志路径与 exit_code。
+        """
+        return output_text, {}
 
     def _process_extra_update(self, update_type_norm: str, update: dict):
         """引擎私有 update 类型 hook。默认丢弃（各引擎现网对未知类型即丢弃）。"""
