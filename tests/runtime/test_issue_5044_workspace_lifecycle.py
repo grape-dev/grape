@@ -279,3 +279,72 @@ class TestTerminalRelease:
         assert repogit.remove_issue_worktree_if_pushed(
             REPO, "coding", "5054", task_id="t-term2") is False
         assert os.path.isdir(wt), "存档失败必须保留现场"
+
+
+# ===================== 平台快照按 agent 隔离 =====================
+
+def _make_platform_archive(issue_num, agent, stamp):
+    archive_dir = os.path.join(wg.reset_archive_root(REPO), str(issue_num),
+                               f"{stamp}-deadbeef")
+    os.makedirs(os.path.join(archive_dir, wg.PLATFORM_SNAPSHOT_DIR, ".skills",
+                             f"{agent}-skill"), exist_ok=True)
+    with open(os.path.join(archive_dir, wg.MANIFEST_NAME), "w",
+              encoding="utf-8") as f:
+        json.dump({"agent": agent}, f)
+    return archive_dir
+
+
+class TestPlatformSnapshotAgentFilter:
+    def test_archive_snapshot_filtered_by_manifest_agent(self):
+        coding_dir = _make_platform_archive("5062", "coding", "20260101T000001Z")
+        qa_dir = _make_platform_archive("5062", "qa", "20260101T000002Z")
+        kind, path = repogit.latest_archived_platform_snapshot(REPO, "5062", "coding")
+        assert (kind, path) == ("archive", coding_dir), \
+            "不得跨 agent 取到 qa 的快照"
+        kind, path = repogit.latest_archived_platform_snapshot(REPO, "5062", "qa")
+        assert (kind, path) == ("archive", qa_dir)
+
+    def test_archive_snapshot_without_manifest_skipped(self):
+        _make_platform_archive("5063", "coding", "20260101T000001Z")
+        bare = os.path.join(wg.reset_archive_root(REPO), "5063",
+                            "20260101T000003Z-deadbeef")
+        os.makedirs(os.path.join(bare, wg.PLATFORM_SNAPSHOT_DIR, ".skills"))
+        kind, path = repogit.latest_archived_platform_snapshot(REPO, "5063", "coding")
+        assert path != bare, "无 manifest.agent 的归档不得参与跨 agent 恢复"
+
+
+# ===================== 纯平台工作区脏判定 / 租约原子写 =====================
+
+class TestPlatformDirtAndLeaseAtomicity:
+    def test_dirt_prefixes_derived_from_platform_materialized_dirs(self):
+        expected = tuple(f"{d.rstrip('/')}/" for d in wg.PLATFORM_MATERIALIZED_DIRS)
+        assert repogit._DIRT_IGNORE_PREFIXES[:len(expected)] == expected, \
+            "脏判定白名单必须与 PLATFORM_MATERIALIZED_DIRS 同源，防新增物化目录后漂移"
+        assert repogit.WORKSPACE_LEASE + "." in repogit._DIRT_IGNORE_PREFIXES, \
+            "租约原子写的临时文件不得被判脏"
+
+    def test_org_context_not_counted_as_dirty(self):
+        wt = _wt(num="5064")
+        ctx = os.path.join(wt, ".org-context")
+        os.makedirs(ctx, exist_ok=True)
+        with open(os.path.join(ctx, "context.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        dirty, _b, _h = repogit._worktree_state(wt)
+        assert dirty == 0, "平台物化的 .org-context 不得让纯平台工作区被判脏"
+
+    def test_lease_write_atomic_keeps_prior_on_replace_failure(self, monkeypatch):
+        wt = _wt(num="5065")
+        assert repogit._write_workspace_lease(wt, "t-old", "coding", 5)
+        prior = repogit._read_workspace_lease(wt)
+
+        def _boom(_src, _dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(repogit.os, "replace", _boom)
+        with pytest.raises(OSError):
+            repogit._write_workspace_lease(wt, "t-new", "coding", 5)
+        lease = repogit._read_workspace_lease(wt)
+        assert lease["task_id"] == "t-old", "原子替换失败不得留下半截/损坏租约"
+        assert lease["expires_at"] == prior["expires_at"]
+        leftovers = [n for n in os.listdir(wt) if n.endswith(".tmp")]
+        assert not leftovers, "临时文件必须清理，不得残留"

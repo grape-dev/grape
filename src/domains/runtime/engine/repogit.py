@@ -48,7 +48,14 @@ WORKSPACE_LEASE = ".grape-workspace-lease.json"
 #（口径与 worktree_guard._ARTIFACT_DIR_PREFIXES 一致；.git-askpass* 由 _write_askpass 写入）
 _DIRT_IGNORE_NAMES = (WORKSPACE_MARKER, WORKSPACE_LEASE,
                       ".git-askpass.sh", ".git-askpass-wrapper.sh")
-_DIRT_IGNORE_PREFIXES = (".skills/", ".project-info/", ".knowledge/")
+def _platform_dirt_prefixes() -> tuple:
+    """脏检测白名单前缀由平台物化目录唯一常量派生，避免两处口径漂移。"""
+    from src.domains.runtime.engine.worktree_guard import (
+        PLATFORM_MATERIALIZED_DIRS)
+    return tuple(f"{d.rstrip('/')}/" for d in PLATFORM_MATERIALIZED_DIRS)
+
+
+_DIRT_IGNORE_PREFIXES = _platform_dirt_prefixes() + (WORKSPACE_LEASE + ".",)
 
 # Issue #3482（B）：worktree 目标目录「已存在且无 .git」时的平台白名单产物——
 # 这些条目由平台物化生成、可重建，处置为清空后建树；出现其它条目即隔离留证。
@@ -464,8 +471,20 @@ def _write_workspace_lease(issue_dir: str, task_id: str, owner: str,
         "expires_at": now + ttl * 3600.0,
         "ttl_hours": ttl,
     }
-    with open(_workspace_lease_path(issue_dir), "w", encoding="utf-8") as f:
-        json.dump(lease, f, ensure_ascii=False, indent=1)
+    path = _workspace_lease_path(issue_dir)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(lease, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
     return True
 
 
@@ -5711,17 +5730,29 @@ def latest_archived_platform_snapshot(repo_key: str, issue_num,
     cands = []
     try:
         from src.domains.runtime.engine.worktree_guard import (
-            PLATFORM_MATERIALIZED_DIRS, PLATFORM_SNAPSHOT_DIR, reset_archive_root)
+            MANIFEST_NAME, PLATFORM_MATERIALIZED_DIRS, PLATFORM_SNAPSHOT_DIR,
+            reset_archive_root)
         if agent_type:
             root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
             if os.path.isdir(root):
                 for name in os.listdir(root):
                     archive_dir = os.path.join(root, name)
                     plat_root = os.path.join(archive_dir, PLATFORM_SNAPSHOT_DIR)
-                    if any(os.path.isdir(os.path.join(plat_root, d))
-                           for d in PLATFORM_MATERIALIZED_DIRS):
-                        cands.append((os.path.getmtime(archive_dir), "archive",
-                                      archive_dir))
+                    if not any(os.path.isdir(os.path.join(plat_root, d))
+                               for d in PLATFORM_MATERIALIZED_DIRS):
+                        continue
+                    # Issue #5044：archive 快照必须按 manifest.agent 过滤，否则
+                    # 跨 agent（coding/qa/...）恢复 .skills/.knowledge 会串味。
+                    try:
+                        with open(os.path.join(archive_dir, MANIFEST_NAME),
+                                  "r", encoding="utf-8") as f:
+                            manifest = json.load(f)
+                    except Exception:
+                        continue
+                    if str(manifest.get("agent") or "") != agent_type:
+                        continue
+                    cands.append((os.path.getmtime(archive_dir), "archive",
+                                  archive_dir))
         from src.kernel.repo_key import workspace_repo_dir
         art_dir = os.path.join(workspace_repo_dir(repo_key), "artifacts")
         if os.path.isdir(art_dir):
