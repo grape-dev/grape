@@ -2197,8 +2197,27 @@ _QA_VERDICT_CODING_OK_STATUS = ("pending", "queued", "dispatched", "running",
                                 "completed", "takeover")
 
 
-def _pr_number_matches(raw, want: str) -> bool:
-    return str(raw or "").strip().lstrip("#") == want
+def _payload_pr_number(payload: dict) -> str:
+    """事件 payload 的 PR 号：顶层优先，兼容 PR webhook 的嵌套对象（Issue #5034 R2）。"""
+    if not isinstance(payload, dict):
+        return ""
+    direct = str(payload.get("pr_number") or "").strip().lstrip("#")
+    if direct:
+        return direct
+    for _key in ("pull_request", "merge_request"):
+        pr_obj = payload.get(_key)
+        if isinstance(pr_obj, dict):
+            for _f in ("number", "iid"):
+                _v = str(pr_obj.get(_f) or "").strip().lstrip("#")
+                if _v:
+                    return _v
+    obj_attrs = payload.get("object_attributes")
+    if isinstance(obj_attrs, dict):
+        for _f in ("iid", "number"):
+            _v = str(obj_attrs.get(_f) or "").strip().lstrip("#")
+            if _v:
+                return _v
+    return ""
 
 
 def _load_event_payload(raw) -> dict:
@@ -2236,7 +2255,7 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
         return {}
     for row in rows:
         payload = _load_event_payload(row[4])
-        if not _pr_number_matches(payload.get("pr_number"), _pr):
+        if _payload_pr_number(payload) != _pr:
             continue
         structured = None
         if len(row) > 7 and row[7]:
@@ -2286,7 +2305,7 @@ def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: i
         if status not in _QA_VERDICT_CODING_OK_STATUS:
             continue
         payload = _load_event_payload(row[3])
-        if not _pr_number_matches(payload.get("pr_number"), _pr):
+        if _payload_pr_number(payload) != _pr:
             continue
         try:
             _row_vseq = int(payload.get("_qa_verdict_seq") or 0)

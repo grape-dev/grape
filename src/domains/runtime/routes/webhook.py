@@ -724,8 +724,32 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         queue=kind in _A2A_QUEUEABLE_SKIPS)
 
 
+def _qa_verdict_dispatch_markers(gate: dict) -> dict:
+    """Issue #5034 R2：coding 派发幂等键维度，仅在 ``verdict_fail_dispatch`` 时落库。
+
+    head_mismatch / live_head_unresolved 等 fail-open 分支的 verdict 并非本轮派发
+    依据，写入会污染幂等键、后续可能误命中 dedupe。
+    """
+    if not isinstance(gate, dict):
+        return {}
+    if str(gate.get("reason") or "") != "verdict_fail_dispatch":
+        return {}
+    if str(gate.get("verdict") or "") not in ("pass", "fail"):
+        return {}
+    try:
+        verdict_seq = int(gate.get("verdict_seq") or 0)
+    except (TypeError, ValueError):
+        verdict_seq = 0
+    if verdict_seq <= 0:
+        return {}
+    return {"_qa_verdict_seq": verdict_seq,
+            "_qa_verdict": str(gate.get("verdict") or ""),
+            "_qa_verdict_head_sha": str(gate.get("verdict_head_sha") or ""),
+            "_qa_verdict_live_head_sha": str(gate.get("live_head_sha") or "")}
+
+
 def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
-                                  scene_id: str, gate: dict, pr_number) -> JSONResponse:
+                                  gate: dict, pr_number) -> JSONResponse:
     """Issue #5034：最新 QA verdict/head 对齐门禁命中响应（先留痕，再返回）。
 
     命中语义：
@@ -1400,7 +1424,7 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
                         context_key: str, existing_seq: int, reason: str,
                         runtime_id, backend: str, skill_name: str, skill_id,
                         skill_path: str, evt: dict, summary: str,
-                        blocking_seqs=None) -> int:
+                        blocking_seqs=None, qa_verdict_markers=None) -> int:
     """Issue #1948 / #1973：A2A 排队事件统一落库，供「下游 running」与「活跃去重」两个入队分支复用。
 
     返回排队事件 seq：>0 = 新建；<0 = 幂等命中（绝对值即已有排队 seq）；0 = 落库失败。
@@ -1464,6 +1488,10 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
             },
         },
     }
+    # Issue #5034 R2：排队后由 drain 补派，不经本门禁；必须把幂等键维度随队列
+    # payload 透传，否则补派事件缺 _qa_verdict_seq，同轮重复触发仍会再派发。
+    if qa_verdict_markers:
+        _payload.update({k: v for k, v in qa_verdict_markers.items() if v})
     return append_queued_a2a_event(
         repo_key, issue_id=f"#{issue_number}", agent_type=agent_name,
         title=_title, summary=summary, payload=_payload,
@@ -3472,6 +3500,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     _a2a_degraded: dict = {}
     # Issue #5034：coding 派发前「最新 QA verdict 与 PR head 对齐」门禁判定袋。
     _qa_dispatch_gate: dict = {}
+    # Issue #5034 R2：仅 verdict_fail_dispatch 时生成幂等键维度（见 helper）。
+    _qa_gate_markers: dict = {}
     try:
         # Issue #329: cross-pipeline handoff — extract carried context fields.
         # When target_scene_id is specified, redirect the A2A to the target scene's
@@ -3843,6 +3873,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             else:
                 _qa_dispatch_gate = await _aio.to_thread(
                     evaluate_coding_dispatch, repo_key, pr_number)
+                _qa_gate_markers = _qa_verdict_dispatch_markers(_qa_dispatch_gate)
                 _fresh_ctx = str(_qa_dispatch_gate.get("fresh_context") or "").strip()
                 if _fresh_ctx and _fresh_ctx != str(context or "").strip():
                     context = _fresh_ctx
@@ -4297,7 +4328,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             # → 阻断本次 coding 派发，event_skipped 留痕（禁止静默丢弃）。
             if agent_name == "coding" and _qa_dispatch_gate.get("action") in ("block", "dedupe"):
                 return _a2a_stamp_degraded(_a2a_qa_verdict_skip_response(
-                    repo_key, issue_number, agent_name, _guard_scene,
+                    repo_key, issue_number, agent_name,
                     _qa_dispatch_gate, pr_number), _a2a_degraded)
             _down = find_running_downstream(
                 repo_key, issue_number, agent_name, _guard_scene, _guard_nodes,
@@ -4335,7 +4366,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         skill_name=skill_name, skill_id=skill_id,
                         skill_path=skill_path, evt=evt,
                         summary=f"A2A: → {agent_name} (queued: downstream_running)",
-                        blocking_seqs=_dq_blocking)
+                        blocking_seqs=_dq_blocking,
+                        qa_verdict_markers=_qa_gate_markers)
                     if _dq_qseq < 0:
                         _reused_seq = -_dq_qseq
                         # 幂等复用行不得把自身计入阻塞（目标活跃事件查询会看到它）。
@@ -4479,7 +4511,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     skill_name=skill_name, skill_id=skill_id,
                     skill_path=skill_path, evt=evt,
                     summary=f"A2A: → {agent_name} (queued)",
-                    blocking_seqs=[_existing_seq])
+                    blocking_seqs=[_existing_seq],
+                    qa_verdict_markers=_qa_gate_markers)
                 if _qseq < 0:
                     _reused_seq = -_qseq
                     log.info(f"A2A: queue idempotent hit — reuse queued seq={_reused_seq}")
@@ -4563,17 +4596,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _rhead = str(payload.get("_review_head_sha") or "").strip()
             if _rhead:
                 _a2a_payload["_review_head_sha"] = _rhead
-        # Issue #5034：coding 派发落本轮 verdict 维度，供幂等键
-        # (repo, pr, head_sha, verdict) 在后续重复触发时精确命中。
-        if (agent_name == "coding"
-                and _qa_dispatch_gate.get("verdict") in ("pass", "fail")
-                and int(_qa_dispatch_gate.get("verdict_seq") or 0) > 0):
-            _a2a_payload["_qa_verdict_seq"] = int(_qa_dispatch_gate.get("verdict_seq") or 0)
-            _a2a_payload["_qa_verdict"] = str(_qa_dispatch_gate.get("verdict") or "")
-            _a2a_payload["_qa_verdict_head_sha"] = str(
-                _qa_dispatch_gate.get("verdict_head_sha") or "")
-            _a2a_payload["_qa_verdict_live_head_sha"] = str(
-                _qa_dispatch_gate.get("live_head_sha") or "")
+        # Issue #5034 R2：coding 派发落本轮 verdict 维度，供幂等键
+        # (repo, pr, head_sha, verdict) 在后续重复触发时精确命中。仅在
+        # verdict_fail_dispatch（本轮派发依据）时写；head_mismatch 等 fail-open
+        # 分支的 verdict 不是本次派发依据，不得污染幂等键。
+        if agent_name == "coding" and _qa_gate_markers:
+            _a2a_payload.update(_qa_gate_markers)
         if issue_number and not _force:
             # Issue #1770（审查 P4）：门禁复查 + 事件落库在同一 db_lock 内原子完成，
             # 消除并发同键「查询都未命中 → 双落库」的 TOCTOU。

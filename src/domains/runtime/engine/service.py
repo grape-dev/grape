@@ -6560,6 +6560,18 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     }
     if payload_extra:
         _payload.update(payload_extra)
+    # Issue #5034 R2：自动推进派发的 qa 事件此前只带 pr_number、不落被审 head，
+    # 守卫侧会 verdict_head_missing_fail_open 放行。此处补 _review_head_sha（已有
+    # 值不覆盖；解析失败只告警，不阻断自动推进）。
+    if str(next_role or "").strip() == "qa" and str(_payload.get("pr_number") or "").strip():
+        try:
+            from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+                persist_review_head,
+            )
+            _payload = persist_review_head(repo_key, _payload.get("pr_number"), _payload)
+        except Exception as _rh_ex:
+            log.warning(f"auto-advance: persist qa review head failed "
+                        f"issue={issue_id}: {_rh_ex}")
     _evt = {
         "type": "a2a_event", "repository": repository, "account": account,
         "issue_id": issue_id, "issue_number": issue_number,

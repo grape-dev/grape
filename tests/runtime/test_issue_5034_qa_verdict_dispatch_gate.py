@@ -173,3 +173,135 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         assert row is not None
         payload = json.loads(row[1])
         assert payload["_review_head_sha"] == HEAD
+
+    def test_nested_pr_payload_event_blocks_aligned_pass(self, monkeypatch):
+        """Issue #5034 R2：PR 订阅的原始 webhook 事件无顶层 pr_number/head，
+        读侧须兼容嵌套 pull_request，否则守卫匹配不到而重复派发。"""
+        client = self._setup()
+        self._patch_live_head(monkeypatch)
+        append_event(
+            repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
+            issue_id=f"#pr_{PR}_scene", source="a2a", agent_type="qa",
+            summary="PR 订阅并行: scene=default → qa",
+            payload={"pull_request": {"number": int(PR), "head": {"sha": HEAD}},
+                     "account": "owner/repo"},
+            status="completed", result="PR 复审通过：无 Critical/Required 阻塞",
+            entity_type="pull_request")
+
+        resp = client.post("/api/a2a", json=self._body(context="旧 Required 清单"))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data.get("skipped") == "qa_verdict_head_aligned", data
+        assert data["seq"] == 0
+
+    def test_head_mismatch_does_not_persist_verdict_key(self, monkeypatch):
+        """Issue #5034 R2：head_mismatch 的 verdict 不是本轮派发依据，不得落幂等键。"""
+        client = self._setup()
+        self._patch_live_head(monkeypatch, sha="a" * 40)
+        self._seed_qa("有 1 条 Critical 未处理")
+
+        resp = client.post("/api/a2a", json=self._body(context="head 漂移后重派"))
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["seq"] > 0
+        row = self._latest_event("coding")
+        payload = json.loads(row[1])
+        assert "_qa_verdict_seq" not in payload, payload
+        assert "_qa_verdict_head_sha" not in payload, payload
+
+    def test_queued_dispatch_carries_verdict_markers(self, monkeypatch):
+        """Issue #5034 R2：排队路径 payload 必须透传幂等键，drain 补派才不丢。"""
+        from src.domains.runtime.routes.webhook import (
+            _enqueue_a2a_queued, _qa_verdict_dispatch_markers,
+        )
+        self._clean()
+        self._seed()
+        gate = {"reason": "verdict_fail_dispatch", "verdict": "fail",
+                "verdict_seq": 4242, "verdict_head_sha": HEAD,
+                "live_head_sha": HEAD}
+        markers = _qa_verdict_dispatch_markers(gate)
+        assert markers["_qa_verdict_seq"] == 4242
+
+        seq = _enqueue_a2a_queued(
+            REPO_KEY, "5", "coding", repository="owner/repo",
+            account="owner/repo", pr_number=PR, context="排队等待前序",
+            carried_context=None, target_scene_id="", engine_config=None,
+            ref_seq=1, idem_key="idem-5034-queue", fingerprint="fp-5034",
+            context_key="ck-5034", existing_seq=0, reason="downstream_running",
+            runtime_id=0, backend="", skill_name="", skill_id=0, skill_path="",
+            evt={}, summary="A2A: → coding (queued: downstream_running)",
+            qa_verdict_markers=markers)
+        assert seq > 0, seq
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT payload FROM events WHERE seq=?", (seq,))
+            payload = json.loads(c.fetchone()[0])
+        assert payload["_qa_verdict_seq"] == 4242
+        assert payload["_qa_verdict"] == "fail"
+        assert payload["_qa_verdict_head_sha"] == HEAD
+
+    def test_dispatch_markers_only_for_fail_dispatch(self):
+        """Issue #5034 R2：仅 verdict_fail_dispatch 生成幂等键，其它 reason 为空。"""
+        from src.domains.runtime.routes.webhook import _qa_verdict_dispatch_markers
+
+        base = {"verdict": "fail", "verdict_seq": 7, "verdict_head_sha": HEAD}
+        assert _qa_verdict_dispatch_markers({**base, "reason": "head_mismatch"}) == {}
+        assert _qa_verdict_dispatch_markers(
+            {**base, "reason": "verdict_fail_dispatch"})["_qa_verdict_seq"] == 7
+
+    def test_live_head_uses_bounded_retry(self, monkeypatch):
+        """Issue #5034 R2：恢复 #4842 有界重试（默认 3 次），抖动不再一次即 fail-open。"""
+        from src.domains.runtime.engine import repogit
+        from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+            resolve_live_pr_head,
+        )
+        seen = []
+
+        def _fake(repo_key, pr_number, attempts=3):
+            seen.append(attempts)
+            return {"sha": HEAD, "reason": ""}
+
+        monkeypatch.setattr(repogit, "resolve_pr_head_from_api", _fake)
+        sha, _reason = resolve_live_pr_head(REPO_KEY, PR)
+        assert sha == HEAD
+        assert seen == [3], seen
+
+    def test_ensure_pr_review_meta_backfills_webhook_fields(self):
+        """Issue #5034 R2：PR 订阅事件创建点补全顶层 pr_number / 被审 head。"""
+        from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+            ensure_pr_review_meta,
+        )
+        out = ensure_pr_review_meta(
+            {"pull_request": {"number": int(PR), "head": {"sha": HEAD}},
+             "account": "owner/repo"})
+        assert out["pr_number"] == PR
+        assert out["_review_head_sha"] == HEAD
+        keep = ensure_pr_review_meta(
+            {"pr_number": "999", "_review_head_sha": "b" * 40,
+             "pull_request": {"number": int(PR), "head": {"sha": HEAD}}})
+        assert keep["pr_number"] == "999"
+        assert keep["_review_head_sha"] == "b" * 40
+
+    def test_auto_advance_qa_event_persists_reviewed_head(self, monkeypatch):
+        """Issue #5034 R2：自动推进创建的 qa 事件也须落 _review_head_sha。"""
+        from src.domains.runtime.engine import service
+        self._clean()
+        self._seed()
+        self._patch_live_head(monkeypatch)
+
+        def _fake_dispatch(repo_key, seq, agent_name, evt, **kwargs):
+            return {"status": "ok", "seq": seq}
+
+        monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
+        monkeypatch.setattr("src.api.session_store.set_issue_stage", lambda *a, **k: None)
+
+        seq = service._create_auto_advance_a2a(
+            {"repo_key": REPO_KEY, "issue_id": "#5", "event_seq": 3,
+             "agent_type": "coding", "pr_number": PR},
+            "qa", "default", {})
+        assert seq > 0, seq
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT payload FROM events WHERE seq=?", (seq,))
+            payload = json.loads(c.fetchone()[0])
+        assert payload["_review_head_sha"] == HEAD
+        assert payload["pr_number"] == PR

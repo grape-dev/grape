@@ -32,6 +32,8 @@ _SHA_TEXT_RE = re.compile(
 _HEAD_FIELDS = ("_review_head_sha", "review_head_sha", "head_sha",
                 "_pr_sub_head_sha", "reviewed_head_sha", "_reviewed_head_sha")
 _MIN_SHA_LEN = 7
+# Issue #5034 R2：复用 #4842 的有界重试，避免一次抖动即 fail-open 放行重复派发。
+_LIVE_HEAD_ATTEMPTS = 3
 
 
 def _normalize_pr(pr_number) -> str:
@@ -80,6 +82,42 @@ def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
     return _extract_sha_from_text(result, summary)
 
 
+def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
+    """从 PR webhook 原始 payload 提取 ``(pr_number, head_sha)``。
+
+    供 PR 订阅等非 ``/api/a2a`` 的 qa 事件创建点补全顶层 ``pr_number`` /
+    ``_review_head_sha``（Issue #5034 R2）。缺失字段返回空串，调用方保留原值。
+    """
+    if not isinstance(payload, dict):
+        return "", ""
+    pr_obj = payload.get("pull_request") or payload.get("merge_request") or {}
+    if not isinstance(pr_obj, dict):
+        pr_obj = {}
+    obj_attrs = payload.get("object_attributes") or {}
+    if not isinstance(obj_attrs, dict):
+        obj_attrs = {}
+    pr_number = str(pr_obj.get("number") or pr_obj.get("iid") or "").strip().lstrip("#")
+    if not pr_number:
+        pr_number = str(obj_attrs.get("iid") or obj_attrs.get("number") or "").strip().lstrip("#")
+    head_obj = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
+    head_sha = str(head_obj.get("sha") or pr_obj.get("sha") or "").strip().lower()
+    if not head_sha and isinstance(obj_attrs.get("last_commit"), dict):
+        head_sha = str(obj_attrs["last_commit"].get("id") or "").strip().lower()
+    return pr_number, head_sha
+
+
+def ensure_pr_review_meta(payload: dict) -> dict:
+    """补齐 qa 事件 payload 的顶层 ``pr_number`` / ``_review_head_sha``（不覆盖已有值）。"""
+    out = dict(payload) if isinstance(payload, dict) else {}
+    pr_number, head_sha = pr_review_meta_from_payload(out)
+    if pr_number and not str(out.get("pr_number") or "").strip():
+        out["pr_number"] = pr_number
+    if head_sha and not any(str(out.get(_k) or "").strip()
+                            for _k in ("_review_head_sha", "review_head_sha")):
+        out["_review_head_sha"] = head_sha
+    return out
+
+
 def latest_qa_verdict(repo_key: str, pr_number) -> dict:
     """最近一条 QA verdict（含对齐所需 head sha 与结论），无记录返回 {}。"""
     _pr = _normalize_pr(pr_number)
@@ -123,7 +161,8 @@ def resolve_live_pr_head(repo_key: str, pr_number) -> tuple[str, str]:
     try:
         from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
 
-        out = resolve_pr_head_from_api(repo_key, pr_number, attempts=1)
+        out = resolve_pr_head_from_api(repo_key, pr_number,
+                                       attempts=_LIVE_HEAD_ATTEMPTS)
         return str((out or {}).get("sha") or "").strip(), str((out or {}).get("reason") or "")
     except Exception as e:
         log.warning(f"qa verdict guard: live pr head read failed "
