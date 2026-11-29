@@ -70,8 +70,11 @@ def _read_exit_code(path: str):
         return None
     try:
         return int(raw)
-    except Exception:
-        return raw
+    except (TypeError, ValueError):
+        # 非数字（进程仍在写/内容异常）按 docstring 契约返回 None，
+        # 不让原始字符串流入 done.process_results.exit_code。
+        log.debug(f"exit.code not numeric: {raw!r} ({path})")
+        return None
 
 
 def read_process_output(stdout_path: str = "", stderr_path: str = "",
@@ -214,7 +217,11 @@ class TaskResourceStack:
             except Exception:
                 pass
 
-        # 5. Close ExitStack
+        # 5. 清空长命令输出登记表（Issue #5054：终态不再需要，避免残留状态）
+        _outputs_count = len(self._process_outputs)
+        self._process_outputs.clear()
+
+        # 6. Close ExitStack
         try:
             self._stack.close()
         except Exception:
@@ -223,7 +230,8 @@ class TaskResourceStack:
         log.info(
             f"TaskResourceStack disposed: task={self.task_id} "
             f"procs={len(self._procs)} overlays={len(self._overlays)} "
-            f"tmp_patterns={len(self._tmp_patterns)} checkpoints={len(self._checkpoints)}"
+            f"tmp_patterns={len(self._tmp_patterns)} checkpoints={len(self._checkpoints)} "
+            f"process_outputs={_outputs_count}"
         )
 
     def _kill_proc(self, proc):

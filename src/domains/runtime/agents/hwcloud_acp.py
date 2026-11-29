@@ -56,6 +56,8 @@ from src.kernel.config import log
 # Issue #4346：session/new 失败文案统一带稳定分类标记（服务端据此分流
 # ENGINE_UNREACHABLE / SESSION_CREATE_BLOCKED / ENGINE_MISCONFIGURED）。
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
+# Issue #5054：尾部行数默认值单一来源（resource_stack），避免两处定义漂移。
+from src.domains.runtime.engine.resource_stack import DEFAULT_OUTPUT_TAIL_LINES
 
 _bwrap_fail_notified = False
 
@@ -81,7 +83,6 @@ def _note_bwrap_fail_once(message: str) -> None:
 _PROCESS_BANNER_RE = re.compile(
     r"^\[process:\s*(?P<id>[^\]]+)\]\s*PID:\s*(?P<pid>\d+)\s*[—\-]\s*(?P<status>.*)$")
 _OUTPUT_FILES_MARK = "── output files ──"
-DEFAULT_OUTPUT_TAIL_LINES = 20
 
 
 def _output_tail_lines(env: dict | None = None) -> int:
@@ -884,7 +885,11 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
         """
         if getattr(self, "no_wrap_all", False):
             return output_text, {}
-        if _has_no_wrap_flag(_tool_command_of(update)):
+        # openagent-go 仅在 pending tool_call 带 rawInput，completed update 不带；
+        # 单命令 `--no-wrap` 需按 toolCallId 回查 tool_call 阶段缓存的命令。
+        _command = _tool_command_of(update) or getattr(self, "_tool_command_cache", {}).get(
+            str(update.get("toolCallId", "")), "")
+        if _has_no_wrap_flag(_command):
             return output_text, {}
         snapshot = _parse_process_snapshot(output_text)
         if not snapshot:
@@ -908,8 +913,8 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
                 tracker(snapshot.get("stdout_path", ""),
                         snapshot.get("stderr_path", ""),
                         snapshot.get("exit_code_path", ""))
-            except Exception:
-                pass
+            except Exception as _track_e:
+                log.warning(f"{self.label}track_process_output failed: {_track_e}")
 
         structured = {
             "exit_code": result.get("exit_code"),
@@ -917,10 +922,19 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
             "stderr_tail": result.get("stderr_tail", ""),
             "log_path": result.get("log_path", "") or snapshot.get("stdout_path", ""),
         }
+        # Issue #5054：按 toolCallId 去重，重复 completed update 不产生重复归档。
+        _seen = getattr(self, "_process_result_ids", None)
+        if _seen is None:
+            _seen = set()
+            self._process_result_ids = _seen
+        _tool_call_id = str(update.get("toolCallId") or "")
         try:
-            self.process_results.append(structured)
-        except Exception:
-            pass
+            if not _tool_call_id or _tool_call_id not in _seen:
+                self.process_results.append(structured)
+                if _tool_call_id:
+                    _seen.add(_tool_call_id)
+        except Exception as _append_e:
+            log.warning(f"{self.label}append process_result failed: {_append_e}")
         return output_text + _format_tail_section(snapshot, structured, lines), structured
 
     def _process_extra_update(self, update_type_norm: str, update: dict):

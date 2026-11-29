@@ -116,6 +116,34 @@ def _normalize_update_type(t: str) -> str:
     return _UPDATE_TYPE_MAP.get(key, "")
 
 
+def _coerce_tool_output_text(output) -> str:
+    """把引擎 tool output（str 或 dict）归一为回显文本。
+
+    Issue #5054：openagent-go StreamToolResult 以 `RawOutput={"result": <content>}`
+    发送，进程快照正文在 result/content/text 中。先取原文再过 JSON 包裹与 500
+    字符截断——截断会切断 `── output files ──` 段，导致快照解析恒为空。
+    """
+    if isinstance(output, str):
+        return output
+    if isinstance(output, dict):
+        for key in ("result", "content", "text", "output"):
+            value = output.get(key)
+            if isinstance(value, str):
+                return value
+            if value is not None:
+                return json.dumps(value, ensure_ascii=False)[:500]
+    return json.dumps(output, ensure_ascii=False)[:500]
+
+
+def _command_from_raw_input(raw) -> str:
+    """从 tool_call 入参取出原始命令（command/cmd；字符串入参原样返回）。"""
+    if isinstance(raw, dict):
+        return str(raw.get("command") or raw.get("cmd") or "")
+    if isinstance(raw, str):
+        return raw
+    return ""
+
+
 # issue #3819：tool title → 工具名解析收敛到 acp_tool_names（唯一实现，模块顶部 import），
 # 本模块 re-export 该名字，供 hermes/hwcloud 薄子类的旧 import 路径继续可用。
 
@@ -162,6 +190,9 @@ class _ACPSimpleClient:
         # tool_call_update 缺 title 时按 id 取名）；client 每次执行新建，实例
         # 销毁即清理，不跨任务串名。
         self._tool_name_cache = ACPToolNameCache()
+        # Issue #5054：toolCallId → 原始命令缓存。openagent-go 仅 pending tool_call
+        # 带 rawInput，completed tool_call_update 不带；单命令 `--no-wrap` 需按 id 回查。
+        self._tool_command_cache: dict[str, str] = {}
         # reader 线程生命周期管理（transport 模式用）
         self._reader_thread: threading.Thread | None = None
         self._running = False
@@ -524,7 +555,7 @@ class _ACPSimpleClient:
                 output_text = ""
                 extra = {}
                 if output:
-                    output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
+                    output_text = _coerce_tool_output_text(output)
                     output_text, extra = self._decorate_tool_output(output_text, update)
                 finish = {
                     "text": f"Tool {tool_name} {status}",
@@ -557,6 +588,11 @@ class _ACPSimpleClient:
         name = update.get("name", "")
         title = update.get("title", "")
         raw_input = update.get("rawInput") or update.get("input") or update.get("parameters") or {}
+        # Issue #5054：pending tool_call 阶段记住原始命令，供 completed update
+        #（openagent-go 不带 rawInput）按 toolCallId 回查单命令 `--no-wrap`。
+        _command = _command_from_raw_input(raw_input)
+        if tool_call_id and _command:
+            self._tool_command_cache[tool_call_id] = _command
         tool_name = _tool_name_from_title(title) or name
         if tool_name:
             # issue #3819：tool_use 透传 tool_call_id，供前端/日志按 id 关联 tool_finish。
