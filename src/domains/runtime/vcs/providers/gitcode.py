@@ -96,6 +96,13 @@ MILESTONE_DUE_DATE_ONLY = True
 #   排序/逾期口径，形成不可审计的数据污染）。GitHub 方言无此约束。
 MILESTONE_DUE_ON_REQUIRED = True
 
+# Issue #2908：create 响应 id 与 list 对齐（GitCode 内部 id 漂移，按 number 回查 list 取上游 id）
+MILESTONE_CREATE_RESOLVE_ID = True
+
+# Issue #2996/#3281：GitCode PATCH 为全量语义（缺 title/due_on → 400 "must not be empty"）——
+# 服务端先读回当前里程碑补齐必填字段，支持部分更新
+MILESTONE_UPDATE_FULL_REQUIRED = True
+
 # Issue #640/#1005/#1076：issue PATCH 含 milestone_id 时写后 GET 回读校验
 # （上游有静默忽略先例，PATCH 200 不可信）。仅 gitcode/github 有此上游行为
 # 实证——B1（2026-11-13 P1-full 实弹）：github milestone_id 未映射上游

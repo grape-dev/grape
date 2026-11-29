@@ -63,9 +63,10 @@ grape git-repo issues comments list --owner {owner} --repo {repo} --number {n} -
 grape git-repo issues comments create --owner {owner} --repo {repo} --number {n} \
   --json '{"body":"[$AGENT_NAME] 这是关联说明。"}'
 
-# Issue 打标签（对应 Issue 是 bug 时 → bug,triaged；仅允许字段 labels/assignee/milestone_id/state）
+# Issue 打标签（对应 Issue 是 bug 时 → ["bug","triaged"]；仅允许字段 labels/assignee/milestone_id/state；
+# labels 必须为字符串数组，逗号字符串 → 422）
 grape git-repo issues update --owner {owner} --repo {repo} --number {n} \
-  --json '{"labels":"bug,triaged"}'
+  --json '{"labels":["bug","triaged"]}'
 
 # 仓库文件/目录读取（工作流审查证据采集；--raw 自动 base64 解码，长文可组合 --path）
 grape git-repo tree --owner {owner} --repo {repo} --ref {branch} --json-out   # 目录树（先定位文件是否存在）

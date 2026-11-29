@@ -46,7 +46,7 @@ _MIN_REPEAT_STEPS = 2
 _MAX_REPEAT_STEPS = 200
 
 
-def _epoch_of(value) -> float | None:
+def epoch_of(value) -> float | None:
     """库中时间串 → epoch 秒；不可解析返回 None。
 
     复用 health.parse_dt 的双后端口径（mysql=naive 视为 CST(+08:00)、
@@ -87,10 +87,32 @@ def has_recent_activity(cursor, task_id, window_seconds: int,
         return False  # 查询失败保守跳过检查（保持旧行为：回收）
     _cutoff = (now_epoch if now_epoch is not None else time.time()) - float(window_seconds)
     for (created_at,) in rows or []:
-        _e = _epoch_of(created_at)
+        _e = epoch_of(created_at)
         if _e is not None and _e >= _cutoff:
             return True
     return False
+
+
+def last_activity_epoch(cursor, task_id):
+    """该任务最近一条可解析的 task_messages.created_at → epoch 秒；无记录/解析失败 → None。
+
+    与 `has_recent_activity` 同口径（索引列过滤 + Python 侧宽容解析），供
+    `liveness.stall_verdict` 的无进展判据取「最后一次进展时间」。
+    """
+    try:
+        cursor.execute(
+            "SELECT created_at FROM task_messages WHERE task_id=? "
+            "ORDER BY id DESC LIMIT ?",
+            (task_id, _MAX_ROWS_PER_TASK))
+        rows = cursor.fetchall()
+    except Exception:
+        return None
+    latest = None
+    for (created_at,) in rows or []:
+        _e = epoch_of(created_at)
+        if _e is not None and (latest is None or _e > latest):
+            latest = _e
+    return latest
 
 
 def has_no_recent_activity(cursor, task_id, window_seconds: int,
@@ -173,7 +195,7 @@ def repeated_tool_steps(cursor, task_id, window_seconds: int, min_repeats: int,
     if not rows:
         return None
     _cutoff = (now_epoch if now_epoch is not None else time.time()) - float(window_seconds)
-    _latest_epoch = _epoch_of(rows[0][3])
+    _latest_epoch = epoch_of(rows[0][3])
     if _latest_epoch is None or _latest_epoch < _cutoff:
         return None
 
@@ -186,7 +208,7 @@ def repeated_tool_steps(cursor, task_id, window_seconds: int, min_repeats: int,
         _fp = _tool_input_fingerprint(_tool, _input_json)
         if not _fp:
             break
-        _epoch = _epoch_of(_created)
+        _epoch = epoch_of(_created)
         if _epoch is not None and _epoch < _cutoff:
             break
         if not _base_fp:

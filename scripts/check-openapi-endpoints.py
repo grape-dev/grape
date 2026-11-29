@@ -288,13 +288,77 @@ def build_current_contract() -> dict:
     return custom_openapi(app)
 
 
-def check_checked_in_copy(current_paths: dict, copy_path: str) -> list:
-    """库内契约副本（/static/openapi.json 的实际下载源）必须与当前渲染一致。
+def _iter_refs(node) -> list:
+    """递归收集 spec 里所有 `$ref` 字符串。"""
+    out: list = []
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            out.append(ref)
+        for v in node.values():
+            out.extend(_iter_refs(v))
+    elif isinstance(node, list):
+        for v in node:
+            out.extend(_iter_refs(v))
+    return out
 
-    G6 回归背景（PR #1363 第 3 轮 QA）：新增 17 个端点后忘了重跑生成器，
-    库内副本仍是旧契约 → 用户下载到的 openapi.json 缺 takeover/IM/pin/copy/readd。
-    比对口径取路径集合（版本/描述差异由生成器负责刷新）。
+
+def _dangling_refs(spec: dict) -> list:
+    """指向 components 里不存在条目的 `$ref`（生成物损坏的典型特征）。
+
+    只判内部引用：`#/components/<kind>/<name>` 在 components 对应分组里查不到即悬空。
+    外部 URL 引用不判（本仓契约不产出）。
     """
+    components = spec.get("components") or {}
+    bad: list = []
+    for ref in _iter_refs(spec):
+        parts = ref.lstrip("#/").split("/")
+        if len(parts) < 3 or parts[0] != "components":
+            continue
+        group, name = parts[1], parts[2]
+        if name not in (components.get(group) or {}):
+            bad.append(ref)
+    return sorted(set(bad))
+
+
+def check_copy_integrity(current_spec: dict, copy_path: str) -> list:
+    """库内契约副本的 schema 层完整性（G6 只比路径集合时漏掉的形态）。
+
+    PR #2512 第 4 轮 QA 现场：一次误提交带进去的重生成副本仍是 409 个 path，
+    但 components.schemas 从 207 掉到 46、116 处 `$ref` 悬空、info.title 退回
+    `FastAPI`——路径集合没变，G6 全绿，而 `/static/openapi.json` 下载到的契约
+    在 schema 层已不可解析。这里补三项：schema 不得少于渲染结果、无悬空引用、
+    title 与渲染一致。
+    """
+    if not os.path.isfile(copy_path):
+        return []
+    try:
+        with open(copy_path, encoding="utf-8") as f:
+            copy_doc = json.load(f)
+    except Exception as e:  # noqa: BLE001 - 契约文件损坏要 fail-loud
+        return [f"cannot read checked-in contract copy {copy_path}: {e}"]
+    errors: list = []
+    copy_schemas = (copy_doc.get("components") or {}).get("schemas") or {}
+    cur_schemas = (current_spec.get("components") or {}).get("schemas") or {}
+    if len(copy_schemas) < len(cur_schemas):
+        errors.append(
+            f"checked-in contract copy lost schemas: {copy_path} has {len(copy_schemas)} "
+            f"vs rendered {len(cur_schemas)} — rerun `python scripts/regenerate_openapi.py`")
+    dangling = _dangling_refs(copy_doc)
+    if dangling:
+        errors.append(
+            f"checked-in contract copy has {len(dangling)} dangling $ref "
+            f"(e.g. {', '.join(dangling[:3])}) — the copy is corrupt, regenerate it")
+    want_title = str((current_spec.get("info") or {}).get("title") or "")
+    got_title = str((copy_doc.get("info") or {}).get("title") or "")
+    if want_title and got_title != want_title:
+        errors.append(
+            f"checked-in contract copy title drifted: {got_title!r} vs rendered {want_title!r}")
+    return errors
+
+
+def check_checked_in_copy(current_paths: dict, copy_path: str,
+                          current_spec: dict | None = None) -> list:
     if not os.path.isfile(copy_path):
         return [f"checked-in contract copy missing: {copy_path}"]
     try:
@@ -305,8 +369,9 @@ def check_checked_in_copy(current_paths: dict, copy_path: str) -> list:
 
     added = sorted(set(current_paths) - set(copy_paths))
     removed = sorted(set(copy_paths) - set(current_paths))
+    integrity = check_copy_integrity(current_spec, copy_path) if current_spec else []
     if not added and not removed:
-        return []
+        return integrity
     detail = []
     if added:
         detail.append(f"{len(added)} missing (e.g. {', '.join(added[:5])})")
@@ -316,7 +381,8 @@ def check_checked_in_copy(current_paths: dict, copy_path: str) -> list:
         f"checked-in contract copy is stale: {copy_path} "
         f"({len(copy_paths)} paths) vs rendered ({len(current_paths)} paths): "
         + "; ".join(detail)
-        + " — run `python scripts/regenerate_openapi.py` and commit the copy"
+        + " — run `python scripts/regenerate_openapi.py` and commit the copy",
+        *integrity,
     ]
 
 
@@ -364,7 +430,7 @@ def main(argv=None) -> int:
             errors.append(f"[{_name}] cannot import {_mod} for route-registry check: {e}")
     errors.extend(check_process_apps_route_registry(_apps))
     # G6 守卫：库内契约副本（/static/openapi.json 下载源）不得与代码漂移
-    errors.extend(check_checked_in_copy(current_paths, CONTRACT_COPY))
+    errors.extend(check_checked_in_copy(current_paths, CONTRACT_COPY, schema))
 
     baseline_paths, baseline_version = load_baseline(args.baseline)
     if baseline_paths:

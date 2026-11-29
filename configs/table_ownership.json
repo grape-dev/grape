@@ -28,6 +28,7 @@
     "autopilot_subscriptions": "mgmt",
     "autopilot_tasks": "mgmt",
     "binding_tickets": "mgmt",
+    "grape_t_beta_apply_email": "mgmt",
     "bot_seen_messages": "runtime",
     "branch_guard_state": "runtime",
     "chat_agent_session": "runtime",

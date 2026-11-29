@@ -305,6 +305,7 @@ REVIEW_STATUS_COMPLETED = "completed"             # 需求已完成（含生产�
 REVIEW_STATUS_CANCELLED = "cancelled"             # 需求已取消
 REVIEW_STATUS_AWAITING_INPUT = "awaiting_input"   # 等待用户澄清
 REVIEW_STATUS_IN_PROGRESS = "in_progress"         # 流水线执行中（生产尚未开始/被打回）
+REVIEW_STATUS_BLOCKED = "blocked"                 # Issue #4412：阻塞终态（401/403/缺配置等）
 REVIEW_STATUS_UNKNOWN = "unknown"                 # 无法判定（显式标注，不用空值）
 
 # result_ref.status 枚举（阶段任务结果引用状态）
@@ -332,7 +333,7 @@ def derive_review_status(stage, task_status):
     status=processing 而 stage 残留 pending_review 时页面仍显示「待审核」。
 
     1. task_status=pending_review → 待人工确认；
-    2. task_status=cancelled → 已取消；
+    2. task_status=cancelled → 已取消；task_status=blocked → 阻塞终态；
     3. task_status=completed 或 stage=done → 需求已完成（含生产发布完成）；
     4. task_status=awaiting_input → 等待用户澄清；
     5. 其余在途（active/processing 或任一非空 stage）→ 流水线执行中；
@@ -344,6 +345,8 @@ def derive_review_status(stage, task_status):
         return REVIEW_STATUS_PENDING_REVIEW
     if task_status == "cancelled":
         return REVIEW_STATUS_CANCELLED
+    if task_status == "blocked":
+        return REVIEW_STATUS_BLOCKED
     if task_status == "completed" or stage == "done":
         return REVIEW_STATUS_COMPLETED
     if task_status == "awaiting_input":
@@ -393,28 +396,42 @@ def extract_result_summary(result_text, limit=_RESULT_SUMMARY_LIMIT):
     return picked
 
 
-def build_task_ref(task_id, task_status):
-    """构造可授权查询的任务引用（task_ref）。"""
-    return {
+def build_task_ref(task_id, task_status, exit_code=None, errors=None, result_text=""):
+    """构造可授权查询的任务引用（task_ref）。
+
+    Issue #4902：附带终态三元组（finish_reason/terminal/stalled），让调用方
+    无需再轮询业务步骤即可判断任务是否真正完成。
+    """
+    from src.domains.runtime.public import terminal_fields
+    ref = {
         "task_id": task_id,
         "task_status": task_status or "",
         "query_path": f"/api/runtime/tasks/{task_id}/status",
     }
+    ref.update(terminal_fields(status=task_status, exit_code=exit_code,
+                               errors=errors, result=result_text))
+    return ref
 
 
-def build_result_ref(task_status, result_text):
+def build_result_ref(task_status, result_text, exit_code=None, errors=None):
     """构造阶段结果引用（result_ref）：显式枚举，不用空值。
 
     - 任务在途 → pending；
     - 有可读结论 → available + 脱敏摘要；
     - 无关联任务 / 无结果或不可读 → unavailable。
+
+    Issue #4902：result_ref 同时透出 finish_reason/terminal/stalled；
+    completed 但非零退出、超时、权限阻断、无进展不再被当作成功结果。
     """
+    from src.domains.runtime.public import terminal_fields
+    terms = terminal_fields(status=task_status, exit_code=exit_code,
+                            errors=errors, result=result_text)
     if (task_status or "") in _TASK_RUNNING_STATUSES:
-        return {"status": RESULT_REF_PENDING}
+        return {"status": RESULT_REF_PENDING, **terms}
     summary = extract_result_summary(result_text)
     if not summary:
-        return dict(_UNAVAILABLE_RESULT_REF)
-    return {"status": RESULT_REF_AVAILABLE, "summary": summary}
+        return {**dict(_UNAVAILABLE_RESULT_REF), **terms}
+    return {"status": RESULT_REF_AVAILABLE, "summary": summary, **terms}
 
 
 def load_issue_business_status(repo_keys, number):
@@ -442,6 +459,9 @@ def load_segment_task_refs(repo_keys, seqs=None):
     同一 seq 多任务时保留最后创建的一条（ORDER BY created_at/id ASC 后覆盖）。
     seqs 给定时仅取这些事件的任务（避免整仓拉取 result_text 大字段）。
     查询失败 → 空映射（调用方按 unavailable 显式标注，不阻塞 pipeline）。
+
+    Issue #4902：行数据带 exit_code/errors，构造引用时一并透传，保证
+    completed + 非零退出、stalled 等终态在 task_ref/result_ref 上可见。
     """
     out = {}
     if not repo_keys:
@@ -453,12 +473,17 @@ def load_segment_task_refs(repo_keys, seqs=None):
     except Exception as exc:  # noqa: BLE001 - 任务引用失败按 unavailable 呈现，不阻塞 pipeline
         log.debug(f"load_segment_task_refs: task refs unavailable: {exc}")
         return out
-    for tid, seq, st, rt in rows:
+    for tid, seq, st, rt, exit_code, errors in rows:
         try:
             seq_i = int(seq)
         except (TypeError, ValueError):
             continue
-        out[seq_i] = (build_task_ref(tid, st), build_result_ref(st, rt))
+        # Issue #4902：任务引用必须透传 exit_code/errors，否则 completed + 非零退出
+        # 在 task_ref/result_ref 仍会被当作成功完成。
+        out[seq_i] = (
+            build_task_ref(tid, st, exit_code=exit_code, errors=errors, result_text=rt),
+            build_result_ref(st, rt, exit_code=exit_code, errors=errors),
+        )
     return out
 
 
@@ -471,11 +496,158 @@ def _pipeline_segment_seqs(pipeline):
     return seqs
 
 
+_DELIVERY_AGENTS = ("coding", "sre")
+# 交付证据必须带「可定位的产物值」，不能凭任意 artifacts/actions 或裸词
+# commit/branch/sha 就判已交付（Issue #4902 复审）。
+_DELIVERY_PATTERNS = (
+    # GitCode/GitLab `merge_requests/123`、GitHub API `pulls/123`、页面 `pull/123` 均算交付。
+    re.compile(r"\b(?:pulls?|merge_requests?)/\d+\b", re.I),
+    re.compile(r"\b(?:pull\s*request|merge\s*request|pr|mr)\s*[#:]?\s*\d+\b", re.I),
+    re.compile(r"\bcommit(?:_sha)?\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
+    re.compile(r"\b(?:sha|revision)\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.I),
+)
+
+# 分支证据只认 `branch:`/`分支:` 上下文或**整词**分支名（Issue #4902 复审）：
+# `docs/issue/fix/part.md`、`dev/fix/thing`、`abc/fix/x` 里的 `fix/x` 是路径片段，
+# 不是分支；裸的 `feature/foo` 这类合法分支名则必须仍被识别。
+_BRANCH_CONTEXT_RE = re.compile(
+    r"\bbranch\s*[:=]\s*(?P<value>[A-Za-z0-9._/-]{2,})", re.I)
+_BRANCH_CONTEXT_CN_RE = re.compile(
+    r"分支\s*[:：]?\s*(?P<value>[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)")
+# `branch: none` / `branch: not created (push rejected)` 是否定文本，不是分支。
+_NEGATIVE_BRANCH_HEADS = frozenset(
+    {"none", "null", "nil", "na", "n/a", "no", "not", "tbd", "unknown",
+     "rejected", "aborted", "failed", "missing", "absent", "unset", "deleted"})
+_BRANCH_TOKEN_RE = re.compile(
+    # 前向边界排除路径/单词中段：`abc/fix/x` 的 `fix` 前是 `/`，不会从那里起匹配。
+    r"(?<![\w/.@-])(?:feature|feat|fix|hotfix|release|chore)/"
+    r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*(?![\w/.-])",
+    re.I)
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
+
+
+def _is_negative_branch(value) -> bool:
+    """`branch:` 后是否是否定/占位值（none/not-created/no_branch…），而非真实分支。
+
+    Issue #4902 复审：否定词可能以 `-`/`_` 连接（`not-created`、`not_created`、
+    `no_branch`），必须先归一为空白再按 token 比对；`rejected`/`aborted`/`failed`
+    等失败占位值同样不是分支交付证据。
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return True
+    tokens = re.split(r"[-_/\s]+", text)
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return True
+    head = tokens[0]
+    return text in _NEGATIVE_BRANCH_HEADS or head in _NEGATIVE_BRANCH_HEADS
+
+
+def _has_branch_evidence(text: str) -> bool:
+    """文本中是否存在分支交付证据（`branch:` 上下文或整词分支名）。
+
+    `branch:` 后必须是否定词之外的值；整词分支名排除文件扩展名
+    （如 `feature/foo.md`），避免把文档路径/否定结论当分支。
+    若文本出现显式 `branch:` 上下文且其值全部为否定（`branch: none;
+    feature/foo not pushed`），则否定声明优先，不再回退整词 token 兜底。
+    """
+    context_negative = False
+    for pattern in (_BRANCH_CONTEXT_RE, _BRANCH_CONTEXT_CN_RE):
+        for match in pattern.finditer(text):
+            if not _is_negative_branch(match.group("value")):
+                return True
+            context_negative = True
+    if context_negative:
+        return False
+    for match in _BRANCH_TOKEN_RE.finditer(text):
+        if not _FILE_EXT_RE.search(match.group(0)):
+            return True
+    return False
+
+
+def _delivery_text_of(value) -> str:
+    """交付证据摊平：复用终态模块的文本摊平口径（dict/list/str 统一为可检索文本）。"""
+    from src.domains.runtime.public import terminal_text_of
+    return terminal_text_of(value)
+
+
+_NON_DELIVERY_SEGMENT_STATUSES = frozenset({"skipped", "cancelled", "canceled"})
+
+
+def _pipeline_has_delivery(pipeline) -> bool:
+    """从 coding/sre 段的产物与结论推断是否有 PR/分支/commit 交付证据。
+
+    PR 事件本身按设计不进入 issue 段（entity_type='pull_request' 被过滤），
+    因此以 agent 结构化产物（artifacts/actions）与结论文本为证据来源。
+    证据必须包含可定位的值（PR 编号/链接、commit sha、分支名），
+    裸词或与交付无关的 artifacts 不算（避免抑制真实 no_delivery）。
+    skipped/cancelled 段没有实际交付，不参与交付证据（Issue #4902 复审）。
+    """
+    for seg in (pipeline.get("segments") or []) if isinstance(pipeline, dict) else []:
+        if not isinstance(seg, dict):
+            continue
+        if str(seg.get("agent") or "").lower() not in _DELIVERY_AGENTS:
+            continue
+        if str(seg.get("status") or "").strip().lower() in _NON_DELIVERY_SEGMENT_STATUSES:
+            continue
+        out = seg.get("output") or {}
+        if not isinstance(out, dict):
+            continue
+        parts = [_delivery_text_of(out.get(k)) for k in
+                 ("artifacts", "actions", "conclusion", "issue_summary", "next_step")]
+        text = " ".join(p for p in parts if p)
+        if any(pat.search(text) for pat in _DELIVERY_PATTERNS):
+            return True
+        if _has_branch_evidence(text):
+            return True
+    return False
+
+
+def _pipeline_has_delivery_stage(pipeline) -> bool:
+    """是否存在实际执行的 coding/sre 交付段（skipped/cancelled 不算）。"""
+    return any(
+        str(seg.get("agent") or "").lower() in _DELIVERY_AGENTS
+        and str(seg.get("status") or "").strip().lower()
+        not in _NON_DELIVERY_SEGMENT_STATUSES
+        for seg in (pipeline.get("segments") or [])
+        if isinstance(seg, dict))
+
+
+def attach_completion_mismatch(pipeline, stage, task_status):
+    """Issue #4902：completed 但未交付时显式暴露 mismatch（不再静默）。"""
+    if not isinstance(pipeline, dict):
+        return pipeline
+    from src.domains.runtime.public import completion_mismatch
+    review = pipeline.get("review_status") or derive_review_status(stage, task_status)
+    verdict = completion_mismatch(
+        pipeline_status=pipeline.get("status") or "",
+        review_status=review,
+        has_delivery=_pipeline_has_delivery(pipeline),
+        delivery_stage_present=_pipeline_has_delivery_stage(pipeline),
+        # Issue #4902 Spec：completed 且需求仍在途即暴露 stage_not_advanced，
+        # 不得因停滞宽限（stall_state=grace/running）而静默吞掉；人工闸门
+        # pending_review / 取消 / 等待用户等暂停态抑制 mismatch。
+        suppressed=review in (
+            REVIEW_STATUS_PENDING_REVIEW,
+            REVIEW_STATUS_CANCELLED,
+            REVIEW_STATUS_AWAITING_INPUT,
+        ),
+    )
+    pipeline["mismatch"] = bool(verdict["mismatch"])
+    pipeline["mismatch_reasons"] = list(verdict["mismatch_reasons"])
+    if verdict["stalled"]:
+        pipeline["stalled"] = True
+        pipeline["stall_state"] = STALL_STATE_STALLED
+    return pipeline
+
+
 def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None):
     """就地叠加需求级业务状态与阶段任务/结果引用（全部新增可选字段）。
 
     旧字段（issue/summary/status/segments[].output.conclusion 等）语义与
     结构不变；无任务关联的段用显式 unavailable 标注。
+    Issue #4902：叠加 finish_reason/terminal/stalled 与 completion mismatch。
     """
     if not isinstance(pipeline, dict):
         return pipeline
@@ -498,8 +670,126 @@ def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None
         if pair:
             out["task_ref"] = pair[0]
             out["result_ref"] = pair[1]
+            # Issue #4902 复审（规则 7）：存量事件 completed + 任务侧
+            # SELF_REPORTED_STREAM_LOST 时，事件行未落 failure_info 也能按
+            # task_ref 的显式 stalled 透出，避免 detail 与 task_ref 自相矛盾。
+            if pair[0].get("stalled") and not seg.get("stalled"):
+                seg["stalled"] = True
+                out["stalled"] = True
         else:
             out["task_ref"] = dict(_UNAVAILABLE_TASK_REF)
             out["result_ref"] = dict(_UNAVAILABLE_RESULT_REF)
     attach_stall_state(pipeline, pipeline.get("segments") or [], stage, task_status)
+    attach_completion_mismatch(pipeline, stage, task_status)
     return pipeline
+
+
+# ===================== Issue #4412：阻塞/停摆可观测性（流水线视图） =====================
+# 目标：无需询问 Agent，就能在时间线/流水线视图看到阻塞原因、阶段链、最后有效进展
+# 与心跳时间。读侧全部 best-effort：可观测性查询失败不得中断流水线响应。
+
+# QA #4412 第二轮：阻塞错误码清单单源 = engine.stall_observe（读侧不再留字面量副本）；
+# 任务消息流/运行时快照读侧一律走 domains.runtime.public（API 层不得 import engine 私有）。
+
+
+def extract_blocked_reason(errors) -> dict:
+    """从 agent_tasks.errors 提取结构化 blocked_reason（无则返回空 dict）。"""
+    from src.domains.runtime.public import blocked_error_codes
+    try:
+        errs = _json.loads(errors) if isinstance(errors, str) else errors
+    except Exception:
+        return {}
+    if not isinstance(errs, list):
+        return {}
+    for entry in errs:
+        if not isinstance(entry, dict):
+            continue
+        reason = entry.get("blocked_reason")
+        if isinstance(reason, dict) and reason:
+            return reason
+        if str(entry.get("error_code") or "") in blocked_error_codes():
+            return {"kind": entry.get("error_code"), "message": entry.get("message") or ""}
+    return {}
+
+
+def load_pipeline_observability(repo_keys, events):
+    """取最新流水线段任务的进展快照（阻塞原因 + 阶段链 + 最后有效进展 + 心跳）。
+
+    只读、best-effort：无任务/查询失败 → 返回 `{"available": False, ...}` 显式标注，
+    不用空值冒充「无异常」。
+    """
+    out = {"available": False, "blocked": False, "blocked_reason": {},
+           "stalled": False, "progress": {}}
+    if not repo_keys or not events:
+        return out
+    seqs = [e.get("seq") for e in (events or []) if isinstance(e, dict) and e.get("seq")]
+    if not seqs:
+        return out
+    from src.domains.runtime import public as _rt_public
+    try:
+        rows = _rt_public.latest_task_progress_rows_any(repo_keys, seqs)
+    except Exception as exc:  # noqa: BLE001 - 可观测性查询失败不阻塞流水线
+        log.debug(f"load_pipeline_observability: task rows unavailable: {exc}")
+        return out
+    latest = {}
+    for tid, seq, st, errors, started_at, completed_at, runtime_id in rows or []:
+        latest[seq] = {"id": tid, "status": st, "errors": errors,
+                       "started_at": started_at, "runtime_id": runtime_id}
+    if not latest:
+        return out
+    last_seq = max(latest)
+    task = latest[last_seq]
+    task["event_seq"] = last_seq
+    reason = extract_blocked_reason(task.get("errors"))
+    if reason:
+        out["blocked"] = True
+        out["blocked_reason"] = reason
+    try:
+        from src.domains.runtime.public import (
+            stall_compute_progress_snapshot as compute_progress_snapshot,
+            stall_evaluate as evaluate_stall,
+            stall_effective_threshold as effective_threshold,
+            stall_threshold_sec, stall_observe_enabled,
+        )
+        snapshot = {}
+        if stall_observe_enabled():
+            # QA #4412 第二轮：读侧走 public 单源（latest_task_messages /
+            # runtime_snapshot），API 层不再 import engine 私有符号。
+            messages = _rt_public.latest_task_messages(task.get("id") or "")
+            snapshot = compute_progress_snapshot(
+                task, messages, _rt_public.runtime_snapshot(task.get("runtime_id")))
+            threshold, _src = stall_threshold_sec({
+                "id": task.get("id"), "repo_key": (repo_keys[0] if repo_keys else ""),
+                "skill": ""})
+            stall = evaluate_stall(snapshot, threshold_sec=effective_threshold(snapshot, threshold))
+            out["stalled"] = bool(stall.get("stalled"))
+            out["progress"] = snapshot
+            out["stall"] = stall
+    except Exception as exc:  # noqa: BLE001 - 进展快照失败不影响阻塞原因展示
+        log.debug(f"load_pipeline_observability: progress snapshot unavailable: {exc}")
+    out["available"] = True
+    return out
+
+
+def attach_observability(target, repo_keys, events):
+    """把 Issue #4412 可观测性叠加到 pipeline/详情响应（新增可选字段，旧字段不变）。
+
+    阻塞可达性（QA #4412 第二轮）：issue.status 不扩散 blocked 新枚举（cascade
+    侧事件/需求状态维持既有词汇），需求级 ``review_status=blocked`` 在此叠加——
+    最新任务为 blocked 终态且当前 review_status 非终态时同步标注，让
+    ``derive_review_status`` 的 blocked 分支真实可达。
+    """
+    if not isinstance(target, dict):
+        return target
+    obs = load_pipeline_observability(repo_keys, events)
+    target["observability"] = obs
+    if obs.get("blocked"):
+        holders = [target]
+        _pipeline = target.get("pipeline")
+        if isinstance(_pipeline, dict):
+            holders.append(_pipeline)
+        for holder in holders:
+            if holder.get("review_status") in (None, "", REVIEW_STATUS_IN_PROGRESS,
+                                               REVIEW_STATUS_UNKNOWN):
+                holder["review_status"] = REVIEW_STATUS_BLOCKED
+    return target

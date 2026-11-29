@@ -49,12 +49,16 @@ EVENT_TYPES = frozenset({
     "admin_config_saved",            # admin 保存平台凭据配置
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
+    "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
+    "scene_node_skill_set",         # 节点级换技能（QA round-13 C3）：scenes.py PATCH 端点的审计事件类型此前未登记，调用点写了但永不落库
+    "a2a_force_handoff",            # force 越过 A2A 派发门禁（E1：宿主可用 CLI 带 force，必须服务端留痕）
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
     "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）
     "issue_admin_confirmed",        # 仓库 admin 确认需求完成（Issue #393：人工终审留痕）
     "issue_reverted_to_pending_review",  # 需求属主撤销已完成需求回待审核（Issue #1408）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
+    "runtime_credential_issued",     # worker 凭据发放留痕（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
     "credential_decrypt_failed",    # 渠道表凭据密文解密失败（Issue #3054 P1-3：密钥事故显式化，detail 只记 provider/field/column/kid/error，不落密文与明文）
     "scene_secret_reveal",          # 场景自定义变量密钥明文按需取回（Issue #885：二次确认后当次返回，detail 含 scene_id/repo_key/name，不落明文）
     "scene_pin",                    # 场景置顶/取消置顶（Issue #1735：仓库共享状态变更留痕，detail 含 scene_id/repo_key/pinned）
@@ -115,6 +119,7 @@ EVENT_TYPES = frozenset({
     "sandbox_path_deleted",         # admin 删除沙箱文件系统路径
     "sandbox_config_updated",       # admin 更新沙箱配置（detail 含 config_id/mode/degrade_policy）
     "issue_terminal_disposition",   # 终态载体单人工处置（Issue #2816：new_carrier/reassign/close，detail 含 repo_key/issue_id/action/结果，不含 secret）
+    "issue_review_decided",         # 审核决策留痕（Issue #4359：tko_ review_decide，detail 含 repo_key/issue_id/issue_number/decision/target/result/changed/auth_type/task_id，不含 secret）
     "skill_comment_posted",          # 技能详情页发表评论（Issue #3168 D11：detail 含 skill_id/comment_id/字数，不落评论原文）
     "skill_meta_patched",            # 技能元信息免传包更新（Issue #3202：detail 含 skill_id/更新字段名列表，不记值）
     "skill_version_created",         # 技能版本行写入（Issue #3168：detail 含 skill_id/version，上传/更新/重传共用）
@@ -131,6 +136,7 @@ EVENT_TYPES = frozenset({
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）
     "email_change_no_secondary_factor",  # 无次要因子改邮箱（auth/email_change.py）
+    "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落明文 PII）
     "issue_reopened_from_completed",     # 已完成需求被重新打开（runtime/routes/issues.py）
     "placeholder_merge",            # 占位账号合并（grape_auth.py）
     "rebind",                       # 第三方重新绑定（grape_auth.py）

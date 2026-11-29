@@ -4084,7 +4084,11 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 pr_number=env.get("PR_NUMBER", ""),
                 strict_override=env.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_num}" if _is_inspector else "",
-                delivery_info=_delivery_info if _is_inspector else None)
+                delivery_info=_delivery_info if _is_inspector else None,
+                delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+                if _is_inspector else "",
+                delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
+                if _is_inspector else "")
             # Issue #3752：建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
             # .project-info 物化、git 操作与 GRAPE_GIT_DIR 必须同源，否则「工作区建好了、
             # 会话却还在别的目录」会再次复现本单现场。

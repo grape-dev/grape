@@ -6,8 +6,6 @@
 - 前端按需调用新旧路由，迁移完成后逐步废弃旧路由
 """
 
-import os
-
 import re
 
 import hashlib
@@ -88,14 +86,16 @@ def _rate_limit_detail(verdict: dict) -> dict:
 
 
 def _get_client_ip(request: Request) -> str:
-    # P2-1: 仅在配置了可信代理时才信任 X-Forwarded-For
-    trusted_proxies = os.environ.get("TRUSTED_PROXY_IPS", "").strip()
-    xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    if xff and trusted_proxies:
-        proxy_ips = [p.strip() for p in trusted_proxies.split(",") if p.strip()]
-        if request.client and request.client.host in proxy_ips:
-            return xff
-    return request.client.host if request.client else ""
+    """客户端 IP（P2-1 口径：仅在配置了可信代理时才信任 X-Forwarded-For）。
+
+    Issue #4481 复审（PR #2378 Required）：唯一实现收敛到
+    `auth/client_ip.get_client_ip`，内测申请入口（`settings.beta_apply_*`）与本模块
+    共用一份——此前是逐行复制，信任策略收紧时两处必须同时改，漏一处就等于没收紧。
+    本函数保留为薄委托：既有调用点与测试的 patch 点不受影响。
+    """
+    from src.domains.mgmt.auth.client_ip import get_client_ip
+
+    return get_client_ip(request)
 
 def _get_request_lang(request: Request, body_lang: str = "") -> str:
     """Extract user's language preference from request body or Accept-Language header."""
@@ -1159,6 +1159,21 @@ def get_me(user: dict = Depends(require_no_session_token)):
                 })
     except Exception:
         pass
+
+    # Issue #4481：申请内测时验证过的邮箱在建号/登录后已同步到账号安全邮箱（或
+    # 因已有真实邮箱/被占用而保留原邮箱）。这里只回状态提示，不参与任何鉴权判断；
+    # 读失败一律按"无记录"处理（提示缺失不影响账号信息）。
+    beta_apply_email_status = None
+    try:
+        from src.domains.mgmt.auth.beta_apply_email import (
+            get_beta_apply_email_status as _get_beta_apply_email_status,
+        )
+
+        # 身份列表本函数已读过一次，直接传入避免同请求重复读 external_identities
+        beta_apply_email_status = _get_beta_apply_email_status(user["id"], identities=identities)
+    except Exception as _beta_err:  # noqa: BLE001
+        log.debug(f"beta_apply_email status unavailable (user={user['id']}): {_beta_err}")
+
     return {
         "username": account["username"],
         "email": account["email"],
@@ -1170,6 +1185,7 @@ def get_me(user: dict = Depends(require_no_session_token)):
         "identities": identities,
         "bindings": bindings,
         "token_expired_providers": expired_providers,
+        "beta_apply_email_status": beta_apply_email_status,
     }
 
 class UpdateProfileBody(BaseModel):
@@ -1805,6 +1821,32 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
     url = _build_redirect_url(request, "/", {"bind_success": provider}, hash_frag="repos", popup=popup)
     return RedirectResponse(url=url, status_code=302)
 
+def _sync_beta_apply_email_safe(user_id, provider: str, external_login: str,
+                                provider_email: str = "") -> None:
+    """Issue #4481：OAuth 建号/登录成功后把已验证的申请邮箱同步到账号安全邮箱。
+
+    fail-safe：任何异常只记日志，绝不阻断登录（同步只是账号安全体验补全）。
+    仅在账号当前没有真实邮箱（空/占位/中转）时写入，冲突保留并留痕。
+
+    复审（PR #2378 Critical）：`provider_email` 是**平台自己的接口**回传的该账号邮箱，
+    是「这个平台账号拥有这个邮箱」的唯一可信凭据。申请入口是匿名的，`accountName`
+    由申请人自填——没有它就只能靠申请人自报身份，他人可提交「受害者平台账号名 +
+    攻击者邮箱」并通过验证码，等受害者 OAuth 登录时把攻击者邮箱写成受害者账号安全
+    邮箱，进而经邮箱登录/找回密码接管账号。因此同步一律以本参数为准，且只认
+    `user_info`/`state_data`（平台下发）的值，**不认用户在注册表单里自填的邮箱**。
+    """
+    try:
+        from src.domains.mgmt.auth.beta_apply_email import sync_beta_apply_email
+
+        result = sync_beta_apply_email(str(user_id), provider, external_login,
+                                       provider_email=provider_email)
+        if result:
+            log.info(f"beta_apply_email sync: user={user_id} provider={provider} "
+                     f"action={result.get('action')} reason={result.get('reason', '')}")
+    except Exception as e:  # noqa: BLE001 - 同步失败绝不阻断登录
+        log.warning(f"beta_apply_email sync skipped (user={user_id}, provider={provider}): {e}")
+
+
 def _handle_oauth_login(request, provider, external_id, user_info, access_token, refresh_token, popup=False, state_data=None, expires_in=0):
     """登录流程——已绑定直接登录 / 未绑定自动创建或跳关联页。"""
     from src.domains.mgmt.auth.grape_account_db import get_external_identity
@@ -1870,6 +1912,9 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                              ip=_get_client_ip(request),
                              detail={"method": "oauth", "provider": provider})
         _hook_platform_link(account["id"], provider)
+        _sync_beta_apply_email_safe(account["id"], provider,
+                                    user_info.get("external_login", ""),
+                                    user_info.get("email", ""))
         return resp
 
     # 未绑定 → 查历史绑定（D22: 软删除记录）
@@ -1971,6 +2016,9 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                              ip=_get_client_ip(request),
                              detail={"method": "oauth", "provider": provider, "via": "rebind"})
         _hook_platform_link(original_account["id"], provider)
+        _sync_beta_apply_email_safe(original_account["id"], provider,
+                                    user_info.get("external_login", ""),
+                                    user_info.get("email", ""))
         log.info(f"OAuth rebind: user {original_account['id']} ({original_account['username']}) restored via {provider}")
         return resp
 
@@ -2093,6 +2141,8 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
     auth_audit.log_audit("login_success", user_id=account["id"], ip=_get_client_ip(request),
                          detail={"method": "oauth", "provider": provider, "via": "auto_create"})
     _hook_platform_link(account["id"], provider)
+    _sync_beta_apply_email_safe(account["id"], provider, external_login,
+                                user_info.get("email", ""))
     log.info(f"OAuth auto-create: user {account['id']} ({account['username']}) created via {provider}")
     return resp
 
@@ -2606,6 +2656,11 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
                          detail={"source": "oauth", "provider": provider, "external_id": external_id})
     auth_audit.log_audit("bind", user_id=account["id"], ip=_get_client_ip(request),
                          detail={"provider": provider, "external_id": external_id, "via": "oauth_register"})
+    _sync_beta_apply_email_safe(account["id"], provider,
+                                state_data.get("external_login", ""),
+                                # 只认 OAuth 回调时平台下发的邮箱；body.email 是注册表单
+                                # 自填值，不能当作所有权凭据（见函数 docstring）。
+                                state_data.get("email", ""))
 
     return {
         "token": access,

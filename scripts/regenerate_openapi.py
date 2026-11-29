@@ -75,7 +75,10 @@ def main(argv=None) -> int:
             print("  describe what intentionally changed (endpoints) so the "
                   "baseline stays auditable", file=sys.stderr)
             return 2
-        schema = custom_openapi(app)
+        # Issue #4362（基线重定基自锁修复）：update-baseline 是「有意变更后重新定基」的
+        # 唯一通道，此处不得再做 baseline 校验（否则新增端点 → gate 拒 → 永远定不了基，
+        # 门禁自锁；删侧观察期门禁在下方 check_deprecation_gate 仍然全量执行，纪律不失）。
+        schema = custom_openapi(app, check_baseline=False)
         # Issue #2837：写基线前先过删侧观察期门禁——与 scripts/check-openapi-
         # endpoints.py --update-baseline 走同一个 check_deprecation_gate，
         # --reason 自由文本说明不得成为绕过观察期的第二条放行口

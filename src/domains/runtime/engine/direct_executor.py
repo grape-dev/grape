@@ -517,6 +517,14 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _ext = evt.get("_env_extra") or {}
     if isinstance(_ext, dict):
         env_extra.update(_ext)
+    # Issue #4429：a2a payload 的 workspace_strict 透传（请求 > 进程 env > 默认 1）。
+    try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload
+        _ws_strict = workspace_strict_from_payload(evt)
+        if _ws_strict is not None:
+            env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
+    except Exception as _ws_e:
+        log.debug(f"Exec agent: workspace_strict resolve failed: {_ws_e}")
     _inject_issue_pr_env(env_extra, evt, repo_key)
 
     # git worktree（coding/qa/sre，direct 模式；见 multi-issue-isolation-design.md §3.4.1）
@@ -548,7 +556,11 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 strict_override=env_extra.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_gnum}" if _is_inspector else "",
                 delivery_info=_delivery_info if _is_inspector else None,
-                pr_number=_pr_num)
+                pr_number=_pr_num,
+                delivery_sha=(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+                if _is_inspector else "",
+                delivery_ref=(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
+                if _is_inspector else "")
             if _is_inspector and _wt:
                 # Issue #1954 / #4423：direct 与 worker 共用 repogit 交付段的唯一装配实现
                 # （GRAPE_CASE_DIR / 交付 ref / 交付 sha / 产出方工作区 四键同源同口径）。
@@ -651,7 +663,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     if _is_inspector and _wt:
         try:
             from src.domains.runtime.engine.worktree_guard import check_delivery_alignment
-            _guard_sha = ((_delivery_info.get("sha") or "").strip()
+            # #4842：只对「已对齐」的 sha 做严格门禁；只读降级时 delivery_info 仍带
+            # 期望 sha 但 aligned=False，不能拿它把降级任务误判为 baseline_mismatch。
+            _guard_sha = (((_delivery_info.get("sha") or "").strip()
+                           if _delivery_info.get("aligned") else "")
                           or (env_extra.get("GRAPE_DELIVERY_SHA") or "").strip())
             _align = check_delivery_alignment(_wt, _guard_sha, token=repo_gitcode_token)
             if not _align.get("ok", True):

@@ -226,6 +226,17 @@ _CRED_COLS = ("id", "name", "device_name", "scope", "owner_id", "owner_name",
               "cred_type", "platform")
 
 
+def credential_ids_any() -> list[tuple]:
+    """凭据 `(id, status)` 窄列读取（任意拓扑）。
+
+    告警收敛等场景只需判"这个设备还存在吗"，不必拉 `list_credential_rows()` 的 14 列
+    （含 `spec` 密文）。列序固定 `(id, status)`。
+    """
+    with _any_cursor() as c:
+        c.execute("SELECT id, status FROM runtime_credentials")
+        return [tuple(r) for r in c.fetchall()]
+
+
 def list_credential_rows() -> list[tuple]:
     """runtime_credentials 全量行（列序与 mgmt._build_cred_map 原查询一致）。
 
@@ -3000,6 +3011,7 @@ _ANY_QUERIES: dict[str, str] = {
     "skill_meta_row": (
         "SELECT skill_name, scope, owner_id, agent_type, category_id, "
         "cat_l1_id, cat_l2_id, tags FROM skill WHERE id=? AND is_active=1"),
+    "skill_created_by": "SELECT created_by FROM skill WHERE id=? AND is_active=1",
     "skill_name_path": "SELECT skill_name, skill_path FROM skill WHERE id=? AND is_active=1",
     "skill_repo_full_row": (
         "SELECT id, skill_name, agent_type, description, scope, owner_id, file_path, category_id "
@@ -4095,11 +4107,25 @@ _PIPELINE_STATUS_QUERIES: dict[str, str] = {
     "pipeline_issue_state_stage": (
         "SELECT stage FROM issue_state WHERE repo_key IN ({repo_ph}) AND issue_id=?"),
     "pipeline_segment_task_rows": (
-        "SELECT id, event_seq, status, result_text, created_at FROM agent_tasks "
+        "SELECT id, event_seq, status, result_text, exit_code, errors, created_at "
+        "FROM agent_tasks "
         "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL "
         "ORDER BY created_at ASC, id ASC"),
     "pipeline_segment_task_rows_by_seq": (
-        "SELECT id, event_seq, status, result_text, created_at FROM agent_tasks "
+        "SELECT id, event_seq, status, result_text, exit_code, errors, created_at "
+        "FROM agent_tasks "
+        "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL AND event_seq IN ({seq_ph}) "
+        "ORDER BY created_at ASC, id ASC"),
+    # Issue #4412：流水线视图可观测性（阻塞原因/阶段链/最后有效进展/心跳）。
+    # created_at 仍只用于本域排序，返回列供 api/pipeline_status 组装 observability。
+    "pipeline_latest_task_progress": (
+        "SELECT id, event_seq, status, errors, started_at, completed_at, runtime_id, "
+        "created_at FROM agent_tasks "
+        "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL "
+        "ORDER BY created_at ASC, id ASC"),
+    "pipeline_latest_task_progress_by_seq": (
+        "SELECT id, event_seq, status, errors, started_at, completed_at, runtime_id, "
+        "created_at FROM agent_tasks "
         "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL AND event_seq IN ({seq_ph}) "
         "ORDER BY created_at ASC, id ASC"),
 }
@@ -4183,12 +4209,16 @@ def issue_state_stage_any(repo_keys, issue_id) -> str:
 
 
 def segment_task_rows_any(repo_keys, seqs=None) -> list[tuple]:
-    """按 repo_key（可限定 event_seq）取 `(id, event_seq, status, result_text)`。
+    """按 repo_key（可限定 event_seq）取
+    `(id, event_seq, status, result_text, exit_code, errors)`。
 
     顺序 = 原语句 `ORDER BY created_at ASC, id ASC`：分块后按同一键重排（单块时即语句
     自身的顺序），保证调用方「同一 seq 保留最后创建的一条」的覆盖语义跨块一致。
     `seqs` 的过滤口径与原实现逐字一致：给空值/全空列表 → 不加该谓词（照旧整仓取）。
     `created_at` 只用于排序，不进入返回列。
+
+    Issue #4902：额外返回 `exit_code`/`errors`，供读取侧 `build_task_ref`/
+    `build_result_ref` 推导终态语义（completed + 非零退出不得再计为成功）。
     """
     keys = list(repo_keys or [])
     if not keys:
@@ -4196,8 +4226,67 @@ def segment_task_rows_any(repo_keys, seqs=None) -> list[tuple]:
     want = [s for s in (seqs or []) if s]
     name = "pipeline_segment_task_rows_by_seq" if want else "pipeline_segment_task_rows"
     rows = _pipeline_status_rows(name, keys, (), want or None)
-    rows.sort(key=lambda r: (_created_at_asc_key(r[4]), _id_asc_key(r[0])))
-    return [(r[0], r[1], r[2], r[3]) for r in rows]
+    rows.sort(key=lambda r: (_created_at_asc_key(r[6]), _id_asc_key(r[0])))
+    return [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in rows]
+
+
+def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
+    """Issue #4412：取 `(id, event_seq, status, errors, started_at, completed_at,
+    runtime_id)`，供流水线/详情视图组装阻塞原因与有效进展。
+
+    排序口径同 ``segment_task_rows_any``（created_at ASC, id ASC），调用方可按
+    event_seq 保留最后一条。空列表 / 无匹配返回 []，查询失败由调用方降级。
+    """
+    keys = list(repo_keys or [])
+    if not keys:
+        return []
+    want = [s for s in (seqs or []) if s]
+    name = "pipeline_latest_task_progress_by_seq" if want \
+        else "pipeline_latest_task_progress"
+    rows = _pipeline_status_rows(name, keys, (), want or None)
+    rows.sort(key=lambda r: (_created_at_asc_key(r[7]), _id_asc_key(r[0])))
+    return [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows]
+
+
+def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
+    """Issue #4412：只读任务消息流（seq 升序；含 content 供错误流兜底观测）。
+
+    API/可观测性读侧的 public 单源——调用方（api/pipeline_status、engine/
+    stall_observe）不得再各自持有 engine 私有查询。task_id 为空 / 查询失败
+    由调用方降级为 []。
+    """
+    if not task_id:
+        return []
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                "SELECT type, tool, input_json, content, created_at, seq FROM task_messages "
+                "WHERE task_id=? ORDER BY seq DESC LIMIT ?", (task_id, int(limit)))
+            rows = c.fetchall() or []
+        except Exception as exc:
+            # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）
+            # 对 [] 只是降级，外层 try 捕获不到静默 return，不能丢可观测性。
+            log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
+            return []
+    out = [{"type": r[0], "tool": r[1], "input_json": r[2], "content": r[3],
+            "created_at": r[4], "seq": r[5]} for r in rows]
+    out.reverse()
+    return out
+
+
+def runtime_snapshot(runtime_id) -> dict:
+    """Issue #4412：只读运行时健康快照（可观测性读侧 public 单源）。
+
+    runtime_id 空 / 不存在 / 查询失败 → {}（调用方按 unknown 降级）。
+    """
+    if not runtime_id:
+        return {}
+    try:
+        return get_runtime(int(runtime_id)) or {}
+    except Exception:
+        return {}
 
 
 def apply_issue_vcs_existence_any(deleted_ids: list, restored_ids: list,
@@ -6276,6 +6365,22 @@ def skill_search(scope=None, user_id="", repo_key="", org_id="", q: str = "",
             return total, [tuple(r) for r in (c.fetchall() or [])]
         c.execute(f"SELECT {_SKILL_LIST_COLS} FROM skill{where_sql} {order_by}", params)
         return 0, [tuple(r) for r in (c.fetchall() or [])]
+
+
+def skill_created_by_map(skill_ids) -> dict[int, str]:
+    """批量取技能上传者 id（Issue #4018：list 读授权标注用，避免逐行 N+1）。
+
+    与具名查询 `skill_created_by` 同口径（is_active=1）；缺失/非法 id 静默略过，
+    调用方按「未命中」处理即可（授权判定回落到其余白名单档）。
+    """
+    ids = [int(i) for i in (skill_ids or [])]
+    if not ids:
+        return {}
+    placeholders = ",".join("?" * len(ids))
+    with _any_cursor() as c:
+        c.execute(f"SELECT id, created_by FROM skill WHERE is_active=1 AND id IN ({placeholders})",
+                  ids)
+        return {int(r[0]): (r[1] or "") for r in (c.fetchall() or [])}
 
 
 def skill_agent_counts(scope=None, user_id="", repo_key="", org_id="") -> list[tuple]:
@@ -8934,3 +9039,79 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
     )
 
     return _impl(dispatch, targets, terminal_status)
+
+
+# ── A8 读侧统一口径（架构守护 Medium#4 整改 2026-11-28）─────────────────
+# API 聚合层（pipeline_status）不得再直连 engine 私有模块；终态语义读侧符号
+# 在此透出，engine 内部重构只改本文件的 import 即可保持 API 稳定。
+
+def terminal_fields(*args, **kwargs):
+    """运行时终态三元组（finish_reason/terminal/stalled）读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import terminal_fields as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def terminal_text_of(value) -> str:
+    """finish_reason 文案（text_of）读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import text_of as _impl
+
+    return _impl(value)
+
+
+def completion_mismatch(*args, **kwargs):
+    """completed 截断/超时失配判定读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import (
+        completion_mismatch as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def blocked_error_codes() -> frozenset:
+    """阻塞类错误码集合（BLOCKED_ERROR_CODES）读侧透出。"""
+    from src.domains.runtime.engine.stall_observe import (
+        BLOCKED_ERROR_CODES as _impl,
+    )
+
+    return _impl
+
+
+# A8 读侧透出（续）：stall 观测判定四件套（pipeline_status 展示用）。
+
+def stall_compute_progress_snapshot(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        compute_progress_snapshot as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_evaluate(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import evaluate_stall as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def stall_effective_threshold(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        effective_threshold as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_threshold_sec(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        stall_threshold_sec as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_observe_enabled() -> bool:
+    from src.domains.runtime.engine.stall_observe import (
+        stall_observe_enabled as _impl,
+    )
+
+    return _impl()

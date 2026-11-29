@@ -572,7 +572,8 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             "webhook_state": (user_db.webhook_state_for_row(
                 managed.get(repo_key) or 0,
                 managed_webhook_url.get(repo_key, "") or "",
-                _wh_authority) if in_managed else ""),
+                _wh_authority,
+                provider=user_db.webhook_authority_provider(repo_key)) if in_managed else ""),
             "created_at": r.get("created_at", "") or "",
             "org_id": (managed_org.get(repo_key, "") if in_managed else ""),
             "org_name": (managed_org_name.get(repo_key, "") if in_managed else ""),
@@ -1928,6 +1929,15 @@ def _host_error_text(code: str) -> str:
     return _HOST_ERROR_TEXT.get(code or "", _HOST_ERROR_TEXT["host_failed"])
 
 
+def _host_fail_step(detail, default: str = "precheck_permission") -> str:
+    """托管失败的阶段名：优先沿用 detail.step（如 owner_token / token_missing）。
+
+    HTTP 类失败若一律标 precheck_permission，真实卡点（缺令牌、hook 建不起来）就被
+    掩盖成「预检没过」，前端修复入口按 stage 给出的指引也会跑偏。
+    """
+    return str(detail.get("step")) if isinstance(detail, dict) and detail.get("step") else default
+
+
 # Issue #3354: 建仓后自动托管重试退避（秒）——刚建仓 VCS 侧未就绪时消化时序竞态
 _HOST_AFTER_CREATE_RETRY_DELAYS = (5, 15, 45)
 # 仅「仓库不存在或无权访问」属刚建仓时序性错误；权限/限流/参数类快速失败
@@ -2434,7 +2444,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             return _finalize_host_write(
                 repo_key, {"message": "仓库托管成功", "webhook_id": hook_id, **_bot_result})
         except HTTPException as _he:
-            _gh_mark("partial", "precheck_permission", _host_error_text(_host_http_error_code(getattr(_he, "detail", None))))
+            # 失败阶段沿用 detail.step（如 owner_token / token_missing），避免所有 HTTP 类
+            # 失败都被误标成 precheck_permission，掩盖真实卡点（前端「修复」入口据 stage 引导）。
+            _he_detail = getattr(_he, "detail", None)
+            _gh_mark("partial", _host_fail_step(_he_detail), _host_error_text(_host_http_error_code(_he_detail)))
             raise
         except Exception as e:
             # Issue #455: 502 带上下文（stage/上游状态/retryable），原文仅落日志防泄露
@@ -2486,7 +2499,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _v5_host_precheck(provider, owner, repo_name, _owner_token, user, _fail_record)
     except HTTPException as _he:
         if _dialect == "gitlab_v4":
-            _fail_record("precheck_permission", _host_http_error_code(getattr(_he, "detail", None)), "partial")
+            # 同 GitHub 分支：预检/建 hook 的真实卡点阶段优先，不一律记成 precheck_permission
+            _he_detail = getattr(_he, "detail", None)
+            _fail_record(_host_fail_step(_he_detail), _host_http_error_code(_he_detail), "partial")
         raise
 
     try:
@@ -2952,7 +2967,8 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     _wh_authority = user_db.get_webhook_url()
     _wh_states = {
         r["repo_key"]: user_db.webhook_state_for_row(
-            r.get("webhook_id") or 0, r.get("webhook_url") or "", _wh_authority)
+            r.get("webhook_id") or 0, r.get("webhook_url") or "", _wh_authority,
+            provider=user_db.webhook_authority_provider(r.get("repo_key") or ""))
         for r in repos
     }
     _favorites = user_db.get_user_repo_favorites(user["id"])
@@ -3164,9 +3180,18 @@ def delete_repo_connection(provider: str, user: dict = Depends(require_no_sessio
 
 @router.get("/bot-token/{owner}/{repo_name}", operation_id="repos_bot_token_get", summary="Get repository bot token", description="Returns whether the repository has a bound DevOps bot token.")
 def get_repo_bot_token(owner: str, repo_name: str, user: dict = Depends(require_no_session_token)):
-    """获取仓库绑定的 DevOps Bot Token 是否存在（P9：卡派生两路径，与 /repos/managed 同一判定口径）"""
+    """获取仓库绑定的 DevOps Bot Token 是否存在（P9：卡派生两路径，与 /repos/managed 同一判定口径）。
+
+    Issue #3589：增量返回 ``bot_token_status``（ok / invalid / unknown），
+    ``has_bot_token`` 保持原语义不变。
+    """
     repo_key = resolve_managed_repo_key(owner, repo_name)
-    return {"has_bot_token": repo_has_bot_credential(repo_key)}
+    _has = bool(repo_has_bot_credential(repo_key))
+    from src.domains.mgmt import repo_bot_status as _rbs
+    return {
+        "has_bot_token": _has,
+        "bot_token_status": _rbs.public_status(repo_key, _has),
+    }
 
 
 def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置") -> None:
@@ -4114,6 +4139,74 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     return {"message": "智能推荐规则已保存"}
 
 
+class SetDefaultSceneBody(BaseModel):
+    """scene_id 为空串 = 清空默认场景（回到智能推荐）。"""
+    scene_id: str = ""
+
+
+@router.put("/{owner}/{repo}/default-scene", operation_id="repos_default_scene_set",
+            summary="Set repo default scene",
+            description=("Binds the repository default pipeline scene (managed_repos.dev_scene): new issues "
+                         "without an explicit scene_id use it. scene_id must be a scene under this repo "
+                         "(market apply creates one) or '' to clear. Read back after write; returns dev_scene."))
+def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
+                      user: dict = Depends(require_no_session_token)):
+    """把仓库默认场景（managed_repos.dev_scene）设为指定场景副本（grape-kit 测试报告 P3/P5）。
+
+    此前没有任何通用端点能改 dev_scene：模板建仓/组织供给/悬空清理会写它，
+    但「应用市场场景」（只创建副本）和「scenes/apply」（只写节点技能+引擎绑定）
+    都不写。结果 WebUI 与各宿主工具都只能靠猜——应用了场景，新单却仍走旧场景。
+    语义定死三条：
+    1. 只接受本仓库内已存在的场景副本（scene_exists_in_repo），否则 404 并列可用 id；
+       空串 = 清空（回落智能推荐），与 set_repo_scene 的幂等语义一致。
+    2. 写后回读校验，返回真实 dev_scene（不信接口回执）。
+    3. 只影响「新建 issue 的默认场景」，不改已存在 issue 的 scene_id 快照。
+    """
+    from src.domains.mgmt.user.db import set_repo_scene, get_repo_scene
+    from src.api.pipeline_config import scene_exists_in_repo, get_scenes
+    # QA round-7 F1（A9）：仓库级写端点必须做仓库访问鉴权（水平越权防护）——
+    # 任意已登录用户不得改他人托管仓的默认场景。复用 deps.check_repo_access。
+    from src.api.deps import check_repo_access
+    from src.kernel.repo_key import to_repo_key as _rk_for_access
+    check_repo_access(user, _rk_for_access(f"{owner}/{repo}"))
+
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo)
+    sid = (body.scene_id or "").strip()
+    if sid and not scene_exists_in_repo(sid, repo_key):
+        try:
+            _valid = [s.get("id", "") for s in get_scenes(repo_key=repo_key)]
+        except Exception:
+            _valid = []
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": (f"场景 '{sid}' 不在仓库 {owner}/{repo} 下。先应用市场场景（会创建仓库副本），"
+                        f"再把它设为默认；数字 market id 不能直接当 scene_id 用。"),
+            "scene_ids": _valid,
+        })
+
+    set_repo_scene(repo_key, sid)
+    readback = get_repo_scene(repo_key) or ""
+    if readback != sid:
+        raise HTTPException(status_code=500, detail={
+            "code": 500,
+            "message": f"默认场景写入未生效（期望 '{sid}'，回读 '{readback}'）——请查 managed_repos 行是否存在",
+            "repo_key": repo_key, "dev_scene": readback,
+        })
+    log_audit(
+        "repo_default_scene_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "scene_id": sid, "dev_scene": readback},
+    )
+    return {
+        "message": (f"仓库默认场景已设为 '{readback}'" if readback
+                    else "仓库默认场景已清空（新建 issue 回落智能推荐）"),
+        "repo_key": repo_key,
+        "dev_scene": readback,
+        "scope_note": "只影响后续新建且未显式选场景的 issue；已存在的 issue 保留其 scene_id 快照",
+    }
+
+
 # ===================== git 传输支撑（方案③，grape 平台私有能力）=====================
 # git-credential / workspace 是 grape 自身能力（非 gitcode/github/gitlab 平台原生），
 # 故置于 /api/repos（grape 平台业务）而非 /api/git-repo（平台透传）。
@@ -4241,7 +4334,8 @@ def _ensure_takeover_repo_scope(user: dict, repo_key: str) -> None:
             "code": 503, "message": f"接管会话校验失败：{e}"})
 
 
-def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "gitcode") -> str:
+def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "gitcode",
+                         with_source: bool = False):
     """平台 token 解析（repo 域会话凭据 tk_/tko_；用户 API Key / Web JWT 不适用）。
 
     身份判定由能力位 `repo_session` 驱动（`src/api/auth_caps.CAPABILITIES`）：
@@ -4429,15 +4523,19 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             "message": f"{_provider_display(provider)} 该仓库 bot 凭据不可用（{_why}），请轮换",
         })
 
+    _tok_from = ""
     if user.get("agent_type") == "chat":
         tok, stage, exc = _user(chat_first=True)
+        _tok_from = "user"
         if not tok:
             alt, alt_stage, alt_exc = _bot()
             tok = alt
+            _tok_from = "bot" if alt else _tok_from
             if not tok and not stage:
                 stage, exc = alt_stage, alt_exc
     else:
         tok, stage, exc = _bot()
+        _tok_from = "bot" if tok else ""
         if not tok and stage and exc is None:
             # 选择器判定「显式 rc 行存在但不可用」→ 显式失败，不降级到用户身份
             # （机器身份与用户身份混一根链，审计与提交署名都会失真）。
@@ -4445,6 +4543,7 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
         if not tok:
             alt, alt_stage, alt_exc = _user()
             tok = alt
+            _tok_from = "user" if alt else _tok_from
             if not tok and not stage:
                 stage, exc = alt_stage, alt_exc
     if not tok and stage and exc is None:
@@ -4461,6 +4560,11 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             "token_stage": stage or "",
             "duration_ms": round((time.monotonic() - _start) * 1000),
         })
+        if with_source:
+            # Issue #3589：source 标识本次实际所用档位——bot 链（repo bot）或 user 链
+            #（owner_user/session_user），供 git-credential 只对 bot 档套用失效记忆。
+            _src = _tok_from or "user"
+            return tok, _src
         return tok
     # 不再用 502 表达配置问题（2026-11-21）：全空且无异常 = 该仓没配任何凭据，
     # 这是可判定、可自助修复的状态；只有 stage/exc 记录了具体异常才是上游故障。
@@ -4498,7 +4602,31 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     安全取舍：未预期异常同样只记录异常类名（不打 traceback），避免异常原文中的
     token/凭据 URL 落日志；现场由 request_id 关联全局 handler 的 500 记录。
     """
-    token = _repo_platform_token(owner, repo, user, p)
+    from src.domains.mgmt import repo_bot_status as _rbs
+    # Issue #3589：失效记忆命中时直接拒绝——不返回死凭据，也避免 TokenResolver 误报 502
+    from src.domains.mgmt.user.db import repo_has_bot_credential
+    from src.kernel.repo_key import to_repo_key as _rk_ctor
+    _rk_c = _rk_ctor(f"{p}:{_strip_provider_prefix(owner)}/{repo}")
+    _has_bot = bool(repo_has_bot_credential(_rk_c))
+    if user.get("agent_type") != "chat" and _has_bot and _rbs.is_invalid(_rk_c):
+        log.warning("git_credential_bot_token_invalid", extra={
+            "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+        raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
+            "仓库 Bot Token 已失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
+            provider=p, has_bot_token=_has_bot))
+    token, _tok_source = _repo_platform_token(owner, repo, user, p, with_source=True)
+    # Issue #3589：只有实际使用仓库 bot token 时才套用失效记忆/主动探测；
+    # chat agent 使用用户 token 时仅回填仓库 bot 状态（不影响本次换券）。
+    if _tok_source == "bot":
+        _bt_status = _rbs.probe_bot_token(p, token, _rk_c)
+        if _bt_status == _rbs.STATUS_INVALID:
+            log.warning("git_credential_bot_token_invalid", extra={
+                "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+            raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
+                "仓库 Bot Token 在线验证失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
+                provider=p, has_bot_token=_has_bot))
+    else:
+        _bt_status = _rbs.public_status(_rk_c, _has_bot)
     _o = _strip_provider_prefix(owner)
     # 用户名按平台卡 clone_auth 派生、地址同源——过去 username 恒 "x-access-token"，
     # 与 gitee 卡的 clone_auth=basic_password（真实账号 + 令牌当密码）不符，clone 必被拒。
@@ -4536,6 +4664,9 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
         "password": token,
         "clone_url": _cp["clone_url"],
         "expires_in": _CREDENTIAL_TTL,
+        "has_bot_token": _has_bot,
+        # Issue #3589：bot 凭据健康状态（ok / invalid / unknown）——死 token 不再静默 200
+        "bot_token_status": _bt_status,
     }
 
 

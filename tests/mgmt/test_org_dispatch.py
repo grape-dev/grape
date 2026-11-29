@@ -937,6 +937,92 @@ def test_sweep_marks_target_failed_on_failed_task(client):
     assert "task_terminal" in (error or "")
 
 
+def test_sweep_marks_task_terminal_target_failed_on_blocked_task(client):
+    """Issue #4412：done_when=task_terminal 的 blocked 子任务须终态化，不能等 2h 超时。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    resp = _create(api, org_id, [TARGET_A], done_when="task_terminal")
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    dispatch_id = body["dispatch_id"]
+    child = body["targets"][0]["child_issue_number"]
+    assert child > 0
+
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE issue SET status='processing', stage='coding' "
+            "WHERE repo_key=? AND issue_number=?",
+            (TARGET_A, child),
+        )
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, "
+            "issue_id, repo_key, agent_type, status, attempts) "
+            "VALUES (?,?,?,?,?,?,?,?,0)",
+            ("t_test_blocked_task_terminal", "sess", 1, "p", f"#{child}", TARGET_A,
+             "coding", "blocked"),
+        )
+        db.commit()
+
+    from src.domains.mgmt.org_dispatch import _refresh_targets_from_issues
+
+    _refresh_targets_from_issues(dispatch_id)
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT status, error FROM grape_t_org_dispatch_target "
+            "WHERE dispatch_id=? AND repo_key=?",
+            (dispatch_id, TARGET_A),
+        )
+        status, error = c.fetchone()
+    assert status == "failed", (status, error)
+    assert "blocked" in (error or "")
+
+
+def test_sweep_marks_target_failed_on_blocked_task(client):
+    """Issue #4412：issue_done 目标的最新任务 blocked 时同样收口失败，不等 2h 超时。"""
+    api, _state, _calls, _triggers = client
+    org_id = _seed_org()
+    _seed_standard(org_id)
+    resp = _create(api, org_id, [TARGET_A])
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    dispatch_id = body["dispatch_id"]
+    child = body["targets"][0]["child_issue_number"]
+    assert child > 0
+
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE issue SET status='processing', stage='coding' "
+            "WHERE repo_key=? AND issue_number=?",
+            (TARGET_A, child),
+        )
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, "
+            "issue_id, repo_key, agent_type, status, attempts) "
+            "VALUES (?,?,?,?,?,?,?,?,0)",
+            ("t_test_blocked_task_issue_done", "sess", 1, "p", f"#{child}", TARGET_A,
+             "coding", "blocked"),
+        )
+        db.commit()
+
+    from src.domains.mgmt.org_dispatch import _refresh_targets_from_issues
+
+    _refresh_targets_from_issues(dispatch_id)
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT status, error FROM grape_t_org_dispatch_target "
+            "WHERE dispatch_id=? AND repo_key=?",
+            (dispatch_id, TARGET_A),
+        )
+        status, error = c.fetchone()
+    assert status == "failed", (status, error)
+    assert "blocked" in (error or "")
+
+
 def test_create_dispatch_accepts_non_numeric_issue_ident(client):
     """Gitee IK* 等非数字 issue ident 可正常下派（D105）。"""
     api, _state, _calls, _triggers = client

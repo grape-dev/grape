@@ -34,6 +34,9 @@ from src.domains.runtime.engine import service
 # 本模块不再维护第二份字面量：两份不同步会让新角色被静默过滤/误折叠。
 from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES as AGENT_TAGS, _PRIO_GLOBAL
 from src.domains.runtime.engine.role_caps import _DEFAULT_MAX_CONCURRENT
+# Issue #4422（A 档止血）：worker 端点按 task_id 取数的对象级归属校验
+# （凭据 ↔ 任务 runtime/owner 双锚，fail-closed；详见 task_access.py 模块注释）。
+from src.domains.runtime.task_access import ensure_task_access
 from src.domains.runtime.engine.health import apply_runtime_state, parse_dt  # Issue #1496 unified writer
 
 # Issue #1982 复审：spawn_failed 独立计数兜底阈值——连续 N 次 spawn_failed（资源类
@@ -2134,7 +2137,13 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     不能调 get_llm_credentials）——按 engine_type 两级查询: 引擎专属 → 通用兜底；
     按 Provider 凭据 scope 路由来源（global/repo → 仓库 LLM 凭据，user → 用户 LLM 凭据）。
     取不到返回 llm_cred_missing 让 worker 不建箱、任务 fail 带指引（spec A）。
+
+    [Issue #4422 A 档止血] env 组装前强制归属校验（ensure_task_access）：
+    跨账号/跨 runtime 读取 → 404（与任务不存在同形），拒绝路径不查询/组装
+    任何 env，密钥不进进程内存。
     """
+    # Issue #4422：fail-closed 对象级授权——先于任何 env 组装/密钥读取。
+    ensure_task_access(task_id, credential_id)
     import json as _json
     from src.kernel.session_manager import db, db_lock
     from src.domains.runtime.engine.service import _collect_server_env
@@ -2143,7 +2152,8 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
         c.execute("SELECT user_id, account, repo_key FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
     if not row:
-        return {"env": {}}
+        # ensure_task_access 已对任务不存在抛 404；此处仅覆盖校验后瞬态删除的竞态
+        raise HTTPException(status_code=404, detail="not found")
     user_id, account, task_repo_key = row[0] or 0, row[1] or "", row[2] or ""
     env = _collect_server_env(user_id, account)
     # [rebase 并入 2026-11-12] 基线 #1858/#990/#1745 三段（我方 SELECT 带 repo_key，
@@ -2690,7 +2700,13 @@ def _validate_task_engine_uid(task_id: str, engine_uid: str) -> None:
 @router.post("/tasks/{task_id}/complete-v2")
 def runtime_task_complete_v2(task_id: str, body: CompleteBodyV2,
                              credential_id: int = Depends(_require_credential)):
-    """Issue #1011 v2 完成（幂等）：按 uid 校验任务归属后委托 v1 逻辑。"""
+    """Issue #1011 v2 完成（幂等）：按 uid 校验任务归属后委托 v1 逻辑。
+
+    [PR #2326 审查修复 · Spec-1] 先 ensure_task_access 再 _validate_task_engine_uid：
+    uid 校验的 403 TASK_ENGINE_UID_MISMATCH 会泄露任务存在性与真实 engine_uid，
+    归属校验（404 与任务不存在同形）必须先行，消除同形性破口。
+    """
+    ensure_task_access(task_id, credential_id)
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = CompleteBody(result_text=body.result_text, exit_code=body.exit_code,
                            session_id=body.session_id, work_dir=body.work_dir,
@@ -2701,7 +2717,12 @@ def runtime_task_complete_v2(task_id: str, body: CompleteBodyV2,
 @router.post("/tasks/{task_id}/fail-v2")
 def runtime_task_fail_v2(task_id: str, body: FailBodyV2,
                          credential_id: int = Depends(_require_credential)):
-    """Issue #1011 v2 失败：按 uid 校验任务归属后委托 v1 逻辑。"""
+    """Issue #1011 v2 失败：按 uid 校验任务归属后委托 v1 逻辑。
+
+    [PR #2326 审查修复 · Spec-1] 先 ensure_task_access 再 _validate_task_engine_uid
+    （同 complete-v2：404 同形先行，403 uid 泄露面后置）。
+    """
+    ensure_task_access(task_id, credential_id)
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = FailBody(error=body.error, failure_reason=body.failure_reason,
                        exit_code=body.exit_code, run_token=body.run_token)
@@ -2711,7 +2732,12 @@ def runtime_task_fail_v2(task_id: str, body: FailBodyV2,
 @router.post("/tasks/{task_id}/progress-v2")
 def runtime_task_progress_v2(task_id: str, body: ProgressBodyV2,
                              credential_id: int = Depends(_require_credential)):
-    """Issue #1011 v2 进度：按 uid 校验任务归属后委托 v1 逻辑。"""
+    """Issue #1011 v2 进度：按 uid 校验任务归属后委托 v1 逻辑。
+
+    [PR #2326 审查修复 · Spec-1] 先 ensure_task_access 再 _validate_task_engine_uid
+    （同 complete-v2：404 同形先行，403 uid 泄露面后置）。
+    """
+    ensure_task_access(task_id, credential_id)
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = ProgressBody(summary=body.summary, step=body.step, total=body.total)
     return runtime_task_progress(task_id, v1_body, credential_id)
@@ -2723,7 +2749,10 @@ def runtime_task_skill_zip(task_id: str, credential_id: int = Depends(_require_c
 
     服务端现查 file_path → get_skill_zip_bytes（自动走 zip_cache：
     命中零 OBS / miss 拉 OBS 更新缓存）→ base64 返回。
+
+    [Issue #4422] 同口径归属校验：skill 包按 task_id 下发，跨归属请求 404。
     """
+    ensure_task_access(task_id, credential_id)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
@@ -2749,21 +2778,44 @@ def runtime_task_skill_zip(task_id: str, credential_id: int = Depends(_require_c
 
 @router.post("/tasks/{task_id}/start")
 def runtime_task_start(task_id: str, credential_id: int = Depends(_require_credential)):
+    ensure_task_access(task_id, credential_id)
     t = service.get_task(task_id)
     if not t:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
+    # [ghost-running] Receipt state-machine guard:
+    # 1) a terminal task must never be flipped back to running by a late receipt;
+    # 2) the task must still be bound to an engine owned by this credential
+    #    (a requeued task has runtime_id=0, so a stale receipt is rejected instead
+    #    of leaving a running row with no engine and no started_at);
+    # 3) running with started_at set -> idempotent return for worker retries.
+    _st = str(t.get("status") or "").strip().lower()
+    if _st in ("completed", "failed", "cancelled", "timeout_failed"):
+        raise HTTPException(status_code=409,
+                            detail={"code": 409, "message": f"task already {_st}"})
+    _owned, _why = service.task_owned_by_credential(task_id, credential_id)
+    if not _owned:
+        log.warning(f"task_start rejected: task={task_id} status={_st} "
+                    f"credential_id={credential_id} reason={_why}")
+        raise HTTPException(status_code=409,
+                            detail={"code": 409,
+                                    "message": f"task not claimable by this engine ({_why})"})
+    if _st == "running" and str(t.get("started_at") or "").strip():
+        return {"status": "running"}
     service.update_task_status(task_id, "running")
     return {"status": "running"}
 
 
 @router.post("/tasks/{task_id}/progress")
 def runtime_task_progress(task_id: str, body: ProgressBody, credential_id: int = Depends(_require_credential)):
+    ensure_task_access(task_id, credential_id)
     service.enqueue_async_report("progress", task_id, {"msg": body.summary, "step": body.step, "total": body.total})
     return {"status": "ok"}
 
 
 @router.post("/tasks/{task_id}/messages")
 def runtime_task_messages(task_id: str, body: MessagesBody, credential_id: int = Depends(_require_credential)):
+    # [Issue #4422] 同口径归属校验：按 task_id 写任务消息同样要求凭据归属。
+    ensure_task_access(task_id, credential_id)
     # task 已终态（failed/cancelled/completed）时拒绝消息，返回 410 Gone。
     # worker 端 _execute_task 检测到 410 后中断执行（用户终止后残留进程不再继续产出）。
     task = service.get_task(task_id)
@@ -2771,12 +2823,21 @@ def runtime_task_messages(task_id: str, body: MessagesBody, credential_id: int =
         raise HTTPException(status_code=410, detail={"code": 410, "message": f"task already {task.get('status')}"})
     # 自动修复：worker 上报了消息说明已在执行，但 task_start 可能调用失败
     # 导致 status 仍为 queued/dispatched → 自动更新为 running
+    # [ghost-running] 同一处必须带归属校验：重派已复位 runtime_id=0 的任务，
+    # 迟到的 messages 回执不得把 queued 刷成 running（会留下无引擎/无 started_at
+    # 的幽灵行）；拒绝时只记一条 WARNING，消息照常落库。
     if task and task.get("status") in ("queued", "dispatched"):
-        try:
-            service.update_task_status(task_id, "running")
-            log.info(f"auto-fix: task {task_id} status {task.get('status')} -> running (messages reported)")
-        except Exception as e:
-            log.warning(f"auto-fix: failed to update task {task_id} to running: {e}")
+        _msg_owned, _msg_why = service.task_owned_by_credential(task_id, credential_id)
+        if _msg_owned:
+            try:
+                service.update_task_status(task_id, "running")
+                log.info(f"auto-fix: task {task_id} status {task.get('status')} -> running (messages reported)")
+            except Exception as e:
+                log.warning(f"auto-fix: failed to update task {task_id} to running: {e}")
+        else:
+            log.warning(f"auto-fix skipped: task={task_id} status={task.get('status')} "
+                        f"credential_id={credential_id} reason={_msg_why} "
+                        f"(stale worker receipt on reassigned task)")
     # Issue #975（QA 复审 Spec #1）：批次回执带 seq 范围——只对 dict 消息预留/计数
     # （service.report_messages 跳过非 dict，不消耗 seq，计入即假回执）；同步兜底路径
     # 直接采用实际落库回执，异步路径返回预约范围（实际范围以服务端落库日志为准）
@@ -2799,7 +2860,10 @@ def runtime_task_usage(task_id: str, body: UsageBody, credential_id: int = Depen
     一旦真有引擎上报用量就会冲掉指针、破坏多轮续接与 B2 引擎守卫。
     现改为追加落 obs_llm_usage,按 (task_id, seq) 幂等去重,不碰 usage_json。
     见 docs/weekly-07/observability-llm-usage-design.md §3.2/§4.2。
+
+    [Issue #4422] 同口径归属校验：用量台账按 task_id 追加，跨归属上报 404。
     """
+    ensure_task_access(task_id, credential_id)
     usage = {
         "provider": body.provider, "model": body.model,
         "input": body.input, "output": body.output,
@@ -2829,7 +2893,11 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
     C（stream-end-finalize-single-signal-design.md）：worker 进程结束 = 流结束，单信号终态。
     落 stream_ended（仪器）+ finalize_by_stream_end（优先已显式 self_report 的结构化结论）；
     不再区分自报/普通技能、不再等双信号。
+
+    [Issue #4422] 同口径归属校验：任务终态写入按 task_id，跨归属 complete 404
+    （防跨 runtime/跨账号恶意终态污染；正常 stale 上报由 run_token 409 守卫兜底）。
     """
+    ensure_task_access(task_id, credential_id)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
@@ -2850,6 +2918,8 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
 
 @router.post("/tasks/{task_id}/fail")
 def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends(_require_credential)):
+    # [Issue #4422] 同口径归属校验：任务终态写入按 task_id，跨归属 fail 404。
+    ensure_task_access(task_id, credential_id)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
@@ -2859,6 +2929,21 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
         if _guard == "stale":
             raise HTTPException(status_code=409, detail={"code": 409,
                                                          "message": "stale report (run_token mismatch), task likely requeued or rerun"})
+    else:
+        # [ghost-running] 不带 run_token 的回执（旧 worker）也可以把「另一台引擎正在执行」
+        # 的任务判死：worker 把 task_start 的 409 当网络失败，3 次重试后调 fail 且不带
+        # run_token，空 token 又跳过上面的 stale 校验 → 迟到回执方打穿新执行。
+        # 这里补一道归属门：仅当任务仍归属调用方凭据下的引擎才接受「空 token 的 fail」。
+        # 旧 worker 收到 409 只会重试几次后放弃，任务行不受影响（对比：误判死不可逆）。
+        if str(task.get("status") or "").strip().lower() == "running":
+            _fail_owned, _fail_why = service.task_owned_by_credential(task_id, credential_id)
+            if not _fail_owned:
+                log.warning(f"fail rejected: task={task_id} running on another engine "
+                            f"credential_id={credential_id} reason={_fail_why}")
+                raise HTTPException(status_code=409,
+                                    detail={"code": "task_superseded",
+                                            "message": f"fail rejected for a task running on "
+                                                       f"another engine ({_fail_why})"})
     # 透传 worker 上报的真实 exit_code（旧硬编码 1 → 死 session 检测的"连续3次负数"
     # 永不触发，坏指针清不掉）；旧 worker 不传则默认 -1，与 fail_task 签名一致。
     service.fail_task(task_id, body.error or body.failure_reason or "unknown error", exit_code=body.exit_code)
@@ -2868,6 +2953,8 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
 @router.post("/tasks/{task_id}/requeue")
 def runtime_task_requeue(task_id: str, credential_id: int = Depends(_require_credential)):
     """客户端并发冲突跳过时回滚任务为 queued（避免 dispatched 悬空卡死，见 seq#622 教训）。"""
+    # [Issue #4422] 同口径归属校验：requeue 改写任务状态，跨归属请求 404。
+    ensure_task_access(task_id, credential_id)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
@@ -3231,10 +3318,16 @@ def runtime_task_state(task_id: str, credential_id: int = Depends(_require_crede
     hang 住时永远不执行 → sid 永久泄漏 → 同 sid 后续任务全部被假冲突挡住。
     worker 主循环定期调本端点查 active_tasks 里的 task 是否已在服务端终态，
     是则主动清理 active_sessions（seq#1485 根因）。
+
+    [Issue #4422] 同口径归属校验：任务状态按 task_id 读取，跨归属请求 404
+    （对非法调用方与「任务不存在」同形）。任务不存在的 {"status":"not_found"}
+    语义保留——worker 客户端对 404 会走 RuntimeGoneError 重注册链路
+    （"runtime" 在 path 前缀内），看门狗依赖 not_found 值做幽灵清理，不可破坏。
     """
     task = service.get_task(task_id)
     if not task:
         return {"status": "not_found"}
+    ensure_task_access(task_id, credential_id)
     return {"status": task.get("status") or ""}
 
 

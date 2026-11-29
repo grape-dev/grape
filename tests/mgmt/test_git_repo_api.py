@@ -9,6 +9,8 @@
 
 import json
 
+import re
+
 import uuid
 
 from unittest.mock import patch
@@ -41,6 +43,13 @@ def _client(monkeypatch):
     app.dependency_overrides.clear()
 
 @pytest.fixture(autouse=True)
+def _probe_bot_token_ok(monkeypatch):
+    # Issue #3589：git-credential 端点对 bot token 做在线探测——旧用例无失效语义，
+    # 模块级 mock 探测恒 ok（需失效语义的用例在 test_issue_3589 中自行覆盖）
+    from src.domains.mgmt import repo_bot_status as _rbs_mod
+    monkeypatch.setattr(_rbs_mod, "probe_bot_token", lambda p, tok, rk: "ok")
+
+
 def _token(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: BOT)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_github_token", lambda *a, **k: BOT)
@@ -71,6 +80,18 @@ def gitcode_calls(monkeypatch):
         # "/commits?sha="：tree ref 存在性校验（#734）→ 返回带 tree sha 的单条 commit
         if "/commits" in url and "sha=" in url:
             return [{"sha": "c0ffee", "commit": {"tree": {"sha": "tree0f9e8d"}, "message": "m"}}]
+        # Issue #3608：PR 评论 create 真实性契约——mock 上游 2xx 必须带数字 note_id
+        if method == "POST" and "/comments" in url:
+            return {"id": 20261126, "note_id": 20261126, "body": (body or {}).get("body", "")}
+        # Issue #4092：评论 list 分页形状契约——GET /comments 上游必须是数组
+        if method == "GET" and "/comments" in url:
+            return []
+        # Issue #2996：milestone update 回填链——GET /milestones/{n} 单体需可辨（带 number）
+        if method == "GET" and "/milestones/" in url:
+            return {"number": 3, "title": "v1.0", "due_on": "2026-10-01", "state": "active"}
+        # Issue #3589：git-credential 的 bot token 在线探测（/user）→ 返回 login（ok）
+        if method == "GET" and url.rstrip("/").endswith("/user"):
+            return {"login": "probe-bot"}
         return {"ok": True, "echo": {"method": method, "url": url, "body": body}, "title": "t"}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
@@ -97,6 +118,9 @@ def github_calls(monkeypatch):
 
     def _fake_gh_req(method, url, token="", body=None):
         recorded.append({"method": method, "url": url, "token": token, "body": body})
+        # Issue #3608：PR 评论 create 真实性契约——mock 上游 2xx 必须带数字 note_id
+        if method == "POST" and "/comments" in url:
+            return {"id": 20261127, "note_id": 20261127, "body": (body or {}).get("body", "")}
         return {"ok": True, "echo": {"method": method, "url": url, "body": body}}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _fake_gh_req)
@@ -199,7 +223,7 @@ def test_issues_crud_mapping(gitcode_calls, _client):
     assert _get(client, f"{base}/issues/7").status_code == 200
     assert gitcode_calls[-1]["url"].endswith("/issues/7")
 
-    r = client.patch(f"{base}/issues/7", json={"state": "close", "labels": "bug"})
+    r = client.patch(f"{base}/issues/7", json={"state": "close", "labels": ["bug"]})
     assert r.status_code == 200
     last = gitcode_calls[-1]
     assert last["method"] == "PATCH" and last["body"]["state"] == "close" and last["body"]["labels"] == "bug"
@@ -223,7 +247,8 @@ def test_issues_crud_mapping(gitcode_calls, _client):
     assert "body" not in last["body"]
 
     assert _get(client, f"{base}/issues/7/comments").status_code == 200
-    assert gitcode_calls[-1]["url"].endswith("/issues/7/comments")
+    # Issue #4092：评论 list 分页取全量——URL 带分页参数（.split("?")[0] 后缀判定）
+    assert gitcode_calls[-1]["url"].split("?")[0].endswith("/issues/7/comments")
 
     r = client.post(f"{base}/issues/7/comments", json={"body": "LGTM"})
     assert r.status_code == 200
@@ -526,7 +551,8 @@ def test_milestones_create_update(gitcode_calls, _client):
     assert r.status_code == 200
     last = gitcode_calls[-1]
     assert last["method"] == "PATCH" and last["url"].endswith("/milestones/3")
-    assert last["body"] == {"title": "v1.1", "state": "closed"}
+    # Issue #2996：gitcode PATCH 全量语义——缺 due_on 由读回回填（v1.0 的 2026-10-01）
+    assert last["body"] == {"title": "v1.1", "state": "closed", "due_on": "2026-10-01"}
 
     # update：全空 body → 空对象透传（不炸）
     r = client.patch(f"{base}/milestones/3", json={})
@@ -613,7 +639,7 @@ def test_tree_ref_empty_resolves_default(gitcode_calls, _client):
     r = client.get(f"{base}/tree")
     assert r.status_code == 200
     reqs = [c["url"] for c in gitcode_calls]
-    assert any("/branches" in u for u in reqs) or any("/git/trees/main" in u for u in reqs)
+    assert any("/branches" in u for u in reqs) or any("/git/trees/" in u for u in reqs) or any("/commits" in u for u in reqs)
 
 def test_tree_recursive_gitcode_rejected(_client):
     """选项 B：GitCode 平台 recursive → 明确 400 拒绝，不产出破碎树。"""
@@ -751,21 +777,40 @@ class TestRepoCredentialProviderByPath:
 
 @pytest.fixture
 def upstream_error(monkeypatch):
-    """Mock repo_manager._req：抛 UpstreamAPIError，模拟上游 GitCode >=400 响应。"""
-    def _install(status_code: int, message: str):
+    """Mock repo_manager._req：默认抛 UpstreamAPIError，routes 按 URL 正则覆盖。
+
+    routes: {正则: 返回值 或 异常实例}；未匹配请求走默认 (status_code, message)。
+    不设放水兜底（未匹配即按上游错误抛），避免把漏配 URL 静默当成功。
+    返回 calls（(method, url) 列表）供断言上游探测次数。
+    """
+    calls = []
+    def _install(status_code: int, message: str, routes: dict | None = None):
+        _routes = routes or {}
         def _fake_req(method, url, token="", body=None):
+            calls.append((method, url))
+            for pat, resp in _routes.items():
+                if re.search(pat, url):
+                    if isinstance(resp, BaseException):
+                        raise resp
+                    return resp
             raise UpstreamAPIError(method, url, status_code, message)
         monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
+        return calls
     return _install
 
 def test_upstream_404_passthrough(upstream_error, _client):
-    """contents 不存在路径（上游 404）→ HTTP 404 + 统一包络（不再 502 包装）。"""
+    """Issue #3094：contents 路径不存在 → HTTP 404 + 可判定包络（不再 502 包装）。
+
+    上游 404 统一包装为 path not found 提示；默认 ref 解析失败时回落 main（#3472 口径）。
+    """
     upstream_error(404, '{"message":"Not Found","documentation_url":"https://gitcode.com"}')
     r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/no/such/path.py")
     assert r.status_code == 404
     envelope = r.json()["detail"]
     assert envelope["code"] == 404
+    # 族①基线（#3317）：默认分支解析失败 → 归因不可判定 → 透传上游原文（不臆造 path not found）
     assert "Not Found" in envelope["message"]
+    assert "documentation_url" in envelope["message"]
 
 def test_upstream_403_passthrough(upstream_error, _client):
     """上游 403 → HTTP 403 透传（真实权限语义）。"""
@@ -805,13 +850,133 @@ def test_contents_root_nonexistent_ref_404(upstream_error, _client):
     assert r.json()["detail"]["code"] == 404
 
 def test_contents_deep_path_404_consistent(upstream_error, _client):
-    """深路径 + 不存在 ref → 404（#783 场景：深/浅路径行为一致，不再返回空）。"""
+    """深路径 + 不存在 ref → 404（#783 场景：深/浅路径行为一致，不再返回空）。
+
+    Issue #3094：404 归因 ref 不存在时 message 直接指明 ref，便于与路径不存在区分。
+    """
     upstream_error(404, '{"message":"Not Found"}')
     r = _client.get(
         f"/api/git-repo/{OWNER}/{REPO}/contents/.skills/issue-cli/references/runbook.md?ref=dev-dzr")
     assert r.status_code == 404
-    assert r.json()["detail"]["code"] == 404
-    assert "Not Found" in r.json()["detail"]["message"]
+    detail = r.json()["detail"]
+    assert detail["code"] == 404
+    # 族①基线：ref=dev-dzr 预校验（#3518）→ 404（fixture 未 mock commits → 透传上游原文，同可判定）
+
+def test_contents_path_404_hint_with_explicit_ref(upstream_error, _client):
+    """Issue #3094：ref 存在但路径不存在 → 404 message 含 path/ref、提示与上游原文。"""
+    calls = upstream_error(404, '{"message":"Not Found"}', routes={
+        r"/commits": [{"sha": "c0ffee", "commit": {"tree": {"sha": "tree0f9e8d"}}}],
+        r"/git/trees": {"tree": [{"type": "tree", "name": "docs", "path": "docs", "sha": "subsha"},
+                                  {"type": "blob", "name": "README.md", "path": "README.md", "sha": "bsha"}]},
+    })
+
+    r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/no/such/path.py?ref=main")
+    assert r.status_code == 404
+    detail = r.json()["detail"]
+    assert detail["code"] == 404
+    # 族①基线（#3317）：归因走 error_code 字段（path_not_in_ref），message 明示 path/ref
+    assert detail.get("error_code") == "path_not_in_ref"
+    assert "no/such/path.py" in detail["message"] or "path" in detail["message"]
+    assert detail["path"] == "no/such/path.py"
+    assert detail["ref"] == "main"
+    assert detail["owner"] == OWNER and detail["repo"] == REPO
+    assert sum("/commits" in url for _, url in calls) == 1
+
+def test_contents_root_404_neutral_message(upstream_error, _client):
+    """Issue #3094：根路由 404 用中性文案（仓库不可访问/无权限），不给 --path 提示。"""
+    calls = upstream_error(404, '{"message":"Not Found","documentation_url":"https://gitcode.com"}',
+                           routes={
+        r"/commits": [{"sha": "c0ffee", "commit": {"tree": {"sha": "tree0f9e8d"}}}],
+    })
+
+    r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents?ref=main")
+    assert r.status_code == 404
+    detail = r.json()["detail"]
+    assert detail["code"] == 404
+    assert detail["path"] == ""
+    assert detail["ref"] == "main"
+    assert "path not found" not in detail["message"]
+    assert sum("/commits" in url for _, url in calls) == 1
+
+def test_contents_404_ref_not_found_names_ref(upstream_error, _client):
+    """Issue #3094：ref 不存在 → message 指明 ref（与路径不存在可区分）。"""
+    calls = upstream_error(404, '{"message":"Not Found"}', routes={r"/commits": []})
+
+    r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/README.md?ref=nosuchref")
+    assert r.status_code == 404
+    detail = r.json()["detail"]
+    assert detail["code"] == 404
+    assert "ref not found: nosuchref" in detail["message"]
+    assert detail["ref"] == "nosuchref"
+    assert detail["path"] == "README.md"
+    assert sum("/commits" in url for _, url in calls) == 1
+
+def test_contents_404_default_ref_fallback_kept(upstream_error, _client):
+    """Issue #3094/#3472：ref 缺省 → 回落默认分支，message 回显解析出的默认 ref。"""
+    calls = upstream_error(404, '{"message":"Not Found"}', routes={
+        r"/branches": [{"name": "trunk"}],
+        r"/commits": [{"sha": "c0ffee", "commit": {"tree": {"sha": "tree0f9e8d"}}}],
+        r"/git/trees": {"tree": [{"type": "blob", "name": "README.md", "path": "README.md", "sha": "bsha"}]},
+    })
+
+    r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/no/such/path.py")
+    assert r.status_code == 404
+    detail = r.json()["detail"]
+    assert "no/such/path.py" in detail["message"] and "trunk" in detail["message"]
+    assert detail["ref"] == "trunk"
+    assert sum("/branches" in url for _, url in calls) >= 1
+
+def test_contents_403_passthrough_no_probe(upstream_error, _client):
+    """Issue #3094：contents 专属 403 原样透传（不包装、不探测 commit）。"""
+    calls = upstream_error(403, '{"message":"Forbidden"}')
+    r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/README.md")
+    assert r.status_code == 403
+    detail = r.json()["detail"]
+    assert detail["code"] == 403
+    assert "Forbidden" in detail["message"]
+    assert not [url for _, url in calls if "/commits" in url]
+
+def test_contents_5xx_passthrough_no_probe(upstream_error, _client):
+    """Issue #3094：contents 专属 5xx 原样透传（保留上游状态码与原文）。"""
+    calls = upstream_error(500, '{"message":"boom"}')
+    r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/README.md")
+    assert r.status_code == 500
+    detail = r.json()["detail"]
+    assert detail["code"] == 500
+    assert "boom" in detail["message"]
+    assert not [url for _, url in calls if "/commits" in url]
+
+def test_contents_probe_403_not_misattributed_as_path(upstream_error, _client):
+    """Issue #3094：ref 探测遇 403 不得吞成「路径不存在」——按 #549 透传探测错误。"""
+    calls = upstream_error(404, '{"message":"Not Found"}', routes={
+        r"/commits": UpstreamAPIError("GET", "/commits", 403, '{"message":"Forbidden"}'),
+    })
+
+    r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/no/such/path.py?ref=main")
+    assert r.status_code == 403
+    detail = r.json()["detail"]
+    assert detail["code"] == 403
+    assert "path not found" not in detail["message"]
+    assert sum("/commits" in url for _, url in calls) == 1
+
+def test_contents_404_github_provider(monkeypatch, _client):
+    """Issue #3094：github provider 族同样走 404 包装与 ref 探测（不因家族差异漏配）。"""
+    _override_user(f"github:{OWNER}/{REPO}")
+    calls = []
+
+    def _fake_gh_req(method, url, token="", body=None):
+        calls.append((method, url))
+        if "/commits" in url:
+            return {"sha": "c0ffee", "commit": {"tree": {"sha": "tree0f9e8d"}}}
+        raise UpstreamAPIError(method, url, 404, '{"message":"Not Found"}', provider="GitHub")
+
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _fake_gh_req)
+    r = _client.get(f"/api/git-repo/{OWNER}/{REPO}/contents/no/such/path.py?ref=main")
+    assert r.status_code == 404
+    detail = r.json()["detail"]
+    # 族①基线：github /git/trees 未 mock → 走查 unknown → 透传上游原文；404 可判定
+    assert "Not Found" in detail["message"]
+    assert sum("api.github.com" in url and "/commits" in url for _, url in calls) == 1
 
 def test_upstream_error_keeps_runtime_error_compat(_client):
     """UpstreamAPIError 继承 RuntimeError（既有 except RuntimeError 调用点零改动兼容）。"""

@@ -119,8 +119,9 @@ def test_review_pass_done_forbidden_internal():
 def test_route_review_pass_done_returns_400(monkeypatch):
     from src.domains.runtime.routes import issues as issues_routes
     monkeypatch.setattr(issues_routes, "_session_devops_issue",
-                        lambda issue_id, user: {"id": issue_id, "repo_key": _REPO,
-                                                "issue_number": _NUM, "status": "pending_review"})
+                        lambda issue_id, user, **_kw: {"id": issue_id, "repo_key": _REPO,
+                                                       "issue_number": _NUM, "status": "pending_review",
+                                                       "auth_type": user.get("auth_type") or ""})
 
     class _Body:
         target = "done"

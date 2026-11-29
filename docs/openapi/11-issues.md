@@ -172,6 +172,11 @@ Issue 对象字段：
 | `summary` | string | 摘要 |
 | `status` | string | completed / running / failed / skipped |
 | `created_at` | string | 事件时间（已格式化） |
+| `exit_code` | int\|null | 事件终态退出码 |
+| `failure_info` | object | 失败归因（含 `finish_reason`/`terminal`/`stalled`，Issue #4902） |
+| `finish_reason` | string | 终态语义：completed / timeout / stalled / blocked_permission / cancelled / failed（Issue #4902） |
+| `terminal` | bool | 是否已终态（Issue #4902） |
+| `stalled` | bool | 无进展/静默挂起或「completed 但未交付」可见标记（Issue #4902） |
 
 `pipeline` 结构：
 
@@ -180,7 +185,10 @@ Issue 对象字段：
 | `issue` | object | 关联 Issue（number） |
 | `summary` | string | pipeline 汇总 |
 | `status` | string | 终态 |
-| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output） |
+| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output；含 `finish_reason`/`terminal`/`stalled`） |
+| `mismatch` | bool | `status=completed` 但交付未完成（Issue #4902） |
+| `mismatch_reasons` | string[] | `stage_not_advanced`（阶段未推进）/ `no_delivery`（coding/sre 段无 PR/分支证据） |
+| `stall_state` / `stalled` | string / bool | 停滞态；mismatch 时同步置 stalled（Issue #2050 / #4902） |
 
 > 无 event.json 档案时降级由 `events` 表重构（summary/status 降级）。
 
@@ -217,8 +225,11 @@ Issue 对象字段：
 | `actions` | string[] | 动作清单 |
 | `artifacts` | string[] | 产出/标识 |
 | `issue_summary` | string | 一句话摘要 |
+| `finish_reason` / `terminal` / `stalled` | string / bool / bool | 段级终态语义（Issue #4902，取值同 detail 的 events） |
 
 > 优先读 event.json 档案；无档案时降级由 `events` 重构。
+> Issue #4902：顶层新增 `mismatch` / `mismatch_reasons`，`status=completed` 但阶段未推进
+> 或 coding/sre 段无 PR/分支证据时显式暴露，不再静默（详见 detail 的 `pipeline` 结构）。
 
 ---
 
@@ -318,6 +329,23 @@ Issue 对象字段：
 | Path | `{issue_id}` int |
 | 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
 | 返回 | 200；400 仅已取消可恢复；403；404 |
+
+### POST /api/issues/{issue_id}/workspace/reset — 重置 Issue 工作区（幂等）
+
+> Issue #4429：运维侧解除「基线换血后 coding 工作区既 ahead 又 behind」的确定性阻断，
+> 无需登录 worker 手工清理。幂等：工作区不存在时同样返回成功，可重复调用。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| 鉴权 | 需仓库访问权（真实 repo 成员；API Key 按 managed_repos 复核归属），否则 403 |
+| Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
+| Body | `{"agent": "coding", "pr_number": ""}`（可选；`agent` ∈ coding/qa/sre，`pr_number` 用于同 Issue 多 PR 隔离） |
+| 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "existed", "removed", "result", "idempotent": true}` |
+| 返回 | 200（`result=absent/removed`）；409 归档守卫拒绝删除（`result=kept_archive_refused`）；500 清理异常（`result=error`）；400 非法 agent；403 无仓库访问权；404 需求不存在 |
+
+> 删除前先由归档守卫保留未推送提交/补丁；拒绝删除时如实返回非 2xx（不会把恢复失败伪装成成功）。
+> 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/actor_id/auth_type/issue/workdir/result）。
 
 ### GET /api/issues/{issue_id}/pipeline — 流水线路线图
 

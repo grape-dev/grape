@@ -2,6 +2,10 @@
 
 import json
 
+import threading
+
+import time
+
 from datetime import datetime, timedelta
 
 from typing import Literal
@@ -14,9 +18,13 @@ from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备�
 from src.domains.mgmt.user import db as user_db
 
 from src.api.deps import (require_no_session_token, require_org_member,
-                           require_settings_runtime_owner_or_admin)
+                          require_org_member_or_admin,
+                          require_settings_runtime_owner_or_admin)
 
 from src.kernel.config import log
+
+_GLOBAL_CRED_DENIED = None  # I11: 惰性计数器（首次拒绝时安装；I20: 安装与 inc 持锁原子）
+_GLOBAL_CRED_LOCK = __import__("threading").Lock()
 
 from src.api.time_utils import normalize_event_time
 
@@ -2234,7 +2242,8 @@ def _normalize_scope(scope: str) -> str:
     return s
 
 @router.post("/runtime-credentials", operation_id="settings_runtime_credential_create", summary="Create runtime credential", description="Creates an rta_ credential; plaintext shown once, DB stores sha256. owner = current user (not selectable); scope defaults to personal.")
-def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(require_org_member)):
+def create_runtime_credential(body: RuntimeCredBody,
+                               user: dict = Depends(require_org_member_or_admin)):
     """生成 rta_ token：仅展示一次明文，DB 存 sha256。owner=当前登录用户（不可选），scope 默认个人。
 
     组织隔离：凭据创建时绑定当前组织 org_id。
@@ -2246,6 +2255,45 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "凭据名称不能为空"})
     scope = _normalize_scope(body.scope)
+    # [Issue #4422 补充] 全局级凭据新发通道收口为运营管理台专属：global 凭据可接
+    # 任意仓的任意任务，一旦外泄影响面是全平台——普通用户一律拒绝；平台管理员
+    # （admin_accounts 体系，认证依赖已校验 JWT role=admin + token_version，与
+    # grape_accounts 完全独立）经管理台 JWT 可发放，为运营管理台预留通道（#3855
+    # 同款 token_type='admin' 能力限定模式）。既有 scope-change 端点已禁 global
+    # （升级单向），两端口径一致。存量 global 凭据不受影响（仍可用/可 revoke，
+    # 只是不能由普通用户新发）。
+    _is_admin_ctx = str(user.get("token_type") or "") == "admin"
+    if scope == "global" and not _is_admin_ctx:
+        # I11：拒绝可观测（与 task_access 拒绝路径同构口径）——结构化 WARNING +
+        # 惰性 Counter，运营可观察「普通用户尝试发放 global」的频率（install 失败
+        # 或 prometheus 缺席时静默 no-op，不阻断拒绝语义）。
+        try:
+            from src.domains.insight.observability import registry as _obs_reg
+            from prometheus_client import Counter as _PCounter
+            global _GLOBAL_CRED_DENIED
+            # I20：并发首次拒绝下两线程同时注册，后到者 Duplicated 被吞 → 该次
+            # 拒绝不计。模块级锁保证安装与 inc 的原子性（task_access._LOCK 同款）。
+            import threading as _thr
+            with _GLOBAL_CRED_LOCK:
+                if _GLOBAL_CRED_DENIED is None:
+                    _GLOBAL_CRED_DENIED = _PCounter(
+                        "grape_settings_global_cred_denied_total",
+                        "Settings runtime-credential creations rejected because scope=global "
+                        "was requested by a non-admin caller (global issuance is admin-console only).",
+                        registry=_obs_reg)
+                _GLOBAL_CRED_DENIED.inc()
+        except Exception:  # noqa: BLE001 - 指观测不阻断拒绝
+            pass
+        log.warning("global credential issuance denied (non-admin caller): name=%s owner=%s",
+                    name, user.get("username") or "")
+        raise HTTPException(status_code=403, detail={"code": 403,
+                          "message": "global scope credentials can only be issued from the admin console"})
+    if _is_admin_ctx and scope != "global":
+        # 管理台 JWT 不在 grape_accounts 体系，user/repo 凭据的 owner 语义
+        # （=登录用户，创建不可选）在 admin 身份下无意义——管理台能力仅限发放
+        # global 凭据（能力限定同 #3855 skills 端点先例）。
+        raise HTTPException(status_code=403, detail={"code": 403,
+                          "message": "admin console can only issue global scope credentials; user/repo credentials belong to logged-in users"})
     # [沙箱迁移] 凭据类型校验：sandbox 类型必须指定已注册的沙箱平台（后端注册表校验，不硬编码）
     cred_type = (body.cred_type or "worker").strip().lower()
     platform = (body.platform or "").strip().lower()
@@ -2259,6 +2307,11 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
     else:
         platform = ""
     owner = user.get("username") or ""
+    # I14（架构守护 3.0）：admin_accounts 用户名与 grape_accounts 登录名同字段
+    # 不同命名空间——管理台发放的 global 凭据写带前缀 owner，避免与规则 4 的
+    # legacy owner 锚（grape_accounts 登录名）同名碰撞时被跨命名空间匹配。
+    if _is_admin_ctx:
+        owner = f"admin:{owner}" if owner else "admin:console"
     repo_key = ""
     if scope in ("repo", "user"):
         raw_key = (body.repo_key or "").strip()
@@ -2269,14 +2322,12 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
     # 解析当前组织 org_id
     _org_id = user.get("org_id", "")
     _is_personal = is_org_personal(_org_id) if _org_id else True
-    # org_id 在 runtime_credentials 里是 int 列：MySQL STRICT_TRANS_TABLES 下把 '' 写进去
-    # 直接 1366 Incorrect integer value，表现为「添加设备」整条请求 500。
-    # 个人组织（绝大多数场景）无组织归属 → 归 0（与 agent_runtimes 的既有归一一致），
-    # 不写空串、也不写 None（该列 NOT NULL DEFAULT 0）。
-    try:
-        _cred_org_id = 0 if _is_personal else int(_org_id)
-    except (TypeError, ValueError):
-        _cred_org_id = 0
+    # [架构守护 3.0 · N1 整改] org_id 列实为 varchar(36)（D105 后新建 uuid7 组织
+    # 可直存），原 int() 强转对 uuid 组织恒 ValueError→0 是过时口径。个人组织归
+    # ''（D105 ''哨兵口径），非个人组织直存字符串 org_id——多组织用户在组织 A
+    # 工作区建凭据不再丢组织上下文。存量回填（migrations_ddl org_id='' 回填轨）
+    # 覆盖 '' 行，口径自洽。
+    _cred_org_id = "" if _is_personal else str(_org_id or "")
     token = "rta_" + secrets.token_urlsafe(32)
     # P3-5f-3：runtime_credentials 在 runtime 域；重名判定由原语以返回值上报
     # （若让唯一约束异常冒泡，意图会被判为可重试失败而无限重放）
@@ -2376,6 +2427,23 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
         ensure_package_ready()
     except Exception as _e:
         log.warning(f"预构建 worker 安装包失败: {_e}")
+    # [架构守护 3.0 · C3 整改] 凭据发放审计留痕：管理台发放 global（全平台可用，
+    # 最高爆炸半径）必须可归因取证；user/repo 发放同批补齐（同一端点一套留痕口
+    # 径）。detail 只记 id/name/scope/operator，不落 token 明文/哈希；ip 取请求
+    # 来源（X-Forwarded-For 链尾为本机代理时由部署层保证可信）。
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        # create 端点签名无 Request 对象——user dict 里认证依赖已带 ip（api key/jwt
+        # 解析时注入）；缺省时空串（log_audit 参数默认 ip=''）。
+        log_audit("runtime_credential_issued",
+                  user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  ip=str(user.get("ip") or user.get("client_ip") or ""),
+                  detail={"cred_id": str(cred_id), "name": name, "scope": scope,
+                          "owner": owner,
+                          "admin_issued": _is_admin_ctx})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断发放（token 只展示一次，阻断会造出无主凭据）
+        log.warning("runtime credential audit log failed: %s", _ae)
     resp = {"token": token, "id": cred_id, "name": name, "scope": scope, "owner": owner,
             "cred_type": cred_type, "platform": platform, "message": "token 仅展示一次，请立即保存"}
     if _sb_warnings:
@@ -3172,6 +3240,9 @@ def delete_event_action_rule(rule_id: int, user: dict = Depends(require_no_sessi
     return {"message": "规则已删除"}
 
 # ===== 内测申请代理（转发到 Admin Console）=====
+class BetaApplySendCodeBody(BaseModel):
+    email: str
+
 class BetaApplyBody(BaseModel):
     accountType: str
     accountName: str
@@ -3180,16 +3251,213 @@ class BetaApplyBody(BaseModel):
     phone: str = ""
     reason: str = ""
     surveyData: dict = {}
+    # Issue #4481：系统邮件已配置时必须携带该邮箱的验证码（前端发码后回填）。
+    code: str = ""
+
+
+#: 限流类错误码：客户端该退避重试 → 429。其余错误码是「服务端/上游故障」→ 5xx。
+_RATE_LIMIT_ERROR_CODES = frozenset({"RATE_LIMITED", "IP_LIMITED"})
+#: 服务端故障错误码 → HTTP 状态。分开映射是为了让运维从状态码就能定位故障面：
+#: 502=上游邮件服务（SMTP/Resend）发不出去，503=验证码落库失败（本地库不可用）。
+_SERVER_FAULT_ERROR_CODES = {
+    "CODE_SEND_FAILED": 502,
+    "CODE_STORE_FAILED": 503,
+}
+
+
+def _verification_failure(verdict: dict) -> HTTPException:
+    """验证码发码失败 → HTTPException（限流 429 / 服务端故障 5xx 分流）。
+
+    复审（PR #2378 Required）：此前一律映射 429——邮件服务故障被伪装成「被限流」，
+    客户端会按限流策略无意义退避重试，运维也无法从状态码区分「客户端太快」与
+    「邮件服务挂了」。错误码与状态码现在同口径：`RATE_LIMITED` / `IP_LIMITED` → 429，
+    `CODE_SEND_FAILED` → 502，`CODE_STORE_FAILED` → 503，未知码按上游故障 502 处理
+    （不能用 429 兜底，否则又会把故障标成限流）。
+    """
+    verdict = verdict or {}
+    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
+    if error_code in _RATE_LIMIT_ERROR_CODES:
+        status = 429
+    else:
+        status = _SERVER_FAULT_ERROR_CODES.get(error_code, 502)
+    default_message = "请求过于频繁，请稍后再试" if status == 429 else "验证码服务暂不可用，请稍后重试"
+    detail = {"code": status, "error_code": error_code,
+              "message": verdict.get("message") or default_message}
+    if status == 429:
+        retry_after = verdict.get("retry_after")
+        if retry_after:
+            detail["retry_after"] = int(retry_after)
+    return HTTPException(status_code=status, detail=detail)
+
+
+# ── 申请提交的滥用防护（PR #2378 Required）────────────────────────────────
+# 申请入口是匿名公开端点，且提交会触发一次向 Admin Console 的转发 + 一封邮件。
+# 邮件未配置时验证码不是必经环节，提交本身没有自然的频率上限——没有这层，一个
+# 客户端可以无限刷申请、把邮件/审批链路当放大器。
+# 口径：进程内固定窗口计数（四进程拓扑下实际上限 = 进程数 × 限额），按 IP 与
+# 「平台 + 账号名」两个维度各自设限；验证码落库计数仍由 `verification` 承担。
+# 数值口径（架构守护 B2 policy bound）：窗口与容量为策略上界/既有值，非实测最终值。
+#   _SUBMIT_WINDOW_SECONDS=600 沿用 `verification.WINDOW_SECONDS` 的项目既有值。
+#   _SUBMIT_HITS_MAX_KEYS=4096 为进程内字典的防御性上界（内存封顶，非业务语义）。
+#   _SUBMIT_MAX_PER_IP=20 <undecided: 需线上申请提交量分布与恶意刷量基线的观测数据>
+#   _SUBMIT_MAX_PER_ACCOUNT=5 <undecided: 需正常申请人重复提交频次与刷量基线的观测数据>
+# 两个限值为策略上界，测量数据到位后收敛为最终值（见 docs/issue-4481/spec.md
+# Pending decisions；调整前后须以观测数据回归，不得凭直觉改）。
+_SUBMIT_WINDOW_SECONDS = 600
+_SUBMIT_MAX_PER_IP = 20
+_SUBMIT_MAX_PER_ACCOUNT = 5
+_SUBMIT_HITS_MAX_KEYS = 4096
+_submit_hits: "dict[str, list[float]]" = {}
+_submit_hits_lock = threading.Lock()
+
+
+def _submit_now() -> float:
+    """提交限流的时钟（单一取时点；测试用它注入固定时间）。"""
+    return time.time()
+
+
+def _submit_guard(ip: str, account_key: str) -> "dict | None":
+    """提交频率闸：超限返回拒绝 detail，放行返回 None。"""
+    now = _submit_now()
+    buckets = []
+    if ip:
+        buckets.append(("ip:" + ip, _SUBMIT_MAX_PER_IP))
+    if account_key:
+        buckets.append(("acct:" + account_key, _SUBMIT_MAX_PER_ACCOUNT))
+    if not buckets:
+        return None
+    cutoff = now - _SUBMIT_WINDOW_SECONDS
+    with _submit_hits_lock:
+        if len(_submit_hits) > _SUBMIT_HITS_MAX_KEYS:
+            # 进程内计数必须防无界增长：整窗没动静的键直接丢（计数为零价值）
+            for key in [k for k, v in _submit_hits.items() if not v or v[-1] < cutoff]:
+                _submit_hits.pop(key, None)
+        for key, limit in buckets:
+            hits = [ts for ts in _submit_hits.get(key, []) if ts >= cutoff]
+            if len(hits) >= limit:
+                _submit_hits[key] = hits
+                return {"code": 429, "error_code": "SUBMIT_RATE_LIMITED",
+                        "message": "提交过于频繁，请稍后再试",
+                        "retry_after": max(1, int(_SUBMIT_WINDOW_SECONDS - (now - hits[0])))}
+            hits.append(now)
+            _submit_hits[key] = hits
+    return None
+
+
+@router.post("/beta-apply/send-code")
+def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
+    """内测申请邮箱验证码（Issue #4481）。
+
+    - 系统邮件已配置：发码并回 `email_configured=True`，前端要求填码后才能提交；
+    - 未配置：不发码、不报错，回 `email_configured=False` + 提示，申请可照常提交。
+    """
+    from src.domains.mgmt.auth.client_ip import get_client_ip
+    from src.domains.mgmt.auth.email_service import is_email_configured
+    from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
+    from src.domains.mgmt.auth import verification as auth_verification
+    from src.kernel import beta_apply_metrics as ba_metrics
+
+    email = (body.email or "").lower().strip()
+    if not ProviderEmailPolicy.is_valid(email):
+        ba_metrics.record_send_code("email_invalid")
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_INVALID",
+                                                     "message": "邮箱格式不正确"})
+    if not is_email_configured():
+        ba_metrics.record_send_code("email_not_configured")
+        # 不回中文 message：前端按 email_configured 走 i18n（zh/en 各自文案），
+        # 否则英文界面会看到后端写死的中文提示（D1 守卫）。
+        return {"success": True, "email_configured": False}
+
+    from src.domains.mgmt.auth.beta_apply_email import email_crypto_ready
+    if not email_crypto_ready():
+        # C1（Issue #4481 复审）：申请邮箱必须密文落库，密钥缺失时不出码——
+        # 宁可明确报错，也不降级成明文存储或「验证了却记不下来」。
+        ba_metrics.record_send_code("crypto_unavailable")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "CRYPTO_UNAVAILABLE",
+            "message": "申请服务暂不可用（服务端未配置加密密钥），请联系管理员"})
+
+    verdict = auth_verification.send_code(email, "beta_apply", get_client_ip(request))
+    ba_metrics.record_send_code(ba_metrics.send_code_result_from_verdict(verdict))
+    if not verdict.get("ok"):
+        raise _verification_failure(verdict)
+    return {"success": True, "email_configured": True}
 
 @router.post("/beta-apply/submit")
-def beta_apply_submit(body: BetaApplyBody):
-    """第三方内测申请提交——转发到 Admin Console 的 /api/admin/beta-apply/submit。"""
+def beta_apply_submit(body: BetaApplyBody, request: Request = None):
+    """第三方内测申请提交——转发到 Admin Console 的 /api/admin/beta-apply/submit。
+
+    Issue #4481：系统邮件已配置时先校验申请邮箱验证码（预校验不消费）→ 转发成功后再
+    正式消费；转发失败不烧码，用户可原地重试。未配置时跳过校验并在响应里
+    回 `email_configured=False` / `email_verified=False` 供前端提示。
+
+    Issue #4961：`reason`（申请理由）必填——trim 后为空直接 400 `REASON_REQUIRED`，
+    防止绕过前端直连接口提交无理由申请；转发上游用的是 trim 后的值。
+
+    仅在「邮箱已验证」且转发成功时本地留痕（`grape_t_beta_apply_email`），
+    供 OAuth 建号/登录后同步到账号安全邮箱。
+
+    安全口径（PR #2378 Critical）：本端点是**匿名公开**的，`accountType/accountName`
+    由申请人自填，服务端此刻拿不到任何「这个平台账号属于谁」的证据；验证码只证明
+    「申请人能收该邮箱的信」，不证明「该邮箱属于该平台账号」。因此这里写的留痕仅
+    是候选记录，**所有权在同步时由 OAuth 平台回传的邮箱把关**（见
+    `auth/beta_apply_email.sync_beta_apply_email`）——伪造 accountName 的记录不会
+    改写任何人的账号邮箱。本端点自身只做滥用防护（频率闸）与输入卫生。
+    """
     import httpx
+    from src.domains.mgmt.auth.client_ip import get_client_ip
     from src.kernel.config import ADMIN_CONSOLE_URL, ADMIN_BETA_APPLY_API_KEY
+    from src.domains.mgmt.auth.email_service import is_email_configured
+    from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
+    from src.domains.mgmt.auth import verification as auth_verification
+    from src.kernel import beta_apply_metrics as ba_metrics
+
     if not ADMIN_CONSOLE_URL:
+        ba_metrics.record_submit("not_configured")
         raise HTTPException(status_code=503, detail={"code": 503, "message": "内测申请服务未配置"})
     if not ADMIN_BETA_APPLY_API_KEY:
+        ba_metrics.record_submit("not_configured")
         raise HTTPException(status_code=503, detail={"code": 503, "message": "内测申请服务未配置"})
+
+    reason = (body.reason or "").strip()
+    if not reason:
+        # Issue #4961：申请理由必填。入口先 trim 再判空（纯空格同为空）；闸门置于
+        # 频率闸/验码预校验之前——非法输入不转发上游、不烧验证码、不占用户提交配额。
+        ba_metrics.record_submit("reason_required")
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "REASON_REQUIRED",
+            "message": "请填写申请理由",
+        })
+
+    account_type = (body.accountType or "").strip().lower()
+    account_name_key = (body.accountName or "").strip().lower()
+    limited = _submit_guard(get_client_ip(request),
+                            f"{account_type}:{account_name_key}" if account_name_key else "")
+    if limited:
+        ba_metrics.record_submit("rate_limited")
+        raise HTTPException(status_code=429, detail=limited)
+
+    email = (body.email or "").lower().strip()
+    email_configured = is_email_configured()
+    if email_configured:
+        from src.domains.mgmt.auth.beta_apply_email import email_crypto_ready
+        if not email_crypto_ready():
+            ba_metrics.record_submit("not_configured")
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "CRYPTO_UNAVAILABLE",
+                "message": "申请服务暂不可用（服务端未配置加密密钥），请联系管理员"})
+        # 预校验（consume=False）：Admin Console 瞬时失败时用户可重试，不被白烧验证码
+        verdict = auth_verification.verify_code(email, "beta_apply",
+                                                (body.code or "").strip(), consume=False)
+        if not verdict.get("ok"):
+            ba_metrics.record_submit("code_invalid")
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "error_code": verdict.get("error_code") or "CODE_INVALID",
+                "message": verdict.get("message") or "验证码不正确",
+            })
+
     try:
         resp = httpx.post(
             f"{ADMIN_CONSOLE_URL}/api/admin/beta-apply/submit",
@@ -3200,16 +3468,54 @@ def beta_apply_submit(body: BetaApplyBody):
                 "email": body.email,
                 "identityType": body.identityType,
                 "phone": body.phone,
-                "reason": body.reason,
+                "reason": reason,
                 "surveyData": body.surveyData,
             },
             timeout=10.0
         )
-        return resp.json()
     except httpx.TimeoutException:
+        ba_metrics.record_submit("forward_failed")
         raise HTTPException(status_code=504, detail={"code": 504, "message": "内测申请服务超时"})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 转发失败统一记账后转 502
+        ba_metrics.record_submit("forward_failed")
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"内测申请服务不可达: {e}"})
+
+    try:
+        data = resp.json()
+    except Exception:
+        data = {}
+    payload = data if isinstance(data, dict) else {"raw": data}
+    # 上游契约：成功回 `success`，业务拒绝回 `error`（前端按这两键分流）。两者都要看——
+    # 只判 HTTP 2xx 会把「申请被拒」的记录也标成已验证，进而把没通过的邮箱同步进账号。
+    forwarded_ok = 200 <= int(getattr(resp, "status_code", 200) or 200) < 300 \
+        and payload.get("success", True) is not False \
+        and not payload.get("error")
+
+    email_verified = False
+    if forwarded_ok and email_configured:
+        # 转发成功 → 正式消费验证码（二次调用 consume=True，命中同一未使用行）。
+        # 以**消费结果**为留痕依据：预校验到消费之间若被并发请求抢先用掉该码，
+        # 本次申请就不该被标记「已验证」（否则留痕会带着未经本请求验证的邮箱）。
+        consumed = auth_verification.verify_code(
+            email, "beta_apply", (body.code or "").strip(), consume=True)
+        email_verified = bool(consumed.get("ok"))
+        if not email_verified:
+            log.warning(f"beta_apply submit: code consume lost after forward "
+                        f"(email={email}, error={consumed.get('error_code')})")
+    if forwarded_ok and ProviderEmailPolicy.is_valid(email):
+        from src.domains.mgmt.auth.beta_apply_email import record_application
+
+        record_application(body.accountType, body.accountName, email,
+                           email_verified=email_verified,
+                           ip=get_client_ip(request))
+
+    payload.setdefault("success", forwarded_ok)
+    payload["email_configured"] = bool(email_configured)
+    payload["email_verified"] = email_verified
+    ba_metrics.record_submit("ok" if forwarded_ok else "forward_failed")
+    if not email_configured:
+        payload.setdefault("email_verify_message", "当前未开启邮箱验证")
+    return payload
 
 def _cascade_pat_clear(user: dict, provider: str) -> dict:
     """D105k：清除 PAT 的正确级联（四象限矩阵，2026-11-09 用户裁定）。

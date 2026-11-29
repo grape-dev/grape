@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 
@@ -35,6 +36,8 @@ LEASE_GRACE_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_LEASE_GRACE", "60"))
 LEASE_SWEEP_INTERVAL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_INTERVAL", "60"))
 # 单轮处理上限：积压时避免一次性扫全表占住 Event 进程。
 LEASE_SWEEP_BATCH = int(os.environ.get("GRAPE_TAKEOVER_LEASE_SWEEP_BATCH", "50"))
+# request-finish 等待用户确认的提醒窗口；与 takeover.TAKEOVER_FINISH_WAIT 同源环境变量。
+FINISH_WAIT_SECONDS = int(os.environ.get("GRAPE_TAKEOVER_FINISH_WAIT", "1800"))
 
 
 # A13 观测接入（Issue #4361 架构守护）：sweeper 回收结果计数。注册失败降级 None，
@@ -89,6 +92,7 @@ def _claim_expired(now: int) -> list[dict]:
                 "       lease_expires_at, last_heartbeat_at "
                 "FROM takeover_sessions "
                 "WHERE status='active' AND lease_expires_at>0 AND lease_expires_at<? "
+                "AND (finish_requested_at IS NULL OR finish_requested_at=0) "
                 "ORDER BY lease_expires_at ASC LIMIT ?",
                 (cutoff, max(1, LEASE_SWEEP_BATCH)),
             )
@@ -264,6 +268,68 @@ def _redispatch_takeover_node(info: dict) -> bool:
         return False
 
 
+def sweep_finish_wait_once(now: int | None = None) -> int:
+    """单轮检查 request-finish 等待窗口；超过窗口写 overdue 提醒，不吊销、不重派。
+
+    为什么不能交给 15min 租约 sweeper：request-finish 之后 agent 已停止工作，
+    但用户还没点 finish；如果按租约过期回收并重派，会重复执行同一节点、并丢掉
+    已提交的完成内容。这里只标记 overdue + 写一条 task_message，保留会话给用户确认。
+    """
+    _now_i = int(now if now is not None else _now())
+    cutoff = _now_i - max(0, FINISH_WAIT_SECONDS)
+    touched: list[tuple[str, str]] = []
+    try:
+        with _sweep_cursor() as c:
+            c.execute(
+                "SELECT id, task_id, finish_requested_at, warnings_json "
+                "FROM takeover_sessions "
+                "WHERE status='active' AND finish_requested_at>0 AND finish_requested_at<=? "
+                "ORDER BY finish_requested_at ASC LIMIT ?",
+                (cutoff, max(1, LEASE_SWEEP_BATCH)),
+            )
+            rows = c.fetchall()
+            for sid, task_id, finish_at, warnings_json in rows:
+                try:
+                    warnings = json.loads(str(warnings_json or "[]"))
+                except Exception:
+                    warnings = []
+                if not isinstance(warnings, list):
+                    warnings = []
+                if "finish_wait_overdue" in warnings:
+                    continue
+                warnings.append("finish_wait_overdue")
+                cur = c.execute(
+                    "UPDATE takeover_sessions SET warnings_json=?, updated_at=? "
+                    "WHERE id=? AND status='active' AND finish_requested_at=?",
+                    (json.dumps(warnings, ensure_ascii=False), _now_iso(), sid, int(finish_at or 0)),
+                )
+                if getattr(cur, "rowcount", 0):
+                    touched.append((str(sid or ""), str(task_id or "")))
+            _commit()
+    except Exception as e:  # noqa: BLE001 - 提醒失败下轮重试，不影响 token/会话
+        log.warning(f"takeover finish-wait sweeper: scan failed: {e}")
+        _metrics_inc("finish_wait_scan_failed")
+        return 0
+    for sid, task_id in touched:
+        try:
+            from src.domains.runtime.engine.takeover import append_takeover_messages
+            append_takeover_messages(
+                task_id=task_id,
+                entries=[{"type": "warning",
+                          "content": f"request-finish 已等待超过 {FINISH_WAIT_SECONDS // 60} 分钟，"
+                                     f"等待用户确认；确认前禁止继续写进展（session={sid}）。"}],
+                actor="system:takeover",
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"takeover finish-wait sweeper: notify task={task_id} failed: {e}")
+    if touched:
+        log.info(f"takeover finish-wait sweeper: marked {len(touched)} overdue session(s)")
+    # QA round-9 F2（A13）：finish-wait 子路径与租约回收子路径（claimed/empty/scan_failed）
+    # 同口径计数——每个 sweeper 结果都必须可观测，缺一个 label 就是盲区。
+    _metrics_inc("finish_wait_overdue" if touched else "finish_wait_clear")
+    return len(touched)
+
+
 def sweep_expired_takeover_leases_once(now: int | None = None) -> int:
     """单轮回收：返回成功回收（session expired）的会话数。幂等，可重复调用。"""
     _now_i = int(now if now is not None else _now())
@@ -302,8 +368,10 @@ async def takeover_lease_sweep_loop() -> None:
             continue
         try:
             _n = await asyncio.to_thread(sweep_expired_takeover_leases_once)
-            if _n:
-                log.info(f"takeover-lease sweeper round: reclaimed={_n}")
+            _overdue = await asyncio.to_thread(sweep_finish_wait_once)
+            if _n or _overdue:
+                log.info(f"takeover-lease sweeper round: reclaimed={_n} "
+                         f"finish_wait_overdue={_overdue}")
         except Exception as e:  # noqa: BLE001
             log.warning(f"takeover-lease sweeper loop error: {e}")
         finally:

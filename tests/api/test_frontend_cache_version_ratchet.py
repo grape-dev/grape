@@ -19,18 +19,18 @@ APP = Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend"
 # 页面 → {模块: 冻结版本}（2026-11-13 缓存版本回填/统一后快照）
 FROZEN = {
     'index.html': {
-        'account-view.js': '71',
+        'account-view.js': '72',
         'agent-view.js': '54',
-        'all-views.css': '109',
+        'all-views.css': '114',
         'api.js': '39',
         'app.css': '12',
-        'app.js': '315',
+        'app.js': '319',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'autopilot-view.js': '81',
         'browser-check.js': '1',
         'chat-view.js': '65',
-        'dashboard-view.js': '110',
+        'dashboard-view.js': '111',
         'deeplink.js': '1',
         'event-view.js': '73',
         'faro.js': '9',
@@ -43,10 +43,10 @@ FROZEN = {
         'my-feedback-detail.js': '50',
         'my-feedback.js': '50',
         'oauth-buttons.js': '2',
-        'observability-view.js': '62',
+        'observability-view.js': '65',
         'onboarding-view.js': '14',
         'organizations.js': '91',
-        'pipeline.js': '59',
+        'pipeline.js': '60',
         'platform-icons.js': '2',
         'plugins.js': '58',
         'pwd-blocklist.js': '3',
@@ -166,7 +166,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('109', '9fb955d3c0869993')
+ALL_VIEWS = ('114', '25ce63bccaaf1c9a')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

@@ -438,6 +438,26 @@ def _attach_request_log(app: FastAPI) -> None:
             span_id_var.reset(token_sid)
 
 
+def _run_assembly_selfcheck() -> None:
+    """Issue #4887：进程入口装配能力自检（端口绑定 + 运行进程 import）。
+
+    在各进程 DB/端口初始化之后调用：关键模块在本进程 import 失败直接 fail-fast，
+    端口缺失按 ``GRAPE_ASSEMBLY_FAIL_FAST`` 决定是否退出（默认只 ERROR 上报）。
+    """
+    try:
+        from src.kernel.assembly_selfcheck import check_assembly, enforce
+        from src.kernel.config import log as _log
+        enforce(check_assembly(), log=_log)
+    except SystemExit:
+        raise
+    except Exception as _e:  # noqa: BLE001 - 自检自身异常不得阻断启动
+        try:
+            from src.kernel.config import log as _log
+            _log.warning(f"assembly selfcheck skipped: {_e}")
+        except Exception:
+            pass
+
+
 def init_process_db() -> None:
     """Idempotent DB bootstrap shared by every Grape process（从 legacy main.py 迁移）。
 
@@ -483,11 +503,13 @@ def init_process_db() -> None:
             _load_accounts()
         except Exception as _e:  # 非 mgmt 进程没有账号表，属正常
             _log.debug(f"three-database mode: account cache skipped: {_e}")
+        _run_assembly_selfcheck()
         return
     from src.api.db_setup import init_database
     init_database()
     from src.kernel.config import _load_accounts
     _load_accounts()
+    _run_assembly_selfcheck()
 
 
 def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = False,

@@ -343,8 +343,8 @@ class TestVerification:
             assert 0 <= int(code) <= 999999
 
     def test_all_scenes_defined(self):
-        """场景集合全部定义（Issue #3469 G 新增 change_email_confirm）。"""
-        assert len(SCENES) == 8
+        """场景集合全部定义（Issue #3469 G 新增 change_email_confirm；Issue #4481 beta_apply）。"""
+        assert len(SCENES) == 9
         assert "register" in SCENES
         assert "reset_password" in SCENES
         assert "set_password" in SCENES
@@ -353,6 +353,7 @@ class TestVerification:
         assert "unlock_account" in SCENES
         assert "delete_account" in SCENES
         assert "oauth_associate" in SCENES
+        assert "beta_apply" in SCENES
 
     def test_send_code_success(self):
         """发送验证码成功。"""

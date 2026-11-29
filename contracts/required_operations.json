@@ -148,6 +148,15 @@
       ]
     },
     {
+      "operationId": "gitrepo_issues_comments_get",
+      "method": "get",
+      "path": "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}",
+      "command": "grape git-repo issues comments get",
+      "sources": [
+        "issue#4092：#4092 评论 id 级取证（comments get）"
+      ]
+    },
+    {
       "operationId": "gitrepo_issues_comments_list",
       "method": "get",
       "path": "/api/git-repo/{owner}/{repo}/issues/{number}/comments",
@@ -783,7 +792,72 @@
       "sources": [
         "coding-cli@3.1.0"
       ]
+    },
+    {
+      "operationId": "repos_default_scene_set",
+      "method": "put",
+      "path": "/api/repos/{owner}/{repo}/default-scene",
+      "command": "grape repos default-scene set",
+      "sources": [
+        "PR #2372（#2114 场景写路径守卫族——仓库默认场景端点）"
+      ]
+    },
+    {
+      "operationId": "scenes_node_skill_set",
+      "method": "patch",
+      "path": "/api/scenes/{scene_id}/nodes/{node_id}/skill",
+      "command": "grape scenes node skill set",
+      "sources": [
+        "PR #2372（#2364 节点级换技能端点）"
+      ]
     }
   ],
-  "arch_note": "ported from weekly #2081; ops not in arch11 native rendering removed: orgs_ov_credential_delete, orgs_ov_credential_put, orgs_ov_credentials_list"
+  "arch_note": "ported from weekly #2081; ops not in arch11 native rendering removed: orgs_ov_credential_delete, orgs_ov_credential_put, orgs_ov_credentials_list",
+  "breaking_changes": {
+    "version": "2.3.0",
+    "date": "2026-11-26",
+    "pr": "#2372",
+    "changes": [
+      {
+        "operationId": "gitrepo_issues_update",
+        "field": "labels",
+        "was": "str | list[str]（字符串逗号串透传）",
+        "now": "list[str] only（非数组 422）",
+        "reason": "#4323 字符串形态静默错挂（用户反馈 14059）——错挂不可逆，宁可显式失败",
+        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]"
+      },
+      {
+        "operationId": "gitrepo_issues_comments_list",
+        "response": "顶层结构",
+        "was": "顶层数组（上游单页 20 条静默截断）",
+        "now": "信封 {comments,total,page,per_page,has_more,truncated}（shape=array 保留兼容期）",
+        "reason": "#4092 静默截断与不可定位",
+        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡"
+      },
+      {
+        "operationId": "gitrepo_contents_root",
+        "status": "错误 ref 行为",
+        "was": "200 + []（与空目录不可区分）",
+        "now": "404 + error_code=ref_not_found（回带 ref/path）",
+        "reason": "#3317/#3518/#4455 静默成功语义修复——证据链错标",
+        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref"
+      },
+      {
+        "operationId": "gitrepo_pulls_comments_list",
+        "field": "order 默认值",
+        "was": "上游升序首页（最新评论在末页，列表最后一条=最新）",
+        "now": "默认按时间倒序回读最新一页（order=asc 显式保留旧行为）",
+        "reason": "#3608 create 假成功回验——默认读回最新评论，旧调用方显式 order=asc 完全兼容",
+        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）"
+      },
+      {
+        "operationId": "skills_detail",
+        "field": "鉴权依赖",
+        "was": "get_current_user_or_api_key_or_admin + 管理台限官方技能守卫在 detail 局部（Issue #3855）",
+        "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
+        "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
+        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
+      }
+    ]
+  }
 }

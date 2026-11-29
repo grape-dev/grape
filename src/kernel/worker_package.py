@@ -107,6 +107,10 @@ MANIFEST = [
     "src/api/event_store.py",
     # Issue #2050：流水线常量单源；随包下发的 domains/runtime/routes/webhook.py 顶层导入。
     "src/api/pipeline_constants.py",
+    # Issue #4887：webhook._duplicate_a2a_original_refs 运行期 import
+    # src.api.pipeline_status（A2A 去重回查 original refs）；漏列时 worker/事件进程
+    # 报 No module named 'src.api.pipeline_status'，A2A 直接失败且无归因。
+    "src/api/pipeline_status.py",
     # event_archive 已于 weekly-05 停写 event.json（数据由 events 表承载）；worker 端无需该模块。
     # 服务端 read 兼容（历史存档回退）保留在服务端代码库，不进 worker 包。
     "src/api/session_store.py",
@@ -131,6 +135,10 @@ MANIFEST = [
     # Issue #666 (M4): 随包下发 codegraph 离线安装脚本（降级/离线环境的预装入口）
     "scripts/install-codegraph.sh",
 ]
+
+#: 默认清单快照（Issue #4887）：``build_package`` 只在仍是这份默认清单时校验
+#: 运行期导入覆盖；调用方/测试临时替换 ``MANIFEST`` 为最小清单时不误伤。
+_DEFAULT_MANIFEST = MANIFEST
 
 _build_lock = threading.Lock()
 
@@ -331,6 +339,36 @@ def _is_runtime_state_file(path: str, name: str) -> bool:
     return False
 
 
+def _legacy_fingerprint_members() -> list[tuple[str, str]]:
+    """指纹侧 legacy 入口 shim 清单，取「包内实际落盘」的文件。
+
+    Issue #4925：构建态 shim 源在 ``packaging/legacy-entry-src``（MANIFEST 不含
+    packaging/，包内 src/runtime/* 仅构建期注入），安装态则只有解压出的
+    ``src/runtime/*``；两者若各按自己的树取源，会算出不同指纹（安装态计 0 条），
+    导致全新安装恒报 VERSION 不一致。判据以「构建态 shim 源是否存在」优先：
+      - 构建态（有 packaging/legacy-entry-src，``legacy_entry_members()`` 非空）：
+        一律取该源文件，其归档路径为 ``src/runtime/*``；即使构建树残留旧
+        ``src/runtime``（内容可能与源不同）也不采信，避免指纹源与构建期注入源分叉。
+      - 安装态（无 packaging/，``legacy_entry_members()`` 为空）：枚举包内解压出的
+        ``src/runtime/*``，与构建态同归档路径、同内容，故同源同值。
+    """
+    build_members = legacy_entry_members()
+    if build_members:
+        return sorted(build_members)
+    installed = os.path.join(ROOT, "src", "runtime")
+    out: list[tuple[str, str]] = []
+    if os.path.isdir(installed):
+        for root, dirs, files in os.walk(installed):
+            dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIR_NAMES)
+            for f in sorted(files):
+                if _is_runtime_state_file(root, f):
+                    continue
+                fp = os.path.join(root, f)
+                arc = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+                out.append((arc, fp))
+    return sorted(out)
+
+
 def _manifest_version() -> str:
     """按 manifest 各文件内容 sha256 计算指纹（代码变更即变化，git 无关，多 master 一致）。
 
@@ -343,7 +381,9 @@ def _manifest_version() -> str:
         path = os.path.join(ROOT, item)
         if os.path.isdir(path):
             for root, dirs, files in os.walk(path):
-                dirs[:] = [d for d in dirs if d not in _EXCLUDE_DIR_NAMES]
+                # Issue #4925：固定遍历序，否则目录物理创建序进入 hash 输入，
+                # 同内容跨机/重建 checkout 指纹不可复现。
+                dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIR_NAMES)
                 for f in sorted(files):
                     if _is_runtime_state_file(root, f):
                         continue
@@ -367,8 +407,9 @@ def _manifest_version() -> str:
                     h.update(hashlib.sha256(fh.read()).hexdigest().encode("utf-8"))
             except Exception:
                 h.update(b"unreadable")
-    # legacy 入口 shim 也在包内，改了它必须让版本号变（否则设备不会重新拉包）
-    for arc, fp in legacy_entry_members():
+    # legacy 入口 shim 也在包内，改了它必须让版本号变（否则设备不会重新拉包）。
+    # Issue #4925：哈希源取包内实际落盘的 src/runtime/*（构建态回退源目录，同归档路径）。
+    for arc, fp in _legacy_fingerprint_members():
         h.update(arc.encode("utf-8"))
         try:
             with open(fp, "rb") as fh:
@@ -980,9 +1021,47 @@ def _cached_pkg_code_version() -> str:
         return ""
 
 
-def build_package() -> str:
-    """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。"""
+#: Issue #4887：worker 运行期会 import、但 MANIFEST 容易漏列的模块。
+#: 「仓库有文件」不等于「包里有文件」；缺一项即 worker/事件进程运行期
+#: ModuleNotFoundError（A2A 去重回查 pipeline_status 是实锤路径）。
+WORKER_REQUIRED_IMPORTS = (
+    "src.api.pipeline_status",
+)
+
+
+def _manifest_covers(path: str, manifest=None) -> bool:
+    for item in (manifest if manifest is not None else MANIFEST):
+        if item == path:
+            return True
+        if item.endswith("/") and path.startswith(item):
+            return True
+    return False
+
+
+def assert_worker_import_coverage(manifest=None) -> None:
+    """打包前 fail-fast：运行期必需模块必须被 manifest 覆盖。"""
+    missing = []
+    for dotted in WORKER_REQUIRED_IMPORTS:
+        rel = dotted.replace(".", "/") + ".py"
+        if not _manifest_covers(rel, manifest):
+            missing.append(f"{dotted} -> {rel}")
+    if missing:
+        raise RuntimeError(
+            "worker_package: MANIFEST 未覆盖运行期必需模块：" + ", ".join(missing)
+            + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
+
+
+def build_package(*, validate_manifest: bool = True) -> str:
+    """构建安装包并返回路径。缓存命中直接返回；代码变更后重建（原子替换）。
+
+    ``validate_manifest``：Issue #4887 打包期导入冒烟是否启用。仅对默认
+    ``MANIFEST`` 生效——调用方/测试临时替换为最小清单（如仅 ``pyproject.toml``）
+    时不按默认清单校验，避免误伤既有最小包构建用例；需要显式关闭时传 False。
+    """
     with _build_lock, _crossproc_lock():
+        # Issue #4887：打包期导入冒烟（漏列模块 → No module named，运行期才暴露）。
+        if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
+            assert_worker_import_coverage()
         os.makedirs(CACHE_DIR, exist_ok=True)
         ver = package_version()
         cur = ""

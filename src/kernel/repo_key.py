@@ -754,6 +754,15 @@ A2A_GATE_ACTIVE_DISPATCH = "A2A_GATE_ACTIVE_DISPATCH"
 A2A_GATE_DUPLICATE_KEY = "A2A_GATE_DUPLICATE_KEY"
 """幂等时间窗内重复键 → 派发门禁跳过。"""
 
+A2A_TARGET_SCENE_NOT_FOUND = "A2A_TARGET_SCENE_NOT_FOUND"
+"""跨流水线交办的目标场景不存在 → 跳过（调用方需修正 target_scene_id）。"""
+
+A2A_TARGET_SCENE_MISSING_NODE = "A2A_TARGET_SCENE_MISSING_NODE"
+"""跨流水线交办的目标场景未配置 target_node 节点 → 跳过（调用方需修正 target_node）。"""
+
+A2A_MISSING_CROSS_PIPELINE_FIELDS = "A2A_MISSING_CROSS_PIPELINE_FIELDS"
+"""跨流水线交办缺少必填 payload 字段（target_scene_id / target_node）→ 400。"""
+
 A2A_GATE_ERROR_CODES = {
     "downstream_running": A2A_GATE_DOWNSTREAM_RUNNING,
     "active_dispatch": A2A_GATE_ACTIVE_DISPATCH,
@@ -782,6 +791,9 @@ A2A_ERROR_CODES = (
     A2A_GATE_DOWNSTREAM_RUNNING,
     A2A_GATE_ACTIVE_DISPATCH,
     A2A_GATE_DUPLICATE_KEY,
+    A2A_TARGET_SCENE_NOT_FOUND,
+    A2A_TARGET_SCENE_MISSING_NODE,
+    A2A_MISSING_CROSS_PIPELINE_FIELDS,
 )
 """全部 A2A 目标仓/门禁错误码（事件终态 / 响应 detail 的唯一枚举）。"""
 

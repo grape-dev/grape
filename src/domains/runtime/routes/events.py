@@ -1,11 +1,14 @@
 """Events 路由：事件列表、详情、Event 对话（event-conversation-design.md）"""
 import asyncio
 import os
+from typing import Annotated
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.kernel.config import log
-from src.kernel.issue_ident import native_issue_number  # Issue #3055
+from src.kernel.issue_ident import (  # Issue #3055；Issue #4162 归一化收敛内核
+    native_issue_number, canonical_issue_ref, issue_id_candidates, is_pr_subscription_ref,
+)
 
 
 def _task_pr_number(task) -> str:
@@ -253,6 +256,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
 
     result = {
         "seq": row[0],
+        # Issue #4162：seq 作用域标注——本视图 seq 为本部署 events 表全局单调序号
+        # （与 events list 同源，跨实例/跨环境不保证相同；archive 序列另属一个域）
+        "seq_scope": "live",
         "repo_key": row[1] or "",
         "issue_id": row[2],
         "event_type": row[3],
@@ -869,12 +875,17 @@ def _mark_reissue_success(seq: int) -> None:
         log.warning(f"[redispatch] seq={seq} mark_event_reissue failed: {_ri}")
 
 
-def _redispatch_success(task_id, event_seq, token_reissued=None, **extra) -> dict:
+def _redispatch_success(task_id, event_seq, token_reissued=None, prior_task=None, **extra) -> dict:
     """重派成功统一回执（Issue #2508）：显式声明本次为人工重放。
 
     Issue #2508 review: ``token_reissued`` 为 False 时表示任务级 tk_ 未能重签
     （sync 返回空串：任务行缺上下文 / 取锁失败 / 持久化失败），调用方据此判断
     重派后仍会带着已撤销的 token，不再静默假装成功。
+
+    Issue #4412（QA 第二轮）：``prior_task`` = 被本次重派取代的旧任务快照。
+    重派重建新任务时必须传入——retry_preview 基于**旧任务**生成（保留范围/
+    历史 attempt/幂等键不丢），``redo.task_id`` 指向新任务；不传则回退查
+    task_id 自身（requeue 复用路径：同一任务，attempts 天然保留）。
     """
     resp = {"status": "redispatched", "task_id": task_id, "event_seq": event_seq,
             "reissue": True}
@@ -890,6 +901,38 @@ def _redispatch_success(task_id, event_seq, token_reissued=None, **extra) -> dic
             resume_issue_from_failed(_ev.get("repo_key") or "", _ev.get("issue_id") or "")
     except Exception as _rfe:
         log.warning(f"[redispatch] issue failed->processing resume failed seq={event_seq}: {_rfe}")
+    # Issue #4412：重试前预览保留/重做范围（Issue/PR/输入/历史 attempt）+ 幂等键，
+    # 让调用方在按钮确认时即可看到「不会重复建 PR / 不会重发相同评论」的依据。
+    if task_id:
+        try:
+            from src.domains.runtime.engine.service import get_task as _get_task
+            from src.domains.runtime.engine.stall_observe import (
+                build_retry_preview, record_observability_timeline, EVENT_TYPE_RETRY)
+            _t = prior_task or _get_task(task_id)
+            if _t:
+                resp["retry_preview"] = build_retry_preview(_t, new_task_id=str(task_id))
+                # 幂等键消费点（QA #4412 第二轮）：重试轮次留痕以 retry key 落
+                # (repo_key, idempotency_key) 唯一索引——同一轮重复重派在时间线上
+                # 合并为一条，不再只依赖 30s 用户级 debounce。
+                try:
+                    _evt = _load_event(event_seq) or {}
+                except Exception:
+                    _evt = {}
+                _rk = str(_evt.get("repo_key") or _t.get("repo_key") or "")
+                if _rk:
+                    record_observability_timeline(
+                        repo_key=_rk, issue_id=str(_evt.get("issue_id") or ""),
+                        agent_type=str(_evt.get("agent_type")
+                                       or _t.get("agent_type") or ""),
+                        event_type=EVENT_TYPE_RETRY,
+                        summary=(f"人工重派：seq={event_seq} → 任务 "
+                                 f"{resp['retry_preview']['redo']['task_id']}"),
+                        payload={"event_seq": event_seq, "task_id": str(task_id),
+                                 "prior_task_id": str(_t.get("id") or "")},
+                        idempotency_key=resp["retry_preview"]["idempotency_key"],
+                        status="running")
+        except Exception as _rpe:
+            log.warning(f"[redispatch] retry preview build failed task={task_id}: {_rpe}")
     return resp
 
 
@@ -1633,6 +1676,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             task_id, task_status, _orig_rid = tr[0], tr[1] or "", tr[2] or 0
     # Issue #521：回执 task_id 一律返回收敛后实际有效任务（queued 复用=原 ID，终态重建=新 ID）
     _effective_task_id = task_id
+    # Issue #4412（QA 第二轮）：终态重建时保存被取代的旧任务快照，供 retry_preview
+    # 保留历史 attempt/幂等键（见 _redispatch_success.prior_task）。
+    _prior_task = None
 
     # 2.5) local_only：本机重试分支 — 强制使用原 runtime_id，跳过 pick_engine，不换机器
     if local_only:
@@ -1792,6 +1838,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         log.info(f"[redispatch] seq={seq} local_only: same-machine retry on rid={_orig_rid} task={_new_task_id} by={user.get('username','')}")
         _mark_reissue_success(seq)
         return _redispatch_success(_new_task_id, seq, local_only=True,
+                                   prior_task=old,
                                    token_reissued=bool(_tok_reissued))
 
     # 3) 分支处理
@@ -2309,6 +2356,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         "message": f"重派出出口缺少有效任务 id（seq={seq}，入队收口被旁路）"})
                 # Issue #521：终态重建的实际有效任务 = 新任务，回执不得再返回旧（终态）task_id
                 _effective_task_id = _new_task_id
+                # Issue #4412（QA 第二轮）：旧任务快照交给回执，retry_preview 基于
+                # 旧任务生成（historical_attempts / 幂等键不随新任务归零）。
+                _prior_task = old
                 # If local direct engine, trigger direct execution (no worker will claim)
                 # Issue #253 改动1 守卫：_rid=0 时禁止触发直跑。runtime_credential_id(0) 返回 None，
                 # None or 0 → _cid=0 → _is_local_direct 误判 True → 空 engine_id=0 直跑。
@@ -2450,6 +2500,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                    note="重派未产生新 agent 任务（事件级/引导级重建路径）",
                                    token_reissued=bool(_tok_reissued))
     return _redispatch_success(_effective_task_id, seq,
+                               prior_task=_prior_task,
                                token_reissued=bool(_tok_reissued))
 
 
@@ -3478,11 +3529,13 @@ def flow_reset(seq: int, body: FlowResetBody, request: Request):
     return {"ok": True, "stage": to_stage, "cancelled": cancelled}
 
 
-@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters.")
+@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).")
 def list_events(owner: str, repo: str,
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=100),
                       status: str = Query("", pattern="^(pending|running|completed|failed)?$"),
+                      issue: Annotated[str | None, Query(description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result")] = None,
+                      seq: Annotated[int | None, Query(ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored")] = None,
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates_ci, same_repo_key
     repo_key = to_repo_key(f"{owner}/{repo}")
@@ -3509,10 +3562,35 @@ def list_events(owner: str, repo: str,
     _rk_placeholders = ",".join("?" * len(_repo_keys))
 
     where_clauses = [f"e.repo_key IN ({_rk_placeholders})"]
-    params = _repo_keys
+    params = list(_repo_keys)
     if status:
         where_clauses.append("e.status=?")
         params.append(status)
+    # Issue #4162：可选 issue 过滤——归一化/候选集**只**经内核
+    # （canonical_issue_ref / issue_id_candidates），本路由不再内联 # 处理规则；
+    # #pr_<n> 形态原样透传；空或 #0 直接返回空结果（显式过滤意图，不回退全量）。
+    # 判据用 `is not None`（Annotated 声明的默认值就是 None，不依赖 isinstance 猜默认对象）。
+    if issue is not None:
+        _issue_ids = issue_id_candidates(issue)
+        if not _issue_ids or canonical_issue_ref(issue) == "#0":
+            return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
+        where_clauses.append(f"e.issue_id IN ({','.join('?' * len(_issue_ids))})")
+        params.extend(_issue_ids)
+        # QA P2-1：与 issues 视图同口径——issues 的 _group_events_by_issue 排除
+        # entity_type='pull_request'（Issue #252），PR 类事件以「关联 issue 的 #N +
+        # entity_type='pull_request'」落库（event_pipeline.py:2880/2940-2945）。
+        # 此处若只按 issue_id 匹配，同一 Issue 的事件数就会大于
+        # issues detail.events_count / issues events.total，文档「与 issues 视图计数一致」
+        # 随之失真。`#pr_<n>` 伪 id 不受该条影响（伪 id 行本身即 PR 实体，走透传分支）。
+        # COALESCE：历史行 entity_type 可能为 NULL，`!=` 会把 NULL 行一并误杀。
+        if not is_pr_subscription_ref(issue):
+            where_clauses.append("COALESCE(e.entity_type,'')!='pull_request'")
+    # Issue #4162：可选 seq 过滤——按 e.seq 精确匹配（0/1 命中）。
+    # 授权收敛：e.repo_key IN (...) 候选集条件恒在前面，seq 只在授权集合内收窄，
+    # 不构成跨仓库越权读取；与 issue 同时给出时按 AND 组合（不一致 → 空结果）。
+    if seq is not None:
+        where_clauses.append("e.seq=?")
+        params.append(seq)
 
     where_sql = " AND ".join(where_clauses)
 
@@ -3522,7 +3600,9 @@ def list_events(owner: str, repo: str,
             c.execute(f"SELECT COUNT(*) FROM events e WHERE {where_sql}", params)
             total = c.fetchone()[0]
 
-            offset = (page - 1) * page_size
+            # Issue #4162：seq 精确取回（0/1 命中）时跳过分页偏移——
+            # ?seq=S&page=2 仍应取到该事件，而不是被 offset 推空
+            offset = 0 if seq is not None else (page - 1) * page_size
             # Issue #476：列表补 result / issue_id / task_id（LEFT JOIN 取最新 task）
             # result 摘要由前端截断展示；task_id 为空表示未关联任务（仍可跳 Issue）
             c.execute(
@@ -3539,9 +3619,11 @@ def list_events(owner: str, repo: str,
                 for r in c.fetchall()
             ]
         except Exception:
-            return {"events": [], "total": 0, "page": page, "page_size": page_size}
+            return {"events": [], "total": 0, "page": page, "page_size": page_size, "seq_scope": "live"}
 
-    return {"events": events, "total": total, "page": page, "page_size": page_size}
+    # Issue #4162：seq 作用域显式标注——本视图 seq 为本部署 events 表全局单调序号
+    # （跨实例/跨环境不保证相同）；archive 序列另属一个域（seq_source=archive）
+    return {"events": events, "total": total, "page": page, "page_size": page_size, "seq_scope": "live"}
 
 
 # ===== Issue #596 P1：B 进程操作端点子路由（ops_router） =====

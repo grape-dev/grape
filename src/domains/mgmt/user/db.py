@@ -2069,6 +2069,29 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
         } for r in rows]
 
 
+def list_owned_managed_repos(owner_names: list[str]) -> list[str]:
+    """已托管且 `repo_owner` 命中给定账号名的仓库 key（`user_repos` 缓存缺失时的兜底归属）。
+
+    `user_repos` 是 VCS 同步产物，漏同步时本人名下仓库会在可见性口径里消失；
+    托管关系（`managed_repos`）是硬事实，按 owner 名兜底补齐。
+    """
+    names = sorted({str(n or "").strip().lower() for n in (owner_names or []) if str(n or "").strip()})
+    if not names:
+        return []
+    ph = ",".join("?" * len(names))
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_owner) IN ({ph})",
+                      tuple(names))
+            rows = c.fetchall()
+            _mg_db.commit()
+        return sorted({str(r[0]) for r in rows if r and r[0]})
+    except Exception as e:
+        log.warning(f"list_owned_managed_repos failed: {e}")
+        return []
+
+
 def update_managed_repo_admin(user_id: int, repo_key: str, is_admin: bool) -> bool:
     """更新该用户在 user_repos 的管理员状态（用户级）"""
     from src.kernel.repo_key import to_repo_key
@@ -3699,14 +3722,33 @@ def normalize_webhook_address(url: str) -> str:
     return f"{_scheme}://{_netloc}{_path}"
 
 
+def webhook_authority_provider(repo_key: str) -> str:
+    """repo_key → 该仓平台的 webhook 权威路径提供方（无前缀按 gitcode）。
+
+    Issue #4241 补：权威地址必须按仓库自己的平台重建。不带 provider 时权威地址恒为
+    get_webhook_url() 的 gitcode 路径，GitHub（及 gitee/gitlab）仓的 hook 明明注册在
+    /webhook/github，却被拿去和 /webhook/gitcode 比对，恒判 stale（修复入口于是把
+    本来健康的 hook 反复删了重建）。
+    """
+    from src.kernel.repo_key import parse_repo_key
+    try:
+        return parse_repo_key(repo_key or "")[0] or "gitcode"
+    except Exception:  # noqa: BLE001 - 脏 key 只影响判定精度，不能把三态判定打崩
+        return "gitcode"
+
+
 def webhook_state_for_row(webhook_id: int, registered_url: str,
-                          authority_url: str = "") -> str:
+                          authority_url: str = "", provider: str = "") -> str:
     """Issue #4241 三态判定（纯函数，零远程调用）：ok / stale / absent / unknown。
 
     - absent：webhook_id 为空/0（从未建立 hook）
     - unknown：已建 hook 但落盘地址为空（存量行）或权威地址未配置——无判据，不误报 stale
     - stale：落盘地址与权威地址前缀不一致（地址漂移，实际投递大概率已坏）
     - ok：落盘地址与权威地址一致（含 hook 全路径 == 权威基址 + 平台路径）
+
+    provider 传了就按该平台重建权威路径（/webhook/github 等）。不带 provider 时
+    权威地址恒为 get_webhook_url() 的 gitcode 路径，导致 GitHub（及 gitee/gitlab）
+    仓库的 hook 明明注册在 /webhook/github，却被判成 stale。
     """
     try:
         _hid = int(webhook_id or 0)
@@ -3717,8 +3759,10 @@ def webhook_state_for_row(webhook_id: int, registered_url: str,
     _registered = normalize_webhook_address(registered_url)
     if not _registered:
         return "unknown"
-    _authority = normalize_webhook_address(authority_url if authority_url
-                                           else get_webhook_url())
+    _auth_raw = authority_url if authority_url else get_webhook_url()
+    if provider:
+        _auth_raw = _rebuild_webhook_url_for_provider(_auth_raw, provider)
+    _authority = normalize_webhook_address(_auth_raw)
     if not _authority:
         return "unknown"
     if _registered == _authority or _registered.startswith(_authority + "/"):
@@ -3756,7 +3800,8 @@ def webhook_state(repo_key: str) -> str:
         return "unknown"
     if not row:
         return "absent"
-    return webhook_state_for_row(row[0], row[1], get_webhook_url())
+    return webhook_state_for_row(row[0], row[1], get_webhook_url(),
+                                 provider=webhook_authority_provider(repo_key))
 
 
 def detect_webhook_from_host(host: str, forwarded_host: str = "", forwarded_proto: str = "") -> str:

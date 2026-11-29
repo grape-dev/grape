@@ -137,12 +137,14 @@ Grape 执行实例，用 JWT / API Key 携带 `issue_number` + `node` + `reposit
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；API Key / JWT → 403） |
 | 入参 | 无（`session_key` 自动定位） |
-| 出参 | `{task: {id, status, agent_type, skill, event_seq, result_text, errors, exit_code, 时间, repo_key, issue: {id, issue_number, title, assignee, stage, status, scene_id, url}, events_count, latest_event}}` |
+| 出参 | `{task: {id, status, agent_type, skill, event_seq, result_text, errors, exit_code, 时间, repo_key, issue: {id, issue_number, title, assignee, stage, status, scene_id, url}, events_count, latest_event, events_read_error?}}` |
 | 返回 | 200；401 未认证；403 非 session / 仓库作用域不匹配；404 任务不存在 |
 
 > - **`issue`**：关联需求（`agent_tasks.issue_id` → `issue` 表）；`url` 为 GitCode/GitHub 该 issue 链接。
 > - **`latest_event`**：`events` 表按 `repo_key + #issue_number` 的最新事件（seq 升序末条）。
 > - **不含 `prompt`**：prompt 是指令/知识性内容，Agent 在 Worker 工作区已可读，服务端不下发。
+> - **`events_read_error`（Issue #4162）**：事件聚合读失败时 `events_count` 仍为 0，但同时带
+>   `events_read_error: true`——区分「确实没有事件」与「本次读不到事件」（与 `issues list/detail/pipeline` 同标识）。
 
 ---
 

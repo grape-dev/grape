@@ -81,6 +81,9 @@ EXPECTED_PUBLIC = {
     "repos_connection_delete": ("delete", "/api/repos/{provider}/connection"),
     "repos_create_targets": ("get", "/api/repos/create-targets"),
     "auth_platform_links": ("get", "/api/auth/platform-links"),
+    # [基址刷新 2026-11-25] weekly-mys 新增只读 /api/engines/meta（descriptor 派生），
+    # 实现已带 operation_id/summary/security，但契约副本与清单未同步，重生成后补录。
+    "engines_meta": ("get", "/api/engines/meta"),
     # 误完成回退端点（arch-weekly-11 新增，实现已带 operation_id/summary/security）
     "issues_reopen": ("post", "/api/issues/{issue_id}/reopen"),
     # [rebase 2026-11-12] uuid+沙箱+#1208 线新增对外端点（42 个：沙箱管理/凭据/LLM 凭据/绑定/selector 预览）
@@ -256,6 +259,7 @@ EXPECTED_PUBLIC = {
     "issues_resume": ("post", "/api/issues/{issue_id}/resume"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
+    "issues_workspace_reset": ("post", "/api/issues/{issue_id}/workspace/reset"),
     "issues_start": ("post", "/api/issues/{issue_id}/start"),
     "issues_status": ("put", "/api/issues/{issue_id}/status"),
     "issues_status_get": ("get", "/api/issues/{issue_id}/status"),
@@ -562,6 +566,10 @@ EXPECTED_PUBLIC = {
     "plugins_upload": ("post", "/api/plugins/upload"),
     "plugins_validate_consistency": ("post", "/api/plugins/validate-consistency"),
     "plugins_versions": ("get", "/api/plugins/by-id/{plugin_id}/versions"),
+    # —— 本批发版新增端点（PR #2372 载荷）——
+    "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
+    "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
+    "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

@@ -267,7 +267,8 @@ def rotate_session_token(*, session_key: str, repo_key: str, agent_type: str,
 # - 前缀 `tko_` + kind='takeover'，与 worker 的 `tk_`（kind='worker'）**互不通用**：
 #   两个 verify 各自带 kind 过滤，拿错前缀一律 None。
 # - 但「互不通用」只约束 verify 的 kind 过滤，不约束能力位：两者都是 repo 域会话凭据，
-#   `src/api/auth_caps.CAPABILITIES` 里 repo_session 均为 True（agent_self 仅 tk_）。
+#   `src/api/auth_caps.CAPABILITIES` 里 repo_session 均为 True（agent_self 仅 tk_；
+#   review_decide 两者皆 True —— Issue #4359：接管可承接 review-pass/reject）。
 #   因此 git-credential / workspace / git-repo 传输等 repo 域端点统一按
 #   `has_capability(user, REPO_SESSION)` 判定，**禁止再硬编码 auth_type == 'session_token'**
 #   （Issue #3620：该硬编码曾把 tko_ 挡在 git-credential 外）。tko_ 另做 repo_key 仓级校验。

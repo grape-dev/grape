@@ -81,7 +81,7 @@ def test_update_issue_owner_path_url_gitcode(monkeypatch):
     """gitcode：PATCH URL 走官方 owner-path 形态（无 repo 段），body.repo=owner/repo 全称。"""
     calls = _patch_transport(monkeypatch)
     gra.update_issue("grape-dev", "grape", 640,
-                     gra.IssueUpdateBody(labels="P1"), user=_USER, p="gitcode")
+                     gra.IssueUpdateBody(labels=["P1"]), user=_USER, p="gitcode")
     patches = [c for c in calls if c["method"] == "PATCH"]
     assert len(patches) == 1
     url = patches[0]["url"]
@@ -96,7 +96,7 @@ def test_update_issue_owner_path_url_gitee_bare_repo_name(monkeypatch):
     """gitee：PATCH URL 同 owner-path 契约，但 body.repo 必须是纯仓库名（全称 404）。"""
     calls = _patch_transport(monkeypatch)
     gra.update_issue("grape-dev", "grape", 640,
-                     gra.IssueUpdateBody(labels="P1"), user=_USER, p="gitee")
+                     gra.IssueUpdateBody(labels=["P1"]), user=_USER, p="gitee")
     patches = [c for c in calls if c["method"] == "PATCH"]
     assert len(patches) == 1
     url = patches[0]["url"]
@@ -111,7 +111,7 @@ def test_update_issue_github_keeps_repo_path(monkeypatch):
     """github 无开关 → 维持 /repos/{owner}/{repo}/issues/{number} 通用形态（零回归）。"""
     calls = _patch_transport(monkeypatch)
     gra.update_issue("grape-dev", "grape", 640,
-                     gra.IssueUpdateBody(labels="P1"), user=_USER, p="github")
+                     gra.IssueUpdateBody(labels=["P1"]), user=_USER, p="github")
     patches = [c for c in calls if c["method"] == "PATCH"]
     assert len(patches) == 1
     assert patches[0]["url"].startswith(f"{github.API_BASE}/repos/grape-dev/grape/issues/640")

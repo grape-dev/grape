@@ -182,6 +182,8 @@ test('submitBetaApply 成功后 sessionStorage 被清空', (done) => {
   app.openBetaApply();
   dom.getElementById('betaAccountName').value = 'submituser';
   dom.getElementById('betaEmail').value = 'ok@test.com';
+  // Issue #4961：申请理由必填——空理由会在发请求前被拦下，sessionStorage 也不会被清空
+  dom.getElementById('betaReason').value = 'agent pipeline trial';
   app.baSelectIdentity('student');
   // app.js 的 _baRadio/_baChecks 用 document.querySelector（全局），需 mock
   dom.querySelector = (sel) => {

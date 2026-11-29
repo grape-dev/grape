@@ -684,7 +684,9 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                 "artifacts_warnings": _gate_warnings}
     _cur = _svc.get_task(task_id) or {}
     _cur_status = _cur.get("status") or "queued"
-    if _cur_status in ("completed", "failed", "cancelled", "timeout_failed"):
+    # Issue #4412（QA 第二轮）：自报终态清单收敛到 TASK_TERMINAL_STATUSES 单源
+    # （含 blocked）——不再各留一份字面量副本导致迟报漏认。
+    if _cur_status in _svc.TASK_TERMINAL_STATUSES:
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
                 "self_reported": True, "artifacts_warnings": _gate_warnings}
     return {"ok": True, "task_id": task_id, "status": _cur_status, "self_reported": True,
@@ -754,11 +756,15 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     if _num:
         try:
             from src.domains.runtime.routes.issues import (_group_events_by_issue,
+                                                          _group_read_failed,
                                                           _issue_group_events)
             # Issue #4341：桶键 = `<provider>:<ident>`，取值走单一助手
             # （此前传裸字符串 repo_key，`repo_keys + params` 直接 TypeError 被吞，
-            # events_count/latest_event 恒空）
+            # events_count/latest_event 恒空）；Issue #4162（QA P2-2）语义由助手统一承接
+            # （读失败→events_read_error 标识，不把 DB 抖动说成「没有事件」）。
             group = _group_events_by_issue([_repo])
+            if _group_read_failed(group):
+                task["events_read_error"] = True
             evs = _issue_group_events(group, [_repo], _num) or []
             task["events_count"] = len(evs)
             task["latest_event"] = evs[-1] if evs else None

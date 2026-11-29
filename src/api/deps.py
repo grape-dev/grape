@@ -518,6 +518,29 @@ def require_org_member(request: Request, user: dict = Depends(get_current_user_o
     role = get_member_role(str(user.get("id") or ""), org_id)
     return {**user, "org_id": org_id, "org_role": role}
 
+def require_org_member_or_admin(request: Request) -> dict:
+    """组织成员 + 管理台联合依赖（Issue #4422 global 凭据收口 · N1）。
+
+    普通登录用户 / API Key：完整走 require_org_member 语义——先经
+    get_current_user_or_api_key_or_admin 解析身份（若为管理台 JWT 直接以 admin
+    身份返回，不进 grape_accounts 查询），非 admin 身份再解析组织上下文
+    （X-Org-ID / X-Org-Slug / query 回退 + 非成员 403），返回带
+    org_id/org_role 的用户字典。
+
+    管理台 JWT（token_type='admin'）：管理台账号不在 grape_accounts 体系，
+    组织语义对它不存在——显式返回 org_id=''/org_role='admin'，不把 admin id
+    送进 grape_accounts 组织解析（那里会查不到个人组织而产生噪声）。
+    """
+    user = get_current_user_or_api_key_or_admin(request)
+    if str(user.get("token_type") or "") == "admin":
+        return {**user, "org_id": "", "org_role": "admin"}
+    from src.api.org_context import resolve_org_context
+    from src.domains.mgmt.user.org_db import get_member_role
+    org_id = resolve_org_context(request, str(user.get("id") or ""))
+    role = get_member_role(str(user.get("id") or ""), org_id)
+    return {**user, "org_id": org_id, "org_role": role}
+
+
 def require_path_org_member(user_id: str, org_id: str) -> str:
     """路径型组织接口鉴权（Issue #381 / #395）：鉴权对象必须是路径里的 org_id。
 

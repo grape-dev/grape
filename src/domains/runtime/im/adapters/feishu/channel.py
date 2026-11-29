@@ -110,7 +110,8 @@ def _ws_failure(app_id: str, exc: BaseException) -> ChannelError:
 
 # 解析/帧辅助（原 feishu_async.py 抽出，见专题当前无 legacy 依赖）；
 # seen 去重持久化在中立 seen_store（BotContext 也用同一份实现）。
-from .wire import _build_ack_frame, _get_header, _parse_card_action, _parse_event  # noqa: E402
+from .wire import (_build_ack_frame, _get_header, _parse_card_action, _parse_event,
+                    apply_card_chat_type)  # noqa: E402
 from ...seen_store import (  # noqa: E402
     _cleanup_seen_msg_ids, _load_seen_msg_ids, _persist_seen_msg_id,
 )
@@ -182,6 +183,7 @@ class FeishuChannel(Channel):
         seen_persist: Callable = _persist_seen_msg_id,
         seen_cleanup: Callable = _cleanup_seen_msg_ids,
         bot_info_fetcher: BotInfoFetcher | None = None,
+        chat_kind_fetcher: Callable[[str], Any] | None = None,
         max_concurrent: int = 20,
         idle_reconnect_secs: float = IDLE_RECONNECT_SECS,
         ping_interval: float = PING_INTERVAL,
@@ -195,6 +197,8 @@ class FeishuChannel(Channel):
         self._seen_persist = seen_persist
         self._seen_cleanup = seen_cleanup
         self._bot_info_fetcher = bot_info_fetcher
+        # 卡片回调没有 chat_type：装配层注入 chat_id → 是否群 的回查函数（可为 async）
+        self._chat_kind_fetcher = chat_kind_fetcher
         # 本 app 的 bot 身份（open_id/user_id）：@ 判定用，建连后解析一次并缓存
         self._bot_open_id = ""
         self._bot_user_id = ""
@@ -319,6 +323,9 @@ class FeishuChannel(Channel):
                                 parsed = _parse_card_action(event_data)
                             if not parsed:
                                 continue
+                        # 卡片回调解析不出群/私聊：回查会话再判定（群里点按钮必须按群处理）
+                        if parsed.get("_action_token"):
+                            parsed = await apply_card_chat_type(parsed, self._chat_kind_fetcher)
 
                         # @ 判定：群消息只有 mentions 命中本 bot 才算点名；
                         # @所有人 默认不算（FEISHU_REPLY_ON_MENTION_ALL=1 可放开）。

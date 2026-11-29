@@ -78,20 +78,6 @@ collect_ignore_glob = ["api/playwright/*.py"]
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _ensure_test_db():
-    """确保测试库存在且已初始化（创建表）。
-
-    库文件的重建（删除历史残留）已上移到本文件模块级、import 期执行——必须早于任何
-    测试模块 module-level 打开 src.kernel.session_manager.db，否则建表会落进被 unlink 的旧
-    inode，磁盘路径上留下零表空库（详见模块顶部注释）。此处只负责建表。
-    """
-    # S106：文件删除已上移到 conftest 导入期（见上），此处只做建表初始化
-    from src.api.db_setup import init_database
-    init_database()
-    yield
-
-
-@pytest.fixture(scope="session", autouse=True)
 def _bind_kernel_ports(_ensure_test_db):
     """把 kernel 端口绑定到真实域实现（生产在进程启动时做同一件事）。
 
@@ -102,6 +88,20 @@ def _bind_kernel_ports(_ensure_test_db):
     from src.api.contracts_wiring import ensure_bound
 
     ensure_bound()
+    yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_test_db():
+    """确保测试库存在且已初始化（创建表）。
+
+    库文件的重建（删除历史残留）已上移到本文件模块级、import 期执行——必须早于任何
+    测试模块 module-level 打开 src.kernel.session_manager.db，否则建表会落进被 unlink 的旧
+    inode，磁盘路径上留下零表空库（详见模块顶部注释）。此处只负责建表。
+    """
+    # S106：文件删除已上移到 conftest 导入期（见上），此处只做建表初始化
+    from src.api.db_setup import init_database
+    init_database()
     yield
 
 
@@ -123,12 +123,9 @@ def _reset_db_path():
     """每个测试前重置 DEVOPS_DB_PATH。
 
     防止其他测试模块 import 时改 env 导致后续测试拿到错误路径。
-
-    ⚠ 这里**不**调 reset_db_connection()。试过（2026-11-19）：在每个用例前重置连接
-    会让 test_knowledge_board.py 从 24 passed 掉到 20 failed——那些用例依赖 session
-    级 fixture 建立的那条连接上尚未 commit 的状态（账号行等），重置后读到的是库文件
-    里的旧内容。session_manager 的惰性连接只保证「import 不建连」，换库后的重连要由
-    真正重建库的地方显式触发，不能挂在逐用例 fixture 上。
+    注意：不重绑 session_manager.db 连接——73 个模块在 module level 导入了 db，
+    重绑 session_manager.db 不会更新它们的引用，反而导致写读不一致。
+    依赖 _ensure_test_db session fixture 在 session 开始时用正确 env 初始化表。
     """
     _test_db = os.path.join(ROOT, "data", "test_sessions.db")
     os.environ["DEVOPS_DB_PATH"] = _test_db
@@ -264,14 +261,13 @@ def redispatch_mem_db(monkeypatch):
         id INTEGER PRIMARY KEY, name TEXT, status TEXT DEFAULT 'offline',
         healthy INTEGER DEFAULT 0, installed INTEGER DEFAULT 0, credential_id INTEGER DEFAULT 0,
         last_seen_at TEXT, scope TEXT DEFAULT '', busy_slots INTEGER DEFAULT 0,
-        max_concurrent INTEGER DEFAULT 4, probe_status TEXT DEFAULT '',
-        /* 沙箱迁移列（service.get_task JOIN 只读）——arch-weekly-11 整线合并补齐 */
-        provider TEXT DEFAULT '', runtime_type TEXT DEFAULT 'local', runtime_info TEXT DEFAULT '',
-        engine_uid VARCHAR(36) DEFAULT NULL
+        max_concurrent INTEGER DEFAULT 4, probe_status TEXT DEFAULT ''
     );
     CREATE TABLE runtime_credentials (
         id INTEGER PRIMARY KEY, scope TEXT DEFAULT 'global', owner_id TEXT DEFAULT '',
-        owner_name TEXT DEFAULT '', device_name TEXT DEFAULT '', status TEXT DEFAULT 'active'
+        owner_name TEXT DEFAULT '', device_name TEXT DEFAULT '', status TEXT DEFAULT 'active',
+        provider TEXT DEFAULT '', runtime_type TEXT DEFAULT 'local', runtime_info TEXT DEFAULT '',
+        engine_uid VARCHAR(36) DEFAULT NULL
     );
     CREATE TABLE engine_capabilities (
         runtime_id INTEGER, tag TEXT, max_concurrent INTEGER DEFAULT 4, enabled INTEGER DEFAULT 1

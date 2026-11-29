@@ -15,7 +15,7 @@ import pytest
 from fastapi import HTTPException
 
 from src.api.auth_caps import (
-    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, REPO_SESSION, USER_SCOPE,
+    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, REPO_SESSION, REVIEW_DECIDE, USER_SCOPE,
     has_capability,
 )
 from src.api.deps import require_jwt_only, require_no_session_token
@@ -26,7 +26,7 @@ def _user(auth_type: str) -> dict:
             "token": "x", "token_type": auth_type}
 
 
-ALL_CAPS = (REPO_SESSION, AGENT_SELF, USER_SCOPE, INTERACTIVE_ONLY)
+ALL_CAPS = (REPO_SESSION, AGENT_SELF, REVIEW_DECIDE, USER_SCOPE, INTERACTIVE_ONLY)
 ALL_TYPES = ("session_token", "takeover", "api_key", "jwt", "internal")
 
 
@@ -41,21 +41,26 @@ def test_matrix_shape():
     # worker 会话：能干 agent 的活，不能做人才能做的管理
     ("session_token", REPO_SESSION, True),
     ("session_token", AGENT_SELF, True),
+    ("session_token", REVIEW_DECIDE, True),
     ("session_token", USER_SCOPE, False),
     ("session_token", INTERACTIVE_ONLY, False),
-    # 接管会话：只有 repo 会话能力（关键：不能自证 agent、不能做管理）
+    # 接管会话：repo 会话能力 + review 决策（Issue #4359），不能自证 agent、不能做管理
     ("takeover", REPO_SESSION, True),
     ("takeover", AGENT_SELF, False),
+    ("takeover", REVIEW_DECIDE, True),
     ("takeover", USER_SCOPE, False),
     ("takeover", INTERACTIVE_ONLY, False),
     # 用户 API Key
     ("api_key", REPO_SESSION, False),
+    ("api_key", REVIEW_DECIDE, False),
     ("api_key", USER_SCOPE, True),
     ("api_key", INTERACTIVE_ONLY, False),
     # JWT
+    ("jwt", REVIEW_DECIDE, False),
     ("jwt", USER_SCOPE, True),
     ("jwt", INTERACTIVE_ONLY, True),
     # 内部调用（autopilot 派发）
+    ("internal", REVIEW_DECIDE, False),
     ("internal", USER_SCOPE, True),
     ("internal", INTERACTIVE_ONLY, False),
 ])
