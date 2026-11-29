@@ -216,6 +216,44 @@ class WorkspaceBaselineError(Exception):
         return line
 
 
+# Issue #5056：远端没有可校验的默认基线（origin/main、origin/master 均缺失）。
+# 旧实现回退到未校验的 'main'，建树时 `fatal: Not a valid object name: 'origin/main'`
+# 被误记成 WORKSPACE_WORKTREE_CONFLICT；这里显式失败并带专用 error_code，文案含
+# 「无可校验基线」，并附 requested 候选与各候选的 show-ref 结果，便于运维定位。
+WORKSPACE_BASELINE_UNAVAILABLE = "WORKSPACE_BASELINE_UNAVAILABLE"
+
+
+class WorkspaceBaselineUnavailableError(Exception):
+    """无可校验的默认基线：origin/main、origin/master 的 show-ref 均未通过。"""
+
+    error_code = WORKSPACE_BASELINE_UNAVAILABLE
+
+    def __init__(self, base, requested="", candidates=("main", "master"),
+                 details=None):
+        self.base = base or ""
+        self.requested = (requested or "").strip()
+        self.candidates = tuple(candidates or ("main", "master"))
+        self.details = dict(details or {})
+        super().__init__(self._build_message())
+
+    def _build_message(self) -> str:
+        show_ref = ",".join(
+            f"{c}:{self.details.get(c, 'unknown')}" for c in self.candidates)
+        return (f"无可校验基线：repo_base={self.base or '-'} "
+                f"requested={self.requested or '-'} "
+                f"candidates={','.join(self.candidates)} show_ref={show_ref} "
+                f"error_code={WORKSPACE_BASELINE_UNAVAILABLE}")
+
+    def to_dict(self) -> dict:
+        return {
+            "base": self.base,
+            "requested": self.requested,
+            "candidates": list(self.candidates),
+            "details": dict(self.details),
+            "error_code": WORKSPACE_BASELINE_UNAVAILABLE,
+        }
+
+
 # Issue #4023：worker 只把 str(error) 回传服务端（client.fail body.error），fail_task
 # 收到的基线错误是字符串而非对象；按固定 `key=value` 词法还原结构化字段，使日志
 # 单行与 JSON 落库在「对象来源 / 字符串来源」两条路径上同构。
@@ -506,8 +544,10 @@ def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
     返回 (resolved, requested, fallback_reason)：
     - requested = 场景注入值（env `GRAPE_WORK_BRANCH` → 场景 DB），可能为空；
     - resolved = **已核实在 bare mirror 中存在 `refs/remotes/origin/<resolved>`** 的基线，
-      requested 不可用（不存在/未配置）时回退默认分支（main → master → main 兜底），
+      requested 不可用（不存在/未配置）时回退默认分支（main → master），
       回退为显式可见事件 `workspace.baseline_fallback`；
+    - main/master 均不可校验时抛 `WorkspaceBaselineUnavailableError`（#5056），
+      不再回退未校验的 `main`；
     - fallback_reason 非空即说明发生过回退，闸门与错误文本据此可溯源。
 
     PR #1176 的 Critical（expected 被注入值直接覆盖、回退结果不参与判定）由此消除：
@@ -528,7 +568,9 @@ def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
         reason = "not_in_remote"
     else:
         reason = "no_requested_baseline"
-    resolved = _default_base_branch(base, token, "", "")
+    # #5056：把 requested 一并交给统一解析入口，双缺失时异常详情可同时落
+    # requested 候选与 main/master 的 show-ref 结果。
+    resolved = _default_base_branch(base, token, "", requested)
     if requested:
         # 只有「注入了基线但不可用」才需要显式回退事件；未注入基线属正常默认选择（不刷日志）
         log.warning(f"workspace.baseline_fallback requested={requested} "
@@ -1359,7 +1401,7 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
     return last
 
 def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
-                     agent_type: str = "") -> str | None:
+                     agent_type: str = "", work_branch: str = "") -> str | None:
     """确保本机 bare 基线存在并刷新（每机懒建立）。
 
     用 `git init --bare` + refspec 拉取到 `refs/remotes/origin/*`，而非 `--mirror`：
@@ -1368,6 +1410,9 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     Issue #3923：``issue_num``/``agent_type`` 下传后，init/remote add/fetch/异常各失败
     路径直接把现场写到 (repo, issue, agent) 三元组键——并发任务各自持有自己的 git
     原文，互不覆盖；不传时回落仓级键（历史行为）。
+    Issue #5056：``work_branch`` 下传后，裸仓 HEAD 用的基线与 ``ensure_issue_worktree``
+    的 ``_resolve_base_branch`` 共用同一解析入口（resolved/requested/reason），
+    禁止此处再自行传未校验的 ``main``。
     """
     base = repo_base_dir(repo_key)
     url = clone_url_for(repo_key)
@@ -1434,8 +1479,16 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             # `ref: refs/remotes/origin/<baseline>`（远程跟踪引用），此后每次
             # `git worktree add` 都必然 `fatal: HEAD not found below refs/heads!`。
             # 建树前先校验并自愈，避免把 git 侧故障带进归因阶段。
+            # Issue #5056：与 ensure_issue_worktree 共用同一解析入口，双缺失显式失败。
+            try:
+                _resolved, _req, _reason = _resolve_base_branch(
+                    base, token, repo_key, env_work_branch=work_branch)
+            except WorkspaceBaselineUnavailableError as _bu:
+                _mark_baseline_unavailable(repo_key, issue_num=issue_num,
+                                           agent_type=agent_type, err=_bu)
+                return None
             _head = ensure_bare_head(
-                base, _default_base_branch(base, token, repo_key), token=token,
+                base, _resolved, token=token,
                 repo_key=repo_key, stage="ensure_repo_base")
             if not _head.get("ok"):
                 log.warning(f"repogit bare HEAD unusable {repo_key}: {_head.get('detail', '')}")
@@ -1876,33 +1929,67 @@ def resolve_work_branch(repo_key: str, configured: str, token: str = "") -> tupl
     return fallback, note
 
 
-def _default_base_branch(base: str, token: str = "", repo_key: str = "", env_work_branch: str = "") -> str:
+def _has_any_origin_ref(base: str, token: str = "") -> bool:
+    """bare 基线是否已有任意 `refs/remotes/origin/*`（#5056 区分空仓与无可校验基线）。
+
+    真实空仓（远端 0 分支）沿用既有 empty_repo 归因：凭据再好也建不出树。只有
+    「仓库有分支、但 main/master 都不存在」才按无可校验基线显式失败。
+    """
+    r = _run_git(["-C", base, "for-each-ref", "--count=1", "--format=%(refname)",
+                  "refs/remotes/origin"], token=token)
+    return bool(r is not None and r.returncode == 0 and (r.stdout or "").strip())
+
+
+def _default_base_branch(base: str, token: str = "", repo_key: str = "",
+                         env_work_branch: str = "") -> str:
     """推断默认分支：优先 env work_branch → 场景 DB work_branch → main/master 兜底。
 
     env_work_branch 由 API 服务器从 MySQL 读取后通过 env_extra 注入（worker 端无 MySQL，
     本地 sqlite 的 managed_repos 为空表，_read_scene_work_branch 读不到）。
+
+    Issue #5056：main/master 的 `show-ref --verify` 均未通过（且仓库并非空仓）时抛
+    `WorkspaceBaselineUnavailableError`，不再返回未校验的 'main'——旧行为会让建树
+    在 `git worktree add … origin/main` 阶段以 `fatal: Not a valid object name` 失败，
+    并被误记成 WORKSPACE_WORKTREE_CONFLICT。
     """
     # 1. 优先读环境变量注入的 work_branch（API 服务器从 MySQL 读取后注入）
     _wb = env_work_branch
     # 2. 环境变量没有 → 读本地 DB（API 服务器直连 MySQL 时有效）
     if not _wb and repo_key:
         _wb = _read_scene_work_branch(repo_key)
+    candidates = ("main", "master")
+    details = {}
     if _wb:
         # 校验该分支在远程存在（避免配置错误导致 worktree 失败）
         r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
                       f"refs/remotes/origin/{_wb}"], token=token)
+        details[_wb] = "ok" if (r is not None and r.returncode == 0) else (
+            "missing" if r is not None else "probe_failed")
         if r is not None and r.returncode == 0:
             return _wb
         log.warning(f"repogit: scene work_branch '{_wb}' not found in remote, fallback to default")
-    # 3. 兜底
-    for cand in ("main", "master"):
-        r = _run_git(["-C", base, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{cand}"], token=token)
+    # 3. 兜底：main → master（逐个 show-ref 校验并记录结果）
+    for cand in candidates:
+        r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
+                      f"refs/remotes/origin/{cand}"], token=token)
+        details[cand] = "ok" if (r is not None and r.returncode == 0) else (
+            "missing" if r is not None else "probe_failed")
         if r is not None and r.returncode == 0:
             return cand
-    # 基线口径要求 expected 已核实；此处两端均缺失时仅兜底（保留既有行为），显式告警
+    # 4. 真空仓（远端 0 分支）保留既有 empty_repo 归因，不误报成「无可校验基线」
+    if not _has_any_origin_ref(base, token=token):
+        log.warning(f"repogit: no verified default branch in {base} "
+                    f"(origin/main, origin/master missing; repository has no origin refs), "
+                    f"fallback unverified 'main'")
+        return "main"
+    # 5. 有分支但 main/master 均不可校验 → 显式失败（不再冒充冲突码）
     log.warning(f"repogit: no verified default branch in {base} "
-                f"(origin/main, origin/master missing), fallback unverified 'main'")
-    return "main"
+                f"(origin/main, origin/master missing), raise baseline_unavailable "
+                f"requested={_wb or '-'} show_ref={details}")
+    # 失败现场同时带上 requested 候选（若存在），便于区分「配置错分支」与「仓库无 main/master」
+    _cand_list = tuple(dict.fromkeys(([_wb] if _wb else []) + list(candidates)))
+    raise WorkspaceBaselineUnavailableError(
+        base, requested=_wb, candidates=_cand_list, details=details)
 
 def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
     """写 GIT_ASKPASS 辅助脚本：从环境变量读 token，token 不落盘。
@@ -3798,6 +3885,9 @@ WORKSPACE_WORKTREE_CONFLICT = "WORKSPACE_WORKTREE_CONFLICT"
 WORKTREE_STAGE_ADD = "worktree_add"
 WORKTREE_STAGE_HEAD_REPAIR = "worktree_add_head_repair"
 WORKTREE_STAGE_BASE = "repo_base"
+# Issue #5056：仓库有分支但 origin/main、origin/master 均不可校验——基线选择失败，
+# 不是 fetch/clone 失败，也不是工作区冲突，必须独立成阶段与错误码。
+WORKTREE_STAGE_BASELINE = "repo_baseline_unresolved"
 # 建树函数自身抛异常/目录建不出来（os.makedirs、_write_askpass 等）的出口：
 # 这类失败没有 git stderr 可透传，但同样**必须**留下现场，否则任务不阻断。
 WORKTREE_STAGE_BUILD_EXCEPTION = "worktree_build_exception"
@@ -3809,6 +3899,7 @@ WORKTREE_STAGE_REPO_MISMATCH = "repo_session_mismatch"
 # 「git worktree add 失败」，否则 repo_base（clone/fetch 失败）会被误述。
 _WORKTREE_STAGE_FAILURE_TEXT = {
     WORKTREE_STAGE_BASE: "基线 fetch/clone 失败",
+    WORKTREE_STAGE_BASELINE: "无可校验基线（origin/main、origin/master 均缺失）",
     WORKTREE_STAGE_ADD: "git worktree add 失败",
     WORKTREE_STAGE_HEAD_REPAIR: "HEAD 自愈后重试仍失败",
     WORKTREE_STAGE_BUILD_EXCEPTION: "建树过程异常（目录/文件系统）",
@@ -3820,6 +3911,7 @@ _WORKTREE_STAGE_FAILURE_TEXT = {
 # 优先级低的新现场不得顶掉已记录的更高优先级现场（同等优先级允许后写覆盖，
 # 例如同一次调用内 add → head_repair 的推进）。数值越大越接近根因。
 WORKTREE_STAGE_PRIORITY = {
+    WORKTREE_STAGE_BASELINE: 5,
     WORKTREE_STAGE_BASE: 3,
     WORKTREE_STAGE_HEAD_REPAIR: 2,
     WORKTREE_STAGE_ADD: 1,
@@ -3959,6 +4051,19 @@ def degrade_refused(repo_key: str, issue_num=None, agent_type: str = "") -> dict
         _DEGRADE_REFUSED.pop(key, None)
         return {}
     return dict(hit)
+
+
+def _mark_baseline_unavailable(repo_key: str, issue_num=None, agent_type: str = "",
+                               err=None) -> None:
+    """记录「无可校验基线」失败（#5056）：稳定 error_code + 失败现场 + 日志。"""
+    text = str(err) if err is not None else "无可校验基线"
+    mark_degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type,
+                         reason=text, code=WORKSPACE_BASELINE_UNAVAILABLE)
+    _record_worktree_failure(repo_key, WORKTREE_STAGE_BASELINE, text,
+                             issue_num=issue_num, agent_type=agent_type)
+    log.warning(f"repogit workspace.baseline_unavailable repo={repo_key or '-'} "
+                f"issue={issue_num or '-'} agent={agent_type or '-'} "
+                f"error_code={WORKSPACE_BASELINE_UNAVAILABLE} {text}")
 
 
 def clear_worktree_failure(repo_key: str = "", issue_num=None,
@@ -4182,7 +4287,8 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
         # 失败直接写 (repo, issue, agent) 三元组键——并发任务各自持有自己的 git 原文，
         # 不再经过「仓级 → 三元组」复制（后写覆盖先写的竞态随之消失）。
         base = ensure_repo_base(repo_key, token, issue_num=issue_num,
-                                agent_type=agent_type) or (_base_dir if _is_git_dir(_base_dir) else None)
+                                agent_type=agent_type,
+                                work_branch=work_branch) or (_base_dir if _is_git_dir(_base_dir) else None)
     if not base:
         return None
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
@@ -4200,8 +4306,14 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
         return None
     branch = _issue_branch(issue_num, pr_number)
     # #2514：基线只解析一次并贯穿全函数（标记 baseline / 新建起点 / 闸门同一口径）
-    base_branch, requested_branch, _fb_reason = _resolve_base_branch(
-        base, token, repo_key, env_work_branch=work_branch)
+    # #5056：main/master 均不可校验 → 显式失败，error_code 与冲突码区分。
+    try:
+        base_branch, requested_branch, _fb_reason = _resolve_base_branch(
+            base, token, repo_key, env_work_branch=work_branch)
+    except WorkspaceBaselineUnavailableError as _bu:
+        _mark_baseline_unavailable(repo_key, issue_num=issue_num,
+                                   agent_type=agent_type, err=_bu)
+        return None
     with _repo_lock(base):
         try:
             # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
