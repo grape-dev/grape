@@ -79,6 +79,9 @@ class RepoAction(BaseModel):
     # 后端据此精确定位要解除托管的是哪一行（缺省时按请求上下文或唯一候选解析）。
     repo_key: str = ""
     provider: str = ""
+    # Issue #4962 联调：在组织页点“托管”时，前端显式带上目标组织 id。
+    # 缺省（空）保持原行为：不归属任何组织。
+    org_id: str = ""
 
 
 class CreateRepoBody(BaseModel):
@@ -2077,9 +2080,20 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     不传时自动选择（向后兼容）。
     """
     from src.kernel.repo_key import to_repo_key
-    # 只认显式传入的 user.org_id（组织 provisioning 使用）；
-    # 仓库大厅请求头里的 X-Org-ID 只是浏览上下文，不能把新托管仓库自动归到当前组织。
-    _org_id = user.get("org_id", "") if isinstance(user, dict) else ""
+    # 归属组织：优先「请求体显式传入的 org_id」（组织页托管时前端带上）；
+    # 其次 user.org_id（组织 provisioning 路径）。请求头里的 X-Org-ID 只是浏览上下文，
+    # 不做自动归属——否则在 A 组织页浏览时托管 B 的仓库会被误挂。
+    # 显式 org_id 必须校验成员关系（Issue #4962 联调：原来恒为空 → 组织页托管成功后
+    # managed_repos.org_id='' ，组织页永远看不到这个仓库）。
+    _org_id = (str(getattr(body, "org_id", "") or "")).strip()
+    if not _org_id and isinstance(user, dict):
+        _org_id = str(user.get("org_id", "") or "")
+    if _org_id:
+        from src.domains.mgmt.user.org_db import get_member_role as _gmr
+        if not _gmr(str(user.get("id") or ""), _org_id):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "ORG_NOT_MEMBER",
+                "message": "不是该组织的成员"})
     # ===== provider 判定：仓库来源优先于登录平台（host-repo-provider-routing-fix-design.md）=====
     if not provider:
         provider = _provider_from_hint(body.full_name)

@@ -894,7 +894,10 @@ function hostAndSelect(r, event) {
   const provider = providerFromRepoKey(repoKey)
   const url = '/repos/host' + (provider ? '?provider=' + provider : '')
   const doHost = function () {
-    G.API.post(url, { full_name: fullName })
+    // Issue #4962 联调：在组织上下文里托管，必须把目标组织显式带给 /repos/host，
+    // 否则后端 _org_id 恒为空 → managed_repos.org_id=''，组织页永远看不到该仓库。
+    const _hostOrgId = (typeof localStorage !== 'undefined' && localStorage.getItem('current_org_id')) || ''
+    G.API.post(url, _hostOrgId ? { full_name: fullName, org_id: _hostOrgId } : { full_name: fullName })
       .then((rr) => {
         if (rr.bot_collaborator_needed) {
           showBotCollaboratorPrompt(rr, fullName, owner, name, repoKey)
