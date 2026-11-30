@@ -3037,8 +3037,11 @@ def _is_already_exists_collision(stderr: str) -> bool:
 
     典型来源：direct 路径技能物化（`.skills/` 等）先于 worktree 创建落进目标目录
     （目录存在但无 `.git`），`git worktree add` 报 fatal: '<path>' already exists。
+    Issue #5173：目录已缺失但登记仍 locked 时，`git worktree add` 报
+    `fatal: '<path>' is a missing but locked worktree`，同样进重放链（先 unlock→prune）。
     """
-    return "already exists" in (stderr or "")
+    text = (stderr or "").lower()
+    return ("already exists" in text) or ("missing but locked worktree" in text)
 
 
 def _session_git_config_args(repo_key: str, session: str, worktree: str) -> list:
@@ -3610,6 +3613,48 @@ def _registered_worktree_paths(base: str, token: str = "") -> set:
     return out
 
 
+def _registered_worktree_locks(base: str, token: str = "") -> dict:
+    """Issue #5173：`git worktree list --porcelain` 中 **locked** 登记的 {realpath: reason}。
+
+    porcelain 里 locked 以整行出现（`locked` 或 `locked <reason>`）紧跟在对应
+    `worktree <path>` 段之后；按前缀匹配，兼容带/不带 reason 两种输出。
+    """
+    r = _run_git(["-C", base, "worktree", "list", "--porcelain"], token=token,
+                 timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        return {}
+    out = {}
+    current = ""
+    for line in (r.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            current = os.path.realpath(line[len("worktree "):].strip())
+            continue
+        if current and (line == "locked" or line.startswith("locked ")):
+            out[current] = line[len("locked"):].strip()
+    return out
+
+
+def _unlock_worktree_registration(base: str, issue_dir: str,
+                                  token: str = "") -> dict:
+    """Issue #5173：仅解锁**当前目标路径**的 worktree 登记（绝不批量解锁）。
+
+    返回 ``{"locked": bool, "unlocked": bool, "reason": str}``。幂等：目标未
+    locked 时 unlocked=False 不报错；git 回显 already-unlocked 也视为成功。
+    """
+    target = os.path.realpath(issue_dir)
+    locks = _registered_worktree_locks(base, token=token)
+    if target not in locks:
+        return {"locked": False, "unlocked": False, "reason": ""}
+    r = _run_git(["-C", base, "worktree", "unlock", issue_dir], token=token,
+                 timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is not None and r.returncode == 0:
+        return {"locked": True, "unlocked": True, "reason": ""}
+    stderr = ((r.stderr if r is not None else "git exec failed") or "").strip()
+    if "not locked" in stderr.lower():
+        return {"locked": True, "unlocked": True, "reason": stderr}
+    return {"locked": True, "unlocked": False, "reason": stderr[:200]}
+
+
 def _gitdir_belongs_to_repo(gitdir: str, base: str, issue_dir: str) -> bool:
     """gitdir 是否属于「本仓 + 本工作区」：共享 common dir = base，或会话级 gitdir。
 
@@ -3639,10 +3684,22 @@ def classify_worktree_target(repo_key: str, base: str, issue_dir: str,
       含会话级 `.git-session`）→ 复用，不重复 add；
     - ``residual``：路径被上一轮派发的产物占住（无 `.git`，或 `.git` 指向已失效的
       gitdir）→ prune + 安全移走后建树；
+    - ``locked_missing``（Issue #5173）：目录已缺失但登记仍存在且 locked → 留证后
+      unlock → prune → 重放 add（prune 不回收 locked 登记）；
     - ``conflict``：真冲突（非目录 / `.git` 属于其它仓库 / 无法安全处置）→ 判 failed。
     """
-    out = {"decision": "absent", "reason": "", "registered": False, "gitdir": ""}
+    out = {"decision": "absent", "reason": "", "registered": False, "gitdir": "",
+           "lock_reason": ""}
     if not os.path.lexists(issue_dir):
+        # Issue #5173：目录已删但 `git worktree list` 仍登记且 locked —— prune 按
+        # git 语义不回收 locked 登记，直接判 absent 会让 add 报 missing but locked。
+        # 仅对**当前目标路径**命中 locked 时改判 locked_missing，其它仍 absent。
+        locks = _registered_worktree_locks(base, token=token)
+        _real = os.path.realpath(issue_dir)
+        if _real in locks:
+            out.update(decision="locked_missing", registered=True,
+                       reason="missing but locked worktree registration",
+                       lock_reason=locks.get(_real) or "")
         return out
     if not os.path.isdir(issue_dir):
         out.update(decision="conflict",
@@ -3704,8 +3761,8 @@ def prepare_worktree_target(repo_key: str, base: str, issue_dir: str,
     """Issue #4353：`git worktree add` 前的目标路径处置（三条路径各一条结构化日志）。
 
     Returns:
-        ``{"ok": bool, "action": absent|legal|residual_cleaned|conflict,
-        "stale_path": str, "reason": str, "decision": str}``
+        ``{"ok": bool, "action": absent|legal|locked_cleaned|residual_cleaned|conflict,
+        "stale_path": str, "reason": str, "decision": str, "error_code": str}``
     """
     ctx = (f"repo={repo_key or '-'} issue={issue_num or '-'} "
            f"agent={agent_type or '-'} task={task_id or '-'} path={issue_dir}")
@@ -3727,6 +3784,29 @@ def prepare_worktree_target(repo_key: str, base: str, issue_dir: str,
         log.error(f"repogit workspace.worktree_target_conflict {ctx} decision=conflict "
                   f"reason={cls['reason']} error_code={WORKSPACE_WORKTREE_CONFLICT}")
         out.update(ok=False, action="conflict", reason=cls["reason"])
+        return out
+    if cls["decision"] == "locked_missing":
+        # Issue #5173：目录缺失但登记 locked → 留证 → 仅解锁当前目标路径 → prune，
+        # 放行后续重放 add。prune 不回收 locked 登记，必须先 unlock。
+        _reg = cls.get("lock_reason") or ""
+        log.warning(f"repogit workspace.worktree_target_locked_detected {ctx} "
+                    f"decision=locked_missing registered=true locked=true "
+                    f"lock_reason={_reg or '-'}")
+        _ul = _unlock_worktree_registration(base, issue_dir, token=token)
+        if not _ul.get("unlocked"):
+            reason = _ul.get("reason") or "git worktree unlock failed"
+            log.error(f"repogit workspace.worktree_target_locked_failed {ctx} "
+                      f"decision=locked_missing reason={reason} "
+                      f"error_code={WORKSPACE_WORKTREE_LOCKED} "
+                      f"hint='git worktree unlock {issue_dir} && git worktree prune'")
+            out.update(ok=False, action="locked_failed", reason=reason,
+                       error_code=WORKSPACE_WORKTREE_LOCKED)
+            return out
+        _pruned = _prune_worktree_registrations(base, token=token)
+        log.warning(f"repogit workspace.worktree_target_locked_cleaned {ctx} "
+                    f"decision=locked_missing unlocked={issue_dir} registered=true "
+                    f"pruned={_pruned}")
+        out.update(action="locked_cleaned")
         return out
     # 路径二：残留（上一轮派发产物）→ prune + 安全移走（保留会话资产）后建树
     pruned = _prune_worktree_registrations(base, token=token)
@@ -3814,6 +3894,9 @@ def _recover_worktree_already_exists(repo_key: str, issue_dir: str, base: str,
         if moved:
             # Issue #4353：目录已被移走 → 现在 prune 才能回收仍指向本路径的失效登记
             #（登记存在时 `git worktree add` 必报 already exists，prune 是重放的前置）。
+            # Issue #5173：`missing but locked` 的登记 prune 不回收，重放前先对**本
+            # 目标路径**解锁（未 locked 时是空操作），再 prune。
+            _unlock_worktree_registration(base, issue_dir, token=token)
             _prune_worktree_registrations(base, token=token)
             if branch_reused:
                 r = _run_git(["-C", base, "worktree", "add", "--force", issue_dir,
@@ -3929,17 +4012,20 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             env["GRAPE_GIT_WORKSPACE_MISSING"] = "true"
             env["GRAPE_GIT_WORKSPACE_CONFLICT"] = "true"
             env["GRAPE_GIT_WORKSPACE_CONFLICT_REASON"] = refused.get("reason") or ""
-            env["GRAPE_GIT_WORKSPACE_ERROR_CODE"] = (
-                refused.get("code") or WORKSPACE_WORKTREE_CONFLICT)
+            _refused_code = refused.get("code") or WORKSPACE_WORKTREE_CONFLICT
+            env["GRAPE_GIT_WORKSPACE_ERROR_CODE"] = _refused_code
+            _locked_hint = (
+                "; manual recovery: git worktree unlock <path> && git worktree prune"
+                if _refused_code == WORKSPACE_WORKTREE_LOCKED else "")
             status = {"writable": False, "mode": "conflict",
                       "gitdir": "", "common_dir": "",
                       "reason": refused.get("reason") or "",
                       "hint": ("workspace build refused to degrade: "
-                               f"error_code={WORKSPACE_WORKTREE_CONFLICT}")}
+                               f"error_code={_refused_code}")}
             block = (
                 "\n\n[grape runtime] ERROR: workspace build REFUSED to degrade "
-                f"(error_code={WORKSPACE_WORKTREE_CONFLICT}: "
-                f"{status['reason'] or 'worktree target conflict'}). "
+                f"(error_code={_refused_code}: "
+                f"{status['reason'] or 'worktree target conflict'}{_locked_hint}). "
                 "This is NOT a read-only session and must NOT be reported as one: the "
                 "workspace never got a usable git dir. Report the conflict error and stop "
                 "git work (machine-readable: GRAPE_GIT_WRITABLE=false, "
@@ -4803,6 +4889,11 @@ def ensure_bare_head(base: str, preferred_branch: str = "", token: str = "",
 # 不再以 only-read 会话继续执行（error_code 供调度侧聚合与告警）。
 WORKSPACE_WORKTREE_CONFLICT = "WORKSPACE_WORKTREE_CONFLICT"
 
+# Issue #5173：目录已缺失但 worktree 登记仍 locked，且无法自动解锁（如 gitdir 只读）。
+# 与普通冲突区分：处置路径不同（需人工 `git worktree unlock <path> && git worktree prune`），
+# 独立错误码便于调度侧统计与人工恢复指引。
+WORKSPACE_WORKTREE_LOCKED = "WORKSPACE_WORKTREE_LOCKED"
+
 # 建树失败阶段（写进错误面的「已执行到哪一步」，只陈述事实）
 WORKTREE_STAGE_ADD = "worktree_add"
 WORKTREE_STAGE_HEAD_REPAIR = "worktree_add_head_repair"
@@ -5298,18 +5389,25 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                                             task_id=task_id)
             if not _prep.get("ok"):
                 _conflict_reason = _prep.get("reason") or "worktree target conflict"
+                # Issue #5173：locked 无法自动解锁时用专用错误码区分普通冲突。
+                _conflict_code = (_prep.get("error_code")
+                                  or WORKSPACE_WORKTREE_CONFLICT)
                 mark_degrade_refused(repo_key, issue_num=issue_num,
                                      agent_type=agent_type,
                                      reason=_conflict_reason,
-                                     code=WORKSPACE_WORKTREE_CONFLICT)
+                                     code=_conflict_code)
                 _record_worktree_failure(
                     repo_key, WORKTREE_STAGE_ADD,
-                    f"worktree target conflict ({_conflict_reason}) at {issue_dir}",
-                    issue_num=issue_num, agent_type=agent_type)
+                    (f"worktree target conflict ({_conflict_reason}) at {issue_dir}"
+                     + (f"; manual recovery: git worktree unlock {issue_dir} "
+                        "&& git worktree prune"
+                        if _conflict_code == WORKSPACE_WORKTREE_LOCKED else "")),
+                    issue_num=issue_num, agent_type=agent_type,
+                    error_code=_conflict_code)
                 log.error(f"repogit workspace.worktree_target_conflict {repo_key} "
                           f"issue={issue_num} agent={agent_type} task={task_id or '-'} "
                           f"path={issue_dir} reason={_conflict_reason} "
-                          f"error_code={WORKSPACE_WORKTREE_CONFLICT} "
+                          f"error_code={_conflict_code} "
                           f"refuse=true read_only_marked=false")
                 return None
             # 「合法 worktree」= 存在且归属本仓的 `.git`；残留/不存在都走建树分支。
