@@ -179,13 +179,17 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
       // Issue #4338：低于基线的浏览器已由 browser-check.js 给出升级提示页，
       // 不再叠加 30s「重试」入口（重试必然复现）。
       if (window.__GRAPE_BROWSER_UNSUPPORTED__) return;
-      // 登录态不是「加载中」：showLogin() 会置 __grapeLoginShown，且 #loginView 可见。
-      // 不排除这一态时，匿名访客在 /app/ 停留 30s 必然误报（RUM 上报 → P2 派单，
-      // 一周十几单全是假阳）。真正的首屏卡顿发生在登录后，仍然会被这条看门狗抓到。
+      // 登录页不是「加载中」：showLogin() 已进入登录路径（__grapeLoginShown），
+      // 且登录卡真的渲染出了内容（#loginVueHost 由 static-vue/viewjs/login-view.js 挂载）。
+      // 只看标志不够：登录卡模块加载失败时只剩空容器，跳过就变成静默白屏（无提示、
+      // 无 [boot-watchdog] 日志、无 RUM 工单）；这时必须继续走下面的判据给出重试入口。
+      // 不用 #loginView 可见性做兜底：该节点默认没有 hid，只有 showApp() 会加，
+      // 「没有 hid」等价于「入口脚本没跑到 showApp」，会把 app.js 没执行这类故障一起放过。
       try {
-        if (window.__grapeLoginShown) return;
-        var _lv = document.getElementById('loginView');
-        if (_lv && !_lv.classList.contains('hid')) return;
+        if (window.__grapeLoginShown) {
+          var _lh = document.getElementById('loginVueHost');
+          if (!_lh || _lh.children.length) return;
+        }
       } catch (e) {}
       if (window._currentView) return;
       var pc = document.getElementById('pageContent');

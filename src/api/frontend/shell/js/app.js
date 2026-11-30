@@ -931,8 +931,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     // Issue #614：会话失效统一清理明文凭据弹窗（所有登出路径的汇聚点，
     // 与下方 UC16e 停轮询同一收口语义）
     _clearSensitiveModals();
-    // boot-watchdog 判据修复：登录页是「已渲染完成」而不是「加载中」。
-    // 这里把状态标记出来，index.html 的 30s 看门狗据此跳过，
+    // boot-watchdog 判据修复：这里标记「已进入登录路径」，不再把登录页当成「加载中」。
+    // index.html 的 30s 看门狗据此跳过（仍会复核登录卡是否真的渲染出内容），
     // 否则匿名访客在 /app/ 停留 30s 必然误报「前端加载超时」（RUM 上报 → P2 派单）。
     try { window.__grapeLoginShown = true; } catch (e) {}
     document.documentElement.removeAttribute('data-logged-in');
