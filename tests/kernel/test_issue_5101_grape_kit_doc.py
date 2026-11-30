@@ -99,3 +99,27 @@ class TestHostMatrix:
         content = _content()
         assert "OpenCode / CodeArts / WorkBuddy / openclaw" not in content, \
             "残留旧 4 宿主枚举「OpenCode / CodeArts / WorkBuddy / openclaw」"
+
+
+class TestToolFace50:
+    """Spec ②：工具面「36 个工具」→「50 工具」（简介段 + doctor --probe 两处）。"""
+
+    def test_no_residual_36(self):
+        content = _content()
+        assert "36" not in content, "全文不得残留「36」工具面口径"
+
+    def test_intro_says_50_tools(self):
+        assert "50 个工具" in _intro_line(_content())
+
+    def test_doctor_probe_50(self):
+        assert "50 工具逐项自检" in _content()
+
+    def test_surface_increment_named(self):
+        content = _content()
+        for tool in (
+            "grape_git_credential", "grape_create_pull",
+            "grape_kit_version", "grape_kit_check_update",
+            "grape_kit_upgrade", "grape_kit_install", "grape_kit_uninstall",
+        ):
+            assert tool in content, f"缺少数面增量工具「{tool}」"
+        assert "只生成可复制命令" in content, "自管理后三件「只生成可复制命令、不执行任何变更」口径缺失"
