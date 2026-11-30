@@ -974,8 +974,8 @@ def _a2a_event_store_failed_response(source_seq: int = 0, *, agent: str = "",
         detail=detail or {},
         retryable=True, queue=False,
         handoff_result=HANDOFF_RESULT_FAILED,
-        extra={"hint": "retry with the same idempotency_key, or verify via "
-                       "GET /api/a2a/status"})
+        hint="retry with the same idempotency_key, or verify via "
+             "GET /api/a2a/status")
 
 
 def _a2a_http_error(status_code: int, *, reason_code: str, message: str,
@@ -3956,9 +3956,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             handoff_result=HANDOFF_RESULT_FAILED,
             # Issue #4887：保留 failure_info 供事件表回查定位模块/端口/首帧。
             extra={"fingerprint": _fingerprint,
-                   "failure_info": _a2a_fi,
-                   "hint": "retry with the same idempotency_key, or verify via "
-                           "GET /api/a2a/status"}), _a2a_degraded)
+                   "failure_info": _a2a_fi},
+            hint="retry with the same idempotency_key, or verify via "
+                 "GET /api/a2a/status"), _a2a_degraded)
     try:
         from src.domains.runtime.engine.direct_executor import _execute_agent
         from src.kernel.session_manager import db, db_lock
