@@ -7,6 +7,11 @@
 - [x] 失败显式告警 + 结构化诊断
 - [x] 目录存在性断言（cwd / worktree gitdir / AGENTS.md / .skills）
 - [x] 回归用例（重建/跳过/失败/延期/回炉触发）
+- [x] QA 复审修复：技能就绪只认绑定名/声明 fallback（异名/stale 不误判）
+- [x] QA 复审修复：预检先于置 pending（锁内只读快照 → 锁外预检 → 回炉事务）
+- [x] QA 复审修复：活工位缺 AGENTS.md 从共享基线补回
+- [x] QA 复审修复：消费 `evt["_skill_materialize"]`（degraded 显式告警）
+- [x] QA 复审新增回归：异名/stale、声明 fallback、degraded、AGENTS.md、claim 交错
 - [x] `tests/runtime/test_repogit.py`、`test_issue_3482_workspace_order.py`、
       `test_issue_2245_git_writable.py`、`test_issue_2793_no_progress.py` 回归通过
 - [x] `scripts/check-arch.py` 通过；F821/F811/db_lock 门禁通过

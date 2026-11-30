@@ -198,7 +198,7 @@ def _task_status():
 
 
 class TestRequeuePreparesBeforeClaim:
-    def test_sweep_invokes_preflight_after_requeue(self, monkeypatch):
+    def test_sweep_invokes_preflight_for_running_task(self, monkeypatch):
         _seed_task()
         seen = {}
 
@@ -216,3 +216,112 @@ class TestRequeuePreparesBeforeClaim:
         assert seen["agent_type"] == "sre"
         assert seen["issue_id"] == "#347"
         assert seen["skill"] == "sre-check"
+
+    def test_preflight_runs_before_pending_event_can_be_claimed(self, monkeypatch):
+        """QA M2：预检必须在 task→queued / event→pending 提交之前完成，
+        否则其它进程在提交瞬间即可 claim pending 事件，「拉起前重建」无保证。"""
+        _seed_task()
+        observed = {}
+
+        def _spy(**kw):
+            with db_lock:
+                c = db.cursor()
+                observed["task"] = c.execute(
+                    "SELECT status FROM agent_tasks WHERE id=?", (TASK_ID,)).fetchone()[0]
+                observed["event"] = c.execute(
+                    "SELECT status FROM events WHERE seq=?", (SEQ_BASE + 1,)).fetchone()[0]
+                db.commit()
+            return {"status": "rebuilt", "cwd": "/ws/issues/347/sre", "missing": []}
+
+        monkeypatch.setattr(scheduler, "_requeue_workspace_preflight", _spy)
+        monkeypatch.setattr(scheduler, "_record_requeue_preflight", lambda tid, res: None)
+        scheduler._sweep_no_progress_tasks(now_epoch=time.time())
+
+        assert observed == {"task": "running", "event": "running"}
+        assert _task_status() == "queued"
+
+
+class TestSkillReadinessNotFooledByStaleCache:
+    def test_other_skill_does_not_count_as_ready(self, tmp_path, monkeypatch):
+        """QA S1：.skills/ 下任意异名/stale 技能含 SKILL.md 不得判绑定技能就绪。"""
+        base = _base_tree(tmp_path)
+        ws = tmp_path / "issues/347/sre"
+        (ws / ".git").mkdir(parents=True)
+        (ws / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+        stale = ws / ".skills" / "other-skill"
+        stale.mkdir(parents=True)
+        (stale / "SKILL.md").write_text("# stale", encoding="utf-8")
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+
+        assert scheduler._skill_materialized_ready(str(ws / ".skills"), "sre-check") is False
+        assert scheduler._skill_materialized_ready(
+            str(ws / ".skills"), "sre-check", fallback_name="other-skill") is True
+
+    def test_stale_skill_triggers_materialize_and_stays_not_ready_if_degraded(
+            self, tmp_path, monkeypatch):
+        base = _base_tree(tmp_path)
+        ws = tmp_path / "issues/347/sre"
+        (ws / ".git").mkdir(parents=True)
+        (ws / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+        stale = ws / ".skills" / "other-skill"
+        stale.mkdir(parents=True)
+        (stale / "SKILL.md").write_text("# stale", encoding="utf-8")
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+        calls = {"n": 0}
+
+        def _materialize(ws_arg, repo_key, agent_type, skill, evt, issue_id, prompt,
+                         engine_name=""):
+            calls["n"] += 1
+            evt["_skill_materialize"] = {"status": "degraded",
+                                         "detail": "zip unavailable", "skill_dir": ""}
+            return prompt
+
+        monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _materialize)
+        res = _preflight(cwd=str(ws))
+        assert calls["n"] == 1
+        assert res["status"] == "not_ready"
+        assert res["skill_materialize_status"] == "degraded"
+        assert ".skills/sre-check" in res["missing"]
+
+    def test_declared_fallback_skill_is_accepted(self, tmp_path, monkeypatch):
+        base = _base_tree(tmp_path)
+        ws = tmp_path / "issues/347/sre"
+        (ws / ".git").mkdir(parents=True)
+        (ws / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+
+        def _materialize(ws_arg, repo_key, agent_type, skill, evt, issue_id, prompt,
+                         engine_name=""):
+            fb = tmp_path / "issues/347/sre/.skills" / "sre-fallback"
+            fb.mkdir(parents=True, exist_ok=True)
+            (fb / "SKILL.md").write_text("# fallback", encoding="utf-8")
+            evt["_skill_materialize"] = {"status": "fallback", "skill_name": "sre-fallback",
+                                         "detail": "official checker", "skill_dir": str(fb)}
+            return prompt
+
+        monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _materialize)
+        res = _preflight(cwd=str(ws))
+        assert res["status"] == "rebuilt"
+        assert res["missing"] == []
+        assert res["skill_source"] == "declared_fallback"
+
+
+class TestLiveWorkspaceAgentsRepair:
+    def test_missing_agents_md_is_restored_from_base(self, tmp_path, monkeypatch):
+        base = _base_tree(tmp_path)
+        ws = tmp_path / "issues/347/sre"
+        (ws / ".git").mkdir(parents=True)
+        sk = ws / ".skills" / "sre-check"
+        sk.mkdir(parents=True)
+        (sk / "SKILL.md").write_text("# skill", encoding="utf-8")
+        assert not (ws / "AGENTS.md").exists()
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+
+        def _boom(*a, **k):
+            raise AssertionError("live workspace must not be rebuilt")
+
+        monkeypatch.setattr(repogit, "ensure_issue_worktree", _boom)
+        res = _preflight(cwd=str(ws))
+        assert res["status"] == "rebuilt"
+        assert (ws / "AGENTS.md").read_text(encoding="utf-8") == "# repo agents"
+        assert not list(ws.glob("AGENTS.md.requeue.tmp"))

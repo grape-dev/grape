@@ -2989,11 +2989,14 @@ def _sweep_pending_self_report_timeouts() -> int:
 REQUEUE_WORKSPACE_NOT_READY_CODE = "REQUEUE_WORKSPACE_NOT_READY"
 
 
-def _skill_materialized_ready(skill_root: str, skill_name: str) -> bool:
+def _skill_materialized_ready(skill_root: str, skill_name: str,
+                              fallback_name: str = "") -> bool:
     """技能是否已物化就绪（就绪即跳过，防重复物化/双重覆盖）。
 
-    判定以「目标技能目录下有 SKILL.md」为准；官方检查器异名回退时任一子目录
-    命中 SKILL.md 也视为就绪（与物化降级链的 fallback 语义一致）。
+    Issue #5161（QA 复审 S1）：只接受**绑定技能名**或**本次物化声明的替身技能名**
+    （`materialize_skill_with_fallback` 返回的 `skill_name`，如按 agent_type 回退的
+    官方检查器）。绝不能以「`.skills/` 下任意子目录含 SKILL.md」兜底——否则绑定技能
+    实际缺失、目录里只剩异名/stale 技能时会被误判就绪而跳过物化，重排实例继续降级。
     """
     if not (skill_name or "").strip():
         return True
@@ -3001,17 +3004,15 @@ def _skill_materialized_ready(skill_root: str, skill_name: str) -> bool:
         return False
     if os.path.isfile(os.path.join(skill_root, skill_name, "SKILL.md")):
         return True
-    try:
-        for _d in os.listdir(skill_root):
-            if os.path.isfile(os.path.join(skill_root, _d, "SKILL.md")):
-                return True
-    except Exception:
-        pass
+    _fb = (fallback_name or "").strip()
+    if _fb and os.path.isfile(os.path.join(skill_root, _fb, "SKILL.md")):
+        return True
     return False
 
 
 def _assert_requeue_workspace_ready(ws: str, *, is_git: bool, skill_root: str,
-                                    skill_name: str, base: str = "") -> list:
+                                    skill_name: str, base: str = "",
+                                    skill_fallback: str = "") -> list:
     """重排拉起前的「工作区/技能就绪」目录存在性断言（Issue #5161）。
 
     返回缺失项列表（空 = 就绪）。AGENTS.md 只在该仓库基线存在 AGENTS.md 时才要求
@@ -3027,7 +3028,8 @@ def _assert_requeue_workspace_ready(ws: str, *, is_git: bool, skill_root: str,
         if os.path.isfile(_base_agents) and not os.path.isfile(
                 os.path.join(ws or "", "AGENTS.md")):
             missing.append("AGENTS.md")
-    if (skill_name or "").strip() and not _skill_materialized_ready(skill_root, skill_name):
+    if (skill_name or "").strip() and not _skill_materialized_ready(
+            skill_root, skill_name, fallback_name=skill_fallback):
         missing.append(".skills/" + skill_name)
     return missing
 
@@ -3104,7 +3106,7 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
         except Exception:
             base = ""
         skill_root = os.path.join(ws, ".skills")
-        # 就绪即跳过（不重复建树/物化）
+        # 就绪即跳过（不重复建树/物化）；技能只认绑定名（异名/stale 缓存不得冒充就绪）
         if not _assert_requeue_workspace_ready(
                 ws, is_git=_is_git, skill_root=skill_root, skill_name=skill,
                 base=base):
@@ -3116,7 +3118,7 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             out["status"] = "deferred"
             out["detail"] = "repo base absent; defer rebuild to execution path"
             return out
-        # 1) 工作区/AGENTS.md：缺失才重建，已存在的活工位不重建
+        # 1) 工作区：缺失才重建，已存在的活工位不重建（避免破坏仍可能被旧执行使用的目录）
         _rebuilt = False
         if not (os.path.isdir(ws) and os.path.exists(os.path.join(ws, ".git"))):
             _token = _requeue_task_token(repo_key, task_id)
@@ -3137,7 +3139,28 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             except Exception as _me:
                 out.update(status="not_ready", detail=f"cwd mkdir failed: {_me}")
                 return out
-        # 2) 重新物化绑定技能（复用 direct 端同源物化入口；就绪则跳过）
+        # 1b) 活工位缺 AGENTS.md：直接从共享基线补回（否则每轮 not_ready 永不修复）
+        _base_agents = os.path.join(base, "AGENTS.md")
+        _ws_agents = os.path.join(ws, "AGENTS.md")
+        if os.path.isfile(_base_agents) and not os.path.isfile(_ws_agents):
+            try:
+                import shutil as _shutil
+                _tmp_agents = _ws_agents + ".requeue.tmp"
+                _shutil.copyfile(_base_agents, _tmp_agents)
+                os.replace(_tmp_agents, _ws_agents)
+                _rebuilt = True
+                log.info(f"no_progress: requeue preflight restored AGENTS.md for task {task_id}")
+            except Exception as _ae:
+                try:
+                    if os.path.exists(_ws_agents + ".requeue.tmp"):
+                        os.remove(_ws_agents + ".requeue.tmp")
+                except Exception:
+                    pass
+                out.update(status="not_ready", missing=["AGENTS.md"],
+                           detail=f"AGENTS.md restore failed: {_ae}")
+                return out
+        # 2) 重新物化绑定技能（复用 direct 端同源物化入口；绑定名已就绪则跳过）
+        _fallback_name = ""
         if (skill or "").strip() and not _skill_materialized_ready(skill_root, skill):
             evt = {"issue_id": issue_id or "", "_skill_id": int(skill_id or 0)}
             try:
@@ -3155,13 +3178,41 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
                     ws, repo_key, agent_type, skill, evt, issue_id or "", "",
                     engine_name="")
             except Exception as _mat_e:
-                out.update(status="not_ready",
+                out.update(status="not_ready", missing=[".skills/" + skill],
                            detail=f"skill materialize failed: {_mat_e}")
                 return out
+            # 物化入口不抛异常，真实结果在 evt["_skill_materialize"]——必须消费，不能丢。
+            _mat = evt.get("_skill_materialize") or {}
+            _mat_status = str(_mat.get("status") or "")
+            out["skill_materialize_status"] = _mat_status or "unknown"
+            if _mat_status == "fallback" and _mat.get("skill_name"):
+                _fallback_name = str(_mat["skill_name"])
+            elif _mat_status == "degraded":
+                out.update(status="not_ready", missing=[".skills/" + skill],
+                           detail=("skill materialize degraded: "
+                                   f"{_mat.get('detail') or 'binding skill unavailable'}"))
+                return out
             _rebuilt = True
-        # 3) 就绪断言（目录存在性）
+            # 2b) 与 direct/worker 同口径的一致性门禁：只接受绑定名/声明 fallback 名；
+            # 本地只剩异名/stale 缓存 → ok=False（拒绝静默跑错技能）。
+            try:
+                from src.domains.runtime.engine.skill_materialize import (
+                    verify_skill_execution_consistency)
+                _sv = verify_skill_execution_consistency(
+                    skill, skill_root,
+                    skill_fallback=({"skill_name": _fallback_name} if _fallback_name else None))
+                out["skill_source"] = _sv.get("source") or ""
+                if not _sv.get("ok"):
+                    out.update(status="not_ready", missing=[".skills/" + skill],
+                               detail=f"skill consistency rejected: {_sv.get('reason') or ''}")
+                    return out
+            except Exception as _sv_e:
+                log.warning(f"no_progress: requeue preflight skill consistency "
+                            f"verify failed task {task_id}: {_sv_e}")
+        # 3) 就绪断言（目录存在性；accept declared fallback name）
         missing = _assert_requeue_workspace_ready(
-            ws, is_git=_is_git, skill_root=skill_root, skill_name=skill, base=base)
+            ws, is_git=_is_git, skill_root=skill_root, skill_name=skill, base=base,
+            skill_fallback=_fallback_name)
         if missing:
             out.update(status="not_ready", missing=missing,
                        detail="workspace/skill not ready: " + ", ".join(missing))
@@ -3202,6 +3253,24 @@ def _record_requeue_preflight(task_id: str, result: dict) -> None:
         log.warning(f"no_progress: record requeue preflight failed task {task_id}: {e}")
 
 
+def _peek_requeue_row(task_id, started_at):
+    """Issue #5161：锁内只读快照当前 running 任务行（供锁外预检取任务视图）。
+
+    不写库、不占锁做 IO：预检所需字段先在此读出，随后锁外重建工作区/技能，
+    最后再进入回炉事务做乐观条件更新。
+    """
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT event_seq, errors, runtime_id, pool_tag, pool_agent_type, agent_type, "
+            "repo_key, issue_id, skill, skill_id, skill_files, cwd, env_extra "
+            "FROM agent_tasks WHERE id=? AND status='running' "
+            "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
+            (task_id, started_at, started_at)).fetchone()
+        db.commit()
+    return row
+
+
 def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
     """Issue #2793：原子回炉一次假死任务（仅当仍是同一 running 执行）。
 
@@ -3215,6 +3284,8 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
     - 置 started_at=NULL 即「旧执行 superseded」——started_at 是 worker run_token，
       旧实例迟到上报会被 validate_run_token 判 stale 拒收；
     - 释放 busy slot、事件同步回 pending，诊断写入 errors（NO_PROGRESS_REQUEUE）。
+    - Issue #5161：工作区/技能预检先于置 queued/pending 完成（锁内只读快照 → 锁外
+      建树/物化 → 回炉事务），事件提交后才可被 claim，保证「拉起前」工作区已就绪。
     """
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, parse_task_errors,
@@ -3242,6 +3313,23 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
     except Exception as _he:
         log.warning(f"no_progress: repo_base check before requeue failed task={task_id}: {_he}")
     try:
+        # Issue #5161（QA 复审 M2）：预检必须先于「置 queued/事件 pending」，否则
+        # 多进程下 pending 事件提交瞬间即可被其它 runtime/worker claim，预检与 claim
+        # 并发，「拉起前重建」无原子保证。这里先锁内只读快照任务视图，锁外完成
+        # 建树/物化，再进入回炉事务——提交后事件才可被 claim，此时工作区已就绪。
+        _snapshot = _peek_requeue_row(task_id, started_at)
+        if not _snapshot:
+            return False
+        (_p_evt_seq, _p_errors, _p_rt_id, _p_pool_tag, _p_pool_agent_type, _p_agent_type,
+         _p_repo_key, _p_issue_id, _p_skill, _p_skill_id, _p_skill_files, _p_cwd,
+         _p_env_extra) = _snapshot
+        _pf = _requeue_workspace_preflight(
+            task_id=task_id, repo_key=_p_repo_key or "",
+            agent_type=_p_agent_type or "", issue_id=_p_issue_id or "",
+            skill=_p_skill or "", skill_id=_p_skill_id or 0,
+            skill_files=_p_skill_files or "", cwd=_p_cwd or "",
+            env_extra=_p_env_extra or "")
+        _record_requeue_preflight(task_id, _pf)
         with db_lock:
             c = db.cursor()
             row = c.execute(
@@ -3293,16 +3381,6 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
                 except Exception as _ee:
                     log.warning(f"no_progress: sync event pending failed seq={_evt_seq}: {_ee}")
             db.commit()
-        # Issue #5161：回炉成功后、重排实例被 claim 拉起前，重建任务工作区（cwd/AGENTS.md）
-        # 并重新物化绑定技能；就绪即跳过，失败显式告警（不静默降级）。预检放在 db_lock
-        # 之外执行，避免建树/物化 IO 长时间占用数据库锁。
-        _pf = _requeue_workspace_preflight(
-            task_id=task_id, repo_key=_repo_key or "",
-            agent_type=_agent_type or "", issue_id=_issue_id or "",
-            skill=_skill or "", skill_id=_skill_id or 0,
-            skill_files=_skill_files or "", cwd=_cwd or "",
-            env_extra=_env_extra or "")
-        _record_requeue_preflight(task_id, _pf)
         return True
     except Exception as e:
         log.warning(f"no_progress: requeue task {task_id} failed: {e}")

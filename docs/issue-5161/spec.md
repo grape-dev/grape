@@ -24,12 +24,22 @@ attempts+1、复位执行信号、释放 busy slot、事件回 pending），不�
 `_requeue_workspace_preflight`：
 
 1. cwd 由任务行 `cwd` 或 `get_agent_workdir` 派生（与执行期同源）。
-2. 就绪判定：`cwd` + `.git` + `.skills/<skill>/SKILL.md` 均存在则跳过。
+2. 就绪判定：`cwd` + `.git` + `.skills/<绑定skill>/SKILL.md` 均存在则跳过。
+   技能就绪**只认绑定名或本次物化声明的替身技能名**（fallback）；`.skills/` 下任意
+   异名/stale 子目录含 `SKILL.md` 不得冒充就绪（否则绑定技能缺失仍跳过物化）。
 3. 工作区缺失 → 复用 `repogit.ensure_issue_worktree` 建树（检出即含 AGENTS.md）；
    工作区已存在则不重建（避免破坏仍可能被旧执行使用的活工位），只补技能。
-4. 技能缺失 → 复用 `event_pipeline._materialize_direct_workdir` 物化到 `.skills`。
+   活工位存在但 `AGENTS.md` 缺失 → 从共享基线 `AGENTS.md` 原子补回（tmp+replace），
+   避免每轮 `not_ready` 永不修复。
+4. 技能缺失 → 复用 `event_pipeline._materialize_direct_workdir` 物化到 `.skills`；
+   该入口不抛异常，**必须消费 `evt["_skill_materialize"]`**：`status=degraded` 视为
+   未就绪并显式告警，`status=fallback` 只接受其声明的 `skill_name` 为就绪。
+   物化后复用 `verify_skill_execution_consistency` 做与 direct/worker 同口径的门禁。
 5. 共享基线不存在时返回 `deferred`（不在调度线程拉网），交给执行期照常建树。
 6. 失败 → `REQUEUE_WORKSPACE_NOT_READY` 显式告警并写入任务 errors 诊断。
+7. **先预检、后置 pending**：锁内只读任务快照 → 锁外完成建树/物化 → 再进入回炉事务
+   置 `task=queued` / `event=pending`。提交后事件才可被 claim，消除「pending 事件在
+   预检前被其它进程抢占」的并发窗口。
 
 ## 验收
 
@@ -37,4 +47,6 @@ attempts+1、复位执行信号、释放 busy slot、事件回 pending），不�
 - [x] 物化失败输出显式告警，不静默降级。
 - [x] 就绪即跳过。
 - [x] 回归用例覆盖重建/跳过/失败告警/回炉触发预检。
+- [x] 回归用例覆盖 QA 复审项：异名/stale 技能不得误判就绪、声明 fallback 可接受、
+      物化 degraded 显式告警、活工位缺 AGENTS.md 修复、预检先于 pending 提交。
 - [x] 现有 runtime 回归通过。

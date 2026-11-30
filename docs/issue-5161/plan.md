@@ -18,10 +18,15 @@
 
 - **不另起物化逻辑**：复用 `repogit.ensure_issue_worktree` 与
   `event_pipeline._materialize_direct_workdir`。
-- **活工位不重建**：仅当 cwd/`.git` 缺失才建树；已存在的工位只补 `.skills`，避免与仍可能
-  存活旧执行冲突（#4903 并发问题不在本单范围）。
-- **锁外 IO**：预检放在 `db_lock` 之外，避免建树/物化长时间占用数据库锁（通过
-  `check_db_lock_external_io.py`）。
+- **活工位不重建**：仅当 cwd/`.git` 缺失才建树；已存在的工位只补 `.skills` 与缺失的
+  `AGENTS.md`（从共享基线补回），避免与仍可能存活旧执行冲突（#4903 并发问题不在本单范围）。
+- **技能就绪只认绑定名/声明 fallback**：`_skill_materialized_ready` 不再用「任意子目录含
+  SKILL.md」兜底；物化后消费 `evt["_skill_materialize"]`（degraded → not_ready），并复用
+  `verify_skill_execution_consistency` 与 direct/worker 同口径。
+- **预检先于置 pending**：锁内只读快照任务视图 → 锁外建树/物化 → 回炉事务置
+  queued/pending；事件提交后才可被 claim，消除预检与 claim 并发窗口。
+- **锁外 IO**：建树/物化在 `db_lock` 之外，只读快照短锁，避免长时间占用数据库锁
+  （通过 `check_db_lock_external_io.py`）。
 
 ## 风险
 
