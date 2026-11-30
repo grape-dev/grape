@@ -408,7 +408,7 @@
             <h2 class="skd-h2">{{ tt('skill_intro') }}</h2>
             <div v-for="slot in overviewSlots" :key="'ov-' + slot.key" class="skd-ov-slot">
               <h3 class="skd-h3">{{ slot.title }}</h3>
-              <p class="skd-ov-text">{{ slot.text }}</p>
+              <p class="skd-ov-text">{{ formatOverviewText(slot.text) }}</p>
             </div>
           </div>
           <div class="skd-card skd-comments">
@@ -1616,6 +1616,23 @@ const detailHtml = computed(function () {
   })
 })
 const INTRO_SLOT_KEYS = ['scope', 'steps', 'products', 'constraints', 'review']
+// 技能介绍分条展示：AI 生成（或存量)文本常见「分号长句串」或「\n 分行」，统一
+// 归一为 1. 2. 3. 编号 + 换行；单段纯文本保持原样（不硬拆）。
+function formatOverviewText(text) {
+  var t = String(text || '').trim()
+  if (!t) return ''
+  var lines = t.split(/\n+/).map(function (s) { return s.trim() }).filter(Boolean)
+  if (lines.length <= 1) {
+    // 单行：按分号拆句，只有 ≥2 段才编号（适用范围等散文不受影响）
+    lines = t.split(/；/).map(function (s) { return s.trim() }).filter(Boolean)
+    if (lines.length <= 1) return t
+  }
+  return lines
+    .map(function (s, i) {
+      return /^[(\[]?\d+[.、)）]/.test(s) ? s : (i + 1) + '. ' + s
+    })
+    .join('\n')
+}
 const overviewSlots = computed(function () {
   var slots = extractOverview(detail.value)
   var ov = (detail.value && detail.value.intro_override) || {}
@@ -3755,6 +3772,7 @@ onMounted(function () {
 }
 .skd-ov-text {
   margin: 0;
+  white-space: pre-line;
   font-size: 13px;
   line-height: 1.7;
   color: var(--t2);

@@ -2668,13 +2668,29 @@ async def ai_fill_skill_meta(skill_id: int, user: dict = Depends(require_no_sess
     if not content.strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "SKILL.md 为空，无法 AI 填写"})
 
+    # 文案规范见 grape_skill/rewrite/CONVENTIONS.md（详情页信息稿统一口径）：
+    # 概述用「该 Skill」作主体、可核查能力与边界说话、不写营销词与流程箭头。
     prompt = (
-        "你是技能元信息助手。请阅读下面的 SKILL.md，只输出一个 JSON 对象，不要代码块、不要解释。\n"
+        "你是技能市场详情页的元信息编辑。请阅读下面的 SKILL.md，只输出一个 JSON 对象，不要代码块、不要解释。\n"
+        "行文总规范（全部字段适用）：\n"
+        "- 主体统一用「该 Skill」，正文不出现内部技术名（qa/issue/vod 等目录名）\n"
+        "- 不复述技能名与标题；Agent、Skill、PR、Issue、A2A、CI、IaC 等术语保留英文，中英文之间加半角空格\n"
+        "- 不写「业界领先」「最强」「高效全面」等不可核查的营销词，能量化就量化（如「五轴审查」「≤3 次重试」）\n"
+        "- 边界要写清楚：明确「不做什么」与越权时的处理方式\n"
+        "- 中文全角标点，分句优先用分号；禁止出现「→」或「->」流程箭头\n"
         "字段要求：\n"
-        f"- summary: 不超过{_SUMMARY_MAX}字的中文摘要（单句，不要出现「→」或「->」）\n"
-        "- description: 120-300字的中文描述\n"
-        f"- intro: 对象，键为 scope/steps/products/constraints/review，每项不超过{_INTRO_TEXT_MAX}字，无信息用空字符串\n"
-        f"- tags: 3-{SKILL_MAX_TAGS}个中文标签数组，每个不超过{MAX_TAG_LEN}字，不要使用 vod/issue/coding/qa/sre/chat/auto 或分类名\n"
+        f"- summary: 不超过{_SUMMARY_MAX}字的中文摘要，一句话说清「对谁、做什么、凭什么」，不复述概述内容\n"
+        "- description: 技能概述，60-140字、2-4句，依次讲清定位、能力结构、质量原则；直接从定位与场景切入\n"
+        "- intro: 对象，键为 scope/steps/products/constraints/review，每项不超过"
+        f"{_INTRO_TEXT_MAX}字，无信息用空字符串。写法：scope=适用范围（覆盖哪些触发与对象、明确排除项）；"
+        "steps=关键步骤链（动词开头、每步一句话、能看出前后依赖，不写命令与参数）；"
+        "products=产物说明（列出可核查的交付物及其用途）；"
+        "constraints=约束简述（只读/权限边界/凭据安全等硬约束）；"
+        "review=人工评审点（写清哪类决策、哪种风险、什么条件下需要人工介入，不写「必要时人工确认」这类空话）。"
+        "除 scope 外，steps/products/constraints/review 必须逐条列举：每条单独一行、以「1. 2. 3.」编号开头"
+        "（JSON 字符串内用 \\n 换行），不要用分号把多条挤成一段\n"
+        f"- tags: 4-{SKILL_MAX_TAGS}个中文标签数组，每个不超过{MAX_TAG_LEN}字，不重复、不与 Agent 类型或分类名重名，"
+        "不要使用 vod/issue/coding/qa/sre/chat/auto\n"
         f"SKILL.md 内容：\n{content[:_AI_FILL_CONTENT_MAX_CHARS]}"
     )
     raw = await asyncio.to_thread(_platform_llm_chat, prompt, max_tokens=AI_FILL_MAX_TOKENS)
