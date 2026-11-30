@@ -1387,7 +1387,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _failure_info_arg = failure_info_for_stream(
         new_status, _exec_done_errors, result_text, exit_code,
-        fake_completion=_fake_completion)
+        fake_completion=_fake_completion, error_class=_retry_info.get("class", ""))
     if _asb_reason:
         from src.kernel.account_security import block_failure_info
         _failure_info_arg = block_failure_info(_asb_reason, exit_code)
