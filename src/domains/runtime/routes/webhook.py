@@ -676,10 +676,14 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
     elif kind == "duplicate_fingerprint":
         _reason = f"duplicate_fingerprint:{_seq}"
         _detail = (f"target={agent_name} fingerprint={info.get('fingerprint', '')} "
-                   f"existing_seq={_seq} status={info.get('status', '')}")
+                   f"existing_seq={_seq} dup_of={_seq} dedup_reason=fingerprint "
+                   f"status={info.get('status', '')}")
         _resp_detail["status"] = info.get("status", "")
         _extra.update(
             existing_seq=_seq, fingerprint=info.get("fingerprint", ""),
+            dup_of=int((info or {}).get("dup_of") or _seq or 0),
+            handoff_seq=int((info or {}).get("handoff_seq") or _seq or 0),
+            dedup_reason=str((info or {}).get("dedup_reason") or "fingerprint"),
             message="same issue+agent+payload fingerprint already dispatched within "
                     "the idempotency window; duplicate dispatch dropped (no second "
                     "task created). Use force=true to dispatch a new round. "
@@ -3011,6 +3015,7 @@ def a2a_status_endpoint(request: Request,
     else:
         _authorize_a2a(request, repo_key)
 
+    import hashlib as _hashlib
     import json as _json
     from src.kernel.session_manager import db_lock
     # Issue #4811 复审：列清单/排序收敛为单点，避免四份 SELECT 漂移。

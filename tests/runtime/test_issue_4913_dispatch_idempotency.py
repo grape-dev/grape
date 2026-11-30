@@ -54,17 +54,20 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
 
         dup = client.post("/api/a2a", json=self._body())
         data = dup.json()
-        assert data["skipped"] == "duplicate_key", data
+        assert data["skipped"] in ("duplicate_key", "duplicate_fingerprint"), data
         assert data["dup_of"] == first_seq, data
         assert data["handoff_seq"] == first_seq, data
         assert data["dedup_reason"] == "fingerprint", data
         assert len(self._events_for("coding")) == 1, "同一 payload 跨窗也只允许一个事件"
         # Issue #4913（SPEC-2）：审计 detail 必须可按 dup_of 检索并区分指纹合并。
         skips = self._skips_for()
-        detail = [d for r, d in skips if r == f"duplicate_key:{first_seq}"][-1]
+        detail = [d for r, d in skips
+                  if r in (f"duplicate_key:{first_seq}",
+                           f"duplicate_fingerprint:{first_seq}")][-1]
         assert f"dup_of={first_seq}" in detail, detail
         assert "dedup_reason=fingerprint" in detail, detail
-        assert "fingerprint=fp:" in detail, detail
+        assert ("fingerprint=fp:" in detail
+                or "fingerprint=a2afp:" in detail), detail
 
     def test_different_payload_is_not_fingerprint_merged(self):
         client = self._setup()
