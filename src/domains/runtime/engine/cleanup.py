@@ -2171,6 +2171,18 @@ async def sweep_loop():
             await _aio.to_thread(_lock.release)
         await asyncio.sleep(_SWEEP_INTERVAL)
 
+
+def _reconcile_failed_issue_statuses_once() -> dict:
+    """Issue #5087：失败终态存量回填，强制走 sweeper 专用连接（``_sweep_cursor``）。
+
+    批量扫描不得占用进程级 ``db_lock``（2026-11-15 seq=9762 504 事故），与同文件其余
+    扫描口径一致。
+    """
+    from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
+    with _sweep_cursor() as c:
+        return reconcile_failed_issue_statuses(cursor=c)
+
+
 async def sweep_events_loop() -> None:
     """Event 进程：僵尸事件回收 + IM 实例清理 + workdir 清理。
 
@@ -2197,8 +2209,7 @@ async def sweep_events_loop() -> None:
             # Issue #5087：失败终态存量自愈——把「最新流水线事件已 failed、无在跑节点、
             # 但 issue.status 仍 active/processing」的卡片回填为 failed，使列表/详情同源。
             try:
-                from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
-                _rec = await _aio.to_thread(reconcile_failed_issue_statuses)
+                _rec = await _aio.to_thread(_reconcile_failed_issue_statuses_once)
                 cleaned += int((_rec or {}).get("updated") or 0)
             except Exception as e:
                 log.warning(f"Event sweeper failed-status reconcile skipped: {e}")

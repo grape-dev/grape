@@ -78,7 +78,7 @@ def _mk_task(task_id, event_seq, status="running", issue_id=f"#{_NUM}"):
 
 
 def _mk_event(status="failed", issue_id=f"#{_NUM}", event_type="a2a_event",
-              agent_type="coding", completed_at=None) -> int:
+              agent_type="coding", completed_at=None, entity_type="") -> int:
     from src.api.event_store import append_event
     if status == "failed" and completed_at is None:
         completed_at = "2026-01-01T00:00:00+00:00"
@@ -86,7 +86,7 @@ def _mk_event(status="failed", issue_id=f"#{_NUM}", event_type="a2a_event",
         repo_key=_REPO, event_type=event_type, title="issue5087-test",
         issue_id=issue_id, source="a2a", agent_type=agent_type, actor="tester",
         summary="issue5087 fixture", payload={}, status=status,
-        scene_id="", entity_type="", completed_at=completed_at,
+        scene_id="", entity_type=entity_type, completed_at=completed_at,
     )
 
 
@@ -98,8 +98,9 @@ class TestFailedStatusReconcile:
         _clean()
 
     def _reconcile(self):
+        """按 repo 定向扫描：reconcile 为全局函数，共享测试库中的其它仓行会污染计数。"""
         from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
-        return reconcile_failed_issue_statuses()
+        return reconcile_failed_issue_statuses(repo_key=_REPO)
 
     def test_backfills_historical_failed_event(self):
         _mk_issue("processing")
@@ -139,6 +140,21 @@ class TestFailedStatusReconcile:
     def test_admin_action_is_not_a_failure_signal(self):
         _mk_issue("processing")
         _mk_event("failed", event_type="admin_action", agent_type="")
+        assert self._reconcile()["updated"] == 0
+        assert _issue_status() == "processing"
+
+    def test_pull_request_failed_event_does_not_fail_issue(self):
+        """PR 失败事件（entity_type=pull_request，issue_id 指向关联需求）不得污染需求态。"""
+        _mk_issue("processing")
+        _mk_event("completed")
+        _mk_event("failed", entity_type="pull_request")
+        assert self._reconcile()["updated"] == 0
+        assert _issue_status() == "processing"
+
+    def test_pull_request_only_failed_event_is_not_a_signal(self):
+        """仅有 PR 实体失败事件（无 issue 流水线事件）时不得置需求 failed。"""
+        _mk_issue("processing")
+        _mk_event("failed", entity_type="pull_request")
         assert self._reconcile()["updated"] == 0
         assert _issue_status() == "processing"
 
