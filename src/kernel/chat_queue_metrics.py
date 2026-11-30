@@ -61,3 +61,29 @@ def record_unclaimed(outcome: str) -> None:
         _UNCLAIMED.labels(outcome=str(outcome or "unknown")).inc()
     except Exception:
         pass
+
+
+# 进程级去重集合：同一任务在同一个 outcome 上只计一次（FIFO 淘汰，容量有界）。
+# 背景（Issue #4742 复审）：收敛段每轮扫描（默认 120s）都会重新看到仍 queued 的任务，
+# 逐轮 inc() 会让 Counter 变成「扫描轮次 × 停留任务数」，按任务数设告警阈值必然失真。
+_SEEN_MAX = 4096
+_seen: dict = {}
+
+
+def record_unclaimed_once(outcome: str, task_id: str) -> None:
+    """同一 (outcome, task_id) 只计一次；语义 = 「有过多少个任务在该 outcome 上下不来」。
+
+    进程级去重（重启后重新计数），容量上限 _SEEN_MAX 按插入顺序淘汰最老的键：
+    长期运行不会无限增长；被淘汰的老任务若仍在 queued，会再计一次（可接受，
+    因为此时它已经成为新的「当前未认领」样本）。
+    """
+    key = (str(outcome or "unknown"), str(task_id or ""))
+    if key in _seen:
+        return
+    if len(_seen) >= _SEEN_MAX:
+        try:
+            _seen.pop(next(iter(_seen)))
+        except Exception:
+            pass
+    _seen[key] = None
+    record_unclaimed(outcome)

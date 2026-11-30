@@ -8741,11 +8741,11 @@ def _check_stale_queued_tasks():
                         log.warning(f"_check_stale_queued_tasks: chat claimable check "
                                     f"failed for {tid}: {_re4742}")
                     if not _reason_4742:
-                        _cq_metrics_4742.record_unclaimed("stale_wait")
+                        _cq_metrics_4742.record_unclaimed_once("stale_wait", tid)
                         continue
                     _fail_task_chat_unclaimed(c, tid, rid, _reason_4742,
                                              _STALE_QUEUED_THRESHOLD)
-                    _cq_metrics_4742.record_unclaimed("stale_failed")
+                    _cq_metrics_4742.record_unclaimed_once("stale_failed", tid)
             except Exception as _se4742:
                 log.warning(f"_check_stale_queued_tasks: chat empty-binding sweep failed: {_se4742}")
             if not stale_tasks:

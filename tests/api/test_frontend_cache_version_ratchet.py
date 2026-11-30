@@ -61,7 +61,7 @@ FROZEN = {
     },
     'admin.html': {
         'admin-view.css': '4',
-        'admin-view.js': '61',
+        'admin-view.js': '62',
         'pwd-blocklist.js': '3',
         'tokens.css': '2',
     },

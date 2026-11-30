@@ -1349,6 +1349,16 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
         _rid2 = _resolve_chat_runtime_id(backend_name) or 0
         if _rid2:
             runtime_id = _rid2
+    # 远端引擎离线/心跳超时 → 同样解析在线远端引擎兜底（与 /send/stream 同源修复，Issue #4742）
+    # 缺口修复：此前 stream 有这一步、/send 没有，同场景下 stream 自动换引擎成功、
+    # /send 直接报 ENGINE_UNCLAIMABLE（其实有可用引擎）。判据顺序保持与 stream 一致。
+    if (runtime_credential_id(runtime_id) or 0) != 0:
+        from src.domains.runtime.engine.service import _remote_runtime_ready
+        if not _remote_runtime_ready(runtime_id) and backend_name:
+            from src.kernel.session_manager import _resolve_chat_runtime_id
+            _rid3 = _resolve_chat_runtime_id(backend_name) or 0
+            if _rid3 and _remote_runtime_ready(_rid3):
+                runtime_id = _rid3
     if (runtime_credential_id(runtime_id) or 0) == 0:
         return {"reply": "⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎", "conversation_id": conv_id}
     # Issue #4742：入队判据与 claim 侧同源（chat_target_claimable_reason，#3635 共用）——

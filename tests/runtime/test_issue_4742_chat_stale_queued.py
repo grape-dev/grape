@@ -205,6 +205,29 @@ def test_stale_sweep_unclaimed_counter_distinguishable(setup_db, monkeypatch):
         f"应有 stale_failed/stale_wait 双计数，实际 {calls}"
 
 
+def test_unclaimed_counter_dedupes_per_task():
+    """同一任务被反复扫到只计一次：Counter 口径 = 任务数，不是扫描轮次（复审项）。"""
+    from prometheus_client import CollectorRegistry
+    from src.kernel import chat_queue_metrics as _cm
+    reg = CollectorRegistry()
+    backup = (dict(_cm._seen), _cm._UNCLAIMED, _cm._INSTALL_REGISTRY)
+    try:
+        _cm._seen.clear()
+        _cm.install(reg)
+        for _ in range(3):  # 模拟 3 轮扫描看到同一个任务
+            _cm.record_unclaimed_once("stale_wait", "t_dup")
+        _cm.record_unclaimed_once("stale_wait", "t_other")
+        _cm.record_unclaimed_once("stale_failed", "t_dup")
+        wait = reg.get_sample_value("grape_chat_queue_unclaimed_total", {"outcome": "stale_wait"})
+        failed = reg.get_sample_value("grape_chat_queue_unclaimed_total", {"outcome": "stale_failed"})
+        assert wait == 2.0, f"两个任务应计 2（非 4），实际 {wait}"
+        assert failed == 1.0, f"同任务换 outcome 应独立计 1，实际 {failed}"
+    finally:
+        _cm._seen.clear()
+        _cm._seen.update(backup[0])
+        _cm._UNCLAIMED, _cm._INSTALL_REGISTRY = backup[1], backup[2]
+
+
 # ===== 行为级：/api/chat/send 入队门禁 + pool 绑定（TestClient，沿用 2546 模式）=====
 
 UID = 99047
@@ -293,6 +316,26 @@ def test_send_rejects_unclaimable_engine_readable_error(client):
     assert body.get("retryable") is True
     assert "不可认领" in (body.get("reply") or "")
     m_enq.assert_not_called()
+
+
+def test_send_falls_back_to_online_engine_when_target_offline(client):
+    """目标引擎离线/心跳超时 → 与 stream 同款兜底：按 backend 名换在线引擎，不直接报不可认领。"""
+    from unittest.mock import patch
+    rid_offline = _remote_engine(client, status="offline")
+    rid_online = _remote_engine(client)
+    r = client.post("/api/chat/conversations", json={"repo_key": REPO_KEY})
+    cid = r.json()["conversation_id"]
+    cfg = {**CFG_BASE, "runtime_id": rid_offline}
+    with patch("src.domains.runtime.routes.chat._get_chat_config", return_value=cfg), \
+         patch("src.kernel.session_manager._resolve_chat_runtime_id", return_value=rid_online), \
+         patch("src.domains.runtime.engine.service._remote_runtime_ready",
+               side_effect=lambda rid: rid == rid_online), \
+         patch("src.domains.runtime.engine.service.enqueue_task", return_value="t1") as m_enq:
+        resp = client.post("/api/chat/send", json={"message": "hi", "conversation_id": cid})
+    body = resp.json()
+    assert body.get("queued") is True, f"离线目标应换引擎入队而非拒绝，实际 {body}"
+    assert json.loads(m_enq.call_args.kwargs["pool_engine_ids"]) == [rid_online], \
+        "换引擎后 pool_engine_ids 必须绑定新引擎（#4742）"
 
 
 def test_send_rejects_revoked_credential_engine(client):

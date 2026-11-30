@@ -271,9 +271,9 @@ onMounted(() => {
   margin-bottom: 16px;
 }
 .afb-group {
-  background: #fff;
+  background: var(--c);
   border-radius: 12px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  box-shadow: var(--sh);
   padding: 12px 14px;
 }
 .afb-group-h {
@@ -281,7 +281,7 @@ onMounted(() => {
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: #86868b;
+  color: var(--t3);
   margin-bottom: 8px;
 }
 .afb-bar {
@@ -297,7 +297,7 @@ onMounted(() => {
   background: none;
   padding: 0;
   font-size: 13px;
-  color: #0071e3;
+  color: var(--a-text);
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -311,19 +311,19 @@ onMounted(() => {
   flex: 1;
   height: 6px;
   border-radius: 3px;
-  background: #f0f0f2;
+  background: var(--chip-bg);
   overflow: hidden;
 }
 .afb-bar-track span {
   display: block;
   height: 100%;
-  background: #0071e3;
+  background: var(--a);
 }
 .afb-bar-num {
   flex: 0 0 36px;
   text-align: right;
   font-size: 12.5px;
-  color: #3a3a3c;
+  color: var(--t2);
 }
 .afb-filters {
   display: flex;
@@ -337,36 +337,36 @@ onMounted(() => {
   flex-direction: column;
   gap: 4px;
   font-size: 12px;
-  color: #6e6e73;
+  color: var(--t2);
 }
 .afb-input {
   min-width: 140px;
   padding: 7px 9px;
-  border: 1px solid #d2d2d7;
+  border: 1px solid var(--b-strong);
   border-radius: 8px;
   font-size: 13px;
-  color: #1d1d1f;
-  background: #fff;
+  color: var(--t);
+  background: var(--c);
 }
 .afb-input:focus {
   outline: none;
-  border-color: #0071e3;
-  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.14);
+  border-color: var(--a-text);
+  box-shadow: 0 0 0 3px var(--hover-accent);
 }
 .afb-btn {
   padding: 8px 16px;
   border: 0;
   border-radius: 980px;
-  background: #0071e3;
-  color: #fff;
+  background: var(--a);
+  color: var(--on-accent);
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
 }
 .afb-btn-o {
-  background: #fff;
-  color: #0071e3;
-  border: 1px solid #c7c7cc;
+  background: var(--c);
+  color: var(--a-text);
+  border: 1px solid var(--b-strong);
 }
 .afb-btn:disabled {
   opacity: 0.5;
@@ -374,39 +374,39 @@ onMounted(() => {
 }
 .afb-sub {
   font-size: 13px;
-  color: #6e6e73;
+  color: var(--t2);
   margin: 4px 0 8px;
 }
 .afb-tbl {
   width: 100%;
   border-collapse: collapse;
-  background: #fff;
+  background: var(--c);
   border-radius: 12px;
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  box-shadow: var(--sh);
 }
 .afb-tbl th,
 .afb-tbl td {
   padding: 10px 12px;
   font-size: 13px;
   text-align: left;
-  border-bottom: 1px solid #f0f0f2;
+  border-bottom: 1px solid var(--hairline);
   vertical-align: top;
 }
 .afb-tbl th {
   font-size: 12px;
   font-weight: 600;
-  color: #86868b;
+  color: var(--t3);
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
 .afb-title > div:first-child {
   font-weight: 500;
-  color: #1d1d1f;
+  color: var(--t);
 }
 .afb-desc {
   font-size: 12px;
-  color: #8e8e93;
+  color: var(--t3);
   margin-top: 2px;
   max-width: 380px;
   overflow: hidden;
@@ -419,12 +419,12 @@ onMounted(() => {
 }
 .afb-hint {
   font-size: 13px;
-  color: #6e6e73;
+  color: var(--t2);
   padding: 8px 4px;
 }
 .afb-err {
   font-size: 13px;
-  color: #b3261e;
+  color: var(--r);
   padding: 8px 4px;
 }
 .afb-pager {
@@ -434,6 +434,6 @@ onMounted(() => {
   justify-content: flex-end;
   padding: 12px 0;
   font-size: 13px;
-  color: #3a3a3c;
+  color: var(--t2);
 }
 </style>

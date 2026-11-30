@@ -56,8 +56,12 @@ CLIENT_OS_ALIASES = {"win32": "windows", "darwin": "macos", "linux": "linux"}
 PLUGIN_VERSION_MAX_LEN = 64
 #: 管理端筛选「未知桶」的哨兵值（stats 里空串也归并成 unknown）
 UNKNOWN_BUCKET = "unknown"
+#: 列表接口分页默认值（API 契约已记录：help/api 反馈列表 + 前端 AdminFeedback.vue 的 size 与之对齐）
+FEEDBACK_PAGE_SIZE_DEFAULT = 20
 #: stats `byPluginVersion` 的 Top-N 截断与余量聚合桶（版本号是自由文本，基数无界）
-STATS_VERSION_TOP_N = 20
+#: 取值出处：复用列表接口分页默认值（FEEDBACK_PAGE_SIZE_DEFAULT，契约已记录），
+#: 不为「分组桶展示上限」另立产品口径；被截掉的行由 STATS_OTHER_BUCKET 聚合，账仍可对。
+STATS_VERSION_TOP_N = FEEDBACK_PAGE_SIZE_DEFAULT
 STATS_OTHER_BUCKET = "other"
 
 
@@ -496,7 +500,7 @@ def list_feedback(
                            description='筛选系统 windows/macos/linux/unknown（兼容 win32/darwin）'),
     plugin_version: str = Query('', description='筛选插件版本（精确匹配，unknown=空串桶）'),
     page: int = Query(0, ge=0),
-    size: int = Query(20, ge=1, le=100),
+    size: int = Query(FEEDBACK_PAGE_SIZE_DEFAULT, ge=1, le=100),
     user: dict = Depends(require_admin),
 ):
     """反馈列表（仅供 admin 管理台调用，role=admin JWT）。
