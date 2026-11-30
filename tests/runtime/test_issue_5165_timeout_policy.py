@@ -450,3 +450,106 @@ class TestSnapshotNonBlocking:
         elapsed = _t.monotonic() - start
         assert out == ""
         assert elapsed < 0.2, "同步 subprocess 不应阻塞调用方（应走后台线程）"
+
+
+# ── 四轮复审 S1：enqueue 注入不得钉死档位 ─────────────────────
+
+class TestEnqueueDoesNotPinTiers:
+    """QA S1：enqueue 注入值不得作为任务级显式覆盖，四档任务超时必须不同。"""
+
+    @pytest.mark.parametrize("tier,expected", [
+        ("standard", 1800.0),
+        ("long", 3600.0),
+        ("xlong", 5400.0),
+        ("max", 7200.0),
+    ])
+    def test_four_tiers_distinct_with_enqueue_env(self, monkeypatch, tier, expected):
+        from src.domains.runtime.engine import service as _svc
+        # 模拟真实链路：全局配置值 7200（修复前会 setdefault 成任务级覆盖）。
+        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
+        enqueue_env = _svc._runtime_timeout_env_kv()
+        assert "RUNTIME_TASK_TIMEOUT" not in enqueue_env, (
+            "enqueue 不应注入任务级 RUNTIME_TASK_TIMEOUT，否则会钉死档位")
+        task = {"skill": "unknown-skill",
+                "env": dict(enqueue_env, RUNTIME_TIMEOUT_TIER=tier)}
+        p = tp.resolve_policy(task, env={}, cfg={})
+        assert p["tier"] == tier
+        assert p["task_timeout"] == expected
+
+
+# ── 四轮复审 S2：cfg 缺省时自动加载配置文件 ───────────────────
+
+class TestResolvePolicyLoadsConfig:
+    """QA S2：cfg=None（worker 全链路调用点）时必须加载 per_skill/per_repo。"""
+
+    def _write_cfg(self, tmp_path):
+        import json
+        p = tmp_path / "task-timeout.json"
+        p.write_text(json.dumps({
+            "per_skill": {"coding-cli-1": 10800},
+            "per_repo": {"o/r-long": 9000},
+        }), encoding="utf-8")
+        return p
+
+    def test_per_skill_loaded_when_cfg_none(self, monkeypatch, tmp_path):
+        from src.domains.runtime.engine import task_timeout as tt
+        p = self._write_cfg(tmp_path)
+        monkeypatch.setenv("GRAPE_TASK_TIMEOUT_CONFIG", str(p))
+        tt._CONFIG_CACHE.update(
+            {"path": None, "mtime": None, "data": {}, "loaded_at": 0.0})
+        try:
+            pol = tp.resolve_policy({"skill": "coding-cli-1"}, env={})
+            assert pol["task_timeout"] == 10800.0
+            assert pol["task_timeout_source"] == "per_skill:coding-cli-1"
+        finally:
+            tt._CONFIG_CACHE.update(
+                {"path": None, "mtime": None, "data": {}, "loaded_at": 0.0})
+
+    def test_per_repo_loaded_when_cfg_none(self, monkeypatch, tmp_path):
+        from src.domains.runtime.engine import task_timeout as tt
+        p = self._write_cfg(tmp_path)
+        monkeypatch.setenv("GRAPE_TASK_TIMEOUT_CONFIG", str(p))
+        tt._CONFIG_CACHE.update(
+            {"path": None, "mtime": None, "data": {}, "loaded_at": 0.0})
+        try:
+            pol = tp.resolve_policy(
+                {"skill": "unknown-skill", "repo_key": "o/r-long"}, env={})
+            assert pol["task_timeout"] == 9000.0
+            assert pol["task_timeout_source"] == "per_repo:o/r-long"
+        finally:
+            tt._CONFIG_CACHE.update(
+                {"path": None, "mtime": None, "data": {}, "loaded_at": 0.0})
+
+    def test_agent_defaults_loaded_when_cfg_none(self, monkeypatch, tmp_path):
+        import json
+        from src.domains.runtime.engine import task_timeout as tt
+        p = tmp_path / "agent-defaults.json"
+        p.write_text(json.dumps({"agent_defaults": {"coding": 7777}}),
+                     encoding="utf-8")
+        monkeypatch.setenv("GRAPE_TASK_TIMEOUT_CONFIG", str(p))
+        tt._CONFIG_CACHE.update(
+            {"path": None, "mtime": None, "data": {}, "loaded_at": 0.0})
+        try:
+            pol = tp.resolve_policy(
+                {"agent_type": "coding", "skill": "unknown-skill"}, env={})
+            assert pol["task_timeout"] == 7777.0
+            assert pol["task_timeout_source"] == "agent_defaults:coding"
+        finally:
+            tt._CONFIG_CACHE.update(
+                {"path": None, "mtime": None, "data": {}, "loaded_at": 0.0})
+
+
+# ── 四轮复审 S4：git diff 缓存有界 ────────────────────────────
+
+class TestDiffCacheBounded:
+    """QA S4：_DIFF_CACHE 按 cwd 只增不减，需上限回收。"""
+
+    def test_prune_keeps_cache_bounded(self, monkeypatch):
+        monkeypatch.setattr(tp, "_DIFF_CACHE_MAX", 4)
+        tp._DIFF_CACHE.clear()
+        with tp._DIFF_LOCK:
+            for i in range(20):
+                tp._DIFF_CACHE[f"/tmp/cwd-{i}"] = (float(i), "x")
+                tp._prune_diff_cache_locked()
+        assert len(tp._DIFF_CACHE) <= 4
+        tp._DIFF_CACHE.clear()

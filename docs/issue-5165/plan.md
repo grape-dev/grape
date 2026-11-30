@@ -75,3 +75,23 @@ Target branch: `weekly-mys`
    公共访问器，`step_count/tool_count` 由流式 `step_start`/`tool_use` 实时累计。
 6. **scheduler 策略解析提到循环外**：`heartbeat_enforce_after`/策略模块在任务循环前
    初始化，心跳间隔按任务配置缓存，避免逐行重复 `resolve_policy`。
+
+## QA 四轮复审修复（comment id=205535193）
+1. **enqueue 不再钉死档位（S1 最高）**：`service._runtime_timeout_env_kv()` 不再对每个
+   任务下发全局固定 `RUNTIME_TASK_TIMEOUT`（原 `setdefault` 会被 `resolve_policy` 当作
+   任务级显式覆盖，四档任务超时均被钉死为同一全局值）。seam 保留为空 dict，任务超时
+   由 worker `resolve_policy` 按 skill 档位派生；用户 env_extra / 部署 os.environ 显式
+   值仍最高优先。新增「enqueue env + 四档」端到端用例断言 standard/long/xlong/max
+   分别派生 1800/3600/5400/7200。
+2. **cfg 缺省自动加载（S2 高）**：`resolve_policy` 顶部在 `cfg is None` 时先
+   `load_timeout_config()`，再供 `resolve_tier` 与 per_skill/per_repo 分支使用。修复
+   agent.py / cloud_worker.py / 看门狗 / executor 等不传 cfg 调用点导致
+   per_skill/per_repo 显式超时（如 coding-cli-1=10800）静默失效的问题；新增
+   per_skill/per_repo 自动加载用例。
+3. **回收阈值同源（S3 中）**：`service._recover_cutoff_for_agent` 由
+   `resolve_task_timeout`（agent_type 旧口径）迁移到 `timeout_policy.resolve_policy`
+   档位口径，与 worker 看门狗同源，避免回收阈值与档位再次分叉。
+4. **快照缓存有界（S4 低）**：`_DIFF_CACHE` / `_DIFF_INFLIGHT` 增加 `_DIFF_CACHE_MAX`
+   LRU 上限（按刷新时间淘汰最旧 cwd），后台刷新线程用 `finally` 保证 inflight 释放。
+5. **单一来源收敛**：生产代码不再调用 `resolve_task_timeout`（仅保留兼容读取与配置链
+   测试），运行时任务超时统一由 `resolve_policy` 派生。

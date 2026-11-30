@@ -907,18 +907,26 @@ _TASK_RECOVER_STALE_SECONDS = _get_recover_stale_cfg()
 
 
 def _recover_cutoff_for_agent(agent_type: str) -> str:
-    """Issue #516 M1：running 任务回收阈值按 agent_type 超时对齐。
+    """Issue #516 M1 / #5165：running 任务回收阈值与 worker 档位看门狗同源。
 
-    worker 侧超时已配置化（coding 默认 7200s，见 src/domains/runtime/engine/task_timeout.py），
-    服务端若仍用固定 3600s 阈值回收 running 任务，会在 worker 本地仍在执行时
-    重派 → 双跑。此处与 worker 同源解析该 agent 的超时上限，再加固定余量
+    worker 侧任务超时已由 ``timeout_policy.resolve_policy`` 按 skill 档位派生
+    （standard/long/xlong/max），服务端若仍用固定阈值或旧的 agent_type 口径回收
+    running 任务，会在 worker 本地仍在执行时重派 → 双跑，也会与档位割裂。
+    此处以同一 ``resolve_policy`` 解析该 agent 的超时上限，再加固定余量
     （对齐旧部署约定 TASK_RECOVER_STALE_SECONDS >= worker 超时）。
     解析失败回退旧固定阈值（行为不回退）。
     """
     _grace = max(_TASK_RECOVER_STALE_SECONDS - _WORKER_TASK_TIMEOUT_DEFAULT, 0)
     try:
-        from src.domains.runtime.engine.task_timeout import resolve_task_timeout
-        _to, _src = resolve_task_timeout({"agent_type": (agent_type or "").strip().lower()})
+        from src.domains.runtime.engine.timeout_policy import resolve_policy
+        _at = (agent_type or "").strip().lower()
+        # agent_type 与 skill 同名字段在本链路等价（claim/看门狗同样按 skill 档位）；
+        # 同时保留 agent_type 供 timeout_task_type 等归因使用。
+        # env={} 与 worker 调用点一致：worker 的 resolve_policy 只看任务 env_extra
+        # （agent.py / cloud_worker.py 均传解密后的 task env），不读 worker
+        # os.environ；服务端若读自身 os.environ 的全局值会与档位割裂（回收过宽）。
+        _policy = resolve_policy(task={"agent_type": _at, "skill": _at}, env={})
+        _to = float(_policy["task_timeout"])
         return (datetime.now(timezone.utc) - timedelta(seconds=_to + _grace)).isoformat()
     except Exception:
         return (datetime.now(timezone.utc) - timedelta(seconds=_TASK_RECOVER_STALE_SECONDS)).isoformat()
@@ -938,15 +946,16 @@ if _TASK_RECOVER_STALE_SECONDS < _WORKER_TASK_TIMEOUT_DEFAULT:
 
 
 def _runtime_timeout_env_kv() -> dict:
-    """Issue #470：统一超时配置下发给 worker 的 env 键值。
+    """Issue #470 / #5165：enqueue 不再下发任务级 ``RUNTIME_TASK_TIMEOUT``。
 
-    服务端 enqueue_task 时以此 setdefault 进 env_extra（JSON 列），worker 端
-    _execute_task env.update(env_extra) 后：
-      - 看门狗 _watchdog_timeout_for(env) 任务级优先
-      - hermes/hwcloud _global_timeout_for(max_exec, env) 任务级优先
-    worker 本地 os.environ 显式设置仍最高优（优先级语义见 src/kernel/config.py）。
+    Issue #470 曾把全局 ``get_runtime_task_timeout()`` 固定值 setdefault 进
+    env_extra。但 Issue #5165 起任务超时改由 worker ``timeout_policy`` 按 skill
+    档位（standard/long/xlong/max）派生，该注入会被 ``resolve_policy`` 当作
+    「任务级显式覆盖」而钉死四档为同一全局值，导致档位倍率对任务超时失效。
+    故此处返回空 dict：保留调用点与 #470 seam 稳定，实际档位由 worker 派生；
+    部署级 os.environ / 用户 env_extra 显式设置仍最高优先（不乘档位）。
     """
-    return {"RUNTIME_TASK_TIMEOUT": str(_get_runtime_task_timeout_cfg())}
+    return {}
 
 
 def _remote_runtime_ready(runtime_id: int) -> bool:
@@ -2541,8 +2550,10 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
         inject_session_tmpdir_env(env, task_id)
     except Exception as _tmp_e:
         log.warning(f"enqueue: inject session tmpdir failed for {task_id}: {_tmp_e}")
-    # Issue #470：统一超时配置下发（setdefault——上层 env_extra 显式设置优先）。
-    # worker 端看门狗 + ACP 全局超时均任务级 env 优先，管理台/配置文件改后对新任务生效。
+    # Issue #470 / #5165：任务级超时覆盖下发。Issue #5165 起档位由 worker
+    # timeout_policy 派生（standard/long/xlong/max），enqueue 不再注入全局固定
+    # RUNTIME_TASK_TIMEOUT（否则会被当作显式覆盖钉死四档）；seam 保留为空 dict，
+    # 用户 env_extra 显式设置仍经 setdefault 最高优先。
     for k, v in _runtime_timeout_env_kv().items():
         env.setdefault(k, v)
     # Issue #887：任务 payload 携带按 agent 绑定（仓库级/场景级）解析的 skill——

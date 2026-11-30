@@ -215,6 +215,17 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
     ``base_task_timeout`` 用于承接既有 ``task_timeout.resolve_task_timeout`` 的解析结果
     （per-skill/per-repo/agent 默认已含具体值，不再二次放大）。
     """
+    # Issue #5165（QA 四轮 S2）：cfg 未显式传入时必须先加载配置文件，
+    # 否则 per_skill / per_repo / agent 默认只在 resolve_tier 内部局部加载、
+    # 不回流到本函数的 per_skill/per_repo 分支——运行时配置的更长超时会被静默
+    # 丢弃（实测 coding-cli-1=10800 被解析成 3600）。worker 的 agent.py /
+    # cloud_worker.py / 看门狗 / executor 调用点均不传 cfg，此加载是必需路径。
+    if cfg is None:
+        try:
+            from src.domains.runtime.engine.task_timeout import load_timeout_config
+            cfg = load_timeout_config()
+        except Exception:
+            cfg = {}
     tenv = _task_env(task)
     proc_env = os.environ if env is None else env
     tier, tier_src = resolve_tier(task, cfg, env)
@@ -229,17 +240,19 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         silent = DEFAULT_SILENT_WINDOW_SECONDS * TIER_MULTIPLIERS[tier]
         silent_src = f"tier:{tier}"
 
-    # 任务超时（单一来源）：任务 env > per-skill/per-repo 显式配置
+    # 任务超时（单一来源）：任务 env > per-skill/per-repo/agent_defaults 显式配置
     # > 调用方已解析结果 > 进程 env > 基准 × 档位。
-    # 说明：agent 默认值（如 coding=7200）不再作为独立链路，统一由档位派生，
-    # 避免「档位报 long 但真实超时仍走 7200」的归因分叉。运维如需覆盖，用
-    # per_skill/per_repo 配置或任务 env 显式设置（不乘档位）。
+    # 说明：代码内写死的 agent 默认（``AGENT_TIMEOUT_DEFAULTS``，如 coding=7200）
+    # 不再作为独立链路，统一由档位派生，避免「档位报 long 但真实超时仍走 7200」
+    # 的归因分叉；但配置文件里运维显式写的 ``agent_defaults`` 属显式覆盖，仍生效。
     task_timeout = _positive_float(tenv.get(_ENV_TASK_TIMEOUT))
     tt_src = "task-env"
     if task_timeout is None:
         skill = str((task or {}).get("skill") or "").strip()
         repo = str((task or {}).get("repo_key") or "").strip()
-        for section, key in (("per_skill", skill), ("per_repo", repo)):
+        agent = str((task or {}).get("agent_type") or "").strip().lower()
+        for section, key in (("per_skill", skill), ("per_repo", repo),
+                             ("agent_defaults", agent)):
             if not key:
                 continue
             v = _section_timeout(cfg, section, key)
@@ -398,6 +411,17 @@ _DIFF_CACHE: Dict[str, Tuple[float, str]] = {}
 _DIFF_INFLIGHT: set = set()
 _DIFF_LOCK = threading.Lock()
 _DIFF_TTL_SECONDS = 60.0
+#: cwd → 缓存条目上限（Issue #5165 QA 四轮 S4）：长生命周期进程多 worktree 下
+#: 按 cwd 只增不减会无界增长，按刷新时间淘汰最旧条目。
+_DIFF_CACHE_MAX = 256
+
+
+def _prune_diff_cache_locked() -> None:
+    excess = len(_DIFF_CACHE) - _DIFF_CACHE_MAX
+    if excess <= 0:
+        return
+    for key, _ent in sorted(_DIFF_CACHE.items(), key=lambda kv: kv[1][0])[:excess]:
+        _DIFF_CACHE.pop(key, None)
 
 
 def _refresh_git_diff(cwd: str) -> None:
@@ -409,9 +433,11 @@ def _refresh_git_diff(cwd: str) -> None:
         out = (proc.stdout or "").strip()[-2000:]
     except Exception:
         out = ""
-    with _DIFF_LOCK:
-        _DIFF_CACHE[cwd] = (time.monotonic(), out)
-        _DIFF_INFLIGHT.discard(cwd)
+    finally:
+        with _DIFF_LOCK:
+            _DIFF_CACHE[cwd] = (time.monotonic(), out)
+            _prune_diff_cache_locked()
+            _DIFF_INFLIGHT.discard(cwd)
 
 
 def git_diff_stat_cached(cwd: Optional[str], ttl: float = _DIFF_TTL_SECONDS) -> str:

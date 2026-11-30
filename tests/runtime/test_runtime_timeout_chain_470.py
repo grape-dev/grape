@@ -1,7 +1,8 @@
 """Issue #470: worker 侧超时链路失败测试（红）。
 
 覆盖 RUNTIME_TASK_TIMEOUT 从服务端配置到 worker 执行链的传递：
-1. 服务端 enqueue_task 注入任务级 env（env_extra JSON 列）
+1. 服务端 enqueue_task 不再注入任务级 RUNTIME_TASK_TIMEOUT（Issue #5165 起
+   改由 worker timeout_policy 按档位派生；部署级 os.environ 仍最高优先）
 2. hermes/hwcloud ACP `_global_timeout_for` 改为 env 优先（任务级 env >
    os.environ > 默认——与同文件 _silent_timeout_for(env) 模式一致，#378/#416 先例）
 3. worker 看门狗（agent.py _wrap 内）任务级 env 优先
@@ -88,20 +89,20 @@ class TestWatchdogEnvPriority:
         assert _watchdog_timeout_for({}) == 900.0
 
 
-class TestServerInjectsTimeoutIntoEnvExtra:
-    """服务端 enqueue_task：把统一 getter 值 setdefault 进 env_extra。
+class TestServerNoTaskTimeoutOverrideInjection:
+    """Issue #5165：enqueue 不再注入任务级 RUNTIME_TASK_TIMEOUT 覆盖。
 
-    seam：_runtime_timeout_env_kv() —— 返回注入键值对的纯函数。
-    worker 端 os.environ 已显式设置时不覆盖（setdefault 语义在 enqueue 落库前判断）。
+    #470 曾把全局 getter 值 setdefault 进 env_extra，但 #5165 起任务超时改由
+    worker ``timeout_policy`` 按档位派生；任务级注入会被当成显式覆盖而钉死四档，
+    故 seam 保留但返回空 dict（部署级 os.environ / 用户 env_extra 仍最高优先）。
     """
 
-    def test_returns_timeout_kv(self, monkeypatch):
+    def test_returns_empty_kv(self, monkeypatch):
         from src.domains.runtime.engine.service import _runtime_timeout_env_kv
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "5400")
-        assert _runtime_timeout_env_kv() == {"RUNTIME_TASK_TIMEOUT": "5400"}
+        assert _runtime_timeout_env_kv() == {}
 
-    def test_uses_config_default_when_unset(self, monkeypatch):
+    def test_empty_even_without_env(self, monkeypatch):
         from src.domains.runtime.engine.service import _runtime_timeout_env_kv
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
-        # 无 meta/文件时 → 默认 3600（与现状一致）
-        assert _runtime_timeout_env_kv() == {"RUNTIME_TASK_TIMEOUT": "3600"}
+        assert _runtime_timeout_env_kv() == {}

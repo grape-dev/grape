@@ -4,7 +4,7 @@
 1. alerts._repo_metrics 新增 task_timeout 指标（失败窗口内超时签名计数，按仓库）
 2. SEED_RULES 含 task_timeout 告警规则 + seed_rules 幂等落库
 3. metric_rollup：task_timeout 在 SUM_METRICS；compute_bucket 按桶计数
-4. service._recover_cutoff_for_agent：coding 回收阈值 ≥ 7200s（防双跑对齐）
+4. service._recover_cutoff_for_agent：回收阈值与 worker 档位看门狗同源（防双跑对齐）
 """
 import os
 import sys
@@ -115,15 +115,17 @@ class TestMetricRollup:
 
 
 class TestRecoverCutoffAlignment:
-    """Issue #516 M1：服务端 running 回收阈值按 agent 超时对齐（防 7200s 双跑）。"""
+    """Issue #516 M1 / #5165：服务端 running 回收阈值与 worker 档位看门狗同源（防双跑）。"""
 
-    def test_coding_cutoff_at_least_7200(self, monkeypatch):
+    def test_coding_cutoff_follows_long_tier(self, monkeypatch):
+        """Issue #5165：coding 收敛到 long 档（1800×2=3600s），回收阈值与 worker
+        看门狗同源（timeout_policy.resolve_policy），不再走独立 agent-default 7200。"""
         monkeypatch.delenv("TASK_RECOVER_STALE_SECONDS", raising=False)
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
         cut_iso = service._recover_cutoff_for_agent("coding")
         cut = datetime.fromisoformat(cut_iso)
         age = (datetime.now(timezone.utc) - cut).total_seconds()
-        assert age >= 7200, f"coding 回收阈值应 ≥7200s，实际 {age}"
+        assert age >= 3600, f"coding 回收阈值应 ≥3600s（long 档），实际 {age}"
 
     def test_other_agent_at_least_3600(self, monkeypatch):
         monkeypatch.delenv("TASK_RECOVER_STALE_SECONDS", raising=False)
