@@ -768,7 +768,7 @@ _CROSS_PIPELINE_HANDOFF_EXAMPLE = {
 # Issue #4922：跨流水线跳过码 → 结构化错误码 / 需补齐的字段。
 _CROSS_PIPELINE_SKIP_CONTRACT = {
     "target_scene_not_found": (A2A_TARGET_SCENE_NOT_FOUND, ["target_scene_id"]),
-    "target_scene_not_in_repo": (A2A_TARGET_SCENE_NOT_IN_REPO, []),
+    "target_scene_not_in_repo": (A2A_TARGET_SCENE_NOT_IN_REPO, ["target_scene_id"]),
     "target_scene_missing_node": (A2A_TARGET_SCENE_MISSING_NODE, ["target_node"]),
 }
 
@@ -2168,29 +2168,31 @@ def _cross_pipeline_handoff(
     from src.domains.mgmt.pipeline_config import scene_exists_in_repo
     from src.kernel.config import log
 
-    # 0. 硬门禁：目标场景必须是「本仓库已应用」的场景（A2A scene gate）
-    #    历史根因：get_pipeline_config 的解析链会回落到全局行/官方市场模板，
-    #    于是 agent 把一个只在 scene_market 里存在的模板名（如只在共享模板目录里存在的场景名）
-    #    当成交办目标也能通过校验；交办成功后 issue 被钉在仓外场景上，
-    #    派发侧只能降级 scene_missing → 广播给任意空闲引擎，用错技能跑。
-    #    本层不复用回落语义：只看 devops_pipeline_scene 里 repo_key=本仓 且
-    #    is_active=1 的行（scene_exists_in_repo 与组织下派/模板应用同口径）。
-    if not target_scene_id or not scene_exists_in_repo(target_scene_id, repo_key):
-        _avail = _repo_scene_options(repo_key)
-        log.info(
-            "A2A scene-gate: target scene '%s' not applied in repo=%s (available=%d), handoff rejected",
-            target_scene_id, repo_key, len(_avail))
-        return {"ok": False, "error": "target_scene_not_in_repo",
-                "requested_scene_id": target_scene_id,
-                "available_scenes": _avail}
-
-    # 1. Validate target scene exists and contains the target_node
+    # 1. Validate target scene resolves and contains the target_node
     target_cfg = get_pipeline_config(target_scene_id, repo_key=repo_key)
     if not target_cfg:
         # Issue #568: 目标场景不存在（DB/市场/官方兜底均未命中）→ 显式拦截，
         # 防止移交后注入 GRAPE_SCENE_ID 指向失效场景
         log.info(f"A2A #568: target scene '{target_scene_id}' not found under repo={repo_key}, handoff rejected")
         return {"ok": False, "error": "target_scene_not_found"}
+
+    # 1.1 硬门禁：解析命中的目标场景还必须是「本仓库已应用」的场景（A2A scene gate）
+    #     历史根因：get_pipeline_config 的解析链会回落到全局行/官方市场模板，
+    #     于是 agent 把一个只在共享模板目录里存在的场景名当成交办目标也能通过校验；
+    #     交办成功后 issue 被钉在仓外场景上，派发侧只能降级 scene_missing → 广播给
+    #     任意空闲引擎，用错技能跑。
+    #     顺序取舍：先解析、后查仓内副本，让「场景根本不存在」（200+skipped，
+    #     Issue #568 既有口径）与「场景能解析但本仓库未应用」（409）两类错误各自可辨；
+    #     本层只看 devops_pipeline_scene 里 repo_key=本仓 且 is_active=1 的行
+    #     （scene_exists_in_repo 与组织下派/模板应用同口径），不复用回落语义。
+    if not scene_exists_in_repo(target_scene_id, repo_key):
+        _avail = _repo_scene_options(repo_key)
+        log.info(
+            "A2A scene-gate: target scene '%s' resolvable but not applied in repo=%s (available=%d), handoff rejected",
+            target_scene_id, repo_key, len(_avail))
+        return {"ok": False, "error": "target_scene_not_in_repo",
+                "requested_scene_id": target_scene_id,
+                "available_scenes": _avail}
     _target_scene_name = target_cfg.get("display_name", target_scene_id) if target_cfg else target_scene_id
     target_nodes = (target_cfg or {}).get("nodes") or []
     target_node_ids = [n.get("id") or n.get("tag") for n in target_nodes]

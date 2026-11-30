@@ -168,6 +168,8 @@ def test_catalog_only_scene_rejected_even_if_resolver_would_hit():
     assert CATALOG_ONLY_SCENE in data["error_message"]
     assert "Safety Review" in data["error_message"]
     assert data["hint"]
+    # Contract parity: a 409 handoff rejection carries the field to fix.
+    assert data["missing_fields"] == ["target_scene_id"]
 
 
 def test_catalog_only_scene_reject_has_no_side_effects():
@@ -201,15 +203,21 @@ def test_available_scenes_are_repo_scoped():
 
 # ───────── 2. repository-owned scene -> gate passes, old checks intact ─────────
 
-def test_repo_scene_passes_gate_and_old_check_still_applies():
-    """A repo scene passes the new gate, then the legacy not-found check runs."""
+def test_unresolvable_scene_keeps_legacy_200_skipped_shape():
+    """Unresolvable scenes keep the legacy 200 + skipped shape (not 409).
+
+    The repo gate runs only after a successful resolve, so "scene unknown" and
+    "scene known but not applied here" stay distinguishable for callers.
+    """
     _add_issue("")
     _add_scene(LOCAL_SCENE, "Safety Review", [{"id": "coding", "tag": "coding"}])
 
-    resp = _post(_a2a_body(LOCAL_SCENE), config_patch=None)  # resolver returns None
+    resp = _post(_a2a_body("unknown-scene"), config_patch=None)  # resolver returns None
 
     data = resp.json()
-    assert data.get("ok") is False, (resp.status_code, resp.text)
+    assert resp.status_code == 200, resp.text
+    assert data.get("ok") is False
+    assert data["skipped"] == "target_scene_not_found"
     assert data["error_code"] == A2A_TARGET_SCENE_NOT_FOUND
 
 

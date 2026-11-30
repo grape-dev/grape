@@ -10,7 +10,7 @@ from src.kernel.issue_ident import native_issue_number
 
 
 def _scene_strict_dispatch() -> bool:
-    """A2A scene gate：legacy 派发路径下 scene_missing 是否 fail-closed（默认关）。
+    """A2A scene gate：legacy 派发路径下“场景未在仓内登记”是否 fail-closed（默认关）。
 
     ``GRAPE_DISPATCH_SCENE_STRICT=1/true/yes/on`` 打开。关（默认）时保持既有
     广播降级语义，避免存量脏 issue 在升级瞬间集体失败。
@@ -611,14 +611,16 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
     # A2A 交办的场景来自 issue_state（智能推荐完成或用户手动选择已持久化）
     _a2a_scene, _a2a_scene_uid = "default", 0
-    _a2a_scene_explicit = False
+    _a2a_scene_resolved = False
     if issue_number:
         try:
             from src.api.session_store import get_issue_scene
             _a2a_scene_raw, _a2a_scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
-            # A2A scene gate：仅当 issue 显式绑定了场景才允许走严格派发门禁；
-            # 未绑定（空串 → 'default'）的通用任务保持既有 auto/广播语义。
-            _a2a_scene_explicit = bool(str(_a2a_scene_raw or "").strip())
+            # A2A scene gate：按“解析出的场景”判定，不区分人工绑定与仓库默认
+            # 场景回退（get_issue_scene 会回退 managed_repos.dev_scene）。真正要
+            # 拦的是“这个场景在本仓库没有副本”，只要解析命中且仓内不存在就拦；
+            # 解析为空（→ 'default' 由调用方兜底）的任务保持既有广播语义。
+            _a2a_scene_resolved = bool(str(_a2a_scene_raw or "").strip())
             _a2a_scene = _a2a_scene_raw or "default"
         except Exception as _se653:
             # Issue #653：场景解析失败曾是静默回退「default」的旁路（节点查不到 → 全局池），必须留痕
@@ -672,7 +674,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     # （scene_missing）时，不再回到广播兜底——那样会被任意空闲引擎领走并用错技能。
     # 环境变量 GRAPE_DISPATCH_SCENE_STRICT=1 打开；存量脏 issue 清理完成后再开，
     # 避免上线瞬间一批历史单集体 failed。
-    if (_a2a_scene_explicit and not (_directive and _directive.get("hit"))
+    if (_a2a_scene_resolved and not (_directive and _directive.get("hit"))
             and _scene_strict_dispatch()):
         try:
             from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
