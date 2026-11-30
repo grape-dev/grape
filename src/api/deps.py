@@ -356,7 +356,7 @@ def require_user_or_takeover(user: dict = Depends(get_current_user_or_api_key)) 
     """
     if is_takeover_session(user):
         return user
-    from src.api.auth_caps import USER_SCOPE, USER_SCOPE_MESSAGE, has_capability
+    from src.api.auth_caps import USER_SCOPE, has_capability
     if not has_capability(user, USER_SCOPE):
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "CAPABILITY_REQUIRED",

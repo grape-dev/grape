@@ -88,8 +88,12 @@ class TestUserScopeGuard:
         with pytest.raises(HTTPException) as ei:
             require_no_session_token(_user(auth_type))
         assert ei.value.status_code == 403
-        # 保持历史错误文案不变（端点级断言见 test_token_scope_guard.py）
-        assert "Session token not allowed" in ei.value.detail.get("message", "")
+        # 文案已改成可执行版（给出 GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN 的出口）；
+        # 这里只锁「说明会话 token 缺 user_scope」这个语义，端点级断言见 test_token_scope_guard.py
+        detail = ei.value.detail
+        assert detail.get("error_code") == "CAPABILITY_REQUIRED"
+        assert detail.get("capability") == USER_SCOPE
+        assert "user_scope" in detail.get("message", "")
 
     @pytest.mark.parametrize("auth_type", ["api_key", "jwt", "internal"])
     def test_passes_user_scope(self, auth_type):

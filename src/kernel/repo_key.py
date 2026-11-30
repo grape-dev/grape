@@ -66,6 +66,17 @@ def to_repo_key(owner_repo: str, provider: str = "") -> str:
     return f"{_p}:{owner_repo}"
 
 
+def bare_matches(bound_repo_key: str, repo: str) -> bool:
+    """无前缀 repo 是否就是 bound 仓库（只比 owner/repo，忽略 provider）。
+
+    会话收窄要在解析前先用它判断：否则 to_repo_key 会把无前缀 repo 默认成
+    gitcode 前缀，非 gitcode 绑定（github:o/r）的合法请求被误判越权。
+    """
+    if not bound_repo_key or not repo or ":" in repo:
+        return False
+    return repo.strip().lower() == from_repo_key(bound_repo_key).strip().lower()
+
+
 def from_repo_key(repo_key: str) -> str:
     """gitcode:owner/repo → owner/repo（前端展示 / URL / API 输出）。"""
     if not repo_key:

@@ -108,6 +108,22 @@ def is_worker_session(user: dict | None) -> bool:
     return has_capability(user, AGENT_SELF)
 
 
+def is_repo_session(user: dict | None) -> bool:
+    """是否为 repo 作用域会话（tk_ 与 tko_ 都算）。收窄 repo 域时用这个判定，别用 is_worker_session。"""
+    return has_capability(user, REPO_SESSION)
+
+
+def bound_repo_key(user: dict | None) -> str:
+    """会话（tk_/tko_）绑定的 repo_key；非 repo 作用域身份返回空串。
+
+    收窄 repo 域的唯一事实源：调用方不要再用 auth_type 字面量猜身份。
+    """
+    u = user or {}
+    if not has_capability(u, REPO_SESSION):
+        return ""
+    return str(u.get("repo_key") or "")
+
+
 def is_worker_or_api_key(user: dict | None) -> bool:
     """tk_/api_key 两种“任务通道”身份；用于只允许这两类通道的读端点。"""
     return auth_type_of(user) in (SESSION_TOKEN, API_KEY)

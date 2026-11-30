@@ -29,7 +29,7 @@ _SYSTEM_AGENT_TAGS = {"vod", "issue", "coding", "qa", "sre", "chat", "auto",
 
 # skill 归运行域：列表/统计/单行读取走该域原语或具名查询
 from src.domains.runtime import public as _rt_skills
-from src.api.auth_caps import is_worker_session
+from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_session
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
@@ -1230,21 +1230,29 @@ def download_skill_zip_by_id(skill_id: Annotated[int, Path(description="技能 i
     官方技能（scope=official）为部署内置物，未转集群不提供下载。
     """
     from src.kernel.session_manager import db, db_lock
-    from src.kernel.repo_key import to_repo_key, from_repo_key, same_repo_key
-    repo_key = _resolve_repo_key(repo) if repo else ""
-    # 2026-11-30 read-scope：download 改 dual 后，会话 token（tk_）必须按绑定仓库收窄。
+    from src.kernel.repo_key import to_repo_key, from_repo_key, bare_matches, same_repo_key
+    # 2026-11-30 read-scope：download 改 dual 后，repo 作用域会话（tk_ 与 tko_）必须按绑定仓库收窄。
     # 旧行为：repo 缺省 → repo_key="" → SQL 放行**全部** repo 范围技能包（对任何登录用户成立）；
-    # 对 tk_ 而言这是跨仓读取面，故缺省回落到 token 的 repo_key，显式传别的仓直接 403。
-    _tok_repo = str((user or {}).get("repo_key") or "") \
-        if (user or {}).get("auth_type") == "session_token" else ""
-    if _tok_repo:
+    # 对会话而言这是跨仓读取面，故缺省回落绑定 repo_key，显式传别的仓直接 403。
+    # 判定用能力位（bound_repo_key），不用 auth_type 字面量；空绑定 + 显式 repo → fail-closed。
+    _bound_repo = bound_repo_key(user)
+    _is_session = bool(_bound_repo) or is_repo_session(user)
+    if _is_session and not _bound_repo and repo:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
+            "message": "会话 token 未绑定仓库，不能指定 repo 下载技能包"})
+    if bare_matches(_bound_repo, repo):
+        repo_key = _bound_repo
+    else:
+        repo_key = _resolve_repo_key(repo) if repo else ""
+    if _bound_repo:
         if not repo_key:
-            repo_key = _tok_repo
-        elif not same_repo_key(repo_key, _tok_repo):
+            repo_key = _bound_repo
+        elif not same_repo_key(repo_key, _bound_repo):
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
                 "message": "会话 token 只能访问其绑定仓库的技能包（requested=%s, bound=%s）"
-                           % (repo_key, _tok_repo)})
+                           % (repo_key, _bound_repo)})
     row = _rt_skills.skill_download_row(skill_id, user.get("id"), repo_key)
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "技能不存在"})

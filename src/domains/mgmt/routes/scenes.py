@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from src.kernel.domain_db import cursor as _domain_cursor
 from src.api.deps import get_current_user_or_api_key, require_no_session_token
-from src.api.auth_caps import is_worker_or_api_key, is_worker_session
+from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_key
 from src.api.oauth_token import with_oauth_token
 
 from src.kernel.config import log
@@ -178,18 +178,22 @@ def _resolve_scene_repo_key(repo: str, user: dict) -> str:
     显式 repo 与 token 绑定仓库不一致直接 403（下载端点 skills_download 同口径）。
     """
     _u = user or {}
-    _tok_repo = str(_u.get("repo_key") or "") if is_worker_session(_u) else ""
+    # tk_ / tko_ 都是 repo 作用域会话；用能力位判定，不要用 auth_type 字面量。
+    _is_session = is_repo_session(_u)
+    _tok_repo = bound_repo_key(_u)
     if repo:
-        # 2026-11-30 read-scope F3：无前缀 repo 按 token 的 provider 归一，
-        # 否则非 gitcode 绑定会话（github:o/r）传 repo=o/r 会被 to_repo_key 默认成
-        # gitcode:o/r，same_repo_key 判 False → 403 误判。
-        if _tok_repo and ":" not in repo:
-            from src.kernel.repo_key import from_repo_key
-            if repo.strip().lower() == from_repo_key(_tok_repo).strip().lower():
-                return _tok_repo
-        # 显式 --repo 优先（向后兼容，行为不变）；对 tk_ 追加绑定仓库校验
+        # 2026-11-30 read-scope N2：会话没有绑定仓库时不能放行显式 repo（fail-closed），
+        # 否则签发侧写出空 repo_key 就等于恢复跨仓读。
+        if _is_session and not _tok_repo:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
+                "message": "会话 token 未绑定仓库，不能指定 repo 读取场景"})
+        # N3：无前缀 repo 按 token 的 provider 归一，避免 to_repo_key 默认 gitcode 前缀误判
+        from src.kernel.repo_key import bare_matches, same_repo_key
+        if bare_matches(_tok_repo, repo):
+            return _tok_repo
+        # 显式 --repo 优先（向后兼容，行为不变）；对会话追加绑定仓库校验
         _repo_key = _resolve_repo_key(repo)
-        from src.kernel.repo_key import same_repo_key
         if _tok_repo and _repo_key and not same_repo_key(_repo_key, _tok_repo):
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
@@ -314,7 +318,7 @@ def _session_task_issue_repo(user: dict) -> tuple:
     user.repo_key 可能与 issue 归属不一致）；无会话/无行返回 ("", "")。
     """
     _u = user or {}
-    if not is_worker_session(_u) or not _u.get("session_key"):
+    if not is_repo_session(_u) or not _u.get("session_key"):
         return "", ""
     _session_key = _u["session_key"]
     _repo_key = _u.get("repo_key") or ""
@@ -863,6 +867,9 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
     # 不再只认显式 repo 参数——避免无 repo 上下文时退化到全局作用域探测错库。
     try:
         repo_key = _resolve_scene_repo_key(repo, user)
+    except HTTPException:
+        # N4：越权/未绑定仓库是鉴权结论，不能被降级成 2xx {degraded}（会让跨仓拒绝无迹可循）
+        raise
     except Exception as _re:
         log.warning(f"engine-status: resolve repo_key failed scene={scene_id}: {_re}")
         return dict(_degraded)
@@ -1271,7 +1278,7 @@ def get_scene_market_detail(market_id: int, user: dict = Depends(get_current_use
             r["accessible"] = False
     # 2026-11-30 read-scope：该端点改 dual 后，会话 token（tk_）只回自己可见的仓库条目——
     # 「哪些仓库用了这个模板」是跨租户信息，agent 排障不需要。
-    if is_worker_session(user):
+    if is_repo_session(user):
         repos = [r for r in repos if r.get("accessible")]
 
     # 分类名称
@@ -1547,9 +1554,16 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
     if not user_login:
         return {"repo_exists": False, "scene_applied": False, "full_name": "", "scene_name": ""}
 
-    full_name = f"{user_login}/{repo_name}"
-    # 2026-11-30 read-scope：与 scenes 其余读端点同口径（tk_ 跨仓 403，无前缀按绑定仓库归一）
-    repo_key = _resolve_scene_repo_key(full_name, user)
+    # 2026-11-30 read-scope：会话（tk_/tko_）体检的是**自己绑定的仓库**，不是模板默认仓；
+    # 用模板仓名去解析会让 agent 恒被判越权（N5）。非会话维持原有推导语义。
+    from src.kernel.repo_key import from_repo_key
+    _bound = bound_repo_key(user)
+    if _bound:
+        repo_key = _bound
+        full_name = from_repo_key(_bound)
+    else:
+        full_name = f"{user_login}/{repo_name}"
+        repo_key = _resolve_scene_repo_key(full_name, user)
     user_id = user.get("id", 0)
 
     repo_exists = False
@@ -2532,14 +2546,17 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
     Issue #1721：允许会话级 token（tk_）只读体检——限定其绑定 repo_key，
     显式指向其它仓库一律 403；API Key / JWT 维持既有语义。
     """
-    if is_worker_session(user):
-        _bound_repo_key = (user or {}).get("repo_key") or ""
+    if is_repo_session(user):
+        _bound_repo_key = bound_repo_key(user)
         if not _bound_repo_key:
             raise HTTPException(status_code=403, detail={"code": 403,
                                                          "message": "会话 token 仅可体检绑定仓库的技能 scope"})
         if repo:
-            _explicit_repo_key = _resolve_repo_key(repo)
-            from src.kernel.repo_key import same_repo_key
+            from src.kernel.repo_key import bare_matches, same_repo_key
+            if bare_matches(_bound_repo_key, repo):
+                _explicit_repo_key = _bound_repo_key
+            else:
+                _explicit_repo_key = _resolve_repo_key(repo)
             if not same_repo_key(_explicit_repo_key, _bound_repo_key):
                 raise HTTPException(status_code=403, detail={"code": 403,
                                                              "error_code": "REPO_OUT_OF_SESSION_SCOPE",
@@ -2641,7 +2658,7 @@ def get_scene_detail(scene_id: str, repo: str = "",
         scene_id = _issue_ctx["effective_scene_id"]
         repo_key = _issue_ctx.get("repo_key") or repo_key
     cfg = get_pipeline_config(scene_id, repo_key=repo_key) if scene_id else None
-    if not repo and user and is_worker_session(user):
+    if not repo and user and is_repo_session(user):
         # Issue #568: 未显式传 repo 的会话 token，repo 作用域未命中该 scene_id 的 DB 行
         # （cfg None，或来自 market/pipelines 兜底而非该 scene_id 本身）→ 会话绑定
         # （issue 绑定场景）二级解析，与 a2a handoff 的场景可见性口径对齐；
