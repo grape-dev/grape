@@ -22,7 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Literal
 
 from src.api.deps import get_current_user_or_api_key
-from src.api.auth_caps import SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability
+from src.api.auth_caps import (ISSUE_COMMENT, PR_COMMENT, PR_CREATE,
+                                SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
+                                has_scope)
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.config import log
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
@@ -41,22 +43,25 @@ from src.domains.mgmt.idempotency import (MSG_IDEMPOTENCY_IN_FLIGHT,
                                            IdempotentAPIRoute)
 
 _TAKEOVER_ALLOWED_MUTATIONS = (
-    # 干活动作：建 PR / 评论。其余 mutating 一律默认拒绝。
-    ("POST", re.compile(r"/pulls$")),
-    ("POST", re.compile(r"/pulls/[^/]+/comments$")),
-    ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$")),
-    ("POST", re.compile(r"/issues/[^/]+/comments$")),
-    ("PATCH", re.compile(r"/issues/[^/]+/comments/[^/]+$")),
+    # 干活动作：建 PR / 评论。动作级 scope 决定 agent 是否有这一步。
+    ("POST", re.compile(r"/pulls$"), PR_CREATE),
+    ("POST", re.compile(r"/pulls/[^/]+/comments$"), PR_COMMENT),
+    ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$"), PR_COMMENT),
+    ("POST", re.compile(r"/issues/[^/]+/comments$"), ISSUE_COMMENT),
+    ("PATCH", re.compile(r"/issues/[^/]+/comments/[^/]+$"), ISSUE_COMMENT),
 )
 
 
-def _takeover_mutation_allowed(method: str, path: str) -> bool:
-    """tko_ 是否允许该 mutating 请求（纯函数，测试可直接锁策略）。"""
+def _takeover_mutation_allowed(method: str, path: str, user: dict | None = None) -> bool:
+    """Agent token 是否允许该 mutating 请求（路径白名单 + 动作级 scope）。"""
     _m = str(method or "").upper()
     if _m in ("GET", "HEAD", "OPTIONS"):
         return True
     _p = str(path or "")
-    return any(_m == m and pat.search(_p) for m, pat in _TAKEOVER_ALLOWED_MUTATIONS)
+    for _method, _pat, _scope in _TAKEOVER_ALLOWED_MUTATIONS:
+        if _m == _method and _pat.search(_p):
+            return has_scope(user, _scope) if user is not None else True
+    return False
 
 
 def _audit_takeover_write(request: Request, user: dict, result: str) -> None:
@@ -93,7 +98,7 @@ def _deny_takeover_mutations(request: Request,
     # 读请求不走写审计：router 级依赖挂在所有路由上，GET/HEAD 不该刷 git_repo_write。
     if str(request.method or "").upper() in ("GET", "HEAD", "OPTIONS"):
         return
-    if _takeover_mutation_allowed(request.method, request.url.path):
+    if _takeover_mutation_allowed(request.method, request.url.path, user):
         # S-4：finish 申请后进入等待用户确认，接管 token 只能读；不得再建 PR/评论。
         if str(user.get("session_key") or "").startswith("takeover:"):
             try:
@@ -970,9 +975,11 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     rk = to_repo_key(f"{provider}:{owner}/{repo}")
     auth_type = str(user.get("auth_type") or "")
     session_kind = str(user.get("session_kind") or "")
-    # 只接受「任务内 agent 身份」：worker 会话 token（tk_）或接管 token（tko_）。
-    # 用户级 API Key / Web JWT 代表"人"，不代表任务内 agent，一律 403。
-    if auth_type not in (SESSION_TOKEN, TAKEOVER) and session_kind not in ("worker", TAKEOVER):
+    # 人（USER_SCOPE）走用户 token；agent 身份（tk_ / tko_）走会话校验。
+    # 其余未知类型 fail-closed（403）。
+    if (not has_capability(user, USER_SCOPE)
+            and auth_type not in (SESSION_TOKEN, TAKEOVER)
+            and session_kind not in ("worker", TAKEOVER)):
         raise HTTPException(status_code=403, detail={
             "code": 403, "message": "Git 仓库接口仅支持会话级临时 token（agent 专用）"})
     if is_takeover_session(user):
@@ -1023,6 +1030,15 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         except Exception as _e:  # noqa: BLE001
             _resolve_errors.append(_e)
             return ""
+
+    # 人：用户合并入口。代理/agent 严禁 merge，但用户用自己的平台 token 可以合。
+    if has_capability(user, USER_SCOPE):
+        tok = _user()
+        if tok:
+            return _IdentToken(tok, _ident)
+        raise HTTPException(status_code=424, detail={
+            "code": 424, "error_code": "CREDENTIAL_NOT_CONFIGURED",
+            "message": f"用户未配置可用的 {provider} token，无法以本人身份执行该仓库操作"})
 
     if user.get("agent_type") == "chat":
         tok = _user()

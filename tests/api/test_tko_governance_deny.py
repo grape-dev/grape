@@ -167,3 +167,17 @@ def test_session_token_governance_write_is_denied(monkeypatch):
         )
     assert ei.value.status_code == 403
     assert calls == ["denied"]
+
+
+def test_user_merge_resolves_user_token(monkeypatch):
+    """人合入通道：USER_SCOPE 用本人 token，不回落 bot token。"""
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.user_token",
+        lambda username, user_id: "USER_TOKEN_1",
+    )
+    tok = gra._repo_token(
+        "example-user", "demo",
+        {"id": "u-1", "username": "demo", "auth_type": "jwt"},
+        "gitcode",
+    )
+    assert str(tok) == "USER_TOKEN_1"
