@@ -147,6 +147,35 @@
             </div>
             <p class="admv-gcred-once">{{ t('gcred.once') }}</p>
           </div>
+
+          <div class="admv-gcred-list">
+            <p class="admv-gcred-lt">{{ t('gcred.list_title') }}</p>
+            <table v-if="gcredRows.length" class="tb">
+              <thead>
+                <tr>
+                  <th>{{ t('gcred.col_name') }}</th>
+                  <th>{{ t('gcred.col_owner') }}</th>
+                  <th>{{ t('gcred.col_engines') }}</th>
+                  <th>{{ t('gcred.col_created') }}</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in gcredRows" :key="r.id">
+                  <td>{{ r.name }}</td>
+                  <td class="td-sub">{{ r.owner || '—' }}</td>
+                  <td>{{ r.online_engines }}</td>
+                  <td class="td-sub">{{ r.created_at || '—' }}</td>
+                  <td>
+                    <button class="btn btn-o btn-sm admv-gcred-revoke" @click="revokeGcred(r)">
+                      {{ t('gcred.revoke') }}
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-else class="admv-gcred-empty">{{ t('gcred.list_empty') }}</p>
+          </div>
         </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
@@ -827,10 +856,30 @@ const gcredToken = ref('')
 const gcredErr = ref('')
 const gcredBusy = ref(false)
 
+const gcredRows = ref([])
+
 function showGcred() {
   view.value = 'gcred'
   gcredToken.value = ''
   gcredErr.value = ''
+  loadGcredList()
+}
+
+function loadGcredList() {
+  api('/runtime-credentials/global')
+    .then((d) => { gcredRows.value = (d && d.credentials) || [] })
+    .catch((e) => { gcredErr.value = errMsg(e) })
+}
+
+function revokeGcred(r) {
+  if (!r || !r.id) return
+  if (!G.confirm(t('gcred.revoke_confirm', { name: r.name }))) return
+  api('/runtime-credentials/global/' + r.id + '/revoke', { method: 'POST' })
+    .then(() => {
+      toast(t('gcred.revoke_ok', { name: r.name }), true)
+      loadGcredList()
+    })
+    .catch((e) => { gcredErr.value = errMsg(e) })
 }
 
 function issueGcred() {
@@ -2007,4 +2056,9 @@ if (getToken()) {
 .admv-gcred-token-row { display: flex; gap: 10px; align-items: center; }
 .admv-gcred-token { flex: 1; word-break: break-all; font-size: 12px; padding: 8px 10px; background: var(--bg, #f5f6f8); border-radius: 6px; white-space: nowrap; overflow-x: auto; }
 .admv-gcred-once { font-size: 12px; color: var(--r, #dc2828); margin: 10px 0 0; }
+.admv-gcred-list { margin-top: 24px; }
+.admv-gcred-lt { font-size: 13px; font-weight: 600; margin: 0 0 10px; }
+.admv-gcred-list .tb { width: 100%; font-size: 13px; }
+.admv-gcred-revoke { color: var(--r, #dc2828); border-color: var(--r, #dc2828); }
+.admv-gcred-empty { font-size: 13px; color: var(--t2, #86868b); margin: 0; }
 </style>

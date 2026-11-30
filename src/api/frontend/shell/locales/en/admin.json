@@ -646,6 +646,15 @@
     "copy": "Copy",
     "copied": "Copied to clipboard",
     "copy_fail": "Copy failed, please select and copy manually",
-    "once": "This token is shown only once. It cannot be viewed again after leaving this page — save it to the device now."
+    "once": "This token is shown only once. It cannot be viewed again after leaving this page — save it to the device now.",
+    "list_title": "Issued global credentials",
+    "col_name": "Name",
+    "col_owner": "Issuer",
+    "col_engines": "Online engines",
+    "col_created": "Issued at",
+    "revoke": "Revoke",
+    "revoke_confirm": "Revoke global credential \"{name}\"? The token stops working immediately (destructive, name is released, bound engines are cleaned) and cannot be undone.",
+    "revoke_ok": "Revoked: {name}",
+    "list_empty": "No global credentials yet"
   }
 }

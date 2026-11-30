@@ -706,3 +706,60 @@ class TestAdminConsoleGlobalCredEndpoint:
         with pytest.raises(HTTPException) as ei2:
             admin_issue_global_credential(GlobalCredBody(name="x", cred_type="sandbox"), admin=admin)
         assert ei2.value.status_code == 400
+
+
+class TestAdminConsoleGlobalCredRevoke:
+    """[追加需求 · 管理台吊销全局凭据]
+
+    23. 列表端点：只含 scope=global 行 + 带在线引擎数；
+    24. 吊销：global 凭据（代理 owner 语义过 revoke 校验）→ 行删除 + 审计
+        runtime_credential_revoked（admin_revoked=true）；
+    25. 非 global 凭据 → 400 GLOBAL_ONLY（用户自治域不越权）。
+    """
+
+    def test_list_returns_global_only(self):
+        from src.domains.mgmt.admin.routes import (GlobalCredBody,
+                                                    admin_issue_global_credential,
+                                                    admin_list_global_credentials)
+        admin = {"id": 9, "username": "console-admin"}
+        out = admin_issue_global_credential(GlobalCredBody(name="g4422-ls"), admin=admin)
+        rows = admin_list_global_credentials(admin=admin)["credentials"]
+        assert all(r["scope"] == "global" for r in rows)
+        assert any(r["name"] == "g4422-ls" for r in rows)  # 自造行（不依赖其它用例顺序）
+
+    def test_revoke_global_deletes_and_audits(self):
+        from src.domains.mgmt.admin.routes import (GlobalCredBody,
+                                                    admin_issue_global_credential,
+                                                    admin_revoke_global_credential)
+        from src.domains.mgmt.auth import audit as _aud
+        from src.kernel import session_manager as _sm
+
+        admin = {"id": 9, "username": "console-admin"}
+        out = admin_issue_global_credential(GlobalCredBody(name="g4422-rv"), admin=admin)
+        cid = int(out["id"])
+        events = []
+        orig = _aud.log_audit
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(_aud, "log_audit", lambda *a, **kw: events.append((a, kw)) or orig(*a, **kw))
+            r = admin_revoke_global_credential(cid, admin=admin)
+        assert r is not None
+        with _sm.db_lock:
+            c = _sm.db.cursor()
+            c.execute("SELECT COUNT(*) FROM runtime_credentials WHERE id=?", (cid,))
+            assert c.fetchone()[0] == 0, "revoke must delete the credential row"
+        assert any(a[0] == "runtime_credential_revoked" and kw.get("detail", {}).get("admin_revoked") is True
+                   for a, kw in events), "revoke must be audited with admin_revoked=true"
+
+    def test_revoke_rejects_non_global(self, world):
+        from src.domains.mgmt.admin.routes import admin_revoke_global_credential
+        # alice 的 user 凭据行：world fixture 造的（拿 id 需查库）
+        from src.kernel import session_manager as _sm
+        with _sm.db_lock:
+            c = _sm.db.cursor()
+            c.execute("SELECT id FROM runtime_credentials WHERE name='b4422-alice'")
+            row = c.fetchone()
+        assert row
+        with pytest.raises(HTTPException) as ei:
+            admin_revoke_global_credential(int(row[0]), admin={"id": 9, "username": "console-admin"})
+        assert ei.value.status_code == 400
+        assert "GLOBAL_ONLY" in str(ei.value.detail)

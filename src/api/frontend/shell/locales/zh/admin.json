@@ -646,6 +646,15 @@
     "copy": "复制",
     "copied": "已复制到剪贴板",
     "copy_fail": "复制失败，请手动选择复制",
-    "once": "token 仅展示这一次，关闭页面后无法再次查看，请立即保存到设备侧。"
+    "once": "token 仅展示这一次，关闭页面后无法再次查看，请立即保存到设备侧。",
+    "list_title": "已发放的全局凭据",
+    "col_name": "名称",
+    "col_owner": "发放人",
+    "col_engines": "在线引擎",
+    "col_created": "发放时间",
+    "revoke": "吊销",
+    "revoke_confirm": "确定吊销全局凭据「{name}」？吊销后该凭据立即失效（删除式，凭据名释放，关联引擎一并清理），不可恢复。",
+    "revoke_ok": "已吊销：{name}",
+    "list_empty": "暂无全局凭据"
   }
 }

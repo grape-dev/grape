@@ -1084,3 +1084,62 @@ def admin_issue_global_credential(body: GlobalCredBody, admin: dict = Depends(re
     admin_user = {"id": admin.get("id"), "username": admin.get("username") or "",
                   "token_type": "admin", "org_id": "", "org_role": "admin"}
     return create_runtime_credential(inner, user=admin_user)
+
+
+@router.get("/runtime-credentials/global", operation_id="admin_global_credentials_list",
+            summary="List global-scope runtime credentials (admin console only)")
+def admin_list_global_credentials(admin: dict = Depends(require_admin)):
+    """管理台列出全局级凭据（不含 token 材料），供吊销面板使用。
+
+    复用 runtime 域 `list_runtime_credentials` 读原语（personal_org=True 全量），
+    行过滤 scope=global；附带每凭据当前在线引擎数（agent_runtimes 状态聚合）。
+    """
+    from src.domains.runtime.public import list_runtime_credentials
+    from src.kernel import db_registry as _dbg
+    rows = [r for r in list_runtime_credentials() if r.get("scope") == "global"]
+    # 在线引擎数：一条聚合查询（runtime 域表）
+    counts: dict[int, int] = {}
+    try:
+        with _dbg.cursor_for("runtime") as c:
+            c.execute(
+                "SELECT credential_id, COUNT(*) FROM agent_runtimes "
+                "WHERE credential_id IS NOT NULL AND status='online' GROUP BY credential_id")
+            counts = {int(k or 0): int(v) for k, v in c.fetchall()}
+    except Exception as e:  # noqa: BLE001 - 聚合失败不阻断列表
+        log.warning("admin gcred list: engine count aggregate failed: %s", e)
+    for r in rows:
+        r["online_engines"] = counts.get(int(r.get("id") or 0), 0)
+    return {"credentials": rows}
+
+
+@router.post("/runtime-credentials/global/{cid}/revoke", operation_id="admin_global_credential_revoke",
+             summary="Revoke a global-scope runtime credential (admin console only)")
+def admin_revoke_global_credential(cid: int, admin: dict = Depends(require_admin)):
+    """管理台吊销全局级凭据：删除凭据行 + 级联清理（复用 settings.revoke 全链）。
+
+    管理特权：吊销不限于 admin 自己发放的行（普通用户发放的存量 global 同样
+    可吊销）——通过按凭据实际 owner 代理身份直调 `revoke_runtime_credential`
+    （其 owner 校验语义由代理身份满足）。只允许吊销 scope=global 的行，
+    user/repo 凭据仍属用户自治（settings 端点 owner 自吊销）。
+    """
+    from src.domains.mgmt.routes.settings import revoke_runtime_credential
+    from src.domains.runtime.public import list_runtime_credentials
+    _rows = [r for r in list_runtime_credentials() if int(r.get("id") or 0) == int(cid)]
+    _row = _rows[0] if _rows else None
+    if not _row:
+        raise HTTPException(status_code=404, detail={"code": 404, "error_code": "CREDENTIAL_NOT_FOUND",
+                          "message": "credential not found"})
+    _owner, _scope = str(_row.get("owner") or ""), str(_row.get("scope") or "")
+    if _scope != "global":
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "GLOBAL_ONLY",
+                          "message": "admin console revokes global-scope credentials only; "
+                                     "user/repo credentials are revoked by their owner"})
+    # 代理身份：以凭据实际 owner 通过 revoke 的 owner 校验（管理特权语义）
+    proxied = {"id": admin.get("id"), "username": _owner, "token_type": "jwt"}
+    out = revoke_runtime_credential(cid, confirm=True, user=proxied)
+    # 吊销审计（revoke 内部无审计）：管理台动作必须可归因
+    from src.domains.mgmt.auth.audit import log_audit
+    log_audit("runtime_credential_revoked", operator_id=admin["id"], user_id=str(admin.get("id") or ""),
+              detail={"cred_id": str(cid), "scope": "global", "proxy_owner": _owner,
+                      "admin_revoked": True})
+    return out
