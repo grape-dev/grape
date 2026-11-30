@@ -12,6 +12,11 @@
 - [x] QA 复审修复：活工位缺 AGENTS.md 从共享基线补回
 - [x] QA 复审修复：消费 `evt["_skill_materialize"]`（degraded 显式告警）
 - [x] QA 复审新增回归：异名/stale、声明 fallback、degraded、AGENTS.md、claim 交错
+- [x] QA R2 修复：bare 基线按 `HEAD:AGENTS.md` 对象库判定/补回（不再以 `base/AGENTS.md` 文件为前置）
+- [x] QA R2 修复：确认部署未共享卷，远端（`queue_remote`）预检 deferred，AGENTS.md 在 worker/direct claim 侧同源修复
+- [x] QA R2 修复：fallback 声明写入 `.skills/.grape_skill_fallback.json`，下次预检不再重复物化
+- [x] QA R2 修复：非 git agent 的 `.skills` 由执行侧 `_materialize_worker_skill` / direct 物化覆盖（预检不重复承担）
+- [x] QA R2 修复：文档「预检先于回炉提交」口径与实现对齐；提交补 `Signed-off-by`
 - [x] `tests/runtime/test_repogit.py`、`test_issue_3482_workspace_order.py`、
       `test_issue_2245_git_writable.py`、`test_issue_2793_no_progress.py` 回归通过
 - [x] `scripts/check-arch.py` 通过；F821/F811/db_lock 门禁通过

@@ -11,7 +11,9 @@
 
 | 文件 | 改动 |
 |------|------|
-| `src/domains/runtime/engine/scheduler.py` | 新增 `_requeue_workspace_preflight` / 就绪断言 / 告警记录；`_requeue_no_progress` 回炉成功后（锁外）触发预检 |
+| `src/domains/runtime/engine/scheduler.py` | 新增 `_requeue_workspace_preflight` / 就绪断言 / 告警记录；`_requeue_no_progress` 在回炉事务提交前（锁外建树/物化）触发预检 |
+| `src/domains/runtime/engine/repogit.py` | 新增 `read_agents_md` / `ensure_agents_md_present`：按 `HEAD:AGENTS.md` 对象库读取（bare 基线无工作树文件），供预检与 claim/执行侧共用 |
+| `src/domains/runtime/engine/agent.py`、`direct_executor.py` | 远端 worker / direct 在本机 claim 侧建树/物化后同源修复 AGENTS.md（部署未共享卷，调度宿主预检目录不被远端 claim 使用） |
 | `tests/runtime/test_issue_5161_requeue_workspace_ready.py` | 新增回归：就绪跳过、缺失重建、失败告警、基线缺失延期、回炉触发预检 |
 
 ## 关键决策

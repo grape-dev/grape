@@ -325,3 +325,108 @@ class TestLiveWorkspaceAgentsRepair:
         assert res["status"] == "rebuilt"
         assert (ws / "AGENTS.md").read_text(encoding="utf-8") == "# repo agents"
         assert not list(ws.glob("AGENTS.md.requeue.tmp"))
+
+def _bare_base_with_agents(tmp_path):
+    """生产形态基线：`git init --bare` + HEAD:AGENTS.md（无工作树文件）。"""
+    import subprocess
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    subprocess.run(["git", "init", "-q", str(seed)], check=True)
+    (seed / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "AGENTS.md"], check=True)
+    subprocess.run(["git", "-C", str(seed), "-c", "user.email=t@t", "-c",
+                    "user.name=t", "commit", "-q", "-m", "seed"], check=True)
+    base = tmp_path / "codebase"
+    subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(base)],
+                   check=True)
+    assert not (base / "AGENTS.md").exists()
+    return base
+
+
+class TestBareBaseAgentsRepair:
+    def test_bare_base_agents_detected_and_restored_from_object_db(
+            self, tmp_path, monkeypatch):
+        """QA R2：生产 bare 基线没有 AGENTS.md 工作树文件，必须按 HEAD 对象库判定。"""
+        base = _bare_base_with_agents(tmp_path)
+        ws = tmp_path / "issues/347/sre"
+        (ws / ".git").mkdir(parents=True)
+        sk = ws / ".skills" / "sre-check"
+        sk.mkdir(parents=True)
+        (sk / "SKILL.md").write_text("# skill", encoding="utf-8")
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+        monkeypatch.setattr(repogit, "ensure_issue_worktree",
+                            lambda *a, **k: (_ for _ in ()).throw(
+                                AssertionError("live workspace must not be rebuilt")))
+
+        res = _preflight(cwd=str(ws))
+        assert res["status"] == "rebuilt"
+        assert res["missing"] == []
+        assert (ws / "AGENTS.md").read_text(encoding="utf-8") == "# repo agents"
+
+    def test_bare_base_without_agents_does_not_require_it(self, tmp_path, monkeypatch):
+        base = tmp_path / "codebase"
+        import subprocess
+        subprocess.run(["git", "init", "-q", "--bare", str(base)], check=True)
+        ws = tmp_path / "issues/347/sre"
+        (ws / ".git").mkdir(parents=True)
+        sk = ws / ".skills" / "sre-check"
+        sk.mkdir(parents=True)
+        (sk / "SKILL.md").write_text("# skill", encoding="utf-8")
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+        res = _preflight(cwd=str(ws))
+        assert res["status"] == "ready"
+        assert res["missing"] == []
+
+
+class TestRemoteExecutionDeferred:
+    def test_remote_runtime_defers_rebuild_to_claim_side(self, tmp_path, monkeypatch):
+        """QA R2：部署未共享卷，远端 claim 的工位必须在执行侧准备。"""
+        ws = tmp_path / "issues/347/sre"
+        monkeypatch.setattr(repogit, "ensure_issue_worktree",
+                            lambda *a, **k: (_ for _ in ()).throw(
+                                AssertionError("scheduler host must not build remote workspace")))
+        res = _preflight(cwd=str(ws), exec_mode="queue_remote")
+        assert res["status"] == "deferred"
+        assert "claim/execution side" in res["detail"]
+
+
+class TestDeclaredFallbackNotRematerialized:
+    def test_fallback_marker_makes_next_preflight_ready(self, tmp_path, monkeypatch):
+        base = _base_tree(tmp_path)
+        ws = tmp_path / "issues/347/sre"
+        (ws / ".git").mkdir(parents=True)
+        (ws / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+
+        def _materialize(ws_arg, repo_key, agent_type, skill, evt, issue_id, prompt,
+                         engine_name=""):
+            fb = tmp_path / "issues/347/sre/.skills" / "sre-fallback"
+            fb.mkdir(parents=True, exist_ok=True)
+            (fb / "SKILL.md").write_text("# fallback", encoding="utf-8")
+            evt["_skill_materialize"] = {"status": "fallback", "skill_name": "sre-fallback",
+                                         "detail": "official checker", "skill_dir": str(fb)}
+            return prompt
+
+        monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _materialize)
+        first = _preflight(cwd=str(ws))
+        assert first["status"] == "rebuilt"
+        assert (ws / ".skills" / scheduler._SKILL_FALLBACK_MARKER).is_file()
+
+        def _boom(*a, **k):
+            raise AssertionError("declared fallback must not be rematerialized")
+
+        monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _boom)
+        second = _preflight(cwd=str(ws))
+        assert second["status"] == "ready"
+        assert second["missing"] == []
+
+
+class TestClaimSideAgentsRepairHelper:
+    def test_ensure_agents_md_present_restores_from_bare_object_db(self, tmp_path):
+        base = _bare_base_with_agents(tmp_path)
+        ws = tmp_path / "issues/347/sre"
+        ws.mkdir(parents=True)
+        out = repogit.ensure_agents_md_present(str(ws), source_dirs=(str(base),))
+        assert out["restored"] is True
+        assert out["base_has"] is True
+        assert (ws / "AGENTS.md").read_text(encoding="utf-8") == "# repo agents"

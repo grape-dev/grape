@@ -20,8 +20,9 @@ attempts+1、复位执行信号、释放 busy slot、事件回 pending），不�
 
 ## 方案
 
-在 `_requeue_no_progress` 回炉提交成功后（db_lock 之外）执行
-`_requeue_workspace_preflight`：
+在 `_requeue_no_progress` 的**回炉事务提交之前**执行
+`_requeue_workspace_preflight`（锁内只读快照 → 锁外建树/物化 → 回炉事务置
+`queued`/`pending`，提交后事件才可被 claim）：
 
 1. cwd 由任务行 `cwd` 或 `get_agent_workdir` 派生（与执行期同源）。
 2. 就绪判定：`cwd` + `.git` + `.skills/<绑定skill>/SKILL.md` 均存在则跳过。
@@ -40,10 +41,14 @@ attempts+1、复位执行信号、释放 busy slot、事件回 pending），不�
 7. **先预检、后置 pending**：锁内只读任务快照 → 锁外完成建树/物化 → 再进入回炉事务
    置 `task=queued` / `event=pending`。提交后事件才可被 claim，消除「pending 事件在
    预检前被其它进程抢占」的并发窗口。
+8. **远端执行在 claim 侧准备**（QA R2）：部署未共享卷，worker 用 `_remap_cwd` 映射到
+   各自 home，`queue_remote` 任务在调度宿主预检直接 deferred；worker/direct 在本机
+   建树/物化后用同一 helper 修复 AGENTS.md，保证实际 claim 实例起跑前就绪。
+   非 git agent（issue/vod）的 `.skills` 由执行侧既有物化覆盖，预检不重复承担。
 
 ## 验收
 
-- [x] 重排实例起跑前 cwd / AGENTS.md / `.skills` 已重建（预检负责）。
+- [x] 重排实例起跑前 cwd / AGENTS.md / `.skills` 已重建（direct 由预检，远端由 claim/执行侧）。
 - [x] 物化失败输出显式告警，不静默降级。
 - [x] 就绪即跳过。
 - [x] 回归用例覆盖重建/跳过/失败告警/回炉触发预检。

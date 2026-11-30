@@ -632,6 +632,22 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         log.warning(f"Exec agent: rebind session cwd to issue worktree "
                     f"{ws} -> {_wt} (repo={repo_key or '-'})")
         ws = _wt
+    # Issue #5161 QA R2：与 worker 同源，在 claim/执行侧修复活工位缺失的 AGENTS.md
+    # （远端工位不共享调度宿主目录；bare 基线按 HEAD 对象库读取）。
+    if _wt:
+        try:
+            from src.domains.runtime.engine import repogit as _rg_agents
+            _ag = _rg_agents.ensure_agents_md_present(
+                ws, source_dirs=(_rg_agents.repo_base_dir(repo_key),),
+                token=repo_gitcode_token)
+            if _ag.get("restored"):
+                log.info(f"Exec agent: restored AGENTS.md at claim/execution side "
+                         f"task={task_id or '-'} source={_ag.get('source') or '-'}")
+            elif _ag.get("base_has") and not _ag.get("present"):
+                log.warning(f"Exec agent: AGENTS.md missing and restore failed "
+                            f"task={task_id or '-'}: {_ag.get('detail') or '-'}")
+        except Exception as _ag_e:
+            log.warning(f"Exec agent: AGENTS.md claim-side repair failed: {_ag_e}")
     try:
         from src.domains.runtime.engine import repogit as _rg_bind
         _bind_block = _rg_bind.repo_session_mismatch_block(ws, repo_key, agent_type, _gnum)

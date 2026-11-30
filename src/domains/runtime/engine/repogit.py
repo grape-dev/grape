@@ -6435,6 +6435,80 @@ def read_file_at_sha(wt_dir: str, sha: str, rel_path: str, token: str = "") -> s
     return r.stdout
 
 
+AGENTS_MD_RELPATH = "AGENTS.md"
+
+
+def read_agents_md(repo_dir: str, token: str = "") -> str | None:
+    """读取 ``repo_dir`` HEAD 处的 AGENTS.md（Issue #5161 QA R2）。
+
+    生产共享基线是 **bare** 仓（``ensure_repo_base`` 用 ``git init --bare``），
+    ``base/AGENTS.md`` 文件永远不存在；因此必须以对象库 ``HEAD:AGENTS.md`` 为准。
+    保留工作树文件直读作为非 bare 场景（单测 fixture / 老部署）的兼容路径。
+
+    Returns 文件文本；``HEAD`` 与工作树都不存在该文件时返回 ``None``（= 仓库无此文件，
+    不是「就绪失败」）。
+    """
+    if not repo_dir:
+        return None
+    p = os.path.join(repo_dir, AGENTS_MD_RELPATH)
+    if os.path.isfile(p):
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except Exception:
+            return None
+    return read_file_at_sha(repo_dir, "HEAD", AGENTS_MD_RELPATH, token=token)
+
+
+def ensure_agents_md_present(ws: str, source_dirs=(), token: str = "") -> dict:
+    """确保 ``ws/AGENTS.md`` 存在；缺失时从 ``ws``/来源仓库 HEAD 原子补回。
+
+    Issue #5161 QA R2：远端 worker 用 ``_remap_cwd`` 落到各自 home，调度宿主上建的
+    工位未共享，AGENTS.md 修复必须在 **claim/执行侧** 的工位重做；这里给 worker/direct
+    与重排预检提供同一个原子修复实现（复用 ``read_agents_md`` 的对象库读取）。
+
+    Returns ``{"present", "restored", "source", "base_has", "detail"}``。
+    ``base_has`` = 仓库 HEAD 存在 AGENTS.md（决定是否要求工位也有该文件）。
+    """
+    out = {"present": False, "restored": False, "source": "", "base_has": False,
+           "detail": ""}
+    if not ws:
+        out["detail"] = "workspace path empty"
+        return out
+    target = os.path.join(ws, AGENTS_MD_RELPATH)
+    if os.path.isfile(target):
+        out.update(present=True, base_has=True)
+        return out
+    content = None
+    src = ""
+    for d in (ws, *tuple(source_dirs or ())):
+        if not d:
+            continue
+        c = read_agents_md(d, token=token)
+        if c is not None:
+            content, src = c, d
+            break
+    if content is None:
+        out["detail"] = "AGENTS.md absent at HEAD (repo has no such file)"
+        return out
+    out["base_has"] = True
+    tmp = target + ".requeue.tmp"
+    try:
+        os.makedirs(ws, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        os.replace(tmp, target)
+        out.update(present=True, restored=True, source=src)
+    except Exception as e:  # noqa: BLE001 - 修复失败交由调用方显式告警
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        out["detail"] = f"AGENTS.md restore failed: {e}"
+    return out
+
+
 def read_file_at_ref_via_api(repo_key: str, sha: str, rel_path: str,
                              token: str = "") -> str | None:
     """对象不在本地时的只读替代读取：按 ``ref=<sha>`` 走 VCS contents API。

@@ -4255,6 +4255,22 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                         _obj.cwd = cwd
                     except Exception:
                         pass
+            # Issue #5161 QA R2：AGENTS.md 修复必须在 claim/执行侧的本机工位完成——
+            # 远端 worker 的 cwd 按 _remap_cwd 落到各自 home，调度宿主预检准备的
+            # 目录不共享。复用 repogit 对象库读取（bare 基线无工作树文件）。
+            if _wt:
+                try:
+                    _ag = repogit.ensure_agents_md_present(
+                        cwd, source_dirs=(repogit.repo_base_dir(_wt_repo_key),),
+                        token=_get_task_token(task))
+                    if _ag.get("restored"):
+                        log.info(f"task {tid}: restored AGENTS.md at claim/execution side "
+                                 f"(source={_ag.get('source') or '-'})")
+                    elif _ag.get("base_has") and not _ag.get("present"):
+                        log.warning(f"task {tid}: AGENTS.md missing and restore failed: "
+                                    f"{_ag.get('detail') or '-'}")
+                except Exception as _ag_e:
+                    log.warning(f"task {tid}: AGENTS.md claim-side repair failed: {_ag_e}")
             # Issue #3713：建树没成且凭据侧不可用 → 把 stage 带进 task errors 并阻断，
             # 不再放任 agent 以「git 元数据只读」自述降级、零交付仍 completed。
             if not _wt:
