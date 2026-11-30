@@ -1498,9 +1498,14 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
     _repo_key = ""
     try:
         _repo_key = _redispatch_audit_repo_key(seq)
-        _result = _redispatch_event(seq=seq, local_only=local_only, user=user,
-                                    skip_debounce=(skip_debounce or clear_self_loop),
-                                    clear_self_loop=clear_self_loop, reason=reason)
+        if clear_self_loop:
+            _result = _redispatch_event(seq=seq, local_only=local_only, user=user,
+                                        skip_debounce=True, clear_self_loop=True,
+                                        reason=reason)
+        else:
+            # 兼容既有内部调用/测试替身：普通重派保持原调用签名（不传清除参数）。
+            _result = _redispatch_event(seq=seq, local_only=local_only, user=user,
+                                        skip_debounce=skip_debounce)
     except HTTPException as _he:
         _detail = _he.detail
         _audit_admin_action(_repo_key or _redispatch_audit_repo_key(seq), seq,
