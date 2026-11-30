@@ -389,8 +389,14 @@ def _read_workspace_marker(issue_dir: str) -> dict:
 
 
 def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
-                            baseline: str = "", task_id: str = "") -> None:
-    """写入/刷新归属标记（issue_number/agent/baseline/task_id/created_at）。"""
+                            baseline: str = "", task_id: str = "",
+                            branch_delivered=None, branch_delivered_hint: str = "") -> None:
+    """写入/刷新归属标记（issue_number/agent/baseline/task_id/created_at）。
+
+    Issue #5139：``branch_delivered`` 非 None 时落 ``branch_delivered`` 元数据；
+    为 False 时同时落 ``branch_delivered_hint``（远端目标分支缺失、已改检出基线），
+    供 qa 等下游机读交付状态。None（无法核实）不覆盖既有元数据。
+    """
     from datetime import datetime, timezone
     try:
         marker = _read_workspace_marker(issue_dir)
@@ -401,6 +407,12 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
             "task_id": task_id or marker.get("task_id", ""),
             "created_at": marker.get("created_at") or datetime.now(timezone.utc).isoformat(),
         })
+        if branch_delivered is not None:
+            marker["branch_delivered"] = bool(branch_delivered)
+            if not branch_delivered and branch_delivered_hint:
+                marker["branch_delivered_hint"] = branch_delivered_hint
+            else:
+                marker.pop("branch_delivered_hint", None)
         with open(_marker_path(issue_dir), "w", encoding="utf-8") as f:
             json.dump(marker, f, ensure_ascii=False, indent=1)
     except Exception as e:
@@ -2509,6 +2521,31 @@ def resolve_work_branch(repo_key: str, configured: str, token: str = "") -> tupl
             f"fallback to default branch '{fallback}'")
     log.warning(note)
     return fallback, note
+
+
+def _probe_remote_branch(repo_key: str, branch: str, token: str = "") -> "bool | None":
+    """探测目标交付分支在远端是否存在（Issue #5139）。
+
+    Returns:
+        True  = 权威远端分支列表确认存在；
+        False = 权威远端分支列表确认不存在（等价 `grape git-repo commits --sha`
+                返回 404，即 coding 未推送交付分支）；
+        None  = 无法核实（无 token / 网络失败 / 分页截断），调用方按原流程继续，
+                不得据此判定「未交付」。
+
+    只消费 ``_classify_work_branch`` 的 authoritative 分支列表判定；网络抖动与
+    「分支确实不存在」的区分由该函数保证（失败返回 None 而非空集）。
+    """
+    if not repo_key or not branch:
+        return None
+    try:
+        exists, _default, _branches = _classify_work_branch(
+            repo_key, branch, token=token, authoritative=True)
+        return exists
+    except Exception as e:  # noqa: BLE001 - 探测失败按不可核实处理，不误判未交付
+        log.warning(f"issue5139: remote branch probe failed repo={repo_key} "
+                    f"branch={branch}: {e}")
+        return None
 
 
 def _probe_origin_refs(base: str, token: str = "") -> "bool | None":
@@ -5359,6 +5396,18 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             issue_num=issue_num, agent_type=agent_type)
         return None
     branch = _issue_branch(issue_num, pr_number)
+    # Issue #5139：检测方（qa）建树前先校验远端交付分支（feat/issue-N）存在性。
+    # 仅「权威远端分支列表确认不存在」视为未交付（等价远端 404）；网络失败/分页截断
+    # 返回 None，保持原流程（本地占位分支）不变，不误判。coding 自身分支尚待推送，
+    # 不做该探测（缺省 feat/issue-N 正是其工作分支）。
+    _delivery_branch = branch
+    _branch_delivered = None
+    _baseline_checkout = False
+    if is_inspector_agent(agent_type) and branch:
+        _probe = _probe_remote_branch(repo_key, branch, token)
+        if _probe is not None:
+            _branch_delivered = bool(_probe)
+            _baseline_checkout = not _probe
     # #2514：基线只解析一次并贯穿全函数（标记 baseline / 新建起点 / 闸门同一口径）
     # #5056：main/master 均不可校验 → 显式失败，error_code 与冲突码区分。
     # #5056 复审：ensure_repo_base 已解析过时直接复用（_base_resolution），否则再解析；
@@ -5373,6 +5422,20 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             _mark_baseline_unavailable(repo_key, issue_num=issue_num,
                                        agent_type=agent_type, err=_bu)
             return None
+    _branch_delivered_hint = ""
+    if _baseline_checkout:
+        # 远端交付分支缺失：改检出基线分支，绝不创建同名本地占位分支（Issue #5139）。
+        _branch_delivered_hint = branch_not_delivered_hint(
+            issue_num, base_branch, branch=_delivery_branch)
+        branch = base_branch
+        if isinstance(delivery_info, dict):
+            delivery_info["branch_delivered"] = False
+            delivery_info["branch_delivered_hint"] = _branch_delivered_hint
+        log.warning(f"issue5139: delivery branch missing on remote, checkout baseline "
+                    f"issue={issue_num} agent={agent_type} "
+                    f"missing_branch={_delivery_branch} baseline={base_branch}")
+    elif _branch_delivered is not None and isinstance(delivery_info, dict):
+        delivery_info["branch_delivered"] = True
     with _repo_lock(base):
         try:
             # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
@@ -5508,46 +5571,52 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                                 f"agent={agent_type}: {_pre_e}")
             _branch_reused = False
             if not reuse:
-                br = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
-                               f"refs/heads/{branch}"], token=token)
-                _branch_reused = br is not None and br.returncode == 0
-                if _branch_reused:
-                    # Issue #2281：分支 ref 仍在 → 上一轮未推送 commit 随分支保留。
-                    # 但「本地 feat 分支既 ahead 又 behind」时不直接复用：sre 会把
-                    # coding 未合并提交带进工作区，闸门随即判 diverged，任务 2 秒
-                    # 就 failed（#92017）。检测/发布类环境或提交已推远端的，先把旧
-                    # tip 存 refs/grape-preserved/ 再把分支对齐基线，用干净树建树；
-                    # 作者类 coding 且提交未推 → #4410 起改为「建树后先 preserve 再
-                    # rebase 对齐」（见下方 _align_diverged 段），不再按设计阻断。
-                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
-                    if _st["ahead"] > 0 and _st["behind"] > 0:
-                        if not is_inspector_agent(agent_type) and (
-                                agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"]):
-                            _pres_ref = _preserve_diverged_branch(
-                                base, branch, issue_num, token=token)
-                            if _pres_ref and _reset_branch_to_baseline(
-                                    base, branch, base_branch, issue_num,
-                                    token=token, agent_type=agent_type):
-                                _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
-                            if _st["behind"] == 0:
-                                _metric_bump("reuse_branch_aligned")
-                            log.warning(
-                                f"workspace.reuse_branch_aligned issue={issue_num} "
-                                f"agent={agent_type} mode=reset preserved={_pres_ref or '-'} "
-                                f"ahead_after={_st['ahead']} behind_after={_st['behind']}")
-                        else:
-                            # 作者类未推送分叉：不在 add 前动手（分支无工作区，rebase 需要
-                            # 工作树），建树后由 _align_diverged 段落 preserve + rebase。
-                            _diverged_st = dict(_st)
-                            log.warning(
-                                f"workspace.diverged_pending_align issue={issue_num} "
-                                f"agent={agent_type} ahead={_st['ahead']} behind={_st['behind']} "
-                                f"(unpushed commits; preserve then rebase after worktree add)")
-                    r = _run_git(["-C", base, "worktree", "add", "--force", issue_dir,
-                                  branch], token=token)
-                else:
-                    r = _run_git(["-C", base, "worktree", "add", issue_dir, "-b", branch,
+                if _baseline_checkout:
+                    # Issue #5139：远端交付分支缺失 → 直接检出基线（detached），
+                    # 不创建同名本地占位分支；detached 也避免多 Issue 争用同一基线分支。
+                    r = _run_git(["-C", base, "worktree", "add", "--detach", issue_dir,
                                   f"origin/{base_branch}"], token=token)
+                else:
+                    br = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
+                                   f"refs/heads/{branch}"], token=token)
+                    _branch_reused = br is not None and br.returncode == 0
+                    if _branch_reused:
+                        # Issue #2281：分支 ref 仍在 → 上一轮未推送 commit 随分支保留。
+                        # 但「本地 feat 分支既 ahead 又 behind」时不直接复用：sre 会把
+                        # coding 未合并提交带进工作区，闸门随即判 diverged，任务 2 秒
+                        # 就 failed（#92017）。检测/发布类环境或提交已推远端的，先把旧
+                        # tip 存 refs/grape-preserved/ 再把分支对齐基线，用干净树建树；
+                        # 作者类 coding 且提交未推 → #4410 起改为「建树后先 preserve 再
+                        # rebase 对齐」（见下方 _align_diverged 段），不再按设计阻断。
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                        if _st["ahead"] > 0 and _st["behind"] > 0:
+                            if not is_inspector_agent(agent_type) and (
+                                    agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"]):
+                                _pres_ref = _preserve_diverged_branch(
+                                    base, branch, issue_num, token=token)
+                                if _pres_ref and _reset_branch_to_baseline(
+                                        base, branch, base_branch, issue_num,
+                                        token=token, agent_type=agent_type):
+                                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                                if _st["behind"] == 0:
+                                    _metric_bump("reuse_branch_aligned")
+                                log.warning(
+                                    f"workspace.reuse_branch_aligned issue={issue_num} "
+                                    f"agent={agent_type} mode=reset preserved={_pres_ref or '-'} "
+                                    f"ahead_after={_st['ahead']} behind_after={_st['behind']}")
+                            else:
+                                # 作者类未推送分叉：不在 add 前动手（分支无工作区，rebase 需要
+                                # 工作树），建树后由 _align_diverged 段落 preserve + rebase。
+                                _diverged_st = dict(_st)
+                                log.warning(
+                                    f"workspace.diverged_pending_align issue={issue_num} "
+                                    f"agent={agent_type} ahead={_st['ahead']} behind={_st['behind']} "
+                                    f"(unpushed commits; preserve then rebase after worktree add)")
+                        r = _run_git(["-C", base, "worktree", "add", "--force", issue_dir,
+                                      branch], token=token)
+                    else:
+                        r = _run_git(["-C", base, "worktree", "add", issue_dir, "-b", branch,
+                                      f"origin/{base_branch}"], token=token)
                 stderr = ""
                 if r is None or r.returncode != 0:
                     stderr = (r.stderr if r is not None else "git exec failed") or ""
@@ -5565,7 +5634,10 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                                     f"{repo_key} issue={issue_num} agent={agent_type} "
                                     f"previous={_repair.get('previous') or '-'} "
                                     f"current={_repair.get('current')}")
-                        if _branch_reused:
+                        if _baseline_checkout:
+                            r = _run_git(["-C", base, "worktree", "add", "--detach",
+                                          issue_dir, f"origin/{base_branch}"], token=token)
+                        elif _branch_reused:
                             r = _run_git(["-C", base, "worktree", "add", "--force",
                                           issue_dir, branch], token=token)
                         else:
@@ -5659,11 +5731,13 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                     head=((_br_head.stdout or "").strip()
                           if _br_head is not None and _br_head.returncode == 0 else ""),
                     source="branch")
-            elif not reuse:
+            elif not reuse and not _baseline_checkout:
                 # Issue #2281：分支 ref 已从 bare mirror 消失（重克隆/被清理）→ 从
                 # 最近归档 bundle 找回上一轮未推送 commit（fetch + reset --hard
                 # FETCH_HEAD）。只在刚新建的基线 worktree 上执行，不覆盖当轮改动；
                 # 无归档/恢复失败仅告警，仍返回可用的基线 worktree。
+                # Issue #5139：远端分支缺失的基线检出工位不恢复归档 bundle（那是
+                # feat/issue-N 的历史提交，恢复回去等于又造出「未交付分支」占位）。
                 _restore = restore_worktree_from_bundle(
                     issue_dir, repo_key, issue_num, agent_type, token=token)
                 if _restore.get("ok"):
@@ -5750,7 +5824,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                             f"issue={issue_num} agent={agent_type} path={issue_dir}")
             else:
                 _write_workspace_marker(issue_dir, issue_num, agent_type,
-                                        baseline=base_branch, task_id=task_id)
+                                        baseline=base_branch, task_id=task_id,
+                                        branch_delivered=_branch_delivered,
+                                        branch_delivered_hint=_branch_delivered_hint)
                 _exclude_marker_in_git(issue_dir, token=token)
             # #1954/#4842：inspector 工作区按被审 PR head sha 对齐（detached）并做
             # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
@@ -6815,6 +6891,20 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "") 
 QA_DELIVERY_ENV_KEYS = ("GRAPE_CASE_DIR", "GRAPE_DELIVERY_REF",
                         "GRAPE_DELIVERY_SHA", "GRAPE_DELIVERY_WORKSPACE")
 
+# Issue #5139：远端目标分支缺失（等价远端 404）时的交付状态 env 键。
+# 正常对齐/存在时保持四键契约；缺失时才追加这两个键。
+BRANCH_DELIVERED_ENV = "GRAPE_BRANCH_DELIVERED"
+BRANCH_DELIVERED_HINT_ENV = "GRAPE_BRANCH_DELIVERED_HINT"
+
+
+def branch_not_delivered_hint(issue_num, base_branch: str = "", branch: str = "") -> str:
+    """远端交付分支缺失时的提示文案（writer/consumer 同源，Issue #5139）。"""
+    _branch = (branch or "").strip() or qa_delivery_ref(issue_num) or f"feat/issue-{issue_num}"
+    _base = base_branch or "基线分支"
+    return (f"远端目标分支 {_branch} 不存在（远端 404 / 分支列表确认缺失）：coding "
+            f"尚未推送交付分支；工作区已改检出基线分支 {_base}，"
+            f"请勿把本地占位分支误判为已交付。")
+
 # 结构化指标名：与 `observability.QA_DELIVERY_ENV_BUILD_FAILED_METRIC` 同值，即
 # `/metrics` 导出序列名。日志里写导出名（而非裸名 `qa_delivery_env_build_failed`），
 # 按日志名字去 /metrics 对账才查得到（QA PR #2283 Nit）。
@@ -7038,6 +7128,13 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
         "GRAPE_DELIVERY_WORKSPACE": ((base.get("GRAPE_DELIVERY_WORKSPACE") or "").strip()
                                      or qa_delivery_producer_workspace(wt_dir)),
     }
+    # Issue #5139：远端交付分支探测结论进任务上下文。None（无法核实）不写，保持四键；
+    # False（远端 404）追加 branch_delivered=false + 提示文案，供 qa 机读「未交付」。
+    if info.get("branch_delivered") is False:
+        out[BRANCH_DELIVERED_ENV] = "false"
+        _bd_hint = (info.get("branch_delivered_hint") or "").strip()
+        if _bd_hint:
+            out[BRANCH_DELIVERED_HINT_ENV] = _bd_hint
     # Issue #4842 R2/J5/J7：降级结论必须进任务上下文：
     # - 只读降级带 `alternative_kind`（按形态选择替代读取）；
     # - degraded_unverified（pulls get 抖动）带 `GRAPE_DELIVERY_HEAD_CHECK` 与
