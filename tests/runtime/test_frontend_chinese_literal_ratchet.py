@@ -49,8 +49,6 @@ FROZEN = {
     # 现状重刷（2026-11-25，weekly-13 并入）：AutopilotView 11→12 / Organizations 12→17
     # 为 weekly-13 波浪带入的 zh 兜底串存量（两文件与 base 逐字节一致，本 PR 未触及），
     # 按仓库既有「现状重刷、此后只减不增」口径如实入账。
-    # 现状重刷（2026-11-30，weekly-mys 基线 6785c749d/450cfbc0c 带入）：
-    # AccountView 100→102 / AutopilotView 12→13，两文件本 PR 未触及，同款口径入账。
     # D109 平台对象管理面（AuthChannels/Platforms 对象页，全量走 i18n pack → 0）
     "AdminChannels.vue": 0, "AdminPlatforms.vue": 22,
     # 共享 UI 组件（AG* 等）：文案全走 i18n → 0 基线
