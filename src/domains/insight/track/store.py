@@ -1,4 +1,4 @@
-"""落库：复用 observability 的 BoundedWriter（有界队列 + 后台消费线程 + 批量写入）。
+"""落库：复用 observability 的 BoundedRowWriter（有界队列 + 后台消费线程 + 批量写入）。
 
 - 幂等：`INSERT OR IGNORE` + `UNIQUE(event_id)`（mysql_compat 自动转 MySQL 的 INSERT IGNORE）
 - 背压：队满丢弃并计数（dropped），绝不阻塞请求线程
@@ -8,7 +8,7 @@ import json
 import threading
 from datetime import datetime, timezone, timedelta
 
-from src.domains.insight.observability.bounded_writer import BoundedWriter
+from src.domains.insight.observability.bounded_writer import BoundedRowWriter
 from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
 
@@ -23,7 +23,7 @@ _INSERT_SQL = (
 )
 
 #: 队列 5000 事件、每批 200 条（与方案 §6.2 一致）
-writer = BoundedWriter(
+writer = BoundedRowWriter(
     label="obs-track",
     insert_sql=_INSERT_SQL,
     batch_size=200,
