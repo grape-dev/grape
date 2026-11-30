@@ -91,8 +91,9 @@ def repo_dim_id(repo_key: str) -> int:
             row = db.execute(
                 "SELECT repo_dim_id FROM obs_track_dim_repo WHERE repo_key=?", (repo_key,)
             ).fetchone()
-        if row:
-            dim = int(row[0])
+            if row:
+                dim = int(row[0])
+            db.commit()
     except Exception as e:  # noqa: BLE001 - 换码失败不该阻断埋点落库
         log.warning(f"obs-track: repo_dim 换码失败: {e}")
         return 0
@@ -118,6 +119,7 @@ def node_kind(app_id: str, raw_node: str) -> str:
                 "VALUES (?, ?, ?)",
                 (app_id, raw_node[:64], kind),
             )
+            db.commit()
     except Exception:  # noqa: BLE001
         pass
     with _cache_lock:
@@ -200,6 +202,9 @@ def record_rejects(day: str, pairs: list[tuple[str, str]]) -> None:
                     "WHERE day = ? AND reason = ? AND event_name = ?",
                     (cnt, day, reason, name),
                 )
+            # 必须显式提交：这里的连接不是 autocommit（SQLite 与 MySQL 池都一样），
+            # 漏掉 commit 的表现就是「无异常、无日志、行始终不存在」——本缺陷最初就是这样被漏掉一轮。
+            db.commit()
     except Exception as e:  # noqa: BLE001 - 拒收台账失败不能影响主流程
         log.warning(f"obs-track: 拒收台账写入失败: {e}")
 

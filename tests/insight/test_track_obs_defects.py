@@ -65,6 +65,18 @@ def test_reject_counter_accumulates():
     ) == 1
 
 
+def test_reject_writes_are_committed():
+    """没有 commit 的写在本连接 rollback 后必须消失——防止「无异常、行不存在」型漏修。"""
+    day, name = "2099-01-03", "test.evt.commit"
+    store.record_rejects(day, [("unknown_event", name)])
+    with db_lock:
+        db.rollback()          # 未提交的事务会被丢弃；已提交的不受影响
+    assert _row_int(
+        "SELECT cnt FROM obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
+        (day, "unknown_event", name),
+    ) == 1
+
+
 # ── P0-2 node_kind 落地 ────────────────────────────────────────
 def _evt(name: str, props: dict, ts: int = 0) -> dict:
     return {"event_id": f"test-{name}-{time.time_ns()}", "name": name, "type": "action",
