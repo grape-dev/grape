@@ -469,6 +469,30 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
         return "ok", seq
 
 
+def claim_stage_guard_or_record_override(repo_key: str, issue_number,
+                                         target_agent: str) -> tuple:
+    """Issue #5119 P1：``force=true`` 路径的阶段守卫处理。
+
+    force 语义允许人工越过门禁，但不得静默复现「双通道同阶段重叠」：
+    - 抢到守卫 → 返回 ``(True, holder)``，调用方落库后回填 seq，供后续非 force
+      派发感知；
+    - 抢不到（已有 issue_updated/a2a 在跑）→ 显式写 ``event_skipped``
+      （reason=``force_stage_guard_override``）记录豁免后再强制派发，保留可审计性。
+    """
+    from src.api.event_store import claim_stage_guard
+    _iid = f"#{issue_number}" if issue_number else "#0"
+    ok, holder = claim_stage_guard(repo_key, _iid, target_agent)
+    if not ok:
+        record_skip(
+            repo_key, issue_number, target_agent,
+            "force_stage_guard_override",
+            detail=(f"force=true bypassed stage guard; held by "
+                    f"seq={int((holder or {}).get('seq') or 0)} "
+                    f"event_type={(holder or {}).get('event_type', '')} "
+                    f"status={(holder or {}).get('status', '')}"))
+    return ok, holder
+
+
 def record_terminal_replay_skip(repo_key: str, issue_number, target_agent: str,
                                 info: dict) -> str:
     """终态重放静默跳过 + 审计（Issue #2508）。

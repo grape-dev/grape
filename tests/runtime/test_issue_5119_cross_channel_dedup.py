@@ -179,3 +179,122 @@ class TestConcurrentRunningOverlapAudit(A2AGuardTestBase):
                 "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? AND issue_id=? "
                 "AND event_type='dispatch_overlap'", (REPO_KEY, "#5")).fetchone()
         assert row2[0] == row[0]
+
+
+class TestCrossChannelQueueAndForceOverride(A2AGuardTestBase):
+    def setup_method(self, method):
+        _clean_all()
+
+    def teardown_method(self, method):
+        _clean_all()
+        super().teardown_method()
+
+    def _seed_running_issue_updated(self):
+        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import (
+            claim_event_guard, update_event_guard_seq)
+        seq = append_event(
+            repo_key=REPO_KEY, event_type="issue_updated", title="issue #5 updated",
+            issue_id="#5", agent_type="issue", status="running",
+            payload={"issue_number": "5", "context": "issue_updated"})
+        assert seq > 0
+        assert claim_event_guard(REPO_KEY, "#5", "issue") is True
+        update_event_guard_seq(REPO_KEY, "#5", "issue", seq)
+        return seq
+
+    def test_force_override_claims_or_records_exemption(self):
+        # P1：force=true 抢不到阶段守卫时必须显式落豁免审计，不得静默重叠。
+        from src.api.a2a_dispatch_guard import (
+            claim_stage_guard_or_record_override)
+        holder_seq = self._seed_running_issue_updated()
+        ok, holder = claim_stage_guard_or_record_override(REPO_KEY, "5", "issue")
+        assert ok is False, holder
+        assert holder["seq"] == holder_seq
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? "
+                "AND reason='force_stage_guard_override'", (REPO_KEY,)).fetchone()
+        assert row[0] >= 1, "force 越过阶段守卫必须留豁免审计"
+
+    def test_queue_true_enqueues_behind_cross_channel_holder(self):
+        # P2：显式 queue=true 时跨通道冲突应落 queued 行而非 409 硬拒。
+        client = self._setup()
+        holder_seq = self._seed_running_issue_updated()
+        resp = client.post("/api/a2a", json={
+            "queue": True,
+            "agent": "issue",
+            "payload": {"repository": "owner/repo", "account": "owner/repo",
+                        "issue_number": "5", "context": "queued cross channel"}})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data.get("queued") is True, data
+        assert data.get("reason") == "cross_channel_active", data
+        assert data.get("existing_seq") == holder_seq, data
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT seq, status FROM events WHERE repo_key=? "
+                "AND event_type='a2a_event' AND status='queued'", (REPO_KEY,)).fetchone()
+        assert row is not None, "跨通道 queue=true 必须落排队事件"
+
+
+class TestQueueDrainStageGuard(A2AGuardTestBase):
+    def setup_method(self, method):
+        _clean_all()
+
+    def teardown_method(self, method):
+        _clean_all()
+
+    def test_drain_keeps_queued_until_holder_terminal_and_dispatches_once(
+            self, monkeypatch):
+        # P3：issue_updated 在跑时 drain 不得补派；前序终态后只补派一次。
+        from src.api.event_store import append_event, append_queued_a2a_event
+        from src.domains.runtime.event_store import (
+            claim_event_guard, update_event_guard_seq)
+        from src.domains.runtime.pipeline import event_pipeline
+
+        holder_seq = append_event(
+            repo_key=REPO_KEY, event_type="issue_updated", title="t",
+            issue_id="#5", agent_type="issue", status="running",
+            payload={"issue_number": "5"})
+        assert holder_seq > 0
+        assert claim_event_guard(REPO_KEY, "#5", "issue") is True
+        update_event_guard_seq(REPO_KEY, "#5", "issue", holder_seq)
+
+        qseq = append_queued_a2a_event(
+            REPO_KEY, issue_id="#5", agent_type="issue", title="q", summary="q",
+            payload={"_a2a_queue": {"existing_seq": 0, "blocking_seqs": []}},
+            context_key="drain-ctx")
+        assert qseq > 0
+
+        calls = []
+
+        def _fake_dispatch(*_a, **_k):
+            calls.append(1)
+            return {"status": "ok", "seq": qseq}
+
+        monkeypatch.setattr("src.api.a2a_dispatch.run_a2a_dispatch", _fake_dispatch)
+        qinfo = {"existing_seq": 0, "blocking_seqs": []}
+        payload = {"issue_number": "5", "_a2a_queue": qinfo}
+
+        assert event_pipeline._claim_and_dispatch_queued(
+            qseq, REPO_KEY, "issue", "#5", payload, qinfo, 0) is False
+        with db_lock:
+            st = db.cursor().execute(
+                "SELECT status FROM events WHERE seq=?", (qseq,)).fetchone()[0]
+        assert st == "queued" and calls == []
+
+        with db_lock:
+            db.cursor().execute(
+                "UPDATE events SET status='completed' WHERE seq=?", (holder_seq,))
+            db.commit()
+        assert event_pipeline._claim_and_dispatch_queued(
+            qseq, REPO_KEY, "issue", "#5", payload, qinfo, 0) is True
+        assert calls == [1]
+        with db_lock:
+            st2 = db.cursor().execute(
+                "SELECT status FROM events WHERE seq=?", (qseq,)).fetchone()[0]
+        assert st2 == "running"
+
+        assert event_pipeline._claim_and_dispatch_queued(
+            qseq, REPO_KEY, "issue", "#5", payload, qinfo, 0) is False
+        assert calls == [1], "前序终态后只能补派一次"
