@@ -315,3 +315,74 @@ def test_bare_repo_matches_non_gitcode_bound_session():
         assert r.status_code != 403, (r.status_code, r.text)
         r = c.get("/api/scenes", params={"repo": "grape-dev/grape"}, headers=h)
         assert r.status_code != 403, (r.status_code, r.text)
+
+# ===== 架构评审第 3 轮（N1/N2/N3/N4/N5）=====
+
+def _mint_tko(bound_repo: str, task: str = "t-read-scope-tk-takeover") -> str:
+    from src.kernel.auth_sdk.auth_token import issue_takeover_token
+    issued = issue_takeover_token(task_id=task, repo_key=bound_repo, agent_type="vod", user_id=1)
+    assert issued and issued.get("token"), "takeover token issue failed"
+    return issued["token"]
+
+
+def test_takeover_token_is_repo_bounded():
+    """N1：接管 token 也是 repo 作用域会话，不能借 dual 读他仓场景/技能。"""
+    tko = _mint_tko("gitcode:grape-dev/grape", "t-read-scope-tko-scope")
+    h = {"Authorization": f"Bearer {tko}"}
+    with TestClient(app) as c:
+        r = c.get("/api/scenes", params={"repo": "other/repo"}, headers=h)
+        assert r.status_code == 403, (r.status_code, r.text)
+        assert r.json()["detail"]["error_code"] == "REPO_OUT_OF_SESSION_SCOPE"
+        r = c.get("/api/scenes/skills/issue", params={"repo": "other/repo"}, headers=h)
+        assert r.status_code == 403, (r.status_code, r.text)
+        r = c.get("/api/scenes/skill-scope-audit", params={"repo": "other/repo"}, headers=h)
+        assert r.status_code == 403, (r.status_code, r.text)
+        # 本仓与缺省回落都放行
+        assert c.get("/api/scenes", params={"repo": "grape-dev/grape"}, headers=h).status_code == 200
+        assert c.get("/api/scenes", headers=h).status_code == 200
+
+
+def test_session_without_bound_repo_is_fail_closed():
+    """N2：会话没有绑定仓库时，显式 repo 不能放行（否则空 repo_key = 恢复跨仓读）。"""
+    tk = _mint_tk("", "t-read-scope-empty-repo")
+    h = {"Authorization": f"Bearer {tk}"}
+    with TestClient(app) as c:
+        r = c.get("/api/scenes", params={"repo": "other/repo"}, headers=h)
+        assert r.status_code == 403, (r.status_code, r.text)
+        assert r.json()["detail"]["error_code"] == "REPO_OUT_OF_SESSION_SCOPE"
+        r = c.get("/api/skills/by-id/999999/download", params={"repo": "other/repo"}, headers=h)
+        assert r.status_code == 403, (r.status_code, r.text)
+
+
+def test_download_and_audit_normalize_bare_repo_for_github_session():
+    """N3：download 与 skill-scope-audit 也必须按 token provider 归一，不能只剩 scenes 一处。"""
+    tk = _mint_tk("github:grape-dev/grape", "t-read-scope-gh-2")
+    h = {"Authorization": f"Bearer {tk}"}
+    with TestClient(app) as c:
+        r = c.get("/api/scenes/skill-scope-audit", params={"repo": "grape-dev/grape"}, headers=h)
+        assert r.status_code != 403, (r.status_code, r.text)
+        r = c.get("/api/skills/by-id/999999/download", params={"repo": "grape-dev/grape"}, headers=h)
+        assert r.status_code == 404, (r.status_code, r.text)  # 越权校验过了，只是技能不存在
+        r = c.get("/api/scenes/skill-scope-audit", params={"repo": "other/repo"}, headers=h)
+        assert r.status_code == 403, (r.status_code, r.text)
+
+
+def test_engine_status_keeps_cross_repo_403_visible():
+    """N4：engine-status 不能把越权 403 吞成 2xx degraded。"""
+    tk = _mint_tk("gitcode:grape-dev/grape", "t-read-scope-engine")
+    h = {"Authorization": f"Bearer {tk}"}
+    with TestClient(app) as c:
+        r = c.get("/api/scenes/any-scene/engine-status", params={"repo": "other/repo"}, headers=h)
+        assert r.status_code == 403, (r.status_code, r.text)
+        assert r.json()["detail"]["error_code"] == "REPO_OUT_OF_SESSION_SCOPE"
+
+def test_experience_check_uses_bound_repo_for_session():
+    """N5：experience-check 对会话应按绑定仓库体检，而不是拿模板默认仓名判越权。"""
+    tk = _mint_tk("gitcode:grape-dev/grape", "t-read-scope-exp")
+    h = {"Authorization": f"Bearer {tk}"}
+    with TestClient(app) as c:
+        market = c.get("/api/scenes/market", headers=h).json().get("scenes") or []
+        assert market, "market scene seed missing"
+        mid = market[0]["id"]
+        r = c.get(f"/api/scenes/market/{mid}/experience-check", headers=h)
+        assert r.status_code != 403, (r.status_code, r.text)
