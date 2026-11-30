@@ -234,7 +234,7 @@ def _schema_alert(action: str) -> None:
     if now - _SCHEMA_ALERT_AT[0] >= _SCHEMA_ALERT_INTERVAL_S:
         _SCHEMA_ALERT_AT[0] = now
         log.error(f"feedback→issue: {action}; conversion paused until migration "
-                  f"202611270007 is applied")
+                  f"202611270005 is applied")
 
 
 def _purge_old_quota_windows() -> None:
