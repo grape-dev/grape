@@ -54,6 +54,15 @@ def test_four_process_mgmt_app_exposes_git_proxy():
     assert resp.json()["error_code"] == "NOT_LOGGED_IN"
 
 
+def test_empty_upstream_token_does_not_send_basic_auth():
+    """公开仓匿名读：空 token 不能发 Basic x-access-token:，否则 GitCode 401。"""
+    from starlette.requests import Request
+
+    req = Request({"type": "http", "headers": []})
+    headers = gp._upstream_headers(req, "gitcode:example-user/demo", "")
+    assert "authorization" not in headers
+
+
 def test_missing_basic_returns_401():
     r = _client.get("/api/git-proxy/example-user/demo.git/info/refs?service=git-upload-pack")
     assert r.status_code == 401
