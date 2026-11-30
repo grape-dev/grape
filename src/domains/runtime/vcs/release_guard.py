@@ -57,7 +57,8 @@ _HEADING_RE = re.compile(r"^\s*#+(?:\s|$)")
 # 旧实现用 `#(\d+)` 只截取 `#` 后的连续数字，`#11223344` 会被截成 11223344、
 # `#123abc` 会被截成 123；`#F8F9FB` 因首字符非数字直接不命中但同族的数字前导
 # 色值仍会误判。这里改为抓取 `#` 后的完整 CSS ident 词元（字母/数字/`_`/`-`）再做
-# 形态判定，`#123-item`、`#333-暗色` 不再把连字符前的数字当编号。
+# 形态判定：3 位数字前缀的 `#123-item`/`#333-暗色` 判选择器，4/5 位数字前缀的
+# `#9999-修复`/`#5134-followup` 仍取数字（真实单号 + 后缀，不因纳入 `-` 而放宽拦截）。
 _REF_TOKEN_RE = re.compile(r"#([0-9A-Za-z_-]+)")
 # 色值语境词（Issue #5134）：英文加词边界排除 `multicolor`，中文用受控词集合排除
 # 「角色/特色/出彩」这类含「色」但非色值的词；只认 `#` 前后紧邻的语境，不全局误判。
@@ -73,9 +74,13 @@ _COLOR_ZH = (
 _COLOR_PREFIX_RE = re.compile(
     r"(?i)(?:" + _COLOR_EN + r"|" + _COLOR_ZH + r")\s*[:：=]?\s*$"
 )
-# 后置语境（`#333 配色`、`#333 是灰色`）：色值词紧邻 `#` 后，可带「是/为」与 `:`/`=`。
+# 后置语境（`#333 配色`、`#333 是灰色`）：仅收中文色值词。英文 `color`/`background`/
+# `border`/`fill`/`shadow` 作为普通名词出现在 `#N` 后（`#711 background job`、
+# `#239 border case`、`#712 fill the gap`、`#711 shadow DOM`）不是色值语境，若一并
+# 匹配会把 3 位真实单号误判为色值而漏拦；英文色值只在前置 CSS 声明式
+# （`background: #333`）下排除。
 _COLOR_SUFFIX_RE = re.compile(
-    r"(?i)^\s*(?:是|为|系)?\s*[:：=]?\s*(?:" + _COLOR_EN + r"|" + _COLOR_ZH + r")"
+    r"(?i)^\s*(?:是|为|系)?\s*[:：=]?\s*(?:" + _COLOR_ZH + r")"
 )
 
 # fail-open 计数：守卫因查询失败而静默放行时累加，便于从业务侧/日志观测失效。
@@ -140,24 +145,37 @@ def _issue_number_from_ref_token(token: str, prefix: str = "",
     """把裸 `#token` 归类为 Issue 号；色值 / CSS `#id` 选择器返回 None（Issue #5134）。
 
     分类口径（唯一实现，不再有不可达的十六进制字母分支）：
-    - 含字母/连字符等非纯数字词元（`#fff`、`#app`、`#nav`、`#2col`、`#1d1d1f`、
-      `#123-item`、`#333-暗色`）不是 Issue 号；
+    - 词元不是「数字」或「数字 + `-` + 任意 ASCII ident」形态（`#fff`、`#app`、
+      `#nav`、`#2col`、`#1d1d1f`、`#123abc`）→ 不是 Issue 号；
     - 6/8 位纯数字（`#112233`、`#11223344`）按位长判定为色值——Issue 号极少到 6 位
       以上，按 Spec 风险表「按位长判定」处理；
     - 3 位纯数字存在歧义：`#239` 仍是合法 Issue 号，只有紧邻 `color`/`背景色` 等
       受控色值语境词时才按色值排除——前向（`背景色 #333`）与后向（`#333 配色`、
-      `#333 是灰色`）都判定；完全无色值语境的 `#333` 仍当 Issue 号以保留跨单拦截。
+      `#333 是灰色`）都判定；完全无色值语境的 `#333` 仍当 Issue 号以保留跨单拦截；
+    - 数字后接 `-`：3 位前缀（`#123-item`、`#333-暗色`）按 CSS 选择器/色值排除；
+      4/5 位前缀（`#9999-修复`、`#9999-fix`、`#5134-followup`）是「真实单号 + 后缀」，
+      仍取数字——不因把 `-` 纳入词元而整体丢弃真实单号、放宽跨单拦截。
     """
-    if not token or not token.isdigit():
+    if not token:
         return None
-    length = len(token)
+    m = re.fullmatch(r"(\d+)(?:-(.*))?", token)
+    if not m:
+        return None
+    digits, rest = m.group(1), m.group(2)
+    length = len(digits)
     if length in (6, 8):
         return None
+    if rest is not None:
+        # 含连字符：3 位前缀是 CSS 选择器/色值形态，其余位长视为真实单号 + 后缀。
+        if length == 3:
+            return None
+        number = int(digits)
+        return number if number > 0 else None
     if length == 3 and (
         _COLOR_PREFIX_RE.search(prefix or "") or _COLOR_SUFFIX_RE.search(suffix or "")
     ):
         return None
-    number = int(token)
+    number = int(digits)
     return number if number > 0 else None
 
 

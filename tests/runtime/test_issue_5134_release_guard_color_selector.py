@@ -139,6 +139,38 @@ def test_css_selector_token_not_truncated_at_hyphen():
     assert ok, msg
 
 
+def test_real_issue_with_hyphen_suffix_preserved():
+    """QA 复审：`-` 纳入词元后，`#N-中文`/`#N-ASCII` 真实单号不得被整体丢弃（不放宽跨单拦截）。"""
+    assert release_guard.first_issue_ref("feat #9999-修复") == 9999
+    assert release_guard.first_issue_ref("fix #9999-fix") == 9999
+    assert release_guard.first_issue_ref("fix: #5134-followup") == 5134
+    ok, _ = release_guard.check_issue_consistency(
+        task_issue=TASK_ISSUE, title="feat #9999-修复", operation="pulls create")
+    assert not ok
+
+
+def test_english_color_word_suffix_not_overbroad():
+    """QA 复审：`background/border/fill/shadow` 作普通名词时不得把 3 位真实单号当色值。"""
+    cases = {
+        "fix: #711 background job": 711,
+        "fix: #239 border case": 239,
+        "fix: #712 fill the gap": 712,
+        "#711 shadow DOM": 711,
+    }
+    for title, expected in cases.items():
+        assert release_guard.first_issue_ref(title) == expected, title
+        ok, _ = release_guard.check_issue_consistency(
+            task_issue=TASK_ISSUE, title=title, operation="pulls create")
+        assert not ok, title
+
+
+def test_english_css_declaration_prefix_still_excluded():
+    """英文色值仍在前置 CSS 声明式（带分隔符）下排除。"""
+    assert release_guard.first_issue_ref("background: #333") is None
+    assert release_guard.first_issue_ref("color: #239") is None
+    assert release_guard.first_issue_ref("border: #239") is None
+
+
 def test_three_digit_color_backward_context_excluded():
     """QA 复审：3 位色值的语境词可能出现在 `#` 之后（后向），同样要排除。"""
     assert release_guard.first_issue_ref("style: #333 配色") is None
