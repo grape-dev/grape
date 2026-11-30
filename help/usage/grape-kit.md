@@ -11,7 +11,7 @@ grape 官方插件把 Grape 平台能力带进你的 Agent。两种形态按你�
 
 ## grape-kit
 
-面向 OpenCode / WorkBuddy / CodeArts / officeace / dsh / Codex / openclaw / Hermes / AtomCode / Trae 等 10 类主流 Agent（对应 10 个 `--target`，见下表）。装上后你的 Agent 获得 36 个工具：触发/等待流水线（A2A 唯一入口）、issue 全生命周期、事件回环、知识库与看板，并支持**端云协同**——通过接管会话把云端 coding 节点原子让渡到你的 Agent 继续实施，完成后携带结构化产物交回平台，流水线链路保持完整。
+面向 OpenCode / WorkBuddy / CodeArts / officeace / dsh / Codex / openclaw / Hermes / AtomCode / Trae 等 10 类主流 Agent（对应 10 个 `--target`，见下表）。装上后你的 Agent 获得 50 个工具：触发/等待流水线（A2A 唯一入口）、issue 全生命周期、事件回环、知识库与看板，其中 git 写回两件（`grape_git_credential` 换取本仓一次性 git 写回凭据、`grape_create_pull` 建立 PR）与自管理五件套（`grape_kit_version` / `grape_kit_check_update` / `grape_kit_upgrade` / `grape_kit_install` / `grape_kit_uninstall`，后三者只生成可复制命令、不执行任何变更）为近期增量数面；并支持**端云协同**——通过接管会话把云端 coding 节点原子让渡到你的 Agent 继续实施，完成后携带结构化产物交回平台，流水线链路保持完整。
 
 **口令安装**——把这句粘贴给你的 Agent，它按 README 步骤完成安装与配置：
 
@@ -44,7 +44,7 @@ npm i @grape-dev/grape-kit
 
 ### 验证与排障
 
-- `npx -y @grape-dev/grape-kit doctor --probe`：node 版本、服务端连通、36 工具逐项自检
+- `npx -y @grape-dev/grape-kit doctor --probe`：node 版本、服务端连通、50 工具逐项自检
 - 安装后重启 Agent 会话生效；opencode 需重启当前会话
 - 401 时先检查 Token 是否为**用户级 API Key**（`grape_` 前缀，WebUI 账户页生成）
 
