@@ -96,14 +96,26 @@ def validate_skill(upload_dir: str, skill_name: str) -> list[str]:
         errors.append(f"技能名「{name_val}」与项目级技能冲突，请换一个名称")
 
     # 3. 检查禁止文件（仅禁二进制可执行；文本脚本 .py/.sh 等放行——官方规范 scripts/ 支持）
+    # 报错口径（体验优化）：先给出报错文件的数量与完整清单，再列举支持的格式，
+    # 避免逐文件报错时支持格式被重复拼接、清单被首个可执行文件截断。
+    forbidden_files: list[str] = []
+    unsupported_files: list[str] = []
+    allowed = " ".join(sorted(ALLOWED_REF_EXTS | SCRIPT_EXTS))
     for root, dirs, files in os.walk(upload_dir):
         for f in files:
             ext = os.path.splitext(f)[1].lower()
             if ext in FORBIDDEN_EXTS:
-                errors.append(f"不允许上传可执行文件: {f}")
-                return errors
-            if ext not in ALLOWED_REF_EXTS and ext not in SCRIPT_EXTS and ext not in ("", ".md", ".yaml", ".yml", ".json", ".txt"):
-                allowed = " ".join(sorted(ALLOWED_REF_EXTS | SCRIPT_EXTS))
-                errors.append(f"不支持的文件类型: {f}（允许：{allowed}）")
+                forbidden_files.append(f)
+            elif ext not in ALLOWED_REF_EXTS and ext not in SCRIPT_EXTS and ext not in ("", ".md", ".yaml", ".yml", ".json", ".txt"):
+                unsupported_files.append(f)
+    if forbidden_files:
+        errors.append(
+            f"不允许上传可执行文件，共 {len(forbidden_files)} 个: {', '.join(forbidden_files)}"
+        )
+    if unsupported_files:
+        errors.append(
+            f"不支持的文件类型，共 {len(unsupported_files)} 个: {', '.join(unsupported_files)}"
+            f"；支持的文件格式：{allowed}"
+        )
 
     return errors
