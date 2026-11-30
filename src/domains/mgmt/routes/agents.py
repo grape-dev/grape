@@ -363,6 +363,8 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
             vod_bot_connected = bool(_vod_app_id)
 
         try:
+            # _cnts 为 None 只代表「锁外那次 GSB 没成功取到」（初值/异常）→ 回落本地读；
+            # GSB 成功返回空列表（真的零事件）时是 []，不回落到本地读。
             _cnts = _gs_cnts_pre
             if _cnts is None:
                 _cnts = _rt_agents.event_status_counts(_repo_keys, name)
@@ -384,6 +386,7 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
         # 事件检索（keyword LIKE 条件在 owner 域构造）：一次调用拿 (total, rows)
         _rows_ev: list = []
         try:
+            # 同 _cnts：None = 锁外 GSB 没成功取到 → 回落本地检索；dict（含空）按原样用。
             _ev = _gs_ev_pre
             if _ev is not None:
                 events_total = int(_ev.get("total") or 0)

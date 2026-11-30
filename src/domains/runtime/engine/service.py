@@ -3547,19 +3547,31 @@ def _current_stage_for_claim(repo_key: str, issue_id, allow_remote: bool = True)
     return stage
 
 
-_CLAIM_CANDIDATE_LIMIT = 20        # 单次认领最多尝试的候选数（与原 _max_tries 同口径）
-_CLAIM_CANDIDATE_SCAN_LIMIT = 200  # 锁外枚举每页扫的 queued 行数
-_CLAIM_CANDIDATE_SCAN_PAGES = 5    # 最多翻 5 页（1000 行），防队首整段被串行槽挡住时饿死后排
-_PLACEHOLDER_STAGE_PREFETCH_MAX = 8
+# ── 候选枚举的批大小/分页（审查 B2：数值必须有来源，且可调参）─────────────────
+# 数值来源（2026-11-30 生产实测，db_lock 打满那次故障窗口）：
+#   · queued 深度：稳态 ≤ 20，故障期峰值 65~77（10:33 积压 77）；
+#   · 队首「同 session 串行槽」阻塞占比：54%（7/13）~ 74%（32/43）——
+#     即第一页里大半行都不合格，只扫一页必然漏掉页外合格任务；
+#   · placeholder 候选占比：生产 takeover_placeholder 行为 0，预热上限只做防爆。
+# 由 200×5=1000 行的扫描窗口 ≈ 峰值队列的 10 倍；扫满仍没凑够候选时打
+# `claim_by_tag: scan truncated` 日志（含已扫行数与队列提示），据此调页数即可。
+# 三个值都留环境变量开关（重启生效），避免只能改代码再发版。
+_CLAIM_CANDIDATE_LIMIT = max(1, int(os.environ.get("GRAPE_CLAIM_CANDIDATE_LIMIT", "20")))
+_CLAIM_CANDIDATE_SCAN_LIMIT = max(1, int(os.environ.get("GRAPE_CLAIM_SCAN_PAGE", "200")))
+_CLAIM_CANDIDATE_SCAN_PAGES = max(1, int(os.environ.get("GRAPE_CLAIM_SCAN_PAGES", "5")))
+_PLACEHOLDER_STAGE_PREFETCH_MAX = max(0, int(os.environ.get("GRAPE_CLAIM_STAGE_PREFETCH_MAX", "8")))
 
 
 def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, cursor,
-                         ph_guard_t: str, ph_guard: str, limit: int):
+                         ph_guard_t: str, ph_guard: str, limit: int, uid_hint: int = 0):
     """绑定型认领（expected_task_id）用的候选 SQL：tag/scope/串行槽 + LIMIT。
 
     与 FIFO 枚举（_claim_candidates_fifo）同一口径的 tag/scope 过滤，区别是这里把
     「同会话已有 running」交给 SQL 的 _session_serial_guard_sql 判定（只取一行，
     走主键/索引，代价可忽略），供锁内按 expected 身份原子校验。
+
+    ``uid_hint``：user scope 的用户 id，由 _claim_by_tag_plan 在 db_lock 之外解析好
+    传进来（审查 M-02：别在锁内做跨域 username → uid 解析）；为 0 时才就地解析。
     """
     _tag_match = ("(t.pool_tag!='' AND t.runtime_id=0)" if tag == "all"
                   else "(t.pool_tag=? AND t.runtime_id=0)")
@@ -3576,8 +3588,10 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
             f"ORDER BY t.created_at ASC LIMIT {int(limit)}"
         ), params
     if scope == "user":
-        from src.domains.mgmt import public as _mgmt_public_uid
-        uid = _mgmt_public_uid.account_id_by_username_ci_any(owner_name, cursor=cursor) or 0
+        uid = int(uid_hint or 0)
+        if not uid:
+            from src.domains.mgmt import public as _mgmt_public_uid
+            uid = _mgmt_public_uid.account_id_by_username_ci_any(owner_name, cursor=cursor) or 0
         params.append(uid)
         return (
             "SELECT t.id FROM agent_tasks t "
@@ -3594,7 +3608,7 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
 
 
 def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_name: str,
-                           ph_guard_t: str, limit: int) -> list:
+                           ph_guard_t: str, limit: int, uid_hint: int = 0) -> list:
     """锁外枚举可认领候选（FIFO），按顺序返回最多 ``limit`` 个 id。
 
     2026-11-30：原来候选是「锁内 while 循环 + 相关子查询 NOT EXISTS + id NOT IN(已试过)」，
@@ -3612,8 +3626,10 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
         params.extend([owner_id, f"gitcode:{owner_id}", f"github:{owner_id}"])
         where += " AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?)"
     elif scope == "user":
-        from src.domains.mgmt import public as _mgmt_public_uid
-        uid = _mgmt_public_uid.account_id_by_username_ci_any(owner_name, cursor=cursor) or 0
+        uid = int(uid_hint or 0)
+        if not uid:
+            from src.domains.mgmt import public as _mgmt_public_uid
+            uid = _mgmt_public_uid.account_id_by_username_ci_any(owner_name, cursor=cursor) or 0
         params.append(uid)
         where += " AND t.user_id=?"
     # 活跃会话快照只取一次（后续分页共用）；正确性由锁内 _session_serial_holder 复核兜底。
@@ -3624,6 +3640,8 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
     active_agent = {str(r[1] or "") for r in _active}
     out: list = []
     _offset = 0
+    _scanned = 0
+    _truncated = False
     # 分页扫：队首可能整段被串行槽挡住（实测阻塞占比 50%~74%），只扫第一页会让排在
     # 页外的合格任务这一轮根本看不到（SQL 反连接写法是「先过滤、不占名额」）。
     for _page in range(_CLAIM_CANDIDATE_SCAN_PAGES):
@@ -3635,6 +3653,7 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
         queued = cursor.fetchall() or []
         if not queued:
             break
+        _scanned += len(queued)
         for _id, _isid, _asid in queued:
             _isid = str(_isid or "")
             if _isid:
@@ -3648,6 +3667,16 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
         if len(queued) < _CLAIM_CANDIDATE_SCAN_LIMIT:
             break
         _offset += _CLAIM_CANDIDATE_SCAN_LIMIT
+        if _page == _CLAIM_CANDIDATE_SCAN_PAGES - 1:
+            _truncated = True
+    if _truncated and len(out) < limit:
+        # 队列深于扫描窗口：本轮只看到前 N 页（审查 M-01）。留日志便于按需调页数，
+        # 不做无限翻页——那会重新把「一次 claim 扫全表」的老毛病带回来。
+        log.warning(
+            f"claim_by_tag: scan truncated scanned={_scanned} picked={len(out)} "
+            f"limit={limit} page={_CLAIM_CANDIDATE_SCAN_LIMIT} "
+            f"pages={_CLAIM_CANDIDATE_SCAN_PAGES}"
+            f" — 队列深于扫描窗口，可调 GRAPE_CLAIM_SCAN_PAGES/GRAPE_CLAIM_SCAN_PAGE")
     return out
 
 
@@ -3662,16 +3691,18 @@ def _prefetch_placeholder_stages(candidate_ids, allow_queue: bool) -> None:
         return
     try:
         from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE
-        c = _rt_db.cursor()
         _marks = ",".join("?" for _ in candidate_ids)
-        c.execute(
-            f"SELECT repo_key, issue_id FROM agent_tasks WHERE id IN ({_marks}) AND event_type=?",
-            tuple(candidate_ids) + (PLACEHOLDER_EVENT_TYPE,))
         keys: list = []
-        for _rk, _iid in (c.fetchall() or []):
-            k = (str(_rk or ""), str(_iid or ""))
-            if k[0] and k[1] and k not in keys:
-                keys.append(k)
+        # 锁外读：走 _rt_read_ctx（多库拓扑=线程本地 autocommit 只读连接；
+        # 单库/测试拓扑自动回落带 db_lock 的原路径），别直接用进程主连接读（审查 F-02）。
+        with _rt_read_ctx() as c:
+            c.execute(
+                f"SELECT repo_key, issue_id FROM agent_tasks WHERE id IN ({_marks}) AND event_type=?",
+                tuple(candidate_ids) + (PLACEHOLDER_EVENT_TYPE,))
+            for _rk, _iid in (c.fetchall() or []):
+                k = (str(_rk or ""), str(_iid or ""))
+                if k[0] and k[1] and k not in keys:
+                    keys.append(k)
         for k in keys[:_PLACEHOLDER_STAGE_PREFETCH_MAX]:
             _current_stage_for_claim(k[0], k[1], allow_remote=True)
     except Exception as _pe:
@@ -3684,30 +3715,47 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     返回 dict(scope/owner_id/owner_name/has_event_type/candidates)；None = 本引擎无该 tag 能力。
     candidates=None 表示绑定型认领（expected_task_id），身份原子校验仍在锁内完成。
     """
-    c = _rt_db.cursor()
-    c.execute(
-        "SELECT ec.tag, rc.scope, rc.owner_id, rc.owner_name "
-        "FROM engine_capabilities ec "
-        "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
-        "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
-        "WHERE ec.runtime_id=? AND ec.enabled=1 AND (ec.tag=? OR ec.tag='all')",
-        (runtime_id, tag))
-    row = c.fetchone()
+    # 锁外读走 _rt_read_ctx（审查 F-02）：多库拓扑是线程本地 autocommit 只读连接，
+    # 单库/测试拓扑自动回落「db_lock + 主连接」的原路径——两条路径都不会与写事务交织。
+    with _rt_read_ctx() as c:
+        c.execute(
+            "SELECT ec.tag, rc.scope, rc.owner_id, rc.owner_name "
+            "FROM engine_capabilities ec "
+            "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
+            "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
+            "WHERE ec.runtime_id=? AND ec.enabled=1 AND (ec.tag=? OR ec.tag='all')",
+            (runtime_id, tag))
+        row = c.fetchone()
     if not row:
         return None
     scope = row[1] or "global"
     owner_id = row[2] or ""
     owner_name = row[3] or ""
-    plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name,
-            "has_event_type": "event_type" in _table_columns("agent_tasks"),
-            "candidates": None}
+    # user scope 的 username→uid 跨域解析在锁外做一次，bound 与 FIFO 路径共用
+    # （审查 M-02：bound claim 原来在 db_lock 内做这次解析）。
+    _uid = 0
+    if scope == "user":
+        try:
+            from src.domains.mgmt import public as _mgmt_public_uid
+            with _rt_read_ctx() as _uc:
+                _uid = int(_mgmt_public_uid.account_id_by_username_ci_any(
+                    owner_name, cursor=_uc) or 0)
+        except Exception as _ue:  # noqa: BLE001 - 解析失败按 uid=0 处理（认领不到 user 任务，不误认）
+            log.debug(f"claim_by_tag: user scope uid resolve failed: {_ue}")
+            _uid = 0
+    # Lock contract：_table_columns 要求调用方持锁（PRAGMA/SHOW COLUMNS，仅首次查，之后进程内缓存）
+    with db_lock:
+        _has_event_type = "event_type" in _table_columns("agent_tasks")
+    plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name, "uid": _uid,
+            "has_event_type": _has_event_type, "candidates": None}
     if expected_task_id is not None:
         return plan
     from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE as _PET
     _ph = "" if (allow_queue or not plan["has_event_type"]) else (
         f" AND COALESCE(t.event_type,'') <> '{_PET}'")
-    plan["candidates"] = _claim_candidates_fifo(
-        c, tag, scope, owner_id, owner_name, _ph, _CLAIM_CANDIDATE_LIMIT)
+    with _rt_read_ctx() as c:
+        plan["candidates"] = _claim_candidates_fifo(
+            c, tag, scope, owner_id, owner_name, _ph, _CLAIM_CANDIDATE_LIMIT, uid_hint=_uid)
     _prefetch_placeholder_stages(plan["candidates"], allow_queue)
     return plan
 
@@ -3873,7 +3921,8 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 # 条件在同一 db_lock 临界区原子校验（与 FIFO 同源 SQL，仅在 WHERE 尾部
                 # 追加 expected 精确匹配）；未命中 → 无任务，绝不回退 FIFO。
                 sql, params = _claim_candidate_sql(
-                    tag, scope, owner_id, owner_name, c, _ph_guard_t, _ph_guard, 1)
+                    tag, scope, owner_id, owner_name, c, _ph_guard_t, _ph_guard, 1,
+                    uid_hint=_plan.get("uid") or 0)
                 c.execute(
                     sql.replace(" ORDER BY", " AND id=? AND event_seq=? ORDER BY"),
                     tuple(list(params) + [expected_task_id, expected_event_seq]))

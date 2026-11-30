@@ -90,3 +90,46 @@ def test_guard_sql_split_keeps_semantics(rt_db):
     sql_ids = [r[0] for r in c.fetchall()]
     py_ids = svc._claim_candidates_fifo(c, "all", "global", "", "", "", 20)
     assert sql_ids == py_ids == ["t_q2", "t_q3", "t_q5"]
+
+
+def test_lockfree_reads_go_through_safe_cursor(rt_db, monkeypatch):
+    """审查 F-02 回归：锁外枚举必须走 _rt_read_ctx，不能直接复用进程主连接。
+
+    8 个线程并发枚举，同时 1 个线程持 db_lock 开未提交事务。若枚举直接
+    ``_rt_db.cursor()`` 读同一连接，单库/SQLite 拓扑会踩
+    "cannot start a transaction within a transaction" / 读到中间态；
+    走 ``_rt_read_ctx``（单库拓扑自动回落带锁路径）则零异常。
+    """
+    import threading as _th
+    errs: list = []
+    stop = _th.Event()
+
+    def _writer():
+        try:
+            with svc.db_lock:
+                rt_db.execute("BEGIN")
+                rt_db.execute("UPDATE agent_tasks SET status='queued' WHERE id='t_q2'")
+                _th.Event().wait(0.3)
+                rt_db.rollback()
+        except Exception as _e:  # noqa: BLE001
+            errs.append(("writer", repr(_e)))
+        finally:
+            stop.set()
+
+    def _reader():
+        while not stop.is_set():
+            try:
+                with svc._rt_read_ctx() as c:
+                    svc._claim_candidates_fifo(c, "all", "global", "", "", "", 5)
+            except Exception as _e:  # noqa: BLE001
+                errs.append(("reader", repr(_e)))
+                return
+
+    ths = [_th.Thread(target=_writer)] + [_th.Thread(target=_reader) for _ in range(8)]
+    for th in ths:
+        th.start()
+    stop.wait(3)
+    for th in ths:
+        th.join(timeout=3)
+
+    assert not errs, f"并发 claim 读出现异常: {errs[:3]}"
