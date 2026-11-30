@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api.deps import get_current_user_or_api_key
+from src.api.git_repo_api import _deny_takeover_mutations
 from src.api.main import app
 from src.api.merge_gate import (run_merge_gate, run_post_merge_gate, scan_patch,
                                 scan_pull_files, scan_text)
@@ -34,6 +35,8 @@ def _client(monkeypatch):
         "id": UID, "username": "merge_gate_tester", "auth_type": "session_token",
         "agent_type": "vod", "user_id": 0, "session_key": "s752",
         "repo_key": f"gitcode:{OWNER}/{REPO}"}
+    # 本文件测 merge 门禁逻辑；治理策略由 test_tko_governance_deny 单独锁定。
+    app.dependency_overrides[_deny_takeover_mutations] = lambda: None
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: BOT)
     yield TestClient(app)
     app.dependency_overrides.clear()
@@ -130,8 +133,17 @@ def _fake_req_dispatch(files_payload, merge_payload=None, get_error=None,
         if "/commits" in url:
             return [{"sha": "tip752"}]
         # PR 详情（GET /pulls/{n}）
-        return pull_detail or {"base": {"ref": "main", "sha": "base0"},
-                               "head": {"ref": "feat/issue-752", "sha": "head0"}}
+        return pull_detail or {
+            "base": {"ref": "main", "sha": "base0"},
+            "head": {"ref": "feat/issue-752", "sha": "head0"},
+            "mergeable": True,
+            "can_merge_check": True,
+            "mergeable_state": {
+                "approval_reviewers_required_passed": True,
+                "merge_request_switch": {"approval_required_reviewers_count": 0},
+            },
+            "approval_reviewers": [],
+        }
     return _req
 
 

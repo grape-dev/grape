@@ -24,6 +24,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from src.api.git_repo_api import _repo_token
+from src.api.auth_caps import SESSION_TOKEN, TAKEOVER
 from src.domains.runtime.public import clone_auth_header, clone_url
 from src.kernel.auth_sdk.auth_token import (
     SESSION_TOKEN_PREFIX,
@@ -66,7 +67,8 @@ def _user_from_token(token: str) -> dict:
                 "message": "Invalid or expired takeover token"})
         return {
             "id": info["user_id"], "username": "", "token": token,
-            "token_type": "takeover", "auth_type": "takeover",
+            "token_type": TAKEOVER, "auth_type": TAKEOVER,
+            "session_kind": "takeover",
             "session_key": info["session_key"], "repo_key": info["repo_key"],
             "agent_type": info["agent_type"],
         }
@@ -78,7 +80,8 @@ def _user_from_token(token: str) -> dict:
                 "message": "Invalid or expired session token"})
         return {
             "id": info["user_id"], "username": "", "token": token,
-            "token_type": "session_token", "auth_type": "session_token",
+            "token_type": SESSION_TOKEN, "auth_type": SESSION_TOKEN,
+            "session_kind": "worker",
             "session_key": info["session_key"], "repo_key": info["repo_key"],
             "agent_type": info["agent_type"],
         }
@@ -146,6 +149,7 @@ def _audit_access(user: dict, repo_key: str, request: Request, status: int) -> N
                 "session_key": user.get("session_key") or "",
                 "task_id": task_id,
                 "auth_type": user.get("auth_type") or "",
+                "session_kind": user.get("session_kind") or "",
                 "agent_type": user.get("agent_type") or "",
                 "method": request.method,
                 "path": request.url.path,
@@ -171,7 +175,7 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
 
     # S-4：finish 申请后只能读；push 必须等用户确认完成。
     # 只冻结 push；info/refs 与 upload-pack（clone/fetch）仍可读。
-    if str(user.get("auth_type") or "") == "takeover" and suffix == "git-receive-pack":
+    if user.get("session_kind") == "takeover" and suffix == "git-receive-pack":
         try:
             from src.domains.runtime import public as _rt_public
             _task_id = str(user.get("session_key") or "").split(":", 1)[-1]
