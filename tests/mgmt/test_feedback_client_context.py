@@ -352,18 +352,25 @@ def test_missing_columns_degrades_instead_of_500(monkeypatch):
 
 
 def test_stats_top_n_is_decoupled_from_page_size():
-    """`STATS_VERSION_TOP_N` 必须是独立产品口径，不得复用分页默认值（架构守护 B2 复审 F2）。
+    """`STATS_VERSION_TOP_N` = 接口契约上限，与分页默认值解耦（架构守护 B2 复审条件 2）。
 
-    上一轮曾按复审建议改成复用 `FEEDBACK_PAGE_SIZE_DEFAULT`，本轮复审判定「分页契约
-    不能证明统计口径」——改为独立常量后，这条断言防止有人再把它耦合回去。
+    - 不得复用 `FEEDBACK_PAGE_SIZE_DEFAULT`（分页契约不能证明统计口径）；
+    - 数字必须与 help/api/17-feedback.md 的契约登记一致（出处可核验）；
+    - 出处不得指向本 PR 已删除的管理台页面（页面首屏不能当依据）。
     """
     import inspect
+    import pathlib
 
     from src.domains.mgmt.routes import feedback as fb
 
-    assign = [ln for ln in inspect.getsource(fb).splitlines()
-              if ln.startswith("STATS_VERSION_TOP_N")]
+    src = inspect.getsource(fb)
+    assign = [ln for ln in src.splitlines() if ln.startswith("STATS_VERSION_TOP_N")]
     assert len(assign) == 1, f"应只有一处赋值，实际 {len(assign)}"
     assert "FEEDBACK_PAGE_SIZE_DEFAULT" not in assign[0], \
         "Top-N 不得复用分页默认值：改分页默认值会隐式改变统计口径"
-    assert fb.STATS_VERSION_TOP_N == 20, "变更 Top-N 需同步 help/api/17-feedback.md 的登记"
+
+    # 出处可核验：help/api 的契约登记与常量一致
+    doc = pathlib.Path(fb.__file__).resolve().parents[4] / "help/api/17-feedback.md"
+    text = doc.read_text(encoding="utf-8")
+    assert f"最多 {fb.STATS_VERSION_TOP_N} 个桶" in text, \
+        "help/api/17-feedback.md 必须登记同一数字（改常量同步改文档）"

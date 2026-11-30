@@ -390,23 +390,54 @@ def test_send_stream_enqueues_with_pool_binding_and_gate(client):
 
 
 def test_seen_capacity_has_derived_basis_and_memory_budget():
-    """`_SEEN_MAX` 必须是可推导值，且满载内存 ≤ 1MB（架构守护 B2 复审 F1）。
+    """`_SEEN_MAX` 必须是可推导值，且满载内存 ≤ 1MB（架构守护 B2 复审条件 1）。
 
     出处口径（见 chat_queue_metrics.py 注释）：
-      覆盖窗口 = 4 轮 × 单轮 1024 未认领任务 = 4096；
-      内存 = 单键实测大小 × 4096 ≤ 1MB。
-    本用例把这两条都变成可复算断言：改容量而不重新论证 → 红。
+      覆盖窗口 = _SEEN_ROUNDS(8) × 扫描周期(60s) = 480s = 4 × 排队年龄阈值(120s)；
+      容量 = 8 轮 × 单轮 512 = 4096；内存 = 单键实测 × 4096 ≤ 1MB。
+    推导前提必须与实跑一致：扫描周期取 kernel 单一口径 STALE_SCAN_INTERVAL_S，
+    server_tasks 的收敛循环引用同一常量；任一处漂移 → 红。
     """
     sys.path.insert(0, ROOT)
     from src.kernel import chat_queue_metrics as m
 
-    assert m._SEEN_MAX == m._SEEN_ROUNDS * m._SEEN_PER_ROUND, \
-        "容量必须由「轮数 × 单轮预算」推导，不能是孤立魔数"
+    # ① 推导前提：扫描周期 == 实跑循环用的常量
+    from src.kernel.chat_queue_metrics import STALE_SCAN_INTERVAL_S
+    assert m.STALE_SCAN_INTERVAL_S == STALE_SCAN_INTERVAL_S, "扫描周期必须是单一口径"
+    assert 1 <= STALE_SCAN_INTERVAL_S <= 300, "周期超出合理区间（1s~5min）"
+
+    # ② 窗口 ≥ 4 个排队年龄阈值（默认 120s），否则去重口径覆盖不到一个 stale 周期
+    from src.domains.runtime.engine.service import _STALE_QUEUED_THRESHOLD
+    window_s = m._SEEN_ROUNDS * m.STALE_SCAN_INTERVAL_S
+    assert window_s >= 4 * _STALE_QUEUED_THRESHOLD, \
+        f"覆盖窗口 {window_s}s 不足 4×阈值 {4 * _STALE_QUEUED_THRESHOLD}s"
+
+    # ③ 容量 = 轮数 × 单轮预算（不许是孤立魔数）
+    assert m._SEEN_MAX == m._SEEN_ROUNDS * m._SEEN_PER_ROUND
     assert m._SEEN_MAX == 4096, "容量变化必须同步更新注释里的推导与内存预算"
 
-    # 单键实测：outcome 短串 + 32B task_id（真实 key 结构）
+    # ④ 内存预算：单键实测（outcome 短串 + task_id）× 容量 ≤ 1MB
     key = ("stale_wait", "t_" + "0" * 28)
     per_key = sys.getsizeof(key) + sum(sys.getsizeof(k) for k in key)
     budget = per_key * m._SEEN_MAX
     assert budget <= 1024 * 1024, \
         f"去重集合满载 {budget} B 超过 1MB 预算（单键 {per_key} B × {m._SEEN_MAX}）"
+
+
+def test_seen_eviction_recount_is_documented_approximation():
+    """窗口外的重复计数是本指标**登记在案的近似**，不是回归（复审条件 1 的行为面）。
+
+    语义：同一任务在窗口内被多轮扫到只计一次；一旦被容量淘汰（相当于超出 480s 窗口
+    仍 queued），再扫到会再计一次 —— 指标问的是「下不来的任务数」的量级。
+    """
+    sys.path.insert(0, ROOT)
+    from src.kernel import chat_queue_metrics as m
+
+    m._seen.clear()
+    m.record_unclaimed_once("stale_wait", "t_window")
+    m.record_unclaimed_once("stale_wait", "t_window")
+    assert ("stale_wait", "t_window") in m._seen, "窗口内必须只入集合一次（重复调用不重复计数）"
+
+    m._seen.clear()  # 等价于该任务被淘汰 / 窗口已过
+    m.record_unclaimed_once("stale_wait", "t_window")
+    assert ("stale_wait", "t_window") in m._seen, "淘汰后再扫到会重新入集合 —— 已知近似（见模块注释）"

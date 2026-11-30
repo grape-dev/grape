@@ -63,21 +63,31 @@ def record_unclaimed(outcome: str) -> None:
         pass
 
 
+# 收敛扫描周期（秒），**单一出处**：`src/api/server_tasks._reap_stale_loop()` 每
+# STALE_SCAN_INTERVAL_S 秒调一次 `reap_stale_runtimes()`，后者内部调
+# `_check_stale_queued_tasks()`（该函数在 engine/service.py）。常量放在 kernel 侧、
+# 由 api 侧引用（单向依赖 api → kernel，避免环）。
+STALE_SCAN_INTERVAL_S = 60
+
 # 进程级去重集合：同一任务在同一个 outcome 上只计一次（FIFO 淘汰，容量有界）。
-# 背景（Issue #4742 复审）：收敛段每轮扫描（默认 120s）都会重新看到仍 queued 的任务，
-# 逐轮 inc() 会让 Counter 变成「扫描轮次 × 停留任务数」，按任务数设告警阈值必然失真。
+# 背景（Issue #4742 复审）：收敛段每轮扫描都会重新看到仍 queued 的任务，逐轮 inc() 会让
+# Counter 变成「扫描轮次 × 停留任务数」，按任务数设告警阈值必然失真。
 #
-# _SEEN_MAX 的取值出处（架构守护 B2 复审：数值必须可推导，不许拍脑袋）：
-#   ① 覆盖窗口 = 最近 _SEEN_ROUNDS 轮扫描 × 单轮未认领任务预算 _SEEN_PER_ROUND
-#      = 4 × 1024 = 4096。4 轮是「超过一轮扫描周期仍未认领」的观察窗（120s×4=8min）；
-#      1024 是单轮未认领任务预算，远超实测（开发库 queued 常驻 0~数十条，生产按两个数量级余量取）。
-#   ② 内存预算：单键 ≈ 150B（outcome 短串 + 32B task_id + dict 槽位），
-#      4096 × 150B ≈ 0.6MB/进程 —— 由 tests/runtime/test_issue_4742_chat_stale_queued.py
-#      用 sys.getsizeof 实测断言「容量满载 ≤ 1MB」。
-# 两条都不引入新配置项：预算变了就改这里的分量，测试会跟着红，不会静默漂移。
-_SEEN_ROUNDS = 4
-_SEEN_PER_ROUND = 1024
-_SEEN_MAX = _SEEN_ROUNDS * _SEEN_PER_ROUND
+# 容量出处（架构守护 B2 / Gate 6：数值必须可推导，且推导前提要与实跑一致）：
+#   ① 覆盖窗口 = _SEEN_ROUNDS × STALE_SCAN_INTERVAL_S = 8 × 60s = 480s。
+#      480s 取「4 × 排队年龄阈值」：_STALE_QUEUED_THRESHOLD 默认 120s
+#      （engine/service.py，HEALTH_STALE_QUEUED_THRESHOLD），即一个任务被判 stale 的
+#      4 个阈值周期内，无论被扫描到几轮都只计一次。
+#   ② 单轮未认领任务预算 _SEEN_PER_ROUND = 512：开发库 queued 常驻 0~数十条，
+#      512 已是两个数量级余量（plausible 而非 measured，见下方已知近似）。
+#   ③ 容量 = 8 × 512 = 4096；内存 ≈ 150B/键 × 4096 ≈ 0.6MB/进程，
+#      由 tests/runtime/test_issue_4742_chat_stale_queued.py 用 sys.getsizeof 实测断言 ≤ 1MB。
+# 已知近似（诚实登记，别当承诺读）：超出 480s 窗口仍 queued 的任务被淘汰后会再计一次——
+# 本指标问的是「下不来的任务数」的**量级**，不是精确去重集合；按窗口读图不可外推到更长时段。
+# 不引入新配置项：预算变了改这里的分量，测试会跟着红，不会静默漂移。
+_SEEN_ROUNDS = 8
+_SEEN_PER_ROUND = 512
+_SEEN_MAX = _SEEN_ROUNDS * _SEEN_PER_ROUND  # 4096
 _seen: dict = {}
 
 

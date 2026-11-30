@@ -58,10 +58,14 @@ PLUGIN_VERSION_MAX_LEN = 64
 UNKNOWN_BUCKET = "unknown"
 #: 列表接口分页默认值（API 契约已记录：help/api 反馈列表的 size 与本值一致）
 FEEDBACK_PAGE_SIZE_DEFAULT = 20
-#: stats `byPluginVersion` 的 Top-N 展示上限（**独立产品口径**：管理端「版本分布」首屏可读的桶数，
-#: 登记于 help/api/17-feedback.md 的 byPluginVersion 小节）。刻意**不复用**
-#: FEEDBACK_PAGE_SIZE_DEFAULT：列表分页默认值描述的是「每页条数」，改分页契约不应隐式改变统计口径
-#: （架构守护 B2 复审：两者耦合即缺陷）。超出的行由 STATS_OTHER_BUCKET 聚合，各桶计数仍可对总账。
+#: stats `byPluginVersion` 的桶数上限（**接口契约口径**）：本接口向调用方承诺
+#: 「一次 stats 响应的 byPluginVersion 最多 20 个桶（含聚合桶 other）」，该承诺登记在
+#: help/api/17-feedback.md 的 byPluginVersion 小节，并由 tests/mgmt/test_feedback_client_context.py
+#: 读取文档核对该数字 —— 改常量必须同步改文档，否则用例红。
+#: 依据是**本接口自己的对外契约**（API 调用方按此解析），不依赖任何前端页面：
+#: 本 PR 不含管理台展示页（该页面不在需求范围内，已移除），故不得再引用「页面首屏」。
+#: 与列表分页默认值 FEEDBACK_PAGE_SIZE_DEFAULT 解耦：分页契约描述「每页条数」，
+#: 改分页默认值不得隐式改变统计口径（架构守护 B2 复审条件 2）。
 STATS_VERSION_TOP_N = 20
 STATS_OTHER_BUCKET = "other"
 
