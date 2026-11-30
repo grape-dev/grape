@@ -563,8 +563,9 @@ jobs:
                             tests/mgmt/test_issue4468_oauth_auto_create_route.py
 
       - name: "Local device visibility + shared probe path regression (issue #4807)"
-        # PR #2475 复审 Required：本单 7 例新增回归（隐藏 / 恢复无重复 / 已安装但离线仍展示
-        # / 凭据设备不受影响 / 手动刷新完整快照 / 周期循环共用落库口径）此前只在本地跑过，
+        # PR #2475 复审 Required：本单新增回归（隐藏 / 恢复无重复 / 已安装但离线仍展示
+        # / 凭据设备不受影响 / 手动刷新完整快照 / 周期循环共用落库口径 / 自注册 host 凭据卡
+        # 隐藏-恢复-离线保留 / 远端 worker 不受影响 / 引擎列表 installed 过滤）此前只在本地跑过，
         # 本 job 逐文件列举 pytest step、无全量兜底，于是「隐藏判据只认 installed、不认在线态」
         # 「完整快照落库让 installed 回落 0」这两条本单根因断言被改坏都不会变红
         #（与 #4354/#4468 同一复审判据）。与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
