@@ -319,7 +319,7 @@ def test_cache_bounds_are_env_tunable(monkeypatch):
     monkeypatch.setenv(srs.ENV_CACHE_MAX, "64")
     assert srs._cache_max() == 64
     monkeypatch.setenv(srs.ENV_CACHE_MAX, "1")          # 下界保护
-    assert srs._cache_max() == 16
+    assert srs._cache_max() == srs.MIN_CACHE_MAX
     monkeypatch.setenv(srs.ENV_CACHE_MAX, "abc")        # 误配回落默认
     assert srs._cache_max() == srs.DEFAULT_CACHE_MAX
     monkeypatch.setenv(srs.ENV_CACHE_TTL, "0")
@@ -403,3 +403,16 @@ def test_git_proxy_gates_receive_pack_before_upstream():
     assert "git-receive-pack" in src and "check_session_capability" in src
     gate = src.index("check_session_capability(user, repo_key, CAP_REPO_PUSH)")
     assert gate < src.index("_repo_token("), "能力闸必须在上游凭据之前"
+
+
+def test_cache_max_upper_clamp_uses_named_bound(monkeypatch):
+    monkeypatch.setenv(srs.ENV_CACHE_MAX, "999999999")
+    assert srs._cache_max() == srs.MAX_CACHE_MAX
+
+
+def test_metrics_capability_enum_covers_git_push():
+    """I1：git:push 拒绝必须能单独统计，不能塌进 other。"""
+    from src.kernel import session_scope_metrics as m
+
+    assert "git:push" in m.CAPABILITIES
+    assert m._bounded("git:push", m.CAPABILITIES) == "git:push"
