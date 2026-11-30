@@ -114,6 +114,29 @@ def test_permanent_errors_not_transient(txt, cls):
     assert not r["transient"] and r["error_class"] == cls
 
 
+@pytest.mark.parametrize("txt", [
+    "upload failed: quota exceeded",
+    "upstream error: invalid payload",
+    "download failed: object not found",
+    "request failed: validation error",
+])
+def test_permanent_errors_with_transport_nouns_not_transient(txt):
+    """传输名词 + 永久原因（配额/非法载荷/不存在/校验失败）不得判为可重试。"""
+    r = tr.classify_stream_failure(-1, txt, has_output=True)
+    assert not r["transient"] and r["error_class"] == tr.TASK_FAILURE
+
+
+@pytest.mark.parametrize("txt", [
+    "request aborted by peer",
+    "upload interrupted by network",
+    "upstream unavailable",
+])
+def test_narrowed_transport_phrases_still_transient(txt):
+    """收窄后仍保留明确传输瞬时动作/上游不可用短语。"""
+    r = tr.classify_stream_failure(-1, txt, has_output=False)
+    assert r["transient"] and r["error_class"] == tr.TRANSIENT
+
+
 # ── ② 指数退避可配置，退避期间任务保持存活 ───────────────────────────
 
 def test_retry_schedules_configurable_exponential_backoff(monkeypatch):
@@ -222,6 +245,38 @@ def test_parse_legacy_failure_info_has_no_retryable():
         '{"error_type":"ProcessKilled","phase":"terminated","message":"killed"}')
     assert parsed["error_type"] == "ProcessKilled"
     assert "retryable" not in parsed  # 旧事件缺省 → 前端降级原文案
+
+
+def test_direct_path_keeps_error_class_with_nonempty_result_text():
+    """direct 路径 result_text 非空时仍透传 error_class（failure_info 判定可重试）。"""
+    from src.domains.runtime.engine.direct_executor import _resolve_failure_retry_info
+    from src.domains.runtime.agents.failure_info import failure_info_for_stream
+    _seed_task(status="failed", attempts=3, result_text="existing failure text",
+               errors=[{"error_code": "TRANSIENT_RETRY_EXHAUSTED", "attempts": 3,
+                        "max": 3, "error_class": tr.TRANSIENT,
+                        "reason": "network error"}])
+    result_text, retry_info = _resolve_failure_retry_info(
+        TID, "existing failure text", -1, ["network error"])
+    assert result_text == "existing failure text", "非空 result_text 不应被摘要覆盖"
+    assert retry_info["class"] == tr.TRANSIENT
+    fi = failure_info_for_stream(
+        "failed", ["network error"], result_text, -1,
+        error_class=retry_info.get("class", ""))
+    assert fi["error_class"] == tr.TRANSIENT
+    assert fi["retryable"] is True
+    assert fi["suggested_action"] == tr.ACTION_REDISPATCH
+
+
+def test_direct_path_builds_summary_when_result_text_empty():
+    from src.domains.runtime.engine.direct_executor import _resolve_failure_retry_info
+    _seed_task(status="failed", attempts=3, result_text="",
+               errors=[{"error_code": "TRANSIENT_RETRY_EXHAUSTED", "attempts": 3,
+                        "max": 3, "error_class": tr.TRANSIENT,
+                        "reason": "network error"}])
+    result_text, retry_info = _resolve_failure_retry_info(
+        TID, "", -1, ["network error"])
+    assert retry_info["class"] == tr.TRANSIENT
+    assert "上游瞬时抖动" in result_text and "可重试" in result_text
 
 
 def test_parse_preserves_structured_retry_fields():
