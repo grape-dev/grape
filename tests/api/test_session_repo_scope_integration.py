@@ -339,3 +339,63 @@ def test_legacy_token_without_repo_binding_stays_out_of_scope(monkeypatch, env):
     status, detail = _call(lambda: api.get_repo_info("demo", "other", legacy, "gitcode"))
     assert status == 200, detail
     assert len(calls) == before + 1
+
+
+# ───────────────────────── 会话仓权威性：撤销即失效、重绑即换仓 ─────────────────────────
+
+def test_session_token_row_is_authoritative_per_request(monkeypatch, env):
+    """M1 复核：会话仓不是快照——token 行改绑后同一明文 tk_ 立即按新仓判定；撤销行即失效。"""
+    from src.kernel.auth_sdk.auth_token import verify_session_token
+    user, calls = env
+    token = user["token"]
+    db, lock = _db()
+
+    # 1) 改绑：同一明文 token，行里的 repo_key 变了 → 校验结果跟着变
+    with lock:
+        c = db.cursor()
+        c.execute("UPDATE session_api_tokens SET repo_key=? WHERE session_key='task-int-1'", (OTHER_REPO,))
+        db.commit()
+    info = verify_session_token(token)
+    assert info and info["repo_key"] == OTHER_REPO
+
+    # 判定沿用新仓：旧仓成为「非本仓」
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    rebound = dict(user, repo_key=info["repo_key"])
+    before = len(calls)
+    status, detail = _call(lambda: api.get_repo_info("demo", "main", rebound, "gitcode"))
+    assert status == 403, "改绑后旧仓必须不再放行"
+    assert detail["target_repo"] == SESSION_REPO
+    assert len(calls) == before, "拒绝必须在上游之前"
+
+    # 2) 撤销：行删掉 → 明文 token 直接失效（由鉴权层 401，不进入作用域判定）
+    with lock:
+        c = db.cursor()
+        c.execute("DELETE FROM session_api_tokens WHERE session_key='task-int-1'")
+        db.commit()
+    assert verify_session_token(token) is None
+
+
+# ───────────────────────── 解析失败：可观测、拒绝关联仓、本仓不受影响 ─────────────────────────
+
+def test_resolve_failure_denies_linked_and_counts(monkeypatch, env):
+    user, calls = env
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+
+    def _boom(*a, **k):
+        raise RuntimeError("scene db timeout")
+
+    import src.domains.runtime.public as rt_pub
+    monkeypatch.setattr(rt_pub, "task_attribution_row_any", _boom, raising=False)
+    failed = []
+    monkeypatch.setattr(srs, "record_resolve_failed", lambda reason: failed.append(reason))
+    srs.reset_scope_cache()
+
+    before = len(calls)
+    status, _detail = _call(lambda: api.get_repo_info("demo", "skills", user, "gitcode"))
+    assert status == 403, "场景库抖动时关联仓必须拒绝（fail-closed）"
+    assert len(calls) == before
+    assert failed == ["resolve_error"]
+
+    # 本仓不依赖关联仓解析：仍然放行
+    status2, _ = _call(lambda: api.get_repo_info("demo", "main", user, "gitcode"))
+    assert status2 == 200

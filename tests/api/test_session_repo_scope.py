@@ -324,3 +324,49 @@ def test_cache_bounds_are_env_tunable(monkeypatch):
     assert srs._cache_max() == srs.DEFAULT_CACHE_MAX
     monkeypatch.setenv(srs.ENV_CACHE_TTL, "0")
     assert srs._cache_ttl() == 0.0
+
+
+# ─────────────────── 解析失败：可观测、不缓存、不放大成放行 ───────────────────
+
+def _expect_403(fn):
+    with pytest.raises(HTTPException) as ei:
+        fn()
+    assert ei.value.status_code == 403
+    return ei.value.detail
+
+
+def test_resolve_failure_is_counted_and_not_cached(monkeypatch):
+    """场景库抖动 → 只剩会话仓，但要计数且不能把这结果钉在缓存里。"""
+    attempts = []
+
+    def _boom(session_key):
+        attempts.append(session_key)
+        raise RuntimeError("scene db timeout")
+
+    monkeypatch.setattr(srs, "_issue_id_for_session", _boom)
+    failed = []
+    monkeypatch.setattr(srs, "record_resolve_failed", lambda reason: failed.append(reason))
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+
+    assert srs.allowed_repo_keys(_user()) == [SESSION_REPO]
+    assert srs.allowed_repo_keys(_user()) == [SESSION_REPO]
+    assert len(attempts) == 2, "解析失败的结果不得进缓存（否则抖动会被钉住整个 TTL）"
+    assert failed == ["resolve_error", "resolve_error"]
+
+
+def test_resolve_failure_denies_linked_repo(monkeypatch):
+    monkeypatch.setattr(srs, "_issue_id_for_session", lambda sk: (_ for _ in ()).throw(RuntimeError("x")))
+    monkeypatch.setattr(srs, "record_resolve_failed", lambda reason: None)
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    detail = _expect_403(lambda: srs.check_session_repo_scope(_user(), LINKED_REPO))
+    assert detail["error_code"] == srs.ERROR_CODE
+    assert detail["target_repo"] == LINKED_REPO
+
+
+def test_resolve_failure_keeps_session_repo_allowed(monkeypatch):
+    """会话仓由 token 行逐请求校验，与场景解析无关：解析失败不影响本仓。"""
+    monkeypatch.setattr(srs, "_issue_id_for_session", lambda sk: (_ for _ in ()).throw(RuntimeError("x")))
+    monkeypatch.setattr(srs, "record_resolve_failed", lambda reason: None)
+    monkeypatch.setattr(srs, "record_denied", lambda *a: (_ for _ in ()).throw(AssertionError("不应拒绝本仓")))
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    srs.check_session_repo_scope(_user(), SESSION_REPO)
