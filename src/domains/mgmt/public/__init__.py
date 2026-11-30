@@ -2900,10 +2900,13 @@ _ANY_QUERIES: dict[str, str] = {
     # 谓词与 COALESCE 与调用方原语句逐字一致；「是否过期」不在 SQL 判（写侧存在
     # 空格与 ISO 8601 两种口径，字符串比大小会把 ISO 行判成永远未过期），交调用方
     # 解析时间后判定。
+    # 读 installation_id 之外还读 lease_key：租约行有两条写入口，`acquire_channel_lease`
+    # （runtime public 包装路径）只写 lease_key + channel_type、installation_id 留空，
+    # 只按列过滤会让这批「明明有主」的渠道在 IM 页显示成「已配置 · 未连接」。
     "live_channel_lease_owners": (
-        "SELECT installation_id, COALESCE(lease_owner,''), COALESCE(lease_expires_at,'') "
-        "FROM grape_t_channel_lease "
-        "WHERE installation_id<>'' AND COALESCE(lease_owner,'')<>''"),
+        "SELECT lease_key, COALESCE(installation_id,''), COALESCE(lease_owner,''), "
+        "COALESCE(lease_expires_at,'') "
+        "FROM grape_t_channel_lease WHERE COALESCE(lease_owner,'')<>''"),
     # ── 互动卡片台账（grape_t_channel_outbound_card 归 mgmt；runtime/im/engine/
     # outbound_cards 的钉钉 outTrackId → 会话映射）──────────────────────────────
     # 与上方 W3 `upsert_outbound_card`（outbox 投递状态机）**分开登记**：那条是
@@ -4788,21 +4791,25 @@ def acquire_channel_lease(lease_key: str, token: str, owner: str = "",
     expires = (now + timedelta(seconds=int(ttl_seconds))).isoformat()
     stamp = now.isoformat()
     with _any_cursor(write=True) as c:
+        # installation_id 必须一起落：IM 页的「已连接」按 installation_id 匹配租约行，
+        # 只写 lease_key 会让拿到锁的渠道显示成「已配置 · 未连接」（历史行就地补写）。
+        ctype, _sep, inst_id = lease_key.partition(":")
         cur = c.execute(
             "UPDATE grape_t_channel_lease SET lease_token=?, lease_owner=?, "
-            "lease_expires_at=?, lease_acquired_at=IFNULL(lease_acquired_at, ?), updated_at=? "
+            "lease_expires_at=?, lease_acquired_at=IFNULL(lease_acquired_at, ?), updated_at=?, "
+            "installation_id=CASE WHEN installation_id IS NULL OR installation_id='' "
+            "THEN ? ELSE installation_id END "
             "WHERE lease_key=? AND (lease_token IS NULL OR lease_token=? "
             "OR lease_expires_at IS NULL OR lease_expires_at < ?)",
-            (token, owner, expires, stamp, stamp, lease_key, token, stamp))
+            (token, owner, expires, stamp, stamp, inst_id, lease_key, token, stamp))
         if int(getattr(cur, "rowcount", 0) or 0) > 0:
             return True
         try:
             c.execute(
                 "INSERT INTO grape_t_channel_lease "
-                "(lease_key, channel_type, lease_token, lease_owner, lease_expires_at, "
-                "lease_acquired_at, updated_at) VALUES (?,?,?,?,?,?,?)",
-                (lease_key, lease_key.split(":")[0] if ":" in lease_key else "", token,
-                 owner, expires, stamp, stamp))
+                "(lease_key, channel_type, installation_id, lease_token, lease_owner, "
+                "lease_expires_at, lease_acquired_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (lease_key, ctype, inst_id, token, owner, expires, stamp, stamp))
             return True
         except Exception:  # noqa: BLE001 - 并发抢占时主键冲突即为失败
             return False
@@ -5765,8 +5772,16 @@ def live_channel_lease_owners(cursor: Any = None) -> dict:
         c.execute(_any_sql("live_channel_lease_owners"))
         rows = c.fetchall() or []
     now = datetime.now(timezone.utc)
-    return {str(r[0]): str(r[1] or "") for r in rows
-            if _lease_expiry_alive(r[2], now)}
+    out: dict[str, str] = {}
+    for row in rows:
+        lease_key, inst_id, owner, expires = (str(row[0] or ""), str(row[1] or ""),
+                                              str(row[2] or ""), str(row[3] or ""))
+        # installation_id 列可能为空（另一条写入口只落 lease_key），回落到 key 的右半段
+        rid = inst_id or (lease_key.split(":", 1)[1] if ":" in lease_key else "")
+        if not rid or not owner or not _lease_expiry_alive(expires, now):
+            continue
+        out[rid] = owner
+    return out
 
 
 def installation_status(installation_id: str):
