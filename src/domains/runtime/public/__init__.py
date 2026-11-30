@@ -2739,6 +2739,30 @@ def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> lis
             for r in rows]
 
 
+def count_online_engines_by_credential() -> dict[int, int]:
+    """[Issue #4422 管理台] 按凭据聚合在线引擎数（credential_id → count）。
+
+    供 mgmt 域管理台吊销面板展示「吊销会影响多少在线引擎」。跨域取数必须走
+    本 public 原语（A11：mgmt 路由不得直开 runtime 域连接）；读路径用锁外
+    只读连接 `read_cursor_for`（单库拓扑下不占进程级 db_lock，避免管理台
+    刷新列表与写路径串行）。聚合失败时返回空 dict，调用方按 0 展示。
+    """
+    counts: dict[int, int] = {}
+    try:
+        if db_registry.db_lock_held():
+            _ctx = db_registry.cursor_for("runtime")
+        else:
+            _ctx = db_registry.read_cursor_for("runtime")
+        with _ctx as c:
+            c.execute(
+                "SELECT credential_id, COUNT(*) FROM agent_runtimes "
+                "WHERE credential_id IS NOT NULL AND status='online' GROUP BY credential_id")
+            counts = {int(k or 0): int(v) for k, v in c.fetchall()}
+    except Exception as e:  # noqa: BLE001 - 聚合失败不阻断列表展示
+        log.warning("count_online_engines_by_credential failed: %s", e)
+    return counts
+
+
 _AUTOPILOT_EXEC_PAGE_COLS = (
     "e.id, e.task_id, e.status, e.retry_count, e.result, e.error, e.started_at, "
     "e.completed_at, e.created_at, e.agent_type, e.findings_json")

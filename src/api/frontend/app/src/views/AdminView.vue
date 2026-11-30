@@ -130,7 +130,6 @@
             <input
               v-model="gcredName"
               class="ipt"
-              maxlength="64"
               :placeholder="t('gcred.name_ph')"
               @keydown.enter="issueGcred"
             />
@@ -163,7 +162,7 @@
               <tbody>
                 <tr v-for="r in gcredRows" :key="r.id">
                   <td>{{ r.name }}</td>
-                  <td class="td-sub">{{ r.owner || '—' }}</td>
+                  <td class="td-sub">{{ (r.owner || '').replace(/^admin:/, '') || '—' }}</td>
                   <td>{{ r.online_engines }}</td>
                   <td class="td-sub">{{ r.created_at || '—' }}</td>
                   <td>

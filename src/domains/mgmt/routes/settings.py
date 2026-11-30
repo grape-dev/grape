@@ -2690,7 +2690,8 @@ def _sb_revoke_cleanup(cid: int) -> dict:
 
 
 @router.post("/runtime-credentials/{cid}/revoke", operation_id="settings_runtime_credential_revoke", summary="Revoke runtime credential", description="Revokes and deletes a worker credential: removes the credential row and cascades its agent_runtimes via the unified explicit cleanup chain (pool/capabilities/session/binding/scene references cleaned with a reconciliation report); runtime_session bindings are reset. For sandbox credentials (spec 8.1 v3): returns 409 with active_sandboxes when running sandbox records exist unless confirm=true (platform sandboxes are NOT killed — they time out on the platform or are cleaned manually per preserved grape_t_cloud_sandboxes records); provider/templates deleted in DB, grape_t_cloud_sandboxes rows preserved as orphaned.")
-def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token), request: Request = None):
+def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token), request: Request = None,
+                              admin_override: bool = False, operator: str = ""):
     """吊销并删除 worker 记录：删 runtime_credentials 行 + 级联删其 agent_runtimes 行。
 
     2026-08-17 用户指示「吊销=删除」：删除后 token 即刻失效（_auth_credential
@@ -2729,7 +2730,11 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
         # cid 发起 confirm=true 时先产生跨租户写再吃 403（污染台账状态 + 注入
         # 「从未发生的吊销」审计记录）。
         _owner = _row[0] or ""
-        if _owner != (user.get("username") or ""):
+        # [架构守护 3.0 · #2644 A9 整改] 管理台吊销走显式 admin_override 能力参数
+        # （require_admin 已在外层完成管理员鉴权），不再伪造 owner 身份通过本校验；
+        # operator 记录实际操作的管理员（供强制吊销的 C7 审计归属），身份语义不再
+        # 混入同一个 user dict（id=管理员/username=凭据 owner 的伪装形态已废弃）。
+        if not admin_override and _owner != (user.get("username") or ""):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可吊销"})
         # 前置门禁（仅沙箱凭据，spec §8.1 v3）：running 沙箱记录存在 → 409 弹窗
         if _cred_type == "sandbox":
@@ -2768,9 +2773,11 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
                         from src.domains.mgmt.auth import audit as _c7_audit
                         _c7_audit.log_audit(
                             "runtime_credential_force_revoke",
-                            operator_id=(user.get("id") if isinstance(user, dict) else 0) or 0,
+                            operator_id=((user.get("id") if isinstance(user, dict) else 0) or 0)
+                                        if not admin_override else operator,
                             ip=(request.client.host if request is not None and request.client else ""),
-                            detail={"credential_id": cid, "active_sandboxes": _active})
+                            detail={"credential_id": cid, "active_sandboxes": _active,
+                                    **({"admin_override": True} if admin_override else {})})
                     except Exception as _c7e:  # noqa: BLE001 - 审计失败不阻断吊销主流程
                         log.warning(f"forced revoke audit failed for cred {cid}: {_c7e}")
             except HTTPException:

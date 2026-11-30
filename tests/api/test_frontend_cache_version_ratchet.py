@@ -60,8 +60,8 @@ FROZEN = {
         'worker-name.js': '2',
     },
     'admin.html': {
-        'admin-view.css': '6',
-        'admin-view.js': '61',
+        'admin-view.css': '7',
+        'admin-view.js': '62',
         'pwd-blocklist.js': '3',
         'tokens.css': '2',
     },
