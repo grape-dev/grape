@@ -1838,10 +1838,22 @@ async def update_chat_config(body: dict, request: Request,
     if provider == "telegram" and channel.get("app_id") and not channel.get("app_secret"):
         channel = dict(channel)
         channel["app_secret"] = channel["app_id"]
-    # Issue #1728：微信单 bot_token —— 手动保存时 token 同时作为 secret 位建安装
+    # Issue #1728：微信单 bot_token —— 首次手工录入时 token 同时作为 secret 位建安装。
+    # 但扫码路径已经落过真 token：这时再用 app_id 冒充 app_secret，会把 config 的
+    # bot_token 覆盖成 19 位占位符（bot_token==app_id、baseurl 丢失），首次拉消息必然
+    # ret=-14，且重扫多少次都一样。只有「库里还没有可用令牌 / 令牌本身就是 bot_id」
+    # 才走兜底。
     if provider == "wechat" and channel.get("app_id") and not channel.get("app_secret"):
-        channel = dict(channel)
-        channel["app_secret"] = channel["app_id"]
+        _wechat_existing_cfg = {}
+        try:
+            _wechat_existing_cfg = (_get_provider_installation(user["id"], "wechat") or {}).get("config") or {}
+        except Exception as _e:      # noqa: BLE001 - 读不到已有安装时按「无令牌」处理
+            log.warning(f"Chat IM: wechat existing installation read failed: {_e}")
+            _wechat_existing_cfg = {}
+        _wechat_token = str(_wechat_existing_cfg.get("bot_token") or "")
+        if not _wechat_token or _wechat_token == str(_wechat_existing_cfg.get("app_id") or ""):
+            channel = dict(channel)
+            channel["app_secret"] = channel["app_id"]
     # Issue #431：body 未携带 im 键（或 im 下无渠道键）时为普通保存（换引擎/技能），不写任何 im_
     # 字段，保持现有 IM 配置不变；仅显式携带渠道载荷且 app_id 为空才视为解绑
     # （沿用 _purge_chat_im_binding 清理链路，Issue #294；#956 按 provider 维度清理）
@@ -2057,8 +2069,12 @@ async def update_chat_config(body: dict, request: Request,
                 # Issue #1613：单 Bot Token → config 落 bot_token 语义键，工厂据此建连
                 _extra = {"bot_token": _new_app}
             elif (provider or "") == "wechat":
-                # Issue #1728：微信 ilink bot_token → config 落 bot_token 语义键
-                _extra = {"bot_token": kwargs.get("im_app_secret", "") or _new_app}
+                # Issue #1728：微信 ilink bot_token → config 落 bot_token 语义键。
+                # 只在本次确实带了新令牌时才写；普通「保存」不带令牌，交给
+                # sync_installation 与库里现值合并，别拿 bot_id 顶替真令牌。
+                _wechat_secret = kwargs.get("im_app_secret", "") or ""
+                if _wechat_secret and _wechat_secret != _new_app:
+                    _extra = {"bot_token": _wechat_secret}
             if not sync_installation("user", owner_user_id=_uid, app_id=_new_app,
                                      app_secret=kwargs.get("im_app_secret", "") or "",
                                      channel_type=provider or "feishu",
@@ -3075,10 +3091,24 @@ def _persist_wechat_login(user: dict, credentials: dict) -> bool:
     if baseurl:
         extra["baseurl"] = baseurl
     try:
-        from src.domains.runtime.im.engine_wiring import sync_installation
-        sync_installation(
+        from src.domains.runtime.im.engine_wiring import (
+            supersede_prior_wechat_installs,
+            sync_installation,
+        )
+        ok = sync_installation(
             "user", owner_user_id=str(user["id"]), app_id=bot_id,
             app_secret=bot_token, channel_type="wechat", extra_config=extra)
+        if ok:
+            # 每次扫码是新的 bot_id ⇒ 新安装行；同一微信号的旧机器人已被顶掉，
+            # 旧占位符行也永远连不上。退役它们并把身份绑定迁过来，否则控制台
+            # 堆重复渠道、用户每换一次机器人就要重新绑一次。
+            try:
+                supersede_prior_wechat_installs(str(user["id"]), bot_id, ilink_user_id)
+            except Exception as _se:      # noqa: BLE001 - 收口失败不影响扫码落库
+                log.warning(f"Chat IM: wechat supersede prior installs failed: {_se}")
+        if not ok:
+            log.warning("Chat IM: wechat login installation write returned false")
+            return False
     except Exception as e:
         log.warning(f"Chat IM: wechat login installation write failed: {e}")
         return False

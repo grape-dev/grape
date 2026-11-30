@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         'account-view.js': '72',
         'agent-view.js': '54',
-        'all-views.css': '117',
+        'all-views.css': '118',
         'api.js': '46',
         'app.css': '12',
         'app.js': '342',
@@ -37,7 +37,7 @@ FROZEN = {
         'faro.js': '9',
         'feedback-dialog.js': '50',
         'host-status.js': '1',
-        'im-channel.js': '57',
+        'im-channel.js': '58',
         'issues-view.js': '88',
         'knowledge-view.js': '49',
         'login-view.js': '2',
@@ -167,7 +167,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('117', 'f309fc3d162706d6')
+ALL_VIEWS = ('118', '6f8f124eb22fe442')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

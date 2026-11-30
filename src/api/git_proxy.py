@@ -118,7 +118,9 @@ def _upstream_headers(request: Request, repo_key: str, token: str) -> dict[str, 
         headers[k] = v
     # 不让上游按协商压缩，避免 aiter_raw 与 Content-Encoding 语义打架。
     headers["accept-encoding"] = "identity"
-    headers["authorization"] = clone_auth_header(repo_key, token)
+    if token:
+        headers["authorization"] = clone_auth_header(repo_key, token)
+    # 空 token 表示匿名读公开仓：不要发 Basic x-access-token:（GitCode 会 401）。
     return headers
 
 

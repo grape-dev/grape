@@ -1528,6 +1528,7 @@ def test_s34_4_run_once_reports_purged():
          patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
          patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
+         patch.object(patrol_mod, "detect_no_handoff_tasks", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 7):
         stats = patrol_mod.run_patrol_once()
@@ -1752,6 +1753,7 @@ def test_s40_1_slow_scan_warns_and_does_not_block():
                       lambda: {"lookback_mode": "runtime"}), \
          patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
+         patch.object(patrol_mod, "detect_no_handoff_tasks", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0), \
          patch.object(patrol_mod, "_SLOW_SCAN_WARN_MS", -1):   # 阈值压到必触发
@@ -1779,6 +1781,7 @@ def test_s40_2_threshold_boundary_strict():
                       lambda: {"lookback_mode": "runtime"}), \
          patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: []), \
+         patch.object(patrol_mod, "detect_no_handoff_tasks", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0), \
          patch.object(patrol_mod, "_SLOW_SCAN_WARN_MS", 10 ** 9):  # 阈值抬到必不触发
@@ -2356,6 +2359,7 @@ def test_s50_1_run_once_wires_detect_to_batch_insert():
          patch.object(patrol_mod, "_scan_probe_has_candidates", lambda c, *a, **k: True), \
          patch.object(patrol_mod, "detect_broken_chains", lambda c, known=None, **k: [d1]), \
          patch.object(patrol_mod, "detect_zombies", lambda known=None: [z1]), \
+         patch.object(patrol_mod, "detect_no_handoff_tasks", lambda c, known=None, **k: []), \
          patch.object(patrol_mod, "derive_stalled_issues", lambda b: []), \
          patch.object(patrol_mod, "insert_findings_batch", _batch), \
          patch.object(patrol_mod, "cleanup_terminal_findings", lambda d=-1: 0):

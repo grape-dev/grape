@@ -45,6 +45,8 @@ def _client(monkeypatch):
     # 本文件测 merge 透传/门禁逻辑；治理策略由 test_tko_governance_deny 单独锁定。
     app.dependency_overrides[_deny_takeover_mutations] = lambda: None
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: BOT)
+    monkeypatch.setattr("src.domains.runtime.vcs.providers.gitcode.user_token",
+                        lambda *a, **k: BOT)
     yield TestClient(app)
     app.dependency_overrides.clear()
 

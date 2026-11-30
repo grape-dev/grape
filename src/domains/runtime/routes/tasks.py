@@ -594,6 +594,36 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     }
 
 
+def _handoff_alert(task: dict) -> dict | None:
+    """自报完成时的交接校验（handoff guard，只读可见性）。
+
+    缺交接时返回引导块（三条出口命令 + 引导语）；达标或判定不了返回 None。
+    任何异常都吞掉：交接提示绝不能把一次正常的自报完成变成 500。
+    """
+    try:
+        from src.domains.runtime.handoff_guard import STATUS_MISSING, check_task_handoff
+        from src.kernel.handoff_metrics import observe_check
+
+        rep = check_task_handoff(task)
+        observe_check(rep.get("status"))
+        if rep.get("status") == STATUS_MISSING:
+            log.warning(
+                f"handoff missing: task={task.get('id')} repo={task.get('repo_key')} "
+                f"issue={task.get('issue_id')} node={rep.get('node')} "
+                f"target={rep.get('target_agent')}")
+            return rep
+        return None
+    except Exception as e:  # noqa: BLE001 - 交接提示绝不把自报完成变成 500
+        try:
+            from src.kernel.handoff_metrics import observe_check
+
+            observe_check("error")
+        except Exception as e2:  # noqa: BLE001 - 指标失败不影响自报完成
+            log.debug(f"handoff metric skipped task={task.get('id')}: {e2}")
+        log.warning(f"handoff check skipped task={task.get('id')}: {e}")
+        return None
+
+
 @router.post("/complete", operation_id="tasks_complete", summary="Self-report task complete", description="Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.")
 def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_current_user_or_api_key)):
     """Agent 动作收尾后显式自报完成（issue-45-task-complete-endpoint-design.md）。
@@ -622,7 +652,8 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id, repo_key, status, self_reported, agent_type, issue_id, "
-                  "skill, prompt, result_text, env_extra, runtime_id "
+                  "skill, prompt, result_text, env_extra, runtime_id, "
+                  "event_seq, started_at, created_at "
                   "FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
     if not row:
@@ -634,7 +665,9 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                   "agent_type": row[4] or "", "issue_id": row[5] or "",
                   "skill": row[6] or "", "prompt": row[7] or "",
                   "result_text": row[8] or "", "env_extra": row[9] or "",
-                  "runtime_id": row[10] or 0}
+                  "runtime_id": row[10] or 0,
+                  "event_seq": row[11] or 0,
+                  "started_at": row[12] or "", "created_at": row[13] or ""}
 
     if user.get("auth_type") == "session_token":
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:
@@ -668,6 +701,13 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         _gate_warnings.append(
             f"artifacts_missing(未拦截): {', '.join(_gate.get('missing'))}")
 
+    # 交接校验（handoff guard）：自报完成时判定「交接三出口」（a2a / pending_review /
+    # awaiting_input）。只做可见性——不改终态、不改 issue、不派发；缺交接时把三条出口
+    # 的命令与引导语随响应返回，agent 在同一个会话里就能补上（服务端硬拦会无效：
+    # 任务终态由引擎流结束定案，见 stream-end-finalize-single-signal-design.md）。
+    _handoff = _handoff_alert(_gate_task)
+    _handoff_kv = {"handoff": _handoff} if _handoff else {}
+
     # 结构化产出：始终组装为结构化 JSON——结构化字段缺失时用叙述 result_text 回填 conclusion/issue_summary，
     # 保证 event.json archive.seg.output 有结论/动作/产出（issue-219：仅传叙述文本会丢结构化归档，
     # 详情页「处理记录与答复结论」为空）。组装口径与外部结论上报共用 `_compose_structured_result`。
@@ -681,17 +721,17 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     _enriched = _svc.enrich_task_on_late_report(task_id, result_text)
     if _enriched in ("attached", "promoted"):
         return {"ok": True, "task_id": task_id, "status": "completed", "enriched": _enriched,
-                "artifacts_warnings": _gate_warnings}
+                "artifacts_warnings": _gate_warnings, **_handoff_kv}
     _cur = _svc.get_task(task_id) or {}
     _cur_status = _cur.get("status") or "queued"
     # Issue #4412（QA 第二轮）：自报终态清单收敛到 TASK_TERMINAL_STATUSES 单源
     # （含 blocked）——不再各留一份字面量副本导致迟报漏认。
     if _cur_status in _svc.TASK_TERMINAL_STATUSES:
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
-                "self_reported": True, "artifacts_warnings": _gate_warnings}
+                "self_reported": True, "artifacts_warnings": _gate_warnings, **_handoff_kv}
     return {"ok": True, "task_id": task_id, "status": _cur_status, "self_reported": True,
             "pending_finalize": _cur.get("stream_ended") != 1,
-            "artifacts_warnings": _gate_warnings}
+            "artifacts_warnings": _gate_warnings, **_handoff_kv}
 
 
 @router.get("/current", operation_id="tasks_current", summary="Get current task detail (Agent runtime)", description="Agent runtime introspection: returns the current execution instance (task + issue + events) for this session token. Session-only (tk_); API key/JWT -> 403.")

@@ -1,0 +1,216 @@
+"""自报完成端点 × 交接校验联动测试（模拟数据 + 副作用断言）。
+
+验的不是「接口能返回 200」，而是三件事：
+1. 缺交接时响应里带 `handoff` 引导块（命令 + 引导语）；
+2. **只读**——校验本身不改 issue.status / 不改任务终态 / 不新增交棒事件；
+3. 补上交接后同一个人再自报 → `handoff` 消失（提示可自愈），
+   以及末节点 / 等用户态不会被误提示。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
+
+from fastapi.testclient import TestClient
+
+from src.api import auth_token
+from src.api.db_setup import init_database
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
+
+init_database()
+
+from src.domains.runtime.event_store import append_event
+
+REPO = "gitcode:he/repo"
+TASK = "t_handoff_endpoint"
+ISSUE_NUM = 7001
+CLIENT = TestClient(app)
+
+NODES = [
+    {"id": "vod", "tag": "vod", "next": "issue", "handoff": "a2a"},
+    {"id": "coding", "tag": "coding", "next": "qa", "handoff": "a2a"},
+    {"id": "qa", "tag": "qa", "next": "done", "handoff": "complete"},
+]
+
+
+def _wipe():
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_tasks WHERE id=?", (TASK,))
+        c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (REPO, str(ISSUE_NUM)))
+        c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id='scene-handoff-e2e'")
+        c.execute("DELETE FROM events WHERE repo_key=? AND issue_id=?", (REPO, f"#{ISSUE_NUM}"))
+        db.commit()
+
+
+def setup_function(_fn):
+    """每个用例前清模拟数据（模块级钩子：避免 autouse fixture 被脱敏脚本误判）。"""
+    _wipe()
+
+
+def teardown_function(_fn):
+    _wipe()
+
+
+def _seed(scene_nodes=NODES, issue_status="processing", agent_type="coding"):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO devops_pipeline_scene (scene_id, name, nodes_json, is_active, repo_key) "
+            "VALUES ('scene-handoff-e2e', 'e2e', ?, 1, ?)",
+            (json.dumps(scene_nodes, ensure_ascii=False), REPO),
+        )
+        c.execute(
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, status, scene_id) "
+            "VALUES (0, 'u', ?, ?, 't', ?, 'scene-handoff-e2e')",
+            (REPO, str(ISSUE_NUM), issue_status),
+        )
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, agent_type, "
+            "prompt, status, issue_id, event_seq, started_at) "
+            "VALUES (?, 'sess', 1, ?, ?, 'p', 'running', ?, 0, '2026-11-30T00:00:00+00:00')",
+            (TASK, REPO, agent_type, f"#{ISSUE_NUM}"),
+        )
+        db.commit()
+
+
+def _token(agent_type="coding"):
+    return auth_token.issue_session_token(session_key=TASK, repo_key=REPO,
+                                          agent_type=agent_type)
+
+
+def _complete(token, payload=None):
+    return CLIENT.post("/api/tasks/complete",
+                       json={"result_text": "本次工作已完成", **(payload or {})},
+                       headers={"Authorization": f"Bearer {token}"})
+
+
+def _issue_row():
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT status, scene_id FROM issue WHERE repo_key=? AND issue_number=?",
+            (REPO, str(ISSUE_NUM))).fetchone()
+
+
+def _a2a_event_count():
+    with db_lock:
+        r = db.cursor().execute(
+            "SELECT COUNT(*) FROM events WHERE repo_key=? AND issue_id=? "
+            "AND event_type IN ('a2a_event','cross_scene_handoff')",
+            (REPO, f"#{ISSUE_NUM}")).fetchone()
+        return int(r[0] if r else 0)
+
+
+def test_missing_handoff_returns_guidance_and_stays_readonly():
+    _seed()
+    before = _issue_row()
+    r = _complete(_token())
+    assert r.status_code == 200
+    body = r.json()
+    assert body["handoff"]["status"] == "missing"
+    assert body["handoff"]["target_agent"] == "qa"
+    assert len(body["handoff"]["commands"]) == 3
+    assert "现在不要结束本次会话" in body["handoff"]["guidance"]
+    # 只读：issue 状态不变、没有替 agent 派发任何交棒事件
+    assert _issue_row() == before
+    assert _a2a_event_count() == 0
+
+
+def test_nudge_clears_after_a2a_is_done():
+    _seed()
+    assert "handoff" in _complete(_token()).json()
+    append_event(repo_key=REPO, event_type="a2a_event", agent_type="qa",
+                 payload={"issue_number": ISSUE_NUM}, status="queued")
+    body = _complete(_token()).json()
+    assert "handoff" not in body
+
+
+def test_terminal_node_is_not_nudged():
+    _seed(agent_type="qa")
+    body = _complete(_token("qa")).json()
+    assert "handoff" not in body
+
+
+def test_waiting_issue_is_not_nudged():
+    _seed(issue_status="awaiting_input")
+    body = _complete(_token()).json()
+    assert "handoff" not in body
+
+
+def test_pending_review_exit_is_not_nudged():
+    _seed(issue_status="pending_review")
+    body = _complete(_token()).json()
+    assert "handoff" not in body
+
+
+def test_existing_response_fields_are_preserved():
+    """回归：新增 handoff 键不得动既有响应契约（ok/status/self_reported/artifacts_warnings）。"""
+    _seed()
+    body = _complete(_token(), {"actions": ["a"], "conclusion": "c"}).json()
+    assert body["ok"] is True
+    assert body["task_id"] == TASK
+    assert body["self_reported"] is True
+    assert "artifacts_warnings" in body
+    assert "handoff" in body
+
+
+def test_task_status_and_result_untouched_by_guard():
+    """校验只读：任务行除 self_reported/result_text 的自报写入外不被改动。"""
+    _seed()
+    _complete(_token())
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT status, self_reported, result_text FROM agent_tasks WHERE id=?",
+            (TASK,)).fetchone()
+    assert row[1] == 1                       # 自报信号照常落
+    assert '"conclusion"' in (row[2] or "")  # 结构化结论照常落
+    assert row[0] in ("running", "completed")
+
+
+def test_agent_fixing_it_via_pending_review_clears_the_nudge():
+    """闭环：agent 按提示挂待审核后，同一任务再自报 → 不再提示（且状态不被守卫改动）。"""
+    _seed()
+    with db_lock:
+        card_id = db.cursor().execute(
+            "SELECT id FROM issue WHERE repo_key=? AND issue_number=?",
+            (REPO, str(ISSUE_NUM))).fetchone()[0]
+    r = CLIENT.post(f"/api/issues/{card_id}/pending-review",
+                    json={"review_points": "实现完成，请人确认下一步"},
+                    headers={"Authorization": f"Bearer {_token()}"})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "pending_review"
+    body = _complete(_token()).json()
+    assert "handoff" not in body
+    assert _issue_row()[0] == "pending_review"
+
+
+def test_guard_exception_does_not_break_complete(monkeypatch):
+    """守卫自身异常必须 fail-open：自报完成照常 200。"""
+    _seed()
+    from src.domains.runtime import handoff_guard
+    monkeypatch.setattr(handoff_guard, "_read_issue",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")))
+    r = _complete(_token())
+    assert r.status_code == 200
+    assert "handoff" not in r.json()
+
+def test_missing_verdict_is_counted_by_metric():
+    """A13 接线钉死：自报端点的判定结果真的落进指标（不是只打日志）。"""
+    from prometheus_client import CollectorRegistry
+
+    from src.kernel import handoff_metrics as hm
+
+    reg = CollectorRegistry()
+    assert hm.install(reg) is True
+    try:
+        _seed()
+        assert "handoff" in _complete(_token()).json()
+        assert reg.get_sample_value(
+            hm.CHECK_TOTAL_METRIC, {"result": "missing"}) == 1.0
+    finally:
+        hm._INSTALLS[:] = [i for i in hm._INSTALLS if i["registry"] is not reg]

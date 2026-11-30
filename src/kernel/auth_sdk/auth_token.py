@@ -65,7 +65,7 @@ def issue_session_token(*, session_key: str, repo_key: str, agent_type: str,
     try:
         # P2-7: 过期时间直接存整数（避免类型转换与 MySQL 索引问题）
         _tokens.session_token_insert(session_key, repo_key, agent_type, user_id,
-                                     _sha256(token), _now() + ttl)
+                                     _sha256(token), _now() + ttl, kind="session")
         return token
     except Exception as e:
         log.warning(f"Issue session token failed: {e}")
@@ -311,7 +311,7 @@ def issue_takeover_token(*, task_id: str, repo_key: str, agent_type: str,
     expires_at = _now() + int(ttl)
     try:
         _tokens.session_token_insert(key, repo_key or "", agent_type or "", str(user_id or 0),
-                                     _sha256(token), expires_at, kind="takeover")
+                                     _sha256(token), expires_at, kind="session")
         return {"token": token, "token_sha256": _sha256(token),
                 "session_key": key, "expires_at": expires_at}
     except Exception as e:
@@ -320,11 +320,11 @@ def issue_takeover_token(*, task_id: str, repo_key: str, agent_type: str,
 
 
 def verify_takeover_token(token: str) -> dict | None:
-    """校验接管 token：sha256 + kind='takeover' + 未过期。"""
+    """校验接管 token：sha256 + 未过期（kind 已统一为 session，前缀/命名空间区分）。"""
     if not token.startswith(TAKEOVER_TOKEN_PREFIX):
         return None
     try:
-        row = _tokens.session_token_by_sha(_sha256(token), kind="takeover")
+        row = _tokens.session_token_by_sha(_sha256(token))
         if not row or int(row[5] or 0) <= _now():
             return None
         return {
@@ -344,7 +344,7 @@ def revoke_takeover_token(task_id_or_key: str) -> bool:
     """立即吊销接管 token（finish / abort 用）：DELETE，不留宽限期。"""
     key = takeover_session_key(task_id_or_key)
     try:
-        return _tokens.session_token_delete_by_session(key, kind="takeover") > 0
+        return _tokens.session_token_delete_by_session(key) > 0
     except Exception as e:
         log.warning(f"Revoke takeover token failed (key={key}): {e}")
         return False
@@ -354,7 +354,7 @@ def renew_takeover_token(task_id_or_key: str, new_expires_at: int) -> bool:
     """续期（由调用方按 issued_at + 上限算好目标时间，见设计文档 §2.5）。"""
     key = takeover_session_key(task_id_or_key)
     try:
-        return _tokens.session_token_renew(key, "takeover", int(new_expires_at)) > 0
+        return _tokens.session_token_renew(key, "session", int(new_expires_at)) > 0
     except Exception as e:
         log.warning(f"Renew takeover token failed (key={key}): {e}")
         return False

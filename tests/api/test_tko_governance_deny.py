@@ -208,3 +208,33 @@ def test_takeover_without_user_token_fails_closed(monkeypatch):
         gra._repo_token("example-user", "demo", dict(_TAKEOVER_USER), "gitcode")
     assert ei.value.status_code == 424
     assert ei.value.detail["error_code"] == "TAKEOVER_USER_TOKEN_REQUIRED"
+
+
+def test_worker_git_prefers_user_token(monkeypatch):
+    """自主 tk_ 有任务所属用户时，优先用户 token，不先用 bot PAT。"""
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.user_token",
+        lambda username, user_id: "USER_TOKEN_TK",
+    )
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.bot_token",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("bot token must not be used")),
+    )
+    tok = gra._repo_token("example-user", "demo", dict(_SESSION_USER), "gitcode")
+    assert str(tok) == "USER_TOKEN_TK"
+
+
+def test_worker_user_task_without_user_token_fails_closed(monkeypatch):
+    """用户任务没有本人 token → 424，不允许 bot PAT 代写。"""
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.user_token",
+        lambda username, user_id: "",
+    )
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.bot_token",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("bot token must not be used")),
+    )
+    with pytest.raises(HTTPException) as ei:
+        gra._repo_token("example-user", "demo", dict(_SESSION_USER), "gitcode")
+    assert ei.value.status_code == 424
+    assert ei.value.detail["error_code"] == "SESSION_USER_TOKEN_REQUIRED"
