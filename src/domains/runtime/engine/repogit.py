@@ -1617,7 +1617,8 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     Issue #3923：``issue_num``/``agent_type`` 下传后，init/remote add/fetch/异常各失败
     路径直接把现场写到 (repo, issue, agent) 三元组键——并发任务各自持有自己的 git
     原文，互不覆盖；不传时回落仓级键（历史行为）。
-Issue #5056：``work_branch`` 下传后，裸仓 HEAD 用的基线与 ``ensure_issue_worktree``
+
+    Issue #5056：``work_branch`` 下传后，裸仓 HEAD 用的基线与 ``ensure_issue_worktree``
     的 ``_resolve_base_branch`` 共用同一解析入口（resolved/requested/reason），
     禁止此处再自行传未校验的 ``main``。
 
