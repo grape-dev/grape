@@ -617,6 +617,7 @@ def task_preflight(repo_key: str = Query(..., min_length=1),
         "error_code": f"{provider.upper()}_TOKEN_NOT_CONFIGURED",
         "message": f"当前用户未配置可用的 {provider} token；请先在设置中配置后再启动任务",
         "repo_key": rk,
+        "settings_endpoint": "/api/settings/credentials",
     })
 
 
