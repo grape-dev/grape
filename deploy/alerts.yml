@@ -157,6 +157,27 @@ groups:
           summary: "Task queue backlog"
           description: "{{ $value }} tasks queued for more than 10 minutes."
 
+      # Issue #4449：云沙箱建箱失败 5 分钟内同 reason+provider ≥2 次（与应用内
+      # seed 规则 sandbox_setup_failed 同阈值/同窗口）。容量类失败会被退避重试吸收，
+      # 持续命中说明平台容量不足或模板/凭据配置错误。指标未开启（METRICS_ADDR 未配）
+      # 时规则不触发。
+      - alert: GrapeSandboxSetupFailed
+        expr: sum by (reason, provider) (increase(grape_sandbox_setup_failed_total[5m])) >= 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cloud sandbox setup failures repeated (reason={{ $labels.reason }}, provider={{ $labels.provider }})"
+          description: "{{ $value }} cloud sandbox setup failures within 5 minutes for reason {{ $labels.reason }} / provider {{ $labels.provider }} — capacity-type failures are retried with backoff; sustained failures indicate CubeMaster capacity shortage or template/credential misconfiguration."
+
+      # Issue #4449：建箱容量退避重试预算耗尽（终态判死）即告警——需扩容配额或排查泄漏沙箱。
+      - alert: GrapeSandboxSetupRetryExhausted
+        expr: increase(grape_sandbox_setup_retry_exhausted_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cloud sandbox setup retry budget exhausted"
+          description: "At least one task exhausted its capacity-retry budget and was failed — raise the CubeMaster quota or investigate leaked sandboxes."
+
       # Issue #3963：同仓 repo-dispatch 租约争用（task enqueue busy）连续发生
       # 语义：入队侧等待预算（≈租约 TTL）耗尽仍未抢到租约 → execution 记
       # error_code=REPO_DISPATCH_BUSY 并 requeue 下一 tick（不判 failed、定时任务不丢）。
@@ -756,6 +777,28 @@ groups:
   # 混在一起」的不可判读状态。指标来自 deploy/alloy-config.alloy：
   #   nginx_scanner_blocks_total              ← scanner.log（444，探测强度）
   #   nginx_gateway_status_total{status=...}  ← access.log（429 / 404，业务侧）
+
+      # Issue #4742：chat 任务排队未认领（stale-queued 收敛段的计数）。
+      # 两个 outcome 分开表达，口径不同、处置不同：
+      #   stale_failed：超阈值且目标引擎不可认领 → 已被 [chat_unclaimed] 判死（用户侧表现"发了没回复"）
+      #   stale_wait  ：超阈值但目标引擎可认领 → 多因 worker 满槽/消费慢，属容量信号而非故障
+      # 指标按任务去重（record_unclaimed_once）：值 = 该窗口内"下不来的任务数"，不是扫描次数。
+      - alert: GrapeChatQueueUnclaimedFailed
+        expr: increase(grape_chat_queue_unclaimed_total{outcome="stale_failed"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Chat tasks stuck queued and failed as unclaimed"
+          description: "{{ $value }} chat task(s) exceeded the stale-queued threshold while their target runtime was unclaimable, and were failed with errors prefixed [chat_unclaimed]. Check the runtime's status/healthy/probe, backend circuit breaker (backend_health.claim_allowed) and credential status on the Agent Runtimes page. See Issue #4742."
+
+      - alert: GrapeChatQueueStaleWait
+        expr: increase(grape_chat_queue_unclaimed_total{outcome="stale_wait"}[30m]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "Chat tasks waiting in queue (runtime claimable, nobody claimed)"
+          description: "{{ $value }} chat task(s) stayed queued past the threshold while their target runtime was still claimable. Usually worker slots are full or the worker consumes slowly; check worker concurrency / claim latency before treating it as an outage. See Issue #4742."
+
   - name: grape-gateway
     rules:
       # 探测强度：扫描特征路径 5 分钟内被 444 直拦超过 200 次。

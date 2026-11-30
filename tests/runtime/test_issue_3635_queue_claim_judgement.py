@@ -166,7 +166,11 @@ def test_claim_and_judgement_share_one_session_source():
     holder_src = inspect.getsource(svc._session_serial_holder)
     assert "_session_serial_conds" in holder_src, "判死前核查必须复用同一条件"
     claim_src = inspect.getsource(svc.claim_by_tag)
-    assert "_session_serial_guard_sql" in claim_src, "claim_by_tag 必须走公共 helper"
+    # 2026-11-30：候选 SQL 收敛到 _claim_candidate_sql（锁外枚举与锁内 bound 校验共用），
+    # 串行槽条件仍必须来自公共 helper，故按调用链校验。
+    cand_src = inspect.getsource(svc._claim_candidate_sql)
+    assert "_session_serial_guard_sql" in cand_src, "候选 SQL 必须走公共 helper"
+    assert "_claim_candidate_sql" in claim_src, "claim_by_tag 必须经 _claim_candidate_sql 构建候选 SQL"
     assert "NOT EXISTS (SELECT 1 FROM agent_tasks a2" not in claim_src, (
         "claim_by_tag 不得再保留手工复制的 NOT EXISTS 串行槽 SQL")
 

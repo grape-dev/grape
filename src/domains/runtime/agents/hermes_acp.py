@@ -609,7 +609,28 @@ class HermesACPBackend:
                         return
                     new_session_id = _extract_session_id(result) or ""
                 else:
-                    new_session_id = _extract_session_id(result) or session_id
+                    # Hermes ACP does NOT report an error for an unknown session: the server
+                    # silently creates a fresh session but returns a result WITHOUT a
+                    # sessionId (only models/modes). A successful resume echoes the same id
+                    # in _meta.hermes.sessionProvenance.acpSessionId.
+                    # Keeping the stale id here means session/prompt hits "session not
+                    # found" and the server answers stopReason=refusal with no text, which
+                    # surfaces to users as an empty assistant turn.
+                    # So: when resume returns no session id, always fall back to session/new
+                    # and never prompt with the stale id.
+                    new_session_id = _extract_session_id(result)
+                    if not new_session_id:
+                        log.warning(
+                            f"{label}hermes ACP resume {session_id[:12]}... returned no session id "
+                            f"(session missing/expired), creating new")
+                        result, err = client.request("session/new", {
+                            "cwd": cwd_arg, "mcpServers": [],
+                        }, timeout=100)
+                        if err:
+                            error_events.append(_format_session_error("session/new", err))
+                            yield ("done", _done_result(-1, "", session_id, error_events, _stderr_text()))
+                            return
+                        new_session_id = _extract_session_id(result) or ""
             else:
                 result, err = client.request("session/new", {
                     "cwd": cwd_arg, "mcpServers": [],
@@ -808,6 +829,15 @@ class HermesACPBackend:
             elif stop_reason == "timeout":
                 exit_code = -1
             elif stop_reason == "error":
+                exit_code = -1
+            elif stop_reason == "refusal":
+                # refusal with no text: the session does not exist / the engine refused the
+                # request. Previously it fell through to the final else and was reported as
+                # exit 0 "success with empty output", so the UI showed only an empty
+                # assistant turn and there was nothing to diagnose afterwards.
+                error_events.append(
+                    f"ACP refused the request (stopReason=refusal, session={new_session_id[:12]}...): "
+                    "the session does not exist or the engine rejected it; no output produced")
                 exit_code = -1
             elif error_events:
                 exit_code = proc.returncode if proc.returncode is not None else -1
@@ -1038,12 +1068,14 @@ def _extract_prompt_usage(result) -> dict | None:
         }
     except Exception:
         # 归一化器不可用时退化为常见 snake/camel 键的手工解析
+        # （camelCase 别名与 _TOKEN_FIELDS 同族：hermes v0.19.0 PromptResponse，
+        #  探针箱实测 2026-11-27）
         for canon, aliases in (
-            ("input", ("input_tokens", "input", "prompt_tokens")),
-            ("output", ("output_tokens", "output", "completion_tokens")),
-            ("cache_read", ("cache_read_tokens", "cache_read")),
-            ("cache_write", ("cache_write_tokens", "cache_write")),
-            ("reasoning", ("reasoning_tokens", "reasoning")),
+            ("input", ("input_tokens", "input", "prompt_tokens", "inputTokens")),
+            ("output", ("output_tokens", "output", "completion_tokens", "outputTokens")),
+            ("cache_read", ("cache_read_tokens", "cache_read", "cachedReadTokens")),
+            ("cache_write", ("cache_write_tokens", "cache_write", "cachedWriteTokens")),
+            ("reasoning", ("reasoning_tokens", "reasoning", "thoughtTokens")),
         ):
             for a in aliases:
                 v = usage.get(a)
@@ -1051,6 +1083,11 @@ def _extract_prompt_usage(result) -> dict | None:
                     tok[canon] = int(v)
                     break
     if not any(tok.values()):
+        # usage dict 存在却提取全零 = 键名漂移信号（数据在、解析没跟上）。
+        # 云沙箱 hermes 路径 state.db 设计上不导出（WAL），直报是唯一通道，
+        # 这里静默返回 None 会让该引擎用量静默 0 落账（PR !2367 E2E 发现）。
+        log.warning(f"hermes ACP prompt usage present but extracted all-zero "
+                    f"(keys={sorted(str(k) for k in usage.keys())[:8]}) — key drift?")
         return None
     model = str(usage.get("model") or result.get("model") or "")
     provider = str(usage.get("provider") or result.get("provider") or "")
@@ -2026,11 +2063,16 @@ def _run_acp_session(
                     "cwd": cwd_arg, "mcpServers": [],
                 }, timeout=100)
             else:
-                # resume 可能返回 warning 但不是 error——检查 session ID 是否有效
+                # On a successful resume Hermes echoes the SAME id through
+                # _meta.hermes.sessionProvenance.acpSessionId (it is not a "new" id); only
+                # an unknown session produces a result with no id at all.
+                # Therefore the only signal of a dead session is an EMPTY id. Treating the
+                # echoed id as invalid would rebuild the session on every resume and drop
+                # the conversation context.
                 _check_sid = _extract_session_id(result)
-                if not _check_sid or _check_sid == session_id:
-                    # resume 没有返回新 session ID（可能 session 已失效），走 session/new
-                    log.warning(f"{label}hermes ACP resume returned no new session ID, creating new")
+                if not _check_sid:
+                    log.warning(f"{label}hermes ACP resume returned no session ID "
+                                f"(session missing/expired), creating new")
                     result, err = client.request("session/new", {
                         "cwd": cwd_arg, "mcpServers": [],
                     }, timeout=100)
@@ -2186,6 +2228,15 @@ def _run_acp_session(
 
         stop_reason = prompt_result.get("stopReason", "")
         log.info(f"{label}hermes ACP done: stopReason={stop_reason}")
+
+        # issue #727 / PR !2367 E2E：PromptResponse result.usage 直报——云沙箱路径
+        # （_run_acp_session）此前漏移植此段（只加在了类方法 stream_execute），且云侧
+        # state.db 设计上不导出（WAL）→ 直报是唯一通道 → 0 落账。与类方法版同口径：
+        # snake/camel 别名在 _extract_prompt_usage 内统一（camel 为 2026-11-27 补）。
+        _usage_rec = _extract_prompt_usage(prompt_result.get("result"))
+        if _usage_rec is not None:
+            log.info(f"{label}hermes ACP prompt usage: {json.dumps(_usage_rec, ensure_ascii=False)}")
+            yield ("usage", _usage_rec)
 
         yield ("step_finish", f"Step 1 done (stopReason={stop_reason})")
 

@@ -19,39 +19,40 @@ APP = Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend"
 # 页面 → {模块: 冻结版本}（2026-11-13 缓存版本回填/统一后快照）
 FROZEN = {
     'index.html': {
-        'account-view.js': '71',
+        'account-view.js': '72',
         'agent-view.js': '54',
-        'all-views.css': '107',
-        'api.js': '39',
-        'app.css': '11',
-        'app.js': '313',
+        'all-views.css': '120',
+        'api.js': '46',
+        'app.css': '12',
+        'app.js': '343',
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '80',
+        'autopilot-view.js': '81',
         'browser-check.js': '1',
         'chat-view.js': '65',
-        'dashboard-view.js': '108',
+        'dashboard-view.js': '113',
+        'repo-search.js': '1',
         'deeplink.js': '1',
         'event-view.js': '73',
         'faro.js': '9',
         'feedback-dialog.js': '50',
         'host-status.js': '1',
-        'im-channel.js': '57',
-        'issues-view.js': '86',
+        'im-channel.js': '58',
+        'issues-view.js': '88',
         'knowledge-view.js': '49',
         'login-view.js': '2',
-        'my-feedback-detail.js': '50',
-        'my-feedback.js': '50',
+        'my-feedback-detail.js': '52',
+        'my-feedback.js': '52',
         'oauth-buttons.js': '2',
-        'observability-view.js': '62',
+        'observability-view.js': '65',
         'onboarding-view.js': '14',
         'organizations.js': '91',
-        'pipeline.js': '59',
+        'pipeline.js': '60',
         'platform-icons.js': '2',
         'plugins.js': '58',
         'pwd-blocklist.js': '3',
-        'repos-view.js': '73',
-        'runtimes-view.js': '99',
+        'repos-view.js': '77',
+        'runtimes-view.js': '102',
         'sandbox-view.js': '17',
         'scene-market.js': '63',
         'skills-view.js': '67',
@@ -59,13 +60,13 @@ FROZEN = {
         'worker-name.js': '2',
     },
     'admin.html': {
-        'admin-view.css': '3',
-        'admin-view.js': '58',
+        'admin-view.css': '4',
+        'admin-view.js': '63',
         'pwd-blocklist.js': '3',
         'tokens.css': '2',
     },
     'register.html': {
-        'api.js': '39',
+        'api.js': '46',
         'app.css': '11',
         'auth.css': '1',
         'auth.js': '8',
@@ -73,7 +74,7 @@ FROZEN = {
         'register-view.js': '1',
     },
     'forgot.html': {
-        'api.js': '39',
+        'api.js': '46',
         'app.css': '11',
         'auth.css': '1',
         'auth.js': '8',
@@ -166,7 +167,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('107', '1bbba499ff0a6129')
+ALL_VIEWS = ('120', '22ede45aa9961043')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

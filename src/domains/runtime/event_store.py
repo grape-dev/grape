@@ -12,6 +12,7 @@ from src.kernel.time_utils import normalize_event_time
 from src.kernel.event_payload_view import payload_view_from_json
 from src.kernel.a2a_context import a2a_event_context_key
 from src.kernel.context_digest import build_digest, render_compact
+from src.kernel.task_states import TERMINAL_TASK_STATUSES
 from src.domains.runtime.agents.failure_info import (
     finalize_failure_info,
     failure_info_json,
@@ -235,6 +236,13 @@ def append_event(repo_key: str, event_type: str, title: str = "",
         if not issue_id:
             issue_id = _extract_issue_id_from_link(result) or _extract_issue_id_from_link(summary) \
                 or _extract_issue_id_from_link(title)
+    # Issue #5108：A2A 事件记录 context 生成时点，供事件详情回显双 sha 的「生成时点」
+    # 溯源（派发时 context 可能已被对齐重写，原始生成时点必须以落库时点为准）。
+    if (event_type == "a2a_event" and isinstance(payload, dict)
+            and str(payload.get("context") or "").strip()
+            and not str(payload.get("context_generated_at") or "").strip()):
+        from datetime import datetime, timezone as _tz_5108
+        payload["context_generated_at"] = datetime.now(_tz_5108.utc).isoformat()
     _seq = 0
     # Issue #1497：终态 INSERT 同事务写 completed_at（已有非空值由调用方显式传入保留）
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
@@ -996,9 +1004,15 @@ def record_a2a_resolution_failure(repo_key: str, *, error: dict, repository: str
 # ====== Issue #2508：终态 a2a 事件投递去重 ======
 def _non_replayable_task_statuses() -> tuple:
     """不可重放的任务终态：以 ``service.TASK_TERMINAL_STATUSES`` 为单源，
-    显式排除 failed/timeout_failed（保持既有失败重试语义）。"""
+    显式排除 failed/timeout_failed/blocked（保持既有失败重试语义）。
+
+    Issue #4412（QA 复评 Required）：blocked 与 failed/timeout_failed 同属
+    「需人工修复后重试」的失败终态，不能列为不可重放终态——否则 A2A 投递侧
+    会把 blocked 任务的重投静默 skipped，阻断 Spec「可一键重试」。
+    """
     from src.domains.runtime.engine.service import TASK_TERMINAL_STATUSES
-    return tuple(s for s in TASK_TERMINAL_STATUSES if s not in ("failed", "timeout_failed"))
+    return tuple(s for s in TASK_TERMINAL_STATUSES
+                 if s not in ("failed", "timeout_failed", "blocked"))
 
 
 # Issue #2508 review: named bounds for the content fingerprint, each with a
@@ -1063,7 +1077,8 @@ def find_terminal_event_replay(repo_key: str, event_seq: int = 0,
 
     failed/timeout 的重试语义约束：本函数仅把 completed/cancelled 视为「不可
     重放终态」（任务口径由 ``service.TASK_TERMINAL_STATUSES`` 显式排除
-    failed/timeout_failed）；failed/timeout 返回空 dict，保持现有失败重试链路不变。
+    failed/timeout_failed/blocked）；failed/timeout/blocked 返回空 dict，保持
+    失败/阻塞任务修复后的重试链路不变（Issue #4412）。
     ``fingerprint`` 默认仅用于审计明细，不作为唯一命中键（它是 repo+issue+agent 维度
     的请求指纹，跨轮次稳定，单靠它会误杀合法的下一轮交办）。
 
@@ -2012,7 +2027,21 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         # 放在终态保护之后：被 skip 的覆盖写入不产生兜底。
                         if _is_terminal and not (result or "").strip():
                             _ec = exit_code if exit_code is not None else "?"
-                            result = f"{status} (exit_code={_ec})"
+                            # Issue #4448：负数 exit_code（信号终止）的兜底摘要保持
+                            # #1503 骨架为前缀，追加 kill 来源 / cause（无登记 → 沙箱驱逐
+                            # 兜底口径）与执行 agent 语境；非负 exit 保持原骨架不变
+                            # （#1503 既有断言回归保护；终态 ⇔ result 非空不变量不受影响）。
+                            if isinstance(exit_code, int) and exit_code < 0:
+                                from src.domains.runtime.agents.failure_info import (
+                                    signal_name_for_exit, infer_term_cause)
+                                _sig = signal_name_for_exit(exit_code) or "SIGKILL"
+                                _cause = infer_term_cause(exit_code, "")
+                                _agent_hint = str(row[1] or "") if row else ""
+                                result = (f"{status} (exit_code={_ec}, "
+                                          f"killed_by={_sig} (cause={_cause}) "
+                                          f"agent={_agent_hint})")
+                            else:
+                                result = f"{status} (exit_code={_ec})"
                             log.info(f"Event {seq}: terminal write with empty result, "
                                      f"backfilled default summary (#1503)")
                         cols = _events_columns(c)
@@ -2161,6 +2190,151 @@ def get_event_count(repo_key: str, status: str = "") -> int:
             return c.fetchone()[0]
         except Exception:
             return 0
+
+
+# ====== Issue #5034：A2A 派发前「最新 QA verdict 与 PR head 对齐」读路径 ======
+# 台账 = events 表（a2a_event payload），不新增表/迁移：
+#   - latest QA verdict：同 (repo_key, pr_number) 下 agent_type='qa' 的最近一条事件，
+#     按 seq 取最新（seq 单调递增，等价评论时间/流水线顺序）；payload.pr_number 兼容
+#     字符串与数字两种历史写法。
+#   - coding 幂等键 (repo, pr, head_sha, verdict)：命中判据 = 已落库 coding a2a 事件
+#     payload 的 `_qa_verdict_seq`（最新 verdict 的事件 seq 唯一标识本轮结论）。
+# B2 数值五源（MR !2638 平台第2轮复审）：<undecided: 需要 events 表行数与
+# (repo_key, pr_number) 事件查询 p95 实测定界；500 为有界扫描 policy bound，
+# 防 db_lock 内长扫。env 可覆盖以便测量后调参>。
+import os as _os_mod
+_QA_VERDICT_SCAN_LIMIT = int(
+    (_os_mod.environ.get("GRAPE_QA_VERDICT_SCAN_LIMIT") or "500").strip() or 500)
+_QA_VERDICT_CODING_OK_STATUS = ("pending", "queued", "dispatched", "running",
+                                "completed", "takeover")
+
+
+def _payload_pr_number(payload: dict) -> str:
+    """事件 payload 的 PR 号：顶层优先，兼容 PR webhook 的嵌套对象（Issue #5034 R2）。"""
+    if not isinstance(payload, dict):
+        return ""
+    direct = str(payload.get("pr_number") or "").strip().lstrip("#")
+    if direct:
+        return direct
+    for _key in ("pull_request", "merge_request"):
+        pr_obj = payload.get(_key)
+        if isinstance(pr_obj, dict):
+            for _f in ("number", "iid"):
+                _v = str(pr_obj.get(_f) or "").strip().lstrip("#")
+                if _v:
+                    return _v
+    obj_attrs = payload.get("object_attributes")
+    if isinstance(obj_attrs, dict):
+        for _f in ("iid", "number"):
+            _v = str(obj_attrs.get(_f) or "").strip().lstrip("#")
+            if _v:
+                return _v
+    return ""
+
+
+def _load_event_payload(raw) -> dict:
+    try:
+        parsed = json.loads(raw or "{}")
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def find_latest_qa_event_by_pr(repo_key: str, pr_number,
+                               limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
+    """同 (repo, PR) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
+
+    返回 ``{seq, status, result, summary, payload, structured, created_at, completed_at}``。
+    只取 qa 的 a2a_event：QA verdict 由 qa Agent 任务产出；PR 侧原始 review webhook
+    （pull_request_review/note_hook_pr）不是 QA 结论，不纳入判定。
+    """
+    _pr = str(pr_number or "").strip().lstrip("#")
+    if not (repo_key and _pr):
+        return {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            _has_structured = _events_column_exists(c, "structured_output")
+            _sel_struct = "structured_output" if _has_structured else "NULL AS structured_output"
+            c.execute(
+                "SELECT seq, status, result, summary, payload, created_at, completed_at, "
+                f"{_sel_struct} FROM events WHERE repo_key=? AND agent_type='qa' "
+                "AND event_type='a2a_event' ORDER BY seq DESC LIMIT ?",
+                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
+        # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
+        # fetching buffered rows outside the lock removes the A7 bulk-scan shape).
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"find_latest_qa_event_by_pr failed ({repo_key}/#{_pr}): {e}")
+        return {}
+    for row in rows:
+        payload = _load_event_payload(row[4])
+        if _payload_pr_number(payload) != _pr:
+            continue
+        structured = None
+        if len(row) > 7 and row[7]:
+            try:
+                parsed = json.loads(row[7])
+                structured = parsed if isinstance(parsed, dict) else None
+            except Exception:
+                structured = None
+        return {"seq": int(row[0] or 0), "status": str(row[1] or ""),
+                "result": row[2] or "", "summary": row[3] or "",
+                "payload": payload, "structured": structured,
+                "created_at": row[5] or "", "completed_at": row[6] or ""}
+    return {}
+
+
+def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: int,
+                                        head_sha: str = "",
+                                        limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
+    """幂等键 (repo, pr, head_sha, verdict) 是否已有 coding 派发事件。
+
+    以 ``payload._qa_verdict_seq`` 精确对齐本轮 verdict（seq 唯一），head sha 仅作
+    辅助校验（前缀对齐，兼容 7 位短 sha）。failed/cancelled/timeout 视为可重试，
+    不计入命中（与 #1770 失败重试口径一致）。
+    """
+    _pr = str(pr_number or "").strip().lstrip("#")
+    try:
+        _vseq = int(verdict_seq or 0)
+    except (TypeError, ValueError):
+        _vseq = 0
+    if not (repo_key and _pr and _vseq):
+        return {}
+    _head = str(head_sha or "").strip().lower()
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, status, created_at, payload FROM events WHERE repo_key=? "
+                "AND agent_type='coding' AND event_type='a2a_event' "
+                "ORDER BY seq DESC LIMIT ?",
+                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
+        # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
+        # fetching buffered rows outside the lock removes the A7 bulk-scan shape).
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"find_coding_dispatch_for_qa_verdict failed ({repo_key}/#{_pr}): {e}")
+        return {}
+    for row in rows:
+        status = str(row[1] or "").strip()
+        if status not in _QA_VERDICT_CODING_OK_STATUS:
+            continue
+        payload = _load_event_payload(row[3])
+        if _payload_pr_number(payload) != _pr:
+            continue
+        try:
+            _row_vseq = int(payload.get("_qa_verdict_seq") or 0)
+        except (TypeError, ValueError):
+            _row_vseq = 0
+        if _row_vseq != _vseq:
+            continue
+        _row_head = str(payload.get("_qa_verdict_head_sha") or "").strip().lower()
+        if _head and _row_head and not (_head.startswith(_row_head) or _row_head.startswith(_head)):
+            continue
+        return {"seq": int(row[0] or 0), "status": status,
+                "created_at": row[2] or ""}
+    return {}
 
 
 def _entity_type_where(entity_type: str, params: list) -> str:
@@ -2380,7 +2554,9 @@ def _get_org_issue_summary(repo_key: str, max_issues: int = 10, exclude_issue: s
 
 _TASK_DIGEST_COLS = ("id, agent_type, status, skill, result_text, errors, "
                      "created_at, completed_at")
-_TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled", "timeout_failed")
+# Issue #4412（QA 第三轮）：任务终态词汇单源 = kernel.task_states（含 blocked），
+# 此处不再保留本地字面量副本。
+_TERMINAL_TASK_STATUSES = TERMINAL_TASK_STATUSES
 
 # 任务记忆选择：不能只按「最新」取——PR 打开/标签回声/无变更复核等后续任务
 # 会把真正的实现卡片挤掉。这里按信息量打分，优先保留实现/修复/带产物的任务。

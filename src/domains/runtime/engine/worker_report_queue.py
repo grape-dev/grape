@@ -160,19 +160,29 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
         run_token = entry.get("run_token") or ""
         # Issue #1011：重放同样走 v2-first（entry 带 engine_uid 时按 uid 校验归属）
         _euid = str(entry.get("engine_uid") or "").strip().lower()
+        # [发现5 2026-11-27] 私有 sink 区分 None 语义：404/410=任务终态（丢弃条目），
+        # 0=网络重试耗尽（保留下轮重放）。此前 None 一律保留——任务行被级联删后
+        # fail 永远 404，条目每 10s 无限重放（live 实证 4 分钟+不自愈，TTL 24h）。
+        _sink: dict = {}
         try:
             if entry.get("status") == "failed":
                 resp = await client.fail(task_id, entry.get("result_text") or "", entry.get("exit_code") or -1,
-                                         run_token=run_token, engine_uid=_euid)
+                                         run_token=run_token, engine_uid=_euid, error_sink=_sink)
             else:
                 resp = await client.complete(task_id, entry.get("result_text") or "", entry.get("exit_code") or 0,
                                              session_id=entry.get("session_id") or "",
                                              work_dir=entry.get("work_dir") or "",
                                              engine=entry.get("engine") or "",
-                                             run_token=run_token, engine_uid=_euid)
+                                             run_token=run_token, engine_uid=_euid, error_sink=_sink)
             if resp is not None:
                 queue.remove(task_id)
                 log.info(f"worker_report_queue: replayed {task_id} ({entry.get('status')})")
+            elif _sink.get("status") in (404, 410):
+                # 404=任务行已删（runtime gone）/ 410=服务端已标终态：报告无处可落，
+                # 与 _replay_messages 的终态出队同口径，丢弃防无限重放
+                queue.remove(task_id)
+                log.info(f"worker_report_queue: dropped {task_id} "
+                         f"(task gone server-side, status={_sink.get('status')})")
         except Exception as e:
             log.warning(f"worker_report_queue: replay {task_id} failed: {e}")
 

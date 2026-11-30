@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -613,9 +614,15 @@ def sync_installation(scope: str, *, owner_user_id: str = "", repo_key: str = ""
             secret = app_secret or str(existing.get("app_secret", ""))
             if not secret:
                 return False
-            installation_config: dict = {"app_id": app_id, "app_secret": secret}
+            # 合并而不是重建：渠道专属键（微信 baseurl / ilink_user_id / bound_at /
+            # cursor、telegram_offset、slack app_token…）只在本轮显式传入时覆盖，
+            # 其余保留库里现值。原实现整体重建 {app_id, app_secret}，UI 每保存一次
+            # 就把扫码拿到的真令牌/接入地址抹成占位符 → 首次 getupdates 必 ret=-14。
+            installation_config: dict = dict(existing) if isinstance(existing, dict) else {}
+            installation_config["app_id"] = app_id
+            installation_config["app_secret"] = secret
             for cfg_key, value in (extra_config or {}).items():
-                if value and cfg_key not in installation_config:
+                if value:
                     installation_config[cfg_key] = value
             _load_migration_module().upsert_installation(
                 conn, channel_type, scope, str(owner_user_id or ""), repo_key or "",
@@ -661,6 +668,68 @@ def revoke_installation(scope: str, *, owner_user_id: str = "", repo_key: str = 
         log.warning("grape_t_channel_installation revoke failed (scope=%s app=%s): %s",
                     scope, _safe_app_ref(app_id, channel_type), e)
         return False
+
+
+def supersede_prior_wechat_installs(owner_user_id: str, keep_app_id: str,
+                                    ilink_user_id: str = "") -> int:
+    """扫码换了新机器人：退役同一人名下「必然失效」的旧微信安装，并把身份绑定迁到新安装。
+
+    只退役两类旧行：①同一 `ilink_user_id`（同微信号，新扫码已把旧会话顶掉，旧机器人
+    必然 ret=-14）；②占位符配置（bot_token==app_id 且无 baseurl，从来没连通过）。
+    其它渠道、其它微信号的安装一律不动 —— 一个人可以合法地挂多个不同微信号的机器人。
+
+    身份绑定表主键是 (installation_id, platform_user_id)，不迁移就等于每换一次机器人
+    都逼用户重新绑一次；这里先把旧安装上的绑定复制到新安装，再退役旧行。
+    返回退役条数；失败只告警，不影响扫码主流程。
+    """
+    owner = str(owner_user_id or "")
+    keep_app = str(keep_app_id or "")
+    if not owner or not keep_app:
+        return 0
+    try:
+        keep_id = _mgmt_public.installation_id_by_user_app_any(keep_app, owner)
+        if not keep_id:
+            return 0
+        rows = _mgmt_public.installation_user_active_rows_any(owner)
+    except _DB_ERRORS as e:
+        log.warning("im supersede: list installations failed owner=%s: %r", owner, e)
+        return 0
+    retired = 0
+    for rid, ctype, cfg_raw in rows:
+        try:
+            rid = str(rid)
+            if str(ctype or "").lower() != "wechat" or rid == str(keep_id):
+                continue
+            if isinstance(cfg_raw, str):
+                cfg = json.loads(cfg_raw or "{}")
+            else:
+                cfg = dict(cfg_raw or {})
+        except Exception as _e:      # noqa: BLE001 - 脏 config 跳过，不阻断其它行
+            log.warning("im supersede: skip unparsable config rid=%s: %r", rid, _e)
+            continue
+        app = str(cfg.get("app_id") or "")
+        if app == keep_app:
+            continue
+        same_account = bool(ilink_user_id) and str(cfg.get("ilink_user_id") or "") == str(ilink_user_id)
+        placeholder = (not cfg.get("baseurl")) and str(cfg.get("bot_token") or "") == app
+        if not (same_account or placeholder):
+            continue
+        try:
+            for pid, stable, uid in _mgmt_public.sender_identities_by_installation(rid):
+                if uid:
+                    _mgmt_public.sender_identity_bind(
+                        str(keep_id), str(pid), str(stable or ""), str(uid))
+        except _DB_ERRORS as e:
+            log.warning("im supersede: migrate identity failed inst=%s: %r", rid, e)
+        try:
+            _mgmt_public.installation_set_status_any("revoked", rid)
+            retired += 1
+        except _DB_ERRORS as e:
+            log.warning("im supersede: revoke failed inst=%s: %r", rid, e)
+    if retired:
+        log.info("im supersede: wechat owner=%s keep=%s retired=%d",
+                 owner, _safe_app_ref(keep_app, "wechat"), retired)
+    return retired
 
 
 # ---------------------------------------------------------------- sqlite 仓储（同步、每操作新连接）
@@ -804,15 +873,40 @@ _BIND_WORDS = ("/绑定", "/bind me", "/bindme", "绑定我", "绑定账号")
 # 观感就是"帮助按钮没生效"。帮助词必须先于绑定词判断。
 _HELP_WORDS = ("/help", "/帮助", "/?", "help", "帮助")
 
-_UNBOUND_HELP_TEXT = (
-    "❓ 帮助\n"
-    "你的飞书账号还没绑定 grape 账号，所以现在只认绑定指令。\n"
-    "· 点卡片上的「绑定我」按钮，或回复 /绑定 —— 绑定到本机器人所属的账号\n"
-    "· 会先回一张确认卡，点「确认绑定」才真正写入绑定关系\n"
-    "· 绑定成功后会回一条确认，再发一条消息就能开始用\n"
-    "· 绑定之后回复 /help 可以看全部命令\n"
-    "· 群里打字回复要先 @我，点按钮不需要\n"
-)
+# 渠道显示名：回复文案与卡片正文按渠道取词，不要把「飞书」写死——
+# 微信/企微/Slack 用户会看到自己渠道的名字，只有飞书有 raw 互动卡通道。
+_CHANNEL_LABELS = {
+    "feishu": "飞书", "lark": "飞书", "dingtalk": "钉钉", "wecom": "企业微信",
+    "wechat": "微信", "slack": "Slack", "telegram": "Telegram",
+}
+_CARD_CHANNELS = ("feishu",)
+
+
+def _channel_label(channel_type: str = "") -> str:
+    return _CHANNEL_LABELS.get(str(channel_type or "").strip().lower(), "IM")
+
+
+def _unbound_help_text(channel_type: str = "feishu") -> str:
+    """未绑定帮助文本：渠道无关；只有支持互动卡的渠道才引导点卡片按钮。"""
+    label = _channel_label(channel_type)
+    card = str(channel_type or "").strip().lower() in _CARD_CHANNELS
+    lines = [
+        "❓ 帮助",
+        f"你的{label}账号还没绑定 grape 账号，所以现在只认绑定指令。",
+        "· 点卡片上的「绑定我」按钮，或回复 /绑定 —— 绑定到本机器人所属的账号"
+        if card else "· 回复 /绑定 —— 绑定到本机器人所属的账号",
+        "· 会先回一张确认卡，点「确认绑定」才真正写入绑定关系"
+        if card else "· 会先回一条确认提示，回复「确认绑定」才真正写入绑定关系",
+        "· 绑定成功后会回一条确认，再发一条消息就能开始用",
+        "· 绑定之后回复 /help 可以看全部命令",
+        "· 群里打字回复要先 @我，点按钮不需要" if card
+        else "· 群里打字回复要先 @我",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# 旧名保留给飞书默认文案（兼容外部引用）；新代码一律走 _unbound_help_text(channel)。
+_UNBOUND_HELP_TEXT = _unbound_help_text("feishu")
 
 # 两段式绑定的第二步/放弃词：点确认卡上的按钮时，飞书回传的 value 就是 {"cmd": "/确认绑定"}。
 _BIND_CONFIRM_WORDS = ("/确认绑定", "确认绑定", "/confirm bind")
@@ -859,9 +953,9 @@ def _binding_guide_card(group: bool = False) -> dict:
     ])
 
 
-def _bind_confirm_card(label: str, group: bool = False) -> dict:
-    """绑定确认卡：先让用户确认要绑到哪个 grape 账号，再落库。"""
-    body = (f"将把你的飞书身份绑定为 grape 用户 **{label}**。\n"
+def _bind_confirm_card(label: str, group: bool = False, channel_type: str = "feishu") -> dict:
+    """绑定确认卡：先让用户确认要绑到哪个 grape 账号，再落库（正文按渠道取词）。"""
+    body = (f"将把你的{_channel_label(channel_type)}身份绑定为 grape 用户 **{label}**。\n"
             "个人机器人没有单独的账号体系，绑定后你的操作都记在这个 grape 账号下。")
     if group:
         body += "\n" + _GROUP_HINT
@@ -1023,6 +1117,21 @@ def _raw_card_context(msg: InboundMessage) -> tuple:
         value = raw["action_value"]
     token = str(ev.get("token") or raw.get("token") or "")
     return reply_id, value, token[:200]
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    """被测/被注入的命令处理函数是否接受某个关键字参数。
+
+    兼容层：`_process_command` 允许注入（测试替身、旧渠道实现）不带新参数，
+    直接透传会 TypeError 把命令整条打断；这里先探签名，不接受就不传。
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _reply_msg_id(msg: InboundMessage) -> str:
@@ -1464,7 +1573,17 @@ class ImEngine:
 
         def _build_channel(cfg_, sender):
             from src.domains.runtime.im.adapters.feishu.channel import FeishuChannel
-            return FeishuChannel(cfg_, sender)
+
+            app_id = str((getattr(cfg_, "raw", {}) or {}).get("app_id", "") or "")
+
+            def _chat_kind(chat_id: str):
+                """chat_id → 是否群：复用该 app 的 FeishuAsync（自带 token 与 10 分钟缓存）。"""
+                pair = self._ctx_cache.get(app_id)
+                if not pair or len(pair) < 2 or pair[1] is None:
+                    return False
+                return pair[1].is_group_chat(pair[0], chat_id)
+
+            return FeishuChannel(cfg_, sender, chat_kind_fetcher=_chat_kind)
 
         return self._channel_factory(cfg, "feishu", FeishuSender, _build_channel)
 
@@ -1744,7 +1863,7 @@ class ImEngine:
             # 帮助词先于绑定词：未绑定用户点卡片底部「❓ 帮助」（cmd=/help）时，
             # 必须回一段可读说明，否则只会再收到那张绑定引导卡。
             if text in _HELP_WORDS:
-                await _reply_text(chat_id, _UNBOUND_HELP_TEXT)
+                await _reply_text(chat_id, _unbound_help_text(inst_view.channel_type))
                 return True
             if text in _WHOAMI_WORDS:
                 await _reply_text(
@@ -1768,7 +1887,8 @@ class ImEngine:
                 label = await asyncio.to_thread(_account_label_sync, user_id)
                 await _reply_text(
                     chat_id,
-                    f"✅ 已绑定：你的飞书账号现在是 grape 用户 {label}。再发一条消息即可开始使用。")
+                    f"✅ 已绑定：你的{_channel_label(inst_view.channel_type)}账号现在是 grape 用户 {label}。"
+                    "再发一条消息即可开始使用。")
                 return True
             if text not in _BIND_WORDS:
                 return False
@@ -1780,7 +1900,8 @@ class ImEngine:
                 return True
             label = await asyncio.to_thread(
                 _account_label_sync, str(inst_view.owner_user_id))
-            card = _bind_confirm_card(label, group=group)
+            card = _bind_confirm_card(label, group=group,
+                                      channel_type=inst_view.channel_type)
             sent = ""
             if inst_view.channel_type == "feishu":
                 sent = await _send_card(chat_id, "确认绑定这个账号？", raw_card=card,
@@ -2002,13 +2123,18 @@ class ImEngine:
                 legacy_db, _ = db_pair("runtime")
             except Exception:
                 legacy_db = None
+            _chat_type = msg.source.chat_type
+            _kw: dict = {
+                "account": ctx.app_id, "msg_id": msg_id,
+                "sender_open_id": msg.source.sender_id,
+                "card_value": _card_value_of(msg), "action_token": _action_token_of(msg),
+                "channel_type": str(getattr(_ctype, "value", _ctype) or ""),
+            }
+            if _accepts_kwarg(fn, "chat_type"):
+                # /help 这类命令要知道会话类型：群里必须回到群里，不能只发私聊
+                _kw["chat_type"] = str(getattr(_chat_type, "value", _chat_type) or "")
             result = await fn(
-                ctx, eg, text, chat_id, msg.source.sender_id, legacy_db,
-                account=ctx.app_id, msg_id=msg_id,
-                sender_open_id=msg.source.sender_id,
-                card_value=_card_value_of(msg), action_token=_action_token_of(msg),
-                channel_type=str(getattr(_ctype, "value", _ctype) or ""),
-            )
+                ctx, eg, text, chat_id, msg.source.sender_id, legacy_db, **_kw)
             if result:
                 await eg.reply_text(ctx, msg_id, result)
             return None

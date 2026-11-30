@@ -2,11 +2,15 @@
 
 import json
 
+import threading
+
+import time
+
 from datetime import datetime, timedelta
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Depends, Request, Response
+from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query
 
 from pydantic import BaseModel
 
@@ -14,9 +18,15 @@ from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备�
 from src.domains.mgmt.user import db as user_db
 
 from src.api.deps import (require_no_session_token, require_org_member,
-                           require_settings_runtime_owner_or_admin)
+                          require_org_member_or_admin,
+                          require_org_member_or_platform_admin,
+                          require_settings_runtime_owner_or_admin,
+                          resolve_user_org_role, user_can_edit_runtime_tags)
 
 from src.kernel.config import log
+
+_GLOBAL_CRED_DENIED = None  # I11: 惰性计数器（首次拒绝时安装；I20: 安装与 inc 持锁原子）
+_GLOBAL_CRED_LOCK = __import__("threading").Lock()
 
 from src.api.time_utils import normalize_event_time
 
@@ -30,22 +40,22 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 # 具体异常原文只进服务端日志，避免内部信息直出与中文字面量硬编码）
 SANDBOX_PROVIDER_REGISTRATION_FAILED = "sandbox_provider_registration_failed"
 
-def _resolve_repo_key(owner_repo: str) -> str:
-    """查 DB 确定实际 repo_key 前缀（gitcode: 或 github:）。"""
+def _resolve_repo_key(owner_repo: str, provider: str = "") -> str:
+    """查 DB 确定实际 repo_key 前缀（平台卡派生，不再写死 gitcode/github）。
+
+    同名仓跨平台隔离：调用方显式给 provider / 请求上下文已声明平台时按那个平台走；
+    多平台并存且无线索时不再"取候选集第一行"（那会把仓库级 bot token 写到另一个平台的同名仓），
+    退回默认前缀由后续托管校验/权限校验兜底。
+    """
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key(owner_repo)
     if ":" in owner_repo:
         return rk
     try:
-        from src.kernel.session_manager import db as _db, db_lock as _dl
-        with _dl:
-            c = _db.cursor()
-            from src.kernel.repo_key import repo_key_candidates
-            _rks = tuple(repo_key_candidates(owner_repo))
-            row = c.execute(f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({','.join('?' * len(_rks))}) LIMIT 1",
-                            _rks).fetchone()
-            if row:
-                return row[0]
+        from src.domains.mgmt.repo_key_resolve import resolve_repo_key as _resolve_rk
+        _rk, _cands = _resolve_rk(owner_repo, provider=provider)
+        if _rk:
+            return _rk
     except Exception:
         pass
     return rk
@@ -681,11 +691,10 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
     if any(k.endswith(("_token", "_pat")) for k in explicit) or explicit.get("platform_tokens"):
 
         try:
-            from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
-            with _sm_dl:
-                _c = _sm_db.cursor()
-                _c.execute("DELETE FROM user_repos WHERE user_id=?", (user["id"],))
-                _sm_db.commit()
+            # 只置过期，不删行：check_repo_access 以 user_repos 行判定成员身份，
+            # 整表删除会让「刚保存 PAT 回工作台」的所有仓库 403（前端随后逐个换仓库重试）
+            from src.domains.mgmt.user import db as _user_db
+            _user_db.invalidate_user_repos(user["id"])
         except Exception as e:
             log.warning(f"update_credentials: clear user_repos failed: {e}")
 
@@ -881,7 +890,9 @@ def update_notifications(body: NotificationPrefs, user: dict = Depends(require_n
     return {"message": "通知偏好已更新", "prefs": body.model_dump()}
 
 @router.get("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_get", summary="Get repo GitCode config", description="Returns GitCode config for a specific repo.")
-def get_gitcode_repo_config(owner: str, repo: str, user: dict = Depends(require_no_session_token)):
+def get_gitcode_repo_config(owner: str, repo: str,
+                            provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                            user: dict = Depends(require_no_session_token)):
     # Issue #4246：仓库级读接口统一先做托管校验——未托管一律 403 code=unhosted。
     from src.domains.mgmt.repo_hosting import ensure_repo_hosted
     ensure_repo_hosted(owner, repo)
@@ -889,7 +900,7 @@ def get_gitcode_repo_config(owner: str, repo: str, user: dict = Depends(require_
     from src.kernel.token_resolver import TokenResolver
     from src.domains.mgmt.vcs import create_provider_from_repo_key
     from src.kernel.repo_key import to_repo_key
-    _rk = to_repo_key(f"{owner}/{repo}")
+    _rk = _resolve_repo_key(f"{owner}/{repo}", provider=provider)
     _provider = create_provider_from_repo_key(_rk)
     _resolve_result = TokenResolver(_provider).resolve(_rk)
     bot_token = _resolve_result.token
@@ -951,11 +962,12 @@ class GitCodeRepoConfig(BaseModel):
 
 @router.put("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_update", summary="Update repo GitCode config", description="Updates GitCode config for a specific repo.")
 def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
+                                     provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                      user: dict = Depends(require_no_session_token)):
     # 将 Bot Token / Bot Username 存储到 managed_repos（webhook_token 由托管流程自动维护）
     from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username
     from src.kernel.config import log as _log
-    repo_key = _resolve_repo_key(f"{owner}/{repo}")
+    repo_key = _resolve_repo_key(f"{owner}/{repo}", provider=provider)
     # FR-20.5: 托管人/admin 权限校验——托管人(host_user_id)或 user_repos.is_admin 或 grape_accounts.role=admin
     from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
     _is_authorized = False
@@ -1175,7 +1187,7 @@ def update_github_oauth_config(body: GitHubOAuthConfig, user: dict = Depends(req
 RTRange = Literal["", "all", "repo", "user"]
 
 @router.get("/agent-runtimes", operation_id="settings_agent_runtimes", summary="List agent runtimes", description="Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.")
-def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, page_size: int = 0,
+def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin), page: int = 1, page_size: int = 0,
                        scope: str = "", repo: str = "", range: RTRange = "",
                        q: str = "", type: str = "", scene: str = "", tag: str = ""):
     """从 DB 读取 Agent 执行引擎列表，含健康态派生与唯一引擎名（instance_name）。
@@ -1223,6 +1235,14 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
     uid = str(user.get("id") or "")
     uname = user.get("username") or ""
     user_repos = {r["full_name"] for r in (user_db.get_user_repos(uid) if uid else [])}
+
+    # Issue #4917：角色标签修改权限（读能力位）与写鉴权共用同一纯判定。
+    # 同一凭据 org 的成员角色在本次列表内只查一次，避免逐引擎重复访问 org_db。
+    _tag_perm_org_role: dict = {}
+
+    def _cred_org_role(org_id: str) -> str:
+        # 与 user_can_edit_runtime_tags 共用同一解析/缓存/降级口径
+        return resolve_user_org_role(user, org_id, _tag_perm_org_role)
 
     # 获取全部有效用户名，用于判断已删除用户的本地引擎
     valid_users = set()
@@ -1303,7 +1323,19 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
                                      "owner_name": "", "owner_id": "", "last_ip": ""}
         if not _visible_credential(cid, cred["scope"], cred["owner_name"], cred["owner_id"], from_repo_key(cred.get("repo_key", ""))):
             continue
+        # Issue #4917：逐条下发角色标签修改能力位（缺省 false 由前端保守处理）。
+        # 判定与写接口共用 user_can_edit_runtime_tags，禁止第二套口径。
+        _cred_org = str(cred.get("org_id") or "")
+        rt["can_edit_tags"] = user_can_edit_runtime_tags(
+            user, cid, owner_name=str(cred.get("owner_name") or ""),
+            org_id=_cred_org, org_role=_cred_org_role(_cred_org))
         if cid == 0:
+            # Issue #4807：本机直连行只有「已安装」才是真实引擎。未安装/已卸载的残留行
+            # 与建库默认种子锚行同样落库（installed=0），此处不得进引擎列表——隐藏判据
+            # 只认 installed，不看健康态；DB 行保留（不物理删除），重新探测后 installed
+            # 回正，同一行自动恢复（id 稳定）。
+            if not rt.get("installed"):
+                continue
             # 本机引擎行可能绑定了已删除用户的 owner_id，需校验用户是否仍存在
             rt_owner = (rt.get("owner_id") or "").strip()
             if rt_owner and rt_owner not in valid_users:
@@ -1830,6 +1862,11 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
     for rt in local_runtimes:
         if (rt.get("credential_id") or 0) != 0:
             continue
+        # Issue #4807：本机直连设备仅在存在「已安装引擎」时展示。已卸载/未安装的
+        # 残留 runtime 行不合成设备卡片（记录保留，不做物理删除；PATH 新增引擎被
+        # 探测后 installed 回正，同一 hostname 的设备卡片自动恢复）。
+        if not rt.get("installed"):
+            continue
         # 已删除用户的本地引擎不展示
         rt_owner = (rt.get("owner_id") or "").strip()
         if rt_owner and rt_owner not in valid_users:
@@ -1884,10 +1921,22 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
     # 过滤空设备（无引擎且非 active 凭据）
     devices = [d for d in devices if d.get("runtimes") or (d.get("credential_id", 0) > 0 and d.get("credential_status") == "active")]
 
-    # 本机设备 health 修正
+    # 本机设备 health 修正（本机设备判定复用单一来源 engine_mounts_to_credential：
+    # credential_id=0 + host_name 为空 → 设备名即 engine_host()）
     for d in devices:
-        if d.get("device_name") == _local_hostname:
+        if _mounts_to(0, None, d.get("device_name", "")):
             d["health"] = "online" if any(rt.get("health") == "online" for rt in d.get("runtimes", [])) else "offline"
+
+    # Issue #4807：自注册本机 host 凭据设备同样按「无已安装引擎」整卡剔除。
+    # 真实部署里本机既是 worker（runtime_credentials.device_name = engine_host()，
+    # status=active）又是引擎宿主机：本机引擎全部未安装时，凭据卡片会以 runtimes=[]
+    # 走过上面的「空设备过滤」凭据豁免，留下空卡片。整卡剔除判据：设备为本机 host 设备
+    # 且其挂载引擎中无任何 installed=1。本机 host 判定复用单一来源
+    # engine_mounts_to_credential / local_engine_device_name，不新增裸字符串比较。
+    # 凭据行与 runtime 行一律保留（不物理删除）；引擎重装后 installed 回正、卡片自动恢复。
+    devices = [d for d in devices
+               if not (_mounts_to(0, None, d.get("device_name", ""))
+                       and not any(bool(rt.get("installed")) for rt in d.get("runtimes", [])))]
 
     return devices
 
@@ -2094,7 +2143,7 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
 
 
 @router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
-def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
+def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
     """单引擎详情（Issue #364）：按 agent_runtimes.id 精确返回。
 
     复用 get_agent_runtimes 的全量可见性过滤与字段派生（page_size=0 全量口径），
@@ -2180,27 +2229,14 @@ def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
     P0 修复：save_agent_runtimes 可能因 MySQL Lock wait timeout (1205) 抛异常，
     这里接住返回 500 JSON 而非让异常冒泡导致 uvicorn 进程崩溃（→ 502）。
     """
-    from src.domains.runtime.public import discover_runtimes
-    from src.domains.runtime.public import probe_local_engines
-    from src.domains.runtime.public import _scan_local_skills
-    from src.domains.mgmt.user import db as user_db
+    from src.domains.mgmt.user.local_runtimes import probe_and_persist_local_runtimes
     from src.kernel.config import log
-    _hostname = engine_host()
     try:
-        discovered = discover_runtimes()
-        results = probe_local_engines(discovered)
-
-        # 扫描本机 local_skills 详情并注入
-        from src.domains.runtime.public import _scan_local_skills_with_detail
-        for r in results:
-            _name = (r.get("name") or "").strip().lower()
-            r["local_skills_detail"] = _scan_local_skills_with_detail(_name)
-            r["local_skills"] = [s["name"] for s in r["local_skills_detail"]]
-
-        # Only persist runtimes that are actually installed
-        results = [r for r in results if r["installed"]]
-        user_db.save_agent_runtimes(results, host_name=_hostname)
-        return {"runtimes": results}
+        # Issue #4807：探测 → 扫描技能 → 完整快照落库收口到共享 helper，与
+        # api/server_tasks.py 的 10 分钟周期循环同口径（此前两处各写一份，口径分叉：
+        # 已卸载引擎的 installed 不会回落 0，本机直连设备卡片该隐藏却不隐藏）。
+        # 响应仍只回已安装引擎，保持既有刷新口径。
+        return {"runtimes": probe_and_persist_local_runtimes()["installed"]}
     except Exception as e:
         log.warning(f"refresh_agent_runtimes failed: {e}")
         from fastapi import HTTPException
@@ -2232,7 +2268,8 @@ def _normalize_scope(scope: str) -> str:
     return s
 
 @router.post("/runtime-credentials", operation_id="settings_runtime_credential_create", summary="Create runtime credential", description="Creates an rta_ credential; plaintext shown once, DB stores sha256. owner = current user (not selectable); scope defaults to personal.")
-def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(require_org_member)):
+def create_runtime_credential(body: RuntimeCredBody,
+                               user: dict = Depends(require_org_member_or_admin)):
     """生成 rta_ token：仅展示一次明文，DB 存 sha256。owner=当前登录用户（不可选），scope 默认个人。
 
     组织隔离：凭据创建时绑定当前组织 org_id。
@@ -2244,6 +2281,45 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "凭据名称不能为空"})
     scope = _normalize_scope(body.scope)
+    # [Issue #4422 补充] 全局级凭据新发通道收口为运营管理台专属：global 凭据可接
+    # 任意仓的任意任务，一旦外泄影响面是全平台——普通用户一律拒绝；平台管理员
+    # （admin_accounts 体系，认证依赖已校验 JWT role=admin + token_version，与
+    # grape_accounts 完全独立）经管理台 JWT 可发放，为运营管理台预留通道（#3855
+    # 同款 token_type='admin' 能力限定模式）。既有 scope-change 端点已禁 global
+    # （升级单向），两端口径一致。存量 global 凭据不受影响（仍可用/可 revoke，
+    # 只是不能由普通用户新发）。
+    _is_admin_ctx = str(user.get("token_type") or "") == "admin"
+    if scope == "global" and not _is_admin_ctx:
+        # I11：拒绝可观测（与 task_access 拒绝路径同构口径）——结构化 WARNING +
+        # 惰性 Counter，运营可观察「普通用户尝试发放 global」的频率（install 失败
+        # 或 prometheus 缺席时静默 no-op，不阻断拒绝语义）。
+        try:
+            from src.domains.insight.observability import registry as _obs_reg
+            from prometheus_client import Counter as _PCounter
+            global _GLOBAL_CRED_DENIED
+            # I20：并发首次拒绝下两线程同时注册，后到者 Duplicated 被吞 → 该次
+            # 拒绝不计。模块级锁保证安装与 inc 的原子性（task_access._LOCK 同款）。
+            import threading as _thr
+            with _GLOBAL_CRED_LOCK:
+                if _GLOBAL_CRED_DENIED is None:
+                    _GLOBAL_CRED_DENIED = _PCounter(
+                        "grape_settings_global_cred_denied_total",
+                        "Settings runtime-credential creations rejected because scope=global "
+                        "was requested by a non-admin caller (global issuance is admin-console only).",
+                        registry=_obs_reg)
+                _GLOBAL_CRED_DENIED.inc()
+        except Exception:  # noqa: BLE001 - 指观测不阻断拒绝
+            pass
+        log.warning("global credential issuance denied (non-admin caller): name=%s owner=%s",
+                    name, user.get("username") or "")
+        raise HTTPException(status_code=403, detail={"code": 403,
+                          "message": "global scope credentials can only be issued from the admin console"})
+    if _is_admin_ctx and scope != "global":
+        # 管理台 JWT 不在 grape_accounts 体系，user/repo 凭据的 owner 语义
+        # （=登录用户，创建不可选）在 admin 身份下无意义——管理台能力仅限发放
+        # global 凭据（能力限定同 #3855 skills 端点先例）。
+        raise HTTPException(status_code=403, detail={"code": 403,
+                          "message": "admin console can only issue global scope credentials; user/repo credentials belong to logged-in users"})
     # [沙箱迁移] 凭据类型校验：sandbox 类型必须指定已注册的沙箱平台（后端注册表校验，不硬编码）
     cred_type = (body.cred_type or "worker").strip().lower()
     platform = (body.platform or "").strip().lower()
@@ -2257,6 +2333,11 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
     else:
         platform = ""
     owner = user.get("username") or ""
+    # I14（架构守护 3.0）：admin_accounts 用户名与 grape_accounts 登录名同字段
+    # 不同命名空间——管理台发放的 global 凭据写带前缀 owner，避免与规则 4 的
+    # legacy owner 锚（grape_accounts 登录名）同名碰撞时被跨命名空间匹配。
+    if _is_admin_ctx:
+        owner = f"admin:{owner}" if owner else "admin:console"
     repo_key = ""
     if scope in ("repo", "user"):
         raw_key = (body.repo_key or "").strip()
@@ -2267,14 +2348,12 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
     # 解析当前组织 org_id
     _org_id = user.get("org_id", "")
     _is_personal = is_org_personal(_org_id) if _org_id else True
-    # org_id 在 runtime_credentials 里是 int 列：MySQL STRICT_TRANS_TABLES 下把 '' 写进去
-    # 直接 1366 Incorrect integer value，表现为「添加设备」整条请求 500。
-    # 个人组织（绝大多数场景）无组织归属 → 归 0（与 agent_runtimes 的既有归一一致），
-    # 不写空串、也不写 None（该列 NOT NULL DEFAULT 0）。
-    try:
-        _cred_org_id = 0 if _is_personal else int(_org_id)
-    except (TypeError, ValueError):
-        _cred_org_id = 0
+    # [架构守护 3.0 · N1 整改] org_id 列实为 varchar(36)（D105 后新建 uuid7 组织
+    # 可直存），原 int() 强转对 uuid 组织恒 ValueError→0 是过时口径。个人组织归
+    # ''（D105 ''哨兵口径），非个人组织直存字符串 org_id——多组织用户在组织 A
+    # 工作区建凭据不再丢组织上下文。存量回填（migrations_ddl org_id='' 回填轨）
+    # 覆盖 '' 行，口径自洽。
+    _cred_org_id = "" if _is_personal else str(_org_id or "")
     token = "rta_" + secrets.token_urlsafe(32)
     # P3-5f-3：runtime_credentials 在 runtime 域；重名判定由原语以返回值上报
     # （若让唯一约束异常冒泡，意图会被判为可重试失败而无限重放）
@@ -2374,6 +2453,23 @@ def create_runtime_credential(body: RuntimeCredBody, user: dict = Depends(requir
         ensure_package_ready()
     except Exception as _e:
         log.warning(f"预构建 worker 安装包失败: {_e}")
+    # [架构守护 3.0 · C3 整改] 凭据发放审计留痕：管理台发放 global（全平台可用，
+    # 最高爆炸半径）必须可归因取证；user/repo 发放同批补齐（同一端点一套留痕口
+    # 径）。detail 只记 id/name/scope/operator，不落 token 明文/哈希；ip 取请求
+    # 来源（X-Forwarded-For 链尾为本机代理时由部署层保证可信）。
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        # create 端点签名无 Request 对象——user dict 里认证依赖已带 ip（api key/jwt
+        # 解析时注入）；缺省时空串（log_audit 参数默认 ip=''）。
+        log_audit("runtime_credential_issued",
+                  user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  ip=str(user.get("ip") or user.get("client_ip") or ""),
+                  detail={"cred_id": str(cred_id), "name": name, "scope": scope,
+                          "owner": owner,
+                          "admin_issued": _is_admin_ctx})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断发放（token 只展示一次，阻断会造出无主凭据）
+        log.warning("runtime credential audit log failed: %s", _ae)
     resp = {"token": token, "id": cred_id, "name": name, "scope": scope, "owner": owner,
             "cred_type": cred_type, "platform": platform, "message": "token 仅展示一次，请立即保存"}
     if _sb_warnings:
@@ -2610,7 +2706,7 @@ def _sb_revoke_cleanup(cid: int) -> dict:
 
 
 @router.post("/runtime-credentials/{cid}/revoke", operation_id="settings_runtime_credential_revoke", summary="Revoke runtime credential", description="Revokes and deletes a worker credential: removes the credential row and cascades its agent_runtimes via the unified explicit cleanup chain (pool/capabilities/session/binding/scene references cleaned with a reconciliation report); runtime_session bindings are reset. For sandbox credentials (spec 8.1 v3): returns 409 with active_sandboxes when running sandbox records exist unless confirm=true (platform sandboxes are NOT killed — they time out on the platform or are cleaned manually per preserved grape_t_cloud_sandboxes records); provider/templates deleted in DB, grape_t_cloud_sandboxes rows preserved as orphaned.")
-def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token)):
+def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token), request: Request = None):
     """吊销并删除 worker 记录：删 runtime_credentials 行 + 级联删其 agent_runtimes 行。
 
     2026-08-17 用户指示「吊销=删除」：删除后 token 即刻失效（_auth_credential
@@ -2643,27 +2739,68 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
             _cred_type = ((_ct_row[0] if _ct_row else "") or "worker").lower()
         except Exception:
             _cred_type = "worker"
-        # 前置门禁（仅沙箱凭据，spec §8.1 v3）：running 沙箱记录存在 → 409 弹窗
-        if _cred_type == "sandbox" and not confirm:
-            try:
-                # G-02：grape_t_cloud_sandboxes 归 runtime、sandbox_provider_config 归 mgmt。
-                # 原具名查询用子查询跨库读（必然失败），改为两步编排。
-                from src.domains.mgmt import public as _mg_pids
-                from src.domains.runtime import public as _rt_cnt
-                _pids = _mg_pids.sandbox_provider_ids_by_credential(cid)
-                _active = _rt_cnt.cloud_sandboxes_active_count(_pids)
-                if _active > 0:
-                    raise HTTPException(status_code=409, detail={
-                        "code": 409, "active_sandboxes": _active,
-                        "message": f"当前有 {_active} 个运行中的沙箱"})
-            except HTTPException:
-                raise
-            except Exception:
-                pass
-        # 扫雷⑨-H2：仅凭据 owner 可吊销（对齐同文件 scope 端点的 owner 校验范式）
+        # 扫雷⑨-H2：归属校验（仅 owner 可吊销，对齐同文件 scope 端点范式）。
+        # [架构守护 A9 整改] 本校验上移至沙箱门禁之前：reconcile 台账 stale 标记与
+        # C7 强制吊销审计都是写操作，放在归属校验之后会让任意登录用户对他人的
+        # cid 发起 confirm=true 时先产生跨租户写再吃 403（污染台账状态 + 注入
+        # 「从未发生的吊销」审计记录）。
         _owner = _row[0] or ""
         if _owner != (user.get("username") or ""):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可吊销"})
+        # 前置门禁（仅沙箱凭据，spec §8.1 v3）：running 沙箱记录存在 → 409 弹窗
+        if _cred_type == "sandbox":
+            try:
+                # G-02：grape_t_cloud_sandboxes 归 runtime、sandbox_provider_config 归 mgmt。
+                # 原具名查询用子查询跨库读（必然失败），改为两步编排。
+                # [Issue #4453 S-C4 吊销死锁] 先懒清扫僵尸行再计数：egress 断言失败/
+                # worker 被杀留下的 creating/running 僵尸行会永久堵死吊销（单凭据多实例现场：
+                # <credential_id redacted>）。reconcile 只 UPDATE 台账（不删行、不调平台），随后
+                # cloud_sandboxes_active_count 用同一活性三态判据计数——门禁与计数同源。
+                # 保留 fail-open：算不出活性就允许吊销（方向正确，宁可放过不误堵）。
+                # [架构守护 A9 整改] owner 校验必须先于本门禁块：reconcile 的台账 stale 标记与
+                # C7 强制吊销审计都是写操作，若放在 owner 校验之后执行，任意持 USER_SCOPE 的
+                # 登录用户对他人的 cid 发起 confirm=true 会在吃 403 之前先污染他人台账状态、
+                # 并注入一条「从未发生的吊销」审计记录（跨租户写早于归属校验）。
+                from src.domains.mgmt import public as _mg_pids
+                from src.domains.runtime import public as _rt_cnt
+                _pids = _mg_pids.sandbox_provider_ids_by_credential(cid)
+                try:
+                    _rt_cnt.reconcile_stale_cloud_sandboxes(_pids)
+                except Exception as _rc_e:  # noqa: BLE001 - 清扫失败不阻断计数
+                    log.warning(f"revoke {cid}: stale reconcile failed (non-blocking): {_rc_e}")
+                _active = _rt_cnt.cloud_sandboxes_active_count(_pids)
+                if _active > 0 and not confirm:
+                    raise HTTPException(status_code=409, detail={
+                        "code": 409, "active_sandboxes": _active,
+                        "message": f"当前有 {_active} 个活跃沙箱（任务未结束）"})
+                if _active > 0 and confirm:
+                    # [Issue #4453 S-C7] 强制吊销必须留痕：前端 409 后带 confirm=true 二次
+                    # 确认才走到这里；v3 裁定「吊销不 kill 平台箱」→ 这些箱会变成孤儿，
+                    # 必须有日志可查（谁在什么时候带着几个活跃箱强制吊销的）。
+                    log.warning(f"revoke {cid}: FORCED with {_active} active sandbox(es) — "
+                                f"platform sandboxes stay alive (orphaned) per v3 policy")
+                    # C7 审计落账（detail 只记数量与凭据 id，不记明文）：
+                    try:
+                        from src.domains.mgmt.auth import audit as _c7_audit
+                        _c7_audit.log_audit(
+                            "runtime_credential_force_revoke",
+                            operator_id=(user.get("id") if isinstance(user, dict) else 0) or 0,
+                            ip=(request.client.host if request is not None and request.client else ""),
+                            detail={"credential_id": cid, "active_sandboxes": _active})
+                    except Exception as _c7e:  # noqa: BLE001 - 审计失败不阻断吊销主流程
+                        log.warning(f"forced revoke audit failed for cred {cid}: {_c7e}")
+            except HTTPException:
+                raise
+            except Exception as _gate_e:  # noqa: BLE001 - fail-open：宁可放过不误堵（有意取舍）
+                # Informational 3 留痕：成因二分——僵尸行/判据类错误 vs 台账表或
+                # 拓扑不可读（后者意味着活性判据整体失明，需可观测）。
+                _msg = str(_gate_e)
+                if "1146" in _msg or "doesn't exist" in _msg or "table" in _msg.lower():
+                    log.warning(f"revoke gate: sandbox ledger unreadable for cred {cid} "
+                                f"(fail-open): {_gate_e}")
+                else:
+                    log.info(f"revoke gate: active-count check failed for cred {cid} "
+                             f"(zombie-row/judgement path, fail-open): {_gate_e}")
         # P3-5f-2：吊销是安全动作，必须**立刻**生效（token 不能有窗口期）→ 同步直连组合原语，
         # 不排队等排水。runtime 半区（会话摘绑 + 能力 + 引擎行 + 凭据行）一次事务完成；
         # mgmt 半区（场景 nodes_json 悬空引用）由本函数收尾提交。
@@ -2680,7 +2817,13 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
             log.info(f"revoke {cid} via lib: engines={_purged.get('engines')} "
                      f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
                      f"caps={_purged.get('caps')}")
-            return {"message": f"凭据 {cid} 已吊销并删除"}
+            # [内部缺陷编号脱敏·revoke级联] lib 分支提前 return 跳过 _sb_revoke_cleanup：分库拓扑下
+            # provider/templates/binding 行残留、台账不置 orphaned（多凭据现场复现）。
+            # 沙箱级联是吊销契约（docstring/spec §8.1 v3）的一部分，与走哪条 purge 分支
+            # 无关——两分支统一收尾后再 return。
+            _sb_cleanup = _sb_revoke_cleanup(cid)
+            log.info(f"revoke {cid} sandbox cleanup: {_sb_cleanup}")
+            return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {})}
         # 运行域半区（会话摘绑 + 能力 + 引擎行 + 凭据行）是 owner 域的组合原语，一次事务：
         # 单库拓扑回落进程库，三库拓扑走 owner 连接，与 lib 分支同一实现。
         _purged = _rt.purge_runtime_credential(str(cid))
@@ -2693,7 +2836,7 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
                  f"caps={_purged.get('caps')}")
     # 沙箱链级联（纯 DB：模板/绑定/Provider 删除 + 沙箱记录置 orphaned + 孤儿兜底）
     _sb_cleanup = _sb_revoke_cleanup(cid)
-    return {"message": f"凭据 {cid} 已吊销并删除"}
+    return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {})}
 
 class ExecModeBody(BaseModel):
     mode: str
@@ -3170,6 +3313,9 @@ def delete_event_action_rule(rule_id: int, user: dict = Depends(require_no_sessi
     return {"message": "规则已删除"}
 
 # ===== 内测申请代理（转发到 Admin Console）=====
+class BetaApplySendCodeBody(BaseModel):
+    email: str
+
 class BetaApplyBody(BaseModel):
     accountType: str
     accountName: str
@@ -3178,16 +3324,213 @@ class BetaApplyBody(BaseModel):
     phone: str = ""
     reason: str = ""
     surveyData: dict = {}
+    # Issue #4481：系统邮件已配置时必须携带该邮箱的验证码（前端发码后回填）。
+    code: str = ""
+
+
+#: 限流类错误码：客户端该退避重试 → 429。其余错误码是「服务端/上游故障」→ 5xx。
+_RATE_LIMIT_ERROR_CODES = frozenset({"RATE_LIMITED", "IP_LIMITED"})
+#: 服务端故障错误码 → HTTP 状态。分开映射是为了让运维从状态码就能定位故障面：
+#: 502=上游邮件服务（SMTP/Resend）发不出去，503=验证码落库失败（本地库不可用）。
+_SERVER_FAULT_ERROR_CODES = {
+    "CODE_SEND_FAILED": 502,
+    "CODE_STORE_FAILED": 503,
+}
+
+
+def _verification_failure(verdict: dict) -> HTTPException:
+    """验证码发码失败 → HTTPException（限流 429 / 服务端故障 5xx 分流）。
+
+    复审（PR #2378 Required）：此前一律映射 429——邮件服务故障被伪装成「被限流」，
+    客户端会按限流策略无意义退避重试，运维也无法从状态码区分「客户端太快」与
+    「邮件服务挂了」。错误码与状态码现在同口径：`RATE_LIMITED` / `IP_LIMITED` → 429，
+    `CODE_SEND_FAILED` → 502，`CODE_STORE_FAILED` → 503，未知码按上游故障 502 处理
+    （不能用 429 兜底，否则又会把故障标成限流）。
+    """
+    verdict = verdict or {}
+    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
+    if error_code in _RATE_LIMIT_ERROR_CODES:
+        status = 429
+    else:
+        status = _SERVER_FAULT_ERROR_CODES.get(error_code, 502)
+    default_message = "请求过于频繁，请稍后再试" if status == 429 else "验证码服务暂不可用，请稍后重试"
+    detail = {"code": status, "error_code": error_code,
+              "message": verdict.get("message") or default_message}
+    if status == 429:
+        retry_after = verdict.get("retry_after")
+        if retry_after:
+            detail["retry_after"] = int(retry_after)
+    return HTTPException(status_code=status, detail=detail)
+
+
+# ── 申请提交的滥用防护（PR #2378 Required）────────────────────────────────
+# 申请入口是匿名公开端点，且提交会触发一次向 Admin Console 的转发 + 一封邮件。
+# 邮件未配置时验证码不是必经环节，提交本身没有自然的频率上限——没有这层，一个
+# 客户端可以无限刷申请、把邮件/审批链路当放大器。
+# 口径：进程内固定窗口计数（四进程拓扑下实际上限 = 进程数 × 限额），按 IP 与
+# 「平台 + 账号名」两个维度各自设限；验证码落库计数仍由 `verification` 承担。
+# 数值口径（架构守护 B2 policy bound）：窗口与容量为策略上界/既有值，非实测最终值。
+#   _SUBMIT_WINDOW_SECONDS=600 沿用 `verification.WINDOW_SECONDS` 的项目既有值。
+#   _SUBMIT_HITS_MAX_KEYS=4096 为进程内字典的防御性上界（内存封顶，非业务语义）。
+#   _SUBMIT_MAX_PER_IP=20 <undecided: 需线上申请提交量分布与恶意刷量基线的观测数据>
+#   _SUBMIT_MAX_PER_ACCOUNT=5 <undecided: 需正常申请人重复提交频次与刷量基线的观测数据>
+# 两个限值为策略上界，测量数据到位后收敛为最终值（见 docs/issue-4481/spec.md
+# Pending decisions；调整前后须以观测数据回归，不得凭直觉改）。
+_SUBMIT_WINDOW_SECONDS = 600
+_SUBMIT_MAX_PER_IP = 20
+_SUBMIT_MAX_PER_ACCOUNT = 5
+_SUBMIT_HITS_MAX_KEYS = 4096
+_submit_hits: "dict[str, list[float]]" = {}
+_submit_hits_lock = threading.Lock()
+
+
+def _submit_now() -> float:
+    """提交限流的时钟（单一取时点；测试用它注入固定时间）。"""
+    return time.time()
+
+
+def _submit_guard(ip: str, account_key: str) -> "dict | None":
+    """提交频率闸：超限返回拒绝 detail，放行返回 None。"""
+    now = _submit_now()
+    buckets = []
+    if ip:
+        buckets.append(("ip:" + ip, _SUBMIT_MAX_PER_IP))
+    if account_key:
+        buckets.append(("acct:" + account_key, _SUBMIT_MAX_PER_ACCOUNT))
+    if not buckets:
+        return None
+    cutoff = now - _SUBMIT_WINDOW_SECONDS
+    with _submit_hits_lock:
+        if len(_submit_hits) > _SUBMIT_HITS_MAX_KEYS:
+            # 进程内计数必须防无界增长：整窗没动静的键直接丢（计数为零价值）
+            for key in [k for k, v in _submit_hits.items() if not v or v[-1] < cutoff]:
+                _submit_hits.pop(key, None)
+        for key, limit in buckets:
+            hits = [ts for ts in _submit_hits.get(key, []) if ts >= cutoff]
+            if len(hits) >= limit:
+                _submit_hits[key] = hits
+                return {"code": 429, "error_code": "SUBMIT_RATE_LIMITED",
+                        "message": "提交过于频繁，请稍后再试",
+                        "retry_after": max(1, int(_SUBMIT_WINDOW_SECONDS - (now - hits[0])))}
+            hits.append(now)
+            _submit_hits[key] = hits
+    return None
+
+
+@router.post("/beta-apply/send-code")
+def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
+    """内测申请邮箱验证码（Issue #4481）。
+
+    - 系统邮件已配置：发码并回 `email_configured=True`，前端要求填码后才能提交；
+    - 未配置：不发码、不报错，回 `email_configured=False` + 提示，申请可照常提交。
+    """
+    from src.domains.mgmt.auth.client_ip import get_client_ip
+    from src.domains.mgmt.auth.email_service import is_email_configured
+    from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
+    from src.domains.mgmt.auth import verification as auth_verification
+    from src.kernel import beta_apply_metrics as ba_metrics
+
+    email = (body.email or "").lower().strip()
+    if not ProviderEmailPolicy.is_valid(email):
+        ba_metrics.record_send_code("email_invalid")
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_INVALID",
+                                                     "message": "邮箱格式不正确"})
+    if not is_email_configured():
+        ba_metrics.record_send_code("email_not_configured")
+        # 不回中文 message：前端按 email_configured 走 i18n（zh/en 各自文案），
+        # 否则英文界面会看到后端写死的中文提示（D1 守卫）。
+        return {"success": True, "email_configured": False}
+
+    from src.domains.mgmt.auth.beta_apply_email import email_crypto_ready
+    if not email_crypto_ready():
+        # C1（Issue #4481 复审）：申请邮箱必须密文落库，密钥缺失时不出码——
+        # 宁可明确报错，也不降级成明文存储或「验证了却记不下来」。
+        ba_metrics.record_send_code("crypto_unavailable")
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "CRYPTO_UNAVAILABLE",
+            "message": "申请服务暂不可用（服务端未配置加密密钥），请联系管理员"})
+
+    verdict = auth_verification.send_code(email, "beta_apply", get_client_ip(request))
+    ba_metrics.record_send_code(ba_metrics.send_code_result_from_verdict(verdict))
+    if not verdict.get("ok"):
+        raise _verification_failure(verdict)
+    return {"success": True, "email_configured": True}
 
 @router.post("/beta-apply/submit")
-def beta_apply_submit(body: BetaApplyBody):
-    """第三方内测申请提交——转发到 Admin Console 的 /api/admin/beta-apply/submit。"""
+def beta_apply_submit(body: BetaApplyBody, request: Request = None):
+    """第三方内测申请提交——转发到 Admin Console 的 /api/admin/beta-apply/submit。
+
+    Issue #4481：系统邮件已配置时先校验申请邮箱验证码（预校验不消费）→ 转发成功后再
+    正式消费；转发失败不烧码，用户可原地重试。未配置时跳过校验并在响应里
+    回 `email_configured=False` / `email_verified=False` 供前端提示。
+
+    Issue #4961：`reason`（申请理由）必填——trim 后为空直接 400 `REASON_REQUIRED`，
+    防止绕过前端直连接口提交无理由申请；转发上游用的是 trim 后的值。
+
+    仅在「邮箱已验证」且转发成功时本地留痕（`grape_t_beta_apply_email`），
+    供 OAuth 建号/登录后同步到账号安全邮箱。
+
+    安全口径（PR #2378 Critical）：本端点是**匿名公开**的，`accountType/accountName`
+    由申请人自填，服务端此刻拿不到任何「这个平台账号属于谁」的证据；验证码只证明
+    「申请人能收该邮箱的信」，不证明「该邮箱属于该平台账号」。因此这里写的留痕仅
+    是候选记录，**所有权在同步时由 OAuth 平台回传的邮箱把关**（见
+    `auth/beta_apply_email.sync_beta_apply_email`）——伪造 accountName 的记录不会
+    改写任何人的账号邮箱。本端点自身只做滥用防护（频率闸）与输入卫生。
+    """
     import httpx
+    from src.domains.mgmt.auth.client_ip import get_client_ip
     from src.kernel.config import ADMIN_CONSOLE_URL, ADMIN_BETA_APPLY_API_KEY
+    from src.domains.mgmt.auth.email_service import is_email_configured
+    from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
+    from src.domains.mgmt.auth import verification as auth_verification
+    from src.kernel import beta_apply_metrics as ba_metrics
+
     if not ADMIN_CONSOLE_URL:
+        ba_metrics.record_submit("not_configured")
         raise HTTPException(status_code=503, detail={"code": 503, "message": "内测申请服务未配置"})
     if not ADMIN_BETA_APPLY_API_KEY:
+        ba_metrics.record_submit("not_configured")
         raise HTTPException(status_code=503, detail={"code": 503, "message": "内测申请服务未配置"})
+
+    reason = (body.reason or "").strip()
+    if not reason:
+        # Issue #4961：申请理由必填。入口先 trim 再判空（纯空格同为空）；闸门置于
+        # 频率闸/验码预校验之前——非法输入不转发上游、不烧验证码、不占用户提交配额。
+        ba_metrics.record_submit("reason_required")
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "REASON_REQUIRED",
+            "message": "请填写申请理由",
+        })
+
+    account_type = (body.accountType or "").strip().lower()
+    account_name_key = (body.accountName or "").strip().lower()
+    limited = _submit_guard(get_client_ip(request),
+                            f"{account_type}:{account_name_key}" if account_name_key else "")
+    if limited:
+        ba_metrics.record_submit("rate_limited")
+        raise HTTPException(status_code=429, detail=limited)
+
+    email = (body.email or "").lower().strip()
+    email_configured = is_email_configured()
+    if email_configured:
+        from src.domains.mgmt.auth.beta_apply_email import email_crypto_ready
+        if not email_crypto_ready():
+            ba_metrics.record_submit("not_configured")
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "CRYPTO_UNAVAILABLE",
+                "message": "申请服务暂不可用（服务端未配置加密密钥），请联系管理员"})
+        # 预校验（consume=False）：Admin Console 瞬时失败时用户可重试，不被白烧验证码
+        verdict = auth_verification.verify_code(email, "beta_apply",
+                                                (body.code or "").strip(), consume=False)
+        if not verdict.get("ok"):
+            ba_metrics.record_submit("code_invalid")
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "error_code": verdict.get("error_code") or "CODE_INVALID",
+                "message": verdict.get("message") or "验证码不正确",
+            })
+
     try:
         resp = httpx.post(
             f"{ADMIN_CONSOLE_URL}/api/admin/beta-apply/submit",
@@ -3198,16 +3541,54 @@ def beta_apply_submit(body: BetaApplyBody):
                 "email": body.email,
                 "identityType": body.identityType,
                 "phone": body.phone,
-                "reason": body.reason,
+                "reason": reason,
                 "surveyData": body.surveyData,
             },
             timeout=10.0
         )
-        return resp.json()
     except httpx.TimeoutException:
+        ba_metrics.record_submit("forward_failed")
         raise HTTPException(status_code=504, detail={"code": 504, "message": "内测申请服务超时"})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 转发失败统一记账后转 502
+        ba_metrics.record_submit("forward_failed")
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"内测申请服务不可达: {e}"})
+
+    try:
+        data = resp.json()
+    except Exception:
+        data = {}
+    payload = data if isinstance(data, dict) else {"raw": data}
+    # 上游契约：成功回 `success`，业务拒绝回 `error`（前端按这两键分流）。两者都要看——
+    # 只判 HTTP 2xx 会把「申请被拒」的记录也标成已验证，进而把没通过的邮箱同步进账号。
+    forwarded_ok = 200 <= int(getattr(resp, "status_code", 200) or 200) < 300 \
+        and payload.get("success", True) is not False \
+        and not payload.get("error")
+
+    email_verified = False
+    if forwarded_ok and email_configured:
+        # 转发成功 → 正式消费验证码（二次调用 consume=True，命中同一未使用行）。
+        # 以**消费结果**为留痕依据：预校验到消费之间若被并发请求抢先用掉该码，
+        # 本次申请就不该被标记「已验证」（否则留痕会带着未经本请求验证的邮箱）。
+        consumed = auth_verification.verify_code(
+            email, "beta_apply", (body.code or "").strip(), consume=True)
+        email_verified = bool(consumed.get("ok"))
+        if not email_verified:
+            log.warning(f"beta_apply submit: code consume lost after forward "
+                        f"(email={email}, error={consumed.get('error_code')})")
+    if forwarded_ok and ProviderEmailPolicy.is_valid(email):
+        from src.domains.mgmt.auth.beta_apply_email import record_application
+
+        record_application(body.accountType, body.accountName, email,
+                           email_verified=email_verified,
+                           ip=get_client_ip(request))
+
+    payload.setdefault("success", forwarded_ok)
+    payload["email_configured"] = bool(email_configured)
+    payload["email_verified"] = email_verified
+    ba_metrics.record_submit("ok" if forwarded_ok else "forward_failed")
+    if not email_configured:
+        payload.setdefault("email_verify_message", "当前未开启邮箱验证")
+    return payload
 
 def _cascade_pat_clear(user: dict, provider: str) -> dict:
     """D105k：清除 PAT 的正确级联（四象限矩阵，2026-11-09 用户裁定）。

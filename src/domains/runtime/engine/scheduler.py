@@ -2941,12 +2941,20 @@ def _sweep_pending_self_report_timeouts() -> int:
                 if evt_seq:
                     try:
                         from src.domains.runtime.agents.failure_info import build_failure_info
+                        from src.domains.runtime.engine.finish_reason import (
+                            FINISH_TIMEOUT,
+                        )
+                        _fi = build_failure_info(
+                            error_type="TimeoutError", phase="timeout",
+                            message=_why, exit_code=-1)
+                        # Issue #4902：超时截断必须显式落终态语义，不得靠
+                        # exit_code/-1 之外的字段缺失让读取侧误判为 completed。
+                        _fi.update({"finish_reason": FINISH_TIMEOUT, "terminal": True,
+                                    "stalled": False})
                         update_event_complete(
                             evt_seq, "failed", exit_code=-1,
                             completed_at=_now, result=_why[:200],
-                            failure_info=build_failure_info(
-                                error_type="TimeoutError", phase="timeout",
-                                message=_why, exit_code=-1))
+                            failure_info=_fi)
                     except Exception as _ee:
                         log.warning(f"pending timeout: event sync failed seq={evt_seq}: {_ee}")
                     try:
@@ -2992,8 +3000,9 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
             c = db.cursor()
             row = c.execute(
                 "SELECT event_seq, errors, runtime_id, pool_tag, pool_agent_type, agent_type "
-                "FROM agent_tasks WHERE id=? AND status='running' AND started_at=?",
-                (task_id, started_at)).fetchone()
+                "FROM agent_tasks WHERE id=? AND status='running' "
+                "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
+                (task_id, started_at, started_at)).fetchone()
             if not row:
                 db.commit()
                 return False
@@ -3010,11 +3019,12 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
                 "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, "
                 "created_at=?, errors=?"
                 f"{_qbs_sql} "
-                "WHERE id=? AND status='running' AND started_at=?",
+                "WHERE id=? AND status='running' "
+                "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
                 (_tag, _pool_type, datetime.now(timezone.utc).isoformat(),
                  json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False))
                 + _qbs_param
-                + (task_id, started_at))
+                + (task_id, started_at, started_at))
             if c.rowcount <= 0:
                 db.commit()
                 return False
@@ -3205,8 +3215,9 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
         with db_lock:
             row = db.cursor().execute(
                 "SELECT errors, runtime_id FROM agent_tasks "
-                "WHERE id=? AND status='running' AND started_at=?",
-                (task_id, started_at)).fetchone()
+                "WHERE id=? AND status='running' "
+                "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
+                (task_id, started_at, started_at)).fetchone()
             if not row:
                 return False
             _raw_errors, _runtime_id = row
@@ -3216,13 +3227,19 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
         log.warning(f"no_progress: finalize task {task_id} read failed: {e}")
         return False
     try:
+        # Issue #4902：无进展收口落 stalled 终态语义；若 errors 含确定性写权限
+        # 阻断证据，finish_reason 由终端推导归入 blocked_permission。
         update_task_status(
             task_id, "failed", exit_code=-1,
             completed_at=datetime.now(timezone.utc).isoformat(),
             errors=json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
+            failure_phase="stalled",
             cascade_trigger="sweeper",
             # 与扫描条件同源的乐观条件：本轮观察到的执行（started_at）仍是当前执行才收口
-            expect_started_at=started_at)
+            # [ghost-running] started_at 缺失的幽灵态用 IS NULL 语义匹配，传
+            # `started_at=?`（None）在 SQL 里恒假，收口会静默失败、行永远留着。
+            expect_started_at=(None if not str(started_at or "").strip() else started_at),
+            expect_started_at_is_null=(not str(started_at or "").strip()))
     except Exception as e:
         log.warning(f"no_progress: finalize task {task_id} failed: {e}")
         return False
@@ -3242,8 +3259,15 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
                      f"repeats={diagnostic.get('repeats')} "
                      f"steps={diagnostic.get('first_seq')}-{diagnostic.get('last_seq')}")
     else:
-        _err_text = (f"NO_PROGRESS(no_activity): silent {diagnostic.get('silent_sec')}s >= "
-                     f"threshold {diagnostic.get('threshold')}s")
+        # 复审：文案必须与真实触发判据一致——仅心跳缺失触发时不能写 no_activity。
+        _reason = str(diagnostic.get("reason") or "no_progress")
+        if _reason == "heartbeat_missing":
+            _err_text = (f"NO_PROGRESS(heartbeat_missing): heartbeat_age="
+                         f"{diagnostic.get('heartbeat_age')}s "
+                         f"stall={diagnostic.get('stall_reason', '')}")
+        else:
+            _err_text = (f"NO_PROGRESS({_reason}): silent {diagnostic.get('silent_sec')}s >= "
+                         f"threshold {diagnostic.get('threshold')}s")
     _fail_exec_for_agent_task(task_id, _err_text, error_code="NO_PROGRESS")
     try:
         from src.domains.insight.public import record_task_failed
@@ -3326,11 +3350,82 @@ def _task_no_progress_gate(task_id) -> bool:
     return _no_progress_termination_enabled(task)
 
 
+def _heartbeat_trustworthy(runtime_id, exec_mode=None) -> bool:
+    """心跳判据是否可信：仅远端（EXEC_MODE_REMOTE）任务采信 ``last_seen_at``。
+
+    Issue #4902 复审：远端引擎失联会降级本机 direct，但 ``agent_tasks.runtime_id``
+    仍指向失联 runtime；若继续采信心跳，健康的本机长任务会被误判 heartbeat_missing
+    回炉/收口。direct/降级路径一律返回 False（心跳按 unknown 处理），只保留
+    task_messages 进展判据。
+    """
+    if not runtime_id:
+        return False
+    try:
+        from src.domains.runtime.engine.service import (
+            runtime_execution_kind, EXEC_MODE_REMOTE,
+        )
+    except Exception as _e:
+        log.debug(f"no_progress: import execution kind failed: {_e}")
+        return False
+    if exec_mode is not None:
+        return exec_mode == EXEC_MODE_REMOTE
+    try:
+        return runtime_execution_kind(runtime_id) == EXEC_MODE_REMOTE
+    except Exception as _e:
+        log.debug(f"no_progress: resolve execution kind failed runtime={runtime_id}: {_e}")
+        return False
+
+
+def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
+    """读取任务最近心跳/进展并调用 ``liveness.stall_verdict``（双判据单一来源）。
+
+    Issue #4902 复审：双判据不能只停在定义/单测——生产 no-progress sweeper 每轮
+    用同一份判定。远端任务心跳缺失（runtime.last_seen_at 超窗）或无进展
+    （task_messages 超窗）任一命中即 stalled；direct/降级任务不采信心跳，
+    避免失联 runtime 的陈旧 last_seen_at 误杀健康长任务。
+    窗口取 ``liveness.heartbeat/progress_stall_window_seconds()`` 的同源配置，
+    不再把 no-progress 阈值同时当两个窗口（LIVENESS_* 配置必须在生产生效）。
+    """
+    from src.domains.runtime.engine import liveness
+    from src.domains.runtime.engine.task_activity import epoch_of, last_activity_epoch
+
+    last_progress = last_activity_epoch(cursor, task_id)
+    last_heartbeat = None
+    if _heartbeat_trustworthy(runtime_id, exec_mode):
+        try:
+            row = cursor.execute(
+                "SELECT last_seen_at FROM agent_runtimes WHERE id=?",
+                (runtime_id,)).fetchone()
+            if row and row[0]:
+                last_heartbeat = epoch_of(row[0])
+        except Exception as _e:
+            log.debug(f"no_progress: heartbeat read failed task={task_id}: {_e}")
+    return liveness.stall_verdict(
+        now_epoch=now_epoch,
+        last_heartbeat_epoch=last_heartbeat,
+        last_progress_epoch=last_progress,
+    )
+
+
+def _no_progress_reason(repeated, no_activity, stall) -> str:
+    """诊断 reason 与实际触发判据一致（Issue #4902 复审）。
+
+    仅心跳缺失触发时不得误标 no_activity；指纹命中优先 repeated_step，
+    其余取 ``stall_reason`` 的首个判据（heartbeat_missing / no_progress）。
+    """
+    if repeated:
+        return "repeated_step"
+    if no_activity:
+        return "no_activity"
+    stall_reason = str((stall or {}).get("stall_reason") or "")
+    return stall_reason.split("+", 1)[0] if stall_reason else "no_activity"
+
+
 def _sweep_no_progress_tasks(now_epoch=None) -> int:
     """Issue #2793：running 无新日志/无进展超时自愈巡检。
 
     判据：status='running' ∧ started_at 距今 ≥ no_progress_timeout_sec ∧ 窗口内
-    无 task_messages 产出（task_activity.has_no_recent_activity，与
+    无 task_messages 产出（``liveness.stall_verdict`` 无进展判据，与
     has_recent_activity 共用活跃度口径，SQL 内不对时间列做函数运算）。命中后：
       1. 未达 `no_progress_retries` 上限 → 写 NO_PROGRESS_REQUEUE 诊断并原子回炉一次
          （按 _do_requeue 惯例复位 runtime_id/attempts/信号字段并回填 pool_tag，
@@ -3347,9 +3442,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     返回本轮成功重派次数。
     """
     from src.domains.runtime.engine import task_timeout as tt
-    from src.domains.runtime.engine.task_activity import (
-        has_no_recent_activity, repeated_tool_steps,
-    )
+    from src.domains.runtime.engine.task_activity import repeated_tool_steps
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, _append_task_error, parse_task_errors,
     )
@@ -3365,7 +3458,8 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             # 显式 fetchall（不依赖 cursor 隐式迭代协议）：MySQLCompatCursor 曾缺
             # __iter__ → list(cursor) 在 MySQL 后端必抛 TypeError，扫描整体失效（Issue #3772）。
             c.execute(
-                "SELECT id, event_seq, runtime_id, started_at, skill, repo_key, env_extra, errors "
+                "SELECT id, event_seq, runtime_id, started_at, created_at, "
+                "skill, repo_key, env_extra, errors "
                 "FROM agent_tasks WHERE status='running'")
             rows = c.fetchall()
     except Exception as e:
@@ -3375,7 +3469,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     _reset_no_progress_scan_failure_streak()
     requeued = 0
     for row in rows or []:
-        tid, evt_seq, _rt_id, started_at, skill, repo_key, env_extra, errors = row
+        tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key, env_extra, errors = row
         task = {"skill": skill or "", "repo_key": repo_key or "",
                 "env_extra": env_extra or "{}"}
         try:
@@ -3387,8 +3481,16 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         except Exception:
             continue
         _started = _parse_iso_aware(started_at)
+        # [ghost-running] started_at 缺失的 running 行不得再被跳过：它既可能无引擎
+        # （重派复位 runtime_id=0）也无计时起点，跳过就等于永久放弃回收，而 claim 的
+        # 串行子查询仍把它当「同 Issue 正在执行」，该 Issue 后续任务永远排不上。
+        # 兜底口径：用 created_at（重派时会被刷新为回炉时刻）计时，并在诊断里标注。
+        _started_missing = False
         if _started is None:
-            continue  # 信息不足不判死（started_at 缺失/解析失败）
+            _started = _parse_iso_aware(created_at)
+            if _started is None:
+                continue  # started_at 与 created_at 都不可解析，信息不足不判死
+            _started_missing = True
         silent_sec = now - _started.timestamp()
         if silent_sec < threshold:
             continue
@@ -3400,14 +3502,29 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         try:
             with db_lock:
                 _cursor = db.cursor()
-                no_activity = has_no_recent_activity(
-                    _cursor, tid, threshold, now_epoch=now)
+                # Issue #4902：心跳缺失 OR 无进展双判据（与既有活跃度/指纹判据并列）。
+                # 心跳仅远端任务采信，direct/降级按 unknown（见 _heartbeat_trustworthy）。
+                _exec_mode = None
+                if _rt_id:
+                    try:
+                        from src.domains.runtime.engine.service import runtime_execution_kind
+                        _exec_mode = runtime_execution_kind(_rt_id)
+                    except Exception as _ee:
+                        log.debug(f"no_progress: execution kind resolve failed for {tid}: {_ee}")
+                # 复审：stall_verdict 已读取 last_activity_epoch，活跃度判据直接复用
+                # 同一次扫描结果，避免每任务重复扫两遍 task_messages。
+                _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
+                                             exec_mode=_exec_mode)
+                _progress_age = _stall.get("progress_age")
+                # 与 has_recent_activity 同口径：窗口内（age <= threshold）仍有进展。
+                no_activity = (_progress_age is None
+                               or float(_progress_age) > float(threshold))
                 if not no_activity and repeat_steps > 0:
                     repeated = repeated_tool_steps(
                         _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
         except Exception:
             continue
-        if not no_activity and repeated is None:
+        if not no_activity and repeated is None and not _stall.get("stalled"):
             continue
         errs = parse_task_errors(errors)
         if not enabled:
@@ -3451,12 +3568,15 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             _final_diag = {
                 "error_code": "NO_PROGRESS_FAILED",
                 "task_id": tid,
-                "reason": "repeated_step" if repeated else "no_activity",
+                "reason": _no_progress_reason(repeated, no_activity, _stall),
                 "silent_sec": round(silent_sec),
                 "threshold": threshold,
                 "requeues": len(prior),
                 "limit": limit,
-                "note": "no-progress requeue limit reached; "
+                "started_at_missing": _started_missing,
+                "stall_reason": _stall.get("stall_reason", ""),
+                "heartbeat_age": _stall.get("heartbeat_age"),
+                "progress_age": _stall.get("progress_age"),                "note": "no-progress requeue limit reached; "
                         "task finalized as failed(reason=no_progress)",
             }
             if repeated:
@@ -3477,17 +3597,20 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 log.warning(
                     f"no_progress: task {tid} finalized as failed(reason=no_progress) "
                     f"after {len(prior)} requeue(s); "
-                    f"reason={'repeated_step' if repeated else 'no_activity'} {_detail}")
+                    f"reason={_no_progress_reason(repeated, no_activity, _stall)} {_detail}")
             continue
         diagnostic = {
             "error_code": "NO_PROGRESS_REQUEUE",
             "task_id": tid,
-            "reason": "repeated_step" if repeated else "no_activity",
+            "reason": _no_progress_reason(repeated, no_activity, _stall),
             "silent_sec": round(silent_sec),
             "threshold": threshold,
             "attempt": len(prior) + 1,
             "limit": limit,
-            "superseded_started_at": started_at,
+            "started_at_missing": _started_missing,
+            "stall_reason": _stall.get("stall_reason", ""),
+            "heartbeat_age": _stall.get("heartbeat_age"),
+            "progress_age": _stall.get("progress_age"),            "superseded_started_at": started_at,
             "note": "running task showed no progress within threshold; old execution "
                     "superseded (started_at reset) and requeued once",
         }
@@ -3832,6 +3955,13 @@ async def scheduler_loop():
                             log.info("env_extra re-encrypt sweep: %s", _env_res)
         except Exception as _ee:
             log.warning(f"Autopilot env_extra re-encrypt sweep error: {_ee}")
+        # Issue #4412：静默停摆可观测性巡检——按有效进展信号判 stalled 并留痕/通知，
+        # 不重派（重派由上面的 #2793 巡检负责，两者职责分离）。
+        try:
+            from src.domains.runtime.engine.stall_observe import sweep_stall_observability
+            await asyncio.to_thread(sweep_stall_observability)
+        except Exception as _so:
+            log.warning(f"Autopilot stall observability sweep error: {_so}")
 
         await asyncio.sleep(_SCHEDULER_INTERVAL)
 

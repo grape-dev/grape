@@ -32,6 +32,10 @@ class _Adapter:
 
 
 def _run(monkeypatch, info, provider="gitlab"):
+    # 模板源仓预检（源平台/凭据/可达性）不属于本用例范围：这里只锁身份取值后
+    # 是否推进到建仓步骤，预检置空以免 stub 模板（无 source_repo/source_platform）
+    # 提前 400 掩盖被测行为。
+    monkeypatch.setattr(T, "precheck_template_source", lambda *a, **k: None)
     monkeypatch.setattr(T, "_find_template",
                         lambda tid: {"template": {"id": "tpl", "default_repo_name": "demo-x",
                                                   "description": ""}})

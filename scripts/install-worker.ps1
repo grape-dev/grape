@@ -29,6 +29,8 @@ $ErrorActionPreference = "Stop"
 
 # #2789：外部继承的 PYTHONPATH 会遮蔽安装目录的 src，安装全程先清空。
 if (Test-Path Env:PYTHONPATH) { Remove-Item Env:PYTHONPATH }
+# Issue #4479：异版本 PYTHONHOME 会让 venv 解释器加载错标准库（SRE module mismatch）。
+if (Test-Path Env:PYTHONHOME) { Remove-Item Env:PYTHONHOME }
 
 # Issue #429: pip 版本检查提示（stderr，如 "[notice] A new release of pip is available"）
 # 在 Stop 模式下经 2>$null/2>&1 重定向会被包装成错误记录并终止脚本。从源头禁用该提示；

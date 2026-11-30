@@ -1370,6 +1370,8 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            "installation_repo_app_ids_any", "installation_repo_keys_by_app_any",
            # IM 通知扇出目标解析（runtime/im/notify.py；任意拓扑）
            "installation_user_active_rows_any", "installation_p2p_chat_ids_any",
+           # 扫码换机器人：定位新安装 + 迁旧安装的身份绑定（runtime/im/engine_wiring）
+           "installation_id_by_user_app_any", "sender_identities_by_installation",
            # 互动卡片台账（runtime/im/engine/outbound_cards.py；任意拓扑）
            "outbound_card_put_any", "outbound_card_chat_row_any",
            "delete_feishu_onboard_task_any",
@@ -2548,6 +2550,14 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, channel_type, config FROM grape_t_channel_installation "
         "WHERE scope='user' AND owner_user_id=? AND status='active' "
         "ORDER BY updated_at DESC"),
+    # 扫码换新机器人后退役旧安装用：按 app 定位刚 upsert 出来的那条，以及迁身份时列旧行
+    "installation_user_id_by_app": (
+        "SELECT id FROM grape_t_channel_installation "
+        "WHERE legacy_app_id=? AND scope='user' AND owner_user_id=? AND status='active' "
+        "ORDER BY updated_at DESC LIMIT 1"),
+    "installation_sender_identities": (
+        "SELECT platform_user_id, platform_stable_user_id, user_id "
+        "FROM grape_t_channel_sender_identity WHERE installation_id=?"),
     "chat_binding_p2p_channels": (
         "SELECT channel_chat_id FROM grape_t_channel_chat_session_binding "
         "WHERE installation_id=? AND chat_type='p2p' AND channel_chat_id<>'' "
@@ -2890,10 +2900,13 @@ _ANY_QUERIES: dict[str, str] = {
     # 谓词与 COALESCE 与调用方原语句逐字一致；「是否过期」不在 SQL 判（写侧存在
     # 空格与 ISO 8601 两种口径，字符串比大小会把 ISO 行判成永远未过期），交调用方
     # 解析时间后判定。
+    # 读 installation_id 之外还读 lease_key：租约行有两条写入口，`acquire_channel_lease`
+    # （runtime public 包装路径）只写 lease_key + channel_type、installation_id 留空，
+    # 只按列过滤会让这批「明明有主」的渠道在 IM 页显示成「已配置 · 未连接」。
     "live_channel_lease_owners": (
-        "SELECT installation_id, COALESCE(lease_owner,''), COALESCE(lease_expires_at,'') "
-        "FROM grape_t_channel_lease "
-        "WHERE installation_id<>'' AND COALESCE(lease_owner,'')<>''"),
+        "SELECT lease_key, COALESCE(installation_id,''), COALESCE(lease_owner,''), "
+        "COALESCE(lease_expires_at,'') "
+        "FROM grape_t_channel_lease WHERE COALESCE(lease_owner,'')<>''"),
     # ── 互动卡片台账（grape_t_channel_outbound_card 归 mgmt；runtime/im/engine/
     # outbound_cards 的钉钉 outTrackId → 会话映射）──────────────────────────────
     # 与上方 W3 `upsert_outbound_card`（outbox 投递状态机）**分开登记**：那条是
@@ -4778,21 +4791,25 @@ def acquire_channel_lease(lease_key: str, token: str, owner: str = "",
     expires = (now + timedelta(seconds=int(ttl_seconds))).isoformat()
     stamp = now.isoformat()
     with _any_cursor(write=True) as c:
+        # installation_id 必须一起落：IM 页的「已连接」按 installation_id 匹配租约行，
+        # 只写 lease_key 会让拿到锁的渠道显示成「已配置 · 未连接」（历史行就地补写）。
+        ctype, _sep, inst_id = lease_key.partition(":")
         cur = c.execute(
             "UPDATE grape_t_channel_lease SET lease_token=?, lease_owner=?, "
-            "lease_expires_at=?, lease_acquired_at=IFNULL(lease_acquired_at, ?), updated_at=? "
+            "lease_expires_at=?, lease_acquired_at=IFNULL(lease_acquired_at, ?), updated_at=?, "
+            "installation_id=CASE WHEN installation_id IS NULL OR installation_id='' "
+            "THEN ? ELSE installation_id END "
             "WHERE lease_key=? AND (lease_token IS NULL OR lease_token=? "
             "OR lease_expires_at IS NULL OR lease_expires_at < ?)",
-            (token, owner, expires, stamp, stamp, lease_key, token, stamp))
+            (token, owner, expires, stamp, stamp, inst_id, lease_key, token, stamp))
         if int(getattr(cur, "rowcount", 0) or 0) > 0:
             return True
         try:
             c.execute(
                 "INSERT INTO grape_t_channel_lease "
-                "(lease_key, channel_type, lease_token, lease_owner, lease_expires_at, "
-                "lease_acquired_at, updated_at) VALUES (?,?,?,?,?,?,?)",
-                (lease_key, lease_key.split(":")[0] if ":" in lease_key else "", token,
-                 owner, expires, stamp, stamp))
+                "(lease_key, channel_type, installation_id, lease_token, lease_owner, "
+                "lease_expires_at, lease_acquired_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (lease_key, ctype, inst_id, token, owner, expires, stamp, stamp))
             return True
         except Exception:  # noqa: BLE001 - 并发抢占时主键冲突即为失败
             return False
@@ -5755,8 +5772,16 @@ def live_channel_lease_owners(cursor: Any = None) -> dict:
         c.execute(_any_sql("live_channel_lease_owners"))
         rows = c.fetchall() or []
     now = datetime.now(timezone.utc)
-    return {str(r[0]): str(r[1] or "") for r in rows
-            if _lease_expiry_alive(r[2], now)}
+    out: dict[str, str] = {}
+    for row in rows:
+        lease_key, inst_id, owner, expires = (str(row[0] or ""), str(row[1] or ""),
+                                              str(row[2] or ""), str(row[3] or ""))
+        # installation_id 列可能为空（另一条写入口只落 lease_key），回落到 key 的右半段
+        rid = inst_id or (lease_key.split(":", 1)[1] if ":" in lease_key else "")
+        if not rid or not owner or not _lease_expiry_alive(expires, now):
+            continue
+        out[rid] = owner
+    return out
 
 
 def installation_status(installation_id: str):
@@ -6050,6 +6075,22 @@ def installation_user_active_rows_any(owner_user_id: Any, cursor: Any = None) ->
     with _owner_cursor(cursor) as c:
         c.execute(_any_sql("installation_user_active_rows"), (str(owner_user_id),))
         return [tuple(r) for r in (c.fetchall() or [])]
+
+
+def installation_id_by_user_app_any(app_id: str, owner_user_id: str) -> str:
+    """按 (app, owner) 取 active user 轨安装 id（扫码换机器人后定位新行）；无行返回空串。"""
+    if not app_id or not owner_user_id:
+        return ""
+    row = read_one_any("installation_user_id_by_app", (str(app_id), str(owner_user_id)))
+    return str(row[0]) if row and row[0] else ""
+
+
+def sender_identities_by_installation(installation_id: str) -> list[tuple]:
+    """某安装下的身份绑定行 (platform_user_id, platform_stable_user_id, user_id)。"""
+    if not installation_id:
+        return []
+    return [tuple(r) for r in read_all_any("installation_sender_identities",
+                                           (str(installation_id),))]
 
 
 def installation_p2p_chat_ids_any(installation_id: Any, cursor: Any = None) -> list[tuple]:
@@ -6758,6 +6799,18 @@ def get_managed_repos(user_id: int, org_id: int = 0, personal_org: bool = False)
     from src.domains.mgmt.user.db import get_managed_repos as _impl
 
     return _impl(user_id, org_id, personal_org)
+
+
+def list_owned_managed_repos(owner_names: list[str]) -> list[str]:
+    """已托管且 `repo_owner` 命中给定账号名的仓库 key（`user_repos` 缓存缺失时的兜底归属）。
+
+    背景：`user_repos` 是 VCS 同步出来的缓存，同步失败/仓库从没进过用户列表时，
+    本人名下的托管仓库会**在可见性口径里凭空消失**（告警、可观测性全跟着看不见）。
+    托管关系本身（`managed_repos`）才是硬事实，这里只按 owner 归属补这一层。
+    """
+    from src.domains.mgmt.user.db import list_owned_managed_repos as _impl
+
+    return _impl(owner_names)
 
 
 def webhook_state(repo_key: str) -> str:

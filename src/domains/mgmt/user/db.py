@@ -617,6 +617,21 @@ CREATE TABLE IF NOT EXISTS user_repos (
 )
 """
 
+# ====== 用户项目关注表（grape_t_user_repo_favorites，Issue #4962）======
+# 关注是**用户级持久状态**，不能寄存在 user_repos 缓存（save_user_repos 会按平台
+# 先删后写，关注标记会被同步冲掉）。按 (user_id, repo_key) 单独存时间戳：
+# 关注组内按 favorite_at 倒序（最近关注在前），未关注组沿用列表默认顺序。
+_USER_REPO_FAVORITES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_user_repo_favorites (
+    -- 关联以全局唯一标识为锚：主键 user_id 可能是 uuid7（TEXT），不能声明成 INTEGER——
+    -- MySQL 会把 '2ec8bad0-…' 强转成 2，把 A 用户的关注写到 id=2 的 B 用户名下。
+    user_id TEXT NOT NULL,
+    repo_key TEXT NOT NULL,               -- 与 user_repos 同口径（含平台前缀）
+    favorite_at TEXT NOT NULL DEFAULT '', -- UTC 'YYYY-MM-DD HH:MM:SS'
+    PRIMARY KEY (user_id, repo_key)
+)
+"""
+
 def _migrate_repo_key_tables():
     """repo_key 统一整改迁移（幂等）。
 
@@ -2054,6 +2069,29 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
             # Issue #4241：实际注册 hook 地址（空=存量未回填，判 unknown 不误报）
             "webhook_url": (r[19] or "") if len(r) > 19 else "",
         } for r in rows]
+
+
+def list_owned_managed_repos(owner_names: list[str]) -> list[str]:
+    """已托管且 `repo_owner` 命中给定账号名的仓库 key（`user_repos` 缓存缺失时的兜底归属）。
+
+    `user_repos` 是 VCS 同步产物，漏同步时本人名下仓库会在可见性口径里消失；
+    托管关系（`managed_repos`）是硬事实，按 owner 名兜底补齐。
+    """
+    names = sorted({str(n or "").strip().lower() for n in (owner_names or []) if str(n or "").strip()})
+    if not names:
+        return []
+    ph = ",".join("?" * len(names))
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_owner) IN ({ph})",
+                      tuple(names))
+            rows = c.fetchall()
+            _mg_db.commit()
+        return sorted({str(r[0]) for r in rows if r and r[0]})
+    except Exception as e:
+        log.warning(f"list_owned_managed_repos failed: {e}")
+        return []
 
 
 def update_managed_repo_admin(user_id: int, repo_key: str, is_admin: bool) -> bool:
@@ -3686,14 +3724,33 @@ def normalize_webhook_address(url: str) -> str:
     return f"{_scheme}://{_netloc}{_path}"
 
 
+def webhook_authority_provider(repo_key: str) -> str:
+    """repo_key → 该仓平台的 webhook 权威路径提供方（无前缀按 gitcode）。
+
+    Issue #4241 补：权威地址必须按仓库自己的平台重建。不带 provider 时权威地址恒为
+    get_webhook_url() 的 gitcode 路径，GitHub（及 gitee/gitlab）仓的 hook 明明注册在
+    /webhook/github，却被拿去和 /webhook/gitcode 比对，恒判 stale（修复入口于是把
+    本来健康的 hook 反复删了重建）。
+    """
+    from src.kernel.repo_key import parse_repo_key
+    try:
+        return parse_repo_key(repo_key or "")[0] or "gitcode"
+    except Exception:  # noqa: BLE001 - 脏 key 只影响判定精度，不能把三态判定打崩
+        return "gitcode"
+
+
 def webhook_state_for_row(webhook_id: int, registered_url: str,
-                          authority_url: str = "") -> str:
+                          authority_url: str = "", provider: str = "") -> str:
     """Issue #4241 三态判定（纯函数，零远程调用）：ok / stale / absent / unknown。
 
     - absent：webhook_id 为空/0（从未建立 hook）
     - unknown：已建 hook 但落盘地址为空（存量行）或权威地址未配置——无判据，不误报 stale
     - stale：落盘地址与权威地址前缀不一致（地址漂移，实际投递大概率已坏）
     - ok：落盘地址与权威地址一致（含 hook 全路径 == 权威基址 + 平台路径）
+
+    provider 传了就按该平台重建权威路径（/webhook/github 等）。不带 provider 时
+    权威地址恒为 get_webhook_url() 的 gitcode 路径，导致 GitHub（及 gitee/gitlab）
+    仓库的 hook 明明注册在 /webhook/github，却被判成 stale。
     """
     try:
         _hid = int(webhook_id or 0)
@@ -3704,8 +3761,10 @@ def webhook_state_for_row(webhook_id: int, registered_url: str,
     _registered = normalize_webhook_address(registered_url)
     if not _registered:
         return "unknown"
-    _authority = normalize_webhook_address(authority_url if authority_url
-                                           else get_webhook_url())
+    _auth_raw = authority_url if authority_url else get_webhook_url()
+    if provider:
+        _auth_raw = _rebuild_webhook_url_for_provider(_auth_raw, provider)
+    _authority = normalize_webhook_address(_auth_raw)
     if not _authority:
         return "unknown"
     if _registered == _authority or _registered.startswith(_authority + "/"):
@@ -3743,7 +3802,8 @@ def webhook_state(repo_key: str) -> str:
         return "unknown"
     if not row:
         return "absent"
-    return webhook_state_for_row(row[0], row[1], get_webhook_url())
+    return webhook_state_for_row(row[0], row[1], get_webhook_url(),
+                                 provider=webhook_authority_provider(repo_key))
 
 
 def detect_webhook_from_host(host: str, forwarded_host: str = "", forwarded_proto: str = "") -> str:
@@ -4236,6 +4296,48 @@ def init_user_repos_table():
         db.execute(_USER_REPOS_DDL)
         _mg_db.commit()
 
+def _ensure_favorites_user_id_text():
+    """把历史建成的 INTEGER user_id 改成文本列（幂等；SQLite 动态类型跳过）。
+
+    Issue #4962：uuid 主键写入 int 列会被 MySQL 静默转成数字前缀（'2ec8bad0-…' → 2），
+    造成关注记录串到别的用户名下。只在 MySQL 方言下执行（SQLite 动态类型无需改列），
+    列已是文本则 no-op。
+    """
+    from src.kernel.mysql_compat import get_db_backend
+    if get_db_backend() != "mysql":
+        return
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute("SHOW COLUMNS FROM grape_t_user_repo_favorites LIKE 'user_id'")
+            row = c.fetchone()
+            if not row:
+                return
+            _type = str(row[1] or "").lower()
+            if "char" in _type or "text" in _type:
+                return
+            # 放宽到 VARCHAR(191)（与 mysql_compat 对 TEXT 主键的映射同口径）
+            c.execute("ALTER TABLE grape_t_user_repo_favorites "
+                      "MODIFY COLUMN user_id VARCHAR(191) NOT NULL")
+            _mg_db.commit()
+            log.info("[DDL] grape_t_user_repo_favorites.user_id widened to VARCHAR(191) "
+                     "(was %s) — Issue #4962 uuid anchor", _type)
+    except Exception as e:  # noqa: BLE001 - 权限/DDL 失败不阻断启动，但必须能在日志里看见
+        # MySQL 侧改列失败 = uuid 主键仍会落进 int 列（关注串号），所以用 error 而不是 debug。
+        log.error("grape_t_user_repo_favorites.user_id widen FAILED on mysql: %s", e)
+
+
+def init_user_repo_favorites_table():
+    """建用户项目关注表（Issue #4962）：归 mgmt，非 owner 进程跳过。"""
+    from src.kernel import table_ownership as _own_tbl
+    if _own_tbl.should_skip("grape_t_user_repo_favorites"):
+        log.info("[DDL_SKIP] `grape_t_user_repo_favorites`: owner=mgmt，非本域进程不建表")
+        return
+    with db_lock:
+        db.execute(_USER_REPO_FAVORITES_DDL)
+        _mg_db.commit()
+    _ensure_favorites_user_id_text()
+
 def save_user_repos(user_id: int, repos: list[dict], providers: list[str] | None = None):
     """批量写入用户仓库缓存（repos 元素含 full_name/owner/name/...，full_name 无前缀）
 
@@ -4292,6 +4394,67 @@ def get_user_repos(user_id: int, org_id: str = "") -> list[dict]:
             for r in c.fetchall()
         ]
 
+def has_user_repo_row(user_id: "int | str", repo_key: str) -> bool:
+    """该用户的仓库列表里是否有这条仓库（Issue #4962：关注写入的存在性判据）。
+
+    `user_repos` 是 /repos/member 的直接来源、/repos/managed 的 JOIN 来源，所以
+    「缓存里有这一行」== 「用户在列表/下拉里点得到」。判不出（空 key）按不可见处理，
+    避免只凭 <provider>:<owner>/<repo> 形状就能给任意仓库写关注行。
+    """
+    rk = str(repo_key or "").strip()
+    if not rk:
+        return False
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT 1 FROM user_repos WHERE user_id=? AND repo_key=? LIMIT 1", (user_id, rk))
+        return bool(c.fetchone())
+
+
+def get_user_repo_favorites(user_id: "int | str") -> dict:
+    """读取用户已关注项目：{repo_key: favorite_at}（Issue #4962）。
+
+    一次查询供列表批量标注 is_favorite/favorite_at，避免逐行 N+1。
+    """
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("SELECT repo_key, favorite_at FROM grape_t_user_repo_favorites WHERE user_id=?",
+                  (user_id,))
+        return {r[0]: (r[1] or "") for r in c.fetchall()}
+
+def set_user_repo_favorite(user_id: "int | str", repo_key: str, favorite: bool = True) -> dict:
+    """关注/取消关注项目（幂等 set，Issue #4962）。
+
+    - 关注：已存在则**保留原 favorite_at**（重复关注不改变排序位次），返回当前状态；
+    - 取消：删除关注行，行不存在也视为成功（重复取消幂等）。
+    """
+    rk = str(repo_key or "").strip()
+    if favorite:
+        now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "INSERT OR IGNORE INTO grape_t_user_repo_favorites (user_id, repo_key, favorite_at) "
+                "VALUES (?,?,?)", (user_id, rk, now))
+            _mg_db.commit()
+            c.execute(
+                "SELECT favorite_at FROM grape_t_user_repo_favorites WHERE user_id=? AND repo_key=?",
+                (user_id, rk))
+            row = c.fetchone()
+        return {"repo_key": rk, "is_favorite": True, "favorite_at": (row[0] if row else now)}
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("DELETE FROM grape_t_user_repo_favorites WHERE user_id=? AND repo_key=?",
+                  (user_id, rk))
+        _mg_db.commit()
+    return {"repo_key": rk, "is_favorite": False, "favorite_at": ""}
+
+def clear_user_repo_favorites(user_id: "int | str") -> None:
+    """清除用户关注记录（账号注销等收尾路径使用；日常取消关注走 set_user_repo_favorite）。"""
+    with db_lock:
+        c = _mg_db.cursor()
+        c.execute("DELETE FROM grape_t_user_repo_favorites WHERE user_id=?", (user_id,))
+        _mg_db.commit()
+
 def mark_user_repo_join(user_id: int, repo_key: str, is_join: bool = True, is_admin: bool = False):
     """标记用户已加入某仓库（user_repos.is_join），无对应缓存行则插入最小记录。"""
     from src.kernel.repo_key import parse_repo_key
@@ -4329,10 +4492,19 @@ def invalidate_user_repos(user_id: "str | int"):
         _mg_db.commit()
 
 
-def clear_user_repos(user_id: int):
-    """清除用户仓库缓存"""
+def clear_user_repos(user_id: "str | int"):
+    """清除用户仓库缓存（物理删除；仅账号注销等收尾路径使用，日常改 invalidate_user_repos）。
+
+    写路径与同表其它原语一致走 `_mg_db.cursor()` + `_mg_db.commit()`：
+    - 三库拓扑（route_of("mgmt")=="domain"）下 main `db` 连的是本进程库，对 mgmt 表执行
+      DELETE 会「no such table」（或删错库），物理清除静默失效、行残留；
+    - 单库/本域路由下 `_mg_db.cursor()` 委托进程主库（sqlite deferred 事务），
+      域连接自 autocommit 但主库不是 —— 两种情况都要在 execute 后显式 commit，
+      否则清除留在未提交事务里，只能靠后续同连接的 commit 偶然兜底。
+    """
     with db_lock:
-        db.execute("DELETE FROM user_repos WHERE user_id=?", (user_id,))
+        c = _mg_db.cursor()
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (user_id,))
         _mg_db.commit()
 
 def has_user_repos(user_id: int) -> bool:
@@ -4343,6 +4515,7 @@ def has_user_repos(user_id: int) -> bool:
         return c.fetchone()[0] > 0
 
 init_user_repos_table()
+init_user_repo_favorites_table()
 
 def save_backend_agents(agents: list[dict], scope: str = "global", owner_id: str = "", host_name: str = ""):
     """[兼容别名] 见 save_agent_runtimes"""

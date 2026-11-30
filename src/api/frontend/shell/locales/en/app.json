@@ -321,6 +321,8 @@
     "beta_form_case_startup": "Startup",
     "beta_form_case_data_short": "Data",
     "beta_form_reason": "Reason",
+    "beta_form_reason_placeholder": "Tell us why you want to join (required)",
+    "beta_form_reason_required": "Please enter your application reason",
     "beta_form_submit": "Submit",
     "whitelist_title": "Beta Access Required",
     "whitelist_desc": "Your {{platform}} account{{username}} does not have beta access yet.",
@@ -351,7 +353,16 @@
     "gitee_login": "Gitee",
     "huawei_login": "Huawei Cloud",
     "oauth_title": "Sign in with {name}",
-    "oauth_title_huawei": "Sign in with Huawei ID"
+    "oauth_title_huawei": "Sign in with Huawei ID",
+    "beta_form_email_code": "Email verification code",
+    "beta_form_email_code_placeholder": "Enter the code",
+    "beta_form_send_code": "Send code",
+    "beta_form_resend_code": "Resend in {n}s",
+    "beta_form_code_sent": "Verification code sent, please check your inbox",
+    "beta_form_send_code_failed": "Failed to send the code: ",
+    "beta_form_email_code_hint": "Verify your email before submitting. After the account is created it becomes your account security email.",
+    "beta_form_email_code_skipped": "Email verification is currently disabled, so you can submit directly.",
+    "beta_email_code_required": "Please enter the email verification code"
   },
   "repo": {
     "select": "Select repository...",
@@ -363,6 +374,8 @@
     "forbidden": "No access to this repository; back to the repository lobby",
     "org_repo": "Organization repo",
     "org_group": "Organization",
+    "search_placeholder": "Search repositories",
+    "no_match": "No matching repositories",
     "org_project": "Organization project"
   },
   "toast": {
@@ -461,7 +474,11 @@
     "context_collapse": "Collapse",
     "field_issue": "Related Issue",
     "issue_none": "None",
-    "issue_progress": "Progress: {status}"
+    "issue_progress": "Progress: {status}",
+    "field_channel": "Channel",
+    "field_os": "OS",
+    "field_plugin_version": "Plugin version",
+    "value_unknown": "Unknown"
   },
   "back_home": "← Repo Hub",
   "pipeline": {
@@ -762,7 +779,9 @@
     "pat_expires_soon": "PAT expires in {days} days ({date}) - rotate it soon",
     "pat_expires_expired": "PAT expired on {date}; repo sync and agent tasks will fail until you rotate it",
     "beta_hint_text": "This capability is in beta. Please apply for the beta whitelist before using it.",
-    "beta_hint_apply": "Apply for beta whitelist"
+    "beta_hint_apply": "Apply for beta whitelist",
+    "beta_email_synced": "Your beta application email {email} has been linked as your account security email and can be used for email login and password recovery.",
+    "beta_email_conflict": "Your beta application email {email} was not automatically applied to your current security email (another usable email already exists, or this email is taken). Change your email manually if you want to use it."
   },
   "error": {
     "TOKEN_EXPIRED": "Your token has expired or been revoked. Please re-bind your token in Settings.",

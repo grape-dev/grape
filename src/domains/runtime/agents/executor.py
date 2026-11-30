@@ -753,6 +753,10 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
         env["AGENT_NAME"] = agent_name
     if env_extra:
         env.update(env_extra)
+    # Issue #4479：引擎子进程 env 剥离 PYTHONHOME/PYTHONPATH（env_extra 可能显式下发或
+    # 由 os.environ 继承）——否则 agent shell 里的 grape 启动即 SRE module mismatch。
+    from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
+    sanitize_engine_env(env)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
                                 repo_key=repo_key, label=label,
                                 backend_name=(getattr(backend, "name", "") or ""))
@@ -1316,6 +1320,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         env["AGENT_NAME"] = agent_name
     if env_extra:
         env.update(env_extra)
+    # Issue #4479：引擎子进程 env 剥离 PYTHONHOME/PYTHONPATH（同 aishell 路径口径）。
+    from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
+    sanitize_engine_env(env)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
                                 repo_key=repo_key, label=label,
                                 backend_name=(getattr(backend, "name", "") or ""))
@@ -2251,14 +2258,73 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
     import threading as _threading
     from src.domains.runtime.agents.backend_protocol import ProtocolAware, CloudBackendProvider, PTYAware, SessionStaleDetector
 
-    # 后台 refresh 线程——防止 agent 长时间执行时沙箱超时（3600s）
+    # 后台 refresh 线程——防止 agent 长时间执行时沙箱超时
     _refresh_stop = _threading.Event()
 
+    # [Issue #4453 W3 租约 + 硬上限] 续租语义三件套（仅云沙箱分支，普通 worker 不进这里）：
+    #   ① 租期 900s、每 180s 续一次（5x 余量），并写盘上账本 lease_expires_at——
+    #      服务端/收割线程据此判活（「没有连接」不等于死，CubeSandbox 是常驻 microVM）；
+    #   ② 硬上限 CLOUD_WORKER_SANDBOX_MAX_LIFETIME（默认 4h）：超时即 kill 箱并置位，
+    #      由主循环以「lease hard deadline exceeded」明确 fail 任务，不再无限续命；
+    #   ③ 续租失败只留痕（平台抖动不该把正常任务杀掉），硬上限才是唯一的强制终止。
+    def _lease_env_int(name: str, default: int) -> int:
+        try:
+            return max(1, int(os.environ.get(name, str(default))))
+        except Exception:  # noqa: BLE001 - 脏值按默认
+            return default
+
+    _lease_ttl = _lease_env_int("CLOUD_WORKER_SANDBOX_LEASE_TTL", 900)
+    _refresh_period = _lease_env_int("CLOUD_WORKER_SANDBOX_REFRESH_INTERVAL", 180)
+    _hard_deadline_default = time.time() + _lease_env_int(
+        "CLOUD_WORKER_SANDBOX_MAX_LIFETIME", 14400)
+    _hard_deadline_hit = _threading.Event()
+    _sb_sid = getattr(sandbox, "_sandbox_id", "") or ""
+
+    def _ledger_or_none():
+        """盘上账本（无实例锚时 None——记账跳过不报错，红线 X4/W3）。"""
+        try:
+            from src.domains.runtime.agents.sandbox.ledger import get_ledger
+            return get_ledger()
+        except Exception as _le:  # noqa: BLE001
+            log.debug(f"{label}ledger unavailable: {_le}")
+            return None
+
     def _refresh_loop():
-        while not _refresh_stop.wait(180):  # 每 3 分钟 refresh 一次
+        while not _refresh_stop.wait(_refresh_period):
+            _lg = _ledger_or_none()
+            _rec = _lg.get(sandbox_id=_sb_sid) if (_lg is not None and _sb_sid) else None
             try:
-                sandbox.refresh(duration=300)
-                log.debug(f"{label}cloud sandbox refreshed")
+                _hard_deadline = float((_rec or {}).get("hard_deadline") or _hard_deadline_default)
+            except Exception:  # noqa: BLE001 - 脏值按本地默认
+                _hard_deadline = _hard_deadline_default
+            if time.time() > _hard_deadline:
+                log.error(f"{label}sandbox lease hard deadline exceeded "
+                          f"({int(time.time() - _hard_deadline)}s over), killing {_sb_sid}")
+                _kill_ok = False
+                try:
+                    sandbox.kill()
+                    _kill_ok = True
+                except Exception as _ke:  # noqa: BLE001
+                    log.warning(f"{label}hard-deadline kill failed: {_ke}")
+                if _lg is not None and _sb_sid:
+                    try:
+                        if _kill_ok:
+                            _lg.set_state(_sb_sid, "killed",
+                                          last_error="lease hard deadline exceeded")
+                        else:
+                            _lg.bump_kill_attempts(_sb_sid, "hard-deadline kill failed")
+                    except Exception:  # noqa: BLE001 - 记账失败不影响终止
+                        pass
+                _hard_deadline_hit.set()
+                return
+            try:
+                sandbox.refresh(duration=_lease_ttl)
+                log.debug(f"{label}cloud sandbox refreshed (lease {_lease_ttl}s)")
+                if _lg is not None and _sb_sid:
+                    try:
+                        _lg.renew(_sb_sid, ttl=_lease_ttl)
+                    except Exception as _re:  # noqa: BLE001 - 记账失败不阻断续租
+                        log.debug(f"{label}ledger renew failed: {_re}")
             except Exception as e:
                 log.warning(f"{label}cloud sandbox refresh failed: {e}")
 
@@ -2650,6 +2716,24 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
 
     try:
         while not _stream_done.is_set():
+            # [Issue #4453 W3 硬上限] 续租线程判定超 hard_deadline 后在这里收口：
+            # 先 kill 远端进程，再把任务以**明确错误** fail（此前是无限续命 → 残留）。
+            if _hard_deadline_hit.is_set():
+                log.error(f"{label}cloud sandbox lease hard deadline exceeded, aborting task")
+                try:
+                    handle.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                _refresh_stop.set()
+                yield ("done", {
+                    "exit_code": -1, "text": "".join(collected_text),
+                    "oc_session_id": session_id,
+                    "errors": ["lease hard deadline exceeded "
+                               f"({os.environ.get('CLOUD_WORKER_SANDBOX_MAX_LIFETIME', '14400')}s)"],
+                    "stderr": "",
+                    "sandbox_id": _sb_sid,
+                })
+                return
             try:
                 item = _stream_q.get(timeout=5)  # 5s 轮询间隔
             except _queue.Empty:

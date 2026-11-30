@@ -238,3 +238,20 @@ def test_explicit_agent_mention_wins():
     binding = SessionBinding(installation_id="i", binding_key="oc-1", agent_type="chat")
     d = resolve_route(inst, binding, explicit_agent="issue")
     assert d.agent_type == "issue"
+
+
+def test_group_card_callback_passes_group_filter():
+    """群内卡片回调（addressed=True）必须进 apply_command，不能被 ④ 群过滤挡掉。
+
+    实测口径：addressed=False → calls=['not_addressed']；卡片回调 → apply_command 被调。
+    """
+    def parse(text):
+        return "help-command" if text.startswith("/help") else None
+
+    router, record = _router([], command=parse)
+    msg = _msg("m-card", text="/help", chat_type=ChatType.GROUP, addressed=True,
+               command_text="/help")
+    asyncio.run(router._handle(_new_ctx(), msg))
+    names = [c[0] for c in router.calls]
+    assert "not_addressed" not in names, names
+    assert "apply_command:help-command" in [c for c in record if isinstance(c, str)], record

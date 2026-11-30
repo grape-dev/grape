@@ -477,6 +477,12 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
     }
     attach_stall_state(_out, issue_events, stage, (_st.get("status") if _st else "") or "",
                        confirm_minutes=confirm_minutes)
+    # Issue #4412：阻塞原因 / 阶段链 / 最后有效进展 / 心跳（无需询问 Agent 即可见）。
+    try:
+        from src.api.pipeline_status import attach_observability
+        attach_observability(_out, [repo_key], issue_events)
+    except Exception as _obe:
+        log.warning(f"issue pipeline observability attach failed: {_obe}")
     return _out
 
 

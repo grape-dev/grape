@@ -135,6 +135,7 @@ class TestA2ADedupQueue1667:
         first_seq = first.json()["seq"]
 
         dup = client.post("/api/a2a", json=self._body(context="T3 补测"))
+        # oracle: platform A14 (MR !2638) - duplicate_a2a keeps HTTP 200.
         assert dup.status_code == 200, dup.text
         data = dup.json()
         assert data["skipped"] == "duplicate_a2a"

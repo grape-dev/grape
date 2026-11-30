@@ -542,13 +542,21 @@ class TestSessionTokenForExecution:
 
 
 class TestRuntimeTaskEnvSync:
-    def test_exec_env_matches_snapshot(self):
+    # Issue #4422：runtime_task_env 组装前新增凭据归属校验（独立 seam）；
+    # 本组用例只测 token 快照同步，任务种子未绑定真实凭据，mock 掉守卫以隔离
+    @staticmethod
+    def _env(task_id):
+        from unittest.mock import patch
         from src.domains.runtime.routes.runtime import runtime_task_env
+        with patch("src.domains.runtime.routes.runtime.ensure_task_access"):
+            return runtime_task_env(task_id, credential_id=1)
+
+    def test_exec_env_matches_snapshot(self):
         tid = _new_task()
         try:
             old = _task_env(tid)["GRAPE_SESSION_TOKEN"]
             _expire_token(old)
-            got = runtime_task_env(tid, credential_id=1)
+            got = self._env(tid)
             token = got["env"]["GRAPE_SESSION_TOKEN"]
             assert token.startswith("tk_")
             assert token == _task_env(tid)["GRAPE_SESSION_TOKEN"]
@@ -559,11 +567,10 @@ class TestRuntimeTaskEnvSync:
             _cleanup([tid])
 
     def test_exec_env_reuses_valid_snapshot(self):
-        from src.domains.runtime.routes.runtime import runtime_task_env
         tid = _new_task()
         try:
             snapshot = _task_env(tid)["GRAPE_SESSION_TOKEN"]
-            got = runtime_task_env(tid, credential_id=1)
+            got = self._env(tid)
             assert got["env"]["GRAPE_SESSION_TOKEN"] == snapshot
         finally:
             _cleanup([tid])

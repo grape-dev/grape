@@ -1036,6 +1036,22 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
+        # Issue #4742：与 /send 的 _enqueue_chat 同一可认领判据（chat_target_claimable_reason，
+        # claim 侧同尺）——不可认领不入队，SSE 返回可读错误（可重试），不 queued 黑洞。
+        from src.domains.runtime.engine.service import chat_target_claimable_reason
+        _unclaim_4742 = chat_target_claimable_reason(rid)
+        if _unclaim_4742:
+            _reply = ("⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态"
+                      f"（reason={_unclaim_4742}）")
+            log.warning(f"Chat stream enqueue rejected: runtime={rid} unclaimable "
+                        f"reason={_unclaim_4742} (Issue #4742)")
+            add_message(conv_id, "agent", _reply)
+            await _push_reply_to_feishu(conv, user, _reply)
+            return StreamingResponse(
+                iter([f"data: {json.dumps({'type': 'done', 'text': _reply, 'conversation_id': conv_id, 'error_code': 'ENGINE_UNCLAIMABLE', 'retryable': True})}\n\n"]),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
         # M2 D5 入队 + 轮询：任务由远端 RuntimeAgent claim 执行，SSE 以终态结果返回
         import json as _json
         from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
@@ -1061,6 +1077,8 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                     event_type="chat",
                     account=user.get("username") or "", user_id=user["id"],
                     user_gitcode_token="",  # Issue #344: no plaintext token in task payload
+                    # Issue #4742：pool 绑定与 /send 同款（source=auto）→ 纳入 #253 收敛
+                    pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
                     env_extra={**chat_session_env_extra(
                                   user["id"], conv_id, repo_key, runtime_id=runtime_id,
                                   issue_number=(conv or {}).get("issue_number") or ""),
@@ -1331,8 +1349,29 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
         _rid2 = _resolve_chat_runtime_id(backend_name) or 0
         if _rid2:
             runtime_id = _rid2
+    # 远端引擎离线/心跳超时 → 同样解析在线远端引擎兜底（与 /send/stream 同源修复，Issue #4742）
+    # 缺口修复：此前 stream 有这一步、/send 没有，同场景下 stream 自动换引擎成功、
+    # /send 直接报 ENGINE_UNCLAIMABLE（其实有可用引擎）。判据顺序保持与 stream 一致。
+    if (runtime_credential_id(runtime_id) or 0) != 0:
+        from src.domains.runtime.engine.service import _remote_runtime_ready
+        if not _remote_runtime_ready(runtime_id) and backend_name:
+            from src.kernel.session_manager import _resolve_chat_runtime_id
+            _rid3 = _resolve_chat_runtime_id(backend_name) or 0
+            if _rid3 and _remote_runtime_ready(_rid3):
+                runtime_id = _rid3
     if (runtime_credential_id(runtime_id) or 0) == 0:
         return {"reply": "⚠️ 未配置远端引擎，任务会话需先在 Agent 配置中绑定远端引擎", "conversation_id": conv_id}
+    # Issue #4742：入队判据与 claim 侧同源（chat_target_claimable_reason，#3635 共用）——
+    # 不可认领不入队：返回可读错误/可重试状态，而不是 queued:true 后静默等待
+    #（send 旧判据 _remote_runtime_ready 看不到 probe/熔断/凭据吊销层）。
+    from src.domains.runtime.engine.service import chat_target_claimable_reason
+    _unclaim_4742 = chat_target_claimable_reason(runtime_id)
+    if _unclaim_4742:
+        _log.warning(f"Chat enqueue rejected: runtime={runtime_id} unclaimable "
+                     f"reason={_unclaim_4742} (Issue #4742)")
+        return {"reply": "⚠️ 目标引擎当前不可认领任务，请稍后重试或到 Agent Runtimes 页检查引擎状态",
+                "conversation_id": conv_id,
+                "error_code": "ENGINE_UNCLAIMABLE", "reason": _unclaim_4742, "retryable": True}
 
     cwd = _get_chat_cwd(user["id"], repo_key, conv_id)
     _os.makedirs(cwd, exist_ok=True)
@@ -1367,6 +1406,9 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
         runtime_session_id=session.get("runtime_session_id") or "",
         event_type="chat", account=user.get("username") or "", user_id=user["id"],
         repo_gitcode_token="",  # Issue #344: no plaintext token in task payload
+        # Issue #4742：入队补 pool 绑定（source=auto，系统解析选择）→ 纳入
+        # _check_stale_queued_tasks（#253）既有收敛，queued 有上界；不另设阈值。
+        pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
         env_extra={**chat_session_env_extra(
                       user["id"], conv_id, repo_key, runtime_id=runtime_id,
                       issue_number=(conv or {}).get("issue_number") or ""),
@@ -1806,10 +1848,22 @@ async def update_chat_config(body: dict, request: Request,
     if provider == "telegram" and channel.get("app_id") and not channel.get("app_secret"):
         channel = dict(channel)
         channel["app_secret"] = channel["app_id"]
-    # Issue #1728：微信单 bot_token —— 手动保存时 token 同时作为 secret 位建安装
+    # Issue #1728：微信单 bot_token —— 首次手工录入时 token 同时作为 secret 位建安装。
+    # 但扫码路径已经落过真 token：这时再用 app_id 冒充 app_secret，会把 config 的
+    # bot_token 覆盖成 19 位占位符（bot_token==app_id、baseurl 丢失），首次拉消息必然
+    # ret=-14，且重扫多少次都一样。只有「库里还没有可用令牌 / 令牌本身就是 bot_id」
+    # 才走兜底。
     if provider == "wechat" and channel.get("app_id") and not channel.get("app_secret"):
-        channel = dict(channel)
-        channel["app_secret"] = channel["app_id"]
+        _wechat_existing_cfg = {}
+        try:
+            _wechat_existing_cfg = (_get_provider_installation(user["id"], "wechat") or {}).get("config") or {}
+        except Exception as _e:      # noqa: BLE001 - 读不到已有安装时按「无令牌」处理
+            log.warning(f"Chat IM: wechat existing installation read failed: {_e}")
+            _wechat_existing_cfg = {}
+        _wechat_token = str(_wechat_existing_cfg.get("bot_token") or "")
+        if not _wechat_token or _wechat_token == str(_wechat_existing_cfg.get("app_id") or ""):
+            channel = dict(channel)
+            channel["app_secret"] = channel["app_id"]
     # Issue #431：body 未携带 im 键（或 im 下无渠道键）时为普通保存（换引擎/技能），不写任何 im_
     # 字段，保持现有 IM 配置不变；仅显式携带渠道载荷且 app_id 为空才视为解绑
     # （沿用 _purge_chat_im_binding 清理链路，Issue #294；#956 按 provider 维度清理）
@@ -2025,8 +2079,12 @@ async def update_chat_config(body: dict, request: Request,
                 # Issue #1613：单 Bot Token → config 落 bot_token 语义键，工厂据此建连
                 _extra = {"bot_token": _new_app}
             elif (provider or "") == "wechat":
-                # Issue #1728：微信 ilink bot_token → config 落 bot_token 语义键
-                _extra = {"bot_token": kwargs.get("im_app_secret", "") or _new_app}
+                # Issue #1728：微信 ilink bot_token → config 落 bot_token 语义键。
+                # 只在本次确实带了新令牌时才写；普通「保存」不带令牌，交给
+                # sync_installation 与库里现值合并，别拿 bot_id 顶替真令牌。
+                _wechat_secret = kwargs.get("im_app_secret", "") or ""
+                if _wechat_secret and _wechat_secret != _new_app:
+                    _extra = {"bot_token": _wechat_secret}
             if not sync_installation("user", owner_user_id=_uid, app_id=_new_app,
                                      app_secret=kwargs.get("im_app_secret", "") or "",
                                      channel_type=provider or "feishu",
@@ -3043,10 +3101,24 @@ def _persist_wechat_login(user: dict, credentials: dict) -> bool:
     if baseurl:
         extra["baseurl"] = baseurl
     try:
-        from src.domains.runtime.im.engine_wiring import sync_installation
-        sync_installation(
+        from src.domains.runtime.im.engine_wiring import (
+            supersede_prior_wechat_installs,
+            sync_installation,
+        )
+        ok = sync_installation(
             "user", owner_user_id=str(user["id"]), app_id=bot_id,
             app_secret=bot_token, channel_type="wechat", extra_config=extra)
+        if ok:
+            # 每次扫码是新的 bot_id ⇒ 新安装行；同一微信号的旧机器人已被顶掉，
+            # 旧占位符行也永远连不上。退役它们并把身份绑定迁过来，否则控制台
+            # 堆重复渠道、用户每换一次机器人就要重新绑一次。
+            try:
+                supersede_prior_wechat_installs(str(user["id"]), bot_id, ilink_user_id)
+            except Exception as _se:      # noqa: BLE001 - 收口失败不影响扫码落库
+                log.warning(f"Chat IM: wechat supersede prior installs failed: {_se}")
+        if not ok:
+            log.warning("Chat IM: wechat login installation write returned false")
+            return False
     except Exception as e:
         log.warning(f"Chat IM: wechat login installation write failed: {e}")
         return False

@@ -874,7 +874,7 @@
           "repos"
         ],
         "summary": "List repos I can operate",
-        "description": "Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true).",
+        "description": "Lists repositories the current user can operate. Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).",
         "operationId": "repos_member",
         "parameters": [
           {
@@ -895,6 +895,16 @@
               "type": "integer",
               "default": 0,
               "title": "Refresh"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
             }
           }
         ],
@@ -1239,6 +1249,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -1281,14 +1303,36 @@
           "repos"
         ],
         "summary": "List managed repositories",
-        "description": "Lists repositories hosted by the platform for the current user.",
+        "description": "Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).",
         "operationId": "repos_managed",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -1305,6 +1349,114 @@
           }
         ],
         "x-token-scope": "dual"
+      }
+    },
+    "/api/repos/favorite": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Favorite a project",
+        "description": "Issue #4962: idempotently marks the repository as a favorite for the current user. Repeated favorite keeps the original favorite_at, so ordering is stable. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see (404 REPO_NOT_VISIBLE otherwise).",
+        "operationId": "repos_favorite_add",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "<provider>:<owner>/<repo> key from the project list",
+              "title": "Repo Key"
+            },
+            "description": "<provider>:<owner>/<repo> key from the project list"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "delete": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Unfavorite a project",
+        "description": "Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see, or one the caller already favorited (a favorite whose upstream repository disappeared stays removable; 404 REPO_NOT_VISIBLE otherwise).",
+        "operationId": "repos_favorite_remove",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "<provider>:<owner>/<repo> key from the project list",
+              "title": "Repo Key"
+            },
+            "description": "<provider>:<owner>/<repo> key from the project list"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
       }
     },
     "/api/repos/{owner}/{repo}/vcs-health/reset": {
@@ -2058,6 +2210,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -2118,6 +2282,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "requestBody": {
@@ -8970,6 +9146,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "responses": {
@@ -9030,6 +9218,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
           }
         ],
         "requestBody": {
@@ -15188,6 +15388,19 @@
               "title": "Scene Id"
             },
             "description": "Issue #1077-S：只返回该场景的流水线（含 active/history/统计口径）；空=全仓（旧行为）"
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "带平台前缀的仓库键（如 github:owner/repo）。给定时只查该平台仓库的数据（同名跨平台仓隔离）；缺省保持跨平台合并（历史行为）",
+              "default": "",
+              "title": "Repo Key"
+            },
+            "description": "带平台前缀的仓库键（如 github:owner/repo）。给定时只查该平台仓库的数据（同名跨平台仓隔离）；缺省保持跨平台合并（历史行为）"
           }
         ],
         "responses": {
@@ -15369,7 +15582,7 @@
           "pipeline"
         ],
         "summary": "Hand off an issue to another pipeline scene",
-        "description": "Cross-pipeline handoff: same contract as POST /api/a2a, but payload.target_scene_id is required. Redirects the event to the target scene's target_node (default vod) without creating a duplicate issue. Accepts JWT/session token/API key (public) plus internal bot-token.",
+        "description": "Cross-pipeline handoff: same contract as POST /api/a2a, but both payload.target_scene_id and payload.target_node are required. Redirects the event to the target scene's target_node without creating a duplicate issue. Missing either field returns 400 with error_code=A2A_MISSING_CROSS_PIPELINE_FIELDS, missing_fields and a copyable example. Accepts JWT/session token/API key (public) plus internal bot-token.",
         "operationId": "pipeline_handoff",
         "requestBody": {
           "content": {
@@ -17080,7 +17293,7 @@
           "scenes"
         ],
         "summary": "Get scene detail",
-        "description": "Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758: each node additionally exposes resolvable (bool) and scope_check{ok,skill,actual_scope,expected_scope,reason}; resolvable=false means the node skill conflicts with the repo scene scope under the single judge (scene_skill_scope.evaluate): a user-scope skill is rejected even when explicitly bound by an active skill_id or owned by the caller, and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.",
+        "description": "Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #4502: accepts optional `issue_number` (issue context, e.g. `4502` / `#4502`) and resolves the Issue-bound scene (same source as a2a handoff: get_issue_scene -> get_pipeline_config); scene_id=`auto|current|issue` resolves to the Issue's effective scene. Failures are distinguishable (non-bare 404): scene_not_found (404), scene_no_binding (409), scene_forbidden (403), each with an `alternative` hint (use issues detail pipeline.segments / pass --repo). Existing scene_id direct lookup semantics are preserved (direct hit wins). Issue #1721/#1758/#4041: each node additionally exposes resolvable (bool), skill_scope, skill_owner, is_user_skill and scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason} under the single judge (scene_skill_scope.evaluate). Issue #4041: a user-scope skill with a valid explicit skill_id is allowed (resolvable=true, is_user_skill=true) because the whole repo shares that personal asset; name-only user-scope skills are still rejected and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.",
         "operationId": "scenes_detail",
         "parameters": [
           {
@@ -17101,6 +17314,18 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "issue_number",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue 上下文（编号，接受 4502 / #4502）；按 Issue 绑定场景解析，需会话 token 或显式 --repo",
+              "default": "",
+              "title": "Issue Number"
+            },
+            "description": "Issue 上下文（编号，接受 4502 / #4502）；按 Issue 绑定场景解析，需会话 token 或显式 --repo"
           }
         ],
         "responses": {
@@ -18475,6 +18700,82 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/issues/{issue_id}/workspace/reset": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Reset issue workspace (idempotent)",
+        "description": "Issue #4429: idempotently clears an issue's coding workdir (returns success when absent). Archives unpushed commits/patches before removal and writes an admin_action audit event (operator/issue/workdir/result). Used to recover from a deterministic workspace baseline gate block without logging into the worker. Requires repository access (real repo membership); API keys are re-checked against managed repos.",
+        "operationId": "issues_workspace_reset",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_WorkspaceResetBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "409": {
+            "description": "Archive guard refused removal (workdir kept)"
+          },
+          "500": {
+            "description": "Workspace cleanup failed"
           },
           "422": {
             "description": "Validation Error",
@@ -30858,6 +31159,12 @@
             ],
             "title": "Allow Queue",
             "description": "Issue #4360：允许本地绑定引擎接管当前 stage 的 queued 节点。开启后，场景节点 engine_runtime_ids 命中本机时派发前 hold 形成接管窗口；默认关闭，未显式请求行为与现状一致。也可放 payload.allow_queue。三态：未传→环境变量；显式 false→禁用（覆盖 env=1）；显式 true→启用。"
+          },
+          "workspace_strict": {
+            "type": "string",
+            "title": "Workspace Strict",
+            "description": "Issue #4429：请求级基线闸门 STRICT 覆盖（1/0，也接受 true/false/on/off）。优先级：请求 > worker 进程 GRAPE_WORKSPACE_STRICT > 默认 1；非法值保持默认。传 0 表示基线分叉无法自愈时降级为告警并继续复用工作区。",
+            "default": ""
           }
         },
         "type": "object",
@@ -31316,6 +31623,11 @@
             "type": "object",
             "title": "Surveydata",
             "default": {}
+          },
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "default": ""
           }
         },
         "type": "object",
@@ -31324,6 +31636,19 @@
           "accountName"
         ],
         "title": "BetaApplyBody"
+      },
+      "BetaApplySendCodeBody": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "title": "Email"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "title": "BetaApplySendCodeBody"
       },
       "BindRepoBody": {
         "properties": {
@@ -34954,6 +35279,21 @@
           "full_name": {
             "type": "string",
             "title": "Full Name"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "default": ""
+          },
+          "org_id": {
+            "type": "string",
+            "title": "Org Id",
+            "default": ""
           }
         },
         "type": "object",
@@ -36800,6 +37140,24 @@
         "type": "object",
         "title": "_ReviewRejectBody"
       },
+      "_WorkspaceResetBody": {
+        "properties": {
+          "agent": {
+            "type": "string",
+            "title": "Agent",
+            "description": "工作区角色（默认 coding）",
+            "default": "coding"
+          },
+          "pr_number": {
+            "type": "string",
+            "title": "Pr Number",
+            "description": "PR 维度工作区编号（可选，同 Issue 多 PR 隔离）",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_WorkspaceResetBody"
+      },
       "src__domains__mgmt__admin__routes__ConfigBody": {
         "properties": {
           "gitcode_api_token": {
@@ -37480,7 +37838,7 @@
     ],
     "breaking_version": "2.3.0"
   },
-  "x-endpoint-count": 411,
+  "x-endpoint-count": 413,
   "x-groups": [
     "a2a",
     "agents",
@@ -37517,8 +37875,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "a1e9bc7fc",
-  "x-generated-at": "2026-11-27T10:35:45.741571+00:00",
-  "change_reason": "promote 2.3.0a1 -> 2.3.0 (release owner approved): 5 breaking changes finalized - labels array-only, comments envelope, contents 404 attribution, pulls-comments order default desc, skills_detail guard relocation; 4 new open operations",
-  "updated_at": "2026-11-27T10:35:45.747483+00:00"
+  "x-source-commit": "9d065d63c9",
+  "x-generated-at": "2026-11-30T01:20:55.232393+00:00",
+  "change_reason": "Issue #4962: DELETE /api/repos/favorite allows removing a favorite whose repo is no longer visible",
+  "updated_at": "2026-11-30T01:20:55.237099+00:00"
 }

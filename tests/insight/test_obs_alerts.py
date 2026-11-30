@@ -106,7 +106,9 @@ def _setup():
         _set_rule(_n, enabled=1, severity="warning", repeat_sec=0, aggregate_mode="none",
                   aggregate_window_sec=0, notify_window_json="", escalate_json="")
     # P1-3 新增规则：指标类用例里一律关闭（数据缺失/突变有自己的探测与测试文件）
-    for _n in ("runtime_silent", "repo_silent", "task_success_rate_drop"):
+    for _n in ("runtime_silent", "repo_silent", "task_success_rate_drop",
+               # Issue #4449：建箱失败/重试耗尽告警（专属用例在 test_issue_4449_* 里覆盖）
+               "sandbox_setup_failed", "sandbox_setup_retry_exhausted"):
         _set_rule(_n, enabled=0, repeat_sec=0, aggregate_mode="none", aggregate_window_sec=0,
                   notify_window_json="", escalate_json="")
     from src.domains.insight.observability.alert_policy import AGGREGATOR
@@ -134,14 +136,17 @@ def test_seed_rules_idempotent_and_levels():
                           # Issue #3750：webhook 验签拒绝速率（用户面可见，仓库维度计数）
                           "webhook_token_mismatch_rate",
                           # Issue #4374：节点根分区水位（平台面，90%/95% 两级）
-                          "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"}
-    assert len(al.list_rules()) == 19, \
-        "种子规则应为 19 条（16 条既有 + 2 条节点磁盘水位 + 1 条凭据拒绝速率）"
+                          "runtime_disk_pressure_warning", "runtime_disk_pressure_critical",
+                          # Issue #4449：云沙箱建箱失败/重试耗尽（reason 维度指标，仓库维度告警）
+                          "sandbox_setup_failed", "sandbox_setup_retry_exhausted"}
+    assert len(al.list_rules()) == 21, \
+        "种子规则应为 21 条（19 条既有含节点磁盘水位/凭据拒绝速率 + 2 条建箱失败）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
                           "task_timeout", "task_model_config_alert",
-                          "webhook_token_mismatch_rate"}
+                          "webhook_token_mismatch_rate",
+                          "sandbox_setup_failed", "sandbox_setup_retry_exhausted"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):

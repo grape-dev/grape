@@ -117,10 +117,19 @@ from src.kernel.gsb.issue_card_metrics import install as _install_issue_card_met
 # grape_event_cascade_converge_degraded_total{missing}）。此前 1054 缺列导致收敛 100% 失败，
 # 只有一条被吞的 WARNING；收集器定义在 kernel，这里注册进本模块 registry。
 from src.kernel.cascade_converge_metrics import install as _install_cascade_converge_metrics
+# Session-token repository scope: grape_session_scope_denied_total{capability,reason} /
+# grape_session_scope_shadow_denied_total{capability,reason}. The guard itself lives in
+# src/api/session_repo_scope.py; collectors are defined in kernel (kernel never imports
+# domains) and registered here so shadow rollout has a denominator on /metrics.
+from src.kernel.session_scope_metrics import install as _install_session_scope_metrics
 # Issue #4450：建单前置查重失败指标（grape_issue_create_dedup_failed_total{code}）。
 # 查重把上游 403/超时折叠成 502 硬阻断建单时只有 ERROR 访问日志、无告警；
 # 收集器定义在 kernel（kernel 不依赖 domains），这里注册进本模块 registry。
 from src.kernel.issue_create_metrics import install as _install_issue_create_metrics
+# Issue #4447：云沙箱状态上报失败指标（grape_sandbox_status_report_failed_total{status}）。
+# 此前 sandbox-status 422 只被吞成 WARNING，一个窗口无人发现；收集器定义在 kernel，
+# 这里注册进本模块 registry。
+from src.kernel.sandbox_status_metrics import install as _install_sandbox_status_metrics
 # db_lock 的等待/持锁直方图与持有者 gauge（owner = 归一化请求路径）。
 # 与 lock_instrument 的慢锁计数器互补：这里看「等了多久、谁在持」，那里看「临界区在哪」。
 from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
@@ -133,6 +142,14 @@ from src.kernel.obs_metrics import install as _install_obs_metrics
 # grape_claim_degraded_total{runtime_id,reason}）。「在线但不可认领」此前只能 grep
 # 日志（10 分钟 2,353 条），这里把它变成可巡检的计数器。
 from src.kernel.claim_metrics import install as _install_claim_metrics
+# Issue #4742：chat 队列未认领指标（grape_chat_queue_unclaimed_total{outcome}）——
+# 「排队超阈值无人认领」此前只能靠用户侧无回复倒推；stale_wait/stale_failed 双出口
+# 与 env 准备失败（凭据注入）口径可区分。
+from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
+# Issue #4481：内测申请邮箱链路（发码 / 提交 / 建号后同步）业务计数器。
+# 所有权闸的冲突率与发码故障率是账号安全链路的关键运维信号，此前只能 grep 日志
+# （同 #4219 的教训）。install 前 record 是 no-op，worker 包不带 prometheus_client 也能 import。
+from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
 
 _install_gsb_metrics(registry)
@@ -146,6 +163,8 @@ _install_service_lifecycle_metrics(registry)
 
 _install_obs_metrics(registry)
 _install_claim_metrics(registry)
+_install_chat_queue_metrics(registry)
+_install_beta_apply_metrics(registry)
 # Issue #4362/#4385：runs 反查端点 + PR 审查去重守卫（架构闸 B-4）。
 _install_runs_dedupe_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的
@@ -155,8 +174,15 @@ _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
 _install_cascade_converge_metrics(registry)
+_install_session_scope_metrics(registry)
 _install_issue_create_metrics(registry)
+_install_sandbox_status_metrics(registry)
 _install_issue_card_metrics(registry)
+# 交接校验（handoff guard）：自报完成的判定结果 + 巡检告警投递结果——
+# 两段能力都是「静默兜底」，不接指标就只能翻日志才知道是否真的在生效。
+from src.kernel.handoff_metrics import install as _install_handoff_metrics
+
+_install_handoff_metrics(registry)
 # Issue #3906：webhook 投递/拒绝指标（grape_webhook_deliveries_total{provider} /
 # grape_webhook_rejected_total{provider,reason}）。此前「某仓 42% 投递被 403」只存在于日志，
 # 没有分母就没有比率，告警无从下手；收集器定义在 kernel，这里注册进本模块 registry。

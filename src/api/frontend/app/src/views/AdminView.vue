@@ -520,6 +520,7 @@ function isPwdTooShort(p) {
 import { reactive, ref, computed } from 'vue'
 import AdminChannels from './AdminChannels.vue'
 import AdminPlatforms from './AdminPlatforms.vue'
+// Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
 
 const G = globalThis
 
@@ -652,8 +653,10 @@ async function api(path, opts) {
   const tk = getToken()
   if (tk && path.indexOf('/login') < 0) opts.headers['Authorization'] = 'Bearer ' + tk
   if (opts.body && typeof opts.body === 'object') opts.body = JSON.stringify(opts.body)
+  // 以 `/api/` 开头视为绝对路径：管理台之外的端点（自带鉴权）不能二次拼 /api/admin 前缀。
+  const url = path.startsWith('/api/') ? path : '/api/admin' + path
   try {
-    return await jsonFetch('/api/admin' + path, opts)
+    return await jsonFetch(url, opts)
   } catch (err) {
     if (err && err.status === 401 && path.indexOf('/login') < 0) {
       // P1-2: try refresh once, then redirect to login
@@ -665,7 +668,7 @@ async function api(path, opts) {
         })
         setToken(d.token)
         opts.headers['Authorization'] = 'Bearer ' + d.token
-        return await jsonFetch('/api/admin' + path, opts)
+        return await jsonFetch(url, opts)
       } catch (e2) {
         setToken(null)
         loggedIn.value = false

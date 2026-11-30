@@ -478,6 +478,7 @@
             {{ t('action.close') }}
           </button>
         </div>
+        <div class="rtv-ed-body">
         <div class="rtv-ed-grid">
           <div class="rtv-kv">
             <span class="rtv-k" style="min-width: 70px">{{ t('label.engine_type') }}</span>
@@ -604,12 +605,23 @@
         <div class="rtv-ed-sec">
           <div class="rtv-ed-sechead">
             <span>{{ t('label.role_tags') }}</span>
-            <button class="bt bt-p" @click="saveEngineTags(engineDetail)">
+            <button
+              class="bt bt-p"
+              :disabled="!canEditTags(engineDetail)"
+              :title="canEditTags(engineDetail) ? '' : t('label.tags_no_permission')"
+              @click="saveEngineTags(engineDetail)"
+            >
               {{ t('action.save_tags') }}
             </button>
           </div>
           <div class="rtv-ed-tags">
-            <label v-for="tg in edTagOptions" :key="tg" class="rtv-ed-taglbl">
+            <label
+              v-for="tg in edTagOptions"
+              :key="tg"
+              class="rtv-ed-taglbl"
+              :class="{ 'rtv-ed-taglbl-disabled': !canEditTags(engineDetail) }"
+              :title="canEditTags(engineDetail) ? '' : t('label.tags_no_permission')"
+            >
               <input
                 type="checkbox"
                 :value="tg"
@@ -744,6 +756,7 @@
             </div>
           </template>
         </div>
+        </div>
       </div>
     </div>
 
@@ -756,6 +769,7 @@
             {{ t('action.close') }}
           </button>
         </div>
+        <div class="rtv-sd-body">
         <div v-if="skillDetail.data" class="rtv-sd-grid">
           <div class="rtv-kv">
             <span class="rtv-k" style="min-width: 80px">{{ t('label.description') }}</span>
@@ -775,6 +789,7 @@
           </div>
         </div>
         <div v-else class="rtv-muted">{{ t('skill.detail_unavailable') }}</div>
+        </div>
       </div>
     </div>
 
@@ -897,7 +912,6 @@
                     <select v-model="credForm.scope" class="rtv-cred-input">
                       <option value="user">{{ t('scope.user') }}</option>
                       <option value="repo">{{ t('scope.repo') }}</option>
-                      <option value="global">{{ t('scope.global') }}</option>
                     </select>
                   </div>
                   <div v-if="credForm.scope === 'repo'" class="rtv-cred-fld">
@@ -1032,7 +1046,6 @@
                     <select v-model="sbCredForm.scope" class="rtv-cred-input">
                       <option value="user">{{ t('scope.user') }}</option>
                       <option value="repo">{{ t('scope.repo') }}</option>
-                      <option value="global">{{ t('scope.global') }}</option>
                     </select>
                   </div>
                   <div v-if="sbCredForm.scope === 'repo'" class="rtv-cred-fld">
@@ -2208,7 +2221,13 @@ const edTagOptions = computed(() => {
     ? RT_TAG_OPTIONS.filter((x) => SCENE_FILTER_EXEMPT_TAGS.indexOf(x) >= 0 || allowed.indexOf(x) >= 0)
     : RT_TAG_OPTIONS
 })
+// Issue #4917：角色标签修改权限来自服务端能力位（与写鉴权同源），
+// 字段缺失/非 true 一律按无权限保守处理，避免「显示可编辑但保存 403」。
+function canEditTags(rt) {
+  return !!(rt && rt.can_edit_tags === true)
+}
 function edTagDisabled(tg) {
+  if (!canEditTags(engineDetail.value)) return true
   const allowed = sceneAvailableRoles(edSceneTags.value)
   return (
     edSceneTags.value.length > 0 &&
@@ -2251,6 +2270,11 @@ function saveSceneTags(rt) {
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
 function saveEngineTags(rt) {
+  // Issue #4917：入口再拦截一次无权限保存，绝不发起 PUT /runtime/runtimes/{id}/tags。
+  if (!canEditTags(rt)) {
+    app().showToast(t('toast.tags_no_permission'))
+    return
+  }
   // 可见角色全勾 → 只下发全能（后端 _apply_tag_rules 亦会折叠，这里显式单一来源）；
   // 否则只下发「当前场景可见」的已勾角色（2026-11-24 裁定：切场景后保存即按场景收窄）
   const _payload = toPayload(edAgentTags.value, edVisibleRoles.value)
@@ -2442,16 +2466,50 @@ function revokeCredential(cid) {
   app().showConfirm(
     t('credential.revoke_confirm'),
     function () {
-      API()
-        .post('/settings/runtime-credentials/' + cid + '/revoke')
-        .then(() => {
-          app().showToast(t('credential.toast_revoked'))
-          refreshRuntimes()
-        })
-        .catch((e) => app().showToast(t('credential.toast_revoke_failed', { msg: e.message })))
+      doRevokeCredential(cid, false)
     },
     { danger: true }
   )
+}
+// Issue #4453 S-C7：吊销被服务端活性门禁挡住（409）时的二次确认。
+// 此前 409 直接落到 toast_revoke_failed，用户只看到一句「吊销失败: 当前有 N 个活跃沙箱
+// （任务未结束）」却**无路可走**——门禁把人堵死（这正是 #4453 的吊销死锁在前端的一侧）。
+// 现在：409 = 已给出明确理由的**可强制**动作 → 弹二次确认，确认后带 ?confirm=true 重发，
+// 服务端识别该参数放行并留痕（强制吊销会把活跃箱留成孤儿，所以文案必须讲清后果）。
+// 注意：API().post 无 params 参数，强制标记只能走 query string。
+function doRevokeCredential(cid, force) {
+  const url = '/settings/runtime-credentials/' + cid + '/revoke' + (force ? '?confirm=true' : '')
+  API()
+    .post(url)
+    .then(() => {
+      app().showToast(t(force ? 'credential.toast_revoke_forced' : 'credential.toast_revoked'))
+      refreshRuntimes()
+    })
+    .catch((e) => {
+      const status = Number((e && e.status) || 0)
+      if (status === 409 && !force) {
+        const detail = (e && e.detail) || {}
+        const msg = detail.message || (e && e.message) || ''
+        app().showConfirm(
+          '<b>' +
+            t('credential.revoke_blocked_title') +
+            '</b><br>' +
+            t('credential.revoke_blocked_body', { msg: escapeHtml(msg) }),
+          function () {
+            doRevokeCredential(cid, true)
+          },
+          { danger: true }
+        )
+        return
+      }
+      app().showToast(t('credential.toast_revoke_failed', { msg: (e && e.message) || '' }))
+    })
+}
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
 }
 
 // ═══ 添加设备侧边栏 ═══
@@ -3845,14 +3903,24 @@ onBeforeUnmount(function () {
   width: 90%;
   max-height: 85vh;
   overflow: auto;
-  padding: 24px;
+  padding: 0;
 }
+/* Issue #4917：固定头部 + 正文独立滚动——弹窗内滚动到底部时关闭按钮仍可见 */
 .rtv-ed-head {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 16px;
+  padding: 24px 24px 12px;
+  margin-bottom: 0;
   flex-wrap: wrap;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--c);
+  border-bottom: 1px solid var(--b);
+}
+.rtv-ed-body {
+  padding: 16px 24px 24px;
 }
 .rtv-ed-name {
   font-weight: 700;
@@ -3917,6 +3985,10 @@ onBeforeUnmount(function () {
 .rtv-ed-taglbl input {
   width: 14px;
   height: 14px;
+}
+/* Issue #4917：无角色标签修改权限时，标签容器给出禁用光标（disabled input 不派发 hover）。 */
+.rtv-ed-taglbl-disabled {
+  cursor: not-allowed;
 }
 /* 引擎详情弹窗「场景标签/角色标签」药丸字号（用户 2026-11-18：9px 太小，放大一档） */
 .rtv-ed-tags .rtv-tagpill {
@@ -4093,13 +4165,22 @@ onBeforeUnmount(function () {
   width: 90%;
   max-height: 80vh;
   overflow: auto;
-  padding: 24px;
+  padding: 0;
 }
 .rtv-sd-head {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 16px;
+  padding: 24px 24px 12px;
+  margin-bottom: 0;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--c);
+  border-bottom: 1px solid var(--b);
+}
+.rtv-sd-body {
+  padding: 16px 24px 24px;
 }
 .rtv-sd-name {
   font-weight: 700;

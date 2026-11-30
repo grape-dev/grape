@@ -28,8 +28,8 @@ PATTERNS = [
     (re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"), "内网 IP（RFC1918）"),
     (re.compile(r"\b172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"), "内网 IP（RFC1918）"),
     (re.compile(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"), "内网 IP（RFC1918）"),
-    # 资产编号（主机别名 0001~0999）：避免真实机器编号进公开文档
-    # 机器资产编号 0001-0010（主机别名）；允许 worker-0001 / hosts/0001 这类分隔写法，
+    # 资产编号（零前缀主机别名编号段）：避免真实机器编号进公开文档
+    # （主机别名零前缀段）；允许 worker-NNNN / hosts/NNNN 这类带分隔的写法，
     # 同时排除 chmod 0755/0600、0022 之类非资产数字（QA 第 5 轮健壮性项）。
     (re.compile(r"(?<!\d)00(?:0[1-9]|10)(?!\d)"), "资产编号（应改为 master-N / worker-N）"),
     (re.compile("topx" "topx" r"\.com"), "内部域名（规则表内拼装，源码不留明文）"),
@@ -39,7 +39,6 @@ PATTERNS = [
     (re.compile(r"\b#\s?2337\b|\b#\s?2338\b"), "内部事故编号"),
     (re.compile(r"1ccb996a[0-9a-f\-]*"), "真实 conversation id"),
 ]
-
 
 def scan(path: str) -> list:
     hits = []
@@ -56,6 +55,8 @@ def scan(path: str) -> list:
             except Exception:
                 continue
             for ln, line in enumerate(lines, 1):
+                if _line_exempt(fp, line):
+                    continue
                 for rx, desc in PATTERNS:
                     if rx.search(line):
                         hits.append(f"{os.path.relpath(fp, path)}:{ln}  [{desc}]  {line.strip()[:100]}")
@@ -64,8 +65,16 @@ def scan(path: str) -> list:
 
 SCAN_EXTS = (".md", ".txt", ".js", ".py", ".sh", ".html", ".json", ".yaml", ".yml")
 
-# 规则表自身含待检字符串（正则片段、示例编号），扫描时豁免守卫脚本，避免门禁自伤。
-SELF_EXEMPT = ("scripts/check-doc-redaction.py",)
+# 开源合规 1.2-1-8 整改：取消规则表文件的整文件豁免，改为**行级受限自检**——
+# 本脚本仅豁免「规则定义行」（含 re.compile( 的行，形态正则本身携带示例文本属规则
+# 构成部分）；其余行与普通文件同检。规则表不含明文敏感值。
+SELF_EXEMPT = ()
+_SELF_GUARD = "scripts/check-doc-redaction.py"
+
+
+def _line_exempt(fp: str, line: str) -> bool:
+    """受限自检：仅本脚本的规则定义行可豁免（其余任何行都不豁免）。"""
+    return fp.replace("\\", "/").endswith(_SELF_GUARD) and "re.compile(" in line
 
 
 def _exempt(path: str) -> bool:
@@ -85,6 +94,8 @@ def scan_files(files: list) -> list:
         except Exception:
             continue
         for ln, line in enumerate(lines, 1):
+            if _line_exempt(fp, line):
+                continue
             for rx, desc in PATTERNS:
                 if rx.search(line):
                     hits.append(f"{fp}:{ln}  [{desc}]  {line.strip()[:100]}")
@@ -127,9 +138,10 @@ def scan_diff(base: str) -> list:
                 new_ln += 1
                 continue
             content = line[1:]
-            for rx, desc in PATTERNS:
-                if rx.search(content):
-                    hits.append(f"{cur_file}:{new_ln}  [{desc}]  {content.strip()[:100]}")
+            if not _line_exempt(cur_file, content):
+                for rx, desc in PATTERNS:
+                    if rx.search(content):
+                        hits.append(f"{cur_file}:{new_ln}  [{desc}]  {content.strip()[:100]}")
             new_ln += 1
         elif line.startswith("-") and not line.startswith("---"):
             continue

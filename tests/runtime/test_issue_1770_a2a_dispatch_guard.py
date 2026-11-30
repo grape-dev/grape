@@ -33,6 +33,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert qa_seq > 0
 
         resp = client.post("/api/a2a", json=self._body(agent="coding"))
+        # oracle: platform A14 (MR !2638) - legacy gate skips keep HTTP 200.
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["skipped"] == "downstream_running", data
@@ -82,6 +83,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         update_event_complete(first_seq, "completed", result="空跑完成")
 
         dup = client.post("/api/a2a", json=self._body(agent="coding"))
+        # oracle: platform A14 (MR !2638) - duplicate_key keeps HTTP 200.
         assert dup.status_code == 200, dup.text
         data = dup.json()
         assert data["skipped"] == "duplicate_key", data
@@ -248,6 +250,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         qa_seq = self._seed_event(agent="qa", status="running")
 
         resp = client.post("/api/a2a", json=self._body(agent="coding"))
+        # oracle: platform A14 (MR !2638) - legacy gate skips keep HTTP 200.
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["skipped"] == "downstream_running", data

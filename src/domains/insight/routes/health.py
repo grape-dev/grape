@@ -8,6 +8,8 @@ Issue #4358：新增 `version` / `code_version` / `capabilities`，供 kit / 旧
 能力真值走 `src/api/health_capabilities.py` 注册表——本文件只组装，不判定。
 """
 import logging
+import os
+import time
 
 from fastapi import APIRouter
 
@@ -19,6 +21,40 @@ from src.api.health_capabilities import resolve_capabilities
 log = logging.getLogger(__name__)
 
 router = APIRouter()
+
+def _env_number(name: str, default, cast):
+    """读数值型 env：拼错回落默认并告警，不让缓存配置错误打死模块 import。"""
+    _raw = (os.environ.get(name) or "").strip()
+    if not _raw:
+        return default
+    try:
+        _v = cast(_raw)
+    except (TypeError, ValueError):
+        log.warning(f"ignoring invalid {name}={_raw!r}, fallback to {default}")
+        return default
+    return _v if _v > 0 else default
+
+# /api/health 被全站高频轮询，而 skill 一致性聚合要扫 agent_tasks 的 result_text
+# 大字段，是 mgmt 最贵的单条查询；该信号本身就是「近 N 天」统计，秒级刷新没有额外
+# 信息量。按进程内 60s 窗口缓存（env GRAPE_SKILL_CONSISTENCY_TTL 可调，0=关闭）。
+# 60s 的出处（PR #2502 审查 B2）：采集侧（运维看板 / 探针）的轮询间隔就是 60s 量级，
+# 聚合值又是「近 7 天」统计，窗口取到一次轮询间隔即够；2026-11-27 事故实测该聚合
+# 单次 ~1.4s 且与 /issues 抢同一进程锁，窗口再短只会把锁排队重新拉回来。
+_SKILL_CONSISTENCY_CACHE: dict = {}
+_SKILL_CONSISTENCY_TTL = _env_number("GRAPE_SKILL_CONSISTENCY_TTL", 60.0, float)
+
+
+def _skill_consistency_aggregate_cached(days: int = 7):
+    """近 N 天 [skill_mismatch] 拒绝数（进程内短 TTL 缓存；查询失败不缓存）。"""
+    _ck = int(days)
+    _hit = _SKILL_CONSISTENCY_CACHE.get(_ck)
+    if _SKILL_CONSISTENCY_TTL > 0 and _hit and _hit[0] > time.time():
+        return _hit[1]
+    from src.domains.runtime.public import aggregate_skill_consistency
+    out = aggregate_skill_consistency(days)
+    if _SKILL_CONSISTENCY_TTL > 0 and isinstance(out, dict):
+        _SKILL_CONSISTENCY_CACHE[_ck] = (time.time() + _SKILL_CONSISTENCY_TTL, out)
+    return out
 
 
 @router.get("/api/health")
@@ -86,8 +122,7 @@ def health():
     # 免鉴权端点只暴露计数与状态，不含仓库/技能明细；查询失败显式 unknown。
     skill_consistency = {"status": "unknown", "refused_recent": 0, "detail": ""}
     try:
-        from src.domains.runtime.public import aggregate_skill_consistency
-        _sk = aggregate_skill_consistency()
+        _sk = _skill_consistency_aggregate_cached()
         skill_consistency = {"status": _sk.get("status", "unknown"),
                              "refused_recent": int(_sk.get("refused_recent") or 0),
                              "detail": _sk.get("detail", "")}

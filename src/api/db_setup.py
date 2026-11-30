@@ -58,6 +58,7 @@ from src.domains.mgmt.schema_ddl import (
     _CREDENTIAL_REVEAL_LOG_DDL,
     _EXCHANGE_CODES_DDL,
     _BINDING_TICKETS_DDL,
+    _BETA_APPLY_EMAIL_DDL,
     _COMMUNITY_DDL,
     _COMMUNITY_COMMENTS_DDL,
     _COMMUNITY_LIKES_DDL,
@@ -616,6 +617,11 @@ _NEW_TABLES.extend([
     ("grape_t_credential_reveal_log", _CREDENTIAL_REVEAL_LOG_DDL),
     ("exchange_codes", _EXCHANGE_CODES_DDL),
     ("binding_tickets", _BINDING_TICKETS_DDL),
+])
+# Issue #4481：内测申请邮箱留痕（建号/登录时认领同步到账号安全邮箱）。
+# 存量库建表由注册式迁移 202611280001 完成（_NEW_TABLES 只在新装库首跑）。
+_NEW_TABLES.extend([
+    ("grape_t_beta_apply_email", _BETA_APPLY_EMAIL_DDL),
 ])
 
 # grape_accounts 的「活跃 email 唯一」索引由迁移模块
@@ -1394,15 +1400,13 @@ def _seed_from_json():
         log.info(f"Seeded {db_table} from {json_file}")
 
 
-def _seed_event_action_filter():
-    """Issue #49：Webhook 事件 action 过滤默认规则（按真实 payload 审计修正，2026-09-07）。
-
-    allow: 0=过滤 1=放行 2=副作用-only（close）→ 不进入 agent 执行。
-    审计结论：GitCode issue_updated.action 只出现 update/close/reopen；
-    assign 变更 = update + changes.assignees；label 变更 = update + changes.labels；
-    内容编辑 = update + changes.description/title。判定用 action + changes 组合。
-    """
-    default_rules = [
+# Issue #49：Webhook 事件 action 过滤默认规则（按真实 payload 审计修正，2026-09-07）。
+# allow: 0=过滤 1=放行 2=副作用-only（close）→ 不进入 agent 执行。
+# 审计结论：GitCode issue_updated.action 只出现 update/close/reopen；
+# assign 变更 = update + changes.assignees；label 变更 = update + changes.labels；
+# 内容编辑 = update + changes.description/title。判定用 action + changes 组合。
+# 提出为模块常量：补种迁移要按 (event_type, action) 逐键核对缺项，不能靠「表非空即跳过」。
+_EVENT_ACTION_FILTER_DEFAULTS = (
         # issue_updated —— 真实 action 只有 update/close/reopen
         # update：title/description 任一变更 → 内容编辑放行；纯 assignees/labels 变更 → 过滤
         ("issue_updated", "update", 1, "user", '["description","title"]', '["assignees","labels"]', ""),
@@ -1429,10 +1433,16 @@ def _seed_event_action_filter():
         ("pull_request_review", "review",  0, "any", "", "", ""),
         ("pull_request_review", "approve", 0, "any", "", "", ""),
         ("pull_request_closed", "close",   0, "any", "", "", ""),
-    ]
+)
+
+_EVENT_ACTION_FILTER_DEFAULT_KEYS = tuple((evt, act) for evt, act, *_ in _EVENT_ACTION_FILTER_DEFAULTS)
+
+
+def _seed_event_action_filter():
+    """Issue #49：写入默认事件动作过滤规则（逐条 INSERT OR IGNORE，不覆盖已有行）。"""
     with db_lock:
         c = db.cursor()
-        for evt, act, allow, actor, req_changes, block_changes, side_effect in default_rules:
+        for evt, act, allow, actor, req_changes, block_changes, side_effect in _EVENT_ACTION_FILTER_DEFAULTS:
             try:
                 c.execute(
                     mgmt_mig.INSERT_IGNORE_EVENT_ACTION_FILTER,
@@ -1507,32 +1517,66 @@ def _fn_seed_agent_types_from_config() -> None:
 
 # ── Issue #2095（上游 #14）：存量库补种 event_action_filter 默认规则 ──────────────
 def _fn_seed_event_action_filter_once() -> None:
-    """存量库补种默认事件动作过滤规则；已有数据（含用户自定义）则跳过。
+    """存量库补齐**缺失的** event_action_filter 默认规则（不覆盖已有行）。
 
     老轨 `_run_all_migrations()` 在存量库（已盖 legacy-stamp）完全不执行，
     而 `_seed_event_action_filter()` 的调用点就在那里 → 升级后默认规则永久缺失，
     webhook 事件的放行/过滤/副作用行为与全新安装不一致且不报错（与 #2091 同源）。
 
-    幂等：表里已有任何行就直接返回，不重灌（避免与用户自定义规则叠加）；
-    真正写入由 `_seed_event_action_filter()` 的 INSERT OR IGNORE 完成。
+    不能按「表非空即跳过」处理：只要库里有任何一行（老版本只灌了一半、或用户先加了
+    自定义规则），整张表就会被跳过，缺失的默认项永远补不上。缺的规则在
+    `event_rule.evaluate_event_action` 里命中不了任何一行 → 返回 no_rule → 按放行处理，
+    症状是「本该被过滤/只做副作用的事件进了 agent」（close 不再只跑 close_issue_tasks、
+    reopen / PR close / review / approve 不再被拦），且日志里只有 no_rule、不报错。
+
+    幂等：逐条 `INSERT OR IGNORE`，已有行（含用户改过的 allow/actor）原样保留，只补缺失的。
+    写入后逐键核对，仍有缺失就抛错 → 迁移不盖章，下次启动重试（避免「假绿」）。
+    迁移每库只跑一次，所以不会把用户事后主动删掉的规则反复加回来。
     """
     with db_lock:
         c = db.cursor()
-        try:
-            c.execute(mgmt_mig.SELECT_EVENT_ACTION_FILTER__FN_SEED_EVENT_ACTION_FILTER)
-            existing = c.fetchone()[0]
-        except Exception as e:
-            log.warning(f"seed-event-action-filter: count query failed, skip: {e}")
-            return
-    if existing > 0:
-        log.info(f"seed-event-action-filter: table already has {existing} row(s), skip")
+        c.execute(mgmt_mig.SELECT_EVENT_ACTION_FILTER_KEYS__FN_SEED_EVENT_ACTION_FILTER_ONCE)
+        before = {(row[0], row[1]) for row in c.fetchall()}
+    missing = [k for k in _EVENT_ACTION_FILTER_DEFAULT_KEYS if k not in before]
+    if not missing:
+        log.info(f"seed-event-action-filter: all {len(_EVENT_ACTION_FILTER_DEFAULT_KEYS)} "
+                 f"default rule(s) present, skip")
         return
     _seed_event_action_filter()
     with db_lock:
         c = db.cursor()
-        c.execute(mgmt_mig.SELECT_EVENT_ACTION_FILTER)
-        after = c.fetchone()[0]
-    log.info(f"seed-event-action-filter: seeded {after} default rule(s)")
+        c.execute(mgmt_mig.SELECT_EVENT_ACTION_FILTER_KEYS__FN_SEED_EVENT_ACTION_FILTER_ONCE)
+        after = {(row[0], row[1]) for row in c.fetchall()}
+    still_missing = [k for k in missing if k not in after]
+    if still_missing:
+        raise RuntimeError(
+            f"seed-event-action-filter: 补种后仍缺 {still_missing}，缺失规则会按放行处理 → 迁移不盖章下次重试")
+    log.info(f"seed-event-action-filter: backfilled {len(missing)} missing default rule(s): {missing}")
+
+
+def _fn_backfill_event_action_filter_defaults() -> None:
+    """新号 202611280002 的补种入口：对已盖旧号的库再跑一次同一套幂等补种。
+
+    复用 `_fn_seed_event_action_filter_once()` 的实现，但**独立成 fn**：
+    迁移对账门禁（tests/kernel/test_migration_no_baseline_version_collision.py）
+    要求每个 fn 恰好注册一次——共用会让「只改一条迁移语义」静默改掉另一条已盖章历史迁移的语义。
+    """
+    _fn_seed_event_action_filter_once()
+
+
+def _postcheck_backfill_event_action_filter_defaults() -> None:
+    """盖章前校验默认规则键集已齐（Issue #3648 口径）。
+
+    缺项不报错、只在 event_rule 里命中 no_rule 按放行，属于「执行成功 ≠ 目标到位」，
+    必须拦在盖章之前：校验失败 → 不盖章 → 下次启动重试。
+    """
+    with db_lock:
+        c = db.cursor()
+        c.execute(mgmt_mig.SELECT_EVENT_ACTION_FILTER_KEYS__FN_SEED_EVENT_ACTION_FILTER_ONCE)
+        have = {(row[0], row[1]) for row in c.fetchall()}
+    missing = [k for k in _EVENT_ACTION_FILTER_DEFAULT_KEYS if k not in have]
+    if missing:
+        raise RuntimeError(f"event_action_filter 默认规则仍缺 {missing}（缺项会命中 no_rule 放行）")
 
 
 def _insert_seed_data(table: str, data: dict):
@@ -7813,6 +7857,22 @@ register_migration(
     fn=_fn_seed_event_action_filter_once,
 )
 
+# ── #2095 补丁（2026-11-28）：已盖 202611150002 的库也要补齐缺项
+# 202611150002 初版是「表非空即整表跳过」：升级时表里只要有任意一行（老版本只灌了一半，
+# 或用户先加了自定义规则），缺的默认规则就永远补不上——缺项在 event_rule 里命中 no_rule
+# 按放行处理，webhook 行为静默偏移且不报错。已盖章的库不会重跑旧号，故用新号再跑一次
+# 幂等补种（逐条 INSERT OR IGNORE，已有行含用户改过的不动 + 逐键核对，仍缺则抛错不盖章）。
+# 取号 202611280002：同步集成分支时 202611280001 已被 issue4481 占用（同号异名会被台账
+# 判「已执行」→ 永不执行，见 #3759），故顺延一位。
+register_migration(
+    version="202611280002",
+    name="backfill-event-action-filter-defaults",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_backfill_event_action_filter_defaults,
+    post_check=_postcheck_backfill_event_action_filter_defaults,
+)
+
 
 # ── A2（2026-11-13）：凭据类型归位——provider 存纯名，类型进 kind 列
 def _fn_user_credentials_kind_model() -> None:
@@ -9625,6 +9685,20 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
+# Issue #4909：A2A 派发 fingerprint 幂等台账表。注册式建表（同 #4385 判例：
+# 只进冻结老轨 _NEW_TABLES 对存量库无效 → 并发去重静默失效）。
+from src.domains.runtime.migrations.a2a_dispatch_fingerprint import (
+    ensure_a2a_dispatch_fingerprint_table as _ensure_a2a_fp_table,
+    verify_a2a_dispatch_fingerprint_table as _verify_a2a_fp_table,
+)
+register_migration(
+    version="202611280003",
+    name="ensure-a2a-dispatch-fingerprint-table",
+    kind="safe",
+    fn=_ensure_a2a_fp_table,
+    domains=("runtime",),
+    post_check=_verify_a2a_fp_table,
+)
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),
@@ -12690,6 +12764,40 @@ register_migration(
     post_check=_post_feedback_convert_fail_count,
 )
 
+# ===== Issue #4588：user_feedback 客户端上下文三列（反馈渠道 / 插件版本 / 系统）=====
+# 同 #3731/#3773 口径：新列只登记注册式迁移，**不**追加到冻结老轨
+# `mgmt/migrations_ddl.py::ALTERS_USER_FEEDBACK_COLUMNS`（只被 _migrate_tables() 消费，
+# 已盖 legacy-stamp 的存量库整段不执行 → 读写侧 1054 Unknown column）。
+# 版本号取 202611270007：合入 weekly-13 时与主分支 feedback-issue-dedupe-quota（202611270005）
+# 撞号，按「现网已执行的保持原号、未上线的顺延」口径改为 007（当日已占 001/003/004/005/006）。
+from src.domains.mgmt.migrations.feedback_client_context_columns import (
+    add_feedback_client_context_columns as _fn_feedback_client_context_columns,
+    verify_feedback_client_context_columns as _post_feedback_client_context_columns,
+)
+register_migration(
+    version="202611270007",
+    name="issue4588-user-feedback-client-context-columns",
+    kind="safe",
+    fn=_fn_feedback_client_context_columns,
+    domains=("mgmt",),
+    post_check=_post_feedback_client_context_columns,
+)
+
+# Issue #4588 复审：三列的查询索引（list 的 channel/os/plugin_version 过滤 + stats 分组）。
+# 拆成独立迁移：列已上线、存量库 202611270007 已盖章，索引补丁必须自己一次执行机会。
+from src.domains.mgmt.migrations.feedback_client_context_indexes import (
+    ensure_feedback_client_context_indexes as _fn_feedback_client_context_indexes,
+    verify_feedback_client_context_indexes as _post_feedback_client_context_indexes,
+)
+register_migration(
+    version="202611270008",
+    name="issue4588-user-feedback-client-context-indexes",
+    kind="safe",
+    fn=_fn_feedback_client_context_indexes,
+    domains=("mgmt",),
+    post_check=_post_feedback_client_context_indexes,
+)
+
 from src.domains.runtime.migrations.acp_state_db_metrics_columns import (
     add_acp_state_db_metrics_columns as _fn_acp_state_db_metrics_columns,
     verify_acp_state_db_metrics_columns as _post_acp_state_db_metrics_columns,
@@ -13610,6 +13718,26 @@ register_migration(
     domains=("runtime",),
     fn=_fn_issue_synthetic_stage_backfill,
     post_check=_post_issue_synthetic_stage_backfill,
+)
+
+# ===== Issue #4481：内测申请邮箱留痕表（建号/登录时认领同步到账号安全邮箱）=====
+# 表归 mgmt（写路径 src/domains/mgmt/auth/beta_apply_email.py，同域读写）。
+# 新装库由 `schema_ddl._BETA_APPLY_EMAIL_DDL` 直接建出；存量库靠本条注册式迁移补建，
+# post_check 断言表与列在位后才盖章（Issue #3648 口径：建表迁移必须带后置校验）。
+# 版本号 202611280001：该迁移原定 202611260012，同步集成分支时发现已被
+# issue4362-agent-run-columns 占用（同号异名会被台账判「已执行」而永久跳过、
+# DDL 永不执行——#3759 取号口径），故顺延到当日段号。
+from src.domains.mgmt.migrations.beta_apply_email_table import (  # noqa: E402
+    ensure_beta_apply_email_table as _fn_beta_apply_email_table,
+    verify_beta_apply_email_table as _post_beta_apply_email_table,
+)
+register_migration(
+    version="202611280001",
+    name="issue4481-create-beta-apply-email-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_beta_apply_email_table,
+    post_check=_post_beta_apply_email_table,
 )
 
 

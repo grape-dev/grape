@@ -431,6 +431,70 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
     return {**user, "is_platform_admin": False}
 
 
+def resolve_user_org_role(user: dict, org_id: str, cache: dict | None = None) -> str:
+    """按 org 解析当前用户成员角色（含按 org 缓存与失败降级）。
+
+    读侧列表逐条判定时传入 `cache` 复用同一 org 的一次查询；缺省直接查询。
+    这是「按 org 解析成员角色」的唯一口径：`user_can_edit_runtime_tags` 与
+    settings 列表共用本函数，禁止各自 import `get_member_role` / 各自降级文案。
+    """
+    org_id = str(org_id or "").strip()
+    if not org_id:
+        return ""
+    if cache is not None and org_id in cache:
+        return cache[org_id]
+    role = ""
+    try:
+        from src.domains.mgmt.user.org_db import get_member_role
+        role = get_member_role(str(user.get("id") or ""), org_id) or ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"resolve_user_org_role: org role check failed: {e}")
+        role = ""
+    if cache is not None:
+        cache[org_id] = role
+    return role
+
+
+def user_can_edit_runtime_tags(user: dict, credential_id: int, *,
+                               owner_name: str = "", org_id: str = "",
+                               org_role: str | None = None) -> bool:
+    """Issue #4917：角色标签修改权限纯判定（读能力位与写依赖共用唯一口径）。
+
+    判定矩阵（与写接口一致）：
+    - 本机直连引擎（`credential_id=0`）→ 任意登录用户 true；
+    - 平台管理员 → true；
+    - 凭据 `owner_name` 与当前 `username` 相等（忽略大小写）→ true；
+    - 凭据所属 org 的成员角色为 `owner`/`admin` → true；
+    - 其余 → false。
+
+    读侧（列表/详情 `can_edit_tags`）与写侧（`_check_runtime_owner_or_admin`）都只调用
+    本函数，禁止复制判定逻辑，避免「显示可编辑但保存 403」或反向误禁用。
+    `org_role` 可由调用方预先解析（列表逐条判定时按 org 缓存），缺省时本函数自行查询。
+    """
+    if not isinstance(user, dict):
+        return False
+    try:
+        cid = int(credential_id if credential_id is not None else 0)
+    except (TypeError, ValueError):
+        # 未知/非法凭据 id 不能按本机直连（0）放开
+        return False
+    if cid == 0:
+        # 本机直连：主控机资产，与个人凭据无归属关系（11-24 裁定）
+        return True
+    if user.get("is_platform_admin"):
+        return True
+    username = (user.get("username") or "").strip()
+    owner_name = (owner_name or "").strip()
+    if owner_name and username and owner_name.lower() == username.lower():
+        return True
+    org_id = str(org_id or "").strip()          # uuid；'' = 未归属哨兵
+    if org_id:
+        role = org_role if org_role is not None else resolve_user_org_role(user, org_id)
+        if role in ("owner", "admin"):
+            return True
+    return False
+
+
 def _check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
     """角色标签写权限（两个路由命名空间的依赖共用同一判定）。
 
@@ -461,19 +525,9 @@ def _check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
     if not cred:
         raise HTTPException(status_code=403, detail={"code": 403,
                                                      "message": "引擎凭据不存在或已注销，禁止修改角色标签"})
-    owner_name = (cred[0] or "").strip()
-    org_id = str(cred[1] or "").strip()      # uuid；'' = 未归属哨兵
-    uid = user.get("id") or 0
-    username = (user.get("username") or "").strip()
-    if owner_name and username and owner_name.lower() == username.lower():
+    if user_can_edit_runtime_tags(user, credential_id,
+                                  owner_name=str(cred[0] or ""), org_id=str(cred[1] or "")):
         return user
-    if org_id:
-        try:
-            from src.domains.mgmt.user.org_db import get_member_role
-            if get_member_role(str(uid), org_id) in ("owner", "admin"):
-                return user
-        except Exception as e:
-            log.warning(f"require_runtime_owner_or_admin: org role check failed: {e}")
     raise HTTPException(status_code=403, detail={"code": 403,
                                                   "message": "仅引擎凭据所有者（本人/组织管理员）或平台管理员可修改角色标签"})
 
@@ -521,6 +575,49 @@ def require_org_member(request: Request, user: dict = Depends(get_current_user_o
     role = get_member_role(str(user.get("id") or ""), org_id)
     return {**user, "org_id": org_id, "org_role": role}
 
+def require_org_member_or_admin(request: Request) -> dict:
+    """组织成员 + 管理台联合依赖（Issue #4422 global 凭据收口 · N1）。
+
+    普通登录用户 / API Key：完整走 require_org_member 语义——先经
+    get_current_user_or_api_key_or_admin 解析身份（若为管理台 JWT 直接以 admin
+    身份返回，不进 grape_accounts 查询），非 admin 身份再解析组织上下文
+    （X-Org-ID / X-Org-Slug / query 回退 + 非成员 403），返回带
+    org_id/org_role 的用户字典。
+
+    管理台 JWT（token_type='admin'）：管理台账号不在 grape_accounts 体系，
+    组织语义对它不存在——显式返回 org_id=''/org_role='admin'，不把 admin id
+    送进 grape_accounts 组织解析（那里会查不到个人组织而产生噪声）。
+    """
+    user = get_current_user_or_api_key_or_admin(request)
+    if str(user.get("token_type") or "") == "admin":
+        return {**user, "org_id": "", "org_role": "admin"}
+    from src.api.org_context import resolve_org_context
+    from src.domains.mgmt.user.org_db import get_member_role
+    org_id = resolve_org_context(request, str(user.get("id") or ""))
+    role = get_member_role(str(user.get("id") or ""), org_id)
+    return {**user, "org_id": org_id, "org_role": role}
+
+
+def require_org_member_or_platform_admin(request: Request) -> dict:
+    """组织成员解析 + 平台管理员兜底（Issue #4917 读侧身份解析）。
+
+    普通用户 / API Key / 会话 token：与 `require_org_member` 完全一致——解析组织上下文
+    并回填成员角色。平台管理员（admin_accounts JWT）：不走 grape_accounts 成员校验，
+    org 上下文仅采用显式 header/query 指定值（未指定为 ''，即全局口径）。
+
+    直接调用 `_resolve_user_or_platform_admin`（而非 `Depends`）以保留本端点的
+    dual token scope（session token 仍可读），并避免在契约里暴露额外的
+    `authorization` header 参数。
+    """
+    from src.api.org_context import resolve_org_context
+    from src.domains.mgmt.user.org_db import get_member_role
+    user = _resolve_user_or_platform_admin(request, request.headers.get("authorization"))
+    user_id = str(user.get("id") or "")
+    is_admin = bool(user.get("is_platform_admin"))
+    org_id = resolve_org_context(request, user_id, is_platform_admin=is_admin)
+    role = "" if is_admin else (get_member_role(user_id, org_id) if org_id else "")
+    return {**user, "org_id": org_id, "org_role": role}
+
 def require_path_org_member(user_id: str, org_id: str) -> str:
     """路径型组织接口鉴权（Issue #381 / #395）：鉴权对象必须是路径里的 org_id。
 
@@ -538,7 +635,7 @@ def require_path_org_member(user_id: str, org_id: str) -> str:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "组织不存在"})
     role = get_member_role(user_id, org_id)
     if not role:
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "不是该组织的成员"})
+        raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ORG_NOT_MEMBER", "message": "不是该组织的成员"})
     return role
 
 def require_path_org_admin(user_id: str, org_id: str) -> str:

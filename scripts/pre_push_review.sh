@@ -6,8 +6,11 @@
 #       bash scripts/pre_push_review.sh --quick   # 只跑门禁+影响面（跳过长测试）
 set -u
 cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-PY="${GRAPE_GUARD_PY:-python3}"
-[ -x "$HOME/tmp/testenv1/bin/python" ] && PY="$HOME/tmp/testenv1/bin/python"
+# PY 优先级（12:29 报告 M1 修复）：显式 GRAPE_GUARD_PY > 开发环境回退 > python3。
+# 此前机器特定回退会无条件覆盖显式指定（优先级反转），与 pre_commit_guard 行为不一致。
+PY="${GRAPE_GUARD_PY:-}"
+[ -z "$PY" ] && [ -x "$HOME/tmp/testenv1/bin/python" ] && PY="$HOME/tmp/testenv1/bin/python"
+[ -z "$PY" ] && PY=python3
 QUICK=0; [ "${1:-}" = "--quick" ] && QUICK=1
 
 echo "════ 预推统一扫描（三线 skill 本地等价）════"
@@ -15,7 +18,9 @@ FAIL=0
 
 # ── ① 门禁（架构守护同款硬检查）─────────────────────────────
 echo "── [1/4] 提交门禁（production-architecture-guardian 同款）"
-bash scripts/pre_commit_guard.sh $(git diff --name-only HEAD 2>/dev/null | grep '\.py$' | tr '\n' ' ') || FAIL=1
+# 已删除文件过滤出 FILES（parse error 噪音消除）
+_push_files=$(git diff --name-only HEAD 2>/dev/null | grep '\.py$' | while read -r _p; do [ -f "$_p" ] && echo "$_p"; done | tr '\n' ' ')
+bash scripts/pre_commit_guard.sh $_push_files || FAIL=1
 
 # ── ② 合规快查（openspec-pr-reviewer §0/§1 核心项本地等价）──
 echo "── [2/4] 合规快查（openspec §0 凭据 / §3-8 开发机路径）"
@@ -68,9 +73,25 @@ else
     echo "$HIT_TESTS" | sed 's/^/    /'
     if [ $QUICK -eq 0 ]; then
       echo "  → 运行命中套件..."
-      $PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | tail -1
       RES=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | tail -1)
-      echo "$RES" | grep -qE "^([0-9]+ failed|.*[1-9][0-9]* failed)" && { echo "  ❌ 影响面有失败"; FAIL=1; } || echo "  ✅ 影响面绿"
+      echo "  $RES"
+      if echo "$RES" | grep -qE "[1-9][0-9]* failed"; then
+        # 失败用例基线对照（存量豁免）：无改动基线同样红的用例（机械检索的撞名代价）不判 PR。
+        _FAILED=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | grep FAILED | awk -F'::' '{print $1"::"$2}' | sort -u)
+        git stash -q
+        _BASE_FAILED=$($PY -m pytest -q --tb=no -p no:cacheprovider $HIT_TESTS 2>/dev/null | grep FAILED | awk -F'::' '{print $1"::"$2}' | sort -u)
+        git stash pop -q
+        _NEWONLY=$(comm -13 <(echo "$_BASE_FAILED") <(echo "$_FAILED"))
+        if [ -n "$_NEWONLY" ]; then
+          echo "  ❌ 影响面新增失败（基线对照后）："
+          echo "$_NEWONLY" | sed 's/^/    /'
+          FAIL=1
+        else
+          echo "  ✅ 影响面绿（存量红豁免：基线同样失败项不判 PR）"
+        fi
+      else
+        echo "  ✅ 影响面绿"
+      fi
     fi
   fi
 fi
@@ -79,11 +100,11 @@ fi
 echo "── [4/4] 基线对比（双跑差值本地等价：失败集 vs weekly-13 基线）"
 if [ $QUICK -eq 1 ]; then echo "  （quick 模式跳过）"; else
   $PY -m pytest -q --tb=no -p no:cacheprovider tests/mgmt/test_git_repo_api.py 2>/dev/null | grep FAILED | sort > /tmp/.push_failset.txt
-  if diff -q ~/tmp/wk13_base.txt /tmp/.push_failset.txt >/dev/null 2>&1; then
+  if diff -q "${GRAPE_GUARD_BASELINE:-$HOME/tmp/wk13_base.txt}" /tmp/.push_failset.txt >/dev/null 2>&1; then
     echo "  ✅ git_repo_api 失败集与 weekly-13 基线零差异"
   else
     echo "  ⚠️ 失败集相对基线有漂移（人工判别新增项是否 PR 引入）："
-    diff ~/tmp/wk13_base.txt /tmp/.push_failset.txt | head -8
+    diff "${GRAPE_GUARD_BASELINE:-$HOME/tmp/wk13_base.txt}" /tmp/.push_failset.txt | head -8
   fi
 fi
 

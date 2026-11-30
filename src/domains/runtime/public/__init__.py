@@ -96,21 +96,212 @@ def get_runtime(runtime_id: int) -> dict[str, Any]:
         return rows[0] if rows else {}
 
 
+# 沙箱台账 / 任务表归 runtime（configs/table_ownership.json）。A11 收敛单源：不再回退 mgmt
+# （mgmt 仅为历史落库位置；回退会把吊销门禁/流控的活性判据建立在陈旧/异域数据上）。
+_SANDBOX_TABLE_DOMAINS = ("runtime",)
+
+
+def _fetch_sandbox_table(sql: str, params=()) -> tuple[list[tuple], str]:
+    """读沙箱台账/任务表——runtime 单源（A11）。返回 (rows, 命中域)。
+
+    ``grape_t_cloud_sandboxes`` 与 ``agent_tasks`` 均归 runtime（table_ownership.json）；
+    迁移期已结束，不再按 1146 回退 mgmt。历史落库位置的回退读语义由 route 层 #3527 读桥
+    ``_fetch_across_domains`` 单独承载，本判据层（吊销门禁/流控/清扫）与它解耦，只认
+    owner 域。runtime 表不存在时 1146 原样抛出（判据不能建立在异域数据上）。
+    """
+    with db_registry.cursor_for("runtime") as c:
+        c.execute(sql, params)
+        return list(c.fetchall() or []), "runtime"
+
+
 def cloud_sandboxes_active_count(provider_ids) -> int:
-    """给定 provider id 列表里状态为 creating/running 的沙箱数。
+    """给定 provider id 列表里**真正活跃**的沙箱数（活性三态判据，Issue #4453 S-C2）。
 
     原实现在名为 cloud_sandboxes_active_count_by_cred 的具名查询里用子查询读 mgmt 的
     sandbox_provider_config，三库拓扑下跨库执行必失败。现在拆成：mgmt 出 provider 列表，
     本域按列表计数。
+
+    判据（此前只数 ``state IN ('creating','running')``，只看状态不看活性——egress 断言
+    失败/worker 被杀留下的僵尸行会永久堵死凭据吊销，Issue #4453 触发案例）：
+
+    =======================================  ==========================  ==========
+    台账行情形                                判据                         结论
+    =======================================  ==========================  ==========
+    有 task_id 且任务行存在                   任务状态非终态                活（精确）
+    有 task_id 但任务行不存在 / 无 task_id    last_refresh_at 在窗口内      活；超窗=僵尸
+    last_refresh_at 为空/格式异常             —                            僵尸（宁可放过）
+    =======================================  ==========================  ==========
+
+    判活用租约是否被续期，不用「没有连接」——CubeSandbox 是常驻 microVM，零客户端也活着，
+    平台不暴露会话连接数。cutoff 用 Python 生成的 ISO 串做**字符串比较**（台账格式统一为
+    ``…T…+00:00``），不依赖 SQL 时间函数，SQLite/MySQL 同构。
+
+    红线 X1：任务终态只在 runtime 域内查（agent_tasks 归 runtime），无跨库 JOIN、
+    无子查询回 mgmt。
     """
     keys = [str(x) for x in (provider_ids or []) if x]
     if not keys:
         return 0
-    ph = ",".join(["%s"] * len(keys))
-    with db_registry.cursor("runtime") as c:
-        c.execute(f"SELECT COUNT(*) FROM grape_t_cloud_sandboxes WHERE provider_id IN ({ph}) "
-                  f"AND state IN ('creating','running')", tuple(keys))
-        return int((c.fetchone() or [0])[0] or 0)
+    rows, _dom = _cloud_sandbox_open_rows(keys)
+    if not rows:
+        return 0
+    live, _stale = _partition_sandbox_rows(rows, _active_window_s())
+    return len(live)
+
+
+def _active_window_s() -> int:
+    """活着窗口（秒）——``CLOUD_SANDBOX_ACTIVE_WINDOW_S``，默认 1800。
+
+    必须大于 worker 侧租约 TTL(900)+宽限(120)：worker 停止续租后平台箱最迟 ~1020s 已死，
+    1800s 窗口放行吊销，方向一致不冲突。
+    """
+    try:
+        import os as _os
+        return max(1, int(_os.environ.get("CLOUD_SANDBOX_ACTIVE_WINDOW_S", "1800")))
+    except Exception:  # noqa: BLE001 - 环境变量脏值按默认窗口处理
+        return 1800
+
+
+# 任务终态集合——与 agent_tasks.status 取值对齐（runtime 域内）
+_SANDBOX_TERMINAL_TASK_STATES = ("completed", "failed", "cancelled", "timeout_failed")
+
+
+def _cloud_sandbox_open_rows(provider_ids) -> tuple[list[dict[str, Any]], str]:
+    """取给定 provider 下 state ∈ {creating,running} 的台账行（判据原始输入）。"""
+    keys = [str(x) for x in (provider_ids or []) if x]
+    if not keys:
+        return [], _SANDBOX_TABLE_DOMAINS[0]
+    ph = ",".join(["?"] * len(keys))
+    raw, dom = _fetch_sandbox_table(
+        f"SELECT id, sandbox_id, task_id, last_refresh_at, created_at "
+        f"FROM grape_t_cloud_sandboxes WHERE provider_id IN ({ph}) "
+        f"AND state IN ('creating','running')", tuple(keys))
+    cols = ("id", "sandbox_id", "task_id", "last_refresh_at", "created_at")
+    return [dict(zip(cols, r)) for r in raw], dom
+
+
+def _task_status_map(task_ids) -> dict[str, str]:
+    """task_id → status（runtime 域单源查询；X1：不跨库、不回 mgmt）。"""
+    ids = [str(x) for x in (task_ids or []) if x]
+    if not ids:
+        return {}
+    ph = ",".join(["?"] * len(ids))
+    raw, _dom = _fetch_sandbox_table(
+        f"SELECT id, status FROM agent_tasks WHERE id IN ({ph})", tuple(ids))
+    return {str(tid): str(status or "") for tid, status in raw}
+
+
+def _partition_sandbox_rows(rows, window_s: int) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """把台账行分成 (活跃行, [(僵尸行, 原因)])——三态判据的唯一实现。
+
+    活性判据的**唯一实现**：吊销门禁（S-C4）、流控（S-C6）、列表（S-C6）三处共用，
+    禁止各处复制 SQL / 判据。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    rows = list(rows or [])
+    if not rows:
+        return [], []
+    _window = max(1, int(window_s or 1800))
+    _cutoff_dt = datetime.now(timezone.utc) - timedelta(seconds=_window)
+    cutoff = _cutoff_dt.isoformat()
+    _status = _task_status_map([r.get("task_id") or "" for r in rows])
+    live: list[dict] = []
+    stale: list[tuple[dict, str]] = []
+    for r in rows:
+        _tid = str(r.get("task_id") or "")
+        if _tid and _tid in _status:
+            _st = _status[_tid]
+            if _st and _st not in _SANDBOX_TERMINAL_TASK_STATES:
+                live.append(r)
+            else:
+                stale.append((r, f"task {_tid} terminal ({_st or 'unknown'})"))
+            continue
+        _lr = str(r.get("last_refresh_at") or "")
+        if not _lr:
+            stale.append((r, "last_refresh_at empty"))
+            continue
+        if len(_lr) < 19:  # 非 ISO 串（格式异常）→ 一律判僵尸
+            stale.append((r, f"last_refresh_at malformed ({_lr[:32]})"))
+            continue
+        if _lr >= cutoff:
+            live.append(r)
+        else:
+            stale.append((r, f"last_refresh_at {_lr} older than window {_window}s"))
+    return live, stale
+
+
+def reconcile_stale_cloud_sandboxes(provider_ids=None, window_s: int | None = None,
+                                   full_scan: bool = False) -> dict[str, Any]:
+    """懒清扫僵尸 `creating/running` 台账行（Issue #4453 S-C3）。
+
+    「读即修正」：src 侧唯一触发点是吊销门禁（A1 整改后 GET 列表不再触发写
+    副作用；流控经吊销门禁同链路），**不加定时 reaper**——多副本拓扑下定时器是
+    重复写者。
+
+    行为：
+    - 僵尸行置 ``state='stale'`` + ``last_error='stale: <原因>'``；
+    - **先 SELECT id 再 ``UPDATE … WHERE id=?``**（规避 MySQL 1093「不能在子查询里
+      更新同一张表」）；
+    - **不删行**（保留对账依据）、**不调平台**（吊销不 kill 平台箱，v3 裁定）。
+
+    返回 ``{"scanned": N, "stale": M, "updated": K, "reasons": {...}}``。
+    """
+    # [Issue #4453 QA-Info] 空列表显式跳过（返回 0 扫描）：吊销无绑定 provider 的凭据
+    # 时调用方传 []，falsy 会滑进全量行扫描——幂等无害但语义是「全局 reconcile」，
+    # 单凭据操作不应触发全表读。provider_ids=None 的全表扫描在 src 侧已无调用方
+    # （A1 整改后唯一触发点是吊销门禁且恒传 _pids）——「误用即全局 UPDATE」的入口
+    # 在此显式守卫：全表扫描必须显式传 full_scan=True（架构守护 Informational 2）。
+    if provider_ids is not None and not provider_ids:
+        return {"scanned": 0, "stale": 0, "updated": 0, "reasons": {}}
+    if provider_ids is None and not full_scan:
+        log.warning("reconcile_stale_cloud_sandboxes: full-table scan rejected "
+                    "(provider_ids=None, full_scan not set) - returning no-op")
+        return {"scanned": 0, "stale": 0, "updated": 0, "reasons": {}}
+    rows, dom = (_cloud_sandbox_open_rows(provider_ids) if provider_ids
+                 else _all_open_cloud_sandbox_rows())
+    _live, _stale = _partition_sandbox_rows(
+        rows, _active_window_s() if window_s is None else window_s)
+    if not _stale:
+        return {"scanned": len(rows), "stale": 0, "updated": 0, "reasons": {}}
+    _reasons: dict[str, int] = {}
+    _targets: list[tuple[Any, str]] = []
+    for _row, _why in _stale:
+        _rid = _row.get("id")
+        if _rid is None or _rid == "":
+            continue
+        _targets.append((_rid, _why))
+        _key = "task_terminal" if str(_why).startswith("task ") else (
+            "last_refresh_at" if "last_refresh_at" in str(_why) else "unknown")
+        _reasons[_key] = _reasons.get(_key, 0) + 1
+    if not _targets:
+        return {"scanned": len(rows), "stale": len(_stale), "updated": 0, "reasons": _reasons}
+    updated = 0
+    # A11：写只落 runtime owner 域（dom 已收敛为 "runtime"，显式硬编码单源，不随任何变量漂移）。
+    with db_registry.cursor_for("runtime", write=True) as c:
+        for _rid, _why in _targets:
+            c.execute("UPDATE grape_t_cloud_sandboxes SET state='stale', last_error=? "
+                      "WHERE id=? AND state IN ('creating','running')",
+                      (f"stale: {_why}"[:200], _rid))
+            try:
+                updated += int(c.rowcount or 0)
+            except Exception:  # noqa: BLE001 - 无 rowcount 视为已执行
+                pass
+    try:
+        log.info(f"reconcile_stale_cloud_sandboxes: dom={dom} scanned={len(rows)} "
+                 f"stale={len(_stale)} updated={updated} reasons={_reasons}")
+    except Exception:  # noqa: BLE001 - 仅日志
+        pass
+    return {"scanned": len(rows), "stale": len(_stale), "updated": updated, "reasons": _reasons}
+
+
+def _all_open_cloud_sandbox_rows() -> tuple[list[dict[str, Any]], str]:
+    """全量取 state ∈ {creating,running} 的台账行（无 provider 过滤的 reconcile 用）。"""
+    raw, dom = _fetch_sandbox_table(
+        "SELECT id, sandbox_id, task_id, last_refresh_at, created_at "
+        "FROM grape_t_cloud_sandboxes WHERE state IN ('creating','running')")
+    cols = ("id", "sandbox_id", "task_id", "last_refresh_at", "created_at")
+    return [dict(zip(cols, r)) for r in raw], dom
 
 
 def list_runtime_uid_rows() -> list[tuple]:
@@ -224,6 +415,17 @@ def append_task_message(task_id: str, actor: str, content: str,
 _CRED_COLS = ("id", "name", "device_name", "scope", "owner_id", "owner_name",
               "status", "last_seen_at", "last_ip", "repo_key", "org_id", "spec",
               "cred_type", "platform")
+
+
+def credential_ids_any() -> list[tuple]:
+    """凭据 `(id, status)` 窄列读取（任意拓扑）。
+
+    告警收敛等场景只需判"这个设备还存在吗"，不必拉 `list_credential_rows()` 的 14 列
+    （含 `spec` 密文）。列序固定 `(id, status)`。
+    """
+    with _any_cursor() as c:
+        c.execute("SELECT id, status FROM runtime_credentials")
+        return [tuple(r) for r in c.fetchall()]
 
 
 def list_credential_rows() -> list[tuple]:
@@ -2815,10 +3017,10 @@ _ANY_QUERIES: dict[str, str] = {
         "ORDER BY id DESC LIMIT 1"),
     'messages_page_before': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? AND id<? "
-        "ORDER BY id DESC LIMIT ?"),
+        "AND deleted=0 ORDER BY id DESC LIMIT ?"),
     'messages_page': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? "
-        "ORDER BY id DESC LIMIT ?"),
+        "AND deleted=0 ORDER BY id DESC LIMIT ?"),
     'messages_delete_by_conversation': 'DELETE FROM chat_messages WHERE conversation_id=?',
     # repo_im_group_binding
     'repo_im_delete_by_app': 'DELETE FROM repo_im_group_binding WHERE im_app_id=?',
@@ -4108,11 +4310,25 @@ _PIPELINE_STATUS_QUERIES: dict[str, str] = {
     "pipeline_issue_state_stage": (
         "SELECT stage FROM issue_state WHERE repo_key IN ({repo_ph}) AND issue_id=?"),
     "pipeline_segment_task_rows": (
-        "SELECT id, event_seq, status, result_text, created_at FROM agent_tasks "
+        "SELECT id, event_seq, status, result_text, exit_code, errors, created_at "
+        "FROM agent_tasks "
         "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL "
         "ORDER BY created_at ASC, id ASC"),
     "pipeline_segment_task_rows_by_seq": (
-        "SELECT id, event_seq, status, result_text, created_at FROM agent_tasks "
+        "SELECT id, event_seq, status, result_text, exit_code, errors, created_at "
+        "FROM agent_tasks "
+        "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL AND event_seq IN ({seq_ph}) "
+        "ORDER BY created_at ASC, id ASC"),
+    # Issue #4412：流水线视图可观测性（阻塞原因/阶段链/最后有效进展/心跳）。
+    # created_at 仍只用于本域排序，返回列供 api/pipeline_status 组装 observability。
+    "pipeline_latest_task_progress": (
+        "SELECT id, event_seq, status, errors, started_at, completed_at, runtime_id, "
+        "created_at FROM agent_tasks "
+        "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL "
+        "ORDER BY created_at ASC, id ASC"),
+    "pipeline_latest_task_progress_by_seq": (
+        "SELECT id, event_seq, status, errors, started_at, completed_at, runtime_id, "
+        "created_at FROM agent_tasks "
         "WHERE repo_key IN ({repo_ph}) AND event_seq IS NOT NULL AND event_seq IN ({seq_ph}) "
         "ORDER BY created_at ASC, id ASC"),
 }
@@ -4196,12 +4412,16 @@ def issue_state_stage_any(repo_keys, issue_id) -> str:
 
 
 def segment_task_rows_any(repo_keys, seqs=None) -> list[tuple]:
-    """按 repo_key（可限定 event_seq）取 `(id, event_seq, status, result_text)`。
+    """按 repo_key（可限定 event_seq）取
+    `(id, event_seq, status, result_text, exit_code, errors)`。
 
     顺序 = 原语句 `ORDER BY created_at ASC, id ASC`：分块后按同一键重排（单块时即语句
     自身的顺序），保证调用方「同一 seq 保留最后创建的一条」的覆盖语义跨块一致。
     `seqs` 的过滤口径与原实现逐字一致：给空值/全空列表 → 不加该谓词（照旧整仓取）。
     `created_at` 只用于排序，不进入返回列。
+
+    Issue #4902：额外返回 `exit_code`/`errors`，供读取侧 `build_task_ref`/
+    `build_result_ref` 推导终态语义（completed + 非零退出不得再计为成功）。
     """
     keys = list(repo_keys or [])
     if not keys:
@@ -4209,8 +4429,67 @@ def segment_task_rows_any(repo_keys, seqs=None) -> list[tuple]:
     want = [s for s in (seqs or []) if s]
     name = "pipeline_segment_task_rows_by_seq" if want else "pipeline_segment_task_rows"
     rows = _pipeline_status_rows(name, keys, (), want or None)
-    rows.sort(key=lambda r: (_created_at_asc_key(r[4]), _id_asc_key(r[0])))
-    return [(r[0], r[1], r[2], r[3]) for r in rows]
+    rows.sort(key=lambda r: (_created_at_asc_key(r[6]), _id_asc_key(r[0])))
+    return [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in rows]
+
+
+def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
+    """Issue #4412：取 `(id, event_seq, status, errors, started_at, completed_at,
+    runtime_id)`，供流水线/详情视图组装阻塞原因与有效进展。
+
+    排序口径同 ``segment_task_rows_any``（created_at ASC, id ASC），调用方可按
+    event_seq 保留最后一条。空列表 / 无匹配返回 []，查询失败由调用方降级。
+    """
+    keys = list(repo_keys or [])
+    if not keys:
+        return []
+    want = [s for s in (seqs or []) if s]
+    name = "pipeline_latest_task_progress_by_seq" if want \
+        else "pipeline_latest_task_progress"
+    rows = _pipeline_status_rows(name, keys, (), want or None)
+    rows.sort(key=lambda r: (_created_at_asc_key(r[7]), _id_asc_key(r[0])))
+    return [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows]
+
+
+def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
+    """Issue #4412：只读任务消息流（seq 升序；含 content 供错误流兜底观测）。
+
+    API/可观测性读侧的 public 单源——调用方（api/pipeline_status、engine/
+    stall_observe）不得再各自持有 engine 私有查询。task_id 为空 / 查询失败
+    由调用方降级为 []。
+    """
+    if not task_id:
+        return []
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                "SELECT type, tool, input_json, content, created_at, seq FROM task_messages "
+                "WHERE task_id=? ORDER BY seq DESC LIMIT ?", (task_id, int(limit)))
+            rows = c.fetchall() or []
+        except Exception as exc:
+            # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）
+            # 对 [] 只是降级，外层 try 捕获不到静默 return，不能丢可观测性。
+            log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
+            return []
+    out = [{"type": r[0], "tool": r[1], "input_json": r[2], "content": r[3],
+            "created_at": r[4], "seq": r[5]} for r in rows]
+    out.reverse()
+    return out
+
+
+def runtime_snapshot(runtime_id) -> dict:
+    """Issue #4412：只读运行时健康快照（可观测性读侧 public 单源）。
+
+    runtime_id 空 / 不存在 / 查询失败 → {}（调用方按 unknown 降级）。
+    """
+    if not runtime_id:
+        return {}
+    try:
+        return get_runtime(int(runtime_id)) or {}
+    except Exception:
+        return {}
 
 
 def apply_issue_vcs_existence_any(deleted_ids: list, restored_ids: list,
@@ -6647,6 +6926,59 @@ def alerts_task_model_config_alert(
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+#: 建箱失败指标载体（Issue #4449）：与
+#: `runtime.engine.sandbox_setup_retry.STATS_CODE` 同一字面量；跨域不 import 对方内部模块，
+#: 常量在本域单独声明，改动需两侧同步。
+SANDBOX_SETUP_STATS_CODE = "SANDBOX_SETUP_STATS"
+
+
+def alerts_sandbox_setup_metrics(cutoff: str,
+                                 signature: str = SANDBOX_SETUP_STATS_CODE) -> list[tuple]:
+    """窗口内云沙箱建箱失败/重试指标，按 (仓库, reason, provider) 聚合。
+
+    返回 `[(repo_key, reason, provider, failed_count, retry_count, exhausted_count)]`。
+
+    口径：`agent_tasks.errors` 里由 `sandbox_setup_retry.record_setup_failure()` 维护的
+    单条累计条目 `SANDBOX_SETUP_STATS`（failed_count/retry_count/exhausted_count 三个
+    计数器）——每次建箱尝试（含被退避吸收的抖动）都进同一条，不会被 errors 5 槽截断。
+    时间窗按 `COALESCE(completed_at, created_at)`（重试回队会刷新 created_at），
+    与 `alerts_task_timeout` 同口径的「窗口下界」筛选，不新增扫描形态。
+
+    Issue #4449：单条 `errors LIKE` 前缀在窗口下界之外的行不参与（SQL 下界先裁）。
+    """
+    like = f"%{signature}%"
+    rows: list[tuple] = []
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, errors FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND errors IS NOT NULL AND errors != '' AND errors LIKE ?"
+            "   AND ((completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?)"
+            "        OR (created_at IS NOT NULL AND created_at != '' AND created_at >= ?))",
+            (like, cutoff, cutoff))
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+    out: dict[tuple, list[int]] = {}
+    for repo_key, raw in rows:
+        try:
+            entries = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except Exception:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("error_code") != signature:
+                continue
+            if str(entry.get("last_seen_at") or "") < cutoff:
+                continue
+            key = (str(repo_key), str(entry.get("reason") or "other"),
+                   str(entry.get("provider") or ""))
+            acc = out.setdefault(key, [0, 0, 0])
+            acc[0] += int(entry.get("failed_count") or 0)
+            acc[1] += int(entry.get("retry_count") or 0)
+            acc[2] += int(entry.get("exhausted_count") or 0)
+    return [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in out.items()]
+
+
 def alerts_task_mutation(mut0_cutoff: str, mut1_cutoff: str) -> list[tuple]:
     """突变检测两窗口 [(repo_key, status, 本窗口数, 上一窗口数)]。"""
     with _any_cursor() as c:
@@ -8970,3 +9302,79 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
     )
 
     return _impl(dispatch, targets, terminal_status)
+
+
+# ── A8 读侧统一口径（架构守护 Medium#4 整改 2026-11-28）─────────────────
+# API 聚合层（pipeline_status）不得再直连 engine 私有模块；终态语义读侧符号
+# 在此透出，engine 内部重构只改本文件的 import 即可保持 API 稳定。
+
+def terminal_fields(*args, **kwargs):
+    """运行时终态三元组（finish_reason/terminal/stalled）读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import terminal_fields as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def terminal_text_of(value) -> str:
+    """finish_reason 文案（text_of）读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import text_of as _impl
+
+    return _impl(value)
+
+
+def completion_mismatch(*args, **kwargs):
+    """completed 截断/超时失配判定读侧透出。"""
+    from src.domains.runtime.engine.finish_reason import (
+        completion_mismatch as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def blocked_error_codes() -> frozenset:
+    """阻塞类错误码集合（BLOCKED_ERROR_CODES）读侧透出。"""
+    from src.domains.runtime.engine.stall_observe import (
+        BLOCKED_ERROR_CODES as _impl,
+    )
+
+    return _impl
+
+
+# A8 读侧透出（续）：stall 观测判定四件套（pipeline_status 展示用）。
+
+def stall_compute_progress_snapshot(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        compute_progress_snapshot as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_evaluate(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import evaluate_stall as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def stall_effective_threshold(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        effective_threshold as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_threshold_sec(*args, **kwargs):
+    from src.domains.runtime.engine.stall_observe import (
+        stall_threshold_sec as _impl,
+    )
+
+    return _impl(*args, **kwargs)
+
+
+def stall_observe_enabled() -> bool:
+    from src.domains.runtime.engine.stall_observe import (
+        stall_observe_enabled as _impl,
+    )
+
+    return _impl()

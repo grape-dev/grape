@@ -3,5 +3,6 @@
   "interval_seconds": 300,
   "confirm_minutes": 10,
   "lookback_mode": "runtime",
-  "compensate_enabled": true
+  "compensate_enabled": true,
+  "handoff_notify_webhook": ""
 }

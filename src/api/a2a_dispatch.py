@@ -4,8 +4,23 @@ Issue #1667：排队（queue）语义需要在前序事件终态后重新派发�
 把原 webhook.py 内联的派发逻辑抽到本模块，避免 webhook ↔ event_pipeline
 循环依赖，并保证正常路径与排队路径使用同一套派发实现。
 """
+import os
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number
+
+
+def _scene_strict_dispatch() -> bool:
+    """A2A scene gate：legacy 派发路径下“场景未在仓内登记”是否 fail-closed（默认关）。
+
+    ``GRAPE_DISPATCH_SCENE_STRICT=1/true/yes/on`` 打开。关（默认）时保持既有
+    广播降级语义，避免存量脏 issue 在升级瞬间集体失败。
+
+    覆盖范围仅限本函数的 legacy 派发段：plugin 模式（含事件驱动主链）在到达
+    该门禁前已 return，不受此开关影响；新增脏绑定的准入拦截由交办侧的仓库
+    作用域门禁负责，不依赖本开关。
+    """
+    return str(os.environ.get("GRAPE_DISPATCH_SCENE_STRICT", "0")).strip().lower() in (
+        "1", "true", "yes", "on")
 
 
 def _resolve_event_payload(event, evt) -> dict:
@@ -66,7 +81,7 @@ def _advance_auto_advance_stage(event, evt) -> None:
 
 def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
                                    node_id: str, reason: str, code: str,
-                                   phase: str) -> None:
+                                   phase: str, attribution: dict | None = None) -> None:
     """listener 未确认成功派发（failed/blocked/异常）的统一收口。
 
     Issue #2118 复审（Critical）：plugin/queue_remote 路径下 `run_a2a_dispatch`
@@ -94,6 +109,7 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
         except Exception as exc:
             log.warning(f"agent/handoff listener: aggregate recheck requeue failed "
                         f"seq={seq}: {exc}")
+    attribution = attribution or {}
     try:
         from src.domains.runtime.pipeline.event_pipeline import _fail_event
         _ref_seq = ((payload or {}).get("evt") or {}).get("ref_seq") \
@@ -106,6 +122,10 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
                 "target_node": node_id,
                 "phase": phase,
                 "ref_seq": _ref_seq,
+                # Issue #4887：异常归因（模块名/端口名/堆栈首帧）随终态落库。
+                "module": attribution.get("module", ""),
+                "port": attribution.get("port", ""),
+                "first_frame": attribution.get("first_frame", ""),
             },
         )
     except Exception as exc:
@@ -115,6 +135,24 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
             update_event_status(seq, "failed")
         except Exception:
             pass
+
+
+def _attribution_from_message(message: str) -> dict:
+    """Issue #4887：从错误文案提取端口名/模块名（不伪造未知字段）。"""
+    try:
+        from src.kernel.assembly_selfcheck import extract_from_message
+        return extract_from_message(message)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _attribution_from_exception(exc: BaseException) -> dict:
+    """Issue #4887：异常对象归一为模块名/端口名/堆栈首帧。"""
+    try:
+        from src.kernel.assembly_selfcheck import attribution_for_exception
+        return attribution_for_exception(exc)
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 async def _on_handoff_dispatch(event):
@@ -164,6 +202,7 @@ async def _on_handoff_dispatch(event):
                 event, payload, evt, target_agent, node_id,
                 f"A2A 交办派发失败（target={target_agent}, node={node_id}）：{str(_err)[:200]}",
                 "a2a_dispatch_failed", "dispatch",
+                _attribution_from_message(str(_err)),
             )
         elif status == "dispatched":
             # Issue #2118 复审：自动推进事件在 plugin 事件驱动路径下，run_a2a_dispatch
@@ -180,6 +219,7 @@ async def _on_handoff_dispatch(event):
                 f"A2A 交办未确认派发（target={target_agent}, node={node_id}, "
                 f"status={status or 'unknown'}）：{str(result)[:150]}",
                 "a2a_dispatch_blocked", "dispatch",
+                _attribution_from_message(str(result)[:300]),
             )
     except Exception as e:
         log.warning(f"agent/handoff listener failed: {e}")
@@ -192,6 +232,7 @@ async def _on_handoff_dispatch(event):
             event, payload, evt, target_agent, node_id,
             f"A2A 交办派发异常（target={target_agent}, node={node_id}）：{str(e)[:200]}",
             "a2a_dispatch_exception", "exception",
+            _attribution_from_exception(e),
         )
 
 
@@ -305,6 +346,84 @@ def _record_takeover(repo_key: str, issue_number, agent_name: str,
         record_takeover_window(repo_key, issue_number, agent_name, reason, detail=_detail)
     except Exception as _ae:
         log.warning(f"A2A #4360: record takeover window failed: {_ae}")
+
+
+def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
+                            evt: dict, payload: dict) -> dict:
+    """在真正派发前把 context 基准 sha 对齐到最新 PR head（Issue #5108）。
+
+    覆盖正常派发与排队 drain（两者都经过 run_a2a_dispatch）：排队期间 PR head 前进后，
+    这里按当前 head 重写 context 的基准 sha，并把 context_sha / delivery_sha 及来源、
+    时点落库到事件 payload，供事件详情回显。无法解析 delivery sha 时保留历史 context，
+    但写「context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准」权威标注。
+
+    best-effort：解析/写库失败只告警，不阻断派发。返回写回的字段（无则空 dict）。
+    """
+    if not isinstance(payload, dict):
+        return {}
+    context = str(payload.get("context") or "")
+    pr_number = payload.get("pr_number")
+    if not str(pr_number or "").strip():
+        from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+        _metrics_sha_inc("apply", "skipped")
+        return {}
+    context_generated_at = str(payload.get("context_generated_at") or "")
+    if not context_generated_at and int(seq or 0) > 0:
+        try:
+            from src.domains.runtime import public as _rt_public
+            _persisted = _rt_public.event_payload(int(seq)) or {}
+            context_generated_at = str(_persisted.get("context_generated_at") or "")
+        except Exception as exc:  # noqa: BLE001 - 读不到生成时点不影响对齐
+            log.debug(f"A2A sha authority: load context_generated_at failed seq={seq}: {exc}")
+    try:
+        from src.domains.runtime.engine.a2a_sha_authority import (
+            build_sha_authority_payload,
+        )
+        info = build_sha_authority_payload(
+            context, pr_number, repo_key, agent_name,
+            context_generated_at=context_generated_at)
+    except Exception as exc:  # noqa: BLE001 - 对齐失败降级，不阻断派发
+        log.warning(f"A2A sha authority: build failed seq={seq} agent={agent_name}: {exc}")
+        from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+        _metrics_sha_inc("apply", "build_failed")
+        return {}
+    if not info:
+        from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+        _metrics_sha_inc("apply", "no_info")
+        return {}
+    fields = {k: v for k, v in info.items() if k != "context"}
+    from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+    _metrics_sha_inc("apply", "aligned")
+    new_context = str(info.get("context") or context)
+    payload["context"] = new_context
+    payload.update(fields)
+    if isinstance(evt, dict):
+        evt_payload = evt.get("payload")
+        if isinstance(evt_payload, dict):
+            evt_payload["context"] = new_context
+            evt_payload.update(fields)
+        evt["_a2a_context"] = new_context
+        # 把解析出的交付 sha 固定进任务 env，保证建树/交付环境用同一提交，
+        # 消除「派发对齐后 head 又前进」的窗口（direct / worker 同源消费 _env_extra）。
+        if fields.get("delivery_sha"):
+            ext = evt.get("_env_extra")
+            if not isinstance(ext, dict):
+                ext = {}
+            ext.setdefault("GRAPE_REVIEW_HEAD_SHA", fields["delivery_sha"])
+            if fields.get("delivery_ref"):
+                ext.setdefault("GRAPE_REVIEW_HEAD_REF", fields["delivery_ref"])
+            evt["_env_extra"] = ext
+    if int(seq or 0) > 0:
+        try:
+            from src.api.event_store import merge_event_payload
+            merge_event_payload(int(seq), {"context": new_context, **fields})
+        except Exception as exc:  # noqa: BLE001 - 事件详情回显落库失败不阻断派发
+            log.warning(f"A2A sha authority: merge payload failed seq={seq}: {exc}")
+    log.info(f"A2A sha authority: seq={seq} agent={agent_name} "
+             f"context_sha={fields.get('context_sha') or '-'} "
+             f"delivery_sha={fields.get('delivery_sha') or '-'} "
+             f"rewritten={bool(fields.get('context_sha_original'))}")
+    return fields
 
 
 def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
@@ -497,6 +616,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         force=bool(force), reissue=bool(_manual_replay))
     if _hold is not None:
         return _hold
+    # Issue #5108：派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
+    apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
@@ -570,11 +691,17 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
     # A2A 交办的场景来自 issue_state（智能推荐完成或用户手动选择已持久化）
     _a2a_scene, _a2a_scene_uid = "default", 0
+    _a2a_scene_resolved = False
     if issue_number:
         try:
             from src.api.session_store import get_issue_scene
-            _a2a_scene, _a2a_scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
-            _a2a_scene = _a2a_scene or "default"
+            _a2a_scene_raw, _a2a_scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
+            # A2A scene gate：按“解析出的场景”判定，不区分人工绑定与仓库默认
+            # 场景回退（get_issue_scene 会回退 managed_repos.dev_scene）。真正要
+            # 拦的是“这个场景在本仓库没有副本”，只要解析命中且仓内不存在就拦；
+            # 解析为空（→ 'default' 由调用方兜底）的任务保持既有广播语义。
+            _a2a_scene_resolved = bool(str(_a2a_scene_raw or "").strip())
+            _a2a_scene = _a2a_scene_raw or "default"
         except Exception as _se653:
             # Issue #653：场景解析失败曾是静默回退「default」的旁路（节点查不到 → 全局池），必须留痕
             log.warning(f"A2A: get_issue_scene failed for repo={repo_key} "
@@ -623,6 +750,36 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 _land_scene_missing_payload(seq, repo_key, _a2a_scene, agent_name)
         except Exception as _land_e:
             log.warning(f"A2A: land scene_missing payload failed seq={seq}: {_land_e}")
+    # A2A scene gate (hardening, off by default)：issue 显式绑定、但场景在本仓库未登记
+    # （scene_missing）时，不再回到广播兜底——那样会被任意空闲引擎领走并用错技能。
+    # 环境变量 GRAPE_DISPATCH_SCENE_STRICT=1 打开；存量脏 issue 清理完成后再开，
+    # 避免上线瞬间一批历史单集体 failed。
+    if (_a2a_scene_resolved and not (_directive and _directive.get("hit"))
+            and _scene_strict_dispatch()):
+        try:
+            from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
+            _is_scene_missing = _a2a_pool_src == POOL_SOURCE_SCENE_MISSING
+        except Exception:
+            _is_scene_missing = False
+        if _is_scene_missing:
+            from src.domains.runtime.pipeline.event_pipeline import _fail_event
+            _strict_reason = (
+                f"A2A 派发失败：issue #{issue_number} 绑定场景 {_a2a_scene!r} 未在仓库 "
+                f"{repo_key} 注册（scene_missing），任务未派发。"
+                "请先在场景中心把该场景应用到本仓库，或把 issue 改回仓内场景后重试。")
+            log.warning(f"A2A scene-gate: strict dispatch rejected seq={seq} "
+                        f"scene={_a2a_scene} repo={repo_key}: not registered in repo")
+            try:
+                _fail_event(seq, _strict_reason)
+            except Exception as _fe:
+                log.warning(f"A2A scene-gate: mark failed event seq={seq} failed: {_fe}")
+            from src.kernel.repo_key import A2A_TARGET_SCENE_NOT_IN_REPO
+            # No `skipped` key here: the response contract states that every
+            # skipped response carries ok/reason/detail, and this is a hard
+            # failure (status=failed + error_code), not a soft skip.
+            return {"status": "failed", "seq": seq, "agent": agent_name,
+                    "error": _strict_reason,
+                    "error_code": A2A_TARGET_SCENE_NOT_IN_REPO}
     if _directive and _directive.get("hit"):
         engine_id = _directive["runtime_id"]
         log.info(f"A2A (directed): engine_config.runtime_id={engine_id} "

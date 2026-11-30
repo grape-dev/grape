@@ -517,6 +517,14 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _ext = evt.get("_env_extra") or {}
     if isinstance(_ext, dict):
         env_extra.update(_ext)
+    # Issue #4429：a2a payload 的 workspace_strict 透传（请求 > 进程 env > 默认 1）。
+    try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload
+        _ws_strict = workspace_strict_from_payload(evt)
+        if _ws_strict is not None:
+            env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
+    except Exception as _ws_e:
+        log.debug(f"Exec agent: workspace_strict resolve failed: {_ws_e}")
     _inject_issue_pr_env(env_extra, evt, repo_key)
 
     # git worktree（coding/qa/sre，direct 模式；见 multi-issue-isolation-design.md §3.4.1）
@@ -548,7 +556,11 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 strict_override=env_extra.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_gnum}" if _is_inspector else "",
                 delivery_info=_delivery_info if _is_inspector else None,
-                pr_number=_pr_num)
+                pr_number=_pr_num,
+                delivery_sha=(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+                if _is_inspector else "",
+                delivery_ref=(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
+                if _is_inspector else "")
             if _is_inspector and _wt:
                 # Issue #1954 / #4423：direct 与 worker 共用 repogit 交付段的唯一装配实现
                 # （GRAPE_CASE_DIR / 交付 ref / 交付 sha / 产出方工作区 四键同源同口径）。
@@ -574,7 +586,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # 不是「只读会话」。任务置 failed 并在 completed_reason（result_text/errors）写明
     # workspace 不可用及原因，杜绝「工作区没建起来 → 标只读 → 任务 completed 缺交付物」。
     if _wt_wanted and not _wt:
-        _wu_reason = _wt_err or "ensure_issue_worktree returned no workspace"
+        _wu_reason = _wt_err
         # Issue #4353：真冲突（拒绝降级）必须带稳定 error_code 上报，供调度侧聚合/告警；
         # 同时**不**标只读——拒绝降级与只读标记互斥。
         _conflict = {}
@@ -584,11 +596,23 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                                                agent_type=agent_type)
         except Exception as _crf:
             log.warning(f"Exec agent: degrade refusal lookup failed: {_crf}")
+        if not _wu_reason:
+            # Issue #5056 复审：ensure_issue_worktree 返回 None（而非抛异常）时，
+            # 从失败现场还原阶段事实，让「无可校验基线」等原文进入 fail_task 文案，
+            # 与 worktree_failure_error() 同口径（不得只剩泛化占位文案）。
+            try:
+                _wu_reason = _rg4353.worktree_failure_error(
+                    repo_key, issue_num=_gnum, agent_type=agent_type)
+            except Exception as _wfe:
+                log.warning(f"Exec agent: worktree failure reason lookup failed: {_wfe}")
+        _wu_reason = _wu_reason or "ensure_issue_worktree returned no workspace"
         _wu_code = (_conflict or {}).get("code") or ""
         _wu_msg = (f"[workspace_unavailable] Issue #{_gnum} {agent_type} 工作区不可用："
                    f"git worktree 创建失败（{_wu_reason[:300]}）；任务置 failed，"
                    f"不以只读 completed 收尾"
-                   + (f"；error_code={_wu_code}" if _wu_code else ""))
+                   + (f"；error_code={_wu_code}"
+                      if _wu_code and f"error_code={_wu_code}" not in _wu_reason
+                      else ""))
         log.error(f"Exec agent: {_wu_msg}")
         if task_id:
             try:
@@ -651,7 +675,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     if _is_inspector and _wt:
         try:
             from src.domains.runtime.engine.worktree_guard import check_delivery_alignment
-            _guard_sha = ((_delivery_info.get("sha") or "").strip()
+            # #4842：只对「已对齐」的 sha 做严格门禁；只读降级时 delivery_info 仍带
+            # 期望 sha 但 aligned=False，不能拿它把降级任务误判为 baseline_mismatch。
+            _guard_sha = (((_delivery_info.get("sha") or "").strip()
+                           if _delivery_info.get("aligned") else "")
                           or (env_extra.get("GRAPE_DELIVERY_SHA") or "").strip())
             _align = check_delivery_alignment(_wt, _guard_sha, token=repo_gitcode_token)
             if not _align.get("ok", True):
@@ -705,7 +732,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         _task_view = {"repo_key": repo_key, "agent_type": agent_type,
                       "issue_id": issue_id, "worktree_dir": _wt or "",
                       "task_id": task_id or "", "pr_number": _pr_num or ""}
-        prompt, _git_write = inject_git_write_context(_task_view, env_extra, prompt)
+        prompt, _git_write = inject_git_write_context(
+            _task_view, env_extra, prompt, token=repo_gitcode_token)
         if _git_write and not _git_write.get("writable"):
             _gw_level, _gw_msg = describe_git_write_mode(_git_write)
             if _gw_level == "error":
@@ -1139,10 +1167,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     if new_status == "failed" and task_id and not (result_text or "").strip():
         try:
             from src.domains.runtime.engine.service import _task_errors_json
-            from src.domains.runtime.engine.transient_retry import format_stream_failure_result
+            from src.domains.runtime.engine.transient_retry import (
+                SUMMARY_ERROR_CODES, format_stream_failure_result)
             _retries = [e for e in _task_errors_json(task_id)
-                        if isinstance(e, dict) and e.get("error_code") in
-                        ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY", "CONFIG_ERROR")]
+                        if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
             if _retries:
                 _ex = next((e for e in _retries
                             if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _retries[-1])

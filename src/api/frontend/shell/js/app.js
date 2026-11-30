@@ -182,6 +182,12 @@ const app = (() => {
   // 依赖仓库上下文，横幅/守卫跳过它们语义正确）。
 const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene-market', 'scene-detail', 'scene-detail-local', 'my-feedback', 'my-feedback-detail', 'autopilot', 'autopilot-detail', 'observability', 'organizations', 'org-pipeline', 'account', 'plugins', 'sandbox'];
 
+// Issue #4931：仅这些入口需要「无 currentRepo 时补一个默认仓库」。
+// NO_REPO_VIEWS 是「不依赖仓库即可渲染」的全集（含 #repos 大厅、settings/tasks 等），
+// 直接拿它触发自动选中会越界改变大厅/设置页的初始状态；这里收敛到报告症状入口
+// （#autopilot/#scene-market）以及 nav() 仓库守卫会拦截的仓库维度场景视图。
+const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 'scene-detail-local'];
+
   // ── 浏览器前进/后退支持 ──
   // nav()/goToRepos() 把视图写入 history（#view/param），popstate 回放渲染。
   // _replaying: popstate 回放时禁止再次入栈；_histReady: 首个视图用 replaceState，
@@ -220,7 +226,7 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     }
     _syncAppPath(state.owner, state.name);
     const sel = $('repoSelect');
-    if (sel) sel.value = state.fullName;
+    if (sel) _selectRepoOption(sel, state.repoKey, state.fullName);
     _updateRepoOrgBadge();
     _updateTbOrgName();
     return state;
@@ -298,12 +304,21 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
         // 所有 API 路径/链接都用 owner/name 拼接，必须强制 URL 语义（fullName 拆分），
         // 否则旧脏 name 导致 /api/pipeline/{owner}/{name} 查空（见 repo_manager.fetch_repos_with_role）
         const parts = String(r.fullName).split('/');
-        if (parts.length === 2 && r.name !== parts[1]) {
-          r.name = parts[1];
+        // Issue #4962：历史/旁路写入方（如把 /repos/managed 行直接 JSON 落盘，字段是
+        // repo_owner/repo_name）会让 owner/name 缺失，工作台随后请求
+        // /api/dashboard/undefined/undefined → 403「无访问权限」。读取时一律按 fullName 补齐。
+        const _ownerFix = parts.length > 2 ? parts.slice(0, -1).join('/') : (parts[0] || '');
+        const _nameFix = parts.length > 1 ? parts[parts.length - 1] : '';
+        if (_nameFix && (r.name !== _nameFix || !r.owner)) {
+          r.name = _nameFix;
+          if (!r.owner) r.owner = _ownerFix;
           sessionStorage.setItem('currentRepo', JSON.stringify(r));
         }
       }
-      return r;
+      // Issue #4962：快照里可能只有 repoKey 没有 fullName（大厅「工作台」入口会写
+      // {"repoKey":""}）。这种「空壳」会让调用方误判「已选仓库」，跳过自动选仓并显示
+      // 「请先在仓库下拉里选择一个仓库」。统一按「无 fullName = 未选仓库」返回 null。
+      return (r && r.fullName) ? r : null;
     } catch { return null; }
   }
 
@@ -313,6 +328,8 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
   function _isOrgRepo(repo) {
     if (!repo) return false;
     if (repo.isOrgRepo === true) return true;
+    var _rk = repo.repoKey || repo.repo_key || '';
+    if (_rk && window._managedRepoFlags && window._managedRepoFlags[_rk]) return true;
     var fn = repo.fullName || '';
     return !!(fn && window._managedRepoFlags && window._managedRepoFlags[fn]);
   }
@@ -341,7 +358,14 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
 
   function _platformRepoLink(repo, labelOverride) {
     var _rk = repo.repoKey || repo.repo_key || '';
-    var _fn = repo.fullName || (repo.owner + '/' + repo.name);
+    // Issue #4962：任何缺字段的仓库对象（托管行/旧会话快照）都不许渲染成
+    // "undefined/undefined"——按 fullName → repo_key → owner/name 依次兜底。
+    var _fn = repo.fullName || stripRepoPrefix(_rk) || '';
+    if (!_fn && repo.owner && repo.name) _fn = repo.owner + '/' + repo.name;
+    if (!_fn) {
+      return '<span style="color:var(--t3);font-weight:500">'
+        + (I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库') + '</span>';
+    }
     var _prov = _rk.indexOf(':') > 0 ? _rk.slice(0, _rk.indexOf(':')) : '';
     var _dom = (typeof window.platformHost === 'function' && window.platformHost(_prov)) || 'gitcode.com';
     var _repoLink = 'https://' + _dom + '/' + _fn;
@@ -414,7 +438,7 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
       }));
       _syncAppPath(owner, name);
       var sel = $('repoSelect');
-      if (sel) sel.value = orgRepo.full_name;
+      if (sel) _selectRepoOption(sel, orgRepo.repo_key, orgRepo.full_name);
       initSidebarRepos();
       _updateRepoOrgBadge();
       nav('tasks');
@@ -429,12 +453,127 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  // 仓库下拉统一渲染：组织仓库置顶且只显示「组织仓库」，普通仓库按平台分组。
+  // 仓库下拉的选中项定位（同名仓跨平台隔离必需）。
+  // 下拉每项 value 可能是带前缀的 repo_key（同名仓在多个平台并存时才唯一）；
+  // 老代码到处 `sel.value = fullName`，在双平台同名仓时会命中「第一个同名项」，
+  // 于是刚切到 GitHub 仓又被打回 GitCode、上层读到的平台也就错了。
+  function _selectRepoOption(sel, repoKey, fullName) {
+    if (!sel) return;
+    var _rk = String(repoKey || '');
+    var _fn = stripRepoPrefix(String(fullName || ''));
+    var opts = sel.options || [];
+    var i;
+    // ① 平台键精确命中（唯一可靠）
+    if (_rk) {
+      for (i = 0; i < opts.length; i++) {
+        if (String(opts[i].value) === _rk ||
+            (opts[i].getAttribute && opts[i].getAttribute('data-rk') === _rk)) {
+          sel.selectedIndex = i;
+          return;
+        }
+      }
+      // ② 键不在列表里（已被解绑/未托管）：退回按裸名匹配，优先 data-rk 同平台的那一项
+      for (i = 0; i < opts.length; i++) {
+        var _or2 = opts[i].getAttribute && opts[i].getAttribute('data-rk');
+        if (_or2 && stripRepoPrefix(_or2) === _fn && _or2 === _rk) { sel.selectedIndex = i; return; }
+      }
+    }
+    // ③ 无平台线索：只按裸名找第一项（不改变任何状态，仅同步显示）
+    for (i = 0; i < opts.length; i++) {
+      if (stripRepoPrefix(String(opts[i].value || '')) === _fn && _fn) {
+        sel.selectedIndex = i;
+        return;
+      }
+    }
+  }
+
+  // 选中项 → 回写 currentRepo.repoKey（自愈：老会话的 currentRepo 没有 repoKey，
+  // 不补的话 api.js 不发 X-Repo-Key，后端只能按默认平台猜 —— 页面显示 A 平台、请求打 B 平台）。
+  function _syncCurrentRepoKeyFromSelect() {
+    try {
+      var sel = $('repoSelect');
+      if (!sel || sel.selectedIndex < 0) return;
+      var opt = sel.options[sel.selectedIndex];
+      var rk = (opt && opt.getAttribute && opt.getAttribute('data-rk')) || '';
+      if (!rk || rk.indexOf(':') <= 0) return;
+      var cur = currentRepo();
+      if (!cur || !cur.fullName) return;
+      if (String(cur.repoKey || '') === rk) return;
+      if (cur.repoKey && stripRepoPrefix(cur.repoKey) !== stripRepoPrefix(rk)) return; // 不同仓，不动
+      cur.repoKey = rk;
+      sessionStorage.setItem('currentRepo', JSON.stringify(cur));
+    } catch (e) {}
+  }
+
+  // ── Issue #4962：侧边栏「仓库」下拉支持按名称搜索 ──
+  // 原生 <select> 放不下搜索框，但也不能换成 select2：select2 会替换 DOM/改样式（与侧边栏
+  // 主题不一致），且每次重渲染 destroy+init 会把正在输入的搜索打断。这里沿用在
+  // DashboardView 已验收的做法：select 之上放一个输入框，按名称子串过滤选项。
+  var _sidebarReposAll = [];
+  var _sidebarReposQuery = '';
+  var _paintSelfHealDone = false;   // 下拉自检自愈只做一次
+  var _sidebarEmptyConfirmed = false; // 账号确实 0 托管仓库（看门狗据此停止重试）
+
+  // ── Issue #4962 侧边栏兜底填充节奏（架构守护 B2：数值必须有来源）──
+  // 唯一来源 = 服务端注入的 window.__FEATURES__.sidebar_fill（src/api/frontend_flags.py），
+  // 部署侧用 env GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS / _INTERVAL_MS / _MAX_TRIES 覆盖，
+  // 前端不再保留可调数值。下面几个兜底值只在「新 JS 配旧 HTML（未注入）」时生效。
+  var _SB_FILL = (function () {
+    var _f = (window.__FEATURES__ && window.__FEATURES__.sidebar_fill) || {};
+    function _pick(v, d, lo, hi) {
+      var n = parseInt(v, 10);
+      if (isNaN(n)) n = d;
+      return Math.max(lo, Math.min(hi, n));
+    }
+    return {
+      firstDelayMs: _pick(_f.first_delay_ms, 900, 0, 60000),
+      intervalMs: _pick(_f.interval_ms, 1200, 50, 60000),
+      maxTries: _pick(_f.max_tries, 4, 1, 10)
+    };
+  })();
+
+  // Issue #4962：匹配规则收口到 js/repo-search.js（window.grapeRepoMatchesQuery）——
+  // 侧边栏、工作台「关联仓库」与服务端 ?q= 共用同一份实现，避免同一关键词两处结果不同。
+  function _sidebarRepoMatch(r, q) {
+    var fn = (typeof window !== 'undefined') && window.grapeRepoMatchesQuery;
+    // helper 没加载（旧 html 配新 js）时不过滤：宁可多显示，也不把仓库藏起来
+    if (typeof fn !== 'function') return true;
+    return !!fn(r, q);
+  }
+
+  function filterSidebarRepos(q) {
+    _sidebarReposQuery = String(q || '');
+    _paintSidebarRepoOptions();
+  }
+
+  // 切换仓库/组织后清空关键字：旧关键词会让新上下文的列表只剩「无匹配仓库」，
+  // 用户会误以为仓库丢了（QA review 观察 4）。
+  function _resetSidebarRepoSearch() {
+    if (!_sidebarReposQuery) return;
+    _sidebarReposQuery = '';
+    var inp = document.getElementById('repoSearch');
+    if (inp) inp.value = '';
+    // 清空关键字必须同步重绘，否则下拉仍停留在上一次搜索结果（切换仓库后其它仓库「消失」）
+    _paintSidebarRepoOptions();
+  }
+
+  // 仓库下拉统一渲染：关注组置顶 → 组织仓库 → 普通仓库按平台分组。
   function _renderSidebarRepoOptions(repos) {
+    _sidebarReposAll = (repos || []).slice();
+    return _paintSidebarRepoOptions();
+  }
+
+  function _paintSidebarRepoOptions() {
+    var q = String(_sidebarReposQuery || '').trim().toLowerCase();
+    var repos = _sidebarReposAll.filter(function(r) { return _sidebarRepoMatch(r, q); });
     var sel = $('repoSelect');
     if (!sel) return;
     // 仓库下拉只展示「当前组织」作用域内的仓库：个人空间不混入组织仓库/团队组织仓库，
     // 团队组织只展示该组织的仓库。组织清单未就绪时不做过滤（保持旧行为，避免误隐藏）。
+    // 组织作用域过滤（weekly-13 原逻辑）：个人空间不混入组织仓库，团队组织只看本组织。
+    // 唯一新增：如果过滤后一条都不剩（仓库 org_id 指向别的账号组织 / 已被置空），
+    // 才回落到全量清单，避免「明明有仓库却是空列表」。
+    // 与基线（weekly-13）一致：只按组织作用域过滤，不做「为空就回落全量」的兜底。
     if (window.__orgsList && window.__orgsList.length) {
       var _ctx = _orgContext();
       repos = (repos || []).filter(function(r) { return _repoInOrgScope(r, _ctx); });
@@ -447,6 +586,20 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
       if (isOrg) orgRepos.push(r);
       else normal.push(r);
     });
+    // Issue #4962：关注项**不单独成组**（否则丢了 gitcode/github 的平台分组信息），
+    // 而是在各自分组内置顶：组内关注优先，关注组内按 favorite_at 倒序，其余保持默认顺序
+    //（Array.sort 稳定，所以非关注项相对顺序不变）。
+    var _favFirst = function(a, b) {
+      var fa = !!a.is_favorite, fb = !!b.is_favorite;
+      if (fa !== fb) return fa ? -1 : 1;
+      if (fa && fb) {
+        var ta = String(a.favorite_at || ''), tb = String(b.favorite_at || '');
+        if (ta !== tb) return ta < tb ? 1 : -1;
+      }
+      return 0;
+    };
+    orgRepos.sort(_favFirst);
+    normal.sort(_favFirst);
     var html = '';
     if (orgRepos.length) {
       html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织仓库') + '">';
@@ -460,7 +613,9 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
         var _orgLabel = _prefix
           ? _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目')
           : (I18N.t('app.repo.org_project') || '组织项目');
-        html += '<option value="' + _escOpt(r.full_name) + '"' + selected + '>'
+        if (r.is_favorite) _orgLabel = '★ ' + _orgLabel;
+        html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
+          + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
       });
       html += '</optgroup>';
@@ -480,21 +635,57 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
       if (!list || !list.length) return;
       html += '<optgroup label="' + _escOpt(platformLabelOf(p)) + '">';
       list.forEach(function(r) {
-        // 同名仓可能同时托管在多个平台：value（full_name）相同，
-        // 平台由 data-rk（带前缀 repo_key）区分，否则选中项无法还原平台。
+        // 同名仓可能同时托管在多个平台：下拉的 value 必须唯一，否则两个同名项的 value 相同，
+        // 浏览器把 sel.value = 'o/r' 解析成「第一个同名项」，选中另一个平台后立刻被打回，
+        // 「点了没跳转」并让上层拿到错误平台。value 用带前缀 repo_key（无前缀的仓回落 full_name）。
         var _rkOpt = r.repo_key || '';
+        var _valOpt = _rkOpt || r.full_name;
         var selected = current &&
           (String(current.repoKey || '') ? String(current.repoKey) === _rkOpt
                                          : current.fullName === r.full_name) ? ' selected' : '';
-        html += '<option value="' + _escOpt(r.full_name) + '"'
+        html += '<option value="' + _escOpt(_valOpt) + '"'
           + (_rkOpt ? ' data-rk="' + _escOpt(_rkOpt) + '"' : '') + selected + '>'
-          + _escOpt(r.full_name) + '</option>';
+          + _escOpt((r.is_favorite ? '★ ' : '') + r.full_name) + '</option>';
       });
       html += '</optgroup>';
     });
+    if (!repos.length && q) {
+      html += '<option value="" disabled>' + _escOpt(I18N.t('app.repo.no_match') || '无匹配仓库') + '</option>';
+    }
     html += '<option value="__add__">＋ ' + _escOpt(I18N.t('app.repo.add_new') || '新增仓库托管') + '</option>';
     sel.innerHTML = html;
     sel.onclick = null;
+    _syncCurrentRepoKeyFromSelect();
+
+    // Issue #4962 自检（评审收敛）：只有「一条真实仓库都没有」（==0）才动本地状态并补拉一次；
+    // <2 条不动——否则单仓账号每次刷新都会被清掉 currentRepo，靠自动选仓补回来。
+    // 诊断信息只打 console（不再写 access log，避免把客户端缓存打到服务端日志）。
+    try {
+      var _realOpts = sel.querySelectorAll('option:not([value="__add__"])').length;
+      if (_realOpts === 0) {
+        if (!_sidebarReposQuery && !_paintSelfHealDone) {
+          _paintSelfHealDone = true;
+          try {
+            localStorage.removeItem('repo_member_cache');
+            localStorage.removeItem('currentRepo');
+            sessionStorage.removeItem('currentRepo');
+          } catch (_) {}
+          API.get('/repos/managed').then(function (d) {
+            var list = (d && d.repos) || [];
+            if (!list.length) return;
+            _sidebarReposAll = list;
+            _paintSidebarRepoOptions();
+          }).catch(function () {});
+        } else if (window.console && console.warn) {
+          // 诊断只在本地控制台提示（评审：不要写进服务端 access log）
+          console.warn('[sidebar] empty repo list', {
+            all: (_sidebarReposAll || []).length,
+            q: String(_sidebarReposQuery || ''),
+            org: String(localStorage.getItem('current_org_id') || '')
+          });
+        }
+      }
+    } catch (_) {}
     _updateRepoOrgBadge();
     // 刷新后 currentRepo 的 isOrgRepo 可能缺失，等 /repos/managed 返回后补一次顶栏文案。
     var _repoViews = ['dash', 'pipe', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'knowledge', 'skills'];
@@ -740,6 +931,10 @@ const NO_REPO_VIEWS = ['repos', 'settings', 'tasks', 'runtimes', 'event', 'scene
     // Issue #614：会话失效统一清理明文凭据弹窗（所有登出路径的汇聚点，
     // 与下方 UC16e 停轮询同一收口语义）
     _clearSensitiveModals();
+    // boot-watchdog 判据修复：这里标记「已进入登录路径」，不再把登录页当成「加载中」。
+    // index.html 的 30s 看门狗据此跳过（仍会复核登录卡是否真的渲染出内容），
+    // 否则匿名访客在 /app/ 停留 30s 必然误报「前端加载超时」（RUM 上报 → P2 派单）。
+    try { window.__grapeLoginShown = true; } catch (e) {}
     document.documentElement.removeAttribute('data-logged-in');
     $('loginView').classList.remove('hid');
     $('sidebar').style.display = 'none';
@@ -782,6 +977,9 @@ function loadEngineMeta() {
 
   function showApp() {
     document.documentElement.setAttribute('data-logged-in', '1');
+    // 与 showLogin 的 __grapeLoginShown 配对：回到应用态后撤销登录页标记，
+    // 否则 boot-watchdog 会永久跳过，真卡顿就观测不到了。
+    try { window.__grapeLoginShown = false; } catch (e) {}
     $('loginView').classList.add('hid');
     // 退出登录（showLogin）会把 sidebar/mainView 写成内联 display:none。重新登录时
     // 必须摘掉这两个内联样式，交回 CSS（[data-logged-in="1"] .sb/.mn → display:flex）；
@@ -884,7 +1082,19 @@ function loadEngineMeta() {
       if (!_hasVcsBinding() && !noRepoViews.includes(view) && _profileLoadedOk) {
         goToRepos();
       } else if (noRepoViews.includes(view) || currentRepo()) {
-        nav(view, param);
+        // Issue #4931：以报告症状入口（#autopilot/#scene-market）为入口且会话内
+        // 无 currentRepo 时，先确定默认当前仓库再进入，避免仓库下拉停在占位态、
+        // 「项目场景/流水线」首次点击被声明的仓库守卫误报 pick_first 的往返。
+        // 仅收敛到 AUTO_DEFAULT_REPO_VIEWS，不再对 #repos 大厅/settings/tasks 等
+        // NO_REPO_VIEWS 全集触发一次 /repos/managed 往返并改写其初始状态。
+        // ensureCurrentRepo 内部已吞掉拉取失败；此处仍兜底 catch，避免 _applyDefaultRepo
+        // 抛错（如 sessionStorage 不可用）时 nav 永不执行、页面卡在 loading 占位。
+        if (_hasVcsBinding() && AUTO_DEFAULT_REPO_VIEWS.indexOf(view) >= 0 && !currentRepo()) {
+          ensureCurrentRepo().then(function () { nav(view, param); })
+            .catch(function () { nav(view, param); });
+        } else {
+          nav(view, param);
+        }
       } else {
         nav('dash');
       }
@@ -1549,6 +1759,7 @@ function loadEngineMeta() {
   }
 
   function switchOrg(orgId) {
+    _resetSidebarRepoSearch();
     if (!orgId) return;
     var _prevOrgId = localStorage.getItem('current_org_id') || '';
     var _sameOrg = String(_prevOrgId) === String(orgId);
@@ -1571,11 +1782,13 @@ function loadEngineMeta() {
       if (managed.length > 0) {
         // 切换到第一个已托管仓库
         var first = managed[0];
-        sessionStorage.setItem('currentRepo', JSON.stringify({
-          fullName: first.full_name, owner: first.owner, name: first.name,
-          repoKey: first.repo_key || '', isOrgRepo: !!first.is_org_repo,
-          orgId: first.org_id || ''
-        }));
+        // Issue #4962：/repos/managed 行没有 owner/name（叫 repo_owner/repo_name），
+        // 直接取 first.owner 会写出 owner=undefined → 工作台 403。统一走 _defaultRepoState 归一。
+        var _firstState = _defaultRepoState(first) || {
+          fullName: first.full_name, owner: first.repo_owner, name: first.repo_name,
+          repoKey: first.repo_key || '', isOrgRepo: !!first.is_org_repo, orgId: first.org_id || ''
+        };
+        sessionStorage.setItem('currentRepo', JSON.stringify(_firstState));
         // 更新侧边栏仓库下拉
         initSidebarRepos();
         // 刷新当前页面数据（切换组织后所有视图都重新加载）
@@ -1859,20 +2072,10 @@ function loadEngineMeta() {
     // Issue #82: 仅在完全无选中仓库时才默认选第一个；
     // current 存在但不在缓存列表中时保留用户选择不覆写（避免刷新后跳变为列表首位）
     if (!current) {
-      const r = managedRepos[0];
-      if (r) {
-        // 组织归属一并落快照：否则顶栏/仓库下拉不知道这个仓库属于哪个组织
-        const _oid = String(r.org_id ||
-          (window._managedRepoOrgMap && window._managedRepoOrgMap[r.full_name]) || '');
-        sessionStorage.setItem('currentRepo', JSON.stringify({
-          fullName: r.full_name, owner: r.owner, name: r.name, repoKey: r.repo_key || '',
-          isOrgRepo: !!(r.is_org_repo ||
-            (window._managedRepoFlags && window._managedRepoFlags[r.full_name])),
-          orgId: _oid
-        }));
-        _updateTbOrgName();
-      }
-      else sessionStorage.removeItem('currentRepo');
+      // Issue #4931：与 ensureCurrentRepo() 共用同一排序/选择器（按 full_name 升序：
+      // 与 /repos/managed 后端 ORDER BY m.full_name 对齐），避免 #autopilot 入口
+      // 走托管列表、无 hash 入口走成员列表时因排序口径不同选中不同首个仓库。
+      if (!_applyDefaultRepo(_pickDefaultRepo(managedRepos))) sessionStorage.removeItem('currentRepo');
     }
     // Issue #278: 刷新后保持当前 URL 路由——若 hash 已指向有效子页面则导航到该页，
     // 仅当无有效 hash 时才回退默认 Dashboard，避免刷新被无条件重定向到 dash。
@@ -1891,6 +2094,83 @@ function loadEngineMeta() {
     if (!_restored) nav('dash');
   }
 
+  // Issue #4931：把「无 currentRepo 时选中首个托管仓库」收敛为唯一实现。
+  // 启动路由的非仓库视图入口（#autopilot/#scene-market 等）与 renderReposFromData()
+  // 共用本函数，避免入口之间行为不对称——否则非仓库入口进入后仓库下拉停在占位态，
+  // 「项目场景/流水线」首次点击会被 nav() 的仓库守卫拦下并误报 pick_first，
+  // 要等 loadRepos() 顺带选中后才正常（第一次点击无效、再点一次正常）。
+  function _defaultRepoState(r) {
+    if (!r) return null;
+    var _full = stripRepoPrefix(String(r.full_name || r.fullName || ''));
+    if (!_full || _full.indexOf('/') < 0) return null;
+    var _seg = _full.split('/');
+    var _owner = r.owner || (_seg.length === 2 ? _seg[0] : _seg.slice(0, -1).join('/'));
+    var _name = r.name || _seg[_seg.length - 1];
+    if (!_owner || !_name) return null;
+    var _oid = String(r.org_id || r.orgId ||
+      (window._managedRepoOrgMap && window._managedRepoOrgMap[_full]) || '');
+    return {
+      fullName: _full,
+      owner: _owner,
+      name: _name,
+      repoKey: r.repo_key || r.repoKey || '',
+      isOrgRepo: !!(r.is_org_repo || r.isOrgRepo ||
+        (window._managedRepoFlags && window._managedRepoFlags[_full])),
+      orgId: _oid
+    };
+  }
+
+  // Issue #4931（QA Spec-1）：统一默认仓库排序口径。后端 /repos/managed 按
+  // full_name 升序；/repos/member 按 repo_key 升序。两条入口都先按 full_name
+  // 规范排序再取首个，跨平台前缀（gitcode:/gitee:）场景也不会选到不同仓库。
+  function _pickDefaultRepo(list) {
+    if (!Array.isArray(list) || !list.length) return null;
+    var _keys = list.map(function(r) {
+      return stripRepoPrefix(String((r && (r.full_name || r.fullName)) || ''));
+    });
+    var _order = list.map(function(_, i) { return i; });
+    // Issue #4962：默认仓库关注优先（关注项在列表里本就置顶，这里保持同一口径），
+    // 其余按名称排序，保证每次进工作台选到的是同一个仓库（可预期）。
+    _order.sort(function(a, b) {
+      var fa = list[a] && list[a].is_favorite ? 0 : 1;
+      var fb = list[b] && list[b].is_favorite ? 0 : 1;
+      if (fa !== fb) return fa - fb;
+      var ka = _keys[a], kb = _keys[b];
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    for (var i = 0; i < _order.length; i++) {
+      var candidate = list[_order[i]];
+      if (_defaultRepoState(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  function _applyDefaultRepo(r) {
+    var state = _defaultRepoState(r);
+    if (!state) return null;
+    // Issue #4931（QA Standards-1）：复用唯一上下文入口 _applyRepoState，
+    // 统一补齐 _syncAppPath / current_org_id 回落 / _updateRepoOrgBadge /
+    // 下拉选中 / 顶栏文案，避免默认仓库写入路径与 setRepoContext 分叉漂移。
+    return _applyRepoState(state, { keepOrgContext: true });
+  }
+
+  // repos 可选：传入已过滤的托管仓库候选列表（renderReposFromData 复用）；
+  // 缺省时按当前组织拉 /repos/managed，失败不设默认值、保留原引导路径。
+  function ensureCurrentRepo(repos) {
+    var cur = currentRepo();
+    if (cur && cur.fullName) return Promise.resolve(cur);
+    if (Array.isArray(repos)) {
+      return Promise.resolve(_applyDefaultRepo(_pickDefaultRepo(repos)));
+    }
+    return API.get('/repos/managed').then(function(d) {
+      var list = (d && d.repos) || [];
+      return _applyDefaultRepo(_pickDefaultRepo(list));
+    }).catch(function(e) {
+      console.warn('[ensureCurrentRepo] /repos/managed failed:', e);
+      return null;
+    });
+  }
+
   function initSidebarRepos() {
     // Lightweight version for after repo selection - just populate sidebar dropdown
     // 先拿组织清单：仓库下拉要按当前组织作用域过滤，且 currentRepo 可能缺 org_id
@@ -1904,20 +2184,31 @@ function loadEngineMeta() {
         repos.forEach(r => {
           window._managedRepoMap[r.repo_key || r.full_name] = r.repo_key || '';
           window._managedRepoMap[r.full_name] = r.repo_key || window._managedRepoMap[r.full_name] || '';
+          // 同名仓跨平台：full_name 是两行共用的键，只按它索引会互相覆盖
+          // （GitHub 仓继承 GitCode 仓的组织徽标/归属）。带前缀 repo_key 再索引一份，读侧优先用它。
           window._managedRepoFlags[r.full_name] = !!r.is_org_repo;
           window._managedRepoOrgMap[r.full_name] = r.org_id || '';
+          if (r.repo_key) {
+            window._managedRepoFlags[r.repo_key] = !!r.is_org_repo;
+            window._managedRepoOrgMap[r.repo_key] = r.org_id || '';
+          }
         });
         // 回填当前仓库的组织归属，让顶栏组织名与仓库下拉作用域跟当前仓库一致
         var _cur = currentRepo();
         if (_cur && _cur.fullName && !_cur.orgId) {
-          var _curOrg = window._managedRepoOrgMap[_cur.fullName] || '';
+          var _curOrg = (_cur.repoKey && window._managedRepoOrgMap[_cur.repoKey]) ||
+            window._managedRepoOrgMap[_cur.fullName] || '';
           if (_curOrg) {
             _cur.orgId = _curOrg;
-            _cur.isOrgRepo = !!(window._managedRepoFlags[_cur.fullName] || _cur.isOrgRepo);
+            _cur.isOrgRepo = !!((_cur.repoKey && window._managedRepoFlags[_cur.repoKey]) ||
+              window._managedRepoFlags[_cur.fullName] || _cur.isOrgRepo);
             sessionStorage.setItem('currentRepo', JSON.stringify(_cur));
           }
         }
         _ensureOrgContext(orgs);
+        if (repos.length === 0) {
+          try { _sidebarEmptyConfirmed = true; } catch (_) {}
+        }
         if (repos.length === 0) {
           const sel = $('repoSelect');
           if (sel) {
@@ -1931,7 +2222,20 @@ function loadEngineMeta() {
         _renderSidebarRepoOptions(repos);
         _updateTbOrgName();
       });
-    }).catch(() => {});
+    }).catch(function () {
+      // Issue #4962：启动瞬间 token 可能还没刷好，失败就静默会让下拉一直是空的。
+      // 只在下拉仍然空时重试一次。
+      setTimeout(function () {
+        try {
+          if (document.querySelectorAll('#repoSelect option').length <= 1) {
+            API.get('/repos/managed').then(function (d) {
+              var list = (d && d.repos) || [];
+              if (list.length) _renderSidebarRepoOptions(list);
+            }).catch(function () {});
+          }
+        } catch (_) {}
+      }, _SB_FILL.firstDelayMs);
+    });
   }
 
   function _updateSidebarRepos(repos) {
@@ -1943,17 +2247,22 @@ function loadEngineMeta() {
       window._managedRepoMap[r.full_name] = r.repo_key || window._managedRepoMap[r.full_name] || '';
       window._managedRepoFlags[r.full_name] = !!(r.is_org_repo || window._managedRepoFlags[r.full_name]);
       window._managedRepoOrgMap[r.full_name] = r.org_id || window._managedRepoOrgMap[r.full_name] || '';
+      if (r.repo_key) {
+        window._managedRepoFlags[r.repo_key] = !!r.is_org_repo;
+        window._managedRepoOrgMap[r.repo_key] = r.org_id || '';
+      }
     });
     _renderSidebarRepoOptions(repos || []);
   }
 
   function switchRepo(val) {
     if (!val) return;
+    _resetSidebarRepoSearch();
     if (val === '__add__') {
       // Reset dropdown to current repo
       const cur = currentRepo();
       const sel = $('repoSelect');
-      if (cur) sel.value = cur.fullName;
+      if (cur) _selectRepoOption(sel, cur.repoKey, cur.fullName);
       // 与点击 Grape Logo「返回仓库选择大堂」一致：进入全屏仓库选择大堂（隐藏侧边栏）
       goToRepos();
       return;
@@ -1963,11 +2272,15 @@ function loadEngineMeta() {
     // 平台解析优先级：选中项的 data-rk（唯一可靠）→ 带前缀的值 → full_name 单值 map（兼容旧入口）
     const _selEl = $('repoSelect');
     const _selOpt = _selEl && _selEl.selectedIndex >= 0 ? _selEl.options[_selEl.selectedIndex] : null;
-    const _rk = (_selOpt && _selOpt.getAttribute && _selOpt.getAttribute('data-rk'))
-      || (String(val).indexOf(':') > 0 ? String(val) : '')
+    // 显式传入的 repoKey（含平台前缀）优先：下拉未同步时按 selectedIndex 取会命中别的仓库，
+    // 进而把关注/组织归属挂到错误仓库上（Issue #4962 联调实测踩到）。
+    const _rk = (String(val).indexOf(':') > 0 ? String(val) : '')
+      || (_selOpt && _selOpt.getAttribute && _selOpt.getAttribute('data-rk'))
       || (window._managedRepoMap && window._managedRepoMap[_val]) || '';
-    const _isOrg = !!(window._managedRepoFlags && window._managedRepoFlags[_val]);
-    const _repoOrgId = (window._managedRepoOrgMap && window._managedRepoOrgMap[_val]) || '';
+    const _isOrg = !!((_rk && window._managedRepoFlags && window._managedRepoFlags[_rk]) ||
+      (window._managedRepoFlags && window._managedRepoFlags[_val]));
+    const _repoOrgId = ((_rk && window._managedRepoOrgMap && window._managedRepoOrgMap[_rk]) ||
+      (window._managedRepoOrgMap && window._managedRepoOrgMap[_val]) || '');
     sessionStorage.setItem('currentRepo', JSON.stringify({
       fullName: _val, owner: parts[0], name: parts[1], repoKey: _rk,
       isOrgRepo: _isOrg, orgId: _repoOrgId
@@ -1978,9 +2291,9 @@ function loadEngineMeta() {
       localStorage.setItem('current_org_id', _repoOrgId);
     }
     _syncAppPath(parts[0], parts[1]);   // 路径跟随仓库，深链分享不会指错仓
-    // 同步侧边栏下拉选中项
+    // 同步侧边栏下拉选中项（同名仓必须按带前缀的 repo_key 定位，裸名会命中另一个平台）
     const sel = $('repoSelect');
-    if (sel) sel.value = _val;
+    if (sel) _selectRepoOption(sel, _rk, _val);
     _updateRepoOrgBadge();
     _updateTbOrgName();
     nav('dash');
@@ -2549,13 +2862,23 @@ function loadEngineMeta() {
       // 2026-11-17 现场：深链仓库无权时 currentRepo 被清空，此后每个仓库维度菜单
       // 都只是静默回仓库大厅——用户看到的现象是「点了没反应」。这里必须给一句话，
       // 否则"回到大厅"和"点了没生效"在视觉上无法区分。
-      showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
-      loadRepos();
+      // Issue #4962：进入仓库维度视图时自动选一个仓库（关注优先、名称次之），
+      // 不再让用户先被一句话拦住再自己找下拉框；确实一个仓库都没有时才提示。
+      ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
+        .then(function (picked) {
+          if (picked && picked.fullName) { nav(view); return; }
+          showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
+          loadRepos();
+        });
       return;
     }
     if (!repo && _nonRepoViews.indexOf(view) < 0) {
-      showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
-      loadRepos();
+      ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
+        .then(function (picked) {
+          if (picked && picked.fullName) { nav(view); return; }
+          showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
+          loadRepos();
+        });
       return;
     }
 
@@ -2735,6 +3058,12 @@ function loadEngineMeta() {
       // 检索参数（Issue #501 增量）：q 为空串时不携带，保持 URL 简洁。
       // 必须在 loadDash 内部取值——闭包外取值会被 30s 自动刷新/_sceneReload 复用旧 q，静默丢搜索词
       const loadDash = () => {
+        // Issue #4962：owner/name 必须有效，否则会在网络上打出
+        // /api/dashboard/undefined/undefined（后端 403 → 用户看到「无访问权限」）。
+        if (!repo.owner || !repo.name) {
+          pc.innerHTML = _noRepoPlaceholder();
+          return Promise.resolve();
+        }
         const _q = (window._sceneListQ || '').trim();
         const _qParam = _q ? '&q=' + encodeURIComponent(_q) : '';
         const _sort = window._sceneListSort || 'id';
@@ -2774,14 +3103,21 @@ function loadEngineMeta() {
           sessionStorage.removeItem('currentRepo');
           // P0-3: 已尝试仓库去重，避免遍历多个 403 仓库
           if (!window._tried403Repos) window._tried403Repos = [];
+          // 下拉 value 是带前缀 repo_key（同名仓跨平台隔离），被跳过的仓要按 key 记，不能只记裸名
+          window._tried403Repos.push(repo.repoKey || repo.fullName);
           window._tried403Repos.push(repo.fullName);
-          // 从侧边栏仓库列表找下一个未尝试过的有权限仓库
+          // 403 自动换仓上限 1 次：权限闸一旦整体失效（如 user_repos 缓存被清空），
+          // 侧边栏里每个仓库都会 403，逐个切换等于把全部仓库各请求一遍
+          // （实测 6s 内 40+ 个仓库），工作台表现为「项目不停刷新，最后报无权限」。
+          // 只多试一个就收敛到大厅提示，用户仍可手动点其他仓库。
+          var _MAX_403_SWITCH = 1;
           var _sel = $('repoSelect');
-          if (_sel && _sel.options.length > 1) {
+          if (window._tried403Repos.length <= _MAX_403_SWITCH && _sel && _sel.options.length > 1) {
             // 跳过第一个 "__add__" 选项，选第一个未尝试过的真实仓库
             for (var i = 0; i < _sel.options.length; i++) {
               var v = _sel.options[i].value;
-              if (v && v !== '__add__' && v !== repo.fullName && window._tried403Repos.indexOf(v) < 0) {
+              if (v && v !== '__add__' && v !== repo.fullName && v !== repo.repoKey &&
+                  window._tried403Repos.indexOf(v) < 0) {
                 _sel.value = v;
                 switchRepo(v);
                 return;
@@ -3012,7 +3348,9 @@ function loadEngineMeta() {
       );
       return;
     }
-    API.get('/auth/login/' + provider + '?lang=' + I18N.getLang()).then(function(d) {
+    // Issue #4962 联调发现：登录页点 OAuth 时若浏览器里还留着有效 token，后端会把它当
+    // 「绑定」流程（回 ?bind_success= 而不进工作台）。这里显式声明登录意图。
+    API.get('/auth/login/' + provider + '?lang=' + I18N.getLang() + '&mode=login').then(function(d) {
       if (d.redirect_url) window.location.href = d.redirect_url;
     }).catch(function(e) {
       // R7.5 + P0：区分「未配置」与其他失败（网络/限流/5xx），避免误导用户去查配置
@@ -3259,6 +3597,15 @@ function openBetaApply() {
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_email')}</label>
             <input id="betaEmail" type="email" placeholder="user@example.com" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
           </div>
+          <div id="betaCodeWrap" style="display:none">
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_email_code')}</label>
+            <div style="display:flex;gap:8px">
+              <input id="betaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="${I18N.t('app.login.beta_form_email_code_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+              <button id="betaSendCodeBtn" type="button" onclick="app.sendBetaApplyCode()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--c,#fff);color:#3168e0;font-size:12px;font-weight:600;cursor:pointer">${I18N.t('app.login.beta_form_send_code')}</button>
+            </div>
+            <div style="font-size:11px;color:var(--t3,#86868b);margin-top:4px">${I18N.t('app.login.beta_form_email_code_hint')}</div>
+          </div>
+          <div id="betaCodeSkipped" style="display:none;font-size:11px;color:var(--t3,#86868b)">${I18N.t('app.login.beta_form_email_code_skipped')}</div>
           <div>
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_phone')} <span style="font-size:10px;color:var(--t3,#a0a0a0)">(${I18N.t('app.login.beta_form_optional_lower')})</span></label>
             <input id="betaPhone" type="text" placeholder="${I18N.t('app.login.beta_form_optional')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
@@ -3378,8 +3725,8 @@ function openBetaApply() {
             </div>
           </div>
         </div>
-        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${I18N.t('app.login.beta_form_reason')} <span style="font-size:10px;color:var(--t3,#a0a0a0)">(${I18N.t('app.login.beta_form_optional_lower')})</span></div>
-        <textarea id="betaReason" rows="2" placeholder="${I18N.t('app.login.beta_form_optional')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none;resize:vertical;font-family:inherit"></textarea>
+        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${I18N.t('app.login.beta_form_reason')} <span style="color:var(--r,#dc2828)">*</span></div>
+        <textarea id="betaReason" rows="2" placeholder="${I18N.t('app.login.beta_form_reason_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none;resize:vertical;font-family:inherit"></textarea>
         <button id="betaSubmitBtn" onclick="app.submitBetaApply()" style="width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px">${I18N.t('app.login.beta_form_submit')}</button>
       </div>`;
     document.body.appendChild(overlay);
@@ -3397,14 +3744,84 @@ function openBetaApply() {
     }
     // Issue #205: 移除遮罩点击关闭逻辑，仅通过 × 按钮关闭；表单数据 sessionStorage 持久化
     _baRestoreForm();
+    // Issue #4481：系统邮件配置状态决定是否要求申请邮箱验证码（后端仍二次把关）
+    _betaInitEmailCode();
     overlay.addEventListener('input', _baSaveForm);
     overlay.addEventListener('change', _baSaveForm);
   }  var _baIdentity = '';
   var _BA_FORM_KEY = 'beta_apply_form';
+  // Issue #4481：null=未知（不阻塞提交，交给后端判定）、true=已配置、false=未配置
+  var _baEmailConfigured = null;
+  var _baCodeCooldown = null;
+
+  function _baShowCodeWrap(show) {
+    var wrap = document.getElementById('betaCodeWrap');
+    var skipped = document.getElementById('betaCodeSkipped');
+    if (wrap) wrap.style.display = show ? '' : 'none';
+    if (skipped) skipped.style.display = show ? 'none' : '';
+  }
+
+  function _betaInitEmailCode() {
+    _baEmailConfigured = null;
+    // 状态未取到前按「可能已配置」展示验证码输入（只是可见性，不阻塞提交）——
+    // 若默认隐藏而目录请求失败，用户就再也拿不到发码入口。
+    _baShowCodeWrap(true);
+    API.get('/auth/providers').then(function(d) {
+      if (!d || typeof d.email_configured !== 'boolean') return;
+      _baEmailConfigured = d.email_configured;
+      _baShowCodeWrap(d.email_configured);
+    }).catch(function() { /* 取不到状态：不要求验证码，后端会按实际配置判定 */ });
+  }
+
+  function _baStartCodeCooldown(btn) {
+    var left = 60;
+    if (_baCodeCooldown) clearInterval(_baCodeCooldown);
+    btn.disabled = true;
+    btn.textContent = I18N.t('app.login.beta_form_resend_code').replace('{n}', left);
+    _baCodeCooldown = setInterval(function() {
+      left--;
+      if (left <= 0) {
+        clearInterval(_baCodeCooldown);
+        _baCodeCooldown = null;
+        btn.disabled = false;
+        btn.textContent = I18N.t('app.login.beta_form_send_code');
+        return;
+      }
+      btn.textContent = I18N.t('app.login.beta_form_resend_code').replace('{n}', left);
+    }, 1000);
+  }
+
+  // 申请邮箱发码：未配置系统邮件时收起验证码要求并提示可直接提交
+  function sendBetaApplyCode() {
+    var emailEl = document.getElementById('betaEmail');
+    var btn = document.getElementById('betaSendCodeBtn');
+    var email = emailEl ? emailEl.value.trim() : '';
+    if (!email) { showToast(I18N.t('app.login.beta_email_required')); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(I18N.t('app.login.beta_email_invalid')); return; }
+    if (btn) btn.disabled = true;
+    API.post('/settings/beta-apply/send-code', { email: email }).then(function(d) {
+      if (d && d.email_configured === false) {
+        _baEmailConfigured = false;
+        _baShowCodeWrap(false);
+        showToast(d.message || I18N.t('app.login.beta_form_email_code_skipped'));
+        return;
+      }
+      _baEmailConfigured = true;
+      _baShowCodeWrap(true);
+      showToast((d && d.message) || I18N.t('app.login.beta_form_code_sent'));
+      if (btn) _baStartCodeCooldown(btn);
+    }).catch(function(e) {
+      if (btn) btn.disabled = false;
+      showToast(I18N.t('app.login.beta_form_send_code_failed') + (errMsg(e) || e));
+    });
+  }
+
   function _baCollectFormData() {
     var modal = document.getElementById('betaApplyModal');
     if (!modal) return null;
     var data = {};
+    // 一次性验证码不进 sessionStorage：它 10 分钟有效且可换取验证通过，
+    // 持久化只扩大取用面，恢复表单本来也不需要重放它。
     ['betaPlatform','betaAccountName','betaEmail','betaPhone','betaReason'].forEach(function(id){
       var el = document.getElementById(id);
       if (el) data[id] = el.value;
@@ -3551,6 +3968,11 @@ function openBetaApply() {
     if (!accountName) { showToast(I18N.t('app.login.beta_username_required')); return; }
     if (!email) { showToast(I18N.t('app.login.beta_email_required')); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(I18N.t('app.login.beta_email_invalid')); return; }
+    // Issue #4481：确认「系统邮件已配置」时才在前端拦；状态未知交给后端判定
+    // （后端未拿到验证码会回 400 CODE_INVALID，同样是显式失败而不是静默跳过）
+    var codeEl = document.getElementById('betaCode');
+    var emailCode = codeEl ? codeEl.value.trim() : '';
+    if (_baEmailConfigured === true && !emailCode) { showToast(I18N.t('app.login.beta_email_code_required')); return; }
     if (!_baIdentity) { showToast(I18N.t('app.login.beta_select_identity')); return; }
     var survey = null;
     if (_baIdentity === 'student') {
@@ -3575,10 +3997,14 @@ function openBetaApply() {
       if (!desc || cases3.length === 0) { showToast(I18N.t('app.login.beta_complete_desc')); return; }
       survey = { identity: 'other', description: desc, useCases: cases3 };
     }
+    // Issue #4961：申请理由必填——空/纯空格在发请求前拦截（与 /static-vue/beta-apply 页同口径；
+    // 草稿恢复路径同样走这里，不豁免）。判定必须早于下方 API.post。
+    if (!reason) { showToast(I18N.t('app.login.beta_form_reason_required')); return; }
     var btn = document.getElementById('betaSubmitBtn');
     btn.disabled = true; btn.textContent = I18N.t('app.login.beta_submitting');
     API.post('/settings/beta-apply/submit', {
       accountType: accountType, accountName: accountName, email: email,
+      code: _baEmailConfigured === false ? '' : emailCode,
       identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey
     }).then(function(d) {
       if (d.success) {
@@ -3594,7 +4020,13 @@ function openBetaApply() {
         document.getElementById('betaApplyModal').remove();
       }
     }).catch(function(e) {
-      showToast(I18N.t('app.login.beta_submit_failed_prefix') + (errMsg(e) || e));
+      // Issue #4961：稳定 error_code 优先映射文案（handleResp 抛出的 Error 带 error_code；
+      // 否则英文界面会直接吃后端中文 message）
+      if (e && e.error_code === 'REASON_REQUIRED') {
+        showToast(I18N.t('app.login.beta_form_reason_required'));
+      } else {
+        showToast(I18N.t('app.login.beta_submit_failed_prefix') + (errMsg(e) || e));
+      }
       btn.disabled = false; btn.textContent = I18N.t('app.login.beta_submit');
     });
   }
@@ -4423,7 +4855,7 @@ function openBetaApply() {
         return r.json();
       }).then(function(t) {
         localStorage.setItem('token', t.token);
-        localStorage.setItem('app_cache_ver', '47');
+        localStorage.setItem('app_cache_ver', '48');
         localStorage.removeItem('repo_member_cache');
         localStorage.removeItem('currentRepo');
         localStorage.removeItem('current_org_id');
@@ -4440,7 +4872,27 @@ function openBetaApply() {
     }
   }
 
+  // Issue #4962 现场：某些启动路由（如直接打开 /#dash）走不到「仓库清单 → 侧边栏」的
+  // 正常路径，下拉会一直是空的。这里做一个兜底看门狗：启动后若下拉仍只有占位项，
+  // 就再跑一次 initSidebarRepos（次数/间隔由服务端下发的 _SB_FILL 决定），
+  // 不改任何组织口径。
+  function _watchSidebarFill() {
+    var _tries = 0;
+    function _step() {
+      _tries++;
+      var _n = 0;
+      try { _n = document.querySelectorAll('#repoSelect option').length; } catch (_) {}
+      if (_n > 1) return;
+      // 评审：0 托管仓库的账号不必每轮重试一次 /orgs + /repos/managed
+      if (_sidebarEmptyConfirmed) return;
+      try { initSidebarRepos(); } catch (_) {}
+      if (_tries < _SB_FILL.maxTries) setTimeout(_step, _SB_FILL.intervalMs);
+    }
+    setTimeout(_step, _SB_FILL.firstDelayMs);
+  }
+
   function init() {
+    try { _watchSidebarFill(); } catch (_) {}
     // Issue #231: 最先执行 currentRepo 迁移（localStorage → sessionStorage），
     // 必须在 cache 版本检查之前，避免 localStorage.clear() 抹掉待迁移值，保证已有用户无感知。
     _migrateCurrentRepo();
@@ -4563,7 +5015,7 @@ function openBetaApply() {
         return r.json();
       }).then(d => {
         localStorage.setItem('token', d.token);
-        localStorage.setItem('app_cache_ver', '47');
+        localStorage.setItem('app_cache_ver', '48');
         localStorage.removeItem(REPO_CACHE_KEY);
         localStorage.removeItem('currentRepo');
         localStorage.removeItem('current_org_id');
@@ -4591,7 +5043,7 @@ function openBetaApply() {
     const urlToken = p.get('token');
     if (urlToken) {
       localStorage.setItem('token', urlToken);
-      localStorage.setItem('app_cache_ver', '47');
+      localStorage.setItem('app_cache_ver', '48');
       // 每次 OAuth 登录都清除上一个用户的仓库缓存+选择+组织上下文——防止切换账号后看到旧数据或 403
       localStorage.removeItem(REPO_CACHE_KEY);
       localStorage.removeItem('currentRepo');
@@ -4620,13 +5072,14 @@ function openBetaApply() {
     }
 
     // Cache version check - only clear if version mismatch AND not in OAuth flow
-    if (localStorage.getItem('app_cache_ver') !== '46') {
+    // 同版本比较（原实现写 '48' 判 '47'，导致每次非 OAuth 加载都清一次 localStorage）
+    if (localStorage.getItem('app_cache_ver') !== '48') {
       const oldToken = localStorage.getItem('token');
       const oldUser = localStorage.getItem('user');
       localStorage.clear();
       if (oldToken) localStorage.setItem('token', oldToken);
       if (oldUser) localStorage.setItem('user', oldUser);
-      localStorage.setItem('app_cache_ver', '47');
+      localStorage.setItem('app_cache_ver', '48');
     }
 
     const token = localStorage.getItem('token');
@@ -4683,7 +5136,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
+  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

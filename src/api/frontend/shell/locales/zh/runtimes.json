@@ -77,6 +77,7 @@
     "yes": "是",
     "no": "否",
     "role_tags": "角色标签",
+    "tags_no_permission": "权限不足，无法修改角色标签，请联系引擎所有者或管理员",
     "scene_tags": "场景标签",
     "scene": "场景",
     "scene_tags_empty": "请至少选择一个场景",
@@ -172,8 +173,11 @@
     "toast_rename_failed": "改名失败: {{msg}}",
     "toast_copied": "已复制",
     "revoke_confirm": "确认吊销并删除该凭据？此操作不可恢复，此后该 worker 将无法接入，凭据名可重新使用。",
+    "revoke_blocked_title": "该凭据下还有活跃沙箱",
+    "revoke_blocked_body": "{{msg}}。强制吊销后会留下无主沙箱（占用平台配额，只能人工清理）。确认强制吊销并删除？",
     "toast_revoked": "已吊销并删除",
     "toast_revoke_failed": "吊销失败: {{msg}}",
+    "toast_revoke_forced": "已强制吊销（活跃沙箱保留在平台侧）",
     "tasks_title": "凭据 #{{id}} · 任务",
     "sandbox_gen_title": "生成沙箱凭据",
     "sandbox_hint": "沙箱平台 worker 接入凭据（rta_ token）——在沙箱平台所在的 Linux 机器上一键安装",
@@ -222,7 +226,8 @@
     "scanning": "扫描中...",
     "tags_need_one": "至少要保留一个角色（全能或任一角色），不能全部取消",
     "tags_scene_drop_confirm": "当前场景不支持这些角色：{{roles}}；保存将把它们移除，确定继续？",
-    "tags_scene_none": "当前场景下没有可保存的角色（{{roles}} 不在本场景），请切换场景或重新勾选"
+    "tags_scene_none": "当前场景下没有可保存的角色（{{roles}} 不在本场景），请切换场景或重新勾选",
+    "tags_no_permission": "权限不足，无法修改角色标签，请联系引擎所有者或管理员"
   },
   "skill": {
     "no_desc": "无描述",

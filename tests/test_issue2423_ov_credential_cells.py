@@ -2,7 +2,7 @@
 
 Seam（公开接口）：
 - org 管理员 PUT/GET/DELETE /api/orgs/{org_id}/ov-credentials/{user_id}；
-- 明文只落 plugin_credential_vault（全系统唯一持明文处），格子行只存 vault_ref；
+- 明文只落 grape_t_plugin_credential_vault（全系统唯一持明文处），格子行只存 vault_ref；
 - 吊销 = 格子 + vault 行同删（无副本缓存 → 不复活）；
 - resolve_cell(user_id) 供 exec 端点 tk_ 兑换（两用户身份隔离）。
 """
@@ -67,14 +67,14 @@ def _add_org_member(org_id, user_id, role: str):
 def _cell_row(user_id: int, org_id: int):
     with db_lock:
         return db.cursor().execute(
-            "SELECT id, base_url, vault_ref FROM ov_credential_cells "
+            "SELECT id, base_url, vault_ref FROM grape_t_ov_credential_cells "
             "WHERE user_id=? AND org_id=?", (user_id, org_id)).fetchone()
 
 
 def _vault_row_by_ref(ref: str):
     with db_lock:
         return db.cursor().execute(
-            "SELECT secret, plugin_id, name, owner_id FROM plugin_credential_vault "
+            "SELECT secret, plugin_id, name, owner_id FROM grape_t_plugin_credential_vault "
             "WHERE ref=?", (ref,)).fetchone()
 
 
@@ -85,13 +85,13 @@ def _cleanup():
     uid_marks = ",".join("?" * len(uids))
     with db_lock:
         c = db.cursor()
-        c.execute(f"DELETE FROM ov_credential_cells WHERE user_id IN ({uid_marks})",
+        c.execute(f"DELETE FROM grape_t_ov_credential_cells WHERE user_id IN ({uid_marks})",
                   tuple(uids))
-        c.execute("DELETE FROM ov_credential_cells WHERE org_id=?", (_org_id,))
-        c.execute(f"DELETE FROM ov_credential_cell_revocations WHERE user_id IN ({uid_marks})",
+        c.execute("DELETE FROM grape_t_ov_credential_cells WHERE org_id=?", (_org_id,))
+        c.execute(f"DELETE FROM grape_t_ov_credential_cell_revocations WHERE user_id IN ({uid_marks})",
                   tuple(uids))
-        c.execute("DELETE FROM ov_credential_cell_revocations WHERE org_id=?", (_org_id,))
-        c.execute(f"DELETE FROM plugin_credential_vault WHERE owner_id IN ({uid_marks})",
+        c.execute("DELETE FROM grape_t_ov_credential_cell_revocations WHERE org_id=?", (_org_id,))
+        c.execute(f"DELETE FROM grape_t_plugin_credential_vault WHERE owner_id IN ({uid_marks})",
                   tuple(str(u) for u in uids))
         c.execute("DELETE FROM org_member WHERE org_id=?", (_org_id,))
         c.execute("DELETE FROM organization WHERE id=?", (_org_id,))
@@ -154,11 +154,13 @@ class TestCredentialCellUnit:
         """新表双注册：_NEW_TABLES（全新库）+ kind=safe 迁移（存量库启动补建）。"""
         from src.api import db_setup
         names = [n for n, _ in db_setup._NEW_TABLES]
-        assert "ov_credential_cells" in names
+        assert "grape_t_ov_credential_cells" in names
         migs = {m.version: m for m in db_setup._MIGRATIONS}
-        assert "202611180002" in migs
-        assert migs["202611180002"].kind == "safe"
-        assert "create table if not exists" in dict(db_setup._NEW_TABLES)["ov_credential_cells"].lower()
+        # 撞号让位：原 202611180002 改号 202611220004（runtime 域 ensure-runtime-type-info-columns 占用 002）
+        assert "202611220004" in migs
+        assert migs["202611220004"].kind == "safe"
+        assert migs["202611220004"].name == "issue2423-create-ov-credential-cells"
+        assert "create table if not exists" in dict(db_setup._NEW_TABLES)["grape_t_ov_credential_cells"].lower()
 
 
 # ---------- 管理端 API（org 路径型管理员鉴权） ----------

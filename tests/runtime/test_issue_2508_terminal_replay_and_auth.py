@@ -173,6 +173,14 @@ def test_timeout_failed_task_keeps_retry_semantics():
     assert find_terminal_event_replay(REPO_KEY, event_seq=seq) == {}
 
 
+def test_blocked_task_keeps_retry_semantics():
+    """Issue #4412：blocked 属「修复后重试」终态，不得被终态去重拦截重投。"""
+    _clean()
+    seq = _seed_event(status="running")
+    _seed_task("t_i2508blocked", seq, "blocked")
+    assert find_terminal_event_replay(REPO_KEY, event_seq=seq) == {}
+
+
 def test_queue_drain_not_cancelled_by_unrelated_terminal_event():
     """Spec C：排队 drain 不再做恒不命中的终态判定；同 repo 更早终态事件不影响补派。"""
     _clean()

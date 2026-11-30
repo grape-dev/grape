@@ -438,11 +438,11 @@ def list_tasks(
            "FROM autopilot_tasks")
     conditions = []
     params = []
-    # 跨平台前缀兼容（与 check_repo_access 对齐）：gitcode:↔github: 互换匹配
+    # 平台口径：明确带前缀的 repo_key 只查该平台（GitHub 仓的自动化任务不混进 GitCode 仓）；
+    # 裸 owner/repo 才走候选集（请求上下文 X-Repo-Key 存在时 repo_key_candidates 已收敛成单键）。
     if repo_key:
-        base = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
         from src.kernel.repo_key import repo_key_candidates
-        _cands = repo_key_candidates(repo_key)
+        _cands = [repo_key] if ":" in repo_key else repo_key_candidates(repo_key)
         conditions.append("(" + " OR ".join(["repo_key=?"] * len(_cands)) + ")")
         params.extend(_cands)
     if enabled is not None:
@@ -455,17 +455,19 @@ def list_tasks(
         c = db.cursor()
         rows = c.execute(sql, params).fetchall()
     # 过滤：只返回当前用户有权访问的仓库的任务
-    # 跨平台前缀兼容（与 check_repo_access 对齐）：gitcode:↔github: 互换匹配
+    # 归属匹配按平台精确（repo_key 全等）；只有「请求没带平台前缀」时才允许同名仓跨平台可见——
+    # 旧实现无条件按 base 名放宽，带 github:/gitcode: 前缀也会把另一平台的同名仓任务一起列出来。
     from src.domains.mgmt.user.db import get_managed_repos
     user_repos = {r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))}
-    # 构建跨平台候选集：user_repos 中每个 repo_key 的 gitcode:/github: 变体都算匹配
+    _cross_platform_ok = not (repo_key and ":" in repo_key)
     _repo_base = set()
     for rk in user_repos:
         base = rk.split(":", 1)[1] if ":" in rk else rk
         _repo_base.add(base)
     tasks = [_row_to_task(r) for r in rows if not r[2] or
              r[2] in user_repos or
-             (r[2].split(":", 1)[1] if ":" in r[2] else r[2]) in _repo_base]
+             (_cross_platform_ok and
+              (r[2].split(":", 1)[1] if ":" in r[2] else r[2]) in _repo_base)]
     # 引擎绑定真实性同步 §5.1b：绑定引擎已被系统 detach 的任务带提示（两表协同，不删绑定）
     try:
         from src.domains.runtime.public import get_detached_engine_hints
@@ -565,22 +567,26 @@ def get_task(task_id: int, user: dict = Depends(get_current_user)):
 @router.post("/tasks")
 def create_task(body: CreateTaskBody, user: dict = Depends(get_current_user)):
     """创建自动化任务。"""
-    # 规范化 repo_key：前端可能硬编码 gitcode: 前缀，需按用户实际关联仓修正
-    from src.kernel.repo_key import to_repo_key, parse_repo_key
+    # 规范化 repo_key：平台必须跟用户选的走，绝不拿同名仓顶替平台。
+    # 旧实现把前缀剥掉，在 get_managed_repos 返回的 set 里找「同 base 的任意一行」命中即用：
+    # 双平台同名仓并存时结果取决于 set 的迭代顺序（字符串哈希随机化，进程级），
+    # 于是「在 GitCode 仓上建任务」有一半概率落到 GitHub 仓。新口径：
+    # 明确前缀且在自己名下 → 原样用；明确前缀但名下没有该平台 → 保留该平台（由权限校验判 403，
+    # 不偷偷换平台）；裸 owner/repo → 唯一候选兜底；多候选 → 409 让用户先选平台。
+    from src.kernel.repo_key import to_repo_key, from_repo_key
+    from src.domains.mgmt.repo_key_resolve import pick_requested_repo_key
     if body.repo_key:
-        # 检查用户 managed_repos 中是否有匹配的仓库（跨平台前缀兼容）
         from src.domains.mgmt.user.db import get_managed_repos
-        user_repos = {r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))}
-        body_base = body.repo_key.split(":", 1)[1] if ":" in body.repo_key else body.repo_key
-        _matched_repo_key = ""
-        for rk in user_repos:
-            rk_base = rk.split(":", 1)[1] if ":" in rk else rk
-            if rk_base == body_base:
-                _matched_repo_key = rk
-                break
-        if _matched_repo_key:
-            # 用用户实际关联的 repo_key（正确的前缀），而非前端硬编码的
-            body.repo_key = _matched_repo_key
+        _user_repos = [r["repo_key"] for r in get_managed_repos(str(user.get("id") or ""))]
+        _rk_fixed, _cands = pick_requested_repo_key(body.repo_key, _user_repos)
+        if not _rk_fixed and _cands:
+            raise HTTPException(status_code=409, detail={
+                "code": 409,
+                "error_code": "REPO_PLATFORM_AMBIGUOUS",
+                "message": "同名仓库在多个平台都有托管，请先选择具体平台再建任务",
+                "candidates": _cands,
+            })
+        body.repo_key = _rk_fixed
         check_repo_access(user, body.repo_key)
     # Issue #1011 姊妹字段：uids 与 ids 双非空拒绝（两字段不同时非空）
     _reject_dual_engine_fields(body.engine_runtime_uids or [], body.engine_runtime_ids or [])

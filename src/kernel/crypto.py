@@ -20,6 +20,7 @@ except ImportError:
     log.warning("cryptography package not installed — LLM credential encryption unavailable")
 
 _aesgcm = None  # type: ignore
+_key = None  # type: ignore  # 原始 32 字节密钥（供 HMAC 等确定性用途复用）
 
 # configs/ 目录（crypto.py 位于 src/kernel/，上溯三级到仓根）
 _CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "configs")
@@ -59,8 +60,38 @@ def _get_aesgcm():
             raise RuntimeError(f"GRAPE_DB_ENCRYPTION_KEY is not valid base64url: {_e}") from _e
         if len(key) != 32:
             raise RuntimeError(f"GRAPE_DB_ENCRYPTION_KEY must be 32 bytes (256-bit), got {len(key)}")
+        global _key
+        _key = key
         _aesgcm = AESGCM(key)
     return _aesgcm
+
+
+def _get_key() -> bytes:
+    """返回原始 32 字节密钥（与 AES-GCM 同一加载规则）。
+
+    确定性哈希（等值查询用）必须与加密共用一把密钥而非另设一套，否则运维要维护
+    两份密钥、轮换时必然漏一处；这里只把 key 暴露给本模块内部的 hmac_sha256。
+    """
+    _get_aesgcm()
+    if _key is None:
+        raise RuntimeError("encryption key unavailable")
+    return _key
+
+
+def hmac_sha256(value: str, purpose: str = "") -> str:
+    """确定性等值哈希（HMAC-SHA256，hex），给「加密列还要能按等值查/比」的列用。
+
+    为什么不直接用 SHA256：邮箱是低熵集合，裸 SHA256 可被彩虹表反查回明文，等于白加密。
+    HMAC 用密钥做前缀，攻击者没有密钥就无法离线枚举。
+
+    `purpose` 做域分隔（同一密钥、不同类型列互不通用），调用方传固定常量，例如
+    ``hmac_sha256(email, "beta_apply_email:v1")``；结果不随 ``purpose`` 拼接顺序变化。
+    """
+    import hashlib
+    import hmac as _hmac
+
+    message = f"{purpose}\x00{value}" if purpose else value
+    return _hmac.new(_get_key(), message.encode(), hashlib.sha256).hexdigest()
 
 
 def encrypt(plaintext: str) -> str:

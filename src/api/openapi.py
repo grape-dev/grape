@@ -84,9 +84,14 @@ _PUBLIC_AUTH_DEPS = frozenset({
     "get_user_or_none",  # a2a 软认证（JWT/session/api key 任一；None 交给内部 bot 鉴权）
     # Issue #3396：角色标签写权限依赖（平台管理员 JWT / 用户认证二选一，
     # session_token 体内拒绝）——挂载端点对外（PUT /runtimes/{id}/tags）。
+    # Issue #4422：凭据创建端点的「组织成员 + 管理台」联合依赖（体内经
+    # get_current_user_or_api_key_or_admin 解析身份；admin 身份 global-only）。
+    "require_org_member_or_admin",
     # 2026-11-24 裁定：本机直连（cred=0）任意登录用户可改，凭据引擎仍走归属矩阵；
     # 依赖名与 token_scope 不变。
     "_resolve_user_or_platform_admin",
+    # Issue #4917：读侧「组织成员 + 平台管理员」身份解析（保留 session token 回退 → dual）。
+    "require_org_member_or_platform_admin",
 })
 
 # session 强制但依赖链不可见（体内 `_repo_token`/`_repo_platform_token` 判 auth_type）的 operation_id。

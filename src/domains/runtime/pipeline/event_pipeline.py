@@ -747,6 +747,24 @@ def resolve_pr_head_sha(evt: dict) -> str:
     return sha
 
 
+def resolve_pr_head_ref(evt: dict) -> str:
+    """PR 事件 head 分支 ref 解析（Issue #4842）。
+
+    供 worktree 物化按 PR head sha 检出时使用 head 分支做 fetch 兜底。兼容
+    ``pull_request.head.ref`` / ``merge_request.source_branch`` /
+    ``object_attributes.source_branch``；取不到返回空串。
+    """
+    payload = evt.get("payload", {}) or {}
+    if not isinstance(payload, dict):
+        return ""
+    pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
+    obj = payload.get("object_attributes", {}) or {}
+    head = pr_obj.get("head", {}) or {}
+    ref = (head.get("ref") or pr_obj.get("source_branch")
+           or obj.get("source_branch") or "")
+    return str(ref or "").strip()
+
+
 def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str,
                           target_branch: str = "") -> str:
     """去重键（可读前缀便于排查）：repo + pr + head_sha + target_branch + skill。
@@ -1159,7 +1177,8 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         except Exception:
             pass
 
-    task_id = "t_" + uuid.uuid4().hex[:12]
+    from src.domains.runtime.engine.run_identity import new_unique_task_id
+    task_id = new_unique_task_id()
     from src.kernel.repo_key import from_repo_key
 
     # 获取 bot token（按 provider 分流：GitHub 仓库用 get_github_token）
@@ -1193,9 +1212,11 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     # Issue/PR 编号（含内部卡片 id），杜绝第二套实现漂移。
     _snapshot_env = {}
     try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
         _snapshot_env = build_task_env(
             repo_key, agent_type, issue_id, runtime_id=engine_id or 0,
             account=_dispatch_acct, suppress_account_alerts=True,
+            workspace_strict=_ws_from_evt(evt) or "",
         )
         _ext_env = evt.get("_env_extra") or {}
         if isinstance(_ext_env, dict):
@@ -1331,7 +1352,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         log.warning(f"create_failed_task: no agent_session_id for {repo_key}/{agent_type}")
         return
 
-    task_id = "t_" + uuid.uuid4().hex[:12]
+    from src.domains.runtime.engine.run_identity import new_unique_task_id
+    task_id = new_unique_task_id()
     if not issue_id:
         issue_id = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "") or ""
 
@@ -1367,10 +1389,12 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     # （repo 标识 + 已解析账号 + Issue/PR 编号），保住重派侧的契约前置。
     env_extra = {}
     try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
         env_extra = build_task_env(repo_key, agent_type, issue_id,
                                    runtime_id=runtime_id or 0,
                                    account=_resolved_account,
-                                   suppress_account_alerts=True)
+                                   suppress_account_alerts=True,
+                                   workspace_strict=_ws_from_evt(evt) or "")
         if repo_key:
             env_extra.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(env_extra, evt, repo_key)
@@ -2009,6 +2033,15 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
         env_extra["PR_NUMBER"] = _pr_num
         if _pr_source == "url":
             log.info(f"Pipeline env: PR #{_pr_num} resolved from event URL (Issue #1579)")
+        # Issue #4842：把被审 PR 的 head ref / head sha 注入任务 env。QA（及所有复核
+        # 被审 PR 的 agent）物化会话 worktree 必须以该 sha 为检出锚点，不能只凭分支名
+        # 复用落后本地 ref（旧树跑门禁会把未触碰文件报成 new finding）。
+        _head_sha = resolve_pr_head_sha(evt)
+        _head_ref = resolve_pr_head_ref(evt)
+        if _head_sha:
+            env_extra["GRAPE_REVIEW_HEAD_SHA"] = _head_sha
+        if _head_ref:
+            env_extra["GRAPE_REVIEW_HEAD_REF"] = _head_ref
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
@@ -2403,12 +2436,17 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
         from src.api.event_store import append_event
         _title = f"PR 订阅 QA: {scene_id}"
         _a2a_actor = _a2a_actor_for(evt, _pseudo_id, repo_key)
+        # Issue #5034 R2：PR 订阅事件用原始 webhook payload（无顶层 pr_number/head
+        # sha），补全后守卫才能按 (repo, pr) 匹配并做 head 对齐。
+        from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
+        _qa_payload = ensure_pr_review_meta(
+            _payload_with_account(evt.get("payload"), _a2a_actor))
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_title, issue_id=_pseudo_id, source="a2a",
             agent_type="qa", actor=_a2a_actor,
             summary=f"PR 订阅并行: scene={scene_id} → qa",
-            payload=_payload_with_account(evt.get("payload"), _a2a_actor), status="pending",
+            payload=_qa_payload, status="pending",
             scene_id=scene_id,
             entity_type="pull_request",
         )
@@ -2663,12 +2701,17 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
         # Issue #252: 订阅事件继承原事件实体类型
         _sub_entity_type = "pull_request" if event_type in PR_EVENT_TYPES else ("issue" if event_type in ISSUE_EVENT_TYPES else "")
         _a2a_actor = _a2a_actor_for(evt, issue_id, repo_key)
+        _sub_payload = _payload_with_account(evt.get("payload"), _a2a_actor)
+        if agent_type == "qa":
+            # Issue #5034 R2：订阅派发的 qa 事件同样补全顶层 pr_number/head sha。
+            from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
+            _sub_payload = ensure_pr_review_meta(_sub_payload)
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_sub_title, issue_id=issue_id, source="a2a",
             agent_type=agent_type, actor=_a2a_actor,
             summary=f"订阅触发: {event_type} → {agent_type}（主路由: {main_agent}）",
-            payload=_payload_with_account(evt.get("payload"), _a2a_actor), status="pending",
+            payload=_sub_payload, status="pending",
             entity_type=_sub_entity_type,
         )
         log.info(f"Pipeline subscription: event created seq={seq} agent={agent_type}")
@@ -3408,18 +3451,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 双路径并行：主路由 agent 正常处理 + 订阅 Agent 独立分派
         _dispatch_subscription_agent(repo_key, evt, event_type, _sub_agent, agent_type)
         log.info(f"Pipeline: subscription double-path -> extra event for '{_sub_agent}' (main='{agent_type}')")
-    if not agent_type and event_type == "pull_request_merged":
-        # Issue #544 L4：merge 订阅兜底推广——所有启用 A2A 的仓库，PR 合并默认 sre 收尾。
-        # 原先仅显式配置 sre 订阅的仓库在 merge 时触发 sre；现无任何路由命中时默认派发
-        # （sre agent 被禁用的仓库除外）。配合 #496 派发级重试 + 断链 Issue 提示，
-        # 消除「merge webhook 一次性投递 + 无兜底 → 收尾断链」。
-        try:
-            from src.api.session_store import is_agent_enabled as _iae_l4
-            if _iae_l4(repo_key, "sre"):
-                agent_type = "sre"
-                log.info(f"Pipeline: merged-PR default sre fallback (Issue #544 L4), repo={repo_key}")
-        except Exception as _l4_e:
-            log.warning(f"Pipeline: merged-PR sre fallback check failed: {_l4_e}")
+    # The Issue #544 L4 fallback (dispatch sre for every merged PR with no route) is
+    # removed: on prod it produced ~900 tasks a month across 52 repos, most of them
+    # empty spins on weekly-XX merges. An unmatched merge now falls through to the
+    # no-route branch below (event_skipped: issue_done). Repos that need
+    # deploy-after-merge must configure sre in their PR / repo subscription.
     if not agent_type:
         _reason = "issue_done" if (event_type in ISSUE_EVENT_TYPES or event_type in PR_EVENT_TYPES) else "no_route"
         log.info(f"Pipeline: no route for type={event_type} ({_reason}), skip")
@@ -4821,8 +4857,12 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             "dispatch": "DispatchError",
             "exception": "DispatchException",
         }.get(_phase, "DispatchError")
+        # Issue #4887：diag 可携带归因字段（模块名/端口名/堆栈首帧），失败详情直接可查。
         _fi = build_failure_info(
-            error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code)
+            error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code,
+            module=str((diag or {}).get("module") or ""),
+            port=str((diag or {}).get("port") or ""),
+            first_frame=str((diag or {}).get("first_frame") or ""))
         _now = datetime.now(timezone.utc).isoformat()
         update_event_complete(seq, "failed", exit_code=exit_code,
                               completed_at=_now, result=_result,
@@ -5705,6 +5745,15 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     _evt_ext = evt.get("_env_extra") or {}
     if isinstance(_evt_ext, dict):
         env_extra.update(_evt_ext)
+    # Issue #4429：a2a payload 的 workspace_strict 也透传进任务 env（_env_extra 未显式
+    # 携带时兜底；非法值保持默认，不静默降级）。
+    try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
+        _ws_strict = _ws_from_evt(evt)
+        if _ws_strict is not None:
+            env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
+    except Exception as _ws_e:
+        log.debug(f"Pipeline enqueue: workspace_strict resolve failed: {_ws_e}")
     # Issue #573：BOT_USERNAME/AGENT_NAME 注入全部 devops agent（原仅 coding 注 BOT_USERNAME，
     # issue-runbook Step 4 机器人接管 assignee 拿不到值）；源/兜底见 _inject_bot_agent_env。
     _inject_bot_agent_env(env_extra, repo_key, agent_type)
@@ -5947,7 +5996,8 @@ def _read_scene_linked_repos(repo_key: str, issue_id: str = "") -> list:
 
 def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: int = 0,
                    account: str = "", issue_number: str = "", pr_number: str = "",
-                   scene_id_override: str = "", suppress_account_alerts: bool = False) -> dict:
+                   scene_id_override: str = "", suppress_account_alerts: bool = False,
+                   workspace_strict: str = "") -> dict:
     """构建任务完整 env_extra（正常入队/重派/对话入队共用，防重派丢变量）。
 
     2026-10-10 事故：events.py 重派路径 enqueue_task(env_extra={}) 丢了
@@ -6018,6 +6068,14 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
             _inject_linked_repo_tokens(env, env["GRAPE_LINKED_REPOS"])
     except Exception:
         pass
+    # Issue #4429：请求级 workspace_strict 透传（优先级：请求 > worker 进程 env > 默认 1）。
+    try:
+        from src.domains.runtime.engine.repogit import normalize_workspace_strict
+        _ws_strict = normalize_workspace_strict(workspace_strict)
+        if _ws_strict is not None:
+            env["GRAPE_WORKSPACE_STRICT"] = _ws_strict
+    except Exception as _ws_e:
+        log.debug(f"build_task_env: workspace_strict normalize failed: {_ws_e}")
     # ── Issue #573：BOT_USERNAME/AGENT_NAME 注入全部 devops agent（原仅 coding 注 BOT_USERNAME）──
     _inject_bot_agent_env(env, repo_key, agent_type)
     # ── issue/pr 编号（Issue #528/#3055：issue 走内核 ident 判据——纯数字与平台

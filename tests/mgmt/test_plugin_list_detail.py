@@ -4,9 +4,10 @@
 - 列表分页/排序/scope 过滤/分类过滤
 - 三态可见性：user scope 仅本人可见；official 全员可见
 - 详情：zip_url（OBS 签名 URL）+ liked_by_me + 非 owner 访问 user 插件 403
-- 分类端点：返回 plugin_category 列表
+- 分类端点：返回 grape_t_plugin_category 列表
 """
 import os
+from src.kernel.id_gen import uuid7_str
 import sys
 import uuid
 
@@ -50,7 +51,7 @@ def setup_module():
 
 def teardown_module():
     with db_lock:
-        db.execute("DELETE FROM plugin WHERE name LIKE 'plist-%'")
+        db.execute("DELETE FROM grape_t_plugin WHERE name LIKE 'plist-%'")
         db.commit()
 
 
@@ -60,15 +61,16 @@ def _insert_plugin(name, version="1.0.0", scope="user", owner_id=None, category_
     owner_id = str(owner_id if owner_id is not None else _uid["id"])
     with db_lock:
         c = db.cursor()
-        cur = c.execute(
-            "INSERT OR IGNORE INTO plugin (name, version, display_name, description, manifest, "
+        pid = uuid7_str()
+        c.execute(
+            "INSERT OR IGNORE INTO grape_t_plugin (id, name, version, display_name, description, manifest, "
             "category_id, like_count, object_key, scope, owner_id, created_by, status) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,'active')",
-            (name, version, name, description, "{}", category_id, like_count,
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'active')",
+            (pid, name, version, name, description, "{}", category_id, like_count,
              f"test/plugins/{scope}/{owner_id}/{name}/{name}-{version}.zip",
              scope, owner_id, str(_uid["id"])))
         db.commit()
-        return cur.lastrowid
+        return pid
 
 
 @pytest.fixture(autouse=True)
@@ -165,10 +167,10 @@ class TestPluginList:
     def test_list_filter_by_category(self):
         with db_lock:
             c = db.cursor()
-            cur = c.execute("INSERT OR IGNORE INTO plugin_category (name, slug, is_active) "
-                            "VALUES ('plist-cat-x', 'plist-cat-x', 1)")
+            cat_id = uuid7_str()
+            c.execute("INSERT OR IGNORE INTO grape_t_plugin_category (id, name, slug, is_active) "
+                      "VALUES (?, 'plist-cat-x', 'plist-cat-x', 1)", (cat_id,))
             db.commit()
-            cat_id = cur.lastrowid
         _insert_plugin("plist-catmatch", category_id=cat_id)
         _insert_plugin("plist-catmiss", category_id=0)
         r = client.get("/api/plugins", params={"scope": "user", "category_id": cat_id,
@@ -192,7 +194,7 @@ class TestPluginDetail:
         # 预置存储对象使 zip_url 可签发（三态读路径一致）
         with db_lock:
             c = db.cursor()
-            key = c.execute("SELECT object_key FROM plugin WHERE id=?", (pid,)).fetchone()[0]
+            key = c.execute("SELECT object_key FROM grape_t_plugin WHERE id=?", (pid,)).fetchone()[0]
         _fake_storage.objects[key] = b"plugin-zip-bytes"
         r = client.get(f"/api/plugins/by-id/{pid}", headers=_headers)
         assert r.status_code == 200, r.text

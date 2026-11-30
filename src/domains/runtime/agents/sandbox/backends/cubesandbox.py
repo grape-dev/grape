@@ -80,7 +80,8 @@ class CubeSandboxInstance(CloudSandboxBase):
 
     def __init__(self, *, issue_id: str, repo_key: str, user_id: int,
                  config: dict, template_id: str = "", state_reporter=None,
-                 engine_type: str = "", work_branch: str = ""):
+                 engine_type: str = "", work_branch: str = "",
+                 purpose: str = "task", task_id: str = ""):
         super().__init__(
             issue_id=issue_id,
             repo_key=repo_key,
@@ -95,6 +96,10 @@ class CubeSandboxInstance(CloudSandboxBase):
         self._sandbox: Any = None  # cubesandbox.Sandbox 实例
         self._sandbox_id: str = ""
         self._template_id = template_id
+        # [Issue #4453 W2] 建箱归属：落在平台 metadata 上的 grape_purpose/grape_task
+        # 与账本行——探针箱与任务箱的生命周期阈值不同（TTL 300 vs 900）。
+        self._purpose = (purpose or "task").lower()
+        self._task_id = task_id or ""
         self._init_envs: dict = {}
         self._repo_url: str = ""
         self._bot_token: str = ""
@@ -190,33 +195,85 @@ class CubeSandboxInstance(CloudSandboxBase):
         return None
 
     def _do_create(self) -> str:
-        """CubeSandbox SDK: Sandbox.create()。"""
+        """CubeSandbox SDK: Sandbox.create()。
+
+        [Issue #4453 W2] 建箱三件事一并落地：
+
+        1. **归属标签**：``metadata`` 四键 ``grape_owner`` / ``grape_purpose`` /
+           ``grape_task`` / ``grape_row``——平台侧有箱、盘上账本丢了（账本损坏/换实例）
+           时，``grape_owner`` 是收割与对账的**防误杀第二判据**；无实例锚（服务端建箱）
+           显式写 ``server``，不抛错不空键（红线 X4）。
+        2. **先落账再建箱**：``creating`` 行在建箱之前落盘，拿到 id 回填——这样
+           建箱途中断电/超时也有行可收割（此前纯内存，worker 一挂无凭据）。
+        3. **idle timeout = TTL+60**：此前固定 3600s，与租约语义脱节（worker 停止
+           续租后平台箱还要空转 1 小时）。任务箱 900+60=960，探针箱 300+60=360。
+        """
         from cubesandbox import Sandbox, Config
+        from ..ledger import get_ledger, owner_tag, PROBE_TTL, TASK_TTL
         _tpl = self._template_id or self._config.get("template_id") or None
+        _ttl = PROBE_TTL if self._purpose == "probe" else TASK_TTL
+        _owner = owner_tag()
+        _row = ""
+        _lg = get_ledger()
+        if _lg is not None:
+            try:
+                _row = _lg.create(purpose=self._purpose, task_id=self._task_id,
+                                  issue_id=self.issue_id or "",
+                                  repo_key=self.repo_key or "",
+                                  provider_id=getattr(self, "provider_id", "") or "",
+                                  platform=self.platform or "cubesandbox").get("row", "")
+            except Exception as _le:  # noqa: BLE001 - 记账失败不阻断建箱
+                log.warning(f"[cubesandbox] ledger create failed: {_le}")
+        _metadata = {
+            "grape_owner": _owner,
+            "grape_purpose": self._purpose,
+            "grape_task": self._task_id or "",
+            "grape_row": _row or "",
+        }
         cfg = Config(
             api_url=self._config.get("api_url", ""),
             api_key=self._config.get("api_key") or None,
             sandbox_domain=self._config.get("sandbox_domain", "cube.app"),
             proxy_node_ip=self._config.get("proxy_node_ip") or None,
             template_id=_tpl,
-            timeout=self._config.get("timeout", 3600),
+            timeout=int(self._config.get("timeout") or (_ttl + 60)),
             request_timeout=self._config.get("request_timeout", 30),
         )
+        # [Issue #4453 QA-Info] provider extra_config 显式 timeout 会覆盖 TTL+60——
+        # 日志必须打实际生效值，不能恒打 TTL+60 造成口径误读。
+        _effective_timeout = int(cfg.timeout) if hasattr(cfg, "timeout") else int(
+            self._config.get("timeout") or (_ttl + 60))
         envs = self._init_envs or None
         # [沙箱迁移] egress 白名单：CubeSandbox 平台默认只放行域名流量（SNI 代理），
         # 裸 IP 直连全断——agent 在沙箱内访问 grape 平台 API（GRAPE_SERVER_URL 是内网
         # IP:3000）需要 allow_out 显式放行。server_host 从 Provider extra_config
         # （egress_allow_out）取，缺省 grape 服务端地址推断。
         _network = self._build_egress_network()
-        sb = Sandbox.create(
-            template=_tpl,
-            envs=envs,
-            config=cfg,
-            network=_network,
-        )
+        try:
+            sb = Sandbox.create(
+                template=_tpl,
+                envs=envs,
+                config=cfg,
+                network=_network,
+                metadata=_metadata,
+            )
+        except Exception as _ce:
+            # 建箱失败：账本行立即结案（不留给收割线程反复回查一个从未存在的箱）
+            if _lg is not None and _row:
+                try:
+                    _lg.drop_row(_row, "lost", last_error=f"create failed: {_ce}")
+                except Exception:  # noqa: BLE001 - 收尾失败不影响原始异常
+                    pass
+            raise
         self._sandbox = sb
         self._sandbox_id = sb.sandbox_id
-        log.info(f"[cubesandbox] sandbox created: {self._sandbox_id}")
+        if _lg is not None and _row:
+            try:
+                _lg.bind(_row, self._sandbox_id)
+            except Exception as _be:  # noqa: BLE001 - 回填失败不阻断建箱
+                log.warning(f"[cubesandbox] ledger bind failed for {self._sandbox_id}: {_be}")
+        log.info(f"[cubesandbox] sandbox created: {self._sandbox_id} "
+                 f"purpose={self._purpose} owner={_owner} timeout={_effective_timeout}s")
         return self._sandbox_id
 
     def _do_connect(self, sandbox_id: str) -> None:
@@ -282,10 +339,14 @@ class CubeSandboxInstance(CloudSandboxBase):
                         f"duration_ms={int((_t.monotonic() - _start) * 1000)} error={e}")
             return False
 
-    def _do_refresh(self) -> None:
-        """CubeSandbox SDK: set_timeout()。"""
+    def _do_refresh(self, duration: int | None = None) -> None:
+        """CubeSandbox SDK: set_timeout()。
+
+        [Issue #4453 QA-R1] 优先使用续租时下传的 ``duration``；未下传才回落
+        配置的建箱 timeout（默认 3600），保证租约 900s 真的到达平台。
+        """
         if self._sandbox:
-            self._sandbox.set_timeout(self._config.get("timeout", 3600))
+            self._sandbox.set_timeout(duration or self._config.get("timeout", 3600))
 
     def _do_reconnect(self) -> None:
         """CubeSandbox SDK: 重新 connect。"""
@@ -404,11 +465,19 @@ touch {marker_done}
         return self._do_read_file(path)
 
     def read_file_bytes(self, path: str) -> bytes:
-        """读取沙箱文件原始字节——走 SDK files.read (HTTP GET)，零进程创建。"""
-        if self._sandbox:
+        """读取沙箱文件原始字节——走 SDK files.read (HTTP GET)，零进程创建。
+
+        Issue #4461：必须请求 `format="bytes"`。SDK 默认 text 形态会对二进制内容
+        做 UTF-8 解码（zstd 账本/压缩包会被替换字符污染），`encode()` 回来已不是原文。
+        """
+        if not self._sandbox:
+            return b""
+        try:
+            return bytes(self._sandbox.files.read(path, format="bytes"))
+        except TypeError:
+            # 旧版 SDK / 其它 file API 不接受 format 关键字——退回文本形态（仅文本账本可用）
             text = self._sandbox.files.read(path)
             return text.encode("utf-8") if isinstance(text, str) else bytes(text)
-        return b""
 
     def file_exists(self, path: str) -> bool:
         """判断沙箱文件是否存在——走 SDK files.exists (HTTP)，零进程创建。"""
@@ -669,6 +738,9 @@ class CubeSandboxProvider(CloudProviderBase):
             template_id=template_id or self._config.get("template_id", ""),
             state_reporter=kwargs.get("state_reporter"),
             engine_type=kwargs.get("engine_type", ""),
+            # [Issue #4453 W2] 探针箱与任务箱的 TTL/归属标签不同，由调用方声明
+            purpose=kwargs.get("purpose", "task"),
+            task_id=kwargs.get("task_id", "") or task_id,
         )
         return inst
 
@@ -1022,6 +1094,72 @@ class CubeSandboxAdapter:
                 })
             return out
         except ImportError:
+            return None
+
+    def list_sandboxes(self, config: dict) -> list[dict] | None:
+        """CubeSandbox SDK: Sandbox.list() → 统一格式（收割/对账口径）。
+
+        只做元数据清点，不 kill、不改状态：调用方拿它和盘上账本做差集。
+        Cube-native 视图会带上 ``unknown``（创建中/已退出），运行态判定交给调用方。
+        """
+        try:
+            from cubesandbox import Config, Sandbox
+            cfg = Config(
+                api_url=config.get("api_url", ""),
+                api_key=config.get("api_key") or None,
+                sandbox_domain=config.get("sandbox_domain", "cube.app"),
+                # [B2 数值五源] 默认 20s：对齐同文件元数据清点类调用的超时量级
+                # （既有 :240/:293 取 30、:1080/:1143 取 10，清点介于两者）。
+                # <undecided: 需平台 Sandbox.list P95 耗时分布测量后回填最终值>。
+                # env 可覆盖：CUBESANDBOX_LIST_TIMEOUT_S（部署侧可按平台实测调）。
+                request_timeout=int(
+                    os.environ.get("CUBESANDBOX_LIST_TIMEOUT_S")
+                    or config.get("request_timeout") or 20),
+            )
+            items = Sandbox.list(cfg)
+            if not isinstance(items, list):
+                items = (items or {}).get("sandboxes") or []
+            out = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                _sid = it.get("sandboxID") or it.get("sandbox_id") or ""
+                if not _sid:
+                    continue
+                out.append({
+                    "sandbox_id": str(_sid),
+                    "state": str(it.get("state") or "").lower(),
+                    "metadata": dict(it.get("metadata") or {}),
+                })
+            return out
+        except ImportError:
+            return None
+        except Exception as e:
+            log.warning(f"[cubesandbox] list_sandboxes failed: {e}")
+            raise
+
+    def sandbox_metadata(self, config: dict, sandbox_id: str) -> dict | None:
+        """CubeSandbox SDK: connect + get_info().metadata；404 返回 None。"""
+        try:
+            from cubesandbox import Config, Sandbox
+            cfg = Config(
+                api_url=config.get("api_url", ""),
+                api_key=config.get("api_key") or None,
+                sandbox_domain=config.get("sandbox_domain", "cube.app"),
+                request_timeout=int(config.get("request_timeout", 10)),
+            )
+            info = Sandbox.connect(sandbox_id, config=cfg).get_info()
+            _md = getattr(info, "metadata", None)
+            if _md is None:
+                _md = (info or {}).get("metadata") if isinstance(info, dict) else None
+            return dict(_md or {})
+        except ImportError:
+            return None
+        except Exception as e:
+            _msg = str(e).lower()
+            if "404" in _msg or "not found" in _msg or "does not exist" in _msg:
+                return None
+            log.debug(f"[cubesandbox] sandbox_metadata {sandbox_id} failed: {e}")
             return None
 
     def kill_sandbox(self, config: dict, sandbox_id: str) -> bool:

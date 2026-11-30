@@ -18,6 +18,8 @@ $RestartDelay = 5
 Set-Location $WorkerDir
 # #2789：清空外部继承的 PYTHONPATH，让 python -m 从本安装目录解析 src。
 if (Test-Path Env:PYTHONPATH) { Remove-Item Env:PYTHONPATH }
+# Issue #4479：清空外部继承的 PYTHONHOME，避免 venv 解释器加载异版本标准库（SRE module mismatch）。
+if (Test-Path Env:PYTHONHOME) { Remove-Item Env:PYTHONHOME }
 
 $envPath = $env:PATH
 $localBin = Join-Path $HOME ".local\bin"

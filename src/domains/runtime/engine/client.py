@@ -12,6 +12,7 @@ from src.domains.runtime.engine.runtime_id_guard import (
     missing_runtime_id_error,
     parse_runtime_id,
 )
+from src.kernel.sandbox_status_metrics import record_failure as _record_sandbox_status_failure
 
 log = logging.getLogger("devops-bot")
 
@@ -116,6 +117,9 @@ class RuntimeClient:
         # Issue #4082：最近一次注册回包里被判定非法的 runtime id 原始值（逐条过滤后仍保留
         # 合法 id；调用方据此把下次重注册提前，补齐错 id 的引擎）
         self.last_register_invalid_ids: list[str] = []
+        # Issue #4447：killed 状态按 sandbox_id 幂等去重——cloud_base.kill 内部上报与
+        # cloud_worker finally 的 shielded 上报可能重复，同一沙箱终态只发一次 HTTP。
+        self._killed_sandbox_ids: set[str] = set()
         self._load_engine_uids()
 
     # ------------------------------------------------------------------
@@ -500,14 +504,39 @@ class RuntimeClient:
         data = await self._request("GET", f"/api/runtime/tasks/{task_id}/env", retries=2)
         if data:
             # [repo-llm-credential spec A] 透传 env 之外的显式失败标记（llm_cred_missing/
-            # hint）——worker 据此不建箱、任务 fail 带指引
+            # hint）——worker 据此不建箱、任务 fail 带指引。
+            # Issue #4767：组装异常标记（env_error）与 error_code（LLM_CRED_MISSING /
+            # ENV_ASSEMBLY_*）一并透传，worker 据此分流上报并回填终态。
             _env = data.get("env", {})
             if data.get("llm_cred_missing"):
                 _env["llm_cred_missing"] = True
                 _env["llm_cred_source"] = data.get("llm_cred_source", "")
                 _env["llm_cred_hint"] = data.get("llm_cred_hint", "")
+                # [Issue #4783] 注入阶段诊断透传：worker 据此判定 env_error 可重试并留痕
+                _env["llm_cred_stage"] = data.get("llm_cred_stage", "")
+                _env["llm_cred_cause"] = data.get("llm_cred_cause", "")
+                # [Issue #4767] 组装异常标记与 error_code 一并透传（与 #4783 诊断字段并存）
+                if data.get("env_error"):
+                    _env["env_error"] = True
+                if data.get("error_code"):
+                    _env["error_code"] = data.get("error_code", "")
+                # [Issue #4767] 子阶段一并透传，worker 的 env_assembly_error 日志才带 stage
+                if data.get("env_assembly_stage"):
+                    _env["env_assembly_stage"] = data.get("env_assembly_stage", "")
             return _env
-        return {}
+        # [Issue #4783 QA 复审 Optional] _request 重试耗尽/空响应此前返回 {}——worker
+        # 无 llm_cred_missing 标记会静默继续（不重试也不 fail，缺 LLM key 跑到引擎侧
+        # 才报晦涩 401）。改为映射 llm_cred_missing + source=env_error（stage=fetch_env，
+        # cause 取 #975 的 last_http_error 状态码，0 表示网络/重试耗尽），worker 侧
+        # 走 #4783 有限重试，耗尽后显式 fail 带诊断，不再静默。
+        _http_err = getattr(self, "last_http_error", None) or {}
+        return {
+            "llm_cred_missing": True,
+            "llm_cred_source": "env_error",
+            "llm_cred_stage": "fetch_env",
+            "llm_cred_cause": f"http_{_http_err.get('status', 0)}",
+            "llm_cred_hint": "任务环境获取失败（worker 侧 /env 请求失败），请查看平台日志后重试",
+        }
 
     # [沙箱迁移 i7 漏移植恢复 2026-11-11] cloud_worker 经 remote_services 走 HTTP 签发/
     # 撤销 proxy token（B 机器无 DB）。此前 client 缺这两个方法 → worker claim 后
@@ -632,14 +661,72 @@ class RuntimeClient:
 
         [沙箱迁移] template_id/template_name/engine_type 为建箱时快照——grape_t_cloud_sandboxes
         行内固化，防 runtime_info 刷新（换模板重绑）改写历史沙箱的展示。
+
+        Issue #4447：
+        - issue_id / provider_id 在唯一出口统一 `str()` 归一，覆盖全部调用点；
+          provider_id=0 是 coerce_provider_id 的「无 provider」兜底，归 "" 避免假归属。
+          bool 走 `==` 会命中 0，这里用显式类型判据（与 server 端校验器拒绝 bool 同口径）。
+        - 失败从静默变可见：非 2xx **以及 HTTP 200 但 `status!="ok"`**（端点写库异常）
+          一律落 warning（status+body）、写 task_messages、计指标。
+        - state=killed 按 sandbox_id 幂等去重（cloud_base.kill 与 cloud_worker finally 双报）：
+          请求前先占位（in-flight 标记），仅确认 `status=="ok"` 后保留，失败/异常时 discard，
+          既堵住并发双报，又保证未落库的 killed 能被后续合法重报补上。
         """
-        await self._request("POST", f"/api/runtime/tasks/{task_id}/sandbox-status",
-                            {"issue_id": issue_id, "repo_key": repo_key,
-                             "sandbox_id": sandbox_id, "state": state,
-                             "provider": provider, "agent_installed": agent_installed,
-                             "template_id": template_id, "template_name": template_name,
-                             "engine_type": engine_type, "provider_id": provider_id,
-                             "error": error}, retries=2)
+        _issue_id = str(issue_id or "")
+        _provider_id = ""
+        if not (provider_id is None or provider_id == "" or provider_id == "0"
+                or (isinstance(provider_id, int) and not isinstance(provider_id, bool)
+                    and provider_id == 0)):
+            _provider_id = str(provider_id)
+        _is_killed = bool(state == "killed" and sandbox_id)
+        if _is_killed:
+            if sandbox_id in self._killed_sandbox_ids:
+                log.info(f"report_sandbox_status: killed already reported/in-flight "
+                         f"for {sandbox_id}, skip")
+                return {}
+            # 先 add 再 await：否则 cloud_base 的 fire-and-forget 上报与 cloud_worker
+            # finally 的 shield 上报会同时通过检查 → 同一沙箱双报。
+            self._killed_sandbox_ids.add(sandbox_id)
+        _sink: dict = {}
+        try:
+            data = await self._request(
+                "POST", f"/api/runtime/tasks/{task_id}/sandbox-status",
+                {"issue_id": _issue_id, "repo_key": repo_key,
+                 "sandbox_id": sandbox_id, "state": state,
+                 "provider": provider, "agent_installed": agent_installed,
+                 "template_id": template_id, "template_name": template_name,
+                 "engine_type": engine_type, "provider_id": _provider_id,
+                 "error": error}, retries=2, error_sink=_sink)
+        except BaseException:
+            if _is_killed:
+                self._killed_sandbox_ids.discard(sandbox_id)
+            raise
+        _ok = isinstance(data, dict) and data.get("status") == "ok"
+        if not _ok:
+            if _is_killed:
+                # 未确认落库 → 释放占位，允许后续 legitimate 重报补台账。
+                self._killed_sandbox_ids.discard(sandbox_id)
+            if data is None:
+                _err = _sink or getattr(self, "last_http_error", None) or {}
+                _status = _err.get("status") or 0
+                _body = str(_err.get("text") or "")[:200]
+            else:
+                # HTTP 200 + {"status":"error"}：写库异常，非 2xx 分支拿不到，这里补上。
+                _status = 200
+                _body = str(data)[:200]
+            log.warning(f"sandbox_status_report_failed task={task_id} state={state} "
+                        f"status={_status}: {_body}")
+            _record_sandbox_status_failure(_status)
+            try:
+                await self.report_messages(task_id, [{
+                    "type": "error",
+                    "data": f"sandbox_status_report_failed state={state} "
+                            f"status={_status} body={_body}",
+                }])
+            except Exception as _me:
+                log.warning(f"sandbox_status_report_failed: task_message write failed: {_me}")
+            return None
+        return data
 
     async def task_start(self, task_id: str):
         """标记任务 running。返回 _request 结果（None=失败），调用方据此判断是否成功。"""
@@ -915,7 +1002,7 @@ class RuntimeClient:
 
     async def complete(self, task_id: str, result_text: str, exit_code: int, session_id: str = "",
                        work_dir: str = "", engine: str = "", run_token: str = "",
-                       engine_uid: str = ""):
+                       engine_uid: str = "", error_sink: dict | None = None):
         # 必须 return：补报队列以 "resp is not None" 作为 ack 判据（漏 return 会导致条目
         # 永不出队、每 10s 无限重放，2026-10-19 补报重放事故根因）。
         # Issue #1011：engine_uid 非空时 v2-first（按 uid 校验归属，不一致 403 → 回退 v1）。
@@ -934,31 +1021,48 @@ class RuntimeClient:
         return await self._request("POST", f"/api/runtime/tasks/{task_id}/complete",
                                    {"result_text": result_text, "exit_code": exit_code,
                                     "session_id": session_id, "work_dir": work_dir,
-                                    "engine": engine, "run_token": run_token}, retries=4)
+                                    "engine": engine, "run_token": run_token}, retries=4,
+                                   error_sink=error_sink)
 
     async def fail(self, task_id: str, error: str, exit_code: int = -1, run_token: str = "",
-                   engine_uid: str = ""):
+                   engine_uid: str = "", error_sink: dict | None = None,
+                   error_code: str = ""):
         # 同上：fail 是补报队列最常用分支，漏 return 必现「无限重放 + 旧失败原因污染重派后事件」。
+        # [发现5 2026-11-27] error_sink：None 语义有歧义（404/410 终态 vs 重试耗尽网络错误），
+        # 补报队列需要可靠区分——终态应丢弃条目，网络错误应保留重放（复用 #975 的 sink 机制）。
+        # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_*）随失败上报透传，
+        # 服务端回填 task_errors / failure_info；旧服务端忽略未知字段，兼容。
         _uid = (engine_uid or "").strip().lower()
         if _uid and self._v2_enabled:
             status, data, text = await self._request_raw(
                 "POST", f"/api/runtime/tasks/{task_id}/fail-v2",
                 {"error": error, "exit_code": exit_code, "run_token": run_token,
-                 "engine_uid": _uid}, retries=1)
+                 "engine_uid": _uid, "error_code": error_code or ""}, retries=1)
             if status == 200:
                 return data or {}
             if self._is_blank_not_found(status, data, text):
                 self._v2_enabled = False
         return await self._request("POST", f"/api/runtime/tasks/{task_id}/fail",
-                                   {"error": error, "exit_code": exit_code, "run_token": run_token}, retries=4)
+                                   {"error": error, "exit_code": exit_code, "run_token": run_token,
+                                    "error_code": error_code or ""}, retries=4,
+                                   error_sink=error_sink)
 
-    async def requeue(self, task_id: str):
+    async def requeue(self, task_id: str, force: bool = False, run_token: str = ""):
         """回滚 dispatched/running 任务为 queued（客户端 claim 冲突跳过时调用）。
 
         见 seq#622/#667 教训：worker 端因并发槽冲突 skip 任务后，若服务端任务仍停留
         dispatched 将永久悬空（不执行也不重新排队）；须调本接口回滚。
+
+        `force=True`（Issue #4449）：跳过 #1071 活跃度守卫——容量预检超限的排队
+        场景下 worker 刚写过 task_messages，守卫会拒收、任务反而悬在 running。
+
+        `run_token`（= 认领时刻 `started_at`，与 `fail`/`complete` 同语义）：代次乐观
+        条件。本调用带 retries=4，响应丢失后的重试可能在任务被重新 claim 后再次回队，
+        传 run_token 后服务端只在代次未变时回队。
+        返回服务端回执 dict（`{"status","recycled"}`）；失败返 None。
         """
-        await self._request("POST", f"/api/runtime/tasks/{task_id}/requeue", {}, retries=4)
+        return await self._request("POST", f"/api/runtime/tasks/{task_id}/requeue",
+                                   {"force": bool(force), "run_token": run_token}, retries=4)
 
     async def get_task_state(self, task_id: str) -> str:
         """轻量查询任务状态（worker 端 sid 看门狗用，seq#1485 根因修复）。

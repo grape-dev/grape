@@ -132,7 +132,9 @@ class TestSkipResponseHelper:
         assert data["detail"] == {}
         assert data["source_seq"] == 0
         assert data["scene"] == "s1"
-        assert data["message"] == "m"
+        # Issue #4811：message 已进保留键，extra 不得覆盖；由构造器统一取 reason
+        assert data["message"] == data["reason"]
+        assert data["message"] != "m"
         assert data["handoff_result"] == "rejected"
 
     def test_reasons_are_chinese_and_do_not_leak_internal_ids(self):
@@ -271,6 +273,8 @@ class TestCrossPipelineEndpoint:
         from unittest.mock import patch
         with patch("src.api.pipeline_config.get_pipeline_config", return_value=None):
             resp = _client().post("/api/a2a", json=self._scene_body())
+        # oracle: platform A14 (MR !2638) - target_scene_not_found keeps HTTP 200
+        # (weekly-13 #2614 semantics).
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["ok"] is False
@@ -281,8 +285,13 @@ class TestCrossPipelineEndpoint:
     def test_target_scene_missing_node_has_ok_reason_detail(self):
         from unittest.mock import patch
         _cfg = {"display_name": "target", "nodes": [{"id": "issue"}]}
-        with patch("src.api.pipeline_config.get_pipeline_config", return_value=_cfg):
+        # The repo-scoped scene gate runs after a successful resolve; this case
+        # covers the node-mismatch branch only, so open the gate explicitly.
+        with patch("src.domains.mgmt.pipeline_config.scene_exists_in_repo",
+                   return_value=True), \
+                patch("src.api.pipeline_config.get_pipeline_config", return_value=_cfg):
             resp = _client().post("/api/a2a", json=self._scene_body(target_node="vod"))
+        # oracle: platform A14 (MR !2638) - target_scene_missing_node keeps HTTP 200.
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["ok"] is False

@@ -35,7 +35,7 @@ def _patch_aggregate(monkeypatch, ri, number: str = "4092"):
     monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {number: {"stage": "coding"}})
     monkeypatch.setattr(ri, "_task_status_map", lambda ks, numbers=None: {})
     monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {number: []})
-    monkeypatch.setattr(ri, "_issue_title_map", lambda ks: {})
+    monkeypatch.setattr(ri, "_issue_title_map", lambda ks, numbers=None: {})
     monkeypatch.setattr(ri, "_pipeline_from_archive", lambda ks, n: None)
     monkeypatch.setattr(ri, "_pipeline_from_events",
                         lambda rk, n, evs: {"issue": {}, "summary": "",

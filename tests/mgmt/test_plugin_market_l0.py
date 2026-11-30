@@ -746,7 +746,7 @@ class TestScriptPathRuleParity:
         return check_binaries("plugin-dir-unused-for-this-check", m) == []
 
     def _runner_ok(self, script) -> bool:
-        from src.domains.runtime.engine.plugin_runner.adapters import script_path_allowed
+        from src.domains.mgmt.plugin_runner.adapters import script_path_allowed
 
         return script_path_allowed(script)
 

@@ -47,6 +47,7 @@ _MGMT_TABLES = (
     "login_whitelist", "login_failures", "exchange_codes", "binding_tickets",
     "audit_logs", "admin_accounts", "api_tokens", "session_api_tokens",
     "organization", "org_member", "org_invitation", "managed_repos", "user_repos",
+    "grape_t_user_repo_favorites",
     "runtime_credentials", "devops_agent_session", "devops_pipeline_scene", "scene_market",
     "scene_category", "scene_likes", "scene_skill_ref", "scene_engine_detach_log", "skill",
     "skill_category", "skill_likes", "featured_templates", "vod_conversations", "community_posts",
@@ -69,6 +70,8 @@ _RUNTIME_TABLES = (
     "scene_knowledge_ref", "grape_t_engine_lifecycle_audit", "agent_type", "backend_agents",
     "distributed_locks", "meta",
     "chat_conversations", "chat_messages", "chat_agent_session",
+    # Issue #4909：A2A 派发指纹幂等台账（migration 202611280003，runtime 域）
+    "grape_t_a2a_dispatch_fingerprint",
     "grape_t_skill_version", "grape_t_skill_file", "grape_t_skill_comment",
     # 存量（db_setup DDL）
     "agent_type_config",

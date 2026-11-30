@@ -36,6 +36,7 @@ from decimal import Decimal
 
 from src.kernel.config import log
 from src.kernel.lock_instrument import lock_owner
+from src.domains.runtime.engine.finish_reason import counts_as_success
 
 # ===== 配置（可环境变量调优）=====
 
@@ -301,10 +302,12 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str]:
         with lock_owner(f"health:stats:{runtime_id}"):
             with _snapshot_read_lock():
                 c = _db().cursor()
+                # Issue #4902：补 exit_code + timeout_failed 口径——
+                # completed 但非零退出 / 超时均不得计为成功（否则静默挂起引擎仍健康）。
                 c.execute(
-                    "SELECT status, completed_at FROM agent_tasks "
+                    "SELECT status, completed_at, exit_code FROM agent_tasks "
                     "WHERE runtime_id=? AND created_at >= ? "
-                    "AND status IN ('completed','failed','cancelled') "
+                    "AND status IN ('completed','failed','cancelled','timeout_failed') "
                     "ORDER BY completed_at DESC",
                     (runtime_id, window))
                 rows = list(c.fetchall() or [])
@@ -335,8 +338,20 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "") -> dict:
     failed_effective = 0
     consec = 0
     last_failure_at = ""
-    for st, comp_at in rows:
-        if st == "failed":
+
+    def _is_failed(st_row, exit_row):
+        if st_row in ("failed", "timeout_failed"):
+            return True
+        # Issue #4902：completed 的成败统一复用终态模块的成功判据
+        # （completed + 非零退出不是成功交付），避免健康分与 finish_reason 分叉。
+        if st_row == "completed":
+            return not counts_as_success(status=st_row, exit_code=exit_row)
+        return False
+
+    for raw in rows:
+        st, comp_at = raw[0], raw[1]
+        exit_row = raw[2] if len(raw) > 2 else None
+        if _is_failed(st, exit_row):
             failed += 1
             if comp_at and comp_at >= decay:
                 failed_effective += 1
@@ -344,10 +359,12 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "") -> dict:
             completed += 1
     # rows 已按 completed_at DESC 排序：连续失败统计到第一个非失败为止
     # （与原 SQL `ORDER BY completed_at DESC LIMIT 50` 口径一致，最多看 50 条）
-    for idx, (st, comp_at) in enumerate(rows):
+    for idx, raw in enumerate(rows):
         if idx >= 50:
             break
-        if st == "failed":
+        st, comp_at = raw[0], raw[1]
+        exit_row = raw[2] if len(raw) > 2 else None
+        if _is_failed(st, exit_row):
             if not last_failure_at and comp_at:
                 last_failure_at = comp_at
             consec += 1

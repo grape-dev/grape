@@ -207,23 +207,97 @@ def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
     except Exception:
         return False
 
-def _resolve_session_bound_scene(scene_id: str, user: dict):
-    """会话绑定场景解析（Issue #568：scenes detail 与 a2a handoff 可见性统一的第二级）。
+# ===== Issue #4502：场景解析失败语义可区分（单一来源） =====
+# scenes detail 与 a2a handoff 共用同一解析链（get_pipeline_config +
+# scene_targets.resolve_scene_targets）。此前失败一律裸 404「场景不存在」，
+# 会话 token 按 Issue 绑定场景解析失败（无绑定 / 无权 / 真不存在）无法区分，
+# 也无法从响应得知替代途径。此处把三类失败收敛到可判别错误码 + 替代途径。
+SCENE_ERR_NOT_FOUND = "scene_not_found"
+SCENE_ERR_NO_BINDING = "scene_no_binding"
+SCENE_ERR_FORBIDDEN = "scene_forbidden"
 
-    a2a handoff 的 `_scene_node_check` 以 issue 绑定场景（get_issue_scene）为权威；
-    scenes detail 原仅按 repo 作用域（--repo / 会话 token 绑定 repo_key / repo_var）解析，
-    会话绑定仓库与场景归属仓库不一致（跨流水线/关联仓库信任域会话）时 404，与 a2a
-    409 携带 nodes 的口径分歧。此处补齐同一解析口径：session token →
-    agent_tasks(session_key) → issue_id → get_issue_scene，命中请求 scene_id 时
-    返回其 `get_pipeline_config` 结果（节点集合与 a2a 一致）。
+_SCENE_ERR_STATUS = {
+    SCENE_ERR_NOT_FOUND: 404,
+    SCENE_ERR_NO_BINDING: 409,
+    SCENE_ERR_FORBIDDEN: 403,
+}
 
-    仅会话级 token 启用；不放宽权限——issue 必须归属会话绑定仓库（agent_tasks.repo_key
-    优先，缺省回落会话绑定 repo_key），显式 --repo 路径不经过本函数。
-    未命中返回 None（调用方维持 404）。
+# 三类失败统一标注替代途径（Spec AC2）：仅需 Issue 流水线阶段时改用
+# issues detail 的 pipeline.segments，无需依赖场景解析。
+_SCENE_ERR_ALTERNATIVE = (
+    "如需查看当前 Issue 的流水线阶段与执行进度，可改用 issues detail 的 "
+    "pipeline.segments（grape issues detail --number <N>）；跨仓库场景请附 "
+    "--repo <owner/repo> 后重试；无绑定场景可先在场景中心为该 Issue 选择流水线。"
+)
+
+
+def _scene_error(error_code: str, message: str, **extra) -> HTTPException:
+    """构造可区分场景解析错误（状态码 + error_code + 替代途径）。
+
+    ``code`` 保留既有整数信封（与原裸 404 消费方兼容），可判别分类放
+    ``error_code``（scene_not_found / scene_no_binding / scene_forbidden）。
+    """
+    _status = _SCENE_ERR_STATUS[error_code]
+    detail = {
+        "code": _status,
+        "error_code": error_code,
+        "message": message,
+        "alternative": _SCENE_ERR_ALTERNATIVE,
+    }
+    for _k, _v in extra.items():
+        if _v not in (None, ""):
+            detail[_k] = _v
+    return HTTPException(status_code=_status, detail=detail)
+
+
+def _normalize_issue_id(issue_number) -> str:
+    """Issue 上下文入参归一：接受 4502 / '#4502'；非法返回空串。"""
+    _raw = str(issue_number or "").strip().lstrip("#")
+    if not _raw or not _raw.isdigit():
+        return ""
+    return f"#{_raw}"
+
+
+def _scene_row_exists_in_other_repo(scene_id: str, repo_key: str) -> bool:
+    """scene_id 是否存在于同 provider 的其它仓库（「无权访问」判别依据）。
+
+    仅当当前 repo 下确无该场景行时调用；命中说明场景存在但不在调用方
+    可见范围（跨仓库），据此区分 scene_forbidden 与 scene_not_found。
+    """
+    if not scene_id or not repo_key:
+        return False
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        _provider = parse_repo_key(repo_key)[0] or ""
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            if _provider:
+                # 前缀相等用 substr（provider 允许下划线，LIKE 的 `_` 是通配符）
+                c.execute(
+                    "SELECT 1 FROM devops_pipeline_scene "
+                    "WHERE scene_id=? AND repo_key<>? AND is_active=1 "
+                    "AND substr(repo_key, 1, ?) = ? LIMIT 1",
+                    (scene_id, repo_key, len(_provider) + 1, f"{_provider}:"))
+            else:
+                c.execute(
+                    "SELECT 1 FROM devops_pipeline_scene "
+                    "WHERE scene_id=? AND repo_key<>? AND is_active=1 LIMIT 1",
+                    (scene_id, repo_key))
+            return c.fetchone() is not None
+    except Exception:
+        return False
+
+
+def _session_task_issue_repo(user: dict) -> tuple:
+    """会话 token → agent_tasks(session_key) → (issue_id, repo_key)。
+
+    Issue #568 / #4502：会话绑定仓库为权威（跨流水线/关联仓库信任域会话的
+    user.repo_key 可能与 issue 归属不一致）；无会话/无行返回 ("", "")。
     """
     _u = user or {}
     if not is_worker_session(_u) or not _u.get("session_key"):
-        return None
+        return "", ""
     _session_key = _u["session_key"]
     _repo_key = _u.get("repo_key") or ""
     _issue_id = ""
@@ -239,11 +313,105 @@ def _resolve_session_bound_scene(scene_id: str, user: dict):
                 _row = _rt_scenes.task_issue_repo(_session_key)
         if _row:
             _issue_id = _row[0] or ""
-            # agent_tasks 绑定仓库为权威（issue 归属仓库；跨流水线/关联仓库信任域
-            # 会话的 user.repo_key 可能与 issue 归属不一致）
             _repo_key = _row[1] or _repo_key
     except Exception:
-        return None
+        return "", ""
+    return _issue_id, _repo_key
+
+
+def _resolve_issue_scene_context(repo: str, repo_key: str, user: dict,
+                                 issue_number) -> dict:
+    """解析 Issue 上下文 → 绑定/生效场景（Issue #4502）。
+
+    显式 ``issue_number``（接受 ``4502`` / ``#4502``）优先；未显式传时按会话
+    token 的 agent_tasks 关联 Issue 推导，取值口径与 a2a handoff 的
+    ``get_issue_scene`` 一致（issue 真实绑定 → 无绑定时回退仓库默认场景）。
+
+    返回 ``{issue_id, repo_key, bound_scene_id, effective_scene_id,
+    scene_source, explicit}``；无 Issue 上下文时 ``issue_id`` 为空。
+
+    权限：会话 token 只在自身绑定仓库内解析 Issue；Issue 实际属于同 provider
+    的其它仓库且本仓库无绑定 → ``scene_forbidden``（与「不存在」可区分）。
+    """
+    _u = user or {}
+    # 直接函数调用（非 HTTP 入口）时默认值可能是 FastAPI 的 Query 对象，
+    # 只有真正的字符串入参才视为显式 Issue 上下文（否则恒被判非法编号）。
+    _raw_issue = issue_number if isinstance(issue_number, str) else ""
+    _explicit = bool(_raw_issue.strip())
+    _issue_id = ""
+    _ctx_repo = repo_key or ""
+    if _explicit:
+        _issue_id = _normalize_issue_id(_raw_issue)
+        if not _issue_id:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "invalid_issue_number",
+                "message": "issue_number 必须为 Issue 编号（如 4502 或 '#4502'）"})
+        _session_issue, _session_repo = _session_task_issue_repo(user)
+        if _u.get("auth_type") == "session_token":
+            _bound_repo = _u.get("repo_key") or _session_repo or ""
+            if not repo and _bound_repo:
+                # 未显式 --repo：按会话绑定仓库解析（与 a2a handoff 同源）
+                _ctx_repo = _bound_repo
+            if _bound_repo and _ctx_repo == _bound_repo:
+                try:
+                    from src.domains.runtime.a2a_repo_scope import IssueRepoScope
+                    from src.api.session_store import get_issue_bound_scene
+                    _other = IssueRepoScope(_bound_repo).other_repo_with_issue(_issue_id)
+                    _bound_here = bool(get_issue_bound_scene(_bound_repo, _issue_id)[0])
+                except Exception:
+                    _other, _bound_here = "", True
+                if _other and not _bound_here:
+                    raise _scene_error(
+                        "scene_forbidden",
+                        f"Issue {_issue_id} 不属于当前会话绑定的仓库 {_bound_repo}"
+                        f"（同 provider 下位于 {_other}），无权访问其场景",
+                        issue=_issue_id, repo_key=_bound_repo)
+        if not _ctx_repo:
+            # 非会话 token 且未带 --repo：无仓库作用域可解析 Issue 绑定
+            return {"issue_id": _issue_id, "repo_key": "", "bound_scene_id": "",
+                    "effective_scene_id": "", "scene_source": "", "explicit": True}
+    else:
+        _session_issue, _session_repo = _session_task_issue_repo(user)
+        if _session_issue:
+            _issue_id = _session_issue
+            _ctx_repo = _session_repo or _ctx_repo
+        if not _issue_id:
+            return {"issue_id": "", "repo_key": _ctx_repo, "bound_scene_id": "",
+                    "effective_scene_id": "", "scene_source": "", "explicit": False}
+
+    try:
+        from src.api.session_store import get_issue_bound_scene, get_issue_scene
+        _bound_scene, _ = get_issue_bound_scene(_ctx_repo, _issue_id)
+        if _bound_scene:
+            return {"issue_id": _issue_id, "repo_key": _ctx_repo,
+                    "bound_scene_id": _bound_scene,
+                    "effective_scene_id": _bound_scene,
+                    "scene_source": "issue_binding", "explicit": _explicit}
+        _effective_scene, _ = get_issue_scene(_ctx_repo, _issue_id)
+    except Exception:
+        _bound_scene, _effective_scene = "", ""
+    return {"issue_id": _issue_id, "repo_key": _ctx_repo,
+            "bound_scene_id": _bound_scene or "",
+            "effective_scene_id": _effective_scene or "",
+            "scene_source": "repo_default" if _effective_scene else "",
+            "explicit": _explicit}
+
+
+def _resolve_session_bound_scene(scene_id: str, user: dict):
+    """会话绑定场景解析（Issue #568：scenes detail 与 a2a handoff 可见性统一的第二级）。
+
+    a2a handoff 的 `_scene_node_check` 以 issue 绑定场景（get_issue_scene）为权威；
+    scenes detail 原仅按 repo 作用域（--repo / 会话 token 绑定 repo_key / repo_var）解析，
+    会话绑定仓库与场景归属仓库不一致（跨流水线/关联仓库信任域会话）时 404，与 a2a
+    409 携带 nodes 的口径分歧。此处补齐同一解析口径：session token →
+    agent_tasks(session_key) → issue_id → get_issue_scene，命中请求 scene_id 时
+    返回其 `get_pipeline_config` 结果（节点集合与 a2a 一致）。
+
+    仅会话级 token 启用；不放宽权限——issue 必须归属会话绑定仓库（agent_tasks.repo_key
+    优先，缺省回落会话绑定 repo_key），显式 --repo 路径不经过本函数。
+    未命中返回 None（调用方维持 404）。
+    """
+    _issue_id, _repo_key = _session_task_issue_repo(user)
     if not _issue_id or not _repo_key:
         return None
     try:
@@ -2414,8 +2582,10 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
     }
 
 
-@router.get("/{scene_id}", operation_id="scenes_detail", summary="Get scene detail", description="Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #1721/#1758/#4041: each node additionally exposes resolvable (bool), skill_scope, skill_owner, is_user_skill and scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason} under the single judge (scene_skill_scope.evaluate). Issue #4041: a user-scope skill with a valid explicit skill_id is allowed (resolvable=true, is_user_skill=true) because the whole repo shares that personal asset; name-only user-scope skills are still rejected and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.")
-def get_scene_detail(scene_id: str, repo: str = "", user: dict = Depends(get_current_user_or_api_key)):
+@router.get("/{scene_id}", operation_id="scenes_detail", summary="Get scene detail", description="Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #4502: accepts optional `issue_number` (issue context, e.g. `4502` / `#4502`) and resolves the Issue-bound scene (same source as a2a handoff: get_issue_scene -> get_pipeline_config); scene_id=`auto|current|issue` resolves to the Issue's effective scene. Failures are distinguishable (non-bare 404): scene_not_found (404), scene_no_binding (409), scene_forbidden (403), each with an `alternative` hint (use issues detail pipeline.segments / pass --repo). Existing scene_id direct lookup semantics are preserved (direct hit wins). Issue #1721/#1758/#4041: each node additionally exposes resolvable (bool), skill_scope, skill_owner, is_user_skill and scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason} under the single judge (scene_skill_scope.evaluate). Issue #4041: a user-scope skill with a valid explicit skill_id is allowed (resolvable=true, is_user_skill=true) because the whole repo shares that personal asset; name-only user-scope skills are still rejected and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.")
+def get_scene_detail(scene_id: str, repo: str = "",
+                     issue_number: str = Query(default="", description="Issue 上下文（编号，接受 4502 / #4502）；按 Issue 绑定场景解析，需会话 token 或显式 --repo"),
+                     user: dict = Depends(get_current_user_or_api_key)):
     """返回场景详情（nodes + engine 信息）。
 
     Issue #533/#534: 未显式传 repo 时按会话上下文解析场景归属——
@@ -2432,10 +2602,25 @@ def get_scene_detail(scene_id: str, repo: str = "", user: dict = Depends(get_cur
       行自带，格式 "gitcode:owner/repo"）——agent 的 `grape scenes detail` 未传 --repo
       也能解析到本仓库的仓库级场景副本，不再 404；
     - JWT / grape_ Key（用户侧调用）行为不变：仍需显式 ?repo=，解析不到照旧 404。
+
+    Issue #4502（口径统一）：新增可选 ``issue_number`` 上下文，按 Issue 绑定场景
+    解析，与 a2a handoff 同一数据源（get_issue_scene → get_pipeline_config →
+    scene_targets.resolve_scene_targets），使派发前校验与 409 判定集合一致。
+    - ``scene_id`` 直查语义保留：直查命中即返回，不因 Issue 上下文改写；
+    - ``scene_id=auto|current|issue``（或与绑定值相同）时取 Issue 生效场景；
+    - 直查未命中时回落到 Issue 绑定场景；仍失败则按三类可区分错误返回：
+      scene_not_found(404) / scene_no_binding(409) / scene_forbidden(403)，
+      并统一带 ``alternative`` 替代途径（issues detail 的 pipeline.segments）；
+    - a2a handoff 的 409 行为与报文保持不变（仅 nodes/valid_targets 同源）。
     """
     from src.api.pipeline_config import get_pipeline_config
     repo_key = _resolve_scene_repo_key(repo, user)
-    cfg = get_pipeline_config(scene_id, repo_key=repo_key)
+    _issue_ctx = _resolve_issue_scene_context(repo, repo_key, user, issue_number)
+    if scene_id in ("auto", "current", "issue") and _issue_ctx.get("effective_scene_id"):
+        # auto/current/issue：直接取 Issue 生效场景（无需预先知道 scene_id）
+        scene_id = _issue_ctx["effective_scene_id"]
+        repo_key = _issue_ctx.get("repo_key") or repo_key
+    cfg = get_pipeline_config(scene_id, repo_key=repo_key) if scene_id else None
     if not repo and user and is_worker_session(user):
         # Issue #568: 未显式传 repo 的会话 token，repo 作用域未命中该 scene_id 的 DB 行
         # （cfg None，或来自 market/pipelines 兜底而非该 scene_id 本身）→ 会话绑定
@@ -2443,11 +2628,38 @@ def get_scene_detail(scene_id: str, repo: str = "", user: dict = Depends(get_cur
         # 未命中回落原解析结果（含既有兜底/404 行为），权限不放松
         if cfg is None or not _scene_row_exists(scene_id, repo_key):
             cfg = _resolve_session_bound_scene(scene_id, user) or cfg
+    if not cfg and _issue_ctx.get("explicit") and _issue_ctx.get("effective_scene_id"):
+        # 显式 Issue 上下文：直查未命中（或传入非绑定 scene_id）→ 以 Issue 绑定
+        # 场景为准（与 a2a handoff 同源；绑定场景是权威解析结果）
+        _effective = _issue_ctx["effective_scene_id"]
+        if _effective != scene_id:
+            scene_id = _effective
+            repo_key = _issue_ctx.get("repo_key") or repo_key
+            cfg = get_pipeline_config(scene_id, repo_key=repo_key)
+    if cfg and cfg.get("fallback"):
+        # 命中 pipelines.json default 兜底（与请求/绑定 scene_id 不一致）→ 视为
+        # 未解析到，进入可区分失败分类（不再静默回退默认场景）
+        cfg = None
     if not cfg:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{scene_id}' 不存在（跨仓库场景请附 --repo <owner/repo> 后重试）"})
-    if cfg.get("fallback"):
-        # 命中 pipelines.json default 兜底（与请求 scene_id 不一致）→ 视为未解析到，禁止静默回退
-        raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{scene_id}' 不存在"})
+        _bound_hint = _issue_ctx.get("effective_scene_id") or ""
+        if _issue_ctx.get("issue_id") and not _bound_hint:
+            raise _scene_error(
+                "scene_no_binding",
+                f"Issue {_issue_ctx.get('issue_id')} 未绑定任何场景"
+                f"（仓库 {repo_key or '-'} 也未配置默认场景）",
+                issue=_issue_ctx.get("issue_id"), repo_key=repo_key)
+        if (_issue_ctx.get("explicit") and repo_key and scene_id
+                and _scene_row_exists_in_other_repo(scene_id, repo_key)):
+            raise _scene_error(
+                "scene_forbidden",
+                f"场景 '{scene_id}' 不在当前仓库 {repo_key} 的可见范围"
+                "（可能属于其它仓库，请附 --repo <owner/repo> 或确认访问权限）",
+                scene_id=scene_id, repo_key=repo_key)
+        raise _scene_error(
+            "scene_not_found",
+            f"场景 '{scene_id}' 不存在或未应用（跨仓库场景请附 --repo <owner/repo> 后重试）",
+            scene_id=scene_id, repo_key=repo_key, bound_scene_id=_bound_hint,
+            issue=_issue_ctx.get("issue_id") or "")
     resolved_id = cfg.get("scene_id") or scene_id
     # Issue #3582: 节点清单与 a2a handoff 目标校验收敛到同一解析函数
     # （scene_targets.resolve_scene_targets，enabled/resolvable 过滤口径一致）：

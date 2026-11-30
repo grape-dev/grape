@@ -24,6 +24,7 @@ from fastapi import HTTPException
 
 import src.domains.runtime.routes.runtime as rt
 import src.domains.runtime.engine.service as service_mod
+import src.kernel.session_manager as session_manager_mod
 
 
 @pytest.fixture()
@@ -44,7 +45,16 @@ def env(tmp_path, monkeypatch):
         id TEXT PRIMARY KEY,
         engine_uid VARCHAR(36) DEFAULT NULL,
         runtime_id INTEGER DEFAULT 0,
-        status TEXT DEFAULT 'queued'
+        status TEXT DEFAULT 'queued',
+        user_id TEXT DEFAULT '',
+        account TEXT DEFAULT ''
+    );
+    CREATE TABLE runtime_credentials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope TEXT DEFAULT 'global',
+        owner_name TEXT DEFAULT '',
+        owner_id TEXT DEFAULT '',
+        status TEXT DEFAULT 'active'
     );
     """)
     # 凭据 7 拥有 uid 命中的引擎行（rid=1）；rid=2 供 id 回退；rid=9 属他人凭据
@@ -53,12 +63,19 @@ def env(tmp_path, monkeypatch):
     conn.execute("INSERT INTO agent_runtimes (id, credential_id, name, engine_uid) VALUES (9, 8, 'eng-x', '99999999-9999-5999-8999-999999999999')")
     conn.execute("INSERT INTO agent_tasks (id, engine_uid, runtime_id) VALUES ('t-owned', '11111111-1111-5111-8111-111111111111', 1)")
     conn.execute("INSERT INTO agent_tasks (id, engine_uid, runtime_id) VALUES ('t-legacy', NULL, 2)")
+    # [PR #2326 审查修复 Spec-1] v2 上报端点先走 ensure_task_access（runtime 锚放行需凭据行）：
+    # 凭据 7/8 global scope；凭据 7 锚定 rid=1（t-owned 的 runtime），凭据 8 无锚。
+    conn.execute("INSERT INTO runtime_credentials (id, scope, owner_name, owner_id) VALUES (7, 'global', 'owner-a', '')")
+    conn.execute("INSERT INTO runtime_credentials (id, scope, owner_name, owner_id) VALUES (8, 'global', 'owner-b', '')")
     conn.commit()
     lock = threading.RLock()
     monkeypatch.setattr(rt, "db", conn, raising=True)
     monkeypatch.setattr(rt, "db_lock", lock, raising=True)
     monkeypatch.setattr(service_mod, "db", conn, raising=True)
     monkeypatch.setattr(service_mod, "db_lock", lock, raising=True)
+    # ensure_task_access 内部经 session_manager 取 db/db_lock —— 测试 seam 对齐到同一临时库
+    monkeypatch.setattr(session_manager_mod, "db", conn, raising=True)
+    monkeypatch.setattr(session_manager_mod, "db_lock", lock, raising=True)
     calls = []
 
     def fake_claim(runtime_id, expected_task_id=None, expected_event_seq=None):

@@ -365,6 +365,46 @@ def check_delivery_alignment(wt_dir: str, delivery_sha: str, token: str = "") ->
     return out
 
 
+def verify_inspector_head(wt_dir: str, expected_sha: str, token: str = "") -> dict:
+    """被审 PR head 一致性校验（Issue #4842，严格模式）。
+
+    与 ``check_delivery_alignment`` 的「缺失即降级放行」不同：本函数供**已解析出
+    被审 PR head sha** 的物化路径使用——HEAD 不可读或与期望 sha 不一致都是失败，
+    必须先刷新再检出，刷新后仍不一致则显式失败（禁止静默产出旧树）。
+
+    Returns:
+        {"ok", "head_sha", "expected_sha", "reason", "message"}
+    """
+    expected = (expected_sha or "").strip()
+    out = {"ok": True, "head_sha": "", "expected_sha": expected,
+           "reason": "", "message": ""}
+    if not expected:
+        out["reason"] = "expected_sha_missing"
+        out["message"] = "未提供被审 PR head sha，跳过 head 一致性校验"
+        return out
+    try:
+        from src.domains.runtime.engine.repogit import worktree_head_sha
+        head = worktree_head_sha(wt_dir, token=token)
+    except Exception as e:  # noqa: BLE001 - 读取失败按不一致 fail-closed
+        out.update(ok=False, reason="head_unreadable",
+                   message=f"无法读取工作区 HEAD sha：{e}")
+        return out
+    out["head_sha"] = head
+    if not head:
+        out.update(ok=False, reason="head_unreadable",
+                   message="无法读取工作区 HEAD sha，无法确认被审 PR head")
+        return out
+    if head != expected:
+        out.update(ok=False, reason="head_mismatch",
+                   message=(f"worktree HEAD sha={head[:12]} 与被审 PR head sha="
+                            f"{expected[:12]} 不一致，阻断执行以避免在旧树上产出伪结论"))
+        log.warning(f"worktree guard inspector head mismatch {wt_dir}: "
+                    f"head={head} expected={expected}")
+        return out
+    out["reason"] = "verified"
+    return out
+
+
 def verify_fidelity(wt_dir: str, token: str = "") -> dict:
     """保真校验（AC2）：当前功能文件指纹 vs 基线。
 
@@ -1370,3 +1410,34 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
     except Exception as e:
         log.warning(f"worktree reset guard: context inject failed: {e}")
         return prompt, False
+
+
+def readonly_gitdir_degradation_hint(gitdir: str, reason: str = "",
+                                     branch: str = "") -> str:
+    """Issue #4972：只读 gitdir 的统一降级路径提示（guard/告警/会话上下文同一口径）。
+
+    三条可选路径（按优先级）：
+    1. 会话可写 gitdir 自动迁移（`clone --shared` + alternates，不复制对象库；
+       只切 `.git` 指针 + `reset --mixed` 重建索引，不触碰工作区文件）——由
+       `repogit.ensure_worktree_git_writable` 在建树/复用入口执行；
+    2. 迁移不可用（`.git` 目录位于不可改名的只读挂载 / 工作区本身只读）时，在受控
+       可写目录克隆后 rebase，再向 PR head 推送；
+    3. 推送侧 lease 基线无法对齐真实远端时，显式指定
+       `--force-with-lease=refs/heads/<branch>:<sha>`，避免陈旧 remote-tracking
+       ref 导致的 `stale info`。
+    """
+    from src.domains.runtime.engine.branch_guard import explicit_lease_hint
+    _branch = (branch or "").strip()
+    _lease = explicit_lease_hint(_branch or "<branch>")
+    return (
+        f"Git metadata directory is read-only: {gitdir or '?'} ({reason or 'unknown'}). "
+        "This session runs in READ-ONLY git mode: grape git config/fetch/commit/push are "
+        "unavailable until migrated. "
+        "Degradation path: (1) auto-migrate to a session-writable git dir "
+        "(clone --shared + alternates, switch .git pointer + reset --mixed, workspace files "
+        "untouched) via ensure_worktree_git_writable; (2) if migration is unavailable "
+        "(.git directory on an un-renamable read-only mount or read-only workspace), clone "
+        "into a controlled writable directory, rebase onto the real remote baseline, then "
+        "push to the PR head; (3) when the push lease baseline cannot be aligned with the "
+        f"real remote ref, retry explicitly: {_lease} "
+        "(Issue #4972).")

@@ -12,6 +12,8 @@ src/domains/runtime/；旧路径 src/api/issues_center.py 保留 sys.modules 别
 
 import asyncio
 
+import contextlib
+
 import os
 
 import threading
@@ -37,6 +39,7 @@ from src.kernel.config import log, WORKSPACE_DIR
 
 from src.kernel import task_conversation_metrics
 from src.api.pipeline_constants import FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES
+from src.domains.runtime.im.notify import PR_TITLE_FIELDS_MAX as _NOTIFY_PR_TITLE_FIELDS_MAX
 
 # Issue #4238：failed 状态在 SQL IN 子句中的单源派生，避免字面量在多处散落漂移。
 # 可被「关闭 / 组织聚合 / 末节点收口」推进的来源状态（常规运行态 + 暂停态 + 待审核 + 失败）。
@@ -1492,6 +1495,253 @@ def resume_issue_from_failed(repo_key: str, issue_ref) -> bool:
         log.warning(f"resume issue from failed failed {repo_key}/#{num}: {_e}")
         return False
 
+
+# Issue #5087：失败终态派生/存量回填——列表与详情同源（均落 issue.status）。
+# 只从非终态来源派生 failed，避免覆盖 completed/cancelled/pending_review/awaiting_input。
+# 与 _PROGRESS_SOURCE_SQL 同源取「常规运行态」子集，避免字面量在多处散落漂移。
+_FAILED_RECONCILE_SOURCE_STATUSES = tuple(
+    s for s in _PROGRESS_SOURCE_STATUSES if s in ("active", "processing"))
+_FAILED_RECONCILE_SOURCE_SQL = ",".join(
+    f"'{s}'" for s in _FAILED_RECONCILE_SOURCE_STATUSES)
+# 不回写失败信号的事件类型（审计/指派元数据，不代表流水线推进或恢复）。
+_PIPELINE_SIGNAL_IGNORED_EVENT_TYPES = ("admin_action", "assignee_changed")
+# 失败事件落库后需静置该时长才允许回填：避免与新派发/评论触发的在途流水线竞态
+# （#4238 的失败回写已覆盖即时失败；此处只兜底存量/遗漏，宁晚勿错）。
+# B2 数值五源（2026-11-30 平台复审，MR !2638）：
+# <undecided: 需要失败事件→新派发/评论触发的在途窗口分布（p50/p99）实测；
+# 10 分钟为「远大于常见评论间隔」的 policy bound，env 可测量后调整>。
+_FAILED_RECONCILE_GRACE_SECONDS = int(
+    (os.environ.get("GRAPE_FAILED_RECONCILE_GRACE_SECONDS") or "600").strip() or 600)
+
+
+def _issue_ident_variants(issue_number) -> tuple:
+    """issue 表编号 → events/agent_tasks.issue_id 的候选写法（``#N`` 与 ``N``）。"""
+    from src.kernel.issue_ident import normalize_issue_ident
+    _s = str(issue_number if issue_number is not None else "").strip().lstrip("#")
+    if not _s:
+        return ()
+    _s = normalize_issue_ident(_s)
+    return tuple(dict.fromkeys([f"#{_s}", _s]))
+
+
+@contextlib.contextmanager
+def _reconcile_cursor(cursor=None):
+    """复用外部 sweeper 游标（``_sweep_cursor``）；未传入时回落主库 + ``db_lock``。"""
+    if cursor is not None:
+        yield cursor
+        return
+    with db_lock:
+        yield _rt_db.cursor()
+
+
+def _batch_issues_with_active_tasks(repo_issue_keys, cursor=None) -> set:
+    """返回仍存在 ``ACTIVE_TASK_STATUSES`` 节点的 ``(repo_key, '#num')`` 集合（Issue #5087）。
+
+    与失败回写（``mark_issue_failed_with_cursor``）同口径：只要有 queued/dispatched/
+    running/pending_self_report 节点就视为「流水线仍在推进」，不派生 failed。
+    """
+    from src.kernel.task_states import ACTIVE_TASK_STATUSES
+    out: set = set()
+    if not repo_issue_keys:
+        return out
+    _by_repo: dict = {}
+    for _rk, _num in repo_issue_keys:
+        _by_repo.setdefault(_rk, set()).update(_issue_ident_variants(_num))
+    _ph = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
+    try:
+        with _reconcile_cursor(cursor) as c:
+            for _rk, _variants in _by_repo.items():
+                if not _variants:
+                    continue
+                _ip = ",".join("?" for _ in _variants)
+                c.execute(
+                    f"SELECT DISTINCT issue_id FROM agent_tasks WHERE repo_key=? "
+                    f"AND issue_id IN ({_ip}) AND status IN ({_ph})",
+                    [_rk, *_variants, *ACTIVE_TASK_STATUSES])
+                for row in c.fetchall():
+                    _n = str(row[0] or "").strip().lstrip("#")
+                    if _n:
+                        out.add((_rk, f"#{_n}"))
+    except Exception as e:  # noqa: BLE001 - 扫描失败不阻断调用方
+        log.warning(f"failed-status reconcile: active-task scan failed: {e}")
+    return out
+
+
+def _batch_latest_pipeline_event_status(repo_issue_keys, cursor=None) -> dict:
+    """返回 ``{(repo_key, '#num'): (最新流水线事件 status, completed_at)}``（Issue #5087）。
+
+    只统计流水线信号事件（``event_type`` 不在
+    ``_PIPELINE_SIGNAL_IGNORED_EVENT_TYPES``，且为 agent 执行事件或 ``issue_comment``），
+    跳过 ``skipped``/``deduped`` 留痕。实体维度按 ``entity_type='issue'`` 过滤（Issue
+    #3375 口径）：PR 事件（``entity_type='pull_request'``，issue_id 指向关联需求）不得
+    污染需求最新流水线态。每个 issue 只取 ``max(seq)`` 一条——即该需求当前流水线真实
+    收尾态。
+    """
+    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+    from src.domains.runtime.event_store import _entity_type_where
+    out: dict = {}
+    if not repo_issue_keys:
+        return out
+    _by_repo: dict = {}
+    for _rk, _num in repo_issue_keys:
+        _by_repo.setdefault(_rk, set()).update(_issue_ident_variants(_num))
+    _ignored = _PIPELINE_SIGNAL_IGNORED_EVENT_TYPES
+    _ign_ph = ",".join("?" for _ in _ignored)
+    _entity_params: list = []
+    _entity_where = _entity_type_where("issue", _entity_params)
+    try:
+        with _reconcile_cursor(cursor) as c:
+            for _rk, _variants in _by_repo.items():
+                if not _variants:
+                    continue
+                _ip = ",".join("?" for _ in _variants)
+                _where = (
+                    f"repo_key=? AND issue_id IN ({_ip}) "
+                    f"AND COALESCE(event_type,'') NOT IN ({_ign_ph}) "
+                    f"AND (COALESCE(agent_type,'')<>'' OR event_type='issue_comment')"
+                    f"{_entity_where}")
+                _params = [_rk, *_variants, *_ignored, *_entity_params]
+                c.execute(
+                    f"SELECT e.issue_id, e.status, e.completed_at FROM events e "
+                    f"JOIN (SELECT issue_id, MAX(seq) AS _mseq FROM events "
+                    f"WHERE {_where} GROUP BY issue_id) x "
+                    f"ON e.issue_id=x.issue_id AND e.seq=x._mseq",
+                    _params)
+                for _iid, _st, _done in c.fetchall():
+                    _n = str(_iid or "").strip().lstrip("#")
+                    _st = str(_st or "").strip()
+                    if not _n or _st in DEDUP_LEFTOVER_STATUSES:
+                        continue
+                    out.setdefault((_rk, f"#{_n}"), (_st, str(_done or "")))
+    except Exception as e:  # noqa: BLE001 - 扫描失败按「无信号」降级
+        log.warning(f"failed-status reconcile: pipeline-event scan failed: {e}")
+    return out
+
+
+def _failed_signal_is_stale(completed_at: str, cutoff) -> bool:
+    """失败事件是否已过回填静置窗（无法解析时间按「未过期」保守跳过）。"""
+    if not completed_at:
+        return False
+    try:
+        _dt = datetime.fromisoformat(str(completed_at))
+    except Exception:  # noqa: BLE001 - 时间格式异常按未过期处理
+        return False
+    if _dt.tzinfo is None:
+        from datetime import timezone as _tz
+        _dt = _dt.replace(tzinfo=_tz.utc)
+    return _dt <= cutoff
+
+
+# B2 数值五源（MR !2638 平台复审）：
+# <undecided: 需要 events 表行数与批量回填查询 p95 实测定界；200/5000 为
+# 「单轮批量上限/扫描上界」policy bound，防单轮拖慢 sweeper>。
+_FAILED_RECONCILE_BATCH_LIMIT = 200
+_FAILED_RECONCILE_MAX_SCAN = 5000
+
+
+def reconcile_failed_issue_statuses(limit: int = _FAILED_RECONCILE_BATCH_LIMIT,
+                                    max_scan: int = _FAILED_RECONCILE_MAX_SCAN,
+                                    cursor=None, repo_key: str = "") -> dict:
+    """Issue #5087：回填/存量自愈——失败终态口径成立但 ``issue.status`` 仍未终态的卡片置 failed。
+
+    与 :func:`mark_issue_failed_if_no_active_nodes` 同口径（无 ``ACTIVE_TASK_STATUSES``
+    节点）判定，但以「该需求最新流水线事件为 failed」为准而非单次失败事件，覆盖：
+
+    - #4238 上线前已落 failed 事件、但 ``issue.status`` 未回写的历史卡片；
+    - 多节点链路全部收敛且无成功收口、但最后一次失败回写被跳过/遗漏的残留。
+
+    只处理 ``status ∈ {active, processing}`` 的行（幂等，不覆盖 completed/cancelled/
+    pending_review/awaiting_input）。按内部主键游标分块（单轮最多 ``max_scan`` 条），
+    避免全表扫描；返回 ``{"scanned": n, "updated": k}``。
+
+    ``cursor``：事件 sweeper 须传入 ``_sweep_cursor()`` 专用连接，避免批扫描占用进程级
+    ``db_lock`` 拖住请求路径（2026-11-15 seq=9762 504 事故）。``repo_key`` 仅用于测试/
+    单仓定向扫描，缺省为空表示全库扫描。
+    """
+    if not limit or int(limit) <= 0:
+        return {"scanned": 0, "updated": 0}
+    _limit = int(limit)
+    _max_scan = max(_limit, int(max_scan or _limit))
+    from datetime import timedelta, timezone as _tz
+    _cutoff = datetime.now(_tz.utc) - timedelta(seconds=_FAILED_RECONCILE_GRACE_SECONDS)
+    _scanned = 0
+    _updated = 0
+    _last_id = 0
+    while _scanned < _max_scan:
+        try:
+            with _reconcile_cursor(cursor) as c:
+                _sql = (
+                    f"SELECT id, repo_key, issue_number FROM issue "
+                    f"WHERE status IN ({_FAILED_RECONCILE_SOURCE_SQL}) AND id>?")
+                _params: list = [_last_id]
+                if repo_key:
+                    _sql += " AND repo_key=?"
+                    _params.append(repo_key)
+                _sql += " ORDER BY id ASC LIMIT ?"
+                _params.append(_limit)
+                c.execute(_sql, _params)
+                rows = c.fetchall()
+        except Exception as e:  # noqa: BLE001 - 扫描失败返回已得统计
+            log.warning(f"failed-status reconcile: candidate scan failed: {e}")
+            break
+        if not rows:
+            break
+        _last_id = rows[-1][0]
+        _scanned += len(rows)
+        _keys = [(r[1], str(r[2])) for r in rows]
+        _active = _batch_issues_with_active_tasks(_keys, cursor=cursor)
+        _latest = _batch_latest_pipeline_event_status(_keys, cursor=cursor)
+        _targets = []
+        for _id, _rk, _num in rows:
+            _key = (_rk, f"#{str(_num)}")
+            if _key in _active:
+                continue
+            _sig = _latest.get(_key)
+            if not _sig or _sig[0] != FAILED_ISSUE_STATUS:
+                continue
+            if not _failed_signal_is_stale(_sig[1], _cutoff):
+                continue
+            _targets.append(_id)
+        if not _targets:
+            if len(rows) < _limit:
+                break
+            continue
+        try:
+            with _reconcile_cursor(cursor) as c:
+                _ph = ",".join("?" for _ in _targets)
+                c.execute(
+                    f"UPDATE issue SET status=?, completed_reason=NULL, completed_at=NULL "
+                    f"WHERE id IN ({_ph}) AND status IN ({_FAILED_RECONCILE_SOURCE_SQL})",
+                    (FAILED_ISSUE_STATUS, *_targets))
+                _updated += int(getattr(c, "rowcount", 0) or 0)
+                _conn = getattr(c, "connection", None)
+                if _conn is not None and hasattr(_conn, "commit"):
+                    _conn.commit()
+                elif cursor is None:
+                    _rt_db.commit()
+        except Exception as e:  # noqa: BLE001 - 更新失败仅记日志
+            log.warning(f"failed-status reconcile: update failed: {e}")
+            break
+        if len(rows) < _limit:
+            break
+    if _updated:
+        log.info(f"failed-status reconcile: scanned={_scanned} updated={_updated}")
+        # C3 审计（MR !2638 平台复审）：批量把 processing 卡回填为 failed 是
+        # 系统态写操作，须可从审计链路追溯「何时、由哪次自愈把卡置失败」，
+        # 与用户手工操作/流水线失败回写区分。失败仅告警，不阻断回填。
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit("issue_status_failed_backfill",
+                      detail={"repo_key": str(repo_key or ""),
+                              "updated": int(_updated),
+                              "scanned": int(_scanned),
+                              "grace_seconds": int(_FAILED_RECONCILE_GRACE_SECONDS),
+                              "source": "sweeper_reconcile_failed_issue_statuses"})
+        except Exception as _au:  # noqa: BLE001 - 审计失败不阻断状态回填
+            log.warning(f"failed-status reconcile: audit log failed: {_au}")
+    return {"scanned": _scanned, "updated": _updated}
+
+
 def _review_checkpoint_invalidated(repo_key: str, issue_number: int) -> bool:
     """Issue #2381：判断 processing 是否由「末节点审核点被 redispatch/回复回落」造成。
 
@@ -2152,19 +2402,23 @@ async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
         log.warning(f"Task notify _run_notify error: {e}")
 
 async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
-                               questions: str, repo_key: str, issue_number: int, cfg: dict):
+                               questions: str, repo_key: str, issue_number: int, cfg: dict,
+                               issue_title: str = ""):
     """待澄清通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_notify 同规约）。
 
     进入 awaiting_input 的语义就是「等用户输入」，必须主动触达用户；fd：本人 chat bot（open_id 为 app 级）。
+    issue_title / PR 标题（正文里带 PR 号时 best-effort 取）让卡片说清问的是哪份需求。
     """
     try:
         from src.kernel.repo_key import from_repo_key
         if conv_id:
             try:
-                _tpl = (f"❓ 需要你补充信息 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"{questions}")
-                add_message(conv_id, "agent", _tpl)
+                _lines = [f"❓ 需要你补充信息 · Issue #{issue_number}", "",
+                          f"仓库: {from_repo_key(repo_key)}"]
+                if (issue_title or "").strip():
+                    _lines.append(f"标题: {issue_title}")
+                _lines += ["", questions]
+                add_message(conv_id, "agent", "\n".join(_lines))
                 log.info(f"Task awaiting: questions written to conv={conv_id} (no chat-agent)")
             except Exception as e:
                 log.warning(f"Task awaiting: template write failed: {e}")
@@ -2174,10 +2428,12 @@ async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: st
         # 否则 D105 后所有 UUID 用户都会退化成 skipped_no_ctx（#4158 事故形态）。
         # A4：全渠道扇出（微信/企微/Slack/企微等没有卡片就降级文本+回数字）
         from src.domains.runtime.im.notify import notify_user
+        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key, questions)
         notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
                        if (questions or "").strip() else "Agent 需要你补充信息。")
         _res = await notify_user(user_id, "awaiting", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id)
+                                 issue_number=issue_number, conv_id=conv_id,
+                                 issue_title=issue_title, pr_titles=_pr_titles)
         if _res.get("sent"):
             _im_notify_counter("sent_ok")
         else:
@@ -2193,20 +2449,24 @@ async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: st
 
 async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
                                      review_points: str, references: str,
-                                     repo_key: str, issue_number: int, cfg: dict):
+                                     repo_key: str, issue_number: int, cfg: dict,
+                                     issue_title: str = ""):
     """待审核通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_awaiting_notify 同规约）。
 
     进入 pending_review 的语义就是「交付审核点请用户拍板」，必须主动触达用户；本机本人 chat bot（open_id 为 app 级）。
+    带 issue 标题；references/review_points 里出现 PR 号时再补 PR 标题（best-effort，取不到就只留编号）。
     """
     try:
         from src.kernel.repo_key import from_repo_key
         _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
         if conv_id:
             try:
-                _tpl = (f"🔎 需要你审核确认 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"{review_points}{_refs_suffix}")
-                add_message(conv_id, "agent", _tpl)
+                _lines = [f"🔎 需要你审核确认 · Issue #{issue_number}", "",
+                          f"仓库: {from_repo_key(repo_key)}"]
+                if (issue_title or "").strip():
+                    _lines.append(f"标题: {issue_title}")
+                _lines += ["", f"{review_points}{_refs_suffix}"]
+                add_message(conv_id, "agent", "\n".join(_lines))
                 log.info(f"Issue pending-review: review points written to conv={conv_id} (no chat-agent)")
             except Exception as e:
                 log.warning(f"Issue pending-review: template write failed: {e}")
@@ -2216,10 +2476,13 @@ async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_
         # 否则 D105 后待审核通知对 UUID 用户永远 reason=skipped_no_ctx（#4158 事故形态）。
         # A4：全渠道扇出（待审核 = 必须主动触达，用户可能只开着某一个渠）
         from src.domains.runtime.im.notify import notify_user
+        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key,
+                                             references, review_points)
         notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
                        if (review_points or "").strip() else "请审核确认交付结果。")
         _res = await notify_user(user_id, "pending_review", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id)
+                                 issue_number=issue_number, conv_id=conv_id,
+                                 issue_title=issue_title, pr_titles=_pr_titles)
         if _res.get("sent"):
             _im_notify_counter("sent_ok")
         else:
@@ -2341,7 +2604,8 @@ def _schedule_pending_review_notify(repo_key: str, issue_number: int,
         _fire_notify_coro(_run_pending_review_notify(
             targets["ctx"], targets["api"], targets["user_id"], targets["conv_id"],
             targets["open_id"], review_points or "请审核确认交付结果", references or "",
-            repo_key, _num, targets["cfg"]))
+            repo_key, _num, targets["cfg"],
+            targets.get("title") or ""))
     except Exception as e:
         log.warning(f"[im-notify] schedule pending-review notify {repo_key}#{issue_number} failed: {e}")
 
@@ -2361,7 +2625,8 @@ def _schedule_awaiting_notify(repo_key: str, issue_number: int, questions: str):
         _fire_notify_coro(_run_awaiting_notify(
             targets["ctx"], targets["api"], targets["user_id"], targets["conv_id"],
             targets["open_id"], questions or "Agent 需要你补充信息。",
-            repo_key, _num, targets["cfg"]))
+            repo_key, _num, targets["cfg"],
+            targets.get("title") or ""))
     except Exception as e:
         log.warning(f"[im-notify] schedule awaiting notify {repo_key}#{issue_number} failed: {e}")
 
@@ -2502,6 +2767,55 @@ def _pr_info_from(pr: dict, provider: str, owner: str, repo: str) -> dict:
         _url = _pr_web_url_fallback(provider, owner, repo, _n)
     return {"number": _n, "title": str(pr.get("title") or ""), "url": _url,
             "head": _pr_ref_of(pr.get("head")), "base": _pr_ref_of(pr.get("base"))}
+
+
+# 一次通知最多补 2 条 PR 标题：待澄清/待审核正文通常只引用 0~2 个 PR，
+# 每条要多打一次远端 PR 详情（客户端超时 15s），上限 2 把最坏耗时钉在两次调用内。
+_PR_TITLE_LOOKUP_MAX = _NOTIFY_PR_TITLE_FIELDS_MAX
+_PR_TITLE_LINE_MAX = 120      # 「#号 + 标题」整行上限，超出截断（卡片再按字段宽度二次裁剪）
+
+
+def _pr_nums_from_notify_text(*texts) -> list:
+    """通知正文里的 PR 号（「PR #123」/ pulls/123 / merge_requests/123 / !123），保序去重有界。"""
+    import re as _re
+    nums: list = []
+    for t in texts:
+        for m in _re.finditer(r"(?:pulls?/|merge_requests/|PR\s*#?|!)(\d{1,6})",
+                              str(t or ""), _re.IGNORECASE):
+            n = int(m.group(1))
+            if n and n not in nums:
+                nums.append(n)
+    return nums[:_PR_TITLE_LOOKUP_MAX]
+
+
+def _resolve_pr_titles(repo_key: str, *texts) -> list:
+    """从通知正文解析 PR 号 → 取 PR 标题（best-effort：无号/无 token/远端失败都返回空）。
+
+    仅用于「待澄清 / 待审核」通知卡片补一行 PR 标题，绝不阻塞主流程：
+    正文里没有 PR 号时连 VCS 客户端都不建。
+    """
+    try:
+        nums = _pr_nums_from_notify_text(*texts)
+        if not nums:
+            return []
+        client = _pr_vcs_client(repo_key)
+        if client is None:
+            return []
+        out: list = []
+        for n in nums:
+            try:
+                detail = client.get_pr(int(n))
+            except Exception as e:  # noqa: BLE001 - best effort, remote errors only drop the title
+                log.warning(f"[im-notify] pr title lookup #{n} error: {e}")
+                continue
+            if not isinstance(detail, dict) or detail.get("error"):
+                continue
+            _t = str(detail.get("title") or "").strip()
+            out.append((f"#{n} {_t}".strip())[:_PR_TITLE_LINE_MAX])
+        return out
+    except Exception as e:  # noqa: BLE001 - never block a notification on title lookup
+        log.warning(f"[im-notify] resolve pr titles repo={repo_key} failed: {e}")
+        return []
 
 
 def _pr_related_issue_nums(pr: dict) -> set:
@@ -5733,21 +6047,66 @@ def _batch_running_agent_tasks(keys: list) -> set:
 _EVENT_STATUS_ALIASES = {"takeover": "running"}
 
 
-def _batch_fetch_agent_statuses(keys: list) -> dict:
-    """批量查各 Agent 节点最新事件状态（Issue #126: 与菜单流水线数据源一致）。
+def _scene_nodes_for(repo_key: str, scene_id: str) -> list:
+    """取场景配置的 nodes（Issue #4707：agent_statuses 按本 Issue 场景节点派生）。
 
-    从 events 表查每个 (repo_key, issue_id) 下各 agent_type 的最新事件 status，
-    与 pipeline.py 的 _get_issue_pipeline 使用相同的 AGENT_ORDER + STAGE_STATUS_MAP 逻辑。
+    复用 `get_pipeline_config` 的进程内 60s 缓存（key=(scene_id, repo_key)），批量路径
+    不会逐 Issue 重新解析。场景未配置 / 解析异常 → 空表，由调用方回退 `AGENT_ORDER`
+    （与 `routes/pipeline.py` 的 `_scene_nodes = ... or AGENT_ORDER` 同款兜底）。
+    """
+    if not scene_id:
+        return []
+    try:
+        from src.domains.mgmt.public import get_pipeline_config  # 跨域走 owner public
+        _cfg = get_pipeline_config(scene_id, repo_key=repo_key)
+        return [n for n in ((_cfg or {}).get("nodes") or []) if isinstance(n, dict)]
+    except Exception as e:
+        log.warning(
+            f"agent_statuses scene nodes resolve failed (repo={repo_key}, scene={scene_id}): {e}")
+        return []
+
+
+def _agent_status_candidates(issue_events: list, agent_type: str) -> list:
+    """某 agent_type 的可参与聚合事件（按 seq 升序）。
+
+    排除两类「不代表节点执行进度」的留痕：
+    - Issue #3444：status='skipped'/'deduped' 评论去重留痕（真实 agent_type 仅供审计）；
+    - Issue #3201：status='skipped_takeover' 被守门忽略的事件。
+    """
+    if not agent_type:
+        return []
+    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+    _skip = set(DEDUP_LEFTOVER_STATUSES) | {"skipped_takeover"}
+    return [e for e in issue_events if e[2] == agent_type and str(e[3] or "") not in _skip]
+
+
+def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
+                                stages: dict | None = None) -> dict:
+    """批量查各节点最新事件状态（Issue #126 建卡，Issue #4707 按场景节点派生）。
+
+    从 events 表查每个 (repo_key, issue_id) 下各节点最新事件 status。节点集合优先取
+    「本 Issue 实际场景配置的 nodes」（与流水线卡 `_get_issue_pipeline` 同源），空/异常才
+    回退经典 `AGENT_ORDER`——固定 5 节点会让 4 节点场景多画 SRE、2 节点场景多画 Coding/QA。
+
+    Args:
+        keys: [(repo_key, "#issue_id"), ...]
+        scene_ids: {(repo_key, "#issue_id"): scene_id}（Issue 级场景；无值时调用方已回填仓库默认场景）
+        stages: {(repo_key, "#issue_id"): issue_state.stage}（done 阶段未执行节点给 skipped，
+                与 `compute_node_statuses` 对齐）
 
     Returns:
         {(repo_key, issue_id): [{agent, label, status, status_num, latest_seq, latest_title}, ...]}
     """
     from src.domains.runtime.routes.pipeline import AGENT_ORDER, AGENT_LABELS, STAGE_STATUS_MAP
-    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+    from src.api.pipeline_status import (
+        DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_SKIPPED)
 
     out: dict = {}
     if not keys:
         return out
+
+    _scene_ids = scene_ids or {}
+    _stages = stages or {}
 
     # 批量查询 events（分 chunk 防 SQL 过长）
     _all_rows = []
@@ -5773,23 +6132,42 @@ def _batch_fetch_agent_statuses(keys: list) -> dict:
         _key = (row[0], row[1])
         _events_by_key.setdefault(_key, []).append(row)
 
-    # 为每个 key 构建 per-agent 状态列表
+    # Issue #4707：同批按 (scene_id, repo_key) 只解析一次（进程级 60s 缓存之外再收一层，
+    # 避免同场景 N 次调用/日志；也保证同一张表内节点顺序稳定）。
+    _nodes_cache: dict = {}
+    # 为每个 key 构建 per-node 状态列表
     for key in keys:
         _issue_events = _events_by_key.get(key, [])
+        _rk = key[0]
+        _scene_id = str(_scene_ids.get(key) or "").strip()
+        _scene_key = (_scene_id, _rk)
+        if _scene_key not in _nodes_cache:
+            _nodes_cache[_scene_key] = _scene_nodes_for(_rk, _scene_id)
+        _nodes = _nodes_cache[_scene_key]
+        if not _nodes:
+            # 空/异常回退：经典 5 节点（顺序与 label 与旧口径逐字相同）
+            _nodes = [{"id": a, "tag": a, "name": AGENT_LABELS[i]}
+                      for i, a in enumerate(AGENT_ORDER)]
+        # done 阶段：未执行节点 skipped、cancelled 归 completed（与流水线卡逐条对齐）
+        _is_done = str(_stages.get(key) or "") in DONE_STAGES
         _statuses = []
-        for i, agent in enumerate(AGENT_ORDER):
+        for _node in _nodes:
+            _agent = str(_node.get("id") or "").strip() or str(_node.get("tag") or "").strip()
+            if not _agent:
+                continue
+            _tag = str(_node.get("tag") or "").strip()
+            _label = str(_node.get("name") or "").strip() or _agent
             # row: (repo_key, issue_id, agent_type, status, seq, title)
-            # Issue #3444：status='skipped'/'deduped' 为去重留痕（真实 agent_type 仅
-            # 供审计），取「最新事件」时排除，避免覆盖 running/completed 的真实状态。
-            _agent_events = [
-                e for e in _issue_events
-                if e[2] == agent and str(e[3] or "") not in DEDUP_LEFTOVER_STATUSES]
+            # Issue #2268：组织场景节点 id=org_*、事件 agent_type 记的是 tag → id 优先、tag 兜底。
+            _agent_events = _agent_status_candidates(_issue_events, _agent)
+            if not _agent_events and _tag and _tag != _agent:
+                _agent_events = _agent_status_candidates(_issue_events, _tag)
             if not _agent_events:
                 _statuses.append({
-                    "agent": agent,
-                    "label": AGENT_LABELS[i],
-                    "status": "pending",
-                    "status_num": 0,
+                    "agent": _agent,
+                    "label": _label,
+                    "status": "skipped" if _is_done else "pending",
+                    "status_num": STATUS_SKIPPED if _is_done else 0,
                     "latest_seq": None,
                     "latest_title": "",
                 })
@@ -5800,15 +6178,19 @@ def _batch_fetch_agent_statuses(keys: list) -> dict:
                 # 流水线卡片侧（compute_node_statuses / EVENT_STATUS_MAP）早已映射成运行中，
                 # 这里若原样透传，同一节点会在同页出现「执行中」与「待执行」两种结论。
                 _status = _EVENT_STATUS_ALIASES.get(_raw_status, _raw_status)
+                _status_num = STAGE_STATUS_MAP.get(_status, 0)
+                if _is_done and _status_num == STATUS_CANCELLED:
+                    # done 阶段 cancelled 视为 completed（compute_node_statuses 同款）
+                    _status, _status_num = "completed", STATUS_COMPLETED
                 _row = {
-                    "agent": agent,
-                    "label": AGENT_LABELS[i],
+                    "agent": _agent,
+                    "label": _label,
                     "status": _status,
-                    "status_num": STAGE_STATUS_MAP.get(_status, 0),
+                    "status_num": _status_num,
                     "latest_seq": _latest[4],
                     "latest_title": _latest[5] or "",
                 }
-                if _raw_status != _status:
+                if _EVENT_STATUS_ALIASES.get(_raw_status) == _status:
                     # 保留原始口径，供需要区分「本地接手」与「worker 在跑」的调用方使用
                     _row["raw_status"] = _raw_status
                     _row["takeover"] = True
@@ -5915,8 +6297,6 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
     _keys = [(r[2] or "", f"#{r[3]}") for r in rows]
     _stage_map = _batch_fetch_issue_state(_keys)
     _running = _batch_running_agent_tasks(_keys)
-    _agent_status_map = _batch_fetch_agent_statuses(_keys)
-    _pr_issue_keys = _batch_fetch_pr_issue_keys(_keys)
 
     # Issue #415: 仓库默认场景缓存（无 Issue 级场景时展示回退用，managed_repos.dev_scene）
     _repo_default_scene: dict[str, str] = {}
@@ -5930,16 +6310,29 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         except Exception:
             _repo_default_scene[_rk] = ""
 
+    # Issue #4707：agent_statuses 按「本 Issue 实际场景的 nodes」派生——必须先于批量取状态
+    # 解析好场景（原实现把这段解析留在调用之后，取状态时拿不到场景，只能退固定 AGENT_ORDER
+    # → 4 节点场景多画 SRE）。口径与下方展示列一致：Issue 级 scene_id 优先，回退仓库默认场景。
+    _issue_scene_ids: dict[tuple, str] = {}
+    _issue_stages: dict[tuple, str] = {}
+    for idx, r in enumerate(rows):
+        _st = _stage_map.get(_keys[idx])
+        _issue_scene_ids[_keys[idx]] = (
+            ((_st.get("scene_id") or "") if _st else "")
+            or _repo_default_scene.get(_keys[idx][0], ""))
+        _issue_stages[_keys[idx]] = (_st.get("stage") or "") if _st else ""
+
+    _agent_status_map = _batch_fetch_agent_statuses(
+        _keys, scene_ids=_issue_scene_ids, stages=_issue_stages)
+    _pr_issue_keys = _batch_fetch_pr_issue_keys(_keys)
+
     # P1-B: Pre-resolve scene names in batch (loop-out).
     # Collect unique (scene_id, repo_key) pairs and resolve once, instead of
     # calling get_pipeline_config per-card (348× → 2-5× with cache).
     _scene_name_cache: dict[tuple, str] = {}
     for idx, r in enumerate(rows):
         _rk = _keys[idx][0]
-        _st = _stage_map.get((_rk, _keys[idx][1]))
-        _issue_scene_id = (_st.get("scene_id") or "") if _st else ""
-        if not _issue_scene_id:
-            _issue_scene_id = _repo_default_scene.get(_rk, "")  # 展示回退：仓库默认场景
+        _issue_scene_id = _issue_scene_ids.get(_keys[idx], "")
         _scene_key = (_issue_scene_id, _rk)
         if _scene_key not in _scene_name_cache:
             _scene_name = ""

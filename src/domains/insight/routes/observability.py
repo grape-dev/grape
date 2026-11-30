@@ -74,8 +74,11 @@ def obs_alerts(
     from src.domains.insight.observability import alerts as alerts_mod
     try:
         _limit = max(1, min(int(limit or 50), 200))
+        # 口径：`events` 按请求参数分页/筛选；`summary` 是**独立的 firing 计数**（固定 status='firing'，
+        # 不受 `?status=` / `?limit=` 影响），两者共用同一份可见范围（`alerts._event_scope`）。
+        # 否则 `?status=resolved` 会把横幅打成"当前无告警"，`?limit=10` 会把 12 条告警报成 10 条。
         return {
-            "summary": alerts_mod.firing_summary(user),
+            "summary": alerts_mod.firing_summary(user, repo=repo),
             "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo),
             "rules": alerts_mod.list_rules(level="user"),
         }
@@ -662,3 +665,5 @@ def obs_tokens_stages(range: str = "24h", repo: str = "", user: dict = Depends(r
         raise HTTPException(status_code=500, detail={"code": 500, "message": "tokens failed"})
 
 from src.kernel.repo_key import repo_key_candidates  # S94/D69：候选集统一
+
+

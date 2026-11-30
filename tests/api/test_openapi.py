@@ -81,6 +81,9 @@ EXPECTED_PUBLIC = {
     "repos_connection_delete": ("delete", "/api/repos/{provider}/connection"),
     "repos_create_targets": ("get", "/api/repos/create-targets"),
     "auth_platform_links": ("get", "/api/auth/platform-links"),
+    # [基址刷新 2026-11-25] weekly-mys 新增只读 /api/engines/meta（descriptor 派生），
+    # 实现已带 operation_id/summary/security，但契约副本与清单未同步，重生成后补录。
+    "engines_meta": ("get", "/api/engines/meta"),
     # 误完成回退端点（arch-weekly-11 新增，实现已带 operation_id/summary/security）
     "issues_reopen": ("post", "/api/issues/{issue_id}/reopen"),
     # [rebase 2026-11-12] uuid+沙箱+#1208 线新增对外端点（42 个：沙箱管理/凭据/LLM 凭据/绑定/selector 预览）
@@ -256,6 +259,7 @@ EXPECTED_PUBLIC = {
     "issues_resume": ("post", "/api/issues/{issue_id}/resume"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
+    "issues_workspace_reset": ("post", "/api/issues/{issue_id}/workspace/reset"),
     "issues_start": ("post", "/api/issues/{issue_id}/start"),
     "issues_status": ("put", "/api/issues/{issue_id}/status"),
     "issues_status_get": ("get", "/api/issues/{issue_id}/status"),
@@ -284,6 +288,7 @@ EXPECTED_PUBLIC = {
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),
+    # Issue #4449：云沙箱建箱失败/重试按 reason × provider 维度查询
     "obs_slo_detail": ("get", "/api/obs/slo/{slo_id}"),
     "obs_slo_list": ("get", "/api/obs/slo"),
     "obs_tokens_engines": ("get", "/api/obs/tokens/engines"),
@@ -334,6 +339,9 @@ EXPECTED_PUBLIC = {
     "repos_create": ("post", "/api/repos/create"),
     "repos_deploy_url": ("get", "/api/repos/deploy-url/{owner}/{repo_name}"),
     "repos_deploy_url_set": ("put", "/api/repos/deploy-url"),
+    # Issue #4962：项目关注（PUT 关注 / DELETE 取消，幂等 set）
+    "repos_favorite_add": ("put", "/api/repos/favorite"),
+    "repos_favorite_remove": ("delete", "/api/repos/favorite"),
     "repos_git_credential": ("get", "/api/repos/{owner}/{repo}/git-credential"),
     "repos_host": ("post", "/api/repos/host"),
     "repos_managed": ("get", "/api/repos/managed"),
