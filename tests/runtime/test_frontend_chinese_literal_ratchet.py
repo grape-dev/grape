@@ -43,6 +43,9 @@ FROZEN = {
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,
     "SceneCard.vue": 5, "SceneMarket.vue": 89, "SettingsView.vue": 0,
     "SkillsView.vue": 186, "TemplatesView.vue": 35, "BetaApply.vue": 3,
+    # 现状重刷（2026-11-30，weekly-13 并入）：AccountView 100→102（#4481 邮箱验证文案）/
+    # AutopilotView 12→13 为基线自身演进带入的存量，本单未触及两文件，按「现状重刷、
+    # 此后只减不增」如实入账。
     # 现状重刷（2026-11-25，weekly-13 并入）：AutopilotView 11→12 / Organizations 12→17
     # 为 weekly-13 波浪带入的 zh 兜底串存量（两文件与 base 逐字节一致，本 PR 未触及），
     # 按仓库既有「现状重刷、此后只减不增」口径如实入账。
