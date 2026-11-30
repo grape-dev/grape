@@ -123,3 +123,76 @@ class TestToolFace50:
         ):
             assert tool in content, f"缺少数面增量工具「{tool}」"
         assert "只生成可复制命令" in content, "自管理后三件「只生成可复制命令、不执行任何变更」口径缺失"
+
+
+class TestTakeoverFacts:
+    """Spec ③：接管段补 workspace 入参优先级、workspace_effective、换券 600s 三项事实。"""
+
+    def test_workspace_param_and_priority(self):
+        intro = _intro_line(_content())
+        for kw in ("workspace", "bundle.workspace.cwd_hint", "process.cwd()", "workspace_effective"):
+            assert kw in intro, f"简介端云协同段缺少「{kw}」"
+
+    def test_credential_600s_boundary(self):
+        intro = _intro_line(_content())
+        for kw in ("tko_", "600 秒", "GIT_ASKPASS", "0600", "grape_create_pull"):
+            assert kw in intro, f"简介端云协同段缺少换券边界事实「{kw}」"
+
+
+class TestDshTwoChannels:
+    """Spec ④⑤：grape-dsh 节维持 33 工具口径，并与 grape-kit `--target dsh` 明确区分。"""
+
+    def test_dsh_section_keeps_33_and_distinguishes_channel(self):
+        content = _content()
+        assert "## grape-dsh" in content
+        dsh_section = content.split("## grape-dsh", 1)[1]
+        assert "33 个 grape 工具" in dsh_section, "grape-dsh 节应维持 33 工具口径"
+        assert "--target dsh" in dsh_section, "grape-dsh 节应点明与 grape-kit --target dsh 的区分"
+
+    def test_matrix_dsh_row_references_grape_dsh(self):
+        row = _matrix_rows(_content())[HOSTS.index("dsh")]
+        assert "grape-dsh" in row, "矩阵 dsh 行应引用 grape-dsh 承载完整形态"
+
+
+class TestStyleAndRender:
+    """Spec ⑤⑥：无编号体例；markdown 结构良构；经 help_page_gen 渲染正常。"""
+
+    def test_no_numbered_list_style(self):
+        content = _content()
+        outside_fences = re.sub(r"```.*?```", "", content, flags=re.DOTALL)
+        numbered = re.findall(r"^\s*\d+[.、）)]\s", outside_fences, flags=re.MULTILINE)
+        assert not numbered, f"出现编号体例行：{numbered[:3]}"
+
+    def test_fences_closed(self):
+        assert _content().count("```") % 2 == 0, "代码块围栏未闭合"
+
+    def test_table_rows_uniform_columns(self):
+        content = _content()
+        blocks, cur = [], []
+        for ln in content.splitlines():
+            if ln.startswith("|"):
+                cur.append(ln)
+            else:
+                if len(cur) >= 2:
+                    blocks.append(cur)
+                cur = []
+        if len(cur) >= 2:
+            blocks.append(cur)
+        assert len(blocks) >= 2, "应至少有插件对照表与宿主矩阵两张表"
+        for block in blocks:
+            counts = {
+                len(row.strip().strip("|").split("|")) for row in block
+            }
+            assert len(counts) == 1, f"表格列数不一致：{block[0][:40]}… -> {counts}"
+
+    def test_renders_via_help_page_gen(self):
+        from src.kernel.help_page_gen import render_markdown
+
+        html = render_markdown(_content())
+        assert "<h1" in html, "渲染产物缺少 H1 文档标题"
+        assert html.count("<table>") >= 2, "渲染产物缺少表格（插件对照表 + 宿主矩阵）"
+        rendered_rows = html.count("<tr>")
+        assert rendered_rows >= 12, f"渲染表格行数异常（<tr>={rendered_rows}，应含 10 行矩阵）"
+        assert "workspace_effective" in html
+        assert "50" in html
+        assert "trae" in html.lower()
