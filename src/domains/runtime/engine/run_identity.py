@@ -67,7 +67,12 @@ def _rt_pair():
     return db_pair("runtime")
 
 
-def new_unique_task_id(attempts: int = 5) -> str:
+# B2 数值五源（MR !2638 平台复审）：<undecided: 需要并发建任务碰撞率实测；
+# 5 次为 policy bound（uuid4 前 12 位撞号概率极低，5 次重试已覆盖天文数字场景）>。
+_TASK_ID_ATTEMPTS = 5
+
+
+def new_unique_task_id(attempts: int = _TASK_ID_ATTEMPTS) -> str:
     """生成平台内唯一 task_id（``t_`` + uuid4 前 12 位），撞号时重试。
 
     Issue #4909：uuid 为随机源，但并发/极端碰撞下仍可能重复。建 task 前查

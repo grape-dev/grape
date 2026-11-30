@@ -31,7 +31,7 @@ from src.kernel.config import log
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：指纹幂等台账结果计数。
 # 注册失败降级 None 不阻断派发路径；重导入经 registry 锚点复用同一实例
 # （模式对齐 stale_uid.py _obs_counter，避免 DuplicateTimeseries 置 None）。
-_A2A_FINGERPRINT_ANCHOR = "_grape_api_a2a_dispatch_fingerprint_total"
+_A2A_FINGERPRINT_ANCHOR = "_grape_runtime_a2a_dispatch_fingerprint_total"
 
 
 def _obs_counter(anchor: str, name: str, doc: str, labels=None):
@@ -53,7 +53,7 @@ _a2a_fingerprint_total = None
 try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
     _a2a_fingerprint_total = _obs_counter(
         _A2A_FINGERPRINT_ANCHOR,
-        "grape_api_a2a_dispatch_fingerprint_total",
+        "grape_runtime_a2a_dispatch_fingerprint_total",
         "a2a dispatch fingerprint idempotency ledger outcomes (issue #4909)",
         ["operation", "outcome"])
 except Exception as _e:  # noqa: BLE001
@@ -108,21 +108,12 @@ _HIT_STATUSES = ("pending", "queued", "dispatched", "running", "completed")
 
 A2A_FINGERPRINT_TABLE = "grape_t_a2a_dispatch_fingerprint"
 
-_TABLE_DDL = """
-CREATE TABLE IF NOT EXISTS grape_t_a2a_dispatch_fingerprint (
-    id VARCHAR(64) NOT NULL PRIMARY KEY,
-    repo_key VARCHAR(255) NOT NULL,
-    fingerprint VARCHAR(80) NOT NULL,
-    issue_id VARCHAR(64) NOT NULL DEFAULT '',
-    agent_type VARCHAR(32) NOT NULL DEFAULT '',
-    event_seq BIGINT NOT NULL DEFAULT 0,
-    status VARCHAR(32) NOT NULL DEFAULT 'claimed',
-    window_seconds INTEGER NOT NULL DEFAULT 120,
-    first_seen_at VARCHAR(40) NOT NULL DEFAULT '',
-    last_seen_at VARCHAR(40) NOT NULL DEFAULT '',
-    UNIQUE (repo_key, fingerprint)
-)
-"""
+# A8 (MR !2638 platform review): single DDL source of truth — reuse the
+# migration module constant instead of a second copy that can silently drift.
+from src.domains.runtime.migrations.a2a_dispatch_fingerprint import (  # noqa: E402
+    DDL as _TABLE_DDL)
+# Guard: the table name in the shared DDL must match this module's constant.
+assert _TABLE_DDL.split()[5] == A2A_FINGERPRINT_TABLE, "fingerprint DDL drift"
 
 _table_ready = False
 
@@ -182,6 +173,9 @@ def fingerprint_window_seconds() -> int:
     if val < 1:
         log.warning("A2A_FINGERPRINT_WINDOW_SECONDS below 1, clamped to 1")
         return 1
+    # B2 数值五源（MR !2638 平台复审）：窗口 clamp 上界。
+    # <undecided: 需要重复派发实际间隔分布实测定界；3600s 为
+    # policy bound（幂等窗不跨小时级重派场景）>。
     if val > 3600:
         log.warning("A2A_FINGERPRINT_WINDOW_SECONDS above 3600, clamped to 3600")
         return 3600
@@ -267,6 +261,9 @@ def _find_fingerprint_duplicate_impl(repo_key: str, issue_number, agent: str,
             c.execute(
                 "SELECT seq, status, created_at, payload FROM events "
                 "WHERE repo_key=? AND issue_id IN (?, ?) AND event_type='a2a_event' "
+                # B2 数值五源（MR !2638 平台复审）：<undecided: 需要 events
+                # 表行数与 payload LIKE 查询 p95 及窗口内命中率实测定界；
+                # 200 行为有界扫描 policy bound，台账 UNIQUE 键兜底漏扫>。
                 "AND (payload LIKE ? OR payload LIKE ?) ORDER BY seq DESC LIMIT 200",
                 (repo_key, f"#{num}", num, compact, spaced))
             rows = c.fetchall() or []

@@ -273,7 +273,9 @@ class TestCrossPipelineEndpoint:
         from unittest.mock import patch
         with patch("src.api.pipeline_config.get_pipeline_config", return_value=None):
             resp = _client().post("/api/a2a", json=self._scene_body())
-        assert resp.status_code == 409, resp.text
+        # oracle: platform A14 (MR !2638) - target_scene_not_found keeps HTTP 200
+        # (weekly-13 #2614 semantics).
+        assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["ok"] is False
         assert data["skipped"] == "target_scene_not_found"
@@ -289,7 +291,8 @@ class TestCrossPipelineEndpoint:
                    return_value=True), \
                 patch("src.api.pipeline_config.get_pipeline_config", return_value=_cfg):
             resp = _client().post("/api/a2a", json=self._scene_body(target_node="vod"))
-        assert resp.status_code == 409, resp.text
+        # oracle: platform A14 (MR !2638) - target_scene_missing_node keeps HTTP 200.
+        assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["ok"] is False
         assert data["skipped"] == "target_scene_missing_node"

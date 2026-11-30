@@ -158,7 +158,10 @@ class TestFailureEnvelope:
             REPO_KEY, ISSUE, "coding", "default", "duplicate_key",
             {"seq": 9, "status": "completed", "created_at": "2026-01-01 00:00:00"})
         data = _envelope_of(resp)
-        assert resp.status_code == 409
+        # oracle: platform A14 (MR !2638) - duplicate_key keeps HTTP 200;
+        # attribution stays via reason_code/retryable/queue.
+        assert resp.status_code == 200
+        assert data["code"] == 200
         assert data["reason_code"] == "duplicate_dispatch"
         assert data["retryable"] is True
         assert data["queue"] is False
@@ -169,7 +172,8 @@ class TestFailureEnvelope:
         resp = _a2a_skip_response("duplicate_handoff", agent="vod",
                                   detail={"target_node": "vod"})
         data = _envelope_of(resp)
-        assert resp.status_code == 409, data
+        # oracle: platform A14 (MR !2638) - duplicate_handoff keeps HTTP 200.
+        assert resp.status_code == 200, data
         assert data["reason_code"] == "duplicate_handoff"
         assert data["retryable"] is True
         assert data["queue"] is False

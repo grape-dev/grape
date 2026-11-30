@@ -1506,7 +1506,11 @@ _FAILED_RECONCILE_SOURCE_SQL = ",".join(
 _PIPELINE_SIGNAL_IGNORED_EVENT_TYPES = ("admin_action", "assignee_changed")
 # 失败事件落库后需静置该时长才允许回填：避免与新派发/评论触发的在途流水线竞态
 # （#4238 的失败回写已覆盖即时失败；此处只兜底存量/遗漏，宁晚勿错）。
-_FAILED_RECONCILE_GRACE_SECONDS = 600
+# B2 数值五源（2026-11-30 平台复审，MR !2638）：
+# <undecided: 需要失败事件→新派发/评论触发的在途窗口分布（p50/p99）实测；
+# 10 分钟为「远大于常见评论间隔」的 policy bound，env 可测量后调整>。
+_FAILED_RECONCILE_GRACE_SECONDS = int(
+    (os.environ.get("GRAPE_FAILED_RECONCILE_GRACE_SECONDS") or "600").strip() or 600)
 
 
 def _issue_ident_variants(issue_number) -> tuple:
@@ -1627,7 +1631,15 @@ def _failed_signal_is_stale(completed_at: str, cutoff) -> bool:
     return _dt <= cutoff
 
 
-def reconcile_failed_issue_statuses(limit: int = 200, max_scan: int = 5000,
+# B2 数值五源（MR !2638 平台复审）：
+# <undecided: 需要 events 表行数与批量回填查询 p95 实测定界；200/5000 为
+# 「单轮批量上限/扫描上界」policy bound，防单轮拖慢 sweeper>。
+_FAILED_RECONCILE_BATCH_LIMIT = 200
+_FAILED_RECONCILE_MAX_SCAN = 5000
+
+
+def reconcile_failed_issue_statuses(limit: int = _FAILED_RECONCILE_BATCH_LIMIT,
+                                    max_scan: int = _FAILED_RECONCILE_MAX_SCAN,
                                     cursor=None, repo_key: str = "") -> dict:
     """Issue #5087：回填/存量自愈——失败终态口径成立但 ``issue.status`` 仍未终态的卡片置 failed。
 
@@ -1713,6 +1725,19 @@ def reconcile_failed_issue_statuses(limit: int = 200, max_scan: int = 5000,
             break
     if _updated:
         log.info(f"failed-status reconcile: scanned={_scanned} updated={_updated}")
+        # C3 审计（MR !2638 平台复审）：批量把 processing 卡回填为 failed 是
+        # 系统态写操作，须可从审计链路追溯「何时、由哪次自愈把卡置失败」，
+        # 与用户手工操作/流水线失败回写区分。失败仅告警，不阻断回填。
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit("issue_status_failed_backfill",
+                      detail={"repo_key": str(repo_key or ""),
+                              "updated": int(_updated),
+                              "scanned": int(_scanned),
+                              "grace_seconds": int(_FAILED_RECONCILE_GRACE_SECONDS),
+                              "source": "sweeper_reconcile_failed_issue_statuses"})
+        except Exception as _au:  # noqa: BLE001 - 审计失败不阻断状态回填
+            log.warning(f"failed-status reconcile: audit log failed: {_au}")
     return {"scanned": _scanned, "updated": _updated}
 
 

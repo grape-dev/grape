@@ -623,7 +623,10 @@ def _duplicate_a2a_skip_response(agent_name: str, repo_key: str, existing_seq: i
     """
     return _a2a_skip_response(
         "duplicate_a2a", agent=agent_name, source_seq=source_seq,
-        reason=reason, status_code=409,
+        reason=reason,
+        # A14: duplicate_a2a keeps the historical HTTP 200 (an idempotent
+        # duplicate is "already dispatched", not a client error); the #4811
+        # envelope still carries reason_code/retryable/queue for attribution.
         message=("same issue+agent already has an active a2a event (existing_seq); "
                  "retry with queue=true to queue it. " + _a2a_force_resend_hint()),
         detail={"existing_seq": int(existing_seq or 0)},
@@ -870,13 +873,21 @@ _A2A_QUEUEABLE_SKIPS = {"downstream_running", "active_dispatch", "duplicate_a2a"
 """可排队场景：响应 `queue=true` 仅作提示，绝不隐式调度（显式 queue=true 才入队）。"""
 
 _A2A_CONFLICT_SKIPS = {
-    "downstream_running", "active_dispatch", "duplicate_key",
-    "duplicate_a2a", "duplicate_handoff",
-    "target_scene_not_found", "target_scene_missing_node",
-    # 场景节点类子原因：即使调用点漏传 status_code 也默认 409，避免新分支回退 200。
-    "not_in_scene", "node_disabled", "skill_unresolvable",
+    # A14 (platform arch gate 2026-11-30, MR !2638): the legacy gate-skip
+    # codes keep their historical HTTP 200 so existing clients that treat
+    # 2xx as "already dispatched / skipped" do not break (downstream_running
+    # / active_dispatch / duplicate_key / duplicate_a2a / duplicate_handoff /
+    # target_scene_not_found / target_scene_missing_node / node_disabled /
+    # skill_unresolvable all stay 200). Only the codes that were already
+    # 409 on the weekly-13 baseline remain 409: the scene gate
+    # (not_in_scene, see the explicit 409 at the call site) plus
+    # already_taken_over and target_scene_not_in_repo, which pass explicit
+    # status_code at their call sites. The 409 migration for the legacy
+    # codes is deferred until grape-cli / agent templates read reason_code
+    # instead of treating 4xx as failure (see MR Pending decisions).
+    "not_in_scene",
 }
-"""Issue #4811：冲突/未解析子原因统一 HTTP 409（场景节点类即使调用点漏传也兜底 409）。"""
+"""Issue #4811 envelope fields stay; legacy skip codes keep HTTP 200 per platform A14 ruling."""
 
 
 def _repo_key_to_repository(repo_key: str) -> str:
@@ -3689,11 +3700,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     _skip_code, agent=target_node or "vod", source_seq=_source_seq,
                     status="error" if _skip_code == "target_scene_not_in_repo" else "ok",
                     detail=_skip_detail,
-                    # Issue #2614 scene gate (409 for not_in_repo) merged with the
-                    # Issue #4811 conflict-skip classification: both conditions
-                    # must yield 409, everything else stays 200.
-                    status_code=409 if (_skip_code == "target_scene_not_in_repo"
-                                        or _skip_code in _A2A_CONFLICT_SKIPS) else 200,
+                    # A14: only target_scene_not_in_repo is 409 (weekly-13
+                    # baseline semantics); the not_found / missing_node
+                    # cross-pipeline skips keep HTTP 200.
+                    status_code=409 if _skip_code == "target_scene_not_in_repo" else 200,
                     original_event=_redirect.get("original_event"),
                     # Issue #4922：跨流水线跳过同样透出结构化错误码/缺失字段/样例，
                     # 调用方可直接修正 target_scene_id / target_node 后重试。

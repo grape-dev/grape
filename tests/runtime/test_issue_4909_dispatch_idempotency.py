@@ -59,11 +59,10 @@ class TestA2AFingerprintDedupe(A2AGuardTestBase):
             db.cursor().execute("UPDATE events SET status='running' WHERE seq=?", (first_seq,))
             db.commit()
         # 活跃态重复由 #1667 duplicate_a2a 幂等返回原事件，不建第二个 task。
-        # oracle: #4811 起冲突类跳过统一 HTTP 409（docs/openapi/12-a2a.md「同
-        # issue+agent 活跃去重 → duplicate_dispatch 409」），幂等性不变（仍返回
-        # 原事件 existing_seq、不建第二个 task），仅状态码从 200 收敛为 409。
+        # oracle: platform arch gate A14 ruling (MR !2638, 2026-11-30) — legacy
+        # gate-skip codes keep HTTP 200; attribution stays in reason_code.
         active_dup = client.post("/api/a2a", json=self._body())
-        assert active_dup.status_code in (200, 409), active_dup.text
+        assert active_dup.status_code == 200, active_dup.text
         assert active_dup.json()["skipped"] in (
             "duplicate_a2a", "active_dispatch", "duplicate_fingerprint"), active_dup.json()
         assert len(self._events_for("coding")) == 1, "活跃态同 payload 不应建第二个 task"
@@ -74,10 +73,9 @@ class TestA2AFingerprintDedupe(A2AGuardTestBase):
                 ("2026-11-28T00:00:00+00:00", first_seq))
             db.commit()
         # 完成后窗口内同 payload 仍幂等返回原事件（fingerprint 命中进入 detail）。
-        # oracle: #4811 起幂等窗口重复同为 409（docs/openapi/12-a2a.md
-        # 「幂等窗口重复 → duplicate_dispatch 409」），幂等命中不变。
+        # oracle: platform A14 — duplicate_key keeps HTTP 200.
         dup = client.post("/api/a2a", json=self._body())
-        assert dup.status_code in (200, 409), dup.text
+        assert dup.status_code == 200, dup.text
         data = dup.json()
         assert data["skipped"] in ("duplicate_key", "duplicate_fingerprint"), data
         assert data["existing_seq"] == first_seq

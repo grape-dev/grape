@@ -130,7 +130,8 @@ class TestSameAgentDedupResponse:
         _insert_event(7305, status="running", agent_type="sre")
         _insert_task("task-729-sre", 7305, status="dispatched")
         resp = _duplicate_a2a_skip_response("sre", REPO, 7305)
-        assert resp.status_code == 409
+        # oracle: platform A14 (MR !2638) - duplicate_a2a keeps HTTP 200.
+        assert resp.status_code == 200
         body = json.loads(resp.body)
         assert body["skipped"] == "duplicate_a2a"
         assert body["existing_seq"] == 7305

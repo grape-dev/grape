@@ -786,6 +786,10 @@ def _env_seconds(name: str, default: float) -> float:
 # 按 L2 登记为待测量项；可用下面两个 env 覆盖。
 _WORKFLOW_GIT_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_TIMEOUT", 15)
 _WORKFLOW_GIT_LONG_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_LONG_TIMEOUT", 30)
+# Issue #4972 lease 对齐（B2 五源，2026-11-30 平台复审）：本地 git 探测复用
+# _WORKFLOW_GIT_TIMEOUT（同族常量，env 可覆盖）；fetch 触网走独立 env 上限，
+# <undecided: 需要 lease fetch p95 实测定值，暂以保守 60s 为 policy bound>。
+_LEASE_FETCH_TIMEOUT = _env_seconds("GRAPE_LEASE_FETCH_TIMEOUT", 60)
 
 
 def decide_workflow_scope_push(provider: str, workflow_files: list,
@@ -1085,13 +1089,13 @@ def reconcile_remote_tracking_ref(repo_key: str, head_branch: str, wt_dir: str,
         from src.domains.runtime.engine.repogit import _run_git
         # 无 origin 的工作区（本地临时 repo / 未绑定远端）不触网、不提示
         _orig = _run_git(["-C", wt_dir, "remote", "get-url", "origin"],
-                         token=token, timeout=15)
+                         token=token, timeout=_WORKFLOW_GIT_TIMEOUT)
         if _orig is None or _orig.returncode != 0 or not (_orig.stdout or "").strip():
             out["reason"] = "no_origin"
             return out
         tr = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
                        f"refs/remotes/origin/{branch}"],
-                      token=token, timeout=15)
+                      token=token, timeout=_WORKFLOW_GIT_TIMEOUT)
         previous = (tr.stdout or "").strip() if tr is not None and tr.returncode == 0 else ""
         out["previous"] = previous
         remote = resolve_remote_head(repo_key, branch, token)
@@ -1113,7 +1117,7 @@ def reconcile_remote_tracking_ref(repo_key: str, head_branch: str, wt_dir: str,
         # 写入 remote-tracking ref（同时补齐对象，便于后续 rebase）。
         fr = _run_git(["-C", wt_dir, "fetch", "--no-tags", "origin",
                        f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
-                      token=token, timeout=60, repo_key=repo_key)
+                      token=token, timeout=_LEASE_FETCH_TIMEOUT, repo_key=repo_key)
         if fr is None or fr.returncode != 0:
             # fetch 不可用（网络/鉴权/只读）时，若对象已在本地则直接 update-ref
             ur = _run_git(["-C", wt_dir, "update-ref",

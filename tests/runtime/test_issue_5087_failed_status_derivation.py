@@ -10,6 +10,7 @@
 6. 既有 #4238 单节点失败回写保持通过（回归见 test_issue_4238_*）。
 """
 import os
+import unittest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
@@ -209,3 +210,31 @@ class TestFailedStatusReconcile:
             {str(_NUM): "failed"}, {}, {})
         assert detail["status"] == "failed"
         assert detail["task_status"] == "failed"
+
+
+class TestReconcileAuditTrail(unittest.TestCase):
+    """C3（MR !2638 平台复审）：批量 failed 回填必须写审计（可追溯、可与手工操作区分）。"""
+
+    def test_reconcile_writes_issue_status_failed_backfill_audit(self):
+        from unittest.mock import patch
+        from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
+        _mk_issue("processing")
+        _mk_event("failed")
+        audits = []
+        with patch("src.domains.mgmt.public.log_audit",
+                   side_effect=lambda *a, **k: audits.append((a, k))):
+            out = reconcile_failed_issue_statuses(repo_key=_REPO)
+        self.assertEqual(out.get("updated", 0) >= 1, True, out)
+        self.assertEqual(len(audits), 1, "批量回填应写一条审计")
+        args, kwargs = audits[0]
+        self.assertEqual(args[0], "issue_status_failed_backfill")
+        detail = kwargs.get("detail") or {}
+        self.assertIn("updated", detail)
+        self.assertIn("scanned", detail)
+        self.assertEqual(detail.get("source"), "sweeper_reconcile_failed_issue_statuses")
+        self.assertEqual(detail.get("repo_key"), _REPO)
+
+    def test_audit_event_type_registered(self):
+        from src.domains.mgmt.auth.audit import EVENT_TYPES
+        self.assertIn("issue_status_failed_backfill", EVENT_TYPES,
+                      "未登记 EVENT_TYPES 的 log_audit 会被静默丢弃")
