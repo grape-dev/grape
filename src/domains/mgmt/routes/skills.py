@@ -210,7 +210,7 @@ _COMMENT_NAME_MAX = 128     # grape_t_skill_comment.user_name VARCHAR(128)
 _COMMENT_PAGE_DEFAULT = 20
 # Issue #3855：显示名称独立于 SKILL.md frontmatter name，最长 20 个 Unicode 码点
 # （汉字/字母/数字/空格/emoji 各计 1，去除首尾空格后计数）。
-SKILL_DISPLAY_NAME_MAX = 20
+SKILL_DISPLAY_NAME_MAX = 60
 # Issue #3855：复用/转换写路径 ~N 后缀去重枚举上界。
 # 五源登记：DEDUP_SUFFIX_MAX = <undecided: 需要同 scope 同名变体规模测量>。
 # 现为防死循环的工程护栏（无业务口径），耗尽即 409，绝不静默返回重名值。
