@@ -2986,6 +2986,222 @@ def _sweep_pending_self_report_timeouts() -> int:
         return 0
 
 
+REQUEUE_WORKSPACE_NOT_READY_CODE = "REQUEUE_WORKSPACE_NOT_READY"
+
+
+def _skill_materialized_ready(skill_root: str, skill_name: str) -> bool:
+    """技能是否已物化就绪（就绪即跳过，防重复物化/双重覆盖）。
+
+    判定以「目标技能目录下有 SKILL.md」为准；官方检查器异名回退时任一子目录
+    命中 SKILL.md 也视为就绪（与物化降级链的 fallback 语义一致）。
+    """
+    if not (skill_name or "").strip():
+        return True
+    if not os.path.isdir(skill_root):
+        return False
+    if os.path.isfile(os.path.join(skill_root, skill_name, "SKILL.md")):
+        return True
+    try:
+        for _d in os.listdir(skill_root):
+            if os.path.isfile(os.path.join(skill_root, _d, "SKILL.md")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _assert_requeue_workspace_ready(ws: str, *, is_git: bool, skill_root: str,
+                                    skill_name: str, base: str = "") -> list:
+    """重排拉起前的「工作区/技能就绪」目录存在性断言（Issue #5161）。
+
+    返回缺失项列表（空 = 就绪）。AGENTS.md 只在该仓库基线存在 AGENTS.md 时才要求
+    工作区里也必须存在——避免对没有该文件的仓库误报。
+    """
+    missing = []
+    if not os.path.isdir(ws or ""):
+        missing.append("cwd")
+    if is_git:
+        if not os.path.exists(os.path.join(ws or "", ".git")):
+            missing.append("worktree_gitdir")
+        _base_agents = os.path.join(base or "", "AGENTS.md")
+        if os.path.isfile(_base_agents) and not os.path.isfile(
+                os.path.join(ws or "", "AGENTS.md")):
+            missing.append("AGENTS.md")
+    if (skill_name or "").strip() and not _skill_materialized_ready(skill_root, skill_name):
+        missing.append(".skills/" + skill_name)
+    return missing
+
+
+def _requeue_task_token(repo_key: str, task_id: str) -> str:
+    """重排预检取建树凭据（失败返回空，由建树/凭据归因兜底）。"""
+    try:
+        from src.domains.mgmt.public import task_token
+        return task_token({"repo_key": repo_key, "id": task_id}) or ""
+    except Exception as e:  # noqa: BLE001 - 凭据解析失败不阻断预检（建树会显式失败）
+        log.warning(f"no_progress: requeue preflight token resolve failed: {e}")
+        return ""
+
+
+def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str,
+                                 issue_id: str, skill: str = "", skill_id: int = 0,
+                                 skill_files: str = "", cwd: str = "",
+                                 env_extra: str = "") -> dict:
+    """Issue #5161：重排拉起执行实例前重建工作区（cwd/AGENTS.md）并重新物化绑定技能。
+
+    复用既有入口（不另起一套）：
+    - 工作区/AGENTS.md ← `repogit.ensure_issue_worktree`（与 direct/worker 同源建树，
+      检出即包含仓库 AGENTS.md）；
+    - `.skills` ← `event_pipeline._materialize_direct_workdir`（与 direct 端同源物化）。
+
+    语义：
+    - **就绪即跳过**：cwd/.git/.skills 均就绪时不重复建树/物化（防双重覆盖）；
+    - **不破坏活工位**：工作区已存在时只补 `.skills`，不 rebuild worktree（旧执行仍可能
+      在使用该目录，避免重建清空现场）；
+    - **共享基线缺失时延期**：无法在不拉网的前提下重建时返回 deferred，交给执行期
+      （worker/direct）照常建树，预检不阻塞调度；
+    - **失败显式告警**：返回 not_ready + 结构化诊断，不静默降级。
+
+    Returns: {"status": ready|rebuilt|deferred|skipped|not_ready, "cwd", "detail", "missing"}
+    """
+    import json as _json
+
+    out = {"status": "skipped", "cwd": cwd or "", "detail": "", "missing": []}
+    try:
+        from src.domains.runtime.engine import repogit
+        _num = 0
+        try:
+            _num = repogit.issue_num_from(issue_id or "")
+        except Exception:
+            _num = 0
+        try:
+            _is_git = bool(_num and repogit.is_git_agent(agent_type or ""))
+        except Exception:
+            _is_git = False
+        # 只处理 git agent 的 Issue 级任务（其余由执行期负责，避免在调度线程做无关 IO）
+        if not _is_git:
+            out["detail"] = "not a git issue task; execution path prepares workspace"
+            return out
+        env = {}
+        try:
+            env = _json.loads(env_extra or "{}") if isinstance(env_extra, str) else (env_extra or {})
+        except Exception:
+            env = {}
+        _pr = str(env.get("PR_NUMBER") or env.get("pr_number") or "")
+        ws = (cwd or "").strip()
+        if not ws:
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
+                ws = get_agent_workdir(repo_key, agent_type, issue_id or "", _pr)
+            except Exception as _gaw_e:
+                log.warning(f"no_progress: requeue preflight cwd resolve failed: {_gaw_e}")
+                ws = ""
+        out["cwd"] = ws
+        if not ws:
+            out.update(status="not_ready", detail="cwd unresolved")
+            return out
+        try:
+            base = repogit.repo_base_dir(repo_key)
+        except Exception:
+            base = ""
+        skill_root = os.path.join(ws, ".skills")
+        # 就绪即跳过（不重复建树/物化）
+        if not _assert_requeue_workspace_ready(
+                ws, is_git=_is_git, skill_root=skill_root, skill_name=skill,
+                base=base):
+            out["status"] = "ready"
+            out["detail"] = "workspace and skill already ready; skip"
+            return out
+        # 共享基线缺失 → 不在调度线程拉网，延期到执行期 rebuild
+        if not base or not os.path.isdir(base):
+            out["status"] = "deferred"
+            out["detail"] = "repo base absent; defer rebuild to execution path"
+            return out
+        # 1) 工作区/AGENTS.md：缺失才重建，已存在的活工位不重建
+        _rebuilt = False
+        if not (os.path.isdir(ws) and os.path.exists(os.path.join(ws, ".git"))):
+            _token = _requeue_task_token(repo_key, task_id)
+            _wt = repogit.ensure_issue_worktree(
+                repo_key, agent_type, _num, token=_token,
+                work_branch=env.get("GRAPE_WORK_BRANCH", "") or env.get("WORK_BRANCH", ""),
+                task_id=task_id, pr_number=_pr)
+            if not _wt:
+                out.update(status="not_ready", detail="ensure_issue_worktree returned no workspace")
+                return out
+            ws = _wt
+            out["cwd"] = ws
+            skill_root = os.path.join(ws, ".skills")
+            _rebuilt = True
+        else:
+            try:
+                os.makedirs(ws, exist_ok=True)
+            except Exception as _me:
+                out.update(status="not_ready", detail=f"cwd mkdir failed: {_me}")
+                return out
+        # 2) 重新物化绑定技能（复用 direct 端同源物化入口；就绪则跳过）
+        if (skill or "").strip() and not _skill_materialized_ready(skill_root, skill):
+            evt = {"issue_id": issue_id or "", "_skill_id": int(skill_id or 0)}
+            try:
+                _sf = _json.loads(skill_files or "{}")
+                for _sn, _files in (_sf or {}).items():
+                    if isinstance(_files, dict) and "__obs_key__" in _files:
+                        evt["_skill_obs_key"] = _files["__obs_key__"]
+                        break
+            except Exception:
+                pass
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import (
+                    _materialize_direct_workdir)
+                _materialize_direct_workdir(
+                    ws, repo_key, agent_type, skill, evt, issue_id or "", "",
+                    engine_name="")
+            except Exception as _mat_e:
+                out.update(status="not_ready",
+                           detail=f"skill materialize failed: {_mat_e}")
+                return out
+            _rebuilt = True
+        # 3) 就绪断言（目录存在性）
+        missing = _assert_requeue_workspace_ready(
+            ws, is_git=_is_git, skill_root=skill_root, skill_name=skill, base=base)
+        if missing:
+            out.update(status="not_ready", missing=missing,
+                       detail="workspace/skill not ready: " + ", ".join(missing))
+            return out
+        out.update(status="rebuilt" if _rebuilt else "ready",
+                   cwd=ws, detail="workspace/skill rebuilt before requeue claim")
+        return out
+    except Exception as e:  # noqa: BLE001 - 预检失败必须显式告警，不静默
+        out.update(status="not_ready", detail=f"preflight exception: {e}")
+        return out
+
+
+def _record_requeue_preflight(task_id: str, result: dict) -> None:
+    """重排预检结果落审计：失败写显式告警 + 结构化诊断（不静默降级）。"""
+    _status = (result or {}).get("status") or "skipped"
+    if _status not in ("not_ready",):
+        if _status in ("rebuilt", "deferred"):
+            log.info(f"no_progress: requeue preflight task {task_id} status={_status} "
+                     f"cwd={(result or {}).get('cwd') or '-'} "
+                     f"detail={(result or {}).get('detail') or '-'}")
+        return
+    log.warning(f"no_progress: requeue preflight task {task_id} "
+                f"code={REQUEUE_WORKSPACE_NOT_READY_CODE} "
+                f"cwd={(result or {}).get('cwd') or '-'} "
+                f"missing={','.join((result or {}).get('missing') or []) or '-'} "
+                f"detail={(result or {}).get('detail') or '-'}")
+    try:
+        from src.domains.runtime.engine.transient_retry import _append_task_error
+        _append_task_error(task_id, {
+            "error_code": REQUEUE_WORKSPACE_NOT_READY_CODE,
+            "task_id": task_id,
+            "cwd": (result or {}).get("cwd") or "",
+            "missing": (result or {}).get("missing") or [],
+            "detail": ((result or {}).get("detail") or "")[:300],
+            "note": "workspace/skill not ready before requeue claim; explicit warning",
+        })
+    except Exception as e:  # noqa: BLE001 - 审计写入失败不得影响回炉结果
+        log.warning(f"no_progress: record requeue preflight failed task {task_id}: {e}")
+
+
 def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
     """Issue #2793：原子回炉一次假死任务（仅当仍是同一 running 执行）。
 
@@ -3029,14 +3245,17 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
         with db_lock:
             c = db.cursor()
             row = c.execute(
-                "SELECT event_seq, errors, runtime_id, pool_tag, pool_agent_type, agent_type "
+                "SELECT event_seq, errors, runtime_id, pool_tag, pool_agent_type, agent_type, "
+                "repo_key, issue_id, skill, skill_id, skill_files, cwd, env_extra "
                 "FROM agent_tasks WHERE id=? AND status='running' "
                 "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
                 (task_id, started_at, started_at)).fetchone()
             if not row:
                 db.commit()
                 return False
-            _evt_seq, _errors, _rt_id, _pool_tag, _pool_agent_type, _agent_type = row
+            (_evt_seq, _errors, _rt_id, _pool_tag, _pool_agent_type, _agent_type,
+             _repo_key, _issue_id, _skill, _skill_id, _skill_files, _cwd,
+             _env_extra) = row
             errs = parse_task_errors(_errors)
             errs.append(diagnostic)
             _tag = _pool_tag or (_agent_type or "")
@@ -3074,6 +3293,16 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
                 except Exception as _ee:
                     log.warning(f"no_progress: sync event pending failed seq={_evt_seq}: {_ee}")
             db.commit()
+        # Issue #5161：回炉成功后、重排实例被 claim 拉起前，重建任务工作区（cwd/AGENTS.md）
+        # 并重新物化绑定技能；就绪即跳过，失败显式告警（不静默降级）。预检放在 db_lock
+        # 之外执行，避免建树/物化 IO 长时间占用数据库锁。
+        _pf = _requeue_workspace_preflight(
+            task_id=task_id, repo_key=_repo_key or "",
+            agent_type=_agent_type or "", issue_id=_issue_id or "",
+            skill=_skill or "", skill_id=_skill_id or 0,
+            skill_files=_skill_files or "", cwd=_cwd or "",
+            env_extra=_env_extra or "")
+        _record_requeue_preflight(task_id, _pf)
         return True
     except Exception as e:
         log.warning(f"no_progress: requeue task {task_id} failed: {e}")
