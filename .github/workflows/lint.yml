@@ -818,3 +818,14 @@ jobs:
         # 回归不可见。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py
+      - name: Descriptor isolation + health score probe alignment regression (issue #5126)
+        # Issue #5126: the descriptor impl-registration guard, invalid isolation
+        # (siblings keep loading), engines/meta invalid visibility and the
+        # probe-aligned health score matrix previously ran only on dev machines
+        # with no CI entry — a reverted guard or score regression would surface
+        # only as silent online-100 rows again. This step wires both suites
+        # into the gate so the PR's declared test command is reproducible here.
+        run: |
+          python -m pytest -q tests/runtime/test_5126_codearts_acp_probe_registration_guard.py \
+                            tests/api/test_5126_engines_meta_invalid_visibility.py \
+                            tests/engine_contract/test_L0_metadata.py

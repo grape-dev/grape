@@ -13,6 +13,13 @@ from datetime import datetime, timedelta, timezone
 
 _STALE_SECONDS = int(os.environ.get("RUNTIME_STALE_SECONDS", "100"))
 
+# probe_status 判定为「探活硬失败」的唯一口径（Issue #5126）。
+# 与认领侧 service._has_verified_executor / _claim_reject_reason 对齐：
+# worker 实际上报 ``fail``（不是 ``failed``）；``spawn_failed``/``model_unreachable``
+# 同为探活硬失败。``degraded`` 是「可认领但降权」的软失败，不在此列。
+PROBE_FAILURE_STATUSES = frozenset(
+    {"fail", "failed", "spawn_failed", "model_unreachable"})
+
 
 def apply_runtime_state(c, runtime_id: int, status: str, last_seen_at: str) -> None:
     """Issue #1496：agent_runtimes 在线态统一写入口（status 唯一真源）。
@@ -146,6 +153,34 @@ def engine_health_ok(credential_id, status, healthy, installed, last_seen_at,
     if _ts is None:
         return False          # 标 online 但无心跳记录 → 失联（与 derive_runtime_health 一致）
     return _now - _ts <= _stale
+
+
+def is_engine_reachable(credential_id, status, healthy, installed, last_seen_at,
+                        probe_status: str | None = None,
+                        stale_seconds: int | None = None) -> bool:
+    """引擎是否「可达 / 可派发」的统一真源（Issue #5126）。
+
+    在 `engine_health_ok`（同源判定：本机直连看 installed+healthy，远端看
+    status∈{online,active} + healthy==1 + 心跳新鲜）之上叠加**远端 probe 结果闸**：
+    probe_status='failed' 表示最近一次真实 ACP/CLI 探活失败——此时即使 status 仍
+    标 online、心跳也新鲜，引擎同样跑不了活（Issue #5126 现场：descriptor 声明
+    acp_handshake 但 impl 未注册，探活恒失败）。
+
+    probe_status=None 表示调用方未取到该列（旧库/旧快照），按「未知」跳过 probe 闸，
+    保持既有心跳口径不回归；探活硬失败判据统一为 `PROBE_FAILURE_STATUSES`
+    （至少覆盖 worker 实际上报的 `fail` 与旧值 `failed`，与认领侧同一口径）；
+    'degraded' 按引擎自述「可认领但降权」语义放过（探活主链路失败已由 healthy/status 表达）。
+
+    health_scorer._fetch_heartbeat 复用本函数作为健康分的心跳/可达依据，
+    不得再复制一套判定（#1487 的根因就是派发侧与认领侧各拿一把尺子）。
+    """
+    if not engine_health_ok(credential_id, status, healthy, installed,
+                            last_seen_at, stale_seconds=stale_seconds):
+        return False
+    if (credential_id or 0) and probe_status is not None:
+        if (probe_status or "").strip().lower() in PROBE_FAILURE_STATUSES:
+            return False
+    return True
 
 
 def check_skill_consistency(bound_skill: str, actual_skill: str,

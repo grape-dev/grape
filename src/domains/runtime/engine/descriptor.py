@@ -29,6 +29,8 @@ import json
 import os
 import threading
 
+from src.kernel.config import log
+
 _DESCRIPTOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "descriptors")
 
 _PROTOCOLS = ("acp", "ndjson", "uhp", "ghost")
@@ -38,6 +40,19 @@ _USAGE_MODES = ("none", "event_stream", "hermes_cumulative",
                 "aishell_dsh_watermark")  # arch 基线二期解析轨（M1 记录水位），融合保留
 
 _singleton: "EngineDescriptorRegistry | None" = None
+
+
+def _acp_impl_tokens() -> dict:
+    """ACP 探活实现注册表（`probe_dispatch._ACP_IMPLS`），惰性 import。
+
+    Issue #5126：descriptor 加载期要校验 `probe.impl` 确实已注册，但
+    descriptor 是被 probe_dispatch 间接依赖的低层模块，模块级 import 会造成
+    循环依赖——这里按需取。import 失败 ≠ descriptor 内容失败（注册表本身
+    不可加载属于环境级故障），显性抛出而非吞进 invalid；_load 完成后对
+    invalid 做启动汇总告警，保证该信号不止一行 error 可见。
+    """
+    from src.domains.runtime.engine.probe_dispatch import _ACP_IMPLS
+    return _ACP_IMPLS
 
 
 class DescriptorValidationError(ValueError):
@@ -52,6 +67,9 @@ class EngineDescriptorRegistry:
         self._dir = directory
         self._by_canonical: dict[str, dict] = {}
         self._by_alias: dict[str, str] = {}
+        # 逐文件校验失败的记录（canonical/文件名 → 错误消息），供运维侧
+        # 可见性消费；加载不再因单份坏 descriptor 整体中断。
+        self.invalid: dict[str, str] = {}
         self._load()
 
     # ── 加载与校验 ──────────────────────────────────────────────
@@ -63,23 +81,53 @@ class EngineDescriptorRegistry:
             if not fname.endswith(".json"):
                 continue
             path = os.path.join(self._dir, fname)
-            with open(path, encoding="utf-8") as f:
-                d = json.load(f)
-            canonical = d.get("canonical") or fname[:-5]
-            if canonical != fname[:-5]:
-                raise DescriptorValidationError(
-                    f"{path}: descriptor 文件名须等于 canonical（got {canonical!r}）")
-            self._validate(d, path)
+            # Issue #5126 复审 Required：单份 descriptor 校验失败只隔离该
+            # 引擎（log.error + invalid 记录 + 跳过），不得中断整个
+            # _load()——get_registry() 单例构造失败会让 discover_backends/
+            # 探活/mgmt engines meta 全灭，把「单引擎探活失败」放大成
+            # 「全机引擎不可用」，比修复前的症状更糟（现场形态恰好是
+            # 部署树里有坏 descriptor）。
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if not isinstance(d, dict):
+                    # JSON 合法但形状错（顶层数组/标量）——d.get 在下方必抛
+                    # AttributeError，显性归口为校验错误（#5126 QA Required：
+                    # 该形态不得逃出隔离层中断整张表）。
+                    raise DescriptorValidationError(
+                        f"{path}: descriptor 顶层必须是 JSON 对象（got {type(d).__name__}）")
+                canonical = d.get("canonical") or fname[:-5]
+                if canonical != fname[:-5]:
+                    raise DescriptorValidationError(
+                        f"{path}: descriptor 文件名须等于 canonical（got {canonical!r}）")
+                self._validate(d, path, canonical)
+            except (DescriptorValidationError, json.JSONDecodeError,
+                    OSError, KeyError, TypeError, AttributeError, ValueError) as e:
+                log.error(f"descriptor invalid, engine skipped: {path}: {e}")
+                self.invalid[fname[:-5]] = f"{path}: {e}"
+                continue
             self._by_canonical[canonical] = d
             for alias in d.get("aliases", []):
                 self._by_alias[alias] = canonical
+        if self.invalid:
+            # 启动汇总告警（#5126 QA Required）：坏 descriptor 只有一行
+            # error 易被淹没，汇总成一条 WARN 让「哪些引擎因配置坏被隔离」
+            # 在日志里一次可读。worker 侧上报不在本 PR（避免一次性改动面
+            # 过大），见 docs/issue-5126/plan.md 缺口记录。
+            log.warning("descriptor registry: %d engine(s) skipped as invalid: %s"
+                        % (len(self.invalid), self.invalid))
 
     @staticmethod
-    def _validate(d: dict, path: str) -> None:
+    def _validate(d: dict, path: str, canonical: str = "") -> None:
         """schema 校验（L0 段①：纯文件，CI 恒跑）。
 
         显式异常（非 assert）：`python -O` 下 assert 整体失效，且裸
         AssertionError 无文件上下文——校验必须带 descriptor 文件路径可定位。
+
+        Issue #5126：acp_handshake 的 probe.impl 必须真的在分派器
+        `probe_dispatch._ACP_IMPLS` 注册——只校验字段非空会让「descriptor 合法、
+        探活恒失败」的部署缺口落到运行期（现场 18049/18050）。惰性 import
+        避免 descriptor ↔ probe_dispatch 的模块级循环依赖。
         """
         def _err(msg: str) -> None:
             raise DescriptorValidationError(f"{path}: {msg}")
@@ -97,8 +145,15 @@ class EngineDescriptorRegistry:
             _err("probe.command 必备")
         # [B5 两档齐备] 深探实现与浅探参数齐备性：防「深探有配置浅探没有」
         # （或反之）的半接入。
-        if probe.get("mode") == "acp_handshake" and not probe.get("impl"):
-            _err("probe.mode=acp_handshake 须有 probe.impl（分派器实现 token）")
+        if probe.get("mode") == "acp_handshake":
+            impl = probe.get("impl")
+            if not impl:
+                _err("probe.mode=acp_handshake 须有 probe.impl（分派器实现 token）")
+            _registered = _acp_impl_tokens()
+            if impl not in _registered:
+                _err(f"probe.impl={impl!r} 未在 probe_dispatch._ACP_IMPLS 注册"
+                     f"（canonical={canonical or '<unknown>'}；已注册: "
+                     f"{sorted(_registered)}）")
         if probe.get("light_args") is not None:
             if not (isinstance(probe["light_args"], list) and probe["light_args"]):
                 _err("probe.light_args 须为非空列表")

@@ -28,14 +28,22 @@ def test_s1_descriptor_discoverable_and_schema_valid(engine):
 
 
 def test_s1_registry_schema_validation_rejects_bad_file(tmp_path):
-    """schema 校验的负路径：坏 descriptor 必须被拒（不是静默加载）。"""
+    """schema 校验的负路径：坏 descriptor 必须被拒（不是静默加载）。
+
+    #5126 隔离语义：坏文件被隔离进 reg.invalid（不再抛异常中断整张表），
+    校验错误仍须带文件路径；直调 _validate 保留显式异常口径。
+    """
     bad = tmp_path / "bad-engine.json"
     bad.write_text('{"canonical": "bad-engine", "protocol": "bogus"}', encoding="utf-8")
     from src.domains.runtime.engine.descriptor import DescriptorValidationError
-    # [复审 R6] assert → 显式异常（python -O 下 assert 失效）；校验须带文件路径
-    with pytest.raises(DescriptorValidationError) as ei:
-        EngineDescriptorRegistry(str(tmp_path))
-    assert str(bad) in str(ei.value), "校验异常须携带 descriptor 文件路径"
+    reg = EngineDescriptorRegistry(str(tmp_path))
+    assert reg.get("bad-engine") is None, "坏 descriptor 不得进入注册表"
+    assert "bad-engine" in reg.invalid, reg.invalid
+    assert str(bad) in reg.invalid["bad-engine"], "校验错误须携带 descriptor 文件路径"
+    # 直调 _validate 仍是显性异常（校验器契约不变）
+    with pytest.raises(DescriptorValidationError):
+        EngineDescriptorRegistry._validate(
+            {"canonical": "bad-engine", "protocol": "bogus"}, str(bad), "bad-engine")
 
 
 def test_s1_executor_registration_consistent(engine):

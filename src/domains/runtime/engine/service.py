@@ -3379,8 +3379,10 @@ def _has_verified_executor(probe_status: str, worker_version: str,
     #（17641 codearts-cred0 缺 CLI 仍被认领的直接原因）。
     _ps = (probe_status or "").strip().lower()
     _bs = (backend_status or "").strip().lower()
-    if _ps in ("spawn_failed", "fail", "failed", "model_unreachable",
-               "degraded", "unavailable"):
+    # Issue #5126：probe 硬失败判据以 health.PROBE_FAILURE_STATUSES 为唯一真源，
+    # 与派发/健康分侧共用，避免 worker 上报的 ``fail`` 在某一侧漏判。
+    from src.domains.runtime.engine.health import PROBE_FAILURE_STATUSES as _probe_fail
+    if _ps in _probe_fail or _ps in ("degraded", "unavailable"):
         # Issue #4219：本机直连行（credential_id=0）的 `degraded` = 软探活失败未达
         # 连续阈值（ACP 握手/模型超时/预算超时），语义是「可认领但降权」，与远端
         # worker 上报的 failed 分开——单次瞬时抖动不得封锁认领一整轮（现场实证：
