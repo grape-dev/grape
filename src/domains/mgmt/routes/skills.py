@@ -256,7 +256,7 @@ def _skill_display_name_conflict(scope: str, owner_id: str, name: str,
 
 def _validate_skill_display_name(raw, *, scope: str, owner_id: str,
                                  exclude_id: int | None = None) -> str:
-    """校验显示名称：必填、≤20 Unicode 码点、同 scope 去重。
+    """校验显示名称：必填、≤60 Unicode 码点、同 scope 去重。
 
     错误语义：空值/仅空格/超长 → 400；同 scope 重名 → 409「名称已存在」。
     """
@@ -273,7 +273,7 @@ def _validate_skill_display_name(raw, *, scope: str, owner_id: str,
 
 def _converted_display_name(scope: str, owner_id: str, source_display,
                             source_name) -> str:
-    """转换/复制新行的有效展示名：≤20 且同 scope 不重名。
+    """转换/复制新行的有效展示名：≤60 且同 scope 不重名。
 
     源自定义名称优先；缺省或超长时回退源名称并截断到上限，避免存量超长源名称
     作为 display_name 写入新行绕过 60 字约束；目标 scope 重名时追加 `~N` 后缀。
