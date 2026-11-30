@@ -248,3 +248,79 @@ def test_endpoint_missing_pr_returns_prompt(monkeypatch):
     from src.domains.runtime import public as runtime_public
     payload = runtime_public.event_payload(result.get("seq"))
     assert payload.get("source_pr_number_missing") is True
+
+def test_patrol_marker_with_source_seq_not_compensated():
+    """QA 二轮 Standards#1：patrol/watchdog 标记 + source_seq 不得进入 manual 分支。"""
+    from src.domains.runtime.routes.webhook import _a2a_compensation_intent
+    source = _seed_source({"issue_number": ISSUE, "pr_number": "2659"})
+    payload = {"compensated_by": "patrol:auto", "source_event_seq": source}
+    seq, marker = _a2a_compensation_intent(payload, source)
+    assert seq == 0 and marker == ""
+    info = _a2a_manual_compensation(
+        payload=payload, issue_number=ISSUE, pr_number="",
+        source_seq=source, repo_key=REPO, account="patrol")
+    assert info == {}
+    assert "source_seq" not in payload
+
+
+def test_source_event_issue_mismatch_raises():
+    """QA 二轮 Spec#1：同仓跨 Issue 补发必须 400，禁止继承错误 pr_number。"""
+    source = _seed_source({"issue_number": "9999", "pr_number": "8888"},
+                          issue_id="#9999")
+    with pytest.raises(HTTPException) as ei:
+        _a2a_manual_compensation(
+            payload={"compensated_by": "manual:tester"},
+            issue_number=ISSUE, pr_number="", source_seq=source,
+            repo_key=REPO, account="tester")
+    assert ei.value.detail["reason_code"] == "source_event_issue_mismatch"
+    assert ei.value.detail["source_issue"] == "9999"
+    assert ei.value.detail["requested_issue"] == ISSUE
+
+
+def test_issue_number_inherited_when_missing():
+    """QA 二轮 Spec#3：manual 补发缺 issue_number 时由源事件继承。"""
+    source = _seed_source({"issue_number": ISSUE, "pr_number": "2659"})
+    payload = {"compensated_by": "manual:tester"}
+    info = _a2a_manual_compensation(
+        payload=payload, issue_number="", pr_number="",
+        source_seq=source, repo_key=REPO, account="tester")
+    assert info["issue_number"] == ISSUE
+    assert payload["issue_number"] == ISSUE
+    assert info["pr_number"] == "2659"
+
+
+def test_queue_payload_carries_compensation_fields():
+    """QA 二轮 Spec#2：排队事件 payload 必须透传补发结构化字段。"""
+    from src.domains.runtime.routes.webhook import _enqueue_a2a_queued
+    source = _seed_source({"issue_number": ISSUE, "pr_number": ""})
+    comp = {"compensated_by": "manual:tester", "source_event_seq": source,
+            "source_pr_number_missing": True}
+    qseq = _enqueue_a2a_queued(
+        REPO, ISSUE, "qa", repository="owner/repo5168", account="tester",
+        pr_number="", context="redo", carried_context=None, target_scene_id="",
+        engine_config=None, ref_seq=source, idem_key="", fingerprint="fp5168",
+        context_key="ctx5168", existing_seq=source, reason="downstream_running",
+        runtime_id=0, backend="", skill_name="", skill_id=0, skill_path="",
+        evt={"type": "a2a_event"}, summary="queued",
+        blocking_seqs=[source], compensation_info=comp)
+    assert qseq > 0
+    from src.domains.runtime import public as runtime_public
+    payload = runtime_public.event_payload(qseq)
+    assert payload["compensated_by"] == "manual:tester"
+    assert payload["source_event_seq"] == source
+    assert payload.get("source_pr_number_missing") is True
+
+
+def test_attach_notice_on_json_response():
+    """QA 二轮 Spec#2：终态/队列 JSONResponse 同样承载补发标记与缺 PR 提示。"""
+    from fastapi.responses import JSONResponse
+    info = {"compensated_by": "manual:tester", "source_event_seq": 42,
+            "source_pr_number_missing": True}
+    resp = _a2a_attach_compensation_notice(
+        JSONResponse(status_code=200, content={"status": "ok"}), info)
+    import json as _json
+    content = _json.loads(resp.body)
+    assert content["compensated_by"] == "manual:tester"
+    assert content["source_event_seq"] == 42
+    assert content["source_pr_number_missing"] is True
+    assert "pr_number" in content["source_pr_number_prompt"]

@@ -1806,7 +1806,8 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
                         context_key: str, existing_seq: int, reason: str,
                         runtime_id, backend: str, skill_name: str, skill_id,
                         skill_path: str, evt: dict, summary: str,
-                        blocking_seqs=None, qa_verdict_markers=None) -> int:
+                        blocking_seqs=None, qa_verdict_markers=None,
+                        compensation_info: dict | None = None) -> int:
     """Issue #1948 / #1973：A2A 排队事件统一落库，供「下游 running」与「活跃去重」两个入队分支复用。
 
     返回排队事件 seq：>0 = 新建；<0 = 幂等命中（绝对值即已有排队 seq）；0 = 落库失败。
@@ -1874,6 +1875,14 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
     # payload 透传，否则补派事件缺 _qa_verdict_seq，同轮重复触发仍会再派发。
     if qa_verdict_markers:
         _payload.update({k: v for k, v in qa_verdict_markers.items() if v})
+    # Issue #5168：补发事件被排队时，结构化标记/源 seq/缺 PR 标识必须随队列
+    # payload 落库，否则 drain 补派后会丢失补发语义（QA 二轮 Spec#2）。
+    if compensation_info:
+        _payload["compensated_by"] = compensation_info.get("compensated_by") or ""
+        _payload["source_event_seq"] = int(
+            compensation_info.get("source_event_seq") or 0)
+        if compensation_info.get("source_pr_number_missing"):
+            _payload["source_pr_number_missing"] = True
     return append_queued_a2a_event(
         repo_key, issue_id=f"#{issue_number}", agent_type=agent_name,
         title=_title, summary=summary, payload=_payload,
@@ -3655,33 +3664,43 @@ def _a2a_pr_number(payload: dict) -> str:
     return "" if value in (None, "") else str(value)
 
 
+def _a2a_compensation_intent(payload: dict, source_seq) -> tuple[int, str]:
+    """Issue #5168：判定是否为手工补发请求，返回 (源事件 seq, compensated_by 文本)。
+
+    触发口径**只认** ``compensated_by`` 类型为 ``manual``。patrol/watchdog 等其它
+    补发者即使携带 ``source_event_seq`` 也不进入继承分支——否则其常规重派会被强制
+    重解析源事件并被改写成 manual 语义（QA 二轮 Standards#1）。
+    """
+    cb_text = str((payload or {}).get("compensated_by") or "").strip()
+    if cb_text.split(":", 1)[0].strip().lower() != "manual":
+        return 0, ""
+    try:
+        seq = int(source_seq or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    if seq <= 0:
+        try:
+            seq = int((payload or {}).get("source_event_seq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+    return seq, cb_text
+
+
 def _a2a_manual_compensation(*, payload: dict, issue_number, pr_number,
                              source_seq: int, repo_key: str, account: str) -> dict:
     """Issue #5168：手工补发（compensated_by=manual）从源事件继承上下文。
 
-    触发条件（两者其一，避免改写常规派发语义）：
-    - payload.compensated_by 的标记类型为 ``manual``；
-    - 请求显式携带 ``source_event_seq`` 且同时带 ``compensated_by`` 标记。
+    触发条件（唯一）：payload.compensated_by 的标记类型为 ``manual``。
 
     行为：
-    - 以源事件 seq 解析被补发事件；不存在/不可读/跨仓 → 400/503 显式报错，不降级；
+    - 以源事件 seq 解析被补发事件；不存在/不可读/跨仓/跨 Issue → 400/503 显式报错，不降级；
     - 请求显式非空 ``pr_number``/``issue_number`` 优先，仅空缺继承源事件；
     - payload.source_seq / ref_seq 指向被补发源事件 seq（非 0），支持一跳追溯；
     - 写入结构化 ``compensated_by``（含补发者），保留原 context 文本；
     - 源事件缺 pr_number → payload.source_pr_number_missing=true 并由调用方提示。
     """
-    cb_text = str((payload or {}).get("compensated_by") or "").strip()
-    try:
-        explicit_seq = int(source_seq or 0)
-    except (TypeError, ValueError):
-        explicit_seq = 0
-    if explicit_seq <= 0:
-        try:
-            explicit_seq = int((payload or {}).get("source_event_seq") or 0)
-        except (TypeError, ValueError):
-            explicit_seq = 0
-    cb_kind = cb_text.split(":", 1)[0].strip().lower()
-    if not (cb_kind == "manual" or (explicit_seq > 0 and cb_text)):
+    explicit_seq, cb_text = _a2a_compensation_intent(payload, source_seq)
+    if not cb_text:
         return {}
     if explicit_seq <= 0:
         raise _a2a_http_error(
@@ -3717,13 +3736,25 @@ def _a2a_manual_compensation(*, payload: dict, issue_number, pr_number,
             message=f"source event seq={explicit_seq} has no readable payload",
             source_seq=explicit_seq)
 
-    new_issue = str(issue_number or "").strip()
-    if not new_issue:
-        src_issue = str(src_payload.get("issue_number")
-                        or src_row.get("issue_id") or "").lstrip("#").strip()
-        if src_issue:
-            new_issue = src_issue
-            payload["issue_number"] = src_issue
+    # Issue #5168（QA 二轮 Spec#1）：源事件必须与请求 Issue 一致——同仓跨 Issue
+    # 继承会把别的 Issue 的 pr_number 写进本 Issue 的补发事件，下游按 payload
+    # 定位到错误 PR。缺省（空白）时才允许从源事件继承（Spec#3）。
+    from src.kernel.issue_ident import normalize_issue_ident as _norm_comp_ident
+    src_issue = _norm_comp_ident(src_payload.get("issue_number")
+                                 or src_row.get("issue_id") or "")
+    req_issue = _norm_comp_ident(issue_number)
+    if req_issue and src_issue and req_issue != src_issue:
+        raise _a2a_http_error(
+            400, reason_code="source_event_issue_mismatch", retryable=False,
+            message=f"source event seq={explicit_seq} belongs to issue #{src_issue}, "
+                    f"not #{req_issue}; refuse to inherit cross-issue PR context",
+            source_seq=explicit_seq,
+            detail={"source_issue": src_issue, "requested_issue": req_issue})
+
+    new_issue = req_issue
+    if not new_issue and src_issue:
+        new_issue = src_issue
+        payload["issue_number"] = src_issue
 
     src_pr = str(src_payload.get("pr_number") or "").strip()
     new_pr = str(pr_number or "").strip()
@@ -3754,15 +3785,41 @@ def _a2a_attach_compensation_notice(result, info: dict | None):
     """Issue #5168：补发结果在派发响应中显式回显补发标记与缺 PR 提示。"""
     if not info:
         return result
+    _marker = info.get("compensated_by") or ""
+    _seq = int(info.get("source_event_seq") or 0)
+    _missing = bool(info.get("source_pr_number_missing"))
+    _prompt = ("源事件未携带 pr_number，补发事件未回填 PR 号；请人工确认目标 PR 后再下游处理")
     if isinstance(result, dict):
-        result.setdefault("compensated_by", info.get("compensated_by") or "")
-        result.setdefault("source_event_seq",
-                          int(info.get("source_event_seq") or 0))
-        if info.get("source_pr_number_missing"):
+        result.setdefault("compensated_by", _marker)
+        result.setdefault("source_event_seq", _seq)
+        if _missing:
             result.setdefault("source_pr_number_missing", True)
-            result.setdefault(
-                "source_pr_number_prompt",
-                "源事件未携带 pr_number，补发事件未回填 PR 号；请人工确认目标 PR 后再下游处理")
+            result.setdefault("source_pr_number_prompt", _prompt)
+        return result
+    if isinstance(result, JSONResponse):
+        try:
+            _raw = result.body
+            if isinstance(_raw, (bytes, bytearray, memoryview)):
+                _raw = bytes(_raw).decode("utf-8")
+            content = json.loads(_raw)
+        except Exception as _e:  # noqa: BLE001 - 打标失败不影响已生成响应
+            log.debug(f"A2A #5168: cannot attach compensation notice: {_e}")
+            return result
+        if not isinstance(content, dict):
+            return result
+        content.setdefault("compensated_by", _marker)
+        content.setdefault("source_event_seq", _seq)
+        if _missing:
+            content.setdefault("source_pr_number_missing", True)
+            content.setdefault("source_pr_number_prompt", _prompt)
+        _kept = {}
+        for _hk, _hv in result.raw_headers:
+            _hk = _hk.decode("latin-1", "replace")
+            if _hk.lower() in _ENTITY_HEADERS:
+                continue
+            _kept.setdefault(_hk, _hv.decode("latin-1", "replace"))
+        return JSONResponse(status_code=result.status_code, content=content,
+                            headers=_kept)
     return result
 
 
@@ -3786,13 +3843,18 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     except (TypeError, ValueError):
         _source_seq = 0
 
+    # Issue #5168（QA 二轮 Spec#3）：手工补发允许请求缺 issue_number，由源事件继承；
+    # 其它派发仍强制必填。这里只做**意图判定**，源事件解析在鉴权之后。
+    _, _comp_cb_text = _a2a_compensation_intent(payload, _source_seq)
+    _is_manual_comp = bool(_comp_cb_text)
+
     if not agent_name:
         raise _a2a_http_error(400, reason_code="missing_agent", retryable=True,
                                  message="missing agent field")
     if not payload.get("repository"):
         raise _a2a_http_error(400, reason_code="missing_repository", retryable=True,
                                  message="missing repository in payload")
-    if not payload.get("issue_number"):
+    if not payload.get("issue_number") and not _is_manual_comp:
         raise _a2a_http_error(400, reason_code="missing_issue", retryable=True,
                                  message="missing issue_number in payload: 所有 A2A 事件必须关联一个 Issue")
 
@@ -3813,7 +3875,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # 2. issue_number 形态校验（Issue #3055）：判据唯一来源 = kernel.issue_ident；
     #    纯数字（GitCode/GitHub）与平台字符串 ident（gitee IK*）同为合法形态，
     #    "纯数字"文案退役（原 isdigit 把自家 DB 的合法 ident 拦成 400）。
-    if not _is_valid_issue_number(issue_number_early):
+    if issue_number_early and not _is_valid_issue_number(issue_number_early):
         raise _a2a_http_error(
             400, reason_code="invalid_issue", retryable=True,
             message=(f"invalid issue_number '{issue_number_early[:50]}': expected a plain "
@@ -3843,6 +3905,25 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     log.info(f"A2A: agent={agent_name}, repo={repository}, repo_key={repo_key}, "
              f"resolution_source={_a2a_resolution_source or 'none'}")
 
+    # ── 鉴权前置（Issue #5168 QA 二轮 Standards#2）──
+    # 源事件补发解析会按任意 seq 读取事件，必须先完成 JWT/托管仓库校验或
+    # `_authorize_a2a` 仓库级鉴权，避免未授权调用方探测其它事件。
+    _a2a_session_info = None
+    if user and is_jwt_or_api_key(user):
+        from src.domains.mgmt.public import get_managed_repos
+        managed = {r.get("repo_key") for r in get_managed_repos(user.get("id") or 0)}
+        if repo_key not in managed:
+            # Issue #3427：a2a 403 与 token 类错误解耦——此处失败与凭据无关，
+            # 是 user_repos 未关联（未同步/未加入该仓库），文案指向关联动作。
+            raise _a2a_http_error(
+                403, reason_code="repo_not_bound", error_code="REPO_NOT_BOUND_TO_USER",
+                retryable=False,
+                message=("当前用户未关联该仓库（user_repos 无关联记录，与凭据无关）："
+                         "请先在仓库列表同步/加入该仓库，或由托管人在仓库成员中添加后再发起 A2A"))
+    else:
+        # 会话 token（repo 作用域）或 仓库 bot token（兼容存量 worker）
+        _a2a_session_info = _authorize_a2a(request, repo_key)
+
     # ── Issue #5168：手工补发（compensated_by=manual）上下文继承 ──
     # 仅补发分支解析源事件并回填；常规派发（无 manual 标记/source_event_seq）行为不变。
     _compensation_info = _a2a_manual_compensation(
@@ -3856,6 +3937,19 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         log.info(f"A2A #5168: manual compensation source_seq={_source_seq} "
                  f"issue=#{issue_number} pr={pr_number or '<missing>'} "
                  f"marker={_compensation_info.get('compensated_by')}")
+
+    # Issue #5168（QA 二轮 Spec#3）：补发允许缺省 issue_number 并由源事件继承；
+    # 继承后仍为空（源事件也无归属）→ 与常规派发一致 fail-closed。
+    issue_number_early = str(issue_number or "")
+    if not issue_number_early:
+        raise _a2a_http_error(400, reason_code="missing_issue", retryable=True,
+                              message="missing issue_number in payload: 所有 A2A 事件必须关联一个 Issue")
+    if not _is_valid_issue_number(issue_number_early):
+        raise _a2a_http_error(
+            400, reason_code="invalid_issue", retryable=True,
+            message=(f"invalid issue_number '{issue_number_early[:50]}': expected a plain "
+                     f"number (e.g. '1') or a platform issue ident (alnum, no '#', "
+                     f"no spaces, <= 32 chars)"))
 
     # ── Issue #755 方案A入口：跨仓单号回填 ──
     # 源仓单号在目标仓 issue 表不存在时，按 carried_context.target_issue_number /
@@ -4055,21 +4149,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 "A2A: cross-pipeline handoff without target_node, using default "
                 f"vod (repo={repo_key} issue=#{issue_number})")
 
-        _a2a_session_info = None
-        if user and is_jwt_or_api_key(user):
-            from src.domains.mgmt.public import get_managed_repos
-            managed = {r.get("repo_key") for r in get_managed_repos(user.get("id") or 0)}
-            if repo_key not in managed:
-                # Issue #3427：a2a 403 与 token 类错误解耦——此处失败与凭据无关，
-                # 是 user_repos 未关联（未同步/未加入该仓库），文案指向关联动作。
-                raise _a2a_http_error(
-                    403, reason_code="repo_not_bound", error_code="REPO_NOT_BOUND_TO_USER",
-                    retryable=False,
-                    message=("当前用户未关联该仓库（user_repos 无关联记录，与凭据无关）："
-                             "请先在仓库列表同步/加入该仓库，或由托管人在仓库成员中添加后再发起 A2A"))
-        else:
-            # 会话 token（repo 作用域）或 仓库 bot token（兼容存量 worker）
-            _a2a_session_info = _authorize_a2a(request, repo_key)
+        # 鉴权已在 Issue #5168 补发解析之前完成（见函数开头），此处复用同一结果。
 
         # Issue #3201：接管 active 期间同一 Issue 的 A2A 派发统一拒绝（整 issue 冻结，
         # 不提供 force 旁路）。守门下沉在建 task 出口，这里只负责给出清晰的 409 文案。
@@ -5104,11 +5184,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
                 except Exception as _tse:
                     log.warning(f"A2A #2816: storm detection failed: {_tse}")
-                return _a2a_stamp_degraded(JSONResponse(
+                return _a2a_stamp_degraded(_a2a_attach_compensation_notice(JSONResponse(
                     status_code=200,
                     content={**_terminal_content,
                              "handoff_result": HANDOFF_RESULT_REJECTED,
-                             "source_seq": int(_source_seq or 0)}), _a2a_degraded)
+                             "source_seq": int(_source_seq or 0)}), _compensation_info),
+                    _a2a_degraded)
             # Issue #5034：最新 QA verdict 已通过且 head 未变 / 同轮 verdict 已派发
             # → 阻断本次 coding 派发，event_skipped 留痕（禁止静默丢弃）。
             if agent_name == "coding" and _qa_dispatch_gate.get("action") in ("block", "dedupe"):
@@ -5220,7 +5301,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         skill_path=skill_path, evt=evt,
                         summary=f"A2A: → {agent_name} (queued: downstream_running)",
                         blocking_seqs=_dq_blocking,
-                        qa_verdict_markers=_qa_gate_markers)
+                        qa_verdict_markers=_qa_gate_markers,
+                        compensation_info=_compensation_info)
                     if _dq_qseq < 0:
                         _reused_seq = -_dq_qseq
                         # 幂等复用行不得把自身计入阻塞（目标活跃事件查询会看到它）。
@@ -5228,14 +5310,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         # 排队成功即把 Issue 归属推进到目标 agent（补派后不残留阻塞下游）。
                         _advance_a2a_issue_stage(repo_key, issue_number, agent_name,
                                                  context=(context or "") if 'context' in dir() else "")
-                        return _a2a_stamp_degraded(_queued_a2a_response(
-                            agent_name, issue_number,
-                            reason="downstream_running", scene_id=_guard_scene,
-                            existing_seq=_down["seq"], blocking_seqs=_reuse_blocking,
-                            queue_seq=_reused_seq, downstream_event=_down,
-                            idempotent=True, source_seq=_source_seq,
-                            message="same context already queued; existing queued event returned"),
-                            _a2a_degraded)
+                        return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                            _queued_a2a_response(
+                                agent_name, issue_number,
+                                reason="downstream_running", scene_id=_guard_scene,
+                                existing_seq=_down["seq"], blocking_seqs=_reuse_blocking,
+                                queue_seq=_reused_seq, downstream_event=_down,
+                                idempotent=True, source_seq=_source_seq,
+                                message="same context already queued; existing queued event returned"),
+                            _compensation_info), _a2a_degraded)
                     if not _dq_qseq:
                         log.error(f"A2A: downstream queue event store failed agent={agent_name} issue=#{issue_number}")
                         return _a2a_stamp_degraded(_a2a_event_store_failed_response(
@@ -5253,18 +5336,22 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                              f"(issue=#{issue_number} agent={agent_name} "
                              f"queue_seq={_dq_qseq} downstream_seq={_down['seq']} "
                              f"blocking={_dq_blocking})")
-                    return _a2a_stamp_degraded(_queued_a2a_response(
-                        agent_name, issue_number,
-                        reason="downstream_running", scene_id=_guard_scene,
-                        existing_seq=_down["seq"], blocking_seqs=_dq_blocking,
-                        queue_seq=_dq_qseq, downstream_event=_down,
-                        source_seq=_source_seq,
-                        message="a downstream event is still running; this handoff is "
-                                "queued and will be dispatched automatically after that "
-                                "event reaches a terminal state"), _a2a_degraded)
-                return _a2a_stamp_degraded(_a2a_guard_skip_response(
-                    repo_key, issue_number, agent_name, _guard_scene,
-                    "downstream_running", _down), _a2a_degraded)
+                    return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                        _queued_a2a_response(
+                            agent_name, issue_number,
+                            reason="downstream_running", scene_id=_guard_scene,
+                            existing_seq=_down["seq"], blocking_seqs=_dq_blocking,
+                            queue_seq=_dq_qseq, downstream_event=_down,
+                            source_seq=_source_seq,
+                            message="a downstream event is still running; this handoff is "
+                                    "queued and will be dispatched automatically after that "
+                                    "event reaches a terminal state"),
+                        _compensation_info), _a2a_degraded)
+                return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                    _a2a_guard_skip_response(
+                        repo_key, issue_number, agent_name, _guard_scene,
+                        "downstream_running", _down), _compensation_info),
+                    _a2a_degraded)
             # Issue #1962：手动补发（a2a-redo）显式排除源事件自身，避免同 Issue
             # 同 agent 的 completed 源事件在 120s 窗内把补发再次拦成 duplicate_key。
             # 仅作用于时间窗/活跃去重，find_running_downstream 下游保护不受影响。
@@ -5276,9 +5363,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 repo_key, issue_number, agent_name, _guard_scene,
                 exclude_seq=_exclude_seq)
             if _dup:
-                return _a2a_stamp_degraded(_a2a_guard_skip_response(
-                    repo_key, issue_number, agent_name, _guard_scene,
-                    "duplicate_key", _dup), _a2a_degraded)
+                return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                    _a2a_guard_skip_response(
+                        repo_key, issue_number, agent_name, _guard_scene,
+                        "duplicate_key", _dup), _compensation_info), _a2a_degraded)
             # Issue #1770（审查 P3）：同 issue+scene+agent 短窗活跃事件即使 context
             # 不同也拦截，避免 coding 已 running 时再次派发空跑（force 仍可越过；
             # queue=true 走 #1667 排队语义，不在此拦截）。
@@ -5287,9 +5375,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     repo_key, issue_number, agent_name, _guard_scene,
                     _a2a_ctx_key, exclude_seq=_exclude_seq)
                 if _active:
-                    return _a2a_stamp_degraded(_a2a_guard_skip_response(
-                        repo_key, issue_number, agent_name, _guard_scene,
-                        "active_dispatch", _active), _a2a_degraded)
+                    return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                        _a2a_guard_skip_response(
+                            repo_key, issue_number, agent_name, _guard_scene,
+                            "active_dispatch", _active), _compensation_info),
+                        _a2a_degraded)
 
         if issue_number and not _event_scene:
             _event_scene = _a2a_issue_scene or ""
@@ -5365,16 +5455,18 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     skill_path=skill_path, evt=evt,
                     summary=f"A2A: → {agent_name} (queued)",
                     blocking_seqs=[_existing_seq],
-                    qa_verdict_markers=_qa_gate_markers)
+                    qa_verdict_markers=_qa_gate_markers,
+                    compensation_info=_compensation_info)
                 if _qseq < 0:
                     _reused_seq = -_qseq
                     log.info(f"A2A: queue idempotent hit — reuse queued seq={_reused_seq}")
-                    return _a2a_stamp_degraded(_queued_a2a_response(
-                        agent_name, issue_number, reason="active_a2a_event",
-                        existing_seq=_existing_seq, queue_seq=_reused_seq,
-                        idempotent=True, source_seq=_source_seq,
-                        message="same context already queued; existing queued event returned"),
-                        _a2a_degraded)
+                    return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                        _queued_a2a_response(
+                            agent_name, issue_number, reason="active_a2a_event",
+                            existing_seq=_existing_seq, queue_seq=_reused_seq,
+                            idempotent=True, source_seq=_source_seq,
+                            message="same context already queued; existing queued event returned"),
+                        _compensation_info), _a2a_degraded)
                 if not _qseq:
                     log.error(f"A2A: queue event store failed for agent={agent_name}, issue=#{issue_number}")
                     return _a2a_stamp_degraded(_a2a_event_store_failed_response(
@@ -5390,20 +5482,23 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     log.warning(f"A2A: queue reconcile after enqueue failed: {_re}")
                 log.info(f"A2A: queued (issue=#{issue_number} agent={agent_name} "
                          f"queue_seq={_qseq} existing_seq={_existing_seq})")
-                return _a2a_stamp_degraded(_queued_a2a_response(
-                    agent_name, issue_number, reason="active_a2a_event",
-                    existing_seq=_existing_seq, queue_seq=_qseq,
-                    source_seq=_source_seq,
-                    message="same issue+agent already has an active a2a event (existing_seq); "
-                            "this handoff is queued and will be dispatched automatically "
-                            "after that event reaches a terminal state"), _a2a_degraded)
+                return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                    _queued_a2a_response(
+                        agent_name, issue_number, reason="active_a2a_event",
+                        existing_seq=_existing_seq, queue_seq=_qseq,
+                        source_seq=_source_seq,
+                        message="same issue+agent already has an active a2a event (existing_seq); "
+                                "this handoff is queued and will be dispatched automatically "
+                                "after that event reaches a terminal state"),
+                    _compensation_info), _a2a_degraded)
             elif _existing_seq:
                 log.info(f"A2A: duplicate skip — issue=#{issue_number} agent={agent_name} already has running event seq={_existing_seq}")
                 # Issue #729：拦截响应携带原任务产物引用（task_ref/result_ref），
                 # 下游凭引用可续接原任务产物，无需重新定位
-                return _a2a_stamp_degraded(_duplicate_a2a_skip_response(
-                    agent_name, repo_key, _existing_seq, source_seq=_source_seq),
-                    _a2a_degraded)
+                return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                    _duplicate_a2a_skip_response(
+                        agent_name, repo_key, _existing_seq, source_seq=_source_seq),
+                    _compensation_info), _a2a_degraded)
 
         # 多任务模式：VOD A2A 交办时携带 is_subtask_mode → 持久化
         _is_subtask_mode = payload.get("is_subtask_mode", False)
@@ -5507,15 +5602,18 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         skill_path=skill_path, evt=evt,
                         summary=f"A2A: → {agent_name} (queued: cross_channel_active)",
                         blocking_seqs=[_holder_seq],
-                        qa_verdict_markers=_qa_gate_markers)
+                        qa_verdict_markers=_qa_gate_markers,
+                        compensation_info=_compensation_info)
                     if _qseq < 0:
-                        return _a2a_stamp_degraded(_queued_a2a_response(
-                            agent_name, issue_number, reason="cross_channel_active",
-                            scene_id=_event_scene, existing_seq=_holder_seq,
-                            queue_seq=-_qseq, idempotent=True,
-                            source_seq=_source_seq,
-                            message="same context already queued; existing queued "
-                                    "event returned"), _a2a_degraded)
+                        return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                            _queued_a2a_response(
+                                agent_name, issue_number, reason="cross_channel_active",
+                                scene_id=_event_scene, existing_seq=_holder_seq,
+                                queue_seq=-_qseq, idempotent=True,
+                                source_seq=_source_seq,
+                                message="same context already queued; existing queued "
+                                        "event returned"),
+                            _compensation_info), _a2a_degraded)
                     if not _qseq:
                         return _a2a_stamp_degraded(_a2a_event_store_failed_response(
                             _source_seq, agent=agent_name,
@@ -5524,20 +5622,23 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     log.info(f"A2A: queued behind cross_channel_active "
                              f"(issue=#{issue_number} agent={agent_name} "
                              f"queue_seq={_qseq} holder_seq={_holder_seq})")
-                    return _a2a_stamp_degraded(_queued_a2a_response(
-                        agent_name, issue_number, reason="cross_channel_active",
-                        scene_id=_event_scene, existing_seq=_holder_seq,
-                        blocking_seqs=[_holder_seq], queue_seq=_qseq,
-                        source_seq=_source_seq,
-                        message="same issue+agent stage is running from another trigger "
-                                "channel; this handoff is queued and will be dispatched "
-                                "automatically after that event reaches a terminal state"),
-                        _a2a_degraded)
+                    return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                        _queued_a2a_response(
+                            agent_name, issue_number, reason="cross_channel_active",
+                            scene_id=_event_scene, existing_seq=_holder_seq,
+                            blocking_seqs=[_holder_seq], queue_seq=_qseq,
+                            source_seq=_source_seq,
+                            message="same issue+agent stage is running from another trigger "
+                                    "channel; this handoff is queued and will be dispatched "
+                                    "automatically after that event reaches a terminal state"),
+                        _compensation_info), _a2a_degraded)
             if _guard_kind in ("duplicate_key", "active_dispatch",
                                "duplicate_fingerprint", "cross_channel_active"):
-                return _a2a_stamp_degraded(_a2a_guard_skip_response(
-                    repo_key, issue_number, agent_name, _event_scene,
-                    _guard_kind, _guard_result), _a2a_degraded)
+                return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                    _a2a_guard_skip_response(
+                        repo_key, issue_number, agent_name, _event_scene,
+                        _guard_kind, _guard_result), _compensation_info),
+                    _a2a_degraded)
             seq = _guard_result
         else:
             _force_guard_claimed = False

@@ -38,3 +38,15 @@
    `_a2a_manual_compensation`：解析源事件、继承/回填、落结构化标记与缺 PR 标识。
 3. `_a2a_attach_compensation_notice` 将补发标记与缺 PR 提示回显到派发响应。
 4. 新增 `tests/runtime/test_issue_5168_a2a_compensation.py`。
+## Review Round 2 补强（QA 二轴复审）
+
+- **触发口径收敛**：仅 `compensated_by` 类型为 `manual` 时进入补发继承分支；
+  patrol/watchdog 等标记即使携带 `source_event_seq` 也不得被改写成 manual 语义。
+- **鉴权顺序**：源事件解析/校验前必须完成 JWT/托管仓库校验或仓库级 `_authorize_a2a`，
+  避免未授权调用方按任意 seq 探测事件。
+- **源事件 Issue 一致性**：源事件 `issue_id` 与请求 `issue_number` 不一致时返回 400
+  `source_event_issue_mismatch`，禁止同仓跨 Issue 继承错误 `pr_number`。
+- **issue_number 继承可达**：manual 补发允许请求缺 `issue_number`，由源事件继承；
+  继承后仍为空则与常规派发一致 400 `missing_issue`。
+- **队列/终态短路透传**：排队事件 payload 承载 `compensated_by`/`source_event_seq`/
+  `source_pr_number_missing`；排队与终态短路响应同样挂补发标记与缺 PR 提示。
