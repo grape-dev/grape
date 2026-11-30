@@ -302,6 +302,10 @@ def _start_obs_alert_task():
                     _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
                     if _n2:
                         log.info(f"Observability alert events cleaned: {_n2} rows")
+                    # 收口"不可能仍在触发"的 firing 事件（孤儿设备 / 长时间没再评估）
+                    _sw = await asyncio.to_thread(_obs_alerts.resolve_stale_events)
+                    if _sw.get("total"):
+                        log.info(f"Observability alerts stale sweep: {_sw}")
                     _obs_loops.beat("obs_alert_retention")
                 if _loop.time() >= _slo_next:
                     _slo_next = _loop.time() + _obs_slo.eval_interval_sec()
@@ -720,8 +724,10 @@ app.include_router(admin_router)
 
 # Issue-45 M3：Git 仓库统一接口（provider 白名单资源端点；prefix=/api/git-repo，与 grape 托管 repos.py 区分）
 from src.api.git_repo_api import router as git_repo_router
+from src.api.git_proxy import router as git_proxy_router
 
 app.include_router(git_repo_router)
+app.include_router(git_proxy_router)
 
 app.include_router(dashboard.router)
 

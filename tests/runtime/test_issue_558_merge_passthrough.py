@@ -16,12 +16,22 @@ from fastapi.testclient import TestClient
 
 from src.api.main import app
 from src.api.deps import get_current_user_or_api_key
+from src.api.git_repo_api import _deny_takeover_mutations
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError
 
 UID = 98755
 OWNER = "o"
 REPO = "hello"
 BOT = "bot_tok_558"
+_READY = {
+    "mergeable": True,
+    "can_merge_check": True,
+    "mergeable_state": {
+        "approval_reviewers_required_passed": True,
+        "merge_request_switch": {"approval_required_reviewers_count": 0},
+    },
+    "approval_reviewers": [],
+}
 
 _LONG_MSG = "x" * 1200  # > 上游旧截断上限 500，验证不截断
 
@@ -32,6 +42,8 @@ def _client(monkeypatch):
         "id": UID, "username": "merge_tester", "auth_type": "session_token",
         "agent_type": "vod", "user_id": 0, "session_key": "s558",
         "repo_key": f"gitcode:{OWNER}/{REPO}"}
+    # 本文件测 merge 透传/门禁逻辑；治理策略由 test_tko_governance_deny 单独锁定。
+    app.dependency_overrides[_deny_takeover_mutations] = lambda: None
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: BOT)
     yield TestClient(app)
     app.dependency_overrides.clear()
@@ -68,6 +80,8 @@ def test_merge_params_passthrough(monkeypatch, _client):
 
     def _fake_req(method, url, token="", body=None):
         recorded.update({f"{method}:{url}": {"method": method, "url": url, "body": body}})
+        if str(method).upper() == "GET":
+            return dict(_READY)
         return {"merged": True, "sha": "abc123"}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
@@ -87,6 +101,8 @@ def test_merge_default_keeps_legacy_body(monkeypatch, _client):
 
     def _fake_req(method, url, token="", body=None):
         recorded.update({"method": method, "url": url, "body": body})
+        if str(method).upper() == "GET":
+            return dict(_READY)
         return {"merged": True, "sha": "abc123"}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
@@ -99,6 +115,8 @@ def test_merge_default_keeps_legacy_body(monkeypatch, _client):
 def test_merge_success_regression(monkeypatch, _client):
     """上游 2xx 合并成功路径回归：merged/sha 返回不变。"""
     def _fake_req(method, url, token="", body=None):
+        if str(method).upper() == "GET":
+            return dict(_READY)
         return {"merged": True, "sha": "deadbeef"}
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
     r = _merge(_client)
@@ -191,7 +209,10 @@ def test_client_do_request_error_keeps_status(monkeypatch):
     def _fake_urlopen(req, timeout=30):
         raise _Err()
 
-    monkeypatch.setattr("src.domains.runtime.vcs.api_client.urllib.request.urlopen", _fake_urlopen)
+    monkeypatch.setattr(
+        "src.kernel.upstream_http.open_with_policy",
+        lambda req, timeout=30: (_ for _ in ()).throw(_Err()),
+    )
     from src.domains.runtime.vcs.api_client import VcsApiClient
     resp = VcsApiClient._do_request("https://x", "PUT", {})
     assert resp["error"] == "HTTP 405"

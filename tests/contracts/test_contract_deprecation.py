@@ -300,7 +300,12 @@ def test_gate_green_on_real_contract_vs_frozen_snapshot():
     """e2e：当前真实契约 vs checked-in 冻结快照 → 无未挂牌删除，门禁绿。"""
     snapshot = dep.latest_released_snapshot()
     assert snapshot is not None, "contracts/released/ 必须随仓携带冻结发布快照"
-    assert snapshot["release_index"] == 1
+    # QA round-14 N1：跟随最新冻结快照——用真实 API load_released_snapshots() 取最大序号，
+    # 无常量回退（缺快照即 fail-closed）；与 latest_released_snapshot() 同源但取 max 有判别力：
+    # 若排序逻辑把旧快照当最新，本断言会红。
+    _all = dep.load_released_snapshots()
+    assert _all, "contracts/released/ 冻结快照列表为空（fail-closed）"
+    assert snapshot["release_index"] == max(s["release_index"] for s in _all)
     from src.api.openapi import custom_openapi
     from src.api.main import app
     current = custom_openapi(app).get("paths") or {}
@@ -542,8 +547,9 @@ def _run_regen_update_baseline(monkeypatch, tmp_path, current_paths,
                         calls.append(schema) or {
                             "endpoint_count": len(schema["paths"]),
                             "change_reason": change_reason})
-    # 组级完整性基线同样隔离：写真实 contracts/openapi_baseline.json 会把仓库文件
-    # 覆盖成合成 schema（QA G-5 新增的第二条基线通道）
+    # QA round-13 B3②（恢复 base 隔离）：组级完整性基线必须同样隔离——
+    # 真调 write_contract_integrity_baseline 会把仓库 checked-in 的
+    # contracts/openapi_baseline.json 覆盖成合成 schema（测试污染 tracked 文件）。
     integrity_calls = []
     monkeypatch.setattr(regen, "write_contract_integrity_baseline",
                         lambda schema, change_reason="", path=None:

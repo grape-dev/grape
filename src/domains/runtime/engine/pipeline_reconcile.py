@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 from src.kernel.issue_ident import is_actionable_issue_number, native_issue_number
+from src.domains.runtime.engine.finish_reason import counts_as_success
 
 # 只补偿"近期"完成任务，避免首次上线把历史 Issue 全部推进。
 _DEFAULT_LOOKBACK_HOURS = 6
@@ -50,6 +51,21 @@ def _lookback_seconds() -> float:
     except (TypeError, ValueError):
         hours = _DEFAULT_LOOKBACK_HOURS
     return max(0.25, hours) * 3600
+
+
+def _is_missing_column_error(exc) -> bool:
+    """异常是否为「列不存在」（SQLite no such column / MySQL 1054 Unknown column）。
+
+    Issue #4902 复审：降级查询只能吞这类兼容错误，连接/语法等真实故障必须冒泡，
+    否则 exit_code 守卫会被静默关闭。
+    """
+    msg = str(exc).lower()
+    if "no such column" in msg or "unknown column" in msg:
+        return True
+    if "column" in msg and ("does not exist" in msg or "not found" in msg):
+        return True
+    code = getattr(exc, "args", [None])[0] if getattr(exc, "args", None) else None
+    return code == 1054
 
 
 def _age_seconds(ts) -> float | None:
@@ -79,14 +95,22 @@ def _candidate_tasks(limit: int) -> list[dict]:
     from src.kernel.bulk_read import reader
 
     with reader("runtime") as c:
-        c.execute(
-            "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at "
-            "FROM agent_tasks "
+        # Issue #4902：补 exit_code——completed 但非零退出不是成功交付，不得据此推进。
+        _base_sql = (
+            "SELECT id, repo_key, issue_id, agent_type, event_seq, completed_at"
+            "{_exit}"
+            " FROM agent_tasks "
             "WHERE status='completed' AND event_seq>0 AND completed_at IS NOT NULL "
             "AND issue_id LIKE '#%' "
-            "ORDER BY completed_at DESC LIMIT ?",
-            (int(limit),),
-        )
+            "ORDER BY completed_at DESC LIMIT ?")
+        try:
+            c.execute(_base_sql.format(_exit=", exit_code"), (int(limit),))
+        except Exception as _exc:
+            # 仅「列不存在」才降级：其它故障（连接断开/语法错）必须上抛，避免静默
+            # 关闭 exit_code 守卫（Issue #4902 复审）。
+            if not _is_missing_column_error(_exc):
+                raise
+            c.execute(_base_sql.format(_exit=""), (int(limit),))
         cols = [d[0] for d in c.description]
         rows = [dict(zip(cols, r)) for r in c.fetchall()]
     return rows
@@ -195,6 +219,11 @@ def _advance_task(task: dict, now: float, cutoff: float, stats: dict) -> None:
         return
     age = _age_seconds(task.get("completed_at"))
     if age is None or age < 0 or age > cutoff:
+        stats["skipped"] += 1
+        return
+    # Issue #4902：completed 但非零退出 → 不是成功收口，禁止自动推进下游。
+    # 成功判据复用终态单一来源，避免与 health_scorer/finish_reason 规则分叉。
+    if not counts_as_success(status="completed", exit_code=task.get("exit_code")):
         stats["skipped"] += 1
         return
     # Issue #4328：native_issue_number() 已产出平台原生 str|int，直接透传即可；

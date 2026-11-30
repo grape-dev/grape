@@ -63,7 +63,10 @@
     "repair_host_failed": "修复失败，请稍后重试",
     "no_permission_host": "无权限托管，请联系管理员",
     "no_permission_host_title": "无托管权限：需为仓库 Maintainer 及以上角色，或使用仓库所有者凭据",
-    "no_description": "暂无描述"
+    "no_description": "暂无描述",
+    "favorite": "关注项目",
+    "unfavorite": "取消关注",
+    "favorite_failed": "操作失败"
   },
   "managed": {
     "no_hosted": "暂无已托管的仓库",

@@ -41,6 +41,7 @@ _ACP_IMPLS: dict[str, tuple[str, str]] = {
     "hermes_acp": ("src.domains.runtime.engine.agent", "_probe_hermes_acp"),
     "hwcloud_acp": ("src.domains.runtime.engine.agent", "_probe_hwcloud_acp"),
     "aishell_dsh_acp": ("src.domains.runtime.engine.agent", "_probe_aishell_dsh_acp"),
+    "codearts_acp": ("src.domains.runtime.agents.codearts_acp", "_probe_codearts_acp"),
 }
 
 # 显式 args 钩子表：token → (模块, 函数)，入参 (cmd, optional_flags)，返回

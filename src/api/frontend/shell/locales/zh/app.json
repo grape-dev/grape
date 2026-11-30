@@ -321,6 +321,8 @@
     "beta_form_case_startup": "创业",
     "beta_form_case_data_short": "数据分析",
     "beta_form_reason": "申请理由",
+    "beta_form_reason_placeholder": "请说明您为什么想加入内测（必填）",
+    "beta_form_reason_required": "请填写申请理由",
     "beta_form_submit": "提交申请",
     "whitelist_title": "账号尚未开通内测权限",
     "whitelist_desc": "您的{{platform}}账号{{username}}尚未获得内测权限。",
@@ -351,7 +353,16 @@
     "gitee_login": "Gitee",
     "huawei_login": "华为云",
     "oauth_title": "使用 {name} 账号登录",
-    "oauth_title_huawei": "使用华为账号登录"
+    "oauth_title_huawei": "使用华为账号登录",
+    "beta_form_email_code": "邮箱验证码",
+    "beta_form_email_code_placeholder": "请输入验证码",
+    "beta_form_send_code": "发送验证码",
+    "beta_form_resend_code": "{n}s 后重发",
+    "beta_form_code_sent": "验证码已发送，请查收邮箱",
+    "beta_form_send_code_failed": "验证码发送失败：",
+    "beta_form_email_code_hint": "提交前需验证申请邮箱，建号后该邮箱会同步为账号安全邮箱。",
+    "beta_form_email_code_skipped": "当前未开启邮箱验证，可直接提交申请。",
+    "beta_email_code_required": "请填写邮箱验证码"
   },
   "repo": {
     "select": "选择仓库...",
@@ -363,6 +374,8 @@
     "forbidden": "没有该仓库的访问权限，已切回仓库大厅",
     "org_repo": "组织仓库",
     "org_group": "组织",
+    "search_placeholder": "搜索仓库名称",
+    "no_match": "无匹配仓库",
     "org_project": "组织项目"
   },
   "toast": {
@@ -766,7 +779,9 @@
     "pat_expires_soon": "PAT 将在 {days} 天后过期（{date}），请尽快重新配置",
     "pat_expires_expired": "PAT 已于 {date} 过期，仓库同步与智能体任务会全部失败，请重新配置",
     "beta_hint_text": "该能力处于内测阶段，需申请内测白名单后使用。",
-    "beta_hint_apply": "申请内测白名单"
+    "beta_hint_apply": "申请内测白名单",
+    "beta_email_synced": "内测申请邮箱 {email} 已同步为账号安全邮箱，可用于邮箱登录与找回密码。",
+    "beta_email_conflict": "内测申请邮箱 {email} 未自动覆盖当前安全邮箱（已有其他可用邮箱或该邮箱已被占用）；如需使用请手动更换邮箱。"
   },
   "error": {
     "TOKEN_EXPIRED": "您的 Token 已过期或被撤销，请在设置页重新绑定 Token。",

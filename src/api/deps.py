@@ -11,6 +11,8 @@ from src.domains.mgmt import public as _mgmt_pub
 user_db = _mgmt_pub  # 调用点保持 user_db.xxx 形态，函数名由 public 提供
 
 from src.kernel.config import log
+from src.api.auth_caps import TAKEOVER
+from src.kernel.auth_sdk.auth_token import is_takeover_session
 
 def _parse_utc_timestamp(s: str) -> int:
     """FR-13: 将 TEXT 格式的时间戳按 UTC 解释为 epoch int。
@@ -209,7 +211,7 @@ def get_current_user_or_api_key(request: Request) -> dict:
             "username": _acc.get("username", ""),
             "token": token,
             "token_type": "takeover",
-            "auth_type": "takeover",
+            "auth_type": TAKEOVER,
             "session_key": info["session_key"],
             "repo_key": info["repo_key"],
             "agent_type": info["agent_type"],
@@ -350,7 +352,7 @@ def require_user_or_takeover(user: dict = Depends(get_current_user_or_api_key)) 
     接管 token 没有 user_scope（设计使然），但它对**自己那条会话**写进展是安全的，
     路由里再用 session_key 校验归属。
     """
-    if str(user.get("auth_type") or "") == "takeover":
+    if is_takeover_session(user):
         return user
     from src.api.auth_caps import USER_SCOPE, has_capability
     if not has_capability(user, USER_SCOPE):
@@ -518,6 +520,29 @@ def require_org_member(request: Request, user: dict = Depends(get_current_user_o
     role = get_member_role(str(user.get("id") or ""), org_id)
     return {**user, "org_id": org_id, "org_role": role}
 
+def require_org_member_or_admin(request: Request) -> dict:
+    """组织成员 + 管理台联合依赖（Issue #4422 global 凭据收口 · N1）。
+
+    普通登录用户 / API Key：完整走 require_org_member 语义——先经
+    get_current_user_or_api_key_or_admin 解析身份（若为管理台 JWT 直接以 admin
+    身份返回，不进 grape_accounts 查询），非 admin 身份再解析组织上下文
+    （X-Org-ID / X-Org-Slug / query 回退 + 非成员 403），返回带
+    org_id/org_role 的用户字典。
+
+    管理台 JWT（token_type='admin'）：管理台账号不在 grape_accounts 体系，
+    组织语义对它不存在——显式返回 org_id=''/org_role='admin'，不把 admin id
+    送进 grape_accounts 组织解析（那里会查不到个人组织而产生噪声）。
+    """
+    user = get_current_user_or_api_key_or_admin(request)
+    if str(user.get("token_type") or "") == "admin":
+        return {**user, "org_id": "", "org_role": "admin"}
+    from src.api.org_context import resolve_org_context
+    from src.domains.mgmt.user.org_db import get_member_role
+    org_id = resolve_org_context(request, str(user.get("id") or ""))
+    role = get_member_role(str(user.get("id") or ""), org_id)
+    return {**user, "org_id": org_id, "org_role": role}
+
+
 def require_path_org_member(user_id: str, org_id: str) -> str:
     """路径型组织接口鉴权（Issue #381 / #395）：鉴权对象必须是路径里的 org_id。
 
@@ -535,7 +560,7 @@ def require_path_org_member(user_id: str, org_id: str) -> str:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "组织不存在"})
     role = get_member_role(user_id, org_id)
     if not role:
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "不是该组织的成员"})
+        raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ORG_NOT_MEMBER", "message": "不是该组织的成员"})
     return role
 
 def require_path_org_admin(user_id: str, org_id: str) -> str:

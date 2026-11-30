@@ -122,8 +122,11 @@ class TestResolveTaskServerEnv:
             def cursor(self):
                 return _Cur()
 
+        # Issue #4422：env 组装前的凭据归属校验属独立 seam（DB 真形依赖），
+        # 本用例只测三面基址注入，mock 掉守卫以隔离
         with patch("src.kernel.session_manager.db", _Db()), \
              patch("src.kernel.session_manager.db_lock", nullcontext()), \
+             patch("src.domains.runtime.routes.runtime.ensure_task_access"), \
              patch("src.domains.runtime.engine.service._collect_server_env", return_value={}), \
              patch("src.domains.runtime.engine.service.sync_task_session_token", return_value=""), \
              patch("src.api.event_pipeline.reconcile_task_scene_env"), \

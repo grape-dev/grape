@@ -305,6 +305,11 @@ def _attach_request_log(app: FastAPI) -> None:
                 _repo = _qp if ":" in _qp else to_repo_key(_qp)
         token_repo = repo_var.set(_repo)
 
+        # 同名仓跨平台隔离：与 src/api/middleware.py 同语义，前端用 X-Repo-Key
+        # 指明当前打开仓库的平台，裸 owner/repo 的默认平台按它解析。
+        from src.kernel.repo_key import set_request_repo_key, reset_request_repo_key
+        token_req_rk = set_request_repo_key(request.headers.get("X-Repo-Key") or "")
+
         _uid = ""
         _auth = request.headers.get("Authorization", "")
         if _auth.startswith("Bearer "):
@@ -425,11 +430,32 @@ def _attach_request_log(app: FastAPI) -> None:
             request_id_var.reset(token_rid)
             path_var.reset(token_path)
             repo_var.reset(token_repo)
+            reset_request_repo_key(token_req_rk)
             user_var.reset(token_uid)
             issue_var.reset(token_issue)
             seq_var.reset(token_seq)
             trace_id_var.reset(token_tid)
             span_id_var.reset(token_sid)
+
+
+def _run_assembly_selfcheck() -> None:
+    """Issue #4887：进程入口装配能力自检（端口绑定 + 运行进程 import）。
+
+    在各进程 DB/端口初始化之后调用：关键模块在本进程 import 失败直接 fail-fast，
+    端口缺失按 ``GRAPE_ASSEMBLY_FAIL_FAST`` 决定是否退出（默认只 ERROR 上报）。
+    """
+    try:
+        from src.kernel.assembly_selfcheck import check_assembly, enforce
+        from src.kernel.config import log as _log
+        enforce(check_assembly(), log=_log)
+    except SystemExit:
+        raise
+    except Exception as _e:  # noqa: BLE001 - 自检自身异常不得阻断启动
+        try:
+            from src.kernel.config import log as _log
+            _log.warning(f"assembly selfcheck skipped: {_e}")
+        except Exception:
+            pass
 
 
 def init_process_db() -> None:
@@ -477,11 +503,13 @@ def init_process_db() -> None:
             _load_accounts()
         except Exception as _e:  # 非 mgmt 进程没有账号表，属正常
             _log.debug(f"three-database mode: account cache skipped: {_e}")
+        _run_assembly_selfcheck()
         return
     from src.api.db_setup import init_database
     init_database()
     from src.kernel.config import _load_accounts
     _load_accounts()
+    _run_assembly_selfcheck()
 
 
 def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = False,
@@ -885,7 +913,7 @@ document.documentElement.classList.remove('i18n-loading');})();
     }).then(function(d){
       try {
         localStorage.setItem('token', d.token);
-        localStorage.setItem('app_cache_ver', '47');
+        localStorage.setItem('app_cache_ver', '48');
         localStorage.removeItem('repo_member_cache');
         localStorage.removeItem('currentRepo');
         localStorage.removeItem('current_org_id');

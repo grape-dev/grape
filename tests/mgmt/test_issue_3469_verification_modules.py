@@ -296,7 +296,7 @@ def test_public_api_values_unchanged():
     assert v.WINDOW_SECONDS == 600
     assert {"register", "reset_password", "set_password", "change_email",
             "change_email_confirm", "unlock_account", "delete_account",
-            "oauth_associate"} == set(v.SCENES)
+            "oauth_associate", "beta_apply"} == set(v.SCENES)
     assert set(v.SCENES) == v.SCENES  # frozenset
     assert isinstance(v.SCENES, frozenset)
 

@@ -36,6 +36,13 @@ MAX_ERROR_TYPE = _env_int("GRAPE_FAILURE_INFO_MAX_ERROR_TYPE", 120)
 MAX_PHASE = _env_int("GRAPE_FAILURE_INFO_MAX_PHASE", 40)
 MAX_MESSAGE = _env_int("GRAPE_FAILURE_INFO_MAX_MESSAGE", 800)
 MAX_ACTOR = _env_int("GRAPE_FAILURE_INFO_MAX_ACTOR", 200)
+MAX_FIRST_FRAME = _env_int("GRAPE_FAILURE_INFO_MAX_FIRST_FRAME", 300)
+# 模块名（dotted path）独立上限，不回用 MAX_FIRST_FRAME 的语义。
+MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
+
+# Issue #4887：可归因字段（模块名 / 端口名 / 堆栈首帧），复用 failure_info 载体，
+# 不新增对外 schema。未知时缺省不写，保持既有结构兼容。
+_ATTRIBUTION_KEYS = ("module", "port", "first_frame")
 
 PHASE_LABELS = {
     "dispatch": "派发阶段",
@@ -46,6 +53,8 @@ PHASE_LABELS = {
     "timeout": "执行超时",
     "terminated": "进程被终止",
     "completion_gate": "完成校验阶段",
+    "stalled": "无进展挂起",
+    "blocked_permission": "权限阻断",
     "recover": "孤儿任务回收",
     "cancelled": "人工终止",
     "unknown": "未知阶段",
@@ -59,6 +68,15 @@ _TERMINATED_HINTS = ("sigkill", "sigterm", "killed", "被 kill", "被kill", "ter
                      "terminate", "shutdown", "进程被", "强制中止")
 _CANCELLED_HINTS = ("用户手动终止", "人工终止", "cancelled", "canceled")
 _DISPATCH_HINTS = ("dispatch", "派发", "入队", "no available engine", "engine offline")
+# Issue #4887：上游 agent 运行时/模型网关把未捕获异常压成通用文案（本仓不产出该
+# 字符串，实际来自外部运行时），单独归为 UpstreamServerError，避免被当成普通
+# 退出码失败而丢失「不是本进程执行阶段崩溃」的语义。
+_GENERIC_UPSTREAM_HINTS = ("unexpected server error",)
+
+
+def is_generic_upstream_error(text) -> bool:
+    lowered = str(text or "").lower()
+    return any(hint in lowered for hint in _GENERIC_UPSTREAM_HINTS)
 
 
 def _clip(value, limit: int) -> str:
@@ -100,6 +118,8 @@ def infer_error_type(exit_code=None, phase: str = "", hint: str = "") -> str:
         return "CancelledByUser"
     if phase == "dispatch":
         return "DispatchError"
+    if is_generic_upstream_error(hint):
+        return "UpstreamServerError"
     text = str(hint or "").lower()
     if "timeout" in text or "超时" in text:
         return "TimeoutError"
@@ -112,19 +132,44 @@ def infer_error_type(exit_code=None, phase: str = "", hint: str = "") -> str:
     return DEFAULT_ERROR_TYPE
 
 
+def _message_attribution(message: str) -> dict:
+    """Issue #4887：从错误文案提取端口/模块，供任何失败收口自动补齐归因。"""
+    try:
+        from src.kernel.assembly_selfcheck import extract_from_message
+        return extract_from_message(message)
+    except Exception:  # noqa: BLE001 - 归因失败不得影响失败落库
+        return {}
+
+
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
-                       phase_label: str = "") -> dict:
-    """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。"""
+                       phase_label: str = "", module: str = "", port: str = "",
+                       first_frame: str = "") -> dict:
+    """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
+
+    Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
+    ``port`` / ``module``；调用方显式传值优先。
+    """
     _phase = _clip(phase, MAX_PHASE) or "unknown"
+    _message = _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE
+    _auto = _message_attribution(_message)
+    _module = _clip(module or _auto.get("module", ""), MAX_MODULE)
+    _port = _clip(port or _auto.get("port", ""), MAX_ACTOR)
+    _frame = _clip(first_frame, MAX_FIRST_FRAME)
     info = {
         "error_type": _clip(error_type, MAX_ERROR_TYPE) or DEFAULT_ERROR_TYPE,
         "phase": _phase,
         "phase_label": _clip(phase_label, MAX_PHASE) or PHASE_LABELS.get(_phase, _phase),
-        "message": _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE,
+        "message": _message,
         "runtime": _clip(runtime, MAX_ACTOR),
         "agent": _clip(agent, MAX_ACTOR),
     }
+    if _module:
+        info["module"] = _module
+    if _port:
+        info["port"] = _port
+    if _frame:
+        info["first_frame"] = _frame
     if exit_code is not None:
         info["exit_code"] = exit_code
     return info
@@ -147,8 +192,22 @@ def parse_failure_info(raw) -> dict:
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(val, MAX_MESSAGE if key == "message" else MAX_ACTOR)
+    _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
+                  "first_frame": MAX_FIRST_FRAME}
+    for key in _ATTRIBUTION_KEYS:
+        val = data.get(key)
+        if val is not None and str(val).strip():
+            out[key] = _clip(val, _attr_caps.get(key, MAX_FIRST_FRAME))
     if "exit_code" in data and data.get("exit_code") is not None:
         out["exit_code"] = data.get("exit_code")
+    # Issue #4902：终态三元组（finish_reason/terminal/stalled）随失败归因落库，
+    # 读取侧必须原样保留，否则会被 parse 丢成「无终态语义」。
+    if data.get("finish_reason"):
+        out["finish_reason"] = _clip(data.get("finish_reason"), MAX_PHASE)
+    if "terminal" in data:
+        out["terminal"] = bool(data.get("terminal"))
+    if "stalled" in data:
+        out["stalled"] = bool(data.get("stalled"))
     return out
 
 
@@ -173,6 +232,9 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         runtime=info.get("runtime") or runtime or "",
         agent=info.get("agent") or agent or "",
         exit_code=info.get("exit_code", exit_code),
+        module=info.get("module", ""),
+        port=info.get("port", ""),
+        first_frame=info.get("first_frame", ""),
     )
 
 
@@ -228,12 +290,24 @@ def failure_info_for_stream(status: str, errors=None, result: str = "",
 
 def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",
                                 exit_code=1) -> dict:
-    """顶层未捕获异常兜底归因（direct / pipeline 崩溃兜底共用）。"""
+    """顶层未捕获异常兜底归因（direct / pipeline 崩溃兜底共用）。
+
+    Issue #4887：异常对象在场时补齐模块名/端口名/堆栈首帧，事件详情可直接归因。
+    """
+    attribution: dict = {}
+    try:
+        from src.kernel.assembly_selfcheck import attribution_for_exception
+        attribution = attribution_for_exception(exc)
+    except Exception:  # noqa: BLE001 - 归因失败保留原文案
+        attribution = {}
     return build_failure_info(
         error_type=type(exc).__name__,
         phase=phase,
         message=f"{exc}\n{(tb or '')[-600:]}",
-        exit_code=exit_code)
+        exit_code=exit_code,
+        module=attribution.get("module", ""),
+        port=attribution.get("port", ""),
+        first_frame=attribution.get("first_frame", ""))
 
 
 def failure_info_for_cascade(*, task_status: str = "", result: str = "",

@@ -70,8 +70,11 @@ def _patch_db(monkeypatch, cursor):
 
 
 def _young_row(task_id="t_i3772_young"):
-    # started_at 为当前时刻 → silent_sec 远低于阈值，扫描后直接跳过，不再触达 DB。
-    return [(task_id, 1, 0, _iso_now(), "coding", "gitcode:issue3772/no-progress", "{}", None)]
+    # started_at / created_at 均为当前时刻 → silent_sec 远低于阈值，扫描后直接跳过，
+    # 不再触达 DB。created_at 随 [ghost-running] 起进入扫描 SELECT（幽灵行按 created_at
+    # 兜底判定年龄），假行必须与之同列数。
+    _now = _iso_now()
+    return [(task_id, 1, 0, _now, _now, "coding", "gitcode:issue3772/no-progress", "{}", None)]
 
 
 class TestNoProgressScanDoesNotDependOnCursorIteration:

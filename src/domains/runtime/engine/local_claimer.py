@@ -313,9 +313,12 @@ def _yield_claimed_backstop(claimed: dict) -> tuple:
     with db_lock:
         c = db.cursor()
         # 回滚任务为无主池任务（claim 已置 running + 占用本机 runtime_id）
+        # Issue #3635：回滚回 queued 同步刷新 900s 硬窗口计时基线。
+        from src.domains.runtime.engine.service import _queued_baseline_set_fragment
+        _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
         c.execute(
-            "UPDATE agent_tasks SET status='queued', runtime_id=0, started_at=NULL "
-            "WHERE id=? AND status='running'", (_yid,))
+            "UPDATE agent_tasks SET status='queued', runtime_id=0, started_at=NULL"
+            + _qbs_sql + " WHERE id=? AND status='running'", _qbs_param + (_yid,))
         # 还原 claim 的副作用：事件回 pending、runtime 清空（留给真正认领方回写）
         if _yseq:
             c.execute(
@@ -359,8 +362,14 @@ async def _claim_deterministic_locally(rid: int) -> dict | None:
     确定性任务不进 backstop 让位窗口：任务已绑定本引擎，远端不会认领，无需空等。
     """
     from src.domains.runtime.engine.service import claim
+    # positional-arg 修复（2026-11-25 实证）：claim 签名在 #520 插入 expected_task_id/
+    # expected_event_seq 后，原先对 claim 的位置布尔调用（第二参传 True）错位传给
+    # expected_task_id → bound 分支 `WHERE id=True AND event_seq=NULL` 恒空 →
+    # 本机直连引擎绑定的 queued 任务确定性认领全链失效（task queued 到判死无人执行）。
+    # 必须且只能 keyword 传参 deterministic_only=True（守卫见
+    # tests/runtime/test_local_claimer_deterministic_arg.py）。
     try:
-        task = await asyncio.to_thread(claim, rid, True)
+        task = await asyncio.to_thread(claim, rid, deterministic_only=True)
     except TypeError:
         # 兼容：老版本 service.claim 无 deterministic_only 形参（不应出现，防御性回退）
         task = await asyncio.to_thread(claim, rid)

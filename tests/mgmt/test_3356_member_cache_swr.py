@@ -63,7 +63,7 @@ def _install_route_stubs(monkeypatch, cached, synced_at, fetch_impl):
     monkeypatch.setattr(repos_route.user_db, "get_user_repos", lambda uid: list(state["rows"]))
     monkeypatch.setattr(repos_route.user_db, "get_user_repos_synced_at", lambda uid: synced_at)
     monkeypatch.setattr(repos_route, "_filter_repos",
-                        lambda uid, repos, org_id=0: list(repos))
+                        lambda uid, repos, org_id=0, q="": list(repos))
 
     def _save(uid, repos, providers=None):
         calls["saved"].append({"repos": list(repos),

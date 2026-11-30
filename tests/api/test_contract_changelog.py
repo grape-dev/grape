@@ -102,3 +102,14 @@ def test_contract_root_changelog_is_consistent_with_paths():
 
     assert all(p in paths for p in changelog["added"]), "新增清单里出现了契约中不存在的端点"
     assert all(p not in paths for p in changelog["removed"]), "删除清单里出现了仍在契约中的端点"
+
+def test_build_changelog_injects_breaking_from_required_operations():
+    """Issue #2372（QA I1）：x-changelog.breaking 注入回归——required_operations.json 的
+    breaking_changes 段是单一事实源，changelog 渲染时须读入并透出 breaking/breaking_version。"""
+    changelog = cv.build_changelog({"/api/a2a": _ops(("post",))}, {}, version="2.3.0a1")
+    assert isinstance(changelog.get("breaking"), list) and changelog["breaking"], (
+        "breaking 段须从 required_operations.json 注入非空")
+    assert changelog.get("breaking_version"), "breaking_version 须透出"
+    entry = changelog["breaking"][0]
+    for key in ("operationId", "was", "now", "reason", "migration"):
+        assert key in entry, f"breaking 条目缺 {key}"

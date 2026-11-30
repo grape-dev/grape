@@ -62,6 +62,24 @@ def _p95(values: List[float]) -> Optional[float]:
     idx = max(0, min(len(vs) - 1, int(round(0.95 * (len(vs) - 1)))))
     return round(vs[idx], 1)
 
+def is_personal_scope(org_id: str) -> bool:
+    """组织上下文是否按「个人空间」口径 —— 本页仓库/设备两条可见性共用这一个判据。
+
+    三种输入都算个人口径：空串、`'0'`（会话没落在任何真实组织行上）、`organization.is_personal=1`。
+    其余（真实团队组织）按团队隔离。判定本身抛错时**收紧为团队**（fail-closed），
+    绝不因为一次读失败把别组织的仓库/设备放进来。
+    """
+    _org = str(org_id or "")
+    if not _org or _org == "0":
+        return True
+    try:
+        from src.domains.mgmt.public import is_org_personal
+        return bool(is_org_personal(_org))
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"obs is_personal_scope({_org!r}) failed, fall back to team scope: {e}")
+        return False
+
+
 def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
     """调用者可见的仓库 key 列表（gitcode:/github: 前缀）。只读缓存，不触发 VCS 同步。
 
@@ -74,23 +92,31 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
     try:
         from src.domains.mgmt.public import get_user_repos
         from src.domains.mgmt.public import _filter_repos     # 口径同源，勿另写一套
-        from src.domains.mgmt.public import is_org_personal
     except Exception:
         return []
     org_id = str(user.get("org_id") or "")
-    try:
-        _is_personal = is_org_personal(org_id) if org_id else False
-    except Exception:
-        _is_personal = False
+    # 个人/团队口径集中一处（仓库维度与设备维度共用，防止两条可见性分叉）
+    _is_personal = is_personal_scope(org_id)
     _filt_org = 0 if _is_personal else org_id
     try:
         cached = get_user_repos(uid)
         if not cached:
-            return []
-        rows = _filter_repos(uid, cached, org_id=_filt_org)
+            rows = []
+        else:
+            rows = _filter_repos(uid, cached, org_id=_filt_org)
     except Exception:
-        return []
-    return sorted({(r or {}).get("repo_key") or "" for r in rows if (r or {}).get("repo_key")})
+        rows = []
+    keys = {(r or {}).get("repo_key") or "" for r in rows}
+    # user_repos 是同步缓存：本人名下已托管但没进缓存的仓库，用托管关系兜底，
+    # 否则这些仓库上的告警/可观测数据对本人永远不可见（repo 视图直接 404）。
+    if _is_personal:
+        try:
+            from src.domains.mgmt.public import list_owned_managed_repos
+            _names = [user.get("username") or "", user.get("gitcode_id") or ""]
+            keys |= set(list_owned_managed_repos([n for n in _names if n]))
+        except Exception as e:  # noqa: BLE001
+            _ = e
+    return sorted({k for k in keys if k})
 
 def _scope_keys(user: Dict[str, Any], repo: str) -> List[str]:
     """解析本次查询的仓库范围；越权抛 RepoNotVisible。"""
@@ -110,13 +136,7 @@ def _cred_visibility(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[str, L
     """
     _uname = user.get("username") or ""
     org_id = str(user.get("org_id") or "")
-    _is_personal = False
-    if org_id:
-        try:
-            from src.domains.mgmt.public import is_org_personal
-            _is_personal = is_org_personal(org_id)
-        except Exception:
-            _is_personal = False
+    _is_personal = is_personal_scope(org_id)
     if org_id and not _is_personal:
         return " AND org_id=?", [org_id]
     if repo_keys:
@@ -176,13 +196,8 @@ def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int
     SQL 直查 insight 进程库 → 三库下 1146 → 本函数 except 吞成 (0, 0)：设备 KPI 恒 0/0。
     """
     org_id = str(user.get("org_id") or "")
-    _is_personal = False
-    if org_id:
-        try:
-            from src.domains.mgmt.public import is_org_personal
-            _is_personal = is_org_personal(org_id)
-        except Exception:
-            _is_personal = False
+    # 与 visible_repo_keys / _cred_visibility 同一判据（防止 KPI 与列表口径分叉）
+    _is_personal = is_personal_scope(org_id)
     from src.domains.runtime.public import obs_overview_credential_status_rows_any
     try:
         from src.domains.runtime.public import derive_runtime_health

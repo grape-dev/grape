@@ -21,9 +21,9 @@ API_KEY_PREFIX = "grape_"
 TAKEOVER_TOKEN_PREFIX = "tko_"
 TAKEOVER_SESSION_KEY_PREFIX = "takeover:"
 SESSION_TOKEN_TTL = 6 * 3600       # 会话级临时 token 默认 TTL（秒）——执行超时兜底
-TAKEOVER_TOKEN_TTL = 12 * 3600      # 接管 token 默认 TTL（12h）
-TAKEOVER_TOKEN_MAX_TTL = 24 * 3600  # 续期上限（从首次签发起算）
-TAKEOVER_RENEW_WINDOW = 2 * 3600    # 剩余不足该值时允许续期
+TAKEOVER_TOKEN_TTL = 3600           # 接管 token 默认 TTL（1h）
+TAKEOVER_TOKEN_MAX_TTL = 4 * 3600   # 续期上限（从首次签发起算，4h）
+TAKEOVER_RENEW_WINDOW = 15 * 60     # 剩余不足该值时允许续期（5min 心跳下滚动续满 1h）
 
 # 预留 scopes（方式 B，未来 RBAC 扩展）
 _API_KEY_SCOPES = '["public"]'
@@ -35,6 +35,22 @@ def _sha256(token: str) -> str:
 
 def _now() -> int:
     return int(time.time())
+
+
+def is_takeover_session(user: dict | None) -> bool:
+    """当前请求是否接管会话（tko_）。
+
+    只读 session_kind / session_key / token_type，不读 auth_type 字面量；
+    旧 user dict 没有 session_kind 时按 `takeover:` 命名空间兜底。
+    """
+    if not user:
+        return False
+    kind = str(user.get("session_kind") or "").strip().lower()
+    if kind:
+        return kind == "takeover"
+    if str(user.get("token_type") or "").strip().lower() == "takeover":
+        return True
+    return str(user.get("session_key") or "").startswith(TAKEOVER_SESSION_KEY_PREFIX)
 
 
 # ===================== 方式 A：会话级临时 token =====================
@@ -267,7 +283,8 @@ def rotate_session_token(*, session_key: str, repo_key: str, agent_type: str,
 # - 前缀 `tko_` + kind='takeover'，与 worker 的 `tk_`（kind='worker'）**互不通用**：
 #   两个 verify 各自带 kind 过滤，拿错前缀一律 None。
 # - 但「互不通用」只约束 verify 的 kind 过滤，不约束能力位：两者都是 repo 域会话凭据，
-#   `src/api/auth_caps.CAPABILITIES` 里 repo_session 均为 True（agent_self 仅 tk_）。
+#   `src/api/auth_caps.CAPABILITIES` 里 repo_session 均为 True（agent_self 仅 tk_；
+#   review_decide 两者皆 True —— Issue #4359：接管可承接 review-pass/reject）。
 #   因此 git-credential / workspace / git-repo 传输等 repo 域端点统一按
 #   `has_capability(user, REPO_SESSION)` 判定，**禁止再硬编码 auth_type == 'session_token'**
 #   （Issue #3620：该硬编码曾把 tko_ 挡在 git-credential 外）。tko_ 另做 repo_key 仓级校验。

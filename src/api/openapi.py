@@ -84,6 +84,9 @@ _PUBLIC_AUTH_DEPS = frozenset({
     "get_user_or_none",  # a2a 软认证（JWT/session/api key 任一；None 交给内部 bot 鉴权）
     # Issue #3396：角色标签写权限依赖（平台管理员 JWT / 用户认证二选一，
     # session_token 体内拒绝）——挂载端点对外（PUT /runtimes/{id}/tags）。
+    # Issue #4422：凭据创建端点的「组织成员 + 管理台」联合依赖（体内经
+    # get_current_user_or_api_key_or_admin 解析身份；admin 身份 global-only）。
+    "require_org_member_or_admin",
     # 2026-11-24 裁定：本机直连（cred=0）任意登录用户可改，凭据引擎仍走归属矩阵；
     # 依赖名与 token_scope 不变。
     "_resolve_user_or_platform_admin",
@@ -107,6 +110,8 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     # Agent 执行期动作（tasks.py / issues.py，体内 _require_session_repo_token / auth_type 强制 session）
     "tasks_current", "tasks_notify",
     # awaiting-input / pending-review 归属 issues（等用户双态），session_only 显式登记
+    # review-pass / review-reject（Issue #4359）：session 族 = tk_ ∪ 接管 tko_（仅本仓+本 issue、
+    # 仅 pass/reject），与 git-repo 传输端点同口径（#3620 先例）；用户级 grape_/JWT 仍 403。
     "issues_awaiting-input", "issues_pending-review", "issues_review-pass", "issues_review-reject",
 })
 

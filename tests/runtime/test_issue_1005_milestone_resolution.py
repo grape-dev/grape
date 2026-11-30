@@ -6,6 +6,7 @@
 - issues get 回显的 milestone 同样补 id，供 QA 断言。
 """
 import importlib
+import re
 
 import pytest
 from fastapi import HTTPException
@@ -127,13 +128,17 @@ def test_milestones_list_adds_id_from_url(api_client, monkeypatch):
 
 def test_milestones_update_adds_id_from_url(api_client, monkeypatch):
     raw = {"number": 850012, "title": "weekly-03", "state": "active",
+           "due_on": "2026-12-31",
            "url": "https://api.gitcode.com/api/v5/repos/o/hello/milestones/3"}
 
     def _fake_req(method, url, token="", body=None):
+        # Issue #2996：部分更新会先读回当前里程碑回填 title/due_on。
+        if method == "GET" and "/milestones" in url:
+            return [raw]
         return raw
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
-    r = api_client.patch("/api/git-repo/o/hello/milestones/3", json={"state": "closed"})
+    r = api_client.patch("/api/git-repo/o/hello/milestones/850012", json={"state": "closed"})
     assert r.status_code == 200
     assert r.json()["id"] == 3
     assert r.json()["state"] == "open"
@@ -146,3 +151,55 @@ def test_issues_update_openapi_documents_id_first(api_client):
     assert "400" in desc and "403" in desc and "422" in desc
     props = schema["components"]["schemas"]["IssueUpdateBody"]["properties"]
     assert "prefers `id`" in props["milestone_id"]["description"]
+
+# ---------- #2996 复审：早停口径按调用方显式选择（id 优先 / number-only） ----------
+
+def _paged_transport(monkeypatch, pages):
+    calls = []
+
+    def fake_req(provider, method, url, token, payload=None):
+        calls.append(url)
+        _m = re.search(r"[?&]page=(\d+)", url)
+        page = int(_m.group(1)) if _m else 1
+        return pages.get(page, [])
+
+    monkeypatch.setattr(gra, "_vcs_req", fake_req)
+    monkeypatch.setattr(gra, "_repo_token", lambda *a, **k: "tok")
+    return calls
+
+
+def test_issue_update_early_stops_milestone_scan_on_id(monkeypatch):
+    """#1005 解析路径传 id=3（对应 number=850012）：首屏命中即停，#1076 延迟尖峰不回归。"""
+    pages = {
+        1: [{"id": 3, "number": 850012, "title": "weekly-03"}],
+        2: [{"id": 4, "number": 850013, "title": "weekly-04"}],
+    }
+    seen = []
+
+    def fake_req(provider, method, url, token, payload=None):
+        if "/milestones" in url:
+            _m = re.search(r"[?&]page=(\d+)", url)
+            page = int(_m.group(1)) if _m else 1
+            seen.append(page)
+            return pages.get(page, [])
+        if method == "GET":
+            return {"number": 7, "title": "t",
+                    "milestone": {"id": 3, "number": 850012}}
+        return {"number": 7}
+
+    monkeypatch.setattr(gra, "_vcs_req", fake_req)
+    monkeypatch.setattr(gra, "_repo_token", lambda *a, **k: "tok")
+    gra.update_issue("o", "r", 7, gra.IssueUpdateBody(milestone_id=3),
+                     user={"auth_type": "session_token"}, p="gitcode")
+    assert seen == [1], f"id 命中应在第 1 页早停，实际翻页 {seen}"
+
+
+def test_fetch_milestones_number_only_want_ignores_id_collision(monkeypatch):
+    """#2996 回填/读回路径（默认 want_id=False）：只认 number，id 碰撞不早停。"""
+    calls = _paged_transport(monkeypatch, {
+        1: [{"id": 3, "number": 850012, "title": "无关里程碑（id 撞 number=3）"}],
+        2: [{"id": 77, "number": 3, "title": "目标里程碑"}],
+    })
+    items = gra._fetch_gitcode_milestones("o", "r", {}, "gitcode", want=3)
+    assert len(calls) == 2, "number-only 口径不得被 id 碰撞提前截断"
+    assert gra._locate_milestone(items, 3)["title"] == "目标里程碑"

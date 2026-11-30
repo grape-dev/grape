@@ -485,6 +485,24 @@ CREATE TABLE IF NOT EXISTS external_identities (
 )
 """
 
+_BETA_APPLY_EMAIL_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_beta_apply_email (
+    id                 TEXT PRIMARY KEY,           -- uuid7（Python 侧生成，禁自增）
+    account_type       VARCHAR(32) NOT NULL DEFAULT '',  -- 申请平台（provider key）
+    account_name_key   VARCHAR(191) NOT NULL DEFAULT '', -- lower(accountName)，认领关联键
+    account_name       VARCHAR(191) NOT NULL DEFAULT '', -- 原始账号名（展示/审计）
+    email_cipher       TEXT NOT NULL DEFAULT '',         -- 已验证的申请邮箱密文（AES-256-GCM，base64；明文不落库）
+    email_hash         VARCHAR(64) NOT NULL DEFAULT '',  -- HMAC-SHA256(小写邮箱)，所有权闸比对/脱敏展示靠它
+    email_verified     INTEGER NOT NULL DEFAULT 0,       -- 1=通过验证码，才可自动同步
+    status             VARCHAR(16) NOT NULL DEFAULT 'pending', -- pending/synced/conflict
+    status_reason      VARCHAR(32) NOT NULL DEFAULT '',        -- 冲突/待定原因（见 auth/beta_apply_email.py）
+    ip                 VARCHAR(64) NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL DEFAULT (datetime('now')),  -- UTC（TTL 判据）
+    consumed_at        TEXT DEFAULT NULL,                        -- 认领/失效时间（UTC）
+    UNIQUE (account_type, account_name_key)
+)
+"""
+
 _VERIFICATION_CODES_DDL = """
 CREATE TABLE IF NOT EXISTS verification_codes (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,

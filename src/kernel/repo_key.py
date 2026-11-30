@@ -6,6 +6,7 @@
 - 业务代码禁止自行拼/剥前缀，统一走本模块。
 """
 
+import contextvars
 import logging
 
 from src.kernel.ports import vcs_cards as _vcs_cards
@@ -15,13 +16,54 @@ from src.kernel.ports import vcs_cards as _vcs_cards
 _log = logging.getLogger("devops-bot")
 
 
-def to_repo_key(owner_repo: str, provider: str = "gitcode") -> str:
-    """owner/repo → gitcode:owner/repo；已带前缀则幂等返回原值。"""
+# 请求级仓库平台上下文：由 API 中间件从 X-Repo-Key 头写入（前端打开某仓时携带）。
+# 仅影响「裸 owner/repo」的默认平台推导，带前缀的输入一律原样尊重——同名仓跨平台
+# 隔离靠这一处收敛，业务代码零改动。
+_REQUEST_REPO_KEY: contextvars.ContextVar = contextvars.ContextVar(
+    "grape_request_repo_key", default="")
+
+
+def set_request_repo_key(repo_key: str):
+    """中间件入口：写入本请求的平台上下文（非带前缀键则不生效）。"""
+    _rk = (repo_key or "").strip()
+    if ":" in _rk and "/" in _rk:
+        return _REQUEST_REPO_KEY.set(_rk)
+    return _REQUEST_REPO_KEY.set("")
+
+
+def reset_request_repo_key(token) -> None:
+    try:
+        _REQUEST_REPO_KEY.reset(token)
+    except Exception:
+        pass
+
+
+def current_request_provider(owner_repo: str = "") -> str:
+    """本请求上下文的平台前缀（无上下文返回空串）。
+
+    只对「同一个仓」生效：请求头里是 A 仓、代码解析的是 B 仓时不套用平台，
+    保持原来的 gitcode 缺省——避免把跨仓操作误导向当前页面的平台。
+    """
+    _rk = _REQUEST_REPO_KEY.get() or ""
+    if ":" not in _rk:
+        return ""
+    _prov, _bare = _rk.split(":", 1)
+    if owner_repo and _bare.strip().lower() != str(owner_repo).strip().lower():
+        return ""
+    return _prov
+
+
+def to_repo_key(owner_repo: str, provider: str = "") -> str:
+    """owner/repo → <provider>:owner/repo；已带前缀则幂等返回原值。
+
+    provider 缺省顺序：显式入参 → 请求上下文（X-Repo-Key）→ gitcode。
+    """
     if not owner_repo:
         return ""
     if ":" in owner_repo:
         return owner_repo
-    return f"{provider}:{owner_repo}"
+    _p = provider or current_request_provider(owner_repo) or "gitcode"
+    return f"{_p}:{owner_repo}"
 
 
 def from_repo_key(repo_key: str) -> str:
@@ -549,6 +591,12 @@ def repo_key_candidates(base: str) -> "list[str]":
     """
     if not base:
         return []
+    # 请求上下文已指定平台（X-Repo-Key）→ 只认该平台，不再跨平台合并候选。
+    # 注意：base 带前缀时（需求中心/自动化任务就是传「平台:owner/repo」）同样要收敛——
+    # 旧实现会把裸部分按全部平台再展开，导致 GitHub 仓页面看到 GitCode 的需求单/任务。
+    _ctx = current_request_provider(from_repo_key(base))
+    if _ctx:
+        return [base if ":" in base else f"{_ctx}:{base}"]
     cands = [base] if ":" not in base else [base]
     stripped = base.split(":", 1)[-1]
     # 候选集与目录兜底走同一入口（端口未绑定 / 端口返回空集都在
@@ -706,6 +754,15 @@ A2A_GATE_ACTIVE_DISPATCH = "A2A_GATE_ACTIVE_DISPATCH"
 A2A_GATE_DUPLICATE_KEY = "A2A_GATE_DUPLICATE_KEY"
 """幂等时间窗内重复键 → 派发门禁跳过。"""
 
+A2A_TARGET_SCENE_NOT_FOUND = "A2A_TARGET_SCENE_NOT_FOUND"
+"""跨流水线交办的目标场景不存在 → 跳过（调用方需修正 target_scene_id）。"""
+
+A2A_TARGET_SCENE_MISSING_NODE = "A2A_TARGET_SCENE_MISSING_NODE"
+"""跨流水线交办的目标场景未配置 target_node 节点 → 跳过（调用方需修正 target_node）。"""
+
+A2A_MISSING_CROSS_PIPELINE_FIELDS = "A2A_MISSING_CROSS_PIPELINE_FIELDS"
+"""跨流水线交办缺少必填 payload 字段（target_scene_id / target_node）→ 400。"""
+
 A2A_GATE_ERROR_CODES = {
     "downstream_running": A2A_GATE_DOWNSTREAM_RUNNING,
     "active_dispatch": A2A_GATE_ACTIVE_DISPATCH,
@@ -734,6 +791,9 @@ A2A_ERROR_CODES = (
     A2A_GATE_DOWNSTREAM_RUNNING,
     A2A_GATE_ACTIVE_DISPATCH,
     A2A_GATE_DUPLICATE_KEY,
+    A2A_TARGET_SCENE_NOT_FOUND,
+    A2A_TARGET_SCENE_MISSING_NODE,
+    A2A_MISSING_CROSS_PIPELINE_FIELDS,
 )
 """全部 A2A 目标仓/门禁错误码（事件终态 / 响应 detail 的唯一枚举）。"""
 

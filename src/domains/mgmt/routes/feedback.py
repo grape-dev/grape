@@ -120,7 +120,7 @@ def _filter_version(raw: str) -> str:
 
 
 # ===== Issue #4588 复审：三列缺位时的运行期降级 =====
-# 迁移 202611270005 失败/未执行时（ALTER 权限、MDL 超时等），新代码的 INSERT/SELECT
+# 迁移 202611270007 失败/未执行时（ALTER 权限、MDL 超时等），新代码的 INSERT/SELECT
 # 若照旧硬写三列，反馈提交与列表会直接 1054 —— 整条反馈链路不可用。
 # 这里进程内探测一次：缺列则先就地补列（迁移 fn 幂等，自愈）；仍缺则降级为
 # 不含三列的老 SQL（反馈主流程可用，渠道/版本/系统暂时为空），并打一次 WARN。
@@ -161,7 +161,7 @@ def _client_ctx_columns_ready() -> bool:
     _CLIENT_CTX_READY = ready
     if not ready:
         log.warning(
-            "feedback: user_feedback 缺客户端上下文三列（迁移 202611270005 未生效？）；"
+            "feedback: user_feedback 缺客户端上下文三列（迁移 202611270007 未生效？）；"
             "本进程降级为不含三列的老 SQL，渠道/版本/系统暂为空。修复迁移后重启即恢复。")
     return ready
 

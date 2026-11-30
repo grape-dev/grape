@@ -322,7 +322,8 @@ def get_issue_skip_terminal_sre(repo_key: str, issue_id: str) -> bool:
         return False
 
 
-def set_issue_scene(repo_key: str, issue_id: str, scene_id: str, scene_user_id: int | None = None):
+def set_issue_scene(repo_key: str, issue_id: str, scene_id: str,
+                    scene_user_id: "int | str | None" = None):
     """写入 Issue 级开发场景（VOD 判定后调用，幂等）。Phase C3：仅写 issue 单表。
 
     scene_user_id=None（默认）= **不覆盖**已有归属人，只更新 scene_id。
@@ -332,6 +333,10 @@ def set_issue_scene(repo_key: str, issue_id: str, scene_id: str, scene_user_id: 
     里永远领不到该任务（无日志、任务永久 queued）。
     与 `set_issue_stage` 的 assignee「只在显式传入时写」（Issue #3646）同款口径：
     显式传 0 仍是「确实没有归属人」，照写；不传则保留旧值。
+
+    Issue #4486：账号 id 自 D105 起是 36 位 UUID 字符串，这里接受 ``str``；
+    调用方传原值即可，不要 ``int()`` 强转（UUID 会抛 ValueError，被上层吞成 None
+    后归属回填静默失效，死锁复发）。
     """
     _fields: dict = {"scene_id": scene_id or ""}
     if scene_user_id is not None:

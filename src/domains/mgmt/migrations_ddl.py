@@ -45,8 +45,7 @@ INSERT_IGNORE_EVENT_ACTION_FILTER = (
 )
 
 # ── 自 db_setup._fn_seed_event_action_filter_once() 下沉 ─────────────
-SELECT_EVENT_ACTION_FILTER__FN_SEED_EVENT_ACTION_FILTER = "SELECT COUNT(*) FROM event_action_filter"
-SELECT_EVENT_ACTION_FILTER = "SELECT COUNT(*) FROM event_action_filter"
+SELECT_EVENT_ACTION_FILTER_KEYS__FN_SEED_EVENT_ACTION_FILTER_ONCE = "SELECT event_type, action FROM event_action_filter"
 
 # ── 自 db_setup._insert_seed_data() 下沉 ─────────────────────────────
 INSERT_IGNORE_EVENT_ROUTE_CONFIG = "INSERT OR IGNORE INTO event_route_config (repo_key, event_type, skill) VALUES (?,?,?)"

@@ -43,20 +43,29 @@ _TERMINAL_STATE_MAP = {
     "failed": ("failed", 1),
     "cancelled": ("cancelled", -1),
     "timeout_failed": ("failed", -1),
+    # Issue #4412：阻塞终态的事件侧仍记 failed（events.status 不扩散新枚举）。
+    "blocked": ("failed", -1),
 }
 
 
 def cascade_event_terminal_state(task_status: str, exit_code: Optional[int] = None) -> Tuple[str, int]:
     """任务终态 → (事件终态, exit_code)。
 
-    覆盖全部 ``TASK_TERMINAL_STATUSES``（completed/failed/cancelled/timeout_failed）。
+    覆盖全部 ``TASK_TERMINAL_STATUSES``（completed/failed/cancelled/timeout_failed/blocked）。
     failed/timeout_failed 的 exit_code 显式非 0：调用方传 0 或空都按非 0 兜底，
     避免「失败被记成成功」。未知状态回退 failed/-1（**不再**写 completed/0）。
     """
     _st = (task_status or "").strip()
     _ev, _ec = _TERMINAL_STATE_MAP.get(_st, ("failed", -1))
     if _ev == "completed":
-        return "completed", 0
+        # Issue #4902 复审（规则 6/1）：completed 也必须保留原始 exit_code——
+        # 信号终止但有产出的任务以 completed + 负 exit_code 写入，恒归零会把
+        # 「completed 但未成功」抹成 completed/0，事件级与 task 级口径分裂。
+        try:
+            _completed_exit = int(exit_code) if exit_code is not None else 0
+        except (TypeError, ValueError):
+            _completed_exit = 0
+        return "completed", _completed_exit
     if _ev == "cancelled":
         # 保持 #587 语义：cancel 恒 exit_code=-1（cancel 不作为业务通过）
         return "cancelled", -1

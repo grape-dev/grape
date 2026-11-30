@@ -213,9 +213,17 @@ class TestMarketSaveScope:
 
 
 class TestMarketApplyScope:
-    """R2：应用市场模板以应用者身份复核——user scope 一律 400（#1758 含本人）。"""
+    """R2：Issue #4041 起，市场应用把 user 档技能剥离为 skill_pending，不再 400。"""
 
-    def test_apply_market_rejects_other_user_skill(self):
+    def _node_row(self, repo_key, scene_id):
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT nodes_json FROM devops_pipeline_scene "
+                "WHERE scene_id=? AND repo_key=?", (scene_id, repo_key)).fetchone()
+        assert row and row[0]
+        return json.loads(row[0])
+
+    def test_apply_market_strips_other_user_skill(self):
         from src.domains.mgmt.routes.scenes import apply_market_scene
         owner, repo = _unique_owner(), _unique_suffix()
         repo_key = f"gitcode:{owner}/{repo}"
@@ -227,23 +235,23 @@ class TestMarketApplyScope:
                 f"m-{_unique_suffix()}", repo_key,
                 [{"id": "issue", "tag": "issue", "skill": sname, "enabled": True}],
                 source_user_id=99)
-            with pytest.raises(HTTPException) as ei:
-                apply_market_scene(
-                    market_id, user={"username": "me", "id": 1},
-                    owner=owner, repo=repo)
-            assert ei.value.status_code == 400
-            detail = ei.value.detail
-            assert "scope 不匹配" in detail["message"] and sname in detail["message"]
-            assert detail["violations"][0]["node_id"] == "issue"
-            assert detail["violations"][0]["actual_scope"] == "user"
+            resp = apply_market_scene(
+                market_id, user={"username": "me", "id": 1},
+                owner=owner, repo=repo)
+            assert resp["cleared_skills"] == [
+                {"node_id": "issue", "skill": sname, "owner": "other"}]
+            node = self._node_row(repo_key, resp["scene_id"])[0]
+            assert node["skill_pending"] == sname
+            assert node["skill"] == ""
+            assert int(node.get("skill_id") or 0) == 0
         finally:
             _cleanup_repo(repo_key)
             if market_id:
                 _delete_market(market_id)
             _delete_skill(sname)
 
-    def test_apply_market_rejects_applicant_own_user_skill(self):
-        """#1758 固定口径：应用者本人 user 技能同样拒绝（repo 场景全仓共享）。"""
+    def test_apply_market_strips_applicant_own_user_skill(self):
+        """应用者本人的 user 技能同样剥离（个人资产不随模板跨仓携带）。"""
         from src.domains.mgmt.routes.scenes import apply_market_scene
         owner, repo = _unique_owner(), _unique_suffix()
         repo_key = f"gitcode:{owner}/{repo}"
@@ -255,15 +263,13 @@ class TestMarketApplyScope:
                 f"m-{_unique_suffix()}", repo_key,
                 [{"id": "issue", "tag": "issue", "skill": sname, "enabled": True}],
                 source_user_id=1)
-            with pytest.raises(HTTPException) as ei:
-                apply_market_scene(
-                    market_id, user={"username": "me", "id": 1},
-                    owner=owner, repo=repo)
-            assert ei.value.status_code == 400
-            detail = ei.value.detail
-            assert "scope 不匹配" in detail["message"] and sname in detail["message"]
-            assert detail["skill_scope"] == "user"
-            assert detail["scene_scope"] == "repo"
+            resp = apply_market_scene(
+                market_id, user={"username": "me", "id": 1},
+                owner=owner, repo=repo)
+            assert resp["cleared_skills"][0]["skill"] == sname
+            node = self._node_row(repo_key, resp["scene_id"])[0]
+            assert node["skill_pending"] == sname
+            assert node["skill"] == ""
         finally:
             _cleanup_repo(repo_key)
             if market_id:

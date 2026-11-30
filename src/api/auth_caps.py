@@ -11,7 +11,12 @@
 - repo_session     : 可调用 session-only 端点（git-repo 代理 / workspace / git-credential），
                      并应接受 repo 域校验。worker 会话与接管会话都有。
 - agent_self       : 可调用"agent 自证"端点（tasks/current、self-complete、awaiting-input、
-                     pending-review/review-pass、session-bound scene）。仅 worker 会话有。
+                     pending-review、session-bound scene）。仅 worker 会话有。
+- review_decide    : 可调用"审核决策"端点（review-pass / review-reject）。worker 会话与接管会话
+                     都有——Issue #4359：本地 qa 用 tko_ 接手审批卡点后要能真实落 review 状态，
+                     但该能力**只覆盖这两个端点**，其余 agent_self 端点（pending-review /
+                     awaiting-input）仍只认 tk_。新增/收紧 review 端点时必须改这里，不得再按
+                     auth_type 字面量判定。
 - user_scope       : 可调用"人"才能做的账户/平台管理端点（user_only）。API Key / JWT / internal 有。
 - interactive_only : 必须是交互登录（JWT）。改密码、换邮箱等。
 
@@ -34,23 +39,46 @@ INTERNAL: Final[str] = "internal"            # 平台内部调用（autopilot �
 # ---- 能力位 ----
 REPO_SESSION: Final[str] = "repo_session"
 AGENT_SELF: Final[str] = "agent_self"
+REVIEW_DECIDE: Final[str] = "review_decide"
 USER_SCOPE: Final[str] = "user_scope"
 INTERACTIVE_ONLY: Final[str] = "interactive_only"
+
+# ---- 动作级 scope（S-2）：能力位只回答“能不能进这一类”，动作级再回答“能做哪一步” ----
+REPO_READ: Final[str] = "repo:read"
+REPO_PUSH: Final[str] = "repo:push"
+PR_CREATE: Final[str] = "pr:create"
+PR_COMMENT: Final[str] = "pr:comment"
+ISSUE_COMMENT: Final[str] = "issue:comment"
+REVIEW_ACTION: Final[str] = "review:decide"
+REPO_MERGE: Final[str] = "repo:merge"
+USER_MANAGE: Final[str] = "user:manage"
 
 _DENY: Final[dict[str, bool]] = {
     REPO_SESSION: False,
     AGENT_SELF: False,
+    REVIEW_DECIDE: False,
     USER_SCOPE: False,
     INTERACTIVE_ONLY: False,
 }
 
 #: 能力矩阵（唯一事实源）。改这里必须同步 tests/test_auth_caps.py。
 CAPABILITIES: Final[dict[str, dict[str, bool]]] = {
-    SESSION_TOKEN: {REPO_SESSION: True,  AGENT_SELF: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False},
-    TAKEOVER:      {REPO_SESSION: True,  AGENT_SELF: False, USER_SCOPE: False, INTERACTIVE_ONLY: False},
-    API_KEY:       {REPO_SESSION: False, AGENT_SELF: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
-    JWT:           {REPO_SESSION: False, AGENT_SELF: False, USER_SCOPE: True,  INTERACTIVE_ONLY: True},
-    INTERNAL:      {REPO_SESSION: False, AGENT_SELF: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
+    SESSION_TOKEN: {REPO_SESSION: True,  AGENT_SELF: True,  REVIEW_DECIDE: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False},
+    TAKEOVER:      {REPO_SESSION: True,  AGENT_SELF: False, REVIEW_DECIDE: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False},
+    API_KEY:       {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
+    JWT:           {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: True},
+    INTERNAL:      {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
+}
+
+#: 动作级 scope 表（S-2）。只给“最小可完成动作”，不给整类权限。
+SCOPES: Final[dict[str, frozenset[str]]] = {
+    SESSION_TOKEN: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
+                              ISSUE_COMMENT, REVIEW_ACTION}),
+    TAKEOVER: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
+                         ISSUE_COMMENT, REVIEW_ACTION}),
+    API_KEY: frozenset({USER_MANAGE, REPO_MERGE}),
+    JWT: frozenset({USER_MANAGE, REPO_MERGE}),
+    INTERNAL: frozenset({USER_MANAGE, REPO_READ, REPO_MERGE}),
 }
 
 _warned: set[str] = set()
@@ -73,6 +101,16 @@ def capabilities_of(auth_type: str | None) -> dict[str, bool]:
 def has_capability(user: dict | None, cap: str) -> bool:
     """当前 user 是否具备某能力位。"""
     return bool(capabilities_of(auth_type_of(user)).get(cap))
+
+
+def has_scope(user: dict | None, scope: str) -> bool:
+    """当前 user 是否具备某动作级 scope；未知 token 类型返回 False。"""
+    _t = auth_type_of(user)
+    row = SCOPES.get(_t)
+    if row is None:
+        _warn_unknown(_t)
+        return False
+    return scope in row
 
 
 def require_capability(cap: str):
@@ -105,6 +143,8 @@ def _resolve_user():
 _MESSAGES: Final[dict[str, str]] = {
     USER_SCOPE: "Session token not allowed on this endpoint (account/platform management)",
     AGENT_SELF: "This endpoint is for the executing agent session only",
+    REVIEW_DECIDE: ("This endpoint is for review decisions: worker session (tk_) "
+                    "or takeover session (tko_)"),
     REPO_SESSION: "This endpoint requires a repo-scoped session credential",
     INTERACTIVE_ONLY: ("This endpoint requires interactive login (JWT). "
                        "API keys and session tokens are not allowed."),

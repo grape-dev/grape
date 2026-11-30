@@ -85,17 +85,37 @@ class TestProcessChatAsync:
         with db_lock:
             db.cursor().execute("DELETE FROM repo_im_group_binding WHERE im_chat_id='chat_1'")
             db.commit()
-        with patch("src.domains.runtime.im.handler_async.detect_bind_intent", return_value="owner/repo"):
-            with patch("src.domains.runtime.im.handler_async._send_card_reply", new=AsyncMock(return_value=True)) as m_card:
-                api = asyncio.run(_run("绑定到 owner/repo"))
-                m_card.assert_called_once()
+        # 绑定入口校验（im-bind-repo-validation）：目标仓库必须在操作者名下可托管清单里，
+        # 这里把 cli_chat 的安装归属人 + owner/repo 造出来，让"检测到绑定意图 → 落库 → 回卡"
+        # 的主路径继续被覆盖（拒绝路径见 tests/runtime/im/test_im_bind_repo_validation.py）。
+        from src.domains.runtime.im.engine_wiring import sync_installation
+        _uid = "chat_bind_uid"
+        sync_installation("user", owner_user_id=_uid, app_id="cli_chat",
+                          app_secret="s", channel_type="feishu")
         with db_lock:
-            row = db.cursor().execute(
-                "SELECT repo_key FROM repo_im_group_binding WHERE im_chat_id='chat_1'").fetchone()
-        assert row and "owner/repo" in row[0]
-        with db_lock:
-            db.cursor().execute("DELETE FROM repo_im_group_binding WHERE im_chat_id='chat_1'")
+            c = db.cursor()
+            c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+                      "VALUES (?, 'gitcode:owner/repo', 'owner', 'repo', 1, 1)", (_uid,))
+            c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+                      "VALUES ('gitcode:owner/repo', 'owner', 'repo', 'owner/repo')")
             db.commit()
+        try:
+            with patch("src.domains.runtime.im.handler_async.detect_bind_intent", return_value="owner/repo"):
+                with patch("src.domains.runtime.im.handler_async._send_card_reply", new=AsyncMock(return_value=True)) as m_card:
+                    api = asyncio.run(_run("绑定到 owner/repo"))
+                    m_card.assert_called_once()
+            with db_lock:
+                row = db.cursor().execute(
+                    "SELECT repo_key FROM repo_im_group_binding WHERE im_chat_id='chat_1'").fetchone()
+            assert row and "owner/repo" in row[0]
+        finally:
+            with db_lock:
+                c = db.cursor()
+                c.execute("DELETE FROM repo_im_group_binding WHERE im_chat_id='chat_1'")
+                c.execute("DELETE FROM user_repos WHERE user_id=?", (_uid,))
+                c.execute("DELETE FROM managed_repos WHERE repo_key='gitcode:owner/repo'")
+                c.execute("DELETE FROM grape_t_channel_installation WHERE legacy_app_id='cli_chat'")
+                db.commit()
 
     def test_clean_intent_called(self):
         """'清除会话缓存' should route to /clean command."""

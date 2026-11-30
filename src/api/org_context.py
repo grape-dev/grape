@@ -69,7 +69,7 @@ def resolve_org_context(request: Request, user_id: str) -> str:
     else:
         # 校验成员关系
         if not is_org_member(user_id, org_id):
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "不是该组织的成员"})
+            raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ORG_NOT_MEMBER", "message": "不是该组织的成员"})
 
     return org_id
 

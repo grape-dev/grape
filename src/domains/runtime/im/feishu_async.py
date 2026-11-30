@@ -254,6 +254,8 @@ class FeishuAsync:
     def __init__(self, session: aiohttp.ClientSession = None):
         self._session = session
         self._own_session = session is None
+        # chat_id → (过期时间, 是否群)：卡片回调解析层拿不到 chat_type，只能回查会话
+        self._chat_kind_cache: dict = {}
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -706,17 +708,23 @@ class FeishuAsync:
             log.warning(f"[{ctx.name}] update_card_by_token error: {e}")
         return False
 
-    async def send_quick_cmd_card(self, ctx: BotContext, open_id: str) -> str:
+    async def send_quick_cmd_card(self, ctx: BotContext, open_id: str,
+                                  chat_id: str = "") -> str:
             """发送欢迎卡片，包含快捷命令按钮
 
             用户点击按钮 → 飞书推送 card.action.trigger 事件 →
             _parse_card_action 解析 cmd → 等同于输入命令文本
+
+            chat_id 非空时发到该会话（群里点帮助要在群里看得见回执），
+            否则发到用户私聊。
             """
             token = await self._ensure_token(ctx)
             if not token:
                 return ""
             session = await self._get_session()
-            url = f"{FEISHU_BASE}/im/v1/messages?receive_id_type=open_id"
+            _target = chat_id or open_id
+            _id_type = "chat_id" if chat_id else "open_id"
+            url = f"{FEISHU_BASE}/im/v1/messages?receive_id_type={_id_type}"
             buttons = [
                 {"tag": "button", "text": {"tag": "plain_text", "content": "📖 帮助"}, "value": {"cmd": "/help"}},
                 {"tag": "button", "text": {"tag": "plain_text", "content": "🔄 新建对话"}, "value": {"cmd": "/new"}},
@@ -739,7 +747,7 @@ class FeishuAsync:
                 ],
             }
             payload = {
-                "receive_id": open_id,
+                "receive_id": _target,
                 "msg_type": "interactive",
                 "content": json.dumps(card, ensure_ascii=False),
             }
@@ -749,7 +757,7 @@ class FeishuAsync:
                     data = await resp.json()
                     msg_id = data.get("data", {}).get("message_id", "")
                     ctx.metrics.messages_sent += 1
-                    log.info(f"[{ctx.name}] send_quick_cmd_card sent to {open_id[:20]}: msg_id={msg_id[:20]}")
+                    log.info(f"[{ctx.name}] send_quick_cmd_card sent to {_id_type}:{_target[:20]}: msg_id={msg_id[:20]}")
                     return msg_id
             except Exception as e:
                 ctx.metrics.messages_failed += 1
@@ -795,6 +803,64 @@ class FeishuAsync:
         except Exception as e:
             log.warning(f"[{ctx.name}] add_reaction failed: {e}")
         return False
+
+    # 群/私聊类型缓存：会话类型只在「群转私聊」这类极端场景变化，陈旧 10 分钟可接受；
+    # 条目上限按单进程活跃会话规模的保守取值，超出按过期时间清理，不无限增长。
+    _CHAT_KIND_TTL = 600
+    _CHAT_KIND_MAX = 500
+
+    async def is_group_chat(self, ctx: BotContext, chat_id: str) -> bool:
+        """会话是不是群（卡片回调里只能回查：解析层拿不到 chat_type）。
+
+        卡片回调事件（card.action.trigger）只有 context.open_chat_id，没有 chat_type，
+        旧的解析两处都写死 "p2p"，于是群里点「帮助」按钮被当成私聊、卡片发到点击人私聊。
+        这里用 GET /open-apis/im/v1/chats/{chat_id} 回查会话：群返回 chat_mode=group/topic，
+        p2p 会话不是群。查不到（无 token / 网络失败 / 错误码）一律按私聊处理——与旧行为一致，
+        最多是回执不到位，不会把卡片发进别人的会话。
+
+        结果按 (chat_id) 缓存 10 分钟（含否定结果），一次点击最多一次调用。
+        """
+        if not chat_id:
+            return False
+        now = time.time()
+        hit = self._chat_kind_cache.get(chat_id)
+        if hit and hit[0] > now:
+            return hit[1]
+        token = await self._ensure_token(ctx)
+        if not token:
+            return False
+        session = await self._get_session()
+        url = f"{FEISHU_BASE}/im/v1/chats/{chat_id}"
+        headers = {"Authorization": f"Bearer {token}"}
+        is_group = False
+        try:
+            async with session.get(url, headers=headers) as resp:
+                data = await resp.json()
+            code = int(data.get("code") or 0)
+            mode = str((data.get("data") or {}).get("chat_mode") or "")
+            if code == 0:
+                # chat_mode: group / topic / p2p；缺字段时按「能查到就是群」判
+                is_group = mode != "p2p" if mode else True
+                log.debug(f"[{ctx.name}] chat info {chat_id[:12]} mode={mode or '-'} → "
+                          f"{'group' if is_group else 'p2p'}")
+            else:
+                log.debug(f"[{ctx.name}] chat info {chat_id[:12]} code={code} → 按私聊处理")
+        except Exception as e:  # noqa: BLE001 - 回查失败按私聊处理，不影响命令本身
+            log.warning(f"[{ctx.name}] chat info failed: {e}")
+            return False
+        if len(self._chat_kind_cache) > self._CHAT_KIND_MAX:
+            self._chat_kind_cache = {k: v for k, v in self._chat_kind_cache.items() if v[0] > now}
+        self._chat_kind_cache[chat_id] = (now + self._CHAT_KIND_TTL, is_group)
+        return is_group
+
+    async def chat_is_group(self, ctx: BotContext, chat_id: str) -> bool:
+        """`is_group_chat` 的门面别名。
+
+        legacy 出站模式（GRAPE_IM_EGRESS_MODE=legacy）下 handler 收到的 egress 就是
+        本类实例，它只认 `chat_is_group`；缺这个别名会抛 AttributeError，被 handler
+        兜成「按私聊处理」——回滚路径上群内点帮助又退回旧行为。
+        """
+        return await self.is_group_chat(ctx, chat_id)
 
     async def get_chat_members(self, ctx: BotContext, chat_id: str) -> list:
         """获取群聊全部成员（分页），返回规范化的 [{name, open_id}]。
@@ -918,6 +984,31 @@ class FeishuAsync:
         except Exception as e:
             log.warning(f"[{ctx.name}] get_user_name failed: {e}")
         return ""
+
+    async def get_bot_open_id(self, ctx: BotContext) -> tuple[str, str]:
+        """GET /open-apis/bot/v3/info → (bot_open_id, bot_user_id)。
+
+        群消息「是否 @ 了本机器人」的唯一权威依据：事件里 mentions[].id.open_id
+        是 app 级 open_id，必须拿本 app 自己的 open_id 去比。失败返回 ("", "")，
+        调用方按"身份未知"降级处理（不拦消息）。
+        """
+        token = await self._ensure_token(ctx)
+        if not token:
+            return "", ""
+        session = await self._get_session()
+        url = f"{FEISHU_BASE}/bot/v3/info"
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            async with session.get(url, headers=headers) as resp:
+                data = await resp.json()
+                bot = data.get("bot") or {}
+                if data.get("code") not in (0, None):
+                    log.warning(f"[{ctx.name}] bot/v3/info code={data.get('code')} msg={data.get('msg')}")
+                return str(bot.get("open_id") or ""), str(bot.get("user_id") or "")
+        except Exception as e:   # noqa: BLE001 - 身份查询失败即降级为"未知"，不抛给调用方
+            log.warning(f"[{ctx.name}] get_bot_open_id failed: {e}")
+        return "", ""
+
 
 def parse_ws_message(raw: str) -> dict | None:
     """解析飞书 WS 原始 JSON 消息，返回标准化的消息 dict 或 None"""
@@ -1091,6 +1182,31 @@ def _parse_card_action(event_data: dict) -> dict | None:
         # 供"卡片原地状态流转"方案（选问题→选场景→确认 同一张卡）使用
         "_action_token": str(event.get("token") or "")[:200],
     }
+
+async def _resolve_card_chat_type(ctx, api, parsed: dict) -> dict:
+    """卡片回调事件里没有 chat_type（解析层只能写死 p2p），按会话回查后写回 group。
+
+    飞书的 card.action.trigger 只给 operator / context.open_chat_id，没有群/私聊标志，
+    旧解析两处都填 "p2p"，于是「群里点帮助按钮」被当成私聊。这里在分发前回查一次会话
+    （api.is_group_chat 自带 10 分钟缓存），查不到就保持 p2p —— 与旧行为一致。
+    """
+    if not parsed or not parsed.get("_action_token"):
+        return parsed
+    if str(parsed.get("chat_type") or "") != "p2p":
+        return parsed
+    chat_id = str(parsed.get("chat_id") or "")
+    if not chat_id:
+        return parsed
+    fn = getattr(api, "is_group_chat", None)
+    if not callable(fn):
+        return parsed
+    try:
+        if await fn(ctx, chat_id):
+            parsed["chat_type"] = "group"
+    except Exception as e:  # noqa: BLE001 - 回查失败保持旧口径（按私聊），不影响命令
+        log.warning(f"[{getattr(ctx, 'name', '')}] resolve card chat_type failed: {e}")
+    return parsed
+
 
 def _parse_event(event_data: dict) -> dict | None:
     """从飞书事件 JSON 提取标准化消息 dict"""
@@ -1425,6 +1541,9 @@ async def run_bot(ctx: BotContext, api: FeishuAsync,
                                     log.info(f"[WS] card action parsed: cmd={parsed['text'][:30]}")
                             if not parsed or not parsed.get("text"):
                                 continue
+                        # 卡片回调没有 chat_type：群里点按钮必须按群处理（群里要看到回执）
+                        if parsed.get("_action_token"):
+                            await _resolve_card_chat_type(ctx, api, parsed)
 
                         msg_id = parsed.get("message_id", "")
                         if msg_id:

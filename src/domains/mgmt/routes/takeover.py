@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from src.api.deps import check_repo_access, require_no_session_token, require_user_or_takeover
+from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.config import log
 # 接管服务走 owner 域 public 门面（原 import runtime.engine.takeover 内部模块）
 from src.domains.runtime import public as svc
@@ -228,7 +229,7 @@ def takeover_progress(session_id: str, body: ProgressBody,
         #  ① 用户（面板/grape_ key）：必须是会话所属用户；
         #  ② 本地会话自己（tko_ token）：只允许上报"自己这条接管"的进展
         #     —— 否则 agent 无法把进展写回平台（它没有 user_scope，这是设计使然）。
-        if str(user.get("auth_type") or "") == "takeover":
+        if is_takeover_session(user):
             from src.kernel.auth_sdk.auth_token import takeover_session_key as _tko_key
             if str(user.get("session_key") or "") != _tko_key(sess.get("task_id") or ""):
                 raise svc.TakeoverError(403, "not_owner", "该接管 token 不属于此会话")
@@ -238,6 +239,11 @@ def takeover_progress(session_id: str, body: ProgressBody,
         svc.assert_run_generation(sess, body.generation)
         if sess.get("status") != svc.takeover_active_status():
             raise svc.TakeoverError(409, "not_active", f"接管会话已结束（{sess.get('status')}）")
+        # Issue #4361/P1：request-finish 之后进入确认等待，禁止继续上报进展；
+        # 否则 agent 可以在等用户确认期间继续改工作区/写结论，确认页面看到的内容会漂移。
+        if int(sess.get("finish_requested_at") or 0) > 0:
+            raise svc.TakeoverError(409, "finish_pending",
+                                    "已完成申请，等待用户确认；确认前不能再写进展")
         res = svc.append_takeover_messages(task_id=sess.get("task_id") or "",
                                            entries=body.messages,
                                            actor=user.get("username") or str(user.get("id") or "user"))
@@ -253,7 +259,15 @@ def takeover_progress(session_id: str, body: ProgressBody,
         _lease = svc.renew_takeover_lease(sess) or {}
         if body.summary:
             log.info(f"takeover {session_id} progress: {body.summary[:160]}")
-        return {"ok": True, **res, **({"lease": _lease} if _lease else {})}
+        # 自动续期：progress 是 agent 的既有心跳路径；剩余 <15min 时静默把 token
+        # 延时到 now+1h（4h 硬上限），不换 token 字符串，也不需要客户端再取一次。
+        _renew = {}
+        try:
+            _renew = svc.renew_takeover_session(session_id=session_id, user=user) or {}
+        except Exception as _e:  # noqa: BLE001 - 续期失败不阻断进展上报
+            log.warning(f"takeover progress: auto renew failed: {_e}")
+        return {"ok": True, **res, **({"lease": _lease} if _lease else {}),
+                **({"renew": _renew} if _renew else {})}
     except svc.TakeoverError as e:
         return _err(e)
 

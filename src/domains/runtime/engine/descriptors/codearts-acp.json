@@ -1,0 +1,35 @@
+{
+  "canonical": "codearts-acp",
+  "aliases": [],
+  "protocol": "acp",
+  "discover": {
+    "cli": "codearts",
+    "pip": "codearts-cli",
+    "capability": "codearts_acp"
+  },
+  "display": {
+    "name": "CodeArts (ACP)",
+    "page_type": "codearts",
+    "dot_color": "#f59e0b",
+    "device_types": false,
+    "icon": "/static/img/engines/codearts.jpg"
+  },
+  "probe": {
+    "mode": "acp_handshake",
+    "command": [
+      "codearts",
+      "acp"
+    ],
+    "impl": "codearts_acp"
+  },
+  "model_config_path": "~/.codeartsdoer/codearts_cli.json",
+  "usage_retry": false,
+  "device_known": true,
+  "capabilities": {
+    "sandbox_installable": false
+  },
+  "usage": {
+    "mode": "none"
+  },
+  "sandbox": {}
+}

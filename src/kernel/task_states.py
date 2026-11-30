@@ -6,5 +6,7 @@ not import domains (check-arch R1), so the vocabulary lives here and the
 domain references it, not the other way round.
 """
 
-TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled", "timeout_failed")
+# blocked（Issue #4412）：阻塞类错误（401/403/缺配置）的终态——与慢/排队区分，
+# 修好凭据/权限/配置后由人工「重置并重试」，不属于可自动重试的瞬时失败。
+TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled", "timeout_failed", "blocked")
 ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running", "pending_self_report")

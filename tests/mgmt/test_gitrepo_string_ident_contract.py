@@ -102,7 +102,7 @@ def test_gitee_string_ident_labels_update(gitee_client):
     """A2A 链标签更新（PATCH issues）。"""
     client, calls = gitee_client
     r = client.patch(f"/api/git-repo/{OWNER}/{REPO}/issues/{STR_IDENT}",
-                     json={"labels": "resolved"})
+                     json={"labels": ["resolved"]})
     assert r.status_code == 200, r.text
     assert f"/issues/{STR_IDENT}" in calls[-1]["url"]
 

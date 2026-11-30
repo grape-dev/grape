@@ -10,7 +10,8 @@
   对外 API 与历史私有助手的名字（其它模块与存量测试依赖它们作为 patch 点）。
 
 验证码按场景隔离：register / reset_password / set_password / change_email /
-unlock_account 等。哈希存储（不存明文）。原子标记已使用：``UPDATE ... WHERE used=0``。
+unlock_account / beta_apply（Issue #4481 内测申请邮箱）等。哈希存储（不存明文）。
+原子标记已使用：``UPDATE ... WHERE used=0``。
 
 口径要点：
 - A  UTC 时间串按 UTC 解析（``calendar.timegm``），东八区下不再秒过期。
@@ -63,6 +64,7 @@ SCENES = frozenset({
     "unlock_account",
     "delete_account",
     "oauth_associate",
+    "beta_apply",
 })
 
 

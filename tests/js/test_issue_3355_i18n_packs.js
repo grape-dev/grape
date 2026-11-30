@@ -62,7 +62,7 @@ check('占位符插值契约：{{msg}} 成对出现在双包', function () {
 });
 
 check('语言包缓存版本刷新（56 → 57，老客户端失效刷新一次）', function () {
-  const m = SHELL.match(/__I18N_CACHE_VER__ ?= ?'(\d+)'/);
+  const m = SHELL.match(/__I18N_CACHE_VER__='(\d+)'/);
   assert.ok(m, 'shell/index.html 应有 __I18N_CACHE_VER__');
   assert.ok(parseInt(m[1], 10) >= 57, '缓存版本应 ≥57（当前 ' + m[1] + '）');
 });

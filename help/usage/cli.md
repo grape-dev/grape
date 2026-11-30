@@ -87,12 +87,12 @@ grape git log --oneline -5
 | 组 | 条数 | 用途 |
 |----|------|------|
 | `settings` | 38 | 平台与 Agent 设置、凭据、引擎、事件配置 |
-| `scenes` | 31 | 场景模板与套用（含 advanced） |
+| `scenes` | 32 | 场景模板与套用（含 advanced、节点级换技能） |
 | `git-repo` | 30 | 平台侧仓库 API：分支、提交、文件、Issue/PR、标签、里程碑 |
 | `issues` | 27 | Issue 卡片、状态流转、待输入/待评审 |
 | `obs` | 22 | 可观测性：告警、日志源、探活 |
 | `runtime` | 21 | Worker runtime：机器、引擎、凭据、批量操作 |
-| `repos` | 19 | 仓库注册、检查、机器人配置 |
+| `repos` | 20 | 仓库注册、检查、机器人配置、默认场景 |
 | `chat` | 17 | 对话、会话、消息、微信登录 |
 | `skills` | 16 | 技能上传、分类、转换、Agent 绑定 |
 | `events` | 14 | 事件列表、详情、重派、终止、thread |
@@ -130,6 +130,7 @@ query/path 参数变成 `--<name>`，`requestBody` 变成 `--json '<JSON>'`。
 
 ## 给 Agent 用
 
+- **仓库作用域参数**：`grape skills list --repo "$REPO_FULL_NAME"`。仓库定位统一用 `--repo "owner/repo"`；`$REPO_FULL_NAME` 即无 provider 前缀的 `owner/repo` 形式（如需指定平台，可加可选 `gitcode:`/`github:` 前缀）。**无独立 `--owner`**——owner 已含在 repo 全名中，列表按 repo 过滤、按调用方身份鉴权，不做 owner 派生，避免越权与歧义。变量映射：注入的 `REPO_OWNER` = owner、`REPO_NAME` = 仓库名、`REPO_FULL_NAME` = `owner/repo` 全名。
 - **机器可读**：`--json-out` 单行 JSON；失败时退出码非 0，不用解析报错文本。
 - **轮询任务**：`grape tasks wait --task-id 56 --timeout 120 --interval 3`，直到
   `completed` / `failed` / `cancelled` 才返回。

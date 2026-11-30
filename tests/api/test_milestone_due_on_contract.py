@@ -40,7 +40,10 @@ def _mock_transport(monkeypatch):
     def fake_req(provider, method, url, token, payload=None):
         calls.append({"provider": provider, "method": method,
                       "url": url, "payload": payload})
-        return {"number": 1070827, "title": "probe", "state": "active"}
+        # 回读/响应按写入 payload 回显 due_on（族②写后校验语义兼容）
+        _due = (payload or {}).get("due_on") if isinstance(payload, dict) else None
+        return {"number": 1070827, "title": "probe", "state": "active",
+                **({"due_on": _due} if _due else {})}
 
     monkeypatch.setattr(gra, "_vcs_req", fake_req)
     monkeypatch.setattr(gra, "_repo_token", lambda *a, **k: "tok")
@@ -118,10 +121,13 @@ def test_update_milestone_due_on_dialect_normalized(monkeypatch):
     gra.update_milestone("example-user", "example-repo", "1070827",
                          gra.MilestoneUpdateBody(due_on="2026-12-11T23:59:59Z"),
                          user=_USER, p="gitcode")
-    assert calls[0]["payload"]["due_on"] == "2026-12-11", "v5 侧截日期（create 同口径）"
+    # Issue #2908：GitCode PATCH 前会按 number GET 回填 title，取 PATCH 校验 due_on 方言
+    patch = next(c for c in calls if c["method"] == "PATCH")
+    assert patch["payload"]["due_on"] == "2026-12-11", "v5 侧截日期（create 同口径）"
     calls = _mock_transport(monkeypatch)
     gra.update_milestone("example-user", "example-repo", "1070827",
                          gra.MilestoneUpdateBody(due_on="2026-12-11"),
                          user=_USER, p="github")
-    assert calls[0]["payload"]["due_on"] == "2026-12-11T00:00:00Z", (
+    patch = next(c for c in calls if c["method"] == "PATCH")
+    assert patch["payload"]["due_on"] == "2026-12-11T00:00:00Z", (
         "github 侧补时间（create 同口径）")

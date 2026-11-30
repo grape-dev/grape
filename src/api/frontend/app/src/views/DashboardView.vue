@@ -84,6 +84,9 @@
                       node.skill_display_name || node.skill || t('select_skill')
                     }}</span>
                   </button>
+                  <span v-if="node.is_user_skill" class="dbv-skill-badge">{{
+                    t('dv2.skill_user_badge', { owner: node.skill_owner || '-' })
+                  }}</span>
                 </template>
                 <span v-else class="ap-nd-none">{{ t('agent_disabled') }}</span>
               </div>
@@ -216,20 +219,38 @@
           </button>
         </div>
         <div class="dbv-advsec dbv-advsep">
-          <div class="dbv-advsec-t">关联仓库</div>
-          <div class="dbv-advsec-d">
-            配置关联仓库后，一次需求开发可同时操作多个仓库，开发完成后向每个有改动的仓库分别提交 PR
+          <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
+          <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
+          <div class="dbv-lrsearchwrap">
+            <input
+              v-model="linkedRepoSearch"
+              type="search"
+              class="dbv-lrsearch"
+              :aria-label="t('linked_repo_search_placeholder')"
+              :placeholder="t('linked_repo_search_placeholder')"
+            />
+            <button
+              v-if="linkedRepoSearch"
+              class="dbv-branch-search-clear"
+              :aria-label="t('scene_search_clear')"
+              @click="linkedRepoSearch = ''"
+            >
+              ✕
+            </button>
           </div>
           <div class="dbv-cflist">
             <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
               <select v-model="lr.repoKey" class="dbv-lrrepo" @change="loadLinkedBranches(i)">
-                <option value="">选择仓库</option>
+                <option value="">{{ t('linked_repo_select') }}</option>
+                <option v-if="!linkedRepoFilteredOptions.length" disabled value="">
+                  {{ t('linked_repo_no_match') }}
+                </option>
                 <option
-                  v-for="r in linkedRepoOptions"
+                  v-for="r in linkedRepoFilteredOptions"
                   :key="r.repo_key || r.full_name"
                   :value="r.repo_key || r.full_name"
                 >
-                  {{ r.full_name }}
+                  {{ r.is_favorite ? '★ ' : '' }}{{ r.full_name }}
                 </option>
               </select>
               <select v-model="lr.branch" class="dbv-lrbranch">
@@ -241,7 +262,7 @@
               <button class="dbv-cfdel" @click="linkedRepos.splice(i, 1)">×</button>
             </div>
           </div>
-          <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ 添加关联仓库</button>
+          <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ {{ t('linked_repo_add') }}</button>
         </div>
       </div>
     </template>
@@ -259,6 +280,9 @@
           <div class="dbv-headrow">
             <div class="dbv-scene-icon">{{ detailIcon }}</div>
             <div class="dbv-headfields">
+              <span v-if="detailUserSkillBadge" class="dbv-skill-badge">{{
+                detailUserSkillBadge
+              }}</span>
               <div v-if="!inlineEdit" class="dbv-name-display" @click="enterInlineEdit('name')">
                 {{ detail.display_name || detail.name }}
               </div>
@@ -267,6 +291,7 @@
                 v-model="inlineName"
                 class="dbv-name-input"
                 @keyup.enter="saveInlineEdit('name')"
+                @blur="onInlineBlur('name')"
               />
               <div v-if="!inlineEditDesc" class="dbv-desc-display" @click="enterInlineEdit('desc')">
                 <template v-if="detail.description">{{ detail.description }}</template>
@@ -277,6 +302,7 @@
                 v-model="inlineDesc"
                 class="dbv-desc-input"
                 @keyup.enter="saveInlineEdit('desc')"
+                @blur="onInlineBlur('desc')"
               />
             </div>
             <div class="dbv-deployglobe">
@@ -348,15 +374,6 @@
             </div>
           </div>
           <div class="ap-grid">
-            <!-- Issue #3508：健康查询失败兜底——可读错误 + 重试，不白屏 -->
-            <div
-              v-if="sceneEngineHealth.error"
-              class="dbv-enghealth-err"
-              style="grid-column: 1 / -1"
-            >
-              ⚠️ {{ sceneEngineHealth.error }}
-              <a @click="retrySceneEngineHealth">{{ t('retry') }}</a>
-            </div>
             <template
               v-for="(node, i) in flowEditing ? editNodes : viewNodes"
               :key="node.id + '-' + i"
@@ -420,6 +437,9 @@
                       nodeSkill(node)
                     }}</span>
                     <span v-else class="ap-nd-none">none</span>
+                    <span v-if="node.is_user_skill" class="dbv-skill-badge">{{
+                      t('dv2.skill_user_badge', { owner: node.skill_owner || '-' })
+                    }}</span>
                   </template>
                   <span v-else class="ap-nd-none">{{
                     flowEditing ? t('agent_disabled') : 'none'
@@ -428,9 +448,9 @@
                 <div class="ap-nd-engbox">
                   <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
                   <template v-if="node.enabled !== false">
+                    <!-- 已选引擎数量/命中徽章（基础功能，保留） -->
                     <div v-html="engineBadgeHtml(node)"></div>
-                    <!-- Issue #3508：引擎健康双指标（健康分 / 物理可达性 + 可读原因） -->
-                    <div v-html="engineHealthChipHtml(node)"></div>
+                    <!-- 健康分/可达性芯片已按用户要求移除（太丑），健康去「引擎」页看 -->
                     <button
                       v-if="flowEditing"
                       class="ap-nd-engbtn"
@@ -603,21 +623,38 @@
             </button>
           </div>
           <div class="dbv-advsec dbv-advsep">
-            <div class="dbv-advsec-t">关联仓库</div>
-            <div class="dbv-advsec-d">
-              配置关联仓库后，一次需求开发可同时操作多个仓库，开发完成后向每个有改动的仓库分别提交
-              PR
+            <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
+            <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
+            <div class="dbv-lrsearchwrap">
+              <input
+                v-model="linkedRepoSearch"
+                type="search"
+                class="dbv-lrsearch"
+                :aria-label="t('linked_repo_search_placeholder')"
+                :placeholder="t('linked_repo_search_placeholder')"
+              />
+              <button
+                v-if="linkedRepoSearch"
+                class="dbv-branch-search-clear"
+                :aria-label="t('scene_search_clear')"
+                @click="linkedRepoSearch = ''"
+              >
+                ✕
+              </button>
             </div>
             <div class="dbv-cflist">
               <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
                 <select v-model="lr.repoKey" class="dbv-lrrepo" @change="loadLinkedBranches(i)">
-                  <option value="">选择仓库</option>
+                  <option value="">{{ t('linked_repo_select') }}</option>
+                  <option v-if="!linkedRepoFilteredOptions.length" disabled value="">
+                    {{ t('linked_repo_no_match') }}
+                  </option>
                   <option
-                    v-for="r in linkedRepoOptions"
+                    v-for="r in linkedRepoFilteredOptions"
                     :key="r.repo_key || r.full_name"
                     :value="r.repo_key || r.full_name"
                   >
-                    {{ r.full_name }}
+                    {{ r.is_favorite ? '★ ' : '' }}{{ r.full_name }}
                   </option>
                 </select>
                 <select v-model="lr.branch" class="dbv-lrbranch">
@@ -629,7 +666,7 @@
                 <button class="dbv-cfdel" @click="linkedRepos.splice(i, 1)">×</button>
               </div>
             </div>
-            <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ 添加关联仓库</button>
+            <button class="ap-btn dbv-addbtn-sm" @click="addLinkedRepo()">+ {{ t('linked_repo_add') }}</button>
           </div>
         </div>
         <!-- 相关流水线 -->
@@ -838,6 +875,9 @@
                 <div style="display: flex; align-items: center; gap: 8px">
                   <span class="scn-row-name">{{ s.display_name || s.name }}</span>
                   <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
+                  <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
+                    sceneUserSkillBadge(s)
+                  }}</span>
                 </div>
                 <div class="dbv-scene-descrow">
                   <span class="scn-row-desc" :title="s.description">{{
@@ -952,6 +992,7 @@
                   <i class="skm-gline"></i>
                   <span class="skm-gcount">{{ String(g.items.length).padStart(2, '0') }}</span>
                 </div>
+                <div v-if="g.key === 'user'" class="skm-risk">{{ t('dv2.skill_user_risk') }}</div>
                 <button
                   v-for="(s, si) in g.items"
                   :key="skillKeyOf(s)"
@@ -969,6 +1010,9 @@
                         class="skm-alias"
                         >{{ s.skill_name }}</span
                       >
+                      <span v-if="s.scope === 'user'" class="skm-badge">{{
+                        t('dv2.skill_user_badge', { owner: s.owner_id || '-' })
+                      }}</span>
                     </span>
                     <span v-if="s.description" class="skm-desc">{{ s.description }}</span>
                   </span>
@@ -1309,6 +1353,25 @@
       </div>
     </div>
 
+    <!-- ═══ 个人技能绑定二次确认（Issue #4041） ═══ -->
+    <div v-if="skillConfirm.open" class="rtv-modal-ov" @click.self="cancelPersonalSkill()">
+      <div class="dbv-copymodal">
+        <h3>{{ t('dv2.skill_user_confirm_title') }}</h3>
+        <p class="dbv-copy-hint">
+          {{
+            t('dv2.skill_user_confirm_hint', {
+              name: skillConfirm.name,
+              owner: skillConfirm.owner,
+            })
+          }}
+        </p>
+        <div class="dbv-copy-btns">
+          <button class="ap-btn" @click="cancelPersonalSkill()">{{ t('cancel') }}</button>
+          <button class="ap-btn" @click="confirmPersonalSkill()">{{ t('confirm') }}</button>
+        </div>
+      </div>
+    </div>
+
     <!-- ═══ 未保存改动的离开确认（2026-11-19） ═══ -->
     <div v-if="leaveDlg.open" class="rtv-modal-ov" @click.self="stayEditing()">
       <div class="dbv-copymodal">
@@ -1538,6 +1601,17 @@ function reloadSceneList() {
 const scenePipelines = ref({})
 const dashOwner = ref('')
 const dashName = ref('')
+// 同名仓跨平台隔离：仓库级 GET/PUT 统一带上当前仓库的平台，后端据此精确落到那一行
+function dashProviderQuery() {
+  let _rk = ''
+  try {
+    _rk = (currentRepo() || {}).repoKey || ''
+  } catch (e) {
+    /* ignore */
+  }
+  const _p = providerFromRepoKey(_rk)
+  return _p ? '?provider=' + encodeURIComponent(_p) : ''
+}
 const role = ref('Member')
 const metrics = ref({})
 // 模式：'list' | 'create' | 'detail'
@@ -1613,6 +1687,29 @@ function clearBranchSearch(which) {
 const advFields = ref([])
 const linkedRepos = ref([])
 const linkedRepoOptions = ref([])
+// Issue #4962：关联仓库下拉支持按名称搜索 + 关注优先
+const linkedRepoSearch = ref('')
+const linkedRepoFilteredOptions = computed(() => {
+  // Issue #4962：匹配规则收口到 shell 的 window.grapeRepoMatchesQuery（js/repo-search.js），
+  // 与侧边栏「仓库」下拉、服务端 ?q= 同口径（name / full_name / repo_key，大小写不敏感、trim）。
+  // helper 未加载时不过滤——宁可多显示，也不把仓库藏起来。
+  const q = linkedRepoSearch.value
+  const matchFn = typeof window.grapeRepoMatchesQuery === 'function' ? window.grapeRepoMatchesQuery : null
+  let list = linkedRepoOptions.value.slice()
+  if (q) {
+    list = matchFn ? list.filter((r) => matchFn(r, q)) : list
+  }
+  return list.sort((a, b) => {
+    if (!!a.is_favorite !== !!b.is_favorite) return a.is_favorite ? -1 : 1
+    if (a.is_favorite && b.is_favorite) {
+      const fa = a.favorite_at || ''
+      const fb = b.favorite_at || ''
+      if (fa !== fb) return fa < fb ? 1 : -1
+    }
+    if (!!a.is_org_repo !== !!b.is_org_repo) return a.is_org_repo ? -1 : 1
+    return 0
+  })
+})
 // 技能选择弹窗
 const skillPanel = reactive({
   open: false,
@@ -2010,6 +2107,8 @@ const sceneTagsCache = ref(null)
 // 复制/删除/推荐弹窗
 const copyDlg = reactive({ open: false, name: '' })
 const deleteDlg = reactive({ open: false, id: '', name: '' })
+// Issue #4041：选中个人（user 档）技能落库前二次确认（全仓共享个人资产风险）
+const skillConfirm = reactive({ open: false, name: '', owner: '', key: '' })
 const recDlg = reactive({ open: false, fallback: '', scenes: [], rules: [], loaded: false })
 // Issue #885: 密钥字段明文按需取回（密码二次确认）
 const revealDlg = reactive({
@@ -2202,7 +2301,10 @@ function agentDesc(tag) {
   return t('desc_' + tag)
 }
 function canToggle(tag) {
-  return tag !== 'vod' && tag !== 'issue'
+  // 2026-11-27：全放开——场景编辑/新建场景里所有角色（含 VOD、Issue）都可取消。
+  // 原实现把这两个角色钉死为必选，用户无法按需去掉；后端无必选校验，放开即可。
+  void tag
+  return true
 }
 function sceneIcon(s) {
   return SCENE_ICONS[s.id] || SCENE_ICONS[s.name] || s.icon || (s.scope === 'official' ? '⚙' : '📦')
@@ -2210,6 +2312,19 @@ function sceneIcon(s) {
 const detailIcon = computed(() => {
   const s = detail.value || {}
   return SCENE_ICONS[s.id] || SCENE_ICONS[s.name] || (s.scope === 'official' ? '⚙' : '📦')
+})
+// Issue #4041：场景卡「个人技能·所有者」徽标（只要场景含 user 档节点即提示）
+const detailUserSkillBadge = computed(() => {
+  const nodes = (detail.value && detail.value.nodes) || []
+  const owners = []
+  nodes.forEach(function (n) {
+    if (n && n.is_user_skill) {
+      const o = n.skill_owner || '-'
+      if (owners.indexOf(o) < 0) owners.push(o)
+    }
+  })
+  if (!owners.length) return ''
+  return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 })
 function nameError(name) {
   if (!name) return ''
@@ -2562,6 +2677,19 @@ function sceneChain(s) {
   const pipeline = scenePipelines.value[s.id] || {}
   return pipeline.nodes || []
 }
+// Issue #4041：场景中心列表卡「个人技能·所有者」徽标（与节点/详情卡同口径）
+function sceneUserSkillBadge(s) {
+  const nodes = sceneChain(s)
+  const owners = []
+  nodes.forEach(function (n) {
+    if (n && n.is_user_skill) {
+      const o = n.skill_owner || '-'
+      if (owners.indexOf(o) < 0) owners.push(o)
+    }
+  })
+  if (!owners.length) return ''
+  return t('dv2.skill_user_badge', { owner: owners.join(', ') })
+}
 function chainTagLabel(n) {
   const tag = n.tag || n.id || ''
   return (AGENT_META[tag] || {}).label || tag
@@ -2654,8 +2782,16 @@ function repairHost() {
     /* ignore */
   }
   if (!owner || !name) return
+  // 同名仓跨平台隔离：带上当前仓库的平台，避免修复到另一个平台的同名仓
+  let _prov = ''
+  try {
+    _prov = providerFromRepoKey((currentRepo() || {}).repoKey || '')
+  } catch (e) {
+    /* ignore */
+  }
+  const _provQ = _prov ? '?provider=' + encodeURIComponent(_prov) : ''
   API()
-    .post('/repos/' + owner + '/' + name + '/repair-host', {})
+    .post('/repos/' + owner + '/' + name + '/repair-host' + _provQ, {})
     .then(function (d) {
       if (d && d.status === 'ok') {
         app().showToast(t('dv2.host_fixed'))
@@ -2799,6 +2935,8 @@ function serializeNodes(nodes) {
       skill: n.skill,
       skill_id: n.skill_id || 0,
       skill_display_name: n.skill_display_name,
+      is_user_skill: !!n.is_user_skill,
+      skill_owner: n.skill_owner || '',
       mode: n.mode,
       next: n.next,
       handoff: n.handoff,
@@ -2824,6 +2962,8 @@ function applyDraftNodes(draft) {
       en.skill = dn.skill || ''
       en.skill_id = dn.skill_id || 0
       en.skill_display_name = dn.skill_display_name || ''
+      en.is_user_skill = !!dn.is_user_skill
+      en.skill_owner = dn.skill_owner || ''
       en.engine_runtime_ids = dn.engine_runtime_ids || []
       en.plugins = dn.plugins || []
       en.engine_runtime_uids = dn.engine_runtime_uids || []
@@ -2863,6 +3003,8 @@ function enterCreateMode() {
     skill: '',
     skill_id: 0,
     skill_display_name: '',
+    is_user_skill: false,
+    skill_owner: '',
     mode: 'emit',
     next: 'done',
     handoff: 'a2a',
@@ -3135,6 +3277,11 @@ function toggleAgent(agentType) {
     node.engine_selector = {}
     // Issue #3564：禁用时同清孤儿优先级，防启用后未重开引擎弹窗带旧键保存触发 strict 400
     node.engine_priorities = {}
+    // 停掉 VOD 时解除它给 SRE 打的「技能已内置」锁，避免 SRE 被永久留在关闭态
+    if ((node.tag || node.id) === 'vod') {
+      const sreNode = editNodes.value.find((n) => (n.tag || n.id) === 'sre')
+      if (sreNode) sreNode.lockedByVodSkill = false
+    }
   }
   if (mode.value === 'create') saveCreateDraft()
   else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
@@ -3169,6 +3316,8 @@ function openSkillModal(agentType) {
           name: s.skill_name,
           id: s.skill_id || 0,
           display: s.display_name || s.skill_name,
+          scope: s.scope || 'official',
+          owner: s.owner_id || '',
         }
         counts[s.skill_name] = (counts[s.skill_name] || 0) + 1
       })
@@ -3255,6 +3404,9 @@ function pickSkill(skillName, skillKey) {
     }
     if (entry && entry.id) node.skill_id = entry.id
     node.skill_display_name = skillName ? (entry && entry.display) || skillName : ''
+    // Issue #4041：「个人技能·所有者」徽标的节点级投影（与 detail 返回字段同口径）
+    node.is_user_skill = !!(entry && entry.scope === 'user' && skillName)
+    node.skill_owner = node.is_user_skill ? entry.owner || '' : ''
   }
   skillPanel.open = false
   if (mode.value === 'create') saveCreateDraft()
@@ -3272,7 +3424,28 @@ function selectSkill(skillName, skillKey) {
   skillPanel.currentId = 0
 }
 function confirmSkillPick() {
+  // Issue #4041：选中个人（user 档）技能时先二次确认「全仓共享个人资产」风险。
+  const key = skillPanel.currentKey
+  const cache = skillPickCache[skillPanel.agentType] || {}
+  const entry = key ? cache[key] : null
+  if (entry && entry.scope === 'user') {
+    skillConfirm.open = true
+    skillConfirm.name = entry.display || entry.name || ''
+    skillConfirm.owner = entry.owner || '-'
+    skillConfirm.key = key
+    return
+  }
   pickSkill(skillPanel.current, skillPanel.currentKey)
+}
+function confirmPersonalSkill() {
+  skillConfirm.open = false
+  pickSkill(skillPanel.current, skillConfirm.key)
+}
+function cancelPersonalSkill() {
+  skillConfirm.open = false
+  skillConfirm.name = ''
+  skillConfirm.owner = ''
+  skillConfirm.key = ''
 }
 function closeSkillModal() {
   skillPanel.open = false
@@ -3724,6 +3897,22 @@ function saveAdvancedOptions() {
     })
 }
 // 内联编辑（名称/描述）
+// Save on blur: clicking outside the editor commits the value, same as Enter.
+// Enter already clears the editing flag, so the blur handler returns early and
+// never issues a second PUT for the same edit.
+function onInlineBlur(field) {
+  if (field === 'name') {
+    if (!inlineEdit.value) return
+  } else if (!inlineEditDesc.value) return
+  const val = (field === 'name' ? inlineName.value : inlineDesc.value).trim()
+  // A scene name may not be empty: discard the edit silently instead of
+  // submitting an invalid value or nagging the user with a toast on blur.
+  if (field === 'name' && !val) {
+    inlineEdit.value = false
+    return
+  }
+  saveInlineEdit(field)
+}
 function enterInlineEdit(field) {
   if (field === 'name') {
     inlineName.value = detail.value.display_name || detail.value.name || ''
@@ -3861,6 +4050,8 @@ function buildEditNodes(originalNodes, ags) {
         skill: node.skill || a.skill || a.skill_display_name || '',
         skill_id: node.skill_id || 0,
         skill_display_name: node.skill_display_name || a.skill_display_name || '',
+        is_user_skill: !!node.is_user_skill,
+        skill_owner: node.skill_owner || '',
         mode: node.mode || 'emit',
         next: node.next || 'done',
         handoff: node.handoff || 'a2a',
@@ -4149,6 +4340,8 @@ function loadScenePipePage(sceneId, page) {
   if (!sceneId) return
   const repo = (dashData.value && dashData.value.repo) || ''
   const bare = stripRepoPrefix(repo)
+  // 同名仓跨平台隔离：把带前缀的 repo_key 一并传给后端（缺省=历史合并行为）
+  const rkQs = String(repo).indexOf(':') > 0 ? '&repo_key=' + encodeURIComponent(repo) : ''
   if (bare.indexOf('/') < 0) return
   const p = Math.max(0, parseInt(page, 10) || 0)
   pipePage.value = p
@@ -4164,7 +4357,8 @@ function loadScenePipePage(sceneId, page) {
         '&history_limit=' +
         PIPE_SIZE +
         '&history_offset=' +
-        p * PIPE_SIZE
+        p * PIPE_SIZE +
+        rkQs
     )
     .then(function (d) {
       if (seq !== scenePipeSeq.value) return // 场景已切换
@@ -4255,7 +4449,7 @@ function openSceneRecommendModal() {
       const scenes = (d && d.scenes) || []
       recDlg.scenes = scenes
       return API().get(
-        '/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config'
+        '/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config' + dashProviderQuery()
       )
     })
     .then(function (cfg) {
@@ -4289,7 +4483,7 @@ function saveSceneRecommend() {
     }
   }
   API()
-    .put('/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config', {
+    .put('/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config' + dashProviderQuery(), {
       fallback_scene: recDlg.fallback,
       rules: rules,
     })
@@ -5010,6 +5204,40 @@ onBeforeUnmount(function () {
 .dbv-skillbtn.is-unset {
   color: var(--t3);
 }
+/* Issue #4041：个人技能「个人技能·所有者」徽标 + 风险条 */
+.dbv-skill-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--g);
+  border: 1px solid var(--g);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.skm-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--g);
+  border: 1px solid var(--g);
+  white-space: nowrap;
+}
+.skm-risk {
+  margin: 2px 8px 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--t2);
+  background: color-mix(in srgb, var(--g) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--g) 35%, transparent);
+}
 .ap-nd-engbtn {
   font-size: 12px;
   padding: 3px 12px;
@@ -5390,6 +5618,25 @@ onBeforeUnmount(function () {
   font-size: 11px;
 }
 /* 关联仓库 */
+/* Issue #4962：项目名称搜索框 + 关注优先选项 */
+.dbv-lrsearchwrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.dbv-lrsearch {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 32px 8px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  font-size: 12px;
+  outline: none;
+  background: var(--bg);
+  font-family: inherit;
+  color: var(--t);
+}
 .dbv-lrrow {
   display: flex;
   gap: 8px;

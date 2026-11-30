@@ -27,7 +27,9 @@ import time as _time_cache
 
 from fastapi import APIRouter, HTTPException, Depends, Query, File, UploadFile, Request
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from src.kernel.auth_sdk.auth_token import is_takeover_session
+from src.api.auth_caps import TAKEOVER
 
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
@@ -153,6 +155,10 @@ def _num_from_issue_id(issue_id: str) -> str:
     Issue #3055：ident 判据转发内核唯一实现（禁止在此复制正则）。
     """
     _raw = str(issue_id or "")
+    # QA round-16 Critical-1 回滚：归组键必须保持完整 ident（normalize_issue_ident，
+    # #4341 门禁语义——"IKXR3A"/"IKXR3B"/"IKXR3C" 独立分桶，禁止数字提取撞桶
+    # "3"）。kernel issue_number_of（含数字 ident 取数字段）只服务非归组的编号
+    # 语义（如 events 视图过滤），不得用于 _issue_group_key 分组链路。
     if _raw.startswith("#pr_"):
         return ""
     return normalize_issue_ident(_raw)
@@ -271,6 +277,9 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
             _cascade_map = _cascade.fetch_display_meta(
                 c, [r[0] for r in rows], {r[0]: (r[9] or "") for r in rows}) if rows else {}
         except Exception:
+            # PR 订阅伪卡片为独立查询：读失败静默空列表（不并入主聚合的
+            # read_failed 契约——QA round-16 Nit-1：此前 _read_failed 赋值无
+            # 消费点，删除避免「看似在防护实则无效」）。
             rows = []
             _cascade_map = {}
     if not rows:
@@ -598,8 +607,34 @@ def _issue_internal_id_by_number(repo_keys: list[str], number) -> int | None:
         log.warning(f"issues: resolve internal id for #{number} failed: {e}")
         return None
 
-def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> dict:
-    """仓库内 issue → events 列表（seq 升序），带时间格式化。
+class IssueEventGroups(dict):
+    """issue_number → events 列表（dict 子类 + 显式读失败标记）。
+
+    Issue #4162（QA P2-2）：此前用 `{"__read_error__": []}` 键名约定传递「DB 聚合读失败」，
+    只有部分出口识别，其余消费点把它当普通空分组（0 条假阴性）。改为显式属性后，
+    一切调用方统一经 `_group_read_failed()` 消费，读失败不再被误读为「无事件」。
+    """
+
+    read_failed: bool = False
+
+    def __init__(self, *args, read_failed: bool = False, **kwargs):
+        # QA round-14 N2①：dict 子类直传 kwarg 会落成字典键位而非实例属性
+        # （IssueEventGroups({"42": []}, read_failed=True) 后 .read_failed 仍为 False，
+        # 读失败门 _group_read_failed 恒 False——#4162 的「读失败可区分」承诺失守）。
+        super().__init__(*args, **kwargs)
+        self.read_failed = bool(read_failed)
+
+
+def _group_read_failed(group_map) -> bool:
+    """Issue #4162：聚合读失败判定（IssueEventGroups.read_failed / 旧 dict 兼容）。"""
+    if isinstance(group_map, IssueEventGroups):
+        return bool(group_map.read_failed)
+    # 兼容旧形态（外部传入的普通 dict）：仅当显式带 __read_error__ 键时为真
+    return isinstance(group_map, dict) and "__read_error__" in group_map
+
+
+def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "IssueEventGroups":
+    """仓库内 issue → events 列表（seq 升序，IssueEventGroups 带 read_failed 标记）。
 
     Issue #252: 排除 entity_type='pull_request' 的事件，PR 事件不混入 issue 展示
     （编号相同时 PR 事件与 issue 事件分离，避免关联混淆）。
@@ -615,12 +650,20 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> d
     """
     from src.kernel.session_manager import db, db_lock
     import json as _json
-    out = {}
+    out = IssueEventGroups()
+    _read_failed = False
     placeholders = ",".join("?" * len(repo_keys))
     _num_clause = ""
     _num_params: list = []
     if numbers:
-        _iids = [f"#{n}" for n in numbers]
+        # Issue #4162（QA round-14 N2②）：收窄查询兼容历史裸 N 行——候选集经内核
+        # issue_id_candidates（#n 与裸 n 双形态；归一化规则只在内核，路由层不内联）。
+        from src.kernel.issue_ident import issue_id_candidates
+        _iids: list = []
+        for _n in numbers:
+            _iids.extend(c for c in issue_id_candidates(_n) if c not in _iids)
+        if not _iids:
+            return IssueEventGroups()
         _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
         _num_params = _iids
     with db_lock:
@@ -631,12 +674,20 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> d
             # 列序固定：0 seq … 8 created_at、9 entity_type（#252 PR 事件过滤）、
             # 10 runtime、11 skill、12 result、13 completed_at（Issue #2050：
             # 详情 view 的停滞判定要读末段完成时间，缺这列会让 stall_state 恒为 unknown）；
-            # 14 repo_key（Issue #4341：归组键的平台前缀来源）。
+            # 14 repo_key（Issue #4341：归组键的平台前缀来源）、15 exit_code、
+            # 16 failure_info（Issue #4902：事件级终态语义输入）。
             # 本视图不取 structured_output/agent_logs（Issue 列表一次加载全仓库事件，
             # 不加载整份执行日志）。
+            # Issue #4902 复审：failure_info 为后加列，存量库可能缺失——与事件写入
+            # 路径同口径做列存在性探测，缺失时以 NULL 占位保持列序稳定。
+            from src.domains.runtime.event_store import _events_column_exists
+            _fi_select = ("failure_info"
+                          if _events_column_exists(c, "failure_info")
+                          else "NULL AS failure_info")
             c.execute(
                 f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, "
-                f"created_at, entity_type, runtime, skill, result, completed_at, repo_key "
+                f"created_at, entity_type, runtime, skill, result, completed_at, repo_key, "
+                f"exit_code, {_fi_select} "
                 f"FROM events WHERE repo_key IN ({placeholders}) AND issue_id!=''{_num_clause} ORDER BY seq ASC",
                 repo_keys + _num_params)
             rows = c.fetchall()
@@ -644,9 +695,18 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> d
             from src.domains.runtime.engine import cascade as _cascade
             _cascade_map = _cascade.fetch_display_meta(
                 c, [r[0] for r in rows], {r[0]: (r[12] or "") for r in rows}) if rows else {}
-        except Exception:
+        except Exception as _db_err:
             rows = []
             _cascade_map = {}
+            # Issue #4162（QA round-14 N2）：DB 读失败显式置 read_failed——
+            # 不再把读失败静默空化（0 条假阴性），消费方经 _group_read_failed 区分。
+            _read_failed = True
+            try:
+                log.warning(f"events aggregate read failed (repo_keys={repo_keys}): {_db_err}")
+            except Exception:
+                pass
+        from src.domains.runtime.agents.failure_info import parse_failure_info
+    from src.domains.runtime.engine.finish_reason import terminal_fields
     for r in rows:
         iid = r[1]
         _entity_type = r[9] if len(r) > 9 else ""
@@ -667,22 +727,52 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> d
             # Issue #2050：末段完成时间（停滞判定输入；缺失时保持空串，
             # 由 compute_stall_state 明确判为 unknown，不回退 created_at）。
             "completed_at": (r[13] or "") if len(r) > 13 else "",
+            # Issue #4902 复审（规则 7）：保留原始 result，供终态推导使用；
+            # summary 是展示标题，不能代替 result 判定 timeout/stalled。
+            "result": (r[12] or "") if len(r) > 12 else "",
         }
+        # Issue #4902：事件级终态语义（finish_reason/terminal/stalled）——
+        # 读取时按既有信号推导，存量任务无需回填；failed 的 failure_info 由
+        # 收尾入口写入（含 timeout/stalled/blocked_permission 显式归因）。
+        _exit_code = r[15] if len(r) > 15 else None
+        _raw_fi = r[16] if len(r) > 16 else None
+        _fi = {}
+        if _raw_fi:
+            try:
+                _fi = parse_failure_info(_raw_fi)
+            except Exception:
+                _fi = {}
+        item["exit_code"] = _exit_code
+        item["failure_info"] = _fi
+        item.update(terminal_fields(
+            status=item.get("status"), exit_code=_exit_code,
+            result=(r[12] or "") if len(r) > 12 else "",
+            failure_info=_fi))
         # Issue #1938：补偿记录标注 + 「Agent 答复结论」口径（合成补偿不计入）
         _cm = _cascade_map.get(r[0]) or {}
         item["cascade"] = _cm
         item["result_kind"] = _cm.get("result_kind", "agent")
         item["is_agent_conclusion"] = _cm.get("is_agent_conclusion", True)
         out.setdefault(n, []).append(item)
+    out.read_failed = _read_failed
     return out
 
-def _issue_title_map(repo_keys: list[str]) -> dict:
+def _issue_title_map(repo_keys: list[str], numbers: list[str] | None = None) -> dict:
     """仓库内 issue_number → 标题（从 events 首条带 title 的事件取）。
 
     Issue #4341：桶键为 `<provider>:<ident>`，此处剥回完整 ident——标题兜底只要
     编号维度，同号跨平台取首个命中即可。
+    20261127：可选 `numbers` 透传给 `_group_events_by_issue`，详情页只取目标编号，
+    不再为了一条标题把整仓事件重扫一遍（原实现是详情路径第二次全量扫描）。
     """
-    g = _group_events_by_issue(repo_keys)
+    # 合并两侧语义（r21）：base 的 numbers 收窄（详情页不全仓重扫）+
+    # 本 PR 的读失败留痕（#4162：不得静默成空标题表）。
+    g = _group_events_by_issue(repo_keys, numbers)
+    if _group_read_failed(g):
+        # Issue #4162（QA round-14 N2②）：读失败必须留痕，不得静默成空标题表
+        # （空标题表会让消费方误判「全仓库事件被清空」）。
+        log.warning(f"issue title map: events aggregate read failed (repo_keys={repo_keys})")
+        return {}
     out = {}
     for _k, evs in g.items():
         n = _k.split(":", 1)[-1]
@@ -907,6 +997,8 @@ def _issue_attachments_count(repo_keys: list[str], issue_number) -> int:
 def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
     """读 event.json 组装 pipeline 路线图（跨 provider 双查）。"""
     from src.api.event_archive import load_event_json
+    from src.domains.runtime.engine.finish_reason import terminal_fields
+    from src.domains.runtime.agents.failure_info import parse_failure_info
     for rk in repo_keys:
         try:
             arch = load_event_json(rk, number)
@@ -915,6 +1007,22 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
             segments = []
             for seg in arch.get("pipeline", []):
                 op = seg.get("output", {}) or {}
+                # Issue #4902 复审：归档读路径必须与 events 读路径同口径透传
+                # 结论/退出码/失败归因，否则 archived 段把 timeout 降级成 failed。
+                _fi = seg.get("failure_info")
+                if _fi is None:
+                    _fi = op.get("failure_info")
+                if isinstance(_fi, str):
+                    _fi = parse_failure_info(_fi)
+                _exit_code = seg.get("exit_code")
+                if _exit_code is None:
+                    _exit_code = op.get("exit_code")
+                _terms = terminal_fields(
+                    status=seg.get("status", ""),
+                    exit_code=_exit_code,
+                    result=op.get("conclusion", ""),
+                    failure_info=_fi,
+                )
                 segments.append({
                     "seq": seg.get("seq"),
                     "agent": seg.get("agent", ""),
@@ -922,13 +1030,17 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
                     "status": seg.get("status", ""),
                     "runtime": seg.get("runtime", ""),
                     "skill": seg.get("skill", ""),
+                    **_terms,
                     "output": {
                         "conclusion": op.get("conclusion", ""),
                         "next_step": op.get("next_step", ""),
                         "actions": op.get("actions", []),
                         "artifacts": op.get("artifacts", []),
                         "issue_summary": op.get("issue_summary", ""),
+                        **_terms,
                     },
+                    # Issue #4162（QA round-14 N2③）：archive 档案段序列另属一个域
+                    "seq_source": "archive",
                 })
             return {
                 "issue": arch.get("issue", {}),
@@ -943,6 +1055,7 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
 def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dict:
     """由 events 表重构 pipeline（weekly-05 主路径），output 用 structured_output。"""
     segments = []
+    from src.domains.runtime.engine.finish_reason import terminal_fields
     for ev in events:
         seg = {
             "seq": ev["seq"], "agent": ev.get("agent_type", ""),
@@ -968,6 +1081,20 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
                 "artifacts": _out.get("artifacts", []),
                 "issue_summary": _out.get("issue_summary", ev.get("summary", "")),
             }
+        # Issue #4902：段级终态三元组（事件行已推导；缺失时按 status/result 兜底）。
+        _terms = {
+            "finish_reason": ev.get("finish_reason") or "",
+            "terminal": bool(ev.get("terminal")),
+            "stalled": bool(ev.get("stalled")),
+        }
+        if not _terms["finish_reason"]:
+            _terms = terminal_fields(
+                status=ev.get("status"),
+                result=(ev.get("result") or ev.get("summary")),
+                failure_info=ev.get("failure_info"),
+                stalled=ev.get("stalled"))
+        seg.update(_terms)
+        seg["output"].update(_terms)
         # Issue #1938：补偿记录不得伪装成 Agent 答复——
         # ① 结构化补偿归因随 segment 下发；② 合成补偿的 conclusion 显式标注「系统补偿，原始回报丢失」
         _cm = ev.get("cascade") or {}
@@ -981,6 +1108,9 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
                 seg["output"]["issue_summary"] = _label
         else:
             seg["is_agent_conclusion"] = True
+        # Issue #4162（QA round-14 N2③）：seq 作用域标注——events 表重构的段为 live
+        # （本部署全局单调序号）；archive 档案段另属一个域（seq_source=archive）。
+        seg["seq_source"] = "live"
         segments.append(seg)
     from src.domains.runtime.vcs.api_client import _native_issue_number
     return {"issue": {"number": _native_issue_number(number)},
@@ -1052,6 +1182,130 @@ def get_issue_status(issue_id: int, user: dict = Depends(get_current_user_or_api
         "stage": _stage,
         "review_status": derive_review_status(_stage, _status),
     }
+
+class _WorkspaceResetBody(BaseModel):
+    agent: str = Field(default="coding", description="工作区角色（默认 coding）")
+    pr_number: str = Field(default="", description="PR 维度工作区编号（可选，同 Issue 多 PR 隔离）")
+
+
+@router.post("/{issue_id}/workspace/reset", operation_id="issues_workspace_reset", summary="Reset issue workspace (idempotent)", description="Issue #4429: idempotently clears an issue's coding workdir (returns success when absent). Archives unpushed commits/patches before removal and writes an admin_action audit event (operator/issue/workdir/result). Used to recover from a deterministic workspace baseline gate block without logging into the worker. Requires repository access (real repo membership); API keys are re-checked against managed repos.", responses={409: {"description": "Archive guard refused removal (workdir kept)"}, 500: {"description": "Workspace cleanup failed"}})
+def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
+                    user: dict = Depends(require_no_session_token)):
+    """Issue #4429：幂等清理 Issue 工作区并留审计（平台侧解除基址闸门死锁）。
+
+    - 工作区不存在 → 直接成功（幂等，可重复调用）；
+    - 存在 → 先由归档守卫保留未推送提交/补丁，再移除；拒绝删除时如实回报；
+    - 审计：写 admin_action 事件（action=workspace_reset，含操作者/issue/workdir/结果）。
+    """
+    from src.kernel.session_manager import db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute("SELECT repo_key, issue_number FROM issue WHERE id=?", (issue_id,))
+        row = c.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
+    repo_key = row[0] or ""
+    issue_number = str(row[1] or "").lstrip("#")
+    agent = ((body.agent if body else "") or "coding").strip()
+    pr_number = body.pr_number if body else ""
+    if agent not in ("coding", "qa", "sre"):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "invalid agent: expected one of coding/qa/sre"})
+    if not repo_key or not issue_number:
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": "issue 缺少 repo_key/issue_number，无法定位工作区"})
+
+    actor_id = str((user or {}).get("id") or "")
+    auth_type = str((user or {}).get("auth_type") or "jwt")
+
+    from src.api.deps import check_repo_access
+    check_repo_access(user, repo_key)
+    if auth_type == "api_key":
+        from src.domains.mgmt.public import get_managed_repos
+        from src.kernel.repo_key import to_repo_key, repo_key_candidates, repo_key_casefold
+        _cands = {repo_key_casefold(c) for c in repo_key_candidates(to_repo_key(repo_key))}
+        if not actor_id or not any(
+                repo_key_casefold(r["repo_key"]) in _cands
+                for r in get_managed_repos(actor_id)):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": "No permission to access this repository"})
+
+    from src.domains.runtime.engine import repogit
+    workdir = repogit.issue_dir_for(repo_key, agent, issue_number, pr_number=pr_number)
+    existed = os.path.isdir(workdir)
+    removed = False
+    result = "absent"
+    if existed:
+        try:
+            removed = repogit.cleanup_issue_worktree(
+                repo_key, agent, issue_number,
+                reason="workspace_reset", pr_number=pr_number)
+            result = "removed" if removed else "kept_archive_refused"
+        except Exception as e:  # noqa: BLE001 - 端点如实回报，不伪造成功
+            log.warning(f"issues: workspace reset failed issue=#{issue_number} "
+                        f"agent={agent} path={workdir}: {e}")
+            result = "error"
+
+    operator = ((user or {}).get("username", "") or (user or {}).get("login", "")
+                or actor_id or "unknown")
+    try:
+        from datetime import datetime, timezone
+        from src.api.event_store import append_event
+        append_event(
+            repo_key=repo_key,
+            event_type="admin_action",
+            title=f"Admin workspace_reset: issue #{issue_number}",
+            issue_id=f"#{issue_number}",
+            agent_type=agent,
+            source="admin",
+            actor=operator,
+            summary=(f"{operator} 重置 Issue #{issue_number} 的 {agent} 工作区"
+                     f"（path={workdir} result={result}）"),
+            payload={
+                "action": "workspace_reset",
+                "actor": operator,
+                "actor_id": actor_id,
+                "auth_type": auth_type,
+                "time": datetime.now(timezone.utc).isoformat(),
+                "issue": f"#{issue_number}",
+                "issue_number": issue_number,
+                "workdir": workdir,
+                "agent": agent,
+                "pr_number": pr_number,
+                "existed": existed,
+                "removed": removed,
+                "result": result,
+            },
+            status="completed",
+        )
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断恢复动作，但必须可观测
+        log.warning(f"issues: workspace reset audit failed issue=#{issue_number}: {e}")
+
+    # Issue #4429（QA 必修）：失败不得伪装成 2xx ok——归档守卫拒绝删除 / 清理异常时
+    # 运维必须能直接从 HTTP 状态区分「已恢复」与「未恢复」。
+    if result.startswith("error"):
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "message": "workspace reset failed",
+            "issue": f"#{issue_number}", "agent": agent,
+            "result": "error"})
+    if result == "kept_archive_refused":
+        raise HTTPException(status_code=409, detail={
+            "code": 409, "message": "workspace reset refused: archive guard kept workdir "
+                                    "(unpushed commits/changes not safely archived)",
+            "issue": f"#{issue_number}", "agent": agent, "workdir": workdir,
+            "result": result})
+
+    return {
+        "status": "ok",
+        "issue": f"#{issue_number}",
+        "agent": agent,
+        "workdir": workdir,
+        "existed": existed,
+        "removed": removed,
+        "result": result,
+        "idempotent": True,
+    }
+
 
 class _IssueStatusBody(BaseModel):
     status: str = ""
@@ -1776,6 +2030,12 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
         "sre_result": _sre_result,
     }
     attach_stall_state(_out, events, _biz_stage, _biz_status)
+    # Issue #4412：阻塞原因 / 阶段链 / 最后有效进展 / 心跳（无需询问 Agent 即可见）。
+    try:
+        from src.api.pipeline_status import attach_observability
+        attach_observability(_out, [repo_key], events)
+    except Exception as _obe:
+        log.warning(f"issue pipeline observability attach failed: {_obe}")
     return _out
 
 class IssueHandoffBody(BaseModel):
@@ -2215,11 +2475,45 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
         api = _feishu_api_for_ctx(ctx)
         cfg = get_chat_config(user_id) if user_id else {"backend": "opencode"}
         asyncio.create_task(_run_awaiting_notify(ctx, api, user_id, conv_id, open_id,
-                                                 questions, repo_key, issue_number, cfg))
+                                                 questions, repo_key, issue_number, cfg,
+                                                 title or ""))
 
     return {"ok": True, "issue_id": issue_card_id, "status": "awaiting_input", "changed": changed}
 
-def _session_devops_issue(issue_id: int, user: dict) -> dict:
+
+def _takeover_review_context(user: dict, cursor) -> dict:
+    """Issue #4359（QA round-10 恢复 594046fe3 原版）：按 tko_ 的 session_key
+    （takeover:<task_id>）定位接管会话——只认自己那条、仍 active 的会话；
+    缺会话标识 / 会话不存在 / 已结束一律 403（fail-closed，同 #3620 口径）。"""
+    _sk = str(user.get("session_key") or "")
+    _prefix = "takeover:"
+    if not _sk.startswith(_prefix):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管 token 缺少接管会话标识，不能做 review 决策"})
+    _task_id = _sk[len(_prefix):]
+    _uid = str(user.get("id") or "").strip()
+    if not _task_id or not _uid or _uid == "0":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管 token 缺少用户/任务标识，review 决策被拒绝"})
+    try:
+        cursor.execute(
+            "SELECT id, task_id, repo_key, issue_id, agent_type, status FROM takeover_sessions "
+            "WHERE task_id=? AND user_id=? ORDER BY created_at DESC LIMIT 1", (_task_id, _uid))
+        _r = cursor.fetchone()
+    except Exception:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管会话不存在，review 决策被拒绝"})
+    if not _r:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管会话不存在，review 决策被拒绝"})
+    if str(_r[5] or "") != "active":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管会话已结束，review 决策被拒绝"})
+    return {"session_id": _r[0], "task_id": _r[1], "repo_key": _r[2] or "",
+            "issue_id": _r[3] or "", "agent_type": _r[4] or ""}
+
+
+def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool = False) -> dict:
     """待审核系列端点通用鉴权：仅 tk_ 会话；agent_type∈(devops 白名单 ∪ issue 绑定场景节点集)（Issue #655）；
     issue.repo_key==token.repo_key；返回 issue 行。
 
@@ -2229,8 +2523,68 @@ def _session_devops_issue(issue_id: int, user: dict) -> dict:
     """
     from src.kernel.session_manager import db as _db, db_lock as _dl
     from src.kernel.repo_key import to_repo_key, parse_repo_key
-    if user.get("auth_type") != "session_token":
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）可调用（Agent 执行期）"})
+    _auth = user.get("auth_type") or ""
+    # QA round-10 F1（A9）：tko_ 仅在显式 allow_takeover_review=True 的端点
+    # （review-pass/reject）放行；其余共享调用点（pending-review 等）不开放
+    # ——auth_caps AGENT_SELF 能力位只认 tk_。
+    if _auth == "takeover" and not allow_takeover_review:
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": "仅会话 token（tk_）可调用（tko_ 能力仅覆盖 review-pass/reject 审核决策）"})
+    if _auth not in ("session_token", "takeover"):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）或接管 token（tko_）可调用（Agent 执行期 / 端云接管）"})
+    if _auth == "takeover":
+        # Issue #4359：接管 token 的 review-pass/reject 扩权（fail-closed 三重校验）——
+        # ① 自己名下 active 接管会话；② 会话仓库与目标 issue 同仓；③ 会话绑定的就是该 issue。
+        # target=done 仍 400（调用点闸）——接管也不给终态通道。
+        _tko = _takeover_review_context(user, _db.cursor())
+        # S-4：finish 申请后等待用户确认，review 决策也冻结（不能借 review-pass 改状态）。
+        try:
+            from src.domains.runtime import public as _rt_finish
+            if _rt_finish.takeover_finish_requested_any(str(_tko.get("task_id") or "")):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "takeover_finish_pending_read_only",
+                    "message": "接管已申请 finish，等待用户确认；确认前不能再做 review 决策"})
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断正常 review
+            log.warning("takeover review finish check failed: %s", e)
+        _tko_repo = str(_tko.get("repo_key") or "")
+        _tko_issue = str(_tko.get("issue_id") or "").lstrip("#").strip()
+        # Issue #4359（QA round-10 恢复）：接管会话的 agent_type 必须也在 devops
+        # 白名单内——chat 等非 devops 会话不得承接 review 决策。
+        _tko_agent = str(_tko.get("agent_type") or "") or (user.get("agent_type") or "")
+        if _tko_agent not in _DEV_OPS_AGENTS:
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": f"接管会话 agent_type={_tko_agent} 不在本接口范围（devops agent）"})
+        with _dl:
+            c = _db.cursor()
+            c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
+                      "FROM issue WHERE id=?", (issue_id,))
+            _r = c.fetchone()
+        if not _r:
+            raise HTTPException(status_code=404, detail={"code": 404, "message": f"需求不存在（issue_id={issue_id}）"})
+        if to_repo_key(_tko_repo) != to_repo_key(_r[1] or ""):
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配（接管会话）"})
+        if _tko_issue and _tko_issue != str(_r[2] or "").lstrip("#").strip():
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": f"该接管 token 仅限本 issue（#{_tko_issue or '?'}），不能操作 #{str(_r[2] or '').lstrip('#').strip() or '?'}"})
+        # 场景收口：review 决策只归当前 pending_review 节点 owner，不写死 qa；
+        # owner_agent 为空/哨兵（pipeline 等）时保持兼容，不额外拦。
+        _owner = str(_r[8] or "").strip().lower()
+        # vod 是历史 pending_review 行常见的默认 owner（未真正 set_issue_stage），
+        # 作为兼容哨兵；真实场景节点 owner 仍严格匹配。
+        if _owner in _DEV_OPS_AGENTS and _owner != "vod" and _owner != _tko_agent:
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_tko_agent}"})
+        return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2],
+                "assignee": _r[3], "user_id": _r[4], "title": _r[5], "status": _r[6],
+                "stage": _r[7], "owner_agent": _r[8] or "",
+                "auth_type": TAKEOVER,
+                "takeover": _tko}
     _agent = user.get("agent_type") or ""
     if _agent not in _DEV_OPS_AGENTS:
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"agent_type={_agent} 不在本接口范围（devops agent）"})
@@ -2239,16 +2593,21 @@ def _session_devops_issue(issue_id: int, user: dict) -> dict:
         raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 缺少仓库作用域"})
     with _dl:
         c = _rt_db.cursor()
-        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage "
+        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
                   "FROM issue WHERE id=?", (issue_id,))
         _r = c.fetchone()
     if not _r:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     if _r[1] and to_repo_key(_r[1]) != to_repo_key(_repo):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
+    _owner = str(_r[8] or "").strip().lower()
+    if _owner in _DEV_OPS_AGENTS and _owner != "vod" and _owner != str(_agent).lower():
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_agent}"})
     return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2], "assignee": _r[3] or "",
             "user_id": _r[4] or 0, "title": _r[5] or "", "status": _r[6] or "",
-            "stage": _r[7] or ""}
+            "stage": _r[7] or "", "owner_agent": _r[8] or ""}
 
 # ===== Issue #2695（#2695 移植）：pending-review 的 issue_id 前置校验（空/非法 → 400，不再误导性 405/422）=====
 
@@ -2292,12 +2651,22 @@ async def issue_pending_review(issue_id: int, body: TaskPendingReviewBody,
                                _issue_id_check: None = Depends(_require_numeric_issue_id),
                                user: dict = Depends(get_current_user_or_api_key)):
     """Agent 显式提交阶段审核点 → status=pending_review（不改 stage）。"""
+    # tko_ 只承接 review 决策；不能反向把 issue 置为 pending_review（Issue #4359 边界）。
+    if is_takeover_session(user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管 token 不能调用 pending-review（仅 review-pass/reject）"})
     from src.api.issues_center import _ensure_task_conversation
     from src.kernel.session_manager import db as _db, db_lock as _dl, add_message as _add
 
     review_points = (body.review_points or "").strip()
     if not review_points:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "review_points 必填（本次需审核的内容）"})
+    # QA round-10 F1（A9/BLOCKED）：pending-review 是 agent 阶段审核点，能力矩阵
+    # (auth_caps AGENT_SELF) 只认 tk_ 会话——tko_ 接管不开放此端点（Issue #4359 的
+    # 接管扩权仅覆盖 review-pass/reject 两个审核决策端点，不覆盖审核点置位）。
+    if (user.get("auth_type") or "") not in ("session_token",):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "仅会话 token（tk_）可调用（阶段审核点置位不开放接管 token）"})
     it = _session_devops_issue(issue_id, user)
 
     # Issue #4103：统一在同一事务内实读 prior_status，不再用 it["status"] 旧读做终态
@@ -2335,7 +2704,8 @@ async def issue_pending_review(issue_id: int, body: TaskPendingReviewBody,
             _cfg = get_chat_config(it["user_id"]) if it["user_id"] else {"backend": "opencode"}
             asyncio.create_task(_run_pending_review_notify(
                 _ctx, _api, it["user_id"], conv_id, _open_id, review_points,
-                body.references or "", it["repo_key"], it["issue_number"], _cfg))
+                body.references or "", it["repo_key"], it["issue_number"], _cfg,
+                it.get("title") or ""))
         except Exception as e:
             log.warning(f"Issue pending-review: notify schedule failed: {e}")
     # Issue #4024：置位响应按内部主键（issue.id）回读落库真值，与 status get /
@@ -2360,6 +2730,7 @@ class _ReviewRejectBody(BaseModel):
     target: str = "processing"   # processing | awaiting_input
     reason: str = ""
 
+
 def _review_outcome(_out: str) -> tuple:
     """拆分内部审核结果码为 (result, reason)。
 
@@ -2371,14 +2742,50 @@ def _review_outcome(_out: str) -> tuple:
         return "noop", _reason
     return _out, ""
 
+def _audit_review_decision(it: dict, user: dict, decision: str, target: str,
+                           result: str, changed: bool) -> None:
+    """review 决策审计留痕（Issue #4359，QA round-10 重建回补）：谁 / 何时 / 哪个 issue / pass|reject。
+
+    接管 token（tko_）的决策必须可查；审计写失败只告警，不回滚已真实落地的状态
+    （与 issue_terminal_disposition 同口径）。
+    """
+    try:
+        from src.domains.mgmt.public import log_audit
+        _tko = it.get("takeover") or {}
+        log_audit("issue_review_decided",
+                  user_id=user.get("id", 0) or 0,
+                  operator_id=user.get("id", 0) or 0,
+                  detail={"repo_key": it.get("repo_key") or "",
+                          "issue_id": it.get("id"),
+                          "issue_number": it.get("issue_number"),
+                          "decision": decision,
+                          "target": target,
+                          "result": result,
+                          "changed": bool(changed),
+                          "auth_type": it.get("auth_type") or "",
+                          "username": user.get("username") or "",
+                          "task_id": _tko.get("task_id") or "",
+                          "takeover_session_id": _tko.get("session_id") or ""})
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断审核决策
+        log.warning(f"[review-decide] audit failed #{it.get('issue_number')}: {e}")
+
+
+
+
 @router.post("/{issue_id}/review-pass", operation_id="issues_review-pass",
              summary="Agent decides review passed",
              description="Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。")
 async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
                             user: dict = Depends(get_current_user_or_api_key)):
-    it = _session_devops_issue(issue_id, user)
+    it = _session_devops_issue(issue_id, user, allow_takeover_review=True)
     if str(body.target or "").strip().lower() == "done":
-        # 人工闸：agent 没有终态通道，完成只能由人在平台上确认
+        # 人工闸：agent 没有终态通道，完成只能由人在平台上确认。
+        # Issue #4359：接管 token（tko_）只承接 pass/reject，越界调 done 按能力边界 403。
+        if is_takeover_session(user):
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": "接管 token（tko_）只能 review-pass/review-reject，不能把需求置为完成；完成仍需人工 confirm-done",
+                "reason": "agent_finalize_forbidden"})
         raise HTTPException(status_code=400, detail={
             "code": 400,
             "message": "agent 不能直接完成需求（target=done 已禁用）；请调用 review-pass target=processing 让需求进入 pending_review，由人工确认完成",
@@ -2387,6 +2794,8 @@ async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
                         target=body.target or "processing", evidence=body.evidence or "",
                         pr_number=body.pr_number or 0)
     _result, _reason = _review_outcome(_out)
+    _audit_review_decision(it, user, "pass", body.target or "processing",
+                           _result, _result != "noop")
     _st = _read_issue_status(it["repo_key"], it["issue_number"]) or it["status"]
     return {"ok": True, "issue_id": it["id"], "status": _st,
             "changed": _result != "noop", "result": _result, "reason": _reason}
@@ -2396,10 +2805,12 @@ async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
              description="Agent 判定用户未通过审核：仅 pending_review → processing（打回）或 awaiting_input（转澄清）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review）。noop 排查：`grape issues detail --json-out` 查看 issue_task_status。Session-only (tk_)，repo 匹配，devops agent。")
 async def issue_review_reject(issue_id: int, body: _ReviewRejectBody,
                               user: dict = Depends(get_current_user_or_api_key)):
-    it = _session_devops_issue(issue_id, user)
+    it = _session_devops_issue(issue_id, user, allow_takeover_review=True)
     _out = _review_reject(it["repo_key"], it["issue_number"],
                           target=body.target or "processing", reason=body.reason or "")
     _result, _reason = _review_outcome(_out)
+    _audit_review_decision(it, user, "reject", body.target or "processing",
+                           _result, _result != "noop")
     _st = _read_issue_status(it["repo_key"], it["issue_number"]) or it["status"]
     return {"ok": True, "issue_id": it["id"], "status": _st,
             "changed": _result != "noop", "result": _result, "reason": _reason}
@@ -2774,8 +3185,15 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     # 一条子句对应 4 个参数；按子句下标 pop 参数会删错位置的值 → 绑定整体错位）。
     _st_list = [x.strip() for x in (statuses or "").split(",") if x.strip()]
     if _st_list:
+        # Issue #4412（QA 第三轮）：blocked 是「任务/评审」维度终态，本列表的
+        # statuses 过滤作用在 issue.status 列，而 issue.status 不写入 blocked
+        # （blocked 只由 attach_observability 以 review_status 叠加暴露，见
+        # /pipeline 与 Issue 详情）。此处保留 blocked 于白名单仅为兼容调用方
+        # 传参不报 422，语义上 ?statuses=blocked 在本列表维度恒空——真正的
+        # blocked 视图请读 pipeline/detail 的 review_status。
         _allowed = {"active", "processing", "awaiting_input",
-                    "pending_review", "completed", "cancelled", "failed", "timeout_failed"}
+                    "pending_review", "completed", "cancelled", "failed", "timeout_failed",
+                    "blocked"}
         _st_ok = [x for x in _st_list if x in _allowed]
     else:
         _st_ok = []
@@ -3246,6 +3664,9 @@ def list_repo_issues(owner: str, repo: str,
             group_map, [rk for rk in ([it.get("repo_key") or ""] + repo_keys) if rk],
             _num) or []
         it["events_count"] = len(evs)
+        # Issue #4162（QA round-14 N2②）：卡片层读失败可区分（不与「无事件」混淆）。
+        if _group_read_failed(group_map):
+            it["events_read_error"] = True
         # P1-E: Slim latest_event to essential fields (reduce response from ~713KB)
         _ev = evs[-1] if evs else None
         if _ev:
@@ -3361,6 +3782,41 @@ async def create_issue(owner: str, repo: str, body: dict = None,
     )
     return await create_task_via_issue(b, user)
 
+def _state_labels_from_issue(issue: dict) -> tuple[str, list]:
+    """Issue #4092：从 VCS issue 对象取 state/labels——**原值透传**（QA round-13 B1）。
+
+    docs（help/api/11-issues.md:178-181）承诺「与 git-repo issues get 同数据源、
+    同口径原值（不做二次归一）」：
+    - state：None/空 → ""（唯一归一，如 None）；"opened"/"open" 等保持上游原样；
+    - labels：保持上游结构（GitCode 为 [{"name": ...}] 字典数组；字符串形态
+      逗号串保持字符串），不降维成字符串列表——降维会让 l["name"] 取值崩。
+    """
+    _st = str(issue.get("state") or "").strip()
+    _lbs = issue.get("labels")
+    if _lbs is None:
+        _lbs = []
+    return _st, _lbs
+
+
+def _issue_state_labels(owner: str, repo: str, number: str, user: dict) -> tuple[str, list]:
+    """Issue #4092：issues detail 顶层 state/labels 的 VCS 同源取值（降级空值不阻断）。
+
+    QA round-13 B1（Critical）修复：原实现 import git_repo_api 后调 `_gra._vcs_issue_lookup`
+    ——该符号在 git_repo_api 不存在（真实实现是本模块 :4078），AttributeError 被
+    `except Exception` 吞掉导致 state/labels 恒 ('', [])。改调本模块实现，并把异常
+    收窄到 VCS/网络层（降级空值语义保留，但不再掩盖编码错误）。
+    """
+    try:
+        _vcs = _vcs_issue_lookup(owner, repo, number, user)
+        _vi = (_vcs or {}).get("issue") or {}
+        if _vi:
+            return _state_labels_from_issue(_vi)
+    except (HTTPException, ConnectionError, TimeoutError):
+        # VCS/网络层失败 → 降级空值（Issue #4092 语义：读回增强不阻断 detail 主路径）
+        log.warning(f"issues detail state/labels: vcs lookup degraded {owner}/{repo}#{number}")
+    return "", []
+
+
 @router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).")
 def get_issue_detail(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
@@ -3369,11 +3825,19 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # D105 字符串 ident（gitee IK*）：路径参数改 str——纯数字归一去前导零语义不变，
     # 非数字（IK*/#IK*）原样透传给 ledger 查找（number: int 会 422 拒掉 gitee ident）。
     num = _normalize_issue_number(number)
-    stage_map = _issue_stage_map(repo_keys)
+    # 20261127 性能修复：详情只服务**一个** issue，四个聚合 map 必须按编号收窄。
+    # 原实现 `_issue_stage_map(repo_keys)` / `_group_events_by_issue(repo_keys)` /
+    # `_issue_title_map(repo_keys)`（后者内部又全量扫一遍 events）把整仓数据读进内存：
+    # 单次详情请求要建 2 遍事件全量 + 2 遍 issue 全量（上万条卡、上万条事件），
+    # 分摊在有限线程池槽里 → db_lock convoy、p95 10s+，极端时单请求数百 MB 峰值
+    # 被 OOM kill。收窄后同一 SQL 从整仓 0.13s → 2 行 0.01s。
+    # 传 None（编号为空/非法）时保持旧的全量语义，不改变异常路径行为。
+    _nums = [num] if num else None
+    stage_map = _issue_stage_map(repo_keys, _nums)
     # Issue #4022：详情只取目标 Issue 的 status（收窄 + 同号行按 repo_keys 顺序首个命中）。
-    status_map = _task_status_map(repo_keys, [num])
-    group_map = _group_events_by_issue(repo_keys)
-    title_map = _issue_title_map(repo_keys)
+    status_map = _task_status_map(repo_keys, _nums)
+    group_map = _group_events_by_issue(repo_keys, _nums)
+    title_map = _issue_title_map(repo_keys, _nums)
     # Issue #3891：存在性解析抽成共用助手——`/pipeline` 与本端点对同一编号同口径裁决，
     # 消除「主资源 200 / 子资源 404」的自相矛盾（外部托管仓 issue_id=null 场景）。
     _resolved = _resolve_issue_presence(
@@ -3390,7 +3854,23 @@ def get_issue_detail(owner: str, repo: str, number: str,
         _vcs_user = _vi.get("user") or {}
         _vcs_creator = (_vcs_user.get("login") or _vcs_user.get("username") or "") if isinstance(_vcs_user, dict) else ""
         _fb_native_num = native_issue_number(number)
-        return {
+        # Issue #4162（QA round-14 N2②）：VCS 兜底不再硬编码 events:[]/count 0——
+        # 本地 events 聚合真实有事件时回填（三表 miss ≠ 本地无事件，读侧聚合
+        # 与 issue 行是两条链路）；本地确实无事件保持 0（兼容不回归）。
+        # 读失败时收窄重查一次（与 issues events 端点同款），仍失败才保持空回填。
+        _fb_group_map = group_map
+        _fb_read_error = False
+        if _group_read_failed(group_map):
+            _fb_group_map = _group_events_by_issue(repo_keys, numbers=[num])
+            if _group_read_failed(_fb_group_map):
+                _fb_group_map = IssueEventGroups()
+                _fb_read_error = True
+        _fb_events = _issue_group_events(_fb_group_map, repo_keys, num) or []
+        _fb_pipeline = (_pipeline_from_events(repo_keys[0], num, _fb_events)
+                        if _fb_events else
+                        {"issue": {"number": _fb_native_num}, "summary": "",
+                         "status": "unknown", "segments": []})
+        _fb_out = {
             "number": _fb_native_num,
             "issue_id": None,
             # Issue #4063：与 `issues status get` 口径对齐（id 为内部卡片主键，
@@ -3407,25 +3887,34 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "creator": _vcs_creator,
             "is_subtask_mode": 0,
             "parent_issue_id": "",
-            "events_count": 0,
-            "latest_event": None,
-            "events": [],
-            "pipeline": {"issue": {"number": _fb_native_num}, "summary": "", "status": "unknown", "segments": []},
+            "events_count": len(_fb_events),
+            "latest_event": _fb_events[-1] if _fb_events else None,
+            "events": _fb_events,
+            "pipeline": _fb_pipeline,
             "source": "vcs",
             "vcs_provider": _resolved["vcs_provider"],
             "vcs_id": _vi.get("id"),
-            "state": _vi.get("state", ""),
+            "state": str(_vi.get("state") or "").strip(),
+            # QA round-13 B1：兜底出口同样带 labels（docs 11-issues.md:178-181 承诺
+            # 顶层 state/labels 与 git-repo issues get 同源同口径；缺键即违约）。
+            "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
             "review_point": {"status": "", "references": ""},
         }
+        # QA round-16 Optional-1：VCS 兜底出口在聚合读失败持续时带 events_read_error
+        # ——0 条事件与「读失败」可区分（docs 11-issues.md 契约同源）。
+        if _fb_read_error:
+            _fb_out["events_read_error"] = True
+        return _fb_out
     if _resolved["state"] != "exists":
         # Issue #667：三表未命中 → VCS 兜底核实并自动补建内部行（存在）/
         # 语义区分 404（不存在 vs 内部缺行且无法核实）
         raise _detail_404("issue_not_found" if _resolved["state"] == "missing" else "internal_sync_missing", number)
     if _resolved["synced"]:
-        stage_map = _issue_stage_map(repo_keys)
-        status_map = _task_status_map(repo_keys, [num])
-        group_map = _group_events_by_issue(repo_keys)
-        title_map = _issue_title_map(repo_keys)
+        # 20261127：与首段同口径收窄（补建后只需重取目标编号的聚合）。
+        stage_map = _issue_stage_map(repo_keys, _nums)
+        status_map = _task_status_map(repo_keys, _nums)
+        group_map = _group_events_by_issue(repo_keys, _nums)
+        title_map = _issue_title_map(repo_keys, _nums)
     base = _assemble_issue(repo_keys, num, stage_map, status_map, group_map, title_map)
     if _resolved["synced"]:
         # Issue #667 契约（test_issue_667_detail_fallback 断言）：仅「本次经 VCS 核实并补建」的
@@ -3469,25 +3958,59 @@ def get_issue_detail(owner: str, repo: str, number: str,
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
-    return {**base, "events": events, "pipeline": pipeline}
-
+    # Issue #4092：顶层补 state/labels（与 git-repo issues get 同数据源、同口径原值）——
+    # 消费方单次 issues detail 即可复核状态/标签，不必再补 1-2 次 git-repo issues get。
+    # VCS 通道不可用时降级空值（state=""/labels=[]），键恒存在。
+    _state, _labels = _issue_state_labels(owner, repo, num, user)
+    # Issue #4162（QA P2-2）：聚合读失败时 detail 透出 events_read_error 可区分标识
+    # Issue #4162（QA round-14 N2③）：detail 事件条目同标注（与 issues events 端点一致）。
+    for _ev in events:
+        if isinstance(_ev, dict):
+            _ev.setdefault("seq_source", "live")
+    # Issue #4412（QA 第二轮）：详情视图同样叠加可观测性（阻塞原因/阶段链/心跳），
+    # 与 /{issue_id}/pipeline 口径一致；task.md「Issue 详情叠加」自述就此落实。
+    try:
+        from src.api.pipeline_status import attach_observability
+        attach_observability(pipeline, repo_keys, events)
+    except Exception as _obs_e:
+        log.warning(f"issue detail observability attach failed: {_obs_e}")
+    _out = {**base, "state": _state, "labels": _labels,
+            "events": events, "pipeline": pipeline}
+    if _group_read_failed(group_map):
+        _out["events_read_error"] = True
+    return _out
 @router.get("/{owner}/{repo}/{number}/events", operation_id="issues_events", summary="Issue events list (with structured output)", description="Event list of an issue (seq asc), each with structured output/logs when present. `number` accepts `5` or `#5`.")
 def get_issue_events(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
     group_map = _group_events_by_issue(repo_keys)
+    # Issue #4162：聚合读失败 → 收窄重查一次（不放大：只查本 number）；
+    # 仍失败 → 返回 read_error 标识，不再把 DB 抖动伪装成「0 条事件」假阴性。
+    _read_error = False
+    if _group_read_failed(group_map):
+        group_map = _group_events_by_issue(repo_keys, numbers=[number.replace("#", "")])
+        if _group_read_failed(group_map):
+            group_map = IssueEventGroups()
+            _read_error = True
     # Issue #4341：与 detail / pipeline 同一编号归一口径（完整 ident），
     # 并用单一取值助手取桶——此前这里用 `_num_from_issue_id`（首个数字串），
     # 与另两入口键不同，导致任一 IKXR3* 都返回同一批其它 issue 的事件（串号）。
     num = _normalize_issue_number(number)
     events = _issue_group_events(group_map, repo_keys, num)
+    # Issue #4162（QA round-14 N2②）：读失败持久时 read_error 标识（不伪装真 0 条）。
+    if _read_error:
+        return {"events": [], "segments": [], "total": 0, "read_error": True}
     if not events:
         stage_map = _issue_stage_map(repo_keys)
         status_map = _task_status_map(repo_keys)
         if num not in stage_map and num not in status_map:
             raise HTTPException(status_code=404, detail={"code": 404, "message": f"Issue #{number} 不存在"})
         return {"events": [], "segments": [], "total": 0}
+    # Issue #4162（QA round-14 N2③）：条目级 seq 作用域标注（live=本部署 events 表）。
+    for _ev in events:
+        if isinstance(_ev, dict):
+            _ev.setdefault("seq_source", "live")
     return {"events": events, "segments": events, "total": len(events)}
 
 @router.get("/{owner}/{repo}/{number}/pipeline", operation_id="issues_pipeline", summary="Issue pipeline roadmap", description="Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'.")
@@ -3496,7 +4019,8 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     repo_keys = _repo_keys_of(owner, repo)
     # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
     num = _normalize_issue_number(number)
-    group_map = _group_events_by_issue(repo_keys)
+    # 20261127：只取目标编号的事件（原实现整仓全量扫描，单请求 1~4 秒）。
+    group_map = _group_events_by_issue(repo_keys, [num] if num else None)
     # Issue #4341：单一取值助手（候选键 = 平台前缀 + 完整编号）
     events = _issue_group_events(group_map, repo_keys, num)
     # weekly-05：优先 events 表（含结构化 output）；无事件时回退 event.json 档案
@@ -3511,7 +4035,10 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
         # 外部托管仓既有 issue（内部未登记、issue_id=null）不再 404，
         # 返回 200 + 空 pipeline，并用 `diagnostics` 让「存在但无 pipeline 数据」可判别。
         # Issue #4022：stage_map 收窄到目标 Issue（[num]），与 detail 同口径。
-        if not num or num not in _stage_map:
+        # Issue #4162（QA round-14 N2②）：聚合读失败时跳过 presence 收紧——
+        # 读失败只说明「事件读不出来」，不得伪装成 404（读失败≠issue 不存在）；
+        # 出口以 events_read_error=True 让调用方判别（pipeline 层不猜存在性）。
+        if not _group_read_failed(group_map) and (not num or num not in _stage_map):
             _resolved = _resolve_issue_presence(
                 owner, repo, repo_keys, number, user,
                 stage_map=_stage_map, group_map=group_map, backfill=False)
@@ -3552,6 +4079,17 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
+    # Issue #4162（QA round-14 N2②）：聚合读失败时 pipeline 也透出 events_read_error——
+    # 读失败不能在 pipeline 出口被误读为「segments 恒空」（空 segments ≠ 读失败）。
+    if _group_read_failed(group_map):
+        pipeline["events_read_error"] = True
+    # Issue #4412（QA 第二轮）：仓库级 /pipeline 与 /{issue_id}/pipeline、Issue
+    # 详情三视图同步叠加可观测性，不再只接单一入口。
+    try:
+        from src.api.pipeline_status import attach_observability
+        attach_observability(pipeline, repo_keys, events)
+    except Exception as _obs_e:
+        log.warning(f"repo pipeline observability attach failed: {_obs_e}")
     return pipeline
 
 # ── Issue #627：已完成需求的生产续接（发布）子单 ──────────────────────────────
@@ -3649,8 +4187,6 @@ def list_production_releases(issue_id: int, user: dict = Depends(require_no_sess
     releases = list_release_subissues(_repo_key, _issue_num)
     return {"issue_id": issue_id, "issue_number": _issue_num, "repo_key": _repo_key,
             "releases": releases, "total": len(releases)}
-
-from pydantic import BaseModel, Field
 
 from src.api.issues_center import cancel_issue_rows
 

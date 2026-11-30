@@ -7,7 +7,7 @@
 消费：存量库的版本表早已被 legacy-stamp（202610300001）盖帽 → 老轨整段不执行 → 新列
 永远不建；而读写侧已经把新列写进 INSERT/SELECT → 线上 1054 Unknown column。
 
-本单三列必须只登记注册式迁移 202611270005（kind=safe + post_check），本文件把
+本单三列必须只登记注册式迁移 202611270007（kind=safe + post_check），本文件把
 「已盖章存量库也能补列」「二次启动幂等」「补列失败不盖章」三件事钉住。
 
 覆盖（全部走生产同款执行器 `_run_migrations_with_conn`，sqlite 内存库即可）：
@@ -23,7 +23,7 @@ import pytest
 
 from src.api import db_setup as ds
 
-MIG_VERSION = "202611270005"
+MIG_VERSION = "202611270007"
 MIG_NAME = "issue4588-user-feedback-client-context-columns"
 TABLE = "user_feedback"
 COLUMNS = ("client_channel", "plugin_version", "client_os")
@@ -139,8 +139,8 @@ def test_non_owner_skips_without_stamping(monkeypatch):
     conn.close()
 
 
-# ===== 复审整改 2/2：三列查询索引（202611270006）=====
-MIG2_VERSION = "202611270006"
+# ===== 复审整改 2/2：三列查询索引（202611270008）=====
+MIG2_VERSION = "202611270008"
 MIG2_NAME = "issue4588-user-feedback-client-context-indexes"
 INDEXES = ("idx_user_feedback_client_channel", "idx_user_feedback_client_os",
            "idx_user_feedback_plugin_version")

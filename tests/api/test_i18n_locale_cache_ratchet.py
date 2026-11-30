@@ -22,15 +22,14 @@ import pytest
 SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend" / "shell"
 LOCALES = SHELL / "locales"
 
-LOCALE_FINGERPRINT = '52af46e856b1b0d5'
+LOCALE_FINGERPRINT = '677d2a22056ffad1'
 
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 CACHE_VER = {
-    'index.html': ('112', '53'),
-    'admin.html': ('20261126-7', '20261114-23'),
-    'register.html': ('81', '45'),
-    'forgot.html': ('81', '45'),
-
+    'index.html': ('121', '53'),
+    'admin.html': ('20261128-6', '20261114-23'),
+    'register.html': ('88', '45'),
+    'forgot.html': ('88', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）

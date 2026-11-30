@@ -56,6 +56,24 @@ def test_contract_version_is_legal_prerelease_of_production_snapshot(contract):
     # arch-weekly-11 上红了 4 天，期间 #4254 直接合入）。删侧观察期门禁早已改用发布快照
     # （src/domains/contracts/deprecation.py），这里与之对齐，保证"现网是什么"只有一个答案。
     production = _latest_released_snapshot()["version"]
+    # 2026-11-27 promote 2.3.0a1 -> 2.3.0（发布负责人拍板转正）：契约号等于最新发布
+    # 冻结快照 = 转正在途/已发布形态，合法（check_successor 的同号判不适用）；否则必须
+    # 是从快照合法递进的预发布（测试线语义）。
+    if contract["info"]["version"] == production:
+        # 12:37 M5：转正在途不是放行口——必须再断言本工作树渲染的契约与发布快照
+        # 逐端点一致（快照确实是本树的冻结）。若后续端点语义变更忘记递进 2.3.1a1，
+        # 契约号仍等于快照但 endpoints 已漂移 → 此处报红，护栏不再空窗。
+        _snap = _latest_released_snapshot()
+        _snap_paths = _snap.get("paths") or {}
+        _cur_paths = contract.get("paths") or {}
+        _changed = [op for op, methods in _cur_paths.items()
+                    if (methods or {}).keys() != (_snap_paths.get(op) or {}).keys()
+                    or op not in _snap_paths]
+        _removed = [op for op in _snap_paths if op not in _cur_paths]
+        assert not _changed and not _removed, (
+            "契约号等于发布快照但端点面已漂移——语义变更必须递进（如 2.3.1a1）并冻结新快照："
+            f"changed={_changed[:5]} removed={_removed[:5]}")
+        return
     errors = cv.check_successor(production, contract["info"]["version"])
     assert errors == [], "测试线契约版本必须是从现网版本合法递进的预发布版：" + "; ".join(errors)
     assert cv.is_prerelease(contract["info"]["version"]), (

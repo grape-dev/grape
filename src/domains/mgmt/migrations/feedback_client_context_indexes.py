@@ -1,6 +1,6 @@
-"""Issue #4588 复审：user_feedback 客户端上下文三列的查询索引（mgmt 域，迁移 202611270006）。
+"""Issue #4588 复审：user_feedback 客户端上下文三列的查询索引（mgmt 域，迁移 202611270008）。
 
-背景：202611270005 只补了三列（client_channel / plugin_version / client_os），而
+背景：202611270007 只补了三列（client_channel / plugin_version / client_os），而
 `GET /api/feedback/list` 的 channel/os/plugin_version 过滤与 `GET /api/feedback/stats`
 的三个分组都直接落在这三列上。没有索引时每条列表/统计请求都是全表扫描，反馈量上来后
 管理页会明显变慢（list 每页还会顺带跑 5 条聚合）。
@@ -55,7 +55,7 @@ def ensure_feedback_client_context_indexes() -> None:
         for _name, ddl in INDEXES:
             c.execute(ddl)
         db.commit()
-    log.info("202611270006 反馈客户端上下文索引已在 owner 域（mgmt）就位: "
+    log.info("202611270008 反馈客户端上下文索引已在 owner 域（mgmt）就位: "
              f"{[name for name, _ in INDEXES]}")
 
 
@@ -69,12 +69,12 @@ def verify_feedback_client_context_indexes() -> None:
     missing = [name for name, _ in INDEXES if name not in names]
     if missing:
         raise RuntimeError(
-            f"202611270006 post_check 未收敛：{TABLE} 缺索引 {missing}"
+            f"202611270008 post_check 未收敛：{TABLE} 缺索引 {missing}"
             f"（不盖章，下次启动重试）")
 
 
 MIGRATION = {
-    "version": "202611270006",
+    "version": "202611270008",
     "name": "issue4588-user-feedback-client-context-indexes",
     "kind": "safe",
     "fn": ensure_feedback_client_context_indexes,

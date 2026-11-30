@@ -1,4 +1,4 @@
-"""user_feedback 客户端上下文三列（迁移 202611270005，Issue #4588）。
+"""user_feedback 客户端上下文三列（迁移 202611270007，Issue #4588）。
 
 `POST /api/feedback` 此前只收 category/title/description 等文本字段，宿主插件已经发送的
 `client_channel` / `client_version` 被 Pydantic 静默丢弃；管理端只能靠 description 文本
@@ -20,7 +20,7 @@
 - 而 `submit_feedback` 的 INSERT 与 `list_feedback` 的 SELECT 一旦同步写入这三列，
   读/写侧第一轮就是 ``1054 Unknown column``（反馈提交直接失败）。
 
-因此本组列的口径统一到注册式迁移 ``202611270005``（kind=safe + post_check），
+因此本组列的口径统一到注册式迁移 ``202611270007``（kind=safe + post_check），
 ``ALTERS_USER_FEEDBACK_COLUMNS`` 不再追加这三行。
 
 列类型用 `VARCHAR ... NOT NULL DEFAULT ''` 而不是 `TEXT DEFAULT ''`：MySQL 8.0.13
@@ -90,13 +90,13 @@ def verify_feedback_client_context_columns(conn: Any = None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in cols]
     if missing:
         raise RuntimeError(
-            f"202611270005 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202611270007 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202611270005 post_check 通过：{TABLE} 客户端上下文三列在位")
+    log.info(f"202611270007 post_check 通过：{TABLE} 客户端上下文三列在位")
 
 
 MIGRATION = {
-    "version": "202611270005",
+    "version": "202611270007",
     "name": "issue4588-user-feedback-client-context-columns",
     "kind": "safe",
     "fn": add_feedback_client_context_columns,

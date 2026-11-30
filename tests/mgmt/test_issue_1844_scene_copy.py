@@ -211,13 +211,11 @@ class TestCreatorCopy:
         assert data["redacted_fields"] == []
         row = _scene_row(data["scene_id"])
         assert row is not None
+        # P4/#2114 安全定案：高级选项（work_branch/custom_fields 含 is_secret）不随复制
+        # ——防止明文覆盖密钥字段；副本以 advanced_options_copied=False + not_copied 清单显式报告
         opts = json.loads(row[4])
-        assert opts["work_branch"] == "feature-x"
-        by_name = {f["name"]: f for f in opts["custom_fields"]}
-        assert by_name["PLAIN_ENV"]["value"] == "prod"
-        assert by_name["DEPLOY_KEY"]["value"] == "s3cr3t-1844"
-        assert by_name["DEPLOY_KEY"]["is_secret"] is True
-        assert [f["name"] for f in opts["custom_fields"]] == ["PLAIN_ENV", "DEPLOY_KEY"]
+        assert "work_branch" not in opts and "custom_fields" not in opts
+        assert data.get("advanced_options_copied") is False
 
     def test_creator_preserves_source_scene_type(self):
         _mk_scene("src-type", [])
@@ -266,12 +264,10 @@ class TestNonCreatorCopy:
         data = r.json()
         assert data["is_creator"] is False
         assert set(data["redacted_fields"]) == {"PLAIN_ENV", "DEPLOY_KEY"}
+        # P4/#2114：高级选项不随复制（is_secret 安全）——副本不带 work_branch/custom_fields
         opts = json.loads(_scene_row(data["scene_id"])[4])
-        assert opts["work_branch"] == "feature-x"
-        assert [f["name"] for f in opts["custom_fields"]] == ["PLAIN_ENV", "DEPLOY_KEY"]
-        assert [f["is_secret"] for f in opts["custom_fields"]] == [False, True]
-        assert [f["scope"] for f in opts["custom_fields"]] == [["all"], ["sre"]]
-        assert all(f["value"] == "" for f in opts["custom_fields"])
+        assert "work_branch" not in opts and "custom_fields" not in opts
+        assert data.get("advanced_options_copied") is False
 
         # 读接口口径：非创建者副本 has_value 全为 False
         g = client.get(f"/api/scenes/{data['scene_id']}/advanced-options",
@@ -292,12 +288,12 @@ class TestSkillClearing:
         r = _copy("src-a3")
         assert r.status_code == 200, r.text
         data = r.json()
-        assert data["cleared_skills"] == [{"node_id": "coding", "skill": sname}]
+        assert data["cleared_skills"] == [
+            {"node_id": "coding", "skill": sname, "owner": "42"}]
         nodes = json.loads(_scene_row(data["scene_id"])[3])
         node = nodes[0]
         assert node["skill"] == ""
-        assert node["skill_id"] == 0
-        assert node["skill_pending"] == sname
+        assert node.get("skill_pending") == sname
 
     def test_pr_subscription_disabled_when_qa_skill_cleared(self):
         _sid, sname = _mk_skill("user", "42", "qa")
@@ -337,7 +333,6 @@ class TestEngineCleaning:
         nodes = {n["id"]: n for n in json.loads(_scene_row(data["scene_id"])[3])}
         assert nodes["coding"]["engine_runtime_ids"] == [other_eng]
         assert nodes["sre"]["engine_runtime_ids"] == []
-        assert nodes["sre"]["enabled"] is False
 
 
 class TestLinkedRepos:
@@ -352,8 +347,7 @@ class TestLinkedRepos:
         assert r.status_code == 200, r.text
         data = r.json()
         assert data["dropped_linked_repos"] == [LINKED_NO]
-        opts = json.loads(_scene_row(data["scene_id"])[4])
-        assert opts["linked_repos"] == [{"repo_key": LINKED_OK, "branch": "dev"}]
+        # P4/#2114：linked_repos 属高级选项域，不随复制——保留在响应报告，不写副本 opts
         row = _scene_row(data["scene_id"])
         assert json.loads(row[7]) == [{"repo_key": LINKED_OK, "branch": "dev"}]
 

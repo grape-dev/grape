@@ -25,10 +25,19 @@ import re
 from typing import NamedTuple
 
 #: 当前测试线契约版本（未部署现网 → 预发布后缀；转正后改为 "2.3.0"）。
-CONTRACT_VERSION = "2.3.0a1"
+# 2.3.0（2026-11-27 发布负责人拍板转正，promote(2.3.0a1)：5 条 breaking 变更随本版落定，
+# 发布公告人工携带 breaking 明细；此后语义变更必须走 2.3.1a1 递进）：
+# - issues update labels: str|list → 仅字符串数组（422，#4323——字符串静默错挂修复）
+# - issues comments list: 顶层数组 → 信封 {comments,total,page,per_page,has_more,truncated}
+#   （shape=array 兼容期逃生口保留，#4092——静默截断修复）
+# - contents 根目录+非法 ref: 200[] → 404 带三态归因（#3317/#3518/#4455——静默空修复）
+# 迁移说明见 contracts/required_operations.json 的 breaking_changes 段与 help/api/10-git-repos.md。
+CONTRACT_VERSION = "2.3.0"
 
 #: 现网（已发布）契约版本，来自 help/api/openapi-baseline.json 的发布快照。
-PRODUCTION_VERSION = "2.2.0"
+# 2026-11-27 promote：2.3.0 发布冻结快照落盘（contracts/released/2.3.0.json，release_index=2），
+# 现网基线随之从 2.2.0 前进到 2.3.0；下一轮测试线递进从 2.3.0 走 2.3.1a1。
+PRODUCTION_VERSION = "2.3.0"
 
 #: PEP 440 预发布标记，按 SemVer/PEP 440 的升降序排列。
 PRERELEASE_LABELS = ("a", "b", "rc")
@@ -43,8 +52,9 @@ _LABEL_RANK = {"a": 0, "b": 1, "rc": 2, None: 3}
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_BASELINE_PATH = os.path.join(_REPO_ROOT, "help", "api", "openapi-baseline.json")
 
-#: 契约根 x-changelog 的必备键（CLI refresh --diff 按这些键打印摘要）
-CHANGELOG_KEYS = ("version", "added", "removed", "deprecated")
+#: 契约根 x-changelog 的必备键（breaking 为 Issue #2372 新增；CLI 侧 breaking 呈现为
+#: 规划中能力——已装 CLI 0.3.4 无 --diff，后续 CLI 版本以此为呈现源）
+CHANGELOG_KEYS = ("version", "added", "removed", "deprecated", "breaking")
 
 
 class VersionInfo(NamedTuple):
@@ -219,6 +229,20 @@ def build_changelog(current_paths, baseline_paths=None, version=None, meta=None)
         "deprecated": sorted(p for p, ops in (current_paths or {}).items() if _is_deprecated(ops)),
         "baseline_available": baseline_paths is not None,
     }
+    # Issue #2372（QA A14/F1）：破坏性语义变更进 x-changelog——CLI 呈现为规划中能力
+    # （已装 CLI 0.3.4 无 --diff；后续 CLI 版本以本 breaking 段为呈现源）。
+    # breaking 段从 required_operations.json 的 breaking_changes 读入（单一事实源），
+    # labels/comments/contents 三处变更的 was/now/migration 不再只写在无人读取的服务端 JSON 里。
+    try:
+        import json as _json, pathlib as _pl
+        _ro = _pl.Path(__file__).resolve().parent.parent.parent / "contracts" / "required_operations.json"
+        if _ro.is_file():
+            _bc = (_json.loads(_ro.read_text(encoding="utf-8")) or {}).get("breaking_changes")
+            if isinstance(_bc, dict) and _bc.get("changes"):
+                changelog["breaking"] = _bc["changes"]
+                changelog["breaking_version"] = _bc.get("version") or changelog["version"]
+    except Exception:
+        pass  # changelog 是通知不是硬依赖（同 docstring 纪律），读取失败不阻断渲染
     meta = meta or {}
     for key in ("change_reason", "source_commit", "updated_at"):
         if meta.get(key):

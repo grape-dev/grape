@@ -57,8 +57,12 @@ def parsed_to_inbound(parsed: dict, raw_event: Optional[dict] = None) -> Inbound
     """_parse_event 产出的 parsed dict → InboundMessage。
 
     parsed 契约字段（feishu_async.py L875-884）：chat_id / chat_type /
-    sender_open_id / message_id / msg_type / text / image_key / file_key。
-    群内 @ 剥离后 text 为空 → addressed_to_bot=False（L866 语义）。
+    sender_open_id / message_id / msg_type / text / image_key / file_key；
+    并额外带 mentions / mentioned_all / create_time。
+
+    群消息是否"点名了本机器人"由渠道侧用 mentions 判定后写入
+    parsed["mentioned_bot"]（需要本 app 的 bot open_id）；渠道没给时退回
+    旧口径（抹掉 @ 后 text 非空就算点名），仅为兼容测试替身与历史调用点。
     """
     chat_type = _chat_type_of(parsed.get("chat_type", "p2p"))
     text = parsed.get("text", "")
@@ -73,10 +77,18 @@ def parsed_to_inbound(parsed: dict, raw_event: Optional[dict] = None) -> Inbound
         if key:
             media_refs.append(MediaRef(type=msg_type, storage_key=key))
 
-    # 群消息 @ 剥离后为空 → 未被 @ 裁决（L866：@_user 剥离后空则跳过）
+    # 群消息：只有真 @ 了本机器人（或在策略允许时 @所有人）才算点名。
+    # 例外：卡片按钮回调是用户对机器人自己发出的卡片做的直接交互（其它四渠道同样按
+    # addressed=True 处理），若按「没 @ 就不算点名」判，Router 的群过滤会把整条命令丢掉——
+    # 群里点「帮助」将毫无反应。
     addressed = True
     if chat_type == ChatType.GROUP:
-        addressed = bool(parsed.get("mention_all_stripped", text).strip())
+        if parsed.get("_action_token") or parsed.get("_card_value"):
+            addressed = True
+        elif parsed.get("mentioned_bot") is not None:
+            addressed = bool(parsed.get("mentioned_bot"))
+        else:
+            addressed = bool(parsed.get("mention_all_stripped", text).strip())
 
     command_text = parsed.get("command_text", text)  # 命令富化前原文（防二次解释）
 

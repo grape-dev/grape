@@ -726,7 +726,8 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
                                 text: str, chat_id: str, sender_id: str, db,
                                 account: str = "", msg_id: str = "",
                                 sender_open_id: str = "", card_value: dict | None = None,
-                                action_token: str = "", channel_type: str = "") -> str:
+                                action_token: str = "", channel_type: str = "",
+                                chat_type: str = "") -> str:
     """异步命令处理（卡片化导航 feishu-repo-navigation-commands-design.md）。
 
     新命令 /repo /chat /task /new /where /cancel /help 用 reply_card 回复并返回空串（调用方跳过文本回复）；
@@ -888,8 +889,21 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
         return ""
 
     if cmd in ("/help", "/start"):
-        await egress.send_quick_cmd_card(ctx, sender_open_id)
-        log.info(f"Command: /help -> send_quick_cmd_card to open_id={sender_open_id[:20]}")
+        # 群里的卡片按钮必须给出群里看得见的回执：旧实现一律发到点击人私聊，
+        # 群里那张卡毫无变化，用户观感是「按钮点了没反应」。
+        # 群聊 → 帮助卡回收到当前群；私聊 → 仍走私聊。
+        _help_chat = chat_id if str(chat_type or "").strip().lower() == "group" else ""
+        if not _help_chat and chat_id and (card_value or action_token):
+            # 卡片回调走 card.action.trigger：解析层没有 chat_type（两处旧实现都写死 p2p），
+            # 群里点按钮会被当成私聊。这里回查会话是不是群，是群就把回执发回该会话。
+            # 回查异常只降级为私聊，绝不让「帮助」这个入口整条失败。
+            try:
+                if await egress.chat_is_group(ctx, chat_id):
+                    _help_chat = chat_id
+            except Exception as e:  # noqa: BLE001 - 降级为旧行为（发私聊），不阻断命令
+                log.warning(f"chat_is_group failed: {e}")
+        await egress.send_quick_cmd_card(ctx, sender_open_id or sender_id, chat_id=_help_chat)
+        log.info(f"Command: /help -> send_quick_cmd_card target={'chat:' + chat_id[:20] if _help_chat else 'dm:' + (sender_open_id or '')[:20]}")
         return ""
 
     # /task-open — 通知卡快捷按钮：直达任务会话（feishu-notification-card-quick-actions-design.md）
@@ -1553,13 +1567,13 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                 log.warning(f"Chat: auto-bind {channel_type} mapping failed: {e}")
 
         if detect_clean_intent(text):
-            result = await process_command_async(ctx, egress, "/clean", chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type)
+            result = await process_command_async(ctx, egress, "/clean", chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type, chat_type=str(parsed.get("chat_type", "") or ""))
             if result:
                 await egress.reply_text(ctx, msg_id, result)
             return
 
         if text.startswith("/"):
-            result = await process_command_async(ctx, egress, text, chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type)
+            result = await process_command_async(ctx, egress, text, chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type, chat_type=str(parsed.get("chat_type", "") or ""))
             if result:
                 await egress.reply_text(ctx, msg_id, result)
             return
@@ -1620,6 +1634,16 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
         if bind_repo:
             from src.kernel.repo_key import to_repo_key
             repo_key = to_repo_key(bind_repo)
+            # 入口校验：只允许绑定本人可托管清单里的仓库（不存在 / 别人的仓库一律拒绝，
+            # 且不落库、保持原绑定）。列表路径 `/repo` 天然受限于 get_managed_repos，
+            # 自然语言这条是唯一绕过白名单的入口。
+            _bind_uid = get_user_id_by_app_id(account, parsed.get("sender_id", "")) or 0
+            if not _bind_target_allowed(_bind_uid, repo_key):
+                log.info(f"Feishu: bind rejected (not managed) repo={repo_key} "
+                         f"uid={_bind_uid} chat={chat_id[:20]}")
+                await _send_card_reply(ctx, egress, msg_id,
+                                           _bind_rejected_card(repo_key, unknown_user=not _bind_uid))
+                return
             try:
                 from src.kernel.session_manager import upsert_repo_im_binding
                 upsert_repo_im_binding(chat_id, repo_key, _im_binding_provider(repo_key), parsed.get("sender_id", ""), account)  # S77：provider 卡派生
@@ -2156,6 +2180,50 @@ def _bind_success_card(repo_key: str) -> Card:
         tone=Tone.SUCCESS,
         blocks=(text_block(f"**✅ 已绑定 `{repo_key}`**\n使用 /chat 选择会话，或直接开始提问。"),),
         actions=(Action(id="chat", label="📋 选择会话"),),
+    )
+
+def _bind_target_allowed(uid, repo_key: str) -> bool:
+    """绑定入口校验：目标仓库必须在该用户名下的可托管清单里。
+
+    修复：自然语言「绑定 owner/repo」原本直接写 repo_im_group_binding，不校验仓库
+    是否存在 / 是否属于本人 —— 拼错一个字符（acme-typo/repo）或填别人的仓库都会回
+    「✅ 绑定成功」，之后这个群的消息就在不存在的仓库上下文里跑。
+    这里用与 `/repo` 列表同一数据源（get_managed_repos）做白名单判定；
+    解析不到用户、或查询异常一律不放行（fail-closed），保持原绑定不变。
+    """
+    if not uid or not repo_key:
+        return False
+    try:
+        from src.domains.mgmt.public import get_managed_repos
+        from src.kernel.repo_key import to_repo_key
+        _want = to_repo_key(repo_key)
+        for r in get_managed_repos(uid) or []:
+            _rk = r.get("repo_key") if isinstance(r, dict) else ""
+            if _rk and to_repo_key(_rk) == _want:
+                return True
+        return False
+    except Exception as e:  # noqa: BLE001 - 校验失败按拒绝处理，不放开任意绑定
+        log.warning(f"Feishu: bind target validation failed repo={repo_key} uid={uid}: {e}")
+        return False
+
+def _bind_rejected_card(repo_key: str, unknown_user: bool = False) -> Card:
+    """绑定被拒卡片（仓库不存在 / 不在本人可托管清单 / 认不出平台身份）。
+
+    unknown_user=True 时多给一句身份提示：/repo 在认不出用户时也只会回「未找到关联平台
+    用户」，光让用户去点 /repo 等于让他白跑一趟（复审 I-4）。
+    """
+    _hint = ("没识别到你的平台身份：先在 Chat Agent 页把这个飞书机器人关联到你的平台账号，"
+             "再回来发 `/repo`。"
+             if unknown_user else
+             "发送 `/repo` 从已托管仓库里选一个。")
+    return Card(
+        title="⚠️ 仓库不可绑定",
+        tone=Tone.DANGER,
+        blocks=(text_block(
+            f"**⚠️ 无法绑定 `{repo_key}`**\n"
+            "平台里找不到这个仓库，或者它不在你这个账号的可托管清单内。\n"
+            f"{_hint}"),),
+        actions=(Action(id="repo", label="📁 选择仓库"), Action(id="help", label="❓ 帮助")),
     )
 
 # 未绑定仓库提示卡片（含 [选择仓库] + [帮助] 按钮）——Card IR 构造器（#1095）

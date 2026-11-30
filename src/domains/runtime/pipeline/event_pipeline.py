@@ -187,21 +187,44 @@ def _get_issue_owner_id(repo_key: str, issue_number: str) -> str:
         return ""
 
 
-def _scene_user_id(repo_key: str, issue_id: str, actor: str = ""):
+def _scene_user_id(repo_key: str, issue_id: str, actor: str = "", scene_id: str = ""):
     """Issue 场景归属用户：优先 Issue 归属人的 Grape user_id（UUID）。
 
     没有 Grape 归属（外部/机器人建单）时回退原有 VCS 登录名反查，保持兼容。
     返回值可能是 UUID 字符串（D105 起 user_id 全局字符串化），调用方按原样透传。
+
+    Issue #4486：登录名反查也落空时，最后按「目标场景归属」解析（场景 created_by
+    → 用户级场景 user_id）。这条兜底让存量 scene_user_id=0 的 Issue 在派发时也能
+    拿到真实归属，而不是把任务丢给 0（个人引擎池里永远认领不到）。
     """
     _owner_uid = _get_issue_owner_id(repo_key, issue_id)
     if _owner_uid:
         return _owner_uid
+    _uid = 0
     try:
         from src.domains.runtime.engine.engine_select import _repo_user_id
 
-        return _repo_user_id(repo_key, issue_creator=actor) or 0
+        _uid = _repo_user_id(repo_key, issue_creator=actor) or 0
     except Exception:
-        return 0
+        _uid = 0
+    try:
+        from src.kernel.user_ids import has_user_id
+        if has_user_id(_uid):
+            return _uid
+    except Exception:
+        if _uid:
+            return _uid
+    try:
+        from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
+
+        _scene_uid = resolve_scene_owner_uid(repo_key, scene_id, candidates=(actor,))
+        if _scene_uid:
+            log.info(f"Pipeline: scene owner fallback hit -> uid={_scene_uid} "
+                     f"scene={scene_id or '-'} issue={issue_id or '-'} (Issue #4486)")
+            return _scene_uid
+    except Exception:
+        pass
+    return 0
 
 
 def _resolve_account_chain(candidates: list, repo_key: str, issue_number: str,
@@ -724,6 +747,24 @@ def resolve_pr_head_sha(evt: dict) -> str:
     return sha
 
 
+def resolve_pr_head_ref(evt: dict) -> str:
+    """PR 事件 head 分支 ref 解析（Issue #4842）。
+
+    供 worktree 物化按 PR head sha 检出时使用 head 分支做 fetch 兜底。兼容
+    ``pull_request.head.ref`` / ``merge_request.source_branch`` /
+    ``object_attributes.source_branch``；取不到返回空串。
+    """
+    payload = evt.get("payload", {}) or {}
+    if not isinstance(payload, dict):
+        return ""
+    pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
+    obj = payload.get("object_attributes", {}) or {}
+    head = pr_obj.get("head", {}) or {}
+    ref = (head.get("ref") or pr_obj.get("source_branch")
+           or obj.get("source_branch") or "")
+    return str(ref or "").strip()
+
+
 def _pr_review_dedupe_key(repo_key: str, pr_number, head_sha: str, qa_skill: str,
                           target_branch: str = "") -> str:
     """去重键（可读前缀便于排查）：repo + pr + head_sha + target_branch + skill。
@@ -1170,9 +1211,11 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     # Issue/PR 编号（含内部卡片 id），杜绝第二套实现漂移。
     _snapshot_env = {}
     try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
         _snapshot_env = build_task_env(
             repo_key, agent_type, issue_id, runtime_id=engine_id or 0,
             account=_dispatch_acct, suppress_account_alerts=True,
+            workspace_strict=_ws_from_evt(evt) or "",
         )
         _ext_env = evt.get("_env_extra") or {}
         if isinstance(_ext_env, dict):
@@ -1200,6 +1243,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             id=task_id, agent_session_id=agent_session_id, runtime_id=engine_id,
             event_seq=seq, issue_id=issue_id, repo_key=repo_key or "",
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
+            skill_allow_user=0,
             prompt="", cwd="", runtime_session_id="", event_type="",
             user_id=(_dispatch_uid or 0),  # Issue #21 第 2 步：on 模式写派发人 id，其它模式仍 0
             account=(_dispatch_acct if _dispatch_uid else ""),
@@ -1343,10 +1387,12 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
     # （repo 标识 + 已解析账号 + Issue/PR 编号），保住重派侧的契约前置。
     env_extra = {}
     try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
         env_extra = build_task_env(repo_key, agent_type, issue_id,
                                    runtime_id=runtime_id or 0,
                                    account=_resolved_account,
-                                   suppress_account_alerts=True)
+                                   suppress_account_alerts=True,
+                                   workspace_strict=_ws_from_evt(evt) or "")
         if repo_key:
             env_extra.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(env_extra, evt, repo_key)
@@ -1401,6 +1447,7 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             id=task_id, agent_session_id=agent_session_id, runtime_id=runtime_id,
             event_seq=seq, issue_id=issue_id, repo_key=repo_key or "",
             agent_type=agent_type or "", skill=skill_name or "", skill_id=skill_id or 0,
+            skill_allow_user=0,
             prompt=prompt, cwd=cwd, runtime_session_id="",
             event_type=evt.get("type", "") or "",
             account=_resolved_account, user_id=0,
@@ -1984,6 +2031,15 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
         env_extra["PR_NUMBER"] = _pr_num
         if _pr_source == "url":
             log.info(f"Pipeline env: PR #{_pr_num} resolved from event URL (Issue #1579)")
+        # Issue #4842：把被审 PR 的 head ref / head sha 注入任务 env。QA（及所有复核
+        # 被审 PR 的 agent）物化会话 worktree 必须以该 sha 为检出锚点，不能只凭分支名
+        # 复用落后本地 ref（旧树跑门禁会把未触碰文件报成 new finding）。
+        _head_sha = resolve_pr_head_sha(evt)
+        _head_ref = resolve_pr_head_ref(evt)
+        if _head_sha:
+            env_extra["GRAPE_REVIEW_HEAD_SHA"] = _head_sha
+        if _head_ref:
+            env_extra["GRAPE_REVIEW_HEAD_REF"] = _head_ref
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
@@ -3592,7 +3648,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # scene_user_id=0 时兜底反查（旧数据 is_join=0 导致 scene_user_id 未写入）
     # 优先 Issue 创建人的 Grape user_id；没有再按创建者登录名反查（兼容老数据）。
     if not _issue_scene_uid:
-        _issue_scene_uid = _scene_user_id(repo_key, _early_issue_id, actor)
+        _issue_scene_uid = _scene_user_id(repo_key, _early_issue_id, actor,
+                                          scene_id=_issue_scene)
     log.info(f"Pipeline: scene resolved -> scene_id={_issue_scene} uid={_issue_scene_uid} issue={_early_issue_id or '(none)'}")
     # PR 订阅场景：直接从场景 nodes 取 skill，不走 agent_session / issue_scene
     _is_pr_sub = bool(evt.get("_pr_sub_scene_id"))
@@ -3610,7 +3667,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _res = resolve_skill_dispatch(skill_name, _sub_sid, repo_key=repo_key,
                                           user_id=_issue_scene_uid,
                                           scene_id=_issue_scene, node_tag="qa",
-                                          agent_type="qa")
+                                          agent_type="qa", allow_user=False)
             skill_id = _res["skill_id"]
             if _res.get("skill_name"):
                 skill_name = _res["skill_name"]
@@ -3645,7 +3702,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _res = resolve_skill_dispatch(_pipe_skill, _node_sid, repo_key=repo_key,
                                           user_id=_issue_scene_uid,
                                           scene_id=_issue_scene, node_tag=agent_type,
-                                          agent_type=agent_type)
+                                          agent_type=agent_type, allow_user=False)
             if isinstance(evt.get("payload"), dict):
                 # Issue #3789：降级来源可观测（skill_id 权威 / name_degraded）
                 evt["payload"]["skill_source"] = _res.get("skill_source") or ""
@@ -4795,8 +4852,12 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             "dispatch": "DispatchError",
             "exception": "DispatchException",
         }.get(_phase, "DispatchError")
+        # Issue #4887：diag 可携带归因字段（模块名/端口名/堆栈首帧），失败详情直接可查。
         _fi = build_failure_info(
-            error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code)
+            error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code,
+            module=str((diag or {}).get("module") or ""),
+            port=str((diag or {}).get("port") or ""),
+            first_frame=str((diag or {}).get("first_frame") or ""))
         _now = datetime.now(timezone.utc).isoformat()
         update_event_complete(seq, "failed", exit_code=exit_code,
                               completed_at=_now, result=_result,
@@ -5546,8 +5607,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # 不静默降级；技能未配置（推荐模式/无 skill）不阻断，official 内置包兜底放行。
     if skill_name:
         from src.domains.runtime.engine.service import verify_skill_materializable
+        # Issue #4040：场景管线门禁与派发同口径——按名只认 repo→official，
+        # 同名个人技能不得被物化门禁放行（allow_user=False）。
         _gate_ok, _gate_reason, _gate_sid = verify_skill_materializable(
-            skill_name, skill_id=skill_id or 0, repo_key=repo_key, user_id=user_id)
+            skill_name, skill_id=skill_id or 0, repo_key=repo_key, user_id=user_id,
+            allow_user=False)
         if not _gate_ok:
             log.warning(f"Pipeline skill gate BLOCKED seq={seq} agent={agent_type} "
                         f"skill={skill_name} sid={_gate_sid}: {_gate_reason}")
@@ -5676,6 +5740,15 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     _evt_ext = evt.get("_env_extra") or {}
     if isinstance(_evt_ext, dict):
         env_extra.update(_evt_ext)
+    # Issue #4429：a2a payload 的 workspace_strict 也透传进任务 env（_env_extra 未显式
+    # 携带时兜底；非法值保持默认，不静默降级）。
+    try:
+        from src.domains.runtime.engine.repogit import workspace_strict_from_payload as _ws_from_evt
+        _ws_strict = _ws_from_evt(evt)
+        if _ws_strict is not None:
+            env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
+    except Exception as _ws_e:
+        log.debug(f"Pipeline enqueue: workspace_strict resolve failed: {_ws_e}")
     # Issue #573：BOT_USERNAME/AGENT_NAME 注入全部 devops agent（原仅 coding 注 BOT_USERNAME，
     # issue-runbook Step 4 机器人接管 assignee 拿不到值）；源/兜底见 _inject_bot_agent_env。
     _inject_bot_agent_env(env_extra, repo_key, agent_type)
@@ -5749,6 +5822,9 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             # 此前此处漏传，scene/auto/directed/scene_missing 全部落成空串（降级判定
             # 只能按 scene 保守处理，运营无法按来源筛选）。
             pool_engine_source=pool_engine_source or "",
+            # Issue #4040：场景管线按名解析禁个人档；口径随任务落
+            # agent_tasks.skill_allow_user，claim 物化/zip 必须沿用同一口径。
+            allow_user=False,
         )
     except Exception as e:
         log.warning(f"Pipeline enqueue: enqueue_task failed for seq={seq}: {e}")
@@ -5915,7 +5991,8 @@ def _read_scene_linked_repos(repo_key: str, issue_id: str = "") -> list:
 
 def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: int = 0,
                    account: str = "", issue_number: str = "", pr_number: str = "",
-                   scene_id_override: str = "", suppress_account_alerts: bool = False) -> dict:
+                   scene_id_override: str = "", suppress_account_alerts: bool = False,
+                   workspace_strict: str = "") -> dict:
     """构建任务完整 env_extra（正常入队/重派/对话入队共用，防重派丢变量）。
 
     2026-10-10 事故：events.py 重派路径 enqueue_task(env_extra={}) 丢了
@@ -5986,6 +6063,14 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
             _inject_linked_repo_tokens(env, env["GRAPE_LINKED_REPOS"])
     except Exception:
         pass
+    # Issue #4429：请求级 workspace_strict 透传（优先级：请求 > worker 进程 env > 默认 1）。
+    try:
+        from src.domains.runtime.engine.repogit import normalize_workspace_strict
+        _ws_strict = normalize_workspace_strict(workspace_strict)
+        if _ws_strict is not None:
+            env["GRAPE_WORKSPACE_STRICT"] = _ws_strict
+    except Exception as _ws_e:
+        log.debug(f"build_task_env: workspace_strict normalize failed: {_ws_e}")
     # ── Issue #573：BOT_USERNAME/AGENT_NAME 注入全部 devops agent（原仅 coding 注 BOT_USERNAME）──
     _inject_bot_agent_env(env, repo_key, agent_type)
     # ── issue/pr 编号（Issue #528/#3055：issue 走内核 ident 判据——纯数字与平台
@@ -7335,10 +7420,11 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         from src.domains.runtime.engine.engine_select import _repo_user_id
         _scene_uid = _repo_user_id(repo_key, issue_creator=evt.get("actor", ""))
 
-    # skill 解析
+    # skill 解析（Issue #4040：场景语境按名禁个人档，只认 repo→official）
     from src.domains.mgmt.public import resolve_skill_id, get_skill_by_id, get_skill_path  # 跨域走 owner public
     skill_name = vod_skill
-    skill_id = resolve_skill_id(vod_skill, repo_key=repo_key, user_id=_scene_uid) or 0
+    skill_id = resolve_skill_id(vod_skill, repo_key=repo_key, user_id=_scene_uid,
+                                allow_user=False) or 0
     skill_path = vod_skill
     if skill_id:
         _sk = get_skill_by_id(skill_id)

@@ -300,6 +300,50 @@ class TestNoProgressSweep:
         assert codes.count("NO_PROGRESS_EXHAUSTED") == 1
         assert codes.count("NO_PROGRESS_FAILED") == 1
 
+    def test_heartbeat_stall_verdict_drives_requeue(self, monkeypatch):
+        """Issue #4902 复审：双判据 stall_verdict 必须真正驱动 sweeper。
+
+        即便执行流刚有消息（活跃度判据不命中），心跳缺失（heartbeat_missing）
+        也要被判 stalled 并走回炉，证明生产路径不再只靠单一信号。
+        """
+        tid, seq = "t_i2793_np_hbstall", SEQ_BASE + 18
+        _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
+        _seed_message(tid, 1, 5)
+
+        def _fake_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
+            return {"stalled": True, "finish_reason": "stalled",
+                    "stall_reason": "heartbeat_missing", "terminal": False,
+                    "heartbeat_age": 900.0, "progress_age": 5.0}
+
+        monkeypatch.setattr(scheduler, "_task_stall_verdict", _fake_verdict)
+        n = scheduler._sweep_no_progress_tasks(now_epoch=time.time())
+        assert n >= 1
+        row = _task_row(tid)
+        assert row[0] == "queued"
+        errs = [e for e in json.loads(row[2]) if isinstance(e, dict)]
+        diag = [e for e in errs if e.get("error_code") == "NO_PROGRESS_REQUEUE"]
+        assert diag and diag[0]["stall_reason"] == "heartbeat_missing"
+
+    def test_finalize_err_text_uses_diagnostic_reason(self, monkeypatch):
+        """Issue #4902 复审：收口 exec 文案必须与真实触发判据一致。"""
+        tid, seq = "t_i2793_np_hbtext", SEQ_BASE + 19
+        _seed_task(tid, seq, started_secs_ago=900)
+        captured = {}
+
+        def _spy(task_id, error, error_code=""):
+            captured["text"] = error
+            captured["code"] = error_code
+            return 1
+
+        monkeypatch.setattr(scheduler, "_fail_exec_for_agent_task", _spy)
+        diag = {"error_code": "NO_PROGRESS_FAILED", "task_id": tid,
+                "reason": "heartbeat_missing", "silent_sec": 900, "threshold": 600,
+                "stall_reason": "heartbeat_missing", "heartbeat_age": 900.0,
+                "progress_age": 5.0}
+        assert scheduler._finalize_no_progress(tid, _task_row(tid)[1], diag) is True
+        assert "NO_PROGRESS(heartbeat_missing)" in captured["text"]
+        assert captured["code"] == "NO_PROGRESS"
+
     def test_per_skill_override_controls_threshold(self, tmp_path, monkeypatch):
         cfg_path = tmp_path / "task-timeout.json"
         cfg_path.write_text(json.dumps({

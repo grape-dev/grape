@@ -496,6 +496,11 @@ function loadedCount() {
   const d = pipeData.value || {}
   return (d.active ? 1 : 0) + (d.history || []).length
 }
+// 同名仓跨平台隔离：请求带上当前仓库的平台前缀，后端据此只查该平台事件
+function rkParam() {
+  const rk = (pipeData.value && pipeData.value.repo_key) || (props.data && props.data.repo_key) || ''
+  return String(rk).indexOf(':') > 0 ? '&repo_key=' + encodeURIComponent(rk) : ''
+}
 // 翻到未加载的页 → 按 offset 续拉一段 history 并追加（按 issue_id 去重）
 function ensurePage(target) {
   const d = pipeData.value
@@ -514,7 +519,8 @@ function ensurePage(target) {
       '?history_limit=' +
       HISTORY_PAGE +
       '&history_offset=' +
-      (d.history || []).length
+      (d.history || []).length +
+      rkParam()
   )
     .then(function (r) {
       loadingMore.value = false
@@ -553,7 +559,7 @@ function refreshFirstScreen() {
   const pair = ownerRepo()
   if (!pair[0] || !pair[1] || loadingMore.value) return
   G.API.get(
-    '/pipeline/' + pair[0] + '/' + pair[1] + '?history_limit=' + HISTORY_PAGE + '&history_offset=0'
+    '/pipeline/' + pair[0] + '/' + pair[1] + '?history_limit=' + HISTORY_PAGE + '&history_offset=0' + rkParam()
   )
     .then(function (r) {
       if (G.window._currentView !== 'pipe' || !r) return

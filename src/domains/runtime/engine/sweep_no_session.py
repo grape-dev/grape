@@ -65,10 +65,13 @@ def sweep_claim_without_session_once() -> int:
                 # 超过重试次数仍无会话 → 落 timeout_failed 终态，交给人工/上层处置。
                 if int(attempts or 0) < MAX_NO_SESSION_RETRIES:
                     _att = int(attempts or 0) + 1
+                    # Issue #3635：回队重派同步刷新 900s 硬窗口计时基线。
+                    from src.domains.runtime.engine.service import _queued_baseline_set_fragment
+                    _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
                     cur = c.execute(
-                        "UPDATE agent_tasks SET status='queued', attempts=?, started_at=NULL "
-                        "WHERE id=? AND status IN ('running','dispatched')",
-                        (_att, tid))
+                        "UPDATE agent_tasks SET status='queued', attempts=?, started_at=NULL"
+                        + _qbs_sql + " WHERE id=? AND status IN ('running','dispatched')",
+                        (_att,) + _qbs_param + (tid,))
                     if not (getattr(cur, "rowcount", 0) or 0):
                         continue
                     retried += 1

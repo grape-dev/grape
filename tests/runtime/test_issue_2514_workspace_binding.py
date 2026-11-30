@@ -258,6 +258,10 @@ class TestBaselineGate:
         assert d["expected_baseline_tip"], "失败日志/落库必须带 expected 基线 tip sha"
         assert d["expected_baseline_tip_at"], "失败日志/落库必须带 tip 生成时间"
         assert f"expected_baseline_tip={d['expected_baseline_tip']}" in msg
+        # Issue #4429：失败可操作——结构化字段与错误文本都带恢复端点/示例。
+        assert d["recovery_endpoint"] == "/api/issues/{issue_id}/workspace/reset"
+        assert d["recovery_example"].startswith("curl -X POST")
+        assert "recovery_endpoint=/api/issues/{issue_id}/workspace/reset" in msg
         # 冲突保留旧树：abort 后分支回到 preserve 的旧 tip，工作未丢
         assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == old_head
         assert _git(["rebase", "--show-current-patch"], wt).returncode != 0, "不得残留 rebase 状态"

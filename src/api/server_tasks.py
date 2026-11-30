@@ -938,6 +938,10 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                         _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
                         if _n2:
                             log.info(f"Observability alert events cleaned: {_n2} rows")
+                        # 收口"不可能仍在触发"的 firing 事件（孤儿设备 / 长时间没再评估）
+                        _sw = await asyncio.to_thread(_obs_alerts.resolve_stale_events)
+                        if _sw.get("total"):
+                            log.info(f"Observability alerts stale sweep: {_sw}")
                         _obs_loops.beat("obs_alert_retention")
                     if _loop.time() >= _slo_next:
                         _slo_next = _loop.time() + _obs_slo.eval_interval_sec()

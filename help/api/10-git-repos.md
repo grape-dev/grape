@@ -1,4 +1,4 @@
-﻿# Git 仓库统一接口（/api/git-repo）
+# Git 仓库统一接口（/api/git-repo）
 
 > 设计：技能/第三方访问 Git 仓库资源（Issue/PR/内容/分支等）时，统一走 grape 的 Git 仓库 API。
 > ⚠️ **grape `/api/repos` 是平台业务接口**（托管/同步/成员/部署 URL 等，见 02-repos.md）；**本接口 `/api/git-repo` 是 Git 仓库透传**（Issue/PR/内容/分支等由 gitcode/github/gitlab 提供）。
@@ -278,7 +278,7 @@ git log origin/<branch> --oneline -30
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `labels` | string/array | 标签 |
+| `labels` | array of strings \| null | 标签。**仅字符串数组**（如 `["bug","P1"]`）可更新；非数组（含逗号分隔字符串 `"bug,P1"`）→ 422，错误信息指明期望为字符串数组（#4323）。未传 / `null` / `""` 等价「不更新」，`[]` 亦为不更新（**无法用 `[]` 清空标签**） |
 | `assignee` | string | 责任人 |
 | `milestone_id` | int | 里程碑 `id`（优先，取 `milestones list` 的 `id`）；兼容历史 `number` 传参。GitCode 下游解析后映射为上游 `milestone` 参数（#640/#1005） |
 | `state` | string | Issue 状态迁移（对齐 GitHub `state_event`）：仅接受 `"reopen"` / `"close"`，其他取值后端返回 400 |
@@ -318,12 +318,42 @@ git log origin/<branch> --oneline -30
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
 > CLI：`grape git-repo issues comments list --owner {owner} --repo {repo} --number {number}` / `issues comments create ... --json '{"body":"..."}'`（operation_id=`gitrepo_issues_comments_list` / `gitrepo_issues_comments_create`）。
 
-- **GET**：返回评论数组 `[{"id":1,"body":"...","user":{"username":"x"},"created_at":"..."}]`
+- **GET**（Issue #4092 分页，口径与 `issues list` / `milestones` 一致）：查询参数
+  `page`（1-based，默认 1）、`per_page`（默认 20，上限 100 超出夹取，`0`=显式全量）、
+  `shape`（`envelope` 默认 / `array` 兼容期顶层数组）。
+  服务端逐页拉全量后本地切页，**默认返回信封**：
+
+  ```json
+  {"comments": [{"id": 1, "body": "...", "user": {"username": "x"}, "created_at": "..."}],
+   "total": 137, "page": 1, "per_page": 20, "has_more": true, "truncated": false}
+  ```
+
+  `total`/`has_more` 反映全量集合（长评论链不再被上游默认窗口静默截断），可一直翻页至
+  `has_more=false`。`truncated=true` 表示上游翻页触顶安全上限（20 页 × 100 条），此时
+  `total`/`has_more` 只描述已取到的子集——集合可能不完整，按 id 精读请改用 comments get。
+  条目顺序为上游默认序（GitCode/GitHub：创建时间升序），最新评论是最后一页的最后一条。
+  兼容期取旧行为用 `--shape array`（顶层数组全量，`jq '.[]'` 直接可用）。
+  上游返回非数组形态（错误包络/契约漂移）→ **502** 显式报错，不静默降级为空评论列表。
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
 
 > **发布前一致性断言（Issue #2225 P1）**：会话任务可确定时，评论目标 Issue 与正文首个
 > `Issue #N` 主语锚点必须与当前任务一致；不一致返回 **409**（`ISSUE_ASSERT_MISMATCH`）
 > 且不产生线上写入。讨论区 chat 会话代发与用户 JWT / API Key 不受影响。该断言无放行参数；确需在其他 Issue 评论区发言时，请在目标 Issue 自己的会话（或用户 JWT / API Key 身份）下发起。
+
+### GET /api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo issues comments get --owner {owner} --repo {repo} --number {number} --comment_id {id}`（operation_id=`gitrepo_issues_comments_get`）。
+
+按 comment id 精读单条评论（Issue #4092：id 级取证、回执去重与「事件↔评论」对齐）。
+优先走上游扁平单条端点 `/issues/comments/{id}`；该端点是**仓库范围**的，因此仅在返回对象的
+Issue 归属（`issue_url` 尾段 / `issue_number` / 内嵌 `issue.number`）等于路径 `{number}` 时才采信。
+归属不匹配或平台不返回归属字段（以及平台不提供该端点：404/405/501）→ 回退逐页扫描**本 Issue**
+的评论直到 id 命中，**任何 provider 上都可按 id 定位**，且同仓其它 Issue 的 comment id 不会被
+当成本 Issue 的评论返回。
+
+**返回（200）**：单条评论对象（与 list 条目同结构）。
+**错误**：401 / 403（权限类错误原样透传，不回退成 404）/ **404（该 Issue 上不存在该 id；若扁平端点
+证明该 id 属于同仓另一 Issue，文案点名那个 Issue 号）**。
 
 ### PATCH/DELETE /api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
@@ -507,7 +537,7 @@ approval_reviewers_required_passed`；仅当
 | GET/issues | `grape git-repo issues --owner Jason7602 --repo hello --state open` |
 | POST/issues | `grape git-repo issues create --owner Jason7602 --repo hello --json '{"title":"bug: 列表为空","body":"复现步骤...","assignee":"Jason7602"}'` |
 | GET/issues/{number} | `grape git-repo issues get --owner Jason7602 --repo hello --number 5` |
-| PATCH/issues/{number} | `grape git-repo issues update --owner Jason7602 --repo hello --number 5 --json '{"state":"reopen","labels":"bug"}'` |
+| PATCH/issues/{number} | `grape git-repo issues update --owner Jason7602 --repo hello --number 5 --json '{"state":"reopen","labels":["bug"]}'` |
 | POST/issues/{number}/close | `grape git-repo issues close --owner Jason7602 --repo hello --number 5` |
 | GET/issues comments | `grape git-repo issues comments list --owner Jason7602 --repo hello --number 5` |
 | POST/issues comments | `grape git-repo issues comments create --owner Jason7602 --repo hello --number 5 --json '{"body":"已定位原因"}'` |
@@ -534,3 +564,42 @@ approval_reviewers_required_passed`；仅当
   # {"unlinked": true, "pr_number": 7, "issue_number": 5, "remaining_issue_nums": [...]}
   ```
   关联不存在时返回 `unlinked=false`（幂等 no-op）；GitHub 通道无原生 PR↔Issue 关联存储，恒为 no-op。
+
+
+## 6. 里程碑
+
+### GET /api/git-repo/{owner}/{repo}/milestones?state=all
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo milestones --owner {owner} --repo {repo} --state all`（operation_id=`gitrepo_milestones`）。
+
+**Query**：`state`（open/closed/all，技能用 all）
+
+**返回（200）**：里程碑数组 `[{"id":3,"number":850012,"title":"v1.0","state":"open","description":"","due_on":null,"open_issues":3,"closed_issues":1,"created_at":"..."}]`
+
+> Issue #1005：上游里程碑对象通常只有 `number`（如 `850012`），真实 `id` 体现在 `url` 尾部
+> （`…/milestones/3` → `id=3`）。本端点（以及 milestones create/update）统一补出非空 `id`；
+> `issues update --milestone_id` **优先取 `id`，同时兼容 `number`**。
+
+**错误**：401 / 403 / 404。
+
+### POST /api/git-repo/{owner}/{repo}/milestones
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo milestones create --owner {owner} --repo {repo} --json '{"title":"v1.0","due_on":"2026-11-30"}'`。
+
+**入参**：`title`（必填）、`description`（可选）、`due_on`（GitCode/Gitee 必填；GitHub 可选）。
+`due_on` 仅支持 `YYYY-MM-DD` 或 ISO8601 日期时间（GitCode 取输入串的日期部分归一，不做时区换算；GitHub 保留日期时间原样）；`2026/11/30` 等非 ISO 格式本地 400。
+
+**返回（200/201）**：创建后的里程碑对象；写后读回确认 `due_on` 已落库并回显（读回校验仅 GitCode/GitHub 实证启用；Gitee 未实证不声明）。
+**错误**：400（缺 title / due_on 缺失或格式非法）/ 422（写后回读 due_on 未落库，上游静默忽略）/ 502（回读上游不可用，写可能已成功）/ 401 / 403 / 409。
+
+### PATCH /api/git-repo/{owner}/{repo}/milestones/{number}
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo milestones update --owner {owner} --repo {repo} --number {n} --json '{"due_on":"2026-11-30"}'`。
+
+**入参**：`title`/`description`/`due_on`/`state` 均可选，**可只传变动字段**。GitCode 上游 PATCH 必填 `title`+`due_on`（实弹证据），
+缺失时服务端先读回当前里程碑自动回填（当前无 due_on 则 400 要求显式提供）；Gitee 未实证同款约束，缺失字段保持原样透传（不回填）。
+
+**返回（200）**：更新后的里程碑对象（写后读回确认并回显 `due_on`；读回校验 GitCode/GitHub 实证启用）。
+**错误**：400（due_on 格式非法 / 无法回填必填字段）/ 422（回读 due_on 未落库）/ 502（回读上游不可用，写可能已成功）/ 401 / 403 / 404。
+
+---

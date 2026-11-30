@@ -104,7 +104,8 @@ def test_check_successor_reports_unparseable_input():
 # --------------------------------------------------------------------------
 
 def test_module_contract_version_is_legal_prerelease_of_production():
-    assert cv.CONTRACT_VERSION == "2.3.0a1"
-    assert cv.PRODUCTION_VERSION == "2.2.0"
-    assert cv.is_prerelease(cv.CONTRACT_VERSION) is True
-    assert cv.check_successor(cv.PRODUCTION_VERSION, cv.CONTRACT_VERSION) == []
+    # 2026-11-27 promote 2.3.0a1 -> 2.3.0（发布负责人拍板转正，发布快照 release_index=2）：
+    # 转正后契约号为正式号、等于最新发布快照；下一轮测试线递进从 2.3.0 走 2.3.1a1。
+    assert cv.CONTRACT_VERSION == "2.3.0"
+    assert cv.PRODUCTION_VERSION == "2.3.0"
+    assert cv.is_prerelease(cv.CONTRACT_VERSION) is False

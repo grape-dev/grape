@@ -63,7 +63,10 @@
     "repair_host_failed": "Repair failed, please retry later",
     "no_permission_host": "No permission to host. Please contact the administrator.",
     "no_permission_host_title": "No hosting permission: requires the Maintainer role or higher on the repository, or the repository owner's credentials",
-    "no_description": "No description"
+    "no_description": "No description",
+    "favorite": "Favorite project",
+    "unfavorite": "Unfavorite",
+    "favorite_failed": "Operation failed"
   },
   "managed": {
     "no_hosted": "No hosted repositories",

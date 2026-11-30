@@ -14,7 +14,9 @@
         "issue_number": {"type": ["integer", "string"], "description": "Numeric issue number (integer or digit string) or a letter-based ident (D102-G)."},
         "context": {"type": "string"},
         "source_event_seq": {"type": "integer", "minimum": 0},
-        "source_seq": {"type": "integer", "minimum": 0}
+        "source_seq": {"type": "integer", "minimum": 0},
+        "target_scene_id": {"type": "string", "description": "Issue #4922: cross-pipeline handoff target scene. Passing this field opts the request into cross_pipeline mode. Issue #4922 (A14 remediation 2026-11-28): target_node stays optional with the legacy default vod; omitting it is answered with a deprecation notice in response detail instead of a 400."},
+        "target_node": {"type": "string", "description": "Issue #4922 (A14 remediation 2026-11-28): optional, defaults to vod. Target scene entry node, e.g. coding. Omitting it is deprecated: pass an explicit node; the default will be re-evaluated after a release cycle."}
       }
     },
     "idempotency_key": {"type": "string", "maxLength": 128, "description": "Idempotency key, e.g. handoff:{task_id}:{target_agent}. Same (repo_key, key) returns the existing event. Issue #2248: fix rounds SHOULD use a round/head-sha based key, e.g. issue-<N>-a2a-qa-r<round>-<sha7>."},

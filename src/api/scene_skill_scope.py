@@ -5,11 +5,14 @@ Every entry point that decides whether a scene node may reference a skill
 detail) MUST call :func:`evaluate`.  No other module may re-implement the
 skill_id / name resolution, scope comparison or error policy.
 
-Fixed rule (Issue #1722 / #1758):
-    A repo-scoped scene MUST NOT reference a ``user``-scope skill, even when
-    the caller is the skill owner.  Dispatch identity is the agent, not the
-    human owner, so an owner exception in the save path can never hold at
-    dispatch time.
+Fixed rule (Issue #1722 / #1758 / #4041):
+    Name-based resolution in a repo-scoped scene MUST NOT fall back to a
+    ``user``-scope skill (no implicit drift, no owner exception).  However, a
+    node that explicitly carries a valid ``skill_id`` whose row is a
+    ``user``-scope skill IS allowed: the selection is explicit and the risk
+    ("the whole repo shares a personal asset") is surfaced by the frontend.
+    Dispatch identity is the agent, so an explicit binding is the only way a
+    user-scope skill may run in a repo scene.
 
 Error policy: lookups default to fail-closed.  A caller that must stay
 available during a database hiccup may explicitly pass ``on_error="allow"``
@@ -58,17 +61,23 @@ def _result(node: dict, expected_scope: str, *, ok: bool, skill: str = "",
             source: str = "", owner_id: str = "",
             rebind_candidates: list | None = None) -> dict:
     node = node if isinstance(node, dict) else {}
+    _actual = actual_scope or ""
+    _owner = owner_id or ""
     return {
         "ok": bool(ok),
         "skill": skill or "",
         "skill_id": int(skill_id or 0),
-        "actual_scope": actual_scope or "",
+        "actual_scope": _actual,
+        # Issue #4041：detail/scope_check 统一投影，供前端渲染「个人技能·所有者」徽标。
+        "skill_scope": _actual,
+        "owner": _owner,
+        "is_user_skill": _actual == "user",
         # Issue #3788：只对 None 回退 repo —— 无场景分支的 expected_scope="" 必须
         # 原样透传（否则「无场景」又会被显示成 repo 场景，决策来源不可区分）。
         "expected_scope": SCENE_SCOPE_REPO if expected_scope is None else expected_scope,
         "reason": reason or "",
         "source": source or "",
-        "owner_id": owner_id or "",
+        "owner_id": _owner,
         "node_id": node.get("id") or node.get("tag") or "",
         "node_tag": _node_label(node),
         "rebind_candidates": list(rebind_candidates or []),
@@ -157,7 +166,7 @@ def _scope_mismatch_reason(skill: str, actual_scope: str,
                            scene_id: str = "") -> str:
     return (f"技能 '{skill}' scope 不匹配（技能 scope={actual_scope or '-'}，"
             f"场景 scope={expected_scope or SCENE_SCOPE_REPO}）："
-            f"repo 级场景不可引用 user 级技能（含创建者本人），"
+            f"repo 级场景不可按名引用 user 级技能（含创建者本人），"
             f"保存/派发均会阻断（scene={scene_id or '-'}，node={node_tag or '-'}）")
 
 
@@ -199,13 +208,18 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
              cache: dict | None = None) -> dict:
     """Judge whether a scene node may reference its skill under scene scope.
 
-    Returns ``{ok, skill, skill_id, actual_scope, expected_scope, reason,
-    source, owner_id, node_id, node_tag, rebind_candidates}``.
+    Returns ``{ok, skill, skill_id, actual_scope, skill_scope, owner,
+    is_user_skill, expected_scope, reason, source, owner_id, node_id,
+    node_tag, rebind_candidates}``.  ``skill_scope``/``owner``/
+    ``is_user_skill`` are the projection consumed by detail and scene
+    targets (Issue #4041).
 
     ``source`` records the decision provenance: ``empty`` / ``disabled`` /
     ``skill_id`` / ``name`` / ``unresolved`` / ``db_error`` /
     ``invalid_skill_id`` / ``no_scene``.  The caller is deliberately not part of
-    the rule: no owner/caller exception exists for user-scope skills.
+    the rule: name resolution rejects user-scope skills for everyone (including
+    the creator); only an explicit, valid ``skill_id`` with ``scope=user`` is
+    allowed (Issue #4041).
 
     Issue #3788「无场景」语义载体：**仅** ``scene_scope is None``（派发侧显式入参）
     表示「Issue 未绑定任何场景」→ 不做 repo→user 拦截，返回 ``ok=True``、
@@ -245,6 +259,17 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
                         source="skill_id", owner_id=owner,
                         reason=(f"节点显式绑定 skill_id={skill_id}"
                                 f"（scope={scope or '-'}），与场景 scope 兼容"))
+                if scope == "user":
+                    # Issue #4041：显式 skill_id（有效行）是唯一放行个人技能的通道；
+                    # 按名解析仍然拒绝（见下方名分支），不会隐式落到 user 档。
+                    return _result(
+                        node, expected_scope, ok=True, skill=name,
+                        skill_id=skill_id, actual_scope="user",
+                        source="skill_id", owner_id=owner,
+                        reason=(f"节点显式绑定个人技能 skill_id={skill_id}"
+                                f"（scope=user，owner={owner or '-'}）：场景全仓共享，"
+                                f"其他成员触发时也会执行该个人技能，技能停用/删除后派发"
+                                f"将失败；长期共享请改用仓库级技能"))
                 if scope == "repo":
                     reason = (
                         f"技能 '{name}' 归属仓库 '{owner}' 与场景仓库 "
