@@ -1930,15 +1930,16 @@ def _init_scene_skill_ref():
 def _init_skill_featured():
     """初始化 skill 表的 is_featured 精选标记（幂等）。
 
-    4 个技能设 is_featured=1（vod/issue-advance/implementation/pr）。
+    4 个技能设 is_featured=1。清单单一真源在 runtime 域 skill_sync 模块
+    （FEATURED_OFFICIAL_SKILLS）——本函数只服务存量库/老轨首跑；全新库的
+    时序兜底（官方技能入库晚于迁移段）由 skill_sync.reapply_official_seed_meta
+    在 DB 同步后重放，两处共用同一清单防漂移。
     """
     try:
         from src.domains.mgmt.user.db import get_meta_value, set_meta_value
+        from src.domains.runtime.storage.skill_sync import FEATURED_OFFICIAL_SKILLS as featured_skills
         if get_meta_value("skill_featured_seeded") == "1":
             return
-        featured_skills = [
-            "vod", "issue-advance", "implementation", "pr",
-        ]
         with db_lock:
             c = db.cursor()
             updated = 0
