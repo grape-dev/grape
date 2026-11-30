@@ -32,7 +32,7 @@ def test_revoke_lib_branch_calls_sb_revoke_cleanup_before_return():
     出现 _sb_revoke_cleanup 调用。
     """
     from src.domains.mgmt.routes import settings
-    src = inspect.getsource(settings.revoke_runtime_credential)
+    src = inspect.getsource(settings._revoke_runtime_credential_impl)
     lines = src.splitlines()
     via_lib_idx = next(i for i, l in enumerate(lines) if '"revoke {cid} via lib' in l or 'revoke {cid} via lib' in l)
     cleanup_idx = [i for i, l in enumerate(lines) if "_sb_revoke_cleanup(cid)" in l and "=" in l and "def " not in l]

@@ -176,3 +176,18 @@ class TestA9NoPrivilegeEscalationViaQuery:
         with _sm.db_lock:
             c = _sm.db.cursor()
             c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
+
+
+class TestB4PublicRouteIsThinDelegate:
+    """[B4 第3轮整改] 公开路由必须是薄转发壳，实现只存在于私有 impl——
+    防止后续把特权逻辑（owner 校验/沙箱门禁/审计）回填进公开路由签名或函数体。"""
+
+    def test_public_route_delegates_and_carries_no_impl(self):
+        import inspect as _ins
+        import src.domains.mgmt.routes.settings as st
+        src = _ins.getsource(st.revoke_runtime_credential)
+        assert "_revoke_runtime_credential_impl(" in src, "public route must delegate to impl"
+        assert "_active > 0 and not confirm" not in src, "gate logic must not live in the public route"
+        sig_src = src.split('"""')[0]  # 只看签名行，不看 docstring 说明文字
+        assert "admin_override" not in sig_src, "public route signature must not carry privilege params"
+        assert "operator" not in sig_src, "public route signature must not carry operator param"
