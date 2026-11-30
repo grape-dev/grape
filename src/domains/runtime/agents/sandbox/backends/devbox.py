@@ -105,10 +105,10 @@ class DevBoxSandbox(CloudSandboxBase):
             return self._sandbox.kill()
         return False
 
-    def _do_refresh(self) -> None:
-        """DevBox SDK: Sandbox.refresh(duration)。续期 300s（5 分钟），不用 self._timeout(3600)。"""
+    def _do_refresh(self, duration: int | None = None) -> None:
+        """DevBox SDK: Sandbox.refresh(duration)。默认续期 300s（5 分钟）。"""
         if self._sandbox:
-            self._sandbox.refresh(duration=300)
+            self._sandbox.refresh(duration=duration or 300)
 
     def _do_is_running(self) -> bool:
         """DevBox SDK: Sandbox.is_running()。"""

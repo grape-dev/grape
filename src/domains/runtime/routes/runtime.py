@@ -12,7 +12,7 @@ from typing import NoReturn
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, field_validator, model_validator
 from src.api.deps import (require_no_session_token, require_org_member,
                            require_runtime_owner_or_admin)
 from src.domains.runtime.engine.health import apply_runtime_state
@@ -1009,6 +1009,20 @@ class FailBody(BaseModel):
     failure_reason: str = ""
     exit_code: int = -1
     run_token: str = ""  # Step 4：认领时刻 started_at，补报守卫
+    # Issue #4767：机器可读失败码（LLM_CRED_MISSING / ENV_ASSEMBLY_* 等），
+    # 服务端据此回填 agent_tasks.errors 与 events.failure_info.error_code。
+    # 旧 worker 不传则空串，行为不变。
+    error_code: str = ""
+
+
+class RequeueBody(BaseModel):
+    """Issue #4449：容量预检排队回队。`force=True` 跳过 #1071 活跃度守卫。
+
+    `run_token`（= 认领时刻 `started_at`，与 FailBody 同语义）：代次乐观条件，
+    防止 requeue 的客户端重试（retries=4）在任务被重新 claim 后再次回队。
+    """
+    force: bool = False
+    run_token: str = ""
 
 
 # ===== 认证中间件 =====
@@ -2126,6 +2140,169 @@ def _get_tags_impl(runtime_id: int, credential_id: int):
     return {"tags": tags}
 
 
+# ===== Issue #4767：env 组装（LLM 凭据注入）异常处理拆分 =====
+# 瞬态服务端异常（db_lock 超时 / schema 漂移 / select_llm_cred 异常）此前被
+# catch-all 压成通用「环境准备失败」，与「用户真缺 LLM 凭据」混淆且失败现场
+# 无 task_id/异常类型不可检索。拆分后：
+# - except 分支按子阶段结构化记录（task_id + 异常类名 + 子阶段），落
+#   log.error + report_messages（task_messages/agent_logs 可按 task_id 检索）；
+# - 返回语义拆分：真缺凭据 → LLM_CRED_MISSING（文案不变）；组装异常 →
+#   env_error + ENV_ASSEMBLY_*（db_lock 类先短退避重试一次再判失败）。
+
+ENV_ASSEMBLY_DB_LOCK = "ENV_ASSEMBLY_DB_LOCK"
+ENV_ASSEMBLY_INTERNAL = "ENV_ASSEMBLY_INTERNAL"
+LLM_CRED_MISSING = "LLM_CRED_MISSING"
+
+# Issue #4767 子阶段名 → Issue #4783 兼容阶段名（llm_cred_stage 下发值）。
+# 两套命名在日志/告警侧并存：4767 用具体环节，4783 用分布阶段。
+_LLM_STAGE_ALIAS = {
+    "runtime_engine_lookup": "runtime_lookup",
+    "provider_scope_resolve": "scope_route",
+    "select_llm_cred": "cred_select",
+}
+
+# db lock 家族判定（SQLite / MySQL 方言文案均覆盖）——命中即可短退避重试。
+_ENV_ASSEMBLY_DB_LOCK_MARKERS = (
+    "database is locked", "database table is locked", "lock wait timeout",
+)
+
+
+def _classify_env_assembly_exc(exc) -> str:
+    """env 组装异常 → error_code。db lock 家族 → DB_LOCK，其余 → INTERNAL。"""
+    text = str(exc or "").lower()
+    if any(marker in text for marker in _ENV_ASSEMBLY_DB_LOCK_MARKERS):
+        return ENV_ASSEMBLY_DB_LOCK
+    return ENV_ASSEMBLY_INTERNAL
+
+
+def _record_env_assembly_failure(task_id: str, stage: str, exc, error_code: str):
+    """Issue #4767 AC1：组装失败结构化记录（task_id/异常类名/子阶段/错误码）。
+
+    log.error 供进程日志检索；report_messages 落 task_messages + agent_logs
+    （`grape events detail` / obs 日志可按 task_id 关联）。记录失败不阻断返回。
+    """
+    _msg = (f"env assembly failed: task_id={task_id} stage={stage} "
+            f"error_type={type(exc).__name__} error_code={error_code}: {exc}")
+    log.error(f"task_env: env assembly failed: task_id={task_id} stage={stage} "
+              f"error_type={type(exc).__name__} error_code={error_code}: {exc}")
+    try:
+        service.report_messages(task_id, [{"type": "error", "data": _msg}])
+    except Exception as _re:  # noqa: BLE001 - 记录失败不阻断返回语义
+        log.warning(f"task_env: env assembly failure record drop task_id={task_id}: {_re}")
+
+
+def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: str):
+    """LLM 凭据注入段（Issue #4767 从 runtime_task_env 拆出）。
+
+    返回语义：
+    - None：注入成功（env 原地更新 `_LLM_*`）；
+    - 真缺凭据 payload：llm_cred_missing=True + source=user/repo + 指引
+      （spec A 文案不变，新增 error_code=LLM_CRED_MISSING 供 worker 终态回填）；
+    - 组装异常 payload：llm_cred_missing=True + source=env_error + env_error=True
+      + error_code=ENV_ASSEMBLY_*；DB_LOCK 类先做一次短退避重试（就地消化瞬态
+      故障），INTERNAL 不重试（保留完整异常类名可诊断，快速失败）。
+    """
+    import time as _time
+    _backoff = max(0.0, float(os.environ.get("GRAPE_ENV_ASSEMBLY_RETRY_BACKOFF_SECONDS", "1.5")))
+    _attempt = 0
+    while True:
+        _stage = "runtime_engine_lookup"
+        try:
+            engine_type = ""
+            with db_lock:
+                c = db.cursor()
+                c.execute(
+                    "SELECT r.runtime_info FROM agent_tasks t "
+                    "LEFT JOIN agent_runtimes r ON t.runtime_id=r.id "
+                    "WHERE t.id=?",
+                    (task_id,),
+                )
+                _ri_row = c.fetchone()
+            if _ri_row and _ri_row[0]:
+                try:
+                    _ri = json.loads(_ri_row[0])
+                    engine_type = _ri.get("engine_type", "") or ""
+                except Exception:
+                    pass
+
+            # [repo-llm-credential 用户裁定 2026-10-30] 按沙箱平台凭据 scope 路由来源：
+            # 引擎所在 Provider 的关联凭据 scope=global/repo → 仓库 LLM 凭据（仓库资产；
+            # global 暂走仓库——组织界面就绪后迁移）；scope=user → 用户 LLM 凭据（原行为）。
+            # 跨级零回退；取不到返回 llm_cred_missing 让 worker 不建箱、任务 fail 带指引
+            # （spec A——消灭「静默跳过引擎死半路」盲区）。
+            _stage = "provider_scope_resolve"
+            _llm_mode, _llm_repo_key = "user", ""
+            try:
+                # 原来是四表 JOIN 且用 json_extract（SQLite 方言）—— 三库/MySQL 下必然失败，
+                # 一直被 except 吞掉等于从未生效。改为分步读 + Python 解析 JSON。
+                with db_lock:
+                    c = db.cursor()
+                    c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
+                    _t_row = c.fetchone()
+                    _prov_id = ""
+                    if _t_row and _t_row[0]:
+                        c.execute("SELECT runtime_info FROM agent_runtimes WHERE id=?", (_t_row[0],))
+                        _r_row = c.fetchone()
+                        if _r_row and _r_row[0]:
+                            try:
+                                _prov_id = str(json.loads(_r_row[0]).get("provider_id") or "")
+                            except (ValueError, TypeError):
+                                _prov_id = ""
+                    _scope_row = None
+                    if _prov_id:
+                        from src.domains.mgmt import public as _mg_prov
+                        _cred_id = _mg_prov.sandbox_provider_credential_id(_prov_id)
+                        if _cred_id:
+                            c.execute("SELECT scope, repo_key FROM runtime_credentials WHERE id=?",
+                                      (_cred_id,))
+                            _scope_row = c.fetchone()
+            except Exception:
+                pass
+            if _scope_row and (_scope_row[0] in ("global", "repo")):
+                _llm_mode = "repo"
+                _llm_repo_key = task_repo_key or (_scope_row[1] or "")
+
+            _stage = "select_llm_cred"
+            from src.domains.runtime.agents.sandbox.llm_cred_selector import select_llm_cred
+            with db_lock:
+                c = db.cursor()
+                _llm_row = select_llm_cred(c, user_id, engine_type, mode=_llm_mode, repo_key=_llm_repo_key)
+            if _llm_row:
+                env["_LLM_PROVIDER"], env["_LLM_API_KEY"], env["_LLM_BASE_URL"], env["_LLM_MODEL"] = _llm_row
+                return None
+            # spec A：显式失败标记 + 指引（worker 据此不建箱）
+            # Issue #4767：真缺凭据路径文案与行为不变，仅新增 error_code 供终态回填。
+            _src_zh = "仓库设置" if _llm_mode == "repo" else "用户设置"
+            return {"llm_cred_missing": True, "llm_cred_source": _llm_mode,
+                    "error_code": LLM_CRED_MISSING,
+                    "llm_cred_hint": f"缺少 LLM 凭据：该任务使用{'仓库级' if _llm_mode == 'repo' else '个人级'}沙箱平台，"
+                                     f"请在【{_src_zh} → LLM 凭据】为引擎 {engine_type or 'common'} 配置后重试"}
+        except Exception as _e:
+            # Issue #4767：组装异常不再被吞成「凭据不可读」——按子阶段结构化记录
+            # （task_id + 异常类名 + error_code），异常原文（可能含 schema/表名）只进
+            # 服务端日志与 task_messages，不进用户文案。
+            _code = _classify_env_assembly_exc(_e)
+            _record_env_assembly_failure(task_id, _stage, _e, _code)
+            if _code == ENV_ASSEMBLY_DB_LOCK and _attempt == 0:
+                _attempt += 1
+                log.info(f"task_env: env assembly db lock retry task_id={task_id} "
+                         f"attempt={_attempt} backoff={_backoff}s")
+                _time.sleep(_backoff)
+                continue
+            # [Issue #4783] 结构化巡检行：专用异常携带 task_id/注入阶段/异常类型，
+            # 前缀保持 llm_cred_missing 便于既有告警规则继续匹配，cause 只取类型名。
+            from src.domains.runtime.engine.dependency_check import LLMCredentialInjectionError
+            _inj = LLMCredentialInjectionError(task_id=task_id,
+                                              stage=_LLM_STAGE_ALIAS.get(_stage, _stage),
+                                              source="env_error", cause=type(_e).__name__)
+            log.warning(_inj.log_line())
+            return {"llm_cred_missing": True, "llm_cred_source": "env_error",
+                    "env_error": True, "error_code": _code,
+                    "env_assembly_stage": _stage,
+                    "llm_cred_stage": _inj.stage, "llm_cred_cause": _inj.cause,
+                    "llm_cred_hint": "任务环境准备失败（LLM 凭据注入阶段），请查看平台日志后重试"}
+
+
 @router.get("/tasks/{task_id}/env")
 def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credential)):
     """Return latest env (AK/SK + credentials) for a task from DB.
@@ -2191,83 +2368,14 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
         log.warning(f"runtime_task_env scene reconcile failed for task={task_id}: {_scene_e}")
 
     # ── LLM 凭据注入（i7 runtime.py:1060-1123 段恢复，canonical import）──
-    try:
-        engine_type = ""
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT r.runtime_info FROM agent_tasks t "
-                "LEFT JOIN agent_runtimes r ON t.runtime_id=r.id "
-                "WHERE t.id=?",
-                (task_id,),
-            )
-            _ri_row = c.fetchone()
-        if _ri_row and _ri_row[0]:
-            try:
-                _ri = _json.loads(_ri_row[0])
-                engine_type = _ri.get("engine_type", "") or ""
-            except Exception:
-                pass
-
-        # [repo-llm-credential 用户裁定 2026-10-30] 按沙箱平台凭据 scope 路由来源：
-        # 引擎所在 Provider 的关联凭据 scope=global/repo → 仓库 LLM 凭据（仓库资产；
-        # global 暂走仓库——组织界面就绪后迁移）；scope=user → 用户 LLM 凭据（原行为）。
-        # 跨级零回退；取不到返回 llm_cred_missing 让 worker 不建箱、任务 fail 带指引
-        # （spec A——消灭「静默跳过引擎死半路」盲区）。
-        _llm_mode, _llm_repo_key = "user", ""
-        try:
-            # 原来是四表 JOIN 且用 json_extract（SQLite 方言）—— 三库/MySQL 下必然失败，
-            # 一直被 except 吞掉等于从未生效。改为分步读 + Python 解析 JSON。
-            with db_lock:
-                c = db.cursor()
-                c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
-                _t_row = c.fetchone()
-                _prov_id = ""
-                if _t_row and _t_row[0]:
-                    c.execute("SELECT runtime_info FROM agent_runtimes WHERE id=?", (_t_row[0],))
-                    _r_row = c.fetchone()
-                    if _r_row and _r_row[0]:
-                        try:
-                            _prov_id = str(json.loads(_r_row[0]).get("provider_id") or "")
-                        except (ValueError, TypeError):
-                            _prov_id = ""
-                _scope_row = None
-                if _prov_id:
-                    from src.domains.mgmt import public as _mg_prov
-                    _cred_id = _mg_prov.sandbox_provider_credential_id(_prov_id)
-                    if _cred_id:
-                        c.execute("SELECT scope, repo_key FROM runtime_credentials WHERE id=?",
-                                  (_cred_id,))
-                        _scope_row = c.fetchone()
-            if _scope_row and (_scope_row[0] in ("global", "repo")):
-                _llm_mode = "repo"
-                _llm_repo_key = task_repo_key or (_scope_row[1] or "")
-        except Exception:
-            pass
-        from src.domains.runtime.agents.sandbox.llm_cred_selector import select_llm_cred
-        with db_lock:
-            c = db.cursor()
-            _llm_row = select_llm_cred(c, user_id, engine_type, mode=_llm_mode, repo_key=_llm_repo_key)
-        if _llm_row:
-            env["_LLM_PROVIDER"], env["_LLM_API_KEY"], env["_LLM_BASE_URL"], env["_LLM_MODEL"] = _llm_row
-        else:
-            # spec A：显式失败标记 + 指引（worker 据此不建箱）
-            _src_zh = "仓库设置" if _llm_mode == "repo" else "用户设置"
-            return {"env": env, "llm_cred_missing": True, "llm_cred_source": _llm_mode,
-                    "llm_cred_hint": f"缺少 LLM 凭据：该任务使用{'仓库级' if _llm_mode == 'repo' else '个人级'}沙箱平台，"
-                                     f"请在【{_src_zh} → LLM 凭据】为引擎 {engine_type or 'common'} 配置后重试"}
-    except Exception as _e:
-        # Previously this only logged a WARNING and returned an empty env, which the
-        # worker reported as "no LLM credentials, config skipped" and the engine then
-        # turned into "No LLM provider configured" -- unreadable even for a user who
-        # had credentials configured. The env is now failed explicitly instead of
-        # silently empty, but the attribution stays honest: this block covers env
-        # assembly (task/runtime lookups, scene reconcile, credential selection), so
-        # the user-facing hint must not claim the credentials are unreadable, and the
-        # raw exception (which can carry schema/table names) stays in the server log.
-        log.warning(f"task_env: env assembly failed: {_e}")
-        return {"env": env, "llm_cred_missing": True, "llm_cred_source": "env_error",
-                "llm_cred_hint": "任务环境准备失败（LLM 凭据注入阶段），请查看平台日志后重试"}
+    # Issue #4767：组装段拆到 _assemble_llm_credentials——except 分支按子阶段
+    # 结构化记录（可按 task_id 检索），真缺凭据（LLM_CRED_MISSING，文案不变）
+    # 与组装异常（env_error + ENV_ASSEMBLY_*）返回语义分离。
+    # Issue #4783：异常分支仍下发 llm_cred_stage/llm_cred_cause（由 helper 内
+    # LLMCredentialInjectionError 统一产出），worker 据此对 env_error 有限重试。
+    _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
+    if _llm_payload is not None:
+        return {"env": env, **_llm_payload}
     return {"env": env}
 
 
@@ -2725,7 +2833,8 @@ def runtime_task_fail_v2(task_id: str, body: FailBodyV2,
     ensure_task_access(task_id, credential_id)
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = FailBody(error=body.error, failure_reason=body.failure_reason,
-                       exit_code=body.exit_code, run_token=body.run_token)
+                       exit_code=body.exit_code, run_token=body.run_token,
+                       error_code=body.error_code)
     return runtime_task_fail(task_id, v1_body, credential_id)
 
 
@@ -2823,10 +2932,20 @@ def runtime_task_messages(task_id: str, body: MessagesBody, credential_id: int =
         raise HTTPException(status_code=410, detail={"code": 410, "message": f"task already {task.get('status')}"})
     # 自动修复：worker 上报了消息说明已在执行，但 task_start 可能调用失败
     # 导致 status 仍为 queued/dispatched → 自动更新为 running
+    # Issue #4449 竞态守卫（PR !2367 E2E 发现）：刚被 force 回队的任务处于保护窗口
+    # （容量预检排队），此时到达的 worker 消息是回队前的滞后批——翻回 running 不写
+    # started_at 会让 claim 永不重认领（永久僵尸）。宁可迟转（窗口 60s 后照常翻转），
+    # 不可卡死。
+    _requeue_guarded = False
+    if task and task.get("status") == "queued":
+        try:
+            _requeue_guarded = service.recently_force_requeued(task_id)
+        except Exception as _ge:
+            log.warning(f"auto-fix: requeue guard check failed for {task_id}: {_ge}")
     # [ghost-running] 同一处必须带归属校验：重派已复位 runtime_id=0 的任务，
     # 迟到的 messages 回执不得把 queued 刷成 running（会留下无引擎/无 started_at
     # 的幽灵行）；拒绝时只记一条 WARNING，消息照常落库。
-    if task and task.get("status") in ("queued", "dispatched"):
+    if task and task.get("status") in ("queued", "dispatched") and not _requeue_guarded:
         _msg_owned, _msg_why = service.task_owned_by_credential(task_id, credential_id)
         if _msg_owned:
             try:
@@ -2946,19 +3065,29 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
                                                        f"another engine ({_fail_why})"})
     # 透传 worker 上报的真实 exit_code（旧硬编码 1 → 死 session 检测的"连续3次负数"
     # 永不触发，坏指针清不掉）；旧 worker 不传则默认 -1，与 fail_task 签名一致。
-    service.fail_task(task_id, body.error or body.failure_reason or "unknown error", exit_code=body.exit_code)
+    # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_*）一并透传，供
+    # fail_task 回填 task_errors 与 failure_info。
+    service.fail_task(task_id, body.error or body.failure_reason or "unknown error",
+                      exit_code=body.exit_code, error_code=body.error_code)
     return {"status": "failed"}
 
 
 @router.post("/tasks/{task_id}/requeue")
-def runtime_task_requeue(task_id: str, credential_id: int = Depends(_require_credential)):
-    """客户端并发冲突跳过时回滚任务为 queued（避免 dispatched 悬空卡死，见 seq#622 教训）。"""
+def runtime_task_requeue(task_id: str, body: RequeueBody = RequeueBody(),
+                         credential_id: int = Depends(_require_credential)):
+    """客户端并发冲突跳过时回滚任务为 queued（避免 dispatched 悬空卡死，见 seq#622 教训）。
+
+    `force=True`（Issue #4449）：容量预检超限排队时，worker 刚写过 task_messages，
+    #1071 活跃度守卫会拒收回队（recycled=False → 任务悬在 running）。force 跳过该守卫
+    并把 created_at 推到队尾，避免同一任务被立即重认领形成热循环。
+    """
     # [Issue #4422] 同口径归属校验：requeue 改写任务状态，跨归属请求 404。
     ensure_task_access(task_id, credential_id)
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
-    ok = service.requeue_task(task_id)
+    ok = service.requeue_task(task_id, force=bool(body.force),
+                              expect_started_at=body.run_token or None)
     return {"status": "requeued", "recycled": ok}
 
 
@@ -4486,7 +4615,10 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
 # =============================================================================
 
 class SandboxStatusBody(BaseModel):
-    issue_id: str = ""
+    # Issue #4447：worker 侧 issue_id / provider_id 可能是 int（任务行 / coerce_provider_id），
+    # 而 Pydantic v2 不做 int→str 隐式转换，原 str 声明会让每次上报 422 且被静默吞掉。
+    # 接收端放宽为 int|str 并统一归一为 str，落库口径不变；其它类型显式 422。
+    issue_id: "int | str" = ""
     repo_key: str = ""
     sandbox_id: str = ""
     provider: str = ""
@@ -4495,8 +4627,22 @@ class SandboxStatusBody(BaseModel):
     template_id: str = ""
     template_name: str = ""
     engine_type: str = ""
-    provider_id: str = ""
+    provider_id: "int | str" = ""
     error: str = ""   # [沙箱迁移] state=setup_failed 时的失败原因（建箱/引擎初始化异常）
+
+    @field_validator("issue_id", "provider_id", mode="before")
+    @classmethod
+    def _normalize_id_to_str(cls, v):
+        """把 int/str 形态统一成 str；None/空串归 ""，其它类型显式拒绝。"""
+        if v is None:
+            return ""
+        if isinstance(v, str):
+            return v
+        if isinstance(v, bool):
+            raise ValueError("must be a string or integer")
+        if isinstance(v, int):
+            return str(v)
+        raise ValueError("must be a string or integer")
 
 
 def _get_task_user_id(task_id: str) -> int:
@@ -4612,13 +4758,19 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
     return {"status": "ok"}
 
 
-def _fetch_across_domains(sql: str, params=(), domains=("runtime", "mgmt")) -> list:
+def _fetch_across_domains(sql: str, params=(), domains=("runtime",)) -> list:
     """按域依次尝试执行一条只读 SQL，返回全部行。
 
     三库拓扑下同一张表在不同环境可能落在不同域（例：table_ownership 声明
     ``grape_t_cloud_sandboxes`` 归 runtime，而 beta 实际存在 grape_beta_mgmt）。
     只在「表不存在」（1146 / doesn't exist）时换下一个域重试；其余异常原样抛出，
     不静默降级成空列表（否则查询错误会被读成「没有数据」）。
+
+    [A14 取代 #3527 语义 2026-11-28] 读桥（runtime→mgmt 1146 回退）退役：本 helper
+    的调用面全部是 runtime owner 表（grape_t_cloud_sandboxes / agent_tasks /
+    runtime_credentials，见 configs/table_ownership.json）。默认域收敛为
+    ("runtime",) 单源——历史 mgmt 落库位置不再兜底读取（读 mgmt、写 runtime 的
+    不一致窗口随读桥一并消除）。取代理由见 docs/issue-3527/a14-runtime-single-source.md。
     """
     from src.kernel.bulk_read import reader
 
@@ -4638,12 +4790,13 @@ def _fetch_across_domains(sql: str, params=(), domains=("runtime", "mgmt")) -> l
     return []
 
 
-def _fetch_across_domains_with_hit(sql: str, params=(), domains=("runtime", "mgmt")) -> tuple:
+def _fetch_across_domains_with_hit(sql: str, params=(), domains=("runtime",)) -> tuple:
     """同 _fetch_across_domains，但额外返回命中域：(rows, hit_domain)。
 
-    Issue #3527：kill 的台账写必须跟随读侧落点——rows 非空时
-    hit_domain 即数据所在域（runtime 表 1146 回退到历史 mgmt 时为 "mgmt"）。
-    读语义与 _fetch_across_domains 完全一致：表不存在才换域，其余异常原样抛出。
+    [A14 取代 #3527 语义 2026-11-28] 域元组随读桥退役收敛为 ("runtime",) 单源：
+    hit_domain 恒为 "runtime"。保留返回值形态是为最小化调用面改动；历史
+    「写跟随读命中域」语义已被 runtime 单源写取代（见
+    docs/issue-3527/a14-runtime-single-source.md）。
     """
     from src.kernel.bulk_read import reader
 
@@ -4730,6 +4883,94 @@ def _mark_sandbox_killed_on_domain(domain: str, sandbox_id: str, now_iso: str) -
                 pass
 
 
+def _mark_sandbox_kill_failed_on_domain(domain: str, sandbox_id: str, now_iso: str,
+                                        error: str = "") -> int:
+    """在指定域回写强杀失败（state='kill_failed'，kill_attempts+1）。返回 rowcount。
+
+    Issue #4453 S-C5：`kill_attempts` 此前全仓无写者（只有 DDL/列表读）——强杀失败分支
+    `return {"status": "kill_failed"}` 前没有 UPDATE，台账行永久停留 creating/running，
+    把凭据吊销门禁堵死。这里挂 #3527 同款写侧语义：跟随读侧命中的域，0 行回退另一域，
+    单域连接不可用时回落进程主库。
+
+    `kill_attempts = COALESCE(kill_attempts,0)+1`：SQLite/MySQL 同构，无需读再写。
+    `kill_failed` 不在门禁计数集（creating/running）内，因此不再挡吊销。
+    """
+    from src.kernel import session_manager as _sm
+
+    _sql = ("UPDATE grape_t_cloud_sandboxes SET state='kill_failed', last_refresh_at=?, "
+            "kill_attempts=COALESCE(kill_attempts,0)+1, "
+            "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
+            "WHERE sandbox_id=?")
+    conn = None
+    try:
+        from src.kernel import db_registry as _dbreg
+
+        conn = _dbreg.new_connection(domain, autocommit=True)
+    except Exception:  # noqa: BLE001 - 无自有 DSN/连接失败按不可用处理，回落进程主库
+        conn = None
+
+    def _rowcount(cur) -> int:
+        try:
+            return int(cur.rowcount)
+        except Exception:  # noqa: BLE001 - 无 rowcount 视为未确认更新，交由调用方回退
+            return 0
+
+    def _args():
+        _e = (error or "")[:200]
+        return (now_iso, _e, _e, sandbox_id)
+
+    if conn is not None:
+        c = None
+        try:
+            c = conn.cursor()
+            c.execute(_sql, _args())
+            return _rowcount(c)
+        except Exception as e:  # noqa: BLE001
+            if "1146" in str(e) or "doesn't exist" in str(e):
+                return 0
+            raise
+        finally:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    with _sm.db_lock:
+        c = _sm.db.cursor()
+        try:
+            c.execute(_sql, _args())
+            _sm.db.commit()
+            return _rowcount(c)
+        except Exception as e:  # noqa: BLE001
+            if "1146" in str(e) or "doesn't exist" in str(e):
+                return 0
+            raise
+        finally:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _write_kill_failed_runtime_only(sandbox_id: str, now_iso: str, error: str = "") -> int:
+    """写 kill_failed 到 runtime owner 域（A11 收敛：不再回退写 mgmt）。
+
+    ``grape_t_cloud_sandboxes`` 归 runtime（table_ownership.json）；写只落 owner 域，
+    不因读侧 #3527 读桥命中历史 mgmt 行而把状态写进非 owner 库（那样会污染对账依据）。
+    返回写入 rowcount（0=未写进去，调用方据此报可见告警）。
+    """
+    try:
+        return _mark_sandbox_kill_failed_on_domain("runtime", sandbox_id, now_iso, error)
+    except Exception as _e:  # noqa: BLE001 - 单域失败上抛，由调用方归因
+        log.warning(f"kill_failed writeback on runtime failed for {sandbox_id}: {_e}")
+        return 0
+
+
 @router.get("/cloud-sandboxes", operation_id="runtime_cloud_sandboxes", summary="List cloud sandboxes",
             description="Lists all cloud sandboxes with state, provider, kill_attempts. Supports pagination, search, and filtering.")
 def runtime_list_cloud_sandboxes(
@@ -4745,14 +4986,20 @@ def runtime_list_cloud_sandboxes(
     """[沙箱迁移] 列出云沙箱。只返回当前用户有权限的仓库的沙箱（BOLA 防越权）。"""
     from src.api.deps import check_repo_access
 
+    # [A1 修复 2026-11-28] 列表读路径不再触发 reconcile 写副作用。原实现在这里「读即修正」
+    # （任何 require_no_session_token 调用者都能以 GET 触发全局台账 UPDATE，且早于仓库
+    # 鉴权）。僵尸行清理收敛到吊销门禁触发（settings.py revoke 链的
+    # reconcile_stale_cloud_sandboxes）；列表页如实列出真实状态（含未清理的僵尸行），
+    # GET 保持安全/幂等。
+
     extra_conditions = []
     extra_params = []
     # 归属（configs/table_ownership.json）：grape_t_cloud_sandboxes 归 runtime，
     # user_accounts / grape_t_sandbox_provider_config 归 mgmt；agent_tasks /
     # agent_runtimes / runtime_credentials 归 runtime。单条跨域 JOIN 在分库下必然
     # 1146，故拆成「沙箱单表分页计数 + runtime 侧富化 + mgmt public 补 owner/provider
-    # 名」；每段用 _fetch_across_domains 按域重试（runtime 优先，仅 1146 时回退
-    # mgmt），既不把表的历史落库位置写死，也不让历史空表遮蔽 owner 域的真实行。
+    # 名」；每段用 _fetch_across_domains 读 runtime owner 域（A14：读桥退役，
+    # 不再 1146 回退历史 mgmt）。
     q = (q or "").strip()
     if q:
         # 事件号（t.event_seq）不在沙箱表上：先在任务域解析成 task_id 集合，再回沙箱表过滤。
@@ -4763,7 +5010,7 @@ def runtime_list_cloud_sandboxes(
             extra_params.append(q)
         else:
             _q_rows = _fetch_across_domains("SELECT id FROM agent_tasks WHERE event_seq=?",
-                                            (q,), ("runtime", "mgmt"))
+                                            (q,), ("runtime",))
             _q_task_ids = [r[0] for r in _q_rows if r[0]]
             if not _q_task_ids:
                 return {"total": 0, "page": page, "page_size": page_size, "sandboxes": []}
@@ -4781,7 +5028,7 @@ def runtime_list_cloud_sandboxes(
     extra_where = (" AND " + " AND ".join(extra_conditions)) if extra_conditions else ""
     # 沙箱表 owner=runtime：域序必须 runtime 优先，否则会先读历史 mgmt 空表 → total=0
     # 遮蔽真实数据（Issue #3527）。保留 mgmt 作为 1146 回退，兼容迁移前的历史落库位置。
-    _domains = ("runtime", "mgmt")
+    _domains = ("runtime",)  # A14：读桥退役，单源
     # 原 SQL 有两个跨域 LEFT JOIN（user_accounts / sandbox_provider_config 都归 mgmt）。
     # JOIN 要求同库，三库拓扑下必须拆：这里只查本域单表，两个 mgmt 列留 NULL 占位，
     # 由下面的富化段批量补齐（列数与顺序保持不变，下游下标不动）。
@@ -4823,13 +5070,13 @@ def runtime_list_cloud_sandboxes(
                 "SELECT t.id, t.event_seq, ar.name, ar.runtime_info "
                 "FROM agent_tasks t LEFT JOIN agent_runtimes ar ON ar.id = t.runtime_id "
                 "WHERE t.id IN (" + ",".join(["?"] * len(_task_ids)) + ")",
-                tuple(_task_ids), ("runtime", "mgmt")):
+                tuple(_task_ids), ("runtime",)):
             _t_map[_r[0]] = {"event_seq": _r[1], "name": _r[2], "runtime_info": _r[3]}
     if _cred_ids:
         for _r in _fetch_across_domains(
                 "SELECT id, name FROM runtime_credentials WHERE id IN ("
                 + ",".join(["?"] * len(_cred_ids)) + ")",
-                tuple(_cred_ids), ("runtime", "mgmt")):
+                tuple(_cred_ids), ("runtime",)):
             _cr_map[_r[0]] = _r[1] or ""
     # 两个跨域列改为批量补齐（原 LEFT JOIN 的等价物；无匹配 → 空，保持 LEFT 语义）
     _u_map: dict = {}
@@ -4885,11 +5132,11 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
     # 统一经 provider_id JOIN spc.platform 取键(与模板检查链路同款修法);
     # provider_id 缺失的旧行回退 provider 列原文(可能仍失败, 报错可见)。
     # 原 SQL LEFT JOIN spc.platform（跨域）→ 拆成本域单表 + mgmt public 补 platform。
-    # 表 owner=runtime：读按域解析（runtime 优先，1146 回退历史 mgmt/单库形态），
-    # 不再假定进程主库一定有表；状态写跟随读侧命中的域（见下方 UPDATE 回退链）。
+    # 表 owner=runtime：A14 取代 #3527 语义——读桥退役，读/写均收敛 runtime 单源，
+    # 历史 mgmt 落库位置不再兜底（读 mgmt、写 runtime 的不一致窗口随读桥一并消除）。
     _kill_rows, _hit_domain = _fetch_across_domains_with_hit(
         "SELECT provider, state, repo_key, provider_id "
-        "FROM grape_t_cloud_sandboxes WHERE sandbox_id=?", (sandbox_id,), ("runtime", "mgmt"))
+        "FROM grape_t_cloud_sandboxes WHERE sandbox_id=?", (sandbox_id,), ("runtime",))
     row = _kill_rows[0] if _kill_rows else None
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "sandbox not found"})
@@ -4915,32 +5162,34 @@ def runtime_kill_cloud_sandbox(sandbox_id: str, user: dict = Depends(require_no_
         if hasattr(provider, 'kill_sandbox'):
             success = provider.kill_sandbox(sandbox_id)
             if success:
-                # Issue #3527：写侧跟随读侧定位——先写读命中的域，
-                # 0 行（1146/行不在该域）回退另一域；两域都 0 行 → 报可见错误，
-                # 不再「provider 已杀、台账停留 running 且静默返回 killed」。
+                # A14 取代 #3527 语义（2026-11-28）：读/写均 runtime 单源（读桥已随本条
+                # 一并退役，见 _fetch_across_domains docstring）。写 0 行 → 显式报错
+                # （正确失败），不静默写进非 owner 库。取代理由见
+                # docs/issue-3527/a14-runtime-single-source.md。
                 _now_iso = datetime.now(timezone.utc).isoformat()
-                _updated = 0
-                _write_err = None
-                _zero_rowcount = False
-                for _dom in (_hit_domain,) + tuple(
-                        d for d in ("runtime", "mgmt") if d != _hit_domain):
-                    try:
-                        _updated = _mark_sandbox_killed_on_domain(_dom, sandbox_id, _now_iso)
-                    except Exception as _e:  # noqa: BLE001 - 单域写失败继续试另一域
-                        _write_err = _e
-                        continue
-                    if _updated:
-                        break
-                    _zero_rowcount = True
+                try:
+                    _updated = _mark_sandbox_killed_on_domain("runtime", sandbox_id, _now_iso)
+                except Exception as _e:  # noqa: BLE001
+                    _updated = 0
+                    log.warning(f"kill writeback to runtime failed for {sandbox_id}: {_e}")
                 if not _updated:
-                    _reason = "rowcount=0" if _zero_rowcount else "no confirmed row"
-                    if _write_err is not None:
-                        _reason += f"; domain write error: {_write_err}"
                     _msg = (f"provider killed sandbox {sandbox_id} but ledger row "
-                            f"update failed in runtime/mgmt domains ({_reason})")
+                            f"update failed in runtime domain")
                     raise HTTPException(status_code=500, detail={"code": 500, "message": _msg})
                 return {"status": "killed"}
-            return {"status": "kill_failed"}
+            # [Issue #4453 S-C5] 强杀失败必须回写台账：state='kill_failed' +
+            # kill_attempts+1 + last_refresh_at 刷新。此前这里直接返回 kill_failed，
+            # 台账行永久停留 creating/running → 凭据吊销门禁（S-C2 判据）被永久堵死；
+            # kill_attempts 也从未有过真实写者（列表 API 读到的恒是 0）。
+            _now_fail = datetime.now(timezone.utc)
+            _written = _write_kill_failed_runtime_only(
+                sandbox_id, _now_fail.isoformat(),
+                error="platform kill_sandbox returned failure")
+            if not _written:
+                log.warning(f"kill_failed writeback missed ledger row for {sandbox_id} "
+                            f"(runtime domain)")
+            return {"status": "kill_failed",
+                    "kill_attempts_updated": bool(_written)}
         raise HTTPException(status_code=500, detail={"code": 500, "message": "provider has no kill_sandbox method"})
     except HTTPException:
         raise
@@ -5050,11 +5299,17 @@ def runtime_provider_active_sandboxes(provider_id: str,
         raise HTTPException(status_code=403,
                             detail={"code": 403, "message": "provider not bound to this credential"})
     max_sandboxes = sandbox_provider_max_sandboxes(provider_id) or 10
-    _cnt_rows = _fetch_across_domains(
-        "SELECT COUNT(*) FROM grape_t_cloud_sandboxes "
-        "WHERE provider_id=? AND state IN ('creating','running')",
-        (provider_id,), ("runtime", "mgmt"))
-    active_count = (_cnt_rows[0][0] if _cnt_rows else 0) or 0
+    # [Issue #4453 S-C6 同判据] 流控计数**必须**与吊销门禁同源：此前这里复制了一份
+    # `WHERE provider_id=? AND state IN ('creating','running')` 的 SQL，只看状态不看
+    # 活性 → 僵尸行算作活跃，流控误报「资源满」而实际平台早无此箱（egress 失败/
+    # worker 被杀留下的残留）。改调 runtime public 的同一活性三态判据，禁止再复制 SQL。
+    active_count = 0
+    try:
+        from src.domains.runtime import public as _rt_active
+        active_count = _rt_active.cloud_sandboxes_active_count([provider_id])
+    except Exception as _ae:  # noqa: BLE001 - 计数失败按 0 放行（不因台账不可读挡建箱）
+        log.warning(f"active-sandboxes count failed for provider {provider_id}: {_ae}")
+        active_count = 0
     return {"active_count": active_count, "max_sandboxes": max_sandboxes}
 
 

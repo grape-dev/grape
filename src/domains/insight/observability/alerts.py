@@ -39,6 +39,10 @@ _TIMEOUT_FAIL_SIGNATURE = _rt_timeout.timeout_fail_signature()
 # level='user'   → 用户面可见（按仓库维度）
 # level='platform' → 仅 L2/L3（DB/主机/全局引擎），用户面查询一律过滤掉
 # kind='metric'（默认）→ 走指标阈值求值；kind='gap' → 走 gap.py 的数据缺失探测
+#: Issue #4449：云沙箱建箱失败指标窗口（与种子规则 sandbox_setup_failed 的 window_sec 一致）；
+#: 阈值默认 2 次（同窗口同仓库），可由 `obs_alert_rules.threshold` 调整。
+SANDBOX_SETUP_WINDOW_SEC = 300
+
 SEED_RULES: List[Dict[str, Any]] = [
     {
         "name": "task_stuck", "kind": "metric", "level": "user", "metric": "task_stuck",
@@ -70,6 +74,25 @@ SEED_RULES: List[Dict[str, Any]] = [
         "severity": "critical", "seed_source": "GrapeModelConfigFault",
         "description": "近 24h 有任务因「同一 task 内 Model not found ≥2 次」升级为配置故障"
                        "（网关模型清单 vs 引擎配置模型名错位），需运维核对 /v1/models 与引擎默认模型",
+    },
+    # Issue #4449：云沙箱建箱失败（按 reason 归类后仍判死的任务）——同一仓库 5 分钟内
+    # ≥2 次即告警（阈值走 obs_alert_rules.threshold，可配）。数据源：
+    # sandbox_setup_retry.record_setup_failure 写入的 errors 累计条目 SANDBOX_SETUP_STATS。
+    # 与 task_timeout（执行阶段超时）区分：本条是建箱阶段平台容量/配置问题。
+    {
+        "name": "sandbox_setup_failed", "kind": "metric", "level": "user",
+        "metric": "sandbox_setup_failed",
+        "comparator": "gte", "threshold": 2, "window_sec": SANDBOX_SETUP_WINDOW_SEC, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSandboxSetupFailed",
+        "description": "近 5 分钟同一仓库云沙箱建箱失败 ≥2 次（reason/provider 维度见告警详情字段），"
+                       "容量类（no_more_resource/quota_exceeded）会先自动退避重试；持续失败说明平台容量不足或模板/凭据配置错误",
+    },
+    {
+        "name": "sandbox_setup_retry_exhausted", "kind": "metric", "level": "user",
+        "metric": "sandbox_setup_retry_exhausted",
+        "comparator": "gt", "threshold": 0, "window_sec": SANDBOX_SETUP_WINDOW_SEC, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeSandboxSetupRetryExhausted",
+        "description": "近 5 分钟有任务云沙箱建箱容量类失败退避重试耗尽（retry_exhausted），需扩容 CubeMaster 配额或排查泄漏沙箱",
     },
     {
         "name": "task_queue_backlog", "kind": "metric", "level": "user", "metric": "task_queued",
@@ -559,6 +582,24 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                     m["webhook_token_mismatch"] = float(_n or 0)
             except Exception as _e:
                 log.warning(f"obs webhook reject metrics skipped: {_e}")
+            # ②e Issue #4449：云沙箱建箱失败/重试（按 reason/provider 维度记录，
+            # 仓库维度取和）。errors 累计条目由 sandbox_setup_retry 写；独立 try/except，
+            # 查询失败只丢这两项指标，不连带其它指标变空。
+            try:
+                _sb_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
+                for (repo_key, _reason, _provider, _failed, _retry, _exh) in \
+                        _rt_alerts.alerts_sandbox_setup_metrics(_sb_cutoff):
+                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                                  "_done": 0.0, "_bad": 0.0,
+                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                    m["sandbox_setup_failed"] = m.get("sandbox_setup_failed", 0.0) + float(_failed or 0)
+                    m["sandbox_setup_retry_total"] = (m.get("sandbox_setup_retry_total", 0.0)
+                                                      + float(_retry or 0))
+                    m["sandbox_setup_retry_exhausted"] = (m.get("sandbox_setup_retry_exhausted", 0.0)
+                                                          + float(_exh or 0))
+            except Exception as _e:
+                log.warning(f"obs sandbox setup metrics skipped: {_e}")
             # ③ 突变检测的两个相邻窗口（本窗口 / 上一窗口），同样 SQL 侧计数
             for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
                 m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,

@@ -46,12 +46,14 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 log = logging.getLogger("observability.llm_usage")
 
 # 各引擎对同一语义的字段叫法不同,统一映射到台账列
+# camelCase 别名（inputTokens/...）：hermes v0.19.0 起的 PromptResponse result.usage
+# 为 camelCase 键（探针箱实测 2026-11-27，PR !2367 E2E 发现 0 落账根因）。
 _TOKEN_FIELDS: Dict[str, Sequence[str]] = {
-    "input_tokens": ("input_tokens", "input", "prompt_tokens", "prompt"),
-    "output_tokens": ("output_tokens", "output", "completion_tokens", "completion"),
-    "cache_read_tokens": ("cache_read_tokens", "cache_read", "cache_read_input_tokens"),
-    "cache_write_tokens": ("cache_write_tokens", "cache_write", "cache_creation_input_tokens"),
-    "reasoning_tokens": ("reasoning_tokens", "reasoning", "reasoning_output_tokens"),
+    "input_tokens": ("input_tokens", "input", "prompt_tokens", "prompt", "inputTokens"),
+    "output_tokens": ("output_tokens", "output", "completion_tokens", "completion", "outputTokens"),
+    "cache_read_tokens": ("cache_read_tokens", "cache_read", "cache_read_input_tokens", "cachedReadTokens"),
+    "cache_write_tokens": ("cache_write_tokens", "cache_write", "cache_creation_input_tokens", "cachedWriteTokens"),
+    "reasoning_tokens": ("reasoning_tokens", "reasoning", "reasoning_output_tokens", "thoughtTokens"),
 }
 
 _MODEL_SEP_RE = re.compile(r"[\s_]+")

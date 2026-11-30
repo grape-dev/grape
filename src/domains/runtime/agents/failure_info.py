@@ -63,6 +63,26 @@ PHASE_LABELS = {
 DEFAULT_ERROR_TYPE = "UnclassifiedFailure"
 DEFAULT_MESSAGE = "任务异常中断，未捕获到原始报错"
 
+# Issue #4448：信号终止原因标签体系（worker 终止点登记 → 上报文本 → 服务端落库全链路统一）。
+# sandbox_evict 是 exit<0 且无任何登记/线索时的兜底口径（沙箱/宿主驱逐是 worker
+# 唯一无法在终止前观测的场景）；engine_crash / daemon_shutdown 由文本线索或上游显式传递。
+TERM_CAUSES = {
+    "user_cancel": "用户取消",
+    "task_timeout": "任务超时",
+    "sandbox_evict": "沙箱/宿主驱逐",
+    "engine_crash": "引擎崩溃",
+    "daemon_shutdown": "守护进程退出",
+}
+# cause → (phase, error_type)：有 cause 标签时取代 classify_phase / infer_error_type 的
+# 猜测；无标签时既有行为完全不变（#3433 断言保护）。
+_CAUSE_PHASE_ERROR_TYPE = {
+    "user_cancel": ("cancelled", "CancelledByUser"),
+    "task_timeout": ("timeout", "TimeoutError"),
+    "sandbox_evict": ("terminated", "SandboxEvicted"),
+    "engine_crash": ("execution", "EngineCrash"),
+    "daemon_shutdown": ("terminated", "DaemonShutdown"),
+}
+
 _TIMEOUT_HINTS = ("timeout", "timed out", "超时", "returncode=124", "stopreason=timeout")
 _TERMINATED_HINTS = ("sigkill", "sigterm", "killed", "被 kill", "被kill", "terminated",
                      "terminate", "shutdown", "进程被", "强制中止")
@@ -144,11 +164,14 @@ def _message_attribution(message: str) -> dict:
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
-                       first_frame: str = "") -> dict:
+                       first_frame: str = "", error_code: str = "") -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
     ``port`` / ``module``；调用方显式传值优先。
+
+    Issue #4767：``error_code``（如 LLM_CRED_MISSING / ENV_ASSEMBLY_*）为可选
+    机器可读码——仅非空时写入，既有消费方（无该字段的历史数据）不受影响。
     """
     _phase = _clip(phase, MAX_PHASE) or "unknown"
     _message = _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE
@@ -170,6 +193,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         info["port"] = _port
     if _frame:
         info["first_frame"] = _frame
+    _ec = _clip(error_code, MAX_ERROR_TYPE)
+    if _ec:
+        info["error_code"] = _ec
     if exit_code is not None:
         info["exit_code"] = exit_code
     return info
@@ -188,7 +214,10 @@ def parse_failure_info(raw) -> dict:
     if not isinstance(data, dict):
         return {}
     out = {}
-    for key in ("error_type", "phase", "phase_label", "message", "runtime", "agent"):
+    # Issue #4767：error_code（机器可读失败码）随结构化字段一并保留，
+    # 供 events detail 的 failure_info 区分 LLM_CRED_MISSING / ENV_ASSEMBLY_*。
+    for key in ("error_type", "phase", "phase_label", "message", "runtime", "agent",
+                "error_code"):
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(val, MAX_MESSAGE if key == "message" else MAX_ACTOR)
@@ -235,6 +264,7 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         module=info.get("module", ""),
         port=info.get("port", ""),
         first_frame=info.get("first_frame", ""),
+        error_code=info.get("error_code", ""),
     )
 
 
@@ -253,9 +283,88 @@ def fallback_failure_info(result: str = "", exit_code=None, agent: str = "",
     )
 
 
+def signal_name_for_exit(exit_code) -> str:
+    """负数 exit_code → 信号名（SIGTERM/SIGKILL…）；非负/未知返回空串。
+
+    POSIX 语义：负数退出码 = 进程被信号终止，绝对值为信号编号。
+    """
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        return ""
+    if code >= 0:
+        return ""
+    try:
+        import signal as _signal
+        return _signal.Signals(-code).name
+    except (ValueError, ImportError):
+        return ""
+
+
+def build_term_cause_text(cause: str, exit_code) -> str:
+    """Issue #4448：构造全链路统一终止原因文案。
+
+    形如 ``SIGTERM(cause=user_cancel) exit_code=-15``：
+    - 信号名取自负数 exit_code（-15→SIGTERM / -9→SIGKILL），未知信号回落 SIGKILL
+      语境之外的字面 ``signal(<n>)``；
+    - cause 缺省时输出 ``cause=unknown``（调用方兜底口径由 infer_term_cause 决定）。
+    """
+    _cause = str(cause or "").strip() or "unknown"
+    _sig = signal_name_for_exit(exit_code)
+    if not _sig:
+        _sig = "signal"
+    return f"{_sig}(cause={_cause}) exit_code={exit_code}"
+
+
+def parse_term_cause(text, errors=None) -> str:
+    """从上报文本 / errors 解析显式 cause 标签（严格模式）。
+
+    只认 ``cause=<TERM_CAUSES 之一>`` 字面标签；无标签时返回空串——
+    不做激进文本猜测（#3433 既有断言依赖「killed/SIGKILL → ProcessKilled」路径）。
+    """
+    import re as _re
+    for chunk in [text] + [str(e or "") for e in (errors or [])][:3]:
+        _text = str(chunk or "")
+        m = _re.search(r"cause=([a-z_]+)", _text)
+        if m and m.group(1) in TERM_CAUSES:
+            return m.group(1)
+    return ""
+
+
+def infer_term_cause(exit_code, text: str = "") -> str:
+    """Issue #4448：负数 exit_code 的终止原因推断（无登记上报的兜底口径）。
+
+    优先级：显式 ``cause=`` 标签 > 文本线索（超时 / 取消 / daemon 退出）>
+    ``sandbox_evict``（沙箱/宿主驱逐是 worker 无法登记的默认场景）。
+    非负 exit_code 一律返回空串（信号归因只对负数退出码有意义）。
+    """
+    try:
+        code = int(exit_code) if exit_code is not None else None
+    except (TypeError, ValueError):
+        code = None
+    if code is None or code >= 0:
+        return ""
+    _label = parse_term_cause(text)
+    if _label:
+        return _label
+    low = str(text or "").lower()
+    if any(k in low for k in ("timeout", "timed out", "超时")):
+        return "task_timeout"
+    if "cancel" in low or "取消" in low or ("终止" in low and "人工" in low):
+        return "user_cancel"
+    if "daemon" in low or "shutdown" in low:
+        return "daemon_shutdown"
+    return "sandbox_evict"
+
+
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
-                          fake_completion: bool = False) -> dict:
-    """执行流结束失败时构造归因：区分假完成 / 超时 / 被 kill / 普通非零退出。"""
+                          fake_completion: bool = False, cause: str = "") -> dict:
+    """执行流结束失败时构造归因：区分假完成 / 超时 / 被 kill / 普通非零退出。
+
+    Issue #4448：``cause`` 显式传入或 result 文本携带 ``cause=`` 标签时，用标签
+    细化 phase / error_type，并把统一文案并入 message；无标签时保持既有行为
+    （#3433 回归保护：killed → terminated / ProcessKilled）。
+    """
     parts = []
     for e in (errors or []):
         text = str(e or "").strip()
@@ -267,9 +376,20 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             error_type="FakeCompletion", phase="completion_gate",
             message=message or "引擎正常退出但无可信产出，判定为未完成",
             exit_code=exit_code)
-    phase = classify_phase(exit_code, message)
+    _cause = str(cause or "").strip() or parse_term_cause(result, errors)
+    if _cause in TERM_CAUSES:
+        phase, error_type = _CAUSE_PHASE_ERROR_TYPE[_cause]
+        try:
+            _neg = int(exit_code) if exit_code is not None else None
+        except (TypeError, ValueError):
+            _neg = None
+        if _neg is not None and _neg < 0 and f"cause={_cause}" not in message:
+            message = f"{build_term_cause_text(_cause, exit_code)} | {message}"
+    else:
+        phase = classify_phase(exit_code, message)
+        error_type = infer_error_type(exit_code, phase, message)
     return build_failure_info(
-        error_type=infer_error_type(exit_code, phase, message),
+        error_type=error_type,
         phase=phase,
         message=message or f"任务失败（exit_code={exit_code}）",
         exit_code=exit_code)

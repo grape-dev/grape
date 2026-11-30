@@ -665,3 +665,5 @@ def obs_tokens_stages(range: str = "24h", repo: str = "", user: dict = Depends(r
         raise HTTPException(status_code=500, detail={"code": 500, "message": "tokens failed"})
 
 from src.kernel.repo_key import repo_key_candidates  # S94/D69：候选集统一
+
+

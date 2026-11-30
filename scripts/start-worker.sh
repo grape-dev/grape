@@ -43,7 +43,12 @@ cd "$WORKER_DIR"
 # #2789：外部 PYTHONPATH（如容器注入 /app）会让 python -m 抢先导入错误 src，
 # 报 ModuleNotFoundError: No module named 'src.cli'。启动前清空，以本目录为准。
 unset PYTHONPATH
-export PATH="$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
+# Issue #4479：外部 PYTHONHOME 指向异版本运行时时，venv 解释器初始化就加载错标准库
+# re/_sre（AssertionError: SRE module mismatch），worker 与 agent 里的 grape 全不可用。
+# 启动前剥离，后续子进程不再继承。
+unset PYTHONHOME
+# .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
+export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
 ENV_FILE="$HOME/.grape/runtime.env"
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a

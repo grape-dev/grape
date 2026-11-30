@@ -2680,7 +2680,7 @@ def _sb_revoke_cleanup(cid: int) -> dict:
 
 
 @router.post("/runtime-credentials/{cid}/revoke", operation_id="settings_runtime_credential_revoke", summary="Revoke runtime credential", description="Revokes and deletes a worker credential: removes the credential row and cascades its agent_runtimes via the unified explicit cleanup chain (pool/capabilities/session/binding/scene references cleaned with a reconciliation report); runtime_session bindings are reset. For sandbox credentials (spec 8.1 v3): returns 409 with active_sandboxes when running sandbox records exist unless confirm=true (platform sandboxes are NOT killed — they time out on the platform or are cleaned manually per preserved grape_t_cloud_sandboxes records); provider/templates deleted in DB, grape_t_cloud_sandboxes rows preserved as orphaned.")
-def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token)):
+def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token), request: Request = None):
     """吊销并删除 worker 记录：删 runtime_credentials 行 + 级联删其 agent_runtimes 行。
 
     2026-08-17 用户指示「吊销=删除」：删除后 token 即刻失效（_auth_credential
@@ -2713,27 +2713,68 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
             _cred_type = ((_ct_row[0] if _ct_row else "") or "worker").lower()
         except Exception:
             _cred_type = "worker"
-        # 前置门禁（仅沙箱凭据，spec §8.1 v3）：running 沙箱记录存在 → 409 弹窗
-        if _cred_type == "sandbox" and not confirm:
-            try:
-                # G-02：grape_t_cloud_sandboxes 归 runtime、sandbox_provider_config 归 mgmt。
-                # 原具名查询用子查询跨库读（必然失败），改为两步编排。
-                from src.domains.mgmt import public as _mg_pids
-                from src.domains.runtime import public as _rt_cnt
-                _pids = _mg_pids.sandbox_provider_ids_by_credential(cid)
-                _active = _rt_cnt.cloud_sandboxes_active_count(_pids)
-                if _active > 0:
-                    raise HTTPException(status_code=409, detail={
-                        "code": 409, "active_sandboxes": _active,
-                        "message": f"当前有 {_active} 个运行中的沙箱"})
-            except HTTPException:
-                raise
-            except Exception:
-                pass
-        # 扫雷⑨-H2：仅凭据 owner 可吊销（对齐同文件 scope 端点的 owner 校验范式）
+        # 扫雷⑨-H2：归属校验（仅 owner 可吊销，对齐同文件 scope 端点范式）。
+        # [架构守护 A9 整改] 本校验上移至沙箱门禁之前：reconcile 台账 stale 标记与
+        # C7 强制吊销审计都是写操作，放在归属校验之后会让任意登录用户对他人的
+        # cid 发起 confirm=true 时先产生跨租户写再吃 403（污染台账状态 + 注入
+        # 「从未发生的吊销」审计记录）。
         _owner = _row[0] or ""
         if _owner != (user.get("username") or ""):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可吊销"})
+        # 前置门禁（仅沙箱凭据，spec §8.1 v3）：running 沙箱记录存在 → 409 弹窗
+        if _cred_type == "sandbox":
+            try:
+                # G-02：grape_t_cloud_sandboxes 归 runtime、sandbox_provider_config 归 mgmt。
+                # 原具名查询用子查询跨库读（必然失败），改为两步编排。
+                # [Issue #4453 S-C4 吊销死锁] 先懒清扫僵尸行再计数：egress 断言失败/
+                # worker 被杀留下的 creating/running 僵尸行会永久堵死吊销（单凭据多实例现场：
+                # <credential_id redacted>）。reconcile 只 UPDATE 台账（不删行、不调平台），随后
+                # cloud_sandboxes_active_count 用同一活性三态判据计数——门禁与计数同源。
+                # 保留 fail-open：算不出活性就允许吊销（方向正确，宁可放过不误堵）。
+                # [架构守护 A9 整改] owner 校验必须先于本门禁块：reconcile 的台账 stale 标记与
+                # C7 强制吊销审计都是写操作，若放在 owner 校验之后执行，任意持 USER_SCOPE 的
+                # 登录用户对他人的 cid 发起 confirm=true 会在吃 403 之前先污染他人台账状态、
+                # 并注入一条「从未发生的吊销」审计记录（跨租户写早于归属校验）。
+                from src.domains.mgmt import public as _mg_pids
+                from src.domains.runtime import public as _rt_cnt
+                _pids = _mg_pids.sandbox_provider_ids_by_credential(cid)
+                try:
+                    _rt_cnt.reconcile_stale_cloud_sandboxes(_pids)
+                except Exception as _rc_e:  # noqa: BLE001 - 清扫失败不阻断计数
+                    log.warning(f"revoke {cid}: stale reconcile failed (non-blocking): {_rc_e}")
+                _active = _rt_cnt.cloud_sandboxes_active_count(_pids)
+                if _active > 0 and not confirm:
+                    raise HTTPException(status_code=409, detail={
+                        "code": 409, "active_sandboxes": _active,
+                        "message": f"当前有 {_active} 个活跃沙箱（任务未结束）"})
+                if _active > 0 and confirm:
+                    # [Issue #4453 S-C7] 强制吊销必须留痕：前端 409 后带 confirm=true 二次
+                    # 确认才走到这里；v3 裁定「吊销不 kill 平台箱」→ 这些箱会变成孤儿，
+                    # 必须有日志可查（谁在什么时候带着几个活跃箱强制吊销的）。
+                    log.warning(f"revoke {cid}: FORCED with {_active} active sandbox(es) — "
+                                f"platform sandboxes stay alive (orphaned) per v3 policy")
+                    # C7 审计落账（detail 只记数量与凭据 id，不记明文）：
+                    try:
+                        from src.domains.mgmt.auth import audit as _c7_audit
+                        _c7_audit.log_audit(
+                            "runtime_credential_force_revoke",
+                            operator_id=(user.get("id") if isinstance(user, dict) else 0) or 0,
+                            ip=(request.client.host if request is not None and request.client else ""),
+                            detail={"credential_id": cid, "active_sandboxes": _active})
+                    except Exception as _c7e:  # noqa: BLE001 - 审计失败不阻断吊销主流程
+                        log.warning(f"forced revoke audit failed for cred {cid}: {_c7e}")
+            except HTTPException:
+                raise
+            except Exception as _gate_e:  # noqa: BLE001 - fail-open：宁可放过不误堵（有意取舍）
+                # Informational 3 留痕：成因二分——僵尸行/判据类错误 vs 台账表或
+                # 拓扑不可读（后者意味着活性判据整体失明，需可观测）。
+                _msg = str(_gate_e)
+                if "1146" in _msg or "doesn't exist" in _msg or "table" in _msg.lower():
+                    log.warning(f"revoke gate: sandbox ledger unreadable for cred {cid} "
+                                f"(fail-open): {_gate_e}")
+                else:
+                    log.info(f"revoke gate: active-count check failed for cred {cid} "
+                             f"(zombie-row/judgement path, fail-open): {_gate_e}")
         # P3-5f-2：吊销是安全动作，必须**立刻**生效（token 不能有窗口期）→ 同步直连组合原语，
         # 不排队等排水。runtime 半区（会话摘绑 + 能力 + 引擎行 + 凭据行）一次事务完成；
         # mgmt 半区（场景 nodes_json 悬空引用）由本函数收尾提交。
@@ -2750,7 +2791,13 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
             log.info(f"revoke {cid} via lib: engines={_purged.get('engines')} "
                      f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
                      f"caps={_purged.get('caps')}")
-            return {"message": f"凭据 {cid} 已吊销并删除"}
+            # [内部缺陷编号脱敏·revoke级联] lib 分支提前 return 跳过 _sb_revoke_cleanup：分库拓扑下
+            # provider/templates/binding 行残留、台账不置 orphaned（多凭据现场复现）。
+            # 沙箱级联是吊销契约（docstring/spec §8.1 v3）的一部分，与走哪条 purge 分支
+            # 无关——两分支统一收尾后再 return。
+            _sb_cleanup = _sb_revoke_cleanup(cid)
+            log.info(f"revoke {cid} sandbox cleanup: {_sb_cleanup}")
+            return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {})}
         # 运行域半区（会话摘绑 + 能力 + 引擎行 + 凭据行）是 owner 域的组合原语，一次事务：
         # 单库拓扑回落进程库，三库拓扑走 owner 连接，与 lib 分支同一实现。
         _purged = _rt.purge_runtime_credential(str(cid))
@@ -2763,7 +2810,7 @@ def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depe
                  f"caps={_purged.get('caps')}")
     # 沙箱链级联（纯 DB：模板/绑定/Provider 删除 + 沙箱记录置 orphaned + 孤儿兜底）
     _sb_cleanup = _sb_revoke_cleanup(cid)
-    return {"message": f"凭据 {cid} 已吊销并删除"}
+    return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {})}
 
 class ExecModeBody(BaseModel):
     mode: str
