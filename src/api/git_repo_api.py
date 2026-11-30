@@ -1040,6 +1040,16 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
             "code": 424, "error_code": "CREDENTIAL_NOT_CONFIGURED",
             "message": f"用户未配置可用的 {provider} token，无法以本人身份执行该仓库操作"})
 
+    # 接管：优先且只使用用户本人 token，不再回落到服务端 bot PAT。
+    # 这是 S-3 的关键——tko_ 的 Git 传输全部以用户身份发生，代理进程不替它使用 bot PAT。
+    if is_takeover_session(user):
+        tok = _user()
+        if tok:
+            return _IdentToken(tok, _ident)
+        raise HTTPException(status_code=424, detail={
+            "code": 424, "error_code": "TAKEOVER_USER_TOKEN_REQUIRED",
+            "message": "接管会话需要用户本人配置 GitCode token；已禁用 bot PAT 回落"})
+
     if user.get("agent_type") == "chat":
         tok = _user()
         if tok:
