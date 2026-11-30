@@ -26,7 +26,7 @@ LOCALE_FINGERPRINT = '2298f0c7f1594eda'
 
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 CACHE_VER = {
-    'index.html': ('125', '53'),
+    'index.html': ('126', '53'),
     'admin.html': ('20261130-6', '20261114-23'),
     'register.html': ('90', '45'),
     'forgot.html': ('90', '45'),
