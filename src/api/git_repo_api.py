@@ -1059,10 +1059,15 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
             return _IdentToken(tok, _ident)
     else:
         # 自主 worker（tk_）有任务所属用户时优先用本人 token；
-        # 只有任务没有可用用户凭据时，才回落到仓库 bot token。
+        # 没有用户 token 的「用户任务」直接 fail-closed，绝不再用 bot PAT 替用户写。
         tok = _user()
         if tok:
             return _IdentToken(tok, _ident)
+        _uid = str(user.get("id") or user.get("user_id") or "0").strip()
+        if _uid not in ("", "0", "none", "None"):
+            raise HTTPException(status_code=424, detail={
+                "code": 424, "error_code": "SESSION_USER_TOKEN_REQUIRED",
+                "message": "该用户任务缺少本人 GitCode token；已禁止用 bot PAT 代写"})
         tok = _bot()
         if tok:
             return _IdentToken(tok, _ident)
