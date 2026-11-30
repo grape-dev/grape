@@ -333,5 +333,8 @@
   "tab_versions": "Versions",
   "login_required": "Please sign in to comment",
   "convert_title": "Confirm Scope Conversion",
-  "convert_name": "Confirm conversion of \"{name}\""
+  "convert_name": "Confirm conversion of \"{name}\"",
+  "retry": "Retry",
+  "error_param_missing": "Scene parameters missing; returned to scene list",
+  "error_scene_not_found": "Scene not found"
 }

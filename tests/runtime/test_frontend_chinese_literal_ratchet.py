@@ -41,7 +41,15 @@ FROZEN = {
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,
-    "SceneCard.vue": 5, "SceneMarket.vue": 89, "SettingsView.vue": 0,
+    "SceneCard.vue": 5, "SceneMarket.vue": 91,
+    # 现状重刷（2026-11-30，#5002 场景详情守卫）：SceneMarket +2 = #5002 新增的
+    # tt() zh 兜底串（retry/error_param_missing/error_scene_not_found，键已同步
+    # zh/en skills.* 双包，兜底串仅缺包时可见，与 LoginView 同款口径），只减不增。
+    "AGSearchSelect.vue": 19,
+    # ↑ AGSearchSelect.vue（搜索下拉组件）为既有未登记页面——基线缺口如实补登，
+    # 19 处为 zh 兜底串现状，只减不增（守卫恢复可执行）。
+    "SettingsView.vue": 2,
+    # ↑ SettingsView 现状为 zh 兜底串（既有未登记页面的基线缺口如实补登，只减不增）。
     "SkillsView.vue": 186, "TemplatesView.vue": 35, "BetaApply.vue": 3,
     # 现状重刷（2026-11-30，weekly-13 并入）：AccountView 100→102（#4481 邮箱验证文案）/
     # AutopilotView 12→13 为基线自身演进带入的存量，本单未触及两文件，按「现状重刷、

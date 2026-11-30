@@ -59,7 +59,7 @@ AG_AGGREGATE = "ag-ui.css"
 FROZEN = {
     "account-view.js": ("72", None, "952e22b1faa2eb7d", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "views/AccountView.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
     "admin-view.js": ("64", None, "73dd5e5d4dee03bb", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
-    "agent-view.js": ("54", None, "93c2b01433ea251a", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
+    "agent-view.js": ("55", None, "e9c99215cd11edd2", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
     "autopilot-view.js": ("82", '78', "519f04020df0db6e", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
     "chat-view.js": ("65", None, "6751415b5123d9db", ["lib/features.js", "lib/onboard.js", "views/ChatView.vue", "views/entries/chat-view.js"]),
     "dashboard-view.js": ("114", '94', "2f79edbf167a1e1e", ["components/AGSearchSelect.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/branchFilter.js", "lib/features.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/DashboardView.vue", "views/entries/dashboard-view.js"]),
@@ -91,7 +91,7 @@ FROZEN = {
 SHIPPED = {
     "account-view.js": ("72", None, "952e22b1faa2eb7d", None),
     "admin-view.js": ("64", None, "73dd5e5d4dee03bb", None),
-    "agent-view.js": ("54", None, "93c2b01433ea251a", None),
+    "agent-view.js": ("55", None, "e9c99215cd11edd2", None),
     "autopilot-view.js": ("82", '78', "519f04020df0db6e", '0223066683b3b5b6'),
     "chat-view.js": ("65", None, "6751415b5123d9db", None),
     "dashboard-view.js": ("114", '94', "2f79edbf167a1e1e", '62be04c0d9ce65de'),
