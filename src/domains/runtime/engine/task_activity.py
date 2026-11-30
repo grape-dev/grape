@@ -115,6 +115,27 @@ def last_activity_epoch(cursor, task_id):
     return latest
 
 
+def last_heartbeat_epoch(cursor, task_id):
+    """该任务最近一条结构化心跳（type='heartbeat'）的 created_at → epoch；无则 None。
+
+    Issue #5165：worker 在无 stdout 期间按心跳周期上报 ``heartbeat`` 事件，落
+    task_messages。服务端据此区分「进程存活 + 心跳」与「彻底无进展」：
+    最近心跳在 stale 窗口内即视为活跃，不因无日志回炉；无心跳字段（旧 worker）
+    返回 None，调用方回退 stdout 口径，避免升级期误杀。
+    """
+    try:
+        cursor.execute(
+            "SELECT created_at FROM task_messages WHERE task_id=? AND type='heartbeat' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,))
+        row = cursor.fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    return epoch_of(row[0])
+
+
 def has_no_recent_activity(cursor, task_id, window_seconds: int,
                            now_epoch: float | None = None) -> bool:
     """Issue #2793：running 任务在 window_seconds 内是否**无**活跃产出（假死判据）。

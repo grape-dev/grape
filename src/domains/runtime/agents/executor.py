@@ -1498,6 +1498,22 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         # coding/qa=1200s），os.environ 次之（手动调参/测试），默认 min(600, max_exec_seconds)。
         _silent_window = float(env.get("AGENT_SILENT_WINDOW",
             os.environ.get("AGENT_SILENT_WINDOW", str(min(600, max_exec_seconds)))))
+        # Issue #5165：心跳/档位策略单一来源（timeout_policy）派生心跳周期。
+        # 心跳周期下限 10s / 上限 120s 且 ≤ silent_window/10；显式 env 最高优先。
+        try:
+            from src.domains.runtime.engine import timeout_policy as _tp
+            _policy = _tp.resolve_policy(env=env)
+            _heartbeat_interval = _tp.derive_heartbeat_interval(
+                _silent_window, env.get("RUNTIME_HEARTBEAT_INTERVAL")
+                or os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
+            _timeout_tier = str(_policy.get("tier") or "standard")
+        except Exception:
+            _tp = None
+            _heartbeat_interval = 0.0
+            _timeout_tier = "standard"
+        # 仅生产量级窗口启用心跳重置判活：亚秒级窗口是测试缩放产物，保持旧口径。
+        _heartbeat_enabled = _heartbeat_interval >= 1.0
+        _last_heartbeat = time.time()
         # 进程存活但无输出的累计延长上限（防长命令/长思考无上限；超硬上限仍强杀，见 #501 修复）
         # 可用 AGENT_SILENT_EXTEND_CAP 调整（旧变量 AGENT_SILENT_LIMIT 亦兼容，语义=续期额度上限）。
         _silent_extend_total = 0.0
@@ -1614,6 +1630,24 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 log.info(f"{label}{backend.name} loop break on reader EOF: raw={_raw_count} parsed={_parsed_count} total_lines={_reader_total}")
                 break
             else:
+                _now_hb = time.time()
+                # Issue #5165：结构化心跳（默认 30s）——进程存活期周期上报心跳事件，
+                # 落 task_messages 后服务端 sweep 以「进程存活 / 心跳 / stdout」双轨判活，
+                # 不再把「长命令无 stdout」误判无进展。心跳同时重置静默计时。
+                if _heartbeat_enabled and _now_hb - _last_heartbeat >= _heartbeat_interval:
+                    _silent_before_hb = _now_hb - _last_output
+                    _last_heartbeat = _now_hb
+                    _last_output = _now_hb
+                    yield ("heartbeat", {
+                        "ts": round(_now_hb, 3),
+                        "silent_sec": round(_silent_before_hb, 3),
+                        "heartbeat_interval": _heartbeat_interval,
+                        "tier": _timeout_tier,
+                        "step_count": step_count,
+                        "tool_count": _tool_count,
+                    })
+                    time.sleep(0.1)
+                    continue
                 elapsed_silent = time.time() - _last_output
                 if elapsed_silent > _silent_window:
                     # 若 opencode 进程仍存活（长 bash 命令/长思考中，如 pip install），
@@ -1676,6 +1710,16 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                     log.info(f"{label}{backend.name} hang fallback: tail_chars={len(_grace_tail)} outcome={_killed}")
                     # Issue #494：静默超时强杀必须带明确归因（不再只写英文 killed 短语）
                     from src.domains.runtime.agents.failure_attribution import timeout_error_text
+                    # Issue #5165：超时收尾带可续跑工作快照（worktree diff / todo / 最后步骤）
+                    try:
+                        _progress_snapshot = _tp.build_progress_snapshot(
+                            cwd, _text_sep.join(collected_text), step_count, _tool_count)
+                    except Exception:
+                        _progress_snapshot = None
+                    _timeout_detail = (
+                        f"{backend.name} 无输出静默超时被终止"
+                        f"（tier={_timeout_tier}, silent_window={_silent_window:.0f}s, "
+                        f"heartbeat={_heartbeat_interval:.0f}s）")
                     if backend.name == "atomcode" and not _usage_seen and _usage_fallback:
                         yield ("usage", _usage_fallback)
                     yield ("done", {
@@ -1683,10 +1727,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                         "text": _redact(_text_sep.join(collected_text), _tokens),
                         "oc_session_id": new_session_id,
                         "errors": error_events + ([timeout_error_text(
-                            _silent_window, f"{backend.name} 无输出静默超时被终止")] if _grace_tail.strip() == "" else []),
+                            _silent_window, _timeout_detail)] if _grace_tail.strip() == "" else []),
                         "stderr": _redact(_stderr_tail.text(), _tokens),
                         "backend": backend.name, "parsed_count": _parsed_count,
                         "text_count": _text_count, "tool_count": _tool_count,
+                        "progress_snapshot": _progress_snapshot,
+                        "timeout_tier": _timeout_tier,
                     })
                     _untrack_proc(proc)
                     # codearts 方案E2: 超时也要杀 serve

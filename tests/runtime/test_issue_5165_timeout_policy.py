@@ -1,0 +1,227 @@
+"""Issue #5165：活跃度双轨（进程存活 + 结构化心跳）与分档超时策略回归。
+
+覆盖 Spec Acceptance Criteria：
+1. 进程存活 + 周期心跳 → 不判静默终止（心跳事件被上报）；
+2. 完全无输出且无心跳 → 仍按 -9 口径终止；
+3. 分档超时倍率表与 timeout_policy 单一来源；
+4. 旧 worker（无心跳字段）回退 stdout 口径，不误杀；
+5. 超时收尾 progress_snapshot（worktree diff / todo）可落盘续跑。
+"""
+import io
+import os
+import sys
+import time
+
+import pytest
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+sys.path.insert(0, ROOT)
+
+os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
+
+from src.domains.runtime.engine import timeout_policy as tp
+from src.domains.runtime.engine import task_activity
+from src.domains.runtime.engine.checkpoint import TaskCheckpoint
+
+
+# ── 档位与倍率 ────────────────────────────────────────────────
+
+class TestTierResolution:
+    def test_skill_coding_is_long(self):
+        tier, src = tp.resolve_tier({"skill": "coding"}, cfg={})
+        assert tier == "long"
+        assert src == "skill:coding"
+
+    def test_task_env_explicit_tier_wins(self):
+        tier, src = tp.resolve_tier(
+            {"skill": "coding", "env": {"RUNTIME_TIMEOUT_TIER": "max"}}, cfg={})
+        assert tier == "max"
+        assert src == "task-env"
+
+    def test_unknown_defaults_to_standard(self):
+        tier, src = tp.resolve_tier({"skill": "unknown-skill"}, cfg={})
+        assert tier == "standard"
+        assert src == "default"
+
+    @pytest.mark.parametrize("tier,silent,task", [
+        ("standard", 600.0, 1800.0),
+        ("long", 1200.0, 3600.0),
+        ("xlong", 1800.0, 5400.0),
+        ("max", 2400.0, 7200.0),
+    ])
+    def test_tier_timeout_table(self, tier, silent, task):
+        s, t, m = tp.tier_timeouts(tier)
+        assert (s, t) == (silent, task)
+        assert m == tp.TIER_MULTIPLIERS[tier]
+
+
+# ── 心跳周期 / stale 阈值 ─────────────────────────────────────
+
+class TestHeartbeatInterval:
+    def test_default_30s(self):
+        assert tp.derive_heartbeat_interval(600) == 30.0
+
+    def test_lower_bound_10s(self):
+        assert tp.derive_heartbeat_interval(600, requested=5) == 10.0
+
+    def test_upper_bound_and_window_cap(self):
+        # 请求 500 → 上限 120；silent 600/10=60 → 进一步压到 60。
+        assert tp.derive_heartbeat_interval(600, requested=500) == 60.0
+
+    def test_stale_is_3x(self):
+        assert tp.derive_stale_window(30) == 90.0
+
+    def test_policy_derives_all(self):
+        p = tp.resolve_policy({"skill": "coding"}, cfg={}, env={})
+        assert p["tier"] == "long"
+        assert p["silent_window"] == 1200.0
+        assert p["heartbeat_interval"] == 30.0
+        assert p["stale_window"] == 90.0
+
+    def test_explicit_silent_env_not_multiplied(self):
+        p = tp.resolve_policy({"skill": "coding", "env": {"AGENT_SILENT_WINDOW": "700"}},
+                              cfg={}, env={})
+        assert p["silent_window"] == 700.0
+        assert p["silent_window_source"] == "task-env"
+
+
+# ── 双轨静默判定 ──────────────────────────────────────────────
+
+class TestSilenceVerdict:
+    def test_fresh_heartbeat_keeps_alive(self):
+        v = tp.silence_verdict(silent_elapsed=700, silent_window=600,
+                               last_heartbeat_age=5, heartbeat_interval=30,
+                               process_alive=False)
+        assert v["active"] is True
+        assert v["terminate"] is False
+
+    def test_process_alive_keeps_alive(self):
+        v = tp.silence_verdict(silent_elapsed=700, silent_window=600,
+                               process_alive=True)
+        assert v["active"] is True
+
+    def test_no_output_no_heartbeat_terminates(self):
+        v = tp.silence_verdict(silent_elapsed=700, silent_window=600,
+                               last_heartbeat_age=None, process_alive=False)
+        assert v["terminate"] is True
+        assert v["reason"] == "no_output_no_heartbeat"
+
+    def test_stale_heartbeat_terminates(self):
+        v = tp.silence_verdict(silent_elapsed=700, silent_window=600,
+                               last_heartbeat_age=500, heartbeat_interval=30,
+                               process_alive=False)
+        assert v["terminate"] is True
+        assert v["reason"] == "no_output_stale_heartbeat"
+
+
+# ── 旧 worker 兼容 / 任务心跳读取 ─────────────────────────────
+
+class _HeartbeatCursor:
+    def __init__(self, row):
+        self._row = row
+
+    def execute(self, sql, params=()):
+        self._sql = str(sql)
+        return self
+
+    def fetchone(self):
+        return self._row
+
+
+class TestTaskHeartbeatRead:
+    def test_last_heartbeat_epoch_parsed(self):
+        cursor = _HeartbeatCursor(("2026-11-30T15:00:00+00:00",))
+        assert task_activity.last_heartbeat_epoch(cursor, "t1") is not None
+
+    def test_missing_heartbeat_returns_none(self):
+        assert task_activity.last_heartbeat_epoch(_HeartbeatCursor(None), "t1") is None
+
+    def test_enforce_after_default_off(self):
+        assert tp.heartbeat_enforce_after({}) is False
+        assert tp.heartbeat_enforce_after({"HEARTBEAT_ENFORCE_AFTER": "true"}) is True
+
+
+# ── AC1：进程存活 + 周期心跳 → 产出 heartbeat 事件、不被静默杀 ──
+
+class _OneLineThenBlockStdout:
+    """首个 readline 返回一行文本，之后阻塞 ~3.2s 再返回 EOF。"""
+
+    def __init__(self, line=b""):
+        self._line = line
+        self._first = True
+
+    def readline(self):
+        if self._first:
+            self._first = False
+            return self._line
+        import threading
+        threading.Event().wait(3.2)
+        return b""
+
+    def settimeout(self, *_a, **_kw):
+        pass
+
+
+class _AliveProc:
+    def __init__(self, line=b""):
+        self.stdout = _OneLineThenBlockStdout(line)
+        self.stderr = io.BytesIO()
+        self.stdin = None
+        self.returncode = 0
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        return 0
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+
+class TestExecutorHeartbeatEmission:
+    def test_heartbeat_events_emitted_when_silent(self, monkeypatch):
+        import subprocess
+        from src.domains.runtime.engine.executor import stream_agent
+
+        line = b'{"type":"text","text":"hello"}\n'
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _AliveProc(line))
+        monkeypatch.setenv("AGENT_SILENT_WINDOW", "20")
+        monkeypatch.delenv("RUNTIME_HEARTBEAT_INTERVAL", raising=False)
+
+        events = list(stream_agent("prompt", "/tmp", session_id="",
+                                   backend_name="opencode", max_exec_seconds=20))
+        types = [t for t, _ in events]
+        assert "heartbeat" in types, "进程存活且无输出期间应上报结构化心跳"
+        dones = [d for t, d in events if t == "done"]
+        assert dones and dones[0]["exit_code"] != -9
+
+
+# ── AC5：超时收尾 progress_snapshot ───────────────────────────
+
+class TestProgressSnapshot:
+    def test_build_snapshot_contains_fields(self, tmp_path):
+        snap = tp.build_progress_snapshot(str(tmp_path), "line one\n- [ ] todo A\n",
+                                          step_count=3, tool_count=2)
+        assert set(snap).issuperset({"worktree_diff_stat", "todo", "last_step"})
+        assert snap["step_count"] == 3
+        assert any("todo A" in x for x in snap["todo"])
+
+    def test_render_snapshot_text(self):
+        txt = tp.render_progress_snapshot_text(
+            {"todo": ["- [ ] x"], "last_step": "done step", "step_count": 1})
+        assert "[progress_snapshot]" in txt
+        assert "todo" in txt and "done step" in txt
+
+    def test_checkpoint_persists_snapshot(self, tmp_path):
+        ckpt = TaskCheckpoint("t-ac5", base_dir=str(tmp_path))
+        ckpt.set_snapshot_provider(
+            lambda: {"worktree_diff_stat": " 1 file changed", "todo": [], "last_step": "s"})
+        ckpt.feed("text", "hello")
+        assert ckpt.flush() is True
+        loaded = ckpt.load()
+        assert loaded and loaded.get("progress_snapshot", {}).get(
+            "worktree_diff_stat") == " 1 file changed"

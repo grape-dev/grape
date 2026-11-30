@@ -4081,6 +4081,19 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # 自动重试时加载注入续跑上下文（见下方 resume 段）。成功/异常路径随 dispose 清理。
     from src.domains.runtime.engine.checkpoint import TaskCheckpoint
     _ckpt = TaskCheckpoint(tid)
+    # Issue #5165：快照携带可续跑工作快照（worktree diff / todo / 最后步骤），
+    # 超时收尾 result 与重试续跑上下文共用同一份 progress_snapshot。
+    try:
+        from src.domains.runtime.engine.timeout_policy import build_progress_snapshot
+
+        def _progress_provider(_ckpt=_ckpt, _cwd=cwd):
+            _txt = "\n".join(str(e.get("text") or "") for e in list(_ckpt._events)
+                             if isinstance(e, dict) and e.get("type") == "text")
+            return build_progress_snapshot(_cwd, _txt, 0, 0)
+
+        _ckpt.set_snapshot_provider(_progress_provider)
+    except Exception as _spe:
+        log.warning(f"task {tid}: progress snapshot provider skipped: {_spe}")
     _res.track_checkpoint(_ckpt)
     # Register known tmp patterns for cleanup on any exit path
     for pat in [
@@ -4144,6 +4157,17 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         env.setdefault("AGENT_SILENT_WINDOW", str(_ag_silent))
         env.setdefault("HERMES_SILENT_TIMEOUT", str(_ag_silent))
         env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_ag_silent))
+    # Issue #5165：超时/心跳策略单一来源（timeout_policy）解析后注入任务 env，
+    # worker（executor）与 scheduler 读同一口径；setdefault 不覆盖显式手动调参。
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tp
+        _policy = _tp.resolve_policy(task=task, env=env)
+        env.setdefault("RUNTIME_TIMEOUT_TIER", str(_policy["tier"]))
+        env.setdefault("RUNTIME_HEARTBEAT_INTERVAL",
+                       str(int(round(_policy["heartbeat_interval"]))))
+        env.setdefault("RUNTIME_STALE_WINDOW", str(int(round(_policy["stale_window"]))))
+    except Exception as _pe:
+        log.warning(f"task {tid}: timeout policy inject skipped: {_pe}")
     # Issue #2225：会话级唯一暂存目录——平台已下发路径则创建校验；缺失/不可写时回退
     # mktemp -d 并告警，禁止静默退回固定名 /tmp/opencode/body.md。
     try:
@@ -5368,6 +5392,32 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _to_msg = f"task timed out after {task_timeout}s"
                             if _timeout_attempts > 1:
                                 _to_msg += f" (attempts: {_timeout_attempts}, retries: {_retry_max})"
+                            # Issue #5165：失败文案带超时归因（档位 / 静默窗口 / 任务类型）。
+                            _ti_silent = ""
+                            try:
+                                from src.domains.runtime.engine import timeout_policy as _tp
+                                _ti = _tp.resolve_policy(
+                                    task=t, env=(t or {}).get("env") or {},
+                                    base_task_timeout=task_timeout)
+                                _ti_silent = (
+                                    f", tier={_ti['tier']}, "
+                                    f"silent_window={int(round(_ti['silent_window']))}s, "
+                                    f"task_type={t.get('agent_type') or 'unknown'}")
+                            except Exception:
+                                pass
+                            _to_msg += f" (timeout attribution{_ti_silent})"
+                            # Issue #5165：收尾 result 带可续跑工作快照（worktree diff / todo）。
+                            try:
+                                from src.domains.runtime.engine.checkpoint import TaskCheckpoint
+                                from src.domains.runtime.engine.timeout_policy import (
+                                    render_progress_snapshot_text)
+                                _snap = TaskCheckpoint(_tid).load() or {}
+                                _ps_txt = render_progress_snapshot_text(
+                                    _snap.get("progress_snapshot"))
+                                if _ps_txt:
+                                    _to_msg += "\n" + _ps_txt
+                            except Exception:
+                                pass
                             # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端
                             # classify_phase → timeout），登记消费清理防泄漏
                             take_task_term_cause(_tid)

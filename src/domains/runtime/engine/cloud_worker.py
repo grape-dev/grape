@@ -1341,6 +1341,17 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except Exception:
             pass
 
+        # Issue #5165：超时/心跳策略单一来源注入（与 agent.py 同口径，scheduler 同源）。
+        try:
+            from src.domains.runtime.engine import timeout_policy as _tp
+            _policy = _tp.resolve_policy(task=task, env=env)
+            env.setdefault("RUNTIME_TIMEOUT_TIER", str(_policy["tier"]))
+            env.setdefault("RUNTIME_HEARTBEAT_INTERVAL",
+                           str(int(round(_policy["heartbeat_interval"]))))
+            env.setdefault("RUNTIME_STALE_WINDOW", str(int(round(_policy["stale_window"]))))
+        except Exception:
+            pass
+
         # 通过 _dispatch_execution 执行（统一分叉：云沙箱 → _run_cloud_sandbox）
         # backend 从 ctx.engine_type 取（注册时声明，不靠引擎名前缀匹配）
         backend_name = _ctx.engine_type or backend_for_engine(engine_name)

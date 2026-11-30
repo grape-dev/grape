@@ -1,0 +1,354 @@
+"""Issue #5165：超时 / 心跳策略单一来源（timeout policy）。
+
+背景：此前的长任务判活分散在两处且口径漂移——
+- worker 侧 ``executor._silent_window`` 只按 stdout 静默计时，长命令/长思考无输出即被 -1/-9 误杀；
+- 服务端 ``scheduler._sweep_no_progress_tasks`` 只按 ``task_messages`` 活跃度回炉，
+  没有「进程存活 + 结构化心跳」双轨，心跳在但无 stdout 的任务仍会被回炉。
+
+本模块收敛超时家族的数值来源，供 worker（executor）与服务端（scheduler）**同源**读取：
+- 静默窗口 ``silent_window``（基准 600s）；
+- 任务超时 ``task_timeout``（基准 1800s）；
+- 心跳周期 ``heartbeat_interval``（默认 30s，下限 10s / 上限 120s，且 ≤ silent_window/10）；
+- 无进展 stale 阈值 ``stale_window``（默认 3× 心跳周期 = 90s）。
+
+分档（standard 1× / long 2× / xlong 3× / max 4×）由 skill / 场景 / 全局优先级解析。
+所有数值都允许任务级 env 显式覆盖（手动调参最高优先，且不再重复乘档位）。
+配置文件复用 ``task_timeout.load_timeout_config``（坏配置静默回落默认）。
+"""
+from __future__ import annotations
+
+import os
+import re
+import time
+from typing import Any, Dict, Optional, Tuple
+
+#: 全局基准静默窗口（秒）——Issue #5165 Spec 基准值。
+DEFAULT_SILENT_WINDOW_SECONDS = 600.0
+#: 全局基准任务超时（秒）——Issue #5165 Spec 基准值。
+DEFAULT_TASK_TIMEOUT_SECONDS = 1800.0
+#: 结构化心跳默认周期（秒）。
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30.0
+#: 心跳周期下限 / 上限（秒）。
+MIN_HEARTBEAT_INTERVAL_SECONDS = 10.0
+MAX_HEARTBEAT_INTERVAL_SECONDS = 120.0
+#: 无进展 stale 阈值 = N × 心跳周期（默认 3× = 90s）。
+STALE_HEARTBEAT_MULTIPLIER = 3.0
+
+#: 分档倍率表（静默窗口 / 任务超时同倍率）。
+TIER_MULTIPLIERS: Dict[str, float] = {
+    "standard": 1.0,
+    "long": 2.0,
+    "xlong": 3.0,
+    "max": 4.0,
+}
+
+#: skill → 档位默认映射（skill 覆盖最高优先级；未命中走场景/全局）。
+SKILL_TIERS: Dict[str, str] = {
+    "coding": "long",
+    "coding-cli": "long",
+    "coding-cli-1": "long",
+    "qa": "long",
+    "qa-cli": "long",
+    "sre": "standard",
+    "issue": "standard",
+    "issue-cli": "standard",
+    "vod": "standard",
+    "vod-cli": "standard",
+}
+
+#: 任务级 env 键（显式手动调参，最高优先）。
+_ENV_SILENT_WINDOW = "AGENT_SILENT_WINDOW"
+_ENV_TASK_TIMEOUT = "RUNTIME_TASK_TIMEOUT"
+_ENV_HEARTBEAT_INTERVAL = "RUNTIME_HEARTBEAT_INTERVAL"
+_ENV_TIER = "RUNTIME_TIMEOUT_TIER"
+_ENV_STALE_WINDOW = "RUNTIME_STALE_WINDOW"
+
+#: 服务端开关：缺心跳字段是否即判无进展。默认关闭（旧 worker 兼容窗口期内不误杀）。
+HEARTBEAT_ENFORCE_AFTER_ENV = "HEARTBEAT_ENFORCE_AFTER"
+
+
+def _positive_float(raw: Any) -> Optional[float]:
+    """正有限数值才有效（0/负/NaN/非数字 → None）。"""
+    if raw is None:
+        return None
+    try:
+        v = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if v != v or v <= 0 or v == float("inf"):
+        return None
+    return v
+
+
+def _task_env(task: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """解析任务 env（env_extra 解密失败/坏 JSON → 空 dict）。"""
+    if not isinstance(task, dict):
+        return {}
+    env = task.get("env")
+    if isinstance(env, dict):
+        return {str(k): str(v) for k, v in env.items() if v is not None}
+    try:
+        from src.domains.runtime.engine.task_timeout import _task_env as _tt_task_env
+        return {str(k): str(v) for k, v in (_tt_task_env(task) or {}).items()}
+    except Exception:
+        return {}
+
+
+def _lookup_section(cfg: Dict[str, Any], section: str, key: str) -> Any:
+    if not key or not isinstance(cfg, dict):
+        return None
+    sect = cfg.get(section)
+    if not isinstance(sect, dict):
+        return None
+    if key in sect:
+        return sect[key]
+    kl = key.strip().lower()
+    for k, v in sect.items():
+        if str(k).strip().lower() == kl:
+            return v
+    return None
+
+
+def normalize_tier(name: Any) -> str:
+    """档位名归一；未知返回空串。"""
+    t = str(name or "").strip().lower()
+    return t if t in TIER_MULTIPLIERS else ""
+
+
+def resolve_tier(task: Optional[Dict[str, Any]] = None,
+                 cfg: Optional[Dict[str, Any]] = None,
+                 env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
+    """解析任务档位，返回 ``(tier, source)``。
+
+    优先级（高 → 低）：任务级显式 env > skill 映射 > 场景配置 > 全局 env > standard。
+    """
+    tenv = _task_env(task)
+    proc_env = os.environ if env is None else env
+    if cfg is None:
+        try:
+            from src.domains.runtime.engine.task_timeout import load_timeout_config
+            cfg = load_timeout_config()
+        except Exception:
+            cfg = {}
+
+    v = normalize_tier(tenv.get(_ENV_TIER) or proc_env.get(_ENV_TIER))
+    if v:
+        return v, "task-env"
+
+    skill = str((task or {}).get("skill") or "").strip().lower()
+    if skill and skill in SKILL_TIERS:
+        return SKILL_TIERS[skill], f"skill:{skill}"
+    v = normalize_tier(_lookup_section(cfg, "per_skill_tier", skill))
+    if v:
+        return v, f"skill-config:{skill}"
+
+    scene = str((task or {}).get("scene_id") or "").strip()
+    if scene:
+        v = normalize_tier(_lookup_section(cfg, "per_scene_tier", scene))
+        if v:
+            return v, f"scene:{scene}"
+    repo = str((task or {}).get("repo_key") or "").strip()
+    if repo:
+        v = normalize_tier(_lookup_section(cfg, "per_repo_tier", repo))
+        if v:
+            return v, f"repo:{repo}"
+
+    v = normalize_tier(proc_env.get(_ENV_TIER))
+    if v:
+        return v, "env"
+    return "standard", "default"
+
+
+def derive_heartbeat_interval(silent_window: float,
+                              requested: Any = None) -> float:
+    """从静默窗口派生心跳周期（下限 10s / 上限 120s，且 ≤ silent_window/10）。"""
+    try:
+        win = float(silent_window)
+    except (TypeError, ValueError):
+        win = DEFAULT_SILENT_WINDOW_SECONDS
+    if win <= 0:
+        win = DEFAULT_SILENT_WINDOW_SECONDS
+    want = _positive_float(requested)
+    interval = want if want is not None else DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+    interval = max(MIN_HEARTBEAT_INTERVAL_SECONDS,
+                   min(MAX_HEARTBEAT_INTERVAL_SECONDS, interval))
+    tenth = win / 10.0
+    if tenth <= 0:
+        return interval
+    # 窗口很小时（多为测试缩放的窗口）允许低于下限，保证心跳比静默判定更密。
+    return min(interval, tenth)
+
+
+def derive_stale_window(heartbeat_interval: float) -> float:
+    """无进展 stale 阈值 = 3× 心跳周期（默认 90s）。"""
+    hb = _positive_float(heartbeat_interval) or DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+    return hb * STALE_HEARTBEAT_MULTIPLIER
+
+
+def tier_timeouts(tier: str,
+                  base_silent: float = DEFAULT_SILENT_WINDOW_SECONDS,
+                  base_task: float = DEFAULT_TASK_TIMEOUT_SECONDS) -> Tuple[float, float, float]:
+    """档位 → (silent_window, task_timeout, multiplier)。未知档位按 standard。"""
+    m = TIER_MULTIPLIERS.get(normalize_tier(tier) or "standard", 1.0)
+    return float(base_silent) * m, float(base_task) * m, m
+
+
+def resolve_policy(task: Optional[Dict[str, Any]] = None,
+                   env: Optional[Dict[str, str]] = None,
+                   cfg: Optional[Dict[str, Any]] = None,
+                   base_task_timeout: Optional[float] = None) -> Dict[str, Any]:
+    """解析单任务超时/心跳策略（worker 与 scheduler 同源）。
+
+    显式 env（任务级 / 进程级）优先且**不再乘档位**；未显式配置时按档位放大基准值。
+    ``base_task_timeout`` 用于承接既有 ``task_timeout.resolve_task_timeout`` 的解析结果
+    （per-skill/per-repo/agent 默认已含具体值，不再二次放大）。
+    """
+    tenv = _task_env(task)
+    proc_env = os.environ if env is None else env
+    tier, tier_src = resolve_tier(task, cfg, env)
+
+    # 静默窗口：任务 env > 进程 env > 基准 × 档位
+    silent = _positive_float(tenv.get(_ENV_SILENT_WINDOW))
+    silent_src = "task-env"
+    if silent is None:
+        silent = _positive_float(proc_env.get(_ENV_SILENT_WINDOW))
+        silent_src = "env"
+    if silent is None:
+        silent = DEFAULT_SILENT_WINDOW_SECONDS * TIER_MULTIPLIERS[tier]
+        silent_src = f"tier:{tier}"
+
+    # 任务超时：任务 env > 既有解析结果 > 进程 env > 基准 × 档位
+    task_timeout = _positive_float(tenv.get(_ENV_TASK_TIMEOUT))
+    tt_src = "task-env"
+    if task_timeout is None and base_task_timeout is not None:
+        task_timeout = _positive_float(base_task_timeout)
+        tt_src = "resolved"
+    if task_timeout is None:
+        task_timeout = _positive_float(proc_env.get(_ENV_TASK_TIMEOUT))
+        tt_src = "env"
+    if task_timeout is None:
+        task_timeout = DEFAULT_TASK_TIMEOUT_SECONDS * TIER_MULTIPLIERS[tier]
+        tt_src = f"tier:{tier}"
+
+    hb_req = tenv.get(_ENV_HEARTBEAT_INTERVAL) or proc_env.get(_ENV_HEARTBEAT_INTERVAL)
+    heartbeat = derive_heartbeat_interval(silent, hb_req)
+
+    stale = _positive_float(tenv.get(_ENV_STALE_WINDOW))
+    stale_src = "task-env"
+    if stale is None:
+        stale = _positive_float(proc_env.get(_ENV_STALE_WINDOW))
+        stale_src = "env"
+    if stale is None:
+        stale = derive_stale_window(heartbeat)
+        stale_src = "derived"
+
+    return {
+        "tier": tier,
+        "tier_source": tier_src,
+        "silent_window": float(silent),
+        "silent_window_source": silent_src,
+        "task_timeout": float(task_timeout),
+        "task_timeout_source": tt_src,
+        "heartbeat_interval": float(heartbeat),
+        "stale_window": float(stale),
+        "stale_window_source": stale_src,
+    }
+
+
+def heartbeat_enforce_after(env: Optional[Dict[str, str]] = None) -> bool:
+    """旧 worker 兼容开关：缺心跳字段是否即判无进展（默认关闭）。"""
+    src = os.environ if env is None else env
+    raw = str(src.get(HEARTBEAT_ENFORCE_AFTER_ENV, "")).strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def silence_verdict(*, silent_elapsed: float, silent_window: float,
+                    last_heartbeat_age: Optional[float] = None,
+                    heartbeat_interval: Optional[float] = None,
+                    process_alive: bool = False) -> Dict[str, Any]:
+    """双轨静默判定（纯函数）：进程存活 / 新心跳 / stdout 任一活跃即不终止。
+
+    进程存活或心跳新鲜都视为活跃——只有「三者皆无」且静默超窗才应终止。
+    用于 executor 判活 seam 与单测。
+    """
+    try:
+        win = float(silent_window)
+    except (TypeError, ValueError):
+        win = DEFAULT_SILENT_WINDOW_SECONDS
+    try:
+        elapsed = float(silent_elapsed)
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    hb = _positive_float(heartbeat_interval) or DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+    hb_age = last_heartbeat_age
+    heartbeat_active = hb_age is not None and float(hb_age) <= hb * 1.5
+    stdout_active = elapsed <= win
+    active = bool(stdout_active or process_alive or heartbeat_active)
+    reason = ""
+    if not active:
+        if hb_age is None:
+            reason = "no_output_no_heartbeat"
+        else:
+            reason = "no_output_stale_heartbeat"
+    return {
+        "active": active,
+        "terminate": not active,
+        "reason": reason,
+        "silent_elapsed": elapsed,
+        "heartbeat_age": hb_age,
+        "process_alive": bool(process_alive),
+    }
+
+
+_TODO_RE = re.compile(r"(?i)(?:^|\s)(?:- \[[ x]\]|TODO[: ]|FIXME[: ])")
+
+
+def build_progress_snapshot(cwd: Optional[str], last_text: str = "",
+                            step_count: int = 0, tool_count: int = 0,
+                            max_text: int = 1200) -> Dict[str, Any]:
+    """构建可续跑工作快照：worktree diff stat + todo 摘要 + 最后完成步骤。
+
+    全部 best-effort：git 不存在/非仓库/超时 → diff 字段留空，不影响主链路。
+    """
+    snap: Dict[str, Any] = {
+        "worktree_diff_stat": "",
+        "todo": [],
+        "last_step": "",
+        "step_count": int(step_count or 0),
+        "tool_count": int(tool_count or 0),
+        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    if cwd:
+        try:
+            import subprocess
+            proc = subprocess.run(
+                ["git", "-C", str(cwd), "diff", "--stat"],
+                capture_output=True, text=True, timeout=5)
+            out = (proc.stdout or "").strip()
+            if out:
+                snap["worktree_diff_stat"] = out[-2000:]
+        except Exception:
+            pass
+    text = str(last_text or "")
+    if text:
+        lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+        snap["last_step"] = "\n".join(lines[-5:])[-max_text:]
+        snap["todo"] = [ln for ln in lines if _TODO_RE.search(ln)][-20:]
+    return snap
+
+
+def render_progress_snapshot_text(snap: Optional[Dict[str, Any]]) -> str:
+    """快照 → 便于落到 result 的可读文本块（空快照返回空串）。"""
+    if not isinstance(snap, dict) or not any(
+            snap.get(k) for k in ("worktree_diff_stat", "todo", "last_step")):
+        return ""
+    parts = ["[progress_snapshot]"]
+    if snap.get("worktree_diff_stat"):
+        parts.append("worktree_diff_stat:\n" + str(snap["worktree_diff_stat"]))
+    if snap.get("todo"):
+        parts.append("todo:\n" + "\n".join(str(x) for x in snap["todo"]))
+    if snap.get("last_step"):
+        parts.append("last_step:\n" + str(snap["last_step"]))
+    parts.append(f"step_count={snap.get('step_count', 0)} "
+                 f"tool_count={snap.get('tool_count', 0)}")
+    return "\n".join(parts)

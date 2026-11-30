@@ -3838,7 +3838,9 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     返回本轮成功重派次数。
     """
     from src.domains.runtime.engine import task_timeout as tt
-    from src.domains.runtime.engine.task_activity import repeated_tool_steps
+    from src.domains.runtime.engine.task_activity import (
+        repeated_tool_steps, last_heartbeat_epoch,
+    )
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, _append_task_error, parse_task_errors,
     )
@@ -3907,20 +3909,41 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                         _exec_mode = runtime_execution_kind(_rt_id)
                     except Exception as _ee:
                         log.debug(f"no_progress: execution kind resolve failed for {tid}: {_ee}")
+                # Issue #5165：结构化心跳（worker 无 stdout 时周期上报）是新增活跃信号。
+                # 最近心跳在 stale 窗口内即视为进程存活，不因无日志回炉；无心跳字段
+                # （旧 worker）返回 None → 回退 stdout 口径（兼容窗口期不误杀）。
+                _task_hb_epoch = last_heartbeat_epoch(_cursor, tid)
                 # 复审：stall_verdict 已读取 last_activity_epoch，活跃度判据直接复用
                 # 同一次扫描结果，避免每任务重复扫两遍 task_messages。
                 _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
                                              exec_mode=_exec_mode)
                 _progress_age = _stall.get("progress_age")
+                # 新 worker（有心跳字段）用 timeout_policy 的 stale 阈值（默认 3× 心跳
+                # = 90s）；旧 worker 仍用既有 no_progress 阈值，避免升级期口径突变。
+                _eff_threshold = float(threshold)
+                _heartbeat_alive = False
+                if _task_hb_epoch is not None:
+                    try:
+                        from src.domains.runtime.engine import timeout_policy as _tpol
+                        _hb_int = _tpol.resolve_policy(task=task, cfg=cfg).get(
+                            "heartbeat_interval")
+                        _eff_threshold = min(float(threshold),
+                                             float(_tpol.derive_stale_window(_hb_int)))
+                    except Exception:
+                        _eff_threshold = float(threshold)
+                    _heartbeat_alive = (now - float(_task_hb_epoch)) <= _eff_threshold
                 # 与 has_recent_activity 同口径：窗口内（age <= threshold）仍有进展。
                 no_activity = (_progress_age is None
-                               or float(_progress_age) > float(threshold))
+                               or float(_progress_age) > _eff_threshold)
                 if not no_activity and repeat_steps > 0:
                     repeated = repeated_tool_steps(
                         _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
         except Exception:
             continue
-        if not no_activity and repeated is None and not _stall.get("stalled"):
+        # Issue #5165 双轨判活：仅「无 stdout 进展」且「无新心跳」才判无进展回炉。
+        # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，
+        # 退化为旧 stdout 口径；有新鲜心跳则跳过。
+        if repeated is None and not (no_activity and not _heartbeat_alive):
             continue
         errs = parse_task_errors(errors)
         if not enabled:

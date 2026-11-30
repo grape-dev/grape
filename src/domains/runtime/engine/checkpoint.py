@@ -72,6 +72,22 @@ class TaskCheckpoint:
         self._events: Deque[Dict[str, Any]] = deque(maxlen=max(1, int(tail)))
         self._event_count = 0
         self._last_flush = 0.0
+        # Issue #5165：可续跑工作快照（worktree diff / todo / 最后步骤）提供者。
+        # 由调用方注入（知道 cwd 与任务上下文），flush 时尽力采集并入快照。
+        self._snapshot_provider = None
+
+    def set_snapshot_provider(self, provider) -> None:
+        """注入工作快照采集函数（无参 → dict）；best-effort，异常忽略。"""
+        self._snapshot_provider = provider if callable(provider) else None
+
+    def _collect_snapshot(self) -> Optional[Dict[str, Any]]:
+        if not self._snapshot_provider:
+            return None
+        try:
+            snap = self._snapshot_provider()
+            return snap if isinstance(snap, dict) else None
+        except Exception:
+            return None
 
     # ---- 写侧 ----
 
@@ -93,6 +109,9 @@ class TaskCheckpoint:
                 "event_count": self._event_count,
                 "events": list(self._events),
             }
+            _snap = self._collect_snapshot()
+            if _snap:
+                payload["progress_snapshot"] = _snap
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
