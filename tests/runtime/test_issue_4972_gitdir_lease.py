@@ -174,3 +174,167 @@ class TestPushLeaseBaseline:
         assert hint == ("Retry with an explicit lease baseline: "
                         "git push --force-with-lease=refs/heads/feat/issue-4972:abc123 "
                         "origin HEAD")
+
+class TestReadOnlySessionPrompt:
+    def test_readonly_prompt_uses_degradation_path(self, tmp_path, monkeypatch):
+        from src.domains.runtime.engine import worktree_guard
+
+        wt = str(tmp_path / "wt")
+        os.makedirs(wt)
+        monkeypatch.setattr(repogit, "repo_binding_status",
+                            lambda repo_key, workdir: {"ok": True})
+        hint = worktree_guard.readonly_gitdir_degradation_hint(
+            os.path.join(wt, ".git"), "worktree is read-only", "feat/issue-4972")
+        monkeypatch.setattr(
+            repogit, "ensure_worktree_git_writable",
+            lambda repo_key, workdir, token="": {
+                "writable": False, "mode": "readonly",
+                "gitdir": os.path.join(wt, ".git"), "common_dir": "",
+                "reason": "worktree is read-only", "hint": hint})
+
+        task = {"repo_key": "gitcode:owner/repo", "agent_type": "coding",
+                "issue_id": "4972", "worktree_dir": wt}
+        env = {}
+        prompt, status = repogit.inject_git_write_context(
+            task, env, "base prompt", token="repo-token")
+
+        assert status["mode"] == "readonly"
+        assert env["GRAPE_GIT_READONLY"] == "true"
+        # 只读分支必须给出可执行降级路径（迁移 → 受控目录克隆 → 显式 lease）
+        assert "controlled writable directory" in prompt
+        assert "--force-with-lease=refs/heads/feat/issue-4972" in prompt
+        # 不得再出现与新降级路径冲突的旧措辞
+        assert "do NOT retry git writes" not in prompt
+        assert "re-clone the repository into another directory" not in prompt
+        assert "Deliver a read-only conclusion" not in prompt
+
+    def test_missing_mode_still_fail_closed(self, tmp_path, monkeypatch):
+        wt = str(tmp_path / "wt")
+        os.makedirs(wt)
+        monkeypatch.setattr(repogit, "repo_binding_status",
+                            lambda repo_key, workdir: {"ok": True})
+        monkeypatch.setattr(
+            repogit, "ensure_worktree_git_writable",
+            lambda repo_key, workdir, token="": {
+                "writable": False, "mode": "missing", "gitdir": "",
+                "reason": "git dir not found", "hint": ""})
+
+        task = {"repo_key": "gitcode:owner/repo", "agent_type": "coding",
+                "issue_id": "4972", "worktree_dir": wt}
+        env = {}
+        prompt, status = repogit.inject_git_write_context(task, env, "base prompt")
+
+        assert status["mode"] == "missing"
+        assert env.get("GRAPE_GIT_WORKSPACE_MISSING") == "true"
+        assert "GRAPE_GIT_READONLY" not in env
+        assert "MISSING" in prompt
+        assert "Do NOT deliver a read-only conclusion" in prompt
+
+
+class TestSessionTokenChannel:
+    def test_inject_forwards_token_to_ensure_and_lease(self, tmp_path, monkeypatch):
+        wt = _init_repo(tmp_path / "wt")
+        monkeypatch.setattr(repogit, "repo_binding_status",
+                            lambda repo_key, workdir: {"ok": True})
+        seen = {}
+
+        def _fake_ensure(repo_key, workdir, token=""):
+            seen["ensure"] = token
+            return {"writable": True, "mode": "native",
+                    "gitdir": os.path.join(wt, ".git"), "common_dir": "",
+                    "reason": "", "hint": ""}
+
+        def _fake_reconcile(repo_key, branch, workdir, token=""):
+            seen["lease"] = token
+            seen["branch"] = branch
+            return {"applicable": True, "aligned": True, "reason": "already_aligned"}
+
+        monkeypatch.setattr(repogit, "ensure_worktree_git_writable", _fake_ensure)
+        monkeypatch.setattr(branch_guard, "reconcile_remote_tracking_ref",
+                            _fake_reconcile)
+
+        task = {"repo_key": "gitcode:owner/repo", "agent_type": "coding",
+                "issue_id": "4972", "worktree_dir": wt}
+        env = {}
+        repogit.inject_git_write_context(task, env, "base prompt", token="repo-token")
+
+        assert seen["ensure"] == "repo-token"
+        assert seen["lease"] == "repo-token"
+        assert seen["branch"] == "main"
+
+    def test_placeholder_lease_hint_has_sha_lookup_command(self):
+        hint = branch_guard.explicit_lease_hint("feat/issue-4972")
+        assert "--force-with-lease=refs/heads/feat/issue-4972:<remote-sha>" in hint
+        assert "grape git ls-remote origin refs/heads/feat/issue-4972" in hint
+
+
+class TestRelocateFailureRecovery:
+    def _fail_clone(self, monkeypatch, real_run_git, fail_reset=False):
+        class _Result:
+            returncode = 1
+            stderr = "clone boom"
+            stdout = ""
+
+        def _fake(args, *a, **kw):
+            if args and args[0] == "clone":
+                return _Result()
+            if fail_reset and len(args) > 4 and args[2:4] == ["reset", "--mixed"]:
+                return _Result()
+            return real_run_git(args, *a, **kw)
+
+        monkeypatch.setattr(repogit, "_run_git", _fake)
+
+    def test_restore_failure_marks_missing_not_readonly(self, tmp_path, monkeypatch):
+        src, wt = _make_standalone_worktree(tmp_path)
+        monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: src)
+        _mock_probe_readonly(monkeypatch, os.path.join(wt, ".git"))
+        real_run_git = repogit._run_git
+        self._fail_clone(monkeypatch, real_run_git)
+        real_rename = os.rename
+        dot = os.path.abspath(os.path.join(wt, ".git"))
+        backup_prefix = os.path.join(wt, repogit._SESSION_GITDIR_NAME + "-original-")
+
+        def _fake_rename(src_path, dst_path):
+            if (str(src_path).startswith(backup_prefix)
+                    and os.path.abspath(str(dst_path)) == dot):
+                raise OSError(errno.EACCES, "Permission denied")
+            return real_rename(src_path, dst_path)
+
+        monkeypatch.setattr(os, "rename", _fake_rename)
+
+        status = repogit.ensure_worktree_git_writable("gitcode:owner/repo", wt)
+
+        assert status["writable"] is False
+        assert status["mode"] == "missing", status
+        assert "could not be restored" in status["hint"]
+        assert not os.path.isdir(os.path.join(wt, repogit._SESSION_GITDIR_NAME))
+
+    def test_reset_failure_restores_dot_and_cleans_session(self, tmp_path, monkeypatch):
+        src, wt = _make_standalone_worktree(tmp_path)
+        monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: src)
+        _mock_probe_readonly(monkeypatch, os.path.join(wt, ".git"))
+        real_run_git = repogit._run_git
+        self._fail_clone(monkeypatch, real_run_git, fail_reset=True)
+        # clone 不能被拦，只让 reset 失败：单独覆盖 clone 分支
+        def _fake(args, *a, **kw):
+            if args and args[0] == "clone":
+                return real_run_git(args, *a, **kw)
+            if len(args) > 4 and args[2:4] == ["reset", "--mixed"]:
+                class _R:
+                    returncode = 1
+                    stderr = "reset boom"
+                    stdout = ""
+                return _R()
+            return real_run_git(args, *a, **kw)
+
+        monkeypatch.setattr(repogit, "_run_git", _fake)
+
+        status = repogit.ensure_worktree_git_writable("gitcode:owner/repo", wt)
+
+        assert status["writable"] is False
+        assert status["mode"] == "readonly", status
+        assert "rebuild index failed" in status["reason"]
+        # .git 目录回滚成功，无残留会话 gitdir（alternates 不会悬空）
+        assert os.path.isdir(os.path.join(wt, ".git"))
+        assert not os.path.isdir(os.path.join(wt, repogit._SESSION_GITDIR_NAME))
+        assert os.path.isfile(os.path.join(wt, "a.txt"))

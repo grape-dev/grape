@@ -720,7 +720,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         _task_view = {"repo_key": repo_key, "agent_type": agent_type,
                       "issue_id": issue_id, "worktree_dir": _wt or "",
                       "task_id": task_id or "", "pr_number": _pr_num or ""}
-        prompt, _git_write = inject_git_write_context(_task_view, env_extra, prompt)
+        prompt, _git_write = inject_git_write_context(
+            _task_view, env_extra, prompt, token=repo_gitcode_token)
         if _git_write and not _git_write.get("writable"):
             _gw_level, _gw_msg = describe_git_write_mode(_git_write)
             if _gw_level == "error":

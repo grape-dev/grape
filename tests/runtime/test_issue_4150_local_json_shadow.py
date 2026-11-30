@@ -178,7 +178,8 @@ def _fake_modules(tmp_path, captured, *, linked_repos, task_errors, done_event):
     repogit.issue_num_from.return_value = ""
     repogit._read_scene_work_branch.return_value = ""
     repogit.ensure_linked_repo_worktrees.return_value = []
-    repogit.inject_git_write_context.side_effect = lambda task, env, prompt: (prompt, {})
+    repogit.inject_git_write_context.side_effect = (
+        lambda task, env, prompt, token="": (prompt, {}))
 
     worktree_guard = mock.MagicMock(name="worktree_guard")
     worktree_guard.inject_reset_context.side_effect = lambda task, env, prompt: (prompt, False)

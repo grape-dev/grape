@@ -1045,9 +1045,15 @@ def explicit_lease_hint(head_branch: str, remote_sha: str = "") -> str:
     ``refs/heads/<branch>:<sha>`` 即把 lease 基线锁定为真实远端 head。
     """
     branch = (head_branch or "HEAD").strip() or "HEAD"
-    sha = (remote_sha or "").strip() or "<remote-sha>"
+    sha = (remote_sha or "").strip()
+    if sha:
+        return (f"Retry with an explicit lease baseline: "
+                f"git push --force-with-lease=refs/heads/{branch}:{sha} origin HEAD")
+    # Issue #4972 复审：拿不到真实远端 sha 时不能只留 `<remote-sha>` 占位符，
+    # 必须同时给出可执行的取 sha 命令，否则注入的提示无法直接照做。
     return (f"Retry with an explicit lease baseline: "
-            f"git push --force-with-lease=refs/heads/{branch}:{sha} origin HEAD")
+            f"git push --force-with-lease=refs/heads/{branch}:<remote-sha> origin HEAD "
+            f"(resolve <remote-sha> with: grape git ls-remote origin refs/heads/{branch})")
 
 
 def reconcile_remote_tracking_ref(repo_key: str, head_branch: str, wt_dir: str,

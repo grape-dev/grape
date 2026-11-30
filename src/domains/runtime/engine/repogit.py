@@ -2271,18 +2271,45 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
             # alternates 必须指向改名后仍存在的对象库，否则 clone 后指针即失效
             source_common = backup
 
-    def _restore_dot() -> None:
+    restore_error = {"msg": ""}
+
+    def _restore_dot() -> bool:
+        """回滚 `.git` 指针/目录；返回是否真正恢复。
+
+        Issue #4972 复审（O1）：二次失败不能只 warning——工作区若已无 `.git`，上游
+        必须按 AGENTS §3 标 `missing` fail-closed，而不是继续报 `readonly`。
+        """
         try:
             if dot_is_dir:
+                if backup and not os.path.isdir(backup):
+                    raise OSError("backup .git directory is missing")
                 if os.path.isfile(dot):
                     os.remove(dot)
-                if backup and os.path.isdir(backup):
+                if backup:
                     os.rename(backup, dot)
             elif original_pointer:
                 with open(dot, "w", encoding="utf-8") as f:
                     f.write(original_pointer)
+            return True
         except OSError as e:
-            log.warning(f"repogit relocate: failed to restore .git at {dot}: {e}")
+            restore_error["msg"] = str(e)
+            log.error(f"repogit relocate: failed to restore .git at {dot}: {e}")
+            return False
+
+    def _fail(message: str) -> dict:
+        """失败收口：回滚 `.git` 并清掉残留会话 gitdir（避免悬空 alternates）。"""
+        restored = _restore_dot()
+        try:
+            if os.path.isdir(session):
+                shutil.rmtree(session, ignore_errors=True)
+        except Exception as e:  # noqa: BLE001 - 清理失败不掩盖原始错误
+            log.warning(f"repogit relocate: failed to clean session git dir "
+                        f"{session}: {e}")
+        if not restored:
+            return {"ok": False, "workspace_git_lost": True,
+                    "error": f"{message}; failed to restore .git: "
+                             f"{restore_error['msg']}"}
+        return {"ok": False, "error": message}
 
     try:
         if os.path.isdir(session):
@@ -2291,13 +2318,11 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
         r = _run_git(["clone", "--shared", "--bare", source_common, session],
                      timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if r is None or r.returncode != 0:
-            _restore_dot()
-            return {"ok": False, "error": "clone --shared failed: "
-                    + (((r.stderr if r is not None else "git exec failed") or "")[:200])}
+            return _fail("clone --shared failed: "
+                         + (((r.stderr if r is not None else "git exec failed") or "")[:200]))
         err = _prepare_session_gitdir(repo_key, session, wt_dir, token=token)
         if err:
-            _restore_dot()
-            return {"ok": False, "error": err}
+            return _fail(err)
         # 新 session gitdir 的 HEAD 必须精确等于原 worktree HEAD：ref 分支时同步
         # refs/heads/<branch> 并让 HEAD 指向它；detached 时把 HEAD 直接固定到原 commit。
         # 否则 clone --shared 复制来的默认分支会让后续 reset --mixed 落到错误基线。
@@ -2313,8 +2338,7 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
                           token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if (pinned is None or pinned.returncode != 0
                 or (pinned.stdout or "").strip() != head_sha):
-            _restore_dot()
-            return {"ok": False, "error": "session HEAD mismatch after relocate"}
+            return _fail("session HEAD mismatch after relocate")
         try:
             with open(os.path.join(session, "grape-origin-gitdir"), "w", encoding="utf-8") as f:
                 f.write(gitdir + "\n")
@@ -2332,24 +2356,20 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
         rr = _run_git(["-C", wt_dir, "reset", "--mixed", "-q", "HEAD"],
                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if rr is None or rr.returncode != 0:
-            _restore_dot()
-            return {"ok": False, "error": "rebuild index failed: "
-                    + (((rr.stderr if rr is not None else "git exec failed") or "")[:200])}
+            return _fail("rebuild index failed: "
+                         + (((rr.stderr if rr is not None else "git exec failed") or "")[:200]))
         moved_head = _run_git(["-C", wt_dir, "rev-parse", "HEAD"],
                               token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if (moved_head is None or moved_head.returncode != 0
                 or (moved_head.stdout or "").strip() != head_sha):
-            _restore_dot()
             got = (moved_head.stdout or "").strip() if moved_head is not None else "-"
-            return {"ok": False,
-                    "error": f"HEAD mismatch after relocate (expected {head_sha}, got {got})"}
+            return _fail(
+                f"HEAD mismatch after relocate (expected {head_sha}, got {got})")
     except Exception as e:
-        _restore_dot()
-        return {"ok": False, "error": f"relocate failed: {e}"}
+        return _fail(f"relocate failed: {e}")
     ok2, why2 = probe_git_write(session)
     if not ok2:
-        _restore_dot()
-        return {"ok": False, "error": f"session git dir not writable: {why2}"}
+        return _fail(f"session git dir not writable: {why2}")
     if backup:
         log.info(f"repogit relocate: original .git directory kept at {backup} "
                  f"(not deleted; worktree switched to session gitdir {session})")
@@ -2391,6 +2411,21 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "") ->
                    reason=why)
         log.warning(f"repogit: worktree git metadata was read-only ({why}); "
                     f"relocated to session git dir: {moved.get('gitdir', '')}")
+        return out
+    if moved.get("workspace_git_lost"):
+        # Issue #4972 复审（O1）：迁移失败且回滚 `.git` 也失败 → 工作区已无 gitdir，
+        # 必须按 AGENTS §3 fail-closed 标 missing，不能继续报 readonly（会以只读会话
+        # 收尾、任务 completed 却缺交付物）。
+        out["mode"] = "missing"
+        out["gitdir"] = resolve_gitdir(wt_dir) or ""
+        out["reason"] = (moved.get("error")
+                         or "git dir lost during read-only gitdir relocation")
+        out["hint"] = ("Relocating the read-only git metadata failed AND the original .git "
+                       "could not be restored; the worktree has no usable git dir. Treat this "
+                       "as a missing workspace (GRAPE_GIT_WORKSPACE_MISSING), not a read-only "
+                       "session; provision a preset worktree with a valid .git or rebuild it.")
+        log.error(f"repogit: worktree git dir lost after failed relocation: "
+                  f"{wt_dir}: {out['reason']}")
         return out
     out["reason"] = moved.get("error") or why
     _branch = ""
@@ -2858,7 +2893,8 @@ def _recover_worktree_already_exists(repo_key: str, issue_dir: str, base: str,
         return False
 
 
-def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
+def inject_git_write_context(task: dict, env: dict, prompt: str,
+                             token: str = "") -> tuple:
     """Issue #2245（M2）：会话启动自检 git 写权限，注入只读标记与降级提示。
 
     - env 注入 `GRAPE_GIT_WRITABLE`（true/false）与 `GRAPE_GIT_DIR`；只读时追加
@@ -2946,7 +2982,10 @@ def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
             return prompt + block, binding
         for _k in _REPO_MISMATCH_ENVS:
             env.pop(_k, None)
-        status = ensure_worktree_git_writable(rk, wt)
+        # Issue #4972 复审：租约对齐需要仓库凭据（私有仓匿名 ls-remote 不可达）。
+        # token 由 direct_expand/worker 两个会话启动入口显式传入，复用既有
+        # `_run_git(token=...)` 的传输凭据注入通道（GIT_CONFIG http.extraHeader）。
+        status = ensure_worktree_git_writable(rk, wt, token=token)
         env["GRAPE_GIT_WRITABLE"] = "true" if status.get("writable") else "false"
         env["GRAPE_GIT_DIR"] = status.get("gitdir") or ""
         if status.get("writable"):
@@ -2957,13 +2996,14 @@ def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
             # `stale info`；无法对齐时把显式 lease 用法写进会话上下文（不阻断）。
             try:
                 _br = _run_git(["-C", wt, "rev-parse", "--abbrev-ref", "HEAD"],
-                               token="", timeout=_GIT_WRITE_PROBE_TIMEOUT)
+                               token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
                 _branch = ((_br.stdout or "").strip()
                            if _br is not None and _br.returncode == 0 else "")
                 if _branch and _branch != "HEAD":
                     from src.domains.runtime.engine.branch_guard import (
                         reconcile_remote_tracking_ref)
-                    _lease = reconcile_remote_tracking_ref(rk, _branch, wt)
+                    _lease = reconcile_remote_tracking_ref(
+                        rk, _branch, wt, token=token)
                     status["lease"] = _lease
                     if _lease.get("applicable") and not _lease.get("aligned"):
                         prompt = prompt + (
@@ -2993,15 +3033,30 @@ def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
             return prompt + block, status
         env["GRAPE_GIT_READONLY"] = "true"
         env["GRAPE_GIT_READONLY_REASON"] = status.get("reason") or ""
+        # Issue #4972 复审：只读分支必须复用统一降级路径文案（迁移 → 受控目录克隆 →
+        # 显式 lease），不能再说「禁止 clone 到其它目录 / 只交付只读结论」——那与
+        # docs/issue-4972/degradation-path.md 的受控目录克隆路径直接冲突。
+        # 只读语义仍只覆盖「gitdir 存在但不可写」，mode=missing 在本分支之前已 fail-closed。
+        _degrade_hint = (status.get("hint") or "").strip()
+        if not _degrade_hint:
+            try:
+                from src.domains.runtime.engine.worktree_guard import (
+                    readonly_gitdir_degradation_hint)
+                _degrade_hint = readonly_gitdir_degradation_hint(
+                    status.get("gitdir") or "", status.get("reason") or "")
+            except Exception:
+                _degrade_hint = (
+                    "Degradation path: migrate to a session-writable git dir via "
+                    "ensure_worktree_git_writable, or clone into a controlled writable "
+                    "directory, rebase onto the real remote baseline, then push to the PR "
+                    "head with an explicit lease baseline (Issue #4972).")
         block = (
-            "\n\n[grape runtime] NOTE: READ-ONLY git session. "
-            f"Git metadata directory {status.get('gitdir') or '?'} is not writable "
-            f"(reason: {status.get('reason') or 'unknown'}). "
-            "grape git config/fetch/commit/push are unavailable: do NOT retry git writes or "
-            "re-clone the repository into another directory. "
-            "Deliver a read-only conclusion (analysis only) and report this degradation; "
-            "write-type work needs the session git directory remounted read-write "
-            "(Issue #2245 M1) or a writable workspace. "
+            "\n\n[grape runtime] NOTE: READ-ONLY git session: the gitdir exists but is not "
+            "writable (a missing gitdir is reported separately as a workspace error, not as "
+            "read-only). "
+            f"{_degrade_hint} "
+            "grape git config/fetch/commit/push stay unavailable until a writable git "
+            "directory is available; write-type work must follow the degradation path above. "
             "Machine-readable context: GRAPE_GIT_WRITABLE=false, GRAPE_GIT_READONLY=true.\n"
         )
         return prompt + block, status
