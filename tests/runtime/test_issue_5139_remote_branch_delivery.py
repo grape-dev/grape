@@ -311,3 +311,73 @@ class TestDeliveryStateConsistency:
                            "branch_delivered_hint": "feat/issue-5139 missing"})
         assert repogit.BRANCH_DELIVERED_ENV not in out
         assert out["GRAPE_DELIVERY_SHA"] == "a" * 40
+
+
+class TestReusedInspectorBaselineCheckout:
+    """Issue #5139 R1：远端交付分支确认缺失时，复用工位必须强制检出基线。
+
+    复用工位可能仍 detached 在上一轮的旧交付 sha 上；若只在 ``not reuse`` 时
+    ``worktree add --detach origin/<base>``，HEAD 会停在旧交付提交，而 marker 却
+    宣称「已改检出基线 main」——marker 与 HEAD 矛盾。
+    """
+
+    def test_reused_worktree_forces_baseline_checkout_when_branch_missing(
+            self, monkeypatch, git_src):
+        _git(["checkout", "-b", "feat/issue-5139"], str(git_src))
+        (git_src / "a.txt").write_text("delivered", encoding="utf-8")
+        _git(["commit", "-am", "delivery"], str(git_src))
+        delivery_sha = _git(["rev-parse", "HEAD"], str(git_src)).stdout.strip()
+        _git(["checkout", "main"], str(git_src))
+        base_sha = _git(["rev-parse", "HEAD"], str(git_src)).stdout.strip()
+
+        monkeypatch.setattr(repogit, "_probe_remote_branch", lambda *a, **k: True)
+        wt1 = repogit.ensure_issue_worktree(
+            "gitcode:owner/repo", "qa", "5139",
+            delivery_branch="feat/issue-5139", delivery_sha=delivery_sha)
+        assert wt1
+        assert _git(["rev-parse", "HEAD"], wt1).stdout.strip() == delivery_sha
+        assert _git(["rev-parse", "--abbrev-ref", "HEAD"], wt1).stdout.strip() == "HEAD"
+
+        # 远端交付分支随后确认缺失：复用工位必须改检出基线，不得停在旧交付 sha
+        monkeypatch.setattr(repogit, "_probe_remote_branch", lambda *a, **k: False)
+        info = {}
+        wt2 = repogit.ensure_issue_worktree(
+            "gitcode:owner/repo", "qa", "5139",
+            delivery_branch="feat/issue-5139", delivery_info=info)
+        assert wt1 == wt2
+        head_sha = _git(["rev-parse", "HEAD"], wt2).stdout.strip()
+        assert head_sha == base_sha, head_sha
+        assert head_sha != delivery_sha
+        marker = _marker(wt2)
+        assert marker["branch_delivered"] is False
+        assert "main" in marker["branch_delivered_hint"]
+
+
+class TestBranchPresentButHeadUnverified:
+    """Issue #5139 R2：marker true 仅表示远端分支存在，head 未核验不得当已交付。"""
+
+    def test_pr_query_failed_marks_aligned_false_and_degraded_unverified(
+            self, monkeypatch, git_src):
+        monkeypatch.setattr(repogit, "_probe_remote_branch", lambda *a, **k: True)
+        monkeypatch.setattr(repogit, "resolve_pr_head_from_api", lambda *a, **k: {
+            "sha": "", "ref": "", "reason": "pr_query_failed: upstream 500"})
+        monkeypatch.setattr(repogit, "resolve_delivery_sha",
+                            lambda *a, **k: ("", "missing"))
+        info = {}
+        wt = repogit.ensure_issue_worktree(
+            "gitcode:owner/repo", "qa", "5139",
+            pr_number="2648", delivery_branch="feat/issue-5139",
+            delivery_info=info)
+        assert wt
+        marker = _marker(wt)
+        # 远端交付分支存在 → branch_delivered=true；但 head 未核验 → aligned=false
+        assert marker["branch_delivered"] is True
+        assert marker["branch_delivered_aligned"] is False
+        assert marker["branch_delivered_head_check"] == "degraded_unverified"
+        assert info.get("head_check") == "degraded_unverified"
+        assert info.get("aligned") is False
+        env = repogit._build_qa_delivery_env(
+            {}, "gitcode:owner/repo", "5139", wt, delivery_info=info)
+        assert env["GRAPE_DELIVERY_SHA"] == ""
+        assert env["GRAPE_DELIVERY_HEAD_CHECK"] == "degraded_unverified"
+        assert repogit.BRANCH_DELIVERED_ENV not in env

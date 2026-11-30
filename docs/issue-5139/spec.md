@@ -27,5 +27,11 @@ qa（inspector）工作区初始化时以远端真实状态为准：远端 `feat
       `GRAPE_DELIVERY_SHA`。
 - [x] 网络不可核实（None）时保持原流程，不误判未交付。
 - [x] qa runbook 明确远端 404 = coding 未交付，并给出 `commits --sha` / `ls-remote` 复核步骤。
-- [x] 新增 tests/runtime 覆盖（含 PR 维度探测与状态自相矛盾场景）；`test_repogit` /
-      `test_issue_3482_workspace_order` / `test_issue_2245_git_writable` 回归通过。
+- [x] 远端缺失时**复用工位**同样强制检出基线（不因复用在旧交付 sha 上停留），marker 宣称的
+      「已改检出基线」与真实 HEAD 一致；PR 维度 `pulls get` 抖动（`pr_query_failed`）走同一机制。
+- [x] marker `branch_delivered=true` 仅表示「远端交付分支存在」，不表示已按被审 head 对齐：
+      元数据另落 `branch_delivered_aligned` / `branch_delivered_head_check`，`degraded_unverified`
+      时消费侧须先重取 `pulls get` 再判定（qa runbook 优先级同口径）。
+- [x] 新增 tests/runtime 覆盖（含 PR 维度探测、状态自相矛盾、复用强制基线检出、
+      head 未核验不标已对齐）；`test_repogit` / `test_issue_3482_workspace_order` /
+      `test_issue_2245_git_writable` 回归通过。

@@ -390,12 +390,19 @@ def _read_workspace_marker(issue_dir: str) -> dict:
 
 def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                             baseline: str = "", task_id: str = "",
-                            branch_delivered=None, branch_delivered_hint: str = "") -> None:
+                            branch_delivered=None, branch_delivered_hint: str = "",
+                            branch_delivered_aligned=None,
+                            branch_delivered_head_check: str = "") -> None:
     """写入/刷新归属标记（issue_number/agent/baseline/task_id/created_at）。
 
     Issue #5139：``branch_delivered`` 非 None 时落 ``branch_delivered`` 元数据；
     为 False 时同时落 ``branch_delivered_hint``（远端目标分支缺失、已改检出基线），
     供 qa 等下游机读交付状态。None（无法核实）不覆盖既有元数据。
+
+    Issue #5139 R2：``branch_delivered=true`` 仅表示「远端交付分支存在」，**不**等于
+    「已按被审 PR head sha 对齐」。``branch_delivered_aligned`` /
+    ``branch_delivered_head_check`` 单独记录对齐核验结论，供消费侧区分
+    「分支存在但 head 未核验（degraded_unverified）」与「已对齐」。
     """
     from datetime import datetime, timezone
     try:
@@ -413,6 +420,14 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                 marker["branch_delivered_hint"] = branch_delivered_hint
             else:
                 marker.pop("branch_delivered_hint", None)
+        if branch_delivered_aligned is not None:
+            marker["branch_delivered_aligned"] = bool(branch_delivered_aligned)
+        else:
+            marker.pop("branch_delivered_aligned", None)
+        if branch_delivered_head_check:
+            marker["branch_delivered_head_check"] = branch_delivered_head_check
+        else:
+            marker.pop("branch_delivered_head_check", None)
         with open(_marker_path(issue_dir), "w", encoding="utf-8") as f:
             json.dump(marker, f, ensure_ascii=False, indent=1)
     except Exception as e:
@@ -5752,6 +5767,35 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                 if not _git_status.get("writable"):
                     log.warning(f"repogit: reuse worktree in read-only git mode {repo_key}: "
                                 f"{_git_status.get('reason', '')}")
+            # Issue #5139 R1：远端交付分支确认缺失时，复用工位可能仍 detached 在上一轮
+            # 的旧交付 sha 上（新建路径已在 worktree add 时 --detach origin/<base>）。
+            # 此处强制检出基线，保证 marker/hint 宣称的「已改检出基线」与真实 HEAD 一致；
+            # PR 维度 `pulls get` 抖动（pr_query_failed）走同一机制。
+            if _baseline_checkout and reuse:
+                _co = _run_git(["-C", issue_dir, "checkout", "--detach",
+                                f"origin/{base_branch}"], token=token)
+                if _co is None or _co.returncode != 0:
+                    _co_err = ((_co.stderr if _co is not None else "git exec failed")
+                               or "").strip()
+                    log.warning(f"issue5139: reused inspector baseline checkout failed "
+                                f"issue={issue_num} agent={agent_type} path={issue_dir}: "
+                                f"{_co_err[:300]}")
+                    if not readonly_errno_reason(issue_dir, base):
+                        _record_worktree_failure(
+                            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
+                            f"ensure_issue_worktree baseline checkout failed: {_co_err}",
+                            issue_num=issue_num, agent_type=agent_type)
+                        return None
+                    # 只读 gitdir 无法改写 HEAD：不谎报「已检出基线」，提示与真实 HEAD 一致。
+                    _branch_delivered_hint = (
+                        f"远端目标分支 {_delivery_branch} 不存在；工作区 gitdir 只读，"
+                        f"未能检出基线分支 {base_branch}，HEAD 保持原样，请勿视为已交付。")
+                    if isinstance(delivery_info, dict):
+                        delivery_info["branch_delivered"] = False
+                        delivery_info["branch_delivered_hint"] = _branch_delivered_hint
+                else:
+                    log.info(f"issue5139: reused inspector checked out baseline "
+                             f"issue={issue_num} agent={agent_type} baseline={base_branch}")
             _write_askpass(issue_dir, repo_key)
             if not reuse and _branch_reused:
                 # Issue #2281：分支 ref 仍在 → 上一轮 commit 随分支保留，标记
@@ -5866,10 +5910,18 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             # 就与 HEAD 矛盾，消费侧无法凭单一信号判定。统一口径：**对齐结果优先**，
             # 对齐成功即视为已交付（清空 false 与提示）；未对齐才保留 false，且提示
             # 描述的「检出基线」与实际 HEAD 一致。
-            if _baseline_checkout and isinstance(_align_res, dict):
+            _branch_delivered_aligned = None
+            _branch_delivered_head_check = ""
+            _aligned_final = False
+            if is_inspector_agent(agent_type) and isinstance(_align_res, dict):
                 _aligned_sha = ((_align_res.get("sha") or "").strip()
                                 or (_align_res.get("new_sha") or "").strip())
-                if _align_res.get("aligned") and _aligned_sha:
+                _aligned_final = bool(_align_res.get("aligned")) and bool(_aligned_sha)
+                _branch_delivered_aligned = _aligned_final
+                _branch_delivered_head_check = (
+                    (_align_res.get("head_check") or "").strip())
+            if _baseline_checkout and isinstance(_align_res, dict):
+                if _aligned_final:
                     _branch_delivered = True
                     _branch_delivered_hint = ""
                     if isinstance(delivery_info, dict):
@@ -5882,6 +5934,11 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                     _branch_delivered = False
                     if isinstance(delivery_info, dict):
                         delivery_info["branch_delivered"] = False
+            # Issue #5139 R2：marker `branch_delivered=true` 仅表示远端交付分支存在，
+            # **不**等于已按被审 PR head 对齐。`degraded_unverified`（pulls get 抖动）
+            # 时分支虽在，但 HEAD 未核验——单独落 `branch_delivered_aligned=false` +
+            # `branch_delivered_head_check=degraded_unverified`，消费侧据此先重取
+            # `pulls get`，不得把 marker true 当已交付绕过 #4842 J7。
             # #2514：归属标记 + git exclude（防 add -A 误提交 / status 误报脏）。
             # 放在 inspector 对齐之后写：marker 的 branch_delivered 与工作区实际
             # HEAD 同一次结论落盘，不再出现「marker 写完又被对齐改写」的矛盾。
@@ -5893,7 +5950,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                 _write_workspace_marker(issue_dir, issue_num, agent_type,
                                         baseline=base_branch, task_id=task_id,
                                         branch_delivered=_branch_delivered,
-                                        branch_delivered_hint=_branch_delivered_hint)
+                                        branch_delivered_hint=_branch_delivered_hint,
+                                        branch_delivered_aligned=_branch_delivered_aligned,
+                                        branch_delivered_head_check=_branch_delivered_head_check)
                 _exclude_marker_in_git(issue_dir, token=token)
             # #2514 闸门三：HEAD 与 resolved 基线显式校验（分叉抛错阻断）
             _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,

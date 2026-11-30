@@ -9,6 +9,7 @@
 | 缺失处理 | 检出基线 / 保留占位+标记 | detached 检出基线 + 标记 | 不造占位分支；detached 避免多 Issue 争用同一基线本地分支 |
 | 状态暴露 | env / 元数据 | 两者都写 | env 供 agent 机读，元数据供跨轮/离线核对 |
 | 状态优先级 | 探测结论 / 对齐结果 | 对齐结果优先 | 分支缺失但已按被审 PR head sha 对齐时，工作区就是真实交付，不再写 false（消除 marker/env 与 HEAD 矛盾） |
+| marker `true` 语义 | 已对齐 / 仅分支存在 | 仅分支存在 | 已对齐另由 `branch_delivered_aligned` / `branch_delivered_head_check` 与 `GRAPE_DELIVERY_SHA` 判定，避免 `degraded_unverified` 被误当已交付 |
 
 ## 改动点
 1. `src/domains/runtime/engine/repogit.py`
@@ -18,13 +19,18 @@
    - `ensure_issue_worktree()`：inspector 建树前探测交付分支；缺失时 `branch=base_branch`，
      `git worktree add --detach origin/<base>`，跳过归档 bundle 恢复；marker 在
      inspector 按 PR head sha 对齐**之后**写，`branch_delivered` 与最终 HEAD 同口径。
-   - `_write_workspace_marker()`：支持 `branch_delivered` / `branch_delivered_hint`。
+   - `_write_workspace_marker()`：支持 `branch_delivered` / `branch_delivered_hint`，并新增
+     `branch_delivered_aligned` / `branch_delivered_head_check` 记录对齐核验结论
+     （`branch_delivered=true` 仅=远端分支存在，不等于已对齐）。
+   - 复用路径：`_baseline_checkout` 且 `reuse` 时强制 `checkout --detach origin/<base>`，
+     再进入对齐，避免复用工位停在旧交付 sha 而 marker 谎报基线。
    - `_build_qa_delivery_env()`：仅 `branch_delivered=false` 且未对齐出交付 sha 时
      追加 env 两键（正常仍四键）。
 2. `.grape/skills/qa/code-quality/qa-cli/references/qa-runbook.md`：Step A0b 判定与复核步骤。
 3. `tests/runtime/test_issue_5139_remote_branch_delivery.py`：探测语义 / 缺失检出 / 复用 /
    env 契约 / coding 不探测 / **PR 维度（pr_number 有值、`.../pr-P/qa`）探测口径** /
-   缺失但按 PR head 对齐时的状态一致性。
+   缺失但按 PR head 对齐时的状态一致性 / **复用强制基线检出（R1）** /
+   **head 未核验（pr_query_failed）不标已对齐（R2）**。
 
 ## 测试
 ```bash
