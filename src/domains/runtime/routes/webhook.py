@@ -2835,10 +2835,17 @@ def _cross_pipeline_handoff(
                 "dispatch_attempts": _dispatch_res.get("attempts", 1),
             }}
         # Issue #2050：成功路径也是 A2A 响应，按契约回显 handoff_result / source_seq。
+        # Issue #5148：补齐与场内派发（_augment_a2a_dispatch_response）同口径的
+        # `event`——本次刚创建的 seq 直接回显 running，调用方无需再立即查询
+        # GET /api/a2a/status；避免读写最终一致窗口内未命中而被误判为
+        # downstream=unknown 并重复交接。
         return {"ok": True, "response": {
             "status": "ok", "seq": seq, "agent": target_node, "scene": target_scene_id,
             "cross_pipeline": True, "handoff_result": HANDOFF_RESULT_OK,
             "source_seq": int(source_seq or 0),
+            "event": _a2a_event_payload(
+                seq, "running", target_node,
+                f"#{issue_number}" if issue_number else ""),
         }}
     except Exception as _de:
         log.warning(f"A2A #329: dispatch failed: {_de}")
