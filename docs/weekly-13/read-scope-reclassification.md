@@ -55,6 +55,13 @@ patch_meta/like/comment-create；scenes create/update/delete/apply/copy/pin、ad
   缺省仍回落 `token.repo_key`（Issue #534 的语义不变）。
 - `scenes_market_detail`：`repos`（哪些仓库在用该模板）对 tk_ 只回自己 `accessible` 的条目——
   跨租户仓库名单不是 agent 排障所需。
+- **所有 dual 场景读端点统一走 `_resolve_scene_repo_key`**：market 列表、market applied、
+  skills-for-agent、experience-check、skill-scope-audit 之前各自调 `_resolve_repo_key` 或回落
+  恒返回 None 的 `app_current_repo()`，改判后会留下跨仓读缺口 + 本仓技能不可见；现已逐一对齐。
+- **无前缀 `repo` 按 token 的 provider 归一**：绑定 `github:o/r` 的会话传 `repo=o/r` 不会被
+  `to_repo_key` 的 gitcode 默认前缀误判成越权（`skill-scope-audit` 的相等比较也换成 `same_repo_key`）。
+- `deps.py` 的 403 构造统一用 `USER_SCOPE_MESSAGE`；runtime 角色标签依赖的导入已补到模块级，
+  避免 tk_ 命中时 `NameError` 退化成 500。
 
 ## 403 文案
 
