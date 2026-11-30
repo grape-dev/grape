@@ -1,0 +1,157 @@
+"""落库：复用 observability 的 BoundedWriter（有界队列 + 后台消费线程 + 批量写入）。
+
+- 幂等：`INSERT OR IGNORE` + `UNIQUE(event_id)`（mysql_compat 自动转 MySQL 的 INSERT IGNORE）
+- 背压：队满丢弃并计数（dropped），绝不阻塞请求线程
+- 维度：repo_key → repo_dim_id、raw_node → node_kind，走换码表 + 进程内缓存
+"""
+import json
+import threading
+from datetime import datetime, timezone, timedelta
+
+from src.domains.insight.observability.bounded_writer import BoundedWriter
+from src.kernel.config import log
+from src.kernel.session_manager import db, db_lock
+
+CST = timezone(timedelta(hours=8))
+
+_INSERT_SQL = (
+    "INSERT OR IGNORE INTO obs_track_event "
+    "(event_id, day, name, type, app_id, app_version, channel, user_id, org_id, "
+    " device_id, session_id, page_id, repo_dim_id, anon, props_json, sample_rate, "
+    " client_ts, ip_hash, source) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+)
+
+#: 队列 5000 事件、每批 200 条（与方案 §6.2 一致）
+writer = BoundedWriter(
+    label="obs-track",
+    insert_sql=_INSERT_SQL,
+    batch_size=200,
+    db_domain="insight",
+    maxsize=5000,
+    thread_name="obs-track-writer",
+)
+
+_repo_cache: dict[str, int] = {}
+_node_cache: dict[tuple[str, str], str] = {}
+_cache_lock = threading.Lock()
+
+#: 场景节点原始标识 → 标准枚举；未命中归 other
+_NODE_KIND_ALIASES = {
+    "vod": "vod", "sync": "vod",
+    "issue": "issue", "plan": "issue",
+    "coding": "coding", "code": "coding",
+    "qa": "qa", "test": "qa", "qa_gate": "qa",
+    "sre": "sre", "deploy": "sre", "release": "sre",
+}
+
+
+def start_writer() -> None:
+    """幂等启动后台线程（insight 进程 lifespan 里调用一次）。"""
+    writer.start()
+
+
+def local_day(ts_ms: int) -> str:
+    """UTC+8 本地日（库里存 UTC，day 冗余成本地日，便于按天聚合）。"""
+    if not ts_ms:
+        return datetime.now(CST).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(ts_ms / 1000, CST).strftime("%Y-%m-%d")
+
+
+def repo_dim_id(repo_key: str) -> int:
+    """repo_key → 内部数字 id；事件表只存数字，仓库名只在这里出现。"""
+    if not repo_key:
+        return 0
+    with _cache_lock:
+        hit = _repo_cache.get(repo_key)
+    if hit is not None:
+        return hit
+    dim = 0
+    try:
+        with db_lock:
+            db.execute("INSERT OR IGNORE INTO obs_track_dim_repo (repo_key) VALUES (?)", (repo_key,))
+            row = db.execute(
+                "SELECT repo_dim_id FROM obs_track_dim_repo WHERE repo_key=?", (repo_key,)
+            ).fetchone()
+        if row:
+            dim = int(row[0])
+    except Exception as e:  # noqa: BLE001 - 换码失败不该阻断埋点落库
+        log.warning(f"obs-track: repo_dim 换码失败: {e}")
+        return 0
+    with _cache_lock:
+        _repo_cache[repo_key] = dim
+    return dim
+
+
+def node_kind(app_id: str, raw_node: str) -> str:
+    """原始节点标识 → 标准枚举（同时保留原值在 events.props 里）。"""
+    if not raw_node:
+        return "other"
+    key = (app_id, raw_node)
+    with _cache_lock:
+        hit = _node_cache.get(key)
+    if hit:
+        return hit
+    kind = _NODE_KIND_ALIASES.get(raw_node.strip().lower(), "other")
+    try:
+        with db_lock:
+            db.execute(
+                "INSERT OR IGNORE INTO obs_track_dim_node (app_id, raw_node, node_kind) "
+                "VALUES (?, ?, ?)",
+                (app_id, raw_node[:64], kind),
+            )
+    except Exception:  # noqa: BLE001
+        pass
+    with _cache_lock:
+        _node_cache[key] = kind
+    return kind
+
+
+def build_row(evt: dict, meta: dict, *, user_id: str = "", org_id: str = "",
+              anon: bool = False, ip_hash: str = "", source: str = "client") -> tuple:
+    """组装一行 obs_track_event（列序必须与 _INSERT_SQL 一致）。"""
+    dim = repo_dim_id(evt.get("repo_ref", ""))
+    return (
+        evt["event_id"],
+        local_day(evt.get("client_ts", 0)),
+        evt["name"],
+        evt["type"],
+        meta.get("app_id", ""),
+        meta.get("app_version", ""),
+        meta.get("channel", ""),
+        user_id,
+        org_id,
+        meta.get("device_id", ""),
+        meta.get("session_id", ""),
+        evt.get("page_id", ""),
+        dim,
+        1 if anon else 0,
+        json.dumps(evt.get("props") or {}, ensure_ascii=False, sort_keys=True),
+        float(evt.get("sample", 1)),
+        int(evt.get("client_ts", 0)),
+        ip_hash,
+        source,
+    )
+
+
+def record_rejects(day: str, pairs: list[tuple[str, str]]) -> None:
+    """把拒收原因聚合成计数（不存原始 payload）。"""
+    if not pairs:
+        return
+    counts: dict[tuple[str, str], int] = {}
+    for reason, name in pairs:
+        counts[(reason, (name or "")[:64])] = counts.get((reason, (name or "")[:64]), 0) + 1
+    try:
+        with db_lock:
+            for (reason, name), cnt in counts.items():
+                db.execute(
+                    "INSERT OR IGNORE INTO obs_track_ingest_reject (day, reason, event_name, cnt) "
+                    "VALUES (?, ?, ?, ?)",
+                    (day, reason[:32], name, cnt),
+                )
+    except Exception as e:  # noqa: BLE001 - 拒收台账失败不能影响主流程
+        log.warning(f"obs-track: 拒收台账写入失败: {e}")
+
+
+def stats() -> dict:
+    return writer.stats()
