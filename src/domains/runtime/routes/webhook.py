@@ -3687,9 +3687,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     _skip_code, agent=target_node or "vod", source_seq=_source_seq,
                     status="error" if _skip_code == "target_scene_not_in_repo" else "ok",
-                    status_code=409 if _skip_code == "target_scene_not_in_repo" else 200,
                     detail=_skip_detail,
-                    status_code=409 if _skip_code in _A2A_CONFLICT_SKIPS else 200,
+                    # Issue #2614 scene gate (409 for not_in_repo) merged with the
+                    # Issue #4811 conflict-skip classification: both conditions
+                    # must yield 409, everything else stays 200.
+                    status_code=409 if (_skip_code == "target_scene_not_in_repo"
+                                        or _skip_code in _A2A_CONFLICT_SKIPS) else 200,
                     original_event=_redirect.get("original_event"),
                     # Issue #4922：跨流水线跳过同样透出结构化错误码/缺失字段/样例，
                     # 调用方可直接修正 target_scene_id / target_node 后重试。
