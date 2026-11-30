@@ -6,7 +6,8 @@ direct 收尾）对失败原因分类，瞬时上游抖动（IAM 瞬断、模型
 
 设计约束（见 docs/weekly-08/model-stream-retry-design.md）：
 - 复用 agent_tasks.attempts 列计数（无 schema 变更），上限默认 3；
-- 指数退避经 threading.Timer，窗口 ≤300s，远小于僵尸判死阈值（30min/6h）；
+- 指数退避经 threading.Timer，单次间隔上限由 GRAPE_TRANSIENT_RETRY_MAX_DELAY
+  配置（默认 300s），远小于僵尸判死阈值（30min/6h）；
 - 写操作证据闸门与假完成硬门槛共用同一证据定义（结构化产出 / tool_uses
   里的 POST comments|pulls / A2A handoff / git push），有证据一律不重试；
 - 只拦截 running 状态任务（终态幂等先于本检查，由调用方保证）。
@@ -39,10 +40,14 @@ TRANSIENT_PATTERNS = [
     # 业务文案里零散的 "error" 被误判。
     r"network\s*(error|failure|exception|unreachable|reset|timeout|timed\s*out|down)",
     r"task_start\s+failed\s+after\s+\d+\s+retr(?:y|ies)",
-    r"upstream\s*(error|failure|unavailable|disconnected|flush\s*error)",
-    r"(request|response|connection|socket|stream|upload|download)"
-    r"[\s\S]{0,20}(failed|failure|aborted|interrupted|terminated)",
-    r"stream\s*(error|aborted|closed|interrupted|terminated|flush\s*error|unexpectedly)",
+    r"upstream\s*(unavailable|disconnected|flush\s*error|timed?\s*out|timeout"
+    r"|connection\s*(reset|refused|closed|failed|dropped))",
+    # 传输层对象（request/response/upload/download）必须带瞬时动作限定词才命中，
+    # 避免「upload failed: quota exceeded」「upstream error: invalid payload」等
+    # 永久/业务失败被误判为可重试（Issue #5068 QA 审查）。
+    r"(request|response|upload|download)[\s\S]{0,20}"
+    r"(aborted|interrupted|terminated|timed?\s*out|timeout|reset|refused|disconnected)",
+    r"\bstream\s*(error|aborted|closed|interrupted|terminated|flush\s*error|unexpectedly)",
     r"(connection|socket|stream|read|network|https?|pool)[\s\S]{0,40}(timeout|timed?\s*out)"
     r"|(timeout|timed?\s*out)[\s\S]{0,40}(connection|socket|stream|read|network|https?|pool)",
     # 5xx：裸编号不单独命中（防 issue/PR 编号 502/503/504 误判）——要求 HTTP 上下文佐证
@@ -353,9 +358,6 @@ def retry_budget() -> int:
         return 900
 
 
-_RETRY_DELAY_CAP = 300  # 兼容既有默认；实际封顶取 retry_max_delay()
-
-
 def _backoff_delay(attempts_before: int) -> int:
     """指数退避：base × 2^attempts，封顶 retry_max_delay()。"""
     return min(retry_base_delay() * (2 ** max(0, attempts_before)), retry_max_delay())
@@ -642,15 +644,16 @@ def _do_requeue(task_id):
                 "WHERE id=? AND status='running'",
                 (_tag, _pool_agent_type,
                  datetime.now(timezone.utc).isoformat(),
-json.dumps(_carried + [{"error_code": "TRANSIENT_RETRY",
-                               "attempt": (attempts_hint or 0) + 1,
-                               "retryable": True,
-                               "suggested_action": ACTION_REDISPATCH,
-                               "note": "prior-round errors archived to event agent_logs; "
-                                       "cleared to keep the 5-slot list from filling with "
-                                       "retry records and feeding stale transient keywords "
-                                       "back into classification; "
-                                       "MODEL_CONFIG_ALERT(counter) is carried over (#3822)"}]))
+                 json.dumps(_carried + [{
+                     "error_code": "TRANSIENT_RETRY",
+                     "attempt": (attempts_hint or 0) + 1,
+                     "retryable": True,
+                     "suggested_action": ACTION_REDISPATCH,
+                     "note": "prior-round errors archived to event agent_logs; "
+                             "cleared to keep the 5-slot list from filling with "
+                             "retry records and feeding stale transient keywords "
+                             "back into classification; "
+                             "MODEL_CONFIG_ALERT(counter) is carried over (#3822)"}]))
                 + _qbs_param + (task_id,))
             ret = c.rowcount > 0
             if ret:
