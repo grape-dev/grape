@@ -4735,6 +4735,30 @@ async def _reconcile_created_issue(api_token: str, owner: str, repo: str, title:
         return None
 
 
+def _task_preflight_required() -> bool:
+    """普通建单是否强制用户 Git token（默认关闭，运营可显式开启）。"""
+    return str(os.getenv("GRAPE_TASK_PREFLIGHT_REQUIRED", "0")).strip().lower() in (
+        "1", "true", "on", "yes")
+
+
+def _require_task_git_token(repo_key: str, user: dict) -> None:
+    """可选强预检：开启后，普通建单前必须已有用户本人 VCS token。"""
+    if not _task_preflight_required():
+        return
+    if str(user.get("auth_type") or "") == "internal":
+        return  # 平台内部派发不走用户凭据
+    from src.api.deps import get_user_token_for_repo
+    tok = get_user_token_for_repo(repo_key, str(user.get("username") or ""),
+                                  str(user.get("id") or ""))
+    if tok:
+        return
+    raise HTTPException(status_code=424, detail={
+        "code": 424, "error_code": "TASK_GIT_TOKEN_NOT_CONFIGURED",
+        "message": "当前用户未配置可用的 Git token；请先在设置中配置后再建单",
+        "repo_key": repo_key,
+        "settings_endpoint": "/api/settings/credentials"})
+
+
 async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_current_user_or_api_key)):
     """Task Center 新建任务：同步在 GitCode 仓库创建 Issue，并按既有流程建档。
 
@@ -4747,6 +4771,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     if not (body.description or "").strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "任务描述必填"})
     repo_key = to_repo_key(body.repo_key)
+    _require_task_git_token(repo_key, user)
     owner, rname = split_owner_repo(repo_key)
     # provider 分流：github: → GitHub API，gitcode: → GitCode API
     _is_github = repo_key.startswith("github:")
