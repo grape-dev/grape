@@ -2122,12 +2122,15 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
             "reason": str(last_err)[:200]}
 
 
-def _repo_scene_options(repo_key: str, limit: int = 20) -> list[dict]:
+def _repo_scene_options(repo_key: str) -> list[dict]:
     """本仓库已应用场景清单（id + 可读名），供交办被拒时给出可执行选项。
 
     A2A scene gate：错误响应必须让调用方（agent/人）能直接改对，而不是只拿到
     「not found」后去历史事件里抄一个场景名。只返回本仓库作用域内的场景，
     与 /api/scenes/with-pipeline、get_handoff_targets 同源（get_scenes）。
+
+    不设返回条数上限：清单长度由「该仓库已应用的场景数」决定（人工可数的量级），
+    截断会让调用方把「没显示」误读成「不存在」，比多几个字节的响应代价更大。
     """
     try:
         from src.domains.mgmt.pipeline_config import get_scenes
@@ -2135,11 +2138,9 @@ def _repo_scene_options(repo_key: str, limit: int = 20) -> list[dict]:
     except Exception as _e:  # 读取失败不阻断拒绝，退化为空清单
         log.warning(f"A2A scene-gate: list repo scenes failed repo={repo_key}: {_e}")
         return []
-    _out = []
-    for _s in _rows[:limit]:
-        _out.append({"id": _s.get("id") or "",
-                     "name": _s.get("display_name") or _s.get("name") or ""})
-    return _out
+    return [{"id": _s.get("id") or "",
+             "name": _s.get("display_name") or _s.get("name") or ""}
+            for _s in _rows]
 
 
 def _cross_pipeline_handoff(
@@ -3301,9 +3302,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "available_scenes": _avail_scenes,
                         "target_node": target_node or "vod",
                     }
+                # Full repo-scoped list, no text-side truncation: a shortened
+                # message would read as "these are all the scenes you have".
                 _avail_txt = "、".join(
                     f"{_s.get('name') or _s.get('id')}({_s.get('id')})"
-                    for _s in _avail_scenes[:8]) or "本仓库当前无可用场景"
+                    for _s in _avail_scenes) or "本仓库当前无可用场景"
                 _err_msg = _a2a_skip_reason(_skip_code, agent=target_node or "vod")
                 _hint = ("请核对 payload.target_scene_id / payload.target_node 后重试；"
                          "可同时提供两个字段一次性完成跨流水线交办")

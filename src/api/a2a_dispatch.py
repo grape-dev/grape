@@ -10,10 +10,14 @@ from src.kernel.issue_ident import native_issue_number
 
 
 def _scene_strict_dispatch() -> bool:
-    """A2A scene gate：派发侧 scene_missing 是否 fail-closed（默认关）。
+    """A2A scene gate：legacy 派发路径下 scene_missing 是否 fail-closed（默认关）。
 
     ``GRAPE_DISPATCH_SCENE_STRICT=1/true/yes/on`` 打开。关（默认）时保持既有
     广播降级语义，避免存量脏 issue 在升级瞬间集体失败。
+
+    覆盖范围仅限本函数的 legacy 派发段：plugin 模式（含事件驱动主链）在到达
+    该门禁前已 return，不受此开关影响；新增脏绑定的准入拦截由交办侧的仓库
+    作用域门禁负责，不依赖本开关。
     """
     return str(os.environ.get("GRAPE_DISPATCH_SCENE_STRICT", "0")).strip().lower() in (
         "1", "true", "yes", "on")

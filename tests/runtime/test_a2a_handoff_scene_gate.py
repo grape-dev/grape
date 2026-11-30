@@ -230,6 +230,21 @@ def test_repo_scene_handoff_succeeds_and_binds_scene():
     assert _event_count("cross_scene_handoff") == 1
 
 
+def test_available_scenes_are_not_silently_truncated():
+    """Every applied scene is returned so callers never read a partial set."""
+    for i in range(25):
+        _add_scene(f"scene-{i:02d}", f"Scene {i:02d}", [])
+    _add_issue("")
+
+    resp = _post(_a2a_body(CATALOG_ONLY_SCENE),
+                 config_patch={"display_name": "Skill Authoring Flow",
+                               "nodes": [{"id": "coding", "tag": "coding"}]})
+
+    detail = resp.json()["detail"]
+    assert len(detail["available_scenes"]) == 25
+    assert "Scene 24(scene-24)" in resp.json()["error_message"]
+
+
 def test_repo_scene_options_shape():
     """The suggestion list uses a stable id + display-name shape."""
     _add_scene(LOCAL_SCENE, "Safety Review", [])
