@@ -13828,3 +13828,23 @@ register_migration(
     fn=_fn_add_agent_tasks_issue3635_columns,
     post_check=_postcheck_agent_tasks_issue3635_columns,
 )
+
+
+# ===== 埋点收数（grape-track）：insight 域 7 张表补建 =====
+# 表归 insight（写路径 src/domains/insight/track/store.py 同域读写），故 domains=("insight",)。
+# 背景：这批 DDL 原先只在 _NEW_TABLES（新装库首跑）里登记，既有 insight 库拿不到表，
+# 运行期写线程报 (1146, "Table '<db>.obs_track_event' doesn't exist")，health 的 failed 上涨、
+# written 恒 0。取号 202611300010：源内最大号 202611280003、insight 库台账现值 202611260009，
+# 本号两边都未占用（同号异名会被台账判已执行而永久跳过，见 #3759 取号口径）。
+from src.domains.insight.migrations.track_obs_tables import (  # noqa: E402
+    ensure_track_tables as _fn_ensure_track_tables,
+    verify_track_tables as _postcheck_track_tables,
+)
+register_migration(
+    version="202611300010",
+    name="track-obs-tables",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_ensure_track_tables,
+    post_check=_postcheck_track_tables,
+)
