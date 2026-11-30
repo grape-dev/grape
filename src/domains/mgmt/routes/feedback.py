@@ -39,6 +39,139 @@ class FeedbackBody(BaseModel):
     attachment_name: str = ''
     event_seq: int = 0
     feedback_kind: str = ''
+    # Issue #4588：客户端上下文三字段（缺省空串，旧客户端不带仍 200）。
+    # `client_version` 是宿主既有字段，过渡期作为 `plugin_version` 的别名。
+    client_channel: str = ''
+    plugin_version: str = ''
+    client_os: str = ''
+    client_version: str = ''
+
+
+# ===== Issue #4588：客户端上下文归一（非法值置空 + warn，不返回 400）=====
+# 枚举随插件版本漂移，400 会让老包/灰度包提交失败（与「旧客户端兼容」验收冲突）；
+# 置空后管理端归入「未知」桶，仍然可观测。
+CLIENT_CHANNELS = frozenset({"dsh", "aishell"})
+CLIENT_OS_VALUES = frozenset({"windows", "macos", "linux"})
+#: 宿主原始 platform 值 → 归一值（旧插件直接上报 Node 的 process.platform）
+CLIENT_OS_ALIASES = {"win32": "windows", "darwin": "macos", "linux": "linux"}
+PLUGIN_VERSION_MAX_LEN = 64
+#: 管理端筛选「未知桶」的哨兵值（stats 里空串也归并成 unknown）
+UNKNOWN_BUCKET = "unknown"
+#: 列表接口分页默认值（API 契约已记录：help/api 反馈列表的 size 与本值一致）
+FEEDBACK_PAGE_SIZE_DEFAULT = 20
+#: stats `byPluginVersion` 的桶数上限 = 20（含聚合桶 other）。出处 = **Issue #4588 的需求补充**
+#: （决策评论 2026-11-30，comment 205388933）：插件版本号是自由文本、去重基数无界，
+#: 一次响应固定 ≤20 桶便于调用方稳定解析，超出部分归 other，各桶之和仍等于未删除反馈总数。
+#: 同一口径登记在 help/api/17-feedback.md 的 byPluginVersion 小节；用例校验常量与文档一致。
+#: 与列表分页默认值 FEEDBACK_PAGE_SIZE_DEFAULT 解耦：分页契约描述「每页条数」，
+#: 改分页默认值不得隐式改变统计口径（架构守护 B2 复审条件 B）。本 PR 不含管理台展示页。
+STATS_VERSION_TOP_N = 20
+STATS_OTHER_BUCKET = "other"
+
+
+def _norm_client_channel(raw: str) -> str:
+    """渠道归一：strip/lower → 白名单；非法值置空并记 warn。"""
+    v = str(raw or "").strip().lower()
+    if not v:
+        return ""
+    if v in CLIENT_CHANNELS:
+        return v
+    log.warning(f"feedback: 非法 client_channel={raw!r} 已置空")
+    return ""
+
+
+def _norm_client_os(raw: str) -> str:
+    """系统归一：strip/lower → 别名映射（win32/darwin）→ 白名单；非法值置空 + warn。"""
+    v = str(raw or "").strip().lower()
+    if not v:
+        return ""
+    v = CLIENT_OS_ALIASES.get(v, v)
+    if v in CLIENT_OS_VALUES:
+        return v
+    log.warning(f"feedback: 非法 client_os={raw!r} 已置空")
+    return ""
+
+
+def _norm_plugin_version(plugin_version: str, client_version: str) -> str:
+    """插件版本：`plugin_version` 优先，空则回退 `client_version`，strip 且截断 64。
+
+    哨兵值 `unknown` 与聚合桶 `other` 一并置空：二者分别是管理端的「未知桶」与
+    Top-N 截断余量桶的保留键，客户端真把它们当版本号提交会与聚合桶撞桶（stats 里
+    后写覆盖先写、筛选永远筛不到字面量那条）；控制字符（`\\r`/`\\n`）替换为空格，
+    避免伪造服务端日志行（Issue #4588 复审建议）。
+    """
+    v = str(plugin_version or "").strip() or str(client_version or "").strip()
+    if v.lower() in (UNKNOWN_BUCKET, STATS_OTHER_BUCKET):
+        return ""
+    v = v.replace("\r", " ").replace("\n", " ")
+    return v[:PLUGIN_VERSION_MAX_LEN]
+
+
+def _filter_channel(raw: str) -> str:
+    """管理端渠道筛选取值：strip/lower + `unknown` 哨兵 → 空串桶。"""
+    v = str(raw or "").strip().lower()
+    return "" if v == UNKNOWN_BUCKET else v
+
+
+def _filter_os(raw: str) -> str:
+    """管理端系统筛选取值：strip/lower + 别名映射 + `unknown` 哨兵 → 空串桶。"""
+    v = str(raw or "").strip().lower()
+    if not v or v == UNKNOWN_BUCKET:
+        return ""
+    return CLIENT_OS_ALIASES.get(v, v)
+
+
+def _filter_version(raw: str) -> str:
+    """管理端插件版本筛选取值（精确匹配）+ `unknown` 哨兵 → 空串桶。"""
+    v = str(raw or "").strip()
+    return "" if v.lower() == UNKNOWN_BUCKET else v
+
+
+# ===== Issue #4588 复审：三列缺位时的运行期降级 =====
+# 迁移 202611270007 失败/未执行时（ALTER 权限、MDL 超时等），新代码的 INSERT/SELECT
+# 若照旧硬写三列，反馈提交与列表会直接 1054 —— 整条反馈链路不可用。
+# 这里进程内探测一次：缺列则先就地补列（迁移 fn 幂等，自愈）；仍缺则降级为
+# 不含三列的老 SQL（反馈主流程可用，渠道/版本/系统暂时为空），并打一次 WARN。
+# 修复迁移后重启进程即恢复完整字段（探针结果缓存，不逐请求查 information_schema）。
+_CLIENT_CTX_READY = None
+_CLIENT_CTX_COLUMNS = ("client_channel", "plugin_version", "client_os")
+
+
+def _client_ctx_columns_ready() -> bool:
+    """user_feedback 客户端上下文三列是否可读写（进程内缓存一次）。"""
+    global _CLIENT_CTX_READY
+    if _CLIENT_CTX_READY is not None:
+        return _CLIENT_CTX_READY
+
+    ready = False
+    try:
+        from src.kernel.ddl_safety import table_columns
+        from src.kernel.session_manager import db as _db, db_lock
+
+        with db_lock:
+            cols = set(table_columns(_db.cursor(), "user_feedback"))
+        ready = set(_CLIENT_CTX_COLUMNS) <= cols
+        if not ready:
+            # 自愈：迁移执行器对失败只报错不阻断启动，这里在首个反馈请求上再补一次
+            try:
+                from src.domains.mgmt.migrations.feedback_client_context_columns import (
+                    add_feedback_client_context_columns,
+                )
+                add_feedback_client_context_columns()
+                with db_lock:
+                    cols = set(table_columns(_db.cursor(), "user_feedback"))
+                ready = set(_CLIENT_CTX_COLUMNS) <= cols
+            except Exception as _he:  # noqa: BLE001 - 自愈失败走降级
+                log.warning(f"feedback: 客户端上下文三列补列失败，降级老字段读写: {_he}")
+    except Exception as _e:  # noqa: BLE001 - 探测失败按缺列处理，保证反馈可用
+        log.warning(f"feedback: 探测客户端上下文三列失败，降级老字段读写: {_e}")
+
+    _CLIENT_CTX_READY = ready
+    if not ready:
+        log.warning(
+            "feedback: user_feedback 缺客户端上下文三列（迁移 202611270007 未生效？）；"
+            "本进程降级为不含三列的老 SQL，渠道/版本/系统暂为空。修复迁移后重启即恢复。")
+    return ready
 
 
 def _check_context_access(user: dict, repo_key: str) -> None:
@@ -294,6 +427,17 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
     skill_name = skill.get("skill_name") or ''
     skill_scope = skill.get("skill_scope") or ''
 
+    # Issue #4588：客户端上下文三字段只对 source='user' 生效；agent（tk_）恒空串
+    # （agent 的渠道/版本/系统由服务端已知的运行环境描述，不信任 body）。
+    if source == "user":
+        client_channel = _norm_client_channel(body.client_channel)
+        client_os = _norm_client_os(body.client_os)
+        plugin_version = _norm_plugin_version(body.plugin_version, body.client_version)
+    else:
+        client_channel = ''
+        client_os = ''
+        plugin_version = ''
+
     # M-1（feedback-issue-body-redact-m1-design.md）：fail_summary 会进入转换器生成的公开仓库 Issue 正文，
     # 落库前先脱敏（防明文囤积库内）；出转时 _build_issue_body 再打码一次兜存量明文。两层皆幂等。
     from src.domains.insight.public import redact_issue_text
@@ -306,26 +450,37 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
             engine_info = _json.dumps(ctx["engine"], ensure_ascii=False)
         except Exception:
             engine_info = ''
+    has_ctx = _client_ctx_columns_ready()
+    _base_cols = (
+        "user_id, username, category, title, description, page_url, repo_key, "
+        "attachment_url, attachment_name, status, event_seq, task_id, issue_id, "
+        "issue_number, agent_type, engine_info, fail_summary, source, "
+        "skill_id, skill_name, skill_scope, feedback_kind")
+    _base_vals = "VALUES (?,?,?,?,?,?,?,?,?, 'open', ?,?,?,?,?,?,?,?,?,?,?,?"
+    _cols = _base_cols + (", client_channel, plugin_version, client_os" if has_ctx else "")
+    if has_ctx:
+        _vals = _base_vals + ",?,?,?)"
+    else:
+        _vals = _base_vals + ")"
+    _params = (user.get('id') or 0, user.get('username') or '',
+               body.category, body.title, body.description,
+               body.page_url or '', repo_key,
+               body.attachment_url or '', body.attachment_name or '',
+               event_seq, task_id, issue_id, issue_number, agent_type, engine_info,
+               fail_summary, source, skill_id, skill_name, skill_scope,
+               body.feedback_kind or '')
+    if has_ctx:
+        _params = _params + (client_channel, plugin_version, client_os)
     try:
         with db_lock:
             c = db.cursor()
-            c.execute(
-                "INSERT INTO user_feedback "
-                "(user_id, username, category, title, description, page_url, repo_key, "
-                "attachment_url, attachment_name, status, event_seq, task_id, issue_id, "
-                "issue_number, agent_type, engine_info, fail_summary, source, "
-                "skill_id, skill_name, skill_scope, feedback_kind) "
-                "VALUES (?,?,?,?,?,?,?,?,?, 'open', ?,?,?,?,?,?,?,?,?,?,?,?)",
-                (user.get('id') or 0, user.get('username') or '',
-                 body.category, body.title, body.description,
-                 body.page_url or '', repo_key,
-                 body.attachment_url or '', body.attachment_name or '',
-                 event_seq, task_id, issue_id, issue_number, agent_type, engine_info,
-                 fail_summary, source, skill_id, skill_name, skill_scope, body.feedback_kind or ''))
+            c.execute(f"INSERT INTO user_feedback ({_cols}) {_vals}", _params)
             db.commit()
             fid = c.lastrowid
         log.info(f"feedback: submitted id={fid} by={user.get('username') or auth_type} "
-                 f"source={source} category={body.category} event_seq={event_seq or 0}")
+                 f"source={source} category={body.category} event_seq={event_seq or 0} "
+                 f"channel={client_channel or '-'} os={client_os or '-'} "
+                 f"plugin_version={plugin_version or '-'}")
         return {"id": fid, "status": "open", "message": "反馈已提交"}
     except HTTPException:
         raise
@@ -335,18 +490,29 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
 
 
 @router.get('/feedback/list', operation_id="feedback_list", summary="List feedback (admin)",
-            description="Admin feedback list with status/category/search/source filters (admin-only).",
+            description="Admin feedback list with status/category/search/source/"
+                        "channel/os/plugin_version filters (admin-only).",
             tags=["feedback"])
 def list_feedback(
     status: str = Query('', description='筛选状态'),
     category: str = Query('', description='筛选类型'),
     search: str = Query('', description='搜索标题/描述'),
     source: str = Query('', description='筛选来源 user/agent'),
+    channel: str = Query('', description='筛选反馈渠道 dsh/aishell/unknown'),
+    # 对外参数名保持 `os`（alias），形参改名避免遮蔽本模块的 `import os`（upload 端点用 os.path）
+    os_filter: str = Query('', alias='os',
+                           description='筛选系统 windows/macos/linux/unknown（兼容 win32/darwin）'),
+    plugin_version: str = Query('', description='筛选插件版本（精确匹配，unknown=空串桶）'),
     page: int = Query(0, ge=0),
-    size: int = Query(20, ge=1, le=100),
+    size: int = Query(FEEDBACK_PAGE_SIZE_DEFAULT, ge=1, le=100),
     user: dict = Depends(require_admin),
 ):
-    """反馈列表（仅供 admin 管理台调用，role=admin JWT）。"""
+    """反馈列表（仅供 admin 管理台调用，role=admin JWT）。
+
+    Issue #4588：新增 channel/os/plugin_version 三过滤（可与 status/source 组合），
+    并回传三字段，管理端据此筛选与分组。筛选取值 `unknown` 表示「未知桶」（空串）。
+    """
+    has_ctx = _client_ctx_columns_ready()
     try:
         with db_lock:
             c = db.cursor()
@@ -364,6 +530,18 @@ def list_feedback(
             if source:
                 conditions.append("source=?")
                 params.append(source)
+            f_channel = _filter_channel(channel)
+            f_os = _filter_os(os_filter)
+            f_version = _filter_version(plugin_version)
+            if channel and has_ctx:
+                conditions.append("client_channel=?")
+                params.append(f_channel)
+            if os_filter and has_ctx:
+                conditions.append("client_os=?")
+                params.append(f_os)
+            if plugin_version and has_ctx:
+                conditions.append("plugin_version=?")
+                params.append(f_version)
             where = " WHERE " + " AND ".join(conditions)
 
             c.execute(f"SELECT COUNT(*) FROM user_feedback{where}", tuple(params))
@@ -373,8 +551,9 @@ def list_feedback(
                 f"SELECT id, user_id, username, category, title, description, "
                 f"page_url, repo_key, attachment_url, attachment_name, status, priority, "
                 f"handler_name, handler_remark, handled_at, created_at, updated_at, "
-                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number "
-                f"FROM user_feedback{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number"
+                + (", client_channel, plugin_version, client_os" if has_ctx else "") +
+                f" FROM user_feedback{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 tuple(params + [size, page * size]))
             rows = c.fetchall()
 
@@ -391,6 +570,9 @@ def list_feedback(
                 "updated_at": r[16] or '',
                 "source": r[17] or 'user', "skill_id": r[18], "skill_name": r[19] or '',
                 "skill_scope": r[20] or '', "issue_url": r[21] or '', "issue_number": r[22] or '',
+                "client_channel": (r[23] if has_ctx else '') or '',
+                "plugin_version": (r[24] if has_ctx else '') or '',
+                "client_os": (r[25] if has_ctx else '') or '',
             })
 
         # 统计
@@ -494,6 +676,7 @@ def my_feedback(
 ):
     """查看当前用户提交的反馈列表（分页）。"""
     uid = user.get('id') or 0
+    has_ctx = _client_ctx_columns_ready()
     try:
         with db_lock:
             c = db.cursor()
@@ -502,8 +685,9 @@ def my_feedback(
             c.execute(
                 "SELECT id, category, title, description, attachment_url, attachment_name, "
                 "status, priority, handler_name, handler_remark, created_at, updated_at, "
-                "source, skill_name, issue_url, issue_number "
-                "FROM user_feedback WHERE user_id=? AND is_deleted=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "source, skill_name, issue_url, issue_number"
+                + (", client_channel, plugin_version, client_os" if has_ctx else "")
+                + " FROM user_feedback WHERE user_id=? AND is_deleted=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 (uid, size, page * size))
             rows = c.fetchall()
         items = []
@@ -516,6 +700,10 @@ def my_feedback(
                 "created_at": r[10] or '', "updated_at": r[11] or '',
                 "source": r[12] or 'user', "skill_name": r[13] or '',
                 "issue_url": r[14] or '', "issue_number": r[15] or '',
+                # Issue #4588：客户端上下文三字段（旧行为空串）
+                "client_channel": (r[16] if has_ctx else '') or '',
+                "plugin_version": (r[17] if has_ctx else '') or '',
+                "client_os": (r[18] if has_ctx else '') or '',
             })
         return {"items": items, "total": total, "page": page,
                 "total_pages": max(1, (total + size - 1) // size)}
@@ -524,8 +712,37 @@ def my_feedback(
         return {"items": [], "total": 0, "error": str(e)}
 
 
+def _group_plugin_version(c) -> dict:
+    """`byPluginVersion`：Top-N 聚合 + `other` 余量桶（有界资产）。
+
+    `plugin_version` 是客户端自由文本（任意登录用户可提交任意版本串），GROUP BY 去重
+    基数无界 —— 不截断会让 stats 随版本串数量线性膨胀。这里只取计数最高的
+    `STATS_VERSION_TOP_N` 个桶，其余归并到 `other`；余量 = 总行数 − Top-N 计数之和
+    （每行只属于一个桶，故差值就是被截掉的行数），保证各桶计数仍可对总账。
+    """
+    c.execute("SELECT plugin_version, COUNT(*) FROM user_feedback WHERE is_deleted=0 "
+              "GROUP BY plugin_version ORDER BY COUNT(*) DESC, plugin_version ASC LIMIT ?",
+              (STATS_VERSION_TOP_N,))
+    out = {}
+    for name, cnt in c.fetchall():
+        key = name or UNKNOWN_BUCKET
+        out[key] = out.get(key, 0) + cnt
+    c.execute("SELECT COUNT(*) FROM user_feedback WHERE is_deleted=0")
+    total = c.fetchone()[0] or 0
+    rest = total - sum(out.values())
+    if rest > 0:
+        out[STATS_OTHER_BUCKET] = out.get(STATS_OTHER_BUCKET, 0) + rest
+    return out
+
+
 def _get_stats():
-    """查询反馈统计数据。"""
+    """查询反馈统计数据。
+
+    Issue #4588：额外按客户端上下文三分组（byChannel / byOs / byPluginVersion），
+    每项独立 try/except —— 缺列（老库未迁移）时该项降级为空对象，不炸整页
+    （与既有 bySource 同口径）。空串归并为 `unknown` 桶，便于管理端筛选；
+    `byPluginVersion` 另按 Top-N 截断，余量归 `other`（自由文本版本基数无界）。
+    """
     try:
         with db_lock:
             c = db.cursor()
@@ -546,10 +763,26 @@ def _get_stats():
                 result["bySource"]["user"] = c.fetchone()[0]
             except Exception:
                 result["bySource"] = {}
+            # 客户端上下文三分组（Issue #4588）：列名是代码内常量，不来自请求。
+            # channel/os 有写入白名单（基数天然 ≤4），直接全量分组；
+            # 版本号是自由文本 → 走 Top-N + other（见 _group_plugin_version）。
+            for key, col in (("byChannel", "client_channel"),
+                             ("byOs", "client_os")):
+                try:
+                    c.execute(f"SELECT {col}, COUNT(*) FROM user_feedback "
+                              f"WHERE is_deleted=0 GROUP BY {col}")
+                    result[key] = {(r[0] or UNKNOWN_BUCKET): r[1] for r in c.fetchall()}
+                except Exception:
+                    result[key] = {}
+            try:
+                result["byPluginVersion"] = _group_plugin_version(c)
+            except Exception:
+                result["byPluginVersion"] = {}
             return result
     except Exception as e:
         log.warning(f"feedback stats failed: {e}")
-        return {"byStatus": {}, "byCategory": {}}
+        return {"byStatus": {}, "byCategory": {}, "byChannel": {},
+                "byOs": {}, "byPluginVersion": {}}
 
 
 @router.post('/feedback/upload', operation_id="feedback_upload",

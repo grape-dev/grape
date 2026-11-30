@@ -880,6 +880,7 @@ import {
   ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
+import { rowsFromNodes, rowsFromStatuses } from '../lib/agentStatusCard.js'
 import {
   boardFrameKey,
   createBoardRound,
@@ -934,7 +935,7 @@ const sessionExpired = ref(false)
 let pollFailures = 0
 let pollIntervalMs = POLL_INTERVAL_MS
 const attachments = reactive({ state: 'idle', list: [] })
-const pipeline = reactive({ loading: false, data: null })
+const pipeline = reactive({ loading: false, data: null, taskId: null, frame: null })
 const deployUrl = ref('')
 const deployEditing = ref(false)
 const deployDraft = ref('')
@@ -1007,6 +1008,7 @@ const TASK_DEFAULTS = {
   'agent_status.completed': '已完成',
   'agent_status.failed': '失败',
   'agent_status.cancelled': '已取消',
+  'agent_status.skipped': '已跳过',
   pipeline_scene: '流水线',
   event_history: '事件历史',
   scene_default_badge: '默认',
@@ -1907,7 +1909,23 @@ const detailCardHtml = computed(() => {
 // ═══════════ Agent 节点状态卡（Issue #126 等价） ═══════════
 const agentStatusCardHtml = computed(() => {
   const tk = detailTarget.value
-  if (!tk || !(tk.agent_statuses || []).length) return ''
+  // PR 伪卡片仍不显示该卡（AC：PR 订阅卡无 AGENT 节点概念）
+  if (!tk || tk.is_pr_event) return ''
+  // Issue #4707：节点集合按本 Issue 实际场景派生——优先消费 pipeline.nodes（与下方
+  // 「流水线场景」卡同一批对象，天然按场景配置、任意视图/入口同一详情接口）；
+  // pipeline.data 未就绪（刷新在途/首帧）时，用该需求「上一帧」节点集合过滤
+  // tk.agent_statuses 兜底；从未成功加载过（无帧）→ 整卡不渲染，绝不回退固定 5 节点
+  // （否则 4 节点场景的 SRE 又被画回来）。
+  const sameTask = !!pipeline.data && String(pipeline.taskId) === String(tk.id)
+  const freshNodes = sameTask ? pipeline.data.nodes || [] : []
+  const frameNodes =
+    pipeline.frame && String(pipeline.frame.taskId) === String(tk.id)
+      ? pipeline.frame.nodes || []
+      : []
+  let statuses = []
+  if (freshNodes.length) statuses = rowsFromNodes(freshNodes)
+  else if (frameNodes.length) statuses = rowsFromStatuses(frameNodes, tk.agent_statuses)
+  if (!statuses.length) return ''
   const sm = {
     pending: {
       color: 'var(--t3)',
@@ -1924,8 +1942,13 @@ const agentStatusCardHtml = computed(() => {
       icon: '⊘',
       label: t('agent_status.cancelled'),
     },
+    skipped: {
+      color: 'var(--t3)',
+      bg: 'var(--chip-bg)',
+      icon: '–',
+      label: t('agent_status.skipped'),
+    },
   }
-  const statuses = tk.agent_statuses
   let html =
     '<div class="isk-card"><div class="isk-card-tt">' + esc(t('agent_status.title')) + '</div>'
   html += '<div class="isk-nodebar">'
@@ -2008,6 +2031,10 @@ const reviewBannerHtml = computed(() => {
 
 // ═══════════ 流水线卡片（等价老 _renderPipelineSection，data-isk-act 委托） ═══════════
 function pipelineData() {
+  // Issue #4707：data 若属于别的需求（切换详情时旧帧按「保留旧帧」策略仍在），对本需求视为空，
+  // 避免把上一条需求的流水线/节点画到当前卡片上；「保留旧帧」只服务本需求刷新在途/失败。
+  const tk = detailTarget.value
+  if (tk && pipeline.taskId !== null && String(pipeline.taskId) !== String(tk.id)) return {}
   return pipeline.data || {}
 }
 const pipelineCardHtml = computed(() => {
@@ -2582,17 +2609,24 @@ function loadDetailExtras(tk) {
       attachments.state = 'error'
     })
   // 流水线
+  // Issue #4707：刷新只置 loading，不清空 pipeline.data —— 节点卡与「流水线场景」卡共用该帧，
+  // 置空会让两张卡随视图/入口闪烁甚至整段消失；请求失败保留旧帧（骨架退场后照常续显）。
   pipeline.loading = true
-  pipeline.data = null
+  const reqTaskId = tk.id
   API()
     .get('/issues/' + tk.id + '/pipeline')
     .then(function (data) {
       pipeline.loading = false
       pipeline.data = data
+      pipeline.taskId = reqTaskId
+      if (data && (data.nodes || []).length) {
+        // 上一帧节点集合：pipeline.data 未就绪时按它过滤 agent_statuses 兜底（Issue #4707）
+        pipeline.frame = { taskId: reqTaskId, nodes: data.nodes }
+      }
     })
     .catch(function () {
+      // 失败保留旧帧：pipeline.data / pipeline.frame 都不动
       pipeline.loading = false
-      pipeline.data = null
     })
   // PR QA
   if (tk.is_pr_event) loadPrQa()

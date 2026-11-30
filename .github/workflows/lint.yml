@@ -566,6 +566,17 @@ jobs:
           python -m pytest -q tests/mgmt/test_issue4468_oauth_auto_create_whitelist.py \
                             tests/mgmt/test_issue4468_oauth_auto_create_route.py
 
+      - name: Feedback client context / paging / migration regression (issue #4588)
+        # PR #2417 二轮复审 Required：本单三个新增回归套件此前只在作者本地跑过
+        # ——`make lint` 只执行 AST 门禁、不跑用例，CI 里没有 step 登记，于是
+        # 「管理端翻页取真实页号（第 2 页 items 与第 1 页不同）」「三字段写入归一
+        # （白名单/别名/unknown·other 哨兵避让/控制字符清洗）」「三过滤与三分组
+        # （版本 Top-N + other 余量、各桶和 = 总数）」「迁移幂等/失败不盖章」这组
+        # 不变量被改坏都不会变红（与 #4355/#4468 同一复审判据）。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/mgmt/test_feedback_client_context.py \
+                            tests/api/test_issue4588_feedback_client_context_migration.py
       - name: "Local device visibility + shared probe path regression (issue #4807)"
         # PR #2475 复审 Required：本单新增回归（隐藏 / 恢复无重复 / 已安装但离线仍展示
         # / 凭据设备不受影响 / 手动刷新完整快照 / 周期循环共用落库口径 / 自注册 host 凭据卡
@@ -664,6 +675,14 @@ jobs:
         # 该指令与建单类技能（如用户反馈分流）冲突，会让 agent 只读收尾。
         run: |
           python -m pytest -q tests/runtime/test_autopilot_prompt_no_vcs_write_ban.py
+      - name: Agent status card scene derivation regression (issue #4707)
+        # Issue #4707：卡片节点集合必须按本 Issue 实际场景 nodes 派生（4 节点场景不得多画 SRE），
+        # 且 pipeline.data 刷新不得清空（视图/入口闪断）。后端派生口径（含 id/tag 双匹配、
+        # 去重留痕排除、takeover 别名、done 阶段 skipped）与前端卡片接线/兜底缺一不可——
+        # 两条套件此前只跑在本地，不登记则「4 节点多画 SRE」可静默回归。
+        run: |
+          node tests/js/test_issue_4707_agent_status_card.js
+          python -m pytest -q tests/runtime/test_issue_4707_agent_statuses_scene.py
       - name: Feedback issue dedupe and quota regression
         # 反馈→Issue 转换器的两个闸门（同缺陷指纹 24h 只建 1 条 / 目标仓 24h 熔断）
         # 此前没有任何自动回归：只靠标题全等去重，同一缺陷换措辞就各建一条单。

@@ -12764,6 +12764,40 @@ register_migration(
     post_check=_post_feedback_convert_fail_count,
 )
 
+# ===== Issue #4588：user_feedback 客户端上下文三列（反馈渠道 / 插件版本 / 系统）=====
+# 同 #3731/#3773 口径：新列只登记注册式迁移，**不**追加到冻结老轨
+# `mgmt/migrations_ddl.py::ALTERS_USER_FEEDBACK_COLUMNS`（只被 _migrate_tables() 消费，
+# 已盖 legacy-stamp 的存量库整段不执行 → 读写侧 1054 Unknown column）。
+# 版本号取 202611270007：合入 weekly-13 时与主分支 feedback-issue-dedupe-quota（202611270005）
+# 撞号，按「现网已执行的保持原号、未上线的顺延」口径改为 007（当日已占 001/003/004/005/006）。
+from src.domains.mgmt.migrations.feedback_client_context_columns import (
+    add_feedback_client_context_columns as _fn_feedback_client_context_columns,
+    verify_feedback_client_context_columns as _post_feedback_client_context_columns,
+)
+register_migration(
+    version="202611270007",
+    name="issue4588-user-feedback-client-context-columns",
+    kind="safe",
+    fn=_fn_feedback_client_context_columns,
+    domains=("mgmt",),
+    post_check=_post_feedback_client_context_columns,
+)
+
+# Issue #4588 复审：三列的查询索引（list 的 channel/os/plugin_version 过滤 + stats 分组）。
+# 拆成独立迁移：列已上线、存量库 202611270007 已盖章，索引补丁必须自己一次执行机会。
+from src.domains.mgmt.migrations.feedback_client_context_indexes import (
+    ensure_feedback_client_context_indexes as _fn_feedback_client_context_indexes,
+    verify_feedback_client_context_indexes as _post_feedback_client_context_indexes,
+)
+register_migration(
+    version="202611270008",
+    name="issue4588-user-feedback-client-context-indexes",
+    kind="safe",
+    fn=_fn_feedback_client_context_indexes,
+    domains=("mgmt",),
+    post_check=_post_feedback_client_context_indexes,
+)
+
 from src.domains.runtime.migrations.acp_state_db_metrics_columns import (
     add_acp_state_db_metrics_columns as _fn_acp_state_db_metrics_columns,
     verify_acp_state_db_metrics_columns as _post_acp_state_db_metrics_columns,

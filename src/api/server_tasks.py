@@ -721,9 +721,13 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
             from src.domains.runtime.engine.service import reap_stale_runtimes
             return reap_stale_runtimes()
 
+        # 扫描周期取 kernel 侧单一口径（chat_queue_metrics.STALE_SCAN_INTERVAL_S），
+        # 指标覆盖窗口用它推导：改这里而不改常量 → 用例红（见 #4742 复审条件 1）。
+        from src.kernel.chat_queue_metrics import STALE_SCAN_INTERVAL_S
+
         async def _reap_stale_loop():
             while True:
-                await asyncio.sleep(60)
+                await asyncio.sleep(STALE_SCAN_INTERVAL_S)
                 try:
                     result = await asyncio.to_thread(_reap_stale_runtimes_sync)
                     if result.get("reaped"):
@@ -732,7 +736,7 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
                     log.warning(f"Reap stale runtimes failed: {e}")
 
         h["reap_task"] = asyncio.create_task(_reap_stale_loop())
-        log.info("Reap stale runtimes loop started (60s)")
+        log.info(f"Reap stale runtimes loop started ({STALE_SCAN_INTERVAL_S}s)")
     except Exception as e:
         log.warning(f"Reap stale runtimes loop start failed: {e}")
 
