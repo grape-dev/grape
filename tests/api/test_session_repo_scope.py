@@ -370,3 +370,36 @@ def test_resolve_failure_keeps_session_repo_allowed(monkeypatch):
     monkeypatch.setattr(srs, "record_denied", lambda *a: (_ for _ in ()).throw(AssertionError("不应拒绝本仓")))
     _mode(monkeypatch, srs.MODE_ENFORCE)
     srs.check_session_repo_scope(_user(), SESSION_REPO)
+
+
+# ─────────────── git 传输层：关联仓 push 必须是写通道里被拒的一员 ───────────────
+
+def test_repo_push_capability_is_not_granted_to_linked_repos(monkeypatch):
+    assert srs.CAP_REPO_PUSH not in srs.LINKED_ALLOWED_CAPABILITIES
+    _stub_chain(monkeypatch)
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    detail = _expect_403(lambda: srs.check_session_capability(_user(), LINKED_REPO, srs.CAP_REPO_PUSH))
+    assert detail["capability"] == srs.CAP_REPO_PUSH
+    assert detail["reason"] == srs.REASON_CAPABILITY_NOT_ALLOWED
+
+
+def test_session_repo_push_stays_allowed():
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        _mode(monkeypatch, srs.MODE_ENFORCE)
+        # 会话仓不受能力闸限制（保持既有全能力）
+        srs.check_session_capability(_user(), SESSION_REPO, srs.CAP_REPO_PUSH)
+    finally:
+        monkeypatch.undo()
+
+
+def test_git_proxy_gates_receive_pack_before_upstream():
+    """源级守卫：git_proxy 的 receive-pack 必须在换取上游凭据之前过能力闸。"""
+    import inspect
+
+    from src.api import git_proxy as gp
+
+    src = inspect.getsource(gp._proxy)
+    assert "git-receive-pack" in src and "check_session_capability" in src
+    gate = src.index("check_session_capability(user, repo_key, CAP_REPO_PUSH)")
+    assert gate < src.index("_repo_token("), "能力闸必须在上游凭据之前"

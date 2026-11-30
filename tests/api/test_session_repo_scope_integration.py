@@ -399,3 +399,55 @@ def test_resolve_failure_denies_linked_and_counts(monkeypatch, env):
     # 本仓不依赖关联仓解析：仍然放行
     status2, _ = _call(lambda: api.get_repo_info("demo", "main", user, "gitcode"))
     assert status2 == 200
+
+
+# ───────────────── 行为级：关联仓 push 经 git 代理必须 403 且不触上游 ─────────────────
+
+def _proxy_client(monkeypatch, gp, user, upstream):
+    """把 gp.router 挂到最小 app 上，只桩「取 token / 取 URL / 上游传输」，判定链全真。"""
+    import base64
+
+    import httpx
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(gp, "_user_from_token", lambda token: dict(user))
+    monkeypatch.setattr(gp, "_repo_token", lambda owner, repo, u, provider: "UPSTREAM-TOKEN")
+    monkeypatch.setattr(gp, "clone_url", lambda rk: f"https://up.example/{rk}")
+    monkeypatch.setattr(gp, "clone_auth_header", lambda rk, tok: "Basic UPSTREAM")
+    monkeypatch.setattr(gp, "_UPSTREAM_TRANSPORT", httpx.MockTransport(upstream))
+
+    app = FastAPI()
+    app.include_router(gp.router)
+    cred = base64.b64encode(f"tko:{user['token']}".encode()).decode()
+    return TestClient(app), {"Authorization": f"Basic {cred}"}
+
+
+def test_git_proxy_denies_linked_push_and_allows_own_repo(monkeypatch, env):
+    user, _calls = env
+    from src.api import git_proxy as gp
+
+    hits = []
+
+    def upstream(request):
+        import httpx
+        hits.append(request.url.path)
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    client, headers = _proxy_client(monkeypatch, gp, user, upstream)
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+
+    # 关联仓 push：403，且一次上游都没打
+    r = client.post("/api/git-proxy/demo/skills.git/git-receive-pack", headers=headers, content=b"pack")
+    assert r.status_code == 403, r.text
+    assert hits == [], "拒绝必须发生在上游之前"
+
+    # 关联仓读（upload-pack）仍然放行：只关写通道，不误伤 fetch
+    r2 = client.post("/api/git-proxy/demo/skills.git/git-upload-pack", headers=headers, content=b"want")
+    assert r2.status_code == 200, r2.text
+    assert len(hits) == 1
+
+    # 本仓 push 不受影响
+    r3 = client.post("/api/git-proxy/demo/main.git/git-receive-pack", headers=headers, content=b"pack")
+    assert r3.status_code == 200, r3.text
+    assert len(hits) == 2
