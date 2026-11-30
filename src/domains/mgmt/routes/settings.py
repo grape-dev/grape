@@ -1314,6 +1314,12 @@ def get_agent_runtimes(user: dict = Depends(require_org_member), page: int = 1, 
         if not _visible_credential(cid, cred["scope"], cred["owner_name"], cred["owner_id"], from_repo_key(cred.get("repo_key", ""))):
             continue
         if cid == 0:
+            # Issue #4807：本机直连行只有「已安装」才是真实引擎。未安装/已卸载的残留行
+            # 与建库默认种子锚行同样落库（installed=0），此处不得进引擎列表——隐藏判据
+            # 只认 installed，不看健康态；DB 行保留（不物理删除），重新探测后 installed
+            # 回正，同一行自动恢复（id 稳定）。
+            if not rt.get("installed"):
+                continue
             # 本机引擎行可能绑定了已删除用户的 owner_id，需校验用户是否仍存在
             rt_owner = (rt.get("owner_id") or "").strip()
             if rt_owner and rt_owner not in valid_users:
@@ -1899,10 +1905,22 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
     # 过滤空设备（无引擎且非 active 凭据）
     devices = [d for d in devices if d.get("runtimes") or (d.get("credential_id", 0) > 0 and d.get("credential_status") == "active")]
 
-    # 本机设备 health 修正
+    # 本机设备 health 修正（本机设备判定复用单一来源 engine_mounts_to_credential：
+    # credential_id=0 + host_name 为空 → 设备名即 engine_host()）
     for d in devices:
-        if d.get("device_name") == _local_hostname:
+        if _mounts_to(0, None, d.get("device_name", "")):
             d["health"] = "online" if any(rt.get("health") == "online" for rt in d.get("runtimes", [])) else "offline"
+
+    # Issue #4807：自注册本机 host 凭据设备同样按「无已安装引擎」整卡剔除。
+    # 真实部署里本机既是 worker（runtime_credentials.device_name = engine_host()，
+    # status=active）又是引擎宿主机：本机引擎全部未安装时，凭据卡片会以 runtimes=[]
+    # 走过上面的「空设备过滤」凭据豁免，留下空卡片。整卡剔除判据：设备为本机 host 设备
+    # 且其挂载引擎中无任何 installed=1。本机 host 判定复用单一来源
+    # engine_mounts_to_credential / local_engine_device_name，不新增裸字符串比较。
+    # 凭据行与 runtime 行一律保留（不物理删除）；引擎重装后 installed 回正、卡片自动恢复。
+    devices = [d for d in devices
+               if not (_mounts_to(0, None, d.get("device_name", ""))
+                       and not any(bool(rt.get("installed")) for rt in d.get("runtimes", [])))]
 
     return devices
 
