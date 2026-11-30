@@ -595,8 +595,12 @@ app.include_router(admin_router)
 
 # Issue-45 M3：Git 仓库统一接口（provider 白名单资源端点；prefix=/api/git-repo）
 from src.api.git_repo_api import router as git_repo_router
+from src.api.git_proxy import router as git_proxy_router
 
 app.include_router(git_repo_router)
+# P0-1：Git smart-HTTP 代理（tko_ Basic Auth → 服务端 bot PAT）。
+# 四进程只有本进程挂载；此前只挂在单体 main.py，导致 3000 实测 404。
+app.include_router(git_proxy_router)
 
 # 运行域用户面路由（设计 §5.5 跨进程分配）
 from src.domains.runtime.routes import events, chat, issues, pipeline, task_logs, runtime

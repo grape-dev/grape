@@ -724,8 +724,10 @@ app.include_router(admin_router)
 
 # Issue-45 M3：Git 仓库统一接口（provider 白名单资源端点；prefix=/api/git-repo，与 grape 托管 repos.py 区分）
 from src.api.git_repo_api import router as git_repo_router
+from src.api.git_proxy import router as git_proxy_router
 
 app.include_router(git_repo_router)
+app.include_router(git_proxy_router)
 
 app.include_router(dashboard.router)
 

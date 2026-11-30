@@ -177,6 +177,24 @@ def clone_url(repo_key: str) -> str:
     return f"https://{clone_host(provider)}/{owner}/{repo}.git"
 
 
+def proxy_clone_url(repo_key: str, base_url: str) -> str:
+    """接管客户端使用的 Git smart-HTTP 代理地址（P0-1）。
+
+    客户端只拿 tko_（Basic 密码），上游 bot PAT 由服务端代理注入。base_url 由部署
+    配置（GRAPE_GIT_PROXY_BASE）提供；不在这里猜公网域名。
+    """
+    from src.kernel.repo_key import parse_repo_key
+
+    provider, owner, repo = parse_repo_key(repo_key or "")
+    if not owner or not repo:
+        raise CloneEndpointError(provider or "?", f"repo_key 无法解析: {repo_key!r}",
+                                 code="repo_key_invalid")
+    _base = str(base_url or "").rstrip("/")
+    if not _base:
+        raise CloneEndpointError(provider or "?", "代理 base_url 为空", code="proxy_base_missing")
+    return f"{_base}/api/git-proxy/{owner}/{repo}.git"
+
+
 def clone_params(repo_key: str) -> dict:
     """clone 三要素（供 repogit / 沙箱 / 接管 / CLI 一次券共用）。
 

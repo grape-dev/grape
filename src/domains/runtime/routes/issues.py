@@ -2489,10 +2489,14 @@ def _takeover_review_context(user: dict, cursor) -> dict:
         raise HTTPException(status_code=403, detail={
             "code": 403, "message": "接管 token 缺少接管会话标识，不能做 review 决策"})
     _task_id = _sk[len(_prefix):]
+    _uid = str(user.get("id") or "").strip()
+    if not _task_id or not _uid or _uid == "0":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管 token 缺少用户/任务标识，review 决策被拒绝"})
     try:
         cursor.execute(
             "SELECT id, task_id, repo_key, issue_id, agent_type, status FROM takeover_sessions "
-            "WHERE task_id=? ORDER BY created_at DESC LIMIT 1", (_task_id,))
+            "WHERE task_id=? AND user_id=? ORDER BY created_at DESC LIMIT 1", (_task_id, _uid))
         _r = cursor.fetchone()
     except Exception:
         raise HTTPException(status_code=403, detail={
@@ -2532,6 +2536,17 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
         # ① 自己名下 active 接管会话；② 会话仓库与目标 issue 同仓；③ 会话绑定的就是该 issue。
         # target=done 仍 400（调用点闸）——接管也不给终态通道。
         _tko = _takeover_review_context(user, _db.cursor())
+        # S-4：finish 申请后等待用户确认，review 决策也冻结（不能借 review-pass 改状态）。
+        try:
+            from src.domains.runtime import public as _rt_finish
+            if _rt_finish.takeover_finish_requested_any(str(_tko.get("task_id") or "")):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "takeover_finish_pending_read_only",
+                    "message": "接管已申请 finish，等待用户确认；确认前不能再做 review 决策"})
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断正常 review
+            log.warning("takeover review finish check failed: %s", e)
         _tko_repo = str(_tko.get("repo_key") or "")
         _tko_issue = str(_tko.get("issue_id") or "").lstrip("#").strip()
         # Issue #4359（QA round-10 恢复）：接管会话的 agent_type 必须也在 devops
@@ -2543,7 +2558,7 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
                 "message": f"接管会话 agent_type={_tko_agent} 不在本接口范围（devops agent）"})
         with _dl:
             c = _db.cursor()
-            c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage "
+            c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
                       "FROM issue WHERE id=?", (issue_id,))
             _r = c.fetchone()
         if not _r:
@@ -2554,8 +2569,18 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
             raise HTTPException(status_code=403, detail={
                 "code": 403,
                 "message": f"该接管 token 仅限本 issue（#{_tko_issue or '?'}），不能操作 #{str(_r[2] or '').lstrip('#').strip() or '?'}"})
+        # 场景收口：review 决策只归当前 pending_review 节点 owner，不写死 qa；
+        # owner_agent 为空/哨兵（pipeline 等）时保持兼容，不额外拦。
+        _owner = str(_r[8] or "").strip().lower()
+        # vod 是历史 pending_review 行常见的默认 owner（未真正 set_issue_stage），
+        # 作为兼容哨兵；真实场景节点 owner 仍严格匹配。
+        if _owner in _DEV_OPS_AGENTS and _owner != "vod" and _owner != _tko_agent:
+            raise HTTPException(status_code=403, detail={
+                "code": 403,
+                "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_tko_agent}"})
         return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2],
                 "assignee": _r[3], "user_id": _r[4], "title": _r[5], "status": _r[6],
+                "stage": _r[7], "owner_agent": _r[8] or "",
                 "auth_type": "takeover", "takeover": _tko}
     _agent = user.get("agent_type") or ""
     if _agent not in _DEV_OPS_AGENTS:
@@ -2565,16 +2590,21 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
         raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 缺少仓库作用域"})
     with _dl:
         c = _rt_db.cursor()
-        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage "
+        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
                   "FROM issue WHERE id=?", (issue_id,))
         _r = c.fetchone()
     if not _r:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     if _r[1] and to_repo_key(_r[1]) != to_repo_key(_repo):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
+    _owner = str(_r[8] or "").strip().lower()
+    if _owner in _DEV_OPS_AGENTS and _owner != "vod" and _owner != str(_agent).lower():
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": f"review 决策必须由当前待审核节点 owner={_owner} 执行，token agent_type={_agent}"})
     return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2], "assignee": _r[3] or "",
             "user_id": _r[4] or 0, "title": _r[5] or "", "status": _r[6] or "",
-            "stage": _r[7] or ""}
+            "stage": _r[7] or "", "owner_agent": _r[8] or ""}
 
 # ===== Issue #2695（#2695 移植）：pending-review 的 issue_id 前置校验（空/非法 → 400，不再误导性 405/422）=====
 
@@ -2618,6 +2648,10 @@ async def issue_pending_review(issue_id: int, body: TaskPendingReviewBody,
                                _issue_id_check: None = Depends(_require_numeric_issue_id),
                                user: dict = Depends(get_current_user_or_api_key)):
     """Agent 显式提交阶段审核点 → status=pending_review（不改 stage）。"""
+    # tko_ 只承接 review 决策；不能反向把 issue 置为 pending_review（Issue #4359 边界）。
+    if str(user.get("auth_type") or "") == "takeover":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "接管 token 不能调用 pending-review（仅 review-pass/reject）"})
     from src.api.issues_center import _ensure_task_conversation
     from src.kernel.session_manager import db as _db, db_lock as _dl, add_message as _add
 
@@ -2693,6 +2727,7 @@ class _ReviewRejectBody(BaseModel):
     target: str = "processing"   # processing | awaiting_input
     reason: str = ""
 
+
 def _review_outcome(_out: str) -> tuple:
     """拆分内部审核结果码为 (result, reason)。
 
@@ -2730,6 +2765,8 @@ def _audit_review_decision(it: dict, user: dict, decision: str, target: str,
                           "takeover_session_id": _tko.get("session_id") or ""})
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断审核决策
         log.warning(f"[review-decide] audit failed #{it.get('issue_number')}: {e}")
+
+
 
 
 @router.post("/{issue_id}/review-pass", operation_id="issues_review-pass",

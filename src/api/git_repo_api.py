@@ -38,7 +38,88 @@ from src.domains.mgmt.idempotency import (MSG_IDEMPOTENCY_IN_FLIGHT,
                                            MSG_IDEMPOTENCY_KEY_CONFLICT,
                                            IdempotentAPIRoute)
 
-router = APIRouter(prefix="/api/git-repo", tags=["git-repo"], route_class=IdempotentAPIRoute)
+_TAKEOVER_ALLOWED_MUTATIONS = (
+    # 干活动作：建 PR / 评论。其余 mutating 一律默认拒绝。
+    ("POST", re.compile(r"/pulls$")),
+    ("POST", re.compile(r"/pulls/[^/]+/comments$")),
+    ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$")),
+    ("POST", re.compile(r"/issues/[^/]+/comments$")),
+    ("PATCH", re.compile(r"/issues/[^/]+/comments/[^/]+$")),
+)
+
+
+def _takeover_mutation_allowed(method: str, path: str) -> bool:
+    """tko_ 是否允许该 mutating 请求（纯函数，测试可直接锁策略）。"""
+    _m = str(method or "").upper()
+    if _m in ("GET", "HEAD", "OPTIONS"):
+        return True
+    _p = str(path or "")
+    return any(_m == m and pat.search(_p) for m, pat in _TAKEOVER_ALLOWED_MUTATIONS)
+
+
+def _audit_takeover_write(request: Request, user: dict, result: str) -> None:
+    """P0-2 审计：tko_ 的每个 mutating 尝试（放行/拒绝）都留痕，不含 token。"""
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        _sk = str(user.get("session_key") or "")
+        _mgmt_public.log_audit(
+            "git_repo_write",
+            user_id=user.get("id") or 0,
+            operator_id=user.get("id") or 0,
+            detail={"repo_key": user.get("repo_key") or "",
+                    "session_key": _sk,
+                    "task_id": _sk.split(":", 1)[-1],
+                    "method": request.method,
+                    "path": request.url.path,
+                    "result": result,
+                    "request_id": request.headers.get("x-request-id", "")})
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断写路径
+        log.warning("takeover write audit failed: %s", e)
+
+
+def _deny_takeover_mutations(request: Request,
+                             user: dict = Depends(get_current_user_or_api_key)) -> None:
+    """tko_ 默认拒绝一切治理/管理写动作，只放行 allowlist。
+
+    架构评审 P0-2：`_repo_token` 只有同仓 + active 两道闸，tko_ 仍可 merge/close/
+    patch/delete/clean。这里在 router 级做「默认拒绝」，新增 mutating 路由自动被拒，
+    不依赖逐端点补丁。tk_/grape_/JWT 不受影响。
+    """
+    if str(user.get("auth_type") or "") != "takeover":
+        return
+    # 读请求不走写审计：router 级依赖挂在所有路由上，GET/HEAD 不该刷 git_repo_write。
+    if str(request.method or "").upper() in ("GET", "HEAD", "OPTIONS"):
+        return
+    if _takeover_mutation_allowed(request.method, request.url.path):
+        # S-4：finish 申请后进入等待用户确认，tko_ 只能读；不得再建 PR/评论。
+        try:
+            from src.domains.runtime import public as _rt_public
+            _task_id = str(user.get("session_key") or "").split(":", 1)[-1]
+            if _rt_public.takeover_finish_requested_any(_task_id):
+                _audit_takeover_write(request, user, "denied_finish_pending")
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "takeover_finish_pending_read_only",
+                    "message": "接管已申请 finish，等待用户确认；确认前不能再写 PR/评论"})
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断正常写路径
+            log.warning("takeover finish check failed: %s", e)
+        _audit_takeover_write(request, user, "allowed")
+        return
+    _audit_takeover_write(request, user, "denied")
+    log.warning(
+        "takeover_governance_denied method=%s path=%s session_key=%s",
+        request.method, request.url.path, user.get("session_key") or "")
+    raise HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": "takeover_governance_denied",
+        "message": ("接管 token 只能建 PR/评论；"
+                    "merge、close、patch state、删评论、清 artifacts 需用户级凭据"),
+    })
+
+
+router = APIRouter(prefix="/api/git-repo", tags=["git-repo"], route_class=IdempotentAPIRoute,
+                   dependencies=[Depends(_deny_takeover_mutations)])
 
 
 def _write_idempotency_contract() -> dict:

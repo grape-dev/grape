@@ -2289,6 +2289,7 @@ __all__ = ['reconcile_pipeline_progress', 'create_task_via_issue',
            "event_routing_payload",
            # 接管会话状态（src/api/git_repo_api.py；takeover_sessions 本域）
            "takeover_session_status_any",
+           "takeover_finish_requested_any",
            # 接管会话心跳（src/domains/mgmt/routes/takeover.py；takeover_sessions 本域）
            "takeover_touch_updated_at_any",
            # 账号注销前置：在制任务数（src/domains/mgmt/routes/grape_auth.py；agent_tasks 本域）
@@ -3627,6 +3628,10 @@ _ANY_QUERIES: dict[str, str] = {
     "takeover_session_status_by_task": (
         "SELECT status FROM takeover_sessions WHERE task_id=? "
         "ORDER BY created_at DESC LIMIT 1"),
+    # S-4：finish 申请后只读判定（任意拓扑；无行/0 = 未申请）
+    "takeover_finish_requested_by_task": (
+        "SELECT finish_requested_at FROM takeover_sessions WHERE task_id=? "
+        "ORDER BY created_at DESC LIMIT 1"),
     # 接管会话心跳（src/domains/mgmt/routes/takeover.py 的 progress 端点）：
     # 列名与 WHERE 逐字照抄原直发句，只按主键覆写 updated_at。
     "takeover_touch_updated_at": (
@@ -3798,6 +3803,13 @@ def qa_gate_latest_pr_payload_any(repo_key: str, issue_tags) -> Any | None:
 # 主库，三库拆分后 api 进程库没有该表（视图 0 → 1146），校验落到 `except → 503`
 # 把**所有**接管态仓库操作打成 503。下面这条只按 task_id 取最近一条会话的 status；
 # 「active 才放行」的状态机判定与 403/503 文案仍留调用方。
+
+def takeover_finish_requested_any(task_id: str) -> bool:
+    """该任务最近一条接管会话是否已申请 finish（>0 表示等待用户确认，写操作应冻结）。"""
+    _task = "" if task_id is None else str(task_id)
+    _row = read_one_any("takeover_finish_requested_by_task", (_task,))
+    return bool(_row and int(_row[0] or 0) > 0)
+
 
 def takeover_session_status_any(task_id: str) -> str | None:
     """该任务最近一条接管会话的状态（任意拓扑）；无行回 None。
@@ -5585,6 +5597,13 @@ def invalidate_clone_identity(provider: str, token: str = "") -> None:
     from src.domains.runtime.vcs.clone_identity import invalidate as _impl
 
     _impl(provider, token)
+
+
+def proxy_clone_url(repo_key: str, base_url: str) -> str:
+    """Git smart-HTTP 代理地址（P0-1 契约出口，供 mgmt 换券端点渲染）。"""
+    from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _impl
+
+    return _impl(repo_key, base_url)
 
 
 def clone_auth_header(repo_key: str, token: str) -> str:
