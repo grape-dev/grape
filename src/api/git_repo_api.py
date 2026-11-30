@@ -1058,10 +1058,12 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         if tok:
             return _IdentToken(tok, _ident)
     else:
-        tok = _bot()
+        # 自主 worker（tk_）有任务所属用户时优先用本人 token；
+        # 只有任务没有可用用户凭据时，才回落到仓库 bot token。
+        tok = _user()
         if tok:
             return _IdentToken(tok, _ident)
-        tok = _user()
+        tok = _bot()
         if tok:
             return _IdentToken(tok, _ident)
     # Issue #4351：写失败必须可归因——原实现把「链上异常」与「根本没有任何凭据」
