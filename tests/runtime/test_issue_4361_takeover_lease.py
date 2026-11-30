@@ -22,6 +22,7 @@ from src.api.main import app
 from src.domains.runtime.engine import takeover as svc
 from src.domains.runtime.engine import cleanup as _cleanup_mod
 from src.domains.runtime.engine import sweep_takeover_lease as sweep_mod
+from src.kernel.auth_sdk.auth_token import TAKEOVER_TOKEN_MAX_TTL
 from src.kernel.session_manager import db as _proc_db, db_lock as _proc_lock
 
 REPO = "gitcode:lease/i4361"
@@ -129,6 +130,18 @@ def _session_row():
 # 1) 会话创建：租约三字段 + 代际单调
 # ===========================================================================
 
+def test_start_rejects_host_mismatch(client):
+    """S-6：同一会话的 host 绑定不能被另一台 host 继承。"""
+    _seed()
+    body = _start(client)
+    assert body.get("takeover_id")
+    r = client.post("/api/takeover/sessions", json={
+        "repo_key": REPO, "issue_number": str(ISSUE), "platform": "dsh", "host": "other-host",
+    })
+    assert r.status_code == 403, r.text
+    assert "host_mismatch" in r.text or "host" in r.text
+
+
 def test_start_writes_lease_and_generation(client):
     _seed()
     body = _start(client)
@@ -190,6 +203,39 @@ def test_progress_renews_lease(client):
     assert r.status_code == 200, r.text
     lease = _get("SELECT lease_expires_at FROM takeover_sessions WHERE id=?", (sid,))[0]
     assert int(lease) > int(time.time())
+
+
+def test_progress_auto_renews_short_token(client):
+    """P1/TTL：progress 在剩余 <15min 时自动续到 now+1h，不换 token 字符串。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    now = int(time.time())
+    issued = now - 100
+    _exec("UPDATE takeover_sessions SET token_issued_at=?, token_expires_at=?, "
+          "lease_expires_at=? WHERE id=?", (issued, now + 600, now + 600, sid))
+    r = client.post(f"/api/takeover/sessions/{sid}/progress",
+                    json={"messages": [{"type": "text", "content": "hi"}], "summary": "heartbeat"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body.get("renew") or {}).get("renewed") is True, body
+    exp = int(_get("SELECT token_expires_at FROM takeover_sessions WHERE id=?", (sid,))[0])
+    assert exp >= now + 3500
+    assert exp <= issued + TAKEOVER_TOKEN_MAX_TTL + 2
+
+
+def test_progress_does_not_renew_long_token(client):
+    """P1/TTL：剩余 >15min 不续，避免每个心跳都写库。"""
+    _seed()
+    sid = _start(client)["takeover_id"]
+    now = int(time.time())
+    _exec("UPDATE takeover_sessions SET token_issued_at=?, token_expires_at=? WHERE id=?",
+          (now, now + 3000, sid))
+    r = client.post(f"/api/takeover/sessions/{sid}/progress",
+                    json={"messages": [{"type": "text", "content": "hi"}], "summary": "ok"})
+    assert r.status_code == 200, r.text
+    assert (r.json().get("renew") or {}).get("renewed") is False
+    exp = int(_get("SELECT token_expires_at FROM takeover_sessions WHERE id=?", (sid,))[0])
+    assert exp == now + 3000
 
 
 def test_attach_renews_lease(client):
@@ -592,11 +638,11 @@ def test_idempotent_finish_keeps_existing_terminal_event(client):
 # ===========================================================================
 
 def test_reconnect_ttl_is_capped_by_token_issued_at(client):
-    """P0：重连不能按 now+12h 重签；只能签到首次签发 + 24h 为止。"""
+    """P0：重连不能按 now+1h 重签；只能签到首次签发 + 4h 为止。"""
     _seed()
     sid = _start(client)["takeover_id"]
     now = int(time.time())
-    issued = now - 24 * 3600 + 300  # 只剩约 5 分钟
+    issued = now - TAKEOVER_TOKEN_MAX_TTL + 300  # 只剩约 5 分钟
     _exec("UPDATE takeover_sessions SET token_issued_at=?, token_expires_at=?, "
           "lease_expires_at=? WHERE id=?", (issued, now + 300, now + 300, sid))
 
@@ -605,16 +651,16 @@ def test_reconnect_ttl_is_capped_by_token_issued_at(client):
     })
     assert r.status_code == 200, r.text
     exp = int(_get("SELECT token_expires_at FROM takeover_sessions WHERE id=?", (sid,))[0])
-    assert exp <= issued + 24 * 3600 + 2, (exp, issued)
-    assert exp - now <= 305, "重连只能拿到剩余窗口，不能重新拿满 12h"
+    assert exp <= issued + TAKEOVER_TOKEN_MAX_TTL + 2, (exp, issued)
+    assert exp - now <= 305, "重连只能拿到剩余窗口，不能重新拿满 1h"
 
 
-def test_reconnect_rejects_after_twenty_four_hours(client):
-    """P0：总时长已超 24h 时，重连必须拒绝，而不是再签一把新 token。"""
+def test_reconnect_rejects_after_max_ttl(client):
+    """P0：总时长已超 4h 时，重连必须拒绝，而不是再签一把新 token。"""
     _seed()
     sid = _start(client)["takeover_id"]
     now = int(time.time())
-    issued = now - 24 * 3600 - 10
+    issued = now - TAKEOVER_TOKEN_MAX_TTL - 10
     _exec("UPDATE takeover_sessions SET token_issued_at=?, token_expires_at=?, "
           "lease_expires_at=? WHERE id=?", (issued, now + 3600, now + 3600, sid))
 
@@ -717,7 +763,7 @@ def test_external_cancel_reclaims_active_session_and_audits(client, monkeypatch)
     assert svc.abort_active_takeover_for_task(TASK, reason="task_cancelled") is True
 
     row = _get("SELECT status, active_key, generation FROM takeover_sessions WHERE id=?", (sid,))
-    assert row[0] == "aborted", "外部取消必须收口 session，不能等 12h TTL 懒过期"
+    assert row[0] == "aborted", "外部取消必须收口 session，不能等 1h TTL 懒过期"
     assert row[1] is None
     assert int(row[2]) == gen_before + 1, "回收需代际 +1（旧代迟到写入立即 stale_run）"
 
@@ -730,6 +776,15 @@ def test_external_cancel_reclaims_active_session_and_audits(client, monkeypatch)
     assert payload.get("session_id") == sid
     assert payload.get("task_id") == TASK
     assert payload.get("target_event_seq") == SEQ
+
+    _audit_row = _get(
+        "SELECT detail FROM audit_logs WHERE event_type='takeover_aborted' "
+        "ORDER BY seq DESC LIMIT 1")
+    assert _audit_row, "外部取消还要落 audit_logs 哈希链"
+    _audit_detail = json.loads(_audit_row[0] or "{}")
+    assert _audit_detail.get("session_id") == sid
+    assert _audit_detail.get("task_id") == TASK
+    assert _audit_detail.get("actor") == "system/task_cancel"
 
     # 幂等：无 active 会话时是正常路径，返回 False 且不重复写审计
     n_audit = _get("SELECT COUNT(*) FROM events WHERE repo_key=? AND "

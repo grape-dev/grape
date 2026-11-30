@@ -44,8 +44,11 @@ def env(monkeypatch):
         app.dependency_overrides[get_current_user_or_api_key] = lambda: user
 
     _set(_takeover_user())
+    monkeypatch.setenv("GRAPE_GIT_PROXY_BASE", "https://proxy.example.com")
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token",
                         lambda **_kw: BOT_TOKEN)
+    from src.domains.mgmt import repo_bot_status as _rbs
+    monkeypatch.setattr(_rbs, "probe_bot_token", lambda *a, **k: "ok")
     monkeypatch.setattr(repos_mod, "_takeover_session_status", lambda _tid: "active")
     yield TestClient(app), _set
     app.dependency_overrides.clear()
@@ -55,14 +58,35 @@ def _get(client):
     return client.get(f"/api/repos/{OWNER}/{REPO}/git-credential")
 
 
-def test_takeover_token_gets_credential(env):
-    """tko_ 正向：同仓 + 会话 active → 返回平台凭据。"""
+def test_takeover_token_gets_proxy_credential(env):
+    """tko_ 正向：同仓 + 会话 active → 只拿代理地址 + tko_，不拿 bot PAT。"""
     client, _ = env
     r = _get(client)
     assert r.status_code == 200
     body = r.json()
-    assert body["password"] == BOT_TOKEN
-    assert body["clone_url"] == f"https://gitcode.com/{OWNER}/{REPO}.git"
+    assert body["password"] == "tko_x"
+    assert body["username"] == "tko"
+    assert body["clone_url"] == f"https://proxy.example.com/api/git-proxy/{OWNER}/{REPO}.git"
+    assert body["auth_mode"] == "git_proxy"
+    assert BOT_TOKEN not in str(body)
+
+
+def test_takeover_without_proxy_fails_closed(env, monkeypatch):
+    """未配置代理地址时拒绝下发 bot PAT。"""
+    client, _ = env
+    monkeypatch.delenv("GRAPE_GIT_PROXY_BASE", raising=False)
+    r = _get(client)
+    assert r.status_code == 503
+    assert r.json()["detail"]["error_code"] == "GIT_PROXY_NOT_CONFIGURED"
+
+
+def test_takeover_finish_pending_blocks_credential(env, monkeypatch):
+    client, _ = env
+    monkeypatch.setattr("src.domains.runtime.public.takeover_finish_requested_any",
+                        lambda _task: True)
+    r = _get(client)
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "takeover_finish_pending_read_only"
 
 
 def test_takeover_token_cross_repo_forbidden(env):

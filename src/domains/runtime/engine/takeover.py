@@ -1618,10 +1618,13 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
 
     # clone 地址单点派生（平台卡 host）；过去写死 gitcode.com，非 gitcode 仓的接管
     # 会给 agent 一个错平台的 clone_url。派生失败留空优于给错地址。
+    _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
     try:
         from src.domains.runtime.vcs.clone_endpoint import clone_url as _clone_url
+        from src.domains.runtime.vcs.clone_endpoint import proxy_clone_url as _proxy_url
 
-        _bundle_clone_url = _clone_url(repo_key)
+        # P0-1：配置了代理地址时，客户端 clone/push 只走代理，不直连上游、不拿 bot PAT。
+        _bundle_clone_url = _proxy_url(repo_key, _proxy_base) if _proxy_base else _clone_url(repo_key)
     except Exception as _clone_err:
         log.warning(f"takeover: clone endpoint resolve failed ({repo_key}): {_clone_err}")
         _bundle_clone_url = ""
@@ -1639,6 +1642,16 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
         log.debug(f"takeover: clone username source={_cu_src}")
     except Exception as _cu_err:  # noqa: BLE001
         log.warning(f"takeover: clone username resolve failed ({repo_key}): {_cu_err}")
+    if _proxy_base:
+        # 代理 Basic Auth 的用户名固定 tko；密码就是 tko_，不暴露上游账号。
+        _bundle_clone_user = "tko"
+        # P0-1：代理模式下客户端不再需要上游 bot PAT；从下发 env 中剔除同类键，
+        # 避免“代理已开、旧 env 仍把 PAT 带到客户端”的假收口。
+        for _k in list(env):
+            _ku = str(_k).upper()
+            if (_ku.startswith("BOT_") or _ku.endswith("_BOT_TOKEN")
+                    or _ku in ("GITCODE_TOKEN", "GITHUB_TOKEN", "GITCODE_API_TOKEN")):
+                env.pop(_k, None)
     bundle = {
         "takeover_id": session_id,
         "task": {"id": task.get("id") or "", "repo_key": repo_key, "issue_number": issue_number,
@@ -1746,6 +1759,12 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         # 不校验就会让同仓库其它用户接管他人会话并踢掉对方 token。
         if not _same_user(sess.get("user_id"), user):
             raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+        # S-6：接管会话绑定发起主机；换 host 重连不继承旧 tko_/bundle。
+        _old_host = str(sess.get("host") or "").strip()
+        _new_host = str(host or "").strip()
+        if _old_host and _new_host and _old_host != _new_host:
+            raise TakeoverError(403, "host_mismatch",
+                                f"该接管会话绑定在 host={_old_host}，当前 host={_new_host}")
         return {"reused": True, "session": sess, "bundle": _rebuild_for_session(sess, user)}
 
     task = find_running_task(repo_key, issue_number)
@@ -1825,6 +1844,17 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             if "unique" in msg or "duplicate" in msg:
                 raise TakeoverError(409, "taken_by_other", "该任务已被他人接管")
             raise TakeoverError(500, "start_failed", f"接管会话写入失败：{e}")
+
+        # S-3：接管建会话落审计（哈希链），便于按 session/task/host 追溯。
+        try:
+            from src.domains.mgmt.public import log_audit as _log_audit
+            _log_audit("takeover_started", user_id=_user_key(user.get("id")), operator_id=_user_key(user.get("id")),
+                       detail={"repo_key": repo_key, "session_id": session_id,
+                               "task_id": task_id, "issue_id": issue_id,
+                               "agent_type": task.get("agent_type") or "",
+                               "host": host or "", "generation": _gen})
+        except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断接管
+            log.warning(f"takeover start audit failed session={session_id}: {_ae}")
 
         # Issue #4362：run_id 落 takeover session（列缺失/异常静默降级，不阻断 claim）
         if _run_id:
@@ -1907,9 +1937,9 @@ def takeover_reconnect_ttl(sess: dict, *, now: int | None = None) -> int:
     """重连可签发的 token 剩余 TTL（秒）。
 
     Issue #4361/P0：start 的 reused 分支会 revoke 旧 token 后重签。如果每次都按
-    now + TAKEOVER_TOKEN_TTL 签发，反复重连可以无限延长，绕过 24h 硬上限。
+    now + TAKEOVER_TOKEN_TTL 签发，反复重连可以无限延长，绕过 4h 硬上限。
     这里以会话首次签发时间 ``token_issued_at`` 为锚，重连 TTL 必须同时受
-    12h 默认窗口和 24h 总上限约束；返回 0 表示已经达到总上限，调用方必须拒绝重连。
+    1h 默认窗口和 4h 总上限约束；返回 0 表示已经达到总上限，调用方必须拒绝重连。
     """
     from src.kernel.auth_sdk.auth_token import TAKEOVER_TOKEN_MAX_TTL, TAKEOVER_TOKEN_TTL
 
@@ -1933,7 +1963,7 @@ def _rebuild_for_session(sess: dict, user: dict) -> dict:
     _ttl = takeover_reconnect_ttl(sess)
     if _ttl <= 0:
         raise TakeoverError(409, "max_ttl_reached",
-                            "接管 token 已达 24h 总上限，请重新发起接管")
+                            "接管 token 已达 4h 总上限，请重新发起接管")
     # 旧 token 撤销后重签（同 session_key 会覆盖语义，简单起见直接换一把新的）
     revoke_takeover_token(task["id"])
     tok = issue_takeover_token(task_id=task["id"], repo_key=task.get("repo_key") or "",
@@ -2006,7 +2036,7 @@ def attach_client_session(*, session_id: str, user: dict, client_session: str,
 
 
 def renew_takeover_session(*, session_id: str, user: dict) -> dict:
-    """续期（剩余 <2h 且未到 24h 上限时）。不换 token，只延长 expires_at。
+    """续期（剩余 <15min 且未到 4h 上限时）。不换 token，只延长 expires_at。
 
     Issue #4361：renew 同时是心跳路径 —— 无论 token 是否续期成功都刷新租约；
     token 续期后租约上限随新 token 到期时间抬升。
@@ -2835,6 +2865,15 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
                         "target_event_seq": sess_ctx.get("event_seq"),
                     },
                 )
+                # S-3：除事件流外，再落 mgmt audit_logs（哈希链、180 天），便于安全审计按 session/task 检索。
+                from src.domains.mgmt.public import log_audit as _log_audit
+                _log_audit(
+                    "takeover_aborted", user_id=0, operator_id=0,
+                    detail={"repo_key": str(sess_ctx.get("repo_key") or ""),
+                            "session_id": sid, "task_id": str(task_id),
+                            "event_seq": sess_ctx.get("event_seq"),
+                            "reason": str(reason or "task_cancelled")[:200],
+                            "actor": "system/task_cancel"})
             except Exception as e:  # noqa: BLE001 - 审计失败不阻断回收主路径
                 log.warning(f"takeover: external cancel audit failed session={sid}: {e}")
             return True

@@ -258,7 +258,15 @@ def takeover_progress(session_id: str, body: ProgressBody,
         _lease = svc.renew_takeover_lease(sess) or {}
         if body.summary:
             log.info(f"takeover {session_id} progress: {body.summary[:160]}")
-        return {"ok": True, **res, **({"lease": _lease} if _lease else {})}
+        # 自动续期：progress 是 agent 的既有心跳路径；剩余 <15min 时静默把 token
+        # 延时到 now+1h（4h 硬上限），不换 token 字符串，也不需要客户端再取一次。
+        _renew = {}
+        try:
+            _renew = svc.renew_takeover_session(session_id=session_id, user=user) or {}
+        except Exception as _e:  # noqa: BLE001 - 续期失败不阻断进展上报
+            log.warning(f"takeover progress: auto renew failed: {_e}")
+        return {"ok": True, **res, **({"lease": _lease} if _lease else {}),
+                **({"renew": _renew} if _renew else {})}
     except svc.TakeoverError as e:
         return _err(e)
 

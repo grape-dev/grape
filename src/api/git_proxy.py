@@ -1,0 +1,242 @@
+"""Git smart-HTTP 代理（P0-1）。
+
+客户端只持有 tko_/tk_，通过 Basic Auth 访问本代理；代理在服务端换仓库 bot PAT，
+再流式转发到 GitCode。客户端永远不接触 bot PAT。
+
+端点：
+  GET  /api/git-proxy/{owner}/{repo}.git/info/refs?service=git-upload-pack|git-receive-pack
+  POST /api/git-proxy/{owner}/{repo}.git/git-upload-pack
+  POST /api/git-proxy/{owner}/{repo}.git/git-receive-pack
+
+边界：
+  - 只支持标准 Git smart HTTP（HTTPS）；不支持 SSH / LFS（后续单独加）。
+  - 复用 `_repo_token` 的同仓 + active 校验；不重新实现一套凭据判定。
+  - 代理进程无状态；会话状态每次查 DB，便于多副本。
+"""
+from __future__ import annotations
+
+import base64
+import re
+from typing import AsyncIterator
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from src.api.git_repo_api import _repo_token
+from src.domains.runtime.public import clone_auth_header, clone_url
+from src.kernel.auth_sdk.auth_token import (
+    SESSION_TOKEN_PREFIX,
+    TAKEOVER_TOKEN_PREFIX,
+    verify_session_token,
+    verify_takeover_token,
+)
+from src.kernel.config import log
+from src.kernel.repo_key import parse_repo_key, to_repo_key
+
+router = APIRouter(prefix="/api/git-proxy", tags=["git-proxy"])
+
+#: 测试可替换为 httpx.MockTransport；生产为 None（默认网络栈）。
+_UPSTREAM_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
+_SERVICE_RE = re.compile(r"^git-(upload|receive)-pack$")
+_MAX_TIMEOUT = 600.0
+
+
+def _basic_password(request: Request) -> str:
+    """从 Git Basic Auth 取 password（token）；用户名不参与鉴权。"""
+    auth = request.headers.get("authorization", "")
+    if not auth.lower().startswith("basic "):
+        return ""
+    try:
+        raw = base64.b64decode(auth.split(" ", 1)[1].strip(), validate=True).decode("utf-8")
+    except Exception:
+        return ""
+    _user, _sep, password = raw.partition(":")
+    return password.strip()
+
+
+def _user_from_token(token: str) -> dict:
+    """tko_/tk_ → user dict（字段与 deps.get_current_user_or_api_key 对齐）。"""
+    if token.startswith(TAKEOVER_TOKEN_PREFIX):
+        info = verify_takeover_token(token)
+        if not info:
+            raise HTTPException(status_code=401, detail={
+                "code": 401, "error_code": "TAKEOVER_TOKEN_INVALID",
+                "message": "Invalid or expired takeover token"})
+        return {
+            "id": info["user_id"], "username": "", "token": token,
+            "token_type": "takeover", "auth_type": "takeover",
+            "session_key": info["session_key"], "repo_key": info["repo_key"],
+            "agent_type": info["agent_type"],
+        }
+    if token.startswith(SESSION_TOKEN_PREFIX):
+        info = verify_session_token(token)
+        if not info:
+            raise HTTPException(status_code=401, detail={
+                "code": 401, "error_code": "SESSION_TOKEN_INVALID",
+                "message": "Invalid or expired session token"})
+        return {
+            "id": info["user_id"], "username": "", "token": token,
+            "token_type": "session_token", "auth_type": "session_token",
+            "session_key": info["session_key"], "repo_key": info["repo_key"],
+            "agent_type": info["agent_type"],
+        }
+    raise HTTPException(status_code=401, detail={
+        "code": 401, "error_code": "NOT_LOGGED_IN",
+        "message": "Git proxy requires a tko_/tk_ session token in Basic Auth"})
+
+
+def _repo_from_path(owner: str, repo: str, user: dict) -> tuple[str, str, str]:
+    """路径 → (provider, owner, repo)；repo 允许带 .git 后缀。"""
+    _repo = str(repo or "")
+    if _repo.endswith(".git"):
+        _repo = _repo[:-4]
+    _owner = str(owner or "")
+    _provider = ""
+    if ":" in _owner:
+        _provider, _owner = _owner.split(":", 1)
+    if not _provider:
+        _provider = parse_repo_key(str(user.get("repo_key") or ""))[0] or "gitcode"
+    if not _owner or not _repo:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "INVALID_REPO_FULL_NAME",
+            "message": "owner/repo 不能为空"})
+    return _provider, _owner, _repo
+
+
+def _upstream_headers(request: Request, repo_key: str, token: str) -> dict[str, str]:
+    """保留 Git 协议头，剔除客户端凭据，注入服务端 bot PAT。"""
+    headers: dict[str, str] = {}
+    for k, v in request.headers.items():
+        _k = k.lower()
+        if _k in ("host", "authorization", "connection"):
+            continue
+        headers[k] = v
+    # 不让上游按协商压缩，避免 aiter_raw 与 Content-Encoding 语义打架。
+    headers["accept-encoding"] = "identity"
+    headers["authorization"] = clone_auth_header(repo_key, token)
+    return headers
+
+
+def _response_headers(resp: httpx.Response) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in resp.headers.items():
+        _k = k.lower()
+        if _k in ("content-length", "transfer-encoding", "connection"):
+            continue
+        out[k] = v
+    return out
+
+
+def _audit_access(user: dict, repo_key: str, request: Request, status: int) -> None:
+    """Git 代理访问审计：只落身份/目标/结果，不落 token/PAT。"""
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        task_id = str(user.get("session_key") or "")
+        if ":" in task_id:
+            task_id = task_id.split(":", 1)[1]
+        log_audit(
+            "git_proxy_access",
+            user_id=user.get("id") or 0,
+            operator_id=user.get("id") or 0,
+            ip=request.client.host if request.client else "",
+            detail={
+                "repo_key": repo_key,
+                "session_key": user.get("session_key") or "",
+                "task_id": task_id,
+                "auth_type": user.get("auth_type") or "",
+                "agent_type": user.get("agent_type") or "",
+                "method": request.method,
+                "path": request.url.path,
+                "status": int(status),
+                "request_id": request.headers.get("x-request-id", ""),
+            },
+        )
+    except Exception as e:  # noqa: BLE001 - 审计失败不得阻断 Git 传输
+        log.warning(f"git_proxy audit failed repo={repo_key}: {e}")
+
+
+async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Response:
+    token = _basic_password(request)
+    if not token:
+        return JSONResponse(status_code=401, content={
+            "code": 401, "error_code": "NOT_LOGGED_IN",
+            "message": "Git proxy requires Basic Auth (username=tko, password=tko_)"},
+            headers={"WWW-Authenticate": 'Basic realm="grape-git-proxy"'})
+
+    user = _user_from_token(token)
+    provider, _owner, _repo = _repo_from_path(owner, repo, user)
+    repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
+
+    # S-4：finish 申请后只能读；push 必须等用户确认完成。
+    # 只冻结 push；info/refs 与 upload-pack（clone/fetch）仍可读。
+    if str(user.get("auth_type") or "") == "takeover" and suffix == "git-receive-pack":
+        try:
+            from src.domains.runtime import public as _rt_public
+            _task_id = str(user.get("session_key") or "").split(":", 1)[-1]
+            if _rt_public.takeover_finish_requested_any(_task_id):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "takeover_finish_pending_read_only",
+                    "message": "接管已申请 finish，等待用户确认；确认前不能 push"})
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - 判定失败不阻断读路径
+            log.warning("git_proxy finish check failed: %s", e)
+
+    # 复用现有同仓 + active 校验；返回的 token 只用于服务端出站。
+    upstream_token = str(_repo_token(_owner, _repo, user, provider))
+    base = clone_url(repo_key)
+    url = f"{base}/{suffix}"
+    if request.url.query:
+        url += "?" + request.url.query
+
+    headers = _upstream_headers(request, repo_key, upstream_token)
+    timeout = httpx.Timeout(_MAX_TIMEOUT, connect=15.0, read=_MAX_TIMEOUT)
+    client = httpx.AsyncClient(transport=_UPSTREAM_TRANSPORT, timeout=timeout)
+    try:
+        upstream_req = client.build_request(
+            request.method, url, headers=headers, content=request.stream())
+        resp = await client.send(upstream_req, stream=True)
+    except Exception as e:  # noqa: BLE001 - 上游/网络错误必须可归因
+        await client.aclose()
+        log.warning(f"git_proxy upstream failed repo={repo_key} method={request.method} url={url}: {e}")
+        _audit_access(user, repo_key, request, 502)
+        return JSONResponse(status_code=502, content={
+            "code": 502, "error_code": "GIT_PROXY_UPSTREAM_FAILED",
+            "message": f"Git 代理上游失败（{type(e).__name__}）"})
+
+    log.info("git_proxy access method=%s repo=%s status=%s service=%s",
+             request.method, repo_key, resp.status_code, request.query_params.get("service", ""))
+    _audit_access(user, repo_key, request, resp.status_code)
+
+    async def _body() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in resp.aiter_raw():
+                yield chunk
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(_body(), status_code=resp.status_code,
+                             headers=_response_headers(resp))
+
+
+@router.get("/{owner}/{repo}/info/refs", operation_id="git_proxy_info_refs")
+async def info_refs(owner: str, repo: str, request: Request):
+    service = str(request.query_params.get("service") or "")
+    if not _SERVICE_RE.match(service):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "GIT_PROXY_BAD_SERVICE",
+            "message": "service 必须为 git-upload-pack 或 git-receive-pack"})
+    return await _proxy(request, owner, repo, "info/refs")
+
+
+@router.post("/{owner}/{repo}/git-upload-pack", operation_id="git_proxy_upload_pack")
+async def upload_pack(owner: str, repo: str, request: Request):
+    return await _proxy(request, owner, repo, "git-upload-pack")
+
+
+@router.post("/{owner}/{repo}/git-receive-pack", operation_id="git_proxy_receive_pack")
+async def receive_pack(owner: str, repo: str, request: Request):
+    return await _proxy(request, owner, repo, "git-receive-pack")
