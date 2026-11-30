@@ -43,6 +43,7 @@ function runWatchdog(state) {
     },
   };
   const loginView = {
+    innerHTML: '<div id="loginVueHost"></div>',
     classList: {
       contains: function (c) { return c === 'hid' ? !!state.loginViewHid : false; },
     },
@@ -84,10 +85,13 @@ function runWatchdog(state) {
   assert.ok(typeof timer === 'function', '看门狗必须注册 30s 定时器');
 
   // 触发 30s 回调，记录是否写入了重试入口
-  const before = pageContent.innerHTML;
+  const beforePc = pageContent.innerHTML;
+  const beforeLv = loginView.innerHTML;
   timer();
-  fired.fired = pageContent.innerHTML !== before;
-  fired.html = pageContent.innerHTML;
+  fired.intoPageContent = pageContent.innerHTML !== beforePc;
+  fired.intoLoginView = loginView.innerHTML !== beforeLv;
+  fired.fired = fired.intoPageContent || fired.intoLoginView;
+  fired.html = pageContent.innerHTML + loginView.innerHTML;
   fired.warnLogged = !!fired.warnLogged;
   return fired;
 }
@@ -98,10 +102,17 @@ check('匿名访客停在登录页（卡片已渲染）→ 不误报', function 
   assert.strictEqual(r.warnLogged, false, '不得打 [boot-watchdog] 日志');
 });
 
-check('登录卡模块加载失败（宿主管空）→ 必须报', function () {
+check('登录卡模块加载失败（宿主管空）→ 必须报，且落在登录容器里', function () {
   const r = runWatchdog({ loginShown: true, loginCardRendered: false });
   assert.strictEqual(r.fired, true, '登录卡没渲染出来时必须给重试入口');
+  assert.strictEqual(r.intoLoginView, true, '登录路径下重试入口必须写进可见的 #loginView');
+  assert.strictEqual(r.intoPageContent, false, '#pageContent 此时被 mainView 隐藏，不能写那里');
   assert.strictEqual(r.warnLogged, true, '必须留下 [boot-watchdog] 日志给 RUM');
+});
+
+check('标志为真但宿主节点缺失（模板改名等）→ 必须报', function () {
+  const r = runWatchdog({ loginShown: true, loginCardRendered: null });
+  assert.strictEqual(r.fired, true, '宿主不存在不能被当成「登录卡已渲染」');
 });
 
 check('入口脚本未执行（无标志、loginView 无 hid）→ 必须报', function () {
