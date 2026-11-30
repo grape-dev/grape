@@ -175,6 +175,13 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     provider, _owner, _repo = _repo_from_path(owner, repo, user)
     repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
 
+    # A9：git 传输层与 git-repo 端点同口径。关联仓只授权「建单 + 评论 + 读」，
+    # 所以 receive-pack（代码写通道）在关联仓必须拒绝——否则 tk_ 能绕过能力闸直接 push。
+    # 会话仓不受影响（check_session_capability 只对关联仓判能力）；off 档整段跳过。
+    if suffix == "git-receive-pack":
+        from src.api.session_repo_scope import CAP_REPO_PUSH, check_session_capability
+        check_session_capability(user, repo_key, CAP_REPO_PUSH)
+
     # S-4：finish 申请后只能读；push 必须等用户确认完成。
     # 只冻结 push；info/refs 与 upload-pack（clone/fetch）仍可读。
     if user.get("session_kind") == "takeover" and suffix == "git-receive-pack":

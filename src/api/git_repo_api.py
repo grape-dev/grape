@@ -22,9 +22,23 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Literal
 
 from src.api.deps import get_current_user_or_api_key
-from src.api.auth_caps import (ISSUE_COMMENT, PR_COMMENT, PR_CREATE,
+from src.api.auth_caps import (ISSUE_COMMENT, PR_COMMENT, PR_CREATE, auth_type_of,
                                 SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
                                 has_scope)
+from src.api.session_repo_scope import (
+    CAP_ARTIFACTS_CLEAN,
+    CAP_ISSUES_COMMENT,
+    CAP_ISSUES_COMMENT_EDIT,
+    CAP_ISSUES_CREATE,
+    CAP_ISSUES_UPDATE,
+    CAP_LABELS_WRITE,
+    CAP_MILESTONES_WRITE,
+    CAP_PULLS_COMMENT,
+    CAP_PULLS_UNLINK,
+    CAP_PULLS_WRITE,
+    check_session_capability,
+    check_session_repo_scope,
+)
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.config import log
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
@@ -933,6 +947,20 @@ def _repo_404_note(ident: str, upstream_url: str) -> None:
             _repo_404_state.pop(_k, None)
 
 
+def _capability_guard(owner: str, repo: str, user: dict, provider: str, capability: str) -> None:
+    """Write-endpoint capability gate for linked repositories.
+
+    ``_repo_token`` answers "is this repository inside the token's allowed set";
+    this gate answers "may this caller perform THIS action there". Linked repos
+    only grant issue create / issue comment / read; every other write (issue
+    update or close, PR open or merge, PR comment, label/milestone writes,
+    artifact cleanup) is rejected before any upstream call.
+    """
+    from src.kernel.repo_key import to_repo_key
+
+    check_session_capability(user, to_repo_key(f"{provider}:{owner}/{repo}"), capability)
+
+
 def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     """解析仓库平台 token（git-repo 透传端点共用）。
 
@@ -999,6 +1027,11 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
             raise
         except Exception as e:
             raise HTTPException(status_code=503, detail={"code": 503, "message": f"接管会话校验失败：{e}"})
+
+    if auth_type_of(user) == SESSION_TOKEN:
+        # Session-token repository scope: own repo + linked repos of the task scene.
+        # Inert unless GRAPE_SESSION_REPO_SCOPE=shadow|enforce (default off).
+        check_session_repo_scope(user, rk)
 
     _resolve_errors = []
 
@@ -2068,6 +2101,7 @@ def create_label(owner: str, repo: str, body: LabelCreateBody, user: dict = Depe
     # - LABEL_COLOR_PREFIX_HASH=True（gitcode）→ 必须带 # 前缀（无 # 上游 400
     #   "Color must be a valid color code"）；
     # - 缺省（github 基线）→ 不带 #（带 # 返回 422）。
+    _capability_guard(owner, repo, user, p, CAP_LABELS_WRITE)
     _color = (body.color or "").strip().lstrip("#")
     if _pflag(p, "LABEL_COLOR_PREFIX_HASH"):
         _color = f"#{_color}"
@@ -2562,6 +2596,7 @@ def create_milestone(owner: str, repo: str, body: MilestoneCreateBody,
                      user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #632：字段语义一致 → 直调透传；due_on 走 provider 契约开关归一
     #（必填拦截/格式校验/日期化/datetime 化，见 _milestone_due_on）。
+    _capability_guard(owner, repo, user, p, CAP_MILESTONES_WRITE)
     due_on = _milestone_due_on(p, body.due_on, required=True)
     payload = {k: v for k, v in
                {"title": body.title, "description": body.description,
@@ -2615,6 +2650,7 @@ def create_milestone(owner: str, repo: str, body: MilestoneCreateBody,
 @router.patch("/{owner}/{repo}/milestones/{number}", operation_id="gitrepo_milestones_update", summary="Update milestone", description="Updates a repository milestone by number (title/description/due_on/state; empty fields are not passed through). Partial updates are supported: on upstreams whose PATCH requires non-empty title AND due_on (GitCode only — live-fire evidence; Gitee/GitHub do not declare that constraint), missing fields are automatically backfilled from a read-back of the current milestone, so passing only due_on (or any subset of fields) no longer triggers upstream 400 'title must not be empty' / 'due_on must not be empty'. due_on accepts 'YYYY-MM-DD' or an ISO8601 datetime (GitCode normalizes to the date part as supplied, no timezone conversion; GitHub keeps the datetime); non-ISO input and invalid calendar dates are rejected locally with a readable 400. After writing, on providers with read-back verification declared from live evidence (GitCode/GitHub) the milestone is read back to confirm due_on was persisted (upstream silent-ignore → 422; read-back upstream failure → 502, the write may have succeeded) and the response returns the persisted due_on; `state` is normalized to open/closed (active→open).", openapi_extra=_write_idempotency_contract())
 def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBody,
                      user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _capability_guard(owner, repo, user, p, CAP_MILESTONES_WRITE)
     due_on = _milestone_due_on(p, body.due_on)
     payload = {k: v for k, v in
                {"title": body.title, "description": body.description,
@@ -2786,6 +2822,7 @@ def list_issues(owner: str, repo: str, state: str = Query("open"),
 def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depends(get_current_user_or_api_key),
                  p: str = Depends(_provider)):
     # Issue #372 §30: issue body 追加 grape-auto-comment 标记
+    _capability_guard(owner, repo, user, p, CAP_ISSUES_CREATE)
     _body = body.body or ""
     # Issue #2225 P2（QA 裁定 11-16）：新建 Issue 无目标号可比，但正文主语锚点仍可比对
     # ——首个 `Issue #N` 与当前会话任务不一致（暂存被覆写）→ 409 且无线上写入；
@@ -2852,6 +2889,7 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
                  user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #372 §30: body 字段追加 grape-auto-comment 标记（与 create_issue_comment 一致）
     # 路径 B 场景 actor=用户 → webhook 事件 → 自循环检测标记层需能拦截
+    _capability_guard(owner, repo, user, p, CAP_ISSUES_UPDATE)
     _body = body.body or ""
     # Issue #2225：发布前一致性断言——目标 Issue / 正文主语与当前会话任务不一致 → 409。
     _release_guard_reject(user, operation=f"issues update #{number}", target_issue=number,
@@ -3070,6 +3108,7 @@ def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(g
     - GitHub：PATCH {"state": "closed"}
     - GitCode：PATCH body 必填 repo+title、state 值为 close（reopen/close），title 需先 GET 取回。
     """
+    _capability_guard(owner, repo, user, p, CAP_ISSUES_UPDATE)
     from src.domains.runtime.vcs.api_client import VcsApiClient
     client = VcsApiClient(p, _repo_token(owner, repo, user, p), owner, repo)
     resp = client.close_issue(number)
@@ -3315,6 +3354,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     # Issue #2225 P1（QA 裁定 11-16）：评论正文落上游前过一致性断言——目标 Issue 或正文
     # 主语锚点与当前会话任务不一致（暂存被覆写）→ 409 且无线上写入。讨论区 chat 会话
     # 代发的用户真实回复不经断言（resolve 对 chat fail-open）。
+    _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT)
     _release_guard_reject(user, operation=f"issues comment #{number}", target_issue=number,
                           body=body.body or "", allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
@@ -3345,6 +3385,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                           "comment_id accepts the numeric note_id (recommended) or the hex id returned by the create/list response (compat form, resolved to note_id server-side); other forms return a readable 422.")
 def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: str, body: CommentBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT_EDIT)
     _release_guard_reject(user, operation=f"issues comment #{number}", target_issue=number,
                           body=body.body or "", allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
@@ -3361,6 +3402,7 @@ def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: s
                            "comment_id accepts the numeric note_id or the hex id returned by the create/list response; other forms return a readable 422.")
 def delete_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT_EDIT)
     _token = _repo_token(owner, repo, user, p)
     note_id = _resolve_comment_note_id(p, owner, repo, number, comment_id, _token, scope="issues")
     return _vcs_req(p, "DELETE",
@@ -3387,6 +3429,7 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     # （本函数下方记 "pr" 台账）；存量带标记正文的对账兼容见
     # outbound_ledger.strip_marker / content_hash_md5（两侧同剥离口径，保持不动）。
     # 评论写点（create_pull_comment）的标记保留（#4289/#4060 独立跟踪）。
+    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
     _body = body.body or ""
     related = list(body.related_issue_nums or [])
     # Issue #2225：发布前一致性断言——PR 标题/正文主语/关联 Issue 与当前会话任务不一致 → 409。
@@ -3537,6 +3580,7 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # 永远带标记）。pull_request_updated 回声判定走 outbound_ledger 台账编号键
     # 对账（本函数下方记 "pr" 台账），不依赖正文标记；存量带标记正文的对账
     # 兼容见 outbound_ledger.strip_marker / content_hash_md5（保持不动）。
+    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
     _body = body.body or ""
     # Issue #2225：发布前一致性断言（PR 标题/正文主语与当前会话任务一致）。
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
@@ -3587,6 +3631,7 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
 def unlink_pull_issue(owner: str, repo: str, number: int, issue_number: int,
                       user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #728：关联解除端点（幂等、双参数显式校验——PR 号 + Issue 号均为路径参数）。
+    _capability_guard(owner, repo, user, p, CAP_PULLS_UNLINK)
     _token = _repo_token(owner, repo, user, p)
     if not _pflag(p, "PR_ISSUE_LINK_NATIVE"):
         # 无原生 PR↔Issue 关联存储的平台（GitHub / GitLab / Gitee）幂等 no-op。
@@ -3774,6 +3819,7 @@ def _rebase_merge_failure(exc: HTTPException, owner: str, repo: str,
 def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = None,
                user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #558：merge_method/title 透传（空值过滤，缺省保持 body=None 存量行为）
+    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
     _payload = None
     if body is not None:
         _filtered = {k: v for k, v in
@@ -3946,6 +3992,7 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
 def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #372 R4.1: PR 评论同样追加标记
+    _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
     _body = body.body or ""
     # Issue #2225 P1（QA 裁定 11-16）：PR 评论正文落上游前过一致性断言——正文主语锚点是
     # 其他 Issue（暂存被覆写）→ 409 且无线上写入。PR 号与任务 Issue 号属不同号段空间，
@@ -4197,6 +4244,7 @@ def _write_pull_comment_note(p: str, method: str, owner: str, repo: str, number:
                           "Issue #3821: routes to the same note channel used at create time (/pulls note vs /issues note for merged-PR fallback).")
 def update_pull_comment(owner: str, repo: str, number: int, comment_id: str, body: CommentBody,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
     _token = _repo_token(owner, repo, user, p)
     note_id, scope = _resolve_pull_comment_target(p, owner, repo, number, comment_id, _token)
     return _write_pull_comment_note(p, "PATCH", owner, repo, number, note_id, _token, scope,
@@ -4206,6 +4254,7 @@ def update_pull_comment(owner: str, repo: str, number: int, comment_id: str, bod
 @router.delete("/{owner}/{repo}/pulls/{number}/comments/{comment_id}", operation_id="gitrepo_pulls_comments_delete", summary="Delete PR comment", description="Deletes a PR comment by comment id. Issue #563: CLI self-correction for mis-sent PR comments. comment_id accepts the numeric note_id or the hex id returned by the create/list response (gitcode/gitee: resolved to note_id server-side before DELETE; hex is rejected by those upstreams). Issue #3821: routes to the same note channel used at create time (/pulls note vs /issues note for merged-PR fallback).")
 def delete_pull_comment(owner: str, repo: str, number: int, comment_id: str,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
     _token = _repo_token(owner, repo, user, p)
     note_id, scope = _resolve_pull_comment_target(p, owner, repo, number, comment_id, _token)
     return _write_pull_comment_note(p, "DELETE", owner, repo, number, note_id, _token, scope)
@@ -4409,6 +4458,7 @@ def clean_issue_artifacts_endpoint(owner: str, repo: str, number: int | str, bod
                                    p: str = Depends(_provider)):
     # 2026-11-13 P1-full 实弹：gitee issue ident 为 IK* 字符串——int 路径参数直接 422
     # （与 issues 族其余端点 int | str 口径对齐）。
+    _capability_guard(owner, repo, user, p, CAP_ARTIFACTS_CLEAN)
     body = body or ArtifactCleanBody(dry_run=True, ref='', message='')
     from src.kernel.repo_key import to_repo_key
     from src.domains.runtime.engine.cleanup import ArtifactScope, precheck_issue_artifacts
