@@ -53,4 +53,5 @@ Spec/评级评论与重复 A2A 交办。
 | 在跑去重载体 | 复用 `event_active_guard` | 已有跨进程唯一约束与终态/TTL 释放，最小改动 |
 | 重复触发策略 | 跳过并复用已有执行 | 避免重复产物，Spec 默认口径 |
 | 去重键粒度 | `(repo, issue_id, agent_type)` | 同 Issue 不同阶段可并行 |
-| 陈旧守卫 | 绑定事件已终态/缺失则自动回收重试 | 防止旁路终态写残留守卫长期阻塞 |
+| 陈旧守卫 | 绑定事件已终态/缺失则自动回收重试；超龄 seq=0 在抢占路径 in-band 回收 | 防止旁路终态/崩溃残留守卫长期阻塞 |
+| `force=true` 与在跑守卫冲突 | **设计豁免**：照常派发第二条 running 事件，但落 `event_skipped(reason=force_stage_guard_override)` 审计 | force 是显式人工越权开关，静默拒绝会断链；保留审计使重叠可追溯 |

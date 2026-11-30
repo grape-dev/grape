@@ -442,6 +442,9 @@ def release_event_guard(repo_key: str, issue_id: str, agent_type: str, seq: int)
 _GUARD_TERMINAL_EVENT_STATUSES = frozenset(
     {"completed", "failed", "cancelled", "timeout_failed", "skipped"})
 _GUARD_MISSING_EVENT = "__missing__"
+# seq=0 残留守卫的 in-band 回收年龄：与 purge_stale_event_guards 的 30min TTL 同口径。
+# purge 的 keyset 从 seq>0 起扫，seq=0（已抢占但事件尚未回填即崩溃）永远不会被它清掉。
+_STAGE_GUARD_STALE_SECONDS = 1800
 
 
 def stage_dispatch_key(repo_key: str, issue_id: str, agent_type: str) -> str:
@@ -528,6 +531,28 @@ def claim_stage_guard_on_cursor(c, repo_key: str, issue_id: str, agent_type: str
             (repo_key, iid, agent_type, _now))
         return (c.rowcount == 1), {}
     hseq = int(row[0] or 0)
+    if hseq == 0 and row[1] and str(row[1]) < _utc_now_str(-_STAGE_GUARD_STALE_SECONDS):
+        # QA 复审：seq=0 是「已抢占但事件尚未回填」的极短在途窗口，进程崩溃即残留；
+        # purge_stale_event_guards 只扫 seq>0，无法自愈。这里对超龄 seq=0 做 in-band
+        # 回收并重抢一次，避免只能等 TTL 之外的永久阻塞。
+        c.execute(
+            "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+            "AND agent_type=? AND seq=0",
+            (repo_key, iid, agent_type))
+        c.execute(
+            "INSERT OR IGNORE INTO event_active_guard "
+            "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
+            (repo_key, iid, agent_type, _now))
+        if c.rowcount == 1:
+            return True, {}
+        c.execute(
+            "SELECT seq, created_at FROM event_active_guard "
+            "WHERE repo_key=? AND issue_id=? AND agent_type=? LIMIT 1",
+            (repo_key, iid, agent_type))
+        row = c.fetchone()
+        if not row:
+            return True, {}
+        hseq = int(row[0] or 0)
     if allow_seq and hseq == int(allow_seq):
         return True, {"seq": hseq, "created_at": row[1] or "",
                       "agent": agent_type, "event_type": "", "status": "",
@@ -619,21 +644,23 @@ def detect_concurrent_running_overlaps(audit_window_seconds: int = 600,
                 "WHERE status IN ('running','dispatched') AND created_at >= ? "
                 "GROUP BY repo_key, issue_id, agent_type HAVING COUNT(*) > 1",
                 (lookback,))
-            # 逐行 fetchone（不整批 fetchall）：本函数由调度循环经 to_thread 周期调用，
-            # 避免在请求路径形态上新增 db_lock+bulk-scan 门禁命中。
+            # 外层逐行 fetchone（不在 db_lock 内整批 fetchall，避免 A7 bulk-scan 门禁），
+            # 组内计数用**独立游标** _pc：复用同一 cursor 跑 event_skipped COUNT 会
+            # 覆盖外层 GROUP BY 结果集，导致多重叠组只审计首个（QA 复审必修）。
+            _pc = db.cursor()
             while True:
                 row = c.fetchone()
                 if not row:
                     break
                 repo_key, issue_id, agent_type, n, first_seq, last_seq = row
                 marker = f"%agent={agent_type}%"
-                c.execute(
+                _pc.execute(
                     "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? AND issue_id=? "
                     "AND event_type='dispatch_overlap' "
                     "AND reason='concurrent_running_overlap' AND detail LIKE ? "
                     "AND created_at >= ?",
                     (repo_key, issue_id or "", marker, cutoff))
-                _seen = c.fetchone()
+                _seen = _pc.fetchone()
                 if _seen and int(_seen[0] or 0) > 0:
                     continue
                 found.append({"repo_key": repo_key, "issue_id": issue_id or "",
@@ -3139,8 +3166,9 @@ def purge_stale_comment_dispatch_guards() -> int:
 from src.kernel.runs_dedupe_metrics import dedupe_inc  # noqa: E402 - 模块级计数（架构闸 B-4）
 
 # ====== Issue #4385：PR 审查 fan-out 去重原子抢占守卫 ======
-# 判重扫描（events payload）与事件落库不在同一事务，且 a2a_event 豁免
-# event_active_guard 唯一约束 → 并发相同 webhook 可同时判空并重复派发。
+# 判重扫描（events payload）与事件落库不在同一事务 → 并发相同 webhook 可同时
+# 判空并重复派发（阶段守卫只按 (repo, issue, agent) 互斥，不覆盖同 agent 不同
+# 去重键的在途窗口）。
 # 本守卫以 (repo_key, dedupe_hash) 唯一约束做 INSERT OR IGNORE 原子抢占：
 # 并发同键只有一方 claimed；同一事件两通道复用同一 claim_token 视为自身登记，
 # 不重复留痕。事件账本仍是窗口去重/报告复用的状态来源，本守卫只补 in-flight 互斥。

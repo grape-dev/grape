@@ -641,8 +641,9 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                              scene_id: str, kind: str, info: dict) -> JSONResponse:
     """Issue #1770：派发门禁统一跳过响应（留痕 + 短窗告警 + 结构化字段）。
 
-    覆盖 downstream_running / duplicate_key / active_dispatch 三类跳过；跳过路径
-    先写 event_skipped 再统计告警（跳过次数已落库，upcoming=0 避免重复计数）。
+    覆盖 downstream_running / duplicate_fingerprint / active_dispatch /
+    cross_channel_active，以及兜底 duplicate_key；跳过路径先写 event_skipped
+    再统计告警（跳过次数已落库，upcoming=0 避免重复计数）。
     """
     from src.api.a2a_dispatch_guard import (
         record_skip, detect_dispatch_storm, window_key as _guard_window_key)

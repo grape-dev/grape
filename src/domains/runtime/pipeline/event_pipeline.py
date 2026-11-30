@@ -3884,6 +3884,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         (repo_key, issue_id or "#0", agent_type))
                     _guard_row = _dc.fetchone()
                     result["existing_seq"] = int(_guard_row[0] or 0) if _guard_row else 0
+                    # Issue #5119 P4：seq=0 = 已抢占但事件尚未回填，与 webhook 门禁
+                    # 同口径标注 pending_claim，调用方不把 existing_seq=0 误判为无前序。
+                    result["pending_claim"] = result["existing_seq"] <= 0
                     result["skipped"] = "duplicate_active_task"
                     return result
                 # ② 近窗去重：同 (repo,issue,agent) 且同 event_type 60s 内已存在（含已终态）→ 跳过
@@ -3898,7 +3901,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         "SELECT seq FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
                         "AND event_type=? AND created_at >= ? ORDER BY seq DESC LIMIT 1",
                         (repo_key, issue_id or "#0", agent_type, event_type, _window_floor))
-                    if _dc.fetchone():
+                    _recent_row = _dc.fetchone()
+                    if _recent_row:
                         log.info(f"Pipeline: dedup skip — recent {event_type} event within 60s "
                                  f"for (issue,agent)=({issue_id},{agent_type})")
                         append_skipped_event(repo_key, event_type,
@@ -3908,6 +3912,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? AND agent_type=?",
                             (repo_key, issue_id or "#0", agent_type))
                         _rt_db.commit()
+                        # Spec AC3：去重命中必须返回已有事件 seq（查询已 SELECT 到 seq），
+                        # 早到者可据此复用已有执行，不再只回一个 skipped 字符串。
+                        result["existing_seq"] = int(_recent_row[0] or 0)
                         result["skipped"] = "duplicate_recent_window"
                         return result
                 # ⑧ 去重通过 → 直接 INSERT（不再调 append_event 函数，避免重复加锁开销）

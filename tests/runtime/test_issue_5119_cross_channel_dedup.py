@@ -180,6 +180,30 @@ class TestConcurrentRunningOverlapAudit(A2AGuardTestBase):
                 "AND event_type='dispatch_overlap'", (REPO_KEY, "#5")).fetchone()
         assert row2[0] == row[0]
 
+    def test_multiple_overlap_groups_all_audited(self):
+        # QA 复现缺陷：复用同一 cursor 跑组内计数会覆盖外层 GROUP BY 结果集，
+        # 多重叠组只审计首个。这里造 2 个重叠组，要求两组都落 event_skipped。
+        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import detect_concurrent_running_overlaps
+
+        for iid in ("#5", "#6"):
+            for _ in range(2):
+                append_event(repo_key=REPO_KEY, event_type="issue_updated", title="t",
+                             issue_id=iid, agent_type="issue", status="running",
+                             payload={"issue_number": iid.lstrip("#")})
+        found = detect_concurrent_running_overlaps()
+        mine = {f["issue_id"] for f in found if f["issue_id"] in ("#5", "#6")}
+        assert mine == {"#5", "#6"}, found
+        with db_lock:
+            rows = db.cursor().execute(
+                "SELECT issue_id, COUNT(*) FROM event_skipped WHERE repo_key=? "
+                "AND event_type='dispatch_overlap' "
+                "AND reason='concurrent_running_overlap' GROUP BY issue_id",
+                (REPO_KEY,)).fetchall()
+        audited = {r[0]: r[1] for r in rows}
+        assert audited.get("#5", 0) >= 1, audited
+        assert audited.get("#6", 0) >= 1, audited
+
 
 class TestCrossChannelQueueAndForceOverride(A2AGuardTestBase):
     def setup_method(self, method):
@@ -215,6 +239,27 @@ class TestCrossChannelQueueAndForceOverride(A2AGuardTestBase):
                 "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? "
                 "AND reason='force_stage_guard_override'", (REPO_KEY,)).fetchone()
         assert row[0] >= 1, "force 越过阶段守卫必须留豁免审计"
+
+    def test_force_endpoint_dispatches_overlap_with_exemption_audit(self):
+        # P1 设计豁免（endpoint 级）：force=true 是显式人工越权，抢不到守卫时
+        # 不得静默拒绝，仍落第二条 running 事件；但必须留 force_stage_guard_override
+        # 审计，保证重叠可追溯。
+        client = self._setup()
+        holder_seq = self._seed_running_issue_updated()
+        resp = client.post("/api/a2a", json={
+            "force": True,
+            "agent": "issue",
+            "payload": {"repository": "owner/repo", "account": "owner/repo",
+                        "issue_number": "5", "context": "force overlap"}})
+        assert resp.status_code in (200, 201, 202), resp.text
+        events = self._events_for("issue")
+        assert events, "force=true 必须照常派发，不能静默拒绝"
+        assert any(int(seq) != holder_seq for seq, _ in events), events
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? "
+                "AND reason='force_stage_guard_override'", (REPO_KEY,)).fetchone()
+        assert row[0] >= 1, "endpoint force 越过阶段守卫必须留豁免审计"
 
     def test_queue_true_enqueues_behind_cross_channel_holder(self):
         # P2：显式 queue=true 时跨通道冲突应落 queued 行而非 409 硬拒。

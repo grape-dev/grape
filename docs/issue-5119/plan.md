@@ -11,6 +11,8 @@
   - `INSERT OR IGNORE` 原子抢占；
   - 抢占失败 → 回读 holder；若绑定事件已终态/缺失则回收陈旧守卫并重试一次
     （覆盖直接 SQL 写终态的旁路，避免残留守卫永久阻塞）；
+  - 超龄（>30min）`seq=0` 残留（已抢占但事件未回填即崩溃）同样 in-band 回收重抢；
+    `purge_stale_event_guards` 的 keyset 只扫 `seq>0`，覆盖不到这一形态；
   - `allow_seq` 允许同一 seq 幂等重入（redispatch / drain 自身）。
 
 ## 2. a2a 直派（append_guarded_a2a_event）
@@ -22,6 +24,18 @@
 
 `issue_updated` 侧无需改动即可感知：其落库线程本就 `INSERT OR IGNORE` 该表，
 a2a 持有守卫时会被判 `duplicate_active_task`。
+
+### 2.1 `force=true` 设计豁免
+
+`force=true` 是显式人工越权开关，语义上必须能越过阶段守卫（否则修复轮会断链）：
+
+- 仍先尝试 `claim_stage_guard`；抢到则落库后回填 seq，后续非 force 派发可见；
+- 抢不到（已有 `issue_updated`/a2a 在跑）→ 写
+  `event_skipped(reason='force_stage_guard_override')` 后照常派发第二条 running
+  事件。这是**有意保留的重叠**，不是缺陷：静默拒绝会破坏 force 的恢复语义，
+  代价以审计行显式记录。`detect_concurrent_running_overlaps` 会在下一轮巡检把
+  该重叠组写 `dispatch_overlap` 告警。
+- 回归看护：`test_force_endpoint_dispatches_overlap_with_exemption_audit`（endpoint 级）。
 
 ## 3. 落库去重块（event_pipeline）
 
