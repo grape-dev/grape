@@ -181,3 +181,30 @@ def test_user_merge_resolves_user_token(monkeypatch):
         "gitcode",
     )
     assert str(tok) == "USER_TOKEN_1"
+
+
+def test_takeover_git_uses_user_token_not_bot(monkeypatch):
+    """S-3：tko_ 的 Git 传输用本人 token，bot PAT 不参与。"""
+    monkeypatch.setattr(gra, "_tk_session_status", lambda _sid: "active")
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.user_token",
+        lambda username, user_id: "USER_TOKEN_TKO",
+    )
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.bot_token",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("bot token must not be used")),
+    )
+    tok = gra._repo_token("example-user", "demo", dict(_TAKEOVER_USER), "gitcode")
+    assert str(tok) == "USER_TOKEN_TKO"
+
+
+def test_takeover_without_user_token_fails_closed(monkeypatch):
+    monkeypatch.setattr(gra, "_tk_session_status", lambda _sid: "active")
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.user_token",
+        lambda username, user_id: "",
+    )
+    with pytest.raises(HTTPException) as ei:
+        gra._repo_token("example-user", "demo", dict(_TAKEOVER_USER), "gitcode")
+    assert ei.value.status_code == 424
+    assert ei.value.detail["error_code"] == "TAKEOVER_USER_TOKEN_REQUIRED"
