@@ -18475,6 +18475,60 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/tasks/preflight": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Preflight Git credential before starting a task",
+        "description": "Checks whether the current user has a usable VCS token for the task repository. Returns 200 when ready and 424 with a structured error_code when the user must configure a token first. Session tokens (tk_) are always ready because the runtime injects the task-scoped token.",
+        "operationId": "tasks_preflight",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/tasks/complete": {
       "post": {
         "tags": [
@@ -37829,7 +37883,9 @@
   },
   "x-changelog": {
     "version": "2.3.0",
-    "added": [],
+    "added": [
+      "/api/tasks/preflight"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -37879,7 +37935,7 @@
     ],
     "breaking_version": "2.3.0"
   },
-  "x-endpoint-count": 413,
+  "x-endpoint-count": 414,
   "x-groups": [
     "a2a",
     "agents",
@@ -37916,6 +37972,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "ffb8db152f",
-  "x-generated-at": "2026-11-30T04:24:39.640937+00:00"
+  "x-source-commit": "9c76d3882",
+  "x-generated-at": "2026-11-30T08:33:17.960177+00:00"
 }
