@@ -79,8 +79,13 @@ app.include_router(observability.router)
 app.include_router(search.router)
 app.include_router(latency.router)
 app.include_router(health.router)
+from src.domains.insight import track as track_domain
+app.include_router(track_domain.router)
 
 server_common.init_process_db()
+
+# 埋点域：建表后播种事件目录 + 启动后台写入线程（幂等，失败只告警）
+track_domain.bootstrap()
 
 # /internal/* 端点——供集群模式 RemoteProvider 调用（Phase 5）
 server_common.attach_internal_routes(app, "insight")

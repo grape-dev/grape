@@ -23,6 +23,17 @@ from src.domains.insight.schema_ddl import (
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
 )
+
+# 埋点域（insight）：DDL 常量放在 track 子模块，归属本域
+from src.domains.insight.track.ddl import (
+    _OBS_TRACK_EVENT_DDL,
+    _OBS_TRACK_UV_DAY_DDL,
+    _OBS_TRACK_ROLLUP_DDL,
+    _OBS_TRACK_DIM_REPO_DDL,
+    _OBS_TRACK_DIM_NODE_DDL,
+    _OBS_TRACK_EVENT_CATALOG_DDL,
+    _OBS_TRACK_INGEST_REJECT_DDL,
+)
 from src.domains.mgmt.schema_ddl import (
     _EVENT_ROUTE_CONFIG_DDL,
     _PATROL_FINDINGS_DDL,
@@ -696,6 +707,17 @@ _NEW_TABLES.extend([
 # 补齐（_NEW_TABLES 只在新装库首跑，与 grape_t_obs_webhook_rejects 同理）。
 _NEW_TABLES.extend([
     ("grape_t_obs_runtime_credential_rejects", _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL),
+])
+
+# 埋点收数表（grape-track）：7 张，全部归属 insight 域
+_NEW_TABLES.extend([
+    ("obs_track_event", _OBS_TRACK_EVENT_DDL),
+    ("obs_track_uv_day", _OBS_TRACK_UV_DAY_DDL),
+    ("obs_track_rollup", _OBS_TRACK_ROLLUP_DDL),
+    ("obs_track_dim_repo", _OBS_TRACK_DIM_REPO_DDL),
+    ("obs_track_dim_node", _OBS_TRACK_DIM_NODE_DDL),
+    ("obs_track_event_catalog", _OBS_TRACK_EVENT_CATALOG_DDL),
+    ("obs_track_ingest_reject", _OBS_TRACK_INGEST_REJECT_DDL),
 ])
 
 # 需要 org_id 列的核心表
