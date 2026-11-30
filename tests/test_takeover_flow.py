@@ -600,10 +600,10 @@ def test_git_repo_guard_allows_takeover_for_own_repo_only(client, monkeypatch):
                         "gitcode")
     assert e1.value.status_code == 403
 
-    # 用户 API Key 仍然不行（原策略不变）
+    # 用户 API Key 现在允许走用户合并通道；无 token 时 424，不再是 agent-only 403。
     with pytest.raises(HTTPException) as e2:
         gra._repo_token("o", "r", {"auth_type": "api_key"}, "gitcode")
-    assert e2.value.status_code == 403
+    assert e2.value.status_code == 424
 
     # 本仓库 + active 接管会话 → 放行（用假 provider 模块，不真的打平台）
     _seed(issue_number=7, task_id="t_gr", seq=9007)
@@ -619,17 +619,17 @@ def test_git_repo_guard_allows_takeover_for_own_repo_only(client, monkeypatch):
     class _FakeMod:
         @staticmethod
         def bot_token(rk):
-            return "bot-token"
+            raise AssertionError("bot PAT must not be used for takeover")
 
         @staticmethod
         def user_token(username, uid):
-            return ""
+            return "user-token"
 
     monkeypatch.setitem(gra._PROVIDER_MODULES, "gitcode", _FakeMod)
     tok = gra._repo_token("o", "r",
                           {"auth_type": "takeover", "repo_key": REPO, "session_key": "takeover:t_gr"},
                           "gitcode")
-    assert tok == "bot-token"
+    assert tok == "user-token"
 
 
 def test_abort_redispatches_node_by_default(client, monkeypatch):
