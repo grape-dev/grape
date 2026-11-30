@@ -16,8 +16,6 @@
 """
 from __future__ import annotations
 
-import os
-import random
 from typing import Any, Dict, Optional, Tuple
 
 # ===== 补偿路径（triggered_by）=====
@@ -33,60 +31,6 @@ CASCADE_REASONS = (REASON_SYNTHESIZED, REASON_BACKFILLED)
 
 #: 补偿文案统一前缀——展示层据此标注/过滤（历史文案亦在 :func:`is_cascade_result_text` 内识别）
 CASCADE_NOTICE = "系统补偿，原始回报丢失"
-
-# ===== 同事务收敛失败归因（Issue #5166）=====
-#: 任务终态写与事件终态写同事务收敛，退避重试用尽后写入的 failure_phase。
-#: 它标记「任务已终态、事件终态写始终未成功」，供 sweeper 精确归因而非笼统
-#: 记成「原始回报丢失」。
-FAILURE_PHASE_CASCADE_CONVERGE = "cascade_converge"
-
-#: 同事务收敛失败归因的错误码（落 events.failure_info.error_code）。
-ERROR_CODE_CASCADE_CONVERGE = "CASCADE_CONVERGE_FAILED"
-
-#: 单次终态回报内部的短退避重试次数与基值（秒）；可用环境变量覆盖。
-CASCADE_ATOMIC_RETRY_ATTEMPTS = 3
-CASCADE_ATOMIC_RETRY_BASE_SECONDS = 0.05
-CASCADE_ATOMIC_RETRY_MAX_SECONDS = 0.5
-#: 退避抖动比例（±）：4 副本同相位遇到锁风暴时避免同一时刻齐步重试再次撞锁。
-CASCADE_ATOMIC_RETRY_JITTER_RATIO = 0.25
-
-
-def atomic_retry_attempts() -> int:
-    """读取同事务收敛重试次数（env 覆盖，非法值回退默认）。"""
-    try:
-        return max(1, int(os.environ.get("CASCADE_ATOMIC_RETRY_ATTEMPTS",
-                                         str(CASCADE_ATOMIC_RETRY_ATTEMPTS))))
-    except (TypeError, ValueError):
-        return CASCADE_ATOMIC_RETRY_ATTEMPTS
-
-
-def atomic_retry_delay(attempt: int) -> float:
-    """第 ``attempt`` 次失败后的退避时长（指数增长 + 抖动、封顶）。
-
-    Issue #5166 复审（Required-2）：纯指数退避在 4 副本同相位重试时仍可能齐步
-    撞锁，本期的锁风暴会被再次放大；因此在指数值上叠加 ``±jitter_ratio`` 的
-    随机抖动，再按上限封顶。抖动比例可用 ``CASCADE_ATOMIC_RETRY_JITTER_RATIO``
-    覆盖（0 表示关闭抖动）。
-    """
-    try:
-        _base = float(os.environ.get("CASCADE_ATOMIC_RETRY_BASE_SECONDS",
-                                     str(CASCADE_ATOMIC_RETRY_BASE_SECONDS)))
-    except (TypeError, ValueError):
-        _base = CASCADE_ATOMIC_RETRY_BASE_SECONDS
-    try:
-        _ratio = float(os.environ.get("CASCADE_ATOMIC_RETRY_JITTER_RATIO",
-                                      str(CASCADE_ATOMIC_RETRY_JITTER_RATIO)))
-    except (TypeError, ValueError):
-        _ratio = CASCADE_ATOMIC_RETRY_JITTER_RATIO
-    try:
-        _ratio = min(1.0, max(0.0, _ratio))
-        _exp = min(20, max(0, int(attempt) - 1))
-        _raw = _base * (2 ** _exp)
-        if _ratio > 0:
-            _raw *= random.uniform(1.0 - _ratio, 1.0 + _ratio)
-        return min(CASCADE_ATOMIC_RETRY_MAX_SECONDS, max(0.0, _raw))
-    except (TypeError, ValueError, OverflowError):
-        return CASCADE_ATOMIC_RETRY_MAX_SECONDS
 
 #: 终态事件状态（与 service._TERMINAL_STATUSES 对齐）
 _EVENT_TERMINAL_STATUSES = ("completed", "failed", "cancelled")

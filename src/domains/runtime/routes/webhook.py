@@ -3655,6 +3655,117 @@ def _a2a_pr_number(payload: dict) -> str:
     return "" if value in (None, "") else str(value)
 
 
+def _a2a_manual_compensation(*, payload: dict, issue_number, pr_number,
+                             source_seq: int, repo_key: str, account: str) -> dict:
+    """Issue #5168：手工补发（compensated_by=manual）从源事件继承上下文。
+
+    触发条件（两者其一，避免改写常规派发语义）：
+    - payload.compensated_by 的标记类型为 ``manual``；
+    - 请求显式携带 ``source_event_seq`` 且同时带 ``compensated_by`` 标记。
+
+    行为：
+    - 以源事件 seq 解析被补发事件；不存在/不可读/跨仓 → 400/503 显式报错，不降级；
+    - 请求显式非空 ``pr_number``/``issue_number`` 优先，仅空缺继承源事件；
+    - payload.source_seq / ref_seq 指向被补发源事件 seq（非 0），支持一跳追溯；
+    - 写入结构化 ``compensated_by``（含补发者），保留原 context 文本；
+    - 源事件缺 pr_number → payload.source_pr_number_missing=true 并由调用方提示。
+    """
+    cb_text = str((payload or {}).get("compensated_by") or "").strip()
+    try:
+        explicit_seq = int(source_seq or 0)
+    except (TypeError, ValueError):
+        explicit_seq = 0
+    if explicit_seq <= 0:
+        try:
+            explicit_seq = int((payload or {}).get("source_event_seq") or 0)
+        except (TypeError, ValueError):
+            explicit_seq = 0
+    cb_kind = cb_text.split(":", 1)[0].strip().lower()
+    if not (cb_kind == "manual" or (explicit_seq > 0 and cb_text)):
+        return {}
+    if explicit_seq <= 0:
+        raise _a2a_http_error(
+            400, reason_code="missing_source_event_seq", retryable=False,
+            message="manual compensation requires a non-zero source_event_seq "
+                    "to resolve the source event",
+            source_seq=explicit_seq)
+    from src.domains.runtime import public as _rt_public_src
+    try:
+        src_row = _rt_public_src.event_routing_payload(explicit_seq)
+    except Exception as _src_e:  # noqa: BLE001 - 读口故障显式报错，不降级为空值
+        raise _a2a_http_error(
+            503, reason_code="source_event_unavailable", retryable=True,
+            message=f"source event seq={explicit_seq} unreadable: {_src_e}",
+            source_seq=explicit_seq)
+    if not src_row:
+        raise _a2a_http_error(
+            400, reason_code="source_event_not_found", retryable=False,
+            message=f"source event seq={explicit_seq} not found; "
+                    "refuse to compensate with empty context",
+            source_seq=explicit_seq)
+    src_repo = str(src_row.get("repo_key") or "")
+    if src_repo and repo_key and src_repo != repo_key:
+        raise _a2a_http_error(
+            400, reason_code="source_event_repo_mismatch", retryable=False,
+            message=f"source event seq={explicit_seq} belongs to {src_repo}, "
+                    f"not {repo_key}",
+            source_seq=explicit_seq)
+    src_payload = src_row.get("payload")
+    if not isinstance(src_payload, dict):
+        raise _a2a_http_error(
+            400, reason_code="source_event_payload_unreadable", retryable=False,
+            message=f"source event seq={explicit_seq} has no readable payload",
+            source_seq=explicit_seq)
+
+    new_issue = str(issue_number or "").strip()
+    if not new_issue:
+        src_issue = str(src_payload.get("issue_number")
+                        or src_row.get("issue_id") or "").lstrip("#").strip()
+        if src_issue:
+            new_issue = src_issue
+            payload["issue_number"] = src_issue
+
+    src_pr = str(src_payload.get("pr_number") or "").strip()
+    new_pr = str(pr_number or "").strip()
+    source_pr_missing = False
+    if not new_pr:
+        if src_pr:
+            new_pr = src_pr
+            payload["pr_number"] = src_pr
+        else:
+            source_pr_missing = True
+            payload["source_pr_number_missing"] = True
+
+    marker = cb_text if cb_text else f"manual:{account or str(src_payload.get('account') or '')}"
+    payload["compensated_by"] = marker
+    payload["source_event_seq"] = explicit_seq
+    payload["source_seq"] = explicit_seq
+    payload["ref_seq"] = explicit_seq
+    return {
+        "source_event_seq": explicit_seq,
+        "compensated_by": marker,
+        "source_pr_number_missing": source_pr_missing,
+        "issue_number": new_issue,
+        "pr_number": new_pr,
+    }
+
+
+def _a2a_attach_compensation_notice(result, info: dict | None):
+    """Issue #5168：补发结果在派发响应中显式回显补发标记与缺 PR 提示。"""
+    if not info:
+        return result
+    if isinstance(result, dict):
+        result.setdefault("compensated_by", info.get("compensated_by") or "")
+        result.setdefault("source_event_seq",
+                          int(info.get("source_event_seq") or 0))
+        if info.get("source_pr_number_missing"):
+            result.setdefault("source_pr_number_missing", True)
+            result.setdefault(
+                "source_pr_number_prompt",
+                "源事件未携带 pr_number，补发事件未回填 PR 号；请人工确认目标 PR 后再下游处理")
+    return result
+
+
 @router.post("/api/a2a", operation_id="a2a_handoff", tags=["a2a"], summary="Hand off to another agent (A2A)", description="Agent-to-Agent handoff: dispatches a new event to the target agent. Accepts JWT/session token/API key (public) plus internal bot-token.")
 async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None = Depends(get_user_or_none)):
     """Agent-to-Agent 协议端点：对外安全路由（JWT/会话 token/API Key）+ 内部 bot-token 兼容。"""
@@ -3681,26 +3792,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     if not payload.get("repository"):
         raise _a2a_http_error(400, reason_code="missing_repository", retryable=True,
                                  message="missing repository in payload")
-    # Issue #5129：锚点由 issue_number 硬性必填放宽为 issue_number / pr_number 至少其一。
-    # PR 订阅场景（PR 未关联 Issue）以 pr_number 为锚点按 PR 维度建事件；两者都缺失时
-    # 返回可读 4xx + 降级指引，不再裸报 missing issue_number。
-    if not payload.get("issue_number") and not payload.get("pr_number"):
-        raise _a2a_http_error(
-            400, reason_code="missing_anchor", error_code="A2A_MISSING_ANCHOR",
-            retryable=False,
-            message=("missing a2a anchor: payload.issue_number or payload.pr_number is required "
-                     "(at least one). For a PR that has no linked Issue, pass pr_number and the "
-                     "event is recorded by PR dimension without injecting ISSUE_NUMBER. If neither "
-                     "anchor is available, post the conclusion as a PR comment and state the "
-                     "degradation reason."),
-            detail={
-                "missing_fields": ["issue_number", "pr_number"],
-                "hint": ("PR 无关联 Issue 时传 payload.pr_number；两者都没有则无法交办，"
-                         "请在 PR 评论中承载结论并说明降级原因"),
-                "example": {"agent": "coding", "payload": {"repository": "owner/repo",
-                                                            "pr_number": "123",
-                                                            "context": "..."}},
-            })
+    if not payload.get("issue_number"):
+        raise _a2a_http_error(400, reason_code="missing_issue", retryable=True,
+                                 message="missing issue_number in payload: 所有 A2A 事件必须关联一个 Issue")
 
     # ── A2A 入口有效性校验（a2a-input-validation-fix）：内容错误必须同步 400 拒绝，
     # 不做"存在性检查"式的放通——否则 agent 拿到 ok 后直接结束任务，错误在异步派发
@@ -3719,22 +3813,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # 2. issue_number 形态校验（Issue #3055）：判据唯一来源 = kernel.issue_ident；
     #    纯数字（GitCode/GitHub）与平台字符串 ident（gitee IK*）同为合法形态，
     #    "纯数字"文案退役（原 isdigit 把自家 DB 的合法 ident 拦成 400）。
-    #    Issue #5129：PR 锚点路径 issue_number 允许缺省，不在此校验。
-    if issue_number_early and not _is_valid_issue_number(issue_number_early):
+    if not _is_valid_issue_number(issue_number_early):
         raise _a2a_http_error(
             400, reason_code="invalid_issue", retryable=True,
             message=(f"invalid issue_number '{issue_number_early[:50]}': expected a plain "
                      f"number (e.g. '1') or a platform issue ident (alnum, no '#', "
                      f"no spaces, <= 32 chars)"))
-    if not issue_number_early:
-        _pr_anchor_raw = str(payload.get("pr_number") or "").strip().lstrip("#")
-        if not _pr_anchor_raw.isdigit() or int(_pr_anchor_raw) <= 0:
-            raise _a2a_http_error(
-                400, reason_code="invalid_pr", error_code="A2A_INVALID_PR_ANCHOR",
-                retryable=True,
-                message=(f"invalid pr_number '{_pr_anchor_raw[:50]}': when issue_number is "
-                         f"absent, pr_number must be a positive PR number (e.g. '123')"))
-        payload["pr_number"] = _pr_anchor_raw
     # 3. repository 必须是 owner/repo 二段格式
     if repository_early.count("/") != 1 or not all(p.strip() for p in repository_early.split("/")):
         raise _a2a_http_error(400, reason_code="invalid_repository", retryable=True,
@@ -3759,6 +3843,20 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     log.info(f"A2A: agent={agent_name}, repo={repository}, repo_key={repo_key}, "
              f"resolution_source={_a2a_resolution_source or 'none'}")
 
+    # ── Issue #5168：手工补发（compensated_by=manual）上下文继承 ──
+    # 仅补发分支解析源事件并回填；常规派发（无 manual 标记/source_event_seq）行为不变。
+    _compensation_info = _a2a_manual_compensation(
+        payload=payload, issue_number=issue_number, pr_number=pr_number,
+        source_seq=_source_seq, repo_key=repo_key, account=account)
+    if _compensation_info:
+        issue_number = _compensation_info.get("issue_number") or issue_number
+        issue_number_early = str(issue_number or "")
+        pr_number = _compensation_info.get("pr_number") or pr_number
+        _source_seq = int(_compensation_info.get("source_event_seq") or 0)
+        log.info(f"A2A #5168: manual compensation source_seq={_source_seq} "
+                 f"issue=#{issue_number} pr={pr_number or '<missing>'} "
+                 f"marker={_compensation_info.get('compensated_by')}")
+
     # ── Issue #755 方案A入口：跨仓单号回填 ──
     # 源仓单号在目标仓 issue 表不存在时，按 carried_context.target_issue_number /
     # DB 反查 source_issue_number 解析真实落地单号并回填 payload.issue_number；
@@ -3776,14 +3874,6 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             log.info(f"A2A #755: issue_number backfilled to {_mapped_num} (via {_mapped_via}, repo={repo_key})")
     except Exception as _755_e:
         log.warning(f"A2A #755: entry issue_number backfill failed, keep original: {_755_e}")
-
-    # Issue #5129：PR 锚点只在缺 issue_number 时生效；值仅用于事件/anchor 维度，
-    # 不写回 payload.issue_number（不伪造 Issue 号）。
-    # 必须在 Issue #755 单号回填之后计算：回填会把 issue_number 换成目标仓真实单号，
-    # 事件 issue_id / append_guarded_a2a_event 去重键 / 派发锚点须取回填后的值。
-    _pr_anchor = f"pr_{pr_number}" if (pr_number and not issue_number) else ""
-    _event_anchor = str(issue_number) if issue_number else _pr_anchor
-    _event_anchor_ref = f"#{_event_anchor}" if _event_anchor else ""
 
     # Issue #1668：a2a_event 触发人账号解析（payload.account → 已认证调用方登录名 → Issue creator，空则告警）。
     # 禁止回退仓库属主：解析结果同步写入 payload.account / 事件 actor / 任务 ACCOUNT。
@@ -4026,6 +4116,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 否则自身 running 事件仍会把 coding→qa 重审判成 qa_review_downstream_*。
         if not _a2a_ref_seq and _source_seq:
             _a2a_ref_seq = int(_source_seq)
+        # Issue #5168：补发事件的 ref_seq 指向被补发源事件 seq（一跳追溯），
+        # 不沿用调用方会话 seq，保证下游仅凭 payload 即可定位源事件。
+        if _compensation_info:
+            _a2a_ref_seq = int(_compensation_info.get("source_event_seq") or 0)
+            _source_seq = _a2a_ref_seq
         # Issue #2050：结构化 handoff 必带源段 seq。显式 body/payload 优先；
         # 缺省时用会话反查到的调用方 event_seq 兜底，保证所有经 agent 会话发起的
         # A2A 都落结构化 source_seq（供巡检直接判定「已交棒」，文本仅降级）。
@@ -4886,8 +4981,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             "source": "a2a",
             "actor": "",
             "account": account,
-            # Issue #5129：PR 锚点事件按 PR 维度落库/派发（#pr_<n>），不伪造 issue_number。
-            "issue_id": _event_anchor_ref,
+            "issue_id": str(issue_number) if issue_number else "",
             "_a2a_context": context,
             "_skill_path": skill_path,
             "payload": _payload,
@@ -5235,19 +5329,6 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             except Exception:
                 pass
 
-        # Issue #5129：PR 锚点路径复用同一活跃事件防回声（去重键 = #pr_<n> + agent + context）。
-        if _pr_anchor and not _force:
-            _pr_existing_seq = _has_active_a2a_event(
-                repo_key, _event_anchor_ref, agent_name,
-                context_key=_a2a_ctx_key, degraded=_a2a_degraded)
-            if _pr_existing_seq:
-                log.info(f"A2A: duplicate skip — PR anchor {_event_anchor_ref} "
-                         f"agent={agent_name} already has running event "
-                         f"seq={_pr_existing_seq}")
-                return _a2a_stamp_degraded(_duplicate_a2a_skip_response(
-                    agent_name, repo_key, _pr_existing_seq,
-                    source_seq=_source_seq), _a2a_degraded)
-
         # 同 issue + 同 agent_type 的未完成 A2A 去重：
         # PR 合并后 QA 和 Issue Agent 可能同时触发 A2A → sre，导致重复创建部署任务。
         # 检查是否已有 running/dispatched 状态的同 agent A2A 事件，有则跳过。
@@ -5355,8 +5436,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             except Exception:
                 pass
         if not _a2a_title:
-            _a2a_title = (f"A2A: {agent_name} (PR #{pr_number})"
-                          if _pr_anchor else f"A2A: {agent_name}")
+            _a2a_title = f"A2A: {agent_name}"
         # Issue #476：源事件 seq（触发本次交办的调用方事件；无 session 时为 0）。
 # Issue #1948 / #1973：已在派发门禁前解析，复用同一值，保证门禁排除与落库引用一致。
         _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "ref_seq_scope": _ref_seq_scope, "source_seq_scope": _source_seq_scope, "idempotency_key": _idem_key, "fingerprint": _fingerprint, "dispatch_fingerprint": _dispatch_fp}, payload), _skipped_nodes)
@@ -5368,6 +5448,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         _sig_files = payload.get("_pr_diff_files")
         if isinstance(_sig_files, list) and _sig_files:
             _a2a_payload["_pr_diff_files"] = [str(_f) for _f in _sig_files if _f]
+        # Issue #5168：补发事件的结构化标记/缺 PR 标识必须随事件落库
+        # （context 文本仅保留，下游不再依赖其解析）。
+        if _compensation_info:
+            _a2a_payload["compensated_by"] = _compensation_info.get("compensated_by")
+            _a2a_payload["source_event_seq"] = int(_compensation_info.get("source_event_seq") or 0)
+            if _compensation_info.get("source_pr_number_missing"):
+                _a2a_payload["source_pr_number_missing"] = True
         # Issue #4429：请求级 STRICT 覆盖落库（重派/接管读快照时仍可还原）。
         if _ws_strict is not None:
             _a2a_payload["workspace_strict"] = _ws_strict
@@ -5390,18 +5477,16 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 分支的 verdict 不是本次派发依据，不得污染幂等键。
         if agent_name == "coding" and _qa_gate_markers:
             _a2a_payload.update(_qa_gate_markers)
-        if _event_anchor and not _force:
+        if issue_number and not _force:
             # Issue #1770（审查 P4）：门禁复查 + 事件落库在同一 db_lock 内原子完成，
             # 消除并发同键「查询都未命中 → 双落库」的 TOCTOU。
-            # Issue #5129：PR 锚点同样走该原子门禁（去重键落地为 #pr_<n>）。
             from src.api.a2a_dispatch_guard import append_guarded_a2a_event
             _guard_kind, _guard_result = append_guarded_a2a_event(
-                repo_key, _event_anchor, agent_name, _event_scene,
+                repo_key, issue_number, agent_name, _event_scene,
                 title=_a2a_title, summary=f"A2A: → {agent_name}",
                 payload=_a2a_payload, actor=account, status="running",
                 context_key=_a2a_ctx_key, idempotency_key=_idem_key,
-                exclude_seq=_exclude_seq, fingerprint=_dispatch_fp,
-                entity_type=("pull_request" if _pr_anchor else ""))
+                exclude_seq=_exclude_seq, fingerprint=_dispatch_fp)
             if _guard_kind == "cross_channel_active" and _queue:
                 # Issue #5119 P2：显式 queue=true 时不硬拒跨通道冲突，落 queued 行，
                 # 等持守卫的前序终态后由 drain 补派（避免合法 handoff 断链）。
@@ -5451,7 +5536,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             if _guard_kind in ("duplicate_key", "active_dispatch",
                                "duplicate_fingerprint", "cross_channel_active"):
                 return _a2a_stamp_degraded(_a2a_guard_skip_response(
-                    repo_key, _event_anchor, agent_name, _event_scene,
+                    repo_key, issue_number, agent_name, _event_scene,
                     _guard_kind, _guard_result), _a2a_degraded)
             seq = _guard_result
         else:
@@ -5471,7 +5556,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 repo_key=repo_key,
                 event_type="a2a_event",
                 title=_a2a_title,
-                issue_id=_event_anchor_ref or "#0",
+                issue_id=f"#{issue_number}" if issue_number else "#0",
                 source="a2a",
                 agent_type=agent_name,
                 actor=account,
@@ -5479,7 +5564,6 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 payload=_a2a_payload,
                 status="running",
                 scene_id=_event_scene,
-                entity_type=("pull_request" if _pr_anchor else ""),
                 idempotency_key=_idem_key,
             )
             if _force_guard_claimed:
@@ -5495,7 +5579,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 "seq": -seq,
                 "status": "",
                 "agent_type": agent_name,
-                "issue_id": _event_anchor_ref,
+                "issue_id": f"#{issue_number}" if issue_number else "",
             }
             log.info(f"A2A: idempotent race hit key={_idem_key} seq={-seq}, return existing event")
             return _a2a_stamp_degraded(_a2a_idempotent_hit_response(
@@ -5514,11 +5598,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 repo_key, repository, issue_number, agent_name,
                 _skipped_nodes, scene_id=_event_scene)
 
-        # Issue #1770：短时间窗内同 Issue/PR 锚点同目标 agent 多次派发 → 告警日志。
-        if _event_anchor:
+        # Issue #1770：短时间窗内同 Issue 同目标 agent 多次派发 → 告警日志（编排抖动观测）。
+        if issue_number:
             try:
                 from src.api.a2a_dispatch_guard import detect_dispatch_storm
-                detect_dispatch_storm(repo_key, _event_anchor, agent_name, upcoming=0)
+                detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
             except Exception as _storm_e:
                 log.warning(f"A2A #1770: storm detection failed: {_storm_e}")
 
@@ -5529,7 +5613,6 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             repo_key, seq, agent_name, evt,
             skill_name=skill_name, skill_id=skill_id, skill_path=skill_path,
             runtime_id=runtime_id or 0, backend=backend,
-            # Issue #5129：PR 锚点按 #pr_<n> 维度派发；issue_number 语义保持真实 Issue 号。
             issue_number=issue_number, repository=repository,
             ref_seq=_a2a_ref_seq,
             # Issue #2816 复审：入口已按 _force 做过终态短路；派发入口的同款
@@ -5539,9 +5622,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             guard_state=(_terminal if (issue_number and not _force) else None),
             allow_queue=_allow_queue_req,
         )
-        return _a2a_stamp_degraded(_augment_a2a_dispatch_response(
-            _dispatch_result, agent_name, _event_anchor, source_seq=_source_seq,
-            skipped_nodes=_skipped_nodes), _a2a_degraded)
+        return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+            _augment_a2a_dispatch_response(
+                _dispatch_result, agent_name, issue_number, source_seq=_source_seq,
+                skipped_nodes=_skipped_nodes), _compensation_info), _a2a_degraded)
     except Exception as e:
         log.warning(f"A2A: failed to start agent execution: {e}")
         # 事件已创建（running）但执行启动失败 → 立即置 failed，防卡 running 僵尸
@@ -5554,11 +5638,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 pass
         seq = 0
 
-    return _a2a_stamp_degraded({"status": "ok", "seq": seq, "agent": agent_name,
-                                "source_seq": _source_seq,
-                                "handoff_seq": int(seq or 0),
-                                "handoff_result": _handoff_result_of("ok", seq)},
-                               _a2a_degraded)
+    return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+        {"status": "ok", "seq": seq, "agent": agent_name,
+         "source_seq": _source_seq,
+         "handoff_seq": int(seq or 0),
+         "handoff_result": _handoff_result_of("ok", seq)}, _compensation_info),
+        _a2a_degraded)
 
 
 # ── 跨流水线移交开放接口（开放契约 / CLI `grape pipeline handoff`）──
