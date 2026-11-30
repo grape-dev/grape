@@ -1,6 +1,6 @@
 """Issue #4962 联调回归：在组织上下文里托管的仓库必须归属该组织。
 
-现场：在 xiaowu 组织页点“托管”，提示成功，但 managed_repos.org_id 落成 ''，
+现场：在某组织（org-a）页点“托管”，提示成功，但 managed_repos.org_id 落成 ''，
 组织页/组织仓库地图永远看不到这个仓库（根因：/repos/host 的 _org_id 恒为空）。
 """
 import os
