@@ -125,7 +125,25 @@ def __getattr__(name: str):
         return _val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-_COMMENT_EVENT_TYPES = ("issue_comment", "note_hook_pr")
+from src.kernel.event_scope import COMMENT_EVENT_TYPES as _COMMENT_EVENT_TYPES
+
+
+def _self_loop_clear_bypass_allows(evt: dict, repo_key: str, event_type: str) -> bool:
+    """Issue #4965：owner 受控清除重派时，对**同一被拦事件**的一次性放行判定。
+
+    清除与重派不能互相等待：被拦事件在入队前就 return、没有 agent_task，重派只能
+    走 no-task 的 run_pipeline(replay=True)，而标记/台账尚未清除时重放必然再次命中
+    同一拦截。故受控清除重派向 replay 传一次性放行坐标（repo_key + event_type），
+    仅放行本次重放，不改变任何普通事件/普通重派的守卫语义。
+    """
+    _bp = evt.get("_self_loop_clear_bypass") or {}
+    if not _bp:
+        return False
+    if _bp.get("repo_key") and _bp.get("repo_key") != (repo_key or ""):
+        return False
+    if _bp.get("event_type") and _bp.get("event_type") != (event_type or ""):
+        return False
+    return True
 
 
 def _comment_note_text(payload: dict) -> str:
@@ -3044,11 +3062,15 @@ def _no_remote_online_engine_5294() -> bool:
 
 
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
-                 repo_key_override: str = "", replay: bool = False) -> dict:
+                 repo_key_override: str = "", replay: bool = False,
+                 self_loop_clear_bypass: dict = None) -> dict:
     """事件处理管道入口：归一化 → 路由 → 存储 → 返回结果
 
     ``replay=True``：redispatch 重放历史事件（Issue #2381）——重放的是旧评论，
     不是新的用户输入，等待态恢复不得再次消费 pending_review 审核点。
+    ``self_loop_clear_bypass``：Issue #4965 owner 受控清除重派的一次性放行坐标
+    （repo_key + event_type），仅本次重放有效，用于打破「清除等重派成功、重派等
+    清除标记」的死锁；普通重放传 None，守卫语义不变。
     """
     result = {"seq": 0, "event_type": "", "skill": "", "repo_key": "", "ok": False}
 
@@ -3056,6 +3078,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     event_header, source = get_event_header(headers)
     evt = normalize_event(raw_body, event_header, source)
     evt["account"] = account
+    if self_loop_clear_bypass:
+        evt["_self_loop_clear_bypass"] = self_loop_clear_bypass
 
     repo_key = repo_key_override or f"{source}:{evt['repository']}"
     # 统一 repo_key：带平台前缀贯穿（gitcode:owner/repo），与 DB 内部一致
@@ -3235,7 +3259,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # （含 agent 引用用户原文的回声，原文里的指令关键词）不参与指令解析与澄清恢复，
     # 否则 bot 评论含"确认完成"仍会先执行 confirm_issue_done 再被 1418 入口拦截
     # （副作用已发生）。仅人类 actor 的指令语义生效。
-    if event_type in ("issue_comment", "note_hook_pr") and not _is_bot_actor:
+    if event_type in _COMMENT_EVENT_TYPES and not _is_bot_actor:
         try:
             _payload = evt.get("payload", {}) or {}
             _oa = _payload.get("object_attributes", {}) or {}
@@ -3311,13 +3335,19 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # issue_opened 刻意不在集合内——入口补判把 status_changed 提级成 issue_opened 后，
         # bot 建单仍要走场景推荐。
         if _should_skip_self_loop(event_type, _is_bot_actor):
-            # 状态变更族（issue_updated / issue_closed）一并拦截：bot 关单/改状态后，VCS 会把
-            # 该动作作为状态变更事件回投，若只拦评论族，自家关单会被当成外部事件再派一轮
-            # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
-            # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
-            # 名单里，bot 建单仍要走场景推荐。
-            _record_self_loop_skip(repo_key, event_type, actor, _pre_issue_id or "")
-            return result
+            # Issue #4965：owner 受控清除重派的一次性放行只覆盖评论族；
+            # 状态变更族（issue_updated / issue_closed）仍直接拦截。
+            if event_type in _COMMENT_EVENT_TYPES and _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                log.info(f"Pipeline: self-loop guard bypassed for authorized clear redispatch "
+                         f"(actor={actor}, repo={repo_key})")
+            else:
+                # 状态变更族（issue_updated / issue_closed）一并拦截：bot 关单/改状态后，VCS 会把
+                # 该动作作为状态变更事件回投，若只拦评论族，自家关单会被当成外部事件再派一轮
+                # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
+                # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
+                # 名单里，bot 建单仍要走场景推荐。
+                _record_self_loop_skip(repo_key, event_type, actor, _pre_issue_id or "")
+                return result
         try:
             from src.kernel.token_resolver import TokenResolver, create_action_handler
             from src.domains.mgmt.public import create_provider_from_repo_key
@@ -3354,10 +3384,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         _is_self_loop = _handler.is_self_loop_actor(actor, event_type, _config_result)
                         if _is_self_loop:
                             _loop_type = "self_loop_path_b" if _config_result.level == "user" else "self_loop"
-                            log.info(f"Pipeline skip: self-loop detected (actor={actor}, level={_config_result.level}, repo={repo_key})")
-                            from src.api.event_store import append_skipped_event
-                            append_skipped_event(repo_key, event_type, _loop_type, actor, issue_id=_pre_issue_id)
-                            return result
+                            if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                                log.info(f"Pipeline: self-loop guard bypassed for authorized clear redispatch "
+                                         f"(actor={actor}, level={_config_result.level}, repo={repo_key})")
+                            else:
+                                log.info(f"Pipeline skip: self-loop detected (actor={actor}, level={_config_result.level}, repo={repo_key})")
+                                from src.api.event_store import append_skipped_event
+                                append_skipped_event(repo_key, event_type, _loop_type, actor, issue_id=_pre_issue_id)
+                                return result
         except Exception as _e:
             # 降级：handler 调用失败时 fallback 到原有逻辑
             log.warning(f"Pipeline: handler.is_self_loop_actor failed, fallback to legacy check: {_e}")
@@ -3371,6 +3405,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     evt["_bot_opened"] = True
                 if _allow_through:
                     log.info(f"Pipeline: bot={actor} opened issue, allow through for scene recommend (fallback, Issue #565)")
+                elif _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                    log.info(f"Pipeline: self-loop guard bypassed for authorized clear redispatch "
+                             f"(fallback, actor={actor}, repo={repo_key})")
                 else:
                     log.info(f"Pipeline skip: bot={actor} self-action (fallback)")
                     from src.api.event_store import append_skipped_event
@@ -3378,10 +3415,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     return result
             # fallback: 路径 B 原有检测
             if _is_path_b_self_loop(repo_key, actor, event_type, _pre_issue_id or ""):
-                log.info(f"Pipeline skip: path B self-loop detected (fallback, actor={actor}, repo={repo_key})")
-                from src.api.event_store import append_skipped_event
-                append_skipped_event(repo_key, event_type, "self_loop_path_b", actor, issue_id=_pre_issue_id)
-                return result
+                if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                    log.info(f"Pipeline: path B self-loop guard bypassed for authorized clear redispatch "
+                             f"(fallback, actor={actor}, repo={repo_key})")
+                else:
+                    log.info(f"Pipeline skip: path B self-loop detected (fallback, actor={actor}, repo={repo_key})")
+                    from src.api.event_store import append_skipped_event
+                    append_skipped_event(repo_key, event_type, "self_loop_path_b", actor, issue_id=_pre_issue_id)
+                    return result
 
     # 2.0a 系统回帖标记检测：含 <!-- grape-auto-comment --> 的评论是系统自动回帖的回声，跳过
     # Issue #372: 标记检测在自循环检测之后——自循环检测优先处理 bot actor，标记检测处理系统回帖回声
@@ -3404,10 +3445,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _issue_key = str(_oa_io.get("iid") or _oa_io.get("number")
                                      or (_payload.get("issue", {}) or {}).get("number") or "")
                     if _issue_key and is_our_outbound(_provider_name, repo_key, "issue", _issue_key):
-                        log.info(f"Pipeline skip: outbound ledger hit (issue_opened, issue={_issue_key}, repo={repo_key})")
-                        from src.api.event_store import append_skipped_event
-                        append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id or _issue_key)
-                        return result
+                        if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                            log.info(f"Pipeline: outbound ledger guard bypassed for authorized clear "
+                                     f"redispatch (issue_opened, issue={_issue_key}, repo={repo_key})")
+                        else:
+                            log.info(f"Pipeline skip: outbound ledger hit (issue_opened, issue={_issue_key}, repo={repo_key})")
+                            from src.api.event_store import append_skipped_event
+                            append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id or _issue_key)
+                            return result
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger issue_opened check failed (allow-through): {e}")
     # 2.0c Issue #565: bot 建单推荐仓级滑动窗口限流——放行后、路由判定前。
@@ -3472,13 +3517,17 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     else:
                         _ct = "issue_meta"  # reopened / assigned / labeled
                     if is_our_outbound(_provider_name, repo_key, _ct, _num_cl):
-                        log.info(f"Pipeline skip: outbound ledger hit ({_ct}, num={_num_cl}, repo={repo_key})")
-                        from src.api.event_store import append_skipped_event
-                        append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id or _num_cl)
-                        return result
+                        if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                            log.info(f"Pipeline: outbound ledger guard bypassed for authorized clear "
+                                     f"redispatch ({_ct}, num={_num_cl}, repo={repo_key})")
+                        else:
+                            log.info(f"Pipeline skip: outbound ledger hit ({_ct}, num={_num_cl}, repo={repo_key})")
+                            from src.api.event_store import append_skipped_event
+                            append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id or _num_cl)
+                            return result
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger close/pr check failed (allow-through): {e}")
-    if event_type in ("issue_comment", "note_hook_pr"):
+    if event_type in _COMMENT_EVENT_TYPES:
         try:
             _payload = evt.get("payload", {}) or {}
             from src.kernel.repo_key import parse_repo_key
@@ -3489,7 +3538,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         or (_payload.get("comment") or {}).get("body") or _payload.get("body") or "")
             if _cid and is_our_outbound(_provider_name, repo_key, "issue_comment", _cid,
                                         content_hash=content_hash_md5(_note)):
-                if event_type == "issue_comment" and _resume_applied:
+                if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                    log.info(f"Pipeline: outbound ledger guard bypassed for authorized clear "
+                             f"redispatch (issue_comment id={_cid}, repo={repo_key})")
+                elif event_type == "issue_comment" and _resume_applied:
                     # 等待态用户澄清回复已消费（awaiting_input → processing；pending_review 保留）：
                     # 台账记录源于「经 grape VCS 代理（git-repo API）代发的用户回复」，非 bot/系统自回帖，
                     # 恢复优先于台账抑制（issue-comment-resume-outbound-ledger-fix-design.md RC-A）。bot 自回帖
@@ -3508,10 +3560,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _oa = _payload.get("object_attributes", {}) or {}
             _note = str(_oa.get("note") or (_payload.get("comment") or {}).get("body") or _payload.get("body") or "")
             if "<!-- grape-auto-comment -->" in _note:
-                log.info(f"Pipeline skip: system auto-comment marker detected, event={event_type}")
-                from src.api.event_store import append_skipped_event
-                append_skipped_event(repo_key, event_type, "system_auto_comment", issue_id=_pre_issue_id)
-                return result
+                if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                    log.info(f"Pipeline: auto-comment marker guard bypassed for authorized clear "
+                             f"redispatch, event={event_type}")
+                else:
+                    log.info(f"Pipeline skip: system auto-comment marker detected, event={event_type}")
+                    from src.api.event_store import append_skipped_event
+                    append_skipped_event(repo_key, event_type, "system_auto_comment", issue_id=_pre_issue_id)
+                    return result
         except Exception as e:
             log.warning(f"Pipeline: auto-comment marker check failed: {e}")
 
@@ -3531,20 +3587,28 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             if _desc_ed and _edit_key:
                 if is_our_outbound(_provider_name, repo_key, "issue_edit", _edit_key,
                                    content_hash=content_hash_md5(_desc_ed)):
-                    log.info(f"Pipeline skip: outbound ledger hit (issue_edit, issue={_edit_key}, repo={repo_key})")
-                    from src.api.event_store import append_skipped_event
-                    append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id)
-                    return result
+                    if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                        log.info(f"Pipeline: outbound ledger guard bypassed for authorized clear "
+                                 f"redispatch (issue_edit, issue={_edit_key}, repo={repo_key})")
+                    else:
+                        log.info(f"Pipeline skip: outbound ledger hit (issue_edit, issue={_edit_key}, repo={repo_key})")
+                        from src.api.event_store import append_skipped_event
+                        append_skipped_event(repo_key, event_type, "outbound_ledger_hit", issue_id=_pre_issue_id)
+                        return result
         except Exception as e:
             log.warning(f"Pipeline: outbound ledger issue_edit check failed (allow-through): {e}")
         try:
             _payload = evt.get("payload", {}) or {}
             _desc = _issue_description_text(_payload)
             if "<!-- grape-auto-comment -->" in _desc:
-                log.info(f"Pipeline skip: auto-comment marker in issue_updated description, event={event_type}")
-                from src.api.event_store import append_skipped_event
-                append_skipped_event(repo_key, event_type, "system_auto_comment", issue_id=_pre_issue_id)
-                return result
+                if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+                    log.info(f"Pipeline: auto-comment marker guard bypassed for authorized clear "
+                             f"redispatch (issue_updated), event={event_type}")
+                else:
+                    log.info(f"Pipeline skip: auto-comment marker in issue_updated description, event={event_type}")
+                    from src.api.event_store import append_skipped_event
+                    append_skipped_event(repo_key, event_type, "system_auto_comment", issue_id=_pre_issue_id)
+                    return result
         except Exception as e:
             log.warning(f"Pipeline: issue_updated marker check failed: {e}")
 
