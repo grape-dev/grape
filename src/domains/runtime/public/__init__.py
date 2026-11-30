@@ -2473,7 +2473,6 @@ __all__ = ['reconcile_pipeline_progress', 'create_task_via_issue',
            "issue_business_stage_status_any", "issue_state_stage_any", "segment_task_rows_any",
            # A2A 派发门禁读路径（api/a2a_dispatch_guard.py；events / event_skipped 本域）
            "a2a_active_event_rows", "a2a_active_dup_rows", "a2a_window_dedup_rows",
-           "a2a_fingerprint_dedup_rows",
            "a2a_storm_event_times", "a2a_storm_skip_rows",
            # insight 数据缺失探测基集（observability/gap.py；本域两张表）
            "runtime_credentials_gap_rows_any", "runtime_credentials_silent_rows_any",
@@ -3418,12 +3417,6 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT seq, created_at, status, scene_id FROM events "
         "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
         "AND agent_type=? ORDER BY seq DESC LIMIT 20"),
-    # Issue #4913：稳定 fingerprint 去重候选（含 payload 供语义比对）
-    "a2a_fingerprint_dedup_rows": (
-        "SELECT seq, created_at, status, scene_id, payload FROM events "
-        "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
-        "AND agent_type=? AND status IN ('completed','cancelled') "
-        "ORDER BY seq DESC LIMIT 50"),
     "a2a_storm_event_times": (
         "SELECT created_at FROM events WHERE repo_key=? AND issue_id=? "
         "AND event_type='a2a_event' AND agent_type=? ORDER BY seq DESC LIMIT 50"),
@@ -4633,14 +4626,6 @@ def a2a_window_dedup_rows(repo_key: str, issue_id: str, agent_type: str) -> list
     `(seq, created_at, status, scene_id)`（状态/时间窗判定留在调用方）。"""
     return [tuple(r) for r in read_all_any(
         "a2a_window_dedup_rows", (repo_key, issue_id, agent_type))]
-
-
-def a2a_fingerprint_dedup_rows(repo_key: str, issue_id: str,
-                               agent_type: str) -> list[tuple]:
-    """Issue #4913：稳定 fingerprint 去重候选，取
-    `(seq, created_at, status, scene_id, payload)`（时间窗/指纹判定留在调用方）。"""
-    return [tuple(r) for r in read_all_any(
-        "a2a_fingerprint_dedup_rows", (repo_key, issue_id, agent_type))]
 
 
 def a2a_storm_event_times(repo_key: str, issue_id: str, agent_type: str) -> list[tuple]:

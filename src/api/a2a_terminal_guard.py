@@ -33,13 +33,9 @@ from src.domains.runtime.engine.takeover_window import (
 
 TERMINAL_ISSUE_LABELS = ("needs-human",)
 TERMINAL_PR_MARKER = "needs-human-terminal"
-# Issue #4913：Issue 原生 state 的终态集合。平台返回 open/closed（部分平台
-# 用 done/cancelled），统一小写归一；命中即拒发且不建 task。
-CLOSED_ISSUE_STATES = ("closed", "cancelled", "canceled", "done", "completed")
 CONFLICT_SCOPE_INTERSECT = "intersect"
 MANUAL_ISSUE_STATUS = PAUSED_ISSUE_STATUSES[0]
 TERMINAL_SKIP_REASON = "needs_human_terminal"
-ISSUE_CLOSED_SKIP_REASON = "issue_closed_terminal"
 
 
 def window_passed_response(agent_name: str, *, event_status: str = "",
@@ -187,8 +183,7 @@ def extract_carrier_pr_numbers(*texts) -> list[int]:
 
 
 def evaluate_terminal_state(labels, issue_texts=(), carrier_comments=None,
-                            explicit_pr: int = 0, manual_override=None,
-                            issue_state: str = "") -> dict:
+                            explicit_pr: int = 0, manual_override=None) -> dict:
     """纯判定：终态是否命中、触发了哪些信号（不读外部数据）。
 
     参数：
@@ -197,8 +192,6 @@ def evaluate_terminal_state(labels, issue_texts=(), carrier_comments=None,
         carrier_comments: ``{pr_number: comments}`` 或单 PR 的评论列表。
         explicit_pr: 生效载体 PR 号（payload 显式 / 人工处置 meta），优先级最高。
         manual_override: 人工处置记录（``get_manual_override``），用于持久豁免旧标签。
-        issue_state: Issue 原生状态（open/closed/done...）；closed/终态集合直接
-            判终态（Issue #4913），与标签/载体标记互相独立、取并集。
 
     终态命中 = 标签命中 OR 载体 PR 标记行命中（任一即可，与 Spec 对齐）。
     人工越过（new_carrier/reassign）后，旧 ``needs-human`` 标签不再重复拦截；载体
@@ -212,8 +205,6 @@ def evaluate_terminal_state(labels, issue_texts=(), carrier_comments=None,
     一致时才豁免；人工越过指向其它载体时标签仍为权威信号。
     """
     norm_labels = normalize_labels(labels)
-    norm_state = str(issue_state or "").strip().lower()
-    state_closed = norm_state in CLOSED_ISSUE_STATES
 
     prs: list[int] = []
     explicit = 0
@@ -274,9 +265,6 @@ def evaluate_terminal_state(labels, issue_texts=(), carrier_comments=None,
             break
 
     triggers: list[str] = []
-    if state_closed:
-        # Issue #4913：closed/终态 Issue 一律拒发；不依赖标签/载体标记。
-        triggers.append("issue_state_closed")
     if label_hit:
         triggers.append("issue_label_needs_human")
     if marker:
@@ -288,8 +276,6 @@ def evaluate_terminal_state(labels, issue_texts=(), carrier_comments=None,
         "terminal": bool(triggers),
         "triggers": triggers,
         "labels": norm_labels,
-        "issue_state": norm_state,
-        "state_closed": state_closed,
         "folded": folded,
         "carrier_pr": marker_pr or (prs[0] if prs else 0),
         "carrier_prs": prs,
@@ -407,8 +393,7 @@ def _fetch_vcs_state(repo_key: str, issue_number, explicit_pr: int = 0) -> dict:
             carrier_comments[pr] = []
     return {"available": True, "labels": labels, "issue_texts": texts,
             "carrier_comments": carrier_comments, "effective_pr": effective_pr,
-            "manual_override": manual_override,
-            "issue_state": str(issue.get("state") or "").strip().lower()}
+            "manual_override": manual_override}
 
 
 def resolve_terminal_state(repo_key: str, issue_number, explicit_pr: int = 0) -> dict:
@@ -430,8 +415,7 @@ def resolve_terminal_state(repo_key: str, issue_number, explicit_pr: int = 0) ->
         state = evaluate_terminal_state(
             raw.get("labels"), raw.get("issue_texts") or (),
             raw.get("carrier_comments") or {}, raw.get("effective_pr") or 0,
-            raw.get("manual_override") or {},
-            issue_state=raw.get("issue_state") or "")
+            raw.get("manual_override") or {})
     _CACHE[key] = (now, state)
     _CACHE.move_to_end(key)
     while len(_CACHE) > _MAX_CACHE_ENTRIES:
@@ -463,15 +447,13 @@ def mark_issue_manual(repo_key: str, issue_number, reason: str = TERMINAL_SKIP_R
         return ""
 
 
-def _record_skip(repo_key: str, issue_number, target_agent: str, state: dict,
-                 reason: str = TERMINAL_SKIP_REASON) -> str:
+def _record_skip(repo_key: str, issue_number, target_agent: str, state: dict) -> str:
     detail = (f"target={target_agent} triggers={','.join(state.get('triggers') or [])} "
-              f"issue_state={state.get('issue_state') or ''} "
               f"carrier_pr={state.get('carrier_pr') or 0} "
               f"conflict_scope={state.get('conflict_scope') or ''}")
     try:
         from src.api.a2a_dispatch_guard import record_skip
-        record_skip(repo_key, issue_number, target_agent, reason, detail=detail)
+        record_skip(repo_key, issue_number, target_agent, TERMINAL_SKIP_REASON, detail=detail)
     except Exception as e:
         log.warning(f"A2A terminal guard: record skip failed: {e}")
     return detail
@@ -487,7 +469,8 @@ def guard_terminal_dispatch(repo_key: str, issue_number, target_agent: str,
     """
     if not _env_enabled() or not repo_key or not issue_number:
         return {}
-    _target = str(target_agent or "").strip().lower()
+    if str(target_agent or "").strip().lower() != "coding":
+        return {}  # 只短路 coding 阶段（Spec 范围）
     payload = evt_payload if isinstance(evt_payload, dict) else {}
     explicit_pr = 0
     for key in ("carrier_pr", "pr_number"):
@@ -496,24 +479,6 @@ def guard_terminal_dispatch(repo_key: str, issue_number, target_agent: str,
             explicit_pr = int(str(raw).strip())
             break
     state = resolve_terminal_state(repo_key, issue_number, explicit_pr)
-    # Issue #4913：closed/终态 Issue 对任何目标 agent 都拒发；needs-human/载体
-    # 标记仍只短路 coding（既有 Spec 范围不变）。
-    if state and state.get("state_closed"):
-        triggers = list(state.get("triggers") or [])
-        if "issue_state_closed" not in triggers:
-            triggers.insert(0, "issue_state_closed")
-        detail = _record_skip(
-            repo_key, issue_number, target_agent, dict(state, triggers=triggers),
-            reason=ISSUE_CLOSED_SKIP_REASON)
-        out = dict(state)
-        out.update({"reason": ISSUE_CLOSED_SKIP_REASON, "detail": detail,
-                    "triggers": triggers,
-                    "manual_status": "", "manual_applied": False})
-        log.info(f"A2A terminal guard: skip dispatch on closed issue repo={repo_key} "
-                 f"issue=#{issue_number} agent={_target} {detail}")
-        return out
-    if _target != "coding":
-        return {}  # needs-human 只短路 coding 阶段（Spec 范围）
     if not state or not state.get("terminal"):
         # Issue #4334：needs-human 之外，再回读目标 Issue 的流水线终态
         # （completed / qa-passed）与 external-block 标记；并对 watchdog

@@ -274,10 +274,10 @@ def ensure_task_run(task_id: str, strict: bool = False) -> tuple[str, int]:
                         generation = int(row[1] or generation)
             db.commit()
         return run_id, generation
-    except RunIdConflictError:
+    except RunIdConflictError as exc:
         if strict:
             raise
-        _log_degrade("ensure_task_run run_id conflict (degraded)", RunIdConflictError(), task=task_id)
+        _log_degrade("ensure_task_run run_id conflict (degraded)", exc, task=task_id)
         return "", 0
     except Exception as e:
         _log_degrade("ensure_task_run failed", e, task=task_id)

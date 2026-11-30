@@ -1,4 +1,4 @@
-"""run_id 全局唯一注册表（迁移 202611270006，Issue #4913）。
+"""run_id 全局唯一注册表（迁移 202611280004，Issue #4913）。
 
 uuid4 碰撞概率极低但非零；claim/takeover 并发生成 run_id 时需要一个跨进程
 原子占位点，冲突必须显式报错而不是静默复用。注册表以 ``run_id`` 为主键
@@ -32,7 +32,7 @@ def _ensure_run_id_registry_table() -> None:
         c = db.cursor()
         c.execute(_DDL)
         db.commit()
-    log.info(f"202611270006: ensured {_TABLE} (CREATE TABLE IF NOT EXISTS)")
+    log.info(f"202611280004: ensured {_TABLE} (CREATE TABLE IF NOT EXISTS)")
 
 
 def _verify_run_id_registry_table() -> None:
@@ -44,15 +44,6 @@ def _verify_run_id_registry_table() -> None:
     c = db.cursor()
     if not ds._table_present(c, _TABLE):
         raise RuntimeError(
-            f"202611270006 post_check 未收敛：{_TABLE} 不在库（不盖章，下次启动重试）")
-    log.info(f"202611270006 post_check 通过：{_TABLE} 在位")
+            f"202611280004 post_check 未收敛：{_TABLE} 不在库（不盖章，下次启动重试）")
+    log.info(f"202611280004 post_check 通过：{_TABLE} 在位")
 
-
-MIGRATION = {
-    "version": "202611270006",
-    "name": "issue4913-run-id-registry-table",
-    "kind": "safe",
-    "fn": _ensure_run_id_registry_table,
-    "domains": ("runtime",),
-    "post_check": _verify_run_id_registry_table,
-}
