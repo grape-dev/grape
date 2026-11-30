@@ -28,6 +28,8 @@ DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
 # thinking:{type:disabled}，推理 token 稳定消耗 4k-9k；max_tokens=1200/4000 时
 # 推理吃满预算、content 为空串（finish_reason=length，out_chars=0），ai-fill
 # 必然 502——AI_FILL_MAX_TOKENS 定为 16000（≥ 峰值推理 + 完整 JSON 产出）。
+# 五源登记：AI_FILL_TEMPERATURE = <undecided: 同输入多次输出字段可用率实测>，
+#           暂用 0.2（沿既有值，未做多样本可用率测量，改动前先补测）。
 # 均可用环境变量覆盖（GRAPE_AI_FILL_*）；此处为单一来源，调用方不得再各自硬编码。
 # 与 autopilot 润色的 1000/0.3/30 是两套独立口径，互不混用。
 AI_FILL_MAX_TOKENS = int(os.environ.get("GRAPE_AI_FILL_MAX_TOKENS", "16000"))

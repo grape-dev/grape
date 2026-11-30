@@ -208,8 +208,11 @@ _FILE_PATH_MAX = 512         # grape_t_skill_file.path VARCHAR(512)
 _COMMENT_NAME_MAX = 128     # grape_t_skill_comment.user_name VARCHAR(128)
 # 评论分页缺省 20（UI「加载更多」步长），上限见 _COMMENT_PAGE_MAX。
 _COMMENT_PAGE_DEFAULT = 20
-# Issue #3855：显示名称独立于 SKILL.md frontmatter name，最长 20 个 Unicode 码点
-# （汉字/字母/数字/空格/emoji 各计 1，去除首尾空格后计数）。
+# Issue #3855：显示名称独立于 SKILL.md frontmatter name，最长 60 个 Unicode 码点
+# （汉字/字母/数字/空格/emoji 各计 1，去除首尾空格后计数）。业务口径：中文企业/
+# 组织名普遍超过 20 码点，用户需求放宽至 60；与前端 SkillsView.vue 的
+# SKILL_DISPLAY_NAME_MAX（同为 60）双源常量必须同改，任何一侧单独调整都会让
+# 前端计数器与后端校验口径分裂。
 SKILL_DISPLAY_NAME_MAX = 60
 # Issue #3855：复用/转换写路径 ~N 后缀去重枚举上界。
 # 五源登记：DEDUP_SUFFIX_MAX = <undecided: 需要同 scope 同名变体规模测量>。
@@ -273,7 +276,7 @@ def _converted_display_name(scope: str, owner_id: str, source_display,
     """转换/复制新行的有效展示名：≤20 且同 scope 不重名。
 
     源自定义名称优先；缺省或超长时回退源名称并截断到上限，避免存量超长源名称
-    作为 display_name 写入新行绕过 20 字约束；目标 scope 重名时追加 `~N` 后缀。
+    作为 display_name 写入新行绕过 60 字约束；目标 scope 重名时追加 `~N` 后缀。
     （重名约束仍只针对 display_name 列，见 `_skill_display_name_conflict`。）
     """
     candidate = (_normalize_skill_display_name(source_display)
@@ -2274,7 +2277,7 @@ def convert_skill(body: ConvertSkillRequest, user: dict = Depends(require_no_ses
             src_zip = get_skill_zip_bytes(src_key) or b""
         content_hash = _src_hash or (hashlib.sha256(src_zip).hexdigest() if src_zip else "")
         # Issue #3855：复制/转换保留源自定义显示名称（新建行不再回退 skill_name）。
-        # 显式计算有效展示名：≤20 字上限 + 目标 scope 唯一，避免存量超长源名称
+        # 显式计算有效展示名：≤60 字上限 + 目标 scope 唯一，避免存量超长源名称
         # 因传 display_name=None 回填而绕过长度限制写入新行。
         _src_detail = _rt_skills.read_one_any("skill_detail_by_id", (int(skill_rec["id"]),))
         _src_display = (_src_detail[1] if _src_detail and len(_src_detail) > 1 else "") or ""

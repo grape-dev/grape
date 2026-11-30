@@ -545,7 +545,7 @@ def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -
                     if not os.path.isfile(md_path):
                         continue
                     with open(md_path, encoding="utf-8") as f:
-                        head = f.read(4096)
+                        head = f.read(_SKILL_MD_HEAD_BYTES)
                     m = _re.match(r"^---\s*\n([\s\S]*?)\n---", head)
                     if not m:
                         continue
@@ -555,6 +555,10 @@ def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -
                             md_version = line.split(":", 1)[1].strip().strip('"').strip("'")
                             break
                     md_version = md_version.strip()
+                    # 列宽截断提前到解析处（VARCHAR(64)）：比较与写入用同一截断值，
+                    # 否则超 64 字符的版本号每轮都判「历史无此版本」重复尝试 append
+                    # 并撞 UNIQUE(skill_id, version)。
+                    md_version = md_version[:_VERSION_ROW_MAX]
                     if not md_version:
                         continue
                     row = c.execute(
@@ -571,7 +575,7 @@ def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -
                         c.execute(
                             "INSERT INTO grape_t_skill_version (id, skill_id, version, change_note, "
                             "uploaded_at, uploaded_by) VALUES (?,?,?,?,?,?)",
-                            (uuid7_str(), skill_id, md_version[:64],
+                            (uuid7_str(), skill_id, md_version,
                              "官方技能同步：版本历史缺失，按 SKILL.md 补录",
                              _dt.now().strftime("%Y-%m-%d %H:%M:%S"), "skill-sync"))
                         writes += 1
@@ -594,7 +598,7 @@ def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -
                     c.execute(
                         "INSERT INTO grape_t_skill_version (id, skill_id, version, change_note, "
                         "uploaded_at, uploaded_by) VALUES (?,?,?,?,?,?)",
-                        (uuid7_str(), skill_id, md_version[:64],
+                        (uuid7_str(), skill_id, md_version,
                          "官方技能同步：SKILL.md 版本与版本历史不一致，按 SKILL.md 补录",
                          _dt.now().strftime("%Y-%m-%d %H:%M:%S"), "skill-sync"))
                     writes += 1
@@ -607,6 +611,17 @@ def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -
     except Exception as exc:  # noqa: BLE001 - 版本对账失败不阻断同步
         logger.warning(f"skill sync: official version reconcile failed: {exc}")
     return writes
+
+
+#: 版本对账读 SKILL.md 头部的字节数：frontmatter（name/description/version 等
+#: 少量字段）实测均 <1KB，4096B 覆盖含注释/扩展字段的头部且远小于正文起点；
+#: 只为解析 version，截断不影响正确性。
+_SKILL_MD_HEAD_BYTES = 4096
+
+
+#: 版本历史行 version 列宽（grape_t_skill_version.version VARCHAR(64) 的
+#: runtime 域具名引用；写入侧截断口径与此常量绑定）。
+_VERSION_ROW_MAX = 64
 
 
 async def sync_official_skills() -> dict:

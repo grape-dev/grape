@@ -54,7 +54,7 @@ def _data():
 def _rows(db):
     return db.execute(
         "SELECT version, uploaded_at FROM grape_t_skill_version "
-        "WHERE skill_id=1 ORDER BY uploaded_at").fetchall()
+        "WHERE skill_id=1 ORDER BY uploaded_at, id").fetchall()
 
 
 def test_append_when_history_empty(rt_db):
