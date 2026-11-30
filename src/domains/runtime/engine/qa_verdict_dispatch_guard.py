@@ -25,6 +25,48 @@ from src.kernel.config import log
 REASON_VERDICT_ALIGNED = "qa_verdict_head_aligned"
 REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
 
+# A13 观测接入（架构守护 S0a 整改 2026-11-30）：门禁判定结果计数。
+# 注册失败降级 None 不阻断门禁路径；重导入经 registry 锚点复用同一实例
+# （模式对齐 stale_uid.py _obs_counter，避免 DuplicateTimeseries 置 None）。
+_QA_VERDICT_GUARD_ANCHOR = "_grape_runtime_qa_verdict_guard_total"
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception as _anchor_e:  # noqa: BLE001 - 只读 registry 时不设锚点，退化为原行为
+        log.debug(f"obs counter anchor unavailable: {type(_anchor_e).__name__}: {_anchor_e}")
+    return _counter
+
+
+_qa_verdict_guard_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _qa_verdict_guard_total = _obs_counter(
+        _QA_VERDICT_GUARD_ANCHOR,
+        "grape_runtime_qa_verdict_guard_total",
+        "qa verdict dispatch guard decisions by action and reason (issue #5034)",
+        ["action", "reason"])
+except Exception as _e:  # noqa: BLE001
+    _qa_verdict_guard_total = None
+    log.warning(f"qa verdict guard counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def _metrics_guard_inc(action: str, reason: str) -> None:
+    """埋点失败不改变门禁判定（Metrics 不可用 = fail-open 观测）。"""
+    if _qa_verdict_guard_total is not None:
+        try:
+            _qa_verdict_guard_total.labels(action=action, reason=reason or "noop").inc()
+        except Exception:  # noqa: BLE001
+            log.warning("qa verdict guard metric bump failed")
+
+
 _SHA_TEXT_RE = re.compile(
     r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,40})\b",
     re.IGNORECASE,
@@ -196,12 +238,18 @@ def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
 
 
 def evaluate_coding_dispatch(repo_key: str, pr_number) -> dict:
-    """coding 派发前门禁判定。
+    """coding 派发前门禁判定（A13：出结果后单点埋点，不改判定逻辑）。
 
     返回 ``{action, verdict, verdict_seq, verdict_head_sha, live_head_sha,
     existing_seq, fresh_context, reason}``；``action`` ∈ allow/block/dedupe。
     任何读取/解析异常均 fail-open（action=allow）并告警。
     """
+    out = _evaluate_coding_dispatch_impl(repo_key, pr_number)
+    _metrics_guard_inc(out.get("action") or "allow", out.get("reason") or "")
+    return out
+
+
+def _evaluate_coding_dispatch_impl(repo_key: str, pr_number) -> dict:
     out = {"action": "allow", "verdict": "", "verdict_seq": 0,
            "verdict_head_sha": "", "live_head_sha": "", "existing_seq": 0,
            "fresh_context": "", "reason": ""}

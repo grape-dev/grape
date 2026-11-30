@@ -28,6 +28,48 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 
+# A13 观测接入（架构守护 S0a 整改 2026-11-30）：指纹幂等台账结果计数。
+# 注册失败降级 None 不阻断派发路径；重导入经 registry 锚点复用同一实例
+# （模式对齐 stale_uid.py _obs_counter，避免 DuplicateTimeseries 置 None）。
+_A2A_FINGERPRINT_ANCHOR = "_grape_api_a2a_dispatch_fingerprint_total"
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception as _anchor_e:  # noqa: BLE001
+        pass
+    return _counter
+
+
+_a2a_fingerprint_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _a2a_fingerprint_total = _obs_counter(
+        _A2A_FINGERPRINT_ANCHOR,
+        "grape_api_a2a_dispatch_fingerprint_total",
+        "a2a dispatch fingerprint idempotency ledger outcomes (issue #4909)",
+        ["operation", "outcome"])
+except Exception as _e:  # noqa: BLE001
+    _a2a_fingerprint_total = None
+    log.warning(f"a2a fingerprint counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def _metrics_fingerprint_inc(operation: str, outcome: str) -> None:
+    """埋点失败不改变幂等判定（Metrics 不可用 = 降级观测）。"""
+    if _a2a_fingerprint_total is not None:
+        try:
+            _a2a_fingerprint_total.labels(operation=operation, outcome=outcome).inc()
+        except Exception:  # noqa: BLE001
+            log.warning("a2a fingerprint metric bump failed")
+
+
 __all__ = [
     "A2A_FINGERPRINT_WINDOW_SECONDS",
     "A2A_FINGERPRINT_DUPLICATE_REASON",
@@ -191,12 +233,22 @@ def _issue_num(issue_number) -> str:
 def find_fingerprint_duplicate(repo_key: str, issue_number, agent: str,
                                fingerprint: str, window_seconds: int | None = None,
                                exclude_seq: int = 0, statuses=None) -> dict:
-    """窗口内同 fingerprint 的已派发事件（``{seq,status,created_at,fingerprint}``）。
+    """窗口内同 fingerprint 的已派发事件（A13：结果单点埋点）。
 
     扫描 events 近期行（seq DESC 有界），payload 兼容紧凑/带空格两种序列化形态；
     created_at 经 ``normalize_event_time`` 归一后比对窗口。查询异常返回 {}（放行，
     由原子台账兜底）。
     """
+    out = _find_fingerprint_duplicate_impl(repo_key, issue_number, agent,
+                                           fingerprint, window_seconds,
+                                           exclude_seq, statuses)
+    _metrics_fingerprint_inc("find", "hit" if out else "miss")
+    return out
+
+
+def _find_fingerprint_duplicate_impl(repo_key: str, issue_number, agent: str,
+                                     fingerprint: str, window_seconds: int | None = None,
+                                     exclude_seq: int = 0, statuses=None) -> dict:
     if not (repo_key and fingerprint):
         return {}
     window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
@@ -254,12 +306,20 @@ def _row_id(repo_key: str, fingerprint: str) -> str:
 
 def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
                                fingerprint: str, window_seconds: int | None = None) -> tuple:
-    """尝试占位 fingerprint。
+    """尝试占位 fingerprint（A13：结果单点埋点）。
 
     返回 ``("claimed", 0)`` 表示本路派发获得执行权；
     ``("duplicate", {"seq": N, "status": "...", "fingerprint": ...})`` 表示窗口内
     已有派发（同键并发只有一路成功）；``("degraded", 0)`` 表台账不可用时放行。
     """
+    out = _claim_dispatch_fingerprint_impl(repo_key, issue_number, agent,
+                                           fingerprint, window_seconds)
+    _metrics_fingerprint_inc("claim", str(out[0] or "unknown"))
+    return out
+
+
+def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
+                                     fingerprint: str, window_seconds: int | None = None) -> tuple:
     if not (repo_key and fingerprint):
         return "claimed", 0
     window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
@@ -394,7 +454,9 @@ def release_dispatch_fingerprint(repo_key: str, fingerprint: str) -> None:
                 "WHERE repo_key=? AND fingerprint=? AND event_seq=0",
                 (repo_key, fingerprint))
             db.commit()
+        _metrics_fingerprint_inc("release", "released")
     except Exception as exc:  # noqa: BLE001
+        _metrics_fingerprint_inc("release", "failed")
         log.warning(f"a2a fingerprint: release placeholder failed: {exc}")
 
 

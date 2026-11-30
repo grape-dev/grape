@@ -364,6 +364,8 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
     context = str(payload.get("context") or "")
     pr_number = payload.get("pr_number")
     if not str(pr_number or "").strip():
+        from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+        _metrics_sha_inc("apply", "skipped")
         return {}
     context_generated_at = str(payload.get("context_generated_at") or "")
     if not context_generated_at and int(seq or 0) > 0:
@@ -382,10 +384,16 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             context_generated_at=context_generated_at)
     except Exception as exc:  # noqa: BLE001 - 对齐失败降级，不阻断派发
         log.warning(f"A2A sha authority: build failed seq={seq} agent={agent_name}: {exc}")
+        from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+        _metrics_sha_inc("apply", "build_failed")
         return {}
     if not info:
+        from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+        _metrics_sha_inc("apply", "no_info")
         return {}
     fields = {k: v for k, v in info.items() if k != "context"}
+    from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+    _metrics_sha_inc("apply", "aligned")
     new_context = str(info.get("context") or context)
     payload["context"] = new_context
     payload.update(fields)

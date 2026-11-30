@@ -24,6 +24,49 @@ DELIVERY_SHA_SOURCE_UNRESOLVED = "unresolved"
 AUTHORITY_NOTE = "context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准"
 ALIGNED_NOTE = "context 基准 sha 与 GRAPE_DELIVERY_SHA 指向同一提交"
 
+# A13 观测接入（架构守护 S0a 整改 2026-11-30）：sha 权威对齐结果计数。
+# 注册失败降级 None 不阻断派发路径；重导入经 registry 锚点复用同一实例
+# （模式对齐 stale_uid.py _obs_counter，避免 DuplicateTimeseries 置 None）。
+_A2A_SHA_AUTHORITY_ANCHOR = "_grape_runtime_a2a_sha_authority_total"
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception as _anchor_e:  # noqa: BLE001
+        pass
+    return _counter
+
+
+_a2a_sha_authority_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _a2a_sha_authority_total = _obs_counter(
+        _A2A_SHA_AUTHORITY_ANCHOR,
+        "grape_runtime_a2a_sha_authority_total",
+        "a2a context/delivery sha authority outcomes by operation (issue #5108)",
+        ["operation", "outcome"])
+except Exception as _e:  # noqa: BLE001
+    _a2a_sha_authority_total = None
+    from src.kernel.config import log as _cfg_log
+    _cfg_log.warning(f"a2a sha authority counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def _metrics_sha_inc(operation: str, outcome: str) -> None:
+    """埋点失败不改变对齐判定（Metrics 不可用 = 降级观测）。"""
+    if _a2a_sha_authority_total is not None:
+        try:
+            _a2a_sha_authority_total.labels(operation=operation, outcome=outcome).inc()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # 至少含一个 a-f 的 7~40 位十六进制串；排除纯数字（issue/日期等）避免误判。
 _SHA_RE = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9A-Za-z])")
 
@@ -77,15 +120,18 @@ def reconcile_context_sha(context: str, delivery_sha: str) -> dict:
     original = extract_reference_sha(text)
     target = (delivery_sha or "").strip()
     if not original or not target:
+        _metrics_sha_inc("reconcile", "no_reference")
         return {"context": text, "context_sha": original,
                 "context_sha_original": "", "rewritten": False}
     if _same_commit(original, target):
+        _metrics_sha_inc("reconcile", "aligned")
         return {"context": text, "context_sha": original,
                 "context_sha_original": "", "rewritten": False}
     # 只替换被识别为基准的那个 token，不碰正文里的其它提交号。
     new_text = re.sub(
         r"(?<![0-9A-Za-z])" + re.escape(original) + r"(?![0-9A-Za-z])",
         target, text)
+    _metrics_sha_inc("reconcile", "rewritten")
     return {"context": new_text, "context_sha": target,
             "context_sha_original": original, "rewritten": True}
 
