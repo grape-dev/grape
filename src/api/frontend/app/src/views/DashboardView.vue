@@ -1410,8 +1410,8 @@ import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
 import {
   linkedRepoDisplayName,
-  linkedRepoIsHosted,
   linkedRepoOptionFor as findLinkedRepoOption,
+  linkedRepoBranchFallback,
   normalizeLinkedRepoKey,
 } from '../lib/linked-repo.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
@@ -3273,8 +3273,8 @@ function loadLinkedBranches(i) {
   if (parts.length < 2) return
   const qs = repoKey.indexOf(':') > 0 ? '?repo_key=' + encodeURIComponent(repoKey) : ''
   // 只有「选项已就绪且确认未托管」才降级 main 并提示；选项缺失/未就绪时静默，
-  // 避免 /repos/member 失败时把已托管仓库误降级为未托管。
-  const confirmedUnmanaged = !!opt && !linkedRepoIsHosted(opt)
+  // 避免 /repos/member 失败时把已托管仓库误降级为未托管。降级决策收敛在纯函数内，
+  // 便于行为级测试覆盖分支降级（Issue #5083 Acceptance 6）。
   API()
     .get(
       '/scenes/branches/' +
@@ -3287,14 +3287,10 @@ function loadLinkedBranches(i) {
       lr.branches = (b && b.branches) || []
     })
     .catch(function () {
-      if (confirmedUnmanaged && linkedRepoOptionsReady.value) {
-        // 确认未托管：无 bot 凭据/无权限时降级 main，不阻断关联主流程
-        lr.branches = [{ name: 'main' }]
-        if (!lr.branch) lr.branch = 'main'
-        app().showToast(t('linked_repo_branch_fallback'))
-      } else {
-        lr.branches = []
-      }
+      const fb = linkedRepoBranchFallback(linkedRepoOptionsReady.value, opt)
+      lr.branches = fb.branches
+      if (fb.fallbackBranch && !lr.branch) lr.branch = fb.fallbackBranch
+      if (fb.toastKey) app().showToast(t(fb.toastKey))
     })
 }
 

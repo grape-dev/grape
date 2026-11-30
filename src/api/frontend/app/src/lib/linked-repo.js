@@ -36,14 +36,34 @@ export function linkedRepoOptionFor(repoKey, options) {
   return matches.length === 1 ? matches[0] : null
 }
 
-// 历史裸键 → 带平台前缀的规范化键；无法唯一匹配时按默认平台（gitcode）补齐。
+// 历史裸键 → 带平台前缀的规范化键；无法唯一匹配时原样返回裸键，不猜平台前缀。
+// 前缀来源只允许来自 /repos/member 选项（repo-key.js / repo-provider.js 约定），
+// 业务代码禁止自拼平台前缀——否则 /repos/member 未就绪时 gitee/gitlab 历史裸键
+// 会被误标成 gitcode:，保存走精确前缀匹配时反被判 403。后端 repo_key_candidates
+// 已支持裸键候选集，故此处保留裸键即可。
 export function normalizeLinkedRepoKey(repoKey, options) {
   const raw = String(repoKey || '').trim()
   if (!raw) return ''
   if (raw.indexOf(':') > 0) return raw
   const match = linkedRepoOptionFor(raw, options)
   if (match && match.repo_key) return String(match.repo_key)
-  return 'gitcode:' + raw
+  return raw
+}
+
+// 分支接口失败时的降级决策（Issue #5083 Acceptance 6）。
+// 仅「选项已就绪且确认未托管」才降级 main 并提示；否则清空分支列表，
+// 避免 /repos/member 未就绪时把已托管仓库误降级为未托管。返回结构供视图直接落地，
+// 调用方不抛错，故降级不会阻断保存主流程。
+export function linkedRepoBranchFallback(optionsReady, option) {
+  const confirmedUnmanaged = !!option && !linkedRepoIsHosted(option)
+  if (confirmedUnmanaged && optionsReady) {
+    return {
+      branches: [{ name: 'main' }],
+      fallbackBranch: 'main',
+      toastKey: 'linked_repo_branch_fallback',
+    }
+  }
+  return { branches: [], fallbackBranch: '', toastKey: '' }
 }
 
 // 托管标识以是否已纳入托管表（in_managed）为准；is_hosted 仅表示 webhook 就绪。

@@ -533,13 +533,63 @@ console.log(JSON.stringify(out));
     assert out["bareUnique"] == "gitcode:org/b"
     assert out["prefixedCross"] == ""
     assert out["bareNorm"] == "gitcode:org/b"
-    assert out["unknownNorm"] == "gitcode:org/z"
+    assert out["unknownNorm"] == "org/z"
     # 括号用 ASCII（locale 中立），避免英文 locale 出现中文全角括号
     assert out["hostedLabel"] == "org/a (linked_repo_hosted)"
     assert out["unmanagedLabel"] == "org/b (linked_repo_unmanaged)"
     assert out["hostedFlag"] is True
     assert out["webhookMissingIsHosted"] is True
     assert out["webhookMissingLabel"] == "org/c (linked_repo_hosted)"
+
+
+def test_frontend_linked_repo_branch_fallback_behaviour():
+    """分支接口失败降级行为：未托管选项 + 选项就绪 → toast 提示 + 分支降级 main。
+
+    Acceptance 6 要求覆盖分支降级；这里直接驱动视图所用的纯函数，
+    断言返回状态（不抛错即不阻断保存主流程）。
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    lib = os.path.join(
+        os.path.dirname(__file__), "..", "..",
+        "src", "api", "frontend", "app", "src", "lib", "linked-repo.js")
+    lib_url = "file://" + os.path.abspath(lib)
+    script = """
+import { linkedRepoBranchFallback } from %s;
+const unmanaged = { repo_key: 'gitee:org/u', full_name: 'org/u', in_managed: false };
+const managed = { repo_key: 'gitcode:org/m', full_name: 'org/m', in_managed: true };
+const unmanagedReady = linkedRepoBranchFallback(true, unmanaged);
+const managedReady = linkedRepoBranchFallback(true, managed);
+const unmanagedNotReady = linkedRepoBranchFallback(false, unmanaged);
+const noOption = linkedRepoBranchFallback(true, null);
+console.log(JSON.stringify({
+  unmanagedBranches: unmanagedReady.branches,
+  unmanagedBranch: unmanagedReady.fallbackBranch,
+  unmanagedToast: unmanagedReady.toastKey,
+  managedBranches: managedReady.branches,
+  managedToast: managedReady.toastKey,
+  notReadyBranches: unmanagedNotReady.branches,
+  notReadyToast: unmanagedNotReady.toastKey,
+  noOptionBranches: noOption.branches,
+}));
+""" % json.dumps(lib_url)
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip())
+    # 未托管 + 选项就绪：降级 main 并提示
+    assert out["unmanagedBranches"] == [{"name": "main"}]
+    assert out["unmanagedBranch"] == "main"
+    assert out["unmanagedToast"] == "linked_repo_branch_fallback"
+    # 已托管：不降级、不提示（避免误伤）
+    assert out["managedBranches"] == []
+    assert out["managedToast"] == ""
+    # 选项未就绪 / 无选项：静默清空，不误判未托管
+    assert out["notReadyBranches"] == []
+    assert out["notReadyToast"] == ""
+    assert out["noOptionBranches"] == []
 
 
 def test_frontend_view_uses_helpers_and_awaits_options():
@@ -549,4 +599,5 @@ def test_frontend_view_uses_helpers_and_awaits_options():
     assert "Promise.all([reposReq, optionsReq])" in src
     # 选项就绪闸门：未就绪不得按「未托管」降级/提示
     assert "linkedRepoOptionsReady" in src
-    assert "confirmedUnmanaged && linkedRepoOptionsReady.value" in src
+    # 分支降级决策收敛到已做行为级测试的纯函数
+    assert "linkedRepoBranchFallback(linkedRepoOptionsReady.value, opt)" in src
