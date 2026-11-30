@@ -15,6 +15,7 @@ from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, model_validator
 from src.api.deps import (require_no_session_token, require_org_member,
                            require_runtime_owner_or_admin)
+from src.api.auth_caps import is_worker_or_api_key
 from src.domains.runtime.engine.health import apply_runtime_state
 from src.kernel.config import log
 from src.kernel.domain_db import cursor as _domain_cursor
@@ -1889,7 +1890,7 @@ def _require_runtime_admin(runtime_id: int, user: dict) -> None:
     [rebase 并入 2026-11-12] 基线 post-fork 新增（62568298e）。
     """
     auth_type = user.get("auth_type", "jwt")
-    if auth_type in ("session_token", "api_key"):
+    if is_worker_or_api_key(user):
         return
     # Issue #3350：引擎行在 runtime 域（注册/心跳写 runtime 库），必须按域取连接；
     # 用进程库（mgmt）查 → runtime 库的引擎恒 404。

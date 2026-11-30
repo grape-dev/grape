@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from src.kernel.domain_db import cursor as _domain_cursor
 from src.api.deps import get_current_user_or_api_key, require_no_session_token
-from src.api.auth_caps import is_worker_session
+from src.api.auth_caps import is_worker_or_api_key, is_worker_session
 from src.api.oauth_token import with_oauth_token
 
 from src.kernel.config import log
@@ -21,7 +21,6 @@ from src.domains.runtime import public as _rt_scenes
 
 # Issue #4169：上游错误统一分流（404/401/403/502 语义对齐 repos.py，兜底 502 不回吐上游原文）
 from src.domains.mgmt.routes import _vcs_error_map
-from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/scenes", tags=["scenes"])
 
@@ -3051,7 +3050,7 @@ def _scene_copy_repo_accessible(user: dict, repo_key: str) -> bool:
     """当前用户是否有权访问关联仓库（口径对齐 check_repo_access，仅不抛异常）。"""
     if not repo_key:
         return False
-    if (user.get("auth_type") or "jwt") in ("session_token", "api_key"):
+    if is_worker_or_api_key(user):
         return True
     uid = user.get("id", 0)
     if not uid:

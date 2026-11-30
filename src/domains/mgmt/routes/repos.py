@@ -22,7 +22,7 @@ from src.domains.mgmt.user.repo_naming import validate_repo_name
 from src.domains.mgmt.routes import _vcs_error_map
 from src.domains.mgmt.routes import _host_identity
 from src.kernel.credential_errors import CREDENTIAL_ERROR_MESSAGES as _CREDENTIAL_ERROR_MESSAGES
-from src.api.auth_caps import is_worker_session
+from src.api.auth_caps import is_worker_or_api_key, is_worker_session
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
@@ -3102,7 +3102,7 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
     from src.domains.mgmt.user.db import get_host_user_id
     check_repo_access(user, repo_key)
     _is_admin = (user.get("role") == "admin"
-                 or user.get("auth_type") in ("session_token", "api_key"))
+                 or is_worker_or_api_key(user))
     if not _is_admin:
         # D105 后 host_user_id 是 UUID TEXT 域，按 ''/'0' 判未配置（勿用 > 0）。
         _host_uid = str(get_host_user_id(repo_key) or "")
