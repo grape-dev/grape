@@ -474,7 +474,11 @@
     "context_collapse": "收起",
     "field_issue": "关联 Issue",
     "issue_none": "暂无",
-    "issue_progress": "处理进度：{status}"
+    "issue_progress": "处理进度：{status}",
+    "field_channel": "渠道",
+    "field_os": "系统",
+    "field_plugin_version": "插件版本",
+    "value_unknown": "未知"
   },
   "back_home": "← 返回仓库大厅",
   "pipeline": {

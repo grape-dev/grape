@@ -152,7 +152,8 @@
     "running": "Running",
     "completed": "Completed",
     "failed": "Failed",
-    "cancelled": "Cancelled"
+    "cancelled": "Cancelled",
+    "skipped": "Skipped"
   },
   "load_more": "Load more",
   "load_earlier_events": "Load earlier events",

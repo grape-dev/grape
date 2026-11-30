@@ -39,6 +39,8 @@
         </div>
         <div class="myfb__row-meta">
           <span>{{ catIcon(item.category) }} {{ item.category || '' }}</span>
+          <!-- Issue #4588：客户端上下文（渠道 · 系统 · 插件版本），旧反馈为空不渲染 -->
+          <span v-if="clientLabel(item)" class="myfb__client">{{ clientLabel(item) }}</span>
           <span v-if="item.attachment_url" class="myfb__attach">
             <img v-if="isImg(item.attachment_url)" :src="item.attachment_url" alt="" />
             <span class="myfb__attach-name">{{
@@ -101,6 +103,14 @@ function statusLabel(st) {
 }
 function catIcon(c) {
   return { bug: '🐛', suggestion: '💡', question: '❓', other: '📝' }[c] || '📝'
+}
+// Issue #4588：渠道 · 系统 · 插件版本（三者皆空的旧反馈返回空串，不占位）
+function clientLabel(it) {
+  const parts = []
+  if (it.client_channel) parts.push(it.client_channel)
+  if (it.client_os) parts.push(it.client_os)
+  if (it.plugin_version) parts.push('v' + it.plugin_version)
+  return parts.join(' · ')
 }
 function isImg(url) {
   return /\.(png|jpg|jpeg|webp|gif)$/i.test(url || '')
@@ -290,6 +300,9 @@ onMounted(load)
 .myfb__handler {
   color: var(--c-text-3);
   margin-left: auto;
+}
+.myfb__client {
+  color: var(--c-text-3);
 }
 .myfb__desc {
   font-size: var(--f-caption);

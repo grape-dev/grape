@@ -6021,21 +6021,66 @@ def _batch_running_agent_tasks(keys: list) -> set:
 _EVENT_STATUS_ALIASES = {"takeover": "running"}
 
 
-def _batch_fetch_agent_statuses(keys: list) -> dict:
-    """批量查各 Agent 节点最新事件状态（Issue #126: 与菜单流水线数据源一致）。
+def _scene_nodes_for(repo_key: str, scene_id: str) -> list:
+    """取场景配置的 nodes（Issue #4707：agent_statuses 按本 Issue 场景节点派生）。
 
-    从 events 表查每个 (repo_key, issue_id) 下各 agent_type 的最新事件 status，
-    与 pipeline.py 的 _get_issue_pipeline 使用相同的 AGENT_ORDER + STAGE_STATUS_MAP 逻辑。
+    复用 `get_pipeline_config` 的进程内 60s 缓存（key=(scene_id, repo_key)），批量路径
+    不会逐 Issue 重新解析。场景未配置 / 解析异常 → 空表，由调用方回退 `AGENT_ORDER`
+    （与 `routes/pipeline.py` 的 `_scene_nodes = ... or AGENT_ORDER` 同款兜底）。
+    """
+    if not scene_id:
+        return []
+    try:
+        from src.domains.mgmt.public import get_pipeline_config  # 跨域走 owner public
+        _cfg = get_pipeline_config(scene_id, repo_key=repo_key)
+        return [n for n in ((_cfg or {}).get("nodes") or []) if isinstance(n, dict)]
+    except Exception as e:
+        log.warning(
+            f"agent_statuses scene nodes resolve failed (repo={repo_key}, scene={scene_id}): {e}")
+        return []
+
+
+def _agent_status_candidates(issue_events: list, agent_type: str) -> list:
+    """某 agent_type 的可参与聚合事件（按 seq 升序）。
+
+    排除两类「不代表节点执行进度」的留痕：
+    - Issue #3444：status='skipped'/'deduped' 评论去重留痕（真实 agent_type 仅供审计）；
+    - Issue #3201：status='skipped_takeover' 被守门忽略的事件。
+    """
+    if not agent_type:
+        return []
+    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+    _skip = set(DEDUP_LEFTOVER_STATUSES) | {"skipped_takeover"}
+    return [e for e in issue_events if e[2] == agent_type and str(e[3] or "") not in _skip]
+
+
+def _batch_fetch_agent_statuses(keys: list, scene_ids: dict | None = None,
+                                stages: dict | None = None) -> dict:
+    """批量查各节点最新事件状态（Issue #126 建卡，Issue #4707 按场景节点派生）。
+
+    从 events 表查每个 (repo_key, issue_id) 下各节点最新事件 status。节点集合优先取
+    「本 Issue 实际场景配置的 nodes」（与流水线卡 `_get_issue_pipeline` 同源），空/异常才
+    回退经典 `AGENT_ORDER`——固定 5 节点会让 4 节点场景多画 SRE、2 节点场景多画 Coding/QA。
+
+    Args:
+        keys: [(repo_key, "#issue_id"), ...]
+        scene_ids: {(repo_key, "#issue_id"): scene_id}（Issue 级场景；无值时调用方已回填仓库默认场景）
+        stages: {(repo_key, "#issue_id"): issue_state.stage}（done 阶段未执行节点给 skipped，
+                与 `compute_node_statuses` 对齐）
 
     Returns:
         {(repo_key, issue_id): [{agent, label, status, status_num, latest_seq, latest_title}, ...]}
     """
     from src.domains.runtime.routes.pipeline import AGENT_ORDER, AGENT_LABELS, STAGE_STATUS_MAP
-    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+    from src.api.pipeline_status import (
+        DONE_STAGES, STATUS_CANCELLED, STATUS_COMPLETED, STATUS_SKIPPED)
 
     out: dict = {}
     if not keys:
         return out
+
+    _scene_ids = scene_ids or {}
+    _stages = stages or {}
 
     # 批量查询 events（分 chunk 防 SQL 过长）
     _all_rows = []
@@ -6061,23 +6106,42 @@ def _batch_fetch_agent_statuses(keys: list) -> dict:
         _key = (row[0], row[1])
         _events_by_key.setdefault(_key, []).append(row)
 
-    # 为每个 key 构建 per-agent 状态列表
+    # Issue #4707：同批按 (scene_id, repo_key) 只解析一次（进程级 60s 缓存之外再收一层，
+    # 避免同场景 N 次调用/日志；也保证同一张表内节点顺序稳定）。
+    _nodes_cache: dict = {}
+    # 为每个 key 构建 per-node 状态列表
     for key in keys:
         _issue_events = _events_by_key.get(key, [])
+        _rk = key[0]
+        _scene_id = str(_scene_ids.get(key) or "").strip()
+        _scene_key = (_scene_id, _rk)
+        if _scene_key not in _nodes_cache:
+            _nodes_cache[_scene_key] = _scene_nodes_for(_rk, _scene_id)
+        _nodes = _nodes_cache[_scene_key]
+        if not _nodes:
+            # 空/异常回退：经典 5 节点（顺序与 label 与旧口径逐字相同）
+            _nodes = [{"id": a, "tag": a, "name": AGENT_LABELS[i]}
+                      for i, a in enumerate(AGENT_ORDER)]
+        # done 阶段：未执行节点 skipped、cancelled 归 completed（与流水线卡逐条对齐）
+        _is_done = str(_stages.get(key) or "") in DONE_STAGES
         _statuses = []
-        for i, agent in enumerate(AGENT_ORDER):
+        for _node in _nodes:
+            _agent = str(_node.get("id") or "").strip() or str(_node.get("tag") or "").strip()
+            if not _agent:
+                continue
+            _tag = str(_node.get("tag") or "").strip()
+            _label = str(_node.get("name") or "").strip() or _agent
             # row: (repo_key, issue_id, agent_type, status, seq, title)
-            # Issue #3444：status='skipped'/'deduped' 为去重留痕（真实 agent_type 仅
-            # 供审计），取「最新事件」时排除，避免覆盖 running/completed 的真实状态。
-            _agent_events = [
-                e for e in _issue_events
-                if e[2] == agent and str(e[3] or "") not in DEDUP_LEFTOVER_STATUSES]
+            # Issue #2268：组织场景节点 id=org_*、事件 agent_type 记的是 tag → id 优先、tag 兜底。
+            _agent_events = _agent_status_candidates(_issue_events, _agent)
+            if not _agent_events and _tag and _tag != _agent:
+                _agent_events = _agent_status_candidates(_issue_events, _tag)
             if not _agent_events:
                 _statuses.append({
-                    "agent": agent,
-                    "label": AGENT_LABELS[i],
-                    "status": "pending",
-                    "status_num": 0,
+                    "agent": _agent,
+                    "label": _label,
+                    "status": "skipped" if _is_done else "pending",
+                    "status_num": STATUS_SKIPPED if _is_done else 0,
                     "latest_seq": None,
                     "latest_title": "",
                 })
@@ -6088,15 +6152,19 @@ def _batch_fetch_agent_statuses(keys: list) -> dict:
                 # 流水线卡片侧（compute_node_statuses / EVENT_STATUS_MAP）早已映射成运行中，
                 # 这里若原样透传，同一节点会在同页出现「执行中」与「待执行」两种结论。
                 _status = _EVENT_STATUS_ALIASES.get(_raw_status, _raw_status)
+                _status_num = STAGE_STATUS_MAP.get(_status, 0)
+                if _is_done and _status_num == STATUS_CANCELLED:
+                    # done 阶段 cancelled 视为 completed（compute_node_statuses 同款）
+                    _status, _status_num = "completed", STATUS_COMPLETED
                 _row = {
-                    "agent": agent,
-                    "label": AGENT_LABELS[i],
+                    "agent": _agent,
+                    "label": _label,
                     "status": _status,
-                    "status_num": STAGE_STATUS_MAP.get(_status, 0),
+                    "status_num": _status_num,
                     "latest_seq": _latest[4],
                     "latest_title": _latest[5] or "",
                 }
-                if _raw_status != _status:
+                if _EVENT_STATUS_ALIASES.get(_raw_status) == _status:
                     # 保留原始口径，供需要区分「本地接手」与「worker 在跑」的调用方使用
                     _row["raw_status"] = _raw_status
                     _row["takeover"] = True
@@ -6203,8 +6271,6 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
     _keys = [(r[2] or "", f"#{r[3]}") for r in rows]
     _stage_map = _batch_fetch_issue_state(_keys)
     _running = _batch_running_agent_tasks(_keys)
-    _agent_status_map = _batch_fetch_agent_statuses(_keys)
-    _pr_issue_keys = _batch_fetch_pr_issue_keys(_keys)
 
     # Issue #415: 仓库默认场景缓存（无 Issue 级场景时展示回退用，managed_repos.dev_scene）
     _repo_default_scene: dict[str, str] = {}
@@ -6218,16 +6284,29 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         except Exception:
             _repo_default_scene[_rk] = ""
 
+    # Issue #4707：agent_statuses 按「本 Issue 实际场景的 nodes」派生——必须先于批量取状态
+    # 解析好场景（原实现把这段解析留在调用之后，取状态时拿不到场景，只能退固定 AGENT_ORDER
+    # → 4 节点场景多画 SRE）。口径与下方展示列一致：Issue 级 scene_id 优先，回退仓库默认场景。
+    _issue_scene_ids: dict[tuple, str] = {}
+    _issue_stages: dict[tuple, str] = {}
+    for idx, r in enumerate(rows):
+        _st = _stage_map.get(_keys[idx])
+        _issue_scene_ids[_keys[idx]] = (
+            ((_st.get("scene_id") or "") if _st else "")
+            or _repo_default_scene.get(_keys[idx][0], ""))
+        _issue_stages[_keys[idx]] = (_st.get("stage") or "") if _st else ""
+
+    _agent_status_map = _batch_fetch_agent_statuses(
+        _keys, scene_ids=_issue_scene_ids, stages=_issue_stages)
+    _pr_issue_keys = _batch_fetch_pr_issue_keys(_keys)
+
     # P1-B: Pre-resolve scene names in batch (loop-out).
     # Collect unique (scene_id, repo_key) pairs and resolve once, instead of
     # calling get_pipeline_config per-card (348× → 2-5× with cache).
     _scene_name_cache: dict[tuple, str] = {}
     for idx, r in enumerate(rows):
         _rk = _keys[idx][0]
-        _st = _stage_map.get((_rk, _keys[idx][1]))
-        _issue_scene_id = (_st.get("scene_id") or "") if _st else ""
-        if not _issue_scene_id:
-            _issue_scene_id = _repo_default_scene.get(_rk, "")  # 展示回退：仓库默认场景
+        _issue_scene_id = _issue_scene_ids.get(_keys[idx], "")
         _scene_key = (_issue_scene_id, _rk)
         if _scene_key not in _scene_name_cache:
             _scene_name = ""
