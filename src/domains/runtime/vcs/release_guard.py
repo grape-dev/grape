@@ -25,6 +25,7 @@ import uuid
 from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.api.auth_caps import is_worker_session
 
 # 显式主语锚点：Issue #N / Issue N / Spec: Issue #N（大小写不敏感，允许复数 issues）。
 # 不用 \b：中文紧邻（如「实现Issue #2225」）时中文字符也属 \w，边界不成立会漏判。
@@ -233,7 +234,7 @@ def resolve_session_task_issue(user: dict) -> int | None:
     非会话 token / chat 会话 / 伪 Issue id / 缺省占位 `#0`·`0` / 查不到任务
     → None（fail-open，不阻断）。
     """
-    if not user or user.get("auth_type") != "session_token":
+    if not user or not is_worker_session(user):
         return None
     if (user.get("agent_type") or "") == "chat":
         return None

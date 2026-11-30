@@ -22,6 +22,7 @@ from src.domains.mgmt.user.repo_naming import validate_repo_name
 from src.domains.mgmt.routes import _vcs_error_map
 from src.domains.mgmt.routes import _host_identity
 from src.kernel.credential_errors import CREDENTIAL_ERROR_MESSAGES as _CREDENTIAL_ERROR_MESSAGES
+from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
@@ -4155,7 +4156,7 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
     # （2026-11-14 实锤：gitee:<ACCOUNT>/... 的 project-info 返回 gitcode: 前缀 + 空基线）
     from src.domains.mgmt.user.db import resolve_managed_repo_key
     repo_key = resolve_managed_repo_key(owner, repo) or to_repo_key(f"{owner}/{repo}")
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         # 场景化作用域（src/kernel/scene_policy.py）：PROJECT_INFO = repo_bound
         from src.kernel.scene_policy import Scene as _Scene, decide as _decide_scene
 
