@@ -105,7 +105,9 @@
     "confirm": "Confirm",
     "selected_count": "{{count}} engines selected",
     "detached_group": "Unavailable",
-    "detached_hint": "Engine no longer available in current scope (may belong to another repo/user); removal only"
+    "detached_hint": "Engine no longer available in current scope (may belong to another repo/user); removal only",
+    "fgrp_type": "Engine",
+    "fgrp_scope": "Owner"
   },
   "skill_picker": {
     "scope_official": "Official",
@@ -117,7 +119,10 @@
     "no_description": "No description",
     "title": "Select Skill",
     "available_count": "Available skills: {{count}}",
-    "search_placeholder": "Search skill name/description..."
+    "search_placeholder": "Search skill name/description...",
+    "kicker": "Skill Binding",
+    "agent_auto": "Auto Agent",
+    "unit": "items"
   },
   "schedule": {
     "advanced_mode": "Advanced Mode",

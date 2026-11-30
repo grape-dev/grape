@@ -105,7 +105,9 @@
     "confirm": "确认",
     "selected_count": "已选择 {{count}} 个引擎",
     "detached_group": "不可用引擎",
-    "detached_hint": "引擎已不在当前可用范围（可能已归属其他仓库或用户），仅可移除"
+    "detached_hint": "引擎已不在当前可用范围（可能已归属其他仓库或用户），仅可移除",
+    "fgrp_type": "引擎",
+    "fgrp_scope": "归属"
   },
   "skill_picker": {
     "scope_official": "官方",
@@ -117,7 +119,10 @@
     "no_description": "暂无描述",
     "title": "选择技能",
     "available_count": "可用技能: {{count}}",
-    "search_placeholder": "搜索技能名称/描述..."
+    "search_placeholder": "搜索技能名称/描述...",
+    "kicker": "技能绑定",
+    "agent_auto": "Auto Agent",
+    "unit": "项"
   },
   "schedule": {
     "advanced_mode": "高级模式",
