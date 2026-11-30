@@ -156,6 +156,9 @@ def test_english_color_word_suffix_not_overbroad():
         "fix: #239 border case": 239,
         "fix: #712 fill the gap": 712,
         "#711 shadow DOM": 711,
+        "fix border #239": 239,
+        "fix shadow #711": 711,
+        "fix color #239": 239,
     }
     for title, expected in cases.items():
         assert release_guard.first_issue_ref(title) == expected, title
