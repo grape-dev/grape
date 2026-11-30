@@ -3938,13 +3938,18 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 try:
                     if _tpol is not None and _task_hb_epoch is not None:
                         _hb_key = (skill or "", repo_key or "", env_extra or "{}")
-                        _hb_int = _hb_interval_cache.get(_hb_key)
-                        if _hb_int is None:
-                            _hb_int = _tpol.resolve_policy(task=task, cfg=cfg).get(
-                                "heartbeat_interval")
-                            _hb_interval_cache[_hb_key] = _hb_int
-                        _eff_threshold = min(float(threshold),
-                                             float(_tpol.derive_stale_window(_hb_int)))
+                        _hb_pol = _hb_interval_cache.get(_hb_key)
+                        if _hb_pol is None:
+                            _hb_pol = _tpol.resolve_policy(task=task, cfg=cfg)
+                            _hb_interval_cache[_hb_key] = _hb_pol
+                        # Issue #5165（QA 复审 S2）：stale 阈值直接取 resolve_policy 的
+                        # stale_window（已含显式 RUNTIME_STALE_WINDOW），不再用
+                        # derive_stale_window(heartbeat) 重算，否则服务端显式配置失效。
+                        _stale = _hb_pol.get("stale_window")
+                        if _stale is None:
+                            _stale = _tpol.derive_stale_window(
+                                _hb_pol.get("heartbeat_interval"))
+                        _eff_threshold = min(float(threshold), float(_stale))
                 except Exception:
                     _eff_threshold = float(threshold)
                 if _task_hb_epoch is not None:

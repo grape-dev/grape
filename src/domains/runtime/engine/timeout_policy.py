@@ -295,6 +295,23 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
     }
 
 
+def resolve_policy_for_injection(task: Optional[Dict[str, Any]] = None,
+                                 task_env: Optional[Dict[str, str]] = None,
+                                 cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """注入路径专用：任务 env 叠加在进程 ``os.environ`` 之上解析策略。
+
+    ``agent.py`` / ``cloud_worker.py`` 的注入点此前把「任务 env dict」直接当进程 env
+    传给 ``resolve_policy``，导致部署级 ``os.environ`` 的 ``RUNTIME_TASK_TIMEOUT`` /
+    ``AGENT_SILENT_WINDOW`` 等在该路径被忽略；而看门狗 ``resolve_policy(task=t)``
+    （env=None）仍读 ``os.environ``，同一任务出现两套超时值。这里以 ``os.environ``
+    为底、任务 env 覆盖（任务级手动调参仍最高优先），保证注入点与看门狗同源。
+    """
+    merged: Dict[str, str] = {str(k): str(v) for k, v in os.environ.items()}
+    if isinstance(task_env, dict):
+        merged.update({str(k): str(v) for k, v in task_env.items() if v is not None})
+    return resolve_policy(task=task, env=merged, cfg=cfg)
+
+
 def heartbeat_enforce_after(env: Optional[Dict[str, str]] = None) -> bool:
     """旧 worker 兼容开关：缺心跳字段是否即判无进展（默认关闭）。"""
     src = os.environ if env is None else env

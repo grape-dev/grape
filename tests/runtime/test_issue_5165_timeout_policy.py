@@ -84,6 +84,14 @@ class TestHeartbeatInterval:
         assert p["silent_window"] == 700.0
         assert p["silent_window_source"] == "task-env"
 
+    def test_explicit_stale_env_wins(self, monkeypatch):
+        # S2：scheduler 直接取 resolve_policy 的 stale_window，须让显式
+        # RUNTIME_STALE_WINDOW 生效（不被 derive_stale_window 重算覆盖）。
+        monkeypatch.setenv("RUNTIME_STALE_WINDOW", "150")
+        p = tp.resolve_policy({"skill": "coding"}, cfg={})
+        assert p["stale_window"] == 150.0
+        assert p["stale_window_source"] == "env"
+
 
 # ── 双轨静默判定 ──────────────────────────────────────────────
 
@@ -537,6 +545,41 @@ class TestResolvePolicyLoadsConfig:
         finally:
             tt._CONFIG_CACHE.update(
                 {"path": None, "mtime": None, "data": {}, "loaded_at": 0.0})
+
+
+# ── 后续复审 S1：注入路径读取 os.environ ─────────────────────
+
+class TestInjectionPathProcEnv:
+    """S1：注入点以 os.environ 为底叠加任务 env，避免与看门狗两套值。"""
+
+    def test_os_environ_effective_on_injection_path(self, monkeypatch):
+        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "3600")
+        monkeypatch.setenv("AGENT_SILENT_WINDOW", "2000")
+        monkeypatch.delenv("RUNTIME_STALE_WINDOW", raising=False)
+        monkeypatch.delenv("RUNTIME_TIMEOUT_TIER", raising=False)
+        pol = tp.resolve_policy_for_injection(
+            task={"skill": "coding"}, task_env={}, cfg={})
+        assert pol["task_timeout"] == 3600.0
+        assert pol["task_timeout_source"] == "env"
+        assert pol["silent_window"] == 2000.0
+        assert pol["silent_window_source"] == "env"
+
+    def test_injection_matches_watchdog(self, monkeypatch):
+        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "3600")
+        monkeypatch.setenv("AGENT_SILENT_WINDOW", "2000")
+        monkeypatch.delenv("RUNTIME_STALE_WINDOW", raising=False)
+        task = {"skill": "coding"}
+        injected = tp.resolve_policy_for_injection(task=task, task_env={}, cfg={})
+        watchdog = tp.resolve_policy(task=task, cfg={})  # env=None -> os.environ
+        assert injected["task_timeout"] == watchdog["task_timeout"] == 3600.0
+        assert injected["silent_window"] == watchdog["silent_window"] == 2000.0
+
+    def test_task_env_overrides_os_environ(self, monkeypatch):
+        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "3600")
+        pol = tp.resolve_policy_for_injection(
+            task={"skill": "coding"},
+            task_env={"RUNTIME_TASK_TIMEOUT": "5000"}, cfg={})
+        assert pol["task_timeout"] == 5000.0
 
 
 # ── 四轮复审 S4：git diff 缓存有界 ────────────────────────────

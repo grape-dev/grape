@@ -4161,7 +4161,10 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     _policy = None
     try:
         from src.domains.runtime.engine import timeout_policy as _tp
-        _policy = _tp.resolve_policy(task=task, env=env)
+        # Issue #5165（QA 复审 S1）：以 os.environ 为底叠加任务 env 解析——否则部署级
+        # RUNTIME_TASK_TIMEOUT/AGENT_SILENT_WINDOW 在注入路径被忽略，看门狗（读
+        # os.environ）与实际注入值同任务两套值。
+        _policy = _tp.resolve_policy_for_injection(task=task, task_env=env)
         _silent = int(round(_policy["silent_window"]))
         env.setdefault("RUNTIME_TIMEOUT_TIER", str(_policy["tier"]))
         env.setdefault("AGENT_SILENT_WINDOW", str(_silent))
