@@ -3439,18 +3439,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 双路径并行：主路由 agent 正常处理 + 订阅 Agent 独立分派
         _dispatch_subscription_agent(repo_key, evt, event_type, _sub_agent, agent_type)
         log.info(f"Pipeline: subscription double-path -> extra event for '{_sub_agent}' (main='{agent_type}')")
-    if not agent_type and event_type == "pull_request_merged":
-        # Issue #544 L4：merge 订阅兜底推广——所有启用 A2A 的仓库，PR 合并默认 sre 收尾。
-        # 原先仅显式配置 sre 订阅的仓库在 merge 时触发 sre；现无任何路由命中时默认派发
-        # （sre agent 被禁用的仓库除外）。配合 #496 派发级重试 + 断链 Issue 提示，
-        # 消除「merge webhook 一次性投递 + 无兜底 → 收尾断链」。
-        try:
-            from src.api.session_store import is_agent_enabled as _iae_l4
-            if _iae_l4(repo_key, "sre"):
-                agent_type = "sre"
-                log.info(f"Pipeline: merged-PR default sre fallback (Issue #544 L4), repo={repo_key}")
-        except Exception as _l4_e:
-            log.warning(f"Pipeline: merged-PR sre fallback check failed: {_l4_e}")
+    # The Issue #544 L4 fallback (dispatch sre for every merged PR with no route) is
+    # removed: on prod it produced ~900 tasks a month across 52 repos, most of them
+    # empty spins on weekly-XX merges. An unmatched merge now falls through to the
+    # no-route branch below (event_skipped: issue_done). Repos that need
+    # deploy-after-merge must configure sre in their PR / repo subscription.
     if not agent_type:
         _reason = "issue_done" if (event_type in ISSUE_EVENT_TYPES or event_type in PR_EVENT_TYPES) else "no_route"
         log.info(f"Pipeline: no route for type={event_type} ({_reason}), skip")
