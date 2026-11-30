@@ -236,6 +236,13 @@ def append_event(repo_key: str, event_type: str, title: str = "",
         if not issue_id:
             issue_id = _extract_issue_id_from_link(result) or _extract_issue_id_from_link(summary) \
                 or _extract_issue_id_from_link(title)
+    # Issue #5108：A2A 事件记录 context 生成时点，供事件详情回显双 sha 的「生成时点」
+    # 溯源（派发时 context 可能已被对齐重写，原始生成时点必须以落库时点为准）。
+    if (event_type == "a2a_event" and isinstance(payload, dict)
+            and str(payload.get("context") or "").strip()
+            and not str(payload.get("context_generated_at") or "").strip()):
+        from datetime import datetime, timezone as _tz_5108
+        payload["context_generated_at"] = datetime.now(_tz_5108.utc).isoformat()
     _seq = 0
     # Issue #1497：终态 INSERT 同事务写 completed_at（已有非空值由调用方显式传入保留）
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:

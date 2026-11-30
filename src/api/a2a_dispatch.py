@@ -348,6 +348,76 @@ def _record_takeover(repo_key: str, issue_number, agent_name: str,
         log.warning(f"A2A #4360: record takeover window failed: {_ae}")
 
 
+def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
+                            evt: dict, payload: dict) -> dict:
+    """在真正派发前把 context 基准 sha 对齐到最新 PR head（Issue #5108）。
+
+    覆盖正常派发与排队 drain（两者都经过 run_a2a_dispatch）：排队期间 PR head 前进后，
+    这里按当前 head 重写 context 的基准 sha，并把 context_sha / delivery_sha 及来源、
+    时点落库到事件 payload，供事件详情回显。无法解析 delivery sha 时保留历史 context，
+    但写「context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准」权威标注。
+
+    best-effort：解析/写库失败只告警，不阻断派发。返回写回的字段（无则空 dict）。
+    """
+    if not isinstance(payload, dict):
+        return {}
+    context = str(payload.get("context") or "")
+    pr_number = payload.get("pr_number")
+    if not str(pr_number or "").strip():
+        return {}
+    context_generated_at = str(payload.get("context_generated_at") or "")
+    if not context_generated_at and int(seq or 0) > 0:
+        try:
+            from src.domains.runtime import public as _rt_public
+            _persisted = _rt_public.event_payload(int(seq)) or {}
+            context_generated_at = str(_persisted.get("context_generated_at") or "")
+        except Exception as exc:  # noqa: BLE001 - 读不到生成时点不影响对齐
+            log.debug(f"A2A sha authority: load context_generated_at failed seq={seq}: {exc}")
+    try:
+        from src.domains.runtime.engine.a2a_sha_authority import (
+            build_sha_authority_payload,
+        )
+        info = build_sha_authority_payload(
+            context, pr_number, repo_key, agent_name,
+            context_generated_at=context_generated_at)
+    except Exception as exc:  # noqa: BLE001 - 对齐失败降级，不阻断派发
+        log.warning(f"A2A sha authority: build failed seq={seq} agent={agent_name}: {exc}")
+        return {}
+    if not info:
+        return {}
+    fields = {k: v for k, v in info.items() if k != "context"}
+    new_context = str(info.get("context") or context)
+    payload["context"] = new_context
+    payload.update(fields)
+    if isinstance(evt, dict):
+        evt_payload = evt.get("payload")
+        if isinstance(evt_payload, dict):
+            evt_payload["context"] = new_context
+            evt_payload.update(fields)
+        evt["_a2a_context"] = new_context
+        # 把解析出的交付 sha 固定进任务 env，保证建树/交付环境用同一提交，
+        # 消除「派发对齐后 head 又前进」的窗口（direct / worker 同源消费 _env_extra）。
+        if fields.get("delivery_sha"):
+            ext = evt.get("_env_extra")
+            if not isinstance(ext, dict):
+                ext = {}
+            ext.setdefault("GRAPE_REVIEW_HEAD_SHA", fields["delivery_sha"])
+            if fields.get("delivery_ref"):
+                ext.setdefault("GRAPE_REVIEW_HEAD_REF", fields["delivery_ref"])
+            evt["_env_extra"] = ext
+    if int(seq or 0) > 0:
+        try:
+            from src.api.event_store import merge_event_payload
+            merge_event_payload(int(seq), {"context": new_context, **fields})
+        except Exception as exc:  # noqa: BLE001 - 事件详情回显落库失败不阻断派发
+            log.warning(f"A2A sha authority: merge payload failed seq={seq}: {exc}")
+    log.info(f"A2A sha authority: seq={seq} agent={agent_name} "
+             f"context_sha={fields.get('context_sha') or '-'} "
+             f"delivery_sha={fields.get('delivery_sha') or '-'} "
+             f"rewritten={bool(fields.get('context_sha_original'))}")
+    return fields
+
+
 def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                      skill_name: str = "", skill_id: int = 0, skill_path: str = "",
                      runtime_id: int = 0, backend: str = "", issue_number="",
@@ -538,6 +608,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         force=bool(force), reissue=bool(_manual_replay))
     if _hold is not None:
         return _hold
+    # Issue #5108：派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
+    apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
