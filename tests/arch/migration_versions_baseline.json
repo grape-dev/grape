@@ -2,7 +2,7 @@
  "generated_at": "2026-11-27",
  "source": "src/api/db_setup.py",
  "note": "已发布迁移的 版本号→名字 快照。规则：已在此快照中的版本号不得改名/改号；新迁移号必须大于 max_version。刷新需在发布评审时执行并单独提交。",
- "max_version": "202611260014",
+ "max_version": "202611260015",
  "versions": {
   "202611020001": "create-patrol-findings-table",
   "202611020002": "rebuild-patrol-findings-unique-with-issue-id",
@@ -138,7 +138,6 @@
   "202611231002": "patrol-findings-scan-indexes",
   "202611240001": "autopilot-custom-fields-cleanup",
   "202611240002": "scene-nodes-skill-id-repo-scope",
-  "202611240003": "issue3349_issue_repo_title_index",
   "202611240004": "ensure-cloud-sandboxes-in-runtime",
   "202611240005": "issue3731-user-feedback-convert-fail-count",
   "202611240006": "issue3773-acp-state-db-metrics-columns",
@@ -182,6 +181,7 @@
   "202611260011": "normalize-org-scene-node-labels",
   "202611260012": "issue4362-agent-run-columns",
   "202611260013": "takeover-lease-generation-columns",
-  "202611260014": "ensure-pr-review-dedupe-guard-table"
+  "202611260014": "ensure-pr-review-dedupe-guard-table",
+  "202611260015": "issue3349_issue_repo_title_index"
  }
 }
