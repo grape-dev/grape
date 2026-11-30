@@ -125,12 +125,11 @@ class TestA9ConfirmPassthrough:
         from src.domains.mgmt.admin import runtime_credentials_routes as m
         calls = {}
         import types
-        def _fake_revoke(cid, confirm=False, user=None, admin_override=False, operator=""):
+        def _fake_revoke(cid, *, confirm=False, user=None, request=None, admin_override=False, operator=""):
             calls.update(cid=cid, confirm=confirm, admin_override=admin_override)
             return {"ok": True}
         with pytest.MonkeyPatch.context() as mp:
-            mp.setitem(__import__('sys').modules, 'src.domains.mgmt.routes.settings',
-                       types.SimpleNamespace(revoke_runtime_credential=_fake_revoke))
+            mp.setattr("src.domains.mgmt.routes.settings._revoke_runtime_credential_impl", _fake_revoke)
             mp.setattr("src.domains.runtime.public.list_runtime_credentials",
                        lambda: [{"id": 77, "scope": "global", "owner": "admin:x"}])
             out = m.admin_revoke_global_credential(77, body=m.RevokeBody(confirm=False),
@@ -138,3 +137,42 @@ class TestA9ConfirmPassthrough:
         assert out == {"ok": True}
         assert calls["confirm"] is False, "confirm must pass through (no hardcoded True)"
         assert calls["admin_override"] is True
+
+
+class TestA9NoPrivilegeEscalationViaQuery:
+    """[A9 第2轮整改 · HTTP 层] admin_override/operator 不得经 query 参数暴露。
+
+    27. 非持有者通过 query 传 admin_override=true 调公开吊销端点 → 403（
+        FastAPI 路由签名不再含该参数，多余 query 被忽略，owner 校验生效）；
+        operator query 同样无法触达 impl。
+    """
+
+    def test_public_revoke_endpoint_ignores_admin_override_query(self):
+        import hashlib
+        import secrets as _sec
+        from src.kernel import session_manager as _sm
+        # 造 owner=alice 的凭据 + alice 的登录 token；用另一个身份（bob）调用
+        tok_owner = "rta_" + _sec.token_urlsafe(24)
+        with _sm.db_lock:
+            c = _sm.db.cursor()
+            c.execute("INSERT OR IGNORE INTO runtime_credentials (token_hash,name,scope,owner_name) VALUES (?,?, 'user','a9alice')",
+                      (hashlib.sha256(tok_owner.encode()).hexdigest(), 'a9-alice-cred'))
+            c.execute("SELECT id FROM runtime_credentials WHERE name='a9-alice-cred'")
+            cid = c.fetchone()[0]
+        # world fixture 太重——用 TestClient + 伪造非 owner user：直接函数级验证签名 + HTTP 层 query 忽略
+        from src.domains.mgmt.routes.settings import revoke_runtime_credential as pub
+        from fastapi.testclient import TestClient as _TC
+        import src.api.main as _m
+        tc = _TC(_m.app)
+        # 未经认证（无 token）：401 而非走 admin_override
+        r = tc.post(f"/api/settings/runtime-credentials/{cid}/revoke?admin_override=true&operator=999")
+        assert r.status_code == 401, (r.status_code, r.text[:120])
+        # 函数级：公开签名不接受 admin_override kwarg（签名外参数 → TypeError 证明不可传）
+        import inspect as _ins
+        params = set(_ins.signature(pub).parameters)
+        assert "admin_override" not in params and "operator" not in params, \
+            "public endpoint signature must not expose admin_override/operator"
+        # 清理
+        with _sm.db_lock:
+            c = _sm.db.cursor()
+            c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))

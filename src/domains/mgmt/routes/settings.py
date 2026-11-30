@@ -2706,8 +2706,22 @@ def _sb_revoke_cleanup(cid: int) -> dict:
 
 
 @router.post("/runtime-credentials/{cid}/revoke", operation_id="settings_runtime_credential_revoke", summary="Revoke runtime credential", description="Revokes and deletes a worker credential: removes the credential row and cascades its agent_runtimes via the unified explicit cleanup chain (pool/capabilities/session/binding/scene references cleaned with a reconciliation report); runtime_session bindings are reset. For sandbox credentials (spec 8.1 v3): returns 409 with active_sandboxes when running sandbox records exist unless confirm=true (platform sandboxes are NOT killed — they time out on the platform or are cleaned manually per preserved grape_t_cloud_sandboxes records); provider/templates deleted in DB, grape_t_cloud_sandboxes rows preserved as orphaned.")
-def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token), request: Request = None,
-                              admin_override: bool = False, operator: str = ""):
+def revoke_runtime_credential(cid: int, confirm: bool = False, user: dict = Depends(require_no_session_token), request: Request = None):
+    """吊销并删除 worker 记录：删 runtime_credentials 行 + 级联删其 agent_runtimes 行。
+
+    [架构守护 3.0 · #2644 第2轮 A9 整改] admin_override/operator 曾作为本路由签名的
+    标量参数——FastAPI 会把非模型/非 Depends 的标量入参绑定为 **query 参数**，
+    导致任意登录用户可 `?admin_override=true` 越权吊销任意凭据。现签名只保留
+    cid/confirm/user/request（confirm 本就是既有公开语义：沙箱二次确认），
+    管理特权走私有 impl 的 keyword-only 参数（不经 HTTP 暴露）。
+    """
+    return _revoke_runtime_credential_impl(cid, confirm=confirm, user=user, request=request)
+
+
+def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: dict = None, request: Request = None,
+                                    admin_override: bool = False, operator: "int | str" = ""):
+    """吊销实现（私有，非路由）：admin_override 仅由管理台路由在服务端内部显式传入，
+    operator 为管理员 id（C7 强制吊销审计归属用）。绝不可作为 HTTP 可见参数。"""
     """吊销并删除 worker 记录：删 runtime_credentials 行 + 级联删其 agent_runtimes 行。
 
     2026-08-17 用户指示「吊销=删除」：删除后 token 即刻失效（_auth_credential

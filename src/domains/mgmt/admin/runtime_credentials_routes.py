@@ -84,7 +84,7 @@ def admin_revoke_global_credential(cid: int, body: RevokeBody = None,
     与「二次确认后强制吊销」语义，不再硬编码跳过。只允许吊销 scope=global
     的行，user/repo 凭据仍属用户自治（settings 端点 owner 自吊销）。
     """
-    from src.domains.mgmt.routes.settings import revoke_runtime_credential
+    from src.domains.mgmt.routes.settings import _revoke_runtime_credential_impl
     from src.domains.runtime.public import list_runtime_credentials
     _rows = [r for r in list_runtime_credentials() if int(r.get("id") or 0) == int(cid)]
     _row = _rows[0] if _rows else None
@@ -95,9 +95,9 @@ def admin_revoke_global_credential(cid: int, body: RevokeBody = None,
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "GLOBAL_ONLY",
                           "message": "admin console revokes global-scope credentials only; "
                                      "user/repo credentials are revoked by their owner"})
-    out = revoke_runtime_credential(cid, confirm=bool(body and body.confirm), user={"id": admin.get("id"),
+    out = _revoke_runtime_credential_impl(cid, confirm=bool(body and body.confirm), user={"id": admin.get("id"),
                           "username": admin.get("username") or "", "token_type": "admin"},
-                          admin_override=True, operator=str(admin.get("id") or ""))
+                          admin_override=True, operator=admin.get("id") or "")
     # 吊销审计：管理台动作必须可归因
     try:
         from src.domains.mgmt.auth.audit import log_audit
