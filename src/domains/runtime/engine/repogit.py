@@ -216,6 +216,44 @@ class WorkspaceBaselineError(Exception):
         return line
 
 
+# Issue #5056：远端没有可校验的默认基线（origin/main、origin/master 均缺失）。
+# 旧实现回退到未校验的 'main'，建树时 `fatal: Not a valid object name: 'origin/main'`
+# 被误记成 WORKSPACE_WORKTREE_CONFLICT；这里显式失败并带专用 error_code，文案含
+# 「无可校验基线」，并附 requested 候选与各候选的 show-ref 结果，便于运维定位。
+WORKSPACE_BASELINE_UNAVAILABLE = "WORKSPACE_BASELINE_UNAVAILABLE"
+
+
+class WorkspaceBaselineUnavailableError(Exception):
+    """无可校验的默认基线：origin/main、origin/master 的 show-ref 均未通过。"""
+
+    error_code = WORKSPACE_BASELINE_UNAVAILABLE
+
+    def __init__(self, base, requested="", candidates=("main", "master"),
+                 details=None):
+        self.base = base or ""
+        self.requested = (requested or "").strip()
+        self.candidates = tuple(candidates or ("main", "master"))
+        self.details = dict(details or {})
+        super().__init__(self._build_message())
+
+    def _build_message(self) -> str:
+        show_ref = ",".join(
+            f"{c}:{self.details.get(c, 'unknown')}" for c in self.candidates)
+        return (f"无可校验基线：repo_base={self.base or '-'} "
+                f"requested={self.requested or '-'} "
+                f"candidates={','.join(self.candidates)} show_ref={show_ref} "
+                f"error_code={WORKSPACE_BASELINE_UNAVAILABLE}")
+
+    def to_dict(self) -> dict:
+        return {
+            "base": self.base,
+            "requested": self.requested,
+            "candidates": list(self.candidates),
+            "details": dict(self.details),
+            "error_code": WORKSPACE_BASELINE_UNAVAILABLE,
+        }
+
+
 # Issue #4023：worker 只把 str(error) 回传服务端（client.fail body.error），fail_task
 # 收到的基线错误是字符串而非对象；按固定 `key=value` 词法还原结构化字段，使日志
 # 单行与 JSON 落库在「对象来源 / 字符串来源」两条路径上同构。
@@ -506,8 +544,10 @@ def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
     返回 (resolved, requested, fallback_reason)：
     - requested = 场景注入值（env `GRAPE_WORK_BRANCH` → 场景 DB），可能为空；
     - resolved = **已核实在 bare mirror 中存在 `refs/remotes/origin/<resolved>`** 的基线，
-      requested 不可用（不存在/未配置）时回退默认分支（main → master → main 兜底），
+      requested 不可用（不存在/未配置）时回退默认分支（main → master），
       回退为显式可见事件 `workspace.baseline_fallback`；
+    - main/master 均不可校验时抛 `WorkspaceBaselineUnavailableError`（#5056），
+      不再回退未校验的 `main`；
     - fallback_reason 非空即说明发生过回退，闸门与错误文本据此可溯源。
 
     PR #1176 的 Critical（expected 被注入值直接覆盖、回退结果不参与判定）由此消除：
@@ -528,7 +568,9 @@ def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
         reason = "not_in_remote"
     else:
         reason = "no_requested_baseline"
-    resolved = _default_base_branch(base, token, "", "")
+    # #5056：把 requested 一并交给统一解析入口，双缺失时异常详情可同时落
+    # requested 候选与 main/master 的 show-ref 结果。
+    resolved = _default_base_branch(base, token, "", requested)
     if requested:
         # 只有「注入了基线但不可用」才需要显式回退事件；未注入基线属正常默认选择（不刷日志）
         log.warning(f"workspace.baseline_fallback requested={requested} "
@@ -1359,7 +1401,8 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
     return last
 
 def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
-                     agent_type: str = "") -> str | None:
+                     agent_type: str = "", work_branch: str = "",
+                     _resolution_out: list | None = None) -> str | None:
     """确保本机 bare 基线存在并刷新（每机懒建立）。
 
     用 `git init --bare` + refspec 拉取到 `refs/remotes/origin/*`，而非 `--mirror`：
@@ -1368,6 +1411,13 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     Issue #3923：``issue_num``/``agent_type`` 下传后，init/remote add/fetch/异常各失败
     路径直接把现场写到 (repo, issue, agent) 三元组键——并发任务各自持有自己的 git
     原文，互不覆盖；不传时回落仓级键（历史行为）。
+    Issue #5056：``work_branch`` 下传后，裸仓 HEAD 用的基线与 ``ensure_issue_worktree``
+    的 ``_resolve_base_branch`` 共用同一解析入口（resolved/requested/reason），
+    禁止此处再自行传未校验的 ``main``。
+
+    ``_resolution_out``：建树入口传入 list 时回填本次解析结果（resolved/requested/
+    reason），调用方（``ensure_issue_worktree``）直接复用，避免同一次建树对
+    ``_resolve_base_branch`` 重复解析两次（重复落盘/告警，Issue #5056 复审）。
     """
     base = repo_base_dir(repo_key)
     url = clone_url_for(repo_key)
@@ -1434,8 +1484,19 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             # `ref: refs/remotes/origin/<baseline>`（远程跟踪引用），此后每次
             # `git worktree add` 都必然 `fatal: HEAD not found below refs/heads!`。
             # 建树前先校验并自愈，避免把 git 侧故障带进归因阶段。
+            # Issue #5056：与 ensure_issue_worktree 共用同一解析入口，双缺失显式失败。
+            try:
+                _resolved, _req, _reason = _resolve_base_branch(
+                    base, token, repo_key, env_work_branch=work_branch)
+            except WorkspaceBaselineUnavailableError as _bu:
+                _mark_baseline_unavailable(repo_key, issue_num=issue_num,
+                                           agent_type=agent_type, err=_bu)
+                return None
+            if _resolution_out is not None:
+                # #5056 复审：把已解析结果回填给 ensure_issue_worktree，避免二次解析。
+                _resolution_out.append((_resolved, _req, _reason))
             _head = ensure_bare_head(
-                base, _default_base_branch(base, token, repo_key), token=token,
+                base, _resolved, token=token,
                 repo_key=repo_key, stage="ensure_repo_base")
             if not _head.get("ok"):
                 log.warning(f"repogit bare HEAD unusable {repo_key}: {_head.get('detail', '')}")
@@ -1479,6 +1540,12 @@ def ensure_repo_base_multi(linked_repos: list, token: str = "", env: dict = None
             result[rk] = None
             continue
         base = ensure_repo_base(rk, token=_repo_token)
+        if not base:
+            # Issue #5056 复审：关联仓预热同样只需 bare mirror。ensure_repo_base 在
+            # 「仓库有分支但 origin/main、origin/master 均缺失」时返回 None，此时既有的
+            # bare mirror 仍可用于后续解析/建树，回落到它，避免关联仓静默失效。
+            _existing = repo_base_dir(rk)
+            base = _existing if _is_git_dir(_existing) else None
         result[rk] = base
     return result
 
@@ -1876,33 +1943,81 @@ def resolve_work_branch(repo_key: str, configured: str, token: str = "") -> tupl
     return fallback, note
 
 
-def _default_base_branch(base: str, token: str = "", repo_key: str = "", env_work_branch: str = "") -> str:
+def _probe_origin_refs(base: str, token: str = "") -> "bool | None":
+    """bare 基线 origin 远端分支探测：True/False；None = 目录缺失或探测失败。
+
+    唯一定义处（#5056 收敛）：`_has_any_origin_ref` 与 `repo_base_has_refs` 共用同一
+    `for-each-ref --count=1 refs/remotes/origin` 判据，避免两处重复实现各自漂移。
+    """
+    if not base or not os.path.isdir(base):
+        return None
+    r = _run_git(["-C", base, "for-each-ref", "--count=1", "--format=%(refname)",
+                  "refs/remotes/origin"], token=token)
+    if r is None or r.returncode != 0:
+        return None
+    return bool((r.stdout or "").strip())
+
+
+def _has_any_origin_ref(base: str, token: str = "") -> bool:
+    """bare 基线是否已有任意 `refs/remotes/origin/*`（#5056 区分空仓与无可校验基线）。
+
+    真实空仓（远端 0 分支）沿用既有 empty_repo 归因：凭据再好也建不出树。只有
+    「仓库有分支、但 main/master 都不存在」才按无可校验基线显式失败。
+    探测失败按「无 refs」处理（与旧实现一致）。
+    """
+    return bool(_probe_origin_refs(base, token=token))
+
+
+def _default_base_branch(base: str, token: str = "", repo_key: str = "",
+                         env_work_branch: str = "") -> str:
     """推断默认分支：优先 env work_branch → 场景 DB work_branch → main/master 兜底。
 
     env_work_branch 由 API 服务器从 MySQL 读取后通过 env_extra 注入（worker 端无 MySQL，
     本地 sqlite 的 managed_repos 为空表，_read_scene_work_branch 读不到）。
+
+    Issue #5056：main/master 的 `show-ref --verify` 均未通过（且仓库并非空仓）时抛
+    `WorkspaceBaselineUnavailableError`，不再返回未校验的 'main'——旧行为会让建树
+    在 `git worktree add … origin/main` 阶段以 `fatal: Not a valid object name` 失败，
+    并被误记成 WORKSPACE_WORKTREE_CONFLICT。
     """
     # 1. 优先读环境变量注入的 work_branch（API 服务器从 MySQL 读取后注入）
     _wb = env_work_branch
     # 2. 环境变量没有 → 读本地 DB（API 服务器直连 MySQL 时有效）
     if not _wb and repo_key:
         _wb = _read_scene_work_branch(repo_key)
+    candidates = ("main", "master")
+    details = {}
     if _wb:
         # 校验该分支在远程存在（避免配置错误导致 worktree 失败）
         r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
                       f"refs/remotes/origin/{_wb}"], token=token)
+        details[_wb] = "ok" if (r is not None and r.returncode == 0) else (
+            "missing" if r is not None else "probe_failed")
         if r is not None and r.returncode == 0:
             return _wb
         log.warning(f"repogit: scene work_branch '{_wb}' not found in remote, fallback to default")
-    # 3. 兜底
-    for cand in ("main", "master"):
-        r = _run_git(["-C", base, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{cand}"], token=token)
+    # 3. 兜底：main → master（逐个 show-ref 校验并记录结果）
+    for cand in candidates:
+        r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
+                      f"refs/remotes/origin/{cand}"], token=token)
+        details[cand] = "ok" if (r is not None and r.returncode == 0) else (
+            "missing" if r is not None else "probe_failed")
         if r is not None and r.returncode == 0:
             return cand
-    # 基线口径要求 expected 已核实；此处两端均缺失时仅兜底（保留既有行为），显式告警
+    # 4. 真空仓（远端 0 分支）保留既有 empty_repo 归因，不误报成「无可校验基线」
+    if not _has_any_origin_ref(base, token=token):
+        log.warning(f"repogit: no verified default branch in {base} "
+                    f"(origin/main, origin/master missing; repository has no origin refs), "
+                    f"fallback unverified 'main'")
+        return "main"
+    # 5. 有分支但 main/master 均不可校验 → 显式失败（不再冒充冲突码）
     log.warning(f"repogit: no verified default branch in {base} "
-                f"(origin/main, origin/master missing), fallback unverified 'main'")
-    return "main"
+                f"(origin/main, origin/master missing), raise baseline_unavailable "
+                f"requested={_wb or '-'} show_ref={details}")
+    # 失败现场同时带上 requested 候选（若存在），便于区分「配置错分支」与「仓库无 main/master」
+    _cand_list = tuple(dict.fromkeys(([_wb] if _wb else []) + list(candidates)))
+    raise WorkspaceBaselineUnavailableError(
+        base, requested=_wb, candidates=_cand_list, details=details)
 
 def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
     """写 GIT_ASKPASS 辅助脚本：从环境变量读 token，token 不落盘。
@@ -2209,6 +2324,8 @@ def _prepare_session_gitdir(repo_key: str, session: str, worktree: str, token: s
         os.makedirs(info, exist_ok=True)
         with open(os.path.join(info, "exclude"), "a", encoding="utf-8") as f:
             f.write("\n" + _SESSION_GITDIR_NAME + "/\n")
+            # Issue #4972：`.git` 目录形态迁移时改名的原始元数据留存目录也必须排除
+            f.write(_SESSION_GITDIR_NAME + "-original-*/\n")
     except OSError as e:
         return f"prepare session git dir failed: {e}"
     return ""
@@ -2220,12 +2337,24 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
 
     对象库通过 `git clone --shared` 的 alternates 共享只读基线，不复制对象；
     迁移只切换 gitdir 指针并 `reset --mixed` 重建索引，不触碰工作区文件。
+
+    Issue #4972：除 linked worktree 的 `.git` 指针文件外，还覆盖 **`.git` 是目录**
+    （独立克隆 / admin gitdir 落在工作区内）的预置形态：clone 前先把只读 `.git`
+    目录整体改名留存（不删除），再用指针文件替换；任一步失败回滚改名与指针，工作区
+    文件始终不动。`.git` 目录位于不可改名的只读挂载时返回明确降级原因（不静默）。
     """
     dot = os.path.join(wt_dir, ".git")
-    if not os.path.isfile(dot):
-        return {"ok": False, "error": "worktree .git is not a gitdir pointer file"}
-    if not common_dir or not os.path.isdir(os.path.join(common_dir, "objects")):
-        return {"ok": False, "error": f"shared git dir invalid: {common_dir or '-'}"}
+    dot_is_file = os.path.isfile(dot)
+    dot_is_dir = os.path.isdir(dot)
+    if not dot_is_file and not dot_is_dir:
+        return {"ok": False,
+                "error": "worktree .git is neither a directory nor a gitdir pointer file"}
+    source_common = common_dir
+    if not source_common or not os.path.isdir(os.path.join(source_common, "objects")):
+        if dot_is_dir and _is_git_dir(gitdir):
+            source_common = common_dir or gitdir
+        else:
+            return {"ok": False, "error": f"shared git dir invalid: {common_dir or '-'}"}
     ok, why = probe_path_writable(wt_dir)
     if not ok:
         return {"ok": False, "error": f"worktree is read-only: {why}"}
@@ -2235,24 +2364,80 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
     head_ref = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"],
                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
     branch = (head_ref.stdout or "").strip() if head_ref is not None and head_ref.returncode == 0 else ""
-    try:
-        with open(dot, "r", encoding="utf-8") as f:
-            original_pointer = f.read()
-    except OSError as e:
-        return {"ok": False, "error": f"read .git pointer failed: {e}"}
+    original_pointer = ""
+    if dot_is_file:
+        try:
+            with open(dot, "r", encoding="utf-8") as f:
+                original_pointer = f.read()
+        except OSError as e:
+            return {"ok": False, "error": f"read .git pointer failed: {e}"}
     session = os.path.join(wt_dir, _SESSION_GITDIR_NAME)
+    backup = ""
+    if dot_is_dir:
+        backup = os.path.join(wt_dir, f"{_SESSION_GITDIR_NAME}-original-{_utc_stamp()}")
+        try:
+            os.rename(dot, backup)
+        except OSError as e:
+            # `.git` 目录位于不可改名的只读挂载：无法在不触碰工作区/挂载的前提下迁移
+            return {"ok": False,
+                    "error": "worktree .git directory is on a read-only mount and cannot be "
+                             f"replaced: {e}"}
+        if os.path.abspath(source_common) == os.path.abspath(gitdir):
+            # alternates 必须指向改名后仍存在的对象库，否则 clone 后指针即失效
+            source_common = backup
+
+    restore_error = {"msg": ""}
+
+    def _restore_dot() -> bool:
+        """回滚 `.git` 指针/目录；返回是否真正恢复。
+
+        Issue #4972 复审（O1）：二次失败不能只 warning——工作区若已无 `.git`，上游
+        必须按 AGENTS §3 标 `missing` fail-closed，而不是继续报 `readonly`。
+        """
+        try:
+            if dot_is_dir:
+                if backup and not os.path.isdir(backup):
+                    raise OSError("backup .git directory is missing")
+                if os.path.isfile(dot):
+                    os.remove(dot)
+                if backup:
+                    os.rename(backup, dot)
+            elif original_pointer:
+                with open(dot, "w", encoding="utf-8") as f:
+                    f.write(original_pointer)
+            return True
+        except OSError as e:
+            restore_error["msg"] = str(e)
+            log.error(f"repogit relocate: failed to restore .git at {dot}: {e}")
+            return False
+
+    def _fail(message: str) -> dict:
+        """失败收口：回滚 `.git` 并清掉残留会话 gitdir（避免悬空 alternates）。"""
+        restored = _restore_dot()
+        try:
+            if os.path.isdir(session):
+                shutil.rmtree(session, ignore_errors=True)
+        except Exception as e:  # noqa: BLE001 - 清理失败不掩盖原始错误
+            log.warning(f"repogit relocate: failed to clean session git dir "
+                        f"{session}: {e}")
+        if not restored:
+            return {"ok": False, "workspace_git_lost": True,
+                    "error": f"{message}; failed to restore .git: "
+                             f"{restore_error['msg']}"}
+        return {"ok": False, "error": message}
+
     try:
         if os.path.isdir(session):
             shutil.rmtree(session, ignore_errors=True)
         # 本地 clone 不走网络传输，不注入 token（缩小凭据可见面）
-        r = _run_git(["clone", "--shared", "--bare", common_dir, session],
+        r = _run_git(["clone", "--shared", "--bare", source_common, session],
                      timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if r is None or r.returncode != 0:
-            return {"ok": False, "error": "clone --shared failed: "
-                    + (((r.stderr if r is not None else "git exec failed") or "")[:200])}
+            return _fail("clone --shared failed: "
+                         + (((r.stderr if r is not None else "git exec failed") or "")[:200]))
         err = _prepare_session_gitdir(repo_key, session, wt_dir, token=token)
         if err:
-            return {"ok": False, "error": err}
+            return _fail(err)
         # 新 session gitdir 的 HEAD 必须精确等于原 worktree HEAD：ref 分支时同步
         # refs/heads/<branch> 并让 HEAD 指向它；detached 时把 HEAD 直接固定到原 commit。
         # 否则 clone --shared 复制来的默认分支会让后续 reset --mixed 落到错误基线。
@@ -2268,43 +2453,41 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
                           token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if (pinned is None or pinned.returncode != 0
                 or (pinned.stdout or "").strip() != head_sha):
-            return {"ok": False, "error": "session HEAD mismatch after relocate"}
+            return _fail("session HEAD mismatch after relocate")
         try:
             with open(os.path.join(session, "grape-origin-gitdir"), "w", encoding="utf-8") as f:
                 f.write(gitdir + "\n")
         except OSError as e:
             log.warning(f"repogit relocate: failed to record origin gitdir in session {session}: {e}")
-        tmp = dot + ".grape-tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(f"gitdir: {session}\n")
-        os.replace(tmp, dot)
+        if dot_is_dir:
+            # 目录已改名腾出位置；写指针文件（工作区可写，不影响已有文件）
+            with open(dot, "w", encoding="utf-8") as f:
+                f.write(f"gitdir: {session}\n")
+        else:
+            tmp = dot + ".grape-tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(f"gitdir: {session}\n")
+            os.replace(tmp, dot)
         rr = _run_git(["-C", wt_dir, "reset", "--mixed", "-q", "HEAD"],
                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if rr is None or rr.returncode != 0:
-            try:
-                with open(dot, "w", encoding="utf-8") as f:
-                    f.write(original_pointer)
-            except OSError as e:
-                log.warning(f"repogit relocate: failed to roll back .git pointer to '{original_pointer}' after index rebuild failure: {e}")
-            return {"ok": False, "error": "rebuild index failed: "
-                    + (((rr.stderr if rr is not None else "git exec failed") or "")[:200])}
+            return _fail("rebuild index failed: "
+                         + (((rr.stderr if rr is not None else "git exec failed") or "")[:200]))
         moved_head = _run_git(["-C", wt_dir, "rev-parse", "HEAD"],
                               token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if (moved_head is None or moved_head.returncode != 0
                 or (moved_head.stdout or "").strip() != head_sha):
-            try:
-                with open(dot, "w", encoding="utf-8") as f:
-                    f.write(original_pointer)
-            except OSError as e:
-                log.warning(f"repogit relocate: failed to roll back .git pointer to '{original_pointer}' after HEAD mismatch: {e}")
             got = (moved_head.stdout or "").strip() if moved_head is not None else "-"
-            return {"ok": False,
-                    "error": f"HEAD mismatch after relocate (expected {head_sha}, got {got})"}
+            return _fail(
+                f"HEAD mismatch after relocate (expected {head_sha}, got {got})")
     except Exception as e:
-        return {"ok": False, "error": f"relocate failed: {e}"}
+        return _fail(f"relocate failed: {e}")
     ok2, why2 = probe_git_write(session)
     if not ok2:
-        return {"ok": False, "error": f"session git dir not writable: {why2}"}
+        return _fail(f"session git dir not writable: {why2}")
+    if backup:
+        log.info(f"repogit relocate: original .git directory kept at {backup} "
+                 f"(not deleted; worktree switched to session gitdir {session})")
     return {"ok": True, "gitdir": session}
 
 
@@ -2344,13 +2527,42 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "") ->
         log.warning(f"repogit: worktree git metadata was read-only ({why}); "
                     f"relocated to session git dir: {moved.get('gitdir', '')}")
         return out
+    if moved.get("workspace_git_lost"):
+        # Issue #4972 复审（O1）：迁移失败且回滚 `.git` 也失败 → 工作区已无 gitdir，
+        # 必须按 AGENTS §3 fail-closed 标 missing，不能继续报 readonly（会以只读会话
+        # 收尾、任务 completed 却缺交付物）。
+        out["mode"] = "missing"
+        out["gitdir"] = resolve_gitdir(wt_dir) or ""
+        out["reason"] = (moved.get("error")
+                         or "git dir lost during read-only gitdir relocation")
+        out["hint"] = ("Relocating the read-only git metadata failed AND the original .git "
+                       "could not be restored; the worktree has no usable git dir. Treat this "
+                       "as a missing workspace (GRAPE_GIT_WORKSPACE_MISSING), not a read-only "
+                       "session; provision a preset worktree with a valid .git or rebuild it.")
+        log.error(f"repogit: worktree git dir lost after failed relocation: "
+                  f"{wt_dir}: {out['reason']}")
+        return out
     out["reason"] = moved.get("error") or why
-    out["hint"] = (
-        f"Git metadata directory is read-only: {gitdir} ({out['reason']}). "
-        "This session runs in READ-ONLY git mode: grape git config/fetch/commit/push are unavailable. "
-        "Actionable: do not clone, commit or push inside the worktree; finish with a read-only "
-        "conclusion and report it instead of retrying git writes. To enable write mode, remount the "
-        "session git directory read-write or run the session on a writable workspace (Issue #2245).")
+    _branch = ""
+    try:
+        _br = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if _br is not None and _br.returncode == 0:
+            _branch = (_br.stdout or "").strip()
+    except Exception:
+        _branch = ""
+    try:
+        # Issue #4972：guard/告警/会话上下文共用同一降级路径文案（含显式 lease 用法）
+        from src.domains.runtime.engine.worktree_guard import (
+            readonly_gitdir_degradation_hint)
+        out["hint"] = readonly_gitdir_degradation_hint(gitdir, out["reason"], _branch)
+    except Exception:
+        out["hint"] = (
+            f"Git metadata directory is read-only: {gitdir} ({out['reason']}). "
+            "Degradation path: migrate to a session-writable git dir, or clone into a "
+            "controlled writable directory, rebase and push to the PR head with an explicit "
+            "lease baseline: git push --force-with-lease=refs/heads/"
+            f"{_branch or '<branch>'}:<remote-sha> origin HEAD (Issue #4972).")
     log.warning(f"repogit: worktree git metadata is read-only, fallback to read-only mode: "
                 f"{wt_dir}: {out['reason']}")
     return out
@@ -2796,7 +3008,8 @@ def _recover_worktree_already_exists(repo_key: str, issue_dir: str, base: str,
         return False
 
 
-def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
+def inject_git_write_context(task: dict, env: dict, prompt: str,
+                             token: str = "") -> tuple:
     """Issue #2245（M2）：会话启动自检 git 写权限，注入只读标记与降级提示。
 
     - env 注入 `GRAPE_GIT_WRITABLE`（true/false）与 `GRAPE_GIT_DIR`；只读时追加
@@ -2884,12 +3097,38 @@ def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
             return prompt + block, binding
         for _k in _REPO_MISMATCH_ENVS:
             env.pop(_k, None)
-        status = ensure_worktree_git_writable(rk, wt)
+        # Issue #4972 复审：租约对齐需要仓库凭据（私有仓匿名 ls-remote 不可达）。
+        # token 由 direct_expand/worker 两个会话启动入口显式传入，复用既有
+        # `_run_git(token=...)` 的传输凭据注入通道（GIT_CONFIG http.extraHeader）。
+        status = ensure_worktree_git_writable(rk, wt, token=token)
         env["GRAPE_GIT_WRITABLE"] = "true" if status.get("writable") else "false"
         env["GRAPE_GIT_DIR"] = status.get("gitdir") or ""
         if status.get("writable"):
             env.pop("GRAPE_GIT_READONLY", None)
             env.pop("GRAPE_GIT_READONLY_REASON", None)
+            # Issue #4972：会话可写时对齐推送 lease 基线——把本地 remote-tracking ref
+            # 更新为真实远端 head，避免平台镜像 ref 陈旧导致 --force-with-lease 误报
+            # `stale info`；无法对齐时把显式 lease 用法写进会话上下文（不阻断）。
+            try:
+                _br = _run_git(["-C", wt, "rev-parse", "--abbrev-ref", "HEAD"],
+                               token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+                _branch = ((_br.stdout or "").strip()
+                           if _br is not None and _br.returncode == 0 else "")
+                if _branch and _branch != "HEAD":
+                    from src.domains.runtime.engine.branch_guard import (
+                        reconcile_remote_tracking_ref)
+                    _lease = reconcile_remote_tracking_ref(
+                        rk, _branch, wt, token=token)
+                    status["lease"] = _lease
+                    if _lease.get("applicable") and not _lease.get("aligned"):
+                        prompt = prompt + (
+                            "\n\n[grape runtime] NOTE: push lease baseline could not be "
+                            "aligned with the real remote ref "
+                            f"({_lease.get('reason') or 'unknown'}). If "
+                            "`grape git push --force-with-lease` reports `stale info`, retry "
+                            f"with an explicit lease: {_lease.get('hint') or ''}\n")
+            except Exception as _lease_e:  # noqa: BLE001 - 对齐失败不阻断会话
+                log.warning(f"repogit: align push lease baseline failed {wt}: {_lease_e}")
             return prompt, status
         if status.get("mode") == "missing":
             # Issue #3482（C）：`git dir not found` 不再降级只读——工作区没建起来是一条
@@ -2909,15 +3148,30 @@ def inject_git_write_context(task: dict, env: dict, prompt: str) -> tuple:
             return prompt + block, status
         env["GRAPE_GIT_READONLY"] = "true"
         env["GRAPE_GIT_READONLY_REASON"] = status.get("reason") or ""
+        # Issue #4972 复审：只读分支必须复用统一降级路径文案（迁移 → 受控目录克隆 →
+        # 显式 lease），不能再说「禁止 clone 到其它目录 / 只交付只读结论」——那与
+        # docs/issue-4972/degradation-path.md 的受控目录克隆路径直接冲突。
+        # 只读语义仍只覆盖「gitdir 存在但不可写」，mode=missing 在本分支之前已 fail-closed。
+        _degrade_hint = (status.get("hint") or "").strip()
+        if not _degrade_hint:
+            try:
+                from src.domains.runtime.engine.worktree_guard import (
+                    readonly_gitdir_degradation_hint)
+                _degrade_hint = readonly_gitdir_degradation_hint(
+                    status.get("gitdir") or "", status.get("reason") or "")
+            except Exception:
+                _degrade_hint = (
+                    "Degradation path: migrate to a session-writable git dir via "
+                    "ensure_worktree_git_writable, or clone into a controlled writable "
+                    "directory, rebase onto the real remote baseline, then push to the PR "
+                    "head with an explicit lease baseline (Issue #4972).")
         block = (
-            "\n\n[grape runtime] NOTE: READ-ONLY git session. "
-            f"Git metadata directory {status.get('gitdir') or '?'} is not writable "
-            f"(reason: {status.get('reason') or 'unknown'}). "
-            "grape git config/fetch/commit/push are unavailable: do NOT retry git writes or "
-            "re-clone the repository into another directory. "
-            "Deliver a read-only conclusion (analysis only) and report this degradation; "
-            "write-type work needs the session git directory remounted read-write "
-            "(Issue #2245 M1) or a writable workspace. "
+            "\n\n[grape runtime] NOTE: READ-ONLY git session: the gitdir exists but is not "
+            "writable (a missing gitdir is reported separately as a workspace error, not as "
+            "read-only). "
+            f"{_degrade_hint} "
+            "grape git config/fetch/commit/push stay unavailable until a writable git "
+            "directory is available; write-type work must follow the degradation path above. "
             "Machine-readable context: GRAPE_GIT_WRITABLE=false, GRAPE_GIT_READONLY=true.\n"
         )
         return prompt + block, status
@@ -3659,6 +3913,9 @@ WORKSPACE_WORKTREE_CONFLICT = "WORKSPACE_WORKTREE_CONFLICT"
 WORKTREE_STAGE_ADD = "worktree_add"
 WORKTREE_STAGE_HEAD_REPAIR = "worktree_add_head_repair"
 WORKTREE_STAGE_BASE = "repo_base"
+# Issue #5056：仓库有分支但 origin/main、origin/master 均不可校验——基线选择失败，
+# 不是 fetch/clone 失败，也不是工作区冲突，必须独立成阶段与错误码。
+WORKTREE_STAGE_BASELINE = "repo_baseline_unresolved"
 # 建树函数自身抛异常/目录建不出来（os.makedirs、_write_askpass 等）的出口：
 # 这类失败没有 git stderr 可透传，但同样**必须**留下现场，否则任务不阻断。
 WORKTREE_STAGE_BUILD_EXCEPTION = "worktree_build_exception"
@@ -3670,6 +3927,7 @@ WORKTREE_STAGE_REPO_MISMATCH = "repo_session_mismatch"
 # 「git worktree add 失败」，否则 repo_base（clone/fetch 失败）会被误述。
 _WORKTREE_STAGE_FAILURE_TEXT = {
     WORKTREE_STAGE_BASE: "基线 fetch/clone 失败",
+    WORKTREE_STAGE_BASELINE: "无可校验基线（origin/main、origin/master 均缺失）",
     WORKTREE_STAGE_ADD: "git worktree add 失败",
     WORKTREE_STAGE_HEAD_REPAIR: "HEAD 自愈后重试仍失败",
     WORKTREE_STAGE_BUILD_EXCEPTION: "建树过程异常（目录/文件系统）",
@@ -3681,6 +3939,7 @@ _WORKTREE_STAGE_FAILURE_TEXT = {
 # 优先级低的新现场不得顶掉已记录的更高优先级现场（同等优先级允许后写覆盖，
 # 例如同一次调用内 add → head_repair 的推进）。数值越大越接近根因。
 WORKTREE_STAGE_PRIORITY = {
+    WORKTREE_STAGE_BASELINE: 5,
     WORKTREE_STAGE_BASE: 3,
     WORKTREE_STAGE_HEAD_REPAIR: 2,
     WORKTREE_STAGE_ADD: 1,
@@ -3822,6 +4081,19 @@ def degrade_refused(repo_key: str, issue_num=None, agent_type: str = "") -> dict
     return dict(hit)
 
 
+def _mark_baseline_unavailable(repo_key: str, issue_num=None, agent_type: str = "",
+                               err=None) -> None:
+    """记录「无可校验基线」失败（#5056）：稳定 error_code + 失败现场 + 日志。"""
+    text = str(err) if err is not None else "无可校验基线"
+    mark_degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type,
+                         reason=text, code=WORKSPACE_BASELINE_UNAVAILABLE)
+    _record_worktree_failure(repo_key, WORKTREE_STAGE_BASELINE, text,
+                             issue_num=issue_num, agent_type=agent_type)
+    log.warning(f"repogit workspace.baseline_unavailable repo={repo_key or '-'} "
+                f"issue={issue_num or '-'} agent={agent_type or '-'} "
+                f"error_code={WORKSPACE_BASELINE_UNAVAILABLE} {text}")
+
+
 def clear_worktree_failure(repo_key: str = "", issue_num=None,
                            agent_type: str = "") -> None:
     """清除建树失败现场（建树入口/成功后调用）。
@@ -3867,13 +4139,7 @@ def repo_base_has_refs(repo_key: str) -> "bool | None":
         base = repo_base_dir(repo_key)
     except Exception:  # noqa: BLE001
         return None
-    if not base or not os.path.isdir(base):
-        return None
-    r = _run_git(["-C", base, "for-each-ref", "--count=1", "--format=%(refname)",
-                  "refs/remotes/origin"], token="")
-    if r is None or r.returncode != 0:
-        return None
-    return bool((r.stdout or "").strip())
+    return _probe_origin_refs(base, token="")
 
 
 def worktree_credential_error(repo_key: str, token_result=None,
@@ -4035,6 +4301,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
     # 精确清理，并发任务互不覆盖。
     clear_worktree_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
     _base_dir = repo_base_dir(repo_key)
+    # #5056 复审：复用 ensure_repo_base 内的同一次基线解析，避免本函数再次解析
+    # （重复读 DB / 重复告警）。
+    _base_resolution = []
     if _is_git_dir(_base_dir) and not probe_path_writable(_base_dir)[0]:
         base = _base_dir
         log.warning(f"repogit: shared base is read-only, reuse as-is: {_base_dir}")
@@ -4043,7 +4312,9 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
         # 失败直接写 (repo, issue, agent) 三元组键——并发任务各自持有自己的 git 原文，
         # 不再经过「仓级 → 三元组」复制（后写覆盖先写的竞态随之消失）。
         base = ensure_repo_base(repo_key, token, issue_num=issue_num,
-                                agent_type=agent_type) or (_base_dir if _is_git_dir(_base_dir) else None)
+                                agent_type=agent_type,
+                                work_branch=work_branch,
+                                _resolution_out=_base_resolution) or (_base_dir if _is_git_dir(_base_dir) else None)
     if not base:
         return None
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
@@ -4061,8 +4332,19 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
         return None
     branch = _issue_branch(issue_num, pr_number)
     # #2514：基线只解析一次并贯穿全函数（标记 baseline / 新建起点 / 闸门同一口径）
-    base_branch, requested_branch, _fb_reason = _resolve_base_branch(
-        base, token, repo_key, env_work_branch=work_branch)
+    # #5056：main/master 均不可校验 → 显式失败，error_code 与冲突码区分。
+    # #5056 复审：ensure_repo_base 已解析过时直接复用（_base_resolution），否则再解析；
+    # 只读基线复用路径跳过 ensure_repo_base，必须在此解析。
+    if _base_resolution:
+        base_branch, requested_branch, _fb_reason = _base_resolution[0]
+    else:
+        try:
+            base_branch, requested_branch, _fb_reason = _resolve_base_branch(
+                base, token, repo_key, env_work_branch=work_branch)
+        except WorkspaceBaselineUnavailableError as _bu:
+            _mark_baseline_unavailable(repo_key, issue_num=issue_num,
+                                       agent_type=agent_type, err=_bu)
+            return None
     with _repo_lock(base):
         try:
             # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），

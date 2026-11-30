@@ -40,7 +40,9 @@ _QA_FAIL_WORDS = ("阻塞", "阻断")
 _QA_FAIL_EN_WORD_RE = re.compile(r"\b(?:critical|required)\b", re.IGNORECASE)
 _QA_NEGATION_RE = re.compile(
     r"(?:无|非|不|未|没有|没|不存在|未见|未发现|无需|不需要|no|not|without|zero|none|(?<![\d.])0(?![\d]))\s*"
-    r"(?:任何|的|个|条|项)?\s*"
+    # Issue #5034：复审通过常见写法「无新增阻塞 / 无新增 Critical」——新增修饰词
+    # 不得把否定语境截断成裸「阻塞」，否则 verdict 被误判 fail 导致重复派发 coding。
+    r"(?:任何|新增的?|的|个|条|项)?\s*"
     r"(?:(?:阻塞|阻断|冲突|critical|required|硬违规|失败|不通过|未通过|未达标|不达标|"
     r"问题|缺陷|违规|违反|越界|超出范围|最差|驳回|打回|"
     r"failures?|fails?|issues?|problems?|bugs?|blockers?|blocking|fixes?|"

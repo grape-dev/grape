@@ -2311,7 +2311,8 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                     "pool_engine_ids resolved to an empty engine list (source="
                     f"{pool_engine_source or 'scene'}, agent={pool_agent_type}); refusing enqueue "
                     "to avoid silent global-pool fallback (Issue #653)")
-    task_id = "t_" + uuid.uuid4().hex[:12]
+    from src.domains.runtime.engine.run_identity import new_unique_task_id
+    task_id = new_unique_task_id()
     # 双池互斥（Issue #1208 补漏，2026-11-18）：selector 与 id/uid 池三列语义互斥，但重派
     # 终态重建路径会「重读场景 id 池 + 原样透传旧任务的 pool_selector」，使同一行同时挂两套
     # 圈池语义 —— claim 第③级 selector 守卫排除池内引擎、池过滤又排除池外引擎，任务永远
@@ -6559,6 +6560,18 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     }
     if payload_extra:
         _payload.update(payload_extra)
+    # Issue #5034 R2：自动推进派发的 qa 事件此前只带 pr_number、不落被审 head，
+    # 守卫侧会 verdict_head_missing_fail_open 放行。此处补 _review_head_sha（已有
+    # 值不覆盖；解析失败只告警，不阻断自动推进）。
+    if str(next_role or "").strip() == "qa" and str(_payload.get("pr_number") or "").strip():
+        try:
+            from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+                persist_review_head,
+            )
+            _payload = persist_review_head(repo_key, _payload.get("pr_number"), _payload)
+        except Exception as _rh_ex:
+            log.warning(f"auto-advance: persist qa review head failed "
+                        f"issue={issue_id}: {_rh_ex}")
     _evt = {
         "type": "a2a_event", "repository": repository, "account": account,
         "issue_id": issue_id, "issue_number": issue_number,
@@ -7982,10 +7995,10 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             from src.api.event_archive import finalize_event_archive
             # issue #403：耗尽后判死 → 分类失败摘要写 result（区分上游抖动 vs 配置错误）
             try:
-                from src.domains.runtime.engine.transient_retry import format_stream_failure_result
+                from src.domains.runtime.engine.transient_retry import (
+                    SUMMARY_ERROR_CODES, format_stream_failure_result)
                 _retries = [e for e in _task_errors_json(task_id)
-                            if isinstance(e, dict) and e.get("error_code") in
-                            ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY", "CONFIG_ERROR")]
+                            if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
                 if _retries:
                     _ex = next((e for e in _retries
                                 if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _retries[-1])

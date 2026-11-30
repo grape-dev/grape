@@ -1177,7 +1177,8 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         except Exception:
             pass
 
-    task_id = "t_" + uuid.uuid4().hex[:12]
+    from src.domains.runtime.engine.run_identity import new_unique_task_id
+    task_id = new_unique_task_id()
     from src.kernel.repo_key import from_repo_key
 
     # 获取 bot token（按 provider 分流：GitHub 仓库用 get_github_token）
@@ -1351,7 +1352,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         log.warning(f"create_failed_task: no agent_session_id for {repo_key}/{agent_type}")
         return
 
-    task_id = "t_" + uuid.uuid4().hex[:12]
+    from src.domains.runtime.engine.run_identity import new_unique_task_id
+    task_id = new_unique_task_id()
     if not issue_id:
         issue_id = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "") or ""
 
@@ -2434,12 +2436,17 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
         from src.api.event_store import append_event
         _title = f"PR 订阅 QA: {scene_id}"
         _a2a_actor = _a2a_actor_for(evt, _pseudo_id, repo_key)
+        # Issue #5034 R2：PR 订阅事件用原始 webhook payload（无顶层 pr_number/head
+        # sha），补全后守卫才能按 (repo, pr) 匹配并做 head 对齐。
+        from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
+        _qa_payload = ensure_pr_review_meta(
+            _payload_with_account(evt.get("payload"), _a2a_actor))
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_title, issue_id=_pseudo_id, source="a2a",
             agent_type="qa", actor=_a2a_actor,
             summary=f"PR 订阅并行: scene={scene_id} → qa",
-            payload=_payload_with_account(evt.get("payload"), _a2a_actor), status="pending",
+            payload=_qa_payload, status="pending",
             scene_id=scene_id,
             entity_type="pull_request",
         )
@@ -2694,12 +2701,17 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
         # Issue #252: 订阅事件继承原事件实体类型
         _sub_entity_type = "pull_request" if event_type in PR_EVENT_TYPES else ("issue" if event_type in ISSUE_EVENT_TYPES else "")
         _a2a_actor = _a2a_actor_for(evt, issue_id, repo_key)
+        _sub_payload = _payload_with_account(evt.get("payload"), _a2a_actor)
+        if agent_type == "qa":
+            # Issue #5034 R2：订阅派发的 qa 事件同样补全顶层 pr_number/head sha。
+            from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
+            _sub_payload = ensure_pr_review_meta(_sub_payload)
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_sub_title, issue_id=issue_id, source="a2a",
             agent_type=agent_type, actor=_a2a_actor,
             summary=f"订阅触发: {event_type} → {agent_type}（主路由: {main_agent}）",
-            payload=_payload_with_account(evt.get("payload"), _a2a_actor), status="pending",
+            payload=_sub_payload, status="pending",
             entity_type=_sub_entity_type,
         )
         log.info(f"Pipeline subscription: event created seq={seq} agent={agent_type}")

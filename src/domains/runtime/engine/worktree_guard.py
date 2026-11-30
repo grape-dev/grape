@@ -1410,3 +1410,34 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
     except Exception as e:
         log.warning(f"worktree reset guard: context inject failed: {e}")
         return prompt, False
+
+
+def readonly_gitdir_degradation_hint(gitdir: str, reason: str = "",
+                                     branch: str = "") -> str:
+    """Issue #4972：只读 gitdir 的统一降级路径提示（guard/告警/会话上下文同一口径）。
+
+    三条可选路径（按优先级）：
+    1. 会话可写 gitdir 自动迁移（`clone --shared` + alternates，不复制对象库；
+       只切 `.git` 指针 + `reset --mixed` 重建索引，不触碰工作区文件）——由
+       `repogit.ensure_worktree_git_writable` 在建树/复用入口执行；
+    2. 迁移不可用（`.git` 目录位于不可改名的只读挂载 / 工作区本身只读）时，在受控
+       可写目录克隆后 rebase，再向 PR head 推送；
+    3. 推送侧 lease 基线无法对齐真实远端时，显式指定
+       `--force-with-lease=refs/heads/<branch>:<sha>`，避免陈旧 remote-tracking
+       ref 导致的 `stale info`。
+    """
+    from src.domains.runtime.engine.branch_guard import explicit_lease_hint
+    _branch = (branch or "").strip()
+    _lease = explicit_lease_hint(_branch or "<branch>")
+    return (
+        f"Git metadata directory is read-only: {gitdir or '?'} ({reason or 'unknown'}). "
+        "This session runs in READ-ONLY git mode: grape git config/fetch/commit/push are "
+        "unavailable until migrated. "
+        "Degradation path: (1) auto-migrate to a session-writable git dir "
+        "(clone --shared + alternates, switch .git pointer + reset --mixed, workspace files "
+        "untouched) via ensure_worktree_git_writable; (2) if migration is unavailable "
+        "(.git directory on an un-renamable read-only mount or read-only workspace), clone "
+        "into a controlled writable directory, rebase onto the real remote baseline, then "
+        "push to the PR head; (3) when the push lease baseline cannot be aligned with the "
+        f"real remote ref, retry explicitly: {_lease} "
+        "(Issue #4972).")

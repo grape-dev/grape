@@ -154,7 +154,11 @@ class TestStartupSelfCheck:
         assert env["GRAPE_GIT_READONLY"] == "true"
         assert env["GRAPE_GIT_READONLY_REASON"]
         assert "READ-ONLY git session" in new_prompt
-        assert "do NOT retry git writes" in new_prompt
+        # Issue #4972 复审：只读分支必须给出迁移/受控目录克隆/显式 lease 降级路径，
+        # 不再保留与新路径冲突的「禁止 clone 到其它目录」旧措辞。
+        assert "controlled writable directory" in new_prompt
+        assert "--force-with-lease=refs/heads/" in new_prompt
+        assert "deliver a read-only conclusion" not in new_prompt.lower()
 
     def test_non_git_agent_is_noop(self):
         env, prompt = {}, "p"

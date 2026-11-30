@@ -54,6 +54,7 @@ class TestA2ASelfDispatchAndQueue1973(A2AGuardTestBase):
         resp = client.post(
             "/api/a2a", json=self._body(agent="coding"),
             headers={"Authorization": f"Bearer {token}"})
+        # oracle: platform A14 (MR !2638) - downstream_running keeps HTTP 200.
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["skipped"] == "downstream_running", data
@@ -66,6 +67,7 @@ class TestA2ASelfDispatchAndQueue1973(A2AGuardTestBase):
         qa_seq = self._seed_event(agent="qa", status="running")
 
         resp = client.post("/api/a2a", json=self._body(agent="coding", queue=False))
+        # oracle: platform A14 (MR !2638) - downstream_running keeps HTTP 200.
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["skipped"] == "downstream_running", data

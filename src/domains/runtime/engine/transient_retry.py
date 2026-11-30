@@ -45,6 +45,11 @@ TRANSIENT_PATTERNS = [
     r"|(upstream|provider|model|engine|api)[\s\S]{0,30}overloaded"
     r"|server\s+overloaded[\s\S]{0,30}(retry|requests|unavailable|please)"
     r"|capacity\s*(exceeded|limit)",
+    # 429 且无配额证据：限流/退避语义仍是瞬态（配额证据由
+    # _QUOTA_CODE_MESSAGE_RE 先行判定，命中则不会走到这里）
+    r"(?:http|https|status[_\s]?code|response\s*(?:code)?|error|exit(?:[_\s]?code)?|engine)"
+    r"[\s\S]{0,30}\b429\b"
+    r"|\b429\b[\s\S]{0,30}(?:slow\s*down|rate\s*limit|too\s*many\s*requests|throttl|retry)",
     r"temporarily\s*unavailable|please\s*retry|retryable",
     r"iam\s*(token|auth|service|error|fail|refresh)|token\s*refresh|认证中心|鉴权中心",
 ]
@@ -54,6 +59,7 @@ TRANSIENT = "upstream_transient"   # 上游瞬时抖动 → 可重试
 EMPTY_OUTPUT = "empty_output"      # exit 0 空输出（假完成降级）→ 可重试
 AUTH_CONFIG = "auth_config"        # VCS token/权限配置错误 → 不重试
 CONFIG_ERROR = "config_error"      # 模型名不在网关可用列表（404 Model not found）→ 不重试
+QUOTA_EXHAUSTED = "quota_exhausted"  # 模型配额耗尽（429 / code 42901 / 额度已用完）→ 不重试
 TASK_FAILURE = "task_failure"      # 其余（默认业务失败）→ 不重试
 
 # ── Issue #3822 轨 C-1：同一 task 24h 内 Model not found ≥2 次 → 配置故障告警 ──
@@ -67,6 +73,38 @@ MODEL_CONFIG_ALERT_ESCALATE_AT = 2
 MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
 _RETRYABLE = (TRANSIENT, EMPTY_OUTPUT)
+
+#: 失败摘要读取的 errors 记录码（fail_task / direct_executor 共用单一事实源）。
+#: 两处终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
+SUMMARY_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY",
+                       "CONFIG_ERROR", "QUOTA_EXHAUSTED")
+
+#: 需要写入 errors 的非瞬态分类 → error_code（task_failure 是默认分类，记了是噪音）。
+#: error_code 为大写记录键（供失败摘要按 SUMMARY_ERROR_CODES 读取），与分类取值
+#: （小写 error_class）不同；auth_config 沿用 TRANSIENT_RETRY 兼容既有摘要读取键。
+_NON_TRANSIENT_RECORD_CODES = {
+    AUTH_CONFIG: "TRANSIENT_RETRY",
+    CONFIG_ERROR: "CONFIG_ERROR",
+    QUOTA_EXHAUSTED: "QUOTA_EXHAUSTED",
+}
+
+# ── Issue #4966：模型配额耗尽（用户可行动错误，不可重试）──────────────
+# 上游配额耗尽形态（实测）：429: {"message":"您当日免费模型Token额度已用完...","code":"42901"}
+# 判定优先级置于瞬时特征之前——该文案可能同时含 "too many requests"/"retry" 等词，
+# 若先命中 TRANSIENT 会被误判为网络抖动并自动重试。仅以 42901 / 额度 / quota 作为
+# 配额证据；其余 429（如 "HTTP 429 slow down"）无配额语义，保留瞬态可重试策略。
+_QUOTA_CODE_MESSAGE_RE = re.compile(
+    r"\b42901\b"
+    r"|insufficient[\s_-]*quota"
+    r"|quota[\s_-]*(?:exhaust\w*|exceed\w*|used[\s_-]*up|limit)"
+    r"|(?:额度|配额)[\s\S]{0,12}(?:用完|耗尽|不足|超限|已用尽)"
+    r"|(?:用完|耗尽|不足|已用尽)[\s\S]{0,12}(?:额度|配额)",
+    re.I)
+
+
+def is_quota_exhausted_error(text: str) -> bool:
+    """Issue #4966：模型配额耗尽判定（42901 / 额度用完 / quota）。"""
+    return bool(_QUOTA_CODE_MESSAGE_RE.search(str(text or "")))
 
 
 def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dict:
@@ -91,6 +129,9 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
                 return {"error_class": CONFIG_ERROR, "transient": False, "reason": _txt[:300]}
         except Exception as e:
             log.warning(f"transient_retry: model-not-found detection failed: {e}")
+    # Issue #4966：配额耗尽优先于瞬时特征——429/42901/额度已用完不得进入重试链路
+    if _txt and is_quota_exhausted_error(_txt):
+        return {"error_class": QUOTA_EXHAUSTED, "transient": False, "reason": _txt[:300]}
     if _txt and _TRANSIENT_RE.search(_txt):
         return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300]}
     # exit 0 但无可信产出（假完成硬门槛降级路径）→ 模型流静默中断
@@ -260,7 +301,12 @@ def format_stream_failure_result(error_class: str, attempts: int, max_retries: i
     """
     parts = []
     _label = _CLASS_LABELS.get(error_class, "模型流异常")
-    if error_class in (AUTH_CONFIG, CONFIG_ERROR):
+    if error_class == QUOTA_EXHAUSTED:
+        # Issue #4966：可行动文案——不再输出「上游瞬时抖动（模型流异常）」
+        parts.append(
+            "当日模型配额已用尽：等待每日零点刷新额度，或在「自定义模型」配置自己的 "
+            "API-Key 后继续使用（未自动重试）")
+    elif error_class in (AUTH_CONFIG, CONFIG_ERROR):
         parts.append(f"{_label}，未自动重试")
     elif attempts:
         parts.append(f"上游瞬时抖动（{_label}），自动重试 {attempts}/{max_retries} 次后仍失败")
@@ -586,17 +632,18 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         # 非瞬时失败（auth_config/task_failure）：不重试，但把分类结果记进
         # errors——fail_task 终态摘要按 TRANSIENT_RETRY* 记录触发，配置类错误
         # 直接判死路径无记录会导致摘要回落原文（部署实测 D2 抓到）。
-        # 仅 auth_config / config_error 记录（task_failure 是默认分类，记了是噪音）。
+        # 仅 auth_config / config_error / quota_exhausted 记录（task_failure 是默认分类，记了是噪音）。
         # Issue #3820：config_error 用独立 error_code（不写 TRANSIENT_RETRY），
         # 失败摘要按该键取分类，记录中不出现 upstream_transient。
-        if _cls["error_class"] in (AUTH_CONFIG, CONFIG_ERROR):
-            _record_code = "CONFIG_ERROR" if _cls["error_class"] == CONFIG_ERROR else "TRANSIENT_RETRY"
+        # Issue #4966：quota_exhausted 同样独立记录，供 fail_task 生成可行动文案。
+        if _cls["error_class"] in _NON_TRANSIENT_RECORD_CODES:
+            _record_code = _NON_TRANSIENT_RECORD_CODES[_cls["error_class"]]
             try:
                 _append_task_error(task_id, {
                     "error_code": _record_code,
                     "error_class": _cls["error_class"],
                     "reason": _cls["reason"][:200],
-                    "note": "classified non-transient (config error); not retried"})
+                    "note": "classified non-transient; not retried"})
             except Exception as e:
                 log.warning(f"transient_retry: record config error failed for {task_id}: {e}")
             # Issue #3822：24h 内累积次数，≥2 次升级「配置故障」告警（日志签名 + 结构化计数）
