@@ -150,8 +150,15 @@ def _parse_dt_safe(value):
     return dt
 
 
+# 兜底扫描的工作集上限：events 只有流水线段事件（a2a / cross_scene），
+# 单 issue 全生命周期的段事件数 = 场景节点数 × 轮次。对活跃场景的实测统计：
+# 节点数最大 5、均值 4.6，因此 50 相当于「单 issue 走满 10 轮流水线」仍未截断，
+# 不会把真实交棒漏在窗口外；调大只增加 Python 侧过滤的行数，不影响正确性。
+_HANDOFF_EVENT_SCAN_LIMIT = 50
+
+
 def _handoff_event_since(repo_key: str, ident: str, since) -> bool:
-    """无 event_seq 时的兜底：逐条解析最近 20 条交棒事件时间，晚于 since 即命中。"""
+    """无 event_seq 时的兜底：解析最近一批交棒事件时间，晚于 since 即命中。"""
     if since is None:
         return False
     db, lock = _rt()
@@ -159,8 +166,9 @@ def _handoff_event_since(repo_key: str, ident: str, since) -> bool:
         c = db.cursor()
         c.execute(
             "SELECT created_at FROM events WHERE repo_key=? AND issue_id=? "
-            "AND event_type IN (?,?) ORDER BY seq DESC LIMIT 20",
-            (repo_key, f"#{ident}", _HANDOFF_EVENT_TYPES[0], _HANDOFF_EVENT_TYPES[1]),
+            "AND event_type IN (?,?) ORDER BY seq DESC LIMIT ?",
+            (repo_key, f"#{ident}", _HANDOFF_EVENT_TYPES[0], _HANDOFF_EVENT_TYPES[1],
+             _HANDOFF_EVENT_SCAN_LIMIT),
         )
         rows = c.fetchall() or []
     for (created,) in rows:

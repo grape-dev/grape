@@ -37,7 +37,8 @@ def _finding(task_id="t-1", agent="coding", target="qa", reason="no_handoff_text
 
 def setup_function(_fn):
     """每个用例前清 meta 桩（模块级钩子，无装饰器）。"""
-    for key in ("patrol:handoff_notify_last", "patrol:handoff_notify_interval_minutes"):
+    for key in ("patrol:handoff_notify_last", "patrol:handoff_notify_interval_minutes",
+                "patrol:handoff_notify_max_items", "patrol:handoff_notify_webhook"):
         with db_lock:
             db.cursor().execute("DELETE FROM meta WHERE key=?", (key,))
             db.commit()
@@ -69,6 +70,7 @@ def test_missing_webhook_degrades_to_log(monkeypatch):
 
 def test_first_push_sends_and_stamps(monkeypatch):
     monkeypatch.setattr(patrol, "handoff_notify_webhook", lambda: "https://hook/x")
+    _set_meta("patrol:handoff_notify_interval_minutes", "60")
     sent = []
     monkeypatch.setattr(patrol, "_post_webhook_text",
                         lambda h, t: sent.append(t) or True)
@@ -86,6 +88,7 @@ def test_first_push_sends_and_stamps(monkeypatch):
 
 def test_second_push_within_interval_is_deferred(monkeypatch):
     monkeypatch.setattr(patrol, "handoff_notify_webhook", lambda: "https://hook/x")
+    _set_meta("patrol:handoff_notify_interval_minutes", "60")
     sent = []
     monkeypatch.setattr(patrol, "_post_webhook_text", lambda h, t: sent.append(t) or True)
     now = datetime.now(timezone.utc)
@@ -96,6 +99,7 @@ def test_second_push_within_interval_is_deferred(monkeypatch):
 
 def test_push_after_interval_elapsed(monkeypatch):
     monkeypatch.setattr(patrol, "handoff_notify_webhook", lambda: "https://hook/x")
+    _set_meta("patrol:handoff_notify_interval_minutes", "60")
     sent = []
     monkeypatch.setattr(patrol, "_post_webhook_text", lambda h, t: sent.append(t) or True)
     now = datetime.now(timezone.utc)
@@ -115,10 +119,34 @@ def test_interval_zero_disables(monkeypatch):
 
 def test_webhook_failure_does_not_stamp(monkeypatch):
     monkeypatch.setattr(patrol, "handoff_notify_webhook", lambda: "https://hook/x")
+    _set_meta("patrol:handoff_notify_interval_minutes", "60")
     monkeypatch.setattr(patrol, "_post_webhook_text", lambda h, t: False)
     assert patrol.notify_handoff_findings([_finding()]) == 0
     from src.domains.mgmt.user.db import get_meta_value
     assert not (get_meta_value("patrol:handoff_notify_last") or "").strip()
+
+
+def test_push_is_off_by_default(monkeypatch):
+    """默认间隔为 0 = 不推送：上线观察期只落 finding，开启由运维写 meta。"""
+    monkeypatch.setattr(patrol, "handoff_notify_webhook", lambda: "https://hook/x")
+    sent = []
+    monkeypatch.setattr(patrol, "_post_webhook_text", lambda h, t: sent.append(t) or True)
+    assert patrol.notify_handoff_findings([_finding()]) == 0
+    assert sent == []
+
+
+def test_max_items_is_configurable(monkeypatch):
+    """单条告警列出的条目数走 meta；超出的部分只给计数与页面入口。"""
+    monkeypatch.setattr(patrol, "handoff_notify_webhook", lambda: "https://hook/x")
+    _set_meta("patrol:handoff_notify_interval_minutes", "60")
+    _set_meta("patrol:handoff_notify_max_items", "1")
+    sent = []
+    monkeypatch.setattr(patrol, "_post_webhook_text", lambda h, t: sent.append(t) or True)
+    findings = [_finding(task_id=f"t-{i}") for i in range(3)]
+    assert patrol.notify_handoff_findings(findings) == 1
+    text = sent[0]
+    assert text.count("- gitcode:o/r #7") == 1
+    assert "其余 2 条" in text
 
 
 def test_scan_wiring_notifies_only_new_findings(monkeypatch):

@@ -125,15 +125,24 @@ _COMPENSATE_BLOCKLIST_META = "patrol:compensate_blocklist"
 # 交接异常通知键（同属 meta 真源；patrol 模块零环境变量读取是既有结构约束，
 # 告警 webhook 也只从 meta/配置文件取，不从 env 取）：
 #   patrol:handoff_notify_webhook            —— 告警 webhook（飞书自定义机器人入站地址），空=只落库不推送
-#   patrol:handoff_notify_interval_minutes   —— 汇总间隔（分钟，默认 60，<=0 关闭）
+#   patrol:handoff_notify_interval_minutes   —— 汇总间隔（分钟；<=0 关闭）
+#   patrol:handoff_notify_max_items          —— 单条告警最多列出的条目数（默认 10）
 #   patrol:handoff_notify_last               —— 上次推送时间（程序写，勿手改）
 _HANDOFF_NOTIFY_WEBHOOK_META = "patrol:handoff_notify_webhook"
 
 _HANDOFF_NOTIFY_INTERVAL_META = "patrol:handoff_notify_interval_minutes"
 
+_HANDOFF_NOTIFY_MAX_ITEMS_META = "patrol:handoff_notify_max_items"
+
 _HANDOFF_NOTIFY_LAST_META = "patrol:handoff_notify_last"
 
-_HANDOFF_NOTIFY_DEFAULT_MINUTES = 60
+# 默认 0 = 不推送：本能力的上线计划是「先只落 finding 观察命中量，确认出量后再开推送」，
+# 在没有实测命中量之前拍一个默认间隔等于凭空取值；开启由运维写 meta 并按值班节奏定间隔。
+_HANDOFF_NOTIFY_DEFAULT_MINUTES = 0
+
+# 单条告警只列前 N 条，其余给计数与巡检页链接：告警的职责是「把人叫过来」，
+# 全量清单以 GET /api/patrol/findings 为权威；N 取手机端一屏可读的条数，meta 可调。
+_HANDOFF_NOTIFY_DEFAULT_MAX_ITEMS = 10
 
 _META_KEY_OF = {
     "interval_seconds": _INTERVAL_META,
@@ -1078,9 +1087,9 @@ def _post_webhook_text(hook: str, text: str) -> bool:
 def notify_handoff_findings(findings: list, now=None) -> int:
     """新增断链按间隔汇总推一条飞书；返回推送条数（0/1）。永不抛出。
 
-    间隔真源 meta `patrol:handoff_notify_interval_minutes`（默认 60，<=0 关闭）：
-    现网断链量级是百/天级，逐条推会刷屏；汇总一条 + 完整清单留在 findings 页面。
-    未配置 webhook 时只记日志（与观测告警「无渠道=只记录」同口径）。
+    间隔真源 meta `patrol:handoff_notify_interval_minutes`（默认 0 = 不推送，<=0 关闭）：
+    上线观察期只落 finding；开启后按间隔汇总一条 + 完整清单留在 findings 页面，
+    避免逐条推送刷屏。未配置 webhook 时只记日志（与观测告警「无渠道=只记录」同口径）。
     """
     if not findings:
         return 0
@@ -1103,7 +1112,9 @@ def notify_handoff_findings(findings: list, now=None) -> int:
         return 0
     lines = [(f"[Grape 交接异常] 新增 {len(findings)} 条链路停摆：agent 自报完成后"
               f"既没交下一棒，也没挂待审核/待澄清。")]
-    for f in findings[:10]:
+    max_items = _meta_int(_HANDOFF_NOTIFY_MAX_ITEMS_META,
+                          _HANDOFF_NOTIFY_DEFAULT_MAX_ITEMS, minimum=1)
+    for f in findings[:max_items]:
         try:
             detail = json.loads(f.get("detail") or "{}")
         except Exception:  # noqa: BLE001 - detail 可能是历史脏 JSON，解析失败按空处理
@@ -1112,8 +1123,8 @@ def notify_handoff_findings(findings: list, now=None) -> int:
             f"- {f.get('repo_key')} {f.get('issue_id')} "
             f"{detail.get('agent_type') or '?'} → {detail.get('target_agent') or '未解析'}"
             f"（{detail.get('reason') or '-'}）")
-    if len(findings) > 10:
-        lines.append(f"... 其余 {len(findings) - 10} 条见 GET /api/patrol/findings")
+    if len(findings) > max_items:
+        lines.append(f"... 其余 {len(findings) - max_items} 条见 GET /api/patrol/findings")
     lines.append("巡检补偿开启时链路会被自动补发；本通知用于定位「谁漏了交接」。")
     if not _post_webhook_text(hook, "\n".join(lines)):
         _observe_alert("failed")

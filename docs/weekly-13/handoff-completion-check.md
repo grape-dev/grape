@@ -70,6 +70,15 @@ A2A 事件判定用 `seq > 任务源事件 seq`，并用"事件时间晚于任�
 - 巡检侧只新增 finding 类型与一个通知函数，不改既有断链判定与补偿逻辑。
 - 通知地址走 DB meta / 配置文件（`patrol:handoff_notify_webhook`），不引入新的环境变量。
 
+## 数值取值依据
+
+| 值 | 位置 | 依据 |
+|---|---|---|
+| 推送间隔默认 `0`（关闭） | `patrol:handoff_notify_interval_minutes` | 上线计划是「先只落 finding 观察命中量，确认出量后再开推送」。在拿到实测命中量之前不设默认间隔，开启时由运维写入 meta 并按值班节奏定值——避免凭空取值，也避免观察期就刷屏。 |
+| 单条告警列出条目 `10` | `patrol:handoff_notify_max_items` | 告警的职责是「把人叫过来」，全量清单以 `GET /api/patrol/findings` 为权威；10 取手机端一屏可读的条数，超出部分只给计数与页面入口。可用 meta 调整。 |
+| 兜底扫描条数 `50` | `_HANDOFF_EVENT_SCAN_LIMIT` | 对活跃场景的实测统计：节点数最大 5、均值 4.6。events 只记流水线段事件，单 issue 全生命周期的条数 ≈ 节点数 × 轮次，50 相当于走满 10 轮仍未截断，不会把真实交棒漏在窗口外。 |
+| 投递超时 `5s` | `_post_webhook_text` | 与既有观测告警投递同口径（`insight/observability/alerts.py` 的 webhook 投递同为 5s）。 |
+
 ## 观测（架构闸 A13）
 
 两个可巡检计数器，收集器在 kernel（`handoff_metrics`），由 insight 启动时注册；
@@ -86,7 +95,7 @@ A2A 事件判定用 `seq > 任务源事件 seq`，并用"事件时间晚于任�
 
 1. 只读观察一周：只落 finding，不配 webhook（等于不推送），看命中量是否符合预期；
 2. 灰度 1~2 个仓：打开提示（默认全量，无需开关），观察 agent 按提示补齐的比例；
-3. 配好 webhook 打开汇总推送；
+3. 配好 webhook，并把 `patrol:handoff_notify_interval_minutes` 从默认 0 调到值班节奏（如 60 分钟）打开汇总推送；
 4. 硬指标：自动结单量不掉、pending_review 增量在预期内、链路停摆数下降。
 
 ## 验证
