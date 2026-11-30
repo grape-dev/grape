@@ -134,3 +134,22 @@ class TestRecoverCutoffAlignment:
         cut = datetime.fromisoformat(cut_iso)
         age = (datetime.now(timezone.utc) - cut).total_seconds()
         assert 3600 <= age < 7200
+
+    def test_deploy_env_matches_worker_watchdog(self, monkeypatch):
+        """QA 五轮四轮 S3 回归：部署级 RUNTIME_TASK_TIMEOUT 下回收阈值须跟随看门狗。
+
+        旧实现传 env={} 会忽略部署级 os.environ，回收 cutoff 停在档位基准 3600s，
+        而 worker 看门狗按部署值 7200s 执行，旧 worker 无心跳兜底时出现双跑窗口。
+        """
+        from src.domains.runtime.engine import timeout_policy as tp
+        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
+        monkeypatch.delenv("RUNTIME_STALE_WINDOW", raising=False)
+        monkeypatch.setattr(service, "_TASK_RECOVER_STALE_SECONDS", 7200)
+        monkeypatch.setattr(service, "_WORKER_TASK_TIMEOUT_DEFAULT", 7200)
+        watchdog = tp.resolve_policy(task={"skill": "coding", "agent_type": "coding"})
+        assert watchdog["task_timeout"] == 7200.0
+        cut_iso = service._recover_cutoff_for_agent("coding")
+        cut = datetime.fromisoformat(cut_iso)
+        age = (datetime.now(timezone.utc) - cut).total_seconds()
+        assert age >= watchdog["task_timeout"], (
+            f"回收阈值 {age}s 应 >= 看门狗 {watchdog['task_timeout']}s")

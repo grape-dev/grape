@@ -581,6 +581,41 @@ class TestInjectionPathProcEnv:
             task_env={"RUNTIME_TASK_TIMEOUT": "5000"}, cfg={})
         assert pol["task_timeout"] == 5000.0
 
+    def test_attribution_reads_os_environ(self, monkeypatch):
+        """QA 五轮 AC3：归因不得以 env={} 忽略部署级 os.environ。"""
+        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
+        monkeypatch.setenv("AGENT_SILENT_WINDOW", "2000")
+        monkeypatch.delenv("RUNTIME_STALE_WINDOW", raising=False)
+        monkeypatch.delenv("RUNTIME_TIMEOUT_TIER", raising=False)
+        task = {"skill": "coding", "agent_type": "coding"}
+        msg = tp.build_timeout_failure_message(task, 7200)
+        assert "task timed out after 7200s" in msg
+        assert "silent_window=2000s" in msg, msg
+        assert "tier=long" in msg
+
+    def test_attribution_matches_watchdog(self, monkeypatch):
+        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
+        monkeypatch.setenv("AGENT_SILENT_WINDOW", "2000")
+        monkeypatch.delenv("RUNTIME_STALE_WINDOW", raising=False)
+        monkeypatch.delenv("RUNTIME_TIMEOUT_TIER", raising=False)
+        task = {"skill": "coding", "agent_type": "coding"}
+        msg = tp.build_timeout_failure_message(task, 7200)
+        watchdog = tp.resolve_policy(task=task)
+        assert f"silent_window={int(round(watchdog['silent_window']))}s" in msg
+        assert watchdog["silent_window"] == 2000.0
+
+    def test_apply_policy_env_single_source(self, monkeypatch):
+        """QA 五轮 S2：注入块抽到 apply_policy_env，显式 env 不被覆盖。"""
+        monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
+        monkeypatch.delenv("AGENT_SILENT_WINDOW", raising=False)
+        env = {"AGENT_SILENT_WINDOW": "700"}
+        pol = tp.apply_policy_env(env, task={"skill": "coding"})
+        assert pol is not None
+        assert env["AGENT_SILENT_WINDOW"] == "700"
+        assert env["HERMES_SILENT_TIMEOUT"] == "700"
+        assert env["RUNTIME_TASK_TIMEOUT"] == str(int(round(pol["task_timeout"])))
+        assert env["RUNTIME_TIMEOUT_TIER"] == pol["tier"]
+
 
 # ── 四轮复审 S4：git diff 缓存有界 ────────────────────────────
 

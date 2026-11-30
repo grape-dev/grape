@@ -1337,21 +1337,11 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         _policy = None
         try:
             from src.domains.runtime.engine import timeout_policy as _tp
-            # Issue #5165（QA 复审 S1）：以 os.environ 为底叠加任务 env 解析，
-            # 与看门狗 / executor 同源，部署级 env 在注入路径同样生效。
-            _policy = _tp.resolve_policy_for_injection(task=task, task_env=env)
-            _silent = int(round(_policy["silent_window"]))
-            env.setdefault("RUNTIME_TIMEOUT_TIER", str(_policy["tier"]))
-            env.setdefault("AGENT_SILENT_WINDOW", str(_silent))
-            env.setdefault("HERMES_SILENT_TIMEOUT", str(_silent))
-            env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_silent))
-            env.setdefault("RUNTIME_TASK_TIMEOUT",
-                           str(int(round(_policy["task_timeout"]))))
-            env.setdefault("RUNTIME_HEARTBEAT_INTERVAL",
-                           str(int(round(_policy["heartbeat_interval"]))))
-            env.setdefault("RUNTIME_STALE_WINDOW", str(int(round(_policy["stale_window"]))))
+            # Issue #5165（QA 复审 S1/S2）：注入逻辑由 timeout_policy 单一实现，
+            # 以 os.environ 为底叠加任务 env 解析，与看门狗 / executor 同源。
+            _policy = _tp.apply_policy_env(env, task=task)
         except Exception:
-            pass
+            _policy = None
         if _policy is None:
             try:
                 from src.domains.runtime.engine.agent import _AGENT_SILENT_TIMEOUTS

@@ -4158,24 +4158,15 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # 档位倍率（standard 1x / long 2x / xlong 3x / max 4x）真实驱动 worker 静默窗口
     # 与任务超时；worker(executor)/ACP 全局超时/scheduler 读同一口径。
     # setdefault 不覆盖 env_extra 显式手动调参（任务级 env 最高优先，且不乘档位）。
-    _policy = None
+    # Issue #5165（QA 复审 S1）：以 os.environ 为底叠加任务 env 解析——否则部署级
+    # RUNTIME_TASK_TIMEOUT/AGENT_SILENT_WINDOW 在注入路径被忽略，看门狗（读
+    # os.environ）与实际注入值同任务两套值。注入逻辑抽到 timeout_policy 单一实现，
+    # 避免 agent.py / cloud_worker.py 双写漂移（QA 五轮 S2）。
     try:
         from src.domains.runtime.engine import timeout_policy as _tp
-        # Issue #5165（QA 复审 S1）：以 os.environ 为底叠加任务 env 解析——否则部署级
-        # RUNTIME_TASK_TIMEOUT/AGENT_SILENT_WINDOW 在注入路径被忽略，看门狗（读
-        # os.environ）与实际注入值同任务两套值。
-        _policy = _tp.resolve_policy_for_injection(task=task, task_env=env)
-        _silent = int(round(_policy["silent_window"]))
-        env.setdefault("RUNTIME_TIMEOUT_TIER", str(_policy["tier"]))
-        env.setdefault("AGENT_SILENT_WINDOW", str(_silent))
-        env.setdefault("HERMES_SILENT_TIMEOUT", str(_silent))
-        env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_silent))
-        env.setdefault("RUNTIME_TASK_TIMEOUT",
-                       str(int(round(_policy["task_timeout"]))))
-        env.setdefault("RUNTIME_HEARTBEAT_INTERVAL",
-                       str(int(round(_policy["heartbeat_interval"]))))
-        env.setdefault("RUNTIME_STALE_WINDOW", str(int(round(_policy["stale_window"]))))
+        _policy = _tp.apply_policy_env(env, task=task)
     except Exception as _pe:
+        _policy = None
         log.warning(f"task {tid}: timeout policy inject skipped: {_pe}")
     if _policy is None:
         # 策略解析失败时的旧链路兜底（不应发生；保留差异化静默超时）。
@@ -5441,12 +5432,14 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             try:
                                 from src.domains.runtime.engine.timeout_policy import (
                                     build_timeout_failure_message)
+                                # Issue #5165（QA 五轮 AC3）：不传 env（None）——任务 env
+                                # 由 task 内的 env 字段读取，进程 env 走 os.environ，
+                                # 与看门狗 / 注入路径同源；传 {} 会静默忽略部署级配置。
                                 _to_msg = build_timeout_failure_message(
                                     t, task_timeout,
                                     attempts=_timeout_attempts,
                                     retries=_retry_max,
-                                    snapshot_text=_ps_txt,
-                                    env=(t or {}).get("env") or {})
+                                    snapshot_text=_ps_txt)
                             except Exception:
                                 _to_msg = f"task timed out after {task_timeout}s"
                                 if _timeout_attempts > 1:

@@ -922,10 +922,11 @@ def _recover_cutoff_for_agent(agent_type: str) -> str:
         _at = (agent_type or "").strip().lower()
         # agent_type 与 skill 同名字段在本链路等价（claim/看门狗同样按 skill 档位）；
         # 同时保留 agent_type 供 timeout_task_type 等归因使用。
-        # env={} 与 worker 调用点一致：worker 的 resolve_policy 只看任务 env_extra
-        # （agent.py / cloud_worker.py 均传解密后的 task env），不读 worker
-        # os.environ；服务端若读自身 os.environ 的全局值会与档位割裂（回收过宽）。
-        _policy = resolve_policy(task={"agent_type": _at, "skill": _at}, env={})
+        # Issue #5165（QA 五轮 S3）：env=None 与 worker 看门狗同口径——worker 的
+        # resolve_policy 以 os.environ 为底并叠加任务 env；此处若硬传 {} 会忽略部署级
+        # RUNTIME_TASK_TIMEOUT，导致部署调大看门狗后回收阈值仍停在档位基准值，
+        # 旧 worker 无心跳兜底时出现「回收重派 vs 本地仍在跑」双跑窗口。
+        _policy = resolve_policy(task={"agent_type": _at, "skill": _at})
         _to = float(_policy["task_timeout"])
         return (datetime.now(timezone.utc) - timedelta(seconds=_to + _grace)).isoformat()
     except Exception:

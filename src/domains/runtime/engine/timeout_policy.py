@@ -312,6 +312,31 @@ def resolve_policy_for_injection(task: Optional[Dict[str, Any]] = None,
     return resolve_policy(task=task, env=merged, cfg=cfg)
 
 
+def apply_policy_env(env: Dict[str, str],
+                     task: Optional[Dict[str, Any]] = None,
+                     cfg: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """解析并注入超时/心跳策略 env（``agent.py`` / ``cloud_worker.py`` 共用）。
+
+    以 ``os.environ`` 为底叠加任务 env 解析（与看门狗同源），再以 ``setdefault``
+    写入，保留 ``env_extra`` 显式手动调参优先。返回解析出的 policy；异常时返回
+    ``None``，由调用方走旧链路兜底。
+    """
+    try:
+        p = resolve_policy_for_injection(task=task, task_env=env, cfg=cfg)
+        silent = int(round(p["silent_window"]))
+        env.setdefault("RUNTIME_TIMEOUT_TIER", str(p["tier"]))
+        env.setdefault("AGENT_SILENT_WINDOW", str(silent))
+        env.setdefault("HERMES_SILENT_TIMEOUT", str(silent))
+        env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(silent))
+        env.setdefault("RUNTIME_TASK_TIMEOUT", str(int(round(p["task_timeout"]))))
+        env.setdefault("RUNTIME_HEARTBEAT_INTERVAL",
+                       str(int(round(p["heartbeat_interval"]))))
+        env.setdefault("RUNTIME_STALE_WINDOW", str(int(round(p["stale_window"]))))
+        return p
+    except Exception:
+        return None
+
+
 def heartbeat_enforce_after(env: Optional[Dict[str, str]] = None) -> bool:
     """旧 worker 兼容开关：缺心跳字段是否即判无进展（默认关闭）。"""
     src = os.environ if env is None else env

@@ -108,3 +108,24 @@ Target branch: `weekly-mys`
 3. **文档同步（S3 低）**：本文件与 `task.md` 的心跳描述改为「有界续期、不重置静默计时」，
    与二轮修复（心跳不重置 `_last_output` / AC2）一致。
 4. **回归**：`test_issue_5165_timeout_policy.py` 新增「`os.environ` 全局值在注入路径生效」用例。
+
+## QA 五轮复审修复（commit 75c44ff21 后）
+1. **超时归因同源（AC3 中）**：`agent.py` 超时 fail 文案不再传 `env={}`（DB claim 任务
+   无 `env` 键时会静默忽略部署级 os.environ）；改为 `env=None`，任务 env 仍由 `task`
+   内 `env` 字段读取，与看门狗 / 注入路径同一口径。归因 `silent_window` 不再与 executor
+   实际生效窗口分叉。
+2. **回收阈值同源（四轮 S3 回归，中）**：`service._recover_cutoff_for_agent` 改用
+   `resolve_policy(..., env=None)`，与 worker 看门狗同样读取部署级
+   `RUNTIME_TASK_TIMEOUT`；同步修正原「worker 不读 os.environ」的错误注释，消除
+   `3600~7200s` 回收重派双跑窗口。
+3. **注入块单一实现（S2 低）**：新增 `timeout_policy.apply_policy_env`，`agent.py` /
+   `cloud_worker.py` 共用，避免两处 15 行注入代码漂移。
+4. **scheduler 命名/死分支（S1/低）**：`_hb_interval_cache` → `_hb_policy_cache`
+   （缓存的是整份 policy），删除 `resolve_policy` 恒返回 float 时不可达的
+   `if _stale is None` 分支。
+5. **显式 stale 钳制语义（S2 低，设计保留）**：`_eff_threshold = min(threshold, stale)`
+   且外层先以 no_progress 阈值 `continue`，故显式 `RUNTIME_STALE_WINDOW` 大于
+   no_progress 阈值时只能收紧、不能放宽；已在此注明，属有意设计而非漏读配置。
+6. **回归**：`test_issue_5165_timeout_policy.py` 新增「部署级 env 下归因与看门狗同源」、
+   `apply_policy_env` 注入用例；`test_obs_task_timeout_metric.py` 新增「部署级
+   RUNTIME_TASK_TIMEOUT 下回收阈值跟随看门狗」用例。
