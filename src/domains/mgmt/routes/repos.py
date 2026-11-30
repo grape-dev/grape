@@ -629,6 +629,7 @@ def _filter_by_query(repos: list[dict], q: str) -> list[dict]:
     匹配字段与前端唯一实现 `shell/js/repo-search.js`（window.grapeRepoMatchesQuery）同口径：
     name / full_name / repo_key —— repo_key 形如 `<provider>:<owner>/<repo>`，所以
     provider / owner 前缀也能当关键词（此前只有前端侧边栏能搜 provider，三处口径不一致）。
+
     """
     needle = (q or "").strip().lower()
     if not needle:
@@ -3077,11 +3078,15 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     return {"repos": _apply_favorite_order(_filter_by_query(_rows, q))}
 
 
-def _favorite_repo_key_or_400(repo_key: str, user_id) -> str:
+def _favorite_repo_key_or_400(repo_key: str, user_id, existing: dict | None = None) -> str:
     """形状校验 + 存在性校验（A9/O2：不允许只凭形状写入任意仓库键、制造无界关注行）。
 
     存在性判据 = 该用户的 user_repos 缓存行。`/repos/member` 直接读它，`/repos/managed`
     也 JOIN 它，所以「缓存里有」== 「用户在下拉/卡片里点得到」；不可见一律 404 fail-closed。
+
+    ``existing``（取消关注传入）放宽一条：仓库已从 user_repos 消失（上游删除/凭据失效被
+    剔除）后，用户自己那条关注行仍允许删除——否则关注记录既不可见也无法通过 API 取消，
+    只能等账号注销；判据是「调用者自己的关注行」，不泄露他人/不存在仓库的存在性。
     """
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key((repo_key or "").strip())
@@ -3089,11 +3094,13 @@ def _favorite_repo_key_or_400(repo_key: str, user_id) -> str:
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "INVALID_REPO_KEY",
             "message": "repo_key 必须形如 <provider>:<owner>/<repo>"})
-    if not user_db.has_user_repo_row(user_id, rk):
-        raise HTTPException(status_code=404, detail={
-            "code": 404, "error_code": "REPO_NOT_VISIBLE",
-            "message": "该仓库不在当前用户的仓库列表里，无法关注/取消关注"})
-    return rk
+    if user_db.has_user_repo_row(user_id, rk):
+        return rk
+    if existing is not None and rk in existing:
+        return rk
+    raise HTTPException(status_code=404, detail={
+        "code": 404, "error_code": "REPO_NOT_VISIBLE",
+        "message": "该仓库不在当前用户的仓库列表里，无法关注/取消关注"})
 
 
 @router.put("/favorite", operation_id="repos_favorite_add",
@@ -3116,11 +3123,11 @@ def add_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>
 
 @router.delete("/favorite", operation_id="repos_favorite_remove",
                summary="Unfavorite a project",
-               description="Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see (404 REPO_NOT_VISIBLE otherwise).")
+               description="Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see, or one the caller already favorited (a favorite whose upstream repository disappeared stays removable; 404 REPO_NOT_VISIBLE otherwise).")
 def remove_repo_favorite(repo_key: str = Query(..., description="<provider>:<owner>/<repo> key from the project list"),
                          user: dict = Depends(require_no_session_token)):
-    rk = _favorite_repo_key_or_400(repo_key, user["id"])
     before = user_db.get_user_repo_favorites(user["id"])
+    rk = _favorite_repo_key_or_400(repo_key, user["id"], existing=before)
     result = user_db.set_user_repo_favorite(user["id"], rk, False)
     try:
         log_audit("repos_favorite_remove", user_id=user["id"], operator_id=user["id"],

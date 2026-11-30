@@ -38,6 +38,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "Issue #4962: unify repo name search - ?q= on repos/member+managed now matches name/full_name/repo_key like the single frontend matcher",
-  "source_commit": "efed17530"
+  "change_reason": "Issue #4962: DELETE /api/repos/favorite allows removing a favorite whose repo is no longer visible",
+  "source_commit": "9d065d63c9"
 }

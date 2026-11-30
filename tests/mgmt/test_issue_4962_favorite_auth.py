@@ -4,8 +4,9 @@
 - 会话级 token（tk_，auth_type=session_token）调用 `PUT/DELETE /api/repos/favorite`
   必须 403：账户级偏好写入 = `user_scope` 能力，与同文件其余 30+ 写端点同口径；
 - 用户级 JWT / API Key 仍可幂等写入（重复关注保留原 favorite_at，重复取消 no-op）；
-- repo_key 形状合法但该用户不可见的仓库 → 404 `REPO_NOT_VISIBLE`
-  （不允许只凭形状写入任意仓库键、制造无界关注行）；
+- repo_key 形状合法但该用户不可见的仓库 → 关注(PUT) 404 `REPO_NOT_VISIBLE`
+  （不允许只凭形状写入任意仓库键、制造无界关注行）；取消关注(DELETE) 例外：
+  调用者自己已有的关注行即使仓库已从列表消失仍可删除（残留行可清理）；
 - 契约产物把两个关注端点标为 `x-token-scope: user_only`（与 403 口径一致）。
 
 运行：python3 -m pytest tests/mgmt/test_issue_4962_favorite_auth.py -q
@@ -95,6 +96,20 @@ def test_favorite_rejects_repo_the_user_cannot_see():
     detail = r.json().get("detail") or {}
     assert detail.get("error_code") == "REPO_NOT_VISIBLE", detail
     assert user_db.get_user_repo_favorites(UID) == {}
+
+
+def test_stale_favorite_stays_removable_after_repo_disappears():
+    """仓库从 user_repos 消失后，用户自己那条关注行仍必须能取消（否则永远残留）。"""
+    # 直接种一条关注行，但不种 user_repos 行（模拟上游删除/凭据失效后列表里没了）
+    user_db.set_user_repo_favorite(UID, HIDDEN, True)
+    assert HIDDEN in user_db.get_user_repo_favorites(UID)
+    c = _client("jwt")
+    removed = c.delete("/api/repos/favorite", params={"repo_key": HIDDEN})
+    assert removed.status_code == 200, f"残留关注行必须可取消，实际 {removed.status_code}: {removed.text}"
+    assert removed.json()["is_favorite"] is False
+    assert HIDDEN not in user_db.get_user_repo_favorites(UID)
+    # 没有关注行、又不可见 → 仍然 404（不泄露仓库存在性）
+    assert c.delete("/api/repos/favorite", params={"repo_key": HIDDEN}).status_code == 404
 
 
 def test_favorite_rejects_malformed_repo_key():

@@ -1410,7 +1410,7 @@
           "repos"
         ],
         "summary": "Unfavorite a project",
-        "description": "Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see (404 REPO_NOT_VISIBLE otherwise).",
+        "description": "Issue #4962: idempotently removes the favorite mark for the current user. Removing a non-favorited repository is a no-op success. Account-level preference write: session tokens (tk_) are rejected, only user-scoped credentials (JWT / API Key) may call it; repo_key must be a repository the caller can see, or one the caller already favorited (a favorite whose upstream repository disappeared stays removable; 404 REPO_NOT_VISIBLE otherwise).",
         "operationId": "repos_favorite_remove",
         "parameters": [
           {
@@ -37875,8 +37875,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "efed17530",
-  "x-generated-at": "2026-11-29T23:27:39.213485+00:00",
-  "change_reason": "Issue #4962: unify repo name search - ?q= on repos/member+managed now matches name/full_name/repo_key like the single frontend matcher",
-  "updated_at": "2026-11-29T23:27:39.216545+00:00"
+  "x-source-commit": "9d065d63c9",
+  "x-generated-at": "2026-11-30T01:20:55.232393+00:00",
+  "change_reason": "Issue #4962: DELETE /api/repos/favorite allows removing a favorite whose repo is no longer visible",
+  "updated_at": "2026-11-30T01:20:55.237099+00:00"
 }
