@@ -182,26 +182,6 @@
                 >{{ c.name }}
               </a>
             </div>
-            <div v-if="categories.length" class="sk__tags">
-              <a
-                :class="['skill-tag-filter', { ac: activeTag === 'all' }]"
-                href="javascript:void(0)"
-                :style="tagStyle(activeTag === 'all')"
-                @click="switchTag('all', '')"
-                >{{ tt('all_categories') }}</a
-              >
-              <a
-                v-for="c in categories"
-                :key="c.id"
-                :class="['skill-tag-filter', { ac: activeTagId === String(c.id) }]"
-                href="javascript:void(0)"
-                :style="tagStyle(activeTagId === String(c.id))"
-                @click="switchTag(c.name, String(c.id))"
-              >
-                <span v-if="c.icon" class="sk__tag-ic">{{ c.icon }}</span
-                >{{ c.name }}
-              </a>
-            </div>
             <div class="sk__gridwrap">
               <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
               <div v-else-if="!skills.length" class="ts t3 sk__empty">
@@ -644,10 +624,6 @@
             :placeholder="tt2('upload.select_agent')"
             class="sk__f1"
           />
-        </div>
-        <div v-if="categoryOpts.length > 1" class="srow sk__srow">
-          <label>{{ tt2('upload.category') }}</label>
-          <AGSelect v-model="uploadForm.categoryId" :options="categoryOpts" class="sk__f1" />
         </div>
         <div class="srow sk__srow">
           <label>{{ tt('upload_cat_l1') }}</label>
@@ -1164,7 +1140,7 @@ const FEAT_GRADIENT = {
 }
 const agentList = ['vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'auto']
 //: 技能标签上限（Issue #3202；场景市场仍为 3）
-const SKILL_DISPLAY_NAME_MAX = 20
+const SKILL_DISPLAY_NAME_MAX = 60
 const SKILL_MAX_TAGS = 5
 const SKILL_MAX_TAG_LEN = 12
 const SKILL_SUMMARY_MAX = 120
@@ -1417,8 +1393,6 @@ const uploadL2Opts = computed(function () {
   return opts
 })
 const activeAgent = ref(-1)
-const activeTag = ref('all')
-const activeTagId = ref('')
 const listLoading = ref(false)
 const currentRepo = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(pageTotal.value / pageSize.value)))
@@ -1460,7 +1434,6 @@ function loadSkills() {
   if (q.value) params.push('q=' + encodeURIComponent(q.value))
   if (activeAgent.value >= 0 && agentList[activeAgent.value])
     params.push('agent_type=' + agentList[activeAgent.value])
-  if (activeTagId.value) params.push('category_id=' + encodeURIComponent(activeTagId.value))
   if (activeL1.value) params.push('cat_l1_id=' + activeL1.value)
   if (activeL2.value) params.push('cat_l2_id=' + activeL2.value)
   params.push('page=' + page.value)
@@ -1510,27 +1483,15 @@ function switchTab(t) {
   tab.value = t
   page.value = 1
   activeAgent.value = -1
-  activeTag.value = 'all'
-  activeTagId.value = ''
   loadAll()
 }
 function switchAgent(i) {
   activeAgent.value = activeAgent.value === i ? -1 : i
-  activeTag.value = 'all'
-  activeTagId.value = ''
-  page.value = 1
-  loadSkills()
-}
-function switchTag(label, id) {
-  activeTag.value = label
-  activeTagId.value = id || ''
   page.value = 1
   loadSkills()
 }
 function resetFilters() {
   activeAgent.value = -1
-  activeTag.value = 'all'
-  activeTagId.value = ''
   q.value = ''
   qDraft.value = ''
   page.value = 1
@@ -2172,11 +2133,7 @@ function openDetail(id, tabKey) {
 // 组件内不覆盖——旧实例闭包在 unmount 后不会更新 DOM（批4同款坑）
 function backFromDetail() {
   const from = G.window._skillDetailFrom
-  if (!from || !from.view) {
-    G.app.nav('scene-market')
-    return
-  }
-  if (from.view === 'scene-detail' && from.param) {
+  if (from && from.view === 'scene-detail' && from.param) {
     G.window.renderSceneDetail && G.window.renderSceneDetail(from.param)
     try {
       G.window.history.replaceState(
@@ -2187,19 +2144,21 @@ function backFromDetail() {
     } catch (e) {
       /* replaceState 在隐私模式等场景可能抛错，忽略（与老代码一致） */
     }
-  } else {
-    // 回技能列表
-    detail.value = null
-    pkg.value = null
-    subSkill.value = null
-    G.window._currentView = 'skills:' + tab.value
-    try {
-      G.window.history.replaceState({ view: 'skills' }, '', '#skills')
-    } catch (e) {
-      /* ignore */
-    }
-    loadAll()
+    return
   }
+  // 其余情况一律回技能市场列表（此前误跳 scene-market）：
+  // 列表筛选状态（领域/场景/Agent/搜索词/页码）是同一组件实例的 ref，未销毁，
+  // loadAll() 按原状态重拉，即回到进入详情前的分类筛选页面。
+  detail.value = null
+  pkg.value = null
+  subSkill.value = null
+  G.window._currentView = 'skills:' + tab.value
+  try {
+    G.window.history.replaceState({ view: 'skills' }, '', '#skills')
+  } catch (e) {
+    /* ignore */
+  }
+  loadAll()
 }
 
 // ── 华为云包 ──
@@ -2349,7 +2308,6 @@ const uploadPct = ref(0)
 const uploadForm = reactive({
   agentType: '',
   displayName: '',
-  categoryId: '0',
   catL1: '0',
   catL2: '0',
   tagsArr: [],
@@ -2367,16 +2325,28 @@ watch(
 const agentOpts = agentList.map(function (at) {
   return { value: at, label: (AGENT_META[at] ? AGENT_META[at].label : at) + ' Agent' }
 })
-const categoryOpts = computed(function () {
-  var opts = [{ value: '0', label: KEY2_DEFAULTS['upload.uncategorized'] }]
-  categories.value.forEach(function (c) {
-    opts.push({ value: String(c.id), label: (c.icon || '') + ' ' + c.name })
-  })
-  return opts
-})
 function downloadTemplate() {
+  // 以 blob 方式触发浏览器下载（Content-Disposition attachment）；
+  // 不再 window.open 新开标签——部分环境会直接弹出 url 而不是落盘下载。
   var token = encodeURIComponent(G.window.localStorage.getItem('token') || '')
-  G.window.open('/api/skills/template?token=' + token, '_blank')
+  fetch('/api/skills/template?token=' + token)
+    .then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status)
+      return r.blob()
+    })
+    .then(function (blob) {
+      var url = URL.createObjectURL(blob)
+      var a = document.createElement('a')
+      a.href = url
+      a.download = 'skill-template.zip'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    })
+    .catch(function () {
+      G.app.showToast(tt2('toast.download_failed') === 'toast.download_failed' ? '模板下载失败，请重试' : tt2('toast.download_failed'))
+    })
 }
 // Issue #3855：显示名称统一口径——去首尾空格、按 Unicode 码点计数（emoji 计 1）。
 function displayNameLen(v) {
@@ -2423,7 +2393,6 @@ function doUpload() {
   fd.append('display_name', displayName)
   fd.append('scope', tab.value)
   fd.append('agent_type', uploadForm.agentType)
-  fd.append('category_id', String(parseInt(uploadForm.categoryId, 10)))
   fd.append('cat_l1_id', String(parseInt(uploadForm.catL1, 10) || 0))
   fd.append('cat_l2_id', String(parseInt(uploadForm.catL2, 10) || 0))
   fd.append('tags', JSON.stringify(uploadForm.tagsArr || []))
@@ -2588,7 +2557,8 @@ function askEditMeta(s) {
 function aiFillMeta() {
   if (metaCtx.scope === 'official' || metaCtx.aiBusy) return
   metaCtx.aiBusy = true
-  G.API.post('/skills/by-id/' + encodeURIComponent(metaCtx.id) + '/ai-fill', {})
+  // glm 系模型推理 token 消耗大，完整产出实测 ~90s：前端超时放宽到 200s（默认 30s 必中断）
+  G.API.post('/skills/by-id/' + encodeURIComponent(metaCtx.id) + '/ai-fill', {}, 200000)
     .then(function (r) {
       metaCtx.aiBusy = false
       if (!r) return
