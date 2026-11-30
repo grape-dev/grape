@@ -3876,6 +3876,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     append_skipped_event(repo_key, event_type,
                                          f"dedup:active_{agent_type}_for_{issue_id}",
                                          issue_id=issue_id)
+                    # Issue #5119 P4：与 a2a 路径对齐返回持有者 seq（早到者可据此
+                    # 复用已有执行）；seq=0 表示已抢占但事件尚未绑定（极短在途窗口）。
+                    _dc.execute(
+                        "SELECT seq FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+                        "AND agent_type=? LIMIT 1",
+                        (repo_key, issue_id or "#0", agent_type))
+                    _guard_row = _dc.fetchone()
+                    result["existing_seq"] = int(_guard_row[0] or 0) if _guard_row else 0
                     result["skipped"] = "duplicate_active_task"
                     return result
                 # ② 近窗去重：同 (repo,issue,agent) 且同 event_type 60s 内已存在（含已终态）→ 跳过
@@ -3952,7 +3960,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             except Exception:
                 pass
     else:
-        # a2a_event 或无 issue_id/agent_type：直接写入（评论族先做内容判重）
+        # 评论族或无 issue_id/agent_type：直接写入（评论族先做内容判重）。
+        # Issue #5119：a2a_event 带 issue/agent 时已在上方守卫分支参与原子抢占，
+        # 此分支不再承载 a2a（仅缺 issue/agent 的 a2a 才走直写）。
         from src.api.event_store import append_event
         _comment_cid = ""
         _idem_key = ""
@@ -4935,8 +4945,6 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
 _A2A_DRAIN_LOCK = threading.Lock()
 # 仍视为「前序未结束」的状态：排队事件只在这些前序终态后才应派发。
 _A2A_PRIOR_ACTIVE = ("running", "dispatched", "queued")
-# Issue #5119：阶段守卫绑定的旧事件已终态/缺失 → 陈旧守卫，drain 可回收后重抢。
-_GUARD_TERMINAL_STATUSES = ("completed", "failed", "cancelled", "timeout_failed", "skipped")
 
 
 def _rt_claim_stage_guard(c, repo_key: str, issue_id: str, agent_type: str,
@@ -4944,43 +4952,16 @@ def _rt_claim_stage_guard(c, repo_key: str, issue_id: str, agent_type: str,
     """在 runtime 域连接上原子抢占阶段守卫（事件派发层不自持跨域读）。
 
     返回 ``(True, 0)`` 抢占成功/同一事件重入；``(False, holder_seq)`` 同阶段在跑。
-    陈旧守卫（绑定事件终态或行缺失）回收后重试一次，避免残留守卫阻塞排队补派。
+    抢占/回读/陈旧回收复用 ``event_store.claim_stage_guard_on_cursor`` 单一原语
+    （与全局 ``claim_stage_guard`` 同一实现与终态常量），此处仅做返回形态适配。
     """
-    iid = issue_id or "#0"
-    _now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    c.execute(
-        "INSERT OR IGNORE INTO event_active_guard "
-        "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
-        (repo_key, iid, agent_type, _now))
-    if c.rowcount == 1:
+    from src.domains.runtime.event_store import claim_stage_guard_on_cursor
+    _ok, _holder = claim_stage_guard_on_cursor(
+        c, repo_key, issue_id, agent_type, allow_seq=allow_seq,
+        now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+    if _ok:
         return True, 0
-    c.execute(
-        "SELECT seq FROM event_active_guard WHERE repo_key=? AND issue_id=? "
-        "AND agent_type=? LIMIT 1", (repo_key, iid, agent_type))
-    _row = c.fetchone()
-    if not _row:
-        c.execute(
-            "INSERT OR IGNORE INTO event_active_guard "
-            "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
-            (repo_key, iid, agent_type, _now))
-        return (c.rowcount == 1), 0
-    _hseq = int(_row[0] or 0)
-    if allow_seq and _hseq == int(allow_seq):
-        return True, _hseq
-    if _hseq > 0:
-        c.execute("SELECT status FROM events WHERE seq=? LIMIT 1", (_hseq,))
-        _er = c.fetchone()
-        if not _er or str((_er[0] or "")).strip().lower() in _GUARD_TERMINAL_STATUSES:
-            c.execute(
-                "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
-                "AND agent_type=? AND seq=?", (repo_key, iid, agent_type, _hseq))
-            c.execute(
-                "INSERT OR IGNORE INTO event_active_guard "
-                "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
-                (repo_key, iid, agent_type, _now))
-            if c.rowcount == 1:
-                return True, 0
-    return False, _hseq
+    return False, int((_holder or {}).get("seq") or 0)
 
 
 def _aggregate_recheck_max_attempts() -> int:
