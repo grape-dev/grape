@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 from src.api.deps import require_no_session_token, require_org_api_user
+from src.api.auth_caps import is_worker_session
 from src.domains.mgmt import org_analysis as service
 from src.domains.mgmt.auth.audit import log_audit
 from src.domains.mgmt.routes.org_repos import (
@@ -26,7 +27,7 @@ def _require_org_actor(user: dict, org_id: str) -> None:
     Autopilot 分析任务用 session token 回调；token 的 repo_key 是组织仓库，
     只要该仓库属于目标组织即可代表组织级分析任务，避免要求 user_id 恰好是成员。
     """
-    if str(user.get("auth_type") or "") == "session_token":
+    if is_worker_session(user):
         rk = str(user.get("repo_key") or "")
         if not rk:
             raise _error(403, "PERMISSION_DENIED", "session token has no repository scope")

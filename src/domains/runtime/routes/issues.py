@@ -29,7 +29,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query, File, UploadFile, 
 
 from pydantic import BaseModel, Field
 from src.kernel.auth_sdk.auth_token import is_takeover_session
-from src.api.auth_caps import TAKEOVER
+from src.api.auth_caps import TAKEOVER, is_worker_session
 
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
@@ -255,7 +255,7 @@ def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
     同受 GRAPE_SESSION_REPO_SCOPE 开关控制：off/shadow 下允许集为空、行为完全不变，
     仅 enforce 放宽。关联仓解析失败 → 空集 → 仍只认会话仓（fail-closed）。
     """
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         _tok_repo = user.get("repo_key") or ""
         if _tok_repo:
             # Issue #3397：大小写不敏感比对（token 签发仓库写法与请求路径可能不同）
@@ -2398,7 +2398,7 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
     questions = (body.questions or "").strip()
     if not questions:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "questions 必填（本次需澄清的问题）"})
-    if user.get("auth_type") != "session_token":
+    if not is_worker_session(user):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）可调用（Agent 执行期声明待澄清）"})
     session_repo = user.get("repo_key") or ""
     session_agent = user.get("agent_type") or ""
@@ -2678,7 +2678,7 @@ async def issue_pending_review(issue_id: int, body: TaskPendingReviewBody,
     # QA round-10 F1（A9/BLOCKED）：pending-review 是 agent 阶段审核点，能力矩阵
     # (auth_caps AGENT_SELF) 只认 tk_ 会话——tko_ 接管不开放此端点（Issue #4359 的
     # 接管扩权仅覆盖 review-pass/reject 两个审核决策端点，不覆盖审核点置位）。
-    if (user.get("auth_type") or "") not in ("session_token",):
+    if not is_worker_session(user):
         raise HTTPException(status_code=403, detail={
             "code": 403, "message": "仅会话 token（tk_）可调用（阶段审核点置位不开放接管 token）"})
     it = _session_devops_issue(issue_id, user)
@@ -4468,7 +4468,7 @@ def _vcs_issue_lookup(owner: str, repo: str, number: "int | str", user: dict) ->
                 _tok = _mod.bot_token(_rk) or ""
             except Exception:
                 _tok = ""
-            if not _tok and user.get("auth_type") == "session_token":
+            if not _tok and is_worker_session(user):
                 try:
                     _tok = _mod.user_token(user.get("username") or "", user.get("id") or 0) or ""
                 except Exception:

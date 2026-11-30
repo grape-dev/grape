@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from src.api.deps import get_current_user_or_api_key
+from src.api.auth_caps import is_worker_session
 from src.api.errors import (ERROR_NOT_IMPLEMENTED, NOT_IMPLEMENTED, api_error)
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,7 @@ def _resolve_scope(user: dict, body_repo_key: str = "", body_agent_type: str = "
     （agents/events/dashboard）鉴权惯例一致：先过 check_repo_access 归属校验
     （session_token/api_key 在其内部跳过——作用域已由 token 限定）。
     """
-    if (user or {}).get("auth_type") == "session_token":
+    if is_worker_session(user):
         return (user.get("repo_key") or "", user.get("agent_type") or "")
     repo_key = body_repo_key or ""
     from src.api.deps import check_repo_access

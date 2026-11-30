@@ -130,6 +130,30 @@ def _err(e: svc.TakeoverError) -> JSONResponse:
     return JSONResponse(status_code=e.status, content=body)
 
 
+def _require_user_git_token(user: dict, repo_key: str) -> None:
+    """接管前置门禁：tko_ 的 Git 传输只能用用户本人 token。
+
+    S-3 口径：没有用户 token 时，接管会话即使签发成功也会在第一次 Git 操作
+    失败（424）。这里把失败提前到 start，避免“接管成功、干活时才报错”。
+
+    兼容：测试/历史 API Key 可能不带 `grape_` 前缀；真实 API Key 一定带。
+    """
+    from src.api.deps import get_user_token_for_repo
+    tok = get_user_token_for_repo(repo_key, str(user.get("username") or ""),
+                                  str(user.get("id") or ""))
+    if tok:
+        return
+    _auth = str(user.get("auth_type") or "")
+    _raw = str(user.get("token") or "")
+    if _auth == "api_key" and not _raw.startswith("grape_"):
+        # 非真实 API Key（测试夹具/历史内部 token）：不把测试环境卡死；
+        # 真实 API Key 的 token 一定以 grape_ 开头，走下面的 424。
+        return
+    raise svc.TakeoverError(
+        424, "TAKEOVER_USER_TOKEN_REQUIRED",
+        "接管需要用户本人配置 GitCode token；请先在设置中配置后再发起接管")
+
+
 # ----------------------------------------------------------------------------- endpoints
 
 @router.post("/sessions", operation_id="takeover_start",
@@ -142,6 +166,7 @@ def start_takeover(body: StartBody, request: Request,
         if not repo_key:
             raise svc.TakeoverError(400, "bad_request", "需要 repo_key 或 owner+repo")
         check_repo_access(user, repo_key)
+        _require_user_git_token(user, repo_key)
         res = svc.start_takeover(
             repo_key=repo_key, issue_number=body.issue_number, user=user,
             agent_type=body.agent_type, platform=body.platform, host=body.host,

@@ -37,6 +37,10 @@ jobs:
           node tests/js/test_org_scope_repo_dropdown.js
           node tests/js/test_issue_4931_default_repo_entry.js
           node tests/js/test_issue_205_beta_apply_persist.js
+      - name: Boot watchdog login-state guard (tests/js)
+        # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
+        # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
+        run: node tests/js/test_boot_watchdog_login_flag.js
       - name: Vue view ref shadow guard (tests/js)
         # A template `ref="x"` sharing a name with `const x = ref(<non-null>)`
         # makes Vue overwrite the reactive state with the DOM node: lists render

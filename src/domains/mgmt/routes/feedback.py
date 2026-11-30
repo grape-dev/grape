@@ -21,6 +21,7 @@ from src.api.deps import (
 from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime import public as _rt_public  # 跨域读一律走 owner 域 public
+from src.api.auth_caps import is_worker_session
 
 # 每个 Agent 任务（tk_ / session_key）最大反馈条数（feedback-openapi-expose-design.md §四.9）
 FEEDBACK_MAX_PER_AGENT_TASK = 2
@@ -180,7 +181,7 @@ def _check_context_access(user: dict, repo_key: str) -> None:
     jwt / api_key → 走真实 managed_repos 校验（api_key 也按 uid 查，防跨仓库读取
     他人事件上下文，feedback-openapi 注 7）。
     """
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         return
     from src.api.deps import check_repo_access
     # api_key 也强制真实校验：把 auth_type 伪装成 jwt，让 check_repo_access 走 managed_repos
@@ -378,9 +379,9 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
     - JWT / API Key：带 event_seq 时服务端现查上下文落库，repo_key 仅在无 seq 时生效。
     """
     auth_type = user.get("auth_type", "jwt")
-    source = "agent" if auth_type == "session_token" else "user"
+    source = "agent" if is_worker_session(user) else "user"
 
-    if auth_type == "session_token":
+    if is_worker_session(user):
         # Agent 自动反馈：token 权威解析（不信任 body）
         token_ctx = _resolve_token_task_context(user)
         repo_key = token_ctx["repo_key"]

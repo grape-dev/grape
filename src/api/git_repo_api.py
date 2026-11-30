@@ -24,7 +24,7 @@ from typing import Any, Literal
 from src.api.deps import get_current_user_or_api_key
 from src.api.auth_caps import (ISSUE_COMMENT, PR_COMMENT, PR_CREATE, auth_type_of,
                                 SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
-                                has_scope)
+                                has_scope, is_worker_session)
 from src.api.session_repo_scope import (
     CAP_ARTIFACTS_CLEAN,
     CAP_ISSUES_COMMENT,
@@ -947,6 +947,7 @@ def _repo_404_note(ident: str, upstream_url: str) -> None:
             _repo_404_state.pop(_k, None)
 
 
+
 def _capability_guard(owner: str, repo: str, user: dict, provider: str, capability: str) -> None:
     """Write-endpoint capability gate for linked repositories.
 
@@ -960,6 +961,29 @@ def _capability_guard(owner: str, repo: str, user: dict, provider: str, capabili
 
     check_session_capability(user, to_repo_key(f"{provider}:{owner}/{repo}"), capability)
 
+
+def _bot_fallback_enabled() -> bool:
+    """平台自有任务是否允许回落 bot PAT（默认允许；可显式关闭）。"""
+    return str(os.getenv("GRAPE_PLATFORM_BOT_FALLBACK", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _audit_bot_credential(user: dict, repo_key: str, provider: str) -> None:
+    """平台任务使用 bot PAT 时留审计（不记录 token，只记录来源与作用域）。"""
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        _sk = str(user.get("session_key") or "")
+        _mgmt_public.log_audit(
+            "git_repo_bot_credential_used",
+            user_id=user.get("id") or 0,
+            operator_id=user.get("id") or 0,
+            detail={"repo_key": repo_key, "provider": provider,
+                    "session_key": _sk,
+                    "task_id": _sk.split(":", 1)[-1] if ":" in _sk else "",
+                    "agent_type": user.get("agent_type") or "",
+                    "credential_source": "bot"})
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断 Git 路径
+        log.warning("git-repo bot credential audit failed: %s", e)
 
 def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     """解析仓库平台 token（git-repo 透传端点共用）。
@@ -1087,8 +1111,13 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         tok = _user()
         if tok:
             return _IdentToken(tok, _ident)
+        if not _bot_fallback_enabled():
+            raise HTTPException(status_code=424, detail={
+                "code": 424, "error_code": "PLATFORM_BOT_FALLBACK_DISABLED",
+                "message": "平台已关闭 bot PAT 回落；请为用户配置 GitCode token"})
         tok = _bot()
         if tok:
+            _audit_bot_credential(user, rk, provider)
             return _IdentToken(tok, _ident)
     else:
         # 自主 worker（tk_）有任务所属用户时优先用本人 token；
@@ -1101,8 +1130,13 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
             raise HTTPException(status_code=424, detail={
                 "code": 424, "error_code": "SESSION_USER_TOKEN_REQUIRED",
                 "message": "该用户任务缺少本人 GitCode token；已禁止用 bot PAT 代写"})
+        if not _bot_fallback_enabled():
+            raise HTTPException(status_code=424, detail={
+                "code": 424, "error_code": "PLATFORM_BOT_FALLBACK_DISABLED",
+                "message": "平台已关闭 bot PAT 回落；平台自有任务需要显式服务凭据"})
         tok = _bot()
         if tok:
+            _audit_bot_credential(user, rk, provider)
             return _IdentToken(tok, _ident)
     # Issue #4351：写失败必须可归因——原实现把「链上异常」与「根本没有任何凭据」
     # 折叠成同一句 502，Agent 无法判断是「该配凭据」还是「该查服务端故障」。
@@ -1423,7 +1457,7 @@ def _release_guard_scope_ok(user: dict, owner: str, repo: str, provider: str):
     """
     if not owner or not repo:
         return None
-    if (user or {}).get("auth_type") != "session_token":
+    if not is_worker_session(user):
         return None
     scope = str((user or {}).get("repo_key") or "").strip()
     if not scope:

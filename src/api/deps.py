@@ -13,6 +13,7 @@ user_db = _mgmt_pub  # 调用点保持 user_db.xxx 形态，函数名由 public 
 from src.kernel.config import log
 from src.api.auth_caps import TAKEOVER
 from src.kernel.auth_sdk.auth_token import is_takeover_session
+from src.api.auth_caps import is_worker_or_api_key, is_worker_session
 
 def _parse_utc_timestamp(s: str) -> int:
     """FR-13: 将 TEXT 格式的时间戳按 UTC 解释为 epoch int。
@@ -442,7 +443,7 @@ def _check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
     写接口自身的值域校验（`INVALID_ROLE_TAGS`）、非空校验（`EMPTY_ROLE_TAGS`）与
     `engine_tag_change` 审计不受本依赖影响。
     """
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         raise HTTPException(status_code=403, detail={"code": 403,
                                                      "message": "Session token not allowed on this endpoint (account/platform management)"})
     # 存在性校验：读到行即放行，读不到按 404（跨域读走运行域具名查询，保持棘轮基线）
@@ -744,7 +745,7 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     但用户可能通过 GitHub OAuth 登录，仓库实际是 github: 前缀。
     """
     auth_type = user.get("auth_type", "jwt")
-    if auth_type in ("session_token", "api_key"):
+    if is_worker_or_api_key(user):
         return  # 作用域已限定
     # ADR-2 注：takeover（tko_）**故意不在此列** → 走下面的真实 repo 校验。
     # 它带真实 user_id，managed_repos 可查；这样"接管 token 只能碰自己的仓库"由归属校验兜底，

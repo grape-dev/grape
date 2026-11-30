@@ -13,6 +13,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, get_user_token
+from src.api.auth_caps import is_worker_session
 from src.kernel.config import log, WORKSPACE_DIR
 from src.api.time_utils import normalize_event_time
 from src.kernel.session_manager import (
@@ -594,6 +595,7 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     }
 
 
+
 def _handoff_alert(task: dict) -> dict | None:
     """自报完成时的交接校验（handoff guard，只读可见性）。
 
@@ -624,6 +626,30 @@ def _handoff_alert(task: dict) -> dict | None:
         return None
 
 
+@router.get("/preflight", operation_id="tasks_preflight",
+            summary="Preflight Git credential before starting a task",
+            description="Checks whether the current user has a usable VCS token for the task repository. Returns 200 when ready and 424 with a structured error_code when the user must configure a token first. Session tokens (tk_) are always ready because the runtime injects the task-scoped token.")
+def task_preflight(repo_key: str = Query(..., min_length=1),
+                   user: dict = Depends(get_current_user_or_api_key)):
+    """任务启动前凭据预检：把“跑到 Git 步骤才 424”提前到入口。"""
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
+    from src.api.auth_caps import is_worker_session
+    rk = to_repo_key(repo_key)
+    provider = parse_repo_key(rk)[0] or "gitcode"
+    if is_worker_session(user):
+        return {"ready": True, "provider": provider, "source": "session"}
+    from src.api.deps import get_user_token_for_repo
+    uid = str(user.get("id") or "")
+    token = get_user_token_for_repo(rk, str(user.get("username") or ""), uid)
+    if token:
+        return {"ready": True, "provider": provider, "source": "user"}
+    raise HTTPException(status_code=424, detail={
+        "code": 424,
+        "error_code": f"{provider.upper()}_TOKEN_NOT_CONFIGURED",
+        "message": f"当前用户未配置可用的 {provider} token；请先在设置中配置后再启动任务",
+        "repo_key": rk,
+    })
+
 @router.post("/complete", operation_id="tasks_complete", summary="Self-report task complete", description="Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.")
 def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_current_user_or_api_key)):
     """Agent 动作收尾后显式自报完成（issue-45-task-complete-endpoint-design.md）。
@@ -637,7 +663,7 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     """
     from src.domains.mgmt import public as _user_db
 
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         task_id = user.get("session_key") or ""
     elif body.task_id:
         task_id = str(body.task_id).strip()
@@ -669,7 +695,7 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                   "event_seq": row[11] or 0,
                   "started_at": row[12] or "", "created_at": row[13] or ""}
 
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权完成该任务（作用域不匹配）"})
     else:
@@ -743,7 +769,7 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     - 定位：`session_key`（= agent_tasks.id）自动派生，客户端零入参。
     - 返回：task（执行实例）+ issue（关联需求）+ events 计数/最新事件；**不含 prompt**。
     """
-    if user.get("auth_type") != "session_token":
+    if not is_worker_session(user):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）可调用（Agent 执行期自省）"})
     task_id = user.get("session_key") or ""
     if not task_id:
