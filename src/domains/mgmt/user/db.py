@@ -4300,8 +4300,12 @@ def _ensure_favorites_user_id_text():
     """把历史建成的 INTEGER user_id 改成文本列（幂等；SQLite 动态类型跳过）。
 
     Issue #4962：uuid 主键写入 int 列会被 MySQL 静默转成数字前缀（'2ec8bad0-…' → 2），
-    造成关注记录串到别的用户名下。只在 MySQL 方言下执行，列已是文本则 no-op。
+    造成关注记录串到别的用户名下。只在 MySQL 方言下执行（SQLite 动态类型无需改列），
+    列已是文本则 no-op。
     """
+    from src.kernel.mysql_compat import get_db_backend
+    if get_db_backend() != "mysql":
+        return
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -4318,8 +4322,9 @@ def _ensure_favorites_user_id_text():
             _mg_db.commit()
             log.info("[DDL] grape_t_user_repo_favorites.user_id widened to VARCHAR(191) "
                      "(was %s) — Issue #4962 uuid anchor", _type)
-    except Exception as e:  # noqa: BLE001 - 非 MySQL/sqlite、权限不足等都只记日志
-        log.debug(f"favorites user_id widen skipped: {e}")
+    except Exception as e:  # noqa: BLE001 - 权限/DDL 失败不阻断启动，但必须能在日志里看见
+        # MySQL 侧改列失败 = uuid 主键仍会落进 int 列（关注串号），所以用 error 而不是 debug。
+        log.error("grape_t_user_repo_favorites.user_id widen FAILED on mysql: %s", e)
 
 
 def init_user_repo_favorites_table():

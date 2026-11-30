@@ -619,7 +619,10 @@ def _member_org_ids(user_id) -> set:
             _c2 = _db2.cursor()
             _c2.execute("SELECT org_id FROM org_member WHERE user_id=?", (str(user_id),))
             return {str(_row[0]) for _row in _c2.fetchall()}
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - 组织成员查询失败只降级（不跨租户），但必须留痕
+        # 失败时下面的 org_id/org_name/is_org_repo 会被置空（前端组织徽标/置顶消失），
+        # 隔离判定仍按原始 org_id 生效，所以不构成越权；此前静默吞错，排障无痕。
+        log.warning(f"repos: org member lookup failed for user {user_id}: {exc}")
         return set()
 
 
@@ -630,6 +633,8 @@ def _filter_by_query(repos: list[dict], q: str) -> list[dict]:
     name / full_name / repo_key —— repo_key 形如 `<provider>:<owner>/<repo>`，所以
     provider / owner 前缀也能当关键词（此前只有前端侧边栏能搜 provider，三处口径不一致）。
 
+    消费方：对外 API / CLI（契约驱动派生命令）直接带 `?q=`；两个 UI 为了输入即时响应
+    仍取全量后本地过滤（同一份 helper），因此这里不能窄于 helper 的匹配面。
     """
     needle = (q or "").strip().lower()
     if not needle:
