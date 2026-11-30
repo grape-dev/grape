@@ -157,6 +157,27 @@ groups:
           summary: "Task queue backlog"
           description: "{{ $value }} tasks queued for more than 10 minutes."
 
+      # Issue #4449：云沙箱建箱失败 5 分钟内同 reason+provider ≥2 次（与应用内
+      # seed 规则 sandbox_setup_failed 同阈值/同窗口）。容量类失败会被退避重试吸收，
+      # 持续命中说明平台容量不足或模板/凭据配置错误。指标未开启（METRICS_ADDR 未配）
+      # 时规则不触发。
+      - alert: GrapeSandboxSetupFailed
+        expr: sum by (reason, provider) (increase(grape_sandbox_setup_failed_total[5m])) >= 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cloud sandbox setup failures repeated (reason={{ $labels.reason }}, provider={{ $labels.provider }})"
+          description: "{{ $value }} cloud sandbox setup failures within 5 minutes for reason {{ $labels.reason }} / provider {{ $labels.provider }} — capacity-type failures are retried with backoff; sustained failures indicate CubeMaster capacity shortage or template/credential misconfiguration."
+
+      # Issue #4449：建箱容量退避重试预算耗尽（终态判死）即告警——需扩容配额或排查泄漏沙箱。
+      - alert: GrapeSandboxSetupRetryExhausted
+        expr: increase(grape_sandbox_setup_retry_exhausted_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cloud sandbox setup retry budget exhausted"
+          description: "At least one task exhausted its capacity-retry budget and was failed — raise the CubeMaster quota or investigate leaked sandboxes."
+
       # Issue #3963：同仓 repo-dispatch 租约争用（task enqueue busy）连续发生
       # 语义：入队侧等待预算（≈租约 TTL）耗尽仍未抢到租约 → execution 记
       # error_code=REPO_DISPATCH_BUSY 并 requeue 下一 tick（不判 failed、定时任务不丢）。

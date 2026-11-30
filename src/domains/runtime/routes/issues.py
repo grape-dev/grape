@@ -248,16 +248,30 @@ def _normalize_issue_number(number) -> str:
     return str(int(num)) if num.isdigit() else num
 
 def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
-    """tk_ 会话 token 限定其绑定仓库：请求 repo_keys 含该 repo 才放行（防 agent 跨仓库读事件）。"""
+    """tk_ 会话 token 限定其绑定仓库：请求 repo_keys 含该 repo 才放行（防 agent 跨仓库读事件）。
+
+    读侧口径必须与 git-repo 写侧一致：任务场景配置了关联仓库时，agent 在关联仓建的
+    单要能回来读，所以这里复用 session_repo_scope 的允许集（会话仓 ∪ 场景关联仓），
+    同受 GRAPE_SESSION_REPO_SCOPE 开关控制：off/shadow 下允许集为空、行为完全不变，
+    仅 enforce 放宽。关联仓解析失败 → 空集 → 仍只认会话仓（fail-closed）。
+    """
     if is_worker_session(user):
         _tok_repo = user.get("repo_key") or ""
         if _tok_repo:
             # Issue #3397：大小写不敏感比对（token 签发仓库写法与请求路径可能不同）
             from src.kernel.repo_key import same_repo_key
-            if not any(same_repo_key(_tok_repo, k) for k in repo_keys):
-                raise HTTPException(
-                    status_code=403,
-                    detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
+            if any(same_repo_key(_tok_repo, k) for k in repo_keys):
+                return
+            try:
+                from src.api.session_repo_scope import allowed_repo_keys
+                _allowed = allowed_repo_keys(user)
+            except Exception:
+                _allowed = []
+            if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
+                return
+            raise HTTPException(
+                status_code=403,
+                detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
 
 def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
     """查 PR 订阅事件（issue_id LIKE '#pr_%'），按 PR 号聚合为伪卡片。"""

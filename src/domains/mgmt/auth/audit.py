@@ -148,6 +148,7 @@ EVENT_TYPES = frozenset({
     "rebind",                       # 第三方重新绑定（grape_auth.py）
     "repo_migrate",                 # 仓库账本迁移（kernel/repo_migrate.py）
     "scene_copy",                   # 场景复制（mgmt/routes/scenes.py）
+    "runtime_credential_force_revoke",  # 强制吊销沙箱凭据（Issue #4453 S-C7/C3：confirm=true 带活跃箱吊销，detail 只含凭据 id 与活跃数）
 })
 
 

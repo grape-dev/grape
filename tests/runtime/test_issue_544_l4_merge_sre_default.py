@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Issue #544 L4：merge 订阅兜底推广 + 断链 Issue 提示评论 — 测试。
+"""Issue #544 L4 fallback (removed) + broken-chain issue comment — tests.
 
-验证点：
-T1 pull_request_merged 无任何路由命中（无关联 Issue/stage、无订阅）→ 默认派发 sre
-   （所有启用 A2A 的仓库覆盖 merge 订阅兜底）；
-T2 sre agent 被禁用 → 不默认派发（skipped: agent_disabled）；
-T3 自动重试耗尽（断链收口）→ 向关联 Issue 发可见提示评论；
-T4 伪 issue（#pr_... 无真实 Issue 号）→ 不发评论。
+Since 20261130 the "dispatch sre for any merged PR with no route" fallback is
+gone: an unmatched merge event now lands in event_skipped(issue_done). Repos
+that want deploy-after-merge must configure sre in their PR / repo subscription.
+
+T1 merged PR with no route (no linked Issue/stage, no subscription) -> no sre
+   dispatch, a skipped row is recorded;
+T2 sre agent disabled -> likewise no dispatch;
+T3 retries exhausted (broken chain) -> visible comment on the linked Issue;
+T4 pseudo issue (#pr_...) -> no Issue comment.
 """
 import json
 
@@ -93,12 +96,16 @@ class TestMergeSREDefault:
         _clean()
         mod._reset_registry()
 
-    def test_T1_merged_defaults_to_sre(self, monkeypatch):
-        """无路由命中的 merged PR → 默认派发 sre（Issue #544 L4 兜底推广）。"""
+    def test_T1_merged_no_route_skips(self, monkeypatch):
+        """Merged PR with no route -> no sre dispatch, event_skipped instead (#544 L4 removed)."""
         _seed_repo()
         _run(monkeypatch)
-        rows = _sre_events()
-        assert rows, "merged PR 无路由时应默认派发 sre（所有启用 A2A 的仓库）"
+        assert not _sre_events(), "L4 fallback removed: no sre dispatch for an unmatched merge"
+        with db_lock:
+            skipped = db.cursor().execute(
+                "SELECT reason FROM event_skipped WHERE repo_key=? "
+                "AND event_type='pull_request_merged'", (_REPO,)).fetchall()
+        assert skipped, "an unmatched merge event must leave an event_skipped row"
 
     def test_T2_sre_disabled_skips(self, monkeypatch):
         """sre 被禁用 → 不默认派发，留 skipped 记录。"""

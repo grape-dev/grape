@@ -2122,6 +2122,15 @@ def _usage_retry_engine(engine_name: str | None) -> bool:
     return usage_retry_engine(engine_name)
 
 
+def _usage_mode_of(engine_name: str | None) -> str:
+    """引擎的账本分派模式（descriptor 单源）。PR !2367：三级全空告警判据用。"""
+    try:
+        from src.domains.runtime.engine.descriptor import get_registry
+        return get_registry().usage_mode(engine_name)
+    except Exception:
+        return ""
+
+
 def backend_for_engine(engine_name: str | None = "") -> str:
     """[沙箱迁移] 引擎实例名 → backend 名（注册驱动版，24266092b 引擎注册体系统一，i7 移植）。
 
@@ -2484,6 +2493,72 @@ def _current_username() -> "str | None":
     if hasattr(os, "getuid"):
         return str(os.getuid())
     return None
+
+
+# ===== Issue #4448：worker 侧终止点 cause 登记 =====
+# 任务被 SIGTERM(-15) 终止时任务/事件终态无失败原因（日志 INFO Task completed、
+# errors 为空、事件摘要回填 failed (exit_code=-15)）。在 worker 侧真正杀任务引擎
+# 进程的三个终止点登记 cause，done(exit<0) 上报时取出并统一文案
+# ``SIGTERM(cause=<cause>) exit_code=<n>`` 前置进上报文本（服务端 parse_agent_output_json
+# 为 regex 搜索式解析，前置不破坏结构化收尾识别）；无登记的负数退出码兜底归
+# sandbox_evict（沙箱/宿主驱逐是 worker 唯一无法在终止前观测的场景）。
+_task_term_causes: dict = {}
+
+
+def record_task_term_cause(tid: str, cause: str, detail: str = ""):
+    """终止点登记任务被终止原因（user_cancel / task_timeout / sandbox_evict /
+    engine_crash / daemon_shutdown 五类；非法标签丢弃，防止脏数据污染上报文本）。"""
+    from src.domains.runtime.agents.failure_info import TERM_CAUSES
+    if not tid or cause not in TERM_CAUSES:
+        return
+    _task_term_causes[tid] = {"cause": cause, "detail": str(detail or "")[:200]}
+
+
+def take_task_term_cause(tid: str) -> dict | None:
+    """取出并清除登记（done 上报一次消费；防陈旧登记跨任务泄漏）。"""
+    return _task_term_causes.pop(tid, None) if tid else None
+
+
+def task_term_cause_report_prefix(tid: str, exit_code, text: str = "",
+                                  errors=None) -> str:
+    """done(exit<0) 上报文本的 cause 前缀构造（取出即消费登记）。
+
+    - 取登记 cause；无登记的负数退出码兜底 sandbox_evict；
+    - 文本已携带 cause 标签 → 返回空串（不重复前缀）；
+    - 非负退出码一律返回空串（信号归因只对负数退出码有意义）；
+    - 无 text 时把 errors 头两条附进前缀（引擎侧归因一并上报，QA 验收：errors 可读）。
+    """
+    from src.domains.runtime.agents.failure_info import build_term_cause_text
+    try:
+        _exit = int(exit_code)
+    except (TypeError, ValueError):
+        return ""
+    if _exit >= 0:
+        take_task_term_cause(tid)  # 非负退出（重试后成功等）→ 消费清理登记防泄漏
+        return ""
+    _joined = " | ".join(
+        str(t or "").strip() for t in [text] + [str(e or "") for e in (errors or [])][:2]
+        if str(t or "").strip())
+    if "cause=" in _joined:
+        return ""
+    rec = take_task_term_cause(tid) or {}
+    cause = rec.get("cause") or "sandbox_evict"
+    prefix = build_term_cause_text(cause, _exit)
+    if rec.get("detail"):
+        prefix += f" ({rec['detail']})"
+    _err_bits = [str(e or "").strip() for e in (errors or [])[:2] if str(e or "").strip()]
+    if not str(text or "").strip() and _err_bits:
+        prefix += " | " + "; ".join(_err_bits)
+    return prefix
+
+
+def apply_term_cause_to_report(tid: str, exit_code, text: str, errors=None) -> str:
+    """done(exit<0) 上报文本构造：无 cause 前缀需求时原样返回（含 exit>=0 / 已带标签）。"""
+    prefix = task_term_cause_report_prefix(tid, exit_code, text, errors)
+    if not prefix:
+        return text or ""
+    _body = str(text or "").strip()
+    return f"{prefix} | {_body}" if _body else prefix
 
 
 def _kill_stale_engine(task: dict, backend: str = "opencode"):
@@ -3754,6 +3829,9 @@ def _abort_task_terminal(task, engine_name, env, res, started: bool, reason: str
     flush 的 terminal 处理块逐行重复，提取为单一实现）。"""
     tid = task.get("id", "")
     log.warning(f"task {tid} report_messages returned None (task terminated?), aborting: {reason}")
+    # Issue #4448：服务端已标终态（410 Gone，用户取消/判死）→ 登记 user_cancel，
+    # 引擎被 SIGTERM 后若仍产出 done(exit<0) 迟到上报，文本带可区分 cause
+    record_task_term_cause(tid, "user_cancel", f"server terminal (410), {reason}")
     _kill_stale_engine(task, _backend_for_engine(engine_name))
     res.dispose()
     _cleanup_task_workdir(task, env)
@@ -3986,6 +4064,14 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             env.update(_fresh_env)
     except Exception:
         pass
+    # Issue #4479：任务 env 快照不得携带 PYTHONHOME/PYTHONPATH——子进程里的 grape 会按
+    # 外部 PYTHONHOME 加载异版本标准库，启动即 SRE module mismatch（早于 CLI 用户代码）。
+    # 进程级净化见 _start_cli_env_check；此处防 env_extra 显式下发污染变量。
+    try:
+        from src.domains.runtime.engine.cli_env_guard import sanitize_task_env as _sanitize_task_env
+        _sanitize_task_env(env)
+    except Exception as e:
+        log.warning(f"task {tid} python env sanitize skipped: {e}")
     # Issue #378: 按 agent_type 注入差异化静默超时 env（coding/qa=1200s，其余默认 300s）。
     # setdefault 语义：上层 env_extra / fresh_env 已显式设置（手动调参）时不覆盖。
     # 注入到局部 env dict（并发安全，不写 os.environ 避免 async 交错竞态，见 L1774 注释），
@@ -4502,7 +4588,9 @@ def _usage_payload(u: dict, engine: str = "") -> dict:
         "reasoning": _n(u.get("reasoning")),
         "turn": _n(u.get("turn")),
         "cost_usd": u.get("cost_usd"),
-        "cost_status": str(u.get("cost_status") or ""),
+        # PR !2367：取数层级留痕（tier:ledger=state.db 账本 / tier:fed=PromptResponse
+        # 直报），复用 cost_status 列不加 schema。已有 cost_status 时以记录自带为准。
+        "cost_status": str(u.get("cost_status") or (f"tier:{u.get('_tier')}" if u.get("_tier") else "")),
         "source": src,
     }
 
@@ -4521,6 +4609,12 @@ async def _report_llm_usage(client, tid: str, collector, done) -> None:
             await asyncio.sleep(1.5)
             usages = collector.finish(session_id=sid or "")
         if not usages:
+            # PR !2367 E2E：hermes_cumulative 三级（账本/直报/camel）全空。
+            # done 事件为空 = 引擎根本没跑（如 session/new 失败）→ 正常缺失；
+            # done 有内容 = 任务实际执行过 → 链路坏了，静默 0 不可接受，必须可见。
+            if _usage_mode_of(collector.engine) == "hermes_cumulative" and done:
+                log.warning(f"llm usage empty after 3 tiers (ledger/fed/camel) "
+                            f"task={tid} engine={collector.engine} — usage chain broken?")
             return
         sent = 0
         for u in usages:
@@ -5096,6 +5190,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     f"child processes and failing" +
                                     (", will retry" if _will_retry else ""))
                                 _kill_stale_engine(t, _backend_for_engine(e))
+                                # Issue #4448：超时终止点登记 cause（done 上报带因；
+                                # 超时走 fail(-1) 路径时由下方上报点显式清理登记）
+                                record_task_term_cause(
+                                    _tid, "task_timeout",
+                                    f"watchdog kill after {task_timeout}s (attempt {_attempt})")
                                 _result = _TIMED_OUT  # timeout → 重试或最终走 fail 路径
                             finally:
                                 # MR-2：task.execute span 收口（本轮执行结束，含超时路径）
@@ -5158,7 +5257,18 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 if _test_execute is None:
                     try:
                         if isinstance(_result, dict) and _result.get("_error"):
-                            await _do_report("failed", _result["_error"], -1)
+                            # Issue #4449：worker 已把任务回队（容量预检超限排队 /
+                            # 建箱容量类失败待退避重试）。此时再上报 failed 会把
+                            # 回队后的任务判死（或将另一个执行代次的终态写坏），必须跳过。
+                            # Issue #4448：fail 路径文本已自带归因（"task terminated by server"），
+                            # 登记在此消费清理，防陈旧登记泄漏到同 id 后续任务；跳过上报
+                            # （已回队）同样消费清理，避免登记跟着下一轮执行代次泄漏。
+                            take_task_term_cause(_tid)
+                            if _result.get("_skip_terminal"):
+                                log.info(f"task {_tid}: skip terminal report, task requeued "
+                                         f"(reason={_result.get('_error', '')[:120]})")
+                            else:
+                                await _do_report("failed", _result["_error"], -1)
                         elif _result is _TIMED_OUT:
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
@@ -5166,6 +5276,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _to_msg = f"task timed out after {task_timeout}s"
                             if _timeout_attempts > 1:
                                 _to_msg += f" (attempts: {_timeout_attempts}, retries: {_retry_max})"
+                            # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端
+                            # classify_phase → timeout），登记消费清理防泄漏
+                            take_task_term_cause(_tid)
                             await _do_report("failed", _to_msg, -1)
                         elif _result is None:
                             # 执行函数正常返回 None：引擎没有产出任何结果（未启动、提前
@@ -5199,8 +5312,16 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     _msg += f" | stderr: {_stderr_hint}"
                                 elif not _errs:
                                     _msg += " (engine reported no error details; check worker logs)"
+                                # Issue #4448：负数退出码（信号终止）→ fail 文本带可区分
+                                # cause 前缀（登记值优先，无登记兜底 sandbox_evict）
+                                _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
                                 await _do_report("failed", _msg, _exit)
                             else:
+                                # Issue #4448：exit!=0 有文本（引擎被 SIGTERM 后产出 done）
+                                # → 文本前置 cause 标签；服务端 parse_agent_output_json 为
+                                # regex 搜索式解析，前置不破坏结构化收尾识别（有完整收尾
+                                # 时 override completed，cause 前缀不影响结论展示）
+                                _text = apply_term_cause_to_report(_tid, _exit, _text, _errs)
                                 await _do_report("completed", _text, _exit,
                                                  session_id=_result.get("oc_session_id", ""),
                                                  work_dir=t.get("cwd") or ".", engine=e)
@@ -5518,6 +5639,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 if _task:
                     _backend = _backend_for_engine(_task.get("_engine_name") or "")
                     try:
+                        # Issue #4448：watchdog 杀引擎前登记 cause——cancelled → user_cancel；
+                        # 其余服务端终态（timeout_failed 判死为主）→ task_timeout，detail 带
+                        # server 状态便于甄别
+                        record_task_term_cause(
+                            _tid,
+                            "user_cancel" if _state == "cancelled" else "task_timeout",
+                            f"sid watchdog, server status={_state}")
                         _kill_stale_engine(_task, _backend)
                         log.warning(f"sid watchdog: killed engine for ghost tid={_tid} sid={_sid} (server status={_state}, backend={_backend})")
                     except Exception as _ke:
@@ -5809,6 +5937,38 @@ def _start_cli_version_check(log_sink=None):
     return t
 
 
+def _start_cli_env_check(log_sink=None):
+    """Issue #4479（反馈 15527）：grape CLI 解释器环境自检 + 进程级净化，返回探活线程。
+
+    - **净化同步执行**：`PYTHONHOME`/`PYTHONPATH` 指向异版本标准库时，venv 解释器初始化
+      即 `AssertionError: SRE module mismatch`（早于 grape 用户代码）。必须赶在首批任务
+      子进程 fork 之前从 `os.environ` 剥离，放到后台线程会与任务派发竞态。
+    - **探活后台执行**：`grape --version` 要起子进程（最坏秒级），走 daemon 线程不占启动关键路径。
+    - warn-only：探活失败/未装 CLI 不误报，不阻断 worker 启动（与 cli_version_guard 同口径）。
+    """
+    say = log_sink or (lambda m: log.warning(m))
+    try:
+        from src.domains.runtime.engine.cli_env_guard import strip_process_env
+        strip_process_env(log=say)
+    except Exception as e:  # 净化失败不得影响 worker 启动
+        log.warning(f"grape CLI python env sanitize failed (non-blocking): {e}")
+
+    def _run():
+        try:
+            from src.domains.runtime.engine.cli_env_guard import check as _cli_env_check
+            out = _cli_env_check(log=say)
+            if out.get("status") == "ok":
+                log.info("grape CLI python env check ok")
+            elif out.get("status") == "unknown":
+                log.info(f"grape CLI python env check skipped: {out.get('detail')}")
+        except Exception as e:
+            log.warning(f"grape CLI python env check failed (non-blocking): {e}")
+
+    t = _threading.Thread(target=_run, name="grape-cli-env-check", daemon=True)
+    t.start()
+    return t
+
+
 def main():
     # Windows: 确保 stderr/stdout 使用 UTF-8 编码（避免 GBK 中文乱码）
     if sys.platform == "win32":
@@ -5862,6 +6022,10 @@ def main():
         warn_static_ov_conf_once()
     except Exception:
         pass
+    # Issue #4479（反馈 15527）：grape CLI 解释器环境自检——PYTHONHOME/PYTHONPATH 指向
+    # 异版本标准库时 grape 启动即 SRE module mismatch；进程级净化在此同步完成（先于任务子进程
+    # fork），探活走后台线程。warn-only，不阻断启动。
+    _start_cli_env_check(log_sink=lambda m: log.warning(m))
     # Issue #2695（#2695 移植）：worker 侧 grape CLI 版本核对（grape-cli #1634 的 issue_id 本地拦截是否在位）。
     # 走后台 daemon 线程：探活要起子进程（最坏秒级），不得占用 main 的启动关键路径。
     # warn-only：探活失败/版本未知不误报，功能门未发布时不告警（见 cli_version_guard）。

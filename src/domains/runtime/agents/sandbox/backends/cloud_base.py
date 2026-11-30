@@ -267,8 +267,8 @@ class CloudSandboxBase:
         """平台 SDK kill——销毁沙箱。"""
         raise NotImplementedError
 
-    def _do_refresh(self) -> None:
-        """平台 SDK refresh——续期。"""
+    def _do_refresh(self, duration: int | None = None) -> None:
+        """平台 SDK refresh——续期。``duration`` 为本次续期时长（秒）。"""
         raise NotImplementedError
 
     def _do_is_running(self) -> bool:
@@ -411,13 +411,26 @@ class CloudSandboxBase:
 
     def refresh(self, duration: int = 300) -> None:
         """续期。成功=沙箱存活且续期。抛异常=沙箱已死。"""
-        self._do_refresh()
+        # [Issue #4453 QA-R1] duration 必须真正下传到平台 set_timeout——
+        # 之前在这里被丢弃，首轮续租把建箱的 TTL+60 顶回固定 3600s。
+        self._do_refresh(duration)
 
     def kill(self) -> bool:
         result = self._do_kill()
         if result:
             self._killed = True  # BUG-C 修复：标记已 kill，exit 不再报告 running
             self._report_state(state="killed")
+            # [Issue #4453 QA-O3] kill 成功即结案账本行（探针批/任务收尾），
+            # 避免收割线程 60s 后再 connect+get_info 白查一次 404。
+            _sid = self._sandbox_id or ""
+            if _sid:
+                try:
+                    from ..ledger import get_ledger
+                    _lg = get_ledger()
+                    if _lg is not None:
+                        _lg.set_state(_sid, "killed")
+                except Exception as _le:  # noqa: BLE001 - 记账失败不影响 kill 结果
+                    log.debug(f"[{self.provider_name}] ledger kill write failed: {_le}")
         else:
             # P2-6 修复：kill 失败时显式报告 state=running，确保 idle reaper 能扫到
             self._report_state(state="running")

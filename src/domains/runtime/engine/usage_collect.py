@@ -43,8 +43,22 @@ def _cwd_hash(cwd: str) -> str:
     return hashlib.md5((cwd or ".").encode()).hexdigest()[:12]
 
 
-def _hermes_iso_home(cwd: str) -> str:
-    root = os.path.join(os.path.expanduser("~"), ".cache", "hermes-acp-homes")
+def _home_dir(home: str = "") -> str:
+    """home 解析 —— 云沙箱场景用沙箱内的 home（`CloudSandbox.get_home()`）。
+
+    账本路径都挂在 home 下：worker 主机上的 `~` 与沙箱内的 home 不是同一个目录，
+    云路径必须显式传入沙箱 home，否则恒读到「文件不存在」而静默记 0。
+    """
+    return (home or "").strip() or os.path.expanduser("~")
+
+
+def _fmt_home(fn, cwd: str, home: str) -> str:
+    """调用 home 相关路径函数：无沙箱 home 时保持原单参调用（存量单测 monkeypatch 口径）。"""
+    return fn(cwd, home=home) if (home or "").strip() else fn(cwd)
+
+
+def _hermes_iso_home(cwd: str, home: str = "") -> str:
+    root = os.path.join(_home_dir(home), ".cache", "hermes-acp-homes")
     return os.path.join(root, _cwd_hash(cwd))
 
 
@@ -67,7 +81,7 @@ def _hermes_shared_state_db_path() -> str:
     return os.path.join(shared_home, "state.db")
 
 
-def _hermes_state_db_paths(cwd: str, include_shared: bool = False) -> List[str]:
+def _hermes_state_db_paths(cwd: str, include_shared: bool = False, home: str = "") -> List[str]:
     """hermes 账本候选路径（overlay 优先，回退过的 cwd 追加共享 HERMES_HOME）。
 
     Issue #3904：overlay 被可用性自检判不可用时整个目录会被 `_remove_overlay_tree`
@@ -79,15 +93,17 @@ def _hermes_state_db_paths(cwd: str, include_shared: bool = False) -> List[str]:
     `stream_execute` 在 `start()` **之后**才写入，只按标记选路径会让基线漏掉
     共享账本 → finish 读全量、基线为空，把共享库里别的历史累计当成本次用量。
     """
-    paths = [os.path.join(_hermes_iso_home(cwd), "state.db")]
+    paths = [os.path.join(_fmt_home(_hermes_iso_home, cwd, home), "state.db")]
     shared = _hermes_shared_state_db_path()
-    if (include_shared or _hermes_shared_home_fallback(cwd)) and shared not in paths:
+    # 云沙箱（home 已给）：只认沙箱内路径 —— 主机共享 HERMES_HOME 是别的运行的账本
+    if not (home or "").strip() and (include_shared or _hermes_shared_home_fallback(cwd)) \
+            and shared not in paths:
         paths.append(shared)
     return paths
 
 
-def _hwcloud_iso_home(cwd: str) -> str:
-    root = os.path.join(os.path.expanduser("~"), ".cache", "hwcloud-acp-homes")
+def _hwcloud_iso_home(cwd: str, home: str = "") -> str:
+    root = os.path.join(_home_dir(home), ".cache", "hwcloud-acp-homes")
     return os.path.join(root, _cwd_hash(cwd))
 
 
@@ -158,8 +174,23 @@ def _aishell_records_so_far(cwd: str, session_id: str) -> int:
         return 0
 
 
+def _aishell_session_path(cwd: str, session_id: str, home: str = "",
+                          sessions_root: str = "") -> str:
+    """aishell(dsh) 会话账本路径（`~/.aishell/sessions/<cwd-key>/<sid>/session.v4.jsonl.zstd`）。
+
+    云沙箱场景 home 传沙箱内 home（`CloudSandbox.get_home()`）；解析侧也可直接给
+    `sessions_root`（导出到主机临时目录后的镜像根）。
+    """
+    if not cwd or not session_id:
+        return ""
+    root = sessions_root or os.path.join(_home_dir(home), ".aishell", "sessions")
+    return os.path.join(root, _aishell_sessions_dir_key(cwd), session_id,
+                        "session.v4.jsonl.zstd")
+
+
 def parse_aishell_session_usage(cwd: str, session_id: str,
-                                   sessions_root: str = "") -> List[Dict[str, Any]]:
+                                sessions_root: str = "",
+                                session_file: str = "") -> List[Dict[str, Any]]:
     """二期解析轨：解析 aishell(dsh) 会话账本 session.v4.jsonl.zstd 的 token 记录。
 
     落盘路径（实测）：~/.aishell/sessions/--<cwd 每个路径分隔符转 '-' -->--/<sessionId>/
@@ -184,7 +215,7 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
     #     （引擎侧 ':\' 折叠为单个 '-'——旧两候选分别残留 ':' 或 '\' 均不命中，
     #      Windows worker 账本恒空且静默，R1 已由 QA 字符串复现实证）
     dir_key = _aishell_sessions_dir_key(cwd)
-    path = _os.path.join(home, dir_key, session_id, "session.v4.jsonl.zstd")
+    path = session_file or _os.path.join(home, dir_key, session_id, "session.v4.jsonl.zstd")
     if not _os.path.isfile(path):
         return []  # 任务未产生会话文件（未跑模型步）——正常空
     data = None
@@ -259,26 +290,74 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
     return out
 
 
+_TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write", "reasoning")
+
+#: 云沙箱但沙箱 home 尚未解析出来时的占位 home —— **绝不回落到主机 `~`**：
+#: 主机上的引擎账本（`~/.hermes/state.db` 等）属于别的运行，读进来会冒充本次用量。
+_CLOUD_HOME_UNKNOWN = "/__unknown_sandbox_home__"
+
+
+def _has_usage(rec: Dict[str, Any]) -> bool:
+    """记录是否有真实用量（全 0 不入账，与台账 0 值纪律一致）。"""
+    for key in _TOKEN_FIELDS:
+        raw = rec.get(key)
+        if raw is None or raw == "":
+            continue
+        try:
+            if int(raw):
+                return True
+        except (TypeError, ValueError):
+            return True     # 形态异常交给下游归一，不在这里吞掉真实记录
+    return bool(rec.get("cost_usd"))
+
+
 class UsageCollector:
     """任务级用量采集器:start() 记基线 → 执行 → finish() 取本次增量。
 
     codex 无落盘账本,由事件流喂入(`feed`);其余三个引擎读本地账本。
+
+    ``sandbox_home``（issue #4461）：云沙箱任务传沙箱内 home —— 账本（hermes
+    state.db / hwcloud 日志 / aishell 会话文件）都在沙箱里，主机 home 不是同一个
+    目录。调用方在杀箱前用 `read_file_bytes` 导出账本，经 `accept_exported()`
+    落成本机镜像后再由 `finish()` 解析。
     """
 
+    #: 导出到本机镜像的账本名（`ledger_export_specs()` → `accept_exported()` 对齐）
+    EXPORT_HWCLOUD_LOG = "hwcloud.log"
+    EXPORT_AISHELL_SESSION = "aishell-session.v4.jsonl.zstd"
+
     def __init__(self, engine: str, cwd: str = "", session_id: str = "",
-                 opencode_db: str = ""):
+                 opencode_db: str = "", sandbox_home: str = "", cloud: bool = False):
         self.engine = (engine or "").strip().lower()
         self.cwd = cwd or ""
         self.session_id = session_id or ""
         self.opencode_db = opencode_db or _opencode_db_path()
+        self.sandbox_home = (sandbox_home or "").strip()
+        self.cloud = bool(cloud)
 
         self._started = False
         self._baseline: Dict[str, Any] = {}
-        self._fed: List[Dict[str, Any]] = []          # codex 事件流累积
+        self._fed: List[Dict[str, Any]] = []          # 引擎直报累积（含 codex/atomcode/hermes）
         self._turn = 0
         self._tmpdir: Optional[str] = None
+        self._exported: Dict[str, str] = {}           # 账本名 → 本机镜像路径
 
     # -------------------------------------------------- 生命周期
+
+    def _home(self) -> str:
+        """账本根目录：云沙箱用沙箱内 home，否则本机 `~`。
+
+        云沙箱但 home 未解析出来时用占位路径（不回落主机 `~`，防止把主机别的运行的
+        账本当成本次用量）；导出清单因此会指向不存在的文件 → 记 info（账本缺失），
+        由事件直报兜底。
+        """
+        if self.sandbox_home:
+            return self.sandbox_home
+        return _CLOUD_HOME_UNKNOWN if self.cloud else os.path.expanduser("~")
+
+    def _ledger_home_kw(self) -> str:
+        """账本路径函数的 home 实参：本机为空串（保持存量单参调用口径），沙箱上下文恒给具体 home。"""
+        return self._home() if (self.cloud or self.sandbox_home) else ""
 
     def _usage_mode(self) -> str:
         """[B5] 账本分派模式来自 descriptor（alias 归一：aishell→hwcloud）。"""
@@ -311,60 +390,171 @@ class UsageCollector:
             log.warning(f"usage_collect: baseline failed engine={self.engine}: {e}")
             self._baseline = {}
 
-    def feed(self, evt_type: str, data: Any) -> None:
-        """流式引擎(codex / atomcode)在事件循环里喂事件。
+    def feed(self, evt_type: str, data: Any) -> Optional[Dict[str, Any]]:
+        """流式引擎(codex / atomcode / hermes ACP)在事件循环里喂事件。
 
         两种入口（issue #727 起统一入 `_fed`）：
         - codex：`step_finish` 事件携带 `usage` 拆分 dict；
-        - atomcode：独立 `("usage", {...})` 事件——每轮用量直报，
+        - atomcode / hermes：独立 `("usage", {...})` 事件——每轮用量直报，
           与 hermes 的 PromptResponse 直报同口径。
+
+        **语义隔离**（issue #4461）：只有含 token 字段的 dict 才记账。aishell 的
+        `usage_update` 是 `{used,size}` 上下文占用（事件是 "context usage ..."
+        字符串），不是计费 token —— 非 dict 一律丢弃，不产生台账行。
+
+        Returns: 本次入账的记录（含单调 `turn`），未入账时 None（供调用方即时上报）。
         """
         if evt_type == "usage":
             if not isinstance(data, dict):
-                return
+                return None
             usage = data
         elif evt_type == "step_finish" and isinstance(data, dict):
             usage = data.get("usage")
             if not isinstance(usage, dict):
-                return
+                return None
         else:
-            return
+            return None
         self._turn += 1
         rec = dict(usage)
         rec["turn"] = self._turn
         self._fed.append(rec)
+        return rec
+
+    def _fed_records(self) -> List[Dict[str, Any]]:
+        """直报记录副本（按 turn 去重，同一 turn 最后一次为准；全 0 记录不入账）。"""
+        by_turn: Dict[Any, Dict[str, Any]] = {}
+        for rec in self._fed:
+            if not _has_usage(rec):
+                continue
+            by_turn[rec.get("turn")] = dict(rec)
+        return [by_turn[k] for k in sorted(by_turn, key=lambda t: (t is None, t or 0))]
+
+    @staticmethod
+    def _tier_mark(recs: List[Dict[str, Any]], tier: str) -> List[Dict[str, Any]]:
+        out = []
+        for r in recs:
+            if isinstance(r, dict) and not r.get("_tier"):
+                r = dict(r)
+                r["_tier"] = tier
+            out.append(r)
+        return out
+
+    def _prefer_fed(self, ledger_recs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """直报优先（#727）/ 账本兜底（#4461）。
+
+        同一笔开销两条观察路径（PromptResponse 直报 / 引擎账本）只能取一条，
+        有直报就用直报，否则用账本 —— 混用会双计。
+        """
+        fed = self._fed_records()
+        if fed:
+            return self._tier_mark(fed, "fed")
+        return self._tier_mark(ledger_recs, "ledger")
+
+    def _prefer_ledger(self, ledger_recs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """账本优先 / 直报兜底（PR !2367 E2E 裁定 2026-11-27，仅 hermes_cumulative 用）。
+
+        反转 _prefer_fed 的取数方向。理由：
+        - 本机 state.db 同机可达，de facto 一直是账本口径（直报链路自 hermes v0.19
+          camelCase 键名失配起从未成功过，长期被账本短路掩盖）——反转是把既成事实固化
+          成 spec，本机口径零漂移（含辅助调用分行）；
+        - 云沙箱 state.db 设计上不导出（WAL 快照不一致），直报是唯一通道；
+          PromptResponse 直报不含辅助调用（title_generation 等），账本可读时账本更全。
+        互斥语义与 _prefer_fed 相同：两条观察路径只取一条，防双计。
+        """
+        if ledger_recs:
+            return self._tier_mark(ledger_recs, "ledger")
+        return self._tier_mark(self._fed_records(), "fed")
 
     def finish(self, session_id: str = "") -> List[Dict[str, Any]]:
         """任务结束后调用:返回本次任务的用量记录列表(可能为空)。
 
         session_id:引擎在本次运行中实际使用的会话号(opencode 新会话只有跑完才知道,
         由调用方从 done 事件取 oc_session_id 传入),覆盖构造时的值。
+
+        取值口径（issue #4461）：
+        1. 事件流直报（`_fed`）优先 —— #727 口径，直报与账本是同一笔开销的两路观察；
+        2. 账本可读（本机 / 或云沙箱已 `accept_exported()` 导出）时用账本；
+        3. 账本读不到（云沙箱未导出/文件缺失）且无直报 → 返回空，绝不假装 0 记账。
         """
         if session_id:
             self.session_id = session_id
         try:
             mode = self._usage_mode()
             if mode == "event_stream":
-                return self._fed
+                return self._fed_records()
             if mode == "opencode_watermark":
-                return self._opencode_usage()
+                return self._prefer_fed(self._opencode_usage())
             if mode == "hermes_cumulative":
-                return self._hermes_usage()
+                # PR !2367 E2E 裁定：账本优先、直报兜底（_prefer_ledger），三级取数
+                # ①state.db diff → ②snake 直报 → ③camel 直报（别名经 _TOKEN_FIELDS 补齐）
+                return self._prefer_ledger(self._hermes_usage())
             if mode == "hwcloud_offset":
-                return self._hwcloud_usage()
+                return self._prefer_fed(self._hwcloud_usage())
             if mode == "aishell_dsh_watermark":
-                # 二期解析轨：session.v4.jsonl.zstd 全量解析（zstd 三级依赖 + fail-open），
-                # resume 场景按 start() 水位截取增量（M1）
-                recs = parse_aishell_session_usage(self.cwd, self.session_id)
+                # 二期解析轨：session.v4.jsonl.zstd 解析（zstd 三级依赖 + fail-open）。
+                # 云沙箱：账本已导出到本机镜像 → 直接按镜像文件解析；resume 场景按
+                # start() 水位截取增量（M1）
+                recs = parse_aishell_session_usage(
+                    self.cwd, self.session_id,
+                    session_file=self._exported.get(self.EXPORT_AISHELL_SESSION, ""))
                 _skip = int((self._baseline or {}).get("aishell_dsh_records") or 0)
-                return recs[_skip:] if _skip > 0 else recs
+                if _skip > 0:
+                    recs = recs[_skip:]
+                return self._prefer_fed(recs)
             # none: 无账本——不误入 hwcloud/aishell 别名分支（防归因混账）。
             return []
         except Exception as e:
             log.warning(f"usage_collect: finish failed engine={self.engine}: {e}")
-            return []
+            return self._fed_records()
         finally:
             self._cleanup()
+
+    # -------------------------------------------------- 云沙箱账本导出
+
+    def ledger_export_specs(self) -> List[Dict[str, str]]:
+        """需要杀箱前导出的账本清单（issue #4461）。
+
+        账本型引擎（aishell-dsh / hwcloud 日志）在云沙箱里只存在于沙箱文件系统，
+        `_sandbox.kill()` 之后不可达 —— 调用方先用 `read_file_bytes` 取回字节，
+        再 `accept_exported()` 落到本机镜像，`finish()` 才会解析到真实用量。
+        ACP 直报引擎（hermes）由 PromptResponse 事件直报覆盖，不导出 state.db
+        （多文件 WAL 形态导出易残缺）；opencode 的库生产实测 750MB+，逐任务整库
+        导出不可接受 —— 该引擎云路径的用量缺口（无事件、无导出）单列 follow-up，
+        不静默记 0。
+        """
+        specs: List[Dict[str, str]] = []
+        try:
+            mode = self._usage_mode()
+            if mode == "hwcloud_offset":
+                specs.append({
+                    "mode": mode,
+                    "remote_path": self._hwcloud_log_remote(),
+                    "local_name": self.EXPORT_HWCLOUD_LOG,
+                })
+            elif mode == "aishell_dsh_watermark" and self.session_id:
+                specs.append({
+                    "mode": mode,
+                    "remote_path": _aishell_session_path(self.cwd, self.session_id, self._home()),
+                    "local_name": self.EXPORT_AISHELL_SESSION,
+                })
+        except Exception as e:      # 采集不拖垮任务主链路
+            log.warning(f"usage_collect: ledger export specs failed engine={self.engine}: {e}")
+        return specs
+
+    def accept_exported(self, local_name: str, blob: bytes) -> bool:
+        """接收沙箱账本字节 → 写本机镜像（供 `finish()` 解析）。失败返回 False。"""
+        if not local_name or not blob:
+            return False
+        try:
+            path = os.path.join(self._workdir(), "exported", local_name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(bytes(blob))
+            self._exported[local_name] = path
+            return True
+        except Exception as e:
+            log.warning(f"usage_collect: accept exported ledger failed ({local_name}): {e}")
+            return False
 
     def _cleanup(self) -> None:
         """销毁临时目录并复位指针（issue #4151）。
@@ -457,7 +647,7 @@ class UsageCollector:
     def _hermes_db_path(self) -> str:
         """本次采集实际要读的账本路径（overlay 优先，回退命中才用共享）。"""
         # Issue #3904：overlay 优先；回退共享 home 时账本在共享 HERMES_HOME/state.db
-        candidates = _hermes_state_db_paths(self.cwd)
+        candidates = _hermes_state_db_paths(self.cwd, home=self._ledger_home_kw())
         db_path = next((p for p in candidates if os.path.exists(p)), "")
         if not db_path:
             # 两个位置都没有账本：任务未跑模型步或账本已随 overlay 清理 —— DEBUG 即可
@@ -505,7 +695,7 @@ class UsageCollector:
         对应的那份基线算差值。
         """
         snapshot: Dict[str, Dict[str, Dict[str, int]]] = {}
-        for path in _hermes_state_db_paths(self.cwd, include_shared=True):
+        for path in _hermes_state_db_paths(self.cwd, include_shared=True, home=self._ledger_home_kw()):
             if os.path.exists(path):
                 snapshot[path] = self._hermes_rows_at(path)
         return snapshot
@@ -541,8 +731,17 @@ class UsageCollector:
 
     # -------------------------------------------------- hwcloud / aishell
 
+    def _hwcloud_log_remote(self) -> str:
+        """账本导出用的远端日志路径（按沙箱 home 推导，与解析侧同一隔离算法）。"""
+        return os.path.join(_fmt_home(_hwcloud_iso_home, self.cwd, self._ledger_home_kw()),
+                            "logs", "hwcloud.log")
+
     def _hwcloud_log(self) -> str:
-        return os.path.join(_hwcloud_iso_home(self.cwd), "logs", "hwcloud.log")
+        """解析用的日志路径：已导出镜像优先（云沙箱），否则本机隔离目录。"""
+        exported = self._exported.get(self.EXPORT_HWCLOUD_LOG)
+        if exported:
+            return exported
+        return self._hwcloud_log_remote()
 
     def _hwcloud_offset(self) -> int:
         """基线 = 日志当前字节数(日志是 append-only,只看本次新增)。"""

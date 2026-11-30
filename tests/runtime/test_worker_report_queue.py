@@ -100,7 +100,7 @@ class TestRuntimeClientAck:
         c = RuntimeClient.__new__(RuntimeClient)  # 绕过构造/网络
         calls = []
 
-        async def _fake_request(method, path, body=None, retries=4):
+        async def _fake_request(method, path, body=None, retries=4, error_sink=None, session=None):
             calls.append((method, path, body))
             return resp
 

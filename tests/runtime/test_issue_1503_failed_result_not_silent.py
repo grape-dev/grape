@@ -206,7 +206,9 @@ def svc_db(monkeypatch):
         id INTEGER PRIMARY KEY, name TEXT, status TEXT DEFAULT 'offline',
         healthy INTEGER DEFAULT 0, installed INTEGER DEFAULT 0, credential_id INTEGER DEFAULT 0,
         last_seen_at TEXT, scope TEXT DEFAULT '', busy_slots INTEGER DEFAULT 0,
-        max_concurrent INTEGER DEFAULT 4, probe_status TEXT DEFAULT ''
+        max_concurrent INTEGER DEFAULT 4, probe_status TEXT DEFAULT '',
+        provider TEXT DEFAULT '', runtime_type TEXT DEFAULT '',
+        runtime_info TEXT DEFAULT ''
     );
     CREATE TABLE task_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, created_at TEXT, content TEXT

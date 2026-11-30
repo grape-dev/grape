@@ -2020,7 +2020,21 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         # 放在终态保护之后：被 skip 的覆盖写入不产生兜底。
                         if _is_terminal and not (result or "").strip():
                             _ec = exit_code if exit_code is not None else "?"
-                            result = f"{status} (exit_code={_ec})"
+                            # Issue #4448：负数 exit_code（信号终止）的兜底摘要保持
+                            # #1503 骨架为前缀，追加 kill 来源 / cause（无登记 → 沙箱驱逐
+                            # 兜底口径）与执行 agent 语境；非负 exit 保持原骨架不变
+                            # （#1503 既有断言回归保护；终态 ⇔ result 非空不变量不受影响）。
+                            if isinstance(exit_code, int) and exit_code < 0:
+                                from src.domains.runtime.agents.failure_info import (
+                                    signal_name_for_exit, infer_term_cause)
+                                _sig = signal_name_for_exit(exit_code) or "SIGKILL"
+                                _cause = infer_term_cause(exit_code, "")
+                                _agent_hint = str(row[1] or "") if row else ""
+                                result = (f"{status} (exit_code={_ec}, "
+                                          f"killed_by={_sig} (cause={_cause}) "
+                                          f"agent={_agent_hint})")
+                            else:
+                                result = f"{status} (exit_code={_ec})"
                             log.info(f"Event {seq}: terminal write with empty result, "
                                      f"backfilled default summary (#1503)")
                         cols = _events_columns(c)

@@ -1,0 +1,246 @@
+"""Issue #4447 回归：sandbox-status 上报 int/str 契约 + 失败可见化 + killed 幂等。
+
+覆盖
+----
+1. 服务端 ``SandboxStatusBody``：int ``issue_id`` / ``provider_id`` 归一为 str 落库；
+   其它类型（float/bool/list）显式 422（ValidationError）；
+2. 客户端 ``report_sandbox_status`` 唯一出口：int issue_id、int/UUID provider_id 统一 str；
+   ``provider_id=0`` 归 ""；非 2xx → task_messages + 指标；
+3. ``state=killed`` 同一 sandbox_id 只上报一次（幂等）；
+4. 端点直打：int 形态 payload 返回 ok 且落库为字符串。
+"""
+import asyncio
+import contextlib
+import sqlite3
+from unittest.mock import AsyncMock
+
+import pytest
+from pydantic import ValidationError
+
+from src.domains.runtime.engine.client import RuntimeClient
+from src.domains.runtime.routes import runtime as runtime_routes
+from src.kernel import sandbox_status_metrics as ssm
+
+
+# ---------------------------------------------------------------------------
+# 1. 服务端模型
+# ---------------------------------------------------------------------------
+
+def test_model_normalizes_int_ids_to_str():
+    body = runtime_routes.SandboxStatusBody(issue_id=4443, provider_id=1)
+    assert body.issue_id == "4443"
+    assert body.provider_id == "1"
+
+
+def test_model_preserves_str_and_empty():
+    body = runtime_routes.SandboxStatusBody(issue_id="4443", provider_id="uuid-abc")
+    assert body.issue_id == "4443"
+    assert body.provider_id == "uuid-abc"
+
+    body = runtime_routes.SandboxStatusBody(issue_id=None, provider_id=None)
+    assert body.issue_id == ""
+    assert body.provider_id == ""
+
+
+@pytest.mark.parametrize("bad", [1.5, True, ["1"], {"x": 1}])
+def test_model_rejects_non_int_str_types(bad):
+    with pytest.raises(ValidationError):
+        runtime_routes.SandboxStatusBody(issue_id=bad)
+    with pytest.raises(ValidationError):
+        runtime_routes.SandboxStatusBody(provider_id=bad)
+
+
+# ---------------------------------------------------------------------------
+# 2. 客户端归一 + 失败可见化
+# ---------------------------------------------------------------------------
+
+def _client_with_request(impl, report_messages=None):
+    c = RuntimeClient("https://srv", "tok", timeout=1)
+    c._request = impl
+    if report_messages is not None:
+        c.report_messages = report_messages
+    return c
+
+
+def test_client_normalizes_ids_at_single_exit():
+    captured = {}
+
+    async def fake_request(method, path, body=None, **kwargs):
+        captured.update(body)
+        return {"status": "ok"}
+
+    c = _client_with_request(fake_request)
+    asyncio.run(c.report_sandbox_status(
+        "t1", issue_id=4443, repo_key="r", sandbox_id="s1",
+        state="running", provider_id=1))
+    assert captured["issue_id"] == "4443"
+    assert captured["provider_id"] == "1"
+
+
+@pytest.mark.parametrize("raw,expected", [(0, ""), ("0", ""), (None, ""), ("", ""),
+                                          (7, "7"), ("uuid-1", "uuid-1")])
+def test_client_provider_id_zero_becomes_empty(raw, expected):
+    captured = {}
+
+    async def fake_request(method, path, body=None, **kwargs):
+        captured.update(body)
+        return {"status": "ok"}
+
+    c = _client_with_request(fake_request)
+    asyncio.run(c.report_sandbox_status(
+        "t1", issue_id=4443, repo_key="r", sandbox_id="s1",
+        state="running", provider_id=raw))
+    assert captured["provider_id"] == expected
+
+
+def test_client_failure_is_visible_via_task_messages_and_metric():
+    from prometheus_client import CollectorRegistry
+
+    reg = CollectorRegistry()
+    ssm.install(reg)
+    before = reg.get_sample_value(ssm.FAILED_TOTAL_METRIC, {"status": "422"}) or 0
+
+    async def fake_request(method, path, body=None, error_sink=None, **kwargs):
+        error_sink.update({"status": 422, "text": '{"detail":"string_type"}'})
+        return None
+
+    report_messages = AsyncMock(return_value={"status": "ok"})
+    c = _client_with_request(fake_request, report_messages=report_messages)
+    result = asyncio.run(c.report_sandbox_status(
+        "t1", issue_id=4443, repo_key="r", sandbox_id="s1", state="killed"))
+    assert result is None
+    report_messages.assert_awaited_once()
+    _tid, msgs = report_messages.await_args.args
+    assert _tid == "t1"
+    text = msgs[0]["data"]
+    assert "sandbox_status_report_failed" in text
+    assert "state=killed" in text
+    assert "status=422" in text
+
+    after = reg.get_sample_value(ssm.FAILED_TOTAL_METRIC, {"status": "422"})
+    assert after == before + 1
+
+
+# ---------------------------------------------------------------------------
+# 3. killed 幂等
+# ---------------------------------------------------------------------------
+
+def test_killed_reported_once_per_sandbox():
+    calls = []
+
+    async def fake_request(method, path, body=None, **kwargs):
+        calls.append(body)
+        return {"status": "ok"}
+
+    report_messages = AsyncMock(return_value={"status": "ok"})
+    c = _client_with_request(fake_request, report_messages=report_messages)
+    for _ in range(2):
+        asyncio.run(c.report_sandbox_status(
+            "t1", issue_id=4443, repo_key="r", sandbox_id="s1", state="killed"))
+    assert len(calls) == 1
+    assert calls[0]["state"] == "killed"
+
+    asyncio.run(c.report_sandbox_status(
+        "t1", issue_id=4443, repo_key="r", sandbox_id="s2", state="killed"))
+    assert len(calls) == 2
+
+
+def test_http_200_status_error_is_visible_and_retryable():
+    """端点写库异常返回 HTTP 200 {"status":"error"}：不再被当成功，且不污染去重。"""
+    from prometheus_client import CollectorRegistry
+
+    reg = CollectorRegistry()
+    ssm.install(reg)
+    before = reg.get_sample_value(ssm.FAILED_TOTAL_METRIC, {"status": "200"}) or 0
+
+    responses = [{"status": "error", "detail": "sandbox-status write failed"},
+                 {"status": "ok"}]
+    calls = []
+
+    async def fake_request(method, path, body=None, **kwargs):
+        calls.append(body)
+        return responses.pop(0)
+
+    report_messages = AsyncMock(return_value={"status": "ok"})
+    c = _client_with_request(fake_request, report_messages=report_messages)
+    result = asyncio.run(c.report_sandbox_status(
+        "t1", issue_id=4443, repo_key="r", sandbox_id="s1", state="killed"))
+    assert result is None
+    report_messages.assert_awaited_once()
+    text = report_messages.await_args.args[1][0]["data"]
+    assert "sandbox_status_report_failed" in text
+    assert "state=killed" in text
+    assert "status=200" in text
+    assert "write failed" in text
+
+    after = reg.get_sample_value(ssm.FAILED_TOTAL_METRIC, {"status": "200"})
+    assert after == before + 1
+
+    # 失败时 in-flight 标记必须释放：同一沙箱下一次合法重报不得被静默跳过。
+    assert asyncio.run(c.report_sandbox_status(
+        "t1", issue_id=4443, repo_key="r", sandbox_id="s1", state="killed"
+    )) == {"status": "ok"}
+    assert len(calls) == 2
+
+
+def test_concurrent_killed_reports_single_http_call():
+    """cloud_base fire-and-forget 与 cloud_worker finally 并发上报只应发一次 HTTP。"""
+    calls = []
+
+    async def fake_request(method, path, body=None, **kwargs):
+        calls.append(body)
+        await asyncio.sleep(0.01)  # 让出事件循环，制造并发通过去重检查的窗口
+        return {"status": "ok"}
+
+    async def scenario():
+        c = _client_with_request(fake_request)
+        await asyncio.gather(
+            c.report_sandbox_status(
+                "t1", issue_id=4443, repo_key="r", sandbox_id="s1", state="killed"),
+            c.report_sandbox_status(
+                "t1", issue_id=4443, repo_key="r", sandbox_id="s1", state="killed"),
+        )
+
+    asyncio.run(scenario())
+    assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. 端点直打：int 入参 → ok + 字符串落库
+# ---------------------------------------------------------------------------
+
+def _sandbox_db():
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE grape_t_cloud_sandboxes (id TEXT, issue_id TEXT, repo_key TEXT, "
+        "sandbox_id TEXT, provider TEXT, provider_id TEXT, state TEXT, created_at TEXT, "
+        "last_refresh_at TEXT, agent_installed INTEGER, task_id TEXT, created_by INTEGER, "
+        "template_id TEXT, template_name TEXT, engine_type TEXT, last_error TEXT)")
+    return conn
+
+
+def test_endpoint_accepts_int_ids_and_stores_str(monkeypatch):
+    conn = _sandbox_db()
+
+    class _FakeDb:
+        def cursor(self):
+            return conn.cursor()
+
+        def commit(self):
+            conn.commit()
+
+    monkeypatch.setattr(runtime_routes, "db", _FakeDb())
+    monkeypatch.setattr(runtime_routes, "db_lock", contextlib.nullcontext())
+
+    cred = runtime_routes.CredentialContext(
+        id=1, scope="global", owner_name="", owner_id="", repo_key="")
+    body = runtime_routes.SandboxStatusBody(
+        issue_id=4443, repo_key="r", sandbox_id="s1", state="running",
+        provider="devbox", provider_id=1)
+    out = runtime_routes.runtime_sandbox_status("t1", body, cred)
+    assert out == {"status": "ok"}
+
+    row = conn.execute(
+        "SELECT issue_id, provider_id, state FROM grape_t_cloud_sandboxes "
+        "WHERE sandbox_id='s1'").fetchone()
+    assert row == ("4443", "1", "running")

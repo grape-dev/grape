@@ -87,32 +87,35 @@ def test_active_sandboxes_provider_owner_via_mgmt_public(monkeypatch):
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by",
                         lambda pid, cid: seen_owner.append((pid, cid)) or True)
     monkeypatch.setattr(mgmt_public, "sandbox_provider_max_sandboxes", lambda pid: 25)
-    monkeypatch.setattr(rt, "_fetch_across_domains", lambda *a, **k: [(3,)])
+    # [Issue #4453 S-C6] 流控与吊销门禁同判据：端点只经 runtime public 计数，
+    # 不再在本文件复制 `state IN ('creating','running')` 的 SQL。
+    import src.domains.runtime.public as rt_public
+    monkeypatch.setattr(rt_public, "cloud_sandboxes_active_count", lambda pids: 3)
     out = rt.runtime_provider_active_sandboxes("prov-1", types.SimpleNamespace(id=7))
     assert out == {"active_count": 3, "max_sandboxes": 25}
     assert seen_owner == [("prov-1", 7)]
 
 
-def test_active_sandboxes_count_reads_cloud_sandboxes_across_domains(monkeypatch):
+def test_active_sandboxes_uses_same_predicate_as_revoke_gate(monkeypatch):
+    """S-C6：流控计数必须与吊销门禁同源（同一 runtime public 函数），不得自复制 SQL。"""
+    import inspect
+
     import src.domains.mgmt.public as mgmt_public
+    import src.domains.runtime.public as rt_public
 
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by", lambda *a, **k: True)
     monkeypatch.setattr(mgmt_public, "sandbox_provider_max_sandboxes", lambda pid: 25)
-    calls = []
-
-    def fake(sql, params=(), domains=("runtime", "mgmt")):
-        calls.append((sql, params, domains))
-        return [(3,)]
-
-    monkeypatch.setattr(rt, "_fetch_across_domains", fake)
+    seen = []
+    monkeypatch.setattr(rt_public, "cloud_sandboxes_active_count",
+                        lambda pids: seen.append(list(pids)) or 3)
     out = rt.runtime_provider_active_sandboxes("prov-1", types.SimpleNamespace(id=7))
     assert out == {"active_count": 3, "max_sandboxes": 25}
-    # 仅沙箱属表保留域解析读：runtime 优先、1146 回退 mgmt 历史落库位置
-    assert len(calls) == 1
-    assert "grape_t_cloud_sandboxes" in calls[0][0]
-    assert "grape_t_sandbox_provider_config" not in calls[0][0]
-    assert calls[0][1] == ("prov-1",)
-    assert calls[0][2] == ("runtime", "mgmt")
+    assert seen == [["prov-1"]], "流控必须把 provider 列表交给同一判据函数"
+    # 只看代码行（注释里会提到表名/旧 SQL 供后来者理解，不算复制判据）
+    _code = "\n".join(ln.split("#", 1)[0] for ln in
+                      inspect.getsource(rt.runtime_provider_active_sandboxes).splitlines())
+    assert "grape_t_cloud_sandboxes" not in _code, "流控端不得再直查沙箱表/复制活性 SQL"
+    assert "COUNT(*)" not in _code
 
 
 def test_active_sandboxes_max_defaults_when_row_missing(monkeypatch):
@@ -120,6 +123,7 @@ def test_active_sandboxes_max_defaults_when_row_missing(monkeypatch):
 
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by", lambda *a, **k: True)
     monkeypatch.setattr(mgmt_public, "sandbox_provider_max_sandboxes", lambda pid: 0)
-    monkeypatch.setattr(rt, "_fetch_across_domains", lambda *a, **k: [])
+    import src.domains.runtime.public as rt_public
+    monkeypatch.setattr(rt_public, "cloud_sandboxes_active_count", lambda pids: 0)
     out = rt.runtime_provider_active_sandboxes("prov-1", types.SimpleNamespace(id=7))
     assert out == {"active_count": 0, "max_sandboxes": 10}

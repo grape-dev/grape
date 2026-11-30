@@ -42,7 +42,14 @@ set -euo pipefail
 # #2790/#2789：容器常注入 PYTHONPATH=/app，会遮蔽 venv site-packages / 安装目录 src，
 # 导致 `python -m src.domains.runtime.engine.agent` 或 `grape` 报 ModuleNotFoundError。
 # 安装/升级/启动全程不依赖外部 PYTHONPATH：先清空，再显式 cd 到安装目录。
+#
+# Issue #4479（反馈 15527）：PYTHONHOME 指向异版本运行时（如 codearts python3.12，
+# 而 venv 是 python3.11）会让解释器初始化就加载错版本 re/_sre，报
+# `AssertionError: SRE module mismatch`——崩溃早于任何用户代码，只能在此剥离。
+# 本脚本自身进程先净化；生成的 `$VENV/bin/grape` 包装入口与 start-worker.sh 各自
+# 再净化一次，覆盖 agent shell 继承污染的场景。
 unset PYTHONPATH
+unset PYTHONHOME
 
 
 # pgrep/pkill -f 匹配的是完整命令行，venv 绝对路径里的正则元字符必须先转义。
@@ -921,12 +928,77 @@ else
   _install_grape_online
 fi
 
-# ===== 4.6 安装后 CLI smoke（#2789 P0-1）=====
-# 显式带污染 PYTHONPATH=/app 跑一次（脚本顶部 unset 只作用于本进程，不能证明污染下可用），
-# 验证安装后的 grape 入口在容器注入环境下仍能启动；失败仅告警，worker 主链路仍可用。
+# ===== 4.55 grape CLI 净化包装入口（Issue #4479 / 反馈 15527）=====
+# pip console script 的 shebang 直接 exec venv 解释器，解释器初始化按 PYTHONHOME 找标准库：
+# venv 是 python3.11、PYTHONHOME 指向 python3.12 运行时时加载错版本 re/_sre →
+# `AssertionError: SRE module mismatch`（崩溃早于 CLI 用户代码，CLI 内部无法自愈）。
+# 真实入口改名 grape-real，$VENV/bin/grape 换成先剥离 PYTHONHOME/PYTHONPATH 的 shell 包装，
+# 使 agent shell 里任何 `grape ...` 都不受继承污染影响。
+# 幂等：重复安装安全；pip 重装/升级覆盖了 grape 时（包装标记消失）重新按同一规则生成。
+# #4479 wrapper begin
+GRAPE_ENTRY="$VENV/bin/grape"
+GRAPE_REAL_ENTRY="$VENV/bin/grape-real"
+GRAPE_WRAPPER_MARK="grape-env-wrapper (Issue #4479)"
+_install_grape_env_wrapper() {
+  [ -f "$GRAPE_ENTRY" ] || return 0                       # 没装 grape CLI：无需包装
+  if grep -q "$GRAPE_WRAPPER_MARK" "$GRAPE_ENTRY" 2>/dev/null; then
+    [ -x "$GRAPE_REAL_ENTRY" ] || { log "Warning: $GRAPE_REAL_ENTRY missing while wrapper present; reinstalling grape CLI entry"; return 1; }
+    return 0
+  fi
+  mv -f "$GRAPE_ENTRY" "$GRAPE_REAL_ENTRY" || return 1
+  if ! cat > "$GRAPE_ENTRY" <<EOF
+#!/bin/sh
+# $GRAPE_WRAPPER_MARK
+# 执行前剥离 PYTHONHOME/PYTHONPATH：否则 venv 解释器会按外部 PYTHONHOME 加载异版本
+# 标准库 re/_sre，启动即 AssertionError: SRE module mismatch（早于 grape 用户代码）。
+unset PYTHONHOME PYTHONPATH
+exec "$VENV/bin/python" "$GRAPE_REAL_ENTRY" "\$@"
+EOF
+  then
+    mv -f "$GRAPE_REAL_ENTRY" "$GRAPE_ENTRY" 2>/dev/null || true   # 回滚，避免入口悬空
+    log "Warning: failed to write grape env wrapper at $GRAPE_ENTRY"
+    return 1
+  fi
+  chmod +x "$GRAPE_ENTRY" 2>/dev/null || true
+  log "grape CLI env wrapper installed: $GRAPE_ENTRY -> $GRAPE_REAL_ENTRY (strips PYTHONHOME/PYTHONPATH)"
+  return 0
+}
+if ! _install_grape_env_wrapper; then
+  log "Warning: grape CLI env wrapper unavailable; if the venv gets a foreign PYTHONHOME, grape will crash with SRE module mismatch (see #4479)"
+fi
+# #4479 wrapper end
+
+# ===== 4.6 安装后 CLI smoke（#2789 P0-1，#4479 扩展）=====
+# 显式带污染环境跑一次（脚本顶部 unset 只作用于本进程，不能证明污染下可用）：
+# - PYTHONPATH=/app：容器基线污染（#2789）
+# - PYTHONHOME=<异版本 python prefix>：本 Issue 根因，启动期 SRE module mismatch
+# 失败仅告警，worker 主链路仍可用。
 # #2789 CLI smoke begin
+# 找一个标准库版本与 venv 解释器不同的 python prefix；找不到则只跑 PYTHONPATH 污染。
+_mismatched_python_home() {
+  _venv_ver="$("$VENV/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+  for _cand in /usr /usr/local /opt/python /opt/local; do
+    for _std in "$_cand"/lib/python3.*; do
+      [ -d "$_std" ] || continue
+      _ver="$(basename "$_std" 2>/dev/null | sed 's/^python//')"
+      [ -n "$_ver" ] || continue
+      [ "$_ver" = "$_venv_ver" ] && continue
+      printf '%s\n' "$_cand"
+      return 0
+    done
+  done
+  return 1
+}
 if [ -x "$VENV/bin/grape" ]; then
-  if _cli_smoke_out="$(cd "$INSTALL_DIR" && PYTHONPATH=/app "$VENV/bin/grape" --version 2>&1)"; then
+  _smoke_home="$(_mismatched_python_home || true)"
+  if [ -n "$_smoke_home" ]; then
+    if _cli_smoke_out="$(cd "$INSTALL_DIR" && PYTHONPATH=/app PYTHONHOME="$_smoke_home" "$VENV/bin/grape" --version 2>&1)"; then
+      log "CLI smoke check passed (PYTHONPATH=/app PYTHONHOME=$_smoke_home): $_cli_smoke_out"
+    else
+      log "Warning: CLI smoke check failed (PYTHONPATH=/app PYTHONHOME=$_smoke_home): $_cli_smoke_out"
+      log "Warning: verify '$VENV/bin/grape --version' after install; inherited PYTHONHOME/PYTHONPATH must not shadow the venv (see #4479 / #2790)"
+    fi
+  elif _cli_smoke_out="$(cd "$INSTALL_DIR" && PYTHONPATH=/app "$VENV/bin/grape" --version 2>&1)"; then
     log "CLI smoke check passed (PYTHONPATH=/app): $_cli_smoke_out"
   else
     log "Warning: CLI smoke check failed under PYTHONPATH=/app: $_cli_smoke_out"
@@ -1293,6 +1365,10 @@ RestartSec=5
 LimitNOFILE=524288
 Environment=PYTHONUNBUFFERED=1
 Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
+# 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
+# UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
+UnsetEnvironment=PYTHONHOME PYTHONPATH
 EnvironmentFile=$ENV_FILE
 
 [Install]
@@ -1430,6 +1506,8 @@ fi
 
 cd "$INSTALL_DIR"
 unset PYTHONPATH
+# Issue #4479：异版本 PYTHONHOME 会让 venv 解释器加载错标准库（SRE module mismatch）。
+unset PYTHONHOME
 export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$PATH"
 # 容器/无 systemd 的 root 回退路径同样会撞 agent.py 的 root 引擎守卫（exit 78）：
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
