@@ -181,3 +181,86 @@ def test_clear_param_on_unblocked_event_does_not_bypass_pipeline_guards(e2e_db, 
             skip_debounce=True, clear_self_loop=True, reason="尝试绕过护栏")
     assert ei.value.status_code == 409
     assert "system_auto_comment" in _reasons(conn, lock)
+
+
+_ISSUE_LEDGER_CASES = (
+    ("issue_opened", "issue"),
+    ("issue_updated", "issue_edit"),
+    ("issue_closed", "issue_close"),
+    ("issue_reopened", "issue_meta"),
+    ("issue_assigned", "issue_meta"),
+    ("issue_labeled", "issue_meta"),
+)
+
+
+def _issue_payload(num=42, body="编辑后的正文"):
+    return {
+        "object_kind": "issue",
+        "project": {"path_with_namespace": "test/i4965e2e"},
+        "object_attributes": {"iid": num, "number": num, "description": body},
+        "issue": {"iid": num, "number": num},
+        "user": {"username": "realuser"},
+    }
+
+
+def _seed_issue_blocked_event(conn, lock, evt_type, content_type, num=42, body="编辑后的正文"):
+    """与读侧护栏同源种一条 issue 族台账命中 + 留痕 + 历史事件（payload 无 object id）。"""
+    from src.kernel import outbound_ledger as ol
+    payload = _issue_payload(num, body)
+    ol.record_outbound("gitcode", RK, content_type, str(num), issue_number=str(num),
+                       content_hash=ol.content_hash_md5(body))
+    with lock:
+        c = conn.cursor()
+        c.execute("INSERT INTO event_skipped (repo_key, issue_id, event_type, reason, detail) "
+                  "VALUES (?,?,?,?,?)", (RK, ISSUE, evt_type, "outbound_ledger_hit", ""))
+        c.execute("INSERT INTO events (repo_key, issue_id, event_type, status, payload, source, actor) "
+                  "VALUES (?,?,?,?,?,?,?)",
+                  (RK, ISSUE, evt_type, "failed", json.dumps(payload), "gitcode", "realuser"))
+        conn.commit()
+        c.execute("SELECT MAX(seq) FROM events")
+        return int(c.fetchone()[0])
+
+
+def test_issue_family_ledger_hit_clears_real_coords(e2e_db, monkeypatch):
+    """Spec（QA 第 7 轮）：issue 族真实台账写入 → 识别 → 清除，坐标与读侧同源。
+
+    issue_opened/updated/closed 的 payload 只有 iid/number、没有 object id；旧实现
+    清不到台账（cleared_ledger=0），此用例覆盖 issue/issue_edit/issue_close/issue_meta
+    四类真实持久行删除。
+    """
+    conn, lock = e2e_db
+    import src.domains.runtime.routes.events as ev
+    from src.kernel import outbound_ledger as ol
+    _patch_access(monkeypatch, ev, allowed=True)
+
+    for evt_type, content_type in _ISSUE_LEDGER_CASES:
+        seq = _seed_issue_blocked_event(conn, lock, evt_type, content_type)
+        info = ev._self_loop_block_info(ev._load_event(seq))
+        assert info.get("blocked") is True, (evt_type, info)
+        assert (info.get("content_type"), info.get("content_id")) == (content_type, "42"), \
+            (evt_type, info)
+        counts = ev._clear_self_loop_markers(ev._load_event(seq), info)
+        assert counts.get("cleared_ledger", 0) >= 1, (evt_type, counts)
+        assert ol.is_our_outbound("gitcode", RK, content_type, "42",
+                                  content_hash=ol.content_hash_md5("编辑后的正文")) is False, evt_type
+        assert ev._self_loop_block_info(ev._load_event(seq)).get("blocked") is False, evt_type
+
+
+def test_issue_opened_owner_clear_redispatch_e2e(e2e_db, monkeypatch):
+    """Spec（QA 第 7 轮）：issue 族走真实重派链路，成功后台账/留痕都被清除。"""
+    conn, lock = e2e_db
+    import src.domains.runtime.routes.events as ev
+    from src.kernel import outbound_ledger as ol
+    seq = _seed_issue_blocked_event(conn, lock, "issue_opened", "issue")
+    _patch_access(monkeypatch, ev, allowed=True)
+
+    result = ev._run_redispatch(
+        seq, local_only=False, user={"id": "u-owner", "username": "owner"},
+        skip_debounce=False, clear_self_loop=True, reason="确认误拦，清理后重派")
+
+    assert isinstance(result, dict)
+    assert result.get("status") == "redispatched", result
+    assert ev._self_loop_block_info(ev._load_event(seq)).get("blocked") is False
+    assert ol.is_our_outbound("gitcode", RK, "issue", "42") is False
+    assert [r for r in _reasons(conn, lock) if r in SELF_LOOP_REASONS] == []
+    assert (result.get("self_loop_cleared") or {}).get("cleared_ledger", 0) >= 1

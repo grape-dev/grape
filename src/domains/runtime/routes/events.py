@@ -253,34 +253,63 @@ _SELF_LOOP_REASONS = ("self_loop", "self_loop_path_b", "outbound_ledger_hit")
 # 单源拼装 IN 列表（避免 SQL 与常量各写一份字面量漂移）
 _SELF_LOOP_REASONS_SQL = "(" + ",".join("?" for _ in _SELF_LOOP_REASONS) + ")"
 _SELF_SERVICE_ACTION = "clear_self_loop_redispatch"
+# Issue 族（非评论）台账坐标：content_type 必须与读侧护栏（event_pipeline）及写侧
+# record_outbound 同源；content_id 是 issue 编号（iid/number），不是 VCS 内部 id。
+_ISSUE_LEDGER_CONTENT_TYPES = {
+    "issue_opened": "issue",
+    "issue_updated": "issue_edit",
+    "issue_closed": "issue_close",
+    "issue_reopened": "issue_meta",
+    "issue_assigned": "issue_meta",
+    "issue_labeled": "issue_meta",
+}
+
+
+def _self_loop_payload(evt: dict) -> dict:
+    pl = evt.get("payload") or {}
+    if isinstance(pl, str):
+        import json as _pj
+        try:
+            pl = _pj.loads(pl)
+        except Exception:
+            pl = {}
+    return pl if isinstance(pl, dict) else {}
+
+
+def _self_loop_issue_number(payload: dict) -> str:
+    _oa = payload.get("object_attributes")
+    _oa = _oa if isinstance(_oa, dict) else {}
+    _issue = payload.get("issue")
+    _issue = _issue if isinstance(_issue, dict) else {}
+    return str(_oa.get("iid") or _oa.get("number") or _issue.get("number") or "")
 
 
 def _self_loop_event_meta(evt: dict) -> tuple[str, str, str]:
     """返回 (provider, content_type, content_id)：供台账命中核对与受控清除使用。
 
-    与拦截判定同源（issue_opened→issue / issue_updated→issue_edit / 其余→issue_comment），
+    与读写两侧同源（Issue #4965 QA 第 6/7 轮）：
+    - issue_opened→issue / issue_updated→issue_edit / issue_closed→issue_close /
+      issue_reopened|assigned|labeled→issue_meta，content_id = issue 编号（iid/number）；
+      issue_opened/updated/closed 的 ``object_attributes`` 只有 iid/number、没有 ``id``，
+      若复用评论态 ``extract_event_content_id`` 会得到空串，台账行永远清不掉。
+    - issue_comment / note_hook_pr 仍按评论/Note ID 提取。
     仅做坐标提取，不参与是否拦截的判定。
     """
     try:
         evt_type = evt.get("event_type", "") or ""
         if evt_type not in _SELF_LOOP_EVENT_TYPES:
             return ("", "", "")
-        pl = evt.get("payload") or {}
-        if isinstance(pl, str):
-            import json as _pj
-            try:
-                pl = _pj.loads(pl)
-            except Exception:
-                pl = {}
-        if not isinstance(pl, dict) or pl.get("_grape_internal_trigger"):
+        pl = _self_loop_payload(evt)
+        if not pl or pl.get("_grape_internal_trigger"):
             return ("", "", "")
         from src.kernel.repo_key import parse_repo_key
-        from src.kernel.outbound_ledger import extract_event_content_id
         prov = parse_repo_key(evt.get("repo_key", "") or "")[0]
+        ct = _ISSUE_LEDGER_CONTENT_TYPES.get(evt_type)
+        if ct:
+            return (prov, ct, _self_loop_issue_number(pl))
+        from src.kernel.outbound_ledger import extract_event_content_id
         cid = extract_event_content_id(prov, pl)
-        ct = ("issue" if evt_type == "issue_opened" else
-              "issue_edit" if evt_type == "issue_updated" else "issue_comment")
-        return (prov, ct, str(cid or ""))
+        return (prov, "issue_comment", str(cid or ""))
     except Exception as e:  # noqa: BLE001 - 坐标提取失败不参与拦截判定
         log.warning(f"[self-loop-clear] event meta extract failed: {e}")
         return ("", "", "")
@@ -333,8 +362,16 @@ def _self_loop_block_info(evt: dict) -> dict:
             info.update(blocked=True, reason=row[0] or "", source="event_skipped")
             return info
         if prov and cid:
-            from src.kernel.outbound_ledger import is_our_outbound
-            if is_our_outbound(prov, evt.get("repo_key", "") or "", ct, cid):
+            from src.kernel.outbound_ledger import is_our_outbound, content_hash_md5
+            # issue_edit 读侧要求「编号 + 正文字数指纹」双命中才拦（防误拦用户编辑同号 issue），
+            # 这里与读侧同源传入同一指纹，否则仅有台账命中时永远判不出 blocked，清除也会被跳过。
+            _hash = ""
+            if ct == "issue_edit":
+                _oa = _self_loop_payload(evt).get("object_attributes")
+                _desc = str((_oa if isinstance(_oa, dict) else {}).get("description") or "")
+                _hash = content_hash_md5(_desc) if _desc else ""
+            if is_our_outbound(prov, evt.get("repo_key", "") or "", ct, cid,
+                               content_hash=_hash):
                 info.update(blocked=True, reason="outbound_ledger_hit", source="ledger")
     except Exception as e:  # noqa: BLE001 - 与既有拦截点一致：查询异常放行
         log.warning(f"[self-loop-clear] block info check failed (allow-through): {e}")
