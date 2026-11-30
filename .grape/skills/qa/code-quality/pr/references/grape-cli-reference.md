@@ -73,7 +73,7 @@ grape --version      # 确认版本
 | `grape git-repo issues get --owner {owner} --repo {repo} --number {n} --json-out` | 关联 Issue 原始信息（确认真实 Issue） |
 | `grape git-repo issues comments list --owner {owner} --repo {repo} --number {n} --json-out` | 关联 Issue 评论 |
 | `grape git-repo issues comments create --owner {owner} --repo {repo} --number {n} --json '{"body":"📌 关联 PR #{pn}"}'` | 关联 Issue 评论（📌 关联 PR） |
-| `grape git-repo issues update --owner {owner} --repo {repo} --number {n} --json '{"labels":"bug,triaged"}'` | 更新关联 Issue 标签（bug → bug,triaged） |
+| `grape git-repo issues update --owner {owner} --repo {repo} --number {n} --json '{"labels":["bug","triaged"]}'` | 更新关联 Issue 标签（bug → bug,triaged；labels 必须为字符串数组，逗号字符串 → 422） |
 
 ### 3.6 任务完成与 A2A 交接
 
