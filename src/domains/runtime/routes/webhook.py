@@ -21,6 +21,7 @@ from src.kernel.repo_key import (  # noqa: E402
     a2a_gate_error_code,
 )
 from src.api.deps import get_user_or_none
+from src.api.auth_caps import is_jwt_or_api_key
 from src.domains.runtime.pipeline.event_pipeline import run_pipeline, resolve_actor_account
 from src.api.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
 from src.kernel import webhook_metrics as _webhook_metrics  # Issue #3906：投递/拒绝指标
@@ -2479,7 +2480,7 @@ def a2a_status_endpoint(request: Request,
         })
 
     # 鉴权：与 POST /api/a2a 同口径（用户级身份校验托管仓库 / 内部 bot、会话 token）
-    if user and user.get("auth_type") in ("jwt", "api_key"):
+    if user and is_jwt_or_api_key(user):
         from src.domains.mgmt.public import get_managed_repos
         managed = {r.get("repo_key") for r in get_managed_repos(user.get("id") or 0)}
         if repo_key not in managed:
@@ -2998,7 +2999,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         engine_config = payload.get("engine_config")
 
         _a2a_session_info = None
-        if user and user.get("auth_type") in ("jwt", "api_key"):
+        if user and is_jwt_or_api_key(user):
             from src.domains.mgmt.public import get_managed_repos
             managed = {r.get("repo_key") for r in get_managed_repos(user.get("id") or 0)}
             if repo_key not in managed:
@@ -3171,7 +3172,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 调用方拿不到 404 与错误码，交办就此静默丢失。
         if _repo_unregistered:
             _fb_hint = None
-            if user and user.get("auth_type") in ("jwt", "api_key"):
+            if user and is_jwt_or_api_key(user):
                 _fb_hint = user
             elif _a2a_session_info:
                 _fb_hint = {"user_id": _a2a_session_info.get("user_id") or 0,

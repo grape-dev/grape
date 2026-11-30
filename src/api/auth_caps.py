@@ -113,6 +113,21 @@ def is_worker_or_api_key(user: dict | None) -> bool:
     return auth_type_of(user) in (SESSION_TOKEN, API_KEY)
 
 
+def is_internal(user: dict | None) -> bool:
+    """是否为平台内部调用（autopilot / org dispatch）。"""
+    return auth_type_of(user) == INTERNAL
+
+
+def is_api_key(user: dict | None) -> bool:
+    """是否为用户长期 API Key（grape_）。"""
+    return auth_type_of(user) == API_KEY
+
+
+def is_jwt_or_api_key(user: dict | None) -> bool:
+    """是否为 Web 登录 JWT 或用户 API Key（webhook 回写等“人”通道）。"""
+    return auth_type_of(user) in (JWT, API_KEY)
+
+
 def has_scope(user: dict | None, scope: str) -> bool:
     """当前 user 是否具备某动作级 scope；未知 token 类型返回 False。"""
     _t = auth_type_of(user)
