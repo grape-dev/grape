@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from src.kernel.config import log
+from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 from src.kernel.lock import acquire_lock, release_lock
 from src.kernel.owner_db import db_pair
@@ -2450,7 +2451,7 @@ def request_finish(*, session_id: str, user: dict, summary: str = "", evidence: 
     sess = get_session(session_id)
     if not sess:
         raise TakeoverError(404, "not_found", "接管会话不存在")
-    if str(user.get("auth_type") or "") == "takeover":
+    if is_takeover_session(user):
         from src.kernel.auth_sdk.auth_token import takeover_session_key as _tko_key
         if str(user.get("session_key") or "") != _tko_key(sess.get("task_id") or ""):
             raise TakeoverError(403, "not_owner", "该接管 token 不属于此会话")

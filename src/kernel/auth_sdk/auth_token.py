@@ -37,6 +37,22 @@ def _now() -> int:
     return int(time.time())
 
 
+def is_takeover_session(user: dict | None) -> bool:
+    """当前请求是否接管会话（tko_）。
+
+    只读 session_kind / session_key / token_type，不读 auth_type 字面量；
+    旧 user dict 没有 session_kind 时按 `takeover:` 命名空间兜底。
+    """
+    if not user:
+        return False
+    kind = str(user.get("session_kind") or "").strip().lower()
+    if kind:
+        return kind == "takeover"
+    if str(user.get("token_type") or "").strip().lower() == "takeover":
+        return True
+    return str(user.get("session_key") or "").startswith(TAKEOVER_SESSION_KEY_PREFIX)
+
+
 # ===================== 方式 A：会话级临时 token =====================
 
 def issue_session_token(*, session_key: str, repo_key: str, agent_type: str,

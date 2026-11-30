@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from src.api.deps import check_repo_access, require_no_session_token, require_user_or_takeover
+from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.config import log
 # 接管服务走 owner 域 public 门面（原 import runtime.engine.takeover 内部模块）
 from src.domains.runtime import public as svc
@@ -228,7 +229,7 @@ def takeover_progress(session_id: str, body: ProgressBody,
         #  ① 用户（面板/grape_ key）：必须是会话所属用户；
         #  ② 本地会话自己（tko_ token）：只允许上报"自己这条接管"的进展
         #     —— 否则 agent 无法把进展写回平台（它没有 user_scope，这是设计使然）。
-        if str(user.get("auth_type") or "") == "takeover":
+        if is_takeover_session(user):
             from src.kernel.auth_sdk.auth_token import takeover_session_key as _tko_key
             if str(user.get("session_key") or "") != _tko_key(sess.get("task_id") or ""):
                 raise svc.TakeoverError(403, "not_owner", "该接管 token 不属于此会话")

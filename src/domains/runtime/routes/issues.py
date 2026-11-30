@@ -28,6 +28,8 @@ import time as _time_cache
 from fastapi import APIRouter, HTTPException, Depends, Query, File, UploadFile, Request
 
 from pydantic import BaseModel, Field
+from src.kernel.auth_sdk.auth_token import is_takeover_session
+from src.api.auth_caps import TAKEOVER
 
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
@@ -2581,7 +2583,8 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
         return {"id": _r[0], "repo_key": _r[1], "issue_number": _r[2],
                 "assignee": _r[3], "user_id": _r[4], "title": _r[5], "status": _r[6],
                 "stage": _r[7], "owner_agent": _r[8] or "",
-                "auth_type": "takeover", "takeover": _tko}
+                "auth_type": TAKEOVER,
+                "takeover": _tko}
     _agent = user.get("agent_type") or ""
     if _agent not in _DEV_OPS_AGENTS:
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"agent_type={_agent} 不在本接口范围（devops agent）"})
@@ -2649,7 +2652,7 @@ async def issue_pending_review(issue_id: int, body: TaskPendingReviewBody,
                                user: dict = Depends(get_current_user_or_api_key)):
     """Agent 显式提交阶段审核点 → status=pending_review（不改 stage）。"""
     # tko_ 只承接 review 决策；不能反向把 issue 置为 pending_review（Issue #4359 边界）。
-    if str(user.get("auth_type") or "") == "takeover":
+    if is_takeover_session(user):
         raise HTTPException(status_code=403, detail={
             "code": 403, "message": "接管 token 不能调用 pending-review（仅 review-pass/reject）"})
     from src.api.issues_center import _ensure_task_conversation
@@ -2778,7 +2781,7 @@ async def issue_review_pass(issue_id: int, body: _ReviewPassBody,
     if str(body.target or "").strip().lower() == "done":
         # 人工闸：agent 没有终态通道，完成只能由人在平台上确认。
         # Issue #4359：接管 token（tko_）只承接 pass/reject，越界调 done 按能力边界 403。
-        if str(user.get("auth_type") or "") == "takeover":
+        if is_takeover_session(user):
             raise HTTPException(status_code=403, detail={
                 "code": 403,
                 "message": "接管 token（tko_）只能 review-pass/review-reject，不能把需求置为完成；完成仍需人工 confirm-done",

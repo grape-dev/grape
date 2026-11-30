@@ -43,6 +43,16 @@ REVIEW_DECIDE: Final[str] = "review_decide"
 USER_SCOPE: Final[str] = "user_scope"
 INTERACTIVE_ONLY: Final[str] = "interactive_only"
 
+# ---- 动作级 scope（S-2）：能力位只回答“能不能进这一类”，动作级再回答“能做哪一步” ----
+REPO_READ: Final[str] = "repo:read"
+REPO_PUSH: Final[str] = "repo:push"
+PR_CREATE: Final[str] = "pr:create"
+PR_COMMENT: Final[str] = "pr:comment"
+ISSUE_COMMENT: Final[str] = "issue:comment"
+REVIEW_ACTION: Final[str] = "review:decide"
+REPO_MERGE: Final[str] = "repo:merge"
+USER_MANAGE: Final[str] = "user:manage"
+
 _DENY: Final[dict[str, bool]] = {
     REPO_SESSION: False,
     AGENT_SELF: False,
@@ -58,6 +68,17 @@ CAPABILITIES: Final[dict[str, dict[str, bool]]] = {
     API_KEY:       {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
     JWT:           {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: True},
     INTERNAL:      {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
+}
+
+#: 动作级 scope 表（S-2）。只给“最小可完成动作”，不给整类权限。
+SCOPES: Final[dict[str, frozenset[str]]] = {
+    SESSION_TOKEN: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
+                              ISSUE_COMMENT, REVIEW_ACTION}),
+    TAKEOVER: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
+                         ISSUE_COMMENT, REVIEW_ACTION}),
+    API_KEY: frozenset({USER_MANAGE, REPO_MERGE}),
+    JWT: frozenset({USER_MANAGE, REPO_MERGE}),
+    INTERNAL: frozenset({USER_MANAGE, REPO_READ, REPO_MERGE}),
 }
 
 _warned: set[str] = set()
@@ -80,6 +101,16 @@ def capabilities_of(auth_type: str | None) -> dict[str, bool]:
 def has_capability(user: dict | None, cap: str) -> bool:
     """当前 user 是否具备某能力位。"""
     return bool(capabilities_of(auth_type_of(user)).get(cap))
+
+
+def has_scope(user: dict | None, scope: str) -> bool:
+    """当前 user 是否具备某动作级 scope；未知 token 类型返回 False。"""
+    _t = auth_type_of(user)
+    row = SCOPES.get(_t)
+    if row is None:
+        _warn_unknown(_t)
+        return False
+    return scope in row
 
 
 def require_capability(cap: str):

@@ -15,8 +15,8 @@ import pytest
 from fastapi import HTTPException
 
 from src.api.auth_caps import (
-    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, REPO_SESSION, REVIEW_DECIDE, USER_SCOPE,
-    has_capability,
+    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, PR_CREATE, REPO_MERGE, REPO_SESSION,
+    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope,
 )
 from src.api.deps import require_jwt_only, require_no_session_token
 
@@ -106,3 +106,24 @@ class TestInteractiveGuard:
 
     def test_passes_jwt(self):
         assert require_jwt_only(_user("jwt"))["auth_type"] == "jwt"
+
+
+class TestActionScopes:
+    """S-2：动作级 scope 必须比四能力位更细。"""
+
+    @pytest.mark.parametrize("auth_type", ["session_token", "takeover"])
+    def test_agents_can_create_pr_and_push_but_not_merge(self, auth_type):
+        u = _user(auth_type)
+        assert has_scope(u, PR_CREATE) is True
+        assert has_scope(u, REPO_PUSH) is True
+        assert has_scope(u, REPO_MERGE) is False
+
+    @pytest.mark.parametrize("auth_type", ["api_key", "jwt"])
+    def test_users_can_merge_but_not_agent_actions(self, auth_type):
+        u = _user(auth_type)
+        assert has_scope(u, REPO_MERGE) is True
+        assert has_scope(u, PR_CREATE) is False
+
+    def test_unknown_type_has_no_scope(self):
+        assert has_scope(_user("some_new_type"), PR_CREATE) is False
+        assert has_scope(_user("some_new_type"), REPO_MERGE) is False

@@ -11,6 +11,8 @@ from src.domains.mgmt import public as _mgmt_pub
 user_db = _mgmt_pub  # 调用点保持 user_db.xxx 形态，函数名由 public 提供
 
 from src.kernel.config import log
+from src.api.auth_caps import TAKEOVER
+from src.kernel.auth_sdk.auth_token import is_takeover_session
 
 def _parse_utc_timestamp(s: str) -> int:
     """FR-13: 将 TEXT 格式的时间戳按 UTC 解释为 epoch int。
@@ -209,7 +211,7 @@ def get_current_user_or_api_key(request: Request) -> dict:
             "username": _acc.get("username", ""),
             "token": token,
             "token_type": "takeover",
-            "auth_type": "takeover",
+            "auth_type": TAKEOVER,
             "session_key": info["session_key"],
             "repo_key": info["repo_key"],
             "agent_type": info["agent_type"],
@@ -350,7 +352,7 @@ def require_user_or_takeover(user: dict = Depends(get_current_user_or_api_key)) 
     接管 token 没有 user_scope（设计使然），但它对**自己那条会话**写进展是安全的，
     路由里再用 session_key 校验归属。
     """
-    if str(user.get("auth_type") or "") == "takeover":
+    if is_takeover_session(user):
         return user
     from src.api.auth_caps import USER_SCOPE, has_capability
     if not has_capability(user, USER_SCOPE):
