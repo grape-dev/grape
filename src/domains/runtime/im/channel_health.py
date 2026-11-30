@@ -456,8 +456,8 @@ class ChannelHealthTracker:
             state.alert_reason = alert_reason
             log.error(
                 "[im-channel-health] alert=%s inst=%s type=%s instance=%s reason=%s "
-                "consecutive=%d next_retry_at=%s —— 微信渠道不可用（账号级风控暂停），"
-                "需人工重登/重试；通知已按渠道健康降级",
+                "consecutive=%d next_retry_at=%s —— 微信渠道不可用（会话失效 ret=-14），"
+                "需归属人重新扫码绑定；通知已按渠道健康降级",
                 ALERT_RULE, state.installation_id, state.channel_type or channel_type,
                 state.instance_id, alert_reason, state.consecutive_pauses,
                 _iso(state.next_retry_at))

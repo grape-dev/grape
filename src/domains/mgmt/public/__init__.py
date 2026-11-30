@@ -1370,6 +1370,8 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            "installation_repo_app_ids_any", "installation_repo_keys_by_app_any",
            # IM 通知扇出目标解析（runtime/im/notify.py；任意拓扑）
            "installation_user_active_rows_any", "installation_p2p_chat_ids_any",
+           # 扫码换机器人：定位新安装 + 迁旧安装的身份绑定（runtime/im/engine_wiring）
+           "installation_id_by_user_app_any", "sender_identities_by_installation",
            # 互动卡片台账（runtime/im/engine/outbound_cards.py；任意拓扑）
            "outbound_card_put_any", "outbound_card_chat_row_any",
            "delete_feishu_onboard_task_any",
@@ -2548,6 +2550,14 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, channel_type, config FROM grape_t_channel_installation "
         "WHERE scope='user' AND owner_user_id=? AND status='active' "
         "ORDER BY updated_at DESC"),
+    # 扫码换新机器人后退役旧安装用：按 app 定位刚 upsert 出来的那条，以及迁身份时列旧行
+    "installation_user_id_by_app": (
+        "SELECT id FROM grape_t_channel_installation "
+        "WHERE legacy_app_id=? AND scope='user' AND owner_user_id=? AND status='active' "
+        "ORDER BY updated_at DESC LIMIT 1"),
+    "installation_sender_identities": (
+        "SELECT platform_user_id, platform_stable_user_id, user_id "
+        "FROM grape_t_channel_sender_identity WHERE installation_id=?"),
     "chat_binding_p2p_channels": (
         "SELECT channel_chat_id FROM grape_t_channel_chat_session_binding "
         "WHERE installation_id=? AND chat_type='p2p' AND channel_chat_id<>'' "
@@ -6050,6 +6060,22 @@ def installation_user_active_rows_any(owner_user_id: Any, cursor: Any = None) ->
     with _owner_cursor(cursor) as c:
         c.execute(_any_sql("installation_user_active_rows"), (str(owner_user_id),))
         return [tuple(r) for r in (c.fetchall() or [])]
+
+
+def installation_id_by_user_app_any(app_id: str, owner_user_id: str) -> str:
+    """按 (app, owner) 取 active user 轨安装 id（扫码换机器人后定位新行）；无行返回空串。"""
+    if not app_id or not owner_user_id:
+        return ""
+    row = read_one_any("installation_user_id_by_app", (str(app_id), str(owner_user_id)))
+    return str(row[0]) if row and row[0] else ""
+
+
+def sender_identities_by_installation(installation_id: str) -> list[tuple]:
+    """某安装下的身份绑定行 (platform_user_id, platform_stable_user_id, user_id)。"""
+    if not installation_id:
+        return []
+    return [tuple(r) for r in read_all_any("installation_sender_identities",
+                                           (str(installation_id),))]
 
 
 def installation_p2p_chat_ids_any(installation_id: Any, cursor: Any = None) -> list[tuple]:
