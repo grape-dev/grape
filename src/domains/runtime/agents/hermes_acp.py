@@ -1068,12 +1068,14 @@ def _extract_prompt_usage(result) -> dict | None:
         }
     except Exception:
         # 归一化器不可用时退化为常见 snake/camel 键的手工解析
+        # （camelCase 别名与 _TOKEN_FIELDS 同族：hermes v0.19.0 PromptResponse，
+        #  探针箱实测 2026-11-27）
         for canon, aliases in (
-            ("input", ("input_tokens", "input", "prompt_tokens")),
-            ("output", ("output_tokens", "output", "completion_tokens")),
-            ("cache_read", ("cache_read_tokens", "cache_read")),
-            ("cache_write", ("cache_write_tokens", "cache_write")),
-            ("reasoning", ("reasoning_tokens", "reasoning")),
+            ("input", ("input_tokens", "input", "prompt_tokens", "inputTokens")),
+            ("output", ("output_tokens", "output", "completion_tokens", "outputTokens")),
+            ("cache_read", ("cache_read_tokens", "cache_read", "cachedReadTokens")),
+            ("cache_write", ("cache_write_tokens", "cache_write", "cachedWriteTokens")),
+            ("reasoning", ("reasoning_tokens", "reasoning", "thoughtTokens")),
         ):
             for a in aliases:
                 v = usage.get(a)
@@ -1081,6 +1083,11 @@ def _extract_prompt_usage(result) -> dict | None:
                     tok[canon] = int(v)
                     break
     if not any(tok.values()):
+        # usage dict 存在却提取全零 = 键名漂移信号（数据在、解析没跟上）。
+        # 云沙箱 hermes 路径 state.db 设计上不导出（WAL），直报是唯一通道，
+        # 这里静默返回 None 会让该引擎用量静默 0 落账（PR !2367 E2E 发现）。
+        log.warning(f"hermes ACP prompt usage present but extracted all-zero "
+                    f"(keys={sorted(str(k) for k in usage.keys())[:8]}) — key drift?")
         return None
     model = str(usage.get("model") or result.get("model") or "")
     provider = str(usage.get("provider") or result.get("provider") or "")
@@ -2221,6 +2228,15 @@ def _run_acp_session(
 
         stop_reason = prompt_result.get("stopReason", "")
         log.info(f"{label}hermes ACP done: stopReason={stop_reason}")
+
+        # issue #727 / PR !2367 E2E：PromptResponse result.usage 直报——云沙箱路径
+        # （_run_acp_session）此前漏移植此段（只加在了类方法 stream_execute），且云侧
+        # state.db 设计上不导出（WAL）→ 直报是唯一通道 → 0 落账。与类方法版同口径：
+        # snake/camel 别名在 _extract_prompt_usage 内统一（camel 为 2026-11-27 补）。
+        _usage_rec = _extract_prompt_usage(prompt_result.get("result"))
+        if _usage_rec is not None:
+            log.info(f"{label}hermes ACP prompt usage: {json.dumps(_usage_rec, ensure_ascii=False)}")
+            yield ("usage", _usage_rec)
 
         yield ("step_finish", f"Step 1 done (stopReason={stop_reason})")
 

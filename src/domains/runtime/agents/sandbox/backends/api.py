@@ -159,6 +159,24 @@ class PlatformAdapter(Protocol):
         """
         return None
 
+    # --- 沙箱清点（可选能力，Issue #4453 W4/W5 收割与对账用） ---
+    def list_sandboxes(self, config: dict) -> list[dict] | None:
+        """列出平台侧现存活沙箱，返回统一格式；不支持时返回 None。
+
+        统一格式（与平台 API 解耦）：
+        [{"sandbox_id": str, "state": str, "metadata": dict}]
+        state 用小写字符串；metadata 缺省空 dict（平台可省略）。
+        调用方（worker 收割/对账）据此做「账本 × 平台」差集，绝不据此杀箱。
+        """
+        return None
+
+    def sandbox_metadata(self, config: dict, sandbox_id: str) -> dict | None:
+        """取单个沙箱的平台 metadata；404/不可得返回 None。
+
+        用途：账本缺失时判定归属（``metadata.grape_owner``）——防误杀的第二判据。
+        """
+        return None
+
     # --- 沙箱销毁 ---
     def kill_sandbox(self, config: dict, sandbox_id: str) -> bool:
         """adapter 决定如何构造 Provider 并 kill。"""

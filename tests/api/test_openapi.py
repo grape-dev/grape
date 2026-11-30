@@ -288,6 +288,7 @@ EXPECTED_PUBLIC = {
     "obs_metrics_series": ("get", "/api/obs/metrics/series"),
     "obs_overview": ("get", "/api/obs/overview"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),
+    # Issue #4449：云沙箱建箱失败/重试按 reason × provider 维度查询
     "obs_slo_detail": ("get", "/api/obs/slo/{slo_id}"),
     "obs_slo_list": ("get", "/api/obs/slo"),
     "obs_tokens_engines": ("get", "/api/obs/tokens/engines"),

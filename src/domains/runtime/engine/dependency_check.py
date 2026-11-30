@@ -19,6 +19,39 @@ class DependencyError(Exception):
         super().__init__(f"dependency check failed: {details}")
 
 
+class LLMCredentialInjectionError(Exception):
+    """Issue #4783: LLM credential injection stage failure with task-level diagnostics.
+
+    Distinguishes transient injection-stage failures (source="env_error") from
+    "credentials genuinely unconfigured" (source="repo"/"user"), and prevents the
+    stage failure from being flattened by generic DependencyError / catch-all
+    env handlers. Carries structured fields:
+
+      task_id: the task whose env assembly failed
+      stage:   injection stage that failed — runtime_lookup / scope_route / cred_select
+      source:  failure source marker ("env_error" = transient infra failure,
+               distinct from "repo"/"user" = credentials absent by configuration)
+      cause:   exception type name only — never the raw message or credential
+               plaintext (raw messages can carry schema/table names)
+
+    The message keeps the `llm_cred_missing: source=... task=...` prefix so existing
+    inspection/alert rules keep matching (spec decision: extend prefix, don't replace).
+    """
+
+    def __init__(self, task_id: str = "", stage: str = "", source: str = "env_error",
+                 cause: str = ""):
+        self.task_id = task_id
+        self.stage = stage
+        self.source = source
+        self.cause = cause
+        super().__init__(
+            f"llm_cred_missing: source={source} task={task_id} stage={stage} cause={cause}")
+
+    def log_line(self) -> str:
+        return (f"llm_cred_missing: source={self.source} task={self.task_id} "
+                f"stage={self.stage} cause={self.cause}")
+
+
 def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     """Pre-execution dependency validation (inject pattern).
 

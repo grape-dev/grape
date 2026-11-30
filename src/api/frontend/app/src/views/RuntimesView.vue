@@ -2440,16 +2440,50 @@ function revokeCredential(cid) {
   app().showConfirm(
     t('credential.revoke_confirm'),
     function () {
-      API()
-        .post('/settings/runtime-credentials/' + cid + '/revoke')
-        .then(() => {
-          app().showToast(t('credential.toast_revoked'))
-          refreshRuntimes()
-        })
-        .catch((e) => app().showToast(t('credential.toast_revoke_failed', { msg: e.message })))
+      doRevokeCredential(cid, false)
     },
     { danger: true }
   )
+}
+// Issue #4453 S-C7：吊销被服务端活性门禁挡住（409）时的二次确认。
+// 此前 409 直接落到 toast_revoke_failed，用户只看到一句「吊销失败: 当前有 N 个活跃沙箱
+// （任务未结束）」却**无路可走**——门禁把人堵死（这正是 #4453 的吊销死锁在前端的一侧）。
+// 现在：409 = 已给出明确理由的**可强制**动作 → 弹二次确认，确认后带 ?confirm=true 重发，
+// 服务端识别该参数放行并留痕（强制吊销会把活跃箱留成孤儿，所以文案必须讲清后果）。
+// 注意：API().post 无 params 参数，强制标记只能走 query string。
+function doRevokeCredential(cid, force) {
+  const url = '/settings/runtime-credentials/' + cid + '/revoke' + (force ? '?confirm=true' : '')
+  API()
+    .post(url)
+    .then(() => {
+      app().showToast(t(force ? 'credential.toast_revoke_forced' : 'credential.toast_revoked'))
+      refreshRuntimes()
+    })
+    .catch((e) => {
+      const status = Number((e && e.status) || 0)
+      if (status === 409 && !force) {
+        const detail = (e && e.detail) || {}
+        const msg = detail.message || (e && e.message) || ''
+        app().showConfirm(
+          '<b>' +
+            t('credential.revoke_blocked_title') +
+            '</b><br>' +
+            t('credential.revoke_blocked_body', { msg: escapeHtml(msg) }),
+          function () {
+            doRevokeCredential(cid, true)
+          },
+          { danger: true }
+        )
+        return
+      }
+      app().showToast(t('credential.toast_revoke_failed', { msg: (e && e.message) || '' }))
+    })
+}
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
 }
 
 // ═══ 添加设备侧边栏 ═══

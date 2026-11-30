@@ -106,6 +106,8 @@ scripts/check_*.py
 !scripts/check_db_lock_external_io.py
 # Issue #4338：前端浏览器基线 + 产物语法门禁（check-all.sh / CI / 部署构建线引用）
 !scripts/check_frontend_syntax_target.py
+# Issue #4479：仓库级技能 Prerequisites 引用的 grape CLI 解释器环境自检/自修复脚本
+!scripts/check_grape_cli_env.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py
@@ -225,3 +227,5 @@ docs/engine-run-as-task-owner.md
 
 # worker 运行时产物（引擎 uid 缓存），不入库（Issue #1011）
 worker-engine-uids.json
+# 本机部署脚本（含内部拓扑），属运维私有材料，不入公开仓（开源合规 §1.4-1-10）
+scripts/grape-arch-run.sh

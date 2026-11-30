@@ -33544,6 +33544,11 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "error_code": {
+            "type": "string",
+            "title": "Error Code",
+            "default": ""
           }
         },
         "type": "object",
@@ -33569,6 +33574,11 @@
           "run_token": {
             "type": "string",
             "title": "Run Token",
+            "default": ""
+          },
+          "error_code": {
+            "type": "string",
+            "title": "Error Code",
             "default": ""
           },
           "engine_uid": {
@@ -35460,6 +35470,23 @@
         "type": "object",
         "title": "RequestFinishBody"
       },
+      "RequeueBody": {
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          },
+          "run_token": {
+            "type": "string",
+            "title": "Run Token",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "RequeueBody",
+        "description": "Issue #4449：容量预检排队回队。`force=True` 跳过 #1071 活跃度守卫。\n\n`run_token`（= 认领时刻 `started_at`，与 FailBody 同语义）：代次乐观条件，\n防止 requeue 的客户端重试（retries=4）在任务被重新 claim 后再次回队。"
+      },
       "ResetPasswordBody": {
         "properties": {
           "password": {
@@ -35755,7 +35782,14 @@
       "SandboxStatusBody": {
         "properties": {
           "issue_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
             "title": "Issue Id",
             "default": ""
           },
@@ -35800,7 +35834,14 @@
             "default": ""
           },
           "provider_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
             "title": "Provider Id",
             "default": ""
           },
@@ -37875,6 +37916,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "11567bf91",
-  "x-generated-at": "2026-11-30T02:21:18.826308+00:00"
+  "x-source-commit": "ffb8db152f",
+  "x-generated-at": "2026-11-30T04:24:39.640937+00:00"
 }

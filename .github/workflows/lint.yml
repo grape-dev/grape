@@ -573,6 +573,15 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_feedback_client_context.py \
                             tests/api/test_issue4588_feedback_client_context_migration.py
+      - name: "Local device visibility + shared probe path regression (issue #4807)"
+        # PR #2475 复审 Required：本单新增回归（隐藏 / 恢复无重复 / 已安装但离线仍展示
+        # / 凭据设备不受影响 / 手动刷新完整快照 / 周期循环共用落库口径 / 自注册 host 凭据卡
+        # 隐藏-恢复-离线保留 / 远端 worker 不受影响 / 引擎列表 installed 过滤）此前只在本地跑过，
+        # 本 job 逐文件列举 pytest step、无全量兜底，于是「隐藏判据只认 installed、不认在线态」
+        # 「完整快照落库让 installed 回落 0」这两条本单根因断言被改坏都不会变红
+        #（与 #4354/#4468 同一复审判据）。与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4807_local_device_visibility.py
 
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
@@ -723,3 +732,72 @@ jobs:
         # sweep's level/source/chunking boundaries; it was local-only until now.
         run: |
           python -m pytest -q tests/insight/test_obs_alert_visibility_and_stale_sweep.py
+
+      - name: LLM credential injection env_error retry regression (issue #4783)
+        # Per the regression-coverage registration requirement: these new suites
+        # were previously local-only. Wire them into CI so the guarded behaviors
+        # (injection-stage diagnostics / bounded env_error retry / repo-user
+        # no-retry / failure mapped to env_error, not silent) cannot silently
+        # regress after merge. Same command set as the PR description test section.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4783_llm_cred_injection_retry.py
+
+      - name: Cloud sandbox setup Prometheus metrics export regression (issue #4449)
+        # Per the regression-coverage registration requirement: these new suites
+        # were previously local-only. Wire them into CI so the guarded behaviors
+        # (setup failure counters by reason/provider / stats-entry write wires the
+        # counter / metrics survive DB errors / deploy alerts.yml rules match the
+        # exported metric names) cannot silently regress after merge.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4449_setup_metrics_export.py
+
+      - name: Env assembly structured error-code regression (issue #4767)
+        # Per the regression-coverage registration requirement: these new suites
+        # were previously local-only. Wire them into CI so the guarded behaviors
+        # (assembly error classification / DB_LOCK backoff retry / missing-credential
+        # text unchanged / error_code terminal backfill / env_assembly_stage passthrough)
+        # cannot silently regress after merge.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4767_env_assembly_errors.py
+
+      - name: "PR !2367 sandbox hardening regression suites (arch A11/B1 + #4449/#4453/#4448)"
+        # 架构守护规则外门禁事实 2：本批新增回归套件此前只在本地跑过，CI 0 命中
+        # ——B1 类双后端回归可能静默重返。与 PR 描述「测试」段同一组命令。
+        # （#4479 套件及 dev-workflow SKILL.md 前置检查块按 owner 裁定随轮撤下，
+        #  scripts/check_grape_cli_env.py 工具本体保留。）
+        run: |
+          python -m pytest -q tests/runtime/test_pr2367_a11_b1_public_sandbox_table.py \
+                            tests/runtime/test_issue_4453_cloud_worker_hardening.py \
+                            tests/runtime/test_issue_4449_sandbox_setup_retry.py \
+                            tests/runtime/test_issue_4448_complete_force_cause.py \
+                            tests/runtime/test_issue_4448_term_cause.py \
+                            tests/runtime/test_cloud_usage_report.py
+
+      - name: "PR !2367 field-found defect regression (auto-fix requeue race + cloud usage direct-report)"
+        # 某环境 E2E 发现的两处 live 缺陷回归（内部 commit 编号已脱敏）：
+        # 预检回队被 messages auto-fix 打回 running 的竞态守卫 + 云路径 PromptResponse
+        # camelCase 用量直报。此前只在本地跑过，未接 CI 白名单。
+        run: |
+          python -m pytest -q tests/runtime/test_pr2367_e2e_defects.py tests/runtime/test_usage_collect_acp_feed.py
+
+      - name: "Round-2 field-found defect regression (revoke cascade / 410 abort / replay gone-entry)"
+        # 第二轮某环境 E2E 三个 live 缺陷（内部缺陷编号脱敏）的回归：
+        # A=revoke lib 分支跳过 _sb_revoke_cleanup（级联调用序守卫，内部缺陷编号脱敏）；
+        # B=云路径 report_messages None（410 终态）被吞、执行不中止（包装+循环守卫）；
+        # C=补报队列对 404/410 终态条目无限 10s 重放（行为级：error_sink 区分终态/网络）。
+        run: |
+          python -m pytest -q tests/runtime/test_pr2367_round2_defects.py tests/runtime/test_worker_report_queue.py
+
+      - name: "Worker restart rid backfill regression (empty template window)"
+        # 某真机复现缺陷（内部 commit 编号已脱敏）的 3 例回归：worker 重启落在
+        # 空模板窗口后强制回填 rid。此前只在本地跑过，未接 CI 白名单。
+        run: |
+          python -m pytest -q tests/runtime/test_worker_restart_rid_backfill.py
+
+
+      - name: "Sandbox status report contract regression (issue #4447)"
+        # 上游单复审 Required：int/str 归一、失败可见化（含 HTTP 200 + status=error）
+        # 与 killed 并发去重此前只在本地跑，未接入任何 CI 白名单；合入后上述不变量静默
+        # 回归不可见。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py

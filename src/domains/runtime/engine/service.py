@@ -1560,7 +1560,11 @@ def _table_columns(table: str) -> set:
             _col = {r[1] for r in _rows}
     except Exception:
         _col = set()
-    _TABLE_COLS_CACHE[table] = _col
+    # 空结果表示「本次探测不可信」（表暂缺 / 连接被测试桩替换 / PRAGMA 方言失败），
+    # 不写入缓存：否则会把空列清单按 db 身份钉死，后续 enqueue 的 INSERT () 直接
+    # 语法错误（Issue #4767 合并 #4783 后 report_messages→get_task 在假连接用例下触发）。
+    if _col:
+        _TABLE_COLS_CACHE[table] = _col
     return _col
 
 
@@ -2408,7 +2412,7 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
     # 双池互斥（Issue #1208 补漏，2026-11-18）：selector 与 id/uid 池三列语义互斥，但重派
     # 终态重建路径会「重读场景 id 池 + 原样透传旧任务的 pool_selector」，使同一行同时挂两套
     # 圈池语义 —— claim 第③级 selector 守卫排除池内引擎、池过滤又排除池外引擎，任务永远
-    # 抢不到引擎、事件长挂 running（实测 t_13f1ac8d9239：池=[17382(scope:repo)] +
+    # 抢不到引擎、事件长挂 running（实测 <task_id redacted>：池=[<runtime_id redacted>(scope:repo)] +
     # 选择器 {"tags":["scope:global"]}，每 4s 两条 skip 日志，且排队超时兜底因 selector
     # 侧仍有健康命中引擎而不判死）。
     # 入队单点收口：id 池非空即视为最新解析结果，丢弃与之冲突的 selector。
@@ -4579,7 +4583,7 @@ def _as_terminal_cursor(cursor):
     第一条语句 ``SELECT status FROM events WHERE seq=?`` 就抛
     ``TypeError: not all arguments converted during string formatting``，被同一 try
     的 ``except`` 吞成 WARNING 并返回 False：事件永不收敛、4 副本 × 15 分钟重试刷屏
-    （生产 seq 107358/108362/108367）。#4303 修掉了 sweeper 里的一个调用点，本单在
+    （生产事件序号区间已脱敏）。#4303 修掉了 sweeper 里的一个调用点，本单在
     **唯一写入点**把这一类整体封死：拿到裸 pymysql 游标即包回 ``_CompatCursor``。
 
     非 pymysql 游标（sqlite3 原生 / ``MySQLCompatCursor`` / 测试替身）原样返回，
@@ -5649,11 +5653,21 @@ def cancel_task(task_id):
         log.warning(f"cancel_task: abort active takeover failed task={task_id}: {e}")
 
 
-def requeue_task(task_id):
+def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None):
     """将 dispatched/running 任务重置回 queued（客户端并发冲突跳过时回滚，避免任务悬空卡死）。
 
     见 seq#622 教训：客户端 _run_loop 因并发槽冲突 skip 任务后，服务端任务仍停留 dispatched，
     既不被执行也不重新排队 → 永久卡死。客户端冲突时应调本函数回滚。
+
+    `force=True`（Issue #4449 容量预检排队）：跳过 #1071 活跃度守卫。守卫的前提是
+    「任务仍在产出、回炉会打断活着的执行」；预检超限时 worker 尚未建箱、刚写的只有
+    自己的 claim/预检日志，守卫会误拒回队（recycled=False）导致任务悬在 running。
+    force 同时把 created_at 推到队尾，避免同一任务被立即重认领形成热循环。
+
+    `expect_started_at`（Issue #4449 审查 Required-1）：代次乐观条件（= worker
+    run_token = 认领时刻 `started_at`）。`client.requeue` 带 retries=4，响应丢失后的
+    重试可能在任务已被重新 claim 后再次回队 → 把正在跑的新一轮打回 queued。
+    传了该值即要求 `started_at` 未变，变了返回 False（不回队）。
     """
     with db_lock:
         c = _rt_db.cursor()
@@ -5664,16 +5678,26 @@ def requeue_task(task_id):
         # worker 的 run_token → 老 worker 紧接着的 complete/fail 立刻被 409 stale 拒收。
         # 只拦 running（dispatched 从未开始执行，谈不上「活着」）；窗口化见
         # TASK_ACTIVITY_GUARD_SECONDS，超窗口仍无产出照旧回炉，不留悬空卡死。
-        if row and (row[1] or "") == "running" and task_recently_active(task_id):
+        if row and (row[1] or "") == "running" and not force and task_recently_active(task_id):
             log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
                      f"(guard={TASK_ACTIVITY_GUARD_SECONDS}s)")
             return False
-        # Issue #3635：回炉到 queued 必须刷新 900s 硬窗口计时基线，否则旧任务下一轮
-        # sweep 会因陈旧 created_at 被立即误判死。
+        # [merge weekly-13 #3635] 回炉 queued 必须刷新 900s 硬窗口计时基线，否则旧任务
+        # 下一轮 sweep 会因陈旧 created_at 被立即误判死。基线片段与 force/expect_started_at
+        # 参数化 WHERE 并存（沙箱侧 expect_started_at 防旧任务误回炉、force 强制回炉）。
         _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
-        c.execute("UPDATE agent_tasks SET status='queued', started_at=NULL"
-                  + _qbs_sql + " WHERE id=? AND status IN ('dispatched','running')",
-                  _qbs_param + (task_id,))
+        _where = "id=? AND status IN ('dispatched','running')"
+        _params: list = [task_id]
+        if expect_started_at:
+            _where += " AND started_at=?"
+            _params.append(expect_started_at)
+        if force:
+            c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL, created_at=?"
+                      + _qbs_sql + f" WHERE {_where}",
+                      (datetime.now(timezone.utc).isoformat(), *_qbs_param, *_params))
+        else:
+            c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL"
+                      + _qbs_sql + f" WHERE {_where}", _qbs_param + tuple(_params))
         ret = c.rowcount > 0
         if ret and row and row[0]:
             release_busy_slot(row[0], cursor=c)
@@ -5688,8 +5712,63 @@ def requeue_task(task_id):
                         (_evt_seq[0],))
             except Exception as _e:
                 log.warning(f"requeue_task: sync event pending failed for task {task_id}: {_e}")
+        # Issue #4449 竞态修复（PR !2367 E2E 发现）：force 回队成功 → errors 落短 TTL
+        # 标记 RECENT_FORCE_REQUEUE（60s）。/messages 路由的 auto-fix 读到未过期标记
+        # 即跳过「queued+收到消息→翻 running」——回队后 worker 仍可能发出滞后消息批
+        # （旧序实测 27ms 间隔），无守卫时翻转不写 started_at → claim 永不重认领 →
+        # 永久僵尸（<task_id redacted> 现场）。过期条目由既有 errors 裁剪（kept[-5:]）与
+        # auto-fix 侧 TTL 判断惰性失效，不新增定时任务。
+        if ret and force:
+            try:
+                _mark_requeue_guard(c, task_id)
+            except Exception as _ge:
+                log.warning(f"requeue_task: mark requeue guard failed for {task_id}: {_ge}")
         _rt_db.commit()
         return ret
+
+
+def _mark_requeue_guard(cursor, task_id: str) -> None:
+    """errors JSON 里落 RECENT_FORCE_REQUEUE 标记（带 until 时间戳，60s TTL）。
+
+    60s 保护窗口 <undecided: 需回队后滞后消息批间隔分布测量定 TTL>。
+    """
+    from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
+    c = cursor
+    row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+    entries = parse_task_errors(row[0] if row else None)
+    kept = [e for e in entries
+            if not (isinstance(e, dict) and e.get("error_code") == "RECENT_FORCE_REQUEUE")]
+    kept.append({
+        "error_code": "RECENT_FORCE_REQUEUE",
+        "until": (datetime.now(timezone.utc) + timedelta(seconds=max(1, int(os.environ.get("GRAPE_FORCE_REQUEUE_GUARD_S", "60"))))).isoformat(),
+        "marked_at": datetime.now(timezone.utc).isoformat(),
+    })
+    c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+              (json.dumps(kept[-5:], ensure_ascii=False), task_id))
+
+
+def recently_force_requeued(task_id: str) -> bool:
+    """任务是否处于 force 回队后的保护窗口内（auto-fix 据此跳过翻转）。"""
+    from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        for e in parse_task_errors(row[0] if row else None):
+            if (isinstance(e, dict) and e.get("error_code") == "RECENT_FORCE_REQUEUE"):
+                try:
+                    until = datetime.fromisoformat(str(e.get("until") or ""))
+                except (TypeError, ValueError):
+                    continue
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+                return datetime.now(timezone.utc) < until
+        return False
+    except Exception as e:
+        # 守卫查询失败不阻塞消息路由，但必须留痕——静默 False 会让竞态守卫
+        # 在 DB 异常窗口内整体失效而无人知晓。
+        log.warning(f"recently_force_requeued check failed for {task_id}: {e}")
+        return False
 
 
 def peek_next_seq(task_id) -> int:
@@ -6742,6 +6821,16 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # 只做可见性：不降 failed、不触发重跑（重跑需幂等约束，另行评估）。
     _pm = premature_end_marker()
     _premature = bool(_pm) and _pm in (result_text or "")
+    # Issue #4448：信号终止原因（exit<0 强制留因口径）——函数级计算：无 event_seq
+    # 的任务同样强制写 agent_tasks.errors；_output_structured 记录结构化收尾解析
+    # 结果（有完整收尾 → errors 不写 cause 行，保持假失败保护语义）。
+    _sig_cause = ""
+    if isinstance(exit_code, int) and exit_code < 0:
+        from src.domains.runtime.agents.failure_info import (
+            parse_term_cause, infer_term_cause)
+        _sig_cause = (parse_term_cause(result_text or "")
+                      or infer_term_cause(exit_code, result_text or ""))
+    _output_structured = None
     # 幂等保护：如果 task 已经是终态（failed/cancelled/blocked），不覆盖（防止 worker 终止后残留进程
     # 跑完调 complete 把 failed 状态覆盖成 completed，2026-08-24 seq#2488 实例）。
     # 例外：如果 result_text 包含完整结构化输出（actions+conclusion），说明任务实际已完成，
@@ -6757,7 +6846,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         from src.api.event_store import parse_agent_output_json
         _output = parse_agent_output_json(result_text or "")
         if _output and _output.get("actions") and _output.get("conclusion"):
-            log.info(f"Task {task_id} was {task.get('status')} but has structured output, overriding to completed")
+            log.info(f"Task {task_id} was {task.get('status')} but has structured output, "
+                     f"overriding to completed (reason=cleanup_after_structured_output)")
         else:
             log.info(f"Task {task_id} already {task.get('status')}, skip complete_task (result={result_text[:60]})")
             return
@@ -6832,12 +6922,14 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             from src.api.event_store import parse_agent_output_json, update_event_complete
             from src.api.event_archive import finalize_event_archive
             output = parse_agent_output_json(result_text or "")
+            _output_structured = output
             # 结构化产出修复：exit_code 非 0 但有完整结构化输出（actions+conclusion）
             # → hermes ACP 进程被 SIGTERM 清理后 proc.returncode=-15，任务实际已完成
             # Issue #4440：交付核实未通过的覆盖不适用——结构化自述不是 PR 交付证据。
             if (exit_code != 0 and output and output.get("actions")
                     and output.get("conclusion") and not _dv_failed):
-                log.info(f"Task {task_id}: exit_code {exit_code} but has structured output, overriding to 0")
+                log.info(f"Task {task_id}: exit_code {exit_code} but has structured output, "
+                         f"overriding to 0 (reason=cleanup_after_structured_output)")
                 exit_code = 0
             # 业务失败检测：进程退出码=0 但业务实际失败 → 覆盖 exit_code
             if exit_code == 0 and _detect_business_failure(
@@ -6874,11 +6966,20 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             if _dv_failed:
                 from src.domains.runtime.engine.delivery_verify import not_delivered_message
                 _result_show = f"{not_delivered_message(_dv_result)}｜{_result_show}"
+            # Issue #4448：exit<0（信号终止）强制留因——_sig_cause 为函数级计算值
+            # （worker 前缀标签优先，无标签兜底 sandbox_evict）；无结构化收尾
+            # （_conclusion 为空）时统一文案前置进事件 result。
+            if status == "failed" and _sig_cause:
+                from src.domains.runtime.agents.failure_info import build_term_cause_text
+                if not _conclusion and "cause=" not in (_result_show or ""):
+                    _cause_text = build_term_cause_text(_sig_cause, exit_code)
+                    _result_show = (f"{_cause_text} | {_result_show}"
+                                    if (_result_show or "").strip() else _cause_text)
             _failure_info = None
             if status == "failed":
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
                 _failure_info = failure_info_for_exit(
-                    None, result_text or _result_show, exit_code)
+                    None, result_text or _result_show, exit_code, cause=_sig_cause)
             update_event_complete(task["event_seq"], status, exit_code=exit_code,
                                   duration=duration,
                                   completed_at=datetime.now(timezone.utc).isoformat(),
@@ -6901,15 +7002,26 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             log.warning(f"complete_task finalize failed: {e}")
     # 疑似提前结束：标记落到 agent_tasks.errors（任务详情可见）；状态仍是 completed。
     # 非疑似场景不传 errors，避免覆盖 fail 路径写下的真实错误信息。
-    _err_list = ([f"{_pm} 未检测到收尾记录（actions/conclusion），疑似提前结束；工作可能未完成"]
-                 if _premature else [])
+    _err_items = []
+    if _premature:
+        _err_items.append(
+            f"{_pm} 未检测到收尾记录（actions/conclusion），疑似提前结束；工作可能未完成")
+    # Issue #4448：exit<0 信号终止且无完整结构化收尾 → errors 强制写入可区分 cause
+    # （「errors 为空的纯 failed (exit_code=-15)」口径归零；有结构化收尾时 exit 已被
+    # override 为 0，此处不命中，假失败保护不变）。
+    if (isinstance(exit_code, int) and exit_code < 0 and _sig_cause
+            and not (_output_structured and _output_structured.get("actions")
+                     and _output_structured.get("conclusion"))):
+        from src.domains.runtime.agents.failure_info import build_term_cause_text
+        _err_items.insert(0, build_term_cause_text(_sig_cause, exit_code))
     # Issue #4440：交付核实未通过 → 结构化错误码 + 原因落 agent_tasks.errors，
     # 任务详情可见且机器可判（不与瞬时重试码混淆）。
     if _dv_failed:
         from src.domains.runtime.engine.delivery_verify import delivery_unverified_error_entry
-        _err_list.append(delivery_unverified_error_entry(
+        _err_items.append(delivery_unverified_error_entry(
             _dv_result, (task or {}).get("skill") or ""))
-    _err_kw = ({"errors": json.dumps(_err_list, ensure_ascii=False)} if _err_list else {})
+    _err_kw = ({"errors": json.dumps(_err_items, ensure_ascii=False)}
+               if _err_items else {})
     update_task_status(task_id, "completed" if exit_code == 0 else "failed",
                        exit_code=exit_code, result_text=result_text or "",
                        usage_json=json.dumps(usage or {}), **_err_kw)
@@ -6938,7 +7050,12 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     _t_repo = (task or {}).get("repo_key", "")
     _t_skill = (task or {}).get("skill", "")
     _t_issue = (task or {}).get("issue_id", "")
-    log.info(f"Task completed: {task_id} agent={_t_agent} repo={_t_repo} issue={_t_issue or '-'} skill={_t_skill} exit={exit_code} outcome={'failed' if exit_code else 'completed'}")
+    # Issue #4448：失败收尾日志降 WARNING 且文案改 Task ended (failed)——失败不再以
+    # INFO Task completed 呈现（exit=0 成功路径文案/级别零回归）。
+    if exit_code == 0:
+        log.info(f"Task completed: {task_id} agent={_t_agent} repo={_t_repo} issue={_t_issue or '-'} skill={_t_skill} exit={exit_code} outcome=completed")
+    else:
+        log.warning(f"Task ended (failed): {task_id} agent={_t_agent} repo={_t_repo} issue={_t_issue or '-'} skill={_t_skill} exit={exit_code} outcome=failed" + (f" cause={_sig_cause}" if _sig_cause else ""))
     # Issue #627: SRE 生产发布任务终态回填（成功/失败都要回填——deploy_failed 分支
     # 恰在 exit!=0；钩子自带 production_release 锚点判断，普通任务零影响、幂等）
     if task and (task.get("agent_type") or "") == "sre" and task.get("issue_id"):
@@ -7804,8 +7921,11 @@ def _escalate_baseline_issue(task: dict, struct: dict, record: dict) -> dict:
     return out
 
 
-def fail_task(task_id, error, exit_code=-1):
+def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     # MR-2（2026-11-05）：task.finish span（fail 终态，与 complete_task 同款串联）
+    # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_* 等机器可读失败码）
+    # 回填 worker 终态——task_errors 结构化条目 + events.failure_info.error_code；
+    # 旧 worker 不传则空串，既有行为完全不变。
     try:
         from src.kernel.otel import start_task_span
         _fin_span, _ = start_task_span(f"task {task_id} finish FAIL", {
@@ -7893,6 +8013,18 @@ def fail_task(task_id, error, exit_code=-1):
             log.info(f"Task {task_id}: session channel classified ({_so}), continuing fail path")
     except Exception as _se:
         log.warning(f"fail_task: session guard check failed for {task_id}: {_se}")
+    # Issue #4449：云沙箱建箱失败按 reason 分流（no_more_resource / quota_exceeded 可重试）。
+    # 必须在 #403 瞬时重试之前——建箱文案（"no more resource"）不在 TRANSIENT_PATTERNS
+    # 覆盖面内，且本机制有自己的 5s/15s/45s 梯度与累计计数（errors 的 SANDBOX_SETUP_STATS）。
+    try:
+        from src.domains.runtime.engine import sandbox_setup_retry as _ssr
+        _ss = _ssr.handle_task_failure(task_id, task, error, exit_code)
+        if _ss == "scheduled":
+            log.info(f"Task {task_id}: sandbox setup capacity failure scheduled for retry, "
+                     f"skip fail_task (exit={exit_code})")
+            return
+    except Exception as _sse:
+        log.warning(f"fail_task: sandbox setup retry check failed for {task_id}: {_sse}")
     # Issue #403：瞬时上游抖动自动重试（判定层收口，worker 失败上报路径）。
     # 终态幂等（completed/failed 跳过）与过期上报丢弃均已通过，此处任务仍
     # running；可重试（瞬时分类 ∧ 无写操作证据 ∧ attempts 未耗尽）则退避
@@ -7933,6 +8065,14 @@ def fail_task(task_id, error, exit_code=-1):
     except Exception:
         pass
     _result_show = None  # Issue #403：耗尽判死 → 分类失败摘要（无 event_seq 时保持 None）
+    # Issue #4449：建箱容量类失败耗尽 → `retry_exhausted` 明确结论（带 reason/provider/次数）
+    try:
+        from src.domains.runtime.engine import sandbox_setup_retry as _ssr2
+        _ssx = _ssr2.exhausted_summary(task_id)
+        if _ssx:
+            _result_show = _ssx
+    except Exception as _sxe:
+        log.warning(f"fail_task: sandbox setup exhausted summary failed for {task_id}: {_sxe}")
     if task and task.get("event_seq"):
         try:
             from src.api.event_store import update_event_complete
@@ -7958,12 +8098,17 @@ def fail_task(task_id, error, exit_code=-1):
                                    issue_num_hint=task.get("issue_id") or "")
             from src.domains.runtime.agents.failure_info import failure_info_for_exit
             _fail_msg = (_result_show or (error or ""))[:200]
+            # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
+            # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
+            _fail_info = failure_info_for_exit([error] if error else None,
+                                               _fail_msg, exit_code)
+            if error_code:
+                _fail_info["error_code"] = str(error_code)[:120]
             update_event_complete(
                 task["event_seq"], "failed", exit_code=exit_code,
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 result=_fail_msg, task_id=task_id,
-                failure_info=failure_info_for_exit([error] if error else None,
-                                                   _fail_msg, exit_code))
+                failure_info=_fail_info)
         except Exception as e:
             log.warning(f"fail_task finalize failed: {e}")
     # Issue #403：耗尽判死时 errors 合并而非覆盖——上方 retry 检查已把
@@ -7978,6 +8123,10 @@ def fail_task(task_id, error, exit_code=-1):
         _new_err = {"error_code": "WORKSPACE_BASELINE_MISMATCH",
                     "message": _err_log}
         _new_err.update(_err_struct)
+    elif error_code:
+        # Issue #4767：无结构化异常对象时，worker 显式上报的 error_code 升级为
+        # 结构化 errors 条目（与 TRANSIENT_RETRY_* 同构，可按 error_code 检索）。
+        _new_err = {"error_code": str(error_code), "message": _err_log}
     _fail_errors = json.dumps([_new_err] if _new_err else [])
     try:
         _prior = _task_errors_json(task_id)

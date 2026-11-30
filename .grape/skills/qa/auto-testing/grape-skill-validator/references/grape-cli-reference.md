@@ -183,7 +183,7 @@ grape commands     # 验证命令树可用
 | Body schema | 使用命令 | 必填 | 可选字段 |
 |-------------|---------|------|---------|
 | `IssueCreateBody` | `git-repo issues create` | `title` | `body=""`, `assignee=""` |
-| `IssueUpdateBody` | `git-repo issues update` | — | `labels=null`（仅字符串数组可更新）, `assignee=""`, `milestone_id=0`, `state=""` |
+| `IssueUpdateBody` | `git-repo issues update` | — | `labels=""`, `assignee=""`, `milestone_id=0`, `state=""` |
 | `CommentBody` | issues/pulls comments create | `body` | — |
 | `LabelCreateBody` | `git-repo labels create` | `name` | `color="#d73a4a"` |
 | `PRCreateBody` | `git-repo pulls create` | — | `title=""`, `head=""`, `base=""`, `related_issue_nums=[]`, `auto_close_issues=false` |

@@ -4,10 +4,12 @@
 1. `src/api/db_setup.py::_SANDBOX_CONTROL_TABLES` 摘除该表（不再有第三份建表定义），
    且 202611110007 显式声明 mgmt 域、仍保留 `_ensure_column` 列补齐段；
 2. `ensure_cloud_sandboxes_table()` 在非 owner 域直接跳过（不筛域形态兜底）；
-3. 列表 / kill / provider 计数读路径统一 runtime 优先，历史落库位置仅作 1146 回退；
+3. 列表 / kill / provider 计数读路径 runtime 单源（A14 取代 #3527：读桥退役，
+   不再 1146 回退历史 mgmt，见 docs/issue-3527/a14-runtime-single-source.md）；
 4. 多库 DSN 已配但 `GRAPE_MIGRATION_OWNER` 为空时输出 ERROR 告警（worker 除外），
    且按入口区分文案：run_pending_migrations=不筛域跑全量 / run_domain_migrations=未执行任何域迁移；
-5. kill 的台账写跟随读侧命中的域（0 行回退另一域，两域皆 0 行报可见 500）。
+5. kill 的台账写 runtime 单源（A14 取代 #3527 原第 5 条「写跟随读命中域+双域回退」：
+   读桥退役后 hit_domain 恒为 runtime，写 0 行即报可见 500，不跨域补写）。
 """
 import contextlib
 
@@ -188,14 +190,15 @@ def test_list_endpoint_prefers_runtime_domain(monkeypatch):
 
     assert out["total"] == 0
     assert calls, "列表端点必须经域解析读沙箱表"
-    assert all(domains == ("runtime", "mgmt") for domains in calls)
+    assert all(domains == ("runtime",) for domains in calls), (
+        "A14 取代 #3527：读桥退役，沙箱表读必须 runtime 单源")
 
 
 def test_kill_reads_across_domains_runtime_first(monkeypatch):
-    """kill 查询走域解析（runtime 优先），无行时才 404。"""
+    """kill 查询走域解析且仅 runtime 单源（A14：读桥退役），无行时才 404。"""
     seen = []
 
-    def fake(sql, params=(), domains=("runtime", "mgmt")):
+    def fake(sql, params=(), domains=("runtime",)):
         seen.append(domains)
         return [], domains[0]
 
@@ -204,7 +207,7 @@ def test_kill_reads_across_domains_runtime_first(monkeypatch):
         rt.runtime_kill_cloud_sandbox("sbx-1", user={"auth_type": "api_key", "id": "1"})
 
     assert getattr(exc.value, "status_code", None) == 404
-    assert seen == [("runtime", "mgmt")]
+    assert seen == [("runtime",)], "A14 取代 #3527：kill 读必须 runtime 单源"
 
 
 class _FakeProvider:
@@ -223,8 +226,8 @@ def _patch_kill_env(monkeypatch, hit_domain, write_results):
     """
     monkeypatch.setattr(
         rt, "_fetch_across_domains_with_hit",
-        lambda sql, params=(), domains=("runtime", "mgmt"):
-            ([("prov", "running", "", None)], hit_domain))
+        lambda sql, params=(), domains=("runtime",):
+            ([("prov", "running", "", None)], "runtime"))
     writes = []
 
     def fake_write(domain, sandbox_id, now_iso):
@@ -239,30 +242,31 @@ def _patch_kill_env(monkeypatch, hit_domain, write_results):
     return writes
 
 
-@pytest.mark.parametrize("hit", ["runtime", "mgmt"])
-def test_kill_write_follows_read_hit_domain(monkeypatch, hit):
-    """读/写域一致：读命中哪个域，台账就先写哪个域。"""
-    writes = _patch_kill_env(monkeypatch, hit, [1])
+def test_kill_write_targets_owner_domain(monkeypatch):
+    """A14 取代 #3527：台账写 runtime 单源——读/写域恒一致（均 owner 域）。"""
+    writes = _patch_kill_env(monkeypatch, "runtime", [1])
 
     out = rt.runtime_kill_cloud_sandbox("sbx-1", user={"auth_type": "api_key", "id": "1"})
 
     assert out == {"status": "killed"}
-    assert writes == [hit], "写侧必须跟随读侧命中的域，而不是固定写进程主库"
+    assert writes == ["runtime"], "A14：kill 写必须 runtime 单源，不随读命中域漂移"
 
 
-def test_kill_write_falls_back_to_other_domain_on_zero_rows(monkeypatch):
-    """读命中 mgmt 回退行、该域 0 行更新 → 回退另一域补写，仍返回 killed。"""
-    writes = _patch_kill_env(monkeypatch, "mgmt", [0, 1])
+def test_kill_write_never_falls_back_to_other_domain(monkeypatch):
+    """A14 取代 #3527：owner 域 0 行更新不再回退另一域补写（跨域补写会重新
+    引入「写非 owner 库」的不一致窗口）。"""
+    writes = _patch_kill_env(monkeypatch, "runtime", [0])
 
-    out = rt.runtime_kill_cloud_sandbox("sbx-1", user={"auth_type": "api_key", "id": "1"})
+    with pytest.raises(Exception) as exc:
+        rt.runtime_kill_cloud_sandbox("sbx-1", user={"auth_type": "api_key", "id": "1"})
 
-    assert out == {"status": "killed"}
-    assert writes == ["mgmt", "runtime"]
+    assert getattr(exc.value, "status_code", None) == 500
+    assert writes == ["runtime"], "A14：0 行必须显式失败，禁止跨域补写"
 
 
 def test_kill_reports_visible_error_when_ledger_update_misses(monkeypatch):
-    """两域都 0 行：不得静默返回 killed，必须报可见 500。"""
-    writes = _patch_kill_env(monkeypatch, "runtime", [0, 0])
+    """owner 域 0 行：不得静默返回 killed，必须报可见 500。"""
+    writes = _patch_kill_env(monkeypatch, "runtime", [0])
 
     with pytest.raises(Exception) as exc:
         rt.runtime_kill_cloud_sandbox("sbx-1", user={"auth_type": "api_key", "id": "1"})
@@ -270,7 +274,7 @@ def test_kill_reports_visible_error_when_ledger_update_misses(monkeypatch):
     assert getattr(exc.value, "status_code", None) == 500
     detail = getattr(exc.value, "detail", {}) or {}
     assert "ledger row update failed" in detail.get("message", "")
-    assert writes == ["runtime", "mgmt"], "命中域优先，另一域兜底，两者都试过"
+    assert writes == ["runtime"], "A14：单源单次尝试，失败可见"
 
 
 class _KillWriteCursor:
