@@ -3996,6 +3996,17 @@ async def scheduler_loop():
             await asyncio.to_thread(sweep_stall_observability)
         except Exception as _so:
             log.warning(f"Autopilot stall observability sweep error: {_so}")
+        # Issue #5119：同 Issue 同阶段并发 running/dispatched 窗口检测——写
+        # event_skipped 审计 + WARNING 告警，便于事后核对重复产物；只观测不改状态。
+        try:
+            from src.domains.runtime.event_store import detect_concurrent_running_overlaps
+            _overlaps = await asyncio.to_thread(detect_concurrent_running_overlaps)
+            if _overlaps:
+                log.warning(
+                    "Autopilot concurrent-running sweep: %s overlapping group(s) audited",
+                    len(_overlaps))
+        except Exception as _ov:
+            log.warning(f"Autopilot concurrent-running sweep error: {_ov}")
 
         await asyncio.sleep(_SCHEDULER_INTERVAL)
 

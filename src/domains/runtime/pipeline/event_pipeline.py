@@ -3844,19 +3844,23 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 5.1+6 去重检查 + 写入事件（合并到同一个 db_lock 临界区，消除竞态窗口）
     # 原因：GitHub 对同一 Issue 创建会发多个 webhook（opened/assigned/labeled 等），
     # 如果 action 不细分会导致同一 issue 产生重复任务。
-    # 豁免：a2a_event（已有自己的去重）
+    # Issue #5119：取消 a2a_event 的无条件豁免——a2a 与 issue_updated 共用
+    # event_active_guard，跨通道同阶段在跑时后到者被跳过（a2a 直派路径的抢占在
+    # append_guarded_a2a_event）。
     _scene_id_for_event = evt.get("_pr_sub_scene_id", "") or _issue_scene
     _seq = 0
     # issue_comment 豁免 webhook 去重（issue-comment-stage-owner-routing-design.md §3.3）：
     # 评论是人操作、频率低，被「同 (issue,agent) 有 running 事件」的 dedup 挡掉会导致评论丢失；
     # 改为始终新建事件 + 入队（agent_tasks），由 issue_agent_session 的串行执行自然排队，
     # 待当前事件终态后再跑，不丢弃。bot 自评回声/系统回帖已在上游过滤，不会因豁免循环触发。
-    if issue_id and agent_type and event_type not in (("a2a_event",) + _COMMENT_EVENT_TYPES):
+    if issue_id and agent_type and event_type not in _COMMENT_EVENT_TYPES:
         # 方案 A/C（duplicate-issue-opened-event-fix-design.md）：
         # - A：event_active_guard 唯一约束原子抢占（跨进程互斥，替代依赖进程内 db_lock 的
         #   "同 (repo,issue,agent) 无 running 事件" SELECT）；
         # - C：近 60s 同类事件（含已终态）也视为重复，处理 webhook 重发/终态后二次投递。
         # 解决 GitCode/GitHub 双 webhook 或 create_task 同步补发 + 真实 webhook 并发双投。
+        # Issue #5119：a2a_event 参与原子守卫，但其自有 #1667/#4909 去重窗口更精确，
+        # 不叠加通用 60s 同 event_type 窗（否则会过度拦截合法重派）。
         from src.api.event_store import append_skipped_event, _utc_now_str, payload_size_guard
         try:
             with db_lock:
@@ -3879,24 +3883,25 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 # strftime 落库，而 _utc_now_str 返回 UTC —— UTC+8 下两者差 8 小时，字符串比较
                 # 恒成立，60s 窗口实际变成 8 小时，同 issue 的任何重复触发/重派都被判「最近」而
                 # 静默跳过（事件 #71/#74 重放全部 duplicate_recent_window 的根因）。
-                from datetime import datetime as _dt_local, timedelta as _td_local
-                _window_floor = (_dt_local.now() + _td_local(seconds=-60)).strftime("%Y-%m-%d %H:%M:%S")
-                _dc.execute(
-                    "SELECT seq FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
-                    "AND event_type=? AND created_at >= ? ORDER BY seq DESC LIMIT 1",
-                    (repo_key, issue_id or "#0", agent_type, event_type, _window_floor))
-                if _dc.fetchone():
-                    log.info(f"Pipeline: dedup skip — recent {event_type} event within 60s "
-                             f"for (issue,agent)=({issue_id},{agent_type})")
-                    append_skipped_event(repo_key, event_type,
-                                         f"dedup:recent_{event_type}_60s_for_{agent_type}",
-                                         issue_id=issue_id)
+                if event_type != "a2a_event":
+                    from datetime import datetime as _dt_local, timedelta as _td_local
+                    _window_floor = (_dt_local.now() + _td_local(seconds=-60)).strftime("%Y-%m-%d %H:%M:%S")
                     _dc.execute(
-                        "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? AND agent_type=?",
-                        (repo_key, issue_id or "#0", agent_type))
-                    _rt_db.commit()
-                    result["skipped"] = "duplicate_recent_window"
-                    return result
+                        "SELECT seq FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
+                        "AND event_type=? AND created_at >= ? ORDER BY seq DESC LIMIT 1",
+                        (repo_key, issue_id or "#0", agent_type, event_type, _window_floor))
+                    if _dc.fetchone():
+                        log.info(f"Pipeline: dedup skip — recent {event_type} event within 60s "
+                                 f"for (issue,agent)=({issue_id},{agent_type})")
+                        append_skipped_event(repo_key, event_type,
+                                             f"dedup:recent_{event_type}_60s_for_{agent_type}",
+                                             issue_id=issue_id)
+                        _dc.execute(
+                            "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? AND agent_type=?",
+                            (repo_key, issue_id or "#0", agent_type))
+                        _rt_db.commit()
+                        result["skipped"] = "duplicate_recent_window"
+                        return result
                 # ⑧ 去重通过 → 直接 INSERT（不再调 append_event 函数，避免重复加锁开销）
                 # Issue #4339 R1：裸 INSERT 必须先过与 append_event 同一份字节守卫。
                 # issue_opened/issue_updated/pull_request_* 带 issue_id+agent_type 时正是
@@ -4930,6 +4935,52 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
 _A2A_DRAIN_LOCK = threading.Lock()
 # 仍视为「前序未结束」的状态：排队事件只在这些前序终态后才应派发。
 _A2A_PRIOR_ACTIVE = ("running", "dispatched", "queued")
+# Issue #5119：阶段守卫绑定的旧事件已终态/缺失 → 陈旧守卫，drain 可回收后重抢。
+_GUARD_TERMINAL_STATUSES = ("completed", "failed", "cancelled", "timeout_failed", "skipped")
+
+
+def _rt_claim_stage_guard(c, repo_key: str, issue_id: str, agent_type: str,
+                          allow_seq: int = 0):
+    """在 runtime 域连接上原子抢占阶段守卫（事件派发层不自持跨域读）。
+
+    返回 ``(True, 0)`` 抢占成功/同一事件重入；``(False, holder_seq)`` 同阶段在跑。
+    陈旧守卫（绑定事件终态或行缺失）回收后重试一次，避免残留守卫阻塞排队补派。
+    """
+    iid = issue_id or "#0"
+    _now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    c.execute(
+        "INSERT OR IGNORE INTO event_active_guard "
+        "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
+        (repo_key, iid, agent_type, _now))
+    if c.rowcount == 1:
+        return True, 0
+    c.execute(
+        "SELECT seq FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+        "AND agent_type=? LIMIT 1", (repo_key, iid, agent_type))
+    _row = c.fetchone()
+    if not _row:
+        c.execute(
+            "INSERT OR IGNORE INTO event_active_guard "
+            "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
+            (repo_key, iid, agent_type, _now))
+        return (c.rowcount == 1), 0
+    _hseq = int(_row[0] or 0)
+    if allow_seq and _hseq == int(allow_seq):
+        return True, _hseq
+    if _hseq > 0:
+        c.execute("SELECT status FROM events WHERE seq=? LIMIT 1", (_hseq,))
+        _er = c.fetchone()
+        if not _er or str((_er[0] or "")).strip().lower() in _GUARD_TERMINAL_STATUSES:
+            c.execute(
+                "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+                "AND agent_type=? AND seq=?", (repo_key, iid, agent_type, _hseq))
+            c.execute(
+                "INSERT OR IGNORE INTO event_active_guard "
+                "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
+                (repo_key, iid, agent_type, _now))
+            if c.rowcount == 1:
+                return True, 0
+    return False, _hseq
 
 
 def _aggregate_recheck_max_attempts() -> int:
@@ -5041,6 +5092,16 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
     try:
         with db_lock:
             c = _rt_db.cursor()
+            # Issue #5119：补派前与直派共用同阶段守卫，避免在 issue_updated 在跑时
+            # 由 drain 再起第二个 runtime；抢不到保持 queued，等下一轮巡检补派。
+            _guard_ok, _holder_seq = _rt_claim_stage_guard(
+                c, repo_key, issue_id, agent_type, allow_seq=qseq)
+            _rt_db.commit()
+            if not _guard_ok:
+                log.info(
+                    f"a2a queue drain: stage guard held by seq={_holder_seq} "
+                    f"(issue={issue_id} agent={agent_type}); keep queue_seq={qseq} queued")
+                return False
             c.execute(
                 "UPDATE events SET status='running', started_at=? "
                 "WHERE seq=? AND status='queued'", (now_iso, qseq))
@@ -5050,6 +5111,16 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                 payload["_a2a_queue"] = qinfo
                 c.execute("UPDATE events SET payload=? WHERE seq=?",
                           (json.dumps(payload, ensure_ascii=False), qseq))
+                c.execute(
+                    "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? "
+                    "AND agent_type=? AND seq=0",
+                    (qseq, repo_key, issue_id or "#0", agent_type))
+            else:
+                # 未抢到事件（已被其它路径派发/终态）：释放本次可能新占的守卫占位。
+                c.execute(
+                    "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+                    "AND agent_type=? AND seq=0",
+                    (repo_key, issue_id or "#0", agent_type))
             _rt_db.commit()
     except Exception as _ce:
         log.warning(f"a2a queue drain: claim failed queue_seq={qseq}: {_ce}")

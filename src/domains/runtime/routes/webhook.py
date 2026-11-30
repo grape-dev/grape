@@ -691,6 +691,26 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
             message="same issue+scene+agent already has an active a2a event "
                     "(existing_seq); dispatch skipped to avoid a duplicate idle run. "
                     + _a2a_force_resend_hint())
+    elif kind == "cross_channel_active":
+        # Issue #5119：同 Issue 同阶段已有 issue_updated/a2a 在跑（共用
+        # event_active_guard 抢占），本路跳过并复用已有执行，不新建 runtime。
+        _reason = f"cross_channel_active:{_seq}"
+        _detail = (f"target={agent_name} stage={info.get('stage_key', '')} "
+                   f"existing_seq={_seq} event_type={info.get('event_type', '')} "
+                   f"status={info.get('status', '')}")
+        _resp_detail.update({
+            "status": info.get("status", ""),
+            "event_type": info.get("event_type", ""),
+            "stage_key": info.get("stage_key", ""),
+        })
+        _extra.update(
+            existing_seq=_seq, active_event=info,
+            stage_key=info.get("stage_key", ""),
+            message="same issue+agent stage already has a running event from another "
+                    "trigger channel (issue_updated/a2a); duplicate dispatch skipped and "
+                    "the existing execution is reused (existing_seq). Retry after it "
+                    "reaches a terminal state. "
+                    + _a2a_force_resend_hint())
     else:
         _reason = f"duplicate_key:{_seq}"
         _detail = (f"target={agent_name} scene={scene_id} existing_seq={_seq} "
@@ -848,6 +868,7 @@ _A2A_SKIP_REASON_CODES = {
     # Issue #4811 复审：同 issue+agent 的活跃去重（可 queue=true 排队）与跨场景
     # duplicate_handoff（只能等前序/force）语义不同，不再共用 duplicate_handoff。
     "duplicate_a2a": "duplicate_dispatch",
+    "cross_channel_active": "duplicate_dispatch",
     "duplicate_handoff": "duplicate_handoff",
     "already_taken_over": "already_taken_over",
     "agent_disabled": "agent_disabled",
@@ -887,6 +908,9 @@ _A2A_CONFLICT_SKIPS = {
     # codes is deferred until grape-cli / agent templates read reason_code
     # instead of treating 4xx as failure (see MR Pending decisions).
     "not_in_scene",
+    # Issue #5119：跨通道阶段门禁是新增硬冲突，命中即 409 + existing_seq，
+    # 调用方应等待已有执行到终态后重试（继续沿用本周新码的 409 语义）。
+    "cross_channel_active",
 }
 """Issue #4811 envelope fields stay; legacy skip codes keep HTTP 200 per platform A14 ruling."""
 
@@ -4643,7 +4667,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 context_key=_a2a_ctx_key, idempotency_key=_idem_key,
                 exclude_seq=_exclude_seq, fingerprint=_dispatch_fp)
             if _guard_kind in ("duplicate_key", "active_dispatch",
-                               "duplicate_fingerprint"):
+                               "duplicate_fingerprint", "cross_channel_active"):
                 return _a2a_stamp_degraded(_a2a_guard_skip_response(
                     repo_key, issue_number, agent_name, _event_scene,
                     _guard_kind, _guard_result), _a2a_degraded)
