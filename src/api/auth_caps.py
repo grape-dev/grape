@@ -165,8 +165,17 @@ def _resolve_user():
     return get_current_user_or_api_key
 
 
+# 403 文案必须"可执行"：旧文案只说了一句拒绝，agent 读到后去设 GRAPE_API_TOKEN 重试，
+# 但 WORKER/ALL 模式下 session token 仍然优先 → 同一个 403 反复撞（2026-11-27~30 共 100+ 事件）。
+# 现在把"为什么不行 + 唯一有效出口"一起写进响应体。
+USER_SCOPE_MESSAGE: Final[str] = (
+    "Session token (tk_) lacks the user_scope capability: this endpoint is account/platform "
+    "management. GRAPE_API_TOKEN alone does not help — session token still wins in WORKER/ALL "
+    "mode; use GRAPE_CLI_MODE=USER together with GRAPE_API_TOKEN, or a Web JWT."
+)
+
 _MESSAGES: Final[dict[str, str]] = {
-    USER_SCOPE: "Session token not allowed on this endpoint (account/platform management)",
+    USER_SCOPE: USER_SCOPE_MESSAGE,
     AGENT_SELF: "This endpoint is for the executing agent session only",
     REVIEW_DECIDE: ("This endpoint is for review decisions: worker session (tk_) "
                     "or takeover session (tko_)"),

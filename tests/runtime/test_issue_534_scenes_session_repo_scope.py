@@ -5,7 +5,7 @@
 2. 显式 --repo 优先：指向无该场景的仓库时仍 404（不被会话仓库兜底误命中）
 3. 不存在的 scene_id 仍 404，报错信息附「跨仓库场景请附 --repo」变通提示
 4. scenes list：缺省按请求上下文 repo_var 解析（JWT 用户），显式 repo 行为不变
-5. scenes list：tk_ 会话 token 仍 403（user_only 口径维持，结论见 docs/issue-534/plan.md §4）
+5. scenes list：tk_ 会话 token 可读（2026-11-30 read-scope 改判 dual）；跨仓仍 403（绑定仓库收窄）
 """
 import os
 import sys
@@ -112,16 +112,28 @@ def test_detail_without_repo_hits_session_scene(client):
 
 # ===== 2. 显式 --repo 优先 =====
 
-def test_detail_explicit_repo_takes_precedence(client):
-    """显式 --repo 优先：指向无该场景的仓库仍 404（不被会话仓库兜底误命中）。"""
+def test_detail_explicit_repo_out_of_session_scope(client):
+    """会话 token 显式 --repo 指向别的仓 → 403（2026-11-30 read-scope：tk_ 不获得跨仓能力）。"""
+    _seed(SID, REPO_A, NODES)
+    r = client.get(f"/api/scenes/{SID}", params={"repo": "i534/repo-b"})
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "REPO_OUT_OF_SESSION_SCOPE"
+    # 显式 repo 指向 REPO_A → 命中
+    r = client.get(f"/api/scenes/{SID}", params={"repo": "i534/repo-a"})
+    assert r.status_code == 200
+    assert any(n["tag"] == "qa" for n in r.json()["nodes"])
+
+
+def test_detail_explicit_repo_takes_precedence(jwt_client):
+    """显式 --repo 优先（用户凭据口径不变）：指向无该场景的仓库仍 404（不被兜底误命中）。"""
     _seed(SID, REPO_A, NODES)
     with patch("src.api.pipeline_config._load_pipelines_file", return_value={}), \
          patch("src.api.pipeline_config._load_official_scene_from_market", return_value=None):
         # 显式 repo 指向 REPO_B（无该场景）→ 404
-        r = client.get(f"/api/scenes/{SID}", params={"repo": "i534/repo-b"})
+        r = jwt_client.get(f"/api/scenes/{SID}", params={"repo": "i534/repo-b"})
         assert r.status_code == 404
     # 显式 repo 指向 REPO_A → 命中
-    r = client.get(f"/api/scenes/{SID}", params={"repo": "i534/repo-a"})
+    r = jwt_client.get(f"/api/scenes/{SID}", params={"repo": "i534/repo-a"})
     assert r.status_code == 200
     assert any(n["tag"] == "qa" for n in r.json()["nodes"])
 
@@ -177,17 +189,16 @@ def test_list_explicit_repo_unchanged(jwt_client):
 
 # ===== 5. scenes list：tk_ 会话 token 维持 user_only（口径结论回归锚点） =====
 
-def test_list_session_token_still_403():
-    """scenes list 对 tk_ 会话 token 维持 403 user_only（口径结论：不放开，#529 联动）。
+def test_list_session_token_allowed():
+    """scenes list 对 tk_ 会话 token 放行（2026-11-30 read-scope 改判 dual）。
 
-    覆盖 require_no_session_token 真实逻辑（不做 dependency override），
-    防止未来误放开导致口径漂移而无测试感知。
+    历史：Issue #219/#534 曾判 user_only；线上 100+ 事件撞 403 证明 agent 任务里必须能列场景。
+    防漂移：若未来又收紧回 user_only，这条会失败。
     """
     app.dependency_overrides[get_current_user_or_api_key] = lambda: _session_user(REPO_A)
     c = TestClient(app)
     try:
         r = c.get("/api/scenes")
-        assert r.status_code == 403
-        assert "not allowed" in r.json()["detail"]["message"]
+        assert r.status_code != 403, r.text
     finally:
         app.dependency_overrides.clear()

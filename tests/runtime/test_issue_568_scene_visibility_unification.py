@@ -212,8 +212,8 @@ def test_detail_no_fallback_when_issue_scene_mismatch():
 
 # ===== 3. 显式 --repo 优先（权限不放松，#534 口径保持） =====
 
-def test_detail_explicit_repo_still_404():
-    """显式 --repo 指向无该场景的仓库仍 404（不被会话绑定兜底误命中）。"""
+def test_detail_explicit_repo_out_of_session_scope():
+    """会话 token 显式 --repo 指向别的仓 → 403（read-scope：tk_ 无跨仓能力，见 534）。"""
     _seed_scene(REPO_A, SID, NODES)
     _seed_issue(REPO_A, ISSUE_NO, SID)
     _seed_agent_task(SESSION_KEY, REPO_A, f"#{ISSUE_NO}")
@@ -222,8 +222,8 @@ def test_detail_explicit_repo_still_404():
     try:
         with _no_file_or_market_fallback()[0], _no_file_or_market_fallback()[1]:
             r = c.get(f"/api/scenes/{SID}", params={"repo": "i568/repo-b"})
-        assert r.status_code == 404
-        assert "--repo" in r.json()["detail"]["message"]
+        assert r.status_code == 403
+        assert r.json()["detail"]["error_code"] == "REPO_OUT_OF_SESSION_SCOPE"
     finally:
         app.dependency_overrides.clear()
 

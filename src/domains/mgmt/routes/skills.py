@@ -997,7 +997,7 @@ def toggle_skill_like(skill_id: int, user: dict = Depends(require_no_session_tok
     return {"liked": liked, "like_count": like_count}
 
 @router.get("/featured", operation_id="skills_featured", summary="List featured skills", description="Featured skills: is_featured=1 official skills ordered by like_count desc (default limit 5).")
-def list_featured_skills(user: dict = Depends(require_no_session_token), limit: int = 0):
+def list_featured_skills(user: dict = Depends(get_current_user_or_api_key), limit: int = 0):
     """精选技能：is_featured=1 的 official 技能，按 like_count 降序。limit=0 时默认 5"""
     from src.domains.mgmt.user.db import (get_featured_skills, batch_skill_liked,
                              get_skill_usage_stats, batch_skill_scenes,
@@ -1047,7 +1047,7 @@ def list_featured_skills(user: dict = Depends(require_no_session_token), limit: 
     return {"skills": skills}
 
 @router.get("/agent-stats", operation_id="skills_agent_stats", summary="Skill stats (total + by agent_type)", description="Skill total + per agent_type counts; scope/repo filters match list_skills. User-only (web UI stats).")
-def get_agent_stats(user: dict = Depends(require_no_session_token), scope: str = "", repo: str = ""):
+def get_agent_stats(user: dict = Depends(get_current_user_or_api_key), scope: str = "", repo: str = ""):
     """返回技能总数 + 每个 agent_type 的技能数量。
 
     scope/repo 参数与 list_skills 一致，用于按维度统计。
@@ -1075,7 +1075,7 @@ def get_agent_stats(user: dict = Depends(require_no_session_token), scope: str =
     return {"total": total, "agents": agents}
 
 @router.get("/stats", operation_id="skills_stats", summary="Skill usage stats (scene/repo aggregation)", description="Skill usage stats aggregated from scene_skill_ref: {skill_name: {scene_count, repo_count}}.")
-def get_skill_stats(user: dict = Depends(require_no_session_token)):
+def get_skill_stats(user: dict = Depends(get_current_user_or_api_key)):
     """技能使用统计（通过 scene_skill_ref 关联表 SQL 聚合）。
 
     返回 {skill_name: {scene_count: N, repo_count: N}}。
@@ -1085,7 +1085,7 @@ def get_skill_stats(user: dict = Depends(require_no_session_token)):
 
 @router.get("/categories", operation_id="skills_categories", summary="List skill categories",
             description="Lists skill categories (Issue #179 skill-sync-category).")
-def list_categories(user: dict = Depends(require_no_session_token)):
+def list_categories(user: dict = Depends(get_current_user_or_api_key)):
     """返回技能分类列表（Issue #179）；附统一分类树（Issue #2761）。"""
     from src.domains.mgmt.user.db import list_skill_categories, list_category_tree
     return {"categories": list_skill_categories(), "tree": list_category_tree("skill")}
@@ -1093,12 +1093,12 @@ def list_categories(user: dict = Depends(require_no_session_token)):
 @router.get("/tag-suggest", operation_id="skills_tag_suggest",
             summary="Suggest skill tags", description="Rule-based tag candidates (max 3) for skill name/description.")
 def suggest_skill_tags(name: str = "", description: str = "",
-                       user: dict = Depends(require_no_session_token)):
+                       user: dict = Depends(get_current_user_or_api_key)):
     return {"tags": _skill_tag_suggestions(name, description)}
 
 @router.get("/search", operation_id="skills_search", summary="Search skills",
             description="Skill lookup for a task description: exact skill_name match first, then keyword match on description/display_name/agent_type.")
-def search_skills(q: str = "", user: dict = Depends(require_no_session_token)):
+def search_skills(q: str = "", user: dict = Depends(get_current_user_or_api_key)):
     """技能查找：根据任务描述推荐相关技能。
 
     先按 skill_name 精确匹配，匹配到则按名称过滤；
@@ -1221,7 +1221,7 @@ def download_skill_template():
 
 @router.get("/by-id/{skill_id}/download", operation_id="skills_download", summary="Download skill ZIP", description="Downloads a skill package zip with a short-lived signed URL; OBS mode returns {url, expires_in}.")
 def download_skill_zip_by_id(skill_id: Annotated[int, Path(description="技能 id（数字，按 id 精确查询，同名多 scope 记录无歧义）")],
-                            user: dict = Depends(require_no_session_token),
+                            user: dict = Depends(get_current_user_or_api_key),
                             repo: Annotated[str, Query(description="可选仓库定位，取值 owner/repo（$REPO_FULL_NAME 形式）——传入时 repo 级技能仅按「声明的 repo_key 与技能归属仓库相等」匹配（只做归属相等校验，不校验调用方成员/上传者身份；成员/上传者授权口径见 skills_detail，Issue #3924）；缺省时 repo 级技能对全部可见集返回")] = ""):
     """下载技能包 zip（点击时动态签发，见 obs-skill-storage-design.md N8 下载模式）。
 
@@ -1230,8 +1230,21 @@ def download_skill_zip_by_id(skill_id: Annotated[int, Path(description="技能 i
     官方技能（scope=official）为部署内置物，未转集群不提供下载。
     """
     from src.kernel.session_manager import db, db_lock
-    from src.kernel.repo_key import to_repo_key, from_repo_key
+    from src.kernel.repo_key import to_repo_key, from_repo_key, same_repo_key
     repo_key = _resolve_repo_key(repo) if repo else ""
+    # 2026-11-30 read-scope：download 改 dual 后，会话 token（tk_）必须按绑定仓库收窄。
+    # 旧行为：repo 缺省 → repo_key="" → SQL 放行**全部** repo 范围技能包（对任何登录用户成立）；
+    # 对 tk_ 而言这是跨仓读取面，故缺省回落到 token 的 repo_key，显式传别的仓直接 403。
+    _tok_repo = str((user or {}).get("repo_key") or "") \
+        if (user or {}).get("auth_type") == "session_token" else ""
+    if _tok_repo:
+        if not repo_key:
+            repo_key = _tok_repo
+        elif not same_repo_key(repo_key, _tok_repo):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
+                "message": "会话 token 只能访问其绑定仓库的技能包（requested=%s, bound=%s）"
+                           % (repo_key, _tok_repo)})
     row = _rt_skills.skill_download_row(skill_id, user.get("id"), repo_key)
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "技能不存在"})
