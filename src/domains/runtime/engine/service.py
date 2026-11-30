@@ -5174,23 +5174,21 @@ def _reset_cascade_failure_backoff() -> None:
         _DIALECT_GUARD_WARNED.clear()
 
 
-def _event_terminal_or_missing(cursor, event_seq) -> bool:
-    """事件是否已终态或不存在（= 无需/无法再收敛，属幂等 noop 而非写失败）。"""
+def _event_needs_convergence(cursor, event_seq) -> bool:
+    """事件是否仍需终态收敛（Issue #5166 单一判据，两个收敛入口共用）。
+
+    缺失或已终态 → ``False``（无需/无法再收敛，属幂等 noop 而非写失败）；
+    其余状态（pending/running/dispatched，以及 skipped/takeover 等未终态边界态）
+    → ``True``（仍需收敛，保守重试而不是按活跃集白名单漏判）。
+    读取失败 → ``True``（宁可重试，不把未知状态当成已收敛）。
+    """
     try:
         row = cursor.execute("SELECT status FROM events WHERE seq=?",
                              (event_seq,)).fetchone()
-        return (not row) or (row[0] or "") in _TERMINAL_STATUSES
+        if not row:
+            return False
+        return (row[0] or "") not in _TERMINAL_STATUSES
     except Exception:  # noqa: BLE001 - 读不出来按未收敛处理（保守重试）
-        return False
-
-
-def _event_still_active(cursor, event_seq) -> bool:
-    """事件是否仍处于活跃态（Issue #5166 同事务收敛的就绪判据）。"""
-    try:
-        row = cursor.execute("SELECT status FROM events WHERE seq=?",
-                             (event_seq,)).fetchone()
-        return bool(row) and (row[0] or "") in _EVENT_ACTIVE_STATUSES
-    except Exception:  # noqa: BLE001 - 读不出来按仍活跃处理（宁可重试）
         return True
 
 
@@ -5211,7 +5209,7 @@ def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bo
                              (event_seq,)).fetchone()
         _prev = parse_failure_info(row[0] if row else None)
         _info = build_failure_info(
-            error_type=_cascade.ERROR_CODE_CASCADE_CONVERGE,
+            error_type="CascadeConvergeError",
             phase=_cascade.FAILURE_PHASE_CASCADE_CONVERGE,
             message=(reason or "task terminal committed but event terminal cascade failed"),
             exit_code=_prev.get("exit_code"),
@@ -5818,22 +5816,22 @@ def converge_event_to_task(task_id: str) -> dict:
                 status=_task_status, exit_code=task.get("exit_code"),
                 errors=task.get("errors"), result=task.get("result_text") or "",
                 task_status=_task_status)
-            _phase = _cascade.FAILURE_PHASE_CASCADE_CONVERGE if _final_attempt else ""
             converged = bool(_cascade_event_terminal(
                 c, _seq, _task_status, exit_code=task.get("exit_code"),
                 triggered_by=_cascade.TRIGGER_CONVERGE_EVENT,
                 task_result_text=task.get("result_text") or "",
                 task_id=task_id,
-                failure_phase=_phase,
                 finish_reason=_terms["finish_reason"],
                 stalled=_terms["stalled"],
                 ignore_backoff=True))
-            if _event_still_active(c, _seq):
+            if _event_needs_convergence(c, _seq):
                 if _final_attempt:
-                    _persist_cascade_failure_phase(
-                        c, _seq,
-                        reason=(f"task={task_id} terminal={_task_status} but event "
-                                f"terminal cascade failed after {_attempts} attempts"))
+                    if not _persist_cascade_failure_phase(
+                            c, _seq,
+                            reason=(f"task={task_id} terminal={_task_status} but event "
+                                    f"terminal cascade failed after {_attempts} attempts")):
+                        log.warning(f"converge_event_to_task: failure_phase attribution "
+                                    f"not persisted for seq={_seq}")
                     _retry_exhausted = True
                 else:
                     _rollback = True
@@ -6181,11 +6179,11 @@ def update_task_status(task_id, status, **kw):
                         )
                         # Issue #4902 复审：failure_phase 必须真正参与推导（scheduler
                         # _finalize_no_progress 传 phase=stalled），否则只是误导参数。
-                        # Issue #5166：最后一次尝试把未收敛阶段 cascade_converge 交给
-                        # 级联落库，使耗尽路径的事件归因精确。
+                        # Issue #5166 复审（Required-1）：不得在最后一次尝试前预传
+                        # cascade_converge——末次成功的事件是真实终态，带上该 phase
+                        # 会把「已收敛」误标成「级联失败」；该归因只允许在确认重试
+                        # 耗尽且事件仍未收敛后由 _persist_cascade_failure_phase 落库。
                         _phase = str(kw.get("failure_phase") or "").strip()
-                        if _final_attempt and not _phase:
-                            _phase = _cascade.FAILURE_PHASE_CASCADE_CONVERGE
                         _phase_info = {"phase": _phase} if _phase else None
                         _terms = terminal_fields(
                             status=status, exit_code=kw.get("exit_code"),
@@ -6212,12 +6210,14 @@ def update_task_status(task_id, status, **kw):
                     log.warning(f"update_task_status: terminal cascade failed for task {task_id}: {_ce}")
             # Issue #5166 原子性校验：终态任务必须同时拿到终态事件（或本无事件）。
             # 事件仍活跃 = 本次级联未成功，除最后一次外整事务回滚后重试。
-            if _event_seq and not _event_terminal_or_missing(c, _event_seq):
+            if _event_seq and _event_needs_convergence(c, _event_seq):
                 if _final_attempt:
-                    _persist_cascade_failure_phase(
-                        c, _event_seq,
-                        reason=(f"task={task_id} terminal={status} but event terminal "
-                                f"cascade failed after {_cascade_attempts} attempts"))
+                    if not _persist_cascade_failure_phase(
+                            c, _event_seq,
+                            reason=(f"task={task_id} terminal={status} but event terminal "
+                                    f"cascade failed after {_cascade_attempts} attempts")):
+                        log.warning(f"update_task_status: failure_phase attribution not "
+                                    f"persisted for event {_event_seq} (task {task_id})")
                     _cascade_retry_exhausted = True
                 else:
                     _rollback = True

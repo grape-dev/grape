@@ -200,3 +200,72 @@ def test_synthesized_compensation_remains_structured_not_agent_conclusion():
         prev_event_status="running", result_text=row[1])
     assert meta["result_kind"] == "system_compensation_synthesized"
     assert meta["is_agent_conclusion"] is False
+
+# --------------------------------------------------- 复审 Required-1/Required-2
+
+
+def test_last_attempt_success_does_not_carry_cascade_phase(monkeypatch):
+    """末次尝试成功时不得预传 cascade_converge 归因（Required-1）。
+
+    failed 任务 + 真实结论，首次级联失败、末次成功：事件已真实收敛，
+    failure_info.phase 不能是 cascade_converge。
+    """
+    _insert_event(51666, status="running")
+    _insert_task("task-5166-g", 51666, status="running")
+    _real = service._cascade_event_terminal
+    calls = {"n": 0}
+
+    def _fail_then_ok(cursor, event_seq, status, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        return _real(cursor, event_seq, status, **kw)
+
+    monkeypatch.setattr(service, "_cascade_event_terminal", _fail_then_ok)
+    service.update_task_status("task-5166-g", "failed", exit_code=1,
+                               result_text="Agent 结论：执行失败但已真实收敛")
+    assert calls["n"] == 2
+    row = _event(51666)
+    assert row[0] == "failed"
+    assert row[1] == "Agent 结论：执行失败但已真实收敛"
+    info = _failure_info(row[4])
+    assert info.get("phase") != cascade.FAILURE_PHASE_CASCADE_CONVERGE
+
+
+def test_converge_last_attempt_success_has_no_cascade_phase(monkeypatch):
+    """converge_event_to_task 末次成功同样不得带 cascade_converge（Required-1）。"""
+    _insert_event(51667, status="running")
+    _insert_task("task-5166-h", 51667, status="failed", exit_code=1,
+                 result_text="Agent 结论：失败但真实结论已补偿回填")
+    _real = service._cascade_event_terminal
+    calls = {"n": 0}
+
+    def _fail_then_ok(cursor, event_seq, status, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        return _real(cursor, event_seq, status, **kw)
+
+    monkeypatch.setattr(service, "_cascade_event_terminal", _fail_then_ok)
+    res = service.converge_event_to_task("task-5166-h")
+    assert res["status"] == "converged"
+    assert calls["n"] == 2
+    info = _failure_info(_event(51667)[4])
+    assert info.get("phase") != cascade.FAILURE_PHASE_CASCADE_CONVERGE
+
+
+def test_atomic_retry_delay_applies_jitter(monkeypatch):
+    """短退避必须带抖动，避免多副本同相位重试再次撞锁（Required-2）。"""
+    monkeypatch.setenv("CASCADE_ATOMIC_RETRY_BASE_SECONDS", "0.1")
+    monkeypatch.setenv("CASCADE_ATOMIC_RETRY_JITTER_RATIO", "0.5")
+    delays = {cascade.atomic_retry_delay(1) for _ in range(100)}
+    assert len(delays) > 1, "纯指数退避无抖动会让 4 副本齐步重试"
+    assert all(0.05 <= d <= 0.15 for d in delays)
+
+
+def test_atomic_retry_delay_jitter_can_be_disabled(monkeypatch):
+    """抖动比例 0 时保持确定性指数值（可运维关闭抖动）。"""
+    monkeypatch.setenv("CASCADE_ATOMIC_RETRY_BASE_SECONDS", "0.1")
+    monkeypatch.setenv("CASCADE_ATOMIC_RETRY_JITTER_RATIO", "0")
+    assert cascade.atomic_retry_delay(1) == pytest.approx(0.1)
+    assert cascade.atomic_retry_delay(2) == pytest.approx(0.2)
