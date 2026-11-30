@@ -41,7 +41,7 @@ ZH = re.compile(r"['\"]([^'\"]*[\u4e00-\u9fff][^'\"]*)['\"]")
 FROZEN = {
     "AccountView.vue": 102, "AdminView.vue": 1, "AgentView.vue": 0,
     "AutopilotView.vue": 13, "ChatView.vue": 84, "DashboardView.vue": 122,
-    "EventView.vue": 127, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
+    "EventView.vue": 125, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,
