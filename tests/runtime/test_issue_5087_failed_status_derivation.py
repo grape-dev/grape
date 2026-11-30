@@ -78,13 +78,15 @@ def _mk_task(task_id, event_seq, status="running", issue_id=f"#{_NUM}"):
 
 
 def _mk_event(status="failed", issue_id=f"#{_NUM}", event_type="a2a_event",
-              agent_type="coding") -> int:
+              agent_type="coding", completed_at=None) -> int:
     from src.api.event_store import append_event
+    if status == "failed" and completed_at is None:
+        completed_at = "2026-01-01T00:00:00+00:00"
     return append_event(
         repo_key=_REPO, event_type=event_type, title="issue5087-test",
         issue_id=issue_id, source="a2a", agent_type=agent_type, actor="tester",
         summary="issue5087 fixture", payload={}, status=status,
-        scene_id="", entity_type="",
+        scene_id="", entity_type="", completed_at=completed_at,
     )
 
 
@@ -104,6 +106,14 @@ class TestFailedStatusReconcile:
         _mk_event("failed")
         assert self._reconcile()["updated"] == 1
         assert _issue_status() == "failed"
+
+    def test_recent_failure_within_grace_not_reconciled(self):
+        """刚失败的卡片留给 #4238 即时回写；回填需过静置窗，避免抢跑在途派发。"""
+        from datetime import datetime, timezone
+        _mk_issue("processing")
+        _mk_event("failed", completed_at=datetime.now(timezone.utc).isoformat())
+        assert self._reconcile()["updated"] == 0
+        assert _issue_status() == "processing"
 
     def test_keeps_processing_with_active_node(self):
         _mk_issue("processing")

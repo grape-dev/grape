@@ -1497,6 +1497,9 @@ def resume_issue_from_failed(repo_key: str, issue_ref) -> bool:
 _DERIVABLE_FAILED_SOURCE_STATUSES = ("active", "processing")
 # 不回写失败信号的事件类型（审计/指派元数据，不代表流水线推进或恢复）。
 _PIPELINE_SIGNAL_IGNORED_EVENT_TYPES = ("admin_action", "assignee_changed")
+# 失败事件落库后需静置该时长才允许回填：避免与新派发/评论触发的在途流水线竞态
+# （#4238 的失败回写已覆盖即时失败；此处只兜底存量/遗漏，宁晚勿错）。
+_FAILED_RECONCILE_GRACE_SECONDS = 600
 
 
 def _issue_ident_variants(issue_number) -> tuple:
@@ -1544,7 +1547,7 @@ def _batch_issues_with_active_tasks(repo_issue_keys) -> set:
 
 
 def _batch_latest_pipeline_event_status(repo_issue_keys) -> dict:
-    """返回 ``{(repo_key, '#num'): 最新流水线事件 status}``（Issue #5087）。
+    """返回 ``{(repo_key, '#num'): (最新流水线事件 status, completed_at)}``（Issue #5087）。
 
     只统计流水线信号事件（``event_type`` 不在
     ``_PIPELINE_SIGNAL_IGNORED_EVENT_TYPES``，且为 agent 执行事件或 ``issue_comment``），
@@ -1568,20 +1571,34 @@ def _batch_latest_pipeline_event_status(repo_issue_keys) -> dict:
                     continue
                 _ip = ",".join("?" for _ in _variants)
                 c.execute(
-                    f"SELECT issue_id, status FROM events WHERE repo_key=? "
+                    f"SELECT issue_id, status, completed_at FROM events WHERE repo_key=? "
                     f"AND issue_id IN ({_ip}) AND COALESCE(event_type,'') NOT IN ({_ign_ph}) "
                     f"AND (COALESCE(agent_type,'')<>'' OR event_type='issue_comment') "
                     f"ORDER BY seq ASC",
                     [_rk, *_variants, *_ignored])
-                for _iid, _st in c.fetchall():
+                for _iid, _st, _done in c.fetchall():
                     _n = str(_iid or "").strip().lstrip("#")
                     _st = str(_st or "").strip()
                     if not _n or _st in DEDUP_LEFTOVER_STATUSES:
                         continue
-                    out[(_rk, f"#{_n}")] = _st
+                    out[(_rk, f"#{_n}")] = (_st, str(_done or ""))
     except Exception as e:  # noqa: BLE001 - 扫描失败按「无信号」降级
         log.warning(f"failed-status reconcile: pipeline-event scan failed: {e}")
     return out
+
+
+def _failed_signal_is_stale(completed_at: str, cutoff) -> bool:
+    """失败事件是否已过回填静置窗（无法解析时间按「未过期」保守跳过）。"""
+    if not completed_at:
+        return False
+    try:
+        _dt = datetime.fromisoformat(str(completed_at))
+    except Exception:  # noqa: BLE001 - 时间格式异常按未过期处理
+        return False
+    if _dt.tzinfo is None:
+        from datetime import timezone as _tz
+        _dt = _dt.replace(tzinfo=_tz.utc)
+    return _dt <= cutoff
 
 
 def reconcile_failed_issue_statuses(limit: int = 200, max_scan: int = 5000) -> dict:
@@ -1601,6 +1618,8 @@ def reconcile_failed_issue_statuses(limit: int = 200, max_scan: int = 5000) -> d
         return {"scanned": 0, "updated": 0}
     _limit = int(limit)
     _max_scan = max(_limit, int(max_scan or _limit))
+    from datetime import timedelta, timezone as _tz
+    _cutoff = datetime.now(_tz.utc) - timedelta(seconds=_FAILED_RECONCILE_GRACE_SECONDS)
     _scanned = 0
     _updated = 0
     _last_id = 0
@@ -1628,7 +1647,10 @@ def reconcile_failed_issue_statuses(limit: int = 200, max_scan: int = 5000) -> d
             _key = (_rk, f"#{str(_num)}")
             if _key in _active:
                 continue
-            if _latest.get(_key) != FAILED_ISSUE_STATUS:
+            _sig = _latest.get(_key)
+            if not _sig or _sig[0] != FAILED_ISSUE_STATUS:
+                continue
+            if not _failed_signal_is_stale(_sig[1], _cutoff):
                 continue
             _targets.append(_id)
         if not _targets:
