@@ -87,6 +87,7 @@ class _DomainDbProxy:
 _rt_db = _DomainDbProxy()
 from src.api.time_utils import normalize_event_time
 from src.kernel.token_service import is_auth_401_error
+from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/events", tags=["events"])
 
@@ -3499,7 +3500,7 @@ def list_events(owner: str, repo: str,
 
     # tk_ 会话 token：限定其绑定仓库（防 Agent 跨仓库读事件列表）
     # Issue #3397：token 签发写法与请求路径大小写可能不同 → 大小写不敏感比对。
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         _tok_repo = user.get("repo_key") or ""
         if _tok_repo and not any(same_repo_key(_tok_repo, _k) for _k in _cand):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})

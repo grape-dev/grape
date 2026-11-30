@@ -29,6 +29,7 @@ _SYSTEM_AGENT_TAGS = {"vod", "issue", "coding", "qa", "sre", "chat", "auto",
 
 # skill 归运行域：列表/统计/单行读取走该域原语或具名查询
 from src.domains.runtime import public as _rt_skills
+from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
@@ -1548,7 +1549,7 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"技能类型不合法，可选: {', '.join(sorted(VALID_AGENT_TYPES))}"})
 
     # #219 会话 token（tk_，agent）上传：仅支持 scope=repo，且仓库必须与 token 绑定仓库一致（防越权写）。
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         if scope != "repo":
             raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 仅支持上传仓库技能（scope=repo）"})
         from src.kernel.repo_key import split_owner_repo

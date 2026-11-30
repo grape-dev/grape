@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from src.kernel.domain_db import cursor as _domain_cursor
 from src.api.deps import get_current_user_or_api_key, require_no_session_token
+from src.api.auth_caps import is_worker_session
 from src.api.oauth_token import with_oauth_token
 
 from src.kernel.config import log
@@ -20,6 +21,7 @@ from src.domains.runtime import public as _rt_scenes
 
 # Issue #4169：上游错误统一分流（404/401/403/502 语义对齐 repos.py，兜底 502 不回吐上游原文）
 from src.domains.mgmt.routes import _vcs_error_map
+from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/scenes", tags=["scenes"])
 
@@ -177,7 +179,7 @@ def _resolve_scene_repo_key(repo: str, user: dict) -> str:
         # 显式 --repo 优先（向后兼容，行为不变）
         return _resolve_repo_key(repo)
     _u = user or {}
-    if _u.get("auth_type") == "session_token" and _u.get("repo_key"):
+    if is_worker_session(_u) and _u.get("repo_key"):
         # 缺省回落 1：会话级 token 绑定的 repo_key（token 绑定仓库，自带前缀）
         return _u["repo_key"]
     # 缺省回落 2：请求中间件解析的 repo 上下文（query param / 路径推导）
@@ -221,7 +223,7 @@ def _resolve_session_bound_scene(scene_id: str, user: dict):
     未命中返回 None（调用方维持 404）。
     """
     _u = user or {}
-    if _u.get("auth_type") != "session_token" or not _u.get("session_key"):
+    if not is_worker_session(_u) or not _u.get("session_key"):
         return None
     _session_key = _u["session_key"]
     _repo_key = _u.get("repo_key") or ""
@@ -2345,7 +2347,7 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
     Issue #1721：允许会话级 token（tk_）只读体检——限定其绑定 repo_key，
     显式指向其它仓库一律 403；API Key / JWT 维持既有语义。
     """
-    if (user or {}).get("auth_type") == "session_token":
+    if is_worker_session(user):
         _bound_repo_key = (user or {}).get("repo_key") or ""
         if not _bound_repo_key:
             raise HTTPException(status_code=403, detail={"code": 403,
@@ -2435,7 +2437,7 @@ def get_scene_detail(scene_id: str, repo: str = "", user: dict = Depends(get_cur
     from src.api.pipeline_config import get_pipeline_config
     repo_key = _resolve_scene_repo_key(repo, user)
     cfg = get_pipeline_config(scene_id, repo_key=repo_key)
-    if not repo and user and user.get("auth_type") == "session_token":
+    if not repo and user and is_worker_session(user):
         # Issue #568: 未显式传 repo 的会话 token，repo 作用域未命中该 scene_id 的 DB 行
         # （cfg None，或来自 market/pipelines 兜底而非该 scene_id 本身）→ 会话绑定
         # （issue 绑定场景）二级解析，与 a2a handoff 的场景可见性口径对齐；

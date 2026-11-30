@@ -103,6 +103,11 @@ def has_capability(user: dict | None, cap: str) -> bool:
     return bool(capabilities_of(auth_type_of(user)).get(cap))
 
 
+def is_worker_session(user: dict | None) -> bool:
+    """是否为 worker 会话（tk_）；接管 tko_ 返回 False。唯一判定入口。"""
+    return has_capability(user, AGENT_SELF)
+
+
 def has_scope(user: dict | None, scope: str) -> bool:
     """当前 user 是否具备某动作级 scope；未知 token 类型返回 False。"""
     _t = auth_type_of(user)

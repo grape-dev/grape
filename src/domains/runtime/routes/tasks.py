@@ -13,6 +13,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, get_user_token
+from src.api.auth_caps import is_worker_session
 from src.kernel.config import log, WORKSPACE_DIR
 from src.api.time_utils import normalize_event_time
 from src.kernel.session_manager import (
@@ -607,7 +608,7 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     """
     from src.domains.mgmt import public as _user_db
 
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         task_id = user.get("session_key") or ""
     elif body.task_id:
         task_id = str(body.task_id).strip()
@@ -636,7 +637,7 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                   "result_text": row[8] or "", "env_extra": row[9] or "",
                   "runtime_id": row[10] or 0}
 
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权完成该任务（作用域不匹配）"})
     else:
@@ -701,7 +702,7 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     - 定位：`session_key`（= agent_tasks.id）自动派生，客户端零入参。
     - 返回：task（执行实例）+ issue（关联需求）+ events 计数/最新事件；**不含 prompt**。
     """
-    if user.get("auth_type") != "session_token":
+    if not is_worker_session(user):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）可调用（Agent 执行期自省）"})
     task_id = user.get("session_key") or ""
     if not task_id:

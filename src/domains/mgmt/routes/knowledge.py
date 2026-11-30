@@ -16,6 +16,7 @@ from src.api.knowledge import read_entry_content
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.api.time_utils import normalize_event_time
+from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
@@ -67,7 +68,7 @@ def _check_repo_member(user: dict, repo_key: str):
       （provider + owner/repo 一致才放行，防绑 A 读 B，见 issue-219 知识按需获取）。
     - 用户（JWT / `grape_` API Key）：仓库成员（托管者或已加入）。
     """
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         from src.kernel.repo_key import parse_repo_key
         _tok_prov, _tok_owner, _tok_repo = parse_repo_key(user.get("repo_key") or "")
         _req_prov, _req_owner, _req_repo = parse_repo_key(repo_key)

@@ -16,7 +16,7 @@ from fastapi import HTTPException
 
 from src.api.auth_caps import (
     AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, PR_CREATE, REPO_MERGE, REPO_SESSION,
-    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope,
+    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_worker_session,
 )
 from src.api.deps import require_jwt_only, require_no_session_token
 
@@ -127,3 +127,9 @@ class TestActionScopes:
     def test_unknown_type_has_no_scope(self):
         assert has_scope(_user("some_new_type"), PR_CREATE) is False
         assert has_scope(_user("some_new_type"), REPO_MERGE) is False
+
+
+def test_is_worker_session_only_tk():
+    assert is_worker_session(_user("session_token")) is True
+    assert is_worker_session(_user("takeover")) is False
+    assert is_worker_session(_user("api_key")) is False

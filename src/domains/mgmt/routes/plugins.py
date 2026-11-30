@@ -30,6 +30,7 @@ from src.kernel.id_gen import uuid7_str
 from src.domains.mgmt.plugin_market.l0_adapter import validate_plugin_l0, l0_degraded_hint
 from src.domains.mgmt.plugin_market.security import certification_projection as _certification_projection
 from src.domains.mgmt.plugin_market.source_consistency import is_commit_sha40 as _is_commit_sha40
+from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
 
@@ -328,7 +329,7 @@ def _requester_authorized_repo_keys(user: dict | None, upload_repo_key: str = ""
     try:
         if upload_repo_key:
             keys.add(upload_repo_key)
-        if (user.get("auth_type") or "") == "session_token":
+        if is_worker_session(user):
             keys.add((user.get("repo_key") or "").strip())
         elif user.get("id"):
             from src.domains.mgmt.user.db import get_user_repos
@@ -1107,7 +1108,7 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库插件必须指定 repo"})
 
     # 会话 token（tk_，agent）上传：仅支持 scope=repo，且仓库必须与 token 绑定仓库一致（对齐 skills #219 防越权写）
-    if user.get("auth_type") == "session_token":
+    if is_worker_session(user):
         if scope != "repo":
             raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 仅支持上传仓库插件（scope=repo）"})
         from src.kernel.repo_key import split_owner_repo

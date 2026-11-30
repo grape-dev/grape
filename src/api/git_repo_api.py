@@ -24,7 +24,7 @@ from typing import Any, Literal
 from src.api.deps import get_current_user_or_api_key
 from src.api.auth_caps import (ISSUE_COMMENT, PR_COMMENT, PR_CREATE,
                                 SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
-                                has_scope)
+                                has_scope, is_worker_session)
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.config import log
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
@@ -1390,7 +1390,7 @@ def _release_guard_scope_ok(user: dict, owner: str, repo: str, provider: str):
     """
     if not owner or not repo:
         return None
-    if (user or {}).get("auth_type") != "session_token":
+    if not is_worker_session(user):
         return None
     scope = str((user or {}).get("repo_key") or "").strip()
     if not scope:
