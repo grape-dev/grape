@@ -1492,6 +1492,169 @@ def resume_issue_from_failed(repo_key: str, issue_ref) -> bool:
         log.warning(f"resume issue from failed failed {repo_key}/#{num}: {_e}")
         return False
 
+# Issue #5087：失败终态派生/存量回填——列表与详情同源（均落 issue.status）。
+# 只从非终态来源派生 failed，避免覆盖 completed/cancelled/pending_review/awaiting_input。
+_DERIVABLE_FAILED_SOURCE_STATUSES = ("active", "processing")
+# 不回写失败信号的事件类型（审计/指派元数据，不代表流水线推进或恢复）。
+_PIPELINE_SIGNAL_IGNORED_EVENT_TYPES = ("admin_action", "assignee_changed")
+
+
+def _issue_ident_variants(issue_number) -> tuple:
+    """issue 表编号 → events/agent_tasks.issue_id 的候选写法（``#N`` 与 ``N``）。"""
+    from src.kernel.issue_ident import normalize_issue_ident
+    _s = str(issue_number if issue_number is not None else "").strip().lstrip("#")
+    if not _s:
+        return ()
+    _s = normalize_issue_ident(_s)
+    return tuple(dict.fromkeys([f"#{_s}", _s]))
+
+
+def _batch_issues_with_active_tasks(repo_issue_keys) -> set:
+    """返回仍存在 ``ACTIVE_TASK_STATUSES`` 节点的 ``(repo_key, '#num')`` 集合（Issue #5087）。
+
+    与失败回写（``mark_issue_failed_with_cursor``）同口径：只要有 queued/dispatched/
+    running/pending_self_report 节点就视为「流水线仍在推进」，不派生 failed。
+    """
+    from src.kernel.task_states import ACTIVE_TASK_STATUSES
+    out: set = set()
+    if not repo_issue_keys:
+        return out
+    _by_repo: dict = {}
+    for _rk, _num in repo_issue_keys:
+        _by_repo.setdefault(_rk, set()).update(_issue_ident_variants(_num))
+    _ph = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            for _rk, _variants in _by_repo.items():
+                if not _variants:
+                    continue
+                _ip = ",".join("?" for _ in _variants)
+                c.execute(
+                    f"SELECT DISTINCT issue_id FROM agent_tasks WHERE repo_key=? "
+                    f"AND issue_id IN ({_ip}) AND status IN ({_ph})",
+                    [_rk, *_variants, *ACTIVE_TASK_STATUSES])
+                for row in c.fetchall():
+                    _n = str(row[0] or "").strip().lstrip("#")
+                    if _n:
+                        out.add((_rk, f"#{_n}"))
+    except Exception as e:  # noqa: BLE001 - 扫描失败不阻断调用方
+        log.warning(f"failed-status reconcile: active-task scan failed: {e}")
+    return out
+
+
+def _batch_latest_pipeline_event_status(repo_issue_keys) -> dict:
+    """返回 ``{(repo_key, '#num'): 最新流水线事件 status}``（Issue #5087）。
+
+    只统计流水线信号事件（``event_type`` 不在
+    ``_PIPELINE_SIGNAL_IGNORED_EVENT_TYPES``，且为 agent 执行事件或 ``issue_comment``），
+    跳过 ``skipped``/``deduped`` 留痕，按 seq 升序取最后一条——即该需求当前流水线的
+    真实收尾态。
+    """
+    from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+    out: dict = {}
+    if not repo_issue_keys:
+        return out
+    _by_repo: dict = {}
+    for _rk, _num in repo_issue_keys:
+        _by_repo.setdefault(_rk, set()).update(_issue_ident_variants(_num))
+    _ignored = _PIPELINE_SIGNAL_IGNORED_EVENT_TYPES
+    _ign_ph = ",".join("?" for _ in _ignored)
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            for _rk, _variants in _by_repo.items():
+                if not _variants:
+                    continue
+                _ip = ",".join("?" for _ in _variants)
+                c.execute(
+                    f"SELECT issue_id, status FROM events WHERE repo_key=? "
+                    f"AND issue_id IN ({_ip}) AND COALESCE(event_type,'') NOT IN ({_ign_ph}) "
+                    f"AND (COALESCE(agent_type,'')<>'' OR event_type='issue_comment') "
+                    f"ORDER BY seq ASC",
+                    [_rk, *_variants, *_ignored])
+                for _iid, _st in c.fetchall():
+                    _n = str(_iid or "").strip().lstrip("#")
+                    _st = str(_st or "").strip()
+                    if not _n or _st in DEDUP_LEFTOVER_STATUSES:
+                        continue
+                    out[(_rk, f"#{_n}")] = _st
+    except Exception as e:  # noqa: BLE001 - 扫描失败按「无信号」降级
+        log.warning(f"failed-status reconcile: pipeline-event scan failed: {e}")
+    return out
+
+
+def reconcile_failed_issue_statuses(limit: int = 200, max_scan: int = 5000) -> dict:
+    """Issue #5087：回填/存量自愈——失败终态口径成立但 ``issue.status`` 仍未终态的卡片置 failed。
+
+    与 :func:`mark_issue_failed_if_no_active_nodes` 同口径（无 ``ACTIVE_TASK_STATUSES``
+    节点）判定，但以「该需求最新流水线事件为 failed」为准而非单次失败事件，覆盖：
+
+    - #4238 上线前已落 failed 事件、但 ``issue.status`` 未回写的历史卡片；
+    - 多节点链路全部收敛且无成功收口、但最后一次失败回写被跳过/遗漏的残留。
+
+    只处理 ``status ∈ {active, processing}`` 的行（幂等，不覆盖 completed/cancelled/
+    pending_review/awaiting_input）。按内部主键游标分块（单轮最多 ``max_scan`` 条），
+    避免全表扫描；返回 ``{"scanned": n, "updated": k}``。
+    """
+    if not limit or int(limit) <= 0:
+        return {"scanned": 0, "updated": 0}
+    _limit = int(limit)
+    _max_scan = max(_limit, int(max_scan or _limit))
+    _scanned = 0
+    _updated = 0
+    _last_id = 0
+    while _scanned < _max_scan:
+        try:
+            with db_lock:
+                c = _rt_db.cursor()
+                c.execute(
+                    "SELECT id, repo_key, issue_number FROM issue "
+                    "WHERE status IN ('active','processing') AND id>? "
+                    "ORDER BY id ASC LIMIT ?", (_last_id, _limit))
+                rows = c.fetchall()
+        except Exception as e:  # noqa: BLE001 - 扫描失败返回已得统计
+            log.warning(f"failed-status reconcile: candidate scan failed: {e}")
+            break
+        if not rows:
+            break
+        _last_id = rows[-1][0]
+        _scanned += len(rows)
+        _keys = [(r[1], str(r[2])) for r in rows]
+        _active = _batch_issues_with_active_tasks(_keys)
+        _latest = _batch_latest_pipeline_event_status(_keys)
+        _targets = []
+        for _id, _rk, _num in rows:
+            _key = (_rk, f"#{str(_num)}")
+            if _key in _active:
+                continue
+            if _latest.get(_key) != FAILED_ISSUE_STATUS:
+                continue
+            _targets.append(_id)
+        if not _targets:
+            if len(rows) < _limit:
+                break
+            continue
+        try:
+            with db_lock:
+                c = _rt_db.cursor()
+                _ph = ",".join("?" for _ in _targets)
+                c.execute(
+                    f"UPDATE issue SET status=?, completed_reason=NULL, completed_at=NULL "
+                    f"WHERE id IN ({_ph}) AND status IN ('active','processing')",
+                    (FAILED_ISSUE_STATUS, *_targets))
+                _updated += int(getattr(c, "rowcount", 0) or 0)
+                _rt_db.commit()
+        except Exception as e:  # noqa: BLE001 - 更新失败仅记日志
+            log.warning(f"failed-status reconcile: update failed: {e}")
+            break
+        if len(rows) < _limit:
+            break
+    if _updated:
+        log.info(f"failed-status reconcile: scanned={_scanned} updated={_updated}")
+    return {"scanned": _scanned, "updated": _updated}
+
+
 def _review_checkpoint_invalidated(repo_key: str, issue_number: int) -> bool:
     """Issue #2381：判断 processing 是否由「末节点审核点被 redispatch/回复回落」造成。
 

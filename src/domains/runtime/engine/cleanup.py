@@ -2194,6 +2194,14 @@ async def sweep_events_loop() -> None:
                 cleaned += await _aio.to_thread(sweep_stuck_events_once)
             except Exception as e:
                 log.warning(f"Event sweeper stuck-event sweep failed: {e}")
+            # Issue #5087：失败终态存量自愈——把「最新流水线事件已 failed、无在跑节点、
+            # 但 issue.status 仍 active/processing」的卡片回填为 failed，使列表/详情同源。
+            try:
+                from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
+                _rec = await _aio.to_thread(reconcile_failed_issue_statuses)
+                cleaned += int((_rec or {}).get("updated") or 0)
+            except Exception as e:
+                log.warning(f"Event sweeper failed-status reconcile skipped: {e}")
             try:
                 from src.domains.runtime.im.bot_lease import purge_stale_instances
                 cleaned += await _aio.to_thread(purge_stale_instances, older_than_hours=24)
