@@ -369,7 +369,12 @@ def test_stats_top_n_is_decoupled_from_page_size():
     assert "FEEDBACK_PAGE_SIZE_DEFAULT" not in assign[0], \
         "Top-N 不得复用分页默认值：改分页默认值会隐式改变统计口径"
 
-    # 出处可核验：help/api 的契约登记与常量一致
+    # 出处可核验 A：注释锚定到需求侧决策（Issue #4588 的需求补充），不是「先定数再写成契约」
+    head_src = src[:src.index("STATS_VERSION_TOP_N")]
+    assert "#4588" in head_src[-600:], \
+        "Top-N 取值必须锚定 Issue #4588 的需求补充（决策口径），不能只靠本 PR 自建文档"
+
+    # 出处可核验 B：help/api 的登记与常量一致
     doc = pathlib.Path(fb.__file__).resolve().parents[4] / "help/api/17-feedback.md"
     text = doc.read_text(encoding="utf-8")
     assert f"最多 {fb.STATS_VERSION_TOP_N} 个桶" in text, \
