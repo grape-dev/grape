@@ -268,3 +268,50 @@ def test_same_repo_key_helper():
     assert same_repo_key("gitcode:o/r", "github:o/r") is False   # 跨平台同名仓必须区分
     assert same_repo_key("gitcode:o/r", "gitcode:o/r2") is False
     assert same_repo_key("", "gitcode:o/r") is False
+
+# ===== 架构评审整改（F1/F2/F3）=====
+
+def test_user_scope_403_builder_has_imports():
+    """F1：runtime 角色标签依赖的 403 构造必须能求值（曾经缺 USER_SCOPE 导入 → NameError/500）。"""
+    from fastapi import HTTPException
+    from src.api.deps import _check_runtime_owner_or_admin
+
+    tk_user = {"id": 1, "auth_type": "session_token", "repo_key": "gitcode:example-org/demo"}
+    try:
+        _check_runtime_owner_or_admin(1, tk_user)
+    except HTTPException as exc:
+        assert exc.status_code == 403
+        detail = exc.detail
+        assert detail.get("error_code") == "CAPABILITY_REQUIRED"
+        assert detail.get("capability")
+        assert detail.get("message")
+    else:
+        raise AssertionError("session token must be rejected by runtime owner/admin guard")
+
+
+def test_market_and_skills_reads_reject_cross_repo_session():
+    """F2：改判 dual 的三个读端点必须走会话感知 repo 入口，且缺省回落绑定仓库。"""
+    tk = _mint_tk("gitcode:grape-dev/grape", "t-read-scope-cross-2")
+    h = {"Authorization": f"Bearer {tk}"}
+    with TestClient(app) as c:
+        for path in ("/api/scenes/market", "/api/scenes/skills/issue"):
+            r = c.get(path, params={"repo": "other/repo", "scope": "repo"}, headers=h)
+            assert r.status_code == 403, (path, r.status_code, r.text)
+            assert r.json()["detail"]["error_code"] == "REPO_OUT_OF_SESSION_SCOPE"
+        r = c.get("/api/scenes/market/1/applied", params={"owner": "other", "repo": "repo"}, headers=h)
+        assert r.status_code == 403, r.text
+        assert r.json()["detail"]["error_code"] == "REPO_OUT_OF_SESSION_SCOPE"
+        # 缺省 repo 时回落绑定仓库，不再因为 app_current_repo() 恒 None 而拿不到本仓技能
+        assert c.get("/api/scenes/skills/issue", headers=h).status_code == 200
+        assert c.get("/api/scenes/market", params={"scope": "repo"}, headers=h).status_code == 200
+
+
+def test_bare_repo_matches_non_gitcode_bound_session():
+    """F3：绑定 github:o/r 的会话按契约传无前缀 repo=o/r 不应被判越权（provider 归一）。"""
+    tk = _mint_tk("github:grape-dev/grape", "t-read-scope-gh")
+    h = {"Authorization": f"Bearer {tk}"}
+    with TestClient(app) as c:
+        r = c.get("/api/scenes/skills/issue", params={"repo": "grape-dev/grape"}, headers=h)
+        assert r.status_code != 403, (r.status_code, r.text)
+        r = c.get("/api/scenes", params={"repo": "grape-dev/grape"}, headers=h)
+        assert r.status_code != 403, (r.status_code, r.text)
