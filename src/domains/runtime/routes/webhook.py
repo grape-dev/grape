@@ -749,7 +749,8 @@ def _qa_verdict_dispatch_markers(gate: dict) -> dict:
 
 
 def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
-                                  gate: dict, pr_number) -> JSONResponse:
+                                  gate: dict, pr_number,
+                                  source_seq: int = 0) -> JSONResponse:
     """Issue #5034：最新 QA verdict/head 对齐门禁命中响应（先留痕，再返回）。
 
     命中语义：
@@ -804,7 +805,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
              f"agent={agent_name} pr=#{pr_number} reason={reason}")
     return _a2a_skip_response(
         skipped, agent=agent_name, reason=reason, extra=extra,
-        error_code=error_code, repo_key=repo_key)
+        error_code=error_code, repo_key=repo_key, source_seq=int(source_seq or 0))
 
 
 _A2A_SKIP_REASON_STATIC = {
@@ -4332,7 +4333,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             if agent_name == "coding" and _qa_dispatch_gate.get("action") in ("block", "dedupe"):
                 return _a2a_stamp_degraded(_a2a_qa_verdict_skip_response(
                     repo_key, issue_number, agent_name,
-                    _qa_dispatch_gate, pr_number), _a2a_degraded)
+                    _qa_dispatch_gate, pr_number, source_seq=_source_seq), _a2a_degraded)
             _down = find_running_downstream(
                 repo_key, issue_number, agent_name, _guard_scene, _guard_nodes,
                 exclude_seq=_a2a_ref_seq)
