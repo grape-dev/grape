@@ -13807,3 +13807,23 @@ register_migration(
     fn=_fn_add_agent_tasks_issue3635_columns,
     post_check=_postcheck_agent_tasks_issue3635_columns,
 )
+
+# ===== Issue #4526：安装期模型门降级后的「模型对齐状态」落库（202611270006）=====
+# worker 自升级此前把「模型名 vs 网关 /v1/models」接成整机硬门，一处配置漂移即停版；
+# 修复后安装期只 WARN，结论随注册上报，平台落 agent_runtimes.model_alignment /
+# model_alignment_reason / model_checked_at 三列（misaligned 只把该引擎 healthy 置 0）。
+# 版本号 202611270006：基线 weekly-13-zj 尖端已占 202611270001/003/004/005（005 =
+# feedback-issue-dedupe-quota），取号前已 fetch + grep 核对，按 #3759 口径顺延一个空闲号；
+# 同号会被台账判「已执行」而永久跳过 DDL。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
+from src.domains.runtime.migrations.model_alignment_columns import (  # noqa: E402
+    add_model_alignment_columns as _fn_model_alignment_columns,
+    verify_model_alignment_columns as _post_model_alignment_columns,
+)
+register_migration(
+    version="202611270006",
+    name="issue4526-model-alignment-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_model_alignment_columns,
+    post_check=_post_model_alignment_columns,
+)

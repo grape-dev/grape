@@ -4927,27 +4927,59 @@ def get_agent_runtimes(scope: str | None = "global", owner_id: str = "") -> list
     return _rows_to_runtimes(_rt.read_all_any("runtimes_by_scope", (scope, owner_id)))
 
 def _rows_to_runtimes(rows) -> list[dict]:
-    """将 DB 行列表转为 runtime dict 列表（供 get_agent_runtimes / paged 复用）。"""
+    """将 DB 行列表转为 runtime dict 列表（供 get_agent_runtimes / paged 复用）。
+
+    Issue #4526 复审 Critical：取下标一律查 ``RUNTIME_COL_INDEX``（runtime 域的列序
+    唯一真源，写侧 SQL 也由同一个 ``_RUNTIME_COLS`` 元组拼），**不在这里写死数字**。
+    此前这里写死 ``r[28..30]``，而两路查询实际只有 30 列（``engine_uid=26``、
+    ``model_alignment=27``、``reason=28``、``checked_at=29``，且从未 SELECT
+    ``credential_uid``）→ 出口 ``credential_uid`` 取到 ``model_alignment`` 值、
+    ``model_alignment_reason`` 取到时间戳，B 档「平台可查询」验收不成立。
+    """
     # AIShell 显示名（2026-10-13）：出口统一转换 name/display_name（内部键不变）
     from src.domains.runtime.public import to_display as _td
+    from src.domains.runtime.public import RUNTIME_COL_INDEX as _rci
+
+    def _col(r, name, default=""):
+        """按列名取行内值；旧库/短行（缺列）→ default，不越界。"""
+        idx = _rci.get(name)
+        if idx is None or len(r) <= idx:
+            return default
+        value = r[idx]
+        return default if value is None else value
+
+    def _json_col(r, name, default):
+        raw = _col(r, name)
+        return json.loads(raw) if raw else default
+
     return [
-        {"id": r[0], "name": _td(r[1]), "display_name": _td(r[2] or r[1]), "installed": bool(r[3]),
-         "cli_path": r[4], "version": r[5], "healthy": bool(r[6]),
-         "pip_package": r[7], "updated_at": r[8], "scope": r[9], "owner_id": r[10],
-         "credential_id": r[11] or 0, "status": r[12] or "", "last_seen_at": r[13],
-         "local_skills": json.loads(r[14] or "[]") if r[14] else [],
-         "skill_scan_result": json.loads(r[15] or "[]") if r[15] else [],
-         "agent_tags": json.loads(r[16]) if r[16] else [],
-         "host_name": r[17] or "",
-         "max_concurrent": r[18] or 20,
-         "scene_tags": json.loads(r[19]) if r[19] else ["default"],
-         "alias": r[20] or "",
-         "worker_version": r[21] or "",
-         "org_id": r[22] or 0,
-         "spawn_fail_degraded_at": r[23] or "",
-         "detached_from_scenes_at": r[24] or "",
-         "probe_spawn_fail_count": int(r[25] or 0) if len(r) > 25 else 0,
-         "engine_uid": r[26] if len(r) > 26 else "" or "", "credential_uid": r[27] if len(r) > 27 else "" or ""}
+        {"id": r[0], "name": _td(_col(r, "name")),
+         "display_name": _td(_col(r, "display_name") or _col(r, "name")),
+         "installed": bool(_col(r, "installed", 0)),
+         "cli_path": _col(r, "cli_path"), "version": _col(r, "version"),
+         "healthy": bool(_col(r, "healthy", 0)),
+         "pip_package": _col(r, "pip_package"), "updated_at": _col(r, "updated_at"),
+         "scope": _col(r, "scope"), "owner_id": _col(r, "owner_id"),
+         "credential_id": _col(r, "credential_id", 0) or 0,
+         "status": _col(r, "status"), "last_seen_at": _col(r, "last_seen_at"),
+         "local_skills": _json_col(r, "local_skills", []),
+         "skill_scan_result": _json_col(r, "skill_scan_result", []),
+         "agent_tags": _json_col(r, "agent_tags", []),
+         "host_name": _col(r, "host_name"),
+         "max_concurrent": _col(r, "max_concurrent", 0) or 20,
+         "scene_tags": _json_col(r, "scene_tags", ["default"]),
+         "alias": _col(r, "alias"),
+         "worker_version": _col(r, "worker_version"),
+         "org_id": _col(r, "org_id", 0) or 0,
+         "spawn_fail_degraded_at": _col(r, "spawn_fail_degraded_at"),
+         "detached_from_scenes_at": _col(r, "detached_from_scenes_at"),
+         "probe_spawn_fail_count": int(_col(r, "probe_spawn_fail_count", 0) or 0),
+         "engine_uid": _col(r, "engine_uid"),
+         "credential_uid": _col(r, "credential_uid"),
+         # Issue #4526：模型对齐状态（worker 注册上报；旧库/旧 worker 缺列恒空串）
+         "model_alignment": _col(r, "model_alignment"),
+         "model_alignment_reason": _col(r, "model_alignment_reason"),
+         "model_checked_at": _col(r, "model_checked_at")}
         for r in rows
     ]
 

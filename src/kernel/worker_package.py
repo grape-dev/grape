@@ -122,6 +122,10 @@ MANIFEST = [
     # S112/D84：engine/service.py 与 api/session_store.py 顶层 import
     # src.domains.runtime.vcs；缺该目录存量 worker 升级后启动即 ModuleNotFoundError。
     "src/domains/runtime/vcs/",
+    # Issue #4526（A③）：安装期失败文案引用的部署规范必须在设备侧可读。此前只存在于
+    # 仓库里（MANIFEST 不含 docs/），设备 ls 不到 → 文案指向一份不存在的文档。
+    # 单文件随包携带（绝不整目录引入，防配置/凭据扩散）。
+    "docs/deployment/model-gateway-alignment.md",
 
     # grape CLI 已拆为独立项目 grape-cli（gitcode.com/grape-dev/grape-cli），
     # 由 install-worker.sh 以 pip git 方式安装（2026-09-08 起不再随包内置）

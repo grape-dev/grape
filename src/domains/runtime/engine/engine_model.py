@@ -635,6 +635,9 @@ def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None
 # ===== Issue #3820：opencode 模型名对齐校验（启动/注册 + 探活共用）=====
 
 MODEL_CHECK_DISABLED_ENV = "GRAPE_MODEL_CHECK_DISABLED"
+#: 逃生门命中时 CLI 的固定打印行（Issue #4526：安装脚本据此判定「已跳过」而非「通过」，
+#: 验收要求「不得静默通过」——文案本身即契约，改动需同步 install-worker.sh 的 grep）
+MODEL_CHECK_SKIPPED_MARKER = "模型检查已跳过（人工指定）"
 #: opencode provider 的 apiKey 插值语法 `{env:VAR}`（与 `${VAR}` 两种形态都解析）
 _OPENCODE_ENV_REF = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
 _TRUTHY = ("1", "true", "yes", "on")
@@ -1123,9 +1126,15 @@ def _print_check_result(cfg: dict, result: dict) -> int:
     st = result.get("status")
     if st == "misaligned":
         print("[model-check] FAILED: configured model name(s) not in gateway /v1/models list.")
-        print("[model-check] Fix: edit model.default / model_aliases in %s to a model from the "
-              "available list above (see docs/deployment/model-gateway-alignment.md), or switch "
-              "to a key that covers them." % cfg.get("config_path", "config.yaml"))
+        print("[model-check] Scope: 仅影响 hermes 引擎 this config belongs to; other engines on this "
+              "machine and the worker code upgrade are NOT affected.")
+        print("[model-check] Fix: edit model.default / model_aliases / custom_providers in %s to a model "
+              "from the available list above (see docs/deployment/model-gateway-alignment.md, shipped "
+              "inside the worker package), or switch to a key that covers them."
+              % cfg.get("config_path", "config.yaml"))
+        print("[model-check] Emergency bypass: set %s=1 to skip this check for one install; the skip is "
+              "always printed explicitly (%s), never silent."
+              % (MODEL_CHECK_DISABLED_ENV, MODEL_CHECK_SKIPPED_MARKER))
         return 1
     if st == "no_validatable_target":
         print("[model-check] Warning: nothing to validate (no resolvable gateway target in config)")
@@ -1143,6 +1152,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("usage: python -m src.runtime.engine_model --check [--hermes-home <dir>]")
         return 2
+    # Issue #4526（A 档）：安装期逃生门必须在 CLI 入口生效。
+    # 此前 GRAPE_MODEL_CHECK_DISABLED 只在 validate_engine_model / probe_engine_model_call
+    # 生效，`--check`（安装脚本唯一入口）不读该变量 → 逃生门对安装期实际无效。
+    # 命中时显式打印固定文案（不得静默通过），退出码 0 让安装继续。
+    if _model_check_disabled():
+        print("[model-check] SKIPPED: %s - %s=1 was set manually; install continues and the "
+              "misalignment (if any) is reported per engine at registration/dispatch."
+              % (MODEL_CHECK_SKIPPED_MARKER, MODEL_CHECK_DISABLED_ENV))
+        return 0
     cfg = read_hermes_model_config(hermes_home)
     if cfg is None:
         home = hermes_home or os.path.expanduser(os.environ.get(HERMES_HOME_ENV, "~/.hermes"))

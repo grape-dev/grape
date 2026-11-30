@@ -71,7 +71,18 @@ _RUNTIME_COLS = (
     # Issue #4349：/runtimes 详情需透出 DB 行 engine_uid（与 _rows_to_runtimes
     # r[26] 既有口径对齐；此前两路 SELECT 均缺列，出口恒空串）。
     "engine_uid",
+    # Issue #4526：模型对齐状态（worker 注册上报；平台可查询/展示）
+    "model_alignment", "model_alignment_reason", "model_checked_at",
+    # Issue #4526 复审 Critical：`_rows_to_runtimes` 一直承诺出口 credential_uid
+    # （agent_runtimes.credential_uid，#646 列），但两路 SELECT 从没取过该列——出口
+    # 恒空，且新增三列后该键盘位落到 `model_alignment`。补在**队尾**（不插中间，
+    # 既有下标不位移），并让读写两侧共用下方 RUNTIME_COL_INDEX 取下标。
+    "credential_uid",
 )
+
+#: 列名 → 行内下标（行序唯一真源）。写侧 SQL 由本元组拼、读侧下标由本映射取，
+#: 两侧不可能再各写一份数字而下标错位（Issue #4526 复审 Critical 的成因）。
+RUNTIME_COL_INDEX = {name: idx for idx, name in enumerate(_RUNTIME_COLS)}
 
 
 def list_runtimes_rows(scope: str | None = "global", owner_id: str = "") -> list[tuple]:
@@ -3589,18 +3600,10 @@ _ANY_QUERIES: dict[str, str] = {
         + str(_SKILL_RELATED_POOL_SIZE) + ""),
     # agent_runtimes
     "runtimes_all": (
-        "SELECT id, name, display_name, installed, cli_path, version, healthy, pip_package, "
-        "updated_at, scope, owner_id, credential_id, status, last_seen_at, local_skills, "
-        "skill_scan_result, agent_tags, host_name, max_concurrent, scene_tags, alias, "
-        "worker_version, org_id, spawn_fail_degraded_at, detached_from_scenes_at, "
-        "probe_spawn_fail_count, engine_uid FROM agent_runtimes ORDER BY name"),
+        f"SELECT {', '.join(_RUNTIME_COLS)} FROM agent_runtimes ORDER BY name"),
     "runtimes_by_scope": (
-        "SELECT id, name, display_name, installed, cli_path, version, healthy, pip_package, "
-        "updated_at, scope, owner_id, credential_id, status, last_seen_at, local_skills, "
-        "skill_scan_result, agent_tags, host_name, max_concurrent, scene_tags, alias, "
-        "worker_version, org_id, spawn_fail_degraded_at, detached_from_scenes_at, "
-        "probe_spawn_fail_count, engine_uid FROM agent_runtimes WHERE scope=? AND (owner_id=? OR owner_id='') "
-        "ORDER BY name"),
+        f"SELECT {', '.join(_RUNTIME_COLS)} FROM agent_runtimes "
+        "WHERE scope=? AND (owner_id=? OR owner_id='') ORDER BY name"),
     "runtime_id_local_direct": (
         "SELECT id FROM agent_runtimes WHERE lower(name)=? AND credential_id=0 AND installed=1 "
         "ORDER BY id LIMIT 1"),

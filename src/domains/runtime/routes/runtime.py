@@ -1374,6 +1374,16 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     c, rid, name, rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None)
             except Exception as _pc_e:
                 log.warning(f"register: llm provider check failed for {name}: {_pc_e}")
+            # Issue #4526（B 档）：模型对齐结论落库——worker 对 hermes/opencode 上报
+            # model_alignment{status,reason,checked_at,consecutive_failures}；misaligned
+            # 只把该引擎 healthy=0（服务端不派单），同机其它引擎与代码升级不受影响。
+            try:
+                from src.domains.runtime.engine import model_alignment as _ma_reg
+                _ma_reg.apply_registration_state(
+                    c, rid, name,
+                    rt.get("model_alignment") if isinstance(rt.get("model_alignment"), dict) else None)
+            except Exception as _ma_e:
+                log.warning(f"register: model alignment apply failed for {name}: {_ma_e}")
             # Issue #1011：锚快照持久化（engine_type/provider_id/template_id/
             # provider_uid/template_uid 五列，001 迁移加列）——派生源修正后
             # 存量行可离线重算（002 重派派生迁移消费）；未迁移旧库缺列时降级跳过。

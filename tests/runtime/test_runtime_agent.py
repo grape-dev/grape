@@ -133,7 +133,9 @@ class TestDiscoverLocalRuntimes:
             with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="opencode 1.0\n")):
                 # Issue #3820：注册校验会读宿主 ~/.config/opencode/opencode.json 并访问网关，
                 # 单测必须隔离宿主配置（否则健康的断言依赖机器环境）。
-                with patch.object(ra, "_validate_opencode_registration", return_value=""):
+                with patch.object(ra, "_validate_engine_model_registration",
+                                  return_value={"engine": "opencode", "status": "skipped",
+                                                "message": ""}):
                     out = ra._discover_local_runtimes()
         assert out[0]["name"] == "opencode"
         assert out[0]["healthy"] is True

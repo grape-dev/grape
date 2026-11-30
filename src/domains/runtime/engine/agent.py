@@ -1984,29 +1984,83 @@ def _env_int(name, default):
         return int(default)
 
 
-def _validate_opencode_registration() -> str:
-    """注册阶段模型校验（Issue #3820）。
+def _validate_engine_model_registration(engine_name: str) -> dict:
+    """注册阶段模型校验（Issue #3820 opencode / Issue #4526 hermes 同口径）。
 
-    misaligned（配置模型名不在 `/v1/models` 可用列表）→ 返回差异文案并大声告警，
-    调用方据此把 healthy 置 False（= 拒绝健康注册，服务端不再派单）；
-    网关不可达/无配置/已关闭 → 返回空串放行（风险缓解：不误拒）。
+    misaligned（配置模型名不在 `/v1/models` 可用列表）→ 返回 `status=misaligned`
+    与差异文案，调用方把**该引擎** healthy 置 False（只拦受影响引擎，不影响同机
+    其它引擎，也不影响代码升级）；网关不可达/无配置/已关闭 → 放行（不误拒）。
+    校验器自身故障按 skipped 上报（不得阻断注册）。
     """
+    name = str(engine_name or "").strip().lower()
     try:
         from src.domains.runtime.engine.registry import validate_registration_model
-        res = validate_registration_model("opencode")
+        res = validate_registration_model(name)
     except Exception as e:  # noqa: BLE001 - 校验自身故障不得阻断注册
-        log.warning(f"opencode model registration check failed: {e}")
-        return ""
-    status = res.get("status")
+        log.warning(f"{name} model registration check failed: {e}")
+        return {"engine": name, "status": "skipped", "message": f"check failed: {e}"}
+    status = str(res.get("status") or "skipped")
     message = str(res.get("message") or "")
     if status == "misaligned":
-        log.error(f"[model-check] opencode 拒绝健康注册：{message}")
-        return message or "opencode 配置模型名不在网关可用列表"
-    if status == "unreachable":
+        log.error(f"[model-check] {name} 拒绝健康注册（仅该引擎受影响）：{message}")
+    elif status == "unreachable":
         log.warning(f"[model-check] {message}")
     elif status == "ok":
         log.info(f"[model-check] {message}")
-    return ""
+    return {"engine": name, "status": status, "message": message}
+
+
+def _model_gate_state_file_candidates() -> list[str]:
+    """安装期模型门状态文件候选路径（Issue #4526 C 档）。
+
+    `install-worker.sh` 写 `<CFG_DIR>/model_gate_failures`：普通用户 = `~/.grape`，
+    root = `/etc/grape`，沙箱 = `<INSTALL_DIR>/etc`；worker 进程的 HOME 与安装期
+    可能不同，故按候选列表取第一个存在的文件。
+    """
+    name = "model_gate_failures"
+    out: list[str] = []
+    env_path = (os.environ.get("GRAPE_MODEL_GATE_STATE_FILE") or "").strip()
+    if env_path:
+        out.append(env_path)
+    try:
+        from src.domains.runtime.engine.os_adapter import config_dir
+        out.append(os.path.join(config_dir(), name))
+    except Exception:
+        pass
+    # 沙箱/自定义安装形态：`install-worker.sh:208` 的 `CFG_DIR="$INSTALL_DIR/etc"`。
+    # 安装目录优先取显式 `RUNTIME_INSTALL_DIR`，否则按本模块位置回推（与
+    # `agent._auto_upgrade` 同口径：engine/ → runtime/ → domains/ → src/ → 安装根）。
+    install_dir = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()
+    if not install_dir:
+        # engine/ → runtime/ → domains/ → src/ → 安装根（与 `_auto_upgrade` 同口径）
+        install_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))))))
+    out.append(os.path.join(install_dir, "etc", name))
+    out.append(os.path.join("/etc/grape", name))
+    return out
+
+
+def _model_gate_consecutive_failures() -> int:
+    """读安装期「同因连续失败」计数（首列数字）；读不到 → 0（不影响注册）。"""
+    for path in _model_gate_state_file_candidates():
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as f:
+                head = (f.readline() or "").split("\t")[0].strip()
+            return max(0, int(head)) if head.isdigit() else 0
+        except Exception:
+            continue
+    return 0
+
+
+def _model_alignment_payload(status: str, message: str) -> dict:
+    """注册上报的模型对齐结论（落 agent_runtimes.model_alignment 三列）。"""
+    from datetime import datetime, timezone
+    return {"status": str(status or "skipped"),
+            "reason": str(message or "")[:255],
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "consecutive_failures": _model_gate_consecutive_failures()}
 
 
 def _discover_local_runtimes() -> list[dict]:
@@ -2038,11 +2092,20 @@ def _discover_local_runtimes() -> list[dict]:
         # hermes：ACP 握手通过才算真健康（失败只诊断，不自动补装）
         if healthy and (r["name"] or "").lower() == "hermes":
             healthy = _ensure_hermes_acp(cli)
-        # Issue #3820：opencode 模型名 vs /v1/models 校验——misaligned → healthy=False
-        # （服务端 engine_select 只挑 healthy，等价拒绝健康注册）并输出差异。
-        if healthy and (r["name"] or "").lower().startswith("opencode"):
-            if _validate_opencode_registration():
+        # Issue #3820 / #4526：模型名 vs /v1/models 校验——misaligned → 该引擎
+        # healthy=False（服务端 engine_select 只挑 healthy，等价拒绝健康注册），
+        # 结论同时随注册上报（agent_runtimes.model_alignment，平台可查询）。
+        # hermes 与 opencode 同口径：只拦受影响引擎，其它引擎与代码升级不受影响。
+        _model_alignment = None
+        _engine_lname = (r["name"] or "").strip().lower()
+        if healthy and (_engine_lname.startswith("opencode") or _engine_lname == "hermes"):
+            _engine_key = "opencode" if _engine_lname.startswith("opencode") else "hermes"
+            _reg_res = _validate_engine_model_registration(_engine_key)
+            _reg_status = str(_reg_res.get("status") or "")
+            _reg_msg = str(_reg_res.get("message") or "")
+            if _reg_status == "misaligned":
                 healthy = False
+            _model_alignment = _model_alignment_payload(_reg_status, _reg_msg)
         # Issue #4346：LLM provider 前置校验——本地配置明确缺 provider 时拒绝健康
         # 注册（派发期不会再收到 `No LLM provider configured` 500）；结果随注册上报，
         # 服务端落 llm_provider_ok=0 并把存量引擎摘出调度池。
@@ -2070,7 +2133,7 @@ def _discover_local_runtimes() -> list[dict]:
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
                     "installed": r.get("installed", False), "backend_capability": _cap,
-                    "llm_provider": _llm_state})
+                    "llm_provider": _llm_state, "model_alignment": _model_alignment})
     return out
 
 
@@ -5893,31 +5956,41 @@ def _check_opencode_api_keys():
 
 
 def _check_opencode_model_alignment():
-    """启动早期模型名对齐校验（Issue #3820）。
+    """启动早期模型名对齐校验（Issue #3820 opencode / Issue #4526 hermes）。
 
     配置模型名不在网关 key 的 `/v1/models` 可用列表 → 启动日志即输出「配置模型名 vs
     可用列表」差异（后续 `_discover_local_runtimes` 会把该引擎以 healthy=False 注册，
-    等价拒绝健康注册）。网关不可达/无配置只告警，不阻断 worker 启动——同机其它引擎
-    与运维离线场景不受影响。
+    等价拒绝健康注册，且只拦该引擎）。网关不可达/无配置只告警，不阻断 worker 启动——
+    同机其它引擎与运维离线场景不受影响。
     """
+    for _engine in ("opencode", "hermes"):
+        _check_one_engine_model_alignment(_engine)
+
+
+def _check_one_engine_model_alignment(engine_name: str):
+    """单引擎启动期模型对齐校验（日志只诊断，不阻断启动）。"""
     try:
         from src.domains.runtime.engine.registry import validate_registration_model
-        res = validate_registration_model("opencode")
+        res = validate_registration_model(engine_name)
     except Exception as e:  # noqa: BLE001 - 启动检查失败不得阻断 worker
-        log.warning(f"[model-check] opencode 模型校验执行失败（跳过）：{e}")
+        log.warning(f"[model-check] {engine_name} 模型校验执行失败（跳过）：{e}")
         return
     status = res.get("status")
     message = str(res.get("message") or "")
     if status == "misaligned":
-        log.error(f"[model-check] 配置模型名不在网关可用列表，opencode 将拒绝健康注册：{message}")
-        log.error("[model-check] 修复：把 ~/.config/opencode/opencode.json 的 model/provider "
-                  "改为可用列表中的模型，或换用覆盖该模型的 key")
+        log.error(f"[model-check] 配置模型名不在网关可用列表，{engine_name} 将拒绝健康注册（仅该引擎）：{message}")
+        if engine_name.startswith("opencode"):
+            log.error("[model-check] 修复：把 ~/.config/opencode/opencode.json 的 model/provider "
+                      "改为可用列表中的模型，或换用覆盖该模型的 key")
+        else:
+            log.error("[model-check] 修复：把 ~/.hermes/config.yaml 的 model.default / "
+                      "model_aliases / custom_providers 改为可用列表中的模型，或换用覆盖该模型的 key")
     elif status == "unreachable":
         log.warning(f"[model-check] {message}")
     elif status == "ok":
         log.info(f"[model-check] {message}")
     else:
-        log.info(f"[model-check] opencode 模型校验跳过：{message}")
+        log.info(f"[model-check] {engine_name} 模型校验跳过：{message}")
 
 
 def _start_cli_version_check(log_sink=None):
