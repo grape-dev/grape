@@ -10,6 +10,8 @@
 import json
 from unittest import mock
 
+import pytest
+
 from src.kernel.session_manager import db, db_lock
 
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
@@ -111,3 +113,41 @@ class TestA2APrAnchor5129(A2AGuardTestBase):
         payload = json.loads(row[2] or "{}")
         assert payload.get("issue_number") == "5"
         assert payload.get("pr_number") == "903"
+
+
+def _load_a2a_handoff_schema():
+    import os
+    root = os.path.join(os.path.dirname(__file__), "..", "..")
+    with open(os.path.join(root, "contracts", "a2a_handoff.schema.json"),
+              encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_contract_accepts_pr_only_anchor():
+    """Issue #5129 发布契约：payload.required 放宽为 repository + 至少一个锚点。"""
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = _load_a2a_handoff_schema()
+    # 仅 pr_number（PR 无关联 Issue 的合法请求）必须过契约校验
+    jsonschema.validate({"agent": "coding",
+                         "payload": {"repository": "o/r", "pr_number": "123"}},
+                        schema)
+    jsonschema.validate({"agent": "coding",
+                         "payload": {"repository": "o/r", "pr_number": 123}},
+                        schema)
+    # issue_number / pr_number 同在仍合法
+    jsonschema.validate({"agent": "coding",
+                         "payload": {"repository": "o/r", "issue_number": "5",
+                                     "pr_number": "5"}},
+                        schema)
+
+
+def test_contract_rejects_missing_anchor_and_repository():
+    """Issue #5129 发布契约：无任何锚点仍需拒绝。"""
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = _load_a2a_handoff_schema()
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"agent": "coding",
+                             "payload": {"repository": "o/r"}}, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"agent": "coding",
+                             "payload": {"pr_number": "123"}}, schema)
