@@ -29,7 +29,8 @@ from fastapi import APIRouter, HTTPException, Depends, Query, File, UploadFile, 
 
 from pydantic import BaseModel
 from src.kernel.auth_sdk.auth_token import is_takeover_session
-from src.api.auth_caps import TAKEOVER, is_worker_session
+from src.api.auth_caps import (REPO_SESSION, REVIEW_ACTION, TAKEOVER,
+                                has_capability, has_scope, is_worker_session)
 
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
@@ -2323,17 +2324,21 @@ def _session_devops_issue(issue_id: int, user: dict, allow_takeover_review: bool
     """
     from src.kernel.session_manager import db as _db, db_lock as _dl
     from src.kernel.repo_key import to_repo_key, parse_repo_key
-    _auth = user.get("auth_type") or ""
     # QA round-10 F1（A9）：tko_ 仅在显式 allow_takeover_review=True 的端点
-    # （review-pass/reject）放行；其余共享调用点（pending-review 等）不开放
-    # ——auth_caps AGENT_SELF 能力位只认 tk_。
-    if _auth == "takeover" and not allow_takeover_review:
+    # （review-pass/reject）放行；其余共享调用点（pending-review 等）不开放。
+    # S-2：判定走能力位 + 动作 scope，不再比 auth_type 字符串。
+    if is_takeover_session(user) and not allow_takeover_review:
         raise HTTPException(status_code=403, detail={
             "code": 403,
             "message": "仅会话 token（tk_）可调用（tko_ 能力仅覆盖 review-pass/reject 审核决策）"})
-    if _auth not in ("session_token", "takeover"):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）或接管 token（tko_）可调用（Agent 执行期 / 端云接管）"})
-    if _auth == "takeover":
+    if not has_capability(user, REPO_SESSION):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "仅会话 token（tk_）或接管 token（tko_）可调用（Agent 执行期 / 端云接管）"})
+    if not has_scope(user, REVIEW_ACTION):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "review_scope_denied",
+            "message": "会话 token 缺少 review:decide 动作 scope"})
+    if is_takeover_session(user):
         # Issue #4359：接管 token 的 review-pass/reject 扩权（fail-closed 三重校验）——
         # ① 自己名下 active 接管会话；② 会话仓库与目标 issue 同仓；③ 会话绑定的就是该 issue。
         # target=done 仍 400（调用点闸）——接管也不给终态通道。
