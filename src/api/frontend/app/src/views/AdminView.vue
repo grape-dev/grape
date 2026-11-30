@@ -68,10 +68,6 @@
           <a :class="{ act: view === 'lwl' }" @click="showLoginWhitelist"
             ><span class="ic">🔐</span><span>{{ t('nav.login_whitelist') }}</span></a
           >
-          <div class="grp">{{ t('nav.feedback_mgmt') }}</div>
-          <a :class="{ act: view === 'feedback' }" @click="view = 'feedback'"
-            ><span class="ic">💬</span><span>{{ t('nav.feedback') }}</span></a
-          >
           <div class="grp">Account</div>
           <a @click="openPwdModal('self')"
             ><span class="ic">🔑</span><span>{{ t('nav.change_password') }}</span></a
@@ -107,7 +103,6 @@
             <b v-else-if="view === 'lwl'">{{ t('login_whitelist.title') }}</b>
             <b v-else-if="view === 'channels'">{{ t('nav.channels') }}</b>
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
-            <b v-else-if="view === 'feedback'">{{ t('nav.feedback') }}</b>
           </div>
           <div v-if="view === 'users'" class="tb-tools">
             <div class="search-wrap">
@@ -127,7 +122,6 @@
 
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
-        <AdminFeedback v-if="view === 'feedback'" :api="api" class="ct" />
         <div v-if="view === 'cfg'" class="ct">
           <div class="card">
             <div class="card-h">
@@ -527,7 +521,6 @@ import { reactive, ref, computed } from 'vue'
 import AdminChannels from './AdminChannels.vue'
 import AdminPlatforms from './AdminPlatforms.vue'
 // Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
-import AdminFeedback from './AdminFeedback.vue'
 
 const G = globalThis
 
@@ -660,8 +653,7 @@ async function api(path, opts) {
   const tk = getToken()
   if (tk && path.indexOf('/login') < 0) opts.headers['Authorization'] = 'Bearer ' + tk
   if (opts.body && typeof opts.body === 'object') opts.body = JSON.stringify(opts.body)
-  // Issue #4588：以 `/api/` 开头视为绝对路径——反馈管理端点（/api/feedback/list|stats）
-  // 自带 require_admin，不在管理台的 /api/admin 前缀下，不能二次拼前缀。
+  // 以 `/api/` 开头视为绝对路径：管理台之外的端点（自带鉴权）不能二次拼 /api/admin 前缀。
   const url = path.startsWith('/api/') ? path : '/api/admin' + path
   try {
     return await jsonFetch(url, opts)

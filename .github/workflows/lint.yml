@@ -572,7 +572,6 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_feedback_client_context.py \
                             tests/api/test_issue4588_feedback_client_context_migration.py
-          node tests/js/test_issue_4588_admin_feedback_paging.js
 
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现

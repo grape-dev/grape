@@ -12,9 +12,7 @@
     "auth_channels": "OAuth 登录渠道",
     "vcs_platforms": "代码托管平台",
     "channels": "登录渠道",
-    "platforms": "代码托管平台",
-    "feedback_mgmt": "运营",
-    "feedback": "问题反馈"
+    "platforms": "代码托管平台"
   },
   "login": {
     "subtitle": "系统管理 · 配置中心",
@@ -636,41 +634,5 @@
     "gitcode": "GitCode",
     "github": "GitHub",
     "gitee": "Gitee"
-  },
-  "feedback": {
-    "group_channel": "渠道分布",
-    "group_os": "系统分布",
-    "group_plugin_version": "插件版本分布",
-    "filter_channel": "渠道",
-    "filter_os": "系统",
-    "filter_plugin_version": "插件版本",
-    "filter_plugin_version_ph": "精确匹配，如 1.2.3",
-    "filter_status": "状态",
-    "filter_source": "来源",
-    "filter_all": "全部",
-    "filter_reset": "重置",
-    "search": "刷新",
-    "bucket_unknown": "未知",
-    "bucket_other": "其他版本（已截断）",
-    "total": "共 {total} 条",
-    "loading": "加载中…",
-    "empty": "暂无数据",
-    "no_results": "暂无符合条件的反馈",
-    "load_failed": "加载失败",
-    "col_title": "标题",
-    "col_status": "状态",
-    "col_channel": "渠道",
-    "col_os": "系统",
-    "col_plugin_version": "插件版本",
-    "col_source": "来源",
-    "col_created": "创建时间",
-    "source_user": "用户",
-    "source_agent": "Agent",
-    "prev": "上一页",
-    "next": "下一页",
-    "status_open": "待处理",
-    "status_in_progress": "处理中",
-    "status_resolved": "已解决",
-    "status_closed": "已关闭"
   }
 }
