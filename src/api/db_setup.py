@@ -467,9 +467,8 @@ CREATE TABLE IF NOT EXISTS session_api_tokens (
     user_id TEXT NOT NULL DEFAULT 0,
     token_sha256 TEXT NOT NULL,
     expires_at INTEGER NOT NULL DEFAULT 0,
-    -- worker=任务执行期会话凭据 / takeover=接管凭据（202611160001 引入；同步进基表
-    -- DDL，避免全新库/测试库只靠迁移补列，缺列即 1054 → 会话凭据全 401）
-    kind VARCHAR(16) NOT NULL DEFAULT 'worker'
+    -- 统一会话凭据 kind=session；tko_/tk_ 由前缀 + session_key 命名空间区分。
+    kind VARCHAR(16) NOT NULL DEFAULT 'session'
 )"""),
     # ===== 事件活跃守卫（duplicate-issue-opened-event-fix-design.md 方案 A/C）=====
     # 同一 (repo, issue, agent) 同一时刻只允许一条活跃事件；跨进程原子（PK 唯一约束，
@@ -4222,7 +4221,9 @@ def _fn_takeover_schema_v1() -> None:
         # strict=True：补列失败必须 raise（迁移不盖章、下次启动重试）。否则版本号被
         # 盖死而列永不创建，线上表现为「查询该列 1054 → 鉴权静默 401」
         #（2026-11-13 事故：session_api_tokens.kind 缺失导致所有 tk_ 会话凭据 401）。
-        _ensure_column(c, "session_api_tokens", "kind", "VARCHAR(16) NOT NULL DEFAULT 'worker'", strict=True)
+        _ensure_column(c, "session_api_tokens", "kind", "VARCHAR(16) NOT NULL DEFAULT 'session'", strict=True)
+        # S-1：kind 统一为 session；旧的 worker/takeover 值就地归并。
+        c.execute("UPDATE session_api_tokens SET kind='session' WHERE kind IN ('worker','takeover')")
         _ensure_column(c, "task_messages", "actor", "VARCHAR(128) NOT NULL DEFAULT 'agent'", strict=True)
         _ensure_column(c, "takeover_sessions", "token_issued_at", "INTEGER NOT NULL DEFAULT 0", strict=True)
         _ensure_column(c, "takeover_sessions", "handoff_seq", "INTEGER NOT NULL DEFAULT 0", strict=True)

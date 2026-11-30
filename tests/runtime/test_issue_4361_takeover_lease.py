@@ -690,7 +690,7 @@ def test_cancel_task_aborts_active_takeover_and_revokes_token(client):
     assert row[0] == "aborted", row
     assert row[1] in (None, "")
     key = takeover_session_key(task_id)
-    assert _get("SELECT COUNT(*) FROM session_api_tokens WHERE session_key=? AND kind='takeover'",
+    assert _get("SELECT COUNT(*) FROM session_api_tokens WHERE session_key=? AND kind='session'",
                 (key,))[0] == 0
 
 
