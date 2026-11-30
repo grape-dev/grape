@@ -9685,6 +9685,20 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
+# Issue #4909：A2A 派发 fingerprint 幂等台账表。注册式建表（同 #4385 判例：
+# 只进冻结老轨 _NEW_TABLES 对存量库无效 → 并发去重静默失效）。
+from src.domains.runtime.migrations.a2a_dispatch_fingerprint import (
+    ensure_a2a_dispatch_fingerprint_table as _ensure_a2a_fp_table,
+    verify_a2a_dispatch_fingerprint_table as _verify_a2a_fp_table,
+)
+register_migration(
+    version="202611280003",
+    name="ensure-a2a-dispatch-fingerprint-table",
+    kind="safe",
+    fn=_ensure_a2a_fp_table,
+    domains=("runtime",),
+    post_check=_verify_a2a_fp_table,
+)
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),

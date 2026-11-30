@@ -740,7 +740,9 @@ def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "
             "skill": r[11] if len(r) > 11 else "",
             # Issue #2050：末段完成时间（停滞判定输入；缺失时保持空串，
             # 由 compute_stall_state 明确判为 unknown，不回退 created_at）。
-            "completed_at": (r[13] or "") if len(r) > 13 else "",
+            # Issue #4909：created_at / completed_at 与 detail、events、派发台账
+            # 共用 normalize_event_time 单一时间口径，禁止一处归一另一处原样。
+            "completed_at": normalize_event_time(r[13]) if len(r) > 13 and r[13] else "",
             # Issue #4902 复审（规则 7）：保留原始 result，供终态推导使用；
             # summary 是展示标题，不能代替 result 判定 timeout/stalled。
             "result": (r[12] or "") if len(r) > 12 else "",
@@ -3902,6 +3904,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "is_subtask_mode": 0,
             "parent_issue_id": "",
             "events_count": len(_fb_events),
+            "attachments_count": 0,
             "latest_event": _fb_events[-1] if _fb_events else None,
             "events": _fb_events,
             "pipeline": _fb_pipeline,
@@ -3930,6 +3933,14 @@ def get_issue_detail(owner: str, repo: str, number: str,
         group_map = _group_events_by_issue(repo_keys, _nums)
         title_map = _issue_title_map(repo_keys, _nums)
     base = _assemble_issue(repo_keys, num, stage_map, status_map, group_map, title_map)
+    # Issue #4909：附件计数与列表卡片同源（仓库级批量映射 len），detail / list /
+    # events 三处口径一致，避免「列表 N 个、详情 M 个」的分裂。
+    try:
+        _att_batch = _issue_attachments_batch(repo_keys)
+        base["attachments_count"] = len(_att_batch.get(str(num), []))
+    except Exception as _att_e:  # noqa: BLE001 - 计数失败不阻断详情
+        log.warning(f"issues: detail attachments count failed #{num}: {_att_e}")
+        base["attachments_count"] = 0
     if _resolved["synced"]:
         # Issue #667 契约（test_issue_667_detail_fallback 断言）：仅「本次经 VCS 核实并补建」的
         # 响应带该存在性标志；后续命中内部行不再出现（区分「已登记」与「刚补建」）。

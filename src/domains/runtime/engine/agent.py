@@ -4349,7 +4349,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         _wt_view["task_id"] = _wt_view.get("task_id") or tid
         _wt_view["pr_number"] = (_wt_view.get("pr_number")
                                  or env.get("PR_NUMBER", "") or "")
-        prompt, _git_write = inject_git_write_context(_wt_view, env, prompt)
+        prompt, _git_write = inject_git_write_context(
+            _wt_view, env, prompt, token=_get_task_token(task))
         if _git_write and not _git_write.get("writable"):
             _gw_level, _gw_msg = describe_git_write_mode(_git_write)
             if _gw_level == "error":

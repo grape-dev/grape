@@ -648,6 +648,7 @@ def task_preflight(repo_key: str = Query(..., min_length=1),
         "error_code": f"{provider.upper()}_TOKEN_NOT_CONFIGURED",
         "message": f"当前用户未配置可用的 {provider} token；请先在设置中配置后再启动任务",
         "repo_key": rk,
+        "settings_endpoint": "/api/settings/credentials",
     })
 
 @router.post("/complete", operation_id="tasks_complete", summary="Self-report task complete", description="Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.")

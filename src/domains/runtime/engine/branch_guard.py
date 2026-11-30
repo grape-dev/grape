@@ -786,6 +786,10 @@ def _env_seconds(name: str, default: float) -> float:
 # 按 L2 登记为待测量项；可用下面两个 env 覆盖。
 _WORKFLOW_GIT_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_TIMEOUT", 15)
 _WORKFLOW_GIT_LONG_TIMEOUT = _env_seconds("GRAPE_WORKFLOW_GIT_LONG_TIMEOUT", 30)
+# Issue #4972 lease 对齐（B2 五源，2026-11-30 平台复审）：本地 git 探测复用
+# _WORKFLOW_GIT_TIMEOUT（同族常量，env 可覆盖）；fetch 触网走独立 env 上限，
+# <undecided: 需要 lease fetch p95 实测定值，暂以保守 60s 为 policy bound>。
+_LEASE_FETCH_TIMEOUT = _env_seconds("GRAPE_LEASE_FETCH_TIMEOUT", 60)
 
 
 def decide_workflow_scope_push(provider: str, workflow_files: list,
@@ -1035,6 +1039,113 @@ def resolve_remote_head(repo_key: str, head_branch: str, token: str = "") -> str
     except Exception as e:
         log.warning(f"branch guard ls-remote failed {repo_key}:{head_branch}: {e}")
         return ""
+
+
+def explicit_lease_hint(head_branch: str, remote_sha: str = "") -> str:
+    """Issue #4972：显式 ``--force-with-lease`` 用法（无法对齐 lease 基线时的兜底指引）。
+
+    平台镜像的 remote-tracking ref 可能与真实远端不一致，不带 sha 的
+    ``git push --force-with-lease`` 会拿陈旧基线比对报 ``stale info``；显式指定
+    ``refs/heads/<branch>:<sha>`` 即把 lease 基线锁定为真实远端 head。
+    """
+    branch = (head_branch or "HEAD").strip() or "HEAD"
+    sha = (remote_sha or "").strip()
+    if sha:
+        return (f"Retry with an explicit lease baseline: "
+                f"git push --force-with-lease=refs/heads/{branch}:{sha} origin HEAD")
+    # Issue #4972 复审：拿不到真实远端 sha 时不能只留 `<remote-sha>` 占位符，
+    # 必须同时给出可执行的取 sha 命令，否则注入的提示无法直接照做。
+    return (f"Retry with an explicit lease baseline: "
+            f"git push --force-with-lease=refs/heads/{branch}:<remote-sha> origin HEAD "
+            f"(resolve <remote-sha> with: grape git ls-remote origin refs/heads/{branch})")
+
+
+def reconcile_remote_tracking_ref(repo_key: str, head_branch: str, wt_dir: str,
+                                  token: str = "") -> dict:
+    """Issue #4972：把本地 ``refs/remotes/origin/<branch>`` 对齐真实远端 head。
+
+    修复 ``grape git push --force-with-lease``（不显式带 sha）误报 ``stale info``：
+    git 的 lease 基线读本地 remote-tracking ref，而平台镜像该 ref 可能落后/偏离真实
+    远端。这里用 ``git ls-remote``（与 ``resolve_remote_head`` / ``preflight_push``
+    同口径）查询真实远端 head，再 fetch/update-ref 写回本地 remote-tracking ref，使
+    后续普通 force-with-lease 通过。
+
+    Returns:
+        ``{applicable, aligned, changed, branch, remote_sha, previous, reason, hint}``
+        - applicable=False：无本地 remote-tracking ref 且远端无该分支（如首次推送），
+          不属于 stale-info 场景，不改写也不提示；
+        - aligned=True：本地 ref 已等于真实远端（changed=False）或已成功改写；
+        - aligned=False：远端不可达或写入失败，``hint`` 给出显式 lease 用法。
+    """
+    out = {"applicable": False, "aligned": False, "changed": False,
+           "branch": head_branch or "", "remote_sha": "", "previous": "",
+           "reason": "", "hint": ""}
+    branch = (head_branch or "").strip()
+    if not branch or branch == "HEAD" or not wt_dir:
+        out["reason"] = "no_branch"
+        return out
+    out["branch"] = branch
+    try:
+        from src.domains.runtime.engine.repogit import _run_git
+        # 无 origin 的工作区（本地临时 repo / 未绑定远端）不触网、不提示
+        _orig = _run_git(["-C", wt_dir, "remote", "get-url", "origin"],
+                         token=token, timeout=_WORKFLOW_GIT_TIMEOUT)
+        if _orig is None or _orig.returncode != 0 or not (_orig.stdout or "").strip():
+            out["reason"] = "no_origin"
+            return out
+        tr = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                       f"refs/remotes/origin/{branch}"],
+                      token=token, timeout=_WORKFLOW_GIT_TIMEOUT)
+        previous = (tr.stdout or "").strip() if tr is not None and tr.returncode == 0 else ""
+        out["previous"] = previous
+        remote = resolve_remote_head(repo_key, branch, token)
+        out["remote_sha"] = remote
+        if not remote:
+            if previous:
+                # 本地有基线但无法核验远端 → stale info 风险，明确指引显式 lease
+                out["applicable"] = True
+                out["reason"] = "remote_unreachable"
+                out["hint"] = explicit_lease_hint(branch)
+            else:
+                out["reason"] = "no_remote_branch"
+            return out
+        if previous == remote:
+            out.update(applicable=True, aligned=True, reason="already_aligned")
+            return out
+        out["applicable"] = True
+        # ls-remote 只拿到 sha，本地可能还没有该对象；用 fetch 强制把真实远端 head
+        # 写入 remote-tracking ref（同时补齐对象，便于后续 rebase）。
+        fr = _run_git(["-C", wt_dir, "fetch", "--no-tags", "origin",
+                       f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                      token=token, timeout=_LEASE_FETCH_TIMEOUT, repo_key=repo_key)
+        if fr is None or fr.returncode != 0:
+            # fetch 不可用（网络/鉴权/只读）时，若对象已在本地则直接 update-ref
+            ur = _run_git(["-C", wt_dir, "update-ref",
+                           f"refs/remotes/origin/{branch}", remote],
+                          token=token, timeout=_WORKFLOW_GIT_TIMEOUT)
+            if ur is None or ur.returncode != 0:
+                out["reason"] = "reconcile_failed"
+                out["hint"] = explicit_lease_hint(branch, remote)
+                return out
+        vr = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                       f"refs/remotes/origin/{branch}"],
+                      token=token, timeout=_WORKFLOW_GIT_TIMEOUT)
+        if (vr is None or vr.returncode != 0
+                or (vr.stdout or "").strip() != remote):
+            out["reason"] = "reconcile_verify_failed"
+            out["hint"] = explicit_lease_hint(branch, remote)
+            return out
+        out.update(aligned=True, changed=True, reason="reconciled")
+        log.info(f"branch guard lease baseline reconciled {repo_key}:{branch} "
+                 f"{previous[:12] or '-'} -> {remote[:12]}")
+        return out
+    except Exception as e:  # noqa: BLE001 - 对齐失败只降级为显式 lease 指引，不阻断
+        log.warning(f"branch guard reconcile remote-tracking ref failed "
+                    f"{repo_key}:{branch}: {e}")
+        out["applicable"] = bool(out.get("previous"))
+        out["reason"] = "exception"
+        out["hint"] = explicit_lease_hint(branch, out.get("remote_sha"))
+        return out
 
 
 def _match_pr(items, head_branch: str) -> dict:

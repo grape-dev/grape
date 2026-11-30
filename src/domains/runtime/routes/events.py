@@ -251,6 +251,15 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     except Exception:
         pass
 
+    # Issue #5108：A2A 事件详情回显 context sha 与 delivery sha（含来源与生成时点），
+    # 历史事件无这些字段 → None（兼容降级，不伪造）。
+    _a2a_sha_echo = None
+    try:
+        from src.domains.runtime.engine.a2a_sha_authority import build_event_sha_echo
+        _a2a_sha_echo = build_event_sha_echo(payload)
+    except Exception as _sha_echo_e:
+        log.warning(f"event detail a2a sha echo failed seq={seq}: {_sha_echo_e}")
+
     # Issue #4366：处理记录从 append-only 子表读（<=256KB/<=500 条），并与旧列合并
     from src.domains.runtime.event_store import get_agent_logs
     agent_logs, _agent_logs_truncated = get_agent_logs(seq)
@@ -281,6 +290,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "completed_at": normalize_event_time(row[18] or ""),
         "result": row[19] or "",
     }
+    if _a2a_sha_echo:
+        result["a2a_sha_authority"] = _a2a_sha_echo
     # Issue #3433：结构化失败原因（历史事件/未迁移库缺列时降级为 null）。
     # 用 cursor.description 列名定位，避免 SELECT 列序变动导致静默取空/取错列。
     _failure_info = None

@@ -151,7 +151,8 @@ def _require_user_git_token(user: dict, repo_key: str) -> None:
         return
     raise svc.TakeoverError(
         424, "TAKEOVER_USER_TOKEN_REQUIRED",
-        "接管需要用户本人配置 GitCode token；请先在设置中配置后再发起接管")
+        "接管需要用户本人配置 GitCode token；请先在设置中配置后再发起接管",
+        {"repo_key": repo_key, "settings_endpoint": "/api/settings/credentials"})
 
 
 # ----------------------------------------------------------------------------- endpoints

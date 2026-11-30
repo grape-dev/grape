@@ -277,7 +277,8 @@ def _clean_4349_rows():
 @pytest.fixture()
 def detail_env(monkeypatch):
     from src.api.main import app
-    from src.api.deps import require_org_member, _resolve_user_or_platform_admin
+    from src.api.deps import (require_org_member, require_org_member_or_platform_admin,
+                              _resolve_user_or_platform_admin)
     stale_uid.clear()
     cid, rid_assoc, rid_clean = _mk_credential_engine()
     # 模拟该凭据下引擎上报失效 uid（claim 回退命中 rid_assoc 的场景）
@@ -285,10 +286,12 @@ def detail_env(monkeypatch):
     user = {"id": 4349, "username": "owner_4349", "auth_type": "jwt", "is_platform_admin": False}
     app.dependency_overrides[_resolve_user_or_platform_admin] = lambda: user
     app.dependency_overrides[require_org_member] = lambda: user
+    app.dependency_overrides[require_org_member_or_platform_admin] = lambda: user
     client = TestClient(app)
     yield client, cid, rid_assoc, rid_clean
     app.dependency_overrides.pop(_resolve_user_or_platform_admin, None)
     app.dependency_overrides.pop(require_org_member, None)
+    app.dependency_overrides.pop(require_org_member_or_platform_admin, None)
     _clean_4349_rows()
     stale_uid.clear()
 

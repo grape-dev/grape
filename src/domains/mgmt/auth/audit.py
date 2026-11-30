@@ -18,6 +18,7 @@ db, db_lock = db_pair("mgmt")
 
 # 事件类型
 EVENT_TYPES = frozenset({
+    "issue_status_failed_backfill",  # C3 审计：sweeper 批量把 processing 卡回填为 failed（Issue #5087）
     "register",                    # 注册成功
     "login_success",               # 登录成功
     "login_failed",                # 登录失败

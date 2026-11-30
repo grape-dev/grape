@@ -236,6 +236,13 @@ def append_event(repo_key: str, event_type: str, title: str = "",
         if not issue_id:
             issue_id = _extract_issue_id_from_link(result) or _extract_issue_id_from_link(summary) \
                 or _extract_issue_id_from_link(title)
+    # Issue #5108：A2A 事件记录 context 生成时点，供事件详情回显双 sha 的「生成时点」
+    # 溯源（派发时 context 可能已被对齐重写，原始生成时点必须以落库时点为准）。
+    if (event_type == "a2a_event" and isinstance(payload, dict)
+            and str(payload.get("context") or "").strip()
+            and not str(payload.get("context_generated_at") or "").strip()):
+        from datetime import datetime, timezone as _tz_5108
+        payload["context_generated_at"] = datetime.now(_tz_5108.utc).isoformat()
     _seq = 0
     # Issue #1497：终态 INSERT 同事务写 completed_at（已有非空值由调用方显式传入保留）
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
@@ -2183,6 +2190,151 @@ def get_event_count(repo_key: str, status: str = "") -> int:
             return c.fetchone()[0]
         except Exception:
             return 0
+
+
+# ====== Issue #5034：A2A 派发前「最新 QA verdict 与 PR head 对齐」读路径 ======
+# 台账 = events 表（a2a_event payload），不新增表/迁移：
+#   - latest QA verdict：同 (repo_key, pr_number) 下 agent_type='qa' 的最近一条事件，
+#     按 seq 取最新（seq 单调递增，等价评论时间/流水线顺序）；payload.pr_number 兼容
+#     字符串与数字两种历史写法。
+#   - coding 幂等键 (repo, pr, head_sha, verdict)：命中判据 = 已落库 coding a2a 事件
+#     payload 的 `_qa_verdict_seq`（最新 verdict 的事件 seq 唯一标识本轮结论）。
+# B2 数值五源（MR !2638 平台第2轮复审）：<undecided: 需要 events 表行数与
+# (repo_key, pr_number) 事件查询 p95 实测定界；500 为有界扫描 policy bound，
+# 防 db_lock 内长扫。env 可覆盖以便测量后调参>。
+import os as _os_mod
+_QA_VERDICT_SCAN_LIMIT = int(
+    (_os_mod.environ.get("GRAPE_QA_VERDICT_SCAN_LIMIT") or "500").strip() or 500)
+_QA_VERDICT_CODING_OK_STATUS = ("pending", "queued", "dispatched", "running",
+                                "completed", "takeover")
+
+
+def _payload_pr_number(payload: dict) -> str:
+    """事件 payload 的 PR 号：顶层优先，兼容 PR webhook 的嵌套对象（Issue #5034 R2）。"""
+    if not isinstance(payload, dict):
+        return ""
+    direct = str(payload.get("pr_number") or "").strip().lstrip("#")
+    if direct:
+        return direct
+    for _key in ("pull_request", "merge_request"):
+        pr_obj = payload.get(_key)
+        if isinstance(pr_obj, dict):
+            for _f in ("number", "iid"):
+                _v = str(pr_obj.get(_f) or "").strip().lstrip("#")
+                if _v:
+                    return _v
+    obj_attrs = payload.get("object_attributes")
+    if isinstance(obj_attrs, dict):
+        for _f in ("iid", "number"):
+            _v = str(obj_attrs.get(_f) or "").strip().lstrip("#")
+            if _v:
+                return _v
+    return ""
+
+
+def _load_event_payload(raw) -> dict:
+    try:
+        parsed = json.loads(raw or "{}")
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def find_latest_qa_event_by_pr(repo_key: str, pr_number,
+                               limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
+    """同 (repo, PR) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
+
+    返回 ``{seq, status, result, summary, payload, structured, created_at, completed_at}``。
+    只取 qa 的 a2a_event：QA verdict 由 qa Agent 任务产出；PR 侧原始 review webhook
+    （pull_request_review/note_hook_pr）不是 QA 结论，不纳入判定。
+    """
+    _pr = str(pr_number or "").strip().lstrip("#")
+    if not (repo_key and _pr):
+        return {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            _has_structured = _events_column_exists(c, "structured_output")
+            _sel_struct = "structured_output" if _has_structured else "NULL AS structured_output"
+            c.execute(
+                "SELECT seq, status, result, summary, payload, created_at, completed_at, "
+                f"{_sel_struct} FROM events WHERE repo_key=? AND agent_type='qa' "
+                "AND event_type='a2a_event' ORDER BY seq DESC LIMIT ?",
+                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
+        # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
+        # fetching buffered rows outside the lock removes the A7 bulk-scan shape).
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"find_latest_qa_event_by_pr failed ({repo_key}/#{_pr}): {e}")
+        return {}
+    for row in rows:
+        payload = _load_event_payload(row[4])
+        if _payload_pr_number(payload) != _pr:
+            continue
+        structured = None
+        if len(row) > 7 and row[7]:
+            try:
+                parsed = json.loads(row[7])
+                structured = parsed if isinstance(parsed, dict) else None
+            except Exception:
+                structured = None
+        return {"seq": int(row[0] or 0), "status": str(row[1] or ""),
+                "result": row[2] or "", "summary": row[3] or "",
+                "payload": payload, "structured": structured,
+                "created_at": row[5] or "", "completed_at": row[6] or ""}
+    return {}
+
+
+def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: int,
+                                        head_sha: str = "",
+                                        limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
+    """幂等键 (repo, pr, head_sha, verdict) 是否已有 coding 派发事件。
+
+    以 ``payload._qa_verdict_seq`` 精确对齐本轮 verdict（seq 唯一），head sha 仅作
+    辅助校验（前缀对齐，兼容 7 位短 sha）。failed/cancelled/timeout 视为可重试，
+    不计入命中（与 #1770 失败重试口径一致）。
+    """
+    _pr = str(pr_number or "").strip().lstrip("#")
+    try:
+        _vseq = int(verdict_seq or 0)
+    except (TypeError, ValueError):
+        _vseq = 0
+    if not (repo_key and _pr and _vseq):
+        return {}
+    _head = str(head_sha or "").strip().lower()
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, status, created_at, payload FROM events WHERE repo_key=? "
+                "AND agent_type='coding' AND event_type='a2a_event' "
+                "ORDER BY seq DESC LIMIT ?",
+                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
+        # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
+        # fetching buffered rows outside the lock removes the A7 bulk-scan shape).
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"find_coding_dispatch_for_qa_verdict failed ({repo_key}/#{_pr}): {e}")
+        return {}
+    for row in rows:
+        status = str(row[1] or "").strip()
+        if status not in _QA_VERDICT_CODING_OK_STATUS:
+            continue
+        payload = _load_event_payload(row[3])
+        if _payload_pr_number(payload) != _pr:
+            continue
+        try:
+            _row_vseq = int(payload.get("_qa_verdict_seq") or 0)
+        except (TypeError, ValueError):
+            _row_vseq = 0
+        if _row_vseq != _vseq:
+            continue
+        _row_head = str(payload.get("_qa_verdict_head_sha") or "").strip().lower()
+        if _head and _row_head and not (_head.startswith(_row_head) or _row_head.startswith(_head)):
+            continue
+        return {"seq": int(row[0] or 0), "status": status,
+                "created_at": row[2] or ""}
+    return {}
 
 
 def _entity_type_where(entity_type: str, params: list) -> str:
