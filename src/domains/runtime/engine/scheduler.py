@@ -3110,7 +3110,7 @@ def _exec_and_task_same_round(exec_started_at, exec_terminal_at, task_started_at
 
 def _terminate_stuck_agent_task(task_id, reason: str, *, status: str = "failed",
                                 error_code: str = "", cascade_trigger: str = "sweeper",
-                                expected_started_at: str = "") -> bool:
+                                cancel_origin: str = "", expected_started_at: str = "") -> bool:
     """Issue #3741：把仍活跃的 agent_task 收口为终态（failed/cancelled）。
 
     收敛口径与 `terminate_active_agents` 一致：`update_task_status` 内部负责
@@ -3163,6 +3163,7 @@ def _terminate_stuck_agent_task(task_id, reason: str, *, status: str = "failed",
             completed_at=datetime.now(timezone.utc).isoformat(),
             errors=json.dumps(errs[-TASK_ERROR_SLOTS:], ensure_ascii=False),
             cascade_trigger=cascade_trigger,
+            cancel_origin=cancel_origin,
             expect_started_at=_cur_started_at)
     except Exception as e:
         log.warning(f"terminate_stuck: finalize task {_tid} failed: {e}")
@@ -3845,6 +3846,9 @@ def _reap_terminal_exec_running_tasks() -> int:
             if not _terminate_stuck_agent_task(
                     _atid, _reason, status=_target,
                     error_code="TERMINAL_EXEC_RUNNING_TASK",
+                    # Issue #4933 复审：exec cancelled → 任务 cancelled 属**用户终止**，
+                    # 显式标注来源，禁止被写成 resume-from-cascade 可复活标记。
+                    cancel_origin=("user" if _target == "cancelled" else ""),
                     expected_started_at=str(_t_started or "")):
                 continue
             reaped += 1

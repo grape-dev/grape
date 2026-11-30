@@ -77,6 +77,25 @@ def _set_status(tid, status):
         db.commit()
 
 
+def _seed_event(status="running", cascade_reason=""):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO events (repo_key, issue_id, event_type, agent_type, status, "
+            "result, cascade_reason) VALUES (?,?,?,?,?,?,?)",
+            (REPO, "#4933", "a2a_event", "coding", status, "", cascade_reason))
+        seq = c.lastrowid
+        db.commit()
+    return seq
+
+
+def _link_event(tid, seq):
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET event_seq=? WHERE id=?", (seq, tid))
+        db.commit()
+
+
 @pytest.fixture(autouse=True)
 def _clean():
     with db_lock:
@@ -93,6 +112,8 @@ def _clean():
 def test_cascade_cancel_marks_marker_and_keeps_token():
     from src.domains.runtime.engine.service import update_task_status
     tid, old_tok = _enqueue()
+    seq = _seed_event(status="running")
+    _link_event(tid, seq)
     with db_lock:
         db.cursor().execute("UPDATE agent_tasks SET status='running' WHERE id=?", (tid,))
         db.commit()
@@ -101,6 +122,31 @@ def test_cascade_cancel_marks_marker_and_keeps_token():
     assert any(e.get("error_code") == "CASCADE_RESUME_AVAILABLE" for e in _errors(tid))
     # 级联取消不是用户主动收敛，tk_ 不即时撤销，retry 进程仍可自报
     assert verify_session_token(old_tok) is not None
+
+
+def test_sweeper_user_termination_is_not_marked_resumable():
+    """Issue #4933 复审回归：反向回收的「用户终止」不得被写成可复活标记。"""
+    from src.domains.runtime.engine.service import update_task_status
+    tid, _ = _enqueue()
+    seq = _seed_event(status="running")
+    _link_event(tid, seq)
+    with db_lock:
+        db.cursor().execute("UPDATE agent_tasks SET status='running' WHERE id=?", (tid,))
+        db.commit()
+    # 即使事件被级联成 report_missing 文案，cancel_origin=user 仍禁止写标记
+    update_task_status(tid, "cancelled", cascade_trigger="sweeper", cancel_origin="user")
+    assert _status(tid) == "cancelled"
+    assert not any(e.get("error_code") == "CASCADE_RESUME_AVAILABLE" for e in _errors(tid))
+
+
+def test_redispatch_marker_only_from_marked_cancelled_task():
+    """Issue #4933 复审回归：仅带标记的旧任务才向重派新任务传播标记。"""
+    from src.domains.runtime.engine import cascade_resume as cr
+    tid, _ = _enqueue()
+    _set_status(tid, "cancelled")
+    assert cr.task_has_resume_marker_by_id(tid) is False, "用户取消无标记，不得传播"
+    assert cr.mark_resume_from_cascade(tid, trigger="sweeper") is True
+    assert cr.task_has_resume_marker_by_id(tid) is True
 
 
 def test_revive_and_reissue_rotates_token():

@@ -10,8 +10,9 @@ resume 的问题。成功标准：级联取消→重派后 token 有效、任务
 
 ## In Scope
 
-1. 系统补偿级联取消时给任务写 `resume-from-cascade` 标记，且不即时撤销 tk_（避免
-   retry 进程继承已失效 token）。
+1. 系统补偿级联取消（关联事件 `cascade_reason=report_missing_*`）时给任务写
+   `resume-from-cascade` 标记，且不即时撤销 tk_（避免 retry 进程继承已失效 token）；
+   用户主动终止（含 scheduler 反向回收 `cancelled→任务 cancelled`）不写标记。
 2. 重派 / 自报把带标记的 `cancelled` 任务纠正为可执行态并**强制换发新 session token**。
 3. a2a handoff 与 tasks complete 对「已落盘真实交付但被取消」的单据提供自动恢复路径。
 4. 同 worker 关联链（同一 `issue_session_id`）跨单写入的隐式链内授权。

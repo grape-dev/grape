@@ -9,7 +9,8 @@
 
 本模块把「级联取消 → 重派」做成可恢复语义，单一真源：
 1. :func:`mark_resume_from_cascade`：系统补偿取消任务时写 ``resume-from-cascade``
-   审计标记（幂等），表示该取消来自补偿而非用户主动收敛；
+   审计标记（幂等），表示该取消来自补偿而非用户主动收敛；触发面由关联事件的
+   ``cascade_reason=report_missing_*`` 判定，用户终止（含反向回收）不写标记；
 2. :func:`task_has_resume_marker`：识别任务是否携带该标记；
 3. :func:`revive_and_reissue`：把 ``cancelled`` 且带标记的任务原子纠正为可执行态
    （默认 ``queued``），并**强制轮换签发新的 session token**（旧 token 立即作废）；
@@ -74,6 +75,69 @@ def task_has_resume_marker(task_or_errors) -> bool:
     else:
         errs = task_or_errors
     return any(_entry_has_marker(e) for e in _parse_errors(errs))
+
+
+def task_has_resume_marker_by_id(task_id: str) -> bool:
+    """按 task_id 读库判断任务是否携带 ``resume-from-cascade`` 标记（读失败=False）。"""
+    if not task_id:
+        return False
+    try:
+        from src.kernel.db_registry import cursor_for
+
+        with cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT errors FROM agent_tasks WHERE id=?", (task_id,)
+            ).fetchone()
+    except Exception as e:  # noqa: BLE001 - 标记探测失败按「无标记」处理
+        log.warning(f"cascade_resume: probe marker failed for {task_id}: {e}")
+        return False
+    return bool(row) and task_has_resume_marker(row[0])
+
+
+def event_report_missing_cascade(event_seq) -> bool:
+    """事件是否由 ``report_missing`` 补偿级联收敛（而非用户主动终止）。
+
+    Issue #4933 复审：用户手动终止事件会先写事件终态（result=用户手动终止，
+    ``cascade_reason`` 为空），随后任务取消只走终态保护、不再覆盖归因；因此
+    ``cascade_reason in (synthesized, backfilled)`` 才是「原始回报丢失 → 系统补偿」
+    的可靠判据。查询失败/无事件一律 False（fail-closed，不误标）。
+    """
+    if not event_seq:
+        return False
+    from src.domains.runtime.engine import cascade as _cascade
+
+    reason = ""
+    try:
+        from src.kernel.db_registry import cursor_for
+
+        with cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT cascade_reason FROM events WHERE seq=?", (event_seq,)
+            ).fetchone()
+            if row:
+                reason = str(row[0] or "").strip()
+    except Exception as e:  # noqa: BLE001 - 老库缺列/查询失败 → 不可恢复
+        log.warning(f"cascade_resume: probe event cascade reason failed "
+                    f"seq={event_seq}: {e}")
+        return False
+    return reason in _cascade.CASCADE_REASONS
+
+
+def task_report_missing_cascade(task_id: str) -> bool:
+    """任务关联事件是否由 report_missing 补偿级联收敛（无 event_seq → False）。"""
+    if not task_id:
+        return False
+    try:
+        from src.kernel.db_registry import cursor_for
+
+        with cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,)
+            ).fetchone()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"cascade_resume: probe task event failed for {task_id}: {e}")
+        return False
+    return bool(row and row[0]) and event_report_missing_cascade(row[0])
 
 
 def mark_resume_from_cascade(task_id: str, *, reason: str = "", trigger: str = "",

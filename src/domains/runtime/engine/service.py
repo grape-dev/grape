@@ -5622,16 +5622,24 @@ def update_task_status(task_id, status, **kw):
     #   判死是兜底猜测，不是任务真的结束；worker 之后 push/调平台接口全 401
     #   （生产 16:33–16:49 有 22 次 401）会让它连交付都做不到，活就白跑了。
     #   这类 token 靠 6 小时 TTL 自然过期，purge 会清；多活 6 小时只属于一个已判死的任务。
-    # Issue #4933：系统补偿级联取消（report_missing）不是用户主动收敛——任务需要能被
-    # 重派/自报继续。此时写 resume-from-cascade 标记，并**保留**当前 tk_（重派时由
-    # cascade_resume.revive_and_reissue 强制轮换），避免 retry 进程继承已失效 token。
+    # Issue #4933：只有**系统补偿级联取消**（事件 cascade_reason=report_missing_*）
+    # 才不是用户主动收敛——任务需要能被重派/自报继续。此时写 resume-from-cascade
+    # 标记，并**保留**当前 tk_（重派时由 cascade_resume.revive_and_reissue 强制
+    # 轮换），避免 retry 进程继承已失效 token。用户终止（含 scheduler 反向回收
+    # cancelled→任务 cancelled、cancel_origin="user"）不写标记、照常撤销 tk_。
     _cascade_resume = False
     if status == "cancelled":
         try:
             from src.domains.runtime.engine import cascade_resume as _cr
+            _cancel_origin = str(kw.get("cancel_origin") or "").strip().lower()
+            _explicit_resume = bool(kw.get("resume_from_cascade"))
             _system_trigger = _cascade_trigger in (
                 _cascade.TRIGGER_SWEEPER, _cascade.TRIGGER_CONVERGE_EVENT)
-            if _system_trigger or bool(kw.get("resume_from_cascade")):
+            _eligible = _explicit_resume or (
+                _system_trigger
+                and _cancel_origin != "user"
+                and _cr.task_report_missing_cascade(task_id))
+            if _eligible:
                 _cascade_resume = _cr.mark_resume_from_cascade(
                     task_id, reason=str(kw.get("result_text") or "")[:200],
                     trigger=str(_cascade_trigger or ""))
