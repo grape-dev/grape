@@ -27,6 +27,7 @@ from fastapi import Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from src.api.deps import get_current_user_or_api_key
+from src.api.auth_caps import is_api_key, is_internal
 
 from src.kernel.time_utils import normalize_event_time
 
@@ -4745,7 +4746,7 @@ def _require_task_git_token(repo_key: str, user: dict) -> None:
     """可选强预检：开启后，普通建单前必须已有用户本人 VCS token。"""
     if not _task_preflight_required():
         return
-    if str(user.get("auth_type") or "") == "internal":
+    if is_internal(user):
         return  # 平台内部派发不走用户凭据
     from src.api.deps import get_user_token_for_repo
     tok = get_user_token_for_repo(repo_key, str(user.get("username") or ""),
@@ -4788,7 +4789,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     _resolver_source = ""
     _token_from_user_fallback = False
     _fell_back = False  # 403 回落后写身份已切到解析器凭据（评审 C-1：独立标记，勿混用来源）
-    if user.get("auth_type") in ("api_key", "internal") and user.get("token"):
+    if (is_api_key(user) or is_internal(user)) and user.get("token"):
         _token_val = user["token"]
         if not _token_val.startswith("grape_"):
             _preauth_token = _token_val
@@ -5077,7 +5078,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 log.warning(f"create_task: get_repo_scene for precheck failed: {_rs_err}")
                 _scene_for_precheck = ""
         # 内部字段只允许组织下派内部身份使用；外部用户即使传了也不能绕过 SRE 预检查。
-        _skip_terminal_sre = bool(body.skip_terminal_sre) and             str((user or {}).get("auth_type") or "") == "internal"
+        _skip_terminal_sre = bool(body.skip_terminal_sre) and is_internal(user)
         if _scene_for_precheck:
             from src.domains.runtime.scene_precheck import precheck_scene, summarize_problems
             # 显式选择的场景严格拦单；以下回落的只告警不拦——用户没有修复入口
