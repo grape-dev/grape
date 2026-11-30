@@ -14,6 +14,8 @@
 4. 409 文案区分「主语不一致」与「疑似暂存被覆写」并回显命中 token；
 5. 真实 Issue 号（含 3 位 `#239`）不被误伤。
 """
+import json
+
 from fastapi.testclient import TestClient
 
 from src.api.main import app
@@ -74,7 +76,7 @@ def test_body_with_color_values_passes_consistency():
 
 
 def test_body_color_comment_is_written(monkeypatch):
-    """验收①（端点）：正文含色值的评论正常写入，无 409。"""
+    """验收①（端点）：正文含色值的评论正常写入，转发 body 原样、无 409。"""
     calls = _wire(monkeypatch)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
     try:
@@ -84,6 +86,8 @@ def test_body_color_comment_is_written(monkeypatch):
             json={"body": _COLOR_BODY})
         assert resp.status_code == 200, resp.text
         assert calls
+        # QA 复审：不只断言 200，还要校验转发的 body 与入参一致、未触发 409 改写。
+        assert calls[0][0][4]["body"] == _COLOR_BODY
     finally:
         app.dependency_overrides.clear()
 
@@ -124,6 +128,42 @@ def test_title_css_selectors_do_not_become_refs():
     ok, msg = release_guard.check_issue_consistency(
         task_issue=TASK_ISSUE, title="style: #nav .item 样式", operation="pulls create")
     assert ok, msg
+
+
+def test_css_selector_token_not_truncated_at_hyphen():
+    """QA 复审：`-` 属 CSS ident 字符，`#123-item`/`#333-暗色` 不得取连字符前数字当 Issue 号。"""
+    assert release_guard.first_issue_ref("fix: #123-item 样式修复") is None
+    assert release_guard.first_issue_ref("fix: #333-暗色 配色") is None
+    ok, msg = release_guard.check_issue_consistency(
+        task_issue=TASK_ISSUE, title="fix: #123-item 样式修复", operation="pulls create")
+    assert ok, msg
+
+
+def test_three_digit_color_backward_context_excluded():
+    """QA 复审：3 位色值的语境词可能出现在 `#` 之后（后向），同样要排除。"""
+    assert release_guard.first_issue_ref("style: #333 配色") is None
+    assert release_guard.first_issue_ref("#333 是灰色") is None
+    assert release_guard.first_issue_ref("#333 为灰色") is None
+    ok, msg = release_guard.check_issue_consistency(
+        task_issue=TASK_ISSUE, title="style: #333 配色", operation="pulls create")
+    assert ok, msg
+
+
+def test_three_digit_no_context_boundary_kept_as_issue():
+    """无语境边界的 3 位纯数字仍按 Issue 号解析，不因色值排除而放宽跨单拦截。"""
+    assert release_guard.first_issue_ref("feat: #333") == 333
+    ok, _ = release_guard.check_issue_consistency(
+        task_issue=TASK_ISSUE, title="feat: #333 修复", operation="pulls create")
+    assert not ok
+
+
+def test_color_context_words_respect_boundaries():
+    """QA 复审：`色`/`color` 无边界会把「角色/特色/出彩/multicolor」当色值而漏拦。"""
+    for title in ("角色 #239", "特色 #239", "出彩 #239", "multicolor #239"):
+        assert release_guard.first_issue_ref(title) == 239, title
+        ok, _ = release_guard.check_issue_consistency(
+            task_issue=TASK_ISSUE, title=title, operation="pulls create")
+        assert not ok, title
 
 
 # ---------- 验收③：真正的跨单引用仍被拦截 ----------
@@ -181,3 +221,38 @@ def test_matching_title_passes():
     ok, msg = release_guard.check_issue_consistency(
         task_issue=TASK_ISSUE, title="feat: #5134 排除色值误判", operation="pulls create")
     assert ok, msg
+
+
+# ---------- 验收⑥（端点）：pulls create 标题路径覆盖 ----------
+
+def test_title_color_pull_create_forwarded(monkeypatch):
+    """标题含色值时 pulls create 正常转发标题、无 409。"""
+    calls = _wire(monkeypatch)
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
+    try:
+        client = TestClient(app)
+        title = "style: #11223344 配色"
+        resp = client.post(
+            "/api/git-repo/o/hello/pulls",
+            json={"title": title, "head": "h", "base": "b", "body": ""})
+        assert resp.status_code == 200, resp.text
+        assert calls
+        forwarded = json.dumps(calls[0][0][4], ensure_ascii=False)
+        assert title in forwarded
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_title_cross_issue_pull_create_blocks(monkeypatch):
+    """标题指向他单时 pulls create 返回 409 且无线上写入。"""
+    calls = _wire(monkeypatch)
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/api/git-repo/o/hello/pulls",
+            json={"title": "feat: #9999 串写标题", "head": "h", "base": "b", "body": ""})
+        assert resp.status_code == 409
+        assert calls == []
+    finally:
+        app.dependency_overrides.clear()
