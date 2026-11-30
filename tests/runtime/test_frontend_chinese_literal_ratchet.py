@@ -48,8 +48,6 @@ FROZEN = {
     # 按仓库既有「现状重刷、此后只减不增」口径如实入账。
     # D109 平台对象管理面（AuthChannels/Platforms 对象页，全量走 i18n pack → 0）
     "AdminChannels.vue": 0, "AdminPlatforms.vue": 22,
-    # Issue #4588 反馈管理页：筛选/分组/表头文案全走 admin.feedback.* → 0
-    "AdminFeedback.vue": 0,
     # 共享 UI 组件（AG* 等）：文案全走 i18n → 0 基线
     "AGButton.vue": 0, "AGCard.vue": 0, "AGInput.vue": 0, "AGSelect.vue": 0, "AGHelp.vue": 0,
     # Vue 登录页（2026-11-14 登录卡片迁入 Vue）：19 处 = t() 的 zh 兜底文案，

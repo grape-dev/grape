@@ -56,7 +56,7 @@ CLIENT_OS_ALIASES = {"win32": "windows", "darwin": "macos", "linux": "linux"}
 PLUGIN_VERSION_MAX_LEN = 64
 #: 管理端筛选「未知桶」的哨兵值（stats 里空串也归并成 unknown）
 UNKNOWN_BUCKET = "unknown"
-#: 列表接口分页默认值（API 契约已记录：help/api 反馈列表 + 前端 AdminFeedback.vue 的 size 与之对齐）
+#: 列表接口分页默认值（API 契约已记录：help/api 反馈列表的 size 与本值一致）
 FEEDBACK_PAGE_SIZE_DEFAULT = 20
 #: stats `byPluginVersion` 的 Top-N 截断与余量聚合桶（版本号是自由文本，基数无界）
 #: 取值出处：复用列表接口分页默认值（FEEDBACK_PAGE_SIZE_DEFAULT，契约已记录），

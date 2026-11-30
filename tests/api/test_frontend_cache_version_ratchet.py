@@ -171,8 +171,7 @@ ALL_VIEWS = ('118', '6f8f124eb22fe442')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
-ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminFeedback.vue",
-                      "AdminPlatforms.vue"}
+ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
 
 def _all_views_sources() -> list:
