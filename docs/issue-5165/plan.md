@@ -23,7 +23,8 @@ Target branch: `weekly-mys`
 ## 改动点
 1. `executor.py`
    - 无 stdout 期间按心跳周期 `yield ("heartbeat", {...})`，落 task_messages；
-     心跳重置静默计时，避免长命令/长思考被 -9 误杀。
+     心跳作为「进程存活」信号提供**有界续期**（计入 `_silent_extend_cap`），
+     **不重置**真实进展计时（`_last_output` / AC2），额度耗尽后仍走 -9 收尾。
    - 静默强杀收尾 `done` 增加 `progress_snapshot`（worktree diff / todo / 最后步骤）
      与超时归因（tier / silent_window / heartbeat）。
 2. `scheduler.py`
@@ -95,3 +96,15 @@ Target branch: `weekly-mys`
    LRU 上限（按刷新时间淘汰最旧 cwd），后台刷新线程用 `finally` 保证 inflight 释放。
 5. **单一来源收敛**：生产代码不再调用 `resolve_task_timeout`（仅保留兼容读取与配置链
    测试），运行时任务超时统一由 `resolve_policy` 派生。
+
+## QA 后续复审修复（commit e6008380d 后）
+1. **注入路径进程 env 丢失（S1 中）**：新增 `timeout_policy.resolve_policy_for_injection`，
+   `agent.py` / `cloud_worker.py` 注入点以 `os.environ` 为底叠加任务 env 解析，
+   修复部署级 `RUNTIME_TASK_TIMEOUT` / `AGENT_SILENT_WINDOW` 被忽略、与看门狗
+   （`resolve_policy(task=t)` 读 `os.environ`）同任务两套值的回归。
+2. **scheduler stale 阈值同源（S2 低）**：`_sweep_no_progress_tasks` 直接取
+   `resolve_policy(...)['stale_window']`，不再用 `derive_stale_window(heartbeat)` 重算，
+   使服务端显式 `RUNTIME_STALE_WINDOW` 生效。
+3. **文档同步（S3 低）**：本文件与 `task.md` 的心跳描述改为「有界续期、不重置静默计时」，
+   与二轮修复（心跳不重置 `_last_output` / AC2）一致。
+4. **回归**：`test_issue_5165_timeout_policy.py` 新增「`os.environ` 全局值在注入路径生效」用例。
