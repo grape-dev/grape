@@ -207,7 +207,9 @@
     "recover_clear_pause": "Clear pause",
     "recover_ok": "Recovery request sent",
     "recover_failed": "Recovery failed, please retry later",
-    "recover_no_installation": "Installation record not found for this channel"
+    "recover_no_installation": "Installation record not found for this channel",
+    "recover_rescan": "Rescan QR",
+    "cfg_scan_only_hint": "Credentials come from the QR scan; no save needed"
   },
   "current_engine": "Current",
   "recall": {

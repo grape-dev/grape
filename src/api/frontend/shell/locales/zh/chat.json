@@ -207,7 +207,9 @@
     "recover_clear_pause": "清除暂停",
     "recover_ok": "恢复指令已下发",
     "recover_failed": "恢复失败，请稍后重试",
-    "recover_no_installation": "未找到该渠道的安装记录，无法下发恢复指令"
+    "recover_no_installation": "未找到该渠道的安装记录，无法下发恢复指令",
+    "recover_rescan": "重新扫码",
+    "cfg_scan_only_hint": "凭证由扫码写入，无需保存"
   },
   "current_engine": "当前使用",
   "recall": {

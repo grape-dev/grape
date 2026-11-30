@@ -136,17 +136,29 @@
                 {{ imt('paused_alerting') }}
               </div>
               <div class="imc__paused-actions">
-                <AGButton size="sm" :disabled="recoverBusy" @click="recover('retry_now')">
-                  {{ imt('recover_retry_now') }}
-                </AGButton>
+                <!-- 微信 ret=-14 是会话失效：retry_now/relogin 都只是唤醒重试，救不回来；
+                     唯一有效动作是归属人重新扫码，所以这两个按钮只在其它渠道出现。 -->
                 <AGButton
+                  v-if="current === 'wechat'"
                   size="sm"
-                  variant="plain"
                   :disabled="recoverBusy"
-                  @click="recover('relogin')"
+                  @click="startWechatBind"
                 >
-                  {{ imt('recover_relogin') }}
+                  {{ imt('recover_rescan') }}
                 </AGButton>
+                <template v-else>
+                  <AGButton size="sm" :disabled="recoverBusy" @click="recover('retry_now')">
+                    {{ imt('recover_retry_now') }}
+                  </AGButton>
+                  <AGButton
+                    size="sm"
+                    variant="plain"
+                    :disabled="recoverBusy"
+                    @click="recover('relogin')"
+                  >
+                    {{ imt('recover_relogin') }}
+                  </AGButton>
+                </template>
                 <AGButton
                   size="sm"
                   variant="plain"
@@ -182,7 +194,10 @@
               <AGButton v-else-if="current === 'feishu'" variant="plain" @click="scanOnboard">
                 {{ ct('chat.scan_config') }}
               </AGButton>
-              <AGButton @click="save">{{ ct('common.save') }}</AGButton>
+              <span v-if="current === 'wechat'" class="imc__cfg-hint">{{ imt('cfg_scan_only_hint') }}</span>
+              <!-- 微信凭证只由扫码写入（App ID 只读展示），没有可提交的字段；
+                   「保存」对微信只剩副作用，故只在其它渠道出现。 -->
+              <AGButton v-if="current !== 'wechat'" @click="save">{{ ct('common.save') }}</AGButton>
               <AGButton v-if="isConfigured" variant="danger" @click="unbind">{{ imt('unbind') }}</AGButton>
             </div>
           </AGCard>
