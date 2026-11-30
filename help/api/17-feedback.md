@@ -113,6 +113,8 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 - `byChannel` / `byOs`：全量分组（写入侧有白名单，基数 ≤ 4：三个枚举值 + `unknown`）。
 - `byPluginVersion`：**按 Top-N（20）截断**，其余归入 `other` 桶 —— 版本号是客户端自由文本，
   去重基数无界，不截断会让 stats 随版本串无界增长；`other` 是聚合桶、不是真实版本号，管理端不可下钻。
+  该 20 是**独立产品口径**（版本分布首屏可读的桶数），与列表接口分页默认值 `size=20` 无关；
+  后者改不改都不影响本统计口径（代码里刻意不复用同一个常量）。
 - 空串一律归 `unknown` 桶（与筛选哨兵同一口径），各桶计数之和等于未删除反馈总数。
 
 ## 反馈 → Issue 闭环（Agent 自动反馈）

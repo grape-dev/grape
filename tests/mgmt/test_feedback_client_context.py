@@ -349,3 +349,21 @@ def test_missing_columns_degrades_instead_of_500(monkeypatch):
     finally:
         if fid:
             _cleanup(fid)
+
+
+def test_stats_top_n_is_decoupled_from_page_size():
+    """`STATS_VERSION_TOP_N` 必须是独立产品口径，不得复用分页默认值（架构守护 B2 复审 F2）。
+
+    上一轮曾按复审建议改成复用 `FEEDBACK_PAGE_SIZE_DEFAULT`，本轮复审判定「分页契约
+    不能证明统计口径」——改为独立常量后，这条断言防止有人再把它耦合回去。
+    """
+    import inspect
+
+    from src.domains.mgmt.routes import feedback as fb
+
+    assign = [ln for ln in inspect.getsource(fb).splitlines()
+              if ln.startswith("STATS_VERSION_TOP_N")]
+    assert len(assign) == 1, f"应只有一处赋值，实际 {len(assign)}"
+    assert "FEEDBACK_PAGE_SIZE_DEFAULT" not in assign[0], \
+        "Top-N 不得复用分页默认值：改分页默认值会隐式改变统计口径"
+    assert fb.STATS_VERSION_TOP_N == 20, "变更 Top-N 需同步 help/api/17-feedback.md 的登记"

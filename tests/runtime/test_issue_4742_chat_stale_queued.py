@@ -387,3 +387,26 @@ def test_send_stream_enqueues_with_pool_binding_and_gate(client):
     kwargs = m_enq.call_args.kwargs
     assert json.loads(kwargs["pool_engine_ids"]) == [rid2]
     assert kwargs.get("pool_engine_source") == "auto"
+
+
+def test_seen_capacity_has_derived_basis_and_memory_budget():
+    """`_SEEN_MAX` 必须是可推导值，且满载内存 ≤ 1MB（架构守护 B2 复审 F1）。
+
+    出处口径（见 chat_queue_metrics.py 注释）：
+      覆盖窗口 = 4 轮 × 单轮 1024 未认领任务 = 4096；
+      内存 = 单键实测大小 × 4096 ≤ 1MB。
+    本用例把这两条都变成可复算断言：改容量而不重新论证 → 红。
+    """
+    sys.path.insert(0, ROOT)
+    from src.kernel import chat_queue_metrics as m
+
+    assert m._SEEN_MAX == m._SEEN_ROUNDS * m._SEEN_PER_ROUND, \
+        "容量必须由「轮数 × 单轮预算」推导，不能是孤立魔数"
+    assert m._SEEN_MAX == 4096, "容量变化必须同步更新注释里的推导与内存预算"
+
+    # 单键实测：outcome 短串 + 32B task_id（真实 key 结构）
+    key = ("stale_wait", "t_" + "0" * 28)
+    per_key = sys.getsizeof(key) + sum(sys.getsizeof(k) for k in key)
+    budget = per_key * m._SEEN_MAX
+    assert budget <= 1024 * 1024, \
+        f"去重集合满载 {budget} B 超过 1MB 预算（单键 {per_key} B × {m._SEEN_MAX}）"

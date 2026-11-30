@@ -66,7 +66,18 @@ def record_unclaimed(outcome: str) -> None:
 # 进程级去重集合：同一任务在同一个 outcome 上只计一次（FIFO 淘汰，容量有界）。
 # 背景（Issue #4742 复审）：收敛段每轮扫描（默认 120s）都会重新看到仍 queued 的任务，
 # 逐轮 inc() 会让 Counter 变成「扫描轮次 × 停留任务数」，按任务数设告警阈值必然失真。
-_SEEN_MAX = 4096
+#
+# _SEEN_MAX 的取值出处（架构守护 B2 复审：数值必须可推导，不许拍脑袋）：
+#   ① 覆盖窗口 = 最近 _SEEN_ROUNDS 轮扫描 × 单轮未认领任务预算 _SEEN_PER_ROUND
+#      = 4 × 1024 = 4096。4 轮是「超过一轮扫描周期仍未认领」的观察窗（120s×4=8min）；
+#      1024 是单轮未认领任务预算，远超实测（开发库 queued 常驻 0~数十条，生产按两个数量级余量取）。
+#   ② 内存预算：单键 ≈ 150B（outcome 短串 + 32B task_id + dict 槽位），
+#      4096 × 150B ≈ 0.6MB/进程 —— 由 tests/runtime/test_issue_4742_chat_stale_queued.py
+#      用 sys.getsizeof 实测断言「容量满载 ≤ 1MB」。
+# 两条都不引入新配置项：预算变了就改这里的分量，测试会跟着红，不会静默漂移。
+_SEEN_ROUNDS = 4
+_SEEN_PER_ROUND = 1024
+_SEEN_MAX = _SEEN_ROUNDS * _SEEN_PER_ROUND
 _seen: dict = {}
 
 

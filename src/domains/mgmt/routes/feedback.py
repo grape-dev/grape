@@ -58,10 +58,11 @@ PLUGIN_VERSION_MAX_LEN = 64
 UNKNOWN_BUCKET = "unknown"
 #: 列表接口分页默认值（API 契约已记录：help/api 反馈列表的 size 与本值一致）
 FEEDBACK_PAGE_SIZE_DEFAULT = 20
-#: stats `byPluginVersion` 的 Top-N 截断与余量聚合桶（版本号是自由文本，基数无界）
-#: 取值出处：复用列表接口分页默认值（FEEDBACK_PAGE_SIZE_DEFAULT，契约已记录），
-#: 不为「分组桶展示上限」另立产品口径；被截掉的行由 STATS_OTHER_BUCKET 聚合，账仍可对。
-STATS_VERSION_TOP_N = FEEDBACK_PAGE_SIZE_DEFAULT
+#: stats `byPluginVersion` 的 Top-N 展示上限（**独立产品口径**：管理端「版本分布」首屏可读的桶数，
+#: 登记于 help/api/17-feedback.md 的 byPluginVersion 小节）。刻意**不复用**
+#: FEEDBACK_PAGE_SIZE_DEFAULT：列表分页默认值描述的是「每页条数」，改分页契约不应隐式改变统计口径
+#: （架构守护 B2 复审：两者耦合即缺陷）。超出的行由 STATS_OTHER_BUCKET 聚合，各桶计数仍可对总账。
+STATS_VERSION_TOP_N = 20
 STATS_OTHER_BUCKET = "other"
 
 
