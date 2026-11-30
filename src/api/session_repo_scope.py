@@ -41,6 +41,7 @@ from src.kernel.repo_key import same_repo_key, to_repo_key
 from src.kernel.session_scope_metrics import (
     record_bypass,
     record_denied,
+    record_resolve_failed,
     record_shadow_denied,
 )
 
@@ -48,18 +49,20 @@ ENV_MODE = "GRAPE_SESSION_REPO_SCOPE"
 ENV_CACHE_TTL = "GRAPE_SESSION_REPO_SCOPE_CACHE_S"
 ENV_CACHE_MAX = "GRAPE_SESSION_REPO_SCOPE_CACHE_MAX"
 
-# 数值取值依据（B2 五源闸门；两个值都可用 env 覆盖，改后重启对应进程生效）：
+# 数值取值依据（B2 五源闸门）——**两个默认值目前均为 provisional，登记为待决策**：
 #
-# - DEFAULT_CACHE_TTL_S = 30：这是「场景 linked_repos 配置变更向各进程传播的容忍窗口」。
-#   配置没有广播通道，只有读时解析；取 30 s 意味着运维改完关联仓后，最迟半分钟内所有新
-#   请求按新集合判定，而判定链是 3 次单行主键/索引查询（task → issue → scene），30 s 内
-#   复用把每请求的判定成本摊薄到可忽略。窗口再长会让「刚开通的关联仓权限」出现明显空窗，
-#   shadow 阶段也会把已撤销的授权继续算作放行。
-# - DEFAULT_CACHE_MAX = 4096：单条目 = session_key + 会话仓 + 若干关联仓键（实测字符串量级
-#   几十到一两百字节，取 0.2 KB 上限），4096 条上界约 1 MB 进程内存。同时活跃的会话 token
-#   数量远低于该值（tk_ 生命周期以小时计，单进程同时在跑的会话是十位到百位量级），因此
-#   4096 只是防泄漏的上限而非常态容量；满员时整表清空只丢一次命中，下一次请求从库里重算，
-#   不影响判定正确性。窗口与上限都做成 env，运维按需调整而不用改代码。
+#   GRAPE_SESSION_REPO_SCOPE_CACHE_S   = <undecided: 需场景 linked_repos 变更传播延迟测量>
+#   GRAPE_SESSION_REPO_SCOPE_CACHE_MAX = <undecided: 需单进程活跃会话 token 峰值测量>
+#
+# 为什么先给 30 s / 4096 而不是留空：这两个值只在 shadow/enforce 档生效，默认 off 不参与任何
+# 判定；留空会让开关一打开就退化成「每次请求 3 次查询」或「缓存无上限」，比 dev 默认更糟。
+# 已知但未成形的依据（不作为五源记录使用）：
+#   - 传播窗口：配置无广播通道，只在读时解析，所以「变更生效延迟 <= TTL」是机制属性而非测量值；
+#     30 s 是机制的默认窗口，不是从现场延迟分布里取出的分位数。
+#   - 条目上限：单条目 = session_key + 会话仓 + 若干关联仓键，量级百字节；4096 条约 1 MB 是
+#     估算上界，不是按现场峰值取的容量规划值。
+# 闭环要求：切 shadow / enforce 之前必须用现场测量替换上述 <undecided>（或在评审中登记业务
+# 要求），否则保持 off。两个值都可用 env 覆盖，改后重启对应进程生效。
 DEFAULT_CACHE_TTL_S = 30.0
 DEFAULT_CACHE_MAX = 4096
 
@@ -274,18 +277,23 @@ def _resolve_scope(user: dict) -> dict:
     issue_id = ""
     scene_id = ""
     linked: list[str] = []
+    resolved = True
     try:
         issue_id = _issue_id_for_session(session_key)
         scene_id = _scene_id_for(session_repo, issue_id)
         if scene_id:
             linked = [k for k in _linked_repo_keys(scene_id, session_repo)
                       if not same_repo_key(k, session_repo)]
-    except Exception as exc:  # noqa: BLE001 - fail-closed：任何解析失败都收敛为只剩会话仓
-        log.warning(f"session_repo_scope: resolve failed (fail-closed) "
-                    f"session={session_key} repo={session_repo}: {exc}")
+    except Exception as exc:  # noqa: BLE001 - 解析失败一律按「未知」处理，见下
+        resolved = False
+        record_resolve_failed("resolve_error")
+        log.warning(f"session_repo_scope: resolve failed session={session_key} "
+                    f"repo={session_repo}: {exc}")
         issue_id, scene_id, linked = "", "", []
 
-    if ttl > 0:
+    # 失败不写缓存：否则一次场景库抖动会把「只剩会话仓」钉住 TTL 秒，撤权/授权都看不到；
+    # 不缓存让下一个请求立刻重算（会话仓本身仍由 token 行逐请求校验，见 check_session_repo_scope）。
+    if resolved and ttl > 0:
         if len(_cache) >= _cache_max():
             _cache.clear()
         _cache[(session_key, session_repo)] = (now + ttl, tuple(linked), scene_id, issue_id)
@@ -382,6 +390,9 @@ def check_session_repo_scope(user: dict, target_repo_key: str) -> None:
     target = normalize_repo_key(target_repo_key)
     if not target:
         return
+    # 会话仓直接放行是有前提的：`user.repo_key` 每个请求都从 session_api_tokens 行现取
+    # （inspect_session_token 按 sha256 查表 + 过期判断），撤销即 401，重绑即按新仓判定，
+    # 本判定链里没有可校验的会话仓快照。集成用例 test_session_token_rebind_and_revoke 钉住。
     session_repo = normalize_repo_key((user or {}).get("repo_key"))
     if session_repo and same_repo_key(session_repo, target):
         return

@@ -30,6 +30,7 @@ from src.kernel.config import log
 DENIED_METRIC = "grape_session_scope_denied_total"
 SHADOW_METRIC = "grape_session_scope_shadow_denied_total"
 BYPASS_METRIC = "grape_session_scope_bypass_total"
+RESOLVE_FAILED_METRIC = "grape_session_scope_resolve_failed_total"
 
 #: Capability names declared by git-repo write endpoints (read is the default).
 CAPABILITIES = (
@@ -51,6 +52,11 @@ CAPABILITIES = (
 #: without a repo binding cannot be attributed at all. Counting them makes the
 #: remaining exposure measurable before the switch is turned to enforce.
 BYPASS_REASONS = ("chat_agent", "token_without_repo_key")
+
+#: Reasons a scope resolution collapsed to "session repository only". Kept separate from
+#: the denial counter: a failure is not a policy decision, and a silent collapse would
+#: otherwise be indistinguishable from a scene that genuinely has no linked repositories.
+RESOLVE_FAILED_REASONS = ("resolve_error",)
 
 #: Rejection reasons: repo outside the allowed set, or a capability that the
 #: linked repositories do not grant. ``linked_read_would_be_allowed`` only ever
@@ -79,6 +85,12 @@ def install(registry: Any) -> bool:
                     DENIED_METRIC,
                     "Session-token git-repo calls rejected by the repository scope guard.",
                     ["capability", "reason"],
+                    registry=registry,
+                ),
+                "resolve_failed": Counter(
+                    RESOLVE_FAILED_METRIC,
+                    "Session repository scope resolutions that failed and were not cached.",
+                    ["reason"],
                     registry=registry,
                 ),
                 "bypass": Counter(
@@ -126,6 +138,19 @@ def record_denied(capability: str, reason: str) -> None:
 def record_shadow_denied(capability: str, reason: str) -> None:
     """Count a rejection that shadow mode logged but did not enforce."""
     _inc("shadow", capability, reason)
+
+
+def record_resolve_failed(reason: str) -> None:
+    """Count a failed scope resolution (never a policy decision)."""
+    why = str(reason or "")
+    with _LOCK:
+        items = list(_INSTALLS)
+    for item in items:
+        try:
+            item["resolve_failed"].labels(
+                reason=why if why in RESOLVE_FAILED_REASONS else "other").inc()
+        except Exception as exc:  # noqa: BLE001 - metrics must never break the request
+            log.debug("session_scope resolve_failed metric failed: %s", exc)
 
 
 def record_bypass(reason: str) -> None:
