@@ -153,7 +153,7 @@ class TestWorktreeAddRetriesAfterHeadRepair:
         _break_head_to_remote(base)
         monkeypatch.setattr(repogit, "ensure_repo_base",
                             lambda repo_key, token="", issue_num=None,
-                            agent_type="": base)
+                            agent_type="", work_branch="", **kw: base)
         assert repogit.ensure_bare_head  # 自愈入口存在
         wt = repogit.ensure_issue_worktree(REPO, "coding", "3924")
         assert wt, "worktree add 失败后应先自愈 HEAD 再重试一次"
@@ -329,7 +329,7 @@ class TestFailureSceneLifecycle:
         Issue #3923 复审 Optional：issue/agent 下传 ensure_repo_base 后，失败
         直接写 (repo, issue, agent) 键——每个任务读到的是自己的 git 原文。
         """
-        def _fail_base(repo_key, token="", issue_num=None, agent_type=""):
+        def _fail_base(repo_key, token="", issue_num=None, agent_type="", work_branch="", **kw):
             repogit._record_worktree_failure(
                 repo_key, repogit.WORKTREE_STAGE_BASE,
                 f"fatal: task {issue_num} fetch failed: Could not resolve host",

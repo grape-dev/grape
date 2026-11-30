@@ -18,7 +18,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.api.deps import _resolve_user_or_platform_admin, require_org_member
+from src.api.deps import (_resolve_user_or_platform_admin, require_org_member,
+                          require_org_member_or_platform_admin)
 from src.kernel.session_manager import db, db_lock
 
 
@@ -59,6 +60,7 @@ def _clean():
     # dashboard/仓库权限校验直接 403（跨模块污染，实测 sre_engine_picker_global 6 例红）
     app.dependency_overrides.pop(_resolve_user_or_platform_admin, None)
     app.dependency_overrides.pop(require_org_member, None)
+    app.dependency_overrides.pop(require_org_member_or_platform_admin, None)
 
 
 def _mk_engine(owner_name="owner_alice", scope="user", owner_id="44", org_id="",
@@ -92,6 +94,8 @@ def _client_as(user: dict):
     # 列表端点用 require_org_member（依赖 session token 注入），这里一并放行，
     # 与线上「已登录用户」语义对齐
     app.dependency_overrides[require_org_member] = lambda: user
+    # 读侧列表/详情（Issue #4917）改用组织成员+平台管理员解析依赖
+    app.dependency_overrides[require_org_member_or_platform_admin] = lambda: user
     return TestClient(app)
 
 

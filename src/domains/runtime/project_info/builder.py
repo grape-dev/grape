@@ -383,9 +383,13 @@ def _ensure_analysis_worktree(repo_key: str, token: str = "", default_branch: st
     """
     base = _repo_base_dir(repo_key)
     # Issue #200: 每次都刷新 bare mirror refs（ensure_repo_base 内部幂等：已存在只 fetch）
+    # Issue #5056 复审：project-info 只需要可用的 bare mirror，不依赖可建树的默认基线。
+    # ensure_repo_base 在「仓库有分支但 origin/main、origin/master 均缺失」（如 develop-only
+    # 仓库）时按新建树语义返回 None；此处回落到既有 bare mirror，分析副本仍可按
+    # default_branch（如 origin/develop）建成，不得静默失效。
     try:
         from src.domains.runtime.engine.repogit import ensure_repo_base
-        base = ensure_repo_base(repo_key, token or "")
+        base = ensure_repo_base(repo_key, token or "") or base
     except Exception as e:
         log.warning(f"project-info ensure_repo_base failed {repo_key}: {e}")
     if not base or not os.path.isdir(base):

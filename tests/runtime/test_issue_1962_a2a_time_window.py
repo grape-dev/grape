@@ -264,6 +264,7 @@ class TestRedoEndToEnd:
         try:
             source = _seed_a2a(status="completed", offset_seconds=30)
             r = self._post(exclude_seq=0)
+            # oracle: platform A14 (MR !2638) - duplicate_key keeps HTTP 200.
             assert r.status_code == 200, r.text
             body = r.json()
             assert body.get("skipped") == "duplicate_key", r.text
