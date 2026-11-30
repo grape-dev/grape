@@ -198,3 +198,33 @@ def test_unblocked_event_not_blocked(env, monkeypatch):
     # 无 event_skipped 留痕、payload 为空 → 未拦截；普通重派不命中自循环守卫
     info = ev._self_loop_block_info(_evt())
     assert info.get("blocked") is False
+
+
+@pytest.mark.parametrize("evt_type,content_type", [
+    ("issue_opened", "issue"),
+    ("issue_updated", "issue_edit"),
+    ("issue_closed", "issue_close"),
+    ("issue_reopened", "issue_meta"),
+    ("issue_assigned", "issue_meta"),
+    ("issue_labeled", "issue_meta"),
+])
+def test_issue_family_meta_matches_read_side_coords(evt_type, content_type):
+    """Spec（QA 第 7 轮）：issue 族清除坐标必须与读侧台账护栏同源。
+
+    issue_opened/updated/closed 的 object_attributes 只有 iid/number、没有 id，
+    旧实现复用评论态提取会得到空 content_id → 台账行永远清不掉。
+    """
+    payload = {
+        "object_attributes": {"iid": 42, "number": 42, "description": "正文"},
+        "issue": {"number": 42},
+    }
+    prov, ct, cid = ev._self_loop_event_meta(
+        {"repo_key": RK, "event_type": evt_type, "payload": payload})
+    assert (prov, ct, cid) == ("gitcode", content_type, "42")
+
+
+def test_comment_meta_uses_comment_id():
+    payload = {"object_attributes": {"iid": 42, "note": "x", "id": "9001"}}
+    prov, ct, cid = ev._self_loop_event_meta(
+        {"repo_key": RK, "event_type": "issue_comment", "payload": payload})
+    assert (prov, ct, cid) == ("gitcode", "issue_comment", "9001")
