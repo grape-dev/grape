@@ -14,6 +14,7 @@ from src.kernel.config import log
 from src.api.auth_caps import TAKEOVER
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session
+from src.api.auth_caps import USER_SCOPE, USER_SCOPE_MESSAGE
 
 def _parse_utc_timestamp(s: str) -> int:
     """FR-13: 将 TEXT 格式的时间戳按 UTC 解释为 epoch int。

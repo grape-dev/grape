@@ -180,6 +180,13 @@ def _resolve_scene_repo_key(repo: str, user: dict) -> str:
     _u = user or {}
     _tok_repo = str(_u.get("repo_key") or "") if is_worker_session(_u) else ""
     if repo:
+        # 2026-11-30 read-scope F3：无前缀 repo 按 token 的 provider 归一，
+        # 否则非 gitcode 绑定会话（github:o/r）传 repo=o/r 会被 to_repo_key 默认成
+        # gitcode:o/r，same_repo_key 判 False → 403 误判。
+        if _tok_repo and ":" not in repo:
+            from src.kernel.repo_key import from_repo_key
+            if repo.strip().lower() == from_repo_key(_tok_repo).strip().lower():
+                return _tok_repo
         # 显式 --repo 优先（向后兼容，行为不变）；对 tk_ 追加绑定仓库校验
         _repo_key = _resolve_repo_key(repo)
         from src.kernel.repo_key import same_repo_key
@@ -1074,15 +1081,9 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
     from src.kernel.repo_key import to_repo_key
 
     repo_key = ""
-    if repo:
-        repo_key = _resolve_repo_key(repo)
-    elif scope in ("repo",):
-        try:
-            _repo = app_current_repo()
-            if _repo:
-                repo_key = _resolve_repo_key(f"{_repo.get('owner','')}/{_repo.get('name','')}")
-        except Exception:
-            pass
+    if repo or scope in ("repo",):
+        # 与 scenes 其余读端点同口径：tk_ 显式跨仓 403，缺省回落 token 绑定仓库
+        repo_key = _resolve_scene_repo_key(repo or "", user)
 
     scenes, total = list_scene_market(q=q, category_id=category_id, sort=sort,
                                featured_only=featured_only, limit=limit,
@@ -1315,7 +1316,8 @@ def check_market_scene_applied(market_id: int, user: dict = Depends(get_current_
     if not owner or not repo:
         return {"applied": False, "scene_name": ""}
 
-    repo_key = _resolve_repo_key(f"{owner}/{repo}")
+    # 2026-11-30 read-scope：与 scenes 其余读端点同口径（tk_ 跨仓 403 / 缺省回落绑定仓库）
+    repo_key = _resolve_scene_repo_key(f"{owner}/{repo}", user)
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -1546,7 +1548,8 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
         return {"repo_exists": False, "scene_applied": False, "full_name": "", "scene_name": ""}
 
     full_name = f"{user_login}/{repo_name}"
-    repo_key = _resolve_repo_key(full_name)
+    # 2026-11-30 read-scope：与 scenes 其余读端点同口径（tk_ 跨仓 403，无前缀按绑定仓库归一）
+    repo_key = _resolve_scene_repo_key(full_name, user)
     user_id = user.get("id", 0)
 
     repo_exists = False
@@ -2536,8 +2539,10 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
                                                          "message": "会话 token 仅可体检绑定仓库的技能 scope"})
         if repo:
             _explicit_repo_key = _resolve_repo_key(repo)
-            if _explicit_repo_key != _bound_repo_key:
+            from src.kernel.repo_key import same_repo_key
+            if not same_repo_key(_explicit_repo_key, _bound_repo_key):
                 raise HTTPException(status_code=403, detail={"code": 403,
+                                                             "error_code": "REPO_OUT_OF_SESSION_SCOPE",
                                                              "message": "会话 token 仅可体检本仓技能 scope，越权仓库已拒绝"})
             repo_key = _explicit_repo_key
         else:
@@ -2707,18 +2712,9 @@ def list_skills_for_agent(agent_type: str, user: dict = Depends(get_current_user
     skills = []
 
     # skill 可见范围：official + 个人 user skill + 当前仓库的 repo skill
-    repo_key = ""
-    if repo:
-        from src.kernel.repo_key import to_repo_key
-        repo_key = _resolve_repo_key(repo)
-    else:
-        try:
-            _repo = app_current_repo()
-            if _repo:
-                from src.kernel.repo_key import to_repo_key
-                repo_key = _resolve_repo_key(f"{_repo.get('owner','')}/{_repo.get('name','')}")
-        except Exception:
-            pass
+    # 2026-11-30 read-scope：repo 解析统一走会话感知入口（tk_ 跨仓 403 / 缺省回落绑定仓库），
+    # 不再依赖恒定返回 None 的 app_current_repo()
+    repo_key = _resolve_scene_repo_key(repo or "", user)
     user_id = str(user.get("id", ""))
     total, _skill_rows = _rt_scenes.scene_skill_search(
         user_id, repo_key, q=q or "", scope=scope or "", page=page, page_size=page_size,
