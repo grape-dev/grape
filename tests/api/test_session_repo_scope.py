@@ -250,3 +250,77 @@ def test_capability_guard_allows_issue_create_on_linked(monkeypatch):
     _stub_chain(monkeypatch)
     _mode(monkeypatch, srs.MODE_ENFORCE)
     api._capability_guard("o", "skills", _user(), "gitcode", srs.CAP_ISSUES_CREATE)
+
+# ─────────────────── off 档零成本：读侧不得进判定链、不得污染 shadow ───────────────────
+
+def test_off_mode_read_side_does_not_resolve_or_count(monkeypatch):
+    """默认 off：allowed_repo_keys 必须在判定链之前早退（0 次解析、0 次 shadow 计数）。"""
+    calls = _stub_chain(monkeypatch)
+    counted = []
+    monkeypatch.setattr(srs, "record_shadow_denied", lambda *a: counted.append(a))
+    _mode(monkeypatch, srs.MODE_OFF)
+    assert srs.allowed_repo_keys(_user()) == []
+    assert calls == {"issue": 0, "scene": 0, "linked": 0}
+    assert counted == []
+
+
+def test_shadow_mode_read_side_counts_but_returns_empty(monkeypatch):
+    calls = _stub_chain(monkeypatch)
+    counted = []
+    monkeypatch.setattr(srs, "record_shadow_denied", lambda cap, reason: counted.append((cap, reason)))
+    _mode(monkeypatch, srs.MODE_SHADOW)
+    assert srs.allowed_repo_keys(_user()) == []
+    assert calls["issue"] == 1 and calls["scene"] == 1
+    assert counted == [(srs.CAP_READ, "linked_read_would_be_allowed")]
+
+
+def test_enforce_mode_read_side_returns_allowed_set(monkeypatch):
+    _stub_chain(monkeypatch)
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    assert srs.allowed_repo_keys(_user()) == [SESSION_REPO, LINKED_REPO]
+
+
+# ─────────────────── 残留授权面（chat / 无 repo_key）必须可观测且口径固定 ───────────────────
+
+def test_bypass_channels_are_counted_and_documented(monkeypatch):
+    """chat token 与无 repo_key 的历史 tk_：行为保持现状，但必须被计数（切 enforce 前看量级）。"""
+    counted = []
+    monkeypatch.setattr(srs, "record_bypass", lambda reason: counted.append(reason))
+    _stub_chain(monkeypatch)
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+
+    chat = _user(agent_type="chat", username="someone")
+    legacy = _user(repo_key="", session_key="old-task")
+
+    assert srs.bypass_reason(chat) == "chat_agent"
+    assert srs.bypass_reason(legacy) == "token_without_repo_key"
+    assert srs.bypass_reason(_user()) == ""
+    assert srs.bypass_reason({"auth_type": "api_key"}) == ""
+
+    # 行为不变：两者在 enforce 下仍不被本机制拦（当前放着，量级靠计数观测）
+    srs.check_session_repo_scope(chat, OTHER_REPO)
+    srs.check_session_repo_scope(legacy, OTHER_REPO)
+    assert counted == ["chat_agent", "token_without_repo_key"]
+
+
+def test_bypass_not_counted_in_off_mode(monkeypatch):
+    counted = []
+    monkeypatch.setattr(srs, "record_bypass", lambda reason: counted.append(reason))
+    _mode(monkeypatch, srs.MODE_OFF)
+    srs.check_session_repo_scope(_user(agent_type="chat"), OTHER_REPO)
+    assert counted == []
+
+
+# ─────────────────── 缓存参数可配（B2：默认值的来源写在注释里） ───────────────────
+
+def test_cache_bounds_are_env_tunable(monkeypatch):
+    monkeypatch.delenv(srs.ENV_CACHE_MAX, raising=False)
+    assert srs._cache_max() == srs.DEFAULT_CACHE_MAX
+    monkeypatch.setenv(srs.ENV_CACHE_MAX, "64")
+    assert srs._cache_max() == 64
+    monkeypatch.setenv(srs.ENV_CACHE_MAX, "1")          # 下界保护
+    assert srs._cache_max() == 16
+    monkeypatch.setenv(srs.ENV_CACHE_MAX, "abc")        # 误配回落默认
+    assert srs._cache_max() == srs.DEFAULT_CACHE_MAX
+    monkeypatch.setenv(srs.ENV_CACHE_TTL, "0")
+    assert srs._cache_ttl() == 0.0

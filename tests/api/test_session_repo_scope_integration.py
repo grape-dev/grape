@@ -329,3 +329,13 @@ def test_cache_window_and_reset(monkeypatch, env):
     srs.reset_scope_cache()
     status, detail = _call(lambda: api.get_repo_info("demo", "skills", user, "gitcode"))
     assert status == 403 and detail["reason"] == srs.REASON_REPO_OUT_OF_SCOPE
+
+def test_legacy_token_without_repo_binding_stays_out_of_scope(monkeypatch, env):
+    """边界清单：没有 repo_key 绑定的历史 tk_ 无法判定归属，enforce 下保持放行（有计数可观）。"""
+    user, calls = env
+    _mode(monkeypatch, srs.MODE_ENFORCE)
+    legacy = dict(user, repo_key="")
+    before = len(calls)
+    status, detail = _call(lambda: api.get_repo_info("demo", "other", legacy, "gitcode"))
+    assert status == 200, detail
+    assert len(calls) == before + 1
