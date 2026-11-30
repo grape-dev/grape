@@ -82,6 +82,9 @@ CAP_PULLS_WRITE = "pulls:write"
 CAP_PULLS_COMMENT = "pulls:comment"
 CAP_PULLS_UNLINK = "pulls:unlink"
 CAP_ARTIFACTS_CLEAN = "artifacts:clean"
+# git 传输层（git_proxy 的 receive-pack）也是写通道：关联仓必须同样拒绝。
+# 只做 deny 用，不属于 LINKED_ALLOWED_CAPABILITIES。
+CAP_REPO_PUSH = "git:push"
 
 # 「只开建单+评论+读」：关联仓上唯一被放行的能力集合。
 # 其余能力（改单、开/合 PR、label/milestone 写、clean artifacts）在关联仓一律 403。
