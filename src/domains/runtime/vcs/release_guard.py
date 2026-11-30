@@ -14,6 +14,11 @@
 - `allow_cross_issue=True` 为显式覆盖语义（Issue #4446 起真正可达）：请求体字段透传，
   跨单写入时收敛为「本仓会话 scope + 目标 Issue 在本仓存在，探测失败即 fail-closed」，
   放行落审计表 `grape_t_release_guard_cross_issue_audit` + INFO 日志。
+- Issue #5134：subject 解析显式排除 `#RRGGBB` 十六进制色值与 CSS `#id` 选择器——
+  正文锚点仍要求 `Issue`/`issues` 语境词（色值/选择器天然不命中）；标题/通用引用
+  裸 `#N` 兜底改为「抓全词元 + 按形态/位长归类」，不再把 `#F8F9FB`、`#11223344`、
+  `#app`、`#123abc` 的词元前缀截断成 Issue 号；409 文案区分「主语不一致」与
+  「疑似暂存被覆写」并回显命中 token。
 """
 from __future__ import annotations
 
@@ -48,8 +53,18 @@ _ANCHOR_RE = re.compile(
 _CHAIN_REF_RE = re.compile(r"\w+#\d+")
 # markdown 标题行（`#` 开头）：Issue #4335 主语位置之一（「引用作为标题行主要陈述对象」）。
 _HEADING_RE = re.compile(r"^\s*#+(?:\s|$)")
-# 标题/正文通用引用：#N
-_REF_RE = re.compile(r"#(\d+)")
+# 标题/正文通用引用：#N（Issue #5134）。
+# 旧实现用 `#(\d+)` 只截取 `#` 后的连续数字，`#11223344` 会被截成 11223344、
+# `#123abc` 会被截成 123；`#F8F9FB` 因首字符非数字直接不命中但同族的数字前导
+# 色值仍会误判。这里改为抓取 `#` 后的完整词元再做形态判定，避免把词元前缀当编号。
+_REF_TOKEN_RE = re.compile(r"#([0-9A-Za-z_]+)")
+# 色值/CSS 选择器语境（如 `color: #333`、`背景色 #333`）：用于消解 3 位纯数字
+# 在「Issue #239」与「#333 色值」之间的歧义。
+_COLOR_CONTEXT_RE = re.compile(
+    r"(?i)(?:colou?r|background|border|fill|stroke|shadow|"
+    r"色|颜色|背景|前景|边框|填充|描边)\s*[:：=]?\s*$"
+)
+_HEX_TOKEN_RE = re.compile(r"[0-9A-Fa-f]+\Z")
 
 # fail-open 计数：守卫因查询失败而静默放行时累加，便于从业务侧/日志观测失效。
 # 写路径运行在多线程（请求工作线程）下，`+=` 非原子，必须加锁避免并发少记。
@@ -108,6 +123,81 @@ def _strip_chain_refs(text: str) -> str:
     return _CHAIN_REF_RE.sub(" ", text)
 
 
+def _is_hex_color_token(token: str, prefix: str = "") -> bool:
+    """判断裸 `#token` 是否为十六进制色值形态（Issue #5134）。
+
+    - 含十六进制字母的 3/6/8 位词元（`#fff`、`#F8F9FB`）是色值，不是 Issue 号；
+    - 6/8 位纯数字（`#112233`、`#11223344`）按位长判定为色值——Issue 号极少到 6 位
+      以上，按 Spec 风险表「按位长判定」处理；
+    - 3 位纯数字存在歧义：`#239` 仍是合法 Issue 号，只有紧邻 `color`/`背景色` 等
+      色值语境词（`prefix` 结尾）时才按色值排除。
+    """
+    if not _HEX_TOKEN_RE.match(token or ""):
+        return False
+    length = len(token)
+    if length not in (3, 6, 8):
+        return False
+    if any(c in "abcdefABCDEF" for c in token):
+        return True
+    if length in (6, 8):
+        return True
+    return bool(_COLOR_CONTEXT_RE.search(prefix or ""))
+
+
+def _issue_number_from_ref_token(token: str, prefix: str = "") -> int | None:
+    """把裸 `#token` 归类为 Issue 号；色值 / CSS `#id` 选择器返回 None（Issue #5134）。"""
+    if not token or not token.isdigit():
+        # `#fff`、`#app`、`#nav`、`#2col`、`#1d1d1f` 等含字母形态不是 Issue 号。
+        return None
+    if _is_hex_color_token(token, prefix):
+        return None
+    number = int(token)
+    return number if number > 0 else None
+
+
+def _first_issue_ref_match(text: str) -> tuple[int, str] | None:
+    """首个 Issue 引用 `(编号, 原始命中 token)`；无命中返回 None（Issue #5134）。
+
+    优先显式 `Issue #N` 锚点；否则扫描裸 `#N`，逐个按词元形态排除色值与 CSS
+    选择器，取首个合格编号（不再用 `#(\\d+)` 截断词元前缀）。
+    """
+    source = text or ""
+    m = _ANCHOR_RE.search(source)
+    if m:
+        return int(m.group(1)), m.group(0)
+    for m in _REF_TOKEN_RE.finditer(source):
+        number = _issue_number_from_ref_token(m.group(1), source[:m.start()])
+        if number is not None:
+            return number, m.group(0)
+    return None
+
+
+def first_issue_ref(text: str) -> int | None:
+    """首个 Issue 引用：优先显式 `Issue #N`，否则首个形态合格的裸 `#N`（Issue #5134）。"""
+    hit = _first_issue_ref_match(text)
+    return hit[0] if hit else None
+
+
+def _first_issue_anchor_match(text: str) -> tuple[int, str] | None:
+    """正文首个主语 `(编号, 原始命中 token)`；无命中返回 None（Issue #5134）。"""
+    body = text or ""
+    opening_seen = False
+    for line in body.splitlines():
+        if line.lstrip().startswith(">"):
+            continue
+        if not line.strip():
+            continue
+        is_opening = not opening_seen
+        opening_seen = True
+        if not (is_opening or _HEADING_RE.match(line)):
+            # 正文段落行：样例引用白名单，不参与主语判定（Issue #4335）。
+            continue
+        m = _ANCHOR_RE.search(_strip_chain_refs(line))
+        if m:
+            return int(m.group(1)), m.group(0)
+    return None
+
+
 def first_issue_anchor(text: str) -> int | None:
     """正文主语锚点（Issue #4335 收窄）：仅「开头行 / markdown 标题行」内的 Issue 引用。
 
@@ -127,32 +217,11 @@ def first_issue_anchor(text: str) -> int | None:
       先剔除再找锚点（Issue #4257）。
     - 锚点正则带词元/路径边界（Issue #4329，与评论侧 PR #2150 共用），样例前缀
       `issueNNN_*`、测试文件名 `test_issueN_*.py` 不作主语。
+    - 锚点必须由 `Issue`/`issues` 语境词引导（Issue #5134），`#F8F9FB` 等色值与
+      `#app`/`#nav .item` 等 CSS 选择器没有语境词，天然不会成为正文主语。
     """
-    body = text or ""
-    opening_seen = False
-    for line in body.splitlines():
-        if line.lstrip().startswith(">"):
-            continue
-        if not line.strip():
-            continue
-        is_opening = not opening_seen
-        opening_seen = True
-        if not (is_opening or _HEADING_RE.match(line)):
-            # 正文段落行：样例引用白名单，不参与主语判定（Issue #4335）。
-            continue
-        m = _ANCHOR_RE.search(_strip_chain_refs(line))
-        if m:
-            return int(m.group(1))
-    return None
-
-
-def first_issue_ref(text: str) -> int | None:
-    """首个 Issue 引用：优先显式 `Issue #N`，否则首个 `#N`。"""
-    m = _ANCHOR_RE.search(text or "")
-    if m:
-        return int(m.group(1))
-    m = _REF_RE.search(text or "")
-    return int(m.group(1)) if m else None
+    hit = _first_issue_anchor_match(text)
+    return hit[0] if hit else None
 
 
 def _read_task_issue_id(session_key: str) -> str | None:
@@ -446,19 +515,24 @@ def check_issue_consistency(*, task_issue, target_issue=None, title: str = "", b
             f"如为跨单协同请显式传 allow_cross_issue=true）"), REASON_TARGET)
 
     if (title or "").strip():
-        ref = first_issue_ref(title)
-        if ref is not None and ref != expected:
+        hit = _first_issue_ref_match(title)
+        if hit is not None and hit[0] != expected:
+            ref, token = hit
             return _out(False, (
-                f"发布前一致性断言失败：{operation} 标题引用 #{ref} 与当前任务 "
-                f"Issue #{expected} 不一致，已中止且未写入线上（疑似暂存内容来自其他会话，"
-                f"请核对当前任务的暂存标题后再发布）"), REASON_TITLE)
+                f"发布前一致性断言失败：{operation} 标题中的 Issue 引用 #{ref} 与当前任务 "
+                f"Issue #{expected} 不一致（命中 token: `{token}`；命中原因=标题主语不一致）。"
+                f"若标题确为当前任务内容，则疑似暂存标题被其他会话覆写；"
+                f"已中止且未写入线上，如为跨单协同请显式传 allow_cross_issue=true"), REASON_TITLE)
 
     if (body or "").strip():
-        anchor = first_issue_anchor(body)
-        if anchor is not None and anchor != expected:
+        hit = _first_issue_anchor_match(body)
+        if hit is not None and hit[0] != expected:
+            anchor, token = hit
             return _out(False, (
                 f"发布前一致性断言失败：{operation} 正文主语为 Issue #{anchor}，与当前任务 "
-                f"Issue #{expected} 不一致（疑似暂存文件被其他会话覆写），已中止且未写入线上"),
+                f"Issue #{expected} 不一致（命中 token: `{token}`；命中原因=正文主语不一致）。"
+                f"若正文确为当前任务内容，则疑似暂存文件被其他会话覆写；"
+                f"已中止且未写入线上，如为跨单引用请改写主语或显式传 allow_cross_issue=true"),
                 REASON_ANCHOR)
 
     if related_issue_nums:
