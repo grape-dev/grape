@@ -91,4 +91,5 @@ def test_append_new_version_keeps_history(rt_db):
     assert _sync._sync_official_skill_versions(_data(), set()) == 1
     versions = [v for v, _ in _rows(rt_db)]
     # 历史旧行原样保留，新版本追加在后
-    assert versions == ["2.5.0", "3.0.0"]
+    # 同秒写入时 uuid7 次序不保证，按集合断言（历史两行都在即通过）
+    assert sorted(versions) == ["2.5.0", "3.0.0"]
