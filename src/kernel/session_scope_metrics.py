@@ -29,6 +29,7 @@ from src.kernel.config import log
 
 DENIED_METRIC = "grape_session_scope_denied_total"
 SHADOW_METRIC = "grape_session_scope_shadow_denied_total"
+BYPASS_METRIC = "grape_session_scope_bypass_total"
 
 #: Capability names declared by git-repo write endpoints (read is the default).
 CAPABILITIES = (
@@ -44,6 +45,12 @@ CAPABILITIES = (
     "pulls:unlink",
     "artifacts:clean",
 )
+
+#: Session tokens that stay outside the guard on purpose. Both channels are kept on
+#: the old behaviour: a chat token acts as the human behind it, and a legacy token
+#: without a repo binding cannot be attributed at all. Counting them makes the
+#: remaining exposure measurable before the switch is turned to enforce.
+BYPASS_REASONS = ("chat_agent", "token_without_repo_key")
 
 #: Rejection reasons: repo outside the allowed set, or a capability that the
 #: linked repositories do not grant. ``linked_read_would_be_allowed`` only ever
@@ -72,6 +79,12 @@ def install(registry: Any) -> bool:
                     DENIED_METRIC,
                     "Session-token git-repo calls rejected by the repository scope guard.",
                     ["capability", "reason"],
+                    registry=registry,
+                ),
+                "bypass": Counter(
+                    BYPASS_METRIC,
+                    "Session tokens that bypass the repository scope guard by design.",
+                    ["reason"],
                     registry=registry,
                 ),
                 "shadow": Counter(
@@ -113,3 +126,15 @@ def record_denied(capability: str, reason: str) -> None:
 def record_shadow_denied(capability: str, reason: str) -> None:
     """Count a rejection that shadow mode logged but did not enforce."""
     _inc("shadow", capability, reason)
+
+
+def record_bypass(reason: str) -> None:
+    """Count a session token that the guard deliberately does not scope."""
+    why = str(reason or "")
+    with _LOCK:
+        items = list(_INSTALLS)
+    for item in items:
+        try:
+            item["bypass"].labels(reason=why if why in BYPASS_REASONS else "other").inc()
+        except Exception as exc:  # noqa: BLE001 - metrics must never break the request
+            log.debug("session_scope bypass metric failed: %s", exc)

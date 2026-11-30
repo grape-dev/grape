@@ -38,11 +38,30 @@ from fastapi import HTTPException
 from src.api.auth_caps import SESSION_TOKEN, auth_type_of
 from src.kernel.config import log
 from src.kernel.repo_key import same_repo_key, to_repo_key
-from src.kernel.session_scope_metrics import record_denied, record_shadow_denied
+from src.kernel.session_scope_metrics import (
+    record_bypass,
+    record_denied,
+    record_shadow_denied,
+)
 
 ENV_MODE = "GRAPE_SESSION_REPO_SCOPE"
 ENV_CACHE_TTL = "GRAPE_SESSION_REPO_SCOPE_CACHE_S"
+ENV_CACHE_MAX = "GRAPE_SESSION_REPO_SCOPE_CACHE_MAX"
+
+# 数值取值依据（B2 五源闸门；两个值都可用 env 覆盖，改后重启对应进程生效）：
+#
+# - DEFAULT_CACHE_TTL_S = 30：这是「场景 linked_repos 配置变更向各进程传播的容忍窗口」。
+#   配置没有广播通道，只有读时解析；取 30 s 意味着运维改完关联仓后，最迟半分钟内所有新
+#   请求按新集合判定，而判定链是 3 次单行主键/索引查询（task → issue → scene），30 s 内
+#   复用把每请求的判定成本摊薄到可忽略。窗口再长会让「刚开通的关联仓权限」出现明显空窗，
+#   shadow 阶段也会把已撤销的授权继续算作放行。
+# - DEFAULT_CACHE_MAX = 4096：单条目 = session_key + 会话仓 + 若干关联仓键（实测字符串量级
+#   几十到一两百字节，取 0.2 KB 上限），4096 条上界约 1 MB 进程内存。同时活跃的会话 token
+#   数量远低于该值（tk_ 生命周期以小时计，单进程同时在跑的会话是十位到百位量级），因此
+#   4096 只是防泄漏的上限而非常态容量；满员时整表清空只丢一次命中，下一次请求从库里重算，
+#   不影响判定正确性。窗口与上限都做成 env，运维按需调整而不用改代码。
 DEFAULT_CACHE_TTL_S = 30.0
+DEFAULT_CACHE_MAX = 4096
 
 MODE_OFF = "off"
 MODE_SHADOW = "shadow"
@@ -69,7 +88,6 @@ ERROR_CODE = "REPO_OUT_OF_SESSION_SCOPE"
 REASON_REPO_OUT_OF_SCOPE = "repo_not_in_session_scope"
 REASON_CAPABILITY_NOT_ALLOWED = "capability_not_allowed_for_linked_repo"
 
-_CACHE_MAX = 4096
 # key=(session_key, session_repo) → (expire_ts, linked_tuple, scene_id, issue_id)
 _cache: dict[tuple[str, str], tuple[float, tuple[str, ...], str, str]] = {}
 
@@ -86,6 +104,15 @@ def _cache_ttl() -> float:
         return max(0.0, float(os.environ.get(ENV_CACHE_TTL) or DEFAULT_CACHE_TTL_S))
     except (TypeError, ValueError):
         return DEFAULT_CACHE_TTL_S
+
+
+def _cache_max() -> int:
+    try:
+        value = int(os.environ.get(ENV_CACHE_MAX) or DEFAULT_CACHE_MAX)
+    except (TypeError, ValueError):
+        return DEFAULT_CACHE_MAX
+    # 下界保护：太小会让缓存形同虚设并放大判定链查询；上界只防误配。
+    return max(16, min(value, 65536))
 
 
 def normalize_repo_key(repo_key: Any) -> str:
@@ -117,6 +144,32 @@ def _applicable(user: dict) -> bool:
     if str((user or {}).get("agent_type") or "") == "chat":
         return False
     return bool(str((user or {}).get("repo_key") or "").strip())
+
+
+def bypass_reason(user: dict) -> str:
+    """会话 token 落到本机制之外的原因（空串 = 不在扇区）。
+
+    两类通道刻意保留现状：chat 会话 token 代表「人」用其本人 token 查仓（另案收紧）；
+    没有 repo_key 的历史 tk_ 无法判定归属。两者在 shadow/enforce 下都会计入
+    ``grape_session_scope_bypass_total{reason}``，切 enforce 前先看量级再定方案。
+    """
+    if auth_type_of(user) != SESSION_TOKEN:
+        return ""
+    if str((user or {}).get("agent_type") or "") == "chat":
+        return "chat_agent"
+    if not str((user or {}).get("repo_key") or "").strip():
+        return "token_without_repo_key"
+    return ""
+
+
+def _note_bypass(user: dict) -> None:
+    reason = bypass_reason(user)
+    if not reason:
+        return
+    record_bypass(reason)
+    log.debug("session_repo_scope.bypass " + json.dumps(
+        {"reason": reason, "session_key": str((user or {}).get("session_key") or "")},
+        ensure_ascii=False))
 
 
 # ────────────────────────── 判定链（全部只读） ──────────────────────────
@@ -233,7 +286,7 @@ def _resolve_scope(user: dict) -> dict:
         issue_id, scene_id, linked = "", "", []
 
     if ttl > 0:
-        if len(_cache) >= _CACHE_MAX:
+        if len(_cache) >= _cache_max():
             _cache.clear()
         _cache[(session_key, session_repo)] = (now + ttl, tuple(linked), scene_id, issue_id)
     return {"session_repo": session_repo, "linked": linked,
@@ -253,7 +306,13 @@ def allowed_repo_keys(user: dict) -> list:
     （shadow 只记录「本可放宽」，不改变任何结果）。chat / 接管 token / API Key
     同样返回 []。
     """
+    mode = _mode()
+    # off = 完全现状：不解析、不计数、不打日志（读侧入口必须先于判定链早退，
+    # 否则默认关档也会平白多出 3 次查询并污染 shadow 口径）。
+    if mode == MODE_OFF:
+        return []
     if not _applicable(user):
+        _note_bypass(user)
         return []
     scope = _resolve_scope(user)
     session_repo = scope.get("session_repo") or ""
@@ -261,7 +320,8 @@ def allowed_repo_keys(user: dict) -> list:
     for k in scope.get("linked") or []:
         if k and not any(same_repo_key(k, o) for o in out):
             out.append(k)
-    if _mode() != MODE_ENFORCE:
+    if mode != MODE_ENFORCE:
+        # shadow 口径 = 「切 enforce 后会被放宽的读」的估算，只在这里计数。
         if len(out) > 1:
             record_shadow_denied(CAP_READ, "linked_read_would_be_allowed")
             log.warning("session_repo_scope.shadow_allowed " + json.dumps(
@@ -314,7 +374,10 @@ def check_session_repo_scope(user: dict, target_repo_key: str) -> None:
 
     供 `_repo_token` 在每次 git-repo 调用时执行（覆盖全部读写端点）。
     """
-    if _mode() == MODE_OFF or not _applicable(user):
+    if _mode() == MODE_OFF:
+        return
+    if not _applicable(user):
+        _note_bypass(user)
         return
     target = normalize_repo_key(target_repo_key)
     if not target:
