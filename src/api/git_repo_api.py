@@ -22,7 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Literal
 
 from src.api.deps import get_current_user_or_api_key
-from src.api.auth_caps import USER_SCOPE, has_capability
+from src.api.auth_caps import SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability
+from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.config import log
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
 from src.domains.insight.observability.logs import redact as _redact_credentials
@@ -968,12 +969,13 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         raise ValueError(f"Git provider 未支持: {provider}")
     rk = to_repo_key(f"{provider}:{owner}/{repo}")
     auth_type = str(user.get("auth_type") or "")
+    session_kind = str(user.get("session_kind") or "")
     # 只接受「任务内 agent 身份」：worker 会话 token（tk_）或接管 token（tko_）。
     # 用户级 API Key / Web JWT 代表"人"，不代表任务内 agent，一律 403。
-    if auth_type not in ("session_token", "takeover"):
+    if auth_type not in (SESSION_TOKEN, TAKEOVER) and session_kind not in ("worker", TAKEOVER):
         raise HTTPException(status_code=403, detail={
             "code": 403, "message": "Git 仓库接口仅支持会话级临时 token（agent 专用）"})
-    if auth_type == "takeover":
+    if is_takeover_session(user):
         # 接管 token（tko_）= 人以 agent 身份在"自己那条任务仓库"里干活：
         # 只放行同仓库，且接管会话必须仍是 active（finish/abort 会立即吊销 token，这里是二次校验）。
         tk_repo = str(user.get("repo_key") or "")

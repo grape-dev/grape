@@ -14,6 +14,7 @@ from src.domains.mgmt.user.repo_manager import (
 )
 from src.api.deps import get_current_user_or_api_key, get_bot_token, get_user_token, get_user_token_with_refresh, get_user_token_for, get_user_github_token_with_refresh, require_no_session_token, require_org_member
 from src.api.oauth_token import with_oauth_token
+from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.domains.mgmt.auth.audit import log_audit
 from src.domains.mgmt.user.org_db import transfer_managed_repo_to_org
 from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username, repo_has_bot_credential, resolve_managed_repo_key
@@ -4244,7 +4245,7 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     # 空 token（用户凭据解析全线失效）。这里显式绑定。
     from src.kernel.user_ids import has_user_id
     rk = to_repo_key(f"{owner}/{repo}", provider=provider)
-    if str(user.get("auth_type") or "") == "takeover":
+    if is_takeover_session(user):
         # Issue #3620 复审（2026-11-23）：tko_ 仓级严格校验必须先于场景策略判定——
         # 同是拒绝也由更具体的仓级口径出「仅限其任务仓库」消息，此前被前置场景
         # 策略遮蔽（交叉仓/换平台返回通用「仓库作用域不匹配/平台不匹配」），2 条
@@ -4491,7 +4492,7 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     """
     # P0-1：tko_ 不再换上游 bot PAT；直接返回代理地址 + tko_ 本身。
     # 代理在服务端换 bot PAT 并转发；未配置代理地址则 fail-closed，绝不回落旧 PAT。
-    if str(user.get("auth_type") or "") == "takeover":
+    if is_takeover_session(user):
         from src.kernel.repo_key import to_repo_key as _rk_tko
         _rk_t = _rk_tko(f"{p}:{_strip_provider_prefix(owner)}/{repo}")
         _ensure_takeover_repo_scope(user, _rk_t)
