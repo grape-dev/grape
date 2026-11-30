@@ -616,8 +616,21 @@ def claim_stage_guard(repo_key: str, issue_id: str, agent_type: str,
         return True, {}
 
 
-def detect_concurrent_running_overlaps(audit_window_seconds: int = 600,
-                                       lookback_seconds: int = 604800) -> list:
+# B2 数值五源（MR !2672 平台复审）：审计去重窗 600s = 业务要求
+# docs/issue-5119/plan.md「10 分钟去重窗避免每 tick 重复刷审计」；回看窗 604800s(7天)
+# 为 policy bound 上界。二者均 env 可覆盖以便测量后调参；
+# OVERLAP_AUDIT_WINDOW_SECONDS=<undecided: 需要「真实并发重叠」与「巡检刷屏率」的观测统计>
+# OVERLAP_LOOKBACK_SECONDS=<undecided: 需要 running/dispatched 事件最长存活时长实测>
+import os as _overlap_env_mod
+_OVERLAP_AUDIT_WINDOW_SECONDS = int(
+    (_overlap_env_mod.environ.get("GRAPE_OVERLAP_AUDIT_WINDOW_SECONDS") or "600").strip() or 600)
+_OVERLAP_LOOKBACK_SECONDS = int(
+    (_overlap_env_mod.environ.get("GRAPE_OVERLAP_LOOKBACK_SECONDS") or "604800").strip() or 604800)
+
+
+def detect_concurrent_running_overlaps(
+        audit_window_seconds: int = _OVERLAP_AUDIT_WINDOW_SECONDS,
+        lookback_seconds: int = _OVERLAP_LOOKBACK_SECONDS) -> list:
     """巡检同 (repo, issue, agent) 并发 running/dispatched 窗口并写审计。
 
     Issue #5119 验收「并发 running 窗口有告警/审计记录」：每次扫描把首次发现的

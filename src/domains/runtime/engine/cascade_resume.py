@@ -42,6 +42,13 @@ _ERROR_SLOTS = 5
 _MARKER_CODES = (CASCADE_RESUME_AVAILABLE, CASCADE_RESUMED)
 
 
+# B2 数值五源（MR !2672 平台复审）：50 为有界扫描 policy bound，防 db_lock 内长扫，
+# 与 event_store._QA_VERDICT_SCAN_LIMIT 同款口径；env 可覆盖以便测量后调参。
+# UPSTREAM_DELIVERED_SCAN_LIMIT=<undecided: 需要单 Issue 历史事件量分布测量>
+import os as _scan_env_mod
+_UPSTREAM_DELIVERED_SCAN_LIMIT = int(
+    (_scan_env_mod.environ.get("GRAPE_UPSTREAM_DELIVERED_SCAN_LIMIT") or "50").strip() or 50)
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -285,7 +292,7 @@ def upstream_delivered(repo_key: str, issue_number) -> bool:
                 rows = c.execute(
                     "SELECT status, cascade_reason, structured_output, result "
                     "FROM events WHERE repo_key=? AND issue_id IN (?,?) "
-                    "ORDER BY seq DESC LIMIT 50",
+                    "ORDER BY seq DESC LIMIT %d" % _UPSTREAM_DELIVERED_SCAN_LIMIT,
                     (repo_key, _ids[0], _ids[1]),
                 ).fetchall()
             except Exception:
@@ -293,7 +300,7 @@ def upstream_delivered(repo_key: str, issue_number) -> bool:
                 rows = c.execute(
                     "SELECT status, '', structured_output, result "
                     "FROM events WHERE repo_key=? AND issue_id IN (?,?) "
-                    "ORDER BY seq DESC LIMIT 50",
+                    "ORDER BY seq DESC LIMIT %d" % _UPSTREAM_DELIVERED_SCAN_LIMIT,
                     (repo_key, _ids[0], _ids[1]),
                 ).fetchall()
     except Exception as e:  # noqa: BLE001

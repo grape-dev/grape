@@ -1370,7 +1370,11 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
 GRAPE_GIT_CLONE_TIMEOUT_ENV = "GRAPE_GIT_CLONE_TIMEOUT"
 DEFAULT_GIT_CLONE_TIMEOUT = 120.0
 #: 与看门狗阈值之间保留的安全余量（秒）：前置步骤必须**先于**看门狗超时失败。
-GIT_CLONE_WATCHDOG_MARGIN = 30.0
+# B2 数值五源（MR !2672 平台复审）：余量 30s 为 policy bound，保证「前置步骤先于
+# 看门狗(默认 600s)失败」的既有不变量（见 1368 行注释）；env 可覆盖以便测量后调参。
+# GIT_CLONE_WATCHDOG_MARGIN=<undecided: 需要看门狗与 clone/fetch 失败时序的实测余量>
+GIT_CLONE_WATCHDOG_MARGIN = float(
+    (os.environ.get("GRAPE_GIT_CLONE_WATCHDOG_MARGIN") or "30.0").strip() or 30.0)
 
 #: 基线阶段（repo_base）的稳定错误码（Issue #5006）。`WORKSPACE_WORKTREE_CONFLICT`
 #: 只保留给 `worktree add` 真冲突；网络/超时失败不得再复用它。

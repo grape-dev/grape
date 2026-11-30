@@ -86,4 +86,11 @@ check('backend: 字符串接收 + 400/404 错误码', function () {
   assert.ok(/status_code=404/.test(SCENES_PY), '不存在应为 404');
 });
 
+check('app.js: 缺参 toast 走 i18n key（D1 整改，MR !2672）', function () {
+  assert.ok(
+    /I18N\.t\('common\.invalid_scene_param'\)/.test(APP),
+    '场景缺参 toast 必须走 I18N.t(common.invalid_scene_param) 而非硬编码中文',
+  );
+});
+
 console.log('\n' + passed + ' checks passed');
