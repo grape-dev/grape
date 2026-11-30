@@ -774,6 +774,9 @@
               <div class="scn-row-mid">
                 <div style="display: flex; align-items: center; gap: 8px">
                   <span class="scn-row-name">{{ s.display_name || s.name }}</span>
+                  <span v-if="s.is_pinned" class="dbv-pin-badge" :title="t('scene_pinned')">
+                    {{ t('scene_pinned') }}
+                  </span>
                   <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
                   <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
                     sceneUserSkillBadge(s)
@@ -792,6 +795,15 @@
                 </template>
               </div>
               <div class="scn-row-right">
+                <button
+                  class="scn-pin-toggle"
+                  :class="{ on: s.is_pinned }"
+                  :title="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                  :disabled="!(dashOwner && dashName)"
+                  @click.stop="toggleScenePin(s)"
+                >
+                  {{ s.is_pinned ? t('scene_unpin') : t('scene_pin') }}
+                </button>
                 <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge">已开启 PR 订阅</span>
                 <span class="scn-branch-tag">🌿 {{ s.work_branch || 'main' }}</span>
               </div>
@@ -1490,6 +1502,31 @@ function sceneGotoPage(p) {
   if (p < 1 || p > sceneTotalPages.value) return
   G.window._sceneListPage = p
   reloadSceneList()
+}
+// Toggle the repo-shared pin flag of a scene. Pinned scenes sort first (is_pinned desc,
+// pinned_at desc), so the list is re-sorted locally after a successful update.
+function toggleScenePin(s) {
+  if (!s || !s.id || !dashOwner.value || !dashName.value) return
+  const next = !(s.is_pinned || 0)
+  API()
+    .post(
+      '/scenes/' + encodeURIComponent(s.id) + '/pin?repo=' +
+        encodeURIComponent(dashOwner.value + '/' + dashName.value),
+      { pinned: next }
+    )
+    .then(function () {
+      s.is_pinned = next ? 1 : 0
+      s.pinned_at = next ? new Date().toISOString() : ''
+      scenes.value = scenes.value.slice().sort(function (a, b) {
+        const d = (b.is_pinned || 0) - (a.is_pinned || 0)
+        if (d) return d
+        return String(b.pinned_at || '').localeCompare(String(a.pinned_at || ''))
+      })
+      app().showToast(next ? t('scene_pinned') : t('scene_unpinned'))
+    })
+    .catch(function (e) {
+      app().showToast(t('scene_pin_failed', { msg: (e && e.message) || '' }))
+    })
 }
 function reloadSceneList() {
   // 与 app.js 的局部重载契约对接：切走页面时不得把用户拉回 dash
@@ -4736,6 +4773,42 @@ onBeforeUnmount(function () {
 .dbv-scene-owner {
   font-size: 10px;
   color: var(--t3);
+}
+/* Repo-shared pin state: badge for pinned scenes, toggle on the row. */
+.dbv-pin-badge {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 159, 10, 0.12);
+  color: #c77b00;
+  border: 1px solid rgba(255, 159, 10, 0.25);
+  white-space: nowrap;
+}
+.scn-pin-toggle {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s, border-color 0.15s;
+}
+.scn-pin-toggle:hover {
+  color: var(--t);
+  border-color: var(--t3);
+}
+.scn-pin-toggle.on {
+  color: #c77b00;
+  border-color: rgba(255, 159, 10, 0.35);
+  background: rgba(255, 159, 10, 0.08);
+}
+.scn-pin-toggle:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .scn-row-mid {
   flex: 0 1 30%;
