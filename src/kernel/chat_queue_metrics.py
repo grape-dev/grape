@@ -73,21 +73,24 @@ STALE_SCAN_INTERVAL_S = 60
 # 背景（Issue #4742 复审）：收敛段每轮扫描都会重新看到仍 queued 的任务，逐轮 inc() 会让
 # Counter 变成「扫描轮次 × 停留任务数」，按任务数设告警阈值必然失真。
 #
-# 容量出处（架构守护 B2 / Gate 6：数值必须可推导，且推导前提要与实跑一致）：
+# 容量出处（架构守护 B2 / Gate 6：数值必须落到五源之一，且推导前提与实跑一致）：
 #   ① 覆盖窗口 = _SEEN_ROUNDS × STALE_SCAN_INTERVAL_S = 8 × 60s = 480s。
 #      480s 取「4 × 排队年龄阈值」：_STALE_QUEUED_THRESHOLD 默认 120s
 #      （engine/service.py，HEALTH_STALE_QUEUED_THRESHOLD），即一个任务被判 stale 的
 #      4 个阈值周期内，无论被扫描到几轮都只计一次。
-#   ② 单轮未认领任务预算 _SEEN_PER_ROUND = 512：开发库 queued 常驻 0~数十条，
-#      512 已是两个数量级余量（plausible 而非 measured，见下方已知近似）。
-#   ③ 容量 = 8 × 512 = 4096；内存 ≈ 150B/键 × 4096 ≈ 0.6MB/进程，
-#      由 tests/runtime/test_issue_4742_chat_stale_queued.py 用 sys.getsizeof 实测断言 ≤ 1MB。
+#   ② 单轮任务上限 = 平台吞吐业务要求 × 扫描周期 = 50tps × 60s = 3000。
+#      50tps 是 Issue #2403 原文的 A3「新增接口性能不低于 50tps」（五源之⑤明确业务要求，
+#      取自仓库内需求原文，不是本 PR 自定）。一个扫描周期内可能新进队列的任务数 ≤ 50tps×60s。
+#   ③ 容量 = 窗口 × 吞吐上限 = 480s × 50tps = 24000（等价于 8 轮 × 3000/轮）。
+#      内存：实测单键 194B（outcome 短串 + task_id 元组）× 24000 ≈ 4.7MB/进程，
+#      用例用 sys.getsizeof 实测断言满载 ≤ 6MB（留 25% 余量，不按估算值写）。
 # 已知近似（诚实登记，别当承诺读）：超出 480s 窗口仍 queued 的任务被淘汰后会再计一次——
 # 本指标问的是「下不来的任务数」的**量级**，不是精确去重集合；按窗口读图不可外推到更长时段。
 # 不引入新配置项：预算变了改这里的分量，测试会跟着红，不会静默漂移。
+_ENQUEUE_TPS_BUDGET = 50  # Issue #2403 A3：新增接口性能不低于 50tps
 _SEEN_ROUNDS = 8
-_SEEN_PER_ROUND = 512
-_SEEN_MAX = _SEEN_ROUNDS * _SEEN_PER_ROUND  # 4096
+_SEEN_PER_ROUND = _ENQUEUE_TPS_BUDGET * STALE_SCAN_INTERVAL_S  # 3000/轮
+_SEEN_MAX = _SEEN_ROUNDS * _SEEN_PER_ROUND  # 24000
 _seen: dict = {}
 
 

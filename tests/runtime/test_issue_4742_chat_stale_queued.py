@@ -390,38 +390,41 @@ def test_send_stream_enqueues_with_pool_binding_and_gate(client):
 
 
 def test_seen_capacity_has_derived_basis_and_memory_budget():
-    """`_SEEN_MAX` 必须是可推导值，且满载内存 ≤ 1MB（架构守护 B2 复审条件 1）。
+    """`_SEEN_MAX` 由「窗口 × 吞吐上限」推导，且满载内存 ≤ 6MB（架构守护 B2 复审条件 A）。
 
-    出处口径（见 chat_queue_metrics.py 注释）：
-      覆盖窗口 = _SEEN_ROUNDS(8) × 扫描周期(60s) = 480s = 4 × 排队年龄阈值(120s)；
-      容量 = 8 轮 × 单轮 512 = 4096；内存 = 单键实测 × 4096 ≤ 1MB。
-    推导前提必须与实跑一致：扫描周期取 kernel 单一口径 STALE_SCAN_INTERVAL_S，
-    server_tasks 的收敛循环引用同一常量；任一处漂移 → 红。
+    推导口径（见 chat_queue_metrics.py 注释）：
+      1) 窗口 = _SEEN_ROUNDS(8) × STALE_SCAN_INTERVAL_S(60s) = 480s = 4 × 排队年龄阈值(120s)；
+      2) 吞吐上限 = Issue #2403 A3 的 50tps（业务要求原件），单轮 = 50 × 60s = 3000；
+      3) 容量 = 8 × 3000 = 24000；内存 = 单键实测(194B) × 24000 ≈ 4.7MB ≤ 6MB。
+    任一分量漂移（周期、轮数、tps 常量、容量）→ 红，注释无法静默过期。
     """
     sys.path.insert(0, ROOT)
     from src.kernel import chat_queue_metrics as m
 
-    # ① 推导前提：扫描周期 == 实跑循环用的常量
+    # ① 扫描周期为单一口径，且在合理区间
     from src.kernel.chat_queue_metrics import STALE_SCAN_INTERVAL_S
     assert m.STALE_SCAN_INTERVAL_S == STALE_SCAN_INTERVAL_S, "扫描周期必须是单一口径"
     assert 1 <= STALE_SCAN_INTERVAL_S <= 300, "周期超出合理区间（1s~5min）"
 
-    # ② 窗口 ≥ 4 个排队年龄阈值（默认 120s），否则去重口径覆盖不到一个 stale 周期
+    # ② 窗口 ≥ 4 个排队年龄阈值（默认 120s）
     from src.domains.runtime.engine.service import _STALE_QUEUED_THRESHOLD
     window_s = m._SEEN_ROUNDS * m.STALE_SCAN_INTERVAL_S
     assert window_s >= 4 * _STALE_QUEUED_THRESHOLD, \
         f"覆盖窗口 {window_s}s 不足 4×阈值 {4 * _STALE_QUEUED_THRESHOLD}s"
 
-    # ③ 容量 = 轮数 × 单轮预算（不许是孤立魔数）
+    # ③ 单轮上限 = 业务吞吐 × 周期；容量 = 轮数 × 单轮上限（不许是孤立魔数）
+    assert m._SEEN_PER_ROUND == m._ENQUEUE_TPS_BUDGET * m.STALE_SCAN_INTERVAL_S
+    assert m._ENQUEUE_TPS_BUDGET == 50, "50tps 取自 Issue #2403 A3，变更必须换出处"
     assert m._SEEN_MAX == m._SEEN_ROUNDS * m._SEEN_PER_ROUND
-    assert m._SEEN_MAX == 4096, "容量变化必须同步更新注释里的推导与内存预算"
+    assert m._SEEN_MAX == window_s * m._ENQUEUE_TPS_BUDGET, \
+        "容量必须等于「窗口 × 吞吐上限」：窗口内新进队列的任务都能被去重集合容下"
 
-    # ④ 内存预算：单键实测（outcome 短串 + task_id）× 容量 ≤ 1MB
+    # 4) 内存预算：单键实测（outcome 短串 + task_id）× 容量 ≤ 6MB
     key = ("stale_wait", "t_" + "0" * 28)
     per_key = sys.getsizeof(key) + sum(sys.getsizeof(k) for k in key)
     budget = per_key * m._SEEN_MAX
-    assert budget <= 1024 * 1024, \
-        f"去重集合满载 {budget} B 超过 1MB 预算（单键 {per_key} B × {m._SEEN_MAX}）"
+    assert budget <= 6 * 1024 * 1024, \
+        f"去重集合满载 {budget} B 超过 6MB 预算（单键 {per_key} B × {m._SEEN_MAX}）"
 
 
 def test_seen_eviction_recount_is_documented_approximation():
