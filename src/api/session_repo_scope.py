@@ -65,6 +65,14 @@ ENV_CACHE_MAX = "GRAPE_SESSION_REPO_SCOPE_CACHE_MAX"
 # 要求），否则保持 off。两个值都可用 env 覆盖，改后重启对应进程生效。
 DEFAULT_CACHE_TTL_S = 30.0
 DEFAULT_CACHE_MAX = 4096
+# 缓存条目数的硬钳位（env 误配保护），同属缓存限额族，同样是待决策值：
+#   MIN_CACHE_MAX = <undecided: 需缓存条目下界测量或明确业务约束>
+#   MAX_CACHE_MAX = <undecided: 需缓存条目上界测量或明确业务约束>
+# 为什么现在给数：下界存在是因为 1~2 条的缓存等于没有缓存、还会放大判定链查询；上界存在
+# 是因为 env 误配（如 1e9）会把进程内存压垮。两者都是保护性边界，不是容量规划值——
+# 切的档位越高，这两条越需要现场数据替换。
+MIN_CACHE_MAX = 16
+MAX_CACHE_MAX = 65536
 
 MODE_OFF = "off"
 MODE_SHADOW = "shadow"
@@ -118,7 +126,7 @@ def _cache_max() -> int:
     except (TypeError, ValueError):
         return DEFAULT_CACHE_MAX
     # 下界保护：太小会让缓存形同虚设并放大判定链查询；上界只防误配。
-    return max(16, min(value, 65536))
+    return max(MIN_CACHE_MAX, min(value, MAX_CACHE_MAX))
 
 
 def normalize_repo_key(repo_key: Any) -> str:

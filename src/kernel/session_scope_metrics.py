@@ -45,6 +45,9 @@ CAPABILITIES = (
     "pulls:comment",
     "pulls:unlink",
     "artifacts:clean",
+    # git transport write channel (proxy receive-pack): denied on linked repositories,
+    # so it must be visible on its own instead of collapsing into "other".
+    "git:push",
 )
 
 #: Session tokens that stay outside the guard on purpose. Both channels are kept on
