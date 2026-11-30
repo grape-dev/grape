@@ -6,6 +6,7 @@
 """
 import json
 import threading
+import time
 from datetime import datetime, timezone, timedelta
 
 from src.domains.insight.observability.bounded_writer import BoundedRowWriter
@@ -14,12 +15,15 @@ from src.kernel.session_manager import db, db_lock
 
 CST = timezone(timedelta(hours=8))
 
+#: 客户端时钟允许的偏差；超出即视为时钟错乱/伪造，整条事件按服务器时间落库
+CLOCK_SKEW_MS = 7 * 24 * 3600 * 1000
+
 _INSERT_SQL = (
     "INSERT OR IGNORE INTO obs_track_event "
     "(event_id, day, name, type, app_id, app_version, channel, user_id, org_id, "
-    " device_id, session_id, page_id, repo_dim_id, anon, props_json, sample_rate, "
+    " device_id, session_id, page_id, repo_dim_id, node_kind, anon, props_json, sample_rate, "
     " client_ts, ip_hash, source) "
-    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 )
 
 #: 队列 5000 事件、每批 200 条（与方案 §6.2 一致）
@@ -56,6 +60,20 @@ def local_day(ts_ms: int) -> str:
     if not ts_ms:
         return datetime.now(CST).strftime("%Y-%m-%d")
     return datetime.fromtimestamp(ts_ms / 1000, CST).strftime("%Y-%m-%d")
+
+
+def clamp_ts(ts_ms: int) -> tuple[int, bool]:
+    """钳制客户端时间戳：偏差超过 7 天即认为时钟错乱或伪造，改用服务器时间。
+
+    返回 `(生效时间戳, 是否被钳制)`。缺少时间戳（0）按服务器时间落库、不算偏差——
+    客户端本来就可能不带 ts，这不属于"时间造假"。
+    """
+    now_ms = int(time.time() * 1000)
+    if not ts_ms:
+        return now_ms, False
+    if abs(ts_ms - now_ms) > CLOCK_SKEW_MS:
+        return now_ms, True
+    return ts_ms, False
 
 
 def repo_dim_id(repo_key: str) -> int:
@@ -109,14 +127,26 @@ def node_kind(app_id: str, raw_node: str) -> str:
 
 def build_row(evt: dict, meta: dict, *, user_id: str = "", org_id: str = "",
               anon: bool = False, ip_hash: str = "", source: str = "client") -> tuple:
-    """组装一行 obs_track_event（列序必须与 _INSERT_SQL 一致）。"""
+    """组装一行 obs_track_event（列序必须与 _INSERT_SQL 一致）。
+
+    - `node_kind`：事件携带 `props.node`（或 `repo_ref` 之外的原始节点标识）时归一到标准枚举；
+      原始值仍留在 `props_json`（只进不查）。
+    - `client_ts`：偏差超过 7 天按服务器时间落库，并记一次 `clock_skew` 拒收计数。
+    """
+    app_id = meta.get("app_id", "")
     dim = repo_dim_id(evt.get("repo_ref", ""))
+    raw_node = str((evt.get("props") or {}).get("node") or "")
+    kind = node_kind(app_id, raw_node) if raw_node else ""
+    ts, skewed = clamp_ts(int(evt.get("client_ts") or 0))
+    day = local_day(ts)
+    if skewed:
+        record_rejects(local_day(0), [("clock_skew", evt.get("name", ""))])
     return (
         evt["event_id"],
-        local_day(evt.get("client_ts", 0)),
+        day,
         evt["name"],
         evt["type"],
-        meta.get("app_id", ""),
+        app_id,
         meta.get("app_version", ""),
         meta.get("channel", ""),
         user_id,
@@ -125,17 +155,24 @@ def build_row(evt: dict, meta: dict, *, user_id: str = "", org_id: str = "",
         meta.get("session_id", ""),
         evt.get("page_id", ""),
         dim,
+        kind,
         1 if anon else 0,
         json.dumps(evt.get("props") or {}, ensure_ascii=False, sort_keys=True),
         float(evt.get("sample", 1)),
-        int(evt.get("client_ts", 0)),
+        ts,
         ip_hash,
         source,
     )
 
 
 def record_rejects(day: str, pairs: list[tuple[str, str]]) -> None:
-    """把拒收原因聚合成计数（不存原始 payload）。"""
+    """把拒收原因聚合成计数（不存原始 payload）。
+
+    计数必须**累加**：`obs_track_ingest_reject` 是「未注册事件/枚举错误/时钟错乱」的唯一观测点，
+    只 INSERT 不 UPDATE 会让 cnt 永远停在首次数值，这一层等于没有。
+    写法用「先 UPDATE，未命中再 INSERT，再 UPDATE」——SQLite 与 MySQL 通用，
+    不依赖 `ON CONFLICT` / `ON DUPLICATE KEY` 这类方言语法。
+    """
     if not pairs:
         return
     counts: dict[tuple[str, str], int] = {}
@@ -144,10 +181,24 @@ def record_rejects(day: str, pairs: list[tuple[str, str]]) -> None:
     try:
         with db_lock:
             for (reason, name), cnt in counts.items():
+                reason = reason[:32]
+                cur = db.execute(
+                    "UPDATE obs_track_ingest_reject SET cnt = cnt + ? "
+                    "WHERE day = ? AND reason = ? AND event_name = ?",
+                    (cnt, day, reason, name),
+                )
+                if cur.rowcount:
+                    continue
+                # 首见：先落 0 行（并发下可能被别人先插，IGNORE 掉），再统一累加
                 db.execute(
                     "INSERT OR IGNORE INTO obs_track_ingest_reject (day, reason, event_name, cnt) "
-                    "VALUES (?, ?, ?, ?)",
-                    (day, reason[:32], name, cnt),
+                    "VALUES (?, ?, ?, 0)",
+                    (day, reason, name),
+                )
+                db.execute(
+                    "UPDATE obs_track_ingest_reject SET cnt = cnt + ? "
+                    "WHERE day = ? AND reason = ? AND event_name = ?",
+                    (cnt, day, reason, name),
                 )
     except Exception as e:  # noqa: BLE001 - 拒收台账失败不能影响主流程
         log.warning(f"obs-track: 拒收台账写入失败: {e}")

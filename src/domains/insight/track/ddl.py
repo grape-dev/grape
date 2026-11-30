@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS obs_track_event (
     session_id   VARCHAR(40) DEFAULT '',
     page_id      VARCHAR(48) DEFAULT '',
     repo_dim_id  BIGINT DEFAULT 0,
+    node_kind    VARCHAR(16) NOT NULL DEFAULT '',
     anon         SMALLINT NOT NULL DEFAULT 0,
     props_json   TEXT DEFAULT '',
     sample_rate  REAL NOT NULL DEFAULT 1,

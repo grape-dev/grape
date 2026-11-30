@@ -50,6 +50,32 @@ _devices_daily: dict[str, str] = {}
 _lock = threading.Lock()
 _qps = {"sec": 0, "n": 0}
 
+#: 限流状态硬上限：换 IP / 换 device 扫描是零成本攻击，涨的是 insight 进程内存
+#: （连带观测与看板一起受影响）。到顶后**不再为新键分配状态**——宁可少限流，也不让内存涨。
+_MAX_KEYS = 50000
+#: 过期状态清理周期（秒）；由 _allow 节流触发，不另起线程。
+_SWEEP_EVERY = 300.0
+_sweep_at = {"ts": 0.0}
+
+
+def _sweep(now: float) -> None:
+    """清掉空的/窗口已过的 IP 桶与非今日的 device 记录（幂等，可就地单测）。"""
+    today = store.local_day(0)
+    with _lock:
+        for k in [k for k, dq in _buckets.items() if not dq or now - dq[-1] > _WINDOW]:
+            del _buckets[k]
+        for k in [k for k, d in _devices_daily.items() if d != today]:
+            del _devices_daily[k]
+
+
+def _maybe_sweep() -> None:
+    """每 _SWEEP_EVERY 秒最多清理一次（避免每个请求都遍历字典）。"""
+    now = time.time()
+    if now - _sweep_at["ts"] < _SWEEP_EVERY:
+        return
+    _sweep_at["ts"] = now
+    _sweep(now)
+
 
 def anon_enabled() -> bool:
     v = (os.environ.get("GRAPE_TRACK_ANON", "1") or "").strip().lower()
@@ -57,11 +83,17 @@ def anon_enabled() -> bool:
 
 
 def _allow(key: str, limit: int, window: float = _WINDOW) -> bool:
-    """滑动窗口计数；返回是否放行。"""
+    """滑动窗口计数；返回是否放行。
+
+    到 `_MAX_KEYS` 后不再为新键建状态：直接放行（少限流）——内存有界优先于逐键精确限流。
+    """
+    _maybe_sweep()
     now = time.time()
     with _lock:
         dq = _buckets.get(key)
         if dq is None:
+            if len(_buckets) >= _MAX_KEYS:
+                return True
             dq = deque()
             _buckets[key] = dq
         while dq and now - dq[0] > window:
@@ -117,6 +149,17 @@ def _ip_hash(request: Request) -> str:
     return hashlib.sha256((ip + _IP_SALT).encode("utf-8")).hexdigest()[:16]
 
 
+def _downgrade(events: list, pressure: float) -> tuple[list, int]:
+    """队列 ≥80% 时强制降采样：隔条保留，返回 `(保留事件, 丢弃数)`。
+
+    以前是静默丢一半、响应仍按原批次口径回 accepted，客户端拿不到任何退避信号。
+    """
+    if pressure < _QUEUE_HINT or len(events) < 2:
+        return events, 0
+    kept = events[::2]
+    return kept, len(events) - len(kept)
+
+
 # ── 认证通道 ────────────────────────────────────────────────────
 @router.post("/collect")
 def collect(
@@ -149,9 +192,8 @@ def collect(
     if rejected:
         store.record_rejects(day, rejected)
 
-    # ≥80%：二次采样（按 sample_rate 之外的强制降采样，只保留一半），保护主业务
-    if pressure >= _QUEUE_HINT:
-        events = events[::2]
+    # ≥80%：二次采样（sample_rate 之外的强制降采样），并把丢弃数如实回给客户端
+    events, sampled_dropped = _downgrade(events, pressure)
 
     user_id = str((user or {}).get("id") or "")[:32]
     org_id = str((user or {}).get("org_id") or "")[:32]
@@ -163,13 +205,17 @@ def collect(
         if store.writer.enqueue(row):
             accepted += 1
 
+    body = {"accepted": accepted, "rejected": len(rejected)}
+    if sampled_dropped:
+        body["sampled"] = True
+        body["dropped"] = sampled_dropped
+
     if accepted < len(events):
         return JSONResponse(status_code=503, content={
-            "accepted": accepted, "rejected": len(rejected),
-            "code": "OVERLOADED", "retry_after": 60,
+            **body, "code": "OVERLOADED", "retry_after": 60,
         })
 
-    return JSONResponse(status_code=202, content={"accepted": accepted, "rejected": len(rejected)})
+    return JSONResponse(status_code=202, content=body)
 
 
 # ── 匿名通道：设备令牌 ─────────────────────────────────────────
@@ -193,12 +239,13 @@ def device_token(request: Request, payload: dict = Body(...)):
     if not _allow(f"issue:{_client_ip(request)}", _LIMITS["issue_ip_hour"], 3600.0):
         return JSONResponse(status_code=204, content={})
 
-    # 同一 device_id 每天只签一次（换 IP 也拦得住）
+    # 同一 device_id 每天只签一次（换 IP 也拦得住）；状态表有上限，到顶后新 device 不再记账
     today = store.local_day(0)
     with _lock:
         if _devices_daily.get(device_id) == today:
             return JSONResponse(status_code=204, content={})
-        _devices_daily[device_id] = today
+        if device_id in _devices_daily or len(_devices_daily) < _MAX_KEYS:
+            _devices_daily[device_id] = today
 
     return {"device_token": token.issue(device_id), "expires_in": token.TTL_SEC}
 
@@ -255,5 +302,7 @@ def health():
         "anon_enabled": anon_enabled(),
         "device_token_configured": token.configured(),
         "queue_pressure": round(_queue_pressure(), 3),
+        "limit_keys": len(_buckets),
+        "devices_today": len(_devices_daily),
         **store.stats(),
     }

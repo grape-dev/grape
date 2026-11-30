@@ -13848,3 +13848,41 @@ register_migration(
     fn=_fn_ensure_track_tables,
     post_check=_postcheck_track_tables,
 )
+
+
+# ===== 埋点收数（grape-track）：obs_track_event.node_kind 补列 =====
+# P0-2：事件表需要承载"归一后的标准节点"，原值仍留在 props_json（只进不查）。
+# 新装库由 track/ddl.py 的建表语句自带该列；存量库（含本地与各环境既有库）靠本条补。
+# 取号 202611300011：紧随 202611300010（同批埋点表），源内与该库台账均未占用。
+def _fn_add_obs_track_node_kind() -> None:
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "obs_track_event"):
+            # 表还没建（迁移 202611300010 会建）；不 here 报错：post_check 同样放行
+            log.info("obs_track_event 不在本库，跳过 node_kind 补列（由 202611300010/新装库负责）")
+            return
+        _ensure_column(c, "obs_track_event", "node_kind",
+                       "VARCHAR(16) NOT NULL DEFAULT ''", allow_copy=True, strict=True)
+        db.commit()
+
+
+def _postcheck_obs_track_node_kind() -> None:
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "obs_track_event"):
+            return
+        if not _uc_has_column(c, "obs_track_event", "node_kind"):
+            raise RuntimeError(
+                "202611300011 post_check 未收敛：obs_track_event 缺列 node_kind"
+                "（不盖章，下次启动重试）")
+    log.info("202611300011 post_check 通过：obs_track_event.node_kind 在位")
+
+
+register_migration(
+    version="202611300011",
+    name="track-node-kind-column",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_add_obs_track_node_kind,
+    post_check=_postcheck_obs_track_node_kind,
+)
