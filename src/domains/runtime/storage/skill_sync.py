@@ -461,7 +461,7 @@ _seed_meta_reapplied = False
 
 
 def reapply_official_seed_meta() -> None:
-    """全新库首启时序兜底（数据自愈，每进程至多一次）。
+    """全新库首启时序兜底（数据自愈，成功后每进程至多一次）。
 
     背景（本地新库 2026-11-30 实测）：legacy 全量迁移段跑在官方技能入库之前——
     `_init_skill_featured` 与 runtime 迁移 202611230002 分类挂靠在空 skill 表上
@@ -471,19 +471,24 @@ def reapply_official_seed_meta() -> None:
 
     本函数在官方技能 DB 同步完成后就地重放这两条幂等种子：
     - is_featured=1（FEATURED_OFFICIAL_SKILLS，仅对当前为 0 的行 UPDATE）；
-    - 分类挂靠 cutover_official_skills()（幂等；官方名单与映射表漂移时 raise，
-      只记 WARNING 不阻断同步，等映射表补录后下个进程重试）。
+    - 分类挂靠 cutover_official_skills(conn=runtime 库连接)（幂等；官方名单与
+      映射表漂移时 raise，只记 WARNING 不阻断同步，下轮同步重试）。
+
+    架构守护 A11（PR #2654 审查）：skill 归 runtime 域，而 skill sync 可能被
+    mgmt 进程（grape_server）调度——必须走 owner 域连接 `db_pair("runtime")`，
+    不能用进程库 session_manager.db（三库拓扑下没有 skill 表，SELECT 直接
+    「表不存在」且被吞）。同时重放失败不置成功位，下轮同步重试。
     """
     global _seed_meta_reapplied
     if _seed_meta_reapplied:
         return
-    _seed_meta_reapplied = True
     try:
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.owner_db import db_pair as _db_pair
         from src.domains.runtime import migrations_ddl as _rt_mig
+        _db, _db_lock = _db_pair("runtime")
         featured_added = 0
-        with db_lock:
-            c = db.cursor()
+        with _db_lock:
+            c = _db.cursor()
             for skill_name in FEATURED_OFFICIAL_SKILLS:
                 row = c.execute(
                     "SELECT is_featured FROM skill WHERE skill_name=? AND scope='official'",
@@ -491,13 +496,14 @@ def reapply_official_seed_meta() -> None:
                 if row and not int(row[0] or 0):
                     c.execute(_rt_mig.UPDATE_SKILL, (skill_name,))
                     featured_added += 1
-            db.commit()
+            _db.commit()
         if featured_added:
             logger.info(f"skill sync: replayed featured seed, is_featured=1 for {featured_added} officials")
         from src.domains.runtime.migrations.skill_category_cutover import cutover_official_skills
-        cutover_official_skills()
-    except Exception as e:  # noqa: BLE001 - 种子重放失败不阻断同步主流程
-        logger.warning(f"skill sync: official seed meta replay failed (retry next process start): {e}")
+        cutover_official_skills(conn=_db)
+        _seed_meta_reapplied = True
+    except Exception as e:  # noqa: BLE001 - 种子重放失败不阻断同步主流程，下轮同步重试
+        logger.warning(f"skill sync: official seed meta replay failed (retry next sync cycle): {e}")
 
 
 def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -> int:

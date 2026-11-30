@@ -2362,7 +2362,7 @@ function downloadTemplate() {
       URL.revokeObjectURL(url)
     })
     .catch(function () {
-      G.app.showToast(tt2('toast.download_failed') === 'toast.download_failed' ? '模板下载失败，请重试' : tt2('toast.download_failed'))
+      G.app.showToast(tt2('toast.download_failed'))
     })
 }
 // Issue #3855：显示名称统一口径——去首尾空格、按 Unicode 码点计数（emoji 计 1）。
@@ -2574,7 +2574,8 @@ function askEditMeta(s) {
 function aiFillMeta() {
   if (metaCtx.scope === 'official' || metaCtx.aiBusy) return
   metaCtx.aiBusy = true
-  // glm 系模型推理 token 消耗大，完整产出实测 ~90s：前端超时放宽到 200s（默认 30s 必中断）
+  // glm 系模型推理 token 消耗大，完整产出实测 ~90s（服务端超时已放宽 180s）：
+  // 前端超时 = 服务端 180s + 网络余量，取 200s（默认 30s 必中断）
   G.API.post('/skills/by-id/' + encodeURIComponent(metaCtx.id) + '/ai-fill', {}, 200000)
     .then(function (r) {
       metaCtx.aiBusy = false
