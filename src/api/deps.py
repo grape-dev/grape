@@ -13,7 +13,7 @@ user_db = _mgmt_pub  # 调用点保持 user_db.xxx 形态，函数名由 public 
 from src.kernel.config import log
 from src.api.auth_caps import TAKEOVER
 from src.kernel.auth_sdk.auth_token import is_takeover_session
-from src.api.auth_caps import is_worker_session
+from src.api.auth_caps import is_worker_or_api_key, is_worker_session
 
 def _parse_utc_timestamp(s: str) -> int:
     """FR-13: 将 TEXT 格式的时间戳按 UTC 解释为 epoch int。
@@ -745,7 +745,7 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     但用户可能通过 GitHub OAuth 登录，仓库实际是 github: 前缀。
     """
     auth_type = user.get("auth_type", "jwt")
-    if auth_type in ("session_token", "api_key"):
+    if is_worker_or_api_key(user):
         return  # 作用域已限定
     # ADR-2 注：takeover（tko_）**故意不在此列** → 走下面的真实 repo 校验。
     # 它带真实 user_id，managed_repos 可查；这样"接管 token 只能碰自己的仓库"由归属校验兜底，

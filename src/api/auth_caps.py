@@ -108,6 +108,11 @@ def is_worker_session(user: dict | None) -> bool:
     return has_capability(user, AGENT_SELF)
 
 
+def is_worker_or_api_key(user: dict | None) -> bool:
+    """tk_/api_key 两种“任务通道”身份；用于只允许这两类通道的读端点。"""
+    return auth_type_of(user) in (SESSION_TOKEN, API_KEY)
+
+
 def has_scope(user: dict | None, scope: str) -> bool:
     """当前 user 是否具备某动作级 scope；未知 token 类型返回 False。"""
     _t = auth_type_of(user)

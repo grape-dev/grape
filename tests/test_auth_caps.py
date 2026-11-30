@@ -16,7 +16,8 @@ from fastapi import HTTPException
 
 from src.api.auth_caps import (
     AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, PR_CREATE, REPO_MERGE, REPO_SESSION,
-    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_worker_session,
+    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_worker_or_api_key,
+    is_worker_session,
 )
 from src.api.deps import require_jwt_only, require_no_session_token
 
@@ -133,3 +134,10 @@ def test_is_worker_session_only_tk():
     assert is_worker_session(_user("session_token")) is True
     assert is_worker_session(_user("takeover")) is False
     assert is_worker_session(_user("api_key")) is False
+
+
+def test_is_worker_or_api_key_only_those_channels():
+    assert is_worker_or_api_key(_user("session_token")) is True
+    assert is_worker_or_api_key(_user("api_key")) is True
+    assert is_worker_or_api_key(_user("takeover")) is False
+    assert is_worker_or_api_key(_user("jwt")) is False

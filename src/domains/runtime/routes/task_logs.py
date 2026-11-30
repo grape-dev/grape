@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from src.api.deps import require_no_session_token
+from src.api.auth_caps import is_worker_or_api_key
 
 from src.kernel.config import log
 
@@ -258,7 +259,7 @@ def _require_task_access(task_id: str, user: dict):
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
     auth_type = user.get("auth_type", "jwt")
-    if auth_type in ("session_token", "api_key"):
+    if is_worker_or_api_key(user):
         return task
     if str(task.get("user_id") or "") == str(user.get("id") or ""):
         return task
