@@ -49,8 +49,8 @@ patch_meta/like/comment-create；scenes create/update/delete/apply/copy/pin、ad
 
 ## 安全边界：改判不等于给 tk_ 跨仓能力
 
-- `skills_download`：`repo` 缺省时取 token 的 `repo_key`（旧行为是空 repo 放行**全部** repo 范围技能包），
-  显式传别的仓 → 403 `REPO_OUT_OF_SESSION_SCOPE`。
+- `skills_download`：`repo` 缺省时取会话绑定的 `repo_key`（旧行为是空 repo 放行**全部** repo 范围技能包），
+  显式传别的仓 → 403 `REPO_OUT_OF_SESSION_SCOPE`；会话没有绑定仓库又显式传 `repo` → 同样 403（fail-closed）。
 - `_resolve_scene_repo_key`（scenes 读端点统一入口）：显式 `repo` 与 token 绑定仓库不一致 → 403 同码；
   缺省仍回落 `token.repo_key`（Issue #534 的语义不变）。
 - `scenes_market_detail`：`repos`（哪些仓库在用该模板）对 tk_ 只回自己 `accessible` 的条目——
@@ -58,10 +58,16 @@ patch_meta/like/comment-create；scenes create/update/delete/apply/copy/pin、ad
 - **所有 dual 场景读端点统一走 `_resolve_scene_repo_key`**：market 列表、market applied、
   skills-for-agent、experience-check、skill-scope-audit 之前各自调 `_resolve_repo_key` 或回落
   恒返回 None 的 `app_current_repo()`，改判后会留下跨仓读缺口 + 本仓技能不可见；现已逐一对齐。
-- **无前缀 `repo` 按 token 的 provider 归一**：绑定 `github:o/r` 的会话传 `repo=o/r` 不会被
-  `to_repo_key` 的 gitcode 默认前缀误判成越权（`skill-scope-audit` 的相等比较也换成 `same_repo_key`）。
+- **repo 域收窄只认能力位**：`tk_` 与接管 `tko_` 都是 repo 作用域会话（`auth_caps.REPO_SESSION`），
+  收窄统一走 `bound_repo_key(user)`，不再用 `is_worker_session`（AGENT_SELF）或 `auth_type` 字面量，
+  否则 `tko_` 会整体漏掉绑定仓库校验。
+- **无前缀 `repo` 按 token 的 provider 归一**（`repo_key.bare_matches`）：绑定 `github:o/r` 的会话传
+  `repo=o/r` 不会被 `to_repo_key` 的 gitcode 默认前缀误判成越权；scenes 读端点、`skills_download`、
+  `skill-scope-audit` 三处共用同一判定。
 - `deps.py` 的 403 构造统一用 `USER_SCOPE_MESSAGE`；runtime 角色标签依赖的导入已补到模块级，
-  避免 tk_ 命中时 `NameError` 退化成 500。
+  避免会话 token 命中时 `NameError` 退化成 500。
+- `engine-status` 不再把越权 403 吞成 2xx `degraded`；`experience-check` 对会话体检**绑定仓库**，
+  而不是拿模板默认仓名去解析（否则 agent 恒被判越权）。
 
 ## 403 文案
 
