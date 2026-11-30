@@ -273,6 +273,35 @@ class TestDeliveryStateConsistency:
         assert env["GRAPE_DELIVERY_SHA"] == ""
         assert repogit.BRANCH_DELIVERED_HINT_ENV in env
 
+    def test_missing_branch_ignores_stale_origin_ref(self, monkeypatch, git_src):
+        """Issue #5139 S6：缺失判定后不得用 bare mirror 的陈旧 origin/feat/issue-N 对齐。
+
+        远端已删分支在 bare mirror 未 ``fetch --prune`` 时仍留有 ``origin/feat/issue-N``
+        ref；若仍走该候选，非 PR qa 会把缺失分支 align 成「已交付」。缺失判定后必须
+        跳过 origin 分支候选，工作区停在基线且 marker 保持 false。
+        """
+        _git(["checkout", "-b", "feat/issue-5139"], str(git_src))
+        (git_src / "a.txt").write_text("stale", encoding="utf-8")
+        _git(["commit", "-am", "stale branch commit"], str(git_src))
+        stale_sha = _git(["rev-parse", "HEAD"], str(git_src)).stdout.strip()
+        _git(["checkout", "main"], str(git_src))
+        base_sha = _git(["rev-parse", "HEAD"], str(git_src)).stdout.strip()
+
+        monkeypatch.setattr(repogit, "_probe_remote_branch", lambda *a, **k: False)
+        info = {}
+        wt = repogit.ensure_issue_worktree(
+            "gitcode:owner/repo", "qa", "5139",
+            delivery_branch="feat/issue-5139", delivery_info=info)
+        assert wt
+        # 陈旧 origin ref 确实能解析出 stale_sha（复现 S6 前提）
+        assert repogit.resolve_delivery_sha(
+            repogit.repo_base_dir("gitcode:owner/repo"), "feat/issue-5139")[0] == stale_sha
+        # 但缺失判定后跳过 origin 分支候选 → 不停在陈旧交付提交
+        head_sha = _git(["rev-parse", "HEAD"], wt).stdout.strip()
+        assert head_sha == base_sha, head_sha
+        assert head_sha != stale_sha
+        assert _marker(wt)["branch_delivered"] is False
+
     def test_env_never_reports_false_with_valid_sha(self):
         """防御性口径：即便调用方漏做归一，false 也不得与有效 SHA 同时出现。"""
         out = repogit._build_qa_delivery_env(

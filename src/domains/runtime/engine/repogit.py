@@ -4294,7 +4294,8 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                               delivery_info=None, token: str = "",
                               delivery_sha: str = "", delivery_ref: str = "",
                               pr_number="", repo_key: str = "",
-                              strict_delivery: bool = True) -> dict:
+                              strict_delivery: bool = True,
+                              branch_missing: bool = False) -> dict:
     """检测方（qa）工作区按被审 PR head sha 对齐 + 一致性校验（Issue #4842）。
 
     检出锚点从「分支名」改为「PR head sha」：
@@ -4311,6 +4312,11 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
 
     非 PR 的检测方工位（无 delivery_sha / pr_number）保持既有分支解析行为，仅在
     能解析出 sha 时对齐，不引入新的阻断。
+
+    Issue #5139 S6 ``branch_missing=True``：调用方已用实时远端分支列表确认交付
+    分支不存在（工作区改检出基线）时，禁止再用 ``origin/{branch}``（bare mirror
+    未 prune 的陈旧远端 ref）解析交付 sha，否则会把缺失分支 align 成「已交付」。
+    此时只认可显式 ``delivery_sha`` / ``delivery_ref``（如有），无则不平齐。
     """
     info = _delivery_info(ref=(delivery_ref or delivery_branch or ""))
     if not (delivery_branch or delivery_info is not None or delivery_sha or pr_number):
@@ -4356,7 +4362,9 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
             raise WorkspaceBaselineError(
                 issue_num, issue_dir, "", worktree_head_sha(issue_dir, token=token) or "",
                 None, None, reason="delivery_head_unresolved")
-        sha, _src = resolve_delivery_sha(base, delivery_branch, token=token)
+        sha, _src = resolve_delivery_sha(
+            base, delivery_branch, token=token,
+            allow_origin_branch=not branch_missing)
         if pr_query_failed:
             # Issue #4842 J7：pulls get 有界重试后仍失败 = 被审 head **未核验**。分支
             # tip 只能作为参考，绝不能自洽校验后报 verified（API 抖动 + origin 分支
@@ -5850,7 +5858,8 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                 pr_number=(pr_number
                            if is_inspector_agent(agent_type) else ""),
                 repo_key=repo_key,
-                strict_delivery=strict_delivery)
+                strict_delivery=strict_delivery,
+                branch_missing=_baseline_checkout)
             # Issue #5139 QA SP2（状态自相矛盾）：探测判定「分支缺失」后若
             # `_align_inspector_delivery` 又按被审 PR head.sha 成功对齐，工作区实际
             # 已检出真实交付内容——此时 marker/env 若仍写 false + 「已改检出基线」
@@ -6590,14 +6599,21 @@ def worktree_head_sha(wt_dir: str, token: str = "") -> str:
 
 
 def resolve_delivery_sha(base: str, branch: str, token: str = "",
-                         delivery_ref: str = "", delivery_sha: str = "") -> tuple[str, str]:
+                         delivery_ref: str = "", delivery_sha: str = "",
+                         allow_origin_branch: bool = True) -> tuple[str, str]:
     """解析被检交付提交 sha（Issue #1954）。
 
     优先级：`origin/{branch}` 远端最新 → 任务上下文显式 delivery_sha → delivery_ref。
     返回 (sha, source)；无法解析 → ("", "")。只读操作，失败不抛异常。
+
+    Issue #5139 S6：``allow_origin_branch=False`` 用于「实时远端分支列表已确认
+    ``branch`` 不存在」的场景（如 qa 缺失交付分支）。bare mirror 在 TTL 内未
+    ``fetch --prune`` 时，远端已删分支的陈旧 ``origin/{branch}`` 仍可解析出 sha，
+    若继续走该候选会把「缺失分支」align 成「已交付」；此时跳过 origin 分支候选，
+    只认可调用方给出的显式 ``delivery_sha`` / ``delivery_ref``（如被审 PR head）。
     """
     candidates = []
-    if branch:
+    if branch and allow_origin_branch:
         candidates.append((f"origin/{branch}", f"origin/{branch}"))
     if delivery_sha:
         candidates.append((delivery_sha, "delivery_sha"))
