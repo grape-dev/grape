@@ -595,6 +595,31 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     }
 
 
+@router.get("/preflight", operation_id="tasks_preflight",
+            summary="Preflight Git credential before starting a task",
+            description="Checks whether the current user has a usable VCS token for the task repository. Returns 200 when ready and 424 with a structured error_code when the user must configure a token first. Session tokens (tk_) are always ready because the runtime injects the task-scoped token.")
+def task_preflight(repo_key: str = Query(..., min_length=1),
+                   user: dict = Depends(get_current_user_or_api_key)):
+    """任务启动前凭据预检：把“跑到 Git 步骤才 424”提前到入口。"""
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
+    from src.api.auth_caps import is_worker_session
+    rk = to_repo_key(repo_key)
+    provider = parse_repo_key(rk)[0] or "gitcode"
+    if is_worker_session(user):
+        return {"ready": True, "provider": provider, "source": "session"}
+    from src.api.deps import get_user_token_for_repo
+    uid = str(user.get("id") or "")
+    token = get_user_token_for_repo(rk, str(user.get("username") or ""), uid)
+    if token:
+        return {"ready": True, "provider": provider, "source": "user"}
+    raise HTTPException(status_code=424, detail={
+        "code": 424,
+        "error_code": f"{provider.upper()}_TOKEN_NOT_CONFIGURED",
+        "message": f"当前用户未配置可用的 {provider} token；请先在设置中配置后再启动任务",
+        "repo_key": rk,
+    })
+
+
 @router.post("/complete", operation_id="tasks_complete", summary="Self-report task complete", description="Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.")
 def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_current_user_or_api_key)):
     """Agent 动作收尾后显式自报完成（issue-45-task-complete-endpoint-design.md）。
