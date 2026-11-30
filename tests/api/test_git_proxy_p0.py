@@ -40,6 +40,19 @@ def test_basic_password_parses_token():
     assert gp._basic_password(req) == "tko_secret"
 
 
+def test_four_process_mgmt_app_exposes_git_proxy():
+    """P0-1 回归：代理只挂在单体 main.py 时，四进程 3000 实测 404。"""
+    from fastapi.testclient import TestClient
+    from src.api.grape_server import app as role_app
+
+    client = TestClient(role_app)
+    resp = client.get(
+        "/api/git-proxy/example-user/demo/info/refs?service=git-upload-pack"
+    )
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["error_code"] == "NOT_LOGGED_IN"
+
+
 def test_missing_basic_returns_401():
     r = _client.get("/api/git-proxy/example-user/demo.git/info/refs?service=git-upload-pack")
     assert r.status_code == 401
