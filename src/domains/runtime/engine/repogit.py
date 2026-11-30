@@ -2548,6 +2548,32 @@ def _probe_remote_branch(repo_key: str, branch: str, token: str = "") -> "bool |
         return None
 
 
+def _inspector_delivery_probe(repo_key: str, agent_type: str, issue_num,
+                              branch: str, delivery_branch: str = "",
+                              token: str = ""):
+    """qa 建树前的远端交付分支探测 + 检出决策（Issue #5139）。
+
+    交付口径固定为 coding 的交付分支 ``delivery_branch``（缺省
+    ``qa_delivery_ref(issue_num)`` = ``feat/issue-N``），**不是** PR 维度本地工位
+    分支 ``_issue_branch(issue_num, pr_number)``（``feat/issue-N-pr-P``）——后者由
+    PR 维度隔离产生，远端通常不存在，用它探测会把每个 PR 维度 qa 工位误标未交付。
+
+    Returns:
+        (delivery_branch, branch_delivered, baseline_checkout)
+        - branch_delivered: True/False/None（None = 非 inspector 或不可核实）
+        - baseline_checkout: True 仅当权威确认交付分支缺失，需 detached 检出基线
+    """
+    _delivery = ((delivery_branch or "").strip()
+                 or qa_delivery_ref(issue_num)
+                 or (branch or "").strip())
+    if not (is_inspector_agent(agent_type) and _delivery):
+        return _delivery, None, False
+    _probe = _probe_remote_branch(repo_key, _delivery, token)
+    if _probe is None:
+        return _delivery, None, False
+    return _delivery, bool(_probe), not _probe
+
+
 def _probe_origin_refs(base: str, token: str = "") -> "bool | None":
     """bare 基线 origin 远端分支探测：True/False；None = 目录缺失或探测失败。
 
@@ -5400,14 +5426,11 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
     # 仅「权威远端分支列表确认不存在」视为未交付（等价远端 404）；网络失败/分页截断
     # 返回 None，保持原流程（本地占位分支）不变，不误判。coding 自身分支尚待推送，
     # 不做该探测（缺省 feat/issue-N 正是其工作分支）。
-    _delivery_branch = branch
-    _branch_delivered = None
-    _baseline_checkout = False
-    if is_inspector_agent(agent_type) and branch:
-        _probe = _probe_remote_branch(repo_key, branch, token)
-        if _probe is not None:
-            _branch_delivered = bool(_probe)
-            _baseline_checkout = not _probe
+    # 探测口径 = 交付分支（delivery_branch / feat/issue-N），**不是** PR 维度本地
+    # 工位分支 feat/issue-N-pr-P：后者远端通常不存在，误用它会让 PR 维度 qa 工位
+    # 恒判未交付（Issue #5139 QA SP1 Critical）。
+    _delivery_branch, _branch_delivered, _baseline_checkout = _inspector_delivery_probe(
+        repo_key, agent_type, issue_num, branch, delivery_branch, token)
     # #2514：基线只解析一次并贯穿全函数（标记 baseline / 新建起点 / 闸门同一口径）
     # #5056：main/master 均不可校验 → 显式失败，error_code 与冲突码区分。
     # #5056 复审：ensure_repo_base 已解析过时直接复用（_base_resolution），否则再解析；
@@ -5817,7 +5840,42 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                     log.warning(f"repogit fidelity baseline failed {repo_key}: {_fg_e}")
                 # Issue #993：worktree 建好后安装 pre-push 分支守卫（租约/merged/漂移）
                 _install_branch_guard_hook(issue_dir, repo_key, branch)
-            # #2514：归属标记 + git exclude（防 add -A 误提交 / status 误报脏）
+            # #1954/#4842：inspector 工作区按被审 PR head sha 对齐（detached）并做
+            # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
+            _align_res = _align_inspector_delivery(
+                issue_dir, base, issue_num, delivery_branch,
+                delivery_info=delivery_info, token=token,
+                delivery_sha=delivery_sha,
+                delivery_ref=delivery_ref,
+                pr_number=(pr_number
+                           if is_inspector_agent(agent_type) else ""),
+                repo_key=repo_key,
+                strict_delivery=strict_delivery)
+            # Issue #5139 QA SP2（状态自相矛盾）：探测判定「分支缺失」后若
+            # `_align_inspector_delivery` 又按被审 PR head.sha 成功对齐，工作区实际
+            # 已检出真实交付内容——此时 marker/env 若仍写 false + 「已改检出基线」
+            # 就与 HEAD 矛盾，消费侧无法凭单一信号判定。统一口径：**对齐结果优先**，
+            # 对齐成功即视为已交付（清空 false 与提示）；未对齐才保留 false，且提示
+            # 描述的「检出基线」与实际 HEAD 一致。
+            if _baseline_checkout and isinstance(_align_res, dict):
+                _aligned_sha = ((_align_res.get("sha") or "").strip()
+                                or (_align_res.get("new_sha") or "").strip())
+                if _align_res.get("aligned") and _aligned_sha:
+                    _branch_delivered = True
+                    _branch_delivered_hint = ""
+                    if isinstance(delivery_info, dict):
+                        delivery_info["branch_delivered"] = True
+                        delivery_info.pop("branch_delivered_hint", None)
+                    log.warning(f"issue5139: delivery branch missing but aligned to "
+                                f"reviewed head; treat as delivered issue={issue_num} "
+                                f"agent={agent_type} head={_aligned_sha[:12]}")
+                else:
+                    _branch_delivered = False
+                    if isinstance(delivery_info, dict):
+                        delivery_info["branch_delivered"] = False
+            # #2514：归属标记 + git exclude（防 add -A 误提交 / status 误报脏）。
+            # 放在 inspector 对齐之后写：marker 的 branch_delivered 与工作区实际
+            # HEAD 同一次结论落盘，不再出现「marker 写完又被对齐改写」的矛盾。
             if foreign_kept:
                 # 外来脏树（拒绝复用但移除失败）保持无归属状态，避免重标为本 Issue
                 log.warning(f"workspace.reuse_refused keep_foreign_unmarked "
@@ -5828,16 +5886,6 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                                         branch_delivered=_branch_delivered,
                                         branch_delivered_hint=_branch_delivered_hint)
                 _exclude_marker_in_git(issue_dir, token=token)
-            # #1954/#4842：inspector 工作区按被审 PR head sha 对齐（detached）并做
-            # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
-            _align_inspector_delivery(issue_dir, base, issue_num, delivery_branch,
-                                      delivery_info=delivery_info, token=token,
-                                      delivery_sha=delivery_sha,
-                                      delivery_ref=delivery_ref,
-                                      pr_number=(pr_number
-                                                 if is_inspector_agent(agent_type) else ""),
-                                      repo_key=repo_key,
-                                      strict_delivery=strict_delivery)
             # #2514 闸门三：HEAD 与 resolved 基线显式校验（分叉抛错阻断）
             _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,
                                      token=token, requested=requested_branch,
@@ -7130,7 +7178,9 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
     }
     # Issue #5139：远端交付分支探测结论进任务上下文。None（无法核实）不写，保持四键；
     # False（远端 404）追加 branch_delivered=false + 提示文案，供 qa 机读「未交付」。
-    if info.get("branch_delivered") is False:
+    # 统一口径（QA SP2）：已按被审 sha 对齐（``_sha`` 非空）时交付内容实际存在，
+    # 不再写 false——避免 env 同时出现「未交付」与有效 ``GRAPE_DELIVERY_SHA``。
+    if info.get("branch_delivered") is False and not _sha:
         out[BRANCH_DELIVERED_ENV] = "false"
         _bd_hint = (info.get("branch_delivered_hint") or "").strip()
         if _bd_hint:
