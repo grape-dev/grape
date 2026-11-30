@@ -9,6 +9,7 @@ from src.kernel.config import log
 from src.kernel.issue_ident import (  # Issue #3055；Issue #4162 归一化收敛内核
     native_issue_number, canonical_issue_ref, issue_id_candidates, is_pr_subscription_ref,
 )
+from src.kernel.event_scope import SELF_LOOP_EVENT_TYPES as _SELF_LOOP_EVENT_TYPES
 
 
 def _task_pr_number(task) -> str:
@@ -251,10 +252,6 @@ def _audit_admin_action(repo_key: str, target_seq: int, action: str, user: dict,
 _SELF_LOOP_REASONS = ("self_loop", "self_loop_path_b", "outbound_ledger_hit")
 # 单源拼装 IN 列表（避免 SQL 与常量各写一份字面量漂移）
 _SELF_LOOP_REASONS_SQL = "(" + ",".join("?" for _ in _SELF_LOOP_REASONS) + ")"
-_SELF_LOOP_EVENT_TYPES = (
-    "issue_comment", "note_hook_pr", "issue_opened", "issue_updated",
-    "issue_closed", "issue_reopened", "issue_assigned", "issue_labeled",
-)
 _SELF_SERVICE_ACTION = "clear_self_loop_redispatch"
 
 
@@ -287,6 +284,26 @@ def _self_loop_event_meta(evt: dict) -> tuple[str, str, str]:
     except Exception as e:  # noqa: BLE001 - 坐标提取失败不参与拦截判定
         log.warning(f"[self-loop-clear] event meta extract failed: {e}")
         return ("", "", "")
+
+
+def _self_loop_replay_bypass(evt: dict) -> dict:
+    """受控清除重派的「一次性放行坐标」（Issue #4965 Spec-P1）。
+
+    被拦事件在入队前就 return、没有 agent_task，重派只能走 no-task 的
+    run_pipeline(replay=True)。若等重派成功后再清除，重放同一内容必然再次命中
+    未清除的留痕/台账 → 永远 409。故向 replay 传坐标，让本次重放通过既有护栏；
+    清除仍只在重派成功后执行（失败时留痕/台账原样保留，无需补偿）。
+    """
+    prov, ct, cid = _self_loop_event_meta(evt)
+    return {
+        "repo_key": evt.get("repo_key", "") or "",
+        "event_type": evt.get("event_type", "") or "",
+        "issue_id": evt.get("issue_id", "") or "",
+        "provider": prov,
+        "content_type": ct,
+        "content_id": cid,
+        "reasons": list(_SELF_LOOP_REASONS),
+    }
 
 
 def _self_loop_block_info(evt: dict) -> dict:
@@ -409,9 +426,9 @@ def _audit_self_loop_clear(repo_key: str, seq: int, user: dict, reason: str,
 def _finalize_self_loop_clear(seq: int, user: dict, reason: str) -> dict:
     """重派成功后再执行受控清除（Spec-P1：不产生「已清除未重派」半完成态）。
 
-    调用方必须先完成权限/原因校验并确认重派真正成功，再进入本函数；失败路径不调用，
-    故标记在重派失败时原样保留，无需补偿。清除本身 best-effort：重派已成功，清除异常
-    不能反转结果，只记日志，供 owner 重试。
+    调用方必须先完成权限/原因校验并确认重派真正成功（重放期间由一次性放行坐标通过
+    既有护栏），再进入本函数；失败路径不调用，故标记在重派失败时原样保留，无需补偿。
+    清除本身 best-effort：重派已成功，清除异常不能反转结果，只记日志，供 owner 重试。
     """
     _reason = (reason or "").strip()
     if not _reason:
@@ -1852,11 +1869,17 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     # 重派复活）；② 台账命中（该事件内容是我们代发的，30 天内）。任一命中 → 409 拒绝。
     #
     # Issue #4965：拦截判定本身不变；只是在拦截命中时提供 owner/维护者的受控清除分支
-    # （clear_self_loop=True + 必填 reason + 仓库 owner/维护者强校验），校验通过后**先完成
-    # 重派**，成功后再由 _run_redispatch 调 _finalize_self_loop_clear 清除标记并写审计
-    # （Spec-P1：避免「已清除未重派」半完成态；失败路径不删标记，无需补偿）。
+    # （clear_self_loop=True + 必填 reason + 仓库 owner/维护者强校验）。被拦事件无 agent_task，
+    # 重派只能走 no-task 的 run_pipeline(replay=True)，故向本次重放传一次性放行坐标打破
+    # 「清除等重派成功 / 重派等清除标记」死锁（详见 _self_loop_replay_bypass）；重派成功后
+    # 再由 _run_redispatch 调 _finalize_self_loop_clear 清除标记并写审计（失败路径不删标记，
+    # 无需补偿，避免「已清除未重派」半完成态）。
     # 未携带清除意图的调用仍按原行为 409 拒绝，并在错误体携带自助入口标识。
     _blk = _self_loop_block_info(evt)
+    # 仅在「确实被拦截 + owner/维护者校验通过 + 原因非空」时才授予一次性放行；
+    # 未拦截事件即使携带 clear_self_loop 也不放行（否则普通仓库成员可借清除参数
+    # 绕过重放期间的 self-loop/marker 护栏）。
+    _clear_authorized = False
     if _blk.get("blocked"):
         _self_service = _self_service_detail(seq, evt, user, _blk)
         if clear_self_loop:
@@ -1872,6 +1895,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     "message": "清除自循环标记前必须填写原因",
                     "self_service": _self_service,
                 })
+            _clear_authorized = True
         else:
             _msg = ("事件曾被自循环检测拦截（" + (_blk.get("reason") or "") + "），重派需管理台人工处置"
                     if _blk.get("source") == "event_skipped" else
@@ -2790,7 +2814,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 _header = _header_map.get(_event_type, _event_type)
                 _rp_result = _rp(_fake_raw, {"X-GitCode-Event": _header},
                                  account=evt.get("account", ""), repo_key_override=evt.get("repo_key", ""),
-                                 replay=True)
+                                 replay=True,
+                                 self_loop_clear_bypass=(
+                                     _self_loop_replay_bypass(evt) if _clear_authorized else None))
                 if _rp_result.get("ok"):
                     log.info(f"[redispatch] seq={seq} re-run_pipeline ok, new seq={_rp_result.get('seq')}")
                     # Issue #600：原事件标记 cancelled（被新事件接管，非失败态）
