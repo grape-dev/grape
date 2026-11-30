@@ -266,24 +266,52 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
     vod_conversations = []
     _vod_app_id = ""
 
+    # 2026-11-30：三处 GSB（跨节点 HTTP，默认 ReadTimeout 10s，失败还要 failover）
+    # 一律在 db_lock 之外取；锁内只留本地单行读。holder 实测曾达 9s+，
+    # 把同进程的 /api/issues/mine、/api/auth/refresh 一起拖慢。
+    from src.kernel.repo_key import parse_repo_key as _parse_rk_pre
+    _provider_pre = "gitcode"
+    if _repo_keys:
+        _provider_pre, _, _ = _parse_rk_pre(_repo_keys[0])
+    from src.domains.mgmt.vcs import create_provider as _create_provider_pre
+    _token_col_pre = _create_provider_pre(_provider_pre).session_token_field()
+
+    _gs_row_pre = None
+    _gs_row_ok = False   # GSB 成功返回（即使查无会话）→ 不再回落本地读
+    _gs_cnts_pre = None
+    _gs_ev_pre = None
+    _gs_svc_pre = None
+    try:
+        from src.kernel.gsb.provider import get_service as _gs_pre
+        _gs_svc_pre = _gs_pre("runtime")
+    except Exception as _ge_pre:  # noqa: BLE001
+        log.debug(f"agents: gsb runtime service unavailable: {_ge_pre}")
+    if _gs_svc_pre is not None:
+        try:
+            _gs_row_pre = _gs_svc_pre.get_agent_session_row(_repo_keys, name, _token_col_pre)
+            _gs_row_ok = True
+        except Exception as _ge_pre:  # noqa: BLE001
+            log.debug(f"agents: provider agent_session_row failed, fallback: {_ge_pre}")
+        try:
+            _gs_cnts_pre = _gs_svc_pre.get_event_status_counts(_repo_keys, name)
+        except Exception as _ge_pre:  # noqa: BLE001
+            log.debug(f"agents: provider event_status_counts failed, fallback: {_ge_pre}")
+        try:
+            _gs_ev_pre = _gs_svc_pre.search_events(
+                _repo_keys, name, keyword=keyword, page=page, page_size=page_size)
+        except Exception as _ge_pre:  # noqa: BLE001
+            log.debug(f"agents: provider search_events failed, fallback: {_ge_pre}")
+
     with db_lock:
         c = db.cursor()
         try:
             # FR-21.9: 按 repo_key 前缀选 token 列——GitHub 仓查 repo_github_token
-            from src.kernel.repo_key import parse_repo_key
-            _provider = "gitcode"
-            if _repo_keys:
-                _provider, _, _ = parse_repo_key(_repo_keys[0])
-            # 会话 token 列按 provider 从端口派生（模块/卡 session_token_field 能力位）
-            from src.domains.mgmt.vcs import create_provider
-            _token_col = create_provider(_provider).session_token_field()
-            # 走 provider（GSB，mgmt → runtime）；失败回落 owner 域原语
-            try:
-                from src.kernel.gsb.provider import get_service as _gs
-                row = _gs("runtime").get_agent_session_row(_repo_keys, name, _token_col)
-            except Exception as _ge:  # noqa: BLE001
-                log.debug(f"agents: provider agent_session_row failed, fallback: {_ge}")
-                row = _rt_agents.agent_session_row(_repo_keys, name, _token_col)
+            # 2026-11-30：provider 派生与 GSB 调用已在锁外完成，锁内只做本地回落
+            row = _gs_row_pre
+            if not _gs_row_ok:
+                # 仅「GSB 调用失败/服务不可用」才回落 owner 域本地读；
+                # GSB 明确查无会话时保持原语义（不拿本地陈旧行冒充）
+                row = _rt_agents.agent_session_row(_repo_keys, name, _token_col_pre)
             if row:
                 backend_name = ""
                 instance_name_val = ""
@@ -335,11 +363,8 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
             vod_bot_connected = bool(_vod_app_id)
 
         try:
-            try:
-                from src.kernel.gsb.provider import get_service as _gs2
-                _cnts = _gs2("runtime").get_event_status_counts(_repo_keys, name)
-            except Exception as _ge2:  # noqa: BLE001
-                log.debug(f"agents: provider event_status_counts failed, fallback: {_ge2}")
+            _cnts = _gs_cnts_pre
+            if _cnts is None:
                 _cnts = _rt_agents.event_status_counts(_repo_keys, name)
             # Issue #4240：仅回填五状态白名单，未知状态不进状态卡字典（只计入原始总数）
             _raw_total = 0
@@ -359,14 +384,11 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
         # 事件检索（keyword LIKE 条件在 owner 域构造）：一次调用拿 (total, rows)
         _rows_ev: list = []
         try:
-            try:
-                from src.kernel.gsb.provider import get_service as _gs3
-                _ev = _gs3("runtime").search_events(
-                    _repo_keys, name, keyword=keyword, page=page, page_size=page_size)
+            _ev = _gs_ev_pre
+            if _ev is not None:
                 events_total = int(_ev.get("total") or 0)
                 _rows_ev = list(_ev.get("rows") or [])
-            except Exception as _ge3:  # noqa: BLE001
-                log.debug(f"agents: provider search_events failed, fallback: {_ge3}")
+            else:
                 events_total, _rows_ev = _rt_agents.events_search(
                     _repo_keys, name, keyword=keyword, page=page, page_size=page_size)
         except Exception as e:
