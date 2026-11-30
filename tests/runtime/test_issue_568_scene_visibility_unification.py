@@ -258,7 +258,13 @@ def test_refresh_issue_scene_after_handoff_no_row_no_refresh():
 def test_cross_pipeline_handoff_target_scene_not_found():
     """目标场景不存在（DB/市场/官方兜底均未命中）→ target_scene_not_found 拦截。"""
     from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=None):
+    # The repo-scoped gate (scene not applied in repo -> target_scene_not_in_repo)
+    # is covered by tests/runtime/test_a2a_handoff_scene_gate.py; this case only
+    # exercises the legacy "row exists but config resolution failed" branch, so
+    # the existence gate is stubbed open here.
+
+    with patch("src.domains.mgmt.pipeline_config.scene_exists_in_repo", return_value=True), \
+         patch("src.api.pipeline_config.get_pipeline_config", return_value=None):
         res = _cross_pipeline_handoff(
             REPO_A, str(ISSUE_NO), "nope-i568-scene", "vod",
             {}, "", None, "", "i568/repo-a", "i568")

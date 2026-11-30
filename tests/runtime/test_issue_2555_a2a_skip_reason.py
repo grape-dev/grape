@@ -281,7 +281,11 @@ class TestCrossPipelineEndpoint:
     def test_target_scene_missing_node_has_ok_reason_detail(self):
         from unittest.mock import patch
         _cfg = {"display_name": "target", "nodes": [{"id": "issue"}]}
-        with patch("src.api.pipeline_config.get_pipeline_config", return_value=_cfg):
+        # The repo-scoped scene gate runs after a successful resolve; this case
+        # covers the node-mismatch branch only, so open the gate explicitly.
+        with patch("src.domains.mgmt.pipeline_config.scene_exists_in_repo",
+                   return_value=True), \
+                patch("src.api.pipeline_config.get_pipeline_config", return_value=_cfg):
             resp = _client().post("/api/a2a", json=self._scene_body(target_node="vod"))
         assert resp.status_code == 200, resp.text
         data = resp.json()

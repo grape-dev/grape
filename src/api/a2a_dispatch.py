@@ -4,8 +4,23 @@ Issue #1667：排队（queue）语义需要在前序事件终态后重新派发�
 把原 webhook.py 内联的派发逻辑抽到本模块，避免 webhook ↔ event_pipeline
 循环依赖，并保证正常路径与排队路径使用同一套派发实现。
 """
+import os
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number
+
+
+def _scene_strict_dispatch() -> bool:
+    """A2A scene gate：legacy 派发路径下“场景未在仓内登记”是否 fail-closed（默认关）。
+
+    ``GRAPE_DISPATCH_SCENE_STRICT=1/true/yes/on`` 打开。关（默认）时保持既有
+    广播降级语义，避免存量脏 issue 在升级瞬间集体失败。
+
+    覆盖范围仅限本函数的 legacy 派发段：plugin 模式（含事件驱动主链）在到达
+    该门禁前已 return，不受此开关影响；新增脏绑定的准入拦截由交办侧的仓库
+    作用域门禁负责，不依赖本开关。
+    """
+    return str(os.environ.get("GRAPE_DISPATCH_SCENE_STRICT", "0")).strip().lower() in (
+        "1", "true", "yes", "on")
 
 
 def _resolve_event_payload(event, evt) -> dict:
@@ -596,11 +611,17 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
     # A2A 交办的场景来自 issue_state（智能推荐完成或用户手动选择已持久化）
     _a2a_scene, _a2a_scene_uid = "default", 0
+    _a2a_scene_resolved = False
     if issue_number:
         try:
             from src.api.session_store import get_issue_scene
-            _a2a_scene, _a2a_scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
-            _a2a_scene = _a2a_scene or "default"
+            _a2a_scene_raw, _a2a_scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
+            # A2A scene gate：按“解析出的场景”判定，不区分人工绑定与仓库默认
+            # 场景回退（get_issue_scene 会回退 managed_repos.dev_scene）。真正要
+            # 拦的是“这个场景在本仓库没有副本”，只要解析命中且仓内不存在就拦；
+            # 解析为空（→ 'default' 由调用方兜底）的任务保持既有广播语义。
+            _a2a_scene_resolved = bool(str(_a2a_scene_raw or "").strip())
+            _a2a_scene = _a2a_scene_raw or "default"
         except Exception as _se653:
             # Issue #653：场景解析失败曾是静默回退「default」的旁路（节点查不到 → 全局池），必须留痕
             log.warning(f"A2A: get_issue_scene failed for repo={repo_key} "
@@ -649,6 +670,36 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 _land_scene_missing_payload(seq, repo_key, _a2a_scene, agent_name)
         except Exception as _land_e:
             log.warning(f"A2A: land scene_missing payload failed seq={seq}: {_land_e}")
+    # A2A scene gate (hardening, off by default)：issue 显式绑定、但场景在本仓库未登记
+    # （scene_missing）时，不再回到广播兜底——那样会被任意空闲引擎领走并用错技能。
+    # 环境变量 GRAPE_DISPATCH_SCENE_STRICT=1 打开；存量脏 issue 清理完成后再开，
+    # 避免上线瞬间一批历史单集体 failed。
+    if (_a2a_scene_resolved and not (_directive and _directive.get("hit"))
+            and _scene_strict_dispatch()):
+        try:
+            from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
+            _is_scene_missing = _a2a_pool_src == POOL_SOURCE_SCENE_MISSING
+        except Exception:
+            _is_scene_missing = False
+        if _is_scene_missing:
+            from src.domains.runtime.pipeline.event_pipeline import _fail_event
+            _strict_reason = (
+                f"A2A 派发失败：issue #{issue_number} 绑定场景 {_a2a_scene!r} 未在仓库 "
+                f"{repo_key} 注册（scene_missing），任务未派发。"
+                "请先在场景中心把该场景应用到本仓库，或把 issue 改回仓内场景后重试。")
+            log.warning(f"A2A scene-gate: strict dispatch rejected seq={seq} "
+                        f"scene={_a2a_scene} repo={repo_key}: not registered in repo")
+            try:
+                _fail_event(seq, _strict_reason)
+            except Exception as _fe:
+                log.warning(f"A2A scene-gate: mark failed event seq={seq} failed: {_fe}")
+            from src.kernel.repo_key import A2A_TARGET_SCENE_NOT_IN_REPO
+            # No `skipped` key here: the response contract states that every
+            # skipped response carries ok/reason/detail, and this is a hard
+            # failure (status=failed + error_code), not a soft skip.
+            return {"status": "failed", "seq": seq, "agent": agent_name,
+                    "error": _strict_reason,
+                    "error_code": A2A_TARGET_SCENE_NOT_IN_REPO}
     if _directive and _directive.get("hit"):
         engine_id = _directive["runtime_id"]
         log.info(f"A2A (directed): engine_config.runtime_id={engine_id} "

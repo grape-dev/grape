@@ -204,6 +204,7 @@ jobs:
                             tests/runtime/test_issue_671_a2a_repo_fallback.py \
                             tests/runtime/test_issue_1691_a2a_dispatch_status.py \
                             tests/runtime/test_issue_2555_a2a_skip_reason.py \
+                            tests/runtime/test_a2a_handoff_scene_gate.py \
                             tests/runtime/test_agent_internal_auth.py \
                             --deselect tests/runtime/test_3055_issue_ident_hardening.py::test_guard_no_issue_int_or_isdigit_left
       - name: Hermes overlay profiles policy regression (issue #3904)

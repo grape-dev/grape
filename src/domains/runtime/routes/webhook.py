@@ -18,6 +18,7 @@ from src.kernel.repo_key import (  # noqa: E402
     A2A_TARGET_NOT_MANAGED,
     A2A_TARGET_SCENE_MISSING_NODE,
     A2A_TARGET_SCENE_NOT_FOUND,
+    A2A_TARGET_SCENE_NOT_IN_REPO,
     A2A_UPSTREAM_FORBIDDEN,
     A2A_UPSTREAM_NOT_FOUND,
     A2A_UPSTREAM_UNREACHABLE,
@@ -708,6 +709,7 @@ _A2A_SKIP_REASON_STATIC = {
     "not_in_scene": ("目标 Agent 不在当前场景流水线节点中，A2A 被拦截；"
                      "请确认场景已配置 {agent} 节点后重试。"),
     "target_scene_not_found": "目标场景不存在，跨流水线交办被拦截；请确认目标场景配置后重试。",
+    "target_scene_not_in_repo": "目标场景未在本仓库应用，跨流水线交办被拦截；请先在场景中心将该场景应用到本仓库，或改用本仓库已有场景。",
     "target_scene_missing_node": "目标场景未配置对应节点，跨流水线交办被拦截；请确认目标场景配置后重试。",
     "duplicate_handoff": "目标场景已有进行中的同类交接事件，本次交办被判定为重复；请等待前序交接完成后再试。",
     "dispatch_failed": "跨流水线交办派发失败，事件未能启动；请稍后重试或检查运行节点状态。",
@@ -766,6 +768,7 @@ _CROSS_PIPELINE_HANDOFF_EXAMPLE = {
 # Issue #4922：跨流水线跳过码 → 结构化错误码 / 需补齐的字段。
 _CROSS_PIPELINE_SKIP_CONTRACT = {
     "target_scene_not_found": (A2A_TARGET_SCENE_NOT_FOUND, ["target_scene_id"]),
+    "target_scene_not_in_repo": (A2A_TARGET_SCENE_NOT_IN_REPO, ["target_scene_id"]),
     "target_scene_missing_node": (A2A_TARGET_SCENE_MISSING_NODE, ["target_node"]),
 }
 
@@ -2017,9 +2020,8 @@ def _refresh_issue_scene_after_handoff(repo_key: str, issue_number: str, target_
     写入 Issue 的 scene_user_id；解析不出时传 None → set_issue_scene 保留旧值，
     不再把已绑定的归属人冲成 0。
 
-    返回刷新后的有效 scene_id；目标场景 DB 行不存在时返回空串（软失败——
-    移交主流程已通过 get_pipeline_config 兜底口径校验节点，这里仅收紧
-    DB 作用域的绑定刷新，不阻断移交）。
+    返回刷新后的有效 scene_id；目标场景 DB 行不存在（含并发删除）时返回空串，
+    调用方据此拒绝整笔交办（A2A scene gate：不再回落写入仓外 scene_id）。
     """
     from src.kernel.config import log
     effective_scene_id = ""
@@ -2098,6 +2100,15 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                      f"reason={result.get('skipped') or 'skipped'}")
             return {"status": "rejected", "attempts": attempt, "dispatch": result,
                     "reason": result.get("reason") or result.get("skipped") or ""}
+        if (isinstance(result, dict) and result.get("status") == "failed"
+                and result.get("error_code") == A2A_TARGET_SCENE_NOT_IN_REPO):
+            # A2A scene gate: deterministic config rejection, retrying cannot
+            # change the outcome (the event is already terminal) - return here
+            # instead of spending the remaining attempts and re-alerting.
+            log.warning(f"A2A #2327: handoff dispatch rejected without retry seq={seq} "
+                        f"reason={result.get('error') or ''}"[:300])
+            return {"status": "failed", "attempts": attempt, "dispatch": result,
+                    "reason": result.get("error") or ""}
         if isinstance(result, dict) and result.get("status") != "failed" and result.get("seq"):
             if attempt > 1:
                 log.info(f"A2A #2327: handoff dispatch succeeded on attempt {attempt} seq={seq}")
@@ -2118,6 +2129,27 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
     )
     return {"status": "failed", "attempts": attempts, "error": "dispatch_failed",
             "reason": str(last_err)[:200]}
+
+
+def _repo_scene_options(repo_key: str) -> list[dict]:
+    """本仓库已应用场景清单（id + 可读名），供交办被拒时给出可执行选项。
+
+    A2A scene gate：错误响应必须让调用方（agent/人）能直接改对，而不是只拿到
+    「not found」后去历史事件里抄一个场景名。只返回本仓库作用域内的场景，
+    与 /api/scenes/with-pipeline、get_handoff_targets 同源（get_scenes）。
+
+    不设返回条数上限：清单长度由「该仓库已应用的场景数」决定（人工可数的量级），
+    截断会让调用方把「没显示」误读成「不存在」，比多几个字节的响应代价更大。
+    """
+    try:
+        from src.domains.mgmt.pipeline_config import get_scenes
+        _rows = get_scenes(repo_key=repo_key, minimal=True) or []
+    except Exception as _e:  # 读取失败不阻断拒绝，退化为空清单
+        log.warning(f"A2A scene-gate: list repo scenes failed repo={repo_key}: {_e}")
+        return []
+    return [{"id": _s.get("id") or "",
+             "name": _s.get("display_name") or _s.get("name") or ""}
+            for _s in _rows]
 
 
 def _cross_pipeline_handoff(
@@ -2142,15 +2174,34 @@ def _cross_pipeline_handoff(
     {"ok": False, "error": "<skip reason>"} on interception.
     """
     from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import scene_exists_in_repo
     from src.kernel.config import log
 
-    # 1. Validate target scene exists and contains the target_node
+    # 1. Validate target scene resolves and contains the target_node
     target_cfg = get_pipeline_config(target_scene_id, repo_key=repo_key)
     if not target_cfg:
         # Issue #568: 目标场景不存在（DB/市场/官方兜底均未命中）→ 显式拦截，
         # 防止移交后注入 GRAPE_SCENE_ID 指向失效场景
         log.info(f"A2A #568: target scene '{target_scene_id}' not found under repo={repo_key}, handoff rejected")
         return {"ok": False, "error": "target_scene_not_found"}
+
+    # 1.1 硬门禁：解析命中的目标场景还必须是「本仓库已应用」的场景（A2A scene gate）
+    #     历史根因：get_pipeline_config 的解析链会回落到全局行/官方市场模板，
+    #     于是 agent 把一个只在共享模板目录里存在的场景名当成交办目标也能通过校验；
+    #     交办成功后 issue 被钉在仓外场景上，派发侧只能降级 scene_missing → 广播给
+    #     任意空闲引擎，用错技能跑。
+    #     顺序取舍：先解析、后查仓内副本，让「场景根本不存在」（200+skipped，
+    #     Issue #568 既有口径）与「场景能解析但本仓库未应用」（409）两类错误各自可辨；
+    #     本层只看 devops_pipeline_scene 里 repo_key=本仓 且 is_active=1 的行
+    #     （scene_exists_in_repo 与组织下派/模板应用同口径），不复用回落语义。
+    if not scene_exists_in_repo(target_scene_id, repo_key):
+        _avail = _repo_scene_options(repo_key)
+        log.info(
+            "A2A scene-gate: target scene '%s' resolvable but not applied in repo=%s (available=%d), handoff rejected",
+            target_scene_id, repo_key, len(_avail))
+        return {"ok": False, "error": "target_scene_not_in_repo",
+                "requested_scene_id": target_scene_id,
+                "available_scenes": _avail}
     _target_scene_name = target_cfg.get("display_name", target_scene_id) if target_cfg else target_scene_id
     target_nodes = (target_cfg or {}).get("nodes") or []
     target_node_ids = [n.get("id") or n.get("tag") for n in target_nodes]
@@ -2249,23 +2300,22 @@ def _cross_pipeline_handoff(
         log.debug(f"A2A #329: read old assignee failed (audit only): {_oe}")
 
     try:
-        from src.api.session_store import set_issue_scene, set_issue_stage
+        from src.api.session_store import set_issue_stage
         _issue_key = f"#{issue_number}"
         _issue_num = native_issue_number(issue_number)
         # Issue #568: 刷新 issue 绑定场景为目标场景有效 ID（校验 DB 行存在 + scene_id 归一），
         # 后续注入 GRAPE_SCENE_ID 即有效且可通过 scenes detail 查询；DB 行缺失时回落原值
         _effective_sid = _refresh_issue_scene_after_handoff(repo_key, issue_number, target_scene_id)
         if not _effective_sid:
-            # Issue #4486: the fallback path must backfill the owner too and must
-            # never write 0 (a 0 owner leaves every dispatched task user_id=0,
-            # unclaimable by a scope=user engine).
-            _fb_uid = None
-            try:
-                from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
-                _fb_uid = resolve_scene_owner_uid(repo_key, target_scene_id) or None
-            except Exception:
-                _fb_uid = None
-            set_issue_scene(repo_key, _issue_key, target_scene_id, scene_user_id=_fb_uid)
+            # A2A scene gate：仓内查不到（含并发删除）就拒绝，绝不把仓外/失效 scene_id
+            # 继续写进 issue —— 历史实现这里回落 set_issue_scene(target_scene_id)，
+            # 正是「只在共享模板目录里存在」的场景被写进 issue 的入口。
+            log.warning(
+                f"A2A scene-gate: handoff rejected — target scene '{target_scene_id}' "
+                f"has no active row under repo={repo_key} (issue=#{issue_number})")
+            return {"ok": False, "error": "target_scene_not_in_repo",
+                    "requested_scene_id": target_scene_id,
+                    "available_scenes": _repo_scene_options(repo_key)}
         # Update stage to target_node (e.g. vod) to reflect cross-pipeline continuation.
         # owner_agent uses target_node as the responsible agent tag (matches event_pipeline.py pattern).
         set_issue_stage(repo_key, _issue_key, target_node, target_node,
@@ -3252,18 +3302,43 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     _skip_code, ("", []))
                 if _skip_code in ("target_scene_not_found", "target_scene_missing_node"):
                     _skip_detail = {"target_node": target_node or "vod"}
+                # A2A scene gate：仓外场景交办 → 409，并把本仓库可用场景清单回传，
+                # 调用方据此直接改对（不再去历史事件抄 target_scene_id）。
+                _avail_scenes: list = []
+                if _skip_code == "target_scene_not_in_repo":
+                    _avail_scenes = _redirect.get("available_scenes") or []
+                    _skip_detail = {
+                        "requested_scene_id": (_redirect.get("requested_scene_id")
+                                               or target_scene_id),
+                        "available_scenes": _avail_scenes,
+                        "target_node": target_node or "vod",
+                    }
+                # Full repo-scoped list, no text-side truncation: a shortened
+                # message would read as "these are all the scenes you have".
+                _avail_txt = "、".join(
+                    f"{_s.get('name') or _s.get('id')}({_s.get('id')})"
+                    for _s in _avail_scenes) or "本仓库当前无可用场景"
+                _err_msg = _a2a_skip_reason(_skip_code, agent=target_node or "vod")
+                _hint = ("请核对 payload.target_scene_id / payload.target_node 后重试；"
+                         "可同时提供两个字段一次性完成跨流水线交办")
+                if _skip_code == "target_scene_not_in_repo":
+                    _err_msg = (f"目标场景 {target_scene_id!r} 未在仓库 {repository} 应用"
+                                f"（交办只允许本仓库已应用的场景）；当前可用场景：{_avail_txt}。")
+                    _hint = ("请先在场景中心把该场景应用到本仓库后重试，"
+                             "或改用 available_scenes 中的场景；"
+                             "禁止提交其它仓库/官方模板里的场景 ID")
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     _skip_code, agent=target_node or "vod", source_seq=_source_seq,
+                    status="error" if _skip_code == "target_scene_not_in_repo" else "ok",
+                    status_code=409 if _skip_code == "target_scene_not_in_repo" else 200,
                     detail=_skip_detail,
                     original_event=_redirect.get("original_event"),
                     # Issue #4922：跨流水线跳过同样透出结构化错误码/缺失字段/样例，
                     # 调用方可直接修正 target_scene_id / target_node 后重试。
                     error_code=_skip_error_code,
-                    error_message=_a2a_skip_reason(
-                        _skip_code, agent=target_node or "vod"),
+                    error_message=_err_msg,
                     missing_fields=_skip_missing,
-                    hint=("请核对 payload.target_scene_id / payload.target_node 后重试；"
-                          "可同时提供两个字段一次性完成跨流水线交办"),
+                    hint=_hint,
                     example=_CROSS_PIPELINE_HANDOFF_EXAMPLE,
                     repo_key=repo_key,
                     resolution_source=_a2a_resolution_source,
