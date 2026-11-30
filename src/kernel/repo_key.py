@@ -757,6 +757,14 @@ A2A_GATE_DUPLICATE_KEY = "A2A_GATE_DUPLICATE_KEY"
 A2A_TARGET_SCENE_NOT_FOUND = "A2A_TARGET_SCENE_NOT_FOUND"
 """跨流水线交办的目标场景不存在 → 跳过（调用方需修正 target_scene_id）。"""
 
+A2A_TARGET_SCENE_NOT_IN_REPO = "A2A_TARGET_SCENE_NOT_IN_REPO"
+"""跨流水线交办的目标场景未在本仓库应用（仅存在于官方市场模板/他仓）→ 409 拒绝。
+
+与 A2A_TARGET_SCENE_NOT_FOUND 的区别：该 scene_id 在平台上能解析到（市场模板），
+但在本仓库 devops_pipeline_scene 没有应用副本，派发侧会降级为 scene_missing。
+交办必须在本仓库场景集合内闭环，禁止用模板名跨仓交办。
+"""
+
 A2A_TARGET_SCENE_MISSING_NODE = "A2A_TARGET_SCENE_MISSING_NODE"
 """跨流水线交办的目标场景未配置 target_node 节点 → 跳过（调用方需修正 target_node）。"""
 
@@ -792,6 +800,7 @@ A2A_ERROR_CODES = (
     A2A_GATE_ACTIVE_DISPATCH,
     A2A_GATE_DUPLICATE_KEY,
     A2A_TARGET_SCENE_NOT_FOUND,
+    A2A_TARGET_SCENE_NOT_IN_REPO,
     A2A_TARGET_SCENE_MISSING_NODE,
     A2A_MISSING_CROSS_PIPELINE_FIELDS,
 )
