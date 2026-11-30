@@ -840,6 +840,63 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
         error_code=error_code, repo_key=repo_key, source_seq=int(source_seq or 0))
 
 
+def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
+                                 gate: dict, pr_number) -> JSONResponse:
+    """Issue #5132：QA 复审幂等/延迟门禁命中响应（先留痕，再返回）。
+
+    - ``qa_review_same_head_duplicate``：同 (PR, head_sha) 已完成复审，重复触发
+      不再产出审查报告、不再重复 A2A；
+    - ``qa_review_downstream_coding_active``：下游 coding 仍 running/queued，
+      本次复审合并/延迟，待其终态或 head 变更后再触发。
+    """
+    from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
+    from src.domains.runtime.engine.qa_review_dispatch_guard import (
+        qa_review_gate_markers,
+    )
+
+    kind = str((gate or {}).get("action") or "")
+    head = str((gate or {}).get("head_sha") or "")
+    last_seq = int((gate or {}).get("last_qa_seq") or 0)
+    down_seq = int((gate or {}).get("downstream_seq") or 0)
+    down_status = str((gate or {}).get("downstream_status") or "")
+    if kind == "dedupe":
+        skipped = "qa_review_same_head_duplicate"
+        reason = f"qa_review_same_head_duplicate:{last_seq}"
+        error_code = "A2A_QA_REVIEW_SAME_HEAD_DUPLICATE"
+        detail = (f"target={agent_name} pr=#{pr_number} head={head[:12]} "
+                  f"last_qa_seq={last_seq}")
+        message = ("same PR head already reviewed by QA; duplicate review "
+                   "trigger dropped (idempotency key repo+pr+head_sha hit).")
+    else:
+        skipped = "qa_review_downstream_coding_active"
+        reason = f"qa_review_downstream_coding_active:{down_seq}"
+        error_code = "A2A_QA_REVIEW_DOWNSTREAM_ACTIVE"
+        detail = (f"target={agent_name} pr=#{pr_number} head={head[:12]} "
+                  f"downstream_seq={down_seq} downstream_status={down_status}")
+        message = ("downstream coding is still running/queued for this PR; "
+                   "review trigger merged/deferred until it reaches a terminal "
+                   "state or the PR head changes.")
+    extra = {
+        "pr_number": str(pr_number or ""),
+        "head_sha": head,
+        "last_qa_seq": last_seq,
+        "downstream_seq": down_seq,
+        "downstream_status": down_status,
+        "gate": qa_review_gate_markers(gate),
+        "message": message,
+    }
+    record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
+    try:
+        detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
+    except Exception as _se:
+        log.warning(f"A2A #5132: storm detection failed: {_se}")
+    log.info(f"A2A #5132: qa review gated — issue=#{issue_number} "
+             f"agent={agent_name} pr=#{pr_number} reason={reason}")
+    return _a2a_skip_response(
+        skipped, agent=agent_name, reason=reason, extra=extra,
+        error_code=error_code, repo_key=repo_key)
+
+
 _A2A_SKIP_REASON_STATIC = {
     "task_cancelled": "Issue #{issue_number} 处于 cancelled 状态，A2A 已拒绝；如需继续请先恢复该 Issue。",
     "issue_closed": "Issue #{issue_number} 已关闭（closed），A2A 已拒绝且未创建任务；如需继续请先重新打开该 Issue。",
@@ -3560,6 +3617,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     _qa_dispatch_gate: dict = {}
     # Issue #5034 R2：仅 verdict_fail_dispatch 时生成幂等键维度（见 helper）。
     _qa_gate_markers: dict = {}
+    # Issue #5132：qa 派发前「同 (PR, head_sha) / 下游 coding 运行中」门禁判定袋。
+    _qa_review_gate: dict = {}
     try:
         # Issue #329: cross-pipeline handoff — extract carried context fields.
         # When target_scene_id is specified, redirect the A2A to the target scene's
@@ -3943,6 +4002,24 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 evaluate_coding_dispatch, persist_review_head,
             )
             if agent_name == "qa":
+                # Issue #5132：同 (PR, head_sha) 已完成复审 / 下游 coding 仍在
+                # running/queued → 幂等跳过或延迟；force=true 显式复审可放行。
+                from src.domains.runtime.engine.qa_review_dispatch_guard import (
+                    evaluate_qa_review_dispatch,
+                )
+                _qa_review_gate = await _aio.to_thread(
+                    evaluate_qa_review_dispatch, repo_key, pr_number,
+                    issue_number, _a2a_ref_seq, _force)
+                if _qa_review_gate.get("action") in ("dedupe", "delay"):
+                    return _a2a_stamp_degraded(_a2a_qa_review_skip_response(
+                        repo_key, issue_number, agent_name,
+                        _qa_review_gate, pr_number), _a2a_degraded)
+                # 门禁已解析到实时 head，直接回填，避免 persist_review_head 再外呼一次。
+                _gate_head = str(_qa_review_gate.get("head_sha") or "").strip()
+                if _gate_head and isinstance(payload, dict) and not any(
+                        str(payload.get(_k) or "").strip()
+                        for _k in ("_review_head_sha", "review_head_sha")):
+                    payload["_review_head_sha"] = _gate_head
                 payload = await _aio.to_thread(
                     persist_review_head, repo_key, pr_number, payload)
             else:
@@ -4671,6 +4748,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _rhead = str(payload.get("_review_head_sha") or "").strip()
             if _rhead:
                 _a2a_payload["_review_head_sha"] = _rhead
+            # Issue #5132：qa 事件落门禁判定标记（allow 也可查，便于追溯
+            # 「本轮为何未被幂等跳过」）。
+            if _qa_review_gate:
+                from src.domains.runtime.engine.qa_review_dispatch_guard import (
+                    qa_review_gate_markers,
+                )
+                _a2a_payload.update(qa_review_gate_markers(_qa_review_gate))
         # Issue #5034 R2：coding 派发落本轮 verdict 维度，供幂等键
         # (repo, pr, head_sha, verdict) 在后续重复触发时精确命中。仅在
         # verdict_fail_dispatch（本轮派发依据）时写；head_mismatch 等 fail-open

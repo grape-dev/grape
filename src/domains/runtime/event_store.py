@@ -2590,6 +2590,62 @@ def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: i
     return {}
 
 
+# ====== Issue #5132：QA 复审派发前的「同 head 去重 / 下游 coding 运行中」读路径 ======
+# 与 #5034 共用同一台账（events 表 a2a_event payload），不新增表/迁移。
+_CODING_ACTIVE_STATUS = ("pending", "queued", "dispatched", "running")
+
+
+def _normalize_issue_number(value) -> str:
+    return str(value or "").strip().lstrip("#")
+
+
+def find_active_coding_event_by_pr(repo_key: str, pr_number,
+                                   issue_number=None,
+                                   exclude_seq: int = 0,
+                                   limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
+    """同 (repo, PR) 下仍在运行的 coding a2a 事件，无命中返回 {}。
+
+    供 Issue #5132 的 QA 复审前置门禁判定「下游 coding running/queued」。
+    ``existing`` 返回 ``{seq, status, created_at, payload}``；失败/取消/超时等
+    终态不计入（允许在其结束后正常复审）。
+    """
+    _pr = str(pr_number or "").strip().lstrip("#")
+    _issue = _normalize_issue_number(issue_number)
+    if not (repo_key and _pr):
+        return {}
+    try:
+        _exclude = int(exclude_seq or 0)
+    except (TypeError, ValueError):
+        _exclude = 0
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, status, created_at, payload FROM events WHERE repo_key=? "
+                "AND agent_type='coding' AND event_type='a2a_event' "
+                "ORDER BY seq DESC LIMIT ?",
+                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
+        # Issue #5034 同款：execute 在锁内完成，fetchall 移出 db_lock。
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"find_active_coding_event_by_pr failed ({repo_key}/#{_pr}): {e}")
+        return {}
+    for row in rows:
+        if _exclude and int(row[0] or 0) == _exclude:
+            continue
+        status = str(row[1] or "").strip()
+        if status not in _CODING_ACTIVE_STATUS:
+            continue
+        payload = _load_event_payload(row[3])
+        if _payload_pr_number(payload) != _pr:
+            continue
+        if _issue and _normalize_issue_number(payload.get("issue_number")) not in ("", _issue):
+            continue
+        return {"seq": int(row[0] or 0), "status": status,
+                "created_at": row[2] or "", "payload": payload}
+    return {}
+
+
 def _entity_type_where(entity_type: str, params: list) -> str:
     """实体维度 WHERE 片段（Issue #3375），空串 = 不过滤（既有行为）。
 
