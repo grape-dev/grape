@@ -478,6 +478,17 @@ jobs:
                             tests/runtime/test_webhook_inbox_lifecycle.py \
                             tests/kernel/test_issue_4458_db_lock_bg.py
 
+      - name: Task handoff guard / patrol fallback regression
+        # New capability has two silent halves (self-report nudge + patrol alert);
+        # without a CI step the verdict matrix, read-only side-effect assertions,
+        # alert windowing and the new detector would only run locally.
+        run: |
+          python -m pytest -q tests/runtime/test_handoff_guard.py \
+                            tests/runtime/test_handoff_complete_endpoint.py \
+                            tests/kernel/test_handoff_metrics.py \
+                            tests/mgmt/test_patrol_no_handoff.py \
+                            tests/mgmt/test_patrol_handoff_notify.py
+
       - name: Read cursor off-lock regression (PR #2472)
         # 读路径回落/复用语义只在「配置分支 + 并发/断连」上有差异，基线失败集合比对
         # 发现不了；七个用例覆盖单库回落、库名不一致回落、跨域直连、连接复用、
