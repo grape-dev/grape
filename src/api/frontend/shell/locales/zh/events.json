@@ -68,7 +68,7 @@
   "redispatch_confirm": "确认派发",
   "btn_clear_self_loop": "🧹 清除自循环标记并重派",
   "clear_self_loop_title": "清除自循环标记并重派",
-  "clear_self_loop_desc": "该事件曾被自循环检测拦截（outbound_ledger_hit）。清除标记后将立即重派，可能再次触发循环；影响范围仅限当前仓库的该事件。请填写清除原因，操作将写入审计。",
+  "clear_self_loop_desc": "该事件曾被自循环检测拦截（{reason}）。清除标记后将立即重派，可能再次触发循环；影响范围为当前仓库该 issue 该事件类型的自循环留痕。请填写清除原因，操作将写入审计。",
   "clear_self_loop_reason_label": "清除原因（必填）",
   "clear_self_loop_reason_placeholder": "请说明清除原因，将写入审计…",
   "clear_self_loop_cancel": "取消",
@@ -148,5 +148,6 @@
   "fail_actions": "建议操作",
   "btn_fail_retry": "重试",
   "btn_contact_human": "联系人工",
-  "back_to_requirement": "返回需求详情"
+  "back_to_requirement": "返回需求详情",
+  "clear_self_loop_toast_not_cleared": "重派已完成，但标记清除未确认，请稍后重试"
 }
