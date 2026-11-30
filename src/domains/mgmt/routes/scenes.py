@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query, 
 from pydantic import BaseModel
 
 from src.kernel.domain_db import cursor as _domain_cursor
-from src.api.deps import get_current_user_or_api_key, require_no_session_token
+from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_key
 from src.api.oauth_token import with_oauth_token
 
@@ -3382,10 +3382,16 @@ def _upgrade_scene_nodes_uid(nodes: list):
         node["engine_runtime_ids"] = []
 
 
-@router.post("", operation_id="scenes_create", summary="Create scene", description="Creates a custom scene (associated only with the repo, no user-level).")
-def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_session_token), repo: str = "",
+@router.post("", operation_id="scenes_create", summary="Create scene", description="Creates a custom scene (associated only with the repo, no user-level).",
+             dependencies=[Depends(require_no_session_token)])
+def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_member), repo: str = "",
                  request: Request = None):
-    """创建自定义场景（方案 B：场景只与仓库关联，无 user 级）"""
+    """创建自定义场景（方案 B：场景只与仓库关联，无 user 级）。
+
+    Issue #3943 复审：user 由 require_org_member 注入（解析 X-Org-ID 组织上下文），
+    使 linked_repos 校验的组织隔离与 advanced-options 同口径；路由级
+    dependencies 保留 require_no_session_token，tk_/tko_ 仍 403（契约不变）。
+    """
     from src.api.pipeline_config import create_custom_scene
     from src.kernel.repo_key import to_repo_key
     import uuid
@@ -3438,13 +3444,16 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": "开启 PR 订阅需要先配置 QA Agent 并启用技能"})
 
+    # Issue #3943：创建路径同样校验关联仓库权限/上限，避免绕过 advanced-options 的 403
+    _linked_repos = _normalize_linked_repos(user, body.linked_repos or [])
+
     try:
         db_id = create_custom_scene(
             scene_id=scene_id, name=body.name, description=body.description,
             repo_key=repo_key, nodes=nodes_json, created_by=user.get("username") or "",
             icon=body.icon or "", scene_type="standard",
             pr_subscription_enabled=1 if body.pr_subscription_enabled else 0,
-            linked_repos=body.linked_repos or [])
+            linked_repos=_linked_repos)
     except Exception as e:
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
@@ -3846,10 +3855,16 @@ def _sanitize_scene_engine_ids(nodes: list) -> list:
         return nodes
 
 
-@router.put("/{scene_id}", operation_id="scenes_update", summary="Update scene", description="Updates a scene (repo/user scope directly; official immutable).")
-def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(require_no_session_token),
+@router.put("/{scene_id}", operation_id="scenes_update", summary="Update scene", description="Updates a scene (repo/user scope directly; official immutable).",
+            dependencies=[Depends(require_no_session_token)])
+def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(require_org_member),
                  repo: str = "", request: Request = None):
-    """更新场景（repo/user scope 直接更新，official 不可修改）"""
+    """更新场景（repo/user scope 直接更新，official 不可修改）。
+
+    Issue #3943 复审：user 由 require_org_member 注入组织上下文（X-Org-ID），
+    linked_repos 校验走与 advanced-options 相同的组织隔离；路由级
+    dependencies 保留 require_no_session_token（tk_/tko_ 仍 403）。
+    """
     from src.api.pipeline_config import update_custom_scene, _query_scene_by_id
     from src.kernel.repo_key import to_repo_key
 
@@ -3929,11 +3944,13 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         # Issue #3789：保存时解析并固化 skill_id（派发以 id 为权威）
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id)
         _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user, request)
+    # Issue #3943：更新路径同样校验关联仓库权限/上限；None=不更新，[]=清空
+    _linked_repos = None if body.linked_repos is None else _normalize_linked_repos(user, body.linked_repos)
     update_custom_scene(
         scene_id=scene_id, repo_key=repo_key, nodes=_update_nodes,
         name=body.name, description=body.description, icon=body.icon,
         pr_subscription_enabled=1 if _pr_sub_on else 0 if _pr_sub_on is not None else None,
-        linked_repos=body.linked_repos)
+        linked_repos=_linked_repos)
 
     log.info(f"Scene updated: id={scene_id} by user={user.get('id')}")
     return {"message": "场景更新成功"}
@@ -4612,6 +4629,60 @@ class AdvancedOptionsRequest(BaseModel):
     custom_fields: list = []   # [{name: str, value: str, is_secret: bool?, scope?: list}]
     linked_repos: list = []    # [{repo_key: str, branch: str}] — Issue #242
 
+
+def _validate_linked_repo_access(user: dict, linked_repos: list) -> None:
+    """校验关联仓库均在当前用户可操作集合内（Issue #3943）。
+
+    未托管仓库同样允许，但必须属于用户可操作的仓库；无权限直接 403，
+    防止选择面扩大后引入越权关联。internal / 直调（无 user id）跳过校验。
+
+    跨平台越权防护：带平台前缀的 repo_key 精确匹配，只有历史裸键（无前缀）
+    才退回跨平台候选集，避免 ``github:org/x`` 被 ``gitcode:org/x`` 的授权命中。
+    """
+    uid = str((user or {}).get("id") or (user or {}).get("user_id") or "").strip()
+    if not uid or uid == "0" or not linked_repos:
+        return
+    from src.domains.mgmt.routes.repos import operable_repo_keys
+    from src.kernel.repo_key import repo_key_candidates, to_repo_key
+
+    allowed = operable_repo_keys(user)
+    for lr in linked_repos:
+        rk = (lr.get("repo_key") or "").strip() if isinstance(lr, dict) else ""
+        if not rk:
+            continue
+        if ":" in rk:
+            candidates = {to_repo_key(rk)}
+        else:
+            candidates = set(repo_key_candidates(rk))
+        if not (candidates & allowed):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": 403, "message": f"关联仓库 {rk} 无操作权限，无法关联"})
+
+
+def _normalize_linked_repos(user: dict, linked_repos: list | None) -> list:
+    """规范化并校验关联仓库（Issue #3943 三条写入路径统一收口）。
+
+    create_scene / update_scene / advanced-options 均落库 linked_repos，
+    任何一条都能绕过权限校验或上限，因此统一在此：
+    - 结构归一为 ``[{repo_key, branch}]``，branch 缺省 ``main``；
+    - 上限 5 个；
+    - 按当前用户可操作仓库集合强校验（未托管仓库同样适用），无权限 403。
+    """
+    out = []
+    for lr in (linked_repos or []):
+        if not isinstance(lr, dict):
+            continue
+        _rk = (lr.get("repo_key") or "").strip()
+        _br = (lr.get("branch") or "").strip()
+        if _rk:
+            out.append({"repo_key": _rk, "branch": _br or "main"})
+    if len(out) > 5:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "关联仓库数量不能超过 5 个"})
+    _validate_linked_repo_access(user, out)
+    return out
+
+
 @router.get("/{scene_id}/advanced-options", operation_id="scenes_advanced_options_get", summary="Get scene advanced options", description="Reads scene advanced options (work branch + custom key:value).")
 def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_token), repo: str = ""):
     """读取场景高级选项（工作分支 + 自定义 key:value）"""
@@ -4778,10 +4849,17 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
         response.headers["Pragma"] = "no-cache"
     return {"name": name, "value": value}
 
-@router.put("/{scene_id}/advanced-options", operation_id="scenes_advanced_options_set", summary="Save scene advanced options", description="Saves scene advanced options (work branch + custom key:value).")
+@router.put("/{scene_id}/advanced-options", operation_id="scenes_advanced_options_set", summary="Save scene advanced options", description="Saves scene advanced options (work branch + custom key:value).",
+            dependencies=[Depends(require_no_session_token)])
 def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
-                          user: dict = Depends(require_no_session_token), repo: str = ""):
-    """保存场景高级选项（工作分支 + 自定义 key:value）"""
+                          user: dict = Depends(require_org_member), repo: str = ""):
+    """保存场景高级选项（工作分支 + 自定义 key:value）。
+
+    Issue #3943 复审：本端点契约与同资源 GET 均为 user_only——
+    require_org_member 只负责解析组织上下文（不做 USER_SCOPE 校验），
+    故用路由级 dependencies 保留 require_no_session_token：tk_/tko_ → 403，
+    API Key / JWT / internal 放行，不改变权限模型（Spec Out of Scope）。
+    """
     from src.kernel.repo_key import to_repo_key
     from src.kernel.session_manager import db, db_lock
     from src.api.pipeline_config import _query_scene_by_id
@@ -4840,17 +4918,8 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                     status_code=400,
                     detail={"code": 400, "message": f"配置项 '{_n}' 的 scope 非法，可选值: all/vod/issue/coding/qa/sre"})
 
-    # 校验 linked_repos 格式：[{repo_key, branch}]，上限 5 个
-    _linked_repos = []
-    for lr in (getattr(body, 'linked_repos', None) or []):
-        if not isinstance(lr, dict):
-            continue
-        _rk = (lr.get("repo_key") or "").strip()
-        _br = (lr.get("branch") or "").strip()
-        if _rk:
-            _linked_repos.append({"repo_key": _rk, "branch": _br or "main"})
-    if len(_linked_repos) > 5:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "关联仓库数量不能超过 5 个"})
+    # Issue #3943：格式归一 + 5 个上限 + 用户可操作集合强校验（create/update/本路径统一收口）
+    _linked_repos = _normalize_linked_repos(user, getattr(body, 'linked_repos', None) or [])
 
     _custom_fields = [normalize_custom_field(f) for f in (body.custom_fields or []) if isinstance(f, dict)]
     _custom_fields = [f for f in _custom_fields if f.get("name")]

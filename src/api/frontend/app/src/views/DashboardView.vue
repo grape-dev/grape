@@ -196,7 +196,7 @@
           <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
           <div class="dbv-cflist">
             <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
-              <AGSearchSelect
+<AGSearchSelect
                 :model-value="lr.repoKey"
                 class="dbv-lrrepo"
                 :options="linkedRepoPickerOptions"
@@ -549,7 +549,7 @@
             <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
             <div class="dbv-cflist">
               <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
-                <AGSearchSelect
+<AGSearchSelect
                   :model-value="lr.repoKey"
                   class="dbv-lrrepo"
                   :options="linkedRepoPickerOptions"
@@ -1408,6 +1408,12 @@ import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
+import {
+  linkedRepoDisplayName,
+  linkedRepoIsHosted,
+  linkedRepoOptionFor as findLinkedRepoOption,
+  normalizeLinkedRepoKey,
+} from '../lib/linked-repo.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const G = globalThis
@@ -1647,6 +1653,9 @@ function onBranchMenuOpen() {
 const advFields = ref([])
 const linkedRepos = ref([])
 const linkedRepoOptions = ref([])
+// Issue #3943 复审：区分「选项已就绪但仓库确认未托管」与「选项尚未加载」，
+// 后者不得按未托管降级并弹提示（/repos/member 失败时会误伤已托管仓库）。
+const linkedRepoOptionsReady = ref(false)
 // Issue #4962：关联仓库下拉支持按名称搜索 + 关注优先
 // Issue #5137：关联仓库下拉改成与工作台左上角同款——点开才搜，按平台分组、组内关注优先，
 // 每条前面带平台图标，用户能看出这条仓库来自 GitCode / GitHub / Gitee / GitLab。
@@ -1678,7 +1687,7 @@ const linkedRepoPickerOptions = computed(() => {
       out.push({
         value,
         name: String(r.full_name || value),
-        label: (r.is_favorite ? '★ ' : '') + String(r.full_name || value),
+        label: (r.is_favorite ? '★ ' : '') + linkedRepoLabel(r),
         group: labelOf(p),
         icon: iconOf(p),
       })
@@ -2235,6 +2244,15 @@ function stripRepoPrefix(rk) {
   // 统一走 lib/repo-key.js（平台目录驱动，gitee/gitlab 前缀同样剥离）；
   // 此前这里自留一份 `^(gitcode|github):` 实现，把壳里的通用版本遮掉了。
   return stripRepoPrefixShared(rk)
+}
+// Issue #3943: 关联仓库选择面拓展为全量可操作仓库，选项显式标注托管状态
+// （托管标识以 in_managed 为准、is_hosted 仅表示 webhook 就绪；
+//   历史裸键的回显匹配与规范化见 lib/linked-repo.js）
+function linkedRepoLabel(r) {
+  return linkedRepoDisplayName(r, t)
+}
+function linkedRepoOptionFor(repoKey) {
+  return findLinkedRepoOption(repoKey, linkedRepoOptions.value)
 }
 // Issue #393fc76e9：分支接口显式携带平台（repo_key），避免同名仓被 user_repos 的
 // github: 记录带偏（托管仓被误判 → 分支只剩 main）。仅在当前仓库与查询 owner/repo
@@ -3021,11 +3039,13 @@ function enterCreateMode() {
     if (draft.prSubEnabled) createPrSub.value = true
     applyDraftNodes(draft)
   }
-  // Issue #307: 加载托管仓库列表
+  // Issue #307/#3943: 加载当前用户可操作的全部仓库（含未托管）
+  linkedRepoOptionsReady.value = false
   API()
-    .get('/repos/managed')
+    .get('/repos/member')
     .then(function (d) {
       linkedRepoOptions.value = (d && d.repos) || []
+      linkedRepoOptionsReady.value = true
     })
     .catch(function () {
       linkedRepoOptions.value = []
@@ -3100,9 +3120,10 @@ function saveCreateScene() {
           app().showToast(t('scene_created'))
           app().nav('dash')
         })
-        .catch(function () {
-          app().showToast(t('scene_created'))
-          app().nav('dash')
+        .catch(function (e) {
+          // Issue #3943：关联仓库等高级选项保存失败（含新增 403）不得静默吞掉，
+          // 提示错误并留在当前页，避免场景已创建但关联仓库被悄悄丢弃。
+          app().showToast(t('save_failed', { msg: e?.detail?.message || e?.message || '' }))
         })
     })
     .catch((e) => {
@@ -3245,21 +3266,35 @@ function addLinkedRepo() {
 function loadLinkedBranches(i) {
   const lr = linkedRepos.value[i]
   if (!lr || !lr.repoKey) return
-  const parts = stripRepoPrefix(lr.repoKey).split('/')
+  const opt = linkedRepoOptionFor(lr.repoKey)
+  // Issue #3943: 历史裸键统一规范化为带平台前缀的 repo_key，分支接口才能解析平台
+  const repoKey = normalizeLinkedRepoKey(lr.repoKey, linkedRepoOptions.value)
+  const parts = stripRepoPrefixShared(repoKey).split('/')
   if (parts.length < 2) return
+  const qs = repoKey.indexOf(':') > 0 ? '?repo_key=' + encodeURIComponent(repoKey) : ''
+  // 只有「选项已就绪且确认未托管」才降级 main 并提示；选项缺失/未就绪时静默，
+  // 避免 /repos/member 失败时把已托管仓库误降级为未托管。
+  const confirmedUnmanaged = !!opt && !linkedRepoIsHosted(opt)
   API()
     .get(
       '/scenes/branches/' +
         encodeURIComponent(parts[0]) +
         '/' +
         encodeURIComponent(parts[1]) +
-        branchQS(parts[0], parts[1])
+        qs
     )
     .then(function (b) {
       lr.branches = (b && b.branches) || []
     })
     .catch(function () {
-      lr.branches = []
+      if (confirmedUnmanaged && linkedRepoOptionsReady.value) {
+        // 确认未托管：无 bot 凭据/无权限时降级 main，不阻断关联主流程
+        lr.branches = [{ name: 'main' }]
+        if (!lr.branch) lr.branch = 'main'
+        app().showToast(t('linked_repo_branch_fallback'))
+      } else {
+        lr.branches = []
+      }
     })
 }
 
@@ -3829,47 +3864,59 @@ function loadSceneDetail(sceneId) {
     })
 }
 function loadAdvancedOptions(sceneId, owner, name) {
-  // 托管仓库列表
-  API()
-    .get('/repos/managed')
+  // Issue #3943: 选项列表与高级选项串行汇总后再回填——避免高级选项先到、
+  // linkedRepoOptions 尚未就绪时 loadLinkedBranches 把未托管仓库误判为托管。
+  linkedRepoOptionsReady.value = false
+  const reposReq = API()
+    .get('/repos/member')
     .then(function (d) {
-      linkedRepoOptions.value = (d && d.repos) || []
+      return (d && d.repos) || []
     })
     .catch(function () {
-      linkedRepoOptions.value = []
+      return null
+    })
+  const optionsReq = API()
+    .get('/scenes/' + sceneId + '/advanced-options?repo=' + encodeURIComponent(owner + '/' + name))
+    .catch(function () {
+      return null
     })
   // 分支
   loadBranches(owner, name)
-  // 高级选项
-  API()
-    .get('/scenes/' + sceneId + '/advanced-options?repo=' + encodeURIComponent(owner + '/' + name))
-    .then(function (d) {
-      detailWorkBranch.value = d.work_branch || 'main'
-      advWorkBranch.value = d.work_branch || 'main'
-      advFields.value = (d.custom_fields || []).map(function (f) {
-        const sec = computeIsSecret(f.name, f.is_secret)
-        return {
-          name: f.name || '',
-          value: f.value || '',
-          show: !sec,
-          scope: f.scope || ['all'],
-          preset: !!f.preset,
-          description: f.description || '',
-          // Issue #885: 服务端对密钥只给占位（value:"" + has_value），标记 keepValue 后
-          // 保存时提交 keep_value 由服务端保留旧值；用户输入即清除
-          hasValue: !!f.has_value,
-          keepValue: !!(sec && f.has_value && !f.value),
-        }
-      })
-      linkedRepos.value = (d.linked_repos || []).map(function (lr) {
-        return { repoKey: lr.repo_key || '', branch: lr.branch || '', branches: [] }
-      })
-      // 预填关联仓库分支
-      linkedRepos.value.forEach(function (lr, i) {
-        if (lr.repoKey) loadLinkedBranches(i)
-      })
+  Promise.all([reposReq, optionsReq]).then(function (res) {
+    linkedRepoOptions.value = res[0] || []
+    linkedRepoOptionsReady.value = res[0] != null
+    const d = res[1]
+    if (!d) return
+    detailWorkBranch.value = d.work_branch || 'main'
+    advWorkBranch.value = d.work_branch || 'main'
+    advFields.value = (d.custom_fields || []).map(function (f) {
+      const sec = computeIsSecret(f.name, f.is_secret)
+      return {
+        name: f.name || '',
+        value: f.value || '',
+        show: !sec,
+        scope: f.scope || ['all'],
+        preset: !!f.preset,
+        description: f.description || '',
+        // Issue #885: 服务端对密钥只给占位（value:"" + has_value），标记 keepValue 后
+        // 保存时提交 keep_value 由服务端保留旧值；用户输入即清除
+        hasValue: !!f.has_value,
+        keepValue: !!(sec && f.has_value && !f.value),
+      }
     })
-    .catch(function () {})
+    linkedRepos.value = (d.linked_repos || []).map(function (lr) {
+      // 历史裸键规范化为带前缀键，保证 select 回显与分支平台解析一致
+      return {
+        repoKey: normalizeLinkedRepoKey(lr.repo_key, linkedRepoOptions.value),
+        branch: lr.branch || '',
+        branches: [],
+      }
+    })
+    // 预填关联仓库分支
+    linkedRepos.value.forEach(function (lr, i) {
+      if (lr.repoKey) loadLinkedBranches(i)
+    })
+  })
 }
 function saveAdvancedOptions() {
   if (!advWorkBranch.value) {
