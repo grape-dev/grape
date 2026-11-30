@@ -296,7 +296,30 @@ def test_strict_dispatch_fails_explicit_missing_scene(monkeypatch):
 
     assert res["status"] == "failed"
     assert res["error_code"] == A2A_TARGET_SCENE_NOT_IN_REPO
-    assert res["skipped"] == "target_scene_not_in_repo"
+    # A hard failure, not a soft skip: no `skipped` key that would imply
+    # ok/reason/detail semantics.
+    assert "skipped" not in res
+
+
+def test_deterministic_rejection_is_not_retried(monkeypatch):
+    """A scene-gate rejection is terminal: the retry loop must not re-dispatch."""
+    from src.domains.runtime.routes import webhook as _wh
+
+    calls = []
+
+    def _fake_dispatch(*a, **kw):
+        calls.append(1)
+        return {"status": "failed", "seq": 1, "agent": "coding",
+                "error": "scene not applied in repo",
+                "error_code": A2A_TARGET_SCENE_NOT_IN_REPO}
+
+    monkeypatch.setattr(_wh, "run_a2a_dispatch", _fake_dispatch)
+    res = _wh._dispatch_handoff_a2a(REPO, 1, "coding", {"payload": {}},
+                                    ISSUE, "example-org/gate-repo")
+
+    assert len(calls) == 1, f"expected a single dispatch attempt, got {len(calls)}"
+    assert res["status"] == "failed"
+    assert res["dispatch"]["error_code"] == A2A_TARGET_SCENE_NOT_IN_REPO
 
 
 def test_strict_dispatch_ignores_issues_without_explicit_scene(monkeypatch):

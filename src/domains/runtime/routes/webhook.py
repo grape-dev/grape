@@ -2100,6 +2100,15 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                      f"reason={result.get('skipped') or 'skipped'}")
             return {"status": "rejected", "attempts": attempt, "dispatch": result,
                     "reason": result.get("reason") or result.get("skipped") or ""}
+        if (isinstance(result, dict) and result.get("status") == "failed"
+                and result.get("error_code") == A2A_TARGET_SCENE_NOT_IN_REPO):
+            # A2A scene gate: deterministic config rejection, retrying cannot
+            # change the outcome (the event is already terminal) - return here
+            # instead of spending the remaining attempts and re-alerting.
+            log.warning(f"A2A #2327: handoff dispatch rejected without retry seq={seq} "
+                        f"reason={result.get('error') or ''}"[:300])
+            return {"status": "failed", "attempts": attempt, "dispatch": result,
+                    "reason": result.get("error") or ""}
         if isinstance(result, dict) and result.get("status") != "failed" and result.get("seq"):
             if attempt > 1:
                 log.info(f"A2A #2327: handoff dispatch succeeded on attempt {attempt} seq={seq}")

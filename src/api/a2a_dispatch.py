@@ -694,10 +694,12 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             except Exception as _fe:
                 log.warning(f"A2A scene-gate: mark failed event seq={seq} failed: {_fe}")
             from src.kernel.repo_key import A2A_TARGET_SCENE_NOT_IN_REPO
+            # No `skipped` key here: the response contract states that every
+            # skipped response carries ok/reason/detail, and this is a hard
+            # failure (status=failed + error_code), not a soft skip.
             return {"status": "failed", "seq": seq, "agent": agent_name,
                     "error": _strict_reason,
-                    "error_code": A2A_TARGET_SCENE_NOT_IN_REPO,
-                    "skipped": "target_scene_not_in_repo"}
+                    "error_code": A2A_TARGET_SCENE_NOT_IN_REPO}
     if _directive and _directive.get("hit"):
         engine_id = _directive["runtime_id"]
         log.info(f"A2A (directed): engine_config.runtime_id={engine_id} "

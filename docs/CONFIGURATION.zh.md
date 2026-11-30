@@ -73,3 +73,6 @@ cp configs/global-bot-token.example.json configs/global-bot-token.json
 # 再填入 GitCode / 飞书机器人凭据
 ```
 
+## 运行时开关（环境变量）
+
+- `GRAPE_DISPATCH_SCENE_STRICT`（默认 `0`，即关闭）：设为 `1` 后，当 issue 解析出的场景未在所属仓库应用时，派发直接失败并给出可读原因，不再广播。仅覆盖 legacy 派发路径，plugin/事件驱动派发不受影响。建议在存量脏场景绑定清理完成后再打开。

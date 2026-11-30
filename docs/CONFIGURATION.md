@@ -73,3 +73,6 @@ cp configs/global-bot-token.example.json configs/global-bot-token.json
 # then fill in the GitCode / Feishu bot credentials
 ```
 
+## Runtime switches (environment variables)
+
+- `GRAPE_DISPATCH_SCENE_STRICT` (default `0`, i.e. off): when set to `1`, dispatch fails with a readable reason instead of broadcasting a task whose resolved scene is not applied in that repository. It only covers the legacy dispatch path; plugin/event-driven dispatch is unaffected. Turn it on after existing dirty scene bindings are cleaned up.
