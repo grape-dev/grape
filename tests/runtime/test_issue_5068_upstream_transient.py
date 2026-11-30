@@ -114,16 +114,16 @@ def test_permanent_errors_not_transient(txt, cls):
     assert not r["transient"] and r["error_class"] == cls
 
 
-@pytest.mark.parametrize("txt", [
-    "upload failed: quota exceeded",
-    "upstream error: invalid payload",
-    "download failed: object not found",
-    "request failed: validation error",
+@pytest.mark.parametrize("txt,cls", [
+    ("upload failed: quota exceeded", tr.QUOTA_EXHAUSTED),
+    ("upstream error: invalid payload", tr.TASK_FAILURE),
+    ("download failed: object not found", tr.TASK_FAILURE),
+    ("request failed: validation error", tr.TASK_FAILURE),
 ])
-def test_permanent_errors_with_transport_nouns_not_transient(txt):
+def test_permanent_errors_with_transport_nouns_not_transient(txt, cls):
     """传输名词 + 永久原因（配额/非法载荷/不存在/校验失败）不得判为可重试。"""
     r = tr.classify_stream_failure(-1, txt, has_output=True)
-    assert not r["transient"] and r["error_class"] == tr.TASK_FAILURE
+    assert not r["transient"] and r["error_class"] == cls
 
 
 @pytest.mark.parametrize("txt", [
