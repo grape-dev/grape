@@ -150,7 +150,7 @@
 
           <div class="admv-gcred-list">
             <p class="admv-gcred-lt">{{ t('gcred.list_title') }}</p>
-            <table v-if="gcredRows.length" class="tb">
+            <table v-if="gcredRows.length" class="tbl admv-gcred-tbl">
               <thead>
                 <tr>
                   <th>{{ t('gcred.col_name') }}</th>
@@ -2058,7 +2058,8 @@ if (getToken()) {
 .admv-gcred-once { font-size: 12px; color: var(--r, #dc2828); margin: 10px 0 0; }
 .admv-gcred-list { margin-top: 24px; }
 .admv-gcred-lt { font-size: 13px; font-weight: 600; margin: 0 0 10px; }
-.admv-gcred-list .tb { width: 100%; font-size: 13px; }
+.admv-gcred-tbl { width: 100%; font-size: 13px; }
+.admv-gcred-tbl td { vertical-align: middle; }
 .admv-gcred-revoke { color: var(--r, #dc2828); border-color: var(--r, #dc2828); }
 .admv-gcred-empty { font-size: 13px; color: var(--t2, #86868b); margin: 0; }
 </style>

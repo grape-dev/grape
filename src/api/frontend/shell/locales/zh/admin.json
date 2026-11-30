@@ -653,8 +653,8 @@
     "col_engines": "在线引擎",
     "col_created": "发放时间",
     "revoke": "吊销",
-    "revoke_confirm": "确定吊销全局凭据「{name}」？吊销后该凭据立即失效（删除式，凭据名释放，关联引擎一并清理），不可恢复。",
-    "revoke_ok": "已吊销：{name}",
+    "revoke_confirm": "确定吊销全局凭据「{{name}}」？吊销后该凭据立即失效（删除式，凭据名释放，关联引擎一并清理），不可恢复。",
+    "revoke_ok": "已吊销：{{name}}",
     "list_empty": "暂无全局凭据"
   }
 }
