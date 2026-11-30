@@ -550,7 +550,6 @@ const DEFAULTS = {
   fail_retryable_hint: '该失败为上游瞬时抖动（可重试），建议重新派发后再次执行，无需修改代码或凭据。',
   fail_manual_hint: '该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效。',
   btn_fail_retry: '重试',
-  btn_fail_redispatch: '重新派发',
   btn_contact_human: '联系人工',
   log_copy: '复制',
   log_copy_title: '复制日志',
@@ -895,7 +894,7 @@ const failReasonText = computed(() => {
       '</div>'
   }
   const retryLabel =
-    fi && fi.retryable === true ? t('btn_fail_redispatch') : t('btn_fail_retry')
+    fi && fi.retryable === true ? t('btn_redispatch') : t('btn_fail_retry')
   html +=
     '<div style="margin-top:8px"><b>' +
     esc(t('fail_actions')) +

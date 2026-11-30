@@ -31,7 +31,7 @@ function check(name, fn) {
 check('可重试类展示重新派发引导', function () {
   assert.ok(/fi\.retryable === true/.test(VIEW), '应按 retryable=true 分支');
   assert.ok(/fail_retryable_hint/.test(VIEW), '应使用可重试提示');
-  assert.ok(/btn_fail_redispatch/.test(VIEW), '可重试类按钮应为重新派发');
+  assert.ok(/t\('btn_redispatch'\)/.test(VIEW), '可重试类按钮复用既有 btn_redispatch');
   assert.ok(/data-ev-act="failretry"/.test(VIEW), '重新派发仍复用 failretry 动作');
 });
 
@@ -41,12 +41,13 @@ check('永久错误展示人工介入提示', function () {
 });
 
 check('旧事件缺字段降级原文案', function () {
-  assert.ok(/fail_legacy_hint/.test(VIEW), '应保留历史事件降级提示');
-  assert.ok(/continue|else \{/.test(VIEW), '旧事件走 else 分支');
+  const m = VIEW.match(/}\s*else\s*\{([\s\S]{0,400}?fail_legacy_hint)/);
+  assert.ok(m, '旧事件必须走 else 分支并落到 fail_legacy_hint');
+  assert.ok(!/retryable/.test(m[1]), '旧事件 else 分支不得追加 retryable 提示');
 });
 
 check('zh/en 新增文案齐备', function () {
-  const keys = ['fail_retryable_hint', 'fail_manual_hint', 'btn_fail_redispatch'];
+  const keys = ['fail_retryable_hint', 'fail_manual_hint'];
   keys.forEach(function (k) {
     assert.ok(ZH[k], 'zh 缺 ' + k);
     assert.ok(EN[k], 'en 缺 ' + k);

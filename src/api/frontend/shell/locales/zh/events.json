@@ -152,6 +152,5 @@
   "back_to_requirement": "返回需求详情",
   "trace_no_engine": "无独立引擎（系统留痕）",
   "fail_retryable_hint": "该失败为上游瞬时抖动（可重试），建议重新派发后再次执行，无需修改代码或凭据。",
-  "fail_manual_hint": "该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效。",
-  "btn_fail_redispatch": "重新派发"
+  "fail_manual_hint": "该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效。"
 }
