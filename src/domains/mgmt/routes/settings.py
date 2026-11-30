@@ -1539,6 +1539,15 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
             " ".join(rt.get("agent_tags") or []),
             " ".join(rt.get("local_skills") or []),
         ]).lower()]
+
+    # Issue #4952：facets = q/scope/range 之后、type/scene/tag 过滤与分页切片之前的
+    # 全量可见集去重结果（类型/场景/标签）。与 health_stats 同响应 piggyback，
+    # 前端据此渲染筛选档位；不受已选 type/scene/tag 影响，避免选中后档位自消失。
+    facets = {
+        "types": sorted({_engine_type_of(rt) for rt in visible_runtimes if _engine_type_of(rt)}),
+        "scenes": sorted({s for rt in visible_runtimes for s in (rt.get("scene_tags") or []) if s}),
+        "tags": sorted({t for rt in visible_runtimes for t in (rt.get("agent_tags") or []) if t}),
+    }
     if type:
         # 类型过滤用 _engine_type_of 规范化后精确匹配（原 `_tlow in name` 子串
         # 匹配会让 "aishell" 筛选带出 aishell-dsh——与派发侧 includes 误命中
@@ -1576,12 +1585,12 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 "total": total_runtimes, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
-                "health_stats": health_stats}
+                "facets": facets, "health_stats": health_stats}
     _attach_engine_models(visible_runtimes)  # Issue #865：附加配置模型/最近使用模型
     return {"runtimes": visible_runtimes, "devices": devices, "total": total_runtimes,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
-            "health_stats": health_stats}
+            "facets": facets, "health_stats": health_stats}
 
 def _engine_type_of(rt: dict) -> str:
     """从引擎名派生类型标签（[B6 尾] 判定单源迁移至 instances.page_type_of_instance，
@@ -1811,7 +1820,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
              "health": derive_runtime_health(x[5], x[6], now),
              "local_skills": _json.loads(x[7] or "[]") if x[7] else [],
              "skill_scan_result": _json.loads(x[8] or "[]") if x[8] else [],
-             "worker_version": x[9] or "" if len(x) > 9 else ""}
+             "worker_version": x[9] or "" if len(x) > 9 else "",
+             "scene_tags": _json.loads(x[10]) if len(x) > 10 and x[10] else ["default"],
+             "alias": x[11] or "" if len(x) > 11 else ""}
             for x in _lr_rows
         ]
         from src.kernel.domain_read import runtime_lib as _runtime_lib_tags
@@ -2038,13 +2049,6 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
                                    (d.get("credential_id") or 0) == 0, range, uname,
                                    local_owner=d.get("local_owner_id") or "")]
 
-    # type 筛选：设备任一引擎名 includes(type)（小写，与前端 _availTypes 逻辑一致）
-    if type:
-        _tlow = type.lower()
-        devices = [d for d in devices if any(
-            _tlow in (r.get("name") or "").lower() for r in d.get("runtimes", [])
-        )]
-
     # q 搜索：匹配 name/device_name/owner/worker_ip/runtimes[].name（与前端原 haystack 一致）
     if q:
         _qlow = q.lower()
@@ -2058,6 +2062,24 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
     if scope:
         devices = [d for d in devices if (
             ("local" if d.get("credential_id") == 0 else (d.get("scope") or "global")) == scope
+        )]
+
+    # Issue #4952：facets = q/scope/range 之后、type 过滤与分页切片之前的全量可见集
+    # 去重结果（类型/场景/标签）。与 health_stats 同响应 piggyback。设备侧场景/标签
+    # 取自承载引擎（本机引擎带 scene_tags；worker 引擎带 agent_tags）。
+    facets = {
+        "types": sorted({t for d in devices for t in _device_engine_types(d) if t}),
+        "scenes": sorted({s for d in devices for r in d.get("runtimes", [])
+                          for s in (r.get("scene_tags") or []) if s}),
+        "tags": sorted({t for d in devices for r in d.get("runtimes", [])
+                        for t in (r.get("agent_tags") or []) if t}),
+    }
+
+    # type 筛选：设备任一引擎名 includes(type)（小写，与前端 _availTypes 逻辑一致）
+    if type:
+        _tlow = type.lower()
+        devices = [d for d in devices if any(
+            _tlow in (r.get("name") or "").lower() for r in d.get("runtimes", [])
         )]
 
     # [沙箱迁移 i7] 平台筛选：sandbox_type=平台名只留该平台沙箱 worker；'non_sandbox' 归类所有非沙箱设备
@@ -2081,11 +2103,11 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         paged_devices = devices[_offset:_offset + page_size]
         return {"devices": paged_devices, "total": total, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
-                "health_stats": health_stats,
+                "facets": facets, "health_stats": health_stats,
                 "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
     return {"devices": devices, "total": total,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
-            "health_stats": health_stats,
+            "facets": facets, "health_stats": health_stats,
             "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
 
 def _device_engine_types(d: dict) -> list:

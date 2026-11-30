@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Literal
 
 from src.api.deps import get_current_user_or_api_key
-from src.api.auth_caps import (ISSUE_COMMENT, PR_COMMENT, PR_CREATE, auth_type_of,
+from src.api.auth_caps import (ISSUE_COMMENT, PR_COMMENT, PR_CREATE, REPO_READ, auth_type_of,
                                 SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
                                 has_scope, is_worker_session)
 from src.api.session_repo_scope import (
@@ -109,8 +109,14 @@ def _deny_takeover_mutations(request: Request,
     """
     if has_capability(user, USER_SCOPE):
         return
-    # 读请求不走写审计：router 级依赖挂在所有路由上，GET/HEAD 不该刷 git_repo_write。
+    # 读请求也走动作级 scope：agent 会话必须持有 repo:read。
+    # USER_SCOPE（人）已在上面放行；未知类型没有 scope → fail-closed。
     if str(request.method or "").upper() in ("GET", "HEAD", "OPTIONS"):
+        if not has_scope(user, REPO_READ):
+            _audit_takeover_write(request, user, "denied_read")
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "repo_scope_denied",
+                "message": "会话 token 缺少 repo:read 动作 scope"})
         return
     if _takeover_mutation_allowed(request.method, request.url.path, user):
         # S-4：finish 申请后进入等待用户确认，接管 token 只能读；不得再建 PR/评论。

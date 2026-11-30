@@ -2129,7 +2129,8 @@ _READ_QUERIES: dict[str, str] = {
     "runtime_exists": "SELECT 1 FROM agent_runtimes WHERE id=%s LIMIT 1",
     "runtimes_by_credential": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version FROM agent_runtimes WHERE credential_id=%s"),
+        "skill_scan_result, worker_version, scene_tags, alias "
+        "FROM agent_runtimes WHERE credential_id=%s"),
     "runtime_ids_by_credential": "SELECT id FROM agent_runtimes WHERE credential_id=%s",
     "runtime_ages": "SELECT id, last_seen_at, updated_at FROM agent_runtimes",
     # 能力标签
@@ -3175,7 +3176,8 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version FROM agent_runtimes WHERE credential_id=?"),
+        "skill_scan_result, worker_version, scene_tags, alias "
+        "FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
     # Issue #3396 F3：api 层鉴权（require_runtime_owner_or_admin）读运行域归属的具名查询，
     # 收敛 `agent_runtimes←api` / `runtime_credentials←api` 的裸 SQL 跨域引用。

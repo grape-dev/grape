@@ -501,6 +501,13 @@ jobs:
         run: |
           python -m pytest -q tests/kernel/test_read_cursor_off_lock.py
 
+      - name: Read-only token scope ratchet
+        # 只读端点默认必须 dual：任何 GET 被标 user_only 都要在 FROZEN 里登记理由，
+        # 反向也拦（登记项被改判/删除同样失败）；另含虚拟会话 token 的端到端用例。
+        run: |
+          python -m pytest -q tests/kernel/test_read_scope_allowlist.py \
+                            tests/kernel/test_token_scope_guard.py
+
       - name: Webhook reject observability regression (issue #3906)
         # PR #2168 复审 Required：14 例新增测试此前只在本地跑过，未接入任何 CI 白名单，
         # 合入后 hook id 优先级 / 指纹脱敏（#860/#3897 红线）/ reason 枚举（卡 webhook_verify

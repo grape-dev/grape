@@ -174,10 +174,10 @@
         >
       </div>
 
-      <!-- 汇总统计栏 -->
-      <div v-if="summaryList.length" class="rtv-summary">
+      <!-- 汇总统计栏（Issue #4952：总数/分布取服务端匹配结果集） -->
+      <div v-if="summaryTotal > 0" class="rtv-summary">
         <span style="color: var(--t2); font-weight: 500">{{
-          t('stats.total', { count: summaryList.length })
+          t('stats.total', { count: summaryTotal })
         }}</span>
         <template v-for="c in summaryCounts" :key="c.k">
           <span v-if="c.n" class="rtv-sum-item"
@@ -1385,6 +1385,12 @@ const runtimes = ref([])
 const devices = ref([])
 const rtTotal = ref(0)
 const devTotal = ref(0)
+// Issue #4952：统计口径改用服务端匹配结果集的健康分布（与分页解耦）
+const rtHealthStats = ref(null)
+const devHealthStats = ref(null)
+// Issue #4952：筛选档位改为服务端 facets（q/scope/range 后全量去重，翻页/选中不漂移）
+const rtFacets = ref(null)
+const devFacets = ref(null)
 const page = ref(1)
 const devPage = ref(1)
 const search = ref('')
@@ -1738,6 +1744,12 @@ const isEmpty = computed(
 )
 function loadRuntimesData() {
   let qs = '?page=' + page.value + '&page_size=' + PAGE_SIZE
+  // Issue #4952：搜索条件下发服务端，在分页切片前对全量可见集匹配
+  if (search.value) qs += '&q=' + encodeURIComponent(search.value)
+  // Issue #4952：type/scene/tag 下发服务端，在分页切片前对全量可见集过滤
+  if (filterType.value) qs += '&type=' + encodeURIComponent(filterType.value)
+  if (filterScene.value.length) qs += '&scene=' + encodeURIComponent(filterScene.value.join(','))
+  if (filterTag.value.length) qs += '&tag=' + encodeURIComponent(filterTag.value.join(','))
   if (filterScope.value) qs += '&scope=' + encodeURIComponent(filterScope.value)
   if (rtRange.value && rtRange.value !== 'all') qs += '&range=' + encodeURIComponent(rtRange.value)
   const repo = currentRepo()
@@ -1747,6 +1759,8 @@ function loadRuntimesData() {
     .then(function (d) {
       if (G.window._currentView !== 'runtimes') return
       rtTotal.value = d.total || 0
+      rtHealthStats.value = d.health_stats || null
+      rtFacets.value = d.facets || null
       runtimes.value = (d && d.runtimes) || []
       devices.value = (d && d.devices) || devices.value
       loaded.value = true
@@ -1794,6 +1808,8 @@ function loadRuntimeDevices() {
     .then(function (d) {
       if (G.window._currentView !== 'runtimes') return
       devTotal.value = d.total || 0
+      devHealthStats.value = d.health_stats || null
+      devFacets.value = d.facets || null
       devAvailScopes.value = d.avail_scopes || []
       devAvailTypes.value = d.avail_types || []
       devices.value = d.devices || []
@@ -1933,6 +1949,8 @@ function pageNums(which) {
 // 筛选选项
 const availTypes = computed(() => {
   if (tab.value === 'engines') {
+    // Issue #4952：类型档位优先取服务端 facets（全量去重），无 facets 回退当前页
+    if (rtFacets.value && Array.isArray(rtFacets.value.types)) return rtFacets.value.types
     // [B6 尾/C08-A2] 类型筛选标签=后端 annotate 的 page_type 单源派生，前端零引擎名判定
     const types = []
     runtimes.value.forEach((e) => {
@@ -1941,6 +1959,7 @@ const availTypes = computed(() => {
     })
     return types
   }
+  if (devFacets.value && Array.isArray(devFacets.value.types)) return devFacets.value.types
   return devAvailTypes.value || []
 })
 const engAvailScopes = computed(() =>
@@ -1955,45 +1974,19 @@ const engAvailScopes = computed(() =>
 const availScopes = computed(() =>
   tab.value === 'engines' ? engAvailScopes.value : devAvailScopes.value || []
 )
-const availScenes = computed(() =>
-  [...new Set(runtimes.value.flatMap((rt) => rt.scene_tags || []))].filter(Boolean)
-)
+const availScenes = computed(() => {
+  // Issue #4952：场景档位优先取服务端 facets，无 facets 回退当前页
+  if (rtFacets.value && Array.isArray(rtFacets.value.scenes)) return rtFacets.value.scenes
+  return [...new Set(runtimes.value.flatMap((rt) => rt.scene_tags || []))].filter(Boolean)
+})
 // 「角色标签」筛选下拉 = 固定角色档（与引擎详情弹窗 edTagOptions 同源）；
 // 数据派生的 agent_tags 里混着 engine:/scope:/scene: 冒号行，不能当角色档展示（用户 2026-11-18 裁定）
+// Issue #4952：facets.tags 仅供服务端筛选口径核对，不覆盖该固定角色档组。
 const availTags = RT_TAG_OPTIONS
-// Issue #432: 共享过滤（统计与列表同口径）
+// Issue #4952：search/type/scene/tag 均已在服务端对全量可见集过滤（分页切片前），
+// 此函数仅保留页内排序，不再做任何二次过滤，避免前后端口径漂移。
 function filterEngines(list) {
-  const q = (search.value || '').toLowerCase().trim()
-  return list.filter((rt) => {
-    if (q) {
-      const hay = [
-        rt.alias,
-        rt.instance_name,
-        rt.name,
-        rt.worker_name,
-        rt.owner,
-        rt.host_name,
-        (rt.agent_tags || []).join(' '),
-        (rt.local_skills || []).join(' '),
-      ]
-        .join(' ')
-        .toLowerCase()
-      if (!hay.includes(q)) return false
-    }
-    if (filterType.value) {
-      const ename = (rt.display_name || rt.name || rt.instance_name || '').toLowerCase()
-      if (!ename.includes(filterType.value)) return false
-    }
-    if (filterScene.value.length > 0) {
-      const tags = rt.scene_tags || []
-      if (!filterScene.value.some((s) => tags.includes(s))) return false
-    }
-    if (filterTag.value.length > 0) {
-      const tags = rt.agent_tags || []
-      if (!filterTag.value.some((x) => tags.includes(x) || tags.includes('all'))) return false
-    }
-    return true
-  })
+  return list.slice()
 }
 const filteredEngines = computed(() => {
   const list = filterEngines(runtimes.value)
@@ -2011,12 +2004,31 @@ const sortedDevices = computed(() => {
 const summaryList = computed(() =>
   tab.value === 'engines' ? filteredEngines.value : sortedDevices.value
 )
+// Issue #4952：统计栏总数/分布取服务端匹配结果集（total/health_stats），
+// 与分页解耦；接口未返回 health_stats 时回退本地计算当前页，保持兼容。
+const summaryStats = computed(() =>
+  tab.value === 'engines' ? rtHealthStats.value : devHealthStats.value
+)
+// Issue #4952：type/scene/tag 已随 q 一起下发服务端，health_stats/total 即
+// 「筛选后整体结果」口径（与分页解耦）；仅接口未返回 health_stats 时回退当前页统计。
+const summaryTotal = computed(() => {
+  const stats = summaryStats.value
+  if (stats && typeof stats.total === 'number') return stats.total
+  return tab.value === 'engines' ? rtTotal.value : devTotal.value
+})
 const summaryCounts = computed(() => {
+  const stats = summaryStats.value
   const counts = { online: 0, recently_lost: 0, offline: 0, about_to_gc: 0 }
-  summaryList.value.forEach((e) => {
-    const k = e.health || e.status || 'offline'
-    counts[k] = (counts[k] || 0) + 1
-  })
+  if (stats) {
+    Object.keys(counts).forEach((k) => {
+      counts[k] = stats[k] || 0
+    })
+  } else {
+    summaryList.value.forEach((e) => {
+      const k = e.health || e.status || 'offline'
+      counts[k] = (counts[k] || 0) + 1
+    })
+  }
   return Object.keys(counts).map((k) => ({ k, n: counts[k] }))
 })
 function sortByHealth(list) {

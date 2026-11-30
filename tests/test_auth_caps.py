@@ -16,8 +16,8 @@ from fastapi import HTTPException
 
 from src.api.auth_caps import (
     AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, PR_CREATE, REPO_MERGE, REPO_SESSION,
-    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_worker_or_api_key,
-    is_worker_session,
+    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_api_key,
+    is_internal, is_jwt_or_api_key, is_worker_or_api_key, is_worker_session,
 )
 from src.api.deps import require_jwt_only, require_no_session_token
 
@@ -88,8 +88,12 @@ class TestUserScopeGuard:
         with pytest.raises(HTTPException) as ei:
             require_no_session_token(_user(auth_type))
         assert ei.value.status_code == 403
-        # 保持历史错误文案不变（端点级断言见 test_token_scope_guard.py）
-        assert "Session token not allowed" in ei.value.detail.get("message", "")
+        # 文案已改成可执行版（给出 GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN 的出口）；
+        # 这里只锁「说明会话 token 缺 user_scope」这个语义，端点级断言见 test_token_scope_guard.py
+        detail = ei.value.detail
+        assert detail.get("error_code") == "CAPABILITY_REQUIRED"
+        assert detail.get("capability") == USER_SCOPE
+        assert "user_scope" in detail.get("message", "")
 
     @pytest.mark.parametrize("auth_type", ["api_key", "jwt", "internal"])
     def test_passes_user_scope(self, auth_type):
@@ -141,3 +145,17 @@ def test_is_worker_or_api_key_only_those_channels():
     assert is_worker_or_api_key(_user("api_key")) is True
     assert is_worker_or_api_key(_user("takeover")) is False
     assert is_worker_or_api_key(_user("jwt")) is False
+
+
+def test_is_internal_and_is_api_key_helpers():
+    assert is_internal(_user("internal")) is True
+    assert is_internal(_user("jwt")) is False
+    assert is_api_key(_user("api_key")) is True
+    assert is_api_key(_user("session_token")) is False
+
+
+def test_is_jwt_or_api_key_none_defaults_to_jwt():
+    assert is_jwt_or_api_key(_user("jwt")) is True
+    assert is_jwt_or_api_key(_user("api_key")) is True
+    assert is_jwt_or_api_key(_user("internal")) is False
+    assert is_jwt_or_api_key(None) is True  # auth_type_of(None) 缺省 jwt；调用方须先判 user

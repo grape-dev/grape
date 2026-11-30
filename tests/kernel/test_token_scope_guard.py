@@ -111,19 +111,21 @@ class TestNonDClassEndpoints:
 
 
 class TestScenesScope:
-    """场景 scope：#219 调整——list=user_only（session 403）、detail=dual（session 可读）。
+    """场景 scope：2026-11-30 改判——list/with-pipeline=dual（agent 需要列场景）。
 
-    场景清单不再对 session 开放（agent 无需清单，当前场景经 env GRAPE_SCENE_ID 注入）；
-    详情对 session 开放（agent 按 scene_id 取当前场景流水线/节点）。
+    历史（Issue #219）曾按"agent 只需 GRAPE_SCENE_ID，不需要场景清单"把 list 收紧为 user_only，
+    线上 4 天内 100+ 事件撞 403 证明该假设不成立（vod/跨仓/PR 订阅场景都要列）。现在：
+    list/with-pipeline/market 系列=dual（按 tk_ 绑定仓库收窄），detail 仍 dual，写接口仍 user_only。
     """
 
-    def test_scenes_list_session_forbidden(self):
+    @pytest.mark.parametrize("path", ["/api/scenes", "/api/scenes/with-pipeline", "/api/scenes/market"])
+    def test_scenes_read_session_allowed(self, path):
         app.dependency_overrides[get_current_user_or_api_key] = lambda: _user("session_token")
         try:
-            r = TestClient(app).get("/api/scenes", headers={"Authorization": "Bearer tk_x"})
+            r = TestClient(app).get(path, headers={"Authorization": "Bearer tk_x"})
         finally:
             app.dependency_overrides.clear()
-        assert r.status_code == 403
+        assert r.status_code != 403, f"{path} 是 dual（只读），session 不应被守卫拦（实 {r.status_code}）"
 
     def test_scenes_detail_session_allowed(self):
         app.dependency_overrides[get_current_user_or_api_key] = lambda: _user("session_token")
@@ -132,3 +134,12 @@ class TestScenesScope:
         finally:
             app.dependency_overrides.clear()
         assert r.status_code != 403
+
+    def test_scenes_write_session_still_forbidden(self):
+        """写接口保持 user_only：list 放开不等于场景可被 agent 改写。"""
+        app.dependency_overrides[get_current_user_or_api_key] = lambda: _user("session_token")
+        try:
+            r = TestClient(app).post("/api/scenes", json={}, headers={"Authorization": "Bearer tk_x"})
+        finally:
+            app.dependency_overrides.clear()
+        assert r.status_code == 403

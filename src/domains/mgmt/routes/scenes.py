@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from src.kernel.domain_db import cursor as _domain_cursor
 from src.api.deps import get_current_user_or_api_key, require_no_session_token
-from src.api.auth_caps import is_worker_or_api_key, is_worker_session
+from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_key
 from src.api.oauth_token import with_oauth_token
 
 from src.kernel.config import log
@@ -173,14 +173,36 @@ def _resolve_scene_repo_key(repo: str, user: dict) -> str:
     优先级：显式 repo 参数 > 会话级 token（tk_）绑定的 repo_key > 请求中间件 repo_var 上下文。
     替换失效的 app_current_repo() placeholder（固定返回 None）导致的缺省 repo_key="" 问题。
     解析结果仍作为 get_scenes / get_pipeline_config 的 repo 作用域入参，走既有归属校验，权限不放松。
+
+    2026-11-30 read-scope：场景读端点改 dual 后，会话 token（tk_）**不获得跨仓能力**——
+    显式 repo 与 token 绑定仓库不一致直接 403（下载端点 skills_download 同口径）。
     """
-    if repo:
-        # 显式 --repo 优先（向后兼容，行为不变）
-        return _resolve_repo_key(repo)
     _u = user or {}
-    if is_worker_session(_u) and _u.get("repo_key"):
+    # tk_ / tko_ 都是 repo 作用域会话；用能力位判定，不要用 auth_type 字面量。
+    _is_session = is_repo_session(_u)
+    _tok_repo = bound_repo_key(_u)
+    if repo:
+        # 2026-11-30 read-scope N2：会话没有绑定仓库时不能放行显式 repo（fail-closed），
+        # 否则签发侧写出空 repo_key 就等于恢复跨仓读。
+        if _is_session and not _tok_repo:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
+                "message": "会话 token 未绑定仓库，不能指定 repo 读取场景"})
+        # N3：无前缀 repo 按 token 的 provider 归一，避免 to_repo_key 默认 gitcode 前缀误判
+        from src.kernel.repo_key import bare_matches, same_repo_key
+        if bare_matches(_tok_repo, repo):
+            return _tok_repo
+        # 显式 --repo 优先（向后兼容，行为不变）；对会话追加绑定仓库校验
+        _repo_key = _resolve_repo_key(repo)
+        if _tok_repo and _repo_key and not same_repo_key(_repo_key, _tok_repo):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
+                "message": "会话 token 只能读取其绑定仓库的场景（requested=%s, bound=%s）"
+                           % (_repo_key, _tok_repo)})
+        return _repo_key
+    if _tok_repo:
         # 缺省回落 1：会话级 token 绑定的 repo_key（token 绑定仓库，自带前缀）
-        return _u["repo_key"]
+        return _tok_repo
     # 缺省回落 2：请求中间件解析的 repo 上下文（query param / 路径推导）
     try:
         from src.kernel.config import repo_var
@@ -296,7 +318,7 @@ def _session_task_issue_repo(user: dict) -> tuple:
     user.repo_key 可能与 issue 归属不一致）；无会话/无行返回 ("", "")。
     """
     _u = user or {}
-    if not is_worker_session(_u) or not _u.get("session_key"):
+    if not is_repo_session(_u) or not _u.get("session_key"):
         return "", ""
     _session_key = _u["session_key"]
     _repo_key = _u.get("repo_key") or ""
@@ -433,7 +455,7 @@ def _load_scenes() -> dict:
     return data.get("scenes", {})
 
 @router.get("", operation_id="scenes_list", summary="List scenes", description="Lists all available scenes for a repo (repo-scoped, non-official). Supports page/page_size (page omitted -> full list, backward compatible) and optional q (name/display_name/description LIKE search) + sort (id/latest); always returns total.")
-def list_scenes(user: dict = Depends(require_no_session_token), repo: str = "",
+def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "",
                 page: int = Query(default=None, ge=1),
                 page_size: int = Query(default=20, ge=1, le=100),
                 q: str = Query(default="", max_length=100),
@@ -472,7 +494,7 @@ def list_scenes(user: dict = Depends(require_no_session_token), repo: str = "",
 
 
 @router.get("/with-pipeline", operation_id="scenes_with_pipeline", summary="List scenes with pipeline", description="Scenes with their pipeline config (description, work branch, creator). Reuses nodes_json from the single DB query. Supports page/page_size (page omitted -> full list) and optional q/sort like /scenes; always returns total; carries card fields (icon/scope/created_by/pin) so the dashboard can use it as its single scene-list source; enrichment (skill display names) runs only for the returned page.")
-def list_scenes_with_pipeline(user: dict = Depends(require_no_session_token), repo: str = "",
+def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key), repo: str = "",
                               page: Optional[int] = Query(default=None, ge=1),
                               page_size: int = Query(default=20, ge=1, le=100),
                               q: str = Query(default="", max_length=100),
@@ -826,7 +848,7 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
 @router.get("/{scene_id}/engine-status", operation_id="scenes_engine_status",
             summary="Scene engine online status",
             description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500.")
-def get_scene_engine_status(scene_id: str, user: dict = Depends(require_no_session_token), repo: str = ""):
+def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user_or_api_key), repo: str = ""):
     """返回单个场景的引擎在线状态（需求中心弹窗选中场景时按需调用，1 场景 × M 节点）。
 
     节点来源与 with-pipeline 一致：DB 场景（get_scenes）优先，查不到回退
@@ -845,6 +867,9 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(require_no_sessi
     # 不再只认显式 repo 参数——避免无 repo 上下文时退化到全局作用域探测错库。
     try:
         repo_key = _resolve_scene_repo_key(repo, user)
+    except HTTPException:
+        # N4：越权/未绑定仓库是鉴权结论，不能被降级成 2xx {degraded}（会让跨仓拒绝无迹可循）
+        raise
     except Exception as _re:
         log.warning(f"engine-status: resolve repo_key failed scene={scene_id}: {_re}")
         return dict(_degraded)
@@ -1038,14 +1063,14 @@ def _parse_scene_skills(nodes_json: str) -> list[str]:
     return [n.get("skill", "") for n in nodes if n.get("skill")]
 
 @router.get("/market/categories", operation_id="scenes_market_categories", summary="List scene market categories", description="Scene categories ordered by order_num; only is_active=1.")
-def list_scene_categories(user: dict = Depends(require_no_session_token)):
+def list_scene_categories(user: dict = Depends(get_current_user_or_api_key)):
     """场景分类列表：保持旧一级列表（旧分类 tab），并附统一分类树（Issue #2761）。"""
     from src.domains.mgmt.user.db import list_scene_categories as _list_cats
     from src.domains.mgmt.user.db import list_category_tree
     return {"categories": _list_cats(), "tree": list_category_tree("scene")}
 
 @router.get("/market", operation_id="scenes_market_list", summary="List scene market", description="Scene market list with search/category/sort/featured/paging/scope filters. limit>0 skips paging.")
-def list_scenes_market(user: dict = Depends(require_no_session_token),
+def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
                        q: str = "", category_id: int = 0, sort: str = "latest",
                        scope: str = "", repo: str = "",
                        featured_only: int = 0, limit: int = 0,
@@ -1063,15 +1088,9 @@ def list_scenes_market(user: dict = Depends(require_no_session_token),
     from src.kernel.repo_key import to_repo_key
 
     repo_key = ""
-    if repo:
-        repo_key = _resolve_repo_key(repo)
-    elif scope in ("repo",):
-        try:
-            _repo = app_current_repo()
-            if _repo:
-                repo_key = _resolve_repo_key(f"{_repo.get('owner','')}/{_repo.get('name','')}")
-        except Exception:
-            pass
+    if repo or scope in ("repo",):
+        # 与 scenes 其余读端点同口径：tk_ 显式跨仓 403，缺省回落 token 绑定仓库
+        repo_key = _resolve_scene_repo_key(repo or "", user)
 
     scenes, total = list_scene_market(q=q, category_id=category_id, sort=sort,
                                featured_only=featured_only, limit=limit,
@@ -1156,12 +1175,12 @@ def _pick_node_skill_id(node: dict, ref_map: dict) -> int:
 @router.get("/tag-suggest", operation_id="scenes_tag_suggest",
             summary="Suggest scene tags", description="Rule-based tag candidates (max 3) for scene name/description.")
 def suggest_scene_tags(name: str = "", description: str = "",
-                       user: dict = Depends(require_no_session_token)):
+                       user: dict = Depends(get_current_user_or_api_key)):
     return {"tags": _scene_tag_suggestions(name, description)}
 
 
 @router.get("/market/{market_id}", operation_id="scenes_market_detail", summary="Get market scene detail", description="Scene market detail: full intro + skill chain + recommended template + used repo list.")
-def get_scene_market_detail(market_id: int, user: dict = Depends(require_no_session_token)):
+def get_scene_market_detail(market_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """场景详情：完整介绍 + 技能链路详解 + 推荐模板 + 在用仓库列表"""
     from src.domains.mgmt.user.db import (get_scene_market_by_id, is_scene_liked,
                              get_scene_repos, get_scene_category)
@@ -1257,6 +1276,10 @@ def get_scene_market_detail(market_id: int, user: dict = Depends(require_no_sess
     else:
         for r in repos:
             r["accessible"] = False
+    # 2026-11-30 read-scope：该端点改 dual 后，会话 token（tk_）只回自己可见的仓库条目——
+    # 「哪些仓库用了这个模板」是跨租户信息，agent 排障不需要。
+    if is_repo_session(user):
+        repos = [r for r in repos if r.get("accessible")]
 
     # 分类名称
     cat = get_scene_category(scene["category_id"])
@@ -1288,7 +1311,7 @@ def get_scene_market_detail(market_id: int, user: dict = Depends(require_no_sess
     }
 
 @router.get("/market/{market_id}/applied", operation_id="scenes_market_applied", summary="Check market scene applied", description="Checks whether a market scene is already applied to the current repo: {applied, scene_name}.")
-def check_market_scene_applied(market_id: int, user: dict = Depends(require_no_session_token),
+def check_market_scene_applied(market_id: int, user: dict = Depends(get_current_user_or_api_key),
                                 owner: str = "", repo: str = ""):
     """检查市场场景是否已应用到当前仓库。
 
@@ -1300,7 +1323,8 @@ def check_market_scene_applied(market_id: int, user: dict = Depends(require_no_s
     if not owner or not repo:
         return {"applied": False, "scene_name": ""}
 
-    repo_key = _resolve_repo_key(f"{owner}/{repo}")
+    # 2026-11-30 read-scope：与 scenes 其余读端点同口径（tk_ 跨仓 403 / 缺省回落绑定仓库）
+    repo_key = _resolve_scene_repo_key(f"{owner}/{repo}", user)
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -1490,7 +1514,7 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
             "cleared_skills": _stripped_personal}
 
 @router.get("/market/{market_id}/experience-check", operation_id="scenes_market_experience_check", summary="Market scene experience pre-check", description="Pre-check before experiencing: {repo_exists, scene_applied, full_name, scene_name}.")
-def check_market_scene_experience(market_id: int, user: dict = Depends(require_no_session_token)):
+def check_market_scene_experience(market_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """体验前检查：项目仓库是否已存在 + 是否已应用过此场景。
 
     返回: {"repo_exists": bool, "scene_applied": bool, "full_name": str, "scene_name": str}
@@ -1530,8 +1554,16 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(require_n
     if not user_login:
         return {"repo_exists": False, "scene_applied": False, "full_name": "", "scene_name": ""}
 
-    full_name = f"{user_login}/{repo_name}"
-    repo_key = _resolve_repo_key(full_name)
+    # 2026-11-30 read-scope：会话（tk_/tko_）体检的是**自己绑定的仓库**，不是模板默认仓；
+    # 用模板仓名去解析会让 agent 恒被判越权（N5）。非会话维持原有推导语义。
+    from src.kernel.repo_key import from_repo_key
+    _bound = bound_repo_key(user)
+    if _bound:
+        repo_key = _bound
+        full_name = from_repo_key(_bound)
+    else:
+        full_name = f"{user_login}/{repo_name}"
+        repo_key = _resolve_scene_repo_key(full_name, user)
     user_id = user.get("id", 0)
 
     repo_exists = False
@@ -2514,15 +2546,20 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
     Issue #1721：允许会话级 token（tk_）只读体检——限定其绑定 repo_key，
     显式指向其它仓库一律 403；API Key / JWT 维持既有语义。
     """
-    if is_worker_session(user):
-        _bound_repo_key = (user or {}).get("repo_key") or ""
+    if is_repo_session(user):
+        _bound_repo_key = bound_repo_key(user)
         if not _bound_repo_key:
             raise HTTPException(status_code=403, detail={"code": 403,
                                                          "message": "会话 token 仅可体检绑定仓库的技能 scope"})
         if repo:
-            _explicit_repo_key = _resolve_repo_key(repo)
-            if _explicit_repo_key != _bound_repo_key:
+            from src.kernel.repo_key import bare_matches, same_repo_key
+            if bare_matches(_bound_repo_key, repo):
+                _explicit_repo_key = _bound_repo_key
+            else:
+                _explicit_repo_key = _resolve_repo_key(repo)
+            if not same_repo_key(_explicit_repo_key, _bound_repo_key):
                 raise HTTPException(status_code=403, detail={"code": 403,
+                                                             "error_code": "REPO_OUT_OF_SESSION_SCOPE",
                                                              "message": "会话 token 仅可体检本仓技能 scope，越权仓库已拒绝"})
             repo_key = _explicit_repo_key
         else:
@@ -2621,7 +2658,7 @@ def get_scene_detail(scene_id: str, repo: str = "",
         scene_id = _issue_ctx["effective_scene_id"]
         repo_key = _issue_ctx.get("repo_key") or repo_key
     cfg = get_pipeline_config(scene_id, repo_key=repo_key) if scene_id else None
-    if not repo and user and is_worker_session(user):
+    if not repo and user and is_repo_session(user):
         # Issue #568: 未显式传 repo 的会话 token，repo 作用域未命中该 scene_id 的 DB 行
         # （cfg None，或来自 market/pipelines 兜底而非该 scene_id 本身）→ 会话绑定
         # （issue 绑定场景）二级解析，与 a2a handoff 的场景可见性口径对齐；
@@ -2678,7 +2715,7 @@ def get_scene_detail(scene_id: str, repo: str = "",
             "onboarding": cfg.get("onboarding", ""),
             "scene_type": cfg.get("scene_type", "standard")}
 @router.get("/skills/{agent_type}", operation_id="scenes_skills_for_agent", summary="List skills for agent type", description="Lists selectable skills for an agent type (search + scope filter + paging). Response contract: each skill item exposes (skill_id, scope, skill_name) which together form the unique selection key for frontend consumers — official/repo/user scoped skills may share the same skill_name, so skill_name alone MUST NOT be used as a selection/cache key.")
-def list_skills_for_agent(agent_type: str, user: dict = Depends(require_no_session_token),
+def list_skills_for_agent(agent_type: str, user: dict = Depends(get_current_user_or_api_key),
                           q: str = "", scope: str = "", repo: str = "",
                           page: int = Query(1, ge=1, description="页码，从 1 开始"),
                           page_size: int = Query(20, ge=1, le=200, description="每页条数，1-200")):
@@ -2692,18 +2729,9 @@ def list_skills_for_agent(agent_type: str, user: dict = Depends(require_no_sessi
     skills = []
 
     # skill 可见范围：official + 个人 user skill + 当前仓库的 repo skill
-    repo_key = ""
-    if repo:
-        from src.kernel.repo_key import to_repo_key
-        repo_key = _resolve_repo_key(repo)
-    else:
-        try:
-            _repo = app_current_repo()
-            if _repo:
-                from src.kernel.repo_key import to_repo_key
-                repo_key = _resolve_repo_key(f"{_repo.get('owner','')}/{_repo.get('name','')}")
-        except Exception:
-            pass
+    # 2026-11-30 read-scope：repo 解析统一走会话感知入口（tk_ 跨仓 403 / 缺省回落绑定仓库），
+    # 不再依赖恒定返回 None 的 app_current_repo()
+    repo_key = _resolve_scene_repo_key(repo or "", user)
     user_id = str(user.get("id", ""))
     total, _skill_rows = _rt_scenes.scene_skill_search(
         user_id, repo_key, q=q or "", scope=scope or "", page=page, page_size=page_size,

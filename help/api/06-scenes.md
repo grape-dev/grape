@@ -1,20 +1,22 @@
 # Scenes 场景接口（/api/scenes）
 
 > 对外公开，认证：`get_current_user_or_api_key`。
-> scope（x-token-scope）：**全部为 `user_only`（管理/市场/应用/体验等）**，唯一例外——
-> `GET /api/scenes/{scene_id}`（场景详情）为 **dual**（会话 token `tk_` 可读，供 agent 按
-> `GRAPE_SCENE_ID` 按需取当前场景流水线/节点）。场景清单 `GET /api/scenes`（list）为 user_only，
-> agent 不需要清单（当前场景经 env `GRAPE_SCENE_ID` 注入）。
+> scope（x-token-scope）：**读端点 = dual，写端点 = user_only**。2026-11-30 改判：
+> dual = `GET /api/scenes`（list）、`/with-pipeline`、`/market`、`/market/categories`、
+> `/market/{id}`、`/market/{id}/applied`、`/market/{id}/experience-check`、`/tag-suggest`、
+> `/{scene_id}/engine-status`、`/skills/{agent_type}`、`/{scene_id}`（detail）；
+> user_only = create/update/delete/apply/copy/pin、advanced-options 写/reveal、branches 写、deploy-url 写。
+> 会话 token 读场景时按**绑定仓库**收窄（`_resolve_scene_repo_key`，Issue #534）。
+> 改判依据见 `docs/weekly-13/read-scope-reclassification.md`。
 > A2A 交办：服务端校验目标 agent 是否在当前 Issue 场景的 `available_nodes`/`valid_targets` 内，不在则返回 `skipped: not_in_scene` 且不派发（`conflict_reason` 细分 `not_in_scene`/`node_disabled`/`skill_unresolvable`）。`nodes`=场景定义全量（含 disabled/unresolvable 节点，仅供展示/诊断），**可投递目标一律取 `valid_targets`**（`available_nodes` 仅展示可用性，Issue #3582）。
 
 ## GET /api/scenes — 场景列表
 
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）。
-> agent 无需清单——当前场景经 env `GRAPE_SCENE_ID` 注入，取详情走 `GET /api/scenes/{scene_id}`。
+> scope（x-token-scope）：**dual**（会话 token `tk_` 可读；2026-11-30 由 user_only 改判）。
+> agent 任务里需要列场景（跨仓 vod、PR 订阅、场景交接目标核对），不能只依赖 env `GRAPE_SCENE_ID`。
 > CLI：`grape scenes list`（operation_id=`scenes_list`，命令名 ≠ 路径，见 README「CLI 命令映射」）。
-> Issue #534 口径结论（与 #529 联动）：**维持 user_only 不放开**——`tk_` 是 agent 任务执行凭据，
-> scenes list 是可指定任意 `--repo` 的跨仓库枚举入口，放开超出会话凭据 scope 模型；
-> 会话内取当前场景请用 `GET /api/scenes/{scene_id}`（dual，缺省按会话仓库解析）。
+> **跨仓不放开**（Issues #534/#529 的约束以更硬的方式继续成立）：`tk_` 不传 `repo` 时按 token 绑定
+> `repo_key` 解析；显式传别的仓 → 403 `REPO_OUT_OF_SESSION_SCOPE`（`_resolve_scene_repo_key` 统一拦截）。
 
 | Query | `repo`（可选；带 repo 时返回仓库级场景；缺省按会话/请求上下文解析，Issue #534）；`page`/`page_size`（可选，Issue #501 分页——不带 `page` 全量返回，带时 SQL LIMIT/OFFSET，total 恒返回）；`q`（可选，Issue #501 检索——name/display_name/description 三字段 LIKE，total 为命中数）；`sort`（可选：`id` 稳定序默认 / `latest` 按创建时间倒序）；`fields=minimal`（可选，Issue #501 C——跳过 nodes_json 反序列化，供只要名字/图标的下拉类调用方） |
 | 出参 | `{"scenes": [...], "total"}`（minimal 时 items 的 nodes 为空数组） |
