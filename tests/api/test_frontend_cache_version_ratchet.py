@@ -24,7 +24,7 @@ FROZEN = {
         'all-views.css': '116',
         'api.js': '46',
         'app.css': '12',
-        'app.js': '341',
+        'app.js': '342',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'autopilot-view.js': '81',

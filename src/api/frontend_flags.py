@@ -8,6 +8,8 @@ env/cookie 造成前后端判断不一致，这里在渲染 shell HTML 时注入
 
 env：
 - ``GRAPE_FEATURE_PLUGINS``：默认 ``1``（开启）。仅 ``0/false/no/off`` 视为关闭。
+- ``GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS`` / ``_INTERVAL_MS`` / ``_MAX_TRIES``：
+  侧边栏仓库下拉首屏兜底填充的节奏（Issue #4962），默认 900 / 1200 / 4。
 """
 from __future__ import annotations
 
@@ -33,7 +35,35 @@ def plugins_enabled() -> bool:
 
 def feature_flags() -> dict:
     """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
-    return {"plugins": plugins_enabled()}
+    return {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config()}
+
+
+# ---- Issue #4962：侧边栏仓库下拉首屏兜底填充节奏 ----
+# 架构守护 B2（魔鬼数字）：这段节奏原先写死在 shell JS 里，来源标注为「未定」。
+# 现在改为**配置项**——服务端在这里下发默认值，部署侧可用 env 覆盖，不用重打前端产物：
+#   GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS / _INTERVAL_MS / _MAX_TRIES
+# 默认值 900ms / 1200ms / 4 次是「首屏一次身份刷新往返 + 数轮重试」的量级起点；
+# 0 托管仓库账号由前端 ``_sidebarEmptyConfirmed`` 首轮即收敛，不会按间隔空打
+# ``/orgs`` + ``/repos/managed``，所以默认值偏保守只会多等几秒，不会持续打接口。
+# 每项做区间钳制，避免 env 写错（负值/超大值）让看门狗空转或永不重试。
+_SIDEBAR_FILL_ENV = (
+    ("first_delay_ms", "GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS", 900, 0, 60000),
+    ("interval_ms", "GRAPE_FE_SIDEBAR_FILL_INTERVAL_MS", 1200, 50, 60000),
+    ("max_tries", "GRAPE_FE_SIDEBAR_FILL_MAX_TRIES", 4, 1, 10),
+)
+
+
+def sidebar_fill_config() -> dict:
+    """侧边栏兜底填充节奏（env 覆盖 + 区间钳制；非法值回落默认）。"""
+    out: dict = {}
+    for key, env_name, default, low, high in _SIDEBAR_FILL_ENV:
+        raw = str(os.environ.get(env_name, "")).strip()
+        try:
+            value = int(raw) if raw else default
+        except ValueError:
+            value = default
+        out[key] = max(low, min(high, value))
+    return out
 
 
 def _flags_script() -> str:

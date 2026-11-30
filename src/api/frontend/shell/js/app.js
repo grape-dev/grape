@@ -514,16 +514,23 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   var _paintSelfHealDone = false;   // 下拉自检自愈只做一次
   var _sidebarEmptyConfirmed = false; // 账号确实 0 托管仓库（看门狗据此停止重试）
 
-  // ── Issue #4962 侧边栏兜底填充节奏（架构守护 B2：数值必须有来源，不得留裸数值）──
-  // 首轮延迟：给首屏 token 刷新 + /repos/managed 一次往返的余量。
-  //   来源 <undecided: 需要首屏 token 就绪时间分布（P50/P95）与 /repos/managed P95 实测>，
-  //   测量落地后按 P95 校准；当前 900ms 是量级估算，不是实测值。
-  var SIDEBAR_FILL_FIRST_DELAY_MS = 900;
-  // 重试间隔与最大重试次数（同上，暂无测量来源）：
-  //   上界 = 4 次 × 1.2s ≈ 4.8s 覆盖首屏；_sidebarEmptyConfirmed 为真时立即停止，
-  //   所以 0 托管仓库的账号不会每 1.2s 反复打 /orgs + /repos/managed。
-  var SIDEBAR_FILL_INTERVAL_MS = 1200;
-  var SIDEBAR_FILL_MAX_TRIES = 4;
+  // ── Issue #4962 侧边栏兜底填充节奏（架构守护 B2：数值必须有来源）──
+  // 唯一来源 = 服务端注入的 window.__FEATURES__.sidebar_fill（src/api/frontend_flags.py），
+  // 部署侧用 env GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS / _INTERVAL_MS / _MAX_TRIES 覆盖，
+  // 前端不再保留可调数值。下面几个兜底值只在「新 JS 配旧 HTML（未注入）」时生效。
+  var _SB_FILL = (function () {
+    var _f = (window.__FEATURES__ && window.__FEATURES__.sidebar_fill) || {};
+    function _pick(v, d, lo, hi) {
+      var n = parseInt(v, 10);
+      if (isNaN(n)) n = d;
+      return Math.max(lo, Math.min(hi, n));
+    }
+    return {
+      firstDelayMs: _pick(_f.first_delay_ms, 900, 0, 60000),
+      intervalMs: _pick(_f.interval_ms, 1200, 50, 60000),
+      maxTries: _pick(_f.max_tries, 4, 1, 10)
+    };
+  })();
 
   // Issue #4962：匹配规则收口到 js/repo-search.js（window.grapeRepoMatchesQuery）——
   // 侧边栏、工作台「关联仓库」与服务端 ?q= 共用同一份实现，避免同一关键词两处结果不同。
@@ -2220,7 +2227,7 @@ function loadEngineMeta() {
             }).catch(function () {});
           }
         } catch (_) {}
-      }, SIDEBAR_FILL_FIRST_DELAY_MS);
+      }, _SB_FILL.firstDelayMs);
     });
   }
 
@@ -4860,7 +4867,7 @@ function openBetaApply() {
 
   // Issue #4962 现场：某些启动路由（如直接打开 /#dash）走不到「仓库清单 → 侧边栏」的
   // 正常路径，下拉会一直是空的。这里做一个兜底看门狗：启动后若下拉仍只有占位项，
-  // 就再跑一次 initSidebarRepos（最多 SIDEBAR_FILL_MAX_TRIES 次、间隔 SIDEBAR_FILL_INTERVAL_MS），
+  // 就再跑一次 initSidebarRepos（次数/间隔由服务端下发的 _SB_FILL 决定），
   // 不改任何组织口径。
   function _watchSidebarFill() {
     var _tries = 0;
@@ -4872,9 +4879,9 @@ function openBetaApply() {
       // 评审：0 托管仓库的账号不必每轮重试一次 /orgs + /repos/managed
       if (_sidebarEmptyConfirmed) return;
       try { initSidebarRepos(); } catch (_) {}
-      if (_tries < SIDEBAR_FILL_MAX_TRIES) setTimeout(_step, SIDEBAR_FILL_INTERVAL_MS);
+      if (_tries < _SB_FILL.maxTries) setTimeout(_step, _SB_FILL.intervalMs);
     }
-    setTimeout(_step, SIDEBAR_FILL_FIRST_DELAY_MS);
+    setTimeout(_step, _SB_FILL.firstDelayMs);
   }
 
   function init() {
