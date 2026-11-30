@@ -1974,6 +1974,53 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
     return "", ""
 
 
+# Issue #5112：review_point.references 中的 PR 引用标记（仅该字段，不扫正文）。
+# 兼容 `PR #39` / `PR#39` 等书写；多个引用依次取首个有效编号。
+_REVIEW_REF_PR_RE = re.compile(r"PR\s*#\s*(\d+)", re.IGNORECASE)
+
+
+def _pr_number_from_review_references(references) -> str:
+    """从 review_point.references 提取首个 `PR #<n>` 编号；无有效编号返回空串。
+
+    只解析传入的 references 字段（不从 Issue 正文/标题猜号）；`PR #0` 等非法
+    编号跳过，继续找下一个有效引用（Issue #5112）。
+    """
+    for _match in _REVIEW_REF_PR_RE.finditer(str(references or "")):
+        _num = _numeric_value(_match.group(1))
+        if _num:
+            return _num
+    return ""
+
+
+def _read_review_point_references(repo_key: str, issue_number) -> str:
+    """读取 Issue 聚合的在位 review_point.references（Issue #5112）。
+
+    与 `issues detail.review_point.references` 同口径（Issue #4063）：仅
+    ``status=pending_review`` 的在位审核点返回 references；非在位返回空串，
+    已流转审核点的历史参考不得被当作当前 PR 上下文注入。
+    """
+    _n = _native_issue_number(issue_number)
+    if not repo_key or not _n:
+        return ""
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT status, review_refs FROM issue "
+                "WHERE repo_key=? AND issue_number=?",
+                (repo_key, _n))
+            row = c.fetchone()
+        if not row:
+            return ""
+        if str(row[0] or "").strip() != "pending_review":
+            return ""
+        return str(row[1] or "").strip()
+    except Exception as e:
+        log.warning(f"Pipeline env: read review_point.references failed "
+                    f"(repo={repo_key}, issue=#{issue_number}): {e}")
+        return ""
+
+
 def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
     """Issue #528：ISSUE_NUMBER/PR_NUMBER 仅注入纯数字值。
 
@@ -2029,10 +2076,28 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
         log.warning(f"Pipeline env: PR #{_pr_num} resolved from event URL does not exist "
                     f"(issue=#{_issue_num or '-'} repo={repo_key}); skip PR_NUMBER injection")
         _pr_num, _pr_source = "", ""
+    # Issue #5112：issue_comment 事件未从 payload 拿到 PR 号时，回退 Issue 聚合的
+    # 在位 review_point.references（`PR #<n>`）。QA 等技能依赖 PR_NUMBER，此前只能
+    # 自行调 issues detail 解析。仅该事件类型、仅该字段，避免影响其它事件语义。
+    if not _pr_num and str(_event_type or "").strip().lower() == "issue_comment":
+        _refs = _read_review_point_references(repo_key, _issue_num)
+        _ref_pr = _pr_number_from_review_references(_refs)
+        if _ref_pr:
+            _pr_num, _pr_source = _ref_pr, "review_references"
+        elif _refs:
+            log.info(f"Pipeline env: issue_comment review_point.references has no usable "
+                     f"PR number (issue=#{_issue_num or '-'}, repo={repo_key}); "
+                     f"PR_NUMBER stays empty")
+        else:
+            log.info(f"Pipeline env: issue_comment has no in-place review_point.references "
+                     f"(issue=#{_issue_num or '-'}, repo={repo_key}); PR_NUMBER stays empty")
     if _pr_num:
         env_extra["PR_NUMBER"] = _pr_num
         if _pr_source == "url":
             log.info(f"Pipeline env: PR #{_pr_num} resolved from event URL (Issue #1579)")
+        elif _pr_source == "review_references":
+            log.info(f"Pipeline env: PR #{_pr_num} resolved from issue_comment "
+                     f"review_point.references (issue=#{_issue_num or '-'}, repo={repo_key})")
         # Issue #4842：把被审 PR 的 head ref / head sha 注入任务 env。QA（及所有复核
         # 被审 PR 的 agent）物化会话 worktree 必须以该 sha 为检出锚点，不能只凭分支名
         # 复用落后本地 ref（旧树跑门禁会把未触碰文件报成 new finding）。
