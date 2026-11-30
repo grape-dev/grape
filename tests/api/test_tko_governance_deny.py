@@ -31,6 +31,15 @@ _TAKEOVER_USER = {
     "agent_type": "coding",
 }
 
+_SESSION_USER = {
+    "id": "u-worker",
+    "username": "worker",
+    "auth_type": "session_token",
+    "session_key": "task:t-demo",
+    "repo_key": "gitcode:example-user/demo",
+    "agent_type": "coding",
+}
+
 
 @pytest.mark.parametrize("method,path", [
     ("PUT", "/api/git-repo/example-user/demo/pulls/1/merge"),
@@ -121,3 +130,40 @@ def test_non_takeover_is_not_blocked_by_governance_guard():
                    "headers": []})
     gra._deny_takeover_mutations(req, {"auth_type": "jwt"})
     app.dependency_overrides.clear()
+
+
+def test_session_token_merge_endpoint_returns_403():
+    """架构反馈：tk_ 与 tko_ 同一套认证，治理规则不能在能力位分叉。"""
+    app.dependency_overrides[gra.get_current_user_or_api_key] = lambda: dict(_SESSION_USER)
+    app.dependency_overrides[gra._provider] = lambda: "gitcode"
+    try:
+        r = _client.put(
+            "/api/git-repo/example-user/demo/pulls/1/merge",
+            json={"merge_method": "merge"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["error_code"] == "takeover_governance_denied"
+
+
+def test_session_token_work_mutations_are_allowed(monkeypatch):
+    calls = []
+    monkeypatch.setattr(gra, "_audit_takeover_write", lambda *a: calls.append(a[2]))
+    gra._deny_takeover_mutations(
+        _req("POST", "/api/git-repo/example-user/demo/pulls"),
+        dict(_SESSION_USER),
+    )
+    assert calls == ["allowed"]
+
+
+def test_session_token_governance_write_is_denied(monkeypatch):
+    calls = []
+    monkeypatch.setattr(gra, "_audit_takeover_write", lambda *a: calls.append(a[2]))
+    with pytest.raises(HTTPException) as ei:
+        gra._deny_takeover_mutations(
+            _req("PUT", "/api/git-repo/example-user/demo/pulls/1/merge"),
+            dict(_SESSION_USER),
+        )
+    assert ei.value.status_code == 403
+    assert calls == ["denied"]

@@ -23,6 +23,7 @@ _client = TestClient(_app)
 
 _USER = {
     "id": "u-demo", "username": "", "auth_type": "takeover",
+    "session_kind": "takeover",
     "session_key": "takeover:t-demo", "repo_key": "gitcode:example-user/demo",
     "agent_type": "coding",
 }

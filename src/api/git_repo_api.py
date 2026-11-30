@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Literal
 
 from src.api.deps import get_current_user_or_api_key
+from src.api.auth_caps import USER_SCOPE, has_capability
 from src.kernel.config import log
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
 from src.domains.insight.observability.logs import redact as _redact_credentials
@@ -79,41 +80,43 @@ def _audit_takeover_write(request: Request, user: dict, result: str) -> None:
 
 def _deny_takeover_mutations(request: Request,
                              user: dict = Depends(get_current_user_or_api_key)) -> None:
-    """tko_ 默认拒绝一切治理/管理写动作，只放行 allowlist。
+    """Agent 会话 token 默认拒绝一切治理/管理写动作，只放行 allowlist。
 
-    架构评审 P0-2：`_repo_token` 只有同仓 + active 两道闸，tko_ 仍可 merge/close/
-    patch/delete/clean。这里在 router 级做「默认拒绝」，新增 mutating 路由自动被拒，
-    不依赖逐端点补丁。tk_/grape_/JWT 不受影响。
+    架构评审：权限规则挂在能力位，不按 token 类型散判。
+    - USER_SCOPE（人）：放行，由各端点自己做用户级凭据校验；
+    - tk_ / tko_ / 未知类型：只允许建 PR + 评论，merge/close/patch/delete/clean 一律拒绝；
+    - 未知类型因没有 USER_SCOPE 自动 fail-closed，不需要新增 if。
     """
-    if str(user.get("auth_type") or "") != "takeover":
+    if has_capability(user, USER_SCOPE):
         return
     # 读请求不走写审计：router 级依赖挂在所有路由上，GET/HEAD 不该刷 git_repo_write。
     if str(request.method or "").upper() in ("GET", "HEAD", "OPTIONS"):
         return
     if _takeover_mutation_allowed(request.method, request.url.path):
-        # S-4：finish 申请后进入等待用户确认，tko_ 只能读；不得再建 PR/评论。
-        try:
-            from src.domains.runtime import public as _rt_public
-            _task_id = str(user.get("session_key") or "").split(":", 1)[-1]
-            if _rt_public.takeover_finish_requested_any(_task_id):
-                _audit_takeover_write(request, user, "denied_finish_pending")
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "error_code": "takeover_finish_pending_read_only",
-                    "message": "接管已申请 finish，等待用户确认；确认前不能再写 PR/评论"})
-        except HTTPException:
-            raise
-        except Exception as e:  # noqa: BLE001 - 判定失败不阻断正常写路径
-            log.warning("takeover finish check failed: %s", e)
+        # S-4：finish 申请后进入等待用户确认，接管 token 只能读；不得再建 PR/评论。
+        if str(user.get("session_key") or "").startswith("takeover:"):
+            try:
+                from src.domains.runtime import public as _rt_public
+                _task_id = str(user.get("session_key") or "").split(":", 1)[-1]
+                if _rt_public.takeover_finish_requested_any(_task_id):
+                    _audit_takeover_write(request, user, "denied_finish_pending")
+                    raise HTTPException(status_code=403, detail={
+                        "code": 403, "error_code": "takeover_finish_pending_read_only",
+                        "message": "接管已申请 finish，等待用户确认；确认前不能再写 PR/评论"})
+            except HTTPException:
+                raise
+            except Exception as e:  # noqa: BLE001 - 判定失败不阻断正常写路径
+                log.warning("takeover finish check failed: %s", e)
         _audit_takeover_write(request, user, "allowed")
         return
     _audit_takeover_write(request, user, "denied")
     log.warning(
-        "takeover_governance_denied method=%s path=%s session_key=%s",
+        "agent_governance_denied method=%s path=%s session_key=%s",
         request.method, request.url.path, user.get("session_key") or "")
     raise HTTPException(status_code=403, detail={
         "code": 403,
         "error_code": "takeover_governance_denied",
-        "message": ("接管 token 只能建 PR/评论；"
+        "message": ("会话 token 只能建 PR/评论；"
                     "merge、close、patch state、删评论、清 artifacts 需用户级凭据"),
     })
 
