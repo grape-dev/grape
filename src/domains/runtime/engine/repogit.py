@@ -2400,6 +2400,87 @@ def git_common_dir(gitdir: str) -> str:
     return gitdir
 
 
+def _git_path(wt_dir: str, name: str, token: str = "") -> str:
+    """`git rev-parse --git-path <name>`：取该工作区实际使用的元数据路径。"""
+    if not wt_dir:
+        return ""
+    r = _run_git(["-C", wt_dir, "rev-parse", "--git-path", name],
+                 token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        return ""
+    path = (r.stdout or "").strip()
+    if not path:
+        return ""
+    if not os.path.isabs(path):
+        path = os.path.normpath(os.path.join(wt_dir, path))
+    return os.path.abspath(path)
+
+
+def resolve_git_context(wt_dir: str, token: str = "") -> dict:
+    """Issue #5027：工作区 Git 上下文的**单一出口**（push/list/show/pop 同源）。
+
+    同一份解析结果同时派生 gitdir、共享 common dir、worktree 与 `refs/stash`
+    实际落点，避免不同 git 子命令各自探测目录而落到不同的元数据路径。
+
+    Returns:
+        ``{work_tree, gitdir, common_dir, mode(session|linked|native|missing),
+        stash_ref, stash_log, stash_shared, stash_writable, stash_reason,
+        other_worktrees}``。``stash_shared`` = `refs/stash` 位于本工作区之外的
+        共享 common dir（多 worktree 会互相看见、可被并发 pop 覆盖）。
+    """
+    out = {"work_tree": os.path.abspath(wt_dir) if wt_dir else "",
+           "gitdir": "", "common_dir": "", "mode": "missing",
+           "stash_ref": "", "stash_log": "", "stash_shared": False,
+           "stash_writable": False, "stash_reason": "",
+           "other_worktrees": []}
+    gitdir = resolve_gitdir(wt_dir)
+    if not gitdir:
+        return out
+    out["gitdir"] = gitdir
+    common = git_common_dir(gitdir)
+    out["common_dir"] = common
+    real_gd = os.path.realpath(gitdir)
+    real_common = os.path.realpath(common)
+    real_wt = os.path.realpath(out["work_tree"])
+    if real_gd == real_wt or real_gd.startswith(real_wt + os.sep):
+        out["mode"] = "session"
+    elif real_common != real_gd:
+        out["mode"] = "linked"
+    else:
+        out["mode"] = "native"
+    stash_ref = _git_path(wt_dir, "refs/stash", token=token)
+    out["stash_ref"] = stash_ref
+    out["stash_log"] = _git_path(wt_dir, "logs/refs/stash", token=token)
+    if stash_ref:
+        real_stash = os.path.realpath(stash_ref)
+        out["stash_shared"] = bool(
+            real_common != real_gd and real_stash.startswith(real_common + os.sep))
+        ok, why = probe_path_writable(os.path.dirname(stash_ref) or gitdir)
+        out["stash_writable"] = ok
+        out["stash_reason"] = "" if ok else f"stash ref dir not writable: {why}"
+    else:
+        out["stash_reason"] = "cannot resolve refs/stash path"
+    try:
+        paths = _registered_worktree_paths(wt_dir, token=token)
+    except Exception:  # noqa: BLE001 - 只用于隔离判定，失败按单工作区处理
+        paths = set()
+    # 排除：共享 common 本体、本工作区、非 bare 仓库的主工作区（common = <root>/.git）。
+    excluded = {real_common, real_wt}
+    if os.path.basename(real_common.rstrip(os.sep)) == ".git":
+        excluded.add(os.path.realpath(os.path.dirname(real_common)))
+    others = [p for p in paths if os.path.realpath(p) not in excluded]
+    out["other_worktrees"] = sorted(others)
+    return out
+
+
+def _stash_context_stale_reason(ctx: dict) -> str:
+    """把 `resolve_git_context` 的 stash 视图翻成可读原因（空 = 可安全 stash）。"""
+    ctx = ctx or {}
+    if not ctx.get("stash_writable"):
+        return ctx.get("stash_reason") or "stash ref is not writable"
+    return ""
+
+
 def probe_path_writable(path: str) -> tuple:
     """实写探测目录可写（root/只读挂载语义与 git 一致，不依赖 os.access）。"""
     if not path or not os.path.isdir(path):
@@ -2553,12 +2634,22 @@ def _session_git_config_args(repo_key: str, session: str, worktree: str) -> list
     ]
 
 
-def _prepare_session_gitdir(repo_key: str, session: str, worktree: str, token: str = "") -> str:
-    """配置会话 gitdir（core.worktree/origin）并写入 exclude；失败返回错误信息。"""
+def _prepare_session_gitdir(repo_key: str, session: str, worktree: str,
+                            token: str = "", hooks_dir: str = "") -> str:
+    """配置会话 gitdir（core.worktree/origin）并写入 exclude；失败返回错误信息。
+
+    ``hooks_dir``（Issue #5027）：迁移到会话 gitdir 时把 hooks 指回共享 common 的
+    hooks，保留 branch guard 等预置钩子，避免「隔离 stash 顺带丢了推送守卫」。
+    """
     for args in _session_git_config_args(repo_key, session, worktree):
         r = _run_git(args, token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if r is None or r.returncode != 0:
             return f"configure session git dir failed: {args[-2:]}"
+    if hooks_dir and os.path.isdir(hooks_dir):
+        r = _run_git(["-C", session, "config", "core.hooksPath", hooks_dir],
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if r is None or r.returncode != 0:
+            return "configure session hooks path failed"
     # 迁移前 worktree 已设置的 git 身份需随会话 gitdir 带走（clone --bare 不复制用户配置）
     for key in ("user.name", "user.email", "user.signingkey"):
         r = _run_git(["-C", worktree, "config", "--get", key],
@@ -2686,9 +2777,21 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
         if r is None or r.returncode != 0:
             return _fail("clone --shared failed: "
                          + (((r.stderr if r is not None else "git exec failed") or "")[:200]))
-        err = _prepare_session_gitdir(repo_key, session, wt_dir, token=token)
+        err = _prepare_session_gitdir(repo_key, session, wt_dir, token=token,
+                                      hooks_dir=os.path.join(common_dir, "hooks"))
         if err:
             return _fail(err)
+        # Issue #5027：stash 元数据（refs/stash + logs/refs/stash）必须落在会话 gitdir
+        # 且可写；不可写时在改写 `.git` 指针**之前** fail-closed，避免「先清空再失败」。
+        for _sub in ("refs", os.path.join("logs", "refs")):
+            _sp = os.path.join(session, _sub)
+            try:
+                os.makedirs(_sp, exist_ok=True)
+            except OSError as e:
+                return _fail(f"session stash metadata not creatable ({_sub}): {e}")
+            _sok, _swhy = probe_path_writable(_sp)
+            if not _sok:
+                return _fail(f"session stash metadata not writable ({_sub}): {_swhy}")
         # 新 session gitdir 的 HEAD 必须精确等于原 worktree HEAD：ref 分支时同步
         # refs/heads/<branch> 并让 HEAD 指向它；detached 时把 HEAD 直接固定到原 commit。
         # 否则 clone --shared 复制来的默认分支会让后续 reset --mixed 落到错误基线。
@@ -2742,11 +2845,48 @@ def _relocate_gitdir_to_session(repo_key: str, wt_dir: str, gitdir: str,
     return {"ok": True, "gitdir": session}
 
 
+def _stash_disabled_hint(reason: str, wt_dir: str = "") -> str:
+    """Issue #5027：stash 不可用时面向会话的降级提示（fail-closed，不清空工作区）。"""
+    return (
+        f"git stash is DISABLED for this worktree (refs/stash not safely writable: "
+        f"{reason or 'unknown'}). Do NOT run `grape git stash push`: git may clear the "
+        "worktree before the record becomes durable, losing local changes. Actionable: "
+        "save changes with `grape git diff > /tmp/wip.patch` (plus `grape git diff --cached "
+        "> /tmp/wip-staged.patch` for staged content), or move the session to a writable "
+        "git dir (Issue #5027).")
+
+
+def _stash_isolation_enabled() -> bool:
+    """Issue #5027：共享 refs/stash 串台时是否迁移到会话 gitdir 隔离（默认开启）。"""
+    return (os.environ.get("GRAPE_STASH_ISOLATION", "1") or "1").strip() != "0"
+
+
+def _stash_status_fields(out: dict, ctx: dict) -> dict:
+    """把 stash 上下文写入 status（仅在需要标注时加字段，保持 native 快照不变）。"""
+    if ctx.get("stash_writable"):
+        out.update(stash_isolated=True, stash_ref=ctx.get("stash_ref") or "",
+                   stash_scope=("worktree" if out.get("mode") == "relocated"
+                                else "shared"))
+    else:
+        out.update(stash_disabled=True,
+                   stash_reason=_stash_context_stale_reason(ctx),
+                   hint=_stash_disabled_hint(_stash_context_stale_reason(ctx),
+                                             out.get("gitdir") or ""))
+    return out
+
+
 def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "") -> dict:
     """Issue #2245（M1/M2）：确保 worktree git 元数据可写；不可写时迁移或降级标注。
 
+    Issue #5027：同时收敛 stash 的 Git 上下文——
+    - 多 worktree 共享 `refs/stash` 时，把本工作区迁移到会话独立 gitdir（对象仍共享），
+      使 push/list/show/pop 同源且不与他工作区串台；
+    - stash 元数据不可写/迁移失败时 fail-closed：保持工作区原样、标注 `stash_disabled`
+      并给出 `git diff` 存补丁的降级路径，绝不「先清空再失败」。
+
     Returns:
         {writable, mode(native|relocated|readonly|missing), gitdir, common_dir, reason, hint}
+        （按需追加 stash_isolated/stash_ref/stash_scope 或 stash_disabled/stash_reason）
     """
     out = {"writable": False, "mode": "readonly", "gitdir": "", "common_dir": "",
            "reason": "", "hint": ""}
@@ -2769,12 +2909,48 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "") ->
         # admin gitdir 可写不代表 common 可写，必须一并探测。
         ok, why = probe_common_write(common)
     if ok:
+        ctx = resolve_git_context(wt_dir, token=token)
+        stale = _stash_context_stale_reason(ctx)
+        shared_stash = bool(ctx.get("stash_shared") and ctx.get("other_worktrees"))
+        if shared_stash and _stash_isolation_enabled():
+            # Issue #5027：refs/stash 落在共享 common，其他 worktree 的并发
+            # push/pop 会覆盖/取走本条记录。迁移到会话独立 gitdir 隔离（对象共享）。
+            moved = _relocate_gitdir_to_session(repo_key, wt_dir, gitdir, common,
+                                                token=token)
+            if moved.get("ok"):
+                ctx2 = resolve_git_context(wt_dir, token=token)
+                out.update(writable=True, mode="relocated",
+                           gitdir=moved.get("gitdir", ""),
+                           reason="isolated shared refs/stash across worktrees")
+                _stash_status_fields(out, ctx2)
+                log.warning(
+                    f"repogit: shared refs/stash detected ({len(ctx.get('other_worktrees') or [])} "
+                    f"other worktree(s)); relocated to session git dir for stash isolation: "
+                    f"{moved.get('gitdir', '')}")
+                return out
+            # 迁移失败：git 本身仍可写，但 stash 无法保证可恢复 → fail-closed 禁用 stash，
+            # 保持工作区原样（不触发任何清理）。
+            out.update(writable=True, mode="native", stash_disabled=True,
+                       stash_reason=moved.get("error") or "stash isolation failed",
+                       hint=_stash_disabled_hint(
+                           moved.get("error") or "stash isolation failed", wt_dir))
+            log.warning(f"repogit: stash isolation failed, keep native git dir and "
+                        f"disable stash {repo_key}: {out['stash_reason']}")
+            return out
+        if stale:
+            out.update(writable=True, mode="native", stash_disabled=True,
+                       stash_reason=stale,
+                       hint=_stash_disabled_hint(stale, wt_dir))
+            log.warning(f"repogit: stash disabled (metadata not writable) {repo_key}: {stale}")
+            return out
         out.update(writable=True, mode="native")
         return out
     moved = _relocate_gitdir_to_session(repo_key, wt_dir, gitdir, common, token=token)
     if moved.get("ok"):
+        ctx2 = resolve_git_context(wt_dir, token=token)
         out.update(writable=True, mode="relocated", gitdir=moved.get("gitdir", ""),
                    reason=why)
+        _stash_status_fields(out, ctx2)
         log.warning(f"repogit: worktree git metadata was read-only ({why}); "
                     f"relocated to session git dir: {moved.get('gitdir', '')}")
         return out
@@ -2843,7 +3019,8 @@ def _create_worktree_with_session_gitdir(repo_key: str, issue_dir: str, base: st
             log.warning(f"repogit: session worktree clone failed: "
                         f"{((r.stderr if r is not None else 'git exec failed') or '')[:200]}")
             return False
-        err = _prepare_session_gitdir(repo_key, session, issue_dir, token=token)
+        err = _prepare_session_gitdir(repo_key, session, issue_dir, token=token,
+                                      hooks_dir=os.path.join(base, "hooks"))
         if err:
             log.warning(f"repogit: session worktree config failed: {err}")
             return False
@@ -3259,6 +3436,48 @@ def _recover_worktree_already_exists(repo_key: str, issue_dir: str, base: str,
         return False
 
 
+_STASH_ENV_KEYS = ("GRAPE_GIT_STASH_REF", "GRAPE_GIT_STASH_SCOPE",
+                   "GRAPE_GIT_STASH_DISABLED", "GRAPE_GIT_STASH_DISABLED_REASON")
+
+
+def _clear_stash_env(env: dict) -> None:
+    for _k in _STASH_ENV_KEYS:
+        env.pop(_k, None)
+
+
+def _stash_prompt_block(status: dict) -> str:
+    """Issue #5027：stash 被 fail-closed 禁用时的可操作提示块。"""
+    if not (status or {}).get("stash_disabled"):
+        return ""
+    reason = status.get("stash_reason") or "refs/stash not safely writable"
+    return (
+        "\n\n[grape runtime] NOTE: git stash is DISABLED for this worktree "
+        f"(reason: {reason}). Do NOT run `grape git stash push`: it can clear the "
+        "worktree before the record is durable and lose local changes. Save work with "
+        "`grape git diff > /tmp/wip.patch` (and `grape git diff --cached > "
+        "/tmp/wip-staged.patch` for staged content), then restore with `git apply`. "
+        "Machine-readable: GRAPE_GIT_STASH_DISABLED=true.\n"
+    )
+
+
+def _inject_stash_env(env: dict, status: dict, wt: str, token: str = "") -> None:
+    """Issue #5027：注入 stash 上下文（ref 落点/作用域/禁用标记），保证可观测。"""
+    _clear_stash_env(env)
+    status = status or {}
+    if status.get("stash_disabled"):
+        env["GRAPE_GIT_STASH_DISABLED"] = "true"
+        env["GRAPE_GIT_STASH_DISABLED_REASON"] = status.get("stash_reason") or ""
+        return
+    if not status.get("writable") or not wt:
+        return
+    ctx = resolve_git_context(wt, token=token)
+    if ctx.get("stash_ref"):
+        env["GRAPE_GIT_STASH_REF"] = ctx["stash_ref"]
+        env["GRAPE_GIT_STASH_SCOPE"] = ("worktree"
+                                        if status.get("mode") == "relocated"
+                                        else "shared")
+
+
 def inject_git_write_context(task: dict, env: dict, prompt: str,
                              token: str = "") -> tuple:
     """Issue #2245（M2）：会话启动自检 git 写权限，注入只读标记与降级提示。
@@ -3286,6 +3505,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
         # 错误码，上游据此把任务判 failed（不再以只读会话跑完却 completed）。
         refused = degrade_refused(rk, issue_num=num, agent_type=ag)
         if refused:
+            _clear_stash_env(env)
             env["GRAPE_GIT_WRITABLE"] = "false"
             env.pop("GRAPE_GIT_READONLY", None)
             env.pop("GRAPE_GIT_READONLY_REASON", None)
@@ -3317,6 +3537,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             return prompt, {}
         binding = repo_binding_status(rk, wt)
         if not binding.get("ok"):
+            _clear_stash_env(env)
             for _k in _REPO_MISMATCH_ENVS:
                 env.pop(_k, None)
             env["GRAPE_GIT_WRITABLE"] = "false"
@@ -3354,6 +3575,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
         status = ensure_worktree_git_writable(rk, wt, token=token)
         env["GRAPE_GIT_WRITABLE"] = "true" if status.get("writable") else "false"
         env["GRAPE_GIT_DIR"] = status.get("gitdir") or ""
+        _inject_stash_env(env, status, wt, token=token)
         if status.get("writable"):
             env.pop("GRAPE_GIT_READONLY", None)
             env.pop("GRAPE_GIT_READONLY_REASON", None)
@@ -3380,7 +3602,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
                             f"with an explicit lease: {_lease.get('hint') or ''}\n")
             except Exception as _lease_e:  # noqa: BLE001 - 对齐失败不阻断会话
                 log.warning(f"repogit: align push lease baseline failed {wt}: {_lease_e}")
-            return prompt, status
+            return prompt + _stash_prompt_block(status), status
         if status.get("mode") == "missing":
             # Issue #3482（C）：`git dir not found` 不再降级只读——工作区没建起来是一条
             # 错误，标只读会让 agent 以「只读会话」收尾、任务 completed 却缺交付物。
@@ -3416,6 +3638,8 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
                     "ensure_worktree_git_writable, or clone into a controlled writable "
                     "directory, rebase onto the real remote baseline, then push to the PR "
                     "head with an explicit lease baseline (Issue #4972).")
+        env["GRAPE_GIT_STASH_DISABLED"] = "true"
+        env["GRAPE_GIT_STASH_DISABLED_REASON"] = status.get("reason") or ""
         block = (
             "\n\n[grape runtime] NOTE: READ-ONLY git session: the gitdir exists but is not "
             "writable (a missing gitdir is reported separately as a workspace error, not as "
@@ -3425,6 +3649,8 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             "directory is available; write-type work must follow the degradation path above. "
             "Machine-readable context: GRAPE_GIT_WRITABLE=false, GRAPE_GIT_READONLY=true.\n"
         )
+        block += _stash_prompt_block(
+            {"stash_disabled": True, "stash_reason": status.get("reason") or ""})
         return prompt + block, status
     except Exception as e:
         log.warning(f"repogit: git write context inject failed: {e}")
