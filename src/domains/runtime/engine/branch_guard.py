@@ -1122,14 +1122,14 @@ def reconcile_remote_tracking_ref(repo_key: str, head_branch: str, wt_dir: str,
             # fetch 不可用（网络/鉴权/只读）时，若对象已在本地则直接 update-ref
             ur = _run_git(["-C", wt_dir, "update-ref",
                            f"refs/remotes/origin/{branch}", remote],
-                          token=token, timeout=15)
+                          token=token, timeout=_WORKFLOW_GIT_TIMEOUT)
             if ur is None or ur.returncode != 0:
                 out["reason"] = "reconcile_failed"
                 out["hint"] = explicit_lease_hint(branch, remote)
                 return out
         vr = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
                        f"refs/remotes/origin/{branch}"],
-                      token=token, timeout=15)
+                      token=token, timeout=_WORKFLOW_GIT_TIMEOUT)
         if (vr is None or vr.returncode != 0
                 or (vr.stdout or "").strip() != remote):
             out["reason"] = "reconcile_verify_failed"

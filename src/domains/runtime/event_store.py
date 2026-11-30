@@ -2199,7 +2199,12 @@ def get_event_count(repo_key: str, status: str = "") -> int:
 #     字符串与数字两种历史写法。
 #   - coding 幂等键 (repo, pr, head_sha, verdict)：命中判据 = 已落库 coding a2a 事件
 #     payload 的 `_qa_verdict_seq`（最新 verdict 的事件 seq 唯一标识本轮结论）。
-_QA_VERDICT_SCAN_LIMIT = 500
+# B2 数值五源（MR !2638 平台第2轮复审）：<undecided: 需要 events 表行数与
+# (repo_key, pr_number) 事件查询 p95 实测定界；500 为有界扫描 policy bound，
+# 防 db_lock 内长扫。env 可覆盖以便测量后调参>。
+import os as _os_mod
+_QA_VERDICT_SCAN_LIMIT = int(
+    (_os_mod.environ.get("GRAPE_QA_VERDICT_SCAN_LIMIT") or "500").strip() or 500)
 _QA_VERDICT_CODING_OK_STATUS = ("pending", "queued", "dispatched", "running",
                                 "completed", "takeover")
 
