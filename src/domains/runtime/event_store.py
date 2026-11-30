@@ -2249,7 +2249,9 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
                 f"{_sel_struct} FROM events WHERE repo_key=? AND agent_type='qa' "
                 "AND event_type='a2a_event' ORDER BY seq DESC LIMIT ?",
                 (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-            rows = c.fetchall() or []
+        # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
+        # fetching buffered rows outside the lock removes the A7 bulk-scan shape).
+        rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"find_latest_qa_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
@@ -2296,7 +2298,9 @@ def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: i
                 "AND agent_type='coding' AND event_type='a2a_event' "
                 "ORDER BY seq DESC LIMIT ?",
                 (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
-            rows = c.fetchall() or []
+        # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
+        # fetching buffered rows outside the lock removes the A7 bulk-scan shape).
+        rows = c.fetchall() or []
     except Exception as e:
         log.warning(f"find_coding_dispatch_for_qa_verdict failed ({repo_key}/#{_pr}): {e}")
         return {}
