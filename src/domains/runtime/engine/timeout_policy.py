@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
+import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
@@ -50,10 +52,12 @@ SKILL_TIERS: Dict[str, str] = {
     "qa": "long",
     "qa-cli": "long",
     "sre": "standard",
-    "issue": "standard",
-    "issue-cli": "standard",
-    "vod": "standard",
-    "vod-cli": "standard",
+    # vod/issue 保留既有 1200s 静默窗口（长工作流 2.5h/30+ 轮，见
+    # agent._AGENT_SILENT_TIMEOUTS），映射到 long 避免档位接入后反而缩短窗口。
+    "issue": "long",
+    "issue-cli": "long",
+    "vod": "long",
+    "vod-cli": "long",
 }
 
 #: 任务级 env 键（显式手动调参，最高优先）。
@@ -107,6 +111,14 @@ def _lookup_section(cfg: Dict[str, Any], section: str, key: str) -> Any:
         if str(k).strip().lower() == kl:
             return v
     return None
+
+
+def _section_timeout(cfg: Dict[str, Any], section: str, key: str) -> Optional[float]:
+    """配置段里的显式超时值（标量或 ``{"timeout": N}`` 形态）。"""
+    raw = _lookup_section(cfg, section, key)
+    if isinstance(raw, dict):
+        raw = raw.get("timeout")
+    return _positive_float(raw)
 
 
 def normalize_tier(name: Any) -> str:
@@ -217,9 +229,24 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         silent = DEFAULT_SILENT_WINDOW_SECONDS * TIER_MULTIPLIERS[tier]
         silent_src = f"tier:{tier}"
 
-    # 任务超时：任务 env > 既有解析结果 > 进程 env > 基准 × 档位
+    # 任务超时（单一来源）：任务 env > per-skill/per-repo 显式配置
+    # > 调用方已解析结果 > 进程 env > 基准 × 档位。
+    # 说明：agent 默认值（如 coding=7200）不再作为独立链路，统一由档位派生，
+    # 避免「档位报 long 但真实超时仍走 7200」的归因分叉。运维如需覆盖，用
+    # per_skill/per_repo 配置或任务 env 显式设置（不乘档位）。
     task_timeout = _positive_float(tenv.get(_ENV_TASK_TIMEOUT))
     tt_src = "task-env"
+    if task_timeout is None:
+        skill = str((task or {}).get("skill") or "").strip()
+        repo = str((task or {}).get("repo_key") or "").strip()
+        for section, key in (("per_skill", skill), ("per_repo", repo)):
+            if not key:
+                continue
+            v = _section_timeout(cfg, section, key)
+            if v is not None:
+                task_timeout = v
+                tt_src = f"{section}:{key}"
+                break
     if task_timeout is None and base_task_timeout is not None:
         task_timeout = _positive_float(base_task_timeout)
         tt_src = "resolved"
@@ -364,6 +391,47 @@ def build_timeout_failure_message(task: Optional[Dict[str, Any]],
 
 _TODO_RE = re.compile(r"(?i)(?:^|\s)(?:- \[[ x]\]|TODO[: ]|FIXME[: ])")
 
+#: git diff --stat 结果缓存（cwd → (monotonic_ts, text)）。
+#: 快照采集位于事件循环线程内，同步 subprocess 每 60s 阻塞最多 5s 不可接受；
+#: 这里改为「缓存 + 后台线程刷新」：调用方永远立即拿到上次结果，刷新不阻塞主链路。
+_DIFF_CACHE: Dict[str, Tuple[float, str]] = {}
+_DIFF_INFLIGHT: set = set()
+_DIFF_LOCK = threading.Lock()
+_DIFF_TTL_SECONDS = 60.0
+
+
+def _refresh_git_diff(cwd: str) -> None:
+    out = ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), "diff", "--stat"],
+            capture_output=True, text=True, timeout=5)
+        out = (proc.stdout or "").strip()[-2000:]
+    except Exception:
+        out = ""
+    with _DIFF_LOCK:
+        _DIFF_CACHE[cwd] = (time.monotonic(), out)
+        _DIFF_INFLIGHT.discard(cwd)
+
+
+def git_diff_stat_cached(cwd: Optional[str], ttl: float = _DIFF_TTL_SECONDS) -> str:
+    """非阻塞获取 ``git diff --stat``：返回缓存（可能为空），后台线程限频刷新。"""
+    if not cwd:
+        return ""
+    key = str(cwd)
+    now = time.monotonic()
+    with _DIFF_LOCK:
+        ent = _DIFF_CACHE.get(key)
+        if ent and now - ent[0] < ttl:
+            return ent[1]
+        if key in _DIFF_INFLIGHT:
+            return ent[1] if ent else ""
+        _DIFF_INFLIGHT.add(key)
+    threading.Thread(target=_refresh_git_diff, args=(key,), daemon=True).start()
+    with _DIFF_LOCK:
+        ent = _DIFF_CACHE.get(key)
+    return ent[1] if ent else ""
+
 
 def build_progress_snapshot(cwd: Optional[str], last_text: str = "",
                             step_count: int = 0, tool_count: int = 0,
@@ -382,13 +450,7 @@ def build_progress_snapshot(cwd: Optional[str], last_text: str = "",
     }
     if cwd:
         try:
-            import subprocess
-            proc = subprocess.run(
-                ["git", "-C", str(cwd), "diff", "--stat"],
-                capture_output=True, text=True, timeout=5)
-            out = (proc.stdout or "").strip()
-            if out:
-                snap["worktree_diff_stat"] = out[-2000:]
+            snap["worktree_diff_stat"] = git_diff_stat_cached(cwd)
         except Exception:
             pass
     text = str(last_text or "")

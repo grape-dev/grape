@@ -352,3 +352,101 @@ class TestProgressSnapshot:
         loaded = ckpt.load()
         assert loaded and loaded.get("progress_snapshot", {}).get(
             "worktree_diff_stat") == " 1 file changed"
+
+# ── 三轮复审：分档超时真实接入运行时 ─────────────────────────
+
+class TestPolicyDrivesRuntimeTimeouts:
+    """Spec 最差项：档位倍率必须真实驱动静默窗口与任务超时，且与归因同源。"""
+
+    @pytest.mark.parametrize("tier,silent,task_timeout", [
+        ("standard", 600.0, 1800.0),
+        ("long", 1200.0, 3600.0),
+        ("xlong", 1800.0, 5400.0),
+        ("max", 2400.0, 7200.0),
+    ])
+    def test_policy_derives_silent_and_task_timeout(self, tier, silent, task_timeout):
+        p = tp.resolve_policy(
+            {"skill": "coding", "env": {"RUNTIME_TIMEOUT_TIER": tier}}, cfg={}, env={})
+        assert p["tier"] == tier
+        assert p["silent_window"] == silent
+        assert p["task_timeout"] == task_timeout
+
+    def test_explicit_task_env_wins_without_multiplier(self):
+        p = tp.resolve_policy({
+            "skill": "coding",
+            "env": {"AGENT_SILENT_WINDOW": "700", "RUNTIME_TASK_TIMEOUT": "5000"},
+        }, cfg={}, env={})
+        assert p["silent_window"] == 700.0
+        assert p["task_timeout"] == 5000.0
+        assert p["silent_window_source"] == "task-env"
+        assert p["task_timeout_source"] == "task-env"
+
+    def test_per_repo_config_overrides_tier(self):
+        p = tp.resolve_policy(
+            {"skill": "coding", "repo_key": "o/r"},
+            cfg={"per_repo": {"o/r": {"timeout": 4321}}}, env={})
+        assert p["task_timeout"] == 4321.0
+        assert p["task_timeout_source"] == "per_repo:o/r"
+
+    def test_attribution_uses_actual_task_timeout(self):
+        """fail 文案的 task_timeout 必须等于实际看门狗值（同源，不分叉）。"""
+        task = {"skill": "coding", "agent_type": "coding"}
+        msg = tp.build_timeout_failure_message(task, 3600, env={})
+        assert "task timed out after 3600s" in msg
+        assert "tier=long" in msg
+
+
+# ── 三轮复审：AC5 续跑消费 progress_snapshot ─────────────────
+
+class TestResumeUsesProgressSnapshot:
+    def test_resume_context_renders_worktree_and_todo(self, tmp_path):
+        ckpt = TaskCheckpoint("t-resume", base_dir=str(tmp_path))
+        ckpt.record_snapshot({
+            "worktree_diff_stat": " src/a.py | 2 +-",
+            "todo": ["- [x] step done", "- [ ] step pending"],
+            "last_step": "edited src/a.py",
+            "step_count": 4, "tool_count": 3,
+        })
+        ckpt.feed("text", "working")
+        assert ckpt.flush() is True
+        ctx = ckpt.resume_context()
+        assert "[progress_snapshot]" in ctx
+        assert "worktree_diff_stat" in ctx and "src/a.py" in ctx
+        assert "step pending" in ctx
+
+    def test_done_snapshot_preferred_over_provider(self, tmp_path):
+        ckpt = TaskCheckpoint("t-pref", base_dir=str(tmp_path))
+        ckpt.set_snapshot_provider(lambda: {"last_step": "provider"})
+        ckpt.record_snapshot({"last_step": "executor-done", "step_count": 7})
+        assert ckpt.flush() is True
+        snap = ckpt.load()["progress_snapshot"]
+        assert snap["last_step"] == "executor-done"
+        assert snap["step_count"] == 7
+
+    def test_public_accessors_reflect_events(self, tmp_path):
+        ckpt = TaskCheckpoint("t-acc", base_dir=str(tmp_path))
+        ckpt.feed("text", "hello")
+        ckpt.feed("tool_use", "bash")
+        assert ckpt.recent_text() == "hello"
+        assert len(ckpt.recent_events()) == 2
+
+
+# ── 三轮复审：git diff 采集不阻塞事件循环 ─────────────────────
+
+class TestSnapshotNonBlocking:
+    def test_git_diff_stat_returns_immediately(self, monkeypatch, tmp_path):
+        import time as _t
+        import threading
+
+        release = threading.Event()
+
+        def _slow_run(*_a, **_kw):
+            release.wait(0.5)
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(tp.subprocess, "run", _slow_run)
+        start = _t.monotonic()
+        out = tp.git_diff_stat_cached(str(tmp_path / "unique-cwd"))
+        elapsed = _t.monotonic() - start
+        assert out == ""
+        assert elapsed < 0.2, "同步 subprocess 不应阻塞调用方（应走后台线程）"

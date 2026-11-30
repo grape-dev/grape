@@ -1332,25 +1332,33 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         # 云沙箱任务此前恒为默认 300s（实测 vod <task_id redacted>：executor 已接线
         # tool_idle_timeout=_silent_timeout_for(proc_env)，但 env 无值 → 301s 被杀）。
         # 口径与 agent.py #378 完全一致：按 agent_type setdefault，手动调参不覆盖。
-        try:
-            from src.domains.runtime.engine.agent import _AGENT_SILENT_TIMEOUTS
-            _cw_silent = _AGENT_SILENT_TIMEOUTS.get((task.get("agent_type") or "").lower())
-            if _cw_silent:
-                env.setdefault("AGENT_SILENT_WINDOW", str(_cw_silent))
-                env.setdefault("HERMES_SILENT_TIMEOUT", str(_cw_silent))
-        except Exception:
-            pass
-
         # Issue #5165：超时/心跳策略单一来源注入（与 agent.py 同口径，scheduler 同源）。
+        # 先解析再注入，档位倍率真实驱动云沙箱静默窗口与任务超时；env_extra 显式值优先。
+        _policy = None
         try:
             from src.domains.runtime.engine import timeout_policy as _tp
             _policy = _tp.resolve_policy(task=task, env=env)
+            _silent = int(round(_policy["silent_window"]))
             env.setdefault("RUNTIME_TIMEOUT_TIER", str(_policy["tier"]))
+            env.setdefault("AGENT_SILENT_WINDOW", str(_silent))
+            env.setdefault("HERMES_SILENT_TIMEOUT", str(_silent))
+            env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_silent))
+            env.setdefault("RUNTIME_TASK_TIMEOUT",
+                           str(int(round(_policy["task_timeout"]))))
             env.setdefault("RUNTIME_HEARTBEAT_INTERVAL",
                            str(int(round(_policy["heartbeat_interval"]))))
             env.setdefault("RUNTIME_STALE_WINDOW", str(int(round(_policy["stale_window"]))))
         except Exception:
             pass
+        if _policy is None:
+            try:
+                from src.domains.runtime.engine.agent import _AGENT_SILENT_TIMEOUTS
+                _cw_silent = _AGENT_SILENT_TIMEOUTS.get((task.get("agent_type") or "").lower())
+                if _cw_silent:
+                    env.setdefault("AGENT_SILENT_WINDOW", str(_cw_silent))
+                    env.setdefault("HERMES_SILENT_TIMEOUT", str(_cw_silent))
+            except Exception:
+                pass
 
         # 通过 _dispatch_execution 执行（统一分叉：云沙箱 → _run_cloud_sandbox）
         # backend 从 ctx.engine_type 取（注册时声明，不靠引擎名前缀匹配）
@@ -1365,8 +1373,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             await _log("fail", f"get_backend failed: backend_name={backend_name} err={e}")
             return {"_error": f"unknown backend: {backend_name}"}
 
-        # M-3 修复：max_exec_seconds 用 task_timeout（默认 3600），不用 _dispatch_execution 的 600
-        _task_timeout = int(os.environ.get("RUNTIME_TASK_TIMEOUT", "3600"))
+        # M-3 修复：max_exec_seconds 用 task_timeout，不用 _dispatch_execution 的 600。
+        # Issue #5165：优先用档位策略解析值（与 watchdog/scheduler 同源），未解析时回退 env。
+        _task_timeout = int(round(_policy["task_timeout"])) if _policy else int(
+            os.environ.get("RUNTIME_TASK_TIMEOUT", "3600"))
 
         # 用量采集器（与 worker/direct 同口径）：backend 已确定才建——记录的 source
         # 就是引擎名（辅助调用带 :suffix），turn 用采集器单调轮次，服务端据此算稳定

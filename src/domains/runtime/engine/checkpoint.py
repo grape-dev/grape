@@ -75,19 +75,40 @@ class TaskCheckpoint:
         # Issue #5165：可续跑工作快照（worktree diff / todo / 最后步骤）提供者。
         # 由调用方注入（知道 cwd 与任务上下文），flush 时尽力采集并入快照。
         self._snapshot_provider = None
+        # Issue #5165 复审：executor 在 done 事件里已产出权威 progress_snapshot
+        # （含真实 step/tool 计数），调用方 record 后优先使用，避免再采样一次；
+        # 读侧（resume_context）与写侧共用同一份快照。
+        self._latest_snapshot: Optional[Dict[str, Any]] = None
 
     def set_snapshot_provider(self, provider) -> None:
         """注入工作快照采集函数（无参 → dict）；best-effort，异常忽略。"""
         self._snapshot_provider = provider if callable(provider) else None
 
+    def record_snapshot(self, snapshot: Any) -> None:
+        """登记 executor/上层产出的权威工作快照（dict 才生效）。"""
+        if isinstance(snapshot, dict) and snapshot:
+            self._latest_snapshot = snapshot
+
+    def recent_events(self) -> List[Dict[str, Any]]:
+        """公共访问器：最近事件副本（供 provider/上层读取，避免耦合 ``_events``）。"""
+        return [e for e in list(self._events) if isinstance(e, dict)]
+
+    def recent_text(self) -> str:
+        """公共访问器：最近 text 事件拼接（供快照 last_step/todo 提取）。"""
+        return "\n".join(str(e.get("text") or "") for e in self.recent_events()
+                         if e.get("type") == "text")
+
     def _collect_snapshot(self) -> Optional[Dict[str, Any]]:
-        if not self._snapshot_provider:
-            return None
-        try:
-            snap = self._snapshot_provider()
-            return snap if isinstance(snap, dict) else None
-        except Exception:
-            return None
+        snap: Dict[str, Any] = dict(self._latest_snapshot or {})
+        if self._snapshot_provider and not snap.get("worktree_diff_stat"):
+            try:
+                extra = self._snapshot_provider()
+                if isinstance(extra, dict):
+                    for k, v in extra.items():
+                        snap.setdefault(k, v)
+            except Exception:
+                pass
+        return snap or None
 
     # ---- 写侧 ----
 
@@ -152,10 +173,21 @@ class TaskCheckpoint:
         for i, e in enumerate(events, 1):
             lines.append(f"{i}. [{e.get('type') or 'event'}] {e.get('text') or ''}")
         tail_txt = "\n".join(lines)
+        # Issue #5165 AC5：续跑上下文必须带上工作快照（worktree diff / todo / 最后步骤），
+        # 否则仅回放事件文本、上一轮已完成的文件改动与待办会丢失。
+        snap_txt = ""
+        try:
+            from src.domains.runtime.engine.timeout_policy import (
+                render_progress_snapshot_text)
+            snap_txt = render_progress_snapshot_text(data.get("progress_snapshot"))
+        except Exception:
+            snap_txt = ""
+        _snap_block = f"\n{snap_txt}\n" if snap_txt else ""
         return (
             "\n\n[grape runtime] NOTE: a previous attempt of this task timed out and was "
             f"auto-retried. Progress snapshot ({data.get('event_count', len(events))} events so far, "
-            f"latest {len(events)} shown, newest last, saved at {data.get('updated_at', '?')}):\n"
+            f"latest {len(events)} shown, newest last, saved at {data.get('updated_at', '?')}):"
+            f"{_snap_block}\n"
             f"{tail_txt}\n"
             "Continue from this progress instead of redoing completed steps where practical."
         )

@@ -1496,19 +1496,27 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         # 可用 AGENT_SILENT_WINDOW 环境变量覆盖（模型流挂死 10 分钟即感知，不再干等 20min）。
         # Issue #378: 优先读任务级 env dict（含 env_extra，由 _execute_task 按 agent_type 注入
         # coding/qa=1200s），os.environ 次之（手动调参/测试），默认 min(600, max_exec_seconds)。
-        _silent_window = float(env.get("AGENT_SILENT_WINDOW",
-            os.environ.get("AGENT_SILENT_WINDOW", str(min(600, max_exec_seconds)))))
-        # Issue #5165：心跳/档位策略单一来源（timeout_policy）派生心跳周期。
-        # 心跳周期下限 10s / 上限 120s 且 ≤ silent_window/10；显式 env 最高优先。
+        # Issue #5165：静默窗口与心跳周期同源于 timeout_policy。任务 env 显式值最高优先
+        # （agent.py 已按档位注入 AGENT_SILENT_WINDOW）；未注入时用策略派生值，
+        # 并对测试缩放的小 max_exec_seconds 取 min 兜底。
         try:
             from src.domains.runtime.engine import timeout_policy as _tp
             _policy = _tp.resolve_policy(env=env)
+            _policy_silent = float(_policy["silent_window"])
+            _explicit_silent = env.get("AGENT_SILENT_WINDOW") or os.environ.get(
+                "AGENT_SILENT_WINDOW")
+            if _explicit_silent:
+                _silent_window = float(_explicit_silent)
+            else:
+                _silent_window = min(_policy_silent, float(max_exec_seconds))
             _heartbeat_interval = _tp.derive_heartbeat_interval(
                 _silent_window, env.get("RUNTIME_HEARTBEAT_INTERVAL")
                 or os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
             _timeout_tier = str(_policy.get("tier") or "standard")
         except Exception:
             _tp = None
+            _silent_window = float(env.get("AGENT_SILENT_WINDOW",
+                os.environ.get("AGENT_SILENT_WINDOW", str(min(600, max_exec_seconds)))))
             _heartbeat_interval = 0.0
             _timeout_tier = "standard"
         # 仅生产量级窗口启用心跳重置判活：亚秒级窗口是测试缩放产物，保持旧口径。

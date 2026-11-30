@@ -13,8 +13,12 @@ Target branch: `weekly-mys`
 - 分档：standard 1× / long 2× / xlong 3× / max 4×；优先级 skill > 场景 > 全局，
   任务级显式 env 最高且不重复乘档位。
 - 派发路径（`agent.py` / `cloud_worker.py`）解析后 `setdefault` 注入
-  `RUNTIME_TIMEOUT_TIER` / `RUNTIME_HEARTBEAT_INTERVAL` / `RUNTIME_STALE_WINDOW`，
-  worker（executor）与 scheduler 同源读取。
+  `RUNTIME_TIMEOUT_TIER` / `AGENT_SILENT_WINDOW` / `RUNTIME_TASK_TIMEOUT` /
+  `RUNTIME_HEARTBEAT_INTERVAL` / `RUNTIME_STALE_WINDOW`，worker（executor）、
+  ACP 全局超时与 scheduler 同源读取；档位倍率真实驱动静默窗口与任务超时。
+- 任务超时统一由 `resolve_policy` 派生（任务 env > per-skill/per-repo 显式配置 >
+  基准 × 档位），`resolve_task_timeout` 不再作为并行链路；`agent-default` 旧值
+  （coding=7200）收敛进档位表（long=3600），必要时用配置或任务 env 显式覆盖。
 
 ## 改动点
 1. `executor.py`
@@ -54,3 +58,20 @@ Target branch: `weekly-mys`
 5. **#4902 语义变化说明**：原 `not _stall.get("stalled")` 短路在兼容窗口内会把「缺心跳
    字段」误当 stalled、与 AC4 冲突；现改为 AND 双轨 + 开关控制的 legacy 分支，
    **属有意收敛**（Spec Out of Scope 不再重复改 #4902 终态语义）。
+
+## QA 三轮复审修复（comment id=205532601）
+1. **分档超时真正接入运行时**：`agent.py` / `cloud_worker.py` 先 `resolve_policy` 再注入
+   `AGENT_SILENT_WINDOW` / `RUNTIME_TASK_TIMEOUT`（及心跳/stale），worker 看门狗、
+   executor 静默窗口、ACP 全局超时统一读该值；`_wrap` 任务超时改用 `resolve_policy`
+   的 `task_timeout`，删除并行 `agent-default` 链路（long=3600，与归因同源）。
+2. **归因与执行同源**：fail 文案 `timeout_attribution` 复用同一 `resolve_policy`，并以
+   实际看门狗 `task_timeout` 作为兜底基准，不再出现「报 long 但执行 7200」。
+3. **AC5 续跑接线**：`checkpoint.resume_context` 渲染 `progress_snapshot`
+   （worktree diff / todo / last_step）；executor `done.progress_snapshot` 由
+   `TaskCheckpoint.record_snapshot` 消费并落盘，重试续跑 prompt 可见上一轮工作。
+4. **快照采集不阻塞事件循环**：`build_progress_snapshot` 的 `git diff --stat` 改为
+   「缓存 + 后台线程限频刷新」（TTL 60s），事件循环线程立即返回上次结果。
+5. **移除私有属性耦合**：provider 改用 `TaskCheckpoint.recent_events/recent_text`
+   公共访问器，`step_count/tool_count` 由流式 `step_start`/`tool_use` 实时累计。
+6. **scheduler 策略解析提到循环外**：`heartbeat_enforce_after`/策略模块在任务循环前
+   初始化，心跳间隔按任务配置缓存，避免逐行重复 `resolve_policy`。

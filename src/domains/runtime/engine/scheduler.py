@@ -3851,6 +3851,17 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         cfg = tt.load_timeout_config()
     except Exception:
         cfg = {}
+    # Issue #5165 复审：开关与策略模块提到任务循环外；心跳间隔按任务配置缓存，
+    # 避免每行任务重复 resolve_policy（触发配置加载/解密）。
+    _tpol = None
+    _enforce_heartbeat = False
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tpol
+        _enforce_heartbeat = _tpol.heartbeat_enforce_after()
+    except Exception:
+        _tpol = None
+        _enforce_heartbeat = False
+    _hb_interval_cache: dict = {}
     try:
         with db_lock:
             c = db.cursor()
@@ -3924,18 +3935,18 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 # = 90s）；旧 worker 仍用既有 no_progress 阈值，避免升级期口径突变。
                 _eff_threshold = float(threshold)
                 _heartbeat_alive = False
-                _enforce_heartbeat = False
                 try:
-                    from src.domains.runtime.engine import timeout_policy as _tpol
-                    _enforce_heartbeat = _tpol.heartbeat_enforce_after()
-                    if _task_hb_epoch is not None:
-                        _hb_int = _tpol.resolve_policy(task=task, cfg=cfg).get(
-                            "heartbeat_interval")
+                    if _tpol is not None and _task_hb_epoch is not None:
+                        _hb_key = (skill or "", repo_key or "", env_extra or "{}")
+                        _hb_int = _hb_interval_cache.get(_hb_key)
+                        if _hb_int is None:
+                            _hb_int = _tpol.resolve_policy(task=task, cfg=cfg).get(
+                                "heartbeat_interval")
+                            _hb_interval_cache[_hb_key] = _hb_int
                         _eff_threshold = min(float(threshold),
                                              float(_tpol.derive_stale_window(_hb_int)))
                 except Exception:
                     _eff_threshold = float(threshold)
-                    _enforce_heartbeat = False
                 if _task_hb_epoch is not None:
                     _heartbeat_alive = (now - float(_task_hb_epoch)) <= _eff_threshold
                 # 与 has_recent_activity 同口径：窗口内（age <= threshold）仍有进展。
