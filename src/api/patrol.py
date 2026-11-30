@@ -68,6 +68,7 @@ _DEFAULTS = {
     "confirm_minutes": 10,       # 断链确认窗（D4 决策：默认 10min）
     "lookback_mode": "runtime",   # D17 两档 LOOKBACK：audit=存量核对（全历史）/runtime=常规（7 天窗）
     "compensate_enabled": True,  # 补偿默认开（决策变更：能力默认生效，紧急关走 meta）
+    "handoff_notify_webhook": "",  # 交接异常通知 webhook（空=只落库不推送；飞书自定义机器人地址）
 }
 
 _INT_KEYS = ("interval_seconds", "confirm_minutes")
@@ -98,6 +99,8 @@ def _load_patrol_config(path: str = "") -> dict:
                 raise ValueError(f"lookback_mode={v!r} 须为 audit/runtime")
             elif k == "compensate_enabled" and not isinstance(v, bool):
                 raise ValueError(f"compensate_enabled={v!r} 须为布尔")
+            elif k == "handoff_notify_webhook" and not isinstance(v, str):
+                raise ValueError(f"handoff_notify_webhook={v!r} 须为字符串")
             cfg[k] = v
         except ValueError as e:
             log.warning(f"[patrol] {os.path.basename(path)} 配置非法（{e}），该键走默认 {default!r}")
@@ -119,11 +122,25 @@ _COMPENSATE_ENABLED_META = "patrol:compensate_enabled"
 
 _COMPENSATE_BLOCKLIST_META = "patrol:compensate_blocklist"
 
+# 交接异常通知键（同属 meta 真源；patrol 模块零环境变量读取是既有结构约束，
+# 告警 webhook 也只从 meta/配置文件取，不从 env 取）：
+#   patrol:handoff_notify_webhook            —— 告警 webhook（飞书自定义机器人入站地址），空=只落库不推送
+#   patrol:handoff_notify_interval_minutes   —— 汇总间隔（分钟，默认 60，<=0 关闭）
+#   patrol:handoff_notify_last               —— 上次推送时间（程序写，勿手改）
+_HANDOFF_NOTIFY_WEBHOOK_META = "patrol:handoff_notify_webhook"
+
+_HANDOFF_NOTIFY_INTERVAL_META = "patrol:handoff_notify_interval_minutes"
+
+_HANDOFF_NOTIFY_LAST_META = "patrol:handoff_notify_last"
+
+_HANDOFF_NOTIFY_DEFAULT_MINUTES = 60
+
 _META_KEY_OF = {
     "interval_seconds": _INTERVAL_META,
     "confirm_minutes": _CONFIRM_META,
     "lookback_mode": _LOOKBACK_META,
     "compensate_enabled": _COMPENSATE_ENABLED_META,
+    "handoff_notify_webhook": _HANDOFF_NOTIFY_WEBHOOK_META,
 }
 
 def _meta_int(key: str, default: int, minimum: int = 1) -> int:
@@ -1026,6 +1043,102 @@ def insert_finding(kind: str, task_id: str = "", event_seq: int = 0,
         log.warning(f"[patrol] insert finding failed ({kind}): {e}")
         return False
 
+
+# ===== 交接异常飞书通知（拉模型兜底的唯一出口）=====
+# findings 只落库（前端清单可见），无人值守时等于没告警。这里把「本轮新增断链」
+# 按间隔汇总推一条到告警 webhook（飞书自定义机器人形态；地址走 meta 真源，不读 env）。
+# 定位：让仓库 owner 知道「这一棒是 agent 自己漏交接」，不承担补发职责——补发仍归
+# patrol_compensate（compensate_enabled=true 时自动执行），两条链路互不替代。
+# 三个 meta 键见上方「运行真源」常量处（_HANDOFF_NOTIFY_*_META）。
+
+
+def handoff_notify_webhook() -> str:
+    """告警 webhook（飞书自定义机器人入站地址，meta/配置文件真源）；空=只落库不推送。
+
+    刻意不读环境变量：patrol 模块「零环境变量读取」是既有结构约束
+    （tests/mgmt/test_patrol_unit.py::test_t9b_no_env_reads_config_file_only）。
+    """
+    return _meta_value(_HANDOFF_NOTIFY_WEBHOOK_META)
+
+
+def _post_webhook_text(hook: str, text: str) -> bool:
+    import urllib.request
+    body = json.dumps({"msg_type": "text",
+                       "content": {"text": text}}).encode("utf-8")
+    req = urllib.request.Request(hook, data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=5).read()
+        return True
+    except Exception as e:  # noqa: BLE001 - 告警 webhook 任意网络错误只记日志，绝不打断巡检
+        log.warning(f"[patrol] handoff notify webhook failed: {e}")
+        return False
+
+
+def notify_handoff_findings(findings: list, now=None) -> int:
+    """新增断链按间隔汇总推一条飞书；返回推送条数（0/1）。永不抛出。
+
+    间隔真源 meta `patrol:handoff_notify_interval_minutes`（默认 60，<=0 关闭）：
+    现网断链量级是百/天级，逐条推会刷屏；汇总一条 + 完整清单留在 findings 页面。
+    未配置 webhook 时只记日志（与观测告警「无渠道=只记录」同口径）。
+    """
+    if not findings:
+        return 0
+    hook = handoff_notify_webhook()
+    if not hook:
+        _observe_alert("no_channel")
+        log.info(f"[patrol] handoff notify skipped: webhook 未配置 (new={len(findings)})")
+        return 0
+    interval = _meta_int(_HANDOFF_NOTIFY_INTERVAL_META,
+                         _HANDOFF_NOTIFY_DEFAULT_MINUTES, minimum=0)
+    if interval <= 0:
+        _observe_alert("deferred")
+        return 0
+    cur = now or datetime.now(timezone.utc)
+    last = _parse_dt(_meta_value(_HANDOFF_NOTIFY_LAST_META))
+    if last is not None and (cur - last).total_seconds() < interval * 60:
+        _observe_alert("deferred")
+        log.info(f"[patrol] handoff notify deferred: {interval}min window not "
+                 f"elapsed (new={len(findings)})")
+        return 0
+    lines = [(f"[Grape 交接异常] 新增 {len(findings)} 条链路停摆：agent 自报完成后"
+              f"既没交下一棒，也没挂待审核/待澄清。")]
+    for f in findings[:10]:
+        try:
+            detail = json.loads(f.get("detail") or "{}")
+        except Exception:  # noqa: BLE001 - detail 可能是历史脏 JSON，解析失败按空处理
+            detail = {}
+        lines.append(
+            f"- {f.get('repo_key')} {f.get('issue_id')} "
+            f"{detail.get('agent_type') or '?'} → {detail.get('target_agent') or '未解析'}"
+            f"（{detail.get('reason') or '-'}）")
+    if len(findings) > 10:
+        lines.append(f"... 其余 {len(findings) - 10} 条见 GET /api/patrol/findings")
+    lines.append("巡检补偿开启时链路会被自动补发；本通知用于定位「谁漏了交接」。")
+    if not _post_webhook_text(hook, "\n".join(lines)):
+        _observe_alert("failed")
+        return 0
+    try:
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value(_HANDOFF_NOTIFY_LAST_META, cur.isoformat())
+    except Exception as e:  # noqa: BLE001 - meta 落章失败不影响告警已送达的事实
+        log.warning(f"[patrol] handoff notify stamp failed: {e}")
+    _observe_alert("sent")
+    log.info(f"[patrol] handoff notify sent: {len(findings)} findings")
+    return 1
+
+
+def _observe_alert(result: str) -> str:
+    """记一次告警投递结果（A13 可巡检）；指标故障绝不影响巡检主流程。"""
+    try:
+        from src.kernel.handoff_metrics import observe_alert
+
+        return observe_alert(result)
+    except Exception as e:  # noqa: BLE001 - 指标失败不影响巡检
+        log.debug(f"[patrol] handoff alert metric skipped: {e}")
+        return result
+
+
 def _fetch_result_texts(task_ids: list, chunk: int = 500) -> dict:
     """按 id 批量回捞 result_text（P1/S45 两段式拉取的阶段 2）。
 
@@ -1274,6 +1387,72 @@ def _scene_missing(repo_key: str, issue_id: str) -> bool:
         return bool(cfg.get("fallback"))
     except Exception:
         return False
+
+def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = None,
+                            timings: dict | None = None) -> list[dict]:
+    """交接缺失（弱信号）：任务完成超确认窗后，整条链彻底停住。
+
+    与 detect_broken_chains 的分工：后者靠 `next_step`/场景序推导目标 agent 再做
+    L1/L2 证据核验，agent 连「交给谁」都没写时会退化成「推导不出目标 → 人工核对」
+    乃至不报；本检测不依赖 result_text，只认一条硬边界——**任务完成之后，该 issue
+    再没有任何流水线事件**，因此能覆盖「自报完成、谁都没交」的批次。
+
+    判定（全部满足才报）：
+      1. 任务 completed 且已超 confirm_minutes；
+      2. issue 仍非终态（pending_review/awaiting_input/cancelled 都不算缺失）；
+      3. 没有任何引用本任务的结构化 handoff 事件；
+      4. 任务完成之后没有新的流水线段事件（有=链在推进，可能只是换人接手）。
+
+    只读：落库/去重/通知由 run_patrol_once 统一处理。
+    """
+    findings: list[dict] = []
+    if known is None:
+        known = _known_task_ids()
+    confirm_minutes = int(patrol_runtime_config().get("confirm_minutes")
+                          or _DEFAULTS["confirm_minutes"])
+    for (tid, repo_key, issue_id, agent_type, completed_at) in _iter_completed_tasks(
+            lookback_cutoff_iso):
+        try:
+            if ("broken_chain", tid) in known:
+                continue  # 同任务已有一条断链 finding（含本检测上一轮产出），不重复
+            if _is_pr_subscription_chain(issue_id or "") or not repo_key or not issue_id:
+                continue
+            age_min = _minutes_since(_parse_dt(completed_at or ""))
+            if age_min < 0 or age_min < confirm_minutes:
+                continue
+            if issue_terminal(repo_key, issue_id):
+                continue  # 已挂待审核/待澄清/收口：属于正常出口
+            _row = _rt_patrol.read_one_any(
+                "issue_status_by_repo_number",
+                (repo_key, _native_issue_number(str(issue_id).lstrip("#"))))
+            _st = (str(_row[0]).strip() if _row and _row[0] else "")
+            if not _st:
+                continue  # 无 issue 行（子任务/已清理）：无从判定，不报
+            if structured_handoff_exists(repo_key, issue_id or "", tid):
+                continue  # 结构化交棒已发生
+            if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
+                continue  # 完成之后有新段事件：链在推进（换人/重派），不判停摆
+            findings.append({
+                "kind": "broken_chain",
+                "task_id": tid,
+                "event_seq": 0,
+                "repo_key": repo_key,
+                "issue_id": issue_id,
+                "detail": json.dumps({
+                    "reason": "no_handoff_evidence",
+                    "agent_type": agent_type or "",
+                    "completed_at": completed_at or "",
+                    "age_minutes": round(max(age_min, 0), 1),
+                }, ensure_ascii=False),
+                "suggestion": ("任务已结束且完成后再无任何流水线事件：agent 既没交下一棒、"
+                               "也没挂待审核/待澄清。核对是否漏交接；确需人处置则挂 pending-review"),
+            })
+        except Exception as e:  # noqa: BLE001 - 单个任务判定失败不中断整轮巡检
+            log.warning(f"[patrol] no-handoff judge failed task={tid}: {e}")
+    if timings is not None:
+        timings["no_handoff.candidates"] = len(findings)
+    return findings
+
 
 def detect_zombies(known: set = None) -> list[dict]:
     """running 两档 + queued 确定性归类（Phase 1 只登记/告警，零终态化写——D18）。
@@ -1744,9 +1923,20 @@ def _run_patrol_once_inner(mode: str) -> dict:
         cutoff, known, timings=phase_timings))
     zombies = _timed("zombie", detect_zombies, known)
     dispatch_stalled = _timed("dispatch_stalled", detect_dispatch_stalled, cutoff, known)   # Issue #2327
+    # 交接缺失（弱信号）：完成后再无任何事件=彻底停摆；与断链检测同 kind 共用去重。
+    no_handoff = _timed("no_handoff", lambda: detect_no_handoff_tasks(
+        cutoff, known, timings=phase_timings))
     stalled = derive_stalled_issues(broken) + dispatch_stalled
-    inserted = _timed("insert", insert_findings_batch, broken + zombies + stalled)   # S48/R20-A：批量攒批+单块单 commit
+    inserted = _timed("insert", insert_findings_batch, broken + no_handoff + zombies + stalled)   # S48/R20-A：批量攒批+单块单 commit
     purged = _timed("purge", cleanup_terminal_findings)   # R11/D21：终态行 TTL 随轮执行（0=关闭）
+    # 交接异常飞书通知：只推本轮「新增」断链（known 集合=已落库的 (kind, task_id)），
+    # 已存在的 finding 不重复告警；间隔窗与推送失败都不影响扫描结果（函数内部兜底）。
+    try:
+        _new_broken = [f for f in (broken + no_handoff)
+                       if (f.get("kind"), f.get("task_id")) not in known]
+        _timed("handoff_notify", notify_handoff_findings, _new_broken)
+    except Exception as e:  # noqa: BLE001 - 通知失败不影响本轮扫描结果
+        log.warning(f"[patrol] handoff notify skipped: {e}")
     duration_ms = int((time.time() - t0) * 1000)
     log.info(f"[patrol] scan done: broken={len(broken)} zombie={len(zombies)} "
              f"stalled={len(stalled)} dispatch_stalled={len(dispatch_stalled)} "
