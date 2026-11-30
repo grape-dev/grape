@@ -265,11 +265,19 @@ def heartbeat_enforce_after(env: Optional[Dict[str, str]] = None) -> bool:
 def silence_verdict(*, silent_elapsed: float, silent_window: float,
                     last_heartbeat_age: Optional[float] = None,
                     heartbeat_interval: Optional[float] = None,
-                    process_alive: bool = False) -> Dict[str, Any]:
-    """双轨静默判定（纯函数）：进程存活 / 新心跳 / stdout 任一活跃即不终止。
+                    process_alive: bool = False,
+                    extension_exhausted: bool = False) -> Dict[str, Any]:
+    """双轨静默判定（纯函数）：stdout / 心跳 / 进程存活任一活跃即可续期。
 
-    进程存活或心跳新鲜都视为活跃——只有「三者皆无」且静默超窗才应终止。
-    用于 executor 判活 seam 与单测。
+    口径（Issue #5165 复审）：
+    - ``stdout_active`` = 静默未超窗（**真实进展**，由 stdout 触发的 _last_output 驱动）；
+    - ``heartbeat_active`` = 心跳新鲜（**进程存活**信号，不等同真实进展）；
+    - ``process_alive`` = 探活存活（**进程存活**信号）。
+    - 心跳/探活只提供**有界续期**：``extension_exhausted=True`` 时视为不活跃，
+      避免「心跳周期重置静默计时」绕过 ``_silent_extend_cap`` 硬上限，
+      让活着但卡死的任务必须等 task_timeout。
+
+    用于 executor 判活 seam 与单测；executor 以本函数为终止判据的单一来源。
     """
     try:
         win = float(silent_window)
@@ -283,10 +291,16 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
     hb_age = last_heartbeat_age
     heartbeat_active = hb_age is not None and float(hb_age) <= hb * 1.5
     stdout_active = elapsed <= win
-    active = bool(stdout_active or process_alive or heartbeat_active)
+    liveness_active = bool(process_alive or heartbeat_active)
+    if extension_exhausted:
+        # 进程/心跳只能有界续期：额度耗尽后不再算活跃（防无限续命）。
+        liveness_active = False
+    active = bool(stdout_active or liveness_active)
     reason = ""
     if not active:
-        if hb_age is None:
+        if extension_exhausted:
+            reason = "silence_extend_cap_exhausted"
+        elif hb_age is None:
             reason = "no_output_no_heartbeat"
         else:
             reason = "no_output_stale_heartbeat"
@@ -297,7 +311,55 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
         "silent_elapsed": elapsed,
         "heartbeat_age": hb_age,
         "process_alive": bool(process_alive),
+        "extension_exhausted": bool(extension_exhausted),
     }
+
+
+def timeout_task_type(task: Optional[Dict[str, Any]]) -> str:
+    """超时归因里的任务类型：agent_type 优先，其次 skill，最后 unknown。"""
+    if not isinstance(task, dict):
+        return "unknown"
+    return str(task.get("agent_type") or task.get("skill") or "unknown")
+
+
+def timeout_attribution(task: Optional[Dict[str, Any]] = None,
+                        base_task_timeout: Optional[float] = None,
+                        cfg: Optional[Dict[str, Any]] = None,
+                        env: Optional[Dict[str, str]] = None) -> str:
+    """超时归因串（``tier`` / ``silent_window`` / ``task_type`` 三项同源）。
+
+    归因值由 ``resolve_policy`` 单一来源解析，避免 fail 文案与 executor 实际窗口分叉。
+    解析失败时仍输出 task_type，保证失败文案至少可归因到任务类型。
+    """
+    try:
+        p = resolve_policy(task=task, env=env, cfg=cfg,
+                           base_task_timeout=base_task_timeout)
+        return (f", tier={p['tier']}, "
+                f"silent_window={int(round(p['silent_window']))}s, "
+                f"task_type={timeout_task_type(task)}")
+    except Exception:
+        return f", task_type={timeout_task_type(task)}"
+
+
+def build_timeout_failure_message(task: Optional[Dict[str, Any]],
+                                  task_timeout: float,
+                                  attempts: int = 1,
+                                  retries: int = 0,
+                                  snapshot_text: str = "",
+                                  cfg: Optional[Dict[str, Any]] = None,
+                                  env: Optional[Dict[str, str]] = None) -> str:
+    """构造分档超时 fail 文案（含归因与可选 progress_snapshot）。
+
+    保留 ``task timed out after {N}s`` 签名（Issue #516 / #4448 的 classify_phase
+    依赖），在签名后追加归因；自动重试时保留 attempts/retries。
+    """
+    msg = f"task timed out after {task_timeout}s"
+    if attempts > 1:
+        msg += f" (attempts: {attempts}, retries: {retries})"
+    msg += f" (timeout attribution{timeout_attribution(task, base_task_timeout=task_timeout, cfg=cfg, env=env)})"
+    if snapshot_text:
+        msg += "\n" + snapshot_text
+    return msg
 
 
 _TODO_RE = re.compile(r"(?i)(?:^|\s)(?:- \[[ x]\]|TODO[: ]|FIXME[: ])")

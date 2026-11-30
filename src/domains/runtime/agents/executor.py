@@ -1630,39 +1630,62 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 log.info(f"{label}{backend.name} loop break on reader EOF: raw={_raw_count} parsed={_parsed_count} total_lines={_reader_total}")
                 break
             else:
-                _now_hb = time.time()
+                _now = time.time()
+                _proc_alive = proc.poll() is None
                 # Issue #5165：结构化心跳（默认 30s）——进程存活期周期上报心跳事件，
                 # 落 task_messages 后服务端 sweep 以「进程存活 / 心跳 / stdout」双轨判活，
-                # 不再把「长命令无 stdout」误判无进展。心跳同时重置静默计时。
-                if _heartbeat_enabled and _now_hb - _last_heartbeat >= _heartbeat_interval:
-                    _silent_before_hb = _now_hb - _last_output
-                    _last_heartbeat = _now_hb
-                    _last_output = _now_hb
+                # 不再把「长命令无 stdout」误判无进展。
+                # 复审：心跳只代表**进程存活**，不得重置 _last_output（真实进展）——
+                # 否则生产窗口 ≥10s 时 elapsed_silent 永不超窗，-9 分支不可达，且心跳
+                # 绕过 _silent_extend_cap 硬上限。心跳仅作为有界续期信号计入 extend_total。
+                _heartbeat_age = (None if not _heartbeat_enabled
+                                  else _now - _last_heartbeat)
+                if (_heartbeat_enabled and _proc_alive
+                        and _now - _last_heartbeat >= _heartbeat_interval):
+                    _silent_before_hb = _now - _last_output
+                    _last_heartbeat = _now
+                    _heartbeat_age = 0.0
                     yield ("heartbeat", {
-                        "ts": round(_now_hb, 3),
+                        "ts": round(_now, 3),
                         "silent_sec": round(_silent_before_hb, 3),
                         "heartbeat_interval": _heartbeat_interval,
                         "tier": _timeout_tier,
                         "step_count": step_count,
                         "tool_count": _tool_count,
                     })
-                    time.sleep(0.1)
-                    continue
-                elapsed_silent = time.time() - _last_output
+                elapsed_silent = _now - _last_output
                 if elapsed_silent > _silent_window:
                     # 若 opencode 进程仍存活（长 bash 命令/长思考中，如 pip install），
                     # 不立即判超时——重置静默计时继续等待，避免长命令被误杀（见 #501 修复）。
                     # 但累计延长受硬上限约束（AGENT_SILENT_EXTEND_CAP，默认 3×max_exec_seconds），
                     # 防止进程活着的死循环永久挂起。
-                    if proc.poll() is None and _silent_extend_total < _silent_extend_cap:
+                    _cap_exhausted = _silent_extend_total >= _silent_extend_cap
+                    if _tp is not None:
+                        _verdict = _tp.silence_verdict(
+                            silent_elapsed=elapsed_silent,
+                            silent_window=_silent_window,
+                            last_heartbeat_age=_heartbeat_age,
+                            heartbeat_interval=(_heartbeat_interval
+                                                if _heartbeat_interval > 0 else None),
+                            process_alive=_proc_alive,
+                            extension_exhausted=_cap_exhausted)
+                        _can_extend = bool(_verdict.get("active")
+                                           and _proc_alive and not _cap_exhausted)
+                        _silence_reason = _verdict.get("reason") or ""
+                    else:
+                        _can_extend = bool(_proc_alive and not _cap_exhausted)
+                        _silence_reason = ("silence_extend_cap_exhausted"
+                                           if _cap_exhausted else "no_output")
+                    if _can_extend:
                         _silent_extend_total += elapsed_silent
                         log.info(f"{label}{backend.name} silent {elapsed_silent:.0f}s but process alive, "
                                  f"extending window (long cmd/reasoning, total_extend={_silent_extend_total:.0f}s)")
-                        _last_output = time.time()
+                        _last_output = _now
                         time.sleep(0.1)
                         continue
                     log.warning(f"{label}{backend.name} no output for {_silent_window:.0f}s"
-                                f"(extend_total={_silent_extend_total:.0f}s), terminating")
+                                f"(extend_total={_silent_extend_total:.0f}s, "
+                                f"reason={_silence_reason}), terminating")
                     # 先 SIGTERM 给 agent 收尾窗口（_terminate_proc 内部 grace_seconds=10 等待优雅退出）
                     # 终止失败不吞掉 done 事件：收尾窗口照常走，失败原因进 errors
                     if not _safe_terminate(proc, f"{label}{backend.name}"):

@@ -115,6 +115,31 @@ def last_activity_epoch(cursor, task_id):
     return latest
 
 
+def last_progress_epoch(cursor, task_id):
+    """该任务最近一条**真实进展**（排除 heartbeat 事件）的 created_at → epoch。
+
+    Issue #5165 复审：``last_activity_epoch`` 统计全部 task_messages，而心跳本身也落
+    task_messages（executor 周期写 type='heartbeat'），导致「进展」判据把心跳也算进去、
+    与 ``last_heartbeat_epoch`` 退化为同一信号。这里显式排除心跳，只保留 stdout/工具等
+    真实进展，使服务端「真实进展」与「进程心跳」两条判据真正独立。
+    """
+    try:
+        cursor.execute(
+            "SELECT created_at FROM task_messages WHERE task_id=? "
+            "AND (type IS NULL OR type<>'heartbeat') "
+            "ORDER BY id DESC LIMIT ?",
+            (task_id, _MAX_ROWS_PER_TASK))
+        rows = cursor.fetchall()
+    except Exception:
+        return None
+    latest = None
+    for (created_at,) in rows or []:
+        _e = epoch_of(created_at)
+        if _e is not None and (latest is None or _e > latest):
+            latest = _e
+    return latest
+
+
 def last_heartbeat_epoch(cursor, task_id):
     """该任务最近一条结构化心跳（type='heartbeat'）的 created_at → epoch；无则 None。
 

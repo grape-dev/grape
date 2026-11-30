@@ -5389,35 +5389,35 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
                             # 追加尝试数（含自动重试）便于排障。
-                            _to_msg = f"task timed out after {task_timeout}s"
-                            if _timeout_attempts > 1:
-                                _to_msg += f" (attempts: {_timeout_attempts}, retries: {_retry_max})"
-                            # Issue #5165：失败文案带超时归因（档位 / 静默窗口 / 任务类型）。
-                            _ti_silent = ""
-                            try:
-                                from src.domains.runtime.engine import timeout_policy as _tp
-                                _ti = _tp.resolve_policy(
-                                    task=t, env=(t or {}).get("env") or {},
-                                    base_task_timeout=task_timeout)
-                                _ti_silent = (
-                                    f", tier={_ti['tier']}, "
-                                    f"silent_window={int(round(_ti['silent_window']))}s, "
-                                    f"task_type={t.get('agent_type') or 'unknown'}")
-                            except Exception:
-                                pass
-                            _to_msg += f" (timeout attribution{_ti_silent})"
-                            # Issue #5165：收尾 result 带可续跑工作快照（worktree diff / todo）。
+                            # Issue #5165：失败文案带超时归因（档位 / 静默窗口 / 任务类型）
+                            # 与可续跑工作快照（worktree diff / todo）；归因值由
+                            # timeout_policy 单一来源解析，避免与 executor 实际窗口分叉。
+                            _ps_txt = ""
                             try:
                                 from src.domains.runtime.engine.checkpoint import TaskCheckpoint
                                 from src.domains.runtime.engine.timeout_policy import (
                                     render_progress_snapshot_text)
                                 _snap = TaskCheckpoint(_tid).load() or {}
                                 _ps_txt = render_progress_snapshot_text(
-                                    _snap.get("progress_snapshot"))
+                                    _snap.get("progress_snapshot")) or ""
+                            except Exception:
+                                _ps_txt = ""
+                            try:
+                                from src.domains.runtime.engine.timeout_policy import (
+                                    build_timeout_failure_message)
+                                _to_msg = build_timeout_failure_message(
+                                    t, task_timeout,
+                                    attempts=_timeout_attempts,
+                                    retries=_retry_max,
+                                    snapshot_text=_ps_txt,
+                                    env=(t or {}).get("env") or {})
+                            except Exception:
+                                _to_msg = f"task timed out after {task_timeout}s"
+                                if _timeout_attempts > 1:
+                                    _to_msg += (f" (attempts: {_timeout_attempts}, "
+                                                f"retries: {_retry_max})")
                                 if _ps_txt:
                                     _to_msg += "\n" + _ps_txt
-                            except Exception:
-                                pass
                             # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端
                             # classify_phase → timeout），登记消费清理防泄漏
                             take_task_term_cause(_tid)

@@ -113,6 +113,14 @@ class TestSilenceVerdict:
         assert v["terminate"] is True
         assert v["reason"] == "no_output_stale_heartbeat"
 
+    def test_extension_exhausted_terminates_even_with_heartbeat(self):
+        """复审 AC2：心跳/存活只能有界续期，硬上限耗尽后仍须终止（-9）。"""
+        v = tp.silence_verdict(silent_elapsed=700, silent_window=600,
+                               last_heartbeat_age=1, heartbeat_interval=30,
+                               process_alive=True, extension_exhausted=True)
+        assert v["terminate"] is True
+        assert v["reason"] == "silence_extend_cap_exhausted"
+
 
 # ── 旧 worker 兼容 / 任务心跳读取 ─────────────────────────────
 
@@ -198,6 +206,125 @@ class TestExecutorHeartbeatEmission:
         assert "heartbeat" in types, "进程存活且无输出期间应上报结构化心跳"
         dones = [d for t, d in events if t == "done"]
         assert dones and dones[0]["exit_code"] != -9
+
+
+class _BlockingStdout:
+    """持续无输出的 stdout：readline 阻塞到进程被终止（release）后返回 EOF。"""
+
+    def __init__(self, release):
+        self._release = release
+
+    def readline(self):
+        self._release.wait(5)
+        return b""
+
+    def settimeout(self, *_a, **_kw):
+        pass
+
+    def read(self):
+        return b""
+
+    def close(self):
+        pass
+
+
+class _NoOutputProc:
+    """进程存活但恒无 stdout 的假进程；terminate/wait 时释放 reader。"""
+
+    def __init__(self):
+        import threading
+        self._release = threading.Event()
+        self.stdout = _BlockingStdout(self._release)
+        self.stderr = io.BytesIO()
+        self.stdin = None
+        self.returncode = None
+        self.pid = 99999999
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.returncode = 0
+        self._release.set()
+        return 0
+
+    def terminate(self):
+        self.returncode = 0
+        self._release.set()
+
+    def kill(self):
+        self.returncode = -9
+        self._release.set()
+
+
+class TestExecutorSilentKill:
+    """复审 AC2：真实 executor 级 -9 路径（此前只测未被生产调用的 silence_verdict）。"""
+
+    def test_no_output_no_heartbeat_records_minus9(self, monkeypatch):
+        import subprocess
+        from src.domains.runtime.engine.executor import stream_agent
+
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _NoOutputProc())
+        # 亚秒窗口 → 心跳被禁用（非生产量级），扩展额度 0 → 首个超窗即终止。
+        monkeypatch.setenv("AGENT_SILENT_EXTEND_CAP", "0")
+
+        events = list(stream_agent(
+            "prompt", "/tmp", session_id="", backend_name="opencode",
+            env_extra={"AGENT_SILENT_WINDOW": "0.1"}, max_exec_seconds=1))
+        types = [t for t, _ in events]
+        assert "heartbeat" not in types, "无进程存活心跳不应上报"
+        dones = [d for t, d in events if t == "done"]
+        assert dones and dones[0]["exit_code"] == -9
+
+    def test_heartbeat_does_not_bypass_extend_cap(self, monkeypatch):
+        """复审 AC2：心跳周期不得无限重置静默计时，扩展额度耗尽后仍 -9。"""
+        import subprocess
+        import src.domains.runtime.agents.executor as ex
+
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _NoOutputProc())
+        monkeypatch.setenv("AGENT_SILENT_EXTEND_CAP", "5")
+        # 虚拟时钟：心跳窗口 20s → 周期 2s（≥1 → 启用），加速推进到额度耗尽。
+        clock = [1000.0]
+        monkeypatch.setattr(ex.time, "time", lambda: clock[0])
+        monkeypatch.setattr(ex.time, "sleep", lambda sec: clock.__setitem__(
+            0, clock[0] + float(sec)))
+
+        events = list(ex.stream_agent(
+            "prompt", "/tmp", session_id="", backend_name="opencode",
+            env_extra={"AGENT_SILENT_WINDOW": "20"}, max_exec_seconds=20))
+        types = [t for t, _ in events]
+        assert "heartbeat" in types, "进程存活无输出期间应上报心跳"
+        dones = [d for t, d in events if t == "done"]
+        assert dones and dones[0]["exit_code"] == -9
+
+
+# ── AC3：分档超时 fail 文案归因 ───────────────────────────────
+
+class TestTimeoutAttribution:
+    @pytest.mark.parametrize("tier,silent", [
+        ("standard", 600), ("long", 1200), ("xlong", 1800), ("max", 2400),
+    ])
+    def test_failure_message_has_tier_silent_window_task_type(self, tier, silent):
+        task = {"skill": "coding", "agent_type": "coding-cli",
+                "env": {"RUNTIME_TIMEOUT_TIER": tier}}
+        msg = tp.build_timeout_failure_message(task, 3600, attempts=2, retries=1, env={})
+        assert "task timed out after 3600s" in msg
+        assert f"tier={tier}" in msg
+        assert f"silent_window={silent}s" in msg
+        assert "task_type=coding-cli" in msg
+        assert "(attempts: 2, retries: 1)" in msg
+
+    def test_failure_message_task_type_falls_back_to_skill(self):
+        msg = tp.build_timeout_failure_message({"skill": "qa"}, 1800, env={})
+        assert "task_type=qa" in msg
+        assert "tier=long" in msg
+
+    def test_failure_message_appends_snapshot(self):
+        msg = tp.build_timeout_failure_message(
+            {"agent_type": "coding"}, 1800, env={},
+            snapshot_text="[progress_snapshot]\nlast_step:\ndone")
+        assert "[progress_snapshot]" in msg
+        assert "last_step:" in msg
 
 
 # ── AC5：超时收尾 progress_snapshot ───────────────────────────

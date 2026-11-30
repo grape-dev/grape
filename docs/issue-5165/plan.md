@@ -37,3 +37,20 @@ Target branch: `weekly-mys`
 - exit_code 枚举不变（-1 有尾输出 / -9 无输出）。
 - 旧 worker 混跑窗口期内无心跳事件，scheduler 回退既有 stdout 口径。
 - 所有新配置坏值静默回落默认，不拖垮主链路。
+## QA 二轮复审修复（comment id=205529736）
+1. **AC2 生产 -9 可达**：心跳不再重置 `_last_output`（真实进展），只作为「进程存活」
+   信号并**计入 `_silent_extend_cap` 有界续期**；额度耗尽后由 `timeout_policy.silence_verdict`
+   判 `silence_extend_cap_exhausted` 并走原 -9 收尾。新增真实 executor 级 -9 用例：
+   无输出无心跳（窗口 0.1s / 额度 0）与心跳启用但额度耗尽（虚拟时钟）两种。
+2. **AC4 开关接线**：`HEARTBEAT_ENFORCE_AFTER` 在 `_sweep_no_progress_tasks` 读取。
+   默认关闭 = 旧 worker 缺心跳字段按未知回退 stdout 口径；打开（兼容窗口结束）后恢复
+   #4902 `stall_verdict` 的 heartbeat_missing 回炉语义。
+3. **AC3 归因测试**：新增 `timeout_policy.build_timeout_failure_message` 单一来源，
+   `agent.py` 超时 fail 文案复用它；测试断言 `tier` / `silent_window` / `task_type`
+   及 attempts/retries、progress_snapshot 均出现在文案中（覆盖 4 档 + 兜底 + 快照）。
+4. **单一来源 / 双轨独立**：executor 终止判据改用 `timeout_policy.silence_verdict`；
+   `task_activity.last_progress_epoch` 排除 `type='heartbeat'`，scheduler 的
+   `no_activity`（真实进展）与 `_heartbeat_alive`（进程心跳）真正独立。
+5. **#4902 语义变化说明**：原 `not _stall.get("stalled")` 短路在兼容窗口内会把「缺心跳
+   字段」误当 stalled、与 AC4 冲突；现改为 AND 双轨 + 开关控制的 legacy 分支，
+   **属有意收敛**（Spec Out of Scope 不再重复改 #4902 终态语义）。

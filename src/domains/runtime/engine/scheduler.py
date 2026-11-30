@@ -3783,9 +3783,11 @@ def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
     不再把 no-progress 阈值同时当两个窗口（LIVENESS_* 配置必须在生产生效）。
     """
     from src.domains.runtime.engine import liveness
-    from src.domains.runtime.engine.task_activity import epoch_of, last_activity_epoch
+    from src.domains.runtime.engine.task_activity import epoch_of, last_progress_epoch
 
-    last_progress = last_activity_epoch(cursor, task_id)
+    # Issue #5165 复审：进展判据排除 heartbeat 事件，避免与心跳判据退化为同一信号
+    # （last_activity_epoch 会把 executor 周期写的心跳也计入进展）。
+    last_progress = last_progress_epoch(cursor, task_id)
     last_heartbeat = None
     if _heartbeat_trustworthy(runtime_id, exec_mode):
         try:
@@ -3913,8 +3915,8 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 # 最近心跳在 stale 窗口内即视为进程存活，不因无日志回炉；无心跳字段
                 # （旧 worker）返回 None → 回退 stdout 口径（兼容窗口期不误杀）。
                 _task_hb_epoch = last_heartbeat_epoch(_cursor, tid)
-                # 复审：stall_verdict 已读取 last_activity_epoch，活跃度判据直接复用
-                # 同一次扫描结果，避免每任务重复扫两遍 task_messages。
+                # 复审：stall_verdict 的进展判据已排除 heartbeat 事件（last_progress_epoch），
+                # 因此 progress_age 是「真实进展」、_task_hb_epoch 是「进程存活」，两轨独立。
                 _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
                                              exec_mode=_exec_mode)
                 _progress_age = _stall.get("progress_age")
@@ -3922,15 +3924,19 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 # = 90s）；旧 worker 仍用既有 no_progress 阈值，避免升级期口径突变。
                 _eff_threshold = float(threshold)
                 _heartbeat_alive = False
-                if _task_hb_epoch is not None:
-                    try:
-                        from src.domains.runtime.engine import timeout_policy as _tpol
+                _enforce_heartbeat = False
+                try:
+                    from src.domains.runtime.engine import timeout_policy as _tpol
+                    _enforce_heartbeat = _tpol.heartbeat_enforce_after()
+                    if _task_hb_epoch is not None:
                         _hb_int = _tpol.resolve_policy(task=task, cfg=cfg).get(
                             "heartbeat_interval")
                         _eff_threshold = min(float(threshold),
                                              float(_tpol.derive_stale_window(_hb_int)))
-                    except Exception:
-                        _eff_threshold = float(threshold)
+                except Exception:
+                    _eff_threshold = float(threshold)
+                    _enforce_heartbeat = False
+                if _task_hb_epoch is not None:
                     _heartbeat_alive = (now - float(_task_hb_epoch)) <= _eff_threshold
                 # 与 has_recent_activity 同口径：窗口内（age <= threshold）仍有进展。
                 no_activity = (_progress_age is None
@@ -3940,10 +3946,17 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                         _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
         except Exception:
             continue
-        # Issue #5165 双轨判活：仅「无 stdout 进展」且「无新心跳」才判无进展回炉。
+        # Issue #5165 双轨判活：仅「无真实进展」且「无新心跳」才判无进展回炉。
         # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，
-        # 退化为旧 stdout 口径；有新鲜心跳则跳过。
-        if repeated is None and not (no_activity and not _heartbeat_alive):
+        # 兼容窗口（HEARTBEAT_ENFORCE_AFTER 默认关闭）退化为旧 stdout 口径。
+        # 窗口结束（开关打开）后恢复 #4902 语义：runtime 心跳缺失也算 stalled——
+        # 这是有意的口径收敛：旧 `not _stall.get("stalled")` 短路在兼容窗口内会把
+        # 「缺心跳字段」误当 stalled，与 AC4 冲突；现改由开关控制、默认关闭。
+        _legacy_heartbeat_stall = bool(
+            _enforce_heartbeat and _task_hb_epoch is None and _stall.get("stalled"))
+        if (repeated is None
+                and not (no_activity and not _heartbeat_alive)
+                and not _legacy_heartbeat_stall):
             continue
         errs = parse_task_errors(errors)
         if not enabled:
