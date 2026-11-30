@@ -49,6 +49,18 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
     不再按单仓拆任务：10s 去抖窗口把一次批量绑定的多个仓库合并成一次
     mode=all 分析，AI 一次拿到全部关联仓库，逐个分析并回传。
     """
+    # legacy 组织没有组织仓库/场景，先不排队分析；升级后再由用户触发。
+    try:
+        from src.domains.mgmt.org_provision import org_hub_capabilities
+        from src.domains.mgmt.user.org_db import get_org
+
+        _org = get_org(org_id)
+        if not _org or org_hub_capabilities(_org).get("upgrade_required"):
+            return
+    except Exception as exc:  # noqa: BLE001 - 能力探测失败不阻断绑定
+        log.warning(f"org repo map capability check failed org={org_id}: {exc}")
+        return
+
     def _run():
         try:
             from src.domains.mgmt import org_analysis

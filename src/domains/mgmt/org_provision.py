@@ -113,6 +113,8 @@ def org_hub_capabilities(org: dict | None) -> dict:
         binding
         and str(binding.get("org_id") or "") == org_id
         and int(binding.get("is_org_repo") or 0) == 1
+        # 组织仓库必须已托管（webhook 已注册），否则分析任务没有可回调载体。
+        and int(binding.get("webhook_id") or 0) > 0
     )
     scene_ready = False
     if repo_key and scene_id:

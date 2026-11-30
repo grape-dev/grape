@@ -207,7 +207,7 @@
                     >
                     <span class="org-repo__meta">{{ repo.full_name || repo.repo_key }}</span>
                     <span class="org-repo-map__branch" @click.stop>
-                      <template v-if="canManageRepos">
+                      <template v-if="canManageRepos && canUseOrgHub">
                         <AGLazySelect
                           :model-value="repo.analysis_branch || ''"
                           :options="bindableBranchList(repo)"
@@ -279,9 +279,10 @@
                       {{ t('detail.repo_map_view') }}
                     </AGButton>
                     <AGButton
+                      v-if="canUseOrgHub"
                       size="sm"
                       variant="plain"
-                      :disabled="mapRunning || !canUseOrgHub"
+                      :disabled="mapRunning"
                       @click="analyzeOneMap(repoMapItem(repo) || { repo_key: repo.repo_key })"
                     >
                       {{
@@ -971,9 +972,11 @@ const mapBusy = ref(false)
 const upgradingOrg = ref(false)
 const upgradeOrgError = ref('')
 // 历史组织没有组织中枢：分析/下派入口必须先升级，不能用普通分析按钮硬试。
-const canUseOrgHub = computed(
-  () => !!(detail.value && detail.value.capabilities && detail.value.capabilities.org_pipeline)
-)
+const canUseOrgHub = computed(() => {
+  // 滚动升级兼容：旧后端不返回 capabilities 时保持原有入口，不要把分析入口误隐藏。
+  if (!detail.value || !detail.value.capabilities) return true
+  return !!detail.value.capabilities.org_pipeline
+})
 const canUpgradeOrg = computed(
   () =>
     !!(detail.value && detail.value.upgrade_required && !detail.value.is_personal) &&

@@ -750,7 +750,7 @@ def test_full_org_capabilities_enabled(monkeypatch):
         provision_status="ready",
     )
     monkeypatch.setattr(org_provision, "get_managed_repo_binding", lambda key: {
-        "repo_key": key, "org_id": org_id, "is_org_repo": 1,
+        "repo_key": key, "org_id": org_id, "is_org_repo": 1, "webhook_id": 1,
     })
     monkeypatch.setattr(
         "src.domains.mgmt.pipeline_config.get_pipeline_config",
@@ -763,3 +763,55 @@ def test_full_org_capabilities_enabled(monkeypatch):
     assert caps["upgrade_required"] is False
     assert caps["capabilities"]["org_pipeline"] is True
     assert caps["capabilities"]["repo_map_analysis"] is True
+
+
+def test_legacy_org_with_old_null_columns_is_compatible():
+    """arch-weekly-11 之前老组织行可能是 NULL 列；能力视图必须安全降级。"""
+    from src.domains.mgmt.org_provision import org_hub_capabilities
+    from src.domains.mgmt.user.org_db import get_org
+
+    org_id = _seed_team_org()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE organization SET org_repo_key=NULL, org_scene_id=NULL, "
+            "provision_status=NULL, provision_error=NULL WHERE id=?",
+            (org_id,),
+        )
+        db.commit()
+    caps = org_hub_capabilities(get_org(org_id))
+    assert caps["org_mode"] == "legacy"
+    assert caps["upgrade_required"] is True
+    assert caps["capabilities"]["org_repo"] is False
+
+
+def test_legacy_org_link_does_not_schedule_analysis(monkeypatch):
+    from src.domains.mgmt.routes import org_repos
+    from src.domains.mgmt import org_analysis
+
+    org_id = _seed_team_org()
+    called = []
+    monkeypatch.setattr(org_analysis, "schedule_all_analysis",
+                        lambda *a, **k: called.append(1))
+    org_repos._schedule_repo_map_analysis(org_id, REPO_KEY, UID)
+    assert called == []
+
+
+def test_ready_without_hub_does_not_short_circuit_provision(monkeypatch):
+    """ready 但缺中枢时，provision 必须真正进入补缺口流程，而不是直接返回。"""
+    from src.domains.mgmt import org_provision
+    from src.domains.mgmt.user.org_db import get_org, update_org_provision_fields
+
+    org_id = _seed_team_org()
+    update_org_provision_fields(org_id, provision_status="ready")
+    called = []
+
+    def _stop(org):
+        called.append(org_id)
+        raise RuntimeError("stop-before-vcs")
+
+    monkeypatch.setattr(org_provision, "_create_org_repo", _stop)
+    result = org_provision._provision_org_impl(org_id)
+    assert called == [org_id]
+    assert result["provision_status"] == "failed"
+    assert (get_org(org_id) or {}).get("provision_status") == "failed"
