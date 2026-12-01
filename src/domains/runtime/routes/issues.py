@@ -317,6 +317,8 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
         if not (parts and parts[0].isdigit()):
             continue
         pr_num = int(parts[0])
+        if not pr_num:          # `#pr_0_*` / `#pr_000_*`：旧口径整行丢弃，不得生成 0 号卡片
+            continue
         _pr_counts[parts[0]] = _pr_counts.get(parts[0], 0) + 1
         _ev = {
             "seq": r[0], "issue_id": iid, "event_type": r[2],
