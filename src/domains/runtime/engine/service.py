@@ -7387,6 +7387,20 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         return revive_timeout_task(task_id, fallback_text or "", exit_code, usage=usage or {})
     if _st in TASK_TERMINAL_STATUSES:
         return False
+    # 交接闸门（与 /api/tasks/complete 同口径）：流已经结束，再拦也没有意义——
+    # 缺交接 → 立即告警（alert_at=1），然后**照常收尾**，不把任务挂在 running。
+    try:
+        from src.domains.runtime import handoff_guard as _hg
+        _rep = _hg.check_task_handoff(task)
+        if _rep.get("status") == _hg.STATUS_MISSING:
+            _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
+            if _miss.get("escalate"):
+                _hg.notify_missing_handoff(task, _rep)
+            log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
+                     f"(attempt={_miss.get('attempt')}, alerted={_miss.get('escalate')}, "
+                     f"node={_rep.get('node')})")
+    except Exception as e:  # noqa: BLE001 - 闸门异常不得阻断正常收尾
+        log.warning(f"finalize_by_stream_end: handoff gate skipped task={task_id}: {e}")
     result_text = fallback_text or ""
     if task.get("self_reported") == 1 and task.get("result_text"):
         _stored = task.get("result_text") or ""

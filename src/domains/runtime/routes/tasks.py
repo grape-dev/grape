@@ -691,7 +691,7 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         c = db.cursor()
         c.execute("SELECT id, repo_key, status, self_reported, agent_type, issue_id, "
                   "skill, prompt, result_text, env_extra, runtime_id, "
-                  "event_seq, started_at, created_at "
+                  "event_seq, started_at, created_at, server_url "
                   "FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
     if not row:
@@ -705,7 +705,9 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                   "result_text": row[8] or "", "env_extra": row[9] or "",
                   "runtime_id": row[10] or 0,
                   "event_seq": row[11] or 0,
-                  "started_at": row[12] or "", "created_at": row[13] or ""}
+                  "started_at": row[12] or "", "created_at": row[13] or "",
+                  # 交接告警深链要用的公网基址（agent 回连地址）
+                  "server_url": row[14] or ""}
 
     if is_worker_session(user):
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:
@@ -790,6 +792,31 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
             log.warning(f"task {task_id} overwrite audit log failed: {_au}")
         return {"ok": True, "task_id": task_id, "status": _status, "overwritten": True,
                 "artifacts_warnings": _gate_warnings}
+
+    # 交接闸门：缺交接的**第一次**自报不算成功——不落终态、不写 self_reported，
+    # 任务留在 running（agent 还在同一会话里，可立刻补动作），响应 ok:false + 引导语。
+    # 同一条链第二次命中 → 立即告警，并且**不再阻拦**：agent 已经拿到过一次引导，
+    # 用户进界面也帮不上 A2A，放行让它正常完成，只是把异常报出来。
+    if _handoff and _handoff.get("status") == "missing" \
+            and _status not in _svc.TASK_TERMINAL_STATUSES:
+        _miss = {"attempt": 0, "escalate": False, "notified": False}
+        try:
+            from src.domains.runtime import handoff_guard as _hg
+            _miss.update(_hg.register_missing_handoff(_gate_task) or {})
+            if _miss.get("escalate"):
+                _miss["notified"] = _hg.notify_missing_handoff(_gate_task, _handoff)
+        except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
+            log.warning(f"handoff gate failed task={task_id}: {_he}")
+        if not _miss.get("escalate"):
+            return {"ok": False, "task_id": task_id, "status": "handoff_required",
+                    "self_reported": False, "attempt": _miss.get("attempt") or 0,
+                    "escalated": False, "notified": False,
+                    "artifacts_warnings": _gate_warnings, "handoff": _handoff}
+        # 已升级：继续走正常完成路径（自报被接受），响应里带上 escalated 标记
+        _handoff = dict(_handoff or {}, escalated=True,
+                        notified=bool(_miss.get("notified")))
+        _handoff_kv = {"handoff": _handoff}
+
     # 单信号（C，stream-end-finalize-single-signal-design.md）：
     # 自报 = 记录权威结构化结论（产物而非闸门）；终态由引擎流结束(finalize_by_stream_end)定案。
     # 若流结束已先定案（completed/failed）→ 宽限窗内幂等补挂/受控提升。

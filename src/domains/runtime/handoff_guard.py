@@ -57,6 +57,11 @@ STATUS_NOT_REQUIRED = "not_required"
 STATUS_OK = "ok"
 STATUS_MISSING = "missing"
 
+# 缺交接自报的「第二次」升级（写 agent_tasks.errors 结构化条目，不新增列/状态）
+HANDOFF_MISSING_CODE = "HANDOFF_MISSING"
+HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
+ESCALATE_AT = 2
+
 
 def _rt():
     """runtime 域连接（issue/events/agent_tasks 归 runtime；三库拓扑专用句柄）。"""
@@ -305,3 +310,120 @@ def guard_context_from_task(task: dict) -> dict:
         "started_at": task.get("started_at") or "",
         "created_at": task.get("created_at") or "",
     }
+
+
+def event_detail_url(task: dict) -> str:
+    """任务 → 事件详情页深链（前端路由 #event/<seq>）。
+
+    前端是 hash 路由，且**仓库必须放在路径里**：/app/<owner>/<repo>/#event/<seq>
+    （/grape/ 是官网静态站，/app/... 才是平台壳；只给 #event/<seq> 会被登录/仓库上下文
+    吞掉，落到工作台首页）。
+    """
+    seq = int((task or {}).get("event_seq") or 0)
+    base = str((task or {}).get("server_url") or "").strip().rstrip("/")
+    if not base or seq <= 0 or "/" not in base:
+        return ""
+    owner, repo = "", ""
+    try:
+        from src.kernel.repo_key import split_owner_repo
+
+        owner, repo = split_owner_repo(str((task or {}).get("repo_key") or ""))
+    except Exception:  # noqa: BLE001 - 只影响链接，不影响告警
+        pass
+    if not owner or not repo:
+        return ""
+    from urllib.parse import quote
+
+    return f"{base}/app/{quote(owner)}/{quote(repo)}/#event/{seq}"
+
+
+def register_missing_handoff(task: dict, alert_at: int = ESCALATE_AT) -> dict:
+    """记一次「自报完成但缺交接」，返回 {attempt, escalate}。
+
+    计数落在 agent_tasks.errors 的结构化条目里（与 TRANSIENT_RETRY 同一套写法），
+    不新增列、不新增状态。第 alert_at 次命中且尚未升级过 → escalate=True，
+    并落 HANDOFF_ALERTED 标记，保证同一条失败链只告警一次。
+
+    alert_at：端点路径传 2（第一次给引导、第二次升级）；流结束路径传 1
+    （流已经结束，引导没有意义，直接升级）。
+    """
+    task_id = str((task or {}).get("id") or "")
+    out = {"attempt": 0, "escalate": False}
+    if not task_id:
+        return out
+    try:
+        from src.domains.runtime.engine.transient_retry import (
+            _append_task_error, parse_task_errors)
+    except Exception as e:  # noqa: BLE001 - 计数失败不阻断自报流程
+        log.warning(f"[handoff-guard] marker helpers unavailable task={task_id}: {e}")
+        return out
+    try:
+        db, lock = _rt()
+        with lock:
+            row = db.cursor().execute(
+                "SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        attempt, alerted = 0, False
+        for entry in parse_task_errors(row[0] if row else None):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("error_code") == HANDOFF_MISSING_CODE:
+                attempt = max(attempt, int(entry.get("attempt") or 0))
+            elif entry.get("error_code") == HANDOFF_ALERTED_CODE:
+                alerted = True
+        attempt += 1
+        _append_task_error(task_id, {
+            "error_code": HANDOFF_MISSING_CODE, "attempt": attempt,
+            "at": _now_iso(),
+        })
+        out["attempt"] = attempt
+        if attempt >= int(alert_at or ESCALATE_AT) and not alerted:
+            _append_task_error(task_id, {
+                "error_code": HANDOFF_ALERTED_CODE, "attempt": attempt,
+            })
+            out["escalate"] = True
+        return out
+    except Exception as e:  # noqa: BLE001 - 计数/落标记失败绝不影响自报与告警主流程
+        log.warning(f"[handoff-guard] register missing handoff failed task={task_id}: {e}")
+        return out
+
+
+def notify_missing_handoff(task: dict, report: dict) -> bool:
+    """缺交接升级告警：给 Issue 归属人发固定文案（渠道无关，飞书只是其中一渠）。"""
+    try:
+        from src.domains.runtime.im.notify import notify_issue_event
+
+        repo_key = str((task or {}).get("repo_key") or "")
+        ident = _issue_ident((task or {}).get("issue_id"))
+        if not repo_key or not ident:
+            return False
+        node = str((report or {}).get("node") or (task or {}).get("agent_type") or "")
+        target = str((report or {}).get("target_agent") or "")
+        text = (
+            "该任务已连续 2 次自报完成，但既没交下一棒、也没挂待审核/待澄清，"
+            f"平台不会自动推进，请人工处理。\n"
+            f"仓库：{_repo_full(repo_key)} / Issue：#{ident} / 节点：{node}"
+            f"{('（下一棒 ' + target + '）') if target else ''}"
+        )
+        url = event_detail_url(task)
+        notify_issue_event(repo_key, int(ident), "handoff_alert", text, event_url=url)
+        log.warning(f"[handoff-guard] escalate alert sent repo={repo_key} issue=#{ident} "
+                    f"node={node} task={task.get('id')} url={url or '-'}")
+        return True
+    except Exception as e:  # noqa: BLE001 - 告警失败不影响自报流程
+        log.warning(f"[handoff-guard] escalate alert failed task={(task or {}).get('id')}: {e}")
+        return False
+
+
+def _repo_full(repo_key: str) -> str:
+    try:
+        from src.kernel.repo_key import from_repo_key
+
+        return from_repo_key(repo_key) or repo_key
+    except Exception:
+        return repo_key
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
