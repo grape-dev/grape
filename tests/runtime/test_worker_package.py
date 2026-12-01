@@ -873,6 +873,54 @@ class TestRuntimeStateExclusion:
                      "grape-worker/VERSION", "grape-worker/pyproject.toml"):
             assert wp._tar_filter(ti(name)) is not None, f"不应排除: {name}"
 
+    def test_manifest_ignores_backup_artifacts(self):
+        """原位改树留下的 .bak/.orig/.rej/~ 残留不得进入清单指纹。
+
+        2026-12-01 Windows 安装事故：一台主控的 src/domains 下留了 5 个
+        `*.py.bak-<ts>` 备份（不是 git 跟踪文件），清单哈希因此与另一台分叉 →
+        `/install/latest` 回一份版本、下载包里的 VERSION 是另一份，安装必报
+        "expected VERSION=... but got ..."。
+        """
+        import src.kernel.worker_package as wp
+
+        before = wp._manifest_version()
+        eng_dir = os.path.join(wp.ROOT, "src", "domains", "runtime", "engine")
+        created = []
+        try:
+            os.makedirs(eng_dir, exist_ok=True)
+            for fname in ("service.py.bak-20261201163139", "agent.py.orig", "probe.py.rej"):
+                fp = os.path.join(eng_dir, fname)
+                with open(fp, "w", encoding="utf-8") as fh:
+                    fh.write("# 原位改树备份残留\n")
+                created.append(fp)
+            assert wp._manifest_version() == before, "备份残留不应影响代码指纹"
+        finally:
+            for fp in created:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+        assert wp._manifest_version() == before
+
+    def test_backup_artifacts_filtered_from_tar(self):
+        """打包同样要排掉备份残留，否则会把 .bak 发到 worker 机器上。"""
+        import tarfile
+
+        import src.kernel.worker_package as wp
+
+        def ti(name):
+            return tarfile.TarInfo(name)
+
+        for name in ("grape-worker/src/domains/runtime/engine/service.py.bak-20261201163139",
+                     "grape-worker/src/domains/runtime/im/notify.py.orig",
+                     "grape-worker/src/domains/runtime/routes/tasks.py.rej",
+                     "grape-worker/src/domains/runtime/engine/agent.py~"):
+            assert wp._tar_filter(ti(name)) is None, f"备份残留不应进包: {name}"
+        for name in ("grape-worker/src/domains/runtime/engine/service.py",
+                     "grape-worker/pyproject.toml",
+                     "grape-worker/src/domains/runtime/config/models.json"):
+            assert wp._tar_filter(ti(name)) is not None, f"不应误排: {name}"
+
     def test_built_package_contains_no_runtime_state(self):
         """真打一个包，断言包内无 data/ 等运行期状态条目（M2 验收）。"""
         from src.kernel.worker_package import build_package
