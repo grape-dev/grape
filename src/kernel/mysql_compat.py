@@ -264,6 +264,9 @@ _CREATE_UNIQUE_INDEX_RE = re.compile(
 _CREATE_INDEX_RE = re.compile(
     r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)\s+ON\s+(\w+)\s*\((.+?)\)\s*(?:WHERE\s+(.+))?\s*$", re.I
 )
+# 仅用于判定是否 UNIQUE：以语句头锚定，避免列名含 unique 或前导空白
+# 被 `"UNIQUE" in sql.upper()` 子串判定误加唯一约束（Issue #5182 Nit）。
+_CREATE_INDEX_HEAD_RE = re.compile(r"^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b", re.I)
 _CREATE_INDEX_WHERE_RE = re.compile(r"\bWHERE\b", re.I)
 _PRAGMA_IGNORE_RE = re.compile(
     r"^\s*PRAGMA\s+(journal_mode|busy_timeout|synchronous|foreign_keys|locking_mode|cache_size|wal_autocheckpoint|temp_store)",
@@ -359,7 +362,7 @@ def execute_create_index_if_not_exists(raw_cursor, sql: str) -> bool:
     m = _CREATE_INDEX_RE.match(sql)
     if not m:
         return False
-    unique = "UNIQUE " if "UNIQUE" in sql.upper() and not sql.upper().startswith("CREATE INDEX") else ""
+    unique = "UNIQUE " if _CREATE_INDEX_HEAD_RE.match(sql).group(1) else ""
     idx, tbl, cols = m.group(1), m.group(2), m.group(3)
     # MySQL 不支持部分索引（WHERE 子句），降级为全列唯一索引。
     # m.group(4) 是 WHERE 子句，MySQL 端丢弃不用。

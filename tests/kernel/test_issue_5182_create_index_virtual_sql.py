@@ -72,3 +72,17 @@ def test_virtual_sql_raises_other_errors():
 def test_unrelated_sql_not_claimed():
     raw = _FakeRawCursor()
     assert run_virtual_sql(raw, "SELECT 1") is False
+
+def test_virtual_sql_leading_whitespace_plain_index_stays_plain():
+    """前导空白 + 列名含 unique 不得被误判为 UNIQUE（Issue #5182 Nit）。"""
+    raw = _FakeRawCursor(exists=False)
+    run_virtual_sql(raw, "  CREATE INDEX IF NOT EXISTS idx_run ON t(unique_flag)")
+    created = raw.created()[0]
+    assert created.lstrip().startswith("CREATE INDEX"), created
+    assert "CREATE UNIQUE INDEX" not in created.upper(), created
+
+
+def test_virtual_sql_unique_index_keeps_unique():
+    raw = _FakeRawCursor(exists=False)
+    run_virtual_sql(raw, "CREATE UNIQUE INDEX IF NOT EXISTS idx_run ON t(run_id)")
+    assert raw.created()[0].lstrip().startswith("CREATE UNIQUE INDEX")
