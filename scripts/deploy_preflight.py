@@ -427,6 +427,18 @@ def _looks_like_gateway(text: str) -> bool:
     return bool(re.search(r"\bserver\s*\{", text) or re.search(r"\bproxy_pass\b", text))
 
 
+# Issue #5182 QA 复审（Optional）：在场性校验只对四进程拓扑有意义。已废弃的三进程
+# 38080–38082 布局（deploy/nginx-grape.conf）自身没有 /api/chat、/api/dashboard 等
+# 前缀，这些请求本就落单入口兜底 location /（不是裸 404）；按四进程口径点名会产出
+# 6 条不可执行的 WARN。标记取该文件自带的废弃标注，或显式三进程端口注释。
+_DEPRECATED_LAYOUT_MARKERS = ("[DEPRECATED]", "三进程 38080-38082", "three-process 38080-38082")
+
+
+def _is_deprecated_three_process(text: str) -> bool:
+    """该网关文件是否属于已废弃的三进程布局（在场性校验不适用）。"""
+    return any(marker in text for marker in _DEPRECATED_LAYOUT_MARKERS)
+
+
 @dataclass
 class NginxSource:
     label: str
@@ -575,15 +587,16 @@ def check_upstream_role_sources(sources: list[NginxSource],
         # Issue #5182 QA 复审 O1（存在性校验）：四进程网关按 GATEWAY_REQUIRED_LOCATION_PREFIXES
         # 逐前缀点名缺失——上面 hints 循环只校验「已存在」的 location，模板整块漏映射时
         # 原实现零输出、静默通过（cluster 曾缺 /api/runs/ 时预检无任何提示）。
-        present = {_normalized_pattern(loc) for loc in locations}
-        for prefix, role in GATEWAY_REQUIRED_LOCATION_PREFIXES:
-            if any(p.startswith(prefix) for p in present):
-                continue
-            warnings.append(
-                f"{src.label}: 网关配置缺少 location {prefix}（期望 → {role}）——"
-                "该拓扑下请求会落兜底 location / 造成网关层裸 404（Issue #5182）")
-            file_results.append(f"{src.label}: WARN(缺 location {prefix})")
-
+        # 已废弃三进程布局不适用（见 _is_deprecated_three_process）。
+        if not _is_deprecated_three_process(src.text):
+            present = {_normalized_pattern(loc) for loc in locations}
+            for prefix, role in GATEWAY_REQUIRED_LOCATION_PREFIXES:
+                if any(p.startswith(prefix) for p in present):
+                    continue
+                warnings.append(
+                    f"{src.label}: 网关配置缺少 location {prefix}（期望 → {role}）——"
+                    "该拓扑下请求会落兜底 location / 造成网关层裸 404（Issue #5182）")
+                file_results.append(f"{src.label}: WARN(缺 location {prefix})")
 
     for src in gateway_files:
         upstreams = parse_upstreams(src.text)
