@@ -7684,6 +7684,31 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 else:
                     log.info(f"repogit: no archived bundle to recover "
                              f"{repo_key} issue={issue_num} agent={agent_type}")
+            # Issue #5266：红线 commit 回放（分支 ref 复用 / bundle fetch+reset）之后，
+            # 自动对账 archive 的 dirty.patch：优先 git apply，冲突保留 .rej 现场并显式
+            # 告警；回执写回重置记录，下一轮 inject_reset_context 注入结构化行动项。
+            # 仅作者类 agent 的新建基线 worktree 执行，不动 inspector 审查基线。
+            if (not reuse and not foreign_kept and not _baseline_checkout
+                    and not is_inspector_agent(agent_type)):
+                try:
+                    from src.domains.runtime.engine.worktree_guard import (
+                        reconcile_archived_dirty_patch as _reconcile_dirty_patch)
+                    _dpr = _reconcile_dirty_patch(
+                        issue_dir, repo_key, issue_num, agent_type, token=token)
+                    _dpr_status = str(_dpr.get("status") or "")
+                    if _dpr_status == "clean":
+                        log.warning(
+                            f"repogit: archived dirty.patch auto-applied "
+                            f"{repo_key} issue={issue_num} agent={agent_type} "
+                            f"files={_dpr.get('file_count', 0)}")
+                    elif _dpr_status == "conflict":
+                        log.warning(
+                            f"repogit: archived dirty.patch conflict (scene kept) "
+                            f"{repo_key} issue={issue_num} agent={agent_type} "
+                            f"conflict_files={', '.join(_dpr.get('conflict_files') or [])}")
+                except Exception as _dpr_e:  # noqa: BLE001 - 对账失败不阻断建树
+                    log.warning(f"repogit: dirty.patch reconcile error "
+                                f"{repo_key} issue={issue_num}: {_dpr_e}")
             # Issue #5044：工作区可能因目录消失/重置被重建（ensure 入口已识别并
             # 重建 worktree）；此处检测 .skills 等平台物化目录缺失并从最近快照
             # 恢复，恢复结果写日志与重置记录（下一轮可区分已找回/未找回）。
