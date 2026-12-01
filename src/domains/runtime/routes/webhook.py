@@ -354,10 +354,12 @@ def _handle_repo_deleted(repo: str, provider: str, trigger_detail: str) -> dict:
 from src.api.a2a_context import a2a_context_key as _a2a_context_key
 from src.api.a2a_context import a2a_event_context_key as _a2a_event_context_key
 from src.api.a2a_skip_nodes import (
+    DEPLOY_TARGET_AGENTS as _DEPLOY_TARGET_AGENTS,
     REJECT_FORWARD_SKIP as _REJECT_FORWARD_SKIP,
     attach_skipped_nodes as _attach_skipped_nodes,
     build_skipped_nodes_notice as _build_skipped_nodes_notice,
     compute_skipped_nodes as _compute_skipped_nodes,
+    is_deploy_class as _is_deploy_class,
     is_legal_forward_skip as _is_legal_forward_skip,
 )
 
@@ -1743,28 +1745,6 @@ def _resolve_a2a_current_stage(repo_key: str, issue_number) -> str:
     except Exception as e:
         log.warning(f"A2A #2792: read stage for skipped_nodes failed: {e}")
         return ""
-
-
-def _resolve_issue_labels_for_skip(repo_key: str, issue_number,
-                                   timeout: float = 3.0) -> list:
-    """Issue #5183：best-effort 读 Issue 标签，供合法跳步白名单判定 deploy 类。
-
-    仅在「目标为部署落点 sre 且源节点不是 issue（组合兜底未命中）」时才调用，
-    避免每次普通跳步都触发 VCS 外呼；失败/超时一律返回空列表（按未命中处理，
-    保守保留提醒评论）。
-    """
-    try:
-        from src.api.a2a_terminal_guard import (
-            fetch_issue_for_guard, normalize_labels)
-        issue = fetch_issue_for_guard(
-            repo_key, native_issue_number(issue_number), timeout=timeout)
-        if not issue:
-            return []
-        return normalize_labels(issue.get("labels"))
-    except Exception as e:
-        log.warning(f"A2A #5183: read issue labels for legal-skip failed "
-                    f"issue=#{issue_number}: {e}")
-        return []
 
 
 def _skipped_nodes_notice_timeout() -> float:
@@ -4646,22 +4626,31 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _scene_ck.get("nodes") or [],
                 _skip_current_stage,
                 agent_name)
-        # Issue #5183：合法跳步白名单——部署/发布类前向跳步（典型 issue→sre）
-        # 仍照常落 `skipped_nodes` 事件链，但不再发用户可见提醒评论。
-        # 判定优先级：场景 next/skip 声明 > Issue 类别/标签（deploy）> 源/目标组合。
+        # Issue #5183：合法跳步白名单——部署/发布类前向跳步（典型 issue→sre
+        # 且 Issue 命中 deploy 标签/标题）仍照常落 `skipped_nodes` 事件链，但不再
+        # 发用户可见提醒评论。deploy 证据是必要条件，单独 issue→sre 组合不豁免。
         if _skipped_nodes:
             _skip_labels: list = []
-            if (str(agent_name or "").strip() in ("sre",)
-                    and str(_skip_current_stage or "").strip() != "issue"):
-                # 组合兜底未命中的目标 sre 路径，才需读 deploy 标签判定
-                _skip_labels = _resolve_issue_labels_for_skip(repo_key, issue_number)
+            _skip_target_is_deploy = (
+                str(agent_name or "").strip() in _DEPLOY_TARGET_AGENTS)
+            if _skip_target_is_deploy:
+                # 仅目标为部署落点时才读标签（复用巡检路径的同一实现）。
+                try:
+                    from src.api.watchdog_redispatch_guard import load_issue_labels
+                    _skip_labels = load_issue_labels(repo_key, issue_number) or []
+                except Exception as e:
+                    log.warning(f"A2A #5183: read issue labels failed "
+                                f"issue=#{issue_number}: {e}")
+                    _skip_labels = []
             _skip_title = ""
-            try:
-                from src.api.issues_center import _get_issue_title
-                _skip_title = _get_issue_title(
-                    repo_key, native_issue_number(issue_number)) or ""
-            except Exception:
-                _skip_title = ""
+            if _skip_target_is_deploy and not _is_deploy_class(_skip_labels):
+                # 标签未命中时才读标题兜底（零 API、读本地事件，按需触发）。
+                try:
+                    from src.api.issues_center import _get_issue_title
+                    _skip_title = _get_issue_title(
+                        repo_key, native_issue_number(issue_number)) or ""
+                except Exception:
+                    _skip_title = ""
             _legal_skip = _is_legal_forward_skip(
                 _scene_ck.get("nodes") or [], _skip_current_stage, agent_name,
                 labels=_skip_labels, issue_title=_skip_title)
@@ -4670,9 +4659,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                          f"agent={agent_name} skipped={_skipped_nodes}) — "
                          f"annotated in payload, user notice suppressed")
         # 案 1 开关位（默认关闭）：打开后前向越站直接 422 拒绝、不建事件、不发提醒。
-        # 合法跳步白名单内的前向跳步不受案 1 开关限制（Issue #5183）。
+        # 本单不改案 1 门（Spec 明言案 1 不实现），合法跳步白名单只作用于提醒路径。
         # 回滚方向 `_skipped_nodes` 恒为空，故不受本开关影响（Spec：回滚不受限）。
-        if _skipped_nodes and _REJECT_FORWARD_SKIP and not _legal_skip:
+        if _skipped_nodes and _REJECT_FORWARD_SKIP:
             log.info(f"A2A #2792: forward skip rejected (issue=#{issue_number} "
                      f"agent={agent_name} skipped={_skipped_nodes})")
             return _a2a_stamp_degraded(_a2a_skip_response(

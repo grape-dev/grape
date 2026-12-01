@@ -263,9 +263,13 @@ def test_rollback_hop_is_not_rejected_even_with_switch_on(client, posted, monkey
 
 # ── Issue #5183：合法跳步白名单（部署/发布类前向跳步不发提醒评论） ──
 
-def test_legal_issue_to_sre_skip_annotates_but_suppresses_notice(client, posted):
-    """issue→sre 部署类直交：skipped_nodes 仍落事件链，但不发提醒评论。"""
+def test_legal_issue_to_sre_skip_annotates_but_suppresses_notice(
+        client, posted, monkeypatch):
+    """issue→sre 且 deploy 标签：skipped_nodes 仍落事件链，但不发提醒评论。"""
     _set_stage("issue")
+    monkeypatch.setattr(
+        "src.api.watchdog_redispatch_guard.load_issue_labels",
+        lambda repo_key, issue_number: ["deploy"])
     r = client.post("/api/a2a", json=_body("sre"))
     assert r.status_code == 200, r.text
     data = r.json()
@@ -275,12 +279,25 @@ def test_legal_issue_to_sre_skip_annotates_but_suppresses_notice(client, posted)
     assert posted == [], "合法部署跳步不得在 Issue 讨论区插入提醒评论"
 
 
+def test_non_deploy_issue_to_sre_still_notifies(client, posted, monkeypatch):
+    """非 deploy 类 issue→sre：组合本身不豁免，提醒照发（负向回归）。"""
+    _set_stage("issue")
+    monkeypatch.setattr(
+        "src.api.watchdog_redispatch_guard.load_issue_labels",
+        lambda repo_key, issue_number: ["bug"])
+    r = client.post("/api/a2a", json=_body("sre"))
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["skipped_nodes"] == ["coding", "qa"], data
+    assert posted and posted[0][0] == ISSUE_NUM
+
+
 def test_deploy_label_upstream_to_sre_suppresses_notice(client, posted, monkeypatch):
     """deploy 标签 + 上游节点直交 sre：合法跳步，标注可查、不发评论。"""
     _set_stage("vod")
     monkeypatch.setattr(
-        "src.domains.runtime.routes.webhook._resolve_issue_labels_for_skip",
-        lambda repo_key, issue_number, timeout=3.0: ["deploy"])
+        "src.api.watchdog_redispatch_guard.load_issue_labels",
+        lambda repo_key, issue_number: ["deploy"])
     r = client.post("/api/a2a", json=_body("sre"))
     assert r.status_code == 200, r.text
     data = r.json()
@@ -294,8 +311,8 @@ def test_non_deploy_upstream_to_sre_still_notifies(client, posted, monkeypatch):
     """非 deploy 类、源节点非 issue 的 sre 越站：白名单不命中，提醒照发。"""
     _set_stage("vod")
     monkeypatch.setattr(
-        "src.domains.runtime.routes.webhook._resolve_issue_labels_for_skip",
-        lambda repo_key, issue_number, timeout=3.0: ["bug"])
+        "src.api.watchdog_redispatch_guard.load_issue_labels",
+        lambda repo_key, issue_number: ["bug"])
     r = client.post("/api/a2a", json=_body("sre"))
     assert r.status_code == 200, r.text
     data = r.json()
@@ -311,12 +328,15 @@ def test_illegal_forward_skip_still_notifies(client, posted):
     assert posted and posted[0][0] == ISSUE_NUM
 
 
-def test_legal_deploy_skip_not_rejected_when_switch_on(client, posted, monkeypatch):
-    """合法部署跳步即使案 1 开关打开也不拒绝（白名单优先于越站拒绝）。"""
+def test_case1_switch_on_still_rejects_forward_skip(client, posted, monkeypatch):
+    """案 1 门本单不改：开关打开后所有前向越站仍 422（白名单只作用于提醒路径）。"""
     monkeypatch.setattr(
         "src.domains.runtime.routes.webhook._REJECT_FORWARD_SKIP", True)
     _set_stage("issue")
+    monkeypatch.setattr(
+        "src.api.watchdog_redispatch_guard.load_issue_labels",
+        lambda repo_key, issue_number: ["deploy"])
     r = client.post("/api/a2a", json=_body("sre"))
-    assert r.status_code == 200, r.text
-    assert r.json()["seq"] > 0
+    assert r.status_code == 422, r.text
+    assert r.json()["skipped"] == "forward_skip_rejected"
     assert posted == []
