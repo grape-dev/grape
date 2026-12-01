@@ -57,16 +57,36 @@ def _attach_node_scope_checks(nodes: list, repo_key: str,
     return result
 
 
+def _node_scope_suggestion(result: dict) -> str:
+    """不可解析节点给出可操作修法（Issue #5187）；可解析返回空串。"""
+    if result.get("ok"):
+        return ""
+    _scope = result.get("skill_scope") or result.get("actual_scope") or ""
+    _cands = list(result.get("rebind_candidates") or [])
+    _names = "、".join(
+        f"{c.get('skill_name')}({c.get('scope')})"
+        for c in _cands if isinstance(c, dict) and c.get("skill_name"))
+    _parts = []
+    if _scope == "user":
+        _parts.append("将技能 scope 调整为 repo")
+    _parts.append(
+        f"改绑 repo 或 official 级技能（可改绑为：{_names}）" if _names
+        else "改绑已存在的 repo 或 official 级技能")
+    _parts.append("在场景编辑中显式选择技能以落 skill_id")
+    return "；".join(_parts)
+
+
 def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
                      cache: dict | None = None) -> dict:
     """单节点技能可解析性前置判定（Issue #1721 / #1758）。
 
     判定统一委托给 ``scene_skill_scope.evaluate``：显式 skill_id 仍需 scope
-    校验（Issue #4041 起显式有效 skill_id 的 user 档放行；按名解析仍拒绝
-    user），失效 id 回退按名解析，查询异常按统一 fail-closed 策略处理。
+    校验（Issue #4041 起显式有效 skill_id 的 user 档放行；按名解析对 owner
+    可用的显式绑定放行，见 Issue #5187），失效 id 回退按名解析，查询异常按
+    统一 fail-closed 策略处理。
     返回 {resolvable, skill_scope, skill_owner, is_user_skill,
     scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,
-    expected_scope,reason}}。
+    expected_scope,reason,suggestion,rebind_candidates}}。
     """
     from src.api.scene_skill_scope import evaluate
     result = evaluate(node, repo_key, "repo", scene_id=scene_id,
@@ -96,6 +116,10 @@ def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
             "is_user_skill": _is_user,
             "expected_scope": result.get("expected_scope") or "repo",
             "reason": result.get("reason") or "",
+            # Issue #5187：不可解析时透出可操作修法 + 结构化改绑候选，前端可直接渲染。
+            "source": result.get("source") or "",
+            "suggestion": _node_scope_suggestion(result),
+            "rebind_candidates": list(result.get("rebind_candidates") or []),
         },
     }
 

@@ -342,8 +342,5 @@
   "engine_priority_high": "高",
   "engine_priority_mid": "中",
   "engine_priority_low": "低",
-  "engine_priority_hint": "仅实例绑定生效：池内更高优先级引擎可接取时，本机不接该任务；未配置按最低档处理。",
-  "linked_repo_hosted": "已托管",
-  "linked_repo_unmanaged": "未托管",
-  "linked_repo_branch_fallback": "未托管仓库无法读取分支，已默认使用 main"
+  "engine_priority_hint": "仅实例绑定生效：池内更高优先级引擎可接取时，本机不接该任务；未配置按最低档处理。"
 }

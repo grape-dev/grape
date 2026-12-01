@@ -56,6 +56,7 @@ def _scan_row(table: str, row_id: int, ident: str, repo_key: str, uid: int,
               nodes_json: str) -> tuple:
     """返回 (changed, nodes, candidates)。candidates 为对照清单条目。"""
     from src.domains.mgmt.user.db import resolve_skill_id
+    from src.api.scene_skill_scope import _repo_owner_uid
     try:
         nodes = json.loads(nodes_json or "[]")
     except Exception as e:
@@ -63,6 +64,12 @@ def _scan_row(table: str, row_id: int, ident: str, repo_key: str, uid: int,
         return False, None, []
     if not isinstance(nodes, list):
         return False, None, []
+    # Issue #5187：显式 user 档绑定（owner 对仓库属主/操作者可用）也回填 skill_id。
+    # 归属账号候选：场景创建者/来源用户 + 仓库属主；取首个能按名命中 user 档的 id。
+    _uids = []
+    for _u in (int(uid or 0), int(_repo_owner_uid(repo_key or "") or 0)):
+        if _u and _u not in _uids:
+            _uids.append(_u)
     changed = False
     candidates = []
     for n in nodes:
@@ -71,7 +78,12 @@ def _scan_row(table: str, row_id: int, ident: str, repo_key: str, uid: int,
         name = str(n.get("skill") or "").strip()
         if not name or n.get("skill_id"):
             continue
-        sid = int(resolve_skill_id(name, repo_key=repo_key or "", user_id=uid or 0) or 0)
+        sid = 0
+        for _u in (_uids or [0]):
+            sid = int(resolve_skill_id(name, repo_key=repo_key or "",
+                                       user_id=_u, allow_user=True) or 0)
+            if sid:
+                break
         candidates.append({"table": table, "row_id": row_id, "scene": ident,
                            "repo_key": repo_key, "tag": n.get("tag") or "",
                            "skill": name, "resolved_skill_id": sid,

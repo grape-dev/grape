@@ -106,6 +106,57 @@ def _get_scope_info_cached(skill_name: str, repo_key: str, cache: dict | None) -
     return info
 
 
+def _norm_uid(value) -> str:
+    """账号 id 归一：空/0/None 一律视为「不可用」，不作为 owner 依据。"""
+    text = str(value if value is not None else "").strip()
+    return "" if text.lower() in ("", "0", "none", "null") else text
+
+
+def _repo_owner_uid(repo_key: str) -> str:
+    """repo_key 的属主账号 id（owner 名 → grape_accounts.id），解析不到返回空。"""
+    if not repo_key:
+        return ""
+    try:
+        from src.kernel.repo_key import parse_repo_key
+        _provider, owner, _repo = parse_repo_key(repo_key) or ("", "", "")
+        if not owner:
+            return ""
+        from src.domains.mgmt.public import account_id_by_username_ci_any
+        return _norm_uid(account_id_by_username_ci_any(owner))
+    except Exception as e:  # noqa: BLE001 - 属主解析失败不阻断判定（按不可用处理）
+        log.info(f"scene_skill_scope: repo owner uid resolve failed ({repo_key}): {e}")
+        return ""
+
+
+def _scene_owner_uid(repo_key: str, scene_id: str) -> str:
+    """场景归属账号 id（created_by/user_id），解析不到返回空。"""
+    if not scene_id:
+        return ""
+    try:
+        from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
+        return _norm_uid(resolve_scene_owner_uid(repo_key or "", scene_id))
+    except Exception as e:  # noqa: BLE001 - 场景归属解析失败按不可用处理
+        log.info(f"scene_skill_scope: scene owner uid resolve failed "
+                 f"(scene={scene_id}): {e}")
+        return ""
+
+
+def owner_available(owner_id, repo_key: str = "", scene_id: str = "",
+                    operator_id=0) -> bool:
+    """user 档技能 owner 是否「对当前仓库属主/操作者可用」（Issue #5187）。
+
+    显式绑定放行的唯一依据：技能 owner 等于当前操作者、仓库属主或场景归属账号之一。
+    解析不到 owner 一律不可用，保持 fail-closed（不会因身份查询失败误放行）。
+    """
+    owner = _norm_uid(owner_id)
+    if not owner:
+        return False
+    candidates = {_norm_uid(operator_id), _repo_owner_uid(repo_key),
+                  _scene_owner_uid(repo_key, scene_id)}
+    candidates.discard("")
+    return owner in candidates
+
+
 def skill_agent_type_by_name(skill_name: str, repo_key: str = "") -> str:
     """Return the skill's agent_type (read-only, used for rebind suggestions)."""
     if not skill_name:
@@ -205,7 +256,7 @@ def _no_scene_result(node: dict, repo_key: str, cache: dict | None) -> dict:
 
 def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
              *, scene_id: str = "", on_error: str = "",
-             cache: dict | None = None) -> dict:
+             operator_id: str | int = "", cache: dict | None = None) -> dict:
     """Judge whether a scene node may reference its skill under scene scope.
 
     Returns ``{ok, skill, skill_id, actual_scope, skill_scope, owner,
@@ -215,11 +266,15 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
     targets (Issue #4041).
 
     ``source`` records the decision provenance: ``empty`` / ``disabled`` /
-    ``skill_id`` / ``name`` / ``unresolved`` / ``db_error`` /
-    ``invalid_skill_id`` / ``no_scene``.  The caller is deliberately not part of
-    the rule: name resolution rejects user-scope skills for everyone (including
-    the creator); only an explicit, valid ``skill_id`` with ``scope=user`` is
-    allowed (Issue #4041).
+    ``skill_id`` / ``name`` / ``name_user_owner`` / ``unresolved`` /
+    ``db_error`` / ``invalid_skill_id`` / ``no_scene``.
+
+    Issue #5187 explicit-binding rule: a scene node that explicitly names a
+    ``user``-scope skill is allowed when that skill's owner is available to the
+    current repo owner / operator / scene owner (``owner_available``).  This is
+    the "explicit binding" channel; generic name resolution that hits a personal
+    skill without such ownership evidence stays rejected (``source="name"``).
+    The explicit ``skill_id`` channel keeps the Issue #4041 allow rule.
 
     Issue #3788「无场景」语义载体：**仅** ``scene_scope is None``（派发侧显式入参）
     表示「Issue 未绑定任何场景」→ 不做 repo→user 拦截，返回 ``ok=True``、
@@ -305,6 +360,20 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
                 reason=f"技能 '{skill}' scope 与场景 scope 兼容")
         if info.get("found"):
             actual_scope = info.get("scope") or "user"
+            _owner = info.get("owner_id") or ""
+            if actual_scope == "user" and owner_available(
+                    _owner, repo_key, scene_id, operator_id):
+                # Issue #5187：显式绑定且 owner 对当前仓库属主/操作者可用 → 放行，
+                # 与 skill_id 通道（#4041）同口径；保留全仓共享风险说明。
+                return _result(
+                    node, expected_scope, ok=True, skill=skill,
+                    skill_id=info.get("skill_id") or 0,
+                    actual_scope="user", owner_id=_owner,
+                    source="name_user_owner",
+                    reason=(f"技能 '{skill}' 为个人技能（scope=user，owner={_owner}），"
+                            f"owner 对当前仓库属主/操作者可用，按显式绑定放行；"
+                            f"场景全仓共享，其他成员触发时也会执行该个人技能，"
+                            f"技能停用/删除后派发将失败；长期共享请改用仓库级技能"))
             return _mismatch(
                 node, expected_scope, skill, actual_scope,
                 skill_id=info.get("skill_id") or 0,
