@@ -317,9 +317,10 @@ Issue 对象字段：
 | scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
 | Path | `{issue_id}` int |
 | 出参 | `{"ok": true, "issue_id": ..., "status": "cancelled", "agents_cancelled": n}`；终态幂等 `already_cancelled: true` |
-| 返回 | 200；400 已完成不可取消；403；404 |
+| 返回 | 200；400 已完成不可取消；403 存在但非本人（`无权操作该需求：仅需求本人可取消`）；404 需求不存在 |
 
 > 取消即终止运行中 agent + 停流水线。
+> **Issue #5211 口径**：先按全局主键判存（不存在才 404），再判归属（非本人 403），与 `PUT /api/issues/{issue_id}/status` 一致——404 只表示记录不存在，不再把「无权限」掩盖成「不存在」。
 
 ### POST /api/issues/{issue_id}/resume — 恢复
 

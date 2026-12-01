@@ -18998,7 +18998,7 @@
           "issues"
         ],
         "summary": "Cancel issue (stop pipeline)",
-        "description": "Developer cancels the requirement from any stage: terminates agents and stops the pipeline.",
+        "description": "Developer cancels the requirement from any stage: terminates agents and stops the pipeline. Existence and ownership are checked separately: 404 only when the issue id does not exist; 403 when it exists but the caller is not its owner (system card user_id=0 stays cancellable by any user), `detail.message` states the missing permission (only the owner may cancel).",
         "operationId": "issues_cancel",
         "parameters": [
           {
@@ -38050,6 +38050,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "c492708e4",
-  "x-generated-at": "2026-12-01T02:06:39.207472+00:00"
+  "x-source-commit": "619790beb",
+  "x-generated-at": "2026-12-01T06:47:47.776508+00:00"
 }
