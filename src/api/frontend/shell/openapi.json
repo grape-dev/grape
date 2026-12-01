@@ -13889,7 +13889,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/agent-stats": {
@@ -13953,7 +13953,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/stats": {
@@ -13985,7 +13985,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/categories": {
@@ -14017,7 +14017,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/tag-suggest": {
@@ -14081,7 +14081,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/search": {
@@ -14135,7 +14135,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/by-id/{skill_id}/download": {
@@ -14202,7 +14202,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/by-id/{skill_id}": {
@@ -15754,7 +15754,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -15921,7 +15921,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/{scene_id}/pin": {
@@ -16057,7 +16057,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/engine-selector-preview": {
@@ -16141,7 +16141,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market": {
@@ -16297,7 +16297,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -16423,7 +16423,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}": {
@@ -16440,7 +16440,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
+              "type": "string",
               "title": "Market Id"
             }
           }
@@ -16476,7 +16476,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "put": {
         "tags": [
@@ -16661,7 +16661,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}/apply": {
@@ -16814,7 +16814,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}/experience": {
@@ -17621,7 +17621,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/{scene_id}/copy": {
@@ -18555,7 +18555,7 @@
           "tasks"
         ],
         "summary": "Self-report task complete",
-        "description": "Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.",
+        "description": "Agent self-reports completion of an execution instance. body.task_id takes priority; a session token falls back to session_key when task_id is absent, and the task must belong to that session (403 otherwise). A user-level caller needs task_id, or issue_number + node for an external node report. overwrite=true rewrites the stored terminal result via CAS on expected_result_text (409 on mismatch). Structured fields build a structured result_text.",
         "operationId": "tasks_complete",
         "requestBody": {
           "content": {
@@ -33810,6 +33810,23 @@
         "type": "object",
         "title": "GitHubOAuthConfig"
       },
+      "GlobalCredBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "cred_type": {
+            "type": "string",
+            "title": "Cred Type",
+            "default": "worker"
+          }
+        },
+        "type": "object",
+        "title": "GlobalCredBody",
+        "description": "小管理台发放全局级 worker 设备凭据（Issue #4422 global 收口的管理台 UI 通道）。"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -35574,6 +35591,17 @@
         ],
         "title": "ResetPasswordBody"
       },
+      "RevokeBody": {
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "RevokeBody"
+      },
       "RollbackBody": {
         "properties": {
           "version": {
@@ -36453,6 +36481,16 @@
           "client_version": {
             "type": "string",
             "title": "Client Version",
+            "default": ""
+          },
+          "overwrite": {
+            "type": "boolean",
+            "title": "Overwrite",
+            "default": false
+          },
+          "expected_result_text": {
+            "type": "string",
+            "title": "Expected Result Text",
             "default": ""
           }
         },
@@ -38012,6 +38050,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "54762bbe8",
-  "x-generated-at": "2026-11-30T11:56:50.822107+00:00"
+  "x-source-commit": "c492708e4",
+  "x-generated-at": "2026-12-01T02:06:39.207472+00:00"
 }
