@@ -20,6 +20,10 @@ click>=8.0
 fastapi>=0.100
 httpx>=0.24
 SQLAlchemy>=2.0
+# [沙箱迁移] cloud_worker 依赖（与 pyproject [worker]、WORKER_DEPS、两安装脚本同源）:
+# 平台 SDK + 网络代理。
+cubesandbox>=0.7
+requests>=2.31
 # Issue #666 (M4): codegraph (project-info analysis engine) is an npm platform
 # binary package @colbymchenry/codegraph (self-contained node runtime + Rust core),
 # NOT a pip package -- hence not declared here. Worker-side preinstall goes through
@@ -42,6 +46,11 @@ opentelemetry-exporter-otlp-proto-http>=1.27,<2
 # 两者都必须声明，否则按文档装 worker 会 ModuleNotFoundError（服务端 requirements.txt 早已声明）。
 pymysql>=1.1
 DBUtils>=3.0
+# Issue #2092: cryptography is required at runtime for MySQL 8
+# caching_sha2_password authentication (PyMySQL has no hard dependency on it);
+# also backs credential decryption on the worker task path. Keep in sync with
+# pyproject [worker] extra and worker_package.WORKER_DEPS (both already declare it).
+cryptography>=42
 
 # Issue #3874: engine_model.py prefers pyyaml for hermes config.yaml; without it the
 # worker falls back to a parser that cannot handle sequences. Declare pyyaml so the

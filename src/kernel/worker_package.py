@@ -424,13 +424,14 @@ def _manifest_version() -> str:
 
 
 def _requirements_hash() -> str:
-    """pyproject.toml [worker] extra 内容指纹（变更即重新下载 wheels）。"""
+    """pyproject.toml + wheel 下载需求文本指纹（任一变更即重新下载 wheels）。"""
     h = hashlib.sha256()
     try:
         if os.path.isfile(PYPROJECT_PATH):
             h.update(open(PYPROJECT_PATH, "rb").read())
     except Exception:
         pass
+    h.update("\n".join(_wheel_download_requirements()).encode("utf-8"))
     return h.hexdigest()[:16]
 
 
@@ -654,12 +655,20 @@ WHEEL_PLATFORMS = [
 # runtime.public 触发 API 层导入，缺包时任务 `stream failed`。根因已改成
 # TYPE_CHECKING（运行期不再需要），此处仍随包下发：多一层保险，且与
 # pyproject [worker] extra 保持一致（parity 由测试守护）。
+# Issue #2092：pymysql 进清单——src/kernel/mysql_compat.py 模块级 import 且随包下发；
+# worker 任务路径另经 mgmt public 面连主控域库（platform_card/git write context/
+# skill scope resolve），装包 worker 缺它 → 任务流 `stream failed: No module named
+# 'pymysql'`（.17 沙箱 worker 实测 2026-12-01）。cryptography 亦为 MySQL 8
+# caching_sha2_password 运行时所需（pymysql 未硬声明），已在清单内。
 WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "cubesandbox>=0.7", "requests>=2.31", "cryptography>=42",
                "fastapi>=0.110",
                # Issue #3874：worker 侧 engine_model 优先解析 pyyaml；声明后随
                # 平台矩阵（含 win_amd64）下载 wheels，Windows onboard 不缺依赖。
-               "pyyaml>=6.0"]
+               "pyyaml>=6.0",
+               # Issue #2092：见上方注释——mysql_compat 模块级 import + mgmt public 面任务路径。
+               "pymysql>=1.1",
+               "DBUtils>=3.0"]
 
 
 def _dep_base_name(dep: str) -> str:
@@ -735,12 +744,17 @@ def _log_platform_wheel_gaps() -> None:
             f"(check PIP_INDEX={PIP_INDEX} has a compatible wheel for this Python version)")
 
 
+def _wheel_download_requirements() -> list[str]:
+    """Requirements for the offline wheel bundle (same set the installers consume)."""
+    return list(WORKER_DEPS)
+
+
 def _pip_download_wheels(dest: str, platform_args: list[str], py_version: str) -> int:
     """pip download 依赖 wheels 到 dest（可带跨平台 --platform 参数），返回退出码。
 
     失败仅告警不抛异常：单平台失败由安装端在线兜底（见 install-worker.sh/ps1）。
     """
-    cmd = [sys.executable, "-m", "pip", "download"] + WORKER_DEPS + [
+    cmd = [sys.executable, "-m", "pip", "download"] + _wheel_download_requirements() + [
            "-d", dest,
            "--only-binary=:all:", "--retries", "3", "--timeout", "30",
            "-i", PIP_INDEX]
