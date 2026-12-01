@@ -144,8 +144,9 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
             _full = from_repo_key(repo_key) or repo_key
         except Exception:  # noqa: BLE001 - 只影响标题展示
             _full = repo_key
-        title = (f"⚠️ {_full} #{issue_number} 连续 2 次未交接" if _full
-                 else f"⚠️ 连续 2 次未交接 · #{issue_number}")
+        from src.domains.runtime.handoff_guard import ESCALATE_AT as _esc  # 次数单源
+        title = (f"⚠️ {_full} #{issue_number} 连续 {_esc} 次未交接" if _full
+                 else f"⚠️ 连续 {_esc} 次未交接 · #{issue_number}")
     elif issue_number:
         title = f"{title} · #{issue_number}"
 
@@ -549,8 +550,9 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                             event_url=event_url)
     track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst) if OB else ""
     # 与同步入队同口径：outbox 表归 mgmt，异步路径也显式写归属库（否则 worker
-    # 进程会把行写进 runtime 副本，mgmt 消费者读不到）。
-    _ob_db, _ob_lock = _outbox_owner_conn() if OB is not None else (None, None)
+    # 进程会把行写进 runtime 副本，mgmt 消费者读不到）。归属连接按线程缓存
+    # （db_registry 线程本地），异步路径跨 await 不持有同步域的锁。
+    _ob_db, _unused_lock = _outbox_owner_conn() if OB is not None else (None, None)
     inserted = False
     if OB is not None and track:
         if not cid:

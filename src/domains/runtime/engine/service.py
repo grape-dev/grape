@@ -7394,11 +7394,21 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         _rep = _hg.check_task_handoff(task)
         if _rep.get("status") == _hg.STATUS_MISSING:
             _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
-            if _miss.get("escalate"):
-                _hg.notify_missing_handoff(task, _rep)
+            _sent = False
+            if _miss.get("should_alert"):
+                _sent = bool(_hg.notify_missing_handoff(task, _rep))
+                if _sent:
+                    _hg.mark_alerted(task, _miss.get("attempt") or 0)
+            try:  # 指标与端点路径同口径（A13）
+                from src.kernel.handoff_metrics import observe_alert, observe_check
+
+                observe_check(_hg.STATUS_MISSING)
+                observe_alert("sent" if _sent else "deferred")
+            except Exception:  # noqa: BLE001 - 指标失败不影响收尾
+                pass
             log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
-                     f"(attempt={_miss.get('attempt')}, alerted={_miss.get('escalate')}, "
-                     f"node={_rep.get('node')})")
+                     f"(attempt={_miss.get('attempt')}, should_alert={_miss.get('should_alert')}, "
+                     f"notified={_sent}, node={_rep.get('node')})")
     except Exception as e:  # noqa: BLE001 - 闸门异常不得阻断正常收尾
         log.warning(f"finalize_by_stream_end: handoff gate skipped task={task_id}: {e}")
     result_text = fallback_text or ""

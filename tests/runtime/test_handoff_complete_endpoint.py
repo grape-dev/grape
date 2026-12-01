@@ -149,15 +149,31 @@ def test_pending_review_exit_is_not_nudged():
 
 
 def test_existing_response_fields_are_preserved():
-    """回归：缺交接的首次自报不翻转已发布字段 `ok`，以新增字段表达拒绝。"""
+    """A14 回归：未上报版本的老客户端，自报照常落库（现有 ok/self_reported 语义不变）。"""
     _seed()
     body = _complete(_token(), {"actions": ["a"], "conclusion": "c"}).json()
-    assert body["ok"] is True                    # A14：既有 ok 语义不变
-    assert body["handoff_required"] is True      # 新增字段表达「要先补动作」
-    assert body["task_id"] == TASK
-    assert body["self_reported"] is False        # 但自报未被接受
-    assert "artifacts_warnings" in body
+    assert body["ok"] is True
+    assert body["self_reported"] is True          # 老客户端：自报被接受
+    assert "handoff_required" not in body         # 新契约字段只给版本门内的客户端
+    assert body["handoff"]["status"] == "missing" # 引导块照旧附带
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT self_reported, result_text FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
+    assert row[0] == 1 and '"conclusion"' in (row[1] or "")
+
+
+def test_version_gated_client_gets_refusal_contract():
+    """版本门内的客户端：首次缺交接不被接受，靠新增字段 handoff_required 表达。"""
+    _seed()
+    body = _complete(_token(), {"client_version": "0.3.5"}).json()
+    assert body["ok"] is True                    # A14：已发布字段不翻转
+    assert body["handoff_required"] is True      # 新增字段表达「先补动作」
+    assert body["self_reported"] is False
     assert body["handoff"]["status"] == "missing"
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT self_reported FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
+    assert row[0] == 0
 
 
 def test_second_missing_report_escalates_and_is_accepted(monkeypatch):
@@ -167,9 +183,10 @@ def test_second_missing_report_escalates_and_is_accepted(monkeypatch):
     from src.domains.runtime import handoff_guard
     monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
                         lambda task, rep: calls.append(task.get("id")) or True)
-    first = _complete(_token()).json()
+    first = _complete(_token(), {"client_version": "0.3.5"}).json()
     assert first["handoff_required"] is True and first["self_reported"] is False
-    second = _complete(_token(), {"actions": ["a"], "conclusion": "c"}).json()
+    second = _complete(_token(), {"actions": ["a"], "conclusion": "c",
+                                  "client_version": "0.3.5"}).json()
     assert second["ok"] is True
     assert second["self_reported"] is True
     assert second["handoff"]["escalated"] is True
@@ -183,10 +200,45 @@ def test_second_missing_report_escalates_and_is_accepted(monkeypatch):
     assert '"conclusion"' in (row[2] or "")
 
 
+def test_alert_marker_only_after_successful_notify(monkeypatch):
+    """通知失败不落 HANDOFF_ALERTED：下一次还能再告警（B 类整改的钉子）。"""
+    _seed()
+    from src.domains.runtime import handoff_guard
+    attempts: list = []
+
+    def _fail(task, rep):
+        attempts.append(task.get("id"))
+        return False
+
+    monkeypatch.setattr(handoff_guard, "notify_missing_handoff", _fail)
+    _complete(_token(), {"client_version": "0.3.5"})
+    _complete(_token(), {"client_version": "0.3.5"})
+    with db_lock:
+        errors = db.cursor().execute(
+            "SELECT errors FROM agent_tasks WHERE id=?", (TASK,)).fetchone()[0] or ""
+    assert "HANDOFF_ALERTED" not in errors    # 没送达 → 不落标记
+    assert attempts == [TASK]                 # 第二次仍在重试告警
+    assert handoff_guard.mark_alerted({"id": TASK}, 2) is True
+
+
+def test_event_detail_url_rejects_loopback_and_prefers_web_base(monkeypatch):
+    """深链基址：私网/回环地址不能给 IM 用户；配置了 web_base_url 优先用它。"""
+    from src.domains.runtime import handoff_guard
+
+    task = {"repo_key": REPO, "event_seq": 42, "server_url": "http://127.0.0.1:8081"}
+    assert handoff_guard.event_detail_url(task) == ""
+    task["server_url"] = "https://grape.example.com/"
+    assert handoff_guard.event_detail_url(task).endswith("/app/he/repo/#event/42")
+    monkeypatch.setattr(handoff_guard, "_public_base", lambda: "https://web.example.com")
+    assert handoff_guard.event_detail_url(
+        {"repo_key": REPO, "event_seq": 7, "server_url": ""}
+    ) == "https://web.example.com/app/he/repo/#event/7"
+
+
 def test_task_status_and_result_untouched_on_first_refusal():
     """首次缺交接被拒：任务行不落终态、不写 self_reported/result_text。"""
     _seed()
-    _complete(_token(), {"actions": ["a"], "conclusion": "c"})
+    _complete(_token(), {"actions": ["a"], "conclusion": "c", "client_version": "0.3.5"})
     with db_lock:
         row = db.cursor().execute(
             "SELECT status, self_reported, result_text FROM agent_tasks WHERE id=?",

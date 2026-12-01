@@ -793,22 +793,28 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         return {"ok": True, "task_id": task_id, "status": _status, "overwritten": True,
                 "artifacts_warnings": _gate_warnings}
 
-    # 交接闸门：缺交接的**第一次**自报不落 self_reported（任务保持 running，agent 可补动作）。
-    # A14 兼容红线：`ok` 是已发布操作 `/api/tasks/complete` 的既有字段，成功语义不翻转——
-    # 首次拒绝以**新增字段**表达（`handoff_required=true` + handoff 引导块），老客户端
-    # 仍看到 ok=true；链路停摆的兜底由流结束那一关告警。
-    # 同一条链第二次命中 → 告警一次并放行（自报被接受）。
+    # 交接闸门（A14 兼容口径）：既有字段 `ok`/`self_reported` 语义一律不翻转。
+    # - 版本门内的客户端（≥ finish 闸门门槛）：第一次缺交接**不接受自报**
+    #   （不写 self_reported、任务保持 running），用新增字段 `handoff_required=true`
+    #   表达，让 agent 在同一会话里补动作；
+    # - 老客户端：维持原行为（自报照常落库，handoff 块仅作提示），由流结束那一关兜底；
+    # - 第二次命中（再自报一次或流结束）：给 Issue 归属人发固定告警，然后放行收尾。
+    # 告警标记在**通知成功之后**才落库（通知失败 → 下一次仍可告警）。
     if _handoff and _handoff.get("status") == "missing" \
             and _status not in _svc.TASK_TERMINAL_STATUSES:
-        _miss = {"attempt": 0, "escalate": False, "notified": False}
+        _miss = {"attempt": 0, "should_alert": False, "alerted": False, "notified": False}
+        _gate_on = False
         try:
             from src.domains.runtime import handoff_guard as _hg
+            _gate_on = _hg.gate_active(getattr(body, "client_version", ""))
             _miss.update(_hg.register_missing_handoff(_gate_task) or {})
-            if _miss.get("escalate"):
-                _miss["notified"] = _hg.notify_missing_handoff(_gate_task, _handoff)
+            if _miss.get("should_alert"):
+                if _hg.notify_missing_handoff(_gate_task, _handoff):
+                    _hg.mark_alerted(_gate_task, _miss.get("attempt") or 0)
+                    _miss["notified"] = True
         except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
             log.warning(f"handoff gate failed task={task_id}: {_he}")
-        if not _miss.get("escalate"):
+        if _gate_on and not _miss.get("should_alert") and not _miss.get("alerted"):
             _handoff = dict(_handoff, handoff_required=True,
                             attempt=_miss.get("attempt") or 0)
             return {"ok": True, "task_id": task_id, "status": _status,
@@ -816,9 +822,10 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                     "handoff_required": True,
                     "attempt": _miss.get("attempt") or 0,
                     "artifacts_warnings": _gate_warnings, "handoff": _handoff}
-        # 已升级：继续走正常完成路径（自报被接受），响应里带上 escalated 标记
-        _handoff = dict(_handoff or {}, escalated=True,
-                        notified=bool(_miss.get("notified")))
+        # 已升级（或老客户端放行）：继续走正常完成路径，响应带 handoff 块与 escalated 标记
+        if _miss.get("alerted") or _miss.get("notified"):
+            _handoff = dict(_handoff or {},
+                            escalated=True, notified=bool(_miss.get("notified")))
         _handoff_kv = {"handoff": _handoff}
 
     # 单信号（C，stream-end-finalize-single-signal-design.md）：
