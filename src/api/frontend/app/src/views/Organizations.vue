@@ -620,12 +620,18 @@
           type="text"
           :placeholder="ct('organizations.workbench.repos.picker_search')"
         />
+        <div v-if="bindRepoInventoryBanner()" class="org__hint">
+          {{ bindRepoInventoryBanner() }}
+        </div>
         <div class="org-bind__list">
           <div v-if="bindRepoLoading" class="org__hint">
             {{ t('loading') }}
           </div>
           <div v-else-if="!filteredBindRepos.length" class="org__hint">
-            {{ ct('organizations.workbench.repos.picker_empty') }}
+            {{
+              bindRepoInventory.reason ||
+                ct('organizations.workbench.repos.picker_empty')
+            }}
           </div>
           <div
             v-for="r in filteredBindRepos"
@@ -636,17 +642,25 @@
               <input
                 type="checkbox"
                 :checked="bindRepoSelected.includes(r.repo_key)"
+                :disabled="isBindRepoDisabled(r)"
                 @change="toggleBindRepo(r.repo_key)"
               />
               <span class="org-bind__info">
                 <span class="org-bind__name">{{ r.full_name || r.repo_key }}</span>
                 <span class="org-bind__meta">{{ r.repo_key }}</span>
+                <span v-if="!r.hosted" class="org-bind__meta">{{
+                  r.reason ||
+                    ct('organizations.workbench.repos.picker_unhosted_hint')
+                }}</span>
               </span>
-              <span v-if="r.from_personal" class="org__badge">{{
+              <span v-if="!r.hosted" class="org__badge">{{
+                ct('organizations.workbench.repos.picker_unhosted')
+              }}</span>
+              <span v-else-if="r.from_personal" class="org__badge">{{
                 ct('organizations.workbench.repos.picker_from_personal')
               }}</span>
             </label>
-            <span class="org-bind__branch">
+            <span v-if="r.hosted !== false" class="org-bind__branch">
               <span class="org-bind__branch-label">{{
                 ct('organizations.workbench.repos.picker_branch')
               }}</span>
@@ -956,6 +970,8 @@ const transferOrgOptions = computed(() =>
 const showBindRepo = ref(false)
 const bindRepoLoading = ref(false)
 const bindRepoOptions = ref([])
+// Issue #5231：组织仓库清单同步状态（区分「未同步/权限不足/确实没有」与空列表）
+const bindRepoInventory = ref({})
 const bindRepoSearch = ref('')
 const bindRepoSelected = ref([])
 const bindRepoSubmitting = ref(false)
@@ -1692,13 +1708,16 @@ function openBindRepo() {
   bindRepoBranchError.value = {}
   bindRepoBranchTruncated.value = {}
   bindRepoLoading.value = true
+  bindRepoInventory.value = {}
   G.API.get('/orgs/' + detailId.value + '/repos/available')
     .then(function (d) {
       const rows = (d && d.repos) || []
-      // 已关联的、组织自动仓库不进入可关联列表。
+      // 已关联的、组织自动仓库不进入可关联列表；组织下枚举到但未托管的仓库
+      // 仍然展示（不可勾选 + 徽标提示）——用户反馈的正是「看不到组织下全部代码仓」。
       bindRepoOptions.value = rows.filter(
         (r) => !r.bound_here && !r.is_org_repo
       )
+      bindRepoInventory.value = (d && d.inventory) || {}
       bindRepoLoading.value = false
     })
     .catch(function (e) {
@@ -1707,6 +1726,37 @@ function openBindRepo() {
       G.app.showToast((e && e.message) || String(e))
     })
 }
+function isBindRepoDisabled(row) {
+  // 未托管的组织仓库不可勾选（关联要求已托管），给出提示而不是静默隐藏。
+  return !row || row.hosted === false
+}
+function bindRepoInventoryBanner() {
+  const inv = bindRepoInventory.value || {}
+  const counts = inv.counts || {}
+  const parts = []
+  if (typeof counts.visible === 'number') {
+    parts.push(
+      ct('organizations.workbench.repos.picker_inventory_count', {
+        visible: counts.visible,
+        bindable: counts.bindable || 0,
+        unhosted: counts.unhosted || 0,
+      })
+    )
+  }
+  if (inv.reason) {
+    parts.push(String(inv.reason))
+  } else if (inv.pending || inv.syncing) {
+    parts.push(ct('organizations.workbench.repos.picker_inventory_syncing'))
+  } else if (inv.status && inv.status !== 'ok') {
+    parts.push(
+      ct('organizations.workbench.repos.picker_inventory_status', {
+        status: String(inv.status),
+      })
+    )
+  }
+  return parts.join(' · ')
+}
+
 function bindRepoBranchList(row) {
   const key = String((row && row.repo_key) || '')
   const options = (bindRepoBranchOptions.value[key] || []).slice()

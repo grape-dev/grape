@@ -13828,3 +13828,23 @@ register_migration(
     fn=_fn_model_alignment_columns,
     post_check=_post_model_alignment_columns,
 )
+
+# ===== Issue #5231：组织仓库清单枚举同步台账表（202611280004）=====
+# 组织关联后需按分页枚举组织命名空间下全部仓库并落 org_repo_map，同步状态
+# （拉取数/截断/失败原因/同步时间）要有落点，否则工作台只能给无原因空列表。
+# 版本号 202611280004：基线 arch-weekly-11-yaw @ 619790beba 已占 202611280001~0003
+# （beta-apply-email / event-action-filter-backfill / a2a-dispatch-fingerprint），
+# 取号前已 git ls-remote + grep 核对；同号会被台账判「已执行」而永久跳过 DDL。
+# 建表 DDL 住属主域 mgmt/schema_ddl.py，这里只做登记接线。
+from src.domains.mgmt.migrations.org_repo_sync_table import (  # noqa: E402
+    ensure_org_repo_sync_table as _fn_create_org_repo_sync_table,
+    verify_org_repo_sync_table as _postcheck_org_repo_sync_table,
+)
+register_migration(
+    version="202611280004",
+    name="create-org-repo-sync-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_create_org_repo_sync_table,
+    post_check=_postcheck_org_repo_sync_table,
+)

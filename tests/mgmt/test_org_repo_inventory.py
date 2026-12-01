@@ -1,0 +1,387 @@
+"""Issue #5231：组织仓库清单枚举 / 补全同步（分页 / 权限 / 截断 / 幂等）。
+
+覆盖验收标准：
+- 分页枚举组织下全部可见仓库（248 级别）并幂等落库 ``grape_t_org_repo_map``；
+- 权限不足 / 截断 / 命名空间未解析 / 无凭据都给结构化原因（无无原因空列表）；
+- 重复同步幂等：不新增行、不清空已有分析结果；
+- 存量组织补全同步（backfill）只挑缺失/过期的 ready 组织。
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from src.kernel.session_manager import db, db_lock
+
+UID = 52311
+ORG_SLUG = "issue5231-inv"
+ORG_REPO_KEY = "gitcode:AIDevSpace/aidevspace"
+NAMESPACE = "AIDevSpace"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_tables():
+    from src.api import db_setup
+
+    db_setup.init_database()
+
+
+def _cleanup() -> None:
+    with db_lock:
+        c = db.cursor()
+        org_ids = [
+            str(r[0])
+            for r in c.execute(
+                "SELECT id FROM organization WHERE owner_id=?", (UID,)
+            ).fetchall()
+        ]
+        for org_id in org_ids:
+            c.execute("DELETE FROM org_member WHERE org_id=?", (org_id,))
+            c.execute("DELETE FROM managed_repos WHERE org_id=?", (org_id,))
+            c.execute("DELETE FROM grape_t_org_repo_map WHERE org_id=?", (org_id,))
+            c.execute("DELETE FROM grape_t_org_repo_sync WHERE org_id=?", (org_id,))
+        c.execute("DELETE FROM organization WHERE owner_id=?", (UID,))
+        db.commit()
+
+
+@pytest.fixture(autouse=True)
+def _fresh():
+    _cleanup()
+    yield
+    _cleanup()
+
+
+def _seed_org(slug: str = ORG_SLUG, *, org_repo_key: str = ORG_REPO_KEY,
+              org_repo_owner: str = "") -> str:
+    from src.domains.mgmt.user.org_db import create_org, update_org_provision_fields
+
+    org = create_org(name=slug, slug=slug, owner_id=UID)
+    assert org
+    fields = {"provision_status": "ready"}
+    if org_repo_key:
+        fields["org_repo_key"] = org_repo_key
+    if org_repo_owner:
+        fields["org_repo_owner"] = org_repo_owner
+    assert update_org_provision_fields(org["id"], **fields)
+    return str(org["id"])
+
+
+def _items(start: int, count: int) -> list[dict]:
+    return [
+        {"full_name": f"{NAMESPACE}/repo-{start + i}", "private": i % 3 == 0}
+        for i in range(count)
+    ]
+
+
+class _FakeProvider:
+    """按页回放的假 provider（page → items / Exception / error dict）。"""
+
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.calls: list[tuple] = []
+
+    def list_namespace_repos(self, token, owner, page=1, per_page=100):
+        self.calls.append((token, owner, page, per_page))
+        if page - 1 >= len(self.pages):
+            return {"items": [], "page": page, "per_page": per_page, "total": 0}
+        entry = self.pages[page - 1]
+        if isinstance(entry, Exception):
+            raise entry
+        if isinstance(entry, dict) and entry.get("error"):
+            return entry
+        return {"items": list(entry), "page": page, "per_page": per_page, "total": 0}
+
+
+def _patch(monkeypatch, provider, *, token: str = "tk_fake"):
+    from src.api import deps
+    from src.domains.mgmt import vcs
+
+    monkeypatch.setattr(vcs, "create_provider", lambda name: provider)
+    monkeypatch.setattr(deps, "get_user_token_for", lambda *a, **kw: token)
+
+
+def _map_rows(org_id: str) -> dict:
+    with db_lock:
+        c = db.cursor()
+        rows = c.execute(
+            "SELECT repo_key, full_name, status, purpose, summary_md "
+            "FROM grape_t_org_repo_map WHERE org_id=?",
+            (org_id,),
+        ).fetchall()
+    return {str(r[0]): {"full_name": r[1], "status": r[2],
+                        "purpose": r[3], "summary_md": r[4]} for r in rows}
+
+
+# ---------------------------------------------------------------------------
+# 分页枚举
+# ---------------------------------------------------------------------------
+
+def test_sync_pages_through_all_org_repos(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    provider = _FakeProvider([_items(0, 100), _items(100, 100), _items(200, 48)])
+    _patch(monkeypatch, provider)
+    monkeypatch.setenv("ORG_REPO_INVENTORY_PAGE_SIZE", "100")
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_OK, result
+    assert result["fetched"] == 248
+    assert result["pages"] == 3
+    assert result["truncated"] is False
+    assert result["merged"] == 248 and result["created"] == 248
+    rows = _map_rows(org_id)
+    assert len(rows) == 248
+    assert "gitcode:AIDevSpace/repo-0" in rows
+    assert rows["gitcode:AIDevSpace/repo-247"]["full_name"] == "AIDevSpace/repo-247"
+    # 每页都带上了组织命名空间与凭据
+    assert all(call[1] == NAMESPACE and call[0] == "tk_fake" for call in provider.calls)
+
+
+def test_sync_reports_truncation_at_page_limit(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    provider = _FakeProvider([_items(0, 100), _items(100, 100), _items(200, 100)])
+    _patch(monkeypatch, provider)
+    monkeypatch.setenv("ORG_REPO_INVENTORY_PAGE_SIZE", "100")
+    monkeypatch.setenv("ORG_REPO_INVENTORY_MAX_PAGES", "2")
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_TRUNCATED
+    assert result["reason_code"] == inv.REASON_PAGE_LIMIT
+    assert result["truncated"] is True
+    assert result["fetched"] == 200
+    assert result["reason"], "截断必须给出可执行原因，不能静默"
+    assert len(_map_rows(org_id)) == 200
+
+
+def test_permission_denied_is_reported_with_reason(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+    from src.domains.mgmt.user.repo_manager import UpstreamAPIError
+
+    org_id = _seed_org()
+    provider = _FakeProvider([
+        UpstreamAPIError("GET", "https://gitcode.com/api/v5/orgs/X/repos", 403, "Forbidden"),
+    ])
+    _patch(monkeypatch, provider)
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_PERMISSION_DENIED
+    assert result["reason_code"] == inv.REASON_UPSTREAM_403
+    assert "权限" in result["reason"]
+    assert result["fetched"] == 0
+    assert _map_rows(org_id) == {}
+    # 失败也要落台账（UI 才能显示原因）
+    assert inv.get_sync_state(org_id)["status"] == inv.STATUS_PERMISSION_DENIED
+
+
+def test_partial_result_keeps_fetched_pages_and_reports_failure(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+    from src.domains.mgmt.user.repo_manager import UpstreamAPIError
+
+    org_id = _seed_org()
+    provider = _FakeProvider([
+        _items(0, 100),
+        UpstreamAPIError("GET", "https://gitcode.com/api/v5/orgs/X/repos", 500, "boom"),
+    ])
+    _patch(monkeypatch, provider)
+    monkeypatch.setenv("ORG_REPO_INVENTORY_PAGE_SIZE", "100")
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_PARTIAL
+    assert result["fetched"] == 100, "已拉取的部分必须保留"
+    assert "已同步 100 个仓库" in result["reason"]
+    assert len(_map_rows(org_id)) == 100
+
+
+def test_empty_namespace_is_not_a_bare_empty_list(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    _patch(monkeypatch, _FakeProvider([[]]))
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_EMPTY
+    assert result["reason_code"] == inv.REASON_ORG_NAMESPACE_EMPTY
+    assert result["reason"], "「组织下确实没有仓库」也要有原因文案"
+
+
+def test_missing_credential_is_structured(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    _patch(monkeypatch, _FakeProvider([[]]), token="")
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_MISSING_CREDENTIAL
+    assert result["reason_code"] == inv.REASON_MISSING_CREDENTIAL
+    assert result["reason"]
+
+
+def test_unresolved_namespace_is_structured(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org(org_repo_key="")
+    provider = _FakeProvider([[]])
+    _patch(monkeypatch, provider)
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.namespaces.list_org_namespaces", lambda *a, **kw: [])
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_NAMESPACE_UNRESOLVED
+    assert result["reason_code"] == inv.REASON_ORG_NAMESPACE_UNRESOLVED
+    assert provider.calls == [], "命名空间没解析出来就不能打上游"
+
+
+def test_unsupported_provider_is_reported(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    _patch(monkeypatch, _FakeProvider([{"error": "unsupported_provider"}]))
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_UNSUPPORTED
+    assert result["reason_code"] == inv.REASON_UNSUPPORTED_PROVIDER
+    assert result["reason"]
+
+
+def test_namespace_falls_back_to_org_owner_column(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org(org_repo_key="", org_repo_owner=NAMESPACE)
+    provider = _FakeProvider([_items(0, 3)])
+    _patch(monkeypatch, provider)
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_OK
+    assert result["namespace_owner"] == NAMESPACE
+    assert provider.calls[0][1] == NAMESPACE
+
+
+# ---------------------------------------------------------------------------
+# 幂等
+# ---------------------------------------------------------------------------
+
+def test_repeat_sync_is_idempotent_and_preserves_analysis(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    provider = _FakeProvider([_items(0, 100), _items(100, 48)])
+    _patch(monkeypatch, provider)
+    first = inv.sync_org_inventory(org_id, trigger="test", force=True)
+    assert first["created"] == 148
+
+    # 模拟「该仓库已被关联并分析过」：地图行有摘要 + ready
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE grape_t_org_repo_map SET status='ready', purpose='结算服务', "
+            "summary_md='# 摘要' WHERE org_id=? AND repo_key=?",
+            (org_id, "gitcode:AIDevSpace/repo-5"),
+        )
+        db.commit()
+
+    second = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert second["status"] == inv.STATUS_OK
+    assert second["created"] == 0, "重复同步不得新增地图行"
+    assert second["merged"] == 148
+    rows = _map_rows(org_id)
+    assert len(rows) == 148
+    kept = rows["gitcode:AIDevSpace/repo-5"]
+    assert kept["status"] == "ready", "重复同步不得把 ready 退回 none"
+    assert kept["purpose"] == "结算服务"
+    assert kept["summary_md"] == "# 摘要"
+
+
+def test_fresh_state_short_circuits_upstream(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    provider = _FakeProvider([_items(0, 2)])
+    _patch(monkeypatch, provider)
+    inv.sync_org_inventory(org_id, trigger="test", force=True)
+    calls_after_first = len(provider.calls)
+
+    cached = inv.sync_org_inventory(org_id, trigger="test", force=False)
+
+    assert cached["cached"] is True
+    assert len(provider.calls) == calls_after_first, "TTL 内不得重复打上游"
+
+
+def test_personal_org_is_skipped(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+    from src.domains.mgmt.user.org_db import create_org
+
+    org = create_org(name="issue5231-personal", slug="issue5231-personal",
+                     owner_id=UID, is_personal=1)
+    provider = _FakeProvider([_items(0, 2)])
+    _patch(monkeypatch, provider)
+
+    result = inv.sync_org_inventory(str(org["id"]), trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_SKIPPED
+    assert provider.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 存量补全
+# ---------------------------------------------------------------------------
+
+def test_backfill_picks_orgs_without_state(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    stale_org = _seed_org("issue5231-stale")
+    fresh_org = _seed_org("issue5231-fresh")
+    inv._write_sync_state(fresh_org, status=inv.STATUS_OK, fetched=1,
+                          synced_at=inv._utc_now())
+
+    scheduled: list[str] = []
+    monkeypatch.setattr(inv, "schedule_inventory_sync",
+                        lambda org_id, **kw: scheduled.append(str(org_id)))
+
+    count = inv.backfill_org_inventories(limit=5, min_age_seconds=0)
+
+    assert count >= 1
+    assert stale_org in scheduled
+    assert fresh_org not in scheduled, "新鲜状态的组织不该被补全重跑"
+
+
+def test_inventory_summary_reflects_state(monkeypatch):
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    _patch(monkeypatch, _FakeProvider([_items(0, 4)]))
+    inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    summary = inv.inventory_summary(org_id)
+
+    assert summary["status"] == inv.STATUS_OK
+    assert summary["fetched"] == 4 and summary["merged"] == 4
+    assert summary["namespace"] == NAMESPACE
+    assert summary["provider"] == "gitcode"
+    assert summary["syncing"] is False
+
+
+def test_sync_table_columns_match_schema_ddl():
+    """迁移模块的列清单必须与 schema_ddl 的 DDL 同源（新库/存量库口径一致）。"""
+    from src.domains.mgmt.migrations.org_repo_sync_table import REQUIRED_COLUMNS
+    from src.domains.mgmt.schema_ddl import _ORG_REPO_SYNC_DDL
+
+    for col in REQUIRED_COLUMNS:
+        assert col in _ORG_REPO_SYNC_DDL, f"DDL 缺列 {col}"
+    assert "CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync" in _ORG_REPO_SYNC_DDL

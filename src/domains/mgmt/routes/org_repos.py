@@ -211,21 +211,115 @@ def list_repos(org_id: str, user: dict = Depends(require_org_api_user)):
 
 @router.get("/{org_id}/repos/available", operation_id="org_repos_available",
             summary="List repositories available to link")
-def list_available_repos(org_id: str, user: dict = Depends(require_no_session_token)):
-    """返回当前用户名下可关联的托管仓库（Issue #2263 多选列表）。"""
+def list_available_repos(org_id: str, user: dict = Depends(require_no_session_token),
+                         refresh: bool = False):
+    """返回「可关联仓库清单」（Issue #2263 多选列表 + Issue #5231 组织全量枚举）。
+
+    两部分合并（按 ``repo_key`` 去重，已托管优先）：
+
+    1. **可勾选**：当前用户名下已托管、未归属/属个人组织/已属本组织的仓库
+       —— 与 ``/repos/batch`` 的放行条件一致，可直接多选关联；
+    2. **组织可见**：该组织 VCS 命名空间下枚举到的仓库（``org_repo_map`` 落库，
+       Issue #5231）。未托管的不出现在旧版清单里，正是用户反馈「看不到组织下全部
+       代码仓」的直接原因；此处仍然列出，但 ``hosted=False / bindable=False``，
+       并带 ``reason_code=REPO_NOT_HOSTED`` 与可执行提示（先托管后关联）。
+
+    顶层 ``inventory`` 给组织级同步状态与计数，用于区分「组织未同步」
+    「组织下无可见仓库」「权限不足」，避免无原因的空列表。
+    ``?refresh=1`` 同步穿透一次上游枚举（默认走后台 + 6h TTL）。
+    """
     _require_member(user["id"], org_id)
     org = _require_team_org(org_id)
     rows = list_bindable_repos(org_id, str(user["id"]))
     org_repo_key = str(org.get("org_repo_key") or "")
-    out = []
+
+    # Issue #5231：组织仓库清单（枚举结果）。任何失败都退化为
+    # 「带原因的空清单」，不让「拉取失败」变成「无原因空列表」。
+    sync = {}
+    try:
+        from src.domains.mgmt.org_repo_inventory import (
+            inventory_summary, list_inventory_repos, maybe_sync_inventory,
+        )
+
+        sync = maybe_sync_inventory(org_id, refresh=bool(refresh)) or {}
+        inventory_rows = list_inventory_repos(org_id) or []
+    except Exception as exc:  # noqa: BLE001 - 清单不可用不能把接口打成 500
+        log.warning(f"org_repos available inventory unavailable org={org_id}: {exc}")
+        inventory_summary = None  # type: ignore[assignment]
+        inventory_rows = []
+        sync = {"state": {}, "pending": False}
+
+    out: list[dict] = []
+    index: dict[str, dict] = {}
     for row in rows:
         item = _repo_payload(row)
         _oid = str(item.get("org_id") or "")
         item["bound_here"] = _oid == str(org_id)
         item["from_personal"] = _oid.isdigit() or is_org_personal(_oid)
-        item["is_org_repo"] = str(item.get("repo_key") or "") == org_repo_key or item["is_org_repo"]
+        item["is_org_repo"] = (str(item.get("repo_key") or "") == org_repo_key
+                              or item["is_org_repo"])
+        item["hosted"] = True
+        item["org_visible"] = False  # 下面按枚举结果回填
+        item["bindable"] = bool(not item["bound_here"] and not item["is_org_repo"])
+        item["state"] = ("bound" if item["bound_here"]
+                         else ("org_repo" if item["is_org_repo"] else "bindable"))
+        item["reason_code"] = ""
+        item["reason"] = ""
         out.append(item)
-    return {"repos": out, "org_repo_key": org_repo_key}
+        index[str(item.get("repo_key") or "")] = item
+
+    for inv in inventory_rows:
+        key = str(inv.get("repo_key") or "")
+        if not key:
+            continue
+        existing = index.get(key)
+        if existing is not None:
+            existing["org_visible"] = True
+            continue
+        _provider, _owner, _name = parse_repo_key(key)
+        item = {
+            "repo_key": key,
+            "repo_owner": _owner,
+            "repo_name": _name,
+            "full_name": str(inv.get("full_name") or f"{_owner}/{_name}".strip("/")),
+            "org_id": "",
+            "is_org_repo": key == org_repo_key,
+            "linked_by": "",
+            "linked_at": "",
+            "webhook_id": 0,
+            "analysis_branch": "",
+            "bound_here": False,
+            "from_personal": False,
+            "hosted": False,
+            "org_visible": True,
+            "bindable": False,
+            "state": "unhosted",
+            "reason_code": "REPO_NOT_HOSTED",
+            "reason": "已在组织仓库清单中枚举到，但尚未托管到平台："
+                      "先在仓库大厅完成托管，即可在此勾选关联。",
+            "map_status": str(inv.get("status") or ""),
+        }
+        out.append(item)
+        index[key] = item
+
+    counts = {
+        "visible": len([x for x in out if x.get("org_visible")]),
+        "listed": len(out),
+        "hosted": len([x for x in out if x.get("hosted")]),
+        "bindable": len([x for x in out if x.get("bindable")]),
+        "bound": len([x for x in out if x.get("bound_here")]),
+        "unhosted": len([x for x in out if not x.get("hosted")]),
+    }
+    inventory = {}
+    if callable(inventory_summary):
+        try:
+            inventory = inventory_summary(org_id, state=(sync or {}).get("state"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"org_repos available inventory summary failed org={org_id}: {exc}")
+            inventory = {}
+    inventory["pending"] = bool((sync or {}).get("pending"))
+    inventory["counts"] = counts
+    return {"repos": out, "org_repo_key": org_repo_key, "inventory": inventory}
 
 
 # 与 VcsApiClient.paginate_pages 的默认窗口一致：单页 100 × 20 页 = 2000 分支，

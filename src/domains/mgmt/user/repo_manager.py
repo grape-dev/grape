@@ -630,6 +630,59 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
     return repos
 
+def _project_items(payload) -> list:
+    """GitCode 列表响应 → 项目行列表（容忍裸数组 / {data|list|items|content} 包装）。
+
+    与 `fetch_repos_with_role` 同口径：上游同族端点在不同版本上给过
+    `[...]` / `{"data": [...]}` / `{"list": [...]}` 三种形态，调用方不该各自猜。
+    """
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("data", "list", "items", "content"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+    return []
+
+
+def fetch_org_repos(api_token: str, owner: str, page: int = 1,
+                    per_page: int = 100) -> dict:
+    """GitCode 组织仓库单页拉取（Issue #5231）。
+
+    `GET /api/v5/orgs/{owner}/repos?page=&per_page=` —— 组织命名空间下的仓库清单
+    （含私有仓；可见性由 token 权限决定）。返回：
+
+    ``{"items": [...], "page": int, "per_page": int, "total": int}``
+
+    ``total`` 优先取响应体里的总数，取不到回 0（调用方按「短页即止」收敛）。
+    上游 4xx 抛 ``UpstreamAPIError``（携带真实状态码），网络失败抛
+    ``RuntimeError("Cannot reach GitCode API: ...")`` —— 归类成结构化原因由上层做，
+    这里绝不折成空列表（空列表必须区分「真的没有」与「没拉到」）。
+    """
+    if not api_token:
+        raise RuntimeError("GitCode API Token 未配置")
+    name = str(owner or "").strip()
+    if not name:
+        raise ValueError("owner is required")
+    page = max(1, int(page or 1))
+    per_page = max(1, min(int(per_page or 100), 100))
+    url = (f"{API_BASE}/orgs/{urllib.parse.quote(name, safe='')}/repos"
+           f"?page={page}&per_page={per_page}")
+    payload = _req("GET", url, api_token)
+    items = _project_items(payload)
+    total = 0
+    if isinstance(payload, dict):
+        for key in ("total", "total_count", "total_num"):
+            try:
+                total = int(payload.get(key) or 0)
+            except (TypeError, ValueError):
+                total = 0
+            if total:
+                break
+    return {"items": items, "page": page, "per_page": per_page, "total": total}
+
+
 def get_user_gitcode_login_status(api_token: str) -> tuple[str, int]:
     """Issue #3563: (login, status) 变体——透出上游状态码，不抛契约不变。
 

@@ -800,7 +800,8 @@ def _provision_org_impl(org_id: str) -> dict:
                 provisioned_at=_utc_now(),
             )
             _refresh_org_overview(org_id)
-            
+            _schedule_repo_inventory_sync(org_id)
+
         except _LeaseLost:
             log.warning(f"org_provision lease lost org={org_id}")
             try:
@@ -926,6 +927,22 @@ def _refresh_org_overview(org_id: str) -> None:
             log.warning(f"refresh org overview knowledge failed org={org_id}: {_ke}")
     except Exception as e:
         log.warning(f"refresh org overview failed org={org_id}: {e}")
+
+
+def _schedule_repo_inventory_sync(org_id: str) -> None:
+    """组织 provisioning 置 ready 后，后台枚举组织命名空间全部仓库（Issue #5231）。
+
+    为什么放在 ready 之后而不是建组织之前：枚举要求组织仓库/载体空间已确定
+    （``org_repo_key``/``org_repo_owner`` 已落库），否则命名空间解析不出来。
+    只做 best-effort：失败只写同步台账（带原因）并由 UI 展示，不影响 provisioning
+    结果，也不阻断组织关联。
+    """
+    try:
+        from src.domains.mgmt.org_repo_inventory import schedule_inventory_sync
+
+        schedule_inventory_sync(org_id, trigger="provision", delay=2.0)
+    except Exception as exc:  # noqa: BLE001 - 钩子失败不影响供给
+        log.warning(f"org_provision inventory sync hook failed org={org_id}: {exc}")
 
 
 def _provision_worker(org_id: str) -> None:

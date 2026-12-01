@@ -2130,7 +2130,7 @@ window.renderOrgPipeline = renderOrgPipeline;
 
 
 // ===== Issue #2263：关联仓库多选列表 =====
-var _orgRepoPickerState = {orgId: '', repos: [], selected: {}, onDone: null};
+var _orgRepoPickerState = {orgId: '', repos: [], selected: {}, onDone: null, inventory: {}};
 
 function _showOrgRepoPicker(orgId, onDone) {
   var overlay = document.createElement('div');
@@ -2157,7 +2157,7 @@ function _showOrgRepoPicker(orgId, onDone) {
   document.getElementById('_orgRepoPickerCancel').onclick = _close;
   overlay.onclick = function(e) { if (e.target === overlay) _close(); };
 
-  _orgRepoPickerState = {orgId: orgId, repos: [], selected: {}, onDone: onDone || null};
+  _orgRepoPickerState = {orgId: orgId, repos: [], selected: {}, onDone: onDone || null, inventory: {}};
   document.getElementById('_orgRepoPickerOK').onclick = function() {
     var keys = Object.keys(_orgRepoPickerState.selected).filter(function(k) { return _orgRepoPickerState.selected[k]; });
     if (!keys.length) { app.showToast(I18N.t("organizations.workbench.repos.picker_none")); return; }
@@ -2186,6 +2186,7 @@ function _showOrgRepoPicker(orgId, onDone) {
 
   API.get('/orgs/' + orgId + '/repos/available').then(function(d) {
     _orgRepoPickerState.repos = (d && d.repos) || [];
+    _orgRepoPickerState.inventory = (d && d.inventory) || {};
     _orgRepoPickerRender();
   }).catch(function(e) {
     var list = document.getElementById('orgRepoPickerList');
@@ -2203,26 +2204,61 @@ function _orgRepoPickerRender() {
     return String(r.full_name || '').toLowerCase().indexOf(q) >= 0 ||
       String(r.repo_key || '').toLowerCase().indexOf(q) >= 0;
   });
+  var banner = _orgRepoPickerBanner();
   if (!repos.length) {
+    var emptyText = (_orgRepoPickerState.inventory && _orgRepoPickerState.inventory.reason)
+      ? String(_orgRepoPickerState.inventory.reason)
+      : I18N.t("organizations.workbench.repos.picker_empty");
     list.innerHTML = '<div style="padding:20px;text-align:center;color:var(--t3);font-size:12px">' +
-      I18N.t("organizations.workbench.repos.picker_empty") + '</div>';
+      _orgpEsc(emptyText) + '</div>';
     _orgRepoPickerUpdateCount();
     return;
   }
-  list.innerHTML = repos.map(function(r) {
+  list.innerHTML = banner + repos.map(function(r) {
     var key = String(r.repo_key || '');
     var bound = !!r.bound_here;
+    // Issue #5231：组织下枚举到但未托管的仓库不可勾选——给出可执行提示，
+    // 而不是把它们从清单里抹掉（用户反馈的正是「看不到组织下全部代码仓」）。
+    var unhosted = (r.hosted === false);
+    var disabled = bound || unhosted;
     var checked = !!_orgRepoPickerState.selected[key];
     var note = bound
       ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_bound") + '</span>'
-      : (r.from_personal ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_from_personal") + '</span>' : '');
-    return '<label style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:7px;cursor:' + (bound ? 'default' : 'pointer') + ';' + (bound ? 'opacity:.65;' : '') + '">' +
-      '<input type="checkbox" data-repo-key="' + _orgpEsc(key) + '" ' + (checked ? 'checked' : '') + ' ' + (bound ? 'disabled' : '') +
-        ' onchange="_orgRepoPickerToggle(this)" style="width:15px;height:15px;accent-color:var(--a)">' +
+      : (unhosted
+        ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_unhosted") + '</span>'
+        : (r.from_personal ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_from_personal") + '</span>' : ''));
+    var hint = unhosted
+      ? '<div style="font-size:11px;color:var(--t3);margin-top:2px">' + _orgpEsc(r.reason || I18N.t("organizations.workbench.repos.picker_unhosted_hint")) + '</div>'
+      : '';
+    return '<label style="display:flex;align-items:flex-start;gap:10px;padding:8px 10px;border-radius:7px;cursor:' + (disabled ? 'default' : 'pointer') + ';' + (disabled ? 'opacity:.65;' : '') + '">' +
+      '<input type="checkbox" data-repo-key="' + _orgpEsc(key) + '" ' + (checked ? 'checked' : '') + ' ' + (disabled ? 'disabled' : '') +
+        ' onchange="_orgRepoPickerToggle(this)" style="width:15px;height:15px;margin-top:2px;accent-color:var(--a)">' +
       '<div style="flex:1;min-width:0"><div style="font-size:13px;color:var(--t1)">' + _orgpEsc(r.full_name || key) + note + '</div>' +
-      '<div style="font-size:11px;color:var(--t3);word-break:break-all">' + _orgpEsc(key) + '</div></div></label>';
+      '<div style="font-size:11px;color:var(--t3);word-break:break-all">' + _orgpEsc(key) + '</div>' + hint + '</div></label>';
   }).join('');
   _orgRepoPickerUpdateCount();
+}
+
+function _orgRepoPickerBanner() {
+  var inv = _orgRepoPickerState.inventory || {};
+  var counts = inv.counts || {};
+  var parts = [];
+  var status = String(inv.status || '');
+  if (typeof counts.visible === 'number') {
+    parts.push(I18N.t("organizations.workbench.repos.picker_inventory_count", {
+      visible: counts.visible, bindable: counts.bindable || 0, unhosted: counts.unhosted || 0
+    }));
+  }
+  if (inv.reason) {
+    parts.push(String(inv.reason));
+  } else if (inv.pending || inv.syncing) {
+    parts.push(I18N.t("organizations.workbench.repos.picker_inventory_syncing"));
+  } else if (status && status !== 'ok') {
+    parts.push(I18N.t("organizations.workbench.repos.picker_inventory_status", {status: status}));
+  }
+  if (!parts.length) return '';
+  return '<div style="margin:0 0 8px;padding:8px 10px;border-radius:7px;background:var(--bg);color:var(--t2);font-size:11px;line-height:1.6">' +
+    parts.map(function(p) { return _orgpEsc(p); }).join('<br>') + '</div>';
 }
 
 function _orgRepoPickerToggle(el) {
