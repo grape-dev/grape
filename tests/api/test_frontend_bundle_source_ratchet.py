@@ -82,7 +82,7 @@ FROZEN = {
     "runtimes-view.js": ("103", '81', "8aa716915985bcf0", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/engineMeta.js", "lib/features.js", "styles/bridge.css", "views/RuntimesView.vue", "views/entries/runtimes-view.js", "views/runtime-tag-link.js"]),
     "sandbox-view.js": ("17", '9', "67073baae49a3679", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "styles/bridge.css", "views/SandboxView.vue", "views/entries/sandbox-view.js"]),
     "scene-market.js": ("64", None, "f160b1b4a17f8738", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js"]),
-    "skills-view.js": ("67", None, "20d004c3b8c23a5e", ["components/ui/AGButton.vue", "components/ui/AGDrawer.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/SkillsView.vue", "views/entries/skills-view.js"]),
+    "skills-view.js": ("69", None, "1080107f1dfb5e78", ["components/ui/AGButton.vue", "components/ui/AGDrawer.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/SkillsView.vue", "views/entries/skills-view.js"]),
 }
 
 
@@ -114,7 +114,7 @@ SHIPPED = {
     "runtimes-view.js": ("103", '81', "8aa716915985bcf0", 'a99889cd09afff0c'),
     "sandbox-view.js": ("17", '9', "67073baae49a3679", '5f7a20f1ea512704'),
     "scene-market.js": ("64", None, "f160b1b4a17f8738", None),
-    "skills-view.js": ("67", None, "20d004c3b8c23a5e", None),
+    "skills-view.js": ("69", None, "1080107f1dfb5e78", None),
 }
 
 
