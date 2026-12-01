@@ -23,7 +23,10 @@ NORMALIZED_HELPERS = ("_a2a_guard_skip_response(", "_augment_a2a_dispatch_respon
                       "_a2a_event_store_failed_response(",
                       # Issue #5034 新增的归一化出口：内部经 _a2a_skip_response 统一补
                       # handoff_result / source_seq（与上同型，登记后扫描覆盖它）。
-                      "_a2a_qa_verdict_skip_response(")
+                      "_a2a_qa_verdict_skip_response(",
+                      # Issue #5132 新增的归一化出口（QA 原子回归 2026-12-01 指认）：
+                      # 内部同样经 _a2a_skip_response 统一补两字段（webhook.py 末尾 return）。
+                      "_a2a_qa_review_skip_response(")
 
 # 端点里返回「别处构造好的响应体」的写法 → 保证字段的函数。
 INDIRECT = {
