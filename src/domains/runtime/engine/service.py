@@ -9422,6 +9422,23 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
                 failure_info=_fail_info)
         except Exception as e:
             log.warning(f"fail_task finalize failed: {e}")
+    # Issue #5206：skill_mismatch 失败收敛（worker 路径）——守卫在 `_execute_task_impl`
+    # 返回 `[skill_mismatch] ...` / `_started=False` 后最终经 fail_task 判死，此处补
+    # 失败评论（含缺失文件清单）+ 状态收敛（awaiting_input/failed）+ seq 留痕。
+    try:
+        from src.domains.runtime.engine.skill_mismatch_converge import (
+            converge_skill_mismatch_failure, is_skill_mismatch_reason)
+        if task and is_skill_mismatch_reason(str(error or "")):
+            converge_skill_mismatch_failure(
+                task.get("repo_key") or "", task.get("issue_id") or "",
+                int(task.get("event_seq") or 0), str(error or ""),
+                diag={"code": "skill_mismatch",
+                      "agent_type": task.get("agent_type") or "",
+                      "reason": str(error or "")[:300],
+                      "missing_files": []},
+                agent_type=task.get("agent_type") or "")
+    except Exception as _cmce:
+        log.warning(f"fail_task: skill_mismatch converge failed task={task_id}: {_cmce}")
     # Issue #403：耗尽判死时 errors 合并而非覆盖——上方 retry 检查已把
     # TRANSIENT_RETRY_EXHAUSTED（分类/次数/摘要）写入 errors，直接覆盖会
     # 洗掉诊断记录（部署实测 V5 抓到）。追加侧语义见 transient_retry._append_task_error

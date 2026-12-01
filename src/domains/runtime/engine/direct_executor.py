@@ -247,7 +247,12 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
             "skill": _sv_887.get("bound") or skill_name or "",
             "actual": _sv_887.get("actual") or "",
             "agent_type": agent_type, "repo_key": repo_key,
-            "reason": (_sv_887.get("reason") or "")[:300]})
+            "reason": (_sv_887.get("reason") or "")[:300],
+            "source": _sv_887.get("source") or "",
+            "local_cache": _sv_887.get("local_cache") or [],
+            "missing_files": [f"{_sv_887.get('bound') or skill_name or ''}/SKILL.md（绑定技能未物化）"]
+                            if (_sv_887.get("bound") or skill_name) else [],
+            "recoverable": True})
         return prompt, False
     # Issue #3818：prompt 打点只输出元信息（长度 + 载荷 hash 前缀 + 技能）。
     # 原实现把 prompt 前 2000 字符原文（含 autopilot 指令里的 OBS 预签名 query、root 口令）

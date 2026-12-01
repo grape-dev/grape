@@ -6113,6 +6113,15 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                 _fr = _fk.fetchone()
             if _fr:
                 mark_issue_failed_after_event(_fr[0] or "", _fr[1] or "", int(seq))
+                # Issue #5206：skill_mismatch 守卫拦截后统一失败收敛
+                # （失败评论含缺失文件清单 + 状态收敛 awaiting_input/failed + seq 留痕）。
+                from src.domains.runtime.engine.skill_mismatch_converge import (
+                    converge_skill_mismatch_failure, is_skill_mismatch_reason)
+                if is_skill_mismatch_reason(_result, diag):
+                    converge_skill_mismatch_failure(
+                        _fr[0] or "", _fr[1] or "", int(seq), _result,
+                        diag=dict(diag or {}, agent_type=str((diag or {}).get("agent_type") or "")),
+                        agent_type=str((diag or {}).get("agent_type") or ""))
         except Exception as _ife:
             log.warning(f"Pipeline: _fail_event issue writeback failed seq={seq}: {_ife}")
         # Issue #2118 复审：自动推进事件失败时回滚被提前推进的 stage（幂等）。
@@ -7072,7 +7081,15 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             log.warning(f"Pipeline skill gate BLOCKED seq={seq} agent={agent_type} "
                         f"skill={skill_name} sid={_gate_sid}: {_gate_reason}")
             _fail_event(seq, f"技能物化校验未通过，已阻断派发（skill={skill_name}）: "
-                             f"{_gate_reason[:200]}")
+                             f"{_gate_reason[:200]}",
+                        diag={"code": "skill_gate",
+                              "skill": skill_name,
+                              "skill_id": _gate_sid,
+                              "actual": "",
+                              "agent_type": agent_type,
+                              "reason": str(_gate_reason or "")[:300],
+                              "missing_files": [f"{skill_name}/SKILL.md（技能内容源缺失）"],
+                              "recoverable": True})
             return ""
     # 引擎实例名（`{type}-{device}`，与 UI 同源）：runtime_id 反查，查不到回退类型名。
     # 注意：engine_select v2 派发已选定具体引擎（runtime_id>0），无 pool_mode 路径；
