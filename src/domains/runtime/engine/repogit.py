@@ -3090,26 +3090,18 @@ def _stash_context_stale_reason(ctx: dict) -> str:
     return ""
 
 
-def probe_path_writable(path: str) -> tuple:
-    """实写探测目录可写（root/只读挂载语义与 git 一致，不依赖 os.access）。"""
-    if not path or not os.path.isdir(path):
-        return False, f"not a directory: {path or '-'}"
-    probe = os.path.join(path, f".grape-write-probe-{os.getpid()}-{threading.get_ident()}")
-    try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        os.unlink(probe)
-        return True, ""
-    except OSError as e:
-        return False, (e.strerror or str(e))
+# Issue #3482（D）：唯一判只读的 errno 集合（与实写探测同一语义）
+_READONLY_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
 
 
-def _probe_git_write_errno(probe: str) -> tuple:
-    """在单个 git 元数据路径上实写探测一次，返回 `(ok, reason)`（Issue #5198）。
+def _write_probe(probe: str, *, classify_errno: bool = False,
+                 readonly_only: bool = False) -> tuple:
+    """在给定路径实写探测一次，返回 `(ok, reason)`（Issue #5198 三探针共用）。
 
-    只读原因用 errno 码归类（`EROFS: Read-only file system`），与
-    `readonly_errno_reason()` 同一判据源；非只读 IO 错误也返回失败，但保留原始
-    strerror，便于日志区分「只读挂载」与「磁盘满/其它 IO 故障」。
+    - ``classify_errno``：原因用 errno 码归类（`EROFS: Read-only file system`），
+      与 `readonly_errno_reason()` 同一判据源；否则保留原始 strerror。
+    - ``readonly_only``：仅当 errno 命中 EROFS/EACCES/EPERM 时返回原因，其它 IO
+      错误返回空串（调用方按「无法判定只读」处理，不据此降级）。
     """
     try:
         fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -3120,8 +3112,30 @@ def _probe_git_write_errno(probe: str) -> tuple:
             log.warning(f"repogit write probe: failed to remove residual probe {probe}: {e}")
         return True, ""
     except OSError as e:
-        code = errno.errorcode.get(e.errno, str(e.errno))
-        return False, f"{code}: {e.strerror or e}"
+        if readonly_only and e.errno not in _READONLY_ERRNOS:
+            return False, ""
+        if classify_errno:
+            code = errno.errorcode.get(e.errno, str(e.errno))
+            return False, f"{code}: {e.strerror or e}"
+        return False, (e.strerror or str(e))
+
+
+def probe_path_writable(path: str) -> tuple:
+    """实写探测目录可写（root/只读挂载语义与 git 一致，不依赖 os.access）。"""
+    if not path or not os.path.isdir(path):
+        return False, f"not a directory: {path or '-'}"
+    probe = os.path.join(path, f".grape-write-probe-{os.getpid()}-{threading.get_ident()}")
+    return _write_probe(probe)
+
+
+def _probe_git_write_errno(probe: str) -> tuple:
+    """在单个 git 元数据路径上实写探测一次，返回 `(ok, reason)`（Issue #5198）。
+
+    只读原因用 errno 码归类（`EROFS: Read-only file system`），与
+    `readonly_errno_reason()` 同一判据源；非只读 IO 错误也返回失败，但保留原始
+    strerror，便于日志区分「只读挂载」与「磁盘满/其它 IO 故障」。
+    """
+    return _write_probe(probe, classify_errno=True)
 
 
 def probe_git_write(gitdir: str) -> tuple:
@@ -3131,7 +3145,8 @@ def probe_git_write(gitdir: str) -> tuple:
     时漏判——正是 #5198「声明可写、实际 EROFS」的失真来源。这里同时探测：
 
     1. `index.lock`（add/commit 的索引锁，与 git 写路径一致）；
-    2. `refs/` 目录（`git branch`/commit 更新 ref 的落点，已存在时探测）；
+    2. `refs/heads/` 目录（`git branch`/commit 更新 ref 的落点，已存在时探测；
+       探针不落 refs/ 根，失败遗留文件不会被 git 当作 broken ref）；
     3. `FETCH_HEAD` 同目录临时文件（fetch 的写落点）。
 
     已有 index.lock（其它 git 进程持锁）时不删除他人锁，改为目录级临时文件探测。
@@ -3154,7 +3169,11 @@ def probe_git_write(gitdir: str) -> tuple:
     except OSError as e:
         code = errno.errorcode.get(e.errno, str(e.errno))
         return False, f"{code}: {e.strerror or e}"
-    refs = os.path.join(gitdir, "refs")
+    # refs 探针落在 refs/heads/（真实 ref 落点）；unlink 失败时不会在 refs/ 根留下
+    # 被 git 当作 broken ref 的文件，目录缺失时才回落到 refs/ 本身。
+    refs = os.path.join(gitdir, "refs", "heads")
+    if not os.path.isdir(refs):
+        refs = os.path.join(gitdir, "refs")
     if os.path.isdir(refs):
         ok, why = _probe_git_write_errno(
             os.path.join(refs, f".grape-refs-probe-{os.getpid()}-{threading.get_ident()}"))
@@ -3205,27 +3224,13 @@ def _is_readonly_git_failure(stderr: str) -> bool:
     return any(marker in text for marker in markers)
 
 
-# Issue #3482（D）：唯一判只读的 errno 集合（与实写探测同一语义）
-_READONLY_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
-
-
 def _probe_dir_ro_errno_reason(probe_dir: str) -> str:
     """在单个目录上实写探测一次，命中只读 errno 返回原因，否则空串。"""
     if not probe_dir or not os.path.isdir(probe_dir):
         return ""
     probe = os.path.join(probe_dir, f".grape-ro-probe-{os.getpid()}-{threading.get_ident()}")
-    try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        try:
-            os.unlink(probe)
-        except OSError as e:
-            log.warning(f"repogit readonly probe: failed to remove residual probe {probe}: {e}")
-        return ""
-    except OSError as e:
-        if e.errno in _READONLY_ERRNOS:
-            return f"{errno.errorcode.get(e.errno, e.errno)}: {e.strerror or e}"
-        return ""
+    _ok, reason = _write_probe(probe, classify_errno=True, readonly_only=True)
+    return reason
 
 
 def readonly_errno_reason(target_dir: str, base_dir: str = "") -> str:
@@ -3881,6 +3886,63 @@ def delivery_clone_dir_for(wt_dir: str) -> str:
     return (wt_dir or "").rstrip(os.sep) + _DELIVERY_CLONE_SUFFIX
 
 
+def _ensure_delivery_origin(dest: str, repo_key: str, token: str = "") -> tuple:
+    """把交付 clone 的 `origin` 指回真实远端，返回 `(ok, reason)`（Issue #5198）。
+
+    本地 `clone --shared` 的 origin 是只读基线路径，不能用于 push；复用既有 clone
+    时也可能残留旧 origin。set-url 非零退出或 URL 不可解析都算失败——调用方必须
+    fail-closed，禁止交付一个 push 必失败的 clone。
+    """
+    try:
+        url = clone_url_for(repo_key)
+    except Exception as e:  # noqa: BLE001 - 平台卡缺失等直接判失败
+        return False, f"cannot resolve clone url: {e}"
+    if not url:
+        return False, "cannot resolve clone url: empty"
+    r = _run_git(["-C", dest, "remote", "set-url", "origin", url],
+                 token=token, repo_key=repo_key, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        err = (((r.stderr if r is not None else "git exec failed") or "").strip())[:200]
+        return False, err or "git exec failed"
+    return True, ""
+
+
+def _checkout_delivery_branch(dest: str, br: str, base_branch: str = "",
+                              token: str = "") -> tuple:
+    """在交付 clone 中检出/重建目标分支，返回 `(ok, reason)`（Issue #5198）。"""
+    if not br:
+        return True, ""
+    cur = _run_git(["-C", dest, "rev-parse", "--abbrev-ref", "HEAD"],
+                   token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    cur_br = ((cur.stdout or "").strip()
+              if cur is not None and cur.returncode == 0 else "")
+    if cur_br == br:
+        return True, ""
+    has = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
+                    f"refs/heads/{br}"],
+                   token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if has is not None and has.returncode == 0:
+        r = _run_git(["-C", dest, "checkout", br],
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    else:
+        has_origin = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
+                               f"refs/remotes/origin/{br}"],
+                              token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if has_origin is not None and has_origin.returncode == 0:
+            r = _run_git(["-C", dest, "checkout", "-B", br, f"origin/{br}"],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        elif base_branch:
+            r = _run_git(["-C", dest, "checkout", "-B", br, f"origin/{base_branch}"],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        else:
+            r = _run_git(["-C", dest, "checkout", "-B", br],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        err = (((r.stderr if r is not None else "") or "").strip())[:200]
+        return False, err or "unknown"
+    return True, ""
+
+
 def create_task_private_clone(repo_key: str, wt_dir: str, branch: str = "",
                               base_branch: str = "", token: str = "",
                               dest: str = "") -> dict:
@@ -3939,13 +4001,15 @@ def create_task_private_clone(repo_key: str, wt_dir: str, branch: str = "",
             out["reason"] = f"task-private clone failed: {err or 'git exec failed'}"
             shutil.rmtree(dest, ignore_errors=True)
             return out
-        # origin 指回真实远端（本地 base clone 的 origin 是只读基线路径，不能用于 push）
-        try:
-            url = clone_url_for(repo_key)
-            _run_git(["-C", dest, "remote", "set-url", "origin", url],
-                     token=token, repo_key=repo_key, timeout=_GIT_WRITE_PROBE_TIMEOUT)
-        except Exception as e:  # noqa: BLE001 - 远端 URL 不可解析时保留本地 origin
-            log.warning(f"repogit delivery clone: set origin url failed {repo_key}: {e}")
+    # origin 指回真实远端（本地 base clone 的 origin 是只读基线路径，不能用于 push）；
+    # 复用路径同样重设，避免沿用上一轮残留的失效 origin。失败即 fail-closed。
+    ok, why = _ensure_delivery_origin(dest, repo_key, token=token)
+    if not ok:
+        log.warning(f"repogit delivery clone: set origin url failed {repo_key}: {why}")
+        out["reason"] = f"delivery clone origin repair failed: {why}"
+        if not reuse:
+            shutil.rmtree(dest, ignore_errors=True)
+        return out
     _br = (branch or "").strip()
     if not _br:
         r = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"],
@@ -3953,37 +4017,12 @@ def create_task_private_clone(repo_key: str, wt_dir: str, branch: str = "",
         _br = ((r.stdout or "").strip() if r is not None and r.returncode == 0 else "")
     if not _br or _br == "HEAD":
         _br = (base_branch or "").strip()
-    if _br:
-        cur = _run_git(["-C", dest, "rev-parse", "--abbrev-ref", "HEAD"],
-                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
-        cur_br = ((cur.stdout or "").strip()
-                  if cur is not None and cur.returncode == 0 else "")
-        if cur_br != _br:
-            has = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
-                            f"refs/heads/{_br}"],
-                           token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
-            if has is not None and has.returncode == 0:
-                r = _run_git(["-C", dest, "checkout", _br],
-                             token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
-            else:
-                has_origin = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
-                                       f"refs/remotes/origin/{_br}"],
-                                      token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
-                if has_origin is not None and has_origin.returncode == 0:
-                    r = _run_git(["-C", dest, "checkout", "-B", _br, f"origin/{_br}"],
-                                 token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
-                elif base_branch:
-                    r = _run_git(["-C", dest, "checkout", "-B", _br,
-                                  f"origin/{base_branch}"],
-                                 token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
-                else:
-                    r = _run_git(["-C", dest, "checkout", "-B", _br],
-                                 token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
-            if r is None or r.returncode != 0:
-                err = (((r.stderr if r is not None else "") or "").strip())[:200]
-                out["reason"] = f"delivery clone checkout failed: {err or 'unknown'}"
-                shutil.rmtree(dest, ignore_errors=True)
-                return out
+    ok, why = _checkout_delivery_branch(dest, _br, base_branch=base_branch, token=token)
+    if not ok:
+        out["reason"] = f"delivery clone checkout failed: {why}"
+        if not reuse:
+            shutil.rmtree(dest, ignore_errors=True)
+        return out
     ok, why = probe_path_writable(dest)
     if not ok:
         out["reason"] = f"delivery clone dir not writable: {why}"

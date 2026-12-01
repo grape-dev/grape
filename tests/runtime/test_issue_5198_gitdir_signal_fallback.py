@@ -1,5 +1,8 @@
 """Issue #5198：消除「声明可写、实际 EROFS」的半可用态。
 
+同族回归：#4675/#5176/#4800 均为「可写性信号与底层实写不一致」的现象，
+本文件用真实 gitdir/FETCH_HEAD 实写探针 + 真实 push 路径覆盖同一根因面。
+
 覆盖：
 - 底层写探针同时探测 index/refs/FETCH_HEAD——只有 index.lock 可写而 refs 只读时
   也必须判不可写（信号不得由「工作区可写」推断）；
@@ -79,6 +82,25 @@ class TestSignalFromGitdirProbe:
         assert "refs not writable" in why
         assert "EROFS" in why
 
+    def test_fetch_head_only_readonly_detected(self, tmp_path, monkeypatch):
+        repo = tmp_path / "standalone-fetch"
+        repo.mkdir()
+        _git(["init", "-b", "main"], str(repo))
+        gitdir = os.path.join(str(repo), ".git")
+        real_open = os.open
+
+        def _fake_open(path, flags, *args, **kwargs):
+            # 只让 FETCH_HEAD 落点（同目录临时探针）EROFS；index.lock 与 refs/ 仍可写。
+            if os.path.basename(str(path)).startswith(".grape-fetch-probe"):
+                raise OSError(errno.EROFS, "Read-only file system")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _fake_open)
+        ok, why = repogit.probe_git_write(gitdir)
+        assert not ok, "FETCH_HEAD 只读时必须判 gitdir 不可写"
+        assert "FETCH_HEAD not writable" in why
+        assert "EROFS" in why
+
     def test_workspace_writable_gitdir_readonly_relocates_and_signal_true(
             self, worktree, monkeypatch):
         gitdir = repogit.resolve_gitdir(worktree)
@@ -131,14 +153,70 @@ class TestReadonlyFallbackClone:
         r = _git(["commit", "-m", "issue5198 fallback"], clone_dir)
         assert r.returncode == 0, r.stderr
 
-    def test_clone_reuses_existing_writable_delivery_clone(self, worktree):
+    def test_clone_reuses_existing_writable_delivery_clone(self, worktree, tmp_path):
         first = repogit.create_task_private_clone(
             "gitcode:owner/repo", worktree, branch="feat/issue-5198")
         assert first["ok"], first
         marker = os.path.join(first["dir"], "marker.txt")
         with open(marker, "w", encoding="utf-8") as f:
             f.write("keep")
+        # 复用路径也必须重新校验/修复 origin：先植入一个失效 origin。
+        stale = str(tmp_path / "stale-origin")
+        assert _git(["remote", "set-url", "origin", stale], first["dir"]).returncode == 0
         second = repogit.create_task_private_clone(
             "gitcode:owner/repo", worktree, branch="feat/issue-5198")
         assert second["ok"] and second["dir"] == first["dir"]
         assert os.path.isfile(marker), "可用的私有 clone 必须复用，不重建丢内容"
+        origin = _git(["remote", "get-url", "origin"], second["dir"])
+        assert origin.stdout.strip() == repogit.clone_url_for("gitcode:owner/repo")
+
+    def test_set_origin_failure_is_fail_closed(self, worktree, monkeypatch):
+        real_run = repogit._run_git
+
+        def _fail_seturl(args, **kwargs):
+            if "set-url" in args and "origin" in args:
+                return subprocess.CompletedProcess(["git"] + list(args), 1, "",
+                                                   "remote set-url boom")
+            return real_run(args, **kwargs)
+
+        monkeypatch.setattr(repogit, "_run_git", _fail_seturl)
+        out = repogit.create_task_private_clone(
+            "gitcode:owner/repo", worktree, branch="feat/issue-5198")
+        assert out["ok"] is False, out
+        assert "origin repair failed" in out["reason"]
+        assert not os.path.exists(repogit.delivery_clone_dir_for(worktree)), \
+            "set-url 失败必须清理新建交付 clone，不得留下 push 必失败的半可用态"
+
+    def test_delivery_clone_push_path_uses_real_remote(self, tmp_path, monkeypatch):
+        bare = tmp_path / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
+                       capture_output=True, text=True)
+        seed = tmp_path / "seed"
+        seed.mkdir()
+        _git(["init", "-b", "main"], str(seed))
+        _git(["config", "user.email", "test@example.com"], str(seed))
+        _git(["config", "user.name", "Test User"], str(seed))
+        (seed / "a.txt").write_text("v1", encoding="utf-8")
+        _git(["add", "-A"], str(seed))
+        _git(["commit", "-m", "init"], str(seed))
+        _git(["remote", "add", "origin", str(bare)], str(seed))
+        assert _git(["push", "-u", "origin", "main"], str(seed)).returncode == 0
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(bare))
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda repo_key: None)
+        out = repogit.create_task_private_clone(
+            "gitcode:owner/repo", str(ws / "issue-5198"),
+            branch="feat/issue-5198", base_branch="main")
+        assert out["ok"], out
+        clone_dir = out["dir"]
+        assert _git(["remote", "get-url", "origin"], clone_dir).stdout.strip() == str(bare)
+        with open(os.path.join(clone_dir, "deliver.txt"), "w", encoding="utf-8") as f:
+            f.write("deliver")
+        assert _git(["add", "deliver.txt"], clone_dir).returncode == 0
+        assert _git(["commit", "-m", "issue5198 push"], clone_dir).returncode == 0
+        pushed = _git(["push", "-u", "origin", "feat/issue-5198"], clone_dir)
+        assert pushed.returncode == 0, pushed.stderr
+        verify = _git(["--git-dir", str(bare), "rev-parse", "--verify",
+                       "refs/heads/feat/issue-5198"], str(tmp_path))
+        assert verify.returncode == 0, "交付 clone push 后真实远端必须存在 PR head 分支"
