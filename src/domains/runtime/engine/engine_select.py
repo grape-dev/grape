@@ -2043,8 +2043,12 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
-                        f"AND rc.owner_id IN ({_ph}) ORDER BY r.id",
-                        _args)
+                        # Issue #5237：多仓绑定——命中主仓库(owner_id/repo_key)或绑定集合
+                        # 任一路即视为「属于当前仓库」，占位符与参数同源构造（S100/D75）。
+                        f"AND (rc.owner_id IN ({_ph}) OR rc.repo_key IN ({_ph})"
+                        " OR rc.id IN (SELECT credential_id FROM runtime_credential_repos"
+                        f" WHERE repo_key IN ({_ph}))) ORDER BY r.id",
+                        list(_args) * 3)
                 else:
                     # 2026-11-20 用户裁定：「别人仓库的也不能用」。
                     # 空 repo_key 时**不再**返回全部仓库级引擎（那会把别人仓库的执行资源
@@ -2073,7 +2077,10 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
-                            f"AND rc.owner_id IN ({_ph2}) ORDER BY r.id", tuple(_repo_cands))
+                            f"AND (rc.owner_id IN ({_ph2}) OR rc.repo_key IN ({_ph2})"
+                            " OR rc.id IN (SELECT credential_id FROM runtime_credential_repos"
+                            f" WHERE repo_key IN ({_ph2}))) ORDER BY r.id",
+                            tuple(_repo_cands) * 3)
             elif scope == "local":
                 # 本机引擎（credential_id=0）对所有人可见；host_name 区分多台主控机
                 # （per-user-random-default-engine 方案 A 靠它过滤"当前这台主控机"）
@@ -2130,15 +2137,31 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
             log.warning(f"query_engines({scope}) failed: {e}")
             return []
     out = []
+    # Issue #5237：repo 作用域的候选面 = 绑定仓集合 ∪ 主仓库。SQL 已按集合放宽，
+    # 这里的 Python 兜底过滤必须同口径，否则只认单仓的 owner_id 会把绑定仓筛掉。
+    _crepo_map: dict = {}
+    if scope == "repo" and rows:
+        try:
+            _cids = [int(r[5] or 0) for r in rows if int(r[5] or 0) > 0]
+            from src.domains.runtime.public import credential_repo_map as _crm
+            _crepo_map = _crm(_cids) or {}
+        except Exception as _cme:  # noqa: BLE001 - 读不到集合时退回 owner_id 单值口径
+            log.warning(f"query_engines(repo) repo set resolve failed: {_cme}")
+            _crepo_map = {}
     for r in rows:
         if scope == "repo":
             from src.kernel.repo_key import from_repo_key
             _repo_owner = from_repo_key(r[9] or "")
+            _repo_labels = {_repo_owner} if _repo_owner else set()
+            for _k in (_crepo_map.get(int(r[5] or 0)) or ()):
+                _bare = from_repo_key(_k or "")
+                if _bare:
+                    _repo_labels.add(_bare)
             if repo:
-                # 有 repo_key 时：只返回当前仓库的引擎
-                if _repo_owner != repo:
+                # 有 repo_key 时：只返回「主仓库或任一绑定仓库 == 当前仓库」的引擎
+                if repo not in _repo_labels:
                     continue
-            elif username and user_repos and _repo_owner not in user_repos:
+            elif username and user_repos and not (_repo_labels & set(user_repos)):
                 # 无 repo_key 回退：只返回用户加入的仓库的引擎
                 continue
         # agent_type 标签过滤（r[10] = GROUP_CONCAT(tag) from engine_capabilities, e.g. "all" or "all,coding"）

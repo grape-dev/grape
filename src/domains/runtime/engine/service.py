@@ -3667,7 +3667,8 @@ _PLACEHOLDER_STAGE_PREFETCH_MAX = max(0, int(os.environ.get("GRAPE_CLAIM_STAGE_P
 
 
 def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, cursor,
-                         ph_guard_t: str, ph_guard: str, limit: int, uid_hint: int = 0):
+                         ph_guard_t: str, ph_guard: str, limit: int, uid_hint: int = 0,
+                         repos: tuple = ()):
     """绑定型认领（expected_task_id）用的候选 SQL：tag/scope/串行槽 + LIMIT。
 
     与 FIFO 枚举（_claim_candidates_fifo）同一口径的 tag/scope 过滤，区别是这里把
@@ -3683,11 +3684,15 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
                            else "(pool_tag=? AND runtime_id=0)")
     params: list = [] if tag == "all" else [tag]
     if scope == "repo":
-        params.extend([owner_id, f"gitcode:{owner_id}", f"github:{owner_id}"])
+        # Issue #5237：绑定集合内任一仓库的任务都可被本凭据的引擎绑定认领
+        _repo_set = _claim_repo_set(owner_id, repos)
+        _match = " OR ".join(["t.repo_key=? OR t.repo_key=? OR t.repo_key=?"] * len(_repo_set))
+        for _r in _repo_set:
+            params.extend([_r, f"gitcode:{_r}", f"github:{_r}"])
         return (
             "SELECT t.id FROM agent_tasks t "
             f"WHERE {_tag_match} AND t.status='queued'{ph_guard_t} "
-            "AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?) "
+            f"AND ({_match}) "
             f"AND {_session_serial_guard_sql('t', 'a2')} "
             f"ORDER BY t.created_at ASC LIMIT {int(limit)}"
         ), params
@@ -3711,8 +3716,25 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
     ), params
 
 
+def _claim_repo_set(owner_id: str, repos: tuple = ()) -> list:
+    """repo 作用域认领的仓库集合（Issue #5237）：主仓库(owner_id) ∪ 绑定集合，保序去重。
+
+    owner_id 可能是「owner/repo」也可能带平台前缀，绑定集合存的是 ``provider:owner/repo``，
+    统一剥前缀后比对——与任务行 t.repo_key 的裸名/带前缀两种存量写法都可比。
+    """
+    from src.kernel.repo_key import from_repo_key
+
+    out: list = []
+    for _raw in (owner_id, *(repos or ())):
+        _bare = from_repo_key(str(_raw or "").strip()) or str(_raw or "").strip()
+        if _bare and _bare not in out:
+            out.append(_bare)
+    return out
+
+
 def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_name: str,
-                           ph_guard_t: str, limit: int, uid_hint: int = 0) -> list:
+                           ph_guard_t: str, limit: int, uid_hint: int = 0,
+                           repos: tuple = ()) -> list:
     """锁外枚举可认领候选（FIFO），按顺序返回最多 ``limit`` 个 id。
 
     2026-11-30：原来候选是「锁内 while 循环 + 相关子查询 NOT EXISTS + id NOT IN(已试过)」，
@@ -3727,8 +3749,12 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
     params: list = [] if tag == "all" else [tag]
     where = f"{_tag_match} AND t.status='queued'{ph_guard_t}"
     if scope == "repo":
-        params.extend([owner_id, f"gitcode:{owner_id}", f"github:{owner_id}"])
-        where += " AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?)"
+        # Issue #5237：repo 作用域凭据绑定多个仓库时，可认领任一绑定仓的任务。
+        _repo_set = _claim_repo_set(owner_id, repos)
+        _match = " OR ".join(["t.repo_key=? OR t.repo_key=? OR t.repo_key=?"] * len(_repo_set))
+        for _r in _repo_set:
+            params.extend([_r, f"gitcode:{_r}", f"github:{_r}"])
+        where += f" AND ({_match})"
     elif scope == "user":
         uid = int(uid_hint or 0)
         if not uid:
@@ -3823,7 +3849,7 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     # 单库/测试拓扑自动回落「db_lock + 主连接」的原路径——两条路径都不会与写事务交织。
     with _rt_read_ctx() as c:
         c.execute(
-            "SELECT ec.tag, rc.scope, rc.owner_id, rc.owner_name "
+            "SELECT ec.tag, rc.scope, rc.owner_id, rc.owner_name, COALESCE(rc.id,0) "
             "FROM engine_capabilities ec "
             "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
             "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
@@ -3835,6 +3861,18 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     scope = row[1] or "global"
     owner_id = row[2] or ""
     owner_name = row[3] or ""
+    # Issue #5237：repo 作用域凭据可绑定多仓 → 认领面 = 绑定集合 ∪ 主仓库。锁外读一次
+    # （绑定表在运行域，本域直读，不跨域 JOIN）。
+    _repos: list = []
+    if scope == "repo":
+        _cred_id = int(row[4] or 0) if len(row) > 4 else 0
+        if _cred_id:
+            try:
+                from src.domains.runtime.public import credential_repo_keys as _crk_plan
+                _repos = list(_crk_plan(_cred_id) or [])
+            except Exception as _rke:  # noqa: BLE001 - 读不到集合时退回主仓库单值
+                log.debug(f"claim_by_tag: repo set resolve failed cid={_cred_id}: {_rke}")
+                _repos = []
     # user scope 的 username→uid 跨域解析在锁外做一次，bound 与 FIFO 路径共用
     # （审查 M-02：bound claim 原来在 db_lock 内做这次解析）。
     _uid = 0
@@ -3851,7 +3889,7 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     with db_lock:
         _has_event_type = "event_type" in _table_columns("agent_tasks")
     plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name, "uid": _uid,
-            "has_event_type": _has_event_type, "candidates": None}
+            "repos": tuple(_repos), "has_event_type": _has_event_type, "candidates": None}
     if expected_task_id is not None:
         return plan
     from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE as _PET
@@ -3859,7 +3897,8 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
         f" AND COALESCE(t.event_type,'') <> '{_PET}'")
     with _rt_read_ctx() as c:
         plan["candidates"] = _claim_candidates_fifo(
-            c, tag, scope, owner_id, owner_name, _ph, _CLAIM_CANDIDATE_LIMIT, uid_hint=_uid)
+            c, tag, scope, owner_id, owner_name, _ph, _CLAIM_CANDIDATE_LIMIT, uid_hint=_uid,
+            repos=plan["repos"])
     _prefetch_placeholder_stages(plan["candidates"], allow_queue)
     return plan
 
@@ -4026,7 +4065,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 # 追加 expected 精确匹配）；未命中 → 无任务，绝不回退 FIFO。
                 sql, params = _claim_candidate_sql(
                     tag, scope, owner_id, owner_name, c, _ph_guard_t, _ph_guard, 1,
-                    uid_hint=_plan.get("uid") or 0)
+                    uid_hint=_plan.get("uid") or 0, repos=_plan.get("repos") or ())
                 c.execute(
                     sql.replace(" ORDER BY", " AND id=? AND event_seq=? ORDER BY"),
                     tuple(list(params) + [expected_task_id, expected_event_seq]))

@@ -94,6 +94,7 @@ from src.domains.runtime.schema_ddl import (
     _TASK_MESSAGES_DDL,
     _AGENT_TYPE_RUNTIME_POOL_DDL,
     _RUNTIME_CREDENTIALS_DDL,
+    _RUNTIME_CREDENTIAL_REPOS_DDL,
     _ISSUE_STATE_DDL,
     _ISSUE_AGENT_SESSION_DDL,
     _EVENT_THREAD_DDL,
@@ -399,6 +400,9 @@ _NEW_TABLES = [
     ("task_messages", _TASK_MESSAGES_DDL),
     ("agent_type_runtime_pool", _AGENT_TYPE_RUNTIME_POOL_DDL),
     ("runtime_credentials", _RUNTIME_CREDENTIALS_DDL),
+    # Issue #5237：repo 作用域凭据多仓绑定集合表（新装库在此首跑；存量库由注册式
+    # 迁移 202611280004 建表 + 存量回填）。
+    ("runtime_credential_repos", _RUNTIME_CREDENTIAL_REPOS_DDL),
     # issue_state: 保留创建（session_store.py 兜底读取 + 测试引用），
     # C5 DROP 条件性跳过（生产环境确认无孤儿后才删，测试环境保留）
     ("issue_state", _ISSUE_STATE_DDL),
@@ -13827,4 +13831,22 @@ register_migration(
     domains=("runtime",),
     fn=_fn_model_alignment_columns,
     post_check=_post_model_alignment_columns,
+)
+
+# ===== Issue #5237：repo 作用域凭据多仓绑定集合（202611280004）=====
+# 内容：建 runtime_credential_repos 表 + 两条索引 + 存量 scope='repo' 单仓凭据回填
+# 一条绑定行（回填只 INSERT IGNORE，重复执行零写入）。新装库另有 _NEW_TABLES 登记；
+# 存量库靠本迁移（已盖 legacy-stamp 的库启动不跑 _create_tables()）。
+# 取号：已 fetch 基线 arch-weekly-11-yaw，占用最大号 202611280003 → 顺延 202611280004。
+from src.domains.runtime.migrations.credential_multi_repo_bindings import (  # noqa: E402
+    ensure_credential_repo_bindings as _fn_credential_repo_bindings,
+    verify_credential_repo_bindings as _post_credential_repo_bindings,
+)
+register_migration(
+    version="202611280004",
+    name="credential-multi-repo-bindings",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_credential_repo_bindings,
+    post_check=_post_credential_repo_bindings,
 )

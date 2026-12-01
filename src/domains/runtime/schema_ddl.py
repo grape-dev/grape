@@ -420,6 +420,20 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
 )
 """
 
+# Issue #5237：repo 作用域凭据的多仓绑定集合。`runtime_credentials.repo_key/owner_id`
+# 保留为**主仓库**（集合首个）供引擎注册/场景同步等单值消费方使用；授权与派发判定
+# 以本表 ∪ 主仓库为有效集合。唯一键保证重复写幂等；两条索引分别支撑「按凭据取集合」
+# 与「按仓反查可用凭据」。
+_RUNTIME_CREDENTIAL_REPOS_DDL = """
+CREATE TABLE IF NOT EXISTS runtime_credential_repos (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    credential_id INTEGER NOT NULL,           -- runtime_credentials.id
+    repo_key      TEXT NOT NULL,              -- 绑定仓库(平台前缀形式,如 gitcode:owner/repo)
+    created_at    TEXT DEFAULT (datetime('now')),
+    UNIQUE (credential_id, repo_key)
+)
+"""
+
 _ISSUE_STATE_DDL = """
 CREATE TABLE IF NOT EXISTS issue_state (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
