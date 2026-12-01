@@ -829,3 +829,16 @@ jobs:
           python -m pytest -q tests/runtime/test_5126_codearts_acp_probe_registration_guard.py \
                             tests/api/test_5126_engines_meta_invalid_visibility.py \
                             tests/engine_contract/test_L0_metadata.py
+
+      - name: Agent run index migration + CREATE INDEX compat helper regression (issue #5182)
+        # QA 复审 Required：本单新增的两组回归用例此前只在本地跑过，而本 workflow 是
+        # 逐文件白名单、无全量兜底——合入后改坏「判存建索引 / post_check 索引断言 /
+        # _CompatCursor → run_virtual_sql 兼容层 helper」在任何 PR 上都不会变红。
+        # 与 PR 描述「测试」段同一组命令，PR head 上可直接复算；连带既有 mysql 兼容
+        # 套件与同类事件序号索引迁移套件，防判存/幂等口径分叉。
+        run: |
+          python -m pytest -q tests/kernel/test_issue_5182_create_index_virtual_sql.py \
+                            tests/runtime/test_issue_5182_agent_run_index_migration.py \
+                            tests/kernel/test_mysql_compat.py \
+                            tests/kernel/test_db_registry_compat_cursor.py \
+                            tests/api/test_issue_3794_event_seq_status_index.py
