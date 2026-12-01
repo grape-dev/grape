@@ -8900,6 +8900,115 @@ def read_file_at_ref_via_api(repo_key: str, sha: str, rel_path: str,
         return None
 
 
+# Issue #5264：QA 任务锚点门禁入口探测。
+# 候选按序：显式脚本 -> 仓库约定入口（Makefile 目标 / tests/README.md 声明）。
+# 任何异常/超时一律降级为「未发现」，绝不抛给调用方（不阻塞 QA）。
+_GATE_ENTRY_CANDIDATES = ("scripts/run-checks.sh",)
+_GATE_MAKEFILE_NAMES = ("Makefile", "makefile", "GNUmakefile")
+_GATE_MAKE_TARGETS = ("test", "lint", "test-domains")
+_GATE_MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:", re.M)
+_GATE_CMD_KEYWORDS = (
+    "pytest", "unittest", "make test", "make lint", "make test-domains",
+    "npm test", "npm run test", "yarn test", "pnpm test", "go test",
+    "cargo test", "mvn test", "gradle test", "dotnet test",
+)
+
+
+def _extract_gate_commands(text) -> list:
+    """从 PR 描述/README 文本提取声明的测试命令（行级，保守匹配）。"""
+    out = []
+    if not text:
+        return out
+    for raw in str(text).splitlines():
+        line = raw.strip().strip("`").strip()
+        if not line:
+            continue
+        low = line.lower()
+        if " " not in line:  # 纯关键词不算可执行命令
+            continue
+        if any(k in low for k in _GATE_CMD_KEYWORDS):
+            line = line.lstrip("$ ").strip()
+            if line and line not in out:
+                out.append(line)
+    return out[:5]
+
+
+def _pr_declared_commands(repo_key: str, pr_number, token: str = "") -> list:
+    """从被审 PR 描述提取声明的测试命令；失败返回空列表（降级）。"""
+    try:
+        n = int(str(pr_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        return []
+    if n <= 0:
+        return []
+    try:
+        from src.domains.runtime.vcs.api_client import create_client
+        client = create_client(repo_key, token)
+        pr = client.get_pr(n)
+        if not isinstance(pr, dict) or pr.get("error"):
+            return []
+        return _extract_gate_commands(pr.get("body") or pr.get("description") or "")
+    except Exception as e:  # noqa: BLE001 - 描述取用失败按「无声明」降级
+        log.warning(f"repogit gate probe pr description failed {repo_key}: "
+                    f"pr={pr_number} err={e}")
+        return []
+
+
+def probe_gate_entry(repo_key: str, ref: str, candidates=None,
+                     pr_number="", token: str = "") -> dict:
+    """探测被审 ref 上的门禁入口（Issue #5264）。
+
+    返回 ``{found, path, command, detail, pr_commands}``：
+    - 先按 ``candidates``（默认 ``scripts/run-checks.sh``）逐条探测；
+    - 未命中再看仓库约定入口：``Makefile`` 的 ``test``/``lint``/``test-domains``
+      目标，其次 ``tests/README.md`` 声明的测试命令；
+    - 仍未命中时（且给 ``pr_number``）附上 PR 描述声明的测试命令，供锚点降级使用；
+    - 任何异常/超时把 ``found`` 置 False、``detail`` 记 ``probe_failed``，不抛出。
+    """
+    result = {"found": False, "path": "", "command": "", "detail": "not_found",
+              "pr_commands": []}
+    try:
+        if not repo_key or not ref:
+            result["detail"] = "no_ref"
+            return result
+        cands = tuple(candidates) if candidates else _GATE_ENTRY_CANDIDATES
+        for path in cands:
+            content = read_file_at_ref_via_api(repo_key, ref, path, token=token)
+            if content is not None:
+                result.update(found=True, path=path,
+                              command=f"bash {path}", detail="candidate")
+                return result
+        for mk in _GATE_MAKEFILE_NAMES:
+            content = read_file_at_ref_via_api(repo_key, ref, mk, token=token)
+            if not content:
+                continue
+            targets = set(_GATE_MAKE_TARGET_RE.findall(content))
+            for t in _GATE_MAKE_TARGETS:
+                if t in targets:
+                    result.update(found=True, path=mk, command=f"make {t}",
+                                  detail="makefile_target")
+                    return result
+        readme = read_file_at_ref_via_api(repo_key, ref, "tests/README.md",
+                                         token=token)
+        cmds = _extract_gate_commands(readme)
+        if cmds:
+            result.update(found=True, path="tests/README.md", command=cmds[0],
+                          detail="readme_declared")
+            return result
+        if pr_number:
+            result["pr_commands"] = _pr_declared_commands(repo_key, pr_number,
+                                                          token=token)
+    except Exception as e:  # noqa: BLE001 - 探测失败降级为未发现，不阻塞调用方
+        result.update(found=False, path="", command="",
+                      detail=f"probe_failed: {e}")
+        try:
+            log.warning(f"repogit gate probe failed {repo_key}: "
+                        f"ref={str(ref)[:12]} err={e}")
+        except Exception:
+            pass
+    return result
+
+
 def _delivery_info(sha: str = "", aligned: bool = False, old_sha: str = "",
                    new_sha: str = "", reason: str = "", ref: str = "") -> dict:
     """单点装配交付对齐结果（保证 delivery_info 写回协议一致）。
