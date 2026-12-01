@@ -1063,6 +1063,50 @@ def _set_issue_pending_review(repo_key: str, issue_number: int,
         repo_key, issue_number, review_points, references)
     return _changed
 
+
+def ensure_pr_subscription_card(repo_key: str, issue_number, scene_id: str = "",
+                                title: str = "", user_id=0, assignee: str = "") -> dict | None:
+    """Issue #5246：为 PR-only（PR 无关联 Issue）任务建立/复用可写审核点载体（幂等）。
+
+    PR 订阅伪 id（`#pr_<pr_num>_<scene_id>`）在 issue 表无行，pending-review 无处落点。
+    这里建一张**最小需求卡片行**承载审核点态（复用 `issue.status`/`review_points`/
+    `review_refs` 单源读回），issue_number 存伪 id 去掉 `#` 后的合成键（`pr_<pr_num>_<scene>`），
+    stage 固定 `synthetic/pr` 标记隔离。真实数字 Issue 永不落入本函数（调用方先判伪 id）。
+
+    幂等：已存在则直接复用（沿用其 status/review 快照，不重复插入）。
+    失败返回 None（调用方按载体不可用显式失败，不静默降级）。
+    """
+    _num = str(issue_number or "").strip()
+    if not _num or not _num.lower().startswith("pr_"):
+        return None
+    _cols = ("id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent")
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
+                "FROM issue WHERE repo_key=? AND issue_number=? ORDER BY id ASC LIMIT 1",
+                (repo_key, _num))
+            row = c.fetchone()
+            if row:
+                return dict(zip(_cols.split(", "), row))
+            _title = (title or "").strip() or f"PR #{_num.replace('pr_', '').split('_', 1)[0]}"
+            c.execute(
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
+                "task_description, status, stage, scene_id) "
+                "VALUES (?,?,?,?,?,?,'active',?,?)",
+                (user_id or 0, assignee or "", repo_key, _num, _title, "",
+                 SYNTHETIC_CARD_STAGE, scene_id or ""))
+            _rt_db.commit()
+            c.execute(
+                "SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
+                "FROM issue WHERE id=?", (c.lastrowid,))
+            row = c.fetchone()
+            return dict(zip(_cols.split(", "), row)) if row else None
+    except Exception as _e:
+        log.warning(f"ensure PR subscription card failed {repo_key}/{_num}: {_e}")
+        return None
+
 # Issue #2381：末节点判据统一口径——`next=="done"` 与空串（无下游）均视为末节点。
 # 此前 _is_last_stage_node 仅认 "done"、_pipeline_last_node_check 同时认 ""，CLI 流水线
 # 末节点 next 为空串时 review-pass 的末节点放宽失效，target=done 恒 noop:not_pending_review。
