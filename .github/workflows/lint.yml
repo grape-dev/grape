@@ -103,6 +103,12 @@ jobs:
           python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
                             tests/insight/test_pr1077_observability_endpoints.py \
                             tests/api/test_frontend_cache_version_ratchet.py
+      - name: Skill name resolution default-safe guard
+        # 按名解析默认只认 repo→official（allow_user 默认 False）：AST 门禁拦住
+        # 「带 user_id 却不声明 allow_user」的新调用点，行为用例钉住三档同名的取舍
+        # 与展示层/派发同口径。此前只在本地跑，CI 无入口，合入后回归不可见。
+        run: |
+          python -m pytest -q tests/mgmt/test_skill_priority_default_safe.py
       - name: OpenAPI contract copy integrity regression
         # 库内契约副本（/static/openapi.json 下载源）此前只比路径集合，一次误提交的
         # 重生成副本「409 个 path 不变、schema 从 207 掉到 46、116 处 $ref 悬空」照样全绿。
