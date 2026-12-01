@@ -305,16 +305,19 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
     # 2026-12-01 端点 2 秒延迟：卡片里原来对每张 PR 卡重扫全部行做 replace+split 计数
     # （452 张卡 × 5453 行 ≈ 2.5M 次循环、5M 次字符串操作，实测约 1 秒纯 CPU，cProfile 里
     # 这一行生成器独占 3.3s tottime）。在同一次遍历里把计数算好，卡片直接查表；
-    # 判定口径与旧实现完全一致（生产实测 452/452 张卡片的 events_count 逐一相等）。
-    _pr_counts = {}  # pr_num → 事件条数
+    # 判定口径与旧实现逐字等价：旧表达式是拿**原始字符串**比较
+    # （`parts[0] == str(pr_num)`），所以卡片 7 不会把 "#pr_007_x" 算进去。这里
+    # 同样按原始字符串计数、按 str(pr_num) 取值，前导零形态的行为与旧实现一致。
+    # （生产实测 452/452 张卡片的 events_count 逐一相等。）
+    _pr_counts = {}  # #pr_ 后的原始编号串 → 事件条数
     for r in rows:
         iid = r[1] or ""
         # #pr_{pr_num}_{scene_id} → 取 pr_num
         parts = iid.replace("#pr_", "").split("_", 1)
-        pr_num = int(parts[0]) if parts and parts[0].isdigit() else 0
-        if not pr_num:
+        if not (parts and parts[0].isdigit()):
             continue
-        _pr_counts[pr_num] = _pr_counts.get(pr_num, 0) + 1
+        pr_num = int(parts[0])
+        _pr_counts[parts[0]] = _pr_counts.get(parts[0], 0) + 1
         _ev = {
             "seq": r[0], "issue_id": iid, "event_type": r[2],
             "agent_type": r[3] or "", "title": r[4] or "",
@@ -379,7 +382,7 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
             "is_pr_event": True,
             "pr_seq": ev["seq"],
             "qa_history": [{**qa, "scene_name": _get_scene_name(qa.get("scene_id", ""))} for qa in _qa_hist],
-            "events_count": _pr_counts.get(pr_num, 0),
+            "events_count": _pr_counts.get(str(pr_num), 0),
             "latest_event": {"seq": ev["seq"], "status": ev["status"], "title": ev["title"], "created_at": ev["created_at"]},
             "assignee": ev["actor"],
         })
@@ -4026,7 +4029,7 @@ def get_issue_events(owner: str, repo: str, number: str,
     num = _normalize_issue_number(number)
     _nums = [str(num).lstrip("#")] if num else None
     group_map = _group_events_by_issue(repo_keys, numbers=_nums)
-    # Issue #4162：聚合读失败 → 收窄重查一次（不放大：只查本 number）；
+    # Issue #4162：聚合读失败 → 重查一次（收窄已前移到首次查询，两次参数相同，仍是单 number）；
     # 仍失败 → 返回 read_error 标识，不再把 DB 抖动伪装成「0 条事件」假阴性。
     _read_error = False
     if _group_read_failed(group_map):

@@ -13,8 +13,8 @@ def test_pr_card_events_count_is_precomputed():
     src = inspect.getsource(I._query_pr_subscription_events)
     assert "sum(1 for r in rows if" not in src, \
         "events_count 不得在卡片循环里重扫全部行（O(n²)：452 张卡 × 5453 行）"
-    assert "_pr_counts.get(pr_num, 0)" in src
-    assert "_pr_counts[pr_num] = _pr_counts.get(pr_num, 0) + 1" in src
+    assert '_pr_counts.get(str(pr_num), 0)' in src
+    assert '_pr_counts[parts[0]] = _pr_counts.get(parts[0], 0) + 1' in src
 
 
 def test_issue_events_endpoint_narrows_by_number():
@@ -26,17 +26,22 @@ def test_issue_events_endpoint_narrows_by_number():
 
 
 def test_old_and_new_pr_count_agree():
-    """旧口径与新口径在同一批行上逐卡比对（纯 Python 等价性）。"""
-    rows = [(1, "#pr_10_a"), (2, "#pr_10_b"), (3, "#pr_11_a"), (4, "#pr_10_c"), (5, ""), (6, "#pr_x_a")]
-    pr_nums = [10, 11, 10]
+    """旧口径与新口径在同一批行上逐卡比对（纯 Python 等价性）。
+
+    含前导零行 `#pr_007_x`：旧表达式按原始字符串比较，卡片 7 **不**把它算进去；
+    新实现按原始串计数、按 str(pr_num) 取值，口径相同（架构审查 I1 指出的差异点）。
+    """
+    rows = [(1, "#pr_10_a"), (2, "#pr_10_b"), (3, "#pr_11_a"), (4, "#pr_10_c"), (5, ""),
+            (6, "#pr_x_a"), (7, "#pr_007_x"), (8, "#pr_7_a")]
+    pr_nums = [7, 10, 11]
     counts = {}
     for r in rows:
         if not r[1]:
             continue
         parts = r[1].replace("#pr_", "").split("_", 1)
-        n = int(parts[0]) if parts and parts[0].isdigit() else 0
-        if n:
-            counts[n] = counts.get(n, 0) + 1
+        if not (parts and parts[0].isdigit()):
+            continue
+        counts[parts[0]] = counts.get(parts[0], 0) + 1
     for pr_num in pr_nums:
         old = sum(1 for r in rows if r[1] and r[1].replace("#pr_", "").split("_", 1)[0] == str(pr_num))
-        assert old == counts.get(pr_num, 0)
+        assert old == counts.get(str(pr_num), 0), f"卡片 {pr_num} 的计数口径与旧实现不一致"
