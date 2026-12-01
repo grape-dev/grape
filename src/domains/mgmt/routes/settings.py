@@ -60,6 +60,31 @@ def _resolve_repo_key(owner_repo: str, provider: str = "") -> str:
         pass
     return rk
 
+
+def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
+    """Issue #5237 授权边界：绑定仓库必须都在调用方可见仓库集合内。
+
+    复用 `mgmt.public.user_repo_keys_by_username` + `repo_key.bare_matches`（与
+    提交审查意见同口径，不新增第二套成员判据）：任一目标仓不在调用方已加入的仓库
+    集合内即 403。跨项目/跨组织共享为 Issue 范围外。
+    """
+    from src.kernel.repo_key import bare_matches
+
+    username = (user.get("username") or "").strip()
+    visible_bare: list[str] = []
+    if username:
+        try:
+            from src.domains.mgmt.public import user_repo_keys_by_username
+            visible_bare = [from_repo_key(k) for k in (user_repo_keys_by_username(username) or []) if k]
+        except Exception as _e_vis:  # noqa: BLE001 - 读不到可见集合时 fail-closed（下面 403）
+            log.warning(f"_assert_caller_owns_repos: resolve visible repos failed user={username}: {_e_vis}")
+            visible_bare = []
+    for rk in repo_keys or ():
+        if not any(bare_matches(rk, vb) for vb in visible_bare):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": f"无权绑定仓库: {from_repo_key(rk)}"})
+
+
 @router.get("/credentials", operation_id="settings_credentials_get", summary="Get third-party credential status", description="Returns the status of third-party credentials (VCS platform PATs from the platform-card catalog, plus huawei-cloud/codearts) for the current user. Credential secrets (AK/SK/tokens) are never returned in plaintext; only existence flags are exposed.")
 def get_credentials(user: dict = Depends(require_no_session_token), repo_key: str = ""):
     # 契约登记（2026-11-18，#3200）：legacy 键 gitcode.api_token_exists / github.token_exists
@@ -2410,6 +2435,9 @@ def create_runtime_credential(body: RuntimeCredBody,
         if scope == "repo" and not _repo_keys:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库范围凭据必须指定 repo_key"})
         repo_key = _repo_keys[0] if _repo_keys else ""
+        # Issue #5237 授权边界：绑定仓库必须都在调用方可见仓库集合内（跨组织/越权 403）
+        if scope == "repo":
+            _assert_caller_owns_repos(user, _repo_keys)
     # 解析当前组织 org_id
     _org_id = user.get("org_id", "")
     _is_personal = is_org_personal(_org_id) if _org_id else True
@@ -2629,6 +2657,9 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
                 _scope_keys.append(_rk)
     if scope == "repo" and not _scope_keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库 scope 需填写 repo_key"})
+    # Issue #5237 授权边界：切换 scope 时绑定集合同样必须都在调用方可见仓库内
+    if scope == "repo":
+        _assert_caller_owns_repos(user, _scope_keys)
     repo_key = _scope_keys[0] if _scope_keys else ""
     # Issue #371：切换 scope 时同步 org_id，消除「scope 已改但 org_id 仍是旧归属」的脏数据。
     # - repo scope：org_id 对齐到仓库所属组织（managed_repos.org_id 权威单一来源），无组织归属时置 ''；
@@ -2719,6 +2750,8 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
                 _keys.append(_rk)
     if not _keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "至少需要绑定一个仓库"})
+    # Issue #5237 授权边界：全量替换后的绑定集合同样必须都在调用方可见仓库内
+    _assert_caller_owns_repos(user, _keys)
     row = _rt.read_one_any("runtime_credential_scope_owner_status", (_cid,))
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
