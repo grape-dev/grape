@@ -82,6 +82,17 @@ ROLE_LOCATION_HINTS: tuple[tuple[str, str], ...] = (
     ("/api/latency", "insight"),
 )
 
+# Issue #5182 QA 复审 O1（存在性校验）：上方 hints 只校验「已存在」的 location 归属，
+# 模板整块漏映射（如 cluster 曾缺 /api/runs/）时预检零输出、静默通过。这里列出四进程
+# 网关（已含 /api/runtime* 映射）必须在场的 location 前缀，缺失即点名 warn。
+# /api/webhook 为旧模板兼容前缀、/api/runtime 已由硬失败断言单独覆盖（缺它的文件会
+# 独立 WARN），两者不参与在场性追查。
+GATEWAY_REQUIRED_LOCATION_PREFIXES: tuple[tuple[str, str], ...] = tuple(
+    (prefix, role)
+    for prefix, role in ROLE_LOCATION_HINTS
+    if prefix not in ("/api/webhook", "/api/runtime")
+)
+
 
 class Check:
     def __init__(self, name: str):
@@ -287,8 +298,46 @@ def _split_host_port(token: str) -> tuple[str, int | None]:
     return token, None
 
 
+def _strip_nginx_comments(text: str) -> str:
+    """剥掉 nginx 注释（行内 # 到行尾；引号内的 # 不算），保留行结构。
+
+    Issue #5182 QA 复审 O2：整块 `# location /api/runs/ { … }` 注释禁用映射后
+    nginx 实际已无该 location，但文本仍原样在场——解析层必须先剥注释，否则
+    「已存在」校验与在场性校验都会被注释绕过（门禁假绿）。行数不变，_line_of
+    的行号与原文件一致。
+    """
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        buf: list[str] = []
+        in_quote = ""
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if in_quote:
+                if ch == "\\" and i + 1 < n:  # 引号内转义（如 proxy_set_header "a\"b"）
+                    buf.append(ch)
+                    buf.append(line[i + 1])
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = ""
+                buf.append(ch)
+            elif ch in "\"'":
+                in_quote = ch
+                buf.append(ch)
+            elif ch == "#":
+                break
+            else:
+                buf.append(ch)
+            i += 1
+        out_lines.append("".join(buf))
+    return "\n".join(out_lines)
+
+
 def parse_upstreams(text: str) -> dict[str, list[UpstreamServer]]:
     """解析 nginx `upstream <name> { server host:port; ... }` 块。"""
+    text = _strip_nginx_comments(text)
     upstreams: dict[str, list[UpstreamServer]] = {}
     for m in re.finditer(r"\bupstream\s+([A-Za-z0-9_.-]+)\s*\{", text):
         body, body_start = _find_block(text, m.end())
@@ -303,7 +352,12 @@ def parse_upstreams(text: str) -> dict[str, list[UpstreamServer]]:
 
 
 def parse_locations(text: str) -> list[NginxLocation]:
-    """解析 nginx `location [modifier] pattern { proxy_pass ...; }`。"""
+    """解析 nginx `location [modifier] pattern { proxy_pass ...; }`。
+
+    注释行先剥掉（Issue #5182 QA 复审 O2）：`# location …` 整块注释属实在
+    禁用映射，不得再被算作在场/已映射。
+    """
+    text = _strip_nginx_comments(text)
     locations: list[NginxLocation] = []
     pattern = re.compile(r"\blocation\s+(?:([=]|\^~|~\*|~)\s+)?([^\s{]+)\s*\{")
     for m in pattern.finditer(text):
@@ -517,6 +571,19 @@ def check_upstream_role_sources(sources: list[NginxSource],
             file_results.append(f"{src.label}: WARN(无法断言上游归属)")
         else:
             file_results.append(f"{src.label}: FAIL")
+
+        # Issue #5182 QA 复审 O1（存在性校验）：四进程网关按 GATEWAY_REQUIRED_LOCATION_PREFIXES
+        # 逐前缀点名缺失——上面 hints 循环只校验「已存在」的 location，模板整块漏映射时
+        # 原实现零输出、静默通过（cluster 曾缺 /api/runs/ 时预检无任何提示）。
+        present = {_normalized_pattern(loc) for loc in locations}
+        for prefix, role in GATEWAY_REQUIRED_LOCATION_PREFIXES:
+            if any(p.startswith(prefix) for p in present):
+                continue
+            warnings.append(
+                f"{src.label}: 网关配置缺少 location {prefix}（期望 → {role}）——"
+                "该拓扑下请求会落兜底 location / 造成网关层裸 404（Issue #5182）")
+            file_results.append(f"{src.label}: WARN(缺 location {prefix})")
+
 
     for src in gateway_files:
         upstreams = parse_upstreams(src.text)

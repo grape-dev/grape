@@ -49,10 +49,15 @@ server {
     location /api/runtime/ { proxy_pass http://grape_worker; }
     location /api/runtime/install { proxy_pass http://grape_worker; }
     location /api/tasks/ { proxy_pass http://grape_worker; }
+    location /api/runs/ { proxy_pass http://grape_worker; }
+    location ~ ^/api/chat/(send|submit)$ { proxy_pass http://grape_worker; }
     location /webhook/ { proxy_pass http://grape_event; }
     location = /api/pipeline/handoff { proxy_pass http://grape_event; }
     location /api/a2a { proxy_pass http://grape_event; }
     location /api/dashboard/ { proxy_pass http://grape_insight; }
+    location /api/obs/ { proxy_pass http://grape_insight; }
+    location /api/search/ { proxy_pass http://grape_insight; }
+    location /api/latency/ { proxy_pass http://grape_insight; }
     location / { proxy_pass http://grape_mgmt; }
 }
 """
@@ -93,10 +98,11 @@ def _upstream_check(stdout: str) -> dict:
 
 
 def test_runtime_upstream_on_worker_port_passes():
-    """基线配置：/api/runtime* → worker(38083) 必须通过。"""
+    """基线配置：/api/runtime* → worker(38083) 必须通过，且必备 location 无缺失。"""
     c = dp.check_upstream_role(CORRECT_CONF)
     assert c.ok, c.detail
     assert "38083" in c.detail
+    assert "缺 location" not in c.detail  # 完整基线不该触发在场性 warn（O1 负控）
 
 
 def test_runtime_upstream_8181_residue_fails():

@@ -16,13 +16,16 @@
    （`_merge_router`）在**每次** `custom_openapi` 渲染里无条件并入 runs schema，连
    worker 自身 spec 都会被补齐，对「忘记 include_router」完全不敏感；
 4. **网关映射**：在用网关模板的 `/api/runs/` location 必须反代 worker——四进程基线
-   `nginx-grape-cluster.conf` 漏映射时该拓扑 `/api/runs/<hex>` 仍裸 404。
+   `nginx-grape-cluster.conf` 漏映射时该拓扑 `/api/runs/<hex>` 仍裸 404。解析复用
+   `deploy_preflight` 的 nginx 解析器（先剥注释）：整块 `# location /api/runs/` 注释
+   禁用映射时必须判缺（QA 复审 O2——纯文本匹配会被注释文本绕过，门禁假绿）。
 
 负控：按同一装配口径构造**不含 runs 挂载的 app**（runtime + tasks router，无 runs），
 同一判据必须报缺挂载——保证「下次只挂 legacy / 忘挂 worker」能被拦住。
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -41,6 +44,39 @@ _GATEWAY_TEMPLATES = (
 )
 
 _RUNS_ROUTE = ("/api/runs/{run_id}", "GET")
+
+_DP_MODULE = None
+
+
+def _deploy_preflight():
+    """加载 scripts/deploy_preflight.py（网关解析单一事实源，注释感知）。
+
+    不复制解析逻辑：O2 的「整块注释绕过」只有在门禁与预检共用同一解析器时才不会
+    分叉。先注册 sys.modules 再 exec——模块内 @dataclass 装饰器按 cls.__module__
+    回查 sys.modules，不注册会在模块创建期即崩（NoneType.__dict__）；与
+    tests/test_deploy_preflight_upstream.py 的加载方式同模式，可跨文件复用同一实例。
+    """
+    global _DP_MODULE
+    if _DP_MODULE is None:
+        expected = os.path.realpath(
+            os.path.join(_REPO_ROOT, "scripts", "deploy_preflight.py"))
+        cached = sys.modules.get("deploy_preflight")
+        if cached is not None and os.path.realpath(
+                getattr(cached, "__file__", "") or "") == expected:
+            _DP_MODULE = cached
+            return _DP_MODULE
+        spec = importlib.util.spec_from_file_location("deploy_preflight", expected)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["deploy_preflight"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop("deploy_preflight", None)
+            raise
+        _DP_MODULE = mod
+    return _DP_MODULE
+
 
 # 真实路由表探针：渲染口径（custom_openapi）会被 openapi.py 的合并白名单无条件补齐
 # runs schema，不能用于挂载断言；app.routes 才是 worker 实际挂载面。
@@ -168,15 +204,49 @@ def test_mount_gate_negative_control_assembly_without_runs():
 
 @pytest.mark.parametrize("rel", _GATEWAY_TEMPLATES)
 def test_gateway_template_routes_runs_to_worker(rel):
-    """在用网关模板必须把 `/api/runs/` 反代到 worker（漏改一份 = 该拓扑裸 404）。"""
+    """在用网关模板必须把 `/api/runs/` 反代到 worker（漏改一份 = 该拓扑裸 404）。
+
+    解析走 `deploy_preflight.parse_locations`（先剥注释）：整块 `# location …`
+    注释掉的映射必须判缺（QA 复审 O2——纯文本 `"location /api/runs/" in conf` 会被
+    注释文本绕过，nginx 实际已无映射而门禁仍绿）。
+    """
     with open(os.path.join(_REPO_ROOT, rel), encoding="utf-8") as f:
         conf = f.read()
-    assert "location /api/runs/" in conf, (
-        f"{rel} 缺 `location /api/runs/`——/api/runs/<id> 会落兜底 location / 到 mgmt 裸 404"
+    dp = _deploy_preflight()
+    runs_locs = [
+        loc for loc in dp.parse_locations(conf)
+        if dp._normalized_pattern(loc).startswith("/api/runs")
+    ]
+    assert runs_locs, (
+        f"{rel} 缺生效的 `location /api/runs/`——/api/runs/<id> 会落兜底 location / "
+        "到 mgmt 裸 404（整块注释掉的 location 不算在场）"
     )
-    block = conf.split("location /api/runs/", 1)[1].split("}", 1)[0]
-    upstream = [ln for ln in block.splitlines() if "proxy_pass" in ln]
-    assert upstream, f"{rel} 的 /api/runs/ location 缺 proxy_pass"
-    assert "worker" in upstream[0].lower(), (
-        f"{rel} 的 /api/runs/ proxy_pass 未指向 worker：{upstream[0].strip()}"
+    for loc in runs_locs:
+        assert loc.proxies, f"{rel} 的 {loc.pattern} location 缺 proxy_pass"
+        upstreams = [raw for raw, _line in loc.proxies]
+        assert any("worker" in raw.lower() for raw in upstreams), (
+            f"{rel} 的 /api/runs/ proxy_pass 未指向 worker：{upstreams}"
+        )
+
+
+def test_gateway_gate_rejects_commented_out_runs_mapping():
+    """O2 敏感性负控：把整块 location 注释禁用后，同一解析判据必须判缺。
+
+    复刻 QA 复审指出的绕过路径：`# location /api/runs/ { proxy_pass …worker…; }`
+    文本原样在场、nginx 已不生效——旧纯文本断言对此假绿，新解析断言必须变红。
+    """
+    conf = (
+        "upstream grape_worker { server 127.0.0.1:38083; }\n"
+        "server {\n"
+        "    location /api/runtime/ { proxy_pass http://grape_worker; }\n"
+        "    # location /api/runs/ { proxy_pass http://grape_worker; }\n"
+        "    location / { proxy_pass http://127.0.0.1:38081; }\n"
+        "}\n"
     )
+    dp = _deploy_preflight()
+    assert "location /api/runs/" in conf  # 旧断言口径（文本包含）确实会被绕过
+    runs_locs = [
+        loc for loc in dp.parse_locations(conf)
+        if dp._normalized_pattern(loc).startswith("/api/runs")
+    ]
+    assert not runs_locs, "整块注释掉的 /api/runs/ location 必须判为不在场"
