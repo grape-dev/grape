@@ -452,29 +452,23 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"Templates: startup check failed: {e}")
 
-    # Issue #5179：受控生成物只在显式服务启动/构建时刷新，测试期（pytest 触发
-    # lifespan）不得写回，否则 coding/qa worktree 的受跟踪文件会被改成 M。
-    from src.kernel.help_page_gen import should_refresh_on_startup as _should_refresh_artifacts
-    if _should_refresh_artifacts():
-        try:
-            from src.kernel.help_page_gen import generate as _generate_help_page
-            _n_help = _generate_help_page()
-            log.info(f"Help: help.html regenerated ({_n_help} sources)")
-        except Exception as e:
-            log.warning(f"Help: help.html generation failed (kept last generated file): {e}")
+    try:
+        from src.kernel.help_page_gen import generate as _generate_help_page
+        _n_help = _generate_help_page()
+        log.info(f"Help: help.html regenerated ({_n_help} sources)")
+    except Exception as e:
+        log.warning(f"Help: help.html generation failed (kept last generated file): {e}")
 
-        try:
-            # 2026-11-12 修：此处原用 custom_openapi(app)（仅本进程 265 条），会覆盖
-            # server_tasks 里 build_contract() 写好的**四进程合并契约**（269 条，含
-            # /api/tasks/*、/api/pipeline/handoff 等侧进程端点）——导致契约驱动的
-            # `grape` CLI 丢掉 tasks 命令组 / a2a 之外的交办命令。
-            # 统一走 build_contract：mgmt 身份下自动合并 event/worker/insight 的 spec。
-            from src.api.openapi_merge import dump_contract
-            dump_contract(app)
-        except Exception as e:
-            log.warning(f"OpenAPI: contract dump failed: {e}")
-    else:
-        log.info("Artifacts: skip help.html/openapi.json refresh in test environment")
+    try:
+        # 2026-11-12 修：此处原用 custom_openapi(app)（仅本进程 265 条），会覆盖
+        # server_tasks 里 build_contract() 写好的**四进程合并契约**（269 条，含
+        # /api/tasks/*、/api/pipeline/handoff 等侧进程端点）——导致契约驱动的
+        # `grape` CLI 丢掉 tasks 命令组 / a2a 之外的交办命令。
+        # 统一走 build_contract：mgmt 身份下自动合并 event/worker/insight 的 spec。
+        from src.api.openapi_merge import dump_contract
+        dump_contract(app)
+    except Exception as e:
+        log.warning(f"OpenAPI: contract dump failed: {e}")
 
     yield
 

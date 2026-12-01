@@ -39,7 +39,7 @@ expected to resolve at level 1/2 and never reach them.
 from collections.abc import Iterable
 from typing import Any
 
-__all__ = ["resolve_scene_owner_uid", "normalize_uid"]
+__all__ = ["resolve_scene_owner_uid"]
 
 _MAX_CANDIDATES = 8
 
@@ -60,13 +60,9 @@ def _has_uid(value: Any) -> bool:
     return has_user_id(value)
 
 
-def normalize_uid(value: Any) -> str:
-    """账号 id 归一：空/0/None 一律视为「不可用」，返回 ""（Issue #5187 复审公开）。"""
+def _clean(value: Any) -> str:
     text = str(value if value is not None else "").strip()
     return "" if text.lower() in ("", "0", "none", "null") else text
-
-
-_clean = normalize_uid
 
 
 def _provider_of(repo_key: str) -> str:

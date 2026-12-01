@@ -248,9 +248,7 @@ def test_guard_released_when_update_fails(monkeypatch, caplog):
     after = obs.registry.get_sample_value(
         "grape_event_cascade_converge_failed_total",
         labels={"reason": "db_error", "stage": "update"}) or 0.0
-    # Issue #5166：同事务收敛失败会按 CASCADE_ATOMIC_RETRY_ATTEMPTS 重试，每次失败
-    # 都会计数（可告警）；这里断言至少 +1，而非严格等 1。
-    assert after >= before + 1.0, "收敛失败必须进计数指标（可告警）"
+    assert after == before + 1.0, "收敛失败必须进计数指标（可告警）"
     text = "\n".join(r.message for r in caplog.records)
     assert "_cascade_event_terminal: failed for event 38773" in text
     assert "stage=update" in text and "reason=db_error" in text

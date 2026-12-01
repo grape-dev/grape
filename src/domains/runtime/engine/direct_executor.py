@@ -332,32 +332,6 @@ def _apply_account_security_blocked(result_text, errors, stderr, seq):
     except Exception:
         conclusion = ""
     return reason, block_result_text(reason, seq, conclusion or result_text or "")
-def _resolve_failure_retry_info(task_id: str, result_text: str, exit_code,
-                                errors):
-    """解析失败分类（error_class）并按需生成分类失败摘要。
-
-    Issue #5068：error_class 透传与摘要生成解耦——即使 result_text 已非空
-    （例如执行流自带错误文案），仍需把 transient_retry 记录里的 error_class
-    交给 failure_info，避免 direct 路径落成 retryable=false/需人工介入而
-    worker 路径判定为可重试。摘要生成仍只在 result_text 为空时进行。
-    """
-    _retry_info = {}
-    if not task_id:
-        return result_text, _retry_info
-    try:
-        from src.domains.runtime.engine.service import _task_errors_json
-        from src.domains.runtime.engine.transient_retry import (
-            format_stream_failure_result, resolve_failure_retry_record)
-        _retry_info = resolve_failure_retry_record(
-            _task_errors_json(task_id))
-        if _retry_info and not (result_text or "").strip():
-            result_text = format_stream_failure_result(
-                _retry_info["error_class"], _retry_info["attempts"],
-                _retry_info["max"], _retry_info["reason"],
-                exit_code=exit_code, errors=errors)
-    except Exception as _e:
-        log.warning(f"Exec agent: failure retry info build failed for task={task_id}: {_e}")
-    return result_text, _retry_info
 
 
 def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
@@ -884,42 +858,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     except Exception as _gwe:
         log.warning(f"Exec agent: git write context inject failed: {_gwe}")
 
-    # Issue #5176：Maven 本地仓库/wrapper home 落会话工作区（可写、跨命令复用），
-    # 并从种子缓存预热常用依赖（如 h2）；非 Maven 项目零副作用。
-    try:
-        from src.domains.runtime.engine.workspace_cache_env import maybe_inject_maven_env
-        _mvn = maybe_inject_maven_env(env_extra, ws)
-        if _mvn.get("applicable"):
-            log.info(f"Exec agent: maven workspace cache wired "
-                     f"repo={_mvn.get('repo_local') or '-'} "
-                     f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
-    except Exception as _mv_e:
-        log.warning(f"Exec agent: maven workspace env inject failed: {_mv_e}")
-    # Issue #5176：工作区/gitdir/Maven 缓存不可写 → 前置显式失败 + 降级指引（fail-closed）。
-    try:
-        from src.domains.runtime.engine.dependency_check import (
-            DependencyError as _WsDepError, validate_workspace_execution_env,
-        )
-        validate_workspace_execution_env(
-            {"id": task_id, "agent_type": agent_type, "issue_id": issue_id}, env_extra)
-    except _WsDepError as _wsde:
-        _ws_msg = (f"[workspace_unavailable] Issue #{_gnum or '?'} {agent_type} "
-                   f"工作区前置检查失败：{_wsde}")
-        log.error(f"Exec agent: {_ws_msg}")
-        if task_id:
-            try:
-                from src.domains.runtime.engine.service import fail_task as _fail_ws
-                _fail_ws(task_id, _ws_msg, exit_code=1)
-            except Exception as _fwe:
-                log.warning(f"Exec agent: fail_task for workspace preflight failed: {_fwe}")
-        _fail_event(seq, _ws_msg, diag={
-            "code": "workspace_unavailable", "agent_type": agent_type,
-            "repo_key": repo_key, "issue_number": str(_gnum),
-            "reason": str(_wsde)[:300]})
-        return
-    except Exception as _wsde_e:
-        log.warning(f"Exec agent: workspace preflight check skipped: {_wsde_e}")
-
     # Issue #242: 关联仓库 worktree 初始化（direct 模式 coding/sre agent 多仓库并行操作）
     # 与 worker 端 _execute_task 中的逻辑等价：遍历 GRAPE_LINKED_REPOS → ensure_linked_repo_worktrees
     # → 注入 GRAPE_LINKED_WORKTREES（供 _submit_linked_repo_prs 消费 / SRE 构建部署消费）
@@ -1384,11 +1322,25 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                         f"verify (code={_dv_transient.get('code')}), exit_code=1")
     # Issue #403：耗尽/不可重试判死 → 分类失败摘要写 result_text（区分上游抖动
     # vs 配置错误 + 重试次数 + 原始错误摘要）。非重试场景（无 #403 记录）零变化。
-    # Issue #5068：error_class 透传与摘要生成解耦——result_text 非空时仍读取分类，
-    # 保证 direct 与 worker 的 failure_info/retryable 口径一致。
-    if new_status == "failed" and task_id and not _dv_failed:
-        result_text, _retry_info = _resolve_failure_retry_info(
-            task_id, result_text, exit_code, _exec_done_errors)
+    if new_status == "failed" and task_id and not (result_text or "").strip():
+        try:
+            from src.domains.runtime.engine.service import _task_errors_json
+            from src.domains.runtime.engine.transient_retry import (
+                SUMMARY_ERROR_CODES, format_stream_failure_result)
+            _retries = [e for e in _task_errors_json(task_id)
+                        if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
+            if _retries:
+                _ex = next((e for e in _retries
+                            if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _retries[-1])
+                _retry_info = {"class": _ex.get("error_class") or "",
+                               "attempts": _ex.get("attempts") or len(_retries),
+                               "max": _ex.get("max") or len(_retries)}
+                result_text = format_stream_failure_result(
+                    _retry_info["class"], _retry_info["attempts"], _retry_info["max"],
+                    _ex.get("reason") or "", exit_code=exit_code,
+                    errors=_exec_done_errors)
+        except Exception as _e:
+            log.warning(f"Exec agent: failure summary build failed for seq={seq}: {_e}")
     # Issue #494：失败收口归因双写——done 事件的 errors 必须落 agent_tasks.errors
     # （旧路径只写 status/exit_code/result_text，超时失败 errors 与 stderr 双空，
     # 用户只看到 failed/exit_code=-1 无任何原因）。同时 result_text 为空时构造
@@ -1435,8 +1387,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _failure_info_arg = failure_info_for_stream(
         new_status, _exec_done_errors, result_text, exit_code,
-        fake_completion=_fake_completion,
-        error_class=_retry_info.get("error_class", ""))
+        fake_completion=_fake_completion)
     if _asb_reason:
         from src.kernel.account_security import block_failure_info
         _failure_info_arg = block_failure_info(_asb_reason, exit_code)

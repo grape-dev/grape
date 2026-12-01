@@ -390,6 +390,40 @@ def find_event_by_idempotency_key(repo_key: str, idempotency_key: str) -> dict |
         return None
 
 
+#: 不计入「已被受理」的证据事件状态（失败/跳过/取消/超时/阻塞均不代表交办成功）。
+_A2A_REJECTED_EVENT_STATUSES = (
+    "failed", "skipped", "cancelled", "timeout_failed", "blocked")
+
+
+def find_accepted_a2a_repo_key(repo_keys) -> str:
+    """在候选键里找出已有**被受理** a2a 事件的 repo_key（Issue #5193）。
+
+    用途：``a2a status`` 与 ``a2a handoff`` 共用同一托管判定——handoff 已受理
+    的仓库（事件以某个候选键落库）即使尚未落 ``managed_repos`` 行，也应视为
+    已知目标，不得在查询侧再报 ``A2A_TARGET_NOT_MANAGED``。失败/跳过/取消类
+    事件不算证据（交办并未成功），无命中返回空串。
+    """
+    keys = [str(k) for k in (repo_keys or []) if str(k)]
+    if not keys:
+        return ""
+    ph = ",".join(["?"] * len(keys))
+    rejected = ",".join(["?"] * len(_A2A_REJECTED_EVENT_STATUSES))
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT repo_key FROM events WHERE event_type='a2a_event' "
+                f"AND repo_key IN ({ph}) "
+                f"AND (status IS NULL OR status NOT IN ({rejected})) "
+                "ORDER BY seq DESC LIMIT 1",
+                tuple(keys) + tuple(_A2A_REJECTED_EVENT_STATUSES))
+            row = c.fetchone()
+        return str(row[0]) if row and row[0] else ""
+    except Exception as e:
+        log.warning(f"find_accepted_a2a_repo_key failed: {e}")
+        return ""
+
+
 def find_recent_same_event(repo_key: str, issue_id: str, agent_type: str,
                            event_type: str, window_seconds: int = 60) -> int:
     """同 (repo,issue,agent,event_type) 在近窗内是否已有事件，返回其 seq（无则 0）。

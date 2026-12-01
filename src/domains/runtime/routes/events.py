@@ -3243,15 +3243,11 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
         "account": actor,
         "issue_number": issue_id,
         "pr_number": "",
-        # Issue #5168：显式携带被补发源事件 seq 与结构化补发标记，由 /api/a2a
-        # 补发分支解析源事件并继承 pr_number/issue_number、回填 source_seq/ref_seq。
-        "source_event_seq": int(seq or 0),
-        "compensated_by": f"manual:{user.get('username', '')}",
         # Issue #1962：补发排除源事件自身，避免同 Issue 同 agent 的 completed 源事件
         # 在 120s 去重窗内把补发再次拦成 duplicate_key。
         "exclude_event_seq": _exclude_seq,
         # D5 评审修正③：手工路径必传 compensated_by=manual+操作用户（不给默认值，防审计底线被稀释）；
-        # 结构化标记见上方 compensated_by，context 文案仅保留人工说明。
+        # marker 进 context 使其随 a2a_endpoint 组装落入事件 payload
         "context": f"用户手动补发 A2A[compensated_by=manual:{user.get('username', '')}]：原事件 seq={seq}（{evt.get('agent_type') or 'agent'}）已完成但未交办下游，请基于该事件结论继续处理。",
     })
     _res = await a2a_endpoint(None, _a2a_body, _redo_user)  # type: ignore[arg-type]  # jwt 分支不读 request
