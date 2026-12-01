@@ -16,6 +16,7 @@ class _FakeRaw:
     def __init__(self):
         self.ac = True
         self.rolled = 0
+        self.open = True
 
     def get_autocommit(self):
         return self.ac
@@ -24,7 +25,7 @@ class _FakeRaw:
         self.rolled += 1
 
     def close(self):
-        pass
+        self.open = False
 
 
 @pytest.fixture
@@ -187,6 +188,136 @@ def test_healthy_conn_after_failure_cycle_is_reused(monkeypatch):
         again = R.new_connection("runtime")
         assert again is good, "自愈后的健康连接必须能正常复用"
         assert len(created) == 2
+    finally:
+        R._local_pool.conns = {}
+
+
+def test_reset_invalidates_pool(monkeypatch):
+    """X2：reset() 必须让线程本地池失效，否则换 DSN 后仍发旧库连接。"""
+    created = []
+
+    def fake_new(domain, autocommit=True):
+        conn = R._CompatConn(_FakeRaw())
+        conn._raw.open = True
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/old_db")
+    R._local_pool.conns = {}
+    try:
+        a = R.new_connection("runtime")
+        a.close()
+        assert R._local_pool.conns, "正常路径应入池"
+        R.reset(close=True)
+        assert not getattr(R._local_pool, "conns", {}), "reset 后池必须清空"
+        assert a._raw.open is False, "reset(close=True) 应真关池内连接"
+        b = R.new_connection("runtime")
+        assert b is not a, "reset 后必须发出新连接（换 DSN 场景不得复用旧库会话）"
+    finally:
+        R._local_pool.conns = {}
+
+
+def test_reset_domain_drops_only_that_domain(monkeypatch):
+    created = []
+
+    def fake_new(domain, autocommit=True):
+        conn = R._CompatConn(_FakeRaw())
+        conn._raw.open = True
+        created.append((domain, conn))
+        return conn
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    R._local_pool.conns = {}
+    try:
+        rt = R.new_connection("runtime")
+        rt.close()
+        mg = R.new_connection("mgmt")
+        mg.close()
+        R.reset_domain("runtime", close=True)
+        left = set(R._local_pool.conns)
+        assert left == {("mgmt", True)}, f"只应清 runtime，实际剩 {left}"
+        assert rt._raw.open is False
+        again = R.new_connection("runtime")
+        assert again is not rt
+        assert R.new_connection("mgmt") is mg, "未 reset 的域仍应复用"
+    finally:
+        R._local_pool.conns = {}
+
+
+def test_cross_thread_close_does_not_pool(monkeypatch):
+    """X3：在别的线程 close() 时，连接不得落进关闭方线程的池。"""
+    created = []
+
+    def fake_new(domain, autocommit=True):
+        conn = R._CompatConn(_FakeRaw())
+        conn._raw.open = True
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    R._local_pool.conns = {}
+    try:
+        a = R.new_connection("runtime")     # 建连线程 = 本线程
+
+        def closing_thread():
+            a.close()                        # 在另一个线程关闭
+            assert not getattr(R._local_pool, "conns", {}), \
+                "跨线程 close 不得把连接塞进关闭方线程的池"
+
+        t = threading.Thread(target=closing_thread)
+        t.start()
+        t.join()
+        assert a._raw.open is False, "跨线程关闭必须真关（pymysql 会话不能跨线程复用）"
+        b = R.new_connection("runtime")
+        assert b is not a, "不得把别人线程的会话发出去"
+    finally:
+        R._local_pool.conns = {}
+
+
+def test_fetch_error_taints_connection(monkeypatch):
+    """I6：取数阶段才发现断链，也要算「本轮出过错」。"""
+    class _FetchFailRaw(_FakeRaw):
+        def __init__(self):
+            super().__init__()
+            self.open = True
+
+        def cursor(self, *a, **kw):
+            return _FetchFailCursor()
+
+        def close(self):
+            self.open = False
+
+    class _FetchFailCursor:
+        def execute(self, *a, **kw):
+            return self
+
+        def fetchall(self):
+            raise RuntimeError("Lost connection to MySQL server during query")
+
+        def close(self):
+            pass
+
+    def fake_new(domain, autocommit=True):
+        return R._CompatConn(_FetchFailRaw())
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    R._local_pool.conns = {}
+    try:
+        conn = R.new_connection("runtime")
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        with pytest.raises(RuntimeError):
+            cur.fetchall()
+        conn.close()
+        assert conn._raw.open is False, "取数阶段断链的连接不得入池"
     finally:
         R._local_pool.conns = {}
 

@@ -432,13 +432,25 @@ class _CompatCursor:
             log.debug(f"mark pooled conn dirty failed: {_e}")
 
     def fetchall(self):
-        return self._raw.fetchall()
+        try:
+            return self._raw.fetchall()
+        except Exception:
+            self._mark_owner_dirty()
+            raise
 
     def fetchone(self):
-        return self._raw.fetchone()
+        try:
+            return self._raw.fetchone()
+        except Exception:
+            self._mark_owner_dirty()
+            raise
 
     def fetchmany(self, n=1):
-        return self._raw.fetchmany(n)
+        try:
+            return self._raw.fetchmany(n)
+        except Exception:
+            self._mark_owner_dirty()
+            raise
 
     def close(self):
         return self._raw.close()
@@ -948,6 +960,10 @@ def new_connection(domain: str, autocommit: bool = True):
     conn = _new_conn(domain, autocommit=autocommit)
     try:
         conn._pool_key = key
+        # 记录建连线程：pymysql 连接只能由创建它的线程使用，跨线程 close() 时
+        # 绝不能把会话塞进关闭方线程的池（否则关闭方下一次取连接就会拿到别人的会话，
+        # 正是 new_connection() 注释里那类 InterfaceError(0, '')）。
+        conn._pool_tid = threading.get_ident()
     except Exception as _e:  # noqa: BLE001 - 包装对象正常可写属性，失败不致命
         log.debug(f"tag pooled conn failed (won't be reused): {_e}")
     return conn
@@ -988,6 +1004,9 @@ def _pool_put(conn) -> bool:
     key = getattr(conn, "_pool_key", None)
     if key is None:
         return False
+    if getattr(conn, "_pool_tid", None) != threading.get_ident():
+        log.debug(f"pooled conn {key} released from another thread, closing instead of pooling")
+        return False
     if getattr(conn, "_pool_dirty", False):
         log.debug(f"pooled conn {key} failed during use, closing instead of pooling")
         return False
@@ -1011,6 +1030,39 @@ def _pool_put(conn) -> bool:
         log.debug(f"mark pooled conn release time failed: {_e}")
     pool[key] = conn
     return True
+
+
+def _pool_drop_domain(domain: str, close: bool = True) -> int:
+    """丢弃本线程池里某域的连接（reset_domain 用：换 DSN 后不得再发旧库连接）。"""
+    pool = getattr(_local_pool, "conns", None)
+    if not pool:
+        return 0
+    dropped = [(k, pool.pop(k)) for k in [k for k in list(pool) if k[0] == domain]]
+    if close:
+        for _k, _conn in dropped:
+            _pool_close_raw(_conn)
+    return len(dropped)
+
+
+def _pool_drop_all(close: bool = True) -> int:
+    """丢弃本线程池里的全部连接（reset 用）。"""
+    pool = getattr(_local_pool, "conns", None)
+    if not pool:
+        return 0
+    dropped = list(pool.items())
+    pool.clear()
+    if close:
+        for _k, _conn in dropped:
+            _pool_close_raw(_conn)
+    return len(dropped)
+
+
+def _pool_close_raw(conn) -> None:
+    """真关池里的连接（不能走 conn.close()：那会再走一次入池）。"""
+    try:
+        conn._raw.close()
+    except Exception as _e:  # noqa: BLE001 - 关闭失败不影响失效语义
+        log.debug(f"close pooled conn failed: {_e}")
 
 
 def connection_for(domain: str):
@@ -1152,6 +1204,9 @@ def reset_domain(domain: str, close: bool = True) -> None:
             conn.close()
         except Exception as _e:
             log.debug(f"close domain conn {dom} failed: {_e}")
+    # 池化的连接也必须一起失效：DSN 是运行时读的（换库 / 灰度 / 配置漂移后靠本函数
+    # 触发重连），只清 domain_db 缓存会让 new_connection() 路径继续发旧库连接。
+    _pool_drop_domain(dom, close=close)
     _forbidden.discard(dom)          # set：没有 pop(default) 语义，用 discard
     _retry_after.pop(dom, None)
     seen = getattr(_local, "alive_at", None)
@@ -1169,6 +1224,7 @@ def reset(close: bool = True) -> None:
             except Exception as _e:
                 log.debug(f"src/kernel/db_registry.py best-effort skipped: {_e}")
     conns.clear()
+    _pool_drop_all(close=close)      # 同 reset_domain：池里存活的连接一并失效
     seen = getattr(_local, "alive_at", None)
     if seen is not None:
         seen.clear()
