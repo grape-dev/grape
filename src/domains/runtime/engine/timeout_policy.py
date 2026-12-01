@@ -463,14 +463,24 @@ _DIFF_LOCK = threading.Lock()
 _DIFF_TTL_SECONDS = 60.0
 #: cwd → 缓存条目上限（Issue #5165 QA 四轮 S4）：长生命周期进程多 worktree 下
 #: 按 cwd 只增不减会无界增长，按刷新时间淘汰最旧条目。
-#: 256 数值来源（内存上界折算）：每条目 ≤2000 字符（见 _refresh_git_diff 截断），
-#: 256 条 × 2KB = ≤512KB 常驻内存；超过该规模的并发 worktree 属异常场景，
-#: 淘汰最旧条目即可，不需要更大缓存。
+#: 256 为默认估计值：<undecided: 需要单条 diff-stat 体积分布与并发 worktree 数
+#: 的实测后校准>；可经 GRAPE_DIFF_CACHE_MAX 覆盖（与下方每条 ≤2000 字符截断
+#: 合读，256×2KB ≈ 512KB 常驻内存上界）。
 _DIFF_CACHE_MAX = 256
+#: diff 探针 subprocess 预算默认 5s：<undecided: 需要大仓/高负载下
+#: `git diff --stat` 耗时分布的实测基准>；可经 GRAPE_DIFF_PROBE_TIMEOUT_SECONDS
+#: 覆盖。5s = 相对本地毫秒级耗时的一个数量级余量，且远小于 _DIFF_TTL_SECONDS=60s
+#: 刷新粒度，即使打满也不影响快照新鲜度。
+_DIFF_PROBE_TIMEOUT_SECONDS = 5.0
 
 
 def _prune_diff_cache_locked() -> None:
-    excess = len(_DIFF_CACHE) - _DIFF_CACHE_MAX
+    # GRAPE_DIFF_CACHE_MAX 可覆盖默认 256（取值依据见常量注释，<undecided> 待实测校准）。
+    try:
+        cap = int(os.environ.get("GRAPE_DIFF_CACHE_MAX") or _DIFF_CACHE_MAX)
+    except (TypeError, ValueError):
+        cap = _DIFF_CACHE_MAX
+    excess = len(_DIFF_CACHE) - cap
     if excess <= 0:
         return
     for key, _ent in sorted(_DIFF_CACHE.items(), key=lambda kv: kv[1][0])[:excess]:
@@ -482,12 +492,11 @@ def _refresh_git_diff(cwd: str) -> None:
     try:
         proc = subprocess.run(
             ["git", "-C", str(cwd), "diff", "--stat"],
-            # 5s 数值来源（探针预算配对）：本地 `git diff --stat` 实测毫秒级；
-            # 5s = 一个数量级余量，且远小于刷新粒度 _DIFF_TTL_SECONDS=60s，
-            # 即使每次刷新都打满也不影响快照新鲜度。对照同族只读探针预算
-            # repogit.py _BRANCH_MIRROR_FETCH_TIMEOUT=30（含网络）、
-            # takeover.py 健康探针 2.5/1.5（纯本地）。
-            capture_output=True, text=True, timeout=5)
+            # 探针预算走常量 + env（GRAPE_DIFF_PROBE_TIMEOUT_SECONDS），
+            # 默认 5s 的取值依据见上方 _DIFF_PROBE_TIMEOUT_SECONDS 注释。
+            capture_output=True, text=True,
+            timeout=_positive_float(os.environ.get(
+                "GRAPE_DIFF_PROBE_TIMEOUT_SECONDS")) or _DIFF_PROBE_TIMEOUT_SECONDS)
         # 2000 数值来源（载荷上界）：`diff --stat` 的行数 = 触碰文件数 + 汇总行，
         # 2000 字符足够容纳 ~60 个文件的 stat 明细；超出部分保留尾部（汇总行），
         # 与 _DIFF_CACHE_MAX=256 的 512KB 内存上界折算同源。

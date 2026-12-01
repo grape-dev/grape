@@ -1,7 +1,12 @@
 # Issue #4913 / #5165 数值决策记录（草案·待复核签署）
 
 状态：待复核（草案由 Neko-chan 整改轮提交，平台 B2 Critical 整改配套）
-依据：架构守护 v3 B2（数值五源）平台裁决 2026-12-01 PR !2692 第 1 轮。
+依据：架构守护 v3 B2（数值五源）平台裁决 2026-12-01 PR !2692 第 1~3 轮。
+第 3 轮起按平台修复选项②落地：三处估计值（指纹窗口 1800 / 缓存容量 256 /
+探针预算 5s）均已改为 env 可覆盖（A2A_FINGERPRINT_WINDOW_SECONDS /
+GRAPE_DIFF_CACHE_MAX / GRAPE_DIFF_PROBE_TIMEOUT_SECONDS），默认值在代码注释
+与下文标注 `<undecided: 需要何种测量>`；补「同 payload 跨窗口重放开新事件」
+回归用例。签署后本文件即成为五源①生效记录（不签署也已按选项②闭环）。
 
 ## 1. A2A_FINGERPRINT_WINDOW_SECONDS = 1800（src/api/a2a_dispatch_idempotency.py:98）
 

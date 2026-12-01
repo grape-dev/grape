@@ -77,6 +77,34 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
         assert ("fingerprint=fp:" in detail
                 or "fingerprint=a2afp:" in detail), detail
 
+    def test_same_payload_beyond_window_starts_new_event(self):
+        # 平台 R2/R3 B2 验证项：1800s 窗口之外的同 payload 重放必须开新事件，
+        # 不得合并进旧 seq（dup_of 不得指向旧事件、不建新 task 的故障场景）。
+        client = self._setup()
+        first = client.post("/api/a2a", json=self._body())
+        first_seq = first.json()["seq"]
+        assert first_seq > 0
+        with db_lock:
+            c = db.cursor()
+            # 事件与指纹台账都回拨 3700s（> 1800s 窗口上限）：窗口外。
+            c.execute("UPDATE events SET status='completed', "
+                      "completed_at=datetime('now','-3700 seconds'), "
+                      "created_at=datetime('now','-3700 seconds') WHERE seq=?",
+                      (first_seq,))
+            c.execute("UPDATE grape_t_a2a_dispatch_fingerprint "
+                      "SET first_seen_at=datetime('now','-3700 seconds'), "
+                      "last_seen_at=datetime('now','-3700 seconds') WHERE repo_key=?",
+                      (REPO_KEY,))
+            db.commit()
+
+        replay = client.post("/api/a2a", json=self._body())
+        data = replay.json()
+        assert data["seq"] > 0, data
+        assert data["seq"] != first_seq, "窗口外重放必须产生新事件，不得合并旧 seq"
+        assert not data.get("skipped"), data
+        assert not data.get("dup_of"), data
+        assert len(self._events_for("coding")) == 2, "窗口外重放应产生第二个事件"
+
     def test_different_payload_is_not_fingerprint_merged(self):
         client = self._setup()
         first = client.post("/api/a2a", json=self._body(context="第一轮")).json()

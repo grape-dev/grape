@@ -94,7 +94,9 @@ __all__ = [
 # 的最长在途时距，保证「同一执行轮内的重试/重放」始终命中去重（AC：跨 120s 窗口仍
 # 合并，docs/issue-4913/spec.md AC1）；窗口之外的同语义派发视为合法新一轮（dup_of
 # 不再指向旧事件）。long/xlong/max 档任务建议经 env 同步放大窗口。
-# 允许经 A2A_FINGERPRINT_WINDOW_SECONDS 在 1–3600 覆盖；窗口外视为合法新一轮派发。
+# 精确值 <undecided: 需要线上「派发→终态在途时距分布」实测后校准>——1800 为
+# 与任务超时基线对齐的估计默认值；可经 A2A_FINGERPRINT_WINDOW_SECONDS 在 1–3600
+# 覆盖；窗口外视为合法新一轮派发。
 A2A_FINGERPRINT_WINDOW_SECONDS = 1800
 A2A_FINGERPRINT_DUPLICATE_REASON = "duplicate_fingerprint"
 A2A_ISSUE_CLOSED_REASON = "issue_closed"
