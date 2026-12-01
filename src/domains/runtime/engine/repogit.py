@@ -2953,6 +2953,10 @@ _GIT_WRITE_PROBE_TIMEOUT = 60
 # (DEFAULT_GIT_CLONE_TIMEOUT, 120s by default, overridable through
 # GRAPE_GIT_CLONE_TIMEOUT); no separate number is introduced here.
 _GIT_DELIVERY_ALIGN_TIMEOUT = int(DEFAULT_GIT_CLONE_TIMEOUT)
+# Issue #5198：只读 gitdir 场景的任务私有可写 clone 兜底（交付主通道之外的受支持路径）。
+_DELIVERY_CLONE_SUFFIX = "-delivery-clone"
+DELIVERY_CLONE_ENV = "GRAPE_GIT_DELIVERY_CLONE"
+DELIVERY_CLONE_REASON_ENV = "GRAPE_GIT_DELIVERY_CLONE_REASON"
 
 
 def _is_git_dir(path: str) -> bool:
@@ -3100,10 +3104,38 @@ def probe_path_writable(path: str) -> tuple:
         return False, (e.strerror or str(e))
 
 
-def probe_git_write(gitdir: str) -> tuple:
-    """探测 git 元数据目录写权限：优先创建 `.git/index.lock`（与 git 写路径一致）。
+def _probe_git_write_errno(probe: str) -> tuple:
+    """在单个 git 元数据路径上实写探测一次，返回 `(ok, reason)`（Issue #5198）。
 
-    已有 index.lock（其它 git 进程持锁）时不删除他人锁，退化为临时文件探测。
+    只读原因用 errno 码归类（`EROFS: Read-only file system`），与
+    `readonly_errno_reason()` 同一判据源；非只读 IO 错误也返回失败，但保留原始
+    strerror，便于日志区分「只读挂载」与「磁盘满/其它 IO 故障」。
+    """
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        try:
+            os.unlink(probe)
+        except OSError as e:
+            log.warning(f"repogit write probe: failed to remove residual probe {probe}: {e}")
+        return True, ""
+    except OSError as e:
+        code = errno.errorcode.get(e.errno, str(e.errno))
+        return False, f"{code}: {e.strerror or e}"
+
+
+def probe_git_write(gitdir: str) -> tuple:
+    """探测 git 元数据目录写权限（Issue #5198：覆盖 index/refs/FETCH_HEAD 实写路径）。
+
+    只探测 `index.lock` 会在「admin gitdir 可写、refs/ 或 FETCH_HEAD 位于只读子挂载」
+    时漏判——正是 #5198「声明可写、实际 EROFS」的失真来源。这里同时探测：
+
+    1. `index.lock`（add/commit 的索引锁，与 git 写路径一致）；
+    2. `refs/` 目录（`git branch`/commit 更新 ref 的落点，已存在时探测）；
+    3. `FETCH_HEAD` 同目录临时文件（fetch 的写落点）。
+
+    已有 index.lock（其它 git 进程持锁）时不删除他人锁，改为目录级临时文件探测。
+    任一探针失败即判不可写，reason 带 errno 码。
     """
     if not gitdir or not os.path.isdir(gitdir):
         return False, f"git dir missing: {gitdir or '-'}"
@@ -3115,11 +3147,24 @@ def probe_git_write(gitdir: str) -> tuple:
             os.unlink(lock)
         except OSError as e:
             log.warning(f"repogit write probe: failed to remove residual index.lock at {lock}: {e}")
-        return True, ""
     except FileExistsError:
-        return probe_path_writable(gitdir)
+        ok, why = probe_path_writable(gitdir)
+        if not ok:
+            return False, why
     except OSError as e:
-        return False, (e.strerror or str(e))
+        code = errno.errorcode.get(e.errno, str(e.errno))
+        return False, f"{code}: {e.strerror or e}"
+    refs = os.path.join(gitdir, "refs")
+    if os.path.isdir(refs):
+        ok, why = _probe_git_write_errno(
+            os.path.join(refs, f".grape-refs-probe-{os.getpid()}-{threading.get_ident()}"))
+        if not ok:
+            return False, f"refs not writable: {why}"
+    ok, why = _probe_git_write_errno(
+        os.path.join(gitdir, f".grape-fetch-probe-{os.getpid()}-{threading.get_ident()}"))
+    if not ok:
+        return False, f"FETCH_HEAD not writable: {why}"
+    return True, ""
 
 
 def probe_common_write(common_dir: str) -> tuple:
@@ -3827,6 +3872,133 @@ def _create_worktree_with_session_gitdir(repo_key: str, issue_dir: str, base: st
         return False
 
 
+def delivery_clone_dir_for(wt_dir: str) -> str:
+    """任务私有交付 clone 的落点：worktree 的同父级兄弟目录（工作区可写范围内）。
+
+    与 worktree 同级而不是嵌套：嵌套会在 `grape git status` 里表现为未跟踪目录，
+    下一轮复用会被 dirty 闸门拒绝。
+    """
+    return (wt_dir or "").rstrip(os.sep) + _DELIVERY_CLONE_SUFFIX
+
+
+def create_task_private_clone(repo_key: str, wt_dir: str, branch: str = "",
+                              base_branch: str = "", token: str = "",
+                              dest: str = "") -> dict:
+    """Issue #5198：只读 gitdir 场景的任务私有可写 clone 兜底（受支持交付通道）。
+
+    当 worktree 的 gitdir 无法就地迁移成可写（`.git` 位于不可改名的只读子挂载等），
+    在 worktree 同父级（工作区可写根内）建立一个任务私有 clone：
+
+    - 优先 `git clone --shared <本地 bare 基线>`（无网络、对象共享、凭据零暴露）；
+      本地基线不可用时回落到远端 `clone_url_for()` + 凭据注入；
+    - 克隆后把 `origin` 指回真实远端 URL，后续 `grape git push` 走既有凭据注入；
+    - 检出/重建目标分支（优先远端同名分支，其次 base 分支）；
+    - 落点与 `.git` 均做实写探测，不可写即 fail-closed 返回原因。
+
+    Returns:
+        ``{"ok": bool, "dir": str, "gitdir": str, "branch": str, "reason": str, "hint": str}``
+    """
+    out = {"ok": False, "dir": "", "gitdir": "", "branch": (branch or "").strip(),
+           "reason": "", "hint": ""}
+    if not wt_dir:
+        out["reason"] = "no worktree dir for delivery clone"
+        return out
+    parent = os.path.dirname(wt_dir.rstrip(os.sep)) or wt_dir
+    ok, why = probe_path_writable(parent)
+    if not ok:
+        out["reason"] = f"delivery clone parent is read-only: {why}"
+        out["hint"] = ("Task-private writable clone cannot be created because the workspace "
+                       "parent is not writable; report the read-only gitdir and stop.")
+        return out
+    dest = dest or delivery_clone_dir_for(wt_dir)
+    dot = os.path.join(dest, ".git")
+    reuse = os.path.isdir(dest) and probe_git_write(dot)[0]
+    if not reuse:
+        if os.path.isdir(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        base = ""
+        try:
+            _base = repo_base_dir(repo_key)
+            if _is_git_dir(_base):
+                base = _base
+        except Exception:  # noqa: BLE001 - 基线不可用时回落远端 clone
+            base = ""
+        if base:
+            r = _run_git(["clone", "--shared", base, dest],
+                         timeout=git_clone_timeout())
+        else:
+            try:
+                url = clone_url_for(repo_key)
+            except Exception as e:  # noqa: BLE001 - 平台卡缺失等直接判失败
+                out["reason"] = f"cannot resolve clone url: {e}"
+                return out
+            r = _run_git(["clone", url, dest], token=token, repo_key=repo_key,
+                         timeout=git_clone_timeout())
+        if r is None or r.returncode != 0:
+            err = (((r.stderr if r is not None else "git exec failed") or "").strip())[:300]
+            out["reason"] = f"task-private clone failed: {err or 'git exec failed'}"
+            shutil.rmtree(dest, ignore_errors=True)
+            return out
+        # origin 指回真实远端（本地 base clone 的 origin 是只读基线路径，不能用于 push）
+        try:
+            url = clone_url_for(repo_key)
+            _run_git(["-C", dest, "remote", "set-url", "origin", url],
+                     token=token, repo_key=repo_key, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        except Exception as e:  # noqa: BLE001 - 远端 URL 不可解析时保留本地 origin
+            log.warning(f"repogit delivery clone: set origin url failed {repo_key}: {e}")
+    _br = (branch or "").strip()
+    if not _br:
+        r = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        _br = ((r.stdout or "").strip() if r is not None and r.returncode == 0 else "")
+    if not _br or _br == "HEAD":
+        _br = (base_branch or "").strip()
+    if _br:
+        cur = _run_git(["-C", dest, "rev-parse", "--abbrev-ref", "HEAD"],
+                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        cur_br = ((cur.stdout or "").strip()
+                  if cur is not None and cur.returncode == 0 else "")
+        if cur_br != _br:
+            has = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
+                            f"refs/heads/{_br}"],
+                           token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+            if has is not None and has.returncode == 0:
+                r = _run_git(["-C", dest, "checkout", _br],
+                             token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+            else:
+                has_origin = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
+                                       f"refs/remotes/origin/{_br}"],
+                                      token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+                if has_origin is not None and has_origin.returncode == 0:
+                    r = _run_git(["-C", dest, "checkout", "-B", _br, f"origin/{_br}"],
+                                 token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+                elif base_branch:
+                    r = _run_git(["-C", dest, "checkout", "-B", _br,
+                                  f"origin/{base_branch}"],
+                                 token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+                else:
+                    r = _run_git(["-C", dest, "checkout", "-B", _br],
+                                 token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+            if r is None or r.returncode != 0:
+                err = (((r.stderr if r is not None else "") or "").strip())[:200]
+                out["reason"] = f"delivery clone checkout failed: {err or 'unknown'}"
+                shutil.rmtree(dest, ignore_errors=True)
+                return out
+    ok, why = probe_path_writable(dest)
+    if not ok:
+        out["reason"] = f"delivery clone dir not writable: {why}"
+        return out
+    ok, why = probe_git_write(dot)
+    if not ok:
+        out["reason"] = f"delivery clone git dir not writable: {why}"
+        return out
+    out.update(ok=True, dir=dest, gitdir=dot, branch=_br,
+               hint=("Write-type work can proceed in this task-private writable clone; "
+                     "its origin points at the real remote, so `grape git push` uses the "
+                     "existing credential injection."))
+    return out
+
+
 def _utc_stamp() -> str:
     """UTC 时间戳（`YYYYmmddTHHMMSSZ`）：隔离目录命名的统一口径。"""
     from datetime import datetime, timezone
@@ -4459,6 +4631,9 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             for _k in _REPO_MISMATCH_ENVS:
                 env.pop(_k, None)
             return prompt, {}
+        # Issue #5198：交付 clone 兜底信号只在本轮只读分支重新注入，先清理上一轮残留。
+        env.pop(DELIVERY_CLONE_ENV, None)
+        env.pop(DELIVERY_CLONE_REASON_ENV, None)
         num = issue_num_from((task or {}).get("issue_id") or "")
         # Issue #4353：拒绝降级（真冲突）与只读标记**互斥**——同一轮里已经判过
         # 「refuse degrade」的 (repo, issue, agent) 不再标 read-only，改为透出冲突
@@ -4584,6 +4759,36 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             return prompt + block, status
         env["GRAPE_GIT_READONLY"] = "true"
         env["GRAPE_GIT_READONLY_REASON"] = status.get("reason") or ""
+        # Issue #5198：就地迁移失败（worktree 本身不可写）时，提供任务私有可写 clone 作为
+        # 受支持交付通道（同父级、origin 指向真实远端、凭据沿用既有注入），不再要求人工绕道。
+        _ro_branch = ""
+        try:
+            _br = _run_git(["-C", wt, "rev-parse", "--abbrev-ref", "HEAD"],
+                           token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+            _ro_branch = ((_br.stdout or "").strip()
+                          if _br is not None and _br.returncode == 0 else "")
+        except Exception:
+            _ro_branch = ""
+        _fb_block = ""
+        try:
+            _fb = create_task_private_clone(rk, wt, branch=_ro_branch, token=token)
+        except Exception as _fb_e:  # noqa: BLE001 - 兜底失败不得掩盖只读结论
+            _fb = {"ok": False, "reason": f"delivery clone exception: {_fb_e}"}
+            log.warning(f"repogit: task-private delivery clone failed {rk}: {_fb_e}")
+        if _fb.get("ok"):
+            env[DELIVERY_CLONE_ENV] = _fb.get("dir") or ""
+            env[DELIVERY_CLONE_REASON_ENV] = status.get("reason") or ""
+            status["delivery_clone"] = _fb
+            _fb_block = (
+                "\n\n[grape runtime] FALLBACK DELIVERY CLONE: a task-private writable clone "
+                f"is ready at {_fb.get('dir')} (branch {_fb.get('branch') or '?'}). Use it for "
+                "write-type work (add/commit/fetch/push -> PR); its origin points at the real "
+                "remote so `grape git push` uses the existing credential injection. "
+                f"Machine-readable: {DELIVERY_CLONE_ENV}={_fb.get('dir')}.\n")
+        elif _fb.get("reason"):
+            env[DELIVERY_CLONE_REASON_ENV] = _fb.get("reason")
+            log.warning(f"repogit: task-private delivery clone unavailable {rk}: "
+                        f"{_fb.get('reason')}")
         # Issue #4972 复审：只读分支必须复用统一降级路径文案（迁移 → 受控目录克隆 →
         # 显式 lease），不能再说「禁止 clone 到其它目录 / 只交付只读结论」——那与
         # docs/issue-4972/degradation-path.md 的受控目录克隆路径直接冲突。
@@ -4612,6 +4817,7 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             "directory is available; write-type work must follow the degradation path above. "
             "Machine-readable context: GRAPE_GIT_WRITABLE=false, GRAPE_GIT_READONLY=true.\n"
         )
+        block += _fb_block
         block += _stash_prompt_block(
             {"stash_disabled": True, "stash_reason": status.get("reason") or ""})
         return prompt + block, status
