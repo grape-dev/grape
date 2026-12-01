@@ -9,14 +9,16 @@
 
 ## 分类
 
-`TRANSIENT_PATTERNS` 增加带网络语义的完整短语：
+`TRANSIENT_PATTERNS` 增加带网络语义的完整短语（下列与正则实际行为一致）：
 
-- `network error|failure|exception|unreachable|reset|timeout`
+- `network error|failure|exception|unreachable|reset|timeout|timed out|down`
 - `task_start failed after N retr(y|ies)`（worker 模型流启动失败原文）
-- `upstream error|failure|unavailable|disconnected`
-- `request|response|connection|socket|stream|upload|download` 近邻 `failed|aborted|...`
+- `upstream unavailable|disconnected|flush error|timed out|timeout|connection (reset|refused|closed|failed|dropped)`
+- `request|response|upload|download` 近邻瞬时动作 `aborted|interrupted|terminated|timeout|reset|refused|disconnected`（**不含 `failed`**，避免「upload failed: quota exceeded」等业务/永久失败被误判可重试）
+- `stream error|aborted|closed|interrupted|terminated|flush error|unexpectedly`
 
-永久错误（401 鉴权、`Model not found`）仍先于瞬时特征判定，确保不被误重试。
+永久错误（401 鉴权、`Model not found`、配额耗尽、`validation error` / `invalid payload` /
+`not found` 等明确永久原因）先于瞬时特征判定，确保不被误重试。
 
 ## 退避与预算
 

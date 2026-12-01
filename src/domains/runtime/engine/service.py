@@ -7628,21 +7628,13 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             if status == "failed":
                 # Issue #5068：耗尽判死时把分类透传给 failure_info，保证
                 # retryable / suggested_action 与 result 摘要同口径。
-                # QA 复审（CHANGES-REQUESTED）：不再手写 error_code 元组——
-                # 与 direct_executor._resolve_failure_retry_info 一致，统一引用
-                # transient_retry.SUMMARY_ERROR_CODES 单一事实源（含 QUOTA_EXHAUSTED）。
                 _fail_error_class = ""
                 try:
                     from src.domains.runtime.engine.transient_retry import (
-                        SUMMARY_ERROR_CODES as _SUMMARY_ERROR_CODES)
-                    _retries = [e for e in _task_errors_json(task_id)
-                                if isinstance(e, dict) and e.get("error_code") in
-                                _SUMMARY_ERROR_CODES]
-                    if _retries:
-                        _ex = next((e for e in _retries
-                                    if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"),
-                                   _retries[-1])
-                        _fail_error_class = _ex.get("error_class") or ""
+                        resolve_failure_retry_record)
+                    _retry_rec = resolve_failure_retry_record(
+                        _task_errors_json(task_id))
+                    _fail_error_class = _retry_rec.get("error_class") or ""
                 except Exception as _fce:
                     log.warning(f"complete_task: failure class lookup failed for {task_id}: {_fce}")
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
@@ -9209,16 +9201,14 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             # issue #403：耗尽后判死 → 分类失败摘要写 result（区分上游抖动 vs 配置错误）
             try:
                 from src.domains.runtime.engine.transient_retry import (
-                    SUMMARY_ERROR_CODES, format_stream_failure_result)
-                _retries = [e for e in _task_errors_json(task_id)
-                            if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
-                if _retries:
-                    _ex = next((e for e in _retries
-                                if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _retries[-1])
-                    _fail_error_class = _ex.get("error_class") or ""
+                    format_stream_failure_result, resolve_failure_retry_record)
+                _retry_rec = resolve_failure_retry_record(
+                    _task_errors_json(task_id))
+                if _retry_rec:
+                    _fail_error_class = _retry_rec.get("error_class") or ""
                     _result_show = format_stream_failure_result(
-                        _fail_error_class, _ex.get("attempts") or len(_retries),
-                        _ex.get("max") or len(_retries), _ex.get("reason") or "",
+                        _fail_error_class, _retry_rec.get("attempts") or 0,
+                        _retry_rec.get("max") or 0, _retry_rec.get("reason") or "",
                         exit_code=exit_code, errors=[str(error or "")])
             except Exception as _fe:
                 log.warning(f"fail_task: failure summary build failed for {task_id}: {_fe}")

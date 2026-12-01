@@ -300,6 +300,28 @@ def _clip(value, limit: int) -> str:
     return text[: max(0, limit - 1)] + "…"
 
 
+_TRUE_TOKENS = {"true", "1", "yes", "y", "on"}
+_FALSE_TOKENS = {"false", "0", "no", "n", "off"}
+
+
+def _coerce_bool(value):
+    """显式布尔解析：字符串 ``"false"`` 不得被 ``bool()`` 误判为 True。
+
+    无法识别的值返回 ``None``（调用方据此不写字段，保持旧结构兼容）。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        _v = value.strip().lower()
+        if _v in _TRUE_TOKENS:
+            return True
+        if _v in _FALSE_TOKENS:
+            return False
+    return None
+
+
 def classify_phase(exit_code=None, hint: str = "", *, workspace_hint: bool = True) -> str:
     """按退出码与报错文本推断失败阶段（仅在调用方未显式指定时使用）。
 
@@ -569,7 +591,9 @@ def parse_failure_info(raw) -> dict:
         if val is not None and str(val).strip():
             out[key] = _clip(val, MAX_PHASE)
     if "retryable" in data and data.get("retryable") is not None:
-        out["retryable"] = bool(data.get("retryable"))
+        _retryable = _coerce_bool(data.get("retryable"))
+        if _retryable is not None:
+            out["retryable"] = _retryable
     if "exit_code" in data and data.get("exit_code") is not None:
         out["exit_code"] = data.get("exit_code")
     # Issue #4902：终态三元组（finish_reason/terminal/stalled）随失败归因落库，
@@ -577,9 +601,13 @@ def parse_failure_info(raw) -> dict:
     if data.get("finish_reason"):
         out["finish_reason"] = _clip(data.get("finish_reason"), MAX_PHASE)
     if "terminal" in data:
-        out["terminal"] = bool(data.get("terminal"))
+        _terminal = _coerce_bool(data.get("terminal"))
+        if _terminal is not None:
+            out["terminal"] = _terminal
     if "stalled" in data:
-        out["stalled"] = bool(data.get("stalled"))
+        _stalled = _coerce_bool(data.get("stalled"))
+        if _stalled is not None:
+            out["stalled"] = _stalled
     return out
 
 
@@ -751,10 +779,19 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             _structured = _ev
             break
     if fake_completion:
+        # Issue #5068：假完成 = exit 0 但无可信产出（empty_output），未显式给出
+        # 分类时按该口径落可重试建议，避免默认 task_failure/需人工介入与 Spec 相反。
+        _ec = str(error_class or "").strip()
+        if not _ec and (exit_code is None or exit_code == 0):
+            try:
+                from src.domains.runtime.engine.transient_retry import EMPTY_OUTPUT
+                _ec = EMPTY_OUTPUT
+            except Exception:  # noqa: BLE001 - 分类增强失败不得影响失败落库
+                _ec = ""
         return build_failure_info(
             error_type="FakeCompletion", phase="completion_gate",
             message=message or "引擎正常退出但无可信产出，判定为未完成",
-            exit_code=exit_code, error_class=error_class)
+            exit_code=exit_code, error_class=_ec)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _workspace_stage_text([result] + list(errors or []))
     # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。

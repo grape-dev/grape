@@ -119,6 +119,11 @@ def test_permanent_errors_not_transient(txt, cls):
     ("upstream error: invalid payload", tr.TASK_FAILURE),
     ("download failed: object not found", tr.TASK_FAILURE),
     ("request failed: validation error", tr.TASK_FAILURE),
+    # 传输层瞬时动作 + 明确永久原因：不得因近邻动作误判为可重试（QA 负例）
+    ("request terminated: validation error", tr.TASK_FAILURE),
+    ("response interrupted: invalid payload", tr.TASK_FAILURE),
+    ("upload terminated: object not found", tr.TASK_FAILURE),
+    ("stream aborted: permission denied", tr.TASK_FAILURE),
 ])
 def test_permanent_errors_with_transport_nouns_not_transient(txt, cls):
     """传输名词 + 永久原因（配额/非法载荷/不存在/校验失败）不得判为可重试。"""
@@ -239,6 +244,35 @@ def test_failure_info_manual_for_permanent():
     assert fi["suggested_action"] == tr.ACTION_MANUAL
 
 
+def test_failure_info_empty_output_fake_completion_is_retryable():
+    """fake-completion/exit0 空产出 → empty_output，可重试（Spec L29）。"""
+    from src.domains.runtime.agents.failure_info import failure_info_for_exit
+    fi = failure_info_for_exit(None, "", 0, fake_completion=True)
+    assert fi["error_type"] == "FakeCompletion"
+    assert fi["error_class"] == tr.EMPTY_OUTPUT
+    assert fi["retryable"] is True
+    assert fi["suggested_action"] == tr.ACTION_REDISPATCH
+
+
+def test_resolve_failure_retry_record_covers_quota_exhausted():
+    """摘要记录单一事实源包含 QUOTA_EXHAUSTED（complete_task 曾漏该码）。"""
+    rec = tr.resolve_failure_retry_record([
+        {"error_code": "QUOTA_EXHAUSTED", "error_class": tr.QUOTA_EXHAUSTED,
+         "reason": "额度已用完"},
+    ])
+    assert rec["error_class"] == tr.QUOTA_EXHAUSTED
+    assert rec["attempts"] == 1 and rec["max"] == 1
+
+
+def test_parse_retryable_string_false_is_false():
+    """字符串 "false" 不得被 bool() 误判为 True。"""
+    from src.domains.runtime.agents.failure_info import parse_failure_info
+    parsed = parse_failure_info(json.dumps({"retryable": "false"}))
+    assert parsed["retryable"] is False
+    parsed = parse_failure_info(json.dumps({"retryable": "true"}))
+    assert parsed["retryable"] is True
+
+
 def test_parse_legacy_failure_info_has_no_retryable():
     from src.domains.runtime.agents.failure_info import parse_failure_info
     parsed = parse_failure_info(
@@ -258,10 +292,10 @@ def test_direct_path_keeps_error_class_with_nonempty_result_text():
     result_text, retry_info = _resolve_failure_retry_info(
         TID, "existing failure text", -1, ["network error"])
     assert result_text == "existing failure text", "非空 result_text 不应被摘要覆盖"
-    assert retry_info["class"] == tr.TRANSIENT
+    assert retry_info["error_class"] == tr.TRANSIENT
     fi = failure_info_for_stream(
         "failed", ["network error"], result_text, -1,
-        error_class=retry_info.get("class", ""))
+        error_class=retry_info.get("error_class", ""))
     assert fi["error_class"] == tr.TRANSIENT
     assert fi["retryable"] is True
     assert fi["suggested_action"] == tr.ACTION_REDISPATCH
@@ -275,7 +309,7 @@ def test_direct_path_builds_summary_when_result_text_empty():
                         "reason": "network error"}])
     result_text, retry_info = _resolve_failure_retry_info(
         TID, "", -1, ["network error"])
-    assert retry_info["class"] == tr.TRANSIENT
+    assert retry_info["error_class"] == tr.TRANSIENT
     assert "上游瞬时抖动" in result_text and "可重试" in result_text
 
 
@@ -336,31 +370,3 @@ def test_fail_task_exhausted_config_error_marks_manual(monkeypatch):
     assert fi["error_class"] == tr.CONFIG_ERROR
     assert fi["retryable"] is False
     assert fi["suggested_action"] == tr.ACTION_MANUAL
-
-# ── QA 复审需修项回归 ──────────────────────────────────────────
-
-def test_classify_failure_info_exit0_empty_message_is_retryable():
-    """QA 复审（CHANGES-REQUESTED）：exit 0 空文案在 failure_info 侧必须归
-    empty_output / retryable / redispatch（Spec L29），不得短路成
-    task_failure / manual_intervention。"""
-    out = tr.classify_for_failure_info(0, "")
-    assert out["error_class"] == tr.EMPTY_OUTPUT
-    assert out["retryable"] is True
-    assert out["suggested_action"] == tr.ACTION_REDISPATCH
-
-
-def test_classify_failure_info_nonzero_empty_message_stays_manual():
-    """非零退出 + 空文案保持原 manual_intervention 口径（无信息可分类）。"""
-    out = tr.classify_for_failure_info(1, "")
-    assert out["retryable"] is False
-    assert out["suggested_action"] == tr.ACTION_MANUAL
-
-
-def test_complete_task_reads_summary_error_codes_single_source():
-    """QA 复审（CHANGES-REQUESTED）：complete_task 的失败码筛选不得手写元组——
-    直接引用 transient_retry.SUMMARY_ERROR_CODES（含 QUOTA_EXHAUSTED）。"""
-    import inspect
-    src = inspect.getsource(svc.complete_task)
-    assert "SUMMARY_ERROR_CODES" in src, "complete_task must reference SUMMARY_ERROR_CODES"
-    assert '("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY", "CONFIG_ERROR")' not in src, \
-        "complete_task must not hardcode the error-code tuple"

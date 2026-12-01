@@ -347,22 +347,14 @@ def _resolve_failure_retry_info(task_id: str, result_text: str, exit_code,
     try:
         from src.domains.runtime.engine.service import _task_errors_json
         from src.domains.runtime.engine.transient_retry import (
-            SUMMARY_ERROR_CODES, format_stream_failure_result)
-        _retries = [e for e in _task_errors_json(task_id)
-                    if isinstance(e, dict) and e.get("error_code") in
-                    SUMMARY_ERROR_CODES]
-        if _retries:
-            _ex = next((e for e in _retries
-                        if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"),
-                       _retries[-1])
-            _retry_info = {"class": _ex.get("error_class") or "",
-                           "attempts": _ex.get("attempts") or len(_retries),
-                           "max": _ex.get("max") or len(_retries)}
-            if not (result_text or "").strip():
-                result_text = format_stream_failure_result(
-                    _retry_info["class"], _retry_info["attempts"],
-                    _retry_info["max"], _ex.get("reason") or "",
-                    exit_code=exit_code, errors=errors)
+            format_stream_failure_result, resolve_failure_retry_record)
+        _retry_info = resolve_failure_retry_record(
+            _task_errors_json(task_id))
+        if _retry_info and not (result_text or "").strip():
+            result_text = format_stream_failure_result(
+                _retry_info["error_class"], _retry_info["attempts"],
+                _retry_info["max"], _retry_info["reason"],
+                exit_code=exit_code, errors=errors)
     except Exception as _e:
         log.warning(f"Exec agent: failure retry info build failed for task={task_id}: {_e}")
     return result_text, _retry_info
@@ -1407,7 +1399,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _failure_info_arg = failure_info_for_stream(
         new_status, _exec_done_errors, result_text, exit_code,
-        fake_completion=_fake_completion, error_class=_retry_info.get("class", ""))
+        fake_completion=_fake_completion,
+        error_class=_retry_info.get("error_class", ""))
     if _asb_reason:
         from src.kernel.account_security import block_failure_info
         _failure_info_arg = block_failure_info(_asb_reason, exit_code)

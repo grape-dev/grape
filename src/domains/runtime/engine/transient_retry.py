@@ -94,10 +94,32 @@ MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
 _RETRYABLE = (TRANSIENT, EMPTY_OUTPUT)
 
-#: 失败摘要读取的 errors 记录码（fail_task / direct_executor 共用单一事实源）。
-#: 两处终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
+#: 失败摘要读取的 errors 记录码（fail_task / complete_task / direct_executor 共用
+#: 单一事实源）。终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
 SUMMARY_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY",
                        "CONFIG_ERROR", "QUOTA_EXHAUSTED")
+
+
+def resolve_failure_retry_record(errors) -> dict:
+    """从任务 errors 记录择取失败分类（优先耗尽记录），供各终态入口单一复用。
+
+    返回归一化结构 ``{"error_class","attempts","max","reason","error_code"}``；
+    无分类记录返回 ``{}``（调用方按「无 #403 记录零变化」处理）。筛选口径唯一
+    锚在 :data:`SUMMARY_ERROR_CODES`，新增分类只改该元组，杜绝终态入口双写漂移。
+    """
+    _recs = [e for e in (errors or [])
+             if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
+    if not _recs:
+        return {}
+    _ex = next((e for e in _recs
+                if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _recs[-1])
+    return {
+        "error_class": _ex.get("error_class") or "",
+        "attempts": _ex.get("attempts") or len(_recs),
+        "max": _ex.get("max") or len(_recs),
+        "reason": _ex.get("reason") or "",
+        "error_code": _ex.get("error_code") or "",
+    }
 
 #: 需要写入 errors 的非瞬态分类 → error_code（task_failure 是默认分类，记了是噪音）。
 #: error_code 为大写记录键（供失败摘要按 SUMMARY_ERROR_CODES 读取），与分类取值
@@ -125,6 +147,17 @@ _QUOTA_CODE_MESSAGE_RE = re.compile(
 def is_quota_exhausted_error(text: str) -> bool:
     """Issue #4966：模型配额耗尽判定（42901 / 额度用完 / quota）。"""
     return bool(_QUOTA_CODE_MESSAGE_RE.search(str(text or "")))
+
+
+#: 明确的永久原因（校验失败 / 非法载荷 / 资源不存在 / 鉴权失败）——即便文案同时
+#: 带传输层瞬时动作（如 ``request terminated: validation error``）也不得判为可重试。
+#: 与传输层特征共用一条判定链，优先级置于瞬时特征之前（Issue #5068 QA 审查）。
+_PERMANENT_CAUSE_RE = re.compile(
+    r"validation\s*error|invalid\s*(?:payload|request|argument|parameter|input)"
+    r"|\bnot\s*found\b|does\s+not\s+exist|no\s+such\s+(?:file|key|object)"
+    r"|unauthorized|forbidden|permission\s*denied|access\s*denied"
+    r"|syntax\s*error|type\s*error|assertion\s*error|missing\s+required",
+    re.I)
 
 
 # Issue #5068：结构化失败原因的建议动作口径（与 #4949 对齐，避免两链路分叉）。
@@ -165,15 +198,6 @@ def classify_for_failure_info(exit_code, message: str) -> dict:
     """
     _txt = str(message or "").strip()
     if not _txt:
-        # Issue #5068 QA 复审：exit 0 空文案不是「无信息」，而是 empty_output
-        # （模型流静默中断）的典型形态——Spec L29 要求 empty_output 为
-        # retryable/redispatch，不得短路成 task_failure/manual_intervention。
-        try:
-            if int(exit_code) == 0:
-                _hints = failure_hints("empty_output")
-                return {"error_class": "empty_output", **_hints}
-        except (TypeError, ValueError):
-            pass
         return {"error_class": "", "retryable": False, "suggested_action": ACTION_MANUAL}
     try:
         cls = classify_stream_failure(exit_code, _txt, has_output=True)
@@ -209,6 +233,10 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
     # Issue #4966：配额耗尽优先于瞬时特征——429/42901/额度已用完不得进入重试链路
     if _txt and is_quota_exhausted_error(_txt):
         return {"error_class": QUOTA_EXHAUSTED, "transient": False, "reason": _txt[:300]}
+    # Issue #5068：明确的永久原因优先于传输层动作，避免 "request terminated:
+    # validation error" 等被近邻动作误判为瞬时抖动。
+    if _txt and _PERMANENT_CAUSE_RE.search(_txt):
+        return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300]}
     if _txt and _TRANSIENT_RE.search(_txt):
         return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300]}
     # exit 0 但无可信产出（假完成硬门槛降级路径）→ 模型流静默中断
