@@ -241,20 +241,23 @@ class WorkspaceBaselineUnavailableError(Exception):
     error_code = WORKSPACE_BASELINE_UNAVAILABLE
 
     def __init__(self, base, requested="", candidates=("main", "master"),
-                 details=None):
+                 details=None, available_branches=None):
         self.base = base or ""
         self.requested = (requested or "").strip()
         self.candidates = tuple(candidates or ("main", "master"))
         self.details = dict(details or {})
+        self.available_branches = tuple(available_branches or ())
         super().__init__(self._build_message())
 
     def _build_message(self) -> str:
         show_ref = ",".join(
             f"{c}:{self.details.get(c, 'unknown')}" for c in self.candidates)
-        return (f"无可校验基线：repo_base={self.base or '-'} "
-                f"requested={self.requested or '-'} "
-                f"candidates={','.join(self.candidates)} show_ref={show_ref} "
-                f"error_code={WORKSPACE_BASELINE_UNAVAILABLE}")
+        msg = (f"无可校验基线：repo_base={self.base or '-'} "
+               f"requested={self.requested or '-'} "
+               f"candidates={','.join(self.candidates)} show_ref={show_ref} ")
+        if self.available_branches:
+            msg += f"available={','.join(self.available_branches)} "
+        return msg + f"error_code={WORKSPACE_BASELINE_UNAVAILABLE}"
 
     def to_dict(self) -> dict:
         return {
@@ -262,6 +265,7 @@ class WorkspaceBaselineUnavailableError(Exception):
             "requested": self.requested,
             "candidates": list(self.candidates),
             "details": dict(self.details),
+            "available_branches": list(self.available_branches),
             "error_code": WORKSPACE_BASELINE_UNAVAILABLE,
         }
 
@@ -878,7 +882,9 @@ def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
         reason = "no_requested_baseline"
     # #5056：把 requested 一并交给统一解析入口，双缺失时异常详情可同时落
     # requested 候选与 main/master 的 show-ref 结果。
-    resolved = _default_base_branch(base, token, "", requested)
+    # #5180：repo_key 必须下传，仓库默认分支候选（origin/HEAD / VCS default_branch）
+    # 依赖它解析；此处不再截断为空串。
+    resolved = _default_base_branch(base, token, repo_key, requested)
     if requested:
         # 只有「注入了基线但不可用」才需要显式回退事件；未注入基线属正常默认选择（不刷日志）
         log.warning(f"workspace.baseline_fallback requested={requested} "
@@ -2530,17 +2536,96 @@ def _has_any_origin_ref(base: str, token: str = "") -> bool:
     return bool(_probe_origin_refs(base, token=token))
 
 
+def _origin_head_branch(base: str, token: str = "") -> str:
+    """读取 bare mirror 的 `refs/remotes/origin/HEAD` symbolic-ref 目标分支。
+
+    镜像未必有该 symbolic-ref（直接 init+fetch 的裸仓不会自动建），缺失返回空串。
+    """
+    if not base or not os.path.isdir(base):
+        return ""
+    r = _run_git(["-C", base, "symbolic-ref", "--quiet", "--short",
+                  "refs/remotes/origin/HEAD"], token=token)
+    if r is None or r.returncode != 0:
+        return ""
+    name = (r.stdout or "").strip()
+    if name.startswith("origin/"):
+        name = name[len("origin/"):]
+    return name
+
+
+def _repo_default_branch_candidates(base: str, repo_key: str = "",
+                                    token: str = ""):
+    """按优先级收集「仓库默认分支」候选（#5180）。
+
+    数据源顺序：`refs/remotes/origin/HEAD` symbolic-ref → 本地 mirror 报告的
+    default（同一 symbolic-ref 的兜底读取）→ VCS `get_default_branch()`。
+    仅收集候选，是否采用由调用方以 `origin/<branch>` 的 show-ref 结果决定。
+    返回 (candidates, sources)。
+    """
+    candidates = []
+    sources = {}
+
+    def _add(name, source):
+        name = (name or "").strip()
+        if name and name not in candidates:
+            candidates.append(name)
+            sources[name] = source
+
+    _add(_origin_head_branch(base, token), "origin/HEAD")
+    if repo_key:
+        try:
+            _branches, _mirror_default = _local_repo_branch_names(repo_key)
+        except Exception:  # noqa: BLE001 - 默认分支候选失败不阻断基线解析
+            _mirror_default = ""
+        _add(_mirror_default, "mirror_default")
+        try:
+            _vcs_default = _fetch_remote_default_branch(repo_key, token=token)
+        except Exception as e:  # noqa: BLE001 - VCS 不可用属预期降级
+            log.warning(f"repogit: read repo default branch failed repo={repo_key}: {e}")
+            _vcs_default = ""
+        _add(_vcs_default, "vcs_default")
+    return candidates, sources
+
+
+def _available_origin_branch_names(base: str, repo_key: str = "",
+                                   token: str = "", limit: int = 20):
+    """失败面展示用的远端分支清单（限数量，只读本地 mirror，不触发网络）。"""
+    branches = None
+    if repo_key:
+        try:
+            branches, _default = _local_repo_branch_names(repo_key)
+        except Exception:  # noqa: BLE001
+            branches = None
+    if branches is None and base and os.path.isdir(base):
+        r = _run_git(["-C", base, "for-each-ref", "--format=%(refname:short)",
+                      "refs/remotes/origin"], token=token)
+        if r is not None and r.returncode == 0:
+            branches = set()
+            for line in (r.stdout or "").splitlines():
+                name = line.strip()
+                if name.startswith("origin/"):
+                    name = name[len("origin/"):]
+                if name and name != "HEAD":
+                    branches.add(name)
+    if not branches:
+        return ()
+    return tuple(sorted(branches)[:max(limit, 0)])
+
+
 def _default_base_branch(base: str, token: str = "", repo_key: str = "",
                          env_work_branch: str = "") -> str:
-    """推断默认分支：优先 env work_branch → 场景 DB work_branch → main/master 兜底。
+    """推断默认分支：场景 work_branch → 仓库默认分支 → main/master 兜底。
 
     env_work_branch 由 API 服务器从 MySQL 读取后通过 env_extra 注入（worker 端无 MySQL，
     本地 sqlite 的 managed_repos 为空表，_read_scene_work_branch 读不到）。
 
-    Issue #5056：main/master 的 `show-ref --verify` 均未通过（且仓库并非空仓）时抛
-    `WorkspaceBaselineUnavailableError`，不再返回未校验的 'main'——旧行为会让建树
-    在 `git worktree add … origin/main` 阶段以 `fatal: Not a valid object name` 失败，
-    并被误记成 WORKSPACE_WORKTREE_CONFLICT。
+    Issue #5180：main/master 之前插入仓库默认分支候选——优先 `origin/HEAD`
+    symbolic-ref，其次 VCS `default_branch`；仅当 bare mirror 中确实存在
+    `origin/<branch>` 时才采用，避免镜像尚未 fetch 到该分支时再次建树失败。
+
+    Issue #5056：全部候选（含仓库默认分支）的 `show-ref --verify` 均未通过（且仓库
+    并非空仓）时抛 `WorkspaceBaselineUnavailableError`，不再返回未校验的 'main'，
+    失败面同时携带候选分支与镜像可见分支清单。
     """
     # 1. 优先读环境变量注入的 work_branch（API 服务器从 MySQL 读取后注入）
     _wb = env_work_branch
@@ -2558,7 +2643,23 @@ def _default_base_branch(base: str, token: str = "", repo_key: str = "",
         if r is not None and r.returncode == 0:
             return _wb
         log.warning(f"repogit: scene work_branch '{_wb}' not found in remote, fallback to default")
-    # 3. 兜底：main → master（逐个 show-ref 校验并记录结果）
+    # 3. #5180：仓库默认分支候选（origin/HEAD → VCS default_branch），
+    #    仅采用 mirror 中已存在 origin/<branch> 的候选。
+    _repo_defaults, _sources = _repo_default_branch_candidates(
+        base, repo_key, token=token)
+    for cand in _repo_defaults:
+        r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
+                      f"refs/remotes/origin/{cand}"], token=token)
+        details[cand] = "ok" if (r is not None and r.returncode == 0) else (
+            "missing" if r is not None else "probe_failed")
+        if r is not None and r.returncode == 0:
+            log.info(f"repogit: baseline resolved by repo default branch "
+                     f"base={base} branch={cand} source={_sources.get(cand, '-')}")
+            return cand
+        log.warning(f"repogit: repo default candidate '{cand}' "
+                    f"(source={_sources.get(cand, '-')}) not in mirror "
+                    f"status={details[cand]}")
+    # 4. 兜底：main → master（逐个 show-ref 校验并记录结果）
     for cand in candidates:
         r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
                       f"refs/remotes/origin/{cand}"], token=token)
@@ -2566,20 +2667,25 @@ def _default_base_branch(base: str, token: str = "", repo_key: str = "",
             "missing" if r is not None else "probe_failed")
         if r is not None and r.returncode == 0:
             return cand
-    # 4. 真空仓（远端 0 分支）保留既有 empty_repo 归因，不误报成「无可校验基线」
+    # 5. 真空仓（远端 0 分支）保留既有 empty_repo 归因，不误报成「无可校验基线」
     if not _has_any_origin_ref(base, token=token):
         log.warning(f"repogit: no verified default branch in {base} "
                     f"(origin/main, origin/master missing; repository has no origin refs), "
                     f"fallback unverified 'main'")
         return "main"
-    # 5. 有分支但 main/master 均不可校验 → 显式失败（不再冒充冲突码）
+    # 6. 有分支但所有候选均不可校验 → 显式失败（不再冒充冲突码）
+    _available = _available_origin_branch_names(base, repo_key, token=token)
     log.warning(f"repogit: no verified default branch in {base} "
-                f"(origin/main, origin/master missing), raise baseline_unavailable "
-                f"requested={_wb or '-'} show_ref={details}")
-    # 失败现场同时带上 requested 候选（若存在），便于区分「配置错分支」与「仓库无 main/master」
-    _cand_list = tuple(dict.fromkeys(([_wb] if _wb else []) + list(candidates)))
+                f"(repo defaults={_repo_defaults or '-'}, origin/main/master missing), "
+                f"raise baseline_unavailable requested={_wb or '-'} "
+                f"show_ref={details} available={_available}")
+    # 失败现场同时带上 requested / 仓库默认候选 / main、master，便于区分
+    # 「配置错分支」「仓库默认分支未 fetch」与「仓库无 main/master」。
+    _cand_list = tuple(dict.fromkeys(
+        ([_wb] if _wb else []) + list(_repo_defaults) + list(candidates)))
     raise WorkspaceBaselineUnavailableError(
-        base, requested=_wb, candidates=_cand_list, details=details)
+        base, requested=_wb, candidates=_cand_list, details=details,
+        available_branches=_available)
 
 def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
     """写 GIT_ASKPASS 辅助脚本：从环境变量读 token，token 不落盘。
