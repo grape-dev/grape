@@ -93,3 +93,65 @@ def test_mysql_dialect_translation_preserved():
     c = _compat_cursor()
     assert c.execute("SELECT * FROM t WHERE a=? AND b=?", (1, 2)) is c
     assert "%s" in (translate_sql("SELECT * FROM t WHERE a=?") or "")
+
+class _CreateIndexRawCursor:
+    """记录语句并模拟 information_schema 判存（索引不存在、列类型 varchar）。"""
+
+    def __init__(self):
+        self.statements = []
+        self.rowcount = 0
+        self._row = None
+
+    def execute(self, sql, params=None):
+        self.statements.append((sql, params))
+        if "information_schema.statistics" in sql:
+            self._row = (0,)
+        elif "information_schema.columns" in sql:
+            self._row = ("varchar",)
+        else:
+            self._row = ()
+        return self.rowcount
+
+    def fetchone(self):
+        return self._row
+
+    def fetchall(self):
+        return [self._row] if self._row else []
+
+    def close(self):
+        pass
+
+
+class _CreateIndexRawConn:
+    def __init__(self):
+        self.cur = _CreateIndexRawCursor()
+
+    def cursor(self, *a, **kw):
+        return self.cur
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_compat_cursor_create_index_if_not_exists_routed_through_helper():
+    """Issue #5182：真实缺陷路径 `_CompatCursor.execute` → `run_virtual_sql`。
+
+    CREATE INDEX IF NOT EXISTS 必须先查 information_schema 判存再建普通索引，
+    不得把 MySQL 8 不支持的 `IF NOT EXISTS` 原样下发给驱动（1064）。
+    """
+    conn = _CreateIndexRawConn()
+    c = db_registry._CompatConn(conn).cursor()
+
+    assert c.execute("CREATE INDEX IF NOT EXISTS idx_run ON agent_tasks(run_id)") is c
+
+    statements = [sql for sql, _ in conn.cur.statements]
+    assert any("information_schema.statistics" in s for s in statements), statements
+    assert not any("IF NOT EXISTS" in s.upper() for s in statements), statements
+    created = [s for s in statements if s.lstrip().upper().startswith("CREATE")]
+    assert created and "idx_run" in created[0], statements
