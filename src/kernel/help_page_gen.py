@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import re
-import sys
 from pathlib import Path
 
 import markdown
@@ -589,33 +588,11 @@ def build_help_html(data: dict | None = None) -> str:
     )
 
 
-def running_in_test() -> bool:
-    """是否运行在 pytest/unittest 进程中（测试期禁止写回受控生成物）。
-
-    测试会通过 `TestClient(app)` 触发 lifespan（启动链会刷新 help.html / openapi.json）；
-    生成物是受版本控制的文件，测试期写回会把工作区弄脏（Issue #5179）。这里用与
-    src/api/db_setup.py 相同口径的进程内探测，避免把「测试」误判为「服务启动」。
-    """
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return True
-    return any("pytest" in _mod for _mod in list(sys.modules))
-
-
-def should_refresh_on_startup() -> bool:
-    """启动链是否应刷新受控生成物：测试期不刷新，仅显式服务启动/构建命令刷新。"""
-    return not running_in_test()
-
-
-def generate(out_path: Path | str | None = None) -> int:
-    """渲染 help/ markdown 并写入生成物；返回渲染的 markdown 文件数。
-
-    `out_path` 可注入（测试/调用方重定向到临时目录）；缺省仍写受控路径
-    `src/api/frontend/shell/help.html`（显式构建命令/生产启动才用）。
-    """
-    target = Path(out_path) if out_path is not None else OUT_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
+def generate() -> int:
+    """生成并覆写 src/api/frontend/shell/help.html；返回渲染的 markdown 文件数。"""
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     data = build_data()
-    target.write_text(build_help_html(data), encoding="utf-8", newline="\n")
+    OUT_PATH.write_text(build_help_html(data), encoding="utf-8", newline="\n")
     return len(data["usage"]) + len(data["api"]) + len(data.get("reference", [])) + len(data.get("developer", []))
 
 

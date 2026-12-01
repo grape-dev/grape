@@ -580,10 +580,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     from src.api.event_store import find_terminal_event_replay, is_event_reissue
     from src.api.pipeline_constants import TERMINAL_EVENT_REPLAY_REASON
     _manual_replay = bool(reissue or is_event_reissue(seq))
-    # Issue #5129：PR 锚点事件在 endpoint 侧以 evt.issue_id='#pr_<n>' 落库；
-    # 终态重放/内容维度也按同一锚点核对，避免 issue_number 为空时退化为无锚点。
-    _issue_ref = str((evt or {}).get("issue_id") or
-                     (f"#{str(issue_number).lstrip('#')}" if issue_number else ""))
+    _issue_ref = f"#{str(issue_number).lstrip('#')}" if issue_number else ""
     _evt_payload = (evt or {}).get("payload") or (evt or {}).get("payload_raw") or "{}"
     if isinstance(_evt_payload, str):
         import json as _json_2508
@@ -703,7 +700,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 domain=EventDomain.AGENT,
                 type="agent/handoff",
                 repo_key=repo_key,
-                issue_id=evt.get("issue_id") or (f"#{issue_number}" if issue_number else ""),
+                issue_id=f"#{issue_number}" if issue_number else "",
                 agent_type=agent_name,
                 seq=seq,
                 payload={
@@ -939,7 +936,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         _enq_args = (
             repo_key, seq, agent_name, _be, skill_name or agent_name, evt,
             skill_id, skill_path or "", engine_id,
-            _issue_ref,
+            f"#{issue_number}" if issue_number else "",
         )
         try:
             _bcast_task_id = _enqueue_pipeline_task(
@@ -1019,7 +1016,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     if kind == EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _create_direct_task
         from src.domains.runtime.engine.direct_executor import start_direct_agent, _execute_agent
-        _issue_id = _issue_ref
+        _issue_id = f"#{issue_number}" if issue_number else ""
         evt["_skill_id"] = skill_id
         # Issue #3790 复审 R1'：direct 分支不走 _enqueue_pipeline_task，来源需显式落任务行
         # （定向派发以 directed 收口，定向不读场景池）。
@@ -1054,7 +1051,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         _remote_task_id = _enqueue_pipeline_task(repo_key, seq, agent_name, _be,
                                skill_name or agent_name, evt,
                                skill_id, skill_path, engine_id,
-                               _issue_ref,
+                               f"#{issue_number}" if issue_number else "",
                                user_id=_a2a_scene_uid,
                                pool_engine_source=_a2a_pool_src,
                                scene_id=_a2a_scene, pool_explicit=_a2a_pool_exp)
