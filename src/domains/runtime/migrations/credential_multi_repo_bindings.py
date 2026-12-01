@@ -39,12 +39,6 @@ INDEXES = (
 )
 
 
-def _is_mysql() -> bool:
-    from src.kernel.session_manager import _is_mysql_backend
-
-    return bool(_is_mysql_backend())
-
-
 def ensure_credential_repo_bindings() -> None:
     """建表 + 索引 + 存量 `scope='repo'` 单仓凭据回填一条绑定行。
 
@@ -119,12 +113,3 @@ def verify_credential_repo_bindings() -> None:
                            f"{int(left[0])} 条（不盖章，下次启动重试）")
     log.info(f"202611280004 post_check 通过：{_TABLE} 表与 2 索引在位，存量回填无缺口")
 
-
-MIGRATION = {
-    "version": "202611280004",
-    "name": "credential-multi-repo-bindings",
-    "kind": "safe",
-    "fn": ensure_credential_repo_bindings,
-    "domains": ("runtime",),
-    "post_check": verify_credential_repo_bindings,
-}

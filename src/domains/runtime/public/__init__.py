@@ -1444,8 +1444,9 @@ def set_runtime_credential_scope(cid: str, scope: str, repo_key: str, owner_id: 
 
 
 def delete_runtime_credential(cid: str) -> int:
-    """删除凭据行。"""
+    """删除凭据行 + 清理其多仓绑定行（Issue #5237，避免孤儿绑定）。"""
     with _any_cursor(write=True) as c:
+        c.execute("DELETE FROM runtime_credential_repos WHERE credential_id=?", (str(cid),))
         c.execute("DELETE FROM runtime_credentials WHERE id=?", (str(cid),))
         return int(c.rowcount or 0)
 
@@ -2036,6 +2037,8 @@ def purge_runtime_credential(cid: str, detach_sessions: bool = True,
                     out["caps"] = int(c.rowcount or 0)
             c.execute(f"DELETE FROM agent_runtimes WHERE id IN ({ph})", tuple(rids))
             out["engines"] = int(c.rowcount or 0)
+        # Issue #5237：凭据吊销同事务清理多仓绑定行（Issue #646 显式清理链覆盖新表）
+        c.execute("DELETE FROM runtime_credential_repos WHERE credential_id=?", (cid_s,))
         c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid_s,))
         out["deleted"] = int(c.rowcount or 0)
     return out

@@ -24,6 +24,7 @@ issue_agent_session,runtime,3,api:3,W2,会话绑定需即时一致（后续请�
 issue_state,runtime,1,api:1,W1,需求状态由运行域维护；api 应调状态端点
 login_whitelist,mgmt,1,api:1,W2,登录白名单，安全相关需即时
 organization,mgmt,2,api:2,W2,组织 CRUD，用户交互需即时
+runtime_credential_repos,runtime,2,mgmt:2,W2,凭据多仓绑定集合，授权/派发即时依赖
 scene_category,runtime,1,api:1,W2,分类字典，配置态
 scene_engine_detach_log,runtime,1,mgmt:1,W3,日志类，派生
 scene_skill_ref,mgmt,2,api:1;runtime:1,W2,场景↔技能引用，配置态
