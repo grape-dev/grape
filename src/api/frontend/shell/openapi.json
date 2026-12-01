@@ -13889,7 +13889,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/agent-stats": {
@@ -13953,7 +13953,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/stats": {
@@ -13985,7 +13985,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/categories": {
@@ -14017,7 +14017,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/tag-suggest": {
@@ -14081,7 +14081,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/search": {
@@ -14135,7 +14135,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/by-id/{skill_id}/download": {
@@ -14202,7 +14202,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/by-id/{skill_id}": {
@@ -15754,7 +15754,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -15921,7 +15921,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/{scene_id}/pin": {
@@ -16057,7 +16057,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/engine-selector-preview": {
@@ -16141,7 +16141,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market": {
@@ -16297,7 +16297,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -16423,7 +16423,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}": {
@@ -16476,7 +16476,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "put": {
         "tags": [
@@ -16661,7 +16661,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}/apply": {
@@ -16814,7 +16814,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}/experience": {
@@ -17621,7 +17621,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/{scene_id}/copy": {
@@ -25459,6 +25459,59 @@
         ],
         "summary": "Retry organization provisioning",
         "operationId": "orgs_provision_retry",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/provision/upgrade": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Upgrade a legacy organization to a full organization hub",
+        "description": "一键升级历史组织：补组织仓库、组织场景、分支与分析自动化。\n\n仅 owner/admin 可调用；不删除组织、成员、关联仓库或历史数据。\n建仓/托管仍走既有 provisioning，失败可从 provision_error 继续重试。",
+        "operationId": "orgs_provision_upgrade",
         "parameters": [
           {
             "name": "org_id",
@@ -33810,6 +33863,23 @@
         "type": "object",
         "title": "GitHubOAuthConfig"
       },
+      "GlobalCredBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "cred_type": {
+            "type": "string",
+            "title": "Cred Type",
+            "default": "worker"
+          }
+        },
+        "type": "object",
+        "title": "GlobalCredBody",
+        "description": "小管理台发放全局级 worker 设备凭据（Issue #4422 global 收口的管理台 UI 通道）。"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -35573,6 +35643,17 @@
           "password"
         ],
         "title": "ResetPasswordBody"
+      },
+      "RevokeBody": {
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "RevokeBody"
       },
       "RollbackBody": {
         "properties": {
@@ -37924,6 +38005,7 @@
   "x-changelog": {
     "version": "2.3.0",
     "added": [
+      "/api/orgs/{org_id}/provision/upgrade",
       "/api/tasks/preflight"
     ],
     "removed": [],
@@ -37975,7 +38057,7 @@
     ],
     "breaking_version": "2.3.0"
   },
-  "x-endpoint-count": 414,
+  "x-endpoint-count": 415,
   "x-groups": [
     "a2a",
     "agents",
@@ -38012,6 +38094,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "54762bbe8",
-  "x-generated-at": "2026-11-30T11:56:50.822107+00:00"
+  "x-source-commit": "d4a54138c",
+  "x-generated-at": "2026-12-01T01:06:40.032262+00:00"
 }
