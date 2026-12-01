@@ -381,3 +381,27 @@ def test_prune_follows_shared_whitelist_constant(monkeypatch):
     assert "/api/runtime/health" in merged["paths"], (
         "未列入白名单常量的前缀不得被剔除"
     )
+
+
+def test_prune_treats_empty_peer_route_table_as_unmounted(monkeypatch):
+    """I-1：peer **明确回报空路由表**（`x-routes=[]`）必须按缺挂载剔除。
+
+    「没回报路由表」是拿不到证据（保持 fail-open），「回报空表」是属主进程确实什么都没
+    挂的证据——两者混为一类（`if not pairs: continue`）会让剔除对该 role 静默失效。
+    """
+    from src.api import openapi_merge
+
+    merged = _synthetic_compose(monkeypatch, [
+        {"paths": {}, "x-routes": []},   # event
+        {"paths": {}, "x-routes": []},   # worker
+        {"paths": {}, "x-routes": []},   # insight
+    ])
+    assert "/api/runs/{run_id}" not in (merged.get("paths") or {}), (
+        "peer 回报空路由表时白名单路径必须剔除（否则挂载面门禁对该进程静默失效）"
+    )
+    assert merged["info"][openapi_merge.X_MOUNT_MISSING] == ["/api/runs -> worker"]
+
+    # 反证另一半：role 根本不在 routes_by_role 里（没带回 x-routes）时不剔除。
+    merged_unknown = {"paths": {"/api/runs/{run_id}": {"get": {}}}}
+    assert openapi_merge._prune_unmounted_whitelisted_paths(
+        merged_unknown, {"worker": None}) == []
