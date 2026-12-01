@@ -177,11 +177,27 @@ def test_english_css_declaration_prefix_still_excluded():
 def test_three_digit_color_backward_context_excluded():
     """QA 复审：3 位色值的语境词可能出现在 `#` 之后（后向），同样要排除。"""
     assert release_guard.first_issue_ref("style: #333 配色") is None
-    assert release_guard.first_issue_ref("#333 是灰色") is None
-    assert release_guard.first_issue_ref("#333 为灰色") is None
+    assert release_guard.first_issue_ref("#333 是色值") is None
     ok, msg = release_guard.check_issue_consistency(
         task_issue=TASK_ISSUE, title="style: #333 配色", operation="pulls create")
     assert ok, msg
+
+
+def test_plain_color_name_does_not_relax_three_digit_title_ref():
+    """QA 复审需修：普通颜色名词（灰色/白色…）不是色值声明，标题路径的
+    3 位真实单号不得因此放宽跨单拦截。"""
+    for title in ("#333 是灰色", "#333 为灰色", "feat #333 白色主题适配",
+                  "fix: #123 红色告警文案", "灰色 #333 前置语境"):
+        assert release_guard.first_issue_ref(title) is not None, title
+        ok, _ = release_guard.check_issue_consistency(
+            task_issue=TASK_ISSUE, title=title, operation="pulls create")
+        assert not ok, title
+    # 色值声明语境仍排除（不回归 #5134 原诉求）。
+    for title in ("style: #333 配色", "背景色 #333 调整"):
+        assert release_guard.first_issue_ref(title) is None, title
+        ok, _ = release_guard.check_issue_consistency(
+            task_issue=TASK_ISSUE, title=title, operation="pulls create")
+        assert ok, title
 
 
 def test_three_digit_no_context_boundary_kept_as_issue():
