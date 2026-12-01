@@ -1996,23 +1996,19 @@ class TestWebhook:
         }, headers={"Authorization": "Bearer test_bot_token_123"})
         assert r.status_code != 400, f"Payload validation failed: {r.text}"
 
-    def test_a2a_pr_number_alone_accepted(self):
-        """Issue #5129：pr_number 可单独作为锚点（PR 无关联 Issue 场景），不再 400。"""
-        from src.kernel.session_manager import db, db_lock
-        with db_lock:
-            db.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, bot_gitcode_token) VALUES (?,?,?,?,?)",
-                       ("gitcode:org/test", "org", "test", "org/test", "test_bot_token_123"))
-            db.commit()
+    def test_a2a_pr_number_alone_rejected(self):
+        """B1 语义：pr_number 可选但不能替代 issue_number——只有 pr_number 而无 issue_number 必须 400"""
         r = client.post("/api/a2a", json={
-            "agent": "coding",
+            "agent": "qa",
             "payload": {
                 "repository": "org/test",
                 "account": "org",
                 "pr_number": "7",
                 "context": "PR #7 created, please review"
             }
-        }, headers={"Authorization": "Bearer test_bot_token_123"})
-        assert r.status_code != 400, f"PR anchor should be accepted: {r.text}"
+        }, headers=_headers)
+        assert r.status_code == 400, f"Should reject missing issue_number: {r.text}"
+        assert "issue_number" in r.json()["detail"]["message"]
 
 # ===================== 13. Token Three-Layer =====================
 class TestTokenLayers:
