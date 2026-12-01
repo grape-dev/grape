@@ -1,7 +1,7 @@
-"""事件目录：13 个业务事件 + 1 个系统心跳。
+"""事件目录：24 个业务事件 + 1 个系统心跳。
 
 与 SDK 的 catalog/events.json 同源；服务端在这里注册并做落库校验。
-新增事件只改本文件 + 重新播种，不改表结构。
+新增事件只改本文件 + 重启进程（会重新播种），不改表结构。
 """
 
 EVENT_CATALOG = [
@@ -47,6 +47,43 @@ EVENT_CATALOG = [
                "status": {"type": "integer", "min": 0, "max": 599},
                "retry": {"type": "boolean"}}},
 
+    # 反馈（2）—— 唯一的主动反馈信号；标题/正文/步骤/期望一律不上报
+    {"name": "grape.feedback.open", "type": "action"},
+    {"name": "grape.feedback.submit", "type": "action",
+     "props": {"type": {"enum": ["bug", "feature", "ux", "other"]},
+               "ok": {"type": "boolean"}}},
+
+    # 对话（2）
+    {"name": "grape.chat.send", "type": "action",
+     "props": {"has_image": {"type": "boolean"},
+               "len_bucket": {"enum": ["lt50", "50_200", "gt200"]},
+               "ok": {"type": "boolean"}},
+     "repo_ref": True},
+    {"name": "grape.chat.open", "type": "action",
+     "props": {"source": {"enum": ["list", "focus", "browse"]}}, "repo_ref": True},
+
+    # 观察列表 / Pin（2）
+    {"name": "grape.pin.toggle", "type": "action",
+     "props": {"target": {"enum": ["issue", "repo"]}, "on": {"type": "boolean"}},
+     "repo_ref": True},
+    {"name": "grape.pin.add", "type": "action",
+     "props": {"target": {"enum": ["issue", "repo"]}}, "repo_ref": True},
+
+    # 本机接入（3）—— 只报状态枚举；baseUrl / worker URL / 设备名一律不上报
+    {"name": "grape.machine.check", "type": "action",
+     "props": {"state": {"enum": ["found", "not_found", "env_mismatch", "read_error", "error"]}}},
+    {"name": "grape.machine.onboard", "type": "action",
+     "props": {"phase": {"enum": ["start", "done", "failed"]}, "ok": {"type": "boolean"}}},
+    {"name": "grape.machine.worker", "type": "action",
+     "props": {"action": {"enum": ["start", "restart", "logout"]}, "ok": {"type": "boolean"}}},
+
+    # 流水线改派（2）
+    {"name": "takeover.redispatch", "type": "action",
+     "props": {"ok": {"type": "boolean"}}, "repo_ref": True},
+    {"name": "issue.handoff", "type": "action",
+     "props": {"ok": {"type": "boolean"}, "to_scene": {"type": "string", "max": 64}},
+     "repo_ref": True},
+
     # 系统（1，不计入业务事件）
     {"name": "sys.heartbeat", "type": "sys",
      "props": {"local_pv": {"type": "integer", "min": 0},
@@ -55,7 +92,7 @@ EVENT_CATALOG = [
 ]
 
 OWNER = "grape-dsh"
-CATALOG_VERSION = "2026-11-30"
+CATALOG_VERSION = "2026-12-01"
 
 PAGE_EVENTS = {e["name"] for e in EVENT_CATALOG if e["type"] == "pageview"}
 ACTION_EVENTS = {e["name"] for e in EVENT_CATALOG if e["type"] == "action"}
