@@ -300,7 +300,10 @@ class _ReplicaLock:
             return True
         conn = None
         try:
-            conn = db_registry.new_connection("runtime", autocommit=True)
+            # 池外通道（pooled=False）：这条连接要跨整轮清扫持有 MySQL 命名锁，
+            # GET_LOCK 是连接级锁，若随 close() 还进池，会话以 Sleep 驻留会把锁带进
+            # 后续请求，其它副本 GET_LOCK(name, 0) 恒返回 0 → 清扫静默跳过。
+            conn = db_registry.new_connection("runtime", autocommit=True, pooled=False)
             cur = conn.cursor()
             cur.execute("SELECT GET_LOCK(?, 0)", (self.key,))
             row = cur.fetchone()
