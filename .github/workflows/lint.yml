@@ -139,6 +139,12 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3923_worktree_head_and_attribution.py \
                             tests/runtime/test_repogit.py
+      - name: Claim health gate lock discipline regression
+        # 认领健康闸的口径（锁外判定、每轮一次、按引擎 TTL 缓存、异常 fail-closed）只靠
+        # 行为用例守护：没有 CI 入口时，把判定重新放回 db_lock 内也照样全绿。
+        run: |
+          python -m pytest -q tests/runtime/test_claim_health_gate_lockfree.py \
+                            tests/runtime/test_claim_candidates_lockfree.py
       - name: Issue ident grouping (provider + full ident) regression (issue #4341)
         # Issue #4341 QA 审查（Required）：新增 tests/runtime/test_issue_4341_ident_grouping.py
         # 与受影套件此前未接入任何 CI workflow，PR 的「新用例全绿 / 零新增失败」无法在 CI
