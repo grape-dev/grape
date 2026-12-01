@@ -653,9 +653,9 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 delivery_info=_delivery_info if _delivery_ctx else None,
                 pr_number=_pr_num,
                 delivery_sha=(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-                if _delivery_ctx else "",
+if (_delivery_ctx or _pr_num) else "",
                 delivery_ref=(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _delivery_ctx else "",
+                if (_delivery_ctx or _pr_num) else "",
                 author_pr_head=bool(agent_type == "coding" and _pr_num),
                 no_progress_task={"repo_key": repo_key, "skill": skill_name or "",
                                   "env_extra": env_extra},
@@ -770,6 +770,25 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                             f"task={task_id or '-'}: {_ag.get('detail') or '-'}")
         except Exception as _ag_e:
             log.warning(f"Exec agent: AGENTS.md claim-side repair failed: {_ag_e}")
+    # Issue #5241：把 worktree 落盘的 PR head 元数据补进任务 env（payload 未带 head
+    # sha、仅 A2A 给 pr_number 时由建树层从 pulls get 解析），供 Agent Step 0 校验
+    # 本地 HEAD；不覆盖派发侧已注入的权威值。
+    if _wt and _gnum:
+        try:
+            from src.domains.runtime.engine import repogit as _rg_prh
+            _prh = _rg_prh.read_workspace_pr_head(_wt)
+            if _prh.get("sha"):
+                env_extra.setdefault("GRAPE_PR_HEAD_SHA", _prh["sha"])
+                env_extra.setdefault("GRAPE_PR_HEAD_REF", _prh["ref"])
+                env_extra.setdefault("GRAPE_REVIEW_HEAD_SHA", _prh["sha"])
+                env_extra.setdefault("GRAPE_REVIEW_HEAD_REF", _prh["ref"])
+            if _prh.get("head_check"):
+                env_extra.setdefault("GRAPE_PR_HEAD_ALIGNED",
+                                     "1" if _prh["head_check"] == "verified" else "0")
+            if _prh.get("hint"):
+                env_extra.setdefault("GRAPE_PR_HEAD_HINT", _prh["hint"])
+        except Exception as _prh_e:
+            log.debug(f"Exec agent: pr head env inject failed: {_prh_e}")
     try:
         from src.domains.runtime.engine import repogit as _rg_bind
         _bind_block = _rg_bind.repo_session_mismatch_block(ws, repo_key, agent_type, _gnum)

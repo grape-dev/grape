@@ -3223,11 +3223,11 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
                 repo_key, agent_type, _num, token=_token,
                 work_branch=env.get("GRAPE_WORK_BRANCH", "") or env.get("WORK_BRANCH", ""),
                 task_id=task_id, pr_number=_pr,
-                delivery_info=_delivery_info if _delivery_ctx else None,
+delivery_info=_delivery_info if _delivery_ctx else None,
                 delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-                if _delivery_ctx else "",
+                if (_delivery_ctx or _pr) else "",
                 delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _delivery_ctx else "",
+                if (_delivery_ctx or _pr) else "",
                 author_pr_head=bool(agent_type == "coding" and _pr))
             if not _wt:
                 out.update(status="not_ready", detail="ensure_issue_worktree returned no workspace")
