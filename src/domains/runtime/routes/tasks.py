@@ -600,7 +600,7 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
 
 
 def _handoff_alert(task: dict) -> dict | None:
-    """自报完成时的交接校验（handoff guard，只读可见性）。
+    """自报完成时的交接校验（handoff guard）。
 
     缺交接时返回引导块（三条出口命令 + 引导语）；达标或判定不了返回 None。
     任何异常都吞掉：交接提示绝不能把一次正常的自报完成变成 500。
@@ -761,9 +761,8 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
             f"artifacts_missing(未拦截): {', '.join(_gate.get('missing'))}")
 
     # 交接校验（handoff guard）：自报完成时判定「交接三出口」（a2a / pending_review /
-    # awaiting_input）。只做可见性——不改终态、不改 issue、不派发；缺交接时把三条出口
-    # 的命令与引导语随响应返回，agent 在同一个会话里就能补上（服务端硬拦会无效：
-    # 任务终态由引擎流结束定案，见 stream-end-finalize-single-signal-design.md）。
+    # awaiting_input）。判定本身只读；缺交接时的引导/告警处理在下方闸门块（写
+    # agent_tasks.errors 计数 + 第二条命中发通知，不改终态、不改 issue、不派发）。
     _handoff = _handoff_alert(_gate_task)
     _handoff_kv = {"handoff": _handoff} if _handoff else {}
 
@@ -812,6 +811,12 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                 if _hg.notify_missing_handoff(_gate_task, _handoff):
                     _hg.mark_alerted(_gate_task, _miss.get("attempt") or 0)
                     _miss["notified"] = True
+                try:  # 与流结束路径同口径（A13：升级告警也必须进指标）
+                    from src.kernel.handoff_metrics import observe_alert
+
+                    observe_alert("sent" if _miss["notified"] else "deferred")
+                except Exception:  # noqa: BLE001 - 指标失败不影响自报
+                    pass
         except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
             log.warning(f"handoff gate failed task={task_id}: {_he}")
         if _gate_on and not _miss.get("should_alert") and not _miss.get("alerted"):
