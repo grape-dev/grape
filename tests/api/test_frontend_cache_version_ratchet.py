@@ -30,7 +30,7 @@ FROZEN = {
         'autopilot-view.js': '82',
         'browser-check.js': '1',
         'chat-view.js': '66',
-        'dashboard-view.js': '114',
+        'dashboard-view.js': '115',
         'repo-search.js': '1',
         'deeplink.js': '1',
         'event-view.js': '73',

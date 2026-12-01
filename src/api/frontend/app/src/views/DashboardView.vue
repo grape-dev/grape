@@ -799,10 +799,26 @@
                   class="scn-pin-toggle"
                   :class="{ on: s.is_pinned }"
                   :title="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                  :aria-label="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
                   :disabled="!(dashOwner && dashName)"
                   @click.stop="toggleScenePin(s)"
                 >
-                  {{ s.is_pinned ? t('scene_unpin') : t('scene_pin') }}
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    :fill="s.is_pinned ? 'currentColor' : 'none'"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 17v5" />
+                    <path
+                      d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+                    />
+                  </svg>
                 </button>
                 <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge">已开启 PR 订阅</span>
                 <span class="scn-branch-tag">🌿 {{ s.work_branch || 'main' }}</span>
@@ -4786,28 +4802,34 @@ onBeforeUnmount(function () {
   white-space: nowrap;
 }
 .scn-pin-toggle {
-  font-size: 10px;
-  font-weight: 500;
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--t3);
   cursor: pointer;
-  white-space: nowrap;
-  transition: color 0.15s, border-color 0.15s;
+  transition:
+    color 0.15s,
+    background 0.15s,
+    border-color 0.15s;
 }
 .scn-pin-toggle:hover {
   color: var(--t);
-  border-color: var(--t3);
+  background: rgba(127, 127, 127, 0.12);
+  border-color: var(--line, rgba(0, 0, 0, 0.12));
 }
 .scn-pin-toggle.on {
   color: #c77b00;
-  border-color: rgba(255, 159, 10, 0.35);
-  background: rgba(255, 159, 10, 0.08);
+  background: rgba(255, 159, 10, 0.1);
+  border-color: rgba(255, 159, 10, 0.3);
 }
 .scn-pin-toggle:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 .scn-row-mid {
