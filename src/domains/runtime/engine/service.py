@@ -7628,11 +7628,16 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             if status == "failed":
                 # Issue #5068：耗尽判死时把分类透传给 failure_info，保证
                 # retryable / suggested_action 与 result 摘要同口径。
+                # QA 复审（CHANGES-REQUESTED）：不再手写 error_code 元组——
+                # 与 direct_executor._resolve_failure_retry_info 一致，统一引用
+                # transient_retry.SUMMARY_ERROR_CODES 单一事实源（含 QUOTA_EXHAUSTED）。
                 _fail_error_class = ""
                 try:
+                    from src.domains.runtime.engine.transient_retry import (
+                        SUMMARY_ERROR_CODES as _SUMMARY_ERROR_CODES)
                     _retries = [e for e in _task_errors_json(task_id)
                                 if isinstance(e, dict) and e.get("error_code") in
-                                ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY", "CONFIG_ERROR")]
+                                _SUMMARY_ERROR_CODES]
                     if _retries:
                         _ex = next((e for e in _retries
                                     if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"),

@@ -336,3 +336,31 @@ def test_fail_task_exhausted_config_error_marks_manual(monkeypatch):
     assert fi["error_class"] == tr.CONFIG_ERROR
     assert fi["retryable"] is False
     assert fi["suggested_action"] == tr.ACTION_MANUAL
+
+# ── QA 复审需修项回归 ──────────────────────────────────────────
+
+def test_classify_failure_info_exit0_empty_message_is_retryable():
+    """QA 复审（CHANGES-REQUESTED）：exit 0 空文案在 failure_info 侧必须归
+    empty_output / retryable / redispatch（Spec L29），不得短路成
+    task_failure / manual_intervention。"""
+    out = tr.classify_for_failure_info(0, "")
+    assert out["error_class"] == tr.EMPTY_OUTPUT
+    assert out["retryable"] is True
+    assert out["suggested_action"] == tr.ACTION_REDISPATCH
+
+
+def test_classify_failure_info_nonzero_empty_message_stays_manual():
+    """非零退出 + 空文案保持原 manual_intervention 口径（无信息可分类）。"""
+    out = tr.classify_for_failure_info(1, "")
+    assert out["retryable"] is False
+    assert out["suggested_action"] == tr.ACTION_MANUAL
+
+
+def test_complete_task_reads_summary_error_codes_single_source():
+    """QA 复审（CHANGES-REQUESTED）：complete_task 的失败码筛选不得手写元组——
+    直接引用 transient_retry.SUMMARY_ERROR_CODES（含 QUOTA_EXHAUSTED）。"""
+    import inspect
+    src = inspect.getsource(svc.complete_task)
+    assert "SUMMARY_ERROR_CODES" in src, "complete_task must reference SUMMARY_ERROR_CODES"
+    assert '("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY", "CONFIG_ERROR")' not in src, \
+        "complete_task must not hardcode the error-code tuple"

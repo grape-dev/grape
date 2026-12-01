@@ -165,6 +165,15 @@ def classify_for_failure_info(exit_code, message: str) -> dict:
     """
     _txt = str(message or "").strip()
     if not _txt:
+        # Issue #5068 QA 复审：exit 0 空文案不是「无信息」，而是 empty_output
+        # （模型流静默中断）的典型形态——Spec L29 要求 empty_output 为
+        # retryable/redispatch，不得短路成 task_failure/manual_intervention。
+        try:
+            if int(exit_code) == 0:
+                _hints = failure_hints("empty_output")
+                return {"error_class": "empty_output", **_hints}
+        except (TypeError, ValueError):
+            pass
         return {"error_class": "", "retryable": False, "suggested_action": ACTION_MANUAL}
     try:
         cls = classify_stream_failure(exit_code, _txt, has_output=True)
