@@ -856,6 +856,13 @@ def custom_openapi(app, check_baseline: bool = True):
         _merge_router(_obs_mod.router, ("/api/obs",))
     except Exception:
         pass
+    #   · /api/runs     → Worker 进程（Issue #5182：run_id 只读反查，基线已含 runs 组；
+    #                     仅挂 legacy 时四进程合并契约缺组、恒降级）
+    try:
+        from src.domains.runtime.routes import runs as _runs_mod
+        _merge_router(_runs_mod.router, ("/api/runs",))
+    except Exception:
+        pass
 
     schema["paths"] = paths
     # Issue #2784：契约根透出 x-changelog（版本 -> 新增/删除/弃用端点清单），
