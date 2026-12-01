@@ -369,9 +369,12 @@ def parse_dsn(dsn: str) -> dict:
 class _CompatCursor:
     """把 sqlite 方言 SQL（? / INSERT OR IGNORE / PRAGMA）翻译成 MySQL 再执行。"""
 
-    def __init__(self, raw):
+    def __init__(self, raw, owner=None):
         self._raw = raw
         self._pycur = None
+        # owner = 所属的 _CompatConn：执行/提交出错时由它给连接打上「本轮出过错」标记，
+        # 归还时据此真关而不是塞回池（见 _pool_put 的 X1 说明）。外部直接构造的游标没有 owner。
+        self._owner = owner
 
     def execute(self, sql: str, params=None):
         """执行语句并返回**游标自身**（sqlite3 语义，与 MySQLCompatCursor 一致）。
@@ -397,18 +400,36 @@ class _CompatCursor:
         except Exception as e:  # 保持原语义：写侧失败上抛，读侧降级为不处理
             log.warning(f"db_registry: virtual sql failed, fallback raw: {sql[:80]!r} ({e})")
         sql2 = translate_sql(sql) or sql
-        if params is None:
-            self._raw.execute(sql2)
-        else:
-            self._raw.execute(sql2, params)
+        try:
+            if params is None:
+                self._raw.execute(sql2)
+            else:
+                self._raw.execute(sql2, params)
+        except Exception:
+            self._mark_owner_dirty()
+            raise
         return self
 
     def executemany(self, sql: str, seq):
         """同 execute：执行后返回游标自身（sqlite3 语义）。"""
         from src.kernel.mysql_compat import translate_sql
 
-        self._raw.executemany(translate_sql(sql) or sql, seq)
+        try:
+            self._raw.executemany(translate_sql(sql) or sql, seq)
+        except Exception:
+            self._mark_owner_dirty()
+            raise
         return self
+
+    def _mark_owner_dirty(self):
+        """把「本轮执行出错」告诉所属连接：它随后被 close() 时不会被塞回池。"""
+        owner = self._owner
+        if owner is None:
+            return
+        try:
+            owner._pool_dirty = True
+        except Exception as _e:  # noqa: BLE001 - 标记失败不影响错误上抛
+            log.debug(f"mark pooled conn dirty failed: {_e}")
 
     def fetchall(self):
         return self._raw.fetchall()
@@ -433,13 +454,21 @@ class _CompatConn:
         self._raw = raw
 
     def cursor(self, *a, **kw):
-        return _CompatCursor(self._raw.cursor(*a, **kw))
+        return _CompatCursor(self._raw.cursor(*a, **kw), owner=self)
 
     def commit(self):
-        return self._raw.commit()
+        try:
+            return self._raw.commit()
+        except Exception:
+            self._pool_dirty = True
+            raise
 
     def rollback(self):
-        return self._raw.rollback()
+        try:
+            return self._raw.rollback()
+        except Exception:
+            self._pool_dirty = True
+            raise
 
     def close(self):
         # 池化连接归还线程本地池，而不是真关（原因见 new_connection 注释）。
@@ -948,9 +977,22 @@ def _pool_take(key):
 
 
 def _pool_put(conn) -> bool:
-    """归还连接到线程本地池；返回 True 表示已回收（调用方不要再 close）。"""
+    """归还连接到线程本地池；返回 True 表示已回收（调用方不要再 close）。
+
+    出过错（`_pool_dirty`）或底层连接已不可用的，一律返回 False 让调用方真关：
+    死连接若被塞回池，下一次取连接时距归还远小于探活阈值 → 不探活、原样发出去、
+    再失败、再归还并刷新时间戳，阈值永远不被触发，该线程会长期自锁成持续故障
+    （MySQL 重启 / 跨网段 NAT 断链 / wait_timeout 杀连接之后就是这么发生的）。
+    改前每次调用都真建连，下一次请求即自愈；池化必须把这份自愈能力补回来。
+    """
     key = getattr(conn, "_pool_key", None)
     if key is None:
+        return False
+    if getattr(conn, "_pool_dirty", False):
+        log.debug(f"pooled conn {key} failed during use, closing instead of pooling")
+        return False
+    if not getattr(conn._raw, "open", True):
+        log.debug(f"pooled conn {key} already closed underneath, not pooling")
         return False
     pool = getattr(_local_pool, "conns", None)
     if pool is None:
