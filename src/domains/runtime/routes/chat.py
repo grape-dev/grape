@@ -117,6 +117,7 @@ class ChatMessage(BaseModel):
     conversation_id: str = ""
     image_data: str = ""  # JSON array of base64 strings, or single base64 string
     video_data: str = ""  # base64 encoded video data
+    file_data: str = ""  # Issue #5214: JSON array of {name, data(base64/dataURL)} file attachments
     # Issue #3169：Chat 插件多选（选中插件名数组）——必须显式声明，
     # 否则 pydantic v2 默认丢弃未声明字段，选择永不进入会话 Prompt。
     # Issue #5462：None=未携带（回退会话默认 plugins），[]=本条显式不携带。
@@ -748,6 +749,211 @@ def _understand_video(video_data: str) -> str:
         log.warning(f"Web Chat: video understanding failed: {e}")
         return f"用户上传了视频，但分析出错: {e}"
 
+# ── Issue #5214：chat 通用文件附件（至少 .xlsx）──────────────────────────────
+# 与 image/video 同款 base64 随消息模式，服务端落盘 + 解析注入 prompt。
+CHAT_FILE_MAX_BYTES = 5 * 1024 * 1024
+CHAT_FILE_MAX_COUNT = 5
+CHAT_FILE_ALLOWED_EXTS = (".xlsx", ".xlsm", ".csv", ".txt", ".md", ".json")
+_CHAT_FILE_MIME = {
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+    ".csv": "text/csv",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".json": "application/json",
+}
+
+
+def _safe_chat_file_name(name: str, ext: str) -> str:
+    """文件展示名净化：只保留 basename 的可读字符，扩展名由白名单单独校验。"""
+    import re as _re
+    base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    stem = base[:-len(ext)] if base.lower().endswith(ext) else base
+    stem = _re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff ]", "_", stem).strip()[:60]
+    return (stem or "file") + ext
+
+
+def _parse_chat_file_items(file_data: str) -> list:
+    """解析 file_data（JSON 数组/对象）→ [{name, ext, raw(bytes), error}]。
+
+    单条超限 / 不支持类型 / base64 解码失败都在条目上给出 error，由调用方
+    转成结构化提示，不静默丢弃整批。
+    """
+    import base64 as _b64
+    if not file_data:
+        return []
+    try:
+        items = json.loads(file_data)
+    except Exception:
+        return [{"name": "unknown", "ext": "", "raw": b"",
+                 "error": {"code": "invalid_file_data", "message": "file_data 不是合法 JSON"}}]
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list):
+        return [{"name": "unknown", "ext": "", "raw": b"",
+                 "error": {"code": "invalid_file_data", "message": "file_data 必为数组"}}]
+    out = []
+    for item in items[:CHAT_FILE_MAX_COUNT]:
+        if isinstance(item, str):
+            item = {"name": "file", "data": item}
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "file")
+        _base = name.replace("\\", "/").rsplit("/", 1)[-1]
+        ext = ("." + _base.rsplit(".", 1)[-1].lower()) if "." in _base else ""
+        rec = {"name": _safe_chat_file_name(name, ext) if ext else name,
+               "ext": ext, "raw": b"", "error": None}
+        if ext not in CHAT_FILE_ALLOWED_EXTS:
+            rec["error"] = {"code": "unsupported_file_type",
+                            "message": f"不支持的文件类型 {ext or '(无扩展名)'}，仅支持 {'/'.join(CHAT_FILE_ALLOWED_EXTS)}"}
+            out.append(rec)
+            continue
+        raw_b64 = str(item.get("data") or item.get("content") or "")
+        if raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[-1]
+        try:
+            raw = _b64.b64decode(raw_b64, validate=True) if raw_b64 else b""
+        except Exception:
+            rec["error"] = {"code": "invalid_file_base64", "message": "文件 base64 解码失败"}
+            out.append(rec)
+            continue
+        if not raw:
+            rec["error"] = {"code": "empty_file", "message": "文件内容为空"}
+            out.append(rec)
+            continue
+        if len(raw) > CHAT_FILE_MAX_BYTES:
+            rec["error"] = {"code": "file_too_large",
+                            "message": f"文件超过 {CHAT_FILE_MAX_BYTES // (1024 * 1024)}MB 上限"}
+            out.append(rec)
+            continue
+        rec["raw"] = raw
+        out.append(rec)
+    return out
+
+
+def _save_chat_files(file_data: str, conv_id: str) -> list:
+    """保存合法文件到 data/chat_files/<conv_id>/，返回 [{name, ext, url, filename}]。"""
+    import os as _os, re as _re, time as _time
+    if not file_data or not _re.match(r'^[a-zA-Z0-9_\-]+$', conv_id or ""):
+        return []
+    _grape_root = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))))
+    file_dir = _os.path.join(_grape_root, "data", "chat_files", conv_id)
+    _os.makedirs(file_dir, exist_ok=True)
+    saved = []
+    for i, rec in enumerate(_parse_chat_file_items(file_data)):
+        if rec.get("error") or not rec.get("raw"):
+            continue
+        ts = int(_time.time() * 1000)
+        stem = _re.sub(r'[^A-Za-z0-9_\-]', '_', rec["name"][:-len(rec["ext"])] if rec["ext"] else rec["name"])[:40] or "file"
+        fname = f"{ts}_{i}_{stem}{rec['ext']}"
+        fpath = _os.path.join(file_dir, fname)
+        try:
+            with open(fpath, "wb") as f:
+                f.write(rec["raw"])
+        except OSError as e:
+            log.warning(f"Chat: save file failed: {e}")
+            continue
+        saved.append({"name": rec["name"], "ext": rec["ext"], "filename": fname,
+                      "url": f"/api/chat/file/{conv_id}/{fname}"})
+        log.info(f"Chat: saved file {fpath} ({len(rec['raw'])} bytes)")
+    return saved
+
+
+def _build_file_markers(files: list) -> str:
+    """Build [chat_file:url:name] markers for message content."""
+    if not files:
+        return ""
+    return "\n" + "\n".join(f"[chat_file:{f['url']}:{f['name']}]" for f in files)
+
+
+def _parse_xlsx_bytes(raw: bytes) -> str:
+    """xlsx/xlsm → 纯文本摘要（sheet 名 + 单元格值），只读值、限行限列。"""
+    import io as _io
+    import openpyxl
+    wb = openpyxl.load_workbook(_io.BytesIO(raw), read_only=True, data_only=True)
+    parts = []
+    total = 0
+    try:
+        for ws in wb.worksheets:
+            lines = [f"### Sheet: {ws.title}"]
+            for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
+                if r_idx >= 200:
+                    lines.append("...(仅展示前 200 行)")
+                    break
+                cells = ["" if v is None else str(v) for v in (row or [])[:30]]
+                if any(c.strip() for c in cells):
+                    lines.append("\t".join(cells))
+            text = "\n".join(lines)
+            total += len(text)
+            parts.append(text)
+            if total >= 8000:
+                parts.append("...(文件内容过长，已截断)")
+                break
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+    return "\n\n".join(parts)
+
+
+def _parse_file_bytes(name: str, ext: str, raw: bytes) -> str:
+    if ext in (".xlsx", ".xlsm"):
+        return _parse_xlsx_bytes(raw)
+    if ext == ".csv":
+        return raw.decode("utf-8", errors="replace")[:8000]
+    return raw.decode("utf-8", errors="replace")[:8000]
+
+
+def _understand_files(file_data: str) -> str:
+    """解析文件附件并生成 prompt 注入文本；失败返回结构化错误而非静默吞异常。"""
+    items = _parse_chat_file_items(file_data)
+    if not items:
+        return ""
+    parts = []
+    ok = 0
+    for rec in items:
+        name = rec["name"]
+        if rec.get("error"):
+            parts.append(f"### 文件 {name}\n解析失败: {json.dumps(rec['error'], ensure_ascii=False)}")
+            continue
+        try:
+            text = _parse_file_bytes(name, rec["ext"], rec["raw"])
+            if text.strip():
+                ok += 1
+                parts.append(f"### 文件 {name}\n{text}")
+            else:
+                parts.append(f"### 文件 {name}\n解析失败: {json.dumps({'code': 'empty_content', 'message': '未提取到有效内容'}, ensure_ascii=False)}")
+        except Exception as e:
+            log.warning(f"Chat: file parse failed for {name}: {e}")
+            parts.append(f"### 文件 {name}\n解析失败: {json.dumps({'code': 'file_parse_failed', 'message': str(e)}, ensure_ascii=False)}")
+    if not parts:
+        return ""
+    header = f"## 用户上传了 {len(items)} 个文件" if len(items) > 1 else "## 用户上传了一个文件"
+    result = header + "\n\n" + "\n\n".join(parts)
+    if ok:
+        result += "\n\n## 请基于以上文件内容回答用户问题"
+    log.info(f"Web Chat: {len(items)} file(s) processed, {ok} parsed, {len(result)} chars total")
+    return result
+
+
+@router.get("/file/{conv_id}/{filename}")
+def serve_chat_file(conv_id: str, filename: str):
+    """Serve a stored chat file attachment (no auth — unguessable timestamp names)."""
+    import os as _os, re as _re
+    from fastapi.responses import FileResponse
+    if not _re.match(r'^[a-zA-Z0-9_\-]+$', conv_id or "") or \
+            not _re.match(r'^[a-zA-Z0-9_\-]+\.(xlsx|xlsm|csv|txt|md|json)$', filename or ""):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    _grape_root = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))))
+    fpath = _os.path.join(_grape_root, "data", "chat_files", conv_id, filename)
+    if not _os.path.isfile(fpath):
+        raise HTTPException(status_code=404, detail="File not found")
+    ext = "." + filename.rsplit(".", 1)[-1].lower()
+    return FileResponse(fpath, media_type=_CHAT_FILE_MIME.get(ext, "application/octet-stream"),
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
 # direct 模式 chat 会话凭据注入（chat-direct-session-token-injection-design.md / feishu-task 版）：
 # 公共 helper 与飞书 IM 共用，防两组逻辑漂移（src/api/chat_session_env.py）。
 from src.api.chat_session_env import chat_session_env_extra, chat_repo_env
@@ -764,7 +970,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
         conv_id = create_conversation(user["id"], body.repo_key)
         conv = get_conversation(conv_id)
 
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)))
+    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)))
 
     # Issue #51: Chat Agent 指令检测（任务完成/取消任务/恢复任务）
     _msg_stripped = body.message.strip()
@@ -846,6 +1052,10 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     if body.image_data:
         prompt += "\n\n" + _understand_image(body.image_data)
 
+    # 文件附件解析注入（Issue #5214）
+    if body.file_data:
+        prompt += "\n\n" + _understand_files(body.file_data)
+
     # 视频理解注入
     if body.video_data:
         prompt += "\n\n" + _understand_video(body.video_data)
@@ -862,7 +1072,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     kind = runtime_execution_kind(_rid)
     if kind != EXEC_MODE_DIRECT:
         # M2 D5：入队 + 前端轮询任务状态（打字机效果降级）
-        return _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, _plugins)
+        return _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, _plugins, body.file_data)
 
     from src.domains.runtime.engine.executor import stream_chat_agent
     loop = asyncio.get_event_loop()
@@ -987,7 +1197,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
     # 任务会话收到真实用户消息 → active→processing（task-status-processing-trigger-fix.md §3.1）
     mark_task_processing_by_conversation(conv_id)
 
@@ -1022,6 +1232,10 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     # 图片理解注入
     if body.image_data:
         prompt += "\n\n" + _understand_image(body.image_data)
+
+    # 文件附件解析注入（Issue #5214）
+    if body.file_data:
+        prompt += "\n\n" + _understand_files(body.file_data)
 
     # 视频理解注入
     if body.video_data:
@@ -1356,7 +1570,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                  "X-Accel-Buffering": "no"},
     )
 
-def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcode_token, image_data="", video_data="", plugins=None):
+def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcode_token, image_data="", video_data="", plugins=None, file_data=""):
     """M2 D5：chat 入队 + 轮询任务状态（打字机效果降级，见 implementation-plan §三）。
 
     返回 {task_id, reply(占位), conversation_id}；前端轮询 GET /api/runtime/tasks/{id}/status。
@@ -1447,6 +1661,9 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
     # 视频理解注入
     if video_data:
         prompt += "\n\n" + _understand_video(video_data)
+    # 文件附件解析注入（Issue #5214）
+    if file_data:
+        prompt += "\n\n" + _understand_files(file_data)
     tid = enqueue_task(
         agent_session_id=session.get("id") or "",
         runtime_id=runtime_id,
@@ -2272,7 +2489,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    message_id = add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    message_id = add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
     mark_task_processing_by_conversation(conv_id)
 
     cfg = _get_chat_config(user["id"])
@@ -2305,6 +2522,10 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
     # 图片理解注入
     if body.image_data:
         prompt += "\n\n" + _understand_image(body.image_data)
+
+    # 文件附件解析注入（Issue #5214）
+    if body.file_data:
+        prompt += "\n\n" + _understand_files(body.file_data)
 
     # 视频理解不在 submit 同步执行（耗时 30-60s 会导致前端 timeout），
     # 改为在 agent_fn 内部执行，通过 SSE 推送"正在分析视频"步骤
@@ -2724,7 +2945,7 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
     mark_task_processing_by_conversation(conv_id)
 
     cfg = _get_chat_config(user["id"])
@@ -2754,6 +2975,10 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     # 图片理解注入
     if body.image_data:
         prompt += "\n\n" + _understand_image(body.image_data)
+
+    # 文件附件解析注入（Issue #5214）
+    if body.file_data:
+        prompt += "\n\n" + _understand_files(body.file_data)
 
     # 视频理解注入
     if body.video_data:

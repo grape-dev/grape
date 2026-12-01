@@ -79,7 +79,7 @@
         </div>
 
         <!-- 图片/视频预览区 -->
-        <div v-show="pendingImages.length || pendingVideo" id="chatImgPreview" class="cv__preview">
+        <div v-show="pendingImages.length || pendingVideo || pendingFiles.length" id="chatImgPreview" class="cv__preview">
           <div v-for="(img, i) in pendingImages" :key="'img' + i" class="cv__pv-item">
             <img :src="img.data" @click="G.window.open(img.data, '_blank')" />
             <button class="cv__pv-x" :title="t('remove_image')" @click="removeImage(i)">✕</button>
@@ -111,6 +111,25 @@
               </svg>
             </div>
             <button class="cv__pv-x" @click="removeVideo">✕</button>
+          </div>
+          <div v-for="(f, i) in pendingFiles" :key="'file' + i" class="cv__pv-item" data-file-preview="1">
+            <div class="cv__pv-video" :title="f.name" @click="G.window.open(f.data, '_blank')">
+              <svg
+                width="24"
+                height="24"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="var(--t2)"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+              </svg>
+            </div>
+            <div class="cv__pv-fname">{{ f.name }}</div>
+            <button class="cv__pv-x" :title="t('remove_file')" @click="removeFile(i)">✕</button>
           </div>
         </div>
 
@@ -154,6 +173,27 @@
               <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
             </svg>
             <input type="file" accept="video/*" class="cv__hide" @change="onVideoSelect($event)" />
+          </label>
+          <label class="chat-img-btn cv__tool-btn" :title="t('file_tooltip')">
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+            <input
+              type="file"
+              accept=".xlsx,.xlsm,.csv,.txt,.md,.json"
+              multiple
+              class="cv__hide"
+              @change="onFileSelect($event)"
+            />
           </label>
           <textarea
             id="chatInput"
@@ -544,7 +584,13 @@ const DEFAULTS = {
   send: '发送',
   upload_image: '上传图片',
   video_tooltip: '上传视频（≤50MB）',
+  file_tooltip: '上传文件（.xlsx/.csv/.txt/.md/.json，单个≤5MB）',
   remove_image: '移除图片',
+  remove_file: '移除文件',
+  file_max_reached: '最多 {max} 个文件',
+  file_max_exceeded: '最多 {max} 个文件，超出部分已忽略',
+  file_too_large: '文件过大（单个≤5MB）',
+  file_type_unsupported: '不支持的文件类型',
   engine_config_tip: '切换引擎',
   skill_config_tip: '选择技能',
   engine_label: '引擎',
@@ -826,11 +872,17 @@ function clearStoredTask(convId) {
 // ── 图片/视频附件（Issue #407：IndexedDB 持久化 + 编辑守卫）──
 const MAX_IMAGES = 9
 const MAX_VIDEO_SIZE = 50 * 1024 * 1024
+// Issue #5214：chat 文件附件（至少 .xlsx），与后端 CHAT_FILE_* 白名单/上限对齐
+const MAX_FILES = 5
+const MAX_FILE_SIZE = 5 * 1024 * 1024
+const FILE_ACCEPT_EXTS = ['xlsx', 'xlsm', 'csv', 'txt', 'md', 'json']
 const pendingImages = ref([])
 const pendingVideo = ref(null)
+const pendingFiles = ref([])
 function updateEditingGuard() {
   try {
-    G.window._chatEditing = pendingImages.value.length > 0 || !!pendingVideo.value
+    G.window._chatEditing =
+      pendingImages.value.length > 0 || !!pendingVideo.value || pendingFiles.value.length > 0
   } catch (e) {
     /* storage 不可用降级 */
   }
@@ -980,6 +1032,50 @@ function clearVideo() {
   pendingVideo.value = null
   updateEditingGuard()
 }
+function _fileExt(name) {
+  const n = String(name || '')
+  const i = n.lastIndexOf('.')
+  return i >= 0 ? n.slice(i + 1).toLowerCase() : ''
+}
+function onFileSelect(ev) {
+  const files = ev.target.files
+  if (!files || !files.length) return
+  const remaining = MAX_FILES - pendingFiles.value.length
+  if (remaining <= 0) {
+    G.app.showToast(t('file_max_reached', { max: MAX_FILES }))
+    ev.target.value = ''
+    return
+  }
+  if (files.length > remaining) G.app.showToast(t('file_max_exceeded', { max: MAX_FILES }))
+  const toLoad = Math.min(files.length, remaining)
+  for (let i = 0; i < toLoad; i++) {
+    ;(function (file) {
+      if (FILE_ACCEPT_EXTS.indexOf(_fileExt(file.name)) === -1) {
+        G.app.showToast(t('file_type_unsupported') + ': ' + (file.name || ''))
+        return
+      }
+      if (file.size > MAX_FILE_SIZE) {
+        G.app.showToast(t('file_too_large') + ': ' + (file.name || ''))
+        return
+      }
+      const reader = new FileReader()
+      reader.onload = function (e) {
+        pendingFiles.value.push({ data: e.target.result, name: file.name || '文件' })
+        updateEditingGuard()
+      }
+      reader.readAsDataURL(file)
+    })(files[i])
+  }
+  ev.target.value = ''
+}
+function removeFile(idx) {
+  pendingFiles.value.splice(idx, 1)
+  updateEditingGuard()
+}
+function clearFiles() {
+  pendingFiles.value = []
+  updateEditingGuard()
+}
 
 // ── 会话列表 ──
 function loadConversations(autoSelect) {
@@ -1035,6 +1131,7 @@ function newConversation() {
         saveChatImages(currentConvId.value, pendingImages.value)
         pendingImages.value = []
         clearVideo()
+        clearFiles()
       }
       currentConvId.value = d.conversation_id
       saveLastConv(d.conversation_id)
@@ -1200,6 +1297,7 @@ function switchConversation(convId) {
     if (currentConvId.value) saveChatImages(currentConvId.value, pendingImages.value)
     pendingImages.value = []
     clearVideo()
+    clearFiles()
   }
   currentConvId.value = convId
   saveLastConv(convId)
@@ -1300,7 +1398,8 @@ function autoResize(ev) {
 const streaming = ref(null) // {elId, stepText}
 function sendChatStream() {
   const text = (draft.value || '').trim()
-  if (!text && pendingImages.value.length === 0 && !pendingVideo.value) return
+  if (!text && pendingImages.value.length === 0 && !pendingVideo.value && pendingFiles.value.length === 0)
+    return
   if (!currentConvId.value) {
     G.API.post('/chat/conversations', currentRepo() ? { repo_key: repoKeyOf() } : {})
       .then(function (d) {
@@ -1320,12 +1419,14 @@ function doSend() {
   const msg = (draft.value || '').trim()
   const imgs = pendingImages.value.slice()
   const vid = pendingVideo.value ? pendingVideo.value.data : ''
-  if (!msg && imgs.length === 0) return
+  const files = pendingFiles.value.slice()
+  if (!msg && imgs.length === 0 && !vid && files.length === 0) return
   const convId = currentConvId.value
   draft.value = ''
   clearDraft(convId)
   pendingImages.value = []
   clearVideo()
+  clearFiles()
   // 用户消息立即上屏
   const userMsg = { role: 'user', content: msg }
   messages.value.push(userMsg)
@@ -1333,10 +1434,10 @@ function doSend() {
   const tid = 't' + Date.now()
   streaming.value = { elId: tid, stepText: '' }
   nextTick(scrollBody)
-  const hasMedia = imgs.length > 0 || !!vid
+  const hasMedia = imgs.length > 0 || !!vid || files.length > 0
   // Issue #3169：多选插件随会话上下文提交（plugins=选中插件名数组；后端 C2 能力清单注入生效）
   const submitBody = {
-    message: msg || '请帮我分析这些图片',
+    message: msg || (files.length ? '请帮我分析这些文件' : '请帮我分析这些图片'),
     repo_key: repoKeyOf(),
     conversation_id: convId,
     image_data:
@@ -1348,6 +1449,15 @@ function doSend() {
           )
         : '',
     video_data: vid || '',
+    // Issue #5214：文件附件（[{name, data}]，与后端 file_data 契约一致）
+    file_data:
+      files.length > 0
+        ? JSON.stringify(
+            files.map(function (f) {
+              return { name: f.name, data: f.data }
+            })
+          )
+        : '',
   }
   // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」。
   // CS2-05（PR #2871 双轨第 24 轮）：不得加 length 守卫——用户取消全部插件后省略键会被
