@@ -1139,18 +1139,23 @@ def update_skill_content_hash(skill_id: int, content_hash: str, file_path: str =
 
 def resolve_skill_id(skill_name: str, owner_id: str = "",
                      repo_key: str = "", user_id: str | int = "",
-                     allow_user: bool = True) -> int:
+                     allow_user: bool = False) -> int:
     """按 skill_name 匹配 skill 表拿主键 id。
 
-    查询顺序（Issue #367 个人优先）：user scope（按 user_id，owner_id 强匹配）
-    → repo scope（按 repo_key）→ official。
-    user_id 缺失时按 repo → official 降级（等同旧无用户上下文行为）。
+    查询顺序：**默认只看 repo → official**；user 档（按 user_id，owner_id 强匹配）
+    必须先传 ``allow_user=True`` 才会被查询。
+    user_id 缺失时同样按 repo → official 降级（等同旧无用户上下文行为）。
     owner_id 参数兼容旧调用（非空时等价于 repo_key=owner_id）。
 
-    Issue #4040：``allow_user=False`` 时跳过 user 档，只走 repo → official。
-    场景（仓库级共享配置）的按名解析通道一律传 False——同名个人档不得被
-    静默绑定到 repo 级场景。默认 True 严格保持 #367 的 user→repo→official
-    顺序，chat/agent 会话行为零变化。
+    Issue #367 的「个人优先」仍保留给**个人上下文**，但改成显式开启：
+    chat/agent 会话（``kernel/session_manager.py``）、用户自助按名查自己技能
+    （``mgmt/routes/skills.py``）传 ``allow_user=True``。
+
+    为什么默认改成 False（Issue #4040 之后收紧）：三档同名时「个人档盖掉仓库档」
+    是危险失败（仓库级场景静默绑到某人的个人副本，改仓库版不生效）；反过来
+    「默认不含个人档」的最坏后果是个人技能查不到（安全失败，且调用方一般持有
+    显式 skill_id）。场景/自动化/门禁/迁移等共享配置通道因此无需再逐点传参，
+    新写的调用点也不会因为「忘了传」而复活同一个 bug。
     """
     if not skill_name:
         return 0

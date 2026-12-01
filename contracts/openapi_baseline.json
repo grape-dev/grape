@@ -1,5 +1,5 @@
 {
-  "contract_version": "2.3.0",
+  "contract_version": "2.3.1a1",
   "endpoint_count": 414,
   "min_endpoint_count": 372,
   "groups": [
@@ -38,6 +38,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "Issue #5182: sync baseline with base-branch endpoint /api/tasks/preflight (tasks_preflight, already present on arch-weekly-11-yaw, not introduced by this PR); runs group restored on worker process",
+  "change_reason": "Issue #5012: paginate GET /api/feedback/mine as 1-based (page minimum/default 0->1; page=0 now 422); contract bumps to 2.3.1a1. Issue #5182: runs group restored on the worker process (/api/runs/{run_id}); merged four-process contract re-verified at 414 paths, 34 groups.",
   "source_commit": "4e1617310"
 }

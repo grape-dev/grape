@@ -5,8 +5,9 @@
 因为两处都只构建 `scope='official'` 的映射。
 
 本套件钉住共用解析层（src/api/skill_display.py）的契约：
-- 解析优先级：skill_id → (scope, skill_name) → user(owner=user_id) →
-  repo(owner=repo_key) → official 兜底 → skill_name 本身
+- 解析优先级：skill_id → (scope, skill_name) →（allow_user=True 时）user(owner=user_id)
+  → repo(owner=repo_key) → official 兜底 → skill_name 本身；
+  默认 allow_user=False 与派发侧 resolve_skill_id 同口径（个人档不参与回退）
 - 失活技能（is_active=0）视为未命中，沿回退链继续
 - 无同名冲突时与旧 official-only 行为逐字一致（零回归）
 - scenes.py / dashboard.py 两处调用点统一替换（行为 + 源码契约）
@@ -68,9 +69,13 @@ def three_scope_same_name(clean_skills):
 
 
 class TestResolveSkillDisplayName:
-    def test_user_scope_wins_with_user_context(self, three_scope_same_name):
+    def test_user_scope_requires_explicit_allow_user(self, three_scope_same_name):
         from src.api.skill_display import resolve_skill_display_name
-        assert resolve_skill_display_name(SN, repo_key=REPO_KEY, user_id=UID) == "个人-显示名"
+        # 默认（与派发同口径）：个人档不参与，落到 repo 档
+        assert resolve_skill_display_name(SN, repo_key=REPO_KEY, user_id=UID) == "仓库-显示名"
+        # 个人上下文显式开启：回到 #367 个人优先
+        assert resolve_skill_display_name(
+            SN, repo_key=REPO_KEY, user_id=UID, allow_user=True) == "个人-显示名"
 
     def test_repo_scope_wins_without_user_context(self, three_scope_same_name):
         from src.api.skill_display import resolve_skill_display_name
@@ -103,7 +108,9 @@ class TestResolveSkillDisplayName:
     def test_skill_id_missing_falls_back(self, three_scope_same_name):
         """回退路径②：skill_id 缺失（0/None）→ 按 (scope, skill_name) + 上下文回退。"""
         from src.api.skill_display import resolve_skill_display_name
-        assert resolve_skill_display_name(SN, skill_id=0, repo_key=REPO_KEY, user_id=UID) == "个人-显示名"
+        assert resolve_skill_display_name(SN, skill_id=0, repo_key=REPO_KEY, user_id=UID) == "仓库-显示名"
+        assert resolve_skill_display_name(SN, skill_id=0, repo_key=REPO_KEY, user_id=UID,
+                                          allow_user=True) == "个人-显示名"
         assert resolve_skill_display_name(SN, skill_id=None, repo_key=REPO_KEY, user_id="") == "仓库-显示名"
 
     def test_explicit_scope_overrides_context(self, three_scope_same_name):
@@ -126,10 +133,11 @@ class TestResolveSkillDisplayName:
 
 
 class TestBuildSkillDisplayMap:
-    def test_map_picks_user_scope_for_context(self, three_scope_same_name):
+    def test_map_default_excludes_user_scope(self, three_scope_same_name):
         from src.api.skill_display import build_skill_display_map
-        m = build_skill_display_map(repo_key=REPO_KEY, user_id=UID)
-        assert m[SN] == "个人-显示名"
+        assert build_skill_display_map(repo_key=REPO_KEY, user_id=UID)[SN] == "仓库-显示名"
+        assert build_skill_display_map(repo_key=REPO_KEY, user_id=UID,
+                                       allow_user=True)[SN] == "个人-显示名"
 
     def test_map_picks_repo_scope_without_user(self, three_scope_same_name):
         from src.api.skill_display import build_skill_display_map
@@ -169,9 +177,9 @@ class TestBuildSkillDisplayMap:
         # skill_id 精确命中（即使映射里也是 user 档，验证走的是 resolve 路径）
         assert resolve_node_skill_display(
             SN, uid_row_id, m, repo_key=REPO_KEY, user_id=UID) == "个人-显示名"
-        # 无 skill_id → 映射
+        # 无 skill_id → 映射（默认口径不含个人档）
         assert resolve_node_skill_display(
-            SN, 0, m, repo_key=REPO_KEY, user_id=UID) == "个人-显示名"
+            SN, 0, m, repo_key=REPO_KEY, user_id=UID) == "仓库-显示名"
         # 空名 → 空串
         assert resolve_node_skill_display("", 0, m) == ""
 
@@ -201,18 +209,22 @@ class TestScenesRouteUsesSharedResolver:
             c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (REPO_KEY,))
             db.commit()
 
-    def test_node_display_matches_user_scope(self, three_scope_same_name):
+    def test_node_display_matches_dispatch_scope(self, three_scope_same_name):
+        """路由按 allow_user=False 展示：节点无 skill_id 时显示 repo 档（与派发一致）。"""
         from src.domains.mgmt.routes.scenes import list_scenes_with_pipeline
+        # 会话 token 必须带绑定仓库（read-scope N2/N3 守卫），否则 403 REPO_OUT_OF_SESSION_SCOPE
         resp = list_scenes_with_pipeline(
-            user={"auth_type": "session_token", "id": UID}, repo="i980/repo")
+            user={"auth_type": "session_token", "id": UID, "repo_key": REPO_KEY},
+            repo="i980/repo")
         nodes = {n["id"]: n for n in resp["scenes"][0]["pipeline"]["nodes"]}
-        assert nodes["coding"]["skill_display_name"] == "个人-显示名"
+        assert nodes["coding"]["skill_display_name"] == "仓库-显示名"
         assert nodes["qa"]["skill_display_name"] == "唯一技能显示名"
 
     def test_node_display_matches_repo_scope_without_user_id(self, three_scope_same_name):
         from src.domains.mgmt.routes.scenes import list_scenes_with_pipeline
         resp = list_scenes_with_pipeline(
-            user={"auth_type": "session_token", "id": ""}, repo="i980/repo")
+            user={"auth_type": "session_token", "id": "", "repo_key": REPO_KEY},
+            repo="i980/repo")
         nodes = {n["id"]: n for n in resp["scenes"][0]["pipeline"]["nodes"]}
         assert nodes["coding"]["skill_display_name"] == "仓库-显示名"
 
@@ -245,10 +257,10 @@ class TestDashboardRouteUsesSharedResolver:
         resp = get_dashboard(self.OWNER, self.REPO, user=user)
         return {a["agent_type"]: a for a in resp["agents"]}
 
-    def test_agent_display_matches_user_scope(self, three_scope_same_name):
+    def test_agent_display_matches_dispatch_scope(self, three_scope_same_name):
         agents = self._agents_map({"auth_type": "session_token", "id": UID})
         assert agents["coding"]["skill"] == SN
-        assert agents["coding"]["skill_display_name"] == "个人-显示名"
+        assert agents["coding"]["skill_display_name"] == "仓库-显示名"
 
     def test_agent_display_matches_repo_scope_without_user_id(self, three_scope_same_name):
         agents = self._agents_map({"auth_type": "session_token", "id": ""})

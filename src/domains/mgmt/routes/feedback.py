@@ -491,7 +491,11 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
 
 @router.get('/feedback/list', operation_id="feedback_list", summary="List feedback (admin)",
             description="Admin feedback list with status/category/search/source/"
-                        "channel/os/plugin_version filters (admin-only).",
+                        "channel/os/plugin_version filters (admin-only). "
+                        "Pagination is 0-based: page starts at 0, valid range "
+                        "0..max(1,ceil(total/size))-1 (the last page is always addressable, "
+                        "even when total=0). "
+                        "This admin-only endpoint is not part of the public API contract.",
             tags=["feedback"])
 def list_feedback(
     status: str = Query('', description='筛选状态'),
@@ -503,7 +507,7 @@ def list_feedback(
     os_filter: str = Query('', alias='os',
                            description='筛选系统 windows/macos/linux/unknown（兼容 win32/darwin）'),
     plugin_version: str = Query('', description='筛选插件版本（精确匹配，unknown=空串桶）'),
-    page: int = Query(0, ge=0),
+    page: int = Query(0, ge=0, description='页码（0-based，合法范围 0..max(1,ceil(total/size))-1）'),
     size: int = Query(FEEDBACK_PAGE_SIZE_DEFAULT, ge=1, le=100),
     user: dict = Depends(require_admin),
 ):
@@ -667,14 +671,16 @@ def feedback_stats(user: dict = Depends(require_admin)):
 
 
 @router.get('/feedback/mine', operation_id="feedback_mine", summary="My feedback list",
-            description="Paged feedback submitted by the current user (user-only, tk_ -> 403).",
+            description="Paged feedback submitted by the current user (user-only, tk_ -> 403). "
+                        "Pagination is 1-based: page starts at 1; valid range 1..total_pages. "
+                        "Page 0 is rejected (422) and page > total_pages returns an empty list.",
             tags=["feedback"])
 def my_feedback(
     user: dict = Depends(require_no_session_token),
-    page: int = Query(0, ge=0),
+    page: int = Query(1, ge=1, description='页码，从 1 开始（1-based），合法范围 1..total_pages'),
     size: int = Query(10, ge=1, le=100),
 ):
-    """查看当前用户提交的反馈列表（分页）。"""
+    """查看当前用户提交的反馈列表（分页，1-based：page 合法范围 1..total_pages）。"""
     uid = user.get('id') or 0
     has_ctx = _client_ctx_columns_ready()
     try:
@@ -688,7 +694,7 @@ def my_feedback(
                 "source, skill_name, issue_url, issue_number"
                 + (", client_channel, plugin_version, client_os" if has_ctx else "")
                 + " FROM user_feedback WHERE user_id=? AND is_deleted=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                (uid, size, page * size))
+                (uid, size, (page - 1) * size))
             rows = c.fetchall()
         items = []
         for r in rows:
@@ -709,7 +715,7 @@ def my_feedback(
                 "total_pages": max(1, (total + size - 1) // size)}
     except Exception as e:
         log.warning(f"feedback mine failed: {e}")
-        return {"items": [], "total": 0, "error": str(e)}
+        return {"items": [], "total": 0, "page": page, "total_pages": 1, "error": str(e)}
 
 
 def _group_plugin_version(c) -> dict:

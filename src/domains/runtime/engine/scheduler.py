@@ -2986,7 +2986,350 @@ def _sweep_pending_self_report_timeouts() -> int:
         return 0
 
 
-def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
+REQUEUE_WORKSPACE_NOT_READY_CODE = "REQUEUE_WORKSPACE_NOT_READY"
+
+
+_SKILL_FALLBACK_MARKER = ".grape_skill_fallback.json"
+
+
+def _read_skill_fallback(skill_root: str, skill_name: str) -> str:
+    """读取「已声明 fallback」标记（Issue #5161 QA R2 低项）。
+
+    物化声明 fallback 后把映射原子写入 `.skills/.grape_skill_fallback.json`，
+    下次预检即使任务行不带 fallback 信息，也不会把已达成的 fallback 工位判成
+    未就绪而每轮重复物化。
+    """
+    if not skill_root or not skill_name:
+        return ""
+    try:
+        import json as _json
+        with open(os.path.join(skill_root, _SKILL_FALLBACK_MARKER),
+                  "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        if isinstance(data, dict):
+            return str(data.get(skill_name) or "").strip()
+    except Exception:
+        return ""
+    return ""
+
+
+def _write_skill_fallback(skill_root: str, skill_name: str, fallback_name: str) -> None:
+    """原子登记本次物化声明的 fallback 技能名（bound → fallback）。"""
+    if not (skill_root and skill_name and fallback_name):
+        return
+    try:
+        import json as _json
+        os.makedirs(skill_root, exist_ok=True)
+        path = os.path.join(skill_root, _SKILL_FALLBACK_MARKER)
+        data = {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data[skill_name] = fallback_name
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            _json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001 - 标记写入失败只影响跳过优化，不阻断预检
+        log.warning(f"no_progress: requeue preflight fallback marker write failed: {e}")
+
+
+def _skill_materialized_ready(skill_root: str, skill_name: str,
+                              fallback_name: str = "") -> bool:
+    """技能是否已物化就绪（就绪即跳过，防重复物化/双重覆盖）。
+
+    Issue #5161（QA 复审 S1）：只接受**绑定技能名**或**本次物化声明的替身技能名**
+    （`materialize_skill_with_fallback` 返回的 `skill_name`，如按 agent_type 回退的
+    官方检查器）。绝不能以「`.skills/` 下任意子目录含 SKILL.md」兜底——否则绑定技能
+    实际缺失、目录里只剩异名/stale 技能时会被误判就绪而跳过物化，重排实例继续降级。
+    Issue #5161（QA R2）：任务行不携带 fallback 时，从工位标记读取上次声明的 fallback，
+    避免对 fallback 工位每轮重物化。
+    """
+    if not (skill_name or "").strip():
+        return True
+    if not os.path.isdir(skill_root):
+        return False
+    if os.path.isfile(os.path.join(skill_root, skill_name, "SKILL.md")):
+        return True
+    _fb = (fallback_name or "").strip() or _read_skill_fallback(skill_root, skill_name)
+    if _fb and os.path.isfile(os.path.join(skill_root, _fb, "SKILL.md")):
+        return True
+    return False
+
+
+def _assert_requeue_workspace_ready(ws: str, *, is_git: bool, skill_root: str,
+                                    skill_name: str, base: str = "",
+                                    skill_fallback: str = "") -> list:
+    """重排拉起前的「工作区/技能就绪」目录存在性断言（Issue #5161）。
+
+    返回缺失项列表（空 = 就绪）。AGENTS.md 只在该仓库 HEAD 存在 AGENTS.md 时才要求
+    工作区里也必须存在——避免对没有该文件的仓库误报。生产共享基线是 bare 仓，
+    ``base/AGENTS.md`` 文件不存在，必须判对象库 ``HEAD:AGENTS.md``（QA R2）。
+    """
+    missing = []
+    if not os.path.isdir(ws or ""):
+        missing.append("cwd")
+    if is_git:
+        if not os.path.exists(os.path.join(ws or "", ".git")):
+            missing.append("worktree_gitdir")
+        if base and not os.path.isfile(os.path.join(ws or "", "AGENTS.md")):
+            try:
+                from src.domains.runtime.engine import repogit as _rg_agents
+                _base_has_agents = _rg_agents.read_agents_md(base) is not None
+            except Exception:
+                _base_has_agents = False
+            if _base_has_agents:
+                missing.append("AGENTS.md")
+    if (skill_name or "").strip() and not _skill_materialized_ready(
+            skill_root, skill_name, fallback_name=skill_fallback):
+        missing.append(".skills/" + skill_name)
+    return missing
+
+
+def _requeue_task_token(repo_key: str, task_id: str) -> str:
+    """重排预检取建树凭据（失败返回空，由建树/凭据归因兜底）。"""
+    try:
+        from src.domains.mgmt.public import task_token
+        return task_token({"repo_key": repo_key, "id": task_id}) or ""
+    except Exception as e:  # noqa: BLE001 - 凭据解析失败不阻断预检（建树会显式失败）
+        log.warning(f"no_progress: requeue preflight token resolve failed: {e}")
+        return ""
+
+
+def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str,
+                                 issue_id: str, skill: str = "", skill_id: int = 0,
+                                 skill_files: str = "", cwd: str = "",
+                                 env_extra: str = "", exec_mode: str = "") -> dict:
+    """Issue #5161：重排拉起执行实例前重建工作区（cwd/AGENTS.md）并重新物化绑定技能。
+
+    复用既有入口（不另起一套）：
+    - 工作区/AGENTS.md ← `repogit.ensure_issue_worktree`（与 direct/worker 同源建树，
+      检出即包含仓库 AGENTS.md）；
+    - `.skills` ← `event_pipeline._materialize_direct_workdir`（与 direct 端同源物化）。
+
+    语义：
+    - **就绪即跳过**：cwd/.git/.skills 均就绪时不重复建树/物化（防双重覆盖）；
+    - **不破坏活工位**：工作区已存在时只补 `.skills`，不 rebuild worktree（旧执行仍可能
+      在使用该目录，避免重建清空现场）；
+    - **远端执行不在调度宿主重建**（QA R2）：部署未共享卷，worker 用 `_remap_cwd`
+      映射到各自 home；对 `exec_mode=queue_remote` 直接返回 deferred，由 worker
+      `_execute_task_impl` 在 claim 侧建树/物化并补 AGENTS.md（同源 helper），
+      避免在调度宿主准备一个远端 claim 根本用不到的工位；
+    - **共享基线缺失时延期**：无法在不拉网的前提下重建时返回 deferred，交给执行期
+      （worker/direct）照常建树，预检不阻塞调度；
+    - **失败显式告警**：返回 not_ready + 结构化诊断，不静默降级。
+
+    Returns: {"status": ready|rebuilt|deferred|skipped|not_ready, "cwd", "detail", "missing"}
+    """
+    import json as _json
+
+    out = {"status": "skipped", "cwd": cwd or "", "detail": "", "missing": []}
+    try:
+        from src.domains.runtime.engine import repogit
+        # 远端 claim 的环境准备在执行侧（worker），调度宿主目录不共享（QA R2）。
+        if (exec_mode or "").strip() == "queue_remote":
+            out.update(status="deferred", cwd=cwd or "",
+                       detail="remote runtime: workspace rebuild deferred to claim/execution side")
+            return out
+        _num = 0
+        try:
+            _num = repogit.issue_num_from(issue_id or "")
+        except Exception:
+            _num = 0
+        try:
+            _is_git = bool(_num and repogit.is_git_agent(agent_type or ""))
+        except Exception:
+            _is_git = False
+        # 只处理 git agent 的 Issue 级任务（其余由执行期负责，避免在调度线程做无关 IO）
+        if not _is_git:
+            out["detail"] = "not a git issue task; execution path prepares workspace"
+            return out
+        env = {}
+        try:
+            env = _json.loads(env_extra or "{}") if isinstance(env_extra, str) else (env_extra or {})
+        except Exception:
+            env = {}
+        _pr = str(env.get("PR_NUMBER") or env.get("pr_number") or "")
+        ws = (cwd or "").strip()
+        if not ws:
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
+                ws = get_agent_workdir(repo_key, agent_type, issue_id or "", _pr)
+            except Exception as _gaw_e:
+                log.warning(f"no_progress: requeue preflight cwd resolve failed: {_gaw_e}")
+                ws = ""
+        out["cwd"] = ws
+        if not ws:
+            out.update(status="not_ready", detail="cwd unresolved")
+            return out
+        try:
+            base = repogit.repo_base_dir(repo_key)
+        except Exception:
+            base = ""
+        skill_root = os.path.join(ws, ".skills")
+        # 就绪即跳过（不重复建树/物化）；技能只认绑定名（异名/stale 缓存不得冒充就绪）
+        if not _assert_requeue_workspace_ready(
+                ws, is_git=_is_git, skill_root=skill_root, skill_name=skill,
+                base=base):
+            out["status"] = "ready"
+            out["detail"] = "workspace and skill already ready; skip"
+            return out
+        # 共享基线缺失 → 不在调度线程拉网，延期到执行期 rebuild
+        if not base or not os.path.isdir(base):
+            out["status"] = "deferred"
+            out["detail"] = "repo base absent; defer rebuild to execution path"
+            return out
+        # 1) 工作区：缺失才重建，已存在的活工位不重建（避免破坏仍可能被旧执行使用的目录）
+        _rebuilt = False
+        if not (os.path.isdir(ws) and os.path.exists(os.path.join(ws, ".git"))):
+            _token = _requeue_task_token(repo_key, task_id)
+            _wt = repogit.ensure_issue_worktree(
+                repo_key, agent_type, _num, token=_token,
+                work_branch=env.get("GRAPE_WORK_BRANCH", "") or env.get("WORK_BRANCH", ""),
+                task_id=task_id, pr_number=_pr)
+            if not _wt:
+                out.update(status="not_ready", detail="ensure_issue_worktree returned no workspace")
+                return out
+            ws = _wt
+            out["cwd"] = ws
+            skill_root = os.path.join(ws, ".skills")
+            _rebuilt = True
+        else:
+            try:
+                os.makedirs(ws, exist_ok=True)
+            except Exception as _me:
+                out.update(status="not_ready", detail=f"cwd mkdir failed: {_me}")
+                return out
+        # 1b) 活工位缺 AGENTS.md：从对象库 HEAD:AGENTS.md 补回（bare 基线没有工作树文件，
+        #     不能按 base/AGENTS.md 判存在，Issue #5161 QA R2）。与执行侧共用 helper。
+        _agents = repogit.ensure_agents_md_present(ws, source_dirs=(base,))
+        if _agents.get("restored"):
+            _rebuilt = True
+            log.info(f"no_progress: requeue preflight restored AGENTS.md for task {task_id} "
+                     f"(source={_agents.get('source') or '-'})")
+        elif _agents.get("base_has") and not _agents.get("present"):
+            out.update(status="not_ready", missing=["AGENTS.md"],
+                       detail=_agents.get("detail") or "AGENTS.md restore failed")
+            return out
+        # 2) 重新物化绑定技能（复用 direct 端同源物化入口；绑定名已就绪则跳过）
+        _fallback_name = ""
+        if (skill or "").strip() and not _skill_materialized_ready(skill_root, skill):
+            evt = {"issue_id": issue_id or "", "_skill_id": int(skill_id or 0)}
+            try:
+                _sf = _json.loads(skill_files or "{}")
+                for _sn, _files in (_sf or {}).items():
+                    if isinstance(_files, dict) and "__obs_key__" in _files:
+                        evt["_skill_obs_key"] = _files["__obs_key__"]
+                        break
+            except Exception:
+                pass
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import (
+                    _materialize_direct_workdir)
+                _materialize_direct_workdir(
+                    ws, repo_key, agent_type, skill, evt, issue_id or "", "",
+                    engine_name="")
+            except Exception as _mat_e:
+                out.update(status="not_ready", missing=[".skills/" + skill],
+                           detail=f"skill materialize failed: {_mat_e}")
+                return out
+            # 物化入口不抛异常，真实结果在 evt["_skill_materialize"]——必须消费，不能丢。
+            _mat = evt.get("_skill_materialize") or {}
+            _mat_status = str(_mat.get("status") or "")
+            out["skill_materialize_status"] = _mat_status or "unknown"
+            if _mat_status == "fallback" and _mat.get("skill_name"):
+                _fallback_name = str(_mat["skill_name"])
+                # 登记 fallback，下一次预检据此判就绪，不再重复物化（QA R2 低项）。
+                _write_skill_fallback(skill_root, skill, _fallback_name)
+            elif _mat_status == "degraded":
+                out.update(status="not_ready", missing=[".skills/" + skill],
+                           detail=("skill materialize degraded: "
+                                   f"{_mat.get('detail') or 'binding skill unavailable'}"))
+                return out
+            _rebuilt = True
+            # 2b) 与 direct/worker 同口径的一致性门禁：只接受绑定名/声明 fallback 名；
+            # 本地只剩异名/stale 缓存 → ok=False（拒绝静默跑错技能）。
+            try:
+                from src.domains.runtime.engine.skill_materialize import (
+                    verify_skill_execution_consistency)
+                _sv = verify_skill_execution_consistency(
+                    skill, skill_root,
+                    skill_fallback=({"skill_name": _fallback_name} if _fallback_name else None))
+                out["skill_source"] = _sv.get("source") or ""
+                if not _sv.get("ok"):
+                    out.update(status="not_ready", missing=[".skills/" + skill],
+                               detail=f"skill consistency rejected: {_sv.get('reason') or ''}")
+                    return out
+            except Exception as _sv_e:
+                log.warning(f"no_progress: requeue preflight skill consistency "
+                            f"verify failed task {task_id}: {_sv_e}")
+        # 3) 就绪断言（目录存在性；accept declared fallback name）
+        missing = _assert_requeue_workspace_ready(
+            ws, is_git=_is_git, skill_root=skill_root, skill_name=skill, base=base,
+            skill_fallback=_fallback_name)
+        if missing:
+            out.update(status="not_ready", missing=missing,
+                       detail="workspace/skill not ready: " + ", ".join(missing))
+            return out
+        out.update(status="rebuilt" if _rebuilt else "ready",
+                   cwd=ws, detail="workspace/skill rebuilt before requeue claim")
+        return out
+    except Exception as e:  # noqa: BLE001 - 预检失败必须显式告警，不静默
+        out.update(status="not_ready", detail=f"preflight exception: {e}")
+        return out
+
+
+def _record_requeue_preflight(task_id: str, result: dict) -> None:
+    """重排预检结果落审计：失败写显式告警 + 结构化诊断（不静默降级）。"""
+    _status = (result or {}).get("status") or "skipped"
+    if _status not in ("not_ready",):
+        if _status in ("rebuilt", "deferred"):
+            log.info(f"no_progress: requeue preflight task {task_id} status={_status} "
+                     f"cwd={(result or {}).get('cwd') or '-'} "
+                     f"detail={(result or {}).get('detail') or '-'}")
+        return
+    log.warning(f"no_progress: requeue preflight task {task_id} "
+                f"code={REQUEUE_WORKSPACE_NOT_READY_CODE} "
+                f"cwd={(result or {}).get('cwd') or '-'} "
+                f"missing={','.join((result or {}).get('missing') or []) or '-'} "
+                f"detail={(result or {}).get('detail') or '-'}")
+    try:
+        from src.domains.runtime.engine.transient_retry import _append_task_error
+        _append_task_error(task_id, {
+            "error_code": REQUEUE_WORKSPACE_NOT_READY_CODE,
+            "task_id": task_id,
+            "cwd": (result or {}).get("cwd") or "",
+            "missing": (result or {}).get("missing") or [],
+            "detail": ((result or {}).get("detail") or "")[:300],
+            "note": "workspace/skill not ready before requeue claim; explicit warning",
+        })
+    except Exception as e:  # noqa: BLE001 - 审计写入失败不得影响回炉结果
+        log.warning(f"no_progress: record requeue preflight failed task {task_id}: {e}")
+
+
+def _peek_requeue_row(task_id, started_at):
+    """Issue #5161：锁内只读快照当前 running 任务行（供锁外预检取任务视图）。
+
+    不写库、不占锁做 IO：预检所需字段先在此读出，随后锁外重建工作区/技能，
+    最后再进入回炉事务做乐观条件更新。
+    """
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT event_seq, errors, runtime_id, pool_tag, pool_agent_type, agent_type, "
+            "repo_key, issue_id, skill, skill_id, skill_files, cwd, env_extra "
+            "FROM agent_tasks WHERE id=? AND status='running' "
+            "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
+            (task_id, started_at, started_at)).fetchone()
+        db.commit()
+    return row
+
+
+def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -> bool:
     """Issue #2793：原子回炉一次假死任务（仅当仍是同一 running 执行）。
 
     对齐 transient_retry._do_requeue 的重派复位惯例（service.py 实测教训）：
@@ -2999,6 +3342,8 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
     - 置 started_at=NULL 即「旧执行 superseded」——started_at 是 worker run_token，
       旧实例迟到上报会被 validate_run_token 判 stale 拒收；
     - 释放 busy slot、事件同步回 pending，诊断写入 errors（NO_PROGRESS_REQUEUE）。
+    - Issue #5161：工作区/技能预检先于置 queued/pending 完成（锁内只读快照 → 锁外
+      建树/物化 → 回炉事务），事件提交后才可被 claim，保证「拉起前」工作区已就绪。
     """
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, parse_task_errors,
@@ -3026,17 +3371,37 @@ def _requeue_no_progress(task_id, started_at, diagnostic) -> bool:
     except Exception as _he:
         log.warning(f"no_progress: repo_base check before requeue failed task={task_id}: {_he}")
     try:
+        # Issue #5161（QA 复审 M2）：预检必须先于「置 queued/事件 pending」，否则
+        # 多进程下 pending 事件提交瞬间即可被其它 runtime/worker claim，预检与 claim
+        # 并发，「拉起前重建」无原子保证。这里先锁内只读快照任务视图，锁外完成
+        # 建树/物化，再进入回炉事务——提交后事件才可被 claim，此时工作区已就绪。
+        _snapshot = _peek_requeue_row(task_id, started_at)
+        if not _snapshot:
+            return False
+        (_p_evt_seq, _p_errors, _p_rt_id, _p_pool_tag, _p_pool_agent_type, _p_agent_type,
+         _p_repo_key, _p_issue_id, _p_skill, _p_skill_id, _p_skill_files, _p_cwd,
+         _p_env_extra) = _snapshot
+        _pf = _requeue_workspace_preflight(
+            task_id=task_id, repo_key=_p_repo_key or "",
+            agent_type=_p_agent_type or "", issue_id=_p_issue_id or "",
+            skill=_p_skill or "", skill_id=_p_skill_id or 0,
+            skill_files=_p_skill_files or "", cwd=_p_cwd or "",
+            env_extra=_p_env_extra or "", exec_mode=exec_mode or "")
+        _record_requeue_preflight(task_id, _pf)
         with db_lock:
             c = db.cursor()
             row = c.execute(
-                "SELECT event_seq, errors, runtime_id, pool_tag, pool_agent_type, agent_type "
+                "SELECT event_seq, errors, runtime_id, pool_tag, pool_agent_type, agent_type, "
+                "repo_key, issue_id, skill, skill_id, skill_files, cwd, env_extra "
                 "FROM agent_tasks WHERE id=? AND status='running' "
                 "AND (started_at=? OR (started_at IS NULL AND ? IS NULL))",
                 (task_id, started_at, started_at)).fetchone()
             if not row:
                 db.commit()
                 return False
-            _evt_seq, _errors, _rt_id, _pool_tag, _pool_agent_type, _agent_type = row
+            (_evt_seq, _errors, _rt_id, _pool_tag, _pool_agent_type, _agent_type,
+             _repo_key, _issue_id, _skill, _skill_id, _skill_files, _cwd,
+             _env_extra) = row
             errs = parse_task_errors(_errors)
             errs.append(diagnostic)
             _tag = _pool_tag or (_agent_type or "")
@@ -3418,9 +3783,11 @@ def _task_stall_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
     不再把 no-progress 阈值同时当两个窗口（LIVENESS_* 配置必须在生产生效）。
     """
     from src.domains.runtime.engine import liveness
-    from src.domains.runtime.engine.task_activity import epoch_of, last_activity_epoch
+    from src.domains.runtime.engine.task_activity import epoch_of, last_progress_epoch
 
-    last_progress = last_activity_epoch(cursor, task_id)
+    # Issue #5165 复审：进展判据排除 heartbeat 事件，避免与心跳判据退化为同一信号
+    # （last_activity_epoch 会把 executor 周期写的心跳也计入进展）。
+    last_progress = last_progress_epoch(cursor, task_id)
     last_heartbeat = None
     if _heartbeat_trustworthy(runtime_id, exec_mode):
         try:
@@ -3473,7 +3840,9 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     返回本轮成功重派次数。
     """
     from src.domains.runtime.engine import task_timeout as tt
-    from src.domains.runtime.engine.task_activity import repeated_tool_steps
+    from src.domains.runtime.engine.task_activity import (
+        repeated_tool_steps, last_heartbeat_epoch,
+    )
     from src.domains.runtime.engine.transient_retry import (
         TASK_ERROR_SLOTS, _append_task_error, parse_task_errors,
     )
@@ -3482,6 +3851,19 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
         cfg = tt.load_timeout_config()
     except Exception:
         cfg = {}
+    # Issue #5165 复审：开关与策略模块提到任务循环外；心跳间隔按任务配置缓存，
+    # 避免每行任务重复 resolve_policy（触发配置加载/解密）。
+    _tpol = None
+    _enforce_heartbeat = False
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tpol
+        _enforce_heartbeat = _tpol.heartbeat_enforce_after()
+    except Exception:
+        _tpol = None
+        _enforce_heartbeat = False
+    # Issue #5165（QA 五轮 S1）：缓存的是整份 policy dict（含 stale_window），
+    # 不是单纯的心跳间隔；命名随之更正，避免误导。
+    _hb_policy_cache: dict = {}
     try:
         with db_lock:
             c = db.cursor()
@@ -3542,20 +3924,57 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                         _exec_mode = runtime_execution_kind(_rt_id)
                     except Exception as _ee:
                         log.debug(f"no_progress: execution kind resolve failed for {tid}: {_ee}")
-                # 复审：stall_verdict 已读取 last_activity_epoch，活跃度判据直接复用
-                # 同一次扫描结果，避免每任务重复扫两遍 task_messages。
+                # Issue #5165：结构化心跳（worker 无 stdout 时周期上报）是新增活跃信号。
+                # 最近心跳在 stale 窗口内即视为进程存活，不因无日志回炉；无心跳字段
+                # （旧 worker）返回 None → 回退 stdout 口径（兼容窗口期不误杀）。
+                _task_hb_epoch = last_heartbeat_epoch(_cursor, tid)
+                # 复审：stall_verdict 的进展判据已排除 heartbeat 事件（last_progress_epoch），
+                # 因此 progress_age 是「真实进展」、_task_hb_epoch 是「进程存活」，两轨独立。
                 _stall = _task_stall_verdict(_cursor, tid, _rt_id, now,
                                              exec_mode=_exec_mode)
                 _progress_age = _stall.get("progress_age")
+                # 新 worker（有心跳字段）用 timeout_policy 的 stale 阈值（默认 3× 心跳
+                # = 90s）；旧 worker 仍用既有 no_progress 阈值，避免升级期口径突变。
+                _eff_threshold = float(threshold)
+                _heartbeat_alive = False
+                try:
+                    if _tpol is not None and _task_hb_epoch is not None:
+                        _hb_key = (skill or "", repo_key or "", env_extra or "{}")
+                        _hb_pol = _hb_policy_cache.get(_hb_key)
+                        if _hb_pol is None:
+                            _hb_pol = _tpol.resolve_policy(task=task, cfg=cfg)
+                            _hb_policy_cache[_hb_key] = _hb_pol
+                        # Issue #5165（QA 复审 S2）：stale 阈值直接取 resolve_policy 的
+                        # stale_window（已含显式 RUNTIME_STALE_WINDOW），不再用
+                        # derive_stale_window(heartbeat) 重算，否则服务端显式配置失效。
+                        # resolve_policy 恒返回 float；显式 stale 大于 no_progress
+                        # 阈值时由 min 钳制（设计如此：先满足 no_progress 阈值才进入
+                        # 本分支，stale 只能收紧不能放宽）。
+                        _stale = _hb_pol["stale_window"]
+                        _eff_threshold = min(float(threshold), float(_stale))
+                except Exception:
+                    _eff_threshold = float(threshold)
+                if _task_hb_epoch is not None:
+                    _heartbeat_alive = (now - float(_task_hb_epoch)) <= _eff_threshold
                 # 与 has_recent_activity 同口径：窗口内（age <= threshold）仍有进展。
                 no_activity = (_progress_age is None
-                               or float(_progress_age) > float(threshold))
+                               or float(_progress_age) > _eff_threshold)
                 if not no_activity and repeat_steps > 0:
                     repeated = repeated_tool_steps(
                         _cursor, tid, repeat_window, repeat_steps, now_epoch=now)
         except Exception:
             continue
-        if not no_activity and repeated is None and not _stall.get("stalled"):
+        # Issue #5165 双轨判活：仅「无真实进展」且「无新心跳」才判无进展回炉。
+        # 心跳字段缺失（旧 worker，_task_hb_epoch None）时 _heartbeat_alive=False，
+        # 兼容窗口（HEARTBEAT_ENFORCE_AFTER 默认关闭）退化为旧 stdout 口径。
+        # 窗口结束（开关打开）后恢复 #4902 语义：runtime 心跳缺失也算 stalled——
+        # 这是有意的口径收敛：旧 `not _stall.get("stalled")` 短路在兼容窗口内会把
+        # 「缺心跳字段」误当 stalled，与 AC4 冲突；现改由开关控制、默认关闭。
+        _legacy_heartbeat_stall = bool(
+            _enforce_heartbeat and _task_hb_epoch is None and _stall.get("stalled"))
+        if (repeated is None
+                and not (no_activity and not _heartbeat_alive)
+                and not _legacy_heartbeat_stall):
             continue
         errs = parse_task_errors(errors)
         if not enabled:
@@ -3655,7 +4074,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
                 "first_seq": repeated["first_seq"],
                 "last_seq": repeated["last_seq"],
             })
-        if _requeue_no_progress(tid, started_at, diagnostic):
+        if _requeue_no_progress(tid, started_at, diagnostic, exec_mode=_exec_mode or ""):
             requeued += 1
             log.info(f"no_progress: task {tid} silent {silent_sec:.0f}s >= {threshold:.0f}s "
                      f"-> requeued (attempt {len(prior) + 1}/{limit})")

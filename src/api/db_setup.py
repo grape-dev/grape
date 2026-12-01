@@ -9701,6 +9701,22 @@ register_migration(
     domains=("runtime",),
     post_check=_verify_a2a_fp_table,
 )
+# Issue #4913：run_id 全局唯一注册表（run_id PRIMARY KEY）。并发生成 run_id 时
+# 以注册表原子占位，冲突显式报 RunIdConflictError；缺表退化为跨表存在性检查。
+# 版本号 202611280004：原 202611260018 与基线 Issue #4040 场景技能 pending 修复撞号，
+# 刷新基线后顺延改号（迁移函数本身幂等，改号后重跑无副作用）。
+from src.domains.runtime.migrations.run_id_registry_table import (
+    _ensure_run_id_registry_table as _fn_run_id_registry,
+    _verify_run_id_registry_table as _postcheck_run_id_registry,
+)
+register_migration(
+    version="202611280004",
+    name="issue4913-run-id-registry-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_run_id_registry,
+    post_check=_postcheck_run_id_registry,
+)
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),

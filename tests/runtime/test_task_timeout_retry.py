@@ -52,6 +52,9 @@ class FakeClient:
     async def heartbeat(self, runtime_ids, **kwargs):
         return {"status": "ok"}
 
+    def heartbeat_offline(self, threshold=0):
+        return False
+
     async def reset_session(self):
         pass
 
@@ -166,7 +169,11 @@ def test_no_timeout_single_attempt(monkeypatch):
 
 
 def test_coding_default_timeout_resolved_in_wrap(monkeypatch):
-    """M1 接入验证：无显式 env 的 coding 任务超时 = 7200（agent 默认），vod=3600。"""
+    """Issue #5165：无显式 env 的 coding 任务超时由档位派生（long=3600）。
+
+    旧 agent-default=7200 链路已收敛进 timeout_policy，避免归因（tier=long）
+    与真实执行值分叉。
+    """
     resolved = []
 
     async def _fake_execute(client, task, engine_name=""):
@@ -181,7 +188,7 @@ def test_coding_default_timeout_resolved_in_wrap(monkeypatch):
 
     monkeypatch.setattr(asyncio, "wait_for", _spy_wait_for)
     t = _task()
-    t["env_extra"] = "{}"  # coding → 内置默认 7200
+    t["env_extra"] = "{}"  # coding → 档位 long → 3600
     client = FakeClient([t])
     _drive(client)
-    assert resolved and 7200.0 in resolved, f"coding 默认超时应解析为 7200，实际 {resolved}"
+    assert resolved and 3600.0 in resolved, f"coding 档位超时应解析为 3600，实际 {resolved}"

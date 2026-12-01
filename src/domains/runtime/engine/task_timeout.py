@@ -187,6 +187,11 @@ def resolve_task_timeout(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] = N
                          ) -> Tuple[float, str]:
     """解析单任务超时上限（秒）。返回 (timeout, source)。
 
+    兼容保留的配置解析器（含 agent_defaults 旧链路）。Issue #5165 起运行时任务
+    超时/静默窗口的单一来源是 ``timeout_policy.resolve_policy``（档位派生 +
+    per_skill/per_repo 覆盖），生产代码不再并行调用本函数；保留供配置链测试与
+    外部兼容读取。
+
     `task`：claim 下发的任务 dict（用 env_extra / skill / repo_key / agent_type）。
     `cfg`：注入配置（测试用）；缺省自动加载配置文件。
     `process_env`：进程环境（测试用）；缺省 os.environ。

@@ -513,7 +513,10 @@ if (-not (Test-Path $VenvPip) -or -not (_VenvPipOk)) {
 # Windows 装机后任务链路 `stream failed: No module named 'fastapi'`（实测 11-19 21:36/21:38）。
 # Issue #3874: add pyyaml — worker-side engine_model prefers it for hermes config.yaml;
 # without it the bundled offline install misses a declared worker dependency.
-$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "requests", "cryptography", "fastapi", "pyyaml")
+# Issue #2092: add pymysql — src/kernel/mysql_compat.py imports it at module level and
+# ships in the worker package; the task path also reaches the mgmt public face
+# (controller domain DB) so a missing pymysql fails the task stream on packed workers.
+$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils")
 $pyprojectFile = Join-Path $Dir "pyproject.toml"
 if (Test-Path $pyprojectFile) {
     $pipIndex = $env:PIP_INDEX_URL

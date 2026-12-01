@@ -78,3 +78,49 @@ def db_now_str(offset_seconds: int = 0) -> str:
     if _db_backend() == "mysql":
         return _dt.fromtimestamp(ts, _CST).strftime("%Y-%m-%d %H:%M:%S")
     return _dt.fromtimestamp(ts, _tz.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def utc_now_iso() -> str:
+    """当前 UTC 时间（带 +00:00），事件写入的统一时间源（Issue #4913）。
+
+    AC4 本期只覆盖事件侧；任务表与 VCS 评论产出仍用各自原生时间源，
+    降级范围见 docs/issue-4913/spec.md。
+    """
+    return datetime.now(timezone.utc).isoformat()
+
+
+def canonical_attachments(attachments) -> list:
+    """附件清单规范化（Issue #4913）：只读展示与语义摘要共用同一口径。
+
+    - 接受字符串（URL 或名称）与 ``{url,name,filename,size}`` 字典；
+    - 统一键为 ``url``/``name``/``size``，去除空白与空项；
+    - 按 ``(url, name, size)`` 排序并去重（同一附件不同来源顺序不产生差异）；
+    - 非列表输入返回空列表（不抛异常，保持链路可用）。
+
+    该函数仅用于读侧归一化（事件详情展示）与 A2A 指纹语义摘要，不改写
+    events.payload 的存量存储形状，避免破坏按字符串读取的存量消费方。
+    """
+    if not isinstance(attachments, (list, tuple)):
+        return []
+    out = []
+    seen = set()
+    for item in attachments:
+        if isinstance(item, str):
+            raw_url, raw_name, raw_size = item.strip(), "", ""
+        elif isinstance(item, dict):
+            raw_url = str(item.get("url") or item.get("href") or "").strip()
+            raw_name = str(item.get("name") or item.get("filename") or "").strip()
+            raw_size = item.get("size")
+            raw_size = "" if raw_size in (None, "") else str(raw_size).strip()
+        else:
+            continue
+        if not raw_url and not raw_name:
+            continue
+        entry = {"url": raw_url, "name": raw_name or raw_url, "size": raw_size}
+        key = (entry["url"], entry["name"], entry["size"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(entry)
+    out.sort(key=lambda a: (a["url"], a["name"], a["size"]))
+    return out

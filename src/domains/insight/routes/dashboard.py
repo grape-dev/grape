@@ -1712,7 +1712,9 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     # 不再被 official 映射一律覆盖成官方名。
     from src.api.skill_display import build_skill_display_map, resolve_node_skill_display
     _uid_ctx = user.get("id", "")
-    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx)
+    # 与派发侧 resolve_skill_id 同口径：dashboard 展示场景节点时不含个人档（allow_user=False）。
+    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
+                                                allow_user=False)
     for ag in agent_sessions:
         at = ag.get("agent_type", "")
         node = scene_by_agent.get(at)
@@ -1722,7 +1724,8 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
             if _sk:
                 _sid = node.get("skill_id") or 0
                 ag["skill_display_name"] = resolve_node_skill_display(
-                    _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx)
+                    _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
+                    allow_user=False)
             else:
                 ag["skill_display_name"] = ""
             ag["enabled_in_scene"] = node.get("enabled", True)
