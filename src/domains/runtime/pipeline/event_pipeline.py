@@ -636,26 +636,38 @@ def _fail_scene_all_offline(seq: int, scene_id: str, agent_type: str, context: s
     """
     _ctx = context or "Pipeline"
     log.warning(f"{_ctx}: scene={scene_id} {agent_type} engines all offline, skip (Issue #259)")
-    # 反查场景绑定的引擎名列表，拼人话
-    _engine_names = []
+    # Issue #5208：统一走派发判定明细——逐引擎 heartbeat/health_score/阈值/失败率/
+    # 命中规则；心跳正常而被健康分/失败率拒绝时不再误报「全部离线」。
+    _reason = ""
     try:
-        from src.api.pipeline_config import get_scene_engine_ids
-        _eids = get_scene_engine_ids(scene_id, agent_type, repo_key=repo_key) or []
-        if _eids:
-            from src.domains.runtime.engine.engine_select import engine_name as _en
-            _seen = set()
-            for _eid in _eids:
-                _nm = _en(int(_eid))
-                if _nm and _nm not in _seen:
-                    _seen.add(_nm)
-                    _engine_names.append(_nm)
+        from src.domains.runtime.engine.dispatch_decision import (
+            scene_dispatch_failure_detail, format_dispatch_failure_reason)
+        _detail = scene_dispatch_failure_detail(
+            scene_id, agent_type, repo_key=repo_key or "")
+        _reason = format_dispatch_failure_reason(_detail)
     except Exception as _e:
-        log.warning(f"_fail_scene_all_offline: engine name lookup failed: {_e}")
-    if _engine_names:
-        _reason = (f"绑定的 {len(_engine_names)} 台引擎（{', '.join(_engine_names)}）全部离线，"
-                   f"任务无法派发（scene={scene_id}, agent={agent_type}）")
-    else:
-        _reason = f"场景绑定的引擎全部离线，任务无法派发（scene={scene_id}, agent={agent_type}）"
+        log.warning(f"_fail_scene_all_offline: dispatch detail failed: {_e}")
+    if not _reason:
+        # 兜底：反查场景绑定的引擎名列表，拼人话（旧口径）
+        _engine_names = []
+        try:
+            from src.api.pipeline_config import get_scene_engine_ids
+            _eids = get_scene_engine_ids(scene_id, agent_type, repo_key=repo_key) or []
+            if _eids:
+                from src.domains.runtime.engine.engine_select import engine_name as _en
+                _seen = set()
+                for _eid in _eids:
+                    _nm = _en(int(_eid))
+                    if _nm and _nm not in _seen:
+                        _seen.add(_nm)
+                        _engine_names.append(_nm)
+        except Exception as _e:
+            log.warning(f"_fail_scene_all_offline: engine name lookup failed: {_e}")
+        if _engine_names:
+            _reason = (f"绑定的 {len(_engine_names)} 台引擎（{', '.join(_engine_names)}）全部离线，"
+                       f"任务无法派发（scene={scene_id}, agent={agent_type}）")
+        else:
+            _reason = f"场景绑定的引擎全部离线，任务无法派发（scene={scene_id}, agent={agent_type}）"
     _fail_event(seq, _reason)
 
 def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
@@ -5301,7 +5313,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
                             pool_engine_source=_pool_source)
-        # Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
+# Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
         # heartbeat/all_offline）；诊断函数异常时降级为通用文案（catch 真正兜住异常）。
         try:
             _reason_offline = scene_dispatch_failure_reason(
@@ -5317,6 +5329,18 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _no_remote_online_engine_5294():
             _reason_offline += ("；本机引擎识别已关闭（disable_recognize_local_engine），"
                                 "本机直连引擎不参与派发，请配置 worker 引擎后重派")
+        # Issue #5208：逐引擎判定明细（心跳/健康分/阈值/失败率/命中规则）；
+        # 心跳正常而被健康分/失败率拒绝时不得报「全部离线」。阶段化文案已含明细时跳过。
+        try:
+            from src.domains.runtime.engine.dispatch_decision import (
+                scene_dispatch_failure_detail, format_dispatch_failure_reason)
+            _d5208 = scene_dispatch_failure_detail(
+                _issue_scene or "", agent_type, repo_key=repo_key or "")
+            _fdd5208 = format_dispatch_failure_reason(_d5208, "")
+            if _fdd5208 and _fdd5208 not in _reason_offline:
+                _reason_offline = f"{_reason_offline}；{_fdd5208}"
+        except Exception as _e5208:
+            log.warning(f"Pipeline: dispatch detail build failed (Issue #5208): {_e5208}")
         # Issue #3790：场景未登记时不得归档成「引擎全部离线」，先报仓内不存在（原因码 scene_missing）
         if _scene_missing:
             _reason_offline = _scene_missing_failure_reason(_issue_scene, agent_type, repo_key)

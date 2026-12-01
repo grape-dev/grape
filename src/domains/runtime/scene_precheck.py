@@ -262,16 +262,25 @@ def _ownership_problem(rows: list[dict], repo_key: str,
     return None
 
 def _append_problem(problems: list, cfg: dict, reason_code: str, node_tag: str,
-                    engine_ids=None, message: str = "", suggestion: str = "") -> None:
+                    engine_ids=None, message: str = "", suggestion: str = "",
+                    detail: dict | None = None) -> None:
     if not cfg["reasons"].get(reason_code, True):
         return
-    problems.append({
+    item = {
         "node_tag": node_tag or "",
         "engine_ids": list(engine_ids or []),
         "reason_code": reason_code,
         "message": message,
         "suggestion": suggestion,
-    })
+    }
+    # Issue #5208：建单拒绝错误体按候选引擎逐条透出判定明细与阈值（可选附加字段，
+    # 不改变既有消费方对 reason_code/message 的读取）。
+    if detail:
+        item["candidates"] = detail.get("candidates") or []
+        item["thresholds"] = detail.get("thresholds") or {}
+        item["threshold_source"] = detail.get("threshold_source") or ""
+        item["candidate_reason_codes"] = detail.get("reason_codes") or []
+    problems.append(item)
 
 def summarize_problems(problems: list, limit: int = 3) -> str:
     """把 problems 压成一行摘要（API / webhook 共用，避免重复实现）。"""
@@ -358,7 +367,7 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
 
     available = _available_engines(existing)
     if not available:
-        # Issue #5294：开关开启时「全部离线」文案会把「本机行被开关隐藏」误报成机器掉线，
+# Issue #5294：开关开启时「全部离线」文案会把「本机行被开关隐藏」误报成机器掉线，
         # 用户按提示去启机器/选本机仍是同一个空池——只绑本机行时点明开关与替代路径。
         from src.domains.runtime.engine.engine_select import (
             disable_recognize_local_engine, is_local_direct_member)
@@ -370,10 +379,23 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
                         f"（disable_recognize_local_engine）：{_ids}",
                 suggestion="为该场景绑定 worker 引擎，或关闭 disable_recognize_local_engine 后重试")
         else:
+            # Issue #5208：拒绝体逐引擎给 heartbeat/health_score/阈值/失败率/命中规则，
+            # 心跳正常而被健康分/失败率拒绝时不再笼统报「全部离线」。
+            detail = None
+            try:
+                from src.domains.runtime.engine.dispatch_decision import (
+                    build_dispatch_failure_detail, format_dispatch_failure_reason)
+                detail = build_dispatch_failure_detail(
+                    [r["runtime_id"] for r in existing], scene_id=scene_id, agent_type=tag)
+                _message = (f"节点 {tag} 绑定的引擎全部离线或健康分不足：{_ids}；"
+                            f"{format_dispatch_failure_reason(detail)}")
+            except Exception as _de:
+                log.warning(f"scene_precheck: dispatch detail build failed node={tag}: {_de}")
+                _message = (f"节点 {tag} 绑定的引擎全部离线或健康分不足：{_ids}")
             _append_problem(
                 problems, cfg, "engine_all_offline", tag, _ids,
-                message=f"节点 {tag} 绑定的引擎全部离线或健康分不足：{_ids}",
-                suggestion="启动引擎或重新选择在线机器后重试")
+                message=_message,
+                suggestion="启动引擎或重新选择在线机器后重试", detail=detail)
 
 def _check_skill(node: dict, tag: str, repo_key: str,
                  cfg: dict, problems: list, user_id: str = "") -> None:

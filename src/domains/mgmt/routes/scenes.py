@@ -750,11 +750,54 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                 reason = "健康数据暂不可用（健康分查询失败）"
             if not health_reason:
                 health_reason = "health_unavailable"
-    return {"id": rid, "name": name, "health_score": health_score,
-            "health_abnormal": health_abnormal, "query_failed": query_failed,
-            "health_degraded": health_degraded, "health_error": health_error,
-            "reachability": reachability, "reason": reason,
-            "health_reason": health_reason, "node": node_tag}
+    entry = {"id": rid, "name": name, "health_score": health_score,
+             "health_abnormal": health_abnormal, "query_failed": query_failed,
+             "health_degraded": health_degraded, "health_error": health_error,
+             "reachability": reachability, "reason": reason,
+             "health_reason": health_reason, "node": node_tag}
+    # Issue #5208：场景编辑页与派发拒绝错误体共用同一判定入口——逐引擎补
+    # heartbeat/阈值/失败率/连败/命中规则/未达标差距（只读，不触发现算落表）。
+    try:
+        from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
+        _dec = evaluate_engine_dispatch(rid, allow_compute=False)
+        entry.update({
+            "dispatch_eligible": bool(_dec.get("eligible")),
+            "reason_code": _dec.get("reason_code") or "",
+            "heartbeat": _dec.get("heartbeat") or {},
+            "failure_rate": _dec.get("failure_rate"),
+            "failure_rate_threshold": _dec.get("failure_rate_threshold"),
+            "consecutive_failures": _dec.get("consecutive_failures"),
+            "consecutive_threshold": _dec.get("consecutive_threshold"),
+            "health_threshold": _dec.get("health_threshold"),
+            "total_tasks": _dec.get("total_tasks"),
+            "matched_rules": _dec.get("matched_rules") or [],
+            "threshold_source": _dec.get("threshold_source") or "",
+        })
+        if health_score is None and _dec.get("health_score") is not None:
+            entry["health_score"] = int(_dec.get("health_score"))
+            health_score = entry["health_score"]
+        # 同口径门槛差距文案（页面与错误体同一数值）
+        _rc = _dec.get("reason_code")
+        if _rc == "engine_failure_rate_exceeded":
+            _rules = _dec.get("matched_rules") or []
+            _r = _rules[0] if _rules else {}
+            entry["reason"] = (f"连续失败超阈值（当前 {_r.get('actual')} 次，阈值 "
+                               f"{_r.get('threshold')} 次，超出 {_r.get('gap')} 次；"
+                               f"failure_rate={_dec.get('failure_rate')}）")
+        elif _rc == "engine_unhealthy":
+            _rules = _dec.get("matched_rules") or []
+            _r = _rules[0] if _rules else {}
+            entry["reason"] = (f"健康分不足（当前 {_r.get('actual')} 分，阈值 "
+                               f"{_r.get('threshold')} 分，差距 {_r.get('gap')} 分；"
+                               f"failure_rate={_dec.get('failure_rate')}）")
+        elif _rc == "engine_offline" and reachability == "reachable":
+            _hb = _dec.get("heartbeat") or {}
+            entry["reason"] = (f"心跳超时（last_seen_at={_hb.get('last_seen_at') or '-'}，"
+                               f"距今 {_hb.get('age_seconds')}s，阈值 "
+                               f"{_hb.get('timeout_seconds')}s）")
+    except Exception as _de:
+        log.warning(f"engine-status: dispatch decision failed runtime={rid}: {_de}")
+    return entry
 
 
 def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
@@ -893,6 +936,12 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                 low_score_nodes.append(str(_tag))
     except Exception:
         pass
+    _thresholds = {}
+    try:
+        from src.domains.runtime.engine.dispatch_decision import dispatch_thresholds
+        _thresholds = dispatch_thresholds()
+    except Exception as _te:
+        log.warning(f"engine-status: dispatch thresholds read failed: {_te}")
     return {"offline_nodes": offline_nodes,
             "sre_unbound": sre_unbound,
             "selector_dead_nodes": selector_dead_nodes,
@@ -900,9 +949,11 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             "all_offline": bool(offline_nodes) or sre_unbound
                            or bool(selector_dead_nodes) or bool(selector_offline_nodes),
             "low_score_nodes": low_score_nodes,
-            "degraded_nodes": degraded_nodes,
+"degraded_nodes": degraded_nodes,
             "health_unavailable": bool(degraded_nodes),
-            "engines": engines}
+            "engines": engines,
+            "dispatch_thresholds": _thresholds,
+            "threshold_source": _thresholds.get("source", "")}
 
 
 # Issue #6092 B4：scene-market 列表逐场景健康探测是热读 N+1，进程内 TTL 缓存
