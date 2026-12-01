@@ -387,8 +387,10 @@ class _CompatCursor:
 
         if params is not None and not isinstance(params, (tuple, list, dict)):
             params = (params,)
-        # PRAGMA / sqlite_master 方言语句：translate_sql 只打标记不翻译，必须由游标
-        # 自行改写为 information_schema 查询（与 mysql_compat.Cursor 对齐）。此前本
+        # PRAGMA / sqlite_master / CREATE [UNIQUE] INDEX IF NOT EXISTS 方言语句：
+        # translate_sql 只打标记不翻译，必须由游标自行改写（与 mysql_compat.Cursor
+        # 对齐；Issue #5182 起 CREATE INDEX IF NOT EXISTS 走 mysql_compat 公共
+        # helper，判存后建索引）。此前本
         # 兼容游标缺这一段，三库分域拓扑下 PRAGMA table_info 原样透传 MySQL → 1064，
         # 启动迁移（managed_repos / user_repos / events repo_key prefix）全部静默失败。
         try:
