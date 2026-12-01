@@ -37,9 +37,19 @@ ENV_MAVEN_READONLY_REASON = "GRAPE_MAVEN_REPO_READONLY_REASON"
 MAVEN_DIRNAME = ".m2"
 MAVEN_REPO_DIRNAME = "repository"
 
-# 默认预热依赖（相对本地仓库根的路径）。h2 是用户反馈里 `mvn -o test` 缺失的常用件；
-# wrapper 是 `./mvnw` 首次运行所需的 Maven 发行版缓存（$MAVEN_USER_HOME/wrapper）。
-DEFAULT_SEED_DEPS = ("com/h2database/h2", "wrapper")
+# 预热依赖锚点：``repository`` = ``<MAVEN_USER_HOME>/repository``（本地仓库），
+# ``home`` = ``<MAVEN_USER_HOME>``（wrapper 发行版缓存所在）。
+SEED_SCOPE_REPOSITORY = "repository"
+SEED_SCOPE_HOME = "home"
+
+# 默认预热依赖，以 ``(scope, rel)`` 描述各自真实布局。h2 是用户反馈里 `mvn -o test`
+# 缺失的常用件，位于本地仓库 ``repository/com/h2database/h2``；wrapper 是 `./mvnw`
+# 首次运行所需的 Maven 发行版缓存，实际落在 ``<MAVEN_USER_HOME>/wrapper``（不在
+# ``repository/`` 下），故按 home 锚点预热。
+DEFAULT_SEED_DEPS = (
+    (SEED_SCOPE_REPOSITORY, "com/h2database/h2"),
+    (SEED_SCOPE_HOME, "wrapper"),
+)
 
 
 def workspace_maven_home(workdir: str) -> str:
@@ -117,7 +127,11 @@ def inject_maven_workspace_env(env: dict, workdir: str, *,
     opt = f"-Dmaven.repo.local={repo}"
     if opt not in existing:
         env[ENV_MAVEN_OPTS] = f"{existing} {opt}".strip()
-    if not (env.get(ENV_MAVEN_USER_HOME) or "").strip():
+    # 进程级 MAVEN_USER_HOME 必须与解析出的 home 一致：任务 env 预置的 MAVEN_USER_HOME
+    # 若不可写（如只读 /root/.m2），``./mvnw`` 仍会写 ``<declared>/wrapper`` 而报只读，
+    # 故此处把不可写的已声明值改写到 workspace home（可写/显式指定时保持原值）。
+    declared_home = (env.get(ENV_MAVEN_USER_HOME) or "").strip()
+    if not declared_home or declared_home != home:
         env[ENV_MAVEN_USER_HOME] = home
     env[ENV_MAVEN_REPO_LOCAL] = repo
     env[ENV_MAVEN_USER_HOME_GRAPE] = home
@@ -140,7 +154,15 @@ def _resolve_seed_home(seed_home: str | None, env: dict) -> str:
     return os.path.expanduser(os.path.join("~", MAVEN_DIRNAME))
 
 
-def _resolve_seed_deps(deps, env: dict) -> tuple[str, ...]:
+def _normalize_seed_dep(dep) -> tuple[str, str]:
+    """把依赖项归一化为 ``(scope, rel)``；裸字符串按本地仓库（repository）锚点处理。"""
+    if isinstance(dep, (tuple, list)) and len(dep) == 2:
+        scope, rel = dep
+        return str(scope), str(rel)
+    return SEED_SCOPE_REPOSITORY, str(dep)
+
+
+def _resolve_seed_deps(deps, env: dict) -> tuple:
     if deps is not None:
         return tuple(deps)
     raw = (env.get(ENV_MAVEN_SEED_DEPS) or "").strip()
@@ -152,10 +174,12 @@ def _resolve_seed_deps(deps, env: dict) -> tuple[str, ...]:
 def preseed_maven_repo(env: dict, workdir: str, *,
                        seed_home: str | None = None,
                        deps=None) -> dict:
-    """从可读的种子缓存复制常用依赖到会话工作区本地仓库（best-effort、幂等）。
+    """从可读的种子缓存复制常用依赖到会话工作区 Maven home（best-effort、幂等）。
 
-    - 种子源：``seed_home`` > env ``GRAPE_MAVEN_SEED_HOME`` > ``~/.m2``；
+    - 种子源：``seed_home`` > env ``GRAPE_MAVEN_SEED_HOME`` > ``~/.m2``（= ``MAVEN_USER_HOME``）；
     - 依赖清单：``deps`` > env ``GRAPE_MAVEN_SEED_DEPS``（逗号分隔）> ``DEFAULT_SEED_DEPS``；
+      每项可写 ``(scope, rel)`` 指定锚点：``repository`` 相对 ``<home>/repository``，
+      ``home`` 相对 ``<home>``（wrapper 发行版缓存）；裸字符串按 ``repository`` 处理；
     - 目标已存在则跳过（幂等，不重复拷贝）；种子缺失则记 ``missing`` 不阻断；
     - 任何 IO 失败仅告警，不阻断会话（预热是加速，不是硬依赖）。
     """
@@ -164,21 +188,30 @@ def preseed_maven_repo(env: dict, workdir: str, *,
     if not workdir:
         return out
     repo = (env.get(ENV_MAVEN_REPO_LOCAL) or "").strip() or workspace_maven_repo_local(workdir)
+    home = (env.get(ENV_MAVEN_USER_HOME_GRAPE) or "").strip() or workspace_maven_home(workdir)
     out["target"] = repo
     seed_root = _resolve_seed_home(seed_home, env)
-    seed_repo = os.path.join(seed_root, MAVEN_REPO_DIRNAME)
-    out["seed"] = seed_repo
-    if not os.path.isdir(seed_repo):
-        log.info("maven preseed: seed repo not found, skip (%s)", seed_repo)
+    out["seed"] = seed_root
+    if not os.path.isdir(seed_root):
+        log.info("maven preseed: seed home not found, skip (%s)", seed_root)
         return out
+    # 按锚点区分源/目标根：repository -> <home>/repository，home -> <home>。
+    roots = {
+        SEED_SCOPE_REPOSITORY: (os.path.join(seed_root, MAVEN_REPO_DIRNAME), repo),
+        SEED_SCOPE_HOME: (seed_root, home),
+    }
     try:
         os.makedirs(repo, exist_ok=True)
+        if home and home != repo:
+            os.makedirs(home, exist_ok=True)
     except OSError as e:
-        log.warning("maven preseed: cannot create target repo %s: %s", repo, e)
+        log.warning("maven preseed: cannot create target home %s: %s", home, e)
         return out
-    for rel in _resolve_seed_deps(deps, env):
-        src = os.path.join(seed_repo, rel)
-        dst = os.path.join(repo, rel)
+    for dep in _resolve_seed_deps(deps, env):
+        scope, rel = _normalize_seed_dep(dep)
+        seed_base, target_base = roots.get(scope, roots[SEED_SCOPE_REPOSITORY])
+        src = os.path.join(seed_base, rel)
+        dst = os.path.join(target_base, rel)
         if not os.path.isdir(src):
             out["missing"].append(rel)
             continue
@@ -188,10 +221,10 @@ def preseed_maven_repo(env: dict, workdir: str, *,
             shutil.copytree(src, dst, dirs_exist_ok=True)
             out["copied"].append(rel)
         except Exception as e:  # noqa: BLE001 - 预热失败不阻断
-            log.warning("maven preseed: copy %s failed: %s", rel, e)
+            log.warning("maven preseed: copy %s:%s failed: %s", scope, rel, e)
     if out["copied"]:
         out["seeded"] = True
-        log.info("maven preseed: copied %s -> %s", out["copied"], repo)
+        log.info("maven preseed: copied %s -> %s", out["copied"], home)
     return out
 
 

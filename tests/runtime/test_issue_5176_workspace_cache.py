@@ -71,6 +71,23 @@ class TestInjectMavenEnv:
         assert env["GRAPE_MAVEN_REPO_READONLY"] == "true"
         assert "Read-only" in env["GRAPE_MAVEN_REPO_READONLY_REASON"]
 
+    def test_readonly_declared_user_home_rewritten_to_workspace(self, tmp_path, monkeypatch):
+        work = _maven_project(tmp_path)
+        declared = "/root/.m2"
+
+        def _probe(path):
+            return (False, "Read-only file system") if path == declared else (True, "")
+
+        monkeypatch.setattr(wce, "_probe_path_writable", _probe)
+        env = {"MAVEN_USER_HOME": declared}
+        wce.inject_maven_workspace_env(env, str(work))
+        ws_home = str(work / ".m2")
+        # 进程级 MAVEN_USER_HOME 必须改写为可写的工作区，否则 ./mvnw 仍写只读 /root/.m2/wrapper
+        assert env["MAVEN_USER_HOME"] == ws_home
+        assert env["GRAPE_MAVEN_USER_HOME"] == ws_home
+        assert f"-Dmaven.repo.local={work / '.m2' / 'repository'}" in env["MAVEN_OPTS"]
+        assert env.get("GRAPE_MAVEN_REPO_READONLY") is None
+
 
 class TestMaybeInject:
     def test_non_maven_project_untouched(self, tmp_path):
@@ -97,6 +114,28 @@ class TestPreseed:
             d.mkdir(parents=True)
             (d / "artifact.jar").write_text("jar", encoding="utf-8")
 
+    def _seed_home(self, root, rels):
+        # 真实布局：wrapper 发行版缓存位于 <MAVEN_USER_HOME>/wrapper，不在 repository/ 下
+        for rel in rels:
+            d = root / rel
+            d.mkdir(parents=True)
+            (d / "wrapper.jar").write_text("jar", encoding="utf-8")
+
+    def test_default_seed_uses_real_repository_and_home_layout(self, tmp_path):
+        work = _maven_project(tmp_path)
+        seed = tmp_path / "seed"
+        self._seed(seed, ["com/h2database/h2"])
+        self._seed_home(seed, ["wrapper"])
+        env = {}
+        wce.inject_maven_workspace_env(env, str(work))
+        out = wce.preseed_maven_repo(env, str(work), seed_home=str(seed))
+        assert out["seeded"] is True
+        assert sorted(out["copied"]) == ["com/h2database/h2", "wrapper"]
+        assert (work / ".m2" / "repository" / "com/h2database/h2" / "artifact.jar").is_file()
+        # wrapper 落在 <workdir>/.m2/wrapper（= MAVEN_USER_HOME/wrapper），而非 repository/wrapper
+        assert (work / ".m2" / "wrapper" / "wrapper.jar").is_file()
+        assert not (work / ".m2" / "repository" / "wrapper").exists()
+
     def test_copies_missing_dependencies(self, tmp_path):
         work = _maven_project(tmp_path)
         seed = tmp_path / "seed"
@@ -113,11 +152,12 @@ class TestPreseed:
     def test_idempotent_skips_existing(self, tmp_path):
         work = _maven_project(tmp_path)
         seed = tmp_path / "seed"
-        self._seed(seed, ["wrapper"])
+        self._seed_home(seed, ["wrapper"])
         env = {}
         wce.inject_maven_workspace_env(env, str(work))
-        wce.preseed_maven_repo(env, str(work), seed_home=str(seed), deps=["wrapper"])
-        out = wce.preseed_maven_repo(env, str(work), seed_home=str(seed), deps=["wrapper"])
+        deps = [("home", "wrapper")]
+        wce.preseed_maven_repo(env, str(work), seed_home=str(seed), deps=deps)
+        out = wce.preseed_maven_repo(env, str(work), seed_home=str(seed), deps=deps)
         assert out["copied"] == []
         assert out["seeded"] is False
 
