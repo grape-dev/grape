@@ -5,7 +5,8 @@
 `skill_id=0` 的节点（新建/存量场景都会产出），派发侧只能按名解析——三档同名时无法
 锁定档位，direct 链路更容易丢绑定（#617 官方检查器兜底 → #887 门禁误拒）。
 
-本脚本按与派发侧相同的解析口径（user→repo→official，`resolve_skill_id`）补 `skill_id`：
+本脚本按与派发侧相同的解析口径（repo→official；缺失时才显式落到 owner 可用的
+user 档，Issue #4040/#5187）补 `skill_id`：
 - 默认 dry-run：逐节点打印对照清单（表 / 行 / scene / tag / skill / 解析 id / 归属档），不写库；
 - `--apply` 才写库，幂等（已有非 0 skill_id 跳过；skill_id=0/缺省按名回填；解析不到保持原样）；
 - `--json` 输出结构化清单，便于人工确认后批量执行。
@@ -56,7 +57,7 @@ def _scan_row(table: str, row_id: int, ident: str, repo_key: str, uid: int,
               nodes_json: str) -> tuple:
     """返回 (changed, nodes, candidates)。candidates 为对照清单条目。"""
     from src.domains.mgmt.user.db import resolve_skill_id
-    from src.api.scene_skill_scope import _repo_owner_uid
+    from src.api.scene_skill_scope import repo_owner_uid
     try:
         nodes = json.loads(nodes_json or "[]")
     except Exception as e:
@@ -65,9 +66,9 @@ def _scan_row(table: str, row_id: int, ident: str, repo_key: str, uid: int,
     if not isinstance(nodes, list):
         return False, None, []
     # Issue #5187：显式 user 档绑定（owner 对仓库属主/操作者可用）也回填 skill_id。
-    # 归属账号候选：场景创建者/来源用户 + 仓库属主；取首个能按名命中 user 档的 id。
+    # 归属账号候选：场景创建者/来源用户 + 仓库属主。
     _uids = []
-    for _u in (int(uid or 0), int(_repo_owner_uid(repo_key or "") or 0)):
+    for _u in (int(uid or 0), int(repo_owner_uid(repo_key or "") or 0)):
         if _u and _u not in _uids:
             _uids.append(_u)
     changed = False
@@ -78,12 +79,17 @@ def _scan_row(table: str, row_id: int, ident: str, repo_key: str, uid: int,
         name = str(n.get("skill") or "").strip()
         if not name or n.get("skill_id"):
             continue
-        sid = 0
-        for _u in (_uids or [0]):
-            sid = int(resolve_skill_id(name, repo_key=repo_key or "",
-                                       user_id=_u, allow_user=True) or 0)
-            if sid:
-                break
+        # Issue #4040/#5187：与 fill_scene_nodes_skill_id 同口径——按名先只认
+        # repo→official，缺失才显式落到 owner 可用的 user 档（且必须命中 user 行）。
+        sid = int(resolve_skill_id(name, repo_key=repo_key or "",
+                                   user_id=0, allow_user=False) or 0)
+        if not sid:
+            for _u in (_uids or [0]):
+                _cand = int(resolve_skill_id(name, repo_key=repo_key or "",
+                                             user_id=_u, allow_user=True) or 0)
+                if _cand and _skill_scope(_cand) == "user":
+                    sid = _cand
+                    break
         candidates.append({"table": table, "row_id": row_id, "scene": ident,
                            "repo_key": repo_key, "tag": n.get("tag") or "",
                            "skill": name, "resolved_skill_id": sid,

@@ -2582,13 +2582,17 @@ def _scene_node_check(repo_key: str, issue_number, agent_name: str) -> dict:
     )
     from src.api.session_store import get_issue_scene
     _scene_id = "default"
+    _operator_id = ""
     try:
-        _sid, _ = get_issue_scene(repo_key, f"#{issue_number}")
+        _sid, _op_uid = get_issue_scene(repo_key, f"#{issue_number}")
         _scene_id = _sid or "default"
+        _operator_id = _op_uid or ""
     except Exception:
         _scene_id = "default"
+        _operator_id = ""
     try:
-        _res = resolve_scene_targets(_scene_id, repo_key=repo_key)
+        _res = resolve_scene_targets(_scene_id, repo_key=repo_key,
+                                     operator_id=_operator_id)
     except Exception:
         # 解析异常的空集合复用 resolver 空结果（键结构单一来源，不再散落字面量）
         _res = empty_scene_targets(_scene_id)
@@ -4759,7 +4763,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             {"skill": _pipe_skill, "skill_id": _node_sid,
                              "tag": agent_name, "id": agent_name},
                             repo_key, "repo",
-                            scene_id=_a2a_issue_scene)
+                            scene_id=_a2a_issue_scene,
+                            operator_id=_a2a_issue_uid or "")
                         if not _ev["ok"]:
                             _reason = _ev["reason"]
                             _fr = _fail_skill_resolve_event(

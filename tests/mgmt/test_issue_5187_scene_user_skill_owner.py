@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Issue #5187：repo 级场景按名绑定 user 级技能，owner 可用时放行 + 可操作修法。
 
 覆盖：
@@ -12,15 +11,16 @@
      owner 不可用则不回填（与判官口径一致）；
   R5 显式有效 skill_id 的 user 技能仍放行（回归 #4041）。
 """
+import json
 import os
 import sys
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 def _unique():
@@ -213,3 +213,112 @@ class TestExplicitSkillIdRegression:
             assert ev["source"] == "skill_id"
         finally:
             _rm_skill(s)
+
+def _stub_pool_capability(monkeypatch):
+    from src.domains.mgmt.routes import scenes as _scenes_mod
+
+    monkeypatch.setattr(
+        _scenes_mod._rt_scenes, "pool_capability_snapshot",
+        lambda role: (1, 1, True))
+
+
+def _scene_nodes(scene_id):
+    import json
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
+            (scene_id,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _cleanup_scene(scene_id):
+    with db_lock:
+        db.cursor().execute(
+            "DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
+        db.commit()
+
+
+class TestSaveValidationWiring:
+    """Spec-2 回归：保存校验与详情/派发同口径（scene_id + operator），
+    创建者（非仓库属主）本人的 user 技能保存不再 400，且存名必存 id。"""
+
+    def test_create_scene_allows_member_owned_user_skill(self, monkeypatch):
+        _stub_pool_capability(monkeypatch)
+        from src.domains.mgmt.routes.scenes import (
+            CreateSceneRequest,
+            SceneNodeInput,
+            create_scene,
+        )
+        repo_owner_name = f"rowner5187-{_unique()}"
+        member_name = f"member5187-{_unique()}"
+        repo_owner_uid = _mk_account(repo_owner_name)
+        member_uid = _mk_account(member_name)
+        repo_key = _repo_key(repo_owner_name)
+        owner_part, repo_part = repo_key.split(":", 1)[1].split("/")
+        scene_id = f"sc5187_{_unique()}"
+        sname = f"usk5187_{_unique()}"
+        try:
+            sid = _mk_skill("user", member_uid, sname)
+            body = CreateSceneRequest(
+                scene_id=scene_id, name=scene_id,
+                nodes=[SceneNodeInput(id="issue", tag="issue", skill=sname)])
+            # 操作者是成员（非仓库属主）；修复前保存校验无 operator/scene_id → 400。
+            create_scene(body, user={"username": member_name, "id": int(member_uid)},
+                         repo=f"{owner_part}/{repo_part}")
+            nodes = _scene_nodes(scene_id)
+            assert nodes and int(nodes[0].get("skill_id") or 0) == sid, (
+                f"保存后应固化 user skill_id={sid}, got={nodes}")
+        finally:
+            _cleanup_scene(scene_id)
+            _rm_skill(sname)
+            _rm_account(member_uid)
+            _rm_account(repo_owner_uid)
+
+    def test_validate_rejects_when_operator_not_owner(self):
+        from fastapi import HTTPException
+
+        from src.domains.mgmt.routes.scenes import _validate_scene_skill_scope
+        repo_owner_uid = _mk_account(f"rowner5187-{_unique()}")
+        other_uid = _mk_account(f"other5187-{_unique()}")
+        repo_key = _repo_key(f"ro5187-{_unique()}")
+        sname = f"usk5187_{_unique()}"
+        try:
+            _mk_skill("user", "987654", sname)
+            with pytest.raises(HTTPException) as ei:
+                _validate_scene_skill_scope(
+                    [{"id": "issue", "tag": "issue", "skill": sname}],
+                    repo_key, scene_id="sc-x", operator_id=other_uid)
+            assert ei.value.status_code == 400
+        finally:
+            _rm_skill(sname)
+            _rm_account(repo_owner_uid)
+            _rm_account(other_uid)
+
+
+class TestBackfillPriority:
+    """Spec-3 回归：同名 repo + user 档并存时，存量回填必须优先 repo（#4040）。"""
+
+    def test_repo_scope_wins_over_same_name_user_scope(self):
+        import importlib.util
+        import os as _os
+        path = _os.path.join(_os.path.dirname(__file__), "..", "..",
+                             "scripts", "backfill_scene_nodes_skill_id.py")
+        spec = importlib.util.spec_from_file_location("bf5187", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        repo_key = _repo_key(f"o5187-{_unique()}")
+        sname = f"dup5187_{_unique()}"
+        uid = _mk_account(f"op5187-{_unique()}")
+        try:
+            repo_sid = _mk_skill("repo", repo_key, sname)
+            user_sid = _mk_skill("user", uid, sname)
+            changed, nodes, cands = mod._scan_row(
+                "devops_pipeline_scene", 1, "sc-1", repo_key, int(uid),
+                json.dumps([{"id": "issue", "tag": "issue", "skill": sname}]))
+            assert changed is True
+            assert nodes[0]["skill_id"] == repo_sid
+            assert nodes[0]["skill_id"] != user_sid
+            assert cands[0]["scope"] == "repo"
+        finally:
+            _rm_skill(sname)
+            _rm_account(uid)

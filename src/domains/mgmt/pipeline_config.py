@@ -921,8 +921,8 @@ def _fill_explicit_user_skill_id(name: str, repo_key: str, user_id: int,
     owner 等于操作者或仓库属主账号时才认定是显式绑定，避免同名个人档被隐式绑定。
     """
     try:
-        from src.api.scene_skill_scope import owner_available, _repo_owner_uid
-        _op = str(user_id or "") or _repo_owner_uid(repo_key)
+        from src.api.scene_skill_scope import owner_available, repo_owner_uid
+        _op = str(user_id or "") or repo_owner_uid(repo_key)
         if not _op:
             return 0
         _sid = int(resolver(name, repo_key=repo_key or "",
