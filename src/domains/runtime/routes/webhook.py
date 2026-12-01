@@ -3272,6 +3272,14 @@ def a2a_status_endpoint(request: Request,
             })
 
     # 鉴权：与 POST /api/a2a 同口径（用户级身份校验托管仓库 / 内部 bot、会话 token）
+    # Issue #5193（有意限定会话通道）：JWT/API-Key 是用户级身份，仓库归属严格取
+    # `get_managed_repos`（本人托管列表）。受理事件证据命中的通常是「未落
+    # managed_repos 行但 handoff 已受理」的仓库——它本就不属于任何用户的托管列表，
+    # 只有携带该仓库 repo 作用域会话/bot token 的执行侧通道能证明「我就在这个仓库
+    # 工作」。若对 JWT/API-Key 放行事件证据仓库，任意登录用户仅凭 owner/repo 猜键
+    # 即可读取未注册仓库的历史 A2A 交接（含 payload 上下文），构成跨租户信息泄露。
+    # 因此「同一 repository status 可查到交办事件」仅在会话/bot 通道成立，JWT/API-Key
+    # 仍走 managed_repos 归属校验（见测试 test_status_real_jwt_channel_requires_managed_repo）。
     if user and is_jwt_or_api_key(user):
         from src.domains.mgmt.public import get_managed_repos
         managed = {r.get("repo_key") for r in get_managed_repos(user.get("id") or 0)}
@@ -3833,26 +3841,21 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # 「查不到也当已注册」——未注册键就此进入派发，必然上游 404 且被 defer 吞掉）。
     # 现在异常 → 按未注册处理并要求正向证据（探测 ok 才补录），错误码
     # A2A_MANAGED_LOOKUP_FAILED 落进事件终态供运维区分「读口故障」与「真的没注册」。
+    # Issue #5193：受理事件证据只用于**读侧** status 认「handoff 已受理过」；写侧
+    # handoff 仍必须做实时可达性探测——否则已下线/移除的仓库只要留有历史受理事件
+    # 就会被继续受理新交办（blast radius）。证据新鲜度不设窗口，探测即实时判在/不在。
     _repo_unregistered = False
     _repo_registry_error = ""
-    from src.domains.runtime.a2a_repo_scope import (
-        RESOLUTION_SOURCE_EVENT_EVIDENCE as _RES_SRC_EVENT,
-    )
-    if _a2a_resolution_source == _RES_SRC_EVENT:
-        # Issue #5193：handoff 已受理过的仓库（存在被受理的 A2A 事件）= 已知目标，
-        # 与 status 侧共用同一证据判定，不再要求 managed_repos 行/重复外呼探测。
-        log.info(f"A2A: repo known via accepted a2a event evidence: {repo_key}")
-    else:
-        try:
-            from src.domains.mgmt import public as _mg_pub_mr
-            if not _mg_pub_mr.repo_registered_any(repo_key):
-                _repo_unregistered = True
-                log.info(f"A2A: repo not in managed_repos, require reachability evidence before dispatch: {repo_key}")
-        except Exception as _mr_e:
+    try:
+        from src.domains.mgmt import public as _mg_pub_mr
+        if not _mg_pub_mr.repo_registered_any(repo_key):
             _repo_unregistered = True
-            _repo_registry_error = A2A_TARGET_LOOKUP_FAILED
-            log.warning(f"A2A #4091: managed_repos existence check failed (fail-closed, "
-                        f"reachability evidence required): {repo_key}: {_mr_e}")
+            log.info(f"A2A: repo not in managed_repos, require reachability evidence before dispatch: {repo_key}")
+    except Exception as _mr_e:
+        _repo_unregistered = True
+        _repo_registry_error = A2A_TARGET_LOOKUP_FAILED
+        log.warning(f"A2A #4091: managed_repos existence check failed (fail-closed, "
+                    f"reachability evidence required): {repo_key}: {_mr_e}")
 
     # ── Issue #544 L2：幂等键（来源 task_id + 目标角色派生）──
     # 同仓同键的重复 A2A 请求直接返回已有事件（不创建新事件、不重复派发），

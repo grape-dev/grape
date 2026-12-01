@@ -391,8 +391,13 @@ def find_event_by_idempotency_key(repo_key: str, idempotency_key: str) -> dict |
 
 
 #: 不计入「已被受理」的证据事件状态（失败/跳过/取消/超时/阻塞均不代表交办成功）。
-_A2A_REJECTED_EVENT_STATUSES = (
-    "failed", "skipped", "cancelled", "timeout_failed", "blocked")
+#: 从 kernel 单一终态词表 ``TERMINAL_TASK_STATUSES`` 派生，再补齐 events 域专用别名：
+#: - ``timeout``：``events.status`` 的超时终态（见本模块 ``append_event`` 的终态集，
+#:   ``timeout_failed`` 仅是 ``agent_tasks`` 词表，不是 events.status 枚举值）；
+#: - ``skipped``：事件级跳过（与 ``_GUARD_TERMINAL_EVENT_STATUSES`` 对齐）。
+#: 这样 ``events``/``agent_tasks`` 两套词表的终态不再各维护一份、漏掉 ``timeout``。
+_A2A_REJECTED_EVENT_STATUSES = tuple(sorted(
+    (set(TERMINAL_TASK_STATUSES) - {"completed"}) | {"timeout", "skipped"}))
 
 
 def find_accepted_a2a_repo_key(repo_keys) -> str:

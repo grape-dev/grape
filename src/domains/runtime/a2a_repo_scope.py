@@ -158,8 +158,12 @@ class RepoKeyResolution:
 
 
 def resolve_a2a_repo_scope(repository: str) -> RepoKeyResolution:
-    """A2A 目标仓解析单点（POST /api/a2a、GET /api/a2a/status 共用）。"""
-    return RepoKeyResolution.resolve(repository)
+    """``legacy`` 别名：仅保留给旧测试/旧 import，生产路径一律走 :func:`resolve_a2a_target`。
+
+    Issue #5193：为避免「解析单点」名义下重新引入 status / handoff 双入口分叉，
+    本函数直接委托规范实现（含受理事件证据判定），不要在新代码里调用它。
+    """
+    return resolve_a2a_target(repository)
 
 
 def resolve_a2a_target(repository: str) -> RepoKeyResolution:
@@ -177,13 +181,10 @@ def resolve_a2a_target(repository: str) -> RepoKeyResolution:
     resolution = RepoKeyResolution.resolve(repository)
     if resolution.resolved or not resolution.repository:
         return resolution
-    try:
-        from src.domains.runtime.event_store import find_accepted_a2a_repo_key
-        hit_key = find_accepted_a2a_repo_key(resolution.candidates)
-    except Exception as exc:  # 读口异常：不把「有证据」误判成「未托管」
-        log.warning(f"A2A target resolution: accepted-event evidence lookup failed "
-                    f"for {resolution.repository!r}: {exc}")
-        return resolution
+    # ``find_accepted_a2a_repo_key`` 自身已吞读口异常并返回空串（fail-closed，
+    # 不把「读口故障」误判成「有证据」），此处无需再包 try/except。
+    from src.domains.runtime.event_store import find_accepted_a2a_repo_key
+    hit_key = find_accepted_a2a_repo_key(resolution.candidates)
     if not hit_key:
         return resolution
     return RepoKeyResolution(

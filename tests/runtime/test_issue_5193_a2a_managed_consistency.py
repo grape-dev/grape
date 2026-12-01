@@ -65,7 +65,7 @@ def _seed_accepted_event(repo_key: str = REPO_KEY, status: str = "running",
         payload={"a2a_trace": True, "repository": REPO, "issue_number": ISSUE})
 
 
-def _status(client, repository: str = REPO, monkeypatch=None):
+def _status(client, repository: str = REPO):
     return client.get("/api/a2a/status",
                       params={"repository": repository, "issue_number": ISSUE})
 
@@ -85,8 +85,8 @@ def test_event_evidence_resolves_previously_handed_off_repo():
 
 
 def test_failed_or_skipped_event_is_not_acceptance_evidence():
-    """失败/跳过事件不代表交办成功 → 不构成托管证据，仍按未托管报错。"""
-    for st in ("failed", "skipped", "cancelled"):
+    """失败/跳过/取消/超时/阻塞事件不代表交办成功 → 不构成托管证据，仍按未托管报错。"""
+    for st in ("failed", "skipped", "cancelled", "timeout", "timeout_failed", "blocked"):
         _seed_accepted_event(status=st)
     res = resolve_a2a_target(REPO)
     assert res.resolved is False
@@ -114,6 +114,54 @@ def test_status_finds_event_for_handed_off_repo_without_managed_row(monkeypatch)
     assert data["found"] is True
     assert data["repository"] == REPO
     assert data["events"] and data["events"][0]["seq"] > 0
+
+
+def test_status_real_jwt_channel_still_requires_managed_repo(monkeypatch):
+    """真实 JWT/API-Key 鉴权分支：未进 managed_repos 的仓库（即便有事件证据）→ 403。
+
+    受理事件证据只对携带该仓库 repo 作用域会话/bot token 的执行侧通道放行；
+    JWT/API-Key 用户级身份仍按 `get_managed_repos` 归属校验，防止任意登录用户
+    凭 owner/repo 猜键读取未注册仓库的历史交接（跨租户信息泄露）。
+    """
+    _seed_accepted_event()
+    from src.domains.runtime.routes import webhook
+    from src.domains.mgmt import public as mgmt_public
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(webhook, "is_jwt_or_api_key", lambda _u: True)
+    monkeypatch.setattr(mgmt_public, "get_managed_repos", lambda _uid: [])
+    with pytest.raises(HTTPException) as ei:
+        webhook.a2a_status_endpoint(
+            None, repository=REPO, issue_number=ISSUE, user={"id": 1})
+    assert ei.value.status_code == 403
+    assert ei.value.detail["reason_code"] == "repo_forbidden"
+
+
+def test_handoff_event_evidence_still_requires_reachability_probe(monkeypatch):
+    """写侧 handoff：即便有受理事件证据，仍需实时可达性探测，不放行已下线仓库。"""
+    _seed_accepted_event()
+    from src.domains.runtime.routes import webhook
+    from src.domains.mgmt import public as mgmt_public
+    from fastapi import HTTPException
+    import asyncio
+
+    monkeypatch.setattr(mgmt_public, "repo_registered_any", lambda _rk: False)
+    monkeypatch.setattr(webhook, "_authorize_a2a",
+                        lambda request, repo_key: {"user_id": 1, "username": "u"})
+    probed = {"n": 0}
+
+    def _probe(_repo_key, _hint=None):
+        probed["n"] += 1
+        return "no_token"
+
+    monkeypatch.setattr(webhook, "_a2a_repo_fallback_check", _probe)
+    body = webhook.A2AHandoffBody(agent="coding", payload={
+        "repository": REPO, "issue_number": ISSUE,
+        "context": "review", "account": "songspace"})
+    with pytest.raises(HTTPException) as ei:
+        asyncio.run(webhook.a2a_endpoint(None, body, None))
+    assert probed["n"] == 1, "event evidence must NOT skip reachability probe on handoff"
+    assert ei.value.detail["error_code"] == A2A_TARGET_NOT_MANAGED
 
 
 # ── 3. 真未托管：两侧一致报错 + 候选键可解释 ───────────────────────────────
