@@ -1807,6 +1807,58 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
     return cleaned, failed
 
 
+def _prune_issue_archive_retention(workspace: str | None = None,
+                                   now: float | None = None) -> dict:
+    """worktree 归档跨 issue 回收（Issue #5263）：per-issue 段 + 整目录段两段统计。
+
+    复用 canonical 实现（``worktree_guard``），sweeper 不另立口径：
+
+    - **per-issue 段**：``_prune_archive_snapshots``（每 issue 保留最新 N 份，
+      ``GRAPE_WORKTREE_ARCHIVE_KEEP``，语义不变）；
+    - **整目录段**：``archive_recycle_once``（超 TTL 整目录删除 +
+      ``shutil.disk_usage`` 比例容量兜底，删除前三重活性校验——无活跃任务 /
+      未被 /proc/*/cwd 引用 / mtime 未回写）。
+
+    返回 ``{"per_issue_dirs", "per_issue_bytes", "issue_dirs", "issue_bytes",
+    "ttl_dirs", "ttl_bytes", "cap_dirs", "cap_bytes", "failed"}``，调用方按两段
+    打印回收量（不再恒输出 0MB）。
+    """
+    res = {"per_issue_dirs": 0, "per_issue_bytes": 0, "issue_dirs": 0,
+           "issue_bytes": 0, "ttl_dirs": 0, "ttl_bytes": 0, "cap_dirs": 0,
+           "cap_bytes": 0, "failed": 0}
+    from src.domains.runtime.engine import worktree_guard
+    roots: set = set()
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
+        roots.add(os.path.dirname(issue_dir))   # archive root（多 issue 去重）
+        try:
+            res["per_issue_dirs"] += worktree_guard._prune_archive_snapshots(
+                issue_dir)
+        except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
+            res["failed"] += 1
+            log.warning(f"sweeper archive keep prune failed {issue_dir}: {e}")
+    for root in sorted(roots):
+        try:
+            stats = worktree_guard.archive_recycle_once(root, now=now)
+        except Exception as e:  # noqa: BLE001 - 单 root 失败不阻断其余回收
+            res["failed"] += 1
+            log.warning(f"sweeper archive recycle failed {root}: {e}")
+            continue
+        res["ttl_dirs"] += stats.get("ttl_dirs", 0)
+        res["ttl_bytes"] += stats.get("ttl_bytes", 0)
+        res["cap_dirs"] += stats.get("cap_dirs", 0)
+        res["cap_bytes"] += stats.get("cap_bytes", 0)
+    res["issue_dirs"] = res["ttl_dirs"] + res["cap_dirs"]
+    res["issue_bytes"] = res["ttl_bytes"] + res["cap_bytes"]
+    if res["per_issue_dirs"]:
+        log.info(f"sweeper archive per-issue snapshots pruned "
+                 f"{res['per_issue_dirs']} snapshot(s)")
+    if res["issue_dirs"]:
+        log.info(f"sweeper archive issue dirs pruned {res['issue_dirs']} "
+                 f"dir(s) {res['issue_bytes']}B "
+                 f"(ttl={res['ttl_dirs']} capacity={res['cap_dirs']})")
+    return res
+
+
 def _build_cache_root() -> str:
     env = (os.environ.get("SWEEPER_BUILD_CACHE_ROOT") or "").strip()
     if env:
@@ -2016,14 +2068,22 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
     return cleaned
 
 
+def _dict_retention_counts(res: dict) -> tuple:
+    """``_prune_issue_archive_retention`` 的 dict 结果折算成 (cleaned, failed)。"""
+    cleaned = int(res.get("per_issue_dirs", 0)) + int(res.get("issue_dirs", 0))
+    return cleaned, int(res.get("failed", 0))
+
+
 def sweep_disk_retention_once() -> dict:
-    """一轮 bundle/构建缓存回收；失败即摘流，成功即恢复。
+    """一轮 bundle/构建缓存/归档跨 issue 回收；失败即摘流，成功即恢复。
 
     返回 ``{"cleaned": int, "failed": int, "state": str}``。
     """
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
-                     ("build_cache", _prune_build_cache_retention)):
+                     ("build_cache", _prune_build_cache_retention),
+                     ("issue_archive", lambda: _dict_retention_counts(
+                         _prune_issue_archive_retention()))):
         try:
             _c, _f = fn()
             cleaned += _c

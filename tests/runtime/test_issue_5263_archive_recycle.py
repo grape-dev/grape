@@ -189,13 +189,9 @@ class TestCapacityEnforce:
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0
         # 3 个 issue 目录各 ~50KB，总 150KB；ratio=0.05、total=2MB → 阈值 100KB
-        for i, issue in enumerate(("a1", "b2", "c3")):
-            if issue == "a1":
-                _stamp_issue(root, issue, now - 3 * DAY, size=50 * 1024)
-            elif issue == "b2":
-                _stamp_issue(root, issue, now - 2 * DAY, size=50 * 1024)
-            else:
-                _stamp_issue(root, issue, now - 1 * DAY, size=50 * 1024)
+        _stamp_issue(root, "101", now - 3 * DAY, size=50 * 1024)
+        _stamp_issue(root, "202", now - 2 * DAY, size=50 * 1024)
+        _stamp_issue(root, "303", now - 1 * DAY, size=50 * 1024)
 
         class _U:
             total = 2 * 1024 * 1024
@@ -206,16 +202,16 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
         dirs, nbytes = wg._enforce_archive_capacity(root, now=now)
-        assert dirs == 1                    # 只删最旧的 a1 即回落到 100KB
+        assert dirs == 1                    # 只删最旧的 101 即回落到 100KB
         assert nbytes > 0
-        assert not os.path.exists(os.path.join(root, "a1"))
-        assert os.path.isdir(os.path.join(root, "b2"))
-        assert os.path.isdir(os.path.join(root, "c3"))
+        assert not os.path.exists(os.path.join(root, "101"))
+        assert os.path.isdir(os.path.join(root, "202"))
+        assert os.path.isdir(os.path.join(root, "303"))
 
     def test_under_ratio_noop(self, tmp_path, monkeypatch):
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0
-        _stamp_issue(root, "a1", now - 3 * DAY, size=1024)
+        _stamp_issue(root, "404", now - 3 * DAY, size=1024)
 
         class _U:
             total = 2 * 1024 * 1024
@@ -226,34 +222,33 @@ class TestCapacityEnforce:
 
         dirs, _ = wg._enforce_archive_capacity(root, now=now)
         assert dirs == 0
-        assert os.path.isdir(os.path.join(root, "a1"))
+        assert os.path.isdir(os.path.join(root, "404"))
 
     def test_active_skipped_but_eviction_continues(self, tmp_path, monkeypatch):
         """最旧目录活跃 → 跳过它继续淘汰次旧，直到回落。"""
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0
-        _stamp_issue(root, "old-active", now - 3 * DAY, size=50 * 1024)
-        _stamp_issue(root, "mid", now - 2 * DAY, size=50 * 1024)
-        _stamp_issue(root, "new", now - 1 * DAY, size=50 * 1024)
+        _stamp_issue(root, "501", now - 3 * DAY, size=50 * 1024)
+        _stamp_issue(root, "502", now - 2 * DAY, size=50 * 1024)
+        _stamp_issue(root, "503", now - 1 * DAY, size=50 * 1024)
 
         class _U:
             total = 2 * 1024 * 1024
             used = 0
             free = total
         monkeypatch.setattr(wg.shutil, "disk_usage", lambda p: _U())
-        monkeypatch.setattr(wg, "_active_issue_keys",
-                            lambda: (True, {"old-active"}))
+        monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, {"501"}))
 
         dirs, _ = wg._enforce_archive_capacity(root, now=now)
         assert dirs == 1
-        assert os.path.isdir(os.path.join(root, "old-active"))
-        assert not os.path.exists(os.path.join(root, "mid"))
-        assert os.path.isdir(os.path.join(root, "new"))
+        assert os.path.isdir(os.path.join(root, "501"))
+        assert not os.path.exists(os.path.join(root, "502"))
+        assert os.path.isdir(os.path.join(root, "503"))
 
     def test_ratio_env_override_and_zero_disables(self, tmp_path, monkeypatch):
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0
-        _stamp_issue(root, "a1", now - 1 * DAY, size=10 * 1024)
+        _stamp_issue(root, "601", now - 1 * DAY, size=10 * 1024)
 
         class _U:
             total = 100 * 1024
@@ -263,12 +258,12 @@ class TestCapacityEnforce:
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO", "0")
         assert wg._enforce_archive_capacity(root, now=now)[0] == 0
-        assert os.path.isdir(os.path.join(root, "a1"))
+        assert os.path.isdir(os.path.join(root, "601"))
 
     def test_probe_failure_noop(self, tmp_path, monkeypatch):
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0
-        _stamp_issue(root, "a1", now - 9 * DAY, size=50 * 1024)
+        _stamp_issue(root, "701", now - 9 * DAY, size=50 * 1024)
 
         class _U:
             total = 1024
@@ -279,7 +274,7 @@ class TestCapacityEnforce:
 
         dirs, _ = wg._enforce_archive_capacity(root, now=now)
         assert dirs == 0
-        assert os.path.isdir(os.path.join(root, "a1"))
+        assert os.path.isdir(os.path.join(root, "701"))
 
 
 class TestRecycleOnce:
@@ -287,8 +282,8 @@ class TestRecycleOnce:
         """archive_recycle_once 返回 TTL 段与容量段两段独立计数。"""
         root = str(tmp_path / "archive")
         now = 2_000_000_000.0
-        _stamp_issue(root, "expired", now - 9 * DAY, size=2048)
-        _stamp_issue(root, "fresh", now - 1 * DAY, size=2048)
+        _stamp_issue(root, "8001", now - 9 * DAY, size=2048)
+        _stamp_issue(root, "8002", now - 1 * DAY, size=2048)
 
         class _U:
             total = 2 * 1024 * 1024
@@ -302,15 +297,17 @@ class TestRecycleOnce:
         assert stats["ttl_dirs"] == 1 and stats["ttl_bytes"] > 0
         assert stats["cap_dirs"] == 0          # 删后未超比例
         assert stats["active_probe_ok"] is True
-        assert not os.path.exists(os.path.join(root, "expired"))
-        assert os.path.isdir(os.path.join(root, "fresh"))
+        assert not os.path.exists(os.path.join(root, "8001"))
+        assert os.path.isdir(os.path.join(root, "8002"))
 
 
 class TestSweeperWiring:
     def test_sweeper_returns_two_segment_counts(self, tmp_path, monkeypatch):
         """cleanup._prune_issue_archive_retention：per-issue 段与整目录段分别可断言。"""
+        import time
         from src.domains.runtime.engine import cleanup
 
+        now = time.time()          # 真实 now：per-issue 段删快照会把目录 mtime 刷到当前刻
         ws = str(tmp_path)
         root = os.path.join(ws, "gitcode", "o", "r", ".grape", "archive")
         # issue 1：3 份快照（per-issue 段会删 1 份），目录 fresh
@@ -321,16 +318,17 @@ class TestSweeperWiring:
         # issue 9999：超 TTL，单份快照
         d2 = os.path.join(root, "9999")
         _write(os.path.join(d2, "20261120T000000Z-bbbb0001", "worktree.bundle"), 100)
-        old = 2_000_000_000.0 - 9 * DAY
+        old = now - 9 * DAY
         os.utime(d2, (old, old))
-        os.utime(d1, (2_000_000_000.0, 2_000_000_000.0))
+        os.utime(d1, (now, now))
 
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_KEEP", "2")
         monkeypatch.setenv("GRAPE_WORKTREE_ARCHIVE_TTL_DAYS", "7")
         monkeypatch.setattr(wg, "_active_issue_keys", lambda: (True, set()))
 
-        res = cleanup._prune_issue_archive_retention(ws, now=2_000_000_000.0)
+        res = cleanup._prune_issue_archive_retention(ws, now=now)
         assert res["per_issue_dirs"] == 1       # issue 1 的旧快照
         assert res["issue_dirs"] == 1           # issue 9999 整目录
         assert res["issue_bytes"] > 0
+        assert os.path.isdir(d1)                # fresh 目录（mtime 被刷新）不整删
         assert not os.path.exists(d2)

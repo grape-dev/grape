@@ -850,7 +850,307 @@ def _archive_keep_limit() -> int:
     except ValueError:
         return _ARCHIVE_KEEP_DEFAULT
 
+
+# ===========================================================================
+# Issue #5263：worktree archive 跨 issue 整目录回收（TTL + 容量兜底）
+# ===========================================================================
+# 背景：per-issue 快照淘汰（_prune_archive_snapshots）只在单个 issue 目录内保留
+# 最新 N 份，跨 issue 无任何回收——每个历史 issue 目录恒留至少一份 bundle，总量 =
+# 单份体积 × 历史 issue 数单调增长至盘满（实测 98 个目录约 4GB，30 天写满 78G 盘）。
+# 本段补 issue 目录级回收：超 TTL 整目录删除 + 容量兜底按 mtime 由旧到新淘汰。
+
+# issue 目录级 TTL（天）：超期且无活跃任务、未被 /proc/*/cwd 引用 → 删除整个 issue
+# 目录。7 天 = 归档排查窗口（#2041 机器可读记录只告知一次，bundle 恢复排查集中
+# 在任务后短期内）；调整走 GRAPE_WORKTREE_ARCHIVE_TTL_DAYS（env 覆盖优先，<=0 关闭）。
+_ARCHIVE_TTL_DAYS_DEFAULT = 7
+# 容量兜底比例：archive 总量占 shutil.disk_usage().total 超过该比例 → 按 issue
+# 目录 mtime 由旧到新整目录淘汰直至回落。比例而非绝对值适配 40G/78G 等不同盘型；
+# 调整走 GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO（env 覆盖优先，<=0 关闭）。
+_ARCHIVE_CAPACITY_RATIO_DEFAULT = 0.05
+# 活跃任务状态集合：与 cleanup 侧「活跃」口径一致（queued/dispatched/running）——
+# dispatched（已派发未建会话）同样是「即将写归档」的活跃态，少列会误删。
+_ARCHIVE_ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running")
+
+
+def _archive_ttl_days() -> float:
+    raw = (os.environ.get("GRAPE_WORKTREE_ARCHIVE_TTL_DAYS") or "").strip()
+    if not raw:
+        return float(_ARCHIVE_TTL_DAYS_DEFAULT)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(_ARCHIVE_TTL_DAYS_DEFAULT)
+
+
+def _archive_capacity_ratio() -> float:
+    raw = (os.environ.get("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO") or "").strip()
+    if not raw:
+        return _ARCHIVE_CAPACITY_RATIO_DEFAULT
+    try:
+        v = float(raw)
+        return v if v >= 0 else _ARCHIVE_CAPACITY_RATIO_DEFAULT
+    except ValueError:
+        return _ARCHIVE_CAPACITY_RATIO_DEFAULT
+
+
+def _active_issue_keys() -> tuple:
+    """(探测是否成功, 活跃 issue key 集合)。
+
+    读侧走免锁通道 ``bulk_read.reader()``（对齐 cleanup._query_active_task_ids，
+    持 db_lock 会让心跳/claim 路径排队）。两类失败分开：
+
+    - **缺表/缺列**（``missing_schema``）：worker 本地库无 agent_tasks 表 = 本机
+      没有活跃任务概念（非故障）→ ``(True, set())``，继续回收；
+    - **其它异常**（连接/权限/锁超时）：真故障 → ``(False, set())``，调用方本轮
+      不删任何目录（fail-closed，绝不把「查不到」当「没有活跃任务」）。
+    """
+    keys: set = set()
+    try:
+        from src.kernel.bulk_read import reader
+        with reader() as c:
+            ph = ",".join("?" * len(_ARCHIVE_ACTIVE_TASK_STATUSES))
+            c.execute(f"SELECT DISTINCT issue_id FROM agent_tasks "
+                      f"WHERE status IN ({ph})", _ARCHIVE_ACTIVE_TASK_STATUSES)
+            keys = {str(r[0]).lstrip("#") for r in c.fetchall() if r and r[0]}
+        return True, keys
+    except Exception as e:  # noqa: BLE001 - 探测失败按真故障 fail-closed
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.debug("worktree reset guard: local agent_tasks unavailable, "
+                      f"treating as 'no active tasks': {e}")
+            return True, keys
+        log.warning(f"worktree reset guard: active-issue lookup failed: {e}")
+        return False, keys
+
+
+def _archive_dir_in_use(path: str) -> bool:
+    """目录是否被任何进程的 cwd 引用（realpath 位于其下，含等于）。
+
+    扫描异常（/proc 不可读、权限拒绝）**必须按「在用」返回**：把探测失败当
+    「无引用」会在回收窗口内删掉正在使用的目录，保守跳过才是安全姿态。
+    ``/proc`` 本身不存在（非 Linux）→ 无引用概念，返回 False。
+    """
+    try:
+        entries = os.listdir("/proc")
+    except Exception:  # noqa: BLE001 - 非 Linux / proc 不可见 → 无引用可判
+        return False
+    target = os.path.realpath(path)
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            cwd = os.path.realpath(f"/proc/{name}/cwd")
+        except Exception:  # noqa: BLE001 - 僵尸/无权限进程 → 该进程无 cwd 可判
+            continue
+        if cwd == target or cwd.startswith(target.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _issue_dir_size_bytes(path: str) -> int:
+    """目录体积（best-effort；读不了的条目按 0 计，不阻断回收）。"""
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                continue
+    return total
+
+
+def _iter_issue_archive_dirs(archive_root: str) -> list:
+    """archive 根下一层 issue 目录 [(name, path, mtime)]（mtime 升序）。
+
+    issue 目录名口径与归档写入侧（``reset_record_path``）一致：数字 issue 号、
+    ``pr_<num>_<uuid>``（PR 订阅伪 issue_id / issue-less PR 归档键 ``pr-<n>``）
+    都可能出现；文件与其它名目录（运维手工物）一律不碰。mtime 读失败 → 跳过该
+    目录（无法判过期就不删，保守）。
+    """
+    out: list = []
+    try:
+        names = os.listdir(archive_root)
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(archive_root, name)
+        if not os.path.isdir(path):
+            continue
+        if not (name.isdigit() or name.startswith("pr_") or name.startswith("pr-")):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError as e:
+            log.debug(f"worktree reset guard: archive dir mtime unreadable, "
+                      f"skip {path}: {e}")
+            continue
+        out.append((name, path, mtime))
+    out.sort(key=lambda t: t[2])   # 旧 → 新
+    return out
+
+
+def _archive_dir_deletable(name: str, path: str, mtime_seen: float,
+                           active_keys: set) -> tuple:
+    """删除前三重活性校验（TTL/容量两路共用），返回 (可删, 跳过原因)。
+
+    ① 该 issue 无 queued/dispatched/running 任务（目录名即 issue key，active_keys
+       已含 ``#`` 归一）；② 目录未被任何 /proc/*/cwd 引用；③ 删除前重读 mtime 与
+       首读一致——窗口期内新归档写入 / reset record 落盘都会刷新目录 mtime，
+       首读值过期说明有活跃回写，跳过等下一轮。
+    """
+    if name in active_keys:
+        return False, "skipped_active"
+    if _archive_dir_in_use(path):
+        return False, "skipped_in_use"
+    try:
+        if os.path.getmtime(path) != mtime_seen:
+            return False, "skipped_touched"
+    except OSError:
+        return False, "skipped_touched"
+    return True, ""
+
+
+def _prune_expired_issue_archives(archive_root: str, ttl_days: float | None = None,
+                                  active: tuple | None = None,
+                                  now: float | None = None) -> tuple:
+    """超 TTL 的 issue 归档目录整目录删除，返回 (删除目录数, 回收字节数)。
+
+    - ``ttl_days`` 缺省读 ``GRAPE_WORKTREE_ARCHIVE_TTL_DAYS``（默认 7）；<=0 关闭；
+    - 目录 mtime 作 last-touch（新快照 / reset record 写入都会刷新，回写活跃即
+      自动续期）；超期目录逐个过三重活性校验，任一不满足跳过并计数（原因入日志）；
+    - 活跃探测失败（``_active_issue_keys`` 返回 ok=False）→ 本轮 0 删除。
+    """
+    if not archive_root or not os.path.isdir(archive_root):
+        return 0, 0
+    _ttl = _archive_ttl_days() if ttl_days is None else float(ttl_days)
+    if _ttl <= 0:
+        return 0, 0
+    if active is None:
+        active = _active_issue_keys()
+    ok, active_keys = active
+    if not ok:
+        return 0, 0
+    if now is None:
+        import time
+        now = time.time()
+    removed = bytes_freed = 0
+    skipped: dict = {}
+    for name, path, mtime in _iter_issue_archive_dirs(archive_root):
+        if now - mtime <= _ttl * 86400.0:
+            continue
+        deletable, reason = _archive_dir_deletable(name, path, mtime, active_keys)
+        if not deletable:
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
+        size = _issue_dir_size_bytes(path)
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+        except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
+            log.warning(f"worktree reset guard: archive TTL rmtree failed "
+                        f"{path}: {e}")
+            skipped["failed"] = skipped.get("failed", 0) + 1
+            continue
+        removed += 1
+        bytes_freed += size
+    if removed or skipped:
+        log.info(f"worktree reset guard: archive TTL pruned {removed} issue "
+                 f"dir(s) ({bytes_freed}B, ttl={_ttl}d) under {archive_root}"
+                 + (f" skipped={skipped}" if skipped else ""))
+    return removed, bytes_freed
+
+
+def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
+                              active: tuple | None = None,
+                              now: float | None = None) -> tuple:
+    """容量兜底：archive 总量超 ``ratio × disk total`` 按 mtime 由旧到新整目录淘汰。
+
+    ``shutil.disk_usage(archive_root)`` 取所在文件系统 total（比例而非绝对上限，
+    适配不同盘型）；逐目录过三重活性校验后 rmtree，直到回落阈值以下或无可删目录。
+    活跃/引用目录被跳过后继续淘汰次旧目录（floor 只保护「不可删」，不是「必须
+    保留最新」）。探测失败 → 本轮 0 删除（fail-closed 同 TTL 段）。
+    """
+    if not archive_root or not os.path.isdir(archive_root):
+        return 0, 0
+    _ratio = _archive_capacity_ratio() if ratio is None else float(ratio)
+    if _ratio <= 0:
+        return 0, 0
+    try:
+        usage = shutil.disk_usage(archive_root)
+    except OSError as e:
+        log.warning(f"worktree reset guard: archive disk_usage failed "
+                    f"{archive_root}: {e}")
+        return 0, 0
+    entries = _iter_issue_archive_dirs(archive_root)
+    total_bytes = 0
+    sizes: dict = {}
+    for name, path, _mtime in entries:
+        sizes[path] = _issue_dir_size_bytes(path)
+        total_bytes += sizes[path]
+    cap = usage.total * _ratio
+    if total_bytes <= cap:
+        return 0, 0
+    if active is None:
+        active = _active_issue_keys()
+    ok, active_keys = active
+    if not ok:
+        return 0, 0
+    if now is None:
+        import time
+        now = time.time()
+    removed = bytes_freed = 0
+    skipped: dict = {}
+    for name, path, mtime in entries:
+        if total_bytes <= cap:
+            break
+        deletable, reason = _archive_dir_deletable(name, path, mtime, active_keys)
+        if not deletable:
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+        except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
+            log.warning(f"worktree reset guard: archive capacity rmtree failed "
+                        f"{path}: {e}")
+            skipped["failed"] = skipped.get("failed", 0) + 1
+            continue
+        removed += 1
+        bytes_freed += sizes.get(path, 0)
+        total_bytes -= sizes.get(path, 0)
+    if removed or skipped:
+        log.info(f"worktree reset guard: archive capacity pruned {removed} "
+                 f"issue dir(s) ({bytes_freed}B, {total_bytes}B > "
+                 f"{cap:.0f}B cap) under {archive_root}"
+                 + (f" skipped={skipped}" if skipped else ""))
+    return removed, bytes_freed
+
+
+def archive_recycle_once(archive_root: str, now: float | None = None) -> dict:
+    """issue 目录级回收公开入口（sweeper / worker housekeeping 共用）。
+
+    先 TTL 后容量兜底（串联：TTL 先删明显过期项，容量段只需处理剩余超额），
+    活跃探测两段共用同一次结果。返回分段统计供调用方两段打印：
+
+    ``{"ttl_dirs", "ttl_bytes", "cap_dirs", "cap_bytes", "skipped_active",
+    "skipped_in_use", "skipped_touched", "failed", "active_probe_ok"}``
+    """
+    active = _active_issue_keys()
+    stats = {"ttl_dirs": 0, "ttl_bytes": 0, "cap_dirs": 0, "cap_bytes": 0,
+             "skipped_active": 0, "skipped_in_use": 0, "skipped_touched": 0,
+             "failed": 0, "active_probe_ok": active[0]}
+    if not active[0]:
+        # 活跃探测真故障：本轮不删任何目录（fail-closed），不重复探测第二段
+        log.warning("worktree reset guard: archive recycle skipped this round "
+                    "(active-issue probe failed)")
+        return stats
+    stats["ttl_dirs"], stats["ttl_bytes"] = _prune_expired_issue_archives(
+        archive_root, active=active, now=now)
+    stats["cap_dirs"], stats["cap_bytes"] = _enforce_archive_capacity(
+        archive_root, active=active, now=now)
+    return stats
+
+
 _REMOTE_PROBE_TIMEOUT = 60       # `ls-remote` 远端事实探测上限（网络抖动不影响保守判定）
+
 
 
 def _is_reset_ignored_path(rel_path: str) -> bool:
