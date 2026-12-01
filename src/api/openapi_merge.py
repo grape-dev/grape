@@ -182,6 +182,15 @@ def _prune_unmounted_whitelisted_paths(merged: dict,
     返回被剔除的 `<prefix> -> <role>` 清单（空 = 白名单四组全部在场）。
     `routes_by_role` 缺某 role（peer 没带回 `x-routes`）时跳过该校验：旧版本 peer
     或测试替身无从判定，保持既有 fail-open 行为，不因校验缺失而误降级。
+
+    「没回报」与「明确回报空路由表」是两件事（QA 复审 I-1）：前者是拿不到证据，
+    后者是属主进程**确实什么都没有挂**的证据——后者必须按缺挂载剔除，否则路由表为空
+    时剔除对该 role 静默失效，白名单前缀照样留在合并契约里。
+
+    生效路径（QA 复审 I-2）：本剔除只作用于 `compose_contract` 产出的**落盘合并契约**。
+    mgmt 进程自身的 `/openapi.json` 走 `custom_openapi` + `own_process_contract_gate`
+    （宽松口径：只比缺失组/缺失操作），对挂载面不敏感；判断"线上契约是否降级"以落盘
+    合并契约（`/static/openapi.json` 与 `build_contract`）为准。
     """
     missing: list[str] = []
     paths = merged.get("paths")
@@ -189,7 +198,8 @@ def _prune_unmounted_whitelisted_paths(merged: dict,
         return missing
     for prefix, role in _whitelist_prefix_role():
         pairs = routes_by_role.get(role)
-        if not pairs:
+        if pairs is None:
+            # 拿不到路由表（旧版本 peer / 测试替身）→ 不判降级，保持 fail-open。
             continue
         if any(str(_p).startswith(prefix) for _p, *_rest in pairs):
             continue
