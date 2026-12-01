@@ -149,13 +149,13 @@ def test_pending_review_exit_is_not_nudged():
 
 
 def test_existing_response_fields_are_preserved():
-    """回归：缺交接的首次自报是「拒绝」契约（ok=false/handoff），既有字段仍在。"""
+    """回归：缺交接的首次自报不翻转已发布字段 `ok`，以新增字段表达拒绝。"""
     _seed()
     body = _complete(_token(), {"actions": ["a"], "conclusion": "c"}).json()
-    assert body["ok"] is False
-    assert body["status"] == "handoff_required"
+    assert body["ok"] is True                    # A14：既有 ok 语义不变
+    assert body["handoff_required"] is True      # 新增字段表达「要先补动作」
     assert body["task_id"] == TASK
-    assert body["self_reported"] is False
+    assert body["self_reported"] is False        # 但自报未被接受
     assert "artifacts_warnings" in body
     assert body["handoff"]["status"] == "missing"
 
@@ -168,7 +168,7 @@ def test_second_missing_report_escalates_and_is_accepted(monkeypatch):
     monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
                         lambda task, rep: calls.append(task.get("id")) or True)
     first = _complete(_token()).json()
-    assert first["ok"] is False and first["self_reported"] is False
+    assert first["handoff_required"] is True and first["self_reported"] is False
     second = _complete(_token(), {"actions": ["a"], "conclusion": "c"}).json()
     assert second["ok"] is True
     assert second["self_reported"] is True

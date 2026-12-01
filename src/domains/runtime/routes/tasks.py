@@ -793,10 +793,11 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         return {"ok": True, "task_id": task_id, "status": _status, "overwritten": True,
                 "artifacts_warnings": _gate_warnings}
 
-    # 交接闸门：缺交接的**第一次**自报不算成功——不落终态、不写 self_reported，
-    # 任务留在 running（agent 还在同一会话里，可立刻补动作），响应 ok:false + 引导语。
-    # 同一条链第二次命中 → 立即告警，并且**不再阻拦**：agent 已经拿到过一次引导，
-    # 用户进界面也帮不上 A2A，放行让它正常完成，只是把异常报出来。
+    # 交接闸门：缺交接的**第一次**自报不落 self_reported（任务保持 running，agent 可补动作）。
+    # A14 兼容红线：`ok` 是已发布操作 `/api/tasks/complete` 的既有字段，成功语义不翻转——
+    # 首次拒绝以**新增字段**表达（`handoff_required=true` + handoff 引导块），老客户端
+    # 仍看到 ok=true；链路停摆的兜底由流结束那一关告警。
+    # 同一条链第二次命中 → 告警一次并放行（自报被接受）。
     if _handoff and _handoff.get("status") == "missing" \
             and _status not in _svc.TASK_TERMINAL_STATUSES:
         _miss = {"attempt": 0, "escalate": False, "notified": False}
@@ -808,9 +809,12 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
             log.warning(f"handoff gate failed task={task_id}: {_he}")
         if not _miss.get("escalate"):
-            return {"ok": False, "task_id": task_id, "status": "handoff_required",
-                    "self_reported": False, "attempt": _miss.get("attempt") or 0,
-                    "escalated": False, "notified": False,
+            _handoff = dict(_handoff, handoff_required=True,
+                            attempt=_miss.get("attempt") or 0)
+            return {"ok": True, "task_id": task_id, "status": _status,
+                    "self_reported": False, "pending_finalize": True,
+                    "handoff_required": True,
+                    "attempt": _miss.get("attempt") or 0,
                     "artifacts_warnings": _gate_warnings, "handoff": _handoff}
         # 已升级：继续走正常完成路径（自报被接受），响应里带上 escalated 标记
         _handoff = dict(_handoff or {}, escalated=True,

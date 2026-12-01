@@ -399,7 +399,7 @@ def notify_missing_handoff(task: dict, report: dict) -> bool:
         node = str((report or {}).get("node") or (task or {}).get("agent_type") or "")
         target = str((report or {}).get("target_agent") or "")
         text = (
-            "该任务已连续 2 次自报完成，但既没交下一棒、也没挂待审核/待澄清，"
+            f"该任务已连续 {ESCALATE_AT} 次自报完成，但既没交下一棒、也没挂待审核/待澄清，"
             f"平台不会自动推进，请人工处理。\n"
             f"仓库：{_repo_full(repo_key)} / Issue：#{ident} / 节点：{node}"
             f"{('（下一棒 ' + target + '）') if target else ''}"

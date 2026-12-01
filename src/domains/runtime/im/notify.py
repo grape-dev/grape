@@ -490,6 +490,22 @@ def _event_bucket() -> str:
     return str(int(time.time() // 90))
 
 
+def _outbox_owner_conn() -> tuple[Any, Any]:
+    """outbox 表的归属域连接（表归 mgmt；单库/测试拓扑回落进程库）。
+
+    三库拓扑下 worker 进程默认库是 runtime：入队若走进程库会写进 runtime 副本，
+    mgmt 侧消费者永远读不到（消息静默卡 pending）。消费/认领/计数由 mgmt 进程的
+    OutboxConsumer 执行，那里进程库本来就是 mgmt。
+    """
+    try:
+        from src.kernel.owner_db import db_pair
+
+        return db_pair("mgmt")
+    except Exception as e:  # noqa: BLE001 - 解析失败回落进程库
+        log.debug("[im-notify] mgmt owner conn unavailable, fallback to process db: %s", e)
+        return None, None
+
+
 async def _backfill_existing_row(track: str, ctype: str,
                                  sent: list, failed: list, skipped: dict) -> bool:
     """同单号已存在：读行状态回填本轮结果（不真实重发）。返回是否已回填。"""
@@ -532,6 +548,9 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                             issue_title=issue_title, pr_titles=pr_titles,
                             event_url=event_url)
     track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst) if OB else ""
+    # 与同步入队同口径：outbox 表归 mgmt，异步路径也显式写归属库（否则 worker
+    # 进程会把行写进 runtime 副本，mgmt 消费者读不到）。
+    _ob_db, _ob_lock = _outbox_owner_conn() if OB is not None else (None, None)
     inserted = False
     if OB is not None and track:
         if not cid:
@@ -544,7 +563,7 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                     OB.enqueue, out_track_id=track, installation_id=inst,
                     channel_type=ctype, channel_chat_id=cid, payload=payload,
                     expires_at=OB.new_expiry(), status="failed",
-                    last_error="no_binding", replace=not dedupe)
+                    last_error="no_binding", replace=not dedupe, conn=_ob_db)
                 if not inserted:
                     await asyncio.to_thread(OB.mark_failed_no_attempt, track, "no_binding")
             except Exception as e:
@@ -554,7 +573,7 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
             inserted = await asyncio.to_thread(
                 OB.enqueue, out_track_id=track, installation_id=inst,
                 channel_type=ctype, channel_chat_id=cid, payload=payload,
-                expires_at=OB.new_expiry(), replace=not dedupe)
+                expires_at=OB.new_expiry(), replace=not dedupe, conn=_ob_db)
         except Exception as e:
             log.warning("[im-notify] outbox enqueue failed inst=%s: %s", inst, e)
 
@@ -569,7 +588,7 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                     inserted = await asyncio.to_thread(
                         OB.enqueue, out_track_id=track, installation_id=inst,
                         channel_type=ctype, channel_chat_id=cid, payload=payload,
-                        expires_at=OB.new_expiry(), replace=not dedupe)
+                        expires_at=OB.new_expiry(), replace=not dedupe, conn=_ob_db)
                 except Exception as e:
                     log.warning("[im-notify] outbox re-enqueue failed inst=%s: %s", inst, e)
 
@@ -775,14 +794,10 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
         return False
 
     queued = False
-    # outbox 表归 mgmt（configs/table_ownership.json）：同步入队必须写归属库。worker
-    # 进程的进程库是 runtime，默认 _conn() 会把行写进 runtime 的副本，mgmt 侧消费端
-    # 永远读不到 → 通知静默卡 pending。这里显式取 mgmt 域连接入队（单库拓扑回落进程库）。
-    try:
-        from src.kernel.owner_db import db_pair
-        _ob_db, _ob_lock = db_pair("mgmt")
-    except Exception:  # noqa: BLE001 - 解析失败回落原路径
-        _ob_db, _ob_lock = None, None
+    # outbox 表归 mgmt（configs/table_ownership.json）：同步入队必须写归属库。
+    # worker 进程的进程库是 runtime，默认 _conn() 会把行写进 runtime 的副本，
+    # mgmt 侧消费端永远读不到 → 通知静默卡 pending（单库拓扑回落进程库）。
+    _ob_db, _ob_lock = _outbox_owner_conn()
     with (_ob_lock or nullcontext()):
         for target in targets:
             inst = str(target.get("installation_id") or "")
@@ -796,7 +811,7 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
                                         event_url=event_url)
                 # 同一 issue 的同类告警会重复（同一单号 → 旧行已 sent，新告警被幂等吞掉）：
                 # 交接异常按 90s 事件桶派生单号，与异步路径 _event_bucket 同口径。
-                _ev_key = str(int(time.time() // 90)) if kind == "handoff_alert" else ""
+                _ev_key = _event_bucket() if kind == "handoff_alert" else ""
                 track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst,
                                         event_key=_ev_key)
                 if not cid:
