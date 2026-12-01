@@ -39,5 +39,5 @@
     "tasks"
   ],
   "change_reason": "Issue #5012: paginate GET /api/feedback/mine as 1-based (page minimum/default 0->1; page=0 now 422); contract bumps to 2.3.1a1. Issue #5182: runs group restored on the worker process (/api/runs/{run_id}); merged four-process contract re-verified at 414 paths, 34 groups.",
-  "source_commit": "4e1617310"
+  "source_commit": "7e269f78e"
 }
