@@ -447,12 +447,26 @@
           <div class="srow">
             <label>{{ t('password') }}</label>
             <input
+              ref="revealPwdEl"
               v-model="revealModal.password"
               type="password"
               autocomplete="current-password"
               :placeholder="t('enter_password')"
               @keydown.enter.prevent="doReveal"
             />
+          </div>
+          <!-- Issue #5261：同族对齐——二次确认密码被浏览器自动填充时给出提示与一键清空（不改提交条件） -->
+          <div
+            v-if="revealModal.autoFilled"
+            class="tx t2"
+            style="margin: -4px 0 10px 120px; font-size: 11px"
+          >
+            <span>{{ t('autofill_password_hint') }}</span>
+            <a
+              style="margin-left: 8px; color: var(--a); cursor: pointer; text-decoration: none"
+              @click="clearRevealPassword"
+              >{{ t('autofill_clear') }}</a
+            >
           </div>
           <div v-if="revealModal.error" class="ac__err">{{ revealModal.error }}</div>
           <div class="ac__modal-btns">
@@ -478,7 +492,7 @@ function fmtKeyTime(v) {
   }
 }
 
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, nextTick } from 'vue'
 import BindDialog from '../components/BindDialog.vue'
 import PatDialog from '../components/PatDialog.vue'
 import CredRepoRow from '../components/CredRepoRow.vue'
@@ -562,6 +576,10 @@ const DEFAULTS = {
   err_code_expired: '验证码已过期，请重新获取',
   err_need_second_factor: '请先完成二次认证（当前密码或原邮箱验证码）',
   err_password_invalid: '当前密码不正确',
+  // Issue #5261：浏览器密码管理器自动填充旧密码的可见性提示
+  autofill_password_hint: '已自动填充浏览器保存的密码，如非当前密码请清空重填',
+  autofill_clear: '清空重填',
+  err_password_autofill: '当前密码不正确，若为浏览器自动填充的旧密码请清空后重填',
   // Issue #474：明文按需取回
   reveal_plaintext: '查看明文',
   hide_plaintext: '隐藏明文',
@@ -1017,6 +1035,90 @@ function onUnbindError(e) {
   }
 }
 
+// ── Issue #5261：当前密码框自动填充可见/可覆盖 ──
+// 浏览器密码管理器会把已保存的（旧）密码灌进 autocomplete="current-password" 的框：用户只看得到
+// 点阵、无从感知，点确认即拿旧值提交 →「当前密码错误」（改成功过一次后仍会反复复现）。
+// 口径：挂载置空 + 自动填充检测（框下提示 + 一键清空）+ 未发生受信输入前不把它当用户输入提交。
+// 判据三选一（任一命中即判为代填）：
+//   ① input 的 isTrusted === false —— 脚本 / 密码管理器程序化代填；
+//   ② 首个 input 早于用户 focus —— Chrome/Edge 内核代填会以 isTrusted=true 上报，靠先后顺序判；
+//   ③ 挂载后短时巡检 value 非空且从未输入 —— 部分浏览器代填不派发 input。
+// 三条都失效时仍有提交 gate 兜底：最坏退化为「请填写完整」，不会把旧密码当用户输入提交。
+function attachPwdAutofillGuard(input, opts) {
+  opts = opts || {}
+  const state = { typed: false, autoFilled: false, focused: false, muting: false }
+  if (!input) return state
+  const hint = opts.hintEl || null
+  // 挂载置空：浏览器此刻可能已代填，先清掉，再由下面的事件/巡检重新判定「是否又被代填」
+  input.value = ''
+  function sync() {
+    if (typeof opts.onChange === 'function') opts.onChange(input.value, state)
+  }
+  function paint() {
+    if (!hint) return
+    hint.style.display = state.autoFilled ? '' : 'none'
+  }
+  function clearField() {
+    state.muting = true
+    input.value = ''
+    state.typed = false
+    state.autoFilled = false
+    sync()
+    paint()
+    try {
+      input.focus()
+    } catch (e) {
+      /* focus 失败（只读态/老浏览器）不影响清空结果 */
+    }
+    state.muting = false
+  }
+  state.clear = clearField
+  state.value = function () {
+    return input.value
+  }
+  if (hint && !hint.getAttribute('data-ready')) {
+    hint.setAttribute('data-ready', '1')
+    hint.innerHTML =
+      '<span>' +
+      esc(t('autofill_password_hint')) +
+      '</span>' +
+      '<a data-pwd-clear="1" style="margin-left:8px;color:var(--a);cursor:pointer;text-decoration:none">' +
+      esc(t('autofill_clear')) +
+      '</a>'
+    const clearBtn = hint.querySelector('[data-pwd-clear]')
+    if (clearBtn) clearBtn.onclick = clearField
+  }
+  input.addEventListener('focus', function () {
+    state.focused = true
+  })
+  input.addEventListener('input', function (ev) {
+    if (state.muting) return
+    const trusted = !!(ev && ev.isTrusted === true)
+    if (trusted && state.focused) {
+      // 用户主动输入（键盘 / 粘贴 / 输入法）：提示随之收起
+      state.typed = true
+      state.autoFilled = false
+    } else if (input.value) {
+      state.typed = false
+      state.autoFilled = true
+    }
+    sync()
+    paint()
+  })
+  // 代填不派发 input 的浏览器：挂载后短时巡检补判定（已存在用户输入时不覆盖）
+  function probe() {
+    if (!state.typed && !state.muting && input.value) {
+      state.autoFilled = true
+      sync()
+      paint()
+    }
+  }
+  setTimeout(probe, 50)
+  setTimeout(probe, 300)
+  setTimeout(probe, 800)
+  return state
+}
+
 // ── 密码/邮箱弹窗组 ──
 function showChangePassword() {
   // Issue #3469 验收 11：不可投递邮箱（noreply.* / 非邮箱字面串）不作为可用验证方式
@@ -1031,6 +1133,8 @@ function showChangePassword() {
     '<div class="srow"><label>' +
     esc(t('current_password_label')) +
     '</label><input type="password" id="cpCurr" class="kb-input" autocomplete="current-password"></div>' +
+    // Issue #5261：自动填充提示条 + 一键清空挂载点（默认隐藏，沿用弹窗内联样式，不新增 CSS）
+    '<div id="cpCurrHint" style="display:none;margin:-4px 0 10px 120px;font-size:11px;color:var(--t2)"></div>' +
     '<div class="srow"><label>' +
     esc(t('new_password_label')) +
     '</label><input type="password" id="cpNew" class="kb-input" autocomplete="new-password"></div>' +
@@ -1050,8 +1154,18 @@ function showChangePassword() {
         '</a></p>'
       : '')
   showModal(html, function (root) {
+    // Issue #5261：当前密码框挂自动填充守卫（挂载置空 + 代填提示 + 一键清空）
+    const cpGuard = attachPwdAutofillGuard(root.querySelector('#cpCurr'), {
+      hintEl: root.querySelector('#cpCurrHint')
+    })
     root.querySelector('#cpCancel').onclick = closeModal
     root.querySelector('#cpOk').onclick = function () {
+      // 未发生受信用户输入（浏览器代填了旧密码而用户没动过它）→ 按「未填写」拦下：
+      // 给「请填写完整」而不是把旧密码提交上去换回「当前密码错误」。
+      if (!cpGuard.typed) {
+        G.app.showToast(t('please_fill_all'))
+        return
+      }
       const curr = root.querySelector('#cpCurr').value.trim()
       const np = root.querySelector('#cpNew').value.trim()
       const cp = root.querySelector('#cpConfirm').value.trim()
@@ -1074,7 +1188,14 @@ function showChangePassword() {
           loadTab()
         })
         .catch(function (e) {
-          G.app.showToast(e.message || '操作失败')
+          // Issue #5261：后端回 PASSWORD_INVALID 时按码引导（浏览器代填旧密码是主因，
+          // 裸「当前密码错误」无法提示「清空重填」）；无码（旧后端/其它失败）回退原 message。
+          const code = (e && (e.error_code || (e.detail && e.detail.error_code))) || ''
+          if (code === 'PASSWORD_INVALID') {
+            G.app.showToast(t('err_password_autofill'))
+            return
+          }
+          G.app.showToast((e && e.message) || '操作失败')
         })
     }
     const forgot = root.querySelector('#forgotLink')
@@ -1268,7 +1389,12 @@ function renderChangeEmailFactor(root, factor) {
     host.innerHTML =
       '<div class="srow"><label>' +
       esc(t('current_password')) +
-      '</label><input type="password" id="ceCurPwd" class="kb-input" autocomplete="current-password"></div>'
+      '</label><input type="password" id="ceCurPwd" class="kb-input" autocomplete="current-password"></div>' +
+      // Issue #5261：同族对齐——二次认证密码框与改密弹窗共用同一自动填充提示（不改提交条件）
+      '<div id="ceCurPwdHint" style="display:none;margin:-4px 0 10px 120px;font-size:11px;color:var(--t2)"></div>'
+    attachPwdAutofillGuard(host.querySelector('#ceCurPwd'), {
+      hintEl: host.querySelector('#ceCurPwdHint')
+    })
   } else if (factor === 'old_email_code') {
     host.innerHTML =
       '<div class="srow"><label>' +
@@ -1622,7 +1748,13 @@ const hwAkRevealed = ref(false)
 const hwSkRevealed = ref(false)
 let cloudCredOriginal = { ak: '', sk: '' }
 let cloudCredRevealed = { ak: null, sk: null }
-const revealModal = reactive({ open: false, field: '', password: '', busy: false, error: '' })
+const revealModal = reactive({ open: false, field: '', password: '', busy: false, error: '', autoFilled: false })
+// Issue #5261：查看明文弹窗的密码框守卫（与改密弹窗同一套自动填充判据；只做提示与清空）
+const revealPwdEl = ref(null)
+let revealPwdGuard = null
+function clearRevealPassword() {
+  if (revealPwdGuard) revealPwdGuard.clear()
+}
 function maskField(field) {
   if (field === 'ak') {
     hwAk.value = hwAkExists.value ? MASK : ''
@@ -1645,6 +1777,17 @@ function onRevealClick(field) {
   revealModal.password = ''
   revealModal.error = ''
   revealModal.busy = false
+  revealModal.autoFilled = false
+  // Issue #5261：弹窗是 v-if 重建的，每次打开重新挂守卫（挂载置空 + 代填提示）
+  revealPwdGuard = null
+  nextTick(function () {
+    revealPwdGuard = attachPwdAutofillGuard(revealPwdEl.value, {
+      onChange: function (value, state) {
+        revealModal.password = value
+        revealModal.autoFilled = !!state.autoFilled
+      }
+    })
+  })
 }
 function doReveal() {
   const pwd = (revealModal.password || '').trim()
