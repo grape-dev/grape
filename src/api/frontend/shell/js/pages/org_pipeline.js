@@ -2220,15 +2220,22 @@ function _orgRepoPickerRender() {
     // Issue #5231：组织下枚举到但未托管的仓库不可勾选——给出可执行提示，
     // 而不是把它们从清单里抹掉（用户反馈的正是「看不到组织下全部代码仓」）。
     var unhosted = (r.hosted === false);
-    var disabled = bound || unhosted;
+    var otherOrg = (r.state === 'hosted_other_org');
+    // hosted=true 但 bindable=false（已归属其它组织 / 当前账号无仓库权限）同样
+    // 不可勾选——否则用户勾选后提交必然 409 conflict（Issue #5231 复审 Required）。
+    var disabled = bound || unhosted || (r.bindable === false);
     var checked = !!_orgRepoPickerState.selected[key];
     var note = bound
       ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_bound") + '</span>'
       : (unhosted
         ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_unhosted") + '</span>'
-        : (r.from_personal ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_from_personal") + '</span>' : ''));
-    var hint = unhosted
-      ? '<div style="font-size:11px;color:var(--t3);margin-top:2px">' + _orgpEsc(r.reason || I18N.t("organizations.workbench.repos.picker_unhosted_hint")) + '</div>'
+        : (otherOrg
+          ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_hosted_other_org") + '</span>'
+          : (r.from_personal ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_from_personal") + '</span>' : '')));
+    var hintText = r.reason || (unhosted
+      ? I18N.t("organizations.workbench.repos.picker_unhosted_hint") : '');
+    var hint = hintText
+      ? '<div style="font-size:11px;color:var(--t3);margin-top:2px">' + _orgpEsc(hintText) + '</div>'
       : '';
     return '<label style="display:flex;align-items:flex-start;gap:10px;padding:8px 10px;border-radius:7px;cursor:' + (disabled ? 'default' : 'pointer') + ';' + (disabled ? 'opacity:.65;' : '') + '">' +
       '<input type="checkbox" data-repo-key="' + _orgpEsc(key) + '" ' + (checked ? 'checked' : '') + ' ' + (disabled ? 'disabled' : '') +

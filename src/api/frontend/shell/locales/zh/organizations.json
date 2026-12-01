@@ -224,6 +224,7 @@
       "picker_branch_truncated": "分支列表超过上游分页上限，仅展示前 2000 条，可能不完整",
       "picker_unhosted": "未托管",
       "picker_unhosted_hint": "先在仓库大厅完成托管，即可在此勾选关联",
+      "picker_hosted_other_org": "已归属其它组织",
       "picker_inventory_count": "组织可见 {visible} 个仓库：可勾选 {bindable} 个，未托管 {unhosted} 个",
       "picker_inventory_syncing": "正在同步组织仓库清单（后台进行，稍后刷新即可看到全量）…",
       "picker_inventory_status": "组织仓库清单同步状态：{status}"

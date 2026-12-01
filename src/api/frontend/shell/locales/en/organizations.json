@@ -224,6 +224,7 @@
       "picker_branch_truncated": "Branch list exceeded the upstream page limit; only the first 2000 entries are shown and may be incomplete",
       "picker_unhosted": "Not hosted",
       "picker_unhosted_hint": "Host it in the repo hub first, then link it here",
+      "picker_hosted_other_org": "Hosted by another org",
       "picker_inventory_count": "{visible} repos visible in the org: {bindable} linkable, {unhosted} not hosted",
       "picker_inventory_syncing": "Syncing the org repo list in the background — refresh shortly for the full list…",
       "picker_inventory_status": "Org repo list sync status: {status}"

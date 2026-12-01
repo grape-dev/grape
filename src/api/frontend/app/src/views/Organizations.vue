@@ -648,7 +648,7 @@
               <span class="org-bind__info">
                 <span class="org-bind__name">{{ r.full_name || r.repo_key }}</span>
                 <span class="org-bind__meta">{{ r.repo_key }}</span>
-                <span v-if="!r.hosted" class="org-bind__meta">{{
+                <span v-if="r.reason || !r.hosted" class="org-bind__meta">{{
                   r.reason ||
                     ct('organizations.workbench.repos.picker_unhosted_hint')
                 }}</span>
@@ -656,11 +656,15 @@
               <span v-if="!r.hosted" class="org__badge">{{
                 ct('organizations.workbench.repos.picker_unhosted')
               }}</span>
+              <span
+                v-else-if="r.state === 'hosted_other_org'"
+                class="org__badge"
+              >{{ ct('organizations.workbench.repos.picker_hosted_other_org') }}</span>
               <span v-else-if="r.from_personal" class="org__badge">{{
                 ct('organizations.workbench.repos.picker_from_personal')
               }}</span>
             </label>
-            <span v-if="r.hosted !== false" class="org-bind__branch">
+            <span v-if="r.bindable !== false" class="org-bind__branch">
               <span class="org-bind__branch-label">{{
                 ct('organizations.workbench.repos.picker_branch')
               }}</span>
@@ -1727,8 +1731,9 @@ function openBindRepo() {
     })
 }
 function isBindRepoDisabled(row) {
-  // 未托管的组织仓库不可勾选（关联要求已托管），给出提示而不是静默隐藏。
-  return !row || row.hosted === false
+  // hosted=true 但 bindable=false（已归属其它组织 / 当前账号无仓库权限）也不可勾选，
+  // 否则提交必然 409 conflict；未托管同样禁用。给出提示而不是静默隐藏。
+  return !row || row.hosted === false || row.bindable === false
 }
 function bindRepoInventoryBanner() {
   const inv = bindRepoInventory.value || {}

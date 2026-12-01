@@ -521,6 +521,49 @@ def get_managed_repo_binding(repo_key: str) -> dict | None:
         return dict(zip(cols, row))
 
 
+def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
+    """批量读取 managed_repos 的真实托管/归属状态（Issue #5231 复审 Required）。
+
+    组织仓库清单的 ``hosted`` 必须以 ``managed_repos`` 是否有行为准（spec §5.5），
+    不能从「调用者名下可关联」（``list_bindable_repos``）反推：已托管到其它团队
+    组织、或已托管但调用者没有 ``user_repos`` 行的仓库同样属于已托管。
+
+    返回 ``{repo_key: {"org_id", "is_org_repo", "org_name", "org_slug",
+    "org_personal"}}``；未托管的 key 不出现在结果里。按 500 个一批查询，避免
+    SQLite 变量上限（组织清单上限 4000 仓）。
+    """
+    keys = [str(k or "").strip() for k in (repo_keys or [])]
+    keys = [k for k in dict.fromkeys(keys) if k]
+    out: dict[str, dict] = {}
+    if not keys:
+        return out
+    with db_lock:
+        c = db.cursor()
+        for start in range(0, len(keys), 500):
+            chunk = keys[start:start + 500]
+            placeholders = ", ".join("?" * len(chunk))
+            rows = c.execute(
+                "SELECT m.repo_key, COALESCE(m.org_id,'') AS org_id, "
+                "COALESCE(m.is_org_repo,0) AS is_org_repo, "
+                "COALESCE(o.name,'') AS org_name, COALESCE(o.slug,'') AS org_slug, "
+                "COALESCE(o.is_personal,0) AS org_personal "
+                "FROM managed_repos m "
+                "LEFT JOIN organization o ON o.id = m.org_id "
+                f"WHERE m.repo_key IN ({placeholders})",
+                tuple(chunk),
+            )
+            # 逐行流式消费（不 fetchall）：清单上限 4000 时也不把整份结果驻留内存。
+            for row in rows:
+                out[str(row[0])] = {
+                    "org_id": str(row[1] or ""),
+                    "is_org_repo": bool(row[2]),
+                    "org_name": str(row[3] or ""),
+                    "org_slug": str(row[4] or ""),
+                    "org_personal": bool(row[5]),
+                }
+    return out
+
+
 def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:
     """将已托管仓库指定为组织仓库（仅未归属或已属本组织时生效）。
 

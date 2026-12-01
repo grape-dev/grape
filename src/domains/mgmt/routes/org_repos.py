@@ -12,6 +12,7 @@ from src.kernel.config import log
 from src.domains.mgmt.user.org_db import (
     bind_managed_repo_to_org,
     get_managed_repo_binding,
+    get_managed_repo_bindings,
     get_member_role,
     get_org,
     is_org_personal,
@@ -221,8 +222,12 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
        —— 与 ``/repos/batch`` 的放行条件一致，可直接多选关联；
     2. **组织可见**：该组织 VCS 命名空间下枚举到的仓库（``org_repo_map`` 落库，
        Issue #5231）。未托管的不出现在旧版清单里，正是用户反馈「看不到组织下全部
-       代码仓」的直接原因；此处仍然列出，但 ``hosted=False / bindable=False``，
-       并带 ``reason_code=REPO_NOT_HOSTED`` 与可执行提示（先托管后关联）。
+       代码仓」的直接原因；此处仍然列出，但 ``hosted``/``bindable``/``state``/
+       ``reason_code`` 按 ``managed_repos`` 的真实托管/归属派生：
+       - 真正未托管 → ``hosted=False``、``REPO_NOT_HOSTED``（先托管再关联）；
+       - 已托管到其它团队组织 → ``hosted=True``、``hosted_other_org`` /
+         ``REPO_HOSTED_OTHER_ORG``（先在源组织解绑/转移，去托管只会 conflict）；
+       - 已托管但调用者无访问权 → ``hosted=True``、``REPO_ACCESS_REQUIRED``。
 
     顶层 ``inventory`` 给组织级同步状态与计数，用于区分「组织未同步」
     「组织下无可见仓库」「权限不足」，避免无原因的空列表。
@@ -235,18 +240,20 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
 
     # Issue #5231：组织仓库清单（枚举结果）。任何失败都退化为
     # 「带原因的空清单」，不让「拉取失败」变成「无原因空列表」。
-    sync = {}
+    sync: dict = {}
+    inventory_rows: list[dict] = []
+    summary_fn = None
     try:
         from src.domains.mgmt.org_repo_inventory import (
-            inventory_summary, list_inventory_repos, maybe_sync_inventory,
+            inventory_summary as summary_fn,
+            list_inventory_repos,
+            maybe_sync_inventory,
         )
 
         sync = maybe_sync_inventory(org_id, refresh=bool(refresh)) or {}
         inventory_rows = list_inventory_repos(org_id) or []
     except Exception as exc:  # noqa: BLE001 - 清单不可用不能把接口打成 500
         log.warning(f"org_repos available inventory unavailable org={org_id}: {exc}")
-        inventory_summary = None  # type: ignore[assignment]
-        inventory_rows = []
         sync = {"state": {}, "pending": False}
 
     out: list[dict] = []
@@ -268,6 +275,14 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
         out.append(item)
         index[str(item.get("repo_key") or "")] = item
 
+    # Issue #5231 复审 Required：``hosted`` 以 managed_repos 是否有行为准（spec
+    # §5.5），不从「调用者名下可关联」反推。一次批量查清单里出现的全部 key：
+    # 已托管到其它团队组织、或已托管但调用者没有 user_repos 行的仓库，都必须
+    # 如实标 hosted=True，并区分「被其它组织占用」与真正未托管。
+    managed = get_managed_repo_bindings(
+        [*(str(x.get("repo_key") or "") for x in out),
+         *(str(inv.get("repo_key") or "") for inv in inventory_rows)])
+
     for inv in inventory_rows:
         key = str(inv.get("repo_key") or "")
         if not key:
@@ -277,20 +292,23 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
             existing["org_visible"] = True
             continue
         _provider, _owner, _name = parse_repo_key(key)
+        binding = managed.get(key) or {}
+        hosted = bool(binding)
+        bound_org = str(binding.get("org_id") or "")
         item = {
             "repo_key": key,
             "repo_owner": _owner,
             "repo_name": _name,
             "full_name": str(inv.get("full_name") or f"{_owner}/{_name}".strip("/")),
-            "org_id": "",
+            "org_id": bound_org if bound_org not in ("", "0") else "",
             "is_org_repo": key == org_repo_key,
             "linked_by": "",
             "linked_at": "",
             "webhook_id": 0,
             "analysis_branch": "",
-            "bound_here": False,
-            "from_personal": False,
-            "hosted": False,
+            "bound_here": bound_org == str(org_id) and bool(bound_org),
+            "from_personal": bool(binding.get("org_personal")),
+            "hosted": hosted,
             "org_visible": True,
             "bindable": False,
             "state": "unhosted",
@@ -299,6 +317,25 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
                       "先在仓库大厅完成托管，即可在此勾选关联。",
             "map_status": str(inv.get("status") or ""),
         }
+        if hosted:
+            item["reason_code"] = ""
+            item["reason"] = ""
+            if item["bound_here"]:
+                item["state"] = "bound"
+            elif bound_org and bound_org != "0" and not binding.get("org_personal"):
+                other = (str(binding.get("org_name") or "").strip()
+                         or str(binding.get("org_slug") or "").strip() or bound_org)
+                item["state"] = "hosted_other_org"
+                item["reason_code"] = "REPO_HOSTED_OTHER_ORG"
+                item["reason"] = (f"该仓库已托管并归属组织「{other}」："
+                                  "请先在源组织解绑/转移，再关联到本组织。")
+            else:
+                # 已托管但未归属/属个人组织，且不在调用者可关联清单里
+                # （没有 user_repos 成员/管理员行）→ 需要先获得仓库访问权限。
+                item["state"] = "hosted"
+                item["reason_code"] = "REPO_ACCESS_REQUIRED"
+                item["reason"] = ("该仓库已托管，但当前账号不在其成员/管理员列表中："
+                                  "请先在仓库大厅确认访问权限后再关联。")
         out.append(item)
         index[key] = item
 
@@ -309,11 +346,12 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
         "bindable": len([x for x in out if x.get("bindable")]),
         "bound": len([x for x in out if x.get("bound_here")]),
         "unhosted": len([x for x in out if not x.get("hosted")]),
+        "hosted_other_org": len([x for x in out if x.get("state") == "hosted_other_org"]),
     }
     inventory = {}
-    if callable(inventory_summary):
+    if callable(summary_fn):
         try:
-            inventory = inventory_summary(org_id, state=(sync or {}).get("state"))
+            inventory = summary_fn(org_id, state=(sync or {}).get("state"))
         except Exception as exc:  # noqa: BLE001
             log.warning(f"org_repos available inventory summary failed org={org_id}: {exc}")
             inventory = {}
