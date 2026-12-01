@@ -1,7 +1,7 @@
 {
-  "contract_version": "2.3.0",
-  "endpoint_count": 413,
-  "min_endpoint_count": 371,
+  "contract_version": "2.3.1a1",
+  "endpoint_count": 414,
+  "min_endpoint_count": 372,
   "groups": [
     "a2a",
     "agents",
@@ -38,6 +38,6 @@
     "task",
     "tasks"
   ],
-  "change_reason": "Issue #4962: DELETE /api/repos/favorite allows removing a favorite whose repo is no longer visible",
-  "source_commit": "9d065d63c9"
+  "change_reason": "Issue #5012: paginate GET /api/feedback/mine as 1-based (page minimum/default 0->1; page=0 now 422); contract bumps to 2.3.1a1",
+  "source_commit": "94ede8707"
 }
