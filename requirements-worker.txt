@@ -20,8 +20,9 @@ click>=8.0
 fastapi>=0.100
 httpx>=0.24
 SQLAlchemy>=2.0
-# [沙箱迁移] cloud_worker 依赖（与 pyproject [worker]、WORKER_DEPS、两安装脚本同源）:
-# 平台 SDK + 网络代理。
+# [sandbox-migration] cloud_worker deps (kept in sync with pyproject [worker],
+# WORKER_DEPS, and both install scripts):
+# platform SDK + network proxy.
 cubesandbox>=0.7
 requests>=2.31
 # Issue #666 (M4): codegraph (project-info analysis engine) is an npm platform
@@ -41,9 +42,10 @@ requests>=2.31
 opentelemetry-sdk>=1.27,<2
 opentelemetry-exporter-otlp-proto-http>=1.27,<2
 
-# Issue #2092 / 上游 #11：MANIFEST 随包下发 src/kernel/mysql_compat.py，它模块级
-# `import pymysql`，MySQL 后端连接池懒加载 `from dbutils.pooled_db import PooledDB`。
-# 两者都必须声明，否则按文档装 worker 会 ModuleNotFoundError（服务端 requirements.txt 早已声明）。
+# Issue #2092 / upstream #11: MANIFEST ships src/kernel/mysql_compat.py, which does a
+# module-level `import pymysql`, and the MySQL backend connection pool lazily does
+# `from dbutils.pooled_db import PooledDB`. Both must be declared here or the documented
+# worker install hits ModuleNotFoundError (server-side requirements.txt already has them).
 pymysql>=1.1
 DBUtils>=3.0
 # Issue #2092: cryptography is required at runtime for MySQL 8
