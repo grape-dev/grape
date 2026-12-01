@@ -1234,7 +1234,10 @@ def set_chat_config(user_id: int, **kwargs):
     else:
         runtime_id = _resolve_chat_runtime_id(data.get("backend") or "")
     # skill name → skill_id（若未显式传 skill_id）
+    # chat/agent 会话属个人上下文：按 Issue #367 保留「本人 user 档优先」，因此显式
+    # allow_user=True（resolve_skill_id 默认已改为只认 repo→official）。
     if data.get("skill") and not data.get("skill_id"):
-        data["skill_id"] = _tokens.resolve_skill_id(data["skill"], user_id=user_id)
+        data["skill_id"] = _tokens.resolve_skill_id(data["skill"], user_id=user_id,
+                                                    allow_user=True)
     _write_chat_config_row(user_id, runtime_id=runtime_id, skill=data["skill"],
                            skill_id=data.get("skill_id", 0))

@@ -1578,13 +1578,15 @@ def task_skill_allow_user(task: dict | None) -> bool:
     入队时 ``enqueue_task(allow_user=...)`` 落 ``agent_tasks.skill_allow_user``；
     claim 物化/zip/物化门禁必须沿用同一口径，否则场景任务（False）在 claim
     阶段按默认 True 重新命中同名个人技能，抵消禁个人档的主目标。
-    历史任务/老库缺列 → True（保持 #367 的 user→repo→official 行为）。
+    缺列/无值 → **False**（默认安全：只认 repo→official）。历史行由 DDL 默认 1
+    读成 True 不受影响；只有「列缺失/值为空」这种真正没有口径的任务才按 False
+    处理——个人档永远需要显式开启，与 resolve_skill_id 的默认值同一方向。
     """
     if not task:
-        return True
+        return False
     val = task.get("skill_allow_user")
     if val is None:
-        return True
+        return False
     try:
         return int(val) != 0
     except (TypeError, ValueError):
