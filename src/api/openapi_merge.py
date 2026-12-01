@@ -68,12 +68,21 @@ X_DEGRADED_REASON = "x-contract-degraded-reason"
 # （旧版本 peer / 测试替身）时不做剔除，保持既有 fail-open 行为。
 X_MOUNT_MISSING = "x-contract-mount-missing"
 X_ROUTES_PROBE = "x-routes"
-_WHITELIST_PREFIX_ROLE: tuple[tuple[str, str], ...] = (
-    ("/api/a2a", "event"),
-    ("/api/runtime", "worker"),
-    ("/api/runs", "worker"),
-    ("/api/obs", "insight"),
-)
+
+
+def _whitelist_prefix_role() -> tuple[tuple[str, str], ...]:
+    """白名单「前缀 → 属主进程」的**唯一来源**（Issue #5182 QA 复审 M-1 / A8）。
+
+    取自 `src.api.openapi.SIDE_PROCESS_CONTRACT_GROUPS`——契约合并（openapi）与挂载面
+    剔除（本模块）消费同一常量，本模块不得再维护第二份前缀清单：两处清单漂移时，
+    新路由族的合并侧照常补 schema、剔除侧不认识该前缀，属主进程漏挂载也不会让端点数
+    偏离基线，本次刚建立的挂载面敏感门禁对该族静默失效。
+
+    延迟 import：`openapi` 在渲染/合并路径上按需 import 本模块，模块级反向 import 会造环。
+    """
+    from src.api.openapi import SIDE_PROCESS_CONTRACT_GROUPS
+
+    return tuple((prefix, role) for prefix, role, _module in SIDE_PROCESS_CONTRACT_GROUPS)
 
 
 def _repo_root() -> str:
@@ -178,7 +187,7 @@ def _prune_unmounted_whitelisted_paths(merged: dict,
     paths = merged.get("paths")
     if not isinstance(paths, dict):
         return missing
-    for prefix, role in _WHITELIST_PREFIX_ROLE:
+    for prefix, role in _whitelist_prefix_role():
         pairs = routes_by_role.get(role)
         if not pairs:
             continue
