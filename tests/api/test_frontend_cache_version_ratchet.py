@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         'account-view.js': '72',
         'agent-view.js': '55',
-        'all-views.css': '125',
+        'all-views.css': '126',
         'api.js': '46',
         'app.css': '12',
         'app.js': '344',
