@@ -3401,7 +3401,7 @@ def a2a_redo_scene(seq: int, user: dict = Depends(require_no_session_token)):
     return {"scene_id": evt.get("scene_id") or "default", "agents_in_scene": agents_in_scene, "next_agent": next_agent, "upstream_agents": upstream_agents}
 
 
-@router.post("/{seq}/a2a-redo", operation_id="events_a2a_redo", summary="A2A redo (manual handoff)", description="Manually re-sends a downstream A2A handoff for a completed event whose agent did not actually hand off. Does NOT touch the original event/task (unlike redispatch); simply creates a new a2a_event via the standard A2A path.")
+@router.post("/{seq}/a2a-redo", operation_id="events_a2a_redo", summary="A2A redo (manual handoff)", description="Manually re-sends a downstream A2A handoff for a completed or cancelled event whose agent did not actually hand off. Does NOT touch the original event/task (unlike redispatch); simply creates a new a2a_event via the standard A2A path.")
 async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(require_no_session_token)):
     """A2A 重新派发（a2a-redo-button-design.md weekly-06）。
 
@@ -3419,10 +3419,12 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
         raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的目标 Agent"})
 
     _guard_trace_target(seq)
-    # 1) 事件存在 + completed + 真实 Issue（PR 订阅伪 Issue 不允许 A2A）
+    # 1) 事件存在 + （已完成 / 已取消）+ 真实 Issue（PR 订阅伪 Issue 不允许 A2A）
+    # Issue #5248：级联取消后已完成节点需轻量交棒——cancelled 源事件不再一律 409；
+    # 仍保留归属校验与幂等（见步骤 2/3），只补发 a2a_event，不重跑原节点。
     evt = _load_event(seq)
-    if evt.get("status") != "completed":
-        raise HTTPException(status_code=409, detail={"code": 409, "message": "仅已完成事件可补发 A2A（运行中防双跑，失败请用重新派发）"})
+    if evt.get("status") not in ("completed", "cancelled"):
+        raise HTTPException(status_code=409, detail={"code": 409, "message": "仅已完成或已取消事件可补发 A2A（运行中防双跑，失败请用重新派发）"})
     issue_id = (evt.get("issue_id") or "").lstrip("#")
     if not issue_id or issue_id.startswith("pr_"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "事件无关联 Issue，无法 A2A 补发"})

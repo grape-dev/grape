@@ -4565,6 +4565,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 try:
                     from src.domains.runtime.engine import cascade_resume as _cr
                     _recoverable = _cr.issue_cancelled_recoverable(repo_key, issue_number)
+                    # Issue #5248：Issue 被级联取消，但**源节点工作已完成**
+                    # （结构化产出 / 回填真实结论）→ 允许轻量交棒下游；
+                    # 仅看 Issue 级上游交付会漏掉「本节点已完成、Issue 随后被补偿取消」。
+                    if not _recoverable and _source_seq:
+                        _recoverable = _cr.node_work_completed(_source_seq)
                 except Exception as _cre:  # noqa: BLE001 - 探测失败按不可恢复处理
                     log.warning(f"A2A: cascade resume probe failed issue=#{issue_number}: {_cre}")
                 if _recoverable:

@@ -3560,13 +3560,20 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     # R21.12.6: 只查 DB 过期标记，不调 VCS API
                     for _strategy in _resolver.strategies:
                         if _strategy._fetch(_rk) and _strategy._is_expired(_rk):
-                            # R21.12.2: 已过期 → 重新调 get_token → 短路返回空则注入空串
+                            # R21.12.2: 已过期 → 重新调 get_token → 取不到时不再短路注入空串；
+                            # Issue #5248：改走可续签路径（任务 token 解析器兜底），
+                            # 拿到有效凭据后再注入，避免 worker 开局即无 token。
                             _fresh_token = _resolver.get_token(_rk)
+                            if not _fresh_token:
+                                try:
+                                    _fresh_token = _get_task_token(task) or ""
+                                except Exception as _fte:
+                                    log.warning(f"claim: task {task_id} token renew fallback failed: {_fte}")
                             task["repo_gitcode_token"] = _fresh_token
                             if not _fresh_token:
-                                log.warning(f"claim: task {task_id} token expired and short-circuited → empty token injected")
+                                log.warning(f"claim: task {task_id} token expired and cannot be renewed → empty token injected")
                             else:
-                                log.info(f"claim: task {task_id} token expired, re-fetched from fallback strategy")
+                                log.info(f"claim: task {task_id} token expired, renewed before injection")
                             break
             except Exception as _te:
                 log.warning(f"claim: token freshness check failed for task {task_id}: {_te}")
@@ -3581,6 +3588,17 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 task["repo_gitcode_token"] = _get_task_token(task)
             except Exception as _te:
                 log.warning(f"claim: inject token failed for task {task_id}: {_te}")
+        # Issue #5248：claim 时执行期 token 自愈——快照 tk_ 已过期或即将过期 →
+        # 主动轮换并回写 env_extra；worker 随后拉 /tasks/{id}/env 即拿到新值。
+        # renew_window 内置判定，仍有效且窗口充足时不轮换（不制造无谓轮换）。
+        if task:
+            try:
+                _tk = sync_task_session_token(task_id, renew_window=_SESSION_TOKEN_RENEW_WINDOW)
+                if _tk:
+                    log.info(f"claim: task {task_id} session token fresh "
+                             f"(renewed if expiring within {_SESSION_TOKEN_RENEW_WINDOW}s)")
+            except Exception as _tke:
+                log.warning(f"claim: session token renew failed for task {task_id}: {_tke}")
         # 可观察性埋点：任务被 claim/dispatched
         try:
             from src.domains.insight.public import record_task_dispatched
@@ -10862,6 +10880,27 @@ def _release_capacity_pinned_tasks() -> dict:
 # 与「运行时注入值」一致；本线合并时只带进了调用方，缺实现 → 该端点 500 →
 # 远端 worker 取不到 env、引擎不启动，任务被误报为 "task timed out after 3600s"。
 _SESSION_TOKEN_LOCK_TIMEOUT = 10  # 秒：同任务跨进程轮换锁等待上限
+# Issue #5248：执行期自愈窗口——快照 token 剩余有效期不足该秒数时，执行前同步即
+# 主动轮换并回写快照，避免长任务跑到 TTL 边界后才 401（env 可覆盖便于按 TTL 调参）。
+_SESSION_TOKEN_RENEW_WINDOW = int(
+    (os.environ.get("GRAPE_SESSION_TOKEN_RENEW_WINDOW") or "900").strip() or 900)
+
+
+def _session_token_remaining(token: str) -> int | None:
+    """返回会话 token 剩余有效秒数（无效/已过期/无法解析 → None）。"""
+    if not token:
+        return None
+    try:
+        from src.kernel.auth_sdk.auth_token import inspect_session_token
+        state = inspect_session_token(token) or {}
+        if state.get("status") != "valid":
+            return None
+        exp = int(state.get("expires_at") or 0)
+        if not exp:
+            return None
+        return max(0, exp - int(time.time()))
+    except Exception:
+        return None
 # Issue #990 复审：GET_LOCK 是连接级锁，连接一断就释放，因此这条专用连接可以**跨次复用**。
 # guard 保证「同进程内一次只有一个线程持锁」——同一连接上对同名 GET_LOCK 会重入计数。
 _lock_conn_state: dict = {"conn": None, "guard": threading.Lock()}
@@ -10953,7 +10992,8 @@ def _acquire_task_token_lock(task_id: str):
         raise
 
 
-def sync_task_session_token(task_id: str, force: bool = False) -> str:
+def sync_task_session_token(task_id: str, force: bool = False,
+                            renew_window: int = 0) -> str:
     """同步任务的会话 token：保证 shell 环境快照与运行时注入值一致（Issue #990）。
 
     `agent_tasks.env_extra` 是任务创建时的 shell 环境快照；运行时进程执行前会经
@@ -10966,6 +11006,8 @@ def sync_task_session_token(task_id: str, force: bool = False) -> str:
     - ``force=True``（人工重派）：即使快照 token 仍有效也强制轮换。重派要重新拉起
       任务，旧进程手里的 token 必须立刻失效，否则「重派成功但还用着旧 token」的
       现象会继续存在；force 只挂在重派路径上，普通执行前同步仍按有效即复用。
+    - ``renew_window>0``（Issue #5248 执行期自愈）：有效但剩余 TTL 不足该秒数时主动
+      轮换并回写，避免任务执行到 TTL 边界后 CLI/API 全量 401；window=0 保持旧语义。
       `agent_tasks.env_extra`，使快照与运行时注入值保持一致。
 
     跨进程原子性：SQLite 用 ``BEGIN IMMEDIATE`` 取库级写锁；MySQL 用池外专用连接上的
@@ -11056,8 +11098,18 @@ def sync_task_session_token(task_id: str, force: bool = False) -> str:
                     and info.get("agent_type") == agent_type
                 )
                 if token_ok and not force:
-                    _rt_db.commit()
-                    return snapshot_token
+                    # Issue #5248：剩余 TTL 不足续签窗口 → 视为「即将过期」，主动轮换
+                    # 并回写快照；remaining=None（无法解析）按不安全处理也要轮换。
+                    if renew_window and renew_window > 0:
+                        _remain = _session_token_remaining(snapshot_token)
+                        if _remain is not None and _remain >= int(renew_window):
+                            _rt_db.commit()
+                            return snapshot_token
+                        log.info(f"sync_task_session_token: task {task_id} token "
+                                 f"expiring in {_remain}s (< {renew_window}s), rotate")
+                    else:
+                        _rt_db.commit()
+                        return snapshot_token
 
                 # 顺序依赖（三库独立后）：rotate 在 mgmt 库自提交（旧 token 立即作废 + 新 token 落库），
                 # 下面的 env_extra 回写属于 runtime 库，已不在同一事务内。因此必须「先 rotate 再回写」——
@@ -11114,6 +11166,31 @@ def sync_task_session_token(task_id: str, force: bool = False) -> str:
             _release_task_token_lock(lock_conn, lock_name)
 
 
+def renew_task_session_token(task_id: str, *, force: bool = True,
+                             renew_window: int = _SESSION_TOKEN_RENEW_WINDOW) -> dict:
+    """执行期续签入口（Issue #5248）：轮换任务级 tk_ 并回写 env_extra 快照。
+
+    返回 ``{ok, task_id, token, expires_at, status}``：
+    - ``ok=False`` 表示任务不存在/无仓库上下文/取锁失败/持久化失败，token 为空；
+    - ``force=True``（默认）总是轮换，保证主动续签拿到新凭据；
+    - ``force=False`` 时仅当快照 token 缺失/失效/剩余 TTL < ``renew_window`` 才轮换，
+      仍有效则返回原快照 token（不制造未落库 token）。
+    只轮换 token，不改变任务状态（续签不是重派，不重跑本节点）。
+    """
+    if not task_id:
+        return {"ok": False, "task_id": "", "token": "", "expires_at": 0,
+                "status": "", "reason": "missing_task_id"}
+    token = sync_task_session_token(task_id, force=force, renew_window=renew_window)
+    if not token:
+        return {"ok": False, "task_id": task_id, "token": "", "expires_at": 0,
+                "status": "", "reason": "sync_failed"}
+    from src.kernel.auth_sdk.auth_token import inspect_session_token
+    state = inspect_session_token(token) or {}
+    return {"ok": True, "task_id": task_id, "token": token,
+            "expires_at": int(state.get("expires_at") or 0),
+            "status": str(state.get("status") or "")}
+
+
 def session_token_for_execution(task_id: str, *, session_key_fallback: str,
                                 repo_key: str, agent_type: str,
                                 user_id: int = 0) -> str:
@@ -11124,7 +11201,7 @@ def session_token_for_execution(task_id: str, *, session_key_fallback: str,
     - 无任务行（如纯 direct 会话）：按 ``session_key_fallback`` 新签。
     """
     if task_id:
-        token = sync_task_session_token(task_id)
+        token = sync_task_session_token(task_id, renew_window=_SESSION_TOKEN_RENEW_WINDOW)
         if token:
             return token
         if get_task(task_id) is not None:
