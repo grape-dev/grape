@@ -16,7 +16,7 @@ Issue #4362：finish artifact 服务端权威校验 + run_id 贯穿。
   （不盖章、下次启动重试）；``post_check`` 断言 3 列齐全才盖章（Issue #3648 口径）。
   run_id 反查索引（Issue #4362 验收真缺陷修复：runs 端点 ``GET /api/runs/{run_id}``
   按 agent_tasks.run_id / takeover_sessions.run_id 反查，EXPLAIN 实测无索引时全表
-SCAN、随表线性劣化；两索引覆盖读侧反查链路）。索引与列同迁移落地（本迁移尚未
+  SCAN、随表线性劣化；两索引覆盖读侧反查链路）。索引与列同迁移落地（本迁移尚未
    在 weekly-13 盖章，合入前追加不产生「已执行跳过」风险）；MySQL 在线 INPLACE DDL，
    幂等靠 information_schema.statistics 判存（Issue #5182：IF NOT EXISTS 在 MySQL 8
    报 1064，永不盖章）。

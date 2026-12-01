@@ -830,7 +830,7 @@ jobs:
                             tests/api/test_5126_engines_meta_invalid_visibility.py \
                             tests/engine_contract/test_L0_metadata.py
 
-      - name: Agent run index migration + CREATE INDEX compat helper regression (issue #5182)
+      - name: "Agent run index migration + CREATE INDEX compat helper regression (issue #5182)"
         # QA 复审 Required：本单新增的两组回归用例此前只在本地跑过，而本 workflow 是
         # 逐文件白名单、无全量兜底——合入后改坏「判存建索引 / post_check 索引断言 /
         # _CompatCursor → run_virtual_sql 兼容层 helper」在任何 PR 上都不会变红。
