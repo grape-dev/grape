@@ -19,11 +19,20 @@
   2. `pending_review`：issue.status 已是 `pending_review`；
   3. `awaiting_input`：issue.status 已是 `awaiting_input`。
 
-## 铁律（与「疑似提前结束」同一套做法：只做可见性）
+## 两步闸门（本模块的写行为）
 
-- 只读判定，**不改任务终态、不改 issue 状态、不重放任何副作用**（评论/回帖/派发都不碰）；
-- 任何判定失败（场景解析不到、节点不在流水线、库读异常、ident 非流水线单号）
-  一律 fail-open 返回 `not_required`——宁可漏提示，不可对正常单喊话。
+- **第一次**缺交接的自报：仅在客户端版本 ≥ finish 闸门门槛（`client_version_ok`）时
+  才拒绝——不写 self_reported、任务留在 running，响应用新增字段
+  `handoff_required=true` 表达（既有 `ok`/`self_reported` 语义不翻转，A14）；
+  老客户端维持原有「接受自报 + 附引导块」行为，靠流结束那一关兜底告警。
+- **第二次**仍缺（再自报一次，或引擎流结束）：给 Issue 归属人发固定告警，
+  然后照常收尾（放行完成）。
+
+副作用边界：只在 `agent_tasks.errors` 里记 `HANDOFF_MISSING`/`HANDOFF_ALERTED`
+结构化条目并发一条通知——不改任务终态、不改 issue 状态、不派发、不重跑；
+告警标记在**通知成功之后**才落库（失败可重试）。
+任何判定失败（场景解析不到、节点不在流水线、库读异常、ident 非流水线单号）
+一律 fail-open 返回 `not_required`——宁可漏提示，不可对正常单喊话。
 """
 
 from __future__ import annotations
@@ -56,6 +65,11 @@ _WAITING_STATUSES = (HANDOFF_EXIT_PENDING_REVIEW, HANDOFF_EXIT_AWAITING_INPUT)
 STATUS_NOT_REQUIRED = "not_required"
 STATUS_OK = "ok"
 STATUS_MISSING = "missing"
+
+# 缺交接自报的「第二次」升级（写 agent_tasks.errors 结构化条目，不新增列/状态）
+HANDOFF_MISSING_CODE = "HANDOFF_MISSING"
+HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
+ESCALATE_AT = 2
 
 
 def _rt():
@@ -305,3 +319,188 @@ def guard_context_from_task(task: dict) -> dict:
         "started_at": task.get("started_at") or "",
         "created_at": task.get("created_at") or "",
     }
+
+
+def event_detail_url(task: dict) -> str:
+    """任务 → 事件详情页深链（前端路由 #event/<seq>）。
+
+    前端是 hash 路由，且**仓库必须放在路径里**：/app/<owner>/<repo>/#event/<seq>
+    （/grape/ 是官网静态站，/app/... 才是平台壳；只给 #event/<seq> 会被登录/仓库上下文
+    吞掉，落到工作台首页）。
+
+    基址优先级：meta `web_base_url`（平台对外的 Web 入口）→ 任务的 server_url
+    **且必须是公网地址**。server_url 的语义是 agent 回连地址，本机引擎可能是
+    `127.0.0.1:<port>`；这种地址给 IM 用户点开必然不可达，宁可留空不给按钮。
+    """
+    seq = int((task or {}).get("event_seq") or 0)
+    if seq <= 0:
+        return ""
+    base = _public_base()
+    if not base:
+        candidate = str((task or {}).get("server_url") or "").strip().rstrip("/")
+        base = candidate if _is_public_base(candidate) else ""
+    if not base:
+        return ""
+    owner, repo = "", ""
+    try:
+        from src.kernel.repo_key import split_owner_repo
+
+        owner, repo = split_owner_repo(str((task or {}).get("repo_key") or ""))
+    except Exception:  # noqa: BLE001 - 只影响链接，不影响告警
+        pass
+    if not owner or not repo:
+        return ""
+    from urllib.parse import quote
+
+    return f"{base}/app/{quote(owner)}/{quote(repo)}/#event/{seq}"
+
+
+def _public_base() -> str:
+    """平台对外 Web 基址（meta web_base_url，管理员配置；未配置返回空）。"""
+    try:
+        from src.domains.mgmt.public import meta_value
+
+        base = str(meta_value("web_base_url") or "").strip().rstrip("/")
+        return base if _is_public_base(base) else ""
+    except Exception:  # noqa: BLE001 - 配置读失败只影响链接
+        return ""
+
+
+def _is_public_base(base: str) -> bool:
+    """http(s) 且非回环/私网/未指定地址——IM 用户点得开的基址。"""
+    if not base or not base.startswith(("http://", "https://")):
+        return False
+    try:
+        from urllib.parse import urlsplit
+
+        host = (urlsplit(base).hostname or "").lower()
+    except Exception:  # noqa: BLE001 - 解析失败按不可用处理
+        return False
+    if not host or host in ("localhost", "0.0.0.0", "::1", "[::1]"):
+        return False
+    if host.startswith("127.") or host.startswith("10.") or host.startswith("192.168."):
+        return False
+    if host.startswith("172."):
+        try:
+            second = int(host.split(".")[1])
+            if 16 <= second <= 31:
+                return False
+        except (IndexError, ValueError):
+            return False
+    return True
+
+
+def gate_active(client_version) -> bool:
+    """两步闸门是否对该客户端生效：复用 finish 闸门的版本门（单源，不另起一套）。"""
+    try:
+        from src.domains.runtime.engine.node_artifacts import client_version_ok
+
+        return bool(client_version_ok(str(client_version or "")))
+    except Exception as e:  # noqa: BLE001 - 版本门不可判定按旧客户端处理
+        log.debug(f"[handoff-guard] gate version check skipped: {e}")
+        return False
+
+
+def register_missing_handoff(task: dict, alert_at: int = ESCALATE_AT) -> dict:
+    """记一次「自报完成但缺交接」，返回 {attempt, should_alert, alerted}。
+
+    计数落在 agent_tasks.errors 的结构化条目里（与 TRANSIENT_RETRY 同一套写法），
+    不新增列、不新增状态。**这里不落 HANDOFF_ALERTED**：标记由调用方在通知成功后
+    调 `mark_alerted()` 写入，保证「通知失败 → 下一次还能再告警」。
+
+    alert_at：端点路径传 2（第一次给引导、第二次升级）；流结束路径传 1
+    （流已经结束，引导没有意义，直接升级）。
+    """
+    task_id = str((task or {}).get("id") or "")
+    out = {"attempt": 0, "should_alert": False, "alerted": False}
+    if not task_id:
+        return out
+    try:
+        from src.domains.runtime.engine.transient_retry import (
+            _append_task_error, parse_task_errors)
+    except Exception as e:  # noqa: BLE001 - 计数失败不阻断自报流程
+        log.warning(f"[handoff-guard] marker helpers unavailable task={task_id}: {e}")
+        return out
+    try:
+        db, lock = _rt()
+        with lock:
+            row = db.cursor().execute(
+                "SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        attempt, alerted = 0, False
+        for entry in parse_task_errors(row[0] if row else None):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("error_code") == HANDOFF_MISSING_CODE:
+                attempt = max(attempt, int(entry.get("attempt") or 0))
+            elif entry.get("error_code") == HANDOFF_ALERTED_CODE:
+                alerted = True
+        attempt += 1
+        _append_task_error(task_id, {
+            "error_code": HANDOFF_MISSING_CODE, "attempt": attempt,
+            "at": _now_iso(),
+        })
+        out["attempt"] = attempt
+        out["alerted"] = alerted
+        out["should_alert"] = (attempt >= int(alert_at or ESCALATE_AT)) and not alerted
+        return out
+    except Exception as e:  # noqa: BLE001 - 计数/落标记失败绝不影响自报与告警主流程
+        log.warning(f"[handoff-guard] register missing handoff failed task={task_id}: {e}")
+        return out
+
+
+def mark_alerted(task: dict, attempt: int = 0) -> bool:
+    """通知**成功之后**落 HANDOFF_ALERTED 标记（失败不落，下一次还能再告警）。"""
+    task_id = str((task or {}).get("id") or "")
+    if not task_id:
+        return False
+    try:
+        from src.domains.runtime.engine.transient_retry import _append_task_error
+
+        _append_task_error(task_id, {"error_code": HANDOFF_ALERTED_CODE,
+                                     "attempt": int(attempt or 0)})
+        return True
+    except Exception as e:  # noqa: BLE001 - 标记失败只影响去重，不影响已送达事实
+        log.warning(f"[handoff-guard] mark alerted failed task={task_id}: {e}")
+        return False
+
+
+def notify_missing_handoff(task: dict, report: dict) -> bool:
+    """缺交接升级告警：给 Issue 归属人发固定文案（渠道无关，飞书只是其中一渠）。"""
+    try:
+        from src.domains.runtime.im.notify import notify_issue_event
+
+        repo_key = str((task or {}).get("repo_key") or "")
+        ident = _issue_ident((task or {}).get("issue_id"))
+        if not repo_key or not ident:
+            return False
+        node = str((report or {}).get("node") or (task or {}).get("agent_type") or "")
+        target = str((report or {}).get("target_agent") or "")
+        text = (
+            f"该任务已连续 {ESCALATE_AT} 次自报完成，但既没交下一棒、也没挂待审核/待澄清，"
+            f"平台不会自动推进，请人工处理。\n"
+            f"仓库：{_repo_full(repo_key)} / Issue：#{ident} / 节点：{node}"
+            f"{('（下一棒 ' + target + '）') if target else ''}"
+        )
+        url = event_detail_url(task)
+        notify_issue_event(repo_key, int(ident), "handoff_alert", text, event_url=url)
+        log.warning(f"[handoff-guard] escalate alert sent repo={repo_key} issue=#{ident} "
+                    f"node={node} task={task.get('id')} url={url or '-'}")
+        return True
+    except Exception as e:  # noqa: BLE001 - 告警失败不影响自报流程
+        log.warning(f"[handoff-guard] escalate alert failed task={(task or {}).get('id')}: {e}")
+        return False
+
+
+def _repo_full(repo_key: str) -> str:
+    try:
+        from src.kernel.repo_key import from_repo_key
+
+        return from_repo_key(repo_key) or repo_key
+    except Exception:
+        return repo_key
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()

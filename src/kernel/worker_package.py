@@ -217,6 +217,8 @@ def _is_excluded_arcname(arcname: str) -> bool:
 def _tar_filter(ti: tarfile.TarInfo):
     if "__pycache__" in ti.name or ti.name.endswith(".pyc"):
         return None
+    if _is_backup_artifact(ti.name.rsplit("/", 1)[-1]):
+        return None
     if _is_excluded_arcname(ti.name):
         return None
     return ti
@@ -321,6 +323,22 @@ _EXCLUDE_FILE_SUFFIXES = (
 # 运行时状态类 json（如 *_state.json / state-*.json / card_mode.json），配置模板不受影响
 _EXCLUDE_JSON_RE = re.compile(r"(^|[._-])(state|runtime_state|mode|status)([._-]|$)", re.IGNORECASE)
 
+# 原位改树留下的备份/补丁残留（如 service.py.bak-20261201163139 / x.orig / y.py.rej / z~）。
+# 它们不是 git 跟踪内容，却落在 MANIFEST 目录里：双主各自留不同备份 → 清单指纹分叉 →
+# /install/latest 回一份版本、下载的包里 VERSION 是另一份，安装/升级必报
+# "expected VERSION=... but got ..."（2026-12-01 Windows 安装事故）。故指纹与打包统一排除。
+_BACKUP_ARTIFACT_RE = re.compile(r"(\.bak|\.orig|\.rej)([.-]|$)", re.IGNORECASE)
+
+
+def _is_backup_artifact(name: str) -> bool:
+    """是否为编辑器/补丁工具的备份残留（不进代码指纹、不进 worker 包）。"""
+    n = (name or "").strip()
+    if not n:
+        return False
+    if n.endswith("~"):
+        return True
+    return bool(_BACKUP_ARTIFACT_RE.search(n))
+
 
 def _is_runtime_state_file(path: str, name: str) -> bool:
     """判断是否为运行期状态文件（不进代码指纹、不进 worker 包）。
@@ -337,6 +355,8 @@ def _is_runtime_state_file(path: str, name: str) -> bool:
         if any(seg in _EXCLUDE_DIR_NAMES for seg in segs):
             return True
     if name.endswith(_EXCLUDE_FILE_SUFFIXES):
+        return True
+    if _is_backup_artifact(name):
         return True
     if name.endswith(".json") and _EXCLUDE_JSON_RE.search(name[: -len(".json")]):
         return True
