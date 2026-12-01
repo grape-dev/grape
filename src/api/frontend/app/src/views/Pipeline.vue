@@ -653,7 +653,10 @@ function sceneLabel(p) {
     'api-skill-dev': t('pipeline.scene_api_skill_dev'),
     'blog-publish': t('pipeline.scene_blog_publish'),
   }
-  return p.scene_id ? labels[p.scene_id] || p.scene_name || p.scene_id : '—'
+  // Prefer the display name resolved by the backend; the built-in id map is a fallback only.
+  // A repo scene may reuse a built-in id (e.g. the default one) while carrying a custom name,
+  // and the map would otherwise override it on this page.
+  return p.scene_id ? p.scene_name || labels[p.scene_id] || p.scene_id : '—'
 }
 
 function rowDblClick(idx) {

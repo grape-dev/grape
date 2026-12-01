@@ -58,6 +58,11 @@ jobs:
         # searchable picker component; the related repository picker must group
         # options by provider so the origin stays visible.
         run: node tests/js/test_issue_4372_branch_prefix_filter.js
+      - name: Scene display name and pin toggle guard (tests/js)
+        # Pipeline page must show the scene display name resolved by the backend,
+        # and the dashboard scene list must render the repo-shared pin flag with a
+        # working toggle (state only changes after the pin request succeeds).
+        run: node tests/js/test_scene_display_name_and_pin.js
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。
