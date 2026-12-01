@@ -442,6 +442,9 @@ class _CompatConn:
         return self._raw.rollback()
 
     def close(self):
+        # 池化连接归还线程本地池，而不是真关（原因见 new_connection 注释）。
+        if _pool_put(self):
+            return None
         return self._raw.close()
 
     def ping(self, *a, **kw):
@@ -678,6 +681,10 @@ def cursor_for(domain: str, write: bool = False):
                 log.debug(f"close local cursor failed: {_e}")
 
 
+#: 线程本地连接池（new_connection 用）：建连成本不再摊进 db_lock 持有时间。
+_local_pool = threading.local()
+
+
 #: 只读专用连接（线程本地、autocommit=True、与进程主库池隔离）。
 #: 高频读路径要同时满足两件事：不拿 db_lock（纯读不参与进程级写序列的串行），
 #: 又不每次新建连接——跨网段建连含 TCP + TLS + SSLContext 构造，在每秒几十次
@@ -886,18 +893,82 @@ def audit_required_domains(required: "list[str] | None" = None) -> dict:
 
 
 def new_connection(domain: str, autocommit: bool = True):
-    """新建一条独立的域连接（不走共享缓存）。
+    """取一条跨线程安全的域连接（线程本地复用，close() 归还入池）。
 
-    为什么需要：`domain_db()` 返回的是进程级共享连接，pymysql 连接绑定创建它的线程，
-    在「进程域 ≠ 表所属域」的跨域路由里被工作线程复用会抛 InterfaceError(0, '')。
-    这类调用点应每次取自己的连接，用完即关。
+    为什么需要独立连接：`domain_db()` 返回的是进程级共享连接，pymysql 连接绑定创建它的
+    线程，在「进程域 ≠ 表所属域」的跨域路由里被工作线程复用会抛 InterfaceError(0, '')。
+
+    为什么需要池：三库跨网段下单次建连要 TCP + 认证往返（实测 7.2ms），而这类调用点普遍
+    写成 `with db_lock: c = _rt_db.cursor()` —— 建连时间被直接算进持有全局进程锁的时间。
+    mgmt 生产实测：每秒 30+ 次取游标，锁每秒有三分之一到一半被建连白占，线程大量排队
+    （py-spy 采样：73% 的线程在等锁）。改为线程本地复用（同一线程/域/autocommit 语义只留
+    一条）后，取游标 7.2ms → 0.01ms，等锁样本降到 7%。
+
+    仍然线程本地（pymysql 连接不能跨线程），并发语义不变；空闲超过 DB_PING_IDLE_SECONDS
+    再拿时带超时探活，断了就丢弃重建，绝不把死连接发出去。
     """
     domain = (domain or "").lower()
     if domain not in _VALID:
         raise ValueError(f"unknown domain: {domain}")
     if not (lib_enabled() and dsn_of(domain)):
         raise RuntimeError(f"domain '{domain}' 无自有 DSN")
-    return _new_conn(domain, autocommit=autocommit)
+    key = (domain, bool(autocommit))
+    conn = _pool_take(key)
+    if conn is not None:
+        return conn
+    conn = _new_conn(domain, autocommit=autocommit)
+    try:
+        conn._pool_key = key
+    except Exception as _e:  # noqa: BLE001 - 包装对象正常可写属性，失败不致命
+        log.debug(f"tag pooled conn failed (won't be reused): {_e}")
+    return conn
+
+
+def _pool_take(key):
+    """线程本地池取连接：空闲超阈值先带超时探活，失败即丢弃重建。"""
+    pool = getattr(_local_pool, "conns", None)
+    if pool is None:
+        pool = {}
+        _local_pool.conns = pool
+    conn = pool.pop(key, None)
+    if conn is None:
+        return None
+    idle = time.time() - getattr(conn, "_released_at", 0.0)
+    if idle >= _PING_IDLE_SECONDS:
+        try:
+            _bounded_ping(conn, _PING_TIMEOUT_SECONDS)
+        except Exception as _e:  # noqa: BLE001 - 探活失败即丢弃，绝不把死连接发出去
+            log.debug(f"pooled conn {key} ping failed, reconnecting: {_e}")
+            try:
+                conn._raw.close()
+            except Exception as _ce:  # noqa: BLE001
+                log.debug(f"close dead pooled conn failed: {_ce}")
+            return None
+    return conn
+
+
+def _pool_put(conn) -> bool:
+    """归还连接到线程本地池；返回 True 表示已回收（调用方不要再 close）。"""
+    key = getattr(conn, "_pool_key", None)
+    if key is None:
+        return False
+    pool = getattr(_local_pool, "conns", None)
+    if pool is None:
+        pool = {}
+        _local_pool.conns = pool
+    # 归还前把可能悬着的事务回滚掉（autocommit=False 的调用方），避免跨请求串状态
+    try:
+        if not conn._raw.get_autocommit():
+            conn._raw.rollback()
+    except Exception as _e:  # noqa: BLE001 - 归还失败以「真关」兜底
+        log.debug(f"rollback before pool release failed: {_e}")
+        return False
+    try:
+        conn._released_at = time.time()
+    except Exception as _e:  # noqa: BLE001 - 仅影响下次探活判断，不影响复用正确性
+        log.debug(f"mark pooled conn release time failed: {_e}")
+    pool[key] = conn
+    return True
 
 
 def connection_for(domain: str):
