@@ -976,6 +976,40 @@ def _resume_issue_waiting(repo_key: str, issue_number: int,
         log.warning(f"resume issue from waiting failed {repo_key}/#{issue_number}: {_e}")
         return False
 
+
+# Issue #5260：closed Issue 显式后续交办的回流豁免。``close_issue_tasks`` / VCS
+# issue_closed 回流会把 Issue 置 completed(completed_reason='issue_closed') 或
+# pending_review；一旦入口门禁按口径 A 放行了显式后续语义交办，这里把 Issue 拉回
+# processing，避免下游流水线刚派发就被「交付终态」判定再次短路。
+_CLOSED_FOLLOWUP_RESUME_STATUSES = (
+    "awaiting_input", "pending_review", "completed", FAILED_ISSUE_STATUS,
+)
+
+
+def resume_issue_for_closed_followup(repo_key: str, issue_number,
+                                     followup_source: str = "") -> bool:
+    """Issue #5260：closed Issue 显式后续交办后恢复活动态（幂等）。
+
+    与 ``_resume_issue_waiting`` 的差异：**显式绕过** ``is_issue_delivery_terminal``
+    短路（交付终态 = PR merged + Issue closed），因为调用方已声明本次是合并后
+    仍需继续的后续交办（复审/后续 PR）。仅迁移状态，不改 stage 归属；返回是否
+    发生真实翻转。
+    """
+    num = native_issue_number(issue_number)
+    if not (repo_key and num not in ("", None)):
+        return False
+    try:
+        changed, _stage, _owner = _resume_issue_rows(
+            repo_key, num, _CLOSED_FOLLOWUP_RESUME_STATUSES,
+            fallback_pending_review_stage=True)
+        if changed:
+            log.info(f"Issue #5260: closed-followup reflow exempted "
+                     f"{repo_key}/#{num} → processing (followup={followup_source or '-'})")
+        return changed
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"resume closed-followup failed {repo_key}/#{num}: {exc}")
+        return False
+
 # 可被审核点置位覆盖的源状态（与旧 UPDATE 的 IN 集合严格一致）。
 # Issue #4238：failed 与 finalize_issue_to_pending_review/_review_pass 的 SQL 口径对齐，
 # 失败单据被迟到审核通过/审核点结算时可收口到 pending_review；直接复用同一份单源集合。

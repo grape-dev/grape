@@ -4164,7 +4164,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     # Issue #4909：派发幂等 fingerprint（repository + issue_number + agent +
     # payload 规范化摘要）。与 #4385 的 prrev 去重键完全隔离，不复用其 key。
     from src.api.a2a_dispatch_idempotency import (
-        compute_dispatch_fingerprint, find_fingerprint_duplicate)
+        compute_dispatch_fingerprint, find_fingerprint_duplicate,
+        A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
     _dispatch_fp = compute_dispatch_fingerprint(
         repository, issue_number_early, agent_name, payload)
     # Issue #3865：A2A 门禁（去重/取消）的降级标记袋。门禁读取失败不再等价于
@@ -4301,9 +4302,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 平台终态 + VCS open 属同步漂移（drift/recoverable），force=true 可重发恢复。
         _lifecycle_drift_force_recoverable = False
         _allow_cancelled_handoff = False
+        # Issue #5260：closed Issue 显式后续语义放行标记（空=未放行）。
+        _closed_followup = ""
+        _allow_closed_followup = False
         if issue_number:
             from src.api.a2a_dispatch_idempotency import (
-                check_issue_lifecycle, record_dispatch_block_skip)
+                check_issue_lifecycle, record_dispatch_block_skip,
+                should_allow_closed_dispatch, closed_issue_alternatives,
+                A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
             import asyncio as _aio_closed
             _lifecycle = await _aio_closed.to_thread(
                 check_issue_lifecycle, repo_key, issue_number)
@@ -4353,9 +4359,35 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             f"issue=#{issue_number} repository={repository} "
                             f"agent={agent_name} issue_state={_issue_state} "
                             f"source={_state_source_detail or _state_source}")
+                # Issue #5260：Issue 已关闭但携带显式后续语义（context 标记或
+                # force=true）时按口径 A 放行；否则保留拒绝并附结构化替代。
+                if _block_code in ("issue_closed", "issue_closed_prematurely"):
+                    _allow_closed_followup, _closed_followup = (
+                        should_allow_closed_dispatch(True, context, force=_force))
+                    if _allow_closed_followup:
+                        log.info(
+                            f"A2A #5260: closed issue allowed by explicit follow-up "
+                            f"issue=#{issue_number} repository={repository} "
+                            f"agent={agent_name} state={_issue_state} "
+                            f"source={_state_source_detail or _state_source} "
+                            f"followup={_closed_followup}")
+                        _a2a_degraded["closed_followup_exempt"] = _closed_followup
+                        if isinstance(payload, dict):
+                            payload[A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY] = _closed_followup
+                        try:
+                            from src.domains.runtime.issues_center import (
+                                resume_issue_for_closed_followup)
+                            await _aio_closed.to_thread(
+                                resume_issue_for_closed_followup,
+                                repo_key, issue_number, _closed_followup)
+                        except Exception as _cfe:
+                            log.warning(
+                                f"A2A #5260: closed-followup reflow exempt failed "
+                                f"issue=#{issue_number}: {_cfe}")
             if (_block_code and not _cancelled_recoverable
                     and not _lifecycle_drift_force_recoverable
-                    and not _allow_cancelled_handoff):
+                    and not _allow_cancelled_handoff
+                    and not _allow_closed_followup):
                 _platform_status = str(
                     _lifecycle.get("platform_status") or _task_status or "unknown")
                 _vcs_state = str(
@@ -4386,8 +4418,16 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     _block_reason = _a2a_skip_reason(
                         _block_code, issue_number=issue_number)
                     _block_reason = f"{_block_reason}（{_state_note}）"
-                if _block_code == "issue_closed":
-                    _block_hint = _a2a_lifecycle_hint("issue_closed")
+                # Issue #5260：closed Issue 拒绝附带结构化可执行替代。
+                _closed_alternatives = []
+                if _block_code in ("issue_closed", "issue_closed_prematurely"):
+                    _closed_alternatives = closed_issue_alternatives(
+                        repository, issue_number, agent_name, pr_number)
+                    _block_hint = (
+                        "Issue 已因合并 PR 自动关闭，直接重试无效：请在 "
+                        "payload.context 写明后续语义（如「复审」/followup）"
+                        "或 force=true 放行，或先 reopen Issue，或改用 PR 级"
+                        "交办入口（见 detail.alternatives 的具体命令）。")
                 else:
                     _block_hint = _a2a_lifecycle_hint(_block_code)
                 log.info(
@@ -4403,6 +4443,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     status="skipped", status_code=200, retryable=False,
                     queue=False, error_code=_block_error_code,
                     hint=_block_hint,
+                    example=(
+                        {"agent": agent_name or "qa", "force": True,
+                         "payload": {
+                             "repository": repository,
+                             "issue_number": str(native_issue_number(issue_number)),
+                             "pr_number": str(pr_number or ""),
+                             "context": "后续复审：合并后仍需 QA 复审"}}
+                        if _closed_alternatives else None),
                     task_status=_task_status, issue_state=_issue_state,
                     state_source=_state_source,
                     extra={"platform_status": _platform_status,
@@ -4425,6 +4473,17 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "state_source": _state_source,
                         "state_source_detail": _state_source_detail,
                         "audit": _block_detail,
+                        **({"reopen_hint": (
+                                "grape git-repo issues update --owner "
+                                f"{str(repository).split('/', 1)[0] if '/' in str(repository) else '<owner>'} "
+                                f"--repo {str(repository).split('/', 1)[1] if '/' in str(repository) else '<repo>'} "
+                                f"--number {native_issue_number(issue_number)} "
+                                "--json '{\"state\":\"open\"}'"),
+                            "pr_level_handoff_hint": (
+                                "改由 PR 级事件（PR 评论触发订阅链路）发起复审，"
+                                "不受 Issue 关闭门禁约束"),
+                            "alternatives": _closed_alternatives}
+                           if _closed_alternatives else {}),
                     }), _a2a_degraded)
 
         if target_scene_id and issue_number:
@@ -5660,6 +5719,10 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _a2a_payload["source_event_seq"] = int(_compensation_info.get("source_event_seq") or 0)
             if _compensation_info.get("source_pr_number_missing"):
                 _a2a_payload["source_pr_number_missing"] = True
+        # Issue #5260：显式后续语义放行标记落库——排队 drain / 派发入口据此
+        # 跳过终态守卫，保证 closed Issue 的合法后续交办不被二次短路。
+        if _closed_followup:
+            _a2a_payload[A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY] = _closed_followup
         # Issue #4429：请求级 STRICT 覆盖落库（重派/接管读快照时仍可还原）。
         if _ws_strict is not None:
             _a2a_payload["workspace_strict"] = _ws_strict
