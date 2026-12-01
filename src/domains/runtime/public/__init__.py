@@ -9,6 +9,7 @@ from __future__ import annotations
 from src.kernel.config import log
 
 import json
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any
@@ -5082,12 +5083,70 @@ def latest_task_progress_rows_any(repo_keys, seqs=None) -> list[tuple]:
     return [(r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows]
 
 
+# Issue #5271：失败留痕按 task_id 时间窗限频。pipeline_status / stall_observe 会秒级
+# 重复观测同一失败，未限频时 WARNING 淹没真实告警。限频只压缩「同一 task 同一窗口」的
+# 重复噪声：不同 task 仍各自留痕，成功一次即清空该 task 的节流项。
+# 默认值尚无生产测量（同 task 失败速率、并发失败 task 基数、节流表内存占用），仅作保守
+# 起点；值班可用 GRAPE_LATEST_MSG_WARN_WINDOW（秒）收窄观察，高基数部署用
+# GRAPE_LATEST_MSG_WARN_MAX_KEYS 放大节流表。
+_LATEST_MSG_WARN_WINDOW_DEFAULT = 600.0
+_LATEST_MSG_WARN_MAX_KEYS_DEFAULT = 1024
+_latest_msg_warn_at: dict[str, float] = {}
+_latest_msg_warn_lock = threading.Lock()
+_now = time.monotonic
+
+
+def _latest_msg_warn_window_s() -> float:
+    import os as _os
+    try:
+        v = float(_os.environ.get("GRAPE_LATEST_MSG_WARN_WINDOW", ""))
+        return v if v > 0 else _LATEST_MSG_WARN_WINDOW_DEFAULT
+    except (TypeError, ValueError):
+        return _LATEST_MSG_WARN_WINDOW_DEFAULT
+
+
+def _latest_msg_warn_max_keys() -> int:
+    import os as _os
+    try:
+        v = int(float(_os.environ.get("GRAPE_LATEST_MSG_WARN_MAX_KEYS", "")))
+        return v if v > 0 else _LATEST_MSG_WARN_MAX_KEYS_DEFAULT
+    except (TypeError, ValueError):
+        return _LATEST_MSG_WARN_MAX_KEYS_DEFAULT
+
+
+def _warn_latest_task_messages(task_id: str, exc: BaseException) -> None:
+    """按 task_id 限频的失败留痕（Issue #5271；异常文本保留原样便于定位）。"""
+    now = _now()
+    window = _latest_msg_warn_window_s()
+    max_keys = _latest_msg_warn_max_keys()
+    with _latest_msg_warn_lock:
+        last = _latest_msg_warn_at.get(task_id)
+        if last is not None and (now - last) < window:
+            return
+        _latest_msg_warn_at[task_id] = now
+        while len(_latest_msg_warn_at) > max_keys:
+            # 节流表上限：淘汰最早一条（只丢留痕节流项，不影响任何数据路径）
+            oldest = min(_latest_msg_warn_at, key=_latest_msg_warn_at.get)
+            _latest_msg_warn_at.pop(oldest, None)
+    log.warning(f"latest_task_messages: query failed task={task_id}: {exc} "
+                f"{db_registry.conn_facts('runtime')}")
+
+
+def _clear_latest_task_messages_warn(task_id: str) -> None:
+    """读取成功后清空该 task 的告警节流项（下一次故障立即留痕）。"""
+    with _latest_msg_warn_lock:
+        _latest_msg_warn_at.pop(task_id, None)
+
+
 def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
     """Issue #4412：只读任务消息流（seq 升序；含 content 供错误流兜底观测）。
 
     API/可观测性读侧的 public 单源——调用方（api/pipeline_status、engine/
     stall_observe）不得再各自持有 engine 私有查询。task_id 为空 / 查询失败
     由调用方降级为 []。
+
+    Issue #5271：失败留痕按 task_id 时间窗限频，避免秒级重复观测把同一失败刷成
+    告警洪峰；读取成功即清空该 task 的节流项，恢复后的再次故障照常留痕。
     """
     if not task_id:
         return []
@@ -5106,8 +5165,9 @@ def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
     except Exception as exc:
         # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）对 [] 只是
         # 降级，外层 try 捕获不到这里的 return，静默返回等于丢可观测性。
-        log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
+        _warn_latest_task_messages(task_id, exc)
         return []
+    _clear_latest_task_messages_warn(task_id)
     out = [{"type": r[0], "tool": r[1], "input_json": r[2], "content": r[3],
             "created_at": r[4], "seq": r[5]} for r in rows]
     out.reverse()
