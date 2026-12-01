@@ -120,6 +120,7 @@
     "repo_im_group_binding": "runtime",
     "repo_platform_tokens": "mgmt",
     "runtime_credentials": "runtime",
+    "runtime_credential_repos": "runtime",
     "runtime_health_scores": "runtime",
     "grape_t_sandbox_provider_config": "mgmt",
     "grape_t_sandbox_templates": "mgmt",

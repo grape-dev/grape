@@ -4,7 +4,7 @@
 
 | 层 | 文件 | 改动 |
 |----|------|------|
-| 持久层 DDL | `src/domains/runtime/schema_ddl.py` | 新增 `_RUNTIME_CREDENTIAL_REPOS_DDL` 与索引 DDL，并入域表清单 |
+| 持久层 DDL | `src/domains/runtime/schema_ddl.py` | 新增 `_RUNTIME_CREDENTIAL_REPOS_DDL`（仅建表，索引随盖章迁移下发），并入域表清单 |
 | 建表（新装） | `src/api/db_setup.py` | `_NEW_TABLES` 追加 `runtime_credential_repos` |
 | 迁移（存量） | `src/api/db_setup.py` + `src/domains/runtime/...` 迁移函数 | 盖章迁移 `202611280004`：建表 + 索引 + 存量 `scope='repo'` 行回填 + `post_check` |
 | 运行域原语 | `src/domains/runtime/public/__init__.py` | `credential_repo_keys` / `credential_repo_map` / `set_credential_repos`；`list_runtime_credentials` 带 `repo_keys`；`_cred_visibility_where` 集合化 |
