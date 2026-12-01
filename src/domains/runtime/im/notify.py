@@ -492,13 +492,17 @@ def _event_bucket() -> str:
 
 
 def _outbox_owner_conn() -> tuple[Any, Any]:
-    """outbox 表的归属域连接（表归 mgmt；单库/测试拓扑回落进程库）。
+    """outbox 表的归属域连接（仅三库拓扑下取 mgmt 连接，否则回落进程库）。
 
-    三库拓扑下 worker 进程默认库是 runtime：入队若走进程库会写进 runtime 副本，
-    mgmt 侧消费者永远读不到（消息静默卡 pending）。消费/认领/计数由 mgmt 进程的
-    OutboxConsumer 执行，那里进程库本来就是 mgmt。
+    判定用 `db_registry.domain_route("mgmt")`：只有配了 GRAPE_DSN_MGMT 的
+    三库部署才返回 ``owner``；单库/共库拓扑（含测试的进程内库）返回
+    ``process``，此时进程库就是 mgmt 库，直接复用，避免把行写进另一份库。
     """
     try:
+        from src.kernel.db_registry import domain_route
+
+        if domain_route("mgmt") != "owner":
+            return None, None
         from src.kernel.owner_db import db_pair
 
         return db_pair("mgmt")
