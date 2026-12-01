@@ -1126,23 +1126,16 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
             _audit_bot_credential(user, rk, provider)
             return _IdentToken(tok, _ident)
     else:
-        # 自主 worker（tk_）有任务所属用户时优先用本人 token；
-        # 没有用户 token 的「用户任务」直接 fail-closed，绝不再用 bot PAT 替用户写。
-        tok = _user()
+        tok = _bot()
         if tok:
+            _audit_bot_credential(user, rk, provider)
             return _IdentToken(tok, _ident)
-        _uid = str(user.get("id") or user.get("user_id") or "0").strip()
-        if _uid not in ("", "0", "none", "None"):
-            raise HTTPException(status_code=424, detail={
-                "code": 424, "error_code": "SESSION_USER_TOKEN_REQUIRED",
-                "message": "该用户任务缺少本人 GitCode token；已禁止用 bot PAT 代写"})
         if not _bot_fallback_enabled():
             raise HTTPException(status_code=424, detail={
                 "code": 424, "error_code": "PLATFORM_BOT_FALLBACK_DISABLED",
                 "message": "平台已关闭 bot PAT 回落；平台自有任务需要显式服务凭据"})
-        tok = _bot()
+        tok = _user()
         if tok:
-            _audit_bot_credential(user, rk, provider)
             return _IdentToken(tok, _ident)
     # Issue #4351：写失败必须可归因——原实现把「链上异常」与「根本没有任何凭据」
     # 折叠成同一句 502，Agent 无法判断是「该配凭据」还是「该查服务端故障」。

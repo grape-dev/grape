@@ -209,32 +209,29 @@ def test_takeover_without_user_token_fails_closed(monkeypatch):
     assert ei.value.status_code == 424
     assert ei.value.detail["error_code"] == "TAKEOVER_USER_TOKEN_REQUIRED"
 
-
-def test_worker_git_prefers_user_token(monkeypatch):
-    """自主 tk_ 有任务所属用户时，优先用户 token，不先用 bot PAT。"""
-    monkeypatch.setattr(
-        "src.domains.runtime.vcs.providers.gitcode.user_token",
-        lambda username, user_id: "USER_TOKEN_TK",
-    )
+def test_worker_session_prefers_bot_token(monkeypatch):
+    """回退后行为：自主 worker 会话先用 bot PAT（含审计），不先取本人 token。"""
     monkeypatch.setattr(
         "src.domains.runtime.vcs.providers.gitcode.bot_token",
-        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("bot token must not be used")),
+        lambda *_a, **_k: "BOT_TOKEN_1",
+    )
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.user_token",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("user token must not be preferred over bot")),
+    )
+    tok = gra._repo_token("example-user", "demo", dict(_SESSION_USER), "gitcode")
+    assert str(tok) == "BOT_TOKEN_1"
+
+
+def test_worker_session_falls_back_to_user_token_without_bot(monkeypatch):
+    """回退后行为：bot PAT 取不到时才回落到任务用户本人 token，不 fail-closed。"""
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.bot_token",
+        lambda *_a, **_k: "",
+    )
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.providers.gitcode.user_token",
+        lambda *_a, **_k: "USER_TOKEN_TK",
     )
     tok = gra._repo_token("example-user", "demo", dict(_SESSION_USER), "gitcode")
     assert str(tok) == "USER_TOKEN_TK"
-
-
-def test_worker_user_task_without_user_token_fails_closed(monkeypatch):
-    """用户任务没有本人 token → 424，不允许 bot PAT 代写。"""
-    monkeypatch.setattr(
-        "src.domains.runtime.vcs.providers.gitcode.user_token",
-        lambda username, user_id: "",
-    )
-    monkeypatch.setattr(
-        "src.domains.runtime.vcs.providers.gitcode.bot_token",
-        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("bot token must not be used")),
-    )
-    with pytest.raises(HTTPException) as ei:
-        gra._repo_token("example-user", "demo", dict(_SESSION_USER), "gitcode")
-    assert ei.value.status_code == 424
-    assert ei.value.detail["error_code"] == "SESSION_USER_TOKEN_REQUIRED"
