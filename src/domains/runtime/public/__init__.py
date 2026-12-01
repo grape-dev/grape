@@ -2729,10 +2729,116 @@ def list_active_credential_ids() -> list[int]:
         return [r["id"] for r in _rows(c)]
 
 
+def _norm_repo_keys(repo_keys) -> list[str]:
+    """绑定集合归一：strip / 去空 / 去重（保序）。支持逗号/换行分隔的单串输入。"""
+    from src.kernel.repo_key import to_repo_key
+
+    out: list[str] = []
+    for item in repo_keys or []:
+        for part in str(item or "").replace("\n", ",").split(","):
+            raw = part.strip()
+            if not raw:
+                continue
+            try:
+                key = to_repo_key(raw)
+            except Exception:  # noqa: BLE001 - 脏值跳过，不阻断整批
+                continue
+            if key and key not in out:
+                out.append(key)
+    return out
+
+
+def credential_repo_keys(credential_id: int) -> list[str]:
+    """凭据的绑定仓库集合（平台前缀 repo_key，按写入顺序）。
+
+    有效集合 = 绑定表 ∪ 主仓库（`runtime_credentials.repo_key` / `owner_id`）：
+    存量单仓行即使回填未跑/迁移前读到，也等价返回单元素集合。
+    """
+    cid = int(credential_id or 0)
+    if cid <= 0:
+        return []
+    with _any_cursor() as c:
+        c.execute("SELECT repo_key FROM runtime_credential_repos "
+                  "WHERE credential_id=? ORDER BY id", (cid,))
+        bound = [str(r[0] or "") for r in (c.fetchall() or [])]
+        c.execute("SELECT COALESCE(repo_key,''), COALESCE(owner_id,''), COALESCE(scope,'') "
+                  "FROM runtime_credentials WHERE id=?", (cid,))
+        row = c.fetchone()
+    keys = [k for k in bound if k]
+    if row and str(row[2] or "") == "repo":
+        from src.kernel.repo_key import to_repo_key as _trk
+
+        for raw in (row[0], row[1]):
+            raw = str(raw or "").strip()
+            if not raw:
+                continue
+            try:
+                key = _trk(raw)
+            except Exception:  # noqa: BLE001 - 脏值跳过，不阻断读取
+                continue
+            if key and key not in keys:
+                keys.append(key)
+    return keys
+
+
+def credential_repo_map(credential_ids=None) -> dict[int, list[str]]:
+    """批量取绑定集合（credential_id → [repo_key]），避免逐条 N+1。
+
+    只返回绑定表里的行；主仓库兜底由调用方按 `repo_key`/`owner_id` 自行合并
+    （`list_runtime_credentials` 已合并，settings 的 cred_map 复用它）。
+    """
+    ids = [int(x) for x in (credential_ids or []) if int(x or 0) > 0]
+    out: dict[int, list[str]] = {}
+    if not ids:
+        return out
+    chunks = [ids[i:i + 200] for i in range(0, len(ids), 200)]
+    with _any_cursor() as c:
+        for chunk in chunks:
+            ph = ",".join(["?"] * len(chunk))
+            c.execute("SELECT credential_id, repo_key FROM runtime_credential_repos "
+                      f"WHERE credential_id IN ({ph}) ORDER BY id", tuple(chunk))
+            for cid, key in (c.fetchall() or []):
+                out.setdefault(int(cid), []).append(str(key or ""))
+    return out
+
+
+def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list[str]:
+    """全量替换凭据的绑定仓库集合（幂等），返回生效后的集合。
+
+    - 归一：strip / 去空 / 去重（保序）；
+    - `scope='repo'` 且集合非空 → 同步主仓库（`repo_key` 与 `owner_id` = 集合首个），
+      使引擎注册/场景同步等单值消费方与集合一致；
+    - 集合为空（或非 repo 作用域）→ 清空所有绑定行，主仓库保留不动：避免把
+      repo 凭据改成「无主仓库」导致派发断链。
+    """
+    cid = int(credential_id or 0)
+    keys = _norm_repo_keys(repo_keys)
+    if cid <= 0:
+        return []
+    with _any_cursor(write=True) as c:
+        if scope == "repo":
+            c.execute("SELECT COALESCE(repo_key,''), COALESCE(owner_id,'') "
+                      "FROM runtime_credentials WHERE id=?", (cid,))
+            row = c.fetchone()
+        else:
+            row = None
+        c.execute("DELETE FROM runtime_credential_repos WHERE credential_id=?", (cid,))
+        for key in keys:
+            c.execute("INSERT OR IGNORE INTO runtime_credential_repos "
+                      "(credential_id, repo_key) VALUES (?,?)", (cid, key))
+        if scope == "repo" and keys:
+            primary = keys[0]
+            if not row or (row[0] or "", row[1] or "") != (primary, primary):
+                c.execute("UPDATE runtime_credentials SET repo_key=?, owner_id=? WHERE id=?",
+                          (primary, primary, cid))
+    return keys
+
+
 def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> list[dict[str, Any]]:
     """凭据列表（不含 token_hash/明文）。非个人组织严格按 org_id 过滤，个人组织返回全部。
 
     返回列与 settings `list_runtime_credentials` 一致；repo_key 由调用方按需转显示值。
+    `repo_keys` 为完整绑定集合（绑定表 ∪ 主仓库，Issue #5237）。
     """
     sql = ("SELECT id, name, device_name, scope, owner_id, owner_name, status, "
            "last_seen_at, created_at, repo_key FROM runtime_credentials")
@@ -2744,11 +2850,21 @@ def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> lis
     with _any_cursor() as c:
         c.execute(sql, tuple(args))
         rows = _rows(c)
-    return [{"id": r["id"], "name": r["name"], "device_name": r["device_name"] or "",
-             "scope": r["scope"], "owner_id": r["owner_id"], "owner": r["owner_name"] or "",
-             "status": r["status"], "last_seen_at": r["last_seen_at"],
-             "created_at": r["created_at"], "repo_key": r["repo_key"] or ""}
-            for r in rows]
+    bound = credential_repo_map([r["id"] for r in rows])
+    out = []
+    for r in rows:
+        primary = r["repo_key"] or ""
+        keys = list(bound.get(int(r["id"]), []))
+        if str(r["scope"] or "") == "repo":
+            for raw in (primary, r["owner_id"] or ""):
+                key = str(raw or "").strip()
+                if key and key not in keys:
+                    keys.append(key)
+        out.append({"id": r["id"], "name": r["name"], "device_name": r["device_name"] or "",
+                    "scope": r["scope"], "owner_id": r["owner_id"], "owner": r["owner_name"] or "",
+                    "status": r["status"], "last_seen_at": r["last_seen_at"],
+                    "created_at": r["created_at"], "repo_key": primary, "repo_keys": keys})
+    return out
 
 
 def count_online_engines_by_credential() -> dict[int, int]:
@@ -3184,6 +3300,9 @@ _ANY_QUERIES: dict[str, str] = {
         "bandwidth_mbps=?, load_avg=? WHERE device_name=? AND scope='global'"),
     "runtime_credential_owner_status": (
         "SELECT owner_name, status FROM runtime_credentials WHERE id=?"),
+    # Issue #5237：绑定集合变更端点需要 scope/归属/状态一次取（mgmt 不直连 runtime 表）
+    "runtime_credential_scope_owner_status": (
+        "SELECT scope, owner_name, status FROM runtime_credentials WHERE id=?"),
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
@@ -7086,9 +7205,25 @@ def _cred_visibility_where(org_id: str = "", personal_org: bool = True,
     if org_id and not personal_org:
         return " AND org_id=?", [org_id]
     if keys:
-        ph = ",".join(["?"] * len(keys))
-        return (f" AND (scope='global' OR (scope='user' AND owner_name=?) OR repo_key IN ({ph}))",
-                [uname, *keys])
+        # 调用方可能传裸名（owner/repo）或带平台前缀的 repo_key：逐键展开候选面
+        # （repo_key_candidates），使绑定表/主仓库列两种存量写法都可比。
+        from src.kernel.repo_key import repo_key_candidates as _rkc
+
+        _expanded: list[str] = []
+        for _k in keys:
+            for _c in _rkc(_k) or [_k]:
+                if _c and _c not in _expanded:
+                    _expanded.append(_c)
+        ph = ",".join(["?"] * len(_expanded))
+        # Issue #5237：repo 作用域的仓判定改为「绑定集合有交集」。命中三路——
+        # repo_key（主仓库）/ owner_id（历史「仓库 scope 存 owner_id」行）/ 绑定表
+        # （多仓集合）。三路并集保证回填未跑、或旧行只写 owner_id 时仍等价可见。
+        return (
+            " AND (scope='global' OR (scope='user' AND owner_name=?)"
+            f" OR repo_key IN ({ph}) OR owner_id IN ({ph})"
+            " OR id IN (SELECT credential_id FROM runtime_credential_repos"
+            f" WHERE repo_key IN ({ph})))",
+            [uname, *_expanded, *_expanded, *_expanded])
     return " AND (scope='global' OR (scope='user' AND owner_name=?))", [uname]
 
 

@@ -379,8 +379,34 @@
                     >{{ d.credential_status || '' }}</b
                   >
                 </div>
-                <div v-if="(d.scope || 'global') === 'repo' && d.repo_key" class="rtv-kv">
-                  <span class="rtv-k">{{ t('label.repo_key') }}</span> {{ d.repo_key }}
+                <div v-if="(d.scope || 'global') === 'repo'" class="rtv-kv rtv-kv-repos">
+                  <span class="rtv-k">{{ t('label.repo_keys') }}</span>
+                  <span class="rtv-repo-chips">
+                    <span
+                      v-for="rk in repoKeysOf(d)"
+                      :key="rk"
+                      class="rtv-repo-chip"
+                      :class="{ primary: rk === (d.repo_key || repoKeysOf(d)[0]) }"
+                    >
+                      {{ rk }}
+                      <b
+                        v-if="d.credential_id && isOwner(d) && repoKeysOf(d).length > 1"
+                        class="rtv-repo-chip-x"
+                        @click="unbindRepo(d, rk)"
+                        >×</b
+                      >
+                    </span>
+                  </span>
+                  <span v-if="d.credential_id && isOwner(d)" class="rtv-repo-add">
+                    <input
+                      v-model="repoEditInput[d.credential_id]"
+                      class="rtv-repo-add-input"
+                      :placeholder="t('label.repo_keys_prompt')"
+                    />
+                    <button class="bt bt-o rtv-repo-add-btn" @click="addRepos(d)">
+                      {{ t('label.repo_keys_add') }}
+                    </button>
+                  </span>
                 </div>
               </div>
               <button
@@ -813,11 +839,13 @@
           <span>{{ scopeShort(sc) }}</span>
         </label>
         <div v-if="scopeSwitcher.scope === 'repo'" class="rtv-sm-repo">
-          <input
-            v-model="scopeSwitcher.repoKey"
-            class="rtv-sm-input"
-            :placeholder="t('label.repo_key_prompt')"
-          />
+          <!-- Issue #5237：仓库作用域支持绑定多个仓库（逗号/换行分隔，首个为主仓库） -->
+          <textarea
+            v-model="scopeSwitcher.repoKeysText"
+            class="rtv-sm-input rtv-sm-textarea"
+            rows="3"
+            :placeholder="t('label.repo_keys_prompt')"
+          ></textarea>
         </div>
         <div class="rtv-sm-btns">
           <button class="bt bt-o" @click="scopeSwitcher.open = false">
@@ -915,12 +943,13 @@
                     </select>
                   </div>
                   <div v-if="credForm.scope === 'repo'" class="rtv-cred-fld">
-                    <label>{{ t('label.repo_key') }}</label>
-                    <input
-                      v-model="credForm.repoKey"
+                    <label>{{ t('label.repo_keys') }}</label>
+                    <textarea
+                      v-model="credForm.repoKeysText"
                       class="rtv-cred-input"
-                      placeholder="owner/repo"
-                    />
+                      rows="3"
+                      :placeholder="t('label.repo_keys_prompt')"
+                    ></textarea>
                   </div>
                   <div class="rtv-cred-btns">
                     <button class="bt bt-p rtv-cred-gen" @click="doCreateCredential()">
@@ -1477,12 +1506,12 @@ const skillScanning = ref(false)
 const skillDetail = ref(null)
 let skillScanDirty = false
 // scope 切换
-const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: '' })
+const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: '', repoKeysText: '' })
 // 添加设备侧边栏
 const addPanel = reactive({ open: false })
 const credExpanded = ref(false)
 const devExpanded = ref(false)
-const credForm = reactive({ name: '', scope: 'user', repoKey: '' })
+const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '' })
 const credResult = ref(null)
 // AI Devspace
 const devspaces = ref([])
@@ -2429,18 +2458,75 @@ function pollSkillScan(runtimeId, attempt, isFirst) {
 }
 
 // ═══ scope 切换 ═══
+// Issue #5237：仓库作用域凭证可绑定多个仓库（逗号/换行分隔，首个为主仓库）
+const repoEditInput = reactive({})
+function parseRepoKeys(text) {
+  const out = []
+  String(text || '')
+    .split(/[\n,;]+/)
+    .forEach(function (s) {
+      const k = s.trim()
+      if (k && out.indexOf(k) < 0) out.push(k)
+    })
+  return out
+}
+function repoKeysOf(d) {
+  const keys = (d && d.repo_keys) || []
+  if (keys.length) return keys
+  return d && d.repo_key ? [d.repo_key] : []
+}
+function bindRepos(d, keys) {
+  return API().put('/settings/runtime-credentials/' + d.credential_id + '/repos', {
+    repo_keys: keys,
+  })
+}
+function refreshRepos() {
+  loadRuntimesData()
+  if (tab.value === 'workers') loadRuntimeDevices()
+}
+function addRepos(d) {
+  const extra = parseRepoKeys(repoEditInput[d.credential_id])
+  if (!extra.length) {
+    app().showToast(t('label.repo_keys_prompt'))
+    return
+  }
+  const keys = extra.concat(repoKeysOf(d).filter((k) => extra.indexOf(k) < 0))
+  bindRepos(d, keys)
+    .then(function () {
+      repoEditInput[d.credential_id] = ''
+      app().showToast(t('toast.repo_bindings_updated'))
+      refreshRepos()
+    })
+    .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
+}
+function unbindRepo(d, repoKey) {
+  const keys = repoKeysOf(d).filter((k) => k !== repoKey)
+  if (!keys.length) {
+    app().showToast(t('toast.repo_bindings_need_one'))
+    return
+  }
+  bindRepos(d, keys)
+    .then(function () {
+      app().showToast(t('toast.repo_bindings_updated'))
+      refreshRepos()
+    })
+    .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
+}
 function openScopeSwitcher(d) {
   scopeSwitcher.open = true
   scopeSwitcher.cid = d.credential_id
   scopeSwitcher.scope = d.scope || 'global'
-  scopeSwitcher.repoKey = (currentRepo() || {}).fullName || ''
+  const keys = repoKeysOf(d)
+  const fallback = (currentRepo() || {}).fullName || ''
+  scopeSwitcher.repoKey = keys[0] || fallback
+  scopeSwitcher.repoKeysText = (keys.length ? keys : fallback ? [fallback] : []).join(', ')
 }
 function confirmScopeSwitch() {
   const scope = scopeSwitcher.scope
-  let repoKey = ''
+  let repoKeys = []
   if (scope === 'repo') {
-    repoKey = (scopeSwitcher.repoKey || '').trim()
-    if (!repoKey) {
+    repoKeys = parseRepoKeys(scopeSwitcher.repoKeysText)
+    if (!repoKeys.length) {
       app().showToast(t('toast.scope_repo_required'))
       return
     }
@@ -2449,12 +2535,12 @@ function confirmScopeSwitch() {
   API()
     .put('/settings/runtime-credentials/' + scopeSwitcher.cid + '/scope', {
       scope: scope,
-      repo_key: repoKey,
+      repo_key: repoKeys[0] || '',
+      repo_keys: repoKeys,
     })
     .then(function (d) {
       app().showToast(t('toast.scope_changed', { scope: scopeShort(d.scope) }))
-      loadRuntimesData()
-      if (tab.value === 'workers') loadRuntimeDevices()
+      refreshRepos()
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
@@ -2681,14 +2767,21 @@ function doCreateCredential() {
     return
   }
   const scope = credForm.scope
-  const repoKey = scope === 'repo' || scope === 'user' ? (credForm.repoKey || '').trim() : ''
+  const repoKeys = scope === 'repo' ? parseRepoKeys(credForm.repoKeysText) : []
+  const repoKey = repoKeys[0] || ''
   if (scope === 'repo' && !repoKey) {
     app().showToast(t('credential.toast_repo_required'))
     return
   }
+  const userRepoKey = scope === 'user' ? parseRepoKeys(credForm.repoKeysText)[0] || '' : ''
   credResult.value = { loading: true }
   API()
-    .post('/settings/runtime-credentials', { name: name, scope: scope, repo_key: repoKey })
+    .post('/settings/runtime-credentials', {
+      name: name,
+      scope: scope,
+      repo_key: scope === 'repo' ? repoKey : userRepoKey,
+      repo_keys: repoKeys,
+    })
     .then((d) => {
       const token = d.token || ''
       const origin = G.window.location.origin
@@ -4257,6 +4350,60 @@ onBeforeUnmount(function () {
   background: var(--bg);
   color: var(--t);
   outline: none;
+}
+.rtv-sm-textarea {
+  resize: vertical;
+  min-height: 58px;
+  font-family: inherit;
+  line-height: 1.5;
+}
+.rtv-kv-repos {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.rtv-repo-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.rtv-repo-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--b);
+  font-size: 11px;
+  background: var(--bg2);
+}
+.rtv-repo-chip.primary {
+  border-color: var(--a);
+  color: var(--a);
+}
+.rtv-repo-chip-x {
+  cursor: pointer;
+  color: var(--r);
+  font-weight: 600;
+}
+.rtv-repo-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rtv-repo-add-input {
+  width: 180px;
+  padding: 3px 8px;
+  border: 1px solid var(--b);
+  border-radius: 6px;
+  font-size: 11px;
+  background: var(--bg);
+  color: var(--t);
+  outline: none;
+}
+.rtv-repo-add-btn {
+  font-size: 11px;
+  padding: 3px 8px;
 }
 .rtv-sm-btns {
   display: flex;
