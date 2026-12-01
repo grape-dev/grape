@@ -386,13 +386,6 @@ class SandboxLedger:
             return True
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return max(1, int(os.environ.get(name, str(default))))
-    except Exception:  # noqa: BLE001 - 脏值按默认
-        return default
-
-
 # ---- 进程级单例 ----
 
 _LEDGER: SandboxLedger | None = None
