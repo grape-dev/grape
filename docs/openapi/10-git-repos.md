@@ -482,6 +482,28 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 **返回（200）**：单个 PR 对象（结构同上）。**错误**：404。
 
+> **Issue #5204（head 分支删除重建后的重解析）**：当 PR 的 head 同名分支被删除后重建、首次推送或 force-push，provider 可能仍返回旧 `head.sha`（只有 close→open 才刷新）。本接口会比对记录 `head.sha` 与远端 head 分支 tip：失配时用远端 tip 覆盖 `head.sha`（`head_sha_refreshed=true`、`head_sha_source=remote_branch_tip`、`recorded_head_sha=<旧值>`），并附加显式告警块：
+> ```json
+> {"stale": {"head_stale": true, "head_stale_reason": "head_sha_mismatch",
+>            "head_branch": "feat/x", "recorded_head_sha": "f9cc220", "remote_head_sha": "92f0e9d"}}
+> ```
+> head 分支不存在时 `head_stale_reason=head_branch_missing`（不覆盖 sha）。远端 tip 与记录一致或无法判定时不附加 `stale`（向后兼容，不误标）。远端 tip 优先采用最近一次 push 事件记录（`GRAPE_PR_PUSH_TIP_TTL`，默认 300s），其次 branches / commits 查询。
+
+### POST /api/git-repo/{owner}/{repo}/pulls/{number}/refresh
+
+**Issue #5204**：非破坏性显式刷新入口（provider 自动重解析缺失时的兜底）。重新读取 PR、按远端 head 分支 tip 重解析 `head.sha`、重算 `merge_readiness`，返回 PR 对象并附加：
+
+```json
+{"refresh": {"refreshed": true, "head_ref": "feat/x",
+             "recorded_head_sha": "f9cc220", "remote_head_sha": "92f0e9d",
+             "head_stale_before": {"head_stale_reason": "head_sha_mismatch"},
+             "head_sha": "92f0e9d", "trigger": "manual"}}
+```
+
+`refreshed=false` 表示取回时 head 已一致（无 stale）。该入口不写远端、不关闭/重开 PR。
+
+**触发条件摘要**：同名 head 分支删除重建、首次推送、force-push（push `after` 非零且 ≠ 记录 sha）→ push 事件记录 tip，后续 `pulls get/files` 自动重解析；若自动路径未覆盖（如 provider 分支查询滞后且无 push 记录），调用 `pulls refresh`。
+
 ### PATCH /api/git-repo/{owner}/{repo}/pulls/{number}
 
 **入参 Body（JSON）**：`title` / `body` / `labels`（按需更新字段）。
@@ -518,6 +540,8 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 > **Issue #731（diff 字段路径契约）**：所有文件对象的 diff 内容**统一且仅在** `.patch.diff`（对象内字符串，含 `@@ ... @@` diff 头）。代理层已对平台差异返回做归一化（顶层 `.diff` 会并入 `.patch.diff` 并移除），下游脚本无需 `.patch.diff // .diff` 兜底；`patch` 元信息（added_lines/removed_lines/too_large 等）语义不变。
 >
 > **Issue #750（单次解析保证）**：`.patch.diff` **恒为裸 diff 文本字符串**（非 JSON 字符串）。平台侧的双重 JSON 编码（patch 字段本身为 `"{\"diff\":\"...\"}"` 字符串）已在代理层 `list_pull_files` 出参归一化中内层解码；裸 diff 字符串按 `{"diff": <raw>}` 包裹。下游**单次** `json.loads(输出)[i]["patch"]["diff"]` 即可直接取到 diff 文本，无需二次解析。
+>
+> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。此时响应形态为 `{"files": [<文件数组>], "stale": {"head_stale": true, "head_stale_reason": "head_sha_mismatch", ..., "diff_refreshed": true|false}}`。head 一致或无法判定时保持既有**纯数组**契约不变。
 
 ---
 

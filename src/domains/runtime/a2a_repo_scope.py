@@ -31,7 +31,6 @@ __all__ = [
     "RepoKeyResolution",
     "resolve_a2a_repo_key",
     "resolve_a2a_repo_scope",
-    "resolve_a2a_target",
     "outbound_target_error",
     "bot_account_names",
     "IssueRepoScope",
@@ -44,9 +43,6 @@ __all__ = [
 RESOLUTION_SOURCE_EXPLICIT = "explicit"
 RESOLUTION_SOURCE_MANAGED = "managed_repos"
 RESOLUTION_SOURCE_NONE = ""
-#: ``a2a_event_evidence`` = managed_repos 未命中，但候选键下已有被受理的 A2A 事件
-#: （Issue #5193：handoff 已受理即视为已知目标，查询侧不得再判未托管）。
-RESOLUTION_SOURCE_EVENT_EVIDENCE = "a2a_event_evidence"
 
 
 @dataclass(frozen=True)
@@ -158,43 +154,8 @@ class RepoKeyResolution:
 
 
 def resolve_a2a_repo_scope(repository: str) -> RepoKeyResolution:
-    """``legacy`` 别名：仅保留给旧测试/旧 import，生产路径一律走 :func:`resolve_a2a_target`。
-
-    Issue #5193：为避免「解析单点」名义下重新引入 status / handoff 双入口分叉，
-    本函数直接委托规范实现（含受理事件证据判定），不要在新代码里调用它。
-    """
-    return resolve_a2a_target(repository)
-
-
-def resolve_a2a_target(repository: str) -> RepoKeyResolution:
-    """A2A 两侧统一的「托管目标」判定（Issue #5193，status 与 handoff 共用）。
-
-    判定顺序（两侧完全一致）：
-    1. 显式 provider 前缀 / ``managed_repos`` 命中 → 直接解析成功；
-    2. managed_repos 未命中时，在归一后的候选键里查**是否已有被受理的 A2A 事件**
-       （:func:`event_store.find_accepted_a2a_repo_key`）。命中即视为「handoff 已
-       受理过该仓库」，``resolution_source=a2a_event_evidence``、``repo_key`` 取
-       实际落库键——status 据此能查到交办事件，不再误报 ``A2A_TARGET_NOT_MANAGED``；
-    3. 两者皆无 → 返回未解析结果，两侧据同一 ``error()``/``attempted_keys`` 报
-       一致的托管校验错误（候选键可完整定位差异）。
-    """
-    resolution = RepoKeyResolution.resolve(repository)
-    if resolution.resolved or not resolution.repository:
-        return resolution
-    # ``find_accepted_a2a_repo_key`` 自身已吞读口异常并返回空串（fail-closed，
-    # 不把「读口故障」误判成「有证据」），此处无需再包 try/except。
-    from src.domains.runtime.event_store import find_accepted_a2a_repo_key
-    hit_key = find_accepted_a2a_repo_key(resolution.candidates)
-    if not hit_key:
-        return resolution
-    return RepoKeyResolution(
-        repository=resolution.repository,
-        candidates=resolution.candidates,
-        repo_key=hit_key,
-        resolved=True,
-        resolution_source=RESOLUTION_SOURCE_EVENT_EVIDENCE,
-        lookup_failed=resolution.lookup_failed,
-    )
+    """A2A 目标仓解析单点（POST /api/a2a、GET /api/a2a/status 共用）。"""
+    return RepoKeyResolution.resolve(repository)
 
 
 def resolve_a2a_repo_key(repository: str) -> str:

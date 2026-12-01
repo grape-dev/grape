@@ -23,42 +23,17 @@ Spec（Issue 评论 id 201190348）案 2：**零语义变更**——A2A 层维�
   （Spec 风险缓解：无法解析时按「不标注」降级，不影响交办）；
 - 场景节点显式 `skip` 声明（configs/pipelines.json 中 blog-publish 的
   coding→sre 跳过 qa）是场景设计内跳步，不算异常，不标注。
-
-Issue #5183 增补（合法跳步白名单）：部署/发布类前向跳步（`issue→sre` 且
-Issue 命中 deploy 标签/标题，或场景已声明该 next/skip 路径）仍照常标注
-`skipped_nodes` 落事件链，但**不再发用户提醒评论**；非部署类 `issue→sre`
-（无 deploy 证据）与其它非法前向跳步（如 vod→qa）提醒行为不变。
 """
 from __future__ import annotations
-
-import re
 
 __all__ = [
     "REJECT_FORWARD_SKIP",
     "compute_skipped_nodes",
-    "is_deploy_class",
-    "is_legal_forward_skip",
     "attach_skipped_nodes",
     "build_skipped_nodes_notice",
 ]
 
 SKIPPED_NODES_FIELD = "skipped_nodes"
-
-#: Issue #5183：部署/发布类合法前向跳步的标签/标题线索（大小写不敏感）。
-#: 按词边界匹配，避免 `undeploy`/`no-deploy`/`release notes` 这类非部署
-#: 语义被过宽子串误命中；CJK 关键词同样排除「发布说明」等文档语义。
-_DEPLOY_CLASS_PATTERNS = (
-    re.compile(r"(?<![a-z0-9_-])deploy(?:ment)?(?![a-z0-9_])"),
-    re.compile(
-        r"(?<![a-z0-9_-])release(?![a-z0-9_]|[-\s]*(?:notes?|说明|备注))"),
-    re.compile(r"(?<![a-z0-9_-])publish(?![a-z0-9_])"),
-    re.compile(r"发布(?![说明备注])"),
-    re.compile(r"部署"),
-    re.compile(r"上线"),
-)
-
-#: 部署类合法跳步的目标节点（部署/发布落点）。
-DEPLOY_TARGET_AGENTS = ("sre",)
 
 #: Issue #2792 案 1 开关位（A2A 前向越站拒绝）——**默认关闭**，本期零语义变更。
 #:
@@ -116,65 +91,6 @@ def compute_skipped_nodes(nodes, current_stage: str, target_agent: str) -> list:
         return []
     declared = _declared_skips(nodes, current)
     return [nid for nid in ids[current_idx + 1:target_idx] if nid not in declared]
-
-
-def is_deploy_class(labels, issue_title: str = "") -> bool:
-    """Issue 是否属部署/发布类（标签与标题任一命中即算，无优先级）。
-
-    标签和标题都做部署类关键词匹配（大小写不敏感、按词边界收紧），任一命中
-    即返回 True；调用方可在标签已命中时跳读标题。
-    """
-    tokens: list = []
-    for item in labels or []:
-        tokens.append(str(item or "").lower())
-    if str(issue_title or "").strip():
-        tokens.append(str(issue_title).lower())
-    for token in tokens:
-        for pattern in _DEPLOY_CLASS_PATTERNS:
-            if pattern.search(token):
-                return True
-    return False
-
-
-def is_legal_forward_skip(nodes, current_stage: str, target_agent: str,
-                          labels=(), issue_title: str = "") -> bool:
-    """Issue #5183：判断一次前向跳步是否属「合法跳步白名单」。
-
-    判定口径（Spec 期望①：`issue→sre` **且** Issue 判定为 deploy 类，或场景已
-    声明该 next/skip 路径）：
-    1. 场景节点 `next/skip` 声明：当前节点已显式声明越过中间节点 → 合法；
-    2. Issue 类别/标签（`deploy`/`发布` 等）命中且目标为部署落点 sre → 合法；
-    3. 上述 deploy 证据为必要条件：`issue→sre` 组合本身不再无条件豁免——
-       非部署类 Issue 直接 issue→sre 属前向越站，仍保留提醒（避免过度抑制）。
-
-    只对「目标位于当前之后且不相邻」的前向跳步生效；回滚/相邻顺推/不可解析
-    一律返回 False（与 `compute_skipped_nodes` 口径一致，回滚零回归）。
-    调用方据此决定**是否发用户提醒评论**——`skipped_nodes` 仍照常落事件链，
-    合法跳步只是不再产生用户可见噪声。
-    """
-    ids = _node_ids(nodes)
-    current = str(current_stage or "").strip()
-    target = str(target_agent or "").strip()
-    if not ids or not current or not target or current == target:
-        return False
-    if current not in ids or target not in ids:
-        return False
-    current_idx, target_idx = ids.index(current), ids.index(target)
-    if target_idx <= current_idx:
-        return False
-    if target_idx == current_idx + 1:
-        # 相邻顺推不是跳步
-        return False
-    declared = _declared_skips(nodes, current)
-    intervening = [nid for nid in ids[current_idx + 1:target_idx]
-                   if nid not in declared]
-    if not intervening:
-        # 场景声明内跳步：全部越站节点都被当前节点显式跳过
-        return True
-    if target in DEPLOY_TARGET_AGENTS and is_deploy_class(labels, issue_title):
-        # Issue 类别/标签判定：deploy 类交办部署落点（issue→sre 同样需此证据）
-        return True
-    return False
 
 
 def attach_skipped_nodes(payload: dict, skipped_nodes) -> dict:

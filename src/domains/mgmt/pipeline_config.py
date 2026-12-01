@@ -913,38 +913,8 @@ ORG_SCENE_NODES = [
 ]
 
 
-def _fill_explicit_user_skill_id(name: str, repo_key: str, user_id: int,
-                                 resolver) -> int:
-    """Issue #5187：显式 user 档绑定回填（owner 对仓库属主/操作者可用才回填）。
-
-    与 ``scene_skill_scope.evaluate`` 同一判据（``owner_available``）：仅当技能
-    owner 等于操作者或仓库属主账号时才认定是显式绑定，避免同名个人档被隐式绑定。
-    """
-    try:
-        from src.api.scene_skill_scope import owner_available, repo_owner_uid
-        _op = str(user_id or "") or repo_owner_uid(repo_key)
-        if not _op:
-            return 0
-        _sid = int(resolver(name, repo_key=repo_key or "",
-                            user_id=_op, allow_user=True) or 0)
-        if not _sid:
-            return 0
-        from src.domains.mgmt.user.db import get_skill_by_id
-        _row = get_skill_by_id(_sid) or {}
-        if str(_row.get("scope") or "") != "user":
-            return 0
-        if not owner_available(_row.get("owner_id"), repo_key,
-                               operator_id=_op):
-            return 0
-        return _sid
-    except Exception as e:  # noqa: BLE001 - 回填失败不阻断保存链
-        log.warning(f"scene node explicit user skill resolve failed "
-                    f"(skill={name}): {e}")
-        return 0
-
-
 def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
-                              resolver=None, *, scene_id: str = "") -> list:
+                              resolver=None) -> list:
     """Issue #3914 E：场景节点「存名必存 id」——返回补齐 skill_id 后的节点列表。
 
     背景：节点只落 ``skill`` 名时，派发侧只能按名解析（user→repo→official 三档同名
@@ -954,10 +924,8 @@ def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
     - 节点已有**非 0** skill_id → 保留（不覆盖前端显式选择）；``skill_id=0`` 或缺省
       → 视为「未存 id」按名解析回填（存量/老前端只落 0 的节点正需回填）；
     - 无技能名 / 非 dict 节点 → 原样返回；
-    - 有技能名无 id → 先按 repo→official 解析回填（Issue #4040）；解析不到时，
-      若同名 user 档技能的 owner 对当前仓库属主/操作者可用（显式绑定，Issue #5187），
-      也回填该 user 档 id，与 ``scene_skill_scope.evaluate`` 单一判官口径一致；
-    - 解析不到保持原样（派发时按名降级 + warning，与 #979 存量回填同口径）。
+    - 有技能名无 id → 按 name 解析回填；解析不到保持原样（派发时按名降级 + warning，
+      与 #979 存量回填同口径）。
     ``resolver`` 仅供测试注入（默认 mgmt.user.db.resolve_skill_id）。
     纯内存变换：不就地改入参、异常不外抛（保存链不得因解析失败被阻断）。
     """
@@ -976,13 +944,9 @@ def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
             out.append(n)
             continue
         try:
-            # Issue #4040：仓库级场景按名回填优先只认 repo→official
+            # Issue #4040：仓库级场景按名回填只认 repo→official，禁个人档
             _sid = int(_resolve(_name, repo_key=repo_key or "",
                                 user_id=user_id or 0, allow_user=False) or 0)
-            if not _sid:
-                # Issue #5187：显式 user 档绑定（owner 可用）同样存名必存 id
-                _sid = _fill_explicit_user_skill_id(
-                    _name, repo_key or "", user_id or 0, _resolve)
         except Exception as e:
             log.warning(f"scene node skill resolve failed (skill={_name}): {e}")
             _sid = 0
@@ -997,13 +961,11 @@ def create_custom_scene(scene_id: str, name: str, description: str,
                         repo_key: str, nodes: list, onboarding: str = "repo-onboarding",
                         display_name: str = "", created_by: str = "", icon: str = "",
                         scene_type: str = "standard", pr_subscription_enabled: int = 0,
-                        linked_repos: list = None, user_id: int = 0) -> int:
+                        linked_repos: list = None) -> int:
     """Create or reactivate a repo-scoped custom scene in DB. Returns DB id."""
     db, lock = _db()
-    # Issue #3914 E：存名必存 id；Issue #5187：user_id 供显式 user 档绑定回填判定 owner
-    nodes_json = json.dumps(
-        fill_scene_nodes_skill_id(nodes, repo_key, user_id, scene_id=scene_id),
-        ensure_ascii=False)
+    # Issue #3914 E：存名必存 id（仓库级场景只允许 repo/official 档 → user_id=0）
+    nodes_json = json.dumps(fill_scene_nodes_skill_id(nodes, repo_key), ensure_ascii=False)
     linked_repos_json = json.dumps(linked_repos or [], ensure_ascii=False)
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -1191,14 +1153,11 @@ def _try_set_display_name(c, row_id: int, display_name: str):
 def update_custom_scene(scene_id: str, repo_key: str,
                         nodes: list, name: str | None = None, description: str | None = None,
                         icon: str | None = None, pr_subscription_enabled: int | None = None,
-                        linked_repos: list | None = None, user_id: int = 0):
+                        linked_repos: list | None = None):
     """Update a repo-scoped custom scene."""
     db, lock = _db()
     # Issue #3914 E：存名必存 id（保存链路单点收口，复制/组织场景同样受益）
-    # Issue #5187：user_id 供显式 user 档绑定回填判定 owner
-    nodes_json = json.dumps(
-        fill_scene_nodes_skill_id(nodes, repo_key, user_id, scene_id=scene_id),
-        ensure_ascii=False)
+    nodes_json = json.dumps(fill_scene_nodes_skill_id(nodes, repo_key), ensure_ascii=False)
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     with lock:

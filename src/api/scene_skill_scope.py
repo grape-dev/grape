@@ -5,15 +5,14 @@ Every entry point that decides whether a scene node may reference a skill
 detail) MUST call :func:`evaluate`.  No other module may re-implement the
 skill_id / name resolution, scope comparison or error policy.
 
-Fixed rule (Issue #1722 / #1758 / #4041 / #5187):
-    Name-based resolution in a repo-scoped scene MUST NOT implicitly fall back
-    to an arbitrary ``user``-scope skill.  Two explicit channels are allowed:
-    (a) a node that explicitly carries a valid ``skill_id`` whose row is a
-    ``user``-scope skill (#4041); (b) an explicitly named ``user``-scope skill
-    whose owner is available to the current operator / repo owner / scene owner
-    (#5187, ``owner_available``).  Generic name resolution that hits a personal
-    skill without such ownership evidence stays rejected.  The "whole repo
-    shares a personal asset" risk is surfaced by the frontend either way.
+Fixed rule (Issue #1722 / #1758 / #4041):
+    Name-based resolution in a repo-scoped scene MUST NOT fall back to a
+    ``user``-scope skill (no implicit drift, no owner exception).  However, a
+    node that explicitly carries a valid ``skill_id`` whose row is a
+    ``user``-scope skill IS allowed: the selection is explicit and the risk
+    ("the whole repo shares a personal asset") is surfaced by the frontend.
+    Dispatch identity is the agent, so an explicit binding is the only way a
+    user-scope skill may run in a repo scene.
 
 Error policy: lookups default to fail-closed.  A caller that must stay
 available during a database hiccup may explicitly pass ``on_error="allow"``
@@ -107,83 +106,6 @@ def _get_scope_info_cached(skill_name: str, repo_key: str, cache: dict | None) -
     return info
 
 
-def _norm_uid(value) -> str:
-    """账号 id 归一（复用 ``scene_owner_uid.normalize_uid``，Issue #5187 复审去重）。"""
-    from src.domains.runtime.scene_owner_uid import normalize_uid
-    return normalize_uid(value)
-
-
-def repo_owner_uid(repo_key: str) -> str:
-    """repo_key 的属主账号 id（owner 名 → grape_accounts.id），解析不到返回空。
-
-    Issue #5187 复审：公开导出（``repo_owner_uid``），供 mgmt 保存链与存量回填
-    脚本复用，避免以私有名跨层 import。
-    """
-    if not repo_key:
-        return ""
-    try:
-        from src.kernel.repo_key import parse_repo_key
-        _provider, owner, _repo = parse_repo_key(repo_key) or ("", "", "")
-        if not owner:
-            return ""
-        from src.domains.mgmt.public import account_id_by_username_ci_any
-        return _norm_uid(account_id_by_username_ci_any(owner))
-    except Exception as e:  # noqa: BLE001 - 属主解析失败不阻断判定（按不可用处理）
-        log.info(f"scene_skill_scope: repo owner uid resolve failed ({repo_key}): {e}")
-        return ""
-
-
-def _scene_owner_uid(repo_key: str, scene_id: str) -> str:
-    """场景归属账号 id（created_by/user_id），解析不到返回空。"""
-    if not scene_id:
-        return ""
-    try:
-        from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
-        return _norm_uid(resolve_scene_owner_uid(repo_key or "", scene_id))
-    except Exception as e:  # noqa: BLE001 - 场景归属解析失败按不可用处理
-        log.info(f"scene_skill_scope: scene owner uid resolve failed "
-                 f"(scene={scene_id}): {e}")
-        return ""
-
-
-def _cached_owner_candidate(kind: str, repo_key: str, scene_id: str,
-                            cache: dict | None) -> str:
-    """身份候选解析并复用 ``evaluate`` 的 cache（Issue #5187 复审）。
-
-    scenes 列表/场景详情路径上 N 场景 × M 节点共用同一 cache，仓库属主只查
-    一次、场景归属每场景一次，避免每个节点都打身份查询。
-    """
-    key = (kind, repo_key or "", scene_id or "")
-    if cache is not None and key in cache:
-        return cache[key]
-    if kind == "repo_owner":
-        value = repo_owner_uid(repo_key)
-    else:
-        value = _scene_owner_uid(repo_key, scene_id)
-    if cache is not None:
-        cache[key] = value
-    return value
-
-
-def owner_available(owner_id, repo_key: str = "", scene_id: str = "",
-                    operator_id=0, cache: dict | None = None) -> bool:
-    """user 档技能 owner 是否「对当前仓库属主/操作者可用」（Issue #5187）。
-
-    显式绑定放行的唯一依据：技能 owner 等于当前操作者、仓库属主或场景归属账号之一。
-    解析不到 owner 一律不可用，保持 fail-closed（不会因身份查询失败误放行）。
-    ``cache`` 传入 ``evaluate`` 的同一缓存时，仓库属主/场景归属查询在单次请求
-    内复用，列表路径不再按节点重复查身份（Issue #5187 复审性能项）。
-    """
-    owner = _norm_uid(owner_id)
-    if not owner:
-        return False
-    candidates = {_norm_uid(operator_id),
-                  _cached_owner_candidate("repo_owner", repo_key, "", cache),
-                  _cached_owner_candidate("scene_owner", repo_key, scene_id, cache)}
-    candidates.discard("")
-    return owner in candidates
-
-
 def skill_agent_type_by_name(skill_name: str, repo_key: str = "") -> str:
     """Return the skill's agent_type (read-only, used for rebind suggestions)."""
     if not skill_name:
@@ -244,9 +166,8 @@ def _scope_mismatch_reason(skill: str, actual_scope: str,
                            scene_id: str = "") -> str:
     return (f"技能 '{skill}' scope 不匹配（技能 scope={actual_scope or '-'}，"
             f"场景 scope={expected_scope or SCENE_SCOPE_REPO}）："
-            f"repo 级场景不可按名引用 owner 对当前操作者/仓库属主不可用的 user 级技能；"
-            f"owner 可用的显式绑定会放行，否则保存/派发均会阻断"
-            f"（scene={scene_id or '-'}，node={node_tag or '-'}）")
+            f"repo 级场景不可按名引用 user 级技能（含创建者本人），"
+            f"保存/派发均会阻断（scene={scene_id or '-'}，node={node_tag or '-'}）")
 
 
 def _no_scene_result(node: dict, repo_key: str, cache: dict | None) -> dict:
@@ -284,7 +205,7 @@ def _no_scene_result(node: dict, repo_key: str, cache: dict | None) -> dict:
 
 def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
              *, scene_id: str = "", on_error: str = "",
-             operator_id: str | int = "", cache: dict | None = None) -> dict:
+             cache: dict | None = None) -> dict:
     """Judge whether a scene node may reference its skill under scene scope.
 
     Returns ``{ok, skill, skill_id, actual_scope, skill_scope, owner,
@@ -294,15 +215,11 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
     targets (Issue #4041).
 
     ``source`` records the decision provenance: ``empty`` / ``disabled`` /
-    ``skill_id`` / ``name`` / ``name_user_owner`` / ``unresolved`` /
-    ``db_error`` / ``invalid_skill_id`` / ``no_scene``.
-
-    Issue #5187 explicit-binding rule: a scene node that explicitly names a
-    ``user``-scope skill is allowed when that skill's owner is available to the
-    current repo owner / operator / scene owner (``owner_available``).  This is
-    the "explicit binding" channel; generic name resolution that hits a personal
-    skill without such ownership evidence stays rejected (``source="name"``).
-    The explicit ``skill_id`` channel keeps the Issue #4041 allow rule.
+    ``skill_id`` / ``name`` / ``unresolved`` / ``db_error`` /
+    ``invalid_skill_id`` / ``no_scene``.  The caller is deliberately not part of
+    the rule: name resolution rejects user-scope skills for everyone (including
+    the creator); only an explicit, valid ``skill_id`` with ``scope=user`` is
+    allowed (Issue #4041).
 
     Issue #3788「无场景」语义载体：**仅** ``scene_scope is None``（派发侧显式入参）
     表示「Issue 未绑定任何场景」→ 不做 repo→user 拦截，返回 ``ok=True``、
@@ -388,20 +305,6 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
                 reason=f"技能 '{skill}' scope 与场景 scope 兼容")
         if info.get("found"):
             actual_scope = info.get("scope") or "user"
-            _owner = info.get("owner_id") or ""
-            if actual_scope == "user" and owner_available(
-                    _owner, repo_key, scene_id, operator_id, cache=cache):
-                # Issue #5187：显式绑定且 owner 对当前仓库属主/操作者可用 → 放行，
-                # 与 skill_id 通道（#4041）同口径；保留全仓共享风险说明。
-                return _result(
-                    node, expected_scope, ok=True, skill=skill,
-                    skill_id=info.get("skill_id") or 0,
-                    actual_scope="user", owner_id=_owner,
-                    source="name_user_owner",
-                    reason=(f"技能 '{skill}' 为个人技能（scope=user，owner={_owner}），"
-                            f"owner 对当前仓库属主/操作者可用，按显式绑定放行；"
-                            f"场景全仓共享，其他成员触发时也会执行该个人技能，"
-                            f"技能停用/删除后派发将失败；长期共享请改用仓库级技能"))
             return _mismatch(
                 node, expected_scope, skill, actual_scope,
                 skill_id=info.get("skill_id") or 0,

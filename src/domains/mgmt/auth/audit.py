@@ -88,7 +88,6 @@ EVENT_TYPES = frozenset({
     "org_provision_failed",         # 组织供给失败（含租约丢失）
     "issue_pipeline_advanced",      # 流水线确定性推进（manual/patrol；detail 含任务/from/to/seq，不落正文）
     "issue_pipeline_triggered_from_created",  # 挂单首次触发入链（Issue #3621 / #3913 C3：created→vod 留痕；detail 含 repo_key/issue_id/issue_number/from_stage/to_stage/actor/seq）
-    "branch_guard_degraded_push",   # pre-push 分支守卫依赖故障受控降级放行（Issue #4963；detail 含 repo_key/head_branch/port/reason_code/fault_class/safety_precondition，不含凭据）
     # Issue #2112：组织需求跨仓下派（6 类事件，未登记会走 Unknown 分支丢弃）
     "dispatch_created",             # 下派批次创建
     "target_created",               # 单目标子 Issue 创建成功

@@ -162,6 +162,27 @@ def pr_update_triggers_subscription(payload: dict) -> bool:
 SKILL_RESOLVE_FAILED = "skill_resolve_failed"
 
 
+# === Issue #5204：push 到达时判定是否需要重解析关联 MR 元数据 ===
+# 同名 head 分支删除重建 / 首次推送 / force-push 都会让远端 tip 变化，
+# 但 provider 的 MR 记录可能冻结在旧 head.sha，需要据此信号触发重解析。
+def push_target_branch(payload: dict) -> str:
+    """push 事件被推送的分支名（委托 pr_resync，单一口径）。"""
+    from src.domains.runtime.vcs.pr_resync import push_branch
+    return push_branch(payload)
+
+
+def push_head_tip(payload: dict) -> str:
+    """push 事件的新 tip SHA（委托 pr_resync，单一口径）。"""
+    from src.domains.runtime.vcs.pr_resync import push_head_sha
+    return push_head_sha(payload)
+
+
+def push_requires_pr_resync(payload: dict, recorded_head_sha: str) -> bool:
+    """push 是否需要对记录 ``recorded_head_sha`` 的关联 MR 重解析。"""
+    from src.domains.runtime.vcs.pr_resync import push_requires_pr_resync as _inner
+    return _inner(payload, recorded_head_sha)
+
+
 FILE_EVENT_TYPES = {PUSH, PR_MERGED, PR_UPDATED}
 
 
