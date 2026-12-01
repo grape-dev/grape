@@ -380,31 +380,103 @@ def test_overwriting_pool_slot_closes_displaced_conn():
 
 
 def test_reset_invalidates_other_threads_pool(monkeypatch):
-    """F3：reset 必须对**其它线程**的池同样生效（代次机制），否则换库后只有调用线程换库。"""
+    """F3：主线程 reset 必须让**其它线程**的池失效（代次机制）。
+
+    场景：worker 线程先取连接还入自己的池 → 主线程 reset（模拟换 DSN/灰度）→
+    worker 再取，必须拿新建连接而不是池里的旧库会话。
+    """
     created = []
 
     def fake_new(domain, autocommit=True):
-        conn = _mk_conn()
+        conn = R._CompatConn(_FakeRaw())      # 不打池键：与真实 _new_conn 一致
         created.append(conn)
         return conn
 
     monkeypatch.setattr(R, "_new_conn", fake_new)
     monkeypatch.setattr(R, "lib_enabled", lambda: True)
     monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
-    seen = {}
+    seen, ready, done = {}, threading.Event(), threading.Event()
 
     def worker():
+        R._local_pool.conns = {}
         a = R.new_connection("runtime")
-        a.close()                       # 还入本线程池
+        a.close()                        # 还入 worker 自己的池
         seen["first"] = a
-        R.reset(close=False)            # 主线程以外的线程触发 reset（模拟别处换 DSN 后清理）
-        b = R.new_connection("runtime")
-        seen["second"] = b
+        ready.set()
+        done.wait(5)                     # 等主线程 reset
+        seen["second"] = R.new_connection("runtime")
 
     t = threading.Thread(target=worker)
     t.start()
+    ready.wait(5)
+    R.reset(close=False)                 # 主线程触发（换库场景）
+    done.set()
     t.join()
-    assert seen["second"] is not seen["first"], "reset 之后的旧代次连接不得再被取用"
+    assert seen["second"] is not seen["first"], "reset 之后别的线程也不得复用旧代次连接"
+
+
+def test_reset_while_borrowed_does_not_get_recycled(monkeypatch):
+    """C1：借出期间发生 reset，归还时不得被重新盖成当前代次混进池。"""
+    created = []
+
+    def fake_new(domain, autocommit=True):
+        conn = R._CompatConn(_FakeRaw())
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    R._local_pool.conns = {}
+    try:
+        borrowed = R.new_connection("runtime")      # 借出、尚未 close
+        R.reset(close=False)                         # 借出期间换 DSN
+        borrowed.close()                             # 归还
+        assert borrowed._raw.open is False, "旧代次连接归还时必须真关，不得入池"
+        assert not getattr(R._local_pool, "conns", {}), "池内不得出现旧代次连接"
+        assert R.new_connection("runtime") is not borrowed
+    finally:
+        R._local_pool.conns = {}
+
+
+def test_external_cursor_resolves_owner_and_taints(monkeypatch):
+    """C2：外部构造的 _CompatCursor（sweeper 第二游标）也要能置脏。"""
+    import pymysql
+
+    class _GoneRaw(_FakeRaw):
+        def cursor(self, *a, **kw):
+            return _GoneCur(self)
+
+    class _GoneCur:
+        def __init__(self, conn):
+            self.connection = conn       # 与真实 pymysql 游标一致：指回裸连接
+
+        def execute(self, *a, **kw):
+            raise pymysql.err.OperationalError(2006, "MySQL server has gone away")
+
+        def fetchone(self):
+            return None
+
+        def close(self):
+            pass
+
+    def fake_new(domain, autocommit=True):
+        return R._CompatConn(_GoneRaw())
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    R._local_pool.conns = {}
+    try:
+        conn = R.new_connection("runtime")
+        external = R._CompatCursor(conn._raw.cursor())   # 未传 owner，靠反查
+        with pytest.raises(pymysql.err.OperationalError):
+            external.execute("SELECT 1")
+        conn.close()
+        assert conn._raw.open is False, "外部游标上的连接级错误也必须让连接真关、不入池"
+        assert not getattr(R._local_pool, "conns", {})
+    finally:
+        R._local_pool.conns = {}
 
 
 def test_statement_level_error_keeps_connection_pooled(monkeypatch):

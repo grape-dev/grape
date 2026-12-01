@@ -402,7 +402,12 @@ class _CompatCursor:
         self._raw = raw
         self._pycur = None
         # owner = 所属的 _CompatConn：执行/提交出错时由它给连接打上「本轮出过错」标记，
-        # 归还时据此真关而不是塞回池（见 _pool_put 的 X1 说明）。外部直接构造的游标没有 owner。
+        # 归还时据此真关而不是塞回池（见 _pool_put 的 X1 说明）。
+        # 外部构造的游标（sweeper 的第二游标、终态游标包装）拿不到 owner，但它们的 raw
+        # cursor 的 .connection 就是我们包装过的裸连接——由 _CompatConn 建连时打上的
+        # 反查标记找回 owner，否则这些路径上的连接级错误不会置脏、死连接照样还池。
+        if owner is None:
+            owner = getattr(getattr(raw, "connection", None), "_compat_owner", None)
         self._owner = owner
 
     def execute(self, sql: str, params=None):
@@ -500,6 +505,12 @@ class _CompatConn:
 
     def __init__(self, raw):
         self._raw = raw
+        try:
+            # 反查标记：外部拿裸游标重新包 _CompatCursor 时（见 _CompatCursor.__init__），
+            # 靠它把「本轮出过错」的信号传回本对象。
+            raw._compat_owner = self
+        except Exception as _e:  # noqa: BLE001 - 标记失败只影响污点传递，不影响连接可用
+            log.debug(f"tag compat owner failed: {_e}")
 
     def cursor(self, *a, **kw):
         return _CompatCursor(self._raw.cursor(*a, **kw), owner=self)
@@ -1012,6 +1023,9 @@ def new_connection(domain: str, autocommit: bool = True, pooled: bool = True):
         # 绝不能把会话塞进关闭方线程的池（否则关闭方下一次取连接就会拿到别人的会话，
         # 正是 new_connection() 注释里那类 InterfaceError(0, '')）。
         conn._pool_tid = threading.get_ident()
+        # 代次盖在**建连时**：借出期间若发生 reset（换 DSN），这条连接代表的是旧库，
+        # 归还时不能重新盖成当前代次混进池（否则换库后仍会发旧连接）。
+        conn._pool_gen = _pool_generation(domain)
     except Exception as _e:  # noqa: BLE001 - 包装对象正常可写属性，失败不致命
         log.debug(f"tag pooled conn failed (won't be reused): {_e}")
     return conn
@@ -1079,9 +1093,12 @@ def _pool_put(conn) -> bool:
         return False
     try:
         conn._released_at = time.time()
-        conn._pool_gen = _pool_generation(key[0])
     except Exception as _e:  # noqa: BLE001 - 仅影响下次探活判断，不影响复用正确性
         log.debug(f"mark pooled conn release time failed: {_e}")
+    if getattr(conn, "_pool_gen", None) != _pool_generation(key[0]):
+        # 借出期间发生过 reset：这条连接指向的是旧 DSN，不能混进池。
+        log.debug(f"pooled conn {key} predates a reset while borrowed, closing instead of pooling")
+        return False
     displaced = pool.get(key)
     if displaced is not None and displaced is not conn:
         # 同键两条连接同时活跃时（典型：sweeper 持锁连接 + 清扫游标连接同线程同域），
