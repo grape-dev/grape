@@ -371,6 +371,11 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
         elapsed = 0.0
     hb = _positive_float(heartbeat_interval) or DEFAULT_HEARTBEAT_INTERVAL_SECONDS
     hb_age = last_heartbeat_age
+    # 1.5 数值来源（同族阈值配对）：无进展 stale 判据 = 3× 心跳周期
+    # （derive_stale_window，timeout_policy.py:195）。活跃判据取 1.5×hb =
+    # 「3×hb 判死线」的一半：单次心跳丢失 + 调度抖动（心跳下限 10s，本档默认
+    # 30s，抖动 ≤15s）仍算活跃；连续丢 2 拍（≥3×hb）即落入 stale 分档，
+    # 两个阈值成对递进，不会出现「既不活跃也不 stale」的悬空区间。
     heartbeat_active = hb_age is not None and float(hb_age) <= hb * 1.5
     stdout_active = elapsed <= win
     liveness_active = bool(process_alive or heartbeat_active)
@@ -452,9 +457,15 @@ _TODO_RE = re.compile(r"(?i)(?:^|\s)(?:- \[[ x]\]|TODO[: ]|FIXME[: ])")
 _DIFF_CACHE: Dict[str, Tuple[float, str]] = {}
 _DIFF_INFLIGHT: set = set()
 _DIFF_LOCK = threading.Lock()
+# 60.0 数值来源（新鲜度 ≥ 采集频率）：diff 快照服务于无进展判定与续跑展示，
+# 其有效粒度 = 心跳上报节奏（默认 30s，timeout_policy.py:32）。TTL 取 2× 心跳
+# 周期 = 60s：快照滞后不超过 2 拍，同时把 subprocess 成本摊薄到 ≤1 次/分钟。
 _DIFF_TTL_SECONDS = 60.0
 #: cwd → 缓存条目上限（Issue #5165 QA 四轮 S4）：长生命周期进程多 worktree 下
 #: 按 cwd 只增不减会无界增长，按刷新时间淘汰最旧条目。
+#: 256 数值来源（内存上界折算）：每条目 ≤2000 字符（见 _refresh_git_diff 截断），
+#: 256 条 × 2KB = ≤512KB 常驻内存；超过该规模的并发 worktree 属异常场景，
+#: 淘汰最旧条目即可，不需要更大缓存。
 _DIFF_CACHE_MAX = 256
 
 
@@ -471,7 +482,15 @@ def _refresh_git_diff(cwd: str) -> None:
     try:
         proc = subprocess.run(
             ["git", "-C", str(cwd), "diff", "--stat"],
+            # 5s 数值来源（探针预算配对）：本地 `git diff --stat` 实测毫秒级；
+            # 5s = 一个数量级余量，且远小于刷新粒度 _DIFF_TTL_SECONDS=60s，
+            # 即使每次刷新都打满也不影响快照新鲜度。对照同族只读探针预算
+            # repogit.py _BRANCH_MIRROR_FETCH_TIMEOUT=30（含网络）、
+            # takeover.py 健康探针 2.5/1.5（纯本地）。
             capture_output=True, text=True, timeout=5)
+        # 2000 数值来源（载荷上界）：`diff --stat` 的行数 = 触碰文件数 + 汇总行，
+        # 2000 字符足够容纳 ~60 个文件的 stat 明细；超出部分保留尾部（汇总行），
+        # 与 _DIFF_CACHE_MAX=256 的 512KB 内存上界折算同源。
         out = (proc.stdout or "").strip()[-2000:]
     except Exception:
         out = ""
@@ -503,6 +522,11 @@ def git_diff_stat_cached(cwd: Optional[str], ttl: float = _DIFF_TTL_SECONDS) -> 
 
 def build_progress_snapshot(cwd: Optional[str], last_text: str = "",
                             step_count: int = 0, tool_count: int = 0,
+                            # 1200 数值来源（载荷上界）：last_step 只服务续跑展示与
+                            # 无进展诊断，1200 字符 ≈ 30 行 × 40 列的终端可视窗口；
+                            # 与 diff-stat 的 2000 字符同族（timeout_policy.py
+                            # _refresh_git_diff），共同上限 ≪ 事件载荷预算
+                            # （event_store.py A2A context cap 500/400 同源思路）。
                             max_text: int = 1200) -> Dict[str, Any]:
     """构建可续跑工作快照：worktree diff stat + todo 摘要 + 最后完成步骤。
 
@@ -524,6 +548,9 @@ def build_progress_snapshot(cwd: Optional[str], last_text: str = "",
     text = str(last_text or "")
     if text:
         lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+        # -5 / -20 数值来源（展示预算）：last_step 只保留最近 5 行 = 续跑时最先
+        # 对齐的上下文；todo 清单保留最近 20 条 = 一次屏幕的可扫读量，更早条目
+        # 已由 step_count/tool_count 聚合数字承载。两者均受 max_text 总长兜底。
         snap["last_step"] = "\n".join(lines[-5:])[-max_text:]
         snap["todo"] = [ln for ln in lines if _TODO_RE.search(ln)][-20:]
     return snap

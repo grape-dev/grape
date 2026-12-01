@@ -88,7 +88,12 @@ __all__ = [
     "check_issue_closed",
 ]
 
-# Issue #4913：fingerprint 去重窗口默认 1800s（跨 120s 窗口仍合并同一语义派发）。
+# Issue #4913：fingerprint 去重窗口默认 1800s。
+# 数值来源（同族常量对齐）：标准档任务超时基线 DEFAULT_TASK_TIMEOUT_SECONDS = 1800s
+# （src/domains/runtime/engine/timeout_policy.py:30）。窗口取值 = 任务从派发到终态
+# 的最长在途时距，保证「同一执行轮内的重试/重放」始终命中去重（AC：跨 120s 窗口仍
+# 合并，docs/issue-4913/spec.md AC1）；窗口之外的同语义派发视为合法新一轮（dup_of
+# 不再指向旧事件）。long/xlong/max 档任务建议经 env 同步放大窗口。
 # 允许经 A2A_FINGERPRINT_WINDOW_SECONDS 在 1–3600 覆盖；窗口外视为合法新一轮派发。
 A2A_FINGERPRINT_WINDOW_SECONDS = 1800
 A2A_FINGERPRINT_DUPLICATE_REASON = "duplicate_fingerprint"

@@ -24,6 +24,11 @@ __all__ = ["new_run_id", "allocate_run_id", "run_id_exists", "RunIdConflictError
 # Issue #4913：run_id 全局唯一分配。uuid4 碰撞概率极低但非零；并发/异常场景
 # 需要显式冲突错误而非静默复用。注册表（UNIQUE run_id）提供跨进程原子占位，
 # 缺表时退化为跨表存在性检查（滚动升级窗口）。
+# _RUN_ID_MAX_ATTEMPTS=8 数值来源（策略上界）：uuid4 单次碰撞概率 ~2^-122，
+# 连续多次 UNIQUE 冲突只可能来自注册表/生成器异常（时钟/熵源故障），继续盲试
+# 只会放大故障窗口；8 = 「3 轮 × 常见并发重试 2~3 次」的操作上界，超过即判定
+# 注册表异常并显式报 RUN_ID_CONFLICT 转人工，不做无界重试（fail-closed 口径
+# 同 docs/issue-4913/spec.md AC3）。
 RUN_ID_REGISTRY_TABLE = "grape_t_run_id_registry"
 _RUN_ID_MAX_ATTEMPTS = 8
 
