@@ -364,3 +364,38 @@ def test_deprecated_three_process_conf_emits_no_presence_warnings():
         text, ports=dp.parse_ports("mgmt=38080,event=38081,worker=38082,insight=38083"))
     assert c.ok, c.detail
     assert "缺 location" not in c.detail
+
+
+def test_deprecated_marker_only_counts_in_file_header():
+    """I-5：废弃标记只认文件头声明，正文注释提到旧布局不得整体跳过在场性校验。
+
+    按全文子串判定时，四进程模板只要在 location 注释里提到「历史上的三进程布局」，
+    整份文件就被当作废弃模板 → 在场性校验（缺 location 点名）对该文件静默失效。
+    本用例同时反证真废弃模板（deploy/nginx-grape.conf）仍被识别。
+    """
+    four_process_with_mention = """
+upstream grape_mgmt { server 127.0.0.1:38081; }
+upstream grape_event { server 127.0.0.1:38082; }
+upstream grape_worker { server 127.0.0.1:38083; }
+upstream grape_insight { server 127.0.0.1:38084; }
+
+server {
+    listen 38080;
+    # 本模板取代了 [DEPRECATED] 三进程 38080-38082 布局，故不再按旧端口校验
+    location /api/runtime/ { proxy_pass http://grape_worker; }
+    location / { proxy_pass http://grape_mgmt; }
+}
+"""
+    assert not dp._is_deprecated_three_process(four_process_with_mention), (
+        "正文（server/location 体内）注释提到废弃布局不算文件头声明"
+    )
+    c = dp.check_upstream_role(four_process_with_mention)
+    assert c.ok, c.detail
+    assert "缺 location /api/runs" in c.detail, (
+        "四进程模板漏映射 /api/runs/ 必须仍被点名（在场性门禁不得被正文注释静默关掉）"
+    )
+
+    real_deprecated = (ROOT / "deploy" / "nginx-grape.conf").read_text(encoding="utf-8")
+    assert dp._is_deprecated_three_process(real_deprecated), (
+        "真废弃模板（文件头 [DEPRECATED] 三进程）必须仍被识别"
+    )

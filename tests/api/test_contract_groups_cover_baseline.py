@@ -309,3 +309,75 @@ def test_merge_keeps_whitelisted_group_when_peer_routes_are_unknown(monkeypatch)
     merged = _synthetic_compose(monkeypatch, [{"paths": {}}, {"paths": {}}, {"paths": {}}])
     assert "/api/runs/{run_id}" in (merged.get("paths") or {})
     assert openapi_merge.X_MOUNT_MISSING not in (merged.get("info") or {})
+
+
+# ------------------------------------------------- M-1：白名单前缀映射单一事实源
+
+def test_side_process_whitelist_has_single_source():
+    """M-1（A8）：合并白名单「前缀 → 属主进程」只允许存在一份清单。
+
+    历史口径把同一组前缀在两处各写一份：`openapi.py` 的合并（补 schema）与
+    `openapi_merge.py` 的挂载面剔除。两份清单漂移时，新路由族的合并侧照常补 schema、
+    剔除侧不认识该前缀 → 属主进程漏挂载也不会让端点数偏离基线 → 回到 Issue #5182 的
+    「CI 绿、部署降级」。本用例钉死三件事：剔除侧不再有第二份清单、两侧投影相等、
+    每条目的前缀真在该路由模块上（前缀/模块错配同样让门禁失效）。
+    """
+    import importlib
+
+    from src.api import openapi, openapi_merge
+
+    with open(os.path.join(_REPO_ROOT, "src", "api", "openapi_merge.py"),
+              encoding="utf-8") as f:
+        merge_src = f.read()
+    assert "from src.api.openapi import SIDE_PROCESS_CONTRACT_GROUPS" in merge_src, (
+        "openapi_merge 必须消费 openapi.SIDE_PROCESS_CONTRACT_GROUPS（单一事实源）"
+    )
+    assert "_WHITELIST_PREFIX_ROLE" not in merge_src, (
+        "openapi_merge 又自建了一份前缀清单——剔除侧与合并侧会漂移（Issue #5182 M-1）"
+    )
+    assert openapi_merge._whitelist_prefix_role() == tuple(
+        (p, r) for p, r, _m in openapi.SIDE_PROCESS_CONTRACT_GROUPS
+    ), "剔除侧读到的（前缀 → 属主）与 openapi 的合并清单不一致"
+
+    assert openapi.SIDE_PROCESS_CONTRACT_GROUPS, "白名单不得为空（四进程合并依赖它）"
+    for prefix, role, module in openapi.SIDE_PROCESS_CONTRACT_GROUPS:
+        assert role in openapi_merge.ENTRY_MODULES and role != "mgmt", (
+            f"白名单条目 {prefix} 的属主 {role} 不是侧进程（ENTRY_MODULES 里没有）"
+        )
+        router = importlib.import_module(module).router
+        assert any(str(getattr(route, "path", "")).startswith(prefix)
+                   for route in router.routes), (
+            f"{module} 没有 {prefix} 前缀的路由——白名单条目与路由模块错配，"
+            "合并补 schema 会补空、剔除侧会认错属主"
+        )
+
+
+def test_prune_follows_shared_whitelist_constant(monkeypatch):
+    """剔除侧必须跟着共享常量走（不是自己那份快照）。
+
+    把共享常量里 `/api/a2a` 的属主改成 `insight`（该进程路由表没有 a2a）后，同一份
+    合并结果必须被剔除并报 `/api/a2a -> insight`；未列入常量的 `/api/runtime` 不动。
+    """
+    from src.api import openapi as openapi_mod
+    from src.api import openapi_merge
+
+    assert getattr(openapi_mod, "SIDE_PROCESS_CONTRACT_GROUPS", None), (
+        "openapi 必须导出侧进程白名单常量（单一事实源），剔除侧不得自建清单"
+    )
+    monkeypatch.setattr(
+        openapi_mod, "SIDE_PROCESS_CONTRACT_GROUPS",
+        (("/api/a2a", "insight", "src.domains.runtime.routes.webhook"),))
+    merged = {"paths": {
+        "/api/a2a/dispatch": {"post": {}},
+        "/api/runtime/health": {"get": {}},
+    }}
+    routes_by_role = {
+        "insight": [("/api/obs/overview", "GET")],
+        "worker": [("/api/runtime/health", "GET")],
+    }
+    missing = openapi_merge._prune_unmounted_whitelisted_paths(merged, routes_by_role)
+    assert missing == ["/api/a2a -> insight"], missing
+    assert "/api/a2a/dispatch" not in merged["paths"]
+    assert "/api/runtime/health" in merged["paths"], (
+        "未列入白名单常量的前缀不得被剔除"
+    )
