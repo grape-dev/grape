@@ -2776,7 +2776,7 @@ _ANY_QUERIES: dict[str, str] = {
     # 右表（issue，runtime 域）由调用方用 `issue_stage_status_rows` 取回后做 Python 内连接；
     # `id > ?` 是拆分引入的键集分页锚点（ORDER BY id 不变，最终行集合与 LIMIT 口径一致）。
     "feedback_external_sync_rows": (
-        "SELECT f.id, f.status, f.repo_key, f.issue_number, f.issue_url "
+        "SELECT f.id, f.status, f.repo_key, f.issue_number, f.issue_url, f.handler_name "
         "FROM user_feedback f "
         "WHERE f.source='user' AND f.issue_url!='' "
         "AND (f.issue_id IS NULL OR f.issue_id=0) AND f.is_deleted=0 "
@@ -2787,7 +2787,7 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_external_mark_status": (
         "UPDATE user_feedback SET status=? WHERE id=? AND is_deleted=0"),
     "feedback_internal_sync_page": (
-        "SELECT f.id, f.status, f.issue_id FROM user_feedback f "
+        "SELECT f.id, f.status, f.issue_id, f.handler_name FROM user_feedback f "
         "WHERE f.issue_url!='' AND f.issue_id IS NOT NULL AND f.is_deleted=0 "
         "AND f.id > ? ORDER BY f.id LIMIT ?"),
     # 内部联动原语句没有任何 is_deleted 守卫（已转换行的回写不看软删标记），照抄。
@@ -6392,7 +6392,8 @@ def gsb_purge_stale(cutoff: float) -> int:
 
 
 def feedback_external_sync_page(after_id: Any, limit: int) -> list[tuple]:
-    """外部 Issue 联动的待同步行 [(id, status, repo_key, issue_number, issue_url)]。
+    """外部 Issue 联动的待同步行
+    [(id, status, repo_key, issue_number, issue_url, handler_name)]。
 
     列序与原查询逐字一致（调用方按下标解包）。只取 source='user'、已转换
     （issue_url 非空）、无内部 issue 映射（issue_id 为 NULL 或 0）、未软删、
@@ -6413,7 +6414,7 @@ def feedback_mark_status_if_live(fid: Any, status: str) -> int:
 
 
 def feedback_internal_sync_page(after_id: Any, limit: int) -> list[tuple]:
-    """内部映射联动的待评估行 [(id, status, issue_id)]，按 id 升序键集分页。
+    """内部映射联动的待评估行 [(id, status, issue_id, handler_name)]，按 id 升序键集分页。
 
     列序与原 JOIN 语句的左表列逐字一致；右表（issue，runtime 域）由调用方取回后
     在 Python 侧做内连接。谓词照抄：issue_url 非空、issue_id 非 NULL、未软删。

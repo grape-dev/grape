@@ -67,7 +67,7 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 > CLI：`grape feedback mine [--page 1] [--size 10]`
 
 | Query | `page`（**1-based，默认 1，合法范围 `1..total_pages`**；`page=0` → 422，越界 page 返回空列表）`size`（默认 10，≤100） |
-| 出参 | `{items:[{id,category,title,description,attachment_url,attachment_name,status,priority,handler_name,handler_remark,created_at,updated_at,source,skill_name,issue_url,issue_number,client_channel,plugin_version,client_os}], total, page, total_pages}`（`page` 回显请求页，1-based；`total_pages` 为页数，即合法页范围 `1..total_pages`） |
+| 出参 | `{items:[{id,category,title,description,attachment_url,attachment_name,status,priority,handler_name,handler_remark,created_at,updated_at,source,skill_name,issue_url,issue_number,issue_id,repo_key,issue_stage,issue_status,issue_terminal,needs_verification,client_channel,plugin_version,client_os}], total, page, total_pages}`（`page` 回显请求页，1-based；`total_pages` 为页数，即合法页范围 `1..total_pages`；Issue #5216：`issue_stage/issue_status` 为关联 Issue 实时状态，`needs_verification=true` 表示 resolved 但关联 Issue 未终态，前端展示「待验证」） |
 | 返回 | 200；401 未认证 |
 
 ## GET /api/feedback/context/{event_seq} — 反馈上下文
@@ -99,7 +99,7 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 | 端点 | 说明 |
 |------|------|
 | `GET /api/feedback/list?status=&category=&search=&source=user|agent&channel=&os=&plugin_version=&page=&size=` | 管理列表（含 source 筛选、skill/issue 列、客户端上下文三过滤；出参回传 `client_channel`/`plugin_version`/`client_os`）；分页 **0-based**（`page` 默认 0，合法范围 `0..ceil(total/size)-1`），与本文件其余 1-based 列表不同，迁移管理台时注意 |
-| `PUT /api/feedback/{fid}/status` | 状态流转（handler_name 取 admin token username） |
+| `PUT /api/feedback/{fid}/status` | 状态流转（handler_name 取 admin token username）；Issue #5216：置 `resolved` 时校验关联 Issue 终态，非终态返回 **409** `{detail:{code,message,issue_stage,issue_status,needs_confirmation:true}}`，请求体带 `confirm=true` 二次确认后放行；admin 手工 resolved/closed 不被自动对账覆盖 |
 | `GET /api/feedback/stats` | 统计（byStatus / byCategory / bySource / byChannel / byOs / byPluginVersion） |
 
 客户端上下文三过滤口径（Issue #4588）：

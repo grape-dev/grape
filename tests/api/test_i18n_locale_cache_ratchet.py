@@ -22,12 +22,11 @@ import pytest
 SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend" / "shell"
 LOCALES = SHELL / "locales"
 
-LOCALE_FINGERPRINT = '32d124dd5158484e'
+LOCALE_FINGERPRINT = 'a67f9e344f100263'
 
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
-# 2026-12-07：#6160 新增 repos.host.rate_limited（zh/en），语言包指纹再次变化，四页同步抬档。
 CACHE_VER = {
     'index.html': ('155', '53'),
     'admin.html': ('20261207-2', '20261114-23'),

@@ -41,6 +41,82 @@ _ISSUE_TASK_STATUS_TO_FEEDBACK_STATUS = {
     "cancelled": FEEDBACK_STATUS_CLOSED,
 }
 
+# Issue #5216：关联 Issue「真实达成终态」判定（用于 resolved 校验与待验证标注）。
+# 与 derive_feedback_status 的终态口径一致：completed/closed/cancelled 任务态或 done 阶段。
+# failed / processing / 未调度（events=0）都不是终态 —— 反馈不得直接展示为「已解决」。
+_ISSUE_TERMINAL_TASK_STATUSES = frozenset(
+    ("completed", "closed", "cancelled"))
+_ISSUE_TERMINAL_STAGES = frozenset(("done",))
+
+
+def issue_is_terminal(stage: str, task_status: str = "") -> bool:
+    """关联 Issue 是否已达成终态（completed/closed/cancelled 或 stage=done）。"""
+    ts = (task_status or "").strip().lower()
+    if ts in _ISSUE_TERMINAL_TASK_STATUSES:
+        return True
+    return (stage or "").strip().lower() in _ISSUE_TERMINAL_STAGES
+
+
+def feedback_needs_verification(status: str, stage: str, task_status: str) -> bool:
+    """反馈已置 resolved 但关联 Issue 尚未终态 → 需标注「待验证」。"""
+    return ((status or "").strip().lower() == FEEDBACK_STATUS_RESOLVED
+            and not issue_is_terminal(stage, task_status))
+
+
+def _is_manual(handler_name: str) -> bool:
+    """人工标记识别（admin PUT /feedback/{fid}/status 会写 handler_name）。"""
+    return bool(str(handler_name or "").strip())
+
+
+def _should_change_status(cur: str, target: str, handler_name: str) -> bool:
+    """是否把当前反馈状态改为 target。
+
+    - 人工 resolved/closed 为运营终态，不被自动对账覆盖（既不升也不降）；
+    - 人工 open/in_progress 只允许自动升级（不自动回退运营处置）；
+    - 自动推导状态允许升/降（非终态回退，Issue #5216），但已 closed 保持不动。
+    """
+    cur = (cur or "").strip().lower() or FEEDBACK_STATUS_OPEN
+    target = (target or "").strip().lower()
+    if target == cur:
+        return False
+    manual = _is_manual(handler_name)
+    if manual:
+        if cur in (FEEDBACK_STATUS_RESOLVED, FEEDBACK_STATUS_CLOSED):
+            return False
+        return (FEEDBACK_STATUS_ORDER.get(target, 0)
+                > FEEDBACK_STATUS_ORDER.get(cur, 0))
+    if cur == FEEDBACK_STATUS_CLOSED:
+        return False
+    return True
+
+
+def load_issue_state(issue_id=None, repo_key: str = "", issue_number: str = "",
+                     issue_url: str = "") -> tuple:
+    """关联 Issue 实时状态 `(stage, status, known)`。
+
+    内部 issue_id → runtime 域 issue 表取 (stage, status)；
+    否则按外部 issue_url/issue_number 拉取 VCS state（open/closed，无 stage）；
+    无法确定（无关联 / 拉取失败）返回 `("", "", False)`，调用方不得据此回退。
+    """
+    if issue_id:
+        try:
+            from src.domains.runtime import public as _runtime_public
+            rows = _runtime_public.issue_stage_status_rows([issue_id])
+        except Exception:
+            log.exception(f"feedback issue state: internal lookup failed (issue_id={issue_id})")
+            return ("", "", False)
+        if not rows:
+            return ("", "", False)
+        return (rows[0][1] or "", rows[0][2] or "", True)
+    rk = (repo_key or "").strip() or _repo_key_from_issue_url(issue_url)
+    number = issue_number or _issue_number_from_issue_url(issue_url)
+    if not rk or not number:
+        return ("", "", False)
+    state = _fetch_external_issue_state(rk, number, _repo_bot_token(rk))
+    if not state:
+        return ("", "", False)
+    return ("", state, True)
+
 
 def derive_feedback_status(stage: str, task_status: str = "") -> str:
     """由 issue 的 (stage, task_status) 推导反馈状态（#673/#22 共用口径）。
@@ -156,7 +232,10 @@ def sync_external_feedback_statuses(limit: int = 200) -> int:
 
     user 反馈转换后指向外部 GitCode Issue，内部 issue 表无映射（issue_id 为空），
     `sync_feedback_statuses` 的内部 JOIN 无法覆盖 → 这里按 issue_url/issue_number
-    拉取外部 Issue 状态联动：closed → closed（只升不降，open 不回退状态）。
+    拉取外部 Issue 状态联动（Issue #5216）：
+    - closed → closed（升级，人工终态不覆盖）；
+    - open → 非终态，自动 resolved 行回退为 open（人工 resolved/closed 保持不动）；
+    - 拉取失败（state=''）→ 保留原状态，绝不默认已解决。
     limit 与 `sync_feedback_statuses` 对齐（默认 200）；按 id 游标轮转取窗，
     每轮覆盖全部待同步行的不同分段，避免外部 open 行永久占窗饿死新反馈。
     repo_key 为空的历史行按 issue_url 兜底推导（S4）。
@@ -173,7 +252,7 @@ def sync_external_feedback_statuses(limit: int = 200) -> int:
             _external_sync_cursor = 0
             return 0
         tokens = {}
-        for fid, _cur, repo_key, number, issue_url in rows:
+        for fid, cur, repo_key, number, issue_url, handler_name in rows:
             repo_key = (repo_key or "").strip() or _repo_key_from_issue_url(issue_url)
             number = number or _issue_number_from_issue_url(issue_url)
             if not repo_key or not number:
@@ -181,10 +260,16 @@ def sync_external_feedback_statuses(limit: int = 200) -> int:
             if repo_key not in tokens:
                 tokens[repo_key] = _repo_bot_token(repo_key)
             state = _fetch_external_issue_state(repo_key, number, tokens[repo_key])
-            if state != "closed":
+            if state == "closed":
+                target = FEEDBACK_STATUS_CLOSED
+            elif state == "open":
+                target = FEEDBACK_STATUS_OPEN
+            else:
+                continue
+            if not _should_change_status(cur, target, handler_name):
                 continue
             # 原口径：逐行独立提交（不看 owner 是谁，只看 is_deleted=0 守卫）
-            _mgmt_public.feedback_mark_status_if_live(fid, FEEDBACK_STATUS_CLOSED)
+            _mgmt_public.feedback_mark_status_if_live(fid, target)
             updated += 1
         if len(rows) < limit:
             _external_sync_cursor = 0
@@ -201,7 +286,8 @@ def sync_feedback_statuses(limit: int = 200) -> int:
     """联动同步：user_feedback.status ← 关联 issue 的 (stage, status)。
 
     范围：已转换（issue_url 非空）且带内部 issue_id 的反馈；
-    规则：推导状态 rank 高于当前状态才更新（只升不降，不覆盖 admin 手工终态）。
+    规则（Issue #5216）：自动推导状态可升可降 —— 关联 Issue 回到非终态时把自动
+    resolved/in_progress 回退；admin 手工 resolved/closed 不被覆盖（handler_name 非空）。
     返回更新条数。由 feedback reconcile 周期调用（#673），#22 通知机制复用本函数同一口径。
 
     边界：source='user' 反馈转换生成的是外部 GitCode Issue（无内部 issue 行），
@@ -227,15 +313,13 @@ def sync_feedback_statuses(limit: int = 200) -> int:
             after_id = rows[-1][0]
             issue_map = {str(r[0]): (r[1], r[2]) for r in
                          _runtime_public.issue_stage_status_rows([r[2] for r in rows])}
-            for fid, cur, issue_id in rows:
+            for fid, cur, issue_id, handler_name in rows:
                 issue = issue_map.get(str(issue_id))
                 if issue is None:
                     continue            # INNER JOIN：右表无行 → 该反馈不进结果集
                 joined += 1
                 derived = derive_feedback_status(issue[0] or "", issue[1] or "")
-                cur = (cur or "").strip().lower() or FEEDBACK_STATUS_OPEN
-                if derived != cur and (FEEDBACK_STATUS_ORDER.get(derived, 0)
-                                       > FEEDBACK_STATUS_ORDER.get(cur, 0)):
+                if _should_change_status(cur, derived, handler_name):
                     pairs.append((derived, fid))
                 if joined >= limit:
                     break
