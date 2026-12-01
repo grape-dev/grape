@@ -944,3 +944,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_5294_disable_local_engine.py \
                             tests/runtime/test_issue_5294_redispatch_local_fallback.py
+      - name: Deploy preflight import probe + engine-status degrade regression (issue #4506)
+        # PR #2385 复审 Required：本单新增 34 例（关键模块 import 探活 fail-closed、
+        # 未知角色 fail-closed、engine-status 健康读失败显式降级）此前只在本地跑过，
+        # CI 里没有入口——合入后删断言/改坏探活仍会全绿。与 PR 描述「测试」段同一
+        # 组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/deploy/test_issue_4506_critical_imports.py \
+                            tests/api/test_issue_4506_engine_status_degrade.py \
+                            tests/api/test_deploy_preflight.py \
+                            tests/test_deploy_preflight_upstream.py \
+                            tests/api/test_issue_3508_scene_engine_health.py
