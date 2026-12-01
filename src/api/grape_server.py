@@ -534,7 +534,7 @@ from src.domains.mgmt.routes import (
     auth, grape_auth, repos, agents, settings, skills, scenes, templates,
     feishu_onboard, feishu_card, devstage, feedback, autopilot, orgs, org_repos, org_dispatches, community,
     patrol, org_context_store, org_knowledge, org_audit, org_analysis,
-    categories as categories_routes, engines,
+    categories as categories_routes, engines, version_gate,
 )
 
 app.include_router(grape_auth.router)
@@ -577,6 +577,9 @@ app.include_router(community.router)
 
 # 巡检（Issue: 4 进程拆分时漏挂，导致 /api/patrol/* 404 且契约丢失）
 app.include_router(patrol.router)
+
+# 版本更新闸门（只读，门限走 meta：改值即生效、不发版）
+app.include_router(version_gate.router)
 
 # IM 渠道路由（/api/im/*）——4 进程拆分时同样漏挂：唯一挂载点曾留在单进程 main.py，
 # 四进程部署下整张 IM 渠道页 404（Issue #2261 移植时补挂；引擎/outbox 状态只属 A 进程）。
