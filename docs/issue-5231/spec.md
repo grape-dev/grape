@@ -46,8 +46,10 @@
 - provider 端口：`RepoCapability.list_namespace_repos(...)`（默认 `unsupported_provider`），
   `GitCodeProvider` 委托 `repo_manager.fetch_org_repos`（D42/S62 既有委托形态）。
 - 分页收敛：`page_size=100`（上游上限）、`max_pages=ORG_REPO_INVENTORY_MAX_PAGES`（默认 40
-  → 4000 仓）；出现空页/短页即停；触到 `max_pages` 仍未取完 → `truncated=true` +
-  `PAGE_LIMIT_TRUNCATED` 原因（**不静默**）。
+  → 4000 仓）；完成判定必须用上游 `total` 交叉校验（`len(repos) >= total`），
+  不能只看「短页即止」（上游钳制 `per_page` 时短页仍可能没取完 → 继续翻页；
+  仍未取满则 `partial` + `PAGE_SIZE_MISMATCH`，**不静默**）；触到 `max_pages`
+  仍未取完 → `truncated=true` + `PAGE_LIMIT_TRUNCATED` 原因。
 
 ### 5.2 落库：`(org_id, repo_key)` 幂等登记
 
@@ -78,6 +80,10 @@ synced_at/last_error`。状态取值：
    （有界 `limit`、`min_age` 退避、进程内 in-flight 互斥）。
 3. **只读补偿**：`GET /api/orgs/{id}/repos/available` 发现状态缺失/过期时触发后台同步
    （`?refresh=1` 同步等待一次），响应体带 `sync.pending`，避免首屏空列表无原因。
+   `partial`/`permission_denied`/`failed`/`missing_credential`/`namespace_unresolved`
+   等非新鲜状态按台账 `updated_at` 冷却（`ORG_REPO_INVENTORY_FAILURE_BACKOFF_SECONDS`，
+   默认 300s）不再排后台同步——否则每次打开清单都会重打上游（`partial` 最多
+   `max_pages` 页），放大调用量并撞限速；`?refresh=1` 仍同步穿透冷却。
 
 ### 5.5 展示：可关联清单
 
@@ -89,20 +95,32 @@ synced_at/last_error`。状态取值：
     "repo_key": "gitcode:AIDevSpace/DevSpaceConsole",
     "full_name": "AIDevSpace/DevSpaceConsole",
     "bound_here": false,     // 已关联到本组织
-    "hosted": false,         // 已托管（managed_repos 有行）
-    "bindable": false,       // 可直接勾选关联（hosted && 未占用）
+    "hosted": false,         // 已托管（managed_repos 有行）——不依赖调用者 user_repos
+    "bindable": false,       // 可直接勾选关联（hosted && 未被其它组织占用 && 有访问权）
     "org_visible": true,     // 来自组织命名空间枚举
-    "state": "unhosted",     // bound | bindable | unhosted
+    "state": "unhosted",     // bound | bindable | hosted | hosted_other_org | unhosted
     "reason_code": "REPO_NOT_HOSTED"
   }],
   "inventory": {
     "status": "ok", "reason": "", "fetched": 248, "merged": 248,
     "truncated": false, "synced_at": "…", "pending": false,
-    "counts": {"visible": 248, "hosted": 20, "bindable": 19, "bound": 1}
+    "counts": {"visible": 248, "hosted": 20, "bindable": 19, "bound": 1,
+               "unhosted": 228, "hosted_other_org": 0}
   }
 }
 ```
 
+- **`hosted` 判定**：对清单里每个 `repo_key` 批量查 `managed_repos`（`get_managed_repo_bindings`），
+  有行即 `hosted=true`。不能从 `list_bindable_repos`（调用者 `user_repos` ∩ 可关联）反推——
+  已托管到其它团队组织、或已托管但调用者无 `user_repos` 行的仓库同样算已托管。
+- **状态与原因码**：
+  - `bound`：已关联到本组织；
+  - `bindable`：已托管、未被占用、调用者可直接勾选；
+  - `hosted_other_org` + `REPO_HOSTED_OTHER_ORG`：已被其它团队组织占用，提示先在源组织
+    解绑/转移（去托管只会 `conflict`）；
+  - `hosted` + `REPO_ACCESS_REQUIRED`：已托管但当前账号不在成员/管理员列表，先确认访问权限；
+  - `unhosted` + `REPO_NOT_HOSTED`：真正未托管，提示先托管。
+  `hosted_other_org`/`hosted` 两种状态均 `bindable=false`（前端按 `bindable` 禁用勾选）。
 - 原字段（`bound_here`/`from_personal`/`is_org_repo`/`analysis_branch`…）保持不变（向后兼容）；
 - 未托管仓在 UI 上不可勾选但**必须出现**，并给出「先托管再关联」的可执行提示；
 - 组织下确实 0 个可见仓库时，`inventory.reason` 明确写 `ORG_NAMESPACE_EMPTY`

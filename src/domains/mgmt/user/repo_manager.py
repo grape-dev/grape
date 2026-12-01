@@ -599,12 +599,7 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
         log.info(f"fetch_repos page {page}: type={type(data).__name__}, len={len(data) if isinstance(data, (list, dict)) else '?'}")
         if not data:
             break
-        items = data if isinstance(data, list) else []
-        if not items and isinstance(data, dict):
-            for key in ("data", "list", "items", "content"):
-                if key in data and isinstance(data[key], list):
-                    items = data[key]
-                    break
+        items = _project_items(data)
         for r in items:
             full_name = r.get("full_name", "")
             if not full_name or "/" not in full_name:

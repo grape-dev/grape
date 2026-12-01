@@ -78,22 +78,27 @@ def _items(start: int, count: int) -> list[dict]:
 
 
 class _FakeProvider:
-    """按页回放的假 provider（page → items / Exception / error dict）。"""
+    """按页回放的假 provider（page → items / Exception / error dict）。
 
-    def __init__(self, pages):
+    ``total`` 模拟上游返回的总数：Issue #5231 复审要求完成判定用 total 交叉
+    校验（不能只看「短页即止」），钳制页大小的上游也靠它兜底。
+    """
+
+    def __init__(self, pages, total: int = 0):
         self.pages = list(pages)
+        self.total = int(total or 0)
         self.calls: list[tuple] = []
 
     def list_namespace_repos(self, token, owner, page=1, per_page=100):
         self.calls.append((token, owner, page, per_page))
         if page - 1 >= len(self.pages):
-            return {"items": [], "page": page, "per_page": per_page, "total": 0}
+            return {"items": [], "page": page, "per_page": per_page, "total": self.total}
         entry = self.pages[page - 1]
         if isinstance(entry, Exception):
             raise entry
         if isinstance(entry, dict) and entry.get("error"):
             return entry
-        return {"items": list(entry), "page": page, "per_page": per_page, "total": 0}
+        return {"items": list(entry), "page": page, "per_page": per_page, "total": self.total}
 
 
 def _patch(monkeypatch, provider, *, token: str = "tk_fake"):
@@ -160,6 +165,43 @@ def test_sync_reports_truncation_at_page_limit(monkeypatch):
     assert result["fetched"] == 200
     assert result["reason"], "截断必须给出可执行原因，不能静默"
     assert len(_map_rows(org_id)) == 200
+
+
+def test_upstream_clamped_page_size_still_fetches_total(monkeypatch):
+    """上游钳制 per_page（返回页大小 < 请求值）时不得只取首页就报 ok。"""
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    # 请求 per_page=100，上游按自己的 20 条切片；total=250
+    pages = [_items(i * 20, 20) for i in range(12)] + [_items(240, 10)]
+    provider = _FakeProvider(pages, total=250)
+    _patch(monkeypatch, provider)
+    monkeypatch.setenv("ORG_REPO_INVENTORY_PAGE_SIZE", "100")
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_OK, result
+    assert result["fetched"] == 250
+    assert result["pages"] == 13, "钳制页大小时必须继续翻页直到取满 total"
+    assert len(_map_rows(org_id)) == 250
+
+
+def test_short_page_before_upstream_total_is_partial(monkeypatch):
+    """短页但总数没取满（分页提前结束）必须标 partial + PAGE_SIZE_MISMATCH。"""
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    provider = _FakeProvider([_items(0, 20)], total=250)
+    _patch(monkeypatch, provider)
+    monkeypatch.setenv("ORG_REPO_INVENTORY_PAGE_SIZE", "100")
+
+    result = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert result["status"] == inv.STATUS_PARTIAL, result
+    assert result["reason_code"] == inv.REASON_PAGE_SIZE_MISMATCH
+    assert result["fetched"] == 20
+    assert result["truncated"] is True
+    assert "250" in result["reason"] and "20" in result["reason"]
 
 
 def test_permission_denied_is_reported_with_reason(monkeypatch):
@@ -321,6 +363,69 @@ def test_fresh_state_short_circuits_upstream(monkeypatch):
 
     assert cached["cached"] is True
     assert len(provider.calls) == calls_after_first, "TTL 内不得重复打上游"
+
+
+def test_failed_resync_keeps_last_success_counters(monkeypatch):
+    """一次瞬时失败不得抹掉上次成功的计数与 synced_at（复审 Optional）。"""
+    from src.domains.mgmt import org_repo_inventory as inv
+    from src.domains.mgmt.user.repo_manager import UpstreamAPIError
+
+    org_id = _seed_org()
+    _patch(monkeypatch, _FakeProvider([_items(0, 100)]))
+    first = inv.sync_org_inventory(org_id, trigger="test", force=True)
+    assert first["fetched"] == 100 and first["synced_at"]
+    first_synced_at = first["synced_at"]
+
+    _patch(monkeypatch, _FakeProvider([
+        UpstreamAPIError("GET", "https://gitcode.com/api/v5/orgs/X/repos", 403, "Forbidden"),
+    ]))
+    second = inv.sync_org_inventory(org_id, trigger="test", force=True)
+
+    assert second["status"] == inv.STATUS_PERMISSION_DENIED
+    assert second["fetched"] == 100, "失败不得把上次成功计数清零"
+    assert second["merged"] == 100
+    assert second["synced_at"] == first_synced_at, "失败不得抹掉上次成功同步时间"
+
+
+def test_failed_state_backs_off_lazy_sync(monkeypatch):
+    """permission_denied/partial 等状态在冷却期内不得每次打开清单都排后台同步。"""
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    inv._write_sync_state(org_id, status=inv.STATUS_PERMISSION_DENIED,
+                          reason_code=inv.REASON_UPSTREAM_403, reason="403")
+    scheduled: list[str] = []
+    monkeypatch.setattr(inv, "schedule_inventory_sync",
+                        lambda oid, **kw: scheduled.append(str(oid)))
+    monkeypatch.setenv("ORG_REPO_INVENTORY_FAILURE_BACKOFF_SECONDS", "300")
+
+    out = inv.maybe_sync_inventory(org_id)
+
+    assert out["pending"] is False and out.get("backoff") is True
+    assert scheduled == [], "冷却期内不得放大上游调用"
+
+    # 冷却期归零后恢复懒触发
+    monkeypatch.setenv("ORG_REPO_INVENTORY_FAILURE_BACKOFF_SECONDS", "0")
+    out = inv.maybe_sync_inventory(org_id)
+
+    assert out["pending"] is True
+    assert scheduled == [org_id]
+
+
+def test_refresh_bypasses_failure_backoff(monkeypatch):
+    """?refresh=1 必须穿透失败冷却，同步重试一次。"""
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    org_id = _seed_org()
+    inv._write_sync_state(org_id, status=inv.STATUS_FAILED,
+                          reason_code=inv.REASON_UPSTREAM_ERROR, reason="boom")
+    _patch(monkeypatch, _FakeProvider([_items(0, 3)]))
+    monkeypatch.setenv("ORG_REPO_INVENTORY_FAILURE_BACKOFF_SECONDS", "300")
+
+    out = inv.maybe_sync_inventory(org_id, refresh=True)
+
+    assert out["state"]["status"] == inv.STATUS_OK
+    assert out["state"]["fetched"] == 3
 
 
 def test_personal_org_is_skipped(monkeypatch):

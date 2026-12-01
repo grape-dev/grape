@@ -511,6 +511,34 @@ def list_maps(org_id: str) -> list[dict]:
     return [_row_to_map_from_cols(cols, r) for r in rows]
 
 
+def list_map_identities(org_id: str) -> list[dict]:
+    """地图行的展示身份字段（Issue #5231 复审 Optional）。
+
+    只取清单/可关联接口需要的 4 列。``list_maps`` 会 SELECT ``summary_md`` /
+    ``domains_json`` 等大字段，组织仓库上限 4000 时每次打开 picker 整份读取
+    太贵；调用方只关心 repo_key/full_name/status/is_org_repo 时走本函数。
+    """
+    ensure_table()
+    out: list[dict] = []
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT repo_key, full_name, is_org_repo, status "
+            "FROM grape_t_org_repo_map WHERE org_id=?",
+            (str(org_id),),
+        )
+        # 逐行流式消费（不 fetchall）：清单上限 4000 时避免整份结果驻留。
+        for row in rows:
+            if not str(row[0] or ""):
+                continue
+            out.append({
+                "repo_key": str(row[0] or ""),
+                "full_name": str(row[1] or ""),
+                "is_org_repo": bool(row[2]),
+                "status": str(row[3] or ""),
+            })
+    return out
+
+
 def _upsert(org_id: str, repo_key: str, *, full_name: str = "", is_org_repo: bool = False,
             status: str = "none", purpose: str = "", domains=None, keywords=None,
             interfaces=None, depends_on=None, not_owns=None, confidence: float = 0,

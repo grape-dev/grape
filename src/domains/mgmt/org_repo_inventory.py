@@ -50,7 +50,15 @@ STATUS_SKIPPED = "skipped"                # 个人组织不参与
 #: 「不需要再同步」的状态：成功类（含确实为空）在 TTL 内直接复用。
 _FRESH_STATUSES = frozenset({STATUS_OK, STATUS_TRUNCATED, STATUS_EMPTY})
 
+#: 非新鲜但「再试可能变好」的状态：这些状态下按 ``updated_at`` 做冷却退避，
+#: 避免清单每被打开一次就新起后台线程打上游（Issue #5231 复审 Required）。
+_BACKOFF_STATUSES = frozenset({
+    STATUS_PARTIAL, STATUS_PERMISSION_DENIED, STATUS_FAILED,
+    STATUS_MISSING_CREDENTIAL, STATUS_NAMESPACE_UNRESOLVED,
+})
+
 REASON_PAGE_LIMIT = "PAGE_LIMIT_TRUNCATED"
+REASON_PAGE_SIZE_MISMATCH = "PAGE_SIZE_MISMATCH"
 REASON_ORG_NAMESPACE_EMPTY = "ORG_NAMESPACE_EMPTY"
 REASON_ORG_NAMESPACE_UNRESOLVED = "ORG_NAMESPACE_UNRESOLVED"
 REASON_ORG_NAMESPACE_NOT_ORG = "ORG_NAMESPACE_NOT_ORG"
@@ -65,6 +73,7 @@ REASON_ORG_NOT_FOUND = "ORG_NOT_FOUND"
 _DEFAULT_PAGE_SIZE = 100      # 上游 per_page 上限
 _DEFAULT_MAX_PAGES = 40       # 100 × 40 = 4000 仓，足够覆盖当前最大组织
 _DEFAULT_TTL_SECONDS = 6 * 3600
+_DEFAULT_FAILURE_BACKOFF_SECONDS = 300  # 失败/部分成功后再次懒触发的冷却期
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -105,6 +114,16 @@ def ttl_seconds() -> int:
     """同步结果新鲜期（``ORG_REPO_INVENTORY_TTL_SECONDS``），默认 6 小时。"""
     return _env_int("ORG_REPO_INVENTORY_TTL_SECONDS", _DEFAULT_TTL_SECONDS,
                     low=0, high=7 * 24 * 3600)
+
+
+def failure_backoff_seconds() -> int:
+    """失败/部分成功后的懒触发冷却期（``ORG_REPO_INVENTORY_FAILURE_BACKOFF_SECONDS``）。
+
+    默认 300s：``partial``/``permission_denied``/``failed``/``missing_credential``
+    在冷却期内不再排新的后台同步（``?refresh=1`` 仍同步穿透）。
+    """
+    return _env_int("ORG_REPO_INVENTORY_FAILURE_BACKOFF_SECONDS",
+                    _DEFAULT_FAILURE_BACKOFF_SECONDS, low=0, high=7 * 24 * 3600)
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +295,30 @@ def _is_fresh(state: dict, *, ttl: "int | None" = None) -> bool:
     return age <= window
 
 
+def _in_backoff(state: dict) -> bool:
+    """非新鲜失败状态是否仍在冷却期（按台账 ``updated_at``）。
+
+    只对 ``_BACKOFF_STATUSES`` 生效；``?refresh=1`` 由调用方直接穿透，不受
+    本函数约束。原因是这些状态每次懒触发都会重新打上游（``partial`` 一次最多
+    ``max_pages`` 页），多人/重复刷新会放大调用量并撞上游限速。
+    """
+    if not state or str(state.get("status") or "") not in _BACKOFF_STATUSES:
+        return False
+    updated_at = str(state.get("updated_at") or "")
+    if not updated_at:
+        return False
+    window = failure_backoff_seconds()
+    if window <= 0:
+        return False
+    try:
+        stamp = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - stamp).total_seconds() < window
+
+
 # ---------------------------------------------------------------------------
 # 命名空间 / 凭据解析
 # ---------------------------------------------------------------------------
@@ -415,6 +458,7 @@ def discover_org_repos(provider: str, owner: str, token: str, *,
     seen: set[str] = set()
     truncated = False
     pages = 0
+    total_reported = 0
     failed: "tuple[str, str, str] | None" = None
     for page in range(1, pages_limit + 1):
         try:
@@ -437,6 +481,13 @@ def discover_org_repos(provider: str, owner: str, token: str, *,
             break
         items = list((payload or {}).get("items") or [])
         pages = page
+        try:
+            payload_total = int((payload or {}).get("total") or 0)
+        except (TypeError, ValueError):
+            payload_total = 0
+        if payload_total > total_reported:
+            total_reported = payload_total
+        new_count = 0
         for item in items:
             full_name = str((item or {}).get("full_name") or "").strip()
             if not full_name or "/" not in full_name:
@@ -449,6 +500,7 @@ def discover_org_repos(provider: str, owner: str, token: str, *,
             if not repo_key or repo_key in seen:
                 continue
             seen.add(repo_key)
+            new_count += 1
             repos.append({
                 "repo_key": repo_key,
                 "full_name": full_name,
@@ -456,8 +508,17 @@ def discover_org_repos(provider: str, owner: str, token: str, *,
                 "private": bool((item or {}).get("private"))
                 or str((item or {}).get("visibility") or "").strip().lower() == "private",
             })
+        # Issue #5231 复审 Required：完成判定必须用上游 total 交叉校验。
+        # 「短页即止」在上游钳制 per_page（返回页大小 < 请求值）时会静默只取
+        # 首页并报 status=ok——正是本单要消除的「静默不全」。
+        if total_reported and len(repos) >= total_reported:
+            break
+        if not items:
+            break
         if len(items) < size:
-            # 短页 = 上游已经给完；不必再打一次空页
+            if total_reported and len(repos) < total_reported and new_count:
+                # 短页但总数没取满：上游按自己的页大小切片，继续翻页而不是收工
+                continue
             break
         if page == pages_limit:
             truncated = True
@@ -480,6 +541,16 @@ def discover_org_repos(provider: str, owner: str, token: str, *,
             reason_code=REASON_PAGE_LIMIT,
             reason=f"组织仓库数超过分页上限（{pages_limit} 页 × {size} 条），"
                    "清单可能不完整：请提高 ORG_REPO_INVENTORY_MAX_PAGES 后重新同步。")
+    elif total_reported and len(repos) < total_reported:
+        # 上游报告的总数没取满：上游钳制了 per_page、分页提前结束或凭据只
+        # 能看到部分仓库。绝不用 status=ok 收尾（Issue #5231 复审 Required）。
+        total.update(
+            status=STATUS_PARTIAL,
+            reason_code=REASON_PAGE_SIZE_MISMATCH,
+            truncated=True,
+            reason=(f"上游报告共 {total_reported} 个仓库，本次仅取到 {len(repos)} 个："
+                    "上游可能钳制了页大小或分页提前结束，清单不完整。"
+                    "请稍后重新同步；必要时调小 ORG_REPO_INVENTORY_PAGE_SIZE。"))
     elif not repos:
         total.update(status=STATUS_EMPTY, reason_code=REASON_ORG_NAMESPACE_EMPTY,
                      reason="同步成功，但该组织命名空间下没有当前凭据可见的仓库"
@@ -523,6 +594,11 @@ def sync_org_inventory(org_id: str, *, actor_id: str = "", trigger: str = "manua
     current = get_sync_state(org_id)
     if not force and _is_fresh(current):
         return {**current, "cached": True, "busy": False, "synced": False}
+    if not force and _in_backoff(current):
+        # 失败/部分成功后的冷却期：非 refresh 的调用方直接复用台账，不再打上游
+        # （Issue #5231 复审 Required：不放大上游调用）。
+        return {**current, "cached": True, "busy": False, "synced": False,
+                "backoff": True}
 
     if not _try_begin(org_id):
         return {**(current or _empty_state(org_id)), "cached": bool(current),
@@ -563,21 +639,27 @@ def sync_org_inventory(org_id: str, *, actor_id: str = "", trigger: str = "manua
             merged = ensure_repo_entries(org_id, discovery.get("repos") or [])
         status = str(discovery.get("status") or STATUS_FAILED)
         success = status in (STATUS_OK, STATUS_TRUNCATED, STATUS_EMPTY, STATUS_PARTIAL)
-        state = _write_sync_state(
-            org_id,
-            provider=provider,
-            namespace_owner=namespace,
-            status=status,
-            reason_code=str(discovery.get("reason_code") or ""),
-            reason=str(discovery.get("reason") or ""),
-            fetched=int(discovery.get("fetched") or 0),
-            merged=int(merged.get("total") or 0),
-            created=int(merged.get("created") or 0),
-            pages=int(discovery.get("pages") or 0),
-            truncated=1 if discovery.get("truncated") else 0,
-            synced_at=_utc_now() if success else "",
-            last_error=str(discovery.get("error") or ""),
-        )
+        fields: dict = {
+            "provider": provider,
+            "namespace_owner": namespace,
+            "status": status,
+            "reason_code": str(discovery.get("reason_code") or ""),
+            "reason": str(discovery.get("reason") or ""),
+            "last_error": str(discovery.get("error") or ""),
+        }
+        if success:
+            # 只有真正拉取过的状态才更新计数与同步时间：失败（403/401/5xx）
+            # 不能把上次成功的 fetched/merged/created/pages/synced_at 清零
+            # （Issue #5231 复审 Optional——一次瞬时 5xx 不该抹掉上次成功记录）。
+            fields.update(
+                fetched=int(discovery.get("fetched") or 0),
+                merged=int(merged.get("total") or 0),
+                created=int(merged.get("created") or 0),
+                pages=int(discovery.get("pages") or 0),
+                truncated=1 if discovery.get("truncated") else 0,
+                synced_at=_utc_now(),
+            )
+        state = _write_sync_state(org_id, **fields)
         log.info(
             f"org_repo_inventory synced org={org_id} trigger={trigger} actor={actor_id} "
             f"status={status} fetched={discovery.get('fetched')} "
@@ -620,9 +702,10 @@ def schedule_inventory_sync(org_id: str, *, actor_id: str = "",
 
 
 def maybe_sync_inventory(org_id: str, *, refresh: bool = False) -> dict:
-    """清单接口用：状态新鲜则零上游调用；否则触发后台同步（``refresh`` 同步穿透）。
+    """清单接口用：状态新鲜/失败冷却中则零上游调用；否则触发后台同步。
 
-    返回 ``{"state": {...}, "pending": bool}``。
+    ``refresh=True``（``?refresh=1``）同步穿透 TTL 与失败冷却。返回
+    ``{"state": {...}, "pending": bool}``；冷却中额外带 ``"backoff": True``。
     """
     state = get_sync_state(org_id)
     if refresh:
@@ -632,6 +715,11 @@ def maybe_sync_inventory(org_id: str, *, refresh: bool = False) -> dict:
         return {"state": state, "pending": False}
     if is_syncing(org_id):
         return {"state": state, "pending": True}
+    if _in_backoff(state):
+        # Issue #5231 复审 Required：partial/403/401/failed 状态下清单每次被
+        # 打开都新起后台线程打上游（partial 最多 max_pages 页）会放大调用量，
+        # 冷却期内直接复用台账，等退避窗口结束或用户显式 refresh。
+        return {"state": state, "pending": False, "backoff": True}
     schedule_inventory_sync(org_id, trigger="lazy")
     return {"state": state, "pending": True}
 
@@ -690,11 +778,15 @@ def backfill_org_inventories(limit: int = 3, min_age_seconds: int = 600) -> int:
 # ---------------------------------------------------------------------------
 
 def list_inventory_repos(org_id: str) -> list[dict]:
-    """组织仓库清单（地图行；含「已枚举未关联」）。"""
-    from src.domains.mgmt.org_repo_map import list_maps
+    """组织仓库清单（地图行身份字段；含「已枚举未关联」）。
+
+    走 ``list_map_identities`` 的轻量投影，不读 ``summary_md`` 等大字段
+    （Issue #5231 复审 Optional）。
+    """
+    from src.domains.mgmt.org_repo_map import list_map_identities
 
     out = []
-    for row in list_maps(org_id) or []:
+    for row in list_map_identities(org_id) or []:
         key = str(row.get("repo_key") or "")
         if not key:
             continue
