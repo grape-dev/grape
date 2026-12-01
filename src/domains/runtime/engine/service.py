@@ -3909,6 +3909,56 @@ def _takeover_placeholder_gate(cursor, task_id: str, allow_queue: bool) -> tuple
     return ok, why
 
 
+# ==== 认领健康闸：锁外每轮一次 + 按引擎 TTL 缓存 ====
+# health_scorer.is_healthy(force_refresh=True) 会现算健康分并落表（任务窗口聚合 + upsert），
+# 不是单行索引读。claim_by_tag 原实现在 db_lock 内按候选循环调用它：队列堆积、队首多被
+# 会话串行槽挡住时，一次认领要连判多个候选，进程级 db_lock 被反复按住，同进程的
+# heartbeat / 上报 / 其它引擎认领一起排队。
+# 现在：判定移到 db_lock 之外，每轮认领只判一次（不健康 → 本轮不认领），并按引擎缓存
+# CLAIM_HEALTH_TTL 秒。TTL 默认 30s 的理由：Issue #259/seq#2310 要求 force_refresh 现算
+# 是为了绕开分钟级陈旧快照分，30s 远小于该口径，不会把「已恢复但仍记 0 分」的引擎长期挡住；
+# 设 0 即回到每次现算（旧行为）。
+# <undecided: 需要认领期间健康分变化事件的实测分布，用来收敛 TTL 与条目上限>
+def _claim_env_float(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, "") or default))
+    except (TypeError, ValueError):
+        return default
+
+
+_CLAIM_HEALTH_TTL = _claim_env_float("CLAIM_HEALTH_TTL", 30.0)
+_CLAIM_HEALTH_CACHE_MAX = max(1, int(_claim_env_float("CLAIM_HEALTH_CACHE_MAX", 4096)))
+_CLAIM_HEALTH_CACHE: dict[int, tuple[float, bool]] = {}
+_CLAIM_HEALTH_CACHE_LOCK = threading.Lock()
+
+
+def _claim_engine_healthy(runtime_id: int) -> bool:
+    """认领健康闸：按引擎 TTL 缓存，异常按不健康处理（fail-closed）。
+
+    健康判定只读运动库/健康分表，不做网络 IO，因此可以在 db_lock 之外执行。
+    """
+    if not runtime_id:
+        return True  # runtime_id=0（广播/未绑定）不参与健康过滤
+    _now = time.monotonic()
+    if _CLAIM_HEALTH_TTL > 0:
+        with _CLAIM_HEALTH_CACHE_LOCK:
+            _hit = _CLAIM_HEALTH_CACHE.get(runtime_id)
+        if _hit and (_now - _hit[0]) < _CLAIM_HEALTH_TTL:
+            return _hit[1]
+    try:
+        from src.domains.runtime.engine.health_scorer import is_healthy as _is_healthy
+        _ok = bool(_is_healthy(runtime_id, force_refresh=True))
+    except Exception as _he:
+        log.warning(f"claim_by_tag: health check failed for engine {runtime_id}: {_he}, reject this round")
+        return False
+    if _CLAIM_HEALTH_TTL > 0:
+        with _CLAIM_HEALTH_CACHE_LOCK:
+            if len(_CLAIM_HEALTH_CACHE) >= _CLAIM_HEALTH_CACHE_MAX:
+                _CLAIM_HEALTH_CACHE.clear()  # 超出上限整体视为过期（防无界增长）
+            _CLAIM_HEALTH_CACHE[runtime_id] = (_now, _ok)
+    return _ok
+
+
 def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_event_seq=None,
                  allow_queue: bool = False) -> dict | None:
     """按标签认领任务 + scope 隔离（event-dispatch-redesign-v2.md §2.4）
@@ -3943,6 +3993,37 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
         f" AND COALESCE(t.event_type,'') <> '{PLACEHOLDER_EVENT_TYPE}'")
     _ph_guard = "" if (allow_queue or not _has_event_type) else (
         f" AND COALESCE(event_type,'') <> '{PLACEHOLDER_EVENT_TYPE}'")
+
+    # 无候选 → 锁外直接返回（空队列轮询不进 db_lock、也不做健康判定）。
+    if expected_task_id is None and not _candidate_ids:
+        return None
+
+    # 健康闸与角色集都在锁外完成（临界区只保留单行校验 + 原子 UPDATE）。
+    if not _claim_engine_healthy(runtime_id):
+        try:
+            from src.domains.runtime.engine.instances import runtime_instance_name as _rin_h
+            _eng_disp = _rin_h(runtime_id)
+        except Exception:  # noqa: BLE001 - 仅用于日志展示名，取不到就退回 numeric id
+            _eng_disp = runtime_id
+        log.info(f"claim_by_tag: engine {runtime_id}({_eng_disp}) unhealthy "
+                 f"(low score/consecutive failures), skip claiming")
+        return None
+
+    # Issue #658/#3396：认领侧角色守卫——角色集统一读 engine_capabilities
+    # （单一事实源，UI 勾选即生效；空标签 fail-closed）。任务 pool_tag 为已知节点角色时
+    # 必须 ∈ 引擎标签集（或引擎勾了 all）才可认领；非已知角色（自定义路由 tag）不受约束。
+    try:
+        from src.domains.runtime.engine.engine_select import (
+            engine_capability_tags as _ect, is_agent_role as _is_role)
+    except Exception as _gie:
+        # 守卫依赖导入失败时显式 fail-closed（不认领），不让 ImportError 静默中断认领路径。
+        log.warning(f"claim_by_tag: role guard import failed, fail-closed: {_gie}")
+        return None
+    try:
+        _engine_roles: list = _ect(runtime_id) or []
+    except Exception as _ere:
+        log.warning(f"claim_by_tag: capability tags lookup failed for engine {runtime_id}: {_ere}")
+        _engine_roles = []  # 查询异常按空标签处理（fail-closed）
 
     with lock_owner("claim_by_tag"), db_lock:
         c = _rt_db.cursor()
@@ -4071,25 +4152,7 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             # 后面的任务永远不会被尝试。改为循环跳过不匹配的任务，继续尝试下一个。
             # pool_engine_ids 是 JSON 数组如 "[76]"，SQL 难以直接过滤，
             # 这里用 Python 循环 LIMIT N 逐个检查。
-            # Issue #658/#3396：认领侧角色守卫——角色集统一读 engine_capabilities
-            # （单一事实源，UI 勾选即生效；空标签 fail-closed）。任务 pool_tag 为
-            # 已知节点角色时必须 ∈ 引擎标签集（或引擎勾了 all）才可认领；pool_tag
-            # 非已知角色（自定义路由 tag）不受约束。step 1 的标签能力匹配
-            # （ec.tag=? OR 'all'）与本守卫同源，此处为纵深防御（防止上游口径松动）。
-            try:
-                from src.domains.runtime.engine.engine_select import (
-                    engine_capability_tags as _ect, is_agent_role as _is_role)
-            except Exception as _gie:
-                # 复审 Informational 3：守卫依赖导入失败时显式 fail-closed（不认领），
-                # 不再让 ImportError 直接中断认领路径且无留痕。
-                log.warning(f"claim_by_tag: role guard import failed, fail-closed: {_gie}")
-                return None
-            _engine_roles: list = []
-            try:
-                _engine_roles = _ect(runtime_id) or []
-            except Exception as _ere:
-                log.warning(f"claim_by_tag: capability tags lookup failed for engine {runtime_id}: {_ere}")
-                _engine_roles = []  # 查询异常按空标签处理（fail-closed）
+            # 角色集 _engine_roles 与健康闸已在锁外阶段完成，锁内只做单行校验 + 原子 UPDATE。
             # 4. 逐个候选校验 + 原子认领（候选已在锁外枚举好，锁内全是单行索引读/写）
             _is_bound = expected_task_id is not None
             claimed = False
@@ -4180,21 +4243,6 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                         if not _ph_ok:
                             log.info(f"claim_by_tag: placeholder {task_id} not claimable "
                                      f"({_ph_why}), skip")
-                            _skip = True
-                    if not _skip:
-                        # === 健康分检查（Plugin 模式增强层，Issue #134 扩展）===
-                        # 引擎健康分过低或连续失败过多时拒绝认领，避免低质量引擎抢任务后失败。
-                        # Issue #259/seq#2310：force_refresh=True 现算，避免读 5min 前持久化的 0 分
-                        # 快照长期阻塞本机在线引擎；不健康 → 跳过当前任务尝试下一个（防队首阻塞）。
-                        # 健康检查异常时保守跳过本轮认领，不放行低分引擎。
-                        try:
-                            from src.domains.runtime.engine.health_scorer import is_healthy as _is_engine_healthy
-                            if not _is_engine_healthy(runtime_id, force_refresh=True):
-                                from src.domains.runtime.engine.instances import runtime_instance_name as _rin2
-                                log.info(f"claim_by_tag: engine {runtime_id}({_rin2(runtime_id)}) unhealthy (low score/consecutive failures), skip claiming task {task_id}")
-                                _skip = True
-                        except Exception as _he:
-                            log.warning(f"claim_by_tag: health check failed for engine {runtime_id}: {_he}, reject this round")
                             _skip = True
                     if not _skip:
                         # === 优先级闸（Issue #3564，守卫链末尾 / FIFO 跳过段之前）===
