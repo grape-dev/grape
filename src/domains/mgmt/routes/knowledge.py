@@ -171,13 +171,15 @@ def list_knowledge(user: dict = Depends(get_current_user_or_api_key),
         placeholders = ",".join("?" * len(kid_list))
         try:
             with db_lock:
-                ref_rows = db.cursor().execute(
+                _ref_cur = db.cursor()
+                _ref_cur.execute(
                     f"SELECT r.knowledge_id, r.scene_id, r.agent_type, r.enabled, s.name "
                     f"FROM scene_knowledge_ref r "
                     f"LEFT JOIN devops_pipeline_scene s ON r.scene_id = s.scene_id AND s.repo_key = ? AND s.is_active=1 "
                     f"WHERE r.knowledge_id IN ({placeholders})",
                     [repo_key] + kid_list
-                ).fetchall()
+                )
+            ref_rows = _ref_cur.fetchall()
             ref_map = {}
             for kid, sid, at, en, sname in ref_rows:
                 ref_map.setdefault(kid, []).append(
