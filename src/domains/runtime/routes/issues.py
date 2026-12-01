@@ -302,6 +302,11 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
     # 按 PR 号聚合（取最新一条作为卡片状态，同时保留全量审查历史）
     _pr_map = {}  # pr_num → latest event
     _pr_history = {}  # pr_num → [event, ...]
+    # 2026-12-01 端点 2 秒延迟：卡片里原来对每张 PR 卡重扫全部行做 replace+split 计数
+    # （452 张卡 × 5453 行 ≈ 2.5M 次循环、5M 次字符串操作，实测约 1 秒纯 CPU，cProfile 里
+    # 这一行生成器独占 3.3s tottime）。在同一次遍历里把计数算好，卡片直接查表；
+    # 判定口径与旧实现完全一致（生产实测 452/452 张卡片的 events_count 逐一相等）。
+    _pr_counts = {}  # pr_num → 事件条数
     for r in rows:
         iid = r[1] or ""
         # #pr_{pr_num}_{scene_id} → 取 pr_num
@@ -309,6 +314,7 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
         pr_num = int(parts[0]) if parts and parts[0].isdigit() else 0
         if not pr_num:
             continue
+        _pr_counts[pr_num] = _pr_counts.get(pr_num, 0) + 1
         _ev = {
             "seq": r[0], "issue_id": iid, "event_type": r[2],
             "agent_type": r[3] or "", "title": r[4] or "",
@@ -373,7 +379,7 @@ def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
             "is_pr_event": True,
             "pr_seq": ev["seq"],
             "qa_history": [{**qa, "scene_name": _get_scene_name(qa.get("scene_id", ""))} for qa in _qa_hist],
-            "events_count": sum(1 for r in rows if r[1] and r[1].replace("#pr_", "").split("_", 1)[0] == str(pr_num)),
+            "events_count": _pr_counts.get(pr_num, 0),
             "latest_event": {"seq": ev["seq"], "status": ev["status"], "title": ev["title"], "created_at": ev["created_at"]},
             "assignee": ev["actor"],
         })
@@ -648,7 +654,7 @@ def _group_read_failed(group_map) -> bool:
     return isinstance(group_map, dict) and "__read_error__" in group_map
 
 
-def _group_events_by_issue(repo_keys: list[str], numbers: list[str] = None) -> "IssueEventGroups":
+def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = None) -> "IssueEventGroups":
     """仓库内 issue → events 列表（seq 升序，IssueEventGroups 带 read_failed 标记）。
 
     Issue #252: 排除 entity_type='pull_request' 的事件，PR 事件不混入 issue 展示
@@ -4014,19 +4020,23 @@ def get_issue_events(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
-    group_map = _group_events_by_issue(repo_keys)
+    # 2026-12-01 端点 2 秒延迟：此前这里无条件全仓扫描（生产 grape 仓实测 24272 行事件、
+    # SQL 382ms + 逐行解析约 750ms ≈ 1.1s），而本端点只返回某一个 issue 的事件。先归一编号
+    # 再按 Issue #542 的 numbers 入参收窄（跨平台别名 repo_keys 仍全带上），归组/取值口径不变。
+    num = _normalize_issue_number(number)
+    _nums = [str(num).lstrip("#")] if num else None
+    group_map = _group_events_by_issue(repo_keys, numbers=_nums)
     # Issue #4162：聚合读失败 → 收窄重查一次（不放大：只查本 number）；
     # 仍失败 → 返回 read_error 标识，不再把 DB 抖动伪装成「0 条事件」假阴性。
     _read_error = False
     if _group_read_failed(group_map):
-        group_map = _group_events_by_issue(repo_keys, numbers=[number.replace("#", "")])
+        group_map = _group_events_by_issue(repo_keys, numbers=_nums)
         if _group_read_failed(group_map):
             group_map = IssueEventGroups()
             _read_error = True
     # Issue #4341：与 detail / pipeline 同一编号归一口径（完整 ident），
     # 并用单一取值助手取桶——此前这里用 `_num_from_issue_id`（首个数字串），
     # 与另两入口键不同，导致任一 IKXR3* 都返回同一批其它 issue 的事件（串号）。
-    num = _normalize_issue_number(number)
     events = _issue_group_events(group_map, repo_keys, num)
     # Issue #4162（QA round-14 N2②）：读失败持久时 read_error 标识（不伪装真 0 条）。
     if _read_error:
