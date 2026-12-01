@@ -2040,7 +2040,8 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                         " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
                         " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
-                        " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
+                        " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,''),"
+                        " COALESCE(rc.repo_key,'')"
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
                         # Issue #5237：多仓绑定——命中主仓库(owner_id/repo_key)或绑定集合
@@ -2074,7 +2075,8 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                             " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
                             " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
-                            " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
+                            " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,''),"
+                            " COALESCE(rc.repo_key,'')"
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
                             f"AND (rc.owner_id IN ({_ph2}) OR rc.repo_key IN ({_ph2})"
@@ -2153,6 +2155,10 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
             from src.kernel.repo_key import from_repo_key
             _repo_owner = from_repo_key(r[9] or "")
             _repo_labels = {_repo_owner} if _repo_owner else set()
+            # Issue #5237：主仓库还有 repo_key 列（owner_id 为空/回填未跑的存量行只写它）
+            _repo_primary = from_repo_key(r[17] or "") if len(r) > 17 else ""
+            if _repo_primary:
+                _repo_labels.add(_repo_primary)
             for _k in (_crepo_map.get(int(r[5] or 0)) or ()):
                 _bare = from_repo_key(_k or "")
                 if _bare:
