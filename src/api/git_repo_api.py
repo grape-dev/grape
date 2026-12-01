@@ -4000,13 +4000,14 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
     ref = str(ref or "").strip()
     if not ref:
         return None
+    _rk = f"{p}:{owner}/{repo}"
     try:
-        from src.domains.runtime.vcs.pr_resync import push_tip
-        cached = push_tip(f"{p}:{owner}/{repo}", ref)
+        from src.domains.runtime.vcs.pr_resync import cached_branch_tip, push_tip
+        cached = push_tip(_rk, ref) or cached_branch_tip(_rk, ref)
     except Exception:  # noqa: BLE001 - 缓存失败不影响主路径
         cached = ""
     if cached:
-        return {"exists": True, "sha": cached, "source": "push"}
+        return {"exists": True, "sha": cached, "source": "cache"}
     try:
         branches = _vcs_req(p, "GET",
                             _vcs_url(owner, repo, "/branches", {"per_page": 100}, p), token)
@@ -4024,6 +4025,7 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
                 continue
             commit = b.get("commit") if isinstance(b.get("commit"), dict) else {}
             sha = str(commit.get("sha") or commit.get("id") or b.get("sha") or "").strip()
+            _remember_branch_tip(_rk, ref, sha)
             return {"exists": True, "sha": sha, "source": "branches"}
         # 分支不在首批列表：用 commits?sha 精确兜底（GitCode/GitHub 支持按分支名过滤）
         try:
@@ -4039,8 +4041,18 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
         if isinstance(commits, list) and commits and isinstance(commits[0], dict):
             sha = str(commits[0].get("sha") or commits[0].get("id") or "").strip()
             if sha:
+                _remember_branch_tip(_rk, ref, sha)
                 return {"exists": True, "sha": sha, "source": "commits"}
     return None
+
+
+def _remember_branch_tip(repo_key: str, ref: str, sha: str) -> None:
+    """写读侧分支 tip 缓存（失败静默，不影响主路径）。"""
+    try:
+        from src.domains.runtime.vcs.pr_resync import remember_branch_tip
+        remember_branch_tip(repo_key, ref, sha)
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"pr_resync: cache branch tip skipped: {_e}")
 
 
 def _pull_head_context(owner: str, repo: str, number, token: str, p: str,
@@ -4052,8 +4064,17 @@ def _pull_head_context(owner: str, repo: str, number, token: str, p: str,
     """
     from src.domains.runtime.vcs.pr_resync import head_sync_fields
 
+    _rk = f"{p}:{owner}/{repo}"
     d = detail
     if not isinstance(d, dict):
+        # Issue #5204 QA：复用 get_pull 刚落地的 head 上下文，避免 files 再查一次 detail。
+        try:
+            from src.domains.runtime.vcs.pr_resync import cached_pull_context
+            _cached = cached_pull_context(_rk, number)
+        except Exception:  # noqa: BLE001
+            _cached = None
+        if _cached:
+            return _cached
         try:
             d = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
         except Exception:  # noqa: BLE001 - 详情取不到不阻断主请求
@@ -4070,14 +4091,20 @@ def _pull_head_context(owner: str, repo: str, number, token: str, p: str,
                 "branch_exists": True, "unknown": True, "stale": {}}
     stale = head_sync_fields(recorded_sha, tip.get("sha", ""), head_ref,
                              bool(tip.get("exists")))
-    return {"head_ref": head_ref, "base_ref": _pull_base_ref(d),
-            "recorded_sha": recorded_sha, "remote_sha": str(tip.get("sha") or ""),
-            "branch_exists": bool(tip.get("exists")), "unknown": False,
-            "stale": stale, "source": tip.get("source", "")}
+    ctx = {"head_ref": head_ref, "base_ref": _pull_base_ref(d),
+           "recorded_sha": recorded_sha, "remote_sha": str(tip.get("sha") or ""),
+           "branch_exists": bool(tip.get("exists")), "unknown": False,
+           "stale": stale, "source": tip.get("source", "")}
+    try:
+        from src.domains.runtime.vcs.pr_resync import remember_pull_context
+        remember_pull_context(_rk, number, ctx)
+    except Exception:  # noqa: BLE001
+        pass
+    return ctx
 
 
-def _pull_files_via_compare(owner: str, repo: str, ctx: dict, token: str, p: str):
-    """head 失配时按 compare 重新取 diff 文件列表；不可用返回 None（fail-open）。"""
+def _pull_compare(owner: str, repo: str, ctx: dict, token: str, p: str):
+    """按 base...head 取 compare 结果；不可用返回 None（fail-open）。"""
     base = str(ctx.get("base_ref") or "").strip()
     head = str(ctx.get("remote_sha") or ctx.get("head_ref") or "").strip()
     if not base or not head:
@@ -4087,7 +4114,13 @@ def _pull_files_via_compare(owner: str, repo: str, ctx: dict, token: str, p: str
                        _vcs_url(owner, repo, f"/compare/{base}...{head}", None, p), token)
     except Exception:  # noqa: BLE001 - compare 不可用时保留 provider 结果 + 告警
         return None
-    if isinstance(cmp, dict) and isinstance(cmp.get("files"), list):
+    return cmp if isinstance(cmp, dict) else None
+
+
+def _pull_files_via_compare(owner: str, repo: str, ctx: dict, token: str, p: str):
+    """head 失配时按 compare 重新取 diff 文件列表；不可用返回 None（fail-open）。"""
+    cmp = _pull_compare(owner, repo, ctx, token, p)
+    if cmp and isinstance(cmp.get("files"), list):
         return cmp.get("files")
     return None
 
@@ -4097,15 +4130,11 @@ def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_
              p: str = Depends(_provider)):
     _token = _repo_token(owner, repo, user, p)
     _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
-    # Issue #2324：QA 合并判定与自动合入前置检查共用同一实现（口径一致）。
     if isinstance(_detail, dict):
         # Issue #6022：缺统计时由 pulls files 回填（失败降级 null，不阻断 get 主流程）
         _detail = _backfill_pull_stats(_detail, owner, repo, number, user, p)
-        # Issue #2324：QA 合并判定与自动合入前置检查共用同一实现（口径一致）。
-        from src.api.merge_readiness import evaluate_merge_readiness
-
-        _detail = {**_detail, "merge_readiness": evaluate_merge_readiness(_detail, p)}
-        # Issue #5204：head 分支 tip 失配 → 用远端 tip 重解析并附加显式告警。
+        # Issue #5204：**先**用远端 tip 重解析 head.sha，再算 merge_readiness——
+        # 否则 merge_readiness 仍基于旧 head 快照（QA 指出的顺序缺陷）。
         try:
             _ctx = _pull_head_context(owner, repo, number, _token, p, detail=_detail)
             if _ctx and not _ctx.get("unknown"):
@@ -4113,9 +4142,50 @@ def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_
                 _detail = apply_head_sync(_detail, _ctx.get("remote_sha", ""),
                                           _ctx.get("head_ref", ""),
                                           bool(_ctx.get("branch_exists")))
+                if _detail.get("head_sha_refreshed"):
+                    _detail = _refresh_mergeable_after_head_sync(
+                        owner, repo, number, _token, p, _detail, _ctx)
         except Exception as _e:  # noqa: BLE001 - 重解析失败不阻断取回
             log.warning(f"pulls get head resync skipped {owner}/{repo}#{number}: {_e}")
+        # Issue #2324：QA 合并判定与自动合入前置检查共用同一实现（口径一致）。
+        from src.api.merge_readiness import evaluate_merge_readiness
+
+        _detail = {**_detail, "merge_readiness": evaluate_merge_readiness(_detail, p)}
     return _detail
+
+
+def _refresh_mergeable_after_head_sync(owner: str, repo: str, number, token: str,
+                                       p: str, detail: dict, ctx: dict) -> dict:
+    """head.sha 被替换为新 tip 后，尽力让 provider 重算 mergeable 再落地（Issue #5204）。
+
+    provider 的 ``mergeable``/``can_merge_check`` 是其内部字段，本地无法凭空重算；
+    这里在识别到 head 已重建后**重新读取一次** provider 详情：若 provider 已按新
+    tip 重解析（返回的 head.sha == 远端 tip），采纳其 mergeable 相关字段并标记
+    ``mergeable_source=provider_refreshed``；若仍冻结旧快照，保留原值并标记
+    ``mergeable_source=provider_snapshot_stale``（此时 ``stale`` 块已显式告警，
+    调用方应改用 ``pulls refresh`` 或等待 provider 重解析）。失败 fail-open。
+    """
+    remote = str(ctx.get("remote_sha") or "")
+    try:
+        _fresh = _vcs_req(p, "GET",
+                          _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"pulls get mergeable re-read skipped {owner}/{repo}#{number}: {_e}")
+        return detail
+    if not isinstance(_fresh, dict):
+        return detail
+    _fresh_head = _pull_head_value(_fresh)[1]
+    if remote and _fresh_head and _fresh_head == remote:
+        _merged = dict(detail)
+        for key in ("mergeable", "can_merge_check", "mergeable_state",
+                    "approval_reviewers"):
+            if key in _fresh:
+                _merged[key] = _fresh[key]
+        _merged["mergeable_source"] = "provider_refreshed"
+        return _merged
+    _merged = dict(detail)
+    _merged["mergeable_source"] = "provider_snapshot_stale"
+    return _merged
 
 
 @router.post("/{owner}/{repo}/pulls/{number}/refresh", operation_id="gitrepo_pulls_refresh", summary="Refresh pull request metadata",
@@ -4130,24 +4200,40 @@ def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_cu
 
     _ctx = _pull_head_context(owner, repo, number, _token, p, detail=_detail)
     _before = dict(_ctx.get("stale") or {}) if _ctx else {}
+    _commits_refreshed = False
+    _commits = None
     if _ctx and not _ctx.get("unknown"):
         _detail = apply_head_sync(_detail, _ctx.get("remote_sha", ""),
                                   _ctx.get("head_ref", ""),
                                   bool(_ctx.get("branch_exists")))
+        if _detail.get("head_sha_refreshed"):
+            _detail = _refresh_mergeable_after_head_sync(
+                owner, repo, number, _token, p, _detail, _ctx)
+            # Issue #5204：head 已重建 → 用 compare 取新 tip 的提交列表，
+            # 避免调用方继续看到 MR 快照里的旧 commits。
+            _cmp = _pull_compare(owner, repo, _ctx, _token, p)
+            if _cmp and isinstance(_cmp.get("commits"), list):
+                _commits = _cmp.get("commits")
+                _commits_refreshed = True
     from src.api.merge_readiness import evaluate_merge_readiness
 
     _detail = {**_detail, "merge_readiness": evaluate_merge_readiness(_detail, p)}
+    # ``refreshed`` 仅在 head.sha 真正被替换为新 tip 时为真；head 分支缺失等
+    # 只告警不刷新的场景保持 False（QA 指出原 bool(_before) 语义误导）。
+    _refreshed = bool(_detail.get("head_sha_refreshed"))
     _detail["refresh"] = {
-        "refreshed": bool(_before),
+        "refreshed": _refreshed,
         "head_ref": (_ctx or {}).get("head_ref", ""),
         "recorded_head_sha": (_ctx or {}).get("recorded_sha", ""),
         "remote_head_sha": (_ctx or {}).get("remote_sha", ""),
         "head_stale_before": _before,
         "head_sha": (_detail.get("head") or {}).get("sha", ""),
+        "commits_refreshed": _commits_refreshed,
+        "commits": _commits,
         "trigger": "manual",
     }
-    log.info(f"pulls refresh {owner}/{repo}#{number}: stale={bool(_before)} "
-             f"head={(_detail.get('head') or {}).get('sha', '')[:12]}")
+    log.info(f"pulls refresh {owner}/{repo}#{number}: refreshed={_refreshed} "
+             f"stale={bool(_before)} head={(_detail.get('head') or {}).get('sha', '')[:12]}")
     return _detail
 
 
@@ -5592,7 +5678,8 @@ def _project_pull_files_diff(resp):
                         "markers and diff headers. Inference never returns unchanged.")
 def list_pull_files(owner: str, repo: str, number: int, page: int = Query(1, ge=1),
                     per_page: int = Query(100, ge=1, le=100),
-                    user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+                    user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider),
+                    response: Response = None):
     # Issue #585 Bug 2: 未透传分页参数时 GitHub 默认 per_page=30，>30 文件的 PR 被静默截断
     # Issue #731: 出参归一化——diff 字段统一收敛到 .patch.diff（详见 _normalize_pull_files_diff）
     _token = _repo_token(owner, repo, user, p)
@@ -5621,9 +5708,24 @@ def list_pull_files(owner: str, repo: str, number: int, page: int = Query(1, ge=
     # Issue #1786（#1790/#1786 移植）：归一化后纯投影——顶层 diff 别名 + diff_unavailable_reason
     out["files"] = _project_pull_files_status(
         _project_pull_files_diff(_normalize_pull_files_diff(out["files"])))
+    if _stale and response is not None:
+        # Issue #5204 QA（契约兼容）：不改 body 的 {files,_pagination} 语义，失配告警
+        # 改由响应头并列携带（按既有契约解析的下游不受影响）。
+        response.headers["X-PR-Head-Stale"] = "true"
+        response.headers["X-PR-Head-Stale-Reason"] = str(
+            _stale.get("head_stale_reason") or "")
+        response.headers["X-PR-Recorded-Head-Sha"] = str(
+            _stale.get("recorded_head_sha") or "")
+        response.headers["X-PR-Remote-Head-Sha"] = str(
+            _stale.get("remote_head_sha") or "")
+        if "diff_refreshed" in _stale:
+            response.headers["X-PR-Diff-Refreshed"] = (
+                "true" if _stale.get("diff_refreshed") else "false")
     if _stale:
-        # 显式告警：不静默返回旧快照；保持 #6022 的 {files,_pagination} 契约，附加 stale 块。
-        out["stale"] = _stale
+        # 显式告警：不静默返回旧快照。
+        log.info(f"pulls files head stale {owner}/{repo}#{number}: "
+                 f"reason={_stale.get('head_stale_reason')} "
+                 f"diff_refreshed={_stale.get('diff_refreshed')}")
     return out
 
 

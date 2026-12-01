@@ -105,6 +105,7 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     "gitrepo_issues_get", "gitrepo_issues_update", "gitrepo_issues_comments_list",
     "gitrepo_issues_comments_create", "gitrepo_pulls_list", "gitrepo_pulls_create",
     "gitrepo_pulls_get", "gitrepo_pulls_update", "gitrepo_pulls_merge",
+    "gitrepo_pulls_refresh",
     "gitrepo_pulls_comments_list", "gitrepo_pulls_comments_create", "gitrepo_pulls_files",
     "gitrepo_pulls_comments_update", "gitrepo_pulls_comments_delete",
     # CLI 本地 git 凭据/工作区（repos.py，体内 _repo_platform_token 强制 session）

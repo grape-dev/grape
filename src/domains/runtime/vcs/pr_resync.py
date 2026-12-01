@@ -13,9 +13,19 @@
   ``after`` 或分支查询结果）叠加回 MR 详情，并在失配时给出显式告警字段；
 - ``note_push_event`` / ``push_tip`` / ``clear_push_tips``：push 事件到达即记录
   「分支 → 最新 tip」，供后续 ``pulls get/files`` 在 provider 缓存滞后时优先
-  采用 push 的权威 tip（无需 close→open）。
+  采用 push 的权威 tip（无需 close→open）；
+- ``remember_branch_tip`` / ``cached_branch_tip`` / ``remember_pull_context`` /
+  ``cached_pull_context``：读侧短窗缓存，避免每次 ``pulls get/files`` 都重复
+  查询 provider branches/detail。
 
 设计原则：只新增字段、不改既有字段语义；无法判定时 fail-open（不误标 stale）。
+
+**部署形态说明（Issue #5204 QA）**：以上 tip/context 缓存均为**进程内**短窗缓存
+（默认 300s，``GRAPE_PR_PUSH_TIP_TTL`` 可调），仅覆盖「push 投递/一次读 → 紧随
+其后的读」这段窗口。多进程/多 worker 部署下 push 事件进程与读请求进程可能不同，
+缓存不共享 → 这部分加速收益会丢失；此时自动重解析仍由 ``branches``/``commits``
+远端查询兜底，功能正确性不依赖缓存，只是多一次 provider 调用。如需跨进程收益，
+应替换为共享存储（Redis/DB）实现，本模块不内置。
 """
 from __future__ import annotations
 
@@ -28,12 +38,33 @@ from src.kernel.config import log
 # push payload 里表示删除的零 SHA（GitHub/GitCode/GitLab 均为 40 个 0）
 _ZERO_SHA = "0" * 40
 
-# push tip 缓存短窗：覆写 provider 滞后快照只需覆盖「push 投递 → 下一次 reads」
-# 这段窗口；默认 300s（与 webhook 租约同量级），可用环境变量调整。
-PUSH_TIP_TTL_SECONDS = float(os.environ.get("GRAPE_PR_PUSH_TIP_TTL", "300"))
+# push tip / 读侧缓存短窗：覆写 provider 滞后快照只需覆盖「push 投递 → 下一次
+# reads」这段窗口；默认 300s（与 webhook 租约同量级），可用环境变量调整。
+_DEFAULT_TTL_SECONDS = 300.0
+
+
+def push_tip_ttl_seconds() -> float:
+    """读取缓存 TTL（惰性读取环境变量，非法值容错回退默认值）。
+
+    Issue #5204 QA：避免导入期 ``float(os.environ...)`` 在非法配置时使 import
+    崩溃、以及改配置必须重启；此处每次调用重新解析并容错。
+    """
+    raw = os.environ.get("GRAPE_PR_PUSH_TIP_TTL")
+    if not raw:
+        return _DEFAULT_TTL_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_TTL_SECONDS
+    return value if value > 0 else _DEFAULT_TTL_SECONDS
+
 
 _TIP_LOCK = threading.Lock()
 _TIPS: dict[str, tuple[float, str]] = {}
+_BRANCH_LOCK = threading.Lock()
+_BRANCH_TIPS: dict[str, tuple[float, str]] = {}
+_CONTEXT_LOCK = threading.Lock()
+_CONTEXTS: dict[str, tuple[float, dict]] = {}
 
 
 def _clean(value) -> str:
@@ -178,17 +209,22 @@ def _tip_key(repo_key: str, branch: str) -> str:
 def note_push_event(repo_key: str, payload: dict) -> dict:
     """push 事件到达时记录分支最新 tip（幂等，纯删除不记录）。
 
-    返回 ``{"branch", "head_sha", "recorded": bool, "resync_required": None}``。
-    无法判定时返回空字段，调用方按 fail-open 处理。
+    返回 ``{"branch", "head_sha", "recorded": bool, "resync_required": bool|None}``。
+    ``resync_required`` 复用 ``push_requires_pr_resync`` 单点判定（非删除 push 且
+    带新 tip 即需要重解析）；无法判定时返回空字段，调用方按 fail-open 处理。
     """
     branch = push_branch(payload)
     sha = push_head_sha(payload)
-    out = {"branch": branch, "head_sha": sha, "recorded": False}
+    out = {"branch": branch, "head_sha": sha, "recorded": False,
+           "resync_required": None}
     if not branch or not sha or push_is_deletion(payload):
         return out
+    out["resync_required"] = push_requires_pr_resync(payload, "")
     now = time.monotonic()
     with _TIP_LOCK:
-        _TIPS[_tip_key(repo_key, branch)] = (now + PUSH_TIP_TTL_SECONDS, sha)
+        _TIPS[_tip_key(repo_key, branch)] = (now + push_tip_ttl_seconds(), sha)
+    # push 改变 tip → 丢弃该仓库的 PR 上下文读侧缓存，避免 files 复用旧上下文。
+    _invalidate_pull_contexts(repo_key)
     out["recorded"] = True
     log.info(f"PR resync: push tip recorded repo={repo_key} branch={branch} "
              f"sha={sha[:12]}")
@@ -215,3 +251,75 @@ def clear_push_tips() -> None:
     """清空 push tip 缓存（测试/运维用）。"""
     with _TIP_LOCK:
         _TIPS.clear()
+
+
+# === 读侧短窗缓存：减少 pulls get/files 重复 provider 调用（Issue #5204 QA） ===
+
+def remember_branch_tip(repo_key: str, branch: str, sha: str) -> None:
+    """缓存远端分支 tip 查询结果，供紧随其后的读请求复用（进程内）。"""
+    if not branch or not sha:
+        return
+    key = _tip_key(repo_key, branch)
+    with _BRANCH_LOCK:
+        _BRANCH_TIPS[key] = (time.monotonic() + push_tip_ttl_seconds(), _clean(sha))
+
+
+def cached_branch_tip(repo_key: str, branch: str) -> str:
+    """读取未过期的分支 tip 读侧缓存；无记录/已过期返回空串。"""
+    if not branch:
+        return ""
+    key = _tip_key(repo_key, branch)
+    with _BRANCH_LOCK:
+        entry = _BRANCH_TIPS.get(key)
+        if not entry:
+            return ""
+        expires_at, sha = entry
+        if time.monotonic() >= expires_at:
+            _BRANCH_TIPS.pop(key, None)
+            return ""
+        return sha
+
+
+def clear_branch_tips() -> None:
+    with _BRANCH_LOCK:
+        _BRANCH_TIPS.clear()
+
+
+def _context_key(repo_key: str, number) -> str:
+    return f"{_clean(repo_key)}|#{_clean(number)}"
+
+
+def remember_pull_context(repo_key: str, number, ctx: dict | None) -> None:
+    """缓存 PR head 解析上下文，供紧随其后的 ``pulls files`` 复用（进程内）。"""
+    if not isinstance(ctx, dict) or not ctx or ctx.get("unknown"):
+        return
+    with _CONTEXT_LOCK:
+        _CONTEXTS[_context_key(repo_key, number)] = (
+            time.monotonic() + push_tip_ttl_seconds(), dict(ctx))
+
+
+def cached_pull_context(repo_key: str, number) -> dict | None:
+    """读取未过期的 PR head 上下文缓存；无记录/已过期返回 None。"""
+    key = _context_key(repo_key, number)
+    with _CONTEXT_LOCK:
+        entry = _CONTEXTS.get(key)
+        if not entry:
+            return None
+        expires_at, ctx = entry
+        if time.monotonic() >= expires_at:
+            _CONTEXTS.pop(key, None)
+            return None
+        return dict(ctx)
+
+
+def _invalidate_pull_contexts(repo_key: str) -> None:
+    """丢弃某仓库的 PR 上下文缓存（push 改写 tip 后调用）。"""
+    prefix = f"{_clean(repo_key)}|#"
+    with _CONTEXT_LOCK:
+        for key in [k for k in _CONTEXTS if k.startswith(prefix)]:
+            _CONTEXTS.pop(key, None)
+
+
+def clear_pull_contexts() -> None:
+    with _CONTEXT_LOCK:
+        _CONTEXTS.clear()

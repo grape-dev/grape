@@ -488,6 +488,8 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 >            "head_branch": "feat/x", "recorded_head_sha": "f9cc220", "remote_head_sha": "92f0e9d"}}
 > ```
 > head 分支不存在时 `head_stale_reason=head_branch_missing`（不覆盖 sha）。远端 tip 与记录一致或无法判定时不附加 `stale`（向后兼容，不误标）。远端 tip 优先采用最近一次 push 事件记录（`GRAPE_PR_PUSH_TIP_TTL`，默认 300s），其次 branches / commits 查询。
+>
+> `merge_readiness` 在 head.sha 重解析**之后**计算（不再基于旧快照）。provider 的 `mergeable`/`can_merge_check` 是平台内部字段、本地无法凭空重算：识别到 head 已重建后会重新读取一次 PR 详情，若 provider 已按新 tip 重解析（返回 head.sha == 远端 tip）则采纳其 `mergeable` 等字段并标记 `mergeable_source=provider_refreshed`；仍冻结旧快照时保留原值并标记 `mergeable_source=provider_snapshot_stale`（`stale` 块已显式告警，可改用 `pulls refresh`）。
 
 ### POST /api/git-repo/{owner}/{repo}/pulls/{number}/refresh
 
@@ -497,10 +499,11 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 {"refresh": {"refreshed": true, "head_ref": "feat/x",
              "recorded_head_sha": "f9cc220", "remote_head_sha": "92f0e9d",
              "head_stale_before": {"head_stale_reason": "head_sha_mismatch"},
-             "head_sha": "92f0e9d", "trigger": "manual"}}
+             "head_sha": "92f0e9d", "commits_refreshed": true,
+             "commits": [{"sha": "92f0e9d", "...": "..."}], "trigger": "manual"}}
 ```
 
-`refreshed=false` 表示取回时 head 已一致（无 stale）。该入口不写远端、不关闭/重开 PR。
+`refreshed` **仅在 head.sha 真正被替换为新 tip 时为 true**；仅告警不刷新（如 `head_branch_missing`）时为 false。head 重建时还会用 `compare/{base}...{head}` 重取新 tip 的 `commits` 列表（`commits_refreshed=true`，compare 不可用时为 false/null）。该入口不写远端、不关闭/重开 PR。
 
 **触发条件摘要**：同名 head 分支删除重建、首次推送、force-push（push `after` 非零且 ≠ 记录 sha）→ push 事件记录 tip，后续 `pulls get/files` 自动重解析；若自动路径未覆盖（如 provider 分支查询滞后且无 push 记录），调用 `pulls refresh`。
 
@@ -541,7 +544,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 >
 > **Issue #750（单次解析保证）**：`.patch.diff` **恒为裸 diff 文本字符串**（非 JSON 字符串）。平台侧的双重 JSON 编码（patch 字段本身为 `"{\"diff\":\"...\"}"` 字符串）已在代理层 `list_pull_files` 出参归一化中内层解码；裸 diff 字符串按 `{"diff": <raw>}` 包裹。下游**单次** `json.loads(输出)[i]["patch"]["diff"]` 即可直接取到 diff 文本，无需二次解析。
 >
-> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。此时响应形态为 `{"files": [<文件数组>], "stale": {"head_stale": true, "head_stale_reason": "head_sha_mismatch", ..., "diff_refreshed": true|false}}`。head 一致或无法判定时保持既有**纯数组**契约不变。
+> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。**响应 body 恒为文件数组（契约不变）**，失配与刷新状态通过响应头并列携带：`X-PR-Head-Stale: true`、`X-PR-Head-Stale-Reason: head_sha_mismatch|head_branch_missing`、`X-PR-Recorded-Head-Sha`、`X-PR-Remote-Head-Sha`、`X-PR-Diff-Refreshed: true|false`。head 一致或无法判定时不带这些头。
 
 ---
 

@@ -11,18 +11,20 @@
      附加 `stale{head_stale_reason, recorded_head_sha, remote_head_sha}`；
    - `note_push_event` / `push_tip`：push 到达即记录「分支 → 权威 tip」（默认 300s，
      `GRAPE_PR_PUSH_TIP_TTL` 可调），供 provider 分支查询滞后时优先采用。
-2. `event_types.py`：暴露 `push_target_branch` / `push_head_tip` /
-   `push_requires_pr_resync` 三个单点入口（委托 pr_resync，避免口径分叉）。
+2. `event_types.py`：删除未接入生产路径的 `push_target_branch` / `push_head_tip` /
+   `push_requires_pr_resync` 三个薄封装（死代码，仅测试引用）；push 判定单点实现在
+   `pr_resync`，读取侧统一经 `_provider_branch_tip`。
 3. `event_pipeline.run_pipeline`：`event_type == "push"` 时调用 `note_push_event`，
    fail-open（记录失败不阻断事件处理）。
 4. `git_repo_api.py`：
    - `_provider_branch_tip`：push tip 缓存 → branches 列表 → commits?sha 三级解析，
      不确定即返回 None（fail-open，不误标 stale）；
-   - `get_pull`：head.sha 与远端 tip 失配 → `apply_head_sync` 覆盖 head.sha + 告警；
-   - `list_pull_files`：请求前预检 head（失败 fail-open），失配时按 compare 取新 diff
-     并返回 `{files, stale}` 包装；head 一致时保持既有列表契约不变；
-   - 新增 `POST /pulls/{number}/refresh`：非破坏性重解析 head、重算 merge_readiness，
-     返回 `refresh{refreshed, recorded_head_sha, remote_head_sha, ...}`。
+   - `get_pull`：**先** `apply_head_sync` 覆盖 head.sha + 告警，**再**算 merge_readiness；
+     head 重建后重读一次 provider 详情，标记 `mergeable_source`；
+   - `list_pull_files`：请求前预检 head（失败 fail-open），失配时按 compare 取新 diff；
+     **body 恒为文件数组**，失配/刷新状态走响应头（契约兼容）；
+   - 新增 `POST /pulls/{number}/refresh`：非破坏性重解析 head、compare 取新 commits、
+     重算 merge_readiness，返回 `refresh{refreshed, commits_refreshed, commits, ...}`。
 
 ## 关键决策
 
@@ -45,5 +47,7 @@
 ## 风险
 
 - provider 差异（branches/commits 形态）→ 多级兜底 + fail-open。
-- files 失配时响应形态变化 → 仅失配场景包装，常态 list 契约不变，文档注明。
-- 额外查询延迟 → push tip 缓存优先，未命中才查 provider。
+- files 失配告警 → 响应头并列，body 恒为数组，不破坏下游数组解析契约。
+- 额外查询延迟 → push tip / 分支 tip / PR 上下文读侧短窗缓存（进程内）优先，
+  未命中才查 provider；多进程不共享缓存时由远端查询兜底（仅多一次调用）。
+- provider 专有 mergeable 无法本地重算 → 重读 + `mergeable_source` 标注 + refresh 兜底。

@@ -11,14 +11,11 @@
 from unittest.mock import patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 
 from src.api import git_repo_api
 from src.api.git_repo_api import get_pull, list_pull_files, refresh_pull
 from src.domains.runtime.vcs import pr_resync
-from src.domains.runtime.vcs.event_types import (
-    push_head_tip, push_requires_pr_resync, push_target_branch,
-)
 
 _OLD = "f9cc2200000000000000000000000000000000aaaa"
 _NEW = "92f0e9000000000000000000000000000000000000"
@@ -63,10 +60,14 @@ def _fake_vcs(branches=None, files=None, compare=None, commit_404=False,
 
 
 @pytest.fixture(autouse=True)
-def _clear_tips():
+def _clear_caches():
     pr_resync.clear_push_tips()
+    pr_resync.clear_branch_tips()
+    pr_resync.clear_pull_contexts()
     yield
     pr_resync.clear_push_tips()
+    pr_resync.clear_branch_tips()
+    pr_resync.clear_pull_contexts()
 
 
 # ===================== 纯函数：push 判定 =====================
@@ -94,13 +95,6 @@ def test_push_recreate_and_force_push_need_resync():
     assert pr_resync.push_requires_pr_resync(payload, _NEW) is False  # tip 未变
 
 
-def test_event_types_delegate_push_helpers():
-    payload = {"ref": "refs/heads/feat/issue-17", "after": _NEW}
-    assert push_target_branch(payload) == "feat/issue-17"
-    assert push_head_tip(payload) == _NEW
-    assert push_requires_pr_resync(payload, _OLD) is True
-
-
 def test_push_tip_cache_and_expiry(monkeypatch):
     out = pr_resync.note_push_event("gitcode:o/hello", {
         "ref": "refs/heads/feat/issue-17", "after": _NEW})
@@ -110,6 +104,24 @@ def test_push_tip_cache_and_expiry(monkeypatch):
     pr_resync.note_push_event("gitcode:o/hello", {
         "ref": "refs/heads/feat/issue-17", "after": "0" * 40})
     assert pr_resync.push_tip("gitcode:o/hello", "feat/issue-17") == _NEW
+
+
+def test_push_tip_ttl_lazy_and_fail_safe(monkeypatch):
+    # 非法/缺失/非正值都回退默认，不让 import 崩溃（QA：惰性读取 + 容错）
+    monkeypatch.setenv("GRAPE_PR_PUSH_TIP_TTL", "not-a-number")
+    assert pr_resync.push_tip_ttl_seconds() == 300.0
+    monkeypatch.setenv("GRAPE_PR_PUSH_TIP_TTL", "-5")
+    assert pr_resync.push_tip_ttl_seconds() == 300.0
+    monkeypatch.setenv("GRAPE_PR_PUSH_TIP_TTL", "42")
+    assert pr_resync.push_tip_ttl_seconds() == 42.0
+
+
+def test_read_side_branch_and_context_cache():
+    pr_resync.remember_branch_tip("gitcode:o/hello", "feat/x", _NEW)
+    assert pr_resync.cached_branch_tip("gitcode:o/hello", "feat/x") == _NEW
+    ctx = {"head_ref": "feat/x", "remote_sha": _NEW, "unknown": False}
+    pr_resync.remember_pull_context("gitcode:o/hello", 17, ctx)
+    assert pr_resync.cached_pull_context("gitcode:o/hello", 17)["remote_sha"] == _NEW
 
 
 # ===================== head 告警字段 =====================
@@ -167,42 +179,63 @@ def test_get_pull_consistent_head_no_warning():
 
 # ===================== 路由：pulls files =====================
 
-def test_list_pull_files_stale_returns_new_diff_and_warning():
+def test_list_pull_files_stale_keeps_list_shape_and_sets_headers():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
     compare = {"files": [{"filename": "a.py", "patch": {"diff": "new-diff"}}]}
+    response = Response()
     with patch.object(git_repo_api, "_vcs_req",
                       _fake_vcs(branches=branches, compare=compare)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = list_pull_files("o", "hello", 17, page=1, per_page=100,
-                               user={"id": 1}, p="gitcode")
-    assert isinstance(resp, dict)
-    assert resp["stale"]["head_stale_reason"] == "head_sha_mismatch"
-    assert resp["stale"]["diff_refreshed"] is True
-    assert resp["files"][0]["diff"] == "new-diff"
+                               user={"id": 1}, p="gitcode", response=response)
+    # 契约兼容：body 恒为文件数组，失配告警走响应头。
+    assert isinstance(resp, list)
+    assert resp[0]["diff"] == "new-diff"
+    assert response.headers["X-PR-Head-Stale"] == "true"
+    assert response.headers["X-PR-Head-Stale-Reason"] == "head_sha_mismatch"
+    assert response.headers["X-PR-Diff-Refreshed"] == "true"
 
 
 def test_list_pull_files_consistent_keeps_list_shape():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _OLD}}]
     detail = _detail(sha=_OLD)
     files = [{"filename": "a.py", "patch": {"diff": "same-diff"}}]
+    response = Response()
     with patch.object(git_repo_api, "_vcs_req",
                       _fake_vcs(branches=branches, detail=detail, files=files)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = list_pull_files("o", "hello", 17, page=1, per_page=100,
-                               user={"id": 1}, p="gitcode")
+                               user={"id": 1}, p="gitcode", response=response)
     assert isinstance(resp, list)
     assert resp[0]["diff"] == "same-diff"
+    assert "X-PR-Head-Stale" not in response.headers
 
 
 # ===================== 路由：pulls refresh =====================
 
 def test_refresh_pull_reports_and_resyncs():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
-    with patch.object(git_repo_api, "_vcs_req", _fake_vcs(branches=branches)), \
+    compare = {"commits": [{"sha": _NEW}]}
+    with patch.object(git_repo_api, "_vcs_req",
+                      _fake_vcs(branches=branches, compare=compare)), \
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = refresh_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
     assert resp["refresh"]["refreshed"] is True
     assert resp["refresh"]["head_sha"] == _NEW
     assert resp["refresh"]["trigger"] == "manual"
+    assert resp["refresh"]["commits_refreshed"] is True
+    assert resp["refresh"]["commits"][0]["sha"] == _NEW
     assert resp["head"]["sha"] == _NEW
+    assert resp["mergeable_source"] == "provider_snapshot_stale"
     assert "merge_readiness" in resp
+
+
+def test_refresh_pull_branch_missing_is_not_refreshed():
+    # head 分支缺失：只告警不刷新，refreshed 必须为 False（QA 语义修正）。
+    with patch.object(git_repo_api, "_vcs_req",
+                      _fake_vcs(branches=[], commit_404=True)), \
+            patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
+        resp = refresh_pull("o", "hello", 17, user={"id": 1}, p="gitcode")
+    assert resp["refresh"]["refreshed"] is False
+    assert resp["refresh"]["head_stale_before"]["head_stale_reason"] == "head_branch_missing"
+    assert resp["refresh"]["commits_refreshed"] is False
