@@ -1,30 +1,65 @@
-"""Issue #5182 A2：四进程合并契约的组集合必须覆盖基线（防「只挂 legacy」回归）。
+"""Issue #5182 A2：四进程 runs 组端到端门禁（契约覆盖 + 挂载面 + 网关映射）。
 
 背景：`runs` 路由曾只挂 legacy 单进程 `src/api/main.py`，而四进程合并契约经
 `openapi_merge.compose_contract` 聚合 mgmt + event/worker/insight + legacy 片段。
-基线 `contracts/openapi_baseline.json` 由 legacy 全量渲染生成（34 组，含 `runs`），
-于是「仅 legacy 存在」的路由族会让合并结果恒缺组、部署后契约恒降级（fail-open 静默）。
+基线 `contracts/openapi_baseline.json` 含 34 组（含 `runs`），于是「仅 legacy 存在」
+的路由族会让合并结果恒缺组、部署后契约恒降级（fail-open 静默）。
 
 本用例走**生产合并口径**（`compose_contract`，非 legacy 全量渲染
-`scripts/check-openapi-endpoints.build_current_contract`），断言：
-1. 基线 groups ⊆ 合并契约的命令组；
-2. 合并 paths 含 `/api/runs/{run_id}`；
-3. 负控：把 runs 路径从合并结果剔除后，同一子集断言必须失败——保证漏挂载能被拦住。
+`scripts/check-openapi-endpoints.build_current_contract`），断言四层，任一失效即红：
+
+1. **生产门禁**：合并结果必须过 `enforce_contract_integrity`（组双向钉死 + 端点数与
+   基线精确相等）——端点数漂移时用例变红，杜绝「CI 绿、部署降级」；
+2. **组覆盖**：基线 groups ⊆ 合并契约的命令组；
+3. **挂载面**：worker 进程**真实路由表**（`app.routes` → `_registered_pairs`）必须含
+   `/api/runs/{run_id}`。注意：渲染结果不可用于此断言——`openapi.py` 的合并白名单
+   （`_merge_router`）在**每次** `custom_openapi` 渲染里无条件并入 runs schema，连
+   worker 自身 spec 都会被补齐，对「忘记 include_router」完全不敏感；
+4. **网关映射**：在用网关模板的 `/api/runs/` location 必须反代 worker——四进程基线
+   `nginx-grape-cluster.conf` 漏映射时该拓扑 `/api/runs/<hex>` 仍裸 404。
+
+负控：按同一装配口径构造**不含 runs 挂载的 app**（runtime + tasks router，无 runs），
+同一判据必须报缺挂载——保证「下次只挂 legacy / 忘挂 worker」能被拦住。
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 
 import pytest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _BASELINE_PATH = os.path.join(_REPO_ROOT, "contracts", "openapi_baseline.json")
 
+# 在用网关模板（deploy/README.md 表格）：`nginx-grape.conf` 为已废弃三进程布局，不纳入。
+_GATEWAY_TEMPLATES = (
+    "deploy/nginx-grape-cluster.conf",      # 四进程同机部署（基线）
+    "deploy/nginx-grape-four-process.conf",  # 四进程 + 443
+    "deploy/nginx-grape-compose.conf",       # 容器编排内网
+)
+
+_RUNS_ROUTE = ("/api/runs/{run_id}", "GET")
+
+# 真实路由表探针：渲染口径（custom_openapi）会被 openapi.py 的合并白名单无条件补齐
+# runs schema，不能用于挂载断言；app.routes 才是 worker 实际挂载面。
+_WORKER_ROUTES_TPL = (
+    "import json,sys;"
+    "from importlib import import_module;"
+    "from src.api.openapi import _registered_pairs;"
+    "m=import_module(sys.argv[1]);"
+    "print(json.dumps(sorted(_registered_pairs(m.app))))"
+)
+
+
+def _baseline() -> dict:
+    with open(_BASELINE_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
 
 def _baseline_groups() -> set:
-    with open(_BASELINE_PATH, encoding="utf-8") as f:
-        return set(json.load(f).get("groups") or [])
+    return set(_baseline().get("groups") or [])
 
 
 def _missing_groups(merged: dict) -> set:
@@ -39,15 +74,54 @@ def merged_contract():
     from src.api import openapi_merge
 
     # CI 若带 GRAPE_PROCESS_ROLE=worker/event/insight，compose_contract 会短路成自身 spec；
-    # 本门禁必须走 mgmt 合并路径，显式以 mgmt 口径渲染。
-    original_role = openapi_merge._ROLE
-    openapi_merge._ROLE = "mgmt"
+    # 本门禁必须走 mgmt 合并路径，显式以 mgmt 口径渲染。用 MonkeyPatch 而非直写模块全局，
+    # 避免 xdist 并发下全局泄漏（QA 复审 Nit）。
+    mp = pytest.MonkeyPatch()
+    mp.setattr(openapi_merge, "_ROLE", "mgmt")
     try:
         from src.api.grape_server import app as mgmt_app
 
         return openapi_merge.compose_contract(mgmt_app)
     finally:
-        openapi_merge._ROLE = original_role
+        mp.undo()
+
+
+@pytest.fixture(scope="module")
+def worker_route_pairs():
+    """worker 进程真实路由表（子进程装配，避免与 mgmt app 在同进程串味）。"""
+    return _mounted_pairs_of_worker()
+
+
+def _mounted_pairs_of_worker() -> set[tuple[str, str]]:
+    proc = subprocess.run(
+        [sys.executable, "-c", _WORKER_ROUTES_TPL, "src.api.grape_worker_server"],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        timeout=120,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+    assert proc.returncode == 0, (
+        "worker 进程装配失败，无法断言挂载面（fail-closed）："
+        + (proc.stderr or b"").decode(errors="replace")[-800:]
+    )
+    return {(str(p), str(m).upper()) for p, m in json.loads(proc.stdout or "[]")}
+
+
+def _missing_runs_mount(pairs) -> bool:
+    """挂载判据：路由表里没有 GET /api/runs/{run_id} 即判缺挂载。"""
+    return _RUNS_ROUTE not in {(str(p), str(m).upper()) for p, m in pairs}
+
+
+def test_merged_contract_passes_production_gate(merged_contract):
+    """生产门禁口径：合并结果必须过 `enforce_contract_integrity`（端点数精确相等）。"""
+    from src.api.openapi import enforce_contract_integrity
+
+    report = enforce_contract_integrity(merged_contract)
+    assert report["complete"], report
+    assert report["endpoint_count"] == _baseline()["endpoint_count"], (
+        "合并契约端点数与基线不一致——有意增删端点须走 "
+        "`scripts/regenerate_openapi.py --update-baseline --reason`，否则部署仍降级"
+    )
 
 
 def test_merged_contract_covers_all_baseline_groups(merged_contract):
@@ -64,14 +138,45 @@ def test_merged_contract_contains_runs_status_path(merged_contract):
     )
 
 
-def test_gate_rejects_contract_without_runs_negative_control(merged_contract):
-    """负控：剔除 runs 路径后必须判定缺组——证明上面的断言能在漏挂载时变红。"""
-    copy = json.loads(json.dumps(merged_contract))
-    copy["paths"] = {
-        p: ops for p, ops in (copy.get("paths") or {}).items()
-        if not p.startswith("/api/runs")
-    }
-    missing = _missing_groups(copy)
-    assert "runs" in missing, (
-        "门禁未能识别缺失的 runs 组——防回归用例失效"
+def test_worker_process_mounts_runs_router(worker_route_pairs):
+    """挂载级断言：worker 真实路由表必须含 GET /api/runs/{run_id}。
+
+    渲染口径（`render_peer_spec`）被合并白名单无条件补齐 runs schema，删掉
+    `app.include_router(runs.router)` 后仍然「有 runs」，挡不住原始故障；路由表是
+    唯一挂载面证据。
+    """
+    assert not _missing_runs_mount(worker_route_pairs), (
+        "worker 进程未挂载 runs 路由（src/api/grape_worker_server.py 缺 "
+        "`app.include_router(runs.router)`）——四进程部署 /api/runs/<id> 将裸 404"
+    )
+
+
+def test_mount_gate_negative_control_assembly_without_runs():
+    """负控：按 worker 装配口径构造**不含 runs 挂载**的 app，同一判据必须报缺。"""
+    from fastapi import FastAPI
+
+    from src.api.openapi import _registered_pairs
+    from src.domains.runtime.routes import runtime, tasks
+
+    app = FastAPI()
+    app.include_router(runtime.router)
+    app.include_router(tasks.router)  # 与 worker 同口径，仅缺 runs
+    assert _missing_runs_mount(_registered_pairs(app)), (
+        "负控失效：无 runs 挂载的装配未被判缺——挂载断言无法拦住「忘挂 worker」回归"
+    )
+
+
+@pytest.mark.parametrize("rel", _GATEWAY_TEMPLATES)
+def test_gateway_template_routes_runs_to_worker(rel):
+    """在用网关模板必须把 `/api/runs/` 反代到 worker（漏改一份 = 该拓扑裸 404）。"""
+    with open(os.path.join(_REPO_ROOT, rel), encoding="utf-8") as f:
+        conf = f.read()
+    assert "location /api/runs/" in conf, (
+        f"{rel} 缺 `location /api/runs/`——/api/runs/<id> 会落兜底 location / 到 mgmt 裸 404"
+    )
+    block = conf.split("location /api/runs/", 1)[1].split("}", 1)[0]
+    upstream = [ln for ln in block.splitlines() if "proxy_pass" in ln]
+    assert upstream, f"{rel} 的 /api/runs/ location 缺 proxy_pass"
+    assert "worker" in upstream[0].lower(), (
+        f"{rel} 的 /api/runs/ proxy_pass 未指向 worker：{upstream[0].strip()}"
     )
