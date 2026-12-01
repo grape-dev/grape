@@ -250,3 +250,62 @@ def test_gateway_gate_rejects_commented_out_runs_mapping():
         if dp._normalized_pattern(loc).startswith("/api/runs")
     ]
     assert not runs_locs, "整块注释掉的 /api/runs/ location 必须判为不在场"
+
+
+# ---------------------------------------------------------------- I-2：门禁对挂载面敏感
+
+def _synthetic_compose(monkeypatch, peer_specs: list[dict]) -> dict:
+    """按生产口径装配一份小规模合并契约（不启动真实 app、不起子进程）。"""
+    from src.api import openapi, openapi_merge
+
+    own = {"paths": {"/api/runs/{run_id}": {"get": {"operationId": "runs_status"}}}}
+    monkeypatch.setattr(openapi_merge, "_ROLE", "mgmt")
+    monkeypatch.setattr(
+        openapi, "custom_openapi",
+        lambda app, check_baseline=True: json.loads(json.dumps(own)))
+    monkeypatch.setattr(
+        openapi, "legacy_only_contract_spec", lambda: {"paths": {}})
+    specs = [json.loads(json.dumps(s)) for s in peer_specs]
+    monkeypatch.setattr(
+        openapi_merge, "render_peer_spec", lambda module, timeout=120.0: specs.pop(0))
+
+    class _App:
+        openapi_schema = None
+
+    return openapi_merge.compose_contract(_App())
+
+
+def test_merged_contract_prunes_whitelisted_group_the_peer_does_not_mount(monkeypatch):
+    """I-2 敏感性：worker 真实路由表没有 /api/runs 时，合并契约必须剔除该组。
+
+    修复前：白名单只并 schema，删掉 worker 的 include_router 后合并契约仍然完整，
+    生产门禁（端点数精确相等）不报警，只有单元测试能拦。
+    """
+    from src.api.openapi import ContractDegradedError, enforce_contract_integrity
+
+    from src.api import openapi_merge
+
+    # 装配顺序同 ENTRY_MODULES：event / worker / insight
+    peers = [
+        {"paths": {}, "x-routes": [["/api/a2a/dispatch", "POST"]]},    # event
+        {"paths": {}, "x-routes": [["/api/runtime/health", "GET"]]},   # worker：没挂 runs
+        {"paths": {}, "x-routes": [["/api/obs/metrics", "GET"]]},      # insight
+    ]
+    merged = _synthetic_compose(monkeypatch, peers)
+    assert "/api/runs/{run_id}" not in (merged.get("paths") or {})
+    assert merged["info"][openapi_merge.X_MOUNT_MISSING] == ["/api/runs -> worker"]
+    with pytest.raises(ContractDegradedError) as exc:
+        enforce_contract_integrity(merged)
+    assert "runs" in str(exc.value)
+
+
+def test_merge_keeps_whitelisted_group_when_peer_routes_are_unknown(monkeypatch):
+    """fail-open 口径：peer 没带回路由表（旧版本 peer / 测试替身）时不剔除。
+
+    校验缺失不等于缺挂载——不能因为拿不到路由表就把契约判降级。
+    """
+    from src.api import openapi_merge
+
+    merged = _synthetic_compose(monkeypatch, [{"paths": {}}, {"paths": {}}, {"paths": {}}])
+    assert "/api/runs/{run_id}" in (merged.get("paths") or {})
+    assert openapi_merge.X_MOUNT_MISSING not in (merged.get("info") or {})

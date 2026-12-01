@@ -351,3 +351,16 @@ def test_readme_worker_port_table_matches_fact_source():
     assert "38082" not in four_proc_row, four_proc_row
     ss_line = next(line for line in table.splitlines() if "ss -ltnp" in line)
     assert worker_port in ss_line, ss_line
+
+
+def test_deprecated_three_process_conf_emits_no_presence_warnings():
+    """在场性校验只适用四进程拓扑：废弃三进程布局不得冒出「缺 location」WARN。
+
+    该文件（[DEPRECATED] 38080–38082）自身没有 /api/chat、/api/dashboard 等前缀，
+    这些请求本就落单入口兜底 location /，按四进程口径点名会产生 6 条不可执行的告警。
+    """
+    text = (ROOT / "deploy" / "nginx-grape.conf").read_text(encoding="utf-8")
+    c = dp.check_upstream_role(
+        text, ports=dp.parse_ports("mgmt=38080,event=38081,worker=38082,insight=38083"))
+    assert c.ok, c.detail
+    assert "缺 location" not in c.detail
