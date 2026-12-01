@@ -434,9 +434,30 @@ def _looks_like_gateway(text: str) -> bool:
 _DEPRECATED_LAYOUT_MARKERS = ("[DEPRECATED]", "三进程 38080-38082", "three-process 38080-38082")
 
 
+def _header_comment_lines(text: str) -> list[str]:
+    """文件头「指令区」的列 0 注释行（首个 server 块之前的顶层注释）。
+
+    Issue #5182 QA 复审 I-5：废弃标记只认**文件头声明**。按全文子串判定时，四进程模板
+    只要在正文注释里提到「历史上的三进程布局」，整份文件就会被跳过在场性校验——该项
+    门禁对该文件静默失效。缩进注释（server/location 体内）同样不算声明：那是解释，
+    不是布局自述。
+    """
+    lines: list[str] = []
+    for raw in text.splitlines():
+        if re.match(r"^\s*server\s*\{", raw):
+            break
+        if raw.startswith("#"):
+            lines.append(raw)
+    return lines
+
+
 def _is_deprecated_three_process(text: str) -> bool:
     """该网关文件是否属于已废弃的三进程布局（在场性校验不适用）。"""
-    return any(marker in text for marker in _DEPRECATED_LAYOUT_MARKERS)
+    return any(
+        marker in line
+        for line in _header_comment_lines(text)
+        for marker in _DEPRECATED_LAYOUT_MARKERS
+    )
 
 
 @dataclass
