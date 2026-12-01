@@ -86,7 +86,6 @@
     "scene_tags_empty": "Select at least one scene",
     "scene_tags_roles": "Available roles: {{roles}}",
     "alias_prompt": "Enter alias (leave empty to clear):",
-    "repo_key_prompt": "Enter target repo (e.g. owner/repo):",
     "local_skill_list": "Local Skill List",
     "skill_count_paren": "({{count}})",
     "description": "Description",

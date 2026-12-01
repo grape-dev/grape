@@ -86,7 +86,6 @@
     "scene_tags_empty": "请至少选择一个场景",
     "scene_tags_roles": "可选角色：{{roles}}",
     "alias_prompt": "输入别名（留空清除）：",
-    "repo_key_prompt": "请输入目标仓库全名（如 owner/repo）：",
     "local_skill_list": "本地 Skill 列表",
     "skill_count_paren": "（{{count}} 个）",
     "description": "描述",
