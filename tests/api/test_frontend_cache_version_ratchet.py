@@ -19,9 +19,9 @@ APP = Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend"
 # 页面 → {模块: 冻结版本}（2026-11-13 缓存版本回填/统一后快照）
 FROZEN = {
     'index.html': {
-        'account-view.js': '72',
+        'account-view.js': '73',
         'agent-view.js': '55',
-        'all-views.css': '125',
+        'all-views.css': '126',
         'api.js': '46',
         'app.css': '12',
         'app.js': '344',
@@ -167,7 +167,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('125', 'd31c9f5d37148349')
+ALL_VIEWS = ('126', 'ee8fec0d354783c9')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
