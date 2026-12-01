@@ -13886,3 +13886,102 @@ register_migration(
     fn=_fn_add_obs_track_node_kind,
     post_check=_postcheck_obs_track_node_kind,
 )
+
+
+# ===== 埋点收数（grape-track）：7 张表的字段注释补齐 =====
+# 背景：最早的建表语句没写列注释，`SHOW FULL COLUMNS` 里 Comment 列为空——外部验证看得到表、
+# 读不懂字段（node_kind / anon / sample_rate / day 这些不自明）。新装库由 track/ddl.py 的建表语句
+# 自带 COMMENT；存量库（含本地与各环境既有库）由本条按 information_schema 的**现状定义**重建列并挂注释，
+# 避免为了加注释而按 DDL 文本重写类型（ASS 会丢 DEFAULT / 排序规则）。
+# SQLite 无列注释语法：直接跳过（不报错）。
+# 取号 202611300012：紧随 202611300011（同批埋点），源内与该库台账均未占用。
+def _rebuild_column_def_for_comment(row) -> str:
+    """按 information_schema 现状还原列定义（MODIFY COLUMN 必须给全类型，不能只给注释）。"""
+    name, col_type, nullable, default, extra, collation = row
+    parts = [f"`{name}`", col_type]
+    low = col_type.lower()
+    if collation and ("char" in low or "text" in low or low.startswith("enum") or low.startswith("set")):
+        parts.append(f"COLLATE {collation}")
+    parts.append("NULL" if nullable == "YES" else "NOT NULL")
+    extra_u = (extra or "").upper()
+    if default is not None:
+        d = str(default)
+        if "DEFAULT_GENERATED" in extra_u or "(" in d:
+            # 表达式默认值（如 cast(now() as char charset utf8mb4)）必须带括号，否则 1064
+            parts.append(f"DEFAULT {d}" if d.startswith("(") and d.endswith(")") else f"DEFAULT ({d})")
+        else:
+            parts.append("DEFAULT '" + d.replace("'", "''") + "'")
+    if "AUTO_INCREMENT" in extra_u:
+        parts.append("AUTO_INCREMENT")
+    elif "ON UPDATE" in extra_u:
+        parts.append(extra_u)
+    return " ".join(parts)
+
+
+def _fn_add_track_column_comments() -> None:
+    from src.domains.insight.track.ddl import column_comments
+    from src.kernel.mysql_compat import get_db_backend
+
+    if get_db_backend() != "mysql":
+        log.info("202611300012: 非 MySQL 后端（SQLite 无列注释），跳过")
+        return
+    want = column_comments()
+    with db_lock:
+        c = db.cursor()
+        for table, cols in want.items():
+            if not _table_present(c, table):
+                # 表还没建（202611300010 负责）；这里不报错，post_check 同样放行
+                log.info(f"202611300012: {table} 不在本库，跳过补注释")
+                continue
+            c.execute(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, "
+                "COLLATION_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+                (table,),
+            )
+            rows = {r[0]: tuple(r) for r in c.fetchall()}
+            todo = [(n, rows[n]) for n in cols if n in rows and not (rows[n][6] or "").strip()]
+            for name, row in todo:
+                c.execute(
+                    f"ALTER TABLE `{table}` MODIFY COLUMN "
+                    f"{_rebuild_column_def_for_comment(row[:6])} "
+                    f"COMMENT '{cols[name].replace(chr(39), chr(39) * 2)}'"
+                )
+            if todo:
+                log.info(f"202611300012: {table} 补列注释 {len(todo)} 个")
+        db.commit()
+
+
+def _postcheck_track_column_comments() -> None:
+    from src.domains.insight.track.ddl import column_comments
+    from src.kernel.mysql_compat import get_db_backend
+
+    if get_db_backend() != "mysql":
+        return
+    want = column_comments()
+    with db_lock:
+        c = db.cursor()
+        for table, cols in want.items():
+            if not _table_present(c, table):
+                continue
+            c.execute(
+                "SELECT COLUMN_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+                (table,),
+            )
+            have = {r[0]: (r[1] or "").strip() for r in c.fetchall()}
+            missing = [n for n in cols if n in have and not have[n]]
+            if missing:
+                raise RuntimeError(
+                    f"202611300012 post_check 未收敛：{table} 缺列注释 {missing}（不盖章，下次启动重试）")
+    log.info("202611300012 post_check 通过：7 张埋点表字段注释齐全")
+
+
+register_migration(
+    version="202611300012",
+    name="track-column-comments",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_add_track_column_comments,
+    post_check=_postcheck_track_column_comments,
+)

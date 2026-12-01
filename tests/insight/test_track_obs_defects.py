@@ -104,6 +104,34 @@ def test_node_kind_empty_when_no_node():
     assert row[_col("node_kind")] == ""
 
 
+# ── 字段注释（202611300012）────────────────────────────────────
+def test_every_track_column_has_comment():
+    """7 张表的每一列都必须在单一来源里带注释（MySQL 可读；SQLite 由 _strip_column_comments 剥离）。"""
+    from src.domains.insight.track import ddl as track_ddl
+
+    comments = track_ddl.column_comments()
+    for table, ddl in track_ddl.OBS_TRACK_DDL_LIST:
+        assert "COMMENT" not in ddl.upper(), f"{table} 的 DDL 在 SQLite 后端不应保留 COMMENT"
+        assert comments[table], f"{table} 没解析出任何列注释"
+        assert len(comments[table]) >= 4
+
+
+def test_mysql_form_keeps_comments():
+    """MySQL 形态必须保留列注释，否则上线后库里的字段含义又变回空白。"""
+    from src.domains.insight.track import ddl as track_ddl
+
+    for raw in (
+        track_ddl._OBS_TRACK_EVENT_DDL_MYSQL,
+        track_ddl._OBS_TRACK_UV_DAY_DDL_MYSQL,
+        track_ddl._OBS_TRACK_ROLLUP_DDL_MYSQL,
+        track_ddl._OBS_TRACK_DIM_REPO_DDL_MYSQL,
+        track_ddl._OBS_TRACK_DIM_NODE_DDL_MYSQL,
+        track_ddl._OBS_TRACK_EVENT_CATALOG_DDL_MYSQL,
+        track_ddl._OBS_TRACK_INGEST_REJECT_DDL_MYSQL,
+    ):
+        assert "COMMENT '" in raw
+
+
 # ── P0-3 限流状态有界 + 可清理 ─────────────────────────────────
 def test_limit_state_bounded_and_sweepable():
     routes._buckets.clear()
