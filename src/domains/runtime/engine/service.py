@@ -1532,6 +1532,20 @@ def _fail_task_selector(c, task_id: str, reason: str):
             pass
 
 
+def _table_columns_if_cached(table: str):
+    """只读列缓存：命中返回列集合，未命中返回 None（不触发查询、不进锁）。
+
+    2026-12-01 db_lock 排队事故：claim 前置阶段原来为了读一次「有没有 event_type 列」
+    就无条件 `with db_lock:`——而该缓存在进程内早已填好，这次进锁纯属把每次 claim
+    都排进进程锁队列（claim 当时占进程锁 33%，锁几乎无空闲）。命中缓存走本函数，
+    一次锁都不进；未命中才由调用方进锁查一次。
+    """
+    from src.kernel import db_registry as _dbr
+    if (id(db), _dbr.uses_own_dsn("runtime")) != _TABLE_COLS_CACHE_DB_ID:
+        return None
+    return _TABLE_COLS_CACHE.get(table)
+
+
 def _table_columns(table: str) -> set:
     """表实际存在的列（PRAGMA，进程内缓存）。
 
@@ -3862,8 +3876,13 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
             log.debug(f"claim_by_tag: user scope uid resolve failed: {_ue}")
             _uid = 0
     # Lock contract：_table_columns 要求调用方持锁（PRAGMA/SHOW COLUMNS，仅首次查，之后进程内缓存）
-    with db_lock:
-        _has_event_type = "event_type" in _table_columns("agent_tasks")
+    # 2026-12-01：缓存命中时不进锁（每次 claim 都白排一次队）；未命中才在锁内查一次。
+    _cols_cached = _table_columns_if_cached("agent_tasks")
+    if _cols_cached is not None:
+        _has_event_type = "event_type" in _cols_cached
+    else:
+        with db_lock:
+            _has_event_type = "event_type" in _table_columns("agent_tasks")
     plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name, "uid": _uid,
             "has_event_type": _has_event_type, "candidates": None}
     if expected_task_id is not None:
@@ -4046,33 +4065,35 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             # 只允许「探活 ok」或「带 worker_version 的真实执行器」认领。
             # 列探测分两步做：老库/SQLite 测试 schema 可能还没有 worker_version 列，
             # 缺列时按"未知执行器"处理（只挡 pending/failed），不让整条 claim 失败。
+            # 2026-12-01 db_lock 排队事故：原来对同一个 agent_runtimes 行连发 4 条单行
+            # SELECT（probe/backend_status/worker_version/max_concurrent），每条都是一次
+            # 锁内往返；现在优先合成一条读回全部字段。旧库/测试替身缺列时退回窄查询
+            # （绝不因为缺一列就把整条闸门判成「不可信执行器」）。
+            _probe_status = ""
+            _cred_id, _installed, _healthy = 0, False, False
+            _backend_status, _worker_version, _max_concurrent = "", "", None
             try:
-                c.execute("SELECT probe_status, credential_id, installed, healthy "
-                          "FROM agent_runtimes WHERE id=?", (runtime_id,))
+                c.execute(
+                    "SELECT probe_status, credential_id, installed, healthy, "
+                    "COALESCE(backend_status,''), worker_version, max_concurrent "
+                    "FROM agent_runtimes WHERE id=?", (runtime_id,))
                 _pv = c.fetchone()
-                _probe_status = (_pv[0] or "") if _pv else ""
-                _cred_id = (_pv[1] or 0) if _pv else 0
-                _installed = bool(_pv[2]) if _pv else False
-                _healthy = bool(_pv[3]) if _pv else False
             except Exception:
-                _probe_status = ""
-                _cred_id, _installed, _healthy = 0, False, False
-            # 存量库/测试独立 schema 可能没有 backend_status 列 → 缺列按 unknown 放行
-            _backend_status = ""
-            try:
-                _bs_row = c.execute(
-                    "SELECT COALESCE(backend_status,'') FROM agent_runtimes WHERE id=?",
-                    (runtime_id,)).fetchone()
-                _backend_status = (_bs_row[0] or "") if _bs_row else ""
-            except Exception:
-                _backend_status = ""
-            _worker_version = ""
-            try:
-                c.execute("SELECT worker_version FROM agent_runtimes WHERE id=?", (runtime_id,))
-                _wv = c.fetchone()
-                _worker_version = (_wv[0] or "") if _wv else ""
-            except Exception:
-                pass
+                _pv = None
+                try:
+                    c.execute("SELECT probe_status, credential_id, installed, healthy "
+                              "FROM agent_runtimes WHERE id=?", (runtime_id,))
+                    _pv = c.fetchone()
+                except Exception:
+                    _pv = None
+            if _pv:
+                _probe_status = _pv[0] or ""
+                _cred_id = _pv[1] or 0
+                _installed = bool(_pv[2])
+                _healthy = bool(_pv[3])
+                _backend_status = (_pv[4] or "") if len(_pv) > 4 else ""
+                _worker_version = (_pv[5] or "") if len(_pv) > 5 else ""
+                _max_concurrent = _pv[6] if len(_pv) > 6 else None
             if not _has_verified_executor(_probe_status, _worker_version,
                                           credential_id=_cred_id,
                                           installed=_installed, healthy=_healthy,
@@ -4103,12 +4124,16 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             # 废弃 engine_capabilities.max_concurrent，统一走 agent_runtimes.max_concurrent
             # 方案 D（2026-10-18）：满载判定以真实 running/dispatched COUNT 为事实源（covering 索引），
             # 不再读 busy_slots 列——busy_slots 仅为展示快照，僵尸残留不阻塞认领。
-            c.execute(
-                "SELECT max_concurrent FROM agent_runtimes WHERE id=?",
-                (runtime_id,)
-            )
-            rt_row = c.fetchone()
-            if rt_row and rt_row[0] and _real_active_count(c, runtime_id) >= rt_row[0]:
+            if _max_concurrent is None:
+                # 老库/测试替身缺列回退：单独取一次 max_concurrent（原口径）
+                _mc_row = c.execute(
+                    "SELECT max_concurrent FROM agent_runtimes WHERE id=?",
+                    (runtime_id,)).fetchone()
+                _max_concurrent = _mc_row[0] if _mc_row else None
+            # 2026-12-01 db_lock 排队事故：真实 active 只算这一次；认领成功后 busy_slots
+            # 快照直接写 _active_before+1（同一临界区同一事务，中间不可能插入别的写）。
+            _active_before = _real_active_count(c, runtime_id)
+            if _max_concurrent and _active_before >= int(_max_concurrent):
                 return None  # 引擎已满载（真实 active >= max_concurrent）
 
             # 3. 候选解析（2026-11-30：枚举已在锁外完成，锁内只做身份/守卫/原子 UPDATE）
@@ -4286,7 +4311,13 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                     except Exception as _bhe:
                         log.debug(f"claim_by_tag: half-open mark failed for {runtime_id}: {_bhe}")
                     # 方案 D：busy_slots 降级为展示快照，这里重算为真实 active 数（决策已用 _real_active_count）
-                    refresh_busy_snapshot(runtime_id, cursor=c)
+                    # 2026-12-01 db_lock 排队事故：刚认领的这行必占一个槽，真实 active
+                    # = 认领前计数 + 1；直接写快照，省掉锁内第二次 COUNT 往返。
+                    try:
+                        c.execute("UPDATE agent_runtimes SET busy_slots=? WHERE id=?",
+                                  (_active_before + 1, runtime_id))
+                    except Exception as _bs_e:  # noqa: BLE001 - 快照刷新失败不影响认领
+                        log.debug(f"claim_by_tag: busy snapshot refresh failed for {runtime_id}: {_bs_e}")
                     # 方案 E：真正被引擎认领才把事件置 running（入队时是 pending）
                     try:
                         c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
@@ -5465,20 +5496,21 @@ def task_owned_by_credential(task_id, credential_id) -> tuple:
     try:
         with db_lock:
             c = _rt_db.cursor()
+            # 2026-12-01 db_lock 排队事故：原来分两条单行读（agent_tasks → agent_runtimes），
+            # 现在一条 JOIN 取齐，锁内往返从 2 次降到 1 次。语义逐字段等价。
             row = c.execute(
-                "SELECT runtime_id FROM agent_tasks WHERE id=?",
+                "SELECT t.runtime_id, r.credential_id "
+                "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
+                "WHERE t.id=?",
                 (task_id,)).fetchone()
             if not row:
                 return False, "task_not_found"
             _rid = int(row[0] or 0)
             if _rid <= 0:
                 return False, "no_engine_bound"
-            _cr = c.execute(
-                "SELECT credential_id FROM agent_runtimes WHERE id=?",
-                (_rid,)).fetchone()
-            if not _cr:
+            if row[1] is None:
                 return False, "runtime_not_found"
-            _cid = int(_cr[0] or 0)
+            _cid = int(row[1] or 0)
             _caller = int(credential_id or 0)
             if _cid and _caller and _cid != _caller:
                 return False, "credential_mismatch"
@@ -5870,7 +5902,7 @@ def peek_next_seq(task_id) -> int:
         return (c.fetchone()[0] or 0) + 1
 
 
-def report_messages(task_id, messages, seq_start: int | None = None) -> dict | None:
+def report_messages(task_id, messages, seq_start: int | None = None, task: dict | None = None) -> dict | None:
     """批量执行消息 → append_event_archive_log（M1 落档，脱敏）+ task_messages 结构化落库 + 实时 fanout
 
     seq_start（Issue #975）：路由层同步预定的批次 seq 起点（peek_next_seq 预留）。
@@ -5881,7 +5913,8 @@ def report_messages(task_id, messages, seq_start: int | None = None) -> dict | N
     无可落库消息返回 None。落库异常时返回 {}（调用方不得当作成功范围）。
     非 dict 消息不计入 seq 消耗与回执（与 insert 跳过行为一致，杜绝假回执）。
     """
-    task = get_task(task_id)
+    # 2026-12-01 db_lock 排队事故：路由层已读过任务行时透传复用，省掉这里再读一次。
+    task = task or get_task(task_id)
     if not task:
         return
     # 逐步日志前缀：task + 非空的 seq/issue/agent/repo，与 worker 侧（agent.py _esq）对齐便于定位
@@ -8732,17 +8765,19 @@ async def _ingestion_loop():
 _ASYNC_REPORT_QUEUE = None
 
 
-def enqueue_async_report(kind: str, task_id: str, payload, seq_start: int | None = None) -> dict | None:
+def enqueue_async_report(kind: str, task_id: str, payload, seq_start: int | None = None,
+                         task: dict | None = None) -> dict | None:
     """异步回报入队（队列满降级同步，不丢数据）。seq_start：Issue #975 批次 seq 预留起点。
 
     返回（QA 复审，Spec #1）：同步兜底路径返回 report_messages 的实际落库回执
     （dict）；走异步队列时返回 None（实际回执以服务端 report_messages 日志为准）。
+    task：路由层已读到的任务行，同步兜底时透传，避免 report_messages 再读一次。
     """
     q = _ASYNC_REPORT_QUEUE
     if q is None:
         # 队列未启动 → 同步兜底
         if kind == "messages":
-            return report_messages(task_id, payload, seq_start=seq_start)
+            return report_messages(task_id, payload, seq_start=seq_start, task=task)
         elif kind == "progress":
             report_progress(task_id, payload)
             return None
@@ -8753,7 +8788,7 @@ def enqueue_async_report(kind: str, task_id: str, payload, seq_start: int | None
     except Exception:
         # 队列满：同步降级
         if kind == "messages":
-            return report_messages(task_id, payload, seq_start=seq_start)
+            return report_messages(task_id, payload, seq_start=seq_start, task=task)
         elif kind == "progress":
             report_progress(task_id, payload)
         return None

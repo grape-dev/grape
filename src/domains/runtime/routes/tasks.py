@@ -883,7 +883,10 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
             # （此前传裸字符串 repo_key，`repo_keys + params` 直接 TypeError 被吞，
             # events_count/latest_event 恒空）；Issue #4162（QA P2-2）语义由助手统一承接
             # （读失败→events_read_error 标识，不把 DB 抖动说成「没有事件」）。
-            group = _group_events_by_issue([_repo])
+            # 2026-12-01 db_lock 长持锁事故：此前只传 repo_keys → 在锁内扫全仓事件
+            # （grape 实测 14384 行 / 3686 个 issue，单次持锁 873ms）。这里只要本 issue
+            # 的事件，按 Issue #542 的 numbers 入参收窄（实测 1ms），归组键与取值口径不变。
+            group = _group_events_by_issue([_repo], [_num])
             if _group_read_failed(group):
                 task["events_read_error"] = True
             evs = _issue_group_events(group, [_repo], _num) or []
