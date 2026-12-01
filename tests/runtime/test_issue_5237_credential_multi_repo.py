@@ -9,6 +9,7 @@
 6) 三作用域兼容（global/user 语义不变；repo→user 切换后集合清理）。
 """
 import pytest
+from fastapi import HTTPException
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime import public as rtp
@@ -19,9 +20,19 @@ from src.domains.runtime.migrations.credential_multi_repo_bindings import (
 from src.domains.mgmt.routes.settings import (
     _make_visible_credential_fn,
     change_credential_scope,
+    create_runtime_credential,
+    update_credential_repos,
     CredScopeBody,
+    CredReposBody,
+    RuntimeCredBody,
 )
 from src.domains.runtime.engine.engine_select import query_engines
+from src.domains.runtime.engine.service import (
+    _claim_candidate_sql,
+    _claim_candidates_fifo,
+    _claim_repo_match,
+    _claim_repo_set,
+)
 
 
 _PREFIX = "t5237-"
@@ -33,16 +44,43 @@ def _clean_rows():
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM agent_runtimes WHERE name LIKE ?", (_PREFIX + "%",))
+            c.execute("DELETE FROM agent_tasks WHERE id LIKE ?", ("t5237-%",))
             c.execute(
                 "DELETE FROM runtime_credential_repos WHERE credential_id IN "
                 "(SELECT id FROM runtime_credentials WHERE name LIKE ?)", (_PREFIX + "%",)
             )
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE ?", (_PREFIX + "%",))
+            c.execute("DELETE FROM user_repos WHERE user_id IN "
+                      "(SELECT id FROM grape_accounts WHERE username LIKE ?)", (_PREFIX + "%",))
+            c.execute("DELETE FROM grape_accounts WHERE username LIKE ?", (_PREFIX + "%",))
             db.commit()
 
     _purge()
     yield
     _purge()
+
+
+def _seed_user(username_suffix, repos):
+    """给调用方建一个已加入指定仓库的账号（授权校验读 user_repos）。
+
+    返回可直接塞进 ``user`` dict 的 {id, username}；用 ``_PREFIX`` 便于用例清理。
+    """
+    uid = _PREFIX + "u-" + username_suffix
+    username = _PREFIX + username_suffix
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO grape_accounts "
+            "(id, username, email, password_hash, status) VALUES (?,?,?,?,1)",
+            (uid, username, username + "@example.test", ""),
+        )
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
+        for repo in repos:
+            key = repo if ":" in repo else "gitcode:" + repo
+            c.execute("INSERT INTO user_repos (user_id, repo_key, is_join) VALUES (?,?,1)",
+                      (uid, key))
+        db.commit()
+    return {"id": uid, "username": username, "auth_type": "jwt", "org_id": ""}
 
 
 def _mk_cred(name_suffix, scope="repo", owner_id="", owner_name="alice",
@@ -193,8 +231,8 @@ def test_query_engines_repo_scope_resolves_bound_set():
 
 # ── 6. 三作用域兼容 ─────────────────────────────────────────────────────────
 def test_scope_change_to_repo_multi_then_user_clears_bindings():
-    cid = _mk_cred("scope", scope="user", owner_id="", owner_name="alice")
-    user = {"id": 900001, "username": "alice", "auth_type": "jwt", "org_id": "0"}
+    user = _seed_user("alice", ["acme/a", "acme/b"])
+    cid = _mk_cred("scope", scope="user", owner_id="", owner_name=user["username"])
 
     change_credential_scope(
         str(cid), CredScopeBody(scope="repo", repo_key="acme/a",
@@ -208,8 +246,8 @@ def test_scope_change_to_repo_multi_then_user_clears_bindings():
     row = _cred_row(cid)
     assert row[2] == "user"
 
-    vis = _make_visible_credential_fn("alice", set())
-    assert vis(cid, "user", "alice", "", "") is True
+    vis = _make_visible_credential_fn(user["username"], set())
+    assert vis(cid, "user", user["username"], "", "") is True
     assert vis(cid, "user", "bob", "", "") is False
 
 
@@ -218,3 +256,158 @@ def test_global_scope_unaffected_by_bindings():
     vis = _make_visible_credential_fn("anyone", set(), repo_filter="acme/z")
     assert vis(cid, "global", "", "", "") is True
     assert rtp.credential_repo_keys(cid) == []
+
+
+# ── 7. 认领候选（多仓 / 空集合 / 跨平台前缀）────────────────────────────────
+def _mk_task(suffix, repo_key, event_seq):
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_tasks WHERE id=?", ("t5237-" + suffix,))
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, repo_key, "
+            "agent_type, pool_tag, status, prompt, created_at) "
+            "VALUES (?,?,0,?,?,?,?,'queued','x', datetime('now'))",
+            ("t5237-" + suffix, "sess-5237-" + suffix, event_seq, repo_key,
+             "coding", "coding"),
+        )
+        db.commit()
+
+
+def test_claim_repo_set_and_match_cover_all_platforms():
+    repos = _claim_repo_set("acme/a", ("gitcode:acme/b", "acme/a"))
+    assert repos == ["acme/a", "acme/b"]
+
+    ph, args = _claim_repo_match(repos)
+    assert ph == ",".join(["?"] * len(args))
+    # repo_key_candidates 覆盖全部平台卡 provider（gitee/gitlab 不再被硬编码漏掉）
+    for rk in ("acme/a", "acme/b", "gitcode:acme/a", "gitee:acme/b",
+               "github:acme/a", "gitlab:acme/b"):
+        assert rk in args
+
+    # 空集合收敛为 IN (NULL) 恒假（不再生成 AND () 语法错误）
+    assert _claim_repo_match([]) == ("NULL", ())
+
+
+def test_claim_candidate_sql_multi_repo_and_empty_set_is_safe():
+    _mk_task("bound-a", "gitcode:acme/a", 952301)
+    _mk_task("bound-b", "gitee:acme/b", 952302)
+    _mk_task("other", "gitcode:acme/c", 952303)
+
+    with db_lock:
+        c = db.cursor()
+        sql, params = _claim_candidate_sql(
+            "coding", "repo", "acme/a", "alice", c, "", "", 10,
+            repos=("gitcode:acme/b",))
+        rows = [r[0] for r in (c.execute(sql, tuple(params)).fetchall() or [])]
+        # 主仓库 + 绑定仓（含 gitee 前缀）都可认领，非绑定仓不可
+        assert "t5237-bound-a" in rows
+        assert "t5237-bound-b" in rows
+        assert "t5237-other" not in rows
+
+        # 空仓库集合：SQL 合法且恒假，不抛语法错误
+        sql_empty, params_empty = _claim_candidate_sql(
+            "coding", "repo", "", "alice", c, "", "", 10, repos=())
+        assert "IN (NULL)" in sql_empty
+        assert c.execute(sql_empty, tuple(params_empty)).fetchall() == []
+
+
+def test_claim_candidates_fifo_multi_repo_and_empty_set_is_safe():
+    _mk_task("fifo-a", "gitcode:acme/a", 952311)
+    _mk_task("fifo-b", "gitcode:acme/b", 952312)
+    _mk_task("fifo-c", "gitcode:acme/c", 952313)
+
+    with db_lock:
+        c = db.cursor()
+        got = _claim_candidates_fifo(
+            c, "coding", "repo", "acme/a", "alice", "", 10,
+            repos=("gitcode:acme/b",))
+    assert "t5237-fifo-a" in got
+    assert "t5237-fifo-b" in got
+    assert "t5237-fifo-c" not in got
+
+    with db_lock:
+        c = db.cursor()
+        # 空集合必须返回空列表而非抛异常
+        assert _claim_candidates_fifo(c, "coding", "repo", "", "alice", "", 10,
+                                      repos=()) == []
+
+
+# ── 8. 创建 / PUT /repos 授权矩阵 ──────────────────────────────────────────
+def test_create_repo_credential_with_repo_keys(monkeypatch):
+    user = _seed_user("creator", ["acme/a", "acme/b"])
+    monkeypatch.setattr("src.kernel.worker_package.ensure_package_ready",
+                        lambda *a, **k: None)
+    resp = create_runtime_credential(
+        RuntimeCredBody(name=_PREFIX + "create-multi", scope="repo",
+                        repo_keys=["acme/a", "acme/b"]),
+        user=user)
+    cid = int(resp["id"])
+    assert rtp.credential_repo_keys(cid) == ["gitcode:acme/a", "gitcode:acme/b"]
+    assert _cred_row(cid)[0] == "gitcode:acme/a"
+
+
+def test_create_repo_credential_rejects_invisible_repo(monkeypatch):
+    user = _seed_user("creator-nope", ["acme/a"])
+    monkeypatch.setattr("src.kernel.worker_package.ensure_package_ready",
+                        lambda *a, **k: None)
+    with pytest.raises(HTTPException) as ei:
+        create_runtime_credential(
+            RuntimeCredBody(name=_PREFIX + "create-nope", scope="repo",
+                            repo_keys=["acme/a", "acme/other-org"]),
+            user=user)
+    assert ei.value.status_code == 403
+    with db_lock:
+        c = db.cursor()
+        n = c.execute("SELECT COUNT(*) FROM runtime_credentials WHERE name=?",
+                      (_PREFIX + "create-nope",)).fetchone()[0]
+    assert int(n) == 0
+
+
+def test_update_credential_repos_auth_matrix():
+    owner = _seed_user("owner", ["acme/a", "acme/b"])
+    outsider = _seed_user("outsider", ["acme/c"])
+    cid = _mk_cred("repos-owner", scope="repo", owner_id="acme/a",
+                   repo_key="gitcode:acme/a", owner_name=owner["username"])
+    rtp.set_credential_repos(cid, ["acme/a"], scope="repo")
+
+    def _call(user, keys):
+        return update_credential_repos(str(cid), CredReposBody(repo_keys=keys), user=user)
+
+    # 空集合拒绝
+    with pytest.raises(HTTPException) as ei:
+        _call(owner, [])
+    assert ei.value.status_code == 400
+
+    # 非 owner 拒绝
+    with pytest.raises(HTTPException) as ei:
+        _call(outsider, ["acme/c"])
+    assert ei.value.status_code == 403
+
+    # owner 但目标仓不在其可见集合内 → 403
+    with pytest.raises(HTTPException) as ei:
+        _call(owner, ["acme/a", "acme/other-org"])
+    assert ei.value.status_code == 403
+
+    # 成功：全量替换，集合首个为主仓库
+    out = _call(owner, ["acme/b", "acme/a"])
+    assert out["repo_key"] == "acme/b"
+    assert out["repo_keys"] == ["acme/b", "acme/a"]
+    assert _cred_row(cid)[0] == "gitcode:acme/b"
+
+
+def test_update_credential_repos_requires_repo_scope_and_active():
+    owner = _seed_user("owner2", ["acme/a"])
+    user_cid = _mk_cred("repos-user", scope="user", owner_id="", owner_name=owner["username"])
+    revoked_cid = _mk_cred("repos-revoked", scope="repo", owner_id="acme/a",
+                           repo_key="gitcode:acme/a", owner_name=owner["username"],
+                           status="revoked")
+
+    with pytest.raises(HTTPException) as ei:
+        update_credential_repos(str(user_cid), CredReposBody(repo_keys=["acme/a"]),
+                                user=owner)
+    assert ei.value.status_code == 400
+
+    with pytest.raises(HTTPException) as ei:
+        update_credential_repos(str(revoked_cid), CredReposBody(repo_keys=["acme/a"]),
+                                user=owner)
+    assert ei.value.status_code == 400
