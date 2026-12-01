@@ -29,7 +29,7 @@ import asyncio
 import json
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Iterable, Optional
 
 # Issue #3055：issue 编号判定/强转内核唯一入口
@@ -52,7 +52,7 @@ _PENDING_TTL = 1800.0     # 回数字选择的有效期（30 分钟）
 
 # outbox payload 的统一键集（入队与消费重建卡片共用一份口径——QA #1314 S5 data clump）
 _PAYLOAD_KEYS = ("kind", "text", "repo_key", "issue_number", "conv_id", "user_id", "note",
-                 "issue_title", "pr_titles")
+                 "issue_title", "pr_titles", "event_url")
 
 _DEDUPE: dict[str, float] = {}
 _STATS: dict[str, int] = {
@@ -92,6 +92,7 @@ _KIND_META = {
     "pending_review": ("🔎 需求待审核", None),
     "done": ("✅ 任务已完成", None),
     "error": ("⚠️ 任务失败", None),
+    "handoff_alert": ("⚠️ 任务异常，需要人为确认", None),
     "pipeline_failed": ("⚠️ 流水线节点失败", None),
 }
 
@@ -126,7 +127,8 @@ def _clip(v: Any, n: int = _CARD_FIELD_CLIP) -> str:
 
 def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 0,
                conv_id: str = "", note: str = "", numbered: bool = False,
-               issue_title: str = "", pr_titles: Iterable[str] | None = None) -> Any:
+               issue_title: str = "", pr_titles: Iterable[str] | None = None,
+               event_url: str = "") -> Any:
     """通知内容 → Card IR（同一份内容各渠道自行渲染，业务层不出现平台格式）。"""
     from src.domains.runtime.im.channel.card import (
         Action, ButtonStyle, Card, Tone, fields_block, row_block, select_block,
@@ -134,7 +136,17 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
     )
 
     title = _KIND_META.get(kind, ("📢 通知", None))[0]
-    if issue_number:
+    if kind == "handoff_alert":
+        # 交接异常：标题直接写「哪条需求、什么状态」，别用模板口号占掉第一眼
+        _full = ""
+        try:
+            from src.kernel.repo_key import from_repo_key
+            _full = from_repo_key(repo_key) or repo_key
+        except Exception:  # noqa: BLE001 - 只影响标题展示
+            _full = repo_key
+        title = (f"⚠️ {_full} #{issue_number} 连续 2 次未交接" if _full
+                 else f"⚠️ 连续 2 次未交接 · #{issue_number}")
+    elif issue_number:
         title = f"{title} · #{issue_number}"
 
     blocks: list = []
@@ -161,7 +173,9 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         blocks.append(fields_block(*pairs))
 
     open_action = None
-    if conv_id:
+    if conv_id and kind != "handoff_alert":
+        # 交接告警只留「事件详情」URL 按钮：卡片的 action 按钮依赖飞书回调地址，
+        # 回调没配好时点下去会落到平台首页（用户实测），不如统一走普通 URL。
         open_action = Action(
             id="task-open", label="💬 进入任务会话", style=ButtonStyle.PRIMARY,
             params={"repo_key": repo_key,
@@ -173,12 +187,20 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
             # 仅文本降级版带编号选项：无按钮渠道会渲染成「1. 进入任务会话 · 回复数字选择」
             blocks.append(select_block("回复数字处理", [open_action]))
 
+    # 交接异常告警要的是「出问题的 event」，VCS 的 Issue 页对排查没意义 → 这个 kind
+    # 不出 Issue 按钮，只出事件详情按钮（纯文本渠道再附一行可点链接）。
     url = issue_url(repo_key, issue_number)
-    if url:
+    if url and kind != "handoff_alert":
         blocks.append(row_block(Action(id="open-issue", label="🔗 查看 Issue", url=url)))
+    if event_url:
+        blocks.append(row_block(Action(id="open-event", label="🔎 查看事件详情",
+                                       style=ButtonStyle.PRIMARY, url=event_url)))
+        if numbered:
+            # 无富文本/无按钮的渠道：链接必须落进正文，否则点了没处可去
+            blocks.append(text_block(f"🔎 事件详情：{event_url}"))
 
     tone = {"awaiting": Tone.WARNING, "pending_review": Tone.WARNING,
-            "done": Tone.SUCCESS, "error": Tone.DANGER,
+            "done": Tone.SUCCESS, "error": Tone.DANGER, "handoff_alert": Tone.DANGER,
             "pipeline_failed": Tone.DANGER}.get(kind, Tone.INFO)
     return Card(title=title, tone=tone, blocks=tuple(blocks), hint=note or "")
 
@@ -197,12 +219,13 @@ def build_cards_from_payload(payload: dict) -> tuple:
     kind = str(payload.get("kind", "task"))
     issue_title = str(payload.get("issue_title", "") or "")
     pr_titles = [str(x) for x in (payload.get("pr_titles") or []) if str(x or "").strip()]
+    event_url = str(payload.get("event_url", "") or "")
     card = build_card(kind, text=text, repo_key=repo_key, issue_number=issue_number,
                       conv_id=conv_id, note=note, issue_title=issue_title,
-                      pr_titles=pr_titles)
+                      pr_titles=pr_titles, event_url=event_url)
     text_card = build_card(kind, text=text, repo_key=repo_key, issue_number=issue_number,
                            conv_id=conv_id, note=note, numbered=True,
-                           issue_title=issue_title, pr_titles=pr_titles)
+                           issue_title=issue_title, pr_titles=pr_titles, event_url=event_url)
     return card, text_card
 
 
@@ -441,7 +464,8 @@ async def _deliver(engine, target: dict, chat_id: str, card,
 
 def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
                   conv_id: str, uid: int | str, note: str,
-                  issue_title: str = "", pr_titles: Iterable[str] | None = None) -> dict:
+                  issue_title: str = "", pr_titles: Iterable[str] | None = None,
+                  event_url: str = "") -> dict:
     """入队 payload（键集 = _PAYLOAD_KEYS，消费侧 build_cards_from_payload 同口径）。
 
     ``user_id`` 统一走 ``norm_uid``：数字仍是 int（兼容既有消费侧），UUID 保留字符串
@@ -454,7 +478,8 @@ def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
             "issue_number": native_issue_number(issue_number or 0), "conv_id": conv_id or "",
             "user_id": norm_uid(uid), "note": note,
             "issue_title": str(issue_title or "").strip(),
-            "pr_titles": [str(x).strip() for x in (pr_titles or []) if str(x or "").strip()]}
+            "pr_titles": [str(x).strip() for x in (pr_titles or []) if str(x or "").strip()],
+            "event_url": str(event_url or "").strip()}
 
 
 def _event_bucket() -> str:
@@ -493,7 +518,8 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                          repo_key: str, issue_number: int, conv_id: str,
                          note: str, eng, dedupe: bool, OB,
                          issue_title: str = "",
-                         pr_titles: Iterable[str] | None = None) -> None:
+                         pr_titles: Iterable[str] | None = None,
+                         event_url: str = "") -> None:
     """单渠道：入队 → 认领 → 投递 → 落终态（notify_user 的循环体，QA #1314 S2 抽取）。"""
     sent: list = target.setdefault("_sent", [])
     failed: list = target.setdefault("_failed", [])
@@ -503,7 +529,8 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
     cid = str(target.get("chat_id") or "") or await asyncio.to_thread(p2p_chat_id, inst)
 
     payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, note,
-                            issue_title=issue_title, pr_titles=pr_titles)
+                            issue_title=issue_title, pr_titles=pr_titles,
+                            event_url=event_url)
     track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst) if OB else ""
     inserted = False
     if OB is not None and track:
@@ -635,7 +662,8 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
                       targets: Optional[Iterable[dict]] = None,
                       engine: Any = None, dedupe: bool = True,
                       issue_title: str = "",
-                      pr_titles: Iterable[str] | None = None) -> dict:
+                      pr_titles: Iterable[str] | None = None,
+                      event_url: str = "") -> dict:
     """主动通知该用户的全部已连接渠道（每渠独立成败）。
 
     targets：测试/特殊场景显式指定（[{installation_id, channel_type, chat_id?}]）；
@@ -678,7 +706,8 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
                        repo_key=repo_key, issue_number=issue_number,
                        conv_id=conv_id, note=note, eng=eng,
                        dedupe=dedupe, OB=OB,
-                       issue_title=issue_title, pr_titles=pr_titles)
+                       issue_title=issue_title, pr_titles=pr_titles,
+                       event_url=event_url)
         for target in pick
     ])
 
@@ -720,12 +749,17 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
     return {"sent": sent, "failed": failed, "skipped": skipped}
 
 
-def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True) -> bool:
+def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
+                        repo_key: str = "", issue_number: int = 0, conv_id: str = "",
+                        issue_title: str = "", pr_titles=None, event_url: str = "") -> bool:
     """**同步**把通知写进 IM outbox（调用方在没有事件循环的线程里时用）。
 
     与 `notify_user` 共用 active_targets / payload / out_track_id 口径，只是把
     「入队」这一步同步做掉，投递仍交给 outbox 消费进程。返回是否至少入队一行；
     没有任何可用安装（no_binding）也算入队（落 failed 行，运维可见），返回 True。
+
+    repo_key / issue_number / issue_title / event_url：卡片字段与深链按钮的上下文
+    （同步调用方同样要能带仓库/Issue/事件链接，例如交接异常告警）。
     """
     from src.domains.runtime.im import outbox as OB
 
@@ -741,31 +775,46 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True) -
         return False
 
     queued = False
-    for target in targets:
-        inst = str(target.get("installation_id") or "")
-        ctype = str(target.get("channel_type") or "")
-        if not inst or not ctype:
-            continue
-        try:
-            cid = p2p_chat_id(inst) or ""
-            payload = _make_payload(kind, text, "", 0, "", uid, "")
-            track = OB.out_track_id(uid, kind, "", 0, ctype, inst)
-            if not cid:
-                OB.enqueue(out_track_id=track, installation_id=inst,
-                           channel_type=ctype, channel_chat_id="", payload=payload,
-                           expires_at=OB.new_expiry(), status="failed",
-                           last_error="no_binding", replace=not dedupe)
-                queued = True
+    # outbox 表归 mgmt（configs/table_ownership.json）：同步入队必须写归属库。worker
+    # 进程的进程库是 runtime，默认 _conn() 会把行写进 runtime 的副本，mgmt 侧消费端
+    # 永远读不到 → 通知静默卡 pending。这里显式取 mgmt 域连接入队（单库拓扑回落进程库）。
+    try:
+        from src.kernel.owner_db import db_pair
+        _ob_db, _ob_lock = db_pair("mgmt")
+    except Exception:  # noqa: BLE001 - 解析失败回落原路径
+        _ob_db, _ob_lock = None, None
+    with (_ob_lock or nullcontext()):
+        for target in targets:
+            inst = str(target.get("installation_id") or "")
+            ctype = str(target.get("channel_type") or "")
+            if not inst or not ctype:
                 continue
-            if OB.enqueue(out_track_id=track, installation_id=inst,
-                          channel_type=ctype, channel_chat_id=cid, payload=payload,
-                          expires_at=OB.new_expiry(), replace=not dedupe):
-                queued = True
-            else:
-                # 已有同 track 行（去重）：命中即视为已入队，不再重复投递
-                queued = True
-        except Exception as e:  # noqa: BLE001
-            log.warning("[im-notify] enqueue failed inst=%s: %s", inst, e)
+            try:
+                cid = p2p_chat_id(inst) or ""
+                payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, "",
+                                        issue_title=issue_title, pr_titles=pr_titles,
+                                        event_url=event_url)
+                # 同一 issue 的同类告警会重复（同一单号 → 旧行已 sent，新告警被幂等吞掉）：
+                # 交接异常按 90s 事件桶派生单号，与异步路径 _event_bucket 同口径。
+                _ev_key = str(int(time.time() // 90)) if kind == "handoff_alert" else ""
+                track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst,
+                                        event_key=_ev_key)
+                if not cid:
+                    OB.enqueue(out_track_id=track, installation_id=inst,
+                               channel_type=ctype, channel_chat_id="", payload=payload,
+                               expires_at=OB.new_expiry(), status="failed",
+                               last_error="no_binding", replace=not dedupe, conn=_ob_db)
+                    queued = True
+                    continue
+                if OB.enqueue(out_track_id=track, installation_id=inst,
+                              channel_type=ctype, channel_chat_id=cid, payload=payload,
+                              expires_at=OB.new_expiry(), replace=not dedupe, conn=_ob_db):
+                    queued = True
+                else:
+                    # 已有同 track 行（去重）：命中即视为已入队，不再重复投递
+                    queued = True
+            except Exception as e:  # noqa: BLE001
+                log.warning("[im-notify] enqueue failed inst=%s: %s", inst, e)
     return queued
 
 
@@ -783,7 +832,21 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        return enqueue_user_notify(uid, kind, text)
+        # 同步线程（如 FastAPI 的 def 端点跑在线程池里）：把上下文一并带进入队，
+        # 否则卡片会丢仓库/Issue/事件链接（Issue: 交接异常告警按钮）。
+        try:
+            _inum = int(kw.get("issue_number") or 0)
+        except (TypeError, ValueError):
+            _inum = 0
+        return enqueue_user_notify(
+            uid, kind, text,
+            dedupe=bool(kw.get("dedupe", True)),
+            repo_key=str(kw.get("repo_key") or ""),
+            issue_number=_inum,
+            conv_id=str(kw.get("conv_id") or ""),
+            issue_title=str(kw.get("issue_title") or ""),
+            pr_titles=kw.get("pr_titles") or None,
+            event_url=str(kw.get("event_url") or ""))
     task = loop.create_task(notify_user(uid, kind, text, **kw))
 
     def _done(t: asyncio.Task) -> None:
@@ -797,14 +860,14 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
 
 
 def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text: str,
-                       conv_id: str = "") -> None:
+                       conv_id: str = "", event_url: str = "") -> None:
     """按 repo/issue 解析归属用户后扇出（auto-finalize / review-pass 等路径用）。"""
     uid, conv, _title = _issue_owner(repo_key, issue_number)
     if not uid:
         log.info("[im-notify] no owner for %s#%s, skip kind=%s", repo_key, issue_number, kind)
         return
     schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
-                    conv_id=conv_id or conv)
+                    conv_id=conv_id or conv, event_url=event_url)
 
 
 def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int = 0,

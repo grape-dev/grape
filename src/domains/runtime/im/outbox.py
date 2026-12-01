@@ -120,7 +120,7 @@ def _conn():
 def enqueue(*, out_track_id: str, installation_id: str, channel_type: str,
             channel_chat_id: str, payload: dict, expires_at: str,
             status: str = "pending", last_error: str = "",
-            replace: bool = False, chat_type: str = "p2p") -> bool:
+            replace: bool = False, chat_type: str = "p2p", conn=None) -> bool:
     """写入一行 outbox（默认 INSERT OR IGNORE：同单号已存在 → 不动它，返回 False）。
 
     payload：kind/text/repo_key/issue_number/conv_id/user_id 等投递所需的全部字段。
@@ -131,7 +131,11 @@ def enqueue(*, out_track_id: str, installation_id: str, channel_type: str,
     """
     now = _now_str()
     verb = "INSERT OR REPLACE INTO" if replace else "INSERT OR IGNORE INTO"
-    conn = _conn()
+    # conn：调用方显式给出归属域连接（表归 mgmt）。三库拓扑下 worker 进程的进程库是
+    # runtime，默认 _conn() 会把行写进 runtime 的副本，消费端（mgmt）永远读不到 →
+    # 消息静默卡 pending。显式传入时不 close（连接是域代理/共享连接）。
+    _own = conn is None
+    conn = _conn() if _own else conn
     try:
         cur = conn.execute(
             f"{verb} {_TABLE} "
@@ -146,7 +150,8 @@ def enqueue(*, out_track_id: str, installation_id: str, channel_type: str,
         conn.commit()
         return (getattr(cur, "rowcount", 0) or 0) > 0
     finally:
-        conn.close()
+        if _own:
+            conn.close()
 
 
 def _row_to_dict(row) -> dict:
