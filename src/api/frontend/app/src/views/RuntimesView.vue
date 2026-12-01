@@ -2490,7 +2490,7 @@ function addRepos(d) {
     app().showToast(t('label.repo_keys_prompt'))
     return
   }
-  const keys = extra.concat(repoKeysOf(d).filter((k) => extra.indexOf(k) < 0))
+  const keys = repoKeysOf(d).concat(extra.filter((k) => repoKeysOf(d).indexOf(k) < 0))
   bindRepos(d, keys)
     .then(function () {
       repoEditInput[d.credential_id] = ''
