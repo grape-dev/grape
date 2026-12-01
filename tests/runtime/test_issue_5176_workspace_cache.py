@@ -264,3 +264,36 @@ class TestWorkspaceLocalGitdir:
         repogit, wt = self._make_worktree(tmp_path, monkeypatch, "0")
         gitdir = repogit.resolve_gitdir(wt)
         assert repogit._gitdir_outside_worktree(wt, gitdir)
+
+    def test_relocation_failure_fails_closed(self, tmp_path, monkeypatch):
+        # 先在开关关闭时建树，使 gitdir 位于会话工作区之外（真实触发迁移的形态）。
+        repogit, wt = self._make_worktree(tmp_path, monkeypatch, "0")
+        gitdir = repogit.resolve_gitdir(wt)
+        assert repogit._gitdir_outside_worktree(wt, gitdir)
+        monkeypatch.setenv("GRAPE_GITDIR_IN_WORKSPACE", "1")
+        monkeypatch.setattr(
+            repogit, "_relocate_gitdir_to_session",
+            lambda *a, **kw: {"ok": False, "error": "clone --shared failed"})
+
+        status = repogit.ensure_worktree_git_writable("gitcode:owner/repo", wt)
+
+        # 迁移失败后原 gitdir 仍在工作区外，sandbox 仍拒绝写入 → 必须 fail-closed，
+        # 不得继续标 writable=True/mode=native 放行（QA Should-fix / AC1/AC4）。
+        assert status["writable"] is False
+        assert status["mode"] == "readonly"
+        assert "relocation failed" in status["reason"]
+        assert status["hint"]
+        # 原始 gitdir 未被切换（迁移失败保持原布局）
+        assert repogit.resolve_gitdir(wt) == gitdir
+
+        env = {}
+        _prompt, _status = repogit.inject_git_write_context(
+            {"repo_key": "gitcode:owner/repo", "agent_type": "coding",
+             "issue_id": "5176", "worktree_dir": wt}, env, "base prompt")
+        assert env["GRAPE_GIT_WRITABLE"] == "false"
+        assert env["GRAPE_GIT_READONLY"] == "true"
+        # 交付型 agent 的前置检查据 GRAPE_GIT_WRITABLE=false 显式失败并给降级指引。
+        with pytest.raises(DependencyError) as exc:
+            validate_workspace_execution_env(
+                {"id": "t-5176", "agent_type": "coding"}, env)
+        assert "not writable" in str(exc.value)
