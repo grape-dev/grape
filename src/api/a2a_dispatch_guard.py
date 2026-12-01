@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
@@ -27,6 +28,17 @@ from src.api.a2a_context import a2a_context_key
 A2A_IDEMPOTENCY_WINDOW_SECONDS = int(os.getenv("A2A_IDEMPOTENCY_WINDOW_SECONDS", "120"))
 A2A_DISPATCH_STORM_WINDOW_SECONDS = int(os.getenv("A2A_DISPATCH_STORM_WINDOW_SECONDS", "600"))
 A2A_DISPATCH_STORM_THRESHOLD = int(os.getenv("A2A_DISPATCH_STORM_THRESHOLD", "2"))
+
+# Issue #5220：A2A 派发 coding 前的「同技能 + 同根因」在途复核。
+# 命中同根因（技能 + 类别 + 关键词同时达阈值）→ 归并，仅保留一条开发链；
+# 边界不明确（同技能/同类别 + 部分关键词重合）→ 仅标注潜在关联，不阻断派发；
+# 候选查询失败/超时 → fail-open 放行，不误杀正常派发。
+A2A_ROOT_CAUSE_WINDOW_SECONDS = int(os.getenv("A2A_ROOT_CAUSE_WINDOW_SECONDS", "3600"))
+A2A_ROOT_CAUSE_KEYWORD_THRESHOLD = int(os.getenv("A2A_ROOT_CAUSE_KEYWORD_THRESHOLD", "2"))
+A2A_ROOT_CAUSE_MERGE_REASON = "duplicate_root_cause"
+A2A_ROOT_CAUSE_ANNOTATION_PREFIX = "[在途复核]"
+_ROOT_CAUSE_CACHE_TTL_SECONDS = 60
+_ROOT_CAUSE_CACHE = {}
 
 # running/dispatched 视为活跃；queued 走 #1667 排队语义，不计入下游 running 判定。
 _ACTIVE_STATUS = ("running", "dispatched")
@@ -531,3 +543,363 @@ def record_takeover_window(repo_key: str, issue_number, target_agent: str,
     """Issue #4360：接管窗口 hold/window_passed 审计留痕。"""
     record_skip(repo_key, issue_number, target_agent,
                 f"takeover_{reason}", detail=detail)
+
+
+# ---------------------------------------------------------------------------
+# Issue #5220：A2A 派发 coding 前「同技能 + 同根因」在途复核
+# ---------------------------------------------------------------------------
+
+# 反馈正文里的根因元数据（`skill=<name>` / `category=<name>`，兼容中英文逗号/空格）。
+_SKILL_ANNOTATION_RE = re.compile(
+    r"(?:^|[\s,，;；|(（])skill\s*=\s*([A-Za-z0-9_.\-]+)", re.IGNORECASE)
+_CATEGORY_ANNOTATION_RE = re.compile(
+    r"(?:^|[\s,，;；|(（])category\s*=\s*([A-Za-z0-9_.\-]+)", re.IGNORECASE)
+# 根因关键词：ASCII 代码实体（模块名/路径/协议词）与数字（错误码/端口/ID）。
+_KEYWORD_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-/]{1,}|\d{2,}")
+_KEYWORD_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "into", "that", "this", "are", "was",
+    "issue", "issues", "feedback", "user", "agent", "skill", "category",
+    "source", "a2a", "pr", "http", "https", "www", "com", "github", "gitcode",
+    "true", "false", "none", "null", "json", "url", "html", "id",
+})
+# 归并判定需要「明确同根因」；仅当双方都带技能或类别元数据时才有可能归并。
+_ROOT_CAUSE_SAME_LABEL = "same"
+_ROOT_CAUSE_POTENTIAL_LABEL = "potential"
+_CLOSED_ISSUE_STATES = frozenset({"closed", "cancelled", "canceled", "done", "completed"})
+_OPEN_PR_SCAN_MAX_PAGES = 5
+_SIBLING_ISSUE_SCAN_LIMIT = 200
+_INFLIGHT_FETCH_TIMEOUT_SECONDS = 8
+_ROOT_CAUSE_ANNOTATED_CACHE = set()
+_ROOT_CAUSE_ANNOTATED_CACHE_CAP = 500
+
+
+def _strip_hash(value) -> str:
+    return str(value or "").strip().lstrip("#")
+
+
+def root_cause_window_seconds() -> int:
+    """在途复核时间窗（默认 3600s，可经 A2A_ROOT_CAUSE_WINDOW_SECONDS 覆盖）。"""
+    raw = str(os.getenv("A2A_ROOT_CAUSE_WINDOW_SECONDS") or "").strip()
+    if not raw:
+        return A2A_ROOT_CAUSE_WINDOW_SECONDS
+    try:
+        val = int(raw)
+    except ValueError:
+        log.warning(f"invalid A2A_ROOT_CAUSE_WINDOW_SECONDS {raw!r}, fallback to "
+                    f"{A2A_ROOT_CAUSE_WINDOW_SECONDS}")
+        return A2A_ROOT_CAUSE_WINDOW_SECONDS
+    if val < 1:
+        log.warning("A2A_ROOT_CAUSE_WINDOW_SECONDS below 1, clamped to 1")
+        return 1
+    return val
+
+
+def root_cause_keyword_threshold() -> int:
+    """根因关键词重合阈值（默认 2，可经 A2A_ROOT_CAUSE_KEYWORD_THRESHOLD 覆盖）。"""
+    raw = str(os.getenv("A2A_ROOT_CAUSE_KEYWORD_THRESHOLD") or "").strip()
+    if not raw:
+        return A2A_ROOT_CAUSE_KEYWORD_THRESHOLD
+    try:
+        val = int(raw)
+    except ValueError:
+        log.warning(f"invalid A2A_ROOT_CAUSE_KEYWORD_THRESHOLD {raw!r}, fallback to "
+                    f"{A2A_ROOT_CAUSE_KEYWORD_THRESHOLD}")
+        return A2A_ROOT_CAUSE_KEYWORD_THRESHOLD
+    return max(val, 1)
+
+
+def root_cause_review_enabled() -> bool:
+    """总开关（默认开启；A2A_ROOT_CAUSE_REVIEW=0/false/off/no 关闭）。"""
+    raw = str(os.getenv("A2A_ROOT_CAUSE_REVIEW", "1") or "").strip().lower()
+    return raw not in ("0", "false", "off", "no", "disabled")
+
+
+def extract_root_cause_signature(title, body, skill_name: str = "") -> dict:
+    """从标题/正文提取根因签名：技能 + 类别 + ASCII 代码实体关键词集合。"""
+    text = f"{title or ''}\n{body or ''}"
+    skill = str(skill_name or "").strip()
+    if not skill:
+        m = _SKILL_ANNOTATION_RE.search(text)
+        skill = m.group(1) if m else ""
+    m = _CATEGORY_ANNOTATION_RE.search(text)
+    category = m.group(1) if m else ""
+    keywords = set()
+    _meta_tokens = {skill.lower(), category.lower()} - {""}
+    for raw in _KEYWORD_TOKEN_RE.findall(text):
+        tok = str(raw or "").strip().lower().strip("./-")
+        if len(tok) < 2 or tok in _KEYWORD_STOPWORDS or tok in _meta_tokens:
+            continue
+        keywords.add(tok)
+    return {"skill": skill.lower(), "category": category.lower(),
+            "keywords": keywords}
+
+
+def match_root_cause(sig_a: dict, sig_b: dict, threshold: int) -> str:
+    """判定两个签名是否同根因（same）/ 潜在关联（potential）/ 无匹配（""）。
+
+    same 必须同时满足：技能相同 + 类别相同 + 关键词重合 >= 阈值。
+    potential：技能相同或类别相同且有关键词重合，或关键词强重合（阈值+1）。
+    """
+    skill_equal = bool(sig_a.get("skill")) and sig_a["skill"] == sig_b.get("skill")
+    category_equal = bool(sig_a.get("category")) and \
+        sig_a["category"] == sig_b.get("category")
+    overlap = set(sig_a.get("keywords") or ()) & set(sig_b.get("keywords") or ())
+    if skill_equal and category_equal and len(overlap) >= threshold:
+        return _ROOT_CAUSE_SAME_LABEL
+    if (skill_equal or category_equal) and overlap:
+        return _ROOT_CAUSE_POTENTIAL_LABEL
+    if len(overlap) >= threshold + 1:
+        return _ROOT_CAUSE_POTENTIAL_LABEL
+    return ""
+
+
+def _candidate_view(kind: str, number, title, verdict: str, overlap) -> dict:
+    _num = int(number or 0)
+    _prefix = "PR" if kind == "pr" else "#"
+    return {
+        "kind": kind,
+        "number": _num,
+        "title": str(title or ""),
+        "ref": f"{_prefix} #{_num}" if kind == "pr" else f"#{_num}",
+        "match": verdict,
+        "overlap": sorted(str(x) for x in (overlap or ())),
+    }
+
+
+def _collect_inflight_open_prs(client, window_seconds: int) -> list:
+    """目标仓库近时间窗新建的 open PR（失败抛异常，由外层 fail-open）。"""
+    resp = client.list_prs(state="open", max_pages=_OPEN_PR_SCAN_MAX_PAGES)
+    if isinstance(resp, dict):
+        raise RuntimeError(f"list_prs failed: {resp.get('error') or resp}")
+    cutoff = _utc_now() - timedelta(seconds=window_seconds)
+    out = []
+    for pr in resp or []:
+        if not isinstance(pr, dict):
+            continue
+        dt = _parse_ts(pr.get("created_at") or pr.get("created") or
+                       pr.get("updated_at"))
+        if dt is None or dt < cutoff:
+            continue
+        out.append({
+            "number": pr.get("number") or pr.get("iid") or 0,
+            "title": pr.get("title") or "",
+            "body": pr.get("body") or "",
+            "head": pr.get("head") or "",
+        })
+    return out
+
+
+def _collect_inflight_sibling_issues(repo_key: str, issue_number,
+                                     window_seconds: int) -> list:
+    """同仓库近时间窗的未合并兄弟 Issue（运行库 best-effort）。"""
+    num = _strip_hash(issue_number)
+    cutoff = _utc_now() - timedelta(seconds=window_seconds)
+    try:
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
+            c.execute(
+                "SELECT issue_number, title, task_description, status, created_at "
+                "FROM issue WHERE repo_key=? AND CAST(issue_number AS TEXT)<>? "
+                "ORDER BY id DESC LIMIT ?",
+                (repo_key, num, _SIBLING_ISSUE_SCAN_LIMIT))
+            rows = c.fetchall() or []
+    except Exception as e:
+        raise RuntimeError(f"sibling issue scan failed: {e}") from e
+    out = []
+    for n, title, desc, status, created in rows:
+        if str(status or "").strip().lower() in _CLOSED_ISSUE_STATES:
+            continue
+        dt = _parse_ts(created)
+        if dt is None or dt < cutoff:
+            continue
+        out.append({
+            "number": n,
+            "title": title or "",
+            "body": desc or "",
+        })
+    return out
+
+
+def _fetch_inflight_root_cause_candidates(repo_key: str, issue_number,
+                                           window_seconds: int) -> dict:
+    """读取本 Issue 标题/正文 + 近窗 open PR + 未合并兄弟 Issue（best-effort）。"""
+    from src.domains.mgmt.public import get_repo_token_with_refresh
+    token = get_repo_token_with_refresh(repo_key) or ""
+    if not token:
+        raise RuntimeError("no repo token for in-flight review")
+    from src.domains.runtime.vcs.api_client import create_client, _native_issue_number
+    client = create_client(repo_key, token)
+    num = _native_issue_number(_strip_hash(issue_number))
+    issue = client.get_issue(num, timeout=_INFLIGHT_FETCH_TIMEOUT_SECONDS)
+    if not isinstance(issue, dict) or issue.get("error"):
+        raise RuntimeError(f"get_issue failed: {(issue or {}).get('error')}")
+    return {
+        "issue_number": num,
+        "title": issue.get("title") or "",
+        "body": issue.get("body") or "",
+        "open_prs": _collect_inflight_open_prs(client, window_seconds),
+        "siblings": _collect_inflight_sibling_issues(
+            repo_key, issue_number, window_seconds),
+    }
+
+
+def find_inflight_root_cause_duplicate(repo_key: str, issue_number,
+                                       target_agent: str, skill_name: str = "",
+                                       window_seconds: int | None = None,
+                                       threshold: int | None = None,
+                                       candidate_reader=None,
+                                       issue_title: str = "",
+                                       issue_body: str = "") -> dict:
+    """在途「同技能 + 同根因」复核。
+
+    仅对目标 agent = coding 生效。返回：
+    - ``{"verdict": "merge", "duplicate": {...}, "candidates": [...]}``：命中同根因，
+      调用方应归并（返回 skipped、不派发、不建第二条开发链）；
+    - ``{"verdict": "related", "related_issues": [...]}``：边界不明确，仅标注潜在关联；
+    - ``{"verdict": "none"}`` 或 ``{"degraded": True}``：放行。
+
+    候选查询失败一律 fail-open（返回 degraded，不阻断正常派发）。
+    """
+    if str(target_agent or "").strip().lower() != "coding":
+        return {"verdict": "none", "skipped_review": "not_coding"}
+    if not root_cause_review_enabled():
+        return {"verdict": "none", "skipped_review": "disabled"}
+    window = root_cause_window_seconds() if window_seconds is None else int(window_seconds)
+    if window <= 0:
+        return {"verdict": "none", "skipped_review": "window_disabled"}
+    limit = root_cause_keyword_threshold() if threshold is None else max(int(threshold), 1)
+
+    cache_key = None
+    if candidate_reader is None:
+        cache_key = (repo_key, _strip_hash(issue_number),
+                     str(skill_name or "").strip().lower(), window, limit)
+        cached = _ROOT_CAUSE_CACHE.get(cache_key)
+        if cached and cached[0] > _utc_now().timestamp():
+            return dict(cached[1])
+
+    reader = candidate_reader or _fetch_inflight_root_cause_candidates
+    try:
+        data = reader(repo_key, issue_number, window)
+    except Exception as e:
+        log.warning(
+            "A2A root-cause: in-flight candidate query failed (fail-open) "
+            "repo=%s issue=#%s target=%s: %s",
+            repo_key, issue_number, target_agent, e)
+        return {"verdict": "none", "degraded": True, "error": str(e)[:240]}
+    if not isinstance(data, dict):
+        return {"verdict": "none", "degraded": True, "error": "invalid candidate data"}
+
+    # 根因技能以 Issue 正文中的反馈元数据为准（派发 skill_name 是目标技能，
+    # 例如 implementation，并不等于反馈来源 skill）；正文缺元数据时才回退。
+    self_sig = extract_root_cause_signature(
+        issue_title or data.get("title"),
+        issue_body or data.get("body"))
+    if not self_sig["skill"] and skill_name:
+        self_sig["skill"] = str(skill_name).strip().lower()
+    merged, related = [], []
+    for pr in data.get("open_prs") or []:
+        sig = extract_root_cause_signature(pr.get("title"), pr.get("body"))
+        verdict = match_root_cause(self_sig, sig, limit)
+        if not verdict:
+            continue
+        item = _candidate_view("pr", pr.get("number"), pr.get("title"),
+                               verdict, sig["keywords"] & self_sig["keywords"])
+        (merged if verdict == _ROOT_CAUSE_SAME_LABEL else related).append(item)
+    for sib in data.get("siblings") or []:
+        if _strip_hash(sib.get("number")) == _strip_hash(issue_number):
+            continue
+        sig = extract_root_cause_signature(sib.get("title"), sib.get("body"))
+        verdict = match_root_cause(self_sig, sig, limit)
+        if not verdict:
+            continue
+        item = _candidate_view("issue", sib.get("number"), sib.get("title"),
+                               verdict, sig["keywords"] & self_sig["keywords"])
+        (merged if verdict == _ROOT_CAUSE_SAME_LABEL else related).append(item)
+
+    if merged:
+        # 优先复用在途 PR（已有交付），其次挂靠兄弟 Issue。
+        merged.sort(key=lambda x: (0 if x["kind"] == "pr" else 1, -int(x["number"] or 0)))
+        result = {"verdict": "merge", "duplicate": merged[0],
+                  "candidates": merged, "skill": self_sig["skill"],
+                  "category": self_sig["category"]}
+    elif related:
+        result = {"verdict": "related", "related_issues": related,
+                  "skill": self_sig["skill"], "category": self_sig["category"]}
+    else:
+        result = {"verdict": "none"}
+    if cache_key is not None and result.get("verdict") != "none":
+        _ROOT_CAUSE_CACHE[cache_key] = (
+            _utc_now().timestamp() + _ROOT_CAUSE_CACHE_TTL_SECONDS, dict(result))
+        if len(_ROOT_CAUSE_CACHE) > 1000:
+            _ROOT_CAUSE_CACHE.clear()
+    return result
+
+
+def _annotate_potential_related(repo_key: str, issue_number, related: list) -> str:
+    """边界不明确：在 Issue 评论标注「可能与 #N 相关」（best-effort、进程内幂等）。"""
+    refs = [str((item or {}).get("ref") or "").strip()
+            for item in (related or []) if str((item or {}).get("ref") or "").strip()]
+    if not refs:
+        return ""
+    num = _strip_hash(issue_number)
+    cache_key = (repo_key, num, tuple(sorted(set(refs))))
+    if cache_key in _ROOT_CAUSE_ANNOTATED_CACHE:
+        return ""
+    text = (f"{A2A_ROOT_CAUSE_ANNOTATION_PREFIX} 可能与 "
+            + "、".join(sorted(set(refs)))
+            + " 相关（同技能/同根因关键词部分重合，边界不明确），未强制归并；"
+              "本 Issue 正常派发。")
+    try:
+        from src.domains.mgmt.public import get_repo_token_with_refresh
+        token = get_repo_token_with_refresh(repo_key) or ""
+        if not token:
+            return ""
+        from src.domains.runtime.vcs.api_client import create_client, _native_issue_number
+        client = create_client(repo_key, token)
+        client.post_issue_comment(_native_issue_number(num), text)
+    except Exception as e:
+        log.warning(f"A2A root-cause: annotate related issues failed (best-effort) "
+                    f"repo={repo_key} issue=#{num}: {e}")
+        return ""
+    if len(_ROOT_CAUSE_ANNOTATED_CACHE) >= _ROOT_CAUSE_ANNOTATED_CACHE_CAP:
+        _ROOT_CAUSE_ANNOTATED_CACHE.clear()
+    _ROOT_CAUSE_ANNOTATED_CACHE.add(cache_key)
+    return text
+
+
+def guard_inflight_root_cause_dispatch(repo_key: str, issue_number,
+                                       target_agent: str, skill_name: str = "",
+                                       window_seconds: int | None = None,
+                                       threshold: int | None = None,
+                                       candidate_reader=None,
+                                       issue_title: str = "",
+                                       issue_body: str = "") -> dict:
+    """派发入口调用：复核 + 命中归并留痕 / 边界标注，返回判定结果。"""
+    info = find_inflight_root_cause_duplicate(
+        repo_key, issue_number, target_agent, skill_name=skill_name,
+        window_seconds=window_seconds, threshold=threshold,
+        candidate_reader=candidate_reader,
+        issue_title=issue_title, issue_body=issue_body)
+    verdict = str((info or {}).get("verdict") or "")
+    if verdict == "merge":
+        dup = info.get("duplicate") or {}
+        detail = (f"target={target_agent} kind={dup.get('kind', '')} "
+                  f"number={dup.get('number', 0)} ref={dup.get('ref', '')} "
+                  f"skill={info.get('skill', '')} category={info.get('category', '')} "
+                  f"overlap={','.join(dup.get('overlap') or [])}")
+        record_skip(repo_key, issue_number, target_agent,
+                    A2A_ROOT_CAUSE_MERGE_REASON, detail=detail)
+        log.info(
+            "A2A root-cause: duplicate in-flight chain folded repo=%s issue=#%s "
+            "target=%s duplicate=%s", repo_key, issue_number, target_agent,
+            dup.get("ref", ""))
+    elif verdict == "related":
+        refs = ",".join(str((x or {}).get("ref") or "")
+                        for x in (info.get("related_issues") or []))
+        log.info(
+            "A2A root-cause: potential related in-flight delivery repo=%s issue=#%s "
+            "target=%s related=%s (annotation only)", repo_key, issue_number,
+            target_agent, refs)
+        _annotate_potential_related(repo_key, issue_number,
+                                    info.get("related_issues") or [])
+    return info
