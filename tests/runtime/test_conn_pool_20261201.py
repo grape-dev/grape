@@ -322,6 +322,163 @@ def test_fetch_error_taints_connection(monkeypatch):
         R._local_pool.conns = {}
 
 
+def _mk_conn(open_=True):
+    """手工造一条「像 new_connection 产出那样」已打好池键的连接。"""
+    conn = R._CompatConn(_FakeRaw())
+    conn._raw.open = open_
+    conn._pool_key = ("runtime", True)
+    conn._pool_tid = threading.get_ident()
+    conn._pool_gen = R._pool_generation("runtime")
+    return conn
+
+
+def test_pool_free_channel_never_pools(monkeypatch):
+    """F1：池外通道（pooled=False）的连接 close() 必须真关，供 GET_LOCK 类长持锁使用。"""
+    created = []
+
+    def fake_new(domain, autocommit=True):
+        conn = R._CompatConn(_FakeRaw())      # 不打池键：与真实 _new_conn 一致
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    R._local_pool.conns = {}
+    try:
+        a = R.new_connection("runtime", autocommit=True, pooled=False)
+        a.close()
+        assert a._raw.open is False, "池外通道的连接必须真关（命名锁不能随会话驻留池中）"
+        assert not getattr(R._local_pool, "conns", {}), "池外通道不得写池"
+        b = R.new_connection("runtime", autocommit=True, pooled=False)
+        assert b is not a
+    finally:
+        R._local_pool.conns = {}
+
+
+def test_sweeper_replica_lock_uses_pool_free_channel():
+    """F1 接线守卫：sweeper 的跨副本命名锁连接必须走池外通道。"""
+    import inspect
+
+    from src.domains.runtime.engine import cleanup as C
+    src = inspect.getsource(C._ReplicaLock.acquire)
+    assert "pooled=False" in src, "持 GET_LOCK 的连接必须 pooled=False，否则锁随会话驻留池中"
+
+
+def test_overwriting_pool_slot_closes_displaced_conn():
+    """F2：同键后归还者覆盖前，必须关闭被挤掉的连接（否则服务端会话泄漏）。"""
+    R._local_pool.conns = {}
+    try:
+        first = _mk_conn()
+        second = _mk_conn()
+        assert R._pool_put(first) is True
+        assert R._pool_put(second) is True
+        assert first._raw.open is False, "被覆盖的连接必须被关闭，否则服务端连接泄漏"
+        assert R._local_pool.conns[("runtime", True)] is second
+    finally:
+        R._local_pool.conns = {}
+
+
+def test_reset_invalidates_other_threads_pool(monkeypatch):
+    """F3：reset 必须对**其它线程**的池同样生效（代次机制），否则换库后只有调用线程换库。"""
+    created = []
+
+    def fake_new(domain, autocommit=True):
+        conn = _mk_conn()
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    seen = {}
+
+    def worker():
+        a = R.new_connection("runtime")
+        a.close()                       # 还入本线程池
+        seen["first"] = a
+        R.reset(close=False)            # 主线程以外的线程触发 reset（模拟别处换 DSN 后清理）
+        b = R.new_connection("runtime")
+        seen["second"] = b
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    assert seen["second"] is not seen["first"], "reset 之后的旧代次连接不得再被取用"
+
+
+def test_statement_level_error_keeps_connection_pooled(monkeypatch):
+    """F4：语句级错误（唯一键冲突）不得作废整条连接，否则热路径池化失效。"""
+    import pymysql
+
+    class _DupRaw(_FakeRaw):
+        def __init__(self):
+            super().__init__()
+
+        def cursor(self, *a, **kw):
+            return _DupCursor()
+
+    class _DupCursor:
+        def execute(self, *a, **kw):
+            raise pymysql.err.IntegrityError(1062, "Duplicate entry 'x' for key 'PRIMARY'")
+
+        def close(self):
+            pass
+
+    def fake_new(domain, autocommit=True):
+        return R._CompatConn(_DupRaw())
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    R._local_pool.conns = {}
+    try:
+        conn = R.new_connection("runtime")
+        with pytest.raises(pymysql.err.IntegrityError):
+            conn.cursor().execute("INSERT INTO t VALUES (1)")
+        conn.close()
+        assert R._local_pool.conns.get(("runtime", True)) is conn, \
+            "语句级错误后连接仍应可复用（池化收益不被可预期错误吃掉）"
+    finally:
+        R._local_pool.conns = {}
+
+
+def test_connection_level_error_drops_connection(monkeypatch):
+    """连接级错误（2006 server has gone away）必须作废连接。"""
+    import pymysql
+
+    class _GoneRaw(_FakeRaw):
+        def __init__(self):
+            super().__init__()
+
+        def cursor(self, *a, **kw):
+            return _GoneCursor()
+
+    class _GoneCursor:
+        def execute(self, *a, **kw):
+            raise pymysql.err.OperationalError(2006, "MySQL server has gone away")
+
+        def close(self):
+            pass
+
+    def fake_new(domain, autocommit=True):
+        return R._CompatConn(_GoneRaw())
+
+    monkeypatch.setattr(R, "_new_conn", fake_new)
+    monkeypatch.setattr(R, "lib_enabled", lambda: True)
+    monkeypatch.setattr(R, "dsn_of", lambda d: "mysql://u:***@127.0.0.1:3306/x")
+    R._local_pool.conns = {}
+    try:
+        conn = R.new_connection("runtime")
+        with pytest.raises(pymysql.err.OperationalError):
+            conn.cursor().execute("SELECT 1")
+        conn.close()
+        assert not R._local_pool.conns, "连接级错误必须作废连接"
+        assert conn._raw.open is False
+    finally:
+        R._local_pool.conns = {}
+
+
 def test_pool_is_thread_local(pool_env):
     main = R.new_connection("runtime")
     seen = []

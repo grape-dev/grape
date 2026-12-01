@@ -366,6 +366,35 @@ def parse_dsn(dsn: str) -> dict:
     }
 
 
+#: 连接级故障的 MySQL errno：会话已不可用，整条连接必须作废。
+#: 1205（锁等待超时）/1062（唯一键）/1054（未知列）这类是**语句级**，连接仍可用。
+_CONN_LEVEL_ERRNOS = frozenset({2002, 2003, 2006, 2013, 2014, 2045, 2055, 4031})
+
+
+def _is_connection_level_error(exc) -> bool:
+    """判断异常是否代表「这条连接已经废了」。
+
+    池化只在连接级故障时才丢弃连接：语句级错误（唯一键冲突、未知列、锁等待超时）
+    在热路径上并不罕见，按它们作废连接会让池化退化成每次建连。
+    """
+    try:
+        from pymysql import err as _err
+        if isinstance(exc, _err.InterfaceError):
+            return True
+        if isinstance(exc, _err.OperationalError):
+            args = getattr(exc, "args", ())
+            code = args[0] if args else None
+            if isinstance(code, int) and code in _CONN_LEVEL_ERRNOS:
+                return True
+    except Exception as _e:  # noqa: BLE001 - 分类失败按下方文本兜底
+        log.debug(f"classify db error failed: {_e}")
+    msg = str(exc).lower()
+    return any(m in msg for m in (
+        "gone away", "lost connection", "connection lost", "broken pipe", "connection reset",
+        "connection aborted", "commands out of sync", "can't connect",
+    ))
+
+
 class _CompatCursor:
     """把 sqlite 方言 SQL（? / INSERT OR IGNORE / PRAGMA）翻译成 MySQL 再执行。"""
 
@@ -405,8 +434,8 @@ class _CompatCursor:
                 self._raw.execute(sql2)
             else:
                 self._raw.execute(sql2, params)
-        except Exception:
-            self._mark_owner_dirty()
+        except Exception as _e:
+            self._mark_owner_dirty(_e)
             raise
         return self
 
@@ -416,13 +445,20 @@ class _CompatCursor:
 
         try:
             self._raw.executemany(translate_sql(sql) or sql, seq)
-        except Exception:
-            self._mark_owner_dirty()
+        except Exception as _e:
+            self._mark_owner_dirty(_e)
             raise
         return self
 
-    def _mark_owner_dirty(self):
-        """把「本轮执行出错」告诉所属连接：它随后被 close() 时不会被塞回池。"""
+    def _mark_owner_dirty(self, exc=None):
+        """把「本轮执行出错」告诉所属连接：它随后被 close() 时不会被塞回池。
+
+        只有连接级故障（断链、连接被杀）才作废整条连接：语句级错误（唯一键冲突、
+        未知列、锁等待超时）不影响连接可用性，否则热路径上的这类可预期错误会
+        让池化退化成每次建连。
+        """
+        if exc is not None and not _is_connection_level_error(exc):
+            return
         owner = self._owner
         if owner is None:
             return
@@ -434,22 +470,22 @@ class _CompatCursor:
     def fetchall(self):
         try:
             return self._raw.fetchall()
-        except Exception:
-            self._mark_owner_dirty()
+        except Exception as _e:
+            self._mark_owner_dirty(_e)
             raise
 
     def fetchone(self):
         try:
             return self._raw.fetchone()
-        except Exception:
-            self._mark_owner_dirty()
+        except Exception as _e:
+            self._mark_owner_dirty(_e)
             raise
 
     def fetchmany(self, n=1):
         try:
             return self._raw.fetchmany(n)
-        except Exception:
-            self._mark_owner_dirty()
+        except Exception as _e:
+            self._mark_owner_dirty(_e)
             raise
 
     def close(self):
@@ -471,15 +507,17 @@ class _CompatConn:
     def commit(self):
         try:
             return self._raw.commit()
-        except Exception:
-            self._pool_dirty = True
+        except Exception as _e:
+            if _is_connection_level_error(_e):
+                self._pool_dirty = True
             raise
 
     def rollback(self):
         try:
             return self._raw.rollback()
-        except Exception:
-            self._pool_dirty = True
+        except Exception as _e:
+            if _is_connection_level_error(_e):
+                self._pool_dirty = True
             raise
 
     def close(self):
@@ -725,6 +763,11 @@ def cursor_for(domain: str, write: bool = False):
 #: 线程本地连接池（new_connection 用）：建连成本不再摊进 db_lock 持有时间。
 _local_pool = threading.local()
 
+#: 池代次（域 → 计数）：reset() / reset_domain() 递增，取用时比对代次即失效。
+#: 池是线程本地的，只清调用线程的池会让「换 DSN 后其它线程仍发旧库连接」——
+#: 代次放在进程级，任何线程下一次取用都会丢弃旧代次的连接。
+_pool_gen = {}
+
 
 #: 只读专用连接（线程本地、autocommit=True、与进程主库池隔离）。
 #: 高频读路径要同时满足两件事：不拿 db_lock（纯读不参与进程级写序列的串行），
@@ -933,7 +976,7 @@ def audit_required_domains(required: "list[str] | None" = None) -> dict:
     return missing
 
 
-def new_connection(domain: str, autocommit: bool = True):
+def new_connection(domain: str, autocommit: bool = True, pooled: bool = True):
     """取一条跨线程安全的域连接（线程本地复用，close() 归还入池）。
 
     为什么需要独立连接：`domain_db()` 返回的是进程级共享连接，pymysql 连接绑定创建它的
@@ -954,10 +997,15 @@ def new_connection(domain: str, autocommit: bool = True):
     if not (lib_enabled() and dsn_of(domain)):
         raise RuntimeError(f"domain '{domain}' 无自有 DSN")
     key = (domain, bool(autocommit))
-    conn = _pool_take(key)
-    if conn is not None:
-        return conn
+    if pooled:
+        conn = _pool_take(key)
+        if conn is not None:
+            return conn
     conn = _new_conn(domain, autocommit=autocommit)
+    if not pooled:
+        # 池外通道：不打池键 → close() 走真关。持连接级锁（GET_LOCK）或在整轮作业里
+        # 独占会话的调用方必须用这条，否则锁/会话状态会随连接驻留池中。
+        return conn
     try:
         conn._pool_key = key
         # 记录建连线程：pymysql 连接只能由创建它的线程使用，跨线程 close() 时
@@ -977,6 +1025,11 @@ def _pool_take(key):
         _local_pool.conns = pool
     conn = pool.pop(key, None)
     if conn is None:
+        return None
+    if getattr(conn, "_pool_gen", None) != _pool_generation(key[0]):
+        # reset()/reset_domain() 之后取到的旧代次连接一律作废（换 DSN 后不得发旧库会话）
+        log.debug(f"pooled conn {key} predates the last reset, reconnecting")
+        _pool_close_raw(conn)
         return None
     idle = time.time() - getattr(conn, "_released_at", 0.0)
     if idle >= _PING_IDLE_SECONDS:
@@ -1026,10 +1079,30 @@ def _pool_put(conn) -> bool:
         return False
     try:
         conn._released_at = time.time()
+        conn._pool_gen = _pool_generation(key[0])
     except Exception as _e:  # noqa: BLE001 - 仅影响下次探活判断，不影响复用正确性
         log.debug(f"mark pooled conn release time failed: {_e}")
+    displaced = pool.get(key)
+    if displaced is not None and displaced is not conn:
+        # 同键两条连接同时活跃时（典型：sweeper 持锁连接 + 清扫游标连接同线程同域），
+        # 后归还者会覆盖先归还者；不关掉它，那条服务端会话就永久驻留（连接泄漏）。
+        log.debug(f"displacing live pooled conn {key}, closing it to avoid a leak")
+        _pool_close_raw(displaced)
     pool[key] = conn
     return True
+
+
+def _pool_generation(domain: str) -> int:
+    """该域当前的池代次（reset 时递增）。"""
+    with _lock:
+        return _pool_gen.get(domain, 0)
+
+
+def _pool_bump_generation(domains) -> None:
+    """让这些域的池在**所有线程**失效（仅有线程本地清池做不到跨线程）。"""
+    with _lock:
+        for d in domains:
+            _pool_gen[d] = _pool_gen.get(d, 0) + 1
 
 
 def _pool_drop_domain(domain: str, close: bool = True) -> int:
@@ -1206,7 +1279,9 @@ def reset_domain(domain: str, close: bool = True) -> None:
             log.debug(f"close domain conn {dom} failed: {_e}")
     # 池化的连接也必须一起失效：DSN 是运行时读的（换库 / 灰度 / 配置漂移后靠本函数
     # 触发重连），只清 domain_db 缓存会让 new_connection() 路径继续发旧库连接。
+    # 本线程的池当场清掉；代次递增让**其它线程**下次取用时也丢弃旧连接。
     _pool_drop_domain(dom, close=close)
+    _pool_bump_generation([dom])
     _forbidden.discard(dom)          # set：没有 pop(default) 语义，用 discard
     _retry_after.pop(dom, None)
     seen = getattr(_local, "alive_at", None)
@@ -1225,6 +1300,7 @@ def reset(close: bool = True) -> None:
                 log.debug(f"src/kernel/db_registry.py best-effort skipped: {_e}")
     conns.clear()
     _pool_drop_all(close=close)      # 同 reset_domain：池里存活的连接一并失效
+    _pool_bump_generation(list(_VALID))  # 跨线程失效：其它线程下次取用即丢弃旧连接
     seen = getattr(_local, "alive_at", None)
     if seen is not None:
         seen.clear()
