@@ -492,7 +492,9 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
 @router.get('/feedback/list', operation_id="feedback_list", summary="List feedback (admin)",
             description="Admin feedback list with status/category/search/source/"
                         "channel/os/plugin_version filters (admin-only). "
-                        "Pagination is 0-based: page starts at 0, valid range 0..ceil(total/size)-1. "
+                        "Pagination is 0-based: page starts at 0, valid range "
+                        "0..max(1,ceil(total/size))-1 (the last page is always addressable, "
+                        "even when total=0). "
                         "This admin-only endpoint is not part of the public API contract.",
             tags=["feedback"])
 def list_feedback(
@@ -505,7 +507,7 @@ def list_feedback(
     os_filter: str = Query('', alias='os',
                            description='筛选系统 windows/macos/linux/unknown（兼容 win32/darwin）'),
     plugin_version: str = Query('', description='筛选插件版本（精确匹配，unknown=空串桶）'),
-    page: int = Query(0, ge=0, description='页码（0-based，合法范围 0..total_pages-1，total_pages=ceil(total/size)）'),
+    page: int = Query(0, ge=0, description='页码（0-based，合法范围 0..max(1,ceil(total/size))-1）'),
     size: int = Query(FEEDBACK_PAGE_SIZE_DEFAULT, ge=1, le=100),
     user: dict = Depends(require_admin),
 ):
@@ -713,7 +715,7 @@ def my_feedback(
                 "total_pages": max(1, (total + size - 1) // size)}
     except Exception as e:
         log.warning(f"feedback mine failed: {e}")
-        return {"items": [], "total": 0, "error": str(e)}
+        return {"items": [], "total": 0, "page": page, "total_pages": 1, "error": str(e)}
 
 
 def _group_plugin_version(c) -> dict:

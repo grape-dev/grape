@@ -138,6 +138,24 @@ class TestFeedbackMinePagination:
                            params={"page": bad, "size": SIZE})
             assert r.status_code == 422, f"page={bad} 应被拒: {r.text}"
 
+    def test_degraded_branch_keeps_page_and_total_pages(self, monkeypatch):
+        """降级分支（DB 异常）也必须回 `page`/`total_pages`——遍历式调用方拿得到边界。"""
+        from src.domains.mgmt.routes import feedback as feedback_routes
+
+        class _BoomLock:
+            def __enter__(self):
+                raise RuntimeError("simulated db failure")
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(feedback_routes, "db_lock", _BoomLock())
+        body = self._get(page=2, size=SIZE)
+        assert body["items"] == [] and body["total"] == 0
+        assert body["page"] == 2
+        assert body["total_pages"] == 1
+        assert "simulated db failure" in body["error"]
+
 
 class TestFeedbackMineOpenAPIContract:
     def test_page_param_declares_1_based(self):
@@ -156,7 +174,12 @@ class TestFeedbackMineOpenAPIContract:
         assert "/api/feedback/list" not in client.get("/openapi.json").json()["paths"]
         route = next(r for r in feedback_routes.router.routes
                      if getattr(r, "path", "") == "/api/feedback/list")
-        assert "0-based" in (route.description or "")
+        description = route.description or ""
+        assert "0-based" in description
+        # total=0 时 `0..ceil(total/size)-1` 会退化为 `0..-1`；合法范围必须对空集仍可达最后一页
+        assert "max(1,ceil(total/size))-1" in description
+        page_param = next(p for p in route.dependant.query_params if p.name == "page")
+        assert "max(1,ceil(total/size))-1" in (page_param.field_info.description or "")
         admin_token, admin_id = _admin_jwt()
         try:
             r = client.get("/api/feedback/list", headers={"Authorization": f"Bearer {admin_token}"},
