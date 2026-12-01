@@ -149,27 +149,67 @@ def test_pending_review_exit_is_not_nudged():
 
 
 def test_existing_response_fields_are_preserved():
-    """回归：新增 handoff 键不得动既有响应契约（ok/status/self_reported/artifacts_warnings）。"""
+    """回归：缺交接的首次自报是「拒绝」契约（ok=false/handoff），既有字段仍在。"""
     _seed()
     body = _complete(_token(), {"actions": ["a"], "conclusion": "c"}).json()
-    assert body["ok"] is True
+    assert body["ok"] is False
+    assert body["status"] == "handoff_required"
     assert body["task_id"] == TASK
-    assert body["self_reported"] is True
+    assert body["self_reported"] is False
     assert "artifacts_warnings" in body
-    assert "handoff" in body
+    assert body["handoff"]["status"] == "missing"
 
 
-def test_task_status_and_result_untouched_by_guard():
-    """校验只读：任务行除 self_reported/result_text 的自报写入外不被改动。"""
+def test_second_missing_report_escalates_and_is_accepted(monkeypatch):
+    """第二次仍缺交接 → 告警一次，并放行自报（不再拒绝）。"""
     _seed()
-    _complete(_token())
+    calls: list = []
+    from src.domains.runtime import handoff_guard
+    monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
+                        lambda task, rep: calls.append(task.get("id")) or True)
+    first = _complete(_token()).json()
+    assert first["ok"] is False and first["self_reported"] is False
+    second = _complete(_token(), {"actions": ["a"], "conclusion": "c"}).json()
+    assert second["ok"] is True
+    assert second["self_reported"] is True
+    assert second["handoff"]["escalated"] is True
+    assert calls == [TASK]
     with db_lock:
         row = db.cursor().execute(
             "SELECT status, self_reported, result_text FROM agent_tasks WHERE id=?",
             (TASK,)).fetchone()
-    assert row[1] == 1                       # 自报信号照常落
-    assert '"conclusion"' in (row[2] or "")  # 结构化结论照常落
-    assert row[0] in ("running", "completed")
+    assert row[0] == "running"               # 终态仍由流结束定案
+    assert row[1] == 1                       # 第二次自报被接受
+    assert '"conclusion"' in (row[2] or "")
+
+
+def test_task_status_and_result_untouched_on_first_refusal():
+    """首次缺交接被拒：任务行不落终态、不写 self_reported/result_text。"""
+    _seed()
+    _complete(_token(), {"actions": ["a"], "conclusion": "c"})
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT status, self_reported, result_text FROM agent_tasks WHERE id=?",
+            (TASK,)).fetchone()
+    assert row[0] == "running"
+    assert row[1] == 0
+    assert (row[2] or "") == ""
+
+
+def test_stream_end_completes_with_missing_handoff_and_alerts(monkeypatch):
+    """流结束仍缺交接：立即告警，但照常收尾（不再挂在 running）。"""
+    _seed()
+    calls: list = []
+    from src.domains.runtime import handoff_guard
+    monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
+                        lambda task, rep: calls.append(task.get("id")) or True)
+    from src.domains.runtime.engine import service as svc
+    assert svc.finalize_by_stream_end(TASK, "stream ended", 0) is True
+    assert calls == [TASK]
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT status, self_reported FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
+    assert row[0] == "completed"
 
 
 def test_agent_fixing_it_via_pending_review_clears_the_nudge():
