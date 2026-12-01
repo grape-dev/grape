@@ -3433,6 +3433,9 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
     _validate_scene_skill_scope(nodes_json, repo_key)
 
     scene_id = body.scene_id or str(uuid.uuid4())
+    # Issue #3943：创建路径同样校验关联仓库权限/上限，避免绕过 advanced-options 的 403。
+    # 校验必须在任何审计/落库副作用之前，否则被拒请求仍会留下审计行。
+    _linked_repos = _normalize_linked_repos(user, body.linked_repos or [])
     # Issue #3789：解析并固化节点 skill_id（派发以 id 为权威，消除名字降级告警）
     _persist_scene_skill_ids(nodes_json, repo_key, scene_id)
     _audit_scene_user_skill_bindings(nodes_json, repo_key, scene_id, user, request)
@@ -3443,9 +3446,6 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
         if not qa_node or not qa_node.enabled or not qa_node.skill:
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": "开启 PR 订阅需要先配置 QA Agent 并启用技能"})
-
-    # Issue #3943：创建路径同样校验关联仓库权限/上限，避免绕过 advanced-options 的 403
-    _linked_repos = _normalize_linked_repos(user, body.linked_repos or [])
 
     try:
         db_id = create_custom_scene(
@@ -3938,14 +3938,15 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
 
     # body.nodes 为空时不覆盖已有 nodes（只更新 pr_subscription_enabled 等字段）
     _update_nodes = nodes_json if body.nodes else existing.get("nodes", [])
+    # Issue #3943：更新路径同样校验关联仓库权限/上限；None=不更新，[]=清空。
+    # 校验前移到审计/技能固化等副作用之前，避免 403 被拒请求仍落审计行。
+    _linked_repos = None if body.linked_repos is None else _normalize_linked_repos(user, body.linked_repos)
     # Issue #1758: 保存即拦截——repo 级场景**按名**引用 user 技能一律拒绝（含创建者本人）→ 400
     if repo_key and body.nodes:
         _validate_scene_skill_scope(_update_nodes, repo_key)
         # Issue #3789：保存时解析并固化 skill_id（派发以 id 为权威）
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id)
         _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user, request)
-    # Issue #3943：更新路径同样校验关联仓库权限/上限；None=不更新，[]=清空
-    _linked_repos = None if body.linked_repos is None else _normalize_linked_repos(user, body.linked_repos)
     update_custom_scene(
         scene_id=scene_id, repo_key=repo_key, nodes=_update_nodes,
         name=body.name, description=body.description, icon=body.icon,

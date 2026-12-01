@@ -196,7 +196,7 @@
           <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
           <div class="dbv-cflist">
             <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
-<AGSearchSelect
+              <AGSearchSelect
                 :model-value="lr.repoKey"
                 class="dbv-lrrepo"
                 :options="linkedRepoPickerOptions"
@@ -549,7 +549,7 @@
             <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
             <div class="dbv-cflist">
               <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
-<AGSearchSelect
+                <AGSearchSelect
                   :model-value="lr.repoKey"
                   class="dbv-lrrepo"
                   :options="linkedRepoPickerOptions"
@@ -1413,6 +1413,8 @@ import {
   linkedRepoOptionFor as findLinkedRepoOption,
   linkedRepoBranchFallback,
   normalizeLinkedRepoKey,
+  sceneCreatePayload,
+  sceneCreateDoneTarget,
 } from '../lib/linked-repo.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 
@@ -2251,19 +2253,20 @@ function stripRepoPrefix(rk) {
 function linkedRepoLabel(r) {
   return linkedRepoDisplayName(r, t)
 }
-function linkedRepoOptionFor(repoKey) {
-  return findLinkedRepoOption(repoKey, linkedRepoOptions.value)
-}
 // Issue #393fc76e9：分支接口显式携带平台（repo_key），避免同名仓被 user_repos 的
 // github: 记录带偏（托管仓被误判 → 分支只剩 main）。仅在当前仓库与查询 owner/repo
 // 一致时携带，跨仓页面不会注入错误平台。
+function repoKeyQS(repoKey) {
+  const rk = String(repoKey || '').trim()
+  return rk.indexOf(':') > 0 ? '?repo_key=' + encodeURIComponent(rk) : ''
+}
 function branchQS(owner, name) {
   try {
     const rk = (currentRepo() || {}).repoKey || ''
     if (rk && rk.indexOf(':') > 0) {
       const bare = stripRepoPrefix(rk)
       if (!owner || !name || bare === owner + '/' + name) {
-        return '?repo_key=' + encodeURIComponent(rk)
+        return repoKeyQS(rk)
       }
     }
   } catch (e) {
@@ -3084,29 +3087,34 @@ function saveCreateScene() {
     return
   }
   const nodesPayload = buildNodesPayload(editNodes.value)
+  // 高级选项先本地校验，避免场景创建成功后因配置项非法而留下孤儿场景。
+  const wb = advWorkBranch.value || 'main'
+  const cf = collectFields(advFields.value)
+  if (cf.error) {
+    app().showToast(cf.error)
+    return
+  }
+  const lr = collectLinkedRepos()
+  const createPayload = sceneCreatePayload({
+    name: createName.value.trim(),
+    description: createDesc.value.trim(),
+    nodes: nodesPayload,
+    icon: createIcon.value,
+    prSubscriptionEnabled: createPrSub.value,
+    // Issue #5083：linked_repos 随 create 一并落库（create 路径已做权限/上限校验），
+    // 避免「场景已建、关联仓库丢失」；首个创建请求即携带，重试不会产生重复场景。
+    linkedRepos: lr,
+  })
   API()
-    .post('/scenes?repo=' + encodeURIComponent(dashOwner.value + '/' + dashName.value), {
-      name: createName.value.trim(),
-      description: createDesc.value.trim(),
-      scope: 'repo',
-      nodes: nodesPayload,
-      icon: createIcon.value,
-      pr_subscription_enabled: createPrSub.value,
-    })
+    .post('/scenes?repo=' + encodeURIComponent(dashOwner.value + '/' + dashName.value), createPayload)
     .then(function (r) {
       G.window._dashboardEditing = false
       clearDashEditMode()
       clearDashDraft(dashOwner.value, dashName.value, 'create')
-      // 收集高级选项并保存
-      const wb = advWorkBranch.value || 'main'
-      const cf = collectFields(advFields.value)
-      if (cf.error) {
-        app().showToast(cf.error)
-        return
-      }
-      const lr = collectLinkedRepos()
+      // 关联仓库已随 create 写入，这里补工作分支/自定义字段。仍全量携带
+      // linked_repos，因为 advanced-options 是整体覆盖语义。
       const advPromise =
-        wb || cf.fields.length || lr.length
+        wb || cf.fields.length
           ? API().put(
               '/scenes/' +
                 encodeURIComponent(r.scene_id) +
@@ -3117,13 +3125,16 @@ function saveCreateScene() {
           : Promise.resolve()
       advPromise
         .then(function () {
+          const done = sceneCreateDoneTarget(r.scene_id, true)
           app().showToast(t('scene_created'))
-          app().nav('dash')
+          app().nav(done.view, done.sceneId || undefined)
         })
         .catch(function (e) {
-          // Issue #3943：关联仓库等高级选项保存失败（含新增 403）不得静默吞掉，
-          // 提示错误并留在当前页，避免场景已创建但关联仓库被悄悄丢弃。
+          // 场景已经创建成功：高级选项失败时跳转到已创建场景，禁止停留在新建页
+          // 重试再 POST 生成重复/孤儿场景。linked_repos 已随 create 落库，不会丢失。
           app().showToast(t('save_failed', { msg: e?.detail?.message || e?.message || '' }))
+          const done = sceneCreateDoneTarget(r.scene_id, false)
+          app().nav(done.view, done.sceneId)
         })
     })
     .catch((e) => {
@@ -3266,12 +3277,14 @@ function addLinkedRepo() {
 function loadLinkedBranches(i) {
   const lr = linkedRepos.value[i]
   if (!lr || !lr.repoKey) return
-  const opt = linkedRepoOptionFor(lr.repoKey)
+  const opt = findLinkedRepoOption(lr.repoKey, linkedRepoOptions.value)
   // Issue #3943: 历史裸键统一规范化为带平台前缀的 repo_key，分支接口才能解析平台
   const repoKey = normalizeLinkedRepoKey(lr.repoKey, linkedRepoOptions.value)
   const parts = stripRepoPrefixShared(repoKey).split('/')
   if (parts.length < 2) return
-  const qs = repoKey.indexOf(':') > 0 ? '?repo_key=' + encodeURIComponent(repoKey) : ''
+  // qs 来自 /repos/member 选项；选项未就绪（历史裸键未规范化）时用 branchQS
+  // 兜底同仓同名跨平台的 repo_key，避免分支请求丢失平台上下文。
+  const qs = repoKeyQS(repoKey) || branchQS(parts[0], parts[1])
   // 只有「选项已就绪且确认未托管」才降级 main 并提示；选项缺失/未就绪时静默，
   // 避免 /repos/member 失败时把已托管仓库误降级为未托管。降级决策收敛在纯函数内，
   // 便于行为级测试覆盖分支降级（Issue #5083 Acceptance 6）。

@@ -68,6 +68,7 @@ def route_user():
     )
     from src.kernel.auth_sdk.jwt_utils import create_access_token
     acc = create_grape_account("t5083route", "", "pw5083")
+    created = bool(acc)
     if not acc:
         acc = get_grape_account_by_username("t5083route")
     uid = str(acc["id"])
@@ -78,7 +79,9 @@ def route_user():
         c.execute("DELETE FROM session_api_tokens WHERE session_key=?", ("sess-5083-route",))
         c.execute("DELETE FROM org_member WHERE user_id=?", (uid,))
         c.execute("DELETE FROM user_repos WHERE user_id=?", (uid,))
-        c.execute("DELETE FROM grape_accounts WHERE id=?", (uid,))
+        # 复用同名既有账号时只清测试数据，不删账号本身。
+        if created:
+            c.execute("DELETE FROM grape_accounts WHERE id=?", (uid,))
         db.commit()
 
 
@@ -601,3 +604,48 @@ def test_frontend_view_uses_helpers_and_awaits_options():
     assert "linkedRepoOptionsReady" in src
     # 分支降级决策收敛到已做行为级测试的纯函数
     assert "linkedRepoBranchFallback(linkedRepoOptionsReady.value, opt)" in src
+
+
+def test_frontend_create_scene_avoids_duplicate_on_adv_failure():
+    """创建失败不重复建场景（P2）：linked_repos 随 create 提交；高级选项失败跳已建场景。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    lib = os.path.join(
+        os.path.dirname(__file__), "..", "..",
+        "src", "api", "frontend", "app", "src", "lib", "linked-repo.js")
+    lib_url = "file://" + os.path.abspath(lib)
+    script = """
+import { sceneCreatePayload, sceneCreateDoneTarget } from %s;
+const payload = sceneCreatePayload({
+  name: 's5083', description: 'desc', nodes: [{ id: 'coding' }], icon: '📦',
+  prSubscriptionEnabled: true,
+  linkedRepos: [{ repo_key: 'gitee:org/x', branch: 'dev' }],
+});
+console.log(JSON.stringify({
+  payload: payload,
+  okNav: sceneCreateDoneTarget('scene-5083', true),
+  failNav: sceneCreateDoneTarget('scene-5083', false),
+}));
+""" % json.dumps(lib_url)
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip())
+    # linked_repos 必须随 create 一次提交，失败即整体失败，不产生孤儿场景
+    assert out["payload"]["linked_repos"] == [{"repo_key": "gitee:org/x", "branch": "dev"}]
+    assert out["payload"]["scope"] == "repo"
+    assert out["payload"]["pr_subscription_enabled"] is True
+    # 高级选项成功回列表；失败跳已创建场景详情，禁止停留新建页重试再 POST
+    assert out["okNav"] == {"view": "dash", "sceneId": ""}
+    assert out["failNav"] == {"view": "scene-detail-local", "sceneId": "scene-5083"}
+
+
+def test_frontend_view_wires_create_helpers_to_prevent_duplicate():
+    """视图接线：create 请求带 linked_repos，高级选项失败按已建场景 id 跳转。"""
+    src = _frontend_view_source()
+    assert "sceneCreatePayload({" in src
+    assert "linkedRepos: lr" in src
+    assert "sceneCreateDoneTarget(r.scene_id, false)" in src
+    assert "sceneCreateDoneTarget(r.scene_id, true)" in src

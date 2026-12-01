@@ -692,7 +692,8 @@ def operable_repo_keys(user: dict, org_id: str = "") -> set:
       个人组织放宽到其他个人组织）；
     - 仅保留用户面可见平台（禁用平台不参与可关联集合）。
 
-    DB 查询异常直接向上抛出（fail-closed），不吞异常后静默收窄集合。
+    DB 查询异常时 ``_filter_repos`` 对托管表读取失败做 fail-closed：无法判定
+    组织归属的仓库一律隐藏（宁可少显示不越权），而不是把异常向上抛出后静默收窄。
 
     注意：本函数只读 ``user_repos`` 缓存，不触发 VCS 回源刷新（与
     ``GET /repos/member`` 的“空/过期自动刷新”相比更保守）。因此写路径

@@ -3,11 +3,11 @@
 // 背景：选择面拓展为 /repos/member 全量可操作仓库后，选项值是带平台前缀的
 // repo_key，而历史配置可能存的是裸 owner/repo。若直接用字符串相等匹配，
 // 历史裸键回显为空、托管标识失效、分支请求也拿不到平台前缀。
-// 这里统一做「精确优先 → 裸键唯一匹配 → 默认前缀」的规范化。
+// 这里统一做「精确优先 → 裸键唯一匹配 → 保留裸键」的规范化。
 // provider 前缀剥离复用 lib/repo-key.js 的唯一实现，避免口径分叉。
 import { stripRepoPrefix } from './repo-key.js'
 
-export function repoNameOf(row) {
+function repoNameOf(row) {
   if (!row) return ''
   return String(row.full_name || '') || stripRepoPrefix(row.repo_key)
 }
@@ -64,6 +64,28 @@ export function linkedRepoBranchFallback(optionsReady, option) {
     }
   }
   return { branches: [], fallbackBranch: '', toastKey: '' }
+}
+
+// 新建场景提交体（Issue #5083 P2）：linked_repos 随 create 一次提交，create 路径
+// 已做权限/上限校验；后续高级选项保存失败也不会出现「场景已建但关联仓库丢失」。
+export function sceneCreatePayload(fields) {
+  const f = fields || {}
+  return {
+    name: f.name || '',
+    description: f.description || '',
+    scope: 'repo',
+    nodes: f.nodes || [],
+    icon: f.icon || '',
+    pr_subscription_enabled: !!f.prSubscriptionEnabled,
+    linked_repos: f.linkedRepos || [],
+  }
+}
+
+// 新建场景收尾导航（Issue #5083 P2）：高级选项保存成功才回列表；失败跳转已创建
+// 场景详情，禁止停留在新建页重试再次 POST 生成重复/孤儿场景。
+export function sceneCreateDoneTarget(sceneId, advancedSaved) {
+  if (advancedSaved) return { view: 'dash', sceneId: '' }
+  return { view: 'scene-detail-local', sceneId: String(sceneId || '') }
 }
 
 // 托管标识以是否已纳入托管表（in_managed）为准；is_hosted 仅表示 webhook 就绪。
