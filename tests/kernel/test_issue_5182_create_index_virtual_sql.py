@@ -33,6 +33,10 @@ class _FakeRawCursor:
     def fetchone(self):
         return self._row
 
+    def fetchall(self):
+        rows, self._row = ([self._row] if self._row is not None else []), None
+        return rows
+
     def created(self) -> list:
         return [s for s, _ in self.statements if s.lstrip().upper().startswith("CREATE")]
 
@@ -50,6 +54,7 @@ def test_virtual_sql_noop_when_present():
     raw = _FakeRawCursor(exists=True)
     assert run_virtual_sql(raw, "CREATE INDEX IF NOT EXISTS idx_run ON t(run_id)") is True
     assert raw.created() == [], "索引已存在时不得重复建（幂等）"
+    assert raw.fetchone() is None, "判存结果集必须消费干净（execute 后 fetchone 语义同 sqlite DDL）"
 
 
 def test_virtual_sql_text_column_gets_prefix():

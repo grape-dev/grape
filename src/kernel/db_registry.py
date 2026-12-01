@@ -366,6 +366,14 @@ def parse_dsn(dsn: str) -> dict:
     }
 
 
+def _mysql_errno(exc: BaseException) -> int:
+    """从驱动异常里取 MySQL 错误码（pymysql: ``(1064, "msg")``）；取不到返回 0。"""
+    args = getattr(exc, "args", ())
+    if args and isinstance(args[0], int):
+        return int(args[0])
+    return 0
+
+
 class _CompatCursor:
     """把 sqlite 方言 SQL（? / INSERT OR IGNORE / PRAGMA）翻译成 MySQL 再执行。"""
 
@@ -396,7 +404,15 @@ class _CompatCursor:
         try:
             if run_virtual_sql(self._raw, sql, params):
                 return self
-        except Exception as e:  # 保持原语义：写侧失败上抛，读侧降级为不处理
+        except Exception as e:  # noqa: BLE001
+            # 驱动返回的服务端错误（args[0] 为 MySQL 错误码，如 1146 / 1170）必须
+            # 原样上抛：兼容层已经把语句下发过一次，回退只是拿原始 SQL 再打一次
+            # 驱动——最终以 1064（语法错）覆盖真实错因，且让迁移失败看起来像
+            # 「方言不支持」而不是「表/列不存在」（Issue #5182 QA Nit）。
+            # 只有非服务端错误（兼容层自身不可用，如最小 fake 缺接口）才降级回退。
+            code = _mysql_errno(e)
+            if 1000 <= code <= 2999:
+                raise
             log.warning(f"db_registry: virtual sql failed, fallback raw: {sql[:80]!r} ({e})")
         sql2 = translate_sql(sql) or sql
         if params is None:

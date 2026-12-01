@@ -362,7 +362,11 @@ def execute_create_index_if_not_exists(raw_cursor, sql: str) -> bool:
     m = _CREATE_INDEX_RE.match(sql)
     if not m:
         return False
-    unique = "UNIQUE " if _CREATE_INDEX_HEAD_RE.match(sql).group(1) else ""
+    # 语句头单独判 UNIQUE 并做 None 兜底：两条正则前缀一旦不同步（例如给
+    # `_CREATE_INDEX_RE` 放宽空白/注释），未匹配的 `.group(1)` 会抛
+    # AttributeError 而不是返回 False（Issue #5182 QA Nit）。
+    mh = _CREATE_INDEX_HEAD_RE.match(sql)
+    unique = "UNIQUE " if (mh and mh.group(1)) else ""
     idx, tbl, cols = m.group(1), m.group(2), m.group(3)
     # MySQL 不支持部分索引（WHERE 子句），降级为全列唯一索引。
     # m.group(4) 是 WHERE 子句，MySQL 端丢弃不用。
@@ -371,7 +375,15 @@ def execute_create_index_if_not_exists(raw_cursor, sql: str) -> bool:
         "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND INDEX_NAME=%s",
         (tbl, idx),
     )
-    exists = raw_cursor.fetchone()[0] > 0
+    row = raw_cursor.fetchone()
+    exists = bool(row) and row[0] > 0
+    # 消费判存的结果集：调用方（`db_registry._CompatCursor` 透传 fetchone/fetchall）
+    # 在 execute 之后可能继续读游标，必须与 sqlite DDL「无结果集 → None」以及
+    # `MySQLCompatCursor`（命中分支显式 `self._rows=[]`）语义一致，不得把判存的
+    # COUNT 行透给调用方（Issue #5182 QA Nit）。
+    _drain = getattr(raw_cursor, "fetchall", None)
+    if _drain is not None:
+        _drain()
     if not exists:
         # TEXT/BLOB 列建索引需前缀长度（MySQL 限制），自动加 (191)
         # F7 附带：调用方已带前缀长度（如 repo_key(255)）时先剥掉，统一走本逻辑
