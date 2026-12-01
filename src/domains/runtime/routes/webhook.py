@@ -3746,11 +3746,6 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     context = payload.get("context", "")
     issue_number = payload.get("issue_number", "")
     pr_number = _a2a_pr_number(payload)
-    # Issue #5129：PR 锚点只在缺 issue_number 时生效；值仅用于事件/anchor 维度，
-    # 不写回 payload.issue_number（不伪造 Issue 号）。
-    _pr_anchor = f"pr_{pr_number}" if (pr_number and not issue_number) else ""
-    _event_anchor = str(issue_number) if issue_number else _pr_anchor
-    _event_anchor_ref = f"#{_event_anchor}" if _event_anchor else ""
 
     # repo_key 解析：带前缀按前缀；无前缀查 managed_repos 反查实际 provider
     # （Issue #544 审查修正② / #4091：与 GET /api/a2a/status 统一走 _resolve_a2a_repo_scope）
@@ -3781,6 +3776,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             log.info(f"A2A #755: issue_number backfilled to {_mapped_num} (via {_mapped_via}, repo={repo_key})")
     except Exception as _755_e:
         log.warning(f"A2A #755: entry issue_number backfill failed, keep original: {_755_e}")
+
+    # Issue #5129：PR 锚点只在缺 issue_number 时生效；值仅用于事件/anchor 维度，
+    # 不写回 payload.issue_number（不伪造 Issue 号）。
+    # 必须在 Issue #755 单号回填之后计算：回填会把 issue_number 换成目标仓真实单号，
+    # 事件 issue_id / append_guarded_a2a_event 去重键 / 派发锚点须取回填后的值。
+    _pr_anchor = f"pr_{pr_number}" if (pr_number and not issue_number) else ""
+    _event_anchor = str(issue_number) if issue_number else _pr_anchor
+    _event_anchor_ref = f"#{_event_anchor}" if _event_anchor else ""
 
     # Issue #1668：a2a_event 触发人账号解析（payload.account → 已认证调用方登录名 → Issue creator，空则告警）。
     # 禁止回退仓库属主：解析结果同步写入 payload.account / 事件 actor / 任务 ACCOUNT。
