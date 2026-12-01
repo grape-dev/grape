@@ -1559,7 +1559,8 @@ class RedispatchBody(BaseModel):
 
 
 def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bool,
-                    clear_self_loop: bool = False, reason: str = ""):
+                    clear_self_loop: bool = False, reason: str = "",
+                    refresh_binding: bool = False):
     """重派公共执行体（公共路由 / 内部通道共用）：回放 → 执行 → 单点审计 + 单点日志。
 
     Issue #4965：受控清除并重派（clear_self_loop=True）必须跳过 30s 回放缓存——否则
@@ -1577,13 +1578,18 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
     try:
         _repo_key = _redispatch_audit_repo_key(seq)
         if clear_self_loop:
-            _result = _redispatch_event(seq=seq, local_only=local_only, user=user,
-                                        skip_debounce=True, clear_self_loop=True,
-                                        reason=reason)
+            _event_kwargs = dict(seq=seq, local_only=local_only, user=user,
+                                 skip_debounce=True, clear_self_loop=True,
+                                 reason=reason)
         else:
             # 兼容既有内部调用/测试替身：普通重派保持原调用签名（不传清除参数）。
-            _result = _redispatch_event(seq=seq, local_only=local_only, user=user,
-                                        skip_debounce=skip_debounce)
+            _event_kwargs = dict(seq=seq, local_only=local_only, user=user,
+                                 skip_debounce=skip_debounce)
+        # Issue #5207：仅在显式请求刷新时透传新关键字，保持既有 _redispatch_event
+        # 桩/调用点（monkeypatch 测试）的签名兼容。
+        if refresh_binding:
+            _event_kwargs["refresh_binding"] = True
+        _result = _redispatch_event(**_event_kwargs)
     except HTTPException as _he:
         _detail = _he.detail
         _audit_admin_action(_repo_key or _redispatch_audit_repo_key(seq), seq,
@@ -1655,7 +1661,8 @@ def _guard_trace_target(seq: int) -> None:
 
 
 @router.post("/{seq}/redispatch", operation_id="events_redispatch", summary="Redispatch event", description="Manually redispatches an event task (for tasks stuck running>10min or failed). Non-terminal tasks are requeued; terminal/missing tasks are marked failed and re-enqueued. local_only forces the original runtime.")
-def redispatch_event(seq: int, local_only: bool = False, body: RedispatchBody | None = None,
+def redispatch_event(seq: int, local_only: bool = False, refresh_binding: bool = False,
+                     body: RedispatchBody | None = None,
                      user: dict = Depends(require_no_session_token)):
     """手动重新派发事件任务（卡死 running>10min / failed 时人工收敛）。
 
@@ -1667,6 +1674,10 @@ def redispatch_event(seq: int, local_only: bool = False, body: RedispatchBody | 
     local_only=True（本机重试）：强制使用原 task.runtime_id 同机重跑，
     跳过 pick_engine，不换机器。原 runtime_id 不可用（下线/不健康）→ 返回 4xx 错误，不切换。
 
+    refresh_binding（Issue #5207）：默认 False = 原样重放（沿用原事件/任务载荷里的
+    skill/engine 绑定）；True = 按场景当前 skill/engine 绑定重建 payload。绑定读取失败
+    时沿用原载荷并在回执/日志标注降级（binding_source=original_payload）。
+
     Issue #2547：入队失败一律显式 409/500（事件留可读失败原因），回执 task_id
     只为真实任务 id 或 null（附 note），不再用 "(new)" 占位冒充成功。
     Issue #4345：失败审计记 redispatch_failed + dispatch=failed（附 reason/
@@ -1676,16 +1687,18 @@ def redispatch_event(seq: int, local_only: bool = False, body: RedispatchBody | 
     return _run_redispatch(
         seq, local_only=local_only, user=user, skip_debounce=False,
         clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
-        reason=str(getattr(body, "reason", "") or ""))
+        reason=str(getattr(body, "reason", "") or ""),
+        refresh_binding=refresh_binding)
 
 
-def redispatch_event_internal(seq: int, user: dict):
+def redispatch_event_internal(seq: int, user: dict, refresh_binding: bool = False):
     """内部重派通道（仅限服务内调用）：显式跳过 30s 用户级幂等门，其余语义与公共通道一致。
 
     HTTP 路由不暴露 skip_debounce，公共 API 的防抖行为不变（Issue #2517）。
     Issue #2547：出口审计与公共通道同款（成功/失败留痕对齐主流程结果）。
     """
-    return _run_redispatch(seq, local_only=False, user=user, skip_debounce=True)
+    return _run_redispatch(seq, local_only=False, user=user, skip_debounce=True,
+                           refresh_binding=refresh_binding)
 
 
 def _redispatch_audit_repo_key(seq: int) -> str:
@@ -2022,12 +2035,181 @@ def _resolve_redispatch_prompt(evt: dict, old: dict, history_lookup) -> tuple[di
     return old, "none", _miss
 
 
+def _resolve_scene_skill_binding(repo_key: str, agent_type: str, issue_id: str,
+                                 scene_id: str = "", scene_uid: int = 0):
+    """读取场景节点当前的 skill 绑定（Issue #5207 refresh_binding）。
+
+    返回 `(skill_name, skill_id, scene_id, scene_uid)`；无场景 / 节点无 skill → 空名。
+    与首次派发同源：先取节点 skill 名，再用 ``resolve_skill_dispatch`` 以节点
+    skill_id 权威解析（allow_user=False，场景共享配置不命中个人档）。
+    """
+    if not scene_id:
+        try:
+            from src.api.session_store import get_issue_scene
+            scene_id, scene_uid = get_issue_scene(repo_key, issue_id)
+        except Exception as e:
+            log.warning(f"[redispatch] refresh binding: scene lookup failed "
+                        f"for {repo_key}#{issue_id}: {e}")
+            return "", 0, "", 0
+    if not scene_id:
+        return "", 0, "", scene_uid
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import (
+            resolve_skill_from_pipeline, resolve_scene_node_skill_id)
+        skill = resolve_skill_from_pipeline(
+            repo_key, agent_type, scene_id=scene_id, user_id=scene_uid) or ""
+        if not skill:
+            return "", 0, scene_id, scene_uid
+        node_sid = resolve_scene_node_skill_id(
+            repo_key, agent_type, scene_id=scene_id, user_id=scene_uid) or 0
+        skill_id = node_sid
+        try:
+            from src.domains.mgmt.public import resolve_skill_dispatch
+            res = resolve_skill_dispatch(
+                skill, node_sid, repo_key=repo_key, user_id=scene_uid,
+                scene_id=scene_id, node_tag=agent_type, agent_type=agent_type,
+                allow_user=False)
+            if res.get("skill_name"):
+                skill = res["skill_name"]
+            if res.get("skill_id"):
+                skill_id = int(res["skill_id"])
+        except Exception as e:
+            log.warning(f"[redispatch] refresh binding: skill dispatch resolve "
+                        f"failed (degrade to name/id): {e}")
+        return skill, skill_id, scene_id, scene_uid
+    except Exception as e:
+        log.warning(f"[redispatch] refresh binding: scene={scene_id} skill read "
+                    f"failed: {e}")
+        return "", 0, scene_id, scene_uid
+
+
+def _rebuild_refreshed_prompt(evt: dict, old: dict, skill: str, skill_id: int) -> str:
+    """按刷新后的 skill 重建任务 prompt（Issue #5207）。
+
+    prompt 内嵌 skill 名与路径占位，只改任务 skill 列会导致「绑定新技能但 prompt
+    仍写旧技能」的双源漂移，因此 refresh_binding=true 时一并重建。构建失败时返回
+    空串，由调用方保留原 prompt（不阻断重派）。
+    """
+    import json as _json_rp
+    try:
+        from src.kernel.prompt_builder import build_devops_agent_prompt
+        _evt = dict(evt)
+        _payload = _evt.get("payload")
+        if isinstance(_payload, str):
+            try:
+                _payload = _json_rp.loads(_payload) if _payload.strip() else {}
+            except Exception:
+                _payload = {}
+        _evt["payload"] = _payload if isinstance(_payload, dict) else {}
+        _evt["repo_key"] = old.get("repo_key") or _evt.get("repo_key") or ""
+        _evt["issue_id"] = old.get("issue_id") or _evt.get("issue_id") or ""
+        _evt["_skill_path"] = skill
+        _evt["_skill_id"] = skill_id
+        return build_devops_agent_prompt(
+            _evt, [], "", [skill] if skill else [old.get("agent_type") or ""],
+            skill_path=skill, runtime_id=int(old.get("runtime_id") or 0),
+            agent_type=old.get("agent_type") or "") or ""
+    except Exception as e:
+        log.warning(f"[redispatch] refresh binding: prompt rebuild failed "
+                    f"(keep original prompt): {e}")
+        return ""
+
+
+def _refresh_task_binding(old: dict, evt: dict, refresh_binding: bool):
+    """按 refresh_binding 解析生效 skill 绑定，返回 `(updated_old, binding_info)`。
+
+    - refresh_binding=False：原样返回旧任务快照，binding_source=original_payload；
+    - True 且场景当前节点有 skill：复制旧快照并替换 skill/skill_id/skill_allow_user
+      （场景绑定禁个人档）与 prompt，binding_source=refreshed；
+    - True 但场景无绑定/读取失败：沿用原载荷并标 binding_degraded，不阻断重派。
+
+    `updated_old` 仅是内存副本，DB 行仍需调用方按需 UPDATE（queued/requeue 复用行）。
+    """
+    info = {
+        "binding_source": "original_payload",
+        "binding_degraded": False,
+        "effective_skill": (old or {}).get("skill") or "",
+        "effective_skill_id": int((old or {}).get("skill_id") or 0),
+        "engine_source": "original_payload",
+        "effective_engine": "",
+    }
+    if not refresh_binding:
+        return old, info
+    if not old:
+        # 无关联任务（事件级/onboarding 重建）：回执仍标注场景当前绑定，刷新语义由
+        # 下游标准链路（A2A/run_pipeline）按场景现配置自然生效。
+        skill, skill_id, scene_id, _scene_uid = _resolve_scene_skill_binding(
+            evt.get("repo_key") or "", evt.get("agent_type") or "",
+            evt.get("issue_id") or "")
+        if skill:
+            info.update({"binding_source": "refreshed",
+                         "effective_skill": skill,
+                         "effective_skill_id": skill_id,
+                         "binding_scene_id": scene_id,
+                         "engine_source": "refreshed"})
+        else:
+            info["binding_degraded"] = True
+            info["binding_reason"] = "scene current binding missing, fallback to original payload"
+        return old, info
+    repo_key = old.get("repo_key") or evt.get("repo_key") or ""
+    agent_type = old.get("agent_type") or evt.get("agent_type") or ""
+    issue_id = old.get("issue_id") or evt.get("issue_id") or ""
+    skill, skill_id, scene_id, _scene_uid = _resolve_scene_skill_binding(
+        repo_key, agent_type, issue_id)
+    if not skill:
+        info["binding_degraded"] = True
+        info["binding_reason"] = "scene current binding missing, fallback to original payload"
+        log.warning(f"[redispatch] seq={evt.get('seq')} refresh_binding requested but "
+                    f"scene={scene_id or '-'} node={agent_type or '-'} has no skill binding; "
+                    f"fallback to original payload skill={old.get('skill') or '-'}")
+        return old, info
+    updated = dict(old)
+    updated["skill"] = skill
+    updated["skill_id"] = skill_id
+    updated["skill_allow_user"] = 0
+    _prompt = _rebuild_refreshed_prompt(evt, old, skill, skill_id)
+    if _prompt:
+        updated["prompt"] = _prompt
+    info.update({
+        "binding_source": "refreshed",
+        "effective_skill": skill,
+        "effective_skill_id": skill_id,
+        "binding_scene_id": scene_id,
+        "engine_source": "refreshed",
+    })
+    log.info(f"[redispatch] seq={evt.get('seq')} refresh_binding: binding refreshed "
+             f"(skill={skill or '-'} skill_id={skill_id} scene={scene_id or '-'})")
+    return updated, info
+
+
+def _redispatch_binding_extra(info: dict, engine_id=None) -> dict:
+    """把生效绑定信息并入重派回执；engine_id 非空时回填 effective_engine。"""
+    extra = dict(info or {})
+    if engine_id:
+        extra["effective_engine"] = engine_id
+    return extra
+
+
+def _apply_refreshed_binding_to_row(cursor, task_id: str, old: dict, info: dict) -> None:
+    """queued/requeue 复用原行时把刷新后的 skill/prompt 写回任务行（Issue #5207）。
+
+    仅 binding_source=refreshed 时执行；未刷新（默认路径）不触碰原有列值。
+    """
+    if not task_id or not old or (info or {}).get("binding_source") != "refreshed":
+        return
+    cursor.execute(
+        "UPDATE agent_tasks SET skill=?, skill_id=?, skill_allow_user=?, prompt=? WHERE id=?",
+        (old.get("skill") or "", int(old.get("skill_id") or 0),
+         int(old.get("skill_allow_user") or 0), old.get("prompt") or "", task_id))
+
+
 def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                       skip_debounce: bool = False, clear_self_loop: bool = False,
-                      reason: str = ""):
+                      reason: str = "", refresh_binding: bool = False):
     """重派实现（公共路由 redispatch_event 与内部通道 redispatch_event_internal 共用）。
 
     skip_debounce=True 只允许服务内调用传入（takeover abort 的原子重派）；HTTP 路径恒为 False。
+    refresh_binding=True 时按场景当前 skill/engine 绑定重建任务载荷（Issue #5207）。
     """
     import json as _json
     from src.kernel.session_manager import db_lock
@@ -2055,6 +2237,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     # 1.0）归属校验：仅仓库归属人（managed_repos）可重派
     from src.api.deps import check_repo_access
     check_repo_access(user, evt.get("repo_key", "") or "")
+
+    # Issue #5207：无关联任务的路径也带默认绑定信息（有任务时下面按快照刷新）。
+    _, _binding_info = _refresh_task_binding(None, evt, refresh_binding)
 
     # Issue #2547：旧版入口审计留痕已移至出口包装（成功 redispatch/失败 redispatch_failed
     # 与主流程结果对齐，入口不再写——避免失败重派被记成成功）。
@@ -2199,7 +2384,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         # Issue #2547：引导重派为任务级自愈（无新 agent 任务）——回执 task_id=None
         # + note 说明，不再用 "(new)" 占位冒充任务 id。
         return _redispatch_success(None, (_res or {}).get("seq", 0), original_seq=seq,
-                                   note="onboarding 重派走任务级自愈重建，不产生新 agent 任务（task_id 为空）")
+                                   note="onboarding 重派走任务级自愈重建，不产生新 agent 任务（task_id 为空）",
+                                   **_redispatch_binding_extra(_binding_info))
 
     # 2) 查关联任务
     task_id = ""
@@ -2211,6 +2397,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
             task_id, task_status, _orig_rid = tr[0], tr[1] or "", tr[2] or 0
     # Issue #521：回执 task_id 一律返回收敛后实际有效任务（queued 复用=原 ID，终态重建=新 ID）
     _effective_task_id = task_id
+    _effective_engine_id = _orig_rid if tr else 0
     # Issue #4412（QA 第二轮）：终态重建时保存被取代的旧任务快照，供 retry_preview
     # 保留历史 attempt/幂等键（见 _redispatch_success.prior_task）。
     _prior_task = None
@@ -2224,6 +2411,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         if not old:
             raise HTTPException(status_code=404, detail={"code": 404,
                 "message": "关联任务不存在，无法本机重试"})
+        old, _binding_info = _refresh_task_binding(old, evt, refresh_binding)
         _orig_rid = old.get("runtime_id") or 0
         if not _orig_rid:
             raise HTTPException(status_code=409, detail={"code": 409,
@@ -2257,6 +2445,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     "WHERE id=? AND status='queued'",
                     (_orig_rid, task_id))
                 _lq_reused = clq.rowcount > 0
+                if _lq_reused:
+                    _apply_refreshed_binding_to_row(clq, task_id, old, _binding_info)
                 db.commit()
             if _lq_reused:
                 # 本机 direct 引擎 → 直接触发执行（复用原行，task_id 不变）
@@ -2296,7 +2486,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 log.info(f"[redispatch] seq={seq} local_only: queued task {task_id} reused on rid={_orig_rid} by={user.get('username','')}")
                 _mark_reissue_success(seq)
                 return _redispatch_success(task_id, seq, local_only=True,
-                                           token_reissued=bool(_tok_reissued))
+                                           token_reissued=bool(_tok_reissued),
+                                           **_redispatch_binding_extra(_binding_info, _orig_rid))
 
 
         # 校验通过 → 复用原 task 快照参数 + 原 runtime_id 新建任务（不调 pick_engine）
@@ -2374,7 +2565,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         _mark_reissue_success(seq)
         return _redispatch_success(_new_task_id, seq, local_only=True,
                                    prior_task=old,
-                                   token_reissued=bool(_tok_reissued))
+                                   token_reissued=bool(_tok_reissued),
+                                   **_redispatch_binding_extra(_binding_info, _orig_rid))
 
     # 3) 分支处理
     if task_id and task_status in ("dispatched", "running"):
@@ -2422,6 +2614,11 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                            _qbs_param + (task_id,))
                 _requeued = c2.rowcount > 0
                 if _requeued:
+                    # Issue #5207：requeue 复用原行时按 refresh_binding 刷新 skill/prompt。
+                    if refresh_binding:
+                        _rq_old, _binding_info = _refresh_task_binding(
+                            get_task(task_id), evt, refresh_binding)
+                        _apply_refreshed_binding_to_row(c2, task_id, _rq_old, _binding_info)
                     # Release busy slot on old runtime（统一收口 release_busy_slot）
                     c2.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
                     _old_rid_row = c2.fetchone()
@@ -2490,6 +2687,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             else:
                                 log.warning(f"[redispatch] seq={seq} plugin: no engine with tag={_ptag}, cleared runtime_id")
                 db.commit()
+                _effective_engine_id = _new_rid or _effective_engine_id
 
             # If reassigned to a local direct engine, trigger direct execution
             # （Issue #5294：开关开启时不识别本机直连 → 不触发本地直跑）
@@ -2569,6 +2767,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         old = get_task(task_id)
         if not old:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "关联任务不存在，无法重派"})
+        old, _binding_info = _refresh_task_binding(old, evt, refresh_binding)
         try:
             from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
             _q_is_plugin = is_plugin_mode()
@@ -2670,6 +2869,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 "WHERE id=? AND status='queued'",
                 (_q_rid, task_id))
             _q_reused = cq.rowcount > 0
+            if _q_reused:
+                _apply_refreshed_binding_to_row(cq, task_id, old, _binding_info)
             db.commit()
         if not _q_reused:
             raise HTTPException(status_code=409, detail={"code": 409,
@@ -2705,6 +2906,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 log.warning(f"[redispatch] seq={seq} queued reuse direct trigger failed: {e}")
         # 回执返回实际有效任务（复用原行 → 原 task_id）
         _effective_task_id = task_id
+        _effective_engine_id = _q_rid
     else:
         # 终态/缺失 → 复用原 task 快照参数新建任务（新 task_id，清空 runtime_session_id）
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
@@ -2744,6 +2946,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                 f"(prior_task_id={_prior_task_id}, "
                                 f"reason={_fallback_missed_reason or 'unknown'})")
             if old:
+                # Issue #5207：终态重建前按 refresh_binding 刷新 skill/prompt 快照。
+                old, _binding_info = _refresh_task_binding(old, evt, refresh_binding)
                 _sid = old.get("issue_session_id") or ""
                 _env = {}
                 # ===== Issue #253 改动1：重派贴证 — 绑定从 issue 场景重读（不抄旧任务快照）=====
@@ -2780,6 +2984,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         "message": _msg_541})
                 _pool_253 = _pool_ids_253 or ""
                 _pool_253_authoritative = _auth_253
+                if refresh_binding and _auth_253:
+                    # Issue #5207：场景权威重读成功 → engine 绑定来源标 refreshed。
+                    _binding_info["engine_source"] = "refreshed"
                 _pool_log_253 = _redispatch_pool_log_line(old, _rp_sel_253, _pool_253, _scene_253)
                 if _pool_log_253:
                     log.info(f"[redispatch] seq={seq} {_pool_log_253}")
@@ -2959,6 +3166,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         "message": f"重派出出口缺少有效任务 id（seq={seq}，入队收口被旁路）"})
                 # Issue #521：终态重建的实际有效任务 = 新任务，回执不得再返回旧（终态）task_id
                 _effective_task_id = _new_task_id
+                _effective_engine_id = _rid
                 # Issue #4412（QA 第二轮）：旧任务快照交给回执，retry_preview 基于
                 # 旧任务生成（historical_attempts / 幂等键不随新任务归零）。
                 _prior_task = old
@@ -3035,7 +3243,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         _mark_redisp(seq, seq)
                         # Issue #2547：该路径产出新事件（A2A 重入），无新 agent 任务可指
                         return _redispatch_success(None, seq,
-                                                   note="重派走事件重建（同 seq 重入），无新 agent 任务")
+                                                   note="重派走事件重建（同 seq 重入），无新 agent 任务",
+                                                   **_redispatch_binding_extra(_binding_info))
                     else:
                         raise HTTPException(status_code=409, detail={"code": 409,
                             "message": "重派失败：PR订阅场景引擎不可用或无QA节点"})
@@ -3047,7 +3256,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
 
             if _event_type == "a2a_event":
                 # Issue #4345：候选探测 + 错误逐档映射已收敛到 _redispatch_a2a_event。
-                return _redispatch_a2a_event(seq, evt)
+                _a2a_res = _redispatch_a2a_event(seq, evt)
+                _a2a_res.update(_redispatch_binding_extra(_binding_info))
+                return _a2a_res
 
             # 非 A2A 事件：从 events 表恢复参数重走 run_pipeline
             # 构建最小 webhook evt，复用 run_pipeline 路由+引擎选择+入队/执行
@@ -3085,7 +3296,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     from src.api.event_store import mark_event_redispatch_of as _mark_redisp
                     _mark_redisp(_rp_result.get("seq", 0) or seq, seq)
                     return _redispatch_success(None, _rp_result.get("seq", 0), original_seq=seq,
-                                               note="重派走 run_pipeline 事件重建，无新 agent 任务")
+                                               note="重派走 run_pipeline 事件重建，无新 agent 任务",
+                                               **_redispatch_binding_extra(_binding_info))
                 else:
                     raise HTTPException(status_code=409, detail={"code": 409,
                         "message": f"重派失败：run_pipeline 未成功（{_rp_result.get('event_type', 'unknown')}）"})
@@ -3110,16 +3322,23 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     except Exception:
         pass
 
+    log.info(f"[redispatch] seq={seq} binding source={_binding_info.get('binding_source')} "
+             f"skill={_binding_info.get('effective_skill') or '-'} "
+             f"engine={_effective_engine_id or '-'} "
+             f"engine_source={_binding_info.get('engine_source') or '-'} "
+             f"degraded={int(bool(_binding_info.get('binding_degraded')))}")
     log.info(f"[redispatch] seq={seq} repo={evt['repo_key']} agent={evt['agent_type']} task={_effective_task_id} by={user.get('username','')}")
     _mark_reissue_success(seq)
     # Issue #2547：回执真实——只返回真实任务 id；空则 None（附 note），不再 "(new)" 占位
     if not _effective_task_id:
         return _redispatch_success(None, seq,
                                    note="重派未产生新 agent 任务（事件级/引导级重建路径）",
-                                   token_reissued=bool(_tok_reissued))
+                                   token_reissued=bool(_tok_reissued),
+                                   **_redispatch_binding_extra(_binding_info, _effective_engine_id))
     return _redispatch_success(_effective_task_id, seq,
                                prior_task=_prior_task,
-                               token_reissued=bool(_tok_reissued))
+                               token_reissued=bool(_tok_reissued),
+                               **_redispatch_binding_extra(_binding_info, _effective_engine_id))
 
 
 # ====== Event 对话（event-conversation-design.md）======
