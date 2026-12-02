@@ -10,8 +10,10 @@
 | 缺键 / `false` / `0` / `"off"` / 空 | **不关闭**：识别本机引擎，行为与现状完全一致 |
 | `true` / `"true"` / `1` / `on` / `yes` | **不识别**本机直连引擎（`agent_runtimes.credential_id = 0`） |
 
-等价部署级入口：环境变量 `GRAPE_DISABLE_LOCAL_ENGINE`（`1/true/on/yes` 生效），
-优先级 env > 配置文件键。两处解析只发生在 `engine_select.disable_recognize_local_engine()`。
+等价部署级入口：环境变量 `GRAPE_DISABLE_LOCAL_ENGINE`（`1/true/on/yes` 生效）。
+合并规则是「**任一为真即关闭**」：环境变量为真即关闭；环境变量非真值（`0/false/off/空`）
+或未设置时**回落配置文件键**（配置键为真仍关闭）——不是「env 一票否决 config 键」。
+两处解析只发生在 `engine_select.disable_recognize_local_engine()`。
 
 ## 单一真源
 
@@ -37,9 +39,12 @@
 | 结果缓存 | `resolve_local_engine` 的 30s 缓存 | 开启时不读不写（缓存里可能是关闭态选中的本机引擎 id） |
 | 设备/引擎视图 | `mgmt/routes/settings.py::get_agent_runtimes` | 出口过滤本机行（agent-runtimes / runtime-devices 同一数据源） |
 | 驾驶舱 | `runtime/public.dashboard_local_runtimes` | 开启返回空集：不展示本机引擎在线态，也不追加「本机直连」设备卡 |
+| 执行认领 | `engine/local_claimer.py` 的引擎发现 + 15s presence `touch`（`touch_direct_engines`） | 开启即停：不发现也不认领本机引擎、不刷新本机行心跳；`last_seen_at` 停在旧值 |
+| 按名解析 | `mgmt/user/db.py::get_runtime_id_by_name` + 开关感知变体 `runtime_id_by_name_scope_owner_excl_local` / `agent_runtimes_145cfe_excl_local` | 按名解析不命中本机行，同名 worker 行仍可命中（排除本机行 ≠ 禁用按名解析）；**无调用方的同形变体不登记**（登记了只在三库拓扑才暴露 KeyError，`TestByNameQueryRegistry` 看护） |
 | A2A 自动选机 | `runtime/public.first_online_runtime` | 开启时 SQL 追加 `credential_id<>0`：`a2a_dispatch` 的 `engine_id=0` 兜底不再选中本机行（否则绕过开关直接在本机执行），选不到即显式 `engine_unavailable` |
 | 智能推荐广播池 | `event_pipeline` 智能推荐 opencode 池查询 | 开启时同一排除片段：本机行不进池；无远端可认领（全站仅本机在线）时显式失败，不落池等认领（避免永停 `queued`） |
-| 失败文案 | `event_pipeline` engine_unavailable / 场景全离线、`scene_precheck` engine_all_offline | 开关态点明 `disable_recognize_local_engine` 并给替代路径（绑定 worker 引擎），不再只报「全部离线 / 请配置本机引擎」 |
+| 失败文案 | `event_pipeline` engine_unavailable / 场景全离线、`scene_precheck` engine_all_offline、`a2a_dispatch` auto-select 空集 | 开关态点明 `disable_recognize_local_engine` 并给替代路径（绑定 worker 引擎），不再只报「全部离线 / 请配置本机引擎」 |
+| 场景预检 | `scene_precheck._available_engines` | 复用 `hide_local_engine`，与派发池同尺：节点只绑本机引擎 → 预检不通过（不再「预检通过、派发空池」） |
 
 ## 边界（V1 不做，已在 runtimes.md 记明）
 
