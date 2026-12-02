@@ -53,6 +53,10 @@ class TestWorkerPackage:
         assert "grape-worker/src/__init__.py" in names
         assert "grape-worker/src/domains/runtime/engine/agent.py" in names
         assert "grape-worker/src/api/merge_gate.py" in names
+        # Issue #4484（承 #4218）：pre-push 守卫钩子内端口自愈依赖
+        # src.api.contracts_wiring.ensure_bound() 惰性绑定 pipeline 端口；漏列即
+        # worker 端守卫恒 cannot-verify、默认 fail-closed 阻断全部 grape git push。
+        assert "grape-worker/src/api/contracts_wiring.py" in names
         assert "grape-worker/src/domains/runtime/engine/worktree_guard.py" in names
         assert "grape-worker/src/domains/runtime/agents/executor.py" in names
         assert "grape-worker/pyproject.toml" in names
