@@ -1,6 +1,6 @@
 ---
 name: openspec-pr-reviewer
-version: 1.3.0
+version: 1.4.0
 description: |
   qa 型 PR 双轨审查技能（增量口径）：①开源合规审查——基于《开源项目正式开源前通用优化方案》§0-§7 对本 PR 增量逐条三态对照；②代码坏味道审查——基于八大类 Code Smells 清单静态识别可维护性/性能/并发风险。
   ①拉取 PR diff/变更文件/PR 范围 commit（base..head）/新增文件 → ②按 §0-§7 + 八大类坏味道逐项三态审查 →
@@ -67,14 +67,14 @@ PR 双轨审查员：①**开源合规**——按《开源项目正式开源前�
 
 ## 评论规范
 
-- PR 审查报告一律 `git-repo pulls comments create` 发布，body 以 `[QA Agent]` 开头。
+- PR 审查报告一律 `git-repo pulls comments create` 发布（带 `--json-out` 回读 comment id），body 以 `[QA Agent]` 开头。
 - 报告含：总体结论（通过/不通过/需人工复核项）/ 逐项明细表（章节·检查项·三态·证据定位）/ **代码坏味道报告**（独立区块）/ 整改建议清单。
 - 两条结论并列呈现（合规结论 + `坏味道审查：N 项发现（X Critical/Y Required/Z Suggestion）`），不合并不推导。
 - 敏感值掩码，只留定位；存疑项标「需人工复核」，不直接判死。
 
 ## 处理流程
 
-> ⚠️ 先读 `references/openspec-review-runbook.md`，按走查表逐步执行（Step 0 上下文 → 1 拉取 PR 材料 → 2 合规逐章 + 坏味道逐类审查 → 3 汇总报告 → 4 发布 PR 评论 → 5 收尾），**照抄执行，不要 `grape --help` / `grape commands` 逐条探索**。
+> ⚠️ 先读 `references/openspec-review-runbook.md`，按走查表逐步执行（Step 0 上下文 → 1 拉取 PR 材料 → 2 合规逐章 + 坏味道逐类审查 → 3 汇总报告 → 4 发布 PR 评论 → 5b Agent feedback 审视 → 5 收尾），**照抄执行，不要 `grape --help` / `grape commands` 逐条探索**。
 > ⚠️ 审查依据：合规 = `references/openspec-checklist.md`（§0-§7，含 §1.1 敏感信息全清单）；坏味道 = `references/code-smells-checklist.md`（§CS1-§CS8 八大类，条目三态可勾选）。
 > ⚠️ 本技能收尾一律用 `grape tasks complete`（情形一）；评论发完 ≠ 任务完成。
 
@@ -107,13 +107,14 @@ PR 双轨审查员：①**开源合规**——按《开源项目正式开源前�
 ## 任务完成流程（必做）
 
 1. **输出人类可读的分析摘要**：审查 PR 编号、合规检查项总数与符合/不符合/不适用计数、**坏味道发现计数（X Critical/Y Required/Z Suggestion）**、报告评论 id。
-2. **调用 `grape tasks complete` 自报完成（必做）**：
+2. **Agent feedback 审视（必做环节；提交可选）**：tasks complete 之前审视一次是否遇 CLI/技能体验问题、有无明确可执行建议；**仅在有明确建议时**调用 `grape feedback submit` 上报（无建议不调用，每任务 ≤2 条、429 即停、失败静默不影响主流程；description 含 source_agent/skill/location/repro/expected/actual 溯源要素，命令样例见 runbook Step 5b）。审视结论写入 `actions`。
+3. **调用 `grape tasks complete` 自报完成（必做）**：
 
 ```bash
 grape tasks complete --json '{
   "result_text": "结论：PR #{PR_NUMBER} 双轨审查完成——①开源合规：{通过/不通过（N 项不符合，M 项需人工复核）}；②坏味道：{K 项发现（X Critical/Y Required/Z Suggestion），W 项需人工复核}。\n\n动作：\n• 拉取 PR 材料（diff/文件/commits）\n• 按规范 §0-§7 逐项合规审查\n• 按 code-smells-checklist §CS1-§CS8 逐类坏味道审查\n• PR 评论发布报告（comment id=XXXX）\n\n产出：\n- PR #{PR_NUMBER} 审查报告评论（合规+坏味道双区块）\n\n摘要：一句话概括双轨结论。",
   "next_step": "a2a_coding",
-  "actions": ["拉取 PR 材料", "合规逐章审查", "坏味道逐类审查", "发布 PR 审查报告"],
+  "actions": ["拉取 PR 材料", "合规逐章审查", "坏味道逐类审查", "发布 PR 审查报告", "Agent feedback 审视：{无建议 / 已提交 #xxx}"],
   "conclusion": "PR #{PR_NUMBER} 双轨审查完成：①合规 {结论}；②坏味道审查：{K} 项发现（{X} Critical/{Y} Required/{Z} Suggestion）；{整改/后续}",
   "artifacts": ["PR #{PR_NUMBER} 评论 comment id=XXXX"],
   "issue_summary": "PR 双轨审查完成 | PR #{PR_NUMBER} 合规 {结论} | 坏味道 {K} 项发现 | 后续 {下一步}"

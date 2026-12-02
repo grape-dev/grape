@@ -31,14 +31,15 @@ grape git-repo commits --owner {owner} --repo {repo} --json-out                 
 grape git-repo pulls commits --owner {owner} --repo {repo} --number {pr}                # ❌ 不存在，勿调用（会报未知命令）
 grape git-repo contents --owner {owner} --repo {repo} --path {path} --ref {sha} --raw  # 新增文件全文
 
-# 报告发布（唯一写操作：PR 评论）
-grape git-repo pulls comments create --owner {owner} --repo {repo} --number {pr} \
+# 报告发布（唯一写操作：PR 评论；--json-out 回读 comment id 取 note_id/id）
+grape git-repo pulls comments create --owner {owner} --repo {repo} --number {pr} --json-out \
   --json '{"body":"[QA Agent] ..."}'
 
 # 收尾 / 交接
 grape tasks complete --json '{"result_text":"...","next_step":"...","actions":[],"conclusion":"","issue_summary":""}'
 grape a2a handoff --json '{"agent":"coding","payload":{"repository":"...","account":"...","issue_number":N,"pr_number":P,"context":"..."}}'
 grape tasks wait --task-id {id}                       # 异步任务轮询
+grape feedback submit --json '{"category":"suggestion","feedback_kind":"skill_quality","title":"[Agent feedback] ...","description":"source_agent=qa; skill=openspec-pr-reviewer; location=<file:line>; repro=<steps>; expected=<...>; actual=<...>"}' --json-out   # Agent feedback 审视用（runbook Step 5b；只接受 --json，无独立 flag）
 ```
 
 ## 4. 命令限制与不存在的能力

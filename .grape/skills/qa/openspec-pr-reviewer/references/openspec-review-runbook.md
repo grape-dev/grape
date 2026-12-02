@@ -2,6 +2,7 @@
 
 > 目的：把 PR 双轨审查（开源合规 + 代码坏味道）的每一步固化，Agent 照着执行、不查 `--help` 探索。
 > 环境变量直接使用：`$REPO_OWNER` / `$REPO_NAME` / `$REPO_FULL_NAME` / `$ISSUE_NUMBER` / `$PR_NUMBER` / `$GRAPE_ISSUE_ID` / `$GRAPE_SCENE_ID` / `$BOT_USERNAME`。
+> ⚠️ Issue #528：PR 订阅场景（PR 无关联 Issue）`$ISSUE_NUMBER` **不注入**（服务端只注入纯数字编号），`$PR_NUMBER` 为纯数字 PR 号——涉及 Issue 的步骤（`issues detail` 等）跳过，结论改走 PR 评论回帖。
 > **评论前缀硬规**：PR 审查报告 body 一律以 `[QA Agent]` 开头。
 > ⚠️ **纯审查**：全程只读 + PR 评论发布；禁 git 写操作 / 合并 / 改文件。
 
@@ -89,13 +90,32 @@ grape git-repo pulls comments list --owner "$REPO_OWNER" --repo "$REPO_NAME" --n
 ### Step 4 · 发布 PR 评论（必做，一轮仅一条评论承载两轨结论）
 
 ```bash
-grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" \
+grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out \
   --json '{"body":"[QA Agent] PR #'"$PR_NUMBER"' 双轨审查报告（head sha: {sha}）\n## 总体结论\n- 开源合规：...\n- 坏味道审查：...\n..."}'
 ```
 
 - **同一条评论内并列两份结论**，例如：`开源合规：✅ 通过（0 项不符合）` + `坏味道审查：5 项发现（1 Critical/2 Required/2 Suggestion）`；不得因坏味道结果改写合规结论，也不得只发其中一轨。
-- 返回的 comment id 记入 `tasks complete` 的 artifacts。
+- **comment id 回读（Issue #585）**：`--json-out` 返回 JSON，取 `note_id`/`id` 字段记入 `tasks complete` 的 artifacts。
 - 发布失败重试 ≤3 次；仍失败 → Issue 评论说明 + 标注人工介入。
+
+### Step 5b · Agent feedback 审视（必做，紧邻收尾前；提交可选）
+> 环节必做：**tasks complete 之前**审视一次是否遇 CLI/技能体验问题、有无明确可执行建议；**仅在有明确建议时**调用下方命令上报（无建议不调用）。审视结论写入 `tasks complete` 的 `actions`，便于归档可见。
+
+```bash
+# ⚠️ 有明确建议时：只需传 category/title/description/feedback_kind；
+#   title 以 `[Agent feedback]` 开头（便于转 Issue 后辨识来源）；仓库/任务/技能/event_seq 由服务端从本次会话的 GRAPE_SESSION_TOKEN 自动归属（Agent 无需、也不应传）；
+#   每任务 ≤2 条，429 即停不重试；`grape commands feedback` 未见命令 → 不启用，不 curl 兜底；body 不含 token/密钥/内部路径
+grape feedback submit --json '{
+  "category": "suggestion",
+  "feedback_kind": "skill_quality",
+  "title": "[Agent feedback] <一句话问题>",
+  "description": "source_agent=qa; skill=openspec-pr-reviewer; skill_version=<当前技能版本|unknown>; env=<GRAPE_SERVER_URL|unknown>; cli=<grape --version|unknown>; os=<os|unknown>; repo=<owner/repo|unknown>; location=<file:line>; repro=<steps>; expected=<...>; actual=<...>"
+}' --json-out
+# 溯源模板（单源）：env=$GRAPE_SERVER_URL；skill_version=当前技能 SKILL.md 的 version；cli=grape --version；os=uname -srm
+# 契约 body 无这些字段 → 写入 description 文本；缺值写 unknown；不写 contract/snapshot_sha/branch/commit/package
+```
+- **审视触发**（有则上报，无则跳过）：命令/参数报错与 `grape-cli-reference.md` 不符、命令缺失、依赖 `--help` 反复试错、runbook 指引与实际 CLI 行为偏差、token/步骤浪费。
+- **提交失败静默**：feedback 是附带动作，失败不影响后续收尾（已在 tasks complete 前，直接继续收尾）。
 
 ### Step 5 · 收尾（必做，任何分支都执行到最后）
 
@@ -108,10 +128,17 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" -
    ```
    - 命中 coding 节点 → 继续校验该节点 `resolvable=true` 且 `scope_check.ok=true`；两项任一为假 → **不 A2A**，评论说明具体原因（节点不可解析/作用域校验未通过）+ 收尾 `next_step=reply_comment`。
    - 未命中 coding 节点 → **评论说明「当前场景未配置 coding 整改环节」+ 不 A2A**，直接收尾（next_step=reply_comment/done）。
+   - **ISSUE_NUMBER 降级（Issue #528）**：`$ISSUE_NUMBER` 为空或非数字（PR 订阅无关联 Issue 场景，此时 `$PR_NUMBER` 为纯数字 PR 号）→ **不调用 A2A 交办**（A2A 的 `issue_number` 必须为数字，占位值会被拒），改为向 PR 评论回帖输出整改结论：
+     ```bash
+     grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out \
+       --json '{"body":"[QA Agent] PR #'"$PR_NUMBER"' 双轨审查不通过（无关联 Issue，无法 A2A 交办整改），整改建议如下：\n{报告摘要}"}'
+     ```
+     `next_step=reply_comment`，由 PR 作者/维护者依据回帖处理。
 3. `grape tasks complete`（见 SKILL.md 任务完成流程模板；结构化字段必填）。
    - `conclusion` 必须**同时含两轨结论**：`①合规 {通过/不通过（N 项不符合）}；②坏味道审查：{K} 项发现（{X} Critical/{Y} Required/{Z} Suggestion）`。
    - 通过且无需整改 → `next_step` 按流程（如 `a2a_sre` 或 `done`）。
    - 不通过需整改 → 必要时 `a2a handoff --json '{"agent":"coding","payload":{"repository":"...","account":"...","issue_number":N,"pr_number":P,"context":"审查报告列明 N 项不符合 + K 项坏味道发现，请按整改建议修复"}}'`（交办 agent 名 coding，非技能名；**仅 scene 命中 coding 节点时发起**）。
+   - ⚠️ Issue #528：`issue_number` 必须为纯数字（`$ISSUE_NUMBER`）；为空/非数字（PR 订阅无关联 Issue）→ 不发起 A2A，走上方「ISSUE_NUMBER 降级」PR 评论回帖路径。
 4. 调完即结束任务，不继续等待。
 
 ## 错误排查速查
@@ -119,6 +146,8 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" -
 | 现象 | 处理 |
 |------|------|
 | `pulls files` 无 patch 字段 | 大 diff 被截断 → 用 `git-repo contents --ref {head_sha}` 拉全文；仍缺 → 标「需人工复核」 |
+| `pulls files` 文件清单不全 | Issue #585：不带 `--page` 时 CLI 自动翻页拉全（`_pagination.has_more` 可核验）；带 `--page N` 只取单页、页满 stderr 告警；超大 PR 用 `git-repo tree`（GitHub 可 `--depth recursive`）兜底核对清单 |
+| `pulls comments create` 返回 422 | Issue #585：仍失败 → 降级 `git-repo issues comments create --number {PR_NUMBER}`（PR=issue 语义等价）发布报告 |
 | `commits` 未含 PR head | 用 `pulls get` 的 head sha 过滤；per_page 不足加大分页 |
 | `pulls commits` 报「命令不存在」 | 预期行为：该子命令不存在，改用 `git-repo commits` + base..head sha 过滤 |
 | 坏味道条目判不出（阈值类写法上下文合理） | 标「需人工复核」，不判发现；不因无证据推测 |
