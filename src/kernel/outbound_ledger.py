@@ -200,6 +200,23 @@ def is_our_outbound(provider: str, repo_key: str, content_type: str, content_id:
         return False
 
 
+def origin_task_of(provider: str, repo_key: str, content_type: str, content_id: str) -> str:
+    """该代发内容由哪个任务创建（台账 origin_task）；无记录返回空串。
+
+    仅供 merge 端点判「同任务自审自合」用：查询异常一律返回空串（fail-open），
+    由调用方记告警——台账是旁证，不承担唯一拦截职责。
+    """
+    if not provider or not repo_key or not content_type or not content_id:
+        return ""
+    try:
+        _ensure_table()
+        return _pipeline.outbound_ledger_origin_task(
+            provider, repo_key, content_type, str(content_id))
+    except Exception as e:
+        log.warning(f"outbound_ledger origin_task lookup failed (fail-open): {e}")
+        return ""
+
+
 def extract_content_id(resp, content_type: str = "issue_comment") -> str:
     """从 VCS 创建响应提取内容 ID——**分平台字段归一**（写侧）。
 

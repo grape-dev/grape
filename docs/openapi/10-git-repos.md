@@ -25,6 +25,28 @@ token（tk_）repo_key = github:owner/repo   → GitHub 后端
 
 通用的 `Content-Type: application/json`（有 body 时）；分页 `?page=1&per_page=20`（max 100）。
 
+## 会话 token（`tk_`）写权限边界
+
+agent 会话 token 的写权限按**动作**登记（`src/api/auth_caps.py::SCOPES`），路由层默认拒绝，
+只放行下表动作；每个治理动作在**端点内**再做「本任务目标绑定 + 既有门禁」，权限放开不等于门禁放开。
+
+| 动作 | 端点 | 额外约束 |
+|------|------|---------|
+| 建 PR | `POST /{owner}/{repo}/pulls` | 既有 release guard（标题/正文主语/关联 Issue 与任务一致） |
+| 评论（建/改） | `POST/PATCH .../issues/{n}/comments`、`.../pulls/{n}/comments` | release guard |
+| 建 Issue | `POST /{owner}/{repo}/issues` | release guard |
+| **关本任务 Issue** | `POST /{owner}/{repo}/issues/{n}/close` | `n` 必须是本任务所属 Issue（release_guard `target` 判定，跨单需 `allow_cross_issue` 授权）；落 `git_repo_write` 审计 + INFO 日志 |
+| **改 Issue 元数据 / 追加正文** | `PATCH /{owner}/{repo}/issues/{n}` | 仅 `labels`/`assignee`/`milestone_id` + 正文**只追加**（新正文必须以现值正文为前缀，读回失败 fail-closed）；`state` 一律 403（关闭走上面的专用端点，reopen 属治理动作仍需用户级凭据） |
+| **合并本链 PR** | `PUT /{owner}/{repo}/pulls/{n}/merge` | PR 关联 Issue 必须包含本任务（release_guard `related` 判定）；**同一任务不得合并自己创建的 PR**（`agent_self_merge_denied`，台账 `origin_task` 判定；存量/外部 PR 无台账记录时放行并告警）；仍然要过 QA 结论门禁 / merge readiness / 冲突标记扫描 |
+
+仍默认拒绝（需用户级凭据 `grape_` API Key 或 Web JWT，或维护者手动执行）：
+删评论、清 artifacts、PR/Issue 的 `state` 改（reopen）、labels/milestones 的独立创建/更新端点、
+以及**关联仓（linked repo）**上除「建 Issue / 评论 / 读」之外的一切写操作。
+
+拒绝形状统一为 `403 + error_code`，便于 agent 直接收敛：
+`issue_state_denied` / `issue_body_append_only` / `issue_body_readback_required` /
+`agent_self_merge_denied`，其余治理写仍为 `takeover_governance_denied`。
+
 ---
 
 ## Git 传输层：clone / push 代码（不是 REST 接口）

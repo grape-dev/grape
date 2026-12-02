@@ -49,6 +49,10 @@ REPO_PUSH: Final[str] = "repo:push"
 PR_CREATE: Final[str] = "pr:create"
 PR_COMMENT: Final[str] = "pr:comment"
 ISSUE_COMMENT: Final[str] = "issue:comment"
+# 端到端全 AI（Issue #5307 后续，安全 owner 裁决放行）：Issue 治理写与 PR 合入按动作拆开授权，
+# 每个动作在端点上再做「本任务目标绑定 + 前置门禁」，不靠 token 类型粗放判。
+ISSUE_WRITE: Final[str] = "issue:write"      # PATCH issue：labels/assignee/milestone + 正文只追加
+ISSUE_CLOSE: Final[str] = "issue:close"      # 关闭本任务所属 Issue
 REVIEW_ACTION: Final[str] = "review:decide"
 REPO_MERGE: Final[str] = "repo:merge"
 USER_MANAGE: Final[str] = "user:manage"
@@ -72,8 +76,12 @@ CAPABILITIES: Final[dict[str, dict[str, bool]]] = {
 
 #: 动作级 scope 表（S-2）。只给“最小可完成动作”，不给整类权限。
 SCOPES: Final[dict[str, frozenset[str]]] = {
+    # 端到端全 AI：agent 会话 token 增加「关本任务 Issue / 改本任务 Issue 元数据 / 合并本链 PR」三个动作，
+    # 三者都要求在端点侧再通过「本任务目标绑定 + 既有门禁（QA 结论、merge readiness、冲突扫描、
+    # 禁止同任务自合）」。角色分离与目标绑定在端点上实现，权限表只回答「该动作是否登记」。
     SESSION_TOKEN: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
-                              ISSUE_COMMENT, REVIEW_ACTION}),
+                              ISSUE_COMMENT, REVIEW_ACTION,
+                              ISSUE_WRITE, ISSUE_CLOSE, REPO_MERGE}),
     TAKEOVER: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
                          ISSUE_COMMENT, REVIEW_ACTION}),
     API_KEY: frozenset({USER_MANAGE, REPO_MERGE}),
@@ -127,6 +135,30 @@ def bound_repo_key(user: dict | None) -> str:
 def is_worker_or_api_key(user: dict | None) -> bool:
     """tk_/api_key 两种“任务通道”身份；用于只允许这两类通道的读端点。"""
     return auth_type_of(user) in (SESSION_TOKEN, API_KEY)
+
+
+def session_can_write_repo(user: dict | None, target_repo: str) -> bool:
+    """repo 作用域会话（tk_/tko_）能否写目标仓库——写侧仓库域的**单一判定源**。
+
+    规则（fail-closed）：
+    - 绑定仓库为空 → False（签发出空绑定的 token 不代表通吃）；
+    - 目标仓与绑定仓经 `same_repo_key` 归一后相等才放行（大小写、provider 前缀都不敏感，
+      所以 `github:o/r` 的会话写不了 `gitcode:o/r` 的同名仓）；
+    - 目标是无前缀 `owner/repo` 时按绑定仓的 provider 补齐——agent 传的通常是
+      `$REPO_FULL_NAME`（无前缀），不补齐会把合法调用误判成跨仓。
+
+    调用方：`skills upload` / `skills update` 等「会话写技能包」入口共用，别再各写一份比较。
+    """
+    from src.kernel.repo_key import same_repo_key
+
+    bound = bound_repo_key(user)
+    target = str(target_repo or "").strip()
+    if not bound or not target:
+        return False
+    if ":" not in target:
+        prefix = bound.split(":", 1)[0] + ":" if ":" in bound else ""
+        target = prefix + target
+    return same_repo_key(bound, target)
 
 
 def is_internal(user: dict | None) -> bool:

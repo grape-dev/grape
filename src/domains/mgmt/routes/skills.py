@@ -29,7 +29,11 @@ _SYSTEM_AGENT_TAGS = {"vod", "issue", "coding", "qa", "sre", "chat", "auto",
 
 # skill 归运行域：列表/统计/单行读取走该域原语或具名查询
 from src.domains.runtime import public as _rt_skills
-from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_session
+from src.api.auth_caps import bound_repo_key, is_repo_session, session_can_write_repo
+# 会话作用域拒绝码的规范来源（git-repo 透传层同一枚码），本文件只用别名，别再写裸字面量
+from src.api.session_repo_scope import ERROR_CODE as SESSION_REPO_SCOPE_ERROR
+# 会话 token 动了非仓库技能（个人/官方）时的拒绝码；upload 与 update 共用
+SESSION_SCOPE_NOT_REPO_ERROR = "REPO_SCOPE_NOT_SESSION_WRITABLE"
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
@@ -1242,7 +1246,7 @@ def download_skill_zip_by_id(skill_id: Annotated[int, Path(description="技能 i
     _is_session = bool(_bound_repo) or is_repo_session(user)
     if _is_session and not _bound_repo and repo:
         raise HTTPException(status_code=403, detail={
-            "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
+            "code": 403, "error_code": SESSION_REPO_SCOPE_ERROR,
             "message": "会话 token 未绑定仓库，不能指定 repo 下载技能包"})
     if bare_matches(_bound_repo, repo):
         repo_key = _bound_repo
@@ -1253,7 +1257,7 @@ def download_skill_zip_by_id(skill_id: Annotated[int, Path(description="技能 i
             repo_key = _bound_repo
         elif not same_repo_key(repo_key, _bound_repo):
             raise HTTPException(status_code=403, detail={
-                "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
+                "code": 403, "error_code": SESSION_REPO_SCOPE_ERROR,
                 "message": "会话 token 只能访问其绑定仓库的技能包（requested=%s, bound=%s）"
                            % (repo_key, _bound_repo)})
     row = _rt_skills.skill_download_row(skill_id, user.get("id"), repo_key)
@@ -1576,14 +1580,17 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
     if agent_type not in VALID_AGENT_TYPES:
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"技能类型不合法，可选: {', '.join(sorted(VALID_AGENT_TYPES))}"})
 
-    # #219 会话 token（tk_，agent）上传：仅支持 scope=repo，且仓库必须与 token 绑定仓库一致（防越权写）。
-    if is_worker_session(user):
+    # #219 会话 token（tk_/tko_）上传：仅支持 scope=repo，且仓库必须是 token 绑定仓库（防越权写）。
+    # 判定统一走 auth_caps.session_can_write_repo（与 skills update 同源），别在这里自拼比较。
+    if is_repo_session(user):
         if scope != "repo":
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 仅支持上传仓库技能（scope=repo）"})
-        from src.kernel.repo_key import split_owner_repo
-        _tok_owner, _tok_repo = split_owner_repo(user.get("repo_key") or "")
-        if not _tok_owner or split_owner_repo(repo) != (_tok_owner, _tok_repo):
-            raise HTTPException(status_code=403, detail={"code": 403, "message": "无权上传到该仓库技能（仓库作用域不匹配）"})
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": SESSION_SCOPE_NOT_REPO_ERROR,
+                "message": "会话 token 仅支持上传仓库技能（scope=repo）"})
+        if not session_can_write_repo(user, repo):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": SESSION_REPO_SCOPE_ERROR,
+                "message": "无权上传到该仓库技能（仓库作用域不匹配）"})
 
     # 校验 category_id 存在性（0=未分类，>0 时必须在 skill_category 表中存在）
     if category_id > 0:
@@ -1829,9 +1836,9 @@ VALID_SKILL_AGENT_TYPES = {"vod", "issue", "coding", "qa", "sre", "chat", "auto"
 
 @router.post("/by-id/{skill_id}/update", operation_id="skills_update",
              summary="Replace a skill package with a new ZIP (Issue #561)",
-             description="Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo.")
+             description="Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo. Session tokens (tk_/tko_) may only update repo-scoped skills whose owner is their bound repository (Issue #219 write scope).")
 async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
-                             user: dict = Depends(require_no_session_token),
+                             user: dict = Depends(get_current_user_or_api_key),
                              agent_type: str = Form(""), category_id: str = Form(""),
                              cat_l1_id: int = Form(0), cat_l2_id: int = Form(0),
                              tags: str = Form(""), summary: "str | None" = Form(None),
@@ -1839,7 +1846,9 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
                              clear_category: bool = Form(False)):
     """按 skill_id 上传 ZIP 覆盖更新既有技能（Issue #561：卡片直接更新，免删了重传）。
 
-    权限对齐 delete：official 不允许更新；user 需本人；repo 需当前用户托管该仓库。
+    权限对齐 delete：official 不允许更新；user 需本人；repo 技能的授权分两种身份——
+    人类调用方需托管该仓库，会话 token（tk_/tko_）只认令牌绑定仓库（auth_caps.
+    session_can_write_repo，空绑定 fail-closed，且不查托管表：匿名会话 user_id=0）。
     写序对齐 #444：save 前留存旧对象字节，upsert 失败回滚；成功后两级缓存失效。
     ZIP 内技能目录名必须与既有 skill_name 一致（upsert 按 (name, scope, owner) 命中
     原行，保留 id/场景引用/点赞）；不一致返回 400 明确指引。
@@ -1864,18 +1873,35 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
     cur_l2 = row[6] if len(row) > 6 else 0
     cur_tags = row[7] if len(row) > 7 else ""
 
-    # 2. 权限校验（对齐 delete）
+    # 2. 权限校验（对齐 delete）：官方技能只读，个人技能只认本人
     if skill_scope == "official":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "官方技能不允许更新"})
+    # 2b. 会话 token（tk_/tko_）只能动仓库技能；个人/官方技能对它没有可写面。
+    # 放在 official/user 判之后，官方技能仍拿到「官方不允许更新」而不是笼统的 scope 文案。
+    if is_repo_session(user) and skill_scope != "repo":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": SESSION_SCOPE_NOT_REPO_ERROR,
+            "message": "会话 token 仅支持更新仓库技能（scope=repo）"})
     if skill_scope == "user" and owner_id != str(user["id"]):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权更新该技能"})
-    if skill_scope == "repo":
+    # 3. repo 技能：会话 token 只认「令牌绑定仓库」，人类身份仍按托管仓库。
+    # 不能只把依赖换成 dual——匿名会话 user_id=0，get_user_repos 为空，托管校验会恒 403，
+    # 事件任务等于打不开；故会话路径跳过托管查询。判定统一走 auth_caps.session_can_write_repo
+    # （与 upload 同源，provider/大小写归一，空绑定 fail-closed）。
+    _session_repo_ok = False
+    if skill_scope == "repo" and is_repo_session(user):
+        if not session_can_write_repo(user, str(owner_id)):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": SESSION_REPO_SCOPE_ERROR,
+                "message": "无权更新该仓库技能（仓库作用域不匹配）"})
+        _session_repo_ok = True
+    if skill_scope == "repo" and not _session_repo_ok:
         from src.domains.mgmt.user.db import get_user_repos
         user_repo_keys = {r["repo_key"] for r in (get_user_repos(user["id"]) if user.get("id") else [])}
         if owner_id not in user_repo_keys:
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权更新该技能"})
 
-    # 3. 可选字段：缺省沿用原值；提供则校验
+    # 4. 可选字段：缺省沿用原值；提供则校验
     new_agent_type = (agent_type or "").strip() or cur_agent_type
     if new_agent_type not in VALID_SKILL_AGENT_TYPES:
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"技能类型不合法，可选: {', '.join(sorted(VALID_SKILL_AGENT_TYPES))}"})
@@ -1902,7 +1928,7 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
         cat_l1_id, cat_l2_id, cur_l1, cur_l2, clear_category)
     target_tags = tags_json if tags else (cur_tags or "")
 
-    # 4. ZIP 校验（复用 upload 链：大小/炸弹/结构/SKILL.md）
+    # 5. ZIP 校验（复用 upload 链：大小/炸弹/结构/SKILL.md）
     content = await file.read()
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Skill 文件不能超过 10MB"})
@@ -1957,7 +1983,7 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
         incoming_version = (fm.get("version") or "").strip()
         target_version = _next_skill_version(int(skill_id), incoming_version)
 
-        # 5. 存储写序（对齐 #444：留存旧字节 → 覆盖 → upsert → 失败回滚 → 缓存失效）
+        # 6. 存储写序（对齐 #444：留存旧字节 → 覆盖 → upsert → 失败回滚 → 缓存失效）
         from src.kernel.config import log
         from src.domains.runtime.public import get_skill_storage
         storage = get_skill_storage()

@@ -1,4 +1,5 @@
 """M3 sweeper 清理测试（见 multi-issue-isolation-design.md §7.4）"""
+import json
 import os
 import time
 import pytest
@@ -339,3 +340,128 @@ class TestStuckAgentTasks:
             ev = db.cursor().execute("SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
         assert self._status("t-q") == "failed"
         assert ev[0] == "failed"
+
+
+class TestTimelineEventsNotSwept:
+    """系统时间线留痕事件（重派/停摆/阻塞）不得被「无任务 ⇒ 创建任务失败」判死。
+
+    回归背景（现网实测）：人工重派写入的 runtime_retry 留痕事件
+    自身 seq 无 agent_tasks 关联（任务挂在 payload 引用的原事件上），创建满
+    10 分钟即被 sweep_stuck_events_once 改写成「疑似创建任务失败（enqueue
+    未落行）」并置 failed，而对应任务当时仍在执行——留痕行给出假结论。
+    """
+
+    def _mk_timeline_event(self, repo_key, event_type, payload, seq=None,
+                           created_at="2020-01-01 00:00:00"):
+        with db_lock:
+            c = db.cursor()
+            if seq:
+                c.execute(
+                    "INSERT INTO events (seq, repo_key, issue_id, event_type, agent_type,"
+                    " title, status, payload, created_at) "
+                    "VALUES (?, ?, '#1', ?, 'qa', 't', 'running', ?, ?)",
+                    (seq, repo_key, event_type, json.dumps(payload), created_at))
+            else:
+                c.execute(
+                    "INSERT INTO events (repo_key, issue_id, event_type, agent_type,"
+                    " title, status, payload, created_at) "
+                    "VALUES (?, '#1', ?, 'qa', 't', 'running', ?, ?)",
+                    (repo_key, event_type, json.dumps(payload), created_at))
+            db.commit()
+            return seq or c.lastrowid
+
+    def _mk_task(self, tid, status, event_seq=None, repo_key="gitcode:org/sweep-tl"):
+        with db_lock:
+            db.cursor().execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq,"
+                " status, prompt, repo_key, issue_id, agent_type) "
+                "VALUES (?, 'sess', 0, ?, ?, 'p', ?, '#1', 'qa')",
+                (tid, event_seq, status, repo_key))
+            db.commit()
+
+    def _ev(self, seq):
+        with db_lock:
+            return db.cursor().execute(
+                "SELECT status, result FROM events WHERE seq=?", (seq,)).fetchone()
+
+    def test_retry_event_with_running_task_kept_running(self):
+        repo = "gitcode:org/sweep-tl-1"
+        self._mk_task("t-tl-running", "running", event_seq=990001)
+        seq = self._mk_timeline_event(
+            repo, "runtime_retry",
+            {"event_seq": 990001, "task_id": "t-tl-running", "prior_task_id": "t-old"})
+        cleanup.sweep_stuck_events_once(no_start_minutes=10, stale_minutes=30)
+        row = self._ev(seq)
+        assert row[0] == "running", "关联任务仍在跑 → 留痕事件不得被判失败"
+        assert not (row[1] or ""), "不得写入任何伪失败原因"
+
+    def test_retry_event_converges_when_task_terminal(self):
+        repo = "gitcode:org/sweep-tl-2"
+        self._mk_task("t-tl-done", "completed", event_seq=990002)
+        seq = self._mk_timeline_event(
+            repo, "runtime_retry",
+            {"event_seq": 990002, "task_id": "t-tl-done", "prior_task_id": "t-old"})
+        cleanup.sweep_stuck_events_once(no_start_minutes=10, stale_minutes=30)
+        row = self._ev(seq)
+        assert row[0] == "completed"
+        assert "非执行事件" in row[1] and "创建任务失败" not in row[1]
+
+    def test_retry_event_without_reference_never_fake_failed(self):
+        repo = "gitcode:org/sweep-tl-3"
+        seq = self._mk_timeline_event(repo, "runtime_retry", {})
+        cleanup.sweep_stuck_events_once(no_start_minutes=10, stale_minutes=30)
+        row = self._ev(seq)
+        assert row[0] == "running", "无引用可解析 → 保持 running，不得套用假失败原因"
+        assert not (row[1] or "")
+
+    def test_stalled_event_result_preserved_on_converge(self):
+        repo = "gitcode:org/sweep-tl-4"
+        self._mk_task("t-tl-stalled", "failed", event_seq=990004)
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO events (repo_key, issue_id, event_type, agent_type, title,"
+                " status, payload, result, created_at) "
+                "VALUES (?, '#1', 'runtime_stalled', 'qa', 't', 'running', ?, ?,"
+                " '2020-01-01 00:00:00')",
+                (repo, json.dumps({"task_id": "t-tl-stalled"}), "⏳ 任务疑似静默停摆：diagnostic"))
+            seq = c.lastrowid
+            db.commit()
+        cleanup.sweep_stuck_events_once(no_start_minutes=10, stale_minutes=30)
+        row = self._ev(seq)
+        assert row[0] == "failed", "留痕行镜像被引用任务的终态"
+        assert "静默停摆" in row[1], "既有诊断正文不得被覆盖"
+
+    def test_real_event_still_recovered(self):
+        """对照：真执行事件（无任务行）仍按原语义判创建失败，排除规则不漏收。"""
+        repo = "gitcode:org/sweep-tl-5"
+        seq = self._mk_timeline_event(repo, "issue_opened", {})
+        cleanup.sweep_stuck_events_once(no_start_minutes=10, stale_minutes=30)
+        row = self._ev(seq)
+        assert row[0] == "failed"
+        assert "创建任务失败" in row[1]
+
+    def test_converged_count_survives_empty_dead_set(self):
+        """收敛条数不能被「本轮无其它死事件」吞掉（只影响 cleaned 计数，不影响结果）。"""
+        repo = "gitcode:org/sweep-tl-6"
+        with db_lock:
+            c = db.cursor()
+            # 清掉其它用例遗留的 running/pending 事件，保证本轮没有别的待回收 seq
+            c.execute("UPDATE events SET status='completed' WHERE status IN ('running','pending')")
+            db.commit()
+        self._mk_task("t-tl-count", "completed", event_seq=990006)
+        seq = self._mk_timeline_event(
+            repo, "runtime_retry", {"event_seq": 990006, "task_id": "t-tl-count"})
+        ret = cleanup.sweep_stuck_events_once(no_start_minutes=10, stale_minutes=30)
+        assert self._ev(seq)[0] == "completed"
+        assert ret >= 1, "只有留痕事件被收敛时返回值也不能是 0"
+
+    def test_task_timeout_failed_converges_to_event_timeout(self):
+        """任务侧 timeout_failed 折算成事件侧终态 timeout 收敛。"""
+        repo = "gitcode:org/sweep-tl-7"
+        self._mk_task("t-tl-to", "timeout_failed", event_seq=990007)
+        seq = self._mk_timeline_event(
+            repo, "runtime_retry", {"event_seq": 990007, "task_id": "t-tl-to"})
+        cleanup.sweep_stuck_events_once(no_start_minutes=10, stale_minutes=30)
+        row = self._ev(seq)
+        assert row[0] == "timeout", "timeout_failed 收敛为事件侧 timeout，不得卡在 running"

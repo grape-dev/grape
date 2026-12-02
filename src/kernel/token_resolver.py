@@ -39,6 +39,7 @@ import os
 from typing import Optional
 
 from src.kernel import repo_bot_observability as _repo_bot_obs
+from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
 from src.kernel.config import log
 from src.kernel.ports import accounts as _accounts
 from src.kernel.ports import pipeline as _pipeline
@@ -1315,7 +1316,7 @@ class UserTokenHandler(TokenActionHandler):
 
     def is_self_loop_actor(self, actor, event_type, result):
         # R20.1.1: 四条件组合判断
-        if event_type not in ("issue_comment", "note_hook_pr", "issue_updated"):
+        if event_type not in SELF_LOOP_EVENT_TYPES:
             return False
         if not result.repo_key:
             return False

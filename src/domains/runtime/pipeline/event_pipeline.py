@@ -97,6 +97,7 @@ from src.kernel.issue_ident import (
 )
 # Issue #4065：结果评论投递指标（reason 限枚举 + 连续失败告警），kernel 可安装收集器
 from src.kernel import comment_metrics as _comment_metrics
+from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
 
 from src.domains.runtime.engine.direct_executor import (  # noqa: F401 — Phase 3 (#699) 迁往 direct_executor
     _DIRECT_FUTURES, _DIRECT_FUTURES_LOCK,
@@ -483,8 +484,8 @@ def _is_path_b_self_loop(repo_key: str, actor: str, event_type: str, issue_id: s
     """
     if not actor or not repo_key:
         return False
-    # 条件 3: event_type 检查
-    if event_type not in ("issue_comment", "note_hook_pr", "issue_updated"):
+    # 条件 3: event_type 检查（与路径 A 共用同一集合，避免扩一处漏两处）
+    if event_type not in SELF_LOOP_EVENT_TYPES:
         return False
     # 条件 1: 路径 B 仓库（level == "user"）
     try:
@@ -2905,6 +2906,90 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
     return (_org_entry or "vod", _existing_scene, _is_recommend)
 
 
+# 状态变更型投递的“创建语义”判据：只有首次出现的新单才可能被提级。
+# 600s 依据：issue 创建到 webhook 落库的观测延迟为个位数秒，取 600s 覆盖
+# 重试与时钟偏差；远超该窗口的投递按老单状态变更处理。
+_STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC = 600
+
+
+def _should_skip_self_loop(event_type: str, is_bot_actor: bool) -> bool:
+    """自循环守卫判定：自家动作（bot / 主机账号）+ 评论族或状态变更族。
+
+    ``issue_opened`` 不在集合内：bot 建单仍要走场景推荐，入口补判把
+    status_changed 提级成 issue_opened 后也走这条放行路径。
+    """
+    return bool(is_bot_actor) and event_type in SELF_LOOP_EVENT_TYPES
+
+
+def _record_self_loop_skip(repo_key: str, event_type: str, actor: str, issue_id: str = "") -> None:
+    """自循环跳过：日志 + 落 event_skipped（reason=self_loop）。
+
+    副作用集中在此，行为用例可直接断言跳过记录被写入，不必拉起整条 run_pipeline。
+    """
+    log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, "
+             f"level-independent, repo={repo_key}, event_type={event_type})")
+    from src.api.event_store import append_skipped_event
+    append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=issue_id)
+
+
+def _promote_status_changed_new_issue(evt: dict, repo_key: str) -> bool:
+    """把“新单以状态变更动词投递”补判为 issue_opened。
+
+    部分 VCS 方言把「新建」表达成状态迁移（action=status_changed），归一化只会落到
+    默认的 issue_updated，绕过 issue_opened 的创建分支（建卡 + 场景推荐），新单因此
+    拿不到场景绑定。四条同时满足才提级：
+
+      1) payload.action == status_changed
+      2) payload.issue.state == open
+      3) 该 issue 在本仓没有卡片行（首次出现）
+      4) payload.issue.created_at 距今 < _STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC
+
+    后两条挡住「老单补投 / 卡片行缺失」被误判为新单。
+
+    返回是否提级；提级时改写 evt["type"]（下游路由与落库都读 evt）。
+    提级后的 issue_opened 落在自循环守卫集合（kernel.SELF_LOOP_EVENT_TYPES）之外，
+    由 bot 建单路径统一放行——两处边界相邻，改动任一侧都要重新核对这个交互。
+    """
+    from src.kernel import issue_entry_metrics as _entry_metrics
+
+    payload = evt.get("payload") or {}
+    if str(payload.get("action") or "").strip().lower() != "status_changed":
+        return False
+    issue = payload.get("issue") or {}
+    if str(issue.get("state") or "").strip().lower() != "open":
+        return False
+    _num = issue.get("number")
+    if _num in (None, ""):
+        return False
+    _num_s = str(_num).strip()
+    _created = str(issue.get("created_at") or "").strip()
+    if not _created:
+        return False
+    try:
+        _c = datetime.fromisoformat(_created.replace("Z", "+00:00"))
+        if _c.tzinfo is None:
+            _c = _c.replace(tzinfo=timezone.utc)
+        _age = (datetime.now(timezone.utc) - _c).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if _age > _STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC or _age < 0:
+        return False
+    try:
+        from src.domains.runtime.public import read_one_any
+        if read_one_any("issue_card_exists", (repo_key, _num_s)):
+            return False
+    except Exception as _ce:  # noqa: BLE001 - 补判探针失败只能放行，不得阻断事件主链
+        log.warning(f"Pipeline: issue_card_exists probe failed ({repo_key}#{_num_s}): {_ce}")
+        _entry_metrics.record(_entry_metrics.OUTCOME_PROBE_FAILED)
+        return False
+    evt["type"] = "issue_opened"
+    evt["_promoted_from_status_changed"] = True
+    _entry_metrics.record(_entry_metrics.OUTCOME_PROMOTED)
+    log.info(f"Pipeline: status_changed promoted to issue_opened "
+             f"(new issue #{_num_s}, repo={repo_key})")
+    return True
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False) -> dict:
     """事件处理管道入口：归一化 → 路由 → 存储 → 返回结果
@@ -2937,6 +3022,17 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     if not _normalize_account(account):
         evt["account"] = resolve_actor_account(evt, repo_key)
     event_type = evt.get("type", "unknown")
+
+    # 状态变更型投递的“创建语义”补判必须在场景/阶段路由之前完成：否则新单会按
+    # issue_updated 走更新分支，跳过建卡与场景推荐，场景绑定永远为空。
+    if event_type == "issue_updated":
+        try:
+            if _promote_status_changed_new_issue(evt, repo_key):
+                # 提级后的 issue_opened 不在自循环守卫集合内，由 bot 建单路径统一放行；
+                # 两处边界相邻，改守卫名单时要一起核这里（见守卫处注释）。
+                event_type = evt["type"]
+        except Exception as _promo_e:  # noqa: BLE001 - 补判失败必须放行，保持原事件类型
+            log.warning(f"Pipeline: status_changed promote check failed: {_promo_e}")
 
     # Issue #3375：note_hook_pr 事件构建期预取 PR 作用域（PR 号 + 本次 diff 文件清单），
     # 供 prompt 输出作用域声明；fail-open，取不到不影响事件处理。
@@ -3156,12 +3252,18 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # + 全局 bot）即自循环，不依赖 resolve_config_level 的级别分派。背景：issue-372 的
         # read_stored_token() 会把托管人 PAT 抄写进 devops_agent_session，使新托管仓库的级别
         # 解析返回 session → SessionTokenHandler.is_self_loop_actor 降级不检测 → bot 评论闭环死循环。
-        # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），仅覆盖评论族 issue_comment/note_hook_pr；
+        # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），覆盖评论族与状态变更族；
         # issue_opened 的「## 父任务」子任务豁免与 1.5 PR 订阅预匹配（pull_request_* 族）不受影响。
-        if event_type in ("issue_comment", "note_hook_pr") and _is_bot_actor:
-            log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, level-independent, repo={repo_key})")
-            from src.api.event_store import append_skipped_event
-            append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=_pre_issue_id)
+        # 事件集合与路径 B / handler fallback 共用 kernel.SELF_LOOP_EVENT_TYPES（单一事实源）；
+        # issue_opened 刻意不在集合内——入口补判把 status_changed 提级成 issue_opened 后，
+        # bot 建单仍要走场景推荐。
+        if _should_skip_self_loop(event_type, _is_bot_actor):
+            # 状态变更族（issue_updated / issue_closed）一并拦截：bot 关单/改状态后，VCS 会把
+            # 该动作作为状态变更事件回投，若只拦评论族，自家关单会被当成外部事件再派一轮
+            # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
+            # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
+            # 名单里，bot 建单仍要走场景推荐。
+            _record_self_loop_skip(repo_key, event_type, actor, _pre_issue_id or "")
             return result
         try:
             from src.kernel.token_resolver import TokenResolver, create_action_handler

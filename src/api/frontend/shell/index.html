@@ -22,7 +22,7 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!=='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='132';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!=='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='135';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
@@ -49,16 +49,63 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </style>
 <script src="/static/js/i18n.js?v=20261120-4" defer></script>
 <style>
-/* Issue #4962：侧边栏仓库搜索框。只走 tokens.css 的主题令牌（default/apple/dark 自动适配），
-   不写死 rgba、不用 !important，避免与既有 select 样式互相覆盖（架构 D2 双风格整改）。 */
-.sb-sel .sb-reposearch{width:100%;box-sizing:border-box;margin-bottom:6px;padding:6px 10px;
-  border:1px solid var(--hairline);border-radius:10px;background:var(--c);color:var(--t);
-  font:inherit;font-size:12px;line-height:1.4;outline:none;
-  -webkit-appearance:none;appearance:none;
+/* Issue #5269：工作区仓库选择改为「选择引擎」同款弹层——搜索框内嵌、来源标签多选、
+   平台分组列表。主色/背景/边框/文字走 tokens.css 主题令牌（default/apple/dark 自动适配）；
+   阴影与强调底反白字沿用既有弹层（sbUserMenu / 选择引擎）同款字面量，tokens.css 暂无
+   shadow / on-accent 令牌（架构守护 D2 观察项，不判违规）。原生 <select id="repoSelect">
+   仅作为状态/兼容存储隐藏保留（app.js 多处读 options）。 */
+.sb-sel{position:relative}
+.sb-sel .sb-reposelect{position:absolute;width:1px;height:1px;padding:0;margin:0;border:0;
+  opacity:0;pointer-events:none;clip:rect(0 0 0 0);clip-path:inset(50%);overflow:hidden}
+.sb-sel .sb-repopick-trigger{width:100%;display:flex;align-items:center;justify-content:space-between;
+  gap:6px;padding:9px 12px;border:1px solid var(--b);border-radius:10px;background:var(--c);
+  color:var(--t);font:inherit;font-size:12px;font-weight:500;line-height:1.4;cursor:pointer;
+  outline:none;transition:border-color .15s ease,box-shadow .15s ease}
+.sb-sel .sb-repopick-trigger:hover{border-color:var(--a)}
+.sb-sel .sb-repopick-trigger:focus-visible{border-color:var(--a);box-shadow:0 0 0 3px var(--hover-accent)}
+.sb-sel .sb-repopick-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;text-align:left}
+.sb-sel .sb-repopick-label.is-placeholder{color:var(--t3)}
+.sb-sel .sb-repopick-caret{color:var(--t3);font-size:10px;flex-shrink:0}
+/* 弹层尺寸单一来源（架构守护 B2/C1）：CSS 变量是唯一出处，JS 通过
+   getComputedStyle 读取，不再各自写 70vh / 420px 两套上限。
+   420px = 搜索区+来源区约 110px + 约 8 条仓库（含分组标题）；300px 保证
+   owner/repo 可读截断；8px = 视口安全边；6px = 与触发器的绑定间隙。 */
+.sb-repopanel{--rp-max-h:420px;--rp-min-w:300px;--rp-edge:8px;--rp-gap:6px;
+  position:fixed;z-index:10001;display:flex;flex-direction:column;max-height:var(--rp-max-h);
+  box-sizing:border-box;padding:8px;border:0.5px solid var(--b);border-radius:12px;
+  background:var(--c);color:var(--t);box-shadow:0 12px 32px rgba(0,0,0,.18);overflow:hidden}
+.sb-repopanel[hidden]{display:none}
+.sb-repopanel .sb-reposearchwrap{position:relative;display:flex;align-items:center;margin-bottom:6px;flex-shrink:0}
+.sb-repopanel .sb-reposearch{width:100%;box-sizing:border-box;padding:7px 26px 7px 10px;
+  border:1px solid var(--b);border-radius:9px;background:var(--bg);color:var(--t);
+  font:inherit;font-size:12px;line-height:1.4;outline:none;-webkit-appearance:none;appearance:none;
   transition:border-color .15s ease,box-shadow .15s ease}
-.sb-sel .sb-reposearch::placeholder{color:var(--t3);font-size:12px}
-.sb-sel .sb-reposearch:focus{border-color:var(--a);box-shadow:0 0 0 3px var(--hover-accent)}
-.sb-sel .sb-reposearch::-webkit-search-cancel-button{-webkit-appearance:none}
+.sb-repopanel .sb-reposearch::placeholder{color:var(--t3);font-size:12px}
+.sb-repopanel .sb-reposearch:focus{border-color:var(--a);box-shadow:0 0 0 3px var(--hover-accent)}
+.sb-repopanel .sb-reposearch::-webkit-search-cancel-button{-webkit-appearance:none}
+.sb-repopanel .sb-reposearchclear{position:absolute;right:6px;top:50%;transform:translateY(-50%);
+  border:none;background:transparent;color:var(--t3);cursor:pointer;font-size:11px;padding:2px 4px}
+.sb-repochips{display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 8px;margin-bottom:2px;
+  border-bottom:1px solid var(--b);flex-shrink:0}
+.sb-repochips[hidden]{display:none}
+.sb-repochip{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:999px;
+  border:1px solid var(--b);background:var(--bg);color:var(--t2);font:inherit;font-size:11px;
+  line-height:1.4;cursor:pointer;transition:border-color .15s ease,background .15s ease,color .15s ease}
+.sb-repochip:hover{border-color:var(--a);color:var(--a)}
+.sb-repochip.on{border-color:var(--a);background:var(--a);color:var(--on-accent)}
+.sb-repochip-icon{display:inline-flex;align-items:center}
+.sb-repolist{overflow-y:auto;min-height:0;flex:1;padding-top:2px}
+.sb-repogroup{padding:6px 8px 2px;font-size:10px;font-weight:600;letter-spacing:.04em;
+  text-transform:uppercase;color:var(--t3)}
+.sb-repoopt{display:flex;align-items:center;gap:6px;width:100%;padding:6px 8px;border:none;
+  border-radius:7px;background:transparent;color:var(--t);font:inherit;font-size:12px;
+  line-height:1.4;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sb-repoopt:hover{background:var(--hover-accent)}
+.sb-repoopt.is-selected{font-weight:600}
+.sb-repoopt-add{color:var(--a);font-weight:600}
+.sb-repoopt-icon{display:inline-flex;align-items:center;flex-shrink:0;color:var(--t2)}
+.sb-repoopt-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.sb-repoopt-empty{padding:10px 8px;font-size:11px;color:var(--t3)}
 </style>
 </head>
 <body>
@@ -90,7 +137,13 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   <span style="font-size:10px;color:var(--t3);text-transform:uppercase;letter-spacing:0.5px" data-i18n="app.nav.repos">仓库</span>
   <span id="repoOrgBadge" data-i18n="app.repo.org_project" style="display:none;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;background:linear-gradient(135deg,#3168e0,#7b3cf2);color:#fff;font-size:9px;font-weight:700;letter-spacing:.2px;line-height:1.5;box-shadow:0 2px 8px rgba(49,104,224,.35);white-space:nowrap">组织项目</span>
 </div>
-<div class="sb-sel"><input id="repoSearch" class="sb-reposearch" type="search" autocomplete="off" data-i18n-placeholder="app.repo.search_placeholder" placeholder="搜索仓库名称" oninput="app.filterSidebarRepos(this.value)"><select id="repoSelect" onchange="app.switchRepo(this.value)"><option value="" data-i18n="app.repo.select">选择仓库...</option></select></div>
+<div class="sb-sel">
+<button id="repoPickerBtn" type="button" class="sb-repopick-trigger" aria-haspopup="dialog" aria-expanded="false" onclick="app.toggleRepoPicker(event)" data-i18n-title="app.repo.select" title="选择仓库">
+  <span id="repoPickerLabel" class="sb-repopick-label is-placeholder">选择仓库...</span>
+  <span class="sb-repopick-caret" aria-hidden="true">▾</span>
+</button>
+<select id="repoSelect" class="sb-reposelect" tabindex="-1" aria-hidden="true" onchange="app.switchRepo(this.value)"><option value="" data-i18n="app.repo.select">选择仓库...</option></select>
+</div>
 </div>
 <div class="sb-nav">
 <div class="grp" data-i18n="app.sidebar.workspace">工作区</div>
@@ -127,6 +180,15 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </div>
 <div id="sbUserMenu" style="display:none;position:absolute;bottom:calc(100% + 6px);left:12px;right:12px;background:var(--c);border:1px solid var(--b);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:10001;padding:4px"></div>
 </div>
+</div>
+<!-- Issue #5269：仓库选择弹层（body 级，避免侧栏 collapsed/mobile transform 裁切） -->
+<div id="repoPickerPanel" class="sb-repopanel" role="dialog" aria-label="选择仓库" data-i18n-title="app.repo.select" hidden onclick="event.stopPropagation()">
+  <div class="sb-reposearchwrap">
+    <input id="repoSearch" class="sb-reposearch" type="search" autocomplete="off" data-i18n-placeholder="app.repo.search_placeholder" placeholder="搜索仓库名称" oninput="app.filterSidebarRepos(this.value)">
+    <button id="repoSearchClear" type="button" class="sb-reposearchclear" aria-label="清除搜索" data-i18n-title="app.repo.search_clear" hidden onclick="app.clearSidebarRepoSearch(event)">✕</button>
+  </div>
+  <div id="repoProviderChips" class="sb-repochips" hidden></div>
+  <div id="repoPickerList" class="sb-repolist"></div>
 </div>
 <div class="mn" id="mainView">
 <div class="tb" id="tb">
@@ -351,7 +413,7 @@ function _toggleAppLang(){
 <script src="/static/js/deeplink.js?v=1" defer></script><!-- 深链解析 /app/<owner>/<repo>/#tasks/N -->
 <script src="/static/js/platform-icons.js?v=2" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
 <script src="/static/js/repo-search.js?v=1" defer></script><!-- Issue #4962：仓库名称搜索唯一匹配实现（侧边栏/工作台/服务端同口径），见 window.grapeRepoMatchesQuery -->
-<script src="/static/js/app.js?v=344" defer></script>
+<script src="/static/js/app.js?v=350" defer></script>
 <script type="module" src="/static-vue/viewjs/login-view.js?v=2"></script>
 <script type="module" src="/static-vue/viewjs/onboarding-view.js?v=14"></script>
 <script src="/static/js/auto-recovery.js?v=2" defer></script>
