@@ -9810,12 +9810,97 @@ def _fn_seed_platform_bot_from_meta() -> None:
              "meta 快照 platform_bot_seed_rollback_v1）")
 
 
+def _postcheck_seed_platform_bot_from_meta() -> None:
+    """202612020002 post_check：平台行已按 meta 播种、回滚快照在位且未复制明文。
+
+    收敛判据（失败抛错 → 不盖章，下次启动重跑幂等 fn）：
+    - 每个平台行：meta 有 token/username 而平台行对应列仍为空 → 未播种到位；
+    - 存在待播种 meta 值却没有 `platform_bot_seed_rollback_v1` 快照 → 缺回滚依据；
+    - 快照可解析为 `{provider: {bot_username, bot_token_enc, meta_keys}}`，且不含
+      meta 明文令牌（只记迁移前平台行密文/空与键名，防二次泄露）。
+    「幂等未重复写」由 fn 侧「平台行已有值不覆盖、快照已存在不重写」保证，
+    本节只校验迁移后的收敛状态。
+    """
+    import json as _json
+
+    from src.kernel.session_manager import db as _db
+
+    mgmt_conn = _migration_conn("mgmt", default=_db)
+    meta_conn = _migration_conn("runtime", default=_db)
+    c = mgmt_conn.cursor()
+    mc = meta_conn.cursor()
+
+    def _meta(key: str) -> str:
+        row = mc.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return (row[0] or "") if row else ""
+
+    rows = c.execute("SELECT provider, bot_username, bot_token_enc "
+                     "FROM grape_t_repo_platforms").fetchall()
+    row_by_provider = {str(p): (u or "", t or "") for p, u, t in rows}
+    missing: list = []
+    plaintexts: list = []
+    for provider, cur_user, cur_token in rows:
+        token = (_meta(f"global_bot_{provider}_token") or "").strip()
+        username = (_meta(f"global_bot_{provider}_username") or "").strip()
+        if token and not (cur_token or ""):
+            missing.append(f"{provider}.bot_token_enc")
+        if username and not (cur_user or ""):
+            missing.append(f"{provider}.bot_username")
+        if token:
+            plaintexts.append(token)
+        if username:
+            plaintexts.append(username)
+    if missing:
+        raise RuntimeError(
+            "202612020002 post_check 未收敛：平台行未按 meta 播种 "
+            f"{sorted(missing)}（不盖章，下次启动重试）")
+
+    snapshot_raw = _meta("platform_bot_seed_rollback_v1")
+    if plaintexts and not snapshot_raw:
+        raise RuntimeError(
+            "202612020002 post_check 未收敛：存在待播种 meta 值但缺少回滚快照 "
+            "platform_bot_seed_rollback_v1（不盖章，下次启动重试）")
+    if snapshot_raw:
+        try:
+            snapshot = _json.loads(snapshot_raw)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(
+                f"202612020002 post_check 未收敛：回滚快照不是合法 JSON: {e}") from e
+        if not isinstance(snapshot, dict):
+            raise RuntimeError(
+                "202612020002 post_check 未收敛：回滚快照结构应为 provider -> 迁移前状态")
+        for provider, entry in snapshot.items():
+            if not isinstance(entry, dict) or not (
+                    {"bot_username", "bot_token_enc", "meta_keys"} <= set(entry)):
+                raise RuntimeError(
+                    "202612020002 post_check 未收敛：回滚快照缺少 "
+                    f"provider={provider} 的 bot_username/bot_token_enc/meta_keys")
+            # 幂等未重复写：迁移前已存在的值必须原样保留（快照即迁移前状态）
+            cur_user, cur_token = row_by_provider.get(str(provider), ("", ""))
+            pre_user = entry.get("bot_username") or ""
+            pre_token = entry.get("bot_token_enc") or ""
+            if pre_token and cur_token != pre_token:
+                raise RuntimeError(
+                    "202612020002 post_check 未收敛：平台行已有 bot_token_enc 被改写 "
+                    f"(provider={provider}，破坏幂等不覆盖语义)")
+            if pre_user and cur_user != pre_user:
+                raise RuntimeError(
+                    "202612020002 post_check 未收敛：平台行已有 bot_username 被改写 "
+                    f"(provider={provider}，破坏幂等不覆盖语义)")
+        if any(p and p in snapshot_raw for p in plaintexts):
+            raise RuntimeError(
+                "202612020002 post_check 未收敛：回滚快照复制了 meta 明文令牌"
+                "（快照只应记录迁移前平台行密文/空与 meta 键名）")
+    log.info("202612020002 post_check 通过：平台行已播种、回滚快照在位且不含明文")
+
+
 register_migration(
     version="202612020002",
     name="seed-platform-bot-from-meta",
     kind="backfill",
     domains=("mgmt",),
     fn=_fn_seed_platform_bot_from_meta,
+    post_check=_postcheck_seed_platform_bot_from_meta,
 )
 
 register_migration(

@@ -211,3 +211,56 @@ def test_migration_moves_meta_plaintext_into_platform_row(monkeypatch):
     row2 = conn.execute("SELECT bot_username, bot_token_enc FROM grape_t_repo_platforms "
                         "WHERE provider='gitee'").fetchone()
     assert row2 == row
+
+
+def test_migration_post_check_requires_seed_and_snapshot(monkeypatch):
+    """202612020002 post_check：平台行已播种 + 回滚快照在位，否则不盖章。"""
+    import src.api.db_setup as db_setup
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE grape_t_repo_platforms "
+                 "(provider TEXT, bot_username TEXT, bot_token_enc TEXT, updated_at TEXT)")
+    conn.execute("INSERT INTO grape_t_repo_platforms VALUES ('gitee','','','')")
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO meta (key, value) VALUES ('global_bot_gitee_token', 'GPLAIN')")
+    conn.execute("INSERT INTO meta (key, value) VALUES ('global_bot_gitee_username', 'gitee_bot')")
+    conn.commit()
+    monkeypatch.setattr(db_setup, "_migration_conn", lambda domain, default=None: conn)
+
+    db_setup._fn_seed_platform_bot_from_meta()
+    db_setup._postcheck_seed_platform_bot_from_meta()
+
+    # 平台行被清空（未按 meta 播种）→ 后置校验失败
+    conn.execute("UPDATE grape_t_repo_platforms SET bot_token_enc='' WHERE provider='gitee'")
+    conn.commit()
+    with pytest.raises(RuntimeError, match="未按 meta 播种"):
+        db_setup._postcheck_seed_platform_bot_from_meta()
+
+    # 恢复播种、删除回滚快照 → 后置校验失败
+    conn.execute("UPDATE grape_t_repo_platforms SET bot_token_enc='enc' WHERE provider='gitee'")
+    conn.execute("DELETE FROM meta WHERE key='platform_bot_seed_rollback_v1'")
+    conn.commit()
+    with pytest.raises(RuntimeError, match="回滚快照"):
+        db_setup._postcheck_seed_platform_bot_from_meta()
+
+
+def test_global_bot_token_source_routes_through_legacy_seed(monkeypatch):
+    """来源归因不再直读 legacy：2/3 档统一经 _legacy_platform_bot_seed。"""
+    from src.domains.mgmt.user import db as udb
+
+    calls = []
+
+    def _seed(provider, kind, *, use_cache=True, with_source=False):
+        calls.append((provider, kind, use_cache, with_source))
+        return ("legacy-token", "meta") if with_source else "legacy-token"
+
+    def _no_direct_legacy(*a, **k):
+        raise AssertionError("global_bot_token_source 不得自行直读 legacy")
+
+    monkeypatch.setattr(udb, "_platform_bot_token", lambda p: "")
+    monkeypatch.setattr(udb, "_legacy_platform_bot_seed", _seed)
+    monkeypatch.setattr(udb, "get_meta_value", _no_direct_legacy)
+    monkeypatch.setattr(udb, "_bot_seed_value", _no_direct_legacy)
+
+    assert udb.global_bot_token_source("gitee") == "meta"
+    assert calls == [("gitee", "token", False, True)]
