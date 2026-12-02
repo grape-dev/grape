@@ -3644,17 +3644,12 @@ _ANY_QUERIES: dict[str, str] = {
     # Issue #5294：开关开启（不识别本机引擎）时的同形变体——谓词与上面两条逐字一致，
     # 仅把本机直连行（credential_id=0）从可命中集合里摘掉，命名查询仍可回落到同名的
     # worker 行（而不是整条返回 None），保持「排除本机行」而非「禁用按名解析」。
+    # 只登记有实际调用方的档位（`get_runtime_id_by_name` 的 owner 档，owner_id 参数化即
+    # 覆盖 shared 形态）；无调用方的同形键不登记，避免三库拓扑下才暴露 KeyError 的死键。
     "runtime_id_by_name_scope_owner_excl_local": (
         "SELECT ar.id FROM agent_runtimes ar "
         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
         "WHERE lower(ar.name)=? AND ar.scope=? AND ar.owner_id=? "
-        "AND ar.credential_id<>0 "
-        "AND (rc.status IS NULL OR rc.status='active') "
-        "ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1"),
-    "runtime_id_by_name_scope_shared_excl_local": (
-        "SELECT ar.id FROM agent_runtimes ar "
-        "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
-        "WHERE lower(ar.name)=? AND ar.scope=? AND ar.owner_id='' "
         "AND ar.credential_id<>0 "
         "AND (rc.status IS NULL OR rc.status='active') "
         "ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1"),

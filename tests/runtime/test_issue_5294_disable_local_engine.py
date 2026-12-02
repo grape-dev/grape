@@ -578,3 +578,32 @@ class TestFailureWordingMentionsSwitch:
                                  set(), set(), cfg, problems)
         assert problems and "全部离线或健康分不足" in problems[0]["message"]
         assert "disable_recognize_local_engine" not in problems[0]["message"]
+
+
+class TestByNameQueryRegistry:
+    """F6（复审 Optional）：按名解析的开关感知查询键必须实际登记。
+
+    这两条变体只有三库拓扑才走（`read_one_any` / lib `read_one`），sqlite 用例执行不到，
+    漏登记只会在生产拓扑抛 KeyError——用键存在性断言把死键/漏键挡在单测里。
+    """
+
+    def test_excl_local_query_keys_registered(self):
+        # `_ANY_QUERIES` 由 `read_one_any` 取用；`_READ_QUERIES` 由三库 lib `read_one` 取用
+        assert "runtime_id_by_name_scope_owner_excl_local" in rt_public._ANY_QUERIES
+        assert "agent_runtimes_145cfe_excl_local" in rt_public._READ_QUERIES
+
+    def test_no_unused_excl_local_variant(self):
+        """无调用方的同形变体不登记（避免三库拓扑下才暴露 KeyError 的死键）。"""
+        unused = [k for k in rt_public._ANY_QUERIES
+                  if k.endswith("_excl_local")
+                  and k != "runtime_id_by_name_scope_owner_excl_local"]
+        assert unused == []
+
+    def test_excl_local_variant_excludes_local_row(self, monkeypatch):
+        """登记的变体本身行为正确：开关开启时不命中本机行、命中同名 worker 行。"""
+        from src.domains.mgmt.user import db as user_db
+
+        loc = _mk_engine("opencode", credential_id=0)
+        assert user_db.get_runtime_id_by_name("opencode", "global", "") == loc
+        monkeypatch.setenv(ENV, "1")
+        assert user_db.get_runtime_id_by_name("opencode", "global", "") is None
