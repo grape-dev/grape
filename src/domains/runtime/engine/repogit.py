@@ -3095,13 +3095,17 @@ _READONLY_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
 
 
 def _write_probe(probe: str, *, classify_errno: bool = False,
-                 readonly_only: bool = False) -> tuple:
+                 readonly_only: bool = False,
+                 unlink_failure_fatal: bool = False) -> tuple:
     """在给定路径实写探测一次，返回 `(ok, reason)`（Issue #5198 三探针共用）。
 
     - ``classify_errno``：原因用 errno 码归类（`EROFS: Read-only file system`），
       与 `readonly_errno_reason()` 同一判据源；否则保留原始 strerror。
     - ``readonly_only``：仅当 errno 命中 EROFS/EACCES/EPERM 时返回原因，其它 IO
       错误返回空串（调用方按「无法判定只读」处理，不据此降级）。
+    - ``unlink_failure_fatal``：建文件成功但 unlink 残留探针失败时是否判不可写。
+      默认 False（git 元数据探针只在日志告警，避免把「可建不可删」误判只读）；
+      `probe_path_writable` 传 True，保持既有「残留即不可写」语义不放松。
     """
     try:
         fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -3110,6 +3114,11 @@ def _write_probe(probe: str, *, classify_errno: bool = False,
             os.unlink(probe)
         except OSError as e:
             log.warning(f"repogit write probe: failed to remove residual probe {probe}: {e}")
+            if unlink_failure_fatal:
+                if classify_errno:
+                    code = errno.errorcode.get(e.errno, str(e.errno))
+                    return False, f"{code}: {e.strerror or e}"
+                return False, (e.strerror or str(e))
         return True, ""
     except OSError as e:
         if readonly_only and e.errno not in _READONLY_ERRNOS:
@@ -3125,7 +3134,7 @@ def probe_path_writable(path: str) -> tuple:
     if not path or not os.path.isdir(path):
         return False, f"not a directory: {path or '-'}"
     probe = os.path.join(path, f".grape-write-probe-{os.getpid()}-{threading.get_ident()}")
-    return _write_probe(probe)
+    return _write_probe(probe, unlink_failure_fatal=True)
 
 
 def _probe_git_write_errno(probe: str) -> tuple:
@@ -4809,8 +4818,12 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
         except Exception:
             _ro_branch = ""
         _fb_block = ""
+        # Issue #5198 复审：detached HEAD（_ro_branch=HEAD）时兜底 clone 无分支可检出，
+        # 回退到场景工作基线（GRAPE_WORK_BRANCH），避免停在 clone 默认分支/prompt 显示 branch ?。
+        _fb_base = (env.get("GRAPE_WORK_BRANCH") or "").strip()
         try:
-            _fb = create_task_private_clone(rk, wt, branch=_ro_branch, token=token)
+            _fb = create_task_private_clone(
+                rk, wt, branch=_ro_branch, base_branch=_fb_base, token=token)
         except Exception as _fb_e:  # noqa: BLE001 - 兜底失败不得掩盖只读结论
             _fb = {"ok": False, "reason": f"delivery clone exception: {_fb_e}"}
             log.warning(f"repogit: task-private delivery clone failed {rk}: {_fb_e}")

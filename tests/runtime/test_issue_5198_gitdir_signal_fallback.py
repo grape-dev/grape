@@ -220,3 +220,43 @@ class TestReadonlyFallbackClone:
         verify = _git(["--git-dir", str(bare), "rev-parse", "--verify",
                        "refs/heads/feat/issue-5198"], str(tmp_path))
         assert verify.returncode == 0, "交付 clone push 后真实远端必须存在 PR head 分支"
+
+class TestProbeSemanticsPreserved:
+    def test_probe_path_writable_fails_when_residual_cannot_be_removed(
+            self, tmp_path, monkeypatch):
+        """既有 probe_path_writable 语义：建文件成功但 unlink 失败仍判不可写（#5198 复审）。"""
+        target = tmp_path / "dir"
+        target.mkdir()
+        real_unlink = os.unlink
+
+        def _fail_unlink(path, *args, **kwargs):
+            if os.path.basename(str(path)).startswith(".grape-write-probe"):
+                raise OSError(errno.EACCES, "Permission denied")
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "unlink", _fail_unlink)
+        ok, why = repogit.probe_path_writable(str(target))
+        assert not ok, "残留探针无法删除时必须保持既有「不可写」判定，不得放宽"
+        assert "Permission" in why or "EACCES" in why
+
+    def test_detached_head_fallback_uses_base_branch(self, tmp_path, monkeypatch):
+        """detached HEAD 时兜底 clone 回退到 base_branch，不停在默认分支（#5198 复审）。"""
+        src = tmp_path / "src"
+        src.mkdir()
+        _git(["init", "-b", "main"], str(src))
+        _git(["config", "user.email", "test@example.com"], str(src))
+        _git(["config", "user.name", "Test User"], str(src))
+        (src / "a.txt").write_text("v1", encoding="utf-8")
+        _git(["add", "-A"], str(src))
+        _git(["commit", "-m", "init"], str(src))
+        monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(src))
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda repo_key: None)
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        out = repogit.create_task_private_clone(
+            "gitcode:owner/repo", str(ws / "issue-5198"),
+            branch="HEAD", base_branch="main")
+        assert out["ok"], out
+        assert out["branch"] == "main"
+        cur = _git(["rev-parse", "--abbrev-ref", "HEAD"], out["dir"])
+        assert cur.stdout.strip() == "main"
