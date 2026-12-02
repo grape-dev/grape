@@ -844,6 +844,50 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
         raw = task.get("skill_files") or "{}"
         files = json.loads(raw) if isinstance(raw, str) else (raw or {})
         if isinstance(files, dict) and files:
+            # Issue #5348：入队降级格式是 {skill: {"__obs_key__": "..."}}。
+            # 这不是内联文件，必须换签名 URL（或下载），否则会误报 skill_no_references
+            # 且客户端永远拿不到 references/。
+            _obs_keys = [str(v.get("__obs_key__") or "").strip()
+                         for v in files.values() if isinstance(v, dict)]
+            _obs_keys = [k for k in _obs_keys if k]
+            if _obs_keys:
+                try:
+                    from src.domains.runtime.storage import get_skill_storage
+                    _storage = get_skill_storage()
+                    _url = _storage.temporary_url(_obs_keys[0]) if _storage is not None else ""
+                except Exception as _e:
+                    log.warning(f"takeover: OBS skill url failed skill={name}: {_e}")
+                    _url = ""
+                _files: dict[str, str] = {}
+                if _storage is not None:
+                    try:
+                        _raw = _storage.read_bytes(_obs_keys[0])
+                        if _raw:
+                            import io as _io
+                            import zipfile as _zipfile
+                            with _zipfile.ZipFile(_io.BytesIO(_raw)) as _zf:
+                                for _info in _zf.infolist():
+                                    _rel = (_info.filename or "").replace("\\", "/").lstrip("./")
+                                    if not _rel or _rel.endswith("/") or _rel.startswith("__MACOSX/"):
+                                        continue
+                                    if _info.file_size > 512 * 1024:
+                                        continue
+                                    try:
+                                        _files[_rel] = _zf.read(_info).decode("utf-8")
+                                    except Exception:
+                                        continue
+                    except Exception as _e:
+                        log.debug(f"takeover: skill zip read skipped skill={name}: {_e}")
+                _has_refs = any(("/references/" in k) or ("/reference/" in k)
+                                or k.startswith("references/") or k.startswith("reference/")
+                                for k in _files)
+                if _url or _files:
+                    assets.update({"mode": "inline" if _files else "zip",
+                                   "files": _files, "zip_url": _url,
+                                   "has_references": bool(_has_refs or (_url and not _files))})
+                else:
+                    warnings.append("skill_obs_unavailable")
+                return assets
             assets.update({"mode": "inline", "files": files,
                            "has_references": any(k.startswith("references/") for k in files)})
             if not assets["has_references"]:
@@ -2529,7 +2573,8 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
     if not sess:
         raise TakeoverError(404, "not_found", "接管会话不存在")
     if not _same_user(sess.get("user_id"), user):
-        raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+        raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户",
+                            {"required_auth": "user", "session_id": session_id})
     # Issue #4361：代际围栏必须在任何事件/会话写入之前（含幂等分支之前）：
     # 被新 run / sweeper 取代的旧代 finish = 409 stale_run，绝不覆盖事件。
     assert_run_generation(sess, generation)

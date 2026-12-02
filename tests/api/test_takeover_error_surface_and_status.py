@@ -231,6 +231,7 @@ def test_uuid_account_can_start_and_read_takeover(client):
     other = client.get(f"/api/takeover/sessions/{sid}")
     assert other.status_code == 403, other.text
     assert other.json()["code"] == "not_owner"
+    assert other.json()["required_auth"] == "user"
 
 
 def test_same_user_helper_handles_uuid_and_legacy_int():

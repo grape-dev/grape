@@ -121,6 +121,8 @@ def _err(e: svc.TakeoverError) -> JSONResponse:
     `500 internal_error` 并写 log.exception（含堆栈）。
     """
     body = {"ok": False, "code": e.code, "message": e.message}
+    if getattr(e, "extra", None):
+        body.update(e.extra)
     try:
         from src.kernel.config import request_id_var
         body["request_id"] = request_id_var.get() or "-"
@@ -220,7 +222,8 @@ def get_takeover(session_id: str, renew: int = 0,
         if not sess:
             raise svc.TakeoverError(404, "not_found", "接管会话不存在")
         if not svc.same_user(sess.get("user_id"), user):
-            raise svc.TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+            raise svc.TakeoverError(403, "not_owner", "该接管会话不属于当前用户",
+                                    {"required_auth": "user", "session_id": session_id})
         # Issue #4361：status 查询即心跳——active 会话刷新租约（失败不阻断查询）。
         _lease = svc.renew_takeover_lease(sess) or {}
         if _lease:
