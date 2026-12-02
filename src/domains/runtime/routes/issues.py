@@ -32,8 +32,7 @@ from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.api.auth_caps import (REPO_SESSION, REVIEW_ACTION, TAKEOVER,
                                 has_capability, has_scope, is_worker_session)
 
-from src.api.deps import (get_current_user_or_api_key, get_user_or_none,
-                          require_no_session_token, require_org_member)
+from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 
 from src.kernel.config import log
@@ -925,7 +924,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
             import os as _os
             storage = get_storage()
             if storage:
-                from src.api.issues_center import _attach_obs_key
+                from src.api.issues_center import _attach_obs_key, _attach_url
                 # 仓库级前缀：{PREFIX}/issue_attachments/{owner}/{repo}/
                 # list_objects_with_meta 返回的 key 已剥 OBS_PREFIX，形如
                 # issue_attachments/{owner}/{repo}/{issue_number}/{filename}
@@ -949,15 +948,13 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                     ext = _os.path.splitext(fname)[1].lower()
                     result.setdefault(num, []).append({
                         "filename": fname,
-                        "url": storage.temporary_url(item["key"], expires=7 * 24 * 3600),
+                        "url": _attach_url(owner, rname, num, fname, storage=storage),
                         "size": item.get("size", 0),
                         "is_image": ext in _ATTACH_IMAGE_EXTS,
                     })
             else:
                 # 本地磁盘后端：一次 listdir 顶层目录 = 全部 issue 编号
-                from src.api.issues_center import _attach_base_dir
-                from src.domains.mgmt.public import get_browser_callback_url as _bcb
-                _base_url = (_bcb() or "").rstrip("/")
+                from src.api.issues_center import _attach_base_dir, _attach_url
                 base = _attach_base_dir(owner, rname, "")
                 if _os.path.isdir(base):
                     for num in _os.listdir(base):
@@ -971,7 +968,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                             ext = _os.path.splitext(fname)[1].lower()
                             result.setdefault(str(num), []).append({
                                 "filename": fname,
-                                "url": f"{_base_url}/static/issue_attachments/{owner}/{rname}/{num}/{fname}",
+                                "url": _attach_url(owner, rname, num, fname, storage=None),
                                 "size": _os.path.getsize(fpath),
                                 "is_image": ext in _ATTACH_IMAGE_EXTS,
                             })
@@ -3044,55 +3041,14 @@ def list_issue_attachments(issue_id: int, user: dict = Depends(get_current_user_
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     repo_key, issue_number = row[0], row[1]
     owner, rname = split_owner_repo(repo_key)
+    if issue_number:
+        # Issue #5347：历史 Issue 正文 pending/ 链接一次性回写（best-effort，进程内每单一次）
+        from src.api.issues_center import repair_issue_pending_attachment_links
+        repair_issue_pending_attachment_links(repo_key, owner, rname, issue_number)
     attachments = []
     for dir_name in (["pending", str(issue_number)] if issue_number else ["pending"]):
         attachments.extend(_attach_list(owner, rname, dir_name))
     return {"attachments": attachments}
-
-@router.get("/{owner}/{repo}/comment-attachments/proxy", include_in_schema=False)
-def proxy_comment_attachment(owner: str, repo: str, url: str = "",
-                             exp: str = "", sig: str = "",
-                             user: dict | None = Depends(get_user_or_none)):
-    """Issue #5316：评论附件转存失败时的平台只读代理（白名单域名，非公开契约端点）。
-
-    访问控制（Issue #5316 QA Standards#1）：短 TTL 签名（Agent 侧只读临时地址）**或**
-    已认证用户 + 该 repo 访问权限（用户侧）。响应强制 attachment + nosniff + 固定
-    ``application/octet-stream``，杜绝跨仓 IDOR 与平台域 XSS。
-    """
-    from fastapi.responses import Response
-    from src.domains.runtime.vcs.api_client import (
-        _USER_ATTACHMENT_URL_PREFIX, _download_user_attachment_file,
-        verify_comment_attachment_proxy,
-    )
-    from src.domains.runtime.routes.repo_access import require_repo_access
-    if not url or not url.startswith(_USER_ATTACHMENT_URL_PREFIX):
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "非法附件地址"})
-    _repo_key = f"gitcode:{owner}/{repo}"
-    if not verify_comment_attachment_proxy(owner, repo, url, exp, sig):
-        if user is None:
-            raise HTTPException(status_code=401,
-                                detail={"code": 401, "message": "需要登录或有效签名"})
-        require_repo_access(user, _repo_key)
-    try:
-        from src.domains.mgmt.public import get_gitcode_token
-        token = get_gitcode_token(repo_key=_repo_key) or ""
-    except Exception:
-        token = ""
-    if not token:
-        raise HTTPException(status_code=502, detail={"code": 502, "message": "附件代理凭据不可用"})
-    dl = _download_user_attachment_file(url, token)
-    if "error" in (dl or {}):
-        raise HTTPException(status_code=502, detail={"code": 502, "message": f"附件代理失败: {dl['error']}"})
-    return Response(
-        content=dl.get("content") or b"",
-        media_type="application/octet-stream",
-        headers={
-            "Content-Disposition": 'attachment; filename="comment-attachment"',
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-            "Cache-Control": "no-store",
-        },
-    )
 
 @router.delete("/{issue_id}/attachments/{filename}", operation_id="issues_delete_attachment", summary="Delete issue attachment", description="Deletes an attachment file by UUID filename.")
 def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(require_no_session_token)):

@@ -2742,10 +2742,6 @@ _ANY_QUERIES: dict[str, str] = {
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     "outbound_ledger_purge_before": (
         "DELETE FROM outbound_content_ledger WHERE created_at < ?"),
-    # Issue #4965：owner 受控清除自循环标记时按事件坐标删除对应台账命中行。
-    "outbound_ledger_delete_by_cid": (
-        "DELETE FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
-        "AND content_type=? AND content_id=?"),
     "outbound_ledger_exists_edit": (
         "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? AND content_hash=? LIMIT 1"),
@@ -4120,16 +4116,6 @@ def purge_runtime_binding(ids) -> int:
 def purge_outbound_ledger_before(cutoff: str) -> int:
     """删除 created_at 早于 cutoff 的记录（保留期清理），返回删除行数。"""
     return exec_any("outbound_ledger_purge_before", (cutoff,))
-
-
-def delete_outbound_ledger_by_cid(provider: str, repo_key: str, content_type: str,
-                                  content_id: str) -> int:
-    """Issue #4965：按事件坐标删除代发台账命中行（owner 受控清除自循环标记用）。
-
-    只删精确 (provider, repo_key, content_type, content_id) 一行/多行，不做范围清除。
-    """
-    return exec_any("outbound_ledger_delete_by_cid",
-                    (provider, repo_key, content_type, content_id))
 
 
 def outbound_ledger_has_edit(provider: str, repo_key: str, content_type: str,
