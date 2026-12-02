@@ -732,8 +732,13 @@ def test_bot_pr_opened_exempt_from_ledger():
         }, "Merge Request Hook")
     assert "outbound_ledger_hit" not in _skipped_reasons(), _skipped_reasons()
 
-def test_nonbot_pr_ledger_hit_still_blocks():
-    """S24-1 反例：非 bot actor 的 PR 台账命中（外部自动化经我们 API 建）→ 仍拦。"""
+def test_human_author_pr_opened_ledger_hit_allows_review():
+    """S24-1 修订：非 bot actor 的 PR 台账命中（平台经发起人 token 代建）→ 放行送审。
+
+    代建 PR 的 webhook actor 是发起人本人（不是 bot 名），旧口径只豁免 bot actor，
+    于是这类 PR 的 opened 回流被台账当回声吞掉，三条审查一条都不派。新口径：
+    PR opened 是新的合入请求，不再按 actor 区分；重复派发由派发侧去重闸门承担。
+    """
     _clean()
     ol.record_outbound("gitcode", RK, "pr", "34")
     _run({
@@ -742,7 +747,7 @@ def test_nonbot_pr_ledger_hit_still_blocks():
         "object_attributes": {"iid": 34, "action": "open"},
         "user": {"username": "realuser07"},
     }, "Merge Request Hook")
-    assert "outbound_ledger_hit" in _skipped_reasons(), _skipped_reasons()
+    assert "outbound_ledger_hit" not in _skipped_reasons(), _skipped_reasons()
 
 def test_update_pull_and_merge_pull_gateway_ledgered():
     """S13/V10：agent 改 PR → update_pull 端点入账（pr 键）；合并 PR → merge_pull 入账

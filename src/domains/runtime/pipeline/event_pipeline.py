@@ -3337,8 +3337,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 回流对账（老问题 3/26 顺手覆盖）。查表异常一律放行，PR 订阅预匹配（1.5 节）不受影响。
     # S19：issue_reopened / issue_assigned / issue_labeled 元数据回声——update_issue
     # 非 body 修改记 issue_meta（编号键），命中即拦（bot 接管/reopen/打标签回声）。
-    # S24 例外（对齐 1.5 预匹配语义）：bot 建的 PR 必须放行给 QA 审查——PR opened 是
-    # 流水线必需环节（coding→qa），bot 动作回流默认拦唯独此通道保留（问题 3 原设计）。
+    # S24 精确语义（修订）：PR opened 是"新的合入请求"，一律放行给审查——不再按 actor
+    # 区分。旧口径只豁免 bot actor，于是经平台代建、用发起人 token 建出来的 PR
+    # （回流 actor 是人）在台账命中后被当回声吞掉，三条审查一条都不派（实测事故形态）。
+    # 台账对 PR 族只保留 updated/merged 的用途：拦"纯文本编辑回声"与"我们自动合并的回流"。
+    # 重复派发由派发侧承担——订阅通道按 (repo, pr, head_sha, skill) 去重闸门，主路由有
+    # 阶段/活跃事件闸门，故 opened 放行不会造成同轮重复审查。
     # S26/E2 精确语义：pull_request_updated 命中台账时若有新 commit（oldrev/commits）
     # 放行给 qa 复审（Issue #46 QA↔coding 回流闭环）——拦回声（纯文本编辑）不拦流转。
     # Issue #4185：目标分支变化属人工动作（非系统回声），与「有新 commit」同等放行，
@@ -3349,7 +3353,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                       "issue_reopened", "issue_assigned", "issue_labeled"):
         try:
             _payload = evt.get("payload", {}) or {}
-            _pr_opened_exempt = (event_type == "pull_request_opened" and _is_bot_actor)
+            # 任何作者新开的 PR 都要送审：代建 PR 用的是发起人 token，回流 actor 是人，
+            # 旧口径（仅 bot 豁免）会把这类 PR 的 opened 当回声吞掉。见上方 S24 修订说明。
+            _pr_opened_exempt = (event_type == "pull_request_opened")
             # Issue #4185：单点触发判定（有新 commit 或目标分支变化），与 1.5 预匹配/主路由同口径
             _pr_update_triggers = (event_type == "pull_request_updated"
                                    and _pr_update_triggers_subscription(_payload))
