@@ -7980,177 +7980,11 @@ def _baseline_issue_key(issue) -> str:
     return str(issue or "-").strip().lstrip("#") or "-"
 
 
-# Issue #5325：同因连续失败熔断的持久化口径。
-# 既有 `_baseline_failure_state` 是进程内字典，跨引擎/跨设备各自从 0 计数——#4373 在
-# 3 台不同引擎反复 mismatch 却始终未熔断。改为从持久化失败记录（agent_tasks.errors）
-# 按 (repo, issue, error_type) 统计窗口内次数；DB 不可用时回退进程内计数（测试兼容）。
-_BASELINE_ESCALATED_MARKER = "BASELINE_FAILURE_ESCALATED"
-_PERSISTED_BASELINE_SCAN_LIMIT = 500
-
-
-def _parse_task_ts(value) -> float:
-    """agent_tasks 时间列 → epoch 秒（兼容 ISO 带时区与 sqlite 'YYYY-MM-DD HH:MM:SS'）。"""
-    text = str(value or "").strip()
-    if not text:
-        return 0.0
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    except Exception:
-        pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp()
-        except Exception:
-            continue
-    return 0.0
-
-
-def _errors_has_code(errors_raw, code: str, reason: str = "") -> bool:
-    """agent_tasks.errors（JSON 列表或原文）是否含指定 error_code。
-
-    ``reason`` 非空时按错误 JSON 的 ``reason`` 字段过滤（#5325 复审：持久化侧须与
-    进程内「同因」判据一致，避免不同根因被合并累计过早熔断）。字符串条目按
-    ``parse_baseline_error_text`` 还原 reason；无法确认原因时不命中。
-    """
-    if not code:
-        return False
-    vals = errors_raw
-    if isinstance(errors_raw, str):
-        try:
-            vals = json.loads(errors_raw)
-        except Exception:
-            if code not in errors_raw:
-                return False
-            if not reason:
-                return True
-            from src.domains.runtime.engine.repogit import parse_baseline_error_text
-            return str(parse_baseline_error_text(errors_raw).get("reason") or "") == reason
-    if not isinstance(vals, list):
-        vals = [str(vals or "")]
-    for entry in vals:
-        if isinstance(entry, dict):
-            if str(entry.get("error_code") or "") != code:
-                continue
-            if not reason or str(entry.get("reason") or "") == reason:
-                return True
-        elif isinstance(entry, str) and code in entry:
-            if not reason:
-                return True
-            from src.domains.runtime.engine.repogit import parse_baseline_error_text
-            if str(parse_baseline_error_text(entry).get("reason") or "") == reason:
-                return True
-    return False
-
-
-def _persisted_baseline_failure_stats(repo_key: str, issue, error_type: str,
-                                      window: float, reason: str = "") -> dict | None:
-    """从持久化失败记录统计窗口内同 repo+issue+error_type 失败次数。
-
-    成功完成任务（status=completed）作为「连续链」截断：只统计其完成时间之后的
-    失败，进程重启/换设备后仍按同一 DB 口径累计。返回 None = 持久化面不可用，
-    调用方回退进程内计数。
-    """
-    if not repo_key:
-        return None
-    issue_key = _baseline_issue_key(issue)
-    if issue_key == "-" or not error_type:
-        return None
-    now = time.time()
-    window_start = now - window
-    try:
-        # 只读扫描走独立读游标（多库拓扑锁外连接），不持进程级 db_lock 做批量读。
-        with _rt_read_ctx() as c:
-            c.execute(
-                "SELECT id, created_at, completed_at, status, errors FROM agent_tasks "
-                "WHERE repo_key=? AND issue_id IN (?, ?) "
-                "ORDER BY created_at DESC LIMIT ?",
-                (repo_key, issue_key, f"#{issue_key}",
-                 _PERSISTED_BASELINE_SCAN_LIMIT))
-            rows = c.fetchall() or []
-    except Exception as e:
-        log.warning(f"baseline breaker: persisted failure query failed repo={repo_key} "
-                    f"issue=#{issue_key}: {e}")
-        return None
-    success_at = 0.0
-    parsed = []
-    for row in rows:
-        created_at = _parse_task_ts(row[1])
-        completed_at = _parse_task_ts(row[2])
-        status = str(row[3] or "")
-        errors_raw = row[4]
-        parsed.append((str(row[0] or ""), created_at, status, errors_raw))
-        if status == "completed":
-            done = completed_at or created_at
-            if done > success_at:
-                success_at = done
-    count = 0
-    first_at = 0.0
-    last_at = 0.0
-    escalated = False
-    seen = set()
-    for tid, created_at, status, errors_raw in parsed:
-        if status not in ("failed", "timeout_failed", "blocked", "cancelled"):
-            continue
-        if created_at < window_start:
-            continue
-        if success_at and created_at <= success_at:
-            continue
-        if not _errors_has_code(errors_raw, error_type, reason):
-            continue
-        if tid in seen:
-            continue
-        seen.add(tid)
-        count += 1
-        first_at = created_at if not first_at else min(first_at, created_at)
-        last_at = max(last_at, created_at)
-        if _errors_has_code(errors_raw, _BASELINE_ESCALATED_MARKER):
-            escalated = True
-    return {"count": count, "first_at": first_at or now,
-            "last_at": last_at or now, "escalated": escalated}
-
-
-def _append_task_error_marker(task_id: str, code: str) -> str:
-    """把熔断标记写入该失败任务的 errors，作为跨进程/跨设备「本链已升级」凭据。"""
-    if not task_id:
-        return "no_task"
-    try:
-        with db_lock:
-            c = _rt_db.cursor()
-            c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
-            row = c.fetchone()
-            errs = []
-            if row and row[0]:
-                try:
-                    errs = json.loads(row[0])
-                    if not isinstance(errs, list):
-                        errs = [str(errs)]
-                except Exception:
-                    errs = [str(row[0])]
-            if any(isinstance(e, dict) and e.get("error_code") == code for e in errs):
-                return "present"
-            errs.append({"error_code": code,
-                         "message": "baseline failure breaker escalated once"})
-            # 首条保护式（与 #4023 失败原因落库同口径）：头部诊断不被挤掉
-            errs = errs[:1] + errs[1:][-4:] if len(errs) > 5 else errs
-            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
-                      (json.dumps(errs), task_id))
-            _rt_db.commit()
-        return "appended"
-    except Exception as e:
-        log.warning(f"baseline breaker: append escalation marker failed task={task_id}: {e}")
-        return "failed"
-
-
-def _record_baseline_failure(issue, reason, task_id: str = "", repo_key: str = "",
-                             error_type: str = "") -> dict:
+def _record_baseline_failure(issue, reason, task_id: str = "") -> dict:
     """同 issue 连续同因失败计数（reason 变化或超窗即重置；同 task 去抖）。
 
-    Issue #5325：计数优先读**持久化失败记录**（``repo_key`` + ``error_type`` 给定
-    时按 DB 统计窗口内次数），使进程重启/换设备后同因失败仍累计并触发熔断；
-    DB 面不可用（无 repo_key / 查询异常）时回退进程内计数，保持既有调用兼容。
+    返回本次计数与是否达阈值；跨进程不做聚合，打点语义为「单进程连续 N 次」，
+    跨进程聚合交由日志采集侧（与 Spec 风险声明一致）。
 
     Issue #4410 增补：
     - ``task_id`` 去抖：同一 task 在同一窗口内重复上报同因失败只计一次
@@ -8177,44 +8011,21 @@ def _record_baseline_failure(issue, reason, task_id: str = "", repo_key: str = "
             st["last_task"] = tid
         st["last_at"] = now
         _baseline_failure_state[key] = st
-        memory = {
+        return {
+            "issue": key,
+            "reason": r,
             "count": st["count"],
             "first_at": st["first_at"],
             "last_at": st["last_at"],
+            "window_seconds": window,
+            "threshold": threshold,
+            "triggered": st["count"] >= threshold,
+            "task_id": tid,
+            "deduped": deduped,
+            "escalate_threshold": esc_threshold,
             "escalated": bool(st.get("escalated")),
+            "escalate": st["count"] >= esc_threshold and not st.get("escalated"),
         }
-    persisted = _persisted_baseline_failure_stats(
-        repo_key, key, error_type, window, reason=r) if repo_key else None
-    if persisted is not None:
-        # 读写连接分离/读副本时刚写入的本次失败可能不可见 → 与内存计数取大，
-        # 避免持久化面少计一次（#5325 复审）。first_at 取更早者保持链起点语义。
-        count = max(int(persisted.get("count") or 0), int(memory["count"] or 0), 0)
-        first_candidates = [float(v) for v in
-                            (persisted.get("first_at"), memory["first_at"]) if v]
-        first_at = min(first_candidates) if first_candidates else now
-        last_at = max(float(persisted.get("last_at") or 0),
-                      float(memory["last_at"] or 0)) or now
-        escalated = bool(persisted.get("escalated")) or memory["escalated"]
-    else:
-        count = memory["count"]
-        first_at = memory["first_at"]
-        last_at = memory["last_at"]
-        escalated = memory["escalated"]
-    return {
-        "issue": key,
-        "reason": r,
-        "count": count,
-        "first_at": first_at,
-        "last_at": last_at,
-        "window_seconds": window,
-        "threshold": threshold,
-        "triggered": count >= threshold,
-        "task_id": tid,
-        "deduped": deduped,
-        "escalate_threshold": esc_threshold,
-        "escalated": escalated,
-        "escalate": count >= esc_threshold and not escalated,
-    }
 
 
 def _reset_baseline_failure(issue) -> None:
@@ -8318,10 +8129,6 @@ def _escalate_baseline_issue(task: dict, struct: dict, record: dict) -> dict:
         if not st or st.get("escalated"):
             return out
         st["escalated"] = True
-    # Issue #5325：把升级标记持久化到该失败任务的 errors——进程重启/换设备后
-    # 仍能识别「本链已升级」，避免重复告警与重复动作。
-    out["marker"] = _append_task_error_marker(
-        str((task or {}).get("id") or ""), _BASELINE_ESCALATED_MARKER)
     # ① 暂停自动重派（既有状态机：awaiting_input + 人工 stage）
     try:
         from src.domains.runtime.issues_center import mark_issue_manual_status
@@ -8861,9 +8668,7 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     if _err_struct:
         try:
             _repeat = _record_baseline_failure(
-                _err_struct.get("issue"), _err_struct.get("reason"), task_id=task_id,
-                repo_key=str((task or {}).get("repo_key") or ""),
-                error_type="WORKSPACE_BASELINE_MISMATCH")
+                _err_struct.get("issue"), _err_struct.get("reason"), task_id=task_id)
             if _repeat.get("triggered"):
                 _first_iso = datetime.fromtimestamp(
                     _repeat["first_at"], timezone.utc).isoformat()
@@ -9303,6 +9108,107 @@ _STALE_QUEUED_THRESHOLD = int(os.environ.get("HEALTH_STALE_QUEUED_THRESHOLD", "1
 _STALE_QUEUED_HARD_THRESHOLD = int(
     os.environ.get("HEALTH_STALE_QUEUED_HARD_THRESHOLD", "900"))
 
+# ===== Issue #5360：unclaimed 硬窗口判死前复查 + 一次宽限 =====
+# 900s 硬窗口命中 unclaimed（池内引擎空闲但 claimer 暂未拉取/租约未生效）时，判死前
+# 先复查同会话占槽（上方 _session_serial_holder 已做）与 claimer 可认领性；存在空闲
+# 引擎则延长一次宽限并主动唤醒本机 claimer 拉取，宽限用尽仍 unclaimed 才落 failed
+# 且原因明确。不改 900s 默认值；all_busy / capability_mismatch / physically_unreachable
+# 不宽限（不覆盖既有判死口径）。
+_UNCLAIMED_GRACE_MARKER = "unclaimed_grace_at="
+_UNCLAIMED_GRACE_SECONDS = int(
+    os.environ.get("HEALTH_STALE_QUEUED_GRACE_SECONDS", "120"))
+_UNCLAIMED_GRACE_ENABLED = (
+    os.environ.get("HEALTH_STALE_QUEUED_GRACE_ENABLED", "1").strip().lower()
+    not in ("0", "false", "off", "no"))
+_GRACE_ERRORS_MAX = 8000
+
+_UNCLAIMED_GRACE_EXHAUSTED_NOTE = (
+    "已复查同会话占槽与 claimer 可认领性并延长一次宽限，宽限用尽仍未被认领（Issue #5360）")
+
+
+def _read_task_errors(c, task_id: str):
+    """读 queued 任务的 errors（无行/异常 → None，调用方据此不下宽限结论）。"""
+    try:
+        _row = c.execute("SELECT errors FROM agent_tasks WHERE id=? AND status='queued'",
+                         (task_id,)).fetchone()
+        return None if not _row else (_row[0] or "")
+    except Exception as _e:
+        log.warning(f"_check_stale_queued_tasks: grace read errors failed for {task_id}: {_e}")
+        return None
+
+
+def _unclaimed_grace_granted_epoch(errors_text: str):
+    """errors 中的宽限授予时间戳（epoch 秒）；未授予/不可解析 → None。"""
+    _m = re.search(_UNCLAIMED_GRACE_MARKER + r"([0-9T:.\-+Z]+)", errors_text or "")
+    if not _m:
+        return None
+    try:
+        from src.domains.runtime.engine.health import parse_dt
+        return parse_dt(_m.group(1))
+    except Exception:
+        return None
+
+
+def _grant_unclaimed_grace(c, task_id: str, track: str, errors_text: str) -> bool:
+    """授予一次宽限（marker 写 errors，无 DDL），随后主动触发 claim 拉取。
+
+    Lock contract：调用方已持有 db_lock。
+    """
+    _now = datetime.now(timezone.utc).isoformat()
+    _note = (f"{_UNCLAIMED_GRACE_MARKER}{_now} [unclaimed_grace] {track} 轨在 "
+             f"{_STALE_QUEUED_HARD_THRESHOLD}s 硬窗口命中 unclaimed；已复查同会话占槽与 "
+             f"claimer 可认领性（存在空闲引擎），延长 {_UNCLAIMED_GRACE_SECONDS}s 宽限并"
+             f"主动触发 claim 拉取（Issue #5360）")
+    try:
+        from src.domains.runtime.engine.queue_starve import _append_diag
+        _new = _append_diag(errors_text, _note)[:_GRACE_ERRORS_MAX]
+        c.execute("UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued'",
+                  (_new, task_id))
+        if c.rowcount <= 0:
+            return False
+        _rt_db.commit()
+    except Exception as _e:
+        log.warning(f"_check_stale_queued_tasks: grant unclaimed grace failed for {task_id}: {_e}")
+        return False
+    try:
+        from src.domains.runtime.engine.local_claimer import request_claim_now
+        request_claim_now()
+    except Exception as _e:
+        log.debug(f"_check_stale_queued_tasks: request_claim_now failed: {_e}")
+    log.warning(f"_check_stale_queued_tasks: task {task_id} hard-window unclaimed -> "
+                f"granted one {_UNCLAIMED_GRACE_SECONDS}s grace + triggered claim pull "
+                f"(Issue #5360)")
+    return True
+
+
+def _unclaimed_grace_decision(c, task_id: str, track: str) -> str:
+    """unclaimed 判死前的宽限决策。
+
+    - granted：本轮刚授予一次宽限（调用方跳过判死）；
+    - waiting：宽限进行中（调用方继续等待，并再次触发 claim 拉取）；
+    - exhausted：宽限已用尽仍 unclaimed（调用方判死并写明已复查/宽限）；
+    - disabled：宽限关闭或无法确认，按既有语义判死。
+    """
+    if not _UNCLAIMED_GRACE_ENABLED:
+        return "disabled"
+    _errors = _read_task_errors(c, task_id)
+    if _errors is None:
+        return "disabled"
+    if _UNCLAIMED_GRACE_MARKER not in (_errors or ""):
+        return "granted" if _grant_unclaimed_grace(c, task_id, track, _errors) else "disabled"
+    _granted = _unclaimed_grace_granted_epoch(_errors)
+    # 标记存在但时间不可解析：按已用尽处理，避免每轮重复授予（宽限只给一次）。
+    if _granted is None:
+        return "exhausted"
+    if time.time() < _granted + _UNCLAIMED_GRACE_SECONDS:
+        try:
+            from src.domains.runtime.engine.local_claimer import request_claim_now
+            request_claim_now()
+        except Exception:
+            pass
+        return "waiting"
+    return "exhausted"
+
 
 def _has_queued_baseline_column() -> bool:
     """Issue #3635：agent_tasks 是否有 ``serial_wait_since`` 专用计时列。
@@ -9369,8 +9275,10 @@ def _check_stale_queued_tasks():
     - Issue #3635：命中「同 issue_session 已有 dispatched/running 兄弟占槽」→ 本轮跳过并记
       waiting_serialized_session=<holder>，兄弟终态后由下一轮重新计时（同会话严格串行）。
     - 池中有健康引擎且物理可达 → 等待；超过 _STALE_QUEUED_HARD_THRESHOLD（默认 900s）
-      仍未被认领 → _fail_task_pool_unclaimed（原因分 all_busy/capability_mismatch/
-      physically_unreachable/unclaimed）
+      仍未被认领 → 先按原因分类：仅 unclaimed（空闲引擎存在但 claimer 暂未拉取）给一次
+      宽限并主动触发 claim 拉取（Issue #5360，_UNCLAIMED_GRACE_SECONDS 可 env 覆盖），
+      宽限用尽才 _fail_task_pool_unclaimed；all_busy/capability_mismatch/
+      physically_unreachable 保持既有口径立即判死。
     - 健康分达标但物理不可达（无标签能力/scope 不符/心跳过期）→ 两把尺子矛盾，
       以物理可达性为准，立即按原因分类失败（Issue #1487 改动C 闭环）
     - 引擎不健康但物理可达 → 有界等待：超时后按来源分流（local-claimer 设计 §3.3）：
@@ -9475,6 +9383,17 @@ def _check_stale_queued_tasks():
                     if not _reason or _reachable:
                         if not _sel_hard_expired:
                             continue
+                        # Issue #5360：selector 池可达（存在空闲引擎）但无人认领 →
+                        # 判死前给一次宽限并主动触发 claim 拉取；宽限用尽才判死。
+                        if _reachable:
+                            _gd = _unclaimed_grace_decision(c, tid, "selector")
+                            if _gd in ("granted", "waiting"):
+                                continue
+                            if _gd == "exhausted":
+                                _fail_task_selector(
+                                    c, tid, _selector_hard_reason + "；"
+                                    + _UNCLAIMED_GRACE_EXHAUSTED_NOTE)
+                                continue
                         _fail_task_selector(c, tid, _selector_hard_reason)
                         continue
                     _fail_task_selector(c, tid, _reason)
@@ -9548,12 +9467,27 @@ def _check_stale_queued_tasks():
                         continue
                     if not _hard_expired:
                         continue  # 正常等待：健康且可达，等引擎领取
+                    # Issue #5360：判死前复查 claimer 可认领性（与 _fail_task_pool_unclaimed
+                    # 同一把 _classify_unclaimed_reason 尺子）。仅 unclaimed（空闲引擎存在但
+                    # 无人拉取）给一次宽限；all_busy/capability_mismatch/physically_unreachable
+                    # 保持既有口径立即判死，不覆盖。
+                    _bucket = _classify_unclaimed_reason(
+                        c, _engine_ids, task_tag or "",
+                        repo_key=task_repo or "", task_user_id=task_uid or 0)
+                    _note = ""
+                    if _bucket == "unclaimed":
+                        _gd = _unclaimed_grace_decision(c, tid, "id")
+                        if _gd in ("granted", "waiting"):
+                            continue
+                        if _gd == "exhausted":
+                            _note = _UNCLAIMED_GRACE_EXHAUSTED_NOTE
                     log.warning(f"_check_stale_queued_tasks: task {tid} queued past hard window "
                                 f"({_STALE_QUEUED_HARD_THRESHOLD}s) with reachable pool -> fail (Issue #3635)")
                     _fail_task_pool_unclaimed(c, tid, _engine_ids, task_tag or "",
                                               waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
                                               repo_key=task_repo or "",
-                                              task_user_id=task_uid or 0)
+                                              task_user_id=task_uid or 0,
+                                              note=_note)
                     continue
                 # local-claimer 设计 §3.3：白名单全灭时按来源分流（显式绑定不降级，自动绑定放行）
                 _source = ""

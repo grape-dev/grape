@@ -788,15 +788,6 @@ A2A_GATE_DUPLICATE_FINGERPRINT = "A2A_GATE_DUPLICATE_FINGERPRINT"
 A2A_GATE_CROSS_CHANNEL_ACTIVE = "A2A_GATE_CROSS_CHANNEL_ACTIVE"
 """Issue #5119：同 Issue 同阶段已有 issue_updated/a2a 在跑 → 跨通道互斥跳过并复用。"""
 
-A2A_TASK_CANCELLED = "A2A_TASK_CANCELLED"
-"""Issue #5357：Issue 任务已被人工终止（task_status=cancelled）→ 拒绝派发并回填上下文。"""
-
-A2A_TASK_FAILED = "A2A_TASK_FAILED"
-"""Issue #5357：Issue 任务已失败（task_status=failed）→ 同族原因码，拒绝派发并回填上下文。"""
-
-A2A_ISSUE_CLOSED = "A2A_ISSUE_CLOSED"
-"""Issue #5260 / #5357：Issue 本身已关闭（issue_state=closed）→ 拒绝派发并返回恢复指引。"""
-
 A2A_GATE_ERROR_CODES = {
     "downstream_running": A2A_GATE_DOWNSTREAM_RUNNING,
     "active_dispatch": A2A_GATE_ACTIVE_DISPATCH,
@@ -833,9 +824,6 @@ A2A_ERROR_CODES = (
     A2A_MISSING_CROSS_PIPELINE_FIELDS,
     A2A_GATE_DUPLICATE_FINGERPRINT,
     A2A_GATE_CROSS_CHANNEL_ACTIVE,
-    A2A_TASK_CANCELLED,
-    A2A_TASK_FAILED,
-    A2A_ISSUE_CLOSED,
 )
 """全部 A2A 目标仓/门禁错误码（事件终态 / 响应 detail 的唯一枚举）。"""
 

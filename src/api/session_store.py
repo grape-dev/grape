@@ -4,7 +4,6 @@ from datetime import datetime
 from src.kernel.session_manager import db, db_lock  # noqa: F401  (db_lock 供既有调用面保留)
 from src.domains.runtime import public as rt
 from src.domains.mgmt import public as mgmt
-from src.kernel.baseline_naming import is_local_baseline_sentinel
 from src.kernel.config import log
 from src.api.time_utils import normalize_event_time
 
@@ -953,14 +952,7 @@ def get_scene_work_branch(repo_key: str, scene_id: str = "", issue_id: str = "")
         scene_id = resolve_scene_id(repo_key, issue_id)
     if not scene_id:
         return ""
-    raw = str(get_scene_advanced_options(repo_key, scene_id).get("work_branch", "") or "").strip()
-    # Issue #5325：历史脏值兼容——已落库的 local-* 是设备级工作区哨兵，读取侧
-    # 不得把它下发给任务 env / expected_baseline；返回空串使派发侧回落真实基线。
-    if is_local_baseline_sentinel(raw):
-        log.warning(f"get_scene_work_branch: local baseline sentinel '{raw}' ignored "
-                    f"(repo={repo_key} scene={scene_id}); fallback to runtime real baseline")
-        return ""
-    return raw
+    return str(get_scene_advanced_options(repo_key, scene_id).get("work_branch", "") or "").strip()
 
 
 def get_issue_status(repo_key: str, issue_id: str) -> str:
