@@ -3113,10 +3113,15 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # + 全局 bot）即自循环，不依赖 resolve_config_level 的级别分派。背景：issue-372 的
         # read_stored_token() 会把托管人 PAT 抄写进 devops_agent_session，使新托管仓库的级别
         # 解析返回 session → SessionTokenHandler.is_self_loop_actor 降级不检测 → bot 评论闭环死循环。
-        # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），仅覆盖评论族 issue_comment/note_hook_pr；
+        # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），覆盖评论族与状态变更族；
         # issue_opened 的「## 父任务」子任务豁免与 1.5 PR 订阅预匹配（pull_request_* 族）不受影响。
-        if event_type in ("issue_comment", "note_hook_pr") and _is_bot_actor:
-            log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, level-independent, repo={repo_key})")
+        if event_type in ("issue_comment", "note_hook_pr", "issue_updated", "issue_closed") and _is_bot_actor:
+            # 状态变更族（issue_updated / issue_closed）一并拦截：bot 关单/改状态后，VCS 会把
+            # 该动作作为状态变更事件回投，若只拦评论族，自家关单会被当成外部事件再派一轮
+            # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
+            # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
+            # 名单里，bot 建单仍要走场景推荐。
+            log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, level-independent, repo={repo_key}, event_type={event_type})")
             from src.api.event_store import append_skipped_event
             append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=_pre_issue_id)
             return result
