@@ -2396,7 +2396,8 @@ def get_repo_bot_token_no_global(repo_key: str) -> str:
 # Issue #345: 全局 bot token 内存缓存——TTL 60 秒
 # bot token 变更频率极低（admin 偶尔改一次），60 秒 TTL 意味着最多 60 秒后所有实例看到新值。
 # 集群下不需要缓存失效通知（无 Redis），TTL 自然过期即可。
-_global_bot_cache: dict[str, tuple] = {}  # key → (value, expire_ts)
+_global_bot_cache: dict[object, tuple] = {}  # key → (value, expire_ts)；key 可为
+# 字符串（meta 键缓存）或 (类别, provider) 二元组（平台行/回填尝试缓存）。
 
 _GLOBAL_BOT_CACHE_TTL = 60
 
@@ -2560,9 +2561,21 @@ def _legacy_platform_bot_seed(provider: str, kind: str, *,
 
 
 def _backfill_platform_bot(provider: str, *, token: str = "", username: str = "") -> None:
-    """把 legacy 值回填进平台行（仅为空值播种；失败不阻断读取）。"""
+    """把 legacy 值回填进平台行（仅为空值播种；失败不阻断读取）。
+
+    60s 内同一 provider 只尝试一次：平台行缺失/写入失败时，读路径（getter）
+    不再每次调用都新开 Session 重试（QA F6 读路径隐式写的 IO 放大）。
+    """
     if not token and not username:
         return
+    import time as _t
+
+    _attempt_key = ("platform_backfill", provider)
+    _now = _t.time()
+    _hit = _global_bot_cache.get(_attempt_key)
+    if _hit and _now < _hit[1]:
+        return
+    _global_bot_cache[_attempt_key] = (True, _now + _GLOBAL_BOT_CACHE_TTL)
     try:
         from sqlalchemy.orm import Session
 
@@ -2600,12 +2613,26 @@ def _platform_bot_username(provider: str) -> str:
 
 
 def _card_bot_username(provider: str) -> str:
+    """卡默认 bot 身份（平台行为空时的兜底）。
+
+    卡构建/缺卡属**预期**降级（返回空串 = 该平台无卡默认 bot）；但失败必须留痕，
+    否则「卡故障」与「平台确实没有 bot 身份」不可区分（QA F3）。
+    """
+    from src.kernel.config import log
+
     try:
         from src.domains.runtime.public import get_platform_card
 
         card = get_platform_card(provider)
         return (card.bot_username or "") if card is not None else ""
-    except Exception:
+    except ValueError as e:
+        # PlatformCardError / PlatformCardMissingError 均为 ValueError 子类：
+        # 缺卡或整卡校验失败 → 该平台无卡默认 bot（预期降级，留痕）
+        log.warning(f"_card_bot_username({provider}) 平台卡不可用，按无卡默认处理: {e}")
+        return ""
+    except (ImportError, AttributeError) as e:
+        # 卡接口/字段缺失属于代码不一致，必须可见（不能吞成「无 bot 身份」）
+        log.warning(f"_card_bot_username({provider}) 卡接口/字段缺失: {e}")
         return ""
 
 

@@ -12,6 +12,11 @@
 """
 from __future__ import annotations
 
+from src.domains.runtime.vcs.card_defaults import (
+    DEFAULT_BODY_PATHS,
+    DEFAULT_CONTENT_KEY_PATHS,
+    DEFAULT_OBJECT_FAMILY_PATHS,
+)
 from src.domains.runtime.vcs.event_types import (
     ALL_ISSUE_EVENTS,
     ALL_PR_EVENTS,
@@ -63,17 +68,10 @@ _ISSUE_FAMILY_KEYS = ("issue", "issues", "issue_comment", "note")
 _PR_FAMILY_KEYS = ("pull_request", "pull_request_comment", "merge_request",
                    "note", "pull_request_review", "pull_request_review_comment")
 
-_DEFAULT_BODY_PATHS = (
-    "object_attributes.description",
-    "issue.body",
-    "changes.body.from",
-    "changes.body.to",
-)
-_DEFAULT_CONTENT_KEY_PATHS = (
-    "comment.id",
-    "object_attributes.id",
-)
-_DEFAULT_OBJECT_FAMILY_PATHS = ()
+# 默认值只有一份（card_defaults）：平台卡 Builder 与 canonical 出口共用，避免漂移。
+_DEFAULT_BODY_PATHS = DEFAULT_BODY_PATHS
+_DEFAULT_CONTENT_KEY_PATHS = DEFAULT_CONTENT_KEY_PATHS
+_DEFAULT_OBJECT_FAMILY_PATHS = DEFAULT_OBJECT_FAMILY_PATHS
 
 
 def lookup_path(payload: dict, path: str):

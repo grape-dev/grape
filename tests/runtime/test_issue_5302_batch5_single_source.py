@@ -170,15 +170,40 @@ def test_usernames_for_never_falls_back_to_cross_platform_pool(monkeypatch):
     assert udb.get_global_bot_usernames_for("gitee") == []
 
 
-def test_get_global_bot_token_for_has_single_legacy_reader():
-    """直读链只剩一处调用点：`_cached_get_meta` 只在 _legacy_platform_bot_seed 里读。"""
-    import inspect
-
+def test_get_global_bot_token_for_has_single_legacy_reader(monkeypatch):
+    """直读链只剩一处（行为断言）：平台行为空时只有首次种子这一条路读 legacy。"""
     from src.domains.mgmt.user import db as udb
 
-    src = inspect.getsource(udb)
-    assert src.count("_cached_get_meta(") == 2, (
-        "legacy 直读链出现多处调用点；平台行之外的值只允许在一处做首次种子")
+    calls: list = []
+
+    def _spy_cached_get_meta(key, file_fallback_fn=None):
+        calls.append(key)
+        return "legacy-token"
+
+    monkeypatch.setattr(udb, "_cached_get_meta", _spy_cached_get_meta)
+    monkeypatch.setattr(udb, "_backfill_platform_bot", lambda *a, **k: None)
+
+    # ① 平台行空 → 经 `_legacy_platform_bot_seed` 读一次 legacy（且只读一次）
+    monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {})
+    assert udb.get_global_bot_token_for("gitee") == "legacy-token"
+    assert calls == ["global_bot_gitee_token"], (
+        f"平台行为空时应且仅应经首次种子读一次 legacy，实际 {calls}")
+
+    # ② 平台行有值 → 根本不触碰 legacy 读口
+    calls.clear()
+    monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {"token_enc": "enc"})
+    monkeypatch.setattr(udb, "_decrypt_repo_secret", lambda v: "row-token")
+    assert udb.get_global_bot_token_for("gitee") == "row-token"
+    assert calls == [], f"平台行有值时不得回读 legacy，实际 {calls}"
+
+    # ③ 来源归因走直读（use_cache=False），不经缓存读口
+    calls.clear()
+    monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {})
+    monkeypatch.setattr(
+        udb, "get_meta_value",
+        lambda k: "meta-token" if str(k).endswith("_token") else "")
+    assert udb.global_bot_token_source("gitee") == "meta"
+    assert calls == [], f"来源归因不得经 legacy 缓存读口，实际 {calls}"
 
 
 def test_migration_moves_meta_plaintext_into_platform_row(monkeypatch):

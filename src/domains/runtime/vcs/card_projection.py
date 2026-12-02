@@ -19,7 +19,6 @@ __all__ = [
     "row_to_card_raw",
     "SEMANTIC_EMPTY_KEYS",
     "JSON_CARD_KEYS",
-    "encode_card_value",
     "decode_card_value",
 ]
 
@@ -32,13 +31,6 @@ JSON_CARD_KEYS = frozenset({
     "webhook_redact_keys",
     "webhook_object_family_paths",
 })
-
-
-def encode_card_value(key: str, value: Any) -> Any:
-    """写表前把 JSON 声明位序列化成紧凑 JSON 文本（其余键原样返回）。"""
-    if key in JSON_CARD_KEYS and isinstance(value, (dict, list, tuple)):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    return value
 
 
 def decode_card_value(key: str, value: Any) -> Any:

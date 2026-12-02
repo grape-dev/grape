@@ -4771,6 +4771,31 @@ def _require_task_git_token(repo_key: str, user: dict) -> None:
         "settings_endpoint": "/api/settings/credentials"})
 
 
+def _flat_issue_payload(owner: str, repo: str, issue_num, title: str,
+                        user: dict) -> dict:
+    """平铺 issue 载荷（github_web 方言 / GitHub 专用后端 / gitee_v5 家族）。
+
+    三种入口此前各写一份同样的 dict；抽此处后新增字段只改一处（QA F2）。
+    """
+    return {
+        "action": "opened",
+        "issue": {"number": issue_num, "title": title, "user": dict(user)},
+        "repository": {"full_name": f"{owner}/{repo}"},
+        "sender": dict(user),
+    }
+
+
+def _nested_issue_payload(owner: str, repo: str, issue_num, title: str,
+                          assignee_login: str) -> dict:
+    """嵌套 issue 载荷（object_kind=issue：GitCode 专用后端 / gitlab_v4 方言）。"""
+    return {
+        "object_kind": "issue",
+        "object_attributes": {"iid": issue_num, "title": title, "action": "open"},
+        "project": {"path_with_namespace": f"{owner}/{repo}"},
+        "user": {"username": assignee_login} if assignee_login else {},
+    }
+
+
 def _internal_issue_trigger_contract(provider: str, owner: str, repo: str,
                                     issue_num, title: str, assignee_login: str):
     """内部同步触发（建单直调 run_pipeline）按**平台卡**构造载荷与事件头（D3）。
@@ -4795,20 +4820,10 @@ def _internal_issue_trigger_contract(provider: str, owner: str, repo: str,
     _user = {"login": assignee_login} if assignee_login else {}
     # github_web：GitHub 平铺形态
     if _dialect == "github_web":
-        payload = {
-            "action": "opened",
-            "issue": {"number": issue_num, "title": title, "user": _user},
-            "repository": {"full_name": f"{owner}/{repo}"},
-            "sender": dict(_user),
-        }
+        payload = _flat_issue_payload(owner, repo, issue_num, title, _user)
         headers = {"Content-Type": "application/json", _header_key: "issues"}
     elif _dialect == "gitlab_v4":
-        payload = {
-            "object_kind": "issue",
-            "object_attributes": {"iid": issue_num, "title": title, "action": "open"},
-            "project": {"path_with_namespace": f"{owner}/{repo}"},
-            "user": {"username": assignee_login} if assignee_login else {},
-        }
+        payload = _nested_issue_payload(owner, repo, issue_num, title, assignee_login)
         headers = {"Content-Type": "application/json", _header_key: "Issue Hook"}
     else:
         # gitee_v5：Gitee 真实 issue 载荷是平铺（action/issue/repository/sender）；
@@ -4823,20 +4838,10 @@ def _internal_issue_trigger_contract(provider: str, owner: str, repo: str,
         # GitHub 专用类与 github 方言的纯配卡后端都吃平铺载荷；GitCode 专用类
         # 仍用 object_attributes 嵌套形态（其 backend 认该形态）。
         if isinstance(_backend, (_GHB, _GenericBackend)):
-            payload = {
-                "action": "opened",
-                "issue": {"number": issue_num, "title": title, "user": _user},
-                "repository": {"full_name": f"{owner}/{repo}"},
-                "sender": dict(_user),
-            }
+            payload = _flat_issue_payload(owner, repo, issue_num, title, _user)
             headers = {"Content-Type": "application/json", _header_key: "Issue Hook"}
         else:
-            payload = {
-                "object_kind": "issue",
-                "object_attributes": {"iid": issue_num, "title": title, "action": "open"},
-                "project": {"path_with_namespace": f"{owner}/{repo}"},
-                "user": {"username": assignee_login} if assignee_login else {},
-            }
+            payload = _nested_issue_payload(owner, repo, issue_num, title, assignee_login)
             headers = {"Content-Type": "application/json", _header_key: "issue_opened"}
     # Issue #453：内部同步触发标记（跳过台账判定——同步触发是我们自己要开工）
     payload["_grape_internal_trigger"] = True

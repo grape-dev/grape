@@ -428,17 +428,36 @@ def _build_resources(provider: str, raw: dict) -> dict:
     return out
 
 
-def _canonical_event_names() -> set:
+# F-C（Issue #5302）：webhook 归一化声明位的默认值只有一份（card_defaults），
+# canonical 出口与平台卡 Builder 共用，避免两处漂移。
+from .card_defaults import (  # noqa: E402  (常量模块，无依赖)
+    DEFAULT_BODY_PATHS,
+    DEFAULT_CONTENT_KEY_PATHS,
+    DEFAULT_OBJECT_FAMILY_PATHS,
+    NON_EVENT_TYPE_VALUES,
+)
+
+# event_types.py 未登记、但归一化结果里合法出现的占位值见 NON_EVENT_TYPE_VALUES。
+
+# 构建期算一次：此前每校验一个动作词表条目就重建一次集合（F4-23 重复计算）。
+_CANONICAL_EVENT_NAMES: frozenset | None = None
+
+
+def _canonical_event_names() -> frozenset:
     """D1：webhook_action_map 值域 = canonical 事件类型（拼错/臆造构建期即红）。"""
-    from .event_types import (
-        ALL_ISSUE_EVENTS, ALL_PR_EVENTS,
-        PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
-        DEPLOY_START, DEPLOY_FINISH,
-    )
-    return (set(ALL_ISSUE_EVENTS) | set(ALL_PR_EVENTS) | {
-        PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
-        DEPLOY_START, DEPLOY_FINISH, "ping", "tag_push", "unknown",
-    })
+    global _CANONICAL_EVENT_NAMES
+    if _CANONICAL_EVENT_NAMES is None:
+        from .event_types import (
+            ALL_ISSUE_EVENTS, ALL_PR_EVENTS,
+            PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
+            DEPLOY_START, DEPLOY_FINISH,
+        )
+        _CANONICAL_EVENT_NAMES = frozenset(
+            set(ALL_ISSUE_EVENTS) | set(ALL_PR_EVENTS) | {
+                PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
+                DEPLOY_START, DEPLOY_FINISH,
+            } | NON_EVENT_TYPE_VALUES)
+    return _CANONICAL_EVENT_NAMES
 
 
 def _validate_webhook_map_value(provider: str, key: str, value) -> None:
@@ -478,17 +497,9 @@ def _build_webhook_action_map(provider: str, raw: dict) -> dict:
     return out
 
 
-_DEFAULT_BODY_PATHS = (
-    "object_attributes.description",
-    "issue.body",
-    "changes.body.from",
-    "changes.body.to",
-)
-_DEFAULT_CONTENT_KEY_PATHS = (
-    "comment.id",
-    "object_attributes.id",
-)
-_DEFAULT_OBJECT_FAMILY_PATHS = ()
+_DEFAULT_BODY_PATHS = DEFAULT_BODY_PATHS
+_DEFAULT_CONTENT_KEY_PATHS = DEFAULT_CONTENT_KEY_PATHS
+_DEFAULT_OBJECT_FAMILY_PATHS = DEFAULT_OBJECT_FAMILY_PATHS
 
 
 def _build_webhook_paths(provider: str, raw: dict, key: str, default: tuple) -> tuple:
