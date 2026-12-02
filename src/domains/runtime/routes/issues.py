@@ -925,7 +925,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
             import os as _os
             storage = get_storage()
             if storage:
-                from src.api.issues_center import _attach_obs_key
+                from src.api.issues_center import _attach_obs_key, _attach_url
                 # 仓库级前缀：{PREFIX}/issue_attachments/{owner}/{repo}/
                 # list_objects_with_meta 返回的 key 已剥 OBS_PREFIX，形如
                 # issue_attachments/{owner}/{repo}/{issue_number}/{filename}
@@ -949,15 +949,13 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                     ext = _os.path.splitext(fname)[1].lower()
                     result.setdefault(num, []).append({
                         "filename": fname,
-                        "url": storage.temporary_url(item["key"], expires=7 * 24 * 3600),
+                        "url": _attach_url(owner, rname, num, fname, storage=storage),
                         "size": item.get("size", 0),
                         "is_image": ext in _ATTACH_IMAGE_EXTS,
                     })
             else:
                 # 本地磁盘后端：一次 listdir 顶层目录 = 全部 issue 编号
-                from src.api.issues_center import _attach_base_dir
-                from src.domains.mgmt.public import get_browser_callback_url as _bcb
-                _base_url = (_bcb() or "").rstrip("/")
+                from src.api.issues_center import _attach_base_dir, _attach_url
                 base = _attach_base_dir(owner, rname, "")
                 if _os.path.isdir(base):
                     for num in _os.listdir(base):
@@ -971,7 +969,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                             ext = _os.path.splitext(fname)[1].lower()
                             result.setdefault(str(num), []).append({
                                 "filename": fname,
-                                "url": f"{_base_url}/static/issue_attachments/{owner}/{rname}/{num}/{fname}",
+                                "url": _attach_url(owner, rname, num, fname, storage=None),
                                 "size": _os.path.getsize(fpath),
                                 "is_image": ext in _ATTACH_IMAGE_EXTS,
                             })
@@ -3050,6 +3048,10 @@ def list_issue_attachments(issue_id: int, user: dict = Depends(get_current_user_
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     repo_key, issue_number = row[0], row[1]
     owner, rname = split_owner_repo(repo_key)
+    if issue_number:
+        # Issue #5347：历史 Issue 正文 pending/ 链接一次性回写（best-effort，进程内每单一次）
+        from src.api.issues_center import repair_issue_pending_attachment_links
+        repair_issue_pending_attachment_links(repo_key, owner, rname, issue_number)
     attachments = []
     for dir_name in (["pending", str(issue_number)] if issue_number else ["pending"]):
         attachments.extend(_attach_list(owner, rname, dir_name))

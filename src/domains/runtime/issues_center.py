@@ -5580,6 +5580,22 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                         os.rename(_old_path, os.path.join(_new_dir, _fname))
                     except Exception as _e:
                         log.warning(f"attachment file rename failed: {_e}")
+            # Issue #5347：迁移完成后把正文里的 pending/ 链接回写为正式归档路径。
+            # 正文链接与列表接口统一经 _attach_url 生成，避免「文件已归档、正文仍指 pending」404。
+            try:
+                _archived_atts = _attach_list(owner, rname, str(issue_num),
+                                                expires=_ATTACH_SYNC_URL_EXPIRES)
+                if _archived_atts:
+                    _new_body = ((body.description or "").strip()
+                                 + _attachments_markdown_block(_archived_atts))
+                    from src.domains.runtime.vcs.api_client import VcsApiClient
+                    VcsApiClient(_provider, api_token, owner, rname).update_issue_body(
+                        _native_issue_number(issue_num), _new_body,
+                        title=body.title.strip())
+                    log.info(f"attachment body links rewritten: {owner}/{rname}/#{issue_num} "
+                             f"({len(_archived_atts)} attachments)")
+            except Exception as _e:
+                log.warning(f"attachment body link rewrite failed {owner}/{rname}/#{issue_num}: {_e}")
     # Issue #4450：查重降级建单 → 后台补查重（延迟后跑一次 exclude VCS 探针；
     # 确认与既有单重复 → 自动关单 + 回链原单，未命中则降级建单就此成立）
     if _dedup_skipped and created:
@@ -5803,6 +5819,33 @@ def _attach_base_dir(owner: str, repo: str, issue_number) -> str:
     """附件本地存储目录（OBS 未启用时使用）：data/issue_attachments/{owner}/{repo}/{issue_number}/"""
     return os.path.join(WORKSPACE_DIR, "..", "data", "issue_attachments", owner, repo, str(issue_number))
 
+_ATTACH_URL_EXPIRES = 7 * 24 * 3600
+_ATTACH_STORAGE_UNSET = object()
+
+
+def _attach_url(owner: str, repo: str, issue_number, filename: str, *,
+                expires: int = _ATTACH_URL_EXPIRES,
+                storage=_ATTACH_STORAGE_UNSET) -> str:
+    """附件 URL 唯一生成入口（Issue #5347：正文渲染与列表接口同源）。
+
+    - OBS 启用：按统一对象键 ``{prefix}/issue_attachments/{owner}/{repo}/{issue_number}/{filename}``
+      签发临时 URL；
+    - 本地降级：``{browser_base}/static/issue_attachments/{owner}/{repo}/{issue_number}/{filename}``。
+
+    正文 markdown、``_attach_save`` 返回值和附件列表都只能经本函数取 URL，
+    禁止各自拼接路径（否则 pending/ 与归档目录口径会再次漂移）。
+    """
+    if storage is _ATTACH_STORAGE_UNSET:
+        from src.domains.runtime.storage import get_storage
+        storage = get_storage()
+    if storage:
+        key = _attach_obs_key(owner, repo, issue_number, filename)
+        return storage.temporary_url(key, expires=expires)
+    from src.domains.mgmt.public import get_browser_callback_url as _bcb
+    _base_url = (_bcb() or "").rstrip("/")
+    return f"{_base_url}/static/issue_attachments/{owner}/{repo}/{issue_number}/{filename}"
+
+
 def _attach_save(owner: str, repo: str, issue_number, filename: str, content: bytes) -> str:
     """保存附件。OBS 启用时上传到 OBS，否则写本地磁盘。返回可访问 URL。"""
     from src.domains.runtime.storage import get_storage
@@ -5810,7 +5853,7 @@ def _attach_save(owner: str, repo: str, issue_number, filename: str, content: by
     if storage:
         key = _attach_obs_key(owner, repo, issue_number, filename)
         storage.save_bytes(key, content)
-        url = storage.temporary_url(key, expires=7 * 24 * 3600)  # 7 天签名有效期
+        url = _attach_url(owner, repo, issue_number, filename, storage=storage)
         log.info(f"Attachment saved to OBS: {key} ({len(content)} bytes)")
         return url
     # 本地降级
@@ -5819,9 +5862,7 @@ def _attach_save(owner: str, repo: str, issue_number, filename: str, content: by
     fpath = os.path.join(attach_dir, filename)
     with open(fpath, "wb") as f:
         f.write(content)
-    from src.domains.mgmt.public import get_browser_callback_url as _bcb
-    _base_url = (_bcb() or "").rstrip("/")
-    return f"{_base_url}/static/issue_attachments/{owner}/{repo}/{issue_number}/{filename}"
+    return _attach_url(owner, repo, issue_number, filename, storage=None)
 
 def _attach_delete(owner: str, repo: str, issue_number, filename: str) -> bool:
     """删除单个附件。OBS 启用时删 OBS 对象，否则删本地文件。"""
@@ -5853,8 +5894,13 @@ def _attach_count(owner: str, repo: str, issue_number) -> int:
                    if os.path.isfile(os.path.join(attach_dir, f)))
     return 0
 
-def _attach_list(owner: str, repo: str, issue_number) -> list[dict]:
-    """列出附件。返回 [{filename, url, size, is_image}]。"""
+def _attach_list(owner: str, repo: str, issue_number, *,
+                 expires: int = _ATTACH_URL_EXPIRES) -> list[dict]:
+    """列出附件。返回 [{filename, url, size, is_image}]。
+
+    ``expires`` 仅作用于 OBS 签名 URL：列表/上传用 7 天，Issue 正文永久链接用
+    ``_ATTACH_SYNC_URL_EXPIRES``（与 VCS 评论同步口径一致）。
+    """
     from src.domains.runtime.storage import get_storage
     storage = get_storage()
     if storage:
@@ -5869,16 +5915,14 @@ def _attach_list(owner: str, repo: str, issue_number) -> list[dict]:
             ext = os.path.splitext(fname)[1].lower()
             result.append({
                 "filename": fname,
-                "url": storage.temporary_url(item["key"], expires=7 * 24 * 3600),
+                "url": _attach_url(owner, repo, issue_number, fname,
+                                   expires=expires, storage=storage),
                 "size": item.get("size", 0),
                 "is_image": ext in _ATTACH_IMAGE_EXTS,
             })
         return result
-    # 本地降级
+    # 本地降级（Issue #471 E1：附件 URL 是浏览器面地址——走 browser_callback_url）
     attach_dir = _attach_base_dir(owner, repo, issue_number)
-    # Issue #471 E1：附件 URL 是浏览器面地址——走 browser_callback_url
-    from src.domains.mgmt.public import get_browser_callback_url as _bcb
-    _base_url = (_bcb() or "").rstrip("/")
     result = []
     if os.path.isdir(attach_dir):
         for fname in sorted(os.listdir(attach_dir)):
@@ -5888,11 +5932,144 @@ def _attach_list(owner: str, repo: str, issue_number) -> list[dict]:
             ext = os.path.splitext(fname)[1].lower()
             result.append({
                 "filename": fname,
-                "url": f"{_base_url}/static/issue_attachments/{owner}/{repo}/{issue_number}/{fname}",
+                "url": _attach_url(owner, repo, issue_number, fname, storage=None),
                 "size": os.path.getsize(fpath),
                 "is_image": ext in _ATTACH_IMAGE_EXTS,
             })
     return result
+
+_ATTACH_HTTP_URL_RE = re.compile(r"https?://[^\s)\]<>\"']+")
+_ATTACH_PATH_PENDING_RE = re.compile(
+    r"/issue_attachments/(?P<owner>[^/\s)\]?#]+)/(?P<repo>[^/\s)\]?#]+)/pending/"
+    r"(?P<fname>[^/\s)\]?#]+)")
+_ATTACH_PATH_REL_PENDING_RE = re.compile(
+    r"/static/issue_attachments/(?P<owner>[^/\s)\]?#]+)/(?P<repo>[^/\s)\]?#]+)/pending/"
+    r"(?P<fname>[^/\s)\]?#]+)")
+
+
+def rewrite_pending_attachment_urls(body_text: str, owner: str, repo: str,
+                                    issue_number, *,
+                                    expires: int = _ATTACH_URL_EXPIRES) -> str:
+    """把正文中旧 ``pending/`` 附件链接回写为正式归档路径（Issue #5347）。
+
+    覆盖两种历史形态：
+    - OBS 签名 URL（``https://…/issue_attachments/{owner}/{repo}/pending/{file}?…``）；
+    - 平台静态相对/绝对 URL（``…/static/issue_attachments/{owner}/{repo}/pending/{file}``）。
+
+    目标 URL 一律经 `_attach_url` 生成，与附件列表同源；非目标仓库/已归档链接原样保留。
+    """
+    if not body_text:
+        return body_text or ""
+
+    def _same_repo(m) -> bool:
+        return m.group("owner") == owner and m.group("repo") == repo
+
+    def _repl_http(m):
+        url = m.group(0)
+        try:
+            from urllib.parse import urlparse
+            path = urlparse(url).path
+        except Exception:
+            return url
+        pm = _ATTACH_PATH_PENDING_RE.search(path)
+        if not pm or not _same_repo(pm):
+            return url
+        return _attach_url(owner, repo, issue_number, pm.group("fname"), expires=expires)
+
+    rewritten = _ATTACH_HTTP_URL_RE.sub(_repl_http, body_text)
+
+    def _repl_rel(m):
+        if not _same_repo(m):
+            return m.group(0)
+        return (f"/static/issue_attachments/{owner}/{repo}/{issue_number}/"
+                f"{m.group('fname')}")
+
+    return _ATTACH_PATH_REL_PENDING_RE.sub(_repl_rel, rewritten)
+
+
+_ATTACH_BODY_REPAIR_SEEN: set = set()
+
+
+def repair_issue_pending_attachment_links(repo_key: str, owner: str, repo: str,
+                                          issue_number, provider: str = "",
+                                          token: str = "") -> bool:
+    """历史 Issue 正文 ``pending/`` 链接一次性回写（Issue #5347 兼容兜底）。
+
+    仅在进程内每个 ``(repo_key, issue)`` 尝试一次：读取 VCS 正文，命中旧
+    ``pending/`` 附件链接才回写为正式归档 URL；无链接/无凭据/失败均静默降级。
+    """
+    _key = (str(repo_key or ""), str(issue_number or ""))
+    if not _key[1] or _key in _ATTACH_BODY_REPAIR_SEEN:
+        return False
+    if len(_ATTACH_BODY_REPAIR_SEEN) > 5000:
+        _ATTACH_BODY_REPAIR_SEEN.clear()
+    _ATTACH_BODY_REPAIR_SEEN.add(_key)
+    try:
+        _prov = provider
+        if not _prov:
+            from src.kernel.repo_key import parse_repo_key
+            _prov = parse_repo_key(repo_key)[0]
+        _token = token
+        if not _token:
+            from src.domains.mgmt.public import get_repo_token_with_refresh
+            _token = get_repo_token_with_refresh(repo_key) or ""
+        if not _token:
+            return False
+        from src.domains.runtime.vcs.api_client import VcsApiClient, _native_issue_number
+        _num = _native_issue_number(issue_number)
+        client = VcsApiClient(_prov, _token, owner, repo)
+        cur = client.get_issue(_num)
+        if not isinstance(cur, dict) or "error" in cur:
+            return False
+        _body = str(cur.get("body") or cur.get("description") or "")
+        if not _body or "pending/" not in _body:
+            return False
+        _new = rewrite_pending_attachment_urls(
+            _body, owner, repo, issue_number, expires=_ATTACH_SYNC_URL_EXPIRES)
+        if _new == _body:
+            return False
+        client.update_issue_body(_num, _new, title=str(cur.get("title") or ""))
+        log.info(f"attachment body links repaired: {owner}/{repo}/#{issue_number}")
+        return True
+    except Exception as e:
+        log.warning(f"attachment body link repair failed {owner}/{repo}/#{issue_number}: {e}")
+        return False
+
+
+def resolve_pending_attachment_redirect(owner: str, repo: str, filename: str):
+    """解析旧 ``pending/{filename}`` 链接对应的正式归档 URL（历史链接 302 兜底）。
+
+    文件名是 UUID，跨归档目录唯一；按 repo 级前缀枚举（OBS）或扫描本地
+    ``owner/repo/<issue_number>/`` 目录定位，命中返回正式 URL，否则 None。
+    找不到时返回 None，调用方回落到静态 404（不制造新路径）。
+    """
+    _fname = str(filename or "").strip()
+    if not _fname or "/" in _fname or _fname in (".", ".."):
+        return None
+    try:
+        from src.domains.runtime.storage import get_storage
+        storage = get_storage()
+        if storage:
+            prefix_key = _attach_obs_key(owner, repo, "", "").rstrip("/") + "/"
+            for key in storage.list_keys(prefix_key):
+                if not key.endswith("/" + _fname):
+                    continue
+                _dir = key.rsplit("/", 2)[-2]
+                if _dir == "pending":
+                    continue
+                return _attach_url(owner, repo, _dir, _fname, storage=storage)
+            return None
+        base_dir = _attach_base_dir(owner, repo, "")
+        if os.path.isdir(base_dir):
+            for _dir in sorted(os.listdir(base_dir)):
+                if _dir == "pending":
+                    continue
+                if os.path.isfile(os.path.join(base_dir, _dir, _fname)):
+                    return _attach_url(owner, repo, _dir, _fname, storage=None)
+    except Exception as e:
+        log.warning(f"resolve pending attachment redirect failed {owner}/{repo}/{_fname}: {e}")
+    return None
+
 
 def _attachments_markdown_block(attachments) -> str:
     """Issue #648：把附件清单拼为「## 附件」markdown 链接清单（GitCode 同步过渡方案）。
@@ -5944,9 +6121,9 @@ def sync_issue_attachment_comment(repo_key: str, issue_number, attachment: dict)
                     from urllib.parse import urlparse
                     _safe_name = urlparse(_url).path.rsplit("/", 1)[-1]
                     if _safe_name:
-                        _att["url"] = _storage.temporary_url(
-                            _attach_obs_key(owner, rname, issue_number, _safe_name),
-                            expires=_ATTACH_SYNC_URL_EXPIRES)
+                        _att["url"] = _attach_url(
+                            owner, rname, issue_number, _safe_name,
+                            expires=_ATTACH_SYNC_URL_EXPIRES, storage=_storage)
             except Exception as e:
                 log.warning(f"attachment sync comment long-url resign failed "
                             f"repo={repo_key} #{issue_number}: {e}")
