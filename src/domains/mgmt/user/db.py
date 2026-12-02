@@ -4984,7 +4984,9 @@ def _rows_to_runtimes(rows) -> list[dict]:
          # Issue #4526：模型对齐状态（worker 注册上报；旧库/旧 worker 缺列恒空串）
          "model_alignment": _col(r, "model_alignment"),
          "model_alignment_reason": _col(r, "model_alignment_reason"),
-         "model_checked_at": _col(r, "model_checked_at")}
+         "model_checked_at": _col(r, "model_checked_at"),
+         # Issue #5326：引擎级广播开关；旧库/短行缺列按 1（默认参与）兜底
+         "broadcast_enabled": int(_col(r, "broadcast_enabled", 1))}
         for r in rows
     ]
 

@@ -21672,6 +21672,78 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/runtime/runtimes/{runtime_id}/broadcast": {
+      "put": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Set broadcast participation",
+        "description": "Sets whether an engine participates in the broadcast pool (Issue #5326). Enabled engines claim broadcast/tag pool tasks (agent_tasks.runtime_id=0); disabled engines stop claiming pool tasks but still receive task-level bound/directed work (runtime_id=<id>). Write permission is the same layered check as role-tag editing (require_runtime_owner_or_admin): locally-attached engines accept any authenticated user; credential-backed engines accept only a platform admin, the credential owner, or an owner/admin of the credential's org; session_token is always 403. Missing runtime -> 404, invalid runtime_id -> 400.",
+        "operationId": "runtime_broadcast_set",
+        "parameters": [
+          {
+            "name": "runtime_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BroadcastBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/runtime/runtimes/{runtime_id}/max-concurrent": {
       "put": {
         "tags": [
@@ -32163,6 +32235,17 @@
         ],
         "title": "BotTokenBody"
       },
+      "BroadcastBody": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "BroadcastBody"
+      },
       "CancelBody": {
         "properties": {
           "task_id": {
@@ -38058,7 +38141,9 @@
   },
   "x-changelog": {
     "version": "2.3.1a1",
-    "added": [],
+    "added": [
+      "/api/runtime/runtimes/{runtime_id}/broadcast"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -38116,7 +38201,7 @@
     ],
     "breaking_version": "2.3.1a1"
   },
-  "x-endpoint-count": 414,
+  "x-endpoint-count": 415,
   "x-groups": [
     "a2a",
     "agents",

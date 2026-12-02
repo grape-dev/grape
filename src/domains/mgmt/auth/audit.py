@@ -132,6 +132,7 @@ EVENT_TYPES = frozenset({
     "skill_meta_patched",            # 技能元信息免传包更新（Issue #3202：detail 含 skill_id/更新字段名列表，不记值）
     "skill_version_created",         # 技能版本行写入（Issue #3168：detail 含 skill_id/version，上传/更新/重传共用）
     "engine_tag_change",            # 引擎角色标签写入（Issue #3396 F2：add/update/delete/set，detail 含 runtime_id/tag(s)/enabled/priority，不含凭据）
+    "engine_broadcast_change",      # 引擎级广播开关写入（Issue #5326：detail 含 runtime_id/action/broadcast_enabled/operator/source，不含凭据）
     # C3 收口（2026-11-24 架构闸）：以下事件此前在调用点已埋 log_audit，但未登记进白名单，
     # 一律被「Unknown audit event type」丢弃 = 写了等于没写。逐条按调用点用途登记。
     "repos_connection_bind",        # 平台 PAT 绑定（repos.py::put_connection，写 user_repos/path A）

@@ -203,6 +203,9 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     session_last_success_at VARCHAR(64) DEFAULT '', -- 最近一次建会话成功时间
     llm_provider_ok INTEGER DEFAULT 1,              -- 注册/启用期 provider 校验（0=不进池）
     llm_provider_reason VARCHAR(255) DEFAULT '',    -- provider 缺失原因
+    -- Issue #5326：引擎级「是否参与广播」开关（1=参与广播池认领，默认开）。
+    -- 关闭后本引擎不认领 claim/claim_by_tag 的池任务（runtime_id=0）；任务级绑定/定向调度不受影响。
+    broadcast_enabled INTEGER NOT NULL DEFAULT 1,
     -- Issue #4526：模型名 vs 网关 /v1/models 对齐结论（worker 注册上报；平台可查询）
     model_alignment VARCHAR(32) DEFAULT '',         -- ok/misaligned/unreachable/skipped（空=未上报）
     model_alignment_reason VARCHAR(255) DEFAULT '', -- 差异文案 / 跳过原因 / 连续失败次数

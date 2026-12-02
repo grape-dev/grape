@@ -294,6 +294,22 @@
                 <span class="rtv-k">{{ t('label.tags') }}</span
                 ><span v-html="engineTagSummary(rt.agent_tags)"></span>
               </div>
+              <!-- Issue #5326：引擎级「是否参与广播」开关（默认开；无权限只读回显） -->
+              <div class="rtv-kv">
+                <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
+                <label
+                  class="rtv-broadcast"
+                  :title="canEditTags(rt) ? t('label.broadcast_enabled_hint') : t('label.broadcast_no_permission')"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="isBroadcastEnabled(rt)"
+                    :disabled="!canEditTags(rt)"
+                    @change="toggleBroadcast(rt, $event)"
+                  />
+                  <span>{{ isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off') }}</span>
+                </label>
+              </div>
               <div class="rtv-kv">
                 <span class="rtv-k">{{ t('label.installed') }}</span>
                 {{ rt.installed ? t('label.yes') : t('label.no') }}
@@ -2320,6 +2336,38 @@ function saveEngineTags(rt) {
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
+// Issue #5326：引擎级「是否参与广播」开关。字段缺失/旧后端按默认开（1）回显，
+// 避免刷新/重连后误显示为关闭。写权限与角色标签接口一致（复用 can_edit_tags 能力位）。
+function isBroadcastEnabled(rt) {
+  if (!rt || rt.broadcast_enabled === undefined || rt.broadcast_enabled === null) return true
+  return Number(rt.broadcast_enabled) !== 0
+}
+function toggleBroadcast(rt, ev) {
+  if (!canEditTags(rt)) {
+    app().showToast(t('toast.broadcast_no_permission'))
+    return
+  }
+  const enabled = !!(ev && ev.target && ev.target.checked)
+  API()
+    .put('/runtime/runtimes/' + rt.id + '/broadcast', { enabled: enabled })
+    .then(function (d) {
+      function syncRow(r) {
+        if (!r) return
+        r.broadcast_enabled = d.broadcast_enabled
+      }
+      syncRow(runtimes.value.find((r) => r.id === rt.id))
+      devices.value.forEach(function (dev) {
+        syncRow((dev.runtimes || []).find((x) => x.id === rt.id))
+      })
+      if (engineDetail.value && engineDetail.value.id === rt.id) syncRow(engineDetail.value)
+      app().showToast(t('toast.broadcast_saved'))
+    })
+    .catch(function (e) {
+      // 失败回滚开关视觉状态，避免与服务端不一致
+      if (ev && ev.target) ev.target.checked = isBroadcastEnabled(rt)
+      app().showToast(t('toast.save_failed', { msg: e.message }))
+    })
+}
 function saveMaxConcurrent(rt) {
   const val = parseInt(edMaxConcurrent.value, 10)
   if (!val || val < 1 || val > 100) {
@@ -3710,6 +3758,19 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+/* Issue #5326：引擎卡片「是否参与广播」开关 */
+.rtv-broadcast {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.rtv-broadcast input {
+  cursor: pointer;
+}
+.rtv-broadcast input:disabled {
+  cursor: not-allowed;
 }
 /* Issue #4349：引擎详情弹窗的 engine_uid stale 标记（引擎上报 uid 失效） */
 .rtv-uid-stale {
