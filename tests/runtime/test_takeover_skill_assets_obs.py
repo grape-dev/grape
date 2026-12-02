@@ -49,3 +49,15 @@ def test_skill_assets_obs_unavailable_is_explicit(monkeypatch):
     assert assets["has_references"] is False
     assert "skill_obs_unavailable" in warnings
     assert "skill_no_references" not in warnings
+
+
+def test_skill_assets_unwraps_worker_skill_map(monkeypatch):
+    warnings = []
+    task = {"skill": "vod-cli", "skill_files": json.dumps({
+        "vod-cli": {"SKILL.md": "# vod", "references/vod-runbook.md": "# run"}
+    })}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert assets["mode"] == "inline"
+    assert assets["files"]["SKILL.md"] == "# vod"
+    assert assets["has_references"] is True
+    assert "skill_no_references" not in warnings

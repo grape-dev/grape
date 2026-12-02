@@ -844,6 +844,14 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
         raw = task.get("skill_files") or "{}"
         files = json.loads(raw) if isinstance(raw, str) else (raw or {})
         if isinstance(files, dict) and files:
+            # Issue #5348：兼容两种入队格式：
+            #   {path: content}                 ← takeover 期望的扁平格式
+            #   {skill: {path: content}}        ← worker/skill 下发实际格式
+            if (len(files) == 1 and isinstance(next(iter(files.values())), dict)
+                    and "__obs_key__" not in next(iter(files.values()))):
+                _wrapped = next(iter(files.values()))
+                if _wrapped and all(isinstance(_v, str) for _v in _wrapped.values()):
+                    files = _wrapped
             # Issue #5348：入队降级格式是 {skill: {"__obs_key__": "..."}}。
             # 这不是内联文件，必须换签名 URL（或下载），否则会误报 skill_no_references
             # 且客户端永远拿不到 references/。
