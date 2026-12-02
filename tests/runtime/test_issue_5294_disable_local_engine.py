@@ -356,3 +356,103 @@ class TestMgmtCompatBypass:
             cnt = db.cursor().execute(
                 "SELECT COUNT(*) FROM agent_runtimes WHERE id=?", (loc,)).fetchone()[0]
         assert cnt == 1
+
+
+class TestRuntimeIdByNameBypass:
+    """F1（Required）：按名解析（get_runtime_id_by_name）开关开启时不得命中本机直连行。"""
+
+    def test_local_row_not_resolved_when_disabled(self, monkeypatch):
+        from src.domains.mgmt.user import db as user_db
+
+        loc = _mk_engine("opencode", credential_id=0)
+        assert user_db.get_runtime_id_by_name("opencode", "global", "") == loc
+        monkeypatch.setenv(ENV, "1")
+        assert user_db.get_runtime_id_by_name("opencode", "global", "") is None
+
+    def test_same_name_worker_row_still_resolves(self, monkeypatch):
+        """排除本机行 ≠ 禁用按名解析：同名 worker 行仍可命中，不是整条返回 None。"""
+        from src.domains.mgmt.user import db as user_db
+
+        _mk_engine("opencode", credential_id=0, last_seen="2026-01-01T00:00:00+00:00")
+        cid = _mk_cred("worker-opencode", scope="global", owner_id="")
+        worker = _mk_engine("opencode", credential_id=cid, status="offline",
+                            last_seen="2025-01-01T00:00:00+00:00")
+        # 关闭态：online 优先 → 命中本机行（现状不变）
+        assert user_db.get_runtime_id_by_name("opencode", "global", "") != worker
+        monkeypatch.setenv(ENV, "1")
+        assert user_db.get_runtime_id_by_name("opencode", "global", "") == worker
+
+
+class TestDispatchFallbackBypass:
+    """F2（Medium）：pick_engine 的 legacy fallback 不回退到被隐藏的本机直连行。"""
+
+    def test_fallback_local_engine_unavailable(self, monkeypatch):
+        loc = _mk_engine("opencode", credential_id=0)
+        assert es.pick_engine("grape-dev/grape", "coding", fallback_runtime_id=loc) == loc
+        monkeypatch.setenv(ENV, "1")
+        assert es.pick_engine("grape-dev/grape", "coding", fallback_runtime_id=loc) is None
+
+    def test_fallback_worker_engine_kept(self, monkeypatch):
+        """排除本机行不等于整条回退禁用：worker 引擎仍可被回退选中。"""
+        cid = _mk_cred("worker-cred", scope="global", owner_id="")
+        worker = _mk_engine("opencode", credential_id=cid, status="offline")
+        monkeypatch.setenv(ENV, "1")
+        assert es.pick_engine("grape-dev/grape", "coding",
+                             fallback_runtime_id=worker) == worker
+
+
+class TestPipelineAutoPickGuard:
+    """F2（Medium）：engine_id=0 自动选机 SQL 与失败原因随开关同源。"""
+
+    def test_sql_fragment_and_reason_default_off(self):
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        assert ep._auto_pick_excl_local_sql_5294() == ""
+        assert ep._engine_unavailable_reason_5294() == (
+            "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+
+    def test_sql_fragment_and_reason_when_on(self, monkeypatch):
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        monkeypatch.setenv(ENV, "1")
+        assert ep._auto_pick_excl_local_sql_5294() == " AND credential_id<>0"
+        reason = ep._engine_unavailable_reason_5294()
+        assert reason.startswith("无可用引擎（engine_unavailable）")
+        assert "disable_recognize_local_engine" in reason
+
+    def test_auto_pick_queries_consume_fragment(self):
+        """源级守卫：绑定内选机 + org 隔离两条查询都插入了排除片段（共 3 处）。"""
+        import inspect
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        src = inspect.getsource(ep.run_pipeline)
+        assert src.count("{_excl_local_5294}") == 3
+
+
+class TestScenePrecheckSameCriterion:
+    """F3（Medium）：场景预检与派发池同尺——开关开启时本机引擎不计入可用候选。"""
+
+    @staticmethod
+    def _rows():
+        return [
+            {"runtime_id": 1, "status": "online", "healthy": True, "installed": True,
+             "credential_id": 0, "last_seen_at": _now(), "scope": "global",
+             "owner_id": "", "owner_name": ""},
+            {"runtime_id": 2, "status": "online", "healthy": True, "installed": True,
+             "credential_id": 5, "last_seen_at": _now(), "scope": "global",
+             "owner_id": "", "owner_name": ""},
+        ]
+
+    def test_available_engines_drop_local(self, monkeypatch):
+        from src.domains.runtime import scene_precheck as sp
+
+        assert [r["runtime_id"] for r in sp._available_engines(self._rows())] == [1, 2]
+        monkeypatch.setenv(ENV, "1")
+        assert [r["runtime_id"] for r in sp._available_engines(self._rows())] == [2]
+
+    def test_only_local_yields_no_candidates(self, monkeypatch):
+        """场景仅绑本机引擎：预检结论也必须为空（与派发池一致，不再通过）。"""
+        from src.domains.runtime import scene_precheck as sp
+
+        monkeypatch.setenv(ENV, "1")
+        assert sp._available_engines([self._rows()[0]]) == []
