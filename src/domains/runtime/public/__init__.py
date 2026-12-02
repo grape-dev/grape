@@ -4523,19 +4523,23 @@ def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
     """
     if not task_id:
         return []
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = db.cursor()
-        try:
-            c.execute(
-                "SELECT type, tool, input_json, content, created_at, seq FROM task_messages "
-                "WHERE task_id=? ORDER BY seq DESC LIMIT ?", (task_id, int(limit)))
+    # task_messages 归 runtime 域（configs/table_ownership.json）。mgmt 进程的默认库
+    # 只有本域表、三库拓扑下也没有跨域视图，直接用进程库查询每轮必失败
+    # （"Table 'grape_prod_mgmt.task_messages' doesn't exist" 刷 warning）。
+    # 统一走仓内唯一路由原语 `_any_cursor()`（Issue #4375 收口）：domain → 域连接，
+    # local（单库/本域进程）→ 进程主库，三库缺 DSN → 显式 DomainUnavailable，
+    # 绝不静默回落进程库——调用方看到的是明确的失败留痕，而不是「表为空」。
+    _sql = ("SELECT type, tool, input_json, content, created_at, seq FROM task_messages "
+            "WHERE task_id=? ORDER BY seq DESC LIMIT ?")
+    try:
+        with _any_cursor() as c:
+            c.execute(_sql, (task_id, int(limit)))
             rows = c.fetchall() or []
-        except Exception as exc:
-            # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）
-            # 对 [] 只是降级，外层 try 捕获不到静默 return，不能丢可观测性。
-            log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
-            return []
+    except Exception as exc:
+        # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）对 [] 只是
+        # 降级，外层 try 捕获不到这里的 return，静默返回等于丢可观测性。
+        log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
+        return []
     out = [{"type": r[0], "tool": r[1], "input_json": r[2], "content": r[3],
             "created_at": r[4], "seq": r[5]} for r in rows]
     out.reverse()

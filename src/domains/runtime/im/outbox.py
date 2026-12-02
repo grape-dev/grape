@@ -121,8 +121,17 @@ class _SharedConn:
     def __init__(self, conn):
         self._c = conn
 
-    def execute(self, *args, **kwargs):
-        return self._c.execute(*args, **kwargs)
+    def execute(self, *args, **kwargs) -> Any:
+        # 三库拓扑下 domain_db 返回的是 DBAPI 连接（如 _CompatConn / pymysql.Connection，
+        # 只有 cursor().execute，没有 .execute），直接委托会让 outbox 消费循环每轮抛
+        # AttributeError（'Connection' object has no attribute 'execute'），
+        # 每秒一条 warning 且投递全停。此处按 cursor 兜底，sqlite/兼容连接保持原路。
+        ex = getattr(self._c, "execute", None)
+        if callable(ex):
+            return ex(*args, **kwargs)
+        cur = self._c.cursor()
+        cur.execute(*args, **kwargs)
+        return cur
 
     def commit(self):
         return self._c.commit()
