@@ -1,0 +1,291 @@
+"""Issue #5294 — 不识别本机引擎开关（disable_recognize_local_engine / GRAPE_DISABLE_LOCAL_ENGINE）。
+
+覆盖三处收敛到同一判定的语义：
+- 取值解析安全：``1/true/on/yes`` 生效，``0/false/off/空/缺键`` 一律按现状处理；
+- 写路径短路：本机探测落库入口不新建、不刷新 ``credential_id=0`` 行；
+- 读路径过滤：引擎列表 / 设备视图 / 驾驶舱 / 场景候选 / 派发池零本机引擎；
+- 回退：移除开关后原识别恢复，无重复行、无状态残留。
+"""
+import datetime
+
+import pytest
+
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine import engine_select as es
+from src.domains.runtime import public as rt_public
+
+ENV = "GRAPE_DISABLE_LOCAL_ENGINE"
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
+    monkeypatch.delenv(ENV, raising=False)
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_runtimes")
+        c.execute("DELETE FROM runtime_credentials")
+        db.commit()
+    es._resolve_local_cache.clear()
+    yield
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_runtimes")
+        c.execute("DELETE FROM runtime_credentials")
+        db.commit()
+    es._resolve_local_cache.clear()
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _mk_cred(name, scope="global", owner_id=""):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_id, owner_name, status) "
+            "VALUES (?,?,?,?,?,?, 'active')",
+            ("h" + name, name, "dev-" + name, scope, owner_id, "tester"))
+        cid = c.lastrowid
+        db.commit()
+        return cid
+
+
+def _mk_engine(name, *, credential_id, status="online", healthy=1, installed=1,
+               scope="global", owner_id="", last_seen=None, host_name=""):
+    ls = last_seen if last_seen is not None else _now()
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute(
+                "INSERT INTO agent_runtimes (name, display_name, credential_id, status, healthy, "
+                "installed, last_seen_at, scope, owner_id, host_name) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (name, name, credential_id, status, healthy, installed, ls, scope, owner_id, host_name))
+        except Exception:
+            c.execute(
+                "INSERT INTO agent_runtimes (name, display_name, credential_id, status, healthy, "
+                "installed, last_seen_at, scope, owner_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                (name, name, credential_id, status, healthy, installed, ls, scope, owner_id))
+        rid = c.lastrowid
+        c.execute("INSERT OR IGNORE INTO engine_capabilities (runtime_id, tag, enabled) VALUES (?, 'all', 1)",
+                  (rid,))
+        db.commit()
+        return rid
+
+
+class TestFlagParsing:
+    def test_default_off_keeps_recognition(self):
+        assert es.disable_recognize_local_engine({}) is False
+        assert es.local_engine_recognition_enabled({}) is True
+
+    @pytest.mark.parametrize("raw", ["1", "true", "TRUE", "on", "yes", " y ", "True"])
+    def test_truthy_values_disable(self, monkeypatch, raw):
+        monkeypatch.setenv(ENV, raw)
+        assert es.disable_recognize_local_engine({}) is True
+        assert es.local_engine_recognition_enabled({}) is False
+
+    @pytest.mark.parametrize("raw", ["", "0", "false", "off", "no", "  ", "disabled?"])
+    def test_falsy_values_keep_recognition(self, monkeypatch, raw):
+        monkeypatch.setenv(ENV, raw)
+        assert es.disable_recognize_local_engine({}) is False
+        assert es.local_engine_recognition_enabled({}) is True
+
+    def test_config_key_true(self):
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": True}) is True
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": "true"}) is True
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 1}) is True
+
+    def test_config_key_false_or_missing(self):
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is False
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 0}) is False
+        assert es.disable_recognize_local_engine({"enabled": True}) is False
+
+    def test_env_overrides_config(self, monkeypatch):
+        """环境变量为真即关闭，即使配置文件写 false（部署级优先）。"""
+        monkeypatch.setenv(ENV, "1")
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is True
+        monkeypatch.setenv(ENV, "0")
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is False
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": True}) is True
+
+    def test_config_file_source(self, monkeypatch, tmp_path):
+        """真实读 configs/engine-selection.json：缺键=现状，显式 true=不识别。"""
+        cfg_file = tmp_path / "engine-selection.json"
+        cfg_file.write_text('{"enabled": true}', encoding="utf-8")
+        monkeypatch.setattr(es, "_ENGINE_SELECTION_PATH", str(cfg_file))
+        assert es.disable_recognize_local_engine() is False
+        cfg_file.write_text('{"enabled": true, "disable_recognize_local_engine": true}', encoding="utf-8")
+        assert es.disable_recognize_local_engine() is True
+
+
+class TestReadPaths:
+    def test_query_local_scope_empty_when_disabled(self, monkeypatch):
+        loc = _mk_engine("opencode", credential_id=0)
+        _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
+        assert [m["runtime_id"] for m in es.query_engines("owner/repo", "local")] == [loc]
+        monkeypatch.setenv(ENV, "1")
+        assert es.query_engines("owner/repo", "local") == []
+        # 其它档位（远端）不受影响
+        assert len(es.query_engines("owner/repo", "global")) == 1
+
+    def test_apply_filters_drops_local(self, monkeypatch):
+        members = [{"runtime_id": 1, "name": "opencode", "credential_id": 0,
+                    "installed": True, "healthy": True, "status": "online",
+                    "last_seen_at": _now(), "scope": "local"},
+                   {"runtime_id": 2, "name": "opencode-g", "credential_id": 7,
+                    "installed": True, "healthy": True, "status": "online",
+                    "last_seen_at": _now(), "scope": "global"}]
+        cfg = es.load_engine_selection()
+        assert [m["runtime_id"] for m in es._apply_filters(members, cfg)] == [1, 2]
+        cfg = dict(cfg, disable_recognize_local_engine=True)
+        assert [m["runtime_id"] for m in es._apply_filters(members, cfg)] == [2]
+
+    def test_snapshot_drops_local(self, monkeypatch):
+        loc = _mk_engine("opencode", credential_id=0)
+        rem = _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
+        rids = [m["runtime_id"] for m in es._all_engines_snapshot()]
+        assert loc in rids and rem in rids
+        monkeypatch.setenv(ENV, "true")
+        rids = [m["runtime_id"] for m in es._all_engines_snapshot()]
+        assert loc not in rids and rem in rids
+
+    def test_scene_binding_ids_drop_local(self, monkeypatch):
+        """场景 engine_runtime_ids 只绑本机引擎 → 候选集为空（下游走显式失败）。"""
+        loc = _mk_engine("opencode", credential_id=0)
+        assert [m["runtime_id"] for m in es._engines_by_ids([loc], "owner/repo",
+                                                            es.load_engine_selection())] == [loc]
+        monkeypatch.setenv(ENV, "1")
+        assert es._engines_by_ids([loc], "owner/repo", es.load_engine_selection()) == []
+
+    def test_selector_candidates_drop_local(self, monkeypatch):
+        loc = _mk_engine("opencode", credential_id=0)
+        _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
+        selector = {"tags": ["all"]}
+        matched, _ = es.selector_candidate_engines(selector, "")
+        assert loc in [m["runtime_id"] for m in matched]
+        monkeypatch.setenv(ENV, "1")
+        matched, _ = es.selector_candidate_engines(selector, "")
+        assert loc not in [m["runtime_id"] for m in matched]
+
+    def test_search_engines_uids_drop_local(self, monkeypatch):
+        loc = _mk_engine("opencode", credential_id=0)
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?", ("uid-local", loc))
+            db.commit()
+        assert [m["runtime_id"] for m in es._engines_by_uids(["uid-local"], "owner/repo")] == [loc]
+        monkeypatch.setenv(ENV, "1")
+        assert es._engines_by_uids(["uid-local"], "owner/repo") == []
+
+
+class TestDispatch:
+    def test_pick_local_engine_unavailable(self, monkeypatch):
+        loc = _mk_engine("opencode", credential_id=0, host_name="host-a")
+        assert es._pick_local_engine(0) == loc
+        monkeypatch.setenv(ENV, "1")
+        assert es._pick_local_engine(0) is None
+
+    def test_default_engine_skips_local(self, monkeypatch):
+        """local 档在开关开启时零候选：落空后由 user/repo/global 档承接。"""
+        loc = _mk_engine("opencode", credential_id=0)
+        glob_eng = _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
+        assert es.resolve_default_engine("owner/repo") == glob_eng  # global 档先于 local
+        monkeypatch.setenv(ENV, "1")
+        assert es.resolve_default_engine("owner/repo") == glob_eng
+        # 只剩本机引擎时：关闭→选中本机；开启→无候选（显式 None，不静默换引擎）
+        with db_lock:
+            db.cursor().execute("DELETE FROM agent_runtimes WHERE id=?", (glob_eng,))
+            db.commit()
+        assert es.resolve_default_engine("owner/repo") is None
+
+    def test_default_engine_none_when_only_local(self, monkeypatch):
+        loc = _mk_engine("opencode", credential_id=0)
+        assert es.resolve_default_engine("owner/repo") == loc
+        monkeypatch.setenv(ENV, "1")
+        assert es.resolve_default_engine("owner/repo") is None
+
+    def test_resolve_local_engine_falls_back_to_global(self, monkeypatch):
+        """开启后 local 档不可用 → 回退全局 worker（不静默选中本机引擎）。"""
+        loc = _mk_engine("opencode", credential_id=0)
+        glob_eng = _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
+        assert es.resolve_local_engine() == loc
+        monkeypatch.setenv(ENV, "1")
+        assert es.resolve_local_engine() == glob_eng
+
+    def test_resolve_local_engine_none_when_only_local(self, monkeypatch):
+        _mk_engine("opencode", credential_id=0)
+        monkeypatch.setenv(ENV, "1")
+        assert es.resolve_local_engine() is None
+
+    def test_resolve_cache_not_reused_across_flip(self, monkeypatch):
+        _mk_engine("opencode", credential_id=0)
+        glob_eng = _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
+        assert es.resolve_local_engine() != glob_eng
+        monkeypatch.setenv(ENV, "1")
+        assert es.resolve_local_engine() == glob_eng
+
+    def test_chat_engine_skips_local(self, monkeypatch):
+        loc = _mk_engine("opencode", credential_id=0, host_name="host-a")
+        glob_eng = _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
+        assert es.resolve_chat_engine(0, agent_type="chat") in (loc, glob_eng)
+        monkeypatch.setenv(ENV, "1")
+        assert es.resolve_chat_engine(0, agent_type="chat") == glob_eng
+
+
+class TestWritePathAndRollback:
+    def _probe_payload(self):
+        return [{"name": "opencode", "display_name": "opencode", "installed": True,
+                 "healthy": True, "cli_path": "/usr/bin/opencode", "version": "1.0.0",
+                 "pip_package": "opencode", "local_skills": []}]
+
+    def test_upsert_short_circuit_when_disabled(self, monkeypatch):
+        monkeypatch.setenv(ENV, "1")
+        out = rt_public.upsert_local_runtimes(self._probe_payload(), "global", "", "host-a", _now())
+        assert out.get("skipped") is True
+        assert out["inserted"] == 0 and out["upserted"] == 0
+        with db_lock:
+            row = db.cursor().execute("SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=0").fetchone()
+        assert row[0] == 0
+
+    def test_upsert_writes_when_enabled(self):
+        out = rt_public.upsert_local_runtimes(self._probe_payload(), "global", "", "host-a", _now())
+        assert out["inserted"] == 1
+        with db_lock:
+            row = db.cursor().execute("SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=0").fetchone()
+        assert row[0] == 1
+
+    def test_rollback_restores_without_duplicate_rows(self, monkeypatch):
+        """开 → 关 一轮：历史行不删不改，识别与绑定恢复且无重复行。"""
+        monkeypatch.setenv(ENV, "1")
+        rt_public.upsert_local_runtimes(self._probe_payload(), "global", "", "host-a", _now())
+        monkeypatch.delenv(ENV, raising=False)
+        out = rt_public.upsert_local_runtimes(self._probe_payload(), "global", "", "host-a", _now())
+        assert out["inserted"] == 1          # 首次真正建行（开关期间未建）
+        assert out["upserted"] == 0
+        with db_lock:
+            c = db.cursor()
+            cnt = c.execute("SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=0").fetchone()[0]
+        assert cnt == 1                       # 无重复行
+        # 再跑一轮开关：既有行仍在库、编号不变（不删不刷新）
+        rid = es._all_engines_snapshot()[0]["runtime_id"]
+        monkeypatch.setenv(ENV, "1")
+        rt_public.upsert_local_runtimes(self._probe_payload(), "global", "", "host-a", _now())
+        with db_lock:
+            c = db.cursor()
+            rows = c.execute("SELECT id FROM agent_runtimes WHERE credential_id=0").fetchall()
+        assert [r[0] for r in rows] == [rid]
+
+    def test_dashboard_local_runtimes_empty_when_disabled(self, monkeypatch):
+        _mk_engine("opencode", credential_id=0, host_name="host-a")
+        assert len(rt_public.dashboard_local_runtimes()) == 1
+        monkeypatch.setenv(ENV, "1")
+        assert rt_public.dashboard_local_runtimes() == []
+
+    def test_ensure_default_runtime_disabled(self, monkeypatch):
+        monkeypatch.setenv(ENV, "1")
+        out = rt_public.ensure_default_runtime("opencode", "opencode", 1, "", "", 0, "opencode", "global")
+        assert out["id"] == 0 and out["created"] is False and out.get("disabled") is True
+        with db_lock:
+            row = db.cursor().execute("SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=0").fetchone()
+        assert row[0] == 0
