@@ -2197,6 +2197,9 @@ _READ_QUERIES: dict[str, str] = {
     "agent_runtimes_e6e235": "SELECT MIN(updated_at) FROM agent_runtimes",
     "agent_runtimes_808985": "SELECT ar.id FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id WHERE lower(ar.name)=%s AND ar.scope=%s AND ar.owner_id='' AND (ar.credential_id=0 OR rc.status IS NULL OR rc.status='active') ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1",
     "agent_runtimes_145cfe": "SELECT ar.id FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id WHERE lower(ar.name)=%s AND ar.scope=%s AND ar.owner_id=%s AND (ar.credential_id=0 OR rc.status IS NULL OR rc.status='active') ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1",
+    # Issue #5294：开关开启（不识别本机引擎）时 `get_runtime_id_by_name` 的 lib 变体，
+    # 仅把本机直连行（credential_id=0）摘出可命中集合，同名的 worker 行仍可命中。
+    "agent_runtimes_145cfe_excl_local": "SELECT ar.id FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id WHERE lower(ar.name)=%s AND ar.scope=%s AND ar.owner_id=%s AND ar.credential_id<>0 AND (rc.status IS NULL OR rc.status='active') ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1",
     "agent_runtimes_b84e88": "SELECT id FROM agent_runtimes WHERE lower(name)=%s AND credential_id=0 AND installed=1 ORDER BY id LIMIT 1",
     "agent_runtimes_874081": "SELECT id FROM agent_runtimes WHERE name=%s AND scope=%s AND owner_id=%s AND credential_id=0 AND (host_name=%s OR host_name='' OR host_name IS NULL) ORDER BY CASE WHEN host_name=%s THEN 0 ELSE 1 END, id LIMIT 1",
     "runtime_credentials_619821": "SELECT rc.id, rc.device_name, rc.cpu_percent, rc.memory_percent, rc.disk_percent, rc.bandwidth_percent, COALESCE(hs.health_score, 0), rc.status, rc.last_seen_at FROM runtime_credentials rc LEFT JOIN runtime_health_scores hs ON hs.runtime_id = rc.id WHERE rc.status != 'revoked'",
@@ -3637,6 +3640,23 @@ _ANY_QUERIES: dict[str, str] = {
         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
         "WHERE lower(ar.name)=? AND ar.scope=? AND ar.owner_id='' "
         "AND (ar.credential_id=0 OR rc.status IS NULL OR rc.status='active') "
+        "ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1"),
+    # Issue #5294：开关开启（不识别本机引擎）时的同形变体——谓词与上面两条逐字一致，
+    # 仅把本机直连行（credential_id=0）从可命中集合里摘掉，命名查询仍可回落到同名的
+    # worker 行（而不是整条返回 None），保持「排除本机行」而非「禁用按名解析」。
+    "runtime_id_by_name_scope_owner_excl_local": (
+        "SELECT ar.id FROM agent_runtimes ar "
+        "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
+        "WHERE lower(ar.name)=? AND ar.scope=? AND ar.owner_id=? "
+        "AND ar.credential_id<>0 "
+        "AND (rc.status IS NULL OR rc.status='active') "
+        "ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1"),
+    "runtime_id_by_name_scope_shared_excl_local": (
+        "SELECT ar.id FROM agent_runtimes ar "
+        "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
+        "WHERE lower(ar.name)=? AND ar.scope=? AND ar.owner_id='' "
+        "AND ar.credential_id<>0 "
+        "AND (rc.status IS NULL OR rc.status='active') "
         "ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1"),
     "runtime_age": "SELECT MIN(updated_at) FROM agent_runtimes",
     # skill 写
