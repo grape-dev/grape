@@ -357,6 +357,7 @@
     "beta_form_email_code": "Email verification code",
     "beta_form_email_code_placeholder": "Enter the code",
     "beta_form_send_code": "Send code",
+    "beta_form_sending": "Sending…",
     "beta_form_resend_code": "Resend in {n}s",
     "beta_form_code_sent": "Verification code sent, please check your inbox",
     "beta_form_send_code_failed": "Failed to send the code: ",

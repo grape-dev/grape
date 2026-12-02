@@ -3942,6 +3942,7 @@ function openBetaApply() {
               <input id="betaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="${I18N.t('app.login.beta_form_email_code_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
               <button id="betaSendCodeBtn" type="button" onclick="app.sendBetaApplyCode()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--c,#fff);color:#3168e0;font-size:12px;font-weight:600;cursor:pointer">${I18N.t('app.login.beta_form_send_code')}</button>
             </div>
+            <div id="betaCodeMsg" style="display:none;font-size:11px;color:var(--r,#dc2828);margin-top:4px"></div>
             <div style="font-size:11px;color:var(--t3,#86868b);margin-top:4px">${I18N.t('app.login.beta_form_email_code_hint')}</div>
           </div>
           <div id="betaCodeSkipped" style="display:none;font-size:11px;color:var(--t3,#86868b)">${I18N.t('app.login.beta_form_email_code_skipped')}</div>
@@ -4131,27 +4132,54 @@ function openBetaApply() {
   }
 
   // 申请邮箱发码：未配置系统邮件时收起验证码要求并提示可直接提交
+  function _baShowCodeMsg(msg) {
+    var el = document.getElementById('betaCodeMsg');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.style.display = msg ? '' : 'none';
+  }
+
+  // #4481 补修：此前只弹底部 toast，点下去到响应回来（SMTP ~1s）之间界面毫无变化，
+  // 用户无法判断是否发出去。现在点下即进「发送中…」，校验错误与发送失败都贴在按钮下方。
   function sendBetaApplyCode() {
     var emailEl = document.getElementById('betaEmail');
     var btn = document.getElementById('betaSendCodeBtn');
     var email = emailEl ? emailEl.value.trim() : '';
-    if (!email) { showToast(I18N.t('app.login.beta_email_required')); return; }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(I18N.t('app.login.beta_email_invalid')); return; }
-    if (btn) btn.disabled = true;
+    var idleLabel = btn ? I18N.t('app.login.beta_form_send_code') : '';
+    _baShowCodeMsg('');
+    if (!email) {
+      _baShowCodeMsg(I18N.t('app.login.beta_email_required'));
+      showToast(I18N.t('app.login.beta_email_required'));
+      if (emailEl) emailEl.focus();
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      _baShowCodeMsg(I18N.t('app.login.beta_email_invalid'));
+      showToast(I18N.t('app.login.beta_email_invalid'));
+      if (emailEl) emailEl.focus();
+      return;
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = I18N.t('app.login.beta_form_sending', null, '发送中…');
+    }
     API.post('/settings/beta-apply/send-code', { email: email }).then(function(d) {
       if (d && d.email_configured === false) {
         _baEmailConfigured = false;
         _baShowCodeWrap(false);
+        if (btn) { btn.disabled = false; btn.textContent = idleLabel; }
         showToast(d.message || I18N.t('app.login.beta_form_email_code_skipped'));
         return;
       }
       _baEmailConfigured = true;
       _baShowCodeWrap(true);
-      showToast((d && d.message) || I18N.t('app.login.beta_form_code_sent'));
       if (btn) _baStartCodeCooldown(btn);
+      showToast((d && d.message) || I18N.t('app.login.beta_form_code_sent'));
     }).catch(function(e) {
-      if (btn) btn.disabled = false;
-      showToast(I18N.t('app.login.beta_form_send_code_failed') + (errMsg(e) || e));
+      var msg = I18N.t('app.login.beta_form_send_code_failed') + (errMsg(e) || e);
+      if (btn) { btn.disabled = false; btn.textContent = idleLabel; }
+      _baShowCodeMsg(msg);
+      showToast(msg);
     });
   }
 
@@ -5475,7 +5503,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, toggleRepoPicker, closeRepoPicker, pickSidebarRepo, toggleRepoProvider, clearRepoProviders, clearSidebarRepoSearch, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
+  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, sendBetaApplyCode, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, toggleRepoPicker, closeRepoPicker, pickSidebarRepo, toggleRepoProvider, clearRepoProviders, clearSidebarRepoSearch, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

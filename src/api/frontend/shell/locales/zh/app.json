@@ -357,6 +357,7 @@
     "beta_form_email_code": "邮箱验证码",
     "beta_form_email_code_placeholder": "请输入验证码",
     "beta_form_send_code": "发送验证码",
+    "beta_form_sending": "发送中…",
     "beta_form_resend_code": "{n}s 后重发",
     "beta_form_code_sent": "验证码已发送，请查收邮箱",
     "beta_form_send_code_failed": "验证码发送失败：",
