@@ -92,7 +92,7 @@ function extractFn(src, name) {
   throw new Error('unbalanced braces: ' + name);
 }
 const triggerSrc = extractFn(appSrc, '_syncRepoPickerTrigger');
-function runTrigger(selOptions, selectedIndex, cur) {
+function runTrigger(selOptions, selectedIndex, cur, placeholder) {
   const label = {
     textContent: '',
     classList: {
@@ -106,7 +106,7 @@ function runTrigger(selOptions, selectedIndex, cur) {
   const $ = (id) => (id === 'repoSelect' ? sel : (id === 'repoPickerLabel' ? label : null));
   const currentRepo = () => cur;
   const stripRepoPrefix = (v) => String(v || '').replace(/^[a-z0-9_-]+:/i, '');
-  const I18N = { t: () => '选择仓库...' };
+  const I18N = { t: () => placeholder || '选择仓库...' };
   const fn = new Function('$', 'currentRepo', 'stripRepoPrefix', 'I18N',
     triggerSrc + '\nreturn _syncRepoPickerTrigger;')(
     $, currentRepo, stripRepoPrefix, I18N);
@@ -169,5 +169,18 @@ ok(/aria-pressed="' \+ \(on \? 'true' : 'false'\)/.test(appSrc),
 // T11 强调底反白字走主题令牌（I1）
 ok(/\.sb-repochip\.on\{[^}]*color:var\(--on-accent\)/.test(html),
    'T11 chips 选中态反白字走 --on-accent');
+
+// T12 触发器文案的国际化：标签不挂 data-i18n（避免 i18n 回写），占位文案由 I18N.t 生成，
+//     语言切换由 grape:langchange 回调重算（而非等下次开弹层）。
+ok(!/id="repoPickerLabel"[^>]*data-i18n=/.test(html), 'T12 标签不挂 data-i18n');
+ok(appSrc.includes("addEventListener('grape:langchange'"), 'T12 监听 grape:langchange');
+const zhSelect = zh.repo && zh.repo.select;
+const enSelect = en.repo && en.repo.select;
+ok(zhSelect === '选择仓库...' && enSelect === 'Select repository...', 'T12 占位词条 zh/en 双份');
+lb = runTrigger([{ value: '', textContent: '选择仓库...' }], 0, null, enSelect);
+ok(lb.textContent === enSelect && lb.classList.has('is-placeholder'),
+   'T12 英文占位由 I18N.t 生成');
+lb = runTrigger([{ value: '', textContent: '选择仓库...' }], 0, curRepo, enSelect);
+ok(lb.textContent === 'acme/alpha', 'T12 有当前仓库时语言切换不回退占位');
 
 console.log(`PASS tests/js/test_issue_5269_workspace_repo_filter.js (${count} assertions)`);

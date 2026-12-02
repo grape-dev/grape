@@ -539,6 +539,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   var _sidebarReposQuery = '';
   var _sidebarProviders = [];       // Issue #5269：来源（gitcode/github/gitee...）多选筛选
   var _repoPickerOpen = false;
+  // 语言切换后 i18n 会重写 [data-i18n] 元素；触发器/弹层文案由 JS 生成，
+  // 标签不再挂 data-i18n（避免被回写成占位），改在这里按新语言重算一次。
+  window.addEventListener('grape:langchange', function() {
+    try {
+      if (_sidebarReposAll && _sidebarReposAll.length) _paintSidebarRepoOptions();
+      else _syncRepoPickerTrigger();
+    } catch (_) {}
+  });
   var _paintSelfHealDone = false;   // 下拉自检自愈只做一次
   var _sidebarEmptyConfirmed = false; // 账号确实 0 托管仓库（看门狗据此停止重试）
 
