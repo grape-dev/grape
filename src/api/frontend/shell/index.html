@@ -66,7 +66,12 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 .sb-sel .sb-repopick-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;text-align:left}
 .sb-sel .sb-repopick-label.is-placeholder{color:var(--t3)}
 .sb-sel .sb-repopick-caret{color:var(--t3);font-size:10px;flex-shrink:0}
-.sb-repopanel{position:fixed;z-index:10001;display:flex;flex-direction:column;max-height:70vh;
+/* 弹层尺寸单一来源（架构守护 B2/C1）：CSS 变量是唯一出处，JS 通过
+   getComputedStyle 读取，不再各自写 70vh / 420px 两套上限。
+   420px = 搜索区+来源区约 110px + 约 8 条仓库（含分组标题）；300px 保证
+   owner/repo 可读截断；8px = 视口安全边；6px = 与触发器的绑定间隙。 */
+.sb-repopanel{--rp-max-h:420px;--rp-min-w:300px;--rp-edge:8px;--rp-gap:6px;
+  position:fixed;z-index:10001;display:flex;flex-direction:column;max-height:var(--rp-max-h);
   box-sizing:border-box;padding:8px;border:0.5px solid var(--b);border-radius:12px;
   background:var(--c);color:var(--t);box-shadow:0 12px 32px rgba(0,0,0,.18);overflow:hidden}
 .sb-repopanel[hidden]{display:none}
@@ -87,7 +92,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   border:1px solid var(--b);background:var(--bg);color:var(--t2);font:inherit;font-size:11px;
   line-height:1.4;cursor:pointer;transition:border-color .15s ease,background .15s ease,color .15s ease}
 .sb-repochip:hover{border-color:var(--a);color:var(--a)}
-.sb-repochip.on{border-color:var(--a);background:var(--a);color:#fff}
+.sb-repochip.on{border-color:var(--a);background:var(--a);color:var(--on-accent)}
 .sb-repochip-icon{display:inline-flex;align-items:center}
 .sb-repolist{overflow-y:auto;min-height:0;flex:1;padding-top:2px}
 .sb-repogroup{padding:6px 8px 2px;font-size:10px;font-weight:600;letter-spacing:.04em;
@@ -133,7 +138,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   <span id="repoOrgBadge" data-i18n="app.repo.org_project" style="display:none;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;background:linear-gradient(135deg,#3168e0,#7b3cf2);color:#fff;font-size:9px;font-weight:700;letter-spacing:.2px;line-height:1.5;box-shadow:0 2px 8px rgba(49,104,224,.35);white-space:nowrap">组织项目</span>
 </div>
 <div class="sb-sel">
-<button id="repoPickerBtn" type="button" class="sb-repopick-trigger" aria-haspopup="listbox" aria-expanded="false" onclick="app.toggleRepoPicker(event)" data-i18n-title="app.repo.select" title="选择仓库">
+<button id="repoPickerBtn" type="button" class="sb-repopick-trigger" aria-haspopup="dialog" aria-expanded="false" onclick="app.toggleRepoPicker(event)" data-i18n-title="app.repo.select" title="选择仓库">
   <span id="repoPickerLabel" class="sb-repopick-label is-placeholder" data-i18n="app.repo.select">选择仓库...</span>
   <span class="sb-repopick-caret" aria-hidden="true">▾</span>
 </button>
@@ -177,7 +182,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </div>
 </div>
 <!-- Issue #5269：仓库选择弹层（body 级，避免侧栏 collapsed/mobile transform 裁切） -->
-<div id="repoPickerPanel" class="sb-repopanel" role="listbox" aria-label="选择仓库" data-i18n-title="app.repo.select" hidden onclick="event.stopPropagation()">
+<div id="repoPickerPanel" class="sb-repopanel" role="dialog" aria-label="选择仓库" data-i18n-title="app.repo.select" hidden onclick="event.stopPropagation()">
   <div class="sb-reposearchwrap">
     <input id="repoSearch" class="sb-reposearch" type="search" autocomplete="off" data-i18n-placeholder="app.repo.search_placeholder" placeholder="搜索仓库名称" oninput="app.filterSidebarRepos(this.value)">
     <button id="repoSearchClear" type="button" class="sb-reposearchclear" aria-label="清除搜索" data-i18n-title="app.repo.search_clear" hidden onclick="app.clearSidebarRepoSearch(event)">✕</button>
@@ -408,7 +413,7 @@ function _toggleAppLang(){
 <script src="/static/js/deeplink.js?v=1" defer></script><!-- 深链解析 /app/<owner>/<repo>/#tasks/N -->
 <script src="/static/js/platform-icons.js?v=2" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
 <script src="/static/js/repo-search.js?v=1" defer></script><!-- Issue #4962：仓库名称搜索唯一匹配实现（侧边栏/工作台/服务端同口径），见 window.grapeRepoMatchesQuery -->
-<script src="/static/js/app.js?v=346" defer></script>
+<script src="/static/js/app.js?v=347" defer></script>
 <script type="module" src="/static-vue/viewjs/login-view.js?v=2"></script>
 <script type="module" src="/static-vue/viewjs/onboarding-view.js?v=14"></script>
 <script src="/static/js/auto-recovery.js?v=2" defer></script>

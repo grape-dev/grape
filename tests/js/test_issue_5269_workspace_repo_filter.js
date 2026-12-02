@@ -144,4 +144,30 @@ const en = JSON.parse(fs.readFileSync(path.join(SHELL, 'locales/en/app.json'), '
 ok(!!(zh.repo && zh.repo.search_clear) && !!(en.repo && en.repo.search_clear),
    'T8 清除搜索词条 zh/en 双份存在');
 
+// T9 弹层尺寸单一来源（架构守护 B2/C1）：CSS 变量是唯一出处，JS 不再写第二套数值
+ok(/--rp-max-h:420px/.test(html) && (html.match(/--rp-max-h:420px/g) || []).length === 1,
+   'T9 弹层高度上限只在 CSS 变量定义一次');
+ok(/\.sb-repopanel\{[^}]*max-height:var\(--rp-max-h\)/.test(html),
+   'T9 .sb-repopanel 的 max-height 引用同一变量');
+ok(!/max-height:70vh/.test(html), 'T9 不再保留 70vh 第二套口径');
+ok(/--rp-min-w/.test(appSrc) && /--rp-max-h/.test(appSrc) && /--rp-edge/.test(appSrc) && /--rp-gap/.test(appSrc),
+   'T9 JS 从 CSS 变量读取弹层尺寸');
+ok(!/Math\.min\(420/.test(appSrc) && !/Math\.max\(r\.width, 300\)/.test(appSrc),
+   'T9 JS 不再硬编码 420/300');
+
+// T10 弹层语义与键盘闭环（架构守护 I3）：dialog + Esc + chips 多选语义
+ok(/id="repoPickerPanel"[^>]*role="dialog"/.test(html), 'T10 弹层用 role=dialog');
+ok(/id="repoPickerBtn"[^>]*aria-haspopup="dialog"/.test(html), 'T10 触发器 aria-haspopup=dialog');
+ok(/function _onRepoPickerKey[\s\S]*?Escape[\s\S]*?closeRepoPicker\(\)/.test(appSrc),
+   'T10 Esc 关闭弹层');
+ok(/addEventListener\('keydown', _onRepoPickerKey/.test(appSrc) &&
+   /removeEventListener\('keydown', _onRepoPickerKey/.test(appSrc),
+   'T10 keydown 监听成对增删');
+ok(/aria-pressed="' \+ \(on \? 'true' : 'false'\)/.test(appSrc),
+   'T10 来源 chips 带 aria-pressed 多选语义');
+
+// T11 强调底反白字走主题令牌（I1）
+ok(/\.sb-repochip\.on\{[^}]*color:var\(--on-accent\)/.test(html),
+   'T11 chips 选中态反白字走 --on-accent');
+
 console.log(`PASS tests/js/test_issue_5269_workspace_repo_filter.js (${count} assertions)`);

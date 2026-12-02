@@ -795,13 +795,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     present.forEach(function(p) { if (order.indexOf(p) < 0) order.push(p); });
     var allOn = !(_sidebarProviders && _sidebarProviders.length);
     var html = '<button type="button" class="sb-repochip' + (allOn ? ' on' : '')
-      + '" onclick="app.clearRepoProviders(event)">'
+      + '" aria-pressed="' + (allOn ? 'true' : 'false') + '" onclick="app.clearRepoProviders(event)">'
       + _escOpt(I18N.t('app.repo.provider_all') || '全部') + '</button>';
     order.forEach(function(p) {
       var on = _sidebarProviders.indexOf(p) >= 0;
       var icon = (typeof window.platformIcon === 'function') ? window.platformIcon(p, 12) : '';
       html += '<button type="button" class="sb-repochip' + (on ? ' on' : '')
-        + '" data-provider="' + _escOpt(p) + '" onclick="app.toggleRepoProvider(this.dataset.provider, event)">'
+        + '" aria-pressed="' + (on ? 'true' : 'false') + '" data-provider="' + _escOpt(p) + '" onclick="app.toggleRepoProvider(this.dataset.provider, event)">'
         + (icon ? '<span class="sb-repochip-icon">' + icon + '</span>' : '')
         + _escOpt(platformLabelOf(p)) + '</button>';
     });
@@ -891,6 +891,16 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
   }
 
+  // 弹层尺寸唯一来源 = .sb-repopanel 上的 CSS 变量（--rp-max-h/--rp-min-w/--rp-edge/--rp-gap），
+  // JS 只读不另写数值，避免 CSS 70vh 与 JS 420px 两套上限静默漂移（架构守护 B2/C1）。
+  function _repoPanelMetric(name) {
+    var panel = $('repoPickerPanel');
+    if (!panel || !window.getComputedStyle) return 0;
+    var v = window.getComputedStyle(panel).getPropertyValue(name);
+    var n = parseFloat(v);
+    return isFinite(n) ? n : 0;
+  }
+
   function _placeRepoPicker() {
     var panel = $('repoPickerPanel');
     var btn = $('repoPickerBtn');
@@ -898,11 +908,16 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var r = btn.getBoundingClientRect();
     var vw = window.innerWidth || 1024;
     var vh = window.innerHeight || 768;
-    var width = Math.max(r.width, 300);
-    var maxH = Math.min(420, vh - 16);
-    var left = Math.max(8, Math.min(r.left, vw - width - 8));
-    var top = r.bottom + 6;
-    if (top + maxH > vh - 8) top = Math.max(8, r.top - maxH - 6);
+    var minW = _repoPanelMetric('--rp-min-w');
+    var capH = _repoPanelMetric('--rp-max-h');
+    var edge = _repoPanelMetric('--rp-edge');
+    var gap = _repoPanelMetric('--rp-gap');
+    if (!minW || !capH || !edge || !gap) return;   // 变量缺失时不猜数值，保持 CSS 默认
+    var width = Math.max(r.width, minW);
+    var maxH = Math.min(capH, vh - edge * 2);
+    var left = Math.max(edge, Math.min(r.left, vw - width - edge));
+    var top = r.bottom + gap;
+    if (top + maxH > vh - edge) top = Math.max(edge, r.top - maxH - gap);
     panel.style.left = Math.round(left) + 'px';
     panel.style.top = Math.round(top) + 'px';
     panel.style.width = Math.round(width) + 'px';
@@ -918,6 +933,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     closeRepoPicker();
   }
 
+  // Esc 关闭弹层并把焦点还给触发器（I3：role=dialog 的最小键盘闭环）。
+  function _onRepoPickerKey(ev) {
+    if (!ev || ev.key !== 'Escape' || !_repoPickerOpen) return;
+    closeRepoPicker();
+    var btn = $('repoPickerBtn');
+    if (btn) { try { btn.focus(); } catch (_) {} }
+  }
+
   function closeRepoPicker() {
     _repoPickerOpen = false;
     var panel = $('repoPickerPanel');
@@ -925,6 +948,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var btn = $('repoPickerBtn');
     if (btn) btn.setAttribute('aria-expanded', 'false');
     document.removeEventListener('click', _onRepoPickerDoc, false);
+    document.removeEventListener('keydown', _onRepoPickerKey, false);
     window.removeEventListener('resize', _placeRepoPicker);
     window.removeEventListener('scroll', _placeRepoPicker, true);
   }
@@ -945,6 +969,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     }
     _updateRepoSearchClear();
     document.addEventListener('click', _onRepoPickerDoc, false);
+    document.addEventListener('keydown', _onRepoPickerKey, false);
     window.addEventListener('resize', _placeRepoPicker);
     window.addEventListener('scroll', _placeRepoPicker, true);
     var btn = $('repoPickerBtn');
