@@ -110,6 +110,16 @@ class TestValidateIssueBaseline:
 
 
 class TestNoSentinelLeaks:
+    def test_marker_device_refreshes_on_rewrite(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(repogit, "_current_device_id", lambda: "device-a")
+        repogit._write_workspace_marker(
+            str(tmp_path), "5325", "coding", baseline="weekly-mys")
+        monkeypatch.setattr(repogit, "_current_device_id", lambda: "device-b")
+        repogit._write_workspace_marker(
+            str(tmp_path), "5325", "coding", baseline="weekly-mys")
+        assert repogit._read_workspace_marker(str(tmp_path))["device"] == "device-b", \
+            "设备迁移后 marker 须刷新为当前设备，不得长期残留旧值"
+
     def test_marker_never_stores_local_sentinel(self, tmp_path):
         repogit._write_workspace_marker(
             str(tmp_path), "5325", "coding", baseline="local-liufei")
