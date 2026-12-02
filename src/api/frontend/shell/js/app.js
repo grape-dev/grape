@@ -545,7 +545,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     try {
       // 无条件重绘：select 的占位/“新增仓库托管”选项、chips 与列表都由 I18N.t 生成，
       // 只 sync 标签会留下旧语言选项（空账号切 zh 时仍是 "Add new repository"）。
-      _paintSidebarRepoOptions();
+      // skipSelfHeal=true：语言切换是纯文案操作，列表未就绪时不得清 currentRepo/补拉。
+      _paintSidebarRepoOptions(true);
     } catch (_) {
       _syncRepoPickerTrigger();
     }
@@ -645,7 +646,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     return _paintSidebarRepoOptions();
   }
 
-  function _paintSidebarRepoOptions() {
+  function _paintSidebarRepoOptions(skipSelfHeal) {
     var q = String(_sidebarReposQuery || '').trim().toLowerCase();
     var repos = _sidebarReposAll.filter(function(r) { return _sidebarRepoMatch(r, q); });
     // Issue #5269：来源标签多选筛选，与搜索关键字取交集（先搜后按来源）。
@@ -751,11 +752,13 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
 
     // Issue #4962 自检（评审收敛）：只有「一条真实仓库都没有」（==0）才动本地状态并补拉一次；
     // <2 条不动——否则单仓账号每次刷新都会被清掉 currentRepo，靠自动选仓补回来。
+    // 纯文案重绘（语言切换）传 skipSelfHeal，不能因列表尚未加载而清掉用户当前仓；
+    // 来源筛选把列表筛空同样不算「账号没有仓库」，不在自愈范围。
     // 诊断信息只打 console（不再写 access log，避免把客户端缓存打到服务端日志）。
     try {
       var _realOpts = sel.querySelectorAll('option:not([value="__add__"])').length;
-      if (_realOpts === 0) {
-        if (!_sidebarReposQuery && !_paintSelfHealDone) {
+      if (_realOpts === 0 && !skipSelfHeal) {
+        if (!_sidebarReposQuery && !(_sidebarProviders && _sidebarProviders.length) && !_paintSelfHealDone) {
           _paintSelfHealDone = true;
           try {
             localStorage.removeItem('repo_member_cache');

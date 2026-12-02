@@ -183,4 +183,14 @@ ok(lb.textContent === enSelect && lb.classList.has('is-placeholder'),
 lb = runTrigger([{ value: '', textContent: '选择仓库...' }], 0, curRepo, enSelect);
 ok(lb.textContent === 'acme/alpha', 'T12 有当前仓库时语言切换不回退占位');
 
+// T13 语言切换只重绘文案，不触发空列表自愈（避免清 currentRepo / 补拉）
+ok(/function _paintSidebarRepoOptions\(skipSelfHeal\)/.test(appSrc),
+   'T13 重绘支持 skipSelfHeal 开关');
+ok(/if \(_realOpts === 0 && !skipSelfHeal\)/.test(appSrc),
+   'T13 自愈分支识别 skipSelfHeal');
+ok(/_realOpts === 0[\s\S]*?\(_sidebarProviders && _sidebarProviders\.length\)/.test(appSrc),
+   'T13 来源筛选筛空不触发自愈');
+ok(/_paintSidebarRepoOptions\(true\)/.test(appSrc),
+   'T13 langchange 重绘传 skipSelfHeal=true');
+
 console.log(`PASS tests/js/test_issue_5269_workspace_repo_filter.js (${count} assertions)`);
