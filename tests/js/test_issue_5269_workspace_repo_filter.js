@@ -76,4 +76,60 @@ ok(/\.sb-repochip\{[\s\S]*border-radius:999px/.test(html), 'T5 来源药丸标�
 ok(/\.sb-repogroup\{/.test(html), 'T5 平台分组标题');
 ok(/\.sb-repoopt\.is-selected\{/.test(html), 'T5 当前项高亮');
 
+// T6 触发器文案以 currentRepo 为准：筛选重建 select（无 selected 项）时不得回写成占位/别的仓
+function extractFn(src, name) {
+  const start = src.indexOf('function ' + name + '(');
+  assert.ok(start >= 0, `T6 找不到函数 ${name}`);
+  const open = src.indexOf('{', start);
+  let depth = 0;
+  for (let i = open; i < src.length; i += 1) {
+    if (src[i] === '{') depth += 1;
+    else if (src[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error('unbalanced braces: ' + name);
+}
+const triggerSrc = extractFn(appSrc, '_syncRepoPickerTrigger');
+function runTrigger(selOptions, selectedIndex, cur) {
+  const label = {
+    textContent: '',
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      has(c) { return this._s.has(c); },
+    },
+  };
+  const sel = { options: selOptions, selectedIndex };
+  const $ = (id) => (id === 'repoSelect' ? sel : (id === 'repoPickerLabel' ? label : null));
+  const currentRepo = () => cur;
+  const stripRepoPrefix = (v) => String(v || '').replace(/^[a-z0-9_-]+:/i, '');
+  const I18N = { t: () => '选择仓库...' };
+  const fn = new Function('$', 'currentRepo', 'stripRepoPrefix', 'I18N',
+    triggerSrc + '\nreturn _syncRepoPickerTrigger;')(
+    $, currentRepo, stripRepoPrefix, I18N);
+  fn();
+  return label;
+}
+const curRepo = { fullName: 'acme/alpha', repoKey: 'gitcode:acme/alpha' };
+// 筛选后 select 只剩占位项：文案仍必须是当前仓库名，而不是「选择仓库...」
+let lb = runTrigger([{ value: '', textContent: '选择仓库...' }], 0, curRepo);
+ok(lb.textContent === 'acme/alpha', 'T6 筛选无匹配时触发器仍显示当前仓库');
+ok(!lb.classList.has('is-placeholder'), 'T6 筛选无匹配时不再落回占位样式');
+// 命中项存在时优先用选项文案（保留 ★/组织标签）
+lb = runTrigger([{ value: 'gitcode:acme/alpha', textContent: '★ acme/alpha' }], 0, curRepo);
+ok(lb.textContent === '★ acme/alpha', 'T6 命中选项时沿用选项文案');
+// 无当前仓库时保持占位
+lb = runTrigger([{ value: '', textContent: '选择仓库...' }], 0, null);
+ok(lb.textContent === '选择仓库...' && lb.classList.has('is-placeholder'),
+   'T6 无当前仓库时保持占位');
+
+// T7 选中项定位必须同步刷新弹层高亮（否则重开弹层仍高亮上一个仓库）
+const selectFn = extractFn(appSrc, '_selectRepoOption');
+ok(selectFn.includes('_renderRepoPickerList(sel)'), 'T7 选中后重绘弹层列表（当前项高亮同步）');
+ok((selectFn.match(/_renderRepoPickerList\(sel\)/g) || []).length >= 3,
+   'T7 三条命中分支 + 兜底都重绘列表');
+
 console.log(`PASS tests/js/test_issue_5269_workspace_repo_filter.js (${count} assertions)`);

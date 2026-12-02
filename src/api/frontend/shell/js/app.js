@@ -481,6 +481,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         if (String(opts[i].value) === _rk ||
             (opts[i].getAttribute && opts[i].getAttribute('data-rk') === _rk)) {
           sel.selectedIndex = i;
+          _renderRepoPickerList(sel);
           _syncRepoPickerTrigger();
           return;
         }
@@ -490,6 +491,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         var _or2 = opts[i].getAttribute && opts[i].getAttribute('data-rk');
         if (_or2 && stripRepoPrefix(_or2) === _fn && _or2 === _rk) {
           sel.selectedIndex = i;
+          _renderRepoPickerList(sel);
           _syncRepoPickerTrigger();
           return;
         }
@@ -499,10 +501,12 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     for (i = 0; i < opts.length; i++) {
       if (stripRepoPrefix(String(opts[i].value || '')) === _fn && _fn) {
         sel.selectedIndex = i;
+        _renderRepoPickerList(sel);
         _syncRepoPickerTrigger();
         return;
       }
     }
+    _renderRepoPickerList(sel);
     _syncRepoPickerTrigger();
   }
 
@@ -510,6 +514,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   // 不补的话 api.js 不发 X-Repo-Key，后端只能按默认平台猜 —— 页面显示 A 平台、请求打 B 平台）。
   function _syncCurrentRepoKeyFromSelect() {
     try {
+      // 筛选态下 select 是按关键字/来源重建的子集，selectedIndex 可能落在别的仓上；
+      // 此时回写会把 currentRepo.repoKey 改错（同名跨平台尤甚），故筛选中不做自愈。
+      if (_sidebarReposQuery || (_sidebarProviders && _sidebarProviders.length)) return;
       var sel = $('repoSelect');
       if (!sel || sel.selectedIndex < 0) return;
       var opt = sel.options[sel.selectedIndex];
@@ -690,11 +697,11 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
       html += '</optgroup>';
     }
-    // 按平台分组：分组键 = repo_key 前缀（任何在册平台都成立）。
+    // 按平台分组：分组键统一走 _providerOfRepo（repo_key 前缀 → provider → gitcode），
+    // 与来源标签筛选同口径，避免同一仓库在标签和分组里被判定成两个来源。
     var groups = {};
     normal.forEach(function(r) {
-      var rk = r.repo_key || '';
-      var p = rk.indexOf(':') > 0 ? rk.slice(0, rk.indexOf(':')) : 'gitcode';
+      var p = _providerOfRepo(r) || 'gitcode';
       (groups[p] = groups[p] || []).push(r);
     });
     var order = (window.__REPO_PLATFORMS__ || []).map(function(x) { return x && x.provider; })
@@ -835,14 +842,38 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     list.innerHTML = html;
   }
 
+  // 触发器文案以「当前仓库」为准，而不是回读可能被筛选重建的 select：
+  // 搜索/来源筛选会重建 options 且没有 selected 项时 selectedIndex 落到占位项，
+  // 回读会把文案错写成「选择仓库...」或别的仓名（Issue #5269 修复）。
   function _syncRepoPickerTrigger() {
     var sel = $('repoSelect');
     var label = $('repoPickerLabel');
     if (!label) return;
+    var cur = null;
+    try { cur = currentRepo(); } catch (_) {}
+    var want = cur ? String(cur.repoKey || cur.fullName || '') : '';
+    var wantBare = cur ? stripRepoPrefix(String(cur.fullName || cur.repoKey || '')) : '';
     var text = '';
-    if (sel && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]) {
-      var o = sel.options[sel.selectedIndex];
-      if (String(o.value == null ? '' : o.value) !== '') text = String(o.textContent || '');
+    if (sel && want && sel.options) {
+      var i;
+      for (i = 0; i < sel.options.length; i++) {
+        var o = sel.options[i];
+        var v = String(o.value == null ? '' : o.value);
+        var rk = (o.getAttribute && o.getAttribute('data-rk')) || '';
+        if (v && (v === want || rk === want)) { text = String(o.textContent || ''); break; }
+      }
+      if (!text && wantBare) {
+        for (i = 0; i < sel.options.length; i++) {
+          var o2 = sel.options[i];
+          var v2 = String(o2.value == null ? '' : o2.value);
+          if (v2 && stripRepoPrefix(v2) === wantBare) { text = String(o2.textContent || ''); break; }
+        }
+      }
+    }
+    if (!text && cur && (cur.fullName || cur.repoKey)) text = String(cur.fullName || cur.repoKey);
+    if (!text && sel && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]) {
+      var selOpt = sel.options[sel.selectedIndex];
+      if (String(selOpt.value == null ? '' : selOpt.value) !== '') text = String(selOpt.textContent || '');
     }
     if (text) {
       label.textContent = text;
