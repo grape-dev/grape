@@ -1272,7 +1272,18 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         parts.append(f"本任务复核 PR #{_review_pr}：被审 head sha="
                      f"{_head_sha_r or '以 `grape git-repo pulls get` 返回的 head.sha 为准'}。\n")
         parts.append("- 会话 worktree 必须检出到该 head sha（HEAD sha == pulls head.sha），"
-                     "门禁 `scripts/run-checks.sh` 在该 head 上复跑；\n")
+                     "并在该 head 上复跑门禁；\n")
+        # Issue #5321：门禁入口按仓库实际形态选择，不无条件假设存在
+        # `scripts/run-checks.sh`（部分仓库无此脚本，硬编码会让 QA 空转/误报）。
+        # 组成门禁清单与 `scripts/check-all.sh` 口径对齐（make lint = 导入/未定义名/
+        # 重复定义等静态守卫；check-arch.py 架构环；check-openapi-endpoints.py 契约端点），
+        # 改 check-all.sh 时须同步本处，防止两套口径漂移。
+        parts.append("- 门禁入口按仓库形态判断是否存在 `scripts/run-checks.sh`：\n")
+        parts.append("  - 存在 → 直接执行该脚本（`scripts/run-checks.sh`），不要重复拼装组成门禁；\n")
+        parts.append("  - 不存在 → 执行组成门禁：`make lint` + "
+                     "`python3 scripts/check-arch.py` + "
+                     "`python3 scripts/check-openapi-endpoints.py` + 相关 pytest；"
+                     "组成清单与 `scripts/check-all.sh` 口径一致；\n")
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref；"
                      "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
                      "不得静默沿用旧树；\n")
