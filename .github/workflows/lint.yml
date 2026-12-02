@@ -879,5 +879,9 @@ jobs:
         # lint.yml 为显式文件清单式 pytest，无本文件入口；合入后「开关取值安全缺省 /
         # 写路径短路 / 读路径与派发零本机 / 回退无脏数据」四族静默回归不可见。
         # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        # 第 5 轮复审 F1（重派回退本机）新增 5 例回归同属本单，一并注册进 CI：
+        # test_issue_5294_redispatch_local_fallback.py 覆盖 running/queued 不回退本机、
+        # 优先远端、本机直连触发抑制与开关关闭时保留回退。
         run: |
-          python -m pytest -q tests/runtime/test_issue_5294_disable_local_engine.py
+          python -m pytest -q tests/runtime/test_issue_5294_disable_local_engine.py \
+                            tests/runtime/test_issue_5294_redispatch_local_fallback.py
