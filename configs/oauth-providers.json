@@ -6,6 +6,7 @@
     "token_url": "https://gitcode.com/oauth/token",
     "user_url": "https://gitcode.com/api/v5/user",
     "existence_url": "https://gitcode.com/api/v5/users/{login}",
+  "org_existence_url": "https://gitcode.com/api/v5/orgs/{login}",
     "scope": "all",
     "id_field": "id",
     "login_field": "login",

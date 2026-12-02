@@ -353,6 +353,38 @@ def test_channel_cards_declare_existence_url():
     assert not cfg["huawei"].get("existence_url"), "huawei has no anonymous endpoint → fail-open"
 
 
+def test_channel_card_declares_gitcode_org_existence_url():
+    """gitcode 的 /users/{login} 对组织名回 404；补 org 端点（PR #2840 审查 B12）。"""
+    cfg = json.loads((SRC_ROOT / "configs/oauth-providers.json").read_text(encoding="utf-8-sig"))
+    assert cfg["gitcode"].get("org_existence_url") == "https://gitcode.com/api/v5/orgs/{login}"
+    assert "{login}" in cfg["gitcode"]["org_existence_url"]
+
+
+def test_check_account_records_business_metrics(monkeypatch):
+    """A13（PR #2840 审查）：探测结果必须进计数器，不能只看日志。"""
+    from prometheus_client import CollectorRegistry
+    from src.kernel import beta_apply_metrics as M
+
+    reg = CollectorRegistry()
+    M.install(reg)
+    captured = []
+    client, _ = _app(monkeypatch, captured, check_result="not_found")
+    assert client.post("/api/settings/beta-apply/check-account",
+                       json={"accountType": "gitcode", "accountName": "ghost_user"}).status_code == 200
+    assert reg.get_sample_value("grape_beta_apply_check_total", {"result": "not_found"}) == 1.0
+
+    # 参数缺失 → invalid；频率闸拦截 → rate_limited
+    assert client.post("/api/settings/beta-apply/check-account",
+                       json={"accountType": "", "accountName": ""}).json()["status"] == "unknown"
+    assert reg.get_sample_value("grape_beta_apply_check_total", {"result": "invalid"}) == 1.0
+    for _ in range(5):
+        client.post("/api/settings/beta-apply/check-account",
+                    json={"accountType": "gitcode", "accountName": "flood_user"})
+    assert client.post("/api/settings/beta-apply/check-account",
+                       json={"accountType": "gitcode", "accountName": "flood_user"}).status_code == 429
+    assert reg.get_sample_value("grape_beta_apply_check_total", {"result": "rate_limited"}) == 1.0
+
+
 def test_channel_card_declares_gitee_org_existence_url():
     cfg = json.loads((SRC_ROOT / "configs/oauth-providers.json").read_text(encoding="utf-8"))
     assert cfg["gitee"].get("org_existence_url") == "https://gitee.com/api/v5/orgs/{login}"

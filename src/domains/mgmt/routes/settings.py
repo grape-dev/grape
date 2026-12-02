@@ -3540,6 +3540,7 @@ def beta_apply_check_account(body: BetaApplyCheckAccountBody, request: Request =
     """
     from src.domains.mgmt.auth.client_ip import get_client_ip
     from src.domains.mgmt.auth.providers import check_login_exists
+    from src.kernel import beta_apply_metrics as ba_metrics
 
     account_type = (body.accountType or "").strip().lower()
     account_name = (body.accountName or "").strip()
@@ -3549,9 +3550,17 @@ def beta_apply_check_account(body: BetaApplyCheckAccountBody, request: Request =
         ip_prefix="check-ip",
     )
     if limited:
+        ba_metrics.record_check("rate_limited")
         raise HTTPException(status_code=429, detail=limited)
-    check = check_login_exists(account_type, account_name) if account_type and account_name else {}
-    return {"status": (check or {}).get("status") or "unknown", "provider": account_type}
+    if not account_type or not account_name:
+        ba_metrics.record_check("invalid")
+        return {"status": "unknown", "provider": account_type}
+    check = check_login_exists(account_type, account_name) or {}
+    status = str(check.get("status") or "unknown")
+    # A13（PR #2840 审查）：探测口径必须可观测——found/not_found/unknown 三类结果
+    # 决定「账号存在性闸」的误伤率，只落日志等于看不见（同 Issue #4219 的教训）。
+    ba_metrics.record_check(status if status in ba_metrics.CHECK_RESULTS else "unknown")
+    return {"status": status, "provider": account_type}
 
 @router.post("/beta-apply/submit")
 def beta_apply_submit(body: BetaApplyBody, request: Request = None):
