@@ -5589,9 +5589,12 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     _new_body = ((body.description or "").strip()
                                  + _attachments_markdown_block(_archived_atts))
                     from src.domains.runtime.vcs.api_client import VcsApiClient
-                    VcsApiClient(_provider, api_token, owner, rname).update_issue_body(
-                        _native_issue_number(issue_num), _new_body,
-                        title=body.title.strip())
+                    _vcs = VcsApiClient(_provider, api_token, owner, rname)
+                    # Issue #3349：VCS PATCH 是同步阻塞调用，卸载到工作线程，
+                    # 禁止在 async 路由内直接同步出站（与 :5491 多任务标记同口径）。
+                    await asyncio.to_thread(
+                        _vcs.update_issue_body, _native_issue_number(issue_num),
+                        _new_body, title=body.title.strip())
                     log.info(f"attachment body links rewritten: {owner}/{rname}/#{issue_num} "
                              f"({len(_archived_atts)} attachments)")
             except Exception as _e:
@@ -5981,13 +5984,36 @@ def rewrite_pending_attachment_urls(body_text: str, owner: str, repo: str,
     def _repl_rel(m):
         if not _same_repo(m):
             return m.group(0)
-        return (f"/static/issue_attachments/{owner}/{repo}/{issue_number}/"
-                f"{m.group('fname')}")
+        # 与 _repl_http / 附件列表同源：一律经 _attach_url，禁止手拼相对路径
+        return _attach_url(owner, repo, issue_number, m.group("fname"),
+                           expires=expires)
 
     return _ATTACH_PATH_REL_PENDING_RE.sub(_repl_rel, rewritten)
 
 
 _ATTACH_BODY_REPAIR_SEEN: set = set()
+_ATTACH_BODY_REPAIR_INFLIGHT: set = set()
+_ATTACH_BODY_REPAIR_LOCK = threading.Lock()
+_ATTACH_BODY_REPAIR_MAX = 5000
+
+
+def _attach_repair_reserve(key) -> bool:
+    """占用一次回写尝试（seen 中已成功/正在进行 → 不再重复）。"""
+    with _ATTACH_BODY_REPAIR_LOCK:
+        if key in _ATTACH_BODY_REPAIR_SEEN or key in _ATTACH_BODY_REPAIR_INFLIGHT:
+            return False
+        if len(_ATTACH_BODY_REPAIR_SEEN) > _ATTACH_BODY_REPAIR_MAX:
+            _ATTACH_BODY_REPAIR_SEEN.clear()
+        _ATTACH_BODY_REPAIR_INFLIGHT.add(key)
+        return True
+
+
+def _attach_repair_finish(key, done: bool) -> None:
+    """释放占用；只有「确认无需/回写成功」才记 seen，瞬时失败下次可重试。"""
+    with _ATTACH_BODY_REPAIR_LOCK:
+        _ATTACH_BODY_REPAIR_INFLIGHT.discard(key)
+        if done:
+            _ATTACH_BODY_REPAIR_SEEN.add(key)
 
 
 def repair_issue_pending_attachment_links(repo_key: str, owner: str, repo: str,
@@ -5995,15 +6021,13 @@ def repair_issue_pending_attachment_links(repo_key: str, owner: str, repo: str,
                                           token: str = "") -> bool:
     """历史 Issue 正文 ``pending/`` 链接一次性回写（Issue #5347 兼容兜底）。
 
-    仅在进程内每个 ``(repo_key, issue)`` 尝试一次：读取 VCS 正文，命中旧
-    ``pending/`` 附件链接才回写为正式归档 URL；无链接/无凭据/失败均静默降级。
+    每个 ``(repo_key, issue)`` 仅在「确认无需/回写成功」后进程内短路；无凭据、
+    读失败、写失败属瞬时/外部条件缺失，不记 seen，下次仍可重试（线程安全）。
     """
     _key = (str(repo_key or ""), str(issue_number or ""))
-    if not _key[1] or _key in _ATTACH_BODY_REPAIR_SEEN:
+    if not _key[1] or not _attach_repair_reserve(_key):
         return False
-    if len(_ATTACH_BODY_REPAIR_SEEN) > 5000:
-        _ATTACH_BODY_REPAIR_SEEN.clear()
-    _ATTACH_BODY_REPAIR_SEEN.add(_key)
+    _done = False
     try:
         _prov = provider
         if not _prov:
@@ -6023,17 +6047,50 @@ def repair_issue_pending_attachment_links(repo_key: str, owner: str, repo: str,
             return False
         _body = str(cur.get("body") or cur.get("description") or "")
         if not _body or "pending/" not in _body:
+            _done = True
             return False
         _new = rewrite_pending_attachment_urls(
             _body, owner, repo, issue_number, expires=_ATTACH_SYNC_URL_EXPIRES)
         if _new == _body:
+            _done = True
             return False
-        client.update_issue_body(_num, _new, title=str(cur.get("title") or ""))
+        _resp = client.update_issue_body(_num, _new, title=str(cur.get("title") or ""))
+        if isinstance(_resp, dict) and "error" in _resp:
+            return False
+        _done = True
         log.info(f"attachment body links repaired: {owner}/{repo}/#{issue_number}")
         return True
     except Exception as e:
         log.warning(f"attachment body link repair failed {owner}/{repo}/#{issue_number}: {e}")
         return False
+    finally:
+        _attach_repair_finish(_key, _done)
+
+
+_PENDING_REDIRECT_CACHE: dict = {}
+_PENDING_REDIRECT_LOCK = threading.Lock()
+_PENDING_REDIRECT_TTL_HIT = 3600.0
+_PENDING_REDIRECT_TTL_MISS = 30.0
+
+
+def _pending_redirect_cache_get(key):
+    _now = time.time()
+    with _PENDING_REDIRECT_LOCK:
+        _hit = _PENDING_REDIRECT_CACHE.get(key)
+        if _hit and (_now - _hit[0]) < _hit[2]:
+            return True, _hit[1]
+        if _hit:
+            _PENDING_REDIRECT_CACHE.pop(key, None)
+    return False, None
+
+
+def _pending_redirect_cache_put(key, target) -> None:
+    _ttl = _PENDING_REDIRECT_TTL_HIT if target else _PENDING_REDIRECT_TTL_MISS
+    with _PENDING_REDIRECT_LOCK:
+        _PENDING_REDIRECT_CACHE[key] = (time.time(), target, _ttl)
+        if len(_PENDING_REDIRECT_CACHE) > 1024:
+            for _k in list(_PENDING_REDIRECT_CACHE)[:1024]:
+                _PENDING_REDIRECT_CACHE.pop(_k, None)
 
 
 def resolve_pending_attachment_redirect(owner: str, repo: str, filename: str):
@@ -6041,11 +6098,17 @@ def resolve_pending_attachment_redirect(owner: str, repo: str, filename: str):
 
     文件名是 UUID，跨归档目录唯一；按 repo 级前缀枚举（OBS）或扫描本地
     ``owner/repo/<issue_number>/`` 目录定位，命中返回正式 URL，否则 None。
-    找不到时返回 None，调用方回落到静态 404（不制造新路径）。
+    结果按 ``(owner, repo, filename)`` 做有界 TTL 缓存（命中 1h / 未命中 30s），
+    避免每次旧链接请求都全量枚举 OBS 前缀。找不到返回 None，调用方回落静态 404。
     """
     _fname = str(filename or "").strip()
     if not _fname or "/" in _fname or _fname in (".", ".."):
         return None
+    _ck = (owner, repo, _fname)
+    _cached, _target = _pending_redirect_cache_get(_ck)
+    if _cached:
+        return _target
+    _target = None
     try:
         from src.domains.runtime.storage import get_storage
         storage = get_storage()
@@ -6057,18 +6120,22 @@ def resolve_pending_attachment_redirect(owner: str, repo: str, filename: str):
                 _dir = key.rsplit("/", 2)[-2]
                 if _dir == "pending":
                     continue
-                return _attach_url(owner, repo, _dir, _fname, storage=storage)
-            return None
-        base_dir = _attach_base_dir(owner, repo, "")
-        if os.path.isdir(base_dir):
-            for _dir in sorted(os.listdir(base_dir)):
-                if _dir == "pending":
-                    continue
-                if os.path.isfile(os.path.join(base_dir, _dir, _fname)):
-                    return _attach_url(owner, repo, _dir, _fname, storage=None)
+                _target = _attach_url(owner, repo, _dir, _fname, storage=storage)
+                break
+        else:
+            base_dir = _attach_base_dir(owner, repo, "")
+            if os.path.isdir(base_dir):
+                for _dir in sorted(os.listdir(base_dir)):
+                    if _dir == "pending":
+                        continue
+                    if os.path.isfile(os.path.join(base_dir, _dir, _fname)):
+                        _target = _attach_url(owner, repo, _dir, _fname, storage=None)
+                        break
     except Exception as e:
         log.warning(f"resolve pending attachment redirect failed {owner}/{repo}/{_fname}: {e}")
-    return None
+        return None
+    _pending_redirect_cache_put(_ck, _target)
+    return _target
 
 
 def _attachments_markdown_block(attachments) -> str:
