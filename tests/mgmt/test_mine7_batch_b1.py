@@ -1,8 +1,8 @@
 """扫雷⑦ 批B1（中危四项）用例。
 
 1. credential_registry 平台实锚卡驱动（补 gitlab——configs/platforms/gitlab.json 在册）；
-2. GLOBAL_BOT_USERNAME_SOURCES 补 gitee 单值源（get_global_gitee_bot_username，
-   与 token 链 global_bot_gitee_token 同构；未配置回落 gitcode pool 存量语义）；
+2. gitee bot 身份单一真源（F-C/#5302）：未配置时不再回落跨平台 gitcode pool，
+   仅回落卡默认（防串号）；
 3. repos.py _supported_providers 兜底 except 名单与主路径对称（含 gitlab）；
 4. webhook 跨平台同名仓串仓隔离（provider 维度收窄查找链）。
 """
@@ -97,7 +97,7 @@ def get_usernames_for_gitee():
     return get_global_bot_usernames_for("gitee")
 
 
-def test_b1_gitee_bot_username_unset_falls_back_to_gitcode_pool(monkeypatch):
+def test_b1_gitee_bot_username_unset_does_not_fall_back_to_gitcode_pool(monkeypatch):
     """F-C/#5302：未配置时**不再回落跨平台 pool**，只回落卡默认（防串号）。"""
     from src.domains.mgmt.user import db as udb
 
