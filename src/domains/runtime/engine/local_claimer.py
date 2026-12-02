@@ -33,6 +33,8 @@ import json
 import os
 
 import random
+
+import threading
 from datetime import datetime, timezone
 
 from src.kernel.config import log
@@ -50,6 +52,52 @@ try:
     CLAIM_BACKSTOP_DELAY = float(os.environ.get("GRAPE_LOCAL_CLAIMER_DELAY", "15"))
 except ValueError:
     CLAIM_BACKSTOP_DELAY = 15.0
+
+# ===== Issue #5360：主动触发 claim 拉取（线程安全的唤醒原语） =====
+# 调度 sweep 在 900s 硬窗口命中 unclaimed 时会调用 request_claim_now()，把本循环
+# 3s 轮询的睡眠提前唤醒，缩短「空闲引擎已存在但 claimer 尚未拉取」的窗口。
+# 无运行中的 claimer 循环（纯 worker 部署/单测）时只置标志并返回，不报错。
+_WAKE_LOCK = threading.Lock()
+_WAKE_REQUESTED = False
+_WAKE_LOOP = None
+_WAKE_EVENT = None
+
+
+def request_claim_now() -> bool:
+    """Issue #5360：请求本机 claimer 立即拉取一次 claim（跨线程安全，幂等）。
+
+    returns True 表示已投递（有循环时会被唤醒；无循环时仅置标志）。
+    """
+    global _WAKE_REQUESTED
+    with _WAKE_LOCK:
+        _WAKE_REQUESTED = True
+        _loop = _WAKE_LOOP
+        _event = _WAKE_EVENT
+    if _loop is not None and _event is not None:
+        try:
+            _loop.call_soon_threadsafe(_event.set)
+        except Exception as _e:
+            log.debug(f"local_claimer: wake request failed: {_e}")
+    return True
+
+
+async def _wait_next_claim_cycle() -> None:
+    """等待下一轮（CLAIM_INTERVAL + jitter），可被 request_claim_now 提前唤醒。"""
+    global _WAKE_REQUESTED
+    _timeout = CLAIM_INTERVAL + random.uniform(0, 1)
+    _event = _WAKE_EVENT
+    if _event is None:
+        await asyncio.sleep(_timeout)
+        return
+    try:
+        await asyncio.wait_for(_event.wait(), timeout=_timeout)
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+    finally:
+        _event.clear()
+        with _WAKE_LOCK:
+            _WAKE_REQUESTED = False
+
 
 def _claimer_enabled() -> bool:
     """循环内实时读取开关（QA 审查建议：支持运行态热切换，无需 reload/restart）。"""
@@ -431,6 +479,9 @@ def _touch_direct_engines(ids: list) -> int:
 
 async def local_claimer_loop():
     """本机 direct 引擎认领主循环——语义与 worker 的 claim 循环对齐。"""
+    global _WAKE_LOOP, _WAKE_EVENT
+    _WAKE_LOOP = asyncio.get_running_loop()
+    _WAKE_EVENT = asyncio.Event()
     log.info("Local claimer loop started (3s interval) — local direct engines now "
              "first-class broadcast claimers (see local-claimer-first-class-broadcast-design.md)")
     _disabled_logged = False
@@ -500,11 +551,13 @@ async def local_claimer_loop():
                     await _execute_claimed_locally(claimed, rid)
                     break  # 本轮已领到任务，下轮再继续（与 worker 单任务循环节奏一致）
         except asyncio.CancelledError:
+            _WAKE_LOOP = None
+            _WAKE_EVENT = None
             log.info("Local claimer loop cancelled")
             raise
         except Exception as e:
             log.warning(f"local_claimer loop error: {e}")
-        await asyncio.sleep(CLAIM_INTERVAL + random.uniform(0, 1))
+        await _wait_next_claim_cycle()
 
 def start_local_claimer():
     """幂等启动（双 lifespan 调用安全）。返回 task 或 None。"""

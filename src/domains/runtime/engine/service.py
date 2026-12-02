@@ -9303,6 +9303,107 @@ _STALE_QUEUED_THRESHOLD = int(os.environ.get("HEALTH_STALE_QUEUED_THRESHOLD", "1
 _STALE_QUEUED_HARD_THRESHOLD = int(
     os.environ.get("HEALTH_STALE_QUEUED_HARD_THRESHOLD", "900"))
 
+# ===== Issue #5360：unclaimed 硬窗口判死前复查 + 一次宽限 =====
+# 900s 硬窗口命中 unclaimed（池内引擎空闲但 claimer 暂未拉取/租约未生效）时，判死前
+# 先复查同会话占槽（上方 _session_serial_holder 已做）与 claimer 可认领性；存在空闲
+# 引擎则延长一次宽限并主动唤醒本机 claimer 拉取，宽限用尽仍 unclaimed 才落 failed
+# 且原因明确。不改 900s 默认值；all_busy / capability_mismatch / physically_unreachable
+# 不宽限（不覆盖既有判死口径）。
+_UNCLAIMED_GRACE_MARKER = "unclaimed_grace_at="
+_UNCLAIMED_GRACE_SECONDS = int(
+    os.environ.get("HEALTH_STALE_QUEUED_GRACE_SECONDS", "120"))
+_UNCLAIMED_GRACE_ENABLED = (
+    os.environ.get("HEALTH_STALE_QUEUED_GRACE_ENABLED", "1").strip().lower()
+    not in ("0", "false", "off", "no"))
+_GRACE_ERRORS_MAX = 8000
+
+_UNCLAIMED_GRACE_EXHAUSTED_NOTE = (
+    "已复查同会话占槽与 claimer 可认领性并延长一次宽限，宽限用尽仍未被认领（Issue #5360）")
+
+
+def _read_task_errors(c, task_id: str):
+    """读 queued 任务的 errors（无行/异常 → None，调用方据此不下宽限结论）。"""
+    try:
+        _row = c.execute("SELECT errors FROM agent_tasks WHERE id=? AND status='queued'",
+                         (task_id,)).fetchone()
+        return None if not _row else (_row[0] or "")
+    except Exception as _e:
+        log.warning(f"_check_stale_queued_tasks: grace read errors failed for {task_id}: {_e}")
+        return None
+
+
+def _unclaimed_grace_granted_epoch(errors_text: str):
+    """errors 中的宽限授予时间戳（epoch 秒）；未授予/不可解析 → None。"""
+    _m = re.search(_UNCLAIMED_GRACE_MARKER + r"([0-9T:.\-+Z]+)", errors_text or "")
+    if not _m:
+        return None
+    try:
+        from src.domains.runtime.engine.health import parse_dt
+        return parse_dt(_m.group(1))
+    except Exception:
+        return None
+
+
+def _grant_unclaimed_grace(c, task_id: str, track: str, errors_text: str) -> bool:
+    """授予一次宽限（marker 写 errors，无 DDL），随后主动触发 claim 拉取。
+
+    Lock contract：调用方已持有 db_lock。
+    """
+    _now = datetime.now(timezone.utc).isoformat()
+    _note = (f"{_UNCLAIMED_GRACE_MARKER}{_now} [unclaimed_grace] {track} 轨在 "
+             f"{_STALE_QUEUED_HARD_THRESHOLD}s 硬窗口命中 unclaimed；已复查同会话占槽与 "
+             f"claimer 可认领性（存在空闲引擎），延长 {_UNCLAIMED_GRACE_SECONDS}s 宽限并"
+             f"主动触发 claim 拉取（Issue #5360）")
+    try:
+        from src.domains.runtime.engine.queue_starve import _append_diag
+        _new = _append_diag(errors_text, _note)[:_GRACE_ERRORS_MAX]
+        c.execute("UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued'",
+                  (_new, task_id))
+        if c.rowcount <= 0:
+            return False
+        _rt_db.commit()
+    except Exception as _e:
+        log.warning(f"_check_stale_queued_tasks: grant unclaimed grace failed for {task_id}: {_e}")
+        return False
+    try:
+        from src.domains.runtime.engine.local_claimer import request_claim_now
+        request_claim_now()
+    except Exception as _e:
+        log.debug(f"_check_stale_queued_tasks: request_claim_now failed: {_e}")
+    log.warning(f"_check_stale_queued_tasks: task {task_id} hard-window unclaimed -> "
+                f"granted one {_UNCLAIMED_GRACE_SECONDS}s grace + triggered claim pull "
+                f"(Issue #5360)")
+    return True
+
+
+def _unclaimed_grace_decision(c, task_id: str, track: str) -> str:
+    """unclaimed 判死前的宽限决策。
+
+    - granted：本轮刚授予一次宽限（调用方跳过判死）；
+    - waiting：宽限进行中（调用方继续等待，并再次触发 claim 拉取）；
+    - exhausted：宽限已用尽仍 unclaimed（调用方判死并写明已复查/宽限）；
+    - disabled：宽限关闭或无法确认，按既有语义判死。
+    """
+    if not _UNCLAIMED_GRACE_ENABLED:
+        return "disabled"
+    _errors = _read_task_errors(c, task_id)
+    if _errors is None:
+        return "disabled"
+    if _UNCLAIMED_GRACE_MARKER not in (_errors or ""):
+        return "granted" if _grant_unclaimed_grace(c, task_id, track, _errors) else "disabled"
+    _granted = _unclaimed_grace_granted_epoch(_errors)
+    # 标记存在但时间不可解析：按已用尽处理，避免每轮重复授予（宽限只给一次）。
+    if _granted is None:
+        return "exhausted"
+    if time.time() < _granted + _UNCLAIMED_GRACE_SECONDS:
+        try:
+            from src.domains.runtime.engine.local_claimer import request_claim_now
+            request_claim_now()
+        except Exception:
+            pass
+        return "waiting"
+    return "exhausted"
+
 
 def _has_queued_baseline_column() -> bool:
     """Issue #3635：agent_tasks 是否有 ``serial_wait_since`` 专用计时列。
@@ -9369,8 +9470,10 @@ def _check_stale_queued_tasks():
     - Issue #3635：命中「同 issue_session 已有 dispatched/running 兄弟占槽」→ 本轮跳过并记
       waiting_serialized_session=<holder>，兄弟终态后由下一轮重新计时（同会话严格串行）。
     - 池中有健康引擎且物理可达 → 等待；超过 _STALE_QUEUED_HARD_THRESHOLD（默认 900s）
-      仍未被认领 → _fail_task_pool_unclaimed（原因分 all_busy/capability_mismatch/
-      physically_unreachable/unclaimed）
+      仍未被认领 → 先按原因分类：仅 unclaimed（空闲引擎存在但 claimer 暂未拉取）给一次
+      宽限并主动触发 claim 拉取（Issue #5360，_UNCLAIMED_GRACE_SECONDS 可 env 覆盖），
+      宽限用尽才 _fail_task_pool_unclaimed；all_busy/capability_mismatch/
+      physically_unreachable 保持既有口径立即判死。
     - 健康分达标但物理不可达（无标签能力/scope 不符/心跳过期）→ 两把尺子矛盾，
       以物理可达性为准，立即按原因分类失败（Issue #1487 改动C 闭环）
     - 引擎不健康但物理可达 → 有界等待：超时后按来源分流（local-claimer 设计 §3.3）：
@@ -9475,6 +9578,17 @@ def _check_stale_queued_tasks():
                     if not _reason or _reachable:
                         if not _sel_hard_expired:
                             continue
+                        # Issue #5360：selector 池可达（存在空闲引擎）但无人认领 →
+                        # 判死前给一次宽限并主动触发 claim 拉取；宽限用尽才判死。
+                        if _reachable:
+                            _gd = _unclaimed_grace_decision(c, tid, "selector")
+                            if _gd in ("granted", "waiting"):
+                                continue
+                            if _gd == "exhausted":
+                                _fail_task_selector(
+                                    c, tid, _selector_hard_reason + "；"
+                                    + _UNCLAIMED_GRACE_EXHAUSTED_NOTE)
+                                continue
                         _fail_task_selector(c, tid, _selector_hard_reason)
                         continue
                     _fail_task_selector(c, tid, _reason)
@@ -9548,12 +9662,27 @@ def _check_stale_queued_tasks():
                         continue
                     if not _hard_expired:
                         continue  # 正常等待：健康且可达，等引擎领取
+                    # Issue #5360：判死前复查 claimer 可认领性（与 _fail_task_pool_unclaimed
+                    # 同一把 _classify_unclaimed_reason 尺子）。仅 unclaimed（空闲引擎存在但
+                    # 无人拉取）给一次宽限；all_busy/capability_mismatch/physically_unreachable
+                    # 保持既有口径立即判死，不覆盖。
+                    _bucket = _classify_unclaimed_reason(
+                        c, _engine_ids, task_tag or "",
+                        repo_key=task_repo or "", task_user_id=task_uid or 0)
+                    _note = ""
+                    if _bucket == "unclaimed":
+                        _gd = _unclaimed_grace_decision(c, tid, "id")
+                        if _gd in ("granted", "waiting"):
+                            continue
+                        if _gd == "exhausted":
+                            _note = _UNCLAIMED_GRACE_EXHAUSTED_NOTE
                     log.warning(f"_check_stale_queued_tasks: task {tid} queued past hard window "
                                 f"({_STALE_QUEUED_HARD_THRESHOLD}s) with reachable pool -> fail (Issue #3635)")
                     _fail_task_pool_unclaimed(c, tid, _engine_ids, task_tag or "",
                                               waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
                                               repo_key=task_repo or "",
-                                              task_user_id=task_uid or 0)
+                                              task_user_id=task_uid or 0,
+                                              note=_note)
                     continue
                 # local-claimer 设计 §3.3：白名单全灭时按来源分流（显式绑定不降级，自动绑定放行）
                 _source = ""
