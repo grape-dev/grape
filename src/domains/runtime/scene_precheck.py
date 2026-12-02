@@ -358,11 +358,22 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
 
     available = _available_engines(existing)
     if not available:
-        _append_problem(
-            problems, cfg, "engine_all_offline", tag, [r["runtime_id"] for r in existing],
-            message=f"节点 {tag} 绑定的引擎全部离线或健康分不足："
-                    f"{[r['runtime_id'] for r in existing]}",
-            suggestion="启动引擎或重新选择在线机器后重试")
+        # Issue #5294：开关开启时「全部离线」文案会把「本机行被开关隐藏」误报成机器掉线，
+        # 用户按提示去启机器/选本机仍是同一个空池——只绑本机行时点明开关与替代路径。
+        from src.domains.runtime.engine.engine_select import (
+            disable_recognize_local_engine, is_local_direct_member)
+        _ids = [r["runtime_id"] for r in existing]
+        if disable_recognize_local_engine() and all(is_local_direct_member(r) for r in existing):
+            _append_problem(
+                problems, cfg, "engine_all_offline", tag, _ids,
+                message=f"节点 {tag} 仅绑定了本机直连引擎，而本机引擎识别已关闭"
+                        f"（disable_recognize_local_engine）：{_ids}",
+                suggestion="为该场景绑定 worker 引擎，或关闭 disable_recognize_local_engine 后重试")
+        else:
+            _append_problem(
+                problems, cfg, "engine_all_offline", tag, _ids,
+                message=f"节点 {tag} 绑定的引擎全部离线或健康分不足：{_ids}",
+                suggestion="启动引擎或重新选择在线机器后重试")
 
 def _check_skill(node: dict, tag: str, repo_key: str,
                  cfg: dict, problems: list, user_id: str = "") -> None:

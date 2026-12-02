@@ -2980,6 +2980,26 @@ def _engine_unavailable_reason_5294(hidden: bool | None = None) -> str:
     return msg
 
 
+def _no_remote_online_engine_5294() -> bool:
+    """Issue #5294：开关开启且全站已无任何「非本机」在线引擎（远端池为空）。
+
+    用于失败文案与广播池兜底的诚实判定：开关开启后本机直连行不再认领/执行，
+    「全站只剩本机在线行」等于没有可认领方——此时不能再报「引擎全部离线」或把任务
+    留在 queued（黑洞），必须点明开关并显式失败。
+    """
+    if not _local_engine_hidden_5294():
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT COUNT(*) FROM agent_runtimes "
+                      "WHERE status='online' AND credential_id<>0")
+            return int((c.fetchone() or [0])[0] or 0) == 0
+    except Exception as _e:
+        log.warning(f"Pipeline: remote online engine count failed (assume none): {_e}")
+        return False
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False) -> dict:
     """事件处理管道入口：归一化 → 路由 → 存储 → 返回结果
@@ -4438,7 +4458,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _scene_missing:
             _fail_event(seq, _scene_missing_failure_reason(_issue_scene, agent_type, repo_key))
         else:
-            _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+            _fail_event(seq, _engine_unavailable_reason_5294())
         return result
     # Plugin 模式 + engine_id=0：无主池任务（广播），多个引擎通过 claim_by_tag 竞争认领。
     # 非 direct 模式均走广播（queue_remote + auto）；仅 direct 模式走本机 direct（自动选引擎）。
@@ -4454,6 +4474,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
                             pool_engine_source=_pool_source)
         _reason_offline = f"场景绑定的引擎全部离线（scene={_issue_scene}, agent={agent_type}），请检查引擎在线状态"
+        # Issue #5294：开关开启后本机直连行不再参与派发/认领——若全站已无远端在线引擎，
+        # 「全部离线」与「请配置本机引擎」都是误导（用户照做仍拿到同一个空池），点明开关。
+        if _no_remote_online_engine_5294():
+            _reason_offline += ("；本机引擎识别已关闭（disable_recognize_local_engine），"
+                                "本机直连引擎不参与派发，请配置 worker 引擎后重派")
         # Issue #3790：场景未登记时不得归档成「引擎全部离线」，先报仓内不存在（原因码 scene_missing）
         if _scene_missing:
             _reason_offline = _scene_missing_failure_reason(_issue_scene, agent_type, repo_key)
@@ -4484,20 +4509,39 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     if engine_id == 0 and is_plugin_mode() and get_execution_mode() != EXEC_MODE_DIRECT:
         _be = backend or "opencode"
         # 智能推荐模式：强制限定 opencode 引擎认领（推荐任务轻量，opencode 最快）
+        _rec_no_claimant_5294 = False
         if _is_scene_recommend:
             try:
                 import json as _json
+                # Issue #5294：本机直连行（credential_id=0）在开关开启后停止认领，
+                # 广播池必须同源排除——否则任务写进池子无人认领，永停 queued。
+                _local_off_5294 = _local_engine_hidden_5294()
+                _excl_local_5294 = _auto_pick_excl_local_sql_5294(_local_off_5294)
                 with db_lock:
                     c = _rt_db.cursor()
-                    c.execute("SELECT id FROM agent_runtimes WHERE name='opencode' AND status='online'")
+                    c.execute("SELECT id FROM agent_runtimes WHERE name='opencode' "
+                              f"AND status='online'{_excl_local_5294}")
                     _oc_ids = [r[0] for r in c.fetchall()]
                 if _oc_ids:
                     _pool_engine_ids = _json.dumps(_oc_ids)
                     log.info(f"Pipeline (plugin broadcast): 智能推荐限定 opencode engines={_oc_ids}")
+                elif _local_off_5294 and _no_remote_online_engine_5294():
+                    # 无远端 opencode 且全站只剩本机在线行 → 「兜底放行」也是黑洞
+                    _rec_no_claimant_5294 = True
+                    log.warning("Pipeline (plugin broadcast): 智能推荐无远端可认领引擎 "
+                                "(disable_recognize_local_engine=on), seq=%s", seq)
                 else:
                     log.info("Pipeline (plugin broadcast): 智能推荐无 online opencode，不限定（兜底放行）")
             except Exception as _oe:
                 log.warning(f"Pipeline: 智能推荐 opencode 过滤失败: {_oe}")
+        if _rec_no_claimant_5294:
+            _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
+                                skill_path, skill_id, evt, issue_id, runtime_id or 0,
+                                pool_engine_source=_pool_source)
+            _fail_event(seq, "无可用引擎（engine_unavailable）：智能推荐任务无远端引擎可认领"
+                             "（本机引擎识别已关闭 disable_recognize_local_engine，"
+                             "本机直连引擎不参与派发），请配置 worker 引擎后重派")
+            return result
         log.info(f"Pipeline (plugin broadcast): engine_id=0 pool_tag={agent_type} pool_engine_ids={_pool_engine_ids} seq={seq}")
         if _be and seq > 0 and (skill_name or _is_scene_recommend):
             # local-claimer 设计：场景绑定 → 'scene'（#253 硬约束，全灭不降级）；

@@ -7908,10 +7908,20 @@ def event_issue_id_by_seq(repo_key: str, seq):
 
 
 def first_online_runtime():
-    """当前在线且健康的引擎 (id, name)，opencode/codearts 优先；无则 None。"""
+    """当前在线且健康的引擎 (id, name)，opencode/codearts 优先；无则 None。
+
+    Issue #5294：开关开启（不识别本机引擎）时排除本机直连行（``credential_id=0``）。
+    这是 A2A 派发 ``engine_id=0`` 自动选机的单一入口（``src/api/a2a_dispatch.py``）——
+    本机行在开关开启后已停止认领/执行，选中它等于把任务投进无人认领的黑洞，
+    因此这里与派发池、场景预检同源收敛：选不到即返回 None，由调用方显式报
+    engine_unavailable，绝不回退本机行。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    _excl = " AND credential_id<>0" if disable_recognize_local_engine() else ""
     with _any_cursor() as c:
         c.execute(
-            "SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 "
+            "SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1"
+            f"{_excl} "
             "ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END "
             "LIMIT 1")
         return c.fetchone()
