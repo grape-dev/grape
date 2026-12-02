@@ -45,6 +45,7 @@
 | 智能推荐广播池 | `event_pipeline` 智能推荐 opencode 池查询 | 开启时同一排除片段：本机行不进池；无远端可认领（全站仅本机在线）时显式失败，不落池等认领（避免永停 `queued`） |
 | 失败文案 | `event_pipeline` engine_unavailable / 场景全离线、`scene_precheck` engine_all_offline、`a2a_dispatch` auto-select 空集 | 开关态点明 `disable_recognize_local_engine` 并给替代路径（绑定 worker 引擎），不再只报「全部离线 / 请配置本机引擎」 |
 | 场景预检 | `scene_precheck._available_engines` | 复用 `hide_local_engine`，与派发池同尺：节点只绑本机引擎 → 预检不通过（不再「预检通过、派发空池」） |
+| 手动重派 | `runtime/routes/events.py` 三条重派分支（dispatched/running 池分支、queued 池分支、终态重建贴证） | 开关开启时选台只认 `credential_id > 0`：去掉「远端查不到 → 回退本机直连行」的兜底，旧的本机 `runtime_id` 绑定置 0；不再触发 `start_direct_agent` 本机直跑；无远端候选时 `runtime_id=0` 并输出点名开关的 `engine_unavailable` 告警 |
 
 ## 边界（V1 不做，已在 runtimes.md 记明）
 
@@ -63,4 +64,6 @@ env 变更需重启。回退：删键 / 置 `false` / 移除 env → 下一轮�
 
 `tests/runtime/test_issue_5294_disable_local_engine.py`：取值解析（含脏值/空串）、
 config 文件真读、读路径五点、派发档位与缓存翻转、写路径短路、驾驶舱空集、回退无重复行、
-A2A `first_online_runtime` 自动选机、智能推荐广播池与全本机空池显式失败、开关态失败文案。
+A2A `first_online_runtime` 自动选机、智能推荐广播池与全本机空池显式失败、开关态失败文案；
+重派入口（dispatched/running + queued + 旧本机绑定）开关态不回退本机、不直跑
+（`tests/runtime/test_issue_5294_redispatch_local_fallback.py`）。
