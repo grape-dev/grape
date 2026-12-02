@@ -39,6 +39,9 @@ jobs:
           node tests/js/test_issue_205_beta_apply_persist.js
           node tests/js/test_issue_4919_agent_event_search_restore.js
           node tests/js/test_chat_dedupe_empty_task_id.js
+          # Issue #4481 补修：内联 handler 必须挂在 window.app 导出表上
+          # （线上事故：申请内测弹窗 app.sendBetaApplyCode is not a function）
+          node tests/js/test_beta_apply_inline_handlers.js
       - name: Boot watchdog login-state guard (tests/js)
         # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
         # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
