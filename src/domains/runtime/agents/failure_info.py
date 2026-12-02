@@ -435,7 +435,8 @@ def _retry_fields(error_class: str = "", message: str = "", exit_code=None,
     """解析可重试提示字段。
 
     显式 error_class 优先；否则按错误文案复用 transient_retry 分类器推断。
-    推断失败时不写字段（前端走旧文案降级，不误报可重试）。
+    未命中具体错误类时按 task_failure 口径落 retryable=false 与人工介入建议；
+    无可判定文案时仍会写 retryable=false（前端按既有失败卡片渲染，不误报可重试）。
     """
     _ec = str(error_class or "").strip()
     _hints: dict = {}

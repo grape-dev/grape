@@ -264,6 +264,17 @@ def test_resolve_failure_retry_record_covers_quota_exhausted():
     assert rec["attempts"] == 1 and rec["max"] == 1
 
 
+def test_finalize_entrypoints_reuse_resolve_failure_retry_record():
+    """AGENTS §5：三处收尾入口须复用单一筛选实现（源级守卫随实现迁移）。"""
+    import inspect
+    from src.domains.runtime.engine import direct_executor
+    from src.domains.runtime.engine.service import complete_task, fail_task
+    for fn in (direct_executor._resolve_failure_retry_info, complete_task, fail_task):
+        src = inspect.getsource(fn)
+        assert "resolve_failure_retry_record(" in src, (
+            f"{fn.__module__}.{fn.__name__} 应复用 resolve_failure_retry_record()")
+
+
 def test_parse_retryable_string_false_is_false():
     """字符串 "false" 不得被 bool() 误判为 True。"""
     from src.domains.runtime.agents.failure_info import parse_failure_info
