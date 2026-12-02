@@ -129,6 +129,30 @@ def is_worker_or_api_key(user: dict | None) -> bool:
     return auth_type_of(user) in (SESSION_TOKEN, API_KEY)
 
 
+def session_can_write_repo(user: dict | None, target_repo: str) -> bool:
+    """repo 作用域会话（tk_/tko_）能否写目标仓库——写侧仓库域的**单一判定源**。
+
+    规则（fail-closed）：
+    - 绑定仓库为空 → False（签发出空绑定的 token 不代表通吃）；
+    - 目标仓与绑定仓经 `same_repo_key` 归一后相等才放行（大小写、provider 前缀都不敏感，
+      所以 `github:o/r` 的会话写不了 `gitcode:o/r` 的同名仓）；
+    - 目标是无前缀 `owner/repo` 时按绑定仓的 provider 补齐——agent 传的通常是
+      `$REPO_FULL_NAME`（无前缀），不补齐会把合法调用误判成跨仓。
+
+    调用方：`skills upload` / `skills update` 等「会话写技能包」入口共用，别再各写一份比较。
+    """
+    from src.kernel.repo_key import same_repo_key
+
+    bound = bound_repo_key(user)
+    target = str(target_repo or "").strip()
+    if not bound or not target:
+        return False
+    if ":" not in target:
+        prefix = bound.split(":", 1)[0] + ":" if ":" in bound else ""
+        target = prefix + target
+    return same_repo_key(bound, target)
+
+
 def is_internal(user: dict | None) -> bool:
     """是否为平台内部调用（autopilot / org dispatch）。"""
     return auth_type_of(user) == INTERNAL
