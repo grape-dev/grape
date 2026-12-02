@@ -22,7 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing import Any, Literal
 
 from src.api.deps import get_current_user_or_api_key
-from src.api.auth_caps import (ISSUE_COMMENT, PR_COMMENT, PR_CREATE, REPO_READ, auth_type_of,
+from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMMENT, PR_CREATE,
+                                REPO_MERGE, REPO_READ, auth_type_of,
                                 SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
                                 has_scope, is_worker_session)
 from src.api.session_repo_scope import (
@@ -63,6 +64,15 @@ _TAKEOVER_ALLOWED_MUTATIONS = (
     ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$"), PR_COMMENT),
     ("POST", re.compile(r"/issues/[^/]+/comments$"), ISSUE_COMMENT),
     ("PATCH", re.compile(r"/issues/[^/]+/comments/[^/]+$"), ISSUE_COMMENT),
+    # 端到端全 AI（安全 owner 裁决放行）：三个治理动作按「动作级 scope + 端点侧本任务绑定」开放。
+    # 注意只挂**专用/字段受限**的端点，不放开 PATCH 的通用 state 通道（state=reopen 仍拒）：
+    # - POST /issues/{n}/close：关闭能力走专用端点，端点内 _release_guard_reject 绑定本任务 Issue；
+    # - PATCH /issues/{n}：端点内只允许 labels/assignee/milestone_id + 正文**只追加**，不改 state；
+    # - PUT /pulls/{n}/merge：端点内要求 PR 关联本任务 Issue、非本任务自建（禁止自审自合），
+    #   并沿用现有的 QA 结论门禁 / merge readiness / 冲突标记扫描。
+    ("POST", re.compile(r"/issues/[^/]+/close$"), ISSUE_CLOSE),
+    ("PATCH", re.compile(r"/issues/[^/]+$"), ISSUE_WRITE),
+    ("PUT", re.compile(r"/pulls/[^/]+/merge$"), REPO_MERGE),
 )
 
 
@@ -966,6 +976,80 @@ def _capability_guard(owner: str, repo: str, user: dict, provider: str, capabili
     from src.kernel.repo_key import to_repo_key
 
     check_session_capability(user, to_repo_key(f"{provider}:{owner}/{repo}"), capability)
+
+
+# ── 端到端全 AI：agent 治理写动作的端点侧守卫（安全 owner 裁决放行）─────────────
+# 权限表（auth_caps.SCOPES）只回答「这个动作有没有登记」；下面这组函数回答
+# 「这一步在这个目标上能不能做」：目标必须是本任务所属 Issue / 本链 PR、正文只允许
+# 追加、state 变更与「自己建自己合」一律拒绝。拒绝都抛结构化 403，由 agent 直接收敛。
+
+def _is_agent_caller(user: dict | None) -> bool:
+    """非「人」通道（tk_/tko_/未知类型）按 agent 治理规则收紧；JWT/API Key 放行。"""
+    return not has_capability(user, USER_SCOPE)
+
+
+def _agent_write_error(code: str, message: str, **extra) -> HTTPException:
+    """agent 治理写拒绝的统一形状（error_code + 可执行降级路径）。"""
+    detail = {"code": 403, "error_code": code, "message": message}
+    detail.update(extra)
+    return HTTPException(status_code=403, detail=detail)
+
+
+def _agent_issue_state_denied(number) -> HTTPException:
+    return _agent_write_error(
+        "issue_state_denied",
+        f"会话 token 不能通过 PATCH 改 Issue #{number} 的 state：关闭请走专用端点 "
+        f"`grape git-repo issues close`；reopen 属治理动作，仍需用户级凭据。",
+        degradation=f"关闭用 `grape git-repo issues close --owner … --repo … --number {number}`；"
+                    f"重开请维护者用用户级凭据操作。")
+
+
+def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
+    """正文只追加：新正文必须以当前正文为前缀（换行/尾空白归一后比较）。"""
+    _norm = lambda s: (s or "").replace("\r\n", "\n").rstrip()  # noqa: E731
+    if not _norm(new_body).startswith(_norm(current_body)):
+        raise _agent_write_error(
+            "issue_body_append_only",
+            "会话 token 只能追加 Issue 正文，不能改写或删除既有内容（防止覆盖用户原文）。"
+            "需要重写正文时请人工或以用户级凭据执行。",
+            degradation="把新增内容追加到正文尾部；重排/删改请人工执行。")
+
+
+def _agent_self_merge_denied(number) -> HTTPException:
+    return _agent_write_error(
+        "agent_self_merge_denied",
+        f"PR #{number} 由当前任务创建，同一任务不得合并自己产出的 PR（禁止自审自合）。"
+        f"合并应由链上的独立棒位（qa/sre）或维护者执行。",
+        degradation="把合并动作交给独立棒位或维护者；本任务继续做实现/修复。")
+
+
+def _pr_linked_issue_nums(pr_detail) -> list[int]:
+    """PR 关联 Issue 号（显式 issues 关联优先，无则回退 body 里的 #N 主语过滤）。"""
+    _nums: list[int] = []
+    if isinstance(pr_detail, dict):
+        _linked = pr_detail.get("issues")
+        if isinstance(_linked, list):
+            for _it in _linked:
+                _n = _it.get("number") if isinstance(_it, dict) else None
+                if isinstance(_n, int) and _n > 0:
+                    _nums.append(_n)
+        if not _nums:
+            from src.domains.runtime.vcs.issue_ref_filter import extract_related_issue_nums
+            _nums = extract_related_issue_nums(
+                str(pr_detail.get("body") or pr_detail.get("description") or ""))
+    return list(dict.fromkeys(_nums))
+
+
+def _pr_origin_task(provider: str, owner: str, repo: str, number) -> str:
+    """台账里这条 PR 由哪个任务创建；查不到（存量/外部 PR）返回空串。"""
+    try:
+        from src.kernel.outbound_ledger import origin_task_of
+        from src.kernel.repo_key import to_repo_key
+        return origin_task_of(provider, to_repo_key(f"{owner}/{repo}", provider),
+                              "pr", str(number))
+    except Exception as _e:  # noqa: BLE001 - 台账是旁证，查不到不阻断
+        log.warning(f"merge self-merge check skipped (ledger lookup failed): {_e}")
+        return ""
 
 
 def _bot_fallback_enabled() -> bool:
@@ -2957,6 +3041,11 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     _release_guard_reject(user, operation=f"issues update #{number}", target_issue=number,
                           body=_body, allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
+    # 端到端全 AI：agent 只能改元数据 + 追加正文；state 变更与正文改写在本端点拒绝
+    # （关闭走 /issues/{n}/close 专用端点；reopen 属治理动作仍需用户级凭据）。
+    _is_agent = _is_agent_caller(user)
+    if _is_agent and str(body.state or "").strip():
+        raise _agent_issue_state_denied(number)
     # Issue #4318：更新前读回当前 body——回填原文（与现值一致）时跳过 body 字段，
     # 只提交元数据，避免整体覆盖语义下水印 `<!-- grape-auto-comment -->` 逐次叠加。
     _pre_issue = None
@@ -2972,6 +3061,16 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
             _pre_issue = None
         if isinstance(_pre_issue, dict) and _pre_issue.get("body") == _body:
             _body = ""
+        # 端到端全 AI：正文只追加——读回失败（拿不到现值）时 fail-closed 拒绝，
+        # 否则无法证明「没覆盖用户原文」。元数据写入不受影响。
+        if _is_agent and _body:
+            if not isinstance(_pre_issue, dict) or "body" not in _pre_issue:
+                raise _agent_write_error(
+                    "issue_body_readback_required",
+                    f"会话 token 追加正文前必须能读回 Issue #{number} 的当前正文（本次读回失败），"
+                    f"无法校验「只追加」，已拒绝。可稍后重试，或改为只写元数据。",
+                    degradation="重试；持续失败请人工以用户级凭据写正文。")
+            _agent_issue_body_append_only(str(_pre_issue.get("body") or ""), _body)
     # 标记追加幂等：精确匹配完整标记串，body 已含则不再追加（Issue #4318）。
     if _body and "<!-- grape-auto-comment -->" not in _body:
         _body = _body + "\n<!-- grape-auto-comment -->"
@@ -3171,6 +3270,16 @@ def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(g
     - GitCode：PATCH body 必填 repo+title、state 值为 close（reopen/close），title 需先 GET 取回。
     """
     _capability_guard(owner, repo, user, p, CAP_ISSUES_UPDATE)
+    # 端到端全 AI：关闭是治理动作，只允许关「本任务所属 Issue」。
+    # 绑定复用 release_guard（Issue #2225/#4933 同一口径：同链/跨单显式授权仍可放行），
+    # 与 PATCH 的 state 通道分开——agent 没有改 state=reopen 的能力。
+    _release_guard_reject(user, operation=f"issues close #{number}", target_issue=number,
+                          owner=owner, repo=repo, provider=p)
+    if _is_agent_caller(user):
+        log.info(
+            "agent issue close: repo=%s issue=%s agent_type=%s task=%s",
+            f"{owner}/{repo}", number, str((user or {}).get("agent_type") or ""),
+            str((user or {}).get("session_key") or ""))
     from src.domains.runtime.vcs.api_client import VcsApiClient
     client = VcsApiClient(p, _repo_token(owner, repo, user, p), owner, repo)
     resp = client.close_issue(number)
@@ -3615,6 +3724,7 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
         from src.kernel.repo_key import to_repo_key
         record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr", extract_content_id(resp, "issue"),
                         issue_number=extract_content_id(resp, "issue"),
+                        origin_task=str((user or {}).get("session_key") or ""),
                         content_hash=content_hash_md5(_body) if _body else "")
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull) failed: {_e}")
@@ -3895,6 +4005,19 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     _repo_key = f"{owner}/{repo}"
     # Issue #1739 审查：PR 详情只取一次，base 快照与 QA 门禁复用同一响应。
     _pr_detail = _fetch_pull_detail(owner, repo, number, p, _token)
+    # 端到端全 AI：agent 合并先过「本链绑定 + 禁止自审自合」两道，再走既有门禁
+    # （QA 结论 / merge readiness / 冲突标记扫描对人机一致生效，不因放开权限而放宽）。
+    if _is_agent_caller(user):
+        _release_guard_reject(user, operation=f"pulls merge #{number}",
+                              related_issue_nums=_pr_linked_issue_nums(_pr_detail),
+                              owner=owner, repo=repo, provider=p)
+        _origin = _pr_origin_task(p, owner, repo, number)
+        if _origin and _origin == str((user or {}).get("session_key") or ""):
+            raise _agent_self_merge_denied(number)
+        if not _origin:
+            log.warning("agent merge without ledger origin_task (legacy/external PR): "
+                        f"repo={owner}/{repo} pr={number} "
+                        f"task={(user or {}).get('session_key') or ''}")
     # PR #874 审查修正：合入前记录 base 分支 sha（post-merge compare 扫描的起点）
     _base_info = {"ref": "", "sha": ""}
     _base = (_pr_detail or {}).get("base") if isinstance(_pr_detail, dict) else None

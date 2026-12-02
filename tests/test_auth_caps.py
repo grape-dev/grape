@@ -15,7 +15,8 @@ import pytest
 from fastapi import HTTPException
 
 from src.api.auth_caps import (
-    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, PR_CREATE, REPO_MERGE, REPO_SESSION,
+    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, ISSUE_CLOSE, ISSUE_WRITE, PR_CREATE,
+    REPO_MERGE, REPO_SESSION,
     REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_api_key,
     is_internal, is_jwt_or_api_key, is_worker_or_api_key, is_worker_session,
     session_can_write_repo,
@@ -117,12 +118,23 @@ class TestInteractiveGuard:
 class TestActionScopes:
     """S-2：动作级 scope 必须比四能力位更细。"""
 
-    @pytest.mark.parametrize("auth_type", ["session_token", "takeover"])
-    def test_agents_can_create_pr_and_push_but_not_merge(self, auth_type):
-        u = _user(auth_type)
+    def test_worker_session_can_create_pr_push_and_act_on_own_issue(self):
+        """端到端全 AI：tk_ 登记了关单/元数据写/合并三个动作（端点侧仍绑本任务目标）。"""
+        u = _user("session_token")
+        assert has_scope(u, PR_CREATE) is True
+        assert has_scope(u, REPO_PUSH) is True
+        assert has_scope(u, REPO_MERGE) is True
+        assert has_scope(u, ISSUE_WRITE) is True
+        assert has_scope(u, ISSUE_CLOSE) is True
+
+    def test_takeover_cannot_merge_or_close(self):
+        """接管会话（tko_）仍只做建 PR/评论：治理写不随 tk_ 一并放开。"""
+        u = _user("takeover")
         assert has_scope(u, PR_CREATE) is True
         assert has_scope(u, REPO_PUSH) is True
         assert has_scope(u, REPO_MERGE) is False
+        assert has_scope(u, ISSUE_WRITE) is False
+        assert has_scope(u, ISSUE_CLOSE) is False
 
     @pytest.mark.parametrize("auth_type", ["api_key", "jwt"])
     def test_users_can_merge_but_not_agent_actions(self, auth_type):
