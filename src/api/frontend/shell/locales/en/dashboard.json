@@ -202,6 +202,7 @@
   "scene_pin": "Pin",
   "scene_pinned": "Pinned",
   "scene_unpin": "Unpin",
+  "scene_unpinned": "Unpinned",
   "scene_pin_failed": "Pin failed: {{msg}}",
   "host_missing_prefix": "Missing: ",
   "host_step_prefix": "Failed step: ",

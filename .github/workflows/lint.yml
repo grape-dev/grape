@@ -38,6 +38,7 @@ jobs:
           node tests/js/test_issue_4931_default_repo_entry.js
           node tests/js/test_issue_205_beta_apply_persist.js
           node tests/js/test_issue_4919_agent_event_search_restore.js
+          node tests/js/test_chat_dedupe_empty_task_id.js
       - name: Boot watchdog login-state guard (tests/js)
         # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
         # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
@@ -57,6 +58,11 @@ jobs:
         # searchable picker component; the related repository picker must group
         # options by provider so the origin stays visible.
         run: node tests/js/test_issue_4372_branch_prefix_filter.js
+      - name: Scene display name and pin toggle guard (tests/js)
+        # Pipeline page must show the scene display name resolved by the backend,
+        # and the dashboard scene list must render the repo-shared pin flag with a
+        # working toggle (state only changes after the pin request succeeds).
+        run: node tests/js/test_scene_display_name_and_pin.js
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。
@@ -103,6 +109,21 @@ jobs:
           python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
                             tests/insight/test_pr1077_observability_endpoints.py \
                             tests/api/test_frontend_cache_version_ratchet.py
+      - name: Four-process runs contract + gateway mapping regression (issue #5182)
+        # PR #2687 QA 复审 Required：新增用例此前只在本地跑，CI 无入口。本步骤让
+        # 「生产合并门禁（enforce_contract_integrity）/ worker 挂载面 / 三份在用网关
+        # 模板 /api/runs → worker」在 PR 上可直接复算，且合入后持续防「只挂 legacy」
+        # 回归。第二轮复审后用例改走 deploy_preflight 注释感知解析器（防整块注释绕过），
+        # 一并把 preflight 上游/在场性套件纳入同步防分叉。
+        run: |
+          python -m pytest -q tests/api/test_contract_groups_cover_baseline.py \
+                            tests/test_deploy_preflight_upstream.py
+      - name: Skill name resolution default-safe guard
+        # 按名解析默认只认 repo→official（allow_user 默认 False）：AST 门禁拦住
+        # 「带 user_id 却不声明 allow_user」的新调用点，行为用例钉住三档同名的取舍
+        # 与展示层/派发同口径。此前只在本地跑，CI 无入口，合入后回归不可见。
+        run: |
+          python -m pytest -q tests/mgmt/test_skill_priority_default_safe.py
       - name: OpenAPI contract copy integrity regression
         # 库内契约副本（/static/openapi.json 下载源）此前只比路径集合，一次误提交的
         # 重生成副本「409 个 path 不变、schema 从 207 掉到 46、116 处 $ref 悬空」照样全绿。
@@ -133,6 +154,12 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3923_worktree_head_and_attribution.py \
                             tests/runtime/test_repogit.py
+      - name: Claim health gate lock discipline regression
+        # 认领健康闸的口径（锁外判定、每轮一次、按引擎 TTL 缓存、异常 fail-closed）只靠
+        # 行为用例守护：没有 CI 入口时，把判定重新放回 db_lock 内也照样全绿。
+        run: |
+          python -m pytest -q tests/runtime/test_claim_health_gate_lockfree.py \
+                            tests/runtime/test_claim_candidates_lockfree.py
       - name: Issue ident grouping (provider + full ident) regression (issue #4341)
         # Issue #4341 QA 审查（Required）：新增 tests/runtime/test_issue_4341_ident_grouping.py
         # 与受影套件此前未接入任何 CI workflow，PR 的「新用例全绿 / 零新增失败」无法在 CI
@@ -829,3 +856,12 @@ jobs:
           python -m pytest -q tests/runtime/test_5126_codearts_acp_probe_registration_guard.py \
                             tests/api/test_5126_engines_meta_invalid_visibility.py \
                             tests/engine_contract/test_L0_metadata.py
+
+      - name: "Sandbox provider configs list regression (issue #5011)"
+        # Issue #5011：GET /api/settings/sandbox-provider-configs 在库中存在 Provider 配置时
+        # 恒 500（SELECT 9 列却读 r[9] 越界）。本步骤守住三条不变量：9 列结果不越界且
+        # provider_uid 取自第 9 列、对外 provider == platform 语义、旧库缺 provider_uid 列
+        # 降级为空串（不得变成 SQL no such column）。新增用例只在本地跑过时 CI 无入口，
+        # 合入后同一下标漂移会静默回到 500。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_5011_provider_configs.py

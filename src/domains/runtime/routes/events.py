@@ -259,6 +259,12 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         _a2a_sha_echo = build_event_sha_echo(payload)
     except Exception as _sha_echo_e:
         log.warning(f"event detail a2a sha echo failed seq={seq}: {_sha_echo_e}")
+    # Issue #4913：附件清单读侧归一化（排序/去重/统一 url-name-size 键），
+    # 不改写 events.payload 存量形状，避免破坏按字符串读取的历史消费方。
+    if isinstance(payload, dict) and isinstance(payload.get("attachments"), (list, tuple)):
+        from src.kernel.time_utils import canonical_attachments
+        payload = dict(payload)
+        payload["attachments"] = canonical_attachments(payload["attachments"])
 
     # Issue #4366：处理记录从 append-only 子表读（<=256KB/<=500 条），并与旧列合并
     from src.domains.runtime.event_store import get_agent_logs
@@ -1480,9 +1486,10 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         skill=old.get("skill") or "",
         skill_id=old.get("skill_id") or 0,
         # Issue #4040：重派沿用旧任务的按名解析口径（场景任务 False 不得在重派时
-        # 退回默认 True 重新绑定同名个人技能）。
+        # 退回默认 True 重新绑定同名个人技能）。缺列/无值按默认安全方向取 0
+        # （只认 repo→official）——个人档必须显式开启，与 resolve_skill_id 同向。
         allow_user=bool(int(old.get("skill_allow_user")
-                            if old.get("skill_allow_user") is not None else 1)),
+                            if old.get("skill_allow_user") is not None else 0)),
         prompt=old.get("prompt") or "",
         cwd=cwd,
         runtime_session_id=old.get("runtime_session_id") or "",

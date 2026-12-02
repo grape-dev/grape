@@ -202,6 +202,7 @@
   "scene_pin": "置顶",
   "scene_pinned": "已置顶",
   "scene_unpin": "取消置顶",
+  "scene_unpinned": "已取消置顶",
   "scene_pin_failed": "置顶操作失败: {{msg}}",
   "host_missing_prefix": "缺失项：",
   "host_step_prefix": "失败步骤：",

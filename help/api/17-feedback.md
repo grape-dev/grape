@@ -64,10 +64,10 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 
 ## GET /api/feedback/mine — 我的反馈列表
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
-> CLI：`grape feedback mine [--page 0] [--size 10]`
+> CLI：`grape feedback mine [--page 1] [--size 10]`
 
-| Query | `page`（默认 0）`size`（默认 10，≤100） |
-| 出参 | `{items:[{id,category,title,description,attachment_url,attachment_name,status,priority,handler_name,handler_remark,created_at,updated_at,source,skill_name,issue_url,issue_number,client_channel,plugin_version,client_os}], total, page, total_pages}` |
+| Query | `page`（**1-based，默认 1，合法范围 `1..total_pages`**；`page=0` → 422，越界 page 返回空列表）`size`（默认 10，≤100） |
+| 出参 | `{items:[{id,category,title,description,attachment_url,attachment_name,status,priority,handler_name,handler_remark,created_at,updated_at,source,skill_name,issue_url,issue_number,client_channel,plugin_version,client_os}], total, page, total_pages}`（`page` 回显请求页，1-based；`total_pages` 为页数，即合法页范围 `1..total_pages`） |
 | 返回 | 200；401 未认证 |
 
 ## GET /api/feedback/context/{event_seq} — 反馈上下文
@@ -98,7 +98,7 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 
 | 端点 | 说明 |
 |------|------|
-| `GET /api/feedback/list?status=&category=&search=&source=user|agent&channel=&os=&plugin_version=&page=&size=` | 管理列表（含 source 筛选、skill/issue 列、客户端上下文三过滤 + 0 基分页；出参回传 `client_channel`/`plugin_version`/`client_os`） |
+| `GET /api/feedback/list?status=&category=&search=&source=user|agent&channel=&os=&plugin_version=&page=&size=` | 管理列表（含 source 筛选、skill/issue 列、客户端上下文三过滤；出参回传 `client_channel`/`plugin_version`/`client_os`）；分页 **0-based**（`page` 默认 0，合法范围 `0..ceil(total/size)-1`），与本文件其余 1-based 列表不同，迁移管理台时注意 |
 | `PUT /api/feedback/{fid}/status` | 状态流转（handler_name 取 admin token username） |
 | `GET /api/feedback/stats` | 统计（byStatus / byCategory / bySource / byChannel / byOs / byPluginVersion） |
 

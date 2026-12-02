@@ -2973,7 +2973,9 @@ def runtime_task_messages(task_id: str, body: MessagesBody, credential_id: int =
     # 直接采用实际落库回执，异步路径返回预约范围（实际范围以服务端落库日志为准）
     _count = sum(1 for m in (body.messages or []) if isinstance(m, dict))
     _seq_start = service.peek_next_seq(task_id)
-    _receipt = service.enqueue_async_report("messages", task_id, body.messages, seq_start=_seq_start)
+    # 2026-12-01 db_lock 排队事故：任务行已在上面读到，透传复用（同步兜底不再二次读）。
+    _receipt = service.enqueue_async_report("messages", task_id, body.messages,
+                                            seq_start=_seq_start, task=task)
     if isinstance(_receipt, dict) and _receipt.get("count"):
         return {"status": "ok", **_receipt}
     return {"status": "ok", "count": _count, "seq_start": _seq_start,

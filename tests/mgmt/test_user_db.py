@@ -235,8 +235,10 @@ class TestSkills:
         try:
             sname = "res_%s" % uuid.uuid4().hex[:4]
             udb.create_skill(u["id"], sname, "vod")
-            # user scope: 用 user_id 参数查
-            sid = udb.resolve_skill_id(sname, user_id=str(u["id"]))
+            # user scope：个人档默认不参与名字解析（allow_user 默认 False）
+            assert udb.resolve_skill_id(sname, user_id=str(u["id"])) == 0
+            # 个人上下文显式 allow_user=True 才命中
+            sid = udb.resolve_skill_id(sname, user_id=str(u["id"]), allow_user=True)
             assert sid and sid > 0
             # 旧 owner_id 兼容（非空时作为 repo_key 回退，user scope 查不到）
             assert udb.resolve_skill_id(sname, owner_id=str(u["id"])) == 0

@@ -1305,7 +1305,11 @@ def get_skill_detail_by_id(skill_id: Annotated[str, Path(description="技能 id 
     if not _raw.isdigit():
         from src.domains.mgmt.user.db import resolve_skill_id
         _repo_key = _resolve_repo_key(repo) if repo else ""
-        _sid = resolve_skill_id(_raw, repo_key=_repo_key, user_id=str(user.get("id", "")))
+        # 用户自助按名查技能保留「本人 user 技能 > 可见 repo 技能 > official」语义
+        # （接口文档即此口径），故显式 allow_user=True；resolve_skill_id 默认只看
+        # repo→official，避免共享配置通道被同名个人档污染。
+        _sid = resolve_skill_id(_raw, repo_key=_repo_key,
+                                user_id=str(user.get("id", "")), allow_user=True)
         if not _sid:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
         skill_id = _sid

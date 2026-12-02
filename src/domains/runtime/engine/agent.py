@@ -4081,6 +4081,21 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # 自动重试时加载注入续跑上下文（见下方 resume 段）。成功/异常路径随 dispose 清理。
     from src.domains.runtime.engine.checkpoint import TaskCheckpoint
     _ckpt = TaskCheckpoint(tid)
+    # Issue #5165：快照携带可续跑工作快照（worktree diff / todo / 最后步骤），
+    # 超时收尾 result 与重试续跑上下文共用同一份 progress_snapshot。
+    # 复审：计数由流式事件实时累计（executor 的 step_start/tool_use），不再写死 0；
+    # 读取走 TaskCheckpoint 公共访问器，不再耦合 ``_ckpt._events`` 私有属性。
+    _progress_counts = {"step": 0, "tool": 0}
+    try:
+        from src.domains.runtime.engine.timeout_policy import build_progress_snapshot
+
+        def _progress_provider(_ckpt=_ckpt, _cwd=cwd, _counts=_progress_counts):
+            return build_progress_snapshot(
+                _cwd, _ckpt.recent_text(), _counts["step"], _counts["tool"])
+
+        _ckpt.set_snapshot_provider(_progress_provider)
+    except Exception as _spe:
+        log.warning(f"task {tid}: progress snapshot provider skipped: {_spe}")
     _res.track_checkpoint(_ckpt)
     # Register known tmp patterns for cleanup on any exit path
     for pat in [
@@ -4139,11 +4154,27 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # setdefault 语义：上层 env_extra / fresh_env 已显式设置（手动调参）时不覆盖。
     # 注入到局部 env dict（并发安全，不写 os.environ 避免 async 交错竞态，见 L1774 注释），
     # 经 env_extra → stream_agent env.update(env_extra) → 各 backend 读 env 生效。
-    _ag_silent = _AGENT_SILENT_TIMEOUTS.get((task.get("agent_type") or "").lower())
-    if _ag_silent:
-        env.setdefault("AGENT_SILENT_WINDOW", str(_ag_silent))
-        env.setdefault("HERMES_SILENT_TIMEOUT", str(_ag_silent))
-        env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_ag_silent))
+    # Issue #5165：超时/心跳策略单一来源（timeout_policy）优先——先解析再注入，
+    # 档位倍率（standard 1x / long 2x / xlong 3x / max 4x）真实驱动 worker 静默窗口
+    # 与任务超时；worker(executor)/ACP 全局超时/scheduler 读同一口径。
+    # setdefault 不覆盖 env_extra 显式手动调参（任务级 env 最高优先，且不乘档位）。
+    # Issue #5165（QA 复审 S1）：以 os.environ 为底叠加任务 env 解析——否则部署级
+    # RUNTIME_TASK_TIMEOUT/AGENT_SILENT_WINDOW 在注入路径被忽略，看门狗（读
+    # os.environ）与实际注入值同任务两套值。注入逻辑抽到 timeout_policy 单一实现，
+    # 避免 agent.py / cloud_worker.py 双写漂移（QA 五轮 S2）。
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tp
+        _policy = _tp.apply_policy_env(env, task=task)
+    except Exception as _pe:
+        _policy = None
+        log.warning(f"task {tid}: timeout policy inject skipped: {_pe}")
+    if _policy is None:
+        # 策略解析失败时的旧链路兜底（不应发生；保留差异化静默超时）。
+        _ag_silent = _AGENT_SILENT_TIMEOUTS.get((task.get("agent_type") or "").lower())
+        if _ag_silent:
+            env.setdefault("AGENT_SILENT_WINDOW", str(_ag_silent))
+            env.setdefault("HERMES_SILENT_TIMEOUT", str(_ag_silent))
+            env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_ag_silent))
     # Issue #2225：会话级唯一暂存目录——平台已下发路径则创建校验；缺失/不可写时回退
     # mktemp -d 并告警，禁止静默退回固定名 /tmp/opencode/body.md。
     try:
@@ -4255,6 +4286,22 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                         _obj.cwd = cwd
                     except Exception:
                         pass
+            # Issue #5161 QA R2：AGENTS.md 修复必须在 claim/执行侧的本机工位完成——
+            # 远端 worker 的 cwd 按 _remap_cwd 落到各自 home，调度宿主预检准备的
+            # 目录不共享。复用 repogit 对象库读取（bare 基线无工作树文件）。
+            if _wt:
+                try:
+                    _ag = repogit.ensure_agents_md_present(
+                        cwd, source_dirs=(repogit.repo_base_dir(_wt_repo_key),),
+                        token=_get_task_token(task))
+                    if _ag.get("restored"):
+                        log.info(f"task {tid}: restored AGENTS.md at claim/execution side "
+                                 f"(source={_ag.get('source') or '-'})")
+                    elif _ag.get("base_has") and not _ag.get("present"):
+                        log.warning(f"task {tid}: AGENTS.md missing and restore failed: "
+                                    f"{_ag.get('detail') or '-'}")
+                except Exception as _ag_e:
+                    log.warning(f"task {tid}: AGENTS.md claim-side repair failed: {_ag_e}")
             # Issue #3713：建树没成且凭据侧不可用 → 把 stage 带进 task errors 并阻断，
             # 不再放任 agent 以「git 元数据只读」自述降级、零交付仍 completed。
             if not _wt:
@@ -4427,6 +4474,13 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 log.warning(f"task {tid}: {_gw_msg}")
     except Exception as _gwe:
         log.warning(f"task {tid}: git write context inject failed: {_gwe}")
+    # Issue #5044：任务进入执行态 → 在工作区写租约（含 .skills 物化期）。巡检/僵尸
+    # 回收读取租约，执行期一律跳过；任务终态清理（_cleanup_task_workdir）时释放。
+    if _wt:
+        try:
+            repogit.begin_workspace_lease(_wt, task_id=tid, owner=_wt_agent)
+        except Exception as _lease_e:
+            log.warning(f"task {tid}: workspace lease write failed {_wt}: {_lease_e}")
     # Issue #607：技能物化块提取为 _materialize_worker_skill（可单测）；物化失败分支
     # 向 .skills/<skill>/ 写入 FALLBACK.md 降级指引 + log.warning 结构化留痕。
     prompt = _materialize_worker_skill(task, env, prompt, skill_dir)
@@ -4548,6 +4602,14 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         ):
             if evt_type == "done":
                 done = data
+                # Issue #5165 AC5：消费 executor 产出的权威 progress_snapshot
+                # （worktree diff/todo/真实计数），落进 checkpoint 供超时/重试续跑读取。
+                try:
+                    if isinstance(data, dict):
+                        _ckpt.record_snapshot(data.get("progress_snapshot"))
+                    _ckpt.flush()
+                except Exception:
+                    pass
                 continue
             # 流式引擎的用量(目前只有 codex)随事件带出，喂给采集器
             _usage_col.feed(evt_type, data)
@@ -4573,6 +4635,12 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             batch.append({"type": evt_type, "data": data if not isinstance(data, str) else data})
             # Issue #516 M2：进度快照——喂流式事件（内存 tail + 周期原子落盘）
             try:
+                # Issue #5165：真实步数/工具数（executor 的 step_start/tool_use）随快照上报，
+                # 不再写死 0；provider 读公共访问器，避免耦合私有 _events。
+                if evt_type == "step_start":
+                    _progress_counts["step"] += 1
+                elif evt_type == "tool_use":
+                    _progress_counts["tool"] += 1
                 _ckpt.feed(evt_type, data)
             except Exception:
                 pass  # 快照是尽力而为的优化，绝不影响主执行链路
@@ -5190,12 +5258,18 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 hermes_active_tids.add(tid)
 
             async def _wrap_inner(t=task, _tid=tid, s=sid, e=engine_by_rid.get(rid, "")):
-                # Issue #516 M1：超时上限配置化——读取链 per-skill > per-repo > agent 默认
-                # （coding=7200）> 全局 env RUNTIME_TASK_TIMEOUT > 3600，见 src/domains/runtime/engine/task_timeout.py。
-                # （#470 任务级 env_extra 优先语义已包含：链条第 1 优先级即任务级显式 env。）
-                from src.domains.runtime.engine.task_timeout import (resolve_task_timeout, timeout_retry_count,
+                # Issue #516 M1 / #5165：超时上限单一来源见 timeout_policy.resolve_policy——
+                # 任务 env > per-skill/per-repo 显式配置 > 全局 env > 档位基准 × 倍率，
+                # 档位驱动与 executor 静默窗口、fail 归因同源。
+                from src.domains.runtime.engine.task_timeout import (timeout_retry_count,
                                                       retry_backoff_sec)
-                task_timeout, _timeout_src = resolve_task_timeout(t)
+                # Issue #5165：任务超时与静默窗口同源（timeout_policy）——档位倍率真实
+                # 驱动看门狗超时（standard/long/xlong/max），不再走独立 agent-default 链路，
+                # 避免 fail 归因（tier）与真实执行值分叉。
+                from src.domains.runtime.engine.timeout_policy import resolve_policy as _resolve_policy
+                _to_policy = _resolve_policy(task=t)
+                task_timeout = float(_to_policy["task_timeout"])
+                _timeout_src = str(_to_policy.get("task_timeout_source") or "")
                 # Issue #516 M2：超时失败有限次自动重试（默认 1 次，可配置禁用）
                 _retry_max = timeout_retry_count(t)
                 _retry_backoff = retry_backoff_sec()
@@ -5342,9 +5416,37 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
                             # 追加尝试数（含自动重试）便于排障。
-                            _to_msg = f"task timed out after {task_timeout}s"
-                            if _timeout_attempts > 1:
-                                _to_msg += f" (attempts: {_timeout_attempts}, retries: {_retry_max})"
+                            # Issue #5165：失败文案带超时归因（档位 / 静默窗口 / 任务类型）
+                            # 与可续跑工作快照（worktree diff / todo）；归因值由
+                            # timeout_policy 单一来源解析，避免与 executor 实际窗口分叉。
+                            _ps_txt = ""
+                            try:
+                                from src.domains.runtime.engine.checkpoint import TaskCheckpoint
+                                from src.domains.runtime.engine.timeout_policy import (
+                                    render_progress_snapshot_text)
+                                _snap = TaskCheckpoint(_tid).load() or {}
+                                _ps_txt = render_progress_snapshot_text(
+                                    _snap.get("progress_snapshot")) or ""
+                            except Exception:
+                                _ps_txt = ""
+                            try:
+                                from src.domains.runtime.engine.timeout_policy import (
+                                    build_timeout_failure_message)
+                                # Issue #5165（QA 五轮 AC3）：不传 env（None）——任务 env
+                                # 由 task 内的 env 字段读取，进程 env 走 os.environ，
+                                # 与看门狗 / 注入路径同源；传 {} 会静默忽略部署级配置。
+                                _to_msg = build_timeout_failure_message(
+                                    t, task_timeout,
+                                    attempts=_timeout_attempts,
+                                    retries=_retry_max,
+                                    snapshot_text=_ps_txt)
+                            except Exception:
+                                _to_msg = f"task timed out after {task_timeout}s"
+                                if _timeout_attempts > 1:
+                                    _to_msg += (f" (attempts: {_timeout_attempts}, "
+                                                f"retries: {_retry_max})")
+                                if _ps_txt:
+                                    _to_msg += "\n" + _ps_txt
                             # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端
                             # classify_phase → timeout），登记消费清理防泄漏
                             take_task_term_cause(_tid)

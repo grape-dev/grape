@@ -774,6 +774,9 @@
               <div class="scn-row-mid">
                 <div style="display: flex; align-items: center; gap: 8px">
                   <span class="scn-row-name">{{ s.display_name || s.name }}</span>
+                  <span v-if="s.is_pinned" class="dbv-pin-badge" :title="t('scene_pinned')">
+                    {{ t('scene_pinned') }}
+                  </span>
                   <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
                   <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
                     sceneUserSkillBadge(s)
@@ -792,6 +795,31 @@
                 </template>
               </div>
               <div class="scn-row-right">
+                <button
+                  class="scn-pin-toggle"
+                  :class="{ on: s.is_pinned }"
+                  :title="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                  :aria-label="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                  :disabled="!(dashOwner && dashName)"
+                  @click.stop="toggleScenePin(s)"
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    :fill="s.is_pinned ? 'currentColor' : 'none'"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 17v5" />
+                    <path
+                      d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+                    />
+                  </svg>
+                </button>
                 <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge">已开启 PR 订阅</span>
                 <span class="scn-branch-tag">🌿 {{ s.work_branch || 'main' }}</span>
               </div>
@@ -1490,6 +1518,31 @@ function sceneGotoPage(p) {
   if (p < 1 || p > sceneTotalPages.value) return
   G.window._sceneListPage = p
   reloadSceneList()
+}
+// Toggle the repo-shared pin flag of a scene. Pinned scenes sort first (is_pinned desc,
+// pinned_at desc), so the list is re-sorted locally after a successful update.
+function toggleScenePin(s) {
+  if (!s || !s.id || !dashOwner.value || !dashName.value) return
+  const next = !(s.is_pinned || 0)
+  API()
+    .post(
+      '/scenes/' + encodeURIComponent(s.id) + '/pin?repo=' +
+        encodeURIComponent(dashOwner.value + '/' + dashName.value),
+      { pinned: next }
+    )
+    .then(function () {
+      s.is_pinned = next ? 1 : 0
+      s.pinned_at = next ? new Date().toISOString() : ''
+      scenes.value = scenes.value.slice().sort(function (a, b) {
+        const d = (b.is_pinned || 0) - (a.is_pinned || 0)
+        if (d) return d
+        return String(b.pinned_at || '').localeCompare(String(a.pinned_at || ''))
+      })
+      app().showToast(next ? t('scene_pinned') : t('scene_unpinned'))
+    })
+    .catch(function (e) {
+      app().showToast(t('scene_pin_failed', { msg: (e && e.message) || '' }))
+    })
 }
 function reloadSceneList() {
   // 与 app.js 的局部重载契约对接：切走页面时不得把用户拉回 dash
@@ -4736,6 +4789,48 @@ onBeforeUnmount(function () {
 .dbv-scene-owner {
   font-size: 10px;
   color: var(--t3);
+}
+/* Repo-shared pin state: badge for pinned scenes, toggle on the row. */
+.dbv-pin-badge {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 159, 10, 0.12);
+  color: #c77b00;
+  border: 1px solid rgba(255, 159, 10, 0.25);
+  white-space: nowrap;
+}
+.scn-pin-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    background 0.15s,
+    border-color 0.15s;
+}
+.scn-pin-toggle:hover {
+  color: var(--t);
+  background: rgba(127, 127, 127, 0.12);
+  border-color: var(--line, rgba(0, 0, 0, 0.12));
+}
+.scn-pin-toggle.on {
+  color: #c77b00;
+  background: rgba(255, 159, 10, 0.1);
+  border-color: rgba(255, 159, 10, 0.3);
+}
+.scn-pin-toggle:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .scn-row-mid {
   flex: 0 1 30%;

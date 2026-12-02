@@ -366,8 +366,9 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                              scene_id: str, *, title: str, summary: str,
                              payload: dict, actor: str = "", status: str = "running",
                              context_key: str = "", idempotency_key: str = "",
+                             fingerprint: str = "",
                              window_seconds: int | None = None,
-                             exclude_seq: int = 0, fingerprint: str = ""):
+                             exclude_seq: int = 0):
     """原子「门禁复查 + 事件落库」（Issue #1770 审查 P4）。
 
     在同一 ``db_lock``（RLock）内先复查时间窗/活跃重复，再调用 ``append_event``

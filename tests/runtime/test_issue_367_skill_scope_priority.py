@@ -1,7 +1,9 @@
 """Issue #367: 同名 skill 解析 scope 优先级测试。
 
 验证点：
-  1. resolve_skill_id 查询顺序 user → repo → official（个人优先）；
+  1. resolve_skill_id 在**个人上下文**（allow_user=True）下的查询顺序
+     user → repo → official（个人优先）；默认 allow_user=False 时 user 档不参与
+     （见 test_default_excludes_user_scope，默认口径收紧后的回归看护）；
   2. owner_id 强匹配：用户 A 不误命中用户 B 的个人 skill；
   3. user_id 缺失时按 repo → official 降级（等同现状）；
   4. 仅 official 存在时零回归；
@@ -15,6 +17,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 
 from src.domains.mgmt.user import db as udb
+import src.domains.mgmt.auth.grape_account_db as gad  # 账号夹具（此前缺失导致本套件 NameError）
 from src.kernel.prompt_builder import build_general_chat_prompt
 from src.kernel.session_manager import db, db_lock
 
@@ -74,9 +77,13 @@ class TestResolveSkillIdPriority:
             sid_o = _insert_scope_skill(sname, "official", "")
             sid_r = _insert_scope_skill(sname, "repo", rk)
             sid_u = _insert_scope_skill(sname, "user", str(ua["id"]))
-            got = udb.resolve_skill_id(sname, repo_key=rk, user_id=ua["id"])
+            got = udb.resolve_skill_id(sname, repo_key=rk, user_id=ua["id"],
+                                       allow_user=True)
             assert got == sid_u, f"user 应最高优先: expect {sid_u}, got {got}"
             assert got not in (sid_o, sid_r)
+            # 默认（allow_user=False）：同名个人档不参与，命中 repo 档
+            assert udb.resolve_skill_id(sname, repo_key=rk,
+                                        user_id=ua["id"]) == sid_r
         finally:
             _delete_skills(sname)
             _cleanup_user(a_name)
@@ -114,14 +121,31 @@ class TestResolveSkillIdPriority:
             sid_o = _insert_scope_skill(sname, "official", "")
             sid_b = _insert_scope_skill(sname, "user", str(ub["id"]))
             # A 触发：不能命中 B 的个人 skill，降级 official
-            got = udb.resolve_skill_id(sname, repo_key=rk, user_id=ua["id"])
+            got = udb.resolve_skill_id(sname, repo_key=rk, user_id=ua["id"],
+                                       allow_user=True)
             assert got == sid_o, f"A 不应命中 B 的个人 skill: expect official {sid_o}, got {got}"
             # B 触发：命中自己的个人 skill
-            assert udb.resolve_skill_id(sname, repo_key=rk, user_id=ub["id"]) == sid_b
+            assert udb.resolve_skill_id(sname, repo_key=rk, user_id=ub["id"],
+                                        allow_user=True) == sid_b
         finally:
             _delete_skills(sname)
             _cleanup_user(a_name)
             _cleanup_user(b_name)
+
+    def test_default_excludes_user_scope(self):
+        """默认口径（allow_user=False）：同名个人档不得参与名字解析。"""
+        ua, a_name = _mk_user("sk367d")
+        sname = f"dflt_{uuid.uuid4().hex[:6]}"
+        rk = "gitcode:org/test367"
+        try:
+            sid_o = _insert_scope_skill(sname, "official", "")
+            sid_r = _insert_scope_skill(sname, "repo", rk)
+            _insert_scope_skill(sname, "user", str(ua["id"]))
+            assert udb.resolve_skill_id(sname, repo_key=rk, user_id=ua["id"]) == sid_r
+            assert udb.resolve_skill_id(sname, user_id=ua["id"]) == sid_o
+        finally:
+            _delete_skills(sname)
+            _cleanup_user(a_name)
 
     def test_missing_user_id_degrades(self):
         """user_id 缺失 → repo → official 降级（等同现状）。"""

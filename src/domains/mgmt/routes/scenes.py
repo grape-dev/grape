@@ -536,7 +536,10 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     # 不再被 official 映射一律覆盖成官方名。
     from src.api.skill_display import build_skill_display_map, resolve_node_skill_display
     _uid_ctx = user.get("id", "")
-    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx)
+    # 与派发侧 resolve_skill_id 同口径：场景节点展示不含个人档（allow_user=False），
+    # 避免「执行绑 repo 档、列表显示某人个人档名字」。
+    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
+                                                allow_user=False)
 
     from src.api.scene_targets import _attach_node_scope_checks
     result = []
@@ -556,7 +559,8 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                 continue
             _sid = n.get("skill_id") or 0
             n["skill_display_name"] = resolve_node_skill_display(
-                _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx)
+                _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
+                allow_user=False)
         # Issue #4041：场景列表卡「个人技能·所有者」徽标需要节点级投影，
         # 判定复用 scene_targets 的单一投影（evaluate 结果），不在此重复推导。
         cfg["nodes"] = _attach_node_scope_checks(

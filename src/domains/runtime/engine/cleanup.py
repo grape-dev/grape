@@ -300,7 +300,10 @@ class _ReplicaLock:
             return True
         conn = None
         try:
-            conn = db_registry.new_connection("runtime", autocommit=True)
+            # 池外通道（pooled=False）：这条连接要跨整轮清扫持有 MySQL 命名锁，
+            # GET_LOCK 是连接级锁，若随 close() 还进池，会话以 Sleep 驻留会把锁带进
+            # 后续请求，其它副本 GET_LOCK(name, 0) 恒返回 0 → 清扫静默跳过。
+            conn = db_registry.new_connection("runtime", autocommit=True, pooled=False)
             cur = conn.cursor()
             cur.execute("SELECT GET_LOCK(?, 0)", (self.key,))
             row = cur.fetchone()
@@ -500,9 +503,28 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
     """
     out = []
     now = time.time()
+    # Issue #5044：僵尸 TTL 是「超期兜底」，绝不能碰执行态工作区。两道判据：
+    # ① 执行态租约未过期；② DB 有 dispatched/running 任务。任一命中 → 跳过。
+    try:
+        _active = _active_issue_sessions()
+    except Exception as _ae:
+        log.debug(f"sweeper zombie active-session probe skipped: {_ae}")
+        _active = None  # 探测失败 → 未知，repogit.workspace_in_flight fail-closed
+    from src.domains.runtime.engine import repogit as _rg
+
+    def _in_flight(p: str) -> bool:
+        # 与 patrol 共用同一谓词（租约 + DB 活跃集合），异常统一 fail-closed。
+        try:
+            from src.domains.runtime.engine.worktree_guard import parse_issue_workdir
+            rk, num, ag = parse_issue_workdir(p)
+            return _rg.workspace_in_flight(p, rk, num, ag, active=_active)
+        except Exception:
+            return True  # 解析/判定异常 → 保守保留
 
     def _check(p: str):
         if not os.path.isdir(p):
+            return
+        if _in_flight(p):
             return
         try:
             mtime = os.path.getmtime(p)

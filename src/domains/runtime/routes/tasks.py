@@ -600,7 +600,7 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
 
 
 def _handoff_alert(task: dict) -> dict | None:
-    """自报完成时的交接校验（handoff guard，只读可见性）。
+    """自报完成时的交接校验（handoff guard）。
 
     缺交接时返回引导块（三条出口命令 + 引导语）；达标或判定不了返回 None。
     任何异常都吞掉：交接提示绝不能把一次正常的自报完成变成 500。
@@ -691,7 +691,7 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         c = db.cursor()
         c.execute("SELECT id, repo_key, status, self_reported, agent_type, issue_id, "
                   "skill, prompt, result_text, env_extra, runtime_id, "
-                  "event_seq, started_at, created_at "
+                  "event_seq, started_at, created_at, server_url "
                   "FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
     if not row:
@@ -705,7 +705,9 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                   "result_text": row[8] or "", "env_extra": row[9] or "",
                   "runtime_id": row[10] or 0,
                   "event_seq": row[11] or 0,
-                  "started_at": row[12] or "", "created_at": row[13] or ""}
+                  "started_at": row[12] or "", "created_at": row[13] or "",
+                  # 交接告警深链要用的公网基址（agent 回连地址）
+                  "server_url": row[14] or ""}
 
     if is_worker_session(user):
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:
@@ -759,9 +761,8 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
             f"artifacts_missing(未拦截): {', '.join(_gate.get('missing'))}")
 
     # 交接校验（handoff guard）：自报完成时判定「交接三出口」（a2a / pending_review /
-    # awaiting_input）。只做可见性——不改终态、不改 issue、不派发；缺交接时把三条出口
-    # 的命令与引导语随响应返回，agent 在同一个会话里就能补上（服务端硬拦会无效：
-    # 任务终态由引擎流结束定案，见 stream-end-finalize-single-signal-design.md）。
+    # awaiting_input）。判定本身只读；缺交接时的引导/告警处理在下方闸门块（写
+    # agent_tasks.errors 计数 + 第二条命中发通知，不改终态、不改 issue、不派发）。
     _handoff = _handoff_alert(_gate_task)
     _handoff_kv = {"handoff": _handoff} if _handoff else {}
 
@@ -790,6 +791,48 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
             log.warning(f"task {task_id} overwrite audit log failed: {_au}")
         return {"ok": True, "task_id": task_id, "status": _status, "overwritten": True,
                 "artifacts_warnings": _gate_warnings}
+
+    # 交接闸门（A14 兼容口径）：既有字段 `ok`/`self_reported` 语义一律不翻转。
+    # - 版本门内的客户端（≥ finish 闸门门槛）：第一次缺交接**不接受自报**
+    #   （不写 self_reported、任务保持 running），用新增字段 `handoff_required=true`
+    #   表达，让 agent 在同一会话里补动作；
+    # - 老客户端：维持原行为（自报照常落库，handoff 块仅作提示），由流结束那一关兜底；
+    # - 第二次命中（再自报一次或流结束）：给 Issue 归属人发固定告警，然后放行收尾。
+    # 告警标记在**通知成功之后**才落库（通知失败 → 下一次仍可告警）。
+    if _handoff and _handoff.get("status") == "missing" \
+            and _status not in _svc.TASK_TERMINAL_STATUSES:
+        _miss = {"attempt": 0, "should_alert": False, "alerted": False, "notified": False}
+        _gate_on = False
+        try:
+            from src.domains.runtime import handoff_guard as _hg
+            _gate_on = _hg.gate_active(getattr(body, "client_version", ""))
+            _miss.update(_hg.register_missing_handoff(_gate_task) or {})
+            if _miss.get("should_alert"):
+                if _hg.notify_missing_handoff(_gate_task, _handoff):
+                    _hg.mark_alerted(_gate_task, _miss.get("attempt") or 0)
+                    _miss["notified"] = True
+                try:  # 与流结束路径同口径（A13：升级告警也必须进指标）
+                    from src.kernel.handoff_metrics import observe_alert
+
+                    observe_alert("sent" if _miss["notified"] else "deferred")
+                except Exception:  # noqa: BLE001 - 指标失败不影响自报
+                    pass
+        except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
+            log.warning(f"handoff gate failed task={task_id}: {_he}")
+        if _gate_on and not _miss.get("should_alert") and not _miss.get("alerted"):
+            _handoff = dict(_handoff, handoff_required=True,
+                            attempt=_miss.get("attempt") or 0)
+            return {"ok": True, "task_id": task_id, "status": _status,
+                    "self_reported": False, "pending_finalize": True,
+                    "handoff_required": True,
+                    "attempt": _miss.get("attempt") or 0,
+                    "artifacts_warnings": _gate_warnings, "handoff": _handoff}
+        # 已升级（或老客户端放行）：继续走正常完成路径，响应带 handoff 块与 escalated 标记
+        if _miss.get("alerted") or _miss.get("notified"):
+            _handoff = dict(_handoff or {},
+                            escalated=True, notified=bool(_miss.get("notified")))
+        _handoff_kv = {"handoff": _handoff}
+
     # 单信号（C，stream-end-finalize-single-signal-design.md）：
     # 自报 = 记录权威结构化结论（产物而非闸门）；终态由引擎流结束(finalize_by_stream_end)定案。
     # 若流结束已先定案（completed/failed）→ 宽限窗内幂等补挂/受控提升。
@@ -883,7 +926,10 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
             # （此前传裸字符串 repo_key，`repo_keys + params` 直接 TypeError 被吞，
             # events_count/latest_event 恒空）；Issue #4162（QA P2-2）语义由助手统一承接
             # （读失败→events_read_error 标识，不把 DB 抖动说成「没有事件」）。
-            group = _group_events_by_issue([_repo])
+            # 2026-12-01 db_lock 长持锁事故：此前只传 repo_keys → 在锁内扫全仓事件
+            # （grape 实测 14384 行 / 3686 个 issue，单次持锁 873ms）。这里只要本 issue
+            # 的事件，按 Issue #542 的 numbers 入参收窄（实测 1ms），归组键与取值口径不变。
+            group = _group_events_by_issue([_repo], [_num])
             if _group_read_failed(group):
                 task["events_read_error"] = True
             evs = _issue_group_events(group, [_repo], _num) or []

@@ -662,8 +662,11 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         # 必须显式返回「未入队」语义，不能以 status=ok + skipped + queued=false
         # 让调用方误以为已排队。queueable=true 提示唯一恢复路径 queue=true。
         _status = "not_queued"
+        # Issue #4913（S3）：非合并重试分支不透传 dup_of/handoff_seq；
+        # dedup_reason 标 active，区分「已有活跃执行」与「重复合并」。
         _extra.update(
             downstream_event=info, queueable=True, retry_with_queue=True,
+            dedup_reason="active",
             action="retry_with_queue_true",
             message=f"same issue already has a running downstream event "
                     f"('{info.get('agent', '')}' seq={_seq}); this handoff was "
@@ -673,10 +676,14 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
     elif kind == "duplicate_fingerprint":
         _reason = f"duplicate_fingerprint:{_seq}"
         _detail = (f"target={agent_name} fingerprint={info.get('fingerprint', '')} "
-                   f"existing_seq={_seq} status={info.get('status', '')}")
+                   f"existing_seq={_seq} dup_of={_seq} dedup_reason=fingerprint "
+                   f"status={info.get('status', '')}")
         _resp_detail["status"] = info.get("status", "")
         _extra.update(
             existing_seq=_seq, fingerprint=info.get("fingerprint", ""),
+            dup_of=int((info or {}).get("dup_of") or _seq or 0),
+            handoff_seq=int((info or {}).get("handoff_seq") or _seq or 0),
+            dedup_reason=str((info or {}).get("dedup_reason") or "fingerprint"),
             message="same issue+agent+payload fingerprint already dispatched within "
                     "the idempotency window; duplicate dispatch dropped (no second "
                     "task created). Use force=true to dispatch a new round. "
@@ -688,7 +695,7 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                    f"status={info.get('status', '')}")
         _resp_detail["status"] = info.get("status", "")
         _extra.update(
-            existing_seq=_seq, active_event=info,
+            existing_seq=_seq, active_event=info, dedup_reason="active",
             message="same issue+scene+agent already has an active a2a event "
                     "(existing_seq); dispatch skipped to avoid a duplicate idle run. "
                     + _a2a_force_resend_hint())
@@ -721,7 +728,18 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
                     + _a2a_force_resend_hint())
     else:
         _reason = f"duplicate_key:{_seq}"
+        # Issue #4913（SPEC-2）：审计 detail 显式写入 dup_of/dedup_reason/fingerprint，
+        # 让 event_skipped 可按 dup_of 检索并区分「120s 窗口去重」与「稳定指纹合并」。
+        _dedup_reason = str((info or {}).get("dedup_reason") or "window")
+        # Issue #4913（S3）：仅「重复合并重试」分支透传 dup_of/handoff_seq。
+        _extra.update({
+            "dup_of": int((info or {}).get("dup_of") or _seq or 0),
+            "handoff_seq": int((info or {}).get("handoff_seq") or _seq or 0),
+            "dedup_reason": _dedup_reason,
+        })
         _detail = (f"target={agent_name} scene={scene_id} existing_seq={_seq} "
+                   f"dup_of={_seq} dedup_reason={_dedup_reason} "
+                   f"fingerprint={info.get('fingerprint', '')} "
                    f"existing_status={info.get('status', '')} "
                    f"created_at={info.get('created_at', '')}")
         _resp_detail["status"] = info.get("status", "")
@@ -1428,6 +1446,7 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
     if isinstance(result, dict) and result.get("status") == "ok":
         dispatch_seq = result.get("seq")
         if isinstance(dispatch_seq, int) and dispatch_seq > 0:
+            result.setdefault("handoff_seq", dispatch_seq)
             result.setdefault("event", _a2a_event_payload(
                 dispatch_seq, "running", agent_name,
                 f"#{issue_number}" if issue_number else ""))
@@ -4923,6 +4942,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
 
     return _a2a_stamp_degraded({"status": "ok", "seq": seq, "agent": agent_name,
                                 "source_seq": _source_seq,
+                                "handoff_seq": int(seq or 0),
                                 "handoff_result": _handoff_result_of("ok", seq)},
                                _a2a_degraded)
 
