@@ -3054,6 +3054,32 @@ def list_issue_attachments(issue_id: int, user: dict = Depends(get_current_user_
         attachments.extend(_attach_list(owner, rname, dir_name))
     return {"attachments": attachments}
 
+@router.get("/{owner}/{repo}/comment-attachments/proxy", include_in_schema=False)
+def proxy_comment_attachment(owner: str, repo: str, url: str = ""):
+    """Issue #5316：评论附件转存失败时的平台只读代理（白名单域名，非公开契约端点）。
+
+    仅允许代理 ``https://gitcode.com/user-attachments/`` 前缀，使用服务端仓库凭证
+    实时拉取；用于转存存储故障/瞬时失败时给 Agent 一个可读的临时地址。
+    """
+    from fastapi.responses import Response
+    from src.domains.runtime.vcs.api_client import (
+        _USER_ATTACHMENT_URL_PREFIX, _download_user_attachment_file,
+    )
+    if not url or not url.startswith(_USER_ATTACHMENT_URL_PREFIX):
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "非法附件地址"})
+    try:
+        from src.domains.mgmt.public import get_gitcode_token
+        token = get_gitcode_token(repo_key=f"gitcode:{owner}/{repo}") or ""
+    except Exception:
+        token = ""
+    if not token:
+        raise HTTPException(status_code=502, detail={"code": 502, "message": "附件代理凭据不可用"})
+    dl = _download_user_attachment_file(url, token)
+    if "error" in (dl or {}):
+        raise HTTPException(status_code=502, detail={"code": 502, "message": f"附件代理失败: {dl['error']}"})
+    return Response(content=dl.get("content") or b"",
+                    media_type=dl.get("content_type") or "application/octet-stream")
+
 @router.delete("/{issue_id}/attachments/{filename}", operation_id="issues_delete_attachment", summary="Delete issue attachment", description="Deletes an attachment file by UUID filename.")
 def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(require_no_session_token)):
     """删除指定附件文件。filename 为 UUID 文件名。"""

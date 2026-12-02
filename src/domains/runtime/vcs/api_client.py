@@ -459,6 +459,24 @@ def _download_user_attachment(url: str, token: str, max_size: int = USER_ATTACHM
         label="attachment", ctype_error="unsupported content-type")
 
 
+# Issue #5316：评论里的非媒体附件（.md/.pdf/代码包等）同样需要鉴权下载后转存。
+# 媒体路径（#1748）沿用 image/video/octet-stream 白名单；文件路径放宽到常见文档
+# Content-Type，但落盘扩展名仍由调用方按白名单校验（见 issues_center 的
+# `_comment_attachment_ext`），避免外部扩展名直通公开静态目录。
+USER_ATTACHMENT_FILE_ALLOWED_CTYPES = (
+    "text/", "application/", "image/", "video/", "audio/",
+)
+
+
+def _download_user_attachment_file(url: str, token: str, max_size: int = USER_ATTACHMENT_MAX_SIZE,
+                                   timeout: int = USER_ATTACHMENT_TIMEOUT) -> dict:
+    """Issue #5316：带平台 token 下载评论中的非媒体附件（文档/代码/压缩包等）。"""
+    return _download_authed(
+        url, token, allowed_prefix=_USER_ATTACHMENT_URL_PREFIX,
+        ctype_prefixes=USER_ATTACHMENT_FILE_ALLOWED_CTYPES, max_size=max_size, timeout=timeout,
+        label="attachment", ctype_error="unsupported content-type")
+
+
 def _dedup_error_text(data: dict) -> str:
     """D36/S56：查重失败错误文本——携带 token_error 可分类的 (NNN) 形态。
 
@@ -1379,6 +1397,13 @@ class VcsApiClient:
         匿名拉取返回 401；带 token 可正常下载。token 仅用于请求头，不进入日志与返回值。
         """
         return _download_user_attachment(url, self.token, max_size=max_size, timeout=timeout)
+
+    # === Issue #5316：user-attachments 评论非媒体附件（文档/代码/压缩包）鉴权下载 ===
+
+    def download_user_attachment_file(self, url: str, max_size: int = USER_ATTACHMENT_MAX_SIZE,
+                                      timeout: int = USER_ATTACHMENT_TIMEOUT) -> dict:
+        """携带平台 token 下载评论中的非媒体附件（gitcode.com/user-attachments/...）。"""
+        return _download_user_attachment_file(url, self.token, max_size=max_size, timeout=timeout)
 
     # === Issue #315：user-images 图片鉴权下载 ===
 
