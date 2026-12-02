@@ -234,10 +234,10 @@ class OwnerTableCardSource(PlatformCardSource):
             # pr_head_filter …）当成"显式给了非法值"整卡拒绝，最终回退文件卡——
             # 表行加了也不生效。语义对齐配置文件："键缺席 = 未声明"，
             # 因此**省略空列**，但保留 0 / False 这类有效假值。
-            out[provider] = {
-                k: v for k, v in row.items()
-                if k not in self._skip and v is not None and v != ""
-            }
+            # F-C（Issue #5302）：JSON 声明位（webhook_*）在表里是文本，读侧
+            # 统一经投影适配器反序列化；表行为唯一可写事实。
+            from src.domains.runtime.vcs.card_projection import row_to_card_raw
+            out[provider] = row_to_card_raw(row, row.keys(), self._skip)
         return out
 
 
@@ -301,7 +301,8 @@ class ServerContractCardSource(PlatformCardSource):
         if not cards:
             # 服务端确实没返回任何卡（表里 0 行 enabled）：属配置问题，不算通道故障
             self.degraded = "contract_empty"
-        return cards
+        from src.domains.runtime.vcs.card_projection import row_to_card_raw
+        return {p: row_to_card_raw(raw, raw.keys()) for p, raw in cards.items()}
 
 
 class PlatformCardAssembler:

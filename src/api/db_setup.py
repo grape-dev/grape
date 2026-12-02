@@ -9717,6 +9717,107 @@ register_migration(
     fn=_fn_run_id_registry,
     post_check=_postcheck_run_id_registry,
 )
+def _fn_platform_webhook_declaration_columns() -> None:
+    """F-C（Issue #5302）：webhook 五个声明位落平台行（唯一可写事实）。
+
+    批次 1 把 `webhook_action_map` 等写进卡文件，但平台行模型没有这些列：
+    `importer._validate` 会把它们判成「未知配置键」整条拒绝，随后
+    `mark_orphaned` 把平台行软删/禁用——配置导入静默失效。这里补列，
+    配置导入即可把卡文件当「首次种子」写入；之后平台行是事实源，
+    文件改动不再覆盖（`_SEED_ONCE_DEFINITION`）。
+    """
+    from src.kernel.session_manager import db as _db
+
+    cols = ("webhook_action_map", "webhook_body_paths",
+            "webhook_content_key_paths", "webhook_redact_keys",
+            "webhook_object_family_paths")
+    conn = _migration_conn("mgmt", default=_db)
+    c = conn.cursor()
+    for col in cols:
+        _ensure_column(c, "grape_t_repo_platforms", col,
+                       "TEXT NOT NULL DEFAULT ''", allow_copy=True,
+                       strict=True, force=True)
+    conn.commit()
+    present = {r[1] for r in c.execute("PRAGMA table_info(grape_t_repo_platforms)").fetchall()}
+    missing = sorted(set(cols) - present)
+    if missing:
+        raise RuntimeError(f"grape_t_repo_platforms 缺列 {missing}（迁移未完成，不盖章）")
+
+
+register_migration(
+    version="202612020001",
+    name="platform-webhook-declaration-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_platform_webhook_declaration_columns,
+)
+
+
+def _fn_seed_platform_bot_from_meta() -> None:
+    """F-C（Issue #5302）：meta 明文 bot token/username 一次性搬进平台行。
+
+    平台行是唯一可写事实；meta 里的历史明文值只作迁移来源。回滚快照只记
+    **平台行迁移前状态（密文/空）+ meta 键名**，不复制明文令牌，避免二次泄露。
+    幂等：平台行已有值不覆盖，快照已存在不重写。
+
+    meta 归 runtime 域、平台行归 mgmt 域：分别经 `_migration_conn` 取 owner
+    连接（单库/测试时都回落进程库），不依赖进程角色。
+    """
+    import json as _json
+
+    from src.domains.mgmt.auth.credential_crypto import encrypt
+    from src.kernel.session_manager import db as _db
+
+    mgmt_conn = _migration_conn("mgmt", default=_db)
+    meta_conn = _migration_conn("runtime", default=_db)
+    c = mgmt_conn.cursor()
+    mc = meta_conn.cursor()
+
+    def _meta(key: str) -> str:
+        row = mc.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return (row[0] or "") if row else ""
+
+    rows = c.execute("SELECT provider, bot_username, bot_token_enc "
+                     "FROM grape_t_repo_platforms").fetchall()
+    snapshot: dict = {}
+    changed: list = []
+    for provider, cur_user, cur_token in rows:
+        token = (_meta(f"global_bot_{provider}_token") or "").strip()
+        username = (_meta(f"global_bot_{provider}_username") or "").strip()
+        if not token and not username:
+            continue
+        snapshot[str(provider)] = {
+            "bot_username": cur_user or "",
+            "bot_token_enc": cur_token or "",
+            "meta_keys": [f"global_bot_{provider}_token",
+                          f"global_bot_{provider}_username"],
+        }
+        new_token = (cur_token or "") or (encrypt(token) if token else "")
+        new_user = (cur_user or "") or username
+        if (new_token, new_user) != ((cur_token or ""), (cur_user or "")):
+            c.execute(
+                "UPDATE grape_t_repo_platforms SET bot_token_enc=?, bot_username=?, "
+                "updated_at=datetime('now') WHERE provider=?",
+                (new_token, new_user, provider))
+            changed.append(provider)
+    mgmt_conn.commit()
+    if snapshot and not _meta("platform_bot_seed_rollback_v1"):
+        mc.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                   ("platform_bot_seed_rollback_v1",
+                    _json.dumps(snapshot, ensure_ascii=False, sort_keys=True)))
+        meta_conn.commit()
+    log.info(f"202612020002 平台 bot 单一真源回填完成（写入 {changed or '无'}；"
+             "meta 快照 platform_bot_seed_rollback_v1）")
+
+
+register_migration(
+    version="202612020002",
+    name="seed-platform-bot-from-meta",
+    kind="backfill",
+    domains=("mgmt",),
+    fn=_fn_seed_platform_bot_from_meta,
+)
+
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),

@@ -2458,35 +2458,6 @@ def _bot_seed_value(provider: str, kind: str) -> str:
         return ""
 
 
-def _read_gbt_file_field(field: str) -> str:
-    """从平台 bot 种子文件读取指定字段（库内无值时的一次性 fallback；D110 改名）。"""
-    import json, os
-    try:
-        from src.kernel.config import bot_seed_path
-
-        _gbt_path = bot_seed_path()
-        if os.path.exists(_gbt_path):
-            with open(_gbt_path, "r", encoding="utf-8") as f:
-                return json.load(f).get(field, "") or ""
-    except Exception as e:
-        log.warning(f"Failed to read {field} from bot seed file: {e}")
-    return ""
-
-def _read_gbt_file_usernames() -> str:
-    """从平台 bot 种子文件读取 bot_usernames（JSON 数组，返回原始字符串）。"""
-    import json, os
-    try:
-        from src.kernel.config import bot_seed_path
-
-        _gbt_path = bot_seed_path()
-        if os.path.exists(_gbt_path):
-            with open(_gbt_path, "r", encoding="utf-8") as f:
-                us = json.load(f).get("bot_usernames") or []
-                return json.dumps(us) if us else ""
-    except Exception:
-        pass
-    return ""
-
 def _platform_bot_row(provider: str) -> dict:
     """D110：平台行 bot 事实（username / token 密文 / 状态），60s 缓存；读不到返回 {}。
 
@@ -2553,47 +2524,80 @@ def global_bot_token_decrypt_failed(provider: str) -> bool:
         return True
 
 
-def get_global_gitcode_bot_token() -> str:
-    """统一入口：平台行 → DB meta → 文件 fallback（60s 缓存）。
+def _legacy_platform_bot_seed(provider: str, kind: str) -> str:
+    """F-C：legacy 单值源（meta → 种子文件）的**唯一**读取点。
 
-    D110: grape_t_repo_platforms.bot_token_enc 是第 2 级来源（一平台一个 bot）；
-    meta / 文件只在平台行为空时兜底（向前兼容，迁移前后行为一致）。
+    只用于把历史值一次性回填到平台行（首次种子）。平台行是唯一可写事实；
+    业务读取一律经 `get_global_bot_token_for` / `get_global_bot_usernames_for`。
     """
-    _plat = _platform_bot_token("gitcode")
-    if _plat:
-        return _plat
-    return _cached_get_meta("global_bot_gitcode_token",
-                            file_fallback_fn=lambda: _bot_seed_value("gitcode", "token"))
+    key = f"global_bot_{provider}_{'token' if kind == 'token' else 'username'}"
+    return _cached_get_meta(
+        key, file_fallback_fn=lambda: _bot_seed_value(provider, kind))
 
-def get_global_github_bot_token() -> str:
-    """统一入口：平台行 → DB meta → 文件 fallback（60s 缓存，GitHub 版）。"""
-    _plat = _platform_bot_token("github")
-    if _plat:
-        return _plat
-    return _cached_get_meta("global_bot_github_token",
-                            file_fallback_fn=lambda: _bot_seed_value("github", "token"))
 
-def get_global_github_bot_username() -> str:
-    """统一入口：github 卡 bot_username 优先 → meta 兜底（D15，2026-11-12）。
+def _backfill_platform_bot(provider: str, *, token: str = "", username: str = "") -> None:
+    """把 legacy 值回填进平台行（仅为空值播种；失败不阻断读取）。"""
+    if not token and not username:
+        return
+    try:
+        from sqlalchemy.orm import Session
 
-    B 层收敛：GitHub bot 身份归仓库平台卡字段（get_platform_card("github").bot_username），
-    存量 meta global_bot_github_username（+文件 fallback）保留为卡空时的兜底
-    （兼容窗口）。消费方（event_pipeline self-comment / repos 解绑协作者）零改动。
+        from src.kernel.persistence.engine import get_domain_engine
+        from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
 
-    Issue #345: DB 是权威源。文件 fallback 确保迁移失败或集群竞态时系统仍可用。
-    """
-    _plat = _platform_bot_row("github").get("username") or ""
-    if _plat:
-        return _plat
+        with Session(get_domain_engine("mgmt")) as s:
+            row = RepoPlatformRepo.get(s, provider)
+            if row is None:
+                return
+            changed = False
+            if token and not (getattr(row, "bot_token_enc", "") or ""):
+                row.bot_token_enc = _encrypt_repo_secret(token)
+                row.bot_token_status = "unknown"
+                changed = True
+            if username and not (getattr(row, "bot_username", "") or ""):
+                row.bot_username = username
+                changed = True
+            if changed:
+                s.commit()
+        _global_bot_cache.pop(("platform_bot", provider), None)
+    except Exception as e:  # noqa: BLE001 - 回填失败不应阻断业务读取
+        log.warning(f"_backfill_platform_bot({provider}) failed: {e}")
+
+
+def _platform_bot_username(provider: str) -> str:
+    """平台行 bot_username（唯一事实）；空时用 legacy 值播种后返回该值。"""
+    username = _platform_bot_row(provider).get("username") or ""
+    if username:
+        return username
+    username = _legacy_platform_bot_seed(provider, "username")
+    if username:
+        _backfill_platform_bot(provider, username=username)
+    return username
+
+
+def _card_bot_username(provider: str) -> str:
     try:
         from src.domains.runtime.public import get_platform_card
-        _card = get_platform_card("github")
-        if _card is not None and _card.bot_username:
-            return _card.bot_username
+
+        card = get_platform_card(provider)
+        return (card.bot_username or "") if card is not None else ""
     except Exception:
-        pass
-    return _cached_get_meta("global_bot_github_username",
-                            file_fallback_fn=lambda: _bot_seed_value("github", "username"))
+        return ""
+
+
+def get_global_gitcode_bot_token() -> str:
+    """兼容别名：统一走 `get_global_bot_token_for`（直读链只保留一处）。"""
+    return get_global_bot_token_for("gitcode")
+
+
+def get_global_github_bot_token() -> str:
+    """兼容别名：统一走 `get_global_bot_token_for`（直读链只保留一处）。"""
+    return get_global_bot_token_for("github")
+
+
+def get_global_github_bot_username() -> str:
+    """兼容别名：平台行 → 卡默认（F-C 后不再直读 meta）。"""
+    return _platform_bot_username("github") or _card_bot_username("github")
 
 def get_global_bot_usernames() -> list[str]:
     """统一入口：各卡 bot_username 纯卡派生并集（D16→D22，2026-11-12 拍板）。
@@ -6385,17 +6389,19 @@ def _rebuild_webhook_url_for_provider(webhook_url: str, provider: str) -> str:
     return base.rstrip("/") + card.webhook_path
 
 def get_global_bot_token_for(provider: str) -> str:
-    """统一入口（D15 抽象来源链）：任意平台的全局 bot token。
+    """统一入口（F-C/Issue #5302）：任意平台的全局 bot token。
 
-    meta key 按 provider 派生（与 VCSProvider.global_bot_meta_key 同模式）；
-    文件 fallback 仅存量两平台（历史迁移兼容）；config-only 平台走 meta。
+    平台行 `bot_token_enc`（密文）是唯一可写事实；legacy meta / 种子文件只在
+    平台行为空时做一次「首次种子」回填（`_legacy_platform_bot_seed` 是本文件
+    唯一直接读 legacy 单值源的地方），此后业务读链不再依赖 meta。
     """
     _plat = _platform_bot_token(provider)
     if _plat:
         return _plat
-    key = f"global_bot_{provider}_token"
-    # D110：种子文件按 provider 取值（不再限于 gitcode/github 两平台的历史字段名）
-    return _cached_get_meta(key, file_fallback_fn=lambda: _bot_seed_value(provider, "token"))
+    legacy = _legacy_platform_bot_seed(provider, "token")
+    if legacy:
+        _backfill_platform_bot(provider, token=legacy)
+    return legacy
 
 #: 路径 A 全局 bot token 的来源标识（Issue #4351）
 #: `platform_row_undecryptable` 专指「平台行**有密文却解不开**」——与 `none`（三处皆空）
@@ -6439,45 +6445,26 @@ def global_bot_token_source(provider: str) -> str:
     return "none"
 
 def get_global_gitee_bot_username() -> str:
-    """统一入口：DB meta 表读取（60s 缓存）。
+    """兼容别名：平台行 → 卡默认（F-C 后不再直读 meta 单值源）。"""
+    return _platform_bot_username("gitee") or _card_bot_username("gitee")
 
-    扫雷⑦（中危②）：gitee 全局 bot username 单值源——与 token 链
-    get_global_bot_token_for("gitee")（meta 键 global_bot_gitee_token）同构，
-    单 bot 账号单值形态（参照 github，非 gitcode 多账号 pool）。
-    未配置返回空串（resolve_bot_username 回落卡 bot_identity）。
-    """
-    return _cached_get_meta("global_bot_gitee_username")
 
 def get_global_bot_usernames_for(provider: str) -> list[str]:
-    """S87/D63：按 provider 的全局 bot username 集合（self-loop 判定统一口径）。
+    """按 provider 的 bot username 集合（self-loop 判定统一口径）。
 
-    github=独立 meta 键单值（global_bot_github_username）；gitee=专属单值
-    （global_bot_gitee_username，未配置回落 gitcode usernames 集合——存量
-    config-only 同源语义保持）；其余平台=gitcode usernames 集合。
-    D15 抽象不变量（test_guard_no_new_platform_branches）：按来源链/名单数据
-    派生，src/ 不得出现平台名 == 字面分支。
+    F-C（Issue #5302）：平台行 bot_username 是唯一可写事实；空时用卡文件
+    bot_username 作默认/首次种子（并回填平台行）。**不再回落跨平台 pool**——
+    把别家平台 bot 名当成本平台 bot 会造成漏派/串号（原 `_falls_back_to_pool`
+    分支已删除）。
     """
-    _plat = _platform_bot_row(provider).get("username") or ""
-    if _plat:
-        return [_plat]
-    _src = GLOBAL_BOT_USERNAME_SOURCES.get(provider)
-    if _src is None:
-        return get_global_bot_usernames()
-    _vals = [u for u in _src() if u]
-    if _vals and provider in _BOT_USERNAME_SINGLE_VALUE_PROVIDERS:
-        return _vals[:1]
-    if _vals:
-        return _vals
-    # 单值源未配置：回落名单内平台走默认 pool（gitcode 同源语义），其余保持空
-    if provider in _BOT_USERNAME_FALLBACK_DEFAULT_POOL:
-        return get_global_bot_usernames()
+    username = _platform_bot_username(provider)
+    if username:
+        return [username]
+    username = _card_bot_username(provider)
+    if username:
+        _backfill_platform_bot(provider, username=username)
+        return [username]
     return []
-
-def _single(has_fallback: bool):
-    def _mark(fn):
-        fn._falls_back_to_pool = has_fallback
-        return fn
-    return _mark
 
 def _path_b_prefix_clause(provider: str) -> str:
     """D43/S63：路径 B 查询的 repo_key 前缀子句（目录派生）。
@@ -6702,25 +6689,8 @@ _TASK_SERVICE_API_KEYS = {
     "a2a": "task_a2a_api_url",
 }
 
-_GLOBAL_BOT_FILE_FIELDS = {"gitcode": "gitcode_api_token", "github": "github_bot_token"}
-
-GLOBAL_BOT_USERNAME_SOURCES = {
-    "github": _single(has_fallback=False)(lambda: [get_global_github_bot_username()]),
-    "gitee": _single(has_fallback=True)(lambda: [get_global_gitee_bot_username()]),
-    "gitcode": get_global_bot_usernames,
-}
-
-# S87/D63：单值源平台 & 回落默认 pool——从 GLOBAL_BOT_USERNAME_SOURCES 的
-# 结构派生：callable 值=单值源；值属性 _falls_back_to_pool=True=未配置时回落
-# gitcode 池（github 独立键不回落，见 SOURCES 声明处的属性标记）。
-# 新增平台在 SOURCES 一处声明即被两个 frozenset 正确归类，零平台字面枚举。
-_BOT_USERNAME_SINGLE_VALUE_PROVIDERS = frozenset(
-    k for k, v in GLOBAL_BOT_USERNAME_SOURCES.items()
-    if hasattr(v, "_falls_back_to_pool"))
-
-_BOT_USERNAME_FALLBACK_DEFAULT_POOL = frozenset(
-    k for k, v in GLOBAL_BOT_USERNAME_SOURCES.items()
-    if callable(v) and getattr(v, "_falls_back_to_pool", False))
+# F-C（Issue #5302）：legacy 单值源 / 跨平台 pool 回落链已删除。
+# 平台行（grape_t_repo_platforms）是 bot 事实唯一来源；卡文件仅作默认/种子。
 
 
 def get_host_detail(repo_key: str) -> dict:

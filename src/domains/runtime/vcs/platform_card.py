@@ -794,6 +794,90 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
     },
 }
 
+# F-C（Issue #5302）：configs/platforms/*.json 只是「内置默认 + 首次种子」，
+# 目录缺失时仍要能起卡（断言 22）。这里补齐代码内置默认的 webhook 声明位与
+# gitee 卡——卡文件被移走后，已有平台行仍是事实源，但新库/无行时需要默认兜底。
+_DEFAULT_WEBHOOK_DECLARATIONS: dict[str, dict] = {
+    "gitcode": {
+        "webhook_action_map": {
+            "issue": {"open": "issue_opened", "create": "issue_opened",
+                      "close": "issue_closed", "reopen": "issue_reopened",
+                      "update": "issue_updated"},
+            "merge_request": {"merge": "pull_request_merged",
+                              "open": "pull_request_opened",
+                              "update": "pull_request_updated",
+                              "close": "pull_request_closed",
+                              "reopen": "pull_request_opened",
+                              "review": "pull_request_review",
+                              "approve": "pull_request_review"},
+        },
+    },
+    "github": {
+        "webhook_action_map": {
+            "issue": {"opened": "issue_opened", "closed": "issue_closed",
+                      "reopened": "issue_reopened", "edited": "issue_updated",
+                      "assigned": "issue_assigned", "unassigned": "issue_assigned",
+                      "labeled": "issue_labeled", "unlabeled": "issue_labeled"},
+            "pull_request": {"opened": "pull_request_opened",
+                             "reopened": "pull_request_opened",
+                             "edited": "pull_request_updated",
+                             "synchronize": "pull_request_updated",
+                             "merge": "pull_request_merged"},
+        },
+    },
+    "gitlab": {
+        "webhook_action_map": {
+            "issue": {"open": "issue_opened", "close": "issue_closed",
+                      "reopen": "issue_reopened", "update": "issue_updated"},
+            "pull_request": {"merge": "pull_request_merged",
+                             "open": "pull_request_opened",
+                             "update": "pull_request_updated",
+                             "close": "pull_request_closed",
+                             "reopen": "pull_request_opened"},
+        },
+    },
+    "gitee": {
+        "webhook_action_map": {
+            "issue": {"assign": "issue_assigned", "unassign": "issue_assigned",
+                      "label": "issue_labeled", "unlabel": "issue_labeled",
+                      "edit": "issue_updated", "reopen": "issue_reopened"},
+            "merge_request": {"merge": "pull_request_merged"},
+        },
+    },
+}
+_DEFAULT_WEBHOOK_PATHS = {
+    "webhook_body_paths": ("object_attributes.description", "issue.body",
+                           "changes.body.from", "changes.body.to"),
+    "webhook_content_key_paths": ("comment.id", "object_attributes.id"),
+    "webhook_redact_keys": ("password", "hook_password", "webhook_password"),
+}
+_DEFAULT_OBJECT_FAMILY = {
+    "gitcode": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},),
+    "gitlab": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},),
+    "github": ("issue.pull_request",),
+    "gitee": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},
+              {"path": "noteable_type", "equals": "MergeRequest"}),
+}
+_DEFAULT_CARDS_RAW.setdefault("gitee", {
+    "name": "Gitee", "dialect": "github", "host": "gitee.com",
+    "webhook_dialect": "gitee_v5", "pr_head_filter": "bare_ref",
+    "webhook_path": "/webhook/gitee", "event_header": "X-Gitee-Event",
+    "api_base": "https://gitee.com/api/v5", "api_auth": "query_token",
+    "webhook_verify": "token_compare", "clone_auth": "basic_password",
+    "issue_write_form": "owner_param", "branch_create_form": "form",
+    "create_repo_options": True,
+    "pat_create_url": "https://gitee.com/profile/personal_access_tokens",
+    "brand_color": "#C71D23",
+    "token_storage_field": "", "webhook_token_field": "",
+})
+for _p, _raw in _DEFAULT_CARDS_RAW.items():
+    _raw.setdefault("webhook_action_map",
+                    _DEFAULT_WEBHOOK_DECLARATIONS.get(_p, {}).get("webhook_action_map", {}))
+    for _k, _v in _DEFAULT_WEBHOOK_PATHS.items():
+        _raw.setdefault(_k, _v)
+    _raw.setdefault("webhook_object_family_paths", _DEFAULT_OBJECT_FAMILY.get(_p, []))
+del _p, _raw
+
 _CACHE: dict[str, PlatformCard] = {}
 _cache_lock = threading.Lock()
 _cache_ts: float = 0.0
@@ -857,6 +941,7 @@ def _builtin_raws_from_dir(dir_path: str) -> "dict[str, dict]":
 
 _TABLE_SKIP = {"id", "provider", "source", "config_hash", "created_at", "updated_at", "enabled"}
 # 契约列**镜像**（与 mgmt.public._PLATFORM_CARD_COLUMNS 同序，凭据列不出域）。
+# F-C（Issue #5302）：webhook_* 五个声明位归平台行（卡文件只作默认/首次种子）。
 # Issue #3632 起运行时不再用本清单做投影——列白名单只由 mgmt 契约/owner 原语
 # 提供（避免第二份投影漂移）；此常量只作为静态锚点，供
 # tests/runtime/test_platform_config_keys_accepted.py 校验两侧清单不漂移。
@@ -869,6 +954,8 @@ _PLATFORM_CARD_COLUMNS = (
     "pat_create_url", "token_storage_field", "webhook_token_field", "bot_username",
     "bot_token_status", "bot_checked_at", "owner_fallback", "download_base",
     "user_images_base", "brand_color", "ca_bundle",
+    "webhook_action_map", "webhook_body_paths", "webhook_content_key_paths",
+    "webhook_redact_keys", "webhook_object_family_paths",
 )
 # 2026-11-14：凭据能力表已删除；这些字段只在平台卡文件里声明（见 configs/platforms/*.json）
 

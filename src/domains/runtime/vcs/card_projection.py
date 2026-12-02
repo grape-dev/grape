@@ -12,9 +12,43 @@ pr_head_filter …）以 "" 的形态被当成「显式非法值」，整卡校�
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Iterable, Mapping
 
-__all__ = ["row_to_card_raw", "SEMANTIC_EMPTY_KEYS"]
+__all__ = [
+    "row_to_card_raw",
+    "SEMANTIC_EMPTY_KEYS",
+    "JSON_CARD_KEYS",
+    "encode_card_value",
+    "decode_card_value",
+]
+
+#: F-C（Issue #5302）：以 JSON 文本列持久化的 webhook 归一化声明位。表行是唯一
+#: 可写事实，卡文件只是默认/首次种子；读侧统一在这里反序列化，写侧在仓储层编码。
+JSON_CARD_KEYS = frozenset({
+    "webhook_action_map",
+    "webhook_body_paths",
+    "webhook_content_key_paths",
+    "webhook_redact_keys",
+    "webhook_object_family_paths",
+})
+
+
+def encode_card_value(key: str, value: Any) -> Any:
+    """写表前把 JSON 声明位序列化成紧凑 JSON 文本（其余键原样返回）。"""
+    if key in JSON_CARD_KEYS and isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return value
+
+
+def decode_card_value(key: str, value: Any) -> Any:
+    """读表后把 JSON 文本反序列化为 dict/list；空值/损坏保持原样（fail-open）。"""
+    if key not in JSON_CARD_KEYS or not isinstance(value, str) or not value.strip():
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return value
 
 #: 表行里不属于「卡定义」的列（主键/来源/时间戳/启用开关等）
 _NON_CARD_COLUMNS = frozenset({"id", "provider", "source", "config_hash", "created_at", "updated_at", "enabled"})
@@ -49,5 +83,5 @@ def row_to_card_raw(
             continue
         if value == "" and col not in SEMANTIC_EMPTY_KEYS:
             continue
-        out[col] = value
+        out[col] = decode_card_value(col, value)
     return out

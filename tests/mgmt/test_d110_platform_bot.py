@@ -163,10 +163,11 @@ def test_gitee_bot_identity_prefers_platform_row(monkeypatch):
     monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {"username": "plat_gitee_bot"})
     assert repo_manager.resolve_bot_username("gitee") == "plat_gitee_bot"
 
+    # F-C（Issue #5302）：平台行为空 → 卡默认（不再回落 meta 单值源/pool）。
     monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {})
-    monkeypatch.setattr(udb, "GLOBAL_BOT_USERNAME_SOURCES",
-                        {"gitee": lambda: ["meta_gitee_bot"]}, raising=False)
-    assert repo_manager.resolve_bot_username("gitee") == "meta_gitee_bot"
+    monkeypatch.setattr(udb, "_legacy_platform_bot_seed", lambda p, k: "")
+    monkeypatch.setattr(repo_manager, "_card_bot_username", lambda p: "card_gitee_bot")
+    assert repo_manager.resolve_bot_username("gitee") == "card_gitee_bot"
 
 
 def test_gitee_token_chain_is_platform_then_meta(monkeypatch):

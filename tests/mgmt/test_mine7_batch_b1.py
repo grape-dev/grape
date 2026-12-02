@@ -82,25 +82,14 @@ def test_b1_registry_dynamic_pat_fallback_covers_gitlab():
 
 # ──────────── ② gitee bot 身份链 ────────────
 
-def test_b1_gitee_bot_username_source_single_value():
-    """GLOBAL_BOT_USERNAME_SOURCES 补 gitee：单值源（meta global_bot_gitee_username）。"""
-    from src.domains.mgmt.user.db import GLOBAL_BOT_USERNAME_SOURCES, _invalidate_global_bot_cache
-    with db_lock:
-        db.cursor().execute("INSERT OR REPLACE INTO meta (key,value) VALUES "
-                            "('global_bot_gitee_username','gt-bot-x')")
-        db.commit()
-    _invalidate_global_bot_cache()
-    try:
-        assert "gitee" in GLOBAL_BOT_USERNAME_SOURCES
-        assert GLOBAL_BOT_USERNAME_SOURCES["gitee"]() == ["gt-bot-x"]
-        from src.domains.mgmt.user.repo_manager import resolve_bot_username
-        assert resolve_bot_username("gitee") == "gt-bot-x"
-        assert get_usernames_for_gitee() == ["gt-bot-x"]
-    finally:
-        with db_lock:
-            db.cursor().execute("DELETE FROM meta WHERE key='global_bot_gitee_username'")
-            db.commit()
-        _invalidate_global_bot_cache()
+def test_b1_gitee_bot_username_source_single_value(monkeypatch):
+    """F-C/#5302：gitee 的 bot 身份源 = 平台行（唯一可写事实）。"""
+    from src.domains.mgmt.user import db as udb
+
+    monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {"username": "gt-bot-x"})
+    from src.domains.mgmt.user.repo_manager import resolve_bot_username
+    assert resolve_bot_username("gitee") == "gt-bot-x"
+    assert get_usernames_for_gitee() == ["gt-bot-x"]
 
 
 def get_usernames_for_gitee():
@@ -108,12 +97,17 @@ def get_usernames_for_gitee():
     return get_global_bot_usernames_for("gitee")
 
 
-def test_b1_gitee_bot_username_unset_falls_back_to_gitcode_pool():
-    """未配置 gitee 专属单值：回落 gitcode pool（存量 config-only 同源语义锁保持）。"""
-    assert get_usernames_for_gitee() == ["gc-bot-a", "gc-bot-b"]
-    from src.domains.mgmt.user.repo_manager import resolve_bot_username
-    # 存量语义锁（test_s88）：专属单值未配置时 gitee 仅走卡（卡无 bot_identity → 空）
-    assert resolve_bot_username("gitee") == ""
+def test_b1_gitee_bot_username_unset_falls_back_to_gitcode_pool(monkeypatch):
+    """F-C/#5302：未配置时**不再回落跨平台 pool**，只回落卡默认（防串号）。"""
+    from src.domains.mgmt.user import db as udb
+
+    monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {})
+    monkeypatch.setattr(udb, "_legacy_platform_bot_seed", lambda p, k: "")
+    monkeypatch.setattr(udb, "_card_bot_username", lambda p: "")
+    assert get_usernames_for_gitee() == []
+    from src.domains.mgmt.user import repo_manager as _rm
+    monkeypatch.setattr(_rm, "_card_bot_username", lambda p: "")
+    assert _rm.resolve_bot_username("gitee") == ""
 
 
 # ──────────── ③ repos.py 兜底名单对称 ────────────

@@ -99,6 +99,13 @@ class RepoPlatformModel(Base):
     brand_color = Column("brand_color", Text, default="")
     # Issue #3580：自建实例 TLS CA（PEM 绝对路径；空=系统 CA）
     ca_bundle = Column("ca_bundle", Text, default="")
+    # F-C（Issue #5302）：webhook 归一化五个声明位归平台行（唯一可写事实）。
+    # 卡文件只在行值为空时作默认/首次种子；JSON 文本列（dict / list）。
+    webhook_action_map = Column("webhook_action_map", Text, default="")
+    webhook_body_paths = Column("webhook_body_paths", Text, default="")
+    webhook_content_key_paths = Column("webhook_content_key_paths", Text, default="")
+    webhook_redact_keys = Column("webhook_redact_keys", Text, default="")
+    webhook_object_family_paths = Column("webhook_object_family_paths", Text, default="")
     source = Column("source", Text, default="config")
     config_hash = Column("config_hash", Text, default="")
     enabled = Column("enabled", Integer, default=1)
