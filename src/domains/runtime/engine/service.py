@@ -8008,8 +8008,13 @@ def _parse_task_ts(value) -> float:
     return 0.0
 
 
-def _errors_has_code(errors_raw, code: str) -> bool:
-    """agent_tasks.errors（JSON 列表或原文）是否含指定 error_code。"""
+def _errors_has_code(errors_raw, code: str, reason: str = "") -> bool:
+    """agent_tasks.errors（JSON 列表或原文）是否含指定 error_code。
+
+    ``reason`` 非空时按错误 JSON 的 ``reason`` 字段过滤（#5325 复审：持久化侧须与
+    进程内「同因」判据一致，避免不同根因被合并累计过早熔断）。字符串条目按
+    ``parse_baseline_error_text`` 还原 reason；无法确认原因时不命中。
+    """
     if not code:
         return False
     vals = errors_raw
@@ -8017,19 +8022,31 @@ def _errors_has_code(errors_raw, code: str) -> bool:
         try:
             vals = json.loads(errors_raw)
         except Exception:
-            return code in errors_raw
+            if code not in errors_raw:
+                return False
+            if not reason:
+                return True
+            from src.domains.runtime.engine.repogit import parse_baseline_error_text
+            return str(parse_baseline_error_text(errors_raw).get("reason") or "") == reason
     if not isinstance(vals, list):
-        return code in str(vals or "")
+        vals = [str(vals or "")]
     for entry in vals:
-        if isinstance(entry, dict) and str(entry.get("error_code") or "") == code:
-            return True
-        if isinstance(entry, str) and code in entry:
-            return True
+        if isinstance(entry, dict):
+            if str(entry.get("error_code") or "") != code:
+                continue
+            if not reason or str(entry.get("reason") or "") == reason:
+                return True
+        elif isinstance(entry, str) and code in entry:
+            if not reason:
+                return True
+            from src.domains.runtime.engine.repogit import parse_baseline_error_text
+            if str(parse_baseline_error_text(entry).get("reason") or "") == reason:
+                return True
     return False
 
 
 def _persisted_baseline_failure_stats(repo_key: str, issue, error_type: str,
-                                      window: float) -> dict | None:
+                                      window: float, reason: str = "") -> dict | None:
     """从持久化失败记录统计窗口内同 repo+issue+error_type 失败次数。
 
     成功完成任务（status=completed）作为「连续链」截断：只统计其完成时间之后的
@@ -8081,7 +8098,7 @@ def _persisted_baseline_failure_stats(repo_key: str, issue, error_type: str,
             continue
         if success_at and created_at <= success_at:
             continue
-        if not _errors_has_code(errors_raw, error_type):
+        if not _errors_has_code(errors_raw, error_type, reason):
             continue
         if tid in seen:
             continue
@@ -8167,10 +8184,14 @@ def _record_baseline_failure(issue, reason, task_id: str = "", repo_key: str = "
             "escalated": bool(st.get("escalated")),
         }
     persisted = _persisted_baseline_failure_stats(
-        repo_key, key, error_type, window) if repo_key else None
+        repo_key, key, error_type, window, reason=r) if repo_key else None
     if persisted is not None:
-        count = max(int(persisted.get("count") or 0), 0)
-        first_at = persisted.get("first_at") or memory["first_at"]
+        # 读写连接分离/读副本时刚写入的本次失败可能不可见 → 与内存计数取大，
+        # 避免持久化面少计一次（#5325 复审）。first_at 取更早者保持链起点语义。
+        count = max(int(persisted.get("count") or 0), int(memory["count"] or 0), 0)
+        first_candidates = [float(v) for v in
+                            (persisted.get("first_at"), memory["first_at"]) if v]
+        first_at = min(first_candidates) if first_candidates else now
         last_at = max(float(persisted.get("last_at") or 0),
                       float(memory["last_at"] or 0)) or now
         escalated = bool(persisted.get("escalated")) or memory["escalated"]
