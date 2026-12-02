@@ -1,0 +1,57 @@
+# Issue #5294 实现方案 — 不识别本机引擎开关
+
+## 命名与载体（按用户裁定）
+
+开关落在**引擎域既有配置文件** `configs/engine-selection.json`（不新增独立配置文件），
+顶层键 `disable_recognize_local_engine`，反向命名（缺键即「不关闭」= 现状）：
+
+| 取值 | 行为 |
+|------|------|
+| 缺键 / `false` / `0` / `"off"` / 空 | **不关闭**：识别本机引擎，行为与现状完全一致 |
+| `true` / `"true"` / `1` / `on` / `yes` | **不识别**本机直连引擎（`agent_runtimes.credential_id = 0`） |
+
+等价部署级入口：环境变量 `GRAPE_DISABLE_LOCAL_ENGINE`（`1/true/on/yes` 生效），
+优先级 env > 配置文件键。两处解析只发生在 `engine_select.disable_recognize_local_engine()`。
+
+## 单一真源
+
+`src/domains/runtime/engine/engine_select.py`：
+
+- `_flag_true(value)`：取值解析（无法识别 → False，安全缺省，不因脏值误开）；
+- `disable_recognize_local_engine(cfg=None)`：全仓唯一读取 env / 配置键的函数；
+- `local_engine_recognition_enabled(cfg=None)`：反向读数，供写路径与读路径统一调用。
+
+写路径、读路径、派发候选三处都调用同一函数，禁止各视图自判。
+
+## 收敛点
+
+| 层面 | 落点 | 语义 |
+|------|------|------|
+| 写（不新建/不刷新） | `runtime/public.upsert_local_runtimes` | 开关开启时整段短路（不 upsert / 不 prune / 不 dedupe），返回 `{"skipped": true}`；历史行不删不改状态 |
+| 写（占位行） | `runtime/public.ensure_default_runtime` | 不复用也不新建 `credential_id=0` 占位行，返回 `{"id": 0, "created": false, "disabled": true}`（mgmt 兼容层得 None） |
+| 底表 | `_all_engines_snapshot()` | 过滤 `credential_id=0`：selector 候选 / 命中预览 / 派发池底表零本机引擎 |
+| 档位查询 | `query_engines(scope="local")` | 开启即返回空集（引擎列表、场景引擎候选、chat 候选同源） |
+| 兜底过滤 | `_apply_filters(cfg)` | `cfg` 判定为关闭时剔除本机直连成员（任何上游组装都过不了） |
+| id / uid 直查 | `_engines_by_ids` / `_engines_by_uids` | 过滤 `credential_id=0`：场景 `engine_runtime_ids` 只绑本机引擎 → 候选为空 → 严格模式显式失败 |
+| 派发档位 | `_pick_local_engine` | 开启时返回 None；`resolve_chat_engine` / `resolve_local_engine` 自动落到 user/repo/global |
+| 结果缓存 | `resolve_local_engine` 的 30s 缓存 | 开启时不读不写（缓存里可能是关闭态选中的本机引擎 id） |
+| 设备/引擎视图 | `mgmt/routes/settings.py::get_agent_runtimes` | 出口过滤本机行（agent-runtimes / runtime-devices 同一数据源） |
+| 驾驶舱 | `runtime/public.dashboard_local_runtimes` | 开启返回空集：不展示本机引擎在线态，也不追加「本机直连」设备卡 |
+
+## 边界（V1 不做，已在 runtimes.md 记明）
+
+- 不删除历史 `credential_id=0` 行与历史指标（保留回退能力）；
+- 不改 worker 注册协议（`credential_id > 0` 路径完全不受影响）；
+- 不做按仓库/按场景覆盖；
+- Chat 会话里**手工钉住**过本机引擎 id 的存量配置不改写（自动解析已不再落本机引擎）。
+
+## 生效与回退
+
+配置文件每次读取即生效（`load_engine_selection` 无缓存），周期探活下一轮自然收敛；
+env 变更需重启。回退：删键 / 置 `false` / 移除 env → 下一轮探活刷新既有行，绑定原样生效，
+无重复行、无状态残留（`test_rollback_restores_without_duplicate_rows` 看护）。
+
+## 测试
+
+`tests/runtime/test_issue_5294_disable_local_engine.py`：取值解析（含脏值/空串）、
+config 文件真读、读路径五点、派发档位与缓存翻转、写路径短路、驾驶舱空集、回退无重复行。
